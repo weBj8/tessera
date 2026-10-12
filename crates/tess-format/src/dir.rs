@@ -1,0 +1,478 @@
+//! Directory blocks and name hashing (§7.8).
+//!
+//! Payload layout of a `Dir` block (header `level` = bucket depth):
+//!
+//! ```text
+//! +0   count: u16        number of live entries
+//! +2   heap: u16         payload offset where the entry heap starts (grows down)
+//! +4   _pad: u32
+//! +8   slots[count]: u16 payload offsets of entries, sorted by (key, coll)
+//! ...  free space
+//! heap..end              entries, 8-byte aligned
+//! ```
+//!
+//! Entry: `ino u64, hash u64, igen u32, coll u16, ftype u8, name_len u8, name`,
+//! padded to 8 bytes.
+//!
+//! Ordering and cookies: `key = hash >> 18` (46 bits). `coll` is the smallest
+//! index unused among entries with the same key, so `(key, coll)` is unique
+//! in the directory and is the readdir cookie. Buckets are selected by the
+//! *top* `d` bits of the hash, so all names sharing a key always live in the
+//! same bucket (depth ≤ 46), and walking buckets in prefix order yields a
+//! global `(key, coll)` order that is stable across splits.
+
+use crate::FormatError;
+use crate::codec::{Reader, Writer};
+
+pub const MAX_NAME: usize = 255;
+const PHDR: usize = 8;
+const EHDR: usize = 24;
+
+/// File type stored in directory entries (`DT_*` values).
+pub mod ftype {
+    pub const UNKNOWN: u8 = 0;
+    pub const FIFO: u8 = 1;
+    pub const CHR: u8 = 2;
+    pub const DIR: u8 = 4;
+    pub const BLK: u8 = 6;
+    pub const REG: u8 = 8;
+    pub const LNK: u8 = 10;
+    pub const SOCK: u8 = 12;
+}
+
+/// SipHash-1-3 keyed with the FS `hash_salt` (§7.8).
+pub fn name_hash(salt: &[u8; 16], name: &[u8]) -> u64 {
+    let mut k = [0u8; 8];
+    k.copy_from_slice(salt.get(..8).unwrap_or(&[0; 8]));
+    let k0 = u64::from_le_bytes(k);
+    k.copy_from_slice(salt.get(8..).unwrap_or(&[0; 8]));
+    let k1 = u64::from_le_bytes(k);
+    let mut v0 = k0 ^ 0x736f_6d65_7073_6575;
+    let mut v1 = k1 ^ 0x646f_7261_6e64_6f6d;
+    let mut v2 = k0 ^ 0x6c79_6765_6e65_7261;
+    let mut v3 = k1 ^ 0x7465_6462_7974_6573;
+    let round = |v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64| {
+        *v0 = v0.wrapping_add(*v1);
+        *v1 = v1.rotate_left(13) ^ *v0;
+        *v0 = v0.rotate_left(32);
+        *v2 = v2.wrapping_add(*v3);
+        *v3 = v3.rotate_left(16) ^ *v2;
+        *v0 = v0.wrapping_add(*v3);
+        *v3 = v3.rotate_left(21) ^ *v0;
+        *v2 = v2.wrapping_add(*v1);
+        *v1 = v1.rotate_left(17) ^ *v2;
+        *v2 = v2.rotate_left(32);
+    };
+    let (chunks, rem) = name.as_chunks::<8>();
+    for c in chunks {
+        let m = u64::from_le_bytes(*c);
+        v3 ^= m;
+        round(&mut v0, &mut v1, &mut v2, &mut v3);
+        v0 ^= m;
+    }
+    let mut last = [0u8; 8];
+    if let Some(d) = last.get_mut(..rem.len()) {
+        d.copy_from_slice(rem);
+    }
+    last[7] = name.len() as u8;
+    let m = u64::from_le_bytes(last);
+    v3 ^= m;
+    round(&mut v0, &mut v1, &mut v2, &mut v3);
+    v0 ^= m;
+    v2 ^= 0xff;
+    for _ in 0..3 {
+        round(&mut v0, &mut v1, &mut v2, &mut v3);
+    }
+    v0 ^ v1 ^ v2 ^ v3
+}
+
+pub const KEY_SHIFT: u32 = 18;
+/// Maximum bucket depth: buckets never split names that share a key.
+pub const MAX_DEPTH: u8 = 64 - KEY_SHIFT as u8;
+
+/// Sort key of a hash.
+pub fn key(hash: u64) -> u64 {
+    hash >> KEY_SHIFT
+}
+
+/// Bucket prefix of `hash` at depth `d`: its top `d` bits.
+pub fn bucket(hash: u64, depth: u8) -> u64 {
+    if depth == 0 {
+        0
+    } else {
+        hash >> (64 - u32::from(depth.min(MAX_DEPTH)))
+    }
+}
+
+/// Logical directory block holding `hash` at depth `d` (§7.8): the bucket
+/// prefix bit-reversed, so a split of block `b` at depth `d` creates block
+/// `b + 2^d`.
+pub fn bucket_block(hash: u64, depth: u8) -> u64 {
+    let d = u32::from(depth.min(MAX_DEPTH));
+    if d == 0 {
+        0
+    } else {
+        (hash.reverse_bits()) & ((1u64 << d) - 1)
+    }
+}
+
+/// Bit of the hash that decides the side of a split at `depth`.
+pub fn split_bit(hash: u64, depth: u8) -> bool {
+    hash >> (63 - u32::from(depth.min(63))) & 1 == 1
+}
+
+/// readdir cookie (§7.8): `(key, coll)` + 3, at most 62 bits. Cookies 0..=2
+/// are reserved for "start", "." and "..".
+pub fn cookie(hash: u64, coll: u16) -> u64 {
+    ((key(hash) << 16) | u64::from(coll)) + 3
+}
+
+/// Inverse of [`cookie`]: `(key, coll)` to resume from.
+pub fn cookie_pos(c: u64) -> Option<(u64, u16)> {
+    let v = c.checked_sub(3)?;
+    Some((v >> 16, (v & 0xffff) as u16))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Entry<'a> {
+    pub ino: u64,
+    pub hash: u64,
+    pub igen: u32,
+    pub coll: u16,
+    pub ftype: u8,
+    pub name: &'a [u8],
+}
+
+fn entry_size(name_len: usize) -> usize {
+    (EHDR + name_len + 7) & !7
+}
+
+fn rd16(p: &[u8], off: usize) -> Result<u16, FormatError> {
+    let s = p.get(off..off + 2).ok_or(FormatError::Truncated)?;
+    let mut a = [0u8; 2];
+    a.copy_from_slice(s);
+    Ok(u16::from_le_bytes(a))
+}
+
+fn wr16(p: &mut [u8], off: usize, v: u16) -> Result<(), FormatError> {
+    p.get_mut(off..off + 2)
+        .ok_or(FormatError::Truncated)?
+        .copy_from_slice(&v.to_le_bytes());
+    Ok(())
+}
+
+/// A view over the payload of one directory block.
+pub struct DirBlock<'a> {
+    p: &'a mut [u8],
+}
+
+/// Read-only view.
+pub struct DirBlockRef<'a> {
+    p: &'a [u8],
+}
+
+impl<'a> DirBlockRef<'a> {
+    /// Wrap and structurally validate a payload.
+    pub fn new(p: &'a [u8]) -> Result<Self, FormatError> {
+        let v = Self { p };
+        v.validate()?;
+        Ok(v)
+    }
+
+    pub fn count(&self) -> usize {
+        rd16(self.p, 0).map(usize::from).unwrap_or(0)
+    }
+
+    fn heap(&self) -> usize {
+        rd16(self.p, 2).map(usize::from).unwrap_or(0)
+    }
+
+    fn validate(&self) -> Result<(), FormatError> {
+        if self.p.len() < PHDR || self.p.len() > usize::from(u16::MAX) + 1 {
+            return Err(FormatError::OutOfRange);
+        }
+        let n = self.count();
+        let heap = self.heap();
+        let slots_end = PHDR + 2 * n;
+        if heap < slots_end || heap > self.p.len() || !heap.is_multiple_of(8) {
+            return Err(FormatError::Inconsistent);
+        }
+        let mut prev: Option<(u64, u16)> = None;
+        let mut used = 0usize;
+        for i in 0..n {
+            let e = self.entry(i)?;
+            let off = usize::from(rd16(self.p, PHDR + 2 * i)?);
+            if off < heap || off % 8 != 0 {
+                return Err(FormatError::Inconsistent);
+            }
+            let k = (key(e.hash), e.coll);
+            if prev.is_some_and(|p| p >= k) {
+                return Err(FormatError::Inconsistent);
+            }
+            prev = Some(k);
+            used += entry_size(e.name.len());
+        }
+        // Entries may not overlap: their total size fits in the heap.
+        if used > self.p.len() - heap {
+            return Err(FormatError::Inconsistent);
+        }
+        Ok(())
+    }
+
+    /// Entry at slot `i` (bounds-checked decode).
+    pub fn entry(&self, i: usize) -> Result<Entry<'a>, FormatError> {
+        if i >= self.count() {
+            return Err(FormatError::OutOfRange);
+        }
+        let off = usize::from(rd16(self.p, PHDR + 2 * i)?);
+        let mut r = Reader::new(self.p.get(off..).ok_or(FormatError::Truncated)?);
+        let ino = r.u64()?;
+        let hash = r.u64()?;
+        let igen = r.u32()?;
+        let coll = r.u16()?;
+        let ftype = r.u8()?;
+        let len = usize::from(r.u8()?);
+        if len == 0 {
+            return Err(FormatError::Inconsistent);
+        }
+        let name = r.take(len)?;
+        Ok(Entry {
+            ino,
+            hash,
+            igen,
+            coll,
+            ftype,
+            name,
+        })
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = Result<Entry<'a>, FormatError>> + '_ {
+        (0..self.count()).map(move |i| self.entry(i))
+    }
+
+    /// Find `name` with `hash`. Returns slot index.
+    pub fn find(&self, hash: u64, name: &[u8]) -> Result<Option<usize>, FormatError> {
+        let start = self.lower_bound(key(hash), 0)?;
+        for i in start..self.count() {
+            let e = self.entry(i)?;
+            if key(e.hash) != key(hash) {
+                break;
+            }
+            if e.hash == hash && e.name == name {
+                return Ok(Some(i));
+            }
+        }
+        Ok(None)
+    }
+
+    /// First slot with `(key, coll) >= (k, coll)`.
+    pub fn lower_bound(&self, k: u64, coll: u16) -> Result<usize, FormatError> {
+        let (mut lo, mut hi) = (0, self.count());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let e = self.entry(mid)?;
+            if (key(e.hash), e.coll) < (k, coll) {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        Ok(lo)
+    }
+
+    /// Bytes still available for entries (after compaction).
+    pub fn free_bytes(&self) -> usize {
+        let used: usize = self
+            .iter()
+            .filter_map(Result::ok)
+            .map(|e| entry_size(e.name.len()))
+            .sum();
+        self.p.len().saturating_sub(PHDR + 2 * self.count() + used)
+    }
+}
+
+impl<'a> DirBlock<'a> {
+    /// Initialize an empty directory payload.
+    pub fn init(p: &'a mut [u8]) -> Result<Self, FormatError> {
+        if p.len() < PHDR || p.len() > usize::from(u16::MAX) + 1 {
+            return Err(FormatError::OutOfRange);
+        }
+        p.fill(0);
+        let heap = p.len() & !7;
+        wr16(p, 2, heap as u16)?;
+        Ok(Self { p })
+    }
+
+    /// Wrap an existing payload after validating it.
+    pub fn new(p: &'a mut [u8]) -> Result<Self, FormatError> {
+        DirBlockRef::new(p)?;
+        Ok(Self { p })
+    }
+
+    pub fn as_ref(&self) -> DirBlockRef<'_> {
+        DirBlockRef { p: self.p }
+    }
+
+    /// Whether an entry with `name_len` fits (possibly after compaction).
+    pub fn fits(&self, name_len: usize) -> bool {
+        self.as_ref().free_bytes() >= entry_size(name_len) + 2
+    }
+
+    /// Insert a new name. Fails with `Exists` or `NoSpace`.
+    /// Returns the assigned collision index.
+    pub fn insert(
+        &mut self,
+        ino: u64,
+        igen: u32,
+        hash: u64,
+        ftype: u8,
+        name: &[u8],
+    ) -> Result<u16, FormatError> {
+        let v = self.as_ref();
+        if v.find(hash, name)?.is_some() {
+            return Err(FormatError::Exists);
+        }
+        // Smallest collision index not used by this key (slots are sorted).
+        let first = v.lower_bound(key(hash), 0)?;
+        let mut coll: u16 = 0;
+        let mut pos = first;
+        while pos < v.count() {
+            let e = v.entry(pos)?;
+            if key(e.hash) != key(hash) || e.coll != coll {
+                break;
+            }
+            coll = coll.checked_add(1).ok_or(FormatError::NoSpace)?;
+            pos += 1;
+        }
+        self.insert_raw(ino, igen, hash, coll, ftype, name)?;
+        Ok(coll)
+    }
+
+    /// Insert with an explicit collision index (used by split and replay so
+    /// that `(hash, coll)` and therefore readdir cookies never change).
+    pub fn insert_raw(
+        &mut self,
+        ino: u64,
+        igen: u32,
+        hash: u64,
+        coll: u16,
+        ftype: u8,
+        name: &[u8],
+    ) -> Result<(), FormatError> {
+        if name.is_empty() || name.len() > MAX_NAME {
+            return Err(FormatError::OutOfRange);
+        }
+        let v = self.as_ref();
+        let pos = v.lower_bound(key(hash), coll)?;
+        if pos < v.count() {
+            let e = v.entry(pos)?;
+            if (key(e.hash), e.coll) == (key(hash), coll) {
+                return Err(FormatError::Exists);
+            }
+        }
+        let n = v.count();
+        let esz = entry_size(name.len());
+        if !self.fits(name.len()) {
+            return Err(FormatError::NoSpace);
+        }
+        if self.as_ref().heap() < PHDR + 2 * (n + 1) + esz {
+            self.compact()?;
+        }
+        let heap = self.as_ref().heap() - esz;
+        {
+            let dst = self
+                .p
+                .get_mut(heap..heap + esz)
+                .ok_or(FormatError::Truncated)?;
+            dst.fill(0);
+            let mut w = Writer::new(dst);
+            w.u64(ino)?;
+            w.u64(hash)?;
+            w.u32(igen)?;
+            w.u16(coll)?;
+            w.u8(ftype)?;
+            w.u8(name.len() as u8)?;
+            w.bytes(name)?;
+        }
+        let s = PHDR + 2 * pos;
+        self.p.copy_within(s..PHDR + 2 * n, s + 2);
+        wr16(self.p, s, heap as u16)?;
+        wr16(self.p, 0, (n + 1) as u16)?;
+        wr16(self.p, 2, heap as u16)?;
+        Ok(())
+    }
+
+    /// Remove `name`. Returns the removed entry's `(ino, igen)`.
+    pub fn remove(&mut self, hash: u64, name: &[u8]) -> Result<(u64, u32), FormatError> {
+        let v = self.as_ref();
+        let i = v.find(hash, name)?.ok_or(FormatError::NotFound)?;
+        let e = v.entry(i)?;
+        let out = (e.ino, e.igen);
+        let n = v.count();
+        let s = PHDR + 2 * i;
+        self.p.copy_within(s + 2..PHDR + 2 * n, s);
+        wr16(self.p, PHDR + 2 * (n - 1), 0)?;
+        wr16(self.p, 0, (n - 1) as u16)?;
+        Ok(out)
+    }
+
+    /// Rewrite the heap without holes, in place and without a scratch
+    /// buffer (kernel stacks are small). Entries are moved toward the end of
+    /// the block in order of decreasing offset, so every move goes to an
+    /// address at or above its source and never overwrites an unmoved entry.
+    pub fn compact(&mut self) -> Result<(), FormatError> {
+        let n = self.as_ref().count();
+        let mut heap = self.p.len() & !7;
+        let mut bound = usize::MAX; // offsets >= bound are already placed
+        for _ in 0..n {
+            // Slot with the largest offset below `bound`.
+            let mut best: Option<(usize, usize)> = None;
+            for i in 0..n {
+                let off = usize::from(rd16(self.p, PHDR + 2 * i)?);
+                if off < bound && best.is_none_or(|(_, o)| off > o) {
+                    best = Some((i, off));
+                }
+            }
+            let (i, off) = best.ok_or(FormatError::Inconsistent)?;
+            let nl = usize::from(*self.p.get(off + 23).ok_or(FormatError::Truncated)?);
+            let esz = entry_size(nl);
+            heap = heap.checked_sub(esz).ok_or(FormatError::Inconsistent)?;
+            if heap < off || off + esz > self.p.len() {
+                return Err(FormatError::Inconsistent);
+            }
+            self.p.copy_within(off..off + esz, heap);
+            wr16(self.p, PHDR + 2 * i, heap as u16)?;
+            bound = off;
+        }
+        wr16(self.p, 2, heap as u16)
+    }
+
+    /// Split: move every entry whose [`split_bit`] at `depth` is set into `dst`
+    /// (freshly initialized). Afterwards both blocks have depth `depth + 1`;
+    /// the caller updates both headers.
+    pub fn split_into(&mut self, dst: &mut DirBlock<'_>, depth: u8) -> Result<usize, FormatError> {
+        if depth >= MAX_DEPTH {
+            return Err(FormatError::OutOfRange);
+        }
+        let mut moved = 0;
+        let mut i = 0;
+        while i < self.as_ref().count() {
+            let e = self.as_ref().entry(i)?;
+            if split_bit(e.hash, depth) {
+                let mut name = [0u8; MAX_NAME];
+                let nl = e.name.len();
+                name.get_mut(..nl)
+                    .ok_or(FormatError::Truncated)?
+                    .copy_from_slice(e.name);
+                let (ino, igen, hash, coll, ft) = (e.ino, e.igen, e.hash, e.coll, e.ftype);
+                let name = name.get(..nl).ok_or(FormatError::Truncated)?;
+                dst.insert_raw(ino, igen, hash, coll, ft, name)?;
+                self.remove(hash, name)?;
+                moved += 1;
+            } else {
+                i += 1;
+            }
+        }
+        Ok(moved)
+    }
+}

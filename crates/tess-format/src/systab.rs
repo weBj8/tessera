@@ -1,0 +1,196 @@
+//! System file record tables (Appendix I).
+//!
+//! Every system-table block is a metadata block whose payload is
+//! `count: u32, _pad: u32, records[count]`; records never cross blocks.
+
+use crate::FormatError;
+use crate::codec::{Fixed, Reader, Writer};
+
+/// Records of type `T` that fit in one block payload of `payload_len` bytes.
+pub fn records_per_block<T: Fixed>(payload_len: usize) -> usize {
+    payload_len.saturating_sub(8) / T::SIZE
+}
+
+/// Decode all records of a table block payload.
+pub fn decode_table<T: Fixed>(
+    payload: &[u8],
+    out: &mut impl FnMut(usize, T) -> Result<(), FormatError>,
+) -> Result<usize, FormatError> {
+    let mut r = Reader::new(payload);
+    let count = r.u32()? as usize;
+    r.zeros(4)?;
+    if count > records_per_block::<T>(payload.len()) {
+        return Err(FormatError::OutOfRange);
+    }
+    for i in 0..count {
+        out(i, r.get()?)?;
+    }
+    r.zeros(r.remaining())?;
+    Ok(count)
+}
+
+/// Encode records into a table block payload (rest zero-filled).
+pub fn encode_table<'r, T: Fixed + 'r>(
+    payload: &mut [u8],
+    recs: impl ExactSizeIterator<Item = &'r T>,
+) -> Result<(), FormatError> {
+    if recs.len() > records_per_block::<T>(payload.len()) {
+        return Err(FormatError::NoSpace);
+    }
+    payload.fill(0);
+    let mut w = Writer::new(payload);
+    w.u32(recs.len() as u32)?;
+    w.zeros(4)?;
+    for rec in recs {
+        w.put(rec)?;
+    }
+    Ok(())
+}
+
+pub mod pool_flags {
+    pub const SYSTEM: u16 = 1;
+    pub const DATA: u16 = 2;
+    pub const DEFAULT_PLACEMENT: u16 = 4;
+    pub const ALL: u16 = 7;
+}
+
+/// Pool table entry (I.2). 128 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolEntry {
+    pub id: u16,
+    pub flags: u16,
+    /// log2(block size), 16..=24.
+    pub block_shift: u8,
+    /// log2(subblocks per block), 5..=10.
+    pub sub_shift: u8,
+    pub stripe_method: u8,
+    pub alloc_map_ino: u64,
+    pub n_regions: u32,
+    pub name: [u8; 32],
+    pub created_ns: u64,
+}
+
+impl PoolEntry {
+    pub fn block_size(&self) -> u64 {
+        1 << self.block_shift
+    }
+    pub fn sub_size(&self) -> u64 {
+        1 << (self.block_shift - self.sub_shift)
+    }
+}
+
+impl Fixed for PoolEntry {
+    const SIZE: usize = 128;
+
+    fn encode(&self, w: &mut Writer<'_>) -> Result<(), FormatError> {
+        w.u16(self.id)?;
+        w.u16(self.flags)?;
+        w.u8(self.block_shift)?;
+        w.u8(self.sub_shift)?;
+        w.u8(self.stripe_method)?;
+        w.zeros(1)?;
+        w.u64(self.alloc_map_ino)?;
+        w.u32(self.n_regions)?;
+        w.zeros(4)?;
+        w.bytes(&self.name)?;
+        w.u64(self.created_ns)?;
+        w.zeros(64)
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self, FormatError> {
+        let id = r.u16()?;
+        let flags = r.u16()?;
+        let block_shift = r.u8()?;
+        let sub_shift = r.u8()?;
+        let stripe_method = r.u8()?;
+        r.zeros(1)?;
+        let alloc_map_ino = r.u64()?;
+        let n_regions = r.u32()?;
+        r.zeros(4)?;
+        let name = r.array()?;
+        let created_ns = r.u64()?;
+        r.zeros(64)?;
+        if !(16..=24).contains(&block_shift)
+            || !(crate::region::MIN_SUB_SHIFT..=crate::region::MAX_SUB_SHIFT).contains(&sub_shift)
+            || block_shift - sub_shift < 12
+            || flags & !pool_flags::ALL != 0
+            || n_regions == 0
+        {
+            return Err(FormatError::OutOfRange);
+        }
+        Ok(Self {
+            id,
+            flags,
+            block_shift,
+            sub_shift,
+            stripe_method,
+            alloc_map_ino,
+            n_regions,
+            name,
+            created_ns,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SlotState {
+    Free = 0,
+    Assigned = 1,
+    Clean = 2,
+    Dirty = 3,
+}
+
+/// Journal table entry (I.3). 48 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JournalSlot {
+    pub slot: u16,
+    pub state: SlotState,
+    pub node_id: u32,
+    pub journal_ino: u64,
+    pub size: u64,
+    pub last_mount_ns: u64,
+    pub last_clean_lsn: u64,
+}
+
+impl Fixed for JournalSlot {
+    const SIZE: usize = 48;
+
+    fn encode(&self, w: &mut Writer<'_>) -> Result<(), FormatError> {
+        w.u16(self.slot)?;
+        w.u8(self.state as u8)?;
+        w.zeros(1)?;
+        w.u32(self.node_id)?;
+        w.u64(self.journal_ino)?;
+        w.u64(self.size)?;
+        w.u64(self.last_mount_ns)?;
+        w.u64(self.last_clean_lsn)?;
+        w.zeros(8)
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self, FormatError> {
+        let slot = r.u16()?;
+        let state = match r.u8()? {
+            0 => SlotState::Free,
+            1 => SlotState::Assigned,
+            2 => SlotState::Clean,
+            3 => SlotState::Dirty,
+            _ => return Err(FormatError::BadEnum),
+        };
+        r.zeros(1)?;
+        let e = Self {
+            slot,
+            state,
+            node_id: r.u32()?,
+            journal_ino: r.u64()?,
+            size: r.u64()?,
+            last_mount_ns: r.u64()?,
+            last_clean_lsn: r.u64()?,
+        };
+        r.zeros(8)?;
+        if !e.size.is_multiple_of(crate::LOG_PAGE_SIZE as u64) {
+            return Err(FormatError::OutOfRange);
+        }
+        Ok(e)
+    }
+}

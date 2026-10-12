@@ -58,7 +58,7 @@ Tessera must be competitive with the leading commercial shared-disk parallel fil
 ├──────────────────────────────────────────────────────────────────┤
 │ Linux VFS (super_block / inode / dentry / file / address_space)  │
 ├──────────────────────────────────────────────────────────────────┤
-│ tessera.ko (Rust)                                                │
+│ tessera.ko (C glue + linked no_std Rust core, §1.5, §10.1)       │
 │   vfs/       inode, dir, file, xattr, acl ops              §10   │
 │   cache/     folio cache glue, readahead, writeback        §10.4 │
 │   tok/       token client (local lock manager)             §8    │
@@ -95,7 +95,11 @@ Everything that can happen per `read()`/`write()` (token cache hits, token RPCs,
 
 A FUSE client pays at least two context switches and one copy per request, serializes on `/dev/fuse` queues, and can't integrate with the page cache's writeback, readahead and folio locking without round trips. For the targets in §1.2 (P5 needs ≤ 30 µs overhead; P13 needs ≤ 0.5 core per GB/s), the client must run in the kernel, submit bios directly to blk-mq and post RDMA work requests from the I/O path.
 
-### 1.5 Why Rust in the kernel
+### 1.5 Why Rust in the kernel, and where C
+
+Tessera uses a split model: everything that parses untrusted bytes or holds complex distributed state is safe `no_std` Rust (`tess-format`, `tess-proto`, `tess-core`, all `#![forbid(unsafe_code)]`) linked into the module; everything that talks to mature kernel frameworks (VFS, page cache, bio, sockets, RDMA verbs, genetlink, PR ioctls) is a thin C glue layer. Calls cross the boundary as plain function calls on borrowed byte slices with no copies, so the split costs nothing on the data path (§E.3). This avoids carrying Rust VFS/MM/net/RDMA bindings that are not in mainline, while keeping the code most prone to memory-safety bugs in safe Rust and shared bit-for-bit with userspace tools (mkfs, fsck, dump).
+
+Rationale for Rust in the core:
 
 - The data-path code parses untrusted-ish bytes all the time: on-disk blocks (possibly corrupt), wire messages (possibly from buggy peers). Safe Rust with explicit bounds checks removes the largest class of file system CVEs.
 - Ownership makes the token/lock state machines (§8) explicit: a `Lock<'tok, Mode>` guard can't outlive the token that backs it.
@@ -106,7 +110,7 @@ A FUSE client pays at least two context switches and one copy per request, seria
 ## 2. Non-Goals
 
 - No on-disk or wire compatibility with any other file system.
-- No Windows, macOS or AIX clients. Linux only, x86_64 and aarch64, kernel ≥ 6.8 (§10.1).
+- No Windows, macOS or AIX clients. Linux only, x86_64 and aarch64, one pinned latest-stable kernel with `CONFIG_RUST=y` (§10.1).
 - No FUSE client. A userspace library (`libtessera`) exists only for tools and tests (§23), never as a mount path.
 - No managed NFS/SMB/S3 gateway in v1. Kernel `nfsd` re-export works through `export_operations` (§10.11).
 - No WAN caching, cloud tiering or HSM in v1 (roadmap §24).
@@ -209,8 +213,8 @@ struct NsdLabel {
     data_end: u64,           // last usable byte + 1 (size − 1 MiB)
     created_at_ns: u64,
     label_gen: u64,          // bumped on every label rewrite
-    _reserved: [u8; 400],
-    crc32c: u32,             // over bytes [0, 508)
+    _reserved: [u8; 388],
+    crc32c: u32,             // over bytes [0, 508); struct is 512 bytes
 }
 ```
 
@@ -406,7 +410,7 @@ System files are ordinary files from the allocator's view, with metadata replica
 ```rust
 #[repr(C)]
 struct DiskInode {
-    hdr: InodeHeader,           // 24 B: magic, version, crc32c, lsn
+    hdr: InodeHeader,           // 24 B: magic u32, version u8, pad[3], lsn u64, crc32c u32 (whole record), ino_lo u32 (owner check)
     mode: u32, nlink: u32,
     uid: u32, gid: u32,
     size: u64,
@@ -427,15 +431,18 @@ struct DiskInode {
     acl_id: u64,                // shared ACL id (§16.2), 0 = mode bits only
     rdev: u64,
     change_count: u64,          // i_version for NFS change attribute
-    _reserved: [u8; 64],
+    dir_max_depth: u8,          // directories: max bucket depth D (§7.8)
+    _pad1: u8,
+    xattr_len: u16,             // bytes of inline xattrs at the end of the tail
+    _reserved: [u8; 20],
     tail: [u8; inode_size - 256],  // variable: block pointers | inline data | inline xattrs
 }
 ```
 
 Tail layout, selected by `flags`:
 
-- **Direct pointers**: `(inode_size − 256 − inline_xattr_len) / 48` `BlockPtr`s. With 4 KiB inodes and no inline xattrs: 79 pointers, i.e. 632 MiB of a file with 8 MiB blocks without any indirect block.
-- **Indirect**: when `levels ≥ 1`, the tail pointers point to indirect blocks of `BlockPtr`s. A 256 KiB indirect block in `system` holds 5,461 pointers. Four levels with 8 MiB data blocks: 79 × 5461^3 × 8 MiB ≫ 2^63 B.
+- **Direct pointers**: `(inode_size − 256 − inline_xattr_len) / 48` `BlockPtr`s. With 4 KiB inodes and no inline xattrs: 80 pointers, i.e. 640 MiB of a file with 8 MiB blocks without any indirect block.
+- **Indirect**: when `levels ≥ 1`, the tail pointers point to indirect blocks of `BlockPtr`s. A 256 KiB indirect block in `system` holds 5,459 pointers (payload minus 56 B header and 32 B trailer). Four levels with 8 MiB data blocks: 80 × 5459^3 × 8 MiB ≫ 2^63 B.
 - **Inline data** (`INLINE_DATA`): files up to `inode_size − 256 − inline_xattr_len` bytes (≈3.7 KiB) live in the tail, with no data block. Grows out to a fragment when written past the limit. Symlink targets up to that size are inline.
 - **Inline xattrs** (`INLINE_XATTR`): packed at the end of the tail, growing down; small POSIX ACLs and `security.*` labels fit here.
 
@@ -466,6 +473,7 @@ struct RegionHeader {
 
 - In memory, an owner of a region builds per-disk free indexes: a bitmap of fully free blocks plus a per-run-length free list for fragments (bucketed by `nsub` power of two). Allocating a full block on disk `d` or an `m`-subblock fragment is O(1) amortized.
 - Freed blocks are not reusable until the journal record of the free is durable (prevents reuse-before-commit).
+- Implemented encoding: a region's map is a set of `ALLOC` metadata blocks, each a *segment* covering a run of blocks of one disk. Segment payload: `region u32, disk u32, first_block u64, n_blocks u32, sub_shift u8, pad[3], free_full u32, pad u32, free_sub u64` (40 B), then the bitmap (`n_blocks × S` bits, 1 = used, LSB first). The counters are redundant and verified against the bitmap on every read.
 
 ### 7.8 Directories
 
@@ -473,25 +481,28 @@ struct RegionHeader {
 - Directories with ≤ ~3.5 KiB of entries live inline in the inode.
 - Larger directories use **extendible hashing**:
   - `h = SipHash-1-3(key = hash_salt, name)`, 64 bits.
-  - The directory block for `name` is `h mod 2^d` where `d` is the depth of that bucket.
-  - When the block for a new name is full, it splits: a new logical block `b + 2^d` is created, entries with bit `d` of `h` set move to it, both blocks now have depth `d + 1`. Other blocks are untouched.
-  - The directory file is sparse; holes mark buckets not yet split. To find a name's block, start from the largest possible depth `D` (stored in the directory inode as `max_depth`) and walk down: block `h mod 2^D`; if it's a hole, try `h mod 2^(D−1)`, etc. The FS keeps a per-directory in-memory *depth bitmap* so lookup normally reads exactly one directory block.
+  - Buckets are selected by the **top** bits of `h`: at depth `d` the bucket prefix is `h >> (64 − d)`. Depth is capped at 46 so names that share `key = h >> 18` never separate.
+  - The logical block of the bucket with prefix `p` at depth `d` is `bitreverse_d(p)` (the `d` prefix bits read in reverse order). Then splitting block `b` at depth `d` creates block `b + 2^d`, as with classic low-bit extendible hashing. Entries whose hash bit `63 − d` is set move to the new block; both blocks now have depth `d + 1`. Other blocks are untouched.
+  - The directory file is sparse; holes mark buckets not yet split. To find a name's block, start from the largest depth `D` (stored in the directory inode as `max_depth`) and walk down: block `bitreverse_D(h >> (64 − D))`; if it's a hole, try `D − 1`, etc. The FS keeps a per-directory in-memory *depth bitmap* so lookup normally reads exactly one directory block.
   - Each block records its own depth in its header, so the walk is verifiable.
-- Block format: header, then a slot array sorted by `h`, then entries packed from the end:
+- Block format: header, payload `count u16, heap u16, pad u32`, then a slot array of `u16` entry offsets sorted by `(key, coll)`, free space, and entries packed from the end, each 8-byte aligned:
 
 ```rust
 struct DirEntry {
     ino: u64,
-    gen: u32,
     hash: u64,
+    gen: u32,
+    coll: u16,
     ftype: u8,
     name_len: u8,
-    name: [u8; name_len],   // not NUL-terminated, max 255
+    name: [u8; name_len],   // not NUL-terminated, 1..=255
 }
 ```
 
-- `readdir` order is by `(hash, collision_idx)`; the 63-bit `readdir` cookie is `hash >> 1 | collision_idx` packed, which is stable across splits and therefore safe for NFS re-export and `telldir`.
-- Name collisions on the full 64-bit hash are handled by a per-block collision index; a block that would overflow only from colliding hashes chains to an overflow block (practically never).
+- The bucket depth of a directory block is stored in the block header `level` field.
+
+- Each entry stores `coll: u16`, the smallest index unused among entries with the same 46-bit `key`. `(key, coll)` is unique per directory, defines the in-block order, and gives the `readdir` cookie `((key << 16) | coll) + 3` (≤ 62 bits; 0–2 reserved for start, `.` and `..`). Because buckets are prefixes of `h`, walking buckets in prefix order is global cookie order, stable across splits, and safe for NFS re-export and `telldir`.
+- A bucket that would overflow only from names sharing one key chains to an overflow block (practically never).
 - Directory blocks never shrink online except via `tess dir compact` (offline-safe, online-locked), which merges sibling buckets when both are < 25 % full.
 
 ### 7.9 Journals
@@ -505,15 +516,18 @@ struct DirEntry {
 ```rust
 struct LogPageHeader {
     magic: u32,             // "TJNL"
-    slot: u16, _pad: u16,
+    slot: u16,
+    used: u16,              // bytes of records in the page
     seq: u64,               // LSN of first record in page (seq part)
     wrap: u32,              // number of times the log wrapped; detects old pages
     n_records: u16,
     flags: u16,             // COMMIT (page ends a commit group)
     tail_lsn: u64,          // oldest LSN still needed at time of write
-    crc32c: u32,
-}
+    crc32c: u32,            // over the whole page with this field zero
+}   // 48 bytes; records follow, each padded to 8 bytes
 ```
+
+- Exact encoding (offsets): magic 0, slot 4, used 6, seq 8, wrap 16, n_records 20, flags 22, tail_lsn 24, reserved 32..40, crc32c 40, pad 44..48.
 
 - A record never crosses a commit group, but may span pages (continuation flag).
 
@@ -885,19 +899,17 @@ struct RegionStats {
 
 ### 10.1 Module structure
 
-`tessera.ko` is built out of tree against a supported kernel (≥ 6.8 with `CONFIG_RUST=y`) using the kernel's Rust toolchain pin. It consists of:
+`tessera.ko` is built out of tree against one pinned latest-stable kernel (currently 7.2.x, `CONFIG_RUST=y`) using that kernel's Rust toolchain pin. The pin moves forward deliberately, not every release. It consists of:
 
 | Crate / dir | Kind | Content |
 |---|---|---|
-| `kbind` | Rust, `unsafe` | Thin safe wrappers for VFS, folio, bio, blk-mq, workqueue, RDMA verbs, sockets, genetlink not yet in upstream `kernel` crate |
+| `kernel/*.c` | C | VFS ops, address_space ops, bio submission, bdev open, TCP/RDMA transport, genetlink, PR/NVMe reservations, workqueues, locks, tracepoints |
+| `tess-kabi` | Rust, `no_std`, the only crate with `unsafe` | `extern "C"` entry points over `tess-core`; turns C `(ptr, len)` into slices; implements `BlockIo`/`Rpc`/`Clock` over C function tables; kernel allocator and panic handler |
 | `tess-format` | Rust, `no_std`, safe | On-disk structs, encode/decode, CRC, validation. Shared with userspace tools |
 | `tess-proto` | Rust, `no_std`, safe | Wire messages, framing, versioning. Shared with `tesserad` |
 | `tess-core` | Rust, `no_std`, safe | Token client/server, MN, allocator, journal logic, written against traits (`BlockIo`, `Transport`, `Clock`) |
-| `tessera` | Rust | The module: glues `tess-core` to `kbind` |
 
-`tess-core` compiles both into the kernel module and into a userspace simulator (§23.3), which is how the distributed logic is tested deterministically.
-
-Small C shims (`shim/*.c`) are allowed only where Rust bindings for a kernel macro or inline function don't exist; each shim is ≤ 50 lines and documented.
+`tess-core` compiles both into the kernel module (as a static library linked with the C objects) and into the userspace tools (`tess-tools`, `libtessera`), so format, journal and allocator logic is unit- and property-tested in userspace and exercised end-to-end on the VM cluster (§23.3). The Rust side uses only `core` and `alloc`, never the kernel's `kernel` crate.
 
 ### 10.2 VFS integration
 
@@ -1559,11 +1571,14 @@ Block size per pool, subblocks per block, inode size, directory block size, `max
 - **Fuzzing** (`cargo fuzz`, continuous): block decoders, journal page parser, RPC decoders, policy bytecode verifier, directory block parser. Kernel side: syzkaller descriptions for `ioctl`s and mount options.
 - Kernel builds with `CONFIG_PROVE_LOCKING`, `KASAN`, `KCSAN`, `UBSAN` in CI; lock order table checked against lockdep.
 
-### 23.3 Deterministic simulation
+### 23.3 VM cluster testing
 
-- `tess-core` runs in `tess-sim`: a single-threaded deterministic simulator with simulated clock, network (delay, loss, partition, reorder per link), disks (latency, torn writes at sector granularity, lost writes, errors, fencing) and node crashes.
-- Workloads: POSIX ops from many simulated nodes with a linearizability checker for single-file read/write atomicity and namespace ops (`rename`, `link`, `O_EXCL`), crash-recover cycles, compared against an in-memory reference model.
-- CI runs 10,000 seeds per commit, nightly 10 M; failing seeds are reproducible bit-exactly.
+There is no simulator. Distributed behaviour is tested on a real QEMU/KVM cluster running the real module:
+
+- Test cluster: 3 machines, each with 2 disks: a system disk and one NSD with usage `dataAndMetadata` in the `system` pool, failure group = machine number (1, 2, 3). All three NSDs form the descriptor set; replication up to 3 is possible. Every node is quorum node, client and NSD server for its own disk, so other nodes reach that disk through the NSD protocol (no SAN path, no SCSI PR fencing in this setup; fencing relies on disk leases).
+- Fault injection: kill `tesserad`, crash VMs (`sysrq c`), detach disks (QMP `device_del`), partition and delay links (`tc netem`, nftables), freeze VMs (`stop`/`cont`) to force lease expiry.
+- Correctness checking: workloads write self-verifying data (offset, generation, checksum); a checker compares the final state with a log of acknowledged operations; fsx and namespace-op (rename/link/`O_EXCL`) stress run from all nodes concurrently.
+- Every failure run keeps the VM console logs, `tesserad` logs, module trace buffer and disk images for replay with `tess-tools dump`.
 
 ### 23.4 Integration and performance
 
@@ -1595,7 +1610,7 @@ IO500 (`easy` and `hard` phases) is the summary score tracked per release.
 
 | Milestone | Content | Exit criteria |
 |---|---|---|
-| M0 Foundations | `tess-format`, `tess-proto`, `tess-core` traits, `tess-sim`, TLA+ token spec | Sim runs create/read/write on 3 nodes with crashes; TLA+ checks pass |
+| M0 Foundations | `tess-format`, `tess-proto`, `tess-core` (single-node logic + token state machines), `tess-tools` mkfs/dump on image files, TLA+ token spec, VM cluster harness | Unit/property/fuzz tests pass; userspace mkfs → create/read/write → dump round trip on an image; TLC checks pass; 3-VM harness boots |
 | M1 Single node | Kernel module with VFS, local NSDs, journal, alloc, dirs, inodes; one node, no tokens | xfstests generic quick group passes |
 | M2 Cluster core | `tesserad`, Raft config, membership, leases, TCP transport, token client/server, MN, regions | 4-node VM cluster passes fsx shared-file and mdtest; crash recovery tests |
 | M3 NSD and RDMA | NSD server, RDMA transport, replication, disk states, MUL resync, fencing (PR, NVMe) | Fault-injection suite; P1/P2 at ≥ 80 % |
@@ -2034,27 +2049,25 @@ As §10.3 / §10.4. `O_APPEND` writes take `Inode(ino) xw`-lite: an `rx` to lear
 ```
 tessera/
 ├── Cargo.toml                    # workspace (userspace crates)
-├── rust-toolchain.toml           # pinned to the kernel's Rust version
 ├── crates/
 │   ├── tess-format/              # no_std: on-disk structs, CRC, validation
 │   ├── tess-proto/               # no_std: wire messages, #[derive(Wire)]
 │   ├── tess-wire-derive/         # proc macro for Wire encode/decode
 │   ├── tess-core/                # no_std + alloc: tokens, MN, alloc, journal, dirs, recovery logic
+│   ├── tess-kabi/                # no_std: extern "C" boundary for kernel/, only unsafe crate in .ko
 │   ├── tess-policy/              # policy language parser, compiler, bytecode verifier
-│   ├── tess-sim/                 # deterministic simulator driving tess-core
 │   ├── tesserad/                 # daemon: raft, membership, managers, admin API
 │   ├── tess-cli/                 # `tess` binary
 │   ├── tess-tools/               # mkfs internals, fsck, dump, label tools (userspace block I/O)
 │   └── libtessera/               # userspace test client on top of tess-core + tools I/O
-├── kernel/
-│   ├── Kbuild, Makefile          # out-of-tree module build
-│   ├── tessera.rs                # module entry
-│   ├── kbind/                    # safe wrappers over kernel APIs missing upstream
+├── kernel/                       # C glue (GPL-2.0)
+│   ├── Kbuild, Makefile          # out-of-tree module build, links libtess_kabi.a
+│   ├── tessera.c                 # module entry
+│   ├── include/tess_kabi.h       # generated by cbindgen from tess-kabi, never hand-edited
 │   ├── vfs/                      # super, inode, dir, file, aops, xattr, acl, export
-│   ├── net/                      # rdma.rs, tcp.rs, rpc.rs, noise.rs
+│   ├── net/                      # rdma.c, tcp.c, rpc.c, noise.c
 │   ├── blk/                      # bdev open, bio builder, PR/NVMe reservation ioctls
-│   ├── ctl/                      # genetlink family
-│   └── shim/                     # ≤50-line C helpers for inline functions/macros
+│   └── ctl/                      # genetlink family
 ├── romio/                        # ROMIO ADIO driver "ad_tessera" (C, upstreamable to MPICH)
 ├── spec/                         # TLA+ models
 ├── tests/                        # vectors, integration (VM cluster harness), perf
@@ -2078,7 +2091,7 @@ tessera/
 | `quota` | shares, QM | `QuotaShare`, `QuotaMgr` | `Rpc`, `Journal` |
 | `ship` | data shipping | `ShipGroup` | `Rpc` |
 
-Traits (implemented by `kernel/` and by `tess-sim`):
+Traits (implemented by `kernel/` via `tess-kabi`, and by `tess-tools` in userspace):
 
 ```rust
 trait BlockIo {
@@ -2093,27 +2106,25 @@ trait Clock { fn now(&self) -> Instant; fn timer(&self, at: Instant, f: TimerFn)
 trait BlockCache { fn get(&self, addr: DiskAddr, kind: BlockType) -> CacheRef; /* … */ }
 ```
 
-`tess-core` is written as callback/state-machine code (no async runtime in the kernel); each operation is a struct with explicit states, which `tess-sim` can step deterministically.
+`tess-core` is written as callback/state-machine code (no async runtime in the kernel); each operation is a struct with explicit states, so it can run under C-held locks without sleeping and be unit-tested step by step.
 
-### E.3 Kernel bindings needed
+### E.3 C/Rust boundary
 
-| Area | Needed API | Status in mainline Rust (≥ 6.8) | Plan |
-|---|---|---|---|
-| fs registration, `fs_context` | `register_filesystem`, `fs_context_operations` | partial (`kernel::fs` WIP series) | carry in `kbind::fs`, track upstream |
-| inode/dentry/file ops | VFS vtables | partial | `kbind::vfs` with `#[vtable]` traits |
-| folios / address_space | `filemap_*`, `folio_*`, `readahead_control` | partial (`kernel::folio`) | `kbind::mm` |
-| bio / block device | `bio_alloc`, `submit_bio`, `bdev_file_open_by_dev` | `kernel::block` has blk-mq for drivers, not bio submission | `kbind::blk` + shims |
-| RDMA verbs | `ib_*`, `rdma_cm` | none | `kbind::rdma`, C shim for inline helpers |
-| sockets | kernel sockets, `tcp_read_sock` | minimal (`kernel::net`) | `kbind::net` |
-| genetlink | `genl_register_family` | none | `kbind::genl` |
-| workqueues, timers | `alloc_workqueue`, `hrtimer` | present | use upstream |
-| crypto | `crypto_shash` (crc32c, blake2s), `crypto_aead` | none | `kbind::crypto` |
-| tracepoints | `TRACE_EVENT` | C macro only | C shim file declaring events |
-| SCSI PR / NVMe resv | `blk_ops.pr_ops` | none | `kbind::pr` via `bdev->bd_disk->fops->pr_ops` |
+The kernel side needs no Rust bindings for VFS, MM, block, net or RDMA: C code uses those APIs directly. The boundary rules:
+
+1. **Data crosses as byte slices.** C maps a block or receive buffer (`kmap_local_folio`, RDMA MR, skb frag) and passes `(ptr, len)`. Rust decodes in place and returns borrowed views or small POD results. No copies, no serialization.
+2. **Rust never holds kernel object pointers** (inode, folio, bio, sock). It sees only its own handles (integer ids) or opaque `u64` cookies supplied by C.
+3. **C owns locks and sleeping.** Rust entry points are synchronous, non-blocking state-machine steps run under locks taken by C; they never sleep or lock. This is the callback model of §E.2.
+4. **Callouts via function tables.** `BlockIo`, `Rpc`, `Clock` are implemented in the kernel by a C `struct tess_kops` of function pointers passed at mount, and in userspace by `tess-tools`.
+5. **Allocation**: Rust uses a global allocator over `kvmalloc`/`kvfree` with `GFP_NOFS`; I/O-path objects come from pre-allocated slots supplied by C.
+6. **No panics**: clippy denies `unwrap`/`expect`/indexing; the panic handler calls `BUG()` and CI fuzzing must keep it unreachable.
+7. **One ABI source**: `tess-kabi` is the only crate with `extern "C"`; `cbindgen` generates `kernel/include/tess_kabi.h`; a CI check fails if the header is stale.
+
+Cost: a cross-language call is an ordinary `call`; with a clang-built kernel, cross-language LTO can inline hot helpers (to be verified in M1).
 
 ### E.4 Coding rules
 
-- `unsafe` only in `kbind` and `kernel/shim` boundaries; every `unsafe` block has a `// SAFETY:` comment; `tess-core`, `tess-format`, `tess-proto` are `#![forbid(unsafe_code)]`.
+- `unsafe` only in `tess-kabi`; every `unsafe` block has a `// SAFETY:` comment; `tess-core`, `tess-format`, `tess-proto` are `#![forbid(unsafe_code)]`.
 - No panics on data-dependent paths: decode returns `Result`; `clippy::unwrap_used`, `expect_used`, `indexing_slicing` denied in `tess-core`/`tess-format`/`tess-proto`.
 - No unbounded allocation on the I/O path: all queues have caps, all vectors from the wire have max lengths in the decoder.
 - Userspace: `tokio` for `tesserad`, `openraft`, `redb`, `tonic`/`rustls`, `tracing`. Versions pinned in `Cargo.lock`.
@@ -2279,7 +2290,7 @@ Each record in a log page:
 struct LogRecordHeader {
     len: u16,            // total bytes including header, ≤ 3,968 (one page minus page header)
     kind: u8,            // record kind (table below)
-    flags: u8,           // CONT (continues in next page), LAST
+    flags: u8,           // exactly one of CONT (more fragments follow) or LAST
     tx: u32,             // transaction id, per journal, wraps
     lsn_seq: u64,        // seq part of LSN (slot is implied by journal)
 }   // 16 bytes, followed by kind-specific body, padded to 8 bytes
@@ -2295,21 +2306,23 @@ struct LogRecordHeader {
 | 13 | `InodeTail` | `ino u64, gen u32, off u16, len u16, bytes[len]` (inline data/xattr/ptr area change) |
 | 20 | `PtrSet` | `ino u64, logical u64, level u8, pad[3], slot u32, ptr BlockPtr(48)` |
 | 21 | `PtrSetRun` | `ino u64, logical u64, level u8, pad[3], count u32, ptrs[count × 48]` |
-| 30 | `DirInsert` | `dir u64, bucket u64, ino u64, gen u32, hash u64, ftype u8, name_len u8, name[..]` |
-| 31 | `DirRemove` | `dir u64, bucket u64, hash u64, name_len u8, name[..]` |
-| 32 | `DirSplit` | `dir u64, from u64, to u64, new_depth u8` (followed by `BlockImage` of both buckets) |
-| 33 | `DirSetDepth` | `dir u64, max_depth u8` |
+| 30 | `DirInsert` | `dir u64, bucket u64, ino u64, hash u64, gen u32, coll u16, ftype u8, name_len u8, name[..]` |
+| 31 | `DirRemove` | `dir u64, bucket u64, hash u64, name_len u8, pad[7], name[..]` |
+| 32 | `DirSplit` | `dir u64, from u64, to u64, new_depth u8, pad[7]` (followed by `BlockImage` of both buckets) |
+| 33 | `DirSetDepth` | `dir u64, max_depth u8, pad[7]` |
 | 40 | `AllocSet` / 41 `AllocClear` | `pool u16, pad u16, region u32, disk u32, pad u32, sub u64, n u32, pad u32` |
 | 42 | `InoAllocSet` / 43 `InoAllocClear` | `region u32, pad u32, ino u64` |
-| 50 | `XattrSet` | `ino u64, ns u8, name_len u8, value_len u16, name[..], value[..]` (values > 2 KiB use `BlockImage` of xattr block) |
-| 51 | `XattrRemove` | `ino u64, ns u8, name_len u8, name[..]` |
+| 50 | `XattrSet` | `ino u64, ns u8, name_len u8, value_len u16, pad u32, name[..], value[..]` (values > 2 KiB use `BlockImage` of xattr block) |
+| 51 | `XattrRemove` | `ino u64, ns u8, name_len u8, pad[6], name[..]` |
 | 60 | `QuotaDelta` | `kind u8, pad[3], id u32, bytes i64, inodes i64` |
-| 70 | `BlockImage` | `addr DiskAddr(12), pad u32, block_type u16, len u32, image[len]` (split across pages with CONT) |
+| 70 | `BlockImage` | `addr DiskAddr(12), pad u32, block_type u16, pad u16, len u32, image[len]` (split across pages with CONT) |
 | 80 | `OrphanAdd` / 81 `OrphanDel` | `fileset u32, pad u32, ino u64` |
-| 90 | `Checkpoint` | `tail_lsn u64, dirty_blocks u32` (informational for replay start) |
+| 90 | `Checkpoint` | `tail_lsn u64, dirty_blocks u32, pad u32` (informational for replay start) |
 
 Rules:
 
+- `InodeSet` value sizes in mask bit order: mode 4, nlink 4, uid 4, gid 4, size 8, nsub 8, atime/mtime/ctime/btime 16 each, flags 4, pool 2, repl 2 (data | meta << 8), levels 8 (u8 + pad), change_count 8, dir_max_depth 8 (u8 + pad), xattr_len 2.
+- Every body has an exact length for its kind; a decoder rejects short or trailing bytes, non-zero pads, and empty names.
 - Unknown `kind` in replay → stop replay of that journal and set `NEEDS_FSCK` (can only happen with a newer node's journal replayed by older code; prevented by the committed level, §19.5).
 - `len` mismatch with the kind's minimum → page treated as corrupt.
 - Records reference blocks by owner and logical position (`ino`, `logical`), not by physical address, except `Alloc*`, `BlockImage` and `PtrSet` targets; replay resolves owner-based records through the (already replayed) block map, so records are applied in LSN order strictly.
@@ -2582,7 +2595,7 @@ Internally (§19.2): FSM chosen → descriptor set selected → system files lai
 | Alloc regions spanning all disks | Per-disk allocation groups | One region suffices to stripe across every disk, so a node needs one lock to allocate a full stripe |
 | Extendible hashing directories | B-tree directories | One block read per lookup at any size, simple split, no rebalancing locks across many blocks; `readdir` cookies stable by hash |
 | Replication only in v1 | Erasure coding | EC needs read-modify-write of stripes across nodes and a stripe-level lock design; replication reuses the block model unchanged; EC planned post-1.0 |
-| Callback state machines in `tess-core` | async Rust in kernel | No supported async executor in the kernel; explicit state machines are also what the deterministic simulator needs |
+| Callback state machines in `tess-core` | async Rust in kernel | No supported async executor in the kernel; explicit state machines also run under C-held locks and are easy to unit test |
 
 ---
 
