@@ -1,0 +1,54 @@
+[package]
+name = "tess-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.12"
+arbitrary = { version = "=1.4.2", features = ["derive"] }
+tess-format = { path = "../crates/tess-format", features = ["arbitrary"] }
+tess-proto = { path = "../crates/tess-proto", features = ["arbitrary"] }
+
+[workspace]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "rpc_frame"
+path = "fuzz_targets/rpc_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rpc_roundtrip"
+path = "fuzz_targets/rpc_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "format_decode"
+path = "fuzz_targets/format_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "journal_page"
+path = "fuzz_targets/journal_page.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dir_block"
+path = "fuzz_targets/dir_block.rs"
+test = false
+doc = false
+bench = false

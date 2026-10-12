@@ -644,9 +644,10 @@ All token messages use the kernel RPC framing (§11.2).
 ```rust
 struct TokAcquire {
     req_id: u64,
-    keys: SmallVec<[TokReq; 4]>,    // batched: several keys in one message
-    epoch: (u64, u64),              // membership epoch, role epoch
+    epochs: Epochs,                 // membership epoch, role epoch
     flags: u32,                     // TRY (no revoke), PREFETCH, WITH_DATA
+    keys: Vec<TokReq>,              // batched: 1..=64 keys in one message
+    revoke_replies: Vec<TokRevokeReply>, // second round only (§8.2.2)
 }
 struct TokReq {
     key: TokenKey,
@@ -660,7 +661,7 @@ struct TokGrant {
 }
 enum TokResult {
     Granted { key: TokenKey, mode: Mode, range: Range64, seq: u64, data: Option<BlockImageRef> },
-    Busy    { key: TokenKey, holders: SmallVec<[NodeId; 8]>, revoke_ticket: u64 },
+    Busy    { key: TokenKey, holders: Vec<NodeId>, revoke_ticket: u64 },   // holders non-empty
     Denied  { key: TokenKey, err: TokErr },    // STALE_EPOCH, RECOVERING, NOMEM
 }
 struct TokRevoke {                      // node -> holder
@@ -675,10 +676,13 @@ struct TokRevokeReply {
     ticket: u64,
     key: TokenKey,
     kept_mode: Mode,
-    kept: SmallVec<[Range64; 2]>,       // what the holder still holds
+    kept: Vec<Range64>,                 // what the holder still holds
+    seq: u64,                           // grant seq the holder had (stale check, B.3)
     data: Option<BlockImageRef>,        // for log-only hand-off
 }
-struct TokRelinquish { keys: SmallVec<[(TokenKey, Mode, Range64); 16]> } // voluntary, batched
+struct TokRelinquish { keys: Vec<(TokenKey, Mode, Range64)> } // voluntary, batched, ≤ 1024
+// Keys other than Range carry Range64::FULL in range fields; Inode keys use
+// only the inode modes and NL, all other keys only the generic modes.
 ```
 
 #### 8.2.2 Acquire flow
@@ -906,7 +910,7 @@ struct RegionStats {
 | `kernel/*.c` | C | VFS ops, address_space ops, bio submission, bdev open, TCP/RDMA transport, genetlink, PR/NVMe reservations, workqueues, locks, tracepoints |
 | `tess-kabi` | Rust, `no_std`, the only crate with `unsafe` | `extern "C"` entry points over `tess-core`; turns C `(ptr, len)` into slices; implements `BlockIo`/`Rpc`/`Clock` over C function tables; kernel allocator and panic handler |
 | `tess-format` | Rust, `no_std`, safe | On-disk structs, encode/decode, CRC, validation. Shared with userspace tools |
-| `tess-proto` | Rust, `no_std`, safe | Wire messages, framing, versioning. Shared with `tesserad` |
+| `tess-proto` | Rust, `no_std` + `alloc`, safe | Wire messages, framing, versioning. Shared with `tesserad` |
 | `tess-core` | Rust, `no_std`, safe | Token client/server, MN, allocator, journal logic, written against traits (`BlockIo`, `Transport`, `Clock`) |
 
 `tess-core` compiles both into the kernel module (as a static library linked with the C objects) and into the userspace tools (`tess-tools`, `libtessera`), so format, journal and allocator logic is unit- and property-tested in userspace and exercised end-to-end on the VM cluster (§23.3). The Rust side uses only `core` and `alloc`, never the kernel's `kernel` crate.
@@ -1057,25 +1061,28 @@ On a read error or bad checksum the next replica is tried and the bad one is rew
 All kernel-to-kernel messages (tokens, MN, alloc, NSD, data shipping, recovery) share one framing:
 
 ```rust
-#[repr(C)]
-struct RpcHeader {
-    magic: u16,           // 0x5453 "TS"
-    version: u8,          // wire protocol major (§19.6)
-    kind: u8,             // REQUEST, REPLY, ONEWAY, CANCEL
-    service: u16,         // TOK, TOKSRV, MN, ALLOC, NSD, SHIP, RECOV, LOCK, PING
-    op: u16,
-    flags: u32,           // HAS_BULK, PRIORITY_HIGH, IDEMPOTENT
-    xid: u64,             // request id, unique per (src node, boot)
-    src: u32, dst: u32,   // node ids
-    mem_epoch: u64,       // sender's membership epoch
-    role_epoch: u64,
-    body_len: u32,
-    bulk_len: u32,        // payload transferred by RDMA or following the body on TCP
-    crc32c: u32,          // over header + body (bulk separately if DATA_CSUM)
-}   // 64 bytes
+struct RpcHeader {        // byte offset
+    magic: u16,           //  0  0x5453 ("ST" on the wire, little-endian)
+    version: u8,          //  2  wire protocol major (§19.6)
+    kind: u8,             //  3  REQUEST=1, REPLY=2, ONEWAY=3, CANCEL=4
+    service: u16,         //  4  PING=1 TOK=2 TOKREV=3 MN=4 ALLOC=5 NSD=6 SHIP=7 RECOV=8 LOCK=9
+    op: u16,              //  6
+    flags: u32,           //  8  HAS_BULK=1, PRIORITY_HIGH=2, IDEMPOTENT=4, BULK_CSUM=8
+    status: u16,          // 12  TessErr (B.10) of a reply; 0 on all other kinds
+    _rsvd: [u8; 6],       // 14  zero
+    xid: u64,             // 20  request id, unique per (src node, boot)
+    src: u32, dst: u32,   // 28  node ids
+    mem_epoch: u64,       // 36  sender's membership epoch
+    role_epoch: u64,      // 44
+    crc32c: u32,          // 52  over header (this field as zero) + body
+    body_len: u32,        // 56  ≤ 1 MiB
+    bulk_len: u32,        // 60  ≤ 17 MiB; RDMA one-sided or following the body on TCP
+}   // 64 bytes, encoded field by field (no #[repr(C)] casts)
 ```
 
-- Body: `tess-proto` encoding, a fixed little-endian layout per message with a trailing TLV extension area for forward compatibility. No serde in the kernel; encode/decode are generated by a `#[derive(Wire)]` proc macro and fuzzed (§23.2).
+- Frame on TCP: header, body, bulk, then a CRC32C of the bulk if `BULK_CSUM` (`tcpDataCsum`). `HAS_BULK` is set iff `bulk_len > 0`. A receiver validates magic, version, kind, service, reserved bits/bytes and both lengths as soon as the 64 header bytes arrive, before buffering the body.
+- Replies carry their status in the header; a non-`OK` reply body is `ErrInfo { hint_node: u32, hint_epochs: Epochs }` (where to retry: new MN, leader, server). `CANCEL` frames reuse the request's `xid` and have no body.
+- Body: `tess-proto` encoding (B.1), a fixed little-endian layout per message followed by a TLV extension area for forward compatibility: records `{type: u16, len: u16, value}` up to the end of the body; bit 15 of `type` marks a *critical* extension, which a receiver that does not know it must reject (`ERR_PROTO`); unknown non-critical extensions are skipped. No serde in the kernel; encode/decode are generated by a `#[derive(Wire)]` proc macro (`tess-wire-derive`) and fuzzed (§23.2). Decoding also checks message invariants (mode legal for the key kind, ranges only on `Range` keys, `desired ⊇ required`, batch limits), so `tess-core` only sees well-formed messages.
 - Each service has a dedicated set of *credits* per peer (max outstanding requests) so token traffic is never starved by bulk NSD traffic: TOK/TOKSRV/MN/RECOV high priority with reserved credits; NSD/SHIP normal priority.
 - Timeouts: per op class; on timeout, the request is retried on another path/connection once, then reported to `tesserad` as a peer health event (§12.3).
 
@@ -1568,7 +1575,7 @@ Block size per pool, subblocks per block, inode size, directory block size, `max
 
 - **Token protocol**: TLA+ spec (`spec/tokens.tla`) covering acquire/revoke/relinquish/TS failover/node failure with ≥ 3 nodes and 2 keys; invariant: no two nodes hold conflicting tokens on any key; liveness under fair scheduling. Mode compatibility matrix tested exhaustively from `tok/modes.rs`.
 - **Recovery**: TLA+ spec for lease + fence + replay ordering; invariant: no write from a removed node lands after replay begins.
-- **Fuzzing** (`cargo fuzz`, continuous): block decoders, journal page parser, RPC decoders, policy bytecode verifier, directory block parser. Kernel side: syzkaller descriptions for `ioctl`s and mount options.
+- **Fuzzing** (`cargo fuzz`, continuous; targets in `fuzz/`): `format_decode` (all fixed on-disk decoders), `journal_page`, `dir_block` (parser and in-place mutators on hostile blocks), `rpc_frame` (raw TCP stream → frames → bodies, accepted bodies must re-encode canonically), `rpc_roundtrip` (structured `Arbitrary` messages through encode/frame/parse/decode), later the policy bytecode verifier. Fuzz campaigns run on the test VMs (§23.3). Kernel side: syzkaller descriptions for `ioctl`s and mount options.
 - Kernel builds with `CONFIG_PROVE_LOCKING`, `KASAN`, `KCSAN`, `UBSAN` in CI; lock order table checked against lockdep.
 
 ### 23.3 VM cluster testing
@@ -1671,7 +1678,7 @@ When a directory's `DirBlock` tokens ping-pong at > `hotDirRevokeRate` (default 
 
 ## Appendix B. Message Catalog
 
-All messages use `RpcHeader` (§11.2). Columns: **Svc/Op** = `service`/`op` code; **Dir** = direction; **Idem** = idempotent (safe to resend after timeout without reply cache); **Pri** = priority class (H high, N normal); **TO** = default timeout before one retry. Errors are `TessErr` codes (B.10).
+All messages use `RpcHeader` (§11.2). A reply is sent with the request's `service`/`op`, `kind = REPLY` and the same `xid`; ops listed as "reply to" are therefore not separate op codes. The catalog is implemented in `crates/tess-proto/src/catalog.rs` (43 ops). Columns: **Svc/Op** = `service`/`op` code; **Dir** = direction; **Idem** = idempotent (safe to resend after timeout without reply cache); **Pri** = priority class (H high, N normal); **TO** = default timeout before one retry. Errors are `TessErr` codes (B.10).
 
 ### B.1 Common types
 
@@ -1688,7 +1695,7 @@ struct BlockImageRef {                            // inline (TCP) or remote (RDM
 }
 ```
 
-All variable-length fields are `u32 len + bytes`, vectors are `u32 count + elements`, max body 1 MiB (larger payloads go in bulk).
+Encoding rules (`tess-proto::wire`): fields in declaration order with no padding; integers little-endian; `bool` is one byte 0/1; `Option<T>` is a `u8` tag 0/1 then `T`; enums are a `u8` tag (the explicit discriminant, otherwise declaration order from 0) then the variant's fields; variable-length fields are `u32 len + bytes`, vectors are `u32 count + elements`; `DiskAddr`, `BlockPtr` and `Ts` use their on-disk encodings (§7.1) and validation. Max body 1 MiB (larger payloads go in bulk). Decoders reject a count unless `count × min_size(element)` fits in the remaining bytes, so a hostile length can never cause a large allocation; all allocation is fallible. Accepted encodings are canonical: re-encoding yields the same bytes (checked by fuzzing). Wire-level `TokenKey` tags follow the order of §8.1.1 (`Inode`=0 … `Flock`=10); `Mode` tags are `NL`=0, `RO`=1, `XW`=2, `SHIP`=3, `rs`=4, `ws`=5, `rx`=6, `xw`=7. `BlockImageRef` is `{loc: Inline{bulk_off: u32} | Rdma{rkey: u32, raddr: u64}, len: u32, crc32c: u32}`. Golden frames are in `crates/tess-proto/tests/vectors/`.
 
 ### B.2 PING service (svc 1)
 
@@ -1705,7 +1712,7 @@ All variable-length fields are `u32 len + bytes`, vectors are `u32 count + eleme
 | Op | Name | Dir | Idem | Pri | TO | Notes |
 |---|---|---|---|---|---|---|
 | 1 | `TokAcquire` | client→TS | yes (by `req_id`) | H | 2 s | §8.2.1; may include `revoke_replies: Vec<TokRevokeReply>` on second round |
-| 2 | `TokGrant` | TS→client | — | H | — | reply to 1 |
+| 2 | — | | | | | reserved: `TokGrant` is the `REPLY` of op 1 (and of op 7), not a separate op |
 | 3 | `TokRelinquish` | client→TS | yes | H | 2 s | batched, ≤ 1024 keys |
 | 4 | `TokShrink` | TS→client | yes | H | 5 s | `{target_count, key_types_mask}`; reply `{released: u32}` |
 | 5 | `TokReport` | TS→client | yes | H | 10 s | `{partition, cursor}`; reply streamed `{tokens: Vec<(TokenKey, Mode, Vec<Range64>, seq)>, next_cursor}` |
@@ -1725,8 +1732,8 @@ TS-side rules:
 | Op | Name | Dir | Idem | Pri | TO | Notes |
 |---|---|---|---|---|---|---|
 | 1 | `TokRevoke` | requester→holder | yes (by `ticket`) | H | `deadline_ms` | §8.2.1 |
-| 2 | `TokRevokeReply` | holder→requester | — | H | — | carries `kept_mode`, `kept` ranges and optional `BlockImageRef` |
-| 3 | `TokFetchImage` | requester→holder | yes | H | 2 s | RDMA-less fallback: fetch block image referenced by an `INLINE` handle too big for the reply |
+| 2 | — | | | | | reserved: `TokRevokeReply` is the `REPLY` of op 1; carries `kept_mode`, `kept` ranges, `seq` and optional `BlockImageRef` |
+| 3 | `TokFetchImage` | requester→holder | yes | H | 2 s | RDMA-less fallback: fetch block image referenced by an `INLINE` handle too big for the reply; image returned in the reply bulk |
 
 Holder rules: a repeated `TokRevoke` with the same ticket returns the cached reply. A holder that already gave up the token answers with `kept_mode = NL` (not an error). A holder receiving a revoke while itself requesting the same key handles the revoke first (no hold-and-wait across nodes).
 
@@ -1735,7 +1742,7 @@ Holder rules: a repeated `TokRevoke` with the same ticket returns the cached rep
 | Op | Name | Dir | Idem | Pri | TO | Body |
 |---|---|---|---|---|---|---|
 | 1 | `MnUpdate` | writer→MN | yes by `(node, ino, seq)` | H | 2 s | `{ino, gen, delta: InodeDelta, flags: SYNC}` |
-| 2 | `MnUpdateAck` | MN→writer | — | H | — | `{ino, seq, committed_lsn}` |
+| 2 | — | | | | | reserved: `MnUpdateAck {ino, seq, committed_lsn}` is the `REPLY` of op 1 |
 | 3 | `MnGetattr` | any→MN | yes | H | 1 s | `{ino, gen, want_mask}` → `{attrs, change_count}` |
 | 4 | `MnReadPtrs` | any→MN | yes | H | 2 s | `{ino, logical_start, count}` → `{ptrs: Vec<BlockPtr>}` (for readers missing indirect blocks the MN has dirty) |
 | 5 | `MnSetattr` | holder of `xw`→MN | no (reply cache) | H | 2 s | truncate/utimes/chmod via MN when requester isn't MN |
@@ -1750,7 +1757,7 @@ Writers keep each delta until `MnUpdateAck` with `committed_lsn` is received; on
 |---|---|---|---|---|---|---|
 | 1 | `AllocWant` | node→AM | yes | H | 2 s | `{pool, need_full, need_sub, prefer_disks: Vec<u32>, urgent}` → `{regions: Vec<u32>}` or `ERR_NOSPC` |
 | 2 | `AllocReport` | node→AM | yes (absolute counters per report seq) | N | 5 s | `{pool, region, seq, free_full: Vec<u32>, free_sub}` |
-| 3 | `AllocHints` | AM→all | yes | N | — | oneway `{gen, owners: CompressedMap<region, NodeId>}` |
+| 3 | `AllocHints` | AM→all | yes | N | — | oneway `{gen, owners: Vec<(first_region, count, NodeId)>}` (run-length map) |
 | 4 | `AllocFree` | node→owner | no (reply cache) | N | 5 s | `{pool, region, addrs: Vec<(DiskAddr, nsub)>}` |
 | 5 | `AllocRelease` | AM→owner | yes | N | 5 s | ask owner to relinquish idle region `{pool, region}` |
 | 6 | `InoWant` | node→AM | yes | H | 2 s | `{fileset, count}` → `{regions}` |
@@ -1792,7 +1799,7 @@ Server-side checks on every request, in order: `mem_epoch ≥ server epoch` (els
 | 8/4 | `RecovResendDeltas` | new MN→all | yes | H | 5 s | `{inos: Vec<Ino>}` asks writers to resend unacked deltas |
 | 8/5 | `SnapBarrier` | FSM→all | yes | H | 30 s | `{fileset, snap_id, phase: QUIESCE|RESUME}` |
 | 9/1 | `LockReq` | node→lock home | no (reply cache) | H | 2 s | `{ino, owner, type, start, len, wait}` |
-| 9/2 | `LockGrant` | lock home→node | — | H | — | reply / async grant for `F_SETLKW` |
+| 9/2 | `LockGrant` | lock home→node | — | H | — | oneway async grant for a waiting `F_SETLKW`; the same body is the `REPLY` of 9/1 |
 | 9/3 | `LockCancel` | node→lock home | yes | H | 2 s | signal interrupted `F_SETLKW` |
 | 9/4 | `LockReclaim` | node→new home | yes | H | 5 s | `{ino, locks: Vec<HeldLock>}` during grace |
 

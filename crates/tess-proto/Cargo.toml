@@ -1,0 +1,22 @@
+[package]
+name = "tess-proto"
+description = "Tessera kernel wire protocol: RPC framing and message catalog (no_std + alloc)"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Derive `arbitrary::Arbitrary` on every message (tests and fuzzing only).
+arbitrary = ["dep:arbitrary", "tess-format/arbitrary"]
+
+[dependencies]
+tess-format = { path = "../tess-format" }
+tess-wire-derive = { path = "../tess-wire-derive" }
+arbitrary = { version = "=1.4.2", features = ["derive"], optional = true }
+
+[dev-dependencies]
+proptest = "=1.12.0"
+tess-proto = { path = ".", features = ["arbitrary"] }

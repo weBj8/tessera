@@ -115,3 +115,31 @@ impl Fixed for BlockPtr {
         Ok(p)
     }
 }
+
+// Fuzzing only: generate structurally valid values so round-trip properties
+// exercise real encodings instead of stopping at validation.
+#[cfg(feature = "arbitrary")]
+impl<'a> arbitrary::Arbitrary<'a> for DiskAddr {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        let disk = u32::arbitrary(u)?;
+        let sub = if disk == 0 { 0 } else { u64::arbitrary(u)? };
+        Ok(Self { disk, sub })
+    }
+}
+
+#[cfg(feature = "arbitrary")]
+impl<'a> arbitrary::Arbitrary<'a> for BlockPtr {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        let addr = <[DiskAddr; MAX_REPL]>::arbitrary(u)?;
+        let mut p = Self {
+            addr,
+            nsub: 0,
+            flags: 0,
+        };
+        if !p.is_hole() {
+            p.nsub = u16::arbitrary(u)?.max(1);
+            p.flags = u16::arbitrary(u)? & ptr_flags::ALL;
+        }
+        Ok(p)
+    }
+}

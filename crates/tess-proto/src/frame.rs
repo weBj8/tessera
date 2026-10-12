@@ -1,0 +1,343 @@
+//! RPC framing (§11.2).
+//!
+//! A frame is a 64-byte [`RpcHeader`], `body_len` bytes of body and
+//! `bulk_len` bytes of bulk payload. On TCP the bulk follows the body in the
+//! stream; with [`flags::BULK_CSUM`] a 4-byte CRC32C of the bulk follows the
+//! bulk. On RDMA the bulk moves by one-sided operations and only header and
+//! body travel in the SEND.
+//!
+//! The header CRC32C covers the header (with the CRC field taken as zero)
+//! and the body. Header fields are validated before the body is read, so a
+//! receiver can reject a hostile `body_len` without buffering it.
+
+use alloc::vec::Vec;
+use tess_format::crc::{crc32c_skip, crc32c_update};
+
+use crate::wire::WireError;
+use crate::{MAX_BODY, MAX_BULK, PROTO_VERSION, TessErr};
+
+/// Header magic: `"TS"` little-endian.
+pub const MAGIC: u16 = 0x5453;
+/// Encoded header size.
+pub const HEADER_SIZE: usize = 64;
+/// Offset of `crc32c` inside the header.
+const CRC_OFF: usize = 52;
+
+/// Frame kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+#[repr(u8)]
+pub enum Kind {
+    Request = 1,
+    Reply = 2,
+    Oneway = 3,
+    /// Cancel the request with the same `xid`; empty body, no reply.
+    Cancel = 4,
+}
+
+impl Kind {
+    fn from_u8(v: u8) -> Result<Self, WireError> {
+        Ok(match v {
+            1 => Self::Request,
+            2 => Self::Reply,
+            3 => Self::Oneway,
+            4 => Self::Cancel,
+            _ => return Err(WireError::BadEnum),
+        })
+    }
+}
+
+/// Service codes (Appendix B).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+#[repr(u16)]
+pub enum Svc {
+    Ping = 1,
+    Tok = 2,
+    TokRev = 3,
+    Mn = 4,
+    Alloc = 5,
+    Nsd = 6,
+    Ship = 7,
+    Recov = 8,
+    Lock = 9,
+}
+
+impl Svc {
+    pub fn from_u16(v: u16) -> Result<Self, WireError> {
+        Ok(match v {
+            1 => Self::Ping,
+            2 => Self::Tok,
+            3 => Self::TokRev,
+            4 => Self::Mn,
+            5 => Self::Alloc,
+            6 => Self::Nsd,
+            7 => Self::Ship,
+            8 => Self::Recov,
+            9 => Self::Lock,
+            _ => return Err(WireError::UnknownOp),
+        })
+    }
+
+    /// High-priority services get reserved credits (§11.2).
+    pub fn high_priority(self) -> bool {
+        !matches!(self, Self::Nsd | Self::Ship | Self::Alloc)
+    }
+}
+
+/// `RpcHeader.flags` bits.
+pub mod flags {
+    /// `bulk_len` bytes of bulk accompany the frame.
+    pub const HAS_BULK: u32 = 1 << 0;
+    pub const PRIORITY_HIGH: u32 = 1 << 1;
+    /// Safe to resend without the reply cache.
+    pub const IDEMPOTENT: u32 = 1 << 2;
+    /// A CRC32C of the bulk follows the bulk on TCP (`tcpDataCsum`).
+    pub const BULK_CSUM: u32 = 1 << 3;
+    pub const ALL: u32 = HAS_BULK | PRIORITY_HIGH | IDEMPOTENT | BULK_CSUM;
+}
+
+/// The 64-byte frame header.
+///
+/// ```text
+///  0 magic u16      2 version u8   3 kind u8     4 service u16   6 op u16
+///  8 flags u32     12 status u16  14 _rsvd [6]  20 xid u64
+/// 28 src u32       32 dst u32     36 mem_epoch u64               44 role_epoch u64
+/// 52 crc32c u32    56 body_len u32               60 bulk_len u32
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+pub struct RpcHeader {
+    pub version: u8,
+    pub kind: Kind,
+    pub service: Svc,
+    pub op: u16,
+    pub flags: u32,
+    /// `TessErr` of a reply (B.10); `OK` on every other kind.
+    pub status: TessErr,
+    pub xid: u64,
+    pub src: u32,
+    pub dst: u32,
+    pub mem_epoch: u64,
+    pub role_epoch: u64,
+    pub body_len: u32,
+    pub bulk_len: u32,
+}
+
+impl RpcHeader {
+    pub fn new(kind: Kind, service: Svc, op: u16, xid: u64, src: u32, dst: u32) -> Self {
+        Self {
+            version: PROTO_VERSION,
+            kind,
+            service,
+            op,
+            flags: if service.high_priority() {
+                flags::PRIORITY_HIGH
+            } else {
+                0
+            },
+            status: TessErr::Ok,
+            xid,
+            src,
+            dst,
+            mem_epoch: 0,
+            role_epoch: 0,
+            body_len: 0,
+            bulk_len: 0,
+        }
+    }
+
+    /// Encode with `crc32c` computed over header and `body`.
+    pub fn encode(&self, body: &[u8]) -> [u8; HEADER_SIZE] {
+        let mut h = [0u8; HEADER_SIZE];
+        let fields: [&[u8]; 14] = [
+            &MAGIC.to_le_bytes(),
+            &[self.version, self.kind as u8],
+            &(self.service as u16).to_le_bytes(),
+            &self.op.to_le_bytes(),
+            &self.flags.to_le_bytes(),
+            &(self.status as u16).to_le_bytes(),
+            &[0; 6],
+            &self.xid.to_le_bytes(),
+            &self.src.to_le_bytes(),
+            &self.dst.to_le_bytes(),
+            &self.mem_epoch.to_le_bytes(),
+            &self.role_epoch.to_le_bytes(),
+            &[0; 4], // crc placeholder
+            &self.body_len.to_le_bytes(),
+        ];
+        let mut pos = 0;
+        for f in fields
+            .iter()
+            .chain(core::iter::once(&&self.bulk_len.to_le_bytes()[..]))
+        {
+            if let Some(d) = h.get_mut(pos..pos + f.len()) {
+                d.copy_from_slice(f);
+            }
+            pos += f.len();
+        }
+        let crc = crc32c_update(crc32c_skip(&h, CRC_OFF), body);
+        if let Some(d) = h.get_mut(CRC_OFF..CRC_OFF + 4) {
+            d.copy_from_slice(&crc.to_le_bytes());
+        }
+        h
+    }
+
+    /// Decode and validate header fields (not the CRC, which needs the body).
+    pub fn decode(h: &[u8; HEADER_SIZE]) -> Result<Self, WireError> {
+        let mut r = crate::wire::Dec::new(h);
+        if r.u16()? != MAGIC {
+            return Err(WireError::BadMagic);
+        }
+        let version = r.u8()?;
+        if version != PROTO_VERSION {
+            return Err(WireError::BadVersion);
+        }
+        let kind = Kind::from_u8(r.u8()?)?;
+        let service = Svc::from_u16(r.u16()?)?;
+        let op = r.u16()?;
+        let flags = r.u32()?;
+        let status = TessErr::from_u16(r.u16()?)?;
+        if r.take(6)?.iter().any(|b| *b != 0) || flags & !flags::ALL != 0 {
+            return Err(WireError::NonZeroReserved);
+        }
+        let xid = r.u64()?;
+        let src = r.u32()?;
+        let dst = r.u32()?;
+        let mem_epoch = r.u64()?;
+        let role_epoch = r.u64()?;
+        let _crc = r.u32()?;
+        let body_len = r.u32()?;
+        let bulk_len = r.u32()?;
+        let hdr = Self {
+            version,
+            kind,
+            service,
+            op,
+            flags,
+            status,
+            xid,
+            src,
+            dst,
+            mem_epoch,
+            role_epoch,
+            body_len,
+            bulk_len,
+        };
+        hdr.check()?;
+        Ok(hdr)
+    }
+
+    /// Cross-field invariants shared by encoder and decoder.
+    pub fn check(&self) -> Result<(), WireError> {
+        if self.body_len as usize > MAX_BODY || self.bulk_len as usize > MAX_BULK {
+            return Err(WireError::TooLarge);
+        }
+        let has_bulk = self.flags & flags::HAS_BULK != 0;
+        if has_bulk != (self.bulk_len != 0) || (!has_bulk && self.flags & flags::BULK_CSUM != 0) {
+            return Err(WireError::Invalid);
+        }
+        if self.kind != Kind::Reply && self.status != TessErr::Ok {
+            return Err(WireError::Invalid);
+        }
+        if self.kind == Kind::Cancel && (self.body_len != 0 || has_bulk) {
+            return Err(WireError::Invalid);
+        }
+        Ok(())
+    }
+
+    /// Bytes on a TCP stream after the header.
+    pub fn tail_len(&self) -> usize {
+        let csum = if self.flags & flags::BULK_CSUM != 0 {
+            4
+        } else {
+            0
+        };
+        self.body_len as usize + self.bulk_len as usize + csum
+    }
+}
+
+fn header_crc(h: &[u8; HEADER_SIZE]) -> u32 {
+    let mut a = [0u8; 4];
+    if let Some(s) = h.get(CRC_OFF..CRC_OFF + 4) {
+        a.copy_from_slice(s);
+    }
+    u32::from_le_bytes(a)
+}
+
+/// One decoded frame borrowing body and bulk from the input buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame<'a> {
+    pub header: RpcHeader,
+    pub body: &'a [u8],
+    pub bulk: &'a [u8],
+}
+
+/// Result of [`parse`] on a partial stream buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Parsed<'a> {
+    /// At least this many more bytes are needed.
+    Need(usize),
+    /// A complete frame occupying the first `used` bytes.
+    Frame { frame: Frame<'a>, used: usize },
+}
+
+/// Parse one frame from the front of a TCP receive buffer.
+///
+/// Rejects a bad header as soon as its 64 bytes are present, before the
+/// body arrives. Verifies header CRC and, with `BULK_CSUM`, the bulk CRC.
+pub fn parse(buf: &[u8]) -> Result<Parsed<'_>, WireError> {
+    let Some(hb) = buf.get(..HEADER_SIZE) else {
+        return Ok(Parsed::Need(HEADER_SIZE - buf.len()));
+    };
+    let mut h = [0u8; HEADER_SIZE];
+    h.copy_from_slice(hb);
+    let header = RpcHeader::decode(&h)?;
+    let total = HEADER_SIZE + header.tail_len();
+    if buf.len() < total {
+        return Ok(Parsed::Need(total - buf.len()));
+    }
+    let body_end = HEADER_SIZE + header.body_len as usize;
+    let bulk_end = body_end + header.bulk_len as usize;
+    let body = buf.get(HEADER_SIZE..body_end).ok_or(WireError::Truncated)?;
+    let bulk = buf.get(body_end..bulk_end).ok_or(WireError::Truncated)?;
+    if crc32c_update(crc32c_skip(&h, CRC_OFF), body) != header_crc(&h) {
+        return Err(WireError::BadCrc);
+    }
+    if header.flags & flags::BULK_CSUM != 0 {
+        let c = buf.get(bulk_end..total).ok_or(WireError::Truncated)?;
+        let mut a = [0u8; 4];
+        a.copy_from_slice(c);
+        if crc32c_update(0, bulk) != u32::from_le_bytes(a) {
+            return Err(WireError::BadCrc);
+        }
+    }
+    Ok(Parsed::Frame {
+        frame: Frame { header, body, bulk },
+        used: total,
+    })
+}
+
+/// Build a complete TCP frame. `body_len`, `bulk_len` and `HAS_BULK` are
+/// set from the arguments.
+pub fn build(mut header: RpcHeader, body: &[u8], bulk: &[u8]) -> Result<Vec<u8>, WireError> {
+    header.body_len = u32::try_from(body.len()).map_err(|_| WireError::TooLarge)?;
+    header.bulk_len = u32::try_from(bulk.len()).map_err(|_| WireError::TooLarge)?;
+    if bulk.is_empty() {
+        header.flags &= !(flags::HAS_BULK | flags::BULK_CSUM);
+    } else {
+        header.flags |= flags::HAS_BULK;
+    }
+    header.check()?;
+    let h = header.encode(body);
+    let mut out = Vec::new();
+    out.try_reserve_exact(HEADER_SIZE + header.tail_len())
+        .map_err(|_| WireError::NoMem)?;
+    out.extend_from_slice(&h);
+    out.extend_from_slice(body);
+    out.extend_from_slice(bulk);
+    if header.flags & flags::BULK_CSUM != 0 {
+        out.extend_from_slice(&crc32c_update(0, bulk).to_le_bytes());
+    }
+    Ok(out)
+}

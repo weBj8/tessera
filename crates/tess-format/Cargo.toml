@@ -8,6 +8,13 @@ version.workspace = true
 [lints]
 workspace = true
 
+[features]
+# `arbitrary::Arbitrary` for structures embedded in wire messages (fuzzing).
+arbitrary = ["dep:arbitrary"]
+
+[dependencies]
+arbitrary = { version = "=1.4.2", features = ["derive"], optional = true }
+
 [dev-dependencies]
 proptest = "=1.12.0"
 siphasher = "=1.0.1"

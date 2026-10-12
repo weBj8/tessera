@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/tess-format"]
+members = ["crates/tess-format", "crates/tess-proto", "crates/tess-wire-derive"]
+exclude = ["fuzz"]
 
 [workspace.package]
 edition = "2024"

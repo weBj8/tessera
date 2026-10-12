@@ -1,0 +1,44 @@
+//! Tessera kernel wire protocol (architecture §11.2, Appendix B).
+//!
+//! `no_std` + `alloc`, no `unsafe`, no panics on data-dependent paths. The
+//! same crate is linked into the kernel module (through `tess-kabi`) and
+//! into `tesserad`/tools, so both sides parse frames with identical code.
+//!
+//! Layers:
+//! - [`wire`]: primitive encoding and the [`wire::Wire`] trait, derived for
+//!   message structs by `#[derive(Wire)]` (`tess-wire-derive`).
+//! - [`frame`]: the 64-byte [`frame::RpcHeader`], CRC32C and TCP stream
+//!   framing.
+//! - [`types`], [`msg`]: common types and message bodies.
+//! - [`catalog`]: `(service, op, kind)` → body type, TLV extensions.
+
+#![no_std]
+
+extern crate alloc;
+// The `arbitrary` derive (tests/fuzzing only) expands to `::std` paths.
+#[cfg(feature = "arbitrary")]
+extern crate std;
+// Lets `#[derive(Wire)]` refer to `::tess_proto` from inside this crate.
+extern crate self as tess_proto;
+
+pub mod catalog;
+pub mod frame;
+pub mod msg;
+pub mod types;
+pub mod wire;
+
+pub use catalog::{Body, Message, Op};
+pub use frame::{Kind, RpcHeader, Svc};
+pub use types::TessErr;
+pub use wire::{Wire, WireError};
+
+/// Wire protocol major version (§19.6). Peers negotiate `[proto_min,
+/// proto_max]` in `Hello`; frames carry the negotiated major.
+pub const PROTO_VERSION: u8 = 1;
+
+/// Maximum body size (B.1).
+pub const MAX_BODY: usize = 1 << 20;
+
+/// Maximum bulk payload per frame: one 16 MiB block (largest pool block
+/// size, §7.6) plus 1 MiB of headroom for batched small I/O.
+pub const MAX_BULK: usize = 17 << 20;

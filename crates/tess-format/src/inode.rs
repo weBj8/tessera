@@ -66,6 +66,16 @@ impl Fixed for Ts {
     }
 }
 
+#[cfg(feature = "arbitrary")]
+impl<'a> arbitrary::Arbitrary<'a> for Ts {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        Ok(Self {
+            sec: i64::arbitrary(u)?,
+            nsec: u.int_in_range(0..=999_999_999)?,
+        })
+    }
+}
+
 /// Fixed 256-byte part of an inode record.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DiskInode {

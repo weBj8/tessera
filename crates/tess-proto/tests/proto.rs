@@ -1,0 +1,438 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+use arbitrary::{Arbitrary, Unstructured};
+use proptest::prelude::*;
+use tess_format::addr::{BlockPtr, DiskAddr};
+use tess_format::inode::Ts;
+use tess_proto::catalog::{self, Body, EXT_CRITICAL, Op};
+use tess_proto::frame::{self, HEADER_SIZE, Kind, Parsed, RpcHeader, Svc, flags};
+use tess_proto::msg::*;
+use tess_proto::types::*;
+use tess_proto::wire::{Bytes, Wire, WireError};
+
+fn header(kind: Kind, op: Op) -> RpcHeader {
+    let (svc, code) = op.code();
+    let mut h = RpcHeader::new(kind, svc, code, 0x1122_3344_5566_7788, 7, 9);
+    h.mem_epoch = 5;
+    h.role_epoch = 6;
+    h
+}
+
+fn sample_acquire() -> Body {
+    Body::TokAcquire(TokAcquire {
+        req_id: 42,
+        epochs: Epochs { mem: 5, role: 6 },
+        flags: acq_flags::WITH_DATA,
+        keys: vec![
+            TokReq {
+                key: TokenKey::Inode { ino: 1024 },
+                mode: Mode::InoWs,
+                required: Range64::FULL,
+                desired: Range64::FULL,
+            },
+            TokReq {
+                key: TokenKey::Range { ino: 1024 },
+                mode: Mode::Xw,
+                required: Range64 {
+                    start: 0,
+                    end: 4096,
+                },
+                desired: Range64 {
+                    start: 0,
+                    end: u64::MAX,
+                },
+            },
+        ],
+        revoke_replies: vec![],
+    })
+}
+
+fn sample_update() -> Body {
+    let p = BlockPtr {
+        addr: [DiskAddr::new(1, 64), DiskAddr::new(2, 64), DiskAddr::NULL],
+        nsub: 32,
+        flags: 0,
+    };
+    Body::MnUpdate(MnUpdate {
+        ino: 1024,
+        generation: 3,
+        delta: InodeDelta {
+            max_size: 1 << 20,
+            max_mtime: Ts {
+                sec: 1_700_000_000,
+                nsec: 5,
+            },
+            ctime: Ts {
+                sec: 1_700_000_000,
+                nsec: 5,
+            },
+            nsub_delta: 32,
+            new_ptrs: vec![(0, p)],
+            seq: 1,
+        },
+        flags: MN_SYNC,
+    })
+}
+
+fn sample_write() -> Body {
+    Body::NsdWrite(NsdWrite {
+        nsd_id: [0xab; 16],
+        sector: 2048,
+        nsect: 8,
+        flags: nsd_flags::FUA,
+        class: IoClass::Journal,
+        data: DataLoc::Tcp,
+        data_crc: tess_format::crc::crc32c(&[0x5a; 4096]),
+    })
+}
+
+fn frame_of(body: &Body, bulk: &[u8]) -> Vec<u8> {
+    let h = catalog::header_for(body, 1, 7, 9).unwrap();
+    catalog::encode_frame(h, body, bulk).unwrap()
+}
+
+#[test]
+fn header_layout() {
+    let mut h = header(Kind::Request, Op::Ping);
+    h.flags |= flags::IDEMPOTENT;
+    h.body_len = 8;
+    let b = h.encode(&[0; 8]);
+    assert_eq!(b.len(), HEADER_SIZE);
+    assert_eq!(&b[0..2], b"ST"); // 0x5453 little-endian
+    assert_eq!(b[2], tess_proto::PROTO_VERSION);
+    assert_eq!(b[3], Kind::Request as u8);
+    assert_eq!(u16::from_le_bytes([b[4], b[5]]), Svc::Ping as u16);
+    assert_eq!(u16::from_le_bytes([b[6], b[7]]), 2);
+    assert_eq!(&b[20..28], &0x1122_3344_5566_7788u64.to_le_bytes());
+    assert_eq!(&b[28..32], &7u32.to_le_bytes());
+    assert_eq!(&b[32..36], &9u32.to_le_bytes());
+    assert_eq!(&b[36..44], &5u64.to_le_bytes());
+    assert_eq!(&b[44..52], &6u64.to_le_bytes());
+    assert_eq!(&b[56..60], &8u32.to_le_bytes());
+    assert_eq!(RpcHeader::decode(&b).unwrap(), h);
+}
+
+#[test]
+fn header_rejects_bad_fields() {
+    let h = header(Kind::Request, Op::Ping).encode(&[]);
+    let bad = |off: usize, v: u8, e: WireError| {
+        let mut b = h;
+        b[off] = v;
+        assert_eq!(RpcHeader::decode(&b), Err(e), "offset {off}");
+    };
+    bad(0, 0, WireError::BadMagic);
+    bad(2, 2, WireError::BadVersion);
+    bad(3, 9, WireError::BadEnum);
+    bad(4, 99, WireError::UnknownOp);
+    bad(11, 0x80, WireError::NonZeroReserved); // unknown flag
+    bad(15, 1, WireError::NonZeroReserved); // reserved bytes
+    bad(12, 1, WireError::Invalid); // status on a request
+    bad(59, 0x10, WireError::TooLarge); // body_len > 1 MiB
+    bad(60, 1, WireError::Invalid); // bulk without HAS_BULK
+}
+
+#[test]
+fn stream_parse_incremental_and_crc() {
+    let bulk = vec![0x5a; 4096];
+    let mut h = catalog::header_for(&sample_write(), 77, 1, 2).unwrap();
+    h.flags |= flags::BULK_CSUM;
+    let wire = catalog::encode_frame(h, &sample_write(), &bulk).unwrap();
+    let mut stream = wire.clone();
+    stream.extend_from_slice(&frame_of(&sample_acquire(), &[]));
+
+    // Feed byte by byte: every prefix shorter than the frame asks for more.
+    for n in 0..wire.len() {
+        match frame::parse(&stream[..n]).unwrap() {
+            Parsed::Need(k) => assert!(k > 0 && n + k <= wire.len()),
+            Parsed::Frame { .. } => panic!("frame from {n} bytes"),
+        }
+    }
+    let Parsed::Frame { frame: f, used } = frame::parse(&stream).unwrap() else {
+        panic!()
+    };
+    assert_eq!(used, wire.len());
+    let m = catalog::decode_frame(&f).unwrap();
+    assert_eq!(m.op, Op::NsdWrite);
+    assert_eq!(m.body, Some(sample_write()));
+    assert_eq!(m.bulk, &bulk[..]);
+    let Parsed::Frame { frame: f2, .. } = frame::parse(&stream[used..]).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        catalog::decode_frame(&f2).unwrap().body,
+        Some(sample_acquire())
+    );
+
+    // Any single bit flip in header, body or bulk is detected.
+    for i in 0..wire.len() {
+        for bit in [0u8, 3, 7] {
+            let mut c = wire.clone();
+            c[i] ^= 1 << bit;
+            match frame::parse(&c) {
+                Ok(Parsed::Frame { frame, .. }) => panic!("flip {i}.{bit} accepted: {frame:?}"),
+                Ok(Parsed::Need(_)) | Err(_) => {}
+            }
+        }
+    }
+}
+
+#[test]
+fn errors_and_cancel() {
+    // Error reply: status in header, ErrInfo body.
+    let mut h = header(Kind::Reply, Op::MnUpdate);
+    h.status = TessErr::NotMetanode;
+    let body = Body::Error(ErrInfo {
+        hint_node: 3,
+        hint_epochs: Epochs { mem: 5, role: 7 },
+    });
+    let w = catalog::encode_frame(h, &body, &[]).unwrap();
+    let Parsed::Frame { frame: f, .. } = frame::parse(&w).unwrap() else {
+        panic!()
+    };
+    let m = catalog::decode_frame(&f).unwrap();
+    assert_eq!(m.header.status, TessErr::NotMetanode);
+    assert_eq!(m.body, Some(body));
+
+    // Error body with Ok status is refused at encode.
+    let h = header(Kind::Reply, Op::MnUpdate);
+    assert!(
+        catalog::encode_frame(
+            h,
+            &Body::Error(ErrInfo {
+                hint_node: 0,
+                hint_epochs: Epochs::default()
+            }),
+            &[]
+        )
+        .is_err()
+    );
+
+    // Request body sent as oneway, or reply type under the wrong op.
+    let h = header(Kind::Oneway, Op::TokAcquire);
+    assert_eq!(
+        catalog::encode_frame(h, &sample_acquire(), &[]),
+        Err(WireError::UnknownOp)
+    );
+    let h = header(Kind::Reply, Op::TokRelinquish);
+    let w = frame::build(h, &sample_acquire().encode().unwrap(), &[]).unwrap();
+    let Parsed::Frame { frame: f, .. } = frame::parse(&w).unwrap() else {
+        panic!()
+    };
+    assert!(catalog::decode_frame(&f).is_err());
+
+    // Cancel carries no body.
+    let h = header(Kind::Cancel, Op::TokAcquire);
+    let w = frame::build(h, &[], &[]).unwrap();
+    let Parsed::Frame { frame: f, .. } = frame::parse(&w).unwrap() else {
+        panic!()
+    };
+    assert_eq!(catalog::decode_frame(&f).unwrap().body, None);
+    assert_eq!(frame::build(h, &[1], &[]), Err(WireError::Invalid));
+}
+
+#[test]
+fn extensions() {
+    let b = sample_acquire();
+    let mut body = b.encode().unwrap();
+    catalog::push_ext(&mut body, 0x0001, b"ignored").unwrap();
+    let h = header(Kind::Request, Op::TokAcquire);
+    let w = frame::build(h, &body, &[]).unwrap();
+    let Parsed::Frame { frame: f, .. } = frame::parse(&w).unwrap() else {
+        panic!()
+    };
+    let m = catalog::decode_frame(&f).unwrap();
+    assert_eq!(m.body, Some(b.clone()));
+    assert!(m.exts.is_empty());
+
+    catalog::push_ext(&mut body, EXT_CRITICAL | 2, b"").unwrap();
+    let w = frame::build(h, &body, &[]).unwrap();
+    let Parsed::Frame { frame: f, .. } = frame::parse(&w).unwrap() else {
+        panic!()
+    };
+    assert_eq!(catalog::decode_frame(&f), Err(WireError::CriticalExt));
+
+    let mut body = b.encode().unwrap();
+    body.extend_from_slice(&[1, 0, 9]); // truncated TLV
+    let w = frame::build(h, &body, &[]).unwrap();
+    let Parsed::Frame { frame: f, .. } = frame::parse(&w).unwrap() else {
+        panic!()
+    };
+    assert_eq!(catalog::decode_frame(&f), Err(WireError::BadExt));
+}
+
+#[test]
+fn message_invariants() {
+    let inv = |b: &Body| {
+        let (op, kind) = b.op_kind().unwrap();
+        let bytes = b.encode().unwrap();
+        Body::decode_for(op, kind, TessErr::Ok, &bytes).map(|(b, _)| b)
+    };
+    let req = |key, mode, required, desired| {
+        Body::TokAcquire(TokAcquire {
+            req_id: 1,
+            epochs: Epochs::default(),
+            flags: 0,
+            keys: vec![TokReq {
+                key,
+                mode,
+                required,
+                desired,
+            }],
+            revoke_replies: vec![],
+        })
+    };
+    let ino = TokenKey::Inode { ino: 5 };
+    let rng = TokenKey::Range { ino: 5 };
+    let r = |s, e| Range64 { start: s, end: e };
+    assert!(inv(&req(ino, Mode::InoRx, Range64::FULL, Range64::FULL)).is_ok());
+    // Generic mode on an inode key, inode mode on a generic key.
+    assert_eq!(
+        inv(&req(ino, Mode::Xw, Range64::FULL, Range64::FULL)),
+        Err(WireError::Invalid)
+    );
+    assert_eq!(
+        inv(&req(rng, Mode::InoWs, Range64::FULL, Range64::FULL)),
+        Err(WireError::Invalid)
+    );
+    // SHIP only on Range keys; ranges only on Range keys.
+    assert_eq!(
+        inv(&req(ino, Mode::Ship, Range64::FULL, Range64::FULL)),
+        Err(WireError::Invalid)
+    );
+    assert_eq!(
+        inv(&req(ino, Mode::InoRs, r(0, 1), Range64::FULL)),
+        Err(WireError::Invalid)
+    );
+    // desired must contain required.
+    assert!(inv(&req(rng, Mode::Xw, r(10, 20), r(0, 30))).is_ok());
+    assert_eq!(
+        inv(&req(rng, Mode::Xw, r(10, 20), r(15, 30))),
+        Err(WireError::Invalid)
+    );
+    // Inverted range is rejected by Range64 itself.
+    let mut bytes = Range64 { start: 1, end: 2 }.to_vec().unwrap();
+    bytes.swap(0, 8);
+    assert_eq!(Range64::from_slice(&bytes), Err(WireError::Invalid));
+    // Empty acquire and oversized batches.
+    let Body::TokAcquire(mut a) = sample_acquire() else {
+        panic!()
+    };
+    a.keys.clear();
+    assert_eq!(inv(&Body::TokAcquire(a)), Err(WireError::Invalid));
+    let Body::NsdWrite(w) = sample_write() else {
+        panic!()
+    };
+    let batch = NsdBatch {
+        ios: vec![NsdIo::Write(w.clone()); MAX_NSD_BATCH + 1],
+    };
+    assert_eq!(inv(&Body::NsdBatch(batch)), Err(WireError::TooMany));
+    let mut w0 = w;
+    w0.nsect = 0;
+    assert_eq!(inv(&Body::NsdWrite(w0)), Err(WireError::Invalid));
+}
+
+#[test]
+fn hostile_counts_do_not_allocate() {
+    // Body claims 2^32-1 keys in 30 bytes: must fail before allocating.
+    let mut b = vec![0u8; 8 + 16 + 4];
+    b.extend_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(TokAcquire::from_slice(&b), Err(WireError::Truncated));
+    let mut b = Vec::from(u32::MAX.to_le_bytes());
+    b.push(0);
+    assert_eq!(Bytes::from_slice(&b), Err(WireError::Truncated));
+}
+
+#[test]
+fn op_table_is_consistent() {
+    let mut seen = std::collections::BTreeSet::new();
+    for op in Op::ALL {
+        let (svc, code) = op.code();
+        assert!(seen.insert((svc, code)), "duplicate code for {op:?}");
+        assert_eq!(Op::from_code(svc, code).unwrap(), *op);
+    }
+    assert_eq!(Op::ALL.len(), 43);
+    assert!(!Op::Goodbye.has_reply() && Op::TokAcquire.has_reply());
+    assert_eq!(Op::from_code(Svc::Tok, 2), Err(WireError::UnknownOp)); // TokGrant is the reply of 1
+}
+
+fn arb_body(seed: &[u8]) -> Option<Body> {
+    Body::arbitrary(&mut Unstructured::new(seed)).ok()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(4000))]
+
+    /// Every structurally valid message survives a full frame round trip;
+    /// values violating message invariants are refused by the decoder.
+    #[test]
+    fn body_frame_roundtrip(seed in proptest::collection::vec(any::<u8>(), 0..2048), xid: u64) {
+        let Some(body) = arb_body(&seed) else { return Ok(()) };
+        let Some((op, kind)) = body.op_kind() else { return Ok(()) };
+        let (svc, code) = op.code();
+        let h = RpcHeader::new(kind, svc, code, xid, 1, 2);
+        let Ok(w) = catalog::encode_frame(h, &body, &[]) else { return Ok(()) };
+        let Parsed::Frame { frame: f, used } = frame::parse(&w).unwrap() else { panic!() };
+        prop_assert_eq!(used, w.len());
+        match catalog::decode_frame(&f) {
+            Ok(m) => prop_assert_eq!(m.body, Some(body)),
+            Err(e) => prop_assert!(
+                matches!(e, WireError::Invalid | WireError::TooMany | WireError::NonZeroReserved),
+                "{e:?}"
+            ),
+        }
+    }
+
+    /// Decoders never panic, and anything they accept is canonical: it
+    /// re-encodes to exactly the consumed bytes.
+    #[test]
+    fn decode_any_bytes_is_canonical(data in proptest::collection::vec(any::<u8>(), 0..512)) {
+        for op in Op::ALL {
+            for kind in [Kind::Request, Kind::Oneway, Kind::Reply] {
+                if let Ok((b, rest)) = Body::decode_for(*op, kind, TessErr::Ok, &data) {
+                    let enc = b.encode().unwrap();
+                    prop_assert_eq!(&enc[..], &data[..data.len() - rest.len()]);
+                }
+            }
+        }
+        let _ = frame::parse(&data);
+    }
+}
+
+/// Golden frames: byte-exact encodings checked into tests/vectors.
+/// Regenerate after an intentional wire change (bump PROTO_VERSION) with
+/// `TESS_BLESS=1 cargo test -p tess-proto golden`.
+#[test]
+fn golden() {
+    let ack = Body::MnUpdateReply(MnUpdateAck {
+        ino: 1024,
+        seq: 1,
+        committed_lsn: 99,
+    });
+    let ping = Body::Ping(Ping {
+        t_send_ns: 123_456_789,
+    });
+    let out = [
+        ("ping.bin", frame_of(&ping, &[])),
+        ("tok_acquire.bin", frame_of(&sample_acquire(), &[])),
+        ("mn_update.bin", frame_of(&sample_update(), &[])),
+        ("mn_update_ack.bin", frame_of(&ack, &[])),
+        ("nsd_write.bin", frame_of(&sample_write(), &[0x5a; 4096])),
+    ];
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors");
+    for (name, bytes) in out {
+        let p = dir.join(name);
+        if std::env::var_os("TESS_BLESS").is_some() {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(&p, &bytes).unwrap();
+        } else {
+            let want = std::fs::read(&p)
+                .unwrap_or_else(|_| panic!("missing {name}; run with TESS_BLESS=1"));
+            assert!(want == bytes, "{name} differs from golden vector");
+        }
+    }
+}
