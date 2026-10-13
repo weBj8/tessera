@@ -20,6 +20,7 @@
   - the only relaxed field is `atime` (§10.9).
 - **Parallel data and parallel metadata**: every node reads and writes every disk directly. There is no metadata server on the data path and no fixed metadata server for the namespace.
 - **Bandwidth scales with disks**: a single file is striped over every disk of its pool, so one client, or many clients writing one file, reaches the aggregate bandwidth of the disks and fabric.
+- **Tiered storage**: pools on different media classes (NVMe, SSD, HDD) act as performance and capacity tiers. Placement rules put new files on the right tier at create time (§18.3); policy rules migrate data between tiers online, while mounted (§18.2, `tess file migrate`, `tess restripe --migrate`).
 - **Kernel client, no FUSE**: the client is a Linux kernel module (`tessera.ko`) written in Rust. It owns the page cache integration, the token cache, block mapping, I/O submission and the data-path transport.
 - **Two storage topologies, one code path**:
   - *SAN*: every node sees every LUN (FC, iSCSI, NVMe-oF, shared SAS).
@@ -37,9 +38,9 @@ Tessera must be competitive with the leading commercial shared-disk parallel fil
 |---|---|---|
 | P1 | Large sequential read/write, 1 client, 1 file | ≥ 90 % of the client's network or HBA line rate (e.g. ≥ 22 GB/s on 2× HDR200) |
 | P2 | Aggregate sequential bandwidth, N clients, file-per-process | ≥ 90 % of the sum of raw device bandwidth (measured with `fio` on the raw LUNs) |
-| P3 | Aggregate bandwidth, N clients, single shared file, block-aligned segments (IOR `-a POSIX` shared) | ≥ 85 % of P2 |
-| P4 | Same as P3 with MPI-IO collective and data shipping, 47 KiB unaligned records | ≥ 60 % of P2 |
-| P5 | Small random 4 KiB read, cached tokens, NVMe pool | ≥ 80 % of raw device IOPS; p99 latency ≤ raw + 30 µs (local) / raw + 15 µs + 1 RTT (NSD over RDMA) |
+| P3 | Small random 4 KiB read, cached tokens, NVMe pool | ≥ 80 % of raw device IOPS; p99 latency ≤ raw + 30 µs (local) / raw + 15 µs + 1 RTT (NSD over RDMA) |
+| P4 | Aggregate bandwidth, N clients, single shared file, block-aligned segments (IOR `-a POSIX` shared) | ≥ 85 % of P2 |
+| P5 | Same as P4 with MPI-IO collective and data shipping, 47 KiB unaligned records | ≥ 60 % of P2 |
 | P6 | File create, unique dirs, per node | ≥ 50,000 creates/s per node, linear to ≥ 256 nodes |
 | P7 | File create, one shared dir, cluster-wide | ≥ 100,000 creates/s with 64 nodes |
 | P8 | `stat` of 1 M files in one directory (`ls -l`) | ≤ 10 s from a cold client |
@@ -93,7 +94,7 @@ Everything that can happen per `read()`/`write()` (token cache hits, token RPCs,
 
 ### 1.4 Why no FUSE
 
-A FUSE client pays at least two context switches and one copy per request, serializes on `/dev/fuse` queues, and can't integrate with the page cache's writeback, readahead and folio locking without round trips. For the targets in §1.2 (P5 needs ≤ 30 µs overhead; P13 needs ≤ 0.5 core per GB/s), the client must run in the kernel, submit bios directly to blk-mq and post RDMA work requests from the I/O path.
+A FUSE client pays at least two context switches and one copy per request, serializes on `/dev/fuse` queues, and can't integrate with the page cache's writeback, readahead and folio locking without round trips. For the targets in §1.2 (P3 needs ≤ 30 µs overhead; P13 needs ≤ 0.5 core per GB/s), the client must run in the kernel, submit bios directly to blk-mq and post RDMA work requests from the I/O path.
 
 ### 1.5 Why Rust in the kernel, and where C
 
@@ -113,7 +114,7 @@ Rationale for Rust in the core:
 - No Windows, macOS or AIX clients. Linux only, x86_64 and aarch64, one pinned latest-stable kernel with `CONFIG_RUST=y` (§10.1).
 - No FUSE client. A userspace library (`libtessera`) exists only for tools and tests (§23), never as a mount path.
 - No managed NFS/SMB/S3 gateway in v1. Kernel `nfsd` re-export works through `export_operations` (§10.11).
-- No WAN caching, cloud tiering or HSM in v1 (roadmap §24).
+- No WAN caching, cloud tiering or HSM in v1 (roadmap §24). Tiering *between pools inside the cluster* (NVMe ↔ SSD ↔ HDD) is not cloud tiering — it is a v1 goal (§1.1, §18).
 - No declustered RAID or erasure coding in v1. Disks are RAID LUNs or replicated by Tessera.
 - No hostile-client model: cluster nodes are trusted with root on the shared disks (§20.1).
 - No byte-level deduplication or compression in v1.
@@ -782,7 +783,7 @@ Rules:
 5. **Readers**: `RO` ranges are shared among readers; a writer revokes only conflicting readers' ranges, and readers drop cached folios in the revoked range.
 6. **Fragmentation bound**: if a file's range tree exceeds `rangeTokenMaxIntervals` (default 4096) the TS answers new requests on that file with `Granted` of required only and sets `SUGGEST_DATASHIP` (§8.5) in the reply; the client logs a one-time hint and, if the file was opened with `O_TESS_AUTOSHIP` or the fileset has `autoDataShip=yes`, switches the file to data shipping.
 
-Result: N processes each writing a contiguous segment of one shared file need one token exchange each, then run at full speed (target P3).
+Result: N processes each writing a contiguous segment of one shared file need one token exchange each, then run at full speed (target P4).
 
 ### 8.5 Data shipping mode
 
@@ -795,7 +796,7 @@ For fine-grained shared access (records smaller than a block, interleaved betwee
 - No POSIX atomicity across blocks is promised in this mode (MPI-IO semantics); per-call atomicity within one block holds.
 - `TESS_IOC_DATASHIP_END` (or group member failure) flushes every owner's blocks, sends final size/mtime to the MN, and releases `SHIP`.
 
-Target: P4.
+Target: P5.
 
 ### 8.6 Metanodes
 
@@ -1596,9 +1597,9 @@ There is no simulator. Distributed behaviour is tested on a real QEMU/KVM cluste
 | Target | Benchmark |
 |---|---|
 | P1, P2 | IOR easy, file-per-process, 1 and N clients, 1 MiB–16 MiB transfers |
-| P3 | IOR shared file, segmented, block-aligned |
-| P4 | IOR hard (47008-byte records, shared file, MPI-IO collective) |
-| P5 | fio randread 4 KiB, iodepth 32, local NVMe and NSD/RDMA |
+| P3 | fio randread 4 KiB, iodepth 32, local NVMe and NSD/RDMA |
+| P4 | IOR shared file, segmented, block-aligned |
+| P5 | IOR hard (47008-byte records, shared file, MPI-IO collective) |
 | P6, P7 | mdtest easy (unique dirs) and hard (shared dir, 3901-byte files) |
 | P8 | `ls -l` / `find -ls` on 1 M-entry directory, cold cache |
 | P9 | `tess bench tokens` microbenchmark |
@@ -1620,9 +1621,9 @@ IO500 (`easy` and `hard` phases) is the summary score tracked per release.
 | M0 Foundations | `tess-format`, `tess-proto`, `tess-core` (single-node logic + token state machines), `tess-tools` mkfs/dump on image files, TLA+ token spec, VM cluster harness | Unit/property/fuzz tests pass; userspace mkfs → create/read/write → dump round trip on an image; TLC checks pass; 3-VM harness boots |
 | M1 Single node | Kernel module with VFS, local NSDs, journal, alloc, dirs, inodes; one node, no tokens | xfstests generic quick group passes |
 | M2 Cluster core | `tesserad`, Raft config, membership, leases, TCP transport, token client/server, MN, regions | 4-node VM cluster passes fsx shared-file and mdtest; crash recovery tests |
-| M3 NSD and RDMA | NSD server, RDMA transport, replication, disk states, MUL resync, fencing (PR, NVMe) | Fault-injection suite; P1/P2 at ≥ 80 % |
+| M3 NSD and RDMA | NSD server, RDMA transport, replication, disk states, MUL resync, fencing (PR, NVMe) | Fault-injection suite; P1–P3 at ≥ 80 % |
 | M4 Performance | Prefetch, write-behind, large folios, token prefetch/batching, data shipping, ROMIO driver | P1–P9, P13 met |
-| M5 Admin | Online disk add/remove/restripe, job framework, quotas, filesets, snapshots, policy engine, fsck, scrub | All §19 commands; P11, P12 met |
+| M5 Admin | Online disk add/remove/restripe, job framework, quotas, filesets, snapshots, policy engine (incl. pool tiering), fsck, scrub | All §19 commands; policy-driven migration between NVMe and HDD pools verified while mounted; P11, P12 met |
 | M6 1.0 | Rolling upgrade, security modes, NFS re-export, observability complete, docs | 30-day soak at ≥ 64 nodes without data errors |
 
 ### 24.2 After 1.0
@@ -2593,7 +2594,7 @@ Internally (§19.2): FSM chosen → descriptor set selected → system files lai
 | Decision | Alternatives considered | Why this one |
 |---|---|---|
 | Shared-disk with distributed tokens | Dedicated metadata servers (MDS) | MDS caps metadata throughput at MDS count and adds a hop to every open/create; shared disk lets every node do metadata I/O directly and scales metadata with nodes, while tokens keep the common no-sharing case local |
-| Kernel client in Rust | FUSE; C kernel module | FUSE can't meet P5/P13 (§1.4); Rust gives memory safety for the large, parser-heavy code base with no runtime cost |
+| Kernel client in Rust | FUSE; C kernel module | FUSE can't meet P3/P13 (§1.4); Rust gives memory safety for the large, parser-heavy code base with no runtime cost |
 | Token servers in kernel | Token servers in `tesserad` | A userspace TS adds two context switches per token op (P9 target 8 µs); state is soft so persistence isn't a reason for userspace |
 | Raft config store | Group membership protocol only | Raft gives linearizable config, role assignment and epochs from one mechanism; the membership protocol then reduces to heartbeats + CM decisions committed to Raft |
 | Leases + hardware fencing | Fencing only; leases only | Leases work everywhere (NSD servers, any disk) and bound a partitioned node's I/O; hardware fencing covers hung devices and malicious-ish stuck nodes where leases alone can't guarantee in-flight I/O is gone |
