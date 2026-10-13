@@ -22,6 +22,7 @@ extern crate std;
 extern crate self as tess_proto;
 
 pub mod catalog;
+pub mod ctl;
 pub mod frame;
 pub mod msg;
 pub mod types;

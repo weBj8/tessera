@@ -1,0 +1,13 @@
+[package]
+name = "tess-core"
+description = "Tessera core logic: node transport state machine, membership view (no_std + alloc)"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tess-format = { path = "../tess-format" }
+tess-proto = { path = "../tess-proto" }

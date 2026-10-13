@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# tessera.ko = C glue + tess-kabi static library (§10.1, §E.3).
+
+obj-m := tessera.o
+tessera-y := main.o net/tcp.o ctl/genl.o tess_rust.o
+ccflags-y := -I$(src)
+
+# Rust codegen flags matching the kernel build (arch/x86/Makefile and the
+# top-level Makefile): kernel target spec, kernel code model, no red zone,
+# retpolines/return thunks, IBT landing pads and call padding.
+TESS_RUSTFLAGS := -Cpanic=abort -Cforce-unwind-tables=n -Crelocation-model=static \
+	-Ccode-model=kernel -Cno-redzone=y -Ctarget-cpu=x86-64 \
+	-Ctarget-feature=-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2 \
+	-Zfunction-sections=y -Cforce-frame-pointers=y -Copt-level=2 -Cdebug-assertions=n \
+	-Coverflow-checks=y -Cembed-bitcode=n -Clto=n -Csymbol-mangling-version=v0 \
+	$(if $(CONFIG_X86_KERNEL_IBT),-Zcf-protection=branch -Cjump-tables=n) \
+	$(RETPOLINE_RUSTFLAGS) $(PADDING_RUSTFLAGS)
+
+TESS_CARGO_TARGET := $(abspath $(obj))/rust-target
+
+$(obj)/libtess_kabi.a: FORCE
+	$(Q)cd $(src)/.. && RUSTC_BOOTSTRAP=1 RUSTFLAGS="$(TESS_RUSTFLAGS)" \
+		cargo build --release --quiet -p tess-kabi \
+		-Zbuild-std=core,alloc -Zjson-target-spec --target $(objtree)/scripts/target.json \
+		--target-dir $(TESS_CARGO_TARGET)
+	$(Q)cp $(TESS_CARGO_TARGET)/target/release/libtess_kabi.a $@
+
+# Pull in only what the exported entry points need: every tess_* function
+# declared in the generated header is a GC root. Unused parts of core and
+# alloc (and compiler_builtins helpers the kernel already provides, such as
+# memcpy) are never linked in.
+lparen := (
+TESS_EXPORTS = $(shell grep -o ' \**tess_[a-z_]*$(lparen)' $(src)/include/tess_kabi.h | tr -d ' *$(lparen)')
+quiet_cmd_ld_rust = LD [R]  $@
+      cmd_ld_rust = $(LD) -r --gc-sections $(addprefix -u ,$(TESS_EXPORTS)) $< -o $@
+
+# objtool reports "unexpected end of section" for alloc's
+# handle_alloc_error: it ends in a call to a noreturn Rust function that
+# objtool's built-in noreturn list (written for the in-tree `kernel` crate)
+# does not name. The warning is benign; allocation failure reaches
+# tess_rust_panic.
+$(obj)/tess_rust.o: $(obj)/libtess_kabi.a FORCE
+	$(call if_changed,ld_rust)
+
+targets += libtess_kabi.a tess_rust.o

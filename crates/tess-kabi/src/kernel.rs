@@ -1,0 +1,48 @@
+//! Kernel runtime for the `no_std` build: global allocator over the C
+//! helpers `tess_kmalloc`/`tess_kfree` and a panic handler that calls
+//! `tess_rust_panic` (which `BUG()`s, §E.3 rules 5–6).
+
+use core::alloc::{GlobalAlloc, Layout};
+
+unsafe extern "C" {
+    /// `kmalloc(size, GFP_NOFS)` with at least `align` alignment, or NULL.
+    fn tess_kmalloc(size: usize, align: usize) -> *mut u8;
+    fn tess_kfree(p: *mut u8);
+    /// Never returns (`BUG()`); declared as returning so that objtool,
+    /// which does not know this symbol is noreturn, sees a terminated
+    /// function on the Rust side.
+    fn tess_rust_panic(msg: *const u8, len: usize);
+}
+
+struct KernelAlloc;
+
+// SAFETY: `tess_kmalloc` returns memory aligned to `align` (C side uses
+// kmalloc, whose power-of-two size classes are naturally aligned, and
+// rejects alignments above PAGE_SIZE), and `tess_kfree` frees it.
+unsafe impl GlobalAlloc for KernelAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: plain C call; NULL is a valid failure return.
+        unsafe { tess_kmalloc(layout.size(), layout.align()) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
+        // SAFETY: `ptr` came from `alloc` above.
+        unsafe { tess_kfree(ptr) }
+    }
+}
+
+#[global_allocator]
+static ALLOC: KernelAlloc = KernelAlloc;
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    let (p, n) = match info.location() {
+        Some(l) => (l.file().as_ptr(), l.file().len()),
+        None => (b"?".as_ptr(), 1),
+    };
+    // SAFETY: `p` points to `n` bytes of a static string.
+    unsafe { tess_rust_panic(p, n) };
+    loop {
+        core::hint::spin_loop();
+    }
+}

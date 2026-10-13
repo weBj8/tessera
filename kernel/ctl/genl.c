@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Daemon–module control channel (§12.8): generic netlink family
+ * "tessera". Each command carries one TESS_A_BLOB attribute with a
+ * Wire-encoded body from tess-proto::ctl; the C side never parses it.
+ * Commands need CAP_SYS_ADMIN in the initial user namespace.
+ */
+#include <linux/ktime.h>
+#include <net/genetlink.h>
+
+#include "../tessera.h"
+
+#define TESS_GENL_VERSION 1
+#define TESS_STATUS_MAX (64 * 1024)
+
+enum {
+	TESS_CMD_UNSPEC,
+	TESS_CMD_SET_MEMBERSHIP,
+	TESS_CMD_STATS_GET,
+};
+
+enum {
+	TESS_A_UNSPEC,
+	TESS_A_BLOB,
+	__TESS_A_MAX,
+};
+
+static const struct nla_policy tess_policy[__TESS_A_MAX] = {
+	[TESS_A_BLOB] = { .type = NLA_BINARY, .len = U16_MAX - NLA_HDRLEN },
+};
+
+static struct genl_family tess_family;
+
+static int tess_set_membership(struct sk_buff *skb, struct genl_info *info)
+{
+	struct nlattr *a = info->attrs[TESS_A_BLOB];
+	int err;
+
+	if (!a)
+		return -EINVAL;
+	mutex_lock(&tm.lock);
+	err = tess_node_set_membership(tm.node, nla_data(a), nla_len(a),
+				       ktime_get_ns());
+	tess_run_actions();
+	mutex_unlock(&tm.lock);
+	return err;
+}
+
+static int tess_stats_get(struct sk_buff *skb, struct genl_info *info)
+{
+	struct sk_buff *msg;
+	void *hdr, *buf;
+	int n, err;
+
+	buf = kvmalloc(TESS_STATUS_MAX, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	mutex_lock(&tm.lock);
+	n = tess_node_status(tm.node, buf, TESS_STATUS_MAX);
+	mutex_unlock(&tm.lock);
+	if (n < 0) {
+		err = n;
+		goto out;
+	}
+	err = -ENOMEM;
+	msg = genlmsg_new(nla_total_size(n), GFP_KERNEL);
+	if (!msg)
+		goto out;
+	hdr = genlmsg_put_reply(msg, info, &tess_family, 0, TESS_CMD_STATS_GET);
+	if (!hdr || nla_put(msg, TESS_A_BLOB, n, buf)) {
+		nlmsg_free(msg);
+		goto out;
+	}
+	genlmsg_end(msg, hdr);
+	err = genlmsg_reply(msg, info);
+out:
+	kvfree(buf);
+	return err;
+}
+
+static const struct genl_small_ops tess_ops[] = {
+	{
+		.cmd = TESS_CMD_SET_MEMBERSHIP,
+		.doit = tess_set_membership,
+		.flags = GENL_ADMIN_PERM,
+	},
+	{
+		.cmd = TESS_CMD_STATS_GET,
+		.doit = tess_stats_get,
+		.flags = GENL_ADMIN_PERM,
+	},
+};
+
+static struct genl_family tess_family = {
+	.name = "tessera",
+	.version = TESS_GENL_VERSION,
+	.maxattr = __TESS_A_MAX - 1,
+	.policy = tess_policy,
+	.module = THIS_MODULE,
+	.small_ops = tess_ops,
+	.n_small_ops = ARRAY_SIZE(tess_ops),
+	.resv_start_op = TESS_CMD_STATS_GET + 1,
+};
+
+int tess_genl_init(void)
+{
+	return genl_register_family(&tess_family);
+}
+
+void tess_genl_exit(void)
+{
+	genl_unregister_family(&tess_family);
+}

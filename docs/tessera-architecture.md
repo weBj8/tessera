@@ -1106,6 +1106,8 @@ struct RpcHeader {        // byte offset
 - Framing CRC32C on header+body; optional bulk CRC32C (`tcpDataCsum=yes` default, since TCP checksum is weak at 100 Gb/s scale).
 - Keepalives at the transport level are not used for liveness; liveness is the daemon's job (§12.3).
 
+- Implemented (`kernel/net/tcp.c`, `tess-core::net`): one TCP connection per peer pair, opened by the member with the smaller node id; the acceptor binds it to a peer only after a valid `Hello` from a member with a smaller id (`ERR_FENCED` otherwise). The listener port is the node's own endpoint in the installed membership view. Socket callbacks only queue work; receive, send, connect and release run on the module workqueue, and every call into the Rust core happens under one module mutex (§E.3 rule 3). Peers exchange `Ping` every second (RTT in `tess node status`), redial a lost peer every second, and close connections whose `Hello` does not complete within 2 s. `tcpConnections > 1`, `MSG_ZEROCOPY`/splice and bulk CRC are not yet implemented.
+
 ### 11.5 NSD server
 
 - Served inside the kernel: on `NsdRead`/`NsdWrite`, the server builds bios against the local block device using its *NSD buffer pool* (`nsdBufferSpace`, default 10 % of RAM, min 1 GiB, pre-registered for RDMA), so server-side I/O is zero-copy disk↔buffer↔network.
@@ -1137,6 +1139,8 @@ struct RpcHeader {        // byte offset
 - Writes go through the leader (the CM). Reads are linearizable via read-index for admin, and *leased reads* for frequent node queries.
 - Snapshots every 10,000 entries; log compaction keeps the last 1,000.
 - With 3 quorum nodes the cluster tolerates 1 quorum node failure, 5 → 2, 7 → 3.
+
+- Current implementation: the config store records that exist so far (cluster name and id, nodes with id, host name and data endpoint, membership epoch) are kept in a TOML file, `/etc/tessera/cluster.toml`, identical on all nodes and edited by `tess cluster create` / `tess node add|remove` (each change bumps the epoch). Raft replication of this state is not implemented yet; until it is, the operator (or the VM harness) distributes the file. The record layout is the one the Raft state machine will hold, so the file becomes its snapshot/export format.
 
 ### 12.3 Heartbeats and failure detection
 
@@ -1183,6 +1187,8 @@ Recovery (§13) for a removed node starts only when *all* of: the lease wait has
 - The kernel never blocks I/O paths on a netlink reply; it queues events and continues.
 
 ---
+
+- Implemented commands: `SET_MEMBERSHIP` and `STATS_GET` (`kernel/ctl/genl.c`, `tesserad::genl`). Each carries one attribute `TESS_A_BLOB` holding a Wire-encoded body from `tess-proto::ctl` (`Membership`, `NodeStatus`), so C never parses payloads and both sides share one decoder. `tesserad` re-pushes the view whenever the module's epoch or local id differs from the configuration (module reload, config change), polling every second. Membership views are validated (sorted unique non-zero ids, local node present) and must have a newer epoch than the installed one.
 
 ## 13. Recovery
 
@@ -1400,6 +1406,8 @@ At `create`, the kernel evaluates `SET POOL`/`SET REPLICAS`/`SET DATASHIP` rules
 | `tess config set/get` | Parameters (§22) |
 | `tess upgrade` | Rolling upgrade (§19.5) |
 
+- Implemented so far: `tess` is a `clap` CLI. `tess cluster create <name>` / `tess cluster show` and `tess node add <host> --data ip[:port] [--id n]` / `node remove` / `node list` edit the cluster configuration (§12.2); `tess node status` queries the local module over netlink. The gRPC API, `--json` output and the remaining commands follow with their features.
+
 ### 19.2 mkfs
 
 `tess fs create` runs on the FSM-to-be: writes labels' `fs_id`, creates descriptor replicas, system files, alloc maps (all free, regions initialized in parallel per disk), root directory, root fileset, empty journal table. Parallel over disks; target ≤ 60 s for 1,000 NSDs (dominated by writing region headers).
@@ -1587,6 +1595,8 @@ There is no simulator. Distributed behaviour is tested on a real QEMU/KVM cluste
 - Fault injection: kill `tesserad`, crash VMs (`sysrq c`), detach disks (QMP `device_del`), partition and delay links (`tc netem`, nftables), freeze VMs (`stop`/`cont`) to force lease expiry.
 - Correctness checking: workloads write self-verifying data (offset, generation, checksum); a checker compares the final state with a log of acknowledged operations; fsx and namespace-op (rename/link/`O_EXCL`) stress run from all nodes concurrently.
 - Every failure run keeps the VM console logs, `tesserad` logs, module trace buffer and disk images for replay with `tess-tools dump`.
+
+- Harness: `tests/vm/harness.sh {deploy|up|check|down|logs|all}` drives incus VMs on a test host (`TESS_HOST`, default `root@10.4.0.5`; VMs `tessera-1..3`, node id = position). `deploy` builds `tessera.ko`, `tess` and `tesserad` on the first VM against its running kernel and installs them on all VMs; `up` creates the cluster with `tess`, distributes `cluster.toml`, loads the module and starts `tesserad`; `check` waits until every node reports the current epoch and all peers `up`, and stores dmesg, daemon logs and status under `target/vm-logs/`.
 
 ### 23.4 Integration and performance
 
@@ -2070,7 +2080,7 @@ tessera/
 │   └── libtessera/               # userspace test client on top of tess-core + tools I/O
 ├── kernel/                       # C glue (GPL-2.0)
 │   ├── Kbuild, Makefile          # out-of-tree module build, links libtess_kabi.a
-│   ├── tessera.c                 # module entry
+│   ├── main.c, tessera.h         # module entry, Rust runtime hooks, action pump
 │   ├── include/tess_kabi.h       # generated by cbindgen from tess-kabi, never hand-edited
 │   ├── vfs/                      # super, inode, dir, file, aops, xattr, acl, export
 │   ├── net/                      # rdma.c, tcp.c, rpc.c, noise.c
@@ -2129,6 +2139,8 @@ The kernel side needs no Rust bindings for VFS, MM, block, net or RDMA: C code u
 7. **One ABI source**: `tess-kabi` is the only crate with `extern "C"`; `cbindgen` generates `kernel/include/tess_kabi.h`; a CI check fails if the header is stale.
 
 Cost: a cross-language call is an ordinary `call`; with a clang-built kernel, cross-language LTO can inline hot helpers (to be verified in M1).
+
+Build: `kernel/Kbuild` compiles `tess-kabi` with `cargo -Zbuild-std=core,alloc` against the kernel's own `scripts/target.json` and the kernel's Rust codegen flags (kernel code model, no red zone, retpolines, return thunks, IBT, call padding), then links the static library with `ld -r --gc-sections`, keeping only symbols reachable from the `tess_*` entry points of `tess_kabi.h`. Callouts (rule 4) are returned to C as an action queue (`tess_node_pop_action`: connect, send, close, log) rather than called through function pointers from inside Rust, so Rust code never runs C code while holding Rust borrows; later traits (`BlockIo`, `Rpc`) use the same pattern. objtool reports one benign warning for `alloc::alloc::handle_alloc_error`, whose noreturn callee is not in objtool's list of Rust noreturn functions.
 
 ### E.4 Coding rules
 

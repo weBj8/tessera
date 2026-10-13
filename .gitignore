@@ -4,3 +4,12 @@
 /fuzz/corpus
 /fuzz/artifacts
 /fuzz/coverage
+/kernel/rust-target
+*.ko
+*.o
+*.mod
+*.mod.c
+.*.cmd
+/kernel/Module.symvers
+/kernel/modules.order
+/kernel/libtess_kabi.a

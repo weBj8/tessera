@@ -1,0 +1,93 @@
+//! Userspace side of the `tessera` generic netlink family (§12.8).
+
+use neli::consts::nl::NlmF;
+use neli::consts::socket::NlFamily;
+use neli::genl::{AttrTypeBuilder, Genlmsghdr, GenlmsghdrBuilder, NlattrBuilder};
+use neli::neli_enum;
+use neli::nl::NlPayload;
+use neli::router::synchronous::NlRouter;
+use neli::types::{Buffer, GenlBuffer};
+use neli::utils::Groups;
+use tess_proto::ctl::{Membership, NodeStatus, genl};
+use tess_proto::wire::Wire;
+
+#[neli_enum(serialized_type = "u8")]
+pub enum Cmd {
+    Unspec = 0,
+    SetMembership = 1,
+    StatsGet = 2,
+}
+impl neli::consts::genl::Cmd for Cmd {}
+
+#[neli_enum(serialized_type = "u16")]
+pub enum Attr {
+    Unspec = 0,
+    Blob = 1,
+}
+impl neli::consts::genl::NlAttrType for Attr {}
+
+// Keep the numeric values tied to the shared constants.
+const _: () = assert!(genl::CMD_SET_MEMBERSHIP == 1 && genl::CMD_STATS_GET == 2);
+const _: () = assert!(genl::ATTR_BLOB == 1);
+
+type Err = Box<dyn std::error::Error>;
+
+pub struct Module {
+    sock: NlRouter,
+    family: u16,
+}
+
+impl Module {
+    /// Connect to the loaded module; fails if `tessera.ko` is not loaded.
+    pub fn open() -> Result<Self, Err> {
+        let (sock, _) = NlRouter::connect(NlFamily::Generic, Some(0), Groups::empty())?;
+        let family = sock
+            .resolve_genl_family(genl::FAMILY)
+            .map_err(|e| format!("tessera module not loaded? ({e})"))?;
+        Ok(Self { sock, family })
+    }
+
+    fn call(&self, cmd: Cmd, blob: Option<Vec<u8>>) -> Result<Option<Vec<u8>>, Err> {
+        let mut attrs = GenlBuffer::new();
+        if let Some(b) = blob {
+            attrs.push(
+                NlattrBuilder::default()
+                    .nla_type(AttrTypeBuilder::default().nla_type(Attr::Blob).build()?)
+                    .nla_payload(Buffer::from(b))
+                    .build()?,
+            );
+        }
+        let msg = GenlmsghdrBuilder::default()
+            .cmd(cmd)
+            .version(genl::VERSION)
+            .attrs(attrs)
+            .build()?;
+        let recv = self.sock.send::<_, _, u16, Genlmsghdr<Cmd, Attr>>(
+            self.family,
+            NlmF::ACK,
+            NlPayload::Payload(msg),
+        )?;
+        let mut out = None;
+        for r in recv {
+            let r = r?;
+            if let Some(p) = r.get_payload()
+                && let Some(a) = p.attrs().get_attr_handle().get_attribute(Attr::Blob)
+            {
+                out = Some(a.nla_payload().as_ref().to_vec());
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn set_membership(&self, m: &Membership) -> Result<(), Err> {
+        self.call(Cmd::SetMembership, Some(m.to_vec()?))?;
+        Ok(())
+    }
+
+    pub fn status(&self) -> Result<NodeStatus, Err> {
+        let blob = self
+            .call(Cmd::StatsGet, None)?
+            .ok_or("STATS_GET reply without payload")?;
+        Ok(NodeStatus::from_slice(&blob)?)
+    }
+}

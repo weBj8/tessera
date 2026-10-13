@@ -382,3 +382,5 @@ macro_rules! via_fixed {
     )*};
 }
 via_fixed!(DiskAddr, BlockPtr, Ts);
+
+impl core::error::Error for WireError {}

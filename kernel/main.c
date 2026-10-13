@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Tessera kernel module entry (§10.1): module init/exit, the Rust runtime
+ * hooks (allocator, panic) and the action pump that executes what the
+ * Rust core asks for.
+ */
+#include <linux/bug.h>
+#include <linux/ktime.h>
+#include <linux/log2.h>
+#include <linux/module.h>
+#include <linux/random.h>
+#include <linux/slab.h>
+
+#include "tessera.h"
+
+struct tess_module tm;
+
+/* ---- Rust runtime hooks (tess-kabi/src/kernel.rs) ---------------------- */
+
+uint8_t *tess_kmalloc(size_t size, size_t align)
+{
+	if (align > PAGE_SIZE)
+		return NULL;
+	if (size == 0)
+		size = 1;
+	/* kmalloc aligns power-of-two sizes naturally; vmalloc is page aligned. */
+	if (align > ARCH_KMALLOC_MINALIGN && size <= PAGE_SIZE)
+		size = roundup_pow_of_two(max(size, align));
+	return kvmalloc(size, GFP_NOFS);
+}
+
+void tess_kfree(uint8_t *p)
+{
+	kvfree(p);
+}
+
+void tess_rust_panic(const uint8_t *msg, size_t len)
+{
+	pr_emerg("tessera: rust panic at %.*s\n", (int)len, msg);
+	BUG();
+}
+
+/* ---- action pump --------------------------------------------------------- */
+
+void tess_run_actions(void)
+{
+	struct tess_action a;
+
+	lockdep_assert_held(&tm.lock);
+	while (tess_node_pop_action(tm.node, &a)) {
+		switch (a.kind) {
+		case TESS_ACT_CONNECT:
+			if (tess_tcp_connect(a.conn, a.ipv4, a.port))
+				tess_node_closed(tm.node, a.conn, ktime_get_ns());
+			break;
+		case TESS_ACT_SEND:
+			if (tess_tcp_send(a.conn, a.data, a.len))
+				pr_warn("tessera: send on conn %llu failed\n", a.conn);
+			break;
+		case TESS_ACT_CLOSE:
+			tess_tcp_close(a.conn);
+			break;
+		case TESS_ACT_LOG:
+			pr_info("tessera: %.*s\n", (int)a.len, a.data);
+			break;
+		}
+	}
+	/* The listening port follows the installed view. */
+	if (!tm.stopping && tess_node_listen_port(tm.node) != tm.listen_port) {
+		u16 port = tess_node_listen_port(tm.node);
+
+		tess_tcp_stop_listen();
+		if (tess_tcp_listen(port))
+			pr_err("tessera: cannot listen on port %u\n", port);
+	}
+}
+
+static void tess_tick(struct work_struct *w)
+{
+	mutex_lock(&tm.lock);
+	tess_node_tick(tm.node, ktime_get_ns());
+	tess_run_actions();
+	mutex_unlock(&tm.lock);
+	if (!READ_ONCE(tm.stopping))
+		queue_delayed_work(tm.wq, &tm.tick, msecs_to_jiffies(TESS_TICK_MS));
+}
+
+static int __init tessera_init(void)
+{
+	u8 boot_id[16];
+	int err;
+
+	mutex_init(&tm.lock);
+	INIT_LIST_HEAD(&tm.conns);
+	INIT_DELAYED_WORK(&tm.tick, tess_tick);
+	tess_tcp_init();
+	get_random_bytes(boot_id, sizeof(boot_id));
+	tm.node = tess_node_new(boot_id);
+	if (!tm.node)
+		return -ENOMEM;
+	tm.wq = alloc_workqueue("tessera", WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
+	if (!tm.wq) {
+		err = -ENOMEM;
+		goto free_node;
+	}
+	err = tess_genl_init();
+	if (err)
+		goto free_wq;
+	queue_delayed_work(tm.wq, &tm.tick, msecs_to_jiffies(TESS_TICK_MS));
+	pr_info("tessera: loaded, boot id %16phN\n", boot_id);
+	return 0;
+
+free_wq:
+	destroy_workqueue(tm.wq);
+free_node:
+	tess_node_free(tm.node);
+	return err;
+}
+
+static void __exit tessera_exit(void)
+{
+	tess_genl_exit();
+	WRITE_ONCE(tm.stopping, true);
+	cancel_delayed_work_sync(&tm.tick);
+	mutex_lock(&tm.lock);
+	tess_node_shutdown(tm.node);
+	tess_run_actions();
+	tess_tcp_stop_listen();
+	tess_tcp_close_all();
+	mutex_unlock(&tm.lock);
+	/* Connection release works drain queued Goodbyes, then free sockets. */
+	drain_workqueue(tm.wq);
+	destroy_workqueue(tm.wq);
+	tess_node_free(tm.node);
+	pr_info("tessera: unloaded\n");
+}
+
+module_init(tessera_init);
+module_exit(tessera_exit);
+
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("Tessera parallel cluster file system");
+MODULE_AUTHOR("Tessera developers");

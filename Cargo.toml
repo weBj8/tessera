@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/tess-format", "crates/tess-proto", "crates/tess-wire-derive"]
+members = ["crates/tess-format", "crates/tess-proto", "crates/tess-wire-derive", "crates/tess-core", "crates/tess-kabi", "crates/tesserad", "crates/tess-cli"]
 exclude = ["fuzz"]
 
 [workspace.package]
