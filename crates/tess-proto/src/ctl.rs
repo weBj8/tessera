@@ -29,6 +29,8 @@ pub mod genl {
     pub const CMD_MOUNT_PREPARE: u8 = 3;
     /// `MKFS`: blob = [`super::Mkfs`]; formats synchronously.
     pub const CMD_MKFS: u8 = 4;
+    /// `SET_NSDS`: blob = [`super::ServeNsds`].
+    pub const CMD_SET_NSDS: u8 = 5;
     /// The single attribute carrying a Wire-encoded body.
     pub const ATTR_BLOB: u16 = 1;
 }
@@ -133,6 +135,8 @@ pub struct MountDisk {
     pub nsd_id: [u8; 16],
     /// Local block device path, empty if the disk is not local.
     pub dev: Bytes,
+    /// NSD server reached through the NSD protocol when `dev` is empty.
+    pub server: NodeId,
 }
 
 /// Prepares a mount (`MOUNT_PREPARE`, §12.8, K.3): everything the module
@@ -143,6 +147,10 @@ pub struct MountDisk {
 pub struct MountPrepare {
     pub fs_name: Bytes,
     pub fs_id: [u8; 16],
+    /// The node this request is for.
+    pub local: NodeId,
+    /// Token server of this file system (§8.3).
+    pub token_server: NodeId,
     /// Journal log slot of this node.
     pub slot: u16,
     /// Position of this node among `n_nodes` for allocation region choice.
@@ -162,8 +170,13 @@ impl MountPrepare {
             && self.disks.len() <= MAX_MOUNT_DISKS
             && self.n_nodes > 0
             && self.node_pos < self.n_nodes
+            && self.local != 0
+            && self.token_server != 0
             && self.disks.iter().enumerate().all(|(i, d)| {
-                d.index as usize == i + 1 && d.dev.0.len() <= MAX_DEV_PATH && !d.dev.0.contains(&0)
+                d.index as usize == i + 1
+                    && d.dev.0.len() <= MAX_DEV_PATH
+                    && !d.dev.0.contains(&0)
+                    && (!d.dev.0.is_empty() || d.server != 0)
             });
         if ok { Ok(()) } else { Err(WireError::Invalid) }
     }
@@ -186,6 +199,8 @@ pub struct MkfsDisk {
 pub struct Mkfs {
     pub fs_name: Bytes,
     pub fs_id: [u8; 16],
+    /// The node formatting (it reaches remote disks through their servers).
+    pub local: NodeId,
     pub cluster_id: [u8; 16],
     pub hash_salt: [u8; 16],
     pub log_slots: u32,
@@ -210,10 +225,41 @@ impl Mkfs {
         MountPrepare {
             fs_name: self.fs_name.clone(),
             fs_id: self.fs_id,
+            local: self.local,
+            token_server: self.local,
             slot: 0,
             node_pos: 0,
             n_nodes: 1,
             disks: self.disks.iter().map(|d| d.disk.clone()).collect(),
         }
+    }
+}
+
+/// Upper bound on NSDs served by one node.
+pub const MAX_SERVED_NSDS: usize = 1024;
+
+/// One local disk this node serves to others (§11.5).
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct ServedNsd {
+    pub nsd_id: [u8; 16],
+    pub dev: Bytes,
+}
+
+/// The NSDs this node serves (`SET_NSDS`); replaces the previous list.
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+#[wire(check)]
+pub struct ServeNsds {
+    pub nsds: Vec<ServedNsd>,
+}
+
+impl ServeNsds {
+    pub fn check(&self) -> Result<(), WireError> {
+        let ok = self.nsds.len() <= MAX_SERVED_NSDS
+            && self.nsds.iter().all(|d| {
+                !d.dev.0.is_empty() && d.dev.0.len() <= MAX_DEV_PATH && !d.dev.0.contains(&0)
+            });
+        if ok { Ok(()) } else { Err(WireError::Invalid) }
     }
 }

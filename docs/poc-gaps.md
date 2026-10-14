@@ -74,3 +74,25 @@ Format: `ID` · area · what is missing or wrong → what the design requires (�
 
 - **G35** · `tess-tools` has `label`, `show-label`, `mkfs` and `dump` (namespace listing). `fsck`, a metadata dump, and label repair are missing (§19.1).
 - **G36** · build: `kernel/scripts/check-frames.sh` enforces the Rust stack-frame limit only at link time and only on x86-64 objdump output. Missing: a `cargo` lint or CI job that catches large frames in userspace builds before kernel builds run.
+
+## Step 3: shared file system on three nodes
+
+### Tokens
+
+- **G37** · token granularity: one metadata token per file system (`FsGlobal{1}`) covers every metadata block, and one whole-file range token covers each file. Any metadata change on one node therefore revokes every other node's metadata cache, so concurrent creates in different directories serialize cluster-wide. Required: per-object keys (`Inode` with rs/ws/rx/xw, `DirBlock`/`DirName`, `AllocRegion`, `InoRegion`), byte-range tokens with required/desired ranges, and the metanode for shared writers (§8.1, §8.4, §8.6).
+- **G38** · token server: a single TS node per file system, named in the configuration file, with no partitions, no rebuild via `TokReport` after TS failure, no per-key FIFO tickets (a 100 ms post-grant grace is the only anti-livelock measure), no memory cap or `TokShrink`, and no epoch checks on grants (§8.3, §13.3).
+- **G39** · revoke handling: a metadata revoke commits the whole journal and drops the whole metadata cache, with no token-with-data hand-off (§8.2.4). Revoke deadlines and `TokTimeoutReport` escalation are not implemented. A holder that never answers blocks the requester for 60 s per call and up to 30 s of retries.
+- **G40** · recovery: a node that dies holding tokens is forgotten by the TS only when it comes back with a new boot id. There is no journal replay of a failed node by another node, no fencing and no expel, and its tokens block others until it returns (§13).
+- **G41** · mmap: file mappings are read-only. Page faults take no range tokens, so shared writable mappings would bypass coherence (§10.8).
+- **G42** · data path coherence: reads and writes hold the range token for the whole syscall, and readahead is off. A revoke invalidates the whole file's page cache (§10.3, §10.4).
+
+### NSD protocol
+
+- **G43** · NSD serving: synchronous bios in a work item per request, no per-NSD queues, no elevator or coalescing, no NSD buffer pool and no zero-copy. Requests are capped at 1 MiB. There is no server-side epoch fencing and only one server per NSD (§11.5).
+- **G44** · NSD failover: calls to a down server are retried for 30 s and then fail with EIO. There is no next-server failover and no disk state change (`down`/`recovering`, §6.4, §11.5).
+- **G45** · `SET_NSDS` opens served devices by path, not exclusively, with no label check on the server side (§6.1).
+
+### Configuration and operation
+
+- **G46** · `tess nsd create` must run on the node owning the disk and edits the local copy of the configuration file; the harness carries the file between nodes (G1). The log slot of a node is its position in node-id order, and the TS defaults to the lowest node id.
+- **G47** · `tess fs create` formats through the local module synchronously; remote disks are zeroed through 1 MiB NSD writes (journals) one request at a time (G27, G33).

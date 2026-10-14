@@ -17,6 +17,7 @@
 extern crate alloc;
 
 pub mod fs;
+pub mod svc;
 #[cfg(target_os = "none")]
 mod kernel;
 
@@ -25,6 +26,9 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use tess_core::net::{Action, Event, Node};
+use tess_core::svc::{Out, ServeOp, Services};
+use tess_core::tok::TOK_META;
+use tess_proto::types::{Mode, TokenKey};
 use tess_proto::ctl::Membership;
 use tess_proto::types::TessErr;
 use tess_proto::wire::Wire;
@@ -32,7 +36,7 @@ use tess_proto::wire::Wire;
 /// Opaque per-module transport state.
 #[allow(non_camel_case_types)]
 pub struct tess_node {
-    node: Node,
+    svc: Services,
     /// File systems prepared for mounting (`MOUNT_PREPARE`).
     prepared: Vec<tess_proto::ctl::MountPrepare>,
     /// Bytes referenced by the last returned action.
@@ -49,11 +53,40 @@ pub const TESS_ACT_SEND: u32 = 2;
 pub const TESS_ACT_CLOSE: u32 = 3;
 /// Log the text `data[..len]` (not NUL-terminated).
 pub const TESS_ACT_LOG: u32 = 4;
+/// An NSD call `cookie` finished: `status`, read data in `data[..len]`,
+/// device size in `size`.
+pub const TESS_ACT_NSD_DONE: u32 = 5;
+/// A token acquire `cookie` finished: `status`, `mode`, `seq`.
+pub const TESS_ACT_TOK_DONE: u32 = 6;
+/// Revoke `key_type`/`key_ino` of file system `fs_id` down to `mode`
+/// (`ticket`); answer with [`tess_node_tok_revoke_reply`] to `(from, xid)`.
+pub const TESS_ACT_REVOKE: u32 = 7;
+/// Serve NSD request `serve_op` on served disk `nsd` at byte `off`, `size`
+/// bytes (write data in `data[..len]`); answer with
+/// [`tess_node_serve_reply`] to `(from, xid)`.
+pub const TESS_ACT_SERVE: u32 = 8;
+
+/// Token key types (`key_type`).
+pub const TESS_KEY_META: u32 = 1;
+pub const TESS_KEY_RANGE: u32 = 2;
+/// Token modes.
+pub const TESS_MODE_NL: u32 = 0;
+pub const TESS_MODE_RO: u32 = 1;
+pub const TESS_MODE_XW: u32 = 2;
+/// NSD request kinds (`serve_op`).
+pub const TESS_SERVE_READ: u32 = 1;
+pub const TESS_SERVE_WRITE: u32 = 2;
+pub const TESS_SERVE_FLUSH: u32 = 3;
+pub const TESS_SERVE_INFO: u32 = 4;
 
 /// Errors returned by entry points (negated errno values).
 pub const TESS_EINVAL: i32 = -22;
 pub const TESS_ESTALE: i32 = -116;
 pub const TESS_ENOSPC: i32 = -28;
+pub const TESS_EIO: i32 = -5;
+/// Transient: the peer is down or the membership epoch is changing; retry.
+pub const TESS_EAGAIN: i32 = -11;
+pub const TESS_EBUSY: i32 = -16;
 
 /// One unit of work for the C side. `data` stays valid until the next call
 /// on the same node.
@@ -66,6 +99,74 @@ pub struct tess_action {
     pub conn: u64,
     pub data: *const u8,
     pub len: usize,
+    pub cookie: u64,
+    /// 0 or a negated errno.
+    pub status: i32,
+    pub mode: u32,
+    pub seq: u64,
+    pub size: u64,
+    pub from: u32,
+    pub xid: u64,
+    pub fs_id: [u8; 16],
+    pub key_type: u32,
+    pub key_ino: u64,
+    pub ticket: u64,
+    pub serve_op: u32,
+    pub nsd: u32,
+    pub off: u64,
+}
+
+pub(crate) fn errno(e: TessErr) -> i32 {
+    match e {
+        TessErr::Ok => 0,
+        TessErr::Busy => TESS_EBUSY,
+        TessErr::Shutdown | TessErr::StaleEpoch | TessErr::Recovering => TESS_EAGAIN,
+        TessErr::NotServed => -19,
+        _ => TESS_EIO,
+    }
+}
+
+/// The token key for a C `(key_type, ino)`.
+pub(crate) fn key(key_type: u32, ino: u64) -> Option<TokenKey> {
+    match key_type {
+        TESS_KEY_META => Some(TokenKey::FsGlobal { what: TOK_META }),
+        TESS_KEY_RANGE => Some(TokenKey::Range { ino }),
+        _ => None,
+    }
+}
+
+fn key_c(k: &TokenKey) -> Option<(u32, u64)> {
+    match k {
+        TokenKey::FsGlobal { what } if *what == TOK_META => Some((TESS_KEY_META, 0)),
+        TokenKey::Range { ino } => Some((TESS_KEY_RANGE, *ino)),
+        _ => None,
+    }
+}
+
+pub(crate) fn mode(m: u32) -> Option<Mode> {
+    match m {
+        TESS_MODE_NL => Some(Mode::Nl),
+        TESS_MODE_RO => Some(Mode::Ro),
+        TESS_MODE_XW => Some(Mode::Xw),
+        _ => None,
+    }
+}
+
+pub(crate) fn mode_c(m: Mode) -> u32 {
+    match m {
+        Mode::Ro => TESS_MODE_RO,
+        Mode::Xw => TESS_MODE_XW,
+        _ => TESS_MODE_NL,
+    }
+}
+
+/// 16 bytes at `p`.
+///
+/// # Safety
+/// `p` must be readable for 16 bytes.
+pub(crate) unsafe fn id16(p: *const u8) -> Option<[u8; 16]> {
+    // SAFETY: caller contract.
+    unsafe { slice(p, 16) }.try_into().ok()
 }
 
 /// Borrow `len` bytes at `p`; an empty slice for a null or zero-length input.
@@ -98,7 +199,7 @@ pub unsafe extern "C" fn tess_node_new(boot_id: *const u8) -> *mut tess_node {
     // SAFETY: caller provides 16 readable bytes.
     id.copy_from_slice(unsafe { slice(boot_id, 16) }.get(..16).unwrap_or(&[0; 16]));
     Box::into_raw(Box::new(tess_node {
-        node: Node::new(id),
+        svc: Services::new(Node::new(id)),
         prepared: Vec::new(),
         held: Vec::new(),
     }))
@@ -134,7 +235,7 @@ pub unsafe extern "C" fn tess_node_set_membership(
     let Ok(m) = Membership::from_slice(b) else {
         return TESS_EINVAL;
     };
-    match n.node.set_membership(m, now_ns) {
+    match n.svc.node_mut().set_membership(m, now_ns) {
         Ok(()) => 0,
         Err(TessErr::StaleEpoch) => TESS_ESTALE,
         Err(_) => TESS_EINVAL,
@@ -151,7 +252,7 @@ pub unsafe extern "C" fn tess_node_listen_port(n: *const tess_node) -> u16 {
     let Some(n) = (unsafe { n.as_ref() }) else {
         return 0;
     };
-    n.node.listen_endpoint().map_or(0, |e| e.port)
+    n.svc.node().listen_endpoint().map_or(0, |e| e.port)
 }
 
 /// Periodic timer.
@@ -162,7 +263,7 @@ pub unsafe extern "C" fn tess_node_listen_port(n: *const tess_node) -> u16 {
 pub unsafe extern "C" fn tess_node_tick(n: *mut tess_node, now_ns: u64) {
     // SAFETY: caller contract.
     if let Some(n) = unsafe { node(n) } {
-        n.node.tick(now_ns);
+        n.svc.node_mut().tick(now_ns);
     }
 }
 
@@ -173,7 +274,7 @@ pub unsafe extern "C" fn tess_node_tick(n: *mut tess_node, now_ns: u64) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_node_accepted(n: *mut tess_node, now_ns: u64) -> u64 {
     // SAFETY: caller contract.
-    unsafe { node(n) }.map_or(0, |n| n.node.on_accepted(now_ns))
+    unsafe { node(n) }.map_or(0, |n| n.svc.node_mut().on_accepted(now_ns))
 }
 
 /// An outgoing connection from a `CONNECT` action is established.
@@ -184,7 +285,7 @@ pub unsafe extern "C" fn tess_node_accepted(n: *mut tess_node, now_ns: u64) -> u
 pub unsafe extern "C" fn tess_node_connected(n: *mut tess_node, conn: u64, now_ns: u64) {
     // SAFETY: caller contract.
     if let Some(n) = unsafe { node(n) } {
-        n.node.on_connected(conn, now_ns);
+        n.svc.node_mut().on_connected(conn, now_ns);
     }
 }
 
@@ -196,7 +297,7 @@ pub unsafe extern "C" fn tess_node_connected(n: *mut tess_node, conn: u64, now_n
 pub unsafe extern "C" fn tess_node_closed(n: *mut tess_node, conn: u64, now_ns: u64) {
     // SAFETY: caller contract.
     if let Some(n) = unsafe { node(n) } {
-        n.node.on_closed(conn, now_ns);
+        n.svc.node_mut().on_closed(conn, now_ns);
     }
 }
 
@@ -215,7 +316,7 @@ pub unsafe extern "C" fn tess_node_recv(
     // SAFETY: caller contract.
     if let Some(n) = unsafe { node(n) } {
         // SAFETY: caller contract.
-        n.node.on_recv(conn, unsafe { slice(data, len) }, now_ns);
+        n.svc.node_mut().on_recv(conn, unsafe { slice(data, len) }, now_ns);
     }
 }
 
@@ -227,7 +328,7 @@ pub unsafe extern "C" fn tess_node_recv(
 pub unsafe extern "C" fn tess_node_shutdown(n: *mut tess_node) {
     // SAFETY: caller contract.
     if let Some(n) = unsafe { node(n) } {
-        n.node.shutdown();
+        n.svc.node_mut().shutdown();
     }
 }
 
@@ -242,7 +343,7 @@ pub unsafe extern "C" fn tess_node_status(n: *const tess_node, buf: *mut u8, cap
     let Some(n) = (unsafe { n.as_ref() }) else {
         return TESS_EINVAL;
     };
-    let Ok(v) = n.node.status().to_vec() else {
+    let Ok(v) = n.svc.node().status().to_vec() else {
         return TESS_EINVAL;
     };
     if v.len() > cap || buf.is_null() || v.len() > i32::MAX as usize {
@@ -264,7 +365,7 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
     let (Some(n), Some(out)) = (unsafe { node(n) }, unsafe { out.as_mut() }) else {
         return false;
     };
-    let Some(a) = n.node.pop_action() else {
+    let Some(a) = n.svc.pop() else {
         return false;
     };
     let mut r = tess_action {
@@ -274,30 +375,124 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
         conn: 0,
         data: core::ptr::null(),
         len: 0,
+        cookie: 0,
+        status: 0,
+        mode: 0,
+        seq: 0,
+        size: 0,
+        from: 0,
+        xid: 0,
+        fs_id: [0; 16],
+        key_type: 0,
+        key_ino: 0,
+        ticket: 0,
+        serve_op: 0,
+        nsd: 0,
+        off: 0,
     };
+    let mut data = false;
     match a {
-        Action::Connect { conn, ipv4, port } => {
+        Out::Net(Action::Connect { conn, ipv4, port }) => {
             r.kind = TESS_ACT_CONNECT;
             r.conn = conn;
             r.ipv4 = ipv4;
             r.port = port;
         }
-        Action::Send { conn, bytes } => {
+        Out::Net(Action::Send { conn, bytes }) => {
             r.kind = TESS_ACT_SEND;
             r.conn = conn;
             n.held = bytes;
+            data = true;
         }
-        Action::Close { conn } => {
+        Out::Net(Action::Close { conn }) => {
             r.kind = TESS_ACT_CLOSE;
             r.conn = conn;
         }
-        Action::Event(e) => {
+        Out::Net(Action::Event(e)) => {
             r.kind = TESS_ACT_LOG;
             n.held.clear();
             let _ = write!(Text(&mut n.held), "{}", Show(&e));
+            data = true;
+        }
+        // `Services` consumes requests and replies itself.
+        Out::Net(Action::Request(_) | Action::Reply { .. }) => {}
+        Out::NsdDone {
+            cookie,
+            status,
+            data: d,
+            size,
+        } => {
+            r.kind = TESS_ACT_NSD_DONE;
+            r.cookie = cookie;
+            r.status = errno(status);
+            r.size = size;
+            n.held = d;
+            data = true;
+        }
+        Out::TokDone {
+            cookie,
+            status,
+            mode,
+            seq,
+        } => {
+            r.kind = TESS_ACT_TOK_DONE;
+            r.cookie = cookie;
+            r.status = errno(status);
+            r.mode = mode_c(mode);
+            r.seq = seq;
+        }
+        Out::Revoke {
+            from,
+            xid,
+            fs_id,
+            key,
+            want_mode,
+            ticket,
+        } => match key_c(&key) {
+            Some((t, ino)) => {
+                r.kind = TESS_ACT_REVOKE;
+                r.from = from;
+                r.xid = xid;
+                r.fs_id = fs_id;
+                r.key_type = t;
+                r.key_ino = ino;
+                r.mode = mode_c(want_mode);
+                r.ticket = ticket;
+            }
+            None => {
+                // Keys this node never acquires: nothing to give up.
+                let rep = tess_core::tok::TokClient::new().end_revoke(ticket, key, Mode::Nl);
+                if let Ok(b) = rep.to_vec() {
+                    n.svc.tok_revoke_reply(from, xid, &b);
+                }
+            }
+        },
+        Out::Serve {
+            from,
+            xid,
+            op,
+            nsd,
+            off,
+            len,
+            data: d,
+        } => {
+            r.kind = TESS_ACT_SERVE;
+            r.from = from;
+            r.xid = xid;
+            r.serve_op = match op {
+                ServeOp::Read => TESS_SERVE_READ,
+                ServeOp::Write => TESS_SERVE_WRITE,
+                ServeOp::Flush => TESS_SERVE_FLUSH,
+                ServeOp::Info => TESS_SERVE_INFO,
+            };
+            r.nsd = nsd as u32;
+            r.off = off;
+            r.size = u64::from(len);
+            n.held = d;
+            data = true;
         }
     }
-    if r.kind == TESS_ACT_SEND || r.kind == TESS_ACT_LOG {
+    if data {
         r.data = n.held.as_ptr();
         r.len = n.held.len();
     }

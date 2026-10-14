@@ -31,6 +31,57 @@
 #define TESS_ACT_LOG 4
 
 /**
+ * An NSD call `cookie` finished: `status`, read data in `data[..len]`,
+ * device size in `size`.
+ */
+#define TESS_ACT_NSD_DONE 5
+
+/**
+ * A token acquire `cookie` finished: `status`, `mode`, `seq`.
+ */
+#define TESS_ACT_TOK_DONE 6
+
+/**
+ * Revoke `key_type`/`key_ino` of file system `fs_id` down to `mode`
+ * (`ticket`); answer with [`tess_node_tok_revoke_reply`] to `(from, xid)`.
+ */
+#define TESS_ACT_REVOKE 7
+
+/**
+ * Serve NSD request `serve_op` on served disk `nsd` at byte `off`, `size`
+ * bytes (write data in `data[..len]`); answer with
+ * [`tess_node_serve_reply`] to `(from, xid)`.
+ */
+#define TESS_ACT_SERVE 8
+
+/**
+ * Token key types (`key_type`).
+ */
+#define TESS_KEY_META 1
+
+#define TESS_KEY_RANGE 2
+
+/**
+ * Token modes.
+ */
+#define TESS_MODE_NL 0
+
+#define TESS_MODE_RO 1
+
+#define TESS_MODE_XW 2
+
+/**
+ * NSD request kinds (`serve_op`).
+ */
+#define TESS_SERVE_READ 1
+
+#define TESS_SERVE_WRITE 2
+
+#define TESS_SERVE_FLUSH 3
+
+#define TESS_SERVE_INFO 4
+
+/**
  * Errors returned by entry points (negated errno values).
  */
 #define TESS_EINVAL -22
@@ -38,6 +89,15 @@
 #define TESS_ESTALE -116
 
 #define TESS_ENOSPC -28
+
+#define TESS_EIO -5
+
+/**
+ * Transient: the peer is down or the membership epoch is changing; retry.
+ */
+#define TESS_EAGAIN -11
+
+#define TESS_EBUSY -16
 
 /**
  * Bytes of one NSD label copy.
@@ -72,6 +132,15 @@
 #define TESS_SET_CTIME 64
 
 /**
+ * [`tess_fs_tok_pin`] results.
+ */
+#define TESS_TOK_PINNED 0
+
+#define TESS_TOK_ACQUIRE 1
+
+#define TESS_TOK_REVOKING 2
+
+/**
  * Opaque mounted file system.
  */
 struct tess_fs;
@@ -92,6 +161,23 @@ struct tess_action {
   uint64_t conn;
   const uint8_t *data;
   size_t len;
+  uint64_t cookie;
+  /**
+   * 0 or a negated errno.
+   */
+  int32_t status;
+  uint32_t mode;
+  uint64_t seq;
+  uint64_t size;
+  uint32_t from;
+  uint64_t xid;
+  uint8_t fs_id[16];
+  uint32_t key_type;
+  uint64_t key_ino;
+  uint64_t ticket;
+  uint32_t serve_op;
+  uint32_t nsd;
+  uint64_t off;
 };
 
 /**
@@ -518,6 +604,208 @@ int32_t tess_fs_sync(struct tess_fs *f);
  * `f` must be live.
  */
 int32_t tess_fs_unmount(struct tess_fs *f, struct tess_ts now);
+
+/**
+ * Pin token `(key_type, ino)` in at least `mode` for a local operation,
+ * or say what to do instead (`TESS_TOK_*`).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_tok_pin(struct tess_fs *f, uint32_t key_type, uint64_t ino, uint32_t want);
+
+/**
+ * Release a pin taken by [`tess_fs_tok_pin`].
+ *
+ * # Safety
+ * `f` must be live.
+ */
+void tess_fs_tok_unpin(struct tess_fs *f, uint32_t key_type, uint64_t ino);
+
+/**
+ * Mode currently held (`TESS_MODE_*`).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint32_t tess_fs_tok_mode(struct tess_fs *f, uint32_t key_type, uint64_t ino);
+
+/**
+ * A grant arrived (`TESS_ACT_TOK_DONE`).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+void tess_fs_tok_granted(struct tess_fs *f,
+                         uint32_t key_type,
+                         uint64_t ino,
+                         uint32_t got,
+                         uint64_t seq);
+
+/**
+ * Start a revoke. Returns -1 to wait and retry (local users pin the
+ * token, or it was granted moments ago and `force` is false), else the
+ * held mode (`TESS_MODE_*`): the caller makes the covered state durable or
+ * invalid, then calls [`tess_fs_tok_end_revoke`].
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_tok_begin_revoke(struct tess_fs *f, uint32_t key_type, uint64_t ino, bool force);
+
+/**
+ * Finish a revoke keeping `kept`; writes the grant seq to answer with.
+ *
+ * # Safety
+ * `f` must be live; `seq` writable.
+ */
+void tess_fs_tok_end_revoke(struct tess_fs *f,
+                            uint32_t key_type,
+                            uint64_t ino,
+                            uint32_t kept,
+                            uint64_t *seq);
+
+/**
+ * Drop all clean cached metadata after losing the metadata token.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_invalidate(struct tess_fs *f);
+
+/**
+ * Give every token back to the token server (unmount). Needs both the
+ * mount's and the node's lock.
+ *
+ * # Safety
+ * `f` and `n` must be live.
+ */
+void tess_fs_tok_release_all(struct tess_fs *f, struct tess_node *n);
+
+/**
+ * Token server and file system id of the mount (`fs_id` writable for 16
+ * bytes).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint32_t tess_fs_ids(struct tess_fs *f, uint8_t *fs_id);
+
+/**
+ * NSD server of disk `index` (0 if local).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint32_t tess_fs_disk_server(struct tess_fs *f, uint32_t index);
+
+/**
+ * Replace the disks this node serves (Wire-encoded [`ServeNsds`]).
+ *
+ * # Safety
+ * `n` must be live; `blob` readable for `len` bytes.
+ */
+int32_t tess_node_set_nsds(struct tess_node *n, const uint8_t *blob, size_t len);
+
+/**
+ * Number of served disks.
+ *
+ * # Safety
+ * `n` must be live.
+ */
+uint32_t tess_node_n_nsds(struct tess_node *n);
+
+/**
+ * Device path of served disk `i` into `buf`; returns the length.
+ *
+ * # Safety
+ * `n` must be live; `buf` writable for `cap` bytes.
+ */
+int32_t tess_node_nsd_path(struct tess_node *n, uint32_t i, uint8_t *buf, size_t cap);
+
+/**
+ * Answer a `TESS_ACT_SERVE`: `status` 0 or a negated errno, read data in
+ * `data[..len]`, device size in `size` (`INFO`).
+ *
+ * # Safety
+ * `n` must be live; `data` readable for `len` bytes.
+ */
+void tess_node_serve_reply(struct tess_node *n,
+                           uint32_t from,
+                           uint64_t xid,
+                           uint32_t serve_op,
+                           int32_t status,
+                           const uint8_t *data,
+                           size_t len,
+                           uint64_t size);
+
+/**
+ * Start an NSD call (`TESS_SERVE_*` kinds) to `server` for disk `nsd_id`
+ * at byte `off`; writes send `data[..len]`, reads fetch `len` bytes.
+ * Completes with `TESS_ACT_NSD_DONE` for `cookie`.
+ *
+ * # Safety
+ * `n` must be live; `nsd_id` readable for 16 bytes; `data` for `len`.
+ */
+int32_t tess_node_nsd_call(struct tess_node *n,
+                           uint64_t cookie,
+                           uint32_t server,
+                           const uint8_t *nsd_id,
+                           uint32_t op,
+                           uint64_t off,
+                           const uint8_t *data,
+                           size_t len);
+
+/**
+ * Start acquiring a token (`TESS_KEY_*`, `TESS_MODE_*`) of file system
+ * `fs_id` from `server`. Completes with `TESS_ACT_TOK_DONE` for `cookie`.
+ *
+ * # Safety
+ * `n` must be live; `fs_id` readable for 16 bytes.
+ */
+int32_t tess_node_tok_acquire(struct tess_node *n,
+                              uint64_t cookie,
+                              uint32_t server,
+                              const uint8_t *fs_id,
+                              uint32_t key_type,
+                              uint64_t key_ino,
+                              uint32_t want);
+
+/**
+ * Forget call `cookie` (its waiter gave up).
+ *
+ * # Safety
+ * `n` must be live.
+ */
+void tess_node_cancel(struct tess_node *n, uint64_t cookie);
+
+/**
+ * Answer a `TESS_ACT_REVOKE`: the holder now keeps `kept` and held the
+ * grant `seq`.
+ *
+ * # Safety
+ * `n` must be live.
+ */
+void tess_node_tok_revoke_reply(struct tess_node *n,
+                                uint32_t from,
+                                uint64_t xid,
+                                uint64_t ticket,
+                                uint32_t key_type,
+                                uint64_t key_ino,
+                                uint32_t kept,
+                                uint64_t seq);
+
+/**
+ * Give up one token entirely (fire and forget).
+ *
+ * # Safety
+ * `n` must be live; `fs_id` readable for 16 bytes.
+ */
+void tess_node_tok_relinquish(struct tess_node *n,
+                              uint32_t server,
+                              const uint8_t *fs_id,
+                              uint32_t key_type,
+                              uint64_t key_ino);
 
 #if defined(TESS_KERNEL)
 /**

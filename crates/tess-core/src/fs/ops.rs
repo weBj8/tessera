@@ -708,6 +708,16 @@ impl Fs {
         Ok(())
     }
 
+    /// Forget all cached metadata (the metadata token was lost: another
+    /// node may change it). Dirty metadata must have been synced.
+    pub fn invalidate(&mut self) -> Result<(), FsError> {
+        if self.cache.dirty_bytes() > 0 {
+            return Err(FsError::Inval);
+        }
+        self.cache.drop_clean();
+        Ok(())
+    }
+
     /// Clean unmount: commit, mark the log slot clean, commit again.
     pub fn unmount(&mut self, now: Ts) -> Result<(), FsError> {
         if self.stage == Stage::Unmounted {

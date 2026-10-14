@@ -5,6 +5,10 @@
  * Folios are PAGE_SIZE and always lie inside one file system block. The
  * core maps a logical block to a disk location (allocating on writeback);
  * data I/O then goes straight to the disk without the mount lock held.
+ *
+ * Reads hold the file's range token in RO and writes in XW for the whole
+ * system call (§8.4, whole-file ranges in this build). Cached folios are
+ * valid while the token is held; a revoke writes them back and drops them.
  */
 #include <linux/fs.h>
 #include <linux/highmem.h>
@@ -23,11 +27,13 @@ static int tess_map(struct inode *inode, loff_t pos, bool create, u32 *disk,
 	bool fresh;
 	int err;
 
-	tess_lock(s);
 	/* TESS_RUN also zeroes a fresh block before we write into it. */
+	err = tess_meta_begin(s, create ? TESS_MODE_XW : TESS_MODE_RO);
+	if (err)
+		return err;
 	err = TESS_RUN(s, tess_fs_map(s->fs, inode->i_ino, pos / bs, create,
 				      disk, off, &fresh));
-	tess_unlock(s);
+	tess_meta_end(s);
 	if (!err && *disk)
 		*off += pos % bs;
 	return err;
@@ -168,11 +174,49 @@ out:
 	return copied;
 }
 
+/*
+ * Take the file's range token. Without it held in XW before, the size may
+ * have been changed by another node: refresh it from the core.
+ */
+static int range_get(struct inode *inode, u32 mode)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	int err;
+
+	err = tess_tok_get(s, TESS_KEY_RANGE, inode->i_ino, mode);
+	if (err)
+		return err;
+	if (!READ_ONCE(TESS_I(inode)->size_valid)) {
+		err = tess_refresh(inode);
+		if (!err && mode == TESS_MODE_XW)
+			WRITE_ONCE(TESS_I(inode)->size_valid, true);
+	}
+	if (err)
+		tess_tok_put(s, TESS_KEY_RANGE, inode->i_ino);
+	return err;
+}
+
+static ssize_t tess_read_iter(struct kiocb *iocb, struct iov_iter *to)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+	ssize_t ret;
+
+	ret = range_get(inode, TESS_MODE_RO);
+	if (ret)
+		return ret;
+	ret = generic_file_read_iter(iocb, to);
+	tess_tok_put(TESS_SB(inode->i_sb), TESS_KEY_RANGE, inode->i_ino);
+	return ret;
+}
+
 static ssize_t tess_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
 	ssize_t ret;
 
+	ret = range_get(inode, TESS_MODE_XW);
+	if (ret)
+		return ret;
 	inode_lock(inode);
 	ret = generic_write_checks(iocb, from);
 	if (ret > 0)
@@ -184,6 +228,7 @@ static ssize_t tess_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	inode_unlock(inode);
 	if (ret > 0)
 		ret = generic_write_sync(iocb, ret);
+	tess_tok_put(TESS_SB(inode->i_sb), TESS_KEY_RANGE, inode->i_ino);
 	return ret;
 }
 
@@ -217,10 +262,12 @@ const struct address_space_operations tess_aops = {
 
 const struct file_operations tess_file_fops = {
 	.llseek = generic_file_llseek,
-	.read_iter = generic_file_read_iter,
+	.read_iter = tess_read_iter,
 	.write_iter = tess_write_iter,
-	.mmap_prepare = generic_file_mmap_prepare,
+	/* Page faults take no tokens yet: shared writable mappings would
+	 * bypass them (POC gap G41). */
+	.mmap_prepare = generic_file_readonly_mmap_prepare,
 	.fsync = tess_fsync,
-	.splice_read = filemap_splice_read,
+	.splice_read = copy_splice_read,
 	.splice_write = iter_file_splice_write,
 };

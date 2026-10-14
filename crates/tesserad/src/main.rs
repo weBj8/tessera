@@ -1,7 +1,8 @@
 //! `tesserad`: the per-node daemon (§12).
 //!
 //! It owns the node's view of the cluster configuration and keeps the
-//! kernel module's membership view and mount requests (`MOUNT_PREPARE`)
+//! kernel module's membership view, served disks (`SET_NSDS`) and mount
+//! requests (`MOUNT_PREPARE`)
 //! current: on start, whenever the configuration file changes, and
 //! whenever the module reports another epoch (for example after it was
 //! reloaded). It polls both every `--interval` seconds.
@@ -44,6 +45,7 @@ fn sync(args: &Args, name: &str) -> Result<(), Box<dyn std::error::Error>> {
     if st.epoch != cfg.cluster.epoch || st.local != me.id {
         // Mount requests first: they carry no epoch, so the module's epoch
         // only advances once everything of this configuration is in.
+        module.set_nsds(&cfg.served_nsds(me.id)?)?;
         for f in &cfg.filesystems {
             module.mount_prepare(&cfg.mount_prepare(f, me.id)?)?;
         }

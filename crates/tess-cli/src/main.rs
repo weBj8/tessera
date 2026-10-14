@@ -76,6 +76,9 @@ enum FsCmd {
         /// Journal size per log slot in MiB.
         #[arg(long, default_value_t = 16)]
         journal_mib: u64,
+        /// Node running the token server (default: the lowest node id).
+        #[arg(long)]
+        token_server: Option<String>,
     },
     /// List file systems.
     List,
@@ -211,15 +214,23 @@ fn run(cli: Cli) -> Res {
             nsds,
             slots,
             journal_mib,
+            token_server,
         }) => {
             let mut c = ClusterConfig::load(path)?;
+            let ts = match token_server {
+                Some(t) => t,
+                None => c.nodes.first().map(|n| n.name.clone()).ok_or("the cluster has no nodes")?,
+            };
             let f = FsConfig {
                 name: name.clone(),
                 id: hex(&random_id()?),
                 log_slots: slots,
+                token_server: ts,
                 disks: nsds.clone(),
             };
-            // Validate before touching any disk.
+            // Validate before touching any disk. The local module reaches
+            // remote disks through their servers, which must already
+            // serve them (tesserad pushes SET_NSDS).
             let mut next = c.clone();
             next.add_fs(f.clone())?;
             let me = next
@@ -237,6 +248,7 @@ fn run(cli: Cli) -> Res {
             let req = Mkfs {
                 fs_name: prep.fs_name.clone(),
                 fs_id: prep.fs_id,
+                local: me,
                 cluster_id: c.cluster_id()?,
                 hash_salt: random_id()?,
                 log_slots: slots,
@@ -251,9 +263,16 @@ fn run(cli: Cli) -> Res {
         }
         Cmd::Fs(FsCmd::List) => {
             let c = ClusterConfig::load(path)?;
-            println!("{:<16} {:<32} {:>5}  DISKS", "NAME", "ID", "SLOTS");
+            println!("{:<16} {:<32} {:>5}  {:<12} DISKS", "NAME", "ID", "SLOTS", "TOKENS");
             for f in &c.filesystems {
-                println!("{:<16} {:<32} {:>5}  {}", f.name, f.id, f.log_slots, f.disks.join(","));
+                println!(
+                    "{:<16} {:<32} {:>5}  {:<12} {}",
+                    f.name,
+                    f.id,
+                    f.log_slots,
+                    f.token_server,
+                    f.disks.join(",")
+                );
             }
         }
         Cmd::Fs(FsCmd::Mount { name, dir }) => {

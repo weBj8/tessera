@@ -2,8 +2,8 @@
 # tessera.ko = C glue + tess-kabi static library (§10.1, §E.3).
 
 obj-m := tessera.o
-tessera-y := main.o net/tcp.o ctl/genl.o blk/disk.o vfs/super.o vfs/inode.o \
-	vfs/file.o tess_rust.o
+tessera-y := main.o net/tcp.o net/call.o ctl/genl.o blk/disk.o vfs/super.o \
+	vfs/inode.o vfs/file.o vfs/tok.o tess_rust.o
 ccflags-y := -I$(src)
 
 # Rust codegen flags matching the kernel build (arch/x86/Makefile and the

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Inodes and directories (§10.2): lookup, create, mkdir, mknod, unlink,
- * rmdir, setattr, readdir. Each operation is one call into the Rust core
- * under the mount lock; the core keeps the change in its journaled
- * metadata cache.
+ * rmdir, setattr, getattr, readdir. Each operation pins the tokens it needs
+ * (vfs/tok.c), then makes one call into the Rust core under the mount
+ * lock; the core keeps the change in its journaled metadata cache.
  */
 #include <linux/fs.h>
 #include <linux/pagemap.h>
@@ -22,6 +22,11 @@ static struct tess_ts tts(struct timespec64 t)
 	return (struct tess_ts){ .sec = t.tv_sec, .nsec = t.tv_nsec };
 }
 
+/*
+ * Install attributes read from the core. While `size_valid` is set the
+ * node holds the file's range token and the in-memory size and mtime are
+ * authoritative (buffered writes may not have reached the core yet).
+ */
 void tess_inode_set_attr(struct inode *inode, const struct tess_attr *a)
 {
 	inode->i_mode = a->mode;
@@ -29,21 +34,44 @@ void tess_inode_set_attr(struct inode *inode, const struct tess_attr *a)
 	i_uid_write(inode, a->uid);
 	i_gid_write(inode, a->gid);
 	inode->i_generation = a->generation;
-	i_size_write(inode, a->size);
 	inode->i_blocks = a->blocks;
 	inode_set_atime_to_ts(inode, ts64(a->atime));
-	inode_set_mtime_to_ts(inode, ts64(a->mtime));
 	inode_set_ctime_to_ts(inode, ts64(a->ctime));
+	if (!READ_ONCE(TESS_I(inode)->size_valid)) {
+		i_size_write(inode, a->size);
+		inode_set_mtime_to_ts(inode, ts64(a->mtime));
+	}
 }
 
+static int iget_test(struct inode *inode, void *data)
+{
+	const struct tess_attr *a = data;
+
+	return inode->i_ino == a->ino && inode->i_generation == a->generation;
+}
+
+static int iget_set(struct inode *inode, void *data)
+{
+	const struct tess_attr *a = data;
+
+	inode->i_ino = a->ino;
+	inode->i_generation = a->generation;
+	return 0;
+}
+
+/* In-core inodes are keyed by (ino, generation): a number reused by
+ * another node after an unlink names a different inode. */
 struct inode *tess_iget(struct super_block *sb, const struct tess_attr *a)
 {
-	struct inode *inode = iget_locked(sb, a->ino);
+	struct inode *inode = iget5_locked(sb, a->ino, iget_test, iget_set,
+					   (void *)a);
 
 	if (!inode)
 		return ERR_PTR(-ENOMEM);
-	if (!(inode_state_read_once(inode) & I_NEW))
+	if (!(inode_state_read_once(inode) & I_NEW)) {
+		tess_inode_set_attr(inode, a);
 		return inode;
+	}
 	tess_inode_set_attr(inode, a);
 	switch (a->mode & S_IFMT) {
 	case S_IFDIR:
@@ -65,24 +93,55 @@ struct inode *tess_iget(struct super_block *sb, const struct tess_attr *a)
 	return inode;
 }
 
+/* Re-read the attributes of `inode` from the core. */
+int tess_refresh(struct inode *inode)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	struct tess_attr a;
+	int err;
+
+	err = tess_meta_begin(s, TESS_MODE_RO);
+	if (err)
+		return err;
+	err = TESS_RUN(s, tess_fs_getattr(s->fs, inode->i_ino, &a));
+	tess_meta_end(s);
+	if (!err && a.generation != inode->i_generation)
+		err = -ESTALE;
+	if (!err)
+		tess_inode_set_attr(inode, &a);
+	return err;
+}
+
+static void set_dentry_gen(struct dentry *d, unsigned long gen)
+{
+	WRITE_ONCE(d->d_time, gen);
+}
+
 static struct dentry *tess_lookup(struct inode *dir, struct dentry *d,
 				  unsigned int flags)
 {
 	struct tess_sb *s = TESS_SB(dir->i_sb);
 	struct tess_attr a;
 	struct inode *inode = NULL;
+	unsigned long gen;
 	int err;
 
 	if (d->d_name.len > 255)
 		return ERR_PTR(-ENAMETOOLONG);
-	tess_lock(s);
+	err = tess_meta_begin(s, TESS_MODE_RO);
+	if (err)
+		return ERR_PTR(err);
+	gen = atomic_long_read(&s->meta_gen);
 	err = TESS_RUN(s, tess_fs_lookup(s->fs, dir->i_ino, d->d_name.name,
 					 d->d_name.len, &a));
-	tess_unlock(s);
+	tess_meta_end(s);
 	if (!err)
 		inode = tess_iget(dir->i_sb, &a);
 	else if (err != -ENOENT)
 		return ERR_PTR(err);
+	if (IS_ERR(inode))
+		return ERR_CAST(inode);
+	set_dentry_gen(d, gen);
 	return d_splice_alias(inode, d);
 }
 
@@ -94,6 +153,7 @@ static int tess_new(struct mnt_idmap *idmap, struct inode *dir,
 	struct inode *inode;
 	kuid_t uid = current_fsuid();
 	kgid_t gid = current_fsgid();
+	unsigned long gen;
 	int err;
 
 	if (dir->i_mode & S_ISGID) {
@@ -101,7 +161,10 @@ static int tess_new(struct mnt_idmap *idmap, struct inode *dir,
 		if (S_ISDIR(mode))
 			mode |= S_ISGID;
 	}
-	tess_lock(s);
+	err = tess_meta_begin(s, TESS_MODE_XW);
+	if (err)
+		return err;
+	gen = atomic_long_read(&s->meta_gen);
 	err = TESS_RUN(s, tess_fs_create(s->fs, dir->i_ino, d->d_name.name,
 					 d->d_name.len, mode,
 					 from_kuid(&init_user_ns, uid),
@@ -109,13 +172,14 @@ static int tess_new(struct mnt_idmap *idmap, struct inode *dir,
 					 new_encode_dev(rdev), tess_now(), &a));
 	if (!err)
 		err = TESS_RUN(s, tess_fs_getattr(s->fs, dir->i_ino, &pa));
-	tess_unlock(s);
+	tess_meta_end(s);
 	if (err)
 		return err;
 	tess_inode_set_attr(dir, &pa);
 	inode = tess_iget(dir->i_sb, &a);
 	if (IS_ERR(inode))
 		return PTR_ERR(inode);
+	set_dentry_gen(d, gen);
 	d_instantiate(d, inode);
 	return 0;
 }
@@ -143,14 +207,26 @@ static int tess_remove(struct inode *dir, struct dentry *d, bool rmdir)
 	struct tess_sb *s = TESS_SB(dir->i_sb);
 	struct inode *inode = d_inode(d);
 	struct tess_attr a, pa;
+	bool range = S_ISREG(inode->i_mode);
 	int err;
 
-	tess_lock(s);
-	err = TESS_RUN(s, tess_fs_unlink(s->fs, dir->i_ino, d->d_name.name,
-					 d->d_name.len, rmdir, tess_now(), &a));
-	if (!err)
-		err = TESS_RUN(s, tess_fs_getattr(s->fs, dir->i_ino, &pa));
-	tess_unlock(s);
+	/* Other nodes write back and drop the file's data first. */
+	if (range) {
+		err = tess_tok_get(s, TESS_KEY_RANGE, inode->i_ino, TESS_MODE_XW);
+		if (err)
+			return err;
+	}
+	err = tess_meta_begin(s, TESS_MODE_XW);
+	if (!err) {
+		err = TESS_RUN(s, tess_fs_unlink(s->fs, dir->i_ino,
+						 d->d_name.name, d->d_name.len,
+						 rmdir, tess_now(), &a));
+		if (!err)
+			err = TESS_RUN(s, tess_fs_getattr(s->fs, dir->i_ino, &pa));
+		tess_meta_end(s);
+	}
+	if (range)
+		tess_tok_put(s, TESS_KEY_RANGE, inode->i_ino);
 	if (err)
 		return err;
 	tess_inode_set_attr(dir, &pa);
@@ -177,16 +253,20 @@ static int tess_setattr(struct mnt_idmap *idmap, struct dentry *d,
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 	struct tess_setattr sa = { 0 };
 	struct tess_attr a;
+	bool range = (ia->ia_valid & ATTR_SIZE) && S_ISREG(inode->i_mode);
 	int err;
 
 	err = setattr_prepare(idmap, d, ia);
 	if (err)
 		return err;
-	if (ia->ia_valid & ATTR_SIZE) {
+	if (range) {
+		err = tess_tok_get(s, TESS_KEY_RANGE, inode->i_ino, TESS_MODE_XW);
+		if (err)
+			return err;
 		/* Write back dirty data first so it cannot land past the new end. */
 		err = filemap_write_and_wait(inode->i_mapping);
 		if (err)
-			return err;
+			goto out;
 		sa.valid |= TESS_SET_SIZE;
 		sa.size = ia->ia_size;
 	}
@@ -214,15 +294,38 @@ static int tess_setattr(struct mnt_idmap *idmap, struct dentry *d,
 		sa.valid |= TESS_SET_CTIME;
 		sa.ctime = tts(ia->ia_ctime);
 	}
-	tess_lock(s);
+	err = tess_meta_begin(s, TESS_MODE_XW);
+	if (err)
+		goto out;
 	err = TESS_RUN(s, tess_fs_setattr(s->fs, inode->i_ino, &sa, tess_now(),
 					  &a));
-	tess_unlock(s);
+	tess_meta_end(s);
 	if (err)
-		return err;
-	if (ia->ia_valid & ATTR_SIZE)
+		goto out;
+	if (range) {
 		truncate_setsize(inode, ia->ia_size);
+		inode_set_mtime_to_ts(inode, ts64(a.mtime));
+	}
 	tess_inode_set_attr(inode, &a);
+out:
+	if (range)
+		tess_tok_put(s, TESS_KEY_RANGE, inode->i_ino);
+	return err;
+}
+
+static int tess_getattr(struct mnt_idmap *idmap, const struct path *path,
+			struct kstat *stat, u32 mask, unsigned int flags)
+{
+	struct inode *inode = d_inode(path->dentry);
+	int err;
+
+	/* Another node may have changed it; skip only if asked to. */
+	if (!(flags & AT_STATX_DONT_SYNC)) {
+		err = tess_refresh(inode);
+		if (err)
+			return err;
+	}
+	generic_fillattr(idmap, mask, inode, stat);
 	return 0;
 }
 
@@ -239,14 +342,18 @@ int tess_write_inode(struct inode *inode, struct writeback_control *wbc)
 	struct tess_attr a;
 	int err;
 
-	if (!S_ISREG(inode->i_mode))
+	/* Only the range token's XW holder may publish size and mtime. */
+	if (!S_ISREG(inode->i_mode) || !inode->i_nlink ||
+	    !READ_ONCE(TESS_I(inode)->size_valid))
 		return 0;
-	tess_lock(s);
+	err = tess_meta_begin(s, TESS_MODE_XW);
+	if (err)
+		return err;
 	err = TESS_RUN(s, tess_fs_setattr(s->fs, inode->i_ino, &sa, tess_now(),
 					  &a));
 	if (!err && wbc->sync_mode == WB_SYNC_ALL)
 		err = TESS_RUN(s, tess_fs_sync(s->fs));
-	tess_unlock(s);
+	tess_meta_end(s);
 	if (!err)
 		inode->i_blocks = a.blocks;
 	return err;
@@ -255,18 +362,28 @@ int tess_write_inode(struct inode *inode, struct writeback_control *wbc)
 void tess_evict_inode(struct inode *inode)
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
+	struct tess_attr a;
 	int err;
 
 	truncate_inode_pages_final(&inode->i_data);
 	clear_inode(inode);
 	if (inode->i_nlink || !s)
 		return;
-	tess_lock(s);
-	err = TESS_RUN(s, tess_fs_free_inode(s->fs, inode->i_ino));
-	tess_unlock(s);
+	err = tess_meta_begin(s, TESS_MODE_XW);
 	if (err)
-		pr_err("tessera: freeing inode %llu failed: %d\n",
-		       (u64)inode->i_ino, err);
+		goto fail;
+	/* Free it only if this is still the unlinked inode. */
+	err = TESS_RUN(s, tess_fs_getattr(s->fs, inode->i_ino, &a));
+	if (!err && a.generation == inode->i_generation && !a.nlink)
+		err = TESS_RUN(s, tess_fs_free_inode(s->fs, inode->i_ino));
+	else if (err == -ESTALE)
+		err = 0;	/* already freed */
+	tess_meta_end(s);
+	if (!err)
+		return;
+fail:
+	pr_err("tessera: freeing inode %llu failed: %d\n", (u64)inode->i_ino,
+	       err);
 }
 
 static int tess_readdir(struct file *file, struct dir_context *ctx)
@@ -283,9 +400,11 @@ static int tess_readdir(struct file *file, struct dir_context *ctx)
 		ctx->pos = 1;
 	}
 	if (ctx->pos == 1) {
-		tess_lock(s);
+		err = tess_meta_begin(s, TESS_MODE_RO);
+		if (err)
+			return err;
 		err = TESS_RUN(s, tess_fs_parent(s->fs, dir->i_ino, &parent));
-		tess_unlock(s);
+		tess_meta_end(s);
 		if (err)
 			return err;
 		if (!dir_emit(ctx, "..", 2, parent, DT_DIR))
@@ -296,9 +415,11 @@ static int tess_readdir(struct file *file, struct dir_context *ctx)
 	if (!e)
 		return -ENOMEM;
 	for (;;) {
-		tess_lock(s);
+		err = tess_meta_begin(s, TESS_MODE_RO);
+		if (err)
+			break;
 		err = TESS_RUN(s, tess_fs_readdir(s->fs, dir->i_ino, ctx->pos, e));
-		tess_unlock(s);
+		tess_meta_end(s);
 		if (err)
 			break;
 		if (!dir_emit(ctx, e->name, e->name_len, e->ino, e->ftype))
@@ -317,14 +438,17 @@ const struct inode_operations tess_dir_iops = {
 	.unlink = tess_unlink,
 	.rmdir = tess_rmdir,
 	.setattr = tess_setattr,
+	.getattr = tess_getattr,
 };
 
 const struct inode_operations tess_file_iops = {
 	.setattr = tess_setattr,
+	.getattr = tess_getattr,
 };
 
 const struct inode_operations tess_special_iops = {
 	.setattr = tess_setattr,
+	.getattr = tess_getattr,
 };
 
 const struct file_operations tess_dir_fops = {

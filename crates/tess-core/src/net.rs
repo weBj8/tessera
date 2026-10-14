@@ -9,6 +9,13 @@
 //! Connection rule: for each pair of members the node with the smaller id
 //! dials, the other accepts. An accepted connection is bound to a peer only
 //! after a valid `Hello` from a member whose id is smaller than ours.
+//!
+//! Other services ride on the same connections: [`Node::call`] sends a
+//! request with a pre-encoded body and later yields [`Action::Reply`];
+//! requests from peers (or from this node itself, looped back without a
+//! socket) come out as [`Action::Request`] and are answered with
+//! [`Node::reply`]. Calls to a peer that goes down fail with
+//! `TessErr::Shutdown`.
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
@@ -16,7 +23,7 @@ use alloc::vec::Vec;
 use tess_proto::PROTO_VERSION;
 use tess_proto::catalog::{self, Body};
 use tess_proto::ctl::{Endpoint, Member, Membership, NodeStatus, PeerState, PeerStatus};
-use tess_proto::frame::{self, Kind, Parsed, RpcHeader};
+use tess_proto::frame::{self, Kind, Parsed, RpcHeader, Svc};
 use tess_proto::msg::{Goodbye, Hello, HelloReply, Ping, PingReply};
 use tess_proto::types::{Epochs, ErrInfo, NodeId, TessErr};
 use tess_proto::wire::{Bytes, WireError};
@@ -49,6 +56,27 @@ pub enum Action {
     Close { conn: ConnId },
     /// Something worth logging.
     Event(Event),
+    /// A request for a service other than `PING`.
+    Request(Request),
+    /// The reply to a [`Node::call`]. `body` is the raw body (an `ErrInfo`
+    /// when `status` is not `Ok`).
+    Reply {
+        xid: u64,
+        status: TessErr,
+        body: Vec<u8>,
+        bulk: Vec<u8>,
+    },
+}
+
+/// An incoming request, with its raw (CRC-verified) body and bulk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub from: NodeId,
+    pub xid: u64,
+    pub service: Svc,
+    pub op: u16,
+    pub body: Vec<u8>,
+    pub bulk: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +138,8 @@ pub struct Node {
     next_xid: u64,
     now_ns: u64,
     actions: VecDeque<Action>,
+    /// Outstanding calls: xid → destination.
+    calls: BTreeMap<u64, NodeId>,
 }
 
 impl Node {
@@ -123,6 +153,7 @@ impl Node {
             next_xid: 1,
             now_ns: 0,
             actions: VecDeque::new(),
+            calls: BTreeMap::new(),
         }
     }
 
@@ -302,6 +333,10 @@ impl Node {
             let rx = core::mem::take(&mut c.rx);
             let used = match frame::parse(&rx) {
                 Ok(Parsed::Need(_)) => 0,
+                Ok(Parsed::Frame { frame, used }) if frame.header.service != Svc::Ping => {
+                    self.dispatch_raw(conn, &frame.header, frame.body, frame.bulk);
+                    used
+                }
                 Ok(Parsed::Frame { frame, used }) => match catalog::decode_frame(&frame) {
                     Ok(m) => {
                         self.dispatch(conn, m.header, m.body);
@@ -342,6 +377,88 @@ impl Node {
         }
     }
 
+    /// Send a request with an encoded `body` (plus extensions) to `dst`,
+    /// which may be this node. The reply arrives as [`Action::Reply`] with
+    /// the returned xid.
+    pub fn call(&mut self, dst: NodeId, service: Svc, op: u16, body: &[u8], bulk: &[u8]) -> Result<u64, TessErr> {
+        let local = self.local().ok_or(TessErr::Shutdown)?;
+        let xid = self.next_xid;
+        self.next_xid += 1;
+        if dst == local {
+            self.calls.insert(xid, dst);
+            self.actions.push_back(Action::Request(Request {
+                from: local,
+                xid,
+                service,
+                op,
+                body: body.to_vec(),
+                bulk: bulk.to_vec(),
+            }));
+            return Ok(xid);
+        }
+        let conn = self
+            .peers
+            .get(&dst)
+            .filter(|p| p.state == PeerState::Up)
+            .and_then(|p| p.conn)
+            .ok_or(TessErr::Shutdown)?;
+        let mut h = RpcHeader::new(Kind::Request, service, op, xid, local, dst);
+        h.mem_epoch = self.epoch();
+        let bytes = frame::build(h, body, bulk).map_err(|_| TessErr::Proto)?;
+        self.calls.insert(xid, dst);
+        self.actions.push_back(Action::Send { conn, bytes });
+        Ok(xid)
+    }
+
+    /// Forget a call whose caller gave up; a late reply is dropped.
+    pub fn cancel(&mut self, xid: u64) {
+        self.calls.remove(&xid);
+    }
+
+    /// Answer a [`Request`]. With a non-`Ok` status the body is replaced by
+    /// an `ErrInfo`. Replies to peers that went down are dropped (their
+    /// caller fails the call).
+    #[allow(clippy::too_many_arguments)]
+    pub fn reply(&mut self, to: NodeId, xid: u64, service: Svc, op: u16, status: TessErr, body: &[u8], bulk: &[u8]) {
+        let Some(local) = self.local() else { return };
+        let err_body;
+        let (body, bulk) = if status == TessErr::Ok {
+            (body, bulk)
+        } else {
+            err_body = Body::Error(ErrInfo {
+                hint_node: 0,
+                hint_epochs: Epochs {
+                    mem: self.epoch(),
+                    role: 0,
+                },
+            })
+            .encode()
+            .unwrap_or_default();
+            (&err_body[..], &[][..])
+        };
+        if to == local {
+            if self.calls.remove(&xid).is_some() {
+                self.actions.push_back(Action::Reply {
+                    xid,
+                    status,
+                    body: body.to_vec(),
+                    bulk: bulk.to_vec(),
+                });
+            }
+            return;
+        }
+        let Some(conn) = self.peers.get(&to).filter(|p| p.state == PeerState::Up).and_then(|p| p.conn) else {
+            return;
+        };
+        let mut h = RpcHeader::new(Kind::Reply, service, op, xid, local, to);
+        h.status = status;
+        h.mem_epoch = self.epoch();
+        match frame::build(h, body, bulk) {
+            Ok(bytes) => self.actions.push_back(Action::Send { conn, bytes }),
+            Err(e) => self.proto_error(conn, e),
+        }
+    }
+
     pub fn status(&self) -> NodeStatus {
         NodeStatus {
             boot_id: self.boot_id,
@@ -377,7 +494,7 @@ impl Node {
                     t_send_ns: m.t_send_ns,
                     t_recv_ns: self.now_ns,
                 });
-                self.reply(conn, &h, &r);
+                self.reply_ping(conn, &h, &r);
             }
             Some(Body::PingReply(m)) => {
                 if let Some(n) = self.conn_peer(conn)
@@ -390,6 +507,41 @@ impl Node {
             Some(Body::Error(_)) => {}
             // Services not served by this node yet.
             _ if h.kind == Kind::Request => self.reply_err(conn, &h, TessErr::Proto),
+            _ => {}
+        }
+    }
+
+    /// Frames of services other than `PING`: only on connections bound to
+    /// an `Up` peer, which must be the frame's source.
+    fn dispatch_raw(&mut self, conn: ConnId, h: &RpcHeader, body: &[u8], bulk: &[u8]) {
+        let Some(peer) = self.conn_peer(conn).filter(|_| self.conn_is_up(conn)) else {
+            self.proto_error(conn, WireError::Invalid);
+            return;
+        };
+        if h.src != peer || Some(h.dst) != self.local() {
+            self.proto_error(conn, WireError::Invalid);
+            return;
+        }
+        match h.kind {
+            Kind::Request if h.mem_epoch < self.epoch() => self.reply_err(conn, h, TessErr::StaleEpoch),
+            Kind::Request => self.actions.push_back(Action::Request(Request {
+                from: peer,
+                xid: h.xid,
+                service: h.service,
+                op: h.op,
+                body: body.to_vec(),
+                bulk: bulk.to_vec(),
+            })),
+            Kind::Reply if self.calls.get(&h.xid) == Some(&peer) => {
+                self.calls.remove(&h.xid);
+                self.actions.push_back(Action::Reply {
+                    xid: h.xid,
+                    status: h.status,
+                    body: body.to_vec(),
+                    bulk: bulk.to_vec(),
+                });
+            }
+            // Oneway and cancel frames are not used by these services yet.
             _ => {}
         }
     }
@@ -429,7 +581,7 @@ impl Node {
             features: 0,
             noise_msg: Bytes::default(),
         });
-        self.reply(conn, h, &r);
+        self.reply_ping(conn, h, &r);
         self.mark_up(m.node, conn, m.boot_id, PROTO_VERSION);
     }
 
@@ -473,6 +625,17 @@ impl Node {
             if was_up {
                 self.event(Event::PeerDown { node: n });
             }
+        }
+        // Calls to the peer can no longer be answered.
+        let failed: Vec<u64> = self.calls.iter().filter(|(_, d)| **d == n).map(|(x, _)| *x).collect();
+        for xid in failed {
+            self.calls.remove(&xid);
+            self.actions.push_back(Action::Reply {
+                xid,
+                status: TessErr::Shutdown,
+                body: Vec::new(),
+                bulk: Vec::new(),
+            });
         }
     }
 
@@ -525,7 +688,7 @@ impl Node {
         }
     }
 
-    fn reply(&mut self, conn: ConnId, req: &RpcHeader, body: &Body) {
+    fn reply_ping(&mut self, conn: ConnId, req: &RpcHeader, body: &Body) {
         let Some((op, _)) = body.op_kind() else {
             return;
         };

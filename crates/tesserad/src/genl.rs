@@ -8,7 +8,9 @@ use neli::nl::NlPayload;
 use neli::router::synchronous::NlRouter;
 use neli::types::{Buffer, GenlBuffer};
 use neli::utils::Groups;
-use tess_proto::ctl::{Membership, Mkfs as MkfsReq, MountPrepare as PrepareReq, NodeStatus, genl};
+use tess_proto::ctl::{
+    Membership, Mkfs as MkfsReq, MountPrepare as PrepareReq, NodeStatus, ServeNsds, genl,
+};
 use tess_proto::wire::Wire;
 
 #[neli_enum(serialized_type = "u8")]
@@ -18,6 +20,7 @@ pub enum Cmd {
     StatsGet = 2,
     MountPrepare = 3,
     Mkfs = 4,
+    SetNsds = 5,
 }
 impl neli::consts::genl::Cmd for Cmd {}
 
@@ -34,6 +37,7 @@ const _: () = assert!(
         && genl::CMD_STATS_GET == 2
         && genl::CMD_MOUNT_PREPARE == 3
         && genl::CMD_MKFS == 4
+        && genl::CMD_SET_NSDS == 5
 );
 const _: () = assert!(genl::ATTR_BLOB == 1);
 
@@ -93,6 +97,12 @@ impl Module {
 
     pub fn mount_prepare(&self, p: &PrepareReq) -> Result<(), Err> {
         self.call(Cmd::MountPrepare, Some(p.to_vec()?))?;
+        Ok(())
+    }
+
+    /// Replace the disks this node serves to the others.
+    pub fn set_nsds(&self, s: &ServeNsds) -> Result<(), Err> {
+        self.call(Cmd::SetNsds, Some(s.to_vec()?))?;
         Ok(())
     }
 

@@ -1,0 +1,364 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Calls into cluster services (§8.2, §11.5): waiters for NSD and token
+ * calls, and the work items that serve NSD requests and handle token
+ * revokes coming from peers.
+ *
+ * A caller registers a struct tess_call on tm.calls, starts the call and
+ * sleeps on its completion; the action pump completes it when the
+ * matching TESS_ACT_*_DONE comes out of the core. Serve and revoke
+ * requests run on tm.svc_wq because they sleep on disk I/O and mount
+ * locks, which must never happen under tm.lock.
+ */
+#include <linux/blkdev.h>
+#include <linux/delay.h>
+#include <linux/slab.h>
+#include <linux/vmalloc.h>
+
+#include "../tessera.h"
+
+#define TESS_CALL_TIMEOUT (60 * HZ)
+/* Transient failures (peer down, epoch change) are retried this long. */
+#define TESS_RETRY_MS 30000
+#define TESS_RETRY_STEP_MS 100
+
+static void call_init(struct tess_call *c, void *buf, size_t len)
+{
+	memset(c, 0, sizeof(*c));
+	INIT_LIST_HEAD(&c->list);
+	init_completion(&c->done);
+	c->cookie = atomic64_inc_return(&tm.next_cookie);
+	c->buf = buf;
+	c->buf_len = len;
+}
+
+/* Caller holds tm.lock. */
+static void call_add(struct tess_call *c)
+{
+	lockdep_assert_held(&tm.lock);
+	list_add_tail(&c->list, &tm.calls);
+}
+
+static int call_wait(struct tess_call *c)
+{
+	if (!wait_for_completion_timeout(&c->done, TESS_CALL_TIMEOUT)) {
+		mutex_lock(&tm.lock);
+		if (!list_empty(&c->list)) {
+			list_del_init(&c->list);
+			tess_node_cancel(tm.node, c->cookie);
+			mutex_unlock(&tm.lock);
+			return -ETIMEDOUT;
+		}
+		mutex_unlock(&tm.lock);
+		wait_for_completion(&c->done);
+	}
+	return c->status;
+}
+
+/* Complete the waiter of a TESS_ACT_NSD_DONE or TESS_ACT_TOK_DONE. */
+void tess_call_done(const struct tess_action *a)
+{
+	struct tess_call *c;
+
+	lockdep_assert_held(&tm.lock);
+	list_for_each_entry(c, &tm.calls, list) {
+		if (c->cookie != a->cookie)
+			continue;
+		list_del_init(&c->list);
+		c->status = a->status;
+		c->mode = a->mode;
+		c->seq = a->seq;
+		c->size = a->size;
+		if (!c->status && c->buf) {
+			if (a->len == c->buf_len)
+				memcpy(c->buf, a->data, a->len);
+			else
+				c->status = -EIO;
+		}
+		complete(&c->done);
+		return;
+	}
+}
+
+static int nsd_call_once(u32 server, const u8 nsd_id[16], u32 op, u64 off,
+			 void *buf, size_t len, u64 *size)
+{
+	struct tess_call c;
+	bool read = op == TESS_SERVE_READ;
+	int err;
+
+	call_init(&c, read ? buf : NULL, read ? len : 0);
+	mutex_lock(&tm.lock);
+	call_add(&c);
+	err = tess_node_nsd_call(tm.node, c.cookie, server, nsd_id, op, off,
+				 read ? NULL : buf, len);
+	if (err)
+		list_del_init(&c.list);
+	else
+		tess_run_actions();
+	mutex_unlock(&tm.lock);
+	if (err)
+		return err;
+	err = call_wait(&c);
+	if (!err && size)
+		*size = c.size;
+	return err;
+}
+
+int tess_nsd_call(u32 server, const u8 nsd_id[16], u32 op, u64 off, void *buf,
+		  size_t len, u64 *size)
+{
+	unsigned int waited = 0;
+	int err;
+
+	for (;;) {
+		err = nsd_call_once(server, nsd_id, op, off, buf, len, size);
+		if (err != -EAGAIN || waited >= TESS_RETRY_MS)
+			return err;
+		msleep(TESS_RETRY_STEP_MS);
+		waited += TESS_RETRY_STEP_MS;
+	}
+}
+
+int tess_tok_acquire(u32 server, const u8 fs_id[16], u32 key_type,
+		     u64 key_ino, u32 mode, u32 *got, u64 *seq)
+{
+	unsigned int waited = 0;
+	struct tess_call c;
+	int err;
+
+	for (;;) {
+		call_init(&c, NULL, 0);
+		mutex_lock(&tm.lock);
+		call_add(&c);
+		err = tess_node_tok_acquire(tm.node, c.cookie, server, fs_id,
+					    key_type, key_ino, mode);
+		if (err)
+			list_del_init(&c.list);
+		else
+			tess_run_actions();
+		mutex_unlock(&tm.lock);
+		if (!err)
+			err = call_wait(&c);
+		if (!err) {
+			*got = c.mode;
+			*seq = c.seq;
+			return 0;
+		}
+		if ((err != -EAGAIN && err != -EBUSY) || waited >= TESS_RETRY_MS)
+			return err;
+		msleep(TESS_RETRY_STEP_MS);
+		waited += TESS_RETRY_STEP_MS;
+	}
+}
+
+/* ---- serving local disks to peers (§11.5) ------------------------------- */
+
+struct tess_serve {
+	struct work_struct work;
+	u32 from;
+	u64 xid;
+	u32 op;
+	u32 nsd;
+	u64 off;
+	u64 size;
+	void *data;
+	size_t len;
+};
+
+static void tess_serve_work(struct work_struct *w)
+{
+	struct tess_serve *r = container_of(w, struct tess_serve, work);
+	struct block_device *bdev = NULL;
+	void *buf = NULL;
+	size_t buf_len = 0;
+	u64 size = 0;
+	int err = 0;
+
+	down_read(&tm.served_sem);
+	if (r->nsd < tm.n_served && tm.served[r->nsd])
+		bdev = file_bdev(tm.served[r->nsd]);
+	if (!bdev) {
+		err = -ENODEV;
+		goto out;
+	}
+	switch (r->op) {
+	case TESS_SERVE_READ:
+		buf = kvmalloc(r->size, GFP_NOIO);
+		if (!buf) {
+			err = -ENOMEM;
+			break;
+		}
+		buf_len = r->size;
+		err = tess_bdev_rw(bdev, r->off, buf, buf_len, false);
+		break;
+	case TESS_SERVE_WRITE:
+		err = tess_bdev_rw(bdev, r->off, r->data, r->len, true);
+		/* The reply reports the sectors written. */
+		buf = r->data;
+		buf_len = r->len;
+		break;
+	case TESS_SERVE_FLUSH:
+		err = blkdev_issue_flush(bdev);
+		break;
+	case TESS_SERVE_INFO:
+		size = bdev_nr_bytes(bdev);
+		break;
+	default:
+		err = -EINVAL;
+	}
+out:
+	up_read(&tm.served_sem);
+	mutex_lock(&tm.lock);
+	tess_node_serve_reply(tm.node, r->from, r->xid, r->op, err, buf,
+			      err ? 0 : buf_len, size);
+	tess_run_actions();
+	mutex_unlock(&tm.lock);
+	if (buf != r->data)
+		kvfree(buf);
+	kvfree(r->data);
+	kfree(r);
+}
+
+void tess_queue_serve(const struct tess_action *a)
+{
+	struct tess_serve *r = kzalloc(sizeof(*r), GFP_NOFS);
+
+	lockdep_assert_held(&tm.lock);
+	if (r && a->len) {
+		r->data = kvmalloc(a->len, GFP_NOFS);
+		if (!r->data) {
+			kfree(r);
+			r = NULL;
+		}
+	}
+	if (!r) {
+		/* The requester retries or fails the I/O. */
+		tess_node_serve_reply(tm.node, a->from, a->xid, a->serve_op,
+				      -ENOMEM, NULL, 0, 0);
+		return;
+	}
+	INIT_WORK(&r->work, tess_serve_work);
+	r->from = a->from;
+	r->xid = a->xid;
+	r->op = a->serve_op;
+	r->nsd = a->nsd;
+	r->off = a->off;
+	r->size = a->size;
+	if (a->len) {
+		memcpy(r->data, a->data, a->len);
+		r->len = a->len;
+	}
+	queue_work(tm.svc_wq, &r->work);
+}
+
+/* Replace the served disks; called with the new list installed in the core. */
+int tess_served_reopen(void)
+{
+	struct file **files = NULL;
+	char *path;
+	u32 i, n;
+	int err = 0;
+
+	path = kmalloc(PATH_MAX, GFP_KERNEL);
+	if (!path)
+		return -ENOMEM;
+	down_write(&tm.served_sem);
+	for (i = 0; i < tm.n_served; i++)
+		if (tm.served[i])
+			fput(tm.served[i]);
+	kfree(tm.served);
+	tm.served = NULL;
+	tm.n_served = 0;
+	mutex_lock(&tm.lock);
+	n = tess_node_n_nsds(tm.node);
+	mutex_unlock(&tm.lock);
+	if (n)
+		files = kcalloc(n, sizeof(*files), GFP_KERNEL);
+	if (n && !files) {
+		err = -ENOMEM;
+		goto out;
+	}
+	for (i = 0; i < n; i++) {
+		struct file *f;
+		int len;
+
+		mutex_lock(&tm.lock);
+		len = tess_node_nsd_path(tm.node, i, path, PATH_MAX - 1);
+		mutex_unlock(&tm.lock);
+		if (len <= 0)
+			continue;
+		path[len] = 0;
+		f = bdev_file_open_by_path(path, BLK_OPEN_READ | BLK_OPEN_WRITE,
+					   NULL, NULL);
+		if (IS_ERR(f)) {
+			pr_err("tessera: cannot serve %s: %ld\n", path, PTR_ERR(f));
+			continue;
+		}
+		files[i] = f;
+		pr_info("tessera: serving %s\n", path);
+	}
+	tm.served = files;
+	tm.n_served = n;
+out:
+	up_write(&tm.served_sem);
+	kfree(path);
+	return err;
+}
+
+void tess_served_close(void)
+{
+	u32 i;
+
+	down_write(&tm.served_sem);
+	for (i = 0; i < tm.n_served; i++)
+		if (tm.served[i])
+			fput(tm.served[i]);
+	kfree(tm.served);
+	tm.served = NULL;
+	tm.n_served = 0;
+	up_write(&tm.served_sem);
+}
+
+/* ---- token revokes from peers (§8.2.3) ----------------------------------- */
+
+struct tess_revoke {
+	struct work_struct work;
+	struct tess_revoke_req req;
+};
+
+static void tess_revoke_work(struct work_struct *w)
+{
+	struct tess_revoke *r = container_of(w, struct tess_revoke, work);
+	struct tess_revoke_req *q = &r->req;
+	struct tess_sb *s;
+	u32 kept = TESS_MODE_NL;
+	u64 seq = 0;
+
+	s = tess_mount_get(q->fs_id);
+	if (s) {
+		tess_handle_revoke(s, q, &kept, &seq);
+		tess_mount_put(s);
+	}
+	mutex_lock(&tm.lock);
+	tess_node_tok_revoke_reply(tm.node, q->from, q->xid, q->ticket,
+				   q->key_type, q->key_ino, kept, seq);
+	tess_run_actions();
+	mutex_unlock(&tm.lock);
+	kfree(r);
+}
+
+void tess_queue_revoke(const struct tess_action *a)
+{
+	struct tess_revoke *r = kzalloc(sizeof(*r), GFP_NOFS | __GFP_NOFAIL);
+
+	INIT_WORK(&r->work, tess_revoke_work);
+	r->req.from = a->from;
+	r->req.xid = a->xid;
+	memcpy(r->req.fs_id, a->fs_id, 16);
+	r->req.key_type = a->key_type;
+	r->req.key_ino = a->key_ino;
+	r->req.mode = a->mode;
+	r->req.ticket = a->ticket;
+	queue_work(tm.svc_wq, &r->work);
+}

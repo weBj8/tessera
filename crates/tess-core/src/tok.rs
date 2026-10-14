@@ -1,0 +1,625 @@
+//! Tokens (§8): the token server table, the client token cache with local
+//! pins, and the requester-driven acquire flow of §8.2.2.
+//!
+//! Supported so far: whole-object `RO`/`XW` tokens on any generic key
+//! (`Range` keys are always granted as `[0, ∞)`). Everything here is a pure
+//! state machine; message transport is the caller's.
+
+use alloc::collections::BTreeMap;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use tess_proto::catalog::Body;
+use tess_proto::msg::{TokAcquire, TokGrant, TokRelinquish, TokReq, TokResult, TokRevoke, TokRevokeReply};
+use tess_proto::types::{Epochs, Mode, NodeId, Range64, TessErr, TokenKey};
+
+/// `FsGlobal` key protecting all metadata of a file system in this build
+/// (namespace, inodes, allocation maps). The full design splits this into
+/// `Inode`, `DirBlock`, `AllocRegion`, `InoRegion` keys (§8.1.1).
+pub const TOK_META: u16 = 1;
+
+/// Rounds of `Busy` → revoke → re-acquire before an acquire gives up. A
+/// round repeats when a holder's reply is stale (its grant was still in
+/// flight), which resolves within a few round trips.
+pub const MAX_ROUNDS: u32 = 10_000;
+/// Revoke deadline sent to holders.
+pub const REVOKE_DEADLINE_MS: u32 = 30_000;
+
+/// Generic-mode compatibility (§8.1.2): `RO` is shared, `XW` exclusive.
+pub fn compatible(a: Mode, b: Mode) -> bool {
+    matches!((a, b), (Mode::Nl, _) | (_, Mode::Nl) | (Mode::Ro, Mode::Ro))
+}
+
+/// Whether holding `held` satisfies a need for `want`.
+pub fn covers(held: Mode, want: Mode) -> bool {
+    match want {
+        Mode::Nl => true,
+        Mode::Ro => matches!(held, Mode::Ro | Mode::Xw),
+        _ => held == want,
+    }
+}
+
+/// The mode a holder may keep when a requester wants `want`.
+pub fn keep_for(want: Mode) -> Mode {
+    if want == Mode::Ro { Mode::Ro } else { Mode::Nl }
+}
+
+fn supported(mode: Mode) -> bool {
+    matches!(mode, Mode::Ro | Mode::Xw)
+}
+
+// ---- server -------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Holder {
+    node: NodeId,
+    mode: Mode,
+    /// Grant sequence number this holder got.
+    seq: u64,
+}
+
+#[derive(Debug, Default)]
+struct KeyState {
+    seq: u64,
+    holders: Vec<Holder>,
+}
+
+/// Token server state for every file system it serves (one partition per
+/// file system).
+#[derive(Debug, Default)]
+pub struct TokServer {
+    fss: BTreeMap<[u8; 16], BTreeMap<TokenKey, KeyState>>,
+    next_ticket: u64,
+}
+
+impl TokServer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Handle `TokAcquire` from `from` (§8.2.2).
+    pub fn acquire(&mut self, fs: [u8; 16], from: NodeId, a: &TokAcquire) -> TokGrant {
+        let keys = self.fss.entry(fs).or_default();
+        let mut results = Vec::new();
+        for r in &a.keys {
+            let st = keys.entry(r.key).or_default();
+            // Apply the holders' revoke replies collected by the requester.
+            // A reply only counts if it names the grant the holder still has.
+            for rep in a.revoke_replies.iter().filter(|x| x.key == r.key) {
+                if let Some(i) = st.holders.iter().position(|h| h.seq == rep.seq && h.node != from) {
+                    if rep.kept_mode == Mode::Nl {
+                        st.holders.remove(i);
+                    } else if let Some(h) = st.holders.get_mut(i) {
+                        h.mode = rep.kept_mode;
+                    }
+                }
+            }
+            if !supported(r.mode) {
+                results.push(TokResult::Denied {
+                    key: r.key,
+                    err: tess_proto::msg::TokErr::NoMem,
+                });
+                continue;
+            }
+            let conflicting: Vec<NodeId> = st
+                .holders
+                .iter()
+                .filter(|h| h.node != from && !compatible(h.mode, r.mode))
+                .map(|h| h.node)
+                .collect();
+            if conflicting.is_empty() {
+                st.seq += 1;
+                let seq = st.seq;
+                let mode = match st.holders.iter().find(|h| h.node == from) {
+                    Some(h) if covers(h.mode, r.mode) => h.mode,
+                    _ => r.mode,
+                };
+                st.holders.retain(|h| h.node != from);
+                st.holders.push(Holder { node: from, mode, seq });
+                results.push(TokResult::Granted {
+                    key: r.key,
+                    mode,
+                    range: Range64::FULL,
+                    seq,
+                    data: None,
+                });
+            } else {
+                self.next_ticket += 1;
+                results.push(TokResult::Busy {
+                    key: r.key,
+                    holders: conflicting,
+                    revoke_ticket: self.next_ticket,
+                });
+            }
+        }
+        TokGrant {
+            req_id: a.req_id,
+            results,
+        }
+    }
+
+    /// Handle `TokRelinquish`: `from` gives up the listed tokens.
+    pub fn relinquish(&mut self, fs: [u8; 16], from: NodeId, r: &TokRelinquish) {
+        let Some(keys) = self.fss.get_mut(&fs) else {
+            return;
+        };
+        for (k, m, _) in &r.keys {
+            if let Some(st) = keys.get_mut(k) {
+                if *m == Mode::Nl {
+                    st.holders.retain(|h| h.node != from);
+                } else if let Some(h) = st.holders.iter_mut().find(|h| h.node == from) {
+                    h.mode = *m;
+                }
+                if st.holders.is_empty() {
+                    keys.remove(k);
+                }
+            }
+        }
+    }
+
+    /// Forget every token of `node` (its old instance is gone, §8.3.3).
+    pub fn drop_node(&mut self, node: NodeId) {
+        for keys in self.fss.values_mut() {
+            keys.retain(|_, st| {
+                st.holders.retain(|h| h.node != node);
+                !st.holders.is_empty()
+            });
+        }
+    }
+
+    /// Holders of `key` (for status and tests).
+    pub fn holders(&self, fs: &[u8; 16], key: &TokenKey) -> Vec<(NodeId, Mode)> {
+        self.fss
+            .get(fs)
+            .and_then(|k| k.get(key))
+            .map(|st| st.holders.iter().map(|h| (h.node, h.mode)).collect())
+            .unwrap_or_default()
+    }
+}
+
+// ---- client -------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+struct Held {
+    mode: Mode,
+    seq: u64,
+    /// Local users that must finish before a revoke proceeds (§8.2.3).
+    pins: u32,
+    revoking: bool,
+    /// Granted and not used yet: a revoke waits a moment so the requester
+    /// that asked for it gets to use it once (anti-livelock).
+    fresh: bool,
+}
+
+/// Result of [`TokClient::pin`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pin {
+    Pinned,
+    /// Not held in a sufficient mode: acquire it.
+    Acquire,
+    /// A revoke is in progress: wait and retry.
+    Revoking,
+}
+
+/// Result of [`TokClient::begin_revoke`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Revoke {
+    /// Proceed: make the state covered by the token durable/invalid.
+    Proceed { held: Mode },
+    /// Local users still pin the token, or it was just granted: retry.
+    Wait,
+}
+
+/// One file system's token cache on a node.
+#[derive(Debug, Default)]
+pub struct TokClient {
+    toks: BTreeMap<TokenKey, Held>,
+}
+
+impl TokClient {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn mode(&self, key: &TokenKey) -> Mode {
+        self.toks.get(key).map_or(Mode::Nl, |h| h.mode)
+    }
+
+    /// Usable for `mode` right now (held and not being revoked).
+    pub fn usable(&self, key: &TokenKey, mode: Mode) -> bool {
+        self.toks
+            .get(key)
+            .is_some_and(|h| !h.revoking && covers(h.mode, mode))
+    }
+
+    /// Mark the token used (clears the post-grant grace).
+    pub fn touch(&mut self, key: &TokenKey) {
+        if let Some(h) = self.toks.get_mut(key) {
+            h.fresh = false;
+        }
+    }
+
+    pub fn pin(&mut self, key: &TokenKey, mode: Mode) -> Pin {
+        match self.toks.get_mut(key) {
+            Some(h) if h.revoking => Pin::Revoking,
+            Some(h) if covers(h.mode, mode) => {
+                h.pins += 1;
+                h.fresh = false;
+                Pin::Pinned
+            }
+            _ => Pin::Acquire,
+        }
+    }
+
+    pub fn unpin(&mut self, key: &TokenKey) {
+        if let Some(h) = self.toks.get_mut(key) {
+            h.pins = h.pins.saturating_sub(1);
+        }
+    }
+
+    pub fn pins(&self, key: &TokenKey) -> u32 {
+        self.toks.get(key).map_or(0, |h| h.pins)
+    }
+
+    /// A grant arrived. Grants never lower a held mode.
+    pub fn granted(&mut self, key: TokenKey, mode: Mode, seq: u64) {
+        let e = self.toks.entry(key).or_insert(Held {
+            mode: Mode::Nl,
+            seq: 0,
+            pins: 0,
+            revoking: false,
+            fresh: false,
+        });
+        if seq >= e.seq {
+            e.mode = mode;
+            e.seq = seq;
+            e.fresh = true;
+        }
+    }
+
+    /// Start handling a revoke of `key`. `force` skips the post-grant grace.
+    pub fn begin_revoke(&mut self, key: &TokenKey, force: bool) -> Revoke {
+        match self.toks.get_mut(key) {
+            None => Revoke::Proceed { held: Mode::Nl },
+            Some(h) if h.pins > 0 || (h.fresh && !force) => Revoke::Wait,
+            Some(h) => {
+                h.revoking = true;
+                Revoke::Proceed { held: h.mode }
+            }
+        }
+    }
+
+    /// Finish a revoke keeping `kept`; returns the reply for the server.
+    pub fn end_revoke(&mut self, ticket: u64, key: TokenKey, kept: Mode) -> TokRevokeReply {
+        let seq = match self.toks.get_mut(&key) {
+            Some(h) => {
+                h.revoking = false;
+                if !covers(kept, h.mode) {
+                    h.mode = kept;
+                }
+                let s = h.seq;
+                if h.mode == Mode::Nl && h.pins == 0 {
+                    self.toks.remove(&key);
+                }
+                s
+            }
+            None => 0,
+        };
+        TokRevokeReply {
+            ticket,
+            key,
+            kept_mode: kept,
+            kept: if kept == Mode::Nl { Vec::new() } else { vec![Range64::FULL] },
+            seq,
+            data: None,
+        }
+    }
+
+    /// Everything held, for `TokRelinquish` at unmount. Clears the cache.
+    pub fn take_all(&mut self) -> TokRelinquish {
+        let keys = core::mem::take(&mut self.toks)
+            .into_keys()
+            .map(|k| (k, Mode::Nl, Range64::FULL))
+            .collect();
+        TokRelinquish { keys }
+    }
+}
+
+// ---- requester-driven acquire (§8.2.2) ---------------------------------
+
+/// One message to send for an [`Acquire`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rpc {
+    pub dst: NodeId,
+    pub body: Body,
+}
+
+/// Next step of an [`Acquire`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// Send these; feed every reply to [`Acquire::reply`] (by index).
+    Send(Vec<Rpc>),
+    Granted { mode: Mode, seq: u64 },
+    Failed(TessErr),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Acquire,
+    Revoke,
+}
+
+/// The acquire flow of one key: `TokAcquire` to the server; on `Busy`
+/// `TokRevoke` to every conflicting holder in parallel; `TokAcquire` again
+/// with their replies.
+#[derive(Debug)]
+pub struct Acquire {
+    key: TokenKey,
+    mode: Mode,
+    server: NodeId,
+    local: NodeId,
+    epochs: Epochs,
+    req_id: u64,
+    phase: Phase,
+    rounds: u32,
+    ticket: u64,
+    /// Replies of the current round, by index; `None` until received.
+    replies: Vec<Option<(TessErr, Option<Body>)>>,
+    collected: Vec<TokRevokeReply>,
+}
+
+impl Acquire {
+    pub fn new(key: TokenKey, mode: Mode, server: NodeId, local: NodeId, epochs: Epochs, req_id: u64) -> Self {
+        Self {
+            key,
+            mode,
+            server,
+            local,
+            epochs,
+            req_id,
+            phase: Phase::Acquire,
+            rounds: 0,
+            ticket: 0,
+            replies: Vec::new(),
+            collected: Vec::new(),
+        }
+    }
+
+    pub fn key(&self) -> TokenKey {
+        self.key
+    }
+
+    fn acquire_rpc(&mut self) -> Step {
+        let replies = core::mem::take(&mut self.collected);
+        let body = Body::TokAcquire(TokAcquire {
+            req_id: self.req_id,
+            epochs: self.epochs,
+            flags: 0,
+            keys: vec![TokReq {
+                key: self.key,
+                mode: self.mode,
+                required: Range64::FULL,
+                desired: Range64::FULL,
+            }],
+            revoke_replies: replies,
+        });
+        self.phase = Phase::Acquire;
+        self.replies = vec![None];
+        Step::Send(vec![Rpc {
+            dst: self.server,
+            body,
+        }])
+    }
+
+    pub fn start(&mut self) -> Step {
+        self.acquire_rpc()
+    }
+
+    /// Reply `i` of the current round. Returns the next step once every
+    /// reply of the round is in.
+    pub fn reply(&mut self, i: usize, status: TessErr, body: Option<Body>) -> Option<Step> {
+        if let Some(slot) = self.replies.get_mut(i) {
+            *slot = Some((status, body));
+        }
+        if self.replies.iter().any(Option::is_none) {
+            return None;
+        }
+        let replies = core::mem::take(&mut self.replies);
+        Some(match self.phase {
+            Phase::Acquire => self.on_grant(replies),
+            Phase::Revoke => self.on_revoked(replies),
+        })
+    }
+
+    fn on_grant(&mut self, mut replies: Vec<Option<(TessErr, Option<Body>)>>) -> Step {
+        let Some(Some((status, body))) = replies.pop() else {
+            return Step::Failed(TessErr::Proto);
+        };
+        if status != TessErr::Ok {
+            return Step::Failed(status);
+        }
+        let Some(Body::TokAcquireReply(g)) = body else {
+            return Step::Failed(TessErr::Proto);
+        };
+        match g.results.into_iter().find(|r| r.key() == self.key) {
+            Some(TokResult::Granted { mode, seq, .. }) if covers(mode, self.mode) => Step::Granted { mode, seq },
+            Some(TokResult::Busy {
+                holders,
+                revoke_ticket,
+                ..
+            }) => {
+                self.rounds += 1;
+                if self.rounds > MAX_ROUNDS {
+                    return Step::Failed(TessErr::Busy);
+                }
+                self.ticket = revoke_ticket;
+                self.phase = Phase::Revoke;
+                self.replies = vec![None; holders.len()];
+                let want = keep_for(self.mode);
+                Step::Send(
+                    holders
+                        .into_iter()
+                        .map(|h| Rpc {
+                            dst: h,
+                            body: Body::TokRevoke(TokRevoke {
+                                ticket: revoke_ticket,
+                                key: self.key,
+                                want_mode: want,
+                                range: Range64::FULL,
+                                requester: self.local,
+                                deadline_ms: REVOKE_DEADLINE_MS,
+                            }),
+                        })
+                        .collect(),
+                )
+            }
+            Some(TokResult::Denied { .. }) => Step::Failed(TessErr::Denied),
+            _ => Step::Failed(TessErr::Proto),
+        }
+    }
+
+    fn on_revoked(&mut self, replies: Vec<Option<(TessErr, Option<Body>)>>) -> Step {
+        for r in replies.into_iter().flatten() {
+            match r {
+                (TessErr::Ok, Some(Body::TokRevokeReply(rep))) if rep.key == self.key => {
+                    self.collected.push(rep);
+                }
+                // A failed revoke leaves the holder in the table: the next
+                // acquire answers `Busy` again and the round repeats.
+                _ => {}
+            }
+        }
+        self.acquire_rpc()
+    }
+}
+
+trait ResultKey {
+    fn key(&self) -> TokenKey;
+}
+
+impl ResultKey for TokResult {
+    fn key(&self) -> TokenKey {
+        match self {
+            TokResult::Granted { key, .. } | TokResult::Busy { key, .. } | TokResult::Denied { key, .. } => *key,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+    use super::*;
+
+    const FS: [u8; 16] = [1; 16];
+    const META: TokenKey = TokenKey::FsGlobal { what: 1 };
+
+    /// Run an acquire for `node` against `ts`, revoking through `clients`.
+    fn acquire(ts: &mut TokServer, clients: &mut BTreeMap<NodeId, TokClient>, node: NodeId, mode: Mode) -> Mode {
+        let mut op = Acquire::new(META, mode, 1, node, Epochs { mem: 1, role: 0 }, 7);
+        let mut step = op.start();
+        loop {
+            match step {
+                Step::Granted { mode, seq } => {
+                    clients.entry(node).or_default().granted(META, mode, seq);
+                    return mode;
+                }
+                Step::Failed(e) => panic!("{e:?}"),
+                Step::Send(rpcs) => {
+                    let mut next = None;
+                    for (i, r) in rpcs.into_iter().enumerate() {
+                        let rep = match r.body {
+                            Body::TokAcquire(a) => Body::TokAcquireReply(ts.acquire(FS, node, &a)),
+                            Body::TokRevoke(rv) => {
+                                let c = clients.entry(r.dst).or_default();
+                                assert!(matches!(c.begin_revoke(&rv.key, true), Revoke::Proceed { .. }));
+                                Body::TokRevokeReply(c.end_revoke(rv.ticket, rv.key, rv.want_mode))
+                            }
+                            other => panic!("{other:?}"),
+                        };
+                        next = op.reply(i, TessErr::Ok, Some(rep)).or(next);
+                    }
+                    step = next.unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_readers_exclusive_writer() {
+        let mut ts = TokServer::new();
+        let mut c = BTreeMap::new();
+        assert_eq!(acquire(&mut ts, &mut c, 1, Mode::Ro), Mode::Ro);
+        assert_eq!(acquire(&mut ts, &mut c, 2, Mode::Ro), Mode::Ro);
+        assert_eq!(ts.holders(&FS, &META).len(), 2);
+        assert_eq!(acquire(&mut ts, &mut c, 3, Mode::Xw), Mode::Xw);
+        assert_eq!(ts.holders(&FS, &META), vec![(3, Mode::Xw)]);
+        assert_eq!(c[&1].mode(&META), Mode::Nl);
+        assert_eq!(c[&2].mode(&META), Mode::Nl);
+        // A reader downgrades the writer to RO.
+        assert_eq!(acquire(&mut ts, &mut c, 1, Mode::Ro), Mode::Ro);
+        assert_eq!(c[&3].mode(&META), Mode::Ro);
+        let mut h = ts.holders(&FS, &META);
+        h.sort();
+        assert_eq!(h, vec![(1, Mode::Ro), (3, Mode::Ro)]);
+        // Upgrade in place by the only other reader's revoke.
+        assert_eq!(acquire(&mut ts, &mut c, 3, Mode::Xw), Mode::Xw);
+        assert_eq!(ts.holders(&FS, &META), vec![(3, Mode::Xw)]);
+    }
+
+    #[test]
+    fn stale_revoke_reply_is_ignored() {
+        let mut ts = TokServer::new();
+        let a = TokAcquire {
+            req_id: 1,
+            epochs: Epochs { mem: 1, role: 0 },
+            flags: 0,
+            keys: vec![TokReq {
+                key: META,
+                mode: Mode::Xw,
+                required: Range64::FULL,
+                desired: Range64::FULL,
+            }],
+            revoke_replies: Vec::new(),
+        };
+        let g = ts.acquire(FS, 1, &a);
+        let TokResult::Granted { seq, .. } = g.results[0] else { panic!() };
+        // Node 2 is told to revoke node 1, but node 1 re-acquires first.
+        let g2 = ts.acquire(FS, 2, &a);
+        assert!(matches!(g2.results[0], TokResult::Busy { .. }));
+        let g1 = ts.acquire(FS, 1, &a);
+        let TokResult::Granted { seq: seq1, .. } = g1.results[0] else { panic!() };
+        assert!(seq1 > seq);
+        let mut b = a.clone();
+        b.revoke_replies = vec![TokRevokeReply {
+            ticket: 1,
+            key: META,
+            kept_mode: Mode::Nl,
+            kept: Vec::new(),
+            seq,
+            data: None,
+        }];
+        assert!(matches!(ts.acquire(FS, 2, &b).results[0], TokResult::Busy { .. }));
+        b.revoke_replies[0].seq = seq1;
+        assert!(matches!(ts.acquire(FS, 2, &b).results[0], TokResult::Granted { .. }));
+    }
+
+    #[test]
+    fn pins_block_revoke_and_relinquish() {
+        let mut c = TokClient::new();
+        assert_eq!(c.pin(&META, Mode::Ro), Pin::Acquire);
+        c.granted(META, Mode::Xw, 3);
+        assert_eq!(c.begin_revoke(&META, false), Revoke::Wait, "fresh grant");
+        assert_eq!(c.pin(&META, Mode::Ro), Pin::Pinned);
+        assert_eq!(c.begin_revoke(&META, true), Revoke::Wait, "pinned");
+        c.unpin(&META);
+        assert_eq!(c.begin_revoke(&META, false), Revoke::Proceed { held: Mode::Xw });
+        assert_eq!(c.pin(&META, Mode::Ro), Pin::Revoking);
+        let r = c.end_revoke(9, META, Mode::Ro);
+        assert_eq!((r.seq, r.kept_mode), (3, Mode::Ro));
+        assert!(c.usable(&META, Mode::Ro));
+        assert!(!c.usable(&META, Mode::Xw));
+        let mut ts = TokServer::new();
+        ts.relinquish(FS, 1, &c.take_all());
+        assert_eq!(c.mode(&META), Mode::Nl);
+    }
+}

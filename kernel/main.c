@@ -63,6 +63,16 @@ void tess_run_actions(void)
 		case TESS_ACT_LOG:
 			pr_info("tessera: %.*s\n", (int)a.len, a.data);
 			break;
+		case TESS_ACT_NSD_DONE:
+		case TESS_ACT_TOK_DONE:
+			tess_call_done(&a);
+			break;
+		case TESS_ACT_SERVE:
+			tess_queue_serve(&a);
+			break;
+		case TESS_ACT_REVOKE:
+			tess_queue_revoke(&a);
+			break;
 		}
 	}
 	/* The listening port follows the installed view. */
@@ -92,6 +102,11 @@ static int __init tessera_init(void)
 
 	mutex_init(&tm.lock);
 	INIT_LIST_HEAD(&tm.conns);
+	INIT_LIST_HEAD(&tm.calls);
+	atomic64_set(&tm.next_cookie, 0);
+	init_rwsem(&tm.served_sem);
+	mutex_init(&tm.mounts_lock);
+	INIT_LIST_HEAD(&tm.mounts);
 	INIT_DELAYED_WORK(&tm.tick, tess_tick);
 	tess_tcp_init();
 	get_random_bytes(boot_id, sizeof(boot_id));
@@ -103,9 +118,19 @@ static int __init tessera_init(void)
 		err = -ENOMEM;
 		goto free_node;
 	}
-	err = tess_genl_init();
-	if (err)
+	/* Serving and revokes sleep on disks and mounts: never on tm.wq,
+	 * which must keep delivering replies. */
+	tm.svc_wq = alloc_workqueue("tessera_svc",
+				    WQ_MEM_RECLAIM | WQ_UNBOUND | WQ_HIGHPRI, 0);
+	if (!tm.svc_wq) {
+		err = -ENOMEM;
 		goto free_wq;
+	}
+	err = tess_genl_init();
+	if (err) {
+		destroy_workqueue(tm.svc_wq);
+		goto free_wq;
+	}
 	err = tess_fs_register();
 	if (err)
 		goto genl_exit;
@@ -115,6 +140,7 @@ static int __init tessera_init(void)
 
 genl_exit:
 	tess_genl_exit();
+	destroy_workqueue(tm.svc_wq);
 free_wq:
 	destroy_workqueue(tm.wq);
 free_node:
@@ -135,6 +161,10 @@ static void __exit tessera_exit(void)
 	tess_tcp_stop_listen();
 	tess_tcp_close_all();
 	mutex_unlock(&tm.lock);
+	/* Requests still queued answer to a node that is shutting down. */
+	drain_workqueue(tm.svc_wq);
+	destroy_workqueue(tm.svc_wq);
+	tess_served_close();
 	/* Connection release works drain queued Goodbyes, then free sockets. */
 	drain_workqueue(tm.wq);
 	destroy_workqueue(tm.wq);

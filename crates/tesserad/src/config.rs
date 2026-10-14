@@ -13,7 +13,9 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use tess_proto::ctl::{Endpoint, Member, Membership, MountDisk as CtlDisk, MountPrepare};
+use tess_proto::ctl::{
+    Endpoint, Member, Membership, MountDisk as CtlDisk, MountPrepare, ServeNsds, ServedNsd,
+};
 use tess_proto::wire::Bytes;
 
 pub const DEFAULT_PATH: &str = "/etc/tessera/cluster.toml";
@@ -57,6 +59,8 @@ pub struct FsConfig {
     pub id: String,
     /// Log slots; node `i` (in node id order) mounts with slot `i`.
     pub log_slots: u32,
+    /// Node running the token server of this file system (§8.3).
+    pub token_server: String,
     /// NSD names in disk index order.
     pub disks: Vec<String>,
 }
@@ -201,6 +205,12 @@ impl ClusterConfig {
             if f.disks.is_empty() || f.log_slots == 0 {
                 return Err(invalid(format!("file system {} needs disks and log slots", f.name)));
             }
+            if !names.contains(f.token_server.as_str()) {
+                return Err(invalid(format!(
+                    "file system {}: unknown token server {}",
+                    f.name, f.token_server
+                )));
+            }
             for d in &f.disks {
                 if !nsd_names.contains(d.as_str()) || !used.insert(d.as_str()) {
                     return Err(invalid(format!("file system {}: unknown or shared NSD {d}", f.name)));
@@ -254,6 +264,31 @@ impl ClusterConfig {
         Ok(())
     }
 
+    pub fn node_id(&self, name: &str) -> Result<u32, ConfigError> {
+        self.node_by_name(name)
+            .map(|n| n.id)
+            .ok_or_else(|| invalid(format!("no node {name}")))
+    }
+
+    /// The disks node `local` serves to the others (`SET_NSDS`, §11.5).
+    pub fn served_nsds(&self, local: u32) -> Result<ServeNsds, ConfigError> {
+        let me = self
+            .nodes
+            .iter()
+            .find(|n| n.id == local)
+            .ok_or_else(|| invalid(format!("node {local} is not a member")))?;
+        let mut nsds = Vec::new();
+        for d in self.nsds.iter().filter(|d| d.server == me.name) {
+            nsds.push(ServedNsd {
+                nsd_id: parse_hex16(&d.id)?,
+                dev: Bytes(d.device.clone().into_bytes()),
+            });
+        }
+        let s = ServeNsds { nsds };
+        s.check().map_err(|_| invalid("bad NSD list"))?;
+        Ok(s)
+    }
+
     pub fn nsd(&self, name: &str) -> Result<&NsdConfig, ConfigError> {
         self.nsds
             .iter()
@@ -294,11 +329,14 @@ impl ClusterConfig {
                 index: i as u32 + 1,
                 nsd_id: parse_hex16(&d.id)?,
                 dev: Bytes(if &d.server == me { d.device.clone().into_bytes() } else { Vec::new() }),
+                server: self.node_id(&d.server)?,
             });
         }
         let p = MountPrepare {
             fs_name: Bytes(f.name.clone().into_bytes()),
             fs_id: parse_hex16(&f.id)?,
+            local,
+            token_server: self.node_id(&f.token_server)?,
             slot: pos as u16,
             node_pos: pos as u32,
             n_nodes: self.nodes.len() as u32,
@@ -310,9 +348,10 @@ impl ClusterConfig {
 
     pub fn remove_node(&mut self, id: u32) -> Result<(), ConfigError> {
         if let Some(n) = self.nodes.iter().find(|n| n.id == id)
-            && self.nsds.iter().any(|d| d.server == n.name)
+            && (self.nsds.iter().any(|d| d.server == n.name)
+                || self.filesystems.iter().any(|f| f.token_server == n.name))
         {
-            return Err(invalid(format!("node {id} still serves NSDs")));
+            return Err(invalid(format!("node {id} still serves NSDs or tokens")));
         }
         let before = self.nodes.len();
         self.nodes.retain(|n| n.id != id);
@@ -438,6 +477,7 @@ mod tests {
             name: "fs0".into(),
             id: hex(&[2; 16]),
             log_slots: 3,
+            token_server: "tessera-1".into(),
             disks: vec!["d1".into()],
         })
         .unwrap();
@@ -445,6 +485,7 @@ mod tests {
             name: "fs1".into(),
             id: hex(&[3; 16]),
             log_slots: 3,
+            token_server: "tessera-1".into(),
             disks: vec!["d1".into()],
         })
         .is_err(), "NSD already used");
@@ -454,6 +495,9 @@ mod tests {
         let p3 = c.mount_prepare(&f, 3).unwrap();
         assert_eq!((p3.slot, p3.n_nodes), (2, 3));
         assert!(p3.disks[0].dev.0.is_empty());
+        assert_eq!((p3.disks[0].server, p3.token_server, p3.local), (1, 1, 3));
+        assert_eq!(c.served_nsds(1).unwrap().nsds.len(), 1);
+        assert!(c.served_nsds(3).unwrap().nsds.is_empty());
         assert_eq!(ClusterConfig::parse(&c.to_toml().unwrap()).unwrap(), c);
         let e = c.cluster.epoch;
         c.remove_node(2).unwrap();

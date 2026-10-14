@@ -19,12 +19,17 @@ static struct kmem_cache *tess_inode_cachep;
 
 static struct inode *tess_alloc_inode(struct super_block *sb)
 {
-	return alloc_inode_sb(sb, tess_inode_cachep, GFP_NOFS);
+	struct tess_inode *ti = alloc_inode_sb(sb, tess_inode_cachep, GFP_NOFS);
+
+	if (!ti)
+		return NULL;
+	ti->size_valid = false;
+	return &ti->vfs;
 }
 
 static void tess_free_inode(struct inode *inode)
 {
-	kmem_cache_free(tess_inode_cachep, inode);
+	kmem_cache_free(tess_inode_cachep, TESS_I(inode));
 }
 
 static int tess_sync_locked(struct tess_sb *s)
@@ -85,6 +90,14 @@ static void tess_sb_free(struct tess_sb *s)
 {
 	if (!s)
 		return;
+	if (!list_empty(&s->list)) {
+		tess_mount_unregister(s);
+		/* Give back every token (the TS forgets this node's holds). */
+		mutex_lock(&tm.lock);
+		tess_fs_tok_release_all(s->fs, tm.node);
+		tess_run_actions();
+		mutex_unlock(&tm.lock);
+	}
 	tess_disks_close(s);
 	tess_fs_free(s->fs);
 	kfree(s);
@@ -97,9 +110,12 @@ static void tess_put_super(struct super_block *sb)
 
 	WRITE_ONCE(s->mounted, false);
 	cancel_delayed_work_sync(&s->sync_work);
-	tess_lock(s);
-	err = TESS_RUN(s, tess_fs_unmount(s->fs, tess_now()));
-	tess_unlock(s);
+	/* Marking the log slot clean changes the journal table. */
+	err = tess_meta_begin(s, TESS_MODE_XW);
+	if (!err) {
+		err = TESS_RUN(s, tess_fs_unmount(s->fs, tess_now()));
+		tess_meta_end(s);
+	}
 	if (err)
 		pr_err("tessera: unmount failed, journal replay at next mount: %d\n",
 		       err);
@@ -131,6 +147,8 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 		return -ENOMEM;
 	mutex_init(&s->lock);
 	INIT_DELAYED_WORK(&s->sync_work, tess_sync_work);
+	INIT_LIST_HEAD(&s->list);
+	init_waitqueue_head(&s->refs_wq);
 	s->sb = sb;
 	mutex_lock(&tm.lock);
 	s->fs = tess_fs_open(tm.node, fc->source, strlen(fc->source));
@@ -141,15 +159,20 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 		kfree(s);
 		return -ENODEV;
 	}
+	s->token_server = tess_fs_ids(s->fs, s->fs_id);
+	/* Registered before taking any token so revokes can find it. */
+	tess_mount_register(s);
 	err = tess_disks_open(s);
+	if (!err)
+		/* Mount replays the journal and marks the slot dirty. */
+		err = tess_meta_begin(s, TESS_MODE_XW);
 	if (!err) {
-		tess_lock(s);
 		err = TESS_RUN(s, tess_fs_mount(s->fs, tess_now()));
 		if (!err)
 			err = TESS_RUN(s, tess_fs_getattr(s->fs, TESS_ROOT_INO,
 							  &root));
 		s->block_size = tess_fs_block_size(s->fs);
-		tess_unlock(s);
+		tess_meta_end(s);
 	}
 	if (err) {
 		pr_err("tessera: mount of %s failed: %d\n", fc->source, err);
@@ -163,6 +186,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_time_gran = 1;
 	sb->s_blocksize = PAGE_SIZE;
 	sb->s_blocksize_bits = PAGE_SHIFT;
+	set_default_d_op(sb, &tess_dops);
 	/*
 	 * A nodev super block starts on noop_backing_dev_info, which never
 	 * writes anything back: give it a real one so dirty folios and
@@ -225,7 +249,9 @@ static struct file_system_type tess_fs_type = {
 
 static void tess_inode_init_once(void *p)
 {
-	inode_init_once(p);
+	struct tess_inode *ti = p;
+
+	inode_init_once(&ti->vfs);
 }
 
 int tess_fs_register(void)
@@ -233,7 +259,7 @@ int tess_fs_register(void)
 	int err;
 
 	tess_inode_cachep = kmem_cache_create("tessera_inode",
-					      sizeof(struct inode), 0,
+					      sizeof(struct tess_inode), 0,
 					      SLAB_RECLAIM_ACCOUNT | SLAB_ACCOUNT,
 					      tess_inode_init_once);
 	if (!tess_inode_cachep)

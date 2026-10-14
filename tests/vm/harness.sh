@@ -6,12 +6,16 @@
 # on every VM, creates the cluster configuration with `tess`, loads the
 # module, starts tesserad and checks that every node sees all peers up.
 #
-# Usage: tests/vm/harness.sh {deploy|up|check|single|down|logs|all}
+# Usage: tests/vm/harness.sh {deploy|up|check|single|cluster|down|logs|all}
 #
 #   up/check  step 1: cluster formation, full TCP mesh
 #   single    step 2: one file system on the first VM's data disk, mounted
 #             there: create/write/read/readdir/unlink; data survives
 #             umount + remount and a module reload
+#   cluster   step 3: one file system over every VM's data disk (failure
+#             group = VM number), mounted on all VMs at once: data and
+#             namespace changes on one node are seen by the others, under
+#             concurrent creates/unlinks, and survive umount + remount
 #
 # Environment:
 #   TESS_HOST  ssh target of the incus host      (default root@10.4.0.5)
@@ -187,6 +191,116 @@ single() {
 	log "PASS: single node file system"
 }
 
+# Run `tess nsd create` on the VM owning the disk. The configuration file
+# is the cluster's config store in this build (POC gap G1): fetch it from
+# the first VM, edit it on the owner, and bring it back.
+nsd_create() {
+	local v=$1 name=$2 fg=$3 cfg=/etc/tessera/cluster.toml
+	vm "$BUILD_VM" "cat $cfg" >"$LOGS/cluster.toml"
+	ssh "$HOST" "incus file push -q --create-dirs /dev/stdin $v$cfg" <"$LOGS/cluster.toml"
+	vm "$v" "tess nsd create $name --device $(data_disk "$v") --fg $fg --force"
+	vm "$v" "cat $cfg" >"$LOGS/cluster.toml"
+	ssh "$HOST" "incus file push -q /dev/stdin $BUILD_VM$cfg" <"$LOGS/cluster.toml"
+}
+
+# Run tests/vm/clusterops.sh in a VM: cops VM ARGS...
+cops() {
+	local v=$1
+	shift
+	vm "$v" "sh /root/clusterops.sh $*"
+}
+
+# Every VM must print the same output for `cops VM ARGS...`; print it.
+same() {
+	local v first out
+	first=$(cops "${VMS[0]}" "$@")
+	for v in "${VMS[@]:1}"; do
+		out=$(cops "$v" "$@")
+		if [ "$out" != "$first" ]; then
+			log "FAIL: '$*' differs on $v"
+			printf '%s\n--- %s:\n%s\n' "$first" "$v" "$out" >&2
+			return 1
+		fi
+	done
+	printf '%s\n' "$first"
+}
+
+# Step 3: shared file system over all VMs.
+cluster() {
+	local v i=1 m=/mnt/fs3 sha nsds="" want
+	up
+	check >/dev/null
+	for v in "${VMS[@]}"; do
+		nsd_create "$v" "d$i" "$i"
+		nsds="$nsds --nsd d$i"
+		i=$((i + 1))
+	done
+	distribute
+	sleep 3	# tesserad pushes SET_NSDS
+	log "creating fs3 over$nsds from $BUILD_VM"
+	vm "$BUILD_VM" "tess fs create fs3$nsds --slots ${#VMS[@]} && tess fs list && tess nsd list"
+	distribute
+	sleep 3
+	for v in "${VMS[@]}"; do
+		ssh "$HOST" "incus file push -q /dev/stdin $v/root/clusterops.sh" <"$ROOT/tests/vm/clusterops.sh"
+		vm "$v" "tess fs mount fs3 $m && df $m"
+	done
+
+	log "data written on ${VMS[0]} is read on all"
+	sha=$(cops "${VMS[0]}" put $m/a 3000000)
+	[ "$(same sha $m/a)" = "$sha" ]
+	log "the file is rewritten on ${VMS[1]}, read on all"
+	sha=$(cops "${VMS[1]}" put $m/a 1234567)
+	[ "$(same sha $m/a)" = "$sha" ]
+	log "each node appends to one shared file in turn"
+	for v in "${VMS[@]}" "${VMS[@]}"; do
+		cops "$v" append $m/log "line-from-$v"
+	done
+	same cat $m/log
+	[ "$(same cat $m/log | wc -l)" -eq $((2 * ${#VMS[@]})) ]
+
+	log "concurrent creates in one directory from all nodes"
+	i=1
+	for v in "${VMS[@]}"; do
+		cops "$v" mkmany $m/shared n$i 60 &
+		i=$((i + 1))
+	done
+	wait
+	want=$((60 * ${#VMS[@]}))
+	[ "$(same ls $m/shared | wc -l)" -eq $want ]
+	log "concurrent unlinks from all nodes"
+	i=1
+	for v in "${VMS[@]}"; do
+		cops "$v" rmodd $m/shared n$i 60 &
+		i=$((i + 1))
+	done
+	wait
+	[ "$(same ls $m/shared | wc -l)" -eq $((want / 2)) ]
+	i=1
+	for v in "${VMS[@]}"; do
+		same check $m/shared n$i 60
+		i=$((i + 1))
+	done
+	same ls $m >"$LOGS/cluster.ls"
+
+	log "umount everywhere, remount everywhere"
+	for v in "${VMS[@]}"; do
+		vm "$v" "umount $m"
+	done
+	for v in "${VMS[@]}"; do
+		vm "$v" "tess fs mount fs3 $m"
+	done
+	[ "$(same sha $m/a)" = "$sha" ]
+	[ "$(same ls $m)" = "$(cat "$LOGS/cluster.ls")" ]
+	[ "$(same ls $m/shared | wc -l)" -eq $((want / 2)) ]
+	same cat $m/log >/dev/null
+	for v in "${VMS[@]}"; do
+		vm "$v" "df $m; umount $m"
+	done
+	logs
+	log "PASS: shared file system on ${#VMS[@]} nodes"
+}
+
 logs() {
 	local v
 	for v in "${VMS[@]}"; do
@@ -201,11 +315,12 @@ deploy) deploy ;;
 up) up ;;
 check) check ;;
 single) single ;;
+cluster) cluster ;;
 down) down ;;
 logs) logs ;;
-all) deploy && up && check && single ;;
+all) deploy && up && check && single && cluster ;;
 *)
-	echo "usage: $0 {deploy|up|check|single|down|logs|all}" >&2
+	echo "usage: $0 {deploy|up|check|single|cluster|down|logs|all}" >&2
 	exit 2
 	;;
 esac

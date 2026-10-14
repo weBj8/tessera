@@ -20,6 +20,7 @@ enum {
 	TESS_CMD_STATS_GET,
 	TESS_CMD_MOUNT_PREPARE,
 	TESS_CMD_MKFS,
+	TESS_CMD_SET_NSDS,
 };
 
 enum {
@@ -60,6 +61,19 @@ static int tess_mount_prepare(struct sk_buff *skb, struct genl_info *info)
 	err = tess_node_mount_prepare(tm.node, nla_data(a), nla_len(a));
 	mutex_unlock(&tm.lock);
 	return err;
+}
+
+static int tess_set_nsds(struct sk_buff *skb, struct genl_info *info)
+{
+	struct nlattr *a = info->attrs[TESS_A_BLOB];
+	int err;
+
+	if (!a)
+		return -EINVAL;
+	mutex_lock(&tm.lock);
+	err = tess_node_set_nsds(tm.node, nla_data(a), nla_len(a));
+	mutex_unlock(&tm.lock);
+	return err ? err : tess_served_reopen();
 }
 
 /* Format a file system through this node's disk access paths. */
@@ -149,6 +163,11 @@ static const struct genl_small_ops tess_ops[] = {
 		.doit = tess_mkfs,
 		.flags = GENL_ADMIN_PERM,
 	},
+	{
+		.cmd = TESS_CMD_SET_NSDS,
+		.doit = tess_set_nsds,
+		.flags = GENL_ADMIN_PERM,
+	},
 };
 
 static struct genl_family tess_family = {
@@ -159,7 +178,7 @@ static struct genl_family tess_family = {
 	.module = THIS_MODULE,
 	.small_ops = tess_ops,
 	.n_small_ops = ARRAY_SIZE(tess_ops),
-	.resv_start_op = TESS_CMD_MKFS + 1,
+	.resv_start_op = TESS_CMD_SET_NSDS + 1,
 };
 
 int tess_genl_init(void)

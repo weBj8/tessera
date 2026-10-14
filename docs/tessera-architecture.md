@@ -805,6 +805,30 @@ For fine-grained shared access (records smaller than a block, interleaved betwee
 
 Target: P5.
 
+### 8.5a Implemented so far
+
+`tess-core::tok` and `tess-core::svc`, with C glue in `kernel/vfs/tok.c` and `kernel/net/call.c`:
+
+- **Keys and modes.** Only two keys are used, each in `RO`/`XW` mode.
+  - `FsGlobal{what: 1}` is one metadata token per file system. It covers every metadata block: namespace, inodes, allocation maps and the journal table.
+  - `Range{ino}` covers a whole file, `[0, ∞)`. It protects the file's cached data, size and mtime.
+  - Range tokens are always taken before the metadata token.
+  - Splitting the metadata token into `Inode`/`DirBlock`/`AllocRegion`/`InoRegion` keys, byte ranges and the inode modes is the next refinement. The message formats already carry them.
+- **Token server.** It runs on the node named by the file system's `token_server` (configuration file). It keeps one table per file system and is selected by the critical `EXT_FS_ID` (0x8001) extension on `TOK`/`TOKREV` requests.
+- **Acquire flow.** The acquire follows §8.2.2: `TokAcquire`, then on `Busy` parallel `TokRevoke` to the holders, then `TokAcquire` with their replies. The server applies a reply only if its `seq` matches the holder's current grant, and repeats `Busy` otherwise.
+- **Gaps.** There are no FIFO tickets per key yet. A just-granted token is protected from revokes for 100 ms so that its requester can use it once.
+- **Loopback.** A node acquiring from itself loops the RPC back through `Node::call` without a socket.
+- **Holder side.** Revokes are handled on `tessera_svc`, following §8.2.3:
+  - Wait until local pins drain.
+  - For `META` give-ups: commit the journal, then drop all clean cached metadata and bump `meta_gen`, which invalidates dentries via `d_revalidate`.
+  - For `Range` give-ups: write back dirty folios and push size/mtime with `write_inode`, then invalidate the page cache.
+- **Restart and unmount.** When a peer restarts (new boot id), the server drops its tokens. Unmount relinquishes every token.
+- **What each operation takes.**
+  - Reads and writes take the file's range token for the whole syscall.
+  - `getattr` re-reads attributes under `META RO` unless `AT_STATX_DONT_SYNC` is set.
+  - `write_inode` publishes size and mtime only while the node holds the range token in `XW` (`size_valid`).
+  - In-core inodes are keyed by `(ino, generation)`, so a number reused by another node is a new inode.
+
 ### 8.6 Metanodes
 
 #### 8.6.1 Election
@@ -932,7 +956,7 @@ struct RegionStats {
 - `dentry_operations.d_revalidate`: a dentry is valid without RPC while the node holds `RO` on the `DirBlock` that contains the name (or negative entry); otherwise revalidate with one lookup.
 - `super_operations`: `alloc_inode`, `destroy_inode`, `write_inode` (no-op: MN handles), `evict_inode`, `sync_fs`, `statfs` (from AM cached stats, refreshed every 5 s), `show_options`, `freeze_fs` (for snapshots).
 - `export_operations` for NFS (§10.11).
-- Implemented (`kernel/vfs/`): `mount -t tessera <fsname> <dir>` (via `tess fs mount`) after `tesserad` or `tess` sent `MOUNT_PREPARE`; `lookup`, `create`, `mkdir`, `mknod`, `unlink`, `rmdir`, `setattr`, `getattr`, `readdir` (`.`/`..` synthesized, positions are the directory cookies of §7.8), `statfs`, `sync_fs`, `evict_inode` (frees unlinked inodes), buffered I/O with PAGE_SIZE folios (`read_folio`, `writepages`, `write_begin/write_end`, `fsync`). Every call into the core runs under one per-mount mutex with `memalloc_nofs_save`; metadata I/O runs synchronously under it, data I/O outside it. Size and mtime of buffered writes reach the core through `write_inode`. A periodic work commits dirty metadata every 5 s. Not yet: rename, link, symlink, xattrs/ACLs, readahead, large folios, direct I/O, tokens (single node only).
+- Implemented (`kernel/vfs/`): `mount -t tessera <fsname> <dir>` (via `tess fs mount`) after `tesserad` or `tess` sent `MOUNT_PREPARE`; `lookup`, `create`, `mkdir`, `mknod`, `unlink`, `rmdir`, `setattr`, `getattr`, `readdir` (`.`/`..` synthesized, positions are the directory cookies of §7.8), `statfs`, `sync_fs`, `evict_inode` (frees unlinked inodes), buffered I/O with PAGE_SIZE folios (`read_folio`, `writepages`, `write_begin/write_end`, `fsync`). Every call into the core runs under one per-mount mutex with `memalloc_nofs_save`; metadata I/O runs synchronously under it, data I/O outside it. Size and mtime of buffered writes reach the core through `write_inode`. A periodic work commits dirty metadata every 5 s. Since step 3 every operation runs under tokens (§8.5a): any number of nodes mount one file system concurrently. Not yet: rename, link, symlink, xattrs/ACLs, readahead, large folios, direct I/O, writable shared mmap (mappings are read-only).
 
 ### 10.3 Read path (buffered)
 
@@ -1125,6 +1149,7 @@ struct RpcHeader {        // byte offset
 - The server checks the request's `mem_epoch` against its own and refuses `STALE_EPOCH` writes, and refuses any I/O from nodes not in the current membership (*server-side fencing*, §12.6). This is the fencing mechanism for NSD-server topologies.
 - Multiple servers per NSD: clients pick the first reachable in the list; `nsdServerBalance=yes` instead spreads clients by `hash(client) mod |live servers|` when all servers have equal access.
 - Failover: if the server is lost, outstanding requests are re-sent to the next server after the failed server is fenced (the epoch change guarantees the old server will refuse old requests if it is still alive).
+- Implemented: every node serves the NSDs that the configuration file attaches to it. `tesserad` sends `SET_NSDS`, and the module opens those devices by path. `NsdRead`/`NsdWrite`/`NsdFlush`/`NsdInfo` over TCP carry data in the frame bulk with a CRC32C, and are served by `tessera_svc` work items using synchronous bios. Clients split requests into pieces of at most 1 MiB. A mount opens each disk locally if `MOUNT_PREPARE` names a device path for it, and otherwise through the disk's server. `MKFS` uses the same access paths, so `tess fs create` can format disks attached to other nodes. Calls to a peer that is down fail with `Shutdown` and are retried for up to 30 s. Missing: server-side epoch fencing, per-NSD queues and coalescing, the NSD buffer pool, RDMA and multiple servers per NSD.
 
 ### 11.6 Local block I/O
 
@@ -1196,7 +1221,7 @@ Recovery (§13) for a removed node starts only when *all* of: the lease wait has
 
 ---
 
-- Implemented commands: `SET_MEMBERSHIP`, `STATS_GET`, `MOUNT_PREPARE` and `MKFS` (`kernel/ctl/genl.c`, `tesserad::genl`). Each carries one attribute `TESS_A_BLOB` holding a Wire-encoded body from `tess-proto::ctl` (`Membership`, `NodeStatus`, `MountPrepare`, `Mkfs`), so C never parses payloads and both sides share one decoder. `tesserad` re-pushes the view whenever the module's epoch or local id differs from the configuration (module reload, config change), polling every second. Membership views are validated (sorted unique non-zero ids, local node present) and must have a newer epoch than the installed one. `MOUNT_PREPARE` carries the file system id, the node's log slot (its position in node id order), and per disk the NSD id plus the device path if the disk is local; `tesserad` pushes one per configured file system before each membership change. `MKFS` formats synchronously in the netlink handler (no `MOUNT_COMMIT`/`UMOUNT` yet: the VFS mount and unmount drive the core directly).
+- Implemented commands: `SET_MEMBERSHIP`, `STATS_GET`, `MOUNT_PREPARE`, `MKFS` and `SET_NSDS` (`kernel/ctl/genl.c`, `tesserad::genl`). Each carries one attribute `TESS_A_BLOB` holding a Wire-encoded body from `tess-proto::ctl` (`Membership`, `NodeStatus`, `MountPrepare`, `Mkfs`), so C never parses payloads and both sides share one decoder. `tesserad` re-pushes the view whenever the module's epoch or local id differs from the configuration (module reload, config change), polling every second. Membership views are validated (sorted unique non-zero ids, local node present) and must have a newer epoch than the installed one. `MOUNT_PREPARE` carries the file system id, the node's log slot (its position in node id order), and per disk the NSD id plus the device path if the disk is local; `tesserad` pushes `SET_NSDS` (the disks this node serves) and one `MOUNT_PREPARE` per configured file system before each membership change; `MOUNT_PREPARE` also names the file system's token server and each remote disk's NSD server. `MKFS` formats synchronously in the netlink handler (no `MOUNT_COMMIT`/`UMOUNT` yet: the VFS mount and unmount drive the core directly).
 
 ## 13. Recovery
 
@@ -1608,6 +1633,12 @@ There is no simulator. Distributed behaviour is tested on a real QEMU/KVM cluste
 
 - Harness: `tests/vm/harness.sh {deploy|up|check|single|down|logs|all}` drives incus VMs on a test host (`TESS_HOST`, default `root@10.4.0.5`; VMs `tessera-1..3`, node id = position). `deploy` builds `tessera.ko`, `tess` and `tesserad` on the first VM against its running kernel and installs them on all VMs; `up` creates the cluster with `tess`, distributes `cluster.toml`, loads the module and starts `tesserad`; `check` waits until every node reports the current epoch and all peers `up`, and stores dmesg, daemon logs and status under `target/vm-logs/`.
 - `single` (step 2): on the first VM, `tess nsd create` labels its data disk, `tess fs create` formats it, `tess fs mount` mounts it; `tests/vm/fsops.sh` writes a tree (5 MB random file, 200 small files, a directory), verifies checksums, listing and contents, then the harness unmounts and remounts, unlinks most files, reloads the module and verifies again, and finally runs `tess-tools dump` on the unmounted disk.
+- `cluster` (step 3): every VM labels its data disk as an NSD with failure group = VM number. The first VM creates `fs3` over all three; its module writes the remote disks through the NSD protocol. Every VM then mounts `fs3`, and `tests/vm/clusterops.sh` checks the following:
+  - A 3 MB file written on one node has the same SHA-256 on all.
+  - The file is rewritten on another node and still matches everywhere.
+  - All nodes append to one file in turn, and the content matches everywhere.
+  - 60 files per node are created concurrently in one directory, then the odd-numbered ones are removed concurrently. Listings and contents are compared on all nodes.
+  - After unmounting and remounting everywhere, the data, listing and file contents still match.
 
 ### 23.4 Integration and performance
 

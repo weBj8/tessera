@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Disk access for a mount (§6.1, §11.5): opens each NSD of the file system
- * through its access path and executes the I/O queued by the Rust core.
+ * through its access path (a local block device, or the NSD protocol to
+ * the disk's server) and executes the I/O queued by the Rust core.
  *
  * Metadata I/O is synchronous and runs under the mount lock; it is small
- * and the core batches it per operation.
+ * and the core batches it per operation. Remote requests are split into
+ * pieces of at most TESS_NSD_MAX bytes.
  */
 #include <linux/bio.h>
 #include <linux/blkdev.h>
@@ -28,19 +30,48 @@ void tess_unlock(struct tess_sb *s)
 	mutex_unlock(&s->lock);
 }
 
+#define TESS_NSD_MAX (1 << 20)
+
+static struct tess_disk *get_disk(struct tess_sb *s, u32 disk)
+{
+	if (disk == 0 || disk > s->n_disks)
+		return NULL;
+	return &s->disks[disk - 1];
+}
+
 static struct block_device *disk_bdev(struct tess_sb *s, u32 disk)
 {
-	if (disk == 0 || disk > s->n_disks || !s->disks[disk - 1].bdev_file)
-		return NULL;
-	return file_bdev(s->disks[disk - 1].bdev_file);
+	struct tess_disk *d = get_disk(s, disk);
+
+	return d && d->bdev_file ? file_bdev(d->bdev_file) : NULL;
+}
+
+static int nsd_rw(struct tess_disk *d, u64 off, void *buf, size_t len,
+		  bool write)
+{
+	u8 *p = buf;
+
+	while (len) {
+		size_t n = min_t(size_t, len, TESS_NSD_MAX);
+		int err = tess_nsd_call(d->server, d->nsd_id,
+					write ? TESS_SERVE_WRITE : TESS_SERVE_READ,
+					off, p, n, NULL);
+
+		if (err)
+			return err;
+		p += n;
+		off += n;
+		len -= n;
+	}
+	return 0;
 }
 
 /*
  * Synchronous I/O on sector-aligned ranges of kernel memory (linear or
  * vmalloc), split into bios of at most BIO_MAX_VECS pages.
  */
-static int bdev_rw(struct block_device *bdev, u64 off, void *buf, size_t len,
-		   bool write)
+int tess_bdev_rw(struct block_device *bdev, u64 off, void *buf, size_t len,
+		 bool write)
 {
 	u8 *p = buf;
 
@@ -80,11 +111,13 @@ static int bdev_rw(struct block_device *bdev, u64 off, void *buf, size_t len,
 int tess_disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf, size_t len,
 		 bool write)
 {
-	struct block_device *bdev = disk_bdev(s, disk);
+	struct tess_disk *d = get_disk(s, disk);
 
-	if (!bdev)
+	if (!d)
 		return -ENODEV;
-	return bdev_rw(bdev, off, buf, len, write);
+	if (!d->bdev_file)
+		return nsd_rw(d, off, buf, len, write);
+	return tess_bdev_rw(file_bdev(d->bdev_file), off, buf, len, write);
 }
 
 static int disk_zero(struct tess_sb *s, u32 disk, u64 off, u64 len)
@@ -93,21 +126,35 @@ static int disk_zero(struct tess_sb *s, u32 disk, u64 off, u64 len)
 	u64 start = round_down(off, SECTOR_SIZE);
 	u64 end = round_up(off + len, SECTOR_SIZE);
 	u8 *buf;
-	int err;
+	int err = 0;
 
-	if (!bdev)
+	if (!get_disk(s, disk))
 		return -ENODEV;
-	if (start == off && end == off + len)
+	if (bdev && start == off && end == off + len)
 		return blkdev_issue_zeroout(bdev, off >> SECTOR_SHIFT,
 					    len >> SECTOR_SHIFT, GFP_NOIO, 0);
+	if (start == off && end == off + len) {
+		/* Remote: write zeroes in bounded pieces. */
+		u64 step = min_t(u64, len, TESS_NSD_MAX);
+
+		buf = kvzalloc(step, GFP_NOIO);
+		if (!buf)
+			return -ENOMEM;
+		for (; !err && start < end; start += step) {
+			step = min_t(u64, step, end - start);
+			err = tess_disk_rw(s, disk, start, buf, step, true);
+		}
+		kvfree(buf);
+		return err;
+	}
 	/* Unaligned (truncation inside a block): read-modify-write. */
 	buf = kvmalloc(end - start, GFP_NOIO);
 	if (!buf)
 		return -ENOMEM;
-	err = bdev_rw(bdev, start, buf, end - start, false);
+	err = tess_disk_rw(s, disk, start, buf, end - start, false);
 	if (!err) {
 		memset(buf + (off - start), 0, len);
-		err = bdev_rw(bdev, start, buf, end - start, true);
+		err = tess_disk_rw(s, disk, start, buf, end - start, true);
 	}
 	kvfree(buf);
 	return err;
@@ -115,9 +162,14 @@ static int disk_zero(struct tess_sb *s, u32 disk, u64 off, u64 len)
 
 static int disk_flush(struct tess_sb *s, u32 disk)
 {
-	struct block_device *bdev = disk_bdev(s, disk);
+	struct tess_disk *d = get_disk(s, disk);
 
-	return bdev ? blkdev_issue_flush(bdev) : -ENODEV;
+	if (!d)
+		return -ENODEV;
+	if (!d->bdev_file)
+		return tess_nsd_call(d->server, d->nsd_id, TESS_SERVE_FLUSH, 0,
+				     NULL, 0, NULL);
+	return blkdev_issue_flush(file_bdev(d->bdev_file));
 }
 
 /* Execute queued I/O in order. After a failure the rest is discarded. */
@@ -169,38 +221,63 @@ int tess_drain(struct tess_sb *s)
 	return err;
 }
 
-/* Open a local NSD and verify its label against the file system. */
-static int disk_open_local(struct tess_sb *s, struct tess_disk *d,
-			   const char *path)
+/* Read both label copies of disk `d` and check them against the request. */
+static int disk_check_label(struct tess_sb *s, struct tess_disk *d, u64 size)
 {
-	struct file *bf;
 	u64 offs[2];
 	u8 *lab;
 	int err;
 
-	bf = bdev_file_open_by_path(path, BLK_OPEN_READ | BLK_OPEN_WRITE, s,
-				    NULL);
-	if (IS_ERR(bf))
-		return PTR_ERR(bf);
-	d->bdev_file = bf;
-	err = tess_label_offsets(bdev_nr_bytes(file_bdev(bf)), offs);
+	err = tess_label_offsets(size, offs);
 	if (err)
 		return err;
 	lab = kmalloc(2 * TESS_LABEL_SIZE, GFP_KERNEL);
 	if (!lab)
 		return -ENOMEM;
-	err = bdev_rw(file_bdev(bf), offs[0], lab, TESS_LABEL_SIZE, false);
+	err = tess_disk_rw(s, d->index, offs[0], lab, TESS_LABEL_SIZE, false);
 	if (!err)
-		err = bdev_rw(file_bdev(bf), offs[1], lab + TESS_LABEL_SIZE,
-			      TESS_LABEL_SIZE, false);
+		err = tess_disk_rw(s, d->index, offs[1], lab + TESS_LABEL_SIZE,
+				   TESS_LABEL_SIZE, false);
 	if (!err)
 		err = tess_fs_disk_label(s->fs, d->index, lab,
 					 lab + TESS_LABEL_SIZE);
 	kfree(lab);
 	if (err)
-		pr_err("tessera: %s: label does not match disk %u: %d\n", path,
+		pr_err("tessera: label of disk %u does not match: %d\n",
 		       d->index, err);
 	return err;
+}
+
+static int disk_open(struct tess_sb *s, struct tess_disk *d, char *path)
+{
+	struct file *bf;
+	u64 size;
+	int n, err;
+
+	d->server = tess_fs_disk_server(s->fs, d->index);
+	n = tess_fs_disk_path(s->fs, d->index, path, PATH_MAX - 1);
+	if (n < 0)
+		return n;
+	if (n == 0) {
+		/* Remote: the NSD protocol to the disk's server (§11.5). */
+		err = tess_nsd_call(d->server, d->nsd_id, TESS_SERVE_INFO, 0,
+				    NULL, 0, &size);
+		if (err) {
+			pr_err("tessera: disk %u: server %u: %d\n", d->index,
+			       d->server, err);
+			return err;
+		}
+		return disk_check_label(s, d, size);
+	}
+	path[n] = 0;
+	bf = bdev_file_open_by_path(path, BLK_OPEN_READ | BLK_OPEN_WRITE, s,
+				    NULL);
+	if (IS_ERR(bf)) {
+		pr_err("tessera: cannot open %s: %ld\n", path, PTR_ERR(bf));
+		return PTR_ERR(bf);
+	}
+	d->bdev_file = bf;
+	return disk_check_label(s, d, bdev_nr_bytes(file_bdev(bf)));
 }
 
 int tess_disks_open(struct tess_sb *s)
@@ -218,20 +295,10 @@ int tess_disks_open(struct tess_sb *s)
 	}
 	for (i = 0; i < s->n_disks && !err; i++) {
 		struct tess_disk *d = &s->disks[i];
-		int n;
 
 		d->index = i + 1;
 		tess_fs_disk_nsd(s->fs, d->index, d->nsd_id);
-		n = tess_fs_disk_path(s->fs, d->index, path, PATH_MAX - 1);
-		if (n < 0) {
-			err = n;
-		} else if (n == 0) {
-			pr_err("tessera: disk %u is not local\n", d->index);
-			err = -ENODEV;
-		} else {
-			path[n] = 0;
-			err = disk_open_local(s, d, path);
-		}
+		err = disk_open(s, d, path);
 	}
 	kfree(path);
 	return err;

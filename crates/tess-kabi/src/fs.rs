@@ -19,7 +19,8 @@ use tess_proto::ctl::{Mkfs, MountPrepare};
 use tess_format::label::NsdLabel;
 use tess_proto::wire::Wire;
 
-use crate::{TESS_EINVAL, slice, tess_node};
+use crate::{TESS_EINVAL, key, mode, mode_c, node, slice, tess_node};
+use tess_core::tok::{Pin, Revoke, TokClient};
 
 /// Bytes of one NSD label copy.
 pub const TESS_LABEL_SIZE: usize = 512;
@@ -64,6 +65,8 @@ pub struct tess_fs {
     data_start: Vec<Option<u64>>,
     /// Set for a handle that formats instead of mounting.
     mkfs: Option<MkfsJob>,
+    /// This node's tokens of the file system (§8.2).
+    tok: TokClient,
     held: Vec<u8>,
 }
 
@@ -280,6 +283,7 @@ pub unsafe extern "C" fn tess_fs_open(n: *mut tess_node, name: *const u8, len: u
         prep: p,
         data_start: alloc::vec![None; n],
         mkfs: None,
+        tok: TokClient::new(),
         held: Vec::new(),
     }))
 }
@@ -306,6 +310,7 @@ pub unsafe extern "C" fn tess_fs_open_mkfs(blob: *const u8, len: usize) -> *mut 
             ios: VecDeque::new(),
             started: false,
         }),
+        tok: TokClient::new(),
         held: Vec::new(),
     }))
 }
@@ -823,4 +828,159 @@ pub unsafe extern "C" fn tess_fs_unmount(f: *mut tess_fs, now: tess_ts) -> i32 {
     // SAFETY: caller contract.
     let Some(f) = (unsafe { fs(f) }) else { return TESS_EINVAL };
     result(f.fs().and_then(|x| x.unmount(ts(now))), |_| ())
+}
+
+// ---- tokens -------------------------------------------------------------
+
+/// [`tess_fs_tok_pin`] results.
+pub const TESS_TOK_PINNED: i32 = 0;
+pub const TESS_TOK_ACQUIRE: i32 = 1;
+pub const TESS_TOK_REVOKING: i32 = 2;
+
+/// Pin token `(key_type, ino)` in at least `mode` for a local operation,
+/// or say what to do instead (`TESS_TOK_*`).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_pin(f: *mut tess_fs, key_type: u32, ino: u64, want: u32) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else { return TESS_EINVAL };
+    let (Some(k), Some(m)) = (key(key_type, ino), mode(want)) else {
+        return TESS_EINVAL;
+    };
+    match f.tok.pin(&k, m) {
+        Pin::Pinned => TESS_TOK_PINNED,
+        Pin::Acquire => TESS_TOK_ACQUIRE,
+        Pin::Revoking => TESS_TOK_REVOKING,
+    }
+}
+
+/// Release a pin taken by [`tess_fs_tok_pin`].
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_unpin(f: *mut tess_fs, key_type: u32, ino: u64) {
+    // SAFETY: caller contract.
+    if let (Some(f), Some(k)) = (unsafe { fs(f) }, key(key_type, ino)) {
+        f.tok.unpin(&k);
+    }
+}
+
+/// Mode currently held (`TESS_MODE_*`).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_mode(f: *mut tess_fs, key_type: u32, ino: u64) -> u32 {
+    // SAFETY: caller contract.
+    match (unsafe { fs(f) }, key(key_type, ino)) {
+        (Some(f), Some(k)) => mode_c(f.tok.mode(&k)),
+        _ => 0,
+    }
+}
+
+/// A grant arrived (`TESS_ACT_TOK_DONE`).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_granted(f: *mut tess_fs, key_type: u32, ino: u64, got: u32, seq: u64) {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else { return };
+    if let (Some(k), Some(m)) = (key(key_type, ino), mode(got)) {
+        f.tok.granted(k, m, seq);
+    }
+}
+
+/// Start a revoke. Returns -1 to wait and retry (local users pin the
+/// token, or it was granted moments ago and `force` is false), else the
+/// held mode (`TESS_MODE_*`): the caller makes the covered state durable or
+/// invalid, then calls [`tess_fs_tok_end_revoke`].
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_begin_revoke(f: *mut tess_fs, key_type: u32, ino: u64, force: bool) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(f), Some(k)) = (unsafe { fs(f) }, key(key_type, ino)) else {
+        return TESS_EINVAL;
+    };
+    match f.tok.begin_revoke(&k, force) {
+        Revoke::Wait => -1,
+        Revoke::Proceed { held } => mode_c(held) as i32,
+    }
+}
+
+/// Finish a revoke keeping `kept`; writes the grant seq to answer with.
+///
+/// # Safety
+/// `f` must be live; `seq` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_end_revoke(f: *mut tess_fs, key_type: u32, ino: u64, kept: u32, seq: *mut u64) {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else { return };
+    if let (Some(k), Some(m)) = (key(key_type, ino), mode(kept)) {
+        let r = f.tok.end_revoke(0, k, m);
+        // SAFETY: caller contract.
+        unsafe { put(seq, r.seq) };
+    }
+}
+
+/// Drop all clean cached metadata after losing the metadata token.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_invalidate(f: *mut tess_fs) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else { return TESS_EINVAL };
+    result(f.fs().and_then(Fs::invalidate), |_| ())
+}
+
+/// Give every token back to the token server (unmount). Needs both the
+/// mount's and the node's lock.
+///
+/// # Safety
+/// `f` and `n` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_release_all(f: *mut tess_fs, n: *mut tess_node) {
+    // SAFETY: caller contract.
+    let (Some(f), Some(n)) = (unsafe { fs(f) }, unsafe { node(n) }) else {
+        return;
+    };
+    let r = f.tok.take_all();
+    n.svc.tok_relinquish(f.prep.token_server, f.prep.fs_id, r);
+}
+
+/// Token server and file system id of the mount (`fs_id` writable for 16
+/// bytes).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_ids(f: *mut tess_fs, fs_id: *mut u8) -> u32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else { return 0 };
+    if !fs_id.is_null() {
+        // SAFETY: writable for 16 bytes.
+        unsafe { core::ptr::copy_nonoverlapping(f.prep.fs_id.as_ptr(), fs_id, 16) };
+    }
+    f.prep.token_server
+}
+
+/// NSD server of disk `index` (0 if local).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_disk_server(f: *mut tess_fs, index: u32) -> u32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else { return 0 };
+    f.prep
+        .disks
+        .iter()
+        .find(|d| d.index == index)
+        .map_or(0, |d| if d.dev.0.is_empty() { d.server } else { 0 })
 }

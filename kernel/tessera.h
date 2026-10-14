@@ -3,9 +3,14 @@
  * Tessera kernel module: shared declarations of the C glue (§10.1).
  *
  * Locking: `tm.lock` (a mutex) serialises every call into the Rust core
- * (`struct tess_node`) and protects the connection list. Socket callbacks
- * only queue work; all socket I/O runs on `tm.wq` without `tm.lock` held,
- * so a slow peer can never stall the core.
+ * (`struct tess_node`) and protects the connection and call lists. Socket
+ * callbacks only queue work; all socket I/O runs on `tm.wq` without
+ * `tm.lock` held, so a slow peer can never stall the core.
+ *
+ * Lock order: mount lock (`tess_sb.lock`) before `tm.lock`. Nothing waits
+ * for a token or a peer while holding `tm.lock`; token waits happen with
+ * no lock held (a revoke handler on another node may need its own mount
+ * lock to answer).
  */
 #ifndef TESSERA_H
 #define TESSERA_H
@@ -14,6 +19,8 @@
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/net.h>
+#include <linux/rwsem.h>
+#include <linux/wait.h>
 #include <linux/spinlock.h>
 #include <linux/timekeeping.h>
 #include <linux/workqueue.h>
@@ -33,6 +40,38 @@ struct tess_module {
 	u16 listen_port;
 	struct work_struct accept_work;
 	bool stopping;
+	struct list_head calls;		/* struct tess_call, under lock */
+	atomic64_t next_cookie;
+	struct workqueue_struct *svc_wq;	/* NSD serving, revokes */
+	struct rw_semaphore served_sem;	/* served, n_served */
+	struct file **served;		/* disks served to peers */
+	u32 n_served;
+	struct mutex mounts_lock;
+	struct list_head mounts;	/* struct tess_sb, under mounts_lock */
+};
+
+/* A caller waiting for an NSD or token call (net/call.c). */
+struct tess_call {
+	struct list_head list;		/* tm.calls, under tm.lock */
+	u64 cookie;
+	struct completion done;
+	int status;
+	u32 mode;
+	u64 seq;
+	u64 size;
+	void *buf;			/* read destination */
+	size_t buf_len;
+};
+
+/* A token revoke from a peer. */
+struct tess_revoke_req {
+	u32 from;
+	u64 xid;
+	u8 fs_id[16];
+	u32 key_type;
+	u64 key_ino;
+	u32 mode;			/* mode the holder may keep */
+	u64 ticket;
 };
 
 extern struct tess_module tm;
@@ -49,6 +88,17 @@ int tess_tcp_send(u64 id, const u8 *data, size_t len);
 void tess_tcp_close(u64 id);
 void tess_tcp_close_all(void);	/* caller holds tm.lock */
 
+/* net/call.c */
+void tess_call_done(const struct tess_action *a);	/* under tm.lock */
+void tess_queue_serve(const struct tess_action *a);	/* under tm.lock */
+void tess_queue_revoke(const struct tess_action *a);	/* under tm.lock */
+int tess_nsd_call(u32 server, const u8 nsd_id[16], u32 op, u64 off, void *buf,
+		  size_t len, u64 *size);
+int tess_tok_acquire(u32 server, const u8 fs_id[16], u32 key_type,
+		     u64 key_ino, u32 mode, u32 *got, u64 *seq);
+int tess_served_reopen(void);
+void tess_served_close(void);
+
 /* ctl/genl.c */
 int tess_genl_init(void);
 void tess_genl_exit(void);
@@ -63,6 +113,7 @@ struct tess_disk {
 	u32 index;
 	u8 nsd_id[16];
 	struct file *bdev_file;		/* local path, or NULL */
+	u32 server;			/* NSD server when not local */
 };
 
 /*
@@ -79,7 +130,31 @@ struct tess_sb {
 	u64 block_size;
 	struct delayed_work sync_work;
 	bool mounted;
+	u8 fs_id[16];
+	u32 token_server;
+	struct list_head list;		/* tm.mounts */
+	atomic_t refs;			/* revoke handlers using it */
+	wait_queue_head_t refs_wq;
+	/* Bumped whenever the metadata token is lost: cached dentries and
+	 * attributes from before are revalidated (d_time holds the value). */
+	atomic_long_t meta_gen;
 };
+
+/* In-core inode. */
+struct tess_inode {
+	struct inode vfs;
+	/*
+	 * The node holds the file's range token in XW: the in-memory size
+	 * and mtime are authoritative (buffered writes may not have reached
+	 * the core yet). Cleared when the token is revoked.
+	 */
+	bool size_valid;
+};
+
+static inline struct tess_inode *TESS_I(struct inode *inode)
+{
+	return container_of(inode, struct tess_inode, vfs);
+}
 
 static inline struct tess_sb *TESS_SB(struct super_block *sb)
 {
@@ -121,7 +196,24 @@ static inline struct tess_ts tess_now(void)
 	return (struct tess_ts){ .sec = t.tv_sec, .nsec = t.tv_nsec };
 }
 
+/* vfs/tok.c: tokens of a mount (§8). Get/put pin a token in at least
+ * `mode`, acquiring it first; no lock may be held. */
+int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode);
+void tess_tok_put(struct tess_sb *s, u32 key_type, u64 ino);
+/* Metadata token pinned and the mount locked, or an error. */
+int tess_meta_begin(struct tess_sb *s, u32 mode);
+void tess_meta_end(struct tess_sb *s);
+void tess_mount_register(struct tess_sb *s);
+void tess_mount_unregister(struct tess_sb *s);
+struct tess_sb *tess_mount_get(const u8 fs_id[16]);
+void tess_mount_put(struct tess_sb *s);
+void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
+			u32 *kept, u64 *seq);
+extern const struct dentry_operations tess_dops;
+
 /* blk/disk.c */
+int tess_bdev_rw(struct block_device *bdev, u64 off, void *buf, size_t len,
+		 bool write);
 int tess_disks_open(struct tess_sb *s);
 void tess_disks_close(struct tess_sb *s);
 int tess_disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf, size_t len,
@@ -146,5 +238,6 @@ void tess_evict_inode(struct inode *inode);
 extern const struct file_operations tess_file_fops;
 extern const struct address_space_operations tess_aops;
 int tess_fsync(struct file *file, loff_t start, loff_t end, int datasync);
+int tess_refresh(struct inode *inode);
 
 #endif /* TESSERA_H */

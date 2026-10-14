@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Tokens of a mount (§8): pinning for local operations, acquisition from
+ * the token server, and revoke handling (§8.2.3).
+ *
+ * Two kinds of token are used. The metadata token (TESS_KEY_META) covers
+ * every metadata block of the file system: RO for lookups and attribute
+ * reads, XW for any change. A file's range token (TESS_KEY_RANGE) covers
+ * its data and its in-memory size and mtime: RO to read, XW to write.
+ * Range tokens are always taken before the metadata token.
+ *
+ * A pinned token cannot be revoked; pins are short (one operation). A
+ * revoke waits for pins to drain, makes the covered state durable (data
+ * writeback, journal commit) and drops what the remaining mode may not
+ * cache before it answers.
+ */
+#include <linux/delay.h>
+#include <linux/fs.h>
+#include <linux/namei.h>
+#include <linux/pagemap.h>
+#include <linux/writeback.h>
+
+#include "../tessera.h"
+
+/* A just-granted token is left alone this long so its requester can use it
+ * once (anti-livelock), then revoked regardless. */
+#define TESS_REVOKE_GRACE_MS 100
+
+int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
+{
+	for (;;) {
+		u32 got;
+		u64 seq;
+		int r, err;
+
+		tess_lock(s);
+		r = tess_fs_tok_pin(s->fs, key_type, ino, mode);
+		tess_unlock(s);
+		if (r == TESS_TOK_PINNED)
+			return 0;
+		if (r < 0)
+			return r;
+		if (r == TESS_TOK_REVOKING) {
+			msleep(1);
+			continue;
+		}
+		err = tess_tok_acquire(s->token_server, s->fs_id, key_type, ino,
+				       mode, &got, &seq);
+		if (err)
+			return err;
+		tess_lock(s);
+		tess_fs_tok_granted(s->fs, key_type, ino, got, seq);
+		tess_unlock(s);
+	}
+}
+
+void tess_tok_put(struct tess_sb *s, u32 key_type, u64 ino)
+{
+	tess_lock(s);
+	tess_fs_tok_unpin(s->fs, key_type, ino);
+	tess_unlock(s);
+}
+
+int tess_meta_begin(struct tess_sb *s, u32 mode)
+{
+	int err = tess_tok_get(s, TESS_KEY_META, 0, mode);
+
+	if (err)
+		return err;
+	tess_lock(s);
+	return 0;
+}
+
+void tess_meta_end(struct tess_sb *s)
+{
+	tess_fs_tok_unpin(s->fs, TESS_KEY_META, 0);
+	tess_unlock(s);
+}
+
+void tess_mount_register(struct tess_sb *s)
+{
+	mutex_lock(&tm.mounts_lock);
+	list_add(&s->list, &tm.mounts);
+	mutex_unlock(&tm.mounts_lock);
+}
+
+/* Remove from the registry and wait for revoke handlers to finish with it. */
+void tess_mount_unregister(struct tess_sb *s)
+{
+	mutex_lock(&tm.mounts_lock);
+	list_del_init(&s->list);
+	mutex_unlock(&tm.mounts_lock);
+	wait_event(s->refs_wq, atomic_read(&s->refs) == 0);
+}
+
+struct tess_sb *tess_mount_get(const u8 fs_id[16])
+{
+	struct tess_sb *s, *found = NULL;
+
+	mutex_lock(&tm.mounts_lock);
+	list_for_each_entry(s, &tm.mounts, list) {
+		if (!memcmp(s->fs_id, fs_id, 16)) {
+			atomic_inc(&s->refs);
+			found = s;
+			break;
+		}
+	}
+	mutex_unlock(&tm.mounts_lock);
+	return found;
+}
+
+void tess_mount_put(struct tess_sb *s)
+{
+	if (atomic_dec_and_test(&s->refs))
+		wake_up(&s->refs_wq);
+}
+
+static int test_ino(struct inode *inode, void *data)
+{
+	return inode->i_ino == *(u64 *)data;
+}
+
+/* The mode a holder of `held` keeps when asked to go down to `want`. */
+static u32 kept_mode(u32 held, u32 want)
+{
+	return held < want ? held : want;
+}
+
+/*
+ * Wait until the token may be revoked and mark it revoking; returns the
+ * held mode with the mount locked.
+ */
+static u32 begin_revoke(struct tess_sb *s, u32 key_type, u64 ino)
+{
+	unsigned long start = jiffies;
+
+	for (;;) {
+		bool force = time_after(jiffies, start +
+					msecs_to_jiffies(TESS_REVOKE_GRACE_MS));
+		int r;
+
+		tess_lock(s);
+		r = tess_fs_tok_begin_revoke(s->fs, key_type, ino, force);
+		if (r >= 0)
+			return r;
+		tess_unlock(s);
+		msleep(1);
+	}
+}
+
+void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
+			u32 *kept, u64 *seq)
+{
+	u32 held = begin_revoke(s, q->key_type, q->key_ino);
+	u32 keep = kept_mode(held, q->mode);
+	int err = 0;
+
+	if (q->key_type == TESS_KEY_META) {
+		/* Make every metadata change durable, then forget the cache
+		 * if other nodes may change it now. */
+		if (held == TESS_MODE_XW)
+			err = TESS_RUN(s, tess_fs_sync(s->fs));
+		if (!err && keep == TESS_MODE_NL && held != TESS_MODE_NL) {
+			err = tess_fs_invalidate(s->fs);
+			atomic_long_inc(&s->meta_gen);
+		}
+	} else {
+		struct inode *inode;
+		u64 ino = q->key_ino;
+
+		/* Writeback needs the mount lock and the metadata token. */
+		tess_unlock(s);
+		inode = ilookup5(s->sb, ino, test_ino, &ino);
+		if (inode) {
+			if (held == TESS_MODE_XW) {
+				err = filemap_write_and_wait(inode->i_mapping);
+				if (!err)
+					err = sync_inode_metadata(inode, 1);
+				/* Others may change the size from now on. */
+				WRITE_ONCE(TESS_I(inode)->size_valid, false);
+			}
+			if (!err && keep == TESS_MODE_NL)
+				err = invalidate_inode_pages2(inode->i_mapping);
+			iput(inode);
+		}
+		tess_lock(s);
+	}
+	if (err)
+		/* The token is given up anyway: holding it would block the
+		 * cluster. The failed state is reported here; the core
+		 * refuses further changes after an I/O error. */
+		pr_err("tessera: revoke of key %u/%llu: %d\n", q->key_type,
+		       q->key_ino, err);
+	tess_fs_tok_end_revoke(s->fs, q->key_type, q->key_ino, keep, seq);
+	tess_unlock(s);
+	*kept = keep;
+}
+
+/* ---- dentries --------------------------------------------------------- */
+
+/*
+ * A dentry looked up while the metadata token was held stays valid until
+ * the token is lost (`meta_gen` moves on); then the name is looked up
+ * again under a fresh token.
+ */
+static int tess_d_revalidate(struct inode *dir, const struct qstr *name,
+			     struct dentry *d, unsigned int flags)
+{
+	struct tess_sb *s = TESS_SB(d->d_sb);
+	struct inode *inode;
+	struct tess_attr a;
+	unsigned long gen;
+	bool valid;
+	int err;
+
+	if (READ_ONCE(d->d_time) == (unsigned long)atomic_long_read(&s->meta_gen))
+		return 1;
+	if (flags & LOOKUP_RCU)
+		return -ECHILD;
+	err = tess_meta_begin(s, TESS_MODE_RO);
+	if (err)
+		return err;
+	gen = atomic_long_read(&s->meta_gen);
+	err = TESS_RUN(s, tess_fs_lookup(s->fs, dir->i_ino, name->name,
+					 name->len, &a));
+	tess_meta_end(s);
+	inode = d_inode(d);
+	if (err == -ENOENT)
+		valid = !inode;
+	else if (err)
+		return err;
+	else
+		valid = inode && inode->i_ino == a.ino &&
+			inode->i_generation == a.generation;
+	if (valid)
+		WRITE_ONCE(d->d_time, gen);
+	return valid;
+}
+
+const struct dentry_operations tess_dops = {
+	.d_revalidate = tess_d_revalidate,
+};

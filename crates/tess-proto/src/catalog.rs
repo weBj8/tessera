@@ -27,8 +27,20 @@ pub struct Ext<'a> {
     pub value: &'a [u8],
 }
 
-/// Extension types this build understands. None are defined in version 1.
-pub const KNOWN_EXTS: &[u16] = &[];
+/// File system a request applies to: 16-byte `fs_id`. Critical: a
+/// receiver that does not know it must not guess the file system. Carried by
+/// token (`TOK`, `TOKREV`) requests, whose keys are per file system.
+pub const EXT_FS_ID: u16 = EXT_CRITICAL | 1;
+
+/// Extension types this build understands.
+pub const KNOWN_EXTS: &[u16] = &[EXT_FS_ID];
+
+/// The `fs_id` carried by [`EXT_FS_ID`], if present and well-formed.
+pub fn ext_fs_id(exts: &[Ext<'_>]) -> Option<[u8; 16]> {
+    exts.iter()
+        .find(|e| e.ty == EXT_FS_ID)
+        .and_then(|e| <[u8; 16]>::try_from(e.value).ok())
+}
 
 /// Parse an extension area; returns known extensions only.
 pub fn parse_exts(mut b: &[u8]) -> Result<Vec<Ext<'_>>, WireError> {
@@ -237,6 +249,16 @@ pub fn decode_frame<'a>(f: &Frame<'a>) -> Result<Message<'a>, WireError> {
 
 /// Encode a request/oneway/reply frame for `body` (TCP framing).
 pub fn encode_frame(header: RpcHeader, body: &Body, bulk: &[u8]) -> Result<Vec<u8>, WireError> {
+    encode_frame_ext(header, body, &[], bulk)
+}
+
+/// [`encode_frame`] with extensions appended to the body.
+pub fn encode_frame_ext(
+    header: RpcHeader,
+    body: &Body,
+    exts: &[Ext<'_>],
+    bulk: &[u8],
+) -> Result<Vec<u8>, WireError> {
     match body.op_kind() {
         Some((op, kind)) => {
             let (svc, code) = op.code();
@@ -250,7 +272,10 @@ pub fn encode_frame(header: RpcHeader, body: &Body, bulk: &[u8]) -> Result<Vec<u
             }
         }
     }
-    let b = body.encode()?;
+    let mut b = body.encode()?;
+    for e in exts {
+        push_ext(&mut b, e.ty, e.value)?;
+    }
     crate::frame::build(header, &b, bulk)
 }
 

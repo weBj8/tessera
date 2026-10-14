@@ -1,0 +1,511 @@
+//! Cluster services on the node transport (§8.2, §8.3, §11.5): the token
+//! server, requester-driven token acquires, NSD client calls and dispatch
+//! of NSD requests to the embedder.
+//!
+//! [`Services`] owns the [`Node`]. The embedder drains [`Services::pop`]:
+//! socket work and log events pass through as [`Out::Net`]; everything
+//! that needs kernel objects (served disks, mounted file systems, waiting
+//! callers) comes out as a typed [`Out`] carrying the caller's opaque
+//! `cookie` or the request's `(from, xid)`, which the embedder answers
+//! with the matching method. Token server requests are answered here.
+
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::vec::Vec;
+
+use tess_format::crc::crc32c;
+use tess_proto::catalog::{self, Body, Ext, Op, EXT_FS_ID};
+use tess_proto::ctl::ServeNsds;
+use tess_proto::frame::Kind;
+use tess_proto::msg::{Empty, NsdFlush, NsdInfo, NsdInfoReply, NsdRead, NsdReadReply, NsdWrite, NsdWriteReply, TokRelinquish};
+use tess_proto::types::{DataLoc, Epochs, IoClass, Mode, NodeId, TessErr, TokenKey};
+
+use crate::net::{Action, Event, Node, Request};
+use crate::tok::{Acquire, Step, TokServer};
+
+/// NSD requests address 512-byte sectors.
+pub const SECTOR: u64 = 512;
+
+/// An NSD request for the embedder to execute on a served disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServeOp {
+    Read,
+    Write,
+    Flush,
+    /// Report the device size.
+    Info,
+}
+
+/// Output for the embedder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Out {
+    /// Socket work or a log event ([`Action::Connect`], [`Action::Send`],
+    /// [`Action::Close`], [`Action::Event`]).
+    Net(Action),
+    /// An NSD call finished: `data` for reads, `size` for `Info`.
+    NsdDone {
+        cookie: u64,
+        status: TessErr,
+        data: Vec<u8>,
+        size: u64,
+    },
+    /// A token acquire finished.
+    TokDone {
+        cookie: u64,
+        status: TessErr,
+        mode: Mode,
+        seq: u64,
+    },
+    /// A holder must give up `key` of file system `fs_id` down to
+    /// `want_mode`; answer with [`Services::tok_revoke_reply`].
+    Revoke {
+        from: NodeId,
+        xid: u64,
+        fs_id: [u8; 16],
+        key: TokenKey,
+        want_mode: Mode,
+        ticket: u64,
+    },
+    /// Execute an NSD request on served disk `nsd` (index into the list
+    /// of [`Services::set_nsds`]); answer with [`Services::serve_reply`].
+    Serve {
+        from: NodeId,
+        xid: u64,
+        op: ServeOp,
+        nsd: usize,
+        off: u64,
+        len: u32,
+        data: Vec<u8>,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Pending {
+    Nsd { cookie: u64, op: Op },
+    Acquire { cookie: u64, idx: usize, op: Op },
+    /// Fire-and-forget (relinquish).
+    Ignore,
+}
+
+#[derive(Debug)]
+struct AcqState {
+    op: Acquire,
+    fs_id: [u8; 16],
+}
+
+#[derive(Debug)]
+pub struct Services {
+    node: Node,
+    ts: TokServer,
+    calls: BTreeMap<u64, Pending>,
+    acquires: BTreeMap<u64, AcqState>,
+    out: VecDeque<Out>,
+    served: ServeNsds,
+    /// Last boot id seen per peer.
+    boots: BTreeMap<NodeId, [u8; 16]>,
+}
+
+fn encode(body: &Body, fs_id: Option<&[u8; 16]>) -> Result<Vec<u8>, TessErr> {
+    let mut b = body.encode().map_err(|_| TessErr::Proto)?;
+    if let Some(f) = fs_id {
+        catalog::push_ext(&mut b, EXT_FS_ID, f).map_err(|_| TessErr::Proto)?;
+    }
+    Ok(b)
+}
+
+impl Services {
+    pub fn new(node: Node) -> Self {
+        Self {
+            node,
+            ts: TokServer::new(),
+            calls: BTreeMap::new(),
+            acquires: BTreeMap::new(),
+            out: VecDeque::new(),
+            served: ServeNsds { nsds: Vec::new() },
+            boots: BTreeMap::new(),
+        }
+    }
+
+    pub fn node(&self) -> &Node {
+        &self.node
+    }
+
+    pub fn node_mut(&mut self) -> &mut Node {
+        &mut self.node
+    }
+
+    /// Replace the list of disks this node serves.
+    pub fn set_nsds(&mut self, s: ServeNsds) {
+        self.served = s;
+    }
+
+    pub fn served(&self) -> &ServeNsds {
+        &self.served
+    }
+
+    /// Next output, in order.
+    pub fn pop(&mut self) -> Option<Out> {
+        loop {
+            if let Some(o) = self.out.pop_front() {
+                return Some(o);
+            }
+            match self.node.pop_action()? {
+                Action::Request(r) => self.on_request(r),
+                Action::Reply {
+                    xid,
+                    status,
+                    body,
+                    bulk,
+                } => self.on_reply(xid, status, &body, bulk),
+                Action::Event(Event::PeerUp { node, boot_id, proto }) => {
+                    // A restarted peer lost every token it held.
+                    if self.boots.insert(node, boot_id).is_some_and(|b| b != boot_id) {
+                        self.ts.drop_node(node);
+                    }
+                    return Some(Out::Net(Action::Event(Event::PeerUp { node, boot_id, proto })));
+                }
+                a => return Some(Out::Net(a)),
+            }
+        }
+    }
+
+    fn epochs(&self) -> Epochs {
+        Epochs {
+            mem: self.node.epoch(),
+            role: 0,
+        }
+    }
+
+    fn call(&mut self, dst: NodeId, body: &Body, fs_id: Option<&[u8; 16]>, bulk: &[u8], p: Pending) -> Result<u64, TessErr> {
+        let (op, _) = body.op_kind().ok_or(TessErr::Proto)?;
+        let (svc, code) = op.code();
+        let b = encode(body, fs_id)?;
+        let xid = self.node.call(dst, svc, code, &b, bulk)?;
+        self.calls.insert(xid, p);
+        Ok(xid)
+    }
+
+    fn reply(&mut self, r_from: NodeId, xid: u64, body: &Body, bulk: &[u8]) {
+        let Some((op, _)) = body.op_kind() else { return };
+        let (svc, code) = op.code();
+        match body.encode() {
+            Ok(b) => self.node.reply(r_from, xid, svc, code, TessErr::Ok, &b, bulk),
+            Err(_) => self.node.reply(r_from, xid, svc, code, TessErr::Proto, &[], &[]),
+        }
+    }
+
+    fn reply_err(&mut self, r: &Request, err: TessErr) {
+        self.node.reply(r.from, r.xid, r.service, r.op, err, &[], &[]);
+    }
+
+    // ---- incoming requests ----------------------------------------------
+
+    fn on_request(&mut self, r: Request) {
+        let decoded = Op::from_code(r.service, r.op).and_then(|op| {
+            let (body, rest) = Body::decode_for(op, Kind::Request, TessErr::Ok, &r.body)?;
+            let exts: Vec<Ext<'_>> = catalog::parse_exts(rest)?;
+            Ok((body, catalog::ext_fs_id(&exts)))
+        });
+        let Ok((body, fs_id)) = decoded else {
+            self.reply_err(&r, TessErr::Proto);
+            return;
+        };
+        match (body, fs_id) {
+            (Body::TokAcquire(a), Some(fs)) => {
+                let g = self.ts.acquire(fs, r.from, &a);
+                self.reply(r.from, r.xid, &Body::TokAcquireReply(g), &[]);
+            }
+            (Body::TokRelinquish(x), Some(fs)) => {
+                self.ts.relinquish(fs, r.from, &x);
+                self.reply(r.from, r.xid, &Body::TokRelinquishReply(Empty {}), &[]);
+            }
+            (Body::TokRevoke(v), Some(fs)) => self.out.push_back(Out::Revoke {
+                from: r.from,
+                xid: r.xid,
+                fs_id: fs,
+                key: v.key,
+                want_mode: v.want_mode,
+                ticket: v.ticket,
+            }),
+            (Body::NsdRead(m), _) => self.serve(&r, ServeOp::Read, m.nsd_id, m.sector, m.nsect, Vec::new()),
+            (Body::NsdWrite(m), _) => {
+                let len = u64::from(m.nsect) * SECTOR;
+                if r.bulk.len() as u64 != len || m.data != DataLoc::Tcp {
+                    self.reply_err(&r, TessErr::Proto);
+                } else if crc32c(&r.bulk) != m.data_crc {
+                    self.reply_err(&r, TessErr::Corrupt);
+                } else {
+                    let data = r.bulk.clone();
+                    self.serve(&r, ServeOp::Write, m.nsd_id, m.sector, m.nsect, data);
+                }
+            }
+            (Body::NsdFlush(m), _) => self.serve(&r, ServeOp::Flush, m.nsd_id, 0, 0, Vec::new()),
+            (Body::NsdInfo(m), _) => self.serve(&r, ServeOp::Info, m.nsd_id, 0, 0, Vec::new()),
+            _ => self.reply_err(&r, TessErr::Proto),
+        }
+    }
+
+    fn serve(&mut self, r: &Request, op: ServeOp, nsd_id: [u8; 16], sector: u64, nsect: u32, data: Vec<u8>) {
+        let Some(nsd) = self.served.nsds.iter().position(|d| d.nsd_id == nsd_id) else {
+            self.reply_err(r, TessErr::NotServed);
+            return;
+        };
+        let Some(off) = sector.checked_mul(SECTOR) else {
+            self.reply_err(r, TessErr::Range);
+            return;
+        };
+        let len = u64::from(nsect) * SECTOR;
+        let Ok(len) = u32::try_from(len) else {
+            self.reply_err(r, TessErr::Range);
+            return;
+        };
+        self.out.push_back(Out::Serve {
+            from: r.from,
+            xid: r.xid,
+            op,
+            nsd,
+            off,
+            len,
+            data,
+        });
+    }
+
+    /// Answer an [`Out::Serve`]: `data` for reads, `size` for `Info`.
+    pub fn serve_reply(&mut self, from: NodeId, xid: u64, op: ServeOp, status: TessErr, data: &[u8], size: u64) {
+        if status != TessErr::Ok {
+            let o = match op {
+                ServeOp::Read => Op::NsdRead,
+                ServeOp::Write => Op::NsdWrite,
+                ServeOp::Flush => Op::NsdFlush,
+                ServeOp::Info => Op::NsdInfo,
+            };
+            let (svc, code) = o.code();
+            self.node.reply(from, xid, svc, code, status, &[], &[]);
+            return;
+        }
+        let (body, bulk) = match op {
+            ServeOp::Read => (
+                Body::NsdReadReply(NsdReadReply {
+                    len: data.len() as u32,
+                    crc32c: crc32c(data),
+                }),
+                data,
+            ),
+            ServeOp::Write => (
+                Body::NsdWriteReply(NsdWriteReply {
+                    nsect: (data.len() as u64 / SECTOR) as u32,
+                }),
+                &[][..],
+            ),
+            ServeOp::Flush => (Body::NsdFlushReply(Empty {}), &[][..]),
+            ServeOp::Info => (
+                Body::NsdInfoReply(NsdInfoReply {
+                    size,
+                    sector_size: SECTOR as u32,
+                    wcache: true,
+                    pi: false,
+                    state: 0,
+                }),
+                &[][..],
+            ),
+        };
+        self.reply(from, xid, &body, bulk);
+    }
+
+    /// Answer an [`Out::Revoke`] with an encoded `TokRevokeReply`.
+    pub fn tok_revoke_reply(&mut self, from: NodeId, xid: u64, reply: &[u8]) {
+        let (svc, code) = Op::TokRevoke.code();
+        self.node.reply(from, xid, svc, code, TessErr::Ok, reply, &[]);
+    }
+
+    // ---- outgoing calls ---------------------------------------------------
+
+    fn nsd_call(&mut self, cookie: u64, server: NodeId, body: Body, bulk: &[u8]) {
+        let op = body.op_kind().map_or(Op::NsdRead, |(o, _)| o);
+        if let Err(e) = self.call(server, &body, None, bulk, Pending::Nsd { cookie, op }) {
+            self.out.push_back(Out::NsdDone {
+                cookie,
+                status: e,
+                data: Vec::new(),
+                size: 0,
+            });
+        }
+    }
+
+    /// Read `len` bytes at byte `off` (both sector-aligned) of an NSD.
+    pub fn nsd_read(&mut self, cookie: u64, server: NodeId, nsd_id: [u8; 16], off: u64, len: u32) {
+        let body = Body::NsdRead(NsdRead {
+            nsd_id,
+            sector: off / SECTOR,
+            nsect: (u64::from(len) / SECTOR) as u32,
+            class: IoClass::Meta,
+            data: DataLoc::Tcp,
+        });
+        self.nsd_call(cookie, server, body, &[]);
+    }
+
+    /// Write `data` at byte `off` (both sector-aligned).
+    pub fn nsd_write(&mut self, cookie: u64, server: NodeId, nsd_id: [u8; 16], off: u64, data: &[u8]) {
+        let body = Body::NsdWrite(NsdWrite {
+            nsd_id,
+            sector: off / SECTOR,
+            nsect: (data.len() as u64 / SECTOR) as u32,
+            flags: 0,
+            class: IoClass::Meta,
+            data: DataLoc::Tcp,
+            data_crc: crc32c(data),
+        });
+        self.nsd_call(cookie, server, body, data);
+    }
+
+    pub fn nsd_flush(&mut self, cookie: u64, server: NodeId, nsd_id: [u8; 16]) {
+        self.nsd_call(cookie, server, Body::NsdFlush(NsdFlush { nsd_id }), &[]);
+    }
+
+    pub fn nsd_info(&mut self, cookie: u64, server: NodeId, nsd_id: [u8; 16]) {
+        self.nsd_call(cookie, server, Body::NsdInfo(NsdInfo { nsd_id }), &[]);
+    }
+
+    /// Acquire `key` in `mode` for file system `fs_id` from token server
+    /// `server` (§8.2.2). Finishes with [`Out::TokDone`].
+    pub fn tok_acquire(&mut self, cookie: u64, server: NodeId, fs_id: [u8; 16], key: TokenKey, mode: Mode) {
+        let local = self.node.local().unwrap_or(0);
+        let mut op = Acquire::new(key, mode, server, local, self.epochs(), cookie);
+        let step = op.start();
+        self.acquires.insert(cookie, AcqState { op, fs_id });
+        self.run(cookie, step);
+    }
+
+    fn run(&mut self, cookie: u64, step: Step) {
+        let mut step = step;
+        loop {
+            match step {
+                Step::Granted { mode, seq } => {
+                    self.acquires.remove(&cookie);
+                    self.out.push_back(Out::TokDone {
+                        cookie,
+                        status: TessErr::Ok,
+                        mode,
+                        seq,
+                    });
+                    return;
+                }
+                Step::Failed(e) => {
+                    self.acquires.remove(&cookie);
+                    self.out.push_back(Out::TokDone {
+                        cookie,
+                        status: e,
+                        mode: Mode::Nl,
+                        seq: 0,
+                    });
+                    return;
+                }
+                Step::Send(rpcs) => {
+                    let Some(fs_id) = self.acquires.get(&cookie).map(|a| a.fs_id) else {
+                        return;
+                    };
+                    let mut next = None;
+                    for (idx, rpc) in rpcs.into_iter().enumerate() {
+                        let op = rpc.body.op_kind().map_or(Op::TokAcquire, |(o, _)| o);
+                        let p = Pending::Acquire { cookie, idx, op };
+                        if let Err(e) = self.call(rpc.dst, &rpc.body, Some(&fs_id), &[], p) {
+                            // A call that cannot be sent fails immediately.
+                            if let Some(a) = self.acquires.get_mut(&cookie) {
+                                next = a.op.reply(idx, e, None).or(next);
+                            }
+                        }
+                    }
+                    match next {
+                        Some(s) => step = s,
+                        None => return,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Give up tokens of `fs_id` (encoded `TokRelinquish`), fire and forget.
+    pub fn tok_relinquish(&mut self, server: NodeId, fs_id: [u8; 16], r: TokRelinquish) {
+        if r.keys.is_empty() {
+            return;
+        }
+        // A server that is down holds no state worth releasing.
+        let _ = self.call(server, &Body::TokRelinquish(r), Some(&fs_id), &[], Pending::Ignore);
+    }
+
+    /// Forget a call whose waiter gave up: no output will mention `cookie`.
+    pub fn cancel(&mut self, cookie: u64) {
+        self.acquires.remove(&cookie);
+        let xids: Vec<u64> = self
+            .calls
+            .iter()
+            .filter(|(_, p)| matches!(p, Pending::Nsd { cookie: c, .. } | Pending::Acquire { cookie: c, .. } if *c == cookie))
+            .map(|(x, _)| *x)
+            .collect();
+        for x in xids {
+            self.calls.remove(&x);
+            self.node.cancel(x);
+        }
+        self.out.retain(|o| {
+            !matches!(o, Out::NsdDone { cookie: c, .. } | Out::TokDone { cookie: c, .. } if *c == cookie)
+        });
+    }
+
+    fn on_reply(&mut self, xid: u64, status: TessErr, body: &[u8], bulk: Vec<u8>) {
+        let Some(p) = self.calls.remove(&xid) else { return };
+        match p {
+            Pending::Ignore => {}
+            Pending::Nsd { cookie, op } => {
+                let mut done = Out::NsdDone {
+                    cookie,
+                    status,
+                    data: Vec::new(),
+                    size: 0,
+                };
+                if status == TessErr::Ok {
+                    match Body::decode_for(op, Kind::Reply, status, body).map(|(b, _)| b) {
+                        Ok(Body::NsdReadReply(m)) => {
+                            if bulk.len() != m.len as usize || crc32c(&bulk) != m.crc32c {
+                                done = Out::NsdDone {
+                                    cookie,
+                                    status: TessErr::Corrupt,
+                                    data: Vec::new(),
+                                    size: 0,
+                                };
+                            } else if let Out::NsdDone { data, .. } = &mut done {
+                                *data = bulk;
+                            }
+                        }
+                        Ok(Body::NsdInfoReply(m)) => {
+                            if let Out::NsdDone { size, .. } = &mut done {
+                                *size = m.size;
+                            }
+                        }
+                        Ok(Body::NsdWriteReply(_) | Body::NsdFlushReply(_)) => {}
+                        _ => {
+                            if let Out::NsdDone { status, .. } = &mut done {
+                                *status = TessErr::Proto;
+                            }
+                        }
+                    }
+                }
+                self.out.push_back(done);
+            }
+            Pending::Acquire { cookie, idx, op } => {
+                let b = if status == TessErr::Ok {
+                    Body::decode_for(op, Kind::Reply, status, body).ok().map(|(b, _)| b)
+                } else {
+                    None
+                };
+                let status = if status == TessErr::Ok && b.is_none() {
+                    TessErr::Proto
+                } else {
+                    status
+                };
+                let next = self.acquires.get_mut(&cookie).and_then(|a| a.op.reply(idx, status, b));
+                if let Some(s) = next {
+                    self.run(cookie, s);
+                }
+            }
+        }
+    }
+}
