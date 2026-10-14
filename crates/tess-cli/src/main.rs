@@ -94,6 +94,14 @@ enum FsCmd {
     List,
     /// Mount a file system on this node.
     Mount { name: String, dir: PathBuf },
+    /// Check a file system unmounted on every node (§19.7); exit status 1
+    /// if problems remain.
+    Fsck {
+        name: String,
+        /// Fix what can be fixed safely.
+        #[arg(long)]
+        repair: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -442,6 +450,30 @@ fn run(cli: Cli) -> Res {
                 f.id,
                 nsds.len()
             );
+        }
+        Cmd::Fs(FsCmd::Fsck { name, repair }) => {
+            let c = api.require()?;
+            c.filesystems
+                .iter()
+                .find(|f| f.name == name)
+                .ok_or("no such file system")?;
+            let r = Module::open()?.fsck(&tess_proto::ctl::Fsck {
+                fs_name: tess_proto::wire::Bytes(name.into_bytes()),
+                repair,
+            })?;
+            for p in &r.problems {
+                println!("{}", String::from_utf8_lossy(&p.0));
+            }
+            if r.n_problems > r.problems.len() as u64 {
+                println!("... {} more", r.n_problems - r.problems.len() as u64);
+            }
+            println!(
+                "{} inodes, {} directories, {} blocks: {} problems, {} repaired",
+                r.inodes, r.dirs, r.blocks, r.n_problems, r.repaired
+            );
+            if r.n_problems > 0 && !repair {
+                std::process::exit(1);
+            }
         }
         Cmd::Fs(FsCmd::List) => {
             let c = api.require()?;

@@ -303,4 +303,67 @@ impl Ctx<'_> {
         self.add_nsub(ino, false)?;
         Ok(true)
     }
+
+    /// Every block the block map of `ino` references, with its level
+    /// (0 = data, else indirect), in tree order (fsck).
+    pub(crate) fn block_refs(&mut self, ino: u64) -> Result<Vec<(DiskAddr, u8)>, FsError> {
+        let d = self.inode(ino)?;
+        let mut out = Vec::new();
+        if !d.xattr_blk.is_hole() {
+            out.push((d.xattr_blk.addr[0], 0));
+        }
+        if d.flags & inode::iflags::INLINE_DATA != 0 {
+            return Ok(out);
+        }
+        let per = self.per_ind() as u64;
+        let tail = tail_ptr_count(self.geo.inode_size, d.xattr_len);
+        let top_span = span(per, d.levels).ok_or(FsError::Corrupt)?;
+        for i in 0..tail {
+            let rec = self.rec(ino)?;
+            let p = inode::tail_ptr(rec, d.xattr_len, i)?;
+            if !p.is_hole() {
+                self.refs_tree(
+                    ino,
+                    d.generation,
+                    p.addr[0],
+                    d.levels,
+                    i as u64 * top_span,
+                    &mut out,
+                )?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn refs_tree(
+        &mut self,
+        ino: u64,
+        gen_: u32,
+        a: DiskAddr,
+        level: u8,
+        first: u64,
+        out: &mut Vec<(DiskAddr, u8)>,
+    ) -> Result<(), FsError> {
+        out.push((a, level));
+        if level == 0 {
+            return Ok(());
+        }
+        let per = self.per_ind();
+        let child_span = span(per as u64, level - 1).ok_or(FsError::Corrupt)?;
+        let exp = self.ind_expect(ino, gen_, level, first);
+        let children = ind_ptrs(self.block(a, &exp)?, per)?;
+        for (j, c) in children.iter().enumerate() {
+            if !c.is_hole() {
+                self.refs_tree(
+                    ino,
+                    gen_,
+                    c.addr[0],
+                    level - 1,
+                    first + j as u64 * child_span,
+                    out,
+                )?;
+            }
+        }
+        Ok(())
+    }
 }

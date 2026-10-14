@@ -24,6 +24,7 @@ pub enum Cmd {
     SetLease = 6,
     Expel = 7,
     Resync = 8,
+    Fsck = 9,
 }
 impl neli::consts::genl::Cmd for Cmd {}
 
@@ -44,6 +45,7 @@ const _: () = assert!(
         && genl::CMD_SET_LEASE == 6
         && genl::CMD_EXPEL == 7
         && genl::CMD_RESYNC == 8
+        && genl::CMD_FSCK == 9
 );
 const _: () = assert!(genl::ATTR_BLOB == 1);
 
@@ -136,6 +138,14 @@ impl Module {
             .call(Cmd::Resync, Some(r.to_vec()?))?
             .ok_or("RESYNC reply without payload")?;
         Ok(tess_proto::ctl::ResyncDone::from_slice(&blob)?)
+    }
+
+    /// Check an unmounted file system (§19.7).
+    pub fn fsck(&self, r: &tess_proto::ctl::Fsck) -> Result<tess_proto::ctl::FsckReport, Err> {
+        let blob = self
+            .call(Cmd::Fsck, Some(r.to_vec()?))?
+            .ok_or("FSCK reply without payload")?;
+        Ok(tess_proto::ctl::FsckReport::from_slice(&blob)?)
     }
 
     pub fn status(&self) -> Result<NodeStatus, Err> {

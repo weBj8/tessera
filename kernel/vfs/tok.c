@@ -203,6 +203,7 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 {
 	u32 held = begin_revoke(s, q->key_type, q->key_ino);
 	u32 keep = kept_mode(held, q->mode);
+	bool forget = false;
 	int err = 0;
 
 	if (tess_key_is_meta(q->key_type)) {
@@ -215,11 +216,14 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 			if (!err)
 				err = TESS_RUN(s, tess_fs_checkpoint(s->fs));
 		}
-		/* Cached names and attributes are checked again. */
+		/* Cached names, attributes and ACLs are checked again. */
 		if (keep == TESS_MODE_NL && held != TESS_MODE_NL &&
 		    (q->key_type == TESS_KEY_INOOBJ ||
-		     q->key_type == TESS_KEY_INOREC))
+		     q->key_type == TESS_KEY_INOREC)) {
 			atomic_long_inc(&s->meta_gen);
+			/* After unlocking: a last iput evicts, which locks. */
+			forget = true;
+		}
 	} else {
 		struct inode *inode;
 		u64 ino = q->key_ino;
@@ -249,6 +253,8 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 		       q->key_ino, err);
 	tess_fs_tok_end_revoke(s->fs, q->key_type, q->key_ino, keep, seq);
 	tess_unlock(s);
+	if (forget)
+		tess_forget_acls(s, q->key_type, q->key_ino);
 	*kept = keep;
 }
 

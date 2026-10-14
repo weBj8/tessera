@@ -1,0 +1,376 @@
+//! Consistency check (§19.7): walks every allocated inode, its block map
+//! and directory entries, and compares them with the inode and block
+//! allocation maps and the link counts.
+//!
+//! Run on a mounted [`Fs`] that no other node changes (offline fsck,
+//! after the journal was replayed by the mount). With `repair`, the safe
+//! fixes are made in transactions like any other change: leaked blocks and
+//! inodes are freed, referenced blocks marked used, link counts and
+//! inode map states corrected. Damage that needs a decision (a block
+//! referenced twice, entries naming free inodes) is reported only.
+
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use tess_format::inode::{DiskInode, mode};
+use tess_format::inomap::InoState;
+
+use super::geo::sysino;
+use super::mkfs::DESC_AREA;
+use super::ops::Fs;
+use super::{FsError, ftype_of};
+
+/// Findings of a check.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Report {
+    pub inodes: u64,
+    pub dirs: u64,
+    pub blocks: u64,
+    /// Every problem found, one line each.
+    pub problems: Vec<String>,
+    /// Problems fixed (with `repair`).
+    pub repaired: u64,
+}
+
+impl Report {
+    pub fn clean(&self) -> bool {
+        self.problems.is_empty()
+    }
+}
+
+/// An inode as the check sees it.
+struct Ino {
+    d: DiskInode,
+    /// Links found in directory entries (`..` counts for directories).
+    links: u32,
+    /// Map state.
+    state: InoState,
+}
+
+/// A repair decided by the check, applied once every read is done.
+enum Fix {
+    MapFree(u64),
+    Nlink(u64, DiskInode),
+    MarkUsed(u32, u64),
+    FreeBlock(u32, u64),
+    FreeInode(u64, DiskInode),
+}
+
+/// Collects misses: a check reads a lot, so instead of failing at the
+/// first missing block (and restarting the whole check for each one), it
+/// carries on and queues every read it can see, then fails once.
+struct Need(bool);
+
+impl Need {
+    fn take<T>(&mut self, r: Result<T, FsError>) -> Result<Option<T>, FsError> {
+        match r {
+            Ok(v) => Ok(Some(v)),
+            Err(FsError::Need) => {
+                self.0 = true;
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn check(&self) -> Result<(), FsError> {
+        if self.0 { Err(FsError::Need) } else { Ok(()) }
+    }
+}
+
+impl Fs {
+    /// Check the whole file system (§19.7); with `repair`, fix what is
+    /// safe to fix. Fails with `Need` until every metadata block it needs
+    /// was read (call again after the I/O, like any operation).
+    pub fn fsck(&mut self, repair: bool) -> Result<Report, FsError> {
+        self.ready()?;
+        let mut r = Report::default();
+        let mut fixes = Vec::new();
+        let geo = self.geometry().ok_or(FsError::Stale)?.clone();
+        let mut need = Need(false);
+        // 1. Inode maps: every inode in use.
+        let mut inos: BTreeMap<u64, Ino> = BTreeMap::new();
+        let mut used = Vec::new();
+        for reg in 0..geo.n_ino_regions {
+            if let Some(v) = need.take(self.run(|c| c.ino_states(reg)))? {
+                used.extend(v);
+            }
+        }
+        need.check()?;
+        for (ino, st) in used {
+            if st == InoState::Reserved || ino < sysino::FIRST_USER && ino != sysino::ROOT {
+                continue;
+            }
+            match need.take(self.run(|c| c.raw_inode(ino))) {
+                Ok(Some(Some(d))) => {
+                    inos.insert(
+                        ino,
+                        Ino {
+                            d,
+                            links: 0,
+                            state: st,
+                        },
+                    );
+                }
+                Ok(Some(None)) => {
+                    r.problems
+                        .push(format!("inode {ino}: in use in the inode map but free"));
+                    fixes.push(Fix::MapFree(ino));
+                }
+                Ok(None) => {}
+                Err(e) => r.problems.push(format!("inode {ino}: unreadable: {e}")),
+            }
+        }
+        need.check()?;
+        r.inodes = inos.len() as u64;
+        // 2. Namespace: entries name allocated inodes of the right type.
+        let dirs: Vec<u64> = inos
+            .iter()
+            .filter(|(_, i)| i.d.is_dir())
+            .map(|(n, _)| *n)
+            .collect();
+        r.dirs = dirs.len() as u64;
+        let mut entries = Vec::new();
+        for &dir in &dirs {
+            let mut pos = 0;
+            loop {
+                match need.take(self.readdir(dir, pos, 256)) {
+                    Ok(Some((v, end))) => {
+                        if let Some(e) = v.last() {
+                            pos = e.next;
+                        }
+                        entries.extend(v.into_iter().map(|e| (dir, e)));
+                        if end {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        r.problems.push(format!("directory {dir}: unreadable: {e}"));
+                        break;
+                    }
+                }
+            }
+        }
+        need.check()?;
+        for &dir in &dirs {
+            if let Some(i) = inos.get_mut(&dir) {
+                // `.`, plus the entry in its parent counted below.
+                i.links += 1;
+            }
+        }
+        for (dir, e) in &entries {
+            let name = String::from_utf8_lossy(&e.name);
+            let mut subdir = false;
+            match inos.get_mut(&e.ino) {
+                None => r.problems.push(format!(
+                    "directory {dir}: entry {name:?} names free inode {}",
+                    e.ino
+                )),
+                Some(t) => {
+                    t.links += 1;
+                    if e.ftype != ftype_of(t.d.mode) {
+                        r.problems.push(format!(
+                            "directory {dir}: entry {name:?} has type {} but inode {} is {}",
+                            e.ftype,
+                            e.ino,
+                            ftype_of(t.d.mode)
+                        ));
+                    }
+                    if t.d.is_dir() {
+                        subdir = true;
+                        if t.d.parent_hint != *dir {
+                            r.problems.push(format!(
+                                "directory {}: parent is {dir}, recorded {}",
+                                e.ino, t.d.parent_hint
+                            ));
+                        }
+                    }
+                }
+            }
+            if subdir && let Some(p) = inos.get_mut(dir) {
+                // Its `..` links back here.
+                p.links += 1;
+            }
+        }
+        if let Some(root) = inos.get_mut(&sysino::ROOT) {
+            // The root is its own parent: `..` once more.
+            root.links += 1;
+        }
+        // 3. Link counts and unreachable inodes.
+        for (&ino, i) in &inos {
+            let (want, have) = (i.links, i.d.nlink);
+            if want == 0 {
+                r.problems.push(format!(
+                    "inode {ino}: not linked from any directory (nlink {have})"
+                ));
+                fixes.push(Fix::FreeInode(ino, i.d));
+            } else if have != want {
+                r.problems.push(format!(
+                    "inode {ino}: link count {have}, {want} links found"
+                ));
+                let mut d = i.d;
+                d.nlink = want;
+                fixes.push(Fix::Nlink(ino, d));
+            }
+            if i.state == InoState::UsedFlagged {
+                r.problems
+                    .push(format!("inode {ino}: flagged (orphan or damaged)"));
+            }
+        }
+        // 4. Blocks: references against the allocation maps. Blocks of
+        // unlinked inodes count as referenced: freeing the inode frees
+        // them.
+        let mut owners: Vec<u64> = inos.keys().copied().collect();
+        owners.extend(sys_files(&geo));
+        let mut lists = Vec::new();
+        for &ino in &owners {
+            match need.take(self.run(|c| c.block_refs(ino))) {
+                Ok(Some(l)) => lists.push((ino, l)),
+                Ok(None) => {}
+                Err(e) => r
+                    .problems
+                    .push(format!("inode {ino}: block map unreadable: {e}")),
+            }
+        }
+        let mut marked: BTreeSet<(u32, u64)> = BTreeSet::new();
+        for reg in 0..geo.n_regions {
+            for d in &geo.disks {
+                if let Some(v) = need.take(self.run(|c| c.used_blocks(reg, d.index)))? {
+                    marked.extend(v.into_iter().map(|b| (d.index, b)));
+                }
+            }
+        }
+        need.check()?;
+        let mut refs: BTreeMap<(u32, u64), u64> = BTreeMap::new();
+        for (ino, list) in lists {
+            for (a, _) in list {
+                let b = match geo.addr_block(a) {
+                    Ok(b) if geo.disk(a.disk).is_ok_and(|d| b < d.n_blocks) => b,
+                    _ => {
+                        r.problems.push(format!(
+                            "inode {ino}: block address {}:{} out of range",
+                            a.disk, a.sub
+                        ));
+                        continue;
+                    }
+                };
+                if let Some(other) = refs.insert((a.disk, b), ino) {
+                    r.problems.push(format!(
+                        "block {}:{b}: referenced by inodes {other} and {ino}",
+                        a.disk
+                    ));
+                }
+            }
+        }
+        // The inode file's first block (named by the descriptor) and the
+        // descriptor areas.
+        refs.insert(
+            (geo.ifile_root.disk, geo.addr_block(geo.ifile_root)?),
+            sysino::INODE_FILE,
+        );
+        let reserved = DESC_AREA.div_ceil(geo.block_size() as u64);
+        r.blocks = refs.len() as u64;
+        for &(disk, b) in refs.keys() {
+            if !marked.contains(&(disk, b)) {
+                r.problems.push(format!(
+                    "block {disk}:{b}: in use but free in the allocation map"
+                ));
+                fixes.push(Fix::MarkUsed(disk, b));
+            }
+        }
+        let mut leaked_blocks = 0u64;
+        for &(disk, b) in &marked {
+            if b >= reserved && !refs.contains_key(&(disk, b)) {
+                leaked_blocks += 1;
+                fixes.push(Fix::FreeBlock(disk, b));
+            }
+        }
+        if leaked_blocks > 0 {
+            r.problems.push(format!(
+                "{leaked_blocks} blocks marked used but not referenced"
+            ));
+        }
+        // 5. Repairs, each its own transaction.
+        if repair {
+            for f in fixes {
+                match f {
+                    Fix::MapFree(ino) => self.run(|c| c.set_ino_state(ino, InoState::Free))?,
+                    Fix::Nlink(ino, d) => self.run(|c| c.put_inode(ino, &d))?,
+                    Fix::MarkUsed(disk, b) => self.run(|c| c.mark_used(geo.block_addr(disk, b)))?,
+                    Fix::FreeBlock(disk, b) => {
+                        self.run(|c| c.free_block(geo.block_addr(disk, b)))?
+                    }
+                    Fix::FreeInode(ino, mut d) => {
+                        d.nlink = 0;
+                        self.run(|c| c.put_inode(ino, &d))?;
+                        self.free_inode(ino)?;
+                    }
+                }
+                r.repaired += 1;
+            }
+            self.sync()?;
+        }
+        Ok(r)
+    }
+}
+
+impl Fs {
+    /// Damage the file system for fsck tests: set `ino`'s link count to
+    /// 5, free its first data block in the allocation map, and remove the
+    /// root entry of `orphan` without touching its inode.
+    #[doc(hidden)]
+    pub fn debug_corrupt(&mut self, ino: u64, orphan: u64) -> Result<(), FsError> {
+        self.ready()?;
+        self.run(|c| {
+            let mut d = c.inode(ino)?;
+            d.nlink = 5;
+            c.put_inode(ino, &d)?;
+            let first = c
+                .block_refs(ino)?
+                .into_iter()
+                .find(|(_, l)| *l == 0)
+                .ok_or(FsError::Inval)?
+                .0;
+            c.free_block(first)?;
+            let mut pos = 0;
+            loop {
+                let (v, end) = c.dir_read(sysino::ROOT, pos, 64)?;
+                if let Some(e) = v.iter().find(|e| e.ino == orphan) {
+                    let name = e.name.clone();
+                    c.dir_remove(sysino::ROOT, &name)?;
+                    return Ok(());
+                }
+                match v.last() {
+                    Some(e) if !end => pos = e.next,
+                    _ => return Err(FsError::NoEnt),
+                }
+            }
+        })
+    }
+}
+
+/// System files whose blocks are referenced through their block maps.
+fn sys_files(geo: &super::geo::Geometry) -> Vec<u64> {
+    let mut v = alloc::vec![
+        sysino::INODE_FILE,
+        sysino::DISKTAB,
+        sysino::POOLTAB,
+        sysino::JNLTAB,
+        sysino::INO_ALLOC,
+        sysino::ALLOC_MAP,
+    ];
+    v.extend((0..u64::from(geo.log_slots)).map(|s| sysino::JOURNAL_BASE + s));
+    v
+}
+
+impl super::Ctx<'_> {
+    /// The record of `ino`, `None` if it is free (fsck).
+    pub(crate) fn raw_inode(&mut self, ino: u64) -> Result<Option<DiskInode>, FsError> {
+        let rec = self.rec(ino)?;
+        Ok(tess_format::inode::read_record(rec, ino)?
+            .filter(|d| !d.is_free() && d.mode & mode::S_IFMT != 0))
+    }
+}

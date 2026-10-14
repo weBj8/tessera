@@ -24,6 +24,7 @@ enum {
 	TESS_CMD_SET_LEASE,
 	TESS_CMD_EXPEL,
 	TESS_CMD_RESYNC,
+	TESS_CMD_FSCK,
 };
 
 enum {
@@ -148,6 +149,94 @@ static int tess_resync_cmd(struct sk_buff *skb, struct genl_info *info)
 	return genlmsg_reply(msg, info);
 }
 
+/*
+ * Offline check (§19.7) through this node's disk access paths: a private
+ * handle of the prepared file system, refused while any other log slot is
+ * in use (mounted somewhere). Synchronous.
+ */
+#define TESS_FSCK_REPLY (256 * 1024)
+
+static int tess_fsck_cmd(struct sk_buff *skb, struct genl_info *info)
+{
+	struct nlattr *a = info->attrs[TESS_A_BLOB];
+	char name[TESS_MAX_FS_NAME];
+	struct sk_buff *msg = NULL;
+	struct tess_sb *s;
+	size_t name_len;
+	u32 dirty = 0;
+	bool repair;
+	void *hdr, *out = NULL;
+	int err, n;
+
+	if (!a)
+		return -EINVAL;
+	err = tess_fsck_parse(nla_data(a), nla_len(a), name, sizeof(name),
+			      &name_len, &repair);
+	if (err)
+		return err;
+	s = tess_mount_get_by_name(name, name_len);
+	if (s) {
+		tess_mount_put(s);
+		return -EBUSY;	/* mounted here */
+	}
+	s = kzalloc(sizeof(*s), GFP_KERNEL);
+	if (!s)
+		return -ENOMEM;
+	mutex_init(&s->lock);
+	mutex_init(&s->open_lock);
+	s->open_lock_init = true;
+	INIT_LIST_HEAD(&s->list);
+	mutex_lock(&tm.lock);
+	s->fs = tess_fs_open(tm.node, name, name_len);
+	mutex_unlock(&tm.lock);
+	if (!s->fs) {
+		kfree(s);
+		return -ENOENT;
+	}
+	s->token_server = tess_fs_ids(s->fs, s->fs_id);
+	err = tess_disks_open(s);
+	if (err)
+		goto free;
+	tess_lock(s);
+	err = TESS_RUN(s, tess_fs_mount(s->fs, tess_now()));
+	if (!err)
+		err = TESS_RUN(s, tess_fs_dirty_slots(s->fs, &dirty));
+	if (!err && dirty)
+		err = -EBUSY;
+	if (!err)
+		err = TESS_RUN(s, tess_fs_fsck(s->fs, repair));
+	/* Leave our slot clean whatever happened. */
+	TESS_RUN(s, tess_fs_unmount(s->fs, tess_now()));
+	tess_unlock(s);
+	if (err)
+		goto free;
+	out = kvmalloc(TESS_FSCK_REPLY, GFP_KERNEL);
+	err = -ENOMEM;
+	if (!out)
+		goto free;
+	n = tess_fs_fsck_report(s->fs, out, TESS_FSCK_REPLY);
+	if (n < 0) {
+		err = n;
+		goto free;
+	}
+	msg = genlmsg_new(nla_total_size(n), GFP_KERNEL);
+	if (!msg)
+		goto free;
+	hdr = genlmsg_put_reply(msg, info, &tess_family, 0, TESS_CMD_FSCK);
+	if (!hdr || nla_put(msg, TESS_A_BLOB, n, out)) {
+		nlmsg_free(msg);
+		goto free;
+	}
+	genlmsg_end(msg, hdr);
+	err = genlmsg_reply(msg, info);
+free:
+	kvfree(out);
+	tess_disks_close(s);
+	tess_fs_free(s->fs);
+	kfree(s);
+	return err;
+}
+
 /* Format a file system through this node's disk access paths. */
 static int tess_mkfs(struct sk_buff *skb, struct genl_info *info)
 {
@@ -257,6 +346,11 @@ static const struct genl_small_ops tess_ops[] = {
 		.doit = tess_resync_cmd,
 		.flags = GENL_ADMIN_PERM,
 	},
+	{
+		.cmd = TESS_CMD_FSCK,
+		.doit = tess_fsck_cmd,
+		.flags = GENL_ADMIN_PERM,
+	},
 };
 
 static struct genl_family tess_family = {
@@ -267,7 +361,7 @@ static struct genl_family tess_family = {
 	.module = THIS_MODULE,
 	.small_ops = tess_ops,
 	.n_small_ops = ARRAY_SIZE(tess_ops),
-	.resv_start_op = TESS_CMD_RESYNC + 1,
+	.resv_start_op = TESS_CMD_FSCK + 1,
 };
 
 int tess_genl_init(void)

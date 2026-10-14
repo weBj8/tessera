@@ -39,6 +39,8 @@ pub mod genl {
     /// `RESYNC`: blob = [`super::Resync`], reply blob =
     /// [`super::ResyncDone`]; runs synchronously.
     pub const CMD_RESYNC: u8 = 8;
+    /// `FSCK`: blob = [`super::Fsck`], reply blob = [`super::FsckReport`].
+    pub const CMD_FSCK: u8 = 9;
     /// The single attribute carrying a Wire-encoded body.
     pub const ATTR_BLOB: u16 = 1;
 }
@@ -344,6 +346,32 @@ pub struct Resync {
 pub struct ResyncDone {
     pub scanned: u64,
     pub copied: u64,
+}
+
+/// Check file system `fs_name` (`FSCK`, §19.7). It must be unmounted on
+/// every node.
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct Fsck {
+    pub fs_name: Bytes,
+    pub repair: bool,
+}
+
+/// Most problem lines carried by an [`FsckReport`].
+pub const MAX_FSCK_LINES: usize = 200;
+
+/// Reply to `FSCK`.
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct FsckReport {
+    pub inodes: u64,
+    pub dirs: u64,
+    pub blocks: u64,
+    pub repaired: u64,
+    /// All problems found; only the first [`MAX_FSCK_LINES`] are in
+    /// `problems`.
+    pub n_problems: u64,
+    pub problems: Vec<Bytes>,
 }
 
 /// Upper bound on NSDs served by one node.

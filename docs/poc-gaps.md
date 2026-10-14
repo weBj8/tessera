@@ -60,7 +60,7 @@ Format: `ID` · area · what is missing or wrong → what the design requires (�
 
 ### Kernel VFS and data path
 
-- **G28** · VFS: xattrs/ACLs, `fiemap`, `tmpfile`, `RENAME_WHITEOUT` and `export_operations` are missing. `dentry_operations` only revalidate against the metadata token generation (§10.2). Symlink targets longer than the inode tail take a whole block (no fragments, G21).
+- **G28** · VFS: `fiemap`, `tmpfile`, `RENAME_WHITEOUT` and `export_operations` are missing. Extended attributes are one sorted list per inode (inline at the end of the tail, else one xattr block of at most one file system block), not a B-tree, and have no separate `Xattr` token; NFSv4 ACLs and the shared ACL table are missing (§16). `dentry_operations` only revalidate against the token generation (§10.2). Symlink targets longer than the inode tail take a whole block (no fragments, G21).
 - **G29** · data path: PAGE_SIZE folios, synchronous one-page bios per folio for both read and writeback, and no readahead, write-behind, large folios, direct I/O or mmap write-protection logic (§10.3–10.8).
 - **G30** · locking: one per-mount mutex serializes every core call and all metadata I/O, which runs synchronously under it. Design: per-inode state and token-protected concurrency with async I/O completions (§E.2, §10.12).
 - **G31** · mount API: `MOUNT_PREPARE` comes from `tesserad`/`tess` and the VFS mount drives the core directly. `MOUNT_COMMIT`, `UMOUNT`, `SET_ROLES` and log-slot assignment by the FSM do not exist. The log slot is the node's position in node-id order (§K.3, §12.8).
@@ -70,7 +70,7 @@ Format: `ID` · area · what is missing or wrong → what the design requires (�
 
 ### Tools
 
-- **G35** · `tess-tools` has `label`, `show-label`, `mkfs` and `dump` (namespace listing). `fsck`, a metadata dump, and label repair are missing (§19.1).
+- **G35** · `tess-tools` has `label`, `show-label`, `mkfs`, `dump` and `fsck`; `tess fs fsck` checks offline only. Online fsck, parallel check workers, repair of blocks referenced twice, a metadata dump and label repair are missing (§19.1, §19.7).
 - **G36** · build: `kernel/scripts/check-frames.sh` enforces the Rust stack-frame limit only at link time and only on x86-64 objdump output. Missing: a `cargo` lint or CI job that catches large frames in userspace builds before kernel builds run.
 
 ## Step 3: shared file system on three nodes

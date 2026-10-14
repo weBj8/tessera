@@ -1079,6 +1079,100 @@ int32_t tess_resync_parse(const uint8_t *blob,
 bool tess_fs_name_is(struct tess_fs *f, const uint8_t *name, size_t len);
 
 /**
+ * Number of log slots other than this handle's that are in use (an
+ * offline check refuses to run then), or a negative errno /
+ * `TESS_NEED_IO`.
+ *
+ * # Safety
+ * `f` must be live; `n` writable.
+ */
+int32_t tess_fs_dirty_slots(struct tess_fs *f, uint32_t *n);
+
+/**
+ * Run the consistency check (§19.7); the report is kept for
+ * [`tess_fs_fsck_report`].
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_fsck(struct tess_fs *f, bool repair);
+
+/**
+ * Encode the last check's report (`FsckReport`) into `out`; returns its
+ * length or a negative errno.
+ *
+ * # Safety
+ * `f` must be live; `out` writable for `cap` bytes.
+ */
+int32_t tess_fs_fsck_report(struct tess_fs *f, uint8_t *out, size_t cap);
+
+/**
+ * Name and repair flag of a Wire-encoded `Fsck` request.
+ *
+ * # Safety
+ * `blob` readable for `len`; outputs writable (`name` for `cap`).
+ */
+int32_t tess_fsck_parse(const uint8_t *blob,
+                        size_t len,
+                        uint8_t *name,
+                        size_t cap,
+                        size_t *name_len,
+                        bool *repair);
+
+/**
+ * Value of extended attribute `name` of `ino` into `buf`; its length goes
+ * to `*len` (also when `buf` is NULL or too small: then -ERANGE, or 0 for
+ * a NULL `buf`, which asks for the size).
+ *
+ * # Safety
+ * `f` must be live; `name` readable for `nlen`; `buf` writable for
+ * `cap` unless NULL; `len` writable.
+ */
+int32_t tess_fs_getxattr(struct tess_fs *f,
+                         uint64_t ino,
+                         const uint8_t *name,
+                         size_t nlen,
+                         uint8_t *buf,
+                         size_t cap,
+                         size_t *len);
+
+/**
+ * Names of the extended attributes of `ino`, each followed by a NUL,
+ * into `buf` (as `listxattr(2)`); total length in `*len`, -ERANGE if it
+ * does not fit (0 with a NULL `buf`).
+ *
+ * # Safety
+ * `f` must be live; `buf` writable for `cap` unless NULL; `len` writable.
+ */
+int32_t tess_fs_listxattr(struct tess_fs *f, uint64_t ino, uint8_t *buf, size_t cap, size_t *len);
+
+/**
+ * Set (`has_value`) or remove extended attribute `name` of `ino`
+ * (`flags`: `XATTR_CREATE`/`XATTR_REPLACE`).
+ *
+ * # Safety
+ * `f` must be live; `name`/`value` readable for their lengths.
+ */
+int32_t tess_fs_setxattr(struct tess_fs *f,
+                         uint64_t ino,
+                         const uint8_t *name,
+                         size_t nlen,
+                         const uint8_t *value,
+                         size_t vlen,
+                         bool has_value,
+                         uint32_t flags,
+                         struct tess_ts now);
+
+/**
+ * Inodes whose records share record unit `unit` (the `TESS_KEY_INOREC`
+ * id): `[*first, *first + *n)`.
+ *
+ * # Safety
+ * `f` must be live; outputs writable.
+ */
+void tess_fs_unit_inodes(struct tess_fs *f, uint64_t unit, uint64_t *first, uint64_t *n);
+
+/**
  * Current state (`disk_state`, from the latest `MOUNT_PREPARE`) of NSD
  * `nsd_id` in file system `fs_id`; [`TESS_STATE_UNKNOWN`] if unknown.
  *

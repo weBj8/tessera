@@ -24,13 +24,22 @@ pub fn label(dev: &Path, cluster: [u8; 16], nsd: [u8; 16], force: bool) -> Res<(
     if let Ok((old, _)) = NsdLabel::choose(&a, &b)
         && !force
     {
-        let used = if old.fs_id == [0; 16] { "" } else { ", in use by a file system" };
-        return Err(format!("{} already carries an NSD label{used} (use --force)", dev.display()).into());
+        let used = if old.fs_id == [0; 16] {
+            ""
+        } else {
+            ", in use by a file system"
+        };
+        return Err(format!(
+            "{} already carries an NSD label{used} (use --force)",
+            dev.display()
+        )
+        .into());
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as u64);
-    let l = NsdLabel::new(nsd, cluster, size, 512, now).map_err(|e| format!("{}: {e:?}", dev.display()))?;
+    let l = NsdLabel::new(nsd, cluster, size, 512, now)
+        .map_err(|e| format!("{}: {e:?}", dev.display()))?;
     let bytes = l.encode_label().map_err(|e| format!("{e:?}"))?;
     for off in offs {
         f.write_all_at(&bytes, off)?;

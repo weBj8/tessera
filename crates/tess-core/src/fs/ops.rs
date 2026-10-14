@@ -429,6 +429,23 @@ impl Fs {
         found.ok_or(FsError::Corrupt)
     }
 
+    /// Log slots other than this mount's that are dirty (mounted, or
+    /// crashed without recovery): an offline check must not run then.
+    pub fn dirty_slots(&mut self) -> Result<Vec<u16>, FsError> {
+        let own = self.slot;
+        self.run(|c| {
+            let (a, exp) = Self::jnltab(c)?;
+            let mut v = Vec::new();
+            decode_table::<JournalSlot>(c.block(a, &exp)?, &mut |_, e| {
+                if e.slot != own && e.state == SlotState::Dirty {
+                    v.push(e.slot);
+                }
+                Ok(())
+            })?;
+            Ok(v)
+        })
+    }
+
     #[inline(never)]
     fn open_journal(&mut self) -> Result<(), FsError> {
         let slot = self.slot;
@@ -668,6 +685,7 @@ impl Fs {
             if d.flags & inode::iflags::INLINE_DATA == 0 {
                 c.truncate_blocks(ino, 0)?;
             }
+            c.free_xattr_block(ino)?;
             let mut d = c.inode(ino)?;
             d.mode = 0;
             d.size = 0;

@@ -265,4 +265,69 @@ impl Ctx<'_> {
         }
         Ok(free)
     }
+
+    /// Physical blocks of `(region, disk)` marked used in the alloc map
+    /// (fsck).
+    pub(crate) fn used_blocks(&mut self, r: u32, disk: u32) -> Result<Vec<u64>, FsError> {
+        let d = *self.geo.disk(disk)?;
+        let (first, end) = self.geo.region_blocks(&d, r);
+        let cap = self.geo.seg_capacity();
+        let mut out = Vec::new();
+        let mut k = 0;
+        while first + k * cap < end {
+            let seg_first = first + k * cap;
+            let (a, exp) = self.segment(r, disk, k)?;
+            let seg = SegmentRef::new(self.block(a, &exp)?)?;
+            for b in 0..seg.info().n_blocks {
+                if seg
+                    .block_bits(b)
+                    .is_some_and(|bits| bits.iter().any(|x| *x != 0))
+                {
+                    out.push(seg_first + u64::from(b));
+                }
+            }
+            k += 1;
+        }
+        Ok(out)
+    }
+
+    /// Mark one full block used (fsck repair of a referenced free block).
+    pub(crate) fn mark_used(&mut self, a: DiskAddr) -> Result<(), FsError> {
+        let d = *self.geo.disk(a.disk)?;
+        let block = self.geo.addr_block(a)?;
+        let r = self.geo.block_region(&d, block)?;
+        let (first, _) = self.geo.region_blocks(&d, r);
+        let cap = self.geo.seg_capacity();
+        let rel = block - first;
+        let (sa, exp) = self.segment(r, a.disk, rel / cap)?;
+        let s = self.geo.subs_per_block();
+        self.block_mut(sa, &exp, |pl| {
+            Segment::new(pl)?.set_range((rel % cap) as u32, 0, s, true, false)?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Inodes of inode region `r` and their states (fsck).
+    pub(crate) fn ino_states(&mut self, r: u32) -> Result<Vec<(u64, InoState)>, FsError> {
+        let (a, exp) = self.ino_map(r)?;
+        let m = InoMapRef::new(self.block(a, &exp)?)?;
+        let first = m.first_ino();
+        let mut out = Vec::new();
+        for i in 0..u64::from(m.n_inodes()) {
+            if let Some(st) = m.state(first + i)
+                && st != InoState::Free
+            {
+                out.push((first + i, st));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Set the state of `ino` in its inode map (fsck repair).
+    pub(crate) fn set_ino_state(&mut self, ino: u64, st: InoState) -> Result<(), FsError> {
+        let r = self.geo.ino_region(ino)?;
+        let (a, exp) = self.ino_map(r)?;
+        self.block_mut(a, &exp, |pl| Ok(InoMap::new(pl)?.set(ino, st)?))
+    }
 }

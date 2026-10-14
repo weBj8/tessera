@@ -189,6 +189,8 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_op = &tess_sops;
 	sb->s_maxbytes = MAX_LFS_FILESIZE;
 	sb->s_time_gran = 1;
+	sb->s_xattr = tess_xattr_handlers;
+	sb->s_flags |= SB_POSIXACL;
 	sb->s_blocksize = PAGE_SIZE;
 	sb->s_blocksize_bits = PAGE_SHIFT;
 	set_default_d_op(sb, &tess_dops);

@@ -10,6 +10,8 @@
 #include <linux/slab.h>
 #include <linux/writeback.h>
 
+#include <linux/posix_acl.h>
+
 #include "../tessera.h"
 
 static struct timespec64 ts64(struct tess_ts t)
@@ -152,6 +154,7 @@ static int tess_new(struct mnt_idmap *idmap, struct inode *dir,
 		    struct dentry *d, umode_t mode, dev_t rdev)
 {
 	struct tess_sb *s = TESS_SB(dir->i_sb);
+	struct posix_acl *dflt = NULL, *acl = NULL;
 	struct tess_attr a, pa;
 	struct inode *inode;
 	kuid_t uid = current_fsuid();
@@ -164,9 +167,13 @@ static int tess_new(struct mnt_idmap *idmap, struct inode *dir,
 		if (S_ISDIR(mode))
 			mode |= S_ISGID;
 	}
-	err = tess_meta_begin(s, TESS_MODE_XW);
+	/* The parent's default ACL shapes the mode and ACLs (§16.2). */
+	err = tess_acl_create(dir, &mode, &dflt, &acl);
 	if (err)
 		return err;
+	err = tess_meta_begin(s, TESS_MODE_XW);
+	if (err)
+		goto release;
 	gen = atomic_long_read(&s->meta_gen);
 	err = TESS_RUN(s, tess_fs_create(s->fs, dir->i_ino, d->d_name.name,
 					 d->d_name.len, mode,
@@ -177,14 +184,22 @@ static int tess_new(struct mnt_idmap *idmap, struct inode *dir,
 		err = TESS_RUN(s, tess_fs_getattr(s->fs, dir->i_ino, &pa));
 	tess_meta_end(s);
 	if (err)
-		return err;
+		goto release;
 	tess_inode_set_attr(dir, &pa);
 	inode = tess_iget(dir->i_sb, &a);
-	if (IS_ERR(inode))
-		return PTR_ERR(inode);
+	if (IS_ERR(inode)) {
+		err = PTR_ERR(inode);
+		goto release;
+	}
+	err = tess_acl_init(inode, dflt, acl);
+	dflt = acl = NULL;
 	set_dentry_gen(d, gen);
 	d_instantiate(d, inode);
-	return 0;
+	return err;
+release:
+	posix_acl_release(dflt);
+	posix_acl_release(acl);
+	return err;
 }
 
 static int tess_create(struct mnt_idmap *idmap, struct inode *dir,
@@ -466,9 +481,35 @@ static int tess_setattr(struct mnt_idmap *idmap, struct dentry *d,
 		inode_set_mtime_to_ts(inode, ts64(a.mtime));
 	}
 	tess_inode_set_attr(inode, &a);
+	/* The access ACL follows a mode change (§16.2). */
+	if (ia->ia_valid & ATTR_MODE)
+		err = posix_acl_chmod(idmap, d, inode->i_mode);
 out:
 	if (range)
 		tess_tok_put(s, TESS_KEY_RANGE, inode->i_ino);
+	return err;
+}
+
+/* Change the mode only (set_acl): no ACL update loop. */
+int tess_set_mode(struct inode *inode, struct iattr *ia)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	struct tess_setattr sa = {
+		.valid = TESS_SET_MODE | TESS_SET_CTIME,
+		.mode = ia->ia_mode,
+		.ctime = tts(ia->ia_ctime),
+	};
+	struct tess_attr a;
+	int err;
+
+	err = tess_meta_begin(s, TESS_MODE_XW);
+	if (err)
+		return err;
+	err = TESS_RUN(s, tess_fs_setattr(s->fs, inode->i_ino, &sa, tess_now(),
+					  &a));
+	tess_meta_end(s);
+	if (!err)
+		tess_inode_set_attr(inode, &a);
 	return err;
 }
 
@@ -599,6 +640,9 @@ const struct inode_operations tess_dir_iops = {
 	.rename = tess_rename,
 	.link = tess_link,
 	.symlink = tess_symlink,
+	.listxattr = tess_listxattr,
+	.get_inode_acl = tess_get_inode_acl,
+	.set_acl = tess_set_acl,
 	.setattr = tess_setattr,
 	.getattr = tess_getattr,
 };
@@ -606,17 +650,24 @@ const struct inode_operations tess_dir_iops = {
 const struct inode_operations tess_file_iops = {
 	.setattr = tess_setattr,
 	.getattr = tess_getattr,
+	.listxattr = tess_listxattr,
+	.get_inode_acl = tess_get_inode_acl,
+	.set_acl = tess_set_acl,
 };
 
 const struct inode_operations tess_symlink_iops = {
 	.get_link = tess_get_link,
 	.setattr = tess_setattr,
 	.getattr = tess_getattr,
+	.listxattr = tess_listxattr,
 };
 
 const struct inode_operations tess_special_iops = {
 	.setattr = tess_setattr,
 	.getattr = tess_getattr,
+	.listxattr = tess_listxattr,
+	.get_inode_acl = tess_get_inode_acl,
+	.set_acl = tess_set_acl,
 };
 
 const struct file_operations tess_dir_fops = {

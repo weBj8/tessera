@@ -68,6 +68,22 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         slot: u16,
     },
+    /// Check an unmounted file system (§19.7); exit status 1 if it is not
+    /// clean.
+    Fsck {
+        /// File system id (32 hex digits).
+        #[arg(long)]
+        fs_id: String,
+        /// Disks in index order.
+        #[arg(required = true)]
+        disks: Vec<PathBuf>,
+        /// Log slot used for the offline mount.
+        #[arg(long, default_value_t = 0)]
+        slot: u16,
+        /// Fix what can be fixed safely.
+        #[arg(long)]
+        repair: bool,
+    },
 }
 
 type Res = Result<(), Box<dyn std::error::Error>>;
@@ -122,6 +138,31 @@ fn print_label(l: &NsdLabel) {
     println!("size        {}", l.size_bytes);
     println!("data        {}..{}", l.data_start, l.data_end);
     println!("label_gen   {}", l.label_gen);
+}
+
+/// Open the disks of file system `fs_id` given in index order.
+fn open_fs_disks(
+    fs_id: [u8; 16],
+    disks: &[PathBuf],
+) -> Result<(Vec<Nsd>, Vec<MountDisk>), Box<dyn std::error::Error>> {
+    let mut nsds = Vec::new();
+    let mut md = Vec::new();
+    for (i, p) in disks.iter().enumerate() {
+        let n = Nsd::open(p)?;
+        let l = n.read_label()?;
+        if l.fs_id != fs_id || l.disk_index != i as u32 + 1 {
+            return Err(
+                format!("{} is not disk {} of this file system", p.display(), i + 1).into(),
+            );
+        }
+        md.push(MountDisk {
+            index: i as u32 + 1,
+            nsd_id: l.nsd_id,
+            data_start: l.data_start,
+        });
+        nsds.push(n);
+    }
+    Ok((nsds, md))
 }
 
 fn dump_dir(set: &DiskSet<'_>, fs: &mut Fs, dir: u64, prefix: &str) -> Res {
@@ -193,6 +234,40 @@ fn run(cli: Cli) -> Res {
                 set.exec(r)?;
             }
             println!("fs_id {}", hex(&p.fs_id));
+        }
+        Cmd::Fsck {
+            fs_id,
+            disks,
+            slot,
+            repair,
+        } => {
+            let fs_id = parse_hex16(&fs_id)?;
+            let nsds = open_fs_disks(fs_id, &disks)?;
+            let set = DiskSet { disks: &nsds.0 };
+            let mut fs = Fs::new(fs_id, slot, 0, 1, nsds.1, 256 << 20);
+            set.drive(&mut fs, |f| f.mount(now()))?;
+            let dirty = set.drive(&mut fs, Fs::dirty_slots)?;
+            if !dirty.is_empty() {
+                return Err(
+                    format!("log slots {dirty:?} are in use: unmount everywhere first").into(),
+                );
+            }
+            let r = set.drive(&mut fs, |f| f.fsck(repair))?;
+            for p in &r.problems {
+                println!("{p}");
+            }
+            println!(
+                "{} inodes, {} directories, {} blocks: {} problems, {} repaired",
+                r.inodes,
+                r.dirs,
+                r.blocks,
+                r.problems.len(),
+                r.repaired
+            );
+            set.drive(&mut fs, |f| f.unmount(now()))?;
+            if !r.clean() && !repair {
+                std::process::exit(1);
+            }
         }
         Cmd::Dump { fs_id, disks, slot } => {
             let fs_id = parse_hex16(&fs_id)?;

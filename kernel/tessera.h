@@ -256,6 +256,25 @@ void tess_tok_put(struct tess_sb *s, u32 key_type, u64 ino);
 /* Acquire the metadata token the last core call asked for; called with the
  * mount locked, drops the lock while waiting. */
 int tess_tok_need(struct tess_sb *s, int round);
+
+/* vfs/xattr.c */
+struct posix_acl;
+extern const struct xattr_handler *const tess_xattr_handlers[];
+int tess_xattr_get(struct inode *inode, const char *name, void *buf,
+		   size_t size);
+int tess_xattr_set(struct inode *inode, const char *name, const void *value,
+		   size_t size, int flags);
+ssize_t tess_listxattr(struct dentry *d, char *buf, size_t size);
+struct posix_acl *tess_get_inode_acl(struct inode *inode, int type, bool rcu);
+int tess_set_acl(struct mnt_idmap *idmap, struct dentry *d,
+		 struct posix_acl *acl, int type);
+int tess_acl_create(struct inode *dir, umode_t *mode,
+		    struct posix_acl **dflt, struct posix_acl **acl);
+int tess_acl_init(struct inode *inode, struct posix_acl *dflt,
+		  struct posix_acl *acl);
+void tess_forget_acls(struct tess_sb *s, u32 key_type, u64 id);
+/* vfs/inode.c */
+int tess_set_mode(struct inode *inode, struct iattr *ia);
 int tess_meta_begin(struct tess_sb *s, u32 mode);
 void tess_meta_end(struct tess_sb *s);
 void tess_mount_register(struct tess_sb *s);

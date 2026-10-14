@@ -90,6 +90,21 @@ deploy() {
 	done
 }
 
+# Build only the kernel module on the build VM (fast compile check).
+kbuild() {
+	local tgz
+	check_header
+	tgz=$(mktemp --suffix=.tgz)
+	tar -C "$ROOT" -czf "$tgz" --exclude=./target --exclude=./fuzz/target \
+		--exclude=./.git --exclude=./kernel/rust-target .
+	scp -q "$tgz" "$HOST:/tmp/tessera-src.tgz"
+	rm -f "$tgz"
+	ssh "$HOST" incus file push -q /tmp/tessera-src.tgz "$BUILD_VM/root/tessera-src.tgz"
+	vm "$BUILD_VM" "set -e; rm -rf $SRC.k; mkdir -p $SRC.k; tar -C $SRC.k -xzf /root/tessera-src.tgz
+		cd $SRC.k && rm -f kernel/tessera.ko && { make -s -C kernel 2>&1 | grep -v 'objtool.*\(handle_alloc_error\|symbol name too long\)' || true; }
+		test -f kernel/tessera.ko"
+}
+
 down() {
 	local v
 	for v in "${VMS[@]}"; do
@@ -312,6 +327,19 @@ cluster() {
 	vm "${VMS[0]}" "test \"\$(cat $m/ns/n2/from-n1/moved)\" = n1 && test \"\$(readlink $m/ns/n1/sym)\" = f"
 	same tree $m/ns >"$LOGS/cluster.tree"
 
+	log "xattrs and ACLs set on one node are seen and enforced on the others"
+	vm "${VMS[0]}" "mkdir $m/acl && touch $m/acl/f && setfattr -n user.color -v blue $m/acl/f && setfattr -n user.big -v \$(printf %06000d 0) $m/acl/f && setfacl -m u:nobody:r $m/acl/f && setfacl -d -m u:nobody:rwx $m/acl"
+	[ "$(same getfattr --only-values -n user.color $m/acl/f)" = blue ]
+	[ "$(vm "${VMS[1]}" "getfattr --only-values -n user.big $m/acl/f" | wc -c)" -eq 6000 ]
+	vm "${VMS[1]}" "getfacl -p $m/acl/f" | grep -q '^user:nobody:r--'
+	vm "${VMS[2]}" "touch $m/acl/inherited && getfacl -p $m/acl/inherited" | grep -q '^user:nobody:rwx'
+	vm "${VMS[1]}" "setfattr -x user.color $m/acl/f && setfacl -x u:nobody $m/acl/f"
+	if vm "${VMS[2]}" "getfattr -n user.color $m/acl/f" >/dev/null 2>&1; then
+		log "FAIL: removed xattr still visible"
+		return 1
+	fi
+	! vm "${VMS[0]}" "getfacl -p $m/acl/f" | grep -q nobody
+
 	log "shared writable mappings stay coherent across nodes"
 	vm "${VMS[0]}" "truncate -s 1M $m/mapped"
 	vm "${VMS[0]}" "/root/mmapw $m/mapped 100 stored-by-n1 6 200 12" >"$LOGS/mmap.out" &
@@ -338,6 +366,9 @@ cluster() {
 	for v in "${VMS[@]}"; do
 		vm "$v" "df $m; umount $m"
 	done
+	log "offline fsck from ${VMS[1]} (unmounted everywhere)"
+	vm "${VMS[1]}" "tess fs fsck fs3" | tee "$LOGS/cluster.fsck"
+	grep -q ' 0 problems' "$LOGS/cluster.fsck"
 	logs
 	log "PASS: shared file system on ${#VMS[@]} nodes"
 }
@@ -504,6 +535,8 @@ stress() {
 	for v in "${VMS[@]}"; do
 		vm "$v" "umount $m"
 	done
+	vm "${VMS[0]}" "tess fs fsck fs3" | tee "$LOGS/stress.fsck"
+	grep -q ' 0 problems' "$LOGS/stress.fsck"
 	logs
 	log "PASS: fsx and fsstress on ${#VMS[@]} nodes, consistent views, survived remount"
 }
@@ -528,6 +561,7 @@ logs() {
 mkdir -p "$LOGS"
 case ${1:-all} in
 deploy) deploy ;;
+kbuild) kbuild ;;
 up) up ;;
 check) check ;;
 single) single ;;

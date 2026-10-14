@@ -91,6 +91,8 @@ pub struct tess_fs {
     recovery: bool,
     /// Check metadata tokens (applied when the core handle is created).
     locking: bool,
+    /// Report of the last [`tess_fs_fsck`].
+    report: Option<tess_core::fs::fsck::Report>,
 }
 
 struct MkfsJob {
@@ -193,6 +195,7 @@ fn errno(e: FsError) -> i32 {
     match e {
         FsError::Need => TESS_NEED_IO,
         FsError::NeedTok => TESS_NEED_TOK,
+        FsError::NoData => -61,
         FsError::NoEnt => -2,
         FsError::Io => -5,
         FsError::Exist => -17,
@@ -322,6 +325,7 @@ pub unsafe extern "C" fn tess_fs_open(
         held: Vec::new(),
         recovery: false,
         locking: false,
+        report: None,
     }))
 }
 
@@ -381,6 +385,7 @@ pub unsafe extern "C" fn tess_fs_open_recovery(
         held: Vec::new(),
         recovery: true,
         locking: false,
+        report: None,
     }))
 }
 
@@ -413,6 +418,7 @@ pub unsafe extern "C" fn tess_fs_open_mkfs(blob: *const u8, len: usize) -> *mut 
         held: Vec::new(),
         recovery: false,
         locking: false,
+        report: None,
     }))
 }
 
@@ -1672,6 +1678,252 @@ pub unsafe extern "C" fn tess_fs_name_is(f: *mut tess_fs, name: *const u8, len: 
         return false;
     };
     f.prep.fs_name.0 == n
+}
+
+/// Number of log slots other than this handle's that are in use (an
+/// offline check refuses to run then), or a negative errno /
+/// `TESS_NEED_IO`.
+///
+/// # Safety
+/// `f` must be live; `n` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_dirty_slots(f: *mut tess_fs, n: *mut u32) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    // SAFETY: caller contract.
+    result(f.fs().and_then(Fs::dirty_slots), |v| unsafe {
+        put(n, v.len() as u32)
+    })
+}
+
+/// Run the consistency check (§19.7); the report is kept for
+/// [`tess_fs_fsck_report`].
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_fsck(f: *mut tess_fs, repair: bool) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    match f.fs().and_then(|x| x.fsck(repair)) {
+        Ok(r) => {
+            f.report = Some(r);
+            0
+        }
+        Err(e) => errno(e),
+    }
+}
+
+/// Encode the last check's report (`FsckReport`) into `out`; returns its
+/// length or a negative errno.
+///
+/// # Safety
+/// `f` must be live; `out` writable for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_fsck_report(f: *mut tess_fs, out: *mut u8, cap: usize) -> i32 {
+    // SAFETY: caller contract.
+    let Some(r) = (unsafe { fs(f) }).and_then(|f| f.report.as_ref()) else {
+        return TESS_EINVAL;
+    };
+    let rep = tess_proto::ctl::FsckReport {
+        inodes: r.inodes,
+        dirs: r.dirs,
+        blocks: r.blocks,
+        repaired: r.repaired,
+        n_problems: r.problems.len() as u64,
+        problems: r
+            .problems
+            .iter()
+            .take(tess_proto::ctl::MAX_FSCK_LINES)
+            .map(|p| tess_proto::wire::Bytes(p.as_bytes().to_vec()))
+            .collect(),
+    };
+    let Ok(b) = rep.to_vec() else {
+        return TESS_EINVAL;
+    };
+    if b.len() > cap || out.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: `out` is writable for `cap >= b.len()` bytes.
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), out, b.len()) };
+    b.len() as i32
+}
+
+/// Name and repair flag of a Wire-encoded `Fsck` request.
+///
+/// # Safety
+/// `blob` readable for `len`; outputs writable (`name` for `cap`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fsck_parse(
+    blob: *const u8,
+    len: usize,
+    name: *mut u8,
+    cap: usize,
+    name_len: *mut usize,
+    repair: *mut bool,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Ok(r) = tess_proto::ctl::Fsck::from_slice(unsafe { slice(blob, len) }) else {
+        return TESS_EINVAL;
+    };
+    let n = &r.fs_name.0;
+    if n.len() > cap || name.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract.
+    unsafe {
+        core::ptr::copy_nonoverlapping(n.as_ptr(), name, n.len());
+        put(name_len, n.len());
+        put(repair, r.repair);
+    }
+    0
+}
+
+/// Value of extended attribute `name` of `ino` into `buf`; its length goes
+/// to `*len` (also when `buf` is NULL or too small: then -ERANGE, or 0 for
+/// a NULL `buf`, which asks for the size).
+///
+/// # Safety
+/// `f` must be live; `name` readable for `nlen`; `buf` writable for
+/// `cap` unless NULL; `len` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_getxattr(
+    f: *mut tess_fs,
+    ino: u64,
+    name: *const u8,
+    nlen: usize,
+    buf: *mut u8,
+    cap: usize,
+    len: *mut usize,
+) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(f), n) = (unsafe { fs(f) }, unsafe { slice(name, nlen) }) else {
+        return TESS_EINVAL;
+    };
+    match f.fs().and_then(|x| x.getxattr(ino, n)) {
+        Ok(v) => {
+            // SAFETY: caller contract.
+            unsafe { put(len, v.len()) };
+            if buf.is_null() {
+                0
+            } else if v.len() > cap {
+                -34
+            } else {
+                // SAFETY: `buf` writable for `cap >= v.len()` bytes.
+                unsafe { core::ptr::copy_nonoverlapping(v.as_ptr(), buf, v.len()) };
+                0
+            }
+        }
+        Err(e) => errno(e),
+    }
+}
+
+/// Names of the extended attributes of `ino`, each followed by a NUL,
+/// into `buf` (as `listxattr(2)`); total length in `*len`, -ERANGE if it
+/// does not fit (0 with a NULL `buf`).
+///
+/// # Safety
+/// `f` must be live; `buf` writable for `cap` unless NULL; `len` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_listxattr(
+    f: *mut tess_fs,
+    ino: u64,
+    buf: *mut u8,
+    cap: usize,
+    len: *mut usize,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    match f.fs().and_then(|x| x.listxattr(ino)) {
+        Ok(names) => {
+            let total: usize = names.iter().map(|n| n.len() + 1).sum();
+            // SAFETY: caller contract.
+            unsafe { put(len, total) };
+            if buf.is_null() {
+                return 0;
+            }
+            if total > cap {
+                return -34;
+            }
+            let mut p = buf;
+            for n in &names {
+                // SAFETY: the names fit in `cap` bytes (checked above).
+                unsafe {
+                    core::ptr::copy_nonoverlapping(n.as_ptr(), p, n.len());
+                    p = p.add(n.len());
+                    *p = 0;
+                    p = p.add(1);
+                }
+            }
+            0
+        }
+        Err(e) => errno(e),
+    }
+}
+
+/// Set (`has_value`) or remove extended attribute `name` of `ino`
+/// (`flags`: `XATTR_CREATE`/`XATTR_REPLACE`).
+///
+/// # Safety
+/// `f` must be live; `name`/`value` readable for their lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_setxattr(
+    f: *mut tess_fs,
+    ino: u64,
+    name: *const u8,
+    nlen: usize,
+    value: *const u8,
+    vlen: usize,
+    has_value: bool,
+    flags: u32,
+    now: tess_ts,
+) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(f), n, v) = (unsafe { fs(f) }, unsafe { slice(name, nlen) }, unsafe {
+        slice(value, vlen)
+    }) else {
+        return TESS_EINVAL;
+    };
+    let v = has_value.then_some(v);
+    match f.fs().and_then(|x| x.setxattr(ino, n, v, flags, ts(now))) {
+        Ok(()) => 0,
+        // Too large for the attribute block.
+        Err(FsError::NoSpace) => -7,
+        Err(e) => errno(e),
+    }
+}
+
+/// Inodes whose records share record unit `unit` (the `TESS_KEY_INOREC`
+/// id): `[*first, *first + *n)`.
+///
+/// # Safety
+/// `f` must be live; outputs writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_unit_inodes(
+    f: *mut tess_fs,
+    unit: u64,
+    first: *mut u64,
+    n: *mut u64,
+) {
+    // SAFETY: caller contract.
+    let Some(g) = (unsafe { fs(f) })
+        .and_then(|f| f.fs.as_ref())
+        .and_then(|x| x.geometry())
+    else {
+        return;
+    };
+    let per = (g.sub_size() / g.inode_size as u64).max(1);
+    // SAFETY: caller contract.
+    unsafe {
+        put(first, unit.saturating_mul(per));
+        put(n, per);
+    }
 }
 
 fn member_of(p: &MountPrepare, index: u32, member: u32) -> Option<&tess_proto::ctl::MountDisk> {

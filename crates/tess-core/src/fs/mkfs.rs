@@ -34,7 +34,7 @@ use super::ops::DESC_SLOT_B;
 use super::{FsError, IoReq, full_ptr};
 
 /// Size of the descriptor area at the start of every data area.
-const DESC_AREA: u64 = 1 << 20;
+pub const DESC_AREA: u64 = 1 << 20;
 
 #[derive(Debug, Clone)]
 pub struct MkfsParams {

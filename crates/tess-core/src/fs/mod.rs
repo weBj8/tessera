@@ -15,11 +15,13 @@ pub mod alloc;
 pub mod bmap;
 pub mod cache;
 pub mod dir;
+pub mod fsck;
 pub mod geo;
 pub mod jnl;
 pub mod mkfs;
 pub mod names;
 mod ops;
+pub mod xattr;
 
 use ::alloc::collections::BTreeMap;
 use ::alloc::vec::Vec;
@@ -84,6 +86,8 @@ pub enum FsError {
     Perm,
     /// Link count limit reached.
     TooManyLinks,
+    /// No such extended attribute.
+    NoData,
     /// A token must be acquired first ([`Fs::want_tok`]); then retry.
     NeedTok,
 }

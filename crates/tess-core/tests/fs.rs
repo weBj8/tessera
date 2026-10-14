@@ -702,3 +702,130 @@ fn r_disks(d: &Disks) -> Vec<MountDisk> {
         })
         .collect()
 }
+
+#[test]
+fn fsck_finds_and_repairs_damage() {
+    let mut d = Disks::new(&[64 * MB, 64 * MB]);
+    let id = d.mkfs(2);
+    let mut fs = d.mount(id, 0);
+    let dir = create(&mut fs, &mut d, ROOT, "dir", mode::S_IFDIR | 0o755).unwrap();
+    let sub = create(&mut fs, &mut d, dir, "sub", mode::S_IFDIR | 0o755).unwrap();
+    let f = create(&mut fs, &mut d, sub, "f", mode::S_IFREG | 0o644).unwrap();
+    write_file(&mut fs, &mut d, f, &vec![7u8; 300_000]);
+    drive(&mut fs, &mut d, |x| x.link(f, dir, b"hard", now())).unwrap();
+    drive(&mut fs, &mut d, |x| {
+        x.symlink(ROOT, b"s", &[b'x'; 3000], NewLink::default(), now())
+    })
+    .unwrap();
+    sync(&mut fs, &mut d);
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+    assert_eq!((r.dirs, r.inodes), (3, 5));
+
+    // Damage: a wrong link count, an inode nobody links to (with blocks),
+    // and a referenced block freed in the allocation map.
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            f,
+            SetAttr {
+                ..SetAttr::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    let lost = create(&mut fs, &mut d, ROOT, "lost", mode::S_IFREG | 0o644).unwrap();
+    write_file(&mut fs, &mut d, lost, &vec![1u8; 200_000]);
+    drive(&mut fs, &mut d, |x| x.debug_corrupt(f, lost)).unwrap();
+    sync(&mut fs, &mut d);
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    let text = r.problems.join("\n");
+    assert!(
+        text.contains(&format!("inode {f}: link count 5, 2 links found")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("inode {lost}: not linked")),
+        "{text}"
+    );
+    assert!(
+        text.contains("in use but free in the allocation map"),
+        "{text}"
+    );
+    let r = drive(&mut fs, &mut d, |x| x.fsck(true)).unwrap();
+    assert!(r.repaired >= 3, "{r:?}");
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+    // Still usable, and the data is intact.
+    assert_eq!(read_file(&mut fs, &mut d, f), vec![7u8; 300_000]);
+    create(&mut fs, &mut d, sub, "g", mode::S_IFREG).unwrap();
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    let mut fs = d.mount(id, 1);
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+}
+
+#[test]
+fn xattrs_inline_block_and_back() {
+    use tess_core::fs::xattr::xattr_flags;
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG | 0o644).unwrap();
+    let set = |fs: &mut Fs, d: &mut Disks, n: &str, v: Option<&[u8]>, fl: u32| {
+        drive(fs, d, |x| x.setxattr(f, n.as_bytes(), v, fl, now()))
+    };
+    let get = |fs: &mut Fs, d: &mut Disks, n: &str| drive(fs, d, |x| x.getxattr(f, n.as_bytes()));
+    assert_eq!(get(&mut fs, &mut d, "user.a"), Err(FsError::NoData));
+    set(&mut fs, &mut d, "user.a", Some(b"1"), 0).unwrap();
+    set(&mut fs, &mut d, "security.x", Some(b"label"), 0).unwrap();
+    assert_eq!(
+        set(&mut fs, &mut d, "user.a", Some(b"2"), xattr_flags::CREATE),
+        Err(FsError::Exist)
+    );
+    assert_eq!(
+        set(&mut fs, &mut d, "user.b", Some(b"2"), xattr_flags::REPLACE),
+        Err(FsError::NoData)
+    );
+    assert_eq!(get(&mut fs, &mut d, "user.a").unwrap(), b"1");
+    let a0 = drive(&mut fs, &mut d, |x| x.getattr(f)).unwrap();
+    // Too big for the tail: moves to a block (one more block counted).
+    let big = vec![9u8; 5000];
+    set(&mut fs, &mut d, "user.big", Some(&big), 0).unwrap();
+    let a1 = drive(&mut fs, &mut d, |x| x.getattr(f)).unwrap();
+    assert!(a1.blocks > a0.blocks);
+    assert_eq!(get(&mut fs, &mut d, "user.big").unwrap(), big);
+    // Data still works with the block in use.
+    write_file(&mut fs, &mut d, f, &vec![3u8; 200_000]);
+    sync(&mut fs, &mut d);
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+    // Back inline once small again; the block is freed.
+    set(&mut fs, &mut d, "user.big", None, 0).unwrap();
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.listxattr(f)).unwrap(),
+        vec![b"security.x".to_vec(), b"user.a".to_vec()]
+    );
+    // Remount: persisted.
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    let mut fs = d.mount(id, 0);
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.getxattr(f, b"security.x")).unwrap(),
+        b"label"
+    );
+    assert_eq!(read_file(&mut fs, &mut d, f), vec![3u8; 200_000]);
+    // A big file keeps its tail pointers: its attributes go to a block.
+    let g = create(&mut fs, &mut d, ROOT, "g", mode::S_IFREG | 0o644).unwrap();
+    write_file(&mut fs, &mut d, g, &vec![5u8; 15 * 65536]);
+    drive(&mut fs, &mut d, |x| {
+        x.setxattr(g, b"user.k", Some(&[1; 300]), 0, now())
+    })
+    .unwrap();
+    assert_eq!(read_file(&mut fs, &mut d, g), vec![5u8; 15 * 65536]);
+    // Unlinking frees the xattr block too.
+    let a = drive(&mut fs, &mut d, |x| x.unlink(ROOT, b"g", false, now())).unwrap();
+    drive(&mut fs, &mut d, |x| x.free_inode(a.ino)).unwrap();
+    sync(&mut fs, &mut d);
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+}
