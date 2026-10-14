@@ -8,10 +8,10 @@
  * (directory and indirect blocks), an allocation region, an inode
  * allocation region, the journal table. The core asks for them while it
  * runs an operation (TESS_NEED_TOK): TESS_RUN then drops the mount lock,
- * acquires the token and retries the operation from the start. They are
- * never pinned; a revoke waits for the mount lock, and a token granted a
- * moment ago is left alone briefly so the operation that wanted it can
- * use it.
+ * acquires the token and retries the operation from the start. The tokens
+ * an operation asked for stay pinned, in key order, until it ends (see
+ * struct tess_tokset); a revoke waits for them. A token granted a moment
+ * ago and not pinned yet is left alone briefly as well.
  *
  * A file's range token (TESS_KEY_RANGE) covers its data and its in-memory
  * size and mtime: RO to read, XW to write. It is pinned for the duration
@@ -25,7 +25,6 @@
 #include <linux/fs.h>
 #include <linux/namei.h>
 #include <linux/pagemap.h>
-#include <linux/random.h>
 #include <linux/writeback.h>
 
 #include "../tessera.h"
@@ -72,28 +71,141 @@ void tess_tok_put(struct tess_sb *s, u32 key_type, u64 ino)
 	tess_unlock(s);
 }
 
-int tess_tok_need(struct tess_sb *s, int round)
+/*
+ * The metadata tokens of one operation (TESS_RUN). The core asks for them
+ * one at a time and the operation restarts after each. They are kept
+ * sorted by key, and the pinned ones are always a prefix: a key that sorts
+ * before a pinned one unpins everything after it, and the tail is taken
+ * again in order. A node therefore only ever waits for a key while
+ * pinning smaller ones, so pins never form a cycle between nodes, and a
+ * pinned token is not revoked before the operation that uses it ends.
+ */
+#define TESS_TOKSET_MAX 64
+
+struct tess_tokent {
+	u64 ino;
+	u32 key_type;
+	u8 mode;
+	bool pinned;
+};
+
+struct tess_tokset {
+	int n;
+	struct tess_tokent e[TESS_TOKSET_MAX];
+};
+
+static int tokent_cmp(const struct tess_tokent *e, u32 key_type, u64 ino)
 {
-	u32 key_type, mode, got;
-	u64 ino, seq;
+	if (e->key_type != key_type)
+		return e->key_type < key_type ? -1 : 1;
+	if (e->ino != ino)
+		return e->ino < ino ? -1 : 1;
+	return 0;
+}
+
+/* Acquire a token from the token server; mount locked, dropped meanwhile. */
+static int tok_fetch(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
+{
+	u32 got;
+	u64 seq;
 	int err;
 
-	if (!tess_fs_want_tok(s->fs, &key_type, &ino, &mode))
-		return -EIO;
 	tess_unlock(s);
-	/* Two nodes that each hold what the other's operation needs take
-	 * turns; a random pause breaks a lockstep. */
-	if (round > 8)
-		msleep(get_random_u32_below(min(round, 50)));
 	if (READ_ONCE(s->expelled))
 		err = -EIO;
 	else
-		err = tess_tok_acquire(0, s->fs_id, key_type, ino, mode,
-				       &got, &seq);
+		err = tess_tok_acquire(0, s->fs_id, key_type, ino, mode, &got,
+				       &seq);
 	tess_lock(s);
 	if (!err)
 		tess_fs_tok_granted(s->fs, key_type, ino, got, seq);
 	return err;
+}
+
+/* Pin a token in `mode`, acquiring it first if needed; mount locked. */
+static int tok_pin(struct tess_sb *s, const struct tess_tokent *e)
+{
+	for (;;) {
+		int r;
+
+		if (READ_ONCE(s->expelled))
+			return -EIO;
+		r = tess_fs_tok_pin(s->fs, e->key_type, e->ino, e->mode);
+		if (r == TESS_TOK_PINNED)
+			return 0;
+		if (r < 0)
+			return r;
+		if (r == TESS_TOK_REVOKING) {
+			tess_unlock(s);
+			msleep(1);
+			tess_lock(s);
+			continue;
+		}
+		r = tok_fetch(s, e->key_type, e->ino, e->mode);
+		if (r)
+			return r;
+	}
+}
+
+int tess_tok_need(struct tess_sb *s, struct tess_tokset **tsp)
+{
+	struct tess_tokset *ts = *tsp;
+	struct tess_tokent *e;
+	u32 key_type, mode;
+	u64 ino;
+	int i, j, c = 1, err;
+
+	if (!tess_fs_want_tok(s->fs, &key_type, &ino, &mode))
+		return -EIO;
+	if (!ts) {
+		ts = kzalloc(sizeof(*ts), GFP_NOFS);
+		*tsp = ts;
+	}
+	for (i = 0; ts && i < ts->n; i++) {
+		c = tokent_cmp(&ts->e[i], key_type, ino);
+		if (c >= 0)
+			break;
+	}
+	/* No memory or too many keys: take this one unpinned. */
+	if (!ts || (c && ts->n == TESS_TOKSET_MAX))
+		return tok_fetch(s, key_type, ino, mode);
+	e = &ts->e[i];
+	if (c) {
+		memmove(e + 1, e, (ts->n - i) * sizeof(*e));
+		ts->n++;
+		*e = (struct tess_tokent){ .key_type = key_type, .ino = ino };
+	}
+	/* Asked again for a pinned key: an upgrade (or the core lost track
+	 * of it, which pinning again repairs). */
+	if (e->pinned) {
+		tess_fs_tok_unpin(s->fs, e->key_type, e->ino);
+		e->pinned = false;
+	}
+	e->mode = max_t(u8, e->mode, mode);
+	for (j = i + 1; j < ts->n; j++) {
+		if (ts->e[j].pinned) {
+			tess_fs_tok_unpin(s->fs, ts->e[j].key_type, ts->e[j].ino);
+			ts->e[j].pinned = false;
+		}
+	}
+	for (j = i; j < ts->n; j++) {
+		err = tok_pin(s, &ts->e[j]);
+		if (err)
+			return err;
+		ts->e[j].pinned = true;
+	}
+	return 0;
+}
+
+void tess_tokset_done(struct tess_sb *s, struct tess_tokset *ts)
+{
+	int i;
+
+	for (i = 0; i < ts->n; i++)
+		if (ts->e[i].pinned)
+			tess_fs_tok_unpin(s->fs, ts->e[i].key_type,
+					  ts->e[i].ino);
+	kfree(ts);
 }
 
 /* Start a metadata operation: lock the mount (tokens come on demand). */
@@ -201,10 +313,18 @@ static u32 begin_revoke(struct tess_sb *s, u32 key_type, u64 ino)
 void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 			u32 *kept, u64 *seq)
 {
-	u32 held = begin_revoke(s, q->key_type, q->key_ino);
-	u32 keep = kept_mode(held, q->mode);
+	u32 held, keep;
 	bool forget = false;
 	int err = 0;
+
+	if (q->key_type == TESS_KEY_FLOCK) {
+		tess_lock(s);
+		tess_flock_revoke(s, q, kept, seq);
+		tess_unlock(s);
+		return;
+	}
+	held = begin_revoke(s, q->key_type, q->key_ino);
+	keep = kept_mode(held, q->mode);
 
 	if (tess_key_is_meta(q->key_type)) {
 		/* Make every metadata change durable (others may change it

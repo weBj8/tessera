@@ -66,6 +66,35 @@ pub unsafe extern "C" fn tess_node_nsd_path(
     p.len() as i32
 }
 
+/// Check the two label copies read from served disk `i` (§6.1): it must
+/// carry the label of the NSD configured there.
+///
+/// # Safety
+/// `n` must be live; `a`, `b` readable for `LABEL_SIZE` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_nsd_label_ok(
+    n: *mut tess_node,
+    i: u32,
+    a: *const u8,
+    b: *const u8,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(n) = (unsafe { node(n) }) else {
+        return TESS_EINVAL;
+    };
+    let Some(d) = n.svc.served().nsds.get(i as usize) else {
+        return TESS_EINVAL;
+    };
+    let len = tess_format::label::LABEL_SIZE;
+    // SAFETY: caller contract.
+    let (a, b) = unsafe { (slice(a, len), slice(b, len)) };
+    match tess_format::label::NsdLabel::choose(a, b) {
+        Ok((l, _)) if l.nsd_id == d.nsd_id => 0,
+        Ok(_) => -22,
+        Err(_) => -117,
+    }
+}
+
 /// Answer a `TESS_ACT_SERVE`: `status` 0 or a negated errno, read data in
 /// `data[..len]`, device size in `size` (`INFO`).
 ///

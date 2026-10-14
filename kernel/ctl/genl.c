@@ -416,6 +416,10 @@ static struct genl_family tess_family = {
 	.maxattr = __TESS_A_MAX - 1,
 	.policy = tess_policy,
 	.module = THIS_MODULE,
+	/* Each command takes the locks it needs. Long commands (fsck,
+	 * resync, mkfs) must not hold up lease renewals: a lease that
+	 * runs out fails their own I/O. */
+	.parallel_ops = true,
 	.small_ops = tess_ops,
 	.n_small_ops = ARRAY_SIZE(tess_ops),
 	.resv_start_op = TESS_CMD_QUOTA + 1,

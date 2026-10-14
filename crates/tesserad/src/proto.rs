@@ -48,7 +48,9 @@ pub struct RaftStatus {
 pub enum Response {
     /// TOML text; empty if the cluster has no configuration yet.
     Config(Bytes) = 0,
-    Updated { epoch: u64 } = 1,
+    Updated {
+        epoch: u64,
+    } = 1,
     /// The configuration changed since `base_epoch`: read and retry.
     Conflict = 2,
     /// Transient (no leader, leadership changed): retry.
@@ -63,8 +65,14 @@ pub enum Response {
 pub enum PeerBody {
     Raft(Msg) = 0,
     /// A request forwarded to the leader.
-    Forward { req_id: u64, req: Request } = 1,
-    ForwardResp { req_id: u64, resp: Response } = 2,
+    Forward {
+        req_id: u64,
+        req: Request,
+    } = 1,
+    ForwardResp {
+        req_id: u64,
+        resp: Response,
+    } = 2,
 }
 
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]

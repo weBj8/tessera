@@ -371,6 +371,67 @@ fn journal_replay_after_power_cut() {
     assert_eq!(names(&mut fs, &mut d, ROOT), want);
 }
 
+/// The embedder maps (and writes) blocks before the inode record learns the
+/// new size: a later truncate below that data must still free it, even
+/// though the record shows a smaller size (fsx: write past EOF, truncate
+/// down, truncate up read stale data).
+#[test]
+fn truncate_frees_blocks_past_recorded_size() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let f = create(&mut fs, &mut d, ROOT, "t", mode::S_IFREG).unwrap();
+    let bs = fs.block_size();
+    // Data in block 5 is written back while the record still says 0.
+    let (loc, _) = drive(&mut fs, &mut d, |x| x.map(f, 5, true))
+        .unwrap()
+        .unwrap();
+    d.exec(IoReq::Write {
+        loc,
+        data: vec![0xdc; bs as usize],
+    });
+    let set = |fs: &mut Fs, d: &mut Disks, size: u64| {
+        drive(fs, d, |x| {
+            x.setattr(
+                f,
+                SetAttr {
+                    size: Some(size),
+                    truncate: true,
+                    ..SetAttr::default()
+                },
+                now(),
+            )
+        })
+        .unwrap();
+    };
+    // Inode writeback publishes a size read before that write extended
+    // the file: the block stays.
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            f,
+            SetAttr {
+                size: Some(bs),
+                ..SetAttr::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    assert!(
+        drive(&mut fs, &mut d, |x| x.map(f, 5, false))
+            .unwrap()
+            .is_some()
+    );
+    // The VFS truncates down to block 1 and back up past block 5.
+    set(&mut fs, &mut d, bs + 7);
+    set(&mut fs, &mut d, 8 * bs);
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.map(f, 5, false)).unwrap(),
+        None
+    );
+    assert!(read_file(&mut fs, &mut d, f).iter().all(|b| *b == 0));
+}
+
 #[test]
 fn truncate_and_errors() {
     let mut d = Disks::new(&[64 * MB]);

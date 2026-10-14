@@ -128,31 +128,42 @@ int tess_nsd_call(u32 server, const u8 nsd_id[16], u32 op, u64 off, void *buf,
 	}
 }
 
+int tess_tok_acquire_once(u32 server, const u8 fs_id[16], u32 key_type,
+			  u64 key_ino, u32 mode, u32 *got, u64 *seq)
+{
+	struct tess_call c;
+	int err;
+
+	call_init(&c, NULL, 0);
+	mutex_lock(&tm.lock);
+	call_add(&c);
+	err = tess_node_tok_acquire(tm.node, c.cookie, server, fs_id, key_type,
+				    key_ino, mode);
+	if (err)
+		list_del_init(&c.list);
+	else
+		tess_run_actions();
+	mutex_unlock(&tm.lock);
+	if (!err)
+		err = call_wait(&c);
+	if (!err) {
+		*got = c.mode;
+		*seq = c.seq;
+	}
+	return err;
+}
+
 int tess_tok_acquire(u32 server, const u8 fs_id[16], u32 key_type,
 		     u64 key_ino, u32 mode, u32 *got, u64 *seq)
 {
 	unsigned int waited = 0;
-	struct tess_call c;
 	int err;
 
 	for (;;) {
-		call_init(&c, NULL, 0);
-		mutex_lock(&tm.lock);
-		call_add(&c);
-		err = tess_node_tok_acquire(tm.node, c.cookie, server, fs_id,
-					    key_type, key_ino, mode);
-		if (err)
-			list_del_init(&c.list);
-		else
-			tess_run_actions();
-		mutex_unlock(&tm.lock);
+		err = tess_tok_acquire_once(server, fs_id, key_type, key_ino,
+					    mode, got, seq);
 		if (!err)
-			err = call_wait(&c);
-		if (!err) {
-			*got = c.mode;
-			*seq = c.seq;
 			return 0;
-		}
 		if (err != -EAGAIN && err != -EBUSY && err != TESS_ERECOVERING)
 			return err;
 		if (waited >= TESS_RECOVERY_RETRY_MS ||
@@ -296,6 +307,34 @@ void tess_queue_serve(const struct tess_action *a)
 	queue_work(tm.svc_wq, &r->work);
 }
 
+/* Whether served disk `i` (opened as `f`) carries its NSD's label: 0 if so. */
+static int served_label_ok(struct file *f, u32 i)
+{
+	struct block_device *bdev = file_bdev(f);
+	u64 offs[2];
+	u8 *lab;
+	int err;
+
+	err = tess_label_offsets(bdev_nr_bytes(bdev), offs);
+	if (err)
+		return err;
+	lab = kmalloc(2 * TESS_LABEL_SIZE, GFP_KERNEL);
+	if (!lab)
+		return -ENOMEM;
+	err = tess_bdev_rw(bdev, offs[0], lab, TESS_LABEL_SIZE, false);
+	if (!err)
+		err = tess_bdev_rw(bdev, offs[1], lab + TESS_LABEL_SIZE,
+				   TESS_LABEL_SIZE, false);
+	if (!err) {
+		mutex_lock(&tm.lock);
+		err = tess_node_nsd_label_ok(tm.node, i, lab,
+					     lab + TESS_LABEL_SIZE);
+		mutex_unlock(&tm.lock);
+	}
+	kfree(lab);
+	return err;
+}
+
 /* Replace the served disks; called with the new list installed in the core. */
 int tess_served_reopen(void)
 {
@@ -310,7 +349,7 @@ int tess_served_reopen(void)
 	down_write(&tm.served_sem);
 	for (i = 0; i < tm.n_served; i++)
 		if (tm.served[i])
-			fput(tm.served[i]);
+			bdev_fput(tm.served[i]);
 	kfree(tm.served);
 	tm.served = NULL;
 	tm.n_served = 0;
@@ -333,10 +372,17 @@ int tess_served_reopen(void)
 		if (len <= 0)
 			continue;
 		path[len] = 0;
+		/* Exclusive: only this module (mounts share the holder). */
 		f = bdev_file_open_by_path(path, BLK_OPEN_READ | BLK_OPEN_WRITE,
-					   NULL, NULL);
+					   &tm, NULL);
 		if (IS_ERR(f)) {
 			pr_err("tessera: cannot serve %s: %ld\n", path, PTR_ERR(f));
+			continue;
+		}
+		if (served_label_ok(f, i)) {
+			pr_err("tessera: %s does not carry the label of its NSD, not serving it\n",
+			       path);
+			bdev_fput(f);
 			continue;
 		}
 		files[i] = f;
@@ -357,7 +403,7 @@ void tess_served_close(void)
 	down_write(&tm.served_sem);
 	for (i = 0; i < tm.n_served; i++)
 		if (tm.served[i])
-			fput(tm.served[i]);
+			bdev_fput(tm.served[i]);
 	kfree(tm.served);
 	tm.served = NULL;
 	tm.n_served = 0;

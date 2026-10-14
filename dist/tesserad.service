@@ -1,0 +1,21 @@
+[Unit]
+Description=Tessera node daemon (config store, membership, kernel module control)
+Documentation=file:///usr/share/doc/tessera/tessera-architecture.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# The kernel module must be loaded before the daemon drives it.
+ExecStartPre=/usr/sbin/modprobe tessera
+ExecStart=/usr/local/bin/tesserad
+Restart=on-failure
+RestartSec=2
+# The daemon keeps its durable state here (identity, Raft log).
+StateDirectory=tessera
+RuntimeDirectory=tessera
+RuntimeDirectoryPreserve=yes
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

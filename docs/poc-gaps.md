@@ -21,7 +21,7 @@ Format: `ID` · area · what is missing or wrong → what the design requires (�
 - **G2** · join: a node joins when the leader first contacts it as a learner and names its host; there is no version check or credential exchange (§12.3).
 - **G4** · membership epoch: this is just the config file's `epoch` counter, with no separate role epoch. Required: membership and role epochs from the config store (§12.7).
 - **G5** · tesserad: node identity comes from `/var/lib/tessera/node.toml` and module updates follow committed changes, but the module itself is still polled every second to notice a reload (no module event channel, §12.8).
-- **G6** · tesserad lifecycle: no systemd unit or packaging is shipped. The harness starts it with `systemd-run`.
+- **G6** · packaging: `dist/tesserad.service` (loads the module with `modprobe`, restarts on failure) and `dist/install.sh` install a build on a node, but there are no distribution packages, no DKMS module source package and no signed modules (§21).
 
 ### Transport
 
@@ -78,19 +78,18 @@ Format: `ID` · area · what is missing or wrong → what the design requires (�
 ### Tokens
 
 - **G37** · token granularity: metadata tokens are per cache unit (`InodeRec`, `InodeObj`, `AllocRegion`, `InoRegion`, journal table), but a directory is one key (no `DirBlock`/`DirName` buckets or hot-directory mode), inode tokens have no `rs`/`ws`/`rx` modes and there is no metanode, and one whole-file range token covers each file. Creates in one shared directory, and writers of one shared file, still take turns (§8.1, §8.4, §8.6, A.4).
-- **G38** · token server: one TS node per file system (no partitions). When it is declared failed the role moves to the up node with the lowest id, which rebuilds the table from every member's `TokReport` and recovers nodes nobody can report for. There are no per-key FIFO tickets (a short post-grant grace is the only anti-livelock measure), no memory cap or `TokShrink`, and no epoch checks on grants: a grant in flight from a TS that was just replaced is not fenced (§8.3, §13.3).
+- **G38** · token server: one TS node per file system (no partitions). When it is declared failed the role moves to the up node with the lowest id, which rebuilds the table from every member's `TokReport` and recovers nodes nobody can report for. There are no per-key FIFO tickets (operations pin their tokens in key order until they end, and a short post-grant grace covers range tokens; waiting requesters are not served in order), no memory cap or `TokShrink`, and no epoch checks on grants: a grant in flight from a TS that was just replaced is not fenced (§8.3, §13.3).
 - **G39** · revoke handling: a metadata revoke commits and checkpoints the whole journal (not only the units of the revoked key), with no token-with-data hand-off (§8.2.4). Revoke deadlines and `TokTimeoutReport` escalation are not implemented. A holder that never answers is dropped by the transport after 5 s and then recovered as failed only once the config store declares it down (G50).
 - **G49** · config store: the Raft log and snapshots are plain files under `/var/lib/tessera/raft` (not `redb`); reads always go to the leader (no follower read-index or leased reads); the admin network is the data network address on port 1192 and is unauthenticated (G7) (§12.2).
 - **G50** · failure handling (§12.3–12.7, §13): the config store leader declares a node failed after `failure_ms` without messages from its daemon, but the transport's own peer timeout (5 s) is fixed. Leases rely on the node's monotonic clock: a VM paused by its hypervisor does not see time pass, so after it resumes its lease can look valid for up to `lease_ms`. Disks it reaches through the NSD protocol are fenced (servers refuse non-members), a disk local to it is not (no SCSI persistent reservations). Recovery replays only a failed node's journal; it does not rebuild the token server's state (G38) or take over its disks (G44). The token server waits `lease_ms + 4 s` before replaying instead of the exact lease end of the node.
 - **G51** · quotas: user and group quotas only (no fileset quotas). Shares are taken from the limit record under its token instead of from a quota manager node, and a share is not returned on idle or unmount, only when it grows past twice the chunk or the id nears its limit. Grace periods are fixed at 7 days. Quota is charged on allocated subblocks when a block is mapped (at writeback for buffered writes), so a write can fail with `EDQUOT` at writeback rather than at `write(2)` (no delalloc reservation, §17.2).
-- **G48** · advisory locks: `fcntl`/`flock` locks are node-local (the VFS default); there is no `Flock` token or lock home (§10.10).
+- **G48** · advisory locks: `flock` is cluster-wide (a pinned `Flock` token per file), but POSIX `fcntl` byte-range locks are node-local (the VFS default); there is no lock home with byte ranges and owners, and waiters poll every 20 ms instead of queueing (§10.10).
 - **G42** · data path coherence: reads and writes hold the range token for the whole syscall, and readahead is off. A revoke invalidates the whole file's page cache (§10.3, §10.4).
 
 ### NSD protocol
 
 - **G43** · NSD serving: synchronous bios in a work item per request, no per-NSD queues, no elevator or coalescing, no NSD buffer pool and no zero-copy. Requests are capped at 1 MiB. There is only one server per NSD (§11.5).
 - **G44** · NSD failover: an NSD whose server is declared failed goes `down` in the configuration and its mirrors carry on; `tess nsd start` resynchronizes it. There is no second server per NSD (shared LUNs), no automatic `down` after repeated I/O errors (§6.4), and a file system without mirrors still fails its I/O to a down server after 30 s of retries.
-- **G45** · `SET_NSDS` opens served devices by path, not exclusively, with no label check on the server side (§6.1).
 
 ### Configuration and operation
 

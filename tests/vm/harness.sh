@@ -79,14 +79,14 @@ deploy() {
 		cd $SRC && cargo build --release --quiet -p tess-cli -p tesserad -p tess-tools
 		make -s -C kernel
 		mkdir -p /root/dist && cp kernel/tessera.ko target/release/tess target/release/tesserad \
-			target/release/tess-tools /root/dist/
+			target/release/tess-tools dist/tesserad.service dist/install.sh /root/dist/
 		tar -C /root/dist -czf /root/dist.tgz ."
 	ssh "$HOST" "incus file pull -q $BUILD_VM/root/dist.tgz /tmp/tessera-dist.tgz"
 	for v in "${VMS[@]}"; do
 		log "installing on $v"
 		ssh "$HOST" incus file push -q /tmp/tessera-dist.tgz "$v/root/dist.tgz"
-		vm "$v" "set -e; mkdir -p /opt/tessera; tar -C /opt/tessera -xzf /root/dist.tgz
-			install -m755 /opt/tessera/tess /opt/tessera/tesserad /opt/tessera/tess-tools /usr/local/bin/"
+		vm "$v" "set -e; rm -rf /opt/tessera; mkdir -p /opt/tessera; tar -C /opt/tessera -xzf /root/dist.tgz
+			/opt/tessera/install.sh >/dev/null"
 	done
 }
 
@@ -109,7 +109,7 @@ down() {
 	local v
 	for v in "${VMS[@]}"; do
 		vm "$v" "for m in \$(awk '\$3 == \"tessera\" {print \$2}' /proc/mounts); do umount \$m; done
-			systemctl stop tesserad 2>/dev/null; systemctl reset-failed tesserad 2>/dev/null
+			systemctl stop tesserad 2>/dev/null; systemctl reset-failed tesserad 2>/dev/null; true
 			if lsmod | grep -q '^tessera '; then rmmod tessera; fi
 			rm -rf /var/lib/tessera /etc/tessera; true"
 	done
@@ -117,8 +117,7 @@ down() {
 
 # Load the module and start tesserad on a VM.
 start() {
-	vm "$1" "dmesg -C; insmod /opt/tessera/tessera.ko
-		systemd-run --unit tesserad --collect /usr/local/bin/tesserad"
+	vm "$1" "dmesg -C; systemctl start tesserad"
 }
 
 up() {
@@ -197,8 +196,7 @@ single() {
 	log "unlink"
 	fsops "$v" unlink $mnt
 	log "module reload + remount"
-	vm "$v" "umount $mnt && systemctl stop tesserad && rmmod tessera && insmod /opt/tessera/tessera.ko
-		systemd-run --unit tesserad --collect /usr/local/bin/tesserad && sleep 2
+	vm "$v" "umount $mnt && systemctl stop tesserad && rmmod tessera && systemctl start tesserad && sleep 2
 		tess fs mount fs1 $mnt"
 	fsops "$v" verify-unlinked $mnt
 	vm "$v" "ls -la $mnt $mnt/dir && df $mnt && umount $mnt"
@@ -222,6 +220,21 @@ same() {
 	first=$(cops "${VMS[0]}" "$@")
 	for v in "${VMS[@]:1}"; do
 		out=$(cops "$v" "$@")
+		if [ "$out" != "$first" ]; then
+			log "FAIL: '$*' differs on $v"
+			printf '%s\n--- %s:\n%s\n' "$first" "$v" "$out" >&2
+			return 1
+		fi
+	done
+	printf '%s\n' "$first"
+}
+
+# Like `same`, for a plain shell command.
+samecmd() {
+	local v first out
+	first=$(vm "${VMS[0]}" "$*")
+	for v in "${VMS[@]:1}"; do
+		out=$(vm "$v" "$*")
 		if [ "$out" != "$first" ]; then
 			log "FAIL: '$*' differs on $v"
 			printf '%s\n--- %s:\n%s\n' "$first" "$v" "$out" >&2
@@ -329,7 +342,7 @@ cluster() {
 
 	log "xattrs and ACLs set on one node are seen and enforced on the others"
 	vm "${VMS[0]}" "mkdir $m/acl && touch $m/acl/f && setfattr -n user.color -v blue $m/acl/f && setfattr -n user.big -v \$(printf %06000d 0) $m/acl/f && setfacl -m u:nobody:r $m/acl/f && setfacl -d -m u:nobody:rwx $m/acl"
-	[ "$(same getfattr --only-values -n user.color $m/acl/f)" = blue ]
+	[ "$(samecmd getfattr --only-values -n user.color $m/acl/f)" = blue ]
 	[ "$(vm "${VMS[1]}" "getfattr --only-values -n user.big $m/acl/f" | wc -c)" -eq 6000 ]
 	vm "${VMS[1]}" "getfacl -p $m/acl/f" | grep -q '^user:nobody:r--'
 	vm "${VMS[2]}" "touch $m/acl/inherited && getfacl -p $m/acl/inherited" | grep -q '^user:nobody:rwx'
@@ -339,6 +352,23 @@ cluster() {
 		return 1
 	fi
 	! vm "${VMS[0]}" "getfacl -p $m/acl/f" | grep -q nobody
+
+	log "flock is cluster-wide"
+	vm "${VMS[0]}" "touch $m/lockf"
+	vm "${VMS[0]}" "flock -x $m/lockf sleep 8" &
+	sleep 3
+	if vm "${VMS[1]}" "flock -n -x $m/lockf true" 2>/dev/null; then
+		log "FAIL: two nodes held an exclusive flock"
+		return 1
+	fi
+	t=$SECONDS
+	vm "${VMS[2]}" "flock -x $m/lockf true"
+	[ $((SECONDS - t)) -ge 2 ]
+	wait
+	vm "${VMS[0]}" "flock -s $m/lockf sleep 4" &
+	sleep 2
+	vm "${VMS[1]}" "flock -n -s $m/lockf true"
+	wait
 
 	log "a user quota holds across nodes"
 	vm "${VMS[0]}" "mkdir -m 777 $m/q && tess quota set fs3 --user 4242 --bytes 8M --inodes 30"
@@ -357,7 +387,7 @@ cluster() {
 	vm "${VMS[0]}" "truncate -s 1M $m/mapped"
 	vm "${VMS[0]}" "/root/mmapw $m/mapped 100 stored-by-n1 6 200 12" >"$LOGS/mmap.out" &
 	sleep 3
-	[ "$(same dd if=$m/mapped bs=1 skip=100 count=12 status=none)" = stored-by-n1 ]
+	[ "$(samecmd dd if=$m/mapped bs=1 skip=100 count=12 status=none)" = stored-by-n1 ]
 	vm "${VMS[1]}" "printf stored-by-n2 | dd of=$m/mapped bs=1 seek=200 conv=notrunc status=none"
 	wait
 	[ "$(cat "$LOGS/mmap.out")" = stored-by-n2 ]
@@ -528,7 +558,7 @@ stress() {
 	done
 	log "fsx and fsstress on every node at once"
 	for v in "${VMS[@]}"; do
-		vm "$v" "mkdir -p $m/st$i && cd $m/st$i && /root/fsx -q -N ${FSX_OPS:-5000} -S $i -l 2000000 -o 200000 $m/st$i/fsx.f >/root/fsx.log 2>&1 && /root/fsstress -d $m/st$i/ss -n ${FSSTRESS_OPS:-2000} -p 2 -s $i >/root/fsstress.log 2>&1 || { tail -30 /root/fsx.log /root/fsstress.log; exit 1; }" &
+		vm "$v" "mkdir -p $m/st$i && cd $m/st$i && /root/fsx -q -N ${FSX_OPS:-5000} -S $i -l 2000000 -o 200000 $m/st$i/fsx.f >/root/fsx.log 2>&1 && /root/fsstress -d $m/st$i/ss -n ${FSSTRESS_OPS:-2000} -p 2 -s $i >/root/fsstress.log 2>&1 || { tail -n 30 /root/fsx.log /root/fsstress.log; exit 1; }" &
 		i=$((i + 1))
 	done
 	wait_all || { logs; return 1; }

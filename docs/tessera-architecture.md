@@ -811,11 +811,11 @@ Target: P5.
 
 - **Keys and modes.** Every key is used in `RO`/`XW` mode. Metadata tokens cover the core's metadata cache units (`tess_core::fs::Ctx::lock`):
   - `InodeRec{unit}`: one inode record unit (the subblock that holds `sub_size / inode_size` inode records, the unit that is cached and journaled together). It covers the inodes' attributes, block pointers in the tail, and inline data (short symlinks).
-  - `InodeObj{ino}`: every metadata block owned by inode `ino` (directory blocks, indirect blocks). Freeing them (truncate, unlink) needs `XW`, so no other node can keep a freed block cached.
+  - `InodeObj{ino}`: every metadata block owned by inode `ino` (directory blocks, indirect blocks). Freeing them (truncate, unlink, an xattr list moving back inline) needs `XW`, so no other node can keep a freed block cached.
   - `AllocRegion{pool 0, region}`: the alloc map segments of one allocation region on every disk. `InoRegion{region}`: one inode allocation map block.
   - `FsGlobal{what: 2}`: the journal table (log slot states, changed at mount and unmount).
   - System files whose records and mappings never change after mkfs (disk and pool tables, alloc and inode map files, journals) need no token. Per-slot journal pages are private to their node.
-  - The core checks tokens itself. An operation that touches a unit whose token it lacks fails with `FsError::NeedTok` (`TESS_NEED_TOK`) and names the key (`Fs::want_tok`). `TESS_RUN` drops the mount lock, acquires the token from the token server and retries the operation from the start, with nothing applied. Each unit read under a token is tagged with it. When a token goes to `NL` its units leave the cache (`Fs::tok_changed`); when `XW` is given up, the whole journal is synced and checkpointed first.
+  - The core checks tokens itself. An operation that touches a unit whose token it lacks fails with `FsError::NeedTok` (`TESS_NEED_TOK`) and names the key (`Fs::want_tok`). `TESS_RUN` drops the mount lock, acquires the token from the token server and retries the operation from the start, with nothing applied. The keys an operation asked for stay pinned until it ends, so a revoke waits for the operation instead of taking a token from under it while it fetches the next one. They are pinned in key order (`(key type, id)`): a key that sorts before an already pinned one unpins every key after it, and the tail is taken again in order. A node only ever waits for a key while pinning smaller ones, so pins never form a cycle between nodes (`struct tess_tokset`, at most 64 keys pinned per operation; more are taken unpinned). Each unit read under a token is tagged with it. When a token goes to `NL` its units leave the cache (`Fs::tok_changed`); when `XW` is given up, the whole journal is synced and checkpointed first.
   - Metadata tokens are never pinned. A token acquired for an operation is protected from revokes until that operation finishes (`tess_fs_tok_used`) or for 100 ms. Two nodes that each hold what the other's operation needs take turns; after 8 rounds a random pause breaks a lockstep.
   - `Range{ino}` covers a whole file, `[0, ∞)`. It protects the file's cached data, size and mtime, and is pinned for a whole VFS operation (taken before the mount lock).
   - Not yet: `DirBlock`/`DirName` (a directory is one key), the inode modes (`rs`/`ws`/`rx`) and the metanode, and byte ranges (G37).
@@ -1076,6 +1076,7 @@ On a read error or bad checksum the next replica is tried and the bad one is rew
 - Lock owners are `(node, pid/ofd)`. When a node dies, the lock home drops its locks after fencing. If the lock home dies, survivors re-register their held locks with the new home (like NLM reclaim) during a grace period (`lockGrace`, default 30 s).
 - `F_SETLKW` deadlock detection is done on the lock home for single-inode cycles; cross-inode cycles time out.
 - `F_OFD_*` locks are supported.
+- Implemented (`kernel/vfs/flock.c`): `flock` only, without a lock home. A held lock pins the file's `Flock` token, in `RO` for `LOCK_SH` and in `XW` for `LOCK_EX`, on top of the local VFS lock. A revoke of a pinned `Flock` token is answered at once with the mode kept. The requester's acquire then fails with `Busy` (the core stops on a refused `Flock` revoke instead of retrying rounds), so `LOCK_NB` returns `EWOULDBLOCK` and a blocking lock retries every 20 ms, interruptibly. A released token is given up on the first revoke. The locks of a failed node go with its tokens at recovery. `fcntl` locks stay node-local (G48).
 
 ### 10.11 NFS re-export
 
@@ -2108,6 +2109,7 @@ As §10.3 / §10.4. `O_APPEND` writes take `Inode(ino) xw`-lite: an `rx` to lear
 - chmod/chown: `InodeSet(mode/uid/gid, ctime)`; chown moves quota (`QuotaDelta` −/+ under both ids' shares); clears setuid/setgid per POSIX.
 - truncate down: invalidate cached folios past new size, free blocks past it via the reclaim path in transactions of ≤ 4,096 pointers (each committed), zero the partial tail block (written before the final size change commits). Large truncates run to completion synchronously from the caller's view but in bounded transactions; a crash mid-way leaves the inode with `TRUNCATING` flag and a target size, finished at recovery.
 - truncate up: `InodeSet(size)`, no allocation (holes).
+- "Down" and "up" compare against the size the client sees, not the recorded one. Data blocks are mapped at writeback, before the inode's new size reaches its record, so the record can be smaller than the data on disk. A truncate (`SetAttr::truncate`, `TESS_SET_TRUNC`) therefore frees the blocks past the new size and zeroes the tail of the block at the new size, whatever the recorded size. Publishing the size at inode writeback must not: it reads the size before taking the mount lock, and a write extending the file can map blocks past that size in the meantime (implemented: `Fs::setattr`).
 - Executed on the MN (forwarded via `MnSetattr` if the caller isn't MN).
 
 ### D.10 readdir

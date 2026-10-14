@@ -565,3 +565,41 @@ fn quotas_hold_across_nodes() {
     let r = c.op(0, |f| f.fsck(false)).unwrap();
     assert!(r.clean(), "{:?}", r.problems);
 }
+
+/// A metadata block freed by one node may be reused for anything: no other
+/// node may keep it cached. Node 1 reads a file's xattr block; node 0
+/// shrinks the list back inline (freeing the block) and reuses the block
+/// for new inodes; node 1 must then read those inodes, not its stale copy.
+#[test]
+fn freed_xattr_block_is_not_left_cached_elsewhere() {
+    let mut c = Cluster::new(2);
+    let f = c.create(0, ROOT, "x", mode::S_IFREG | 0o644).unwrap();
+    let big = vec![7u8; 4000];
+    c.op(0, |x| x.setxattr(f, b"user.big", Some(&big), 0, now()))
+        .unwrap();
+    assert_eq!(c.op(1, |x| x.getxattr(f, b"user.big")).unwrap(), big);
+    c.op(0, |x| x.setxattr(f, b"user.big", None, 0, now()))
+        .unwrap();
+    c.op(0, |x| x.sync()).unwrap();
+    // Reuse freed space: directories and files on node 0.
+    let mut made = Vec::new();
+    for k in 0..40 {
+        let d = c
+            .create(0, ROOT, &format!("d{k}"), mode::S_IFDIR | 0o755)
+            .unwrap();
+        for j in 0..4 {
+            c.create(0, d, &format!("f{j}"), mode::S_IFREG | 0o644)
+                .unwrap();
+        }
+        made.push(d);
+        c.op(0, |x| x.sync()).unwrap();
+    }
+    for (k, d) in made.iter().enumerate() {
+        assert_eq!(c.lookup(1, ROOT, &format!("d{k}")), Some(*d));
+        assert_eq!(c.names(1, *d).len(), 4, "d{k}");
+    }
+    assert_eq!(
+        c.op(1, |x| x.getxattr(f, b"user.big")),
+        Err(FsError::NoData)
+    );
+}

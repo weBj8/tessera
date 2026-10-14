@@ -111,6 +111,11 @@
 #define TESS_KEY_QUOTA 8
 
 /**
+ * Cluster-wide `flock` of file `ino` (§10.10).
+ */
+#define TESS_KEY_FLOCK 9
+
+/**
  * Token modes.
  */
 #define TESS_MODE_NL 0
@@ -215,6 +220,12 @@
 #define TESS_SET_MTIME 32
 
 #define TESS_SET_CTIME 64
+
+/**
+ * With `TESS_SET_SIZE`: a truncate, not an inode writeback (see
+ * `SetAttr::truncate`).
+ */
+#define TESS_SET_TRUNC 128
 
 /**
  * [`tess_fs_rename`] replaced an existing inode (distinct from
@@ -926,9 +937,27 @@ void tess_fs_tok_report(struct tess_fs *f, struct tess_node *n, uint32_t from, u
 void tess_node_tok_report_none(struct tess_node *n, uint32_t from, uint64_t xid);
 
 /**
- * Whether `key_type` is a metadata token (not a file range token).
+ * Whether `key_type` is a metadata token (not a file range or lock
+ * token).
  */
 bool tess_key_is_meta(uint32_t key_type);
+
+/**
+ * Grant sequence of a held token (the `seq` of a revoke reply that keeps
+ * it).
+ *
+ * # Safety
+ * `f` must be live; `seq` writable.
+ */
+void tess_fs_tok_seq(struct tess_fs *f, uint32_t key_type, uint64_t ino, uint64_t *seq);
+
+/**
+ * Local pins of a token (a held `flock` pins its token).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint32_t tess_fs_tok_pins(struct tess_fs *f, uint32_t key_type, uint64_t ino);
 
 /**
  * A grant arrived (`TESS_ACT_TOK_DONE`).
@@ -1271,6 +1300,15 @@ uint32_t tess_node_n_nsds(struct tess_node *n);
  * `n` must be live; `buf` writable for `cap` bytes.
  */
 int32_t tess_node_nsd_path(struct tess_node *n, uint32_t i, uint8_t *buf, size_t cap);
+
+/**
+ * Check the two label copies read from served disk `i` (§6.1): it must
+ * carry the label of the NSD configured there.
+ *
+ * # Safety
+ * `n` must be live; `a`, `b` readable for `LABEL_SIZE` bytes.
+ */
+int32_t tess_node_nsd_label_ok(struct tess_node *n, uint32_t i, const uint8_t *a, const uint8_t *b);
 
 /**
  * Answer a `TESS_ACT_SERVE`: `status` 0 or a negated errno, read data in

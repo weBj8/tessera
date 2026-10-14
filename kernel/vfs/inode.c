@@ -441,7 +441,7 @@ static int tess_setattr(struct mnt_idmap *idmap, struct dentry *d,
 		err = filemap_write_and_wait(inode->i_mapping);
 		if (err)
 			goto out;
-		sa.valid |= TESS_SET_SIZE;
+		sa.valid |= TESS_SET_SIZE | TESS_SET_TRUNC;
 		sa.size = ia->ia_size;
 	}
 	if (ia->ia_valid & ATTR_MODE) {
@@ -674,5 +674,6 @@ const struct file_operations tess_dir_fops = {
 	.llseek = generic_file_llseek,
 	.read = generic_read_dir,
 	.iterate_shared = tess_readdir,
+	.flock = tess_flock,
 	.fsync = tess_fsync,
 };

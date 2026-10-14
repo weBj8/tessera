@@ -95,7 +95,9 @@ impl<'a> InoMapRef<'a> {
         if v.count_used() != used {
             return Err(FormatError::Inconsistent);
         }
-        if p.get(payload_len(n)..).is_some_and(|t| t.iter().any(|b| *b != 0)) {
+        if p.get(payload_len(n)..)
+            .is_some_and(|t| t.iter().any(|b| *b != 0))
+        {
             return Err(FormatError::NonZeroReserved);
         }
         // Bits past n_inodes in the last state byte must be zero.

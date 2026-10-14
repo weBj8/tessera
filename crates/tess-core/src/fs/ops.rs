@@ -87,6 +87,12 @@ pub struct SetAttr {
     pub atime: Option<Ts>,
     pub mtime: Option<Ts>,
     pub ctime: Option<Ts>,
+    /// `size` is a truncate (`truncate(2)`): free the blocks past it
+    /// whatever the recorded size. Without it, `size` only publishes the
+    /// embedder's file size (inode writeback) and frees blocks only below
+    /// the recorded size: blocks past a size read a moment ago may belong
+    /// to a write that extends the file right now.
+    pub truncate: bool,
 }
 
 /// Owner and type of a new inode.
@@ -714,7 +720,12 @@ impl Fs {
                 if d.is_dir() {
                     return Err(FsError::IsDir);
                 }
-                if size < d.size {
+                // A truncate frees the blocks past the new end whatever
+                // the recorded size: the embedder's size reaches the
+                // record only with the inode's writeback, after its data
+                // blocks were mapped, so the record may still show a
+                // smaller size than the data written (§10.4).
+                if s.truncate || size < d.size {
                     let bs = c.geo.block_size() as u64;
                     c.truncate_blocks(ino, size.div_ceil(bs))?;
                     if size % bs != 0

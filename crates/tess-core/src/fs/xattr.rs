@@ -146,6 +146,7 @@ use tess_format::inode::{self, DiskInode, Ts, iflags, tail_ptr_count};
 
 use super::ops::Fs;
 use super::{Ctx, FsError, full_ptr};
+use tess_proto::types::Mode;
 
 /// `setxattr` flags (same values as Linux).
 pub mod xattr_flags {
@@ -222,7 +223,7 @@ impl Ctx<'_> {
             d.xattr_len = len as u16;
             d.xattr_blk = BlockPtr::NULL;
             if let Some(a) = old_blk {
-                self.free_block(a)?;
+                self.free_owned_block(ino, a)?;
                 d.nsub = d.nsub.checked_sub(s).ok_or(FsError::Corrupt)?;
             }
             d.ctime = now;
@@ -266,13 +267,21 @@ impl Ctx<'_> {
         self.new_block(a, &exp, 0, |pl| Ok(encode(list, pl)?))
     }
 
+    /// Free a metadata block owned by `ino` (§8.1.1): it may be reused
+    /// for anything, so no other node may keep it cached under its
+    /// `InodeObj` token, which this takes in `XW` first.
+    fn free_owned_block(&mut self, ino: u64, a: DiskAddr) -> Result<(), FsError> {
+        self.need(tess_proto::types::TokenKey::InodeObj { ino }, Mode::Xw)?;
+        self.free_block(a)
+    }
+
     /// Free the xattr block of an inode being freed.
     pub(crate) fn free_xattr_block(&mut self, ino: u64) -> Result<(), FsError> {
         let mut d = self.inode(ino)?;
         if d.xattr_blk.is_hole() {
             return Ok(());
         }
-        self.free_block(d.xattr_blk.addr[0])?;
+        self.free_owned_block(ino, d.xattr_blk.addr[0])?;
         d.xattr_blk = BlockPtr::NULL;
         d.nsub = d.nsub.saturating_sub(u64::from(self.geo.subs_per_block()));
         self.put_inode(ino, &d)

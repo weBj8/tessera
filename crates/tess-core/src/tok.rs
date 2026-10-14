@@ -450,6 +450,11 @@ impl TokClient {
         }
     }
 
+    /// Grant sequence of the held mode of `key` (0 if not held).
+    pub fn seq(&self, key: &TokenKey) -> u64 {
+        self.toks.get(key).map_or(0, |h| h.seq)
+    }
+
     pub fn pins(&self, key: &TokenKey) -> u32 {
         self.toks.get(key).map_or(0, |h| h.pins)
     }
@@ -719,8 +724,19 @@ impl Acquire {
 
     fn on_revoked(&mut self, replies: Vec<Option<(TessErr, Option<Body>)>>) -> Step {
         let mut unreachable = false;
+        let mut refused = false;
         for r in replies.into_iter().flatten() {
             match r {
+                // A lock (`Flock`) holder keeps its lock while it is held:
+                // the requester waits or fails (`EWOULDBLOCK`).
+                (TessErr::Ok, Some(Body::TokRevokeReply(rep)))
+                    if rep.key == self.key
+                        && matches!(self.key, TokenKey::Flock { .. })
+                        && !compatible(rep.kept_mode, self.mode) =>
+                {
+                    refused = true;
+                    self.collected.push(rep);
+                }
                 // The holder is down: it keeps its tokens until it is
                 // declared failed and recovered (§13.1); retry later
                 // instead of spinning.
@@ -735,6 +751,9 @@ impl Acquire {
         }
         if unreachable {
             return Step::Failed(TessErr::Shutdown);
+        }
+        if refused {
+            return Step::Failed(TessErr::Busy);
         }
         self.acquire_rpc()
     }

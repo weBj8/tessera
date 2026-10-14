@@ -112,6 +112,9 @@ int tess_nsd_call_once(u32 server, const u8 nsd_id[16], u32 op, u64 off,
 		       void *buf, size_t len, u64 *size);
 int tess_nsd_call(u32 server, const u8 nsd_id[16], u32 op, u64 off, void *buf,
 		  size_t len, u64 *size);
+/* One attempt: -EBUSY if a holder refused (a held flock). */
+int tess_tok_acquire_once(u32 server, const u8 fs_id[16], u32 key_type,
+			  u64 key_ino, u32 mode, u32 *got, u64 *seq);
 int tess_tok_acquire(u32 server, const u8 fs_id[16], u32 key_type,
 		     u64 key_ino, u32 mode, u32 *got, u64 *seq);
 int tess_served_reopen(void);
@@ -206,10 +209,12 @@ void tess_unlock(struct tess_sb *s);
 /*
  * Run a core call to completion with the mount locked: perform the I/O it
  * queues and retry while it needs reads, and acquire the metadata tokens
- * it needs (tess_tok_need drops the mount lock while it waits).
+ * it needs (tess_tok_need drops the mount lock while it waits). The tokens
+ * an operation needed stay pinned until it ends (struct tess_tokset).
  */
 #define TESS_MAX_TOK_ROUNDS 1000
 #define TESS_RUN(s, call) ({						\
+	struct tess_tokset *__ts = NULL;				\
 	int __r, __e, __n = 0, __t = 0;					\
 	for (;;) {							\
 		__r = (call);						\
@@ -220,7 +225,7 @@ void tess_unlock(struct tess_sb *s);
 		}							\
 		if (__r == TESS_NEED_TOK) {				\
 			__e = ++__t > TESS_MAX_TOK_ROUNDS ? -EDEADLK	\
-							  : tess_tok_need(s, __t); \
+							  : tess_tok_need(s, &__ts); \
 			if (__e) {					\
 				__r = __e;				\
 				break;					\
@@ -237,6 +242,8 @@ void tess_unlock(struct tess_sb *s);
 			break;						\
 		}							\
 	}								\
+	if (__ts)							\
+		tess_tokset_done(s, __ts);				\
 	__r;								\
 })
 
@@ -253,9 +260,24 @@ static inline struct tess_ts tess_now(void)
 int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode);
 void tess_tok_put(struct tess_sb *s, u32 key_type, u64 ino);
 /* Metadata token pinned and the mount locked, or an error. */
-/* Acquire the metadata token the last core call asked for; called with the
- * mount locked, drops the lock while waiting. */
-int tess_tok_need(struct tess_sb *s, int round);
+/*
+ * Acquire the metadata token the last core call asked for; called with the
+ * mount locked, drops the lock while waiting. `*ts` collects the tokens of
+ * one operation (allocated on first use): they are pinned in key order and
+ * stay pinned until tess_tokset_done, so the operation cannot lose one
+ * while it waits for the next, and two operations never wait for each
+ * other in a cycle.
+ */
+struct tess_tokset;
+int tess_tok_need(struct tess_sb *s, struct tess_tokset **ts);
+/* Unpin and free an operation's tokens; called with the mount locked. */
+void tess_tokset_done(struct tess_sb *s, struct tess_tokset *ts);
+
+/* vfs/flock.c */
+int tess_flock(struct file *file, int cmd, struct file_lock *fl);
+/* Answer a revoke of a Flock token; called with the mount locked. */
+void tess_flock_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
+		       u32 *kept, u64 *seq);
 
 /* vfs/xattr.c */
 struct posix_acl;

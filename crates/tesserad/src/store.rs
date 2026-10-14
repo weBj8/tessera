@@ -70,9 +70,13 @@ fn parse_log(b: &[u8]) -> Vec<Entry> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while let Some(h) = b.get(i..i + 8) {
-        let (Some(len), Some(crc)) = (h.first_chunk::<4>(), h.last_chunk::<4>()) else { break };
+        let (Some(len), Some(crc)) = (h.first_chunk::<4>(), h.last_chunk::<4>()) else {
+            break;
+        };
         let (len, crc) = (u32::from_le_bytes(*len) as usize, u32::from_le_bytes(*crc));
-        let Some(body) = b.get(i + 8..i + 8 + len) else { break };
+        let Some(body) = b.get(i + 8..i + 8 + len) else {
+            break;
+        };
         if tess_format::crc::crc32c(body) != crc {
             break;
         }
@@ -108,7 +112,10 @@ impl Store {
     }
 
     pub fn set_identity(&self, id: &Identity) -> io::Result<()> {
-        replace(&self.p("node.toml"), toml::to_string(id).map_err(other)?.as_bytes())
+        replace(
+            &self.p("node.toml"),
+            toml::to_string(id).map_err(other)?.as_bytes(),
+        )
     }
 
     /// Load the Raft state (empty for a node that never joined).
@@ -181,7 +188,12 @@ impl Store {
         let f = match self.log_file.as_mut() {
             Some(f) => f,
             None => {
-                self.log_file = Some(OpenOptions::new().create(true).append(true).open(self.p("raft/log"))?);
+                self.log_file = Some(
+                    OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(self.p("raft/log"))?,
+                );
                 self.log_file.as_mut().ok_or_else(|| other("log file"))?
             }
         };
@@ -218,7 +230,11 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         let mut s = Store::open(&d).unwrap();
         assert_eq!(s.load().unwrap().entries.len(), 0);
-        s.save_hard_state(&HardState { term: 3, voted_for: 2 }).unwrap();
+        s.save_hard_state(&HardState {
+            term: 3,
+            voted_for: 2,
+        })
+        .unwrap();
         s.append(None, &[e(1, 1), e(2, 1), e(3, 2)]).unwrap();
         s.append(Some(3), &[e(3, 3), e(4, 3)]).unwrap();
         let mut s = Store::open(&d).unwrap();
@@ -233,7 +249,10 @@ mod tests {
         })
         .unwrap();
         // A torn append at the end is dropped.
-        let mut f = OpenOptions::new().append(true).open(d.join("raft/log")).unwrap();
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(d.join("raft/log"))
+            .unwrap();
         f.write_all(&[9, 0, 0, 0, 1, 2]).unwrap();
         let mut s = Store::open(&d).unwrap();
         let r = s.load().unwrap();

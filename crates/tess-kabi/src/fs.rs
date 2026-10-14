@@ -158,6 +158,9 @@ pub const TESS_SET_SIZE: u32 = 8;
 pub const TESS_SET_ATIME: u32 = 16;
 pub const TESS_SET_MTIME: u32 = 32;
 pub const TESS_SET_CTIME: u32 = 64;
+/// With `TESS_SET_SIZE`: a truncate, not an inode writeback (see
+/// `SetAttr::truncate`).
+pub const TESS_SET_TRUNC: u32 = 128;
 
 #[repr(C)]
 #[allow(non_camel_case_types)]
@@ -1076,6 +1079,7 @@ pub unsafe extern "C" fn tess_fs_setattr(
         atime: on(TESS_SET_ATIME).then(|| ts(s.atime)),
         mtime: on(TESS_SET_MTIME).then(|| ts(s.mtime)),
         ctime: on(TESS_SET_CTIME).then(|| ts(s.ctime)),
+        truncate: on(TESS_SET_TRUNC),
     };
     // SAFETY: caller contract.
     result(
@@ -1250,7 +1254,16 @@ pub unsafe extern "C" fn tess_fs_tok_pin(
         return TESS_EINVAL;
     };
     match f.tok.pin(&k, m) {
-        Pin::Pinned => TESS_TOK_PINNED,
+        Pin::Pinned => {
+            // The core checks metadata tokens against its own table: make
+            // sure it lists what is pinned.
+            if tess_key_is_meta(key_type)
+                && let Some(x) = f.fs.as_mut()
+            {
+                let _ = x.tok_changed(k, f.tok.mode(&k));
+            }
+            TESS_TOK_PINNED
+        }
         Pin::Acquire => TESS_TOK_ACQUIRE,
         Pin::Revoking => TESS_TOK_REVOKING,
     }
@@ -1334,7 +1347,8 @@ pub unsafe extern "C" fn tess_fs_want_tok(
 pub unsafe extern "C" fn tess_fs_tok_used(f: *mut tess_fs) {
     // SAFETY: caller contract.
     if let Some(f) = unsafe { fs(f) } {
-        f.tok.used(|k| !k.is_range());
+        f.tok
+            .used(|k| !k.is_range() && !matches!(k, tess_proto::types::TokenKey::Flock { .. }));
     }
 }
 
@@ -1369,10 +1383,38 @@ pub unsafe extern "C" fn tess_node_tok_report_none(n: *mut tess_node, from: u32,
     }
 }
 
-/// Whether `key_type` is a metadata token (not a file range token).
+/// Whether `key_type` is a metadata token (not a file range or lock
+/// token).
 #[unsafe(no_mangle)]
 pub extern "C" fn tess_key_is_meta(key_type: u32) -> bool {
-    key_type != crate::TESS_KEY_RANGE
+    key_type != crate::TESS_KEY_RANGE && key_type != crate::TESS_KEY_FLOCK
+}
+
+/// Grant sequence of a held token (the `seq` of a revoke reply that keeps
+/// it).
+///
+/// # Safety
+/// `f` must be live; `seq` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_seq(f: *mut tess_fs, key_type: u32, ino: u64, seq: *mut u64) {
+    // SAFETY: caller contract.
+    if let (Some(f), Some(k)) = (unsafe { fs(f) }, key(key_type, ino)) {
+        // SAFETY: caller contract.
+        unsafe { put(seq, f.tok.seq(&k)) };
+    }
+}
+
+/// Local pins of a token (a held `flock` pins its token).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_pins(f: *mut tess_fs, key_type: u32, ino: u64) -> u32 {
+    // SAFETY: caller contract.
+    match (unsafe { fs(f) }, key(key_type, ino)) {
+        (Some(f), Some(k)) => f.tok.pins(&k),
+        _ => 0,
+    }
 }
 
 /// A grant arrived (`TESS_ACT_TOK_DONE`).
@@ -1391,7 +1433,7 @@ pub unsafe extern "C" fn tess_fs_tok_granted(
     let Some(f) = (unsafe { fs(f) }) else { return };
     if let (Some(k), Some(m)) = (key(key_type, ino), mode(got)) {
         f.tok.granted(k, m, seq);
-        if !k.is_range()
+        if tess_key_is_meta(key_type)
             && let Some(x) = f.fs.as_mut()
         {
             let _ = x.tok_changed(k, f.tok.mode(&k));
@@ -1438,7 +1480,7 @@ pub unsafe extern "C" fn tess_fs_tok_end_revoke(
     // SAFETY: caller contract.
     let Some(f) = (unsafe { fs(f) }) else { return };
     if let (Some(k), Some(m)) = (key(key_type, ino), mode(kept)) {
-        if !k.is_range()
+        if tess_key_is_meta(key_type)
             && let Some(x) = f.fs.as_mut()
             && x.tok_changed(k, m).is_err()
         {
