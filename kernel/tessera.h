@@ -105,6 +105,11 @@ void tess_queue_serve(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_revoke(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_recover(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_report(const struct tess_action *a);	/* under tm.lock */
+/* One NSD call without retries (-EAGAIN: transient). `buf` holds write
+ * data or receives read data (`len` bytes) or checksums (8 bytes per
+ * TESS_SUM_CHUNK of `len`). */
+int tess_nsd_call_once(u32 server, const u8 nsd_id[16], u32 op, u64 off,
+		       void *buf, size_t len, u64 *size);
 int tess_nsd_call(u32 server, const u8 nsd_id[16], u32 op, u64 off, void *buf,
 		  size_t len, u64 *size);
 int tess_tok_acquire(u32 server, const u8 fs_id[16], u32 key_type,
@@ -122,11 +127,22 @@ void tess_genl_exit(void);
 #define TESS_ROOT_INO 2
 
 /* One disk of a mounted file system and its access path. */
-struct tess_disk {
-	u32 index;
+/* One NSD of a mirror group (§10.6). */
+struct tess_member {
 	u8 nsd_id[16];
 	struct file *bdev_file;		/* local path, or NULL */
 	u32 server;			/* NSD server when not local */
+	bool local;			/* has a device path on this node */
+	bool opened;			/* label verified, usable */
+	u32 state0;			/* state when the handle was made */
+};
+
+/* A logical disk of the file system: 1 to TESS_MAX_MIRRORS members. */
+struct tess_disk {
+	u32 index;
+	u32 n;
+	u64 data_start;
+	struct tess_member m[TESS_MAX_MIRRORS];
 };
 
 /*
@@ -140,6 +156,9 @@ struct tess_sb {
 	struct super_block *sb;
 	u32 n_disks;
 	struct tess_disk *disks;	/* index - 1 */
+	struct mutex open_lock;		/* opening members after the mount */
+	bool open_lock_init;
+	bool mounted_once;		/* labels checked by the core */
 	u64 block_size;
 	struct delayed_work sync_work;
 	bool mounted;
@@ -242,6 +261,7 @@ void tess_meta_end(struct tess_sb *s);
 void tess_mount_register(struct tess_sb *s);
 void tess_mount_unregister(struct tess_sb *s);
 struct tess_sb *tess_mount_get(const u8 fs_id[16]);
+struct tess_sb *tess_mount_get_by_name(const char *name, size_t len);
 void tess_mount_put(struct tess_sb *s);
 void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 			u32 *kept, u64 *seq);
@@ -251,6 +271,9 @@ extern const struct dentry_operations tess_dops;
 int tess_bdev_rw(struct block_device *bdev, u64 off, void *buf, size_t len,
 		 bool write);
 int tess_disks_open(struct tess_sb *s);
+/* Copy what differs to member `member` of disk `index` (§14.2). */
+int tess_resync(struct tess_sb *s, u32 index, u32 member, u64 *scanned,
+		u64 *copied);
 void tess_disks_close(struct tess_sb *s);
 int tess_disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf, size_t len,
 		 bool write);

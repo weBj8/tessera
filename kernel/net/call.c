@@ -84,18 +84,21 @@ void tess_call_done(const struct tess_action *a)
 	}
 }
 
-static int nsd_call_once(u32 server, const u8 nsd_id[16], u32 op, u64 off,
-			 void *buf, size_t len, u64 *size)
+int tess_nsd_call_once(u32 server, const u8 nsd_id[16], u32 op, u64 off,
+		       void *buf, size_t len, u64 *size)
 {
 	struct tess_call c;
 	bool read = op == TESS_SERVE_READ;
+	bool sum = op == TESS_SERVE_SUM;
+	size_t recv = read ? len :
+		      sum ? DIV_ROUND_UP(len, TESS_SUM_CHUNK) * 8 : 0;
 	int err;
 
-	call_init(&c, read ? buf : NULL, read ? len : 0);
+	call_init(&c, recv ? buf : NULL, recv);
 	mutex_lock(&tm.lock);
 	call_add(&c);
 	err = tess_node_nsd_call(tm.node, c.cookie, server, nsd_id, op, off,
-				 read ? NULL : buf, len);
+				 read || sum ? NULL : buf, len);
 	if (err)
 		list_del_init(&c.list);
 	else
@@ -116,7 +119,8 @@ int tess_nsd_call(u32 server, const u8 nsd_id[16], u32 op, u64 off, void *buf,
 	int err;
 
 	for (;;) {
-		err = nsd_call_once(server, nsd_id, op, off, buf, len, size);
+		err = tess_nsd_call_once(server, nsd_id, op, off, buf, len,
+					 size);
 		if (err != -EAGAIN || waited >= TESS_RETRY_MS)
 			return err;
 		msleep(TESS_RETRY_STEP_MS);
@@ -221,6 +225,28 @@ static void tess_serve_work(struct work_struct *w)
 	case TESS_SERVE_INFO:
 		size = bdev_nr_bytes(bdev);
 		break;
+	case TESS_SERVE_SUM: {
+		size_t n = DIV_ROUND_UP(r->size, TESS_SUM_CHUNK) * 8;
+		void *data = kvmalloc(r->size, GFP_NOIO);
+		s64 got;
+
+		buf = kvmalloc(n, GFP_NOIO);
+		if (!data || !buf) {
+			kvfree(data);
+			err = -ENOMEM;
+			break;
+		}
+		err = tess_bdev_rw(bdev, r->off, data, r->size, false);
+		if (!err) {
+			got = tess_block_sums(data, r->size, buf, n);
+			if (got < 0)
+				err = got;
+			else
+				buf_len = got;
+		}
+		kvfree(data);
+		break;
+	}
 	default:
 		err = -EINVAL;
 	}
@@ -399,6 +425,8 @@ static int recover_once(const u8 fs_id[16], u32 node)
 	if (!s)
 		return -ENOMEM;
 	mutex_init(&s->lock);
+	mutex_init(&s->open_lock);
+	s->open_lock_init = true;
 	INIT_LIST_HEAD(&s->list);
 	mutex_lock(&tm.lock);
 	s->fs = tess_fs_open_recovery(tm.node, fs_id, node);

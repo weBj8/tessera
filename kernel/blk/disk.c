@@ -2,7 +2,9 @@
 /*
  * Disk access for a mount (§6.1, §11.5): opens each NSD of the file system
  * through its access path (a local block device, or the NSD protocol to
- * the disk's server) and executes the I/O queued by the Rust core.
+ * the disk's server) and executes the I/O queued by the Rust core. A disk
+ * of the file system is a mirror group of 1 to 3 NSDs (§10.6): writes go
+ * to every member that is up or recovering, reads to the first up one.
  *
  * Metadata I/O is synchronous and runs under the mount lock; it is small
  * and the core batches it per operation. Remote requests are split into
@@ -30,6 +32,7 @@ void tess_unlock(struct tess_sb *s)
 	mutex_unlock(&s->lock);
 }
 
+
 #define TESS_NSD_MAX (1 << 20)
 
 static struct tess_disk *get_disk(struct tess_sb *s, u32 disk)
@@ -39,24 +42,43 @@ static struct tess_disk *get_disk(struct tess_sb *s, u32 disk)
 	return &s->disks[disk - 1];
 }
 
-static struct block_device *disk_bdev(struct tess_sb *s, u32 disk)
+/* Current state of a member (follows MOUNT_PREPARE after the mount). */
+static u32 member_state(struct tess_sb *s, struct tess_member *m)
 {
-	struct tess_disk *d = get_disk(s, disk);
+	u32 st;
 
-	return d && d->bdev_file ? file_bdev(d->bdev_file) : NULL;
+	mutex_lock(&tm.lock);
+	st = tess_node_nsd_state(tm.node, s->fs_id, m->nsd_id);
+	mutex_unlock(&tm.lock);
+	/* A handle of a file system not prepared (mkfs) keeps its own. */
+	return st == TESS_STATE_UNKNOWN ? m->state0 : st;
 }
 
-static int nsd_rw(struct tess_disk *d, u64 off, void *buf, size_t len,
-		  bool write)
+/* Transient failures of a member's server are retried this long, unless
+ * the member is declared down meanwhile (its mirrors carry on). */
+#define TESS_MEMBER_RETRY_MS 30000
+
+static int nsd_rw(struct tess_sb *s, struct tess_member *m, u64 off,
+		  void *buf, size_t len, bool write)
 {
 	u8 *p = buf;
 
 	while (len) {
 		size_t n = min_t(size_t, len, TESS_NSD_MAX);
-		int err = tess_nsd_call(d->server, d->nsd_id,
-					write ? TESS_SERVE_WRITE : TESS_SERVE_READ,
-					off, p, n, NULL);
+		unsigned int waited = 0;
+		int err;
 
+		for (;;) {
+			err = tess_nsd_call_once(m->server, m->nsd_id,
+						 write ? TESS_SERVE_WRITE :
+							 TESS_SERVE_READ,
+						 off, p, n, NULL);
+			if (err != -EAGAIN || waited >= TESS_MEMBER_RETRY_MS ||
+			    (s && member_state(s, m) == TESS_DISK_DOWN))
+				break;
+			msleep(100);
+			waited += 100;
+		}
 		if (err)
 			return err;
 		p += n;
@@ -108,12 +130,57 @@ int tess_bdev_rw(struct block_device *bdev, u64 off, void *buf, size_t len,
 	return 0;
 }
 
+static int member_rw_s(struct tess_sb *s, struct tess_member *m, u64 off,
+		       void *buf, size_t len, bool write)
+{
+	if (m->bdev_file)
+		return tess_bdev_rw(file_bdev(m->bdev_file), off, buf, len, write);
+	return nsd_rw(s, m, off, buf, len, write);
+}
+
+static int member_rw(struct tess_member *m, u64 off, void *buf, size_t len,
+		     bool write)
+{
+	return member_rw_s(NULL, m, off, buf, len, write);
+}
+
+static int open_member(struct tess_sb *s, struct tess_disk *d, u32 i,
+		       char *path);
+
+/* A member that is up or recovering but not opened yet (it was down at
+ * mount time): open it now. */
+static void reopen_member(struct tess_sb *s, struct tess_disk *d, u32 i)
+{
+	char *path;
+
+	if (READ_ONCE(d->m[i].opened))
+		return;
+	path = kmalloc(PATH_MAX, GFP_NOIO);
+	if (!path)
+		return;
+	mutex_lock(&s->open_lock);
+	if (!d->m[i].opened && !open_member(s, d, i, path))
+		pr_info("tessera: disk %u member %u is back\n", d->index, i);
+	mutex_unlock(&s->open_lock);
+	kfree(path);
+}
+
+/*
+ * I/O on logical disk `disk` (§10.6). Reads go to the first up member,
+ * then to the others on failure. Writes go to every member that is up or
+ * recovering, and succeed if at least one up member took them (a member
+ * that misses a write is resynchronized before it is read again). An I/O
+ * disk number with a member selector (labels) addresses one member only.
+ */
 int tess_disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf, size_t len,
 		 bool write)
 {
-	struct tess_disk *d = get_disk(s, disk);
-	int err;
+	struct tess_disk *d;
+	int sel, err, first_err = -EIO;
+	bool done = false;
+	u32 i;
 
+	d = get_disk(s, tess_split_disk(disk, &sel));
 	if (!d)
 		return -ENODEV;
 	if (READ_ONCE(s->expelled))
@@ -121,14 +188,38 @@ int tess_disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf, size_t len,
 	err = tess_lease_wait();
 	if (err)
 		return err;
-	if (!d->bdev_file)
-		return nsd_rw(d, off, buf, len, write);
-	return tess_bdev_rw(file_bdev(d->bdev_file), off, buf, len, write);
+	if (sel >= 0) {
+		if (sel >= d->n)
+			return -ENODEV;
+		return member_rw(&d->m[sel], off, buf, len, write);
+	}
+	for (i = 0; i < d->n; i++) {
+		struct tess_member *m = &d->m[i];
+		u32 st = member_state(s, m);
+
+		if (st == TESS_DISK_DOWN || (!write && st != TESS_DISK_UP))
+			continue;
+		reopen_member(s, d, i);
+		if (!READ_ONCE(m->opened))
+			continue;
+		err = member_rw_s(d->n > 1 ? s : NULL, m, off, buf, len, write);
+		if (!err && !write)
+			return 0;
+		if (!err && st == TESS_DISK_UP)
+			done = true;
+		if (err) {
+			pr_warn_ratelimited("tessera: disk %u member %u: %s at %llu failed: %d\n",
+					    d->index, i, write ? "write" : "read",
+					    off, err);
+			if (first_err == -EIO)
+				first_err = err;
+		}
+	}
+	return done ? 0 : first_err;
 }
 
 static int disk_zero(struct tess_sb *s, u32 disk, u64 off, u64 len)
 {
-	struct block_device *bdev = disk_bdev(s, disk);
 	u64 start = round_down(off, SECTOR_SIZE);
 	u64 end = round_up(off + len, SECTOR_SIZE);
 	u8 *buf;
@@ -136,16 +227,8 @@ static int disk_zero(struct tess_sb *s, u32 disk, u64 off, u64 len)
 
 	if (!get_disk(s, disk))
 		return -ENODEV;
-	if (READ_ONCE(s->expelled))
-		return -EIO;
-	err = tess_lease_wait();
-	if (err)
-		return err;
-	if (bdev && start == off && end == off + len)
-		return blkdev_issue_zeroout(bdev, off >> SECTOR_SHIFT,
-					    len >> SECTOR_SHIFT, GFP_NOIO, 0);
 	if (start == off && end == off + len) {
-		/* Remote: write zeroes in bounded pieces. */
+		/* Zeroes in bounded pieces, through every mirror. */
 		u64 step = min_t(u64, len, TESS_NSD_MAX);
 
 		buf = kvzalloc(step, GFP_NOIO);
@@ -173,8 +256,10 @@ static int disk_zero(struct tess_sb *s, u32 disk, u64 off, u64 len)
 
 static int disk_flush(struct tess_sb *s, u32 disk)
 {
-	struct tess_disk *d = get_disk(s, disk);
-	int err;
+	struct tess_disk *d = get_disk(s, tess_split_disk(disk, &(int){ 0 }));
+	bool done = false;
+	int err, first_err = -EIO;
+	u32 i;
 
 	if (!d)
 		return -ENODEV;
@@ -183,10 +268,22 @@ static int disk_flush(struct tess_sb *s, u32 disk)
 	err = tess_lease_wait();
 	if (err)
 		return err;
-	if (!d->bdev_file)
-		return tess_nsd_call(d->server, d->nsd_id, TESS_SERVE_FLUSH, 0,
-				     NULL, 0, NULL);
-	return blkdev_issue_flush(file_bdev(d->bdev_file));
+	for (i = 0; i < d->n; i++) {
+		struct tess_member *m = &d->m[i];
+		u32 st = member_state(s, m);
+
+		if (st == TESS_DISK_DOWN || !READ_ONCE(m->opened))
+			continue;
+		err = m->bdev_file ?
+			blkdev_issue_flush(file_bdev(m->bdev_file)) :
+			tess_nsd_call(m->server, m->nsd_id, TESS_SERVE_FLUSH,
+				      0, NULL, 0, NULL);
+		if (!err && st == TESS_DISK_UP)
+			done = true;
+		else if (err && first_err == -EIO)
+			first_err = err;
+	}
+	return done ? 0 : first_err;
 }
 
 /* Execute queued I/O in order. After a failure the rest is discarded. */
@@ -238,10 +335,12 @@ int tess_drain(struct tess_sb *s)
 	return err;
 }
 
-/* Read both label copies of disk `d` and check them against the request. */
-static int disk_check_label(struct tess_sb *s, struct tess_disk *d, u64 size)
+/* Read both label copies of member `i` of `d` and check them. */
+static int member_check_label(struct tess_sb *s, struct tess_disk *d, u32 i,
+			      u64 size)
 {
-	u64 offs[2];
+	struct tess_member *m = &d->m[i];
+	u64 offs[2], ds;
 	u8 *lab;
 	int err;
 
@@ -251,57 +350,79 @@ static int disk_check_label(struct tess_sb *s, struct tess_disk *d, u64 size)
 	lab = kmalloc(2 * TESS_LABEL_SIZE, GFP_KERNEL);
 	if (!lab)
 		return -ENOMEM;
-	err = tess_disk_rw(s, d->index, offs[0], lab, TESS_LABEL_SIZE, false);
+	err = member_rw(m, offs[0], lab, TESS_LABEL_SIZE, false);
 	if (!err)
-		err = tess_disk_rw(s, d->index, offs[1], lab + TESS_LABEL_SIZE,
-				   TESS_LABEL_SIZE, false);
-	if (!err)
-		err = tess_fs_disk_label(s->fs, d->index, lab,
+		err = member_rw(m, offs[1], lab + TESS_LABEL_SIZE,
+				TESS_LABEL_SIZE, false);
+	if (!err && s->mounted_once)
+		/* After the mount: check against the file system only. */
+		err = tess_label_verify(lab, lab + TESS_LABEL_SIZE, m->nsd_id,
+					s->fs_id, d->index, &ds);
+	else if (!err)
+		err = tess_fs_disk_label(s->fs, d->index, i, lab,
 					 lab + TESS_LABEL_SIZE);
 	kfree(lab);
 	if (err)
-		pr_err("tessera: label of disk %u does not match: %d\n",
-		       d->index, err);
+		pr_err("tessera: label of disk %u member %u does not match: %d\n",
+		       d->index, i, err);
 	return err;
 }
 
-static int disk_open(struct tess_sb *s, struct tess_disk *d, char *path)
+static int open_member(struct tess_sb *s, struct tess_disk *d, u32 i,
+		       char *path)
 {
+	struct tess_member *m = &d->m[i];
 	struct file *bf;
 	u64 size;
 	int n, err;
 
-	d->server = tess_fs_disk_server(s->fs, d->index);
-	n = tess_fs_disk_path(s->fs, d->index, path, PATH_MAX - 1);
+	n = tess_fs_disk_path(s->fs, d->index, i, path, PATH_MAX - 1);
 	if (n < 0)
 		return n;
 	if (n == 0) {
 		/* Remote: the NSD protocol to the disk's server (§11.5). */
-		err = tess_nsd_call(d->server, d->nsd_id, TESS_SERVE_INFO, 0,
-				    NULL, 0, &size);
+		err = tess_nsd_call_once(m->server, m->nsd_id, TESS_SERVE_INFO,
+					 0, NULL, 0, &size);
 		if (err) {
-			pr_err("tessera: disk %u: server %u: %d\n", d->index,
-			       d->server, err);
+			pr_err("tessera: disk %u member %u: server %u: %d\n",
+			       d->index, i, m->server, err);
 			return err;
 		}
-		return disk_check_label(s, d, size);
+		err = member_check_label(s, d, i, size);
+	} else {
+		path[n] = 0;
+		/* One holder for every mount and recovery handle of this
+		 * module. */
+		bf = bdev_file_open_by_path(path,
+					    BLK_OPEN_READ | BLK_OPEN_WRITE,
+					    &tm, NULL);
+		if (IS_ERR(bf)) {
+			pr_err("tessera: cannot open %s: %ld\n", path,
+			       PTR_ERR(bf));
+			return PTR_ERR(bf);
+		}
+		m->bdev_file = bf;
+		err = member_check_label(s, d, i,
+					 bdev_nr_bytes(file_bdev(bf)));
+		if (err) {
+			bdev_fput(bf);
+			m->bdev_file = NULL;
+		}
 	}
-	path[n] = 0;
-	/* One holder for every mount and recovery handle of this module. */
-	bf = bdev_file_open_by_path(path, BLK_OPEN_READ | BLK_OPEN_WRITE, &tm,
-				    NULL);
-	if (IS_ERR(bf)) {
-		pr_err("tessera: cannot open %s: %ld\n", path, PTR_ERR(bf));
-		return PTR_ERR(bf);
-	}
-	d->bdev_file = bf;
-	return disk_check_label(s, d, bdev_nr_bytes(file_bdev(bf)));
+	if (!err)
+		WRITE_ONCE(m->opened, true);
+	return err;
 }
 
+/*
+ * Open every member of every disk. A member that is down, or cannot be
+ * opened while another member of its disk is up and opened, is skipped:
+ * the disk works on its other copies.
+ */
 int tess_disks_open(struct tess_sb *s)
 {
 	char *path;
-	u32 i;
+	u32 i, j;
 	int err = 0;
 
 	s->n_disks = tess_fs_n_disks(s->fs);
@@ -311,12 +432,37 @@ int tess_disks_open(struct tess_sb *s)
 		kfree(path);
 		return -ENOMEM;
 	}
+	if (!s->open_lock_init) {
+		mutex_init(&s->open_lock);
+		s->open_lock_init = true;
+	}
 	for (i = 0; i < s->n_disks && !err; i++) {
 		struct tess_disk *d = &s->disks[i];
+		bool any = false;
 
 		d->index = i + 1;
-		tess_fs_disk_nsd(s->fs, d->index, d->nsd_id);
-		err = disk_open(s, d, path);
+		d->n = min_t(u32, tess_fs_n_members(s->fs, d->index),
+			     TESS_MAX_MIRRORS);
+		for (j = 0; j < d->n; j++) {
+			struct tess_member *m = &d->m[j];
+
+			tess_fs_disk_nsd(s->fs, d->index, j, m->nsd_id);
+			m->server = tess_fs_disk_server(s->fs, d->index, j);
+			m->state0 = tess_fs_member_state(s->fs, d->index, j);
+		}
+		for (j = 0; j < d->n; j++) {
+			u32 st = member_state(s, &d->m[j]);
+
+			if (st == TESS_DISK_DOWN)
+				continue;
+			if (!open_member(s, d, j, path) && st == TESS_DISK_UP)
+				any = true;
+		}
+		if (!any) {
+			pr_err("tessera: disk %u has no usable copy\n",
+			       d->index);
+			err = -EIO;
+		}
 	}
 	kfree(path);
 	return err;
@@ -324,11 +470,121 @@ int tess_disks_open(struct tess_sb *s)
 
 void tess_disks_close(struct tess_sb *s)
 {
-	u32 i;
+	u32 i, j;
 
 	for (i = 0; s->disks && i < s->n_disks; i++)
-		if (s->disks[i].bdev_file)
-			bdev_fput(s->disks[i].bdev_file);
+		for (j = 0; j < s->disks[i].n; j++)
+			if (s->disks[i].m[j].bdev_file)
+				bdev_fput(s->disks[i].m[j].bdev_file);
 	kfree(s->disks);
 	s->disks = NULL;
+}
+
+/* ---- mirror resync (§14.2) ---------------------------------------------- */
+
+#define TESS_RESYNC_STEP (1 << 20)
+
+static int member_sums(struct tess_member *m, u64 off, u8 *data, size_t len,
+		       u8 *sums)
+{
+	s64 n;
+	int err;
+
+	if (!m->bdev_file)
+		return tess_nsd_call(m->server, m->nsd_id, TESS_SERVE_SUM,
+				     off, sums, len, NULL);
+	err = tess_bdev_rw(file_bdev(m->bdev_file), off, data, len, false);
+	if (err)
+		return err;
+	n = tess_block_sums(data, len, sums,
+			    DIV_ROUND_UP(len, TESS_SUM_CHUNK) * 8);
+	return n < 0 ? n : 0;
+}
+
+/*
+ * Make member `member` of disk `index` equal to an up member. Writers
+ * already write to it (it is `recovering`), so a chunk copied here can
+ * only be changed afterwards by a write that also reaches it. Chunks are
+ * compared by checksum first; passes repeat until one copies nothing.
+ */
+int tess_resync(struct tess_sb *s, u32 index, u32 member, u64 *scanned,
+		u64 *copied)
+{
+	struct tess_disk *d = get_disk(s, index);
+	struct tess_member *src = NULL, *dst;
+	u8 *a = NULL, *b = NULL, *sa = NULL, *sb = NULL;
+	u64 start, end, off;
+	int pass, err = 0;
+	bool dirty;
+	u32 i;
+
+	if (!d || member >= d->n)
+		return -EINVAL;
+	dst = &d->m[member];
+	reopen_member(s, d, member);
+	if (!dst->opened)
+		return -EIO;
+	for (i = 0; i < d->n && !src; i++)
+		if (i != member && d->m[i].opened &&
+		    member_state(s, &d->m[i]) == TESS_DISK_UP)
+			src = &d->m[i];
+	if (!src)
+		return -EIO;
+	err = tess_fs_data_range(s->fs, index, &start, &end);
+	if (err)
+		return err;
+	a = kvmalloc(TESS_RESYNC_STEP, GFP_KERNEL);
+	b = kvmalloc(TESS_RESYNC_STEP, GFP_KERNEL);
+	sa = kmalloc(TESS_RESYNC_STEP / TESS_SUM_CHUNK * 8, GFP_KERNEL);
+	sb = kmalloc(TESS_RESYNC_STEP / TESS_SUM_CHUNK * 8, GFP_KERNEL);
+	if (!a || !b || !sa || !sb) {
+		err = -ENOMEM;
+		goto out;
+	}
+	*scanned = *copied = 0;
+	for (pass = 0; pass < 5; pass++) {
+		dirty = false;
+		for (off = start; off < end && !err; off += TESS_RESYNC_STEP) {
+			size_t len = min_t(u64, TESS_RESYNC_STEP, end - off);
+			size_t c, nc = DIV_ROUND_UP(len, TESS_SUM_CHUNK);
+
+			if (fatal_signal_pending(current)) {
+				err = -EINTR;
+				break;
+			}
+			err = tess_lease_wait();
+			if (!err)
+				err = member_sums(src, off, a, len, sa);
+			if (!err)
+				err = member_sums(dst, off, b, len, sb);
+			if (err)
+				break;
+			if (pass == 0)
+				*scanned += len;
+			for (c = 0; c < nc && !err; c++) {
+				u64 o = off + c * TESS_SUM_CHUNK;
+				size_t n = min_t(u64, TESS_SUM_CHUNK, off + len - o);
+
+				if (!memcmp(sa + c * 8, sb + c * 8, 8))
+					continue;
+				dirty = true;
+				/* A write racing with this copy can leave the
+				 * old content on dst; the next pass sees it. */
+				err = member_rw(src, o, a, n, false);
+				if (!err)
+					err = member_rw(dst, o, a, n, true);
+				*copied += n;
+			}
+		}
+		if (err || !dirty)
+			break;
+	}
+	if (!err && dirty)
+		err = -EAGAIN;	/* still changing after 5 passes */
+out:
+	kvfree(a);
+	kvfree(b);
+	kfree(sa);
+	kfree(sb);
+	return err;
 }

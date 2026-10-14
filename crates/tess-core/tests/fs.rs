@@ -54,12 +54,12 @@ impl Disks {
         match r {
             IoReq::Read { loc, len } => Some((loc, self.read(loc, len as usize))),
             IoReq::Write { loc, data } => {
-                let d = &mut self.data[loc.disk as usize - 1];
+                let d = &mut self.data[tess_core::fs::split_disk(loc.disk).0 as usize - 1];
                 d[loc.off as usize..loc.off as usize + data.len()].copy_from_slice(&data);
                 None
             }
             IoReq::Zero { loc, len } => {
-                let d = &mut self.data[loc.disk as usize - 1];
+                let d = &mut self.data[tess_core::fs::split_disk(loc.disk).0 as usize - 1];
                 d[loc.off as usize..(loc.off + len) as usize].fill(0);
                 None
             }
@@ -68,7 +68,9 @@ impl Disks {
     }
 
     fn read(&self, loc: Loc, len: usize) -> Vec<u8> {
-        self.data[loc.disk as usize - 1][loc.off as usize..loc.off as usize + len].to_vec()
+        self.data[tess_core::fs::split_disk(loc.disk).0 as usize - 1]
+            [loc.off as usize..loc.off as usize + len]
+            .to_vec()
     }
 
     fn mkfs(&mut self, slots: u32) -> [u8; 16] {
@@ -78,10 +80,7 @@ impl Disks {
             .labels
             .iter()
             .enumerate()
-            .map(|(i, l)| MkfsDisk {
-                label: *l,
-                fg: i as u32 + 1,
-            })
+            .map(|(i, l)| MkfsDisk::new(*l, i as u32 + 1))
             .collect();
         for r in mkfs(&p, &disks).unwrap() {
             assert!(self.exec(r).is_none());

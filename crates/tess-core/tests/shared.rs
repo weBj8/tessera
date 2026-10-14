@@ -63,10 +63,7 @@ impl Cluster {
             .labels
             .iter()
             .enumerate()
-            .map(|(i, l)| MkfsDisk {
-                label: *l,
-                fg: i as u32 + 1,
-            })
+            .map(|(i, l)| MkfsDisk::new(*l, i as u32 + 1))
             .collect();
         for r in mkfs(&p, &md).unwrap() {
             c.exec(r);
@@ -94,19 +91,19 @@ impl Cluster {
     fn exec(&mut self, r: IoReq) -> Option<(Loc, Vec<u8>)> {
         match r {
             IoReq::Read { loc, len } => {
-                let d = &self.disks[loc.disk as usize - 1];
+                let d = &self.disks[tess_core::fs::split_disk(loc.disk).0 as usize - 1];
                 Some((
                     loc,
                     d[loc.off as usize..loc.off as usize + len as usize].to_vec(),
                 ))
             }
             IoReq::Write { loc, data } => {
-                let d = &mut self.disks[loc.disk as usize - 1];
+                let d = &mut self.disks[tess_core::fs::split_disk(loc.disk).0 as usize - 1];
                 d[loc.off as usize..loc.off as usize + data.len()].copy_from_slice(&data);
                 None
             }
             IoReq::Zero { loc, len } => {
-                let d = &mut self.disks[loc.disk as usize - 1];
+                let d = &mut self.disks[tess_core::fs::split_disk(loc.disk).0 as usize - 1];
                 d[loc.off as usize..(loc.off + len) as usize].fill(0);
                 None
             }
@@ -298,6 +295,26 @@ impl Rng {
     fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
+}
+
+#[test]
+fn neighbour_records_of_system_inodes_stay_coherent() {
+    // User inodes start at a record unit boundary: the unit of the last
+    // system inode (the alloc map, read by every node all the time) holds
+    // no user inode, so changing users' inodes never revokes it.
+    let mut c = Cluster::new(2);
+    let n = NewInode {
+        mode: mode::S_IFREG | 0o644,
+        ..NewInode::default()
+    };
+    // Node 1 caches the unit first (allocating reads the alloc map).
+    c.create(1, ROOT, "warm", mode::S_IFREG | 0o644).unwrap();
+    // Node 0 creates in its own (first) inode region.
+    let a = c.op(0, |f| f.create(ROOT, b"first", n, now())).unwrap();
+    assert_eq!(a.ino, 66, "first user inode");
+    assert_eq!(c.lookup(1, ROOT, "first"), Some(a.ino));
+    let b = c.op(1, |f| f.getattr(a.ino)).unwrap();
+    assert_eq!(b.generation, a.generation);
 }
 
 #[test]

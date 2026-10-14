@@ -100,6 +100,12 @@ pub const TESS_SERVE_READ: u32 = 1;
 pub const TESS_SERVE_WRITE: u32 = 2;
 pub const TESS_SERVE_FLUSH: u32 = 3;
 pub const TESS_SERVE_INFO: u32 = 4;
+/// Checksums of a range ([`tess_block_sums`]): `size` bytes at `off`;
+/// the reply carries 8 bytes per [`TESS_SUM_CHUNK`].
+pub const TESS_SERVE_SUM: u32 = 5;
+/// Bytes per checksum of [`tess_block_sums`].
+pub const TESS_SUM_CHUNK: usize = 65536;
+const _: () = assert!(TESS_SUM_CHUNK == tess_core::svc::SUM_CHUNK);
 
 /// Errors returned by entry points (negated errno values).
 pub const TESS_EINVAL: i32 = -22;
@@ -355,6 +361,28 @@ pub unsafe extern "C" fn tess_lease_parse(
     }
 }
 
+/// Checksums of `data[..len]` (8 bytes per [`TESS_SUM_CHUNK`]) into
+/// `out` (`cap` bytes); returns the bytes written or a negative errno.
+///
+/// # Safety
+/// `data` readable for `len` bytes; `out` writable for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_block_sums(
+    data: *const u8,
+    len: usize,
+    out: *mut u8,
+    cap: usize,
+) -> i64 {
+    // SAFETY: caller contract.
+    let s = tess_core::svc::block_sums(unsafe { slice(data, len) });
+    if s.len() > cap || out.is_null() {
+        return i64::from(TESS_EINVAL);
+    }
+    // SAFETY: `out` is writable for `cap >= s.len()` bytes.
+    unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), out, s.len()) };
+    s.len() as i64
+}
+
 /// TCP port this node listens on, 0 before the first membership.
 ///
 /// # Safety
@@ -599,6 +627,7 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
                 ServeOp::Write => TESS_SERVE_WRITE,
                 ServeOp::Flush => TESS_SERVE_FLUSH,
                 ServeOp::Info => TESS_SERVE_INFO,
+                ServeOp::Sum => TESS_SERVE_SUM,
             };
             r.nsd = nsd as u32;
             r.off = off;

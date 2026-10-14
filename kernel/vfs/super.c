@@ -151,6 +151,8 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	INIT_LIST_HEAD(&s->list);
 	init_waitqueue_head(&s->refs_wq);
 	s->sb = sb;
+	mutex_init(&s->open_lock);
+	s->open_lock_init = true;
 	mutex_lock(&tm.lock);
 	s->fs = tess_fs_open(tm.node, fc->source, strlen(fc->source));
 	mutex_unlock(&tm.lock);
@@ -205,6 +207,9 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (!sb->s_root)
 		return -ENOMEM;
 	s->mounted = true;
+	/* Members opened from now on are checked against the file system
+	 * only (the core has verified the labels). */
+	WRITE_ONCE(s->mounted_once, true);
 	queue_delayed_work(tm.wq, &s->sync_work, TESS_SYNC_INTERVAL);
 	pr_info("tessera: mounted %s, block size %llu, %u disks\n", fc->source,
 		s->block_size, s->n_disks);

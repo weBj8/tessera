@@ -15,7 +15,7 @@ use clap::{Parser, Subcommand};
 mod disk;
 use tess_proto::ctl::{Mkfs, MkfsDisk as CtlMkfsDisk, PeerState};
 use tesserad::api::Client;
-use tesserad::config::{self, ClusterConfig, FsConfig, NsdConfig, hex};
+use tesserad::config::{self, ClusterConfig, FsConfig, NsdConfig, NsdState, hex};
 use tesserad::genl::Module;
 use tesserad::proto;
 
@@ -63,6 +63,11 @@ enum NsdCmd {
     },
     /// List NSDs.
     List,
+    /// Stop using an NSD: its mirror copies carry on without it (§6.4).
+    Stop { name: String },
+    /// Bring an NSD back: copy what changed from its mirror (resync), then
+    /// use it again (§6.4, §14.2).
+    Start { name: String },
 }
 
 #[derive(Subcommand)]
@@ -71,6 +76,8 @@ enum FsCmd {
     /// kernel module formats it.
     Create {
         name: String,
+        /// One disk: an NSD name, or `a+b[+c]` for NSDs on different nodes
+        /// that hold mirror copies (§10.6).
         #[arg(long = "nsd", required = true)]
         nsds: Vec<String>,
         /// Log slots (at least the number of nodes that will mount).
@@ -142,6 +149,26 @@ enum NodeCmd {
 
 fn parse_ep(s: &str) -> Result<SocketAddrV4, String> {
     config::parse_endpoint(s).map_err(|e| e.to_string())
+}
+
+/// Wait until the local module installed configuration `epoch` (or a
+/// newer one), plus a margin for the other nodes. A node that lags anyway
+/// is caught by the resync's final verification pass, and NSD servers
+/// refuse its requests until it catches up.
+fn wait_epoch(api: &Client, epoch: u64) -> Res {
+    let t = std::time::Instant::now();
+    loop {
+        let s = api.status()?;
+        let m = Module::open()?.status()?;
+        if s.epoch >= epoch && m.epoch >= epoch {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            return Ok(());
+        }
+        if t.elapsed() > std::time::Duration::from_secs(60) {
+            return Err(format!("modules did not install epoch {epoch}").into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
 
 fn hostname() -> std::io::Result<String> {
@@ -262,6 +289,7 @@ fn run(cli: Cli) -> Res {
             let id = random_id()?;
             disk::label(&device, c.cluster_id()?, id, force)?;
             let d = NsdConfig {
+                state: NsdState::Up,
                 name: name.clone(),
                 id: hex(&id),
                 server: host,
@@ -274,15 +302,81 @@ fn run(cli: Cli) -> Res {
         Cmd::Nsd(NsdCmd::List) => {
             let c = api.require()?;
             println!(
-                "{:<12} {:<20} {:>3}  {:<32} DEVICE",
-                "NAME", "SERVER", "FG", "ID"
+                "{:<12} {:<20} {:>3}  {:<10} {:<32} DEVICE",
+                "NAME", "SERVER", "FG", "STATE", "ID"
             );
             for d in &c.nsds {
                 println!(
-                    "{:<12} {:<20} {:>3}  {:<32} {}",
-                    d.name, d.server, d.fg, d.id, d.device
+                    "{:<12} {:<20} {:>3}  {:<10} {:<32} {}",
+                    d.name,
+                    d.server,
+                    d.fg,
+                    format!("{:?}", d.state).to_lowercase(),
+                    d.id,
+                    d.device
                 );
             }
+        }
+        Cmd::Nsd(NsdCmd::Stop { name }) => {
+            let (_, c) = api.update(|c| {
+                let d = c
+                    .nsds
+                    .iter_mut()
+                    .find(|d| d.name == name)
+                    .ok_or("no such NSD")?;
+                d.state = NsdState::Down;
+                c.validate()?;
+                Ok(())
+            })?;
+            println!("NSD {name} is down, epoch {}", c.cluster.epoch);
+        }
+        Cmd::Nsd(NsdCmd::Start { name }) => {
+            // Written from now on, read only after the resync.
+            let (_, c) = api.update(|c| {
+                let d = c
+                    .nsds
+                    .iter_mut()
+                    .find(|d| d.name == name)
+                    .ok_or("no such NSD")?;
+                if d.state == NsdState::Up {
+                    return Err("NSD is up".into());
+                }
+                d.state = NsdState::Recovering;
+                Ok(())
+            })?;
+            println!("NSD {name} is recovering, epoch {}", c.cluster.epoch);
+            // Every module must have the new state before the copy starts,
+            // or a writer could skip the disk behind the copy.
+            wait_epoch(&api, c.cluster.epoch)?;
+            for f in c.filesystems.iter() {
+                for (i, g) in f.groups().iter().enumerate() {
+                    if let Some(m) = g.iter().position(|n| *n == name) {
+                        let t = std::time::Instant::now();
+                        let r = Module::open()?.resync(&tess_proto::ctl::Resync {
+                            fs_name: tess_proto::wire::Bytes(f.name.clone().into_bytes()),
+                            index: i as u32 + 1,
+                            member: m as u8,
+                        })?;
+                        println!(
+                            "resynced {name} in {}: {} of {} MiB differed, {:.1} s",
+                            f.name,
+                            r.copied >> 20,
+                            r.scanned >> 20,
+                            t.elapsed().as_secs_f64()
+                        );
+                    }
+                }
+            }
+            let (_, c) = api.update(|c| {
+                let d = c
+                    .nsds
+                    .iter_mut()
+                    .find(|d| d.name == name)
+                    .ok_or("no such NSD")?;
+                d.state = NsdState::Up;
+                Ok(())
+            })?;
+            println!("NSD {name} is up, epoch {}", c.cluster.epoch);
         }
         Cmd::Fs(FsCmd::Create {
             name,
@@ -318,7 +412,12 @@ fn run(cli: Cli) -> Res {
                 .id;
             let prep = next.mount_prepare(&f, me)?;
             let mut disks = Vec::new();
-            for (d, n) in prep.disks.iter().zip(&nsds) {
+            let groups = f.groups();
+            for d in &prep.disks {
+                let n = groups
+                    .get(d.index as usize - 1)
+                    .and_then(|g| g.get(usize::from(d.member)))
+                    .ok_or("bad disk list")?;
                 disks.push(CtlMkfsDisk {
                     disk: d.clone(),
                     fg: c.nsd(n)?.fg,
@@ -333,6 +432,7 @@ fn run(cli: Cli) -> Res {
                 log_slots: slots,
                 journal_bytes: journal_mib << 20,
                 now_ns: now_ns(),
+                replicas: f.replicas() as u8,
                 disks,
             };
             Module::open()?.mkfs(&req)?;

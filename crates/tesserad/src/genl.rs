@@ -23,6 +23,7 @@ pub enum Cmd {
     SetNsds = 5,
     SetLease = 6,
     Expel = 7,
+    Resync = 8,
 }
 impl neli::consts::genl::Cmd for Cmd {}
 
@@ -42,6 +43,7 @@ const _: () = assert!(
         && genl::CMD_SET_NSDS == 5
         && genl::CMD_SET_LEASE == 6
         && genl::CMD_EXPEL == 7
+        && genl::CMD_RESYNC == 8
 );
 const _: () = assert!(genl::ATTR_BLOB == 1);
 
@@ -126,6 +128,14 @@ impl Module {
     pub fn expel(&self) -> Result<(), Err> {
         self.call(Cmd::Expel, None)?;
         Ok(())
+    }
+
+    /// Resynchronize a mirror member (§14.2); returns when done.
+    pub fn resync(&self, r: &tess_proto::ctl::Resync) -> Result<tess_proto::ctl::ResyncDone, Err> {
+        let blob = self
+            .call(Cmd::Resync, Some(r.to_vec()?))?
+            .ok_or("RESYNC reply without payload")?;
+        Ok(tess_proto::ctl::ResyncDone::from_slice(&blob)?)
     }
 
     pub fn status(&self) -> Result<NodeStatus, Err> {

@@ -216,7 +216,12 @@ impl Ctx<'_> {
         for i in 0..self.alloc.ino_regions.len() {
             let r = *self.alloc.ino_regions.get(i).ok_or(FsError::Corrupt)?;
             let (a, exp) = self.ino_map(r)?;
-            let from = (u64::from(r) * u64::from(INOS_PER_REGION)).max(sysino::FIRST_USER);
+            // User inodes never share a record unit with system inodes:
+            // every node reads those, so a shared unit would bounce
+            // between nodes on every change of the user inode.
+            let per_unit = (self.geo.sub_size() / self.geo.inode_size as u64).max(1);
+            let first_user = sysino::FIRST_USER.div_ceil(per_unit) * per_unit;
+            let from = (u64::from(r) * u64::from(INOS_PER_REGION)).max(first_user);
             if let Some(ino) = InoMapRef::new(self.block(a, &exp)?)?.find_free(from) {
                 self.block_mut(a, &exp, |pl| Ok(InoMap::new(pl)?.set(ino, InoState::Used)?))?;
                 return Ok(ino);

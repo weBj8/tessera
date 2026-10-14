@@ -36,6 +36,27 @@ pub enum ServeOp {
     Flush,
     /// Report the device size.
     Info,
+    /// Checksum the range ([`block_sums`]).
+    Sum,
+}
+
+/// Bytes covered by one checksum of [`block_sums`].
+pub const SUM_CHUNK: usize = 64 << 10;
+
+/// One 8-byte checksum per [`SUM_CHUNK`] of `data` (the last may be
+/// short): crc32c and FNV-1a, so an accidental match needs both to
+/// collide.
+pub fn block_sums(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len().div_ceil(SUM_CHUNK) * 8);
+    for c in data.chunks(SUM_CHUNK) {
+        let mut fnv: u32 = 0x811c_9dc5;
+        for b in c {
+            fnv = (fnv ^ u32::from(*b)).wrapping_mul(0x0100_0193);
+        }
+        out.extend_from_slice(&crc32c(c).to_le_bytes());
+        out.extend_from_slice(&fnv.to_le_bytes());
+    }
+    out
 }
 
 /// Output for the embedder.
@@ -211,12 +232,7 @@ impl Services {
             }
         }
         let known = |f: &[u8; 16]| roles.iter().any(|r| r.fs_id == *f);
-        let gone: Vec<[u8; 16]> = self
-            .serving
-            .iter()
-            .filter(|f| !known(f))
-            .copied()
-            .collect();
+        let gone: Vec<[u8; 16]> = self.serving.iter().filter(|f| !known(f)).copied().collect();
         for f in gone {
             self.serving.remove(&f);
             self.ts.forget_fs(&f);
@@ -470,6 +486,9 @@ impl Services {
             }
             (Body::NsdFlush(m), _) => self.serve(&r, ServeOp::Flush, m.nsd_id, 0, 0, Vec::new()),
             (Body::NsdInfo(m), _) => self.serve(&r, ServeOp::Info, m.nsd_id, 0, 0, Vec::new()),
+            (Body::NsdSum(m), _) => {
+                self.serve(&r, ServeOp::Sum, m.nsd_id, m.sector, m.nsect, Vec::new())
+            }
             _ => self.reply_err(&r, TessErr::Proto),
         }
     }
@@ -523,6 +542,7 @@ impl Services {
                 ServeOp::Write => Op::NsdWrite,
                 ServeOp::Flush => Op::NsdFlush,
                 ServeOp::Info => Op::NsdInfo,
+                ServeOp::Sum => Op::NsdSum,
             };
             let (svc, code) = o.code();
             self.node.reply(from, xid, svc, code, status, &[], &[]);
@@ -543,6 +563,14 @@ impl Services {
                 &[][..],
             ),
             ServeOp::Flush => (Body::NsdFlushReply(Empty {}), &[][..]),
+            // `data` holds the sums the embedder computed.
+            ServeOp::Sum => (
+                Body::NsdSumReply(NsdReadReply {
+                    len: data.len() as u32,
+                    crc32c: crc32c(data),
+                }),
+                data,
+            ),
             ServeOp::Info => (
                 Body::NsdInfoReply(NsdInfoReply {
                     size,
@@ -586,6 +614,17 @@ impl Services {
             nsect: (u64::from(len) / SECTOR) as u32,
             class: IoClass::Meta,
             data: DataLoc::Tcp,
+        });
+        self.nsd_call(cookie, server, body, &[]);
+    }
+
+    /// Checksums ([`block_sums`]) of `len` bytes at byte `off` of a remote
+    /// disk, delivered as the data of [`Out::NsdDone`].
+    pub fn nsd_sum(&mut self, cookie: u64, server: NodeId, nsd_id: [u8; 16], off: u64, len: u32) {
+        let body = Body::NsdSum(tess_proto::msg::NsdSum {
+            nsd_id,
+            sector: off / SECTOR,
+            nsect: (u64::from(len) / SECTOR) as u32,
         });
         self.nsd_call(cookie, server, body, &[]);
     }
@@ -741,7 +780,7 @@ impl Services {
                 };
                 if status == TessErr::Ok {
                     match Body::decode_for(op, Kind::Reply, status, body).map(|(b, _)| b) {
-                        Ok(Body::NsdReadReply(m)) => {
+                        Ok(Body::NsdReadReply(m) | Body::NsdSumReply(m)) => {
                             if bulk.len() != m.len as usize || crc32c(&bulk) != m.crc32c {
                                 done = Out::NsdDone {
                                     cookie,

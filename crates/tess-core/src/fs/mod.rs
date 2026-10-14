@@ -39,6 +39,25 @@ use bmap::Create;
 use cache::{Cache, Loc, Tx};
 use geo::{Geometry, sysino};
 
+/// Bits of an I/O request's disk number above the logical disk index:
+/// `0` addresses the logical disk (every mirror copy, §10.6), `m + 1`
+/// only member `m` of its mirror group (labels are per member).
+pub const MEMBER_SHIFT: u32 = 24;
+
+/// Split an I/O disk number into logical index and member selector.
+pub fn split_disk(disk: u32) -> (u32, Option<u32>) {
+    let index = disk & ((1 << MEMBER_SHIFT) - 1);
+    match disk >> MEMBER_SHIFT {
+        0 => (index, None),
+        m => (index, Some(m - 1)),
+    }
+}
+
+/// The I/O disk number of member `member` of logical disk `index`.
+pub fn member_disk(index: u32, member: u32) -> u32 {
+    index | ((member + 1) << MEMBER_SHIFT)
+}
+
 /// Errors of file system operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FsError {
@@ -107,9 +126,9 @@ pub(crate) struct Ctx<'a> {
     pub tx: Tx,
 }
 
-/// Whether the record and the owned blocks of `ino` can change after mkfs.
-/// The other system files (disk and pool tables, alloc maps, journals) keep
-/// their records and mappings; their contents have their own keys.
+/// Whether the blocks owned by `ino` can change after mkfs. The other
+/// system files (disk and pool tables, alloc maps, journals) keep their
+/// mappings; their contents have their own keys.
 fn mutable_ino(ino: u64) -> bool {
     ino >= sysino::FIRST_USER || ino == sysino::ROOT || ino == sysino::INODE_FILE
 }
@@ -152,9 +171,12 @@ impl Ctx<'_> {
         Err(FsError::NeedTok)
     }
 
-    /// Key of the inode record unit holding `ino`.
+    /// Key of the inode record unit holding `ino`. Every record has one,
+    /// even those that never change: a unit holds several records, and a
+    /// unit read without its key would stay cached when another node
+    /// changes a neighbour record.
     pub fn rec_key(&self, ino: u64) -> Option<TokenKey> {
-        mutable_ino(ino).then(|| TokenKey::InodeRec {
+        Some(TokenKey::InodeRec {
             unit: ino * self.geo.inode_size as u64 / self.geo.sub_size(),
         })
     }

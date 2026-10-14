@@ -48,6 +48,18 @@ pub const TESS_NEED_IO: i32 = 1;
 /// A metadata token is missing: take it from [`tess_fs_want_tok`],
 /// acquire it, and retry.
 pub const TESS_NEED_TOK: i32 = 3;
+/// Disk states (`MountDisk.state`).
+pub const TESS_DISK_UP: u32 = 0;
+pub const TESS_DISK_DOWN: u32 = 1;
+pub const TESS_DISK_RECOVERING: u32 = 2;
+/// Most mirror members of a disk.
+pub const TESS_MAX_MIRRORS: u32 = 3;
+const _: () = assert!(
+    TESS_DISK_UP == tess_proto::ctl::disk_state::UP as u32
+        && TESS_DISK_DOWN == tess_proto::ctl::disk_state::DOWN as u32
+        && TESS_DISK_RECOVERING == tess_proto::ctl::disk_state::RECOVERING as u32
+        && TESS_MAX_MIRRORS == tess_proto::ctl::MAX_MIRRORS as u32
+);
 
 pub const TESS_IO_READ: u32 = 1;
 pub const TESS_IO_WRITE: u32 = 2;
@@ -68,6 +80,8 @@ pub struct tess_fs {
     prep: MountPrepare,
     /// `data_start` per disk (index − 1), from its verified label.
     data_start: Vec<Option<u64>>,
+    /// Smallest `data_end` of the verified labels of each disk's members.
+    data_end: Vec<u64>,
     /// Set for a handle that formats instead of mounting.
     mkfs: Option<MkfsJob>,
     /// This node's tokens of the file system (§8.2).
@@ -297,11 +311,12 @@ pub unsafe extern "C" fn tess_fs_open(
     let Some(p) = n.prepared.iter().find(|p| p.fs_name.0 == name).cloned() else {
         return core::ptr::null_mut();
     };
-    let n = p.disks.len();
+    let n = p.n_disks() as usize;
     Box::into_raw(Box::new(tess_fs {
         fs: None,
         prep: p,
         data_start: alloc::vec![None; n],
+        data_end: alloc::vec![u64::MAX; n],
         mkfs: None,
         tok: TokClient::new(),
         held: Vec::new(),
@@ -355,11 +370,12 @@ pub unsafe extern "C" fn tess_fs_open_recovery(
         return core::ptr::null_mut();
     };
     p.slot = slot as u16;
-    let nd = p.disks.len();
+    let nd = p.n_disks() as usize;
     Box::into_raw(Box::new(tess_fs {
         fs: None,
         prep: p,
         data_start: alloc::vec![None; nd],
+        data_end: alloc::vec![u64::MAX; nd],
         mkfs: None,
         tok: TokClient::new(),
         held: Vec::new(),
@@ -379,14 +395,17 @@ pub unsafe extern "C" fn tess_fs_open_mkfs(blob: *const u8, len: usize) -> *mut 
     let Ok(req) = Mkfs::from_slice(unsafe { slice(blob, len) }) else {
         return core::ptr::null_mut();
     };
-    let n = req.disks.len();
+    let prep = req.prepare();
+    let n = prep.n_disks() as usize;
+    let members = req.disks.len();
     Box::into_raw(Box::new(tess_fs {
         fs: None,
-        prep: req.prepare(),
+        prep,
         data_start: alloc::vec![None; n],
+        data_end: alloc::vec![u64::MAX; n],
         mkfs: Some(MkfsJob {
             req,
-            labels: alloc::vec![None; n],
+            labels: alloc::vec![None; members],
             ios: VecDeque::new(),
             started: false,
         }),
@@ -412,17 +431,22 @@ pub unsafe extern "C" fn tess_fs_mkfs(f: *mut tess_fs) -> i32 {
     if job.started {
         return if job.ios.is_empty() { 0 } else { TESS_NEED_IO };
     }
-    let mut disks = Vec::new();
+    let mut disks: Vec<CoreMkfsDisk> = Vec::new();
     for (d, l) in job.req.disks.iter().zip(&job.labels) {
         let Some(l) = l else { return TESS_EINVAL };
-        disks.push(CoreMkfsDisk {
-            label: *l,
-            fg: d.fg,
-        });
+        if d.disk.member == 0 {
+            disks.push(CoreMkfsDisk::new(*l, d.fg));
+        } else if let Some(last) = disks.last_mut() {
+            last.mirrors.push(*l);
+        } else {
+            return TESS_EINVAL;
+        }
     }
     let r = &job.req;
     let mut p = MkfsParams::new(r.fs_id, &r.fs_name.0, r.hash_salt, r.log_slots, r.now_ns);
     p.journal_bytes = r.journal_bytes;
+    p.repl_meta = r.replicas.max(1);
+    p.repl_data = r.replicas.max(1);
     match mkfs(&p, &disks) {
         Ok(ios) => {
             job.ios = ios.into();
@@ -433,9 +457,9 @@ pub unsafe extern "C" fn tess_fs_mkfs(f: *mut tess_fs) -> i32 {
     }
 }
 
-/// Verify the two label copies read from disk `index` (`LABEL_SIZE` bytes
-/// each, §6.1): the label must name this disk's NSD, file system and disk
-/// index.
+/// Verify the two label copies read from member `member` of disk `index`
+/// (`LABEL_SIZE` bytes each, §6.1): the label must name this NSD, file
+/// system and disk index.
 ///
 /// # Safety
 /// `f` must be live; `a` and `b` readable for `LABEL_SIZE` bytes.
@@ -443,6 +467,7 @@ pub unsafe extern "C" fn tess_fs_mkfs(f: *mut tess_fs) -> i32 {
 pub unsafe extern "C" fn tess_fs_disk_label(
     f: *mut tess_fs,
     index: u32,
+    member: u32,
     a: *const u8,
     b: *const u8,
 ) -> i32 {
@@ -456,7 +481,15 @@ pub unsafe extern "C" fn tess_fs_disk_label(
     let Ok((l, _)) = NsdLabel::choose(a, b) else {
         return errno(FsError::Corrupt);
     };
-    let Some(d) = f.prep.disks.iter().find(|d| d.index == index) else {
+    let Some(pos) = f
+        .prep
+        .disks
+        .iter()
+        .position(|d| d.index == index && u32::from(d.member) == member)
+    else {
+        return TESS_EINVAL;
+    };
+    let Some(d) = f.prep.disks.get(pos) else {
         return TESS_EINVAL;
     };
     if let Some(job) = f.mkfs.as_mut() {
@@ -464,7 +497,7 @@ pub unsafe extern "C" fn tess_fs_disk_label(
         if l.nsd_id != d.nsd_id || l.cluster_id != job.req.cluster_id || l.fs_id != [0; 16] {
             return errno(FsError::Inval);
         }
-        return match job.labels.get_mut(index as usize - 1) {
+        return match job.labels.get_mut(pos) {
             Some(s) => {
                 *s = Some(l);
                 0
@@ -475,12 +508,52 @@ pub unsafe extern "C" fn tess_fs_disk_label(
     if l.nsd_id != d.nsd_id || l.fs_id != f.prep.fs_id || l.disk_index != index {
         return errno(FsError::Inval);
     }
+    if let Some(e) = f.data_end.get_mut(index as usize - 1) {
+        *e = (*e).min(l.data_end);
+    }
     match f.data_start.get_mut(index as usize - 1) {
+        Some(Some(s)) if *s != l.data_start => errno(FsError::Corrupt),
         Some(s) => {
             *s = Some(l.data_start);
             0
         }
         None => TESS_EINVAL,
+    }
+}
+
+/// Check the two label copies of an NSD opened after the mount (a mirror
+/// member that comes back): it must name `nsd_id`, file system `fs_id`
+/// and disk `index`. Writes its `data_start`.
+///
+/// # Safety
+/// `a`, `b` readable for `LABEL_SIZE`; ids for 16 bytes; `data_start`
+/// writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_label_verify(
+    a: *const u8,
+    b: *const u8,
+    nsd_id: *const u8,
+    fs_id: *const u8,
+    index: u32,
+    data_start: *mut u64,
+) -> i32 {
+    let n = tess_format::label::LABEL_SIZE;
+    // SAFETY: caller contract.
+    let (a, b) = unsafe { (slice(a, n), slice(b, n)) };
+    // SAFETY: caller contract.
+    let (Some(nsd), Some(fs)) = (unsafe { crate::id16(nsd_id) }, unsafe {
+        crate::id16(fs_id)
+    }) else {
+        return TESS_EINVAL;
+    };
+    match NsdLabel::choose(a, b) {
+        Ok((l, _)) if l.nsd_id == nsd && l.fs_id == fs && l.disk_index == index => {
+            // SAFETY: caller contract.
+            unsafe { put(data_start, l.data_start) };
+            0
+        }
+        Ok(_) => errno(FsError::Inval),
+        Err(_) => errno(FsError::Corrupt),
     }
 }
 
@@ -501,7 +574,17 @@ pub unsafe extern "C" fn tess_fs_free(f: *mut tess_fs) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_n_disks(f: *mut tess_fs) -> u32 {
     // SAFETY: caller contract.
-    unsafe { fs(f) }.map_or(0, |f| f.prep.disks.len() as u32)
+    unsafe { fs(f) }.map_or(0, |f| f.prep.n_disks())
+}
+
+/// Number of mirror copies (members) of disk `index`.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_n_members(f: *mut tess_fs, index: u32) -> u32 {
+    // SAFETY: caller contract.
+    unsafe { fs(f) }.map_or(0, |f| f.prep.members(index).count() as u32)
 }
 
 /// Local device path of disk `index` (1-based) into `buf` (not
@@ -514,6 +597,7 @@ pub unsafe extern "C" fn tess_fs_n_disks(f: *mut tess_fs) -> u32 {
 pub unsafe extern "C" fn tess_fs_disk_path(
     f: *mut tess_fs,
     index: u32,
+    member: u32,
     buf: *mut u8,
     cap: usize,
 ) -> i32 {
@@ -521,7 +605,7 @@ pub unsafe extern "C" fn tess_fs_disk_path(
     let Some(f) = (unsafe { fs(f) }) else {
         return TESS_EINVAL;
     };
-    let Some(d) = f.prep.disks.iter().find(|d| d.index == index) else {
+    let Some(d) = member_of(&f.prep, index, member) else {
         return TESS_EINVAL;
     };
     let p = &d.dev.0;
@@ -538,12 +622,17 @@ pub unsafe extern "C" fn tess_fs_disk_path(
 /// # Safety
 /// `f` must be live; `out` writable for 16 bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_disk_nsd(f: *mut tess_fs, index: u32, out: *mut u8) -> i32 {
+pub unsafe extern "C" fn tess_fs_disk_nsd(
+    f: *mut tess_fs,
+    index: u32,
+    member: u32,
+    out: *mut u8,
+) -> i32 {
     // SAFETY: caller contract.
     let Some(f) = (unsafe { fs(f) }) else {
         return TESS_EINVAL;
     };
-    let Some(d) = f.prep.disks.iter().find(|d| d.index == index) else {
+    let Some(d) = member_of(&f.prep, index, member) else {
         return TESS_EINVAL;
     };
     if out.is_null() {
@@ -663,9 +752,15 @@ pub unsafe extern "C" fn tess_fs_mount(f: *mut tess_fs, now: tess_ts) -> i32 {
     }
     if f.fs.is_none() {
         let mut disks = Vec::new();
-        for (d, s) in f.prep.disks.iter().zip(&f.data_start) {
+        for (d, s) in f
+            .prep
+            .disks
+            .iter()
+            .filter(|d| d.member == 0)
+            .zip(&f.data_start)
+        {
             let Some(s) = s else {
-                // Every disk's label must be verified first.
+                // A label of every disk must be verified first.
                 return TESS_EINVAL;
             };
             disks.push(MountDisk {
@@ -1428,19 +1523,186 @@ pub unsafe extern "C" fn tess_fs_ids(f: *mut tess_fs, fs_id: *mut u8) -> u32 {
     f.prep.token_server
 }
 
-/// NSD server of disk `index` (0 if local).
+/// NSD server of member `member` of disk `index` (0 if local).
 ///
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_disk_server(f: *mut tess_fs, index: u32) -> u32 {
+pub unsafe extern "C" fn tess_fs_disk_server(f: *mut tess_fs, index: u32, member: u32) -> u32 {
     // SAFETY: caller contract.
     let Some(f) = (unsafe { fs(f) }) else {
         return 0;
     };
-    f.prep
-        .disks
-        .iter()
-        .find(|d| d.index == index)
-        .map_or(0, |d| if d.dev.0.is_empty() { d.server } else { 0 })
+    member_of(&f.prep, index, member).map_or(0, |d| if d.dev.0.is_empty() { d.server } else { 0 })
 }
+
+/// Data area `[start, end)` of disk `index` shared by its verified
+/// members.
+///
+/// # Safety
+/// `f` must be live; outputs writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_data_range(
+    f: *mut tess_fs,
+    index: u32,
+    start: *mut u64,
+    end: *mut u64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    let i = (index as usize).wrapping_sub(1);
+    match (f.data_start.get(i).copied().flatten(), f.data_end.get(i)) {
+        (Some(s), Some(e)) if *e != u64::MAX && *e > s => {
+            // SAFETY: caller contract.
+            unsafe {
+                put(start, s);
+                put(end, *e);
+            }
+            0
+        }
+        _ => TESS_EINVAL,
+    }
+}
+
+/// State of member `member` of disk `index` from the handle's own
+/// prepare request (`disk_state`).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_member_state(f: *mut tess_fs, index: u32, member: u32) -> u32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return u32::from(tess_proto::ctl::disk_state::DOWN);
+    };
+    member_of(&f.prep, index, member).map_or(u32::from(tess_proto::ctl::disk_state::DOWN), |d| {
+        u32::from(d.state)
+    })
+}
+
+/// I/O disk number selecting member `member` of disk `index` only.
+#[unsafe(no_mangle)]
+pub extern "C" fn tess_member_disk(index: u32, member: u32) -> u32 {
+    tess_core::fs::member_disk(index, member)
+}
+
+/// Split an I/O disk number: returns the disk index, `*member` is the
+/// selected member or -1 for all.
+///
+/// # Safety
+/// `member` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_split_disk(disk: u32, member: *mut i32) -> u32 {
+    let (i, m) = tess_core::fs::split_disk(disk);
+    // SAFETY: caller contract.
+    unsafe { put(member, m.map_or(-1, |m| m as i32)) };
+    i
+}
+
+/// Encode a `ResyncDone` reply into `out` (`cap` bytes); returns its
+/// length or a negative errno. Decodes the request with
+/// [`tess_resync_parse`].
+///
+/// # Safety
+/// `out` writable for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_resync_done(
+    scanned: u64,
+    copied: u64,
+    out: *mut u8,
+    cap: usize,
+) -> i32 {
+    let Ok(b) = tess_proto::ctl::ResyncDone { scanned, copied }.to_vec() else {
+        return TESS_EINVAL;
+    };
+    if b.len() > cap || out.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: `out` is writable for `cap >= b.len()` bytes.
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), out, b.len()) };
+    b.len() as i32
+}
+
+/// Decode a `Resync` request: the file system name goes to `name`
+/// (`cap` bytes, not NUL-terminated, length in `*name_len`).
+///
+/// # Safety
+/// `blob` readable for `len`; outputs writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_resync_parse(
+    blob: *const u8,
+    len: usize,
+    name: *mut u8,
+    cap: usize,
+    name_len: *mut usize,
+    index: *mut u32,
+    member: *mut u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Ok(r) = tess_proto::ctl::Resync::from_slice(unsafe { slice(blob, len) }) else {
+        return TESS_EINVAL;
+    };
+    let n = &r.fs_name.0;
+    if n.len() > cap || name.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract; `name` writable for `cap >= n.len()`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(n.as_ptr(), name, n.len());
+        put(name_len, n.len());
+        put(index, r.index);
+        put(member, u32::from(r.member));
+    }
+    0
+}
+
+/// Longest file system name.
+pub const TESS_MAX_FS_NAME: usize = 64;
+
+/// Whether the handle's file system is named `name`.
+///
+/// # Safety
+/// `f` must be live; `name` readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_name_is(f: *mut tess_fs, name: *const u8, len: usize) -> bool {
+    // SAFETY: caller contract.
+    let (Some(f), n) = (unsafe { fs(f) }, unsafe { slice(name, len) }) else {
+        return false;
+    };
+    f.prep.fs_name.0 == n
+}
+
+fn member_of(p: &MountPrepare, index: u32, member: u32) -> Option<&tess_proto::ctl::MountDisk> {
+    p.member(index, u8::try_from(member).ok()?)
+}
+
+/// Current state (`disk_state`, from the latest `MOUNT_PREPARE`) of NSD
+/// `nsd_id` in file system `fs_id`; [`TESS_STATE_UNKNOWN`] if unknown.
+///
+/// # Safety
+/// `n` must be live; ids readable for 16 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_nsd_state(
+    n: *const tess_node,
+    fs_id: *const u8,
+    nsd_id: *const u8,
+) -> u32 {
+    // SAFETY: caller contract.
+    let (Some(n), Some(f), Some(d)) = (
+        unsafe { n.as_ref() },
+        unsafe { crate::id16(fs_id) },
+        unsafe { crate::id16(nsd_id) },
+    ) else {
+        return TESS_STATE_UNKNOWN;
+    };
+    n.prepared
+        .iter()
+        .find(|p| p.fs_id == f)
+        .and_then(|p| p.disks.iter().find(|x| x.nsd_id == d))
+        .map_or(TESS_STATE_UNKNOWN, |x| u32::from(x.state))
+}
+
+/// [`tess_node_nsd_state`] of an NSD in no prepared file system.
+pub const TESS_STATE_UNKNOWN: u32 = 255;

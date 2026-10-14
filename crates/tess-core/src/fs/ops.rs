@@ -349,8 +349,11 @@ impl Fs {
                     index: d.index,
                     data_start: d.data_start,
                     n_blocks: u64::MAX >> 20,
+                    fg: 0,
                 })
                 .collect(),
+            repl_meta: desc.def_repl_meta.max(1),
+            repl_data: desc.def_repl_data.max(1),
         });
         self.desc = Some(desc);
         Ok(())
@@ -388,6 +391,7 @@ impl Fs {
             }
             let gd = geo.disks.get_mut(i).ok_or(FsError::Corrupt)?;
             gd.n_blocks = e.size_sub >> geo.sub_shift;
+            gd.fg = e.fg[0];
         }
         if u32::from(self.slot) >= geo.log_slots {
             return Err(FsError::Inval);
@@ -882,16 +886,31 @@ impl Fs {
     }
 }
 
+/// Inode file blocks mapped at once when it grows: growing changes the
+/// inode file's record and indirect blocks, which every node reads.
+const IFILE_GROW: u64 = 8;
+
 /// Prepare the record of a newly allocated inode; returns its generation.
 pub(super) fn init_record(c: &mut Ctx<'_>, ino: u64) -> Result<u32, FsError> {
     let ipb = c.geo.inodes_per_block();
     let lb = ino / ipb;
     if lb > 0 && c.bmap(sysino::INODE_FILE, lb, Create::No)?.is_none() {
-        // New inode file block: zero it, then build the record without
-        // reading stale bytes.
-        c.bmap(sysino::INODE_FILE, lb, Create::Data)?;
+        // New inode file blocks: zero them, then build the record without
+        // reading stale bytes. Neighbours up to the next mapped block (or
+        // the end of the inode region) are mapped too.
+        let region_end = (ino / u64::from(tess_format::inomap::INOS_PER_REGION) + 1)
+            * u64::from(tess_format::inomap::INOS_PER_REGION);
+        let last = (lb + IFILE_GROW).min(region_end.div_ceil(ipb));
+        let mut end = lb;
+        for b in lb..last {
+            if b > lb && c.bmap(sysino::INODE_FILE, b, Create::No)?.is_some() {
+                break;
+            }
+            c.bmap(sysino::INODE_FILE, b, Create::Data)?;
+            end = b + 1;
+        }
         let mut f = c.inode(sysino::INODE_FILE)?;
-        f.size = f.size.max((lb + 1) * c.geo.block_size() as u64);
+        f.size = f.size.max(end * c.geo.block_size() as u64);
         c.put_inode(sysino::INODE_FILE, &f)?;
         let (loc, _) = c.inode_loc(ino)?;
         c.lock(c.rec_key(ino), Mode::Xw, loc)?;

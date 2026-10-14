@@ -126,6 +126,17 @@
 #define TESS_SERVE_INFO 4
 
 /**
+ * Checksums of a range ([`tess_block_sums`]): `size` bytes at `off`;
+ * the reply carries 8 bytes per [`TESS_SUM_CHUNK`].
+ */
+#define TESS_SERVE_SUM 5
+
+/**
+ * Bytes per checksum of [`tess_block_sums`].
+ */
+#define TESS_SUM_CHUNK 65536
+
+/**
  * Errors returned by entry points (negated errno values).
  */
 #define TESS_EINVAL -22
@@ -164,6 +175,20 @@
  */
 #define TESS_NEED_TOK 3
 
+/**
+ * Disk states (`MountDisk.state`).
+ */
+#define TESS_DISK_UP 0
+
+#define TESS_DISK_DOWN 1
+
+#define TESS_DISK_RECOVERING 2
+
+/**
+ * Most mirror members of a disk.
+ */
+#define TESS_MAX_MIRRORS 3
+
 #define TESS_IO_READ 1
 
 #define TESS_IO_WRITE 2
@@ -200,6 +225,16 @@
 #define TESS_TOK_ACQUIRE 1
 
 #define TESS_TOK_REVOKING 2
+
+/**
+ * Longest file system name.
+ */
+#define TESS_MAX_FS_NAME 64
+
+/**
+ * [`tess_node_nsd_state`] of an NSD in no prepared file system.
+ */
+#define TESS_STATE_UNKNOWN 255
 
 /**
  * Opaque mounted file system.
@@ -361,6 +396,15 @@ bool tess_node_is_member(const struct tess_node *n, uint32_t node_id);
 int32_t tess_lease_parse(const uint8_t *blob, size_t len, uint32_t *valid_ms, uint32_t *lease_ms);
 
 /**
+ * Checksums of `data[..len]` (8 bytes per [`TESS_SUM_CHUNK`]) into
+ * `out` (`cap` bytes); returns the bytes written or a negative errno.
+ *
+ * # Safety
+ * `data` readable for `len` bytes; `out` writable for `cap` bytes.
+ */
+int64_t tess_block_sums(const uint8_t *data, size_t len, uint8_t *out, size_t cap);
+
+/**
  * TCP port this node listens on, 0 before the first membership.
  *
  * # Safety
@@ -503,14 +547,34 @@ struct tess_fs *tess_fs_open_mkfs(const uint8_t *blob, size_t len);
 int32_t tess_fs_mkfs(struct tess_fs *f);
 
 /**
- * Verify the two label copies read from disk `index` (`LABEL_SIZE` bytes
- * each, §6.1): the label must name this disk's NSD, file system and disk
- * index.
+ * Verify the two label copies read from member `member` of disk `index`
+ * (`LABEL_SIZE` bytes each, §6.1): the label must name this NSD, file
+ * system and disk index.
  *
  * # Safety
  * `f` must be live; `a` and `b` readable for `LABEL_SIZE` bytes.
  */
-int32_t tess_fs_disk_label(struct tess_fs *f, uint32_t index, const uint8_t *a, const uint8_t *b);
+int32_t tess_fs_disk_label(struct tess_fs *f,
+                           uint32_t index,
+                           uint32_t member,
+                           const uint8_t *a,
+                           const uint8_t *b);
+
+/**
+ * Check the two label copies of an NSD opened after the mount (a mirror
+ * member that comes back): it must name `nsd_id`, file system `fs_id`
+ * and disk `index`. Writes its `data_start`.
+ *
+ * # Safety
+ * `a`, `b` readable for `LABEL_SIZE`; ids for 16 bytes; `data_start`
+ * writable.
+ */
+int32_t tess_label_verify(const uint8_t *a,
+                          const uint8_t *b,
+                          const uint8_t *nsd_id,
+                          const uint8_t *fs_id,
+                          uint32_t index,
+                          uint64_t *data_start);
 
 /**
  * # Safety
@@ -527,6 +591,14 @@ void tess_fs_free(struct tess_fs *f);
 uint32_t tess_fs_n_disks(struct tess_fs *f);
 
 /**
+ * Number of mirror copies (members) of disk `index`.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint32_t tess_fs_n_members(struct tess_fs *f, uint32_t index);
+
+/**
  * Local device path of disk `index` (1-based) into `buf` (not
  * NUL-terminated); returns its length, 0 if the disk is not local, or a
  * negative errno.
@@ -534,7 +606,11 @@ uint32_t tess_fs_n_disks(struct tess_fs *f);
  * # Safety
  * `f` must be live; `buf` writable for `cap` bytes.
  */
-int32_t tess_fs_disk_path(struct tess_fs *f, uint32_t index, uint8_t *buf, size_t cap);
+int32_t tess_fs_disk_path(struct tess_fs *f,
+                          uint32_t index,
+                          uint32_t member,
+                          uint8_t *buf,
+                          size_t cap);
 
 /**
  * The NSD id of disk `index` into `out[16]`.
@@ -542,7 +618,7 @@ int32_t tess_fs_disk_path(struct tess_fs *f, uint32_t index, uint8_t *buf, size_
  * # Safety
  * `f` must be live; `out` writable for 16 bytes.
  */
-int32_t tess_fs_disk_nsd(struct tess_fs *f, uint32_t index, uint8_t *out);
+int32_t tess_fs_disk_nsd(struct tess_fs *f, uint32_t index, uint32_t member, uint8_t *out);
 
 /**
  * Pop the next I/O request; false when the queue is empty.
@@ -930,12 +1006,88 @@ void tess_fs_tok_release_all(struct tess_fs *f, struct tess_node *n);
 uint32_t tess_fs_ids(struct tess_fs *f, uint8_t *fs_id);
 
 /**
- * NSD server of disk `index` (0 if local).
+ * NSD server of member `member` of disk `index` (0 if local).
  *
  * # Safety
  * `f` must be live.
  */
-uint32_t tess_fs_disk_server(struct tess_fs *f, uint32_t index);
+uint32_t tess_fs_disk_server(struct tess_fs *f, uint32_t index, uint32_t member);
+
+/**
+ * Data area `[start, end)` of disk `index` shared by its verified
+ * members.
+ *
+ * # Safety
+ * `f` must be live; outputs writable.
+ */
+int32_t tess_fs_data_range(struct tess_fs *f, uint32_t index, uint64_t *start, uint64_t *end);
+
+/**
+ * State of member `member` of disk `index` from the handle's own
+ * prepare request (`disk_state`).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint32_t tess_fs_member_state(struct tess_fs *f, uint32_t index, uint32_t member);
+
+/**
+ * I/O disk number selecting member `member` of disk `index` only.
+ */
+uint32_t tess_member_disk(uint32_t index, uint32_t member);
+
+/**
+ * Split an I/O disk number: returns the disk index, `*member` is the
+ * selected member or -1 for all.
+ *
+ * # Safety
+ * `member` writable.
+ */
+uint32_t tess_split_disk(uint32_t disk, int32_t *member);
+
+/**
+ * Encode a `ResyncDone` reply into `out` (`cap` bytes); returns its
+ * length or a negative errno. Decodes the request with
+ * [`tess_resync_parse`].
+ *
+ * # Safety
+ * `out` writable for `cap` bytes.
+ */
+int32_t tess_resync_done(uint64_t scanned, uint64_t copied, uint8_t *out, size_t cap);
+
+/**
+ * Decode a `Resync` request: the file system name goes to `name`
+ * (`cap` bytes, not NUL-terminated, length in `*name_len`).
+ *
+ * # Safety
+ * `blob` readable for `len`; outputs writable.
+ */
+int32_t tess_resync_parse(const uint8_t *blob,
+                          size_t len,
+                          uint8_t *name,
+                          size_t cap,
+                          size_t *name_len,
+                          uint32_t *index,
+                          uint32_t *member);
+
+/**
+ * Whether the handle's file system is named `name`.
+ *
+ * # Safety
+ * `f` must be live; `name` readable for `len` bytes.
+ */
+bool tess_fs_name_is(struct tess_fs *f, const uint8_t *name, size_t len);
+
+/**
+ * Current state (`disk_state`, from the latest `MOUNT_PREPARE`) of NSD
+ * `nsd_id` in file system `fs_id`; [`TESS_STATE_UNKNOWN`] if unknown.
+ *
+ * # Safety
+ * `n` must be live; ids readable for 16 bytes.
+ */
+uint32_t tess_node_nsd_state(const struct tess_node *n,
+                             const uint8_t *fs_id,
+                             const uint8_t *nsd_id);
 
 #if defined(TESS_KERNEL)
 /**

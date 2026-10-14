@@ -183,10 +183,7 @@ fn run(cli: Cli) -> Res {
                     None => (spec.as_str(), i as u32 + 1),
                 };
                 let n = Nsd::open(path.as_ref())?;
-                md.push(MkfsDisk {
-                    label: n.read_label()?,
-                    fg,
-                });
+                md.push(MkfsDisk::new(n.read_label()?, fg));
                 nsds.push(n);
             }
             let mut p = MkfsParams::new(random16()?, name.as_bytes(), random16()?, slots, now_ns());
@@ -205,7 +202,12 @@ fn run(cli: Cli) -> Res {
                 let n = Nsd::open(p)?;
                 let l = n.read_label()?;
                 if l.fs_id != fs_id || l.disk_index != i as u32 + 1 {
-                    return Err(format!("{} is not disk {} of this file system", p.display(), i + 1).into());
+                    return Err(format!(
+                        "{} is not disk {} of this file system",
+                        p.display(),
+                        i + 1
+                    )
+                    .into());
                 }
                 md.push(MountDisk {
                     index: i as u32 + 1,

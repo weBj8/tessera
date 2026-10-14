@@ -36,6 +36,8 @@ pub struct Disk {
     pub data_start: u64,
     /// Blocks in the data area.
     pub n_blocks: u64,
+    /// Failure group (§6.2): replicas of a block go to different ones.
+    pub fg: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +57,10 @@ pub struct Geometry {
     pub ifile_root: DiskAddr,
     /// Sorted by index, indices `1..=n`.
     pub disks: Vec<Disk>,
+    /// Replicas of metadata blocks and default replicas of file data
+    /// (§10.6).
+    pub repl_meta: u8,
+    pub repl_data: u8,
 }
 
 impl Geometry {
@@ -227,8 +233,11 @@ mod tests {
                     index: i as u32 + 1,
                     data_start: 1 << 20,
                     n_blocks: *b,
+                    fg: i as u32 + 1,
                 })
                 .collect(),
+            repl_meta: 1,
+            repl_data: 1,
         }
     }
 

@@ -142,6 +142,23 @@ struct tess_sb *tess_mount_get(const u8 fs_id[16])
 	return found;
 }
 
+/* A mounted file system by name (its prepare request names it). */
+struct tess_sb *tess_mount_get_by_name(const char *name, size_t len)
+{
+	struct tess_sb *s, *found = NULL;
+
+	mutex_lock(&tm.mounts_lock);
+	list_for_each_entry(s, &tm.mounts, list) {
+		if (tess_fs_name_is(s->fs, (const u8 *)name, len)) {
+			atomic_inc(&s->refs);
+			found = s;
+			break;
+		}
+	}
+	mutex_unlock(&tm.mounts_lock);
+	return found;
+}
+
 void tess_mount_put(struct tess_sb *s)
 {
 	if (atomic_dec_and_test(&s->refs))

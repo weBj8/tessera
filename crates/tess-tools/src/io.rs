@@ -35,9 +35,12 @@ impl Nsd {
         let [oa, ob] = offs;
         self.file.read_exact_at(&mut a, oa)?;
         self.file.read_exact_at(&mut b, ob)?;
-        NsdLabel::choose(&a, &b)
-            .map(|(l, _)| l)
-            .map_err(|e| invalid(format!("{}: no valid NSD label ({e:?})", self.path.display())))
+        NsdLabel::choose(&a, &b).map(|(l, _)| l).map_err(|e| {
+            invalid(format!(
+                "{}: no valid NSD label ({e:?})",
+                self.path.display()
+            ))
+        })
     }
 
     pub fn write_label(&self, l: &NsdLabel) -> io::Result<()> {
@@ -59,7 +62,13 @@ pub struct DiskSet<'a> {
 }
 
 impl DiskSet<'_> {
+    /// Disk `i` (an I/O disk number; image files have no mirrors, so
+    /// only member 0 exists).
     fn disk(&self, i: u32) -> io::Result<&Nsd> {
+        let (i, m) = tess_core::fs::split_disk(i);
+        if m.is_some_and(|m| m > 0) {
+            return Err(invalid(format!("disk {i} has no mirror member")));
+        }
         i.checked_sub(1)
             .and_then(|i| self.disks.get(i as usize))
             .ok_or_else(|| invalid(format!("no disk {i}")))
@@ -96,7 +105,11 @@ impl DiskSet<'_> {
     }
 
     /// Run `f` until it no longer needs I/O.
-    pub fn drive<R>(&self, fs: &mut Fs, mut f: impl FnMut(&mut Fs) -> Result<R, FsError>) -> io::Result<R> {
+    pub fn drive<R>(
+        &self,
+        fs: &mut Fs,
+        mut f: impl FnMut(&mut Fs) -> Result<R, FsError>,
+    ) -> io::Result<R> {
         loop {
             let r = f(fs);
             while let Some(req) = fs.pop_io() {

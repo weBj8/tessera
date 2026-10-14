@@ -1036,6 +1036,12 @@ Per open file, the *pattern detector* keeps the last 8 accesses `(offset, len)` 
 - All `R` replica writes are issued in parallel; the write completes when all succeed. If a replica's disk is `down`, or the write fails and the disk transitions to `down`, the write completes with the remaining replicas, sets `STALE[r]` in the pointer and records the block in the disk's MUL (§14.2).
 - If fewer than `minReplicas` (default 1) replicas succeed, the write fails with `EIO`.
 
+#### 10.6.3a Implemented: mirrored disks
+
+- `tess fs create NAME --nsd a+b --nsd c+d` builds every disk of the file system from a mirror group of NSDs (`FsConfig.disks`, one entry `a+b[+c]` per disk; every disk has the same number of copies, and the NSDs of a group must be on different nodes). The core addresses logical disks, and a block's location is the same on every member. `MkfsDisk.mirrors` gives each member its own label, written through a member selector in the I/O disk number (`fs::member_disk`, bits 24+).
+- The module's disk layer (`kernel/blk/disk.c`) writes to every member that is `up` or `recovering`. A write succeeds once one `up` member took it. Reads go to the first `up` member that answers. A remote member whose server is unreachable is retried until it is declared `down` (at most 30 s).
+- NSD states live in the configuration (`NsdConfig.state`) and reach every module with `MOUNT_PREPARE`: `ClusterConfig::mark_down` sets the NSDs of a failed node `down`. `tess nsd stop` and `tess nsd start` change them by hand. `start` sets `recovering`, waits for the new epoch, then runs `RESYNC` on its node's mount. It compares per-64-KiB checksums from both members (`NsdSum`, computed by the server for remote ones) and copies only the chunks that differ, repeating until a pass copies nothing, then sets `up`.
+
 #### 10.6.4 Replica read selection
 
 `readReplicaPolicy`:
@@ -1751,7 +1757,7 @@ When a directory's `DirBlock` tokens ping-pong at > `hotDirRevokeRate` (default 
 
 ## Appendix B. Message Catalog
 
-All messages use `RpcHeader` (§11.2). A reply is sent with the request's `service`/`op`, `kind = REPLY` and the same `xid`; ops listed as "reply to" are therefore not separate op codes. The catalog is implemented in `crates/tess-proto/src/catalog.rs` (43 ops). Columns: **Svc/Op** = `service`/`op` code; **Dir** = direction; **Idem** = idempotent (safe to resend after timeout without reply cache); **Pri** = priority class (H high, N normal); **TO** = default timeout before one retry. Errors are `TessErr` codes (B.10).
+All messages use `RpcHeader` (§11.2). A reply is sent with the request's `service`/`op`, `kind = REPLY` and the same `xid`; ops listed as "reply to" are therefore not separate op codes. The catalog is implemented in `crates/tess-proto/src/catalog.rs` (44 ops). Columns: **Svc/Op** = `service`/`op` code; **Dir** = direction; **Idem** = idempotent (safe to resend after timeout without reply cache); **Pri** = priority class (H high, N normal); **TO** = default timeout before one retry. Errors are `TessErr` codes (B.10).
 
 ### B.1 Common types
 
@@ -1846,6 +1852,7 @@ Writers keep each delta until `MnUpdateAck` with `committed_lsn` is received; on
 | 3 | `NsdFlush` | client→server | yes | N | `maxIoTime` | `{nsd_id}` |
 | 4 | `NsdInfo` | client→server | yes | N | 2 s | `{nsd_id}` → `{size, sector_size, wcache, pi, state}` |
 | 5 | `NsdBatch` | client→server | per element | N | `maxIoTime` | up to 64 `NsdRead`/`NsdWrite` in one message (small I/O coalescing) |
+| 6 | `NsdSum` | client→server | yes | N | `maxIoTime` | 8-byte checksum (crc32c ‖ FNV-1a) per 64 KiB of a range, computed by the server; mirror resync sends only chunks that differ |
 
 Writes are idempotent at the block level because Tessera never relies on write ordering between two in-flight writes to the same sectors: the range token makes a node the only writer of a block, and a node never issues two overlapping writes concurrently (writeback serializes per folio).
 

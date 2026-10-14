@@ -79,6 +79,36 @@ pub struct NsdConfig {
     pub device: String,
     /// Failure group (§6.2).
     pub fg: u32,
+    /// Availability (§6.4).
+    #[serde(default, skip_serializing_if = "NsdState::is_up")]
+    pub state: NsdState,
+}
+
+/// Availability of an NSD (§6.4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NsdState {
+    #[default]
+    Up,
+    /// Not used: its server failed or it was stopped. Its mirror copies
+    /// carry on; it needs a resync before it is used again.
+    Down,
+    /// Written but not read while a resync copies its mirror's content.
+    Recovering,
+}
+
+impl NsdState {
+    fn is_up(&self) -> bool {
+        *self == Self::Up
+    }
+
+    fn ctl(self) -> u8 {
+        match self {
+            Self::Up => tess_proto::ctl::disk_state::UP,
+            Self::Down => tess_proto::ctl::disk_state::DOWN,
+            Self::Recovering => tess_proto::ctl::disk_state::RECOVERING,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,8 +121,22 @@ pub struct FsConfig {
     pub log_slots: u32,
     /// Node running the token server of this file system (§8.3).
     pub token_server: String,
-    /// NSD names in disk index order.
+    /// Disks in index order. A disk is one NSD name, or a mirror group
+    /// `a+b[+c]` of NSDs holding identical copies (§10.6); every disk has
+    /// the same number of copies.
     pub disks: Vec<String>,
+}
+
+impl FsConfig {
+    /// NSD names of each disk (mirror group).
+    pub fn groups(&self) -> Vec<Vec<&str>> {
+        self.disks.iter().map(|d| d.split('+').collect()).collect()
+    }
+
+    /// Copies of every block.
+    pub fn replicas(&self) -> usize {
+        self.groups().first().map_or(1, Vec::len)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,11 +327,35 @@ impl ClusterConfig {
                     f.name, f.token_server
                 )));
             }
-            for d in &f.disks {
-                if !nsd_names.contains(d.as_str()) || !used.insert(d.as_str()) {
+            let groups = f.groups();
+            let k = f.replicas();
+            if !(1..=usize::from(tess_proto::ctl::MAX_MIRRORS)).contains(&k)
+                || groups.iter().any(|g| g.len() != k)
+            {
+                return Err(invalid(format!(
+                    "file system {}: every disk needs the same number (1 to 3) of mirror NSDs",
+                    f.name
+                )));
+            }
+            for d in groups.iter().flatten() {
+                if !nsd_names.contains(d) || !used.insert(*d) {
                     return Err(invalid(format!(
                         "file system {}: unknown or shared NSD {d}",
                         f.name
+                    )));
+                }
+            }
+            for g in &groups {
+                let servers: BTreeSet<&str> = g
+                    .iter()
+                    .filter_map(|n| self.nsds.iter().find(|d| d.name == *n))
+                    .map(|d| d.server.as_str())
+                    .collect();
+                if servers.len() != g.len() {
+                    return Err(invalid(format!(
+                        "file system {}: mirror NSDs {} must be on different nodes",
+                        f.name,
+                        g.join("+")
                     )));
                 }
             }
@@ -401,6 +469,10 @@ impl ClusterConfig {
         if let Some(n) = self.nodes.iter_mut().find(|n| n.id == id) {
             n.down = true;
         }
+        // Its disks are unreachable: mirrors carry on without them (§6.4).
+        for d in self.nsds.iter_mut().filter(|d| d.server == name) {
+            d.state = NsdState::Down;
+        }
         let heir = self
             .nodes
             .iter()
@@ -435,18 +507,22 @@ impl ClusterConfig {
             )));
         }
         let mut disks = Vec::new();
-        for (i, name) in f.disks.iter().enumerate() {
-            let d = self.nsd(name)?;
-            disks.push(CtlDisk {
-                index: i as u32 + 1,
-                nsd_id: parse_hex16(&d.id)?,
-                dev: Bytes(if &d.server == me {
-                    d.device.clone().into_bytes()
-                } else {
-                    Vec::new()
-                }),
-                server: self.node_id(&d.server)?,
-            });
+        for (i, group) in f.groups().iter().enumerate() {
+            for (m, name) in group.iter().enumerate() {
+                let d = self.nsd(name)?;
+                disks.push(CtlDisk {
+                    index: i as u32 + 1,
+                    nsd_id: parse_hex16(&d.id)?,
+                    dev: Bytes(if &d.server == me {
+                        d.device.clone().into_bytes()
+                    } else {
+                        Vec::new()
+                    }),
+                    server: self.node_id(&d.server)?,
+                    member: m as u8,
+                    state: d.state.ctl(),
+                });
+            }
         }
         let p = MountPrepare {
             fs_name: Bytes(f.name.clone().into_bytes()),
@@ -601,6 +677,7 @@ mod tests {
             server: "tessera-1".into(),
             device: "/dev/sdb".into(),
             fg: 1,
+            state: NsdState::Up,
         })
         .unwrap();
         assert!(c.remove_node(1).is_err(), "node 1 serves an NSD");
@@ -637,6 +714,43 @@ mod tests {
         c.remove_node(2).unwrap();
         assert_eq!(c.cluster.epoch, e + 1);
         assert!(c.remove_node(2).is_err());
+        // Mirrors: two NSDs on different nodes per disk.
+        for (n, srv) in [
+            ("m1", "tessera-1"),
+            ("m2", "tessera-3"),
+            ("m3", "tessera-3"),
+        ] {
+            c.add_nsd(NsdConfig {
+                name: n.into(),
+                id: hex(&[n.as_bytes()[1]; 16]),
+                server: srv.into(),
+                device: format!("/dev/{n}"),
+                fg: 1,
+                state: NsdState::Up,
+            })
+            .unwrap();
+        }
+        let mut mf = FsConfig {
+            name: "mir".into(),
+            id: hex(&[4; 16]),
+            log_slots: 3,
+            token_server: "tessera-1".into(),
+            disks: vec!["m2+m3".into()],
+        };
+        assert!(c.add_fs(mf.clone()).is_err(), "mirrors on one node");
+        mf.disks = vec!["m1+m2".into(), "m3".into()];
+        assert!(c.add_fs(mf.clone()).is_err(), "mixed copy counts");
+        mf.disks = vec!["m1+m2".into()];
+        c.add_fs(mf.clone()).unwrap();
+        let p = c.mount_prepare(&mf, 1).unwrap();
+        assert_eq!(p.disks.len(), 2);
+        assert_eq!(
+            (p.disks[1].index, p.disks[1].member, p.disks[1].server),
+            (1, 1, 3)
+        );
+        c.mark_down(3);
+        let p = c.mount_prepare(&mf, 1).unwrap();
+        assert_eq!(p.disks[1].state, tess_proto::ctl::disk_state::DOWN);
         assert!(ClusterConfig::parse("[cluster]\nname='a'\nid='zz'\nepoch=1\n").is_err());
         assert!(
             ClusterConfig::parse(

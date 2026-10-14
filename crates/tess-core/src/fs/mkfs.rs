@@ -49,6 +49,9 @@ pub struct MkfsParams {
     pub log_slots: u32,
     pub journal_bytes: u64,
     pub now_ns: u64,
+    /// Mirror copies per logical disk (recorded in the descriptor).
+    pub repl_meta: u8,
+    pub repl_data: u8,
 }
 
 impl MkfsParams {
@@ -80,16 +83,38 @@ impl MkfsParams {
             log_slots,
             journal_bytes: 16 << 20,
             now_ns,
+            repl_meta: 1,
+            repl_data: 1,
         }
     }
 }
 
-/// One NSD to format, with its current label.
+/// One logical disk to format, with the current label of its first NSD.
 #[derive(Debug, Clone)]
 pub struct MkfsDisk {
     pub label: NsdLabel,
     /// Failure group.
     pub fg: u32,
+    /// Labels of the other NSDs of its mirror group (§10.6). The logical
+    /// disk is as large as the smallest one.
+    pub mirrors: Vec<NsdLabel>,
+}
+
+impl MkfsDisk {
+    pub fn new(label: NsdLabel, fg: u32) -> Self {
+        Self {
+            label,
+            fg,
+            mirrors: Vec::new(),
+        }
+    }
+
+    fn data_end(&self) -> u64 {
+        self.mirrors
+            .iter()
+            .map(|l| l.data_end)
+            .fold(self.label.data_end, u64::min)
+    }
 }
 
 struct Builder {
@@ -219,6 +244,17 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
     if disks.is_empty() || p.log_slots == 0 || p.log_slots > MAX_LOG_SLOTS {
         return Err(FsError::Inval);
     }
+    // Mirrors share the data layout of their logical disk.
+    if disks.iter().any(|d| {
+        d.mirrors.len() + 1 > tess_format::MAX_REPL
+            || d.mirrors.iter().any(|m| m.data_start != d.label.data_start)
+    }) {
+        return Err(FsError::Inval);
+    }
+    let repl = disks.iter().map(|d| d.mirrors.len() + 1).min().unwrap_or(1) as u8;
+    if p.repl_meta > repl || p.repl_data > repl || p.repl_meta == 0 || p.repl_data == 0 {
+        return Err(FsError::Inval);
+    }
     let bs = 1u64 << p.block_shift;
     let sub_size = bs >> p.sub_shift;
     if p.block_shift != 16 || !(5..=10).contains(&p.sub_shift) {
@@ -247,9 +283,12 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
             .map(|(i, d)| Disk {
                 index: i as u32 + 1,
                 data_start: d.label.data_start,
-                n_blocks: (d.label.data_end - d.label.data_start) / bs,
+                n_blocks: (d.data_end() - d.label.data_start) / bs,
+                fg: d.fg,
             })
             .collect(),
+        repl_meta: p.repl_meta,
+        repl_data: p.repl_data,
     };
     let n = disks.len() as u32;
     let reserve = DESC_AREA.div_ceil(bs);
@@ -546,10 +585,10 @@ fn descriptor(
         created_at_ns: p.now_ns,
         hash_salt: p.hash_salt,
         inode_size: p.inode_size,
-        max_repl_data: 1,
-        max_repl_meta: 1,
-        def_repl_data: 1,
-        def_repl_meta: 1,
+        max_repl_data: p.repl_data,
+        max_repl_meta: p.repl_meta,
+        def_repl_data: p.repl_data,
+        def_repl_meta: p.repl_meta,
         n_pools: 1,
         sys_block_shift: p.block_shift,
         sys_sub_shift: p.sub_shift,
@@ -576,22 +615,26 @@ fn descriptor(
 }
 
 /// Rewrite every label with the file system id and disk index, last.
+/// Each member of a mirror group keeps its own label.
 #[inline(never)]
 fn labels(disks: &[MkfsDisk], fs_id: [u8; 16], out: &mut Vec<IoReq>) -> Result<(), FsError> {
     for (i, d) in disks.iter().enumerate() {
-        out.push(IoReq::Flush { disk: i as u32 + 1 });
-        let mut l = d.label;
-        l.fs_id = fs_id;
-        l.disk_index = i as u32 + 1;
-        l.label_gen += 1;
-        let bytes = l.encode_label()?;
-        for off in label_offsets(l.size_bytes)? {
-            out.push(IoReq::Write {
-                loc: Loc::new(i as u32 + 1, off),
-                data: bytes.to_vec(),
-            });
+        let index = i as u32 + 1;
+        out.push(IoReq::Flush { disk: index });
+        for (m, label) in core::iter::once(&d.label).chain(&d.mirrors).enumerate() {
+            let mut l = *label;
+            l.fs_id = fs_id;
+            l.disk_index = index;
+            l.label_gen += 1;
+            let bytes = l.encode_label()?;
+            for off in label_offsets(l.size_bytes)? {
+                out.push(IoReq::Write {
+                    loc: Loc::new(super::member_disk(index, m as u32), off),
+                    data: bytes.to_vec(),
+                });
+            }
         }
-        out.push(IoReq::Flush { disk: i as u32 + 1 });
+        out.push(IoReq::Flush { disk: index });
     }
     Ok(())
 }

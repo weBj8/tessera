@@ -51,7 +51,7 @@ Format: `ID` · area · what is missing or wrong → what the design requires (�
 - **G19** · journal: physical logging only (`BlockImage` of every dirty unit per commit group, then home writes). Design: logical records (Appendix H) with per-block LSNs, group commit, and asynchronous checkpointing (§7.9, §13.2). Today a sync writes every dirty unit twice, and a commit larger than the journal fails with `NoSpace`.
 - **G20** · sync policy: dirty metadata is committed by a 5 s periodic work, `fsync`, `sync_fs` and unmount, or when the dirty bytes exceed ¼ of the journal. Design: group commit with bounded latency and `O_SYNC`/`dirsync` (§7.9).
 - **G21** · block sizes: one `system` pool with 64 KiB blocks, full-block allocation only. Missing: fragments and subblock allocation, inline data, data pools with large blocks, and placement policy (§7.6, §9).
-- **G22** · replication: one replica for data and metadata. The `BlockPtr` replica slots, failure-group-aware placement and the descriptor majority across failure groups are not used yet (§10.6, §7.2). The descriptor set is just the first 1/3/5 disks.
+- **G22** · replication: implemented as mirrored disks. A disk of the file system is a group of 1 to 3 NSDs on different nodes that hold identical copies; every block (data and metadata) has the copies of its disk. The `BlockPtr` replica slots, per-file replication factors, failure-group-aware placement of individual blocks, missed-update logs (a returning NSD is resynchronized by checksum comparison of its whole data area) and the descriptor majority across failure groups are not used (§10.6, §14.2, §7.2). The descriptor set is just the first 1/3/5 disks. A read error does not fail over to the next copy within one request, and nothing rewrites a bad copy (self-heal).
 - **G23** · allocation: a node scans alloc map segments from its own regions sequentially, with no region ownership via the allocation manager, no free-space statistics service, and no lazy region initialization. `statfs` free blocks come from a full map scan at mount (§9.1–9.3).
 - **G24** · inode file growth is one block at a time, not in inode chunks. The inode alloc map is scanned linearly from the start of each region (§7.5, I.8).
 - **G25** · directories: extendible hashing with splits only. No merge or shrink on delete, no `d_revalidate` or negative-dentry tokens (§7.8).
@@ -88,7 +88,7 @@ Format: `ID` · area · what is missing or wrong → what the design requires (�
 ### NSD protocol
 
 - **G43** · NSD serving: synchronous bios in a work item per request, no per-NSD queues, no elevator or coalescing, no NSD buffer pool and no zero-copy. Requests are capped at 1 MiB. There is only one server per NSD (§11.5).
-- **G44** · NSD failover: calls to a down server are retried for 30 s and then fail with EIO. There is no next-server failover and no disk state change (`down`/`recovering`, §6.4, §11.5).
+- **G44** · NSD failover: an NSD whose server is declared failed goes `down` in the configuration and its mirrors carry on; `tess nsd start` resynchronizes it. There is no second server per NSD (shared LUNs), no automatic `down` after repeated I/O errors (§6.4), and a file system without mirrors still fails its I/O to a down server after 30 s of retries.
 - **G45** · `SET_NSDS` opens served devices by path, not exclusively, with no label check on the server side (§6.1).
 
 ### Configuration and operation

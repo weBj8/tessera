@@ -192,6 +192,7 @@ catalog! {
     Nsd/3: NsdFlush => NsdFlush, NsdFlushReply(Empty);
     Nsd/4: NsdInfo => NsdInfo, NsdInfoReply(NsdInfoReply);
     Nsd/5: NsdBatch => NsdBatch, NsdBatchReply(NsdBatchReply);
+    Nsd/6: NsdSum => NsdSum, NsdSumReply(NsdReadReply);
 
     Ship/1: ShipJoin => ShipJoin, ShipJoinReply(Empty);
     Ship/2: ShipReady => ShipReady;

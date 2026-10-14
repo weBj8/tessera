@@ -277,6 +277,9 @@ msgs! {
     pub struct NsdWriteReply { pub nsect: u32 }
     pub struct NsdFlush { pub nsd_id: [u8; 16] }
     pub struct NsdInfo { pub nsd_id: [u8; 16] }
+    /// Checksums of a range for a mirror resync (§14.2): the reply bulk
+    /// holds one 8-byte sum per 64 KiB, computed by the server.
+    pub struct NsdSum { pub nsd_id: [u8; 16], pub sector: u64, pub nsect: u32 }
     pub struct NsdInfoReply { pub size: u64, pub sector_size: u32, pub wcache: bool, pub pi: bool, pub state: u8 }
     #[wire(check)]
     pub struct NsdBatch { pub ios: Vec<NsdIo> }

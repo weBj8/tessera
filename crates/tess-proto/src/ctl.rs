@@ -36,6 +36,9 @@ pub mod genl {
     /// `EXPEL`: no blob. The node was declared failed: every mount fails
     /// and its tokens are forgotten (§13.7).
     pub const CMD_EXPEL: u8 = 7;
+    /// `RESYNC`: blob = [`super::Resync`], reply blob =
+    /// [`super::ResyncDone`]; runs synchronously.
+    pub const CMD_RESYNC: u8 = 8;
     /// The single attribute carrying a Wire-encoded body.
     pub const ATTR_BLOB: u16 = 1;
 }
@@ -145,7 +148,23 @@ pub const MAX_FS_NAME: usize = 64;
 /// Longest device path.
 pub const MAX_DEV_PATH: usize = 256;
 
-/// One disk of a file system and how this node reaches it.
+/// Availability of a disk (§6.4).
+pub mod disk_state {
+    /// Read and written.
+    pub const UP: u8 = 0;
+    /// Neither read nor written (its server failed); its copies go stale.
+    pub const DOWN: u8 = 1;
+    /// Written, not read: being resynchronized from its mirrors.
+    pub const RECOVERING: u8 = 2;
+}
+
+/// Most mirror copies of one disk (§10.6).
+pub const MAX_MIRRORS: u8 = 3;
+
+/// One physical disk (NSD) of a file system and how this node reaches it.
+/// The file system addresses logical disks (`index`); a logical disk is a
+/// mirror group of 1 to [`MAX_MIRRORS`] NSDs (`member` 0 first) that hold
+/// identical copies (§10.6).
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
 pub struct MountDisk {
@@ -156,6 +175,10 @@ pub struct MountDisk {
     pub dev: Bytes,
     /// NSD server reached through the NSD protocol when `dev` is empty.
     pub server: NodeId,
+    /// Position in the mirror group of `index`.
+    pub member: u8,
+    /// [`disk_state`].
+    pub state: u8,
 }
 
 /// Prepares a mount (`MOUNT_PREPARE`, §12.8, K.3): everything the module
@@ -175,7 +198,8 @@ pub struct MountPrepare {
     /// Position of this node among `n_nodes` for allocation region choice.
     pub node_pos: u32,
     pub n_nodes: u32,
-    /// Sorted by `index`, indices `1..=n`.
+    /// Sorted by `(index, member)`: indices `1..=n`, members `0..k` of
+    /// each index.
     pub disks: Vec<MountDisk>,
     /// Owner of each log slot (node id, 0 = unused): the token server
     /// replays the slot of a failed node (§13.1).
@@ -195,14 +219,51 @@ impl MountPrepare {
             && self.local != 0
             && self.token_server != 0
             && self.slot_nodes.len() <= usize::from(u16::MAX)
-            && self.disks.iter().enumerate().all(|(i, d)| {
-                d.index as usize == i + 1
-                    && d.dev.0.len() <= MAX_DEV_PATH
-                    && !d.dev.0.contains(&0)
-                    && (!d.dev.0.is_empty() || d.server != 0)
-            });
+            && disks_ok(&self.disks);
         if ok { Ok(()) } else { Err(WireError::Invalid) }
     }
+
+    /// Number of logical disks.
+    pub fn n_disks(&self) -> u32 {
+        self.disks.last().map_or(0, |d| d.index)
+    }
+
+    /// Members of logical disk `index`.
+    pub fn members(&self, index: u32) -> impl Iterator<Item = &MountDisk> {
+        self.disks.iter().filter(move |d| d.index == index)
+    }
+
+    pub fn member(&self, index: u32, member: u8) -> Option<&MountDisk> {
+        self.disks
+            .iter()
+            .find(|d| d.index == index && d.member == member)
+    }
+}
+
+/// Members sorted by `(index, member)`, indices `1..=n` without gaps,
+/// members `0..k` (`k <= MAX_MIRRORS`) per index.
+fn disks_ok(disks: &[MountDisk]) -> bool {
+    let mut prev: Option<(u32, u8)> = None;
+    for d in disks {
+        let next = match prev {
+            None => d.index == 1 && d.member == 0,
+            Some((i, m)) => {
+                (d.index == i && u16::from(d.member) == u16::from(m) + 1)
+                    || (u64::from(d.index) == u64::from(i) + 1 && d.member == 0)
+            }
+        };
+        if !next
+            || d.member >= MAX_MIRRORS
+            || d.state > disk_state::RECOVERING
+            || d.dev.0.len() > MAX_DEV_PATH
+            || d.dev.0.contains(&0)
+            || (d.dev.0.is_empty() && d.server == 0)
+        {
+            return false;
+        }
+        prev = Some((d.index, d.member));
+    }
+    true
 }
 
 /// One disk of a new file system.
@@ -229,15 +290,21 @@ pub struct Mkfs {
     pub log_slots: u32,
     pub journal_bytes: u64,
     pub now_ns: u64,
-    /// Sorted by `disk.index`, indices `1..=n`; every disk must carry a
-    /// free label of `cluster_id`.
+    /// Copies of every block (mirror group size of each disk, §10.6).
+    pub replicas: u8,
+    /// Sorted by `(disk.index, disk.member)` as in [`MountPrepare`];
+    /// every disk must carry a free label of `cluster_id`.
     pub disks: Vec<MkfsDisk>,
 }
 
 impl Mkfs {
     pub fn check(&self) -> Result<(), WireError> {
         self.prepare().check()?;
-        if self.log_slots == 0 || self.journal_bytes == 0 {
+        if self.log_slots == 0
+            || self.journal_bytes == 0
+            || self.replicas == 0
+            || self.replicas > MAX_MIRRORS
+        {
             return Err(WireError::Invalid);
         }
         Ok(())
@@ -257,6 +324,26 @@ impl Mkfs {
             slot_nodes: Vec::new(),
         }
     }
+}
+
+/// Resynchronize member `member` of disk `index` of a prepared file
+/// system from an up member (`RESYNC`, §14.2): the module compares
+/// checksums chunk by chunk and copies the chunks that differ, repeating
+/// until a pass finds none.
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct Resync {
+    pub fs_name: Bytes,
+    pub index: u32,
+    pub member: u8,
+}
+
+/// Reply to `RESYNC`.
+#[derive(Wire, Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct ResyncDone {
+    pub scanned: u64,
+    pub copied: u64,
 }
 
 /// Upper bound on NSDs served by one node.

@@ -6,7 +6,7 @@
 # on every VM, creates the cluster configuration with `tess`, loads the
 # module, starts tesserad and checks that every node sees all peers up.
 #
-# Usage: tests/vm/harness.sh {deploy|up|check|single|cluster|stress|failover|down|logs|all}
+# Usage: tests/vm/harness.sh {deploy|up|check|single|cluster|stress|failover|mirror|down|logs|all}
 #
 #   up/check  step 1: cluster formation: config store (Raft) on every
 #             node, full TCP mesh
@@ -18,6 +18,7 @@
 #             namespace changes on one node are seen by the others, under
 #             concurrent creates/unlinks, renames, hard links and
 #             symlinks, and survive umount + remount
+#   mirror    mirrored disk: its server fails, resync, the other copy fails
 #   stress    fsx and fsstress on every node at once (xfstests' ltp tools)
 #   failover  node failure: one VM is frozen holding the metadata token;
 #             the others recover its journal and continue; it rejoins
@@ -402,6 +403,71 @@ failover() {
 	log "PASS: node failure recovered in $((t1 - t0)) s, $acked synced files kept, node rejoined"
 }
 
+# Mirrored disks (§10.6, §6.4, §14.2): fs3 has one disk, a mirror group
+# of the data disks of the first two VMs. The second VM is cut off the
+# network while every node writes: it is declared failed and its NSD goes
+# down, the others keep working on the first copy. After it rejoins, its
+# NSD is resynchronized (only what changed is copied); then the first NSD
+# is stopped and everything is read back from the second copy alone.
+mirror() {
+	local m=/mnt/fs3 v t i sha1 sha2 b=${VMS[1]}
+	up
+	check >/dev/null
+	vm "$BUILD_VM" "tess cluster set --lease-ms 5000 --failure-ms 8000"
+	vm "${VMS[0]}" "tess nsd create d1 --device $(data_disk "${VMS[0]}") --fg 1 --force"
+	vm "$b" "tess nsd create d2 --device $(data_disk "$b") --fg 2 --force"
+	sleep 2
+	vm "$BUILD_VM" "tess fs create fs3 --nsd d1+d2 --slots ${#VMS[@]} && tess fs list"
+	sleep 2
+	for v in "${VMS[@]}"; do
+		ssh "$HOST" "incus file push -q /dev/stdin $v/root/clusterops.sh" <"$ROOT/tests/vm/clusterops.sh"
+		vm "$v" "tess fs mount fs3 $m"
+	done
+	sha1=$(cops "${VMS[0]}" put $m/before 5000000)
+	log "cutting $b (server of d2) off the network while ${VMS[0]} and ${VMS[2]} write"
+	net_cut "$b" down
+	t=$SECONDS
+	sha2=$(cops "${VMS[2]}" put $m/during 7000000)
+	vm "${VMS[0]}" "mkdir $m/dir && for i in \$(seq 50); do echo \$i >$m/dir/f\$i; done && sync -f $m/dir"
+	log "writes went on after $((SECONDS - t)) s"
+	vm "${VMS[0]}" "tess nsd list" | tee "$LOGS/mirror.nsds"
+	grep -q '^d2 .* down ' "$LOGS/mirror.nsds"
+	[ "$(cops "${VMS[2]}" sha $m/before)" = "$sha1" ]
+	log "reconnecting $b"
+	net_cut "$b" up
+	t=$((SECONDS + 90))
+	until vm "${VMS[0]}" "tess node list" | grep "$b" | grep -q ' up  *1 '; do
+		[ $SECONDS -lt $t ] || { log "FAIL: $b did not rejoin"; return 1; }
+		sleep 1
+	done
+	vm "$b" "umount -l $m; sleep 1; tess fs mount fs3 $m"
+	log "resynchronizing d2 from d1"
+	vm "${VMS[0]}" "tess nsd start d2" | tee "$LOGS/mirror.resync"
+	grep -q 'd2 is up' "$LOGS/mirror.resync"
+	log "stopping d1: everything is read from d2"
+	vm "${VMS[0]}" "tess nsd stop d1"
+	sleep 4
+	for v in "${VMS[@]}"; do
+		vm "$v" "echo 3 >/proc/sys/vm/drop_caches"
+	done
+	for v in "${VMS[@]}"; do
+		vm "$v" "umount $m && tess fs mount fs3 $m"
+	done
+	[ "$(same sha $m/before)" = "$sha1" ]
+	[ "$(same sha $m/during)" = "$sha2" ]
+	[ "$(same ls $m/dir | wc -l)" -eq 50 ]
+	[ "$(same cat $m/dir/f50)" = 50 ]
+	log "writing with only d2, then bringing d1 back"
+	sha1=$(cops "$b" put $m/after 3000000)
+	vm "${VMS[0]}" "tess nsd start d1" | tee -a "$LOGS/mirror.resync"
+	[ "$(same sha $m/after)" = "$sha1" ]
+	for v in "${VMS[@]}"; do
+		vm "$v" "umount $m"
+	done
+	logs
+	log "PASS: mirrored disk survived its server's failure, resync and the loss of the other copy"
+}
+
 # Stress (M2): fsx on a private file and fsstress in a private directory
 # on every node at once, over one file system, then a cross-node listing
 # check and a remount. fsx and fsstress come from xfstests, built on the
@@ -468,11 +534,12 @@ single) single ;;
 cluster) cluster ;;
 failover) failover ;;
 stress) stress ;;
+mirror) mirror ;;
 down) down ;;
 logs) logs ;;
-all) deploy && up && check && single && cluster && stress && failover ;;
+all) deploy && up && check && single && cluster && stress && failover && mirror ;;
 *)
-	echo "usage: $0 {deploy|up|check|single|cluster|stress|failover|down|logs|all}" >&2
+	echo "usage: $0 {deploy|up|check|single|cluster|stress|failover|mirror|down|logs|all}" >&2
 	exit 2
 	;;
 esac
