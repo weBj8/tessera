@@ -92,11 +92,22 @@ enum FsCmd {
         /// Node running the token server (default: the lowest node id).
         #[arg(long)]
         token_server: Option<String>,
+        /// Format NSDs whose label still names a file system that is no
+        /// longer configured (after `tess fs delete`).
+        #[arg(long)]
+        force: bool,
     },
+    /// Delete a file system from the configuration. It must not be
+    /// mounted; its disks keep their data until formatted again.
+    Delete { name: String },
     /// List file systems.
     List,
     /// Mount a file system on this node.
     Mount { name: String, dir: PathBuf },
+    /// Hand the module what it needs to mount a file system on this node,
+    /// without mounting it (for `mount -t tessera NAME DIR`, which the
+    /// mount.tessera helper runs after this).
+    Prepare { name: String },
     /// Check a file system unmounted on every node (§19.7); exit status 1
     /// if problems remain.
     Fsck {
@@ -437,6 +448,7 @@ fn run(cli: Cli) -> Res {
             slots,
             journal_mib,
             token_server,
+            force,
         }) => {
             let c = api.require()?;
             let ts = match token_server {
@@ -487,6 +499,7 @@ fn run(cli: Cli) -> Res {
                 now_ns: now_ns(),
                 replicas: f.replicas() as u8,
                 disks,
+                force,
             };
             Module::open()?.mkfs(&req)?;
             api.update(|c| Ok(c.add_fs(f.clone())?))?;
@@ -576,6 +589,18 @@ fn run(cli: Cli) -> Res {
                 );
             }
         }
+        Cmd::Fs(FsCmd::Delete { name }) => {
+            let mounts = std::fs::read_to_string("/proc/mounts")?;
+            if mounts.lines().any(|l| {
+                let mut w = l.split_whitespace();
+                let (src, _, ty) = (w.next(), w.next(), w.next());
+                ty == Some("tessera") && src == Some(name.as_str())
+            }) {
+                return Err(format!("{name} is mounted on this node").into());
+            }
+            let (_, c) = api.update(|c| Ok(c.remove_fs(&name)?))?;
+            println!("deleted file system {name}, epoch {}", c.cluster.epoch);
+        }
         Cmd::Fs(FsCmd::List) => {
             let c = api.require()?;
             println!(
@@ -593,23 +618,12 @@ fn run(cli: Cli) -> Res {
                 );
             }
         }
+        Cmd::Fs(FsCmd::Prepare { name }) => prepare(&api.require()?, &name)?,
         Cmd::Fs(FsCmd::Mount { name, dir }) => {
-            let c = api.require()?;
-            let f = c
-                .filesystems
-                .iter()
-                .find(|f| f.name == name)
-                .ok_or_else(|| format!("no file system {name}"))?;
-            let me = c
-                .node_by_name(&hostname()?)
-                .ok_or("this host is not a cluster node")?
-                .id;
-            // tesserad keeps this current too; pushing it here makes the
-            // mount independent of the daemon's polling interval.
-            Module::open()?.mount_prepare(&c.mount_prepare(f, me)?)?;
+            prepare(&api.require()?, &name)?;
             std::fs::create_dir_all(&dir)?;
             let st = std::process::Command::new("mount")
-                .args(["-t", "tessera", &name])
+                .args(["-i", "-t", "tessera", &name])
                 .arg(&dir)
                 .status()?;
             if !st.success() {
@@ -646,6 +660,23 @@ fn run(cli: Cli) -> Res {
             }
         }
     }
+    Ok(())
+}
+
+/// Push the mount request of file system `name` for this node. tesserad
+/// keeps it current too; pushing it here makes a mount independent of the
+/// daemon's polling interval.
+fn prepare(c: &ClusterConfig, name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let f = c
+        .filesystems
+        .iter()
+        .find(|f| f.name == name)
+        .ok_or_else(|| format!("no file system {name}"))?;
+    let me = c
+        .node_by_name(&hostname()?)
+        .ok_or("this host is not a cluster node")?
+        .id;
+    Module::open()?.mount_prepare(&c.mount_prepare(f, me)?)?;
     Ok(())
 }
 

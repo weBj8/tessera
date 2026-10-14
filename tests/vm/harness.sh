@@ -6,7 +6,7 @@
 # on every VM, creates the cluster configuration with `tess`, loads the
 # module, starts tesserad and checks that every node sees all peers up.
 #
-# Usage: tests/vm/harness.sh {deploy|up|check|single|cluster|stress|failover|mirror|down|logs|all}
+# Usage: tests/vm/harness.sh {deploy|up|check|single|cluster|stress|failover|mirror|xfstests|down|logs|all}
 #
 #   up/check  step 1: cluster formation: config store (Raft) on every
 #             node, full TCP mesh
@@ -20,6 +20,7 @@
 #             symlinks, and survive umount + remount
 #   mirror    mirrored disk: its server fails, resync, the other copy fails
 #   stress    fsx and fsstress on every node at once (xfstests' ltp tools)
+#   xfstests  xfstests generic quick group on the first VM (M1)
 #   failover  node failure: one VM is frozen holding the metadata token;
 #             the others recover its journal and continue; it rejoins
 #
@@ -542,6 +543,48 @@ mirror() {
 	log "PASS: mirrored disk survived its server's failure, resync and the loss of the other copy"
 }
 
+# xfstests (M1 exit criterion): the generic quick group on the first VM,
+# over a test file system on its data disk and a scratch file system on a
+# second disk (added to the VM if missing). XFSTESTS_GROUP / XFSTESTS_ARGS
+# override what runs; tests/vm/xfstests/exclude lists the tests known not
+# to apply, with reasons. Results go to $LOGS/xfstests.
+xfstests() {
+	local v=$BUILD_VM sd
+	sd=$(printf %s "$v" | sed 's/-/--/g')
+	up
+	check >/dev/null
+	if ! ssh "$HOST" incus config device show "$v" | grep -q "^$v-scratch:"; then
+		log "adding a scratch disk to $v"
+		ssh "$HOST" "incus storage volume create default $v-scratch --type=block size=40GiB && incus config device add $v $v-scratch disk pool=default source=$v-scratch"
+		sleep 3
+	fi
+	log "building xfstests on $v"
+	vm "$v" "test -d /root/xfstests || git clone -q --depth 1 https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git /root/xfstests
+		pacman -S --needed --noconfirm autoconf automake libtool make gcc acl attr xfsprogs bc python psmisc quota-tools fio liburing >/dev/null
+		cd /root/xfstests && { test -x ltp/fsx && test -x src/godown || make -k -j8 >/tmp/xfstests-build.log 2>&1 || true; }
+		test -x ltp/fsx && test -x src/godown" 
+	vm "$v" "rm -rf /root/xt && mkdir -p /root/xt"
+	for f in setup.sh mkfs.tessera fsck.tessera mount.tessera exclude; do
+		ssh "$HOST" "incus file push -q /dev/stdin $v/root/xt/$f" <"$ROOT/tests/vm/xfstests/$f"
+	done
+	vm "$v" "bash /root/xt/setup.sh"
+	log "NSDs and file systems for xfstests"
+	vm "$v" "umount /mnt/test /mnt/scratch 2>/dev/null; tess nsd create d1 --device $(data_disk "$v") --force >/dev/null 2>&1 || true
+		tess nsd create s1 --device /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_incus_$sd--scratch --force >/dev/null 2>&1 || true
+		mkfs.tessera xtest >/dev/null && mkfs.tessera xscratch >/dev/null"
+	log "running xfstests ${XFSTESTS_GROUP:--g quick} on $v"
+	vm "$v" "cd /root/xfstests && ./check -E /root/xt/exclude ${XFSTESTS_ARGS:-${XFSTESTS_GROUP:--g quick}} >/root/xfstests.out 2>&1; tail -n 6 /root/xfstests.out" | tee "$LOGS/xfstests.summary"
+	mkdir -p "$LOGS/xfstests"
+	vm "$v" "cd /root/xfstests && cat /root/xfstests.out; for f in results/*/*.out.bad; do [ -e \"\$f\" ] && { echo \"=== \$f\"; head -n 40 \"\$f\"; }; done; true" >"$LOGS/xfstests/report" 2>&1
+	if grep -q '^Failures:' "$LOGS/xfstests.summary" ||
+		! grep -Eq '^(Passed all [1-9][0-9]* tests|Not run:)' "$LOGS/xfstests/report" ||
+		grep -q '^Interrupted' "$LOGS/xfstests/report"; then
+		log "FAIL: xfstests failures, or none ran (see $LOGS/xfstests/report)"
+		return 1
+	fi
+	log "PASS: xfstests ${XFSTESTS_GROUP:--g quick}"
+}
+
 # Stress (M2): fsx on a private file and fsstress in a private directory
 # on every node at once, over one file system, then a cross-node listing
 # check and a remount. fsx and fsstress come from xfstests, built on the
@@ -612,11 +655,12 @@ cluster) cluster ;;
 failover) failover ;;
 stress) stress ;;
 mirror) mirror ;;
+xfstests) xfstests ;;
 down) down ;;
 logs) logs ;;
 all) deploy && up && check && single && cluster && stress && failover && mirror ;;
 *)
-	echo "usage: $0 {deploy|up|check|single|cluster|stress|failover|mirror|down|logs|all}" >&2
+	echo "usage: $0 {deploy|up|check|single|cluster|stress|failover|mirror|xfstests|down|logs|all}" >&2
 	exit 2
 	;;
 esac

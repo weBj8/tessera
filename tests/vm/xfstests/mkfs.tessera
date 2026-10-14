@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# mkfs helper for xfstests (installed as /usr/bin/mkfs.tessera). xfstests
+# runs `mkfs -t tessera [options] NAME`; NAME is a file system name listed
+# in /etc/tessera/xfstests.map ("NAME NSD [NSD...]"). The file system is
+# deleted from the configuration and created again on the same NSDs.
+# Options are ignored.
+set -e
+for a; do name=$a; done
+[ -n "$name" ] || { echo "usage: mkfs.tessera [options] NAME" >&2; exit 1; }
+nsds=$(awk -v n="$name" '$1 == n { $1 = ""; print }' /etc/tessera/xfstests.map)
+[ -n "$nsds" ] || { echo "mkfs.tessera: $name is not in /etc/tessera/xfstests.map" >&2; exit 1; }
+tess fs delete "$name" >/dev/null 2>&1 || true
+args=
+for d in $nsds; do args="$args --nsd $d"; done
+# shellcheck disable=SC2086
+exec tess fs create "$name" $args --slots 3 --force

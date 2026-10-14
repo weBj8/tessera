@@ -508,8 +508,12 @@ pub unsafe extern "C" fn tess_fs_disk_label(
         return TESS_EINVAL;
     };
     if let Some(job) = f.mkfs.as_mut() {
-        // Formatting: the NSD must belong to the cluster and be free.
-        if l.nsd_id != d.nsd_id || l.cluster_id != job.req.cluster_id || l.fs_id != [0; 16] {
+        // Formatting: the NSD must belong to the cluster and be free
+        // (or, with `force`, belong to a file system no longer configured).
+        if l.nsd_id != d.nsd_id
+            || l.cluster_id != job.req.cluster_id
+            || (l.fs_id != [0; 16] && !job.req.force)
+        {
             return errno(FsError::Inval);
         }
         return match job.labels.get_mut(pos) {

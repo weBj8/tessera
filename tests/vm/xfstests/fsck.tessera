@@ -1,0 +1,7 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# fsck helper for xfstests (installed as /usr/bin/fsck.tessera): checks
+# file system NAME (the last argument) offline. Exit status 4 if problems
+# remain, as fsck(8) expects.
+for a; do name=$a; done
+tess fs fsck "$name" || exit 4

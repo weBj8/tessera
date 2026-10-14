@@ -297,8 +297,13 @@ pub struct Mkfs {
     /// Copies of every block (mirror group size of each disk, §10.6).
     pub replicas: u8,
     /// Sorted by `(disk.index, disk.member)` as in [`MountPrepare`];
-    /// every disk must carry a free label of `cluster_id`.
+    /// every disk must carry a free label of `cluster_id`, or with
+    /// `force`, any label of its NSD in `cluster_id`.
     pub disks: Vec<MkfsDisk>,
+    /// Format NSDs whose label still names a file system. The caller has
+    /// checked that the configuration no longer has that file system
+    /// (`tess fs create --force`).
+    pub force: bool,
 }
 
 impl Mkfs {

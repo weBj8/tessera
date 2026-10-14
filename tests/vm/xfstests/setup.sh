@@ -1,0 +1,32 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Prepare an xfstests checkout (/root/xfstests) for FSTYP=tessera; run in
+# the VM by `harness.sh xfstests`. Idempotent.
+#
+# tessera mount sources are file system names, like the virtiofs mount
+# tags: xfstests learns to accept them, and otherwise treats tessera as a
+# local file system (real mkfs and fsck through the helpers above).
+set -euo pipefail
+X=/root/xfstests
+cd "$X"
+# Plain-string mount sources (common/config) and the TEST/SCRATCH checks
+# of _require_test/_require_scratch (common/rc).
+sed -i 's/^\t9p|fuse|tmpfs|virtiofs|afs)$/\t9p|fuse|tmpfs|virtiofs|afs|tessera)/' common/config
+sed -i 's/^\t9p|fuse|virtiofs)$/\t9p|fuse|virtiofs|tessera)/' common/rc
+grep -q 'virtiofs|afs|tessera)' common/config
+[ "$(grep -c '^	9p|fuse|virtiofs|tessera)$' common/rc)" -ge 2 ]
+install -m 0755 /root/xt/mkfs.tessera /root/xt/fsck.tessera /root/xt/mount.tessera /usr/bin/
+mkdir -p /etc/tessera /mnt/test /mnt/scratch
+printf 'xtest d1\nxscratch s1\n' >/etc/tessera/xfstests.map
+cat >"$X/local.config" <<'CFG'
+export FSTYP=tessera
+export TEST_DEV=xtest
+export TEST_DIR=/mnt/test
+export SCRATCH_DEV=xscratch
+export SCRATCH_MNT=/mnt/scratch
+CFG
+# Users some tests switch to.
+for u in fsgqa fsgqa2 123456-fsgqa; do
+	id "$u" >/dev/null 2>&1 || useradd -m "$u"
+done
+getent group fsgqa >/dev/null || groupadd fsgqa

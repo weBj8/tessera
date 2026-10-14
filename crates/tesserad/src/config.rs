@@ -454,6 +454,18 @@ impl ClusterConfig {
         Ok(())
     }
 
+    /// Forget file system `name`; its disks keep their data until they
+    /// are formatted again.
+    pub fn remove_fs(&mut self, name: &str) -> Result<(), ConfigError> {
+        let before = self.filesystems.len();
+        self.filesystems.retain(|f| f.name != name);
+        if self.filesystems.len() == before {
+            return Err(invalid(format!("no file system {name}")));
+        }
+        self.cluster.epoch += 1;
+        Ok(())
+    }
+
     /// Declare node `id` failed (§12.3): it leaves the membership, and the
     /// token server role of every file system it served moves to the up
     /// node with the lowest id (§13.3).
