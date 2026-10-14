@@ -2,7 +2,8 @@
 # tessera.ko = C glue + tess-kabi static library (§10.1, §E.3).
 
 obj-m := tessera.o
-tessera-y := main.o net/tcp.o ctl/genl.o tess_rust.o
+tessera-y := main.o net/tcp.o ctl/genl.o blk/disk.o vfs/super.o vfs/inode.o \
+	vfs/file.o tess_rust.o
 ccflags-y := -I$(src)
 
 # Rust codegen flags matching the kernel build (arch/x86/Makefile and the
@@ -31,8 +32,12 @@ $(obj)/libtess_kabi.a: FORCE
 # memcpy) are never linked in.
 lparen := (
 TESS_EXPORTS = $(shell grep -o ' \**tess_[a-z_]*$(lparen)' $(src)/include/tess_kabi.h | tr -d ' *$(lparen)')
+# Every Rust frame must fit the kernel's C frame limit (scripts/check-frames.sh).
+TESS_MAX_FRAME := $(if $(CONFIG_FRAME_WARN:0=),$(CONFIG_FRAME_WARN),2048)
 quiet_cmd_ld_rust = LD [R]  $@
-      cmd_ld_rust = $(LD) -r --gc-sections $(addprefix -u ,$(TESS_EXPORTS)) $< -o $@
+      cmd_ld_rust = $(LD) -r --gc-sections $(addprefix -u ,$(TESS_EXPORTS)) $< -o $@ && \
+		$(CONFIG_SHELL) $(src)/scripts/check-frames.sh $(OBJDUMP) $@ $(TESS_MAX_FRAME) || \
+		{ rm -f $@; false; }
 
 # objtool reports "unexpected end of section" for alloc's
 # handle_alloc_error: it ends in a call to a noreturn Rust function that

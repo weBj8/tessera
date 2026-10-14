@@ -106,10 +106,15 @@ static int __init tessera_init(void)
 	err = tess_genl_init();
 	if (err)
 		goto free_wq;
+	err = tess_fs_register();
+	if (err)
+		goto genl_exit;
 	queue_delayed_work(tm.wq, &tm.tick, msecs_to_jiffies(TESS_TICK_MS));
 	pr_info("tessera: loaded, boot id %16phN\n", boot_id);
 	return 0;
 
+genl_exit:
+	tess_genl_exit();
 free_wq:
 	destroy_workqueue(tm.wq);
 free_node:
@@ -119,6 +124,8 @@ free_node:
 
 static void __exit tessera_exit(void)
 {
+	/* No mounts exist: the module is pinned while one does. */
+	tess_fs_unregister();
 	tess_genl_exit();
 	WRITE_ONCE(tm.stopping, true);
 	cancel_delayed_work_sync(&tm.tick);

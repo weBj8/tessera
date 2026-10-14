@@ -1,0 +1,285 @@
+//! Single-node file system logic (§7, §9, §13.2).
+//!
+//! [`Fs`] implements the namespace and block-mapping operations of a mounted
+//! file system on top of the metadata [`cache`]. It never performs I/O
+//! itself: operations either complete, or fail with [`FsError::Need`] after
+//! queueing the reads they are missing; the embedder then drains
+//! [`Fs::pop_io`], performs the I/O, feeds read results back with
+//! [`Fs::fill`] and retries. Writes (journal pages, checkpoints, zeroing of
+//! new blocks) are queued the same way and must be executed in order.
+//!
+//! Every operation runs in a [`cache::Tx`]; a `Need` discards it, so a
+//! retried operation starts from unchanged state.
+
+pub mod alloc;
+pub mod bmap;
+pub mod cache;
+pub mod dir;
+pub mod geo;
+pub mod jnl;
+pub mod mkfs;
+mod ops;
+
+use ::alloc::vec::Vec;
+
+use tess_format::FormatError;
+use tess_format::addr::{BlockPtr, DiskAddr};
+use tess_format::block::{self, BlockHeader, BlockTrailer, BlockType, Expect};
+use tess_format::inode::{self, DiskInode};
+
+pub use ops::{Attr, DirEntryOut, Fs, IoReq, MountDisk, NewInode, SetAttr, StatFs};
+
+use alloc::AllocState;
+use bmap::Create;
+use cache::{Cache, Loc, Tx};
+use geo::{Geometry, sysino};
+
+/// Errors of file system operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsError {
+    /// Metadata must be read first: run the queued I/O and retry.
+    Need,
+    NoEnt,
+    Exist,
+    NotDir,
+    IsDir,
+    NotEmpty,
+    NoSpace,
+    NameTooLong,
+    /// File too large for the block map.
+    TooBig,
+    Inval,
+    /// An I/O error was reported; the file system no longer accepts changes.
+    Io,
+    /// On-disk metadata failed verification.
+    Corrupt,
+    /// Not mounted, or the operation does not apply in the current state.
+    Stale,
+}
+
+impl From<FormatError> for FsError {
+    fn from(e: FormatError) -> Self {
+        match e {
+            FormatError::NotFound => Self::NoEnt,
+            FormatError::Exists => Self::Exist,
+            _ => Self::Corrupt,
+        }
+    }
+}
+
+impl core::fmt::Display for FsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(self, f)
+    }
+}
+
+/// Per-operation context: geometry, cache and the transaction being built.
+pub(crate) struct Ctx<'a> {
+    pub geo: &'a Geometry,
+    pub cache: &'a mut Cache,
+    pub alloc: &'a mut AllocState,
+    pub tx: Tx,
+}
+
+impl Ctx<'_> {
+    pub fn read(&mut self, loc: Loc, len: usize) -> Result<&[u8], FsError> {
+        self.tx.read(self.cache, loc, len)
+    }
+
+    pub fn write(&mut self, loc: Loc, len: usize, kind: BlockType) -> Result<&mut [u8], FsError> {
+        self.tx.write(self.cache, loc, len, kind as u16)
+    }
+
+    pub fn loc(&self, a: DiskAddr) -> Result<Loc, FsError> {
+        Ok(Loc::new(a.disk, self.geo.byte_off(a)?))
+    }
+
+    pub fn expect(&self, t: BlockType, owner: u64, owner_gen: u32, logical: u64) -> Expect {
+        Expect {
+            block_type: t,
+            fs_id_lo: self.geo.fs_id_lo,
+            owner_ino: owner,
+            owner_gen,
+            logical,
+        }
+    }
+
+    /// Payload of a verified metadata block.
+    pub fn block(&mut self, a: DiskAddr, exp: &Expect) -> Result<&[u8], FsError> {
+        let loc = self.loc(a)?;
+        let bs = self.geo.block_size();
+        let b = self.read(loc, bs)?;
+        block::open(b, exp)?;
+        let r = block::payload_range(bs)?;
+        b.get(r).ok_or(FsError::Corrupt)
+    }
+
+    /// Modify the payload of a verified metadata block and reseal it.
+    pub fn block_mut<R>(
+        &mut self,
+        a: DiskAddr,
+        exp: &Expect,
+        f: impl FnOnce(&mut [u8]) -> Result<R, FsError>,
+    ) -> Result<R, FsError> {
+        self.block_mut_hdr(a, exp, |_, pl| f(pl))
+    }
+
+    /// Like [`Self::block_mut`], with access to the header (e.g. `level`).
+    pub fn block_mut_hdr<R>(
+        &mut self,
+        a: DiskAddr,
+        exp: &Expect,
+        f: impl FnOnce(&mut BlockHeader, &mut [u8]) -> Result<R, FsError>,
+    ) -> Result<R, FsError> {
+        let loc = self.loc(a)?;
+        let bs = self.geo.block_size();
+        let b = self.write(loc, bs, exp.block_type)?;
+        let (mut hdr, trailer) = block::open(b, exp)?;
+        let r = f(
+            &mut hdr,
+            b.get_mut(block::payload_range(bs)?).ok_or(FsError::Corrupt)?,
+        )?;
+        block::seal(b, &hdr, &trailer)?;
+        Ok(r)
+    }
+
+    /// Header level and payload of a verified metadata block.
+    pub fn block_level(&mut self, a: DiskAddr, exp: &Expect) -> Result<(u8, &[u8]), FsError> {
+        let loc = self.loc(a)?;
+        let bs = self.geo.block_size();
+        let b = self.read(loc, bs)?;
+        let (hdr, _) = block::open(b, exp)?;
+        let r = block::payload_range(bs)?;
+        Ok((hdr.level, b.get(r).ok_or(FsError::Corrupt)?))
+    }
+
+    /// Create a fresh metadata block at `a` (not read from disk), let `f`
+    /// fill the zeroed payload, and seal it.
+    pub fn new_block(
+        &mut self,
+        a: DiskAddr,
+        exp: &Expect,
+        level: u8,
+        f: impl FnOnce(&mut [u8]) -> Result<(), FsError>,
+    ) -> Result<(), FsError> {
+        let loc = self.loc(a)?;
+        let bs = self.geo.block_size();
+        let mut hdr = BlockHeader::new(
+            exp.block_type,
+            exp.fs_id_lo,
+            exp.owner_ino,
+            exp.owner_gen,
+            exp.logical,
+        );
+        hdr.level = level;
+        let b = self.tx.create(loc, bs, exp.block_type as u16);
+        f(b.get_mut(block::payload_range(bs)?).ok_or(FsError::Corrupt)?)?;
+        block::seal(b, &hdr, &BlockTrailer::default())?;
+        Ok(())
+    }
+
+    /// The inode record of `ino` lives at byte `.1` of the subblock unit
+    /// `.0`. Inode records are cached and journaled per subblock so every
+    /// unit has a [`DiskAddr`].
+    pub fn inode_loc(&mut self, ino: u64) -> Result<(Loc, usize), FsError> {
+        let isz = self.geo.inode_size as u64;
+        if ino == 0 || ino >= self.geo.max_ino() {
+            return Err(FsError::Stale);
+        }
+        let ipb = self.geo.inodes_per_block();
+        let block = if ino < ipb {
+            self.geo.ifile_root
+        } else {
+            self.bmap(sysino::INODE_FILE, ino / ipb, Create::No)?
+                .ok_or(FsError::Stale)?
+                .addr
+        };
+        let byte = (ino % ipb) * isz;
+        let sub = self.geo.sub_size();
+        let base = self.geo.byte_off(block)?;
+        Ok((Loc::new(block.disk, base + byte / sub * sub), (byte % sub) as usize))
+    }
+
+    pub fn rec(&mut self, ino: u64) -> Result<&[u8], FsError> {
+        let (loc, off) = self.inode_loc(ino)?;
+        let (isz, sub) = (self.geo.inode_size, self.geo.sub_size() as usize);
+        self.read(loc, sub)?.get(off..off + isz).ok_or(FsError::Corrupt)
+    }
+
+    pub fn rec_mut(&mut self, ino: u64) -> Result<&mut [u8], FsError> {
+        let (loc, off) = self.inode_loc(ino)?;
+        let (isz, sub) = (self.geo.inode_size, self.geo.sub_size() as usize);
+        self.write(loc, sub, BlockType::Inode)?
+            .get_mut(off..off + isz)
+            .ok_or(FsError::Corrupt)
+    }
+
+    /// The inode `ino`; `Stale` if it is not allocated.
+    pub fn inode(&mut self, ino: u64) -> Result<DiskInode, FsError> {
+        let rec = self.rec(ino)?;
+        match inode::read_record(rec, ino)? {
+            Some(d) if !d.is_free() => Ok(d),
+            _ => Err(FsError::Stale),
+        }
+    }
+
+    pub fn put_inode(&mut self, ino: u64, d: &DiskInode) -> Result<(), FsError> {
+        let rec = self.rec_mut(ino)?;
+        inode::write_record(rec, ino, d)?;
+        Ok(())
+    }
+
+    /// Write a block pointer into the inode tail.
+    pub fn set_tail_ptr(&mut self, ino: u64, i: usize, p: &BlockPtr) -> Result<(), FsError> {
+        let d = self.inode(ino)?;
+        let rec = self.rec_mut(ino)?;
+        inode::set_tail_ptr(rec, d.xattr_len, i, p)?;
+        inode::reseal_record(rec)?;
+        Ok(())
+    }
+
+    /// Queue zeroing of a whole block before it is used.
+    pub fn zero_block(&mut self, a: DiskAddr) -> Result<(), FsError> {
+        let loc = self.loc(a)?;
+        self.tx.zero.push((loc, self.geo.block_size() as u64));
+        Ok(())
+    }
+}
+
+/// A single-replica pointer to a full block.
+pub(crate) fn full_ptr(geo: &Geometry, a: DiskAddr) -> BlockPtr {
+    let mut p = BlockPtr::NULL;
+    p.addr[0] = a;
+    p.nsub = geo.subs_per_block() as u16;
+    p
+}
+
+/// File type for directory entries from a mode.
+pub fn ftype_of(mode: u32) -> u8 {
+    use tess_format::dir::ftype;
+    use tess_format::inode::mode as m;
+    match mode & m::S_IFMT {
+        m::S_IFREG => ftype::REG,
+        m::S_IFDIR => ftype::DIR,
+        m::S_IFLNK => ftype::LNK,
+        m::S_IFCHR => ftype::CHR,
+        m::S_IFBLK => ftype::BLK,
+        m::S_IFIFO => ftype::FIFO,
+        m::S_IFSOCK => ftype::SOCK,
+        _ => ftype::UNKNOWN,
+    }
+}
+
+/// Collect block pointers stored in an indirect block payload.
+pub(crate) fn ind_ptrs(payload: &[u8], n: usize) -> Result<Vec<BlockPtr>, FsError> {
+    use tess_format::Fixed;
+    let mut v = Vec::new();
+    v.try_reserve(n).map_err(|_| FsError::NoSpace)?;
+    for i in 0..n {
+        let off = i * BlockPtr::SIZE;
+        v.push(BlockPtr::from_bytes(
+            payload.get(off..off + BlockPtr::SIZE).ok_or(FsError::Corrupt)?,
+        )?);
+    }
+    Ok(v)
+}

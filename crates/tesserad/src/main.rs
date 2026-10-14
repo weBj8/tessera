@@ -1,10 +1,10 @@
 //! `tesserad`: the per-node daemon (§12).
 //!
 //! It owns the node's view of the cluster configuration and keeps the
-//! kernel module's membership view current: on start, whenever the
-//! configuration file changes, and whenever the module reports another
-//! epoch (for example after it was reloaded). It polls both every
-//! `--interval` seconds.
+//! kernel module's membership view and mount requests (`MOUNT_PREPARE`)
+//! current: on start, whenever the configuration file changes, and
+//! whenever the module reports another epoch (for example after it was
+//! reloaded). It polls both every `--interval` seconds.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -42,11 +42,17 @@ fn sync(args: &Args, name: &str) -> Result<(), Box<dyn std::error::Error>> {
     let module = Module::open()?;
     let st = module.status()?;
     if st.epoch != cfg.cluster.epoch || st.local != me.id {
+        // Mount requests first: they carry no epoch, so the module's epoch
+        // only advances once everything of this configuration is in.
+        for f in &cfg.filesystems {
+            module.mount_prepare(&cfg.mount_prepare(f, me.id)?)?;
+        }
         module.set_membership(&cfg.membership(me.id)?)?;
         eprintln!(
-            "tesserad: installed membership epoch {} ({} nodes) as node {}",
+            "tesserad: installed membership epoch {} ({} nodes, {} file systems) as node {}",
             cfg.cluster.epoch,
             cfg.nodes.len(),
+            cfg.filesystems.len(),
             me.id
         );
     }

@@ -1,0 +1,387 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+//! Single-node file system tests over in-memory disks.
+
+use std::collections::BTreeSet;
+
+use tess_core::fs::cache::Loc;
+use tess_core::fs::mkfs::{MkfsDisk, MkfsParams, mkfs};
+use tess_core::fs::{Fs, FsError, IoReq, MountDisk, NewInode, SetAttr};
+use tess_format::inode::{Ts, mode};
+use tess_format::label::NsdLabel;
+
+const ROOT: u64 = 2;
+const MB: u64 = 1 << 20;
+
+struct Disks {
+    data: Vec<Vec<u8>>,
+    labels: Vec<NsdLabel>,
+    /// Stop applying writes after this many more requests (power cut).
+    cut_after: Option<usize>,
+}
+
+impl Disks {
+    fn new(sizes: &[u64]) -> Self {
+        let labels: Vec<NsdLabel> = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, s)| NsdLabel::new([i as u8 + 1; 16], [9; 16], *s, 4096, 1).unwrap())
+            .collect();
+        Self {
+            data: sizes.iter().map(|s| vec![0; *s as usize]).collect(),
+            labels,
+            cut_after: None,
+        }
+    }
+
+    fn exec(&mut self, r: IoReq) -> Option<(Loc, Vec<u8>)> {
+        if let Some(n) = self.cut_after.as_mut() {
+            if *n == 0 {
+                return match r {
+                    IoReq::Read { loc, len } => Some((loc, self.read(loc, len as usize))),
+                    _ => None,
+                };
+            }
+            *n -= 1;
+        }
+        match r {
+            IoReq::Read { loc, len } => Some((loc, self.read(loc, len as usize))),
+            IoReq::Write { loc, data } => {
+                let d = &mut self.data[loc.disk as usize - 1];
+                d[loc.off as usize..loc.off as usize + data.len()].copy_from_slice(&data);
+                None
+            }
+            IoReq::Zero { loc, len } => {
+                let d = &mut self.data[loc.disk as usize - 1];
+                d[loc.off as usize..(loc.off + len) as usize].fill(0);
+                None
+            }
+            IoReq::Flush { .. } => None,
+        }
+    }
+
+    fn read(&self, loc: Loc, len: usize) -> Vec<u8> {
+        self.data[loc.disk as usize - 1][loc.off as usize..loc.off as usize + len].to_vec()
+    }
+
+    fn mkfs(&mut self, slots: u32) -> [u8; 16] {
+        let mut p = MkfsParams::new([0x5a; 16], b"test", [3; 16], slots, 1_000_000_000);
+        p.journal_bytes = 2 * MB;
+        let disks: Vec<MkfsDisk> = self
+            .labels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| MkfsDisk {
+                label: *l,
+                fg: i as u32 + 1,
+            })
+            .collect();
+        for r in mkfs(&p, &disks).unwrap() {
+            assert!(self.exec(r).is_none());
+        }
+        p.fs_id
+    }
+
+    fn mount(&mut self, fs_id: [u8; 16], slot: u16) -> Fs {
+        let md = self
+            .labels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| MountDisk {
+                index: i as u32 + 1,
+                nsd_id: l.nsd_id,
+                data_start: l.data_start,
+            })
+            .collect();
+        let mut fs = Fs::new(fs_id, slot, 0, 1, md, 64 * MB as usize);
+        drive(&mut fs, self, |f| f.mount(now())).unwrap();
+        fs
+    }
+
+    fn pump(&mut self, fs: &mut Fs) {
+        while let Some(r) = fs.pop_io() {
+            if let Some((loc, d)) = self.exec(r) {
+                fs.fill(loc, d);
+            }
+        }
+    }
+}
+
+fn now() -> Ts {
+    Ts { sec: 100, nsec: 0 }
+}
+
+fn drive<R>(fs: &mut Fs, d: &mut Disks, mut f: impl FnMut(&mut Fs) -> Result<R, FsError>) -> Result<R, FsError> {
+    for _ in 0..1000 {
+        let r = f(fs);
+        d.pump(fs);
+        match r {
+            Err(FsError::Need) => continue,
+            r => return r,
+        }
+    }
+    panic!("operation never completed");
+}
+
+fn create(fs: &mut Fs, d: &mut Disks, dir: u64, name: &str, m: u32) -> Result<u64, FsError> {
+    let n = NewInode {
+        mode: m,
+        ..NewInode::default()
+    };
+    drive(fs, d, |f| f.create(dir, name.as_bytes(), n, now())).map(|a| a.ino)
+}
+
+fn write_file(fs: &mut Fs, d: &mut Disks, ino: u64, data: &[u8]) {
+    let bs = fs.block_size() as usize;
+    for (i, chunk) in data.chunks(bs).enumerate() {
+        let (loc, _) = drive(fs, d, |f| f.map(ino, i as u64, true)).unwrap().unwrap();
+        d.exec(IoReq::Write {
+            loc,
+            data: chunk.to_vec(),
+        });
+    }
+    let size = data.len() as u64;
+    drive(fs, d, |f| {
+        f.setattr(
+            ino,
+            SetAttr {
+                size: Some(size),
+                ..SetAttr::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+}
+
+fn read_file(fs: &mut Fs, d: &mut Disks, ino: u64) -> Vec<u8> {
+    let a = drive(fs, d, |f| f.getattr(ino)).unwrap();
+    let bs = fs.block_size();
+    let mut out = Vec::new();
+    for i in 0..a.size.div_ceil(bs) {
+        let n = (a.size - i * bs).min(bs) as usize;
+        match drive(fs, d, |f| f.map(ino, i, false)).unwrap() {
+            Some((loc, _)) => out.extend(d.read(loc, n)),
+            None => out.extend(vec![0; n]),
+        }
+    }
+    out
+}
+
+fn names(fs: &mut Fs, d: &mut Disks, dir: u64) -> BTreeSet<String> {
+    let mut pos = 0;
+    let mut out = BTreeSet::new();
+    loop {
+        let (v, end) = drive(fs, d, |f| f.readdir(dir, pos, 7)).unwrap();
+        for e in &v {
+            assert!(out.insert(String::from_utf8(e.name.clone()).unwrap()), "duplicate");
+            pos = e.next;
+        }
+        if end {
+            return out;
+        }
+    }
+}
+
+fn sync(fs: &mut Fs, d: &mut Disks) {
+    fs.sync().unwrap();
+    d.pump(fs);
+}
+
+#[test]
+fn create_write_read_unlink_remount() {
+    let mut d = Disks::new(&[64 * MB, 48 * MB]);
+    let id = d.mkfs(2);
+    let mut fs = d.mount(id, 0);
+    let st = fs.statfs().unwrap();
+    assert!(st.free_blocks > 300, "{st:?}");
+
+    let sub = create(&mut fs, &mut d, ROOT, "sub", mode::S_IFDIR | 0o755).unwrap();
+    let f1 = create(&mut fs, &mut d, ROOT, "hello.txt", mode::S_IFREG | 0o644).unwrap();
+    let f2 = create(&mut fs, &mut d, sub, "big", mode::S_IFREG | 0o600).unwrap();
+    assert_eq!(create(&mut fs, &mut d, ROOT, "sub", mode::S_IFREG), Err(FsError::Exist));
+    write_file(&mut fs, &mut d, f1, b"hello tessera\n");
+    // More blocks than the inode tail holds: needs an indirect level.
+    let big: Vec<u8> = (0..(2_600_000 + 17)).map(|i| (i * 7 % 251) as u8).collect();
+    write_file(&mut fs, &mut d, f2, &big);
+    assert_eq!(read_file(&mut fs, &mut d, f1), b"hello tessera\n");
+    assert_eq!(read_file(&mut fs, &mut d, f2), big);
+    // A sparse file: one block far out, holes read as zeros.
+    let sp = create(&mut fs, &mut d, sub, "sparse", mode::S_IFREG).unwrap();
+    let (loc, new) = drive(&mut fs, &mut d, |f| f.map(sp, 40_000, true)).unwrap().unwrap();
+    assert!(new);
+    d.exec(IoReq::Write { loc, data: vec![1; 10] });
+    assert_eq!(drive(&mut fs, &mut d, |f| f.map(sp, 39_999, false)).unwrap(), None);
+    assert_eq!(drive(&mut fs, &mut d, |f| f.map(sp, 40_000, false)).unwrap(), Some((loc, false)));
+    assert_eq!(names(&mut fs, &mut d, ROOT), ["hello.txt", "sub"].map(String::from).into());
+
+    // Unlink and free.
+    let a = drive(&mut fs, &mut d, |f| f.unlink(ROOT, b"hello.txt", false, now())).unwrap();
+    assert_eq!(a.nlink, 0);
+    drive(&mut fs, &mut d, |f| f.free_inode(f1)).unwrap();
+    assert_eq!(drive(&mut fs, &mut d, |f| f.getattr(f1)), Err(FsError::Stale));
+    assert_eq!(
+        drive(&mut fs, &mut d, |f| f.unlink(ROOT, b"sub", true, now())),
+        Err(FsError::NotEmpty)
+    );
+    sync(&mut fs, &mut d);
+    drive(&mut fs, &mut d, |f| f.unmount(now())).unwrap();
+    d.pump(&mut fs);
+
+    let mut fs = d.mount(id, 0);
+    assert_eq!(names(&mut fs, &mut d, ROOT), ["sub"].map(String::from).into());
+    let big_ino = drive(&mut fs, &mut d, |f| f.lookup(sub, b"big")).unwrap().unwrap().ino;
+    assert_eq!(big_ino, f2);
+    assert_eq!(read_file(&mut fs, &mut d, f2), big);
+    // Inode numbers are reused with a new generation.
+    let f3 = create(&mut fs, &mut d, ROOT, "again", mode::S_IFREG).unwrap();
+    assert_eq!(f3, f1);
+    assert_eq!(drive(&mut fs, &mut d, |f| f.getattr(f3)).unwrap().generation, 2);
+}
+
+#[test]
+fn many_names_split_buckets() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let mut want = BTreeSet::new();
+    for i in 0..3000 {
+        let n = format!("file-with-a-longish-name-{i:05}");
+        create(&mut fs, &mut d, ROOT, &n, mode::S_IFREG | 0o644).unwrap();
+        want.insert(n);
+        if fs.needs_sync() {
+            sync(&mut fs, &mut d);
+        }
+    }
+    assert_eq!(names(&mut fs, &mut d, ROOT), want);
+    for i in (0..3000).step_by(2) {
+        let n = format!("file-with-a-longish-name-{i:05}");
+        let a = drive(&mut fs, &mut d, |f| f.unlink(ROOT, n.as_bytes(), false, now())).unwrap();
+        drive(&mut fs, &mut d, |f| f.free_inode(a.ino)).unwrap();
+        want.remove(&n);
+        if fs.needs_sync() {
+            sync(&mut fs, &mut d);
+        }
+    }
+    sync(&mut fs, &mut d);
+    drive(&mut fs, &mut d, |f| f.unmount(now())).unwrap();
+    d.pump(&mut fs);
+    let mut fs = d.mount(id, 0);
+    assert_eq!(names(&mut fs, &mut d, ROOT), want);
+    for n in want.iter().take(20) {
+        assert!(drive(&mut fs, &mut d, |f| f.lookup(ROOT, n.as_bytes())).unwrap().is_some());
+    }
+}
+
+#[test]
+fn journal_replay_after_power_cut() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    for i in 0..10 {
+        create(&mut fs, &mut d, ROOT, &format!("f{i}"), mode::S_IFREG).unwrap();
+    }
+    // Commit: journal pages and flush land, home writes are lost.
+    fs.sync().unwrap();
+    let mut ios = Vec::new();
+    while let Some(r) = fs.pop_io() {
+        ios.push(r);
+    }
+    let first_flush = ios.iter().position(|r| matches!(r, IoReq::Flush { .. })).unwrap();
+    assert!(ios.len() > first_flush + 1, "home writes follow the journal");
+    for r in ios.into_iter().take(first_flush + 1) {
+        d.exec(r);
+    }
+    drop(fs);
+    let mut fs = d.mount(id, 0);
+    let want: BTreeSet<String> = (0..10).map(|i| format!("f{i}")).collect();
+    assert_eq!(names(&mut fs, &mut d, ROOT), want);
+
+    // An interrupted commit (journal pages partly written) is discarded:
+    // the state before it remains.
+    create(&mut fs, &mut d, ROOT, "lost", mode::S_IFREG).unwrap();
+    fs.sync().unwrap();
+    d.cut_after = Some(1);
+    d.pump(&mut fs);
+    d.cut_after = None;
+    drop(fs);
+    let mut fs = d.mount(id, 0);
+    assert_eq!(names(&mut fs, &mut d, ROOT), want);
+}
+
+#[test]
+fn truncate_and_errors() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let f = create(&mut fs, &mut d, ROOT, "t", mode::S_IFREG).unwrap();
+    let data = vec![0xabu8; 1_000_000];
+    write_file(&mut fs, &mut d, f, &data);
+    let before = fs.statfs().unwrap().free_blocks;
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            f,
+            SetAttr {
+                size: Some(1000),
+                ..SetAttr::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    sync(&mut fs, &mut d);
+    assert!(fs.statfs().unwrap().free_blocks > before);
+    let got = read_file(&mut fs, &mut d, f);
+    assert_eq!(got, data[..1000]);
+    // Growing again reads zeros past the old end.
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            f,
+            SetAttr {
+                size: Some(300_000),
+                ..SetAttr::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    let got = read_file(&mut fs, &mut d, f);
+    assert_eq!(&got[..1000], &data[..1000]);
+    assert!(got[1000..].iter().all(|b| *b == 0));
+
+    let bad = ["", ".", "..", "a/b"];
+    for n in bad {
+        assert_eq!(create(&mut fs, &mut d, ROOT, n, mode::S_IFREG), Err(FsError::Inval));
+    }
+    let long = "x".repeat(256);
+    assert_eq!(create(&mut fs, &mut d, ROOT, &long, mode::S_IFREG), Err(FsError::NameTooLong));
+    assert_eq!(create(&mut fs, &mut d, f, "x", mode::S_IFREG), Err(FsError::NotDir));
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.unlink(ROOT, b"nope", false, now())),
+        Err(FsError::NoEnt)
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.unlink(ROOT, b"t", true, now())),
+        Err(FsError::NotDir)
+    );
+}
+
+#[test]
+fn wrong_disks_refuse_mount() {
+    let mut d = Disks::new(&[64 * MB, 64 * MB]);
+    let id = d.mkfs(1);
+    let md = vec![MountDisk {
+        index: 1,
+        nsd_id: d.labels[0].nsd_id,
+        data_start: d.labels[0].data_start,
+    }];
+    let mut fs = Fs::new(id, 0, 0, 1, md, 1 << 24);
+    assert!(drive(&mut fs, &mut d, |f| f.mount(now())).is_err());
+    let mut fs = Fs::new([1; 16], 0, 0, 1, Vec::new(), 1 << 24);
+    assert!(drive(&mut fs, &mut d, |f| f.mount(now())).is_err());
+}

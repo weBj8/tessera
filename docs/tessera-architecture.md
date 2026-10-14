@@ -322,8 +322,12 @@ struct FsDescriptor {
     inode_size: u32,                 // 512, 1024, 4096
     max_repl_data: u8, max_repl_meta: u8,
     def_repl_data: u8, def_repl_meta: u8,
-    n_pools: u16, n_disks: u32,
+    n_pools: u16,
+    sys_block_shift: u8,             // system pool block size (log2), resolves the
+    sys_sub_shift: u8,               //   BlockPtrs below before the pool table is read
+    n_disks: u32,
     n_regions_meta: u32,             // regions in the system pool map
+    n_ino_regions: u32,              // inode alloc map regions (Appendix I.8)
     inode_file_root: BlockPtr,       // root of inode 1 block map
     root_fileset_ino: u64,           // inode of the root directory (2)
     journal_table: BlockPtr,         // system file mapping node slot -> journal
@@ -406,6 +410,7 @@ System files are ordinary files from the allocator's view, with metadata replica
 
 - The inode file (inode 1) is a sparse file of fixed-size inode records (`inode_size`, default 4 KiB, minimum 512 B). Inode number `i` is at byte offset `i × inode_size`. Inode file blocks live in the `system` pool and are read and written as whole metadata blocks (e.g. 64 inodes per 256 KiB block).
 - The inode file grows in *inode chunks* (default 64 × blocks) on demand. Free inodes are tracked in the inode alloc map (inode 13), split into regions like block maps (§9.1), so each node allocates inodes from its own region without conflicts.
+- Implemented (`tess-core::fs`): the inode file is a regular block-mapped system file whose block 0 is the descriptor's `inode_file_root`; inode 1's own tail maps the rest. New inode-file blocks are allocated one block at a time when an inode number beyond the mapped part is first used. Inode records are cached and journaled per subblock (a record never straddles a subblock), so `inode_size` must divide the subblock size; the defaults are 64 KiB blocks of 32 × 2 KiB subblocks and 1 KiB inodes.
 - Inode numbers are never reused while their generation would wrap; `generation` increments on each reuse so NFS handles `(ino, gen)` stay unique.
 
 ```rust
@@ -454,6 +459,7 @@ Tail layout, selected by `flags`:
 - A file's last logical block, if not full, may be a *fragment*: `nsub < S` consecutive subblocks inside one physical block. All other logical blocks are full blocks.
 - When a file with a fragment tail grows, the tail is extended in place if the following subblocks are free in the same block, else reallocated to a full block (copy-on-grow, done during writeback, no read-modify-write of the user data since the data is in cache).
 - Files smaller than one subblock and larger than inline size use a 1-subblock fragment.
+- Implemented so far: one pool (`system`) of 64 KiB blocks (directory blocks are whole FS blocks and the `DIR` payload format addresses at most 64 KiB); every file block is a full block, fragments and inline data are not used yet, and data and metadata have one replica.
 
 ### 7.7 Allocation maps
 
@@ -512,6 +518,7 @@ struct DirEntry {
 
 - Each mounting node is assigned a *log slot* (0..`log_slots`−1) at first mount; the slot is recorded in the journal table (inode 6) as `slot -> (node_id, journal_ino, size)`. Slots are sticky per node so a node reuses its own journal.
 - A journal is a system file in `system`, default 64 MiB (`journalSize`, 16 MiB to 1 GiB), replicated like metadata, preallocated contiguous where possible.
+- Implemented (`tess-core::fs::jnl`): physical logging only. Every sync writes one commit group `TxBegin, BlockImage × n, TxEnd{n}` covering every dirty metadata unit (a block or one inode subblock), flushes the journal disks, then writes the units home and flushes again; each page's `tail_lsn` is the first LSN of its group, so replay needs only the newest group. Mount reads the whole journal of its slot, finds the newest valid page, walks back to its `tail_lsn`, and if the slot is `DIRTY` in the journal table re-applies complete groups (incomplete ones are discarded). The logical record kinds of Appendix H are encoded and fuzzed but not yet written.
 - The journal is a circular log of 4 KiB *log pages*. Each page:
 
 ```rust
@@ -925,6 +932,7 @@ struct RegionStats {
 - `dentry_operations.d_revalidate`: a dentry is valid without RPC while the node holds `RO` on the `DirBlock` that contains the name (or negative entry); otherwise revalidate with one lookup.
 - `super_operations`: `alloc_inode`, `destroy_inode`, `write_inode` (no-op: MN handles), `evict_inode`, `sync_fs`, `statfs` (from AM cached stats, refreshed every 5 s), `show_options`, `freeze_fs` (for snapshots).
 - `export_operations` for NFS (§10.11).
+- Implemented (`kernel/vfs/`): `mount -t tessera <fsname> <dir>` (via `tess fs mount`) after `tesserad` or `tess` sent `MOUNT_PREPARE`; `lookup`, `create`, `mkdir`, `mknod`, `unlink`, `rmdir`, `setattr`, `getattr`, `readdir` (`.`/`..` synthesized, positions are the directory cookies of §7.8), `statfs`, `sync_fs`, `evict_inode` (frees unlinked inodes), buffered I/O with PAGE_SIZE folios (`read_folio`, `writepages`, `write_begin/write_end`, `fsync`). Every call into the core runs under one per-mount mutex with `memalloc_nofs_save`; metadata I/O runs synchronously under it, data I/O outside it. Size and mtime of buffered writes reach the core through `write_inode`. A periodic work commits dirty metadata every 5 s. Not yet: rename, link, symlink, xattrs/ACLs, readahead, large folios, direct I/O, tokens (single node only).
 
 ### 10.3 Read path (buffered)
 
@@ -1188,7 +1196,7 @@ Recovery (§13) for a removed node starts only when *all* of: the lease wait has
 
 ---
 
-- Implemented commands: `SET_MEMBERSHIP` and `STATS_GET` (`kernel/ctl/genl.c`, `tesserad::genl`). Each carries one attribute `TESS_A_BLOB` holding a Wire-encoded body from `tess-proto::ctl` (`Membership`, `NodeStatus`), so C never parses payloads and both sides share one decoder. `tesserad` re-pushes the view whenever the module's epoch or local id differs from the configuration (module reload, config change), polling every second. Membership views are validated (sorted unique non-zero ids, local node present) and must have a newer epoch than the installed one.
+- Implemented commands: `SET_MEMBERSHIP`, `STATS_GET`, `MOUNT_PREPARE` and `MKFS` (`kernel/ctl/genl.c`, `tesserad::genl`). Each carries one attribute `TESS_A_BLOB` holding a Wire-encoded body from `tess-proto::ctl` (`Membership`, `NodeStatus`, `MountPrepare`, `Mkfs`), so C never parses payloads and both sides share one decoder. `tesserad` re-pushes the view whenever the module's epoch or local id differs from the configuration (module reload, config change), polling every second. Membership views are validated (sorted unique non-zero ids, local node present) and must have a newer epoch than the installed one. `MOUNT_PREPARE` carries the file system id, the node's log slot (its position in node id order), and per disk the NSD id plus the device path if the disk is local; `tesserad` pushes one per configured file system before each membership change. `MKFS` formats synchronously in the netlink handler (no `MOUNT_COMMIT`/`UMOUNT` yet: the VFS mount and unmount drive the core directly).
 
 ## 13. Recovery
 
@@ -1406,11 +1414,13 @@ At `create`, the kernel evaluates `SET POOL`/`SET REPLICAS`/`SET DATASHIP` rules
 | `tess config set/get` | Parameters (§22) |
 | `tess upgrade` | Rolling upgrade (§19.5) |
 
-- Implemented so far: `tess` is a `clap` CLI. `tess cluster create <name>` / `tess cluster show` and `tess node add <host> --data ip[:port] [--id n]` / `node remove` / `node list` edit the cluster configuration (§12.2); `tess node status` queries the local module over netlink. The gRPC API, `--json` output and the remaining commands follow with their features.
+- Implemented so far: `tess` is a `clap` CLI. `tess cluster create <name>` / `tess cluster show` and `tess node add <host> --data ip[:port] [--id n]` / `node remove` / `node list` edit the cluster configuration (§12.2); `tess node status` queries the local module over netlink. `tess nsd create|list` and `tess fs create|list|mount` manage disks and file systems (§19.2); the configuration file records NSDs (`[[nsd]]`: name, id, server, device, failure group) and file systems (`[[fs]]`: name, id, log slots, NSD names in disk order). The gRPC API, `--json` output and the remaining commands follow with their features.
 
 ### 19.2 mkfs
 
 `tess fs create` runs on the FSM-to-be: writes labels' `fs_id`, creates descriptor replicas, system files, alloc maps (all free, regions initialized in parallel per disk), root directory, root fileset, empty journal table. Parallel over disks; target ≤ 60 s for 1,000 NSDs (dominated by writing region headers).
+
+Implemented: `tess fs create <name> --nsd <nsd>... [--slots n] [--journal-mib m]` sends `MKFS` (a Wire-encoded `tess-proto::ctl::Mkfs`) to the local module, which opens the disks through its access paths, checks that each carries a free label of this cluster, and writes the layout computed by `tess-core::fs::mkfs` (descriptor slots A and B on the descriptor set, disk/pool/journal tables, root directory, inode and block alloc maps, zeroed journals; labels with `fs_id` and `disk_index` last). `tess-tools mkfs|dump|label|show-label` run the same code on image files or devices without a module. `tess nsd create <name> --device <dev> [--fg n]` labels a local disk and records it in the cluster configuration.
 
 ### 19.3 Parallel admin jobs
 
@@ -1596,7 +1606,8 @@ There is no simulator. Distributed behaviour is tested on a real QEMU/KVM cluste
 - Correctness checking: workloads write self-verifying data (offset, generation, checksum); a checker compares the final state with a log of acknowledged operations; fsx and namespace-op (rename/link/`O_EXCL`) stress run from all nodes concurrently.
 - Every failure run keeps the VM console logs, `tesserad` logs, module trace buffer and disk images for replay with `tess-tools dump`.
 
-- Harness: `tests/vm/harness.sh {deploy|up|check|down|logs|all}` drives incus VMs on a test host (`TESS_HOST`, default `root@10.4.0.5`; VMs `tessera-1..3`, node id = position). `deploy` builds `tessera.ko`, `tess` and `tesserad` on the first VM against its running kernel and installs them on all VMs; `up` creates the cluster with `tess`, distributes `cluster.toml`, loads the module and starts `tesserad`; `check` waits until every node reports the current epoch and all peers `up`, and stores dmesg, daemon logs and status under `target/vm-logs/`.
+- Harness: `tests/vm/harness.sh {deploy|up|check|single|down|logs|all}` drives incus VMs on a test host (`TESS_HOST`, default `root@10.4.0.5`; VMs `tessera-1..3`, node id = position). `deploy` builds `tessera.ko`, `tess` and `tesserad` on the first VM against its running kernel and installs them on all VMs; `up` creates the cluster with `tess`, distributes `cluster.toml`, loads the module and starts `tesserad`; `check` waits until every node reports the current epoch and all peers `up`, and stores dmesg, daemon logs and status under `target/vm-logs/`.
+- `single` (step 2): on the first VM, `tess nsd create` labels its data disk, `tess fs create` formats it, `tess fs mount` mounts it; `tests/vm/fsops.sh` writes a tree (5 MB random file, 200 small files, a directory), verifies checksums, listing and contents, then the harness unmounts and remounts, unlinks most files, reloads the module and verifies again, and finally runs `tess-tools dump` on the unmounted disk.
 
 ### 23.4 Integration and performance
 
@@ -2140,7 +2151,7 @@ The kernel side needs no Rust bindings for VFS, MM, block, net or RDMA: C code u
 
 Cost: a cross-language call is an ordinary `call`; with a clang-built kernel, cross-language LTO can inline hot helpers (to be verified in M1).
 
-Build: `kernel/Kbuild` compiles `tess-kabi` with `cargo -Zbuild-std=core,alloc` against the kernel's own `scripts/target.json` and the kernel's Rust codegen flags (kernel code model, no red zone, retpolines, return thunks, IBT, call padding), then links the static library with `ld -r --gc-sections`, keeping only symbols reachable from the `tess_*` entry points of `tess_kabi.h`. Callouts (rule 4) are returned to C as an action queue (`tess_node_pop_action`: connect, send, close, log) rather than called through function pointers from inside Rust, so Rust code never runs C code while holding Rust borrows; later traits (`BlockIo`, `Rpc`) use the same pattern. objtool reports one benign warning for `alloc::alloc::handle_alloc_error`, whose noreturn callee is not in objtool's list of Rust noreturn functions.
+Build: `kernel/Kbuild` compiles `tess-kabi` with `cargo -Zbuild-std=core,alloc` against the kernel's own `scripts/target.json` and the kernel's Rust codegen flags (kernel code model, no red zone, retpolines, return thunks, IBT, call padding), then links the static library with `ld -r --gc-sections`, keeping only symbols reachable from the `tess_*` entry points of `tess_kabi.h`. Callouts (rule 4) are returned to C as an action queue (`tess_node_pop_action`: connect, send, close, log) rather than called through function pointers from inside Rust, so Rust code never runs C code while holding Rust borrows; later traits (`BlockIo`, `Rpc`) use the same pattern. After linking, `kernel/scripts/check-frames.sh` fails the build if any Rust function reserves more stack than `CONFIG_FRAME_WARN` (2048 B), the limit the kernel applies to C; rustc has no such check, and 16 KiB kernel stacks overflow on a few inlined 4 KiB arrays. Hence the format crates write pages and descriptor blocks into caller-provided heap buffers (`PageWriter::new(&mut buf)`, `FsDescriptor::encode_block(&mut buf)`), large structs are boxed, and core code uses unstable sorts (stable sort keeps a 4 KiB scratch on the stack). objtool reports one benign warning for `alloc::alloc::handle_alloc_error`, whose noreturn callee is not in objtool's list of Rust noreturn functions.
 
 ### E.4 Coding rules
 

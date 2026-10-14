@@ -207,7 +207,10 @@ fn sample_desc(desc_gen: u64) -> FsDescriptor {
         def_repl_meta: 2,
         n_pools: 1,
         n_disks: 3,
+        sys_block_shift: 18,
+        sys_sub_shift: 5,
         n_regions_meta: 64,
+        n_ino_regions: 16,
         inode_file_root: p,
         root_fileset_ino: 2,
         journal_table: p,
@@ -226,7 +229,8 @@ fn sample_desc(desc_gen: u64) -> FsDescriptor {
 #[test]
 fn descriptor_roundtrip_and_quorum() {
     let d = sample_desc(5);
-    let b = d.encode_block().unwrap();
+    let mut b = vec![0u8; 4096];
+    d.encode_block(&mut b).unwrap();
     assert_eq!(FsDescriptor::decode_block(&b).unwrap(), d);
     let mut c = b;
     c[300] ^= 4;
@@ -636,19 +640,18 @@ fn journal_records_roundtrip() {
 #[test]
 fn journal_pages_fragment_and_reassemble() {
     let recs = sample_records();
-    let mut pages = vec![];
-    let mut pw = PageWriter::default();
+    let mut pages: Vec<Vec<u8>> = vec![];
+    let mut cur = vec![0u8; 4096];
+    let mut pw = PageWriter::new(&mut cur).unwrap();
     let mut first_seq = 1u64;
     for (seq, (k, body)) in (1u64..).zip(&recs) {
         let mut rest: &[u8] = body;
         loop {
             let room = pw.free().saturating_sub(jnl::REC_HDR) & !7;
             if room == 0 && !rest.is_empty() || (pw.free() < jnl::REC_HDR + 8 && rest.is_empty()) {
-                pages.push(
-                    std::mem::take(&mut pw)
-                        .finish(3, first_seq, 0, 0, 0)
-                        .unwrap(),
-                );
+                pw.finish(3, first_seq, 0, 0, 0).unwrap();
+                pages.push(cur.clone());
+                pw = PageWriter::new(&mut cur).unwrap();
                 first_seq = seq;
                 continue;
             }
@@ -666,10 +669,9 @@ fn journal_pages_fragment_and_reassemble() {
             }
         }
     }
-    pages.push(
-        pw.finish(3, first_seq, 0, jnl::page_flags::COMMIT, 0)
-            .unwrap(),
-    );
+    pw.finish(3, first_seq, 0, jnl::page_flags::COMMIT, 0)
+        .unwrap();
+    pages.push(cur);
     assert!(pages.len() >= 3, "BlockImage must span pages");
 
     let mut out: Vec<(u8, Vec<u8>)> = vec![];
@@ -692,7 +694,7 @@ fn journal_pages_fragment_and_reassemble() {
         jnl::parse_page(&pages[0], 4).err(),
         Some(FormatError::WrongOwner)
     );
-    let mut bad = pages[0];
+    let mut bad = pages[0].clone();
     bad[1000] ^= 1;
     assert_eq!(jnl::parse_page(&bad, 3).err(), Some(FormatError::BadCrc));
 }
@@ -749,7 +751,9 @@ fn golden() {
             .unwrap()
             .to_vec(),
     ));
-    out.push(("desc.bin", sample_desc(3).encode_block().unwrap().to_vec()));
+    let mut desc = vec![0u8; 4096];
+    sample_desc(3).encode_block(&mut desc).unwrap();
+    out.push(("desc.bin", desc));
     let mut rec = vec![0u8; 512];
     let d = DiskInode {
         mode: inode::mode::S_IFDIR | 0o755,
@@ -759,16 +763,13 @@ fn golden() {
     };
     inode::write_record(&mut rec, 2, &d).unwrap();
     out.push(("inode.bin", rec));
-    let mut pw = PageWriter::default();
+    let mut page = vec![0u8; 4096];
+    let mut pw = PageWriter::new(&mut page).unwrap();
     for (seq, (k, b)) in (1u64..).zip(sample_records().iter().take(5)) {
         pw.push(*k, jnl::rec_flags::LAST, 9, seq, b).unwrap();
     }
-    out.push((
-        "logpage.bin",
-        pw.finish(1, 1, 0, jnl::page_flags::COMMIT, 0)
-            .unwrap()
-            .to_vec(),
-    ));
+    pw.finish(1, 1, 0, jnl::page_flags::COMMIT, 0).unwrap();
+    out.push(("logpage.bin", page));
     let mut blk = vec![0u8; 4096];
     {
         let r = block::payload_range(4096).unwrap();

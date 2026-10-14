@@ -16,6 +16,7 @@
 
 extern crate alloc;
 
+pub mod fs;
 #[cfg(target_os = "none")]
 mod kernel;
 
@@ -32,6 +33,8 @@ use tess_proto::wire::Wire;
 #[allow(non_camel_case_types)]
 pub struct tess_node {
     node: Node,
+    /// File systems prepared for mounting (`MOUNT_PREPARE`).
+    prepared: Vec<tess_proto::ctl::MountPrepare>,
     /// Bytes referenced by the last returned action.
     held: Vec<u8>,
 }
@@ -96,6 +99,7 @@ pub unsafe extern "C" fn tess_node_new(boot_id: *const u8) -> *mut tess_node {
     id.copy_from_slice(unsafe { slice(boot_id, 16) }.get(..16).unwrap_or(&[0; 16]));
     Box::into_raw(Box::new(tess_node {
         node: Node::new(id),
+        prepared: Vec::new(),
         held: Vec::new(),
     }))
 }

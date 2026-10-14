@@ -1,0 +1,397 @@
+//! Journal writer, mount-time scan and replay (§7.9, §13.2, Appendix H).
+//!
+//! Each sync writes one commit group: `TxBegin`, one `BlockImage` per dirty
+//! metadata unit, `TxEnd`, in log pages whose last page carries `COMMIT`.
+//! Once the pages are durable the units are written to their home
+//! locations, so at most the newest group is ever needed for replay; every
+//! page records the first LSN of its group as `tail_lsn`.
+//!
+//! Replay reads the whole journal, finds the newest valid page (highest
+//! `(wrap, seq)`), walks back to its `tail_lsn` and re-applies the images of
+//! every complete group from there. Images are physical, so replay is
+//! idempotent.
+
+use alloc::vec::Vec;
+
+use tess_format::addr::DiskAddr;
+use tess_format::jnl::{
+    LogPageHeader, LogRecord, MAX_FRAG, PageWriter, REC_HDR, page_flags,
+    parse_page, rec_flags,
+};
+use tess_format::{LOG_PAGE_SIZE, Writer};
+
+use super::cache::{Cache, Dirty, Loc};
+use super::geo::Geometry;
+use super::{FsError, IoReq};
+
+/// Journal geometry and write position of this node's log slot.
+#[derive(Debug, Clone)]
+pub struct Journal {
+    pub slot: u16,
+    /// Physical blocks of the journal file in logical order.
+    blocks: Vec<DiskAddr>,
+    pages_per_block: u64,
+    /// Next page index to write.
+    head: u64,
+    /// LSN seq of the next record.
+    seq: u64,
+    wrap: u32,
+}
+
+/// A record reassembled from page fragments.
+struct Rec {
+    kind: u8,
+    lsn: u64,
+    body: Vec<u8>,
+}
+
+impl Journal {
+    pub fn new(slot: u16, blocks: Vec<DiskAddr>, geo: &Geometry) -> Self {
+        Self {
+            slot,
+            blocks,
+            pages_per_block: (geo.block_size() / LOG_PAGE_SIZE) as u64,
+            head: 0,
+            seq: 1,
+            wrap: 0,
+        }
+    }
+
+    /// LSN seq the next record will get.
+    pub fn next_seq(&self) -> u64 {
+        self.seq
+    }
+
+    pub fn n_pages(&self) -> u64 {
+        self.blocks.len() as u64 * self.pages_per_block
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.n_pages() * LOG_PAGE_SIZE as u64
+    }
+
+    fn page_loc(&self, geo: &Geometry, i: u64) -> Result<Loc, FsError> {
+        let b = self
+            .blocks
+            .get((i / self.pages_per_block) as usize)
+            .ok_or(FsError::Corrupt)?;
+        Ok(Loc::new(
+            b.disk,
+            geo.byte_off(*b)? + (i % self.pages_per_block) * LOG_PAGE_SIZE as u64,
+        ))
+    }
+
+    /// Queue reads of every page. Returns `Need` until all are cached.
+    fn load(&self, geo: &Geometry, cache: &mut Cache) -> Result<(), FsError> {
+        let mut need = false;
+        for i in 0..self.n_pages() {
+            let loc = self.page_loc(geo, i)?;
+            if !cache.contains(loc) {
+                cache.want(loc, LOG_PAGE_SIZE)?;
+                need = true;
+            }
+        }
+        if need { Err(FsError::Need) } else { Ok(()) }
+    }
+
+    /// Scan the journal: position the writer after the newest page and
+    /// return the I/O replaying every complete group not yet known to be
+    /// applied (only if `replay`). Journal pages are dropped from the cache.
+    pub fn scan(&mut self, geo: &Geometry, cache: &mut Cache, replay: bool) -> Result<Vec<IoReq>, FsError> {
+        self.load(geo, cache)?;
+        let n = self.n_pages();
+        let mut hdrs: Vec<Option<LogPageHeader>> = Vec::new();
+        for i in 0..n {
+            let loc = self.page_loc(geo, i)?;
+            let page = cache.get(loc, LOG_PAGE_SIZE)?;
+            hdrs.push(parse_page(page, self.slot).ok().map(|(h, _)| h));
+        }
+        let newest = hdrs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| h.map(|h| (i as u64, h)))
+            .max_by_key(|(_, h)| (h.wrap, h.seq));
+        let mut out = Vec::new();
+        if let Some((ni, nh)) = newest {
+            // Walk back from the newest page to the start of its group.
+            let mut first = ni;
+            let mut cur = nh;
+            for _ in 1..n {
+                if cur.seq <= nh.tail_lsn {
+                    break;
+                }
+                let prev = (first + n - 1) % n;
+                match hdrs.get(prev as usize).copied().flatten() {
+                    Some(h) if (h.wrap, h.seq) <= (cur.wrap, cur.seq) && h.seq >= nh.tail_lsn => {
+                        first = prev;
+                        cur = h;
+                    }
+                    _ => break,
+                }
+            }
+            let recs = self.reassemble(geo, cache, first, ni)?;
+            let last_lsn = recs.iter().map(|r| r.lsn).max().unwrap_or(nh.seq);
+            if replay {
+                out = Self::replay(geo, &recs, nh.tail_lsn)?;
+            }
+            self.head = (ni + 1) % n;
+            self.wrap = if self.head == 0 { nh.wrap + 1 } else { nh.wrap };
+            self.seq = last_lsn.max(nh.seq) + 1;
+        }
+        for i in 0..n {
+            cache.forget(self.page_loc(geo, i)?);
+        }
+        Ok(out)
+    }
+
+    fn reassemble(&self, geo: &Geometry, cache: &mut Cache, first: u64, last: u64) -> Result<Vec<Rec>, FsError> {
+        let n = self.n_pages();
+        let mut recs = Vec::new();
+        let mut partial: Option<Rec> = None;
+        let mut i = first;
+        loop {
+            let page = cache.get(self.page_loc(geo, i)?, LOG_PAGE_SIZE)?;
+            let (_, frags) = parse_page(page, self.slot)?;
+            for f in frags {
+                let f = f?;
+                let mut r = match partial.take() {
+                    Some(p) if p.lsn == f.lsn_seq && p.kind == f.kind => p,
+                    _ => Rec {
+                        kind: f.kind,
+                        lsn: f.lsn_seq,
+                        body: Vec::new(),
+                    },
+                };
+                r.body.extend_from_slice(f.body);
+                if f.flags & rec_flags::LAST != 0 {
+                    recs.push(r);
+                } else {
+                    partial = Some(r);
+                }
+            }
+            if i == last {
+                return Ok(recs);
+            }
+            i = (i + 1) % n;
+        }
+    }
+
+    /// I/O re-applying complete groups at or after `tail`.
+    fn replay(geo: &Geometry, recs: &[Rec], tail: u64) -> Result<Vec<IoReq>, FsError> {
+        let mut out = Vec::new();
+        let mut group: Option<Vec<IoReq>> = None;
+        let mut count = 0u32;
+        for r in recs.iter().filter(|r| r.lsn >= tail) {
+            match (LogRecord::decode(r.kind, &r.body)?, group.as_mut()) {
+                (LogRecord::TxBegin, _) => {
+                    group = Some(Vec::new());
+                    count = 1;
+                }
+                (LogRecord::BlockImage { addr, image, .. }, Some(g)) => {
+                    g.push(IoReq::Write {
+                        loc: Loc::new(addr.disk, geo.byte_off(addr)?),
+                        data: image.to_vec(),
+                    });
+                    count += 1;
+                }
+                (LogRecord::TxEnd { n_records }, Some(_)) => {
+                    if n_records == count {
+                        out.extend(group.take().unwrap_or_default());
+                    }
+                    group = None;
+                }
+                // Records outside a group, or kinds this version does not
+                // write: the group cannot be trusted.
+                _ => return Err(FsError::Corrupt),
+            }
+        }
+        if !out.is_empty() {
+            push_flushes(&mut out);
+        }
+        Ok(out)
+    }
+
+    /// Write one commit group holding every dirty unit, then checkpoint the
+    /// units home. Returns the I/O to perform in order.
+    pub fn commit<'a>(
+        &mut self,
+        geo: &Geometry,
+        dirty: impl Iterator<Item = Dirty<'a>>,
+    ) -> Result<Vec<IoReq>, FsError> {
+        let tail = self.seq;
+        let mut b = Pages::new(tail, self)?;
+        let mut lsn = tail;
+        let mut home = Vec::new();
+        let mut body = Vec::new();
+        b.record(&LogRecord::TxBegin, lsn, &mut body)?;
+        lsn += 1;
+        for u in dirty {
+            let addr = geo.addr_of(u.loc.disk, u.loc.off)?;
+            let r = LogRecord::BlockImage {
+                addr,
+                block_type: u.kind,
+                image: u.data,
+            };
+            b.record(&r, lsn, &mut body)?;
+            home.push(IoReq::Write {
+                loc: u.loc,
+                data: u.data.to_vec(),
+            });
+            lsn += 1;
+        }
+        let n_records = u32::try_from(lsn - tail).map_err(|_| FsError::NoSpace)?;
+        b.record(&LogRecord::TxEnd { n_records }, lsn, &mut body)?;
+        b.seal(page_flags::COMMIT, false)?;
+        self.head = b.head;
+        self.wrap = b.wrap;
+        self.seq = lsn + 1;
+        let mut out = Vec::new();
+        for (i, data) in b.pages {
+            out.push(IoReq::Write {
+                loc: self.page_loc(geo, i)?,
+                data,
+            });
+        }
+        push_flushes(&mut out);
+        out.append(&mut home);
+        push_flushes(&mut out);
+        Ok(out)
+    }
+
+    /// Pages a commit of `bytes` of images needs, with slack for headers.
+    pub fn pages_for(bytes: usize, units: usize) -> u64 {
+        let per = MAX_FRAG - REC_HDR - 8;
+        ((bytes + units * 64 + 128).div_ceil(per) + units + 2) as u64
+    }
+
+    /// Fresh journal content for mkfs: one zeroed range per block.
+    pub fn zero_ranges(&self, geo: &Geometry) -> Result<Vec<IoReq>, FsError> {
+        let mut v = Vec::new();
+        for b in &self.blocks {
+            v.push(IoReq::Zero {
+                loc: Loc::new(b.disk, geo.byte_off(*b)?),
+                len: geo.block_size() as u64,
+            });
+        }
+        Ok(v)
+    }
+}
+
+/// Builds the log pages of one commit group. Pages are heap buffers; the
+/// current one is `pages.last()` (positioned at `pos`).
+struct Pages {
+    tail: u64,
+    page_lsn: Option<u64>,
+    pages: Vec<(u64, Vec<u8>)>,
+    pos: (usize, u16),
+    head: u64,
+    wrap: u32,
+    n_pages: u64,
+    slot: u16,
+}
+
+impl Pages {
+    fn new(tail: u64, j: &Journal) -> Result<Self, FsError> {
+        let mut p = Self {
+            tail,
+            page_lsn: None,
+            pages: Vec::new(),
+            pos: (0, 0),
+            head: j.head,
+            wrap: j.wrap,
+            n_pages: j.n_pages(),
+            slot: j.slot,
+        };
+        p.open()?;
+        Ok(p)
+    }
+
+    /// Start a fresh page at `head`.
+    fn open(&mut self) -> Result<(), FsError> {
+        if self.head >= self.n_pages {
+            self.head = 0;
+            self.wrap += 1;
+        }
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(LOG_PAGE_SIZE).map_err(|_| FsError::NoSpace)?;
+        buf.resize(LOG_PAGE_SIZE, 0);
+        PageWriter::new(&mut buf)?;
+        self.pages.push((self.head, buf));
+        self.head += 1;
+        self.pos = (0, 0);
+        if self.pages.len() as u64 >= self.n_pages {
+            return Err(FsError::NoSpace);
+        }
+        Ok(())
+    }
+
+    fn writer(&mut self) -> Result<PageWriter<'_>, FsError> {
+        let (used, n) = self.pos;
+        let buf = &mut self.pages.last_mut().ok_or(FsError::Corrupt)?.1;
+        Ok(PageWriter::resume(buf, used, n)?)
+    }
+
+    /// Seal the current page with `flags`; with `more`, open the next.
+    fn seal(&mut self, flags: u16, more: bool) -> Result<(), FsError> {
+        let seq = self.page_lsn.take().unwrap_or(self.tail);
+        let (slot, wrap, tail) = (self.slot, self.wrap, self.tail);
+        self.writer()?.finish(slot, seq, wrap, flags, tail)?;
+        if more { self.open() } else { Ok(()) }
+    }
+
+    fn record(&mut self, r: &LogRecord<'_>, lsn: u64, body: &mut Vec<u8>) -> Result<(), FsError> {
+        body.clear();
+        body.resize(r.body_len(), 0);
+        r.encode(&mut Writer::new(body))?;
+        let tx = (self.tail & 0xffff_ffff) as u32;
+        let mut rest: &[u8] = body;
+        loop {
+            let room = (self.writer()?.free() & !7).saturating_sub(REC_HDR);
+            // Avoid tiny fragments: start a new page instead.
+            if room == 0 || (room < rest.len() && room < 64) {
+                self.seal(0, true)?;
+                continue;
+            }
+            let (chunk, more) = rest.split_at(rest.len().min(room));
+            let flags = if more.is_empty() {
+                rec_flags::LAST
+            } else {
+                rec_flags::CONT
+            };
+            self.page_lsn.get_or_insert(lsn);
+            let mut w = self.writer()?;
+            w.push(r.kind(), flags, tx, lsn, chunk)?;
+            self.pos = w.position();
+            rest = more;
+            if rest.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn dedup(mut v: Vec<u32>) -> Vec<u32> {
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// Append a flush of every disk written by `out` since its last flush.
+fn push_flushes(out: &mut Vec<IoReq>) {
+    let since = out
+        .iter()
+        .rposition(|r| matches!(r, IoReq::Flush { .. }))
+        .map_or(0, |i| i + 1);
+    let disks: Vec<u32> = out
+        .get(since..)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|r| match r {
+            IoReq::Write { loc, .. } | IoReq::Zero { loc, .. } => Some(loc.disk),
+            _ => None,
+        })
+        .collect();
+    for d in dedup(disks) {
+        out.push(IoReq::Flush { disk: d });
+    }
+}

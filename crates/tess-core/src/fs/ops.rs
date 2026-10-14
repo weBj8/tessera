@@ -1,0 +1,746 @@
+//! The mounted file system: mount sequence, namespace operations, block
+//! mapping for the data path, sync and unmount.
+
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+
+use tess_format::block::BlockType;
+use tess_format::desc::{FsDescriptor, ReplicaSlots, choose_descriptor, DESC_BLOCK_SIZE};
+use tess_format::dir::ftype;
+use tess_format::inode::{self, DiskInode, Ts, mode};
+use tess_format::systab::{JournalSlot, SlotState, decode_table, encode_table};
+use tess_format::desc::DiskEntry;
+
+use super::alloc::AllocState;
+use super::bmap::Create;
+use super::cache::{Cache, Loc, Tx};
+use super::dir::check_name;
+use super::geo::{Disk, Geometry, sysino};
+use super::jnl::Journal;
+use super::{Ctx, FsError, ftype_of};
+
+pub use super::dir::DirEntryOut;
+
+/// Offset of descriptor slot B within the 1 MiB descriptor area (§7.2).
+pub const DESC_SLOT_B: u64 = 512 * 1024;
+
+/// I/O requested by the core. Execute strictly in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IoReq {
+    /// Read `len` bytes and pass them to [`Fs::fill`].
+    Read { loc: Loc, len: u32 },
+    Write { loc: Loc, data: Vec<u8> },
+    /// Write `len` zero bytes.
+    Zero { loc: Loc, len: u64 },
+    /// Make previous writes to `disk` durable.
+    Flush { disk: u32 },
+}
+
+/// One disk of the file system as opened by the embedder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MountDisk {
+    pub index: u32,
+    pub nsd_id: [u8; 16],
+    /// `label.data_start`.
+    pub data_start: u64,
+}
+
+/// Attributes of an inode, as needed by the VFS.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Attr {
+    pub ino: u64,
+    pub generation: u32,
+    pub mode: u32,
+    pub nlink: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub rdev: u64,
+    pub size: u64,
+    /// 512-byte sectors allocated.
+    pub blocks: u64,
+    pub atime: Ts,
+    pub mtime: Ts,
+    pub ctime: Ts,
+    pub btime: Ts,
+}
+
+/// Attribute changes for [`Fs::setattr`]; `None` leaves a field as is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SetAttr {
+    pub mode: Option<u32>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub size: Option<u64>,
+    pub atime: Option<Ts>,
+    pub mtime: Option<Ts>,
+    pub ctime: Option<Ts>,
+}
+
+/// Owner and type of a new inode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NewInode {
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub rdev: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StatFs {
+    pub block_size: u64,
+    pub blocks: u64,
+    pub free_blocks: u64,
+    pub files: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Descriptor,
+    Tables,
+    Journal,
+    MarkDirty,
+    Stats,
+    Ready,
+    Unmounted,
+}
+
+pub struct Fs {
+    fs_id: [u8; 16],
+    node_pos: u32,
+    n_nodes: u32,
+    slot: u16,
+    disks: Vec<MountDisk>,
+    stage: Stage,
+    geo: Option<Geometry>,
+    desc: Option<Box<FsDescriptor>>,
+    cache: Cache,
+    alloc: AllocState,
+    jnl: Option<Journal>,
+    queue: VecDeque<IoReq>,
+    failed: bool,
+}
+
+fn attr(ino: u64, d: &DiskInode, geo: &Geometry) -> Attr {
+    Attr {
+        ino,
+        generation: d.generation,
+        mode: d.mode,
+        nlink: d.nlink,
+        uid: d.uid,
+        gid: d.gid,
+        rdev: d.rdev,
+        size: d.size,
+        blocks: d.nsub * geo.sub_size() / 512,
+        atime: d.atime,
+        mtime: d.mtime,
+        ctime: d.ctime,
+        btime: d.btime,
+    }
+}
+
+impl Fs {
+    /// Prepare to mount file system `fs_id` from `disks` (every disk of the
+    /// file system, any order) as log slot `slot`. `node_pos`/`n_nodes`
+    /// select this node's preferred allocation regions.
+    pub fn new(
+        fs_id: [u8; 16],
+        slot: u16,
+        node_pos: u32,
+        n_nodes: u32,
+        mut disks: Vec<MountDisk>,
+        cache_bytes: usize,
+    ) -> Self {
+        disks.sort_unstable_by_key(|d| d.index);
+        Self {
+            fs_id,
+            node_pos,
+            n_nodes,
+            slot,
+            disks,
+            stage: Stage::Descriptor,
+            geo: None,
+            desc: None,
+            cache: Cache::new(cache_bytes),
+            alloc: AllocState::default(),
+            jnl: None,
+            queue: VecDeque::new(),
+            failed: false,
+        }
+    }
+
+    /// Next I/O to perform.
+    pub fn pop_io(&mut self) -> Option<IoReq> {
+        self.queue.pop_front()
+    }
+
+    /// Bytes read for an [`IoReq::Read`].
+    pub fn fill(&mut self, loc: Loc, data: Vec<u8>) {
+        self.cache.fill(loc, data);
+    }
+
+    /// An I/O failed: refuse further changes.
+    pub fn io_error(&mut self) {
+        self.failed = true;
+    }
+
+    pub fn is_failed(&self) -> bool {
+        self.failed
+    }
+
+    fn queue_reads(&mut self) {
+        for (loc, len) in self.cache.take_wanted() {
+            self.queue.push_back(IoReq::Read { loc, len });
+        }
+    }
+
+    pub fn geometry(&self) -> Option<&Geometry> {
+        self.geo.as_ref()
+    }
+
+    pub fn block_size(&self) -> u64 {
+        self.geo.as_ref().map_or(0, |g| g.block_size() as u64)
+    }
+
+    // ---- mount ----------------------------------------------------------
+
+    /// Advance the mount; `Need` until done.
+    pub fn mount(&mut self, now: Ts) -> Result<(), FsError> {
+        let r = self.mount_steps(now);
+        self.queue_reads();
+        if matches!(r, Err(e) if e != FsError::Need) {
+            self.failed = true;
+        }
+        r
+    }
+
+    fn mount_steps(&mut self, now: Ts) -> Result<(), FsError> {
+        if self.failed {
+            return Err(FsError::Io);
+        }
+        loop {
+            match self.stage {
+                Stage::Descriptor => self.read_descriptor()?,
+                Stage::Tables => self.read_tables()?,
+                Stage::Journal => self.open_journal()?,
+                Stage::MarkDirty => {
+                    self.set_slot_state(SlotState::Dirty, now)?;
+                    self.sync()?;
+                }
+                Stage::Stats => {
+                    let free = self.run(|c| c.count_free())?;
+                    self.alloc.free_blocks = free;
+                }
+                Stage::Ready => return Ok(()),
+                Stage::Unmounted => return Err(FsError::Stale),
+            }
+            self.stage = match self.stage {
+                Stage::Descriptor => Stage::Tables,
+                Stage::Tables => Stage::Journal,
+                Stage::Journal => Stage::MarkDirty,
+                Stage::MarkDirty => Stage::Stats,
+                _ => Stage::Ready,
+            };
+        }
+    }
+
+    /// Descriptor replicas of the descriptor set (slots A and B per disk).
+    /// Out of line and filled in place: descriptors are large for a kernel
+    /// stack.
+    #[inline(never)]
+    fn gather_descriptors(&mut self, set: usize) -> Result<Vec<ReplicaSlots>, FsError> {
+        let mut replicas: Vec<ReplicaSlots> = Vec::new();
+        let mut need = false;
+        for d in self.disks.iter().take(set) {
+            replicas.push(ReplicaSlots::default());
+            let Some(r) = replicas.last_mut() else { break };
+            for (i, off) in [0, DESC_SLOT_B].into_iter().enumerate() {
+                let loc = Loc::new(d.index, d.data_start + off);
+                match self.cache.get(loc, DESC_BLOCK_SIZE) {
+                    Ok(b) => {
+                        let slot = if i == 0 { &mut r.a } else { &mut r.b };
+                        *slot = FsDescriptor::decode_block(b).ok().filter(|x| x.fs_id == self.fs_id);
+                    }
+                    Err(FsError::Need) => need = true,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if need {
+            return Err(FsError::Need);
+        }
+        Ok(replicas)
+    }
+
+    #[inline(never)]
+    fn read_descriptor(&mut self) -> Result<(), FsError> {
+        let set = Geometry::desc_set(self.disks.len());
+        let replicas = self.gather_descriptors(set)?;
+        let desc = Box::new(choose_descriptor(&replicas, set).map_err(|_| FsError::Corrupt)?);
+        if desc.n_disks as usize != self.disks.len() {
+            return Err(FsError::Inval);
+        }
+        self.geo = Some(Geometry {
+            fs_id: desc.fs_id,
+            fs_id_lo: desc.fs_id_lo(),
+            block_shift: desc.sys_block_shift,
+            sub_shift: desc.sys_sub_shift,
+            inode_size: desc.inode_size as usize,
+            n_regions: desc.n_regions_meta,
+            n_ino_regions: desc.n_ino_regions,
+            log_slots: desc.log_slots,
+            hash_salt: desc.hash_salt,
+            ifile_root: desc.inode_file_root.addr[0],
+            // Sizes are known after the disk table is read.
+            disks: self
+                .disks
+                .iter()
+                .map(|d| Disk {
+                    index: d.index,
+                    data_start: d.data_start,
+                    n_blocks: u64::MAX >> 20,
+                })
+                .collect(),
+        });
+        self.desc = Some(desc);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn read_tables(&mut self) -> Result<(), FsError> {
+        let a = self.desc.as_ref().ok_or(FsError::Stale)?.disk_table.addr[0];
+        let mut geo = self.geo.clone().ok_or(FsError::Stale)?;
+        let loc = Loc::new(a.disk, geo.byte_off(a)?);
+        let b = self.cache.get(loc, geo.block_size())?;
+        let exp = tess_format::block::Expect {
+            block_type: BlockType::DiskTab,
+            fs_id_lo: geo.fs_id_lo,
+            owner_ino: sysino::DISKTAB,
+            owner_gen: 1,
+            logical: 0,
+        };
+        tess_format::block::open(b, &exp)?;
+        let pl = b
+            .get(tess_format::block::payload_range(geo.block_size())?)
+            .ok_or(FsError::Corrupt)?;
+        let mut entries: Vec<DiskEntry> = Vec::new();
+        decode_table::<DiskEntry>(pl, &mut |_, e| {
+            entries.push(e);
+            Ok(())
+        })?;
+        if entries.len() != self.disks.len() {
+            return Err(FsError::Inval);
+        }
+        for (i, e) in entries.iter().enumerate() {
+            let md = self.disks.get(i).ok_or(FsError::Inval)?;
+            if md.index != i as u32 + 1 || md.nsd_id != e.nsd_id {
+                return Err(FsError::Inval);
+            }
+            let gd = geo.disks.get_mut(i).ok_or(FsError::Corrupt)?;
+            gd.n_blocks = e.size_sub >> geo.sub_shift;
+        }
+        if u32::from(self.slot) >= geo.log_slots {
+            return Err(FsError::Inval);
+        }
+        self.alloc = AllocState::new(geo.n_regions, geo.n_ino_regions, self.node_pos, self.n_nodes);
+        self.geo = Some(geo);
+        Ok(())
+    }
+
+    fn jnltab(c: &mut Ctx<'_>) -> Result<(tess_format::addr::DiskAddr, tess_format::block::Expect), FsError> {
+        let a = c
+            .bmap(sysino::JNLTAB, 0, Create::No)?
+            .ok_or(FsError::Corrupt)?
+            .addr;
+        let g = c.inode(sysino::JNLTAB)?.generation;
+        Ok((a, c.expect(BlockType::JnlTab, sysino::JNLTAB, g, 0)))
+    }
+
+    fn slot_entry(c: &mut Ctx<'_>, slot: u16) -> Result<JournalSlot, FsError> {
+        let (a, exp) = Self::jnltab(c)?;
+        let mut found = None;
+        decode_table::<JournalSlot>(c.block(a, &exp)?, &mut |_, e| {
+            if e.slot == slot {
+                found = Some(e);
+            }
+            Ok(())
+        })?;
+        found.ok_or(FsError::Corrupt)
+    }
+
+    #[inline(never)]
+    fn open_journal(&mut self) -> Result<(), FsError> {
+        let slot = self.slot;
+        let (entry, blocks) = self.run(|c| {
+            let e = Self::slot_entry(c, slot)?;
+            let d = c.inode(e.journal_ino)?;
+            let n = d.size / c.geo.block_size() as u64;
+            let mut blocks = Vec::new();
+            for i in 0..n {
+                blocks.push(c.bmap(e.journal_ino, i, Create::No)?.ok_or(FsError::Corrupt)?.addr);
+            }
+            Ok((e, blocks))
+        })?;
+        let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+        let mut j = match self.jnl.take() {
+            Some(j) => j,
+            None => Journal::new(slot, blocks, geo),
+        };
+        let r = j.scan(geo, &mut self.cache, entry.state == SlotState::Dirty);
+        self.jnl = Some(j);
+        let replay = r?;
+        if !replay.is_empty() {
+            self.queue.extend(replay);
+            // Home locations changed under the cache.
+            self.cache.drop_clean();
+        }
+        Ok(())
+    }
+
+    fn set_slot_state(&mut self, st: SlotState, now: Ts) -> Result<(), FsError> {
+        let slot = self.slot;
+        let lsn = self.jnl.as_ref().map_or(0, |j| j.next_seq());
+        self.run(|c| {
+            let (a, exp) = Self::jnltab(c)?;
+            c.block_mut(a, &exp, |pl| {
+                let mut v: Vec<JournalSlot> = Vec::new();
+                decode_table::<JournalSlot>(pl, &mut |_, e| {
+                    v.push(e);
+                    Ok(())
+                })?;
+                for e in v.iter_mut().filter(|e| e.slot == slot) {
+                    e.state = st;
+                    if st == SlotState::Dirty {
+                        e.last_mount_ns = (now.sec as u64).saturating_mul(1_000_000_000) + u64::from(now.nsec);
+                    } else {
+                        e.last_clean_lsn = lsn;
+                    }
+                }
+                encode_table(pl, v.iter())?;
+                Ok(())
+            })
+        })
+    }
+
+    // ---- operations -----------------------------------------------------
+
+    fn run<R>(&mut self, f: impl FnOnce(&mut Ctx<'_>) -> Result<R, FsError>) -> Result<R, FsError> {
+        if self.failed {
+            return Err(FsError::Io);
+        }
+        let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+        let saved = self.alloc.cursor();
+        let mut c = Ctx {
+            geo,
+            cache: &mut self.cache,
+            alloc: &mut self.alloc,
+            tx: Tx::default(),
+        };
+        let r = f(&mut c);
+        let tx = c.tx;
+        match r {
+            Ok(_) => {
+                let eff = tx.apply(&mut self.cache);
+                for (loc, len) in eff.zero {
+                    self.queue.push_back(IoReq::Zero { loc, len });
+                }
+                self.alloc.quarantine(&eff.freed);
+                self.alloc.allocated(eff.allocated);
+            }
+            Err(_) => self.alloc.restore(saved),
+        }
+        self.queue_reads();
+        r
+    }
+
+    fn ready(&self) -> Result<(), FsError> {
+        if self.stage == Stage::Ready {
+            Ok(())
+        } else {
+            Err(FsError::Stale)
+        }
+    }
+
+    pub fn getattr(&mut self, ino: u64) -> Result<Attr, FsError> {
+        self.ready()?;
+        self.run(|c| {
+            let d = c.inode(ino)?;
+            Ok(attr(ino, &d, c.geo))
+        })
+    }
+
+    pub fn lookup(&mut self, dir: u64, name: &[u8]) -> Result<Option<Attr>, FsError> {
+        self.ready()?;
+        check_name(name)?;
+        self.run(|c| match c.dir_lookup(dir, name)? {
+            Some((ino, _)) => {
+                let d = c.inode(ino).map_err(|e| if e == FsError::Stale { FsError::Corrupt } else { e })?;
+                Ok(Some(attr(ino, &d, c.geo)))
+            }
+            None => Ok(None),
+        })
+    }
+
+    /// Create a file, directory or special file `name` in `dir`.
+    pub fn create(&mut self, dir: u64, name: &[u8], n: NewInode, now: Ts) -> Result<Attr, FsError> {
+        let NewInode {
+            mode: mode_,
+            uid,
+            gid,
+            rdev,
+        } = n;
+        self.ready()?;
+        check_name(name)?;
+        if mode_ & mode::S_IFMT == 0 {
+            return Err(FsError::Inval);
+        }
+        self.run(|c| {
+            let mut pd = c.dir_inode(dir)?;
+            if c.dir_lookup(dir, name)?.is_some() {
+                return Err(FsError::Exist);
+            }
+            let ino = c.alloc_ino()?;
+            let generation = init_record(c, ino)?;
+            let is_dir = mode_ & mode::S_IFMT == mode::S_IFDIR;
+            let d = DiskInode {
+                mode: mode_,
+                nlink: if is_dir { 2 } else { 1 },
+                uid,
+                gid,
+                rdev,
+                atime: now,
+                mtime: now,
+                ctime: now,
+                btime: now,
+                generation,
+                repl_data: 1,
+                repl_meta: 1,
+                parent_hint: dir,
+                flags: if is_dir { inode::iflags::DIR_HASHED } else { 0 },
+                ..DiskInode::default()
+            };
+            c.put_inode(ino, &d)?;
+            if is_dir {
+                c.dir_init(ino)?;
+                pd.nlink += 1;
+            }
+            c.dir_insert(dir, name, ino, generation, ftype_of(mode_))?;
+            // `dir_insert` may have changed the parent (depth, nsub).
+            let mut p2 = c.inode(dir)?;
+            p2.nlink = pd.nlink;
+            p2.mtime = now;
+            p2.ctime = now;
+            p2.change_count += 1;
+            c.put_inode(dir, &p2)?;
+            let d = c.inode(ino)?;
+            Ok(attr(ino, &d, c.geo))
+        })
+    }
+
+    /// Remove `name` from `dir` (`rmdir` for directories). Returns the
+    /// victim's attributes after the link count dropped; when `nlink`
+    /// reaches 0 the caller frees it with [`Fs::free_inode`] once it is no
+    /// longer open.
+    pub fn unlink(&mut self, dir: u64, name: &[u8], rmdir: bool, now: Ts) -> Result<Attr, FsError> {
+        self.ready()?;
+        check_name(name)?;
+        self.run(|c| {
+            c.dir_inode(dir)?;
+            let (ino, ft) = c.dir_lookup(dir, name)?.ok_or(FsError::NoEnt)?;
+            let mut d = c.inode(ino)?;
+            match (rmdir, d.is_dir()) {
+                (true, false) => return Err(FsError::NotDir),
+                (false, true) => return Err(FsError::IsDir),
+                (true, true) if !c.dir_is_empty(ino)? => return Err(FsError::NotEmpty),
+                _ => {}
+            }
+            if ft != ftype_of(d.mode) && ft != ftype::UNKNOWN {
+                return Err(FsError::Corrupt);
+            }
+            c.dir_remove(dir, name)?;
+            d.nlink = if d.is_dir() { 0 } else { d.nlink.saturating_sub(1) };
+            d.ctime = now;
+            c.put_inode(ino, &d)?;
+            let mut p = c.inode(dir)?;
+            if d.is_dir() {
+                p.nlink = p.nlink.saturating_sub(1);
+            }
+            p.mtime = now;
+            p.ctime = now;
+            p.change_count += 1;
+            c.put_inode(dir, &p)?;
+            Ok(attr(ino, &d, c.geo))
+        })
+    }
+
+    /// Release an inode with no links: free its blocks and the inode.
+    pub fn free_inode(&mut self, ino: u64) -> Result<(), FsError> {
+        self.ready()?;
+        self.run(|c| {
+            let d = c.inode(ino)?;
+            if d.nlink != 0 {
+                return Err(FsError::Inval);
+            }
+            c.truncate_blocks(ino, 0)?;
+            let mut d = c.inode(ino)?;
+            d.mode = 0;
+            d.size = 0;
+            d.levels = 0;
+            c.put_inode(ino, &d)?;
+            c.free_ino(ino)
+        })
+    }
+
+    pub fn setattr(&mut self, ino: u64, s: SetAttr, now: Ts) -> Result<Attr, FsError> {
+        self.ready()?;
+        self.run(|c| {
+            let mut d = c.inode(ino)?;
+            if let Some(size) = s.size {
+                if d.is_dir() {
+                    return Err(FsError::IsDir);
+                }
+                if size < d.size {
+                    let bs = c.geo.block_size() as u64;
+                    c.truncate_blocks(ino, size.div_ceil(bs))?;
+                    if size % bs != 0
+                        && let Some(m) = c.bmap(ino, size / bs, Create::No)?
+                    {
+                        let off = c.geo.byte_off(m.addr)? + size % bs;
+                        c.tx.zero.push((Loc::new(m.addr.disk, off), bs - size % bs));
+                    }
+                    d = c.inode(ino)?;
+                }
+                d.size = size;
+            }
+            if let Some(m) = s.mode {
+                d.mode = (d.mode & mode::S_IFMT) | (m & !mode::S_IFMT);
+            }
+            if let Some(u) = s.uid {
+                d.uid = u;
+            }
+            if let Some(g) = s.gid {
+                d.gid = g;
+            }
+            if let Some(t) = s.atime {
+                d.atime = t;
+            }
+            if let Some(t) = s.mtime {
+                d.mtime = t;
+            }
+            d.ctime = s.ctime.unwrap_or(now);
+            d.change_count += 1;
+            c.put_inode(ino, &d)?;
+            Ok(attr(ino, &d, c.geo))
+        })
+    }
+
+    /// Map logical block `logical` of a regular file for the data path.
+    /// Returns `(loc of the block, newly allocated)`; with `create`, holes
+    /// are allocated and queued for zeroing (run the queued I/O before
+    /// writing data into the block).
+    pub fn map(&mut self, ino: u64, logical: u64, create: bool) -> Result<Option<(Loc, bool)>, FsError> {
+        self.ready()?;
+        self.run(|c| {
+            let d = c.inode(ino)?;
+            if d.mode & mode::S_IFMT != mode::S_IFREG {
+                return Err(FsError::Inval);
+            }
+            let how = if create { Create::Data } else { Create::No };
+            match c.bmap(ino, logical, how)? {
+                Some(m) => Ok(Some((c.loc(m.addr)?, m.new))),
+                None => Ok(None),
+            }
+        })
+    }
+
+    pub fn readdir(&mut self, dir: u64, pos: u64, max: usize) -> Result<(Vec<DirEntryOut>, bool), FsError> {
+        self.ready()?;
+        self.run(|c| c.dir_read(dir, pos, max))
+    }
+
+    /// Parent directory of `dir` (for `..`).
+    pub fn parent(&mut self, dir: u64) -> Result<u64, FsError> {
+        self.ready()?;
+        self.run(|c| Ok(c.dir_inode(dir)?.parent_hint))
+    }
+
+    pub fn statfs(&self) -> Result<StatFs, FsError> {
+        let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+        Ok(StatFs {
+            block_size: geo.block_size() as u64,
+            blocks: geo.disks.iter().map(|d| d.n_blocks).sum(),
+            free_blocks: self.alloc.free_blocks,
+            files: geo.max_ino(),
+        })
+    }
+
+    // ---- durability -----------------------------------------------------
+
+    /// Whether dirty metadata should be committed before more changes.
+    pub fn needs_sync(&self) -> bool {
+        let Some(j) = self.jnl.as_ref() else { return false };
+        self.cache.dirty_bytes() as u64 * 4 > j.bytes()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.cache.dirty_bytes() > 0
+    }
+
+    /// Commit all dirty metadata through the journal and write it home.
+    pub fn sync(&mut self) -> Result<(), FsError> {
+        if self.failed {
+            return Err(FsError::Io);
+        }
+        if self.cache.dirty_bytes() == 0 {
+            return Ok(());
+        }
+        let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+        let j = self.jnl.as_mut().ok_or(FsError::Stale)?;
+        let ios = j.commit(geo, self.cache.dirty())?;
+        self.queue.extend(ios);
+        self.cache.mark_all_clean();
+        let bs = geo.block_size() as u64;
+        for (disk, block) in self.alloc.release_quarantine() {
+            if let Ok(off) = geo.byte_off(geo.block_addr(disk, block)) {
+                self.cache.forget_range(disk, off, bs);
+            }
+        }
+        Ok(())
+    }
+
+    /// Clean unmount: commit, mark the log slot clean, commit again.
+    pub fn unmount(&mut self, now: Ts) -> Result<(), FsError> {
+        if self.stage == Stage::Unmounted {
+            return Ok(());
+        }
+        self.ready()?;
+        self.sync()?;
+        self.set_slot_state(SlotState::Clean, now)?;
+        self.sync()?;
+        self.stage = Stage::Unmounted;
+        Ok(())
+    }
+}
+
+/// Prepare the record of a newly allocated inode; returns its generation.
+fn init_record(c: &mut Ctx<'_>, ino: u64) -> Result<u32, FsError> {
+    let ipb = c.geo.inodes_per_block();
+    let lb = ino / ipb;
+    if lb > 0 && c.bmap(sysino::INODE_FILE, lb, Create::No)?.is_none() {
+        // New inode file block: zero it, then build the record without
+        // reading stale bytes.
+        c.bmap(sysino::INODE_FILE, lb, Create::Data)?;
+        let mut f = c.inode(sysino::INODE_FILE)?;
+        f.size = f.size.max((lb + 1) * c.geo.block_size() as u64);
+        c.put_inode(sysino::INODE_FILE, &f)?;
+        let (loc, _) = c.inode_loc(ino)?;
+        c.tx.create(loc, c.geo.sub_size() as usize, BlockType::Inode as u16);
+        return Ok(1);
+    }
+    let rec = c.rec(ino)?;
+    Ok(match inode::read_record(rec, ino) {
+        Ok(Some(old)) => old.generation.wrapping_add(1).max(1),
+        // Never used, or garbage in a slot that was never initialized.
+        _ => 1,
+    })
+}

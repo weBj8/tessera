@@ -1,0 +1,18 @@
+[package]
+name = "tess-tools"
+description = "Tessera userspace disk tools: NSD labels, mkfs, dump (userspace block I/O)"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "tess-tools"
+path = "src/main.rs"
+
+[dependencies]
+tess-core = { path = "../tess-core" }
+tess-format = { path = "../tess-format" }
+clap = { version = "=4.6.7", features = ["derive"] }

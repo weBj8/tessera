@@ -8,7 +8,7 @@ use neli::nl::NlPayload;
 use neli::router::synchronous::NlRouter;
 use neli::types::{Buffer, GenlBuffer};
 use neli::utils::Groups;
-use tess_proto::ctl::{Membership, NodeStatus, genl};
+use tess_proto::ctl::{Membership, Mkfs as MkfsReq, MountPrepare as PrepareReq, NodeStatus, genl};
 use tess_proto::wire::Wire;
 
 #[neli_enum(serialized_type = "u8")]
@@ -16,6 +16,8 @@ pub enum Cmd {
     Unspec = 0,
     SetMembership = 1,
     StatsGet = 2,
+    MountPrepare = 3,
+    Mkfs = 4,
 }
 impl neli::consts::genl::Cmd for Cmd {}
 
@@ -27,7 +29,12 @@ pub enum Attr {
 impl neli::consts::genl::NlAttrType for Attr {}
 
 // Keep the numeric values tied to the shared constants.
-const _: () = assert!(genl::CMD_SET_MEMBERSHIP == 1 && genl::CMD_STATS_GET == 2);
+const _: () = assert!(
+    genl::CMD_SET_MEMBERSHIP == 1
+        && genl::CMD_STATS_GET == 2
+        && genl::CMD_MOUNT_PREPARE == 3
+        && genl::CMD_MKFS == 4
+);
 const _: () = assert!(genl::ATTR_BLOB == 1);
 
 type Err = Box<dyn std::error::Error>;
@@ -81,6 +88,17 @@ impl Module {
 
     pub fn set_membership(&self, m: &Membership) -> Result<(), Err> {
         self.call(Cmd::SetMembership, Some(m.to_vec()?))?;
+        Ok(())
+    }
+
+    pub fn mount_prepare(&self, p: &PrepareReq) -> Result<(), Err> {
+        self.call(Cmd::MountPrepare, Some(p.to_vec()?))?;
+        Ok(())
+    }
+
+    /// Format a file system; returns when all writes are durable.
+    pub fn mkfs(&self, m: &MkfsReq) -> Result<(), Err> {
+        self.call(Cmd::Mkfs, Some(m.to_vec()?))?;
         Ok(())
     }
 

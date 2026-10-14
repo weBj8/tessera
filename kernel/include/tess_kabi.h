@@ -40,6 +40,43 @@
 #define TESS_ENOSPC -28
 
 /**
+ * Bytes of one NSD label copy.
+ */
+#define TESS_LABEL_SIZE 512
+
+/**
+ * Operation needs I/O: run the queue and retry.
+ */
+#define TESS_NEED_IO 1
+
+#define TESS_IO_READ 1
+
+#define TESS_IO_WRITE 2
+
+#define TESS_IO_ZERO 3
+
+#define TESS_IO_FLUSH 4
+
+#define TESS_SET_MODE 1
+
+#define TESS_SET_UID 2
+
+#define TESS_SET_GID 4
+
+#define TESS_SET_SIZE 8
+
+#define TESS_SET_ATIME 16
+
+#define TESS_SET_MTIME 32
+
+#define TESS_SET_CTIME 64
+
+/**
+ * Opaque mounted file system.
+ */
+struct tess_fs;
+
+/**
  * Opaque per-module transport state.
  */
 struct tess_node;
@@ -55,6 +92,71 @@ struct tess_action {
   uint64_t conn;
   const uint8_t *data;
   size_t len;
+};
+
+/**
+ * One I/O request. `data` (writes) stays valid until the next call on the
+ * same handle.
+ */
+struct tess_io {
+  uint32_t kind;
+  uint32_t disk;
+  uint64_t off;
+  uint64_t len;
+  const uint8_t *data;
+};
+
+struct tess_ts {
+  int64_t sec;
+  uint32_t nsec;
+};
+
+struct tess_attr {
+  uint64_t ino;
+  uint32_t generation;
+  uint32_t mode;
+  uint32_t nlink;
+  uint32_t uid;
+  uint32_t gid;
+  uint64_t rdev;
+  uint64_t size;
+  uint64_t blocks;
+  struct tess_ts atime;
+  struct tess_ts mtime;
+  struct tess_ts ctime;
+  struct tess_ts btime;
+};
+
+struct tess_setattr {
+  /**
+   * `TESS_SET_*` bits.
+   */
+  uint32_t valid;
+  uint32_t mode;
+  uint32_t uid;
+  uint32_t gid;
+  uint64_t size;
+  struct tess_ts atime;
+  struct tess_ts mtime;
+  struct tess_ts ctime;
+};
+
+struct tess_dirent {
+  uint64_t ino;
+  /**
+   * Position after this entry.
+   */
+  uint64_t next;
+  uint8_t ftype;
+  uint16_t name_len;
+  uint8_t name[256];
+};
+
+struct tess_statfs {
+  uint64_t block_size;
+  uint64_t blocks;
+  uint64_t free_blocks;
+  uint64_t files;
 };
 
 /**
@@ -160,6 +262,262 @@ int32_t tess_node_status(const struct tess_node *n, uint8_t *buf, size_t cap);
  * `n` must be live; `out` writable.
  */
 bool tess_node_pop_action(struct tess_node *n, struct tess_action *out);
+
+/**
+ * Byte offsets of the two label copies on an NSD of `size` bytes.
+ *
+ * # Safety
+ * `out` must be writable for 2 values.
+ */
+int32_t tess_label_offsets(uint64_t size, uint64_t *out);
+
+/**
+ * Register a Wire-encoded [`MountPrepare`] (`MOUNT_PREPARE`), replacing
+ * an earlier one with the same file system name.
+ *
+ * # Safety
+ * `n` must be live; `blob` readable for `len` bytes.
+ */
+int32_t tess_node_mount_prepare(struct tess_node *n, const uint8_t *blob, size_t len);
+
+/**
+ * Create the handle for mounting the prepared file system `name`; NULL if
+ * it was not prepared.
+ *
+ * # Safety
+ * `n` must be live; `name` readable for `len` bytes.
+ */
+struct tess_fs *tess_fs_open(struct tess_node *n, const uint8_t *name, size_t len);
+
+/**
+ * Create a handle that formats a new file system from a Wire-encoded
+ * [`Mkfs`]. Open its disks like a mount, then call [`tess_fs_mkfs`].
+ *
+ * # Safety
+ * `blob` must be readable for `len` bytes.
+ */
+struct tess_fs *tess_fs_open_mkfs(const uint8_t *blob, size_t len);
+
+/**
+ * Queue the writes formatting the file system. Every disk's label must
+ * have been passed to [`tess_fs_disk_label`]. Returns `TESS_NEED_IO`
+ * while writes are queued; 0 once they were all handed out.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_mkfs(struct tess_fs *f);
+
+/**
+ * Verify the two label copies read from disk `index` (`LABEL_SIZE` bytes
+ * each, §6.1): the label must name this disk's NSD, file system and disk
+ * index.
+ *
+ * # Safety
+ * `f` must be live; `a` and `b` readable for `LABEL_SIZE` bytes.
+ */
+int32_t tess_fs_disk_label(struct tess_fs *f, uint32_t index, const uint8_t *a, const uint8_t *b);
+
+/**
+ * # Safety
+ * `f` must come from [`tess_fs_open`] and is invalid afterwards.
+ */
+void tess_fs_free(struct tess_fs *f);
+
+/**
+ * Number of disks of the file system.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint32_t tess_fs_n_disks(struct tess_fs *f);
+
+/**
+ * Local device path of disk `index` (1-based) into `buf` (not
+ * NUL-terminated); returns its length, 0 if the disk is not local, or a
+ * negative errno.
+ *
+ * # Safety
+ * `f` must be live; `buf` writable for `cap` bytes.
+ */
+int32_t tess_fs_disk_path(struct tess_fs *f, uint32_t index, uint8_t *buf, size_t cap);
+
+/**
+ * The NSD id of disk `index` into `out[16]`.
+ *
+ * # Safety
+ * `f` must be live; `out` writable for 16 bytes.
+ */
+int32_t tess_fs_disk_nsd(struct tess_fs *f, uint32_t index, uint8_t *out);
+
+/**
+ * Pop the next I/O request; false when the queue is empty.
+ *
+ * # Safety
+ * `f` must be live; `out` writable.
+ */
+bool tess_fs_pop_io(struct tess_fs *f, struct tess_io *out);
+
+/**
+ * Result of a `TESS_IO_READ`.
+ *
+ * # Safety
+ * `f` must be live; `data` readable for `len` bytes.
+ */
+void tess_fs_fill(struct tess_fs *f, uint32_t disk, uint64_t off, const uint8_t *data, size_t len);
+
+/**
+ * An I/O request failed; the file system refuses further changes.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+void tess_fs_io_error(struct tess_fs *f);
+
+/**
+ * Advance the mount.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_mount(struct tess_fs *f, struct tess_ts now);
+
+/**
+ * File system block size (valid after mount).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint64_t tess_fs_block_size(struct tess_fs *f);
+
+/**
+ * # Safety
+ * `f` must be live; `out` writable.
+ */
+int32_t tess_fs_getattr(struct tess_fs *f, uint64_t ino, struct tess_attr *out);
+
+/**
+ * `-ENOENT` if `name` does not exist.
+ *
+ * # Safety
+ * `f` must be live; `name` readable for `len`; `out` writable.
+ */
+int32_t tess_fs_lookup(struct tess_fs *f,
+                       uint64_t dir,
+                       const uint8_t *name,
+                       size_t len,
+                       struct tess_attr *out);
+
+/**
+ * # Safety
+ * `f` must be live; `name` readable for `len`; `out` writable.
+ */
+int32_t tess_fs_create(struct tess_fs *f,
+                       uint64_t dir,
+                       const uint8_t *name,
+                       size_t len,
+                       uint32_t mode,
+                       uint32_t uid,
+                       uint32_t gid,
+                       uint64_t rdev,
+                       struct tess_ts now,
+                       struct tess_attr *out);
+
+/**
+ * Remove `name`; `out` receives the victim's attributes (with the new link
+ * count).
+ *
+ * # Safety
+ * `f` must be live; `name` readable for `len`; `out` writable.
+ */
+int32_t tess_fs_unlink(struct tess_fs *f,
+                       uint64_t dir,
+                       const uint8_t *name,
+                       size_t len,
+                       bool rmdir,
+                       struct tess_ts now,
+                       struct tess_attr *out);
+
+/**
+ * Free an inode whose link count is 0 (from `evict_inode`).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_free_inode(struct tess_fs *f, uint64_t ino);
+
+/**
+ * # Safety
+ * `f` must be live; `s` readable; `out` writable.
+ */
+int32_t tess_fs_setattr(struct tess_fs *f,
+                        uint64_t ino,
+                        const struct tess_setattr *s,
+                        struct tess_ts now,
+                        struct tess_attr *out);
+
+/**
+ * Map logical block `logical` of a regular file. Returns 0 with
+ * `*disk == 0` for a hole (without `create`). With `create` a hole is
+ * allocated and `*fresh` set; the queued zeroing must run before data is
+ * written.
+ *
+ * # Safety
+ * `f` must be live; outputs writable.
+ */
+int32_t tess_fs_map(struct tess_fs *f,
+                    uint64_t ino,
+                    uint64_t logical,
+                    bool create,
+                    uint32_t *disk,
+                    uint64_t *off,
+                    bool *fresh);
+
+/**
+ * The entry at or after position `pos`; `-ENOENT` at the end.
+ *
+ * # Safety
+ * `f` must be live; `out` writable.
+ */
+int32_t tess_fs_readdir(struct tess_fs *f, uint64_t dir, uint64_t pos, struct tess_dirent *out);
+
+/**
+ * Parent of directory `dir`.
+ *
+ * # Safety
+ * `f` must be live; `out` writable.
+ */
+int32_t tess_fs_parent(struct tess_fs *f, uint64_t dir, uint64_t *out);
+
+/**
+ * # Safety
+ * `f` must be live; `out` writable.
+ */
+int32_t tess_fs_statfs(struct tess_fs *f, struct tess_statfs *out);
+
+/**
+ * Whether enough metadata is dirty that it should be committed now.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+bool tess_fs_needs_sync(struct tess_fs *f);
+
+/**
+ * Commit dirty metadata (journal, then home locations).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_sync(struct tess_fs *f);
+
+/**
+ * Clean unmount.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_unmount(struct tess_fs *f, struct tess_ts now);
 
 #if defined(TESS_KERNEL)
 /**

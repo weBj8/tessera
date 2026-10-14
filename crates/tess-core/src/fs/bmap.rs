@@ -1,0 +1,281 @@
+//! Block maps: logical block → [`BlockPtr`] through the inode tail and
+//! indirect blocks (§7.5).
+//!
+//! An inode with `levels = L` has tail pointers that each cover
+//! `per_ind^L` logical blocks; indirect blocks of level `l` hold `per_ind`
+//! pointers to blocks of level `l − 1` (level 0 = data). Growing past the
+//! capacity adds a level on top: the old tail pointers move into a new
+//! indirect block referenced by tail pointer 0, so existing indirect
+//! blocks keep their positions. Indirect block headers record their level
+//! and `logical = first covered block | level << 56`.
+
+use alloc::vec::Vec;
+
+use tess_format::Fixed;
+use tess_format::addr::{BlockPtr, DiskAddr};
+use tess_format::block::BlockType;
+use tess_format::inode::{self, MAX_LEVELS, ptr_path, ptrs_per_ind, tail_ptr_count};
+
+use super::{Ctx, FsError, full_ptr, ind_ptrs};
+
+/// Result of a mapping lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mapped {
+    pub addr: DiskAddr,
+    /// The block was allocated by this lookup and holds no data yet.
+    pub new: bool,
+}
+
+/// What `bmap` does with a hole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Create {
+    /// Report the hole.
+    No,
+    /// Allocate a data block and queue it for zeroing.
+    Data,
+    /// Allocate a block the caller writes as a whole metadata unit.
+    Meta,
+}
+
+/// Where the pointer to a block lives.
+#[derive(Clone, Copy)]
+enum Parent {
+    Tail(usize),
+    Ind { addr: DiskAddr, level: u8, first: u64, slot: usize },
+}
+
+pub(crate) fn ind_logical(first: u64, level: u8) -> u64 {
+    first | (u64::from(level) << 56)
+}
+
+fn span(per: u64, level: u8) -> Option<u64> {
+    (0..level).try_fold(1u64, |s, _| s.checked_mul(per))
+}
+
+impl Ctx<'_> {
+    fn per_ind(&self) -> usize {
+        ptrs_per_ind(self.geo.block_size())
+    }
+
+    fn ind_expect(&self, ino: u64, gen_: u32, level: u8, first: u64) -> tess_format::block::Expect {
+        self.expect(BlockType::Ind, ino, gen_, ind_logical(first, level))
+    }
+
+    fn set_ptr(&mut self, ino: u64, gen_: u32, at: Parent, p: &BlockPtr) -> Result<(), FsError> {
+        match at {
+            Parent::Tail(i) => self.set_tail_ptr(ino, i, p),
+            Parent::Ind {
+                addr,
+                level,
+                first,
+                slot,
+            } => {
+                let exp = self.ind_expect(ino, gen_, level, first);
+                self.block_mut(addr, &exp, |pl| {
+                    let off = slot * BlockPtr::SIZE;
+                    p.to_bytes(pl.get_mut(off..off + BlockPtr::SIZE).ok_or(FsError::Corrupt)?)?;
+                    Ok(())
+                })
+            }
+        }
+    }
+
+    /// Allocate an indirect block of `level` covering from `first`.
+    fn new_ind(
+        &mut self,
+        ino: u64,
+        gen_: u32,
+        level: u8,
+        first: u64,
+        init: &[BlockPtr],
+    ) -> Result<DiskAddr, FsError> {
+        let a = self.alloc_block()?;
+        let exp = self.ind_expect(ino, gen_, level, first);
+        self.new_block(a, &exp, level, |pl| {
+            for (i, p) in init.iter().enumerate() {
+                let off = i * BlockPtr::SIZE;
+                p.to_bytes(pl.get_mut(off..off + BlockPtr::SIZE).ok_or(FsError::Corrupt)?)?;
+            }
+            Ok(())
+        })?;
+        Ok(a)
+    }
+
+    /// Add one indirection level on top of the tree.
+    fn add_level(&mut self, ino: u64) -> Result<(), FsError> {
+        let mut d = self.inode(ino)?;
+        if d.levels >= MAX_LEVELS {
+            return Err(FsError::TooBig);
+        }
+        let n = tail_ptr_count(self.geo.inode_size, d.xattr_len);
+        let rec = self.rec(ino)?;
+        let mut old = Vec::new();
+        for i in 0..n {
+            old.push(inode::tail_ptr(rec, d.xattr_len, i)?);
+        }
+        let level = d.levels + 1;
+        let a = self.new_ind(ino, d.generation, level, 0, &old)?;
+        d.levels = level;
+        d.nsub += u64::from(self.geo.subs_per_block());
+        self.put_inode(ino, &d)?;
+        self.set_tail_ptr(ino, 0, &full_ptr(self.geo, a))?;
+        for i in 1..n {
+            self.set_tail_ptr(ino, i, &BlockPtr::NULL)?;
+        }
+        Ok(())
+    }
+
+    /// Map `logical` of `ino`. Unless `create` is [`Create::No`], holes
+    /// (and missing indirect blocks) are allocated.
+    pub fn bmap(&mut self, ino: u64, logical: u64, create: Create) -> Result<Option<Mapped>, FsError> {
+        let alloc = create != Create::No;
+        let per = self.per_ind();
+        let (path, n, d) = loop {
+            let d = self.inode(ino)?;
+            let tail = tail_ptr_count(self.geo.inode_size, d.xattr_len);
+            match ptr_path(logical, d.levels, tail, per) {
+                Some((p, n)) => break (p, n, d),
+                None if alloc => self.add_level(ino)?,
+                None => return Ok(None),
+            }
+        };
+        let top = *path.first().ok_or(FsError::Corrupt)?;
+        let rec = self.rec(ino)?;
+        let mut ptr = inode::tail_ptr(rec, d.xattr_len, top)?;
+        let mut at = Parent::Tail(top);
+        let mut first = 0u64;
+        let s = |l: u8| span(per as u64, l).ok_or(FsError::TooBig);
+        first += top as u64 * s(d.levels)?;
+        // Walk from the top level down to level 1 (indirect blocks).
+        for depth in 1..n {
+            let level = d.levels - (depth as u8 - 1);
+            if ptr.is_hole() {
+                if !alloc {
+                    return Ok(None);
+                }
+                let a = self.new_ind(ino, d.generation, level, first, &[])?;
+                ptr = full_ptr(self.geo, a);
+                self.set_ptr(ino, d.generation, at, &ptr)?;
+                self.add_nsub(ino, true)?;
+            }
+            let slot = *path.get(depth).ok_or(FsError::Corrupt)?;
+            let exp = self.ind_expect(ino, d.generation, level, first);
+            let pl = self.block(ptr.addr[0], &exp)?;
+            let off = slot * BlockPtr::SIZE;
+            let child = BlockPtr::from_bytes(pl.get(off..off + BlockPtr::SIZE).ok_or(FsError::Corrupt)?)?;
+            at = Parent::Ind {
+                addr: ptr.addr[0],
+                level,
+                first,
+                slot,
+            };
+            first += slot as u64 * s(level - 1)?;
+            ptr = child;
+        }
+        if !ptr.is_hole() {
+            return Ok(Some(Mapped {
+                addr: ptr.addr[0],
+                new: false,
+            }));
+        }
+        if !alloc {
+            return Ok(None);
+        }
+        let a = self.alloc_block()?;
+        if create == Create::Data {
+            self.zero_block(a)?;
+        }
+        self.set_ptr(ino, d.generation, at, &full_ptr(self.geo, a))?;
+        self.add_nsub(ino, true)?;
+        Ok(Some(Mapped { addr: a, new: true }))
+    }
+
+    fn add_nsub(&mut self, ino: u64, grow: bool) -> Result<(), FsError> {
+        let mut d = self.inode(ino)?;
+        let s = u64::from(self.geo.subs_per_block());
+        d.nsub = if grow {
+            d.nsub + s
+        } else {
+            d.nsub.checked_sub(s).ok_or(FsError::Corrupt)?
+        };
+        self.put_inode(ino, &d)
+    }
+
+    /// Free every block mapping logical blocks `>= from`, and indirect
+    /// blocks left empty.
+    pub fn truncate_blocks(&mut self, ino: u64, from: u64) -> Result<(), FsError> {
+        let d = self.inode(ino)?;
+        let per = self.per_ind() as u64;
+        let tail = tail_ptr_count(self.geo.inode_size, d.xattr_len);
+        let top_span = span(per, d.levels).ok_or(FsError::TooBig)?;
+        for i in 0..tail {
+            let first = i as u64 * top_span;
+            if first.saturating_add(top_span) <= from {
+                continue;
+            }
+            let rec = self.rec(ino)?;
+            let p = inode::tail_ptr(rec, d.xattr_len, i)?;
+            if p.is_hole() {
+                continue;
+            }
+            if self.free_tree(ino, d.generation, p.addr[0], d.levels, first, from)? {
+                self.set_tail_ptr(ino, i, &BlockPtr::NULL)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Free the part of the subtree at `a` (of `level`, covering from
+    /// `first`) that maps blocks `>= from`. Returns whether `a` itself was
+    /// freed.
+    fn free_tree(
+        &mut self,
+        ino: u64,
+        gen_: u32,
+        a: DiskAddr,
+        level: u8,
+        first: u64,
+        from: u64,
+    ) -> Result<bool, FsError> {
+        if level == 0 {
+            if first < from {
+                return Ok(false);
+            }
+            self.free_block(a)?;
+            self.add_nsub(ino, false)?;
+            return Ok(true);
+        }
+        let per = self.per_ind();
+        let child_span = span(per as u64, level - 1).ok_or(FsError::TooBig)?;
+        let exp = self.ind_expect(ino, gen_, level, first);
+        let children = ind_ptrs(self.block(a, &exp)?, per)?;
+        let mut left = 0;
+        for (j, c) in children.iter().enumerate() {
+            if c.is_hole() {
+                continue;
+            }
+            let cf = first + j as u64 * child_span;
+            if cf + child_span > from && self.free_tree(ino, gen_, c.addr[0], level - 1, cf, from)? {
+                self.set_ptr(
+                    ino,
+                    gen_,
+                    Parent::Ind {
+                        addr: a,
+                        level,
+                        first,
+                        slot: j,
+                    },
+                    &BlockPtr::NULL,
+                )?;
+            } else {
+                left += 1;
+            }
+        }
+        if left > 0 {
+            return Ok(false);
+        }
+        self.free_block(a)?;
+        self.add_nsub(ino, false)?;
+        Ok(true)
+    }
+}

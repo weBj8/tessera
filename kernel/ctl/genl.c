@@ -6,6 +6,7 @@
  * Commands need CAP_SYS_ADMIN in the initial user namespace.
  */
 #include <linux/ktime.h>
+#include <linux/slab.h>
 #include <net/genetlink.h>
 
 #include "../tessera.h"
@@ -17,6 +18,8 @@ enum {
 	TESS_CMD_UNSPEC,
 	TESS_CMD_SET_MEMBERSHIP,
 	TESS_CMD_STATS_GET,
+	TESS_CMD_MOUNT_PREPARE,
+	TESS_CMD_MKFS,
 };
 
 enum {
@@ -43,6 +46,53 @@ static int tess_set_membership(struct sk_buff *skb, struct genl_info *info)
 				       ktime_get_ns());
 	tess_run_actions();
 	mutex_unlock(&tm.lock);
+	return err;
+}
+
+static int tess_mount_prepare(struct sk_buff *skb, struct genl_info *info)
+{
+	struct nlattr *a = info->attrs[TESS_A_BLOB];
+	int err;
+
+	if (!a)
+		return -EINVAL;
+	mutex_lock(&tm.lock);
+	err = tess_node_mount_prepare(tm.node, nla_data(a), nla_len(a));
+	mutex_unlock(&tm.lock);
+	return err;
+}
+
+/* Format a file system through this node's disk access paths. */
+static int tess_mkfs(struct sk_buff *skb, struct genl_info *info)
+{
+	struct nlattr *a = info->attrs[TESS_A_BLOB];
+	struct tess_sb *s;
+	int err;
+
+	if (!a)
+		return -EINVAL;
+	s = kzalloc(sizeof(*s), GFP_KERNEL);
+	if (!s)
+		return -ENOMEM;
+	mutex_init(&s->lock);
+	s->fs = tess_fs_open_mkfs(nla_data(a), nla_len(a));
+	if (!s->fs) {
+		kfree(s);
+		return -EINVAL;
+	}
+	err = tess_disks_open(s);
+	if (!err) {
+		tess_lock(s);
+		err = TESS_RUN(s, tess_fs_mkfs(s->fs));
+		tess_unlock(s);
+	}
+	if (err)
+		pr_err("tessera: mkfs failed: %d\n", err);
+	else
+		pr_info("tessera: created file system on %u disks\n", s->n_disks);
+	tess_disks_close(s);
+	tess_fs_free(s->fs);
+	kfree(s);
 	return err;
 }
 
@@ -89,6 +139,16 @@ static const struct genl_small_ops tess_ops[] = {
 		.doit = tess_stats_get,
 		.flags = GENL_ADMIN_PERM,
 	},
+	{
+		.cmd = TESS_CMD_MOUNT_PREPARE,
+		.doit = tess_mount_prepare,
+		.flags = GENL_ADMIN_PERM,
+	},
+	{
+		.cmd = TESS_CMD_MKFS,
+		.doit = tess_mkfs,
+		.flags = GENL_ADMIN_PERM,
+	},
 };
 
 static struct genl_family tess_family = {
@@ -99,7 +159,7 @@ static struct genl_family tess_family = {
 	.module = THIS_MODULE,
 	.small_ops = tess_ops,
 	.n_small_ops = ARRAY_SIZE(tess_ops),
-	.resv_start_op = TESS_CMD_STATS_GET + 1,
+	.resv_start_op = TESS_CMD_MKFS + 1,
 };
 
 int tess_genl_init(void)

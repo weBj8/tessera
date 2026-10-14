@@ -61,8 +61,16 @@ pub struct FsDescriptor {
     pub def_repl_data: u8,
     pub def_repl_meta: u8,
     pub n_pools: u16,
+    /// log2 of the `system` pool block size, needed to resolve the
+    /// descriptor's `BlockPtr`s before the pool table is read.
+    pub sys_block_shift: u8,
+    /// log2 of subblocks per `system` pool block.
+    pub sys_sub_shift: u8,
     pub n_disks: u32,
     pub n_regions_meta: u32,
+    /// Inode alloc map regions (Appendix I.8); inode numbers are below
+    /// `n_ino_regions × INOS_PER_REGION`.
+    pub n_ino_regions: u32,
     pub inode_file_root: BlockPtr,
     pub root_fileset_ino: u64,
     pub journal_table: BlockPtr,
@@ -102,16 +110,28 @@ impl FsDescriptor {
         {
             return Err(FormatError::OutOfRange);
         }
+        if !(16..=24).contains(&self.sys_block_shift)
+            || !(crate::region::MIN_SUB_SHIFT..=crate::region::MAX_SUB_SHIFT)
+                .contains(&self.sys_sub_shift)
+            || self.n_regions_meta == 0
+            || self.n_ino_regions == 0
+        {
+            return Err(FormatError::OutOfRange);
+        }
         if self.log_slots == 0 || self.log_slots > u32::from(crate::block::Lsn::MAX_SLOT) + 1 {
             return Err(FormatError::OutOfRange);
         }
         Ok(())
     }
 
-    /// Encode as a sealed 4 KiB descriptor block.
-    pub fn encode_block(&self) -> Result<[u8; DESC_BLOCK_SIZE], FormatError> {
+    /// Encode as a sealed descriptor block into `b` (`DESC_BLOCK_SIZE`
+    /// bytes, overwritten entirely).
+    pub fn encode_block(&self, b: &mut [u8]) -> Result<(), FormatError> {
         self.validate()?;
-        let mut b = [0u8; DESC_BLOCK_SIZE];
+        if b.len() != DESC_BLOCK_SIZE {
+            return Err(FormatError::OutOfRange);
+        }
+        b.fill(0);
         let range = block::payload_range(DESC_BLOCK_SIZE)?;
         {
             let p = b.get_mut(range).ok_or(FormatError::Truncated)?;
@@ -119,8 +139,7 @@ impl FsDescriptor {
             self.encode_payload(&mut w)?;
         }
         let hdr = BlockHeader::new(BlockType::Desc, self.fs_id_lo(), DESC_OWNER, 0, 0);
-        block::seal(&mut b, &hdr, &BlockTrailer::default())?;
-        Ok(b)
+        block::seal(b, &hdr, &BlockTrailer::default())
     }
 
     /// Decode and verify a descriptor block. `fs_id_lo` is unknown before the
@@ -160,10 +179,11 @@ impl FsDescriptor {
         w.u8(self.def_repl_data)?;
         w.u8(self.def_repl_meta)?;
         w.u16(self.n_pools)?;
-        w.zeros(2)?;
+        w.u8(self.sys_block_shift)?;
+        w.u8(self.sys_sub_shift)?;
         w.u32(self.n_disks)?;
         w.u32(self.n_regions_meta)?;
-        w.zeros(4)?;
+        w.u32(self.n_ino_regions)?;
         w.put(&self.inode_file_root)?;
         w.u64(self.root_fileset_ino)?;
         w.put(&self.journal_table)?;
@@ -199,10 +219,11 @@ impl FsDescriptor {
         let def_repl_data = r.u8()?;
         let def_repl_meta = r.u8()?;
         let n_pools = r.u16()?;
-        r.zeros(2)?;
+        let sys_block_shift = r.u8()?;
+        let sys_sub_shift = r.u8()?;
         let n_disks = r.u32()?;
         let n_regions_meta = r.u32()?;
-        r.zeros(4)?;
+        let n_ino_regions = r.u32()?;
         let inode_file_root = r.get()?;
         let root_fileset_ino = r.u64()?;
         let journal_table = r.get()?;
@@ -233,8 +254,11 @@ impl FsDescriptor {
             def_repl_data,
             def_repl_meta,
             n_pools,
+            sys_block_shift,
+            sys_sub_shift,
             n_disks,
             n_regions_meta,
+            n_ino_regions,
             inode_file_root,
             root_fileset_ino,
             journal_table,

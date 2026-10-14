@@ -102,28 +102,43 @@ pub struct RecordFrag<'a> {
     pub body: &'a [u8],
 }
 
-/// Builder for one log page.
-pub struct PageWriter {
-    buf: [u8; LOG_PAGE_SIZE],
+/// Builder for one log page, written in place into a caller buffer of
+/// [`LOG_PAGE_SIZE`] bytes (pages never live on the stack: kernel stacks
+/// are small).
+pub struct PageWriter<'a> {
+    buf: &'a mut [u8],
     used: usize,
     n: u16,
-}
-
-impl Default for PageWriter {
-    fn default() -> Self {
-        Self {
-            buf: [0; LOG_PAGE_SIZE],
-            used: 0,
-            n: 0,
-        }
-    }
 }
 
 fn pad8(n: usize) -> usize {
     (n + 7) & !7
 }
 
-impl PageWriter {
+impl<'a> PageWriter<'a> {
+    /// Start an empty page in `buf` (zeroed here).
+    pub fn new(buf: &'a mut [u8]) -> Result<Self, FormatError> {
+        if buf.len() != LOG_PAGE_SIZE {
+            return Err(FormatError::OutOfRange);
+        }
+        buf.fill(0);
+        Ok(Self { buf, used: 0, n: 0 })
+    }
+
+    /// Continue a page started earlier in `buf`, whose writer reported
+    /// [`Self::position`] `(used, n)`.
+    pub fn resume(buf: &'a mut [u8], used: usize, n: u16) -> Result<Self, FormatError> {
+        if buf.len() != LOG_PAGE_SIZE || used > MAX_FRAG || !used.is_multiple_of(8) {
+            return Err(FormatError::OutOfRange);
+        }
+        Ok(Self { buf, used, n })
+    }
+
+    /// `(bytes of fragments, fragment count)` written so far.
+    pub fn position(&self) -> (usize, u16) {
+        (self.used, self.n)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.n == 0
     }
@@ -163,15 +178,15 @@ impl PageWriter {
         Ok(())
     }
 
-    /// Seal into a page image.
+    /// Seal the page image in place.
     pub fn finish(
-        mut self,
+        self,
         slot: u16,
         seq: u64,
         wrap: u32,
         flags: u16,
         tail_lsn: u64,
-    ) -> Result<[u8; LOG_PAGE_SIZE], FormatError> {
+    ) -> Result<(), FormatError> {
         let h = LogPageHeader {
             slot,
             seq,
@@ -185,9 +200,8 @@ impl PageWriter {
             let mut w = Writer::new(self.buf.get_mut(..PAGE_HDR).ok_or(FormatError::Truncated)?);
             h.encode(&mut w)?;
         }
-        let crc = crc32c_skip(&self.buf, PAGE_CRC_OFF);
-        crate::codec::put_u32(&mut self.buf, PAGE_CRC_OFF, crc)?;
-        Ok(self.buf)
+        let crc = crc32c_skip(self.buf, PAGE_CRC_OFF);
+        crate::codec::put_u32(self.buf, PAGE_CRC_OFF, crc)
     }
 }
 

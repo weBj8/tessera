@@ -713,6 +713,7 @@ name = "tess-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "tess-format",
  "tess-proto",
  "tesserad",
 ]
@@ -739,6 +740,7 @@ name = "tess-kabi"
 version = "0.1.0"
 dependencies = [
  "tess-core",
+ "tess-format",
  "tess-proto",
 ]
 
@@ -751,6 +753,15 @@ dependencies = [
  "tess-format",
  "tess-proto",
  "tess-wire-derive",
+]
+
+[[package]]
+name = "tess-tools"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "tess-core",
+ "tess-format",
 ]
 
 [[package]]

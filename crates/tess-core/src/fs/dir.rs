@@ -1,0 +1,230 @@
+//! Directories with extendible hashing (§7.8).
+//!
+//! Every directory has at least one bucket block (logical block 0, depth
+//! 0). A full bucket of depth `d` at logical block `b` splits into `b` and
+//! `b + 2^d`, both of depth `d + 1`; the directory inode's `dir_max_depth`
+//! is the largest depth present. Lookups probe from `dir_max_depth` down
+//! and take the first existing block, whose header `level` is its depth.
+
+use alloc::vec::Vec;
+
+use tess_format::addr::DiskAddr;
+use tess_format::block::{BlockType, Expect};
+use tess_format::dir::{
+    DirBlock, DirBlockRef, KEY_SHIFT, MAX_DEPTH, MAX_NAME, bucket, bucket_block, cookie, cookie_pos,
+    key, name_hash,
+};
+use tess_format::inode::DiskInode;
+use tess_format::FormatError;
+
+use super::bmap::Create;
+use super::{Ctx, FsError};
+
+/// One entry returned by `readdir`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntryOut {
+    pub ino: u64,
+    pub ftype: u8,
+    /// Position to resume from after this entry.
+    pub next: u64,
+    pub name: Vec<u8>,
+}
+
+/// Bucket of a hash: logical block, depth, address.
+struct Bucket {
+    lb: u64,
+    depth: u8,
+    addr: DiskAddr,
+}
+
+pub fn check_name(name: &[u8]) -> Result<(), FsError> {
+    if name.is_empty() || name.contains(&b'/') || name.contains(&0) || name == b"." || name == b".." {
+        return Err(FsError::Inval);
+    }
+    if name.len() > MAX_NAME {
+        return Err(FsError::NameTooLong);
+    }
+    Ok(())
+}
+
+impl Ctx<'_> {
+    fn dir_expect(&self, dir: u64, d: &DiskInode, lb: u64) -> Expect {
+        self.expect(BlockType::Dir, dir, d.generation, lb)
+    }
+
+    pub fn dir_inode(&mut self, dir: u64) -> Result<DiskInode, FsError> {
+        let d = self.inode(dir)?;
+        if !d.is_dir() {
+            return Err(FsError::NotDir);
+        }
+        Ok(d)
+    }
+
+    fn bucket(&mut self, dir: u64, d: &DiskInode, hash: u64) -> Result<Bucket, FsError> {
+        for depth in (0..=d.dir_max_depth).rev() {
+            let lb = bucket_block(hash, depth);
+            if let Some(m) = self.bmap(dir, lb, Create::No)? {
+                let exp = self.dir_expect(dir, d, lb);
+                let (level, _) = self.block_level(m.addr, &exp)?;
+                if level > depth || bucket_block(hash, level) != lb {
+                    return Err(FsError::Corrupt);
+                }
+                return Ok(Bucket {
+                    lb,
+                    depth: level,
+                    addr: m.addr,
+                });
+            }
+        }
+        Err(FsError::Corrupt)
+    }
+
+    /// Create the first bucket of a new directory.
+    pub fn dir_init(&mut self, dir: u64) -> Result<(), FsError> {
+        let d = self.inode(dir)?;
+        let a = self
+            .bmap(dir, 0, Create::Meta)?
+            .ok_or(FsError::Corrupt)?
+            .addr;
+        let exp = self.dir_expect(dir, &d, 0);
+        self.new_block(a, &exp, 0, |pl| {
+            DirBlock::init(pl)?;
+            Ok(())
+        })
+    }
+
+    pub fn dir_lookup(&mut self, dir: u64, name: &[u8]) -> Result<Option<(u64, u8)>, FsError> {
+        let d = self.dir_inode(dir)?;
+        let h = name_hash(&self.geo.hash_salt, name);
+        let b = self.bucket(dir, &d, h)?;
+        let exp = self.dir_expect(dir, &d, b.lb);
+        let blk = DirBlockRef::new(self.block(b.addr, &exp)?)?;
+        match blk.find(h, name)? {
+            Some(i) => {
+                let e = blk.entry(i)?;
+                Ok(Some((e.ino, e.ftype)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn dir_insert(
+        &mut self,
+        dir: u64,
+        name: &[u8],
+        ino: u64,
+        igen: u32,
+        ftype: u8,
+    ) -> Result<(), FsError> {
+        let h = name_hash(&self.geo.hash_salt, name);
+        loop {
+            let d = self.dir_inode(dir)?;
+            let b = self.bucket(dir, &d, h)?;
+            let exp = self.dir_expect(dir, &d, b.lb);
+            let r = self.block_mut(b.addr, &exp, |pl| {
+                let mut blk = DirBlock::new(pl)?;
+                if !blk.fits(name.len()) {
+                    return Ok(false);
+                }
+                match blk.insert(ino, igen, h, ftype, name) {
+                    Err(FormatError::NoSpace) => {
+                        blk.compact()?;
+                        blk.insert(ino, igen, h, ftype, name)?;
+                    }
+                    r => {
+                        r?;
+                    }
+                }
+                Ok(true)
+            })?;
+            if r {
+                return Ok(());
+            }
+            self.dir_split(dir, &d, &b)?;
+        }
+    }
+
+    fn dir_split(&mut self, dir: u64, d: &DiskInode, b: &Bucket) -> Result<(), FsError> {
+        if b.depth >= MAX_DEPTH {
+            return Err(FsError::NoSpace);
+        }
+        let lb2 = b.lb + (1u64 << b.depth);
+        let a2 = self.bmap(dir, lb2, Create::Meta)?.ok_or(FsError::Corrupt)?.addr;
+        let exp = self.dir_expect(dir, d, b.lb);
+        let mut moved = Vec::new();
+        let depth = b.depth;
+        self.block_mut_hdr(b.addr, &exp, |hdr, pl| {
+            moved = alloc::vec![0u8; pl.len()];
+            let mut dst = DirBlock::init(&mut moved)?;
+            DirBlock::new(pl)?.split_into(&mut dst, depth)?;
+            hdr.level = depth + 1;
+            Ok(())
+        })?;
+        // `bmap` may have changed the inode (nsub); re-read it.
+        let mut d2 = self.inode(dir)?;
+        let exp2 = self.dir_expect(dir, &d2, lb2);
+        self.new_block(a2, &exp2, depth + 1, |pl| {
+            pl.get_mut(..moved.len())
+                .ok_or(FsError::Corrupt)?
+                .copy_from_slice(&moved);
+            Ok(())
+        })?;
+        if depth + 1 > d2.dir_max_depth {
+            d2.dir_max_depth = depth + 1;
+            self.put_inode(dir, &d2)?;
+        }
+        Ok(())
+    }
+
+    /// Remove `name`; returns the inode it referenced.
+    pub fn dir_remove(&mut self, dir: u64, name: &[u8]) -> Result<u64, FsError> {
+        let d = self.dir_inode(dir)?;
+        let h = name_hash(&self.geo.hash_salt, name);
+        let b = self.bucket(dir, &d, h)?;
+        let exp = self.dir_expect(dir, &d, b.lb);
+        self.block_mut(b.addr, &exp, |pl| {
+            let (ino, _) = DirBlock::new(pl)?.remove(h, name)?;
+            Ok(ino)
+        })
+    }
+
+    /// Entries from position `pos` (as returned in `next`, or 0..=2 for the
+    /// start) in cookie order, at most `max`. The second value is true when
+    /// the end of the directory was reached.
+    pub fn dir_read(&mut self, dir: u64, pos: u64, max: usize) -> Result<(Vec<DirEntryOut>, bool), FsError> {
+        let d = self.dir_inode(dir)?;
+        let (mut k, mut coll) = cookie_pos(pos).unwrap_or((0, 0));
+        let mut out = Vec::new();
+        loop {
+            let h = k << KEY_SHIFT;
+            let b = self.bucket(dir, &d, h)?;
+            let exp = self.dir_expect(dir, &d, b.lb);
+            let blk = DirBlockRef::new(self.block(b.addr, &exp)?)?;
+            for i in blk.lower_bound(k, coll)?..blk.count() {
+                if out.len() >= max {
+                    return Ok((out, false));
+                }
+                let e = blk.entry(i)?;
+                out.push(DirEntryOut {
+                    ino: e.ino,
+                    ftype: e.ftype,
+                    next: cookie(e.hash, e.coll) + 1,
+                    name: e.name.to_vec(),
+                });
+            }
+            if b.depth == 0 {
+                return Ok((out, true));
+            }
+            let p = bucket(h, b.depth);
+            if p + 1 >= (1u64 << b.depth) {
+                return Ok((out, true));
+            }
+            k = key((p + 1) << (64 - u32::from(b.depth)));
+            coll = 0;
+        }
+    }
+
+    pub fn dir_is_empty(&mut self, dir: u64) -> Result<bool, FsError> {
+        Ok(self.dir_read(dir, 0, 1)?.0.is_empty())
+    }
+}

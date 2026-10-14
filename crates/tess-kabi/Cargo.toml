@@ -22,4 +22,5 @@ undocumented_unsafe_blocks = "deny"
 
 [dependencies]
 tess-core = { path = "../tess-core" }
+tess-format = { path = "../tess-format" }
 tess-proto = { path = "../tess-proto" }

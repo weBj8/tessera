@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Super block (§10.2): `mount -t tessera <fsname> <dir>`. The file system
+ * must have been prepared by tesserad (MOUNT_PREPARE); the mount opens its
+ * disks, replays the journal if needed and reads the root directory.
+ */
+#include <linux/backing-dev.h>
+#include <linux/fs_context.h>
+#include <linux/module.h>
+#include <linux/slab.h>
+#include <linux/statfs.h>
+
+#include "../tessera.h"
+
+/* Commit dirty metadata at least this often. */
+#define TESS_SYNC_INTERVAL (5 * HZ)
+
+static struct kmem_cache *tess_inode_cachep;
+
+static struct inode *tess_alloc_inode(struct super_block *sb)
+{
+	return alloc_inode_sb(sb, tess_inode_cachep, GFP_NOFS);
+}
+
+static void tess_free_inode(struct inode *inode)
+{
+	kmem_cache_free(tess_inode_cachep, inode);
+}
+
+static int tess_sync_locked(struct tess_sb *s)
+{
+	return TESS_RUN(s, tess_fs_sync(s->fs));
+}
+
+static void tess_sync_work(struct work_struct *w)
+{
+	struct tess_sb *s = container_of(to_delayed_work(w), struct tess_sb,
+					 sync_work);
+	int err;
+
+	tess_lock(s);
+	err = tess_sync_locked(s);
+	tess_unlock(s);
+	if (err)
+		pr_err("tessera: periodic sync failed: %d\n", err);
+	if (READ_ONCE(s->mounted))
+		queue_delayed_work(tm.wq, &s->sync_work, TESS_SYNC_INTERVAL);
+}
+
+static int tess_sync_fs(struct super_block *sb, int wait)
+{
+	struct tess_sb *s = TESS_SB(sb);
+	int err;
+
+	tess_lock(s);
+	err = tess_sync_locked(s);
+	tess_unlock(s);
+	return err;
+}
+
+static int tess_statfs(struct dentry *d, struct kstatfs *buf)
+{
+	struct tess_sb *s = TESS_SB(d->d_sb);
+	struct tess_statfs st;
+	int err;
+
+	tess_lock(s);
+	err = tess_fs_statfs(s->fs, &st);
+	tess_unlock(s);
+	if (err)
+		return err;
+	buf->f_type = TESSERA_MAGIC;
+	buf->f_bsize = st.block_size;
+	buf->f_frsize = st.block_size;
+	buf->f_blocks = st.blocks;
+	buf->f_bfree = st.free_blocks;
+	buf->f_bavail = st.free_blocks;
+	buf->f_files = st.files;
+	buf->f_ffree = 0;
+	buf->f_namelen = 255;
+	return 0;
+}
+
+static void tess_sb_free(struct tess_sb *s)
+{
+	if (!s)
+		return;
+	tess_disks_close(s);
+	tess_fs_free(s->fs);
+	kfree(s);
+}
+
+static void tess_put_super(struct super_block *sb)
+{
+	struct tess_sb *s = TESS_SB(sb);
+	int err;
+
+	WRITE_ONCE(s->mounted, false);
+	cancel_delayed_work_sync(&s->sync_work);
+	tess_lock(s);
+	err = TESS_RUN(s, tess_fs_unmount(s->fs, tess_now()));
+	tess_unlock(s);
+	if (err)
+		pr_err("tessera: unmount failed, journal replay at next mount: %d\n",
+		       err);
+	else
+		pr_info("tessera: unmounted cleanly\n");
+	tess_sb_free(s);
+	sb->s_fs_info = NULL;
+}
+
+static const struct super_operations tess_sops = {
+	.alloc_inode = tess_alloc_inode,
+	.free_inode = tess_free_inode,
+	.write_inode = tess_write_inode,
+	.evict_inode = tess_evict_inode,
+	.put_super = tess_put_super,
+	.sync_fs = tess_sync_fs,
+	.statfs = tess_statfs,
+};
+
+static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
+{
+	struct tess_sb *s;
+	struct tess_attr root;
+	struct inode *inode;
+	int err;
+
+	s = kzalloc(sizeof(*s), GFP_KERNEL);
+	if (!s)
+		return -ENOMEM;
+	mutex_init(&s->lock);
+	INIT_DELAYED_WORK(&s->sync_work, tess_sync_work);
+	s->sb = sb;
+	mutex_lock(&tm.lock);
+	s->fs = tess_fs_open(tm.node, fc->source, strlen(fc->source));
+	mutex_unlock(&tm.lock);
+	if (!s->fs) {
+		pr_err("tessera: file system %s was not prepared by tesserad\n",
+		       fc->source);
+		kfree(s);
+		return -ENODEV;
+	}
+	err = tess_disks_open(s);
+	if (!err) {
+		tess_lock(s);
+		err = TESS_RUN(s, tess_fs_mount(s->fs, tess_now()));
+		if (!err)
+			err = TESS_RUN(s, tess_fs_getattr(s->fs, TESS_ROOT_INO,
+							  &root));
+		s->block_size = tess_fs_block_size(s->fs);
+		tess_unlock(s);
+	}
+	if (err) {
+		pr_err("tessera: mount of %s failed: %d\n", fc->source, err);
+		tess_sb_free(s);
+		return err;
+	}
+	sb->s_fs_info = s;
+	sb->s_magic = TESSERA_MAGIC;
+	sb->s_op = &tess_sops;
+	sb->s_maxbytes = MAX_LFS_FILESIZE;
+	sb->s_time_gran = 1;
+	sb->s_blocksize = PAGE_SIZE;
+	sb->s_blocksize_bits = PAGE_SHIFT;
+	/*
+	 * A nodev super block starts on noop_backing_dev_info, which never
+	 * writes anything back: give it a real one so dirty folios and
+	 * inodes reach writepages/write_inode.
+	 */
+	err = super_setup_bdi(sb);
+	if (err)
+		return err;
+	inode = tess_iget(sb, &root);
+	if (IS_ERR(inode))
+		return PTR_ERR(inode);
+	sb->s_root = d_make_root(inode);
+	if (!sb->s_root)
+		return -ENOMEM;
+	s->mounted = true;
+	queue_delayed_work(tm.wq, &s->sync_work, TESS_SYNC_INTERVAL);
+	pr_info("tessera: mounted %s, block size %llu, %u disks\n", fc->source,
+		s->block_size, s->n_disks);
+	return 0;
+}
+
+static int tess_get_tree(struct fs_context *fc)
+{
+	if (!fc->source)
+		return invalfc(fc, "file system name required");
+	return get_tree_nodev(fc, tess_fill_super);
+}
+
+static const struct fs_context_operations tess_fc_ops = {
+	.get_tree = tess_get_tree,
+};
+
+static int tess_init_fs_context(struct fs_context *fc)
+{
+	fc->ops = &tess_fc_ops;
+	return 0;
+}
+
+/* put_super runs only once s_root exists; free a half-built mount here. */
+static void tess_kill_sb(struct super_block *sb)
+{
+	struct tess_sb *s;
+
+	kill_anon_super(sb);
+	/* NULL if put_super ran and freed it. */
+	s = TESS_SB(sb);
+	if (s) {
+		WRITE_ONCE(s->mounted, false);
+		cancel_delayed_work_sync(&s->sync_work);
+		tess_sb_free(s);
+	}
+}
+
+static struct file_system_type tess_fs_type = {
+	.owner = THIS_MODULE,
+	.name = "tessera",
+	.init_fs_context = tess_init_fs_context,
+	.kill_sb = tess_kill_sb,
+};
+
+static void tess_inode_init_once(void *p)
+{
+	inode_init_once(p);
+}
+
+int tess_fs_register(void)
+{
+	int err;
+
+	tess_inode_cachep = kmem_cache_create("tessera_inode",
+					      sizeof(struct inode), 0,
+					      SLAB_RECLAIM_ACCOUNT | SLAB_ACCOUNT,
+					      tess_inode_init_once);
+	if (!tess_inode_cachep)
+		return -ENOMEM;
+	err = register_filesystem(&tess_fs_type);
+	if (err)
+		kmem_cache_destroy(tess_inode_cachep);
+	return err;
+}
+
+void tess_fs_unregister(void)
+{
+	unregister_filesystem(&tess_fs_type);
+	rcu_barrier();
+	kmem_cache_destroy(tess_inode_cachep);
+}

@@ -12,7 +12,7 @@ use tess_wire_derive::Wire;
 use arbitrary::Arbitrary;
 
 use crate::types::NodeId;
-use crate::wire::WireError;
+use crate::wire::{Bytes, WireError};
 
 /// Upper bound on members in one view (§G limits, cluster size).
 pub const MAX_MEMBERS: usize = 16_384;
@@ -25,6 +25,10 @@ pub mod genl {
     pub const CMD_SET_MEMBERSHIP: u8 = 1;
     /// `STATS_GET`: reply blob = [`super::NodeStatus`].
     pub const CMD_STATS_GET: u8 = 2;
+    /// `MOUNT_PREPARE`: blob = [`super::MountPrepare`].
+    pub const CMD_MOUNT_PREPARE: u8 = 3;
+    /// `MKFS`: blob = [`super::Mkfs`]; formats synchronously.
+    pub const CMD_MKFS: u8 = 4;
     /// The single attribute carrying a Wire-encoded body.
     pub const ATTR_BLOB: u16 = 1;
 }
@@ -111,4 +115,105 @@ pub struct NodeStatus {
     pub epoch: u64,
     pub local: NodeId,
     pub peers: Vec<PeerStatus>,
+}
+
+/// Upper bound on disks of one file system in a mount request.
+pub const MAX_MOUNT_DISKS: usize = 4096;
+/// Longest file system name (bytes of the descriptor `name` field).
+pub const MAX_FS_NAME: usize = 64;
+/// Longest device path.
+pub const MAX_DEV_PATH: usize = 256;
+
+/// One disk of a file system and how this node reaches it.
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct MountDisk {
+    /// Index in the file system disk table (1-based).
+    pub index: u32,
+    pub nsd_id: [u8; 16],
+    /// Local block device path, empty if the disk is not local.
+    pub dev: Bytes,
+}
+
+/// Prepares a mount (`MOUNT_PREPARE`, §12.8, K.3): everything the module
+/// needs to build the super block when `mount -t tessera <fs_name>` follows.
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+#[wire(check)]
+pub struct MountPrepare {
+    pub fs_name: Bytes,
+    pub fs_id: [u8; 16],
+    /// Journal log slot of this node.
+    pub slot: u16,
+    /// Position of this node among `n_nodes` for allocation region choice.
+    pub node_pos: u32,
+    pub n_nodes: u32,
+    /// Sorted by `index`, indices `1..=n`.
+    pub disks: Vec<MountDisk>,
+}
+
+impl MountPrepare {
+    pub fn check(&self) -> Result<(), WireError> {
+        let name = &self.fs_name.0;
+        let ok = !name.is_empty()
+            && name.len() <= MAX_FS_NAME
+            && !name.contains(&0)
+            && !self.disks.is_empty()
+            && self.disks.len() <= MAX_MOUNT_DISKS
+            && self.n_nodes > 0
+            && self.node_pos < self.n_nodes
+            && self.disks.iter().enumerate().all(|(i, d)| {
+                d.index as usize == i + 1 && d.dev.0.len() <= MAX_DEV_PATH && !d.dev.0.contains(&0)
+            });
+        if ok { Ok(()) } else { Err(WireError::Invalid) }
+    }
+}
+
+/// One disk of a new file system.
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct MkfsDisk {
+    pub disk: MountDisk,
+    /// Failure group.
+    pub fg: u32,
+}
+
+/// Create a file system (`MKFS`, §19.2). The module writes it through its
+/// own disk access paths, so disks attached to other nodes work as well.
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+#[wire(check)]
+pub struct Mkfs {
+    pub fs_name: Bytes,
+    pub fs_id: [u8; 16],
+    pub cluster_id: [u8; 16],
+    pub hash_salt: [u8; 16],
+    pub log_slots: u32,
+    pub journal_bytes: u64,
+    pub now_ns: u64,
+    /// Sorted by `disk.index`, indices `1..=n`; every disk must carry a
+    /// free label of `cluster_id`.
+    pub disks: Vec<MkfsDisk>,
+}
+
+impl Mkfs {
+    pub fn check(&self) -> Result<(), WireError> {
+        self.prepare().check()?;
+        if self.log_slots == 0 || self.journal_bytes == 0 {
+            return Err(WireError::Invalid);
+        }
+        Ok(())
+    }
+
+    /// The disks as a mount request (for opening them).
+    pub fn prepare(&self) -> MountPrepare {
+        MountPrepare {
+            fs_name: self.fs_name.clone(),
+            fs_id: self.fs_id,
+            slot: 0,
+            node_pos: 0,
+            n_nodes: 1,
+            disks: self.disks.iter().map(|d| d.disk.clone()).collect(),
+        }
+    }
 }

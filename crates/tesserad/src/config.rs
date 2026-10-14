@@ -13,7 +13,8 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use tess_proto::ctl::{Endpoint, Member, Membership};
+use tess_proto::ctl::{Endpoint, Member, Membership, MountDisk as CtlDisk, MountPrepare};
+use tess_proto::wire::Bytes;
 
 pub const DEFAULT_PATH: &str = "/etc/tessera/cluster.toml";
 /// Default kernel data port (TCP).
@@ -25,6 +26,39 @@ pub struct ClusterConfig {
     pub cluster: Cluster,
     #[serde(default, rename = "node")]
     pub nodes: Vec<NodeConfig>,
+    #[serde(default, rename = "nsd")]
+    pub nsds: Vec<NsdConfig>,
+    #[serde(default, rename = "fs")]
+    pub filesystems: Vec<FsConfig>,
+}
+
+/// A labelled disk (§6.1). The full design gives an NSD an ordered server
+/// list; this build has exactly one server, the node the disk is attached
+/// to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NsdConfig {
+    pub name: String,
+    /// 32 hex digits, as in the NSD label.
+    pub id: String,
+    /// Name of the node the disk is attached to.
+    pub server: String,
+    /// Device path on `server`.
+    pub device: String,
+    /// Failure group (§6.2).
+    pub fg: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FsConfig {
+    pub name: String,
+    /// 32 hex digits.
+    pub id: String,
+    /// Log slots; node `i` (in node id order) mounts with slot `i`.
+    pub log_slots: u32,
+    /// NSD names in disk index order.
+    pub disks: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +119,8 @@ impl ClusterConfig {
                 epoch: 1,
             },
             nodes: Vec::new(),
+            nsds: Vec::new(),
+            filesystems: Vec::new(),
         }
     }
 
@@ -141,6 +177,36 @@ impl ClusterConfig {
                 return Err(invalid(format!("bad or duplicate data address {}", n.data)));
             }
         }
+        let mut nsd_names = BTreeSet::new();
+        let mut nsd_ids = BTreeSet::new();
+        for d in &self.nsds {
+            parse_hex16(&d.id)?;
+            if d.name.is_empty() || !nsd_names.insert(d.name.as_str()) || !nsd_ids.insert(&d.id) {
+                return Err(invalid(format!("empty or duplicate NSD {:?}", d.name)));
+            }
+            if !names.contains(d.server.as_str()) {
+                return Err(invalid(format!("NSD {} has unknown server {}", d.name, d.server)));
+            }
+            if !d.device.starts_with('/') {
+                return Err(invalid(format!("NSD {} device must be an absolute path", d.name)));
+            }
+        }
+        let mut fs_names = BTreeSet::new();
+        let mut used = BTreeSet::new();
+        for f in &self.filesystems {
+            parse_hex16(&f.id)?;
+            if f.name.is_empty() || f.name.len() > 64 || !fs_names.insert(f.name.as_str()) {
+                return Err(invalid(format!("bad or duplicate file system name {:?}", f.name)));
+            }
+            if f.disks.is_empty() || f.log_slots == 0 {
+                return Err(invalid(format!("file system {} needs disks and log slots", f.name)));
+            }
+            for d in &f.disks {
+                if !nsd_names.contains(d.as_str()) || !used.insert(d.as_str()) {
+                    return Err(invalid(format!("file system {}: unknown or shared NSD {d}", f.name)));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -178,7 +244,76 @@ impl ClusterConfig {
         Ok(id)
     }
 
+    /// Record a labelled NSD.
+    pub fn add_nsd(&mut self, d: NsdConfig) -> Result<(), ConfigError> {
+        let mut next = self.clone();
+        next.nsds.push(d);
+        next.cluster.epoch += 1;
+        next.validate()?;
+        *self = next;
+        Ok(())
+    }
+
+    pub fn nsd(&self, name: &str) -> Result<&NsdConfig, ConfigError> {
+        self.nsds
+            .iter()
+            .find(|d| d.name == name)
+            .ok_or_else(|| invalid(format!("no NSD {name}")))
+    }
+
+    /// Record a new file system.
+    pub fn add_fs(&mut self, f: FsConfig) -> Result<(), ConfigError> {
+        let mut next = self.clone();
+        next.filesystems.push(f);
+        next.cluster.epoch += 1;
+        next.validate()?;
+        *self = next;
+        Ok(())
+    }
+
+    /// The mount request of file system `f` for node `local` (§K.3): the
+    /// log slot is the node's position in node id order, and only disks
+    /// attached to `local` get a device path.
+    pub fn mount_prepare(&self, f: &FsConfig, local: u32) -> Result<MountPrepare, ConfigError> {
+        let pos = self
+            .nodes
+            .iter()
+            .position(|n| n.id == local)
+            .ok_or_else(|| invalid(format!("node {local} is not a member")))?;
+        let me = &self.nodes.get(pos).ok_or_else(|| invalid("no node"))?.name;
+        if pos as u32 >= f.log_slots {
+            return Err(invalid(format!(
+                "file system {} has {} log slots, node {local} needs slot {pos}",
+                f.name, f.log_slots
+            )));
+        }
+        let mut disks = Vec::new();
+        for (i, name) in f.disks.iter().enumerate() {
+            let d = self.nsd(name)?;
+            disks.push(CtlDisk {
+                index: i as u32 + 1,
+                nsd_id: parse_hex16(&d.id)?,
+                dev: Bytes(if &d.server == me { d.device.clone().into_bytes() } else { Vec::new() }),
+            });
+        }
+        let p = MountPrepare {
+            fs_name: Bytes(f.name.clone().into_bytes()),
+            fs_id: parse_hex16(&f.id)?,
+            slot: pos as u16,
+            node_pos: pos as u32,
+            n_nodes: self.nodes.len() as u32,
+            disks,
+        };
+        p.check().map_err(|_| invalid(format!("file system {} is not mountable", f.name)))?;
+        Ok(p)
+    }
+
     pub fn remove_node(&mut self, id: u32) -> Result<(), ConfigError> {
+        if let Some(n) = self.nodes.iter().find(|n| n.id == id)
+            && self.nsds.iter().any(|d| d.server == n.name)
+        {
+            return Err(invalid(format!("node {id} still serves NSDs")));
+        }
         let before = self.nodes.len();
         self.nodes.retain(|n| n.id != id);
         if self.nodes.len() == before {
@@ -290,8 +425,39 @@ mod tests {
                 .is_err()
         );
         assert_eq!(c.cluster.epoch, 4, "failed adds must not bump the epoch");
+        c.add_nsd(NsdConfig {
+            name: "d1".into(),
+            id: hex(&[1; 16]),
+            server: "tessera-1".into(),
+            device: "/dev/sdb".into(),
+            fg: 1,
+        })
+        .unwrap();
+        assert!(c.remove_node(1).is_err(), "node 1 serves an NSD");
+        c.add_fs(FsConfig {
+            name: "fs0".into(),
+            id: hex(&[2; 16]),
+            log_slots: 3,
+            disks: vec!["d1".into()],
+        })
+        .unwrap();
+        assert!(c.add_fs(FsConfig {
+            name: "fs1".into(),
+            id: hex(&[3; 16]),
+            log_slots: 3,
+            disks: vec!["d1".into()],
+        })
+        .is_err(), "NSD already used");
+        let f = c.filesystems[0].clone();
+        let p1 = c.mount_prepare(&f, 1).unwrap();
+        assert_eq!(p1.disks[0].dev.0, b"/dev/sdb");
+        let p3 = c.mount_prepare(&f, 3).unwrap();
+        assert_eq!((p3.slot, p3.n_nodes), (2, 3));
+        assert!(p3.disks[0].dev.0.is_empty());
+        assert_eq!(ClusterConfig::parse(&c.to_toml().unwrap()).unwrap(), c);
+        let e = c.cluster.epoch;
         c.remove_node(2).unwrap();
-        assert_eq!(c.cluster.epoch, 5);
+        assert_eq!(c.cluster.epoch, e + 1);
         assert!(c.remove_node(2).is_err());
         assert!(ClusterConfig::parse("[cluster]\nname='a'\nid='zz'\nepoch=1\n").is_err());
         assert!(

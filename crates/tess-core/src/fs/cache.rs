@@ -1,0 +1,329 @@
+//! Metadata block cache and transactions.
+//!
+//! The core never performs I/O. Every metadata *unit* (a whole metadata
+//! block, or one inode record) is addressed by a [`Loc`] and read through
+//! the [`Cache`]. A miss records the read and fails the operation with
+//! [`FsError::Need`]; the embedder performs the queued reads, feeds the
+//! bytes back with [`Cache::fill`] and re-runs the operation from the
+//! start. Operations therefore never block and never run with
+//! half-applied state: all changes go into a [`Tx`] overlay that is only
+//! merged into the cache (as dirty units) when the operation succeeds.
+
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::vec;
+use alloc::vec::Vec;
+
+use super::FsError;
+
+/// Absolute location of a unit: disk index and byte offset on the NSD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Loc {
+    pub disk: u32,
+    pub off: u64,
+}
+
+impl Loc {
+    pub fn new(disk: u32, off: u64) -> Self {
+        Self { disk, off }
+    }
+}
+
+#[derive(Debug)]
+struct Unit {
+    data: Vec<u8>,
+    dirty: bool,
+    /// Block type for journal images (`BlockType as u16`).
+    kind: u16,
+}
+
+/// A dirty unit handed to the journal writer.
+pub struct Dirty<'a> {
+    pub loc: Loc,
+    pub kind: u16,
+    pub data: &'a [u8],
+}
+
+pub struct Cache {
+    units: BTreeMap<Loc, Unit>,
+    /// Reads requested by failed operations: loc → length.
+    wanted: BTreeMap<Loc, u32>,
+    /// Clean units in load order, for eviction.
+    fifo: VecDeque<Loc>,
+    bytes: usize,
+    dirty_bytes: usize,
+    cap: usize,
+}
+
+impl Cache {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            units: BTreeMap::new(),
+            wanted: BTreeMap::new(),
+            fifo: VecDeque::new(),
+            bytes: 0,
+            dirty_bytes: 0,
+            cap,
+        }
+    }
+
+    /// The cached bytes of `loc`, or queue a read of `len` bytes.
+    pub fn get(&mut self, loc: Loc, len: usize) -> Result<&[u8], FsError> {
+        if !self.units.contains_key(&loc) {
+            self.want(loc, len)?;
+            return Err(FsError::Need);
+        }
+        match self.units.get(&loc) {
+            Some(u) if u.data.len() == len => Ok(&u.data),
+            _ => Err(FsError::Corrupt),
+        }
+    }
+
+    pub fn contains(&self, loc: Loc) -> bool {
+        self.units.contains_key(&loc)
+    }
+
+    /// Queue a read without failing (prefetch).
+    pub fn want(&mut self, loc: Loc, len: usize) -> Result<(), FsError> {
+        let len = u32::try_from(len).map_err(|_| FsError::Inval)?;
+        if !self.units.contains_key(&loc) {
+            self.wanted.insert(loc, len);
+        }
+        Ok(())
+    }
+
+    /// Reads to perform, in disk order.
+    pub fn take_wanted(&mut self) -> BTreeMap<Loc, u32> {
+        core::mem::take(&mut self.wanted)
+    }
+
+    /// Install bytes read from disk. Ignored if the unit is already cached
+    /// (a dirty copy is newer than the disk).
+    pub fn fill(&mut self, loc: Loc, data: Vec<u8>) {
+        if self.units.contains_key(&loc) {
+            return;
+        }
+        self.bytes += data.len();
+        self.units.insert(
+            loc,
+            Unit {
+                data,
+                dirty: false,
+                kind: 0,
+            },
+        );
+        self.fifo.push_back(loc);
+        self.evict();
+    }
+
+    fn evict(&mut self) {
+        while self.bytes > self.cap {
+            let Some(loc) = self.fifo.pop_front() else {
+                return;
+            };
+            if self.units.get(&loc).is_some_and(|u| !u.dirty)
+                && let Some(u) = self.units.remove(&loc)
+            {
+                self.bytes -= u.data.len();
+            }
+        }
+    }
+
+    /// Store a modified unit as dirty.
+    fn put_dirty(&mut self, loc: Loc, data: Vec<u8>, kind: u16) {
+        let len = data.len();
+        let old = self.units.insert(
+            loc,
+            Unit {
+                data,
+                dirty: true,
+                kind,
+            },
+        );
+        if let Some(u) = old {
+            self.bytes -= u.data.len();
+            if u.dirty {
+                self.dirty_bytes -= u.data.len();
+            }
+        }
+        self.bytes += len;
+        self.dirty_bytes += len;
+    }
+
+    pub fn dirty_bytes(&self) -> usize {
+        self.dirty_bytes
+    }
+
+    pub fn dirty(&self) -> impl Iterator<Item = Dirty<'_>> {
+        self.units.iter().filter(|(_, u)| u.dirty).map(|(l, u)| Dirty {
+            loc: *l,
+            kind: u.kind,
+            data: &u.data,
+        })
+    }
+
+    /// After the dirty units reached their home locations.
+    pub fn mark_all_clean(&mut self) {
+        for (l, u) in self.units.iter_mut() {
+            if u.dirty {
+                u.dirty = false;
+                self.fifo.push_back(*l);
+            }
+        }
+        self.dirty_bytes = 0;
+        self.evict();
+    }
+
+    /// Drop a clean unit (e.g. journal pages after the mount scan).
+    pub fn forget(&mut self, loc: Loc) {
+        if self.units.get(&loc).is_some_and(|u| !u.dirty)
+            && let Some(u) = self.units.remove(&loc)
+        {
+            self.bytes -= u.data.len();
+        }
+    }
+
+    /// Drop clean units inside `[off, off + len)` of `disk` (a freed block
+    /// that may be reused with a different unit layout).
+    pub fn forget_range(&mut self, disk: u32, off: u64, len: u64) {
+        let keys: Vec<Loc> = self
+            .units
+            .range(Loc::new(disk, off)..Loc::new(disk, off + len))
+            .filter(|(_, u)| !u.dirty)
+            .map(|(l, _)| *l)
+            .collect();
+        for l in keys {
+            self.forget(l);
+        }
+    }
+
+    /// Drop every clean unit; dirty ones are kept.
+    pub fn drop_clean(&mut self) {
+        let mut bytes = 0;
+        self.units.retain(|_, u| {
+            if u.dirty {
+                bytes += u.data.len();
+            }
+            u.dirty
+        });
+        self.bytes = bytes;
+        self.fifo.clear();
+        self.wanted.clear();
+    }
+}
+
+/// Side effects of a committed transaction.
+pub struct Effects {
+    pub zero: Vec<(Loc, u64)>,
+    pub freed: Vec<(u32, u64)>,
+    pub allocated: u64,
+}
+
+/// Changes made by one operation, merged into the cache on success.
+#[derive(Default)]
+pub struct Tx {
+    w: BTreeMap<Loc, (Vec<u8>, u16)>,
+    /// Ranges to zero on disk before the next data or metadata write
+    /// (newly allocated blocks that are not written as a whole unit).
+    pub zero: Vec<(Loc, u64)>,
+    /// Blocks freed by this transaction: `(disk, block)`.
+    pub freed: Vec<(u32, u64)>,
+    /// Blocks allocated by this transaction.
+    pub allocated: u64,
+}
+
+impl Tx {
+    pub fn read<'a>(&'a self, cache: &'a mut Cache, loc: Loc, len: usize) -> Result<&'a [u8], FsError> {
+        if let Some((d, _)) = self.w.get(&loc) {
+            return if d.len() == len {
+                Ok(d)
+            } else {
+                Err(FsError::Corrupt)
+            };
+        }
+        cache.get(loc, len)
+    }
+
+    /// Writable copy of a unit (copy-on-write from the cache).
+    pub fn write(
+        &mut self,
+        cache: &mut Cache,
+        loc: Loc,
+        len: usize,
+        kind: u16,
+    ) -> Result<&mut [u8], FsError> {
+        let e = match self.w.entry(loc) {
+            alloc::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            alloc::collections::btree_map::Entry::Vacant(v) => {
+                v.insert((cache.get(loc, len)?.to_vec(), kind))
+            }
+        };
+        if e.0.len() == len {
+            Ok(&mut e.0)
+        } else {
+            Err(FsError::Corrupt)
+        }
+    }
+
+    /// A fresh zero-filled unit that does not need to be read first.
+    pub fn create(&mut self, loc: Loc, len: usize, kind: u16) -> &mut [u8] {
+        let e = self.w.entry(loc).or_insert_with(|| (Vec::new(), kind));
+        e.0 = vec![0; len];
+        e.1 = kind;
+        &mut e.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.w.is_empty() && self.zero.is_empty() && self.freed.is_empty()
+    }
+
+    /// Merge into the cache; returns the side effects to apply.
+    pub fn apply(self, cache: &mut Cache) -> Effects {
+        for (loc, (data, kind)) in self.w {
+            cache.put_dirty(loc, data, kind);
+        }
+        Effects {
+            zero: self.zero,
+            freed: self.freed,
+            allocated: self.allocated,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use super::*;
+
+    #[test]
+    fn miss_fill_and_overlay() {
+        let mut c = Cache::new(1 << 20);
+        let l = Loc::new(1, 4096);
+        assert_eq!(c.get(l, 8).err(), Some(FsError::Need));
+        let w = c.take_wanted();
+        assert_eq!(w.get(&l), Some(&8));
+        c.fill(l, vec![1; 8]);
+        let mut tx = Tx::default();
+        tx.write(&mut c, l, 8, 2).unwrap()[0] = 9;
+        assert_eq!(tx.read(&mut c, l, 8).unwrap()[0], 9);
+        assert_eq!(c.get(l, 8).unwrap()[0], 1, "cache untouched before apply");
+        tx.apply(&mut c);
+        assert_eq!(c.get(l, 8).unwrap()[0], 9);
+        assert_eq!(c.dirty_bytes(), 8);
+        assert_eq!(c.dirty().count(), 1);
+        c.mark_all_clean();
+        assert_eq!(c.dirty_bytes(), 0);
+    }
+
+    #[test]
+    fn eviction_keeps_dirty() {
+        let mut c = Cache::new(16);
+        let mut tx = Tx::default();
+        tx.create(Loc::new(1, 0), 16, 2);
+        tx.apply(&mut c);
+        for i in 1..4 {
+            c.fill(Loc::new(1, i * 16), vec![0; 16]);
+        }
+        assert!(c.contains(Loc::new(1, 0)));
+        assert!(!c.contains(Loc::new(1, 16)));
+    }
+}

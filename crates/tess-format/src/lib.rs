@@ -18,6 +18,7 @@ pub mod crc;
 pub mod desc;
 pub mod dir;
 pub mod inode;
+pub mod inomap;
 pub mod jnl;
 pub mod label;
 pub mod region;
