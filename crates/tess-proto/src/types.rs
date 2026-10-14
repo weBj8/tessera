@@ -83,17 +83,54 @@ pub struct BlockImageRef {
 #[derive(Wire, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
 pub enum TokenKey {
-    Inode { ino: Ino },
-    Metanode { ino: Ino },
-    Range { ino: Ino },
-    DirBlock { dir: Ino, bucket: u64 },
-    DirName { dir: Ino, hash: u64 },
-    AllocRegion { pool: u16, region: u32 },
-    InoRegion { region: u32 },
-    Xattr { ino: Ino },
-    Quota { kind: u8, id: u32 },
-    FsGlobal { what: u16 },
-    Flock { ino: Ino },
+    Inode {
+        ino: Ino,
+    },
+    Metanode {
+        ino: Ino,
+    },
+    Range {
+        ino: Ino,
+    },
+    DirBlock {
+        dir: Ino,
+        bucket: u64,
+    },
+    DirName {
+        dir: Ino,
+        hash: u64,
+    },
+    AllocRegion {
+        pool: u16,
+        region: u32,
+    },
+    InoRegion {
+        region: u32,
+    },
+    Xattr {
+        ino: Ino,
+    },
+    Quota {
+        kind: u8,
+        id: u32,
+    },
+    FsGlobal {
+        what: u16,
+    },
+    Flock {
+        ino: Ino,
+    },
+    /// One metadata cache unit of inode records (the inodes
+    /// `unit * per_unit ..`): their bytes are cached and journaled
+    /// together (§8.1.1, per-unit refinement of `Inode`).
+    InodeRec {
+        unit: u64,
+    },
+    /// Metadata blocks owned by an inode: indirect blocks, directory
+    /// blocks, symlink blocks.
+    InodeObj {
+        ino: Ino,
+    },
 }
 
 impl TokenKey {

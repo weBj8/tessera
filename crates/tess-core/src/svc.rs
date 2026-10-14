@@ -77,6 +77,13 @@ pub enum Out {
         node: NodeId,
         rebooted: bool,
     },
+    /// A new token server asks which tokens this node holds in `fs_id`
+    /// (§13.3); answer with [`Services::tok_report_reply`].
+    Report {
+        from: NodeId,
+        xid: u64,
+        fs_id: [u8; 16],
+    },
     /// Execute an NSD request on served disk `nsd` (index into the list
     /// of [`Services::set_nsds`]); answer with [`Services::serve_reply`].
     Serve {
@@ -103,6 +110,11 @@ enum Pending {
     },
     /// Fire-and-forget (relinquish).
     Ignore,
+    /// A `TokReport` this node sent as the new token server of `fs_id`.
+    Report {
+        fs_id: [u8; 16],
+        node: NodeId,
+    },
 }
 
 #[derive(Debug)]
@@ -121,6 +133,19 @@ pub struct Services {
     served: ServeNsds,
     /// Last boot id seen per peer.
     boots: BTreeMap<NodeId, [u8; 16]>,
+    /// File systems this node is the token server of (§5.2).
+    serving: alloc::collections::BTreeSet<[u8; 16]>,
+    /// Reports in flight: `(fs, node)`.
+    reporting: alloc::collections::BTreeSet<([u8; 16], NodeId)>,
+}
+
+/// The token server role of one file system (from `MOUNT_PREPARE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FsRole {
+    pub fs_id: [u8; 16],
+    pub token_server: NodeId,
+    /// Owner of each log slot.
+    pub slot_nodes: Vec<NodeId>,
 }
 
 fn encode(body: &Body, fs_id: Option<&[u8; 16]>) -> Result<Vec<u8>, TessErr> {
@@ -141,7 +166,113 @@ impl Services {
             out: VecDeque::new(),
             served: ServeNsds { nsds: Vec::new() },
             boots: BTreeMap::new(),
+            serving: alloc::collections::BTreeSet::new(),
+            reporting: alloc::collections::BTreeSet::new(),
         }
+    }
+
+    /// Install the token server roles after a view change (§13.3).
+    /// `removed`: nodes (or incarnations) that left the view in this
+    /// change. A file system this node starts serving gets a table rebuilt
+    /// from every member's report; nodes whose tokens nobody can report
+    /// (failed, or owners of a log slot that are not members) are
+    /// recovered before anything is granted.
+    pub fn update_roles(&mut self, roles: &[FsRole], removed: &[NodeId]) {
+        let Some(local) = self.node.local() else {
+            return;
+        };
+        let members: Vec<NodeId> = self.node.members().into_iter().map(|(n, _)| n).collect();
+        for r in roles {
+            let mine = r.token_server == local;
+            if mine && !self.serving.contains(&r.fs_id) {
+                self.serving.insert(r.fs_id);
+                self.ts.begin_rebuild(r.fs_id, members.iter().copied());
+                let mut blind = alloc::collections::BTreeSet::new();
+                for n in removed {
+                    blind.insert(*n);
+                }
+                blind.extend(
+                    r.slot_nodes
+                        .iter()
+                        .filter(|n| **n != 0 && !members.contains(n)),
+                );
+                for n in blind {
+                    if self.ts.rebuild_lost(&r.fs_id, n) {
+                        self.out.push_back(Out::Recover {
+                            fs_id: r.fs_id,
+                            node: n,
+                            rebooted: members.contains(&n),
+                        });
+                    }
+                }
+                self.send_reports();
+            } else if !mine && self.serving.remove(&r.fs_id) {
+                self.ts.forget_fs(&r.fs_id);
+            }
+        }
+        let known = |f: &[u8; 16]| roles.iter().any(|r| r.fs_id == *f);
+        let gone: Vec<[u8; 16]> = self
+            .serving
+            .iter()
+            .filter(|f| !known(f))
+            .copied()
+            .collect();
+        for f in gone {
+            self.serving.remove(&f);
+            self.ts.forget_fs(&f);
+        }
+    }
+
+    /// Whether this node serves the tokens of `fs_id`.
+    pub fn is_token_server(&self, fs_id: &[u8; 16]) -> bool {
+        self.serving.contains(fs_id)
+    }
+
+    /// Ask members that still owe a report (again).
+    fn send_reports(&mut self) {
+        for (fs, nodes) in self.ts.reports_pending() {
+            for n in nodes {
+                if self.reporting.contains(&(fs, n)) {
+                    continue;
+                }
+                let body = Body::TokReport(tess_proto::msg::TokReport {
+                    partition: 0,
+                    cursor: 0,
+                });
+                if self
+                    .call(
+                        n,
+                        &body,
+                        Some(&fs),
+                        &[],
+                        Pending::Report { fs_id: fs, node: n },
+                    )
+                    .is_ok()
+                {
+                    self.reporting.insert((fs, n));
+                }
+            }
+        }
+    }
+
+    /// Periodic work: transport tick, outstanding reports.
+    pub fn tick(&mut self, now_ns: u64) {
+        self.node.tick(now_ns);
+        self.send_reports();
+    }
+
+    /// Answer a `TokReport` with the tokens this node holds.
+    pub fn tok_report_reply(
+        &mut self,
+        from: NodeId,
+        xid: u64,
+        tokens: Vec<tess_proto::msg::HeldToken>,
+    ) {
+        let body = Body::TokReportReply(tess_proto::msg::TokReportReply {
+            tokens,
+            next_cursor: None,
+        });
+        self.reply(from, xid, &body, &[]);
     }
 
     pub fn node(&self) -> &Node {
@@ -295,6 +426,18 @@ impl Services {
             return;
         };
         match (body, fs_id) {
+            // Tokens of a file system served elsewhere (the role moved):
+            // the requester re-reads the role and retries.
+            (Body::TokAcquire(_) | Body::TokRelinquish(_), Some(fs))
+                if !self.serving.contains(&fs) =>
+            {
+                self.reply_err(&r, TessErr::StaleEpoch);
+            }
+            (Body::TokReport(_), Some(fs)) => self.out.push_back(Out::Report {
+                from: r.from,
+                xid: r.xid,
+                fs_id: fs,
+            }),
             (Body::TokAcquire(a), Some(fs)) => {
                 let g = self.ts.acquire(fs, r.from, &a);
                 self.reply(r.from, r.xid, &Body::TokAcquireReply(g), &[]);
@@ -579,6 +722,16 @@ impl Services {
         };
         match p {
             Pending::Ignore => {}
+            Pending::Report { fs_id, node } => {
+                self.reporting.remove(&(fs_id, node));
+                if status == TessErr::Ok
+                    && let Ok((Body::TokReportReply(m), _)) =
+                        Body::decode_for(Op::TokReport, Kind::Reply, status, body)
+                {
+                    self.ts.report(fs_id, node, &m.tokens);
+                }
+                // Otherwise the next tick asks again.
+            }
             Pending::Nsd { cookie, op } => {
                 let mut done = Out::NsdDone {
                     cookie,

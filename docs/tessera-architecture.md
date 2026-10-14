@@ -809,11 +809,16 @@ Target: P5.
 
 `tess-core::tok` and `tess-core::svc`, with C glue in `kernel/vfs/tok.c` and `kernel/net/call.c`:
 
-- **Keys and modes.** Only two keys are used, each in `RO`/`XW` mode.
-  - `FsGlobal{what: 1}` is one metadata token per file system. It covers every metadata block: namespace, inodes, allocation maps and the journal table.
-  - `Range{ino}` covers a whole file, `[0, ∞)`. It protects the file's cached data, size and mtime.
-  - Range tokens are always taken before the metadata token.
-  - Splitting the metadata token into `Inode`/`DirBlock`/`AllocRegion`/`InoRegion` keys, byte ranges and the inode modes is the next refinement. The message formats already carry them.
+- **Keys and modes.** Every key is used in `RO`/`XW` mode. Metadata tokens cover the core's metadata cache units (`tess_core::fs::Ctx::lock`):
+  - `InodeRec{unit}`: one inode record unit (the subblock that holds `sub_size / inode_size` inode records, the unit that is cached and journaled together). It covers the inodes' attributes, block pointers in the tail, and inline data (short symlinks).
+  - `InodeObj{ino}`: every metadata block owned by inode `ino` (directory blocks, indirect blocks). Freeing them (truncate, unlink) needs `XW`, so no other node can keep a freed block cached.
+  - `AllocRegion{pool 0, region}`: the alloc map segments of one allocation region on every disk. `InoRegion{region}`: one inode allocation map block.
+  - `FsGlobal{what: 2}`: the journal table (log slot states, changed at mount and unmount).
+  - System files whose records and mappings never change after mkfs (disk and pool tables, alloc and inode map files, journals) need no token. Per-slot journal pages are private to their node.
+  - The core checks tokens itself. An operation that touches a unit whose token it lacks fails with `FsError::NeedTok` (`TESS_NEED_TOK`) and names the key (`Fs::want_tok`). `TESS_RUN` drops the mount lock, acquires the token from the token server and retries the operation from the start, with nothing applied. Each unit read under a token is tagged with it. When a token goes to `NL` its units leave the cache (`Fs::tok_changed`); when `XW` is given up, the whole journal is synced and checkpointed first.
+  - Metadata tokens are never pinned. A token acquired for an operation is protected from revokes until that operation finishes (`tess_fs_tok_used`) or for 100 ms. Two nodes that each hold what the other's operation needs take turns; after 8 rounds a random pause breaks a lockstep.
+  - `Range{ino}` covers a whole file, `[0, ∞)`. It protects the file's cached data, size and mtime, and is pinned for a whole VFS operation (taken before the mount lock).
+  - Not yet: `DirBlock`/`DirName` (a directory is one key), the inode modes (`rs`/`ws`/`rx`) and the metanode, and byte ranges (G37).
 - **Token server.** It runs on the node named by the file system's `token_server` (configuration file). It keeps one table per file system and is selected by the critical `EXT_FS_ID` (0x8001) extension on `TOK`/`TOKREV` requests.
 - **Acquire flow.** The acquire follows §8.2.2: `TokAcquire`, then on `Busy` parallel `TokRevoke` to the holders, then `TokAcquire` with their replies. The server applies a reply only if its `seq` matches the holder's current grant, and repeats `Busy` otherwise.
 - **Gaps.** There are no FIFO tickets per key yet. A just-granted token is protected from revokes for 100 ms so that its requester can use it once.
@@ -1258,7 +1263,7 @@ Steps 4 and 5 run in parallel across FSes. Target P10: with default 10 s lease +
 - Replay is idempotent: crashing during replay and replaying again yields the same result.
 - After replay, mark the journal empty (write a new page with `tail_lsn = head`), keeping the slot assigned to `N`.
 
-- Implemented differently: a journal holds one commit group in flight, and the newest group is replayed whole. Because another node may change those blocks after this node lets the metadata token go, a node writes an empty **checkpoint group** after syncing and before giving up `XW` on the metadata token, and at unmount (`Fs::checkpoint`). Replay of a checkpointed journal applies nothing. Recovery replays and then checkpoints. Per-block LSN comparison arrives with per-object tokens (G37).
+- Implemented differently: a journal holds one commit group in flight, and the newest group is replayed whole. Because another node may change those blocks after this node lets the metadata token go, a node writes an empty **checkpoint group** after syncing and before giving up `XW` on the metadata token, and at unmount (`Fs::checkpoint`). Replay of a checkpointed journal applies nothing. Recovery replays and then checkpoints. Per-block LSN comparison is not done; checkpointing makes it unnecessary while a whole group is replayed.
 
 ### 13.3 Token server rebuild
 
@@ -1268,6 +1273,8 @@ For partition `p` whose TS was `N`:
 2. New TS sends `TokReport{p}` to all members; each replies with all tokens it holds in `p` (batched, streaming).
 3. New TS builds state. Tokens held by any failed node aren't reported, so they're absent: the TS marks the whole partition `RECOVERING` until step 4 of §13.1 completes for all failed nodes, refusing *new* conflicting grants with `Denied(RECOVERING)` (non-conflicting re-grants of reported tokens proceed).
 4. Duration: one round trip plus report transfer. With 4 M tokens per partition spread over 1,000 nodes, < 2 s.
+
+- Implemented (`tess_core::svc::Services::update_roles`, `TokServer::{begin_rebuild, report, rebuild_lost}`): the TS of a file system is named in the configuration. When the config store leader declares it failed, `ClusterConfig::mark_down` moves the role to the up node with the lowest id in the same change. The modules learn the new role from `MOUNT_PREPARE` before the new view. The new TS sends `TokReport` to every member (retried every tick until answered), and each answers with every token its mount holds (`TokClient::report`, or nothing if not mounted). Until every member reported, and every node whose tokens nobody can report was recovered (the failed TS, and slot owners outside the view), every request is denied with `Recovering`. Clients address token requests to "the current TS" (server 0), so they follow the role. A node that is no longer TS answers token requests with `StaleEpoch` and they are retried.
 
 ### 13.4 Manager takeover
 

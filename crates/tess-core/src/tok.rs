@@ -19,6 +19,8 @@ use tess_proto::types::{Epochs, Mode, NodeId, Range64, TessErr, TokenKey};
 /// (namespace, inodes, allocation maps). The full design splits this into
 /// `Inode`, `DirBlock`, `AllocRegion`, `InoRegion` keys (§8.1.1).
 pub const TOK_META: u16 = 1;
+/// `FsGlobal` key of the journal table block (log slot states).
+pub const TOK_JNLTAB: u16 = 2;
 
 /// Rounds of `Busy` → revoke → re-acquire before an acquire gives up. A
 /// round repeats when a holder's reply is stale (its grant was still in
@@ -76,15 +78,147 @@ pub struct TokServer {
     /// their tokens stay, and conflicting requests are denied with
     /// `Recovering` until [`TokServer::recovered`] (§13.1 step 1).
     recovering: BTreeMap<[u8; 16], alloc::collections::BTreeSet<NodeId>>,
+    /// File systems whose table is being rebuilt after this node took the
+    /// token server role (§13.3): members that still have to report, and
+    /// failed nodes whose tokens are unknown. Every request is denied
+    /// with `Recovering` until both are empty.
+    rebuilding: BTreeMap<[u8; 16], Rebuild>,
+}
+
+/// State of a token table rebuild (§13.3).
+#[derive(Debug, Default, Clone)]
+pub struct Rebuild {
+    /// Members that have not reported yet.
+    pub pending: alloc::collections::BTreeSet<NodeId>,
+    /// Failed nodes whose tokens nobody can report: the whole file system
+    /// waits until their journals are replayed.
+    pub blind: alloc::collections::BTreeSet<NodeId>,
 }
 
 impl TokServer {
+    /// Start serving `fs` with a table rebuilt from the reports of
+    /// `members` (§13.3). Drops any state from an earlier term.
+    pub fn begin_rebuild(&mut self, fs: [u8; 16], members: impl IntoIterator<Item = NodeId>) {
+        self.fss.remove(&fs);
+        self.recovering.remove(&fs);
+        self.rebuilding.insert(
+            fs,
+            Rebuild {
+                // Inserted one by one: `collect` into a set sorts with a
+                // stack frame too large for the kernel.
+                pending: {
+                    let mut p = alloc::collections::BTreeSet::new();
+                    for m in members {
+                        p.insert(m);
+                    }
+                    p
+                },
+                blind: alloc::collections::BTreeSet::new(),
+            },
+        );
+    }
+
+    /// Stop serving `fs` (the role moved elsewhere).
+    pub fn forget_fs(&mut self, fs: &[u8; 16]) {
+        self.fss.remove(fs);
+        self.recovering.remove(fs);
+        self.rebuilding.remove(fs);
+    }
+
+    pub fn rebuild(&self, fs: &[u8; 16]) -> Option<&Rebuild> {
+        self.rebuilding.get(fs)
+    }
+
+    /// Install the tokens `node` reports holding in `fs`.
+    pub fn report(&mut self, fs: [u8; 16], node: NodeId, tokens: &[tess_proto::msg::HeldToken]) {
+        let Some(rb) = self.rebuilding.get_mut(&fs) else {
+            return;
+        };
+        if !rb.pending.remove(&node) {
+            return;
+        }
+        let keys = self.fss.entry(fs).or_default();
+        for t in tokens.iter().filter(|t| supported(t.mode)) {
+            let st = keys.entry(t.key).or_default();
+            st.seq = st.seq.max(t.seq);
+            st.holders.retain(|h| h.node != node);
+            st.holders.push(Holder {
+                node,
+                mode: t.mode,
+                seq: t.seq,
+            });
+        }
+        self.finish_rebuild(fs);
+    }
+
+    /// A member that had to report failed: its tokens are unknown until
+    /// its journal is replayed. Returns whether it was pending.
+    pub fn rebuild_lost(&mut self, fs: &[u8; 16], node: NodeId) -> bool {
+        let Some(rb) = self.rebuilding.get_mut(fs) else {
+            return false;
+        };
+        if rb.pending.remove(&node) || !rb.blind.contains(&node) {
+            rb.blind.insert(node);
+            return true;
+        }
+        false
+    }
+
+    fn finish_rebuild(&mut self, fs: [u8; 16]) {
+        if self
+            .rebuilding
+            .get(&fs)
+            .is_some_and(|r| r.pending.is_empty() && r.blind.is_empty())
+        {
+            self.rebuilding.remove(&fs);
+        }
+    }
+
+    /// Whether any file system is waiting for reports.
+    pub fn reports_pending(&self) -> Vec<([u8; 16], Vec<NodeId>)> {
+        self.rebuilding
+            .iter()
+            .filter(|(_, r)| !r.pending.is_empty())
+            .map(|(f, r)| (*f, r.pending.iter().copied().collect()))
+            .collect()
+    }
+
+    /// Tokens `node` holds in `fs` according to this table (tests).
+    pub fn held_by(&self, fs: &[u8; 16], node: NodeId) -> Vec<(TokenKey, Mode)> {
+        self.fss
+            .get(fs)
+            .map(|keys| {
+                keys.iter()
+                    .filter_map(|(k, st)| {
+                        st.holders
+                            .iter()
+                            .find(|h| h.node == node)
+                            .map(|h| (*k, h.mode))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Handle `TokAcquire` from `from` (§8.2.2).
     pub fn acquire(&mut self, fs: [u8; 16], from: NodeId, a: &TokAcquire) -> TokGrant {
+        if self.rebuilding.contains_key(&fs) {
+            return TokGrant {
+                req_id: a.req_id,
+                results: a
+                    .keys
+                    .iter()
+                    .map(|r| TokResult::Denied {
+                        key: r.key,
+                        err: tess_proto::msg::TokErr::Recovering,
+                    })
+                    .collect(),
+            };
+        }
         let keys = self.fss.entry(fs).or_default();
         let mut results = Vec::new();
         for r in &a.keys {
@@ -208,6 +342,10 @@ impl TokServer {
 
     /// The journal of `node` in `fs` was replayed: forget its tokens there.
     pub fn recovered(&mut self, fs: [u8; 16], node: NodeId) {
+        if let Some(rb) = self.rebuilding.get_mut(&fs) {
+            rb.blind.remove(&node);
+            self.finish_rebuild(fs);
+        }
         if let Some(s) = self.recovering.get_mut(&fs) {
             s.remove(&node);
             if s.is_empty() {
@@ -332,6 +470,16 @@ impl TokClient {
         }
     }
 
+    /// An operation that waited for tokens has used them: end the
+    /// post-grant grace of every token `f` selects.
+    pub fn used(&mut self, f: impl Fn(&TokenKey) -> bool) {
+        for (k, h) in self.toks.iter_mut() {
+            if f(k) {
+                h.fresh = false;
+            }
+        }
+    }
+
     /// Start handling a revoke of `key`. `force` skips the post-grant grace.
     pub fn begin_revoke(&mut self, key: &TokenKey, force: bool) -> Revoke {
         match self.toks.get_mut(key) {
@@ -375,6 +523,20 @@ impl TokClient {
     }
 
     /// Everything held, for `TokRelinquish` at unmount. Clears the cache.
+    /// Everything held, for a new token server's `TokReport` (§13.3).
+    pub fn report(&self) -> Vec<tess_proto::msg::HeldToken> {
+        self.toks
+            .iter()
+            .filter(|(_, h)| h.mode != Mode::Nl)
+            .map(|(k, h)| tess_proto::msg::HeldToken {
+                key: *k,
+                mode: h.mode,
+                ranges: vec![Range64::FULL],
+                seq: h.seq,
+            })
+            .collect()
+    }
+
     pub fn take_all(&mut self) -> TokRelinquish {
         let keys = core::mem::take(&mut self.toks)
             .into_keys()

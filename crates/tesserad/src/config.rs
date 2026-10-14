@@ -386,6 +386,38 @@ impl ClusterConfig {
         Ok(())
     }
 
+    /// Declare node `id` failed (§12.3): it leaves the membership, and the
+    /// token server role of every file system it served moves to the up
+    /// node with the lowest id (§13.3).
+    pub fn mark_down(&mut self, id: u32) {
+        let Some(name) = self
+            .nodes
+            .iter()
+            .find(|n| n.id == id)
+            .map(|n| n.name.clone())
+        else {
+            return;
+        };
+        if let Some(n) = self.nodes.iter_mut().find(|n| n.id == id) {
+            n.down = true;
+        }
+        let heir = self
+            .nodes
+            .iter()
+            .filter(|n| !n.down)
+            .min_by_key(|n| n.id)
+            .map(|n| n.name.clone());
+        if let Some(heir) = heir {
+            for f in self
+                .filesystems
+                .iter_mut()
+                .filter(|f| f.token_server == name)
+            {
+                f.token_server = heir.clone();
+            }
+        }
+    }
+
     /// The mount request of file system `f` for node `local` (§K.3): the
     /// log slot is the node's position in node id order, and only disks
     /// attached to `local` get a device path.

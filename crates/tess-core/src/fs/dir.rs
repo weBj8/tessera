@@ -8,14 +8,14 @@
 
 use alloc::vec::Vec;
 
+use tess_format::FormatError;
 use tess_format::addr::DiskAddr;
 use tess_format::block::{BlockType, Expect};
 use tess_format::dir::{
-    DirBlock, DirBlockRef, KEY_SHIFT, MAX_DEPTH, MAX_NAME, bucket, bucket_block, cookie, cookie_pos,
-    key, name_hash,
+    DirBlock, DirBlockRef, KEY_SHIFT, MAX_DEPTH, MAX_NAME, bucket, bucket_block, cookie,
+    cookie_pos, key, name_hash,
 };
 use tess_format::inode::DiskInode;
-use tess_format::FormatError;
 
 use super::bmap::Create;
 use super::{Ctx, FsError};
@@ -38,7 +38,8 @@ struct Bucket {
 }
 
 pub fn check_name(name: &[u8]) -> Result<(), FsError> {
-    if name.is_empty() || name.contains(&b'/') || name.contains(&0) || name == b"." || name == b".." {
+    if name.is_empty() || name.contains(&b'/') || name.contains(&0) || name == b"." || name == b".."
+    {
         return Err(FsError::Inval);
     }
     if name.len() > MAX_NAME {
@@ -149,7 +150,10 @@ impl Ctx<'_> {
             return Err(FsError::NoSpace);
         }
         let lb2 = b.lb + (1u64 << b.depth);
-        let a2 = self.bmap(dir, lb2, Create::Meta)?.ok_or(FsError::Corrupt)?.addr;
+        let a2 = self
+            .bmap(dir, lb2, Create::Meta)?
+            .ok_or(FsError::Corrupt)?
+            .addr;
         let exp = self.dir_expect(dir, d, b.lb);
         let mut moved = Vec::new();
         let depth = b.depth;
@@ -191,7 +195,12 @@ impl Ctx<'_> {
     /// Entries from position `pos` (as returned in `next`, or 0..=2 for the
     /// start) in cookie order, at most `max`. The second value is true when
     /// the end of the directory was reached.
-    pub fn dir_read(&mut self, dir: u64, pos: u64, max: usize) -> Result<(Vec<DirEntryOut>, bool), FsError> {
+    pub fn dir_read(
+        &mut self,
+        dir: u64,
+        pos: u64,
+        max: usize,
+    ) -> Result<(Vec<DirEntryOut>, bool), FsError> {
         let d = self.dir_inode(dir)?;
         let (mut k, mut coll) = cookie_pos(pos).unwrap_or((0, 0));
         let mut out = Vec::new();

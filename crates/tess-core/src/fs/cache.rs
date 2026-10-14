@@ -9,9 +9,11 @@
 //! half-applied state: all changes go into a [`Tx`] overlay that is only
 //! merged into the cache (as dirty units) when the operation succeeds.
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+
 use alloc::vec;
 use alloc::vec::Vec;
+use tess_proto::types::TokenKey;
 
 use super::FsError;
 
@@ -52,11 +54,16 @@ pub struct Cache {
     bytes: usize,
     dirty_bytes: usize,
     cap: usize,
+    /// Token covering each unit read under one (§8.1.1), and the reverse.
+    loc_key: BTreeMap<Loc, TokenKey>,
+    tags: BTreeMap<TokenKey, BTreeSet<Loc>>,
 }
 
 impl Cache {
     pub fn new(cap: usize) -> Self {
         Self {
+            loc_key: BTreeMap::new(),
+            tags: BTreeMap::new(),
             units: BTreeMap::new(),
             wanted: BTreeMap::new(),
             fifo: VecDeque::new(),
@@ -76,6 +83,55 @@ impl Cache {
             Some(u) if u.data.len() == len => Ok(&u.data),
             _ => Err(FsError::Corrupt),
         }
+    }
+
+    /// Record that `loc` is covered by token `key`.
+    pub fn tag(&mut self, loc: Loc, key: TokenKey) {
+        if let Some(old) = self.loc_key.insert(loc, key) {
+            if old == key {
+                return;
+            }
+            self.untag_key(old, loc);
+        }
+        self.tags.entry(key).or_default().insert(loc);
+    }
+
+    fn untag_key(&mut self, key: TokenKey, loc: Loc) {
+        if let Some(set) = self.tags.get_mut(&key) {
+            set.remove(&loc);
+            if set.is_empty() {
+                self.tags.remove(&key);
+            }
+        }
+    }
+
+    fn untag(&mut self, loc: Loc) {
+        if let Some(k) = self.loc_key.remove(&loc) {
+            self.untag_key(k, loc);
+        }
+    }
+
+    /// The token `key` was lost: drop the units it covers. `Inval` (and
+    /// nothing dropped) if one of them is dirty: changes must be made
+    /// durable before a token is given up.
+    pub fn drop_key(&mut self, key: &TokenKey) -> Result<(), FsError> {
+        let Some(locs) = self.tags.get(key) else {
+            return Ok(());
+        };
+        if locs
+            .iter()
+            .any(|l| self.units.get(l).is_some_and(|u| u.dirty))
+        {
+            return Err(FsError::Inval);
+        }
+        let locs = self.tags.remove(key).unwrap_or_default();
+        for l in locs {
+            self.loc_key.remove(&l);
+            if let Some(u) = self.units.remove(&l) {
+                self.bytes -= u.data.len();
+            }
+        }
+        Ok(())
     }
 
     pub fn contains(&self, loc: Loc) -> bool {
@@ -124,6 +180,7 @@ impl Cache {
                 && let Some(u) = self.units.remove(&loc)
             {
                 self.bytes -= u.data.len();
+                self.untag(loc);
             }
         }
     }
@@ -154,11 +211,14 @@ impl Cache {
     }
 
     pub fn dirty(&self) -> impl Iterator<Item = Dirty<'_>> {
-        self.units.iter().filter(|(_, u)| u.dirty).map(|(l, u)| Dirty {
-            loc: *l,
-            kind: u.kind,
-            data: &u.data,
-        })
+        self.units
+            .iter()
+            .filter(|(_, u)| u.dirty)
+            .map(|(l, u)| Dirty {
+                loc: *l,
+                kind: u.kind,
+                data: &u.data,
+            })
     }
 
     /// After the dirty units reached their home locations.
@@ -179,6 +239,7 @@ impl Cache {
             && let Some(u) = self.units.remove(&loc)
         {
             self.bytes -= u.data.len();
+            self.untag(loc);
         }
     }
 
@@ -208,6 +269,16 @@ impl Cache {
         self.bytes = bytes;
         self.fifo.clear();
         self.wanted.clear();
+        // Rebuild the key index from the surviving (dirty) units; plain
+        // loops keep the monomorphized names short enough for objtool.
+        let old = core::mem::take(&mut self.loc_key);
+        self.tags.clear();
+        for (l, k) in old {
+            if self.units.contains_key(&l) {
+                self.loc_key.insert(l, k);
+                self.tags.entry(k).or_default().insert(l);
+            }
+        }
     }
 }
 
@@ -236,7 +307,12 @@ pub struct Tx {
 }
 
 impl Tx {
-    pub fn read<'a>(&'a self, cache: &'a mut Cache, loc: Loc, len: usize) -> Result<&'a [u8], FsError> {
+    pub fn read<'a>(
+        &'a self,
+        cache: &'a mut Cache,
+        loc: Loc,
+        len: usize,
+    ) -> Result<&'a [u8], FsError> {
         if let Some((d, _)) = self.w.get(&loc) {
             return if d.len() == len {
                 Ok(d)

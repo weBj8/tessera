@@ -104,6 +104,7 @@ void tess_call_done(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_serve(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_revoke(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_recover(const struct tess_action *a);	/* under tm.lock */
+void tess_queue_report(const struct tess_action *a);	/* under tm.lock */
 int tess_nsd_call(u32 server, const u8 nsd_id[16], u32 op, u64 off, void *buf,
 		  size_t len, u64 *size);
 int tess_tok_acquire(u32 server, const u8 fs_id[16], u32 key_type,
@@ -183,8 +184,14 @@ void tess_unlock(struct tess_sb *s);
  * I/O in between. Caller holds the mount lock. Evaluates to 0 or -errno.
  */
 #define TESS_MAX_RETRIES 100000
+/*
+ * Run a core call to completion with the mount locked: perform the I/O it
+ * queues and retry while it needs reads, and acquire the metadata tokens
+ * it needs (tess_tok_need drops the mount lock while it waits).
+ */
+#define TESS_MAX_TOK_ROUNDS 1000
 #define TESS_RUN(s, call) ({						\
-	int __r, __e, __n = 0;						\
+	int __r, __e, __n = 0, __t = 0;					\
 	for (;;) {							\
 		__r = (call);						\
 		__e = tess_drain(s);					\
@@ -192,8 +199,20 @@ void tess_unlock(struct tess_sb *s);
 			__r = __e;					\
 			break;						\
 		}							\
-		if (__r != TESS_NEED_IO)				\
+		if (__r == TESS_NEED_TOK) {				\
+			__e = ++__t > TESS_MAX_TOK_ROUNDS ? -EDEADLK	\
+							  : tess_tok_need(s, __t); \
+			if (__e) {					\
+				__r = __e;				\
+				break;					\
+			}						\
+			continue;					\
+		}							\
+		if (__r != TESS_NEED_IO) {				\
+			if (__t)					\
+				tess_fs_tok_used((s)->fs);		\
 			break;						\
+		}							\
 		if (++__n > TESS_MAX_RETRIES) {				\
 			__r = -EIO;					\
 			break;						\
@@ -215,6 +234,9 @@ static inline struct tess_ts tess_now(void)
 int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode);
 void tess_tok_put(struct tess_sb *s, u32 key_type, u64 ino);
 /* Metadata token pinned and the mount locked, or an error. */
+/* Acquire the metadata token the last core call asked for; called with the
+ * mount locked, drops the lock while waiting. */
+int tess_tok_need(struct tess_sb *s, int round);
 int tess_meta_begin(struct tess_sb *s, u32 mode);
 void tess_meta_end(struct tess_sb *s);
 void tess_mount_register(struct tess_sb *s);

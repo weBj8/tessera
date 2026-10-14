@@ -76,6 +76,9 @@ void tess_run_actions(void)
 		case TESS_ACT_RECOVER:
 			tess_queue_recover(&a);
 			break;
+		case TESS_ACT_REPORT:
+			tess_queue_report(&a);
+			break;
 		}
 	}
 	/* The listening port follows the installed view. */

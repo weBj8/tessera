@@ -3,21 +3,29 @@
  * Tokens of a mount (§8): pinning for local operations, acquisition from
  * the token server, and revoke handling (§8.2.3).
  *
- * Two kinds of token are used. The metadata token (TESS_KEY_META) covers
- * every metadata block of the file system: RO for lookups and attribute
- * reads, XW for any change. A file's range token (TESS_KEY_RANGE) covers
- * its data and its in-memory size and mtime: RO to read, XW to write.
- * Range tokens are always taken before the metadata token.
+ * Two kinds of token are used. Metadata tokens cover metadata cache
+ * units (§8.1.1): an inode record unit, the blocks owned by an inode
+ * (directory and indirect blocks), an allocation region, an inode
+ * allocation region, the journal table. The core asks for them while it
+ * runs an operation (TESS_NEED_TOK): TESS_RUN then drops the mount lock,
+ * acquires the token and retries the operation from the start. They are
+ * never pinned; a revoke waits for the mount lock, and a token granted a
+ * moment ago is left alone briefly so the operation that wanted it can
+ * use it.
  *
- * A pinned token cannot be revoked; pins are short (one operation). A
- * revoke waits for pins to drain, makes the covered state durable (data
- * writeback, journal commit) and drops what the remaining mode may not
- * cache before it answers.
+ * A file's range token (TESS_KEY_RANGE) covers its data and its in-memory
+ * size and mtime: RO to read, XW to write. It is pinned for the duration
+ * of a VFS operation, taken before the mount lock.
+ *
+ * A revoke makes the covered state durable (data writeback, journal
+ * commit and checkpoint) and drops what the remaining mode may not cache
+ * before it answers.
  */
 #include <linux/delay.h>
 #include <linux/fs.h>
 #include <linux/namei.h>
 #include <linux/pagemap.h>
+#include <linux/random.h>
 #include <linux/writeback.h>
 
 #include "../tessera.h"
@@ -46,8 +54,9 @@ int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 			msleep(1);
 			continue;
 		}
-		err = tess_tok_acquire(s->token_server, s->fs_id, key_type, ino,
-				       mode, &got, &seq);
+		/* Server 0: the file system's current token server. */
+		err = tess_tok_acquire(0, s->fs_id, key_type, ino, mode, &got,
+				       &seq);
 		if (err)
 			return err;
 		tess_lock(s);
@@ -63,19 +72,41 @@ void tess_tok_put(struct tess_sb *s, u32 key_type, u64 ino)
 	tess_unlock(s);
 }
 
+int tess_tok_need(struct tess_sb *s, int round)
+{
+	u32 key_type, mode, got;
+	u64 ino, seq;
+	int err;
+
+	if (!tess_fs_want_tok(s->fs, &key_type, &ino, &mode))
+		return -EIO;
+	tess_unlock(s);
+	/* Two nodes that each hold what the other's operation needs take
+	 * turns; a random pause breaks a lockstep. */
+	if (round > 8)
+		msleep(get_random_u32_below(min(round, 50)));
+	if (READ_ONCE(s->expelled))
+		err = -EIO;
+	else
+		err = tess_tok_acquire(0, s->fs_id, key_type, ino, mode,
+				       &got, &seq);
+	tess_lock(s);
+	if (!err)
+		tess_fs_tok_granted(s->fs, key_type, ino, got, seq);
+	return err;
+}
+
+/* Start a metadata operation: lock the mount (tokens come on demand). */
 int tess_meta_begin(struct tess_sb *s, u32 mode)
 {
-	int err = tess_tok_get(s, TESS_KEY_META, 0, mode);
-
-	if (err)
-		return err;
+	if (READ_ONCE(s->expelled))
+		return -EIO;
 	tess_lock(s);
 	return 0;
 }
 
 void tess_meta_end(struct tess_sb *s)
 {
-	tess_fs_tok_unpin(s->fs, TESS_KEY_META, 0);
 	tess_unlock(s);
 }
 
@@ -157,19 +188,21 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 	u32 keep = kept_mode(held, q->mode);
 	int err = 0;
 
-	if (q->key_type == TESS_KEY_META) {
-		/* Make every metadata change durable, then forget the cache
-		 * if other nodes may change it now. A checkpoint makes sure
-		 * replaying our journal later never reverts their changes. */
+	if (tess_key_is_meta(q->key_type)) {
+		/* Make every metadata change durable (others may change it
+		 * now); a checkpoint makes sure replaying our journal later
+		 * never reverts their changes. Ending the revoke drops the
+		 * units of the key from the cache. */
 		if (held == TESS_MODE_XW) {
 			err = TESS_RUN(s, tess_fs_sync(s->fs));
 			if (!err)
 				err = TESS_RUN(s, tess_fs_checkpoint(s->fs));
 		}
-		if (!err && keep == TESS_MODE_NL && held != TESS_MODE_NL) {
-			err = tess_fs_invalidate(s->fs);
+		/* Cached names and attributes are checked again. */
+		if (keep == TESS_MODE_NL && held != TESS_MODE_NL &&
+		    (q->key_type == TESS_KEY_INOOBJ ||
+		     q->key_type == TESS_KEY_INOREC))
 			atomic_long_inc(&s->meta_gen);
-		}
 	} else {
 		struct inode *inode;
 		u64 ino = q->key_ino;
@@ -205,9 +238,9 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 /* ---- dentries --------------------------------------------------------- */
 
 /*
- * A dentry looked up while the metadata token was held stays valid until
- * the token is lost (`meta_gen` moves on); then the name is looked up
- * again under a fresh token.
+ * A dentry stays valid until this node loses a token on directory blocks
+ * or inode records (`meta_gen` moves on); then the name is looked up again
+ * under fresh tokens.
  */
 static int tess_d_revalidate(struct inode *dir, const struct qstr *name,
 			     struct dentry *d, unsigned int flags)

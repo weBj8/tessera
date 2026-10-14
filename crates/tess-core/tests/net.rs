@@ -291,7 +291,7 @@ fn garbage_drops_connection_only() {
 
 mod svc {
     use super::*;
-    use tess_core::svc::{SECTOR, ServeOp};
+    use tess_core::svc::{FsRole, SECTOR, ServeOp};
     use tess_core::tok::TokClient;
     use tess_proto::ctl::{ServeNsds, ServedNsd};
     use tess_proto::types::{Mode, TessErr, TokenKey};
@@ -315,18 +315,32 @@ mod svc {
             let mut net = Net::new(3, 100);
             net.install(3, 1);
             assert!(net.all_up());
+            // Node 1 serves the tokens of FS.
+            for i in 0..3 {
+                net.nodes[i].update_roles(
+                    &[FsRole {
+                        fs_id: FS,
+                        token_server: 1,
+                        slot_nodes: vec![1, 2, 3],
+                    }],
+                    &[],
+                );
+            }
             net.nodes[0].set_nsds(ServeNsds {
                 nsds: vec![ServedNsd {
                     nsd_id: [9; 16],
                     dev: Bytes(Vec::from(&b"/dev/x"[..])),
                 }],
             });
-            Self {
+            let mut c = Self {
                 net,
                 disk: vec![0; 64 * 1024],
                 toks: (0..3).map(|_| TokClient::new()).collect(),
                 recover: Vec::new(),
-            }
+            };
+            // The token server collects everyone's (empty) reports.
+            assert!(c.settle(0).is_empty());
+            c
         }
 
         /// Deliver everything; act as the embedder for serve and revoke
@@ -382,6 +396,10 @@ mod svc {
                                 self.net.nodes[n].tok_revoke_reply(from, xid, &rep);
                             }
                             Out::Recover { node, .. } => self.recover.push((n, node)),
+                            Out::Report { from, xid, .. } => {
+                                let held = self.toks[n].report();
+                                self.net.nodes[n].tok_report_reply(from, xid, held);
+                            }
                             o if n == i => done.push(o),
                             o => panic!("unexpected output on node {n}: {o:?}"),
                         }
@@ -574,5 +592,86 @@ mod svc {
         }
         c.settle(1);
         assert_eq!(c.recover.len(), 1);
+    }
+
+    #[test]
+    fn token_server_moves_and_rebuilds_from_reports() {
+        let mut c = Cluster::new();
+        const K2: TokenKey = TokenKey::Range { ino: 77 };
+        assert_eq!(c.acquire(1, Mode::Xw), Mode::Xw);
+        // Node 3 holds a second key in RO.
+        c.net.nodes[2].tok_acquire(8, 1, FS, K2, Mode::Ro);
+        match c.settle(2).as_slice() {
+            [
+                Out::TokDone {
+                    status: TessErr::Ok,
+                    mode,
+                    seq,
+                    ..
+                },
+            ] => c.toks[2].granted(K2, *mode, *seq),
+            o => panic!("{o:?}"),
+        }
+        // Node 1 (the token server) dies; node 2 takes the role.
+        c.net.nodes[0].node_mut().shutdown();
+        c.net.dead[0] = true;
+        c.settle(1);
+        let now = c.net.now;
+        for i in 1..3 {
+            let mut v = view(3, 2, i as u32 + 1);
+            v.members.retain(|m| m.node != 1);
+            c.net.nodes[i].set_membership(v, now).unwrap();
+            c.net.nodes[i].update_roles(
+                &[FsRole {
+                    fs_id: FS,
+                    token_server: 2,
+                    slot_nodes: vec![1, 2, 3],
+                }],
+                &[1],
+            );
+        }
+        // Until node 1's journal is replayed nothing is granted.
+        c.net.nodes[2].tok_acquire(9, 2, FS, KEY, Mode::Ro);
+        let out = c.settle(2);
+        assert_eq!(c.recover, vec![(1, 1)]);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Out::TokDone {
+                    status: TessErr::Recovering,
+                    ..
+                }]
+            ),
+            "{out:?}"
+        );
+        c.net.nodes[1].recovered(FS, 1);
+        // The rebuilt table knows node 2's XW and node 3's RO.
+        assert!(c.net.nodes[1].is_token_server(&FS));
+        c.net.nodes[2].tok_acquire(10, 2, FS, KEY, Mode::Ro);
+        match c.settle(2).as_slice() {
+            [
+                Out::TokDone {
+                    status: TessErr::Ok,
+                    mode: Mode::Ro,
+                    ..
+                },
+            ] => {}
+            o => panic!("{o:?}"),
+        }
+        assert_eq!(c.toks[1].mode(&KEY), Mode::Ro, "the XW holder was revoked");
+        c.net.nodes[1].tok_acquire(11, 2, FS, K2, Mode::Xw);
+        match c.settle(1).as_slice() {
+            [
+                Out::TokDone {
+                    status: TessErr::Ok,
+                    mode: Mode::Xw,
+                    ..
+                },
+            ] => {}
+            o => panic!("{o:?}"),
+        }
+        assert_eq!(c.toks[2].mode(&K2), Mode::Nl, "the RO holder was revoked");
+        // The old server, if it came back with stale state, refuses.
+        assert!(!c.net.nodes[2].is_token_server(&FS));
     }
 }

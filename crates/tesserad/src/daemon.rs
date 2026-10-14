@@ -868,9 +868,7 @@ impl Daemon {
             return Ok(());
         };
         let mut next = c.clone();
-        if let Some(n) = next.nodes.iter_mut().find(|n| n.id == victim) {
-            n.down = true;
-        }
+        next.mark_down(victim);
         eprintln!(
             "tesserad: node {victim} silent for {} ms: declaring it failed",
             p.failure_ms

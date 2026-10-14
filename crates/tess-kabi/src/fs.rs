@@ -45,6 +45,9 @@ pub unsafe extern "C" fn tess_label_offsets(size: u64, out: *mut u64) -> i32 {
 
 /// Operation needs I/O: run the queue and retry.
 pub const TESS_NEED_IO: i32 = 1;
+/// A metadata token is missing: take it from [`tess_fs_want_tok`],
+/// acquire it, and retry.
+pub const TESS_NEED_TOK: i32 = 3;
 
 pub const TESS_IO_READ: u32 = 1;
 pub const TESS_IO_WRITE: u32 = 2;
@@ -72,6 +75,8 @@ pub struct tess_fs {
     held: Vec<u8>,
     /// Replays a failed node's log slot instead of mounting.
     recovery: bool,
+    /// Check metadata tokens (applied when the core handle is created).
+    locking: bool,
 }
 
 struct MkfsJob {
@@ -173,6 +178,7 @@ pub struct tess_statfs {
 fn errno(e: FsError) -> i32 {
     match e {
         FsError::Need => TESS_NEED_IO,
+        FsError::NeedTok => TESS_NEED_TOK,
         FsError::NoEnt => -2,
         FsError::Io => -5,
         FsError::Exist => -17,
@@ -300,7 +306,29 @@ pub unsafe extern "C" fn tess_fs_open(
         tok: TokClient::new(),
         held: Vec::new(),
         recovery: false,
+        locking: false,
     }))
+}
+
+/// Whether `node_id` owns a log slot of the prepared file system `fs_id`
+/// (a node without one has no journal to replay).
+///
+/// # Safety
+/// `n` must be live; `fs_id` readable for 16 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_has_slot(
+    n: *const tess_node,
+    fs_id: *const u8,
+    node_id: u32,
+) -> bool {
+    // SAFETY: caller contract.
+    let (Some(n), Some(id)) = (unsafe { n.as_ref() }, unsafe { crate::id16(fs_id) }) else {
+        return false;
+    };
+    n.prepared
+        .iter()
+        .find(|p| p.fs_id == id)
+        .is_some_and(|p| p.slot_nodes.contains(&node_id))
 }
 
 /// Create a handle that replays the log slot of failed node `failed` in
@@ -336,6 +364,7 @@ pub unsafe extern "C" fn tess_fs_open_recovery(
         tok: TokClient::new(),
         held: Vec::new(),
         recovery: true,
+        locking: false,
     }))
 }
 
@@ -364,6 +393,7 @@ pub unsafe extern "C" fn tess_fs_open_mkfs(blob: *const u8, len: usize) -> *mut 
         tok: TokClient::new(),
         held: Vec::new(),
         recovery: false,
+        locking: false,
     }))
 }
 
@@ -650,6 +680,9 @@ pub unsafe extern "C" fn tess_fs_mount(f: *mut tess_fs, now: tess_ts) -> i32 {
         } else {
             Fs::new(p.fs_id, p.slot, p.node_pos, p.n_nodes, disks, CACHE_BYTES)
         });
+        if let Some(x) = f.fs.as_mut() {
+            x.set_locking(f.locking);
+        }
     }
     result(f.fs().and_then(|x| x.mount(ts(now))), |_| ())
 }
@@ -1141,6 +1174,100 @@ pub unsafe extern "C" fn tess_fs_tok_mode(f: *mut tess_fs, key_type: u32, ino: u
     }
 }
 
+/// Check metadata tokens in every operation (shared mounts, §8.1.1).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_set_locking(f: *mut tess_fs, on: bool) {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else { return };
+    f.locking = on;
+    if let Some(x) = f.fs.as_mut() {
+        x.set_locking(on);
+    }
+}
+
+/// The token the last operation needs ([`TESS_NEED_TOK`]); false if none.
+///
+/// # Safety
+/// `f` must be live; outputs writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_want_tok(
+    f: *mut tess_fs,
+    key_type: *mut u32,
+    ino: *mut u64,
+    want: *mut u32,
+) -> bool {
+    // SAFETY: caller contract.
+    let Some(x) = unsafe { fs(f) }.and_then(|f| f.fs.as_mut()) else {
+        return false;
+    };
+    let Some((k, m)) = x.want_tok() else {
+        return false;
+    };
+    let Some((kt, id)) = crate::key_c(&k) else {
+        return false;
+    };
+    // SAFETY: caller contract.
+    unsafe {
+        put(key_type, kt);
+        put(ino, id);
+        put(want, mode_c(m));
+    }
+    true
+}
+
+/// A core operation finished (not `TESS_NEED_TOK`/`TESS_NEED_IO`): the
+/// metadata tokens it waited for may be revoked without grace.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_used(f: *mut tess_fs) {
+    // SAFETY: caller contract.
+    if let Some(f) = unsafe { fs(f) } {
+        f.tok.used(|k| !k.is_range());
+    }
+}
+
+/// Answer a new token server's `TokReport` with the tokens this mount
+/// holds (§13.3).
+///
+/// # Safety
+/// `f` and `n` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_report(
+    f: *mut tess_fs,
+    n: *mut tess_node,
+    from: u32,
+    xid: u64,
+) {
+    // SAFETY: caller contract.
+    let (Some(f), Some(n)) = (unsafe { fs(f) }, unsafe { node(n) }) else {
+        return;
+    };
+    n.svc.tok_report_reply(from, xid, f.tok.report());
+}
+
+/// Answer a `TokReport` for a file system not mounted here (nothing held).
+///
+/// # Safety
+/// `n` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_tok_report_none(n: *mut tess_node, from: u32, xid: u64) {
+    // SAFETY: caller contract.
+    if let Some(n) = unsafe { node(n) } {
+        n.svc.tok_report_reply(from, xid, Vec::new());
+    }
+}
+
+/// Whether `key_type` is a metadata token (not a file range token).
+#[unsafe(no_mangle)]
+pub extern "C" fn tess_key_is_meta(key_type: u32) -> bool {
+    key_type != crate::TESS_KEY_RANGE
+}
+
 /// A grant arrived (`TESS_ACT_TOK_DONE`).
 ///
 /// # Safety
@@ -1157,6 +1284,11 @@ pub unsafe extern "C" fn tess_fs_tok_granted(
     let Some(f) = (unsafe { fs(f) }) else { return };
     if let (Some(k), Some(m)) = (key(key_type, ino), mode(got)) {
         f.tok.granted(k, m, seq);
+        if !k.is_range()
+            && let Some(x) = f.fs.as_mut()
+        {
+            let _ = x.tok_changed(k, f.tok.mode(&k));
+        }
     }
 }
 
@@ -1199,6 +1331,15 @@ pub unsafe extern "C" fn tess_fs_tok_end_revoke(
     // SAFETY: caller contract.
     let Some(f) = (unsafe { fs(f) }) else { return };
     if let (Some(k), Some(m)) = (key(key_type, ino), mode(kept)) {
+        if !k.is_range()
+            && let Some(x) = f.fs.as_mut()
+            && x.tok_changed(k, m).is_err()
+        {
+            // Dirty units under a token given up (the sync failed): the
+            // cache can no longer be trusted.
+            x.io_error();
+            let _ = x.invalidate();
+        }
         let r = f.tok.end_revoke(0, k, m);
         // SAFETY: caller contract.
         unsafe { put(seq, r.seq) };
@@ -1231,6 +1372,7 @@ pub unsafe extern "C" fn tess_fs_expel(f: *mut tess_fs) {
     let Some(f) = (unsafe { fs(f) }) else { return };
     if let Some(x) = f.fs.as_mut() {
         x.io_error();
+        x.toks_lost();
     }
     let _ = f.tok.take_all();
 }
@@ -1260,7 +1402,12 @@ pub unsafe extern "C" fn tess_fs_tok_release_all(f: *mut tess_fs, n: *mut tess_n
         return;
     };
     let r = f.tok.take_all();
-    n.svc.tok_relinquish(f.prep.token_server, f.prep.fs_id, r);
+    let ts = n
+        .prepared
+        .iter()
+        .find(|p| p.fs_id == f.prep.fs_id)
+        .map_or(f.prep.token_server, |p| p.token_server);
+    n.svc.tok_relinquish(ts, f.prep.fs_id, r);
 }
 
 /// Token server and file system id of the mount (`fs_id` writable for 16

@@ -6,7 +6,7 @@
 # on every VM, creates the cluster configuration with `tess`, loads the
 # module, starts tesserad and checks that every node sees all peers up.
 #
-# Usage: tests/vm/harness.sh {deploy|up|check|single|cluster|failover|down|logs|all}
+# Usage: tests/vm/harness.sh {deploy|up|check|single|cluster|stress|failover|down|logs|all}
 #
 #   up/check  step 1: cluster formation: config store (Raft) on every
 #             node, full TCP mesh
@@ -18,6 +18,7 @@
 #             namespace changes on one node are seen by the others, under
 #             concurrent creates/unlinks, renames, hard links and
 #             symlinks, and survive umount + remount
+#   stress    fsx and fsstress on every node at once (xfstests' ltp tools)
 #   failover  node failure: one VM is frozen holding the metadata token;
 #             the others recover its journal and continue; it rejoins
 #
@@ -233,7 +234,7 @@ fs3_up() {
 	done
 	sleep 2	# every tesserad pushes SET_NSDS
 	log "creating fs3 over$nsds from $BUILD_VM"
-	vm "$BUILD_VM" "tess fs create fs3$nsds --slots ${#VMS[@]} && tess fs list && tess nsd list"
+	vm "$BUILD_VM" "tess fs create fs3$nsds --slots ${#VMS[@]} ${FS3_TS:+--token-server $FS3_TS} && tess fs list && tess nsd list"
 	sleep 2
 	for v in "${VMS[@]}"; do
 		ssh "$HOST" "incus file push -q /dev/stdin $v/root/clusterops.sh" <"$ROOT/tests/vm/clusterops.sh"
@@ -244,8 +245,23 @@ fs3_up() {
 }
 
 cluster() {
-	local v i=1 m=/mnt/fs3 sha want
+	local v i=1 m=/mnt/fs3 sha want t
 	fs3_up ${#VMS[@]}
+
+	log "every node creates 300 files in its own directory, all at once"
+	t=$SECONDS
+	i=1
+	for v in "${VMS[@]}"; do
+		vm "$v" "mkdir -p $m/own$i && cd $m/own$i && for k in \$(seq 300); do : >f\$k; done" &
+		i=$((i + 1))
+	done
+	wait
+	log "parallel private creates took $((SECONDS - t)) s"
+	i=1
+	for v in "${VMS[@]}"; do
+		[ "$(same ls $m/own$i | wc -l)" -eq 300 ]
+		i=$((i + 1))
+	done
 
 	log "data written on ${VMS[0]} is read on all"
 	sha=$(cops "${VMS[0]}" put $m/a 3000000)
@@ -331,15 +347,17 @@ net_cut() {
 	vm "$1" "ip link set \$(ip -o link | awk -F': ' '\$2 != \"lo\" {print \$2; exit}') $2"
 }
 
-# Node failure (§13): the last VM, a client without disks, is cut off
-# the network while it creates and syncs files and holds the metadata
-# token. The others must get going again once it is declared failed, its
-# lease ran out and the token server replayed its journal; every file it
-# synced before must survive. When it is back, its mount is expelled (all
+# Node failure (§13): the last VM, the token server of fs3 and a client
+# without disks, is cut off the network while it creates and syncs files
+# and holds their metadata tokens. The others must get going again once it
+# is declared failed: the token server role moves to the first VM, which
+# rebuilds the token table from the survivors' reports and replays the
+# failed node's journal after its lease ran out. Every file it synced
+# before must survive. When it is back, its mount is expelled (all
 # operations fail), it rejoins as a new incarnation and remounts.
 failover() {
 	local m=/mnt/fs3 last=${VMS[-1]} t0 t1 acked deadline
-	fs3_up $((${#VMS[@]} - 1)) --lease-ms 5000 --failure-ms 8000
+	FS3_TS=$last fs3_up $((${#VMS[@]} - 1)) --lease-ms 5000 --failure-ms 8000
 	vm "$last" "mkdir -p $m/fo && rm -f /root/acked"
 	log "$last creates and syncs files in a loop"
 	vm "$last" "nohup sh -c 'i=0; while :; do i=\$((i+1)); echo \$i >$m/fo/f\$i && sync -f $m/fo/f\$i && echo f\$i >>/root/acked || break; done' >/dev/null 2>&1 &"
@@ -353,6 +371,8 @@ failover() {
 	log "survivors resumed after $((t1 - t0)) s"
 	vm "${VMS[0]}" "tess node list" | tee "$LOGS/failover.nodes"
 	grep "$last" "$LOGS/failover.nodes" | grep -q ' down '
+	vm "${VMS[0]}" "tess fs list" | tee "$LOGS/failover.fs"
+	grep -q "fs3 .* ${VMS[0]} " "$LOGS/failover.fs"
 	vm "${VMS[1]}" "test \"\$(cat $m/fo/survivor)\" = survivor"
 	vm "$last" "cat /root/acked" >"$LOGS/failover.acked"
 	acked=$(wc -l <"$LOGS/failover.acked")
@@ -382,6 +402,55 @@ failover() {
 	log "PASS: node failure recovered in $((t1 - t0)) s, $acked synced files kept, node rejoined"
 }
 
+# Stress (M2): fsx on a private file and fsstress in a private directory
+# on every node at once, over one file system, then a cross-node listing
+# check and a remount. fsx and fsstress come from xfstests, built on the
+# last VM (/root/xfstests) and copied to the others.
+stress() {
+	local m=/mnt/fs3 v i=1 src=${VMS[-1]}
+	fs3_up ${#VMS[@]}
+	vm "$src" "test -x /root/xfstests/ltp/fsx || { cd /root && git clone -q --depth 1 https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git xfstests && cd xfstests && make configure >/dev/null && ./configure >/dev/null && make -j4 -C lib >/dev/null && make -j4 -C ltp >/dev/null; }"
+	for b in fsx fsstress; do
+		ssh "$HOST" "incus file pull $src/root/xfstests/ltp/$b /tmp/tess-$b"
+		for v in "${VMS[@]}"; do
+			ssh "$HOST" "incus file push -q --mode 0755 /tmp/tess-$b $v/root/$b"
+		done
+	done
+	log "fsx and fsstress on every node at once"
+	for v in "${VMS[@]}"; do
+		vm "$v" "mkdir -p $m/st$i && cd $m/st$i && /root/fsx -q -N ${FSX_OPS:-5000} -S $i -l 2000000 -o 200000 $m/st$i/fsx.f >/root/fsx.log 2>&1 && /root/fsstress -d $m/st$i/ss -n ${FSSTRESS_OPS:-2000} -p 2 -s $i >/root/fsstress.log 2>&1 || { tail -30 /root/fsx.log /root/fsstress.log; exit 1; }" &
+		i=$((i + 1))
+	done
+	wait_all || { logs; return 1; }
+	i=1
+	for v in "${VMS[@]}"; do
+		same tree $m/st$i >"$LOGS/stress.$i.tree"
+		i=$((i + 1))
+	done
+	for v in "${VMS[@]}"; do
+		vm "$v" "umount $m && tess fs mount fs3 $m"
+	done
+	i=1
+	for v in "${VMS[@]}"; do
+		[ "$(same tree $m/st$i)" = "$(cat "$LOGS/stress.$i.tree")" ]
+		i=$((i + 1))
+	done
+	for v in "${VMS[@]}"; do
+		vm "$v" "umount $m"
+	done
+	logs
+	log "PASS: fsx and fsstress on ${#VMS[@]} nodes, consistent views, survived remount"
+}
+
+# Wait for every background job; fail if any failed.
+wait_all() {
+	local j rc=0
+	for j in $(jobs -p); do
+		wait "$j" || rc=1
+	done
+	return $rc
+}
+
 logs() {
 	local v
 	for v in "${VMS[@]}"; do
@@ -398,11 +467,12 @@ check) check ;;
 single) single ;;
 cluster) cluster ;;
 failover) failover ;;
+stress) stress ;;
 down) down ;;
 logs) logs ;;
-all) deploy && up && check && single && cluster && failover ;;
+all) deploy && up && check && single && cluster && stress && failover ;;
 *)
-	echo "usage: $0 {deploy|up|check|single|cluster|failover|down|logs|all}" >&2
+	echo "usage: $0 {deploy|up|check|single|cluster|stress|failover|down|logs|all}" >&2
 	exit 2
 	;;
 esac

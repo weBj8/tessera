@@ -21,7 +21,10 @@ pub mod mkfs;
 pub mod names;
 mod ops;
 
+use ::alloc::collections::BTreeMap;
 use ::alloc::vec::Vec;
+
+use tess_proto::types::{Mode, TokenKey};
 
 use tess_format::FormatError;
 use tess_format::addr::{BlockPtr, DiskAddr};
@@ -62,6 +65,8 @@ pub enum FsError {
     Perm,
     /// Link count limit reached.
     TooManyLinks,
+    /// A token must be acquired first ([`Fs::want_tok`]); then retry.
+    NeedTok,
 }
 
 impl From<FormatError> for FsError {
@@ -80,15 +85,103 @@ impl core::fmt::Display for FsError {
     }
 }
 
+/// Metadata tokens as the core sees them (§8.1.1). Every cached metadata
+/// unit is covered by one key; an operation may read a unit only while
+/// the node holds the key in `Ro` or `Xw`, and change it only in `Xw`.
+/// Losing a key drops the units it covers from the cache; giving up `Xw`
+/// first makes every change durable (the embedder syncs and checkpoints).
+#[derive(Debug, Default)]
+pub(crate) struct Locks {
+    pub enabled: bool,
+    pub held: BTreeMap<TokenKey, Mode>,
+    /// The key the last operation stopped on.
+    pub want: Option<(TokenKey, Mode)>,
+}
+
 /// Per-operation context: geometry, cache and the transaction being built.
 pub(crate) struct Ctx<'a> {
     pub geo: &'a Geometry,
     pub cache: &'a mut Cache,
     pub alloc: &'a mut AllocState,
+    pub locks: &'a mut Locks,
     pub tx: Tx,
 }
 
+/// Whether the record and the owned blocks of `ino` can change after mkfs.
+/// The other system files (disk and pool tables, alloc maps, journals) keep
+/// their records and mappings; their contents have their own keys.
+fn mutable_ino(ino: u64) -> bool {
+    ino >= sysino::FIRST_USER || ino == sysino::ROOT || ino == sysino::INODE_FILE
+}
+
 impl Ctx<'_> {
+    /// Require `key` in `mode` (or stronger) for this operation; tag `loc`
+    /// with it so losing the key drops the unit.
+    pub fn lock(&mut self, key: Option<TokenKey>, mode: Mode, loc: Loc) -> Result<(), FsError> {
+        let Some(key) = key else { return Ok(()) };
+        if !self.locks.enabled {
+            return Ok(());
+        }
+        let ok = self
+            .locks
+            .held
+            .get(&key)
+            .is_some_and(|h| crate::tok::covers(*h, mode));
+        if !ok {
+            self.locks.want = Some((key, mode));
+            return Err(FsError::NeedTok);
+        }
+        self.cache.tag(loc, key);
+        Ok(())
+    }
+
+    /// Require `key` in `mode` without reading anything under it.
+    pub fn need(&mut self, key: TokenKey, mode: Mode) -> Result<(), FsError> {
+        if !self.locks.enabled {
+            return Ok(());
+        }
+        if self
+            .locks
+            .held
+            .get(&key)
+            .is_some_and(|h| crate::tok::covers(*h, mode))
+        {
+            return Ok(());
+        }
+        self.locks.want = Some((key, mode));
+        Err(FsError::NeedTok)
+    }
+
+    /// Key of the inode record unit holding `ino`.
+    pub fn rec_key(&self, ino: u64) -> Option<TokenKey> {
+        mutable_ino(ino).then(|| TokenKey::InodeRec {
+            unit: ino * self.geo.inode_size as u64 / self.geo.sub_size(),
+        })
+    }
+
+    /// Key covering a metadata block.
+    pub fn block_key(&self, exp: &Expect) -> Option<TokenKey> {
+        match exp.block_type {
+            BlockType::Alloc => {
+                let per_region = self.geo.disks.len() as u64 * self.geo.segs_per_region();
+                Some(TokenKey::AllocRegion {
+                    pool: 0,
+                    region: u32::try_from(exp.logical / per_region.max(1)).unwrap_or(u32::MAX),
+                })
+            }
+            BlockType::InoAlloc => Some(TokenKey::InoRegion {
+                region: u32::try_from(exp.logical).unwrap_or(u32::MAX),
+            }),
+            BlockType::JnlTab => Some(TokenKey::FsGlobal {
+                what: crate::tok::TOK_JNLTAB,
+            }),
+            BlockType::Ind | BlockType::Dir | BlockType::Xattr if mutable_ino(exp.owner_ino) => {
+                Some(TokenKey::InodeObj { ino: exp.owner_ino })
+            }
+            _ => None,
+        }
+    }
+
     pub fn read(&mut self, loc: Loc, len: usize) -> Result<&[u8], FsError> {
         self.tx.read(self.cache, loc, len)
     }
@@ -114,6 +207,7 @@ impl Ctx<'_> {
     /// Payload of a verified metadata block.
     pub fn block(&mut self, a: DiskAddr, exp: &Expect) -> Result<&[u8], FsError> {
         let loc = self.loc(a)?;
+        self.lock(self.block_key(exp), Mode::Ro, loc)?;
         let bs = self.geo.block_size();
         let b = self.read(loc, bs)?;
         block::open(b, exp)?;
@@ -139,12 +233,14 @@ impl Ctx<'_> {
         f: impl FnOnce(&mut BlockHeader, &mut [u8]) -> Result<R, FsError>,
     ) -> Result<R, FsError> {
         let loc = self.loc(a)?;
+        self.lock(self.block_key(exp), Mode::Xw, loc)?;
         let bs = self.geo.block_size();
         let b = self.write(loc, bs, exp.block_type)?;
         let (mut hdr, trailer) = block::open(b, exp)?;
         let r = f(
             &mut hdr,
-            b.get_mut(block::payload_range(bs)?).ok_or(FsError::Corrupt)?,
+            b.get_mut(block::payload_range(bs)?)
+                .ok_or(FsError::Corrupt)?,
         )?;
         block::seal(b, &hdr, &trailer)?;
         Ok(r)
@@ -153,6 +249,7 @@ impl Ctx<'_> {
     /// Header level and payload of a verified metadata block.
     pub fn block_level(&mut self, a: DiskAddr, exp: &Expect) -> Result<(u8, &[u8]), FsError> {
         let loc = self.loc(a)?;
+        self.lock(self.block_key(exp), Mode::Ro, loc)?;
         let bs = self.geo.block_size();
         let b = self.read(loc, bs)?;
         let (hdr, _) = block::open(b, exp)?;
@@ -170,6 +267,7 @@ impl Ctx<'_> {
         f: impl FnOnce(&mut [u8]) -> Result<(), FsError>,
     ) -> Result<(), FsError> {
         let loc = self.loc(a)?;
+        self.lock(self.block_key(exp), Mode::Xw, loc)?;
         let bs = self.geo.block_size();
         let mut hdr = BlockHeader::new(
             exp.block_type,
@@ -180,7 +278,8 @@ impl Ctx<'_> {
         );
         hdr.level = level;
         let b = self.tx.create(loc, bs, exp.block_type as u16);
-        f(b.get_mut(block::payload_range(bs)?).ok_or(FsError::Corrupt)?)?;
+        f(b.get_mut(block::payload_range(bs)?)
+            .ok_or(FsError::Corrupt)?)?;
         block::seal(b, &hdr, &BlockTrailer::default())?;
         Ok(())
     }
@@ -204,17 +303,24 @@ impl Ctx<'_> {
         let byte = (ino % ipb) * isz;
         let sub = self.geo.sub_size();
         let base = self.geo.byte_off(block)?;
-        Ok((Loc::new(block.disk, base + byte / sub * sub), (byte % sub) as usize))
+        Ok((
+            Loc::new(block.disk, base + byte / sub * sub),
+            (byte % sub) as usize,
+        ))
     }
 
     pub fn rec(&mut self, ino: u64) -> Result<&[u8], FsError> {
         let (loc, off) = self.inode_loc(ino)?;
+        self.lock(self.rec_key(ino), Mode::Ro, loc)?;
         let (isz, sub) = (self.geo.inode_size, self.geo.sub_size() as usize);
-        self.read(loc, sub)?.get(off..off + isz).ok_or(FsError::Corrupt)
+        self.read(loc, sub)?
+            .get(off..off + isz)
+            .ok_or(FsError::Corrupt)
     }
 
     pub fn rec_mut(&mut self, ino: u64) -> Result<&mut [u8], FsError> {
         let (loc, off) = self.inode_loc(ino)?;
+        self.lock(self.rec_key(ino), Mode::Xw, loc)?;
         let (isz, sub) = (self.geo.inode_size, self.geo.sub_size() as usize);
         self.write(loc, sub, BlockType::Inode)?
             .get_mut(off..off + isz)
@@ -285,7 +391,9 @@ pub(crate) fn ind_ptrs(payload: &[u8], n: usize) -> Result<Vec<BlockPtr>, FsErro
     for i in 0..n {
         let off = i * BlockPtr::SIZE;
         v.push(BlockPtr::from_bytes(
-            payload.get(off..off + BlockPtr::SIZE).ok_or(FsError::Corrupt)?,
+            payload
+                .get(off..off + BlockPtr::SIZE)
+                .ok_or(FsError::Corrupt)?,
         )?);
     }
     Ok(v)

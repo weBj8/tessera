@@ -1,0 +1,477 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::needless_range_loop
+)]
+
+//! Several nodes share one file system through per-unit metadata tokens
+//! (§8.1.1): an in-memory token server grants and revokes keys exactly as
+//! the kernel does (sync, checkpoint, drop), and a model checks that every
+//! node always sees the same namespace, across crashes and recovery.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use tess_core::fs::cache::Loc;
+use tess_core::fs::mkfs::{MkfsDisk, MkfsParams, mkfs};
+use tess_core::fs::{Fs, FsError, IoReq, MountDisk, NewInode};
+use tess_core::tok::{compatible, keep_for};
+use tess_format::inode::{Ts, mode};
+use tess_format::label::NsdLabel;
+use tess_proto::types::{Mode, TokenKey};
+
+const ROOT: u64 = 2;
+const MB: u64 = 1 << 20;
+
+fn now() -> Ts {
+    Ts { sec: 100, nsec: 0 }
+}
+
+struct Cluster {
+    disks: Vec<Vec<u8>>,
+    labels: Vec<NsdLabel>,
+    fs_id: [u8; 16],
+    nodes: Vec<Option<Fs>>,
+    /// Token table: key → (node, mode) holders.
+    toks: BTreeMap<TokenKey, BTreeMap<usize, Mode>>,
+    /// Nodes whose tokens are held for recovery.
+    failed: BTreeSet<usize>,
+    revokes: u64,
+}
+
+impl Cluster {
+    fn new(n: usize) -> Self {
+        let sizes = [96 * MB, 96 * MB];
+        let labels: Vec<NsdLabel> = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, s)| NsdLabel::new([i as u8 + 1; 16], [9; 16], *s, 4096, 1).unwrap())
+            .collect();
+        let mut c = Self {
+            disks: sizes.iter().map(|s| vec![0; *s as usize]).collect(),
+            labels,
+            fs_id: [0; 16],
+            nodes: Vec::new(),
+            toks: BTreeMap::new(),
+            failed: BTreeSet::new(),
+            revokes: 0,
+        };
+        let mut p = MkfsParams::new([0x5a; 16], b"test", [3; 16], n as u32, 1_000_000_000);
+        p.journal_bytes = 2 * MB;
+        let md: Vec<MkfsDisk> = c
+            .labels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| MkfsDisk {
+                label: *l,
+                fg: i as u32 + 1,
+            })
+            .collect();
+        for r in mkfs(&p, &md).unwrap() {
+            c.exec(r);
+        }
+        c.fs_id = p.fs_id;
+        for i in 0..n {
+            c.nodes.push(None);
+            c.mount(i);
+        }
+        c
+    }
+
+    fn mdisks(&self) -> Vec<MountDisk> {
+        self.labels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| MountDisk {
+                index: i as u32 + 1,
+                nsd_id: l.nsd_id,
+                data_start: l.data_start,
+            })
+            .collect()
+    }
+
+    fn exec(&mut self, r: IoReq) -> Option<(Loc, Vec<u8>)> {
+        match r {
+            IoReq::Read { loc, len } => {
+                let d = &self.disks[loc.disk as usize - 1];
+                Some((
+                    loc,
+                    d[loc.off as usize..loc.off as usize + len as usize].to_vec(),
+                ))
+            }
+            IoReq::Write { loc, data } => {
+                let d = &mut self.disks[loc.disk as usize - 1];
+                d[loc.off as usize..loc.off as usize + data.len()].copy_from_slice(&data);
+                None
+            }
+            IoReq::Zero { loc, len } => {
+                let d = &mut self.disks[loc.disk as usize - 1];
+                d[loc.off as usize..(loc.off + len) as usize].fill(0);
+                None
+            }
+            IoReq::Flush { .. } => None,
+        }
+    }
+
+    fn pump(&mut self, i: usize) {
+        loop {
+            let Some(r) = self.nodes[i].as_mut().unwrap().pop_io() else {
+                return;
+            };
+            if let Some((loc, d)) = self.exec(r) {
+                self.nodes[i].as_mut().unwrap().fill(loc, d);
+            }
+        }
+    }
+
+    /// Give up `key` on node `j` down to `keep` (the kernel's revoke).
+    fn revoke(&mut self, j: usize, key: TokenKey, keep: Mode) {
+        self.revokes += 1;
+        let held = self.toks[&key][&j];
+        if held == Mode::Xw {
+            let f = self.nodes[j].as_mut().unwrap();
+            f.sync().unwrap();
+            self.pump(j);
+            self.nodes[j].as_mut().unwrap().checkpoint().unwrap();
+            self.pump(j);
+        }
+        self.nodes[j]
+            .as_mut()
+            .unwrap()
+            .tok_changed(key, keep)
+            .unwrap();
+        let h = self.toks.get_mut(&key).unwrap();
+        if keep == Mode::Nl {
+            h.remove(&j);
+        } else {
+            h.insert(j, keep);
+        }
+    }
+
+    /// Grant `key` in `mode` to node `i`, revoking conflicting holders.
+    /// `false` if a holder failed and is not recovered yet.
+    fn acquire(&mut self, i: usize, key: TokenKey, want: Mode) -> bool {
+        let holders: Vec<(usize, Mode)> = self
+            .toks
+            .get(&key)
+            .map(|h| h.iter().map(|(n, m)| (*n, *m)).collect())
+            .unwrap_or_default();
+        for (j, m) in holders {
+            if j != i && !compatible(m, want) {
+                if self.failed.contains(&j) {
+                    return false;
+                }
+                self.revoke(j, key, keep_for(want));
+            }
+        }
+        let e = self
+            .toks
+            .entry(key)
+            .or_default()
+            .entry(i)
+            .or_insert(Mode::Nl);
+        if *e != Mode::Xw {
+            *e = want;
+        }
+        let m = *e;
+        self.nodes[i].as_mut().unwrap().tok_changed(key, m).unwrap();
+        true
+    }
+
+    /// Run an operation on node `i` until it needs nothing more.
+    fn op<R>(
+        &mut self,
+        i: usize,
+        mut f: impl FnMut(&mut Fs) -> Result<R, FsError>,
+    ) -> Result<R, FsError> {
+        for _ in 0..10_000 {
+            let r = f(self.nodes[i].as_mut().unwrap());
+            self.pump(i);
+            match r {
+                Err(FsError::Need) => {}
+                Err(FsError::NeedTok) => {
+                    let (k, m) = self.nodes[i].as_mut().unwrap().want_tok().unwrap();
+                    if !self.acquire(i, k, m) {
+                        return Err(FsError::NeedTok);
+                    }
+                }
+                r => return r,
+            }
+        }
+        panic!("operation never completed");
+    }
+
+    fn mount(&mut self, i: usize) {
+        let mut f = Fs::new(
+            self.fs_id,
+            i as u16,
+            i as u32,
+            self.nodes.len() as u32,
+            self.mdisks(),
+            64 * MB as usize,
+        );
+        f.set_locking(true);
+        self.nodes[i] = Some(f);
+        self.op(i, |f| f.mount(now())).unwrap();
+    }
+
+    /// Node `i` dies: its unsynced changes and its home writes in flight
+    /// are lost; another node replays its journal, then its tokens go.
+    fn crash_and_recover(&mut self, i: usize) {
+        self.nodes[i] = None;
+        self.failed.insert(i);
+        let mut r = Fs::recovery(self.fs_id, i as u16, self.mdisks(), 64 * MB as usize);
+        loop {
+            let res = r.mount(now());
+            let mut any = false;
+            while let Some(io) = r.pop_io() {
+                any = true;
+                if let Some((loc, d)) = self.exec(io) {
+                    r.fill(loc, d);
+                }
+            }
+            match res {
+                Err(FsError::Need) => continue,
+                Ok(()) if !any => break,
+                Ok(()) => break,
+                Err(e) => panic!("recovery: {e:?}"),
+            }
+        }
+        for h in self.toks.values_mut() {
+            h.remove(&i);
+        }
+        self.failed.remove(&i);
+        self.mount(i);
+    }
+
+    fn create(&mut self, i: usize, dir: u64, name: &str, m: u32) -> Result<u64, FsError> {
+        let n = NewInode {
+            mode: m,
+            ..NewInode::default()
+        };
+        self.op(i, |f| f.create(dir, name.as_bytes(), n, now()))
+            .map(|a| a.ino)
+    }
+
+    fn lookup(&mut self, i: usize, dir: u64, name: &str) -> Option<u64> {
+        match self.op(i, |f| f.lookup(dir, name.as_bytes())) {
+            Ok(a) => a.map(|a| a.ino),
+            Err(FsError::NoEnt) => None,
+            Err(e) => panic!("lookup {name}: {e:?}"),
+        }
+    }
+
+    fn names(&mut self, i: usize, dir: u64) -> BTreeSet<String> {
+        let mut pos = 0;
+        let mut out = BTreeSet::new();
+        loop {
+            let (v, end) = self.op(i, |f| f.readdir(dir, pos, 7)).unwrap();
+            for e in &v {
+                out.insert(String::from_utf8(e.name.clone()).unwrap());
+                pos = e.next;
+            }
+            if end {
+                return out;
+            }
+        }
+    }
+
+    fn unlink(&mut self, i: usize, dir: u64, name: &str, rmdir: bool) -> Result<(), FsError> {
+        let a = self.op(i, |f| f.unlink(dir, name.as_bytes(), rmdir, now()))?;
+        if a.nlink == 0 {
+            self.op(i, |f| f.free_inode(a.ino))?;
+        }
+        Ok(())
+    }
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+#[test]
+fn nodes_share_the_namespace_through_unit_tokens() {
+    let mut c = Cluster::new(3);
+    // Private directories: after the first touch, no tokens move.
+    let dirs: Vec<u64> = (0..3)
+        .map(|i| {
+            c.create(i, ROOT, &format!("n{i}"), mode::S_IFDIR | 0o755)
+                .unwrap()
+        })
+        .collect();
+    let before = c.revokes;
+    for round in 0..20 {
+        for i in 0..3 {
+            c.create(i, dirs[i], &format!("f{round}"), mode::S_IFREG | 0o644)
+                .unwrap();
+        }
+    }
+    let moved = c.revokes - before;
+    assert!(
+        moved < 30,
+        "private directories should not ping-pong tokens: {moved} revokes"
+    );
+    for i in 0..3 {
+        for j in 0..3 {
+            assert_eq!(c.names(i, dirs[j]).len(), 20);
+        }
+    }
+    // A shared directory works, with tokens moving.
+    for i in 0..3 {
+        c.create(i, ROOT, &format!("s{i}"), mode::S_IFREG | 0o644)
+            .unwrap();
+    }
+    let want: BTreeSet<String> = ["n0", "n1", "n2", "s0", "s1", "s2"]
+        .map(String::from)
+        .into();
+    for i in 0..3 {
+        assert_eq!(c.names(i, ROOT), want);
+    }
+}
+
+#[test]
+fn random_namespace_ops_with_crashes_match_a_model() {
+    for seed in 1..9u64 {
+        let mut c = Cluster::new(3);
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        // Model: two shared directories and their entries (all files).
+        let a = c.create(0, ROOT, "a", mode::S_IFDIR | 0o755).unwrap();
+        let b = c.create(1, ROOT, "b", mode::S_IFDIR | 0o755).unwrap();
+        let dirs = [a, b];
+        let mut model: [BTreeSet<String>; 2] = Default::default();
+        let mut unsynced: Vec<Vec<(usize, String, bool)>> = vec![Vec::new(); 3];
+        for step in 0..300 {
+            let i = rng.below(3) as usize;
+            let d = rng.below(2) as usize;
+            let name = format!("e{}", rng.below(40));
+            match rng.below(10) {
+                0..=4 => {
+                    let r = c.create(i, dirs[d], &name, mode::S_IFREG | 0o644);
+                    if model[d].contains(&name) {
+                        assert_eq!(r, Err(FsError::Exist), "seed {seed} step {step}");
+                    } else {
+                        r.unwrap();
+                        model[d].insert(name.clone());
+                        unsynced[i].push((d, name, true));
+                    }
+                }
+                5..=6 => {
+                    let r = c.unlink(i, dirs[d], &name, false);
+                    if model[d].remove(&name) {
+                        r.unwrap();
+                        unsynced[i].push((d, name, false));
+                    } else {
+                        assert_eq!(r, Err(FsError::NoEnt), "seed {seed} step {step}");
+                    }
+                }
+                7 => {
+                    // Rename across the two directories.
+                    let to = format!("r{}", rng.below(40));
+                    let r = c.op(i, |f| {
+                        f.rename(
+                            dirs[d],
+                            name.as_bytes(),
+                            dirs[1 - d],
+                            to.as_bytes(),
+                            0,
+                            now(),
+                        )
+                    });
+                    if !model[d].contains(&name) {
+                        assert_eq!(r.err(), Some(FsError::NoEnt));
+                    } else {
+                        let rn = r.unwrap();
+                        if let Some(v) = rn.victim
+                            && v.nlink == 0
+                        {
+                            c.op(i, |f| f.free_inode(v.ino)).unwrap();
+                        }
+                        model[d].remove(&name);
+                        model[1 - d].insert(to.clone());
+                        unsynced[i].push((d, name, false));
+                        unsynced[i].push((1 - d, to, true));
+                    }
+                }
+                8 => {
+                    c.nodes[i].as_mut().unwrap().sync().unwrap();
+                    c.pump(i);
+                    unsynced[i].clear();
+                }
+                _ => {
+                    // Every node sees the model.
+                    let j = rng.below(3) as usize;
+                    for (k, dir) in dirs.iter().enumerate() {
+                        assert_eq!(
+                            c.names(j, *dir),
+                            model[k],
+                            "seed {seed} step {step} node {j} dir {k}"
+                        );
+                        if let Some(n) = model[k].iter().next() {
+                            assert!(c.lookup(j, *dir, n).is_some());
+                        }
+                    }
+                }
+            }
+            if step % 97 == 96 {
+                // A node crashes: its unsynced changes may be lost, but
+                // only if no other node depended on them (the token moved
+                // after a sync). Re-derive the model from what survives.
+                let v = rng.below(3) as usize;
+                let touched: BTreeSet<(usize, String)> = unsynced[v]
+                    .iter()
+                    .map(|(d, n, _)| (*d, n.clone()))
+                    .collect();
+                c.crash_and_recover(v);
+                for (k, dir) in dirs.iter().enumerate() {
+                    let seen = c.names((v + 1) % 3, *dir);
+                    // Only names the crashed node changed without a sync
+                    // (and without another node needing them since) may
+                    // differ from the model.
+                    for n in model[k].symmetric_difference(&seen) {
+                        assert!(
+                            touched.contains(&(k, n.clone())),
+                            "seed {seed} step {step}: {n} in dir {k} differs after node {v} crashed"
+                        );
+                    }
+                    model[k] = seen;
+                }
+                for u in unsynced.iter_mut() {
+                    u.clear();
+                }
+                for j in 0..3 {
+                    for (k, dir) in dirs.iter().enumerate() {
+                        assert_eq!(
+                            c.names(j, *dir),
+                            model[k],
+                            "seed {seed} after crash, node {j}"
+                        );
+                    }
+                }
+            }
+        }
+        // Clean unmount everywhere, remount, same namespace.
+        for i in 0..3 {
+            c.op(i, |f| f.unmount(now())).unwrap();
+        }
+        for h in c.toks.values_mut() {
+            h.clear();
+        }
+        for i in 0..3 {
+            c.mount(i);
+        }
+        for (k, dir) in dirs.iter().enumerate() {
+            assert_eq!(c.names(2, *dir), model[k], "seed {seed} after remount");
+        }
+    }
+}

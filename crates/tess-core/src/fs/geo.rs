@@ -128,8 +128,8 @@ impl Geometry {
         if block >= disk.n_blocks {
             return Err(FsError::Corrupt);
         }
-        let guess = (u128::from(block) * u128::from(self.n_regions) / u128::from(disk.n_blocks))
-            as u32;
+        let guess =
+            (u128::from(block) * u128::from(self.n_regions) / u128::from(disk.n_blocks)) as u32;
         for r in [guess.saturating_sub(1), guess, guess.saturating_add(1)] {
             let (first, end) = self.region_blocks(disk, r);
             if (first..end).contains(&block) {
@@ -142,7 +142,10 @@ impl Geometry {
     /// Blocks one alloc map segment can describe.
     pub fn seg_capacity(&self) -> u64 {
         let payload = self.block_size() - tess_format::block::MIN_META_BLOCK;
-        u64::from(tess_format::region::SegmentInfo::max_blocks(payload, self.sub_shift))
+        u64::from(tess_format::region::SegmentInfo::max_blocks(
+            payload,
+            self.sub_shift,
+        ))
     }
 
     /// Segments per (region, disk); the same for every disk, sized for the

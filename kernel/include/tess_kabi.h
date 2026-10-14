@@ -62,11 +62,48 @@
 #define TESS_ACT_RECOVER 9
 
 /**
- * Token key types (`key_type`).
+ * Node `from` (a new token server) asks for the tokens held in file
+ * system `fs_id`: answer `(from, xid)` with [`fs::tess_fs_tok_report`]
+ * or [`fs::tess_node_tok_report_none`].
+ */
+#define TESS_ACT_REPORT 10
+
+/**
+ * Token key types (`key_type`, with the 64-bit id `ino`).
+ * Whole-file-system metadata token (unused by the VFS since per-unit
+ * metadata tokens).
  */
 #define TESS_KEY_META 1
 
+/**
+ * Range token of file `ino`.
+ */
 #define TESS_KEY_RANGE 2
+
+/**
+ * Inode record unit `ino` (`TokenKey::InodeRec`).
+ */
+#define TESS_KEY_INOREC 3
+
+/**
+ * Metadata blocks owned by inode `ino` (`TokenKey::InodeObj`).
+ */
+#define TESS_KEY_INOOBJ 4
+
+/**
+ * Allocation region `ino` of pool 0.
+ */
+#define TESS_KEY_ALLOC 5
+
+/**
+ * Inode allocation region `ino`.
+ */
+#define TESS_KEY_INOALLOC 6
+
+/**
+ * The journal table.
+ */
+#define TESS_KEY_JNLTAB 7
 
 /**
  * Token modes.
@@ -120,6 +157,12 @@
  * Operation needs I/O: run the queue and retry.
  */
 #define TESS_NEED_IO 1
+
+/**
+ * A metadata token is missing: take it from [`tess_fs_want_tok`],
+ * acquire it, and retry.
+ */
+#define TESS_NEED_TOK 3
 
 #define TESS_IO_READ 1
 
@@ -419,6 +462,15 @@ int32_t tess_node_mount_prepare(struct tess_node *n, const uint8_t *blob, size_t
  * `n` must be live; `name` readable for `len` bytes.
  */
 struct tess_fs *tess_fs_open(struct tess_node *n, const uint8_t *name, size_t len);
+
+/**
+ * Whether `node_id` owns a log slot of the prepared file system `fs_id`
+ * (a node without one has no journal to replay).
+ *
+ * # Safety
+ * `n` must be live; `fs_id` readable for 16 bytes.
+ */
+bool tess_node_has_slot(const struct tess_node *n, const uint8_t *fs_id, uint32_t node_id);
 
 /**
  * Create a handle that replays the log slot of failed node `failed` in
@@ -749,6 +801,53 @@ void tess_fs_tok_unpin(struct tess_fs *f, uint32_t key_type, uint64_t ino);
  * `f` must be live.
  */
 uint32_t tess_fs_tok_mode(struct tess_fs *f, uint32_t key_type, uint64_t ino);
+
+/**
+ * Check metadata tokens in every operation (shared mounts, §8.1.1).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+void tess_fs_set_locking(struct tess_fs *f, bool on);
+
+/**
+ * The token the last operation needs ([`TESS_NEED_TOK`]); false if none.
+ *
+ * # Safety
+ * `f` must be live; outputs writable.
+ */
+bool tess_fs_want_tok(struct tess_fs *f, uint32_t *key_type, uint64_t *ino, uint32_t *want);
+
+/**
+ * A core operation finished (not `TESS_NEED_TOK`/`TESS_NEED_IO`): the
+ * metadata tokens it waited for may be revoked without grace.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+void tess_fs_tok_used(struct tess_fs *f);
+
+/**
+ * Answer a new token server's `TokReport` with the tokens this mount
+ * holds (§13.3).
+ *
+ * # Safety
+ * `f` and `n` must be live.
+ */
+void tess_fs_tok_report(struct tess_fs *f, struct tess_node *n, uint32_t from, uint64_t xid);
+
+/**
+ * Answer a `TokReport` for a file system not mounted here (nothing held).
+ *
+ * # Safety
+ * `n` must be live.
+ */
+void tess_node_tok_report_none(struct tess_node *n, uint32_t from, uint64_t xid);
+
+/**
+ * Whether `key_type` is a metadata token (not a file range token).
+ */
+bool tess_key_is_meta(uint32_t key_type);
 
 /**
  * A grant arrived (`TESS_ACT_TOK_DONE`).

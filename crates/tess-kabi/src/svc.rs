@@ -44,9 +44,16 @@ pub unsafe extern "C" fn tess_node_n_nsds(n: *mut tess_node) -> u32 {
 /// # Safety
 /// `n` must be live; `buf` writable for `cap` bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_node_nsd_path(n: *mut tess_node, i: u32, buf: *mut u8, cap: usize) -> i32 {
+pub unsafe extern "C" fn tess_node_nsd_path(
+    n: *mut tess_node,
+    i: u32,
+    buf: *mut u8,
+    cap: usize,
+) -> i32 {
     // SAFETY: caller contract.
-    let Some(n) = (unsafe { node(n) }) else { return TESS_EINVAL };
+    let Some(n) = (unsafe { node(n) }) else {
+        return TESS_EINVAL;
+    };
     let Some(d) = n.svc.served().nsds.get(i as usize) else {
         return TESS_EINVAL;
     };
@@ -76,16 +83,23 @@ pub unsafe extern "C" fn tess_node_serve_reply(
     size: u64,
 ) {
     // SAFETY: caller contract.
-    let Some(n) = (unsafe { node(n) }) else { return };
+    let Some(n) = (unsafe { node(n) }) else {
+        return;
+    };
     let op = match serve_op {
         crate::TESS_SERVE_READ => tess_core::svc::ServeOp::Read,
         crate::TESS_SERVE_WRITE => tess_core::svc::ServeOp::Write,
         crate::TESS_SERVE_FLUSH => tess_core::svc::ServeOp::Flush,
         _ => tess_core::svc::ServeOp::Info,
     };
-    let st = if status == 0 { TessErr::Ok } else { TessErr::Io };
+    let st = if status == 0 {
+        TessErr::Ok
+    } else {
+        TessErr::Io
+    };
     // SAFETY: caller contract.
-    n.svc.serve_reply(from, xid, op, st, unsafe { slice(data, len) }, size);
+    n.svc
+        .serve_reply(from, xid, op, st, unsafe { slice(data, len) }, size);
 }
 
 /// Start an NSD call (`TESS_SERVE_*` kinds) to `server` for disk `nsd_id`
@@ -109,11 +123,15 @@ pub unsafe extern "C" fn tess_node_nsd_call(
     let (Some(n), Some(id)) = (unsafe { node(n) }, unsafe { id16(nsd_id) }) else {
         return TESS_EINVAL;
     };
-    let Ok(l32) = u32::try_from(len) else { return TESS_EINVAL };
+    let Ok(l32) = u32::try_from(len) else {
+        return TESS_EINVAL;
+    };
     match op {
         crate::TESS_SERVE_READ => n.svc.nsd_read(cookie, server, id, off, l32),
         // SAFETY: caller contract.
-        crate::TESS_SERVE_WRITE => n.svc.nsd_write(cookie, server, id, off, unsafe { slice(data, len) }),
+        crate::TESS_SERVE_WRITE => n
+            .svc
+            .nsd_write(cookie, server, id, off, unsafe { slice(data, len) }),
         crate::TESS_SERVE_FLUSH => n.svc.nsd_flush(cookie, server, id),
         crate::TESS_SERVE_INFO => n.svc.nsd_info(cookie, server, id),
         _ => return TESS_EINVAL,
@@ -142,6 +160,15 @@ pub unsafe extern "C" fn tess_node_tok_acquire(
     };
     let (Some(k), Some(m)) = (key(key_type, key_ino), mode(want)) else {
         return TESS_EINVAL;
+    };
+    // 0: the file system's current token server (the role can move).
+    let server = if server != 0 {
+        server
+    } else {
+        match n.prepared.iter().find(|p| p.fs_id == fs) {
+            Some(p) => p.token_server,
+            None => return TESS_EINVAL,
+        }
     };
     n.svc.tok_acquire(cookie, server, fs, k, m);
     0
@@ -176,7 +203,9 @@ pub unsafe extern "C" fn tess_node_tok_revoke_reply(
     seq: u64,
 ) {
     // SAFETY: caller contract.
-    let Some(n) = (unsafe { node(n) }) else { return };
+    let Some(n) = (unsafe { node(n) }) else {
+        return;
+    };
     let (Some(k), Some(m)) = (key(key_type, key_ino), mode(kept)) else {
         return;
     };
@@ -213,7 +242,9 @@ pub unsafe extern "C" fn tess_node_tok_relinquish(
     let (Some(n), Some(fs)) = (unsafe { node(n) }, unsafe { id16(fs_id) }) else {
         return;
     };
-    let Some(k) = key(key_type, key_ino) else { return };
+    let Some(k) = key(key_type, key_ino) else {
+        return;
+    };
     let r = TokRelinquish {
         keys: alloc::vec![(k, tess_proto::types::Mode::Nl, Range64::FULL)],
     };

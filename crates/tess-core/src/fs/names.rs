@@ -50,7 +50,10 @@ impl Ctx<'_> {
     /// count and link count (`+1`/`-1` for a subdirectory moved in/out).
     fn touch_dir(&mut self, dir: u64, nlink_delta: i32, now: Ts) -> Result<(), FsError> {
         let mut p = self.inode(dir)?;
-        p.nlink = p.nlink.checked_add_signed(nlink_delta).ok_or(FsError::Corrupt)?;
+        p.nlink = p
+            .nlink
+            .checked_add_signed(nlink_delta)
+            .ok_or(FsError::Corrupt)?;
         p.mtime = now;
         p.ctime = now;
         p.change_count += 1;
@@ -145,7 +148,11 @@ impl Ctx<'_> {
         }
         // The victim loses its name; a replaced directory loses the `..`
         // link it held on `ddir` as well.
-        t.nlink = if t.is_dir() { 0 } else { t.nlink.saturating_sub(1) };
+        t.nlink = if t.is_dir() {
+            0
+        } else {
+            t.nlink.saturating_sub(1)
+        };
         t.ctime = now;
         self.put_inode(tino, &t)?;
         if t.is_dir() {
@@ -160,7 +167,14 @@ impl Ctx<'_> {
     }
 
     /// `ino` (in `d`) left `from` for `to`: fix parent links and times.
-    fn moved(&mut self, ino: u64, d: &mut DiskInode, from: u64, to: u64, now: Ts) -> Result<(), FsError> {
+    fn moved(
+        &mut self,
+        ino: u64,
+        d: &mut DiskInode,
+        from: u64,
+        to: u64,
+        now: Ts,
+    ) -> Result<(), FsError> {
         let mut d2 = self.inode(ino)?;
         if d2.is_dir() && from != to {
             d2.parent_hint = to;
@@ -235,7 +249,14 @@ impl Fs {
     /// Create the symbolic link `name` in `dir` pointing to `target`.
     /// Short targets live in the inode tail; longer ones in a data block
     /// written before the transaction commits (§D.2).
-    pub fn symlink(&mut self, dir: u64, name: &[u8], target: &[u8], o: NewLink, now: Ts) -> Result<Attr, FsError> {
+    pub fn symlink(
+        &mut self,
+        dir: u64,
+        name: &[u8],
+        target: &[u8],
+        o: NewLink,
+        now: Ts,
+    ) -> Result<Attr, FsError> {
         self.ready()?;
         check_name(name)?;
         if target.is_empty() || target.contains(&0) {
@@ -315,6 +336,8 @@ impl Fs {
             }
             let m = c.bmap(ino, 0, Create::No)?.ok_or(FsError::Corrupt)?;
             let loc: Loc = c.loc(m.addr)?;
+            // Freed with the inode record: cached under its token.
+            c.lock(c.rec_key(ino), tess_proto::types::Mode::Ro, loc)?;
             let b = c.read(loc, symlink_io_len(n))?;
             out.extend_from_slice(b.get(..n).ok_or(FsError::Corrupt)?);
             Ok(out)

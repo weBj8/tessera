@@ -10,12 +10,12 @@ use alloc::vec::Vec;
 
 use tess_format::addr::DiskAddr;
 use tess_format::block::BlockType;
-use tess_format::inomap::{InoMap, InoMapRef, InoState, INOS_PER_REGION};
+use tess_format::inomap::{INOS_PER_REGION, InoMap, InoMapRef, InoState};
 use tess_format::region::{Segment, SegmentRef};
 
+use super::bmap::Create;
 use super::cache::Loc;
 use super::geo::sysino;
-use super::bmap::Create;
 use super::{Ctx, FsError};
 
 /// Saved allocation cursors.
@@ -98,14 +98,22 @@ impl Ctx<'_> {
     }
 
     /// Address of alloc map segment `k` of `(region, disk)`.
-    fn segment(&mut self, region: u32, disk: u32, k: u64) -> Result<(DiskAddr, tess_format::block::Expect), FsError> {
+    fn segment(
+        &mut self,
+        region: u32,
+        disk: u32,
+        k: u64,
+    ) -> Result<(DiskAddr, tess_format::block::Expect), FsError> {
         let logical = self.geo.seg_logical(region, disk, k)?;
         let a = self
             .bmap(sysino::ALLOC_MAP, logical, Create::No)?
             .ok_or(FsError::Corrupt)?
             .addr;
         let g = self.sys_gen(sysino::ALLOC_MAP)?;
-        Ok((a, self.expect(BlockType::Alloc, sysino::ALLOC_MAP, g, logical)))
+        Ok((
+            a,
+            self.expect(BlockType::Alloc, sysino::ALLOC_MAP, g, logical),
+        ))
     }
 
     /// Allocate one full block.
@@ -139,8 +147,9 @@ impl Ctx<'_> {
             while first + k * cap < hi {
                 let seg_first = first + k * cap;
                 let (a, exp) = self.segment(r, disk, k)?;
-                let quarantine = &self.alloc.quarantine;
                 let loc = Loc::new(a.disk, self.geo.byte_off(a)?);
+                self.lock(self.block_key(&exp), tess_proto::types::Mode::Ro, loc)?;
+                let quarantine = &self.alloc.quarantine;
                 let bs = self.geo.block_size();
                 let raw = self.tx.read(self.cache, loc, bs)?;
                 tess_format::block::open(raw, &exp)?;
@@ -152,7 +161,8 @@ impl Ctx<'_> {
                 let start = lo.saturating_sub(seg_first);
                 let stop = (hi - seg_first).min(n);
                 let found = (start..stop).find(|b| {
-                    seg.block_bits(*b as u32).is_some_and(|bits| bits.iter().all(|x| *x == 0))
+                    seg.block_bits(*b as u32)
+                        .is_some_and(|bits| bits.iter().all(|x| *x == 0))
                         && !quarantine.contains(&(disk, seg_first + b))
                 });
                 if let Some(b) = found {
@@ -195,7 +205,10 @@ impl Ctx<'_> {
             .ok_or(FsError::Corrupt)?
             .addr;
         let g = self.sys_gen(sysino::INO_ALLOC)?;
-        Ok((a, self.expect(BlockType::InoAlloc, sysino::INO_ALLOC, g, u64::from(r))))
+        Ok((
+            a,
+            self.expect(BlockType::InoAlloc, sysino::INO_ALLOC, g, u64::from(r)),
+        ))
     }
 
     /// Allocate an inode number.

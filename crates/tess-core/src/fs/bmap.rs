@@ -41,7 +41,12 @@ pub enum Create {
 #[derive(Clone, Copy)]
 enum Parent {
     Tail(usize),
-    Ind { addr: DiskAddr, level: u8, first: u64, slot: usize },
+    Ind {
+        addr: DiskAddr,
+        level: u8,
+        first: u64,
+        slot: usize,
+    },
 }
 
 pub(crate) fn ind_logical(first: u64, level: u8) -> u64 {
@@ -73,7 +78,10 @@ impl Ctx<'_> {
                 let exp = self.ind_expect(ino, gen_, level, first);
                 self.block_mut(addr, &exp, |pl| {
                     let off = slot * BlockPtr::SIZE;
-                    p.to_bytes(pl.get_mut(off..off + BlockPtr::SIZE).ok_or(FsError::Corrupt)?)?;
+                    p.to_bytes(
+                        pl.get_mut(off..off + BlockPtr::SIZE)
+                            .ok_or(FsError::Corrupt)?,
+                    )?;
                     Ok(())
                 })
             }
@@ -94,7 +102,10 @@ impl Ctx<'_> {
         self.new_block(a, &exp, level, |pl| {
             for (i, p) in init.iter().enumerate() {
                 let off = i * BlockPtr::SIZE;
-                p.to_bytes(pl.get_mut(off..off + BlockPtr::SIZE).ok_or(FsError::Corrupt)?)?;
+                p.to_bytes(
+                    pl.get_mut(off..off + BlockPtr::SIZE)
+                        .ok_or(FsError::Corrupt)?,
+                )?;
             }
             Ok(())
         })?;
@@ -127,7 +138,12 @@ impl Ctx<'_> {
 
     /// Map `logical` of `ino`. Unless `create` is [`Create::No`], holes
     /// (and missing indirect blocks) are allocated.
-    pub fn bmap(&mut self, ino: u64, logical: u64, create: Create) -> Result<Option<Mapped>, FsError> {
+    pub fn bmap(
+        &mut self,
+        ino: u64,
+        logical: u64,
+        create: Create,
+    ) -> Result<Option<Mapped>, FsError> {
         let alloc = create != Create::No;
         let per = self.per_ind();
         let (path, n, d) = loop {
@@ -162,7 +178,8 @@ impl Ctx<'_> {
             let exp = self.ind_expect(ino, d.generation, level, first);
             let pl = self.block(ptr.addr[0], &exp)?;
             let off = slot * BlockPtr::SIZE;
-            let child = BlockPtr::from_bytes(pl.get(off..off + BlockPtr::SIZE).ok_or(FsError::Corrupt)?)?;
+            let child =
+                BlockPtr::from_bytes(pl.get(off..off + BlockPtr::SIZE).ok_or(FsError::Corrupt)?)?;
             at = Parent::Ind {
                 addr: ptr.addr[0],
                 level,
@@ -204,6 +221,12 @@ impl Ctx<'_> {
     /// Free every block mapping logical blocks `>= from`, and indirect
     /// blocks left empty.
     pub fn truncate_blocks(&mut self, ino: u64, from: u64) -> Result<(), FsError> {
+        // Freed metadata blocks of `ino` may be reused for anything: no
+        // other node may keep them cached.
+        self.need(
+            tess_proto::types::TokenKey::InodeObj { ino },
+            tess_proto::types::Mode::Xw,
+        )?;
         let d = self.inode(ino)?;
         let per = self.per_ind() as u64;
         let tail = tail_ptr_count(self.geo.inode_size, d.xattr_len);
@@ -255,7 +278,9 @@ impl Ctx<'_> {
                 continue;
             }
             let cf = first + j as u64 * child_span;
-            if cf + child_span > from && self.free_tree(ino, gen_, c.addr[0], level - 1, cf, from)? {
+            if cf + child_span > from
+                && self.free_tree(ino, gen_, c.addr[0], level - 1, cf, from)?
+            {
                 self.set_ptr(
                     ino,
                     gen_,

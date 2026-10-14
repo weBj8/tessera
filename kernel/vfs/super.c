@@ -163,6 +163,8 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	s->token_server = tess_fs_ids(s->fs, s->fs_id);
 	/* Registered before taking any token so revokes can find it. */
 	tess_mount_register(s);
+	/* Every metadata unit is read and changed under its token. */
+	tess_fs_set_locking(s->fs, true);
 	err = tess_disks_open(s);
 	if (!err)
 		/* Mount replays the journal and marks the slot dirty. */

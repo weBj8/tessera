@@ -423,8 +423,17 @@ static void tess_recover_work(struct work_struct *w)
 {
 	struct tess_recover *r = container_of(w, struct tess_recover, work);
 	unsigned int tries = 0;
+	bool has_slot;
 	int err;
 
+	mutex_lock(&tm.lock);
+	has_slot = tess_node_has_slot(tm.node, r->fs_id, r->node);
+	mutex_unlock(&tm.lock);
+	if (!has_slot) {
+		/* No journal: nothing to replay. */
+		err = 0;
+		goto done;
+	}
 	if (!r->rebooted) {
 		/* Fence (§12.5): the failed node may write until its lease
 		 * runs out; add the longest leader overlap and I/O time. */
@@ -451,6 +460,7 @@ static void tess_recover_work(struct work_struct *w)
 	}
 	pr_info("tessera: journal of node %u in %16phN replayed, its tokens are released\n",
 		r->node, r->fs_id);
+done:
 	mutex_lock(&tm.lock);
 	tess_node_recovered(tm.node, r->fs_id, r->node);
 	tess_run_actions();
@@ -467,5 +477,49 @@ void tess_queue_recover(const struct tess_action *a)
 	memcpy(r->fs_id, a->fs_id, 16);
 	r->node = a->from;
 	r->rebooted = a->mode != 0;
+	queue_work(tm.svc_wq, &r->work);
+}
+
+/* ---- token reports for a new token server (§13.3) ------------------------ */
+
+struct tess_report {
+	struct work_struct work;
+	u32 from;
+	u64 xid;
+	u8 fs_id[16];
+};
+
+static void tess_report_work(struct work_struct *w)
+{
+	struct tess_report *r = container_of(w, struct tess_report, work);
+	struct tess_sb *s = tess_mount_get(r->fs_id);
+
+	if (s) {
+		/* Mount lock before tm.lock, as everywhere. */
+		tess_lock(s);
+		mutex_lock(&tm.lock);
+		tess_fs_tok_report(s->fs, tm.node, r->from, r->xid);
+		tess_run_actions();
+		mutex_unlock(&tm.lock);
+		tess_unlock(s);
+		tess_mount_put(s);
+	} else {
+		mutex_lock(&tm.lock);
+		tess_node_tok_report_none(tm.node, r->from, r->xid);
+		tess_run_actions();
+		mutex_unlock(&tm.lock);
+	}
+	kfree(r);
+}
+
+void tess_queue_report(const struct tess_action *a)
+{
+	struct tess_report *r = kzalloc(sizeof(*r), GFP_NOFS | __GFP_NOFAIL);
+
+	lockdep_assert_held(&tm.lock);
+	INIT_WORK(&r->work, tess_report_work);
+	r->from = a->from;
+	r->xid = a->xid;
+	memcpy(r->fs_id, a->fs_id, 16);
 	queue_work(tm.svc_wq, &r->work);
 }

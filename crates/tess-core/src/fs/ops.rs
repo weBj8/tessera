@@ -19,6 +19,7 @@ use super::dir::check_name;
 use super::geo::{Disk, Geometry, sysino};
 use super::jnl::Journal;
 use super::{Ctx, FsError, ftype_of};
+use tess_proto::types::{Mode, TokenKey};
 
 pub use super::dir::DirEntryOut;
 
@@ -133,6 +134,7 @@ pub struct Fs {
     jnl: Option<Journal>,
     queue: VecDeque<IoReq>,
     failed: bool,
+    locks: super::Locks,
     /// Recovery handle (§13.2): replay another node's log slot, nothing
     /// else.
     recover: bool,
@@ -183,6 +185,7 @@ impl Fs {
             jnl: None,
             queue: VecDeque::new(),
             failed: false,
+            locks: super::Locks::default(),
             recover: false,
         }
     }
@@ -236,7 +239,7 @@ impl Fs {
     pub fn mount(&mut self, now: Ts) -> Result<(), FsError> {
         let r = self.mount_steps(now);
         self.queue_reads();
-        if matches!(r, Err(e) if e != FsError::Need) {
+        if matches!(r, Err(e) if e != FsError::Need && e != FsError::NeedTok) {
             self.failed = true;
         }
         r
@@ -266,8 +269,15 @@ impl Fs {
                     self.sync()?;
                 }
                 Stage::Stats => {
-                    let free = self.run(|c| c.count_free())?;
-                    self.alloc.free_blocks = free;
+                    // A statistic: read without tokens, then forget what
+                    // was read untracked.
+                    let locking = core::mem::replace(&mut self.locks.enabled, false);
+                    let r = self.run(|c| c.count_free());
+                    self.locks.enabled = locking;
+                    if !matches!(r, Err(FsError::Need)) {
+                        self.cache.drop_clean();
+                    }
+                    self.alloc.free_blocks = r?;
                 }
                 Stage::Ready | Stage::Recovered => return Ok(()),
                 Stage::Unmounted => return Err(FsError::Stale),
@@ -489,6 +499,7 @@ impl Fs {
             geo,
             cache: &mut self.cache,
             alloc: &mut self.alloc,
+            locks: &mut self.locks,
             tx: Tx::default(),
         };
         let r = f(&mut c);
@@ -796,6 +807,37 @@ impl Fs {
         Ok(())
     }
 
+    /// Check metadata tokens (shared mounts): every operation then needs
+    /// the token of each unit it touches and fails with
+    /// [`FsError::NeedTok`] until the embedder acquired it (§8.1.1).
+    pub fn set_locking(&mut self, on: bool) {
+        self.locks.enabled = on;
+    }
+
+    /// The token the last operation stopped on.
+    pub fn want_tok(&mut self) -> Option<(TokenKey, Mode)> {
+        self.locks.want.take()
+    }
+
+    /// Mode in which this node now holds metadata token `key`. Going to
+    /// `Nl` drops the units it covers; that fails with `Inval` while they
+    /// are dirty (sync first).
+    pub fn tok_changed(&mut self, key: TokenKey, mode: Mode) -> Result<(), FsError> {
+        if mode == Mode::Nl {
+            self.cache.drop_key(&key)?;
+            self.locks.held.remove(&key);
+        } else {
+            self.locks.held.insert(key, mode);
+        }
+        Ok(())
+    }
+
+    /// Forget every metadata token (expel, unmount).
+    pub fn toks_lost(&mut self) {
+        self.locks.held.clear();
+        self.locks.want = None;
+    }
+
     /// Make replay of this node's journal a no-op (after [`Fs::sync`]):
     /// required before giving up the metadata token, since other nodes
     /// may then change what the newest commit group logged.
@@ -852,6 +894,7 @@ pub(super) fn init_record(c: &mut Ctx<'_>, ino: u64) -> Result<u32, FsError> {
         f.size = f.size.max((lb + 1) * c.geo.block_size() as u64);
         c.put_inode(sysino::INODE_FILE, &f)?;
         let (loc, _) = c.inode_loc(ino)?;
+        c.lock(c.rec_key(ino), Mode::Xw, loc)?;
         c.tx.create(loc, c.geo.sub_size() as usize, BlockType::Inode as u16);
         return Ok(1);
     }

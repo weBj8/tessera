@@ -27,7 +27,7 @@ use core::fmt::Write;
 
 use tess_core::net::{Action, Event, Node};
 use tess_core::svc::{Out, ServeOp, Services};
-use tess_core::tok::TOK_META;
+use tess_core::tok::{TOK_JNLTAB, TOK_META};
 use tess_proto::ctl::Membership;
 use tess_proto::types::TessErr;
 use tess_proto::types::{Mode, TokenKey};
@@ -70,10 +70,27 @@ pub const TESS_ACT_SERVE: u32 = 8;
 /// replay its journal ([`fs::tess_fs_open_recovery`]) after the lease wait
 /// unless `mode` is 1 (it rebooted), then call [`tess_node_recovered`].
 pub const TESS_ACT_RECOVER: u32 = 9;
+/// Node `from` (a new token server) asks for the tokens held in file
+/// system `fs_id`: answer `(from, xid)` with [`fs::tess_fs_tok_report`]
+/// or [`fs::tess_node_tok_report_none`].
+pub const TESS_ACT_REPORT: u32 = 10;
 
-/// Token key types (`key_type`).
+/// Token key types (`key_type`, with the 64-bit id `ino`).
+/// Whole-file-system metadata token (unused by the VFS since per-unit
+/// metadata tokens).
 pub const TESS_KEY_META: u32 = 1;
+/// Range token of file `ino`.
 pub const TESS_KEY_RANGE: u32 = 2;
+/// Inode record unit `ino` (`TokenKey::InodeRec`).
+pub const TESS_KEY_INOREC: u32 = 3;
+/// Metadata blocks owned by inode `ino` (`TokenKey::InodeObj`).
+pub const TESS_KEY_INOOBJ: u32 = 4;
+/// Allocation region `ino` of pool 0.
+pub const TESS_KEY_ALLOC: u32 = 5;
+/// Inode allocation region `ino`.
+pub const TESS_KEY_INOALLOC: u32 = 6;
+/// The journal table.
+pub const TESS_KEY_JNLTAB: u32 = 7;
 /// Token modes.
 pub const TESS_MODE_NL: u32 = 0;
 pub const TESS_MODE_RO: u32 = 1;
@@ -139,14 +156,29 @@ pub(crate) fn key(key_type: u32, ino: u64) -> Option<TokenKey> {
     match key_type {
         TESS_KEY_META => Some(TokenKey::FsGlobal { what: TOK_META }),
         TESS_KEY_RANGE => Some(TokenKey::Range { ino }),
+        TESS_KEY_INOREC => Some(TokenKey::InodeRec { unit: ino }),
+        TESS_KEY_INOOBJ => Some(TokenKey::InodeObj { ino }),
+        TESS_KEY_ALLOC => Some(TokenKey::AllocRegion {
+            pool: 0,
+            region: u32::try_from(ino).ok()?,
+        }),
+        TESS_KEY_INOALLOC => Some(TokenKey::InoRegion {
+            region: u32::try_from(ino).ok()?,
+        }),
+        TESS_KEY_JNLTAB => Some(TokenKey::FsGlobal { what: TOK_JNLTAB }),
         _ => None,
     }
 }
 
-fn key_c(k: &TokenKey) -> Option<(u32, u64)> {
+pub(crate) fn key_c(k: &TokenKey) -> Option<(u32, u64)> {
     match k {
         TokenKey::FsGlobal { what } if *what == TOK_META => Some((TESS_KEY_META, 0)),
+        TokenKey::FsGlobal { what } if *what == TOK_JNLTAB => Some((TESS_KEY_JNLTAB, 0)),
         TokenKey::Range { ino } => Some((TESS_KEY_RANGE, *ino)),
+        TokenKey::InodeRec { unit } => Some((TESS_KEY_INOREC, *unit)),
+        TokenKey::InodeObj { ino } => Some((TESS_KEY_INOOBJ, *ino)),
+        TokenKey::AllocRegion { pool: 0, region } => Some((TESS_KEY_ALLOC, u64::from(*region))),
+        TokenKey::InoRegion { region } => Some((TESS_KEY_INOALLOC, u64::from(*region))),
         _ => None,
     }
 }
@@ -243,8 +275,27 @@ pub unsafe extern "C" fn tess_node_set_membership(
     let Ok(m) = Membership::from_slice(b) else {
         return TESS_EINVAL;
     };
+    let before = n.svc.node().members();
     match n.svc.set_membership(m, now_ns) {
-        Ok(()) => 0,
+        Ok(()) => {
+            let after = n.svc.node().members();
+            let removed: Vec<u32> = before
+                .iter()
+                .filter(|(b, i)| after.iter().all(|(a, j)| a != b || i != j))
+                .map(|(b, _)| *b)
+                .collect();
+            let roles: Vec<tess_core::svc::FsRole> = n
+                .prepared
+                .iter()
+                .map(|p| tess_core::svc::FsRole {
+                    fs_id: p.fs_id,
+                    token_server: p.token_server,
+                    slot_nodes: p.slot_nodes.clone(),
+                })
+                .collect();
+            n.svc.update_roles(&roles, &removed);
+            0
+        }
         Err(TessErr::StaleEpoch) => TESS_ESTALE,
         Err(_) => TESS_EINVAL,
     }
@@ -325,7 +376,7 @@ pub unsafe extern "C" fn tess_node_listen_port(n: *const tess_node) -> u16 {
 pub unsafe extern "C" fn tess_node_tick(n: *mut tess_node, now_ns: u64) {
     // SAFETY: caller contract.
     if let Some(n) = unsafe { node(n) } {
-        n.svc.node_mut().tick(now_ns);
+        n.svc.tick(now_ns);
     }
 }
 
@@ -554,6 +605,12 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
             r.size = u64::from(len);
             n.held = d;
             data = true;
+        }
+        Out::Report { from, xid, fs_id } => {
+            r.kind = TESS_ACT_REPORT;
+            r.from = from;
+            r.xid = xid;
+            r.fs_id = fs_id;
         }
         Out::Recover {
             fs_id,
