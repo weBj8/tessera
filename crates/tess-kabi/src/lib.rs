@@ -17,9 +17,9 @@
 extern crate alloc;
 
 pub mod fs;
-pub mod svc;
 #[cfg(target_os = "none")]
 mod kernel;
+pub mod svc;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -28,9 +28,9 @@ use core::fmt::Write;
 use tess_core::net::{Action, Event, Node};
 use tess_core::svc::{Out, ServeOp, Services};
 use tess_core::tok::TOK_META;
-use tess_proto::types::{Mode, TokenKey};
 use tess_proto::ctl::Membership;
 use tess_proto::types::TessErr;
+use tess_proto::types::{Mode, TokenKey};
 use tess_proto::wire::Wire;
 
 /// Opaque per-module transport state.
@@ -66,6 +66,11 @@ pub const TESS_ACT_REVOKE: u32 = 7;
 /// [`tess_node_serve_reply`] to `(from, xid)`.
 pub const TESS_ACT_SERVE: u32 = 8;
 
+/// Node `from` failed holding tokens of file system `fs_id` served here:
+/// replay its journal ([`fs::tess_fs_open_recovery`]) after the lease wait
+/// unless `mode` is 1 (it rebooted), then call [`tess_node_recovered`].
+pub const TESS_ACT_RECOVER: u32 = 9;
+
 /// Token key types (`key_type`).
 pub const TESS_KEY_META: u32 = 1;
 pub const TESS_KEY_RANGE: u32 = 2;
@@ -87,6 +92,8 @@ pub const TESS_EIO: i32 = -5;
 /// Transient: the peer is down or the membership epoch is changing; retry.
 pub const TESS_EAGAIN: i32 = -11;
 pub const TESS_EBUSY: i32 = -16;
+/// A token holder failed and its journal is being recovered: retry.
+pub const TESS_ERECOVERING: i32 = -115;
 
 /// One unit of work for the C side. `data` stays valid until the next call
 /// on the same node.
@@ -120,7 +127,8 @@ pub(crate) fn errno(e: TessErr) -> i32 {
     match e {
         TessErr::Ok => 0,
         TessErr::Busy => TESS_EBUSY,
-        TessErr::Shutdown | TessErr::StaleEpoch | TessErr::Recovering => TESS_EAGAIN,
+        TessErr::Recovering => TESS_ERECOVERING,
+        TessErr::Shutdown | TessErr::StaleEpoch => TESS_EAGAIN,
         TessErr::NotServed => -19,
         _ => TESS_EIO,
     }
@@ -235,9 +243,63 @@ pub unsafe extern "C" fn tess_node_set_membership(
     let Ok(m) = Membership::from_slice(b) else {
         return TESS_EINVAL;
     };
-    match n.svc.node_mut().set_membership(m, now_ns) {
+    match n.svc.set_membership(m, now_ns) {
         Ok(()) => 0,
         Err(TessErr::StaleEpoch) => TESS_ESTALE,
+        Err(_) => TESS_EINVAL,
+    }
+}
+
+/// The journal of `node` in file system `fs_id` was replayed: release its
+/// tokens.
+///
+/// # Safety
+/// `n` must be live; `fs_id` readable for 16 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_recovered(n: *mut tess_node, fs_id: *const u8, node_id: u32) {
+    // SAFETY: caller contract.
+    if let (Some(n), Some(f)) = (unsafe { node(n) }, unsafe { id16(fs_id) }) {
+        n.svc.recovered(f, node_id);
+    }
+}
+
+/// Whether `node_id` is a member of the current view (NSD-server fencing,
+/// §12.6).
+///
+/// # Safety
+/// `n` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_is_member(n: *const tess_node, node_id: u32) -> bool {
+    // SAFETY: caller contract.
+    unsafe { n.as_ref() }.is_some_and(|n| n.svc.node().is_member(node_id))
+}
+
+/// Decode a Wire-encoded `Lease` (`SET_LEASE`): time left and lease
+/// duration in milliseconds.
+///
+/// # Safety
+/// `blob` readable for `len` bytes; outputs writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_lease_parse(
+    blob: *const u8,
+    len: usize,
+    valid_ms: *mut u32,
+    lease_ms: *mut u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    match tess_proto::ctl::Lease::from_slice(unsafe { slice(blob, len) }) {
+        Ok(l) => {
+            // SAFETY: caller contract.
+            unsafe {
+                if let Some(v) = valid_ms.as_mut() {
+                    *v = l.valid_ms;
+                }
+                if let Some(v) = lease_ms.as_mut() {
+                    *v = l.lease_ms;
+                }
+            }
+            0
+        }
         Err(_) => TESS_EINVAL,
     }
 }
@@ -316,7 +378,9 @@ pub unsafe extern "C" fn tess_node_recv(
     // SAFETY: caller contract.
     if let Some(n) = unsafe { node(n) } {
         // SAFETY: caller contract.
-        n.svc.node_mut().on_recv(conn, unsafe { slice(data, len) }, now_ns);
+        n.svc
+            .node_mut()
+            .on_recv(conn, unsafe { slice(data, len) }, now_ns);
     }
 }
 
@@ -491,6 +555,16 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
             n.held = d;
             data = true;
         }
+        Out::Recover {
+            fs_id,
+            node,
+            rebooted,
+        } => {
+            r.kind = TESS_ACT_RECOVER;
+            r.fs_id = fs_id;
+            r.from = node;
+            r.mode = u32::from(rebooted);
+        }
     }
     if data {
         r.data = n.held.as_ptr();
@@ -527,19 +601,23 @@ impl core::fmt::Display for Show<'_> {
                 epoch,
                 local,
                 members,
-            } => write!(
-                f,
-                "membership epoch {epoch}: local node {local}, {members} members"
-            ),
+            } => {
+                write!(
+                    f,
+                    "membership epoch {epoch}: local node {local}, {members} members"
+                )
+            }
             Event::PeerUp {
                 node,
                 boot_id,
                 proto,
-            } => write!(
-                f,
-                "peer {node} up (proto {proto}, boot {})",
-                Hex(boot_id.get(..4).unwrap_or(&[]))
-            ),
+            } => {
+                write!(
+                    f,
+                    "peer {node} up (proto {proto}, boot {})",
+                    Hex(boot_id.get(..4).unwrap_or(&[]))
+                )
+            }
             Event::PeerDown { node } => write!(f, "peer {node} down"),
             Event::ProtoError { conn, err } => {
                 write!(f, "connection {conn}: protocol error: {err}")

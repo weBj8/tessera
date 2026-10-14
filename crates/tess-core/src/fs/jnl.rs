@@ -15,8 +15,7 @@ use alloc::vec::Vec;
 
 use tess_format::addr::DiskAddr;
 use tess_format::jnl::{
-    LogPageHeader, LogRecord, MAX_FRAG, PageWriter, REC_HDR, page_flags,
-    parse_page, rec_flags,
+    LogPageHeader, LogRecord, MAX_FRAG, PageWriter, REC_HDR, page_flags, parse_page, rec_flags,
 };
 use tess_format::{LOG_PAGE_SIZE, Writer};
 
@@ -36,6 +35,9 @@ pub struct Journal {
     /// LSN seq of the next record.
     seq: u64,
     wrap: u32,
+    /// The newest group on disk is an empty checkpoint group: replay of
+    /// this journal is a no-op.
+    checkpointed: bool,
 }
 
 /// A record reassembled from page fragments.
@@ -54,7 +56,22 @@ impl Journal {
             head: 0,
             seq: 1,
             wrap: 0,
+            checkpointed: false,
         }
+    }
+
+    /// Write an empty commit group after the last one, so that replaying
+    /// this journal applies nothing. Needed before other nodes may change
+    /// the metadata this node logged (metadata token given up, §13.2):
+    /// replaying an older group would revert their changes. Returns no I/O
+    /// if the journal is already checkpointed.
+    pub fn checkpoint(&mut self, geo: &Geometry) -> Result<Vec<IoReq>, FsError> {
+        if self.checkpointed {
+            return Ok(Vec::new());
+        }
+        let out = self.commit(geo, core::iter::empty())?;
+        self.checkpointed = true;
+        Ok(out)
     }
 
     /// LSN seq the next record will get.
@@ -97,7 +114,12 @@ impl Journal {
     /// Scan the journal: position the writer after the newest page and
     /// return the I/O replaying every complete group not yet known to be
     /// applied (only if `replay`). Journal pages are dropped from the cache.
-    pub fn scan(&mut self, geo: &Geometry, cache: &mut Cache, replay: bool) -> Result<Vec<IoReq>, FsError> {
+    pub fn scan(
+        &mut self,
+        geo: &Geometry,
+        cache: &mut Cache,
+        replay: bool,
+    ) -> Result<Vec<IoReq>, FsError> {
         self.load(geo, cache)?;
         let n = self.n_pages();
         let mut hdrs: Vec<Option<LogPageHeader>> = Vec::new();
@@ -131,6 +153,9 @@ impl Journal {
             }
             let recs = self.reassemble(geo, cache, first, ni)?;
             let last_lsn = recs.iter().map(|r| r.lsn).max().unwrap_or(nh.seq);
+            self.checkpointed = !recs
+                .iter()
+                .any(|r| r.lsn >= nh.tail_lsn && r.kind == tess_format::jnl::kind::BLOCK_IMAGE);
             if replay {
                 out = Self::replay(geo, &recs, nh.tail_lsn)?;
             }
@@ -144,7 +169,13 @@ impl Journal {
         Ok(out)
     }
 
-    fn reassemble(&self, geo: &Geometry, cache: &mut Cache, first: u64, last: u64) -> Result<Vec<Rec>, FsError> {
+    fn reassemble(
+        &self,
+        geo: &Geometry,
+        cache: &mut Cache,
+        first: u64,
+        last: u64,
+    ) -> Result<Vec<Rec>, FsError> {
         let n = self.n_pages();
         let mut recs = Vec::new();
         let mut partial: Option<Rec> = None;
@@ -245,6 +276,7 @@ impl Journal {
         self.head = b.head;
         self.wrap = b.wrap;
         self.seq = lsn + 1;
+        self.checkpointed = false;
         let mut out = Vec::new();
         for (i, data) in b.pages {
             out.push(IoReq::Write {
@@ -313,7 +345,8 @@ impl Pages {
             self.wrap += 1;
         }
         let mut buf = Vec::new();
-        buf.try_reserve_exact(LOG_PAGE_SIZE).map_err(|_| FsError::NoSpace)?;
+        buf.try_reserve_exact(LOG_PAGE_SIZE)
+            .map_err(|_| FsError::NoSpace)?;
         buf.resize(LOG_PAGE_SIZE, 0);
         PageWriter::new(&mut buf)?;
         self.pages.push((self.head, buf));

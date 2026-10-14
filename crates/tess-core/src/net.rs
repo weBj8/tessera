@@ -33,6 +33,10 @@ pub type ConnId = u64;
 
 /// Interval between `Ping`s on an idle `Up` peer and between dial attempts.
 pub const PING_INTERVAL_NS: u64 = 1_000_000_000;
+/// A connected peer silent this long (no frame, not even a ping reply) is
+/// treated as down: its connection is dropped and calls to it fail, so
+/// callers do not wait on a frozen or partitioned node.
+pub const PEER_TIMEOUT_NS: u64 = 5_000_000_000;
 pub const RECONNECT_NS: u64 = 1_000_000_000;
 /// A connection that has not completed `Hello` within this time is closed.
 pub const HELLO_TIMEOUT_NS: u64 = 2_000_000_000;
@@ -125,6 +129,8 @@ struct Peer {
     rtt_ns: u64,
     next_dial_ns: u64,
     last_ping_ns: u64,
+    /// Last time anything arrived from the peer.
+    last_recv_ns: u64,
 }
 
 /// One node's transport and membership state.
@@ -169,6 +175,19 @@ impl Node {
 
     pub fn epoch(&self) -> u64 {
         self.view.as_ref().map_or(0, |v| v.epoch)
+    }
+
+    /// `(node, incarnation)` of every member of the current view.
+    pub fn members(&self) -> Vec<(NodeId, u32)> {
+        self.view
+            .as_ref()
+            .map(|v| v.members.iter().map(|m| (m.node, m.incarnation)).collect())
+            .unwrap_or_default()
+    }
+
+    /// Whether `node` is a member of the current view.
+    pub fn is_member(&self, node: NodeId) -> bool {
+        self.view.as_ref().is_some_and(|v| v.member(node).is_some())
     }
 
     /// Next action for the embedder, in emission order.
@@ -217,7 +236,7 @@ impl Node {
                     }
                     self.mark_down(mem.node);
                 }
-                Some(_) => {}
+                Some(p) => p.member = mem.clone(),
                 None => {
                     self.peers.insert(
                         mem.node,
@@ -230,6 +249,7 @@ impl Node {
                             rtt_ns: 0,
                             next_dial_ns: 0,
                             last_ping_ns: 0,
+                            last_recv_ns: 0,
                         },
                     );
                 }
@@ -266,6 +286,12 @@ impl Node {
                 continue;
             };
             match p.state {
+                PeerState::Up if now_ns.saturating_sub(p.last_recv_ns) >= PEER_TIMEOUT_NS => {
+                    match p.conn {
+                        Some(c) => self.drop_conn(c),
+                        None => self.mark_down(n),
+                    }
+                }
                 PeerState::Down if n > local && now_ns >= p.next_dial_ns => self.dial(n),
                 PeerState::Up if now_ns.saturating_sub(p.last_ping_ns) >= PING_INTERVAL_NS => {
                     self.ping(n)
@@ -326,6 +352,12 @@ impl Node {
             return;
         }
         c.rx.extend_from_slice(data);
+        if let Some(n) = c.peer
+            && let Some(p) = self.peers.get_mut(&n)
+            && p.conn == Some(conn)
+        {
+            p.last_recv_ns = now_ns;
+        }
         loop {
             let Some(c) = self.conns.get_mut(&conn) else {
                 return;
@@ -380,7 +412,14 @@ impl Node {
     /// Send a request with an encoded `body` (plus extensions) to `dst`,
     /// which may be this node. The reply arrives as [`Action::Reply`] with
     /// the returned xid.
-    pub fn call(&mut self, dst: NodeId, service: Svc, op: u16, body: &[u8], bulk: &[u8]) -> Result<u64, TessErr> {
+    pub fn call(
+        &mut self,
+        dst: NodeId,
+        service: Svc,
+        op: u16,
+        body: &[u8],
+        bulk: &[u8],
+    ) -> Result<u64, TessErr> {
         let local = self.local().ok_or(TessErr::Shutdown)?;
         let xid = self.next_xid;
         self.next_xid += 1;
@@ -419,7 +458,16 @@ impl Node {
     /// an `ErrInfo`. Replies to peers that went down are dropped (their
     /// caller fails the call).
     #[allow(clippy::too_many_arguments)]
-    pub fn reply(&mut self, to: NodeId, xid: u64, service: Svc, op: u16, status: TessErr, body: &[u8], bulk: &[u8]) {
+    pub fn reply(
+        &mut self,
+        to: NodeId,
+        xid: u64,
+        service: Svc,
+        op: u16,
+        status: TessErr,
+        body: &[u8],
+        bulk: &[u8],
+    ) {
         let Some(local) = self.local() else { return };
         let err_body;
         let (body, bulk) = if status == TessErr::Ok {
@@ -447,7 +495,12 @@ impl Node {
             }
             return;
         }
-        let Some(conn) = self.peers.get(&to).filter(|p| p.state == PeerState::Up).and_then(|p| p.conn) else {
+        let Some(conn) = self
+            .peers
+            .get(&to)
+            .filter(|p| p.state == PeerState::Up)
+            .and_then(|p| p.conn)
+        else {
             return;
         };
         let mut h = RpcHeader::new(Kind::Reply, service, op, xid, local, to);
@@ -523,7 +576,9 @@ impl Node {
             return;
         }
         match h.kind {
-            Kind::Request if h.mem_epoch < self.epoch() => self.reply_err(conn, h, TessErr::StaleEpoch),
+            Kind::Request if h.mem_epoch < self.epoch() => {
+                self.reply_err(conn, h, TessErr::StaleEpoch)
+            }
             Kind::Request => self.actions.push_back(Action::Request(Request {
                 from: peer,
                 xid: h.xid,
@@ -605,6 +660,7 @@ impl Node {
             p.boot_id = boot_id;
             p.proto = proto;
             p.last_ping_ns = now;
+            p.last_recv_ns = now;
             self.event(Event::PeerUp {
                 node: n,
                 boot_id,
@@ -627,7 +683,12 @@ impl Node {
             }
         }
         // Calls to the peer can no longer be answered.
-        let failed: Vec<u64> = self.calls.iter().filter(|(_, d)| **d == n).map(|(x, _)| *x).collect();
+        let failed: Vec<u64> = self
+            .calls
+            .iter()
+            .filter(|(_, d)| **d == n)
+            .map(|(x, _)| *x)
+            .collect();
         for xid in failed {
             self.calls.remove(&xid);
             self.actions.push_back(Action::Reply {

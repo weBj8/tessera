@@ -73,6 +73,9 @@ void tess_run_actions(void)
 		case TESS_ACT_REVOKE:
 			tess_queue_revoke(&a);
 			break;
+		case TESS_ACT_RECOVER:
+			tess_queue_recover(&a);
+			break;
 		}
 	}
 	/* The listening port follows the installed view. */
@@ -83,6 +86,53 @@ void tess_run_actions(void)
 		if (tess_tcp_listen(port))
 			pr_err("tessera: cannot listen on port %u\n", port);
 	}
+}
+
+/* ---- disk lease (§12.5) ------------------------------------------------- */
+
+/* I/O waits this long for a lease renewal before it fails. */
+#define TESS_LEASE_WAIT (30 * HZ)
+
+static bool lease_valid(void)
+{
+	return ktime_get_ns() < (u64)atomic64_read(&tm.lease_until);
+}
+
+int tess_lease_wait(void)
+{
+	if (likely(lease_valid()))
+		return 0;
+	wait_event_timeout(tm.lease_wq, lease_valid(), TESS_LEASE_WAIT);
+	if (lease_valid())
+		return 0;
+	pr_err_ratelimited("tessera: no disk lease, failing I/O\n");
+	return -EIO;
+}
+
+void tess_set_lease(u32 valid_ms)
+{
+	atomic64_set(&tm.lease_until,
+		     ktime_get_ns() + (u64)valid_ms * NSEC_PER_MSEC);
+	wake_up_all(&tm.lease_wq);
+}
+
+void tess_expel(void)
+{
+	struct tess_sb *s;
+
+	/* No I/O from here on until tesserad grants a new lease. */
+	atomic64_set(&tm.lease_until, 0);
+	mutex_lock(&tm.mounts_lock);
+	list_for_each_entry(s, &tm.mounts, list) {
+		WRITE_ONCE(s->expelled, true);
+		tess_lock(s);
+		tess_fs_expel(s->fs);
+		tess_unlock(s);
+		pr_err("tessera: node expelled, file system %16phN fails all operations\n",
+		       s->fs_id);
+	}
+	mutex_unlock(&tm.mounts_lock);
+	wake_up_all(&tm.lease_wq);
 }
 
 static void tess_tick(struct work_struct *w)
@@ -107,6 +157,8 @@ static int __init tessera_init(void)
 	init_rwsem(&tm.served_sem);
 	mutex_init(&tm.mounts_lock);
 	INIT_LIST_HEAD(&tm.mounts);
+	atomic64_set(&tm.lease_until, 0);
+	init_waitqueue_head(&tm.lease_wq);
 	INIT_DELAYED_WORK(&tm.tick, tess_tick);
 	tess_tcp_init();
 	get_random_bytes(boot_id, sizeof(boot_id));

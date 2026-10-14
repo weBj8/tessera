@@ -60,6 +60,10 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+fn is_zero(v: &u32) -> bool {
+    *v == 0
+}
+
 /// A labelled disk (§6.1). The full design gives an NSD an ordered server
 /// list; this build has exactly one server, the node the disk is attached
 /// to.
@@ -116,6 +120,9 @@ pub struct NodeConfig {
     /// the membership pushed to the modules until it rejoins.
     #[serde(default, skip_serializing_if = "is_false")]
     pub down: bool,
+    /// Bumped on every rejoin after `down` (§12.7).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub incarnation: u32,
     /// Admin port of `tesserad` (default 1192).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_port: Option<u16>,
@@ -125,7 +132,10 @@ impl NodeConfig {
     /// Admin endpoint of the node's `tesserad` (same address as the data
     /// network in this build).
     pub fn admin(&self) -> SocketAddrV4 {
-        SocketAddrV4::new(*self.data.ip(), self.admin_port.unwrap_or(crate::proto::ADMIN_PORT))
+        SocketAddrV4::new(
+            *self.data.ip(),
+            self.admin_port.unwrap_or(crate::proto::ADMIN_PORT),
+        )
     }
 }
 
@@ -207,7 +217,9 @@ impl ClusterConfig {
             return Err(invalid("epoch must be at least 1"));
         }
         if self.params.lease_ms < 1000 || self.params.failure_ms < self.params.lease_ms + 1000 {
-            return Err(invalid("params: need lease_ms >= 1000 and failure_ms >= lease_ms + 1000"));
+            return Err(invalid(
+                "params: need lease_ms >= 1000 and failure_ms >= lease_ms + 1000",
+            ));
         }
         let mut ids = BTreeSet::new();
         let mut names = BTreeSet::new();
@@ -237,10 +249,16 @@ impl ClusterConfig {
                 return Err(invalid(format!("empty or duplicate NSD {:?}", d.name)));
             }
             if !names.contains(d.server.as_str()) {
-                return Err(invalid(format!("NSD {} has unknown server {}", d.name, d.server)));
+                return Err(invalid(format!(
+                    "NSD {} has unknown server {}",
+                    d.name, d.server
+                )));
             }
             if !d.device.starts_with('/') {
-                return Err(invalid(format!("NSD {} device must be an absolute path", d.name)));
+                return Err(invalid(format!(
+                    "NSD {} device must be an absolute path",
+                    d.name
+                )));
             }
         }
         let mut fs_names = BTreeSet::new();
@@ -248,10 +266,16 @@ impl ClusterConfig {
         for f in &self.filesystems {
             parse_hex16(&f.id)?;
             if f.name.is_empty() || f.name.len() > 64 || !fs_names.insert(f.name.as_str()) {
-                return Err(invalid(format!("bad or duplicate file system name {:?}", f.name)));
+                return Err(invalid(format!(
+                    "bad or duplicate file system name {:?}",
+                    f.name
+                )));
             }
             if f.disks.is_empty() || f.log_slots == 0 {
-                return Err(invalid(format!("file system {} needs disks and log slots", f.name)));
+                return Err(invalid(format!(
+                    "file system {} needs disks and log slots",
+                    f.name
+                )));
             }
             if !names.contains(f.token_server.as_str()) {
                 return Err(invalid(format!(
@@ -261,7 +285,10 @@ impl ClusterConfig {
             }
             for d in &f.disks {
                 if !nsd_names.contains(d.as_str()) || !used.insert(d.as_str()) {
-                    return Err(invalid(format!("file system {}: unknown or shared NSD {d}", f.name)));
+                    return Err(invalid(format!(
+                        "file system {}: unknown or shared NSD {d}",
+                        f.name
+                    )));
                 }
             }
         }
@@ -297,6 +324,7 @@ impl ClusterConfig {
             data,
             quorum,
             down: false,
+            incarnation: 0,
             admin_port: None,
         });
         next.nodes.sort_by_key(|n| n.id);
@@ -380,7 +408,11 @@ impl ClusterConfig {
             disks.push(CtlDisk {
                 index: i as u32 + 1,
                 nsd_id: parse_hex16(&d.id)?,
-                dev: Bytes(if &d.server == me { d.device.clone().into_bytes() } else { Vec::new() }),
+                dev: Bytes(if &d.server == me {
+                    d.device.clone().into_bytes()
+                } else {
+                    Vec::new()
+                }),
                 server: self.node_id(&d.server)?,
             });
         }
@@ -393,9 +425,15 @@ impl ClusterConfig {
             node_pos: pos as u32,
             n_nodes: self.nodes.len() as u32,
             disks,
-            slot_nodes: self.nodes.iter().take(f.log_slots as usize).map(|n| n.id).collect(),
+            slot_nodes: self
+                .nodes
+                .iter()
+                .take(f.log_slots as usize)
+                .map(|n| n.id)
+                .collect(),
         };
-        p.check().map_err(|_| invalid(format!("file system {} is not mountable", f.name)))?;
+        p.check()
+            .map_err(|_| invalid(format!("file system {} is not mountable", f.name)))?;
         Ok(p)
     }
 
@@ -428,6 +466,7 @@ impl ClusterConfig {
                     ipv4: n.data.ip().octets(),
                     port: n.data.port(),
                 },
+                incarnation: n.incarnation,
             })
             .collect();
         members.sort_by_key(|m| m.node);
@@ -511,8 +550,13 @@ mod tests {
                 .is_err()
         );
         assert!(
-            c.add_node(None, "tessera-1", parse_endpoint("10.0.0.1").unwrap(), false)
-                .is_err()
+            c.add_node(
+                None,
+                "tessera-1",
+                parse_endpoint("10.0.0.1").unwrap(),
+                false
+            )
+            .is_err()
         );
         assert!(
             c.add_node(None, "x", parse_endpoint("10.88.0.11").unwrap(), false)
@@ -536,14 +580,17 @@ mod tests {
             disks: vec!["d1".into()],
         })
         .unwrap();
-        assert!(c.add_fs(FsConfig {
-            name: "fs1".into(),
-            id: hex(&[3; 16]),
-            log_slots: 3,
-            token_server: "tessera-1".into(),
-            disks: vec!["d1".into()],
-        })
-        .is_err(), "NSD already used");
+        assert!(
+            c.add_fs(FsConfig {
+                name: "fs1".into(),
+                id: hex(&[3; 16]),
+                log_slots: 3,
+                token_server: "tessera-1".into(),
+                disks: vec!["d1".into()],
+            })
+            .is_err(),
+            "NSD already used"
+        );
         let f = c.filesystems[0].clone();
         let p1 = c.mount_prepare(&f, 1).unwrap();
         assert_eq!(p1.disks[0].dev.0, b"/dev/sdb");

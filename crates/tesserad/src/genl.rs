@@ -21,6 +21,8 @@ pub enum Cmd {
     MountPrepare = 3,
     Mkfs = 4,
     SetNsds = 5,
+    SetLease = 6,
+    Expel = 7,
 }
 impl neli::consts::genl::Cmd for Cmd {}
 
@@ -38,6 +40,8 @@ const _: () = assert!(
         && genl::CMD_MOUNT_PREPARE == 3
         && genl::CMD_MKFS == 4
         && genl::CMD_SET_NSDS == 5
+        && genl::CMD_SET_LEASE == 6
+        && genl::CMD_EXPEL == 7
 );
 const _: () = assert!(genl::ATTR_BLOB == 1);
 
@@ -109,6 +113,18 @@ impl Module {
     /// Format a file system; returns when all writes are durable.
     pub fn mkfs(&self, m: &MkfsReq) -> Result<(), Err> {
         self.call(Cmd::Mkfs, Some(m.to_vec()?))?;
+        Ok(())
+    }
+
+    /// Renew the disk lease (§12.5).
+    pub fn set_lease(&self, l: &tess_proto::ctl::Lease) -> Result<(), Err> {
+        self.call(Cmd::SetLease, Some(l.to_vec()?))?;
+        Ok(())
+    }
+
+    /// The node was declared failed: fail every mount (§13.7).
+    pub fn expel(&self) -> Result<(), Err> {
+        self.call(Cmd::Expel, None)?;
         Ok(())
     }
 

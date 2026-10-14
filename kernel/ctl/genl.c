@@ -21,6 +21,8 @@ enum {
 	TESS_CMD_MOUNT_PREPARE,
 	TESS_CMD_MKFS,
 	TESS_CMD_SET_NSDS,
+	TESS_CMD_SET_LEASE,
+	TESS_CMD_EXPEL,
 };
 
 enum {
@@ -74,6 +76,28 @@ static int tess_set_nsds(struct sk_buff *skb, struct genl_info *info)
 	err = tess_node_set_nsds(tm.node, nla_data(a), nla_len(a));
 	mutex_unlock(&tm.lock);
 	return err ? err : tess_served_reopen();
+}
+
+static int tess_set_lease_cmd(struct sk_buff *skb, struct genl_info *info)
+{
+	struct nlattr *a = info->attrs[TESS_A_BLOB];
+	u32 valid, lease;
+	int err;
+
+	if (!a)
+		return -EINVAL;
+	err = tess_lease_parse(nla_data(a), nla_len(a), &valid, &lease);
+	if (err)
+		return err;
+	WRITE_ONCE(tm.lease_ms, lease);
+	tess_set_lease(valid);
+	return 0;
+}
+
+static int tess_expel_cmd(struct sk_buff *skb, struct genl_info *info)
+{
+	tess_expel();
+	return 0;
 }
 
 /* Format a file system through this node's disk access paths. */
@@ -168,6 +192,16 @@ static const struct genl_small_ops tess_ops[] = {
 		.doit = tess_set_nsds,
 		.flags = GENL_ADMIN_PERM,
 	},
+	{
+		.cmd = TESS_CMD_SET_LEASE,
+		.doit = tess_set_lease_cmd,
+		.flags = GENL_ADMIN_PERM,
+	},
+	{
+		.cmd = TESS_CMD_EXPEL,
+		.doit = tess_expel_cmd,
+		.flags = GENL_ADMIN_PERM,
+	},
 };
 
 static struct genl_family tess_family = {
@@ -178,7 +212,7 @@ static struct genl_family tess_family = {
 	.module = THIS_MODULE,
 	.small_ops = tess_ops,
 	.n_small_ops = ARRAY_SIZE(tess_ops),
-	.resv_start_op = TESS_CMD_SET_NSDS + 1,
+	.resv_start_op = TESS_CMD_EXPEL + 1,
 };
 
 int tess_genl_init(void)

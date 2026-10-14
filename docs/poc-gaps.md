@@ -19,7 +19,6 @@ Format: `ID` · area · what is missing or wrong → what the design requires (�
 ### Configuration and membership
 
 - **G2** · join: a node joins when the leader first contacts it as a learner and names its host; there is no version check or credential exchange (§12.3).
-- **G3** · membership: every configured node is always a member. There are no leases, no heartbeat-driven failure detection and no expel, and quorum is never checked. Required: lease-based membership, failure detection and expel (§12.5–12.7).
 - **G4** · membership epoch: this is just the config file's `epoch` counter, with no separate role epoch. Required: membership and role epochs from the config store (§12.7).
 - **G5** · tesserad: node identity comes from `/var/lib/tessera/node.toml` and module updates follow committed changes, but the module itself is still polled every second to notice a reload (no module event channel, §12.8).
 - **G6** · tesserad lifecycle: no systemd unit or packaging is shipped. The harness starts it with `systemd-run`.
@@ -42,7 +41,7 @@ Format: `ID` · area · what is missing or wrong → what the design requires (�
 
 ### Testing
 
-- **G17** · harness: the VM harness only checks that a full mesh comes up. Node restart, module reload, network partition and epoch-change scenarios run only in the in-memory unit tests (`tess-core/tests/net.rs`), not on the VMs (§23.3).
+- **G17** · harness: on the VMs the harness checks mesh formation, the shared file system, and one failure scenario: a diskless client cut off the network. Node reboot, module reload, NSD-server failure, token-server failure and repeated partitions run only in the unit tests, or not at all (§23.3).
 - **G18** · CI: the VM harness is not wired into CI. It runs manually from a workstation against `root@10.4.0.5`.
 
 ## Step 2: single-node file system
@@ -64,7 +63,7 @@ Format: `ID` · area · what is missing or wrong → what the design requires (�
 - **G28** · VFS: xattrs/ACLs, `fiemap`, `tmpfile`, `RENAME_WHITEOUT` and `export_operations` are missing. `dentry_operations` only revalidate against the metadata token generation (§10.2). Symlink targets longer than the inode tail take a whole block (no fragments, G21).
 - **G29** · data path: PAGE_SIZE folios, synchronous one-page bios per folio for both read and writeback, and no readahead, write-behind, large folios, direct I/O or mmap write-protection logic (§10.3–10.8).
 - **G30** · locking: one per-mount mutex serializes every core call and all metadata I/O, which runs synchronously under it. Design: per-inode state and token-protected concurrency with async I/O completions (§E.2, §10.12).
-- **G31** · mount API: `MOUNT_PREPARE` comes from `tesserad`/`tess` and the VFS mount drives the core directly. `MOUNT_COMMIT`, `UMOUNT`, `SET_ROLES`, `SET_LEASE` and log-slot assignment by the FSM do not exist. The log slot is the node's position in node-id order (§K.3, §12.8).
+- **G31** · mount API: `MOUNT_PREPARE` comes from `tesserad`/`tess` and the VFS mount drives the core directly. `MOUNT_COMMIT`, `UMOUNT`, `SET_ROLES` and log-slot assignment by the FSM do not exist. The log slot is the node's position in node-id order (§K.3, §12.8).
 - **G32** · error handling: any metadata I/O error marks the mount failed (no more changes), with no read-only remount, FS panic event or withdraw (§E.4, §F).
 - **G33** · `MKFS` runs synchronously inside the genetlink handler. Formatting very large disks blocks the netlink socket for the duration.
 - **G34** · NSD access: a disk must be local to the mounting node in this step, opened by path with `BLK_OPEN_WRITE`. There is no exclusive holder, no device discovery by label scan, no multipath (§6.1, §11.5).
@@ -81,14 +80,14 @@ Format: `ID` · area · what is missing or wrong → what the design requires (�
 - **G37** · token granularity: one metadata token per file system (`FsGlobal{1}`) covers every metadata block, and one whole-file range token covers each file. Any metadata change on one node therefore revokes every other node's metadata cache, so concurrent creates in different directories serialize cluster-wide. Required: per-object keys (`Inode` with rs/ws/rx/xw, `DirBlock`/`DirName`, `AllocRegion`, `InoRegion`), byte-range tokens with required/desired ranges, and the metanode for shared writers (§8.1, §8.4, §8.6).
 - **G38** · token server: a single TS node per file system, named in the configuration file, with no partitions, no rebuild via `TokReport` after TS failure, no per-key FIFO tickets (a 100 ms post-grant grace is the only anti-livelock measure), no memory cap or `TokShrink`, and no epoch checks on grants (§8.3, §13.3).
 - **G39** · revoke handling: a metadata revoke commits the whole journal and drops the whole metadata cache, with no token-with-data hand-off (§8.2.4). Revoke deadlines and `TokTimeoutReport` escalation are not implemented. A holder that never answers blocks the requester for 60 s per call and up to 30 s of retries.
-- **G40** · recovery: a node that dies holding tokens is forgotten by the TS only when it comes back with a new boot id. There is no journal replay of a failed node by another node, no fencing and no expel, and its tokens block others until it returns (§13).
 - **G49** · config store: the Raft log and snapshots are plain files under `/var/lib/tessera/raft` (not `redb`); reads always go to the leader (no follower read-index or leased reads); the admin network is the data network address on port 1192 and is unauthenticated (G7) (§12.2).
+- **G50** · failure handling (§12.3–12.7, §13): the config store leader declares a node failed after `failure_ms` without messages from its daemon, but the transport's own peer timeout (5 s) is fixed. Leases rely on the node's monotonic clock: a VM paused by its hypervisor does not see time pass, so after it resumes its lease can look valid for up to `lease_ms`. Disks it reaches through the NSD protocol are fenced (servers refuse non-members), a disk local to it is not (no SCSI persistent reservations). Recovery replays only a failed node's journal; it does not rebuild the token server's state (G38) or take over its disks (G44). The token server waits `lease_ms + 4 s` before replaying instead of the exact lease end of the node.
 - **G48** · advisory locks: `fcntl`/`flock` locks are node-local (the VFS default); there is no `Flock` token or lock home (§10.10).
 - **G42** · data path coherence: reads and writes hold the range token for the whole syscall, and readahead is off. A revoke invalidates the whole file's page cache (§10.3, §10.4).
 
 ### NSD protocol
 
-- **G43** · NSD serving: synchronous bios in a work item per request, no per-NSD queues, no elevator or coalescing, no NSD buffer pool and no zero-copy. Requests are capped at 1 MiB. There is no server-side epoch fencing and only one server per NSD (§11.5).
+- **G43** · NSD serving: synchronous bios in a work item per request, no per-NSD queues, no elevator or coalescing, no NSD buffer pool and no zero-copy. Requests are capped at 1 MiB. There is only one server per NSD (§11.5).
 - **G44** · NSD failover: calls to a down server are retried for 30 s and then fail with EIO. There is no next-server failover and no disk state change (`down`/`recovering`, §6.4, §11.5).
 - **G45** · `SET_NSDS` opens served devices by path, not exclusively, with no label check on the server side (§6.1).
 

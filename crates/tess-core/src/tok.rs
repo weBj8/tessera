@@ -10,7 +10,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use tess_proto::catalog::Body;
-use tess_proto::msg::{TokAcquire, TokGrant, TokRelinquish, TokReq, TokResult, TokRevoke, TokRevokeReply};
+use tess_proto::msg::{
+    TokAcquire, TokGrant, TokRelinquish, TokReq, TokResult, TokRevoke, TokRevokeReply,
+};
 use tess_proto::types::{Epochs, Mode, NodeId, Range64, TessErr, TokenKey};
 
 /// `FsGlobal` key protecting all metadata of a file system in this build
@@ -70,6 +72,10 @@ struct KeyState {
 pub struct TokServer {
     fss: BTreeMap<[u8; 16], BTreeMap<TokenKey, KeyState>>,
     next_ticket: u64,
+    /// Failed nodes per file system whose journal is being recovered:
+    /// their tokens stay, and conflicting requests are denied with
+    /// `Recovering` until [`TokServer::recovered`] (§13.1 step 1).
+    recovering: BTreeMap<[u8; 16], alloc::collections::BTreeSet<NodeId>>,
 }
 
 impl TokServer {
@@ -86,7 +92,11 @@ impl TokServer {
             // Apply the holders' revoke replies collected by the requester.
             // A reply only counts if it names the grant the holder still has.
             for rep in a.revoke_replies.iter().filter(|x| x.key == r.key) {
-                if let Some(i) = st.holders.iter().position(|h| h.seq == rep.seq && h.node != from) {
+                if let Some(i) = st
+                    .holders
+                    .iter()
+                    .position(|h| h.seq == rep.seq && h.node != from)
+                {
                     if rep.kept_mode == Mode::Nl {
                         st.holders.remove(i);
                     } else if let Some(h) = st.holders.get_mut(i) {
@@ -107,6 +117,17 @@ impl TokServer {
                 .filter(|h| h.node != from && !compatible(h.mode, r.mode))
                 .map(|h| h.node)
                 .collect();
+            let rec = self.recovering.get(&fs);
+            let held_by_failed = |n: &NodeId| rec.is_some_and(|s| s.contains(n));
+            // The failed node's new instance waits as well until its
+            // journal is replayed.
+            if conflicting.iter().any(held_by_failed) || held_by_failed(&from) {
+                results.push(TokResult::Denied {
+                    key: r.key,
+                    err: tess_proto::msg::TokErr::Recovering,
+                });
+                continue;
+            }
             if conflicting.is_empty() {
                 st.seq += 1;
                 let seq = st.seq;
@@ -115,7 +136,11 @@ impl TokServer {
                     _ => r.mode,
                 };
                 st.holders.retain(|h| h.node != from);
-                st.holders.push(Holder { node: from, mode, seq });
+                st.holders.push(Holder {
+                    node: from,
+                    mode,
+                    seq,
+                });
                 results.push(TokResult::Granted {
                     key: r.key,
                     mode,
@@ -157,9 +182,39 @@ impl TokServer {
         }
     }
 
-    /// Forget every token of `node` (its old instance is gone, §8.3.3).
-    pub fn drop_node(&mut self, node: NodeId) {
-        for keys in self.fss.values_mut() {
+    /// `node` failed: hold its tokens until its journal of every file
+    /// system it holds tokens of is recovered. Returns those file systems.
+    pub fn begin_recovery(&mut self, node: NodeId) -> Vec<[u8; 16]> {
+        let mut out = Vec::new();
+        for (fs, keys) in &self.fss {
+            let already = self.recovering.get(fs).is_some_and(|s| s.contains(&node));
+            if !already
+                && keys
+                    .values()
+                    .any(|st| st.holders.iter().any(|h| h.node == node))
+            {
+                out.push(*fs);
+            }
+        }
+        for fs in &out {
+            self.recovering.entry(*fs).or_default().insert(node);
+        }
+        out
+    }
+
+    pub fn is_recovering(&self, fs: &[u8; 16], node: NodeId) -> bool {
+        self.recovering.get(fs).is_some_and(|s| s.contains(&node))
+    }
+
+    /// The journal of `node` in `fs` was replayed: forget its tokens there.
+    pub fn recovered(&mut self, fs: [u8; 16], node: NodeId) {
+        if let Some(s) = self.recovering.get_mut(&fs) {
+            s.remove(&node);
+            if s.is_empty() {
+                self.recovering.remove(&fs);
+            }
+        }
+        if let Some(keys) = self.fss.get_mut(&fs) {
             keys.retain(|_, st| {
                 st.holders.retain(|h| h.node != node);
                 !st.holders.is_empty()
@@ -309,7 +364,11 @@ impl TokClient {
             ticket,
             key,
             kept_mode: kept,
-            kept: if kept == Mode::Nl { Vec::new() } else { vec![Range64::FULL] },
+            kept: if kept == Mode::Nl {
+                Vec::new()
+            } else {
+                vec![Range64::FULL]
+            },
             seq,
             data: None,
         }
@@ -339,7 +398,10 @@ pub struct Rpc {
 pub enum Step {
     /// Send these; feed every reply to [`Acquire::reply`] (by index).
     Send(Vec<Rpc>),
-    Granted { mode: Mode, seq: u64 },
+    Granted {
+        mode: Mode,
+        seq: u64,
+    },
     Failed(TessErr),
 }
 
@@ -369,7 +431,14 @@ pub struct Acquire {
 }
 
 impl Acquire {
-    pub fn new(key: TokenKey, mode: Mode, server: NodeId, local: NodeId, epochs: Epochs, req_id: u64) -> Self {
+    pub fn new(
+        key: TokenKey,
+        mode: Mode,
+        server: NodeId,
+        local: NodeId,
+        epochs: Epochs,
+        req_id: u64,
+    ) -> Self {
         Self {
             key,
             mode,
@@ -442,7 +511,9 @@ impl Acquire {
             return Step::Failed(TessErr::Proto);
         };
         match g.results.into_iter().find(|r| r.key() == self.key) {
-            Some(TokResult::Granted { mode, seq, .. }) if covers(mode, self.mode) => Step::Granted { mode, seq },
+            Some(TokResult::Granted { mode, seq, .. }) if covers(mode, self.mode) => {
+                Step::Granted { mode, seq }
+            }
             Some(TokResult::Busy {
                 holders,
                 revoke_ticket,
@@ -473,14 +544,25 @@ impl Acquire {
                         .collect(),
                 )
             }
+            // A holder failed and is being recovered (§13.1): try again
+            // later.
+            Some(TokResult::Denied {
+                err: tess_proto::msg::TokErr::Recovering,
+                ..
+            }) => Step::Failed(TessErr::Recovering),
             Some(TokResult::Denied { .. }) => Step::Failed(TessErr::Denied),
             _ => Step::Failed(TessErr::Proto),
         }
     }
 
     fn on_revoked(&mut self, replies: Vec<Option<(TessErr, Option<Body>)>>) -> Step {
+        let mut unreachable = false;
         for r in replies.into_iter().flatten() {
             match r {
+                // The holder is down: it keeps its tokens until it is
+                // declared failed and recovered (§13.1); retry later
+                // instead of spinning.
+                (TessErr::Shutdown | TessErr::StaleEpoch, _) => unreachable = true,
                 (TessErr::Ok, Some(Body::TokRevokeReply(rep))) if rep.key == self.key => {
                     self.collected.push(rep);
                 }
@@ -488,6 +570,9 @@ impl Acquire {
                 // acquire answers `Busy` again and the round repeats.
                 _ => {}
             }
+        }
+        if unreachable {
+            return Step::Failed(TessErr::Shutdown);
         }
         self.acquire_rpc()
     }
@@ -500,7 +585,9 @@ trait ResultKey {
 impl ResultKey for TokResult {
     fn key(&self) -> TokenKey {
         match self {
-            TokResult::Granted { key, .. } | TokResult::Busy { key, .. } | TokResult::Denied { key, .. } => *key,
+            TokResult::Granted { key, .. }
+            | TokResult::Busy { key, .. }
+            | TokResult::Denied { key, .. } => *key,
         }
     }
 }
@@ -514,7 +601,12 @@ mod tests {
     const META: TokenKey = TokenKey::FsGlobal { what: 1 };
 
     /// Run an acquire for `node` against `ts`, revoking through `clients`.
-    fn acquire(ts: &mut TokServer, clients: &mut BTreeMap<NodeId, TokClient>, node: NodeId, mode: Mode) -> Mode {
+    fn acquire(
+        ts: &mut TokServer,
+        clients: &mut BTreeMap<NodeId, TokClient>,
+        node: NodeId,
+        mode: Mode,
+    ) -> Mode {
         let mut op = Acquire::new(META, mode, 1, node, Epochs { mem: 1, role: 0 }, 7);
         let mut step = op.start();
         loop {
@@ -531,7 +623,10 @@ mod tests {
                             Body::TokAcquire(a) => Body::TokAcquireReply(ts.acquire(FS, node, &a)),
                             Body::TokRevoke(rv) => {
                                 let c = clients.entry(r.dst).or_default();
-                                assert!(matches!(c.begin_revoke(&rv.key, true), Revoke::Proceed { .. }));
+                                assert!(matches!(
+                                    c.begin_revoke(&rv.key, true),
+                                    Revoke::Proceed { .. }
+                                ));
                                 Body::TokRevokeReply(c.end_revoke(rv.ticket, rv.key, rv.want_mode))
                             }
                             other => panic!("{other:?}"),
@@ -582,12 +677,16 @@ mod tests {
             revoke_replies: Vec::new(),
         };
         let g = ts.acquire(FS, 1, &a);
-        let TokResult::Granted { seq, .. } = g.results[0] else { panic!() };
+        let TokResult::Granted { seq, .. } = g.results[0] else {
+            panic!()
+        };
         // Node 2 is told to revoke node 1, but node 1 re-acquires first.
         let g2 = ts.acquire(FS, 2, &a);
         assert!(matches!(g2.results[0], TokResult::Busy { .. }));
         let g1 = ts.acquire(FS, 1, &a);
-        let TokResult::Granted { seq: seq1, .. } = g1.results[0] else { panic!() };
+        let TokResult::Granted { seq: seq1, .. } = g1.results[0] else {
+            panic!()
+        };
         assert!(seq1 > seq);
         let mut b = a.clone();
         b.revoke_replies = vec![TokRevokeReply {
@@ -598,9 +697,15 @@ mod tests {
             seq,
             data: None,
         }];
-        assert!(matches!(ts.acquire(FS, 2, &b).results[0], TokResult::Busy { .. }));
+        assert!(matches!(
+            ts.acquire(FS, 2, &b).results[0],
+            TokResult::Busy { .. }
+        ));
         b.revoke_replies[0].seq = seq1;
-        assert!(matches!(ts.acquire(FS, 2, &b).results[0], TokResult::Granted { .. }));
+        assert!(matches!(
+            ts.acquire(FS, 2, &b).results[0],
+            TokResult::Granted { .. }
+        ));
     }
 
     #[test]
@@ -612,7 +717,10 @@ mod tests {
         assert_eq!(c.pin(&META, Mode::Ro), Pin::Pinned);
         assert_eq!(c.begin_revoke(&META, true), Revoke::Wait, "pinned");
         c.unpin(&META);
-        assert_eq!(c.begin_revoke(&META, false), Revoke::Proceed { held: Mode::Xw });
+        assert_eq!(
+            c.begin_revoke(&META, false),
+            Revoke::Proceed { held: Mode::Xw }
+        );
         assert_eq!(c.pin(&META, Mode::Ro), Pin::Revoking);
         let r = c.end_revoke(9, META, Mode::Ro);
         assert_eq!((r.seq, r.kept_mode), (3, Mode::Ro));

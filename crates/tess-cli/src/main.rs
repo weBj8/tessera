@@ -105,6 +105,15 @@ enum ClusterCmd {
     Show,
     /// Config store (Raft) state of the local daemon.
     Status,
+    /// Change cluster parameters (§22).
+    Set {
+        /// Disk lease duration in ms (§12.5).
+        #[arg(long)]
+        lease_ms: Option<u64>,
+        /// Silence after which a node is declared failed, in ms (§12.3).
+        #[arg(long)]
+        failure_ms: Option<u64>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -170,16 +179,46 @@ fn run(cli: Cli) -> Res {
         }
         Cmd::Cluster(ClusterCmd::Status) => {
             let s = api.status()?;
-            let role = ["follower", "pre-candidate", "candidate", "leader", "not joined"]
-                .get(s.role as usize)
-                .copied()
-                .unwrap_or("?");
+            let role = [
+                "follower",
+                "pre-candidate",
+                "candidate",
+                "leader",
+                "not joined",
+            ]
+            .get(s.role as usize)
+            .copied()
+            .unwrap_or("?");
             println!(
                 "node {} {role} term {} leader {} commit {} applied {} epoch {} voters {:?}",
                 s.node, s.term, s.leader, s.commit, s.applied, s.epoch, s.voters
             );
         }
-        Cmd::Node(NodeCmd::Add { name, data, id, quorum }) => {
+        Cmd::Cluster(ClusterCmd::Set {
+            lease_ms,
+            failure_ms,
+        }) => {
+            let (_, c) = api.update(|c| {
+                if let Some(v) = lease_ms {
+                    c.params.lease_ms = v;
+                }
+                if let Some(v) = failure_ms {
+                    c.params.failure_ms = v;
+                }
+                c.validate()?;
+                Ok(())
+            })?;
+            println!(
+                "lease_ms {} failure_ms {}, epoch {}",
+                c.params.lease_ms, c.params.failure_ms, c.cluster.epoch
+            );
+        }
+        Cmd::Node(NodeCmd::Add {
+            name,
+            data,
+            id,
+            quorum,
+        }) => {
             let (id, c) = api.update(|c| Ok(c.add_node(id, &name, data, quorum)?))?;
             println!("added node {id} {name} {data}, epoch {}", c.cluster.epoch);
         }
@@ -189,9 +228,20 @@ fn run(cli: Cli) -> Res {
         }
         Cmd::Node(NodeCmd::List) => {
             let c = api.require()?;
-            println!("{:>4}  {:<20} {:<6} DATA", "ID", "NAME", "QUORUM");
+            println!(
+                "{:>4}  {:<20} {:<6} {:<5} {:>4}  DATA",
+                "ID", "NAME", "QUORUM", "STATE", "INC"
+            );
             for n in &c.nodes {
-                println!("{:>4}  {:<20} {:<6} {}", n.id, n.name, if n.quorum { "yes" } else { "" }, n.data);
+                println!(
+                    "{:>4}  {:<20} {:<6} {:<5} {:>4}  {}",
+                    n.id,
+                    n.name,
+                    if n.quorum { "yes" } else { "" },
+                    if n.down { "down" } else { "up" },
+                    n.incarnation,
+                    n.data
+                );
             }
         }
         Cmd::Nsd(NsdCmd::Create {
@@ -223,9 +273,15 @@ fn run(cli: Cli) -> Res {
         }
         Cmd::Nsd(NsdCmd::List) => {
             let c = api.require()?;
-            println!("{:<12} {:<20} {:>3}  {:<32} DEVICE", "NAME", "SERVER", "FG", "ID");
+            println!(
+                "{:<12} {:<20} {:>3}  {:<32} DEVICE",
+                "NAME", "SERVER", "FG", "ID"
+            );
             for d in &c.nsds {
-                println!("{:<12} {:<20} {:>3}  {:<32} {}", d.name, d.server, d.fg, d.id, d.device);
+                println!(
+                    "{:<12} {:<20} {:>3}  {:<32} {}",
+                    d.name, d.server, d.fg, d.id, d.device
+                );
             }
         }
         Cmd::Fs(FsCmd::Create {
@@ -238,7 +294,11 @@ fn run(cli: Cli) -> Res {
             let c = api.require()?;
             let ts = match token_server {
                 Some(t) => t,
-                None => c.nodes.first().map(|n| n.name.clone()).ok_or("the cluster has no nodes")?,
+                None => c
+                    .nodes
+                    .first()
+                    .map(|n| n.name.clone())
+                    .ok_or("the cluster has no nodes")?,
             };
             let f = FsConfig {
                 name: name.clone(),
@@ -277,11 +337,18 @@ fn run(cli: Cli) -> Res {
             };
             Module::open()?.mkfs(&req)?;
             api.update(|c| Ok(c.add_fs(f.clone())?))?;
-            println!("created file system {name} id {} on {} disks", f.id, nsds.len());
+            println!(
+                "created file system {name} id {} on {} disks",
+                f.id,
+                nsds.len()
+            );
         }
         Cmd::Fs(FsCmd::List) => {
             let c = api.require()?;
-            println!("{:<16} {:<32} {:>5}  {:<12} DISKS", "NAME", "ID", "SLOTS", "TOKENS");
+            println!(
+                "{:<16} {:<32} {:>5}  {:<12} DISKS",
+                "NAME", "ID", "SLOTS", "TOKENS"
+            );
             for f in &c.filesystems {
                 println!(
                     "{:<16} {:<32} {:>5}  {:<12} {}",

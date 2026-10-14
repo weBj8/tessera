@@ -31,8 +31,24 @@ pub mod genl {
     pub const CMD_MKFS: u8 = 4;
     /// `SET_NSDS`: blob = [`super::ServeNsds`].
     pub const CMD_SET_NSDS: u8 = 5;
+    /// `SET_LEASE`: blob = [`super::Lease`] (§12.5).
+    pub const CMD_SET_LEASE: u8 = 6;
+    /// `EXPEL`: no blob. The node was declared failed: every mount fails
+    /// and its tokens are forgotten (§13.7).
+    pub const CMD_EXPEL: u8 = 7;
     /// The single attribute carrying a Wire-encoded body.
     pub const ATTR_BLOB: u16 = 1;
+}
+
+/// Disk lease (§12.5): the node may issue I/O for `valid_ms` from now.
+#[derive(Wire, Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct Lease {
+    /// Time left from now.
+    pub valid_ms: u32,
+    /// The cluster's lease duration (`lease_ms`): how long a failed node
+    /// may still issue I/O after its last renewal.
+    pub lease_ms: u32,
 }
 
 /// One data-network endpoint of a member (§11.1, TCP only for now).
@@ -48,6 +64,9 @@ pub struct Endpoint {
 pub struct Member {
     pub node: NodeId,
     pub tcp: Endpoint,
+    /// Bumped every time the node rejoins after being declared failed: a
+    /// new incarnation holds none of the old one's tokens (§12.7).
+    pub incarnation: u32,
 }
 
 /// A membership view pushed by `tesserad` (`SET_MEMBERSHIP`, §12.7).

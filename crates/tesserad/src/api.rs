@@ -61,7 +61,9 @@ impl Client {
                     let _ = why;
                     std::thread::sleep(Duration::from_millis(200));
                 }
-                Response::Retry(why) => return Err(format!("config store unavailable: {}", text(&why)).into()),
+                Response::Retry(why) => {
+                    return Err(format!("config store unavailable: {}", text(&why)).into());
+                }
                 Response::Error(e) => return Err(text(&e).into()),
                 r => return Ok(r),
             }
@@ -78,12 +80,16 @@ impl Client {
     }
 
     pub fn require(&self) -> Res<ClusterConfig> {
-        self.get()?.ok_or_else(|| "no cluster: run `tess cluster create` first".into())
+        self.get()?
+            .ok_or_else(|| "no cluster: run `tess cluster create` first".into())
     }
 
     /// Read-modify-write: run `f` on the current configuration and commit
     /// the result; on a concurrent change, read again and rerun `f`.
-    pub fn update<T>(&self, mut f: impl FnMut(&mut ClusterConfig) -> Res<T>) -> Res<(T, ClusterConfig)> {
+    pub fn update<T>(
+        &self,
+        mut f: impl FnMut(&mut ClusterConfig) -> Res<T>,
+    ) -> Res<(T, ClusterConfig)> {
         for _ in 0..100 {
             let base = self.require()?;
             let mut next = base.clone();

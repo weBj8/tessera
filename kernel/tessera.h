@@ -48,6 +48,11 @@ struct tess_module {
 	u32 n_served;
 	struct mutex mounts_lock;
 	struct list_head mounts;	/* struct tess_sb, under mounts_lock */
+	/* Disk lease (§12.5): no disk or NSD I/O at or after this time
+	 * (ktime_get_ns). Set by tesserad with SET_LEASE. */
+	atomic64_t lease_until;
+	wait_queue_head_t lease_wq;
+	u32 lease_ms;			/* cluster lease duration */
 };
 
 /* A caller waiting for an NSD or token call (net/call.c). */
@@ -88,10 +93,17 @@ int tess_tcp_send(u64 id, const u8 *data, size_t len);
 void tess_tcp_close(u64 id);
 void tess_tcp_close_all(void);	/* caller holds tm.lock */
 
+/* Wait (bounded) for a valid disk lease; 0 or -EIO. */
+int tess_lease_wait(void);
+void tess_set_lease(u32 valid_ms);
+/* The node was declared failed: fail every mount (§13.7). */
+void tess_expel(void);
+
 /* net/call.c */
 void tess_call_done(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_serve(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_revoke(const struct tess_action *a);	/* under tm.lock */
+void tess_queue_recover(const struct tess_action *a);	/* under tm.lock */
 int tess_nsd_call(u32 server, const u8 nsd_id[16], u32 op, u64 off, void *buf,
 		  size_t len, u64 *size);
 int tess_tok_acquire(u32 server, const u8 fs_id[16], u32 key_type,
@@ -138,6 +150,8 @@ struct tess_sb {
 	/* Bumped whenever the metadata token is lost: cached dentries and
 	 * attributes from before are revalidated (d_time holds the value). */
 	atomic_long_t meta_gen;
+	/* The node was expelled: every operation fails with -EIO. */
+	bool expelled;
 };
 
 /* In-core inode. */

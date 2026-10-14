@@ -11,7 +11,9 @@ use std::collections::BTreeSet;
 
 use tess_core::fs::cache::Loc;
 use tess_core::fs::mkfs::{MkfsDisk, MkfsParams, mkfs};
-use tess_core::fs::{Fs, FsError, IoReq, MountDisk, NewInode, NewLink, Renamed, SetAttr, rename_flags};
+use tess_core::fs::{
+    Fs, FsError, IoReq, MountDisk, NewInode, NewLink, Renamed, SetAttr, rename_flags,
+};
 use tess_format::inode::{Ts, mode};
 use tess_format::label::NsdLabel;
 
@@ -116,7 +118,11 @@ fn now() -> Ts {
     Ts { sec: 100, nsec: 0 }
 }
 
-fn drive<R>(fs: &mut Fs, d: &mut Disks, mut f: impl FnMut(&mut Fs) -> Result<R, FsError>) -> Result<R, FsError> {
+fn drive<R>(
+    fs: &mut Fs,
+    d: &mut Disks,
+    mut f: impl FnMut(&mut Fs) -> Result<R, FsError>,
+) -> Result<R, FsError> {
     for _ in 0..1000 {
         let r = f(fs);
         d.pump(fs);
@@ -139,7 +145,9 @@ fn create(fs: &mut Fs, d: &mut Disks, dir: u64, name: &str, m: u32) -> Result<u6
 fn write_file(fs: &mut Fs, d: &mut Disks, ino: u64, data: &[u8]) {
     let bs = fs.block_size() as usize;
     for (i, chunk) in data.chunks(bs).enumerate() {
-        let (loc, _) = drive(fs, d, |f| f.map(ino, i as u64, true)).unwrap().unwrap();
+        let (loc, _) = drive(fs, d, |f| f.map(ino, i as u64, true))
+            .unwrap()
+            .unwrap();
         d.exec(IoReq::Write {
             loc,
             data: chunk.to_vec(),
@@ -179,7 +187,10 @@ fn names(fs: &mut Fs, d: &mut Disks, dir: u64) -> BTreeSet<String> {
     loop {
         let (v, end) = drive(fs, d, |f| f.readdir(dir, pos, 7)).unwrap();
         for e in &v {
-            assert!(out.insert(String::from_utf8(e.name.clone()).unwrap()), "duplicate");
+            assert!(
+                out.insert(String::from_utf8(e.name.clone()).unwrap()),
+                "duplicate"
+            );
             pos = e.next;
         }
         if end {
@@ -204,7 +215,10 @@ fn create_write_read_unlink_remount() {
     let sub = create(&mut fs, &mut d, ROOT, "sub", mode::S_IFDIR | 0o755).unwrap();
     let f1 = create(&mut fs, &mut d, ROOT, "hello.txt", mode::S_IFREG | 0o644).unwrap();
     let f2 = create(&mut fs, &mut d, sub, "big", mode::S_IFREG | 0o600).unwrap();
-    assert_eq!(create(&mut fs, &mut d, ROOT, "sub", mode::S_IFREG), Err(FsError::Exist));
+    assert_eq!(
+        create(&mut fs, &mut d, ROOT, "sub", mode::S_IFREG),
+        Err(FsError::Exist)
+    );
     write_file(&mut fs, &mut d, f1, b"hello tessera\n");
     // More blocks than the inode tail holds: needs an indirect level.
     let big: Vec<u8> = (0..(2_600_000 + 17)).map(|i| (i * 7 % 251) as u8).collect();
@@ -213,18 +227,38 @@ fn create_write_read_unlink_remount() {
     assert_eq!(read_file(&mut fs, &mut d, f2), big);
     // A sparse file: one block far out, holes read as zeros.
     let sp = create(&mut fs, &mut d, sub, "sparse", mode::S_IFREG).unwrap();
-    let (loc, new) = drive(&mut fs, &mut d, |f| f.map(sp, 40_000, true)).unwrap().unwrap();
+    let (loc, new) = drive(&mut fs, &mut d, |f| f.map(sp, 40_000, true))
+        .unwrap()
+        .unwrap();
     assert!(new);
-    d.exec(IoReq::Write { loc, data: vec![1; 10] });
-    assert_eq!(drive(&mut fs, &mut d, |f| f.map(sp, 39_999, false)).unwrap(), None);
-    assert_eq!(drive(&mut fs, &mut d, |f| f.map(sp, 40_000, false)).unwrap(), Some((loc, false)));
-    assert_eq!(names(&mut fs, &mut d, ROOT), ["hello.txt", "sub"].map(String::from).into());
+    d.exec(IoReq::Write {
+        loc,
+        data: vec![1; 10],
+    });
+    assert_eq!(
+        drive(&mut fs, &mut d, |f| f.map(sp, 39_999, false)).unwrap(),
+        None
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |f| f.map(sp, 40_000, false)).unwrap(),
+        Some((loc, false))
+    );
+    assert_eq!(
+        names(&mut fs, &mut d, ROOT),
+        ["hello.txt", "sub"].map(String::from).into()
+    );
 
     // Unlink and free.
-    let a = drive(&mut fs, &mut d, |f| f.unlink(ROOT, b"hello.txt", false, now())).unwrap();
+    let a = drive(&mut fs, &mut d, |f| {
+        f.unlink(ROOT, b"hello.txt", false, now())
+    })
+    .unwrap();
     assert_eq!(a.nlink, 0);
     drive(&mut fs, &mut d, |f| f.free_inode(f1)).unwrap();
-    assert_eq!(drive(&mut fs, &mut d, |f| f.getattr(f1)), Err(FsError::Stale));
+    assert_eq!(
+        drive(&mut fs, &mut d, |f| f.getattr(f1)),
+        Err(FsError::Stale)
+    );
     assert_eq!(
         drive(&mut fs, &mut d, |f| f.unlink(ROOT, b"sub", true, now())),
         Err(FsError::NotEmpty)
@@ -234,14 +268,25 @@ fn create_write_read_unlink_remount() {
     d.pump(&mut fs);
 
     let mut fs = d.mount(id, 0);
-    assert_eq!(names(&mut fs, &mut d, ROOT), ["sub"].map(String::from).into());
-    let big_ino = drive(&mut fs, &mut d, |f| f.lookup(sub, b"big")).unwrap().unwrap().ino;
+    assert_eq!(
+        names(&mut fs, &mut d, ROOT),
+        ["sub"].map(String::from).into()
+    );
+    let big_ino = drive(&mut fs, &mut d, |f| f.lookup(sub, b"big"))
+        .unwrap()
+        .unwrap()
+        .ino;
     assert_eq!(big_ino, f2);
     assert_eq!(read_file(&mut fs, &mut d, f2), big);
     // Inode numbers are reused with a new generation.
     let f3 = create(&mut fs, &mut d, ROOT, "again", mode::S_IFREG).unwrap();
     assert_eq!(f3, f1);
-    assert_eq!(drive(&mut fs, &mut d, |f| f.getattr(f3)).unwrap().generation, 2);
+    assert_eq!(
+        drive(&mut fs, &mut d, |f| f.getattr(f3))
+            .unwrap()
+            .generation,
+        2
+    );
 }
 
 #[test]
@@ -261,7 +306,10 @@ fn many_names_split_buckets() {
     assert_eq!(names(&mut fs, &mut d, ROOT), want);
     for i in (0..3000).step_by(2) {
         let n = format!("file-with-a-longish-name-{i:05}");
-        let a = drive(&mut fs, &mut d, |f| f.unlink(ROOT, n.as_bytes(), false, now())).unwrap();
+        let a = drive(&mut fs, &mut d, |f| {
+            f.unlink(ROOT, n.as_bytes(), false, now())
+        })
+        .unwrap();
         drive(&mut fs, &mut d, |f| f.free_inode(a.ino)).unwrap();
         want.remove(&n);
         if fs.needs_sync() {
@@ -274,7 +322,11 @@ fn many_names_split_buckets() {
     let mut fs = d.mount(id, 0);
     assert_eq!(names(&mut fs, &mut d, ROOT), want);
     for n in want.iter().take(20) {
-        assert!(drive(&mut fs, &mut d, |f| f.lookup(ROOT, n.as_bytes())).unwrap().is_some());
+        assert!(
+            drive(&mut fs, &mut d, |f| f.lookup(ROOT, n.as_bytes()))
+                .unwrap()
+                .is_some()
+        );
     }
 }
 
@@ -292,8 +344,14 @@ fn journal_replay_after_power_cut() {
     while let Some(r) = fs.pop_io() {
         ios.push(r);
     }
-    let first_flush = ios.iter().position(|r| matches!(r, IoReq::Flush { .. })).unwrap();
-    assert!(ios.len() > first_flush + 1, "home writes follow the journal");
+    let first_flush = ios
+        .iter()
+        .position(|r| matches!(r, IoReq::Flush { .. }))
+        .unwrap();
+    assert!(
+        ios.len() > first_flush + 1,
+        "home writes follow the journal"
+    );
     for r in ios.into_iter().take(first_flush + 1) {
         d.exec(r);
     }
@@ -356,11 +414,20 @@ fn truncate_and_errors() {
 
     let bad = ["", ".", "..", "a/b"];
     for n in bad {
-        assert_eq!(create(&mut fs, &mut d, ROOT, n, mode::S_IFREG), Err(FsError::Inval));
+        assert_eq!(
+            create(&mut fs, &mut d, ROOT, n, mode::S_IFREG),
+            Err(FsError::Inval)
+        );
     }
     let long = "x".repeat(256);
-    assert_eq!(create(&mut fs, &mut d, ROOT, &long, mode::S_IFREG), Err(FsError::NameTooLong));
-    assert_eq!(create(&mut fs, &mut d, f, "x", mode::S_IFREG), Err(FsError::NotDir));
+    assert_eq!(
+        create(&mut fs, &mut d, ROOT, &long, mode::S_IFREG),
+        Err(FsError::NameTooLong)
+    );
+    assert_eq!(
+        create(&mut fs, &mut d, f, "x", mode::S_IFREG),
+        Err(FsError::NotDir)
+    );
     assert_eq!(
         drive(&mut fs, &mut d, |x| x.unlink(ROOT, b"nope", false, now())),
         Err(FsError::NoEnt)
@@ -387,11 +454,23 @@ fn wrong_disks_refuse_mount() {
 }
 
 fn ino_of(fs: &mut Fs, d: &mut Disks, dir: u64, name: &str) -> Option<u64> {
-    drive(fs, d, |f| f.lookup(dir, name.as_bytes())).unwrap().map(|a| a.ino)
+    drive(fs, d, |f| f.lookup(dir, name.as_bytes()))
+        .unwrap()
+        .map(|a| a.ino)
 }
 
-fn rename(fs: &mut Fs, d: &mut Disks, sd: u64, s: &str, dd: u64, dn: &str, fl: u32) -> Result<Renamed, FsError> {
-    drive(fs, d, |f| f.rename(sd, s.as_bytes(), dd, dn.as_bytes(), fl, now()))
+fn rename(
+    fs: &mut Fs,
+    d: &mut Disks,
+    sd: u64,
+    s: &str,
+    dd: u64,
+    dn: &str,
+    fl: u32,
+) -> Result<Renamed, FsError> {
+    drive(fs, d, |f| {
+        f.rename(sd, s.as_bytes(), dd, dn.as_bytes(), fl, now())
+    })
 }
 
 #[test]
@@ -405,7 +484,10 @@ fn rename_link_symlink() {
     write_file(&mut fs, &mut d, f, b"payload");
 
     // Move a file between directories.
-    assert_eq!(rename(&mut fs, &mut d, a, "f", b, "g", 0).unwrap().victim, None);
+    assert_eq!(
+        rename(&mut fs, &mut d, a, "f", b, "g", 0).unwrap().victim,
+        None
+    );
     assert_eq!(ino_of(&mut fs, &mut d, a, "f"), None);
     assert_eq!(ino_of(&mut fs, &mut d, b, "g"), Some(f));
     assert_eq!(read_file(&mut fs, &mut d, f), b"payload");
@@ -413,13 +495,22 @@ fn rename_link_symlink() {
     // Hard links share the inode; replacing one drops the link count.
     let l = drive(&mut fs, &mut d, |x| x.link(f, a, b"h", now())).unwrap();
     assert_eq!((l.ino, l.nlink), (f, 2));
-    assert_eq!(drive(&mut fs, &mut d, |x| x.link(a, b, b"dir", now())), Err(FsError::Perm));
-    assert_eq!(drive(&mut fs, &mut d, |x| x.link(f, a, b"h", now())), Err(FsError::Exist));
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.link(a, b, b"dir", now())),
+        Err(FsError::Perm)
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.link(f, a, b"h", now())),
+        Err(FsError::Exist)
+    );
     let o = create(&mut fs, &mut d, a, "other", mode::S_IFREG).unwrap();
     let r = rename(&mut fs, &mut d, a, "other", a, "h", 0).unwrap();
     assert_eq!(r.victim.map(|v| (v.ino, v.nlink)), Some((f, 1)));
     assert_eq!(ino_of(&mut fs, &mut d, a, "h"), Some(o));
-    assert_eq!(rename(&mut fs, &mut d, a, "h", b, "g", rename_flags::NOREPLACE), Err(FsError::Exist));
+    assert_eq!(
+        rename(&mut fs, &mut d, a, "h", b, "g", rename_flags::NOREPLACE),
+        Err(FsError::Exist)
+    );
 
     // Exchange swaps two names.
     rename(&mut fs, &mut d, a, "h", b, "g", rename_flags::EXCHANGE).unwrap();
@@ -428,15 +519,27 @@ fn rename_link_symlink() {
 
     // Directories: link counts follow `..`, no moves below themselves.
     let c = create(&mut fs, &mut d, a, "c", mode::S_IFDIR | 0o755).unwrap();
-    assert_eq!(rename(&mut fs, &mut d, ROOT, "a", c, "x", 0), Err(FsError::Inval));
-    assert_eq!(rename(&mut fs, &mut d, ROOT, "a", a, "x", 0), Err(FsError::Inval));
+    assert_eq!(
+        rename(&mut fs, &mut d, ROOT, "a", c, "x", 0),
+        Err(FsError::Inval)
+    );
+    assert_eq!(
+        rename(&mut fs, &mut d, ROOT, "a", a, "x", 0),
+        Err(FsError::Inval)
+    );
     let nl = |fs: &mut Fs, d: &mut Disks, i| drive(fs, d, |x| x.getattr(i)).unwrap().nlink;
     assert_eq!((nl(&mut fs, &mut d, a), nl(&mut fs, &mut d, b)), (3, 2));
     rename(&mut fs, &mut d, a, "c", b, "c2", 0).unwrap();
     assert_eq!((nl(&mut fs, &mut d, a), nl(&mut fs, &mut d, b)), (2, 3));
     assert_eq!(drive(&mut fs, &mut d, |x| x.parent(c)).unwrap(), b);
-    assert_eq!(rename(&mut fs, &mut d, b, "c2", b, "g", 0), Err(FsError::NotDir));
-    assert_eq!(rename(&mut fs, &mut d, b, "g", b, "c2", 0), Err(FsError::IsDir));
+    assert_eq!(
+        rename(&mut fs, &mut d, b, "c2", b, "g", 0),
+        Err(FsError::NotDir)
+    );
+    assert_eq!(
+        rename(&mut fs, &mut d, b, "g", b, "c2", 0),
+        Err(FsError::IsDir)
+    );
     // Replacing an empty directory removes it.
     let e = create(&mut fs, &mut d, ROOT, "e", mode::S_IFDIR | 0o755).unwrap();
     let r = rename(&mut fs, &mut d, b, "c2", ROOT, "e", 0).unwrap();
@@ -447,24 +550,48 @@ fn rename_link_symlink() {
 
     // Symlinks: inline and in a block.
     let own = NewLink { uid: 7, gid: 8 };
-    let short = drive(&mut fs, &mut d, |x| x.symlink(a, b"s", b"../b/g", own, now())).unwrap();
+    let short = drive(&mut fs, &mut d, |x| {
+        x.symlink(a, b"s", b"../b/g", own, now())
+    })
+    .unwrap();
     assert_eq!(short.mode & mode::S_IFMT, mode::S_IFLNK);
     assert_eq!(short.size, 6);
     let long_t = "d/".repeat(1500);
-    let long = drive(&mut fs, &mut d, |x| x.symlink(a, b"l", long_t.as_bytes(), own, now())).unwrap();
-    assert_eq!(drive(&mut fs, &mut d, |x| x.readlink(short.ino)).unwrap(), b"../b/g");
-    assert_eq!(drive(&mut fs, &mut d, |x| x.readlink(long.ino)).unwrap(), long_t.as_bytes());
-    assert_eq!(drive(&mut fs, &mut d, |x| x.readlink(f)), Err(FsError::Inval));
+    let long = drive(&mut fs, &mut d, |x| {
+        x.symlink(a, b"l", long_t.as_bytes(), own, now())
+    })
+    .unwrap();
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.readlink(short.ino)).unwrap(),
+        b"../b/g"
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.readlink(long.ino)).unwrap(),
+        long_t.as_bytes()
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.readlink(f)),
+        Err(FsError::Inval)
+    );
 
     sync(&mut fs, &mut d);
     drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
     d.pump(&mut fs);
     let mut fs = d.mount(id, 0);
-    assert_eq!(names(&mut fs, &mut d, a), ["h", "l", "s"].map(String::from).into());
+    assert_eq!(
+        names(&mut fs, &mut d, a),
+        ["h", "l", "s"].map(String::from).into()
+    );
     assert_eq!(names(&mut fs, &mut d, b), ["g"].map(String::from).into());
-    assert_eq!(names(&mut fs, &mut d, ROOT), ["a", "b", "e"].map(String::from).into());
+    assert_eq!(
+        names(&mut fs, &mut d, ROOT),
+        ["a", "b", "e"].map(String::from).into()
+    );
     assert_eq!(read_file(&mut fs, &mut d, f), b"payload");
-    assert_eq!(drive(&mut fs, &mut d, |x| x.readlink(long.ino)).unwrap(), long_t.as_bytes());
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.readlink(long.ino)).unwrap(),
+        long_t.as_bytes()
+    );
 
     // Freeing symlinks returns their block and clears the inline tail.
     let free0 = fs.statfs().unwrap().free_blocks;
@@ -475,5 +602,104 @@ fn rename_link_symlink() {
     sync(&mut fs, &mut d);
     assert_eq!(fs.statfs().unwrap().free_blocks, free0 + 1);
     let n = create(&mut fs, &mut d, a, "new", mode::S_IFREG).unwrap();
-    assert_eq!(drive(&mut fs, &mut d, |x| x.map(n, 0, false)).unwrap(), None);
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.map(n, 0, false)).unwrap(),
+        None
+    );
+}
+
+/// Two nodes take turns on the metadata (as under the metadata token);
+/// a crashed node's journal must never revert changes made after it gave
+/// the token up, and a recovery handle replays a node that died holding it.
+#[test]
+fn checkpoint_and_recovery_of_a_failed_node() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(2);
+    let ls = |fs: &mut Fs, d: &mut Disks| names(fs, d, ROOT);
+
+    // A writes, then gives up the token: sync + checkpoint + forget.
+    let mut a = d.mount(id, 0);
+    create(&mut a, &mut d, ROOT, "a1", mode::S_IFREG).unwrap();
+    sync(&mut a, &mut d);
+    a.checkpoint().unwrap();
+    d.pump(&mut a);
+    a.invalidate().unwrap();
+
+    // B changes the same root directory block and gives up the token.
+    let mut b = d.mount(id, 1);
+    create(&mut b, &mut d, ROOT, "b1", mode::S_IFREG).unwrap();
+    sync(&mut b, &mut d);
+    b.checkpoint().unwrap();
+    d.pump(&mut b);
+    b.invalidate().unwrap();
+
+    // A crashes and remounts: its replay must not revert b1.
+    drop(a);
+    let mut a = d.mount(id, 0);
+    assert_eq!(ls(&mut a, &mut d), ["a1", "b1"].map(String::from).into());
+    sync(&mut a, &mut d);
+    a.checkpoint().unwrap();
+    d.pump(&mut a);
+    a.invalidate().unwrap();
+
+    // B takes the token, commits b2 home and dies holding it, with b3
+    // only in its journal (home writes lost).
+    create(&mut b, &mut d, ROOT, "b2", mode::S_IFREG).unwrap();
+    sync(&mut b, &mut d);
+    create(&mut b, &mut d, ROOT, "b3", mode::S_IFREG).unwrap();
+    b.sync().unwrap();
+    let mut ios = Vec::new();
+    while let Some(r) = b.pop_io() {
+        ios.push(r);
+    }
+    let flush = ios
+        .iter()
+        .position(|r| matches!(r, IoReq::Flush { .. }))
+        .unwrap();
+    for r in ios.into_iter().take(flush + 1) {
+        d.exec(r);
+    }
+    drop(b);
+
+    // Recovery replays B's slot and checkpoints it.
+    let md: Vec<MountDisk> = d
+        .labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| MountDisk {
+            index: i as u32 + 1,
+            nsd_id: l.nsd_id,
+            data_start: l.data_start,
+        })
+        .collect();
+    let mut r = Fs::recovery(id, 1, md, 16 * MB as usize);
+    drive(&mut r, &mut d, |f| f.mount(now())).unwrap();
+    // Recovering again is a no-op.
+    let mut r2 = Fs::recovery(id, 1, r_disks(&d), 16 * MB as usize);
+    drive(&mut r2, &mut d, |f| f.mount(now())).unwrap();
+    assert!(r2.pop_io().is_none());
+
+    // A sees B's committed work and goes on; B's later remount keeps it.
+    let want: BTreeSet<String> = ["a1", "b1", "b2", "b3"].map(String::from).into();
+    assert_eq!(ls(&mut a, &mut d), want);
+    create(&mut a, &mut d, ROOT, "a2", mode::S_IFREG).unwrap();
+    sync(&mut a, &mut d);
+    a.checkpoint().unwrap();
+    d.pump(&mut a);
+    let mut b = d.mount(id, 1);
+    let mut want = want;
+    want.insert("a2".into());
+    assert_eq!(ls(&mut b, &mut d), want);
+}
+
+fn r_disks(d: &Disks) -> Vec<MountDisk> {
+    d.labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| MountDisk {
+            index: i as u32 + 1,
+            nsd_id: l.nsd_id,
+            data_start: l.data_start,
+        })
+        .collect()
 }

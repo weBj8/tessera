@@ -29,6 +29,8 @@
 int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 {
 	for (;;) {
+		if (READ_ONCE(s->expelled))
+			return -EIO;
 		u32 got;
 		u64 seq;
 		int r, err;
@@ -157,9 +159,13 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 
 	if (q->key_type == TESS_KEY_META) {
 		/* Make every metadata change durable, then forget the cache
-		 * if other nodes may change it now. */
-		if (held == TESS_MODE_XW)
+		 * if other nodes may change it now. A checkpoint makes sure
+		 * replaying our journal later never reverts their changes. */
+		if (held == TESS_MODE_XW) {
 			err = TESS_RUN(s, tess_fs_sync(s->fs));
+			if (!err)
+				err = TESS_RUN(s, tess_fs_checkpoint(s->fs));
+		}
 		if (!err && keep == TESS_MODE_NL && held != TESS_MODE_NL) {
 			err = tess_fs_invalidate(s->fs);
 			atomic_long_inc(&s->meta_gen);

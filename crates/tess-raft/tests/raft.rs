@@ -1,11 +1,18 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
 
 //! Raft over a simulated lossy network with crashes and partitions.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use tess_proto::wire::Bytes;
-use tess_raft::{Config, Entry, EntryKind, HardState, Msg, NodeId, ProposeError, Raft, Restored, Role, Snapshot};
+use tess_raft::{
+    Config, Entry, EntryKind, HardState, Msg, NodeId, ProposeError, Raft, Restored, Role, Snapshot,
+};
 
 /// What a node persisted.
 #[derive(Default, Clone)]
@@ -98,7 +105,10 @@ impl Net {
     }
 
     fn start(&mut self, id: NodeId) {
-        let seed = self.seed.wrapping_mul(31).wrapping_add(u64::from(id) * 7919);
+        let seed = self
+            .seed
+            .wrapping_mul(31)
+            .wrapping_add(u64::from(id) * 7919);
         let n = self.nodes.get_mut(&id).unwrap();
         let st = Restored {
             hard_state: n.disk.hs,
@@ -135,7 +145,10 @@ impl Net {
             n.disk.log.retain(|e| e.index < t);
         }
         for e in rd.entries {
-            assert_eq!(e.index, n.disk.log.last().map_or(n.disk.snap.index, |l| l.index) + 1);
+            assert_eq!(
+                e.index,
+                n.disk.log.last().map_or(n.disk.snap.index, |l| l.index) + 1
+            );
             n.disk.log.push(e);
         }
         for e in rd.committed {
@@ -192,7 +205,12 @@ impl Net {
     fn leaders(&self) -> Vec<(NodeId, u64)> {
         self.nodes
             .iter()
-            .filter_map(|(id, n)| n.raft.as_ref().filter(|r| r.role() == Role::Leader).map(|r| (*id, r.term())))
+            .filter_map(|(id, n)| {
+                n.raft
+                    .as_ref()
+                    .filter(|r| r.role() == Role::Leader)
+                    .map(|r| (*id, r.term()))
+            })
             .collect()
     }
 
@@ -221,7 +239,14 @@ impl Net {
 
     fn propose(&mut self, data: &[u8]) -> Result<(u64, u64), ProposeError> {
         let l = self.leader().ok_or(ProposeError::NotLeader(0))?;
-        let r = self.nodes.get_mut(&l).unwrap().raft.as_mut().unwrap().propose(data.to_vec());
+        let r = self
+            .nodes
+            .get_mut(&l)
+            .unwrap()
+            .raft
+            .as_mut()
+            .unwrap()
+            .propose(data.to_vec());
         self.handle_ready(l);
         self.deliver_all();
         r
@@ -247,7 +272,13 @@ fn elects_and_replicates() {
     }
     let f = if l == 1 { 2 } else { 1 };
     assert_eq!(
-        net.nodes.get_mut(&f).unwrap().raft.as_mut().unwrap().propose(vec![1]),
+        net.nodes
+            .get_mut(&f)
+            .unwrap()
+            .raft
+            .as_mut()
+            .unwrap()
+            .propose(vec![1]),
         Err(ProposeError::NotLeader(l))
     );
     assert!(net.nodes[&l].raft.as_ref().unwrap().leader_lease(10));
@@ -275,7 +306,11 @@ fn leader_crash_and_restart() {
     for id in 1..=3 {
         assert_eq!(net.sm(id), &want, "node {id}");
     }
-    assert_eq!(net.leader(), Some(l2), "a restarted node does not depose a healthy leader");
+    assert_eq!(
+        net.leader(),
+        Some(l2),
+        "a restarted node does not depose a healthy leader"
+    );
 }
 
 #[test]
@@ -297,7 +332,11 @@ fn minority_partition_cannot_commit_and_old_leader_steps_down() {
     let lost = net.propose(b"lost");
     assert!(lost.is_ok());
     net.run(40);
-    assert_ne!(net.nodes[&l].raft.as_ref().unwrap().role(), Role::Leader, "check quorum");
+    assert_ne!(
+        net.nodes[&l].raft.as_ref().unwrap().role(),
+        Role::Leader,
+        "check quorum"
+    );
     let l2 = net.leader().expect("majority side elects");
     assert!(l2 != l && l2 != buddy);
     net.propose(b"b").unwrap();
@@ -345,7 +384,10 @@ fn lossy_network_random_crashes() {
         net.drop_pct = 0;
         net.cut.clear();
         net.run(80);
-        assert!(proposed > 20, "seed {seed}: only {proposed} proposals accepted");
+        assert!(
+            proposed > 20,
+            "seed {seed}: only {proposed} proposals accepted"
+        );
         let s1 = net.sm(1).clone();
         for id in 2..=5 {
             assert_eq!(net.sm(id), &s1, "seed {seed} node {id}");
@@ -405,25 +447,54 @@ fn voter_changes() {
     net.run(40);
     let l = net.leader().unwrap();
     // As a learner it receives the log without voting.
-    net.nodes.get_mut(&l).unwrap().raft.as_mut().unwrap().set_learners(vec![4]);
+    net.nodes
+        .get_mut(&l)
+        .unwrap()
+        .raft
+        .as_mut()
+        .unwrap()
+        .set_learners(vec![4]);
     net.propose(b"0").unwrap();
     net.run(5);
     assert_eq!(net.sm(4), &vec![b"0".to_vec()]);
-    net.nodes.get_mut(&l).unwrap().raft.as_mut().unwrap().set_learners(vec![]);
+    net.nodes
+        .get_mut(&l)
+        .unwrap()
+        .raft
+        .as_mut()
+        .unwrap()
+        .set_learners(vec![]);
     net.propose(b"1").unwrap();
     let r = net.nodes.get_mut(&l).unwrap().raft.as_mut().unwrap();
-    assert_eq!(r.propose_voters(vec![1, 2, 3, 4, 5]), Err(ProposeError::BadVoterChange));
+    assert_eq!(
+        r.propose_voters(vec![1, 2, 3, 4, 5]),
+        Err(ProposeError::BadVoterChange)
+    );
     r.propose_voters(vec![1, 2, 3, 4]).unwrap();
-    assert_eq!(r.propose_voters(vec![1, 2, 4]), Err(ProposeError::BadVoterChange), "one at a time");
+    assert_eq!(
+        r.propose_voters(vec![1, 2, 4]),
+        Err(ProposeError::BadVoterChange),
+        "one at a time"
+    );
     net.handle_ready(l);
     net.run(10);
     for id in 1..=4 {
-        assert_eq!(net.nodes[&id].raft.as_ref().unwrap().voters(), &[1, 2, 3, 4]);
+        assert_eq!(
+            net.nodes[&id].raft.as_ref().unwrap().voters(),
+            &[1, 2, 3, 4]
+        );
     }
     assert_eq!(net.sm(4), &vec![b"0".to_vec(), b"1".to_vec()]);
     // Remove the leader itself: it steps down, the rest elect.
     let vs: Vec<u32> = (1..=4).filter(|x| *x != l).collect();
-    net.nodes.get_mut(&l).unwrap().raft.as_mut().unwrap().propose_voters(vs.clone()).unwrap();
+    net.nodes
+        .get_mut(&l)
+        .unwrap()
+        .raft
+        .as_mut()
+        .unwrap()
+        .propose_voters(vs.clone())
+        .unwrap();
     net.handle_ready(l);
     net.run(60);
     let l2 = net.leader().unwrap();
@@ -431,6 +502,9 @@ fn voter_changes() {
     net.propose(b"2").unwrap();
     net.run(3);
     for id in vs {
-        assert_eq!(net.sm(id), &vec![b"0".to_vec(), b"1".to_vec(), b"2".to_vec()]);
+        assert_eq!(
+            net.sm(id),
+            &vec![b"0".to_vec(), b"1".to_vec(), b"2".to_vec()]
+        );
     }
 }

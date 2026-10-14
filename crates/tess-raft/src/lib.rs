@@ -202,6 +202,8 @@ pub struct Raft {
     ready: Ready,
     /// Smallest log index changed since the last [`Self::take_ready`].
     dirty_from: Option<u64>,
+    /// Commit index the current leader announced last.
+    leader_commit: u64,
 }
 
 /// Restored durable state.
@@ -236,6 +238,7 @@ impl Raft {
             rng: seed | 1,
             ready: Ready::default(),
             dirty_from: None,
+            leader_commit: 0,
         };
         for e in st.entries {
             if e.index == r.last_index() + 1 {
@@ -286,6 +289,14 @@ impl Raft {
     }
     pub fn commit_index(&self) -> u64 {
         self.commit
+    }
+    /// Whether this node applied everything the leader reported committed
+    /// (a follower that is current; always true on the leader).
+    pub fn caught_up(&self) -> bool {
+        match self.role {
+            Role::Leader => self.applied >= self.commit,
+            _ => self.leader != 0 && self.applied >= self.leader_commit,
+        }
     }
     pub fn applied_index(&self) -> u64 {
         self.applied
@@ -357,6 +368,9 @@ impl Raft {
             self.set_hs(term, 0);
         }
         self.role = Role::Follower;
+        if leader != self.leader {
+            self.leader_commit = 0;
+        }
         self.leader = leader;
         self.votes.clear();
         self.progress.clear();
@@ -372,7 +386,9 @@ impl Raft {
             }
             // Check quorum: step down when a majority stayed silent for a
             // whole election timeout.
-            if self.elapsed >= self.cfg.election_ticks && !self.quorum_recent(self.cfg.election_ticks) {
+            if self.elapsed >= self.cfg.election_ticks
+                && !self.quorum_recent(self.cfg.election_ticks)
+            {
                 let t = self.hs.term;
                 self.become_follower(t, 0);
                 return;
@@ -456,7 +472,13 @@ impl Raft {
         self.elapsed = 0;
         self.progress.clear();
         let next = self.last_index() + 1;
-        for v in self.voters.iter().chain(&self.learners).copied().collect::<Vec<_>>() {
+        for v in self
+            .voters
+            .iter()
+            .chain(&self.learners)
+            .copied()
+            .collect::<Vec<_>>()
+        {
             if v != self.id {
                 self.progress.insert(
                     v,
@@ -601,15 +623,22 @@ impl Raft {
     pub fn step(&mut self, from: NodeId, m: Msg) {
         let term = m.term();
         // Pre-votes and their grants never move terms.
-        let pre = matches!(m, Msg::Vote { pre: true, .. } | Msg::VoteResp { pre: true, .. });
+        let pre = matches!(
+            m,
+            Msg::Vote { pre: true, .. } | Msg::VoteResp { pre: true, .. }
+        );
         if term > self.hs.term && !pre {
             match &m {
                 // A vote request while we follow a live leader is ignored
                 // (leader stickiness), so a rejoining node cannot depose
                 // it; check-quorum bounds how long a dead leader is
                 // followed.
-                Msg::Vote { .. } if self.leader != 0 && self.elapsed < self.cfg.election_ticks => return,
-                Msg::Append { .. } | Msg::InstallSnapshot { .. } => self.become_follower(term, from),
+                Msg::Vote { .. } if self.leader != 0 && self.elapsed < self.cfg.election_ticks => {
+                    return;
+                }
+                Msg::Append { .. } | Msg::InstallSnapshot { .. } => {
+                    self.become_follower(term, from)
+                }
                 _ => self.become_follower(term, 0),
             }
         }
@@ -628,7 +657,11 @@ impl Raft {
                 entries,
                 commit,
             } => self.on_append(from, term, prev_index, prev_term, entries, commit),
-            Msg::AppendResp { term, success, index } => self.on_append_resp(from, term, success, index),
+            Msg::AppendResp {
+                term,
+                success,
+                index,
+            } => self.on_append_resp(from, term, success, index),
             Msg::InstallSnapshot { term, snapshot } => self.on_snapshot(from, term, snapshot),
         }
     }
@@ -680,7 +713,15 @@ impl Raft {
         }
     }
 
-    fn on_append(&mut self, from: NodeId, term: u64, prev_index: u64, prev_term: u64, entries: Vec<Entry>, commit: u64) {
+    fn on_append(
+        &mut self,
+        from: NodeId,
+        term: u64,
+        prev_index: u64,
+        prev_term: u64,
+        entries: Vec<Entry>,
+        commit: u64,
+    ) {
         if term < self.hs.term {
             let t = self.hs.term;
             self.send(
@@ -697,6 +738,7 @@ impl Raft {
             self.become_follower(term, from);
         }
         self.elapsed = 0;
+        self.leader_commit = self.leader_commit.max(commit);
         let t = self.hs.term;
         // Entries up to our snapshot are committed: skip them.
         let (mut prev_index, mut prev_term, mut entries) = (prev_index, prev_term, entries);
@@ -737,7 +779,8 @@ impl Raft {
                     // Conflict: drop it and everything after.
                     let keep = (e.index - self.snap.index - 1) as usize;
                     self.log.truncate(keep);
-                    self.ready.truncate_from = Some(self.ready.truncate_from.map_or(e.index, |x| x.min(e.index)));
+                    self.ready.truncate_from =
+                        Some(self.ready.truncate_from.map_or(e.index, |x| x.min(e.index)));
                     self.recompute_voters();
                 }
                 None => {}
@@ -793,7 +836,11 @@ impl Raft {
             }
             p.next = p.matched + 1;
             self.maybe_commit();
-            if self.progress.get(&from).is_some_and(|p| p.next <= self.last_index()) {
+            if self
+                .progress
+                .get(&from)
+                .is_some_and(|p| p.next <= self.last_index())
+            {
                 self.send_append(from);
             }
         } else {
@@ -818,7 +865,9 @@ impl Raft {
             })
             .collect();
         m.sort_unstable_by(|a, b| b.cmp(a));
-        let Some(&n) = m.get(self.quorum() - 1) else { return };
+        let Some(&n) = m.get(self.quorum() - 1) else {
+            return;
+        };
         if n > self.commit && self.term_at(n) == Some(self.hs.term) {
             self.commit = n;
             // Tell followers soon; heartbeats carry it anyway.
@@ -840,6 +889,8 @@ impl Raft {
             return;
         }
         self.elapsed = 0;
+        self.leader = from;
+        self.leader_commit = self.leader_commit.max(s.index);
         let t = self.hs.term;
         let idx = s.index;
         if idx > self.commit {
@@ -882,7 +933,9 @@ impl Raft {
         if index <= self.snap.index || index > self.applied {
             return;
         }
-        let Some(term) = self.term_at(index) else { return };
+        let Some(term) = self.term_at(index) else {
+            return;
+        };
         // Voters as of `index`.
         let mut voters = self.snap.voters.clone();
         for e in &self.log {
@@ -930,7 +983,10 @@ impl Raft {
             }
         }
         // A removed leader steps down once its removal is committed.
-        if self.role == Role::Leader && !self.is_voter(self.id) && self.commit >= self.last_voters_index() {
+        if self.role == Role::Leader
+            && !self.is_voter(self.id)
+            && self.commit >= self.last_voters_index()
+        {
             let t = self.hs.term;
             self.become_follower(t, 0);
         }

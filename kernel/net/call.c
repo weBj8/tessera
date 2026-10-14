@@ -20,6 +20,10 @@
 #define TESS_CALL_TIMEOUT (60 * HZ)
 /* Transient failures (peer down, epoch change) are retried this long. */
 #define TESS_RETRY_MS 30000
+/* A token held by a failed node is free once the node is declared failed
+ * (failure_ms), its lease ran out (lease_ms) and its journal is replayed:
+ * wait that long. */
+#define TESS_RECOVERY_RETRY_MS 180000
 #define TESS_RETRY_STEP_MS 100
 
 static void call_init(struct tess_call *c, void *buf, size_t len)
@@ -145,7 +149,10 @@ int tess_tok_acquire(u32 server, const u8 fs_id[16], u32 key_type,
 			*seq = c.seq;
 			return 0;
 		}
-		if ((err != -EAGAIN && err != -EBUSY) || waited >= TESS_RETRY_MS)
+		if (err != -EAGAIN && err != -EBUSY && err != TESS_ERECOVERING)
+			return err;
+		if (waited >= TESS_RECOVERY_RETRY_MS ||
+		    (err == -EBUSY && waited >= TESS_RETRY_MS))
 			return err;
 		msleep(TESS_RETRY_STEP_MS);
 		waited += TESS_RETRY_STEP_MS;
@@ -173,8 +180,18 @@ static void tess_serve_work(struct work_struct *w)
 	void *buf = NULL;
 	size_t buf_len = 0;
 	u64 size = 0;
+	bool member;
 	int err = 0;
 
+	/* NSD-server fencing (§12.6): nothing from a node that left the
+	 * membership, even if its request was queued before. */
+	mutex_lock(&tm.lock);
+	member = tess_node_is_member(tm.node, r->from);
+	mutex_unlock(&tm.lock);
+	if (!member) {
+		err = -EACCES;
+		goto reply;
+	}
 	down_read(&tm.served_sem);
 	if (r->nsd < tm.n_served && tm.served[r->nsd])
 		bdev = file_bdev(tm.served[r->nsd]);
@@ -209,6 +226,7 @@ static void tess_serve_work(struct work_struct *w)
 	}
 out:
 	up_read(&tm.served_sem);
+reply:
 	mutex_lock(&tm.lock);
 	tess_node_serve_reply(tm.node, r->from, r->xid, r->op, err, buf,
 			      err ? 0 : buf_len, size);
@@ -360,5 +378,94 @@ void tess_queue_revoke(const struct tess_action *a)
 	r->req.key_ino = a->key_ino;
 	r->req.mode = a->mode;
 	r->req.ticket = a->ticket;
+	queue_work(tm.svc_wq, &r->work);
+}
+
+/* ---- recovery of a failed node's journal (§13.1, §13.2) ------------------ */
+
+struct tess_recover {
+	struct work_struct work;
+	u8 fs_id[16];
+	u32 node;
+	bool rebooted;
+};
+
+static int recover_once(const u8 fs_id[16], u32 node)
+{
+	struct tess_sb *s;
+	int err;
+
+	s = kzalloc(sizeof(*s), GFP_KERNEL);
+	if (!s)
+		return -ENOMEM;
+	mutex_init(&s->lock);
+	INIT_LIST_HEAD(&s->list);
+	mutex_lock(&tm.lock);
+	s->fs = tess_fs_open_recovery(tm.node, fs_id, node);
+	mutex_unlock(&tm.lock);
+	if (!s->fs) {
+		kfree(s);
+		return -ENODEV;
+	}
+	err = tess_disks_open(s);
+	if (!err) {
+		tess_lock(s);
+		err = TESS_RUN(s, tess_fs_mount(s->fs, tess_now()));
+		tess_unlock(s);
+	}
+	tess_disks_close(s);
+	tess_fs_free(s->fs);
+	kfree(s);
+	return err;
+}
+
+static void tess_recover_work(struct work_struct *w)
+{
+	struct tess_recover *r = container_of(w, struct tess_recover, work);
+	unsigned int tries = 0;
+	int err;
+
+	if (!r->rebooted) {
+		/* Fence (§12.5): the failed node may write until its lease
+		 * runs out; add the longest leader overlap and I/O time. */
+		u32 wait = READ_ONCE(tm.lease_ms);
+
+		wait = (wait ? wait : 10000) + 4000;
+
+		pr_info("tessera: node %u failed, recovering file system %16phN in %u ms\n",
+			r->node, r->fs_id, wait);
+		msleep(wait);
+	}
+	while ((err = recover_once(r->fs_id, r->node)) && !READ_ONCE(tm.stopping) &&
+	       ++tries < 60) {
+		pr_warn("tessera: recovery of node %u failed (%d), retrying\n",
+			r->node, err);
+		msleep(1000);
+	}
+	if (err) {
+		/* Its tokens stay held: better blocked than corrupt. */
+		pr_err("tessera: recovery of node %u in %16phN failed: %d\n",
+		       r->node, r->fs_id, err);
+		kfree(r);
+		return;
+	}
+	pr_info("tessera: journal of node %u in %16phN replayed, its tokens are released\n",
+		r->node, r->fs_id);
+	mutex_lock(&tm.lock);
+	tess_node_recovered(tm.node, r->fs_id, r->node);
+	tess_run_actions();
+	mutex_unlock(&tm.lock);
+	kfree(r);
+}
+
+void tess_queue_recover(const struct tess_action *a)
+{
+	struct tess_recover *r = kzalloc(sizeof(*r), GFP_NOFS | __GFP_NOFAIL);
+
+	lockdep_assert_held(&tm.lock);
+	INIT_WORK(&r->work, tess_recover_work);
+	memcpy(r->fs_id, a->fs_id, 16);
+	r->node = a->from;
+	r->rebooted = a->mode != 0;
 	queue_work(tm.svc_wq, &r->work);
 }

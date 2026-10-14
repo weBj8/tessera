@@ -46,8 +46,8 @@ static void tess_sync_work(struct work_struct *w)
 	tess_lock(s);
 	err = tess_sync_locked(s);
 	tess_unlock(s);
-	if (err)
-		pr_err("tessera: periodic sync failed: %d\n", err);
+	if (err && !READ_ONCE(s->expelled))
+		pr_err_ratelimited("tessera: periodic sync failed: %d\n", err);
 	if (READ_ONCE(s->mounted))
 		queue_delayed_work(tm.wq, &s->sync_work, TESS_SYNC_INTERVAL);
 }
@@ -92,7 +92,8 @@ static void tess_sb_free(struct tess_sb *s)
 		return;
 	if (!list_empty(&s->list)) {
 		tess_mount_unregister(s);
-		/* Give back every token (the TS forgets this node's holds). */
+		/* Give back every token (the TS forgets this node's holds);
+		 * an expelled mount has none left. */
 		mutex_lock(&tm.lock);
 		tess_fs_tok_release_all(s->fs, tm.node);
 		tess_run_actions();

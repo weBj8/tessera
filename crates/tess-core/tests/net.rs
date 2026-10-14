@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, VecDeque};
 use tess_core::net::{Action, ConnId, Event, Node, PING_INTERVAL_NS};
 use tess_core::svc::{Out, Services};
 use tess_proto::ctl::{Endpoint, Member, Membership, PeerState};
+use tess_proto::types::NodeId;
 
 type Addr = ([u8; 4], u16);
 
@@ -30,6 +31,8 @@ struct Net {
     chunk: usize,
     /// Nodes whose listener is down.
     dead: Vec<bool>,
+    /// Frozen nodes: nothing reaches them, they send nothing.
+    frozen: Vec<bool>,
 }
 
 fn view(n: u32, epoch: u64, local: u32) -> Membership {
@@ -44,6 +47,7 @@ fn view(n: u32, epoch: u64, local: u32) -> Membership {
                     ipv4: [10, 0, 0, i as u8],
                     port: 1191,
                 },
+                incarnation: 0,
             })
             .collect(),
     }
@@ -52,7 +56,9 @@ fn view(n: u32, epoch: u64, local: u32) -> Membership {
 impl Net {
     fn new(n: usize, chunk: usize) -> Self {
         Self {
-            nodes: (0..n).map(|i| Services::new(Node::new([i as u8 + 1; 16]))).collect(),
+            nodes: (0..n)
+                .map(|i| Services::new(Node::new([i as u8 + 1; 16])))
+                .collect(),
             outs: vec![Vec::new(); n],
             addrs: (0..n).map(|i| ([10, 0, 0, i as u8 + 1], 1191)).collect(),
             links: BTreeMap::new(),
@@ -61,6 +67,7 @@ impl Net {
             now: 1,
             chunk,
             dead: vec![false; n],
+            frozen: vec![false; n],
         }
     }
 
@@ -88,6 +95,9 @@ impl Net {
             }
             if let Some((i, c, bytes)) = self.wire.pop_front() {
                 progressed = true;
+                if self.frozen[i] {
+                    continue;
+                }
                 for part in bytes.chunks(self.chunk) {
                     self.nodes[i].node_mut().on_recv(c, part, self.now);
                 }
@@ -131,7 +141,9 @@ impl Net {
     fn advance(&mut self, ns: u64) {
         self.now += ns;
         for i in 0..self.nodes.len() {
-            self.nodes[i].node_mut().tick(self.now);
+            if !self.frozen[i] {
+                self.nodes[i].node_mut().tick(self.now);
+            }
         }
         self.pump();
     }
@@ -202,7 +214,10 @@ fn reconnects_after_peer_restart() {
     // Node 3 comes back with a new boot id.
     net.nodes[2] = Services::new(Node::new([0x33; 16]));
     net.dead[2] = false;
-    net.nodes[2].node_mut().set_membership(view(3, 1, 3), net.now).unwrap();
+    net.nodes[2]
+        .node_mut()
+        .set_membership(view(3, 1, 3), net.now)
+        .unwrap();
     net.advance(2 * PING_INTERVAL_NS);
     assert!(net.all_up());
     let s = net.nodes[0].node().status();
@@ -229,8 +244,18 @@ fn view_changes() {
     net.install(3, 2);
     assert!(net.all_up());
     // Stale and identical views.
-    assert!(net.nodes[0].node_mut().set_membership(view(3, 1, 1), net.now).is_err());
-    assert!(net.nodes[0].node_mut().set_membership(view(3, 2, 1), net.now).is_ok());
+    assert!(
+        net.nodes[0]
+            .node_mut()
+            .set_membership(view(3, 1, 1), net.now)
+            .is_err()
+    );
+    assert!(
+        net.nodes[0]
+            .node_mut()
+            .set_membership(view(3, 2, 1), net.now)
+            .is_ok()
+    );
     // Shrink back to 2: node 3 is dropped by its peers.
     for i in 0..2 {
         net.nodes[i]
@@ -281,6 +306,8 @@ mod svc {
         net: Net,
         disk: Vec<u8>,
         toks: Vec<TokClient>,
+        /// `Out::Recover` seen per node.
+        recover: Vec<(usize, NodeId)>,
     }
 
     impl Cluster {
@@ -298,6 +325,7 @@ mod svc {
                 net,
                 disk: vec![0; 64 * 1024],
                 toks: (0..3).map(|_| TokClient::new()).collect(),
+                recover: Vec::new(),
             }
         }
 
@@ -331,7 +359,14 @@ mod svc {
                                     _ => Vec::new(),
                                 };
                                 let size = self.disk.len() as u64;
-                                self.net.nodes[n].serve_reply(from, xid, op, TessErr::Ok, &rd, size);
+                                self.net.nodes[n].serve_reply(
+                                    from,
+                                    xid,
+                                    op,
+                                    TessErr::Ok,
+                                    &rd,
+                                    size,
+                                );
                             }
                             Out::Revoke {
                                 from,
@@ -346,6 +381,7 @@ mod svc {
                                 let rep = t.end_revoke(ticket, key, want_mode).to_vec().unwrap();
                                 self.net.nodes[n].tok_revoke_reply(from, xid, &rep);
                             }
+                            Out::Recover { node, .. } => self.recover.push((n, node)),
                             o if n == i => done.push(o),
                             o => panic!("unexpected output on node {n}: {o:?}"),
                         }
@@ -362,12 +398,14 @@ mod svc {
             self.net.nodes[i].tok_acquire(7, 1, FS, KEY, mode);
             let out = self.settle(i);
             match out.as_slice() {
-                [Out::TokDone {
-                    cookie: 7,
-                    status: TessErr::Ok,
-                    mode,
-                    seq,
-                }] => {
+                [
+                    Out::TokDone {
+                        cookie: 7,
+                        status: TessErr::Ok,
+                        mode,
+                        seq,
+                    },
+                ] => {
                     self.toks[i].granted(KEY, *mode, *seq);
                     *mode
                 }
@@ -397,22 +435,53 @@ mod svc {
         let data: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
         c.net.nodes[2].nsd_write(1, 1, [9; 16], 8 * SECTOR, &data);
         let out = c.settle(2);
-        assert!(matches!(out.as_slice(), [Out::NsdDone { cookie: 1, status: TessErr::Ok, .. }]), "{out:?}");
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Out::NsdDone {
+                    cookie: 1,
+                    status: TessErr::Ok,
+                    ..
+                }]
+            ),
+            "{out:?}"
+        );
         assert_eq!(&c.disk[4096..8192], &data[..]);
         for i in [0, 1, 2] {
             c.net.nodes[i].nsd_read(2, 1, [9; 16], 8 * SECTOR, 4096);
             match c.settle(i).as_slice() {
-                [Out::NsdDone { status: TessErr::Ok, data: d, .. }] => assert_eq!(d, &data),
+                [
+                    Out::NsdDone {
+                        status: TessErr::Ok,
+                        data: d,
+                        ..
+                    },
+                ] => assert_eq!(d, &data),
                 o => panic!("{o:?}"),
             }
         }
         c.net.nodes[1].nsd_info(3, 1, [9; 16]);
-        assert!(matches!(c.settle(1).as_slice(), [Out::NsdDone { size: 65536, .. }]));
+        assert!(matches!(
+            c.settle(1).as_slice(),
+            [Out::NsdDone { size: 65536, .. }]
+        ));
         // Unknown NSD and a server that does not serve it.
         c.net.nodes[1].nsd_read(4, 1, [8; 16], 0, 512);
-        assert!(matches!(c.settle(1).as_slice(), [Out::NsdDone { status: TessErr::NotServed, .. }]));
+        assert!(matches!(
+            c.settle(1).as_slice(),
+            [Out::NsdDone {
+                status: TessErr::NotServed,
+                ..
+            }]
+        ));
         c.net.nodes[0].nsd_read(5, 3, [9; 16], 0, 512);
-        assert!(matches!(c.settle(0).as_slice(), [Out::NsdDone { status: TessErr::NotServed, .. }]));
+        assert!(matches!(
+            c.settle(0).as_slice(),
+            [Out::NsdDone {
+                status: TessErr::NotServed,
+                ..
+            }]
+        ));
     }
 
     #[test]
@@ -424,11 +493,86 @@ mod svc {
         c.net.dead[0] = true;
         let out = c.settle(1);
         assert!(
-            out.iter().any(|o| matches!(o, Out::NsdDone { cookie: 1, status: TessErr::Shutdown, .. })),
+            out.iter().any(|o| matches!(
+                o,
+                Out::NsdDone {
+                    cookie: 1,
+                    status: TessErr::Shutdown,
+                    ..
+                }
+            )),
             "{out:?}"
         );
         c.net.nodes[1].tok_acquire(2, 1, FS, KEY, Mode::Ro);
         let out = c.settle(1);
-        assert!(matches!(out.as_slice(), [Out::TokDone { status: TessErr::Shutdown, .. }]), "{out:?}");
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Out::TokDone {
+                    status: TessErr::Shutdown,
+                    ..
+                }]
+            ),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn frozen_holder_is_recovered_before_its_tokens_move() {
+        let mut c = Cluster::new();
+        assert_eq!(c.acquire(2, Mode::Xw), Mode::Xw);
+        c.net.frozen[2] = true;
+        // The revoke to the frozen holder never returns; the peer times
+        // out and the acquire fails instead of hanging.
+        c.net.nodes[1].tok_acquire(9, 1, FS, KEY, Mode::Ro);
+        assert!(c.settle(1).is_empty());
+        for _ in 0..7 {
+            c.net.advance(1_000_000_000);
+        }
+        let out = c.settle(1);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Out::TokDone {
+                    cookie: 9,
+                    status: TessErr::Shutdown,
+                    ..
+                }]
+            ),
+            "{out:?}"
+        );
+        // Node 3 is declared failed: the token server recovers it first.
+        let now = c.net.now;
+        for i in 0..2 {
+            let mut v = view(3, 2, i as u32 + 1);
+            v.members.retain(|m| m.node != 3);
+            c.net.nodes[i].set_membership(v, now).unwrap();
+        }
+        c.net.nodes[1].tok_acquire(10, 1, FS, KEY, Mode::Ro);
+        let out = c.settle(1);
+        assert_eq!(c.recover, vec![(0, 3)]);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Out::TokDone {
+                    cookie: 10,
+                    status: TessErr::Recovering,
+                    ..
+                }]
+            ),
+            "{out:?}"
+        );
+        c.net.nodes[0].recovered(FS, 3);
+        assert_eq!(c.acquire(1, Mode::Xw), Mode::Xw);
+        // A node that comes back as a new incarnation is recovered again
+        // only if it held something.
+        let now = c.net.now;
+        for i in 0..2 {
+            let mut v = view(3, 3, i as u32 + 1);
+            v.members.retain(|m| m.node != 3);
+            c.net.nodes[i].set_membership(v, now).unwrap();
+        }
+        c.settle(1);
+        assert_eq!(c.recover.len(), 1);
     }
 }

@@ -27,7 +27,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use tess_proto::wire::{Bytes, Wire};
-use tess_raft::{Config as RaftConfig, EntryKind, ProposeError, Raft, Ready, Restored, Role, Snapshot};
+use tess_raft::{
+    Config as RaftConfig, EntryKind, ProposeError, Raft, Ready, Restored, Role, Snapshot,
+};
 
 use crate::config::{ClusterConfig, parse_hex16};
 use crate::proto::{
@@ -57,15 +59,33 @@ pub enum Ev {
     Tick,
     Peer(Box<Envelope>),
     Api(Request, Sender<Response>),
+    /// The module was expelled for this incarnation: rejoin.
+    Expelled(u32),
 }
 
 enum Reply {
     Local(Sender<Response>),
-    Remote { to: u32, req_id: u64 },
+    Remote {
+        to: u32,
+        req_id: u64,
+    },
+    /// The daemon's own proposal (failure detection, rejoin).
+    None,
 }
 
-/// Latest configuration and local node id, for the module thread.
-type Watch = Arc<(Mutex<Option<(ClusterConfig, u32)>>, Condvar)>;
+/// What the module thread must make true in the kernel module.
+#[derive(Clone, Default)]
+struct ModState {
+    cfg: Option<ClusterConfig>,
+    me: u32,
+    /// Disk lease end (§12.5); `None` = no lease.
+    lease: Option<Instant>,
+    /// Expel the module for this incarnation (the node was declared
+    /// failed, §13.7).
+    expel: Option<u32>,
+}
+
+type Watch = Arc<(Mutex<ModState>, Condvar)>;
 
 struct Daemon {
     o: Opts,
@@ -83,6 +103,17 @@ struct Daemon {
     fwd: BTreeMap<u64, (Instant, Sender<Response>)>,
     next_req: u64,
     watch: Watch,
+    /// Leader: when each node was last heard from (failure detection).
+    heard: BTreeMap<u32, Instant>,
+    was_leader: bool,
+    /// Last message from the current leader (lease renewal).
+    leader_contact: Option<Instant>,
+    lease: Option<Instant>,
+    /// The module was expelled for this incarnation.
+    expelled: Option<u32>,
+    last_rejoin: Option<Instant>,
+    /// A down-proposal is in flight (one at a time).
+    proposing_down: Option<Instant>,
 }
 
 fn text(s: impl Into<String>) -> Bytes {
@@ -144,7 +175,9 @@ fn api_listener(l: UnixListener, tx: Sender<Ev>) {
         let Ok(mut s) = s else { continue };
         let tx = tx.clone();
         std::thread::spawn(move || {
-            let Ok(req) = read_frame::<Request>(&mut s) else { return };
+            let Ok(req) = read_frame::<Request>(&mut s) else {
+                return;
+            };
             let (rtx, rrx) = channel();
             if tx.send(Ev::Api(req, rtx)).is_err() {
                 return;
@@ -156,24 +189,50 @@ fn api_listener(l: UnixListener, tx: Sender<Ev>) {
     }
 }
 
-/// Keep the module's view equal to the applied configuration.
-fn module_loop(w: Watch) {
+/// Keep the module equal to what the daemon decided: view, lease, expel.
+fn module_loop(w: Watch, tx: Sender<Ev>) {
     let mut last_err = String::new();
+    let mut expelled: Option<u32> = None;
     loop {
-        let cur = {
+        let st = {
             let (m, cv) = &*w;
             let g = match m.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            let g = match cv.wait_timeout(g, Duration::from_secs(1)) {
+            let g = match cv.wait_timeout(g, Duration::from_millis(500)) {
                 Ok((g, _)) => g,
                 Err(p) => p.into_inner().0,
             };
             g.clone()
         };
-        let Some((cfg, me)) = cur else { continue };
-        match push_module(&cfg, me) {
+        let r = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let Some(cfg) = st.cfg.as_ref() else {
+                return Ok(());
+            };
+            let module = crate::genl::Module::open()?;
+            if let Some(inc) = st.expel {
+                if expelled != Some(inc) {
+                    module.expel()?;
+                    eprintln!("tesserad: this node was declared failed: module expelled");
+                    expelled = Some(inc);
+                }
+                let _ = tx.send(Ev::Expelled(inc));
+                return Ok(());
+            }
+            push_module(&module, cfg, st.me)?;
+            let left = st.lease.map_or(0, |t| {
+                t.saturating_duration_since(Instant::now()).as_millis()
+            });
+            if left > 0 {
+                module.set_lease(&tess_proto::ctl::Lease {
+                    valid_ms: u32::try_from(left).unwrap_or(u32::MAX),
+                    lease_ms: u32::try_from(cfg.params.lease_ms).unwrap_or(u32::MAX),
+                })?;
+            }
+            Ok(())
+        })();
+        match r {
             Ok(()) => last_err.clear(),
             Err(e) => {
                 let e = e.to_string();
@@ -187,10 +246,13 @@ fn module_loop(w: Watch) {
 }
 
 /// Push the view if the module's differs from the configuration.
-fn push_module(cfg: &ClusterConfig, me: u32) -> Result<(), Box<dyn std::error::Error>> {
-    let module = crate::genl::Module::open()?;
+fn push_module(
+    module: &crate::genl::Module,
+    cfg: &ClusterConfig,
+    me: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
     let st = module.status()?;
-    if cfg.nodes.iter().all(|n| n.id != me) {
+    if cfg.nodes.iter().all(|n| n.id != me || n.down) {
         return Ok(());
     }
     if st.epoch != cfg.cluster.epoch || st.local != me {
@@ -228,10 +290,10 @@ pub fn run(o: Opts) -> io::Result<()> {
         let tx = tx.clone();
         std::thread::spawn(move || api_listener(api, tx));
     }
-    let watch: Watch = Arc::new((Mutex::new(None), Condvar::new()));
+    let watch: Watch = Arc::new((Mutex::new(ModState::default()), Condvar::new()));
     if o.module {
-        let w = watch.clone();
-        std::thread::spawn(move || module_loop(w));
+        let (w, tx) = (watch.clone(), tx.clone());
+        std::thread::spawn(move || module_loop(w, tx));
     }
     let tick = o.tick;
     std::thread::spawn(move || {
@@ -266,6 +328,13 @@ impl Daemon {
             fwd: BTreeMap::new(),
             next_req: 1,
             watch,
+            heard: BTreeMap::new(),
+            was_leader: false,
+            leader_contact: None,
+            lease: None,
+            expelled: None,
+            last_rejoin: None,
+            proposing_down: None,
             o,
         };
         if let Some(id) = ident {
@@ -299,10 +368,18 @@ impl Daemon {
 
     fn handle(&mut self, ev: Ev) -> io::Result<()> {
         match ev {
+            Ev::Expelled(inc) => {
+                if self.expelled != Some(inc) {
+                    self.expelled = Some(inc);
+                }
+                self.maybe_rejoin()?;
+            }
             Ev::Tick => {
                 if let Some(r) = self.raft.as_mut() {
                     r.tick();
                 }
+                self.liveness()?;
+                self.maybe_rejoin()?;
                 let now = Instant::now();
                 let old: Vec<u64> = self
                     .fwd
@@ -342,10 +419,18 @@ impl Daemon {
             return Ok(());
         }
         self.addrs.insert(env.from, from_addr);
+        self.heard.insert(env.from, Instant::now());
         match env.body {
             PeerBody::Raft(m) => {
                 if let Some(r) = self.raft.as_mut() {
+                    let leader_msg = matches!(
+                        m,
+                        tess_raft::Msg::Append { .. } | tess_raft::Msg::InstallSnapshot { .. }
+                    );
                     r.step(env.from, m);
+                    if leader_msg && r.leader() == env.from {
+                        self.leader_contact = Some(Instant::now());
+                    }
                 }
             }
             PeerBody::Forward { req_id, req } => self.on_request(
@@ -370,6 +455,7 @@ impl Daemon {
                 let _ = tx.send(resp);
             }
             Reply::Remote { to, req_id } => self.send(to, PeerBody::ForwardResp { req_id, resp }),
+            Reply::None => {}
         }
     }
 
@@ -466,7 +552,9 @@ impl Daemon {
 
     fn propose(&mut self, cmd: ConfigCmd, reply: Reply) -> io::Result<()> {
         let data = cmd.to_vec().map_err(|e| io::Error::other(e.to_string()))?;
-        let Some(r) = self.raft.as_mut() else { return Ok(()) };
+        let Some(r) = self.raft.as_mut() else {
+            return Ok(());
+        };
         match r.propose(data) {
             Ok((index, term)) => {
                 self.pending.insert(index, (term, reply));
@@ -480,7 +568,10 @@ impl Daemon {
 
     fn bootstrap(&mut self, config: &[u8], reply: Reply) -> io::Result<()> {
         if self.raft.is_some() {
-            self.reply(reply, Response::Error(text("this node already belongs to a cluster")));
+            self.reply(
+                reply,
+                Response::Error(text("this node already belongs to a cluster")),
+            );
             return Ok(());
         }
         let c = match ClusterConfig::parse(&String::from_utf8_lossy(config)) {
@@ -493,7 +584,10 @@ impl Daemon {
         let Some(me) = c.node_by_name(&self.o.name).filter(|n| n.quorum) else {
             self.reply(
                 reply,
-                Response::Error(text(format!("{} must be a quorum node of the new cluster", self.o.name))),
+                Response::Error(text(format!(
+                    "{} must be a quorum node of the new cluster",
+                    self.o.name
+                ))),
             );
             return Ok(());
         };
@@ -567,7 +661,9 @@ impl Daemon {
     fn drain(&mut self) -> io::Result<()> {
         loop {
             self.reconcile();
-            let Some(r) = self.raft.as_mut() else { return Ok(()) };
+            let Some(r) = self.raft.as_mut() else {
+                return Ok(());
+            };
             let rd = r.take_ready();
             if rd.is_empty() {
                 break;
@@ -575,7 +671,8 @@ impl Daemon {
             self.process(rd)?;
         }
         // Proposals of a deposed leader will not be answered by it.
-        if self.raft.as_ref().is_some_and(|r| r.role() != Role::Leader) && !self.pending.is_empty() {
+        if self.raft.as_ref().is_some_and(|r| r.role() != Role::Leader) && !self.pending.is_empty()
+        {
             for (_, (_, r)) in std::mem::take(&mut self.pending) {
                 self.reply(r, Response::Retry(text("leadership changed")));
             }
@@ -640,7 +737,9 @@ impl Daemon {
     }
 
     fn maybe_compact(&mut self) -> io::Result<()> {
-        let Some(r) = self.raft.as_mut() else { return Ok(()) };
+        let Some(r) = self.raft.as_mut() else {
+            return Ok(());
+        };
         if r.applied_index() < r.snapshot().index + COMPACT_EVERY {
             return Ok(());
         }
@@ -666,11 +765,160 @@ impl Daemon {
         {
             eprintln!("tesserad: export to {}: {e}", p.display());
         }
+        let down = c
+            .nodes
+            .iter()
+            .find(|n| n.id == me)
+            .filter(|n| n.down)
+            .map(|n| n.incarnation);
+        let cfg = c.clone();
+        if down.is_none() {
+            self.expelled = None;
+        }
+        self.publish(|st| {
+            st.cfg = Some(cfg);
+            st.me = me;
+            st.expel = down;
+            if down.is_some() {
+                st.lease = None;
+            }
+        });
+        if down.is_some() && !self.o.module {
+            self.expelled = down;
+        }
+    }
+
+    fn publish(&self, f: impl FnOnce(&mut ModState)) {
         let (m, cv) = &*self.watch;
         if let Ok(mut g) = m.lock() {
-            *g = Some((c.clone(), me));
+            f(&mut g);
             cv.notify_all();
         }
+    }
+
+    fn params(&self) -> crate::config::Params {
+        self.cfg.as_ref().map(|c| c.params).unwrap_or_default()
+    }
+
+    /// Per tick: renew this node's disk lease, and on the leader declare
+    /// silent nodes failed (§12.3, §12.5).
+    fn liveness(&mut self) -> io::Result<()> {
+        let now = Instant::now();
+        let p = self.params();
+        let me = self.me();
+        let Some(r) = self.raft.as_ref() else {
+            return Ok(());
+        };
+        let me_ok = self
+            .cfg
+            .as_ref()
+            .and_then(|c| c.nodes.iter().find(|n| n.id == me))
+            .is_some_and(|n| !n.down);
+        // Lease: the leader renews while a quorum answers; a follower
+        // while it hears the leader and applied everything committed (so
+        // it saw any entry declaring it failed).
+        let contact = if r.role() == Role::Leader {
+            r.leader_lease(10).then_some(now)
+        } else if r.caught_up() {
+            self.leader_contact
+                .filter(|t| now.duration_since(*t) < Duration::from_secs(2))
+        } else {
+            None
+        };
+        if me_ok && let Some(t) = contact {
+            let until = t + Duration::from_millis(p.lease_ms);
+            if self.lease.is_none_or(|l| until > l) {
+                self.lease = Some(until);
+                self.publish(|st| st.lease = Some(until));
+            }
+        }
+        // Failure detection on the leader.
+        let leader = r.role() == Role::Leader && r.can_read();
+        if !leader {
+            self.was_leader = false;
+            return Ok(());
+        }
+        if !self.was_leader {
+            // Give everyone a full period from the start of this term.
+            self.was_leader = true;
+            self.heard.clear();
+        }
+        if self
+            .proposing_down
+            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(5))
+        {
+            return Ok(());
+        }
+        self.proposing_down = None;
+        let Some(c) = self.cfg.clone() else {
+            return Ok(());
+        };
+        let limit = Duration::from_millis(p.failure_ms);
+        let silent: Vec<u32> = c
+            .nodes
+            .iter()
+            .filter(|n| n.id != me && !n.down)
+            .filter(|n| {
+                let t = *self.heard.entry(n.id).or_insert(now);
+                now.duration_since(t) > limit
+            })
+            .map(|n| n.id)
+            .collect();
+        let Some(&victim) = silent.first() else {
+            return Ok(());
+        };
+        let mut next = c.clone();
+        if let Some(n) = next.nodes.iter_mut().find(|n| n.id == victim) {
+            n.down = true;
+        }
+        eprintln!(
+            "tesserad: node {victim} silent for {} ms: declaring it failed",
+            p.failure_ms
+        );
+        self.proposing_down = Some(now);
+        let cmd = ConfigCmd::Cas {
+            base_epoch: c.cluster.epoch,
+            config: Bytes(next.to_toml().map_err(io::Error::other)?.into_bytes()),
+        };
+        self.propose(cmd, Reply::None)
+    }
+
+    /// The module of a node declared failed was expelled: ask to rejoin
+    /// as a new incarnation.
+    fn maybe_rejoin(&mut self) -> io::Result<()> {
+        let me = self.me();
+        let Some(c) = self.cfg.clone() else {
+            return Ok(());
+        };
+        let Some(n) = c.nodes.iter().find(|n| n.id == me) else {
+            return Ok(());
+        };
+        if !n.down || self.expelled != Some(n.incarnation) {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if self
+            .last_rejoin
+            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(2))
+        {
+            return Ok(());
+        }
+        self.last_rejoin = Some(now);
+        let mut next = c.clone();
+        if let Some(x) = next.nodes.iter_mut().find(|x| x.id == me) {
+            x.down = false;
+            x.incarnation = x.incarnation.wrapping_add(1);
+        }
+        eprintln!(
+            "tesserad: rejoining as incarnation {}",
+            n.incarnation.wrapping_add(1)
+        );
+        let req = Request::Update {
+            base_epoch: c.cluster.epoch,
+            config: Bytes(next.to_toml().map_err(io::Error::other)?.into_bytes()),
+        };
+        let (tx, _rx) = channel();
+        self.on_request(req, Reply::Local(tx))
     }
 
     /// Leader: make the Raft group follow the configured quorum nodes.

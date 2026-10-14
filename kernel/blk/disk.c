@@ -112,9 +112,15 @@ int tess_disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf, size_t len,
 		 bool write)
 {
 	struct tess_disk *d = get_disk(s, disk);
+	int err;
 
 	if (!d)
 		return -ENODEV;
+	if (READ_ONCE(s->expelled))
+		return -EIO;
+	err = tess_lease_wait();
+	if (err)
+		return err;
 	if (!d->bdev_file)
 		return nsd_rw(d, off, buf, len, write);
 	return tess_bdev_rw(file_bdev(d->bdev_file), off, buf, len, write);
@@ -130,6 +136,11 @@ static int disk_zero(struct tess_sb *s, u32 disk, u64 off, u64 len)
 
 	if (!get_disk(s, disk))
 		return -ENODEV;
+	if (READ_ONCE(s->expelled))
+		return -EIO;
+	err = tess_lease_wait();
+	if (err)
+		return err;
 	if (bdev && start == off && end == off + len)
 		return blkdev_issue_zeroout(bdev, off >> SECTOR_SHIFT,
 					    len >> SECTOR_SHIFT, GFP_NOIO, 0);
@@ -163,9 +174,15 @@ static int disk_zero(struct tess_sb *s, u32 disk, u64 off, u64 len)
 static int disk_flush(struct tess_sb *s, u32 disk)
 {
 	struct tess_disk *d = get_disk(s, disk);
+	int err;
 
 	if (!d)
 		return -ENODEV;
+	if (READ_ONCE(s->expelled))
+		return -EIO;
+	err = tess_lease_wait();
+	if (err)
+		return err;
 	if (!d->bdev_file)
 		return tess_nsd_call(d->server, d->nsd_id, TESS_SERVE_FLUSH, 0,
 				     NULL, 0, NULL);
@@ -270,7 +287,8 @@ static int disk_open(struct tess_sb *s, struct tess_disk *d, char *path)
 		return disk_check_label(s, d, size);
 	}
 	path[n] = 0;
-	bf = bdev_file_open_by_path(path, BLK_OPEN_READ | BLK_OPEN_WRITE, s,
+	/* One holder for every mount and recovery handle of this module. */
+	bf = bdev_file_open_by_path(path, BLK_OPEN_READ | BLK_OPEN_WRITE, &tm,
 				    NULL);
 	if (IS_ERR(bf)) {
 		pr_err("tessera: cannot open %s: %ld\n", path, PTR_ERR(bf));

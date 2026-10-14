@@ -1183,6 +1183,8 @@ struct RpcHeader {        // byte offset
 - A suspect node is probed by the CM (3 tries over each network). Failing that, the CM commits `MemberRemoved{node, reason}` → new membership epoch.
 - **Expel**: a node that misses token revoke deadlines repeatedly (`revokeTimeoutsToExpel`, default 2 in 60 s) while answering heartbeats is expelled by the CM after admin-configurable checks. This is the answer to "alive but stuck" nodes (hung NFS export, bad kernel thread).
 
+- Implemented: the config store leader (`tesserad::daemon::liveness`) records when it last heard from each node's daemon (any admin message); a node silent for `params.failure_ms` (default 25 s; `tess cluster set --failure-ms`) is marked `down = true` in the configuration through the normal compare-and-set, which is the new membership epoch without it. In the kernel, the transport drops a connected peer that sent nothing for 5 s (pings every 1 s), which fails calls to it (`TessErr::Shutdown`) instead of letting them hang. Not yet: suspect state, probes, revoke-timeout expel (G50).
+
 ### 12.4 Quorum
 
 - **Node quorum** (default): the cluster is active only while the CM (Raft leader) is alive, which requires a majority of quorum nodes. Nodes that can't reach the CM within `leaseRecoveryWait` stop I/O when their lease expires.
@@ -1198,6 +1200,8 @@ The core safety mechanism: a node may issue I/O to any disk of any FS only while
 - The kernel tracks lease expiry itself so a dead or hung `tesserad` cannot extend it.
 - **Recovery wait rule**: the CM starts recovery for a removed node only after `leaseDuration + maxIoTime` (default 10 s + 10 s) has passed since the node's last renewal was granted, where `maxIoTime` bounds in-flight I/O completion (the module aborts I/O older than `maxIoTime` on its side; devices with longer timeouts must be configured with hardware fencing).
 
+- Implemented: the leader renews its own lease while a majority answered within an election timeout; a follower or learner renews only when it heard from the leader in the last 2 s *and* applied everything the leader reported committed, so a node that comes back from a partition sees the entry declaring it failed before it could renew. `tesserad` pushes `SET_LEASE {valid_ms, lease_ms}` to the module; the module stores the expiry in `ktime` and every disk and NSD request (`tess_disk_rw`, zeroing, flush) waits up to 30 s for a valid lease, then fails with `EIO`. Default `lease_ms` 10 s (`tess cluster set --lease-ms`). The recovery wait is `lease_ms + 4 s` on the token server node. Not yet: CM-time conversion with drift allowance, aborting I/O older than `maxIoTime` (G50).
+
 ### 12.6 Fencing
 
 Leases make a cooperating but partitioned node stop. Fencing makes it impossible for a misbehaving one to write. In order of preference, configured per NSD:
@@ -1209,10 +1213,14 @@ Leases make a cooperating but partitioned node stop. Fencing makes it impossible
 
 Recovery (§13) for a removed node starts only when *all* of: the lease wait has passed, and every NSD with hardware fencing reports the node's key preempted.
 
+- Implemented: NSD-server fencing. A server checks that the requester is in its current view before executing each queued request (`tess_serve_work`). Not yet: SCSI-3 PR / NVMe reservations, so a disk local to a failed node is protected by its lease only (G50).
+
 ### 12.7 Membership epochs and kernel view
 
 - Every membership change creates epoch `e+1` with the full member list. `tesserad` pushes it to the module; the module refuses RPCs from non-members and from senders with older epochs (they're told to refresh).
 - The module's view of *roles* (TS table, FSM, AM, NSD servers) carries the role epoch (§5.2).
+
+- Implemented: each member carries an `incarnation`. A node declared failed (`down`) is left out of the view pushed to the modules; when its daemon learns this from the committed configuration it sends `EXPEL` to its module (every mount fails all operations with `EIO`, its token cache is dropped without giving anything back, I/O stops until a new lease) and then asks to rejoin, which clears `down` and bumps `incarnation`. The new incarnation must remount.
 
 ### 12.8 Daemon–module control channel
 
@@ -1222,7 +1230,7 @@ Recovery (§13) for a removed node starts only when *all* of: the lease wait has
 
 ---
 
-- Implemented commands: `SET_MEMBERSHIP`, `STATS_GET`, `MOUNT_PREPARE`, `MKFS` and `SET_NSDS` (`kernel/ctl/genl.c`, `tesserad::genl`). Each carries one attribute `TESS_A_BLOB` holding a Wire-encoded body from `tess-proto::ctl` (`Membership`, `NodeStatus`, `MountPrepare`, `Mkfs`), so C never parses payloads and both sides share one decoder. `tesserad` re-pushes the view whenever the module's epoch or local id differs from the configuration (module reload, config change), polling every second. Membership views are validated (sorted unique non-zero ids, local node present) and must have a newer epoch than the installed one. `MOUNT_PREPARE` carries the file system id, the node's log slot (its position in node id order), and per disk the NSD id plus the device path if the disk is local; `tesserad` pushes `SET_NSDS` (the disks this node serves) and one `MOUNT_PREPARE` per configured file system before each membership change; `MOUNT_PREPARE` also names the file system's token server and each remote disk's NSD server. `MKFS` formats synchronously in the netlink handler (no `MOUNT_COMMIT`/`UMOUNT` yet: the VFS mount and unmount drive the core directly).
+- Implemented commands: `SET_MEMBERSHIP`, `STATS_GET`, `MOUNT_PREPARE`, `MKFS`, `SET_NSDS`, `SET_LEASE` and `EXPEL` (`kernel/ctl/genl.c`, `tesserad::genl`). Each carries one attribute `TESS_A_BLOB` holding a Wire-encoded body from `tess-proto::ctl` (`Membership`, `NodeStatus`, `MountPrepare`, `Mkfs`), so C never parses payloads and both sides share one decoder. `tesserad` re-pushes the view whenever the module's epoch or local id differs from the configuration (module reload, config change), polling every second. Membership views are validated (sorted unique non-zero ids, local node present) and must have a newer epoch than the installed one. `MOUNT_PREPARE` carries the file system id, the node's log slot (its position in node id order), and per disk the NSD id plus the device path if the disk is local; `tesserad` pushes `SET_NSDS` (the disks this node serves) and one `MOUNT_PREPARE` per configured file system before each membership change; `MOUNT_PREPARE` also names the file system's token server and each remote disk's NSD server. `MKFS` formats synchronously in the netlink handler (no `MOUNT_COMMIT`/`UMOUNT` yet: the VFS mount and unmount drive the core directly).
 
 ## 13. Recovery
 
@@ -1240,6 +1248,8 @@ Triggered by `MemberRemoved{node N}` at epoch `e`:
 
 Steps 4 and 5 run in parallel across FSes. Target P10: with default 10 s lease + 10 s `maxIoTime` + 15 s detection, recovery starts ≤ 35 s after failure; replay of a 64 MiB journal on NVMe takes < 1 s.
 
+- Implemented (`tess_core::tok::TokServer::{begin_recovery, recovered}`, `kernel/net/call.c`): when a view drops a node, or a node comes back with a new incarnation or boot id, the token server node puts every file system in which it holds tokens into recovery. Acquires that conflict with its tokens, and acquires from the node itself, get `Denied(Recovering)`; the requester retries for up to 180 s. After the lease wait (skipped for a node that rebooted, since it cannot write any more), the token server node opens a recovery handle (`Fs::recovery`, `tess_fs_open_recovery`) for the failed node's log slot (`MountPrepare.slot_nodes`), replays and checkpoints it, then drops the node's tokens. A failed replay is retried. If it keeps failing, the tokens stay held: blocked is better than corrupt. Steps 3 and 5 (role takeover) are not done: the TS role does not move (G38), and nobody takes over a failed node's disks (G44).
+
 ### 13.2 Journal replay
 
 - Read the journal from `tail_lsn` of the newest valid page (highest `(wrap, seq)` with valid CRC) forward until the first page with an older `wrap` or invalid CRC.
@@ -1247,6 +1257,8 @@ Steps 4 and 5 run in parallel across FSes. Target P10: with default 10 s lease +
 - For each record in LSN order: read target block (any good replica), compare block's per-slot LSN for `N`'s slot; apply if older; set LSN; write back to all replicas (FUA). Writes are batched per block.
 - Replay is idempotent: crashing during replay and replaying again yields the same result.
 - After replay, mark the journal empty (write a new page with `tail_lsn = head`), keeping the slot assigned to `N`.
+
+- Implemented differently: a journal holds one commit group in flight, and the newest group is replayed whole. Because another node may change those blocks after this node lets the metadata token go, a node writes an empty **checkpoint group** after syncing and before giving up `XW` on the metadata token, and at unmount (`Fs::checkpoint`). Replay of a checkpointed journal applies nothing. Recovery replays and then checkpoints. Per-block LSN comparison arrives with per-object tokens (G37).
 
 ### 13.3 Token server rebuild
 

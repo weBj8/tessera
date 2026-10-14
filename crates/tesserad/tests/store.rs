@@ -1,4 +1,9 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
 
 //! The config store across real `tesserad` processes on localhost: bootstrap,
 //! admission of new nodes, voter promotion, leader failure, restart.
@@ -64,7 +69,10 @@ impl Drop for Node {
 fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
     let t = Instant::now();
     while !f() {
-        assert!(t.elapsed() < Duration::from_secs(20), "timed out waiting for {what}");
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "timed out waiting for {what}"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -156,7 +164,10 @@ fn bootstrap_join_failover_restart() {
             .status()
             .is_ok_and(|s| s.epoch == 6 && s.leader != 0)
     });
-    assert_eq!(nodes[leader - 1].client().require().unwrap().cluster.name, "after-failover");
+    assert_eq!(
+        nodes[leader - 1].client().require().unwrap().cluster.name,
+        "after-failover"
+    );
     // Losing two of three voters stops writes (no quorum).
     let l2 = nodes[alive - 1].client().status().unwrap().leader as usize;
     let others: Vec<usize> = (1..=3).filter(|i| *i != l2).collect();
@@ -165,6 +176,74 @@ fn bootstrap_join_failover_restart() {
     std::thread::sleep(Duration::from_millis(1500));
     let r = nodes[3].client().retry_for(Duration::from_secs(2)).get();
     assert!(r.is_err(), "a minority must not serve reads: {r:?}");
+    drop(nodes);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn failed_node_is_declared_down_and_rejoins() {
+    let base = std::env::temp_dir().join(format!("tess-fd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let port0 = 25000 + (std::process::id() % 2000) as u16 * 4;
+    let mut nodes: Vec<Node> = (0..3)
+        .map(|i| Node {
+            name: format!("m{}", i + 1),
+            dir: base.join(format!("m{}", i + 1)),
+            admin: port0 + i,
+            child: None,
+        })
+        .collect();
+    for n in nodes.iter_mut() {
+        std::fs::create_dir_all(&n.dir).unwrap();
+        n.start();
+    }
+    let mut c = ClusterConfig::new("t", [8; 16]);
+    c.add_node(Some(1), "m1", ep(1191), true).unwrap();
+    c.nodes[0].admin_port = Some(nodes[0].admin);
+    c.params.lease_ms = 1000;
+    c.params.failure_ms = 2500;
+    nodes[0].client().bootstrap(&c).unwrap();
+    for i in 1..3 {
+        let admin = nodes[i].admin;
+        let name = nodes[i].name.clone();
+        nodes[0]
+            .client()
+            .update(|c| {
+                let id = c.add_node(Some(i as u32 + 1), &name, ep(1191 + i as u16), true)?;
+                c.nodes.iter_mut().find(|n| n.id == id).unwrap().admin_port = Some(admin);
+                Ok(())
+            })
+            .unwrap();
+    }
+    wait_for("voters", || {
+        nodes
+            .iter()
+            .all(|n| n.client().status().is_ok_and(|s| s.voters == [1, 2, 3]))
+    });
+    // Kill a follower: it is declared down after failure_ms.
+    let leader = nodes[0].client().status().unwrap().leader;
+    let victim = (1..=3u32).find(|i| *i != leader).unwrap();
+    nodes[victim as usize - 1].kill();
+    let other = (1..=3u32).find(|i| *i != victim).unwrap();
+    let down = |nodes: &Vec<Node>| {
+        nodes[other as usize - 1]
+            .client()
+            .require()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|n| n.id == victim)
+            .map(|n| (n.down, n.incarnation))
+            .unwrap()
+    };
+    wait_for("declared down", || down(&nodes) == (true, 0));
+    // Back again: it learns it was down, is expelled and rejoins.
+    nodes[victim as usize - 1].start();
+    wait_for("rejoined", || down(&nodes) == (false, 1));
+    // Healthy nodes are not declared down meanwhile.
+    std::thread::sleep(Duration::from_secs(4));
+    let cfg = nodes[other as usize - 1].client().require().unwrap();
+    assert!(cfg.nodes.iter().all(|n| !n.down), "{cfg:?}");
     drop(nodes);
     let _ = std::fs::remove_dir_all(&base);
 }

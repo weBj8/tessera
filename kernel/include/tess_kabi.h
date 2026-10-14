@@ -55,6 +55,13 @@
 #define TESS_ACT_SERVE 8
 
 /**
+ * Node `from` failed holding tokens of file system `fs_id` served here:
+ * replay its journal ([`fs::tess_fs_open_recovery`]) after the lease wait
+ * unless `mode` is 1 (it rebooted), then call [`tess_node_recovered`].
+ */
+#define TESS_ACT_RECOVER 9
+
+/**
  * Token key types (`key_type`).
  */
 #define TESS_KEY_META 1
@@ -98,6 +105,11 @@
 #define TESS_EAGAIN -11
 
 #define TESS_EBUSY -16
+
+/**
+ * A token holder failed and its journal is being recovered: retry.
+ */
+#define TESS_ERECOVERING -115
 
 /**
  * Bytes of one NSD label copy.
@@ -279,6 +291,33 @@ int32_t tess_node_set_membership(struct tess_node *n,
                                  uint64_t now_ns);
 
 /**
+ * The journal of `node` in file system `fs_id` was replayed: release its
+ * tokens.
+ *
+ * # Safety
+ * `n` must be live; `fs_id` readable for 16 bytes.
+ */
+void tess_node_recovered(struct tess_node *n, const uint8_t *fs_id, uint32_t node_id);
+
+/**
+ * Whether `node_id` is a member of the current view (NSD-server fencing,
+ * §12.6).
+ *
+ * # Safety
+ * `n` must be live.
+ */
+bool tess_node_is_member(const struct tess_node *n, uint32_t node_id);
+
+/**
+ * Decode a Wire-encoded `Lease` (`SET_LEASE`): time left and lease
+ * duration in milliseconds.
+ *
+ * # Safety
+ * `blob` readable for `len` bytes; outputs writable.
+ */
+int32_t tess_lease_parse(const uint8_t *blob, size_t len, uint32_t *valid_ms, uint32_t *lease_ms);
+
+/**
  * TCP port this node listens on, 0 before the first membership.
  *
  * # Safety
@@ -380,6 +419,17 @@ int32_t tess_node_mount_prepare(struct tess_node *n, const uint8_t *blob, size_t
  * `n` must be live; `name` readable for `len` bytes.
  */
 struct tess_fs *tess_fs_open(struct tess_node *n, const uint8_t *name, size_t len);
+
+/**
+ * Create a handle that replays the log slot of failed node `failed` in
+ * the prepared file system `fs_id` (§13.2): open and verify its disks
+ * like a mount, then drive [`tess_fs_mount`] to completion. NULL if the
+ * file system is not prepared or `failed` owns no log slot.
+ *
+ * # Safety
+ * `n` must be live; `fs_id` readable for 16 bytes.
+ */
+struct tess_fs *tess_fs_open_recovery(struct tess_node *n, const uint8_t *fs_id, uint32_t failed);
 
 /**
  * Create a handle that formats a new file system from a Wire-encoded
@@ -736,6 +786,25 @@ void tess_fs_tok_end_revoke(struct tess_fs *f,
                             uint64_t *seq);
 
 /**
+ * Make replay of this node's journal a no-op (after a sync), before the
+ * metadata token is given up.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_checkpoint(struct tess_fs *f);
+
+/**
+ * The node was expelled (§13.7): the mount fails every further
+ * operation, and its tokens are forgotten without being given back (the
+ * token server already recovered them).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+void tess_fs_expel(struct tess_fs *f);
+
+/**
  * Drop all clean cached metadata after losing the metadata token.
  *
  * # Safety
@@ -768,6 +837,26 @@ uint32_t tess_fs_ids(struct tess_fs *f, uint8_t *fs_id);
  * `f` must be live.
  */
 uint32_t tess_fs_disk_server(struct tess_fs *f, uint32_t index);
+
+#if defined(TESS_KERNEL)
+/**
+ * `kmalloc(size, GFP_NOFS)` with at least `align` alignment, or NULL.
+ */
+extern uint8_t *tess_kmalloc(size_t size, size_t align);
+#endif
+
+#if defined(TESS_KERNEL)
+extern void tess_kfree(uint8_t *p);
+#endif
+
+#if defined(TESS_KERNEL)
+/**
+ * Never returns (`BUG()`); declared as returning so that objtool,
+ * which does not know this symbol is noreturn, sees a terminated
+ * function on the Rust side.
+ */
+extern void tess_rust_panic(const uint8_t *msg, size_t len);
+#endif
 
 /**
  * Replace the disks this node serves (Wire-encoded [`ServeNsds`]).
@@ -876,25 +965,5 @@ void tess_node_tok_relinquish(struct tess_node *n,
                               const uint8_t *fs_id,
                               uint32_t key_type,
                               uint64_t key_ino);
-
-#if defined(TESS_KERNEL)
-/**
- * `kmalloc(size, GFP_NOFS)` with at least `align` alignment, or NULL.
- */
-extern uint8_t *tess_kmalloc(size_t size, size_t align);
-#endif
-
-#if defined(TESS_KERNEL)
-extern void tess_kfree(uint8_t *p);
-#endif
-
-#if defined(TESS_KERNEL)
-/**
- * Never returns (`BUG()`); declared as returning so that objtool,
- * which does not know this symbol is noreturn, sees a terminated
- * function on the Rust side.
- */
-extern void tess_rust_panic(const uint8_t *msg, size_t len);
-#endif
 
 #endif  /* TESS_KABI_H */

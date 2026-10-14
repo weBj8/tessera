@@ -6,11 +6,11 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use tess_format::block::BlockType;
-use tess_format::desc::{FsDescriptor, ReplicaSlots, choose_descriptor, DESC_BLOCK_SIZE};
+use tess_format::desc::DiskEntry;
+use tess_format::desc::{DESC_BLOCK_SIZE, FsDescriptor, ReplicaSlots, choose_descriptor};
 use tess_format::dir::ftype;
 use tess_format::inode::{self, DiskInode, Ts, mode};
 use tess_format::systab::{JournalSlot, SlotState, decode_table, encode_table};
-use tess_format::desc::DiskEntry;
 
 use super::alloc::AllocState;
 use super::bmap::Create;
@@ -29,12 +29,23 @@ pub const DESC_SLOT_B: u64 = 512 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IoReq {
     /// Read `len` bytes and pass them to [`Fs::fill`].
-    Read { loc: Loc, len: u32 },
-    Write { loc: Loc, data: Vec<u8> },
+    Read {
+        loc: Loc,
+        len: u32,
+    },
+    Write {
+        loc: Loc,
+        data: Vec<u8>,
+    },
     /// Write `len` zero bytes.
-    Zero { loc: Loc, len: u64 },
+    Zero {
+        loc: Loc,
+        len: u64,
+    },
     /// Make previous writes to `disk` durable.
-    Flush { disk: u32 },
+    Flush {
+        disk: u32,
+    },
 }
 
 /// One disk of the file system as opened by the embedder.
@@ -103,6 +114,9 @@ enum Stage {
     Stats,
     Ready,
     Unmounted,
+    /// Recovery handle: the failed node's journal was replayed and
+    /// checkpointed.
+    Recovered,
 }
 
 pub struct Fs {
@@ -119,6 +133,9 @@ pub struct Fs {
     jnl: Option<Journal>,
     queue: VecDeque<IoReq>,
     failed: bool,
+    /// Recovery handle (§13.2): replay another node's log slot, nothing
+    /// else.
+    recover: bool,
 }
 
 pub(super) fn attr(ino: u64, d: &DiskInode, geo: &Geometry) -> Attr {
@@ -166,7 +183,18 @@ impl Fs {
             jnl: None,
             queue: VecDeque::new(),
             failed: false,
+            recover: false,
         }
+    }
+
+    /// A handle that replays and checkpoints log slot `slot` of a failed
+    /// node (§13.2) instead of mounting: [`Fs::mount`] returns `Ok` once
+    /// done. The caller must hold off every node that could change the
+    /// metadata the failed node held (its tokens are in recovery).
+    pub fn recovery(fs_id: [u8; 16], slot: u16, disks: Vec<MountDisk>, cache_bytes: usize) -> Self {
+        let mut f = Self::new(fs_id, slot, 0, 1, disks, cache_bytes);
+        f.recover = true;
+        f
     }
 
     /// Next I/O to perform.
@@ -222,7 +250,17 @@ impl Fs {
             match self.stage {
                 Stage::Descriptor => self.read_descriptor()?,
                 Stage::Tables => self.read_tables()?,
-                Stage::Journal => self.open_journal()?,
+                Stage::Journal => {
+                    self.open_journal()?;
+                    if self.recover {
+                        let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+                        let j = self.jnl.as_mut().ok_or(FsError::Stale)?;
+                        let ios = j.checkpoint(geo)?;
+                        self.queue.extend(ios);
+                        self.stage = Stage::Recovered;
+                        return Ok(());
+                    }
+                }
                 Stage::MarkDirty => {
                     self.set_slot_state(SlotState::Dirty, now)?;
                     self.sync()?;
@@ -231,7 +269,7 @@ impl Fs {
                     let free = self.run(|c| c.count_free())?;
                     self.alloc.free_blocks = free;
                 }
-                Stage::Ready => return Ok(()),
+                Stage::Ready | Stage::Recovered => return Ok(()),
                 Stage::Unmounted => return Err(FsError::Stale),
             }
             self.stage = match self.stage {
@@ -259,7 +297,9 @@ impl Fs {
                 match self.cache.get(loc, DESC_BLOCK_SIZE) {
                     Ok(b) => {
                         let slot = if i == 0 { &mut r.a } else { &mut r.b };
-                        *slot = FsDescriptor::decode_block(b).ok().filter(|x| x.fs_id == self.fs_id);
+                        *slot = FsDescriptor::decode_block(b)
+                            .ok()
+                            .filter(|x| x.fs_id == self.fs_id);
                     }
                     Err(FsError::Need) => need = true,
                     Err(e) => return Err(e),
@@ -342,12 +382,19 @@ impl Fs {
         if u32::from(self.slot) >= geo.log_slots {
             return Err(FsError::Inval);
         }
-        self.alloc = AllocState::new(geo.n_regions, geo.n_ino_regions, self.node_pos, self.n_nodes);
+        self.alloc = AllocState::new(
+            geo.n_regions,
+            geo.n_ino_regions,
+            self.node_pos,
+            self.n_nodes,
+        );
         self.geo = Some(geo);
         Ok(())
     }
 
-    fn jnltab(c: &mut Ctx<'_>) -> Result<(tess_format::addr::DiskAddr, tess_format::block::Expect), FsError> {
+    fn jnltab(
+        c: &mut Ctx<'_>,
+    ) -> Result<(tess_format::addr::DiskAddr, tess_format::block::Expect), FsError> {
         let a = c
             .bmap(sysino::JNLTAB, 0, Create::No)?
             .ok_or(FsError::Corrupt)?
@@ -377,7 +424,11 @@ impl Fs {
             let n = d.size / c.geo.block_size() as u64;
             let mut blocks = Vec::new();
             for i in 0..n {
-                blocks.push(c.bmap(e.journal_ino, i, Create::No)?.ok_or(FsError::Corrupt)?.addr);
+                blocks.push(
+                    c.bmap(e.journal_ino, i, Create::No)?
+                        .ok_or(FsError::Corrupt)?
+                        .addr,
+                );
             }
             Ok((e, blocks))
         })?;
@@ -411,7 +462,8 @@ impl Fs {
                 for e in v.iter_mut().filter(|e| e.slot == slot) {
                     e.state = st;
                     if st == SlotState::Dirty {
-                        e.last_mount_ns = (now.sec as u64).saturating_mul(1_000_000_000) + u64::from(now.nsec);
+                        e.last_mount_ns =
+                            (now.sec as u64).saturating_mul(1_000_000_000) + u64::from(now.nsec);
                     } else {
                         e.last_clean_lsn = lsn;
                     }
@@ -424,7 +476,10 @@ impl Fs {
 
     // ---- operations -----------------------------------------------------
 
-    pub(super) fn run<R>(&mut self, f: impl FnOnce(&mut Ctx<'_>) -> Result<R, FsError>) -> Result<R, FsError> {
+    pub(super) fn run<R>(
+        &mut self,
+        f: impl FnOnce(&mut Ctx<'_>) -> Result<R, FsError>,
+    ) -> Result<R, FsError> {
         if self.failed {
             return Err(FsError::Io);
         }
@@ -477,7 +532,13 @@ impl Fs {
         check_name(name)?;
         self.run(|c| match c.dir_lookup(dir, name)? {
             Some((ino, _)) => {
-                let d = c.inode(ino).map_err(|e| if e == FsError::Stale { FsError::Corrupt } else { e })?;
+                let d = c.inode(ino).map_err(|e| {
+                    if e == FsError::Stale {
+                        FsError::Corrupt
+                    } else {
+                        e
+                    }
+                })?;
                 Ok(Some(attr(ino, &d, c.geo)))
             }
             None => Ok(None),
@@ -561,7 +622,11 @@ impl Fs {
                 return Err(FsError::Corrupt);
             }
             c.dir_remove(dir, name)?;
-            d.nlink = if d.is_dir() { 0 } else { d.nlink.saturating_sub(1) };
+            d.nlink = if d.is_dir() {
+                0
+            } else {
+                d.nlink.saturating_sub(1)
+            };
             d.ctime = now;
             c.put_inode(ino, &d)?;
             let mut p = c.inode(dir)?;
@@ -649,7 +714,12 @@ impl Fs {
     /// Returns `(loc of the block, newly allocated)`; with `create`, holes
     /// are allocated and queued for zeroing (run the queued I/O before
     /// writing data into the block).
-    pub fn map(&mut self, ino: u64, logical: u64, create: bool) -> Result<Option<(Loc, bool)>, FsError> {
+    pub fn map(
+        &mut self,
+        ino: u64,
+        logical: u64,
+        create: bool,
+    ) -> Result<Option<(Loc, bool)>, FsError> {
         self.ready()?;
         self.run(|c| {
             let d = c.inode(ino)?;
@@ -664,7 +734,12 @@ impl Fs {
         })
     }
 
-    pub fn readdir(&mut self, dir: u64, pos: u64, max: usize) -> Result<(Vec<DirEntryOut>, bool), FsError> {
+    pub fn readdir(
+        &mut self,
+        dir: u64,
+        pos: u64,
+        max: usize,
+    ) -> Result<(Vec<DirEntryOut>, bool), FsError> {
         self.ready()?;
         self.run(|c| c.dir_read(dir, pos, max))
     }
@@ -689,7 +764,9 @@ impl Fs {
 
     /// Whether dirty metadata should be committed before more changes.
     pub fn needs_sync(&self) -> bool {
-        let Some(j) = self.jnl.as_ref() else { return false };
+        let Some(j) = self.jnl.as_ref() else {
+            return false;
+        };
         self.cache.dirty_bytes() as u64 * 4 > j.bytes()
     }
 
@@ -719,6 +796,23 @@ impl Fs {
         Ok(())
     }
 
+    /// Make replay of this node's journal a no-op (after [`Fs::sync`]):
+    /// required before giving up the metadata token, since other nodes
+    /// may then change what the newest commit group logged.
+    pub fn checkpoint(&mut self) -> Result<(), FsError> {
+        if self.failed {
+            return Err(FsError::Io);
+        }
+        if self.cache.dirty_bytes() > 0 {
+            return Err(FsError::Inval);
+        }
+        let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+        let j = self.jnl.as_mut().ok_or(FsError::Stale)?;
+        let ios = j.checkpoint(geo)?;
+        self.queue.extend(ios);
+        Ok(())
+    }
+
     /// Forget all cached metadata (the metadata token was lost: another
     /// node may change it). Dirty metadata must have been synced.
     pub fn invalidate(&mut self) -> Result<(), FsError> {
@@ -738,6 +832,9 @@ impl Fs {
         self.sync()?;
         self.set_slot_state(SlotState::Clean, now)?;
         self.sync()?;
+        // Others may change the journal table and everything else after
+        // this: a later replay of this slot must apply nothing.
+        self.checkpoint()?;
         self.stage = Stage::Unmounted;
         Ok(())
     }

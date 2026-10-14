@@ -6,7 +6,7 @@
 # on every VM, creates the cluster configuration with `tess`, loads the
 # module, starts tesserad and checks that every node sees all peers up.
 #
-# Usage: tests/vm/harness.sh {deploy|up|check|single|cluster|down|logs|all}
+# Usage: tests/vm/harness.sh {deploy|up|check|single|cluster|failover|down|logs|all}
 #
 #   up/check  step 1: cluster formation: config store (Raft) on every
 #             node, full TCP mesh
@@ -18,6 +18,8 @@
 #             namespace changes on one node are seen by the others, under
 #             concurrent creates/unlinks, renames, hard links and
 #             symlinks, and survive umount + remount
+#   failover  node failure: one VM is frozen holding the metadata token;
+#             the others recover its journal and continue; it rejoins
 #
 # Environment:
 #   TESS_HOST  ssh target of the incus host      (default root@10.4.0.5)
@@ -213,11 +215,18 @@ same() {
 }
 
 # Step 3: shared file system over all VMs.
-cluster() {
-	local v i=1 m=/mnt/fs3 sha nsds="" want
+# Fresh cluster with file system fs3 over the data disks of the first
+# NDISKS VMs, mounted on every VM. Further arguments go to
+# `tess cluster set` first.
+fs3_up() {
+	local v i=1 m=/mnt/fs3 nsds="" ndisks=$1
+	shift
 	up
 	check >/dev/null
-	for v in "${VMS[@]}"; do
+	if [ $# -gt 0 ]; then
+		vm "$BUILD_VM" "tess cluster set $*"
+	fi
+	for v in "${VMS[@]:0:$ndisks}"; do
 		vm "$v" "tess nsd create d$i --device $(data_disk "$v") --fg $i --force"
 		nsds="$nsds --nsd d$i"
 		i=$((i + 1))
@@ -232,6 +241,11 @@ cluster() {
 		vm "$v" "gcc -O2 -Wall -o /root/mmapw /root/mmapw.c"
 		vm "$v" "tess fs mount fs3 $m && df $m"
 	done
+}
+
+cluster() {
+	local v i=1 m=/mnt/fs3 sha want
+	fs3_up ${#VMS[@]}
 
 	log "data written on ${VMS[0]} is read on all"
 	sha=$(cops "${VMS[0]}" put $m/a 3000000)
@@ -311,6 +325,63 @@ cluster() {
 	log "PASS: shared file system on ${#VMS[@]} nodes"
 }
 
+# Cut a VM off the network and back (incus exec keeps working over
+# vsock): `net_cut VM down|up`.
+net_cut() {
+	vm "$1" "ip link set \$(ip -o link | awk -F': ' '\$2 != \"lo\" {print \$2; exit}') $2"
+}
+
+# Node failure (§13): the last VM, a client without disks, is cut off
+# the network while it creates and syncs files and holds the metadata
+# token. The others must get going again once it is declared failed, its
+# lease ran out and the token server replayed its journal; every file it
+# synced before must survive. When it is back, its mount is expelled (all
+# operations fail), it rejoins as a new incarnation and remounts.
+failover() {
+	local m=/mnt/fs3 last=${VMS[-1]} t0 t1 acked deadline
+	fs3_up $((${#VMS[@]} - 1)) --lease-ms 5000 --failure-ms 8000
+	vm "$last" "mkdir -p $m/fo && rm -f /root/acked"
+	log "$last creates and syncs files in a loop"
+	vm "$last" "nohup sh -c 'i=0; while :; do i=\$((i+1)); echo \$i >$m/fo/f\$i && sync -f $m/fo/f\$i && echo f\$i >>/root/acked || break; done' >/dev/null 2>&1 &"
+	sleep 5
+	log "cutting $last off the network"
+	net_cut "$last" down
+	t0=$SECONDS
+	log "${VMS[0]} creates in the same directory (waits for recovery)"
+	vm "${VMS[0]}" "echo survivor >$m/fo/survivor && sync -f $m/fo/survivor"
+	t1=$SECONDS
+	log "survivors resumed after $((t1 - t0)) s"
+	vm "${VMS[0]}" "tess node list" | tee "$LOGS/failover.nodes"
+	grep "$last" "$LOGS/failover.nodes" | grep -q ' down '
+	vm "${VMS[1]}" "test \"\$(cat $m/fo/survivor)\" = survivor"
+	vm "$last" "cat /root/acked" >"$LOGS/failover.acked"
+	acked=$(wc -l <"$LOGS/failover.acked")
+	log "$last had synced $acked files"
+	[ "$acked" -gt 0 ]
+	ssh "$HOST" "incus file push -q /dev/stdin ${VMS[0]}/root/acked" <"$LOGS/failover.acked"
+	vm "${VMS[0]}" "cd $m/fo && for f in \$(cat /root/acked); do test \"\$(cat \$f)\" = \"\${f#f}\" || { echo lost \$f; exit 1; }; done"
+	log "reconnecting $last: it must be expelled and rejoin"
+	net_cut "$last" up
+	deadline=$((SECONDS + 90))
+	until vm "${VMS[0]}" "tess node list" | grep "$last" | grep -q ' up  *1 '; do
+		[ $SECONDS -lt $deadline ] || { log "FAIL: $last did not rejoin"; return 1; }
+		sleep 1
+	done
+	if vm "$last" "ls $m/fo >/dev/null" 2>/dev/null; then
+		log "FAIL: the expelled mount still works"
+		return 1
+	fi
+	vm "$last" "umount -l $m; sleep 1; tess fs mount fs3 $m"
+	vm "$last" "echo back >$m/fo/back && sync -f $m/fo/back"
+	[ "$(same cat $m/fo/back)" = back ]
+	same ls $m/fo >"$LOGS/failover.ls"
+	for v in "${VMS[@]}"; do
+		vm "$v" "umount $m"
+	done
+	logs
+	log "PASS: node failure recovered in $((t1 - t0)) s, $acked synced files kept, node rejoined"
+}
+
 logs() {
 	local v
 	for v in "${VMS[@]}"; do
@@ -326,11 +397,12 @@ up) up ;;
 check) check ;;
 single) single ;;
 cluster) cluster ;;
+failover) failover ;;
 down) down ;;
 logs) logs ;;
-all) deploy && up && check && single && cluster ;;
+all) deploy && up && check && single && cluster && failover ;;
 *)
-	echo "usage: $0 {deploy|up|check|single|cluster|down|logs|all}" >&2
+	echo "usage: $0 {deploy|up|check|single|cluster|failover|down|logs|all}" >&2
 	exit 2
 	;;
 esac
