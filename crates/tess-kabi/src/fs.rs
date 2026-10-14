@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 
 use tess_core::fs::cache::Loc;
 use tess_core::fs::mkfs::{MkfsDisk as CoreMkfsDisk, MkfsParams, mkfs};
-use tess_core::fs::{Attr, Fs, FsError, IoReq, MountDisk, NewInode, SetAttr};
+use tess_core::fs::{Attr, Fs, FsError, IoReq, MountDisk, NewInode, NewLink, SetAttr};
 use tess_format::inode::Ts;
 use tess_proto::ctl::{Mkfs, MountPrepare};
 use tess_format::label::NsdLabel;
@@ -181,6 +181,8 @@ fn errno(e: FsError) -> i32 {
         FsError::NotEmpty => -39,
         FsError::Stale => -116,
         FsError::Corrupt => -117,
+        FsError::Perm => -1,
+        FsError::TooManyLinks => -31,
     }
 }
 
@@ -669,6 +671,128 @@ pub unsafe extern "C" fn tess_fs_unlink(
     };
     // SAFETY: caller contract.
     result(f.fs().and_then(|x| x.unlink(dir, name, rmdir, ts(now))), |a| unsafe { put(out, cattr(&a)) })
+}
+
+/// [`tess_fs_rename`] replaced an existing inode (distinct from
+/// [`TESS_NEED_IO`]).
+pub const TESS_RENAME_REPLACED: i32 = 2;
+
+/// Rename (`flags`: `RENAME_NOREPLACE`/`RENAME_EXCHANGE`). If an inode
+/// was replaced, `victim` receives its attributes with the new link count
+/// and the return value is [`TESS_RENAME_REPLACED`]; else 0.
+///
+/// # Safety
+/// `f` must be live; names readable for their lengths; `victim` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_rename(
+    f: *mut tess_fs,
+    sdir: u64,
+    sname: *const u8,
+    slen: usize,
+    ddir: u64,
+    dname: *const u8,
+    dlen: usize,
+    flags: u32,
+    now: tess_ts,
+    victim: *mut tess_attr,
+) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(f), sn, dn) = (unsafe { fs(f) }, unsafe { slice(sname, slen) }, unsafe { slice(dname, dlen) }) else {
+        return TESS_EINVAL;
+    };
+    match f.fs().and_then(|x| x.rename(sdir, sn, ddir, dn, flags, ts(now))) {
+        Ok(r) => match r.victim {
+            Some(a) => {
+                // SAFETY: caller contract.
+                unsafe { put(victim, cattr(&a)) };
+                TESS_RENAME_REPLACED
+            }
+            None => 0,
+        },
+        Err(e) => errno(e),
+    }
+}
+
+/// Link inode `ino` as `name` in `dir`; `out` receives its attributes.
+///
+/// # Safety
+/// `f` must be live; `name` readable for `len`; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_link(
+    f: *mut tess_fs,
+    ino: u64,
+    dir: u64,
+    name: *const u8,
+    len: usize,
+    now: tess_ts,
+    out: *mut tess_attr,
+) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(f), name) = (unsafe { fs(f) }, unsafe { slice(name, len) }) else {
+        return TESS_EINVAL;
+    };
+    // SAFETY: caller contract.
+    result(f.fs().and_then(|x| x.link(ino, dir, name, ts(now))), |a| unsafe { put(out, cattr(&a)) })
+}
+
+/// Create a symbolic link `name` in `dir` to `target`.
+///
+/// # Safety
+/// `f` must be live; `name`/`target` readable for their lengths; `out`
+/// writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_symlink(
+    f: *mut tess_fs,
+    dir: u64,
+    name: *const u8,
+    len: usize,
+    target: *const u8,
+    tlen: usize,
+    uid: u32,
+    gid: u32,
+    now: tess_ts,
+    out: *mut tess_attr,
+) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(f), name, target) = (unsafe { fs(f) }, unsafe { slice(name, len) }, unsafe { slice(target, tlen) })
+    else {
+        return TESS_EINVAL;
+    };
+    let o = NewLink { uid, gid };
+    // SAFETY: caller contract.
+    result(f.fs().and_then(|x| x.symlink(dir, name, target, o, ts(now))), |a| unsafe {
+        put(out, cattr(&a))
+    })
+}
+
+/// Target of symlink `ino` into `buf` (not NUL-terminated); its length
+/// goes to `*out_len`.
+///
+/// # Safety
+/// `f` must be live; `buf` writable for `cap` bytes; `out_len` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_readlink(
+    f: *mut tess_fs,
+    ino: u64,
+    buf: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else { return TESS_EINVAL };
+    match f.fs().and_then(|x| x.readlink(ino)) {
+        Ok(t) if t.len() <= cap && !buf.is_null() => {
+            // SAFETY: `buf` is writable for `cap >= t.len()` bytes;
+            // `out_len` per caller contract.
+            unsafe {
+                core::ptr::copy_nonoverlapping(t.as_ptr(), buf, t.len());
+                put(out_len, t.len());
+            }
+            0
+        }
+        Ok(_) => errno(FsError::NameTooLong),
+        Err(e) => errno(e),
+    }
 }
 
 /// Free an inode whose link count is 0 (from `evict_inode`).

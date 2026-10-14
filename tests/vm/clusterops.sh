@@ -14,6 +14,10 @@
 #   rmodd DIR PREFIX N      remove the odd-numbered ones
 #   check DIR PREFIX N      every even-numbered file holds its name
 #   ls DIR                  sorted listing
+#   nsops DIR TAG           rename, hard links and symlinks under DIR/TAG
+#   dd ARGS...              dd with these arguments
+#   tree DIR                every path below DIR with type, link count,
+#                           symlink target and content checksum
 set -eu
 
 cmd=$1
@@ -58,8 +62,33 @@ check)
 ls)
 	ls "$1" | sort
 	;;
+nsops)
+	d=$1/$2
+	mkdir -p "$d/sub" "$d/empty"
+	echo "$2" >"$d/f"
+	echo "$2 victim" >"$d/victim"
+	ln "$d/f" "$d/hard"
+	ln -s f "$d/sym"
+	ln -s "$(printf 'long/%.0s' $(seq 600))target" "$d/longsym"
+	mv "$d/f" "$d/sub/moved"
+	mv "$d/sub" "$d/sub2"
+	mv "$d/hard" "$d/victim"
+	mv -T "$d/empty" "$d/sub2/empty-moved"
+	if mv "$d" "$d/sub2/x" 2>/dev/null; then
+		echo "moved a directory below itself" >&2
+		exit 1
+	fi
+	;;
+dd)
+	dd "$@"
+	;;
+tree)
+	cd "$1"
+	find . -mindepth 1 -printf '%P %y %n %l\n' | sort
+	find . -type f -exec sha256sum {} + | sort -k2
+	;;
 *)
-	echo "usage: $0 {put|sha|append|cat|mkmany|rmodd|check|ls} ARGS..." >&2
+	echo "usage: $0 {put|sha|append|cat|mkmany|rmodd|check|ls|nsops|tree} ARGS..." >&2
 	exit 2
 	;;
 esac

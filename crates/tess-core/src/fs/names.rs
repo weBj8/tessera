@@ -1,0 +1,327 @@
+//! Namespace operations beyond create/unlink: rename, hard links and
+//! symbolic links (§D.2, §D.5).
+
+use alloc::vec::Vec;
+
+use tess_format::dir::ftype;
+use tess_format::inode::{self, DiskInode, Ts, iflags, mode};
+
+use super::bmap::Create;
+use super::cache::Loc;
+use super::dir::check_name;
+use super::geo::sysino;
+use super::ops::{Attr, Fs, attr};
+use super::{Ctx, FsError, ftype_of};
+
+/// `rename` flags (same values as Linux).
+pub mod rename_flags {
+    pub const NOREPLACE: u32 = 1;
+    pub const EXCHANGE: u32 = 2;
+    pub const WHITEOUT: u32 = 4;
+}
+
+/// Largest link count of a non-directory (`EMLINK` beyond).
+pub const MAX_LINKS: u32 = 65_000;
+
+/// Longest symlink target (`PATH_MAX - 1`).
+pub const MAX_SYMLINK: usize = 4095;
+
+/// Alignment of the data written for a symlink target that does not fit
+/// inline (disk sector granularity of the embedder).
+const SYMLINK_IO_ALIGN: usize = 4096;
+
+/// Owner of a new symbolic link.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NewLink {
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// Result of [`Fs::rename`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Renamed {
+    /// The inode that was replaced at the destination, with its new link
+    /// count (freed by the caller once unused and `nlink == 0`).
+    pub victim: Option<Attr>,
+}
+
+impl Ctx<'_> {
+    /// Update a directory after a change of its entries: times, change
+    /// count and link count (`+1`/`-1` for a subdirectory moved in/out).
+    fn touch_dir(&mut self, dir: u64, nlink_delta: i32, now: Ts) -> Result<(), FsError> {
+        let mut p = self.inode(dir)?;
+        p.nlink = p.nlink.checked_add_signed(nlink_delta).ok_or(FsError::Corrupt)?;
+        p.mtime = now;
+        p.ctime = now;
+        p.change_count += 1;
+        self.put_inode(dir, &p)
+    }
+
+    /// `Inval` if `dir` is `ancestor` or lies below it. Walks the parent
+    /// hints up to the root (§D.5); the metadata token excludes concurrent
+    /// renames that could make the walk race.
+    fn check_not_below(&mut self, dir: u64, ancestor: u64) -> Result<(), FsError> {
+        let mut p = dir;
+        for _ in 0..4096 {
+            if p == ancestor {
+                return Err(FsError::Inval);
+            }
+            if p == sysino::ROOT {
+                return Ok(());
+            }
+            p = self.dir_inode(p)?.parent_hint;
+        }
+        Err(FsError::Corrupt)
+    }
+
+    /// Replace the entry `name` of `dir` with `ino`.
+    fn dir_set(&mut self, dir: u64, name: &[u8], ino: u64, d: &DiskInode) -> Result<(), FsError> {
+        self.dir_remove(dir, name)?;
+        self.dir_insert(dir, name, ino, d.generation, ftype_of(d.mode))
+    }
+
+    fn rename(
+        &mut self,
+        sdir: u64,
+        sname: &[u8],
+        ddir: u64,
+        dname: &[u8],
+        flags: u32,
+        now: Ts,
+    ) -> Result<Renamed, FsError> {
+        self.dir_inode(sdir)?;
+        self.dir_inode(ddir)?;
+        let (sino, sft) = self.dir_lookup(sdir, sname)?.ok_or(FsError::NoEnt)?;
+        let target = self.dir_lookup(ddir, dname)?;
+        let exchange = flags & rename_flags::EXCHANGE != 0;
+        if exchange && target.is_none() {
+            return Err(FsError::NoEnt);
+        }
+        if flags & rename_flags::NOREPLACE != 0 && target.is_some() {
+            return Err(FsError::Exist);
+        }
+        let mut s = self.inode(sino)?;
+        if sft != ftype_of(s.mode) && sft != ftype::UNKNOWN {
+            return Err(FsError::Corrupt);
+        }
+        let Some((tino, _)) = target else {
+            // Plain move to a free name.
+            if s.is_dir() && sdir != ddir {
+                self.check_not_below(ddir, sino)?;
+            }
+            self.dir_remove(sdir, sname)?;
+            self.dir_insert(ddir, dname, sino, s.generation, ftype_of(s.mode))?;
+            self.moved(sino, &mut s, sdir, ddir, now)?;
+            return Ok(Renamed::default());
+        };
+        if tino == sino {
+            // Both names are links to one inode: nothing to do (POSIX).
+            return Ok(Renamed::default());
+        }
+        let mut t = self.inode(tino)?;
+        if exchange {
+            if sdir != ddir {
+                if s.is_dir() {
+                    self.check_not_below(ddir, sino)?;
+                }
+                if t.is_dir() {
+                    self.check_not_below(sdir, tino)?;
+                }
+            }
+            self.dir_set(sdir, sname, tino, &t)?;
+            self.dir_set(ddir, dname, sino, &s)?;
+            self.moved(sino, &mut s, sdir, ddir, now)?;
+            self.moved(tino, &mut t, ddir, sdir, now)?;
+            return Ok(Renamed::default());
+        }
+        match (s.is_dir(), t.is_dir()) {
+            (true, false) => return Err(FsError::NotDir),
+            (false, true) => return Err(FsError::IsDir),
+            (true, true) if !self.dir_is_empty(tino)? => return Err(FsError::NotEmpty),
+            _ => {}
+        }
+        if s.is_dir() && sdir != ddir {
+            self.check_not_below(ddir, sino)?;
+        }
+        // The victim loses its name; a replaced directory loses the `..`
+        // link it held on `ddir` as well.
+        t.nlink = if t.is_dir() { 0 } else { t.nlink.saturating_sub(1) };
+        t.ctime = now;
+        self.put_inode(tino, &t)?;
+        if t.is_dir() {
+            self.touch_dir(ddir, -1, now)?;
+        }
+        self.dir_remove(sdir, sname)?;
+        self.dir_set(ddir, dname, sino, &s)?;
+        self.moved(sino, &mut s, sdir, ddir, now)?;
+        Ok(Renamed {
+            victim: Some(attr(tino, &t, self.geo)),
+        })
+    }
+
+    /// `ino` (in `d`) left `from` for `to`: fix parent links and times.
+    fn moved(&mut self, ino: u64, d: &mut DiskInode, from: u64, to: u64, now: Ts) -> Result<(), FsError> {
+        let mut d2 = self.inode(ino)?;
+        if d2.is_dir() && from != to {
+            d2.parent_hint = to;
+            self.touch_dir(from, -1, now)?;
+            self.touch_dir(to, 1, now)?;
+        } else {
+            self.touch_dir(from, 0, now)?;
+            if from != to {
+                self.touch_dir(to, 0, now)?;
+            }
+        }
+        d2.ctime = now;
+        d2.change_count += 1;
+        self.put_inode(ino, &d2)?;
+        *d = d2;
+        Ok(())
+    }
+}
+
+impl Fs {
+    /// Rename `sname` in `sdir` to `dname` in `ddir` (`rename_flags`).
+    pub fn rename(
+        &mut self,
+        sdir: u64,
+        sname: &[u8],
+        ddir: u64,
+        dname: &[u8],
+        flags: u32,
+        now: Ts,
+    ) -> Result<Renamed, FsError> {
+        self.ready()?;
+        check_name(sname)?;
+        check_name(dname)?;
+        if flags & !(rename_flags::NOREPLACE | rename_flags::EXCHANGE) != 0
+            || flags & rename_flags::NOREPLACE != 0 && flags & rename_flags::EXCHANGE != 0
+        {
+            return Err(FsError::Inval);
+        }
+        self.run(|c| c.rename(sdir, sname, ddir, dname, flags, now))
+    }
+
+    /// Add the name `dname` in `ddir` for the existing inode `ino`.
+    pub fn link(&mut self, ino: u64, ddir: u64, dname: &[u8], now: Ts) -> Result<Attr, FsError> {
+        self.ready()?;
+        check_name(dname)?;
+        self.run(|c| {
+            c.dir_inode(ddir)?;
+            let mut d = c.inode(ino)?;
+            if d.is_dir() {
+                return Err(FsError::Perm);
+            }
+            if d.nlink == 0 {
+                return Err(FsError::NoEnt);
+            }
+            if d.nlink >= MAX_LINKS {
+                return Err(FsError::TooManyLinks);
+            }
+            if c.dir_lookup(ddir, dname)?.is_some() {
+                return Err(FsError::Exist);
+            }
+            c.dir_insert(ddir, dname, ino, d.generation, ftype_of(d.mode))?;
+            c.touch_dir(ddir, 0, now)?;
+            d = c.inode(ino)?;
+            d.nlink += 1;
+            d.ctime = now;
+            d.change_count += 1;
+            c.put_inode(ino, &d)?;
+            Ok(attr(ino, &d, c.geo))
+        })
+    }
+
+    /// Create the symbolic link `name` in `dir` pointing to `target`.
+    /// Short targets live in the inode tail; longer ones in a data block
+    /// written before the transaction commits (§D.2).
+    pub fn symlink(&mut self, dir: u64, name: &[u8], target: &[u8], o: NewLink, now: Ts) -> Result<Attr, FsError> {
+        self.ready()?;
+        check_name(name)?;
+        if target.is_empty() || target.contains(&0) {
+            return Err(FsError::Inval);
+        }
+        if target.len() > MAX_SYMLINK {
+            return Err(FsError::NameTooLong);
+        }
+        self.run(|c| {
+            c.dir_inode(dir)?;
+            if c.dir_lookup(dir, name)?.is_some() {
+                return Err(FsError::Exist);
+            }
+            let ino = c.alloc_ino()?;
+            let generation = super::ops::init_record(c, ino)?;
+            let inline = target.len() <= inode::inline_capacity(c.geo.inode_size, 0);
+            let d = DiskInode {
+                mode: mode::S_IFLNK | 0o777,
+                nlink: 1,
+                uid: o.uid,
+                gid: o.gid,
+                size: target.len() as u64,
+                atime: now,
+                mtime: now,
+                ctime: now,
+                btime: now,
+                generation,
+                repl_data: 1,
+                repl_meta: 1,
+                parent_hint: dir,
+                flags: if inline { iflags::INLINE_DATA } else { 0 },
+                ..DiskInode::default()
+            };
+            c.put_inode(ino, &d)?;
+            if inline {
+                let rec = c.rec_mut(ino)?;
+                let tail = inode::tail_mut(rec)?;
+                tail.fill(0);
+                tail.get_mut(..target.len())
+                    .ok_or(FsError::Corrupt)?
+                    .copy_from_slice(target);
+                inode::reseal_record(rec)?;
+            } else {
+                let m = c.bmap(ino, 0, Create::Meta)?.ok_or(FsError::Corrupt)?;
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(symlink_io_len(target.len()))
+                    .map_err(|_| FsError::NoSpace)?;
+                buf.extend_from_slice(target);
+                buf.resize(symlink_io_len(target.len()), 0);
+                let loc = c.loc(m.addr)?;
+                c.tx.data.push((loc, buf));
+            }
+            c.touch_dir(dir, 0, now)?;
+            let d = c.inode(ino)?;
+            c.dir_insert(dir, name, ino, generation, ftype::LNK)?;
+            Ok(attr(ino, &d, c.geo))
+        })
+    }
+
+    /// Target of the symbolic link `ino`.
+    pub fn readlink(&mut self, ino: u64) -> Result<Vec<u8>, FsError> {
+        self.ready()?;
+        self.run(|c| {
+            let d = c.inode(ino)?;
+            if d.mode & mode::S_IFMT != mode::S_IFLNK {
+                return Err(FsError::Inval);
+            }
+            let n = usize::try_from(d.size).map_err(|_| FsError::Corrupt)?;
+            if n > MAX_SYMLINK {
+                return Err(FsError::Corrupt);
+            }
+            let mut out = Vec::new();
+            out.try_reserve_exact(n).map_err(|_| FsError::NoSpace)?;
+            if d.flags & iflags::INLINE_DATA != 0 {
+                out.extend_from_slice(inode::inline_data(c.rec(ino)?, &d)?);
+                return Ok(out);
+            }
+            let m = c.bmap(ino, 0, Create::No)?.ok_or(FsError::Corrupt)?;
+            let loc: Loc = c.loc(m.addr)?;
+            let b = c.read(loc, symlink_io_len(n))?;
+            out.extend_from_slice(b.get(..n).ok_or(FsError::Corrupt)?);
+            Ok(out)
+        })
+    }
+}
+
+fn symlink_io_len(n: usize) -> usize {
+    n.div_ceil(SYMLINK_IO_ALIGN).max(1) * SYMLINK_IO_ALIGN
+}

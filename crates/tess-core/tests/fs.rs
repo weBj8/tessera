@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 
 use tess_core::fs::cache::Loc;
 use tess_core::fs::mkfs::{MkfsDisk, MkfsParams, mkfs};
-use tess_core::fs::{Fs, FsError, IoReq, MountDisk, NewInode, SetAttr};
+use tess_core::fs::{Fs, FsError, IoReq, MountDisk, NewInode, NewLink, Renamed, SetAttr, rename_flags};
 use tess_format::inode::{Ts, mode};
 use tess_format::label::NsdLabel;
 
@@ -384,4 +384,96 @@ fn wrong_disks_refuse_mount() {
     assert!(drive(&mut fs, &mut d, |f| f.mount(now())).is_err());
     let mut fs = Fs::new([1; 16], 0, 0, 1, Vec::new(), 1 << 24);
     assert!(drive(&mut fs, &mut d, |f| f.mount(now())).is_err());
+}
+
+fn ino_of(fs: &mut Fs, d: &mut Disks, dir: u64, name: &str) -> Option<u64> {
+    drive(fs, d, |f| f.lookup(dir, name.as_bytes())).unwrap().map(|a| a.ino)
+}
+
+fn rename(fs: &mut Fs, d: &mut Disks, sd: u64, s: &str, dd: u64, dn: &str, fl: u32) -> Result<Renamed, FsError> {
+    drive(fs, d, |f| f.rename(sd, s.as_bytes(), dd, dn.as_bytes(), fl, now()))
+}
+
+#[test]
+fn rename_link_symlink() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let a = create(&mut fs, &mut d, ROOT, "a", mode::S_IFDIR | 0o755).unwrap();
+    let b = create(&mut fs, &mut d, ROOT, "b", mode::S_IFDIR | 0o755).unwrap();
+    let f = create(&mut fs, &mut d, a, "f", mode::S_IFREG | 0o644).unwrap();
+    write_file(&mut fs, &mut d, f, b"payload");
+
+    // Move a file between directories.
+    assert_eq!(rename(&mut fs, &mut d, a, "f", b, "g", 0).unwrap().victim, None);
+    assert_eq!(ino_of(&mut fs, &mut d, a, "f"), None);
+    assert_eq!(ino_of(&mut fs, &mut d, b, "g"), Some(f));
+    assert_eq!(read_file(&mut fs, &mut d, f), b"payload");
+
+    // Hard links share the inode; replacing one drops the link count.
+    let l = drive(&mut fs, &mut d, |x| x.link(f, a, b"h", now())).unwrap();
+    assert_eq!((l.ino, l.nlink), (f, 2));
+    assert_eq!(drive(&mut fs, &mut d, |x| x.link(a, b, b"dir", now())), Err(FsError::Perm));
+    assert_eq!(drive(&mut fs, &mut d, |x| x.link(f, a, b"h", now())), Err(FsError::Exist));
+    let o = create(&mut fs, &mut d, a, "other", mode::S_IFREG).unwrap();
+    let r = rename(&mut fs, &mut d, a, "other", a, "h", 0).unwrap();
+    assert_eq!(r.victim.map(|v| (v.ino, v.nlink)), Some((f, 1)));
+    assert_eq!(ino_of(&mut fs, &mut d, a, "h"), Some(o));
+    assert_eq!(rename(&mut fs, &mut d, a, "h", b, "g", rename_flags::NOREPLACE), Err(FsError::Exist));
+
+    // Exchange swaps two names.
+    rename(&mut fs, &mut d, a, "h", b, "g", rename_flags::EXCHANGE).unwrap();
+    assert_eq!(ino_of(&mut fs, &mut d, a, "h"), Some(f));
+    assert_eq!(ino_of(&mut fs, &mut d, b, "g"), Some(o));
+
+    // Directories: link counts follow `..`, no moves below themselves.
+    let c = create(&mut fs, &mut d, a, "c", mode::S_IFDIR | 0o755).unwrap();
+    assert_eq!(rename(&mut fs, &mut d, ROOT, "a", c, "x", 0), Err(FsError::Inval));
+    assert_eq!(rename(&mut fs, &mut d, ROOT, "a", a, "x", 0), Err(FsError::Inval));
+    let nl = |fs: &mut Fs, d: &mut Disks, i| drive(fs, d, |x| x.getattr(i)).unwrap().nlink;
+    assert_eq!((nl(&mut fs, &mut d, a), nl(&mut fs, &mut d, b)), (3, 2));
+    rename(&mut fs, &mut d, a, "c", b, "c2", 0).unwrap();
+    assert_eq!((nl(&mut fs, &mut d, a), nl(&mut fs, &mut d, b)), (2, 3));
+    assert_eq!(drive(&mut fs, &mut d, |x| x.parent(c)).unwrap(), b);
+    assert_eq!(rename(&mut fs, &mut d, b, "c2", b, "g", 0), Err(FsError::NotDir));
+    assert_eq!(rename(&mut fs, &mut d, b, "g", b, "c2", 0), Err(FsError::IsDir));
+    // Replacing an empty directory removes it.
+    let e = create(&mut fs, &mut d, ROOT, "e", mode::S_IFDIR | 0o755).unwrap();
+    let r = rename(&mut fs, &mut d, b, "c2", ROOT, "e", 0).unwrap();
+    assert_eq!(r.victim.map(|v| (v.ino, v.nlink)), Some((e, 0)));
+    drive(&mut fs, &mut d, |x| x.free_inode(e)).unwrap();
+    assert_eq!(nl(&mut fs, &mut d, ROOT), 5, "root: ., .., a, b, e");
+    assert_eq!(nl(&mut fs, &mut d, b), 2);
+
+    // Symlinks: inline and in a block.
+    let own = NewLink { uid: 7, gid: 8 };
+    let short = drive(&mut fs, &mut d, |x| x.symlink(a, b"s", b"../b/g", own, now())).unwrap();
+    assert_eq!(short.mode & mode::S_IFMT, mode::S_IFLNK);
+    assert_eq!(short.size, 6);
+    let long_t = "d/".repeat(1500);
+    let long = drive(&mut fs, &mut d, |x| x.symlink(a, b"l", long_t.as_bytes(), own, now())).unwrap();
+    assert_eq!(drive(&mut fs, &mut d, |x| x.readlink(short.ino)).unwrap(), b"../b/g");
+    assert_eq!(drive(&mut fs, &mut d, |x| x.readlink(long.ino)).unwrap(), long_t.as_bytes());
+    assert_eq!(drive(&mut fs, &mut d, |x| x.readlink(f)), Err(FsError::Inval));
+
+    sync(&mut fs, &mut d);
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    d.pump(&mut fs);
+    let mut fs = d.mount(id, 0);
+    assert_eq!(names(&mut fs, &mut d, a), ["h", "l", "s"].map(String::from).into());
+    assert_eq!(names(&mut fs, &mut d, b), ["g"].map(String::from).into());
+    assert_eq!(names(&mut fs, &mut d, ROOT), ["a", "b", "e"].map(String::from).into());
+    assert_eq!(read_file(&mut fs, &mut d, f), b"payload");
+    assert_eq!(drive(&mut fs, &mut d, |x| x.readlink(long.ino)).unwrap(), long_t.as_bytes());
+
+    // Freeing symlinks returns their block and clears the inline tail.
+    let free0 = fs.statfs().unwrap().free_blocks;
+    for (n, ino) in [("s", short.ino), ("l", long.ino)] {
+        drive(&mut fs, &mut d, |x| x.unlink(a, n.as_bytes(), false, now())).unwrap();
+        drive(&mut fs, &mut d, |x| x.free_inode(ino)).unwrap();
+    }
+    sync(&mut fs, &mut d);
+    assert_eq!(fs.statfs().unwrap().free_blocks, free0 + 1);
+    let n = create(&mut fs, &mut d, a, "new", mode::S_IFREG).unwrap();
+    assert_eq!(drive(&mut fs, &mut d, |x| x.map(n, 0, false)).unwrap(), None);
 }

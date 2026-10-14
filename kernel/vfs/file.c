@@ -12,6 +12,7 @@
  */
 #include <linux/fs.h>
 #include <linux/highmem.h>
+#include <linux/mm.h>
 #include <linux/pagemap.h>
 #include <linux/slab.h>
 #include <linux/writeback.h>
@@ -232,6 +233,57 @@ static ssize_t tess_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	return ret;
 }
 
+/*
+ * Shared mappings (§10.8). A read fault holds the range token in RO while
+ * it brings the folio into the page cache; a write fault holds it in XW
+ * while it dirties the folio. Mapped folios stay valid while the token is
+ * cached: a revoke writes them back, which write-protects their PTEs (the
+ * next store faults again and needs XW), and invalidation for NL unmaps
+ * them.
+ */
+static vm_fault_t tess_fault(struct vm_fault *vmf)
+{
+	struct inode *inode = file_inode(vmf->vma->vm_file);
+	vm_fault_t ret;
+	int err;
+
+	err = range_get(inode, TESS_MODE_RO);
+	if (err)
+		return vmf_error(err);
+	ret = filemap_fault(vmf);
+	tess_tok_put(TESS_SB(inode->i_sb), TESS_KEY_RANGE, inode->i_ino);
+	return ret;
+}
+
+static vm_fault_t tess_page_mkwrite(struct vm_fault *vmf)
+{
+	struct inode *inode = file_inode(vmf->vma->vm_file);
+	vm_fault_t ret;
+	int err;
+
+	err = range_get(inode, TESS_MODE_XW);
+	if (err)
+		return vmf_error(err);
+	ret = filemap_page_mkwrite(vmf);
+	tess_tok_put(TESS_SB(inode->i_sb), TESS_KEY_RANGE, inode->i_ino);
+	return ret;
+}
+
+static const struct vm_operations_struct tess_file_vm_ops = {
+	.fault = tess_fault,
+	.map_pages = filemap_map_pages,
+	.page_mkwrite = tess_page_mkwrite,
+};
+
+static int tess_mmap_prepare(struct vm_area_desc *desc)
+{
+	int err = generic_file_mmap_prepare(desc);
+
+	if (!err)
+		desc->vm_ops = &tess_file_vm_ops;
+	return err;
+}
+
 int tess_fsync(struct file *file, loff_t start, loff_t end,
 		      int datasync)
 {
@@ -264,9 +316,7 @@ const struct file_operations tess_file_fops = {
 	.llseek = generic_file_llseek,
 	.read_iter = tess_read_iter,
 	.write_iter = tess_write_iter,
-	/* Page faults take no tokens yet: shared writable mappings would
-	 * bypass them (POC gap G41). */
-	.mmap_prepare = generic_file_readonly_mmap_prepare,
+	.mmap_prepare = tess_mmap_prepare,
 	.fsync = tess_fsync,
 	.splice_read = copy_splice_read,
 	.splice_write = iter_file_splice_write,

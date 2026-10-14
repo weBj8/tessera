@@ -121,7 +121,7 @@ pub struct Fs {
     failed: bool,
 }
 
-fn attr(ino: u64, d: &DiskInode, geo: &Geometry) -> Attr {
+pub(super) fn attr(ino: u64, d: &DiskInode, geo: &Geometry) -> Attr {
     Attr {
         ino,
         generation: d.generation,
@@ -424,7 +424,7 @@ impl Fs {
 
     // ---- operations -----------------------------------------------------
 
-    fn run<R>(&mut self, f: impl FnOnce(&mut Ctx<'_>) -> Result<R, FsError>) -> Result<R, FsError> {
+    pub(super) fn run<R>(&mut self, f: impl FnOnce(&mut Ctx<'_>) -> Result<R, FsError>) -> Result<R, FsError> {
         if self.failed {
             return Err(FsError::Io);
         }
@@ -444,6 +444,9 @@ impl Fs {
                 for (loc, len) in eff.zero {
                     self.queue.push_back(IoReq::Zero { loc, len });
                 }
+                for (loc, data) in eff.data {
+                    self.queue.push_back(IoReq::Write { loc, data });
+                }
                 self.alloc.quarantine(&eff.freed);
                 self.alloc.allocated(eff.allocated);
             }
@@ -453,7 +456,7 @@ impl Fs {
         r
     }
 
-    fn ready(&self) -> Result<(), FsError> {
+    pub(super) fn ready(&self) -> Result<(), FsError> {
         if self.stage == Stage::Ready {
             Ok(())
         } else {
@@ -581,12 +584,20 @@ impl Fs {
             if d.nlink != 0 {
                 return Err(FsError::Inval);
             }
-            c.truncate_blocks(ino, 0)?;
+            // An inline-data tail holds bytes, not block pointers.
+            if d.flags & inode::iflags::INLINE_DATA == 0 {
+                c.truncate_blocks(ino, 0)?;
+            }
             let mut d = c.inode(ino)?;
             d.mode = 0;
             d.size = 0;
             d.levels = 0;
+            d.flags = 0;
+            d.xattr_len = 0;
             c.put_inode(ino, &d)?;
+            let rec = c.rec_mut(ino)?;
+            inode::tail_mut(rec)?.fill(0);
+            inode::reseal_record(rec)?;
             c.free_ino(ino)
         })
     }
@@ -733,7 +744,7 @@ impl Fs {
 }
 
 /// Prepare the record of a newly allocated inode; returns its generation.
-fn init_record(c: &mut Ctx<'_>, ino: u64) -> Result<u32, FsError> {
+pub(super) fn init_record(c: &mut Ctx<'_>, ino: u64) -> Result<u32, FsError> {
     let ipb = c.geo.inodes_per_block();
     let lb = ino / ipb;
     if lb > 0 && c.bmap(sysino::INODE_FILE, lb, Create::No)?.is_none() {

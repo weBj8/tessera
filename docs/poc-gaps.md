@@ -62,7 +62,7 @@ Format: `ID` · area · what is missing or wrong → what the design requires (�
 
 ### Kernel VFS and data path
 
-- **G28** · VFS: rename, link, symlink, xattrs/ACLs, `fiemap`, `tmpfile`, and `export_operations` are missing. `dentry_operations` are default (§10.2).
+- **G28** · VFS: xattrs/ACLs, `fiemap`, `tmpfile`, `RENAME_WHITEOUT` and `export_operations` are missing. `dentry_operations` only revalidate against the metadata token generation (§10.2). Symlink targets longer than the inode tail take a whole block (no fragments, G21).
 - **G29** · data path: PAGE_SIZE folios, synchronous one-page bios per folio for both read and writeback, and no readahead, write-behind, large folios, direct I/O or mmap write-protection logic (§10.3–10.8).
 - **G30** · locking: one per-mount mutex serializes every core call and all metadata I/O, which runs synchronously under it. Design: per-inode state and token-protected concurrency with async I/O completions (§E.2, §10.12).
 - **G31** · mount API: `MOUNT_PREPARE` comes from `tesserad`/`tess` and the VFS mount drives the core directly. `MOUNT_COMMIT`, `UMOUNT`, `SET_ROLES`, `SET_LEASE` and log-slot assignment by the FSM do not exist. The log slot is the node's position in node-id order (§K.3, §12.8).
@@ -83,7 +83,7 @@ Format: `ID` · area · what is missing or wrong → what the design requires (�
 - **G38** · token server: a single TS node per file system, named in the configuration file, with no partitions, no rebuild via `TokReport` after TS failure, no per-key FIFO tickets (a 100 ms post-grant grace is the only anti-livelock measure), no memory cap or `TokShrink`, and no epoch checks on grants (§8.3, §13.3).
 - **G39** · revoke handling: a metadata revoke commits the whole journal and drops the whole metadata cache, with no token-with-data hand-off (§8.2.4). Revoke deadlines and `TokTimeoutReport` escalation are not implemented. A holder that never answers blocks the requester for 60 s per call and up to 30 s of retries.
 - **G40** · recovery: a node that dies holding tokens is forgotten by the TS only when it comes back with a new boot id. There is no journal replay of a failed node by another node, no fencing and no expel, and its tokens block others until it returns (§13).
-- **G41** · mmap: file mappings are read-only. Page faults take no range tokens, so shared writable mappings would bypass coherence (§10.8).
+- **G48** · advisory locks: `fcntl`/`flock` locks are node-local (the VFS default); there is no `Flock` token or lock home (§10.10).
 - **G42** · data path coherence: reads and writes hold the range token for the whole syscall, and readahead is off. A revoke invalidates the whole file's page cache (§10.3, §10.4).
 
 ### NSD protocol

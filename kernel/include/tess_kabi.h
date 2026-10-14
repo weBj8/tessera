@@ -132,6 +132,12 @@
 #define TESS_SET_CTIME 64
 
 /**
+ * [`tess_fs_rename`] replaced an existing inode (distinct from
+ * [`TESS_NEED_IO`]).
+ */
+#define TESS_RENAME_REPLACED 2
+
+/**
  * [`tess_fs_tok_pin`] results.
  */
 #define TESS_TOK_PINNED 0
@@ -523,6 +529,70 @@ int32_t tess_fs_unlink(struct tess_fs *f,
                        bool rmdir,
                        struct tess_ts now,
                        struct tess_attr *out);
+
+/**
+ * Rename (`flags`: `RENAME_NOREPLACE`/`RENAME_EXCHANGE`). If an inode
+ * was replaced, `victim` receives its attributes with the new link count
+ * and the return value is [`TESS_RENAME_REPLACED`]; else 0.
+ *
+ * # Safety
+ * `f` must be live; names readable for their lengths; `victim` writable.
+ */
+int32_t tess_fs_rename(struct tess_fs *f,
+                       uint64_t sdir,
+                       const uint8_t *sname,
+                       size_t slen,
+                       uint64_t ddir,
+                       const uint8_t *dname,
+                       size_t dlen,
+                       uint32_t flags,
+                       struct tess_ts now,
+                       struct tess_attr *victim);
+
+/**
+ * Link inode `ino` as `name` in `dir`; `out` receives its attributes.
+ *
+ * # Safety
+ * `f` must be live; `name` readable for `len`; `out` writable.
+ */
+int32_t tess_fs_link(struct tess_fs *f,
+                     uint64_t ino,
+                     uint64_t dir,
+                     const uint8_t *name,
+                     size_t len,
+                     struct tess_ts now,
+                     struct tess_attr *out);
+
+/**
+ * Create a symbolic link `name` in `dir` to `target`.
+ *
+ * # Safety
+ * `f` must be live; `name`/`target` readable for their lengths; `out`
+ * writable.
+ */
+int32_t tess_fs_symlink(struct tess_fs *f,
+                        uint64_t dir,
+                        const uint8_t *name,
+                        size_t len,
+                        const uint8_t *target,
+                        size_t tlen,
+                        uint32_t uid,
+                        uint32_t gid,
+                        struct tess_ts now,
+                        struct tess_attr *out);
+
+/**
+ * Target of symlink `ino` into `buf` (not NUL-terminated); its length
+ * goes to `*out_len`.
+ *
+ * # Safety
+ * `f` must be live; `buf` writable for `cap` bytes; `out_len` writable.
+ */
+int32_t tess_fs_readlink(struct tess_fs *f,
+                         uint64_t ino,
+                         uint8_t *buf,
+                         size_t cap,
+                         size_t *out_len);
 
 /**
  * Free an inode whose link count is 0 (from `evict_inode`).

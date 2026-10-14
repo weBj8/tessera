@@ -214,6 +214,7 @@ impl Cache {
 /// Side effects of a committed transaction.
 pub struct Effects {
     pub zero: Vec<(Loc, u64)>,
+    pub data: Vec<(Loc, Vec<u8>)>,
     pub freed: Vec<(u32, u64)>,
     pub allocated: u64,
 }
@@ -225,6 +226,9 @@ pub struct Tx {
     /// Ranges to zero on disk before the next data or metadata write
     /// (newly allocated blocks that are not written as a whole unit).
     pub zero: Vec<(Loc, u64)>,
+    /// Data written outside the journal before the transaction commits
+    /// (ordered data, e.g. long symlink targets), after the zeroing.
+    pub data: Vec<(Loc, Vec<u8>)>,
     /// Blocks freed by this transaction: `(disk, block)`.
     pub freed: Vec<(u32, u64)>,
     /// Blocks allocated by this transaction.
@@ -273,7 +277,7 @@ impl Tx {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.w.is_empty() && self.zero.is_empty() && self.freed.is_empty()
+        self.w.is_empty() && self.zero.is_empty() && self.data.is_empty() && self.freed.is_empty()
     }
 
     /// Merge into the cache; returns the side effects to apply.
@@ -283,6 +287,7 @@ impl Tx {
         }
         Effects {
             zero: self.zero,
+            data: self.data,
             freed: self.freed,
             allocated: self.allocated,
         }

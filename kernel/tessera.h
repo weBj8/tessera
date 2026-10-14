@@ -228,6 +228,7 @@ void tess_fs_unregister(void);
 extern const struct inode_operations tess_dir_iops;
 extern const struct inode_operations tess_file_iops;
 extern const struct inode_operations tess_special_iops;
+extern const struct inode_operations tess_symlink_iops;
 extern const struct file_operations tess_dir_fops;
 struct inode *tess_iget(struct super_block *sb, const struct tess_attr *a);
 void tess_inode_set_attr(struct inode *inode, const struct tess_attr *a);

@@ -15,7 +15,8 @@
 #   cluster   step 3: one file system over every VM's data disk (failure
 #             group = VM number), mounted on all VMs at once: data and
 #             namespace changes on one node are seen by the others, under
-#             concurrent creates/unlinks, and survive umount + remount
+#             concurrent creates/unlinks, renames, hard links and
+#             symlinks, and survive umount + remount
 #
 # Environment:
 #   TESS_HOST  ssh target of the incus host      (default root@10.4.0.5)
@@ -243,6 +244,8 @@ cluster() {
 	sleep 3
 	for v in "${VMS[@]}"; do
 		ssh "$HOST" "incus file push -q /dev/stdin $v/root/clusterops.sh" <"$ROOT/tests/vm/clusterops.sh"
+		ssh "$HOST" "incus file push -q /dev/stdin $v/root/mmapw.c" <"$ROOT/tests/vm/mmapw.c"
+		vm "$v" "gcc -O2 -Wall -o /root/mmapw /root/mmapw.c"
 		vm "$v" "tess fs mount fs3 $m && df $m"
 	done
 
@@ -281,6 +284,28 @@ cluster() {
 		same check $m/shared n$i 60
 		i=$((i + 1))
 	done
+
+	log "rename, hard links and symlinks from all nodes at once"
+	i=1
+	for v in "${VMS[@]}"; do
+		cops "$v" nsops $m/ns n$i &
+		i=$((i + 1))
+	done
+	wait
+	log "cross-node moves: ${VMS[1]} moves what ${VMS[0]} created"
+	vm "${VMS[1]}" "mv $m/ns/n1/sub2 $m/ns/n2/from-n1 && mv $m/ns/n2/victim $m/ns/n1/victim-from-n2"
+	vm "${VMS[0]}" "test \"\$(cat $m/ns/n2/from-n1/moved)\" = n1 && test \"\$(readlink $m/ns/n1/sym)\" = f"
+	same tree $m/ns >"$LOGS/cluster.tree"
+
+	log "shared writable mappings stay coherent across nodes"
+	vm "${VMS[0]}" "truncate -s 1M $m/mapped"
+	vm "${VMS[0]}" "/root/mmapw $m/mapped 100 stored-by-n1 6 200 12" >"$LOGS/mmap.out" &
+	sleep 3
+	[ "$(same dd if=$m/mapped bs=1 skip=100 count=12 status=none)" = stored-by-n1 ]
+	vm "${VMS[1]}" "printf stored-by-n2 | dd of=$m/mapped bs=1 seek=200 conv=notrunc status=none"
+	wait
+	[ "$(cat "$LOGS/mmap.out")" = stored-by-n2 ]
+	[ "$(grep -c ' l ' "$LOGS/cluster.tree")" -eq $((2 * ${#VMS[@]})) ]
 	same ls $m >"$LOGS/cluster.ls"
 
 	log "umount everywhere, remount everywhere"
@@ -293,6 +318,7 @@ cluster() {
 	[ "$(same sha $m/a)" = "$sha" ]
 	[ "$(same ls $m)" = "$(cat "$LOGS/cluster.ls")" ]
 	[ "$(same ls $m/shared | wc -l)" -eq $((want / 2)) ]
+	[ "$(same tree $m/ns)" = "$(cat "$LOGS/cluster.tree")" ]
 	same cat $m/log >/dev/null
 	for v in "${VMS[@]}"; do
 		vm "$v" "df $m; umount $m"

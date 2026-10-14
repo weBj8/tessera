@@ -18,6 +18,7 @@ pub mod dir;
 pub mod geo;
 pub mod jnl;
 pub mod mkfs;
+pub mod names;
 mod ops;
 
 use ::alloc::vec::Vec;
@@ -27,6 +28,7 @@ use tess_format::addr::{BlockPtr, DiskAddr};
 use tess_format::block::{self, BlockHeader, BlockTrailer, BlockType, Expect};
 use tess_format::inode::{self, DiskInode};
 
+pub use names::{MAX_LINKS, MAX_SYMLINK, NewLink, Renamed, rename_flags};
 pub use ops::{Attr, DirEntryOut, Fs, IoReq, MountDisk, NewInode, SetAttr, StatFs};
 
 use alloc::AllocState;
@@ -55,6 +57,11 @@ pub enum FsError {
     Corrupt,
     /// Not mounted, or the operation does not apply in the current state.
     Stale,
+    /// Operation not permitted on this kind of inode (e.g. `link` of a
+    /// directory).
+    Perm,
+    /// Link count limit reached.
+    TooManyLinks,
 }
 
 impl From<FormatError> for FsError {

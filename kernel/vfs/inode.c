@@ -83,6 +83,9 @@ struct inode *tess_iget(struct super_block *sb, const struct tess_attr *a)
 		inode->i_fop = &tess_file_fops;
 		inode->i_mapping->a_ops = &tess_aops;
 		break;
+	case S_IFLNK:
+		inode->i_op = &tess_symlink_iops;
+		break;
 	default:
 		inode->i_op = &tess_special_iops;
 		init_special_inode(inode, inode->i_mode,
@@ -244,6 +247,162 @@ static int tess_unlink(struct inode *dir, struct dentry *d)
 static int tess_rmdir(struct inode *dir, struct dentry *d)
 {
 	return tess_remove(dir, d, true);
+}
+
+/*
+ * rename (§D.5). The metadata token in XW makes the whole operation,
+ * including the check that a directory is not moved below itself, atomic
+ * cluster-wide. A replaced regular file's range token is taken first, as
+ * for unlink.
+ */
+static int tess_rename(struct mnt_idmap *idmap, struct inode *odir,
+		       struct dentry *od, struct inode *ndir, struct dentry *nd,
+		       unsigned int flags)
+{
+	struct tess_sb *s = TESS_SB(odir->i_sb);
+	struct inode *victim = d_inode(nd);
+	struct inode *moved = d_inode(od);
+	struct tess_attr va, a;
+	bool range = victim && S_ISREG(victim->i_mode) &&
+		     !(flags & RENAME_EXCHANGE);
+	int err, r;
+
+	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE))
+		return -EINVAL;
+	if (range) {
+		err = tess_tok_get(s, TESS_KEY_RANGE, victim->i_ino,
+				   TESS_MODE_XW);
+		if (err)
+			return err;
+	}
+	err = tess_meta_begin(s, TESS_MODE_XW);
+	if (err)
+		goto out;
+	r = TESS_RUN(s, tess_fs_rename(s->fs, odir->i_ino, od->d_name.name,
+				       od->d_name.len, ndir->i_ino,
+				       nd->d_name.name, nd->d_name.len, flags,
+				       tess_now(), &va));
+	err = r < 0 ? r : 0;
+	if (!err)
+		err = TESS_RUN(s, tess_fs_getattr(s->fs, odir->i_ino, &a));
+	if (!err)
+		tess_inode_set_attr(odir, &a);
+	if (!err && ndir != odir) {
+		err = TESS_RUN(s, tess_fs_getattr(s->fs, ndir->i_ino, &a));
+		if (!err)
+			tess_inode_set_attr(ndir, &a);
+	}
+	if (!err) {
+		err = TESS_RUN(s, tess_fs_getattr(s->fs, moved->i_ino, &a));
+		if (!err)
+			tess_inode_set_attr(moved, &a);
+	}
+	if (!err && victim && (flags & RENAME_EXCHANGE)) {
+		err = TESS_RUN(s, tess_fs_getattr(s->fs, victim->i_ino, &a));
+		if (!err)
+			tess_inode_set_attr(victim, &a);
+	}
+	tess_meta_end(s);
+	if (!err && r == TESS_RENAME_REPLACED && victim) {
+		/* Freed by evict_inode once it is no longer in use. */
+		set_nlink(victim, va.nlink);
+		inode_set_ctime_to_ts(victim, ts64(va.ctime));
+	}
+out:
+	if (range)
+		tess_tok_put(s, TESS_KEY_RANGE, victim->i_ino);
+	return err;
+}
+
+static int tess_link(struct dentry *old, struct inode *dir, struct dentry *d)
+{
+	struct tess_sb *s = TESS_SB(dir->i_sb);
+	struct inode *inode = d_inode(old);
+	struct tess_attr a, pa;
+	unsigned long gen;
+	int err;
+
+	err = tess_meta_begin(s, TESS_MODE_XW);
+	if (err)
+		return err;
+	gen = atomic_long_read(&s->meta_gen);
+	err = TESS_RUN(s, tess_fs_link(s->fs, inode->i_ino, dir->i_ino,
+				       d->d_name.name, d->d_name.len,
+				       tess_now(), &a));
+	if (!err)
+		err = TESS_RUN(s, tess_fs_getattr(s->fs, dir->i_ino, &pa));
+	tess_meta_end(s);
+	if (err)
+		return err;
+	tess_inode_set_attr(dir, &pa);
+	tess_inode_set_attr(inode, &a);
+	ihold(inode);
+	set_dentry_gen(d, gen);
+	d_instantiate(d, inode);
+	return 0;
+}
+
+static int tess_symlink(struct mnt_idmap *idmap, struct inode *dir,
+			struct dentry *d, const char *target)
+{
+	struct tess_sb *s = TESS_SB(dir->i_sb);
+	struct tess_attr a, pa;
+	struct inode *inode;
+	unsigned long gen;
+	int err;
+
+	err = tess_meta_begin(s, TESS_MODE_XW);
+	if (err)
+		return err;
+	gen = atomic_long_read(&s->meta_gen);
+	err = TESS_RUN(s, tess_fs_symlink(s->fs, dir->i_ino, d->d_name.name,
+					  d->d_name.len, target,
+					  strlen(target),
+					  from_kuid(&init_user_ns,
+						    current_fsuid()),
+					  from_kgid(&init_user_ns,
+						    current_fsgid()),
+					  tess_now(), &a));
+	if (!err)
+		err = TESS_RUN(s, tess_fs_getattr(s->fs, dir->i_ino, &pa));
+	tess_meta_end(s);
+	if (err)
+		return err;
+	tess_inode_set_attr(dir, &pa);
+	inode = tess_iget(dir->i_sb, &a);
+	if (IS_ERR(inode))
+		return PTR_ERR(inode);
+	set_dentry_gen(d, gen);
+	d_instantiate(d, inode);
+	return 0;
+}
+
+static const char *tess_get_link(struct dentry *d, struct inode *inode,
+				 struct delayed_call *done)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	size_t len = 0;
+	char *buf;
+	int n;
+
+	if (!d)
+		return ERR_PTR(-ECHILD);	/* RCU walk: reading may sleep */
+	buf = kmalloc(PATH_MAX, GFP_KERNEL);
+	if (!buf)
+		return ERR_PTR(-ENOMEM);
+	n = tess_meta_begin(s, TESS_MODE_RO);
+	if (!n) {
+		n = TESS_RUN(s, tess_fs_readlink(s->fs, inode->i_ino, buf,
+						 PATH_MAX - 1, &len));
+		tess_meta_end(s);
+	}
+	if (n < 0) {
+		kfree(buf);
+		return ERR_PTR(n);
+	}
+	buf[len] = 0;
+	set_delayed_call(done, kfree_link, buf);
+	return buf;
 }
 
 static int tess_setattr(struct mnt_idmap *idmap, struct dentry *d,
@@ -437,11 +596,20 @@ const struct inode_operations tess_dir_iops = {
 	.mknod = tess_mknod,
 	.unlink = tess_unlink,
 	.rmdir = tess_rmdir,
+	.rename = tess_rename,
+	.link = tess_link,
+	.symlink = tess_symlink,
 	.setattr = tess_setattr,
 	.getattr = tess_getattr,
 };
 
 const struct inode_operations tess_file_iops = {
+	.setattr = tess_setattr,
+	.getattr = tess_getattr,
+};
+
+const struct inode_operations tess_symlink_iops = {
+	.get_link = tess_get_link,
 	.setattr = tess_setattr,
 	.getattr = tess_getattr,
 };
