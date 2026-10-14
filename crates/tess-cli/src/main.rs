@@ -1,9 +1,10 @@
 //! `tess`: Tessera administration CLI (§19.1).
 //!
-//! Cluster commands edit the cluster configuration file (§12.2, TOML);
-//! node commands talk to the local kernel module over generic netlink;
-//! `nsd create` labels a local disk; `fs create` formats through the local
-//! module.
+//! Configuration commands go to the local `tesserad`, which commits them
+//! through the config store (§12.2) with a compare-and-set on the
+//! configuration epoch; `node status` talks to the local kernel module over
+//! generic netlink; `nsd create` labels a local disk; `fs create` formats
+//! through the local module.
 
 use std::net::SocketAddrV4;
 use std::path::PathBuf;
@@ -13,15 +14,17 @@ use clap::{Parser, Subcommand};
 
 mod disk;
 use tess_proto::ctl::{Mkfs, MkfsDisk as CtlMkfsDisk, PeerState};
+use tesserad::api::Client;
 use tesserad::config::{self, ClusterConfig, FsConfig, NsdConfig, hex};
 use tesserad::genl::Module;
+use tesserad::proto;
 
 #[derive(Parser)]
 #[command(name = "tess", version, about = "Tessera administration")]
 struct Cli {
-    /// Cluster configuration file.
-    #[arg(long, global = true, default_value = config::DEFAULT_PATH)]
-    config: PathBuf,
+    /// `tesserad` API socket.
+    #[arg(long, global = true, default_value = proto::API_SOCKET)]
+    socket: PathBuf,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -88,15 +91,20 @@ enum FsCmd {
 
 #[derive(Subcommand)]
 enum ClusterCmd {
-    /// Create a new cluster configuration with a fresh cluster id.
+    /// Create a new cluster with this node as its first quorum node.
     Create {
         name: String,
-        /// Overwrite an existing configuration.
-        #[arg(long)]
-        force: bool,
+        /// This node's data network address, `ip[:port]`.
+        #[arg(long, value_parser = parse_ep)]
+        data: SocketAddrV4,
+        /// This node's id (default 1).
+        #[arg(long, default_value_t = 1)]
+        id: u32,
     },
-    /// Print the configuration.
+    /// Print the committed configuration.
     Show,
+    /// Config store (Raft) state of the local daemon.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -111,6 +119,9 @@ enum NodeCmd {
         /// Node id (default: smallest unused).
         #[arg(long)]
         id: Option<u32>,
+        /// Make it a quorum node (a config store voter).
+        #[arg(long)]
+        quorum: bool,
     },
     /// Remove a node from the cluster.
     Remove { id: u32 },
@@ -146,36 +157,41 @@ fn random_id() -> Result<[u8; 16], std::io::Error> {
 type Res = Result<(), Box<dyn std::error::Error>>;
 
 fn run(cli: Cli) -> Res {
-    let path = &cli.config;
+    let api = Client::new(&cli.socket);
     match cli.cmd {
-        Cmd::Cluster(ClusterCmd::Create { name, force }) => {
-            if path.exists() && !force {
-                return Err(format!("{} exists (use --force)", path.display()).into());
-            }
-            let c = ClusterConfig::new(&name, random_id()?);
-            c.store(path)?;
-            println!("created cluster {name} id {}", c.cluster.id);
+        Cmd::Cluster(ClusterCmd::Create { name, data, id }) => {
+            let mut c = ClusterConfig::new(&name, random_id()?);
+            c.add_node(Some(id), &hostname()?, data, true)?;
+            let epoch = api.bootstrap(&c)?;
+            println!("created cluster {name} id {}, epoch {epoch}", c.cluster.id);
         }
         Cmd::Cluster(ClusterCmd::Show) => {
-            print!("{}", ClusterConfig::load(path)?.to_toml()?);
+            print!("{}", api.require()?.to_toml()?);
         }
-        Cmd::Node(NodeCmd::Add { name, data, id }) => {
-            let mut c = ClusterConfig::load(path)?;
-            let id = c.add_node(id, &name, data)?;
-            c.store(path)?;
+        Cmd::Cluster(ClusterCmd::Status) => {
+            let s = api.status()?;
+            let role = ["follower", "pre-candidate", "candidate", "leader", "not joined"]
+                .get(s.role as usize)
+                .copied()
+                .unwrap_or("?");
+            println!(
+                "node {} {role} term {} leader {} commit {} applied {} epoch {} voters {:?}",
+                s.node, s.term, s.leader, s.commit, s.applied, s.epoch, s.voters
+            );
+        }
+        Cmd::Node(NodeCmd::Add { name, data, id, quorum }) => {
+            let (id, c) = api.update(|c| Ok(c.add_node(id, &name, data, quorum)?))?;
             println!("added node {id} {name} {data}, epoch {}", c.cluster.epoch);
         }
         Cmd::Node(NodeCmd::Remove { id }) => {
-            let mut c = ClusterConfig::load(path)?;
-            c.remove_node(id)?;
-            c.store(path)?;
+            let (_, c) = api.update(|c| Ok(c.remove_node(id)?))?;
             println!("removed node {id}, epoch {}", c.cluster.epoch);
         }
         Cmd::Node(NodeCmd::List) => {
-            let c = ClusterConfig::load(path)?;
-            println!("{:>4}  {:<20} DATA", "ID", "NAME");
+            let c = api.require()?;
+            println!("{:>4}  {:<20} {:<6} DATA", "ID", "NAME", "QUORUM");
             for n in &c.nodes {
-                println!("{:>4}  {:<20} {}", n.id, n.name, n.data);
+                println!("{:>4}  {:<20} {:<6} {}", n.id, n.name, if n.quorum { "yes" } else { "" }, n.data);
             }
         }
         Cmd::Nsd(NsdCmd::Create {
@@ -184,26 +200,29 @@ fn run(cli: Cli) -> Res {
             fg,
             force,
         }) => {
-            let mut c = ClusterConfig::load(path)?;
+            let c = api.require()?;
             let host = hostname()?;
             let me = c
                 .node_by_name(&host)
                 .ok_or_else(|| format!("this host ({host}) is not a cluster node"))?
                 .id;
+            if c.nsds.iter().any(|d| d.name == name) {
+                return Err(format!("NSD {name} exists").into());
+            }
             let id = random_id()?;
             disk::label(&device, c.cluster_id()?, id, force)?;
-            c.add_nsd(NsdConfig {
+            let d = NsdConfig {
                 name: name.clone(),
                 id: hex(&id),
                 server: host,
                 device: device.display().to_string(),
                 fg: fg.unwrap_or(me),
-            })?;
-            c.store(path)?;
+            };
+            api.update(|c| Ok(c.add_nsd(d.clone())?))?;
             println!("created NSD {name} id {} on {}", hex(&id), device.display());
         }
         Cmd::Nsd(NsdCmd::List) => {
-            let c = ClusterConfig::load(path)?;
+            let c = api.require()?;
             println!("{:<12} {:<20} {:>3}  {:<32} DEVICE", "NAME", "SERVER", "FG", "ID");
             for d in &c.nsds {
                 println!("{:<12} {:<20} {:>3}  {:<32} {}", d.name, d.server, d.fg, d.id, d.device);
@@ -216,7 +235,7 @@ fn run(cli: Cli) -> Res {
             journal_mib,
             token_server,
         }) => {
-            let mut c = ClusterConfig::load(path)?;
+            let c = api.require()?;
             let ts = match token_server {
                 Some(t) => t,
                 None => c.nodes.first().map(|n| n.name.clone()).ok_or("the cluster has no nodes")?,
@@ -257,12 +276,11 @@ fn run(cli: Cli) -> Res {
                 disks,
             };
             Module::open()?.mkfs(&req)?;
-            c = next;
-            c.store(path)?;
+            api.update(|c| Ok(c.add_fs(f.clone())?))?;
             println!("created file system {name} id {} on {} disks", f.id, nsds.len());
         }
         Cmd::Fs(FsCmd::List) => {
-            let c = ClusterConfig::load(path)?;
+            let c = api.require()?;
             println!("{:<16} {:<32} {:>5}  {:<12} DISKS", "NAME", "ID", "SLOTS", "TOKENS");
             for f in &c.filesystems {
                 println!(
@@ -276,7 +294,7 @@ fn run(cli: Cli) -> Res {
             }
         }
         Cmd::Fs(FsCmd::Mount { name, dir }) => {
-            let c = ClusterConfig::load(path)?;
+            let c = api.require()?;
             let f = c
                 .filesystems
                 .iter()

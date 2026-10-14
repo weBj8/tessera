@@ -1,0 +1,113 @@
+//! Messages of the config store: between daemons (admin network) and
+//! between `tess` and the local daemon (Unix socket). Both use the same
+//! framing: `u32 length` + Wire body.
+
+use std::io::{self, Read, Write};
+
+use tess_proto::wire::{Bytes, Wire};
+use tess_raft::Msg;
+use tess_wire_derive::Wire;
+
+/// Admin port of `tesserad` (Raft and forwarded requests).
+pub const ADMIN_PORT: u16 = 1192;
+/// Local API socket.
+pub const API_SOCKET: &str = "/run/tessera/tesserad.sock";
+/// Largest frame accepted (a config snapshot of a big cluster fits).
+pub const MAX_FRAME: usize = 64 << 20;
+
+/// Requests to the config store.
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Request {
+    /// The committed configuration (TOML), read from the leader.
+    Get = 0,
+    /// Replace the configuration if its epoch is still `base_epoch`.
+    Update { base_epoch: u64, config: Bytes } = 1,
+    /// Create a cluster on this node from `config` (its first node is this
+    /// node).
+    Bootstrap { config: Bytes } = 2,
+    /// Raft view of this daemon.
+    Status = 3,
+}
+
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+pub struct RaftStatus {
+    pub node: u32,
+    /// 0 follower, 1 pre-candidate, 2 candidate, 3 leader, 4 not joined.
+    pub role: u8,
+    pub term: u64,
+    pub leader: u32,
+    pub commit: u64,
+    pub applied: u64,
+    pub voters: Vec<u32>,
+    pub epoch: u64,
+}
+
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Response {
+    /// TOML text; empty if the cluster has no configuration yet.
+    Config(Bytes) = 0,
+    Updated { epoch: u64 } = 1,
+    /// The configuration changed since `base_epoch`: read and retry.
+    Conflict = 2,
+    /// Transient (no leader, leadership changed): retry.
+    Retry(Bytes) = 3,
+    Error(Bytes) = 4,
+    Status(RaftStatus) = 5,
+}
+
+/// Daemon-to-daemon payload.
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PeerBody {
+    Raft(Msg) = 0,
+    /// A request forwarded to the leader.
+    Forward { req_id: u64, req: Request } = 1,
+    ForwardResp { req_id: u64, resp: Response } = 2,
+}
+
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+pub struct Envelope {
+    pub cluster_id: [u8; 16],
+    pub from: u32,
+    /// Sender's admin endpoint, so a node that has not applied the
+    /// configuration yet can answer.
+    pub from_ip: [u8; 4],
+    pub from_port: u16,
+    pub to: u32,
+    /// Host name of the receiver: a node that has not joined yet accepts
+    /// the first message naming it (admission, §12.3).
+    pub to_name: Bytes,
+    pub body: PeerBody,
+}
+
+pub fn write_frame(w: &mut impl Write, v: &impl Wire) -> io::Result<()> {
+    let b = v.to_vec().map_err(|e| io::Error::other(e.to_string()))?;
+    let mut f = Vec::with_capacity(b.len() + 4);
+    f.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    f.extend_from_slice(&b);
+    w.write_all(&f)?;
+    w.flush()
+}
+
+pub fn read_frame<T: Wire>(r: &mut impl Read) -> io::Result<T> {
+    let mut h = [0u8; 4];
+    r.read_exact(&mut h)?;
+    let n = u32::from_le_bytes(h) as usize;
+    if n > MAX_FRAME {
+        return Err(io::Error::other("frame too large"));
+    }
+    let mut b = vec![0u8; n];
+    r.read_exact(&mut b)?;
+    T::from_slice(&b).map_err(|e| io::Error::other(e.to_string()))
+}
+
+/// A config store state machine command (Raft log payload).
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ConfigCmd {
+    /// Replace the configuration if its epoch is `base_epoch`; the new
+    /// one gets epoch `base_epoch + 1`.
+    Cas { base_epoch: u64, config: Bytes } = 0,
+}

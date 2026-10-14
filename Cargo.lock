@@ -756,6 +756,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tess-raft"
+version = "0.1.0"
+dependencies = [
+ "tess-proto",
+ "tess-wire-derive",
+]
+
+[[package]]
 name = "tess-tools"
 version = "0.1.0"
 dependencies = [
@@ -780,7 +788,11 @@ dependencies = [
  "clap",
  "neli",
  "serde",
+ "tess-cli",
+ "tess-format",
  "tess-proto",
+ "tess-raft",
+ "tess-wire-derive",
  "toml",
 ]
 

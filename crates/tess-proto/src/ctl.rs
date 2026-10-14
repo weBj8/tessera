@@ -158,6 +158,9 @@ pub struct MountPrepare {
     pub n_nodes: u32,
     /// Sorted by `index`, indices `1..=n`.
     pub disks: Vec<MountDisk>,
+    /// Owner of each log slot (node id, 0 = unused): the token server
+    /// replays the slot of a failed node (§13.1).
+    pub slot_nodes: Vec<NodeId>,
 }
 
 impl MountPrepare {
@@ -172,6 +175,7 @@ impl MountPrepare {
             && self.node_pos < self.n_nodes
             && self.local != 0
             && self.token_server != 0
+            && self.slot_nodes.len() <= usize::from(u16::MAX)
             && self.disks.iter().enumerate().all(|(i, d)| {
                 d.index as usize == i + 1
                     && d.dev.0.len() <= MAX_DEV_PATH
@@ -231,6 +235,7 @@ impl Mkfs {
             node_pos: 0,
             n_nodes: 1,
             disks: self.disks.iter().map(|d| d.disk.clone()).collect(),
+            slot_nodes: Vec::new(),
         }
     }
 }

@@ -1,11 +1,10 @@
 //! Cluster configuration (§12.2) as a TOML document.
 //!
-//! The config store of the full design is a Raft group inside `tesserad`.
-//! This build keeps the same records (cluster id, nodes and endpoints,
-//! membership epoch) in a TOML file that is identical on every node
-//! (`/etc/tessera/cluster.toml`); `tess` edits it and the operator (or
-//! the VM harness) distributes it. Every change bumps `epoch`, which is the
-//! membership epoch pushed into the module.
+//! The configuration is one document, replicated by the Raft group of the
+//! quorum nodes (`tesserad::daemon`); `tess` changes it with a
+//! compare-and-set on `epoch`. Every committed change bumps `epoch`, which
+//! is the membership epoch pushed into the module. Each daemon exports the
+//! committed document to `/etc/tessera/cluster.toml` for inspection.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -32,6 +31,33 @@ pub struct ClusterConfig {
     pub nsds: Vec<NsdConfig>,
     #[serde(default, rename = "fs")]
     pub filesystems: Vec<FsConfig>,
+    #[serde(default)]
+    pub params: Params,
+}
+
+/// Cluster-wide tunables (§22).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Params {
+    /// Disk lease duration (§12.5): a node may issue I/O only within this
+    /// long after it last heard from the config store leader.
+    pub lease_ms: u64,
+    /// A node the leader has not heard from for this long is declared
+    /// failed (§12.3); must exceed `lease_ms` plus the longest I/O time.
+    pub failure_ms: u64,
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Self {
+            lease_ms: 10_000,
+            failure_ms: 25_000,
+        }
+    }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// A labelled disk (§6.1). The full design gives an NSD an ordered server
@@ -83,6 +109,24 @@ pub struct NodeConfig {
     pub name: String,
     /// Data network endpoint (`ip:port`).
     pub data: SocketAddrV4,
+    /// Quorum node: a voting member of the config store (§12.2, §12.4).
+    #[serde(default)]
+    pub quorum: bool,
+    /// Declared failed by the config store leader (§12.3): not part of
+    /// the membership pushed to the modules until it rejoins.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub down: bool,
+    /// Admin port of `tesserad` (default 1192).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_port: Option<u16>,
+}
+
+impl NodeConfig {
+    /// Admin endpoint of the node's `tesserad` (same address as the data
+    /// network in this build).
+    pub fn admin(&self) -> SocketAddrV4 {
+        SocketAddrV4::new(*self.data.ip(), self.admin_port.unwrap_or(crate::proto::ADMIN_PORT))
+    }
 }
 
 #[derive(Debug)]
@@ -125,6 +169,7 @@ impl ClusterConfig {
             nodes: Vec::new(),
             nsds: Vec::new(),
             filesystems: Vec::new(),
+            params: Params::default(),
         }
     }
 
@@ -160,6 +205,9 @@ impl ClusterConfig {
         parse_hex16(&self.cluster.id)?;
         if self.cluster.epoch == 0 {
             return Err(invalid("epoch must be at least 1"));
+        }
+        if self.params.lease_ms < 1000 || self.params.failure_ms < self.params.lease_ms + 1000 {
+            return Err(invalid("params: need lease_ms >= 1000 and failure_ms >= lease_ms + 1000"));
         }
         let mut ids = BTreeSet::new();
         let mut names = BTreeSet::new();
@@ -234,6 +282,7 @@ impl ClusterConfig {
         id: Option<u32>,
         name: &str,
         data: SocketAddrV4,
+        quorum: bool,
     ) -> Result<u32, ConfigError> {
         let id = match id {
             Some(i) => i,
@@ -246,6 +295,9 @@ impl ClusterConfig {
             id,
             name: name.to_owned(),
             data,
+            quorum,
+            down: false,
+            admin_port: None,
         });
         next.nodes.sort_by_key(|n| n.id);
         next.cluster.epoch += 1;
@@ -341,6 +393,7 @@ impl ClusterConfig {
             node_pos: pos as u32,
             n_nodes: self.nodes.len() as u32,
             disks,
+            slot_nodes: self.nodes.iter().take(f.log_slots as usize).map(|n| n.id).collect(),
         };
         p.check().map_err(|_| invalid(format!("file system {} is not mountable", f.name)))?;
         Ok(p)
@@ -368,6 +421,7 @@ impl ClusterConfig {
         let mut members: Vec<Member> = self
             .nodes
             .iter()
+            .filter(|n| !n.down)
             .map(|n| Member {
                 node: n.id,
                 tcp: Endpoint {
@@ -428,6 +482,7 @@ mod tests {
                 None,
                 &format!("tessera-{i}"),
                 parse_endpoint(&format!("10.88.0.1{i}")).unwrap(),
+                true,
             )
             .unwrap();
         }
@@ -452,15 +507,15 @@ mod tests {
     fn rejects_bad_configs() {
         let mut c = three();
         assert!(
-            c.add_node(Some(2), "x", parse_endpoint("10.0.0.1").unwrap())
+            c.add_node(Some(2), "x", parse_endpoint("10.0.0.1").unwrap(), false)
                 .is_err()
         );
         assert!(
-            c.add_node(None, "tessera-1", parse_endpoint("10.0.0.1").unwrap())
+            c.add_node(None, "tessera-1", parse_endpoint("10.0.0.1").unwrap(), false)
                 .is_err()
         );
         assert!(
-            c.add_node(None, "x", parse_endpoint("10.88.0.11").unwrap())
+            c.add_node(None, "x", parse_endpoint("10.88.0.11").unwrap(), false)
                 .is_err()
         );
         assert_eq!(c.cluster.epoch, 4, "failed adds must not bump the epoch");

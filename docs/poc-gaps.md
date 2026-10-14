@@ -18,11 +18,10 @@ Format: `ID` · area · what is missing or wrong → what the design requires (�
 
 ### Configuration and membership
 
-- **G1** · config: the cluster configuration is a TOML file (`/etc/tessera/cluster.toml`) that `tess` edits locally on one node. The harness then copies it to the others by hand. Required: a Raft-replicated config store in `tesserad` (§12.2). `tess` should talk to the local daemon, and changes should be committed through the leader.
-- **G2** · join: "adding a node to the cluster" only edits the file. Nothing contacts the new node, checks its version or hands it credentials. Required: a join/admission flow (§12.3).
+- **G2** · join: a node joins when the leader first contacts it as a learner and names its host; there is no version check or credential exchange (§12.3).
 - **G3** · membership: every configured node is always a member. There are no leases, no heartbeat-driven failure detection and no expel, and quorum is never checked. Required: lease-based membership, failure detection and expel (§12.5–12.7).
 - **G4** · membership epoch: this is just the config file's `epoch` counter, with no separate role epoch. Required: membership and role epochs from the config store (§12.7).
-- **G5** · tesserad: polls the config file and the module every second, and finds its own node by host name. Required: event-driven (config store watch plus module notifications), with node identity from the node's persistent state (§12.1).
+- **G5** · tesserad: node identity comes from `/var/lib/tessera/node.toml` and module updates follow committed changes, but the module itself is still polled every second to notice a reload (no module event channel, §12.8).
 - **G6** · tesserad lifecycle: no systemd unit or packaging is shipped. The harness starts it with `systemd-run`.
 
 ### Transport
@@ -83,6 +82,7 @@ Format: `ID` · area · what is missing or wrong → what the design requires (�
 - **G38** · token server: a single TS node per file system, named in the configuration file, with no partitions, no rebuild via `TokReport` after TS failure, no per-key FIFO tickets (a 100 ms post-grant grace is the only anti-livelock measure), no memory cap or `TokShrink`, and no epoch checks on grants (§8.3, §13.3).
 - **G39** · revoke handling: a metadata revoke commits the whole journal and drops the whole metadata cache, with no token-with-data hand-off (§8.2.4). Revoke deadlines and `TokTimeoutReport` escalation are not implemented. A holder that never answers blocks the requester for 60 s per call and up to 30 s of retries.
 - **G40** · recovery: a node that dies holding tokens is forgotten by the TS only when it comes back with a new boot id. There is no journal replay of a failed node by another node, no fencing and no expel, and its tokens block others until it returns (§13).
+- **G49** · config store: the Raft log and snapshots are plain files under `/var/lib/tessera/raft` (not `redb`); reads always go to the leader (no follower read-index or leased reads); the admin network is the data network address on port 1192 and is unauthenticated (G7) (§12.2).
 - **G48** · advisory locks: `fcntl`/`flock` locks are node-local (the VFS default); there is no `Flock` token or lock home (§10.10).
 - **G42** · data path coherence: reads and writes hold the range token for the whole syscall, and readahead is off. A revoke invalidates the whole file's page cache (§10.3, §10.4).
 
@@ -94,5 +94,5 @@ Format: `ID` · area · what is missing or wrong → what the design requires (�
 
 ### Configuration and operation
 
-- **G46** · `tess nsd create` must run on the node owning the disk and edits the local copy of the configuration file; the harness carries the file between nodes (G1). The log slot of a node is its position in node-id order, and the TS defaults to the lowest node id.
+- **G46** · `tess nsd create` must run on the node owning the disk. The log slot of a node is its position in node-id order, and the TS defaults to the lowest node id.
 - **G47** · `tess fs create` formats through the local module synchronously; remote disks are zeroed through 1 MiB NSD writes (journals) one request at a time (G27, G33).

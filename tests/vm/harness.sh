@@ -8,7 +8,8 @@
 #
 # Usage: tests/vm/harness.sh {deploy|up|check|single|cluster|down|logs|all}
 #
-#   up/check  step 1: cluster formation, full TCP mesh
+#   up/check  step 1: cluster formation: config store (Raft) on every
+#             node, full TCP mesh
 #   single    step 2: one file system on the first VM's data disk, mounted
 #             there: create/write/read/readdir/unlink; data survives
 #             umount + remount and a module reload
@@ -90,26 +91,32 @@ down() {
 	for v in "${VMS[@]}"; do
 		vm "$v" "for m in \$(awk '\$3 == \"tessera\" {print \$2}' /proc/mounts); do umount \$m; done
 			systemctl stop tesserad 2>/dev/null; systemctl reset-failed tesserad 2>/dev/null
-			if lsmod | grep -q '^tessera '; then rmmod tessera; fi; true"
+			if lsmod | grep -q '^tessera '; then rmmod tessera; fi
+			rm -rf /var/lib/tessera /etc/tessera; true"
 	done
 }
 
+# Load the module and start tesserad on a VM.
+start() {
+	vm "$1" "dmesg -C; insmod /opt/tessera/tessera.ko
+		systemd-run --unit tesserad --collect /usr/local/bin/tesserad"
+}
+
 up() {
-	local v
+	local v i=1
 	down
-	log "creating cluster configuration"
-	local i=1
-	vm "$BUILD_VM" "tess cluster create harness --force"
-	for v in "${VMS[@]}"; do
-		vm "$BUILD_VM" "tess node add $v --id $i --data $(vm_ip "$v")"
-		i=$((i + 1))
-	done
-	distribute
 	for v in "${VMS[@]}"; do
 		log "starting $v"
-		vm "$v" "dmesg -C; insmod /opt/tessera/tessera.ko
-			systemd-run --unit tesserad --collect /usr/local/bin/tesserad"
+		start "$v"
 	done
+	sleep 1
+	log "creating the cluster on $BUILD_VM, adding the other nodes"
+	vm "$BUILD_VM" "tess cluster create harness --id 1 --data $(vm_ip "$BUILD_VM")"
+	for v in "${VMS[@]:1}"; do
+		i=$((i + 1))
+		vm "$BUILD_VM" "tess node add $v --id $i --quorum --data $(vm_ip "$v")"
+	done
+	vm "$BUILD_VM" "tess cluster show" >"$LOGS/cluster.toml"
 }
 
 # Wait until every node reports all peers up with the current epoch.
@@ -120,7 +127,8 @@ check() {
 	while :; do
 		ok=1
 		for v in "${VMS[@]}"; do
-			vm "$v" "tess node status" >"$LOGS/$v.status" 2>&1 || ok=0
+			vm "$v" "tess cluster status && tess node status" >"$LOGS/$v.status" 2>&1 || ok=0
+			grep -qF "voters [$(seq -s ', ' 1 "$n")]" "$LOGS/$v.status" || ok=0
 			grep -q "epoch $epoch " "$LOGS/$v.status" || ok=0
 			[ "$(grep -c ' up ' "$LOGS/$v.status")" -eq $((n - 1)) ] || ok=0
 		done
@@ -137,21 +145,12 @@ check() {
 		printf -- '--- %s\n' "$v"
 		cat "$LOGS/$v.status"
 	done
-	log "PASS: $n nodes, membership epoch $epoch, full mesh up"
+	log "PASS: $n nodes, membership epoch $epoch, config store replicated, full mesh up"
 }
 
 # Data disk of a VM, by stable id.
 data_disk() {
 	printf '/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_incus_%s--data' "$(printf %s "$1" | sed 's/-/--/g')"
-}
-
-# Copy the cluster configuration from the first VM to all others.
-distribute() {
-	local cfg=/etc/tessera/cluster.toml v
-	vm "$BUILD_VM" "cat $cfg" >"$LOGS/cluster.toml"
-	for v in "${VMS[@]:1}"; do
-		ssh "$HOST" "incus file push -q --create-dirs /dev/stdin $v$cfg" <"$LOGS/cluster.toml"
-	done
 }
 
 # Install tests/vm/fsops.sh in a VM and run it: fsops VM ARGS...
@@ -169,7 +168,6 @@ single() {
 	check >/dev/null
 	log "creating NSD and file system on $v"
 	vm "$v" "tess nsd create d1 --device $(data_disk "$v") --force && tess fs create fs1 --nsd d1 --slots 3"
-	distribute
 	log "mounting and writing"
 	vm "$v" "tess fs mount fs1 $mnt && df -h $mnt && grep $mnt /proc/mounts"
 	fsops "$v" write $mnt
@@ -190,18 +188,6 @@ single() {
 	vm "$v" "tess-tools dump --fs-id $id $(data_disk "$v")" | tee "$LOGS/single.dump"
 	logs
 	log "PASS: single node file system"
-}
-
-# Run `tess nsd create` on the VM owning the disk. The configuration file
-# is the cluster's config store in this build (POC gap G1): fetch it from
-# the first VM, edit it on the owner, and bring it back.
-nsd_create() {
-	local v=$1 name=$2 fg=$3 cfg=/etc/tessera/cluster.toml
-	vm "$BUILD_VM" "cat $cfg" >"$LOGS/cluster.toml"
-	ssh "$HOST" "incus file push -q --create-dirs /dev/stdin $v$cfg" <"$LOGS/cluster.toml"
-	vm "$v" "tess nsd create $name --device $(data_disk "$v") --fg $fg --force"
-	vm "$v" "cat $cfg" >"$LOGS/cluster.toml"
-	ssh "$HOST" "incus file push -q /dev/stdin $BUILD_VM$cfg" <"$LOGS/cluster.toml"
 }
 
 # Run tests/vm/clusterops.sh in a VM: cops VM ARGS...
@@ -232,16 +218,14 @@ cluster() {
 	up
 	check >/dev/null
 	for v in "${VMS[@]}"; do
-		nsd_create "$v" "d$i" "$i"
+		vm "$v" "tess nsd create d$i --device $(data_disk "$v") --fg $i --force"
 		nsds="$nsds --nsd d$i"
 		i=$((i + 1))
 	done
-	distribute
-	sleep 3	# tesserad pushes SET_NSDS
+	sleep 2	# every tesserad pushes SET_NSDS
 	log "creating fs3 over$nsds from $BUILD_VM"
 	vm "$BUILD_VM" "tess fs create fs3$nsds --slots ${#VMS[@]} && tess fs list && tess nsd list"
-	distribute
-	sleep 3
+	sleep 2
 	for v in "${VMS[@]}"; do
 		ssh "$HOST" "incus file push -q /dev/stdin $v/root/clusterops.sh" <"$ROOT/tests/vm/clusterops.sh"
 		ssh "$HOST" "incus file push -q /dev/stdin $v/root/mmapw.c" <"$ROOT/tests/vm/mmapw.c"

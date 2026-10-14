@@ -1,0 +1,13 @@
+[package]
+name = "tess-raft"
+description = "Tessera config store consensus: sans-I/O Raft (no_std + alloc)"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tess-proto = { path = "../tess-proto" }
+tess-wire-derive = { path = "../tess-wire-derive" }
