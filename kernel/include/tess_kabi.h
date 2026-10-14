@@ -106,6 +106,11 @@
 #define TESS_KEY_JNLTAB 7
 
 /**
+ * Quota block: `ino` = kind << 32 | logical block.
+ */
+#define TESS_KEY_QUOTA 8
+
+/**
  * Token modes.
  */
 #define TESS_MODE_NL 0
@@ -1171,6 +1176,46 @@ int32_t tess_fs_setxattr(struct tess_fs *f,
  * `f` must be live; outputs writable.
  */
 void tess_fs_unit_inodes(struct tess_fs *f, uint64_t unit, uint64_t *first, uint64_t *n);
+
+/**
+ * File system name of a Wire-encoded `Quota` request into `name`.
+ *
+ * # Safety
+ * `blob` readable for `len`; `name` writable for `cap`; `name_len`
+ * writable.
+ */
+int32_t tess_quota_fs_name(const uint8_t *blob,
+                           size_t len,
+                           uint8_t *name,
+                           size_t cap,
+                           size_t *name_len);
+
+/**
+ * Run a Wire-encoded `Quota` request; the encoded `QuotaReply` is kept
+ * for [`tess_fs_take_reply`].
+ *
+ * # Safety
+ * `f` must be live; `blob` readable for `len`.
+ */
+int32_t tess_fs_quota(struct tess_fs *f, const uint8_t *blob, size_t len, struct tess_ts now);
+
+/**
+ * Length of the reply kept by the last request ([`tess_fs_quota`]);
+ * copies it into `out` when it fits in `cap` bytes.
+ *
+ * # Safety
+ * `f` must be live; `out` writable for `cap` unless NULL.
+ */
+int32_t tess_fs_take_reply(struct tess_fs *f, uint8_t *out, size_t cap);
+
+/**
+ * Compute the used byte extents of disk `index` (pairs of LE u64
+ * offset, length) into the reply buffer ([`tess_fs_take_reply`]).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_used_extents(struct tess_fs *f, uint32_t index);
 
 /**
  * Current state (`disk_state`, from the latest `MOUNT_PREPARE`) of NSD

@@ -229,6 +229,11 @@ impl Fs {
         self.geo.as_ref()
     }
 
+    /// This mount's log slot.
+    pub fn slot(&self) -> u16 {
+        self.slot
+    }
+
     pub fn block_size(&self) -> u64 {
         self.geo.as_ref().map_or(0, |g| g.block_size() as u64)
     }
@@ -521,6 +526,7 @@ impl Fs {
             cache: &mut self.cache,
             alloc: &mut self.alloc,
             locks: &mut self.locks,
+            slot: self.slot,
             tx: Tx::default(),
         };
         let r = f(&mut c);

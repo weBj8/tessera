@@ -1,0 +1,595 @@
+//! Quotas (§17): space and inode limits per user and group.
+//!
+//! Each kind (user, group) has one sparse quota file. It holds two kinds of
+//! records, 64 bytes each, [`PER_BLOCK`] to a metadata block:
+//!
+//! - the **limit record** of an id (logical block `id / PER_BLOCK`): hard
+//!   and soft limits, grace deadline, and `granted`, the total of usage
+//!   and shares handed out to nodes;
+//! - one **ledger record** per log slot and id (logical block
+//!   `(slot + 1) << 24 | id / PER_BLOCK`): what that node charged (`used`)
+//!   and the unused part of its share.
+//!
+//! A node charges its own ledger only, in the transaction that allocates
+//! or frees, so usage is exact and survives crashes through the journal.
+//! Ledger blocks of a slot are only ever written by the node that owns
+//! the slot: they stay cached in `XW` there and never move. For an id
+//! with limits, a node draws shares of up to [`SHARE_BYTES`] from the limit
+//! record (`XW` on it, briefly) and charges against them locally (§17.2),
+//! so the limit holds across nodes (`granted <= hard`) while nodes rarely
+//! touch the shared record. Freed space returns to the local share; a
+//! share over twice the chunk goes back to the limit record.
+
+use alloc::vec::Vec;
+
+use tess_format::block::BlockType;
+use tess_format::inode::Ts;
+use tess_proto::types::TokenKey;
+
+use super::bmap::Create;
+use super::geo::sysino;
+use super::ops::Fs;
+use super::{Ctx, FsError};
+
+/// Quota kinds.
+pub mod kind {
+    pub const USER: u8 = 0;
+    pub const GROUP: u8 = 1;
+}
+
+/// Records per quota block.
+pub const PER_BLOCK: u64 = 512;
+const REC: usize = 64;
+/// Ledger blocks of slot `s` start at `(s + 1) << LEDGER_SHIFT`.
+const LEDGER_SHIFT: u32 = 24;
+/// Share drawn at once (§17.2).
+pub const SHARE_BYTES: u64 = 64 << 20;
+pub const SHARE_INODES: u64 = 1024;
+/// Default grace period after a soft limit is exceeded.
+pub const GRACE_NS: u64 = 7 * 24 * 3600 * 1_000_000_000;
+
+/// The quota file of `kind`.
+pub fn quota_ino(k: u8) -> u64 {
+    match k {
+        kind::USER => sysino::QUOTA_USER,
+        _ => sysino::QUOTA_GROUP,
+    }
+}
+
+/// Limits of an id (0 = none).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Limits {
+    pub hard_bytes: u64,
+    pub soft_bytes: u64,
+    pub hard_inodes: u64,
+    pub soft_inodes: u64,
+}
+
+impl Limits {
+    fn any(&self) -> bool {
+        self.hard_bytes | self.soft_bytes | self.hard_inodes | self.soft_inodes != 0
+    }
+}
+
+/// Usage and limits of one id, as reported.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QuotaEntry {
+    pub kind: u8,
+    pub id: u32,
+    pub used_bytes: u64,
+    pub used_inodes: u64,
+    pub limits: Limits,
+    /// When the soft limit stops being a warning (0 = not over it).
+    pub grace_until_ns: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct LimitRec {
+    l: Limits,
+    grace_bytes: u64,
+    grace_inodes: u64,
+    granted_bytes: u64,
+    granted_inodes: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Ledger {
+    used_bytes: u64,
+    used_inodes: u64,
+    share_bytes: u64,
+    share_inodes: u64,
+}
+
+fn rd(b: &[u8], i: usize) -> u64 {
+    b.get(i * 8..i * 8 + 8)
+        .and_then(|x| x.try_into().ok())
+        .map_or(0, u64::from_le_bytes)
+}
+
+fn wr(b: &mut [u8], i: usize, v: u64) {
+    if let Some(x) = b.get_mut(i * 8..i * 8 + 8) {
+        x.copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+impl LimitRec {
+    fn decode(b: &[u8]) -> Self {
+        Self {
+            l: Limits {
+                hard_bytes: rd(b, 0),
+                soft_bytes: rd(b, 1),
+                hard_inodes: rd(b, 2),
+                soft_inodes: rd(b, 3),
+            },
+            grace_bytes: rd(b, 4),
+            grace_inodes: rd(b, 5),
+            granted_bytes: rd(b, 6),
+            granted_inodes: rd(b, 7),
+        }
+    }
+
+    fn encode(&self, b: &mut [u8]) {
+        for (i, v) in [
+            self.l.hard_bytes,
+            self.l.soft_bytes,
+            self.l.hard_inodes,
+            self.l.soft_inodes,
+            self.grace_bytes,
+            self.grace_inodes,
+            self.granted_bytes,
+            self.granted_inodes,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            wr(b, i, v);
+        }
+    }
+}
+
+impl Ledger {
+    fn decode(b: &[u8]) -> Self {
+        Self {
+            used_bytes: rd(b, 0),
+            used_inodes: rd(b, 1),
+            share_bytes: rd(b, 2),
+            share_inodes: rd(b, 3),
+        }
+    }
+
+    fn encode(&self, b: &mut [u8]) {
+        for (i, v) in [
+            self.used_bytes,
+            self.used_inodes,
+            self.share_bytes,
+            self.share_inodes,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            wr(b, i, v);
+        }
+    }
+}
+
+fn now_ns(t: Ts) -> u64 {
+    (t.sec.max(0) as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(u64::from(t.nsec))
+}
+
+/// Draw from or return to the shared pool for one resource.
+/// `share` is the node's unused share after the charge (may be negative).
+/// Returns the new share, or `Quota` if the limit does not allow it.
+#[allow(clippy::too_many_arguments)]
+fn settle(
+    share: i128,
+    chunk: u64,
+    hard: u64,
+    soft: u64,
+    granted: &mut u64,
+    grace: &mut u64,
+    now: u64,
+    enforce: bool,
+) -> Result<u64, FsError> {
+    if hard == 0 && soft == 0 {
+        // No limit on this resource: no shares.
+        return Ok(0);
+    }
+    // Near a hard limit shares shrink to what is needed, and unused shares
+    // go back at once, so one node's leftover never blocks another (§17.2).
+    let near = |granted: u64| hard != 0 && hard.saturating_sub(granted) < 4 * chunk;
+    if share < 0 {
+        let need = (-share) as u64;
+        let room = if hard == 0 {
+            u64::MAX
+        } else {
+            hard.saturating_sub(*granted)
+        };
+        if need > room && enforce {
+            return Err(FsError::Quota);
+        }
+        let take = if near(*granted) {
+            need
+        } else {
+            need.max(chunk.min(room))
+        };
+        let after = granted.saturating_add(take);
+        if soft != 0 && after > soft {
+            if *grace == 0 {
+                *grace = now.saturating_add(GRACE_NS);
+            } else if now > *grace && enforce {
+                return Err(FsError::Quota);
+            }
+        } else if soft != 0 {
+            *grace = 0;
+        }
+        *granted = after;
+        return Ok(take - need);
+    }
+    let share = share as u64;
+    if near(granted.saturating_sub(share)) {
+        *granted = granted.saturating_sub(share);
+        return Ok(0);
+    }
+    if share > 2 * chunk {
+        let back = share - chunk;
+        *granted = granted.saturating_sub(back);
+        return Ok(chunk);
+    }
+    Ok(share)
+}
+
+impl Ctx<'_> {
+    fn qexpect(&self, k: u8, logical: u64) -> tess_format::block::Expect {
+        self.expect(BlockType::Quota, quota_ino(k), 1, logical)
+    }
+
+    /// Whether this file system has quota files (formatted with them).
+    fn quota_on(&mut self) -> Result<bool, FsError> {
+        match self.inode(sysino::QUOTA_USER) {
+            Ok(_) => Ok(true),
+            Err(FsError::Stale) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Record `i` of quota block `logical` of `k`, `None` for a hole.
+    fn qrec(&mut self, k: u8, logical: u64, i: usize) -> Result<Option<[u8; REC]>, FsError> {
+        let Some(m) = self.bmap(quota_ino(k), logical, Create::No)? else {
+            return Ok(None);
+        };
+        let exp = self.qexpect(k, logical);
+        let b = self.block(m.addr, &exp)?;
+        Ok(b.get(i * REC..(i + 1) * REC)
+            .and_then(|x| x.try_into().ok()))
+    }
+
+    /// Change record `i` of quota block `logical` (allocated on first use).
+    fn qrec_mut(
+        &mut self,
+        k: u8,
+        logical: u64,
+        i: usize,
+        f: impl FnOnce(&mut [u8]),
+    ) -> Result<(), FsError> {
+        let ino = quota_ino(k);
+        let exp = self.qexpect(k, logical);
+        let a = match self.bmap(ino, logical, Create::No)? {
+            Some(m) => m.addr,
+            None => {
+                let m = self
+                    .bmap(ino, logical, Create::Meta)?
+                    .ok_or(FsError::Corrupt)?;
+                self.new_block(m.addr, &exp, 0, |_| Ok(()))?;
+                m.addr
+            }
+        };
+        self.block_mut(a, &exp, |pl| {
+            f(pl.get_mut(i * REC..(i + 1) * REC).ok_or(FsError::Corrupt)?);
+            Ok(())
+        })
+    }
+
+    fn ledger(&mut self, k: u8, slot: u16, id: u32) -> Result<Ledger, FsError> {
+        let (lb, i) = ledger_pos(slot, id);
+        Ok(self
+            .qrec(k, lb, i)?
+            .map(|r| Ledger::decode(&r))
+            .unwrap_or_default())
+    }
+
+    fn put_ledger(&mut self, k: u8, slot: u16, id: u32, l: Ledger) -> Result<(), FsError> {
+        let (lb, i) = ledger_pos(slot, id);
+        self.qrec_mut(k, lb, i, |b| l.encode(b))
+    }
+
+    fn limit_rec(&mut self, k: u8, id: u32) -> Result<LimitRec, FsError> {
+        let (lb, i) = limit_pos(id);
+        Ok(self
+            .qrec(k, lb, i)?
+            .map(|r| LimitRec::decode(&r))
+            .unwrap_or_default())
+    }
+
+    fn put_limit_rec(&mut self, k: u8, id: u32, r: LimitRec) -> Result<(), FsError> {
+        let (lb, i) = limit_pos(id);
+        self.qrec_mut(k, lb, i, |b| r.encode(b))
+    }
+
+    /// Charge `bytes`/`inodes` (negative: release) to `uid` and `gid` in
+    /// this node's ledgers; with `enforce`, fail with `Quota` rather than
+    /// exceed a limit.
+    pub(crate) fn charge(
+        &mut self,
+        uid: u32,
+        gid: u32,
+        bytes: i64,
+        inodes: i64,
+        now: Ts,
+        enforce: bool,
+    ) -> Result<(), FsError> {
+        if (bytes == 0 && inodes == 0) || !self.quota_on()? {
+            return Ok(());
+        }
+        let slot = self.slot;
+        for (k, id) in [(kind::USER, uid), (kind::GROUP, gid)] {
+            let mut l = self.ledger(k, slot, id)?;
+            l.used_bytes = l.used_bytes.saturating_add_signed(bytes);
+            l.used_inodes = l.used_inodes.saturating_add_signed(inodes);
+            let mut r = self.limit_rec(k, id)?;
+            if r.l.any() {
+                let (gb, gi) = (r.granted_bytes, r.granted_inodes);
+                let t = now_ns(now);
+                l.share_bytes = settle(
+                    i128::from(l.share_bytes) - i128::from(bytes),
+                    SHARE_BYTES,
+                    r.l.hard_bytes,
+                    r.l.soft_bytes,
+                    &mut r.granted_bytes,
+                    &mut r.grace_bytes,
+                    t,
+                    enforce && bytes > 0,
+                )?;
+                l.share_inodes = settle(
+                    i128::from(l.share_inodes) - i128::from(inodes),
+                    SHARE_INODES,
+                    r.l.hard_inodes,
+                    r.l.soft_inodes,
+                    &mut r.granted_inodes,
+                    &mut r.grace_inodes,
+                    t,
+                    enforce && inodes > 0,
+                )?;
+                if (gb, gi) != (r.granted_bytes, r.granted_inodes) {
+                    self.put_limit_rec(k, id, r)?;
+                }
+                if soft_changed(&r, t) {
+                    self.put_limit_rec(k, id, r)?;
+                }
+            }
+            self.put_ledger(k, slot, id, l)?;
+        }
+        Ok(())
+    }
+
+    /// Usage of `id` summed over every slot's ledger.
+    fn usage(&mut self, k: u8, id: u32) -> Result<(u64, u64, u64, u64), FsError> {
+        let (mut ub, mut ui, mut sb, mut si) = (0u64, 0u64, 0u64, 0u64);
+        for s in 0..self.geo.log_slots as u16 {
+            let l = self.ledger(k, s, id)?;
+            ub = ub.saturating_add(l.used_bytes);
+            ui = ui.saturating_add(l.used_inodes);
+            sb = sb.saturating_add(l.share_bytes);
+            si = si.saturating_add(l.share_inodes);
+        }
+        Ok((ub, ui, sb, si))
+    }
+
+    /// Logical blocks of quota file `k` mapped in `[from, to)`.
+    fn qblocks(&mut self, k: u8, from: u64, to: u64) -> Result<Vec<u64>, FsError> {
+        self.mapped_logicals(quota_ino(k), from, to)
+    }
+}
+
+/// Grace deadlines are written with the granted totals; nothing else to
+/// store per charge.
+fn soft_changed(_r: &LimitRec, _now: u64) -> bool {
+    false
+}
+
+fn ledger_pos(slot: u16, id: u32) -> (u64, usize) {
+    (
+        ((u64::from(slot) + 1) << LEDGER_SHIFT) | (u64::from(id) / PER_BLOCK),
+        (u64::from(id) % PER_BLOCK) as usize,
+    )
+}
+
+fn limit_pos(id: u32) -> (u64, usize) {
+    (
+        u64::from(id) / PER_BLOCK,
+        (u64::from(id) % PER_BLOCK) as usize,
+    )
+}
+
+impl Fs {
+    /// Set the limits of `id` (§17.1). The granted total is recomputed
+    /// from every node's ledger, so the limit holds from now on.
+    pub fn set_quota(&mut self, k: u8, id: u32, l: Limits, now: Ts) -> Result<(), FsError> {
+        self.ready()?;
+        if k > kind::GROUP {
+            return Err(FsError::Inval);
+        }
+        self.run(|c| {
+            if !c.quota_on()? {
+                return Err(FsError::Inval);
+            }
+            let (ub, ui, sb, si) = c.usage(k, id)?;
+            let mut r = c.limit_rec(k, id)?;
+            r.l = l;
+            r.granted_bytes = ub.saturating_add(sb);
+            r.granted_inodes = ui.saturating_add(si);
+            let t = now_ns(now);
+            for (soft, used, grace) in [
+                (l.soft_bytes, ub, &mut r.grace_bytes),
+                (l.soft_inodes, ui, &mut r.grace_inodes),
+            ] {
+                *grace = if soft != 0 && used > soft {
+                    t.saturating_add(GRACE_NS)
+                } else {
+                    0
+                };
+            }
+            c.put_limit_rec(k, id, r)
+        })
+    }
+
+    /// Usage and limits of `id`.
+    pub fn get_quota(&mut self, k: u8, id: u32) -> Result<QuotaEntry, FsError> {
+        self.ready()?;
+        self.run(|c| {
+            if !c.quota_on()? {
+                return Err(FsError::Inval);
+            }
+            let (ub, ui, _, _) = c.usage(k, id)?;
+            let r = c.limit_rec(k, id)?;
+            Ok(QuotaEntry {
+                kind: k,
+                id,
+                used_bytes: ub,
+                used_inodes: ui,
+                limits: r.l,
+                grace_until_ns: r.grace_bytes.max(r.grace_inodes),
+            })
+        })
+    }
+
+    /// Every id of `k` with usage or limits (§19.1 `tess quota report`).
+    pub fn report_quota(&mut self, k: u8) -> Result<Vec<QuotaEntry>, FsError> {
+        self.ready()?;
+        let slots = self.geometry().ok_or(FsError::Stale)?.log_slots as u64;
+        let mut ids: alloc::collections::BTreeSet<u32> = alloc::collections::BTreeSet::new();
+        for s in 0..=slots {
+            let from = s << LEDGER_SHIFT;
+            let blocks = self.run(|c| {
+                if !c.quota_on()? {
+                    return Err(FsError::Inval);
+                }
+                c.qblocks(k, from, from + (1 << LEDGER_SHIFT))
+            })?;
+            for lb in blocks {
+                let base = (lb & ((1 << LEDGER_SHIFT) - 1)) * PER_BLOCK;
+                let recs = self.run(|c| {
+                    let m = c
+                        .bmap(quota_ino(k), lb, Create::No)?
+                        .ok_or(FsError::Corrupt)?;
+                    let exp = c.qexpect(k, lb);
+                    let b = c.block(m.addr, &exp)?;
+                    let mut v = Vec::new();
+                    for i in 0..PER_BLOCK as usize {
+                        if b.get(i * REC..(i + 1) * REC)
+                            .is_some_and(|r| r.iter().any(|x| *x != 0))
+                        {
+                            v.push(i as u64);
+                        }
+                    }
+                    Ok(v)
+                })?;
+                for i in recs {
+                    if let Ok(id) = u32::try_from(base + i) {
+                        ids.insert(id);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for id in ids {
+            let e = self.get_quota(k, id)?;
+            if e.used_bytes != 0 || e.used_inodes != 0 || e.limits.any() {
+                out.push(e);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Rewrite every ledger from a recount (offline check): node `slot`
+    /// (this one) gets the whole usage, the others nothing, and no node
+    /// keeps a share.
+    pub(crate) fn rewrite_quota(
+        &mut self,
+        k: u8,
+        usage: &alloc::collections::BTreeMap<u32, (u64, u64)>,
+    ) -> Result<u64, FsError> {
+        let slots = self.geometry().ok_or(FsError::Stale)?.log_slots as u16;
+        let mut fixed = 0;
+        let mut ids: alloc::collections::BTreeSet<u32> = alloc::collections::BTreeSet::new();
+        for id in usage.keys() {
+            ids.insert(*id);
+        }
+        for e in self.report_quota(k)? {
+            ids.insert(e.id);
+        }
+        for id in ids {
+            let (ub, ui) = usage.get(&id).copied().unwrap_or_default();
+            let own = self.slot();
+            let changed = self.run(|c| {
+                let mut changed = false;
+                for s in 0..slots {
+                    let want = if s == own {
+                        Ledger {
+                            used_bytes: ub,
+                            used_inodes: ui,
+                            ..Ledger::default()
+                        }
+                    } else {
+                        Ledger::default()
+                    };
+                    let have = c.ledger(k, s, id)?;
+                    if have != want {
+                        changed = true;
+                        if have != Ledger::default() || want != Ledger::default() {
+                            c.put_ledger(k, s, id, want)?;
+                        }
+                    }
+                }
+                let mut r = c.limit_rec(k, id)?;
+                if r.l.any() && (r.granted_bytes, r.granted_inodes) != (ub, ui) {
+                    r.granted_bytes = ub;
+                    r.granted_inodes = ui;
+                    c.put_limit_rec(k, id, r)?;
+                }
+                Ok(changed)
+            })?;
+            fixed += u64::from(changed);
+        }
+        Ok(fixed)
+    }
+
+    /// Usage per id as recorded in the ledgers (offline check).
+    pub(crate) fn recorded_usage(
+        &mut self,
+        k: u8,
+    ) -> Result<alloc::collections::BTreeMap<u32, (u64, u64)>, FsError> {
+        let mut m = alloc::collections::BTreeMap::new();
+        for e in self.report_quota(k)? {
+            if e.used_bytes != 0 || e.used_inodes != 0 {
+                m.insert(e.id, (e.used_bytes, e.used_inodes));
+            }
+        }
+        Ok(m)
+    }
+}
+
+/// Keys of quota blocks (§8.1.1): a limit block is shared by every node
+/// that charges one of its ids; a ledger block is private to its slot.
+pub(crate) fn quota_key(owner: u64, logical: u64) -> Option<TokenKey> {
+    let k = match owner {
+        sysino::QUOTA_USER => kind::USER,
+        sysino::QUOTA_GROUP => kind::GROUP,
+        _ => return None,
+    };
+    Some(TokenKey::Quota {
+        kind: k,
+        id: u32::try_from(logical).ok()?,
+    })
+}

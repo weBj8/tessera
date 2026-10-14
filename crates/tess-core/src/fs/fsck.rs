@@ -120,6 +120,7 @@ impl Fs {
                     fixes.push(Fix::MapFree(ino));
                 }
                 Ok(None) => {}
+                Err(FsError::NeedTok) => return Err(FsError::NeedTok),
                 Err(e) => r.problems.push(format!("inode {ino}: unreadable: {e}")),
             }
         }
@@ -147,6 +148,7 @@ impl Fs {
                         }
                     }
                     Ok(None) => break,
+                    Err(FsError::NeedTok) => return Err(FsError::NeedTok),
                     Err(e) => {
                         r.problems.push(format!("directory {dir}: unreadable: {e}"));
                         break;
@@ -230,6 +232,7 @@ impl Fs {
             match need.take(self.run(|c| c.block_refs(ino))) {
                 Ok(Some(l)) => lists.push((ino, l)),
                 Ok(None) => {}
+                Err(FsError::NeedTok) => return Err(FsError::NeedTok),
                 Err(e) => r
                     .problems
                     .push(format!("inode {ino}: block map unreadable: {e}")),
@@ -293,7 +296,40 @@ impl Fs {
                 "{leaked_blocks} blocks marked used but not referenced"
             ));
         }
-        // 5. Repairs, each its own transaction.
+        // 5. Quota usage (§17.2 `tess quota check`): recount per owner.
+        let quota = self.run(|c| Ok(c.inode(sysino::QUOTA_USER).is_ok()))?;
+        let mut users: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+        let mut groups: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+        let sub = geo.sub_size();
+        for (&ino, i) in &inos {
+            if ino < sysino::FIRST_USER {
+                continue;
+            }
+            for (m, id) in [(&mut users, i.d.uid), (&mut groups, i.d.gid)] {
+                let e = m.entry(id).or_default();
+                e.0 += i.d.nsub * sub;
+                e.1 += 1;
+            }
+        }
+        let (mut bad_users, mut bad_groups) = (false, false);
+        if quota {
+            for (k, want, bad) in [(0u8, &users, &mut bad_users), (1, &groups, &mut bad_groups)] {
+                let have = self.recorded_usage(k)?;
+                if have != *want {
+                    let n = want
+                        .iter()
+                        .filter(|(id, u)| have.get(id) != Some(u))
+                        .count()
+                        + have.keys().filter(|id| !want.contains_key(id)).count();
+                    r.problems.push(format!(
+                        "{} quota usage differs from the inodes for {n} ids",
+                        if k == 0 { "user" } else { "group" }
+                    ));
+                    *bad = true;
+                }
+            }
+        }
+        // 6. Repairs, each its own transaction.
         if repair {
             for f in fixes {
                 match f {
@@ -310,6 +346,23 @@ impl Fs {
                     }
                 }
                 r.repaired += 1;
+            }
+            // Recount after the repairs (freed inodes released usage).
+            for (k, bad) in [(0u8, bad_users), (1, bad_groups)] {
+                if bad {
+                    let mut fresh: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+                    for (&ino, i) in &inos {
+                        if ino < sysino::FIRST_USER || self.run(|c| c.raw_inode(ino))?.is_none() {
+                            continue;
+                        }
+                        let id = if k == 0 { i.d.uid } else { i.d.gid };
+                        let d = self.run(|c| c.inode(ino))?;
+                        let e = fresh.entry(id).or_default();
+                        e.0 += d.nsub * sub;
+                        e.1 += 1;
+                    }
+                    r.repaired += self.rewrite_quota(k, &fresh)?;
+                }
             }
             self.sync()?;
         }
@@ -352,6 +405,42 @@ impl Fs {
     }
 }
 
+impl Fs {
+    /// Byte extents of disk `index` that hold data: the descriptor area
+    /// and every block the allocation map marks used, coalesced, sorted
+    /// (mirror resync copies only these, §14.2).
+    pub fn used_extents(&mut self, index: u32) -> Result<Vec<(u64, u64)>, FsError> {
+        self.ready()?;
+        let geo = self.geometry().ok_or(FsError::Stale)?.clone();
+        let d = *geo.disk(index)?;
+        let bs = geo.block_size() as u64;
+        let mut need = Need(false);
+        // A set, not a sort: slice sorts take a stack frame too large for
+        // the kernel.
+        let mut blocks: BTreeSet<u64> = BTreeSet::new();
+        for b in 0..DESC_AREA.div_ceil(bs) {
+            blocks.insert(b);
+        }
+        for reg in 0..geo.n_regions {
+            if let Some(v) = need.take(self.run(|c| c.used_blocks(reg, index)))? {
+                for b in v {
+                    blocks.insert(b);
+                }
+            }
+        }
+        need.check()?;
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        for b in blocks {
+            let off = d.data_start + b * bs;
+            match out.last_mut() {
+                Some((o, l)) if *o + *l == off => *l += bs,
+                _ => out.push((off, bs)),
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// System files whose blocks are referenced through their block maps.
 fn sys_files(geo: &super::geo::Geometry) -> Vec<u64> {
     let mut v = alloc::vec![
@@ -359,6 +448,8 @@ fn sys_files(geo: &super::geo::Geometry) -> Vec<u64> {
         sysino::DISKTAB,
         sysino::POOLTAB,
         sysino::JNLTAB,
+        sysino::QUOTA_USER,
+        sysino::QUOTA_GROUP,
         sysino::INO_ALLOC,
         sysino::ALLOC_MAP,
     ];

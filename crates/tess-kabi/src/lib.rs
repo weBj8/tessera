@@ -91,6 +91,8 @@ pub const TESS_KEY_ALLOC: u32 = 5;
 pub const TESS_KEY_INOALLOC: u32 = 6;
 /// The journal table.
 pub const TESS_KEY_JNLTAB: u32 = 7;
+/// Quota block: `ino` = kind << 32 | logical block.
+pub const TESS_KEY_QUOTA: u32 = 8;
 /// Token modes.
 pub const TESS_MODE_NL: u32 = 0;
 pub const TESS_MODE_RO: u32 = 1;
@@ -172,6 +174,10 @@ pub(crate) fn key(key_type: u32, ino: u64) -> Option<TokenKey> {
             region: u32::try_from(ino).ok()?,
         }),
         TESS_KEY_JNLTAB => Some(TokenKey::FsGlobal { what: TOK_JNLTAB }),
+        TESS_KEY_QUOTA => Some(TokenKey::Quota {
+            kind: u8::try_from(ino >> 32).ok()?,
+            id: ino as u32,
+        }),
         _ => None,
     }
 }
@@ -185,6 +191,9 @@ pub(crate) fn key_c(k: &TokenKey) -> Option<(u32, u64)> {
         TokenKey::InodeObj { ino } => Some((TESS_KEY_INOOBJ, *ino)),
         TokenKey::AllocRegion { pool: 0, region } => Some((TESS_KEY_ALLOC, u64::from(*region))),
         TokenKey::InoRegion { region } => Some((TESS_KEY_INOALLOC, u64::from(*region))),
+        TokenKey::Quota { kind, id } => {
+            Some((TESS_KEY_QUOTA, u64::from(*kind) << 32 | u64::from(*id)))
+        }
         _ => None,
     }
 }

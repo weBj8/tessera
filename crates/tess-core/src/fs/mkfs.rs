@@ -313,6 +313,8 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
         sysino::DISKTAB,
         sysino::POOLTAB,
         sysino::JNLTAB,
+        sysino::QUOTA_USER,
+        sysino::QUOTA_GROUP,
         sysino::INO_ALLOC,
         sysino::ALLOC_MAP,
     ];
@@ -386,6 +388,9 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
     b.file(sysino::DISKTAB, sys_inode(reg, now), &[Some(disktab)])?;
     b.file(sysino::POOLTAB, sys_inode(reg, now), &[Some(pooltab)])?;
     b.file(sysino::JNLTAB, sys_inode(reg, now), &[Some(jnltab)])?;
+    // Quota files start empty (sparse, §17).
+    b.file(sysino::QUOTA_USER, sys_inode(reg, now), &[])?;
+    b.file(sysino::QUOTA_GROUP, sys_inode(reg, now), &[])?;
     b.file(sysino::INO_ALLOC, sys_inode(reg, now), &inomap)?;
     b.file(sysino::ALLOC_MAP, sys_inode(reg, now), &amap)?;
     for (s, blocks) in journals.iter().enumerate() {

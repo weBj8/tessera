@@ -41,6 +41,8 @@ pub mod genl {
     pub const CMD_RESYNC: u8 = 8;
     /// `FSCK`: blob = [`super::Fsck`], reply blob = [`super::FsckReport`].
     pub const CMD_FSCK: u8 = 9;
+    /// `QUOTA`: blob = [`super::Quota`], reply blob = [`super::QuotaReply`].
+    pub const CMD_QUOTA: u8 = 10;
     /// The single attribute carrying a Wire-encoded body.
     pub const ATTR_BLOB: u16 = 1;
 }
@@ -372,6 +374,47 @@ pub struct FsckReport {
     /// `problems`.
     pub n_problems: u64,
     pub problems: Vec<Bytes>,
+}
+
+/// Quota limits of one id (0 = none, §17).
+#[derive(Wire, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct QuotaLimits {
+    pub hard_bytes: u64,
+    pub soft_bytes: u64,
+    pub hard_inodes: u64,
+    pub soft_inodes: u64,
+}
+
+/// Quota request on file system `fs_name`, mounted on this node
+/// (`QUOTA`, §17): `op` 0 sets `limits` of `(kind, id)`, 1 reads it, 2
+/// reports every id of `kind`. `kind`: 0 user, 1 group.
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct Quota {
+    pub fs_name: Bytes,
+    pub op: u8,
+    pub kind: u8,
+    pub id: u32,
+    pub limits: QuotaLimits,
+}
+
+#[derive(Wire, Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct QuotaUsage {
+    pub kind: u8,
+    pub id: u32,
+    pub used_bytes: u64,
+    pub used_inodes: u64,
+    pub limits: QuotaLimits,
+    pub grace_until_ns: u64,
+}
+
+/// Reply to `QUOTA`.
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct QuotaReply {
+    pub entries: Vec<QuotaUsage>,
 }
 
 /// Upper bound on NSDs served by one node.

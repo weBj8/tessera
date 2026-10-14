@@ -25,6 +25,7 @@ pub enum Cmd {
     Expel = 7,
     Resync = 8,
     Fsck = 9,
+    Quota = 10,
 }
 impl neli::consts::genl::Cmd for Cmd {}
 
@@ -46,6 +47,7 @@ const _: () = assert!(
         && genl::CMD_EXPEL == 7
         && genl::CMD_RESYNC == 8
         && genl::CMD_FSCK == 9
+        && genl::CMD_QUOTA == 10
 );
 const _: () = assert!(genl::ATTR_BLOB == 1);
 
@@ -146,6 +148,14 @@ impl Module {
             .call(Cmd::Fsck, Some(r.to_vec()?))?
             .ok_or("FSCK reply without payload")?;
         Ok(tess_proto::ctl::FsckReport::from_slice(&blob)?)
+    }
+
+    /// Quota limits and usage (§17) of a file system mounted here.
+    pub fn quota(&self, q: &tess_proto::ctl::Quota) -> Result<tess_proto::ctl::QuotaReply, Err> {
+        let blob = self
+            .call(Cmd::Quota, Some(q.to_vec()?))?
+            .ok_or("QUOTA reply without payload")?;
+        Ok(tess_proto::ctl::QuotaReply::from_slice(&blob)?)
     }
 
     pub fn status(&self) -> Result<NodeStatus, Err> {

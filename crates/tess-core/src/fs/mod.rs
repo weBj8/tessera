@@ -21,6 +21,7 @@ pub mod jnl;
 pub mod mkfs;
 pub mod names;
 mod ops;
+pub mod quota;
 pub mod xattr;
 
 use ::alloc::collections::BTreeMap;
@@ -88,6 +89,8 @@ pub enum FsError {
     TooManyLinks,
     /// No such extended attribute.
     NoData,
+    /// A quota limit would be exceeded (`EDQUOT`).
+    Quota,
     /// A token must be acquired first ([`Fs::want_tok`]); then retry.
     NeedTok,
 }
@@ -127,6 +130,8 @@ pub(crate) struct Ctx<'a> {
     pub cache: &'a mut Cache,
     pub alloc: &'a mut AllocState,
     pub locks: &'a mut Locks,
+    /// This mount's log slot (its quota ledgers, §17).
+    pub slot: u16,
     pub tx: Tx,
 }
 
@@ -134,7 +139,11 @@ pub(crate) struct Ctx<'a> {
 /// system files (disk and pool tables, alloc maps, journals) keep their
 /// mappings; their contents have their own keys.
 fn mutable_ino(ino: u64) -> bool {
-    ino >= sysino::FIRST_USER || ino == sysino::ROOT || ino == sysino::INODE_FILE
+    ino >= sysino::FIRST_USER
+        || matches!(
+            ino,
+            sysino::ROOT | sysino::INODE_FILE | sysino::QUOTA_USER | sysino::QUOTA_GROUP
+        )
 }
 
 impl Ctx<'_> {
@@ -198,6 +207,7 @@ impl Ctx<'_> {
             BlockType::InoAlloc => Some(TokenKey::InoRegion {
                 region: u32::try_from(exp.logical).unwrap_or(u32::MAX),
             }),
+            BlockType::Quota => quota::quota_key(exp.owner_ino, exp.logical),
             BlockType::JnlTab => Some(TokenKey::FsGlobal {
                 what: crate::tok::TOK_JNLTAB,
             }),
@@ -362,10 +372,40 @@ impl Ctx<'_> {
         }
     }
 
+    /// Write the record of `ino`. For user inodes, quota usage follows
+    /// the change (§17): allocated space (`nsub`), the inode itself, and
+    /// both on a change of owner.
     pub fn put_inode(&mut self, ino: u64, d: &DiskInode) -> Result<(), FsError> {
+        if ino >= sysino::FIRST_USER {
+            let old = inode::read_record(self.rec(ino)?, ino)
+                .ok()
+                .flatten()
+                .filter(|o| !o.is_free());
+            self.account(old.as_ref(), d)?;
+        }
         let rec = self.rec_mut(ino)?;
         inode::write_record(rec, ino, d)?;
         Ok(())
+    }
+
+    fn account(&mut self, old: Option<&DiskInode>, new: &DiskInode) -> Result<(), FsError> {
+        let sub = self.geo.sub_size();
+        let bytes = |d: &DiskInode| i64::try_from(d.nsub.saturating_mul(sub)).unwrap_or(i64::MAX);
+        let now = new.ctime;
+        let new = (!new.is_free()).then_some(new);
+        match (old, new) {
+            (None, None) => Ok(()),
+            (None, Some(n)) => self.charge(n.uid, n.gid, bytes(n), 1, now, true),
+            (Some(o), None) => self.charge(o.uid, o.gid, -bytes(o), -1, now, false),
+            (Some(o), Some(n)) if (o.uid, o.gid) == (n.uid, n.gid) => {
+                let delta = bytes(n) - bytes(o);
+                self.charge(n.uid, n.gid, delta, 0, now, delta > 0)
+            }
+            (Some(o), Some(n)) => {
+                self.charge(o.uid, o.gid, -bytes(o), -1, now, false)?;
+                self.charge(n.uid, n.gid, bytes(n), 1, now, true)
+            }
+        }
     }
 
     /// Write a block pointer into the inode tail.

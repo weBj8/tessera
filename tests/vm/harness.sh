@@ -340,6 +340,19 @@ cluster() {
 	fi
 	! vm "${VMS[0]}" "getfacl -p $m/acl/f" | grep -q nobody
 
+	log "a user quota holds across nodes"
+	vm "${VMS[0]}" "mkdir -m 777 $m/q && tess quota set fs3 --user 4242 --bytes 8M --inodes 30"
+	for v in "${VMS[@]}"; do
+		vm "$v" "cd $m/q && for i in \$(seq 20); do setpriv --reuid 4242 --regid 4242 --clear-groups sh -c \"echo x >$v-\$i\" 2>/dev/null || true; done"
+	done
+	[ "$(vm "${VMS[1]}" "ls $m/q | wc -l")" -eq 30 ]
+	if vm "${VMS[2]}" "cd $m/q && setpriv --reuid 4242 --regid 4242 --clear-groups dd if=/dev/zero of=${VMS[0]}-1 bs=1M count=20 conv=fsync status=none" 2>/dev/null; then
+		log "FAIL: wrote past the byte limit"
+		return 1
+	fi
+	vm "${VMS[0]}" "tess quota report fs3" | tee "$LOGS/cluster.quota"
+	grep -q '^ *4242 .* 30 ' "$LOGS/cluster.quota"
+
 	log "shared writable mappings stay coherent across nodes"
 	vm "${VMS[0]}" "truncate -s 1M $m/mapped"
 	vm "${VMS[0]}" "/root/mmapw $m/mapped 100 stored-by-n1 6 200 12" >"$LOGS/mmap.out" &

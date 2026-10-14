@@ -90,6 +90,7 @@ pub unsafe extern "C" fn tess_node_serve_reply(
         crate::TESS_SERVE_READ => tess_core::svc::ServeOp::Read,
         crate::TESS_SERVE_WRITE => tess_core::svc::ServeOp::Write,
         crate::TESS_SERVE_FLUSH => tess_core::svc::ServeOp::Flush,
+        crate::TESS_SERVE_SUM => tess_core::svc::ServeOp::Sum,
         _ => tess_core::svc::ServeOp::Info,
     };
     let st = if status == 0 {

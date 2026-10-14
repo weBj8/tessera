@@ -43,6 +43,9 @@ enum Cmd {
     /// File systems.
     #[command(subcommand)]
     Fs(FsCmd),
+    /// Quotas of a file system mounted on this node (§17).
+    #[command(subcommand)]
+    Quota(QuotaCmd),
 }
 
 #[derive(Subcommand)]
@@ -101,6 +104,33 @@ enum FsCmd {
         /// Fix what can be fixed safely.
         #[arg(long)]
         repair: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum QuotaCmd {
+    /// Set the limits of a user or group (0 = none) (§17).
+    Set {
+        fs: String,
+        #[arg(long, conflicts_with = "group")]
+        user: Option<u32>,
+        #[arg(long)]
+        group: Option<u32>,
+        /// Hard limit on bytes (suffixes K, M, G, T).
+        #[arg(long, default_value = "0", value_parser = parse_size)]
+        bytes: u64,
+        #[arg(long, default_value = "0", value_parser = parse_size)]
+        soft_bytes: u64,
+        #[arg(long, default_value_t = 0)]
+        inodes: u64,
+        #[arg(long, default_value_t = 0)]
+        soft_inodes: u64,
+    },
+    /// Usage and limits of every user (or group with --groups).
+    Report {
+        fs: String,
+        #[arg(long)]
+        groups: bool,
     },
 }
 
@@ -177,6 +207,21 @@ fn wait_epoch(api: &Client, epoch: u64) -> Res {
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+}
+
+/// A size with an optional K/M/G/T suffix (powers of 1024).
+fn parse_size(s: &str) -> Result<u64, String> {
+    let (n, mul) = match s.chars().last() {
+        Some('K' | 'k') => (&s[..s.len() - 1], 1u64 << 10),
+        Some('M' | 'm') => (&s[..s.len() - 1], 1 << 20),
+        Some('G' | 'g') => (&s[..s.len() - 1], 1 << 30),
+        Some('T' | 't') => (&s[..s.len() - 1], 1 << 40),
+        _ => (s, 1),
+    };
+    n.parse::<u64>()
+        .ok()
+        .and_then(|v| v.checked_mul(mul))
+        .ok_or_else(|| format!("bad size {s}"))
 }
 
 fn hostname() -> std::io::Result<String> {
@@ -473,6 +518,62 @@ fn run(cli: Cli) -> Res {
             );
             if r.n_problems > 0 && !repair {
                 std::process::exit(1);
+            }
+        }
+        Cmd::Quota(q) => {
+            let (fs, op, kind, id, limits) = match q {
+                QuotaCmd::Set {
+                    fs,
+                    user,
+                    group,
+                    bytes,
+                    soft_bytes,
+                    inodes,
+                    soft_inodes,
+                } => {
+                    let (kind, id) = match (user, group) {
+                        (Some(u), None) => (0, u),
+                        (None, Some(g)) => (1, g),
+                        _ => return Err("give --user or --group".into()),
+                    };
+                    let l = tess_proto::ctl::QuotaLimits {
+                        hard_bytes: bytes,
+                        soft_bytes,
+                        hard_inodes: inodes,
+                        soft_inodes,
+                    };
+                    (fs, 0, kind, id, l)
+                }
+                QuotaCmd::Report { fs, groups } => (fs, 2, u8::from(groups), 0, Default::default()),
+            };
+            let r = Module::open()?.quota(&tess_proto::ctl::Quota {
+                fs_name: tess_proto::wire::Bytes(fs.into_bytes()),
+                op,
+                kind,
+                id,
+                limits,
+            })?;
+            println!(
+                "{:>8} {:>14} {:>14} {:>14} {:>10} {:>10} {:>10}",
+                if kind == 0 { "UID" } else { "GID" },
+                "BYTES",
+                "SOFT",
+                "HARD",
+                "INODES",
+                "ISOFT",
+                "IHARD"
+            );
+            for e in r.entries {
+                println!(
+                    "{:>8} {:>14} {:>14} {:>14} {:>10} {:>10} {:>10}",
+                    e.id,
+                    e.used_bytes,
+                    e.limits.soft_bytes,
+                    e.limits.hard_bytes,
+                    e.used_inodes,
+                    e.limits.soft_inodes,
+                    e.limits.hard_inodes
+                );
             }
         }
         Cmd::Fs(FsCmd::List) => {

@@ -502,8 +502,59 @@ static int member_sums(struct tess_member *m, u64 off, u8 *data, size_t len,
 	return n < 0 ? n : 0;
 }
 
+/* The used extents of disk `index` (pairs of u64 offset, length). */
+static int used_extents(struct tess_sb *s, u32 index, u64 **ext, u32 *n)
+{
+	int err, len;
+
+	err = tess_meta_begin(s, TESS_MODE_RO);
+	if (err)
+		return err;
+	err = TESS_RUN(s, tess_fs_used_extents(s->fs, index));
+	len = err ? 0 : tess_fs_take_reply(s->fs, NULL, 0);
+	*ext = len > 0 ? kvmalloc(len, GFP_KERNEL) : NULL;
+	if (!err && len > 0 && *ext)
+		tess_fs_take_reply(s->fs, (u8 *)*ext, len);
+	else if (!err && len > 0)
+		err = -ENOMEM;
+	tess_meta_end(s);
+	*n = err ? 0 : len / 16;
+	return err;
+}
+
+/* Copy the chunks of `[off, off + len)` whose checksums differ. */
+static int resync_range(struct tess_member *src, struct tess_member *dst,
+			u64 off, size_t len, u8 *a, u8 *b, u8 *sa, u8 *sb,
+			u64 *copied, bool *dirty)
+{
+	size_t c, nc = DIV_ROUND_UP(len, TESS_SUM_CHUNK);
+	int err;
+
+	err = tess_lease_wait();
+	if (!err)
+		err = member_sums(src, off, a, len, sa);
+	if (!err)
+		err = member_sums(dst, off, b, len, sb);
+	for (c = 0; c < nc && !err; c++) {
+		u64 o = off + c * TESS_SUM_CHUNK;
+		size_t n = min_t(u64, TESS_SUM_CHUNK, off + len - o);
+
+		if (!memcmp(sa + c * 8, sb + c * 8, 8))
+			continue;
+		*dirty = true;
+		/* A write racing with this copy can leave the old content
+		 * on dst; the next pass sees it. */
+		err = member_rw(src, o, a, n, false);
+		if (!err)
+			err = member_rw(dst, o, a, n, true);
+		*copied += n;
+	}
+	return err;
+}
+
 /*
- * Make member `member` of disk `index` equal to an up member. Writers
+ * Make member `member` of disk `index` equal to an up member, for the
+ * blocks the allocation map marks used (free blocks hold nothing). Writers
  * already write to it (it is `recovering`), so a chunk copied here can
  * only be changed afterwards by a write that also reaches it. Chunks are
  * compared by checksum first; passes repeat until one copies nothing.
@@ -514,26 +565,30 @@ int tess_resync(struct tess_sb *s, u32 index, u32 member, u64 *scanned,
 	struct tess_disk *d = get_disk(s, index);
 	struct tess_member *src = NULL, *dst;
 	u8 *a = NULL, *b = NULL, *sa = NULL, *sb = NULL;
-	u64 start, end, off;
+	u64 *ext = NULL;
+	u32 n_ext = 0, e;
 	int pass, err = 0;
-	bool dirty;
+	bool dirty = false;
 	u32 i;
 
 	if (!d || member >= d->n)
 		return -EINVAL;
 	dst = &d->m[member];
 	reopen_member(s, d, member);
-	if (!dst->opened)
+	if (!dst->opened) {
+		pr_err("tessera: resync: disk %u member %u cannot be opened\n",
+		       index, member);
 		return -EIO;
+	}
 	for (i = 0; i < d->n && !src; i++)
 		if (i != member && d->m[i].opened &&
 		    member_state(s, &d->m[i]) == TESS_DISK_UP)
 			src = &d->m[i];
-	if (!src)
+	if (!src) {
+		pr_err("tessera: resync: disk %u has no up member to copy from\n",
+		       index);
 		return -EIO;
-	err = tess_fs_data_range(s->fs, index, &start, &end);
-	if (err)
-		return err;
+	}
 	a = kvmalloc(TESS_RESYNC_STEP, GFP_KERNEL);
 	b = kvmalloc(TESS_RESYNC_STEP, GFP_KERNEL);
 	sa = kmalloc(TESS_RESYNC_STEP / TESS_SUM_CHUNK * 8, GFP_KERNEL);
@@ -544,37 +599,28 @@ int tess_resync(struct tess_sb *s, u32 index, u32 member, u64 *scanned,
 	}
 	*scanned = *copied = 0;
 	for (pass = 0; pass < 5; pass++) {
+		/* Blocks allocated meanwhile are written to dst as well, but
+		 * a pass re-reads the map to stay exact. */
+		kvfree(ext);
+		ext = NULL;
+		err = used_extents(s, index, &ext, &n_ext);
+		if (err)
+			break;
 		dirty = false;
-		for (off = start; off < end && !err; off += TESS_RESYNC_STEP) {
-			size_t len = min_t(u64, TESS_RESYNC_STEP, end - off);
-			size_t c, nc = DIV_ROUND_UP(len, TESS_SUM_CHUNK);
+		for (e = 0; e < n_ext && !err; e++) {
+			u64 off = ext[2 * e], end = off + ext[2 * e + 1];
 
-			if (fatal_signal_pending(current)) {
-				err = -EINTR;
-				break;
-			}
-			err = tess_lease_wait();
-			if (!err)
-				err = member_sums(src, off, a, len, sa);
-			if (!err)
-				err = member_sums(dst, off, b, len, sb);
-			if (err)
-				break;
-			if (pass == 0)
-				*scanned += len;
-			for (c = 0; c < nc && !err; c++) {
-				u64 o = off + c * TESS_SUM_CHUNK;
-				size_t n = min_t(u64, TESS_SUM_CHUNK, off + len - o);
+			for (; off < end && !err; off += TESS_RESYNC_STEP) {
+				size_t len = min_t(u64, TESS_RESYNC_STEP, end - off);
 
-				if (!memcmp(sa + c * 8, sb + c * 8, 8))
-					continue;
-				dirty = true;
-				/* A write racing with this copy can leave the
-				 * old content on dst; the next pass sees it. */
-				err = member_rw(src, o, a, n, false);
-				if (!err)
-					err = member_rw(dst, o, a, n, true);
-				*copied += n;
+				if (fatal_signal_pending(current)) {
+					err = -EINTR;
+					break;
+				}
+				err = resync_range(src, dst, off, len, a, b, sa, sb,
+						   copied, &dirty);
+				if (pass == 0)
+					*scanned += len;
 			}
 		}
 		if (err || !dirty)
@@ -583,6 +629,7 @@ int tess_resync(struct tess_sb *s, u32 index, u32 member, u64 *scanned,
 	if (!err && dirty)
 		err = -EAGAIN;	/* still changing after 5 passes */
 out:
+	kvfree(ext);
 	kvfree(a);
 	kvfree(b);
 	kfree(sa);

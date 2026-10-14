@@ -93,6 +93,8 @@ pub struct tess_fs {
     locking: bool,
     /// Report of the last [`tess_fs_fsck`].
     report: Option<tess_core::fs::fsck::Report>,
+    /// Encoded reply of the last request ([`tess_fs_take_reply`]).
+    reply: Vec<u8>,
 }
 
 struct MkfsJob {
@@ -196,6 +198,7 @@ fn errno(e: FsError) -> i32 {
         FsError::Need => TESS_NEED_IO,
         FsError::NeedTok => TESS_NEED_TOK,
         FsError::NoData => -61,
+        FsError::Quota => -122,
         FsError::NoEnt => -2,
         FsError::Io => -5,
         FsError::Exist => -17,
@@ -326,6 +329,7 @@ pub unsafe extern "C" fn tess_fs_open(
         recovery: false,
         locking: false,
         report: None,
+        reply: Vec::new(),
     }))
 }
 
@@ -386,6 +390,7 @@ pub unsafe extern "C" fn tess_fs_open_recovery(
         recovery: true,
         locking: false,
         report: None,
+        reply: Vec::new(),
     }))
 }
 
@@ -419,6 +424,7 @@ pub unsafe extern "C" fn tess_fs_open_mkfs(blob: *const u8, len: usize) -> *mut 
         recovery: false,
         locking: false,
         report: None,
+        reply: Vec::new(),
     }))
 }
 
@@ -1923,6 +1929,139 @@ pub unsafe extern "C" fn tess_fs_unit_inodes(
     unsafe {
         put(first, unit.saturating_mul(per));
         put(n, per);
+    }
+}
+
+/// File system name of a Wire-encoded `Quota` request into `name`.
+///
+/// # Safety
+/// `blob` readable for `len`; `name` writable for `cap`; `name_len`
+/// writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_quota_fs_name(
+    blob: *const u8,
+    len: usize,
+    name: *mut u8,
+    cap: usize,
+    name_len: *mut usize,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Ok(q) = tess_proto::ctl::Quota::from_slice(unsafe { slice(blob, len) }) else {
+        return TESS_EINVAL;
+    };
+    let n = &q.fs_name.0;
+    if n.len() > cap || name.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract; `name` writable for `cap >= n.len()`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(n.as_ptr(), name, n.len());
+        put(name_len, n.len());
+    }
+    0
+}
+
+/// Run a Wire-encoded `Quota` request; the encoded `QuotaReply` is kept
+/// for [`tess_fs_take_reply`].
+///
+/// # Safety
+/// `f` must be live; `blob` readable for `len`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_quota(
+    f: *mut tess_fs,
+    blob: *const u8,
+    len: usize,
+    now: tess_ts,
+) -> i32 {
+    use tess_core::fs::quota::{Limits, QuotaEntry};
+    use tess_proto::ctl::{QuotaLimits, QuotaReply, QuotaUsage};
+    // SAFETY: caller contract.
+    let (Some(f), b) = (unsafe { fs(f) }, unsafe { slice(blob, len) }) else {
+        return TESS_EINVAL;
+    };
+    let Ok(q) = tess_proto::ctl::Quota::from_slice(b) else {
+        return TESS_EINVAL;
+    };
+    let w = |e: QuotaEntry| QuotaUsage {
+        kind: e.kind,
+        id: e.id,
+        used_bytes: e.used_bytes,
+        used_inodes: e.used_inodes,
+        limits: QuotaLimits {
+            hard_bytes: e.limits.hard_bytes,
+            soft_bytes: e.limits.soft_bytes,
+            hard_inodes: e.limits.hard_inodes,
+            soft_inodes: e.limits.soft_inodes,
+        },
+        grace_until_ns: e.grace_until_ns,
+    };
+    let r = f.fs().and_then(|x| match q.op {
+        0 => {
+            let l = Limits {
+                hard_bytes: q.limits.hard_bytes,
+                soft_bytes: q.limits.soft_bytes,
+                hard_inodes: q.limits.hard_inodes,
+                soft_inodes: q.limits.soft_inodes,
+            };
+            x.set_quota(q.kind, q.id, l, ts(now))?;
+            Ok(alloc::vec![w(x.get_quota(q.kind, q.id)?)])
+        }
+        1 => Ok(alloc::vec![w(x.get_quota(q.kind, q.id)?)]),
+        2 => Ok(x.report_quota(q.kind)?.into_iter().map(w).collect()),
+        _ => Err(FsError::Inval),
+    });
+    match r {
+        Ok(entries) => match (QuotaReply { entries }).to_vec() {
+            Ok(v) => {
+                f.reply = v;
+                0
+            }
+            Err(_) => TESS_EINVAL,
+        },
+        Err(e) => errno(e),
+    }
+}
+
+/// Length of the reply kept by the last request ([`tess_fs_quota`]);
+/// copies it into `out` when it fits in `cap` bytes.
+///
+/// # Safety
+/// `f` must be live; `out` writable for `cap` unless NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_take_reply(f: *mut tess_fs, out: *mut u8, cap: usize) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    let n = f.reply.len();
+    if !out.is_null() && n <= cap {
+        // SAFETY: `out` writable for `cap >= n` bytes.
+        unsafe { core::ptr::copy_nonoverlapping(f.reply.as_ptr(), out, n) };
+    }
+    i32::try_from(n).unwrap_or(TESS_EINVAL)
+}
+
+/// Compute the used byte extents of disk `index` (pairs of LE u64
+/// offset, length) into the reply buffer ([`tess_fs_take_reply`]).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_used_extents(f: *mut tess_fs, index: u32) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    match f.fs().and_then(|x| x.used_extents(index)) {
+        Ok(v) => {
+            f.reply.clear();
+            for (o, l) in v {
+                f.reply.extend_from_slice(&o.to_le_bytes());
+                f.reply.extend_from_slice(&l.to_le_bytes());
+            }
+            0
+        }
+        Err(e) => errno(e),
     }
 }
 

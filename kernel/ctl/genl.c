@@ -25,6 +25,7 @@ enum {
 	TESS_CMD_EXPEL,
 	TESS_CMD_RESYNC,
 	TESS_CMD_FSCK,
+	TESS_CMD_QUOTA,
 };
 
 enum {
@@ -237,6 +238,57 @@ free:
 	return err;
 }
 
+/* Quota limits and usage (§17) through a mount of the file system here. */
+static int tess_quota_cmd(struct sk_buff *skb, struct genl_info *info)
+{
+	struct nlattr *a = info->attrs[TESS_A_BLOB];
+	char name[TESS_MAX_FS_NAME];
+	struct sk_buff *msg;
+	struct tess_sb *s;
+	size_t name_len;
+	void *hdr, *out;
+	int err, n;
+
+	if (!a)
+		return -EINVAL;
+	err = tess_quota_fs_name(nla_data(a), nla_len(a), name, sizeof(name),
+				 &name_len);
+	if (err)
+		return err;
+	s = tess_mount_get_by_name(name, name_len);
+	if (!s)
+		return -ENOENT;	/* mount the file system here first */
+	err = tess_meta_begin(s, TESS_MODE_XW);
+	if (!err) {
+		err = TESS_RUN(s, tess_fs_quota(s->fs, nla_data(a), nla_len(a),
+						tess_now()));
+		n = err ? 0 : tess_fs_take_reply(s->fs, NULL, 0);
+		out = n > 0 ? kvmalloc(n, GFP_KERNEL) : NULL;
+		if (!err && n > 0 && out)
+			tess_fs_take_reply(s->fs, out, n);
+		else if (!err)
+			err = -ENOMEM;
+		tess_meta_end(s);
+	}
+	tess_mount_put(s);
+	if (err)
+		return err;
+	err = -ENOMEM;
+	msg = genlmsg_new(nla_total_size(n), GFP_KERNEL);
+	if (!msg)
+		goto out;
+	hdr = genlmsg_put_reply(msg, info, &tess_family, 0, TESS_CMD_QUOTA);
+	if (!hdr || nla_put(msg, TESS_A_BLOB, n, out)) {
+		nlmsg_free(msg);
+		goto out;
+	}
+	genlmsg_end(msg, hdr);
+	err = genlmsg_reply(msg, info);
+out:
+	kvfree(out);
+	return err;
+}
+
 /* Format a file system through this node's disk access paths. */
 static int tess_mkfs(struct sk_buff *skb, struct genl_info *info)
 {
@@ -351,6 +403,11 @@ static const struct genl_small_ops tess_ops[] = {
 		.doit = tess_fsck_cmd,
 		.flags = GENL_ADMIN_PERM,
 	},
+	{
+		.cmd = TESS_CMD_QUOTA,
+		.doit = tess_quota_cmd,
+		.flags = GENL_ADMIN_PERM,
+	},
 };
 
 static struct genl_family tess_family = {
@@ -361,7 +418,7 @@ static struct genl_family tess_family = {
 	.module = THIS_MODULE,
 	.small_ops = tess_ops,
 	.n_small_ops = ARRAY_SIZE(tess_ops),
-	.resv_start_op = TESS_CMD_FSCK + 1,
+	.resv_start_op = TESS_CMD_QUOTA + 1,
 };
 
 int tess_genl_init(void)

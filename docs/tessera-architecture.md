@@ -1040,7 +1040,7 @@ Per open file, the *pattern detector* keeps the last 8 accesses `(offset, len)` 
 
 - `tess fs create NAME --nsd a+b --nsd c+d` builds every disk of the file system from a mirror group of NSDs (`FsConfig.disks`, one entry `a+b[+c]` per disk; every disk has the same number of copies, and the NSDs of a group must be on different nodes). The core addresses logical disks, and a block's location is the same on every member. `MkfsDisk.mirrors` gives each member its own label, written through a member selector in the I/O disk number (`fs::member_disk`, bits 24+).
 - The module's disk layer (`kernel/blk/disk.c`) writes to every member that is `up` or `recovering`. A write succeeds once one `up` member took it. Reads go to the first `up` member that answers. A remote member whose server is unreachable is retried until it is declared `down` (at most 30 s).
-- NSD states live in the configuration (`NsdConfig.state`) and reach every module with `MOUNT_PREPARE`: `ClusterConfig::mark_down` sets the NSDs of a failed node `down`. `tess nsd stop` and `tess nsd start` change them by hand. `start` sets `recovering`, waits for the new epoch, then runs `RESYNC` on its node's mount. It compares per-64-KiB checksums from both members (`NsdSum`, computed by the server for remote ones) and copies only the chunks that differ, repeating until a pass copies nothing, then sets `up`.
+- NSD states live in the configuration (`NsdConfig.state`) and reach every module with `MOUNT_PREPARE`: `ClusterConfig::mark_down` sets the NSDs of a failed node `down`. `tess nsd stop` and `tess nsd start` change them by hand. `start` sets `recovering`, waits for the new epoch, then runs `RESYNC` on its node's mount. It walks the extents the allocation map marks used (plus the descriptor area), compares per-64-KiB checksums from both members (`NsdSum`, computed by the server for remote ones), and copies only the chunks that differ. Passes repeat until one copies nothing; then it sets `up`.
 
 #### 10.6.4 Replica read selection
 
@@ -1396,6 +1396,8 @@ A node goes to *panic-unmount* for an FS when it loses its lease beyond `leaseRe
 - Unused shares are returned on idle (30 s), on unmount and on QM request. Close to the limit, shares shrink to one block so overrun is bounded by `active nodes × 1 block`.
 - Usage is persisted by the QM from node reports and journal `QuotaDelta` records; after a node failure, replay of its journal plus its last report gives exact usage; `tess quota check` (parallel scan) recomputes from inodes.
 - `EDQUOT` returned at write time (reservation) so dirty data never exceeds quota.
+
+- Implemented (`tess_core::fs::quota`): user and group quotas in two sparse quota files (inodes 8, 9). Each file holds 64-byte limit records (logical block `id / 512`) and per-log-slot ledger records (`(slot + 1) << 24 | id / 512`). A node charges its own ledger in the same transaction as the change: `Ctx::put_inode` compares allocated subblocks and owner before and after. So usage is exact and crash-safe, and ledger blocks never move between nodes. For an id with limits, the node draws shares (64 MiB, 1,024 inodes) from the limit record's `granted` total under its `Quota` token. Near the limit, shares shrink to the exact need and unused shares go back. Soft limits start a 7-day grace. `tess quota set FS --user|--group ID --bytes --inodes` and `tess quota report FS [--groups]` work through a mount on the local node (`QUOTA`). The offline `fsck` recounts usage from the inodes and repairs the ledgers.
 
 ---
 

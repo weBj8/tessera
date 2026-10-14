@@ -492,3 +492,76 @@ fn random_namespace_ops_with_crashes_match_a_model() {
         }
     }
 }
+
+#[test]
+fn quotas_hold_across_nodes() {
+    use tess_core::fs::quota::{Limits, kind};
+    let mut c = Cluster::new(3);
+    let mk = |c: &mut Cluster, i: usize, dir: u64, name: &str, uid: u32| {
+        let n = NewInode {
+            mode: mode::S_IFREG | 0o644,
+            uid,
+            gid: 100,
+            ..NewInode::default()
+        };
+        c.op(i, |f| f.create(dir, name.as_bytes(), n, now()))
+            .map(|a| a.ino)
+    };
+    // Usage is counted on every node and summed.
+    for i in 0..3 {
+        for j in 0..5 {
+            mk(&mut c, i, ROOT, &format!("u{i}-{j}"), 1000).unwrap();
+        }
+    }
+    let q = c.op(1, |f| f.get_quota(kind::USER, 1000)).unwrap();
+    assert_eq!(q.used_inodes, 15);
+    let g = c.op(2, |f| f.get_quota(kind::GROUP, 100)).unwrap();
+    assert_eq!(g.used_inodes, 15);
+    // A hard inode limit of 20 holds although three nodes create at once.
+    let l = Limits {
+        hard_inodes: 20,
+        ..Limits::default()
+    };
+    c.op(0, |f| f.set_quota(kind::USER, 1000, l, now()))
+        .unwrap();
+    let mut made = 0;
+    for round in 0..10 {
+        for i in 0..3 {
+            match mk(&mut c, i, ROOT, &format!("v{i}-{round}"), 1000) {
+                Ok(_) => made += 1,
+                Err(FsError::Quota) => {}
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+    }
+    assert_eq!(made, 5, "exactly up to the limit");
+    // Other users are not affected; freeing makes room again.
+    mk(&mut c, 0, ROOT, "other", 1001).unwrap();
+    let ino = c.lookup(2, ROOT, "u0-0").unwrap();
+    c.unlink(2, ROOT, "u0-0", false).unwrap();
+    let _ = ino;
+    mk(&mut c, 1, ROOT, "again", 1000).unwrap();
+    assert_eq!(
+        c.op(0, |f| f.get_quota(kind::USER, 1000))
+            .unwrap()
+            .used_inodes,
+        20
+    );
+    let rep = c.op(0, |f| f.report_quota(kind::USER)).unwrap();
+    assert_eq!(
+        rep.iter()
+            .map(|e| (e.id, e.used_inodes))
+            .collect::<Vec<_>>(),
+        vec![(1000, 20), (1001, 1)]
+    );
+    // Clean unmount everywhere, then an offline check agrees.
+    for i in 0..3 {
+        c.op(i, |f| f.unmount(now())).unwrap();
+    }
+    for h in c.toks.values_mut() {
+        h.clear();
+    }
+    c.mount(0);
+    let r = c.op(0, |f| f.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+}

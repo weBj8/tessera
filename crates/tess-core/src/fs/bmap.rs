@@ -366,4 +366,72 @@ impl Ctx<'_> {
         }
         Ok(())
     }
+
+    /// Logical blocks of `ino` that are mapped, in `[from, to)`, sorted.
+    pub(crate) fn mapped_logicals(
+        &mut self,
+        ino: u64,
+        from: u64,
+        to: u64,
+    ) -> Result<Vec<u64>, FsError> {
+        let d = self.inode(ino)?;
+        let mut out = Vec::new();
+        if d.flags & inode::iflags::INLINE_DATA != 0 {
+            return Ok(out);
+        }
+        let per = self.per_ind() as u64;
+        let tail = tail_ptr_count(self.geo.inode_size, d.xattr_len);
+        let top_span = span(per, d.levels).ok_or(FsError::Corrupt)?;
+        for i in 0..tail {
+            let first = i as u64 * top_span;
+            if first >= to || first.saturating_add(top_span) <= from {
+                continue;
+            }
+            let rec = self.rec(ino)?;
+            let p = inode::tail_ptr(rec, d.xattr_len, i)?;
+            if !p.is_hole() {
+                self.mapped_tree(
+                    ino,
+                    d.generation,
+                    p.addr[0],
+                    d.levels,
+                    first,
+                    (from, to),
+                    &mut out,
+                )?;
+            }
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mapped_tree(
+        &mut self,
+        ino: u64,
+        gen_: u32,
+        a: DiskAddr,
+        level: u8,
+        first: u64,
+        range: (u64, u64),
+        out: &mut Vec<u64>,
+    ) -> Result<(), FsError> {
+        if level == 0 {
+            if (range.0..range.1).contains(&first) {
+                out.push(first);
+            }
+            return Ok(());
+        }
+        let per = self.per_ind();
+        let child_span = span(per as u64, level - 1).ok_or(FsError::Corrupt)?;
+        let exp = self.ind_expect(ino, gen_, level, first);
+        let children = ind_ptrs(self.block(a, &exp)?, per)?;
+        for (j, c) in children.iter().enumerate() {
+            let cf = first + j as u64 * child_span;
+            if c.is_hole() || cf >= range.1 || cf.saturating_add(child_span) <= range.0 {
+                continue;
+            }
+            self.mapped_tree(ino, gen_, c.addr[0], level - 1, cf, range, out)?;
+        }
+        Ok(())
+    }
 }
