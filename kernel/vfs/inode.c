@@ -27,10 +27,13 @@ static struct tess_ts tts(struct timespec64 t)
 /*
  * Install attributes read from the core. While `size_valid` is set the
  * node holds the file's range token and the in-memory size and mtime are
- * authoritative (buffered writes may not have reached the core yet).
+ * authoritative (buffered writes may not have reached the core yet), and
+ * so is a ctime newer than the core's (writes change it too).
  */
 void tess_inode_set_attr(struct inode *inode, const struct tess_attr *a)
 {
+	struct timespec64 ct = ts64(a->ctime);
+
 	inode->i_mode = a->mode;
 	set_nlink(inode, a->nlink);
 	i_uid_write(inode, a->uid);
@@ -38,11 +41,49 @@ void tess_inode_set_attr(struct inode *inode, const struct tess_attr *a)
 	inode->i_generation = a->generation;
 	inode->i_blocks = a->blocks;
 	inode_set_atime_to_ts(inode, ts64(a->atime));
-	inode_set_ctime_to_ts(inode, ts64(a->ctime));
 	if (!READ_ONCE(TESS_I(inode)->size_valid)) {
 		i_size_write(inode, a->size);
 		inode_set_mtime_to_ts(inode, ts64(a->mtime));
+		inode_set_ctime_to_ts(inode, ct);
+	} else {
+		struct timespec64 old = inode_get_ctime(inode);
+
+		if (timespec64_compare(&ct, &old) > 0)
+			inode_set_ctime_to_ts(inode, ct);
 	}
+}
+
+/*
+ * Timestamp updates: modification times stay in memory until inode
+ * writeback publishes them (tess_write_inode), but an access time goes to
+ * the core at once, since only regular files under a range token are
+ * written back and other nodes read atime from the core.
+ */
+static int tess_update_time(struct inode *inode, enum fs_update_time type,
+			    unsigned int flags)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	struct tess_setattr sa = { .valid = TESS_SET_ATIME };
+	struct tess_attr a;
+	int err;
+
+	if (type != FS_UPD_ATIME)
+		return generic_update_time(inode, type, flags);
+	if (flags & IOCB_NOWAIT)
+		return -EAGAIN;
+	err = inode_update_time(inode, type, flags);
+	if (err <= 0)
+		return err;
+	sa.atime = tts(inode_get_atime(inode));
+	err = tess_meta_begin(s, TESS_MODE_XW);
+	if (err)
+		return err;
+	err = TESS_RUN(s, tess_fs_setattr(s->fs, inode->i_ino, &sa, tess_now(),
+					  &a));
+	tess_meta_end(s);
+	if (!err)
+		tess_inode_set_attr(inode, &a);
+	return err;
 }
 
 static int iget_test(struct inode *inode, void *data)
@@ -218,6 +259,56 @@ static int tess_mknod(struct mnt_idmap *idmap, struct inode *dir,
 		      struct dentry *d, umode_t mode, dev_t rdev)
 {
 	return tess_new(idmap, dir, d, mode, rdev);
+}
+
+/*
+ * O_TMPFILE: an unnamed regular file with link count 0 in the core. It is
+ * freed by evict_inode when closed, unless linkat(2) names it first.
+ */
+static int tess_tmpfile(struct mnt_idmap *idmap, struct inode *dir,
+			struct file *file, umode_t mode)
+{
+	struct tess_sb *s = TESS_SB(dir->i_sb);
+	struct posix_acl *dflt = NULL, *acl = NULL;
+	struct tess_attr a;
+	struct inode *inode;
+	kgid_t gid = current_fsgid();
+	int err;
+
+	mode = (mode & ~S_IFMT) | S_IFREG;
+	if (dir->i_mode & S_ISGID)
+		gid = dir->i_gid;
+	err = tess_acl_create(dir, &mode, &dflt, &acl);
+	if (err)
+		return err;
+	err = tess_meta_begin(s, TESS_MODE_XW);
+	if (err)
+		goto release;
+	err = TESS_RUN(s, tess_fs_create_tmp(s->fs, dir->i_ino, mode,
+					     from_kuid(&init_user_ns,
+						       current_fsuid()),
+					     from_kgid(&init_user_ns, gid),
+					     tess_now(), &a));
+	tess_meta_end(s);
+	if (err)
+		goto release;
+	inode = tess_iget(dir->i_sb, &a);
+	if (IS_ERR(inode)) {
+		err = PTR_ERR(inode);
+		goto release;
+	}
+	err = tess_acl_init(inode, dflt, acl);
+	dflt = acl = NULL;
+	/* d_tmpfile drops the link the VFS expects a new inode to have. */
+	set_nlink(inode, 1);
+	d_tmpfile(file, inode);
+	if (err)
+		return err;
+	return finish_open_simple(file, 0);
+release:
+	posix_acl_release(dflt);
+	posix_acl_release(acl);
+	return err;
 }
 
 static int tess_remove(struct inode *dir, struct dentry *d, bool rmdir)
@@ -635,6 +726,7 @@ const struct inode_operations tess_dir_iops = {
 	.create = tess_create,
 	.mkdir = tess_mkdir,
 	.mknod = tess_mknod,
+	.tmpfile = tess_tmpfile,
 	.unlink = tess_unlink,
 	.rmdir = tess_rmdir,
 	.rename = tess_rename,
@@ -645,11 +737,14 @@ const struct inode_operations tess_dir_iops = {
 	.set_acl = tess_set_acl,
 	.setattr = tess_setattr,
 	.getattr = tess_getattr,
+	.update_time = tess_update_time,
 };
 
 const struct inode_operations tess_file_iops = {
 	.setattr = tess_setattr,
 	.getattr = tess_getattr,
+	.update_time = tess_update_time,
+	.fiemap = tess_fiemap,
 	.listxattr = tess_listxattr,
 	.get_inode_acl = tess_get_inode_acl,
 	.set_acl = tess_set_acl,
@@ -659,12 +754,14 @@ const struct inode_operations tess_symlink_iops = {
 	.get_link = tess_get_link,
 	.setattr = tess_setattr,
 	.getattr = tess_getattr,
+	.update_time = tess_update_time,
 	.listxattr = tess_listxattr,
 };
 
 const struct inode_operations tess_special_iops = {
 	.setattr = tess_setattr,
 	.getattr = tess_getattr,
+	.update_time = tess_update_time,
 	.listxattr = tess_listxattr,
 	.get_inode_acl = tess_get_inode_acl,
 	.set_acl = tess_set_acl,
@@ -672,6 +769,7 @@ const struct inode_operations tess_special_iops = {
 
 const struct file_operations tess_dir_fops = {
 	.llseek = generic_file_llseek,
+	.unlocked_ioctl = tess_ioctl,
 	.read = generic_read_dir,
 	.iterate_shared = tess_readdir,
 	.flock = tess_flock,

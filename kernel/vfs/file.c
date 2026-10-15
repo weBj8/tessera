@@ -10,7 +10,9 @@
  * system call (§8.4, whole-file ranges in this build). Cached folios are
  * valid while the token is held; a revoke writes them back and drops them.
  */
+#include <linux/fiemap.h>
 #include <linux/fs.h>
+#include <linux/falloc.h>
 #include <linux/highmem.h>
 #include <linux/mm.h>
 #include <linux/pagemap.h>
@@ -197,6 +199,85 @@ static int range_get(struct inode *inode, u32 mode)
 	return err;
 }
 
+/* Alignment of direct I/O offsets, lengths and buffers. */
+#define TESS_DIO_ALIGN 512
+
+/*
+ * Direct I/O (O_DIRECT): bypasses the page cache, one file system block at
+ * a time through a bounce buffer. Cached pages of the range are written
+ * back first (and dropped after a write), so buffered and direct I/O stay
+ * coherent. Called with the range token and the inode lock held.
+ */
+static ssize_t tess_dio(struct kiocb *iocb, struct iov_iter *it, bool write)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+	struct address_space *mapping = inode->i_mapping;
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	u64 bs = s->block_size;
+	loff_t pos = iocb->ki_pos, start = pos, size, end;
+	size_t count = iov_iter_count(it), done = 0;
+	void *buf;
+	int err;
+
+	if ((pos | count | iov_iter_alignment(it)) & (TESS_DIO_ALIGN - 1))
+		return -EINVAL;
+	if (!count)
+		return 0;
+	size = i_size_read(inode);
+	if (!write) {
+		if (pos >= size)
+			return 0;
+		count = min_t(u64, count, size - pos);
+	}
+	end = pos + count;
+	err = filemap_write_and_wait_range(mapping, pos, end - 1);
+	if (err)
+		return err;
+	buf = kvmalloc(bs, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	while (done < count) {
+		u64 in = pos % bs, n = min_t(u64, bs - in, count - done);
+		u32 disk;
+		u64 off;
+		size_t c;
+
+		err = tess_map(inode, pos, write, &disk, &off);
+		if (err)
+			break;
+		if (write) {
+			c = copy_from_iter(buf, n, it);
+			if (c != n) {
+				err = -EFAULT;
+				break;
+			}
+			err = tess_disk_rw(s, disk, off, buf, n, true);
+		} else if (!disk) {
+			c = iov_iter_zero(n, it);
+			if (c != n)
+				err = -EFAULT;
+		} else {
+			err = tess_disk_rw(s, disk, off, buf, n, false);
+			if (!err && copy_to_iter(buf, n, it) != n)
+				err = -EFAULT;
+		}
+		if (err)
+			break;
+		pos += n;
+		done += n;
+	}
+	kvfree(buf);
+	if (write && done) {
+		invalidate_inode_pages2_range(mapping, start >> PAGE_SHIFT,
+					      (start + done - 1) >> PAGE_SHIFT);
+		if (pos > i_size_read(inode))
+			i_size_write(inode, pos);
+		mark_inode_dirty(inode);
+	}
+	iocb->ki_pos = pos;
+	return done ? done : err;
+}
+
 static ssize_t tess_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
@@ -205,7 +286,14 @@ static ssize_t tess_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	ret = range_get(inode, TESS_MODE_RO);
 	if (ret)
 		return ret;
-	ret = generic_file_read_iter(iocb, to);
+	if (iocb->ki_flags & IOCB_DIRECT) {
+		inode_lock_shared(inode);
+		ret = tess_dio(iocb, to, false);
+		inode_unlock_shared(inode);
+		file_accessed(iocb->ki_filp);
+	} else {
+		ret = generic_file_read_iter(iocb, to);
+	}
 	tess_tok_put(TESS_SB(inode->i_sb), TESS_KEY_RANGE, inode->i_ino);
 	return ret;
 }
@@ -225,7 +313,8 @@ static ssize_t tess_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	if (!ret)
 		ret = file_update_time(iocb->ki_filp);
 	if (!ret)
-		ret = generic_perform_write(iocb, from);
+		ret = iocb->ki_flags & IOCB_DIRECT ? tess_dio(iocb, from, true)
+						   : generic_perform_write(iocb, from);
 	inode_unlock(inode);
 	if (ret > 0)
 		ret = generic_write_sync(iocb, ret);
@@ -303,6 +392,184 @@ int tess_fsync(struct file *file, loff_t start, loff_t end,
 	return err;
 }
 
+/* Blocks per core call of a range operation (bounds one transaction). */
+#define TESS_RANGE_CHUNK 64
+
+/*
+ * fallocate (§7.5): preallocation (zeroed blocks), PUNCH_HOLE and
+ * ZERO_RANGE. Dirty data of a punched range is written back first; the
+ * core frees whole blocks and zeroes the covered parts of partial ones on
+ * disk, then the page cache of the range is dropped.
+ */
+static long tess_fallocate(struct file *file, int mode, loff_t off,
+			   loff_t len)
+{
+	struct inode *inode = file_inode(file);
+	struct address_space *mapping = inode->i_mapping;
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	u64 bs = s->block_size, b, last, n;
+	loff_t end, pos, next;
+	int err;
+
+	if (mode & ~(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE |
+		     FALLOC_FL_ZERO_RANGE))
+		return -EOPNOTSUPP;
+	if (!S_ISREG(inode->i_mode))
+		return -ENODEV;
+	if (check_add_overflow(off, len, &end) || end > inode->i_sb->s_maxbytes)
+		return -EFBIG;
+	err = range_get(inode, TESS_MODE_XW);
+	if (err)
+		return err;
+	inode_lock(inode);
+	err = file_modified(file);
+	if (err)
+		goto out;
+	filemap_invalidate_lock(mapping);
+	if (mode & (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE)) {
+		err = filemap_write_and_wait_range(mapping, off, end - 1);
+		for (pos = off; !err && pos < end; pos = next) {
+			next = min_t(loff_t, end,
+				     round_down(pos, bs) + TESS_RANGE_CHUNK * bs);
+			err = tess_meta_begin(s, TESS_MODE_XW);
+			if (err)
+				break;
+			err = TESS_RUN(s, tess_fs_punch(s->fs, inode->i_ino, pos,
+							next - pos));
+			tess_meta_end(s);
+		}
+		truncate_pagecache_range(inode, off, end - 1);
+	}
+	if (!err && !(mode & FALLOC_FL_PUNCH_HOLE)) {
+		last = DIV_ROUND_UP(end, bs);
+		for (b = off / bs; !err && b < last; b += n) {
+			n = min_t(u64, last - b, TESS_RANGE_CHUNK);
+			err = tess_meta_begin(s, TESS_MODE_XW);
+			if (err)
+				break;
+			err = TESS_RUN(s, tess_fs_alloc_range(s->fs, inode->i_ino,
+							      b, n));
+			tess_meta_end(s);
+		}
+		if (!err && !(mode & FALLOC_FL_KEEP_SIZE) &&
+		    end > i_size_read(inode))
+			i_size_write(inode, end);
+	}
+	filemap_invalidate_unlock(mapping);
+	mark_inode_dirty(inode);
+out:
+	inode_unlock(inode);
+	tess_tok_put(s, TESS_KEY_RANGE, inode->i_ino);
+	return err;
+}
+
+/* SEEK_DATA / SEEK_HOLE over the block map (dirty data written first). */
+static loff_t tess_llseek(struct file *file, loff_t offset, int whence)
+{
+	struct inode *inode = file->f_mapping->host;
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	u64 bs = s->block_size, b = 0;
+	loff_t size, pos;
+	int err;
+
+	if (whence != SEEK_DATA && whence != SEEK_HOLE)
+		return generic_file_llseek(file, offset, whence);
+	err = range_get(inode, TESS_MODE_RO);
+	if (err)
+		return err;
+	inode_lock_shared(inode);
+	size = i_size_read(inode);
+	if (offset < 0 || offset >= size) {
+		err = -ENXIO;
+		goto out;
+	}
+	err = filemap_write_and_wait(inode->i_mapping);
+	if (err)
+		goto out;
+	err = tess_meta_begin(s, TESS_MODE_RO);
+	if (err)
+		goto out;
+	err = TESS_RUN(s, tess_fs_seek_block(s->fs, inode->i_ino, offset / bs,
+					     whence == SEEK_DATA, &b));
+	tess_meta_end(s);
+	if (err)
+		goto out;
+	pos = max_t(loff_t, offset, b * bs);
+	if (whence == SEEK_DATA && pos >= size)
+		err = -ENXIO;
+	else
+		pos = min(pos, size);
+out:
+	inode_unlock_shared(inode);
+	tess_tok_put(s, TESS_KEY_RANGE, inode->i_ino);
+	if (err)
+		return err;
+	return vfs_setpos(file, pos, inode->i_sb->s_maxbytes);
+}
+
+#define TESS_FIEMAP_BATCH 16
+
+/* fiemap: mapped blocks, merged where contiguous on one disk. */
+int tess_fiemap(struct inode *inode, struct fiemap_extent_info *fi, u64 start,
+		u64 len)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	struct tess_extent *ex;
+	u64 bs = s->block_size, b, end;
+	u32 i, n = 0;
+	int err;
+
+	err = fiemap_prep(inode, fi, start, &len, 0);
+	if (err)
+		return err;
+	ex = kmalloc_array(TESS_FIEMAP_BATCH, sizeof(*ex), GFP_KERNEL);
+	if (!ex)
+		return -ENOMEM;
+	err = range_get(inode, TESS_MODE_RO);
+	if (err)
+		goto free;
+	inode_lock_shared(inode);
+	err = filemap_write_and_wait(inode->i_mapping);
+	end = start + len;
+	for (b = start / bs; !err && b * bs < end;) {
+		err = tess_meta_begin(s, TESS_MODE_RO);
+		if (err)
+			break;
+		err = TESS_RUN(s, tess_fs_extents(s->fs, inode->i_ino, b, ex,
+						  TESS_FIEMAP_BATCH, &n));
+		tess_meta_end(s);
+		if (err || !n)
+			break;
+		for (i = 0; i < n && !err; i++) {
+			u64 l = ex[i].logical * bs;
+			u32 fl = 0;
+
+			if (l >= end)
+				goto done;
+			/* The last extent of the file. */
+			if (n < TESS_FIEMAP_BATCH && i == n - 1)
+				fl = FIEMAP_EXTENT_LAST;
+			/* Physical address: disk << 48 | byte offset
+			 * (§D.12). */
+			err = fiemap_fill_next_extent(fi, l,
+						      (u64)ex[i].disk << 48 |
+							      ex[i].off,
+						      ex[i].count * bs, fl);
+			if (err == 1) {
+				err = 0;
+				goto done;
+			}
+		}
+		b = ex[n - 1].logical + ex[n - 1].count;
+	}
+done:
+	inode_unlock_shared(inode);
+	tess_tok_put(s, TESS_KEY_RANGE, inode->i_ino);
+free:
+	kfree(ex);
+	return err < 0 ? err : 0;
+}
+
 const struct address_space_operations tess_aops = {
 	.read_folio = tess_read_folio,
 	.writepages = tess_writepages,
@@ -312,8 +579,17 @@ const struct address_space_operations tess_aops = {
 	.migrate_folio = filemap_migrate_folio,
 };
 
+static int tess_file_open(struct inode *inode, struct file *file)
+{
+	file->f_mode |= FMODE_CAN_ODIRECT;
+	return generic_file_open(inode, file);
+}
+
 const struct file_operations tess_file_fops = {
-	.llseek = generic_file_llseek,
+	.open = tess_file_open,
+	.unlocked_ioctl = tess_ioctl,
+	.llseek = tess_llseek,
+	.fallocate = tess_fallocate,
 	.read_iter = tess_read_iter,
 	.write_iter = tess_write_iter,
 	.mmap_prepare = tess_mmap_prepare,

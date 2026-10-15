@@ -9,6 +9,7 @@
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/statfs.h>
+#include <linux/uaccess.h>
 
 #include "../tessera.h"
 
@@ -126,6 +127,56 @@ static void tess_put_super(struct super_block *sb)
 	sb->s_fs_info = NULL;
 }
 
+/*
+ * FS_IOC_SHUTDOWN (§F): stop the file system as if the node crashed.
+ * DEFAULT writes back data and commits metadata first, LOGFLUSH commits
+ * metadata only, NOLOGFLUSH drops what is not committed. Afterwards every
+ * operation fails with -EIO (the mount behaves as an expelled one) until
+ * it is unmounted; the next mount sees the last commit.
+ */
+int tess_shutdown(struct super_block *sb, u32 flags)
+{
+	struct tess_sb *s = TESS_SB(sb);
+	int err;
+
+	if (flags > FS_SHUTDOWN_FLAGS_NOLOGFLUSH)
+		return -EINVAL;
+	if (READ_ONCE(s->expelled))
+		return 0;
+	if (flags == FS_SHUTDOWN_FLAGS_DEFAULT)
+		sync_filesystem(sb);
+	tess_lock(s);
+	err = TESS_RUN(s, tess_fs_shutdown(s->fs,
+					   flags != FS_SHUTDOWN_FLAGS_NOLOGFLUSH));
+	WRITE_ONCE(s->expelled, true);
+	tess_unlock(s);
+	pr_warn("tessera: file system %16phN shut down (flags %u): %d\n",
+		s->fs_id, flags, err);
+	return 0;
+}
+
+long tess_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct super_block *sb = file_inode(file)->i_sb;
+	u32 flags;
+
+	switch (cmd) {
+	case FS_IOC_SHUTDOWN:
+		if (!capable(CAP_SYS_ADMIN))
+			return -EPERM;
+		if (get_user(flags, (u32 __user *)arg))
+			return -EFAULT;
+		return tess_shutdown(sb, flags);
+	default:
+		return -ENOTTY;
+	}
+}
+
+static void tess_sops_shutdown(struct super_block *sb)
+{
+	tess_shutdown(sb, FS_SHUTDOWN_FLAGS_NOLOGFLUSH);
+}
+
 static const struct super_operations tess_sops = {
 	.alloc_inode = tess_alloc_inode,
 	.free_inode = tess_free_inode,
@@ -134,6 +185,7 @@ static const struct super_operations tess_sops = {
 	.put_super = tess_put_super,
 	.sync_fs = tess_sync_fs,
 	.statfs = tess_statfs,
+	.shutdown = tess_sops_shutdown,
 };
 
 static int tess_fill_super(struct super_block *sb, struct fs_context *fc)

@@ -560,8 +560,8 @@ xfstests() {
 	fi
 	log "building xfstests on $v"
 	vm "$v" "test -d /root/xfstests || git clone -q --depth 1 https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git /root/xfstests
-		pacman -S --needed --noconfirm autoconf automake libtool make gcc acl attr xfsprogs bc python psmisc quota-tools fio liburing >/dev/null
-		cd /root/xfstests && { test -x ltp/fsx && test -x src/godown || make -k -j8 >/tmp/xfstests-build.log 2>&1 || true; }
+		pacman -S --needed --noconfirm autoconf automake libtool make gcc acl attr xfsprogs bc python psmisc quota-tools fio liburing libaio >/dev/null
+		cd /root/xfstests && { test -x ltp/fsx && test -x src/godown && test -x src/aio-dio-regress/aio-dio-eof-race || make -k -j8 >/tmp/xfstests-build.log 2>&1 || true; }
 		test -x ltp/fsx && test -x src/godown" 
 	vm "$v" "rm -rf /root/xt && mkdir -p /root/xt"
 	for f in setup.sh mkfs.tessera fsck.tessera mount.tessera exclude; do

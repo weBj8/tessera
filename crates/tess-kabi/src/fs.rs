@@ -176,6 +176,17 @@ pub struct tess_setattr {
     pub ctime: tess_ts,
 }
 
+/// One mapped extent of a file (fiemap): `count` blocks from logical
+/// block `logical`, contiguous on disk `disk` from byte `off`.
+#[repr(C)]
+#[allow(non_camel_case_types)]
+pub struct tess_extent {
+    pub logical: u64,
+    pub off: u64,
+    pub count: u64,
+    pub disk: u32,
+}
+
 #[repr(C)]
 #[allow(non_camel_case_types)]
 pub struct tess_dirent {
@@ -886,6 +897,37 @@ pub unsafe extern "C" fn tess_fs_create(
     )
 }
 
+/// Create an unnamed regular file with link count 0 (`O_TMPFILE`).
+///
+/// # Safety
+/// `f` must be live; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_create_tmp(
+    f: *mut tess_fs,
+    dir: u64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    now: tess_ts,
+    out: *mut tess_attr,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    let n = NewInode {
+        mode,
+        uid,
+        gid,
+        rdev: 0,
+    };
+    // SAFETY: caller contract.
+    result(
+        f.fs().and_then(|x| x.create_tmp(dir, n, ts(now))),
+        |a| unsafe { put(out, cattr(&a)) },
+    )
+}
+
 /// Remove `name`; `out` receives the victim's attributes (with the new link
 /// count).
 ///
@@ -1122,6 +1164,109 @@ pub unsafe extern "C" fn tess_fs_map(
             put(fresh, n);
         }
     })
+}
+
+/// Preallocate logical blocks `first..first + count` (`fallocate`).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_alloc_range(
+    f: *mut tess_fs,
+    ino: u64,
+    first: u64,
+    count: u64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    result(
+        f.fs().and_then(|x| x.alloc_range(ino, first, count)),
+        |_| (),
+    )
+}
+
+/// Punch a hole over bytes `off..off + len`; dirty cached data of the
+/// range must have been written back.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_punch(f: *mut tess_fs, ino: u64, off: u64, len: u64) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    result(f.fs().and_then(|x| x.punch(ino, off, len)), |_| ())
+}
+
+/// The first mapped block (`data`) or hole at or after logical block
+/// `from`, in `*out`; `-ENXIO` if no data follows.
+///
+/// # Safety
+/// `f` must be live; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_seek_block(
+    f: *mut tess_fs,
+    ino: u64,
+    from: u64,
+    data: bool,
+    out: *mut u64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    match f.fs().and_then(|x| x.seek_block(ino, from, data)) {
+        Ok(None) => -6,
+        r => result(r, |b| {
+            // SAFETY: caller contract.
+            unsafe { put(out, b.unwrap_or(0)) }
+        }),
+    }
+}
+
+/// Up to `max` mapped extents from logical block `from` into `out`, their
+/// number in `*n` (0: none left).
+///
+/// # Safety
+/// `f` must be live; `out` writable for `max` entries, `n` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_extents(
+    f: *mut tess_fs,
+    ino: u64,
+    from: u64,
+    out: *mut tess_extent,
+    max: u32,
+    n: *mut u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    if out.is_null() {
+        return TESS_EINVAL;
+    }
+    match f.fs().and_then(|x| x.extents(ino, from, max as usize)) {
+        Ok(v) => {
+            for (i, (l, loc, n)) in v.iter().enumerate() {
+                // SAFETY: caller contract: `i < max`.
+                unsafe {
+                    out.add(i).write(tess_extent {
+                        logical: *l,
+                        off: loc.off,
+                        count: *n,
+                        disk: loc.disk,
+                    });
+                }
+            }
+            // SAFETY: caller contract.
+            unsafe { put(n, v.len() as u32) };
+            0
+        }
+        Err(e) => result(Err::<(), _>(e), |_| ()),
+    }
 }
 
 /// The entry at or after position `pos`; `-ENOENT` at the end.
@@ -1528,6 +1673,24 @@ pub unsafe extern "C" fn tess_fs_expel(f: *mut tess_fs) {
         x.toks_lost();
     }
     let _ = f.tok.take_all();
+}
+
+/// Forced shutdown: `flush` commits dirty metadata first, else it is
+/// dropped; the journal is checkpointed (I/O queued: the caller drains
+/// it). Every later operation fails.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_shutdown(f: *mut tess_fs, flush: bool) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    let Some(x) = f.fs.as_mut() else {
+        return TESS_EINVAL;
+    };
+    result(x.shutdown(flush), |_| ())
 }
 
 /// Drop all clean cached metadata after losing the metadata token.

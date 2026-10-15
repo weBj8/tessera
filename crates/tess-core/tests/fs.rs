@@ -890,3 +890,180 @@ fn xattrs_inline_block_and_back() {
     let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(r.clean(), "{:?}", r.problems);
 }
+
+/// Sparse writes far apart dirty one indirect block each: without commits
+/// in between, the dirty metadata would outgrow the journal (2 MiB here)
+/// and no commit could ever succeed again. Operations commit first once
+/// dirty metadata reaches a quarter of the journal.
+#[test]
+fn dirty_metadata_never_outgrows_the_journal() {
+    let mut d = Disks::new(&[512 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let f = create(&mut fs, &mut d, ROOT, "sparse", mode::S_IFREG).unwrap();
+    let per = fs.block_size() / 8;
+    for k in 0..200u64 {
+        drive(&mut fs, &mut d, |x| x.map(f, 100 + k * per, true))
+            .unwrap()
+            .unwrap();
+    }
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+}
+
+/// An access time update alone keeps ctime (relatime/strictatime reads);
+/// any other attribute change sets it.
+#[test]
+fn atime_update_keeps_ctime() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let f = create(&mut fs, &mut d, ROOT, "a", mode::S_IFREG).unwrap();
+    let c0 = drive(&mut fs, &mut d, |x| x.getattr(f)).unwrap().ctime;
+    let later = Ts { sec: 500, nsec: 7 };
+    let a = drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            f,
+            SetAttr {
+                atime: Some(later),
+                ..SetAttr::default()
+            },
+            Ts { sec: 600, nsec: 0 },
+        )
+    })
+    .unwrap();
+    assert_eq!(a.atime, later);
+    assert_eq!(a.ctime, c0);
+    let a = drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            f,
+            SetAttr {
+                mode: Some(0o600),
+                ..SetAttr::default()
+            },
+            Ts { sec: 600, nsec: 0 },
+        )
+    })
+    .unwrap();
+    assert_eq!(a.ctime, Ts { sec: 600, nsec: 0 });
+}
+
+/// Hole punching frees whole blocks and zeroes the covered parts of the
+/// blocks at either end; SEEK_DATA/SEEK_HOLE, extents and preallocation
+/// follow the block map.
+#[test]
+fn punch_seek_extents_and_prealloc() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let f = create(&mut fs, &mut d, ROOT, "p", mode::S_IFREG).unwrap();
+    let bs = fs.block_size();
+    let mut locs = Vec::new();
+    for b in 0..4u64 {
+        let (loc, _) = drive(&mut fs, &mut d, |x| x.map(f, b, true))
+            .unwrap()
+            .unwrap();
+        d.exec(IoReq::Write {
+            loc,
+            data: vec![0xa0 + b as u8; bs as usize],
+        });
+        locs.push(loc);
+    }
+    let e = drive(&mut fs, &mut d, |x| x.extents(f, 0, 16)).unwrap();
+    assert_eq!(e.iter().map(|x| x.2).sum::<u64>(), 4);
+    // Punch bytes bs/2 .. 2bs + bs/2.
+    drive(&mut fs, &mut d, |x| x.punch(f, bs / 2, 2 * bs)).unwrap();
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    let h = (bs / 2) as usize;
+    let b0 = d.read(locs[0], bs as usize);
+    assert!(b0[..h].iter().all(|&x| x == 0xa0));
+    assert!(b0[h..].iter().all(|&x| x == 0));
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.map(f, 1, false)).unwrap(),
+        None
+    );
+    let b2 = d.read(locs[2], bs as usize);
+    assert!(b2[..h].iter().all(|&x| x == 0));
+    assert!(b2[h..].iter().all(|&x| x == 0xa2));
+    let seek = |fs: &mut Fs, d: &mut Disks, b: u64, data: bool| {
+        drive(fs, d, |x| x.seek_block(f, b, data)).unwrap()
+    };
+    assert_eq!(seek(&mut fs, &mut d, 0, true), Some(0));
+    assert_eq!(seek(&mut fs, &mut d, 1, true), Some(2));
+    assert_eq!(seek(&mut fs, &mut d, 0, false), Some(1));
+    assert_eq!(seek(&mut fs, &mut d, 2, false), Some(4));
+    assert_eq!(seek(&mut fs, &mut d, 4, true), None);
+    // Preallocate the hole and a block far past the end.
+    drive(&mut fs, &mut d, |x| x.alloc_range(f, 1, 1)).unwrap();
+    drive(&mut fs, &mut d, |x| x.alloc_range(f, 1000, 2)).unwrap();
+    let (l1, _) = drive(&mut fs, &mut d, |x| x.map(f, 1, false))
+        .unwrap()
+        .unwrap();
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    assert!(d.read(l1, bs as usize).iter().all(|&x| x == 0));
+    assert_eq!(seek(&mut fs, &mut d, 4, true), Some(1000));
+    assert_eq!(seek(&mut fs, &mut d, 1000, false), Some(1002));
+    let e = drive(&mut fs, &mut d, |x| x.extents(f, 0, 16)).unwrap();
+    assert_eq!(e.iter().map(|x| x.2).sum::<u64>(), 6);
+    // Punching everything frees every block, indirect ones included.
+    drive(&mut fs, &mut d, |x| x.punch(f, 0, 2000 * bs)).unwrap();
+    assert_eq!(seek(&mut fs, &mut d, 0, true), None);
+    assert_eq!(drive(&mut fs, &mut d, |x| x.getattr(f)).unwrap().blocks, 0);
+}
+
+/// O_TMPFILE: an unnamed file has no directory entry and link count 0;
+/// linking names it, and an unnamed one is freed like an unlinked file.
+#[test]
+fn tmpfile_link_and_free() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let n = NewInode {
+        mode: mode::S_IFREG | 0o600,
+        ..NewInode::default()
+    };
+    let t = drive(&mut fs, &mut d, |x| x.create_tmp(ROOT, n, now())).unwrap();
+    assert_eq!(t.nlink, 0);
+    write_file(&mut fs, &mut d, t.ino, b"tmp");
+    let (v, _) = drive(&mut fs, &mut d, |x| x.readdir(ROOT, 0, 100)).unwrap();
+    assert!(v.is_empty());
+    let a = drive(&mut fs, &mut d, |x| x.link(t.ino, ROOT, b"named", now())).unwrap();
+    assert_eq!(a.nlink, 1);
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.lookup(ROOT, b"named"))
+            .unwrap()
+            .map(|a| a.ino),
+        Some(t.ino)
+    );
+    let u = drive(&mut fs, &mut d, |x| x.create_tmp(ROOT, n, now())).unwrap();
+    write_file(&mut fs, &mut d, u.ino, b"gone");
+    drive(&mut fs, &mut d, |x| x.free_inode(u.ino)).unwrap();
+    assert!(drive(&mut fs, &mut d, |x| x.getattr(u.ino)).is_err());
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+}
+
+/// Forced shutdown: committed changes survive the next mount, uncommitted
+/// ones are lost (NOLOGFLUSH) or kept (LOGFLUSH), and the shut down mount
+/// refuses everything.
+#[test]
+fn shutdown_keeps_commits_only() {
+    for flush in [false, true] {
+        let mut d = Disks::new(&[64 * MB]);
+        let id = d.mkfs(1);
+        let mut fs = d.mount(id, 0);
+        create(&mut fs, &mut d, ROOT, "synced", mode::S_IFREG).unwrap();
+        drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+        create(&mut fs, &mut d, ROOT, "pending", mode::S_IFREG).unwrap();
+        drive(&mut fs, &mut d, |x| x.shutdown(flush)).unwrap();
+        assert!(create(&mut fs, &mut d, ROOT, "after", mode::S_IFREG).is_err());
+        drop(fs);
+        let mut fs = d.mount(id, 0);
+        let has = |fs: &mut Fs, d: &mut Disks, n: &str| {
+            drive(fs, d, |x| x.lookup(ROOT, n.as_bytes()))
+                .unwrap()
+                .is_some()
+        };
+        assert!(has(&mut fs, &mut d, "synced"));
+        assert_eq!(has(&mut fs, &mut d, "pending"), flush);
+        assert!(!has(&mut fs, &mut d, "after"));
+    }
+}

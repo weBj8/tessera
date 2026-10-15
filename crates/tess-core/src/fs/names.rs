@@ -226,9 +226,8 @@ impl Fs {
             if d.is_dir() {
                 return Err(FsError::Perm);
             }
-            if d.nlink == 0 {
-                return Err(FsError::NoEnt);
-            }
+            // A link count of 0 is an O_TMPFILE file (or an unlinked open
+            // one): the VFS only lets linkat(2) name the former.
             if d.nlink >= MAX_LINKS {
                 return Err(FsError::TooManyLinks);
             }

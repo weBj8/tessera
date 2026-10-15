@@ -221,6 +221,15 @@ impl Ctx<'_> {
     /// Free every block mapping logical blocks `>= from`, and indirect
     /// blocks left empty.
     pub fn truncate_blocks(&mut self, ino: u64, from: u64) -> Result<(), FsError> {
+        self.free_range(ino, from, u64::MAX)
+    }
+
+    /// Free every block mapping logical blocks in `from..to`, and indirect
+    /// blocks left empty (truncate, hole punching).
+    pub fn free_range(&mut self, ino: u64, from: u64, to: u64) -> Result<(), FsError> {
+        if from >= to {
+            return Ok(());
+        }
         // Freed metadata blocks of `ino` may be reused for anything: no
         // other node may keep them cached.
         self.need(
@@ -233,7 +242,7 @@ impl Ctx<'_> {
         let top_span = span(per, d.levels).ok_or(FsError::TooBig)?;
         for i in 0..tail {
             let first = i as u64 * top_span;
-            if first.saturating_add(top_span) <= from {
+            if first.saturating_add(top_span) <= from || first >= to {
                 continue;
             }
             let rec = self.rec(ino)?;
@@ -241,7 +250,8 @@ impl Ctx<'_> {
             if p.is_hole() {
                 continue;
             }
-            if self.free_tree(ino, d.generation, p.addr[0], d.levels, first, from)? {
+            let r = (from, to);
+            if self.free_tree(ino, d.generation, p.addr[0], d.levels, first, r)? {
                 self.set_tail_ptr(ino, i, &BlockPtr::NULL)?;
             }
         }
@@ -249,8 +259,8 @@ impl Ctx<'_> {
     }
 
     /// Free the part of the subtree at `a` (of `level`, covering from
-    /// `first`) that maps blocks `>= from`. Returns whether `a` itself was
-    /// freed.
+    /// `first`) that maps blocks in `r.0..r.1`. Returns whether `a` itself
+    /// was freed.
     fn free_tree(
         &mut self,
         ino: u64,
@@ -258,10 +268,10 @@ impl Ctx<'_> {
         a: DiskAddr,
         level: u8,
         first: u64,
-        from: u64,
+        r: (u64, u64),
     ) -> Result<bool, FsError> {
         if level == 0 {
-            if first < from {
+            if first < r.0 || first >= r.1 {
                 return Ok(false);
             }
             self.free_block(a)?;
@@ -278,8 +288,9 @@ impl Ctx<'_> {
                 continue;
             }
             let cf = first + j as u64 * child_span;
-            if cf + child_span > from
-                && self.free_tree(ino, gen_, c.addr[0], level - 1, cf, from)?
+            if cf.saturating_add(child_span) > r.0
+                && cf < r.1
+                && self.free_tree(ino, gen_, c.addr[0], level - 1, cf, r)?
             {
                 self.set_ptr(
                     ino,
@@ -302,6 +313,63 @@ impl Ctx<'_> {
         self.free_block(a)?;
         self.add_nsub(ino, false)?;
         Ok(true)
+    }
+
+    /// The first mapped logical block `>= from` of `ino` and its address,
+    /// skipping holes a subtree at a time (`SEEK_DATA`, fiemap).
+    pub fn next_mapped(&mut self, ino: u64, from: u64) -> Result<Option<(u64, DiskAddr)>, FsError> {
+        let d = self.inode(ino)?;
+        if d.flags & inode::iflags::INLINE_DATA != 0 {
+            return Ok(None);
+        }
+        let per = self.per_ind() as u64;
+        let tail = tail_ptr_count(self.geo.inode_size, d.xattr_len);
+        let top_span = span(per, d.levels).ok_or(FsError::Corrupt)?;
+        for i in 0..tail {
+            let first = i as u64 * top_span;
+            if first.saturating_add(top_span) <= from {
+                continue;
+            }
+            let rec = self.rec(ino)?;
+            let p = inode::tail_ptr(rec, d.xattr_len, i)?;
+            if p.is_hole() {
+                continue;
+            }
+            if let Some(m) =
+                self.next_in_tree(ino, d.generation, p.addr[0], d.levels, first, from)?
+            {
+                return Ok(Some(m));
+            }
+        }
+        Ok(None)
+    }
+
+    fn next_in_tree(
+        &mut self,
+        ino: u64,
+        gen_: u32,
+        a: DiskAddr,
+        level: u8,
+        first: u64,
+        from: u64,
+    ) -> Result<Option<(u64, DiskAddr)>, FsError> {
+        if level == 0 {
+            return Ok((first >= from).then_some((first, a)));
+        }
+        let per = self.per_ind();
+        let child_span = span(per as u64, level - 1).ok_or(FsError::Corrupt)?;
+        let exp = self.ind_expect(ino, gen_, level, first);
+        let children = ind_ptrs(self.block(a, &exp)?, per)?;
+        for (j, c) in children.iter().enumerate() {
+            let cf = first + j as u64 * child_span;
+            if c.is_hole() || cf.saturating_add(child_span) <= from {
+                continue;
+            }
+            if let Some(m) = self.next_in_tree(ino, gen_, c.addr[0], level - 1, cf, from)? {
+                return Ok(Some(m));
+            }
+        }
+        Ok(None)
     }
 
     /// Every block the block map of `ino` references, with its level

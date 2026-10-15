@@ -338,6 +338,10 @@ void tess_evict_inode(struct inode *inode);
 /* vfs/file.c */
 extern const struct file_operations tess_file_fops;
 extern const struct address_space_operations tess_aops;
+long tess_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
+int tess_shutdown(struct super_block *sb, u32 flags);
+int tess_fiemap(struct inode *inode, struct fiemap_extent_info *fi, u64 start,
+		u64 len);
 int tess_fsync(struct file *file, loff_t start, loff_t end, int datasync);
 int tess_refresh(struct inode *inode);
 

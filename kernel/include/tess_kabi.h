@@ -339,6 +339,17 @@ struct tess_setattr {
   struct tess_ts ctime;
 };
 
+/**
+ * One mapped extent of a file (fiemap): `count` blocks from logical
+ * block `logical`, contiguous on disk `disk` from byte `off`.
+ */
+struct tess_extent {
+  uint64_t logical;
+  uint64_t off;
+  uint64_t count;
+  uint32_t disk;
+};
+
 struct tess_dirent {
   uint64_t ino;
   /**
@@ -710,6 +721,20 @@ int32_t tess_fs_create(struct tess_fs *f,
                        struct tess_attr *out);
 
 /**
+ * Create an unnamed regular file with link count 0 (`O_TMPFILE`).
+ *
+ * # Safety
+ * `f` must be live; `out` writable.
+ */
+int32_t tess_fs_create_tmp(struct tess_fs *f,
+                           uint64_t dir,
+                           uint32_t mode,
+                           uint32_t uid,
+                           uint32_t gid,
+                           struct tess_ts now,
+                           struct tess_attr *out);
+
+/**
  * Remove `name`; `out` receives the victim's attributes (with the new link
  * count).
  *
@@ -822,6 +847,50 @@ int32_t tess_fs_map(struct tess_fs *f,
                     uint32_t *disk,
                     uint64_t *off,
                     bool *fresh);
+
+/**
+ * Preallocate logical blocks `first..first + count` (`fallocate`).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_alloc_range(struct tess_fs *f, uint64_t ino, uint64_t first, uint64_t count);
+
+/**
+ * Punch a hole over bytes `off..off + len`; dirty cached data of the
+ * range must have been written back.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_punch(struct tess_fs *f, uint64_t ino, uint64_t off, uint64_t len);
+
+/**
+ * The first mapped block (`data`) or hole at or after logical block
+ * `from`, in `*out`; `-ENXIO` if no data follows.
+ *
+ * # Safety
+ * `f` must be live; `out` writable.
+ */
+int32_t tess_fs_seek_block(struct tess_fs *f,
+                           uint64_t ino,
+                           uint64_t from,
+                           bool data,
+                           uint64_t *out);
+
+/**
+ * Up to `max` mapped extents from logical block `from` into `out`, their
+ * number in `*n` (0: none left).
+ *
+ * # Safety
+ * `f` must be live; `out` writable for `max` entries, `n` writable.
+ */
+int32_t tess_fs_extents(struct tess_fs *f,
+                        uint64_t ino,
+                        uint64_t from,
+                        struct tess_extent *out,
+                        uint32_t max,
+                        uint32_t *n);
 
 /**
  * The entry at or after position `pos`; `-ENOENT` at the end.
@@ -1012,6 +1081,16 @@ int32_t tess_fs_checkpoint(struct tess_fs *f);
  * `f` must be live.
  */
 void tess_fs_expel(struct tess_fs *f);
+
+/**
+ * Forced shutdown: `flush` commits dirty metadata first, else it is
+ * dropped; the journal is checkpointed (I/O queued: the caller drains
+ * it). Every later operation fails.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_shutdown(struct tess_fs *f, bool flush);
 
 /**
  * Drop all clean cached metadata after losing the metadata token.

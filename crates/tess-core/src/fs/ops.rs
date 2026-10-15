@@ -221,6 +221,23 @@ impl Fs {
         self.failed = true;
     }
 
+    /// Forced shutdown (`FS_IOC_SHUTDOWN`, §F): with `flush` dirty
+    /// metadata is committed first, else it is dropped; every further
+    /// operation fails. Every earlier commit was written home already (the
+    /// embedder drains each call's I/O), so the journal is checkpointed:
+    /// other nodes may change what it logged once this node's tokens go.
+    pub fn shutdown(&mut self, flush: bool) -> Result<(), FsError> {
+        if flush {
+            self.sync()?;
+        } else {
+            self.cache.drop_all();
+            self.queue.clear();
+        }
+        let r = self.checkpoint();
+        self.failed = true;
+        r
+    }
+
     pub fn is_failed(&self) -> bool {
         self.failed
     }
@@ -525,6 +542,12 @@ impl Fs {
         if self.failed {
             return Err(FsError::Io);
         }
+        // Commit before the dirty metadata could outgrow the journal: a
+        // commit group holds all of it, and one too big for the journal
+        // could never be written (G20).
+        if self.needs_sync() {
+            self.sync()?;
+        }
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
         let saved = self.alloc.cursor();
         let mut c = Ctx {
@@ -645,6 +668,39 @@ impl Fs {
         })
     }
 
+    /// Create an unnamed regular file (`O_TMPFILE`) with link count 0: it
+    /// is freed like an unlinked file when the last user closes it, unless
+    /// [`Fs::link`] gives it a name first. `dir` is only recorded as its
+    /// parent hint.
+    pub fn create_tmp(&mut self, dir: u64, n: NewInode, now: Ts) -> Result<Attr, FsError> {
+        self.ready()?;
+        if n.mode & mode::S_IFMT != mode::S_IFREG {
+            return Err(FsError::Inval);
+        }
+        self.run(|c| {
+            c.dir_inode(dir)?;
+            let ino = c.alloc_ino()?;
+            let generation = init_record(c, ino)?;
+            let d = DiskInode {
+                mode: n.mode,
+                nlink: 0,
+                uid: n.uid,
+                gid: n.gid,
+                atime: now,
+                mtime: now,
+                ctime: now,
+                btime: now,
+                generation,
+                repl_data: 1,
+                repl_meta: 1,
+                parent_hint: dir,
+                ..DiskInode::default()
+            };
+            c.put_inode(ino, &d)?;
+            Ok(attr(ino, &d, c.geo))
+        })
+    }
+
     /// Remove `name` from `dir` (`rmdir` for directories). Returns the
     /// victim's attributes after the link count dropped; when `nlink`
     /// reaches 0 the caller frees it with [`Fs::free_inode`] once it is no
@@ -753,8 +809,19 @@ impl Fs {
             if let Some(t) = s.mtime {
                 d.mtime = t;
             }
-            d.ctime = s.ctime.unwrap_or(now);
-            d.change_count += 1;
+            // An access time update alone (atime) is no change of the
+            // inode: ctime stays.
+            let atime_only = s.atime.is_some()
+                && s.mode.is_none()
+                && s.uid.is_none()
+                && s.gid.is_none()
+                && s.size.is_none()
+                && s.mtime.is_none()
+                && s.ctime.is_none();
+            if !atime_only {
+                d.ctime = s.ctime.unwrap_or(now);
+                d.change_count += 1;
+            }
             c.put_inode(ino, &d)?;
             Ok(attr(ino, &d, c.geo))
         })
@@ -781,6 +848,115 @@ impl Fs {
                 Some(m) => Ok(Some((c.loc(m.addr)?, m.new))),
                 None => Ok(None),
             }
+        })
+    }
+
+    /// Preallocate logical blocks `first..first + count` of a regular file
+    /// (`fallocate`): holes get zeroed blocks. The file size is the
+    /// embedder's (it publishes it through [`Fs::setattr`]).
+    pub fn alloc_range(&mut self, ino: u64, first: u64, count: u64) -> Result<(), FsError> {
+        self.ready()?;
+        self.run(|c| {
+            let d = c.inode(ino)?;
+            if d.mode & mode::S_IFMT != mode::S_IFREG {
+                return Err(FsError::Inval);
+            }
+            for b in first..first.saturating_add(count) {
+                c.bmap(ino, b, Create::Data)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Punch a hole over bytes `off..off + len` of a regular file: whole
+    /// blocks in the range are freed, the covered parts of partial blocks
+    /// are zeroed on disk. Dirty cached data of the range must have been
+    /// written back first.
+    pub fn punch(&mut self, ino: u64, off: u64, len: u64) -> Result<(), FsError> {
+        self.ready()?;
+        let end = off.checked_add(len).ok_or(FsError::Inval)?;
+        self.run(|c| {
+            let d = c.inode(ino)?;
+            if d.mode & mode::S_IFMT != mode::S_IFREG {
+                return Err(FsError::Inval);
+            }
+            let bs = c.geo.block_size() as u64;
+            c.free_range(ino, off.div_ceil(bs), end / bs)?;
+            // Partial blocks at either end (one block if both are in it).
+            let mut zero = |b: u64, from: u64, to: u64| -> Result<(), FsError> {
+                if from >= to {
+                    return Ok(());
+                }
+                if let Some(m) = c.bmap(ino, b, Create::No)? {
+                    let at = c.geo.byte_off(m.addr)? + from;
+                    c.tx.zero.push((Loc::new(m.addr.disk, at), to - from));
+                }
+                Ok(())
+            };
+            let (hb, tb) = (off / bs, end / bs);
+            let (head, tail) = (!off.is_multiple_of(bs), !end.is_multiple_of(bs));
+            if head {
+                let to = if hb == tb { end % bs } else { bs };
+                zero(hb, off % bs, to)?;
+            }
+            if tail && (tb != hb || !head) {
+                zero(tb, 0, end % bs)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// `SEEK_DATA` (`data`) or `SEEK_HOLE` from logical block `from`: the
+    /// first block at or after it that is mapped, or a hole. `None` for
+    /// data past the last mapped block (holes never run out: the caller
+    /// bounds them by the file size).
+    pub fn seek_block(&mut self, ino: u64, from: u64, data: bool) -> Result<Option<u64>, FsError> {
+        self.ready()?;
+        self.run(|c| {
+            if data {
+                return Ok(c.next_mapped(ino, from)?.map(|(b, _)| b));
+            }
+            let mut b = from;
+            loop {
+                match c.next_mapped(ino, b)? {
+                    Some((m, _)) if m == b => b += 1,
+                    _ => return Ok(Some(b)),
+                }
+            }
+        })
+    }
+
+    /// Mapped extents of a regular file from logical block `from`, merged
+    /// where blocks are contiguous on disk: `(logical, loc, blocks)`, at
+    /// most `max` of them (fiemap).
+    pub fn extents(
+        &mut self,
+        ino: u64,
+        from: u64,
+        max: usize,
+    ) -> Result<Vec<(u64, Loc, u64)>, FsError> {
+        self.ready()?;
+        self.run(|c| {
+            let bs = c.geo.block_size() as u64;
+            let mut out: Vec<(u64, Loc, u64)> = Vec::new();
+            let mut b = from;
+            while let Some((l, a)) = c.next_mapped(ino, b)? {
+                let loc = c.loc(a)?;
+                let n = out.len();
+                match out.last_mut() {
+                    Some(e)
+                        if e.0 + e.2 == l
+                            && e.1.disk == loc.disk
+                            && e.1.off + e.2 * bs == loc.off =>
+                    {
+                        e.2 += 1;
+                    }
+                    _ if n == max => break,
+                    _ => out.push((l, loc, 1)),
+                }
+                b = l + 1;
+            }
+            Ok(out)
         })
     }
 

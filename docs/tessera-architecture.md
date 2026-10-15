@@ -927,6 +927,7 @@ struct RegionStats {
 
 - `fallocate(mode=0)` allocates full blocks with `UNWRITTEN` set.
 - `FALLOC_FL_PUNCH_HOLE` and `ZERO_RANGE` take `Inode(xw)` and the covering byte range, free or flag blocks, and journal.
+- Implemented: preallocation, `PUNCH_HOLE` and `ZERO_RANGE`, in chunks of 64 blocks per transaction (`kernel/vfs/file.c`). Preallocated blocks are zeroed at once instead of flagged `UNWRITTEN` (G28). `SEEK_DATA`/`SEEK_HOLE` and FIEMAP walk the block map a subtree at a time (`Ctx::next_mapped`).
 - Writeback of sequential files preallocates ahead in units of `writeBehindBlocks` (default 4 × number of disks in pool) to keep stripes contiguous.
 
 ### 9.6 ENOSPC

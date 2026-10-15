@@ -1,1 +1,4 @@
 # xfstests that do not apply to tessera (one per line, `#` comments).
+# Preallocated blocks are zeroed, not flagged unwritten (G28): the
+# fiemap output expects unwritten extents.
+generic/009

@@ -258,6 +258,16 @@ impl Cache {
     }
 
     /// Drop every clean unit; dirty ones are kept.
+    /// Forget everything, dirty units too (forced shutdown: they are lost,
+    /// journal replay restores the last commit).
+    pub fn drop_all(&mut self) {
+        self.units.clear();
+        self.bytes = 0;
+        self.dirty_bytes = 0;
+        self.fifo.clear();
+        self.wanted.clear();
+    }
+
     pub fn drop_clean(&mut self) {
         let mut bytes = 0;
         self.units.retain(|_, u| {
