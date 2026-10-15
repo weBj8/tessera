@@ -204,6 +204,8 @@ pub struct tess_statfs {
     pub block_size: u64,
     pub blocks: u64,
     pub free_blocks: u64,
+    /// Free blocks usable for file data (`f_bavail`).
+    pub avail_blocks: u64,
     pub files: u64,
 }
 
@@ -1187,6 +1189,29 @@ pub unsafe extern "C" fn tess_fs_alloc_range(
     )
 }
 
+/// Free at most `budget` blocks of a regular file at or past logical
+/// block `from`; `*done` tells whether none are left.
+///
+/// # Safety
+/// `f` must be live; `done` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_trim(
+    f: *mut tess_fs,
+    ino: u64,
+    from: u64,
+    budget: u64,
+    done: *mut bool,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    // SAFETY: caller contract.
+    result(f.fs().and_then(|x| x.trim(ino, from, budget)), |d| unsafe {
+        put(done, d)
+    })
+}
+
 /// Punch a hole over bytes `off..off + len`; dirty cached data of the
 /// range must have been written back.
 ///
@@ -1331,6 +1356,7 @@ pub unsafe extern "C" fn tess_fs_statfs(f: *mut tess_fs, out: *mut tess_statfs) 
             block_size: s.block_size,
             blocks: s.blocks,
             free_blocks: s.free_blocks,
+            avail_blocks: s.avail_blocks,
             files: s.files,
         };
         // SAFETY: caller contract.

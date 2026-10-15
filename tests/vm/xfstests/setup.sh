@@ -15,6 +15,13 @@ sed -i 's/^\t9p|fuse|tmpfs|virtiofs|afs)$/\t9p|fuse|tmpfs|virtiofs|afs|tessera)/
 sed -i 's/^\t9p|fuse|virtiofs)$/\t9p|fuse|virtiofs|tessera)/' common/rc
 grep -q 'virtiofs|afs|tessera)' common/config
 [ "$(grep -c '^	9p|fuse|virtiofs|tessera)$' common/rc)" -ge 2 ]
+# locktest: newer glibc defines F_GETDELEG without struct delegation,
+# which locktest.c only declares when F_GETDELEG is missing.
+if ! grep -q '^#if 1 /\* tessera \*/$' src/locktest.c; then
+	perl -0pi -e 's|(#define F_SETDELEG\t\(1024 \+ 16\)\n)|$1#endif\n#if 1 /* tessera */\n|' src/locktest.c
+	grep -q '^#if 1 /\* tessera \*/$' src/locktest.c
+fi
+test -x src/locktest || make -C src locktest >/dev/null
 install -m 0755 /root/xt/mkfs.tessera /root/xt/fsck.tessera /root/xt/mount.tessera /usr/bin/
 mkdir -p /etc/tessera /mnt/test /mnt/scratch
 printf 'xtest d1\nxscratch s1\n' >/etc/tessera/xfstests.map

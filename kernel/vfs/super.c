@@ -80,7 +80,7 @@ static int tess_statfs(struct dentry *d, struct kstatfs *buf)
 	buf->f_frsize = st.block_size;
 	buf->f_blocks = st.blocks;
 	buf->f_bfree = st.free_blocks;
-	buf->f_bavail = st.free_blocks;
+	buf->f_bavail = st.avail_blocks;
 	buf->f_files = st.files;
 	buf->f_ffree = 0;
 	buf->f_namelen = 255;

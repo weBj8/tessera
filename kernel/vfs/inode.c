@@ -511,6 +511,34 @@ static const char *tess_get_link(struct dentry *d, struct inode *inode,
 	return buf;
 }
 
+/* Data blocks freed per transaction when a file shrinks or goes (G26). */
+#define TESS_TRIM_BUDGET 1024
+
+/*
+ * Free the blocks of `ino` at or past logical block `from` a bounded
+ * number per transaction, so that truncating or deleting a huge file never
+ * builds one transaction bigger than the journal. Called with the mount
+ * locked (tess_meta_begin); the lock is dropped between steps.
+ */
+static int tess_trim(struct tess_sb *s, u64 ino, u64 from)
+{
+	bool done = false;
+	int err = 0;
+
+	while (!err && !done) {
+		err = TESS_RUN(s, tess_fs_trim(s->fs, ino, from,
+					       TESS_TRIM_BUDGET, &done));
+		if (!err && !done) {
+			tess_meta_end(s);
+			cond_resched();
+			err = tess_meta_begin(s, TESS_MODE_XW);
+			if (err)
+				return err;
+		}
+	}
+	return err;
+}
+
 static int tess_setattr(struct mnt_idmap *idmap, struct dentry *d,
 			struct iattr *ia)
 {
@@ -562,8 +590,14 @@ static int tess_setattr(struct mnt_idmap *idmap, struct dentry *d,
 	err = tess_meta_begin(s, TESS_MODE_XW);
 	if (err)
 		goto out;
-	err = TESS_RUN(s, tess_fs_setattr(s->fs, inode->i_ino, &sa, tess_now(),
-					  &a));
+	/* Shrinking: free the blocks past the new end in bounded steps
+	 * first (a crash meanwhile leaves holes inside the old size). */
+	if (range)
+		err = tess_trim(s, inode->i_ino,
+				DIV_ROUND_UP(ia->ia_size, s->block_size));
+	if (!err)
+		err = TESS_RUN(s, tess_fs_setattr(s->fs, inode->i_ino, &sa,
+						  tess_now(), &a));
 	tess_meta_end(s);
 	if (err)
 		goto out;
@@ -665,8 +699,12 @@ void tess_evict_inode(struct inode *inode)
 		goto fail;
 	/* Free it only if this is still the unlinked inode. */
 	err = TESS_RUN(s, tess_fs_getattr(s->fs, inode->i_ino, &a));
-	if (!err && a.generation == inode->i_generation && !a.nlink)
-		err = TESS_RUN(s, tess_fs_free_inode(s->fs, inode->i_ino));
+	if (!err && a.generation == inode->i_generation && !a.nlink) {
+		if (S_ISREG(inode->i_mode))
+			err = tess_trim(s, inode->i_ino, 0);
+		if (!err)
+			err = TESS_RUN(s, tess_fs_free_inode(s->fs, inode->i_ino));
+	}
 	else if (err == -ESTALE)
 		err = 0;	/* already freed */
 	tess_meta_end(s);

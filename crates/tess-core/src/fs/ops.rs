@@ -109,7 +109,24 @@ pub struct StatFs {
     pub block_size: u64,
     pub blocks: u64,
     pub free_blocks: u64,
+    /// Free blocks a file can still use for data: the free blocks minus
+    /// the indirect blocks mapping them would take, and a small reserve
+    /// for metadata (directories, inodes, allocation maps).
+    pub avail_blocks: u64,
     pub files: u64,
+}
+
+/// Metadata blocks kept back from `avail` (§9.6 `reservedPercent` is not
+/// implemented; this only keeps a full file system able to delete files).
+const META_RESERVE_BLOCKS: u64 = 16;
+
+/// Data blocks a writer can fill out of `free`: each needs its share of an
+/// indirect block (a level-1 block maps `ptrs_per_ind` of them; higher
+/// levels are rounded into the reserve).
+fn avail_blocks(free: u64, bs: usize) -> u64 {
+    let per = tess_format::inode::ptrs_per_ind(bs) as u64;
+    let n = free.saturating_sub(META_RESERVE_BLOCKS);
+    n.saturating_sub(n.div_ceil(per + 1))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -906,6 +923,23 @@ impl Fs {
         })
     }
 
+    /// Free at most `budget` blocks of a regular file at or past logical
+    /// block `from` (and the indirect blocks left empty). Returns whether
+    /// none are left. Truncating or freeing a big file in several such
+    /// steps keeps each transaction bounded (G26).
+    pub fn trim(&mut self, ino: u64, from: u64, budget: u64) -> Result<bool, FsError> {
+        self.ready()?;
+        self.run(|c| {
+            let d = c.inode(ino)?;
+            if d.mode & mode::S_IFMT != mode::S_IFREG || d.flags & inode::iflags::INLINE_DATA != 0 {
+                return Ok(true);
+            }
+            let mut left = budget;
+            c.free_range_budget(ino, from, u64::MAX, &mut left)?;
+            Ok(left > 0)
+        })
+    }
+
     /// `SEEK_DATA` (`data`) or `SEEK_HOLE` from logical block `from`: the
     /// first block at or after it that is mapped, or a hole. `None` for
     /// data past the last mapped block (holes never run out: the caller
@@ -982,6 +1016,7 @@ impl Fs {
             block_size: geo.block_size() as u64,
             blocks: geo.disks.iter().map(|d| d.n_blocks).sum(),
             free_blocks: self.alloc.free_blocks,
+            avail_blocks: avail_blocks(self.alloc.free_blocks, geo.block_size()),
             files: geo.max_ino(),
         })
     }

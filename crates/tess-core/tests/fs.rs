@@ -1067,3 +1067,56 @@ fn shutdown_keeps_commits_only() {
         assert!(!has(&mut fs, &mut d, "after"));
     }
 }
+
+/// Truncating or freeing a big file in budgeted steps frees everything,
+/// a bounded number of blocks per transaction.
+#[test]
+fn trim_frees_in_bounded_steps() {
+    let mut d = Disks::new(&[512 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let f = create(&mut fs, &mut d, ROOT, "big", mode::S_IFREG).unwrap();
+    let n = 3000u64;
+    drive(&mut fs, &mut d, |x| x.alloc_range(f, 0, 1000)).unwrap();
+    drive(&mut fs, &mut d, |x| x.alloc_range(f, 1000, 1000)).unwrap();
+    drive(&mut fs, &mut d, |x| x.alloc_range(f, 2000, 1000)).unwrap();
+    let free0 = fs.statfs().unwrap().free_blocks;
+    // Keep the first 500 blocks.
+    let mut steps = 0;
+    while !drive(&mut fs, &mut d, |x| x.trim(f, 500, 256)).unwrap() {
+        steps += 1;
+        let freed = fs.statfs().unwrap().free_blocks - free0;
+        assert!(freed <= 256 * steps + 64, "step {steps} freed {freed}");
+    }
+    assert!(steps >= (n - 500) / 256);
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.seek_block(f, 500, true)).unwrap(),
+        None
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.seek_block(f, 0, true)).unwrap(),
+        Some(0)
+    );
+    while !drive(&mut fs, &mut d, |x| x.trim(f, 0, 256)).unwrap() {}
+    assert_eq!(drive(&mut fs, &mut d, |x| x.getattr(f)).unwrap().blocks, 0);
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+}
+
+/// statfs' available blocks can all be filled with file data (the
+/// indirect blocks they need come out of the difference to free).
+#[test]
+fn avail_blocks_fit_in_one_file() {
+    let mut d = Disks::new(&[256 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let f = create(&mut fs, &mut d, ROOT, "fill", mode::S_IFREG).unwrap();
+    let avail = fs.statfs().unwrap().avail_blocks;
+    assert!(avail > 1000 && avail < fs.statfs().unwrap().free_blocks);
+    let mut b = 0;
+    while b < avail {
+        let n = (avail - b).min(200);
+        drive(&mut fs, &mut d, |x| x.alloc_range(f, b, n)).unwrap();
+        b += n;
+    }
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+}

@@ -227,6 +227,20 @@ impl Ctx<'_> {
     /// Free every block mapping logical blocks in `from..to`, and indirect
     /// blocks left empty (truncate, hole punching).
     pub fn free_range(&mut self, ino: u64, from: u64, to: u64) -> Result<(), FsError> {
+        let mut unlimited = u64::MAX;
+        self.free_range_budget(ino, from, to, &mut unlimited)
+    }
+
+    /// [`Self::free_range`] freeing at most `*budget` data blocks (it is
+    /// decremented); blocks past the budget stay. Returns once the budget
+    /// is spent or the range is empty.
+    pub fn free_range_budget(
+        &mut self,
+        ino: u64,
+        from: u64,
+        to: u64,
+        budget: &mut u64,
+    ) -> Result<(), FsError> {
         if from >= to {
             return Ok(());
         }
@@ -250,8 +264,11 @@ impl Ctx<'_> {
             if p.is_hole() {
                 continue;
             }
+            if *budget == 0 {
+                break;
+            }
             let r = (from, to);
-            if self.free_tree(ino, d.generation, p.addr[0], d.levels, first, r)? {
+            if self.free_tree(ino, d.generation, p.addr[0], d.levels, first, r, budget)? {
                 self.set_tail_ptr(ino, i, &BlockPtr::NULL)?;
             }
         }
@@ -259,8 +276,9 @@ impl Ctx<'_> {
     }
 
     /// Free the part of the subtree at `a` (of `level`, covering from
-    /// `first`) that maps blocks in `r.0..r.1`. Returns whether `a` itself
-    /// was freed.
+    /// `first`) that maps blocks in `r.0..r.1`, at most `*budget` data
+    /// blocks. Returns whether `a` itself was freed.
+    #[allow(clippy::too_many_arguments)]
     fn free_tree(
         &mut self,
         ino: u64,
@@ -269,11 +287,13 @@ impl Ctx<'_> {
         level: u8,
         first: u64,
         r: (u64, u64),
+        budget: &mut u64,
     ) -> Result<bool, FsError> {
         if level == 0 {
-            if first < r.0 || first >= r.1 {
+            if first < r.0 || first >= r.1 || *budget == 0 {
                 return Ok(false);
             }
+            *budget -= 1;
             self.free_block(a)?;
             self.add_nsub(ino, false)?;
             return Ok(true);
@@ -290,7 +310,8 @@ impl Ctx<'_> {
             let cf = first + j as u64 * child_span;
             if cf.saturating_add(child_span) > r.0
                 && cf < r.1
-                && self.free_tree(ino, gen_, c.addr[0], level - 1, cf, r)?
+                && *budget > 0
+                && self.free_tree(ino, gen_, c.addr[0], level - 1, cf, r, budget)?
             {
                 self.set_ptr(
                     ino,

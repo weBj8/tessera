@@ -365,6 +365,10 @@ struct tess_statfs {
   uint64_t block_size;
   uint64_t blocks;
   uint64_t free_blocks;
+  /**
+   * Free blocks usable for file data (`f_bavail`).
+   */
+  uint64_t avail_blocks;
   uint64_t files;
 };
 
@@ -855,6 +859,15 @@ int32_t tess_fs_map(struct tess_fs *f,
  * `f` must be live.
  */
 int32_t tess_fs_alloc_range(struct tess_fs *f, uint64_t ino, uint64_t first, uint64_t count);
+
+/**
+ * Free at most `budget` blocks of a regular file at or past logical
+ * block `from`; `*done` tells whether none are left.
+ *
+ * # Safety
+ * `f` must be live; `done` writable.
+ */
+int32_t tess_fs_trim(struct tess_fs *f, uint64_t ino, uint64_t from, uint64_t budget, bool *done);
 
 /**
  * Punch a hole over bytes `off..off + len`; dirty cached data of the
