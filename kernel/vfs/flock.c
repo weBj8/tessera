@@ -9,6 +9,9 @@
  * any other. A node that fails loses its locks with its tokens (§13).
  *
  * The mode pinned by a file is kept in `file->private_data`.
+ *
+ * `Open{ino}` tokens (open files, orphan reclaim) use the same revoke
+ * rule: a pinned token is kept. See tess_file_open() in vfs/file.c.
  */
 #include <linux/delay.h>
 #include <linux/filelock.h>
@@ -27,15 +30,20 @@ static uintptr_t held_mode(struct file *file)
 static void unpin(struct tess_sb *s, struct file *file)
 {
 	if (held_mode(file)) {
-		tess_tok_put(s, TESS_KEY_FLOCK, file_inode(file)->i_ino);
+		tess_tok_put_mode(s, TESS_KEY_FLOCK, file_inode(file)->i_ino,
+				  held_mode(file) - 1);
 		WRITE_ONCE(file->private_data, NULL);
 	}
 }
 
-/* Pin the Flock token of `inode` in `mode`, acquiring it if needed. */
-static int pin(struct tess_sb *s, struct inode *inode, u32 mode, bool wait)
+/*
+ * Pin the `kt` (Flock or Open) token of `ino` in `mode`, acquiring it if
+ * needed. Without `wait`, a holder that keeps it fails the call with
+ * -EWOULDBLOCK.
+ */
+int tess_pin_held(struct tess_sb *s, u32 kt, u64 ino, u32 mode, bool wait)
 {
-	u64 ino = inode->i_ino, seq;
+	u64 seq;
 	u32 got;
 	int r, err;
 
@@ -43,19 +51,18 @@ static int pin(struct tess_sb *s, struct inode *inode, u32 mode, bool wait)
 		if (READ_ONCE(s->expelled))
 			return -EIO;
 		tess_lock(s);
-		r = tess_fs_tok_pin(s->fs, TESS_KEY_FLOCK, ino, mode);
+		r = tess_fs_tok_pin(s->fs, kt, ino, mode);
 		tess_unlock(s);
 		if (r == TESS_TOK_PINNED)
 			return 0;
 		if (r < 0)
 			return r;
 		if (r != TESS_TOK_REVOKING) {
-			err = tess_tok_acquire_once(0, s->fs_id, TESS_KEY_FLOCK,
-						    ino, mode, &got, &seq);
+			err = tess_tok_acquire_once(0, s->fs_id, kt, ino,
+						    mode, &got, &seq);
 			if (!err) {
 				tess_lock(s);
-				tess_fs_tok_granted(s->fs, TESS_KEY_FLOCK, ino,
-						    got, seq);
+				tess_fs_tok_granted(s->fs, kt, ino, got, seq);
 				tess_unlock(s);
 				continue;
 			}
@@ -94,7 +101,7 @@ int tess_flock(struct file *file, int cmd, struct file_lock *fl)
 	if (held_mode(file) == mode + 1)
 		return 0;
 	unpin(s, file);
-	err = pin(s, inode, mode, wait);
+	err = tess_pin_held(s, TESS_KEY_FLOCK, inode->i_ino, mode, wait);
 	if (err) {
 		/* A fresh request: a copy of `fl` would share its wait
 		 * queue and list heads, which corrupts them. */
@@ -124,21 +131,29 @@ int tess_flock(struct file *file, int cmd, struct file_lock *fl)
 void tess_flock_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 		       u32 *kept, u64 *seq)
 {
-	u32 held = tess_fs_tok_mode(s->fs, TESS_KEY_FLOCK, q->key_ino);
+	u32 kt = q->key_type;
+	u32 held = tess_fs_tok_mode(s->fs, kt, q->key_ino);
 
-	if (tess_fs_tok_pins(s->fs, TESS_KEY_FLOCK, q->key_ino)) {
-		/* Shared locks may stay when the requester wants one too. */
-		*kept = (held == TESS_MODE_RO && q->mode == TESS_MODE_RO) ?
-			TESS_MODE_RO : held;
-		tess_fs_tok_seq(s->fs, TESS_KEY_FLOCK, q->key_ino, seq);
+	if (tess_fs_tok_pins(s->fs, kt, q->key_ino)) {
+		/*
+		 * Shared users may stay when the requester wants RO too. A
+		 * token held in XW but pinned only in RO (an earlier
+		 * exclusive use cached it) is lowered to RO.
+		 */
+		*kept = held;
+		if (q->mode == TESS_MODE_RO && held != TESS_MODE_NL &&
+		    !tess_fs_tok_xpins(s->fs, kt, q->key_ino)) {
+			*kept = TESS_MODE_RO;
+			tess_fs_tok_lower(s->fs, kt, q->key_ino, *kept);
+		}
+		tess_fs_tok_seq(s->fs, kt, q->key_ino, seq);
 		return;
 	}
-	if (tess_fs_tok_begin_revoke(s->fs, TESS_KEY_FLOCK, q->key_ino,
-				     true) < 0) {
+	if (tess_fs_tok_begin_revoke(s->fs, kt, q->key_ino, true) < 0) {
 		*kept = held;
-		tess_fs_tok_seq(s->fs, TESS_KEY_FLOCK, q->key_ino, seq);
+		tess_fs_tok_seq(s->fs, kt, q->key_ino, seq);
 		return;
 	}
 	*kept = TESS_MODE_NL;
-	tess_fs_tok_end_revoke(s->fs, TESS_KEY_FLOCK, q->key_ino, *kept, seq);
+	tess_fs_tok_end_revoke(s->fs, kt, q->key_ino, *kept, seq);
 }

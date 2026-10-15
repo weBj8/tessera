@@ -12,7 +12,7 @@
 use alloc::vec::Vec;
 
 use tess_format::Fixed;
-use tess_format::addr::{BlockPtr, DiskAddr};
+use tess_format::addr::{BlockPtr, DiskAddr, ptr_flags};
 use tess_format::block::BlockType;
 use tess_format::inode::{self, MAX_LEVELS, ptr_path, ptrs_per_ind, tail_ptr_count};
 
@@ -24,6 +24,8 @@ pub struct Mapped {
     pub addr: DiskAddr,
     /// The block was allocated by this lookup and holds no data yet.
     pub new: bool,
+    /// Preallocated and never written (`fallocate`): reads see zeroes.
+    pub unwritten: bool,
 }
 
 /// What `bmap` does with a hole.
@@ -35,6 +37,10 @@ pub enum Create {
     Data,
     /// Allocate a block the caller writes as a whole metadata unit.
     Meta,
+    /// Preallocate (`fallocate`): allocate a data block flagged
+    /// unwritten, without zeroing it. Reads see zeroes until the first
+    /// write ([`Create::Data`]) zeroes it and clears the flag.
+    Unwritten,
 }
 
 /// Where the pointer to a block lives.
@@ -190,21 +196,44 @@ impl Ctx<'_> {
             ptr = child;
         }
         if !ptr.is_hole() {
+            let unwritten = ptr.flags & ptr_flags::UNWRITTEN != 0;
+            if unwritten && matches!(create, Create::Data | Create::Meta) {
+                // First write into a preallocated block: it becomes a
+                // fresh one (zeroed, then written by the caller).
+                if create == Create::Data {
+                    self.zero_block(ptr.addr[0])?;
+                }
+                ptr.flags &= !ptr_flags::UNWRITTEN;
+                self.set_ptr(ino, d.generation, at, &ptr)?;
+                return Ok(Some(Mapped {
+                    addr: ptr.addr[0],
+                    new: true,
+                    unwritten: false,
+                }));
+            }
             return Ok(Some(Mapped {
                 addr: ptr.addr[0],
                 new: false,
+                unwritten,
             }));
         }
         if !alloc {
             return Ok(None);
         }
         let a = self.alloc_block()?;
-        if create == Create::Data {
-            self.zero_block(a)?;
+        let mut p = full_ptr(self.geo, a);
+        match create {
+            Create::Data => self.zero_block(a)?,
+            Create::Unwritten => p.flags |= ptr_flags::UNWRITTEN,
+            Create::Meta | Create::No => {}
         }
-        self.set_ptr(ino, d.generation, at, &full_ptr(self.geo, a))?;
+        self.set_ptr(ino, d.generation, at, &p)?;
         self.add_nsub(ino, true)?;
-        Ok(Some(Mapped { addr: a, new: true }))
+        Ok(Some(Mapped {
+            addr: a,
+            new: create != Create::Unwritten,
+            unwritten: create == Create::Unwritten,
+        }))
     }
 
     fn add_nsub(&mut self, ino: u64, grow: bool) -> Result<(), FsError> {
@@ -338,7 +367,13 @@ impl Ctx<'_> {
 
     /// The first mapped logical block `>= from` of `ino` and its address,
     /// skipping holes a subtree at a time (`SEEK_DATA`, fiemap).
-    pub fn next_mapped(&mut self, ino: u64, from: u64) -> Result<Option<(u64, DiskAddr)>, FsError> {
+    /// The first mapped logical block at or after `from`: `(logical,
+    /// address, unwritten)`.
+    pub fn next_mapped(
+        &mut self,
+        ino: u64,
+        from: u64,
+    ) -> Result<Option<(u64, DiskAddr, bool)>, FsError> {
         let d = self.inode(ino)?;
         if d.flags & inode::iflags::INLINE_DATA != 0 {
             return Ok(None);
@@ -356,9 +391,7 @@ impl Ctx<'_> {
             if p.is_hole() {
                 continue;
             }
-            if let Some(m) =
-                self.next_in_tree(ino, d.generation, p.addr[0], d.levels, first, from)?
-            {
+            if let Some(m) = self.next_in_tree(ino, d.generation, &p, d.levels, first, from)? {
                 return Ok(Some(m));
             }
         }
@@ -369,13 +402,15 @@ impl Ctx<'_> {
         &mut self,
         ino: u64,
         gen_: u32,
-        a: DiskAddr,
+        p: &BlockPtr,
         level: u8,
         first: u64,
         from: u64,
-    ) -> Result<Option<(u64, DiskAddr)>, FsError> {
+    ) -> Result<Option<(u64, DiskAddr, bool)>, FsError> {
+        let a = p.addr[0];
         if level == 0 {
-            return Ok((first >= from).then_some((first, a)));
+            let unwritten = p.flags & ptr_flags::UNWRITTEN != 0;
+            return Ok((first >= from).then_some((first, a, unwritten)));
         }
         let per = self.per_ind();
         let child_span = span(per as u64, level - 1).ok_or(FsError::Corrupt)?;
@@ -386,7 +421,7 @@ impl Ctx<'_> {
             if c.is_hole() || cf.saturating_add(child_span) <= from {
                 continue;
             }
-            if let Some(m) = self.next_in_tree(ino, gen_, c.addr[0], level - 1, cf, from)? {
+            if let Some(m) = self.next_in_tree(ino, gen_, c, level - 1, cf, from)? {
                 return Ok(Some(m));
             }
         }

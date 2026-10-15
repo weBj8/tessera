@@ -116,6 +116,12 @@
 #define TESS_KEY_FLOCK 9
 
 /**
+ * File `ino` is open on this node (`RO`, pinned) or is being freed
+ * (`XW`) (§9.3).
+ */
+#define TESS_KEY_OPEN 10
+
+/**
  * Token modes.
  */
 #define TESS_MODE_NL 0
@@ -348,6 +354,10 @@ struct tess_extent {
   uint64_t off;
   uint64_t count;
   uint32_t disk;
+  /**
+   * Preallocated, never written (reads see zeroes).
+   */
+  bool unwritten;
 };
 
 struct tess_dirent {
@@ -764,7 +774,7 @@ int32_t tess_fs_unlink(struct tess_fs *f,
                        struct tess_attr *out);
 
 /**
- * Rename (`flags`: `RENAME_NOREPLACE`/`RENAME_EXCHANGE`). If an inode
+ * Rename (`flags`: `RENAME_NOREPLACE`/`RENAME_EXCHANGE`/`RENAME_WHITEOUT`). If an inode
  * was replaced, `victim` receives its attributes with the new link count
  * and the return value is [`TESS_RENAME_REPLACED`]; else 0.
  *
@@ -869,6 +879,15 @@ int32_t tess_fs_map(struct tess_fs *f,
  * `f` must be live.
  */
 int32_t tess_fs_alloc_range(struct tess_fs *f, uint64_t ino, uint64_t first, uint64_t count);
+
+/**
+ * Up to `max` orphan inode numbers at or after `from` into `out`, their
+ * number in `*n`.
+ *
+ * # Safety
+ * `f` must be live; `out` writable for `max` entries, `n` writable.
+ */
+int32_t tess_fs_orphans(struct tess_fs *f, uint64_t from, uint64_t *out, uint32_t max, uint32_t *n);
 
 /**
  * Free at most `budget` blocks of a regular file at or past logical
@@ -1042,6 +1061,30 @@ bool tess_key_is_meta(uint32_t key_type);
  * `f` must be live; `seq` writable.
  */
 void tess_fs_tok_seq(struct tess_fs *f, uint32_t key_type, uint64_t ino, uint64_t *seq);
+
+/**
+ * Release a pin taken by [`tess_fs_tok_pin`] in `mode`.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+void tess_fs_tok_unpin_mode(struct tess_fs *f, uint32_t key_type, uint64_t ino, uint32_t m);
+
+/**
+ * Pins of a token taken in `XW`.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint32_t tess_fs_tok_xpins(struct tess_fs *f, uint32_t key_type, uint64_t ino);
+
+/**
+ * Lower a pinned token kept in `m` by a revoke reply.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+void tess_fs_tok_lower(struct tess_fs *f, uint32_t key_type, uint64_t ino, uint32_t m);
 
 /**
  * Local pins of a token (a held `flock` pins its token).

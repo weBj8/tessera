@@ -999,11 +999,25 @@ fn punch_seek_extents_and_prealloc() {
     // Preallocate the hole and a block far past the end.
     drive(&mut fs, &mut d, |x| x.alloc_range(f, 1, 1)).unwrap();
     drive(&mut fs, &mut d, |x| x.alloc_range(f, 1000, 2)).unwrap();
-    let (l1, _) = drive(&mut fs, &mut d, |x| x.map(f, 1, false))
+    // Preallocated blocks are unwritten: holes to readers, zeroed (and
+    // reported fresh) on their first write.
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.map(f, 1, false)).unwrap(),
+        None
+    );
+    let (l1, fresh) = drive(&mut fs, &mut d, |x| x.map(f, 1, true))
         .unwrap()
         .unwrap();
+    assert!(fresh);
     drive(&mut fs, &mut d, |x| x.sync()).unwrap();
     assert!(d.read(l1, bs as usize).iter().all(|&x| x == 0));
+    assert!(
+        drive(&mut fs, &mut d, |x| x.map(f, 1, false))
+            .unwrap()
+            .is_some()
+    );
+    let e = drive(&mut fs, &mut d, |x| x.extents(f, 1000, 16)).unwrap();
+    assert!(e.iter().all(|x| x.3), "{e:?}");
     assert_eq!(seek(&mut fs, &mut d, 4, true), Some(1000));
     assert_eq!(seek(&mut fs, &mut d, 1000, false), Some(1002));
     let e = drive(&mut fs, &mut d, |x| x.extents(f, 0, 16)).unwrap();
@@ -1150,4 +1164,105 @@ fn fsck_finishes_with_more_metadata_than_cache() {
     let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(r.clean(), "{:?}", r.problems);
     assert!(r.inodes >= 200);
+}
+
+/// `RENAME_WHITEOUT` leaves a character device 0:0 under the old name in
+/// the same transaction; it does not combine with `RENAME_EXCHANGE`.
+#[test]
+fn rename_whiteout() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG | 0o644).unwrap();
+    rename(
+        &mut fs,
+        &mut d,
+        ROOT,
+        "f",
+        ROOT,
+        "g",
+        rename_flags::WHITEOUT,
+    )
+    .unwrap();
+    assert_eq!(ino_of(&mut fs, &mut d, ROOT, "g"), Some(f));
+    let w = drive(&mut fs, &mut d, |x| x.lookup(ROOT, b"f"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (w.mode & mode::S_IFMT, w.rdev, w.nlink),
+        (mode::S_IFCHR, 0, 1)
+    );
+    assert_eq!(
+        rename(
+            &mut fs,
+            &mut d,
+            ROOT,
+            "g",
+            ROOT,
+            "f",
+            rename_flags::WHITEOUT | rename_flags::EXCHANGE
+        ),
+        Err(FsError::Inval)
+    );
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    drop(fs);
+    let mut fs = d.mount(id, 0);
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+}
+
+/// The last unlink makes an inode an orphan (flagged in the inode maps,
+/// never reused) until it is freed; `O_TMPFILE` files are orphans until
+/// linked. fsck counts orphans, and frees them with repair.
+#[test]
+fn orphans_are_tracked_until_freed() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let a = create(&mut fs, &mut d, ROOT, "a", mode::S_IFREG | 0o644).unwrap();
+    let b = create(&mut fs, &mut d, ROOT, "b", mode::S_IFREG | 0o644).unwrap();
+    let n = NewInode {
+        mode: mode::S_IFREG | 0o600,
+        ..NewInode::default()
+    };
+    let t = drive(&mut fs, &mut d, |x| x.create_tmp(ROOT, n, now()))
+        .unwrap()
+        .ino;
+    let t2 = drive(&mut fs, &mut d, |x| x.create_tmp(ROOT, n, now()))
+        .unwrap()
+        .ino;
+    drive(&mut fs, &mut d, |x| x.unlink(ROOT, b"a", false, now())).unwrap();
+    let mut o = drive(&mut fs, &mut d, |x| x.orphans(0, 16)).unwrap();
+    o.sort_unstable();
+    assert_eq!(o, vec![a, t, t2]);
+    // Linking the temporary file adopts it; batches resume after `from`.
+    drive(&mut fs, &mut d, |x| x.link(t, ROOT, b"t", now())).unwrap();
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.orphans(a + 1, 16)).unwrap(),
+        vec![t2]
+    );
+    // A new file never reuses an orphan's number.
+    let c = create(&mut fs, &mut d, ROOT, "c", mode::S_IFREG).unwrap();
+    assert!(![a, t2].contains(&c));
+    drive(&mut fs, &mut d, |x| x.free_inode(t2)).unwrap();
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.orphans(0, 16)).unwrap(),
+        vec![a]
+    );
+    let _ = b;
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    drop(fs);
+    let mut fs = d.mount(id, 0);
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+    assert_eq!(r.orphans, 1);
+    let r = drive(&mut fs, &mut d, |x| x.fsck(true)).unwrap();
+    assert_eq!((r.orphans, r.repaired), (1, 1));
+    assert!(
+        drive(&mut fs, &mut d, |x| x.orphans(0, 16))
+            .unwrap()
+            .is_empty()
+    );
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean() && r.orphans == 0, "{:?}", r.problems);
 }

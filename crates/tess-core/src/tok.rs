@@ -378,6 +378,9 @@ struct Held {
     seq: u64,
     /// Local users that must finish before a revoke proceeds (§8.2.3).
     pins: u32,
+    /// Pins that need `Xw` (taken with [`TokClient::pin`] in `Xw`): a
+    /// pinned token held in `Xw` with none of them may be lowered to `Ro`.
+    xpins: u32,
     revoking: bool,
     /// Granted and not used yet: a revoke waits a moment so the requester
     /// that asked for it gets to use it once (anti-livelock).
@@ -437,6 +440,9 @@ impl TokClient {
             Some(h) if h.revoking => Pin::Revoking,
             Some(h) if covers(h.mode, mode) => {
                 h.pins += 1;
+                if mode == Mode::Xw {
+                    h.xpins += 1;
+                }
                 h.fresh = false;
                 Pin::Pinned
             }
@@ -447,6 +453,31 @@ impl TokClient {
     pub fn unpin(&mut self, key: &TokenKey) {
         if let Some(h) = self.toks.get_mut(key) {
             h.pins = h.pins.saturating_sub(1);
+        }
+    }
+
+    /// Release a pin taken in `mode`.
+    pub fn unpin_mode(&mut self, key: &TokenKey, mode: Mode) {
+        if let Some(h) = self.toks.get_mut(key) {
+            h.pins = h.pins.saturating_sub(1);
+            if mode == Mode::Xw {
+                h.xpins = h.xpins.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Pins of `key` that need `Xw`.
+    pub fn xpins(&self, key: &TokenKey) -> u32 {
+        self.toks.get(key).map_or(0, |h| h.xpins)
+    }
+
+    /// Lower the held mode of a pinned token whose holder answers a
+    /// revoke keeping `mode` (the reply tells the server).
+    pub fn lower(&mut self, key: &TokenKey, mode: Mode) {
+        if let Some(h) = self.toks.get_mut(key)
+            && !covers(mode, h.mode)
+        {
+            h.mode = mode;
         }
     }
 
@@ -465,6 +496,7 @@ impl TokClient {
             mode: Mode::Nl,
             seq: 0,
             pins: 0,
+            xpins: 0,
             revoking: false,
             fresh: false,
         });
@@ -731,7 +763,7 @@ impl Acquire {
                 // the requester waits or fails (`EWOULDBLOCK`).
                 (TessErr::Ok, Some(Body::TokRevokeReply(rep)))
                     if rep.key == self.key
-                        && matches!(self.key, TokenKey::Flock { .. })
+                        && self.key.is_held_by_users()
                         && !compatible(rep.kept_mode, self.mode) =>
                 {
                     refused = true;
@@ -910,5 +942,22 @@ mod tests {
         let mut ts = TokServer::new();
         ts.relinquish(FS, 1, &c.take_all());
         assert_eq!(c.mode(&META), Mode::Nl);
+    }
+
+    #[test]
+    fn xw_pins_are_counted_and_ro_pins_lower() {
+        let mut c = TokClient::new();
+        c.granted(META, Mode::Xw, 1);
+        assert_eq!(c.pin(&META, Mode::Xw), Pin::Pinned);
+        assert_eq!(c.pin(&META, Mode::Ro), Pin::Pinned);
+        assert_eq!((c.pins(&META), c.xpins(&META)), (2, 1));
+        c.unpin_mode(&META, Mode::Xw);
+        assert_eq!((c.pins(&META), c.xpins(&META)), (1, 0));
+        // Pinned only in Ro: a revoke reply keeping Ro lowers the mode.
+        c.lower(&META, Mode::Ro);
+        assert_eq!(c.mode(&META), Mode::Ro);
+        c.lower(&META, Mode::Xw);
+        assert_eq!(c.mode(&META), Mode::Ro, "never raised");
+        assert_eq!(c.pin(&META, Mode::Xw), Pin::Acquire);
     }
 }

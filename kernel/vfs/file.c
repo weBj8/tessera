@@ -711,6 +711,8 @@ int tess_fiemap(struct inode *inode, struct fiemap_extent_info *fi, u64 start,
 			/* The last extent of the file. */
 			if (n < TESS_FIEMAP_BATCH && i == n - 1)
 				fl = FIEMAP_EXTENT_LAST;
+			if (ex[i].unwritten)
+				fl |= FIEMAP_EXTENT_UNWRITTEN;
 			/* Physical address: disk << 48 | byte offset
 			 * (§D.12). */
 			err = fiemap_fill_next_extent(fi, l,
@@ -742,14 +744,45 @@ const struct address_space_operations tess_aops = {
 	.migrate_folio = filemap_migrate_folio,
 };
 
+/*
+ * Opening pins the file's Open token in RO until the release: a node
+ * that unlinks the last name frees the file only when no node has it
+ * open (§9.3); the last node to close it does otherwise.
+ */
 static int tess_file_open(struct inode *inode, struct file *file)
 {
+	int err;
+
 	file->f_mode |= FMODE_CAN_ODIRECT;
-	return generic_file_open(inode, file);
+	err = generic_file_open(inode, file);
+	if (err)
+		return err;
+	err = tess_pin_held(TESS_SB(inode->i_sb), TESS_KEY_OPEN, inode->i_ino,
+			    TESS_MODE_RO, true);
+	if (!err)
+		atomic_inc(&TESS_I(inode)->opens);
+	return err;
+}
+
+/*
+ * The last close on this node of a file unlinked elsewhere: drop the
+ * stale link count, so the dentry goes (tess_dops.d_delete) and
+ * evict_inode frees the file unless another node still has it open.
+ */
+static int tess_file_release(struct inode *inode, struct file *file)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+
+	tess_tok_put(s, TESS_KEY_OPEN, inode->i_ino);
+	if (atomic_dec_and_test(&TESS_I(inode)->opens) && inode->i_nlink &&
+	    !READ_ONCE(s->expelled) && tess_refresh(inode) == -ESTALE)
+		clear_nlink(inode);
+	return 0;
 }
 
 const struct file_operations tess_file_fops = {
 	.open = tess_file_open,
+	.release = tess_file_release,
 	.unlocked_ioctl = tess_ioctl,
 	.llseek = tess_llseek,
 	.fallocate = tess_fallocate,

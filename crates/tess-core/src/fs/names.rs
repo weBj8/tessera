@@ -155,6 +155,10 @@ impl Ctx<'_> {
         };
         t.ctime = now;
         self.put_inode(tino, &t)?;
+        if t.nlink == 0 {
+            self.set_orphan(tino, true)?;
+            t = self.inode(tino)?;
+        }
         if t.is_dir() {
             self.touch_dir(ddir, -1, now)?;
         }
@@ -208,12 +212,36 @@ impl Fs {
         self.ready()?;
         check_name(sname)?;
         check_name(dname)?;
-        if flags & !(rename_flags::NOREPLACE | rename_flags::EXCHANGE) != 0
-            || flags & rename_flags::NOREPLACE != 0 && flags & rename_flags::EXCHANGE != 0
+        let all = rename_flags::NOREPLACE | rename_flags::EXCHANGE | rename_flags::WHITEOUT;
+        if flags & !all != 0
+            || flags & rename_flags::EXCHANGE != 0
+                && flags & (rename_flags::NOREPLACE | rename_flags::WHITEOUT) != 0
         {
             return Err(FsError::Inval);
         }
-        self.run(|c| c.rename(sdir, sname, ddir, dname, flags, now))
+        self.run(|c| {
+            let r = c.rename(
+                sdir,
+                sname,
+                ddir,
+                dname,
+                flags & !rename_flags::WHITEOUT,
+                now,
+            )?;
+            if flags & rename_flags::WHITEOUT != 0 {
+                // Overlayfs: a whiteout (character device 0:0) takes the
+                // old name in the same transaction.
+                let src = c.inode(sdir)?;
+                let n = crate::fs::NewInode {
+                    mode: mode::S_IFCHR,
+                    uid: whiteout_owner(&src).0,
+                    gid: whiteout_owner(&src).1,
+                    rdev: 0,
+                };
+                super::ops::create_in(c, sdir, sname, n, now)?;
+            }
+            Ok(r)
+        })
     }
 
     /// Add the name `dname` in `ddir` for the existing inode `ino`.
@@ -237,6 +265,11 @@ impl Fs {
             c.dir_insert(ddir, dname, ino, d.generation, ftype_of(d.mode))?;
             c.touch_dir(ddir, 0, now)?;
             d = c.inode(ino)?;
+            if d.nlink == 0 {
+                // An O_TMPFILE file gets its first name.
+                c.set_orphan(ino, false)?;
+                d = c.inode(ino)?;
+            }
             d.nlink += 1;
             d.ctime = now;
             d.change_count += 1;
@@ -346,4 +379,10 @@ impl Fs {
 
 fn symlink_io_len(n: usize) -> usize {
     n.div_ceil(SYMLINK_IO_ALIGN).max(1) * SYMLINK_IO_ALIGN
+}
+
+/// Owner of a whiteout: the source directory's (the VFS checked that the
+/// caller may write there; overlayfs does not look at it).
+fn whiteout_owner(d: &tess_format::inode::DiskInode) -> (u32, u32) {
+    (d.uid, d.gid)
 }

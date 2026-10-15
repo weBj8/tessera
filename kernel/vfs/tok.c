@@ -71,6 +71,13 @@ void tess_tok_put(struct tess_sb *s, u32 key_type, u64 ino)
 	tess_unlock(s);
 }
 
+void tess_tok_put_mode(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
+{
+	tess_lock(s);
+	tess_fs_tok_unpin_mode(s->fs, key_type, ino, mode);
+	tess_unlock(s);
+}
+
 /*
  * The metadata tokens of one operation (TESS_RUN). The core asks for them
  * one at a time and the operation restarts after each. They are kept
@@ -317,7 +324,7 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 	bool forget = false;
 	int err = 0;
 
-	if (q->key_type == TESS_KEY_FLOCK) {
+	if (q->key_type == TESS_KEY_FLOCK || q->key_type == TESS_KEY_OPEN) {
 		tess_lock(s);
 		tess_flock_revoke(s, q, kept, seq);
 		tess_unlock(s);
@@ -419,6 +426,15 @@ static int tess_d_revalidate(struct inode *dir, const struct qstr *name,
 	return valid;
 }
 
+/* An unlinked inode is not kept in the dcache: its last dput evicts it. */
+static int tess_d_delete(const struct dentry *d)
+{
+	struct inode *inode = d_inode(d);
+
+	return inode && !inode->i_nlink;
+}
+
 const struct dentry_operations tess_dops = {
 	.d_revalidate = tess_d_revalidate,
+	.d_delete = tess_d_delete,
 };

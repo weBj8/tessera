@@ -555,8 +555,8 @@ fn run(cli: Cli) -> Res {
                 println!("... {} more", r.n_problems - r.problems.len() as u64);
             }
             println!(
-                "{} inodes, {} directories, {} blocks: {} problems, {} repaired",
-                r.inodes, r.dirs, r.blocks, r.n_problems, r.repaired
+                "{} inodes, {} directories, {} blocks: {} problems, {} repaired, {} orphans",
+                r.inodes, r.dirs, r.blocks, r.n_problems, r.repaired, r.orphans
             );
             if r.n_problems > 0 && !repair {
                 std::process::exit(1);

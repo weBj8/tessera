@@ -28,6 +28,10 @@ pub struct Report {
     pub inodes: u64,
     pub dirs: u64,
     pub blocks: u64,
+    /// Orphans: inodes without links still allocated (open somewhere
+    /// when unlinked, or left by a crash). Freed by the next mount; with
+    /// `repair` (the check runs unmounted) right away.
+    pub orphans: u64,
     /// Every problem found, one line each.
     pub problems: Vec<String>,
     /// Problems fixed (with `repair`).
@@ -243,6 +247,12 @@ impl Fs {
         // 3. Link counts and unreachable inodes.
         for (&ino, i) in &inos {
             let (want, have) = (i.links, i.d.nlink);
+            let orphan = i.d.flags & tess_format::inode::iflags::ORPHAN != 0;
+            if want == 0 && have == 0 && orphan && i.state == InoState::UsedFlagged {
+                r.orphans += 1;
+                fixes.push(Fix::FreeInode(ino, i.d));
+                continue;
+            }
             if want == 0 {
                 r.problems.push(format!(
                     "inode {ino}: not linked from any directory (nlink {have})"

@@ -131,6 +131,13 @@ pub enum TokenKey {
     InodeObj {
         ino: Ino,
     },
+    /// The file is open on the holder (`Ro`, pinned while it is), or the
+    /// holder frees it once unlinked (`Xw`): a pinned `Ro` is kept on
+    /// revoke, so an unlinked file is freed by the last node to close it
+    /// (§9.3 orphan step).
+    Open {
+        ino: Ino,
+    },
 }
 
 impl TokenKey {
@@ -139,6 +146,11 @@ impl TokenKey {
     }
     pub fn is_range(&self) -> bool {
         matches!(self, Self::Range { .. })
+    }
+    /// Keys whose pinned holders keep them when revoked (the requester
+    /// is refused instead): locks and open files.
+    pub fn is_held_by_users(&self) -> bool {
+        matches!(self, Self::Flock { .. } | Self::Open { .. })
     }
 }
 

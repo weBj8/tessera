@@ -187,6 +187,8 @@ struct tess_inode {
 	 * the core yet). Cleared when the token is revoked.
 	 */
 	bool size_valid;
+	/* Open files of this inode on this node (each pins Open{ino} RO). */
+	atomic_t opens;
 };
 
 static inline struct tess_inode *TESS_I(struct inode *inode)
@@ -260,6 +262,12 @@ static inline struct tess_ts tess_now(void)
  * `mode`, acquiring it first; no lock may be held. */
 int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode);
 void tess_tok_put(struct tess_sb *s, u32 key_type, u64 ino);
+/* Release a Flock/Open pin taken in `mode` by tess_pin_held(). */
+void tess_tok_put_mode(struct tess_sb *s, u32 key_type, u64 ino, u32 mode);
+/* Pin a Flock/Open token; a holder that keeps it fails it without wait. */
+int tess_pin_held(struct tess_sb *s, u32 kt, u64 ino, u32 mode, bool wait);
+/* Free orphans nobody has open (mount, §9.3). */
+void tess_reclaim_orphans(struct tess_sb *s);
 /* Metadata token pinned and the mount locked, or an error. */
 /*
  * Acquire the metadata token the last core call asked for; called with the
@@ -308,6 +316,7 @@ void tess_mount_put(struct tess_sb *s);
 void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 			u32 *kept, u64 *seq);
 extern const struct dentry_operations tess_dops;
+extern const struct export_operations tess_export_ops;
 
 /* blk/disk.c */
 int tess_bdev_rw(struct block_device *bdev, u64 off, void *buf, size_t len,

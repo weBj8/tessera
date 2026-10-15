@@ -381,6 +381,8 @@ pub struct FsckReport {
     /// `problems`.
     pub n_problems: u64,
     pub problems: Vec<Bytes>,
+    /// Orphans found (freed with `repair`).
+    pub orphans: u64,
 }
 
 /// Quota limits of one id (0 = none, §17).

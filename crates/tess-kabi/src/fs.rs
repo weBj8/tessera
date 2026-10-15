@@ -185,6 +185,8 @@ pub struct tess_extent {
     pub off: u64,
     pub count: u64,
     pub disk: u32,
+    /// Preallocated, never written (reads see zeroes).
+    pub unwritten: bool,
 }
 
 #[repr(C)]
@@ -960,7 +962,7 @@ pub unsafe extern "C" fn tess_fs_unlink(
 /// [`TESS_NEED_IO`]).
 pub const TESS_RENAME_REPLACED: i32 = 2;
 
-/// Rename (`flags`: `RENAME_NOREPLACE`/`RENAME_EXCHANGE`). If an inode
+/// Rename (`flags`: `RENAME_NOREPLACE`/`RENAME_EXCHANGE`/`RENAME_WHITEOUT`). If an inode
 /// was replaced, `victim` receives its attributes with the new link count
 /// and the return value is [`TESS_RENAME_REPLACED`]; else 0.
 ///
@@ -1189,6 +1191,36 @@ pub unsafe extern "C" fn tess_fs_alloc_range(
     )
 }
 
+/// Up to `max` orphan inode numbers at or after `from` into `out`, their
+/// number in `*n`.
+///
+/// # Safety
+/// `f` must be live; `out` writable for `max` entries, `n` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_orphans(
+    f: *mut tess_fs,
+    from: u64,
+    out: *mut u64,
+    max: u32,
+    n: *mut u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    if out.is_null() {
+        return TESS_EINVAL;
+    }
+    result(f.fs().and_then(|x| x.orphans(from, max as usize)), |v| {
+        for (i, ino) in v.iter().enumerate() {
+            // SAFETY: caller contract: `i < max`.
+            unsafe { out.add(i).write(*ino) };
+        }
+        // SAFETY: caller contract.
+        unsafe { put(n, v.len() as u32) };
+    })
+}
+
 /// Free at most `budget` blocks of a regular file at or past logical
 /// block `from`; `*done` tells whether none are left.
 ///
@@ -1275,7 +1307,7 @@ pub unsafe extern "C" fn tess_fs_extents(
     }
     match f.fs().and_then(|x| x.extents(ino, from, max as usize)) {
         Ok(v) => {
-            for (i, (l, loc, n)) in v.iter().enumerate() {
+            for (i, (l, loc, n, uw)) in v.iter().enumerate() {
                 // SAFETY: caller contract: `i < max`.
                 unsafe {
                     out.add(i).write(tess_extent {
@@ -1283,6 +1315,7 @@ pub unsafe extern "C" fn tess_fs_extents(
                         off: loc.off,
                         count: *n,
                         disk: loc.disk,
+                        unwritten: *uw,
                     });
                 }
             }
@@ -1522,8 +1555,7 @@ pub unsafe extern "C" fn tess_fs_want_tok(
 pub unsafe extern "C" fn tess_fs_tok_used(f: *mut tess_fs) {
     // SAFETY: caller contract.
     if let Some(f) = unsafe { fs(f) } {
-        f.tok
-            .used(|k| !k.is_range() && !matches!(k, tess_proto::types::TokenKey::Flock { .. }));
+        f.tok.used(|k| !k.is_range() && !k.is_held_by_users());
     }
 }
 
@@ -1562,7 +1594,9 @@ pub unsafe extern "C" fn tess_node_tok_report_none(n: *mut tess_node, from: u32,
 /// token).
 #[unsafe(no_mangle)]
 pub extern "C" fn tess_key_is_meta(key_type: u32) -> bool {
-    key_type != crate::TESS_KEY_RANGE && key_type != crate::TESS_KEY_FLOCK
+    key_type != crate::TESS_KEY_RANGE
+        && key_type != crate::TESS_KEY_FLOCK
+        && key_type != crate::TESS_KEY_OPEN
 }
 
 /// Grant sequence of a held token (the `seq` of a revoke reply that keeps
@@ -1576,6 +1610,43 @@ pub unsafe extern "C" fn tess_fs_tok_seq(f: *mut tess_fs, key_type: u32, ino: u6
     if let (Some(f), Some(k)) = (unsafe { fs(f) }, key(key_type, ino)) {
         // SAFETY: caller contract.
         unsafe { put(seq, f.tok.seq(&k)) };
+    }
+}
+
+/// Release a pin taken by [`tess_fs_tok_pin`] in `mode`.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_unpin_mode(f: *mut tess_fs, key_type: u32, ino: u64, m: u32) {
+    // SAFETY: caller contract.
+    if let (Some(f), Some(k), Some(m)) = (unsafe { fs(f) }, key(key_type, ino), mode(m)) {
+        f.tok.unpin_mode(&k, m);
+    }
+}
+
+/// Pins of a token taken in `XW`.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_xpins(f: *mut tess_fs, key_type: u32, ino: u64) -> u32 {
+    // SAFETY: caller contract.
+    match (unsafe { fs(f) }, key(key_type, ino)) {
+        (Some(f), Some(k)) => f.tok.xpins(&k),
+        _ => 0,
+    }
+}
+
+/// Lower a pinned token kept in `m` by a revoke reply.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_lower(f: *mut tess_fs, key_type: u32, ino: u64, m: u32) {
+    // SAFETY: caller contract.
+    if let (Some(f), Some(k), Some(m)) = (unsafe { fs(f) }, key(key_type, ino), mode(m)) {
+        f.tok.lower(&k, m);
     }
 }
 
@@ -1982,6 +2053,7 @@ pub unsafe extern "C" fn tess_fs_fsck_report(f: *mut tess_fs, out: *mut u8, cap:
             .take(tess_proto::ctl::MAX_FSCK_LINES)
             .map(|p| tess_proto::wire::Bytes(p.as_bytes().to_vec()))
             .collect(),
+        orphans: r.orphans,
     };
     let Ok(b) = rep.to_vec() else {
         return TESS_EINVAL;

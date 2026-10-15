@@ -257,12 +257,13 @@ fn run(cli: Cli) -> Res {
                 println!("{p}");
             }
             println!(
-                "{} inodes, {} directories, {} blocks: {} problems, {} repaired",
+                "{} inodes, {} directories, {} blocks: {} problems, {} repaired, {} orphans",
                 r.inodes,
                 r.dirs,
                 r.blocks,
                 r.problems.len(),
-                r.repaired
+                r.repaired,
+                r.orphans
             );
             set.drive(&mut fs, |f| f.unmount(now()))?;
             if !r.clean() && !repair {

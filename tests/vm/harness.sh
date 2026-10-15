@@ -202,6 +202,15 @@ single() {
 	vm "$v" "tess fs mount fs1 $mnt && df -h $mnt && grep $mnt /proc/mounts"
 	fsops "$v" write $mnt
 	fsops "$v" verify $mnt
+	log "preallocation reads zeroes, fiemap reports it unwritten"
+	vfsx_build "$v"
+	vm "$v" "set -e; fallocate -l 8M $mnt/pre && cmp -n 8388608 $mnt/pre /dev/zero
+		filefrag -v $mnt/pre | grep -q unwritten
+		printf x | dd of=$mnt/pre bs=1 seek=4096 conv=notrunc status=none && sync
+		echo 3 >/proc/sys/vm/drop_caches
+		[ \$(dd if=$mnt/pre bs=1 skip=4096 count=1 status=none) = x ]
+		cmp -n 4096 $mnt/pre /dev/zero && cmp -i 4097 -n 1000000 $mnt/pre /dev/zero
+		rm $mnt/pre"
 	log "umount + remount"
 	vm "$v" "umount $mnt && tess fs mount fs1 $mnt"
 	fsops "$v" verify $mnt
@@ -281,8 +290,15 @@ fs3_up() {
 		ssh "$HOST" "incus file push -q /dev/stdin $v/root/clusterops.sh" <"$ROOT/tests/vm/clusterops.sh"
 		ssh "$HOST" "incus file push -q /dev/stdin $v/root/mmapw.c" <"$ROOT/tests/vm/mmapw.c"
 		vm "$v" "gcc -O2 -Wall -o /root/mmapw /root/mmapw.c"
+		vfsx_build "$v"
 		vm "$v" "tess fs mount fs3 $m && df $m"
 	done
+}
+
+# Build tests/vm/vfsx.c (file handles, whiteouts) on VM $1.
+vfsx_build() {
+	ssh "$HOST" "incus file push -q /dev/stdin $1/root/vfsx.c" <"$ROOT/tests/vm/vfsx.c"
+	vm "$1" "gcc -O2 -Wall -o /root/vfsx /root/vfsx.c"
 }
 
 cluster() {
@@ -406,6 +422,41 @@ cluster() {
 	[ "$(grep -c ' l ' "$LOGS/cluster.tree")" -eq $((2 * ${#VMS[@]})) ]
 	same ls $m >"$LOGS/cluster.ls"
 
+	log "file handles (NFS export) made on one node open on the others"
+	vm "${VMS[0]}" "echo handle-payload >$m/fh && sync"
+	local fh
+	fh=$(vm "${VMS[0]}" "/root/vfsx handle $m/fh")
+	for v in "${VMS[@]}"; do
+		[ "$(vm "$v" "echo 3 >/proc/sys/vm/drop_caches; /root/vfsx open $m $fh")" = handle-payload ]
+	done
+	vm "${VMS[1]}" "rm $m/fh"
+	for v in "${VMS[@]}"; do
+		[ "$(vm "$v" "/root/vfsx open $m $fh")" = ESTALE ]
+	done
+	log "a file unlinked on one node stays readable where it is open, then is freed"
+	vm "${VMS[0]}" "dd if=/dev/urandom of=$m/held bs=1M count=64 status=none && sync"
+	sha=$(vm "${VMS[0]}" "sha256sum <$m/held")
+	vm "${VMS[0]}" "exec 3<$m/held; touch /root/held.go; while [ -e /root/held.go ]; do sleep 0.2; done; sha256sum <&3 >/root/held.sha" &
+	local used0
+	sleep 2
+	used0=$(vm "${VMS[0]}" "df --output=used $m | tail -1")
+	vm "${VMS[1]}" "rm $m/held && sync"
+	[ "$(vm "${VMS[2]}" "ls $m/held 2>&1 >/dev/null | grep -c 'No such'")" = 1 ]
+	vm "${VMS[0]}" "rm /root/held.go"
+	wait
+	[ "$(vm "${VMS[0]}" "cat /root/held.sha")" = "$sha" ]
+	# Freed by the last close (tessera-1), not by the unlink.
+	for t in $(seq 30); do
+		[ "$(vm "${VMS[0]}" "df --output=used $m | tail -1")" -lt $((used0 - 60000)) ] && break
+		sleep 1
+	done
+	[ "$(vm "${VMS[0]}" "df --output=used $m | tail -1")" -lt $((used0 - 60000)) ]
+
+	log "rename with RENAME_WHITEOUT leaves a whiteout seen everywhere"
+	vm "${VMS[2]}" "echo w >$m/wo && /root/vfsx whiteout $m/wo $m/wo2" | grep -qx 'chr 0:0'
+	[ "$(samecmd stat -c %F:%t:%T $m/wo)" = "character special file:0:0" ]
+	vm "${VMS[0]}" "rm $m/wo $m/wo2"
+
 	log "umount everywhere, remount everywhere"
 	for v in "${VMS[@]}"; do
 		vm "$v" "umount $m"
@@ -423,7 +474,7 @@ cluster() {
 	done
 	log "offline fsck from ${VMS[1]} (unmounted everywhere)"
 	vm "${VMS[1]}" "tess fs fsck fs3" | tee "$LOGS/cluster.fsck"
-	grep -q ' 0 problems' "$LOGS/cluster.fsck"
+	grep -q ' 0 problems, 0 repaired, 0 orphans' "$LOGS/cluster.fsck"
 	logs
 	log "PASS: shared file system on ${#VMS[@]} nodes"
 }

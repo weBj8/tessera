@@ -373,7 +373,7 @@ static int tess_rename(struct mnt_idmap *idmap, struct inode *odir,
 		     !(flags & RENAME_EXCHANGE);
 	int err, r;
 
-	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE))
+	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT))
 		return -EINVAL;
 	if (range) {
 		err = tess_tok_get(s, TESS_KEY_RANGE, victim->i_ino,
@@ -684,35 +684,109 @@ int tess_write_inode(struct inode *inode, struct writeback_control *wbc)
 	return err;
 }
 
+/*
+ * Free orphan `ino` of generation `gen` (0: any) if no node has it open:
+ * the Open token in XW, taken without waiting, says so. Otherwise the
+ * last node to close it frees it. Called without the mount lock; returns
+ * 1 if it freed the inode.
+ */
+static int tess_free_orphan(struct tess_sb *s, u64 ino, u32 gen)
+{
+	struct tess_attr a;
+	int err;
+
+	err = tess_pin_held(s, TESS_KEY_OPEN, ino, TESS_MODE_XW, false);
+	if (err == -EWOULDBLOCK)
+		return 0;
+	if (err)
+		return err;
+	err = tess_meta_begin(s, TESS_MODE_XW);
+	if (err)
+		goto unpin;
+	/* Free it only if this is still the unlinked inode. */
+	err = TESS_RUN(s, tess_fs_getattr(s->fs, ino, &a));
+	if (!err && (!gen || a.generation == gen) && !a.nlink) {
+		if (S_ISREG(a.mode))
+			err = tess_trim(s, ino, 0);
+		if (!err)
+			err = TESS_RUN(s, tess_fs_free_inode(s->fs, ino));
+		if (!err)
+			err = 1;
+	} else if (err == -ESTALE) {
+		err = 0;	/* already freed */
+	}
+	tess_meta_end(s);
+unpin:
+	tess_tok_put_mode(s, TESS_KEY_OPEN, ino, TESS_MODE_XW);
+	return err;
+}
+
 void tess_evict_inode(struct inode *inode)
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
-	struct tess_attr a;
 	int err;
 
 	truncate_inode_pages_final(&inode->i_data);
 	clear_inode(inode);
-	if (inode->i_nlink || !s)
+	if (inode->i_nlink || !s || READ_ONCE(s->expelled))
 		return;
-	err = tess_meta_begin(s, TESS_MODE_XW);
+	err = tess_free_orphan(s, inode->i_ino, inode->i_generation);
+	if (err < 0)
+		pr_err("tessera: freeing inode %llu failed: %d\n",
+		       (u64)inode->i_ino, err);
+}
+
+#define TESS_ORPHAN_BATCH 64
+
+/* Whether a file of this node has `ino` open (pins its Open token). */
+static bool tess_inode_open_here(struct tess_sb *s, u64 ino)
+{
+	bool open;
+
+	tess_lock(s);
+	open = tess_fs_tok_pins(s->fs, TESS_KEY_OPEN, ino) > 0;
+	tess_unlock(s);
+	return open;
+}
+
+/*
+ * Free the orphans nobody has open: left by a crash, or unlinked while
+ * open on a node that went away (§9.3, I.10). Runs at mount.
+ */
+void tess_reclaim_orphans(struct tess_sb *s)
+{
+	u64 *v = kmalloc_array(TESS_ORPHAN_BATCH, sizeof(*v), GFP_KERNEL);
+	u64 from = 0, freed = 0;
+	u32 n, i;
+	int err;
+
+	if (!v)
+		return;
+	do {
+		err = tess_meta_begin(s, TESS_MODE_RO);
+		if (err)
+			break;
+		err = TESS_RUN(s, tess_fs_orphans(s->fs, from, v,
+						  TESS_ORPHAN_BATCH, &n));
+		tess_meta_end(s);
+		for (i = 0; !err && i < n; i++) {
+			/* Not ours to free while open here. */
+			if (tess_inode_open_here(s, v[i]))
+				continue;
+			err = tess_free_orphan(s, v[i], 0);
+			if (err > 0) {
+				freed++;
+				err = 0;
+			}
+		}
+		if (n)
+			from = v[n - 1] + 1;
+	} while (!err && n == TESS_ORPHAN_BATCH);
+	kfree(v);
 	if (err)
-		goto fail;
-	/* Free it only if this is still the unlinked inode. */
-	err = TESS_RUN(s, tess_fs_getattr(s->fs, inode->i_ino, &a));
-	if (!err && a.generation == inode->i_generation && !a.nlink) {
-		if (S_ISREG(inode->i_mode))
-			err = tess_trim(s, inode->i_ino, 0);
-		if (!err)
-			err = TESS_RUN(s, tess_fs_free_inode(s->fs, inode->i_ino));
-	}
-	else if (err == -ESTALE)
-		err = 0;	/* already freed */
-	tess_meta_end(s);
-	if (!err)
-		return;
-fail:
-	pr_err("tessera: freeing inode %llu failed: %d\n", (u64)inode->i_ino,
-	       err);
+		pr_warn("tessera: orphan reclaim: %d\n", err);
+	else if (freed)
+		pr_info("tessera: reclaimed %llu orphans\n", freed);
 }
 
 static int tess_readdir(struct file *file, struct dir_context *ctx)

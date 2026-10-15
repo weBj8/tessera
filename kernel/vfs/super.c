@@ -25,6 +25,7 @@ static struct inode *tess_alloc_inode(struct super_block *sb)
 	if (!ti)
 		return NULL;
 	ti->size_valid = false;
+	atomic_set(&ti->opens, 0);
 	return &ti->vfs;
 }
 
@@ -242,6 +243,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_maxbytes = MAX_LFS_FILESIZE;
 	sb->s_time_gran = 1;
 	sb->s_xattr = tess_xattr_handlers;
+	sb->s_export_op = &tess_export_ops;
 	sb->s_flags |= SB_POSIXACL;
 	sb->s_blocksize = PAGE_SIZE;
 	sb->s_blocksize_bits = PAGE_SHIFT;
@@ -270,6 +272,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	 * only (the core has verified the labels). */
 	WRITE_ONCE(s->mounted_once, true);
 	queue_delayed_work(tm.wq, &s->sync_work, TESS_SYNC_INTERVAL);
+	tess_reclaim_orphans(s);
 	pr_info("tessera: mounted %s, block size %llu, %u disks\n", fc->source,
 		s->block_size, s->n_disks);
 	return 0;

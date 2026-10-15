@@ -634,58 +634,12 @@ impl Fs {
 
     /// Create a file, directory or special file `name` in `dir`.
     pub fn create(&mut self, dir: u64, name: &[u8], n: NewInode, now: Ts) -> Result<Attr, FsError> {
-        let NewInode {
-            mode: mode_,
-            uid,
-            gid,
-            rdev,
-        } = n;
         self.ready()?;
         check_name(name)?;
-        if mode_ & mode::S_IFMT == 0 {
+        if n.mode & mode::S_IFMT == 0 {
             return Err(FsError::Inval);
         }
-        self.run(|c| {
-            let mut pd = c.dir_inode(dir)?;
-            if c.dir_lookup(dir, name)?.is_some() {
-                return Err(FsError::Exist);
-            }
-            let ino = c.alloc_ino()?;
-            let generation = init_record(c, ino)?;
-            let is_dir = mode_ & mode::S_IFMT == mode::S_IFDIR;
-            let d = DiskInode {
-                mode: mode_,
-                nlink: if is_dir { 2 } else { 1 },
-                uid,
-                gid,
-                rdev,
-                atime: now,
-                mtime: now,
-                ctime: now,
-                btime: now,
-                generation,
-                repl_data: 1,
-                repl_meta: 1,
-                parent_hint: dir,
-                flags: if is_dir { inode::iflags::DIR_HASHED } else { 0 },
-                ..DiskInode::default()
-            };
-            c.put_inode(ino, &d)?;
-            if is_dir {
-                c.dir_init(ino)?;
-                pd.nlink += 1;
-            }
-            c.dir_insert(dir, name, ino, generation, ftype_of(mode_))?;
-            // `dir_insert` may have changed the parent (depth, nsub).
-            let mut p2 = c.inode(dir)?;
-            p2.nlink = pd.nlink;
-            p2.mtime = now;
-            p2.ctime = now;
-            p2.change_count += 1;
-            c.put_inode(dir, &p2)?;
-            let d = c.inode(ino)?;
-            Ok(attr(ino, &d, c.geo))
-        })
+        self.run(|c| create_in(c, dir, name, n, now))
     }
 
     /// Create an unnamed regular file (`O_TMPFILE`) with link count 0: it
@@ -717,6 +671,9 @@ impl Fs {
                 ..DiskInode::default()
             };
             c.put_inode(ino, &d)?;
+            // Unnamed from the start: an orphan until linked (G26).
+            c.set_orphan(ino, true)?;
+            let d = c.inode(ino)?;
             Ok(attr(ino, &d, c.geo))
         })
     }
@@ -749,6 +706,10 @@ impl Fs {
             };
             d.ctime = now;
             c.put_inode(ino, &d)?;
+            if d.nlink == 0 {
+                c.set_orphan(ino, true)?;
+                d = c.inode(ino)?;
+            }
             let mut p = c.inode(dir)?;
             if d.is_dir() {
                 p.nlink = p.nlink.saturating_sub(1);
@@ -758,6 +719,32 @@ impl Fs {
             p.change_count += 1;
             c.put_inode(dir, &p)?;
             Ok(attr(ino, &d, c.geo))
+        })
+    }
+
+    /// Up to `max` orphans (inodes with no links still allocated: freed
+    /// by the last node using them, or left by a crash) with numbers at
+    /// or after `from`, from the inode maps (§9.3, I.10).
+    pub fn orphans(&mut self, from: u64, max: usize) -> Result<Vec<u64>, FsError> {
+        self.ready()?;
+        let n = self.geo.as_ref().ok_or(FsError::Stale)?.n_ino_regions;
+        self.run(|c| {
+            let mut out = Vec::new();
+            for r in 0..n {
+                for (ino, st) in c.ino_states(r)? {
+                    if st != tess_format::inomap::InoState::UsedFlagged || ino < from {
+                        continue;
+                    }
+                    let d = c.inode(ino)?;
+                    if d.nlink == 0 && d.flags & inode::iflags::ORPHAN != 0 {
+                        out.push(ino);
+                        if out.len() == max {
+                            return Ok(out);
+                        }
+                    }
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -865,6 +852,8 @@ impl Fs {
             }
             let how = if create { Create::Data } else { Create::No };
             match c.bmap(ino, logical, how)? {
+                // Preallocated, never written: a hole to readers.
+                Some(m) if m.unwritten => Ok(None),
                 Some(m) => Ok(Some((c.loc(m.addr)?, m.new))),
                 None => Ok(None),
             }
@@ -872,7 +861,8 @@ impl Fs {
     }
 
     /// Preallocate logical blocks `first..first + count` of a regular file
-    /// (`fallocate`): holes get zeroed blocks. The file size is the
+    /// (`fallocate`): holes get blocks flagged unwritten (read as zeroes,
+    /// zeroed on their first write). The file size is the
     /// embedder's (it publishes it through [`Fs::setattr`]).
     pub fn alloc_range(&mut self, ino: u64, first: u64, count: u64) -> Result<(), FsError> {
         self.ready()?;
@@ -882,7 +872,7 @@ impl Fs {
                 return Err(FsError::Inval);
             }
             for b in first..first.saturating_add(count) {
-                c.bmap(ino, b, Create::Data)?;
+                c.bmap(ino, b, Create::Unwritten)?;
             }
             Ok(())
         })
@@ -907,7 +897,9 @@ impl Fs {
                 if from >= to {
                     return Ok(());
                 }
-                if let Some(m) = c.bmap(ino, b, Create::No)? {
+                if let Some(m) = c.bmap(ino, b, Create::No)?
+                    && !m.unwritten
+                {
                     let at = c.geo.byte_off(m.addr)? + from;
                     c.tx.zero.push((Loc::new(m.addr.disk, at), to - from));
                 }
@@ -951,12 +943,12 @@ impl Fs {
         self.ready()?;
         self.run(|c| {
             if data {
-                return Ok(c.next_mapped(ino, from)?.map(|(b, _)| b));
+                return Ok(c.next_mapped(ino, from)?.map(|(b, ..)| b));
             }
             let mut b = from;
             loop {
                 match c.next_mapped(ino, b)? {
-                    Some((m, _)) if m == b => b += 1,
+                    Some((m, ..)) if m == b => b += 1,
                     _ => return Ok(Some(b)),
                 }
             }
@@ -964,32 +956,33 @@ impl Fs {
     }
 
     /// Mapped extents of a regular file from logical block `from`, merged
-    /// where blocks are contiguous on disk: `(logical, loc, blocks)`, at
-    /// most `max` of them (fiemap).
+    /// where blocks are contiguous on disk and equally (un)written:
+    /// `(logical, loc, blocks, unwritten)`, at most `max` of them (fiemap).
     pub fn extents(
         &mut self,
         ino: u64,
         from: u64,
         max: usize,
-    ) -> Result<Vec<(u64, Loc, u64)>, FsError> {
+    ) -> Result<Vec<(u64, Loc, u64, bool)>, FsError> {
         self.ready()?;
         self.run(|c| {
             let bs = c.geo.block_size() as u64;
-            let mut out: Vec<(u64, Loc, u64)> = Vec::new();
+            let mut out: Vec<(u64, Loc, u64, bool)> = Vec::new();
             let mut b = from;
-            while let Some((l, a)) = c.next_mapped(ino, b)? {
+            while let Some((l, a, uw)) = c.next_mapped(ino, b)? {
                 let loc = c.loc(a)?;
                 let n = out.len();
                 match out.last_mut() {
                     Some(e)
                         if e.0 + e.2 == l
+                            && e.3 == uw
                             && e.1.disk == loc.disk
                             && e.1.off + e.2 * bs == loc.off =>
                     {
                         e.2 += 1;
                     }
                     _ if n == max => break,
-                    _ => out.push((l, loc, 1)),
+                    _ => out.push((l, loc, 1, uw)),
                 }
                 b = l + 1;
             }
@@ -1172,4 +1165,60 @@ pub(super) fn init_record(c: &mut Ctx<'_>, ino: u64) -> Result<u32, FsError> {
         // Never used, or garbage in a slot that was never initialized.
         _ => 1,
     })
+}
+
+/// Create `name` in `dir` (the body of [`Fs::create`], shared with a
+/// rename that leaves a whiteout).
+pub(super) fn create_in(
+    c: &mut Ctx<'_>,
+    dir: u64,
+    name: &[u8],
+    n: NewInode,
+    now: Ts,
+) -> Result<Attr, FsError> {
+    let NewInode {
+        mode: mode_,
+        uid,
+        gid,
+        rdev,
+    } = n;
+    let mut pd = c.dir_inode(dir)?;
+    if c.dir_lookup(dir, name)?.is_some() {
+        return Err(FsError::Exist);
+    }
+    let ino = c.alloc_ino()?;
+    let generation = init_record(c, ino)?;
+    let is_dir = mode_ & mode::S_IFMT == mode::S_IFDIR;
+    let d = DiskInode {
+        mode: mode_,
+        nlink: if is_dir { 2 } else { 1 },
+        uid,
+        gid,
+        rdev,
+        atime: now,
+        mtime: now,
+        ctime: now,
+        btime: now,
+        generation,
+        repl_data: 1,
+        repl_meta: 1,
+        parent_hint: dir,
+        flags: if is_dir { inode::iflags::DIR_HASHED } else { 0 },
+        ..DiskInode::default()
+    };
+    c.put_inode(ino, &d)?;
+    if is_dir {
+        c.dir_init(ino)?;
+        pd.nlink += 1;
+    }
+    c.dir_insert(dir, name, ino, generation, ftype_of(mode_))?;
+    // `dir_insert` may have changed the parent (depth, nsub).
+    let mut p2 = c.inode(dir)?;
+    p2.nlink = pd.nlink;
+    p2.mtime = now;
+    p2.ctime = now;
+    p2.change_count += 1;
+    c.put_inode(dir, &p2)?;
+    let d = c.inode(ino)?;
+    Ok(attr(ino, &d, c.geo))
 }

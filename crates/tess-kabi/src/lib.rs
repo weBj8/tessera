@@ -95,6 +95,9 @@ pub const TESS_KEY_JNLTAB: u32 = 7;
 pub const TESS_KEY_QUOTA: u32 = 8;
 /// Cluster-wide `flock` of file `ino` (§10.10).
 pub const TESS_KEY_FLOCK: u32 = 9;
+/// File `ino` is open on this node (`RO`, pinned) or is being freed
+/// (`XW`) (§9.3).
+pub const TESS_KEY_OPEN: u32 = 10;
 /// Token modes.
 pub const TESS_MODE_NL: u32 = 0;
 pub const TESS_MODE_RO: u32 = 1;
@@ -177,6 +180,7 @@ pub(crate) fn key(key_type: u32, ino: u64) -> Option<TokenKey> {
         }),
         TESS_KEY_JNLTAB => Some(TokenKey::FsGlobal { what: TOK_JNLTAB }),
         TESS_KEY_FLOCK => Some(TokenKey::Flock { ino }),
+        TESS_KEY_OPEN => Some(TokenKey::Open { ino }),
         TESS_KEY_QUOTA => Some(TokenKey::Quota {
             kind: u8::try_from(ino >> 32).ok()?,
             id: ino as u32,
@@ -195,6 +199,7 @@ pub(crate) fn key_c(k: &TokenKey) -> Option<(u32, u64)> {
         TokenKey::AllocRegion { pool: 0, region } => Some((TESS_KEY_ALLOC, u64::from(*region))),
         TokenKey::InoRegion { region } => Some((TESS_KEY_INOALLOC, u64::from(*region))),
         TokenKey::Flock { ino } => Some((TESS_KEY_FLOCK, *ino)),
+        TokenKey::Open { ino } => Some((TESS_KEY_OPEN, *ino)),
         TokenKey::Quota { kind, id } => {
             Some((TESS_KEY_QUOTA, u64::from(*kind) << 32 | u64::from(*id)))
         }
