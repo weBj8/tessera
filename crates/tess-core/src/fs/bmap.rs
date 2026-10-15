@@ -220,7 +220,16 @@ impl Ctx<'_> {
         if !alloc {
             return Ok(None);
         }
-        let a = self.alloc_block()?;
+        let a = match create {
+            // System files (the inode file, quota files) are metadata.
+            _ if create == Create::Meta || ino < super::geo::sysino::FIRST_USER => {
+                self.alloc_block()?
+            }
+            _ => {
+                let pool = self.data_pool(&d);
+                self.alloc_for(super::geo::Use::Data(pool))?
+            }
+        };
         let mut p = full_ptr(self.geo, a);
         match create {
             Create::Data => self.zero_block(a)?,
@@ -234,6 +243,70 @@ impl Ctx<'_> {
             new: create != Create::Unwritten,
             unwritten: create == Create::Unwritten,
         }))
+    }
+
+    /// Replace the pointer to data block `logical` of `ino` with `f(old)`
+    /// (pool migration). Holes stay holes: returns `None` for them.
+    pub(crate) fn remap(
+        &mut self,
+        ino: u64,
+        logical: u64,
+        f: impl FnOnce(&BlockPtr) -> Result<BlockPtr, FsError>,
+    ) -> Result<Option<BlockPtr>, FsError> {
+        let per = self.per_ind();
+        let d = self.inode(ino)?;
+        let tail = tail_ptr_count(self.geo.inode_size, d.xattr_len);
+        let Some((path, n)) = ptr_path(logical, d.levels, tail, per) else {
+            return Ok(None);
+        };
+        let top = *path.first().ok_or(FsError::Corrupt)?;
+        let rec = self.rec(ino)?;
+        let mut ptr = inode::tail_ptr(rec, d.xattr_len, top)?;
+        let mut at = Parent::Tail(top);
+        let s = |l: u8| span(per as u64, l).ok_or(FsError::TooBig);
+        let mut first = top as u64 * s(d.levels)?;
+        for depth in 1..n {
+            if ptr.is_hole() {
+                return Ok(None);
+            }
+            let level = d.levels - (depth as u8 - 1);
+            let slot = *path.get(depth).ok_or(FsError::Corrupt)?;
+            let exp = self.ind_expect(ino, d.generation, level, first);
+            let pl = self.block(ptr.addr[0], &exp)?;
+            let off = slot * BlockPtr::SIZE;
+            let child =
+                BlockPtr::from_bytes(pl.get(off..off + BlockPtr::SIZE).ok_or(FsError::Corrupt)?)?;
+            at = Parent::Ind {
+                addr: ptr.addr[0],
+                level,
+                first,
+                slot,
+            };
+            first += slot as u64 * s(level - 1)?;
+            ptr = child;
+        }
+        if ptr.is_hole() {
+            return Ok(None);
+        }
+        let new = f(&ptr)?;
+        self.set_ptr(ino, d.generation, at, &new)?;
+        Ok(Some(ptr))
+    }
+
+    /// The pool data blocks of `d` go to: its own if that pool still has
+    /// disks taking data, else the default pool.
+    fn data_pool(&self, d: &tess_format::inode::DiskInode) -> u16 {
+        let p = d.pool;
+        if self
+            .geo
+            .disks
+            .iter()
+            .any(|x| x.takes(super::geo::Use::Data(p)))
+        {
+            p
+        } else {
+            self.geo.default_pool()
+        }
     }
 
     fn add_nsub(&mut self, ino: u64, grow: bool) -> Result<(), FsError> {

@@ -883,6 +883,11 @@ If the MN dies, writers that pushed deltas without an MN *commit ack* (acks are 
 
 ## 9. Space Allocation
 
+### 9.0 Pools (implemented)
+
+- A file system has up to 16 pools; pool 0 is `system` and holds all metadata, the others hold file data only (`dataOnly` disks). The pool table (I.2) lists them; each pool has its own alloc map file, inode `64 + pool id` (user inodes start at 80). A disk's segments sit at a fixed place in its pool's map: disks of the pool in index order, each with `n_regions × ceil(ceil(blocks / n_regions) / seg_capacity)` blocks, so a later disk never moves another disk's segments. `AllocRegion{pool, region}` tokens cover a pool's segments of one region.
+- `tess fs create NAME --nsd d1 --nsd d2@fast:dataOnly --pool fast [--default-pool fast]`; `tess pool list FS [--mount DIR]` shows pools, disks and space (`POOL` genetlink command, per-disk free-block counts read without tokens).
+
 ### 9.1 Region ownership
 
 - A node allocates blocks only from regions for which it holds `AllocRegion(XW)`. It keeps 1 to `maxOwnedRegions` (default 4) regions per pool.
@@ -1444,6 +1449,8 @@ At `create`, the kernel evaluates `SET POOL`/`SET REPLICAS`/`SET DATASHIP` rules
 - Path names are reconstructed lazily from a parallel directory scan producing `(ino → parent, name)` maps only if a rule references `PATH_NAME`.
 - Candidate lists for `MIGRATE`/`DELETE` are sorted by `WEIGHT` with a distributed top-k, then executed in parallel through normal file operations (`tess file migrate` semantics: copy blocks to new pool under range tokens, switch pointers via MN, free old).
 - Target P12.
+
+- Implemented (POC, G52): `tess_core::policy` parses the rule language above (bounded: 64 KiB text, 256 rules, 256 nodes and 32 levels per rule; no loops) and evaluates it on 64-bit integers and strings with SQL null semantics; the same code runs in the kernel and in `tess`. Rules are text in the file system's configuration entry (`tess policy set|show`), validated by `tesserad` (names of pools must exist) and sent to the kernel in `MOUNT_PREPARE`; mounts pick up a new policy at once. Placement (`SET POOL`) is evaluated in `Fs::create` for regular files and recorded in `DiskInode.pool`; data blocks come from that pool's disks (`Ctx::alloc_for(Use::Data(pool))`), metadata (inodes, directories, indirect blocks, system files) from `system` disks that take metadata. `tess file migrate PATH --pool P` and `MIGRATE` rules use `Fs::migrate_alloc` (allocate up to 16 blocks in the target pool), copy and flush them, then `Fs::migrate_switch` (repoint, free the old blocks, set the file's pool) under the range token in `XW`; unwritten blocks move without a copy. `tess policy run FS DIR` walks the mounted tree once: `LIST` prints, `DELETE` unlinks, `MIGRATE` sorts candidates by `WEIGHT` and honours `THRESHOLD` against the source pool's fill level.
 
 ---
 
@@ -2444,7 +2451,7 @@ struct PoolEntry {          // 128 bytes
     id: u16,
     flags: u16,             // SYSTEM, DATA, DEFAULT_PLACEMENT
     block_shift: u8,        // log2(block size), 16..24
-    sub_shift: u8,          // log2(subblocks per block), 5..10
+    sub_shift: u8,          // log2(subblocks per block), 5..10; subblock ≥ 512 B
     stripe_method: u8,
     _pad: u8,
     alloc_map_ino: u64,

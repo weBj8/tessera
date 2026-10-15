@@ -6,6 +6,7 @@
  * Commands need CAP_SYS_ADMIN in the initial user namespace.
  */
 #include <linux/ktime.h>
+#include <linux/namei.h>
 #include <linux/slab.h>
 #include <net/genetlink.h>
 
@@ -26,6 +27,7 @@ enum {
 	TESS_CMD_RESYNC,
 	TESS_CMD_FSCK,
 	TESS_CMD_QUOTA,
+	TESS_CMD_POOL,
 };
 
 enum {
@@ -65,6 +67,8 @@ static int tess_mount_prepare(struct sk_buff *skb, struct genl_info *info)
 	mutex_lock(&tm.lock);
 	err = tess_node_mount_prepare(tm.node, nla_data(a), nla_len(a));
 	mutex_unlock(&tm.lock);
+	if (!err)
+		tess_prepare_changed(nla_data(a), nla_len(a));
 	return err;
 }
 
@@ -289,6 +293,84 @@ out:
 	return err;
 }
 
+/*
+ * Storage pool of a file, pool space, or moving a file's data to another
+ * pool (§9.1, §18.4). The file is named by path; its file system must be
+ * mounted here.
+ */
+static int tess_pool_cmd(struct sk_buff *skb, struct genl_info *info)
+{
+	struct nlattr *a = info->attrs[TESS_A_BLOB];
+	struct tess_pool_req q;
+	struct sk_buff *msg;
+	struct path path;
+	struct inode *inode;
+	struct tess_sb *s;
+	u8 out[64];
+	u32 pool = 0;
+	u64 blocks = 0, free = 0, moved = 0;
+	char *name;
+	void *hdr;
+	int err, n;
+
+	if (!a)
+		return -EINVAL;
+	name = kmalloc(TESS_MAX_POOL_PATH + 1, GFP_KERNEL);
+	if (!name)
+		return -ENOMEM;
+	err = tess_pool_parse(nla_data(a), nla_len(a), name,
+			      TESS_MAX_POOL_PATH + 1, &q);
+	if (!err)
+		err = kern_path(name, LOOKUP_FOLLOW, &path);
+	kfree(name);
+	if (err)
+		return err;
+	inode = d_inode(path.dentry);
+	if (inode->i_sb->s_type != &tess_fs_type) {
+		err = -EXDEV;
+		goto put;
+	}
+	s = TESS_SB(inode->i_sb);
+	if (q.op == TESS_POOL_MIGRATE) {
+		err = tess_migrate(inode, q.pool, &moved);
+		if (err)
+			goto put;
+	}
+	err = tess_meta_begin(s, TESS_MODE_RO);
+	if (err)
+		goto put;
+	if (q.op == TESS_POOL_STAT)
+		pool = q.pool;
+	else
+		err = TESS_RUN(s, tess_fs_pool_of(s->fs, inode->i_ino, &pool));
+	if (!err)
+		err = TESS_RUN(s, tess_fs_pool_stats(s->fs, pool, &blocks,
+						     &free));
+	tess_meta_end(s);
+	if (err)
+		goto put;
+	n = tess_pool_reply(pool, s->block_size, blocks, free, moved, out,
+			    sizeof(out));
+	if (n < 0) {
+		err = n;
+		goto put;
+	}
+	err = -ENOMEM;
+	msg = genlmsg_new(nla_total_size(n), GFP_KERNEL);
+	if (!msg)
+		goto put;
+	hdr = genlmsg_put_reply(msg, info, &tess_family, 0, TESS_CMD_POOL);
+	if (!hdr || nla_put(msg, TESS_A_BLOB, n, out)) {
+		nlmsg_free(msg);
+		goto put;
+	}
+	genlmsg_end(msg, hdr);
+	err = genlmsg_reply(msg, info);
+put:
+	path_put(&path);
+	return err;
+}
+
 /* Format a file system through this node's disk access paths. */
 static int tess_mkfs(struct sk_buff *skb, struct genl_info *info)
 {
@@ -408,6 +490,11 @@ static const struct genl_small_ops tess_ops[] = {
 		.doit = tess_quota_cmd,
 		.flags = GENL_ADMIN_PERM,
 	},
+	{
+		.cmd = TESS_CMD_POOL,
+		.doit = tess_pool_cmd,
+		.flags = GENL_ADMIN_PERM,
+	},
 };
 
 static struct genl_family tess_family = {
@@ -422,7 +509,7 @@ static struct genl_family tess_family = {
 	.parallel_ops = true,
 	.small_ops = tess_ops,
 	.n_small_ops = ARRAY_SIZE(tess_ops),
-	.resv_start_op = TESS_CMD_QUOTA + 1,
+	.resv_start_op = TESS_CMD_POOL + 1,
 };
 
 int tess_genl_init(void)

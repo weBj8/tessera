@@ -163,6 +163,8 @@ pub struct Fs {
     /// Recovery handle (§13.2): replay another node's log slot, nothing
     /// else.
     recover: bool,
+    /// Placement rules (§18.3), from the configuration.
+    policy: crate::policy::Policy,
 }
 
 pub(super) fn attr(ino: u64, d: &DiskInode, geo: &Geometry) -> Attr {
@@ -213,6 +215,7 @@ impl Fs {
             failed: false,
             locks: super::Locks::default(),
             recover: false,
+            policy: crate::policy::Policy::default(),
         }
     }
 
@@ -398,10 +401,14 @@ impl Fs {
                     data_start: d.data_start,
                     n_blocks: u64::MAX >> 20,
                     fg: 0,
+                    pool: 0,
+                    usage: tess_format::desc::DiskUsage::DataAndMetadata,
+                    status: tess_format::desc::DiskStatus::Ready,
                 })
                 .collect(),
             repl_meta: desc.def_repl_meta.max(1),
             repl_data: desc.def_repl_data.max(1),
+            pools: Vec::new(),
         });
         self.desc = Some(desc);
         Ok(())
@@ -440,7 +447,44 @@ impl Fs {
             let gd = geo.disks.get_mut(i).ok_or(FsError::Corrupt)?;
             gd.n_blocks = e.size_sub >> geo.sub_shift;
             gd.fg = e.fg[0];
+            gd.pool = e.pool;
+            gd.usage = e.usage;
+            gd.status = e.status;
         }
+        // The pool table.
+        let a = self.desc.as_ref().ok_or(FsError::Stale)?.pool_table.addr[0];
+        let loc = Loc::new(a.disk, geo.byte_off(a)?);
+        let b = self.cache.get(loc, geo.block_size())?;
+        let exp = tess_format::block::Expect {
+            block_type: BlockType::PoolTab,
+            fs_id_lo: geo.fs_id_lo,
+            owner_ino: sysino::POOLTAB,
+            owner_gen: 1,
+            logical: 0,
+        };
+        tess_format::block::open(b, &exp)?;
+        let pl = b
+            .get(tess_format::block::payload_range(geo.block_size())?)
+            .ok_or(FsError::Corrupt)?;
+        let mut pools = Vec::new();
+        decode_table::<tess_format::systab::PoolEntry>(pl, &mut |_, e| {
+            pools.push(super::geo::Pool {
+                id: e.id,
+                flags: e.flags,
+                name: e.name,
+            });
+            Ok(())
+        })?;
+        if pools.first().map(|p| p.id) != Some(0)
+            || pools.iter().any(|p| p.id >= super::geo::MAX_POOLS)
+            || geo
+                .disks
+                .iter()
+                .any(|d| !pools.iter().any(|p| p.id == d.pool))
+        {
+            return Err(FsError::Corrupt);
+        }
+        geo.pools = pools;
         if u32::from(self.slot) >= geo.log_slots {
             return Err(FsError::Inval);
         }
@@ -639,7 +683,46 @@ impl Fs {
         if n.mode & mode::S_IFMT == 0 {
             return Err(FsError::Inval);
         }
-        self.run(|c| create_in(c, dir, name, n, now))
+        let pool = self.place(name, &n, now);
+        self.run(|c| create_in(c, dir, name, n, now, pool))
+    }
+
+    /// Install the placement rules of the configuration (§18.3). Rules
+    /// naming a pool this file system does not have are skipped at
+    /// create.
+    pub fn set_policy(&mut self, p: crate::policy::Policy) {
+        self.policy = p;
+    }
+
+    /// Pool of a new regular file `name`: the first matching `SET POOL`
+    /// rule, else the default pool (§18.3).
+    fn place(&self, name: &[u8], n: &NewInode, now: Ts) -> u16 {
+        let Some(geo) = self.geo.as_ref() else {
+            return 0;
+        };
+        let dflt = geo.default_pool();
+        if n.mode & mode::S_IFMT != mode::S_IFREG || !self.policy.places() {
+            return dflt;
+        }
+        let a = crate::policy::Attrs {
+            name: Some(name),
+            uid: Some(n.uid),
+            gid: Some(n.gid),
+            mode: Some(n.mode),
+            size: Some(0),
+            kb_allocated: Some(0),
+            nlink: Some(1),
+            atime: Some(now.sec),
+            mtime: Some(now.sec),
+            ctime: Some(now.sec),
+            btime: Some(now.sec),
+            now: now.sec,
+            ..crate::policy::Attrs::default()
+        };
+        self.policy
+            .place(&a)
+            .and_then(|p| geo.pool_by_name(p.as_bytes()))
+            .unwrap_or(dflt)
     }
 
     /// Create an unnamed regular file (`O_TMPFILE`) with link count 0: it
@@ -668,6 +751,7 @@ impl Fs {
                 repl_data: 1,
                 repl_meta: 1,
                 parent_hint: dir,
+                pool: c.geo.default_pool(),
                 ..DiskInode::default()
             };
             c.put_inode(ino, &d)?;
@@ -720,6 +804,143 @@ impl Fs {
             c.put_inode(dir, &p)?;
             Ok(attr(ino, &d, c.geo))
         })
+    }
+
+    /// Storage pool of a regular file (where its new data blocks go).
+    pub fn pool_of(&mut self, ino: u64) -> Result<u16, FsError> {
+        self.ready()?;
+        self.run(|c| Ok(c.inode(ino)?.pool))
+    }
+
+    /// Pool migration, step 1 (§18.4, `tess file migrate`): for up to
+    /// `max` data blocks of `ino` from logical block `first` outside
+    /// `pool`, allocate a block in `pool`; returns the written ones as
+    /// `(logical, from, to)` and where to continue (`None`: done). The
+    /// caller copies each and passes them to [`Fs::migrate_switch`].
+    /// Unwritten (preallocated) blocks hold no data: they move at once.
+    /// The caller holds the file's range token in `XW` with its dirty
+    /// data written back, so the blocks do not change meanwhile. A crash
+    /// before the switch leaks the new blocks until `fsck --repair`.
+    #[allow(clippy::type_complexity)]
+    pub fn migrate_alloc(
+        &mut self,
+        ino: u64,
+        first: u64,
+        max: usize,
+        pool: u16,
+    ) -> Result<(Vec<(u64, Loc, Loc)>, Option<u64>), FsError> {
+        self.ready()?;
+        self.run(|c| {
+            let d = c.inode(ino)?;
+            let target = super::geo::Use::Data(pool);
+            if d.mode & mode::S_IFMT != mode::S_IFREG
+                || !c.geo.disks.iter().any(|x| x.takes(target))
+            {
+                return Err(FsError::Inval);
+            }
+            let mut out = Vec::new();
+            let mut b = first;
+            let mut n = 0;
+            loop {
+                let Some((l, a, uw)) = c.next_mapped(ino, b)? else {
+                    return Ok((out, None));
+                };
+                b = l + 1;
+                if c.geo.disk(a.disk)?.pool == pool {
+                    continue;
+                }
+                if n == max {
+                    return Ok((out, Some(l)));
+                }
+                n += 1;
+                let to = c.alloc_for(target)?;
+                if uw {
+                    c.remap(ino, l, |p| {
+                        let mut x = *p;
+                        x.addr[0] = to;
+                        Ok(x)
+                    })?;
+                    c.free_block(a)?;
+                } else {
+                    out.push((l, c.loc(a)?, c.loc(to)?));
+                }
+            }
+        })
+    }
+
+    /// Pool migration, step 2: point each block at its copy and free the
+    /// old one, and make `pool` the file's pool (new blocks go there).
+    pub fn migrate_switch(
+        &mut self,
+        ino: u64,
+        pool: u16,
+        moved: &[(u64, Loc, Loc)],
+    ) -> Result<(), FsError> {
+        self.ready()?;
+        self.run(|c| {
+            for (l, from, to) in moved {
+                let from_a = c.geo.addr_of(from.disk, from.off)?;
+                let to_a = c.geo.addr_of(to.disk, to.off)?;
+                let old = c.remap(ino, *l, |p| {
+                    if p.addr[0] != from_a {
+                        return Err(FsError::Inval);
+                    }
+                    let mut n = *p;
+                    n.addr[0] = to_a;
+                    Ok(n)
+                })?;
+                if old.is_none() {
+                    return Err(FsError::Inval);
+                }
+                c.free_block(from_a)?;
+            }
+            let mut d = c.inode(ino)?;
+            if d.pool != pool {
+                d.pool = pool;
+                c.put_inode(ino, &d)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Blocks and free blocks of pool `pool` (a statistic: alloc maps are
+    /// read without tokens).
+    pub fn pool_stats(&mut self, pool: u16) -> Result<(u64, u64), FsError> {
+        self.ready()?;
+        let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+        let disks: Vec<u32> = geo
+            .disks
+            .iter()
+            .filter(|d| d.pool == pool)
+            .map(|d| d.index)
+            .collect();
+        if disks.is_empty() {
+            return Err(FsError::Inval);
+        }
+        let total = geo
+            .disks
+            .iter()
+            .filter(|d| d.pool == pool)
+            .map(|d| d.n_blocks)
+            .sum();
+        let locking = core::mem::replace(&mut self.locks.enabled, false);
+        let r = self.run(|c| {
+            let mut free = 0;
+            let mut need = false;
+            for d in &disks {
+                match c.count_free_disk(*d) {
+                    Ok(n) => free += n,
+                    Err(FsError::Need) => need = true,
+                    Err(e) => return Err(e),
+                }
+            }
+            if need { Err(FsError::Need) } else { Ok(free) }
+        });
+        self.locks.enabled = locking;
+        if !matches!(r, Err(FsError::Need)) {
+            self.cache.drop_clean();
+        }
+        Ok((total, r?))
     }
 
     /// Up to `max` orphans (inodes with no links still allocated: freed
@@ -1175,6 +1396,7 @@ pub(super) fn create_in(
     name: &[u8],
     n: NewInode,
     now: Ts,
+    pool: u16,
 ) -> Result<Attr, FsError> {
     let NewInode {
         mode: mode_,
@@ -1203,6 +1425,7 @@ pub(super) fn create_in(
         repl_data: 1,
         repl_meta: 1,
         parent_hint: dir,
+        pool,
         flags: if is_dir { inode::iflags::DIR_HASHED } else { 0 },
         ..DiskInode::default()
     };

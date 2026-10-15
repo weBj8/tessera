@@ -780,6 +780,91 @@ static int tess_file_release(struct inode *inode, struct file *file)
 	return 0;
 }
 
+#define TESS_MIGRATE_BATCH 16
+
+/*
+ * Move a regular file's data to another pool (§18.4): under the range
+ * token in XW and the inode lock, with dirty data written back, a batch
+ * of blocks is allocated in the target pool, copied, flushed, and the
+ * pointers switched; the page cache stays valid (same data).
+ */
+int tess_migrate(struct inode *inode, u32 pool, u64 *moved)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	struct tess_migrate *v;
+	u64 bs = s->block_size, first = 0, next;
+	void *buf;
+	bool more = true;
+	u32 n, i;
+	int err;
+
+	if (!S_ISREG(inode->i_mode))
+		return -EINVAL;
+	v = kcalloc(TESS_MIGRATE_BATCH, sizeof(*v), GFP_KERNEL);
+	buf = kvmalloc(bs, GFP_KERNEL);
+	if (!v || !buf) {
+		err = -ENOMEM;
+		goto free;
+	}
+	err = range_get(inode, TESS_MODE_XW);
+	if (err)
+		goto free;
+	inode_lock(inode);
+	filemap_invalidate_lock(inode->i_mapping);
+	err = filemap_write_and_wait(inode->i_mapping);
+	while (!err && more) {
+		err = tess_meta_begin(s, TESS_MODE_XW);
+		if (err)
+			break;
+		err = TESS_RUN(s, tess_fs_migrate_alloc(s->fs, inode->i_ino,
+							first, pool, v,
+							TESS_MIGRATE_BATCH, &n,
+							&next, &more));
+		tess_meta_end(s);
+		if (err)
+			break;
+		for (i = 0; !err && i < n; i++) {
+			err = tess_disk_rw(s, v[i].from_disk, v[i].from_off,
+					   buf, bs, false);
+			if (!err)
+				err = tess_disk_rw(s, v[i].to_disk,
+						   v[i].to_off, buf, bs, true);
+		}
+		/* The copies are durable before anything points at them. */
+		for (i = 0; !err && i < n; i++)
+			if (!i || v[i].to_disk != v[i - 1].to_disk)
+				err = tess_disk_flush(s, v[i].to_disk);
+		if (err)
+			break;
+		err = tess_meta_begin(s, TESS_MODE_XW);
+		if (err)
+			break;
+		err = TESS_RUN(s, tess_fs_migrate_switch(s->fs, inode->i_ino,
+							 pool, v, n));
+		tess_meta_end(s);
+		*moved += n;
+		first = next;
+		cond_resched();
+	}
+	if (!err) {
+		/* Nothing left outside the pool: it becomes the file's. */
+		err = tess_meta_begin(s, TESS_MODE_XW);
+		if (!err) {
+			err = TESS_RUN(s, tess_fs_migrate_switch(s->fs,
+								 inode->i_ino,
+								 pool, v, 0));
+			tess_meta_end(s);
+		}
+	}
+	filemap_invalidate_unlock(inode->i_mapping);
+	inode_unlock(inode);
+	tess_tok_put(s, TESS_KEY_RANGE, inode->i_ino);
+free:
+	kvfree(buf);
+	kfree(v);
+	return err;
+}
+
 const struct file_operations tess_file_fops = {
 	.open = tess_file_open,
 	.release = tess_file_release,

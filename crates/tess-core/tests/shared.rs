@@ -311,7 +311,11 @@ fn neighbour_records_of_system_inodes_stay_coherent() {
     c.create(1, ROOT, "warm", mode::S_IFREG | 0o644).unwrap();
     // Node 0 creates in its own (first) inode region.
     let a = c.op(0, |f| f.create(ROOT, b"first", n, now())).unwrap();
-    assert_eq!(a.ino, 66, "first user inode");
+    assert_eq!(
+        a.ino,
+        tess_core::fs::geo::sysino::FIRST_USER,
+        "first user inode"
+    );
     assert_eq!(c.lookup(1, ROOT, "first"), Some(a.ino));
     let b = c.op(1, |f| f.getattr(a.ino)).unwrap();
     assert_eq!(b.generation, a.generation);

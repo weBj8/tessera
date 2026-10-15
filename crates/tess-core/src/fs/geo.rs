@@ -21,14 +21,27 @@ pub mod sysino {
     pub const INO_ALLOC: u64 = 13;
     /// Journal of log slot `s` is inode `JOURNAL_BASE + s`.
     pub const JOURNAL_BASE: u64 = 32;
-    /// Alloc map file of pool 0 (`64 + pool id`).
+    /// Alloc map file of pool `p` is inode `ALLOC_MAP + p` (§9.1).
     pub const ALLOC_MAP: u64 = 64;
     /// First inode number handed out to users.
-    pub const FIRST_USER: u64 = 65;
+    pub const FIRST_USER: u64 = ALLOC_MAP + super::MAX_POOLS as u64;
 }
 
 /// Maximum log slots: journals live in the reserved inode range 32..64.
 pub const MAX_LOG_SLOTS: u32 = (sysino::ALLOC_MAP - sysino::JOURNAL_BASE) as u32;
+
+/// Storage pools per file system (§9.1): pool 0 is `system` (all
+/// metadata), the others hold file data only.
+pub const MAX_POOLS: u16 = 16;
+
+/// What a block is allocated for (§9.1, §18).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    /// Metadata: disks of the `system` pool that take metadata.
+    Meta,
+    /// File data of a pool: its disks that take data.
+    Data(u16),
+}
 
 /// One disk of the file system as seen by this node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +54,43 @@ pub struct Disk {
     pub n_blocks: u64,
     /// Failure group (§6.2): replicas of a block go to different ones.
     pub fg: u32,
+    /// Storage pool (§9.1).
+    pub pool: u16,
+    pub usage: tess_format::desc::DiskUsage,
+    /// New blocks go only to `Ready` disks (an emptying or removed disk
+    /// keeps the blocks it has until they are moved).
+    pub status: tess_format::desc::DiskStatus,
+}
+
+impl Disk {
+    /// Whether new blocks for `u` may go to this disk.
+    pub fn takes(&self, u: Use) -> bool {
+        use tess_format::desc::{DiskStatus, DiskUsage};
+        if self.status != DiskStatus::Ready {
+            return false;
+        }
+        match u {
+            Use::Meta => {
+                self.pool == 0
+                    && matches!(
+                        self.usage,
+                        DiskUsage::MetadataOnly | DiskUsage::DataAndMetadata
+                    )
+            }
+            Use::Data(p) => {
+                self.pool == p
+                    && matches!(self.usage, DiskUsage::DataOnly | DiskUsage::DataAndMetadata)
+            }
+        }
+    }
+}
+
+/// A storage pool as the core uses it (Appendix I.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pool {
+    pub id: u16,
+    pub flags: u16,
+    pub name: [u8; 32],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +114,8 @@ pub struct Geometry {
     /// (§10.6).
     pub repl_meta: u8,
     pub repl_data: u8,
+    /// Pools by id (the pool table).
+    pub pools: Vec<Pool>,
 }
 
 impl Geometry {
@@ -157,32 +209,74 @@ impl Geometry {
         ))
     }
 
-    /// Segments per (region, disk); the same for every disk, sized for the
-    /// largest one.
-    pub fn segs_per_region(&self) -> u64 {
-        let most = self
-            .disks
-            .iter()
-            .map(|d| d.n_blocks.div_ceil(u64::from(self.n_regions)) + 1)
-            .max()
-            .unwrap_or(1);
-        most.div_ceil(self.seg_capacity()).max(1)
+    /// Segments per region of `disk` (every region of a disk spans at
+    /// most `ceil(n_blocks / n_regions)` blocks).
+    pub fn segs_per_region(&self, disk: &Disk) -> u64 {
+        disk.n_blocks
+            .div_ceil(u64::from(self.n_regions))
+            .div_ceil(self.seg_capacity())
+            .max(1)
     }
 
-    /// Position of disk `index` in `disks`.
-    fn disk_pos(&self, index: u32) -> Result<u64, FsError> {
+    /// First logical block of `disk`'s segments in its pool's alloc map:
+    /// the disks of a pool follow each other in index order, each with
+    /// `n_regions × segs_per_region` blocks. Adding a disk (a higher
+    /// index) leaves every other disk's segments where they are.
+    fn seg_base(&self, disk: &Disk) -> u64 {
         self.disks
             .iter()
-            .position(|d| d.index == index)
-            .map(|p| p as u64)
-            .ok_or(FsError::Corrupt)
+            .filter(|d| d.pool == disk.pool && d.index < disk.index)
+            .map(|d| u64::from(self.n_regions) * self.segs_per_region(d))
+            .sum()
     }
 
-    /// Logical block of the alloc map file holding segment `k` of
+    /// Alloc map file and logical block holding segment `k` of
     /// `(region, disk)`.
-    pub fn seg_logical(&self, region: u32, disk: u32, k: u64) -> Result<u64, FsError> {
-        let per_region = self.disks.len() as u64 * self.segs_per_region();
-        Ok(u64::from(region) * per_region + self.disk_pos(disk)? * self.segs_per_region() + k)
+    pub fn seg_logical(&self, region: u32, disk: u32, k: u64) -> Result<(u64, u64), FsError> {
+        let d = self.disk(disk)?;
+        let segs = self.segs_per_region(d);
+        if k >= segs || region >= self.n_regions {
+            return Err(FsError::Corrupt);
+        }
+        Ok((
+            sysino::ALLOC_MAP + u64::from(d.pool),
+            self.seg_base(d) + u64::from(region) * segs + k,
+        ))
+    }
+
+    /// Region of alloc map block `logical` of pool `pool`'s map.
+    pub fn seg_region(&self, pool: u16, logical: u64) -> Option<u32> {
+        let mut base = 0;
+        for d in self.disks.iter().filter(|d| d.pool == pool) {
+            let segs = self.segs_per_region(d);
+            let n = u64::from(self.n_regions) * segs;
+            if logical < base + n {
+                return u32::try_from((logical - base) / segs).ok();
+            }
+            base += n;
+        }
+        None
+    }
+
+    /// Pools in use (with a pool table entry).
+    pub fn pool_ids(&self) -> impl Iterator<Item = u16> + '_ {
+        self.pools.iter().map(|p| p.id)
+    }
+
+    /// Pool named `name`.
+    pub fn pool_by_name(&self, name: &[u8]) -> Option<u16> {
+        self.pools
+            .iter()
+            .find(|p| p.name.split(|c| *c == 0).next() == Some(name))
+            .map(|p| p.id)
+    }
+
+    /// The pool new files go to unless a placement rule says otherwise.
+    pub fn default_pool(&self) -> u16 {
+        self.pools
+            .iter()
+            .find(|p| p.flags & tess_format::systab::pool_flags::DEFAULT_PLACEMENT != 0)
+            .map_or(0, |p| p.id)
     }
 
     /// Inode alloc region holding `ino`.
@@ -237,11 +331,55 @@ mod tests {
                     data_start: 1 << 20,
                     n_blocks: *b,
                     fg: i as u32 + 1,
+                    pool: (i % 2) as u16,
+                    usage: tess_format::desc::DiskUsage::DataAndMetadata,
+                    status: tess_format::desc::DiskStatus::Ready,
                 })
                 .collect(),
             repl_meta: 1,
             repl_data: 1,
+            pools: Vec::new(),
         }
+    }
+
+    #[test]
+    fn alloc_map_layout_is_stable_and_invertible() {
+        let mut g = geo(&[327_664, 655_344, 1000]);
+        let all = |g: &Geometry| {
+            let mut v = Vec::new();
+            for d in &g.disks {
+                for r in 0..g.n_regions {
+                    for k in 0..g.segs_per_region(d) {
+                        let (ino, l) = g.seg_logical(r, d.index, k).unwrap();
+                        assert_eq!(g.seg_region(d.pool, l), Some(r));
+                        v.push((d.index, r, k, ino, l));
+                    }
+                }
+            }
+            v
+        };
+        let before = all(&g);
+        // Logical blocks are unique per map file.
+        let mut seen = alloc::collections::BTreeSet::new();
+        for (_, _, _, ino, l) in &before {
+            assert!(seen.insert((*ino, *l)));
+        }
+        // Adding disks keeps every existing segment where it is.
+        g.disks.push(Disk {
+            index: 4,
+            n_blocks: 2_000_000,
+            ..g.disks[0]
+        });
+        g.disks.push(Disk {
+            index: 5,
+            n_blocks: 10,
+            ..g.disks[1]
+        });
+        let after = all(&g);
+        for x in &before {
+            assert!(after.contains(x));
+        }
+        assert!(g.seg_logical(0, 1, g.segs_per_region(&g.disks[0])).is_err());
     }
 
     #[test]
@@ -252,7 +390,7 @@ mod tests {
             for r in 0..g.n_regions {
                 let (f, e) = g.region_blocks(d, r);
                 assert_eq!(f, next);
-                assert!(e - f <= g.segs_per_region() * g.seg_capacity());
+                assert!(e - f <= g.segs_per_region(d) * g.seg_capacity());
                 for b in [f, e.saturating_sub(1)] {
                     if b < e {
                         assert_eq!(g.block_region(d, b).unwrap(), r);

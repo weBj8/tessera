@@ -255,7 +255,7 @@ static int disk_zero(struct tess_sb *s, u32 disk, u64 off, u64 len)
 	return err;
 }
 
-static int disk_flush(struct tess_sb *s, u32 disk)
+int tess_disk_flush(struct tess_sb *s, u32 disk)
 {
 	struct tess_disk *d = get_disk(s, tess_split_disk(disk, &(int){ 0 }));
 	bool done = false;
@@ -321,7 +321,7 @@ int tess_drain(struct tess_sb *s)
 			e = disk_zero(s, io.disk, io.off, io.len);
 			break;
 		case TESS_IO_FLUSH:
-			e = disk_flush(s, io.disk);
+			e = tess_disk_flush(s, io.disk);
 			break;
 		default:
 			e = -EINVAL;

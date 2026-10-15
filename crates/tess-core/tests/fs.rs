@@ -74,13 +74,38 @@ impl Disks {
     }
 
     fn mkfs(&mut self, slots: u32) -> [u8; 16] {
+        self.mkfs_pools(slots, &[], 0)
+    }
+
+    /// mkfs with pools: `pools[i]` is the pool of disk `i + 1` (a pool
+    /// other than 0 makes it a data-only disk); missing entries are pool
+    /// 0.
+    fn mkfs_pools(&mut self, slots: u32, pools: &[u16], default_pool: u16) -> [u8; 16] {
         let mut p = MkfsParams::new([0x5a; 16], b"test", [3; 16], slots, 1_000_000_000);
         p.journal_bytes = 2 * MB;
+        let n_pools = pools.iter().copied().max().unwrap_or(0) + 1;
+        p.pools = (0..n_pools)
+            .map(|i| tess_core::fs::mkfs::PoolSpec {
+                name: if i == 0 {
+                    b"system".to_vec()
+                } else {
+                    format!("pool{i}").into_bytes()
+                },
+            })
+            .collect();
+        p.default_pool = default_pool;
         let disks: Vec<MkfsDisk> = self
             .labels
             .iter()
             .enumerate()
-            .map(|(i, l)| MkfsDisk::new(*l, i as u32 + 1))
+            .map(|(i, l)| {
+                let mut d = MkfsDisk::new(*l, i as u32 + 1);
+                d.pool = pools.get(i).copied().unwrap_or(0);
+                if d.pool != 0 {
+                    d.usage = tess_format::desc::DiskUsage::DataOnly;
+                }
+                d
+            })
             .collect();
         for r in mkfs(&p, &disks).unwrap() {
             assert!(self.exec(r).is_none());
@@ -1265,4 +1290,94 @@ fn orphans_are_tracked_until_freed() {
     );
     let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(r.clean() && r.orphans == 0, "{:?}", r.problems);
+}
+
+/// Storage pools (§9.1, §18): metadata stays on `system` disks, file data
+/// goes to the default pool or where a placement rule says, and a file
+/// migrates between pools with its data intact.
+#[test]
+fn pools_placement_and_migration() {
+    let mut d = Disks::new(&[64 * MB, 64 * MB, 64 * MB]);
+    // Disk 1: system; disks 2 and 3: pool1 (default); none in pool 2.
+    let id = d.mkfs_pools(1, &[0, 1, 1], 1);
+    let mut fs = d.mount(id, 0);
+    let bs = fs.block_size();
+    let rule =
+        tess_core::policy::parse(b"RULE 'sys' SET POOL 'system' WHERE NAME LIKE '%.sys'").unwrap();
+    fs.set_policy(rule);
+    let dir = create(&mut fs, &mut d, ROOT, "dir", mode::S_IFDIR | 0o755).unwrap();
+    let a = create(&mut fs, &mut d, dir, "a.dat", mode::S_IFREG | 0o644).unwrap();
+    let s = create(&mut fs, &mut d, dir, "b.sys", mode::S_IFREG | 0o644).unwrap();
+    assert_eq!(drive(&mut fs, &mut d, |x| x.pool_of(a)).unwrap(), 1);
+    assert_eq!(drive(&mut fs, &mut d, |x| x.pool_of(s)).unwrap(), 0);
+    // Data blocks follow the pool; directories and indirect blocks are
+    // metadata (system pool, disk 1).
+    let mut payload = Vec::new();
+    for b in 0..40u64 {
+        let (loc, _) = drive(&mut fs, &mut d, |x| x.map(a, b * 300, true))
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            tess_core::fs::split_disk(loc.disk).0,
+            1,
+            "data of a.dat on disk 1"
+        );
+        let data = vec![b as u8 + 1; bs as usize];
+        d.exec(IoReq::Write {
+            loc,
+            data: data.clone(),
+        });
+        payload.push((b * 300, data));
+        let (sl, _) = drive(&mut fs, &mut d, |x| x.map(s, b, true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(tess_core::fs::split_disk(sl.disk).0, 1);
+    }
+    drive(&mut fs, &mut d, |x| x.alloc_range(a, 20_000, 3)).unwrap();
+    for (disk, total) in [(0u16, 64u64), (1, 128)] {
+        let (blocks, free) = drive(&mut fs, &mut d, |x| x.pool_stats(disk)).unwrap();
+        assert!(
+            blocks > total * MB / bs - 100 && blocks <= total * MB / bs,
+            "{blocks}"
+        );
+        assert!(free < blocks);
+    }
+    assert!(drive(&mut fs, &mut d, |x| x.pool_stats(2)).is_err());
+    // Migrate a.dat to the system pool in two steps per chunk.
+    let mut from = Some(0);
+    let mut steps = 0;
+    while let Some(f) = from {
+        let (moved, next) = drive(&mut fs, &mut d, |x| x.migrate_alloc(a, f, 7, 0)).unwrap();
+        assert!(moved.len() <= 7);
+        for (_, src, dst) in &moved {
+            let data = d.read(*src, bs as usize);
+            d.exec(IoReq::Write { loc: *dst, data });
+        }
+        drive(&mut fs, &mut d, |x| x.migrate_switch(a, 0, &moved)).unwrap();
+        from = next;
+        steps += 1;
+    }
+    assert_eq!(steps, 7, "43 blocks, 7 per step");
+    assert_eq!(drive(&mut fs, &mut d, |x| x.pool_of(a)).unwrap(), 0);
+    for (l, data) in &payload {
+        let (loc, _) = drive(&mut fs, &mut d, |x| x.map(a, *l, false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(tess_core::fs::split_disk(loc.disk).0, 1);
+        assert_eq!(&d.read(loc, bs as usize), data);
+    }
+    // Preallocated blocks moved too and still read as holes.
+    let e = drive(&mut fs, &mut d, |x| x.extents(a, 20_000, 4)).unwrap();
+    assert_eq!(e.iter().map(|x| x.2).sum::<u64>(), 3);
+    assert!(
+        e.iter()
+            .all(|x| x.3 && tess_core::fs::split_disk(x.1.disk).0 == 1)
+    );
+    // A pool without disks cannot be a target.
+    assert!(drive(&mut fs, &mut d, |x| x.migrate_alloc(a, 0, 10, 2)).is_err());
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    drop(fs);
+    let mut fs = d.mount(id, 0);
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
 }

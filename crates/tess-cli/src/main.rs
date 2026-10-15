@@ -49,6 +49,56 @@ enum Cmd {
     /// Quotas of a file system mounted on this node (§17).
     #[command(subcommand)]
     Quota(QuotaCmd),
+    /// Storage pools of a file system (§9.1).
+    #[command(subcommand)]
+    Pool(PoolCmd),
+    /// Files of a file system mounted on this node.
+    #[command(subcommand)]
+    File(FileCmd),
+    /// Policy rules of a file system (§18).
+    #[command(subcommand)]
+    Policy(PolicyCmd),
+}
+
+#[derive(Subcommand)]
+enum PoolCmd {
+    /// Pools of file system `fs` with their disks; with `--mount`, also
+    /// their size and free space (the file system mounted there).
+    List {
+        fs: String,
+        #[arg(long)]
+        mount: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum FileCmd {
+    /// Storage pool of a file.
+    Pool { path: PathBuf },
+    /// Move a file's data to another pool while it stays in use (§18.4).
+    Migrate {
+        path: PathBuf,
+        #[arg(long)]
+        pool: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum PolicyCmd {
+    /// Install the rules in `file` (`-` for stdin) for file system `fs`;
+    /// placement rules apply to files created from then on.
+    Set { fs: String, file: PathBuf },
+    /// Print the installed rules.
+    Show { fs: String },
+    /// Run the MIGRATE, DELETE and LIST rules over the files under
+    /// `dir` (a mount of `fs`) once (§18.4). `--dry-run` only prints what
+    /// would be done.
+    Run {
+        fs: String,
+        dir: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -83,9 +133,17 @@ enum FsCmd {
     Create {
         name: String,
         /// One disk: an NSD name, or `a+b[+c]` for NSDs on different nodes
-        /// that hold mirror copies (§10.6).
+        /// that hold mirror copies (§10.6), optionally `@pool` and
+        /// `:dataOnly` / `:metadataOnly` / `:dataAndMetadata` (§9.1).
         #[arg(long = "nsd", required = true)]
         nsds: Vec<String>,
+        /// Storage pools after `system`, in id order (e.g. `--pool fast
+        /// --pool data`).
+        #[arg(long = "pool")]
+        pools: Vec<String>,
+        /// Pool new files go to without a placement rule.
+        #[arg(long)]
+        default_pool: Option<String>,
         /// Log slots (at least the number of nodes that will mount).
         #[arg(long, default_value_t = 8)]
         slots: u32,
@@ -474,6 +532,8 @@ fn run(cli: Cli) -> Res {
         Cmd::Fs(FsCmd::Create {
             name,
             nsds,
+            pools,
+            default_pool,
             slots,
             journal_mib,
             token_server,
@@ -494,6 +554,9 @@ fn run(cli: Cli) -> Res {
                 log_slots: slots,
                 token_server: ts,
                 disks: nsds.clone(),
+                pools,
+                default_pool,
+                policy: String::new(),
             };
             // Validate before touching any disk. The local module reaches
             // remote disks through their servers, which must already
@@ -506,15 +569,15 @@ fn run(cli: Cli) -> Res {
                 .id;
             let prep = next.mount_prepare(&f, me)?;
             let mut disks = Vec::new();
-            let groups = f.groups();
+            let specs = f.specs();
             for d in &prep.disks {
-                let n = groups
-                    .get(d.index as usize - 1)
-                    .and_then(|g| g.get(usize::from(d.member)))
-                    .ok_or("bad disk list")?;
+                let s = specs.get(d.index as usize - 1).ok_or("bad disk list")?;
+                let n = s.nsds.get(usize::from(d.member)).ok_or("bad disk list")?;
                 disks.push(CtlMkfsDisk {
                     disk: d.clone(),
                     fg: c.nsd(n)?.fg,
+                    pool: f.pool_id(s.pool).ok_or("unknown pool")?,
+                    usage: s.usage,
                 });
             }
             let req = Mkfs {
@@ -529,6 +592,14 @@ fn run(cli: Cli) -> Res {
                 replicas: f.replicas() as u8,
                 disks,
                 force,
+                pools: f
+                    .pool_names()
+                    .iter()
+                    .map(|p| tess_proto::wire::Bytes(p.as_bytes().to_vec()))
+                    .collect(),
+                default_pool: f
+                    .pool_id(f.default_pool.as_deref().unwrap_or("system"))
+                    .ok_or("unknown default pool")?,
             };
             Module::open()?.mkfs(&req)?;
             api.update(|c| Ok(c.add_fs(f.clone())?))?;
@@ -561,6 +632,105 @@ fn run(cli: Cli) -> Res {
             if r.n_problems > 0 && !repair {
                 std::process::exit(1);
             }
+        }
+        Cmd::Pool(PoolCmd::List { fs, mount }) => {
+            let c = api.require()?;
+            let f = c
+                .filesystems
+                .iter()
+                .find(|f| f.name == fs)
+                .ok_or("no such file system")?;
+            let specs = f.specs();
+            let dflt = f.default_pool.as_deref().unwrap_or("system");
+            for (i, p) in f.pool_names().iter().enumerate() {
+                let disks: Vec<String> = specs
+                    .iter()
+                    .filter(|s| s.pool == *p)
+                    .map(|s| s.nsds.join("+"))
+                    .collect();
+                let space = match &mount {
+                    Some(m) => {
+                        let r = Module::open()?.pool(&tess_proto::ctl::PoolReq {
+                            path: tess_proto::wire::Bytes(
+                                m.as_os_str().as_encoded_bytes().to_vec(),
+                            ),
+                            op: tess_proto::ctl::pool_op::STAT,
+                            pool: i as u16,
+                        })?;
+                        format!(
+                            "  {} free of {}",
+                            human(r.free * r.block_size),
+                            human(r.blocks * r.block_size)
+                        )
+                    }
+                    None => String::new(),
+                };
+                println!(
+                    "{i:>2} {p:<16}{}{space}  disks {}",
+                    if *p == dflt { " (default)" } else { "" },
+                    disks.join(" ")
+                );
+            }
+        }
+        Cmd::File(FileCmd::Pool { path }) => {
+            let r = pool_req(&path, tess_proto::ctl::pool_op::GET, 0)?;
+            let (_, f) = fs_of(&api, &path)?;
+            println!(
+                "{} pool {} ({} free of {})",
+                path.display(),
+                f.pool_names()
+                    .get(usize::from(r.pool))
+                    .copied()
+                    .unwrap_or("?"),
+                human(r.free * r.block_size),
+                human(r.blocks * r.block_size)
+            );
+        }
+        Cmd::File(FileCmd::Migrate { path, pool }) => {
+            let (_, f) = fs_of(&api, &path)?;
+            let id = f.pool_id(&pool).ok_or("no such pool")?;
+            let r = pool_req(&path, tess_proto::ctl::pool_op::MIGRATE, id)?;
+            println!("{}: {} blocks moved to {pool}", path.display(), r.moved);
+        }
+        Cmd::Policy(PolicyCmd::Set { fs, file }) => {
+            let text = if file.as_os_str() == "-" {
+                std::io::read_to_string(std::io::stdin())?
+            } else {
+                std::fs::read_to_string(&file)?
+            };
+            if let Err(e) = tess_core::policy::parse(text.as_bytes()) {
+                return Err(format!("{}: byte {}: {}", file.display(), e.at, e.msg).into());
+            }
+            let (_, c) = api.update(|c| {
+                let f = c
+                    .filesystems
+                    .iter_mut()
+                    .find(|f| f.name == fs)
+                    .ok_or("no such file system")?;
+                f.policy = text.clone();
+                c.cluster.epoch += 1;
+                Ok(())
+            })?;
+            println!("policy of {fs} installed, epoch {}", c.cluster.epoch);
+        }
+        Cmd::Policy(PolicyCmd::Show { fs }) => {
+            let c = api.require()?;
+            let f = c
+                .filesystems
+                .iter()
+                .find(|f| f.name == fs)
+                .ok_or("no such file system")?;
+            print!("{}", f.policy);
+        }
+        Cmd::Policy(PolicyCmd::Run { fs, dir, dry_run }) => {
+            let c = api.require()?;
+            let f = c
+                .filesystems
+                .iter()
+                .find(|f| f.name == fs)
+                .ok_or("no such file system")?
+                .clone();
+            policy_run(&f, &dir, dry_run)?;
         }
         Cmd::Quota(q) => {
             let (fs, op, kind, id, limits) = match q {
@@ -706,6 +876,232 @@ fn prepare(c: &ClusterConfig, name: &str) -> Result<(), Box<dyn std::error::Erro
         .ok_or("this host is not a cluster node")?
         .id;
     Module::open()?.mount_prepare(&c.mount_prepare(f, me)?)?;
+    Ok(())
+}
+
+/// `POOL` request about `path`.
+fn pool_req(
+    path: &std::path::Path,
+    op: u8,
+    pool: u16,
+) -> Result<tess_proto::ctl::PoolReply, Box<dyn std::error::Error>> {
+    let abs = std::fs::canonicalize(path)?;
+    Module::open()?.pool(&tess_proto::ctl::PoolReq {
+        path: tess_proto::wire::Bytes(abs.as_os_str().as_encoded_bytes().to_vec()),
+        op,
+        pool,
+    })
+}
+
+/// The tessera mount holding `path` and its file system's configuration.
+fn fs_of(
+    api: &Client,
+    path: &std::path::Path,
+) -> Result<(PathBuf, tesserad::config::FsConfig), Box<dyn std::error::Error>> {
+    let abs = std::fs::canonicalize(path)?;
+    let mounts = std::fs::read_to_string("/proc/mounts")?;
+    let mut best: Option<(PathBuf, String)> = None;
+    for l in mounts.lines() {
+        let mut w = l.split_whitespace();
+        let (Some(src), Some(dir), Some(ty)) = (w.next(), w.next(), w.next()) else {
+            continue;
+        };
+        let dir = PathBuf::from(dir.replace("\\040", " "));
+        if ty == "tessera"
+            && abs.starts_with(&dir)
+            && best
+                .as_ref()
+                .is_none_or(|(b, _)| dir.as_os_str().len() > b.as_os_str().len())
+        {
+            best = Some((dir, src.to_string()));
+        }
+    }
+    let (dir, name) = best.ok_or("not on a tessera file system")?;
+    let c = api.require()?;
+    let f = c
+        .filesystems
+        .iter()
+        .find(|f| f.name == name)
+        .ok_or("file system not configured")?
+        .clone();
+    Ok((dir, f))
+}
+
+fn human(b: u64) -> String {
+    const U: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    let mut v = b as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i + 1 < U.len() {
+        v /= 1024.0;
+        i += 1;
+    }
+    format!("{v:.1} {}", U.get(i).copied().unwrap_or("B"))
+}
+
+/// One pass of the MIGRATE, DELETE and LIST rules over the files under
+/// `dir` (§18.4). Files are visited in directory order; rules are tried
+/// in order and the first matching rule of each kind applies. MIGRATE
+/// with a THRESHOLD runs only while its source pool is above the high
+/// mark and stops at the low mark, moving the heaviest files first.
+fn policy_run(
+    f: &tesserad::config::FsConfig,
+    dir: &std::path::Path,
+    dry_run: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::MetadataExt;
+    use tess_core::policy::{Action, Attrs};
+    let pol =
+        tess_core::policy::parse(f.policy.as_bytes()).map_err(|e| format!("policy: {e:?}"))?;
+    let names = f.pool_names();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    // Every regular file with its attributes and pool.
+    struct F {
+        path: PathBuf,
+        md: std::fs::Metadata,
+        pool: u16,
+    }
+    let mut files = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d)? {
+            let e = e?;
+            let md = e.metadata()?;
+            if md.is_dir() {
+                stack.push(e.path());
+            } else if md.is_file() {
+                let pool = pool_req(&e.path(), tess_proto::ctl::pool_op::GET, 0)?.pool;
+                files.push(F {
+                    path: e.path(),
+                    md,
+                    pool,
+                });
+            }
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    let attrs = |x: &F| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        (
+            x.path
+                .file_name()
+                .map(|n| n.as_encoded_bytes().to_vec())
+                .unwrap_or_default(),
+            x.path.as_os_str().as_encoded_bytes().to_vec(),
+            names
+                .get(usize::from(x.pool))
+                .copied()
+                .unwrap_or("")
+                .as_bytes()
+                .to_vec(),
+        )
+    };
+    let eval = |x: &F, name: &[u8], path: &[u8], pool: &[u8], e: &tess_core::policy::Expr| {
+        let a = Attrs {
+            name: Some(name),
+            path: Some(path),
+            size: Some(x.md.size()),
+            kb_allocated: Some(x.md.blocks() / 2),
+            uid: Some(x.md.uid()),
+            gid: Some(x.md.gid()),
+            mode: Some(x.md.mode()),
+            atime: Some(x.md.atime()),
+            mtime: Some(x.md.mtime()),
+            ctime: Some(x.md.ctime()),
+            btime: None,
+            pool: Some(pool),
+            fileset: Some(b"root"),
+            nlink: u32::try_from(x.md.nlink()).ok(),
+            now,
+        };
+        (e.truth(&a), e.int(&a))
+    };
+    let matches = |x: &F, cond: &Option<tess_core::policy::Expr>| {
+        let (n, p, pl) = attrs(x);
+        cond.as_ref().is_none_or(|c| eval(x, &n, &p, &pl, c).0)
+    };
+    let mut done = std::collections::BTreeSet::new();
+    for r in &pol.rules {
+        match &r.action {
+            Action::SetPool(_) => {}
+            Action::List(list) => {
+                for (i, x) in files.iter().enumerate() {
+                    if !done.contains(&i) && matches(x, &r.cond) {
+                        println!("LIST {list} {}", x.path.display());
+                    }
+                }
+            }
+            Action::Delete { from } => {
+                for (i, x) in files.iter().enumerate() {
+                    let in_pool = from
+                        .as_deref()
+                        .is_none_or(|p| names.get(usize::from(x.pool)) == Some(&p));
+                    if done.contains(&i) || !in_pool || !matches(x, &r.cond) {
+                        continue;
+                    }
+                    println!("DELETE ({}) {}", r.name, x.path.display());
+                    if !dry_run {
+                        std::fs::remove_file(&x.path)?;
+                    }
+                    done.insert(i);
+                }
+            }
+            Action::Migrate {
+                from,
+                to,
+                threshold,
+                weight,
+            } => {
+                let to_id = f.pool_id(to).ok_or("unknown pool")?;
+                let from_id = match from {
+                    Some(p) => Some(f.pool_id(p).ok_or("unknown pool")?),
+                    None => None,
+                };
+                let mut cand: Vec<(i64, usize)> = files
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, x)| {
+                        !done.contains(i)
+                            && x.pool != to_id
+                            && from_id.is_none_or(|p| p == x.pool)
+                            && matches(x, &r.cond)
+                    })
+                    .map(|(i, x)| {
+                        let w = weight.as_ref().map_or(0, |w| {
+                            let (n, p, pl) = attrs(x);
+                            eval(x, &n, &p, &pl, w).1
+                        });
+                        (w, i)
+                    })
+                    .collect();
+                cand.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+                // Fill level of the source pool, from its space.
+                let fill = |p: u16| -> Result<u8, Box<dyn std::error::Error>> {
+                    let s = pool_req(dir, tess_proto::ctl::pool_op::STAT, p)?;
+                    Ok((100 - s.free.saturating_mul(100) / s.blocks.max(1)) as u8)
+                };
+                if let (Some((hi, _)), Some(p)) = (threshold, from_id)
+                    && fill(p)? < *hi
+                {
+                    continue;
+                }
+                for (_, i) in cand {
+                    if let (Some((_, lo)), Some(p)) = (threshold, from_id)
+                        && !dry_run
+                        && fill(p)? <= *lo
+                    {
+                        break;
+                    }
+                    let Some(x) = files.get(i) else { continue };
+                    println!("MIGRATE ({}) {} -> {to}", r.name, x.path.display());
+                    if !dry_run {
+                        pool_req(&x.path, tess_proto::ctl::pool_op::MIGRATE, to_id)?;
+                    }
+                    done.insert(i);
+                }
+            }
+        }
+    }
     Ok(())
 }
 

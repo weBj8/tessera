@@ -6,7 +6,7 @@
 # on every VM, creates the cluster configuration with `tess`, loads the
 # module, starts tesserad and checks that every node sees all peers up.
 #
-# Usage: tests/vm/harness.sh {deploy|up|check|single|cluster|stress|failover|mirror|xfstests|down|logs|all}
+# Usage: tests/vm/harness.sh {deploy|up|check|single|cluster|stress|failover|mirror|pools|xfstests|down|logs|all}
 #
 #   up/check  step 1: cluster formation: config store (Raft) on every
 #             node, full TCP mesh
@@ -20,6 +20,7 @@
 #             symlinks, and survive umount + remount
 #   mirror    mirrored disk: its server fails, resync, the other copy fails
 #   stress    fsx and fsstress on every node at once (xfstests' ltp tools)
+#   pools     storage pools, placement and migration rules (M5)
 #   xfstests  xfstests generic quick group on the first VM (M1)
 #   failover  node failure: one VM is frozen holding the metadata token;
 #             the others recover its journal and continue; it rejoins
@@ -647,6 +648,59 @@ xfstests() {
 	log "PASS: xfstests ${XFSTESTS_GROUP:--g quick}"
 }
 
+# Storage pools and policy (§9.1, §18, M5 exit criterion): fs4 has a
+# `system` pool (metadata) on the first VM's data disk, a `fast` pool on
+# the second's and a `slow` pool on the third's. A placement rule puts
+# checkpoints on `fast`, the rest goes to `slow`; a MIGRATE rule moves
+# files from `fast` to `slow` while they are open and written on another
+# node; data must stay intact everywhere.
+pools() {
+	local m=/mnt/fs4 v sha
+	up
+	check >/dev/null
+	log "fs4: system pool on ${VMS[0]}, fast on ${VMS[1]}, slow on ${VMS[2]}"
+	for i in 0 1 2; do
+		v=${VMS[$i]}
+		vm "$v" "tess nsd create p$i --device $(data_disk "$v") --force"
+	done
+	sleep 2
+	vm "$BUILD_VM" "tess fs create fs4 --nsd p0 --nsd p1@fast:dataOnly --nsd p2@slow:dataOnly --pool fast --pool slow --default-pool slow --slots ${#VMS[@]} --force"
+	vm "$BUILD_VM" "printf '%s\n' \"RULE 'ckpt' SET POOL 'fast' WHERE NAME LIKE '%.chk'\" >/tmp/pol && tess policy set fs4 /tmp/pol && tess policy show fs4"
+	sleep 2
+	for v in "${VMS[@]}"; do
+		vm "$v" "tess fs mount fs4 $m"
+	done
+	vm "$BUILD_VM" "tess pool list fs4 --mount $m" | tee "$LOGS/pools.list"
+	log "placement: *.chk on fast, others on slow, directories on system"
+	vm "${VMS[1]}" "mkdir -p $m/run && dd if=/dev/urandom of=$m/run/a.chk bs=1M count=32 status=none && dd if=/dev/urandom of=$m/run/b.dat bs=1M count=8 status=none && sync"
+	[ "$(vm "${VMS[2]}" "tess file pool $m/run/a.chk" | awk '{print $3}')" = fast ]
+	[ "$(vm "${VMS[0]}" "tess file pool $m/run/b.dat" | awk '{print $3}')" = slow ]
+	sha=$(vm "${VMS[1]}" "sha256sum <$m/run/a.chk")
+	log "migrate a.chk fast -> slow from ${VMS[0]} while ${VMS[2]} appends to it"
+	vm "${VMS[2]}" "for i in \$(seq 20); do printf 'line %03d\n' \$i >>$m/run/a.chk; sleep 0.2; done" &
+	sleep 1
+	vm "${VMS[0]}" "tess file migrate $m/run/a.chk --pool slow" | tee "$LOGS/pools.migrate"
+	wait
+	[ "$(vm "${VMS[1]}" "tess file pool $m/run/a.chk" | awk '{print $3}')" = slow ]
+	for v in "${VMS[@]}"; do
+		[ "$(vm "$v" "echo 3 >/proc/sys/vm/drop_caches; head -c 33554432 $m/run/a.chk | sha256sum")" = "$sha" ]
+		[ "$(vm "$v" "tail -n 1 $m/run/a.chk")" = "line 020" ]
+	done
+	log "policy run: MIGRATE every *.chk back to fast, LIST the rest"
+	vm "$BUILD_VM" "printf '%s\n' \"RULE 'ckpt' SET POOL 'fast' WHERE NAME LIKE '%.chk'\" \"RULE 'up' MIGRATE FROM POOL 'slow' TO POOL 'fast' WEIGHT(FILE_SIZE) WHERE NAME LIKE '%.chk'\" \"RULE 'rest' LIST 'other' WHERE NAME NOT LIKE '%.chk'\" >/tmp/pol && tess policy set fs4 /tmp/pol"
+	vm "${VMS[1]}" "tess policy run fs4 $m" | tee "$LOGS/pools.run"
+	grep -q "MIGRATE (up) $m/run/a.chk -> fast" "$LOGS/pools.run"
+	grep -q "LIST other $m/run/b.dat" "$LOGS/pools.run"
+	[ "$(vm "${VMS[0]}" "tess file pool $m/run/a.chk" | awk '{print $3}')" = fast ]
+	log "umount everywhere, fsck"
+	for v in "${VMS[@]}"; do
+		vm "$v" "umount $m"
+	done
+	vm "${VMS[1]}" "tess fs fsck fs4" | tee "$LOGS/pools.fsck"
+	grep -q ' 0 problems, 0 repaired, 0 orphans' "$LOGS/pools.fsck"
+	log "PASS: storage pools, placement and migration"
+}
+
 # Stress (M2): fsx on a private file and fsstress in a private directory
 # on every node at once, over one file system, then a cross-node listing
 # check and a remount. fsx and fsstress come from xfstests, built on the
@@ -717,12 +771,13 @@ cluster) cluster ;;
 failover) failover ;;
 stress) stress ;;
 mirror) mirror ;;
+pools) pools ;;
 xfstests) xfstests ;;
 down) down ;;
 logs) logs ;;
-all) deploy && up && check && single && cluster && stress && failover && mirror ;;
+all) deploy && up && check && single && cluster && stress && failover && mirror && pools ;;
 *)
-	echo "usage: $0 {deploy|up|check|single|cluster|stress|failover|mirror|xfstests|down|logs|all}" >&2
+	echo "usage: $0 {deploy|up|check|single|cluster|stress|failover|mirror|pools|xfstests|down|logs|all}" >&2
 	exit 2
 	;;
 esac

@@ -259,6 +259,26 @@
 #define TESS_STATE_UNKNOWN 255
 
 /**
+ * `PoolReq.op`: the file's pool.
+ */
+#define TESS_POOL_GET 0
+
+/**
+ * `PoolReq.op`: move the file to `pool`.
+ */
+#define TESS_POOL_MIGRATE 1
+
+/**
+ * `PoolReq.op`: space of `pool`.
+ */
+#define TESS_POOL_STAT 2
+
+/**
+ * Longest path of a `POOL` request.
+ */
+#define TESS_MAX_POOL_PATH 4096
+
+/**
  * Opaque mounted file system.
  */
 struct tess_fs;
@@ -346,6 +366,17 @@ struct tess_setattr {
 };
 
 /**
+ * One block of a pool migration: copy `from` to `to`, then switch.
+ */
+struct tess_migrate {
+  uint64_t logical;
+  uint64_t from_off;
+  uint64_t to_off;
+  uint32_t from_disk;
+  uint32_t to_disk;
+};
+
+/**
  * One mapped extent of a file (fiemap): `count` blocks from logical
  * block `logical`, contiguous on disk `disk` from byte `off`.
  */
@@ -380,6 +411,14 @@ struct tess_statfs {
    */
   uint64_t avail_blocks;
   uint64_t files;
+};
+
+/**
+ * `POOL` request fields for the kernel.
+ */
+struct tess_pool_req {
+  uint32_t op;
+  uint32_t pool;
 };
 
 /**
@@ -548,6 +587,15 @@ int32_t tess_label_offsets(uint64_t size, uint64_t *out);
  * `n` must be live; `blob` readable for `len` bytes.
  */
 int32_t tess_node_mount_prepare(struct tess_node *n, const uint8_t *blob, size_t len);
+
+/**
+ * A new [`MountPrepare`] (Wire-encoded) arrived: if it is for this mount's
+ * file system, install its policy (§18.3).
+ *
+ * # Safety
+ * `f` must be live; `blob` readable for `len` bytes.
+ */
+int32_t tess_fs_prepare_changed(struct tess_fs *f, const uint8_t *blob, size_t len);
 
 /**
  * Create the handle for mounting the prepared file system `name`; NULL if
@@ -879,6 +927,53 @@ int32_t tess_fs_map(struct tess_fs *f,
  * `f` must be live.
  */
 int32_t tess_fs_alloc_range(struct tess_fs *f, uint64_t ino, uint64_t first, uint64_t count);
+
+/**
+ * Pool migration step 1 ([`Fs::migrate_alloc`](tess_core::fs::Fs)): up
+ * to `max` blocks from `first` into `out` (`*n` of them to copy),
+ * `*next` where to continue, `*more` whether to.
+ *
+ * # Safety
+ * `f` must be live; `out` writable for `max` entries; `n`, `next` and
+ * `more` writable.
+ */
+int32_t tess_fs_migrate_alloc(struct tess_fs *f,
+                              uint64_t ino,
+                              uint64_t first,
+                              uint32_t pool,
+                              struct tess_migrate *out,
+                              uint32_t max,
+                              uint32_t *n,
+                              uint64_t *next,
+                              bool *more);
+
+/**
+ * Pool migration step 2: switch the `n` copied blocks in `moved`.
+ *
+ * # Safety
+ * `f` must be live; `moved` readable for `n` entries.
+ */
+int32_t tess_fs_migrate_switch(struct tess_fs *f,
+                               uint64_t ino,
+                               uint32_t pool,
+                               const struct tess_migrate *moved,
+                               uint32_t n);
+
+/**
+ * Storage pool of file `ino`.
+ *
+ * # Safety
+ * `f` must be live; `pool` writable.
+ */
+int32_t tess_fs_pool_of(struct tess_fs *f, uint64_t ino, uint32_t *pool);
+
+/**
+ * Blocks and free blocks of pool `pool` (block size units).
+ *
+ * # Safety
+ * `f` must be live; `blocks` and `free` writable.
+ */
+int32_t tess_fs_pool_stats(struct tess_fs *f, uint32_t pool, uint64_t *blocks, uint64_t *free);
 
 /**
  * Up to `max` orphan inode numbers at or after `from` into `out`, their
@@ -1401,6 +1496,33 @@ int32_t tess_fs_used_extents(struct tess_fs *f, uint32_t index);
 uint32_t tess_node_nsd_state(const struct tess_node *n,
                              const uint8_t *fs_id,
                              const uint8_t *nsd_id);
+
+/**
+ * Decode a `POOL` request: its path (NUL-terminated) into `path`.
+ *
+ * # Safety
+ * `blob` readable for `len` bytes, `path` writable for `cap`, `q`
+ * writable.
+ */
+int32_t tess_pool_parse(const uint8_t *blob,
+                        size_t len,
+                        uint8_t *path,
+                        size_t cap,
+                        struct tess_pool_req *q);
+
+/**
+ * Encode a `POOL` reply into `out`; returns its length.
+ *
+ * # Safety
+ * `out` writable for `cap` bytes.
+ */
+int32_t tess_pool_reply(uint32_t pool,
+                        uint64_t block_size,
+                        uint64_t blocks,
+                        uint64_t free,
+                        uint64_t moved,
+                        uint8_t *out,
+                        size_t cap);
 
 #if defined(TESS_KERNEL)
 /**

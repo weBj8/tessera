@@ -19,6 +19,7 @@ path = "src/main.rs"
 tess-proto = { path = "../tess-proto" }
 tess-format = { path = "../tess-format" }
 tess-raft = { path = "../tess-raft" }
+tess-core = { path = "../tess-core" }
 tess-wire-derive = { path = "../tess-wire-derive" }
 clap = { version = "=4.6.7", features = ["derive"] }
 neli = "=0.7.4"

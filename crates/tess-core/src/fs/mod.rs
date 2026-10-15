@@ -198,10 +198,11 @@ impl Ctx<'_> {
     pub fn block_key(&self, exp: &Expect) -> Option<TokenKey> {
         match exp.block_type {
             BlockType::Alloc => {
-                let per_region = self.geo.disks.len() as u64 * self.geo.segs_per_region();
+                let pool =
+                    u16::try_from(exp.owner_ino.checked_sub(geo::sysino::ALLOC_MAP)?).ok()?;
                 Some(TokenKey::AllocRegion {
-                    pool: 0,
-                    region: u32::try_from(exp.logical / per_region.max(1)).unwrap_or(u32::MAX),
+                    pool,
+                    region: self.geo.seg_region(pool, exp.logical).unwrap_or(u32::MAX),
                 })
             }
             BlockType::InoAlloc => Some(TokenKey::InoRegion {

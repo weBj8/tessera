@@ -112,7 +112,7 @@ impl Fixed for PoolEntry {
         r.zeros(64)?;
         if !(16..=24).contains(&block_shift)
             || !(crate::region::MIN_SUB_SHIFT..=crate::region::MAX_SUB_SHIFT).contains(&sub_shift)
-            || block_shift - sub_shift < 12
+            || block_shift - sub_shift < 9
             || flags & !pool_flags::ALL != 0
             || n_regions == 0
         {

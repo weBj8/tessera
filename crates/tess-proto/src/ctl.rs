@@ -43,6 +43,7 @@ pub mod genl {
     pub const CMD_FSCK: u8 = 9;
     /// `QUOTA`: blob = [`super::Quota`], reply blob = [`super::QuotaReply`].
     pub const CMD_QUOTA: u8 = 10;
+    pub const CMD_POOL: u8 = 11;
     /// The single attribute carrying a Wire-encoded body.
     pub const ATTR_BLOB: u16 = 1;
 }
@@ -210,7 +211,12 @@ pub struct MountPrepare {
     /// Owner of each log slot (node id, 0 = unused): the token server
     /// replays the slot of a failed node (§13.1).
     pub slot_nodes: Vec<NodeId>,
+    /// Policy rules (§18, text); placement rules apply at create.
+    pub policy: Bytes,
 }
+
+/// Longest policy text.
+pub const MAX_POLICY: usize = 64 * 1024;
 
 impl MountPrepare {
     pub fn check(&self) -> Result<(), WireError> {
@@ -225,6 +231,7 @@ impl MountPrepare {
             && self.local != 0
             && self.token_server != 0
             && self.slot_nodes.len() <= usize::from(u16::MAX)
+            && self.policy.0.len() <= MAX_POLICY
             && disks_ok(&self.disks);
         if ok { Ok(()) } else { Err(WireError::Invalid) }
     }
@@ -279,7 +286,14 @@ pub struct MkfsDisk {
     pub disk: MountDisk,
     /// Failure group.
     pub fg: u32,
+    /// Storage pool (index into [`Mkfs::pools`]) and usage (`DiskUsage`
+    /// as u8, Appendix I.1).
+    pub pool: u16,
+    pub usage: u8,
 }
+
+/// Most storage pools per file system.
+pub const MAX_POOLS: usize = 16;
 
 /// Create a file system (`MKFS`, §19.2). The module writes it through its
 /// own disk access paths, so disks attached to other nodes work as well.
@@ -306,6 +320,10 @@ pub struct Mkfs {
     /// checked that the configuration no longer has that file system
     /// (`tess fs create --force`).
     pub force: bool,
+    /// Pool names; pool 0 is `system`.
+    pub pools: Vec<Bytes>,
+    /// Pool new files go to without a placement rule.
+    pub default_pool: u16,
 }
 
 impl Mkfs {
@@ -315,6 +333,13 @@ impl Mkfs {
             || self.journal_bytes == 0
             || self.replicas == 0
             || self.replicas > MAX_MIRRORS
+            || self.pools.is_empty()
+            || self.pools.len() > MAX_POOLS
+            || usize::from(self.default_pool) >= self.pools.len()
+            || self
+                .disks
+                .iter()
+                .any(|d| usize::from(d.pool) >= self.pools.len() || d.usage > 3)
         {
             return Err(WireError::Invalid);
         }
@@ -333,6 +358,7 @@ impl Mkfs {
             n_nodes: 1,
             disks: self.disks.iter().map(|d| d.disk.clone()).collect(),
             slot_nodes: Vec::new(),
+            policy: Bytes::default(),
         }
     }
 }
@@ -424,6 +450,52 @@ pub struct QuotaUsage {
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
 pub struct QuotaReply {
     pub entries: Vec<QuotaUsage>,
+}
+
+/// `PoolReq.op` values.
+pub mod pool_op {
+    /// The pool of the file at `path`, and that pool's space.
+    pub const GET: u8 = 0;
+    /// Move the file's data to `pool` (`tess file migrate`).
+    pub const MIGRATE: u8 = 1;
+    /// Space of pool `pool` of the file system holding `path`.
+    pub const STAT: u8 = 2;
+}
+
+/// Longest path in a [`PoolReq`].
+pub const MAX_POOL_PATH: usize = 4096;
+
+/// A storage pool request about a file of a mounted file system (`POOL`,
+/// §9.1, §18.4).
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+#[wire(check)]
+pub struct PoolReq {
+    pub path: Bytes,
+    pub op: u8,
+    pub pool: u16,
+}
+
+impl PoolReq {
+    pub fn check(&self) -> Result<(), WireError> {
+        let p = &self.path.0;
+        if p.is_empty() || p.len() > MAX_POOL_PATH || p.contains(&0) || self.op > pool_op::STAT {
+            return Err(WireError::Invalid);
+        }
+        Ok(())
+    }
+}
+
+/// Reply to `POOL`.
+#[derive(Wire, Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct PoolReply {
+    pub pool: u16,
+    pub block_size: u64,
+    pub blocks: u64,
+    pub free: u64,
+    /// Blocks copied by a migration.
+    pub moved: u64,
 }
 
 /// Upper bound on NSDs served by one node.

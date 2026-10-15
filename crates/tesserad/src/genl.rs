@@ -26,6 +26,7 @@ pub enum Cmd {
     Resync = 8,
     Fsck = 9,
     Quota = 10,
+    Pool = 11,
 }
 impl neli::consts::genl::Cmd for Cmd {}
 
@@ -48,6 +49,7 @@ const _: () = assert!(
         && genl::CMD_RESYNC == 8
         && genl::CMD_FSCK == 9
         && genl::CMD_QUOTA == 10
+        && genl::CMD_POOL == 11
 );
 const _: () = assert!(genl::ATTR_BLOB == 1);
 
@@ -148,6 +150,14 @@ impl Module {
             .call(Cmd::Fsck, Some(r.to_vec()?))?
             .ok_or("FSCK reply without payload")?;
         Ok(tess_proto::ctl::FsckReport::from_slice(&blob)?)
+    }
+
+    /// Storage pool of a file, pool space, or migration (§18.4).
+    pub fn pool(&self, r: &tess_proto::ctl::PoolReq) -> Result<tess_proto::ctl::PoolReply, Err> {
+        let blob = self
+            .call(Cmd::Pool, Some(r.to_vec()?))?
+            .ok_or("POOL reply without payload")?;
+        Ok(tess_proto::ctl::PoolReply::from_slice(&blob)?)
     }
 
     /// Quota limits and usage (§17) of a file system mounted here.

@@ -514,8 +514,8 @@ fn sys_files(geo: &super::geo::Geometry) -> Vec<u64> {
         sysino::QUOTA_USER,
         sysino::QUOTA_GROUP,
         sysino::INO_ALLOC,
-        sysino::ALLOC_MAP,
     ];
+    v.extend(geo.pool_ids().map(|p| sysino::ALLOC_MAP + u64::from(p)));
     v.extend((0..u64::from(geo.log_slots)).map(|s| sysino::JOURNAL_BASE + s));
     v
 }

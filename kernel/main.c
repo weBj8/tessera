@@ -142,6 +142,20 @@ void tess_expel(void)
 	wake_up_all(&tm.lease_wq);
 }
 
+/* A new mount request: live mounts of its file system take its policy. */
+void tess_prepare_changed(const void *blob, size_t len)
+{
+	struct tess_sb *s;
+
+	mutex_lock(&tm.mounts_lock);
+	list_for_each_entry(s, &tm.mounts, list) {
+		tess_lock(s);
+		tess_fs_prepare_changed(s->fs, blob, len);
+		tess_unlock(s);
+	}
+	mutex_unlock(&tm.mounts_lock);
+}
+
 static void tess_tick(struct work_struct *w)
 {
 	mutex_lock(&tm.lock);

@@ -317,6 +317,37 @@ pub unsafe extern "C" fn tess_node_mount_prepare(
     0
 }
 
+/// A new [`MountPrepare`] (Wire-encoded) arrived: if it is for this mount's
+/// file system, install its policy (§18.3).
+///
+/// # Safety
+/// `f` must be live; `blob` readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_prepare_changed(
+    f: *mut tess_fs,
+    blob: *const u8,
+    len: usize,
+) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(f), b) = (unsafe { fs(f) }, unsafe { slice(blob, len) }) else {
+        return TESS_EINVAL;
+    };
+    let Ok(p) = MountPrepare::from_slice(b) else {
+        return TESS_EINVAL;
+    };
+    if p.fs_id != f.prep.fs_id || p.policy == f.prep.policy {
+        return 0;
+    }
+    let Ok(pol) = tess_core::policy::parse(&p.policy.0) else {
+        return TESS_EINVAL;
+    };
+    f.prep.policy = p.policy;
+    if let Some(x) = f.fs.as_mut() {
+        x.set_policy(pol);
+    }
+    0
+}
+
 /// Create the handle for mounting the prepared file system `name`; NULL if
 /// it was not prepared.
 ///
@@ -465,7 +496,13 @@ pub unsafe extern "C" fn tess_fs_mkfs(f: *mut tess_fs) -> i32 {
     for (d, l) in job.req.disks.iter().zip(&job.labels) {
         let Some(l) = l else { return TESS_EINVAL };
         if d.disk.member == 0 {
-            disks.push(CoreMkfsDisk::new(*l, d.fg));
+            let mut m = CoreMkfsDisk::new(*l, d.fg);
+            m.pool = d.pool;
+            let Ok(u) = tess_format::desc::DiskUsage::from_u8(d.usage) else {
+                return TESS_EINVAL;
+            };
+            m.usage = u;
+            disks.push(m);
         } else if let Some(last) = disks.last_mut() {
             last.mirrors.push(*l);
         } else {
@@ -477,6 +514,12 @@ pub unsafe extern "C" fn tess_fs_mkfs(f: *mut tess_fs) -> i32 {
     p.journal_bytes = r.journal_bytes;
     p.repl_meta = r.replicas.max(1);
     p.repl_data = r.replicas.max(1);
+    p.pools = r
+        .pools
+        .iter()
+        .map(|n| tess_core::fs::mkfs::PoolSpec { name: n.0.clone() })
+        .collect();
+    p.default_pool = r.default_pool;
     match mkfs(&p, &disks) {
         Ok(ios) => {
             job.ios = ios.into();
@@ -811,6 +854,9 @@ pub unsafe extern "C" fn tess_fs_mount(f: *mut tess_fs, now: tess_ts) -> i32 {
         });
         if let Some(x) = f.fs.as_mut() {
             x.set_locking(f.locking);
+            // tesserad validated the rules; a policy that fails to parse
+            // here places nothing.
+            x.set_policy(tess_core::policy::parse(&p.policy.0).unwrap_or_default());
         }
     }
     result(f.fs().and_then(|x| x.mount(ts(now))), |_| ())
@@ -1189,6 +1235,148 @@ pub unsafe extern "C" fn tess_fs_alloc_range(
         f.fs().and_then(|x| x.alloc_range(ino, first, count)),
         |_| (),
     )
+}
+
+/// One block of a pool migration: copy `from` to `to`, then switch.
+#[repr(C)]
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy)]
+pub struct tess_migrate {
+    pub logical: u64,
+    pub from_off: u64,
+    pub to_off: u64,
+    pub from_disk: u32,
+    pub to_disk: u32,
+}
+
+/// Pool migration step 1 ([`Fs::migrate_alloc`](tess_core::fs::Fs)): up
+/// to `max` blocks from `first` into `out` (`*n` of them to copy),
+/// `*next` where to continue, `*more` whether to.
+///
+/// # Safety
+/// `f` must be live; `out` writable for `max` entries; `n`, `next` and
+/// `more` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_migrate_alloc(
+    f: *mut tess_fs,
+    ino: u64,
+    first: u64,
+    pool: u32,
+    out: *mut tess_migrate,
+    max: u32,
+    n: *mut u32,
+    next: *mut u64,
+    more: *mut bool,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    let Ok(pool) = u16::try_from(pool) else {
+        return TESS_EINVAL;
+    };
+    if out.is_null() {
+        return TESS_EINVAL;
+    }
+    result(
+        f.fs()
+            .and_then(|x| x.migrate_alloc(ino, first, max as usize, pool)),
+        |(v, nx)| {
+            for (i, (l, a, b)) in v.iter().enumerate() {
+                // SAFETY: caller contract: `i < max`.
+                unsafe {
+                    out.add(i).write(tess_migrate {
+                        logical: *l,
+                        from_off: a.off,
+                        to_off: b.off,
+                        from_disk: a.disk,
+                        to_disk: b.disk,
+                    })
+                };
+            }
+            // SAFETY: caller contract.
+            unsafe {
+                put(n, v.len() as u32);
+                put(next, nx.unwrap_or(0));
+                put(more, nx.is_some());
+            }
+        },
+    )
+}
+
+/// Pool migration step 2: switch the `n` copied blocks in `moved`.
+///
+/// # Safety
+/// `f` must be live; `moved` readable for `n` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_migrate_switch(
+    f: *mut tess_fs,
+    ino: u64,
+    pool: u32,
+    moved: *const tess_migrate,
+    n: u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    let Ok(pool) = u16::try_from(pool) else {
+        return TESS_EINVAL;
+    };
+    let mut v = Vec::new();
+    for i in 0..n as usize {
+        // SAFETY: caller contract.
+        let m = unsafe { moved.add(i).read() };
+        v.push((
+            m.logical,
+            tess_core::fs::cache::Loc::new(m.from_disk, m.from_off),
+            tess_core::fs::cache::Loc::new(m.to_disk, m.to_off),
+        ));
+    }
+    result(f.fs().and_then(|x| x.migrate_switch(ino, pool, &v)), |_| ())
+}
+
+/// Storage pool of file `ino`.
+///
+/// # Safety
+/// `f` must be live; `pool` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_pool_of(f: *mut tess_fs, ino: u64, pool: *mut u32) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    // SAFETY: caller contract.
+    result(f.fs().and_then(|x| x.pool_of(ino)), |p| unsafe {
+        put(pool, u32::from(p))
+    })
+}
+
+/// Blocks and free blocks of pool `pool` (block size units).
+///
+/// # Safety
+/// `f` must be live; `blocks` and `free` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_pool_stats(
+    f: *mut tess_fs,
+    pool: u32,
+    blocks: *mut u64,
+    free: *mut u64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    let Ok(pool) = u16::try_from(pool) else {
+        return TESS_EINVAL;
+    };
+    result(f.fs().and_then(|x| x.pool_stats(pool)), |(b, fr)| {
+        // SAFETY: caller contract.
+        unsafe {
+            put(blocks, b);
+            put(free, fr);
+        }
+    })
 }
 
 /// Up to `max` orphan inode numbers at or after `from` into `out`, their
@@ -2404,3 +2592,91 @@ pub unsafe extern "C" fn tess_node_nsd_state(
 
 /// [`tess_node_nsd_state`] of an NSD in no prepared file system.
 pub const TESS_STATE_UNKNOWN: u32 = 255;
+
+/// `POOL` request fields for the kernel.
+#[repr(C)]
+#[allow(non_camel_case_types)]
+pub struct tess_pool_req {
+    pub op: u32,
+    pub pool: u32,
+}
+
+/// `PoolReq.op`: the file's pool.
+pub const TESS_POOL_GET: u32 = 0;
+/// `PoolReq.op`: move the file to `pool`.
+pub const TESS_POOL_MIGRATE: u32 = 1;
+/// `PoolReq.op`: space of `pool`.
+pub const TESS_POOL_STAT: u32 = 2;
+/// Longest path of a `POOL` request.
+pub const TESS_MAX_POOL_PATH: usize = 4096;
+const _: () = assert!(
+    TESS_POOL_GET == tess_proto::ctl::pool_op::GET as u32
+        && TESS_POOL_MIGRATE == tess_proto::ctl::pool_op::MIGRATE as u32
+        && TESS_POOL_STAT == tess_proto::ctl::pool_op::STAT as u32
+        && TESS_MAX_POOL_PATH == tess_proto::ctl::MAX_POOL_PATH
+);
+
+/// Decode a `POOL` request: its path (NUL-terminated) into `path`.
+///
+/// # Safety
+/// `blob` readable for `len` bytes, `path` writable for `cap`, `q`
+/// writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_pool_parse(
+    blob: *const u8,
+    len: usize,
+    path: *mut u8,
+    cap: usize,
+    q: *mut tess_pool_req,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Ok(r) = tess_proto::ctl::PoolReq::from_slice(unsafe { slice(blob, len) }) else {
+        return TESS_EINVAL;
+    };
+    let p = &r.path.0;
+    if p.len() >= cap || path.is_null() || q.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract; `p.len() < cap`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(p.as_ptr(), path, p.len());
+        path.add(p.len()).write(0);
+        q.write(tess_pool_req {
+            op: u32::from(r.op),
+            pool: u32::from(r.pool),
+        });
+    }
+    0
+}
+
+/// Encode a `POOL` reply into `out`; returns its length.
+///
+/// # Safety
+/// `out` writable for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_pool_reply(
+    pool: u32,
+    block_size: u64,
+    blocks: u64,
+    free: u64,
+    moved: u64,
+    out: *mut u8,
+    cap: usize,
+) -> i32 {
+    let r = tess_proto::ctl::PoolReply {
+        pool: pool as u16,
+        block_size,
+        blocks,
+        free,
+        moved,
+    };
+    let Ok(b) = r.to_vec() else {
+        return TESS_EINVAL;
+    };
+    if b.len() > cap || out.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract.
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), out, b.len()) };
+    b.len() as i32
+}

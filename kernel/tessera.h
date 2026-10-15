@@ -266,6 +266,8 @@ void tess_tok_put(struct tess_sb *s, u32 key_type, u64 ino);
 void tess_tok_put_mode(struct tess_sb *s, u32 key_type, u64 ino, u32 mode);
 /* Pin a Flock/Open token; a holder that keeps it fails it without wait. */
 int tess_pin_held(struct tess_sb *s, u32 kt, u64 ino, u32 mode, bool wait);
+/* A new MOUNT_PREPARE: live mounts of its file system take its policy. */
+void tess_prepare_changed(const void *blob, size_t len);
 /* Free orphans nobody has open (mount, §9.3). */
 void tess_reclaim_orphans(struct tess_sb *s);
 /* Metadata token pinned and the mount locked, or an error. */
@@ -328,6 +330,7 @@ int tess_resync(struct tess_sb *s, u32 index, u32 member, u64 *scanned,
 void tess_disks_close(struct tess_sb *s);
 int tess_disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf, size_t len,
 		 bool write);
+int tess_disk_flush(struct tess_sb *s, u32 disk);
 int tess_drain(struct tess_sb *s);	/* caller holds s->lock */
 
 /* vfs/super.c */
@@ -350,6 +353,9 @@ extern const struct file_operations tess_file_fops;
 extern const struct address_space_operations tess_aops;
 long tess_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
 int tess_shutdown(struct super_block *sb, u32 flags);
+extern struct file_system_type tess_fs_type;
+/* Move a regular file's data to pool `pool` (§18.4). */
+int tess_migrate(struct inode *inode, u32 pool, u64 *moved);
 int tess_fiemap(struct inode *inode, struct fiemap_extent_info *fi, u64 start,
 		u64 len);
 int tess_fsync(struct file *file, loff_t start, loff_t end, int datasync);

@@ -310,7 +310,7 @@ static void tess_kill_sb(struct super_block *sb)
 	}
 }
 
-static struct file_system_type tess_fs_type = {
+struct file_system_type tess_fs_type = {
 	.owner = THIS_MODULE,
 	.name = "tessera",
 	.init_fs_context = tess_init_fs_context,

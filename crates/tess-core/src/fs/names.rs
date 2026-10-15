@@ -238,7 +238,7 @@ impl Fs {
                     gid: whiteout_owner(&src).1,
                     rdev: 0,
                 };
-                super::ops::create_in(c, sdir, sname, n, now)?;
+                super::ops::create_in(c, sdir, sname, n, now, 0)?;
             }
             Ok(r)
         })

@@ -15,7 +15,7 @@ use tess_format::region::{Segment, SegmentRef};
 
 use super::bmap::Create;
 use super::cache::Loc;
-use super::geo::sysino;
+use super::geo::{Use, sysino};
 use super::{Ctx, FsError};
 
 /// Saved allocation cursors.
@@ -104,28 +104,38 @@ impl Ctx<'_> {
         disk: u32,
         k: u64,
     ) -> Result<(DiskAddr, tess_format::block::Expect), FsError> {
-        let logical = self.geo.seg_logical(region, disk, k)?;
+        let (map, logical) = self.geo.seg_logical(region, disk, k)?;
         let a = self
-            .bmap(sysino::ALLOC_MAP, logical, Create::No)?
+            .bmap(map, logical, Create::No)?
             .ok_or(FsError::Corrupt)?
             .addr;
-        let g = self.sys_gen(sysino::ALLOC_MAP)?;
-        Ok((
-            a,
-            self.expect(BlockType::Alloc, sysino::ALLOC_MAP, g, logical),
-        ))
+        let g = self.sys_gen(map)?;
+        Ok((a, self.expect(BlockType::Alloc, map, g, logical)))
     }
 
-    /// Allocate one full block.
+    /// Allocate one full block for metadata (`system` pool).
     pub fn alloc_block(&mut self) -> Result<DiskAddr, FsError> {
+        self.alloc_for(Use::Meta)
+    }
+
+    /// Allocate one full block for `u`, striping round-robin over the
+    /// disks that take it (§9.1).
+    pub fn alloc_for(&mut self, u: Use) -> Result<DiskAddr, FsError> {
         let nr = self.alloc.regions.len();
-        let nd = self.geo.disks.len();
+        let disks: Vec<u32> = self
+            .geo
+            .disks
+            .iter()
+            .filter(|d| d.takes(u))
+            .map(|d| d.index)
+            .collect();
+        let nd = disks.len();
         for i in 0..nr {
             let ri = (self.alloc.next_region + i) % nr;
             let r = *self.alloc.regions.get(ri).ok_or(FsError::Corrupt)?;
             for j in 0..nd {
                 let di = (self.alloc.next_disk + j) % nd;
-                let disk = self.geo.disks.get(di).ok_or(FsError::Corrupt)?.index;
+                let disk = *disks.get(di).ok_or(FsError::Corrupt)?;
                 if let Some(b) = self.alloc_in(r, disk)? {
                     self.alloc.next_region = ri;
                     self.alloc.next_disk = (di + 1) % nd;
@@ -234,6 +244,33 @@ impl Ctx<'_> {
         let r = self.geo.ino_region(ino)?;
         let (a, exp) = self.ino_map(r)?;
         self.block_mut(a, &exp, |pl| Ok(InoMap::new(pl)?.set(ino, InoState::Free)?))
+    }
+
+    /// Count free blocks of one disk.
+    pub fn count_free_disk(&mut self, disk: u32) -> Result<u64, FsError> {
+        let d = *self.geo.disk(disk)?;
+        let mut free = 0;
+        let mut need = false;
+        let cap = self.geo.seg_capacity();
+        for r in 0..self.geo.n_regions {
+            let (first, end) = self.geo.region_blocks(&d, r);
+            let mut k = 0;
+            while first + k * cap < end {
+                match self.segment(r, d.index, k).and_then(|(a, exp)| {
+                    let pl = self.block(a, &exp)?;
+                    Ok(u64::from(SegmentRef::new(pl)?.count_free().0))
+                }) {
+                    Ok(n) => free += n,
+                    Err(FsError::Need) => need = true,
+                    Err(e) => return Err(e),
+                }
+                k += 1;
+            }
+        }
+        if need {
+            return Err(FsError::Need);
+        }
+        Ok(free)
     }
 
     /// Count free blocks in every segment (mount-time statistics).

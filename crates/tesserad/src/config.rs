@@ -111,7 +111,7 @@ impl NsdState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FsConfig {
     pub name: String,
@@ -123,14 +123,71 @@ pub struct FsConfig {
     pub token_server: String,
     /// Disks in index order. A disk is one NSD name, or a mirror group
     /// `a+b[+c]` of NSDs holding identical copies (§10.6); every disk has
-    /// the same number of copies.
+    /// the same number of copies. A disk may end in `@pool` (default
+    /// `system`) and `:dataOnly`, `:metadataOnly` or `:dataAndMetadata`
+    /// (the default; only `system` disks hold metadata, §9.1).
     pub disks: Vec<String>,
+    /// Storage pools after `system`, in id order (§9.1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pools: Vec<String>,
+    /// Pool new files go to without a placement rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_pool: Option<String>,
+    /// Policy rules (§18), validated when set.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub policy: String,
+}
+
+/// One disk of a file system as configured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskSpec<'a> {
+    pub nsds: Vec<&'a str>,
+    pub pool: &'a str,
+    /// `DiskUsage` as u8 (Appendix I.1).
+    pub usage: u8,
 }
 
 impl FsConfig {
     /// NSD names of each disk (mirror group).
     pub fn groups(&self) -> Vec<Vec<&str>> {
-        self.disks.iter().map(|d| d.split('+').collect()).collect()
+        self.specs().into_iter().map(|d| d.nsds).collect()
+    }
+
+    /// Every disk with its pool and usage.
+    pub fn specs(&self) -> Vec<DiskSpec<'_>> {
+        self.disks
+            .iter()
+            .map(|d| {
+                let (rest, usage) = match d.rsplit_once(':') {
+                    Some((r, "metadataOnly")) => (r, 0),
+                    Some((r, "dataOnly")) => (r, 1),
+                    Some((r, "dataAndMetadata")) => (r, 2),
+                    Some((r, _)) => (r, u8::MAX),
+                    None => (d.as_str(), 2),
+                };
+                let (nsds, pool) = rest.split_once('@').unwrap_or((rest, "system"));
+                DiskSpec {
+                    nsds: nsds.split('+').collect(),
+                    pool,
+                    usage,
+                }
+            })
+            .collect()
+    }
+
+    /// Pool names by id: `system` first.
+    pub fn pool_names(&self) -> Vec<&str> {
+        core::iter::once("system")
+            .chain(self.pools.iter().map(String::as_str))
+            .collect()
+    }
+
+    /// Id of pool `name`.
+    pub fn pool_id(&self, name: &str) -> Option<u16> {
+        self.pool_names()
+            .iter()
+            .position(|p| *p == name)
+            .map(|i| i as u16)
     }
 
     /// Copies of every block.
@@ -326,6 +383,81 @@ impl ClusterConfig {
                     "file system {}: unknown token server {}",
                     f.name, f.token_server
                 )));
+            }
+            let pools = f.pool_names();
+            if pools.len() > tess_proto::ctl::MAX_POOLS
+                || pools.iter().enumerate().any(|(i, p)| {
+                    p.is_empty() || p.len() > 32 || pools.iter().skip(i + 1).any(|q| q == p)
+                })
+            {
+                return Err(invalid(format!(
+                    "file system {}: bad or duplicate pool names (at most {} pools of 1 to 32 bytes)",
+                    f.name,
+                    tess_proto::ctl::MAX_POOLS
+                )));
+            }
+            for s in f.specs() {
+                if s.usage > 2
+                    || f.pool_id(s.pool).is_none()
+                    || (s.pool != "system" && s.usage != 1)
+                {
+                    return Err(invalid(format!(
+                        "file system {}: disk {} needs a known pool and usage; disks outside the system pool are dataOnly",
+                        f.name,
+                        s.nsds.join("+")
+                    )));
+                }
+            }
+            for (i, p) in pools.iter().enumerate() {
+                let specs = f.specs();
+                let mut mine = specs.iter().filter(|s| s.pool == *p);
+                if mine.next().is_none() {
+                    return Err(invalid(format!(
+                        "file system {}: pool {p} has no disk",
+                        f.name
+                    )));
+                }
+                if i == 0 && !specs.iter().any(|s| s.pool == "system" && s.usage != 1) {
+                    return Err(invalid(format!(
+                        "file system {}: the system pool needs a disk holding metadata",
+                        f.name
+                    )));
+                }
+            }
+            let dp = f.default_pool.as_deref().unwrap_or("system");
+            if !f.specs().iter().any(|s| s.pool == dp && s.usage != 0) {
+                return Err(invalid(format!(
+                    "file system {}: default pool {dp} needs a disk holding data",
+                    f.name
+                )));
+            }
+            if let Err(e) = tess_core::policy::parse(f.policy.as_bytes()) {
+                return Err(invalid(format!(
+                    "file system {}: policy at byte {}: {}",
+                    f.name, e.at, e.msg
+                )));
+            }
+            if let Ok(p) = tess_core::policy::parse(f.policy.as_bytes()) {
+                for r in &p.rules {
+                    let named: Vec<&str> = match &r.action {
+                        tess_core::policy::Action::SetPool(x) => vec![x.as_str()],
+                        tess_core::policy::Action::Migrate { from, to, .. } => from
+                            .iter()
+                            .map(String::as_str)
+                            .chain([to.as_str()])
+                            .collect(),
+                        tess_core::policy::Action::Delete { from } => {
+                            from.iter().map(String::as_str).collect()
+                        }
+                        tess_core::policy::Action::List(_) => Vec::new(),
+                    };
+                    if let Some(x) = named.iter().find(|x| f.pool_id(x).is_none()) {
+                        return Err(invalid(format!(
+                            "file system {}: rule {} names unknown pool {x}",
+                            f.name, r.name
+                        )));
+                    }
+                }
             }
             let groups = f.groups();
             let k = f.replicas();
@@ -551,6 +683,7 @@ impl ClusterConfig {
                 .take(f.log_slots as usize)
                 .map(|n| n.id)
                 .collect(),
+            policy: Bytes(f.policy.clone().into_bytes()),
         };
         p.check()
             .map_err(|_| invalid(format!("file system {} is not mountable", f.name)))?;
@@ -702,6 +835,7 @@ mod tests {
             log_slots: 3,
             token_server: "tessera-1".into(),
             disks: vec!["d1".into()],
+            ..FsConfig::default()
         })
         .unwrap();
         assert!(
@@ -711,6 +845,7 @@ mod tests {
                 log_slots: 3,
                 token_server: "tessera-1".into(),
                 disks: vec!["d1".into()],
+                ..FsConfig::default()
             })
             .is_err(),
             "NSD already used"
@@ -751,12 +886,61 @@ mod tests {
             log_slots: 3,
             token_server: "tessera-1".into(),
             disks: vec!["m2+m3".into()],
+            ..FsConfig::default()
         };
         assert!(c.add_fs(mf.clone()).is_err(), "mirrors on one node");
         mf.disks = vec!["m1+m2".into(), "m3".into()];
         assert!(c.add_fs(mf.clone()).is_err(), "mixed copy counts");
         mf.disks = vec!["m1+m2".into()];
         c.add_fs(mf.clone()).unwrap();
+        // Pools: dataOnly disks outside system, a policy naming known pools.
+        let pf = FsConfig {
+            name: "pooled".into(),
+            id: hex(&[5; 16]),
+            log_slots: 3,
+            token_server: "tessera-1".into(),
+            disks: vec!["p1".into(), "p2@data:dataOnly".into()],
+            pools: vec!["data".into()],
+            default_pool: Some("data".into()),
+            policy: "RULE 'a' SET POOL 'system' WHERE NAME LIKE '%.x'".into(),
+        };
+        for n in ["p1", "p2"] {
+            c.add_nsd(NsdConfig {
+                name: n.into(),
+                id: hex(&[n.as_bytes()[1] + 0x40; 16]),
+                server: "tessera-1".into(),
+                device: format!("/dev/{n}"),
+                fg: 1,
+                state: NsdState::Up,
+            })
+            .unwrap();
+        }
+        let s = pf.specs();
+        assert_eq!(
+            (s[1].nsds.clone(), s[1].pool, s[1].usage),
+            (vec!["p2"], "data", 1)
+        );
+        for bad in [
+            vec!["p1".into(), "p2@data".into()],
+            vec!["p1:dataOnly".into(), "p2@data:dataOnly".into()],
+            vec!["p1".into(), "p2@nope:dataOnly".into()],
+            vec!["p1".into()],
+        ] {
+            let mut b = pf.clone();
+            b.disks = bad;
+            assert!(c.clone().add_fs(b).is_err());
+        }
+        let mut b = pf.clone();
+        b.policy = "RULE 'a' SET POOL 'nope'".into();
+        assert!(c.clone().add_fs(b.clone()).is_err());
+        b.policy = "RULE 'a' SET".into();
+        assert!(c.clone().add_fs(b).is_err());
+        c.add_fs(pf.clone()).unwrap();
+        assert_eq!(
+            c.mount_prepare(&pf, 1).unwrap().policy.0,
+            pf.policy.as_bytes()
+        );
+        assert_eq!(ClusterConfig::parse(&c.to_toml().unwrap()).unwrap(), c);
         let p = c.mount_prepare(&mf, 1).unwrap();
         assert_eq!(p.disks.len(), 2);
         assert_eq!(
