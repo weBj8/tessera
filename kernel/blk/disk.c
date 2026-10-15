@@ -636,3 +636,118 @@ out:
 	kfree(sb);
 	return err;
 }
+
+/* ---- scrub (§19.7) ------------------------------------------------------ */
+
+/*
+ * Compare one step of disk `d` across its copies. `ok[i]` tells whether
+ * copy i was read; chunks that differ from the reference copy are read
+ * again (a write may have been in flight) before they count.
+ */
+static int scrub_step(struct tess_disk *d, u64 off, size_t len, bool repair,
+		      u8 *buf, u8 **sums, struct tess_scrub_stats *st)
+{
+	size_t c, nc = DIV_ROUND_UP(len, TESS_SUM_CHUNK);
+	bool ok[TESS_MAX_MIRRORS] = { };
+	int ref = -1, err;
+	u32 i;
+
+	err = tess_lease_wait();
+	if (err)
+		return err;
+	for (i = 0; i < d->n; i++) {
+		struct tess_member *m = &d->m[i];
+
+		if (!READ_ONCE(m->opened))
+			continue;
+		if (member_sums(m, off, buf, len, sums[i])) {
+			st->read_errors += len;
+			continue;
+		}
+		ok[i] = true;
+		if (ref < 0)
+			ref = i;
+	}
+	if (ref < 0)
+		return 0;	/* nothing readable: counted above */
+	for (i = 0; i < d->n; i++) {
+		struct tess_member *m = &d->m[i];
+
+		if (!READ_ONCE(m->opened) || (int)i == ref)
+			continue;
+		if (!ok[i]) {
+			/* Unreadable copy: rewrite it from the reference. */
+			if (repair && !member_rw(&d->m[ref], off, buf, len, false) &&
+			    !member_rw(m, off, buf, len, true))
+				st->repaired += len;
+			continue;
+		}
+		for (c = 0; c < nc; c++) {
+			u64 o = off + c * TESS_SUM_CHUNK;
+			size_t n = min_t(u64, TESS_SUM_CHUNK, off + len - o);
+			u8 x[8], y[8];
+
+			if (!memcmp(sums[ref] + c * 8, sums[i] + c * 8, 8))
+				continue;
+			if (member_sums(&d->m[ref], o, buf, n, x) ||
+			    member_sums(m, o, buf, n, y) || !memcmp(x, y, 8))
+				continue;
+			st->mismatches += n;
+			if (repair && !member_rw(&d->m[ref], o, buf, n, false) &&
+			    !member_rw(m, o, buf, n, true))
+				st->repaired += n;
+		}
+	}
+	return 0;
+}
+
+/*
+ * Read every used block of every copy of every disk of a mounted file
+ * system, compare the copies of mirrored disks, and with `repair` rewrite
+ * unreadable or differing copies from the first good one.
+ */
+int tess_scrub(struct tess_sb *s, bool repair, struct tess_scrub_stats *st)
+{
+	u8 *buf, *sums[TESS_MAX_MIRRORS] = { };
+	u64 *ext = NULL;
+	u32 n_ext, e, i, k;
+	int err = 0;
+
+	buf = kvmalloc(TESS_RESYNC_STEP, GFP_KERNEL);
+	for (i = 0; i < TESS_MAX_MIRRORS; i++)
+		sums[i] = kmalloc(TESS_RESYNC_STEP / TESS_SUM_CHUNK * 8,
+				  GFP_KERNEL);
+	for (i = 0; i < TESS_MAX_MIRRORS; i++)
+		if (!sums[i])
+			err = -ENOMEM;
+	if (!buf)
+		err = -ENOMEM;
+	for (k = 0; !err && k < s->n_disks; k++) {
+		struct tess_disk *d = &s->disks[k];
+
+		err = used_extents(s, d->index, &ext, &n_ext);
+		for (e = 0; !err && e < n_ext; e++) {
+			u64 off = ext[2 * e], end = off + ext[2 * e + 1];
+
+			for (; off < end && !err; off += TESS_RESYNC_STEP) {
+				size_t len = min_t(u64, TESS_RESYNC_STEP,
+						   end - off);
+
+				if (fatal_signal_pending(current)) {
+					err = -EINTR;
+					break;
+				}
+				err = scrub_step(d, off, len, repair, buf, sums,
+						 st);
+				st->scanned += len;
+				cond_resched();
+			}
+		}
+		kvfree(ext);
+		ext = NULL;
+	}
+	for (i = 0; i < TESS_MAX_MIRRORS; i++)
+		kfree(sums[i]);
+	kvfree(buf);
+	return err;
+}

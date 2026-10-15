@@ -45,6 +45,7 @@ pub mod genl {
     pub const CMD_QUOTA: u8 = 10;
     pub const CMD_POOL: u8 = 11;
     pub const CMD_ADD_DISK: u8 = 12;
+    pub const CMD_SCRUB: u8 = 13;
     /// The single attribute carrying a Wire-encoded body.
     pub const ATTR_BLOB: u16 = 1;
 }
@@ -409,6 +410,27 @@ pub struct Resync {
 pub struct ResyncDone {
     pub scanned: u64,
     pub copied: u64,
+}
+
+/// Scrub file system `fs_name`, mounted on this node (`SCRUB`, §19.7):
+/// read every used block of every copy, compare mirror copies, and with
+/// `repair` rewrite unreadable or differing copies from the first good
+/// one.
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct Scrub {
+    pub fs_name: Bytes,
+    pub repair: bool,
+}
+
+/// Reply to `SCRUB` (bytes).
+#[derive(Wire, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct ScrubDone {
+    pub scanned: u64,
+    pub read_errors: u64,
+    pub mismatches: u64,
+    pub repaired: u64,
 }
 
 /// Check file system `fs_name` (`FSCK`, §19.7). It must be unmounted on

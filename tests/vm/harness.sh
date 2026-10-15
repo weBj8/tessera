@@ -599,6 +599,23 @@ mirror() {
 	sha1=$(cops "$b" put $m/after 3000000)
 	vm "${VMS[0]}" "tess nsd start d1" | tee -a "$LOGS/mirror.resync"
 	[ "$(same sha $m/after)" = "$sha1" ]
+	log "scrub: copies agree; a corrupted copy is found and repaired"
+	vm "${VMS[0]}" "sync -f $m && tess fs scrub fs3" | tee "$LOGS/mirror.scrub"
+	grep -q ' 0.0 B unreadable, 0.0 B differing' "$LOGS/mirror.scrub"
+	# Overwrite the first 64 KiB of $m/after on d2's device behind
+	# tessera's back: fiemap's physical address is disk << 48 | byte
+	# offset on the NSD.
+	local phys
+	phys=$(vm "${VMS[0]}" "filefrag -v -b1 $m/after" | awk '$1 == "0:" {gsub(/\.\./, " "); print $4; exit}')
+	phys=$((phys & ((1 << 48) - 1)))
+	log "corrupting d2 at byte $phys"
+	vm "$b" "dd if=/dev/urandom of=$(data_disk "$b") bs=64K seek=$((phys / 65536)) count=1 oflag=direct conv=notrunc status=none"
+	if vm "${VMS[0]}" "tess fs scrub fs3" | tee -a "$LOGS/mirror.scrub" | grep -q ' 0.0 B differing'; then
+		log "FAIL: scrub missed a corrupted copy"
+		return 1
+	fi
+	vm "${VMS[0]}" "tess fs scrub fs3 --repair" | tee -a "$LOGS/mirror.scrub"
+	vm "${VMS[0]}" "tess fs scrub fs3" | tee -a "$LOGS/mirror.scrub" | grep -q ' 0.0 B unreadable, 0.0 B differing'
 	for v in "${VMS[@]}"; do
 		vm "$v" "umount $m"
 	done

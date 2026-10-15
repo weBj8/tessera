@@ -161,6 +161,15 @@ enum FsCmd {
     /// Delete a file system from the configuration. It must not be
     /// mounted; its disks keep their data until formatted again.
     Delete { name: String },
+    /// Read every used block of every copy of a file system mounted on
+    /// this node and compare mirror copies (§19.7); `--repair` rewrites
+    /// unreadable or differing copies from the first good one. Exit
+    /// status 1 if problems remain.
+    Scrub {
+        name: String,
+        #[arg(long)]
+        repair: bool,
+    },
     /// Add a disk to a file system unmounted on every node (§19.4):
     /// `nsd[+mirror]@pool:usage` as for `create`. New files use it at
     /// once; existing data stays where it is.
@@ -789,6 +798,23 @@ fn run(cli: Cli) -> Res {
                     e.limits.soft_inodes,
                     e.limits.hard_inodes
                 );
+            }
+        }
+        Cmd::Fs(FsCmd::Scrub { name, repair }) => {
+            let r = Module::open()?.scrub(&tess_proto::ctl::Scrub {
+                fs_name: tess_proto::wire::Bytes(name.into_bytes()),
+                repair,
+            })?;
+            println!(
+                "scrubbed {}: {} unreadable, {} differing between copies, {} repaired",
+                human(r.scanned),
+                human(r.read_errors),
+                human(r.mismatches),
+                human(r.repaired)
+            );
+            if (r.read_errors > 0 || r.mismatches > 0) && r.repaired < r.read_errors + r.mismatches
+            {
+                std::process::exit(1);
             }
         }
         Cmd::Fs(FsCmd::AddDisk { name, disk }) => {

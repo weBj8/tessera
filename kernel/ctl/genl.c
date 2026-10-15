@@ -29,6 +29,7 @@ enum {
 	TESS_CMD_QUOTA,
 	TESS_CMD_POOL,
 	TESS_CMD_ADD_DISK,
+	TESS_CMD_SCRUB,
 };
 
 enum {
@@ -147,6 +148,50 @@ static int tess_resync_cmd(struct sk_buff *skb, struct genl_info *info)
 	if (!msg)
 		return -ENOMEM;
 	hdr = genlmsg_put_reply(msg, info, &tess_family, 0, TESS_CMD_RESYNC);
+	if (!hdr || nla_put(msg, TESS_A_BLOB, n, out)) {
+		nlmsg_free(msg);
+		return -ENOMEM;
+	}
+	genlmsg_end(msg, hdr);
+	return genlmsg_reply(msg, info);
+}
+
+/* Scrub a file system mounted here (§19.7). */
+static int tess_scrub_cmd(struct sk_buff *skb, struct genl_info *info)
+{
+	struct nlattr *a = info->attrs[TESS_A_BLOB];
+	struct tess_scrub_stats st = { };
+	char name[TESS_MAX_FS_NAME];
+	struct sk_buff *msg;
+	struct tess_sb *s;
+	size_t name_len;
+	bool repair;
+	u8 out[64];
+	void *hdr;
+	int err, n;
+
+	if (!a)
+		return -EINVAL;
+	err = tess_scrub_parse(nla_data(a), nla_len(a), name, sizeof(name),
+			       &name_len, &repair);
+	if (err)
+		return err;
+	s = tess_mount_get_by_name(name, name_len);
+	if (!s)
+		return -ENOENT;	/* mount the file system here first */
+	err = tess_scrub(s, repair, &st);
+	tess_mount_put(s);
+	pr_info("tessera: scrub: %llu bytes, %llu unreadable, %llu differing, %llu repaired: %d\n",
+		st.scanned, st.read_errors, st.mismatches, st.repaired, err);
+	if (err)
+		return err;
+	n = tess_scrub_done(&st, out, sizeof(out));
+	if (n < 0)
+		return n;
+	msg = genlmsg_new(nla_total_size(n), GFP_KERNEL);
+	if (!msg)
+		return -ENOMEM;
+	hdr = genlmsg_put_reply(msg, info, &tess_family, 0, TESS_CMD_SCRUB);
 	if (!hdr || nla_put(msg, TESS_A_BLOB, n, out)) {
 		nlmsg_free(msg);
 		return -ENOMEM;
@@ -561,6 +606,11 @@ static const struct genl_small_ops tess_ops[] = {
 		.doit = tess_add_disk_cmd,
 		.flags = GENL_ADMIN_PERM,
 	},
+	{
+		.cmd = TESS_CMD_SCRUB,
+		.doit = tess_scrub_cmd,
+		.flags = GENL_ADMIN_PERM,
+	},
 };
 
 static struct genl_family tess_family = {
@@ -575,7 +625,7 @@ static struct genl_family tess_family = {
 	.parallel_ops = true,
 	.small_ops = tess_ops,
 	.n_small_ops = ARRAY_SIZE(tess_ops),
-	.resv_start_op = TESS_CMD_ADD_DISK + 1,
+	.resv_start_op = TESS_CMD_SCRUB + 1,
 };
 
 int tess_genl_init(void)

@@ -28,6 +28,7 @@ pub enum Cmd {
     Quota = 10,
     Pool = 11,
     AddDisk = 12,
+    Scrub = 13,
 }
 impl neli::consts::genl::Cmd for Cmd {}
 
@@ -52,6 +53,7 @@ const _: () = assert!(
         && genl::CMD_QUOTA == 10
         && genl::CMD_POOL == 11
         && genl::CMD_ADD_DISK == 12
+        && genl::CMD_SCRUB == 13
 );
 const _: () = assert!(genl::ATTR_BLOB == 1);
 
@@ -152,6 +154,14 @@ impl Module {
             .call(Cmd::Fsck, Some(r.to_vec()?))?
             .ok_or("FSCK reply without payload")?;
         Ok(tess_proto::ctl::FsckReport::from_slice(&blob)?)
+    }
+
+    /// Scrub a file system mounted here (§19.7).
+    pub fn scrub(&self, r: &tess_proto::ctl::Scrub) -> Result<tess_proto::ctl::ScrubDone, Err> {
+        let blob = self
+            .call(Cmd::Scrub, Some(r.to_vec()?))?
+            .ok_or("SCRUB reply without payload")?;
+        Ok(tess_proto::ctl::ScrubDone::from_slice(&blob)?)
     }
 
     /// Add the last disk of the request to an unmounted file system.

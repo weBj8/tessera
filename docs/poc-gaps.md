@@ -69,7 +69,7 @@ Format: `ID` · area · what is missing or wrong → what the design requires (�
 
 ### Tools
 
-- **G35** · `tess-tools` has `label`, `show-label`, `mkfs`, `dump` and `fsck`; `tess fs fsck` checks offline only. Online fsck, parallel check workers, repair of blocks referenced twice, a metadata dump and label repair are missing (§19.1, §19.7).
+- **G35** · `tess-tools` has `label`, `show-label`, `mkfs`, `dump` and `fsck`; `tess fs fsck` checks offline only; `tess fs scrub [--repair]` reads every used block of every copy through one mounting node and compares mirror copies by checksum (no per-block checksums of single-copy data, no background or throttled scrub, no job framework). Online fsck, parallel check workers, repair of blocks referenced twice, a metadata dump and label repair are missing (§19.1, §19.7).
 - **G36** · build: `kernel/scripts/check-frames.sh` enforces the Rust stack-frame limit only at link time and only on x86-64 objdump output. Missing: a `cargo` lint or CI job that catches large frames in userspace builds before kernel builds run.
 
 ## Step 3: shared file system on three nodes

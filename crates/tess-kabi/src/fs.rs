@@ -2834,3 +2834,75 @@ pub unsafe extern "C" fn tess_pool_reply(
     unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), out, b.len()) };
     b.len() as i32
 }
+
+/// Decode a `Scrub` request (name as for [`tess_resync_parse`]).
+///
+/// # Safety
+/// `blob` readable for `len`; outputs writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_scrub_parse(
+    blob: *const u8,
+    len: usize,
+    name: *mut u8,
+    cap: usize,
+    name_len: *mut usize,
+    repair: *mut bool,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Ok(r) = tess_proto::ctl::Scrub::from_slice(unsafe { slice(blob, len) }) else {
+        return TESS_EINVAL;
+    };
+    let n = &r.fs_name.0;
+    if n.len() > cap || name.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract.
+    unsafe {
+        core::ptr::copy_nonoverlapping(n.as_ptr(), name, n.len());
+        put(name_len, n.len());
+        put(repair, r.repair);
+    }
+    0
+}
+
+/// Scrub counters (bytes), for the C side.
+#[repr(C)]
+#[allow(non_camel_case_types)]
+#[derive(Default)]
+pub struct tess_scrub_stats {
+    pub scanned: u64,
+    pub read_errors: u64,
+    pub mismatches: u64,
+    pub repaired: u64,
+}
+
+/// Encode a `ScrubDone` reply; returns its length.
+///
+/// # Safety
+/// `st` readable; `out` writable for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_scrub_done(
+    st: *const tess_scrub_stats,
+    out: *mut u8,
+    cap: usize,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(st) = (unsafe { st.as_ref() }) else {
+        return TESS_EINVAL;
+    };
+    let r = tess_proto::ctl::ScrubDone {
+        scanned: st.scanned,
+        read_errors: st.read_errors,
+        mismatches: st.mismatches,
+        repaired: st.repaired,
+    };
+    let Ok(b) = r.to_vec() else {
+        return TESS_EINVAL;
+    };
+    if b.len() > cap || out.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract.
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), out, b.len()) };
+    b.len() as i32
+}

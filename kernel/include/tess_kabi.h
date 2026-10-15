@@ -422,6 +422,16 @@ struct tess_pool_req {
 };
 
 /**
+ * Scrub counters (bytes), for the C side.
+ */
+struct tess_scrub_stats {
+  uint64_t scanned;
+  uint64_t read_errors;
+  uint64_t mismatches;
+  uint64_t repaired;
+};
+
+/**
  * Create the node state. `boot_id` points to 16 random bytes.
  *
  * # Safety
@@ -1543,6 +1553,27 @@ int32_t tess_pool_reply(uint32_t pool,
                         uint64_t moved,
                         uint8_t *out,
                         size_t cap);
+
+/**
+ * Decode a `Scrub` request (name as for [`tess_resync_parse`]).
+ *
+ * # Safety
+ * `blob` readable for `len`; outputs writable.
+ */
+int32_t tess_scrub_parse(const uint8_t *blob,
+                         size_t len,
+                         uint8_t *name,
+                         size_t cap,
+                         size_t *name_len,
+                         bool *repair);
+
+/**
+ * Encode a `ScrubDone` reply; returns its length.
+ *
+ * # Safety
+ * `st` readable; `out` writable for `cap` bytes.
+ */
+int32_t tess_scrub_done(const struct tess_scrub_stats *st, uint8_t *out, size_t cap);
 
 #if defined(TESS_KERNEL)
 /**
