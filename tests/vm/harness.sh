@@ -29,7 +29,9 @@
 #   TESS_HOST  ssh target of the incus host      (default root@10.4.0.5)
 #   TESS_VMS   VM names, node id = position      (default tessera-1 tessera-2 tessera-3)
 #   TESS_LOGS  directory for captured logs       (default target/vm-logs)
-set -euo pipefail
+set -Eeuo pipefail
+# Name the failing command (bare `[ ... ]` checks print nothing).
+trap 'echo "== FAIL at ${BASH_SOURCE[0]}:$LINENO: $BASH_COMMAND" >&2' ERR
 
 HOST=${TESS_HOST:-root@10.4.0.5}
 read -r -a VMS <<<"${TESS_VMS:-tessera-1 tessera-2 tessera-3}"
@@ -436,7 +438,8 @@ cluster() {
 	done
 	log "a file unlinked on one node stays readable where it is open, then is freed"
 	vm "${VMS[0]}" "dd if=/dev/urandom of=$m/held bs=1M count=64 status=none && sync"
-	sha=$(vm "${VMS[0]}" "sha256sum <$m/held")
+	local hsha
+	hsha=$(vm "${VMS[0]}" "sha256sum <$m/held")
 	vm "${VMS[0]}" "exec 3<$m/held; touch /root/held.go; while [ -e /root/held.go ]; do sleep 0.2; done; sha256sum <&3 >/root/held.sha" &
 	local used0
 	sleep 2
@@ -445,7 +448,7 @@ cluster() {
 	[ "$(vm "${VMS[2]}" "ls $m/held 2>&1 >/dev/null | grep -c 'No such'")" = 1 ]
 	vm "${VMS[0]}" "rm /root/held.go"
 	wait
-	[ "$(vm "${VMS[0]}" "cat /root/held.sha")" = "$sha" ]
+	[ "$(vm "${VMS[0]}" "cat /root/held.sha")" = "$hsha" ]
 	# Freed by the last close (tessera-1), not by the unlink.
 	for t in $(seq 30); do
 		[ "$(vm "${VMS[0]}" "df --output=used $m | tail -1")" -lt $((used0 - 60000)) ] && break
