@@ -206,6 +206,10 @@ impl Cache {
         self.dirty_bytes += len;
     }
 
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     pub fn dirty_bytes(&self) -> usize {
         self.dirty_bytes
     }

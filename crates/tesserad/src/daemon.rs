@@ -53,6 +53,8 @@ pub struct Opts {
     pub tick: Duration,
     /// Drive the kernel module.
     pub module: bool,
+    /// Serve Prometheus metrics (§21.1) on this port (0: off).
+    pub metrics_port: u16,
 }
 
 pub enum Ev {
@@ -305,6 +307,16 @@ pub fn run(o: Opts) -> io::Result<()> {
     if o.module {
         let (w, tx) = (watch.clone(), tx.clone());
         std::thread::spawn(move || module_loop(w, tx));
+        if o.metrics_port != 0 {
+            let addr = std::net::SocketAddr::from((Ipv4Addr::UNSPECIFIED, o.metrics_port));
+            std::thread::spawn(move || {
+                crate::metrics::serve(addr, || {
+                    crate::genl::Module::open()
+                        .and_then(|m| m.metrics())
+                        .map_err(|e| e.to_string())
+                })
+            });
+        }
     }
     let tick = o.tick;
     std::thread::spawn(move || {

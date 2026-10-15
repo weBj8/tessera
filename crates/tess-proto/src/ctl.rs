@@ -46,6 +46,7 @@ pub mod genl {
     pub const CMD_POOL: u8 = 11;
     pub const CMD_ADD_DISK: u8 = 12;
     pub const CMD_SCRUB: u8 = 13;
+    pub const CMD_METRICS: u8 = 14;
     /// The single attribute carrying a Wire-encoded body.
     pub const ATTR_BLOB: u16 = 1;
 }
@@ -148,6 +149,44 @@ pub struct NodeStatus {
     pub epoch: u64,
     pub local: NodeId,
     pub peers: Vec<PeerStatus>,
+}
+
+/// Counters of one mount (`METRICS`, §21.1). Monotonic unless noted.
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct MountMetrics {
+    pub fs_name: Bytes,
+    pub read_ops: u64,
+    pub read_bytes: u64,
+    pub write_ops: u64,
+    pub write_bytes: u64,
+    pub io_errors: u64,
+    /// Time spent in disk I/O, nanoseconds.
+    pub io_ns: u64,
+    pub token_acquires: u64,
+    pub token_acquire_ns: u64,
+    pub token_revokes: u64,
+    /// Gauges.
+    pub tokens_cached: u64,
+    pub cache_bytes: u64,
+    pub cache_dirty_bytes: u64,
+    pub journal_commits: u64,
+    pub journal_bytes: u64,
+    pub free_blocks: u64,
+    pub blocks: u64,
+    pub block_size: u64,
+}
+
+/// Reply to `METRICS`: node counters and every mount's.
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct Metrics {
+    pub epoch: u64,
+    /// Nanoseconds the disk lease is still valid (0: expired).
+    pub lease_left_ns: u64,
+    pub rpc_calls: u64,
+    pub rpc_errors: u64,
+    pub mounts: Vec<MountMetrics>,
 }
 
 /// Upper bound on disks of one file system in a mount request.

@@ -403,6 +403,16 @@ pub unsafe extern "C" fn tess_block_sums(
     s.len() as i64
 }
 
+/// Membership epoch of this node's view (0 before the first).
+///
+/// # Safety
+/// `n` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_epoch(n: *const tess_node) -> u64 {
+    // SAFETY: caller contract.
+    unsafe { n.as_ref() }.map_or(0, |n| n.svc.node().epoch())
+}
+
 /// TCP port this node listens on, 0 before the first membership.
 ///
 /// # Safety

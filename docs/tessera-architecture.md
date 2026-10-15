@@ -1580,6 +1580,8 @@ Implemented: `tess fs create <name> --nsd <nsd>[+mirror]... [--slots n] [--journ
 | `tessera_disk_state`, `tessera_disk_errors_total` | fs, nsd |
 | `tessera_job_progress_ratio` | fs, job |
 
+- Implemented (POC): the `METRICS` genetlink command returns node counters (membership epoch, lease time left, RPCs and RPC errors) and per mount: disk I/O ops/bytes/errors/time (counted in `tess_disk_rw`), token acquisitions and their time, revokes, tokens cached, metadata cache and dirty bytes, journal commits and bytes, file system size and free space. `tesserad` serves them as Prometheus text on `:9273/metrics` (`--metrics-port`, 0 = off) and `tess metrics` prints the same. Not yet: latency histograms, per-NSD and per-pool labels, token server and policy/job metrics, `tess events`/`tess health`, tracepoints.
+
 ### 21.2 Events and health
 
 - `tess events` streams structured events (node joined/left, disk down, recovery start/done with durations, panic, expel, job progress, policy actions, quota grace).

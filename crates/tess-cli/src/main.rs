@@ -58,6 +58,9 @@ enum Cmd {
     /// Policy rules of a file system (§18).
     #[command(subcommand)]
     Policy(PolicyCmd),
+    /// Counters of this node and its mounts (§21.1); the same as
+    /// tesserad's Prometheus endpoint (`:9273/metrics`).
+    Metrics,
 }
 
 #[derive(Subcommand)]
@@ -645,6 +648,9 @@ fn run(cli: Cli) -> Res {
             if r.n_problems > 0 && !repair {
                 std::process::exit(1);
             }
+        }
+        Cmd::Metrics => {
+            print!("{}", tesserad::metrics::render(&Module::open()?.metrics()?));
         }
         Cmd::Pool(PoolCmd::List { fs, mount }) => {
             let c = api.require()?;

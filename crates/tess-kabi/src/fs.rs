@@ -1807,7 +1807,7 @@ pub unsafe extern "C" fn tess_fs_tok_pin(
         Pin::Pinned => {
             // The core checks metadata tokens against its own table: make
             // sure it lists what is pinned.
-            if tess_key_is_meta(key_type)
+            if key_is_meta(key_type)
                 && let Some(x) = f.fs.as_mut()
             {
                 let _ = x.tok_changed(k, f.tok.mode(&k));
@@ -1935,10 +1935,19 @@ pub unsafe extern "C" fn tess_node_tok_report_none(n: *mut tess_node, from: u32,
 /// Whether `key_type` is a metadata token (not a file range or lock
 /// token).
 #[unsafe(no_mangle)]
-pub extern "C" fn tess_key_is_meta(key_type: u32) -> bool {
-    key_type != crate::TESS_KEY_RANGE
-        && key_type != crate::TESS_KEY_FLOCK
-        && key_type != crate::TESS_KEY_OPEN
+pub extern "C" fn tess_key_is_meta(key_type: u32) -> u8 {
+    // Not `bool`: LLVM lowered the bool version of this test to a bit
+    // shift whose result had stray high bits in `al`, which C (`test al,
+    // al`) took as true for file range keys, so revokes skipped writeback.
+    u8::from(key_is_meta(key_type))
+}
+
+/// Whether `key_type` is a metadata token (Rust callers).
+pub(crate) fn key_is_meta(key_type: u32) -> bool {
+    !matches!(
+        key_type,
+        crate::TESS_KEY_RANGE | crate::TESS_KEY_FLOCK | crate::TESS_KEY_OPEN
+    )
 }
 
 /// Grant sequence of a held token (the `seq` of a revoke reply that keeps
@@ -2021,7 +2030,7 @@ pub unsafe extern "C" fn tess_fs_tok_granted(
     let Some(f) = (unsafe { fs(f) }) else { return };
     if let (Some(k), Some(m)) = (key(key_type, ino), mode(got)) {
         f.tok.granted(k, m, seq);
-        if tess_key_is_meta(key_type)
+        if key_is_meta(key_type)
             && let Some(x) = f.fs.as_mut()
         {
             let _ = x.tok_changed(k, f.tok.mode(&k));
@@ -2068,7 +2077,7 @@ pub unsafe extern "C" fn tess_fs_tok_end_revoke(
     // SAFETY: caller contract.
     let Some(f) = (unsafe { fs(f) }) else { return };
     if let (Some(k), Some(m)) = (key(key_type, ino), mode(kept)) {
-        if tess_key_is_meta(key_type)
+        if key_is_meta(key_type)
             && let Some(x) = f.fs.as_mut()
             && x.tok_changed(k, m).is_err()
         {
@@ -2897,6 +2906,119 @@ pub unsafe extern "C" fn tess_scrub_done(
         repaired: st.repaired,
     };
     let Ok(b) = r.to_vec() else {
+        return TESS_EINVAL;
+    };
+    if b.len() > cap || out.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract.
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), out, b.len()) };
+    b.len() as i32
+}
+
+/// C-side counters of a mount (mirrors `struct tess_mount_counters`,
+/// read out as plain values).
+#[repr(C)]
+#[allow(non_camel_case_types)]
+#[derive(Default, Clone, Copy)]
+pub struct tess_counters {
+    pub read_ops: u64,
+    pub read_bytes: u64,
+    pub write_ops: u64,
+    pub write_bytes: u64,
+    pub io_errors: u64,
+    pub io_ns: u64,
+    pub tok_acquires: u64,
+    pub tok_acquire_ns: u64,
+    pub tok_revokes: u64,
+}
+
+/// A `METRICS` reply being built.
+#[allow(non_camel_case_types)]
+pub struct tess_metrics {
+    m: tess_proto::ctl::Metrics,
+}
+
+/// Start a `METRICS` reply. NULL on allocation failure (never in
+/// practice: allocation aborts).
+#[unsafe(no_mangle)]
+pub extern "C" fn tess_metrics_new(
+    epoch: u64,
+    lease_left_ns: u64,
+    rpc_calls: u64,
+    rpc_errors: u64,
+) -> *mut tess_metrics {
+    Box::into_raw(Box::new(tess_metrics {
+        m: tess_proto::ctl::Metrics {
+            epoch,
+            lease_left_ns,
+            rpc_calls,
+            rpc_errors,
+            mounts: Vec::new(),
+        },
+    }))
+}
+
+/// Add mount `f` with its C counters `c`; called with the mount locked.
+///
+/// # Safety
+/// `m` from [`tess_metrics_new`]; `f` live; `c` readable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_metrics_add(
+    m: *mut tess_metrics,
+    f: *mut tess_fs,
+    c: *const tess_counters,
+) {
+    // SAFETY: caller contract.
+    let (Some(m), Some(f), Some(c)) = (unsafe { m.as_mut() }, unsafe { fs(f) }, unsafe {
+        c.as_ref()
+    }) else {
+        return;
+    };
+    let tokens = f.tok.cached() as u64;
+    let name = f.prep.fs_name.clone();
+    let Some(x) = f.fs.as_mut() else { return };
+    let (cache, dirty) = x.cache_bytes();
+    let st = x.statfs().unwrap_or_default();
+    m.m.mounts.push(tess_proto::ctl::MountMetrics {
+        fs_name: name,
+        read_ops: c.read_ops,
+        read_bytes: c.read_bytes,
+        write_ops: c.write_ops,
+        write_bytes: c.write_bytes,
+        io_errors: c.io_errors,
+        io_ns: c.io_ns,
+        token_acquires: c.tok_acquires,
+        token_acquire_ns: c.tok_acquire_ns,
+        token_revokes: c.tok_revokes,
+        tokens_cached: tokens,
+        cache_bytes: cache,
+        cache_dirty_bytes: dirty,
+        journal_commits: x.commits,
+        journal_bytes: x.commit_bytes,
+        free_blocks: st.free_blocks,
+        blocks: st.blocks,
+        block_size: st.block_size,
+    });
+}
+
+/// Encode the reply into `out` and free the builder; returns the length
+/// (negative errno if `cap` is too small).
+///
+/// # Safety
+/// `m` from [`tess_metrics_new`] (consumed); `out` writable for `cap`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_metrics_finish(
+    m: *mut tess_metrics,
+    out: *mut u8,
+    cap: usize,
+) -> i32 {
+    if m.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract: `m` came from `Box::into_raw`.
+    let m = unsafe { Box::from_raw(m) };
+    let Ok(b) = m.m.to_vec() else {
         return TESS_EINVAL;
     };
     if b.len() > cap || out.is_null() {

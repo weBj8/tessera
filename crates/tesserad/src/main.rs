@@ -37,6 +37,9 @@ struct Args {
     /// Do not drive the kernel module (config store only).
     #[arg(long)]
     no_module: bool,
+    /// Prometheus metrics port (0: off).
+    #[arg(long, default_value_t = tesserad::metrics::DEFAULT_PORT)]
+    metrics_port: u16,
 }
 
 fn hostname() -> std::io::Result<String> {
@@ -62,6 +65,7 @@ fn main() -> ExitCode {
         admin_port: a.admin_port,
         tick: Duration::from_millis(a.tick_ms.max(10)),
         module: !a.no_module,
+        metrics_port: a.metrics_port,
     };
     match run(o) {
         Ok(()) => ExitCode::SUCCESS,

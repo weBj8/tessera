@@ -29,6 +29,7 @@ pub enum Cmd {
     Pool = 11,
     AddDisk = 12,
     Scrub = 13,
+    Metrics = 14,
 }
 impl neli::consts::genl::Cmd for Cmd {}
 
@@ -54,6 +55,7 @@ const _: () = assert!(
         && genl::CMD_POOL == 11
         && genl::CMD_ADD_DISK == 12
         && genl::CMD_SCRUB == 13
+        && genl::CMD_METRICS == 14
 );
 const _: () = assert!(genl::ATTR_BLOB == 1);
 
@@ -154,6 +156,14 @@ impl Module {
             .call(Cmd::Fsck, Some(r.to_vec()?))?
             .ok_or("FSCK reply without payload")?;
         Ok(tess_proto::ctl::FsckReport::from_slice(&blob)?)
+    }
+
+    /// Node and mount counters (§21.1).
+    pub fn metrics(&self) -> Result<tess_proto::ctl::Metrics, Err> {
+        let blob = self
+            .call(Cmd::Metrics, None)?
+            .ok_or("METRICS reply without payload")?;
+        Ok(tess_proto::ctl::Metrics::from_slice(&blob)?)
     }
 
     /// Scrub a file system mounted here (§19.7).

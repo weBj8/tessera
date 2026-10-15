@@ -458,6 +458,12 @@ cluster() {
 	[ "$(samecmd stat -c %F:%t:%T $m/wo)" = "character special file:0:0" ]
 	vm "${VMS[0]}" "rm $m/wo $m/wo2"
 
+	log "metrics: tess metrics and tesserad's Prometheus endpoint"
+	vm "${VMS[1]}" "tess metrics" >"$LOGS/cluster.metrics"
+	grep -q '^tessera_io_bytes_total{fs="fs3",op="write"} [1-9]' "$LOGS/cluster.metrics"
+	grep -q '^tessera_token_revokes_total{fs="fs3"} [1-9]' "$LOGS/cluster.metrics"
+	vm "${VMS[2]}" "exec 3<>/dev/tcp/127.0.0.1/9273 && printf 'GET /metrics HTTP/1.0\r\n\r\n' >&3 && cat <&3" | grep -q '^tessera_membership_epoch [1-9]'
+
 	log "umount everywhere, remount everywhere"
 	for v in "${VMS[@]}"; do
 		vm "$v" "umount $m"
@@ -824,7 +830,13 @@ pools) pools ;;
 xfstests) xfstests ;;
 down) down ;;
 logs) logs ;;
-all) deploy && up && check && single && cluster && stress && failover && mirror && pools ;;
+all)
+	# Each step in its own shell: `set -e` is off inside functions run as
+	# part of an && list, so a failed check would not stop it.
+	for step in deploy up check single cluster stress failover mirror pools; do
+		"$0" "$step" || { log "FAIL: step $step"; exit 1; }
+	done
+	;;
 *)
 	echo "usage: $0 {deploy|up|check|single|cluster|stress|failover|mirror|pools|xfstests|down|logs|all}" >&2
 	exit 2

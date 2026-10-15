@@ -33,6 +33,17 @@
  * once (anti-livelock), then revoked regardless. */
 #define TESS_REVOKE_GRACE_MS 100
 
+int tess_tok_acquire_counted(struct tess_sb *s, u32 key_type, u64 ino,
+			     u32 mode, u32 *got, u64 *seq)
+{
+	u64 t0 = ktime_get_ns();
+	int err = tess_tok_acquire(0, s->fs_id, key_type, ino, mode, got, seq);
+
+	atomic64_inc(&s->cnt.tok_acquires);
+	atomic64_add(ktime_get_ns() - t0, &s->cnt.tok_acquire_ns);
+	return err;
+}
+
 int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 {
 	for (;;) {
@@ -54,8 +65,8 @@ int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 			continue;
 		}
 		/* Server 0: the file system's current token server. */
-		err = tess_tok_acquire(0, s->fs_id, key_type, ino, mode, &got,
-				       &seq);
+		err = tess_tok_acquire_counted(s, key_type, ino, mode, &got,
+					       &seq);
 		if (err)
 			return err;
 		tess_lock(s);
@@ -121,8 +132,8 @@ static int tok_fetch(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 	if (READ_ONCE(s->expelled))
 		err = -EIO;
 	else
-		err = tess_tok_acquire(0, s->fs_id, key_type, ino, mode, &got,
-				       &seq);
+		err = tess_tok_acquire_counted(s, key_type, ino, mode, &got,
+					       &seq);
 	tess_lock(s);
 	if (!err)
 		tess_fs_tok_granted(s->fs, key_type, ino, got, seq);
@@ -330,6 +341,7 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 		tess_unlock(s);
 		return;
 	}
+	atomic64_inc(&s->cnt.tok_revokes);
 	held = begin_revoke(s, q->key_type, q->key_ino);
 	keep = kept_mode(held, q->mode);
 

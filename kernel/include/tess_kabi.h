@@ -284,6 +284,11 @@
 struct tess_fs;
 
 /**
+ * A `METRICS` reply being built.
+ */
+struct tess_metrics;
+
+/**
  * Opaque per-module transport state.
  */
 struct tess_node;
@@ -432,6 +437,22 @@ struct tess_scrub_stats {
 };
 
 /**
+ * C-side counters of a mount (mirrors `struct tess_mount_counters`,
+ * read out as plain values).
+ */
+struct tess_counters {
+  uint64_t read_ops;
+  uint64_t read_bytes;
+  uint64_t write_ops;
+  uint64_t write_bytes;
+  uint64_t io_errors;
+  uint64_t io_ns;
+  uint64_t tok_acquires;
+  uint64_t tok_acquire_ns;
+  uint64_t tok_revokes;
+};
+
+/**
  * Create the node state. `boot_id` points to 16 random bytes.
  *
  * # Safety
@@ -493,6 +514,14 @@ int32_t tess_lease_parse(const uint8_t *blob, size_t len, uint32_t *valid_ms, ui
  * `data` readable for `len` bytes; `out` writable for `cap` bytes.
  */
 int64_t tess_block_sums(const uint8_t *data, size_t len, uint8_t *out, size_t cap);
+
+/**
+ * Membership epoch of this node's view (0 before the first).
+ *
+ * # Safety
+ * `n` must be live.
+ */
+uint64_t tess_node_epoch(const struct tess_node *n);
 
 /**
  * TCP port this node listens on, 0 before the first membership.
@@ -1176,7 +1205,7 @@ void tess_node_tok_report_none(struct tess_node *n, uint32_t from, uint64_t xid)
  * Whether `key_type` is a metadata token (not a file range or lock
  * token).
  */
-bool tess_key_is_meta(uint32_t key_type);
+uint8_t tess_key_is_meta(uint32_t key_type);
 
 /**
  * Grant sequence of a held token (the `seq` of a revoke reply that keeps
@@ -1574,6 +1603,32 @@ int32_t tess_scrub_parse(const uint8_t *blob,
  * `st` readable; `out` writable for `cap` bytes.
  */
 int32_t tess_scrub_done(const struct tess_scrub_stats *st, uint8_t *out, size_t cap);
+
+/**
+ * Start a `METRICS` reply. NULL on allocation failure (never in
+ * practice: allocation aborts).
+ */
+struct tess_metrics *tess_metrics_new(uint64_t epoch,
+                                      uint64_t lease_left_ns,
+                                      uint64_t rpc_calls,
+                                      uint64_t rpc_errors);
+
+/**
+ * Add mount `f` with its C counters `c`; called with the mount locked.
+ *
+ * # Safety
+ * `m` from [`tess_metrics_new`]; `f` live; `c` readable.
+ */
+void tess_metrics_add(struct tess_metrics *m, struct tess_fs *f, const struct tess_counters *c);
+
+/**
+ * Encode the reply into `out` and free the builder; returns the length
+ * (negative errno if `cap` is too small).
+ *
+ * # Safety
+ * `m` from [`tess_metrics_new`] (consumed); `out` writable for `cap`.
+ */
+int32_t tess_metrics_finish(struct tess_metrics *m, uint8_t *out, size_t cap);
 
 #if defined(TESS_KERNEL)
 /**

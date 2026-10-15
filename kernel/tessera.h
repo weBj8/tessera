@@ -52,6 +52,8 @@ struct tess_module {
 	/* Disk lease (§12.5): no disk or NSD I/O at or after this time
 	 * (ktime_get_ns). Set by tesserad with SET_LEASE. */
 	atomic64_t lease_until;
+	/* RPC calls waited for, and those that failed (§21.1). */
+	atomic64_t rpc_calls, rpc_errors;
 	wait_queue_head_t lease_wq;
 	u32 lease_ms;			/* cluster lease duration */
 };
@@ -149,6 +151,12 @@ struct tess_disk {
 	struct tess_member m[TESS_MAX_MIRRORS];
 };
 
+/* Counters of one mount (§21.1); updated with atomic64 ops. */
+struct tess_mount_counters {
+	atomic64_t read_ops, read_bytes, write_ops, write_bytes, io_errors,
+		io_ns, tok_acquires, tok_acquire_ns, tok_revokes;
+};
+
 /*
  * Per-mount state. `lock` serialises every call into the Rust `tess_fs`
  * and the execution of the I/O it queues (§E.3 rule 3).
@@ -176,6 +184,8 @@ struct tess_sb {
 	atomic_long_t meta_gen;
 	/* The node was expelled: every operation fails with -EIO. */
 	bool expelled;
+	/* Counters (§21.1, METRICS). */
+	struct tess_mount_counters cnt;
 };
 
 /* In-core inode. */
@@ -262,6 +272,9 @@ static inline struct tess_ts tess_now(void)
  * `mode`, acquiring it first; no lock may be held. */
 int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode);
 void tess_tok_put(struct tess_sb *s, u32 key_type, u64 ino);
+/* tess_tok_acquire from the current token server, counted (§21.1). */
+int tess_tok_acquire_counted(struct tess_sb *s, u32 key_type, u64 ino,
+			     u32 mode, u32 *got, u64 *seq);
 /* Release a Flock/Open pin taken in `mode` by tess_pin_held(). */
 void tess_tok_put_mode(struct tess_sb *s, u32 key_type, u64 ino, u32 mode);
 /* Pin a Flock/Open token; a holder that keeps it fails it without wait. */

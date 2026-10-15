@@ -30,6 +30,7 @@ enum {
 	TESS_CMD_POOL,
 	TESS_CMD_ADD_DISK,
 	TESS_CMD_SCRUB,
+	TESS_CMD_METRICS,
 };
 
 enum {
@@ -545,6 +546,66 @@ out:
 	return err;
 }
 
+/* Counters of the node and of every mount (§21.1). */
+static int tess_metrics_cmd(struct sk_buff *skb, struct genl_info *info)
+{
+	struct tess_metrics *m;
+	struct sk_buff *msg;
+	struct tess_sb *s;
+	u64 epoch, until, now = ktime_get_ns();
+	void *hdr, *buf;
+	int n, err;
+
+	buf = kvmalloc(TESS_STATUS_MAX, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	mutex_lock(&tm.lock);
+	epoch = tess_node_epoch(tm.node);
+	mutex_unlock(&tm.lock);
+	until = atomic64_read(&tm.lease_until);
+	m = tess_metrics_new(epoch, until > now ? until - now : 0,
+			     atomic64_read(&tm.rpc_calls),
+			     atomic64_read(&tm.rpc_errors));
+	mutex_lock(&tm.mounts_lock);
+	list_for_each_entry(s, &tm.mounts, list) {
+		struct tess_counters c = {
+			.read_ops = atomic64_read(&s->cnt.read_ops),
+			.read_bytes = atomic64_read(&s->cnt.read_bytes),
+			.write_ops = atomic64_read(&s->cnt.write_ops),
+			.write_bytes = atomic64_read(&s->cnt.write_bytes),
+			.io_errors = atomic64_read(&s->cnt.io_errors),
+			.io_ns = atomic64_read(&s->cnt.io_ns),
+			.tok_acquires = atomic64_read(&s->cnt.tok_acquires),
+			.tok_acquire_ns = atomic64_read(&s->cnt.tok_acquire_ns),
+			.tok_revokes = atomic64_read(&s->cnt.tok_revokes),
+		};
+
+		tess_lock(s);
+		tess_metrics_add(m, s->fs, &c);
+		tess_unlock(s);
+	}
+	mutex_unlock(&tm.mounts_lock);
+	n = tess_metrics_finish(m, buf, TESS_STATUS_MAX);
+	if (n < 0) {
+		err = n;
+		goto out;
+	}
+	err = -ENOMEM;
+	msg = genlmsg_new(nla_total_size(n), GFP_KERNEL);
+	if (!msg)
+		goto out;
+	hdr = genlmsg_put_reply(msg, info, &tess_family, 0, TESS_CMD_METRICS);
+	if (!hdr || nla_put(msg, TESS_A_BLOB, n, buf)) {
+		nlmsg_free(msg);
+		goto out;
+	}
+	genlmsg_end(msg, hdr);
+	err = genlmsg_reply(msg, info);
+out:
+	kvfree(buf);
+	return err;
+}
+
 static const struct genl_small_ops tess_ops[] = {
 	{
 		.cmd = TESS_CMD_SET_MEMBERSHIP,
@@ -611,6 +672,11 @@ static const struct genl_small_ops tess_ops[] = {
 		.doit = tess_scrub_cmd,
 		.flags = GENL_ADMIN_PERM,
 	},
+	{
+		.cmd = TESS_CMD_METRICS,
+		.doit = tess_metrics_cmd,
+		.flags = GENL_ADMIN_PERM,
+	},
 };
 
 static struct genl_family tess_family = {
@@ -625,7 +691,7 @@ static struct genl_family tess_family = {
 	.parallel_ops = true,
 	.small_ops = tess_ops,
 	.n_small_ops = ARRAY_SIZE(tess_ops),
-	.resv_start_op = TESS_CMD_SCRUB + 1,
+	.resv_start_op = TESS_CMD_METRICS + 1,
 };
 
 int tess_genl_init(void)

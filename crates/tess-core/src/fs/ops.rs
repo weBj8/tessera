@@ -168,6 +168,9 @@ pub struct Fs {
     /// Descriptor slot (0 = A, 1 = B) holding the committed descriptor on
     /// each disk of the descriptor set, as read at mount.
     desc_active: Vec<Option<usize>>,
+    /// Journal commits and the bytes of metadata they logged (§21.1).
+    pub commits: u64,
+    pub commit_bytes: u64,
 }
 
 /// A disk to add to an unmounted file system (`tess fs add-disk`).
@@ -232,6 +235,8 @@ impl Fs {
             recover: false,
             policy: crate::policy::Policy::default(),
             desc_active: Vec::new(),
+            commits: 0,
+            commit_bytes: 0,
         }
     }
 
@@ -250,6 +255,11 @@ impl Fs {
     /// of an added disk).
     pub fn queue_io(&mut self, ios: impl IntoIterator<Item = IoReq>) {
         self.queue.extend(ios);
+    }
+
+    /// Metadata cache: bytes cached and dirty.
+    pub fn cache_bytes(&self) -> (u64, u64) {
+        (self.cache.bytes() as u64, self.cache.dirty_bytes() as u64)
     }
 
     pub fn pop_io(&mut self) -> Option<IoReq> {
@@ -1292,9 +1302,12 @@ impl Fs {
         }
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
         let j = self.jnl.as_mut().ok_or(FsError::Stale)?;
+        let dirty = self.cache.dirty_bytes() as u64;
         let ios = j.commit(geo, self.cache.dirty())?;
         self.queue.extend(ios);
         self.cache.mark_all_clean();
+        self.commits += 1;
+        self.commit_bytes += dirty;
         let bs = geo.block_size() as u64;
         for (disk, block) in self.alloc.release_quarantine() {
             if let Ok(off) = geo.byte_off(geo.block_addr(disk, block)) {

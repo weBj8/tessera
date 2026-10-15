@@ -45,17 +45,21 @@ static void call_add(struct tess_call *c)
 
 static int call_wait(struct tess_call *c)
 {
+	atomic64_inc(&tm.rpc_calls);
 	if (!wait_for_completion_timeout(&c->done, TESS_CALL_TIMEOUT)) {
 		mutex_lock(&tm.lock);
 		if (!list_empty(&c->list)) {
 			list_del_init(&c->list);
 			tess_node_cancel(tm.node, c->cookie);
 			mutex_unlock(&tm.lock);
+			atomic64_inc(&tm.rpc_errors);
 			return -ETIMEDOUT;
 		}
 		mutex_unlock(&tm.lock);
 		wait_for_completion(&c->done);
 	}
+	if (c->status)
+		atomic64_inc(&tm.rpc_errors);
 	return c->status;
 }
 

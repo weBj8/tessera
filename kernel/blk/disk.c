@@ -173,8 +173,31 @@ static void reopen_member(struct tess_sb *s, struct tess_disk *d, u32 i)
  * that misses a write is resynchronized before it is read again). An I/O
  * disk number with a member selector (labels) addresses one member only.
  */
+static int disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf,
+		   size_t len, bool write);
+
+/* Counted I/O on a logical disk (§21.1); see disk_rw. */
 int tess_disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf, size_t len,
 		 bool write)
+{
+	u64 t0 = ktime_get_ns();
+	int err = disk_rw(s, disk, off, buf, len, write);
+
+	atomic64_add(ktime_get_ns() - t0, &s->cnt.io_ns);
+	if (err) {
+		atomic64_inc(&s->cnt.io_errors);
+	} else if (write) {
+		atomic64_inc(&s->cnt.write_ops);
+		atomic64_add(len, &s->cnt.write_bytes);
+	} else {
+		atomic64_inc(&s->cnt.read_ops);
+		atomic64_add(len, &s->cnt.read_bytes);
+	}
+	return err;
+}
+
+static int disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf,
+		   size_t len, bool write)
 {
 	struct tess_disk *d;
 	int sel, err, first_err = -EIO;

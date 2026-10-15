@@ -486,6 +486,11 @@ impl TokClient {
         self.toks.get(key).map_or(0, |h| h.seq)
     }
 
+    /// Tokens cached (held in a mode other than `Nl`).
+    pub fn cached(&self) -> usize {
+        self.toks.values().filter(|h| h.mode != Mode::Nl).count()
+    }
+
     pub fn pins(&self, key: &TokenKey) -> u32 {
         self.toks.get(key).map_or(0, |h| h.pins)
     }
