@@ -1381,3 +1381,67 @@ fn pools_placement_and_migration() {
     let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(r.clean(), "{:?}", r.problems);
 }
+
+/// A disk added to an existing file system (`tess fs add-disk`) takes new
+/// data and metadata, the descriptor names it, and the result is clean.
+#[test]
+fn add_disk_to_a_file_system() {
+    let mut d = Disks::new(&[64 * MB, 96 * MB]);
+    // mkfs on disk 1 only.
+    let all = d.labels.clone();
+    d.labels.truncate(1);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let bs = fs.block_size();
+    let f = create(&mut fs, &mut d, ROOT, "before", mode::S_IFREG | 0o644).unwrap();
+    for b in 0..20 {
+        drive(&mut fs, &mut d, |x| x.map(f, b, true)).unwrap();
+    }
+    let free0 = fs.statfs().unwrap().free_blocks;
+    let l = all[1];
+    let nd = tess_core::fs::NewDisk {
+        nsd_id: l.nsd_id,
+        data_start: l.data_start,
+        data_end: l.data_end,
+        fg: 2,
+        pool: 0,
+        usage: tess_format::desc::DiskUsage::DataAndMetadata,
+    };
+    // Wrong pool, and a data-only disk in system that is fine.
+    let mut bad = nd;
+    bad.pool = 3;
+    assert!(drive(&mut fs, &mut d, |x| x.add_disk(&bad, now())).is_err());
+    drive(&mut fs, &mut d, |x| x.add_disk(&nd, now())).unwrap();
+    assert!(fs.statfs().unwrap().free_blocks > free0 + 1000);
+    // The new disk is used right away.
+    let g = create(&mut fs, &mut d, ROOT, "after", mode::S_IFREG | 0o644).unwrap();
+    let mut on2 = 0;
+    for b in 0..40 {
+        let (loc, _) = drive(&mut fs, &mut d, |x| x.map(g, b, true))
+            .unwrap()
+            .unwrap();
+        if tess_core::fs::split_disk(loc.disk).0 == 2 {
+            on2 += 1;
+        }
+    }
+    assert!(on2 > 10, "{on2} of 40 blocks on the new disk");
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    drop(fs);
+    // The old disk list no longer mounts; the new one does.
+    d.labels = all;
+    let md: Vec<MountDisk> = d.labels[..1]
+        .iter()
+        .map(|l| MountDisk {
+            index: 1,
+            nsd_id: l.nsd_id,
+            data_start: l.data_start,
+        })
+        .collect();
+    let mut old = Fs::new(id, 0, 0, 1, md, 64 * MB as usize);
+    assert!(drive(&mut old, &mut d, |x| x.mount(now())).is_err());
+    let mut fs = d.mount(id, 0);
+    assert!(fs.statfs().unwrap().blocks > (64 + 90) * MB / bs);
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+    let _ = bs;
+}

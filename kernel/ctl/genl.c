@@ -28,6 +28,7 @@ enum {
 	TESS_CMD_FSCK,
 	TESS_CMD_QUOTA,
 	TESS_CMD_POOL,
+	TESS_CMD_ADD_DISK,
 };
 
 enum {
@@ -371,6 +372,66 @@ put:
 	return err;
 }
 
+/*
+ * Add a disk to a file system unmounted everywhere (§19.4): like fsck,
+ * mount it alone (slot clean everywhere), extend it, unmount.
+ */
+static int tess_add_disk_cmd(struct sk_buff *skb, struct genl_info *info)
+{
+	struct nlattr *a = info->attrs[TESS_A_BLOB];
+	struct tess_sb *s;
+	u32 dirty = 0;
+	int err;
+
+	if (!a)
+		return -EINVAL;
+	s = kzalloc(sizeof(*s), GFP_KERNEL);
+	if (!s)
+		return -ENOMEM;
+	mutex_init(&s->lock);
+	mutex_init(&s->open_lock);
+	s->open_lock_init = true;
+	INIT_LIST_HEAD(&s->list);
+	s->fs = tess_fs_open_add_disk(nla_data(a), nla_len(a));
+	if (!s->fs) {
+		kfree(s);
+		return -EINVAL;
+	}
+	s->token_server = tess_fs_ids(s->fs, s->fs_id);
+	{
+		struct tess_sb *m = tess_mount_get(s->fs_id);
+
+		if (m) {
+			tess_mount_put(m);
+			tess_fs_free(s->fs);
+			kfree(s);
+			return -EBUSY;	/* mounted here */
+		}
+	}
+	err = tess_disks_open(s);
+	if (err)
+		goto free;
+	tess_lock(s);
+	err = TESS_RUN(s, tess_fs_mount(s->fs, tess_now()));
+	if (!err)
+		err = TESS_RUN(s, tess_fs_dirty_slots(s->fs, &dirty));
+	if (!err && dirty)
+		err = -EBUSY;
+	if (!err)
+		err = TESS_RUN(s, tess_fs_add_disk(s->fs, tess_now()));
+	/* Leave our slot clean whatever happened. */
+	TESS_RUN(s, tess_fs_unmount(s->fs, tess_now()));
+	tess_unlock(s);
+	if (!err)
+		pr_info("tessera: added disk %u to %16phN\n", s->n_disks,
+			s->fs_id);
+free:
+	tess_disks_close(s);
+	tess_fs_free(s->fs);
+	kfree(s);
+	return err;
+}
+
 /* Format a file system through this node's disk access paths. */
 static int tess_mkfs(struct sk_buff *skb, struct genl_info *info)
 {
@@ -495,6 +556,11 @@ static const struct genl_small_ops tess_ops[] = {
 		.doit = tess_pool_cmd,
 		.flags = GENL_ADMIN_PERM,
 	},
+	{
+		.cmd = TESS_CMD_ADD_DISK,
+		.doit = tess_add_disk_cmd,
+		.flags = GENL_ADMIN_PERM,
+	},
 };
 
 static struct genl_family tess_family = {
@@ -509,7 +575,7 @@ static struct genl_family tess_family = {
 	.parallel_ops = true,
 	.small_ops = tess_ops,
 	.n_small_ops = ARRAY_SIZE(tess_ops),
-	.resv_start_op = TESS_CMD_POOL + 1,
+	.resv_start_op = TESS_CMD_ADD_DISK + 1,
 };
 
 int tess_genl_init(void)

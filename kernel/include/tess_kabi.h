@@ -91,7 +91,7 @@
 #define TESS_KEY_INOOBJ 4
 
 /**
- * Allocation region `ino` of pool 0.
+ * Allocation region: `ino` = pool << 32 | region.
  */
 #define TESS_KEY_ALLOC 5
 
@@ -318,6 +318,11 @@ struct tess_action {
   uint64_t off;
 };
 
+struct tess_ts {
+  int64_t sec;
+  uint32_t nsec;
+};
+
 /**
  * One I/O request. `data` (writes) stays valid until the next call on the
  * same handle.
@@ -328,11 +333,6 @@ struct tess_io {
   uint64_t off;
   uint64_t len;
   const uint8_t *data;
-};
-
-struct tess_ts {
-  int64_t sec;
-  uint32_t nsec;
 };
 
 struct tess_attr {
@@ -634,6 +634,26 @@ struct tess_fs *tess_fs_open_recovery(struct tess_node *n, const uint8_t *fs_id,
  * `blob` must be readable for `len` bytes.
  */
 struct tess_fs *tess_fs_open_mkfs(const uint8_t *blob, size_t len);
+
+/**
+ * Create the handle that adds the last disk of a Wire-encoded
+ * [`AddDisk`](tess_proto::ctl::AddDisk). Open its disks like a mount,
+ * mount, then call [`tess_fs_add_disk`] and unmount.
+ *
+ * # Safety
+ * `blob` must be readable for `len` bytes.
+ */
+struct tess_fs *tess_fs_open_add_disk(const uint8_t *blob, size_t len);
+
+/**
+ * Add the new disk (after [`tess_fs_mount`]): extend the file system,
+ * then queue the new disk's labels. Retry while it returns
+ * `TESS_NEED_*`.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_add_disk(struct tess_fs *f, struct tess_ts now);
 
 /**
  * Queue the writes formatting the file system. Every disk's label must

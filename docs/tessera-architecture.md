@@ -888,6 +888,8 @@ If the MN dies, writers that pushed deltas without an MN *commit ack* (acks are 
 - A file system has up to 16 pools; pool 0 is `system` and holds all metadata, the others hold file data only (`dataOnly` disks). The pool table (I.2) lists them; each pool has its own alloc map file, inode `64 + pool id` (user inodes start at 80). A disk's segments sit at a fixed place in its pool's map: disks of the pool in index order, each with `n_regions × ceil(ceil(blocks / n_regions) / seg_capacity)` blocks, so a later disk never moves another disk's segments. `AllocRegion{pool, region}` tokens cover a pool's segments of one region.
 - `tess fs create NAME --nsd d1 --nsd d2@fast:dataOnly --pool fast [--default-pool fast]`; `tess pool list FS [--mount DIR]` shows pools, disks and space (`POOL` genetlink command, per-disk free-block counts read without tokens).
 
+- `tess fs add-disk FS nsd[@pool:usage]` (implemented offline): the `ADD_DISK` genetlink command mounts the file system alone like fsck (every log slot must be clean), builds the disk's alloc map segments (`Fs::add_disk`, one transaction per region; the descriptor area is marked used), appends it to the disk table, commits and checkpoints, writes the next descriptor generation with one more disk on the new descriptor set (the inactive slot of disks that held it), and writes the new disk's labels last. A crash before the descriptor leaves the old file system intact (the extra segments are unreferenced); the command is then simply run again (the label check accepts a disk labelled for exactly this index).
+
 ### 9.1 Region ownership
 
 - A node allocates blocks only from regions for which it holds `AllocRegion(XW)`. It keeps 1 to `maxOwnedRegions` (default 4) regions per pool.

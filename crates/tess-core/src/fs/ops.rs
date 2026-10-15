@@ -165,6 +165,21 @@ pub struct Fs {
     recover: bool,
     /// Placement rules (§18.3), from the configuration.
     policy: crate::policy::Policy,
+    /// Descriptor slot (0 = A, 1 = B) holding the committed descriptor on
+    /// each disk of the descriptor set, as read at mount.
+    desc_active: Vec<Option<usize>>,
+}
+
+/// A disk to add to an unmounted file system (`tess fs add-disk`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewDisk {
+    pub nsd_id: [u8; 16],
+    /// `label.data_start` and the smallest `label.data_end` of its members.
+    pub data_start: u64,
+    pub data_end: u64,
+    pub fg: u32,
+    pub pool: u16,
+    pub usage: tess_format::desc::DiskUsage,
 }
 
 pub(super) fn attr(ino: u64, d: &DiskInode, geo: &Geometry) -> Attr {
@@ -216,6 +231,7 @@ impl Fs {
             locks: super::Locks::default(),
             recover: false,
             policy: crate::policy::Policy::default(),
+            desc_active: Vec::new(),
         }
     }
 
@@ -230,6 +246,12 @@ impl Fs {
     }
 
     /// Next I/O to perform.
+    /// Queue writes of the embedder's after those already queued (labels
+    /// of an added disk).
+    pub fn queue_io(&mut self, ios: impl IntoIterator<Item = IoReq>) {
+        self.queue.extend(ios);
+    }
+
     pub fn pop_io(&mut self) -> Option<IoReq> {
         self.queue.pop_front()
     }
@@ -378,6 +400,14 @@ impl Fs {
         let set = Geometry::desc_set(self.disks.len());
         let replicas = self.gather_descriptors(set)?;
         let desc = Box::new(choose_descriptor(&replicas, set).map_err(|_| FsError::Corrupt)?);
+        self.desc_active = replicas
+            .iter()
+            .map(|r| {
+                [r.a.as_ref(), r.b.as_ref()]
+                    .iter()
+                    .position(|d| d.is_some_and(|d| *d == *desc))
+            })
+            .collect();
         if desc.n_disks as usize != self.disks.len() {
             return Err(FsError::Inval);
         }
@@ -1333,6 +1363,214 @@ impl Fs {
     }
 
     /// Clean unmount: commit, mark the log slot clean, commit again.
+    /// Add a disk to a file system mounted by this handle alone (the
+    /// caller checked that no node has it mounted, like fsck): build its
+    /// alloc map segments in its pool's map (one transaction per region),
+    /// append it to the disk table, then commit and checkpoint and queue
+    /// the new descriptor (one more disk, next generation) on the new
+    /// descriptor set. The caller writes the new disk's labels after
+    /// these writes and adds it to the configuration. Each step is
+    /// skipped when done already, so a call interrupted by `Need` is
+    /// simply repeated.
+    pub fn add_disk(&mut self, nd: &NewDisk, now: Ts) -> Result<(), FsError> {
+        use tess_format::desc::{DiskStatus, DiskUsage};
+        self.ready()?;
+        let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+        let bs = geo.block_size() as u64;
+        let index = geo.disks.len() as u32 + 1;
+        if self.disks.len() as u32 + 1 != index
+            || nd.data_end <= nd.data_start
+            || !geo.pools.iter().any(|p| p.id == nd.pool)
+            || nd.usage == DiskUsage::DescOnly
+            || (nd.pool != 0 && nd.usage != DiskUsage::DataOnly)
+        {
+            return Err(FsError::Inval);
+        }
+        let n_blocks = (nd.data_end - nd.data_start) / bs;
+        let reserve = super::mkfs::DESC_AREA.div_ceil(bs);
+        if n_blocks <= reserve + 1 {
+            return Err(FsError::Inval);
+        }
+        // The disk joins the geometry suspended (nothing allocates on it)
+        // until its segments and table entry exist.
+        let mut g = geo.clone();
+        g.disks.push(Disk {
+            index,
+            data_start: nd.data_start,
+            n_blocks,
+            fg: nd.fg,
+            pool: nd.pool,
+            usage: nd.usage,
+            status: DiskStatus::Suspended,
+        });
+        let saved = self.geo.replace(g);
+        let r = self.add_disk_steps(index, nd, n_blocks, reserve, now);
+        match r {
+            Ok(()) => {
+                if let Some(d) = self
+                    .geo
+                    .as_mut()
+                    .and_then(|g| g.disks.iter_mut().find(|d| d.index == index))
+                {
+                    d.status = DiskStatus::Ready;
+                }
+                self.disks.push(MountDisk {
+                    index,
+                    nsd_id: nd.nsd_id,
+                    data_start: nd.data_start,
+                });
+                self.alloc.free_blocks += n_blocks - reserve;
+                Ok(())
+            }
+            Err(e) => {
+                self.geo = saved;
+                Err(e)
+            }
+        }
+    }
+
+    fn add_disk_steps(
+        &mut self,
+        index: u32,
+        nd: &NewDisk,
+        n_blocks: u64,
+        reserve: u64,
+        _now: Ts,
+    ) -> Result<(), FsError> {
+        use tess_format::desc::{DiskAvail, DiskStatus};
+        use tess_format::region::{Segment, SegmentInfo};
+        let geo = self.geo.clone().ok_or(FsError::Stale)?;
+        let d = *geo.disk(index)?;
+        let cap = geo.seg_capacity();
+        let segs = geo.segs_per_region(&d);
+        // 1. Alloc map segments, one region per transaction.
+        for r in 0..geo.n_regions {
+            let (first, end) = geo.region_blocks(&d, r);
+            self.run(|c| {
+                for k in 0..segs {
+                    let sf = first + k * cap;
+                    if sf >= end {
+                        break;
+                    }
+                    let (map, logical) = c.geo.seg_logical(r, index, k)?;
+                    if c.bmap(map, logical, Create::No)?.is_some() {
+                        continue;
+                    }
+                    let m = c
+                        .bmap(map, logical, Create::Meta)?
+                        .ok_or(FsError::Corrupt)?;
+                    let g = c.inode(map)?.generation;
+                    let exp = c.expect(BlockType::Alloc, map, g, logical);
+                    let info = SegmentInfo {
+                        region: r,
+                        disk: index,
+                        first_block: sf,
+                        n_blocks: (end - sf).min(cap) as u32,
+                        sub_shift: c.geo.sub_shift,
+                    };
+                    let s = c.geo.subs_per_block();
+                    c.new_block(m.addr, &exp, 0, |pl| {
+                        let mut seg = Segment::init(pl, info)?;
+                        // The descriptor area at the start of the disk.
+                        for b in sf..(sf + u64::from(info.n_blocks)).min(reserve) {
+                            seg.set_range((b - sf) as u32, 0, s, true, false)?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            })?;
+            // Commit before the dirty metadata outgrows the journal.
+            if self.needs_sync() {
+                self.sync()?;
+            }
+        }
+        // 2. The disk table entry.
+        let entry = DiskEntry {
+            nsd_id: nd.nsd_id,
+            pool: nd.pool,
+            usage: nd.usage,
+            avail: DiskAvail::Up,
+            status: DiskStatus::Ready,
+            fg: [nd.fg, 0, 0],
+            size_sub: n_blocks << geo.sub_shift,
+            mul_ino: 0,
+            added_gen: 1,
+        };
+        let ta = self.desc.as_ref().ok_or(FsError::Stale)?.disk_table.addr[0];
+        self.run(|c| {
+            let exp = tess_format::block::Expect {
+                block_type: BlockType::DiskTab,
+                fs_id_lo: c.geo.fs_id_lo,
+                owner_ino: sysino::DISKTAB,
+                owner_gen: 1,
+                logical: 0,
+            };
+            c.block_mut(ta, &exp, |pl| {
+                let mut v: Vec<DiskEntry> = Vec::new();
+                decode_table::<DiskEntry>(pl, &mut |_, e| {
+                    v.push(e);
+                    Ok(())
+                })?;
+                if v.iter().any(|e| e.nsd_id == entry.nsd_id) {
+                    return Ok(());
+                }
+                if v.len() as u32 + 1 != index {
+                    return Err(FsError::Inval);
+                }
+                v.push(entry);
+                tess_format::systab::encode_table(pl, v.iter())?;
+                Ok(())
+            })
+        })?;
+        // 3. Durable and checkpointed, then the descriptor.
+        self.sync()?;
+        self.checkpoint()?;
+        self.write_descriptor(index)
+    }
+
+    /// Queue the descriptor of a file system that now has `n` disks
+    /// (next generation) on its new descriptor set: the inactive slot of
+    /// disks that held it, slot A (B zeroed) on the others.
+    fn write_descriptor(&mut self, n: u32) -> Result<(), FsError> {
+        let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+        let mut desc = self.desc.as_deref().ok_or(FsError::Stale)?.clone();
+        desc.n_disks = n;
+        desc.desc_gen += 1;
+        let mut b = alloc::vec![0u8; DESC_BLOCK_SIZE];
+        desc.encode_block(&mut b)?;
+        let mut ios = Vec::new();
+        for (i, d) in geo
+            .disks
+            .iter()
+            .take(Geometry::desc_set(n as usize))
+            .enumerate()
+        {
+            match self.desc_active.get(i).copied().flatten() {
+                Some(a) => ios.push(IoReq::Write {
+                    loc: Loc::new(d.index, d.data_start + if a == 0 { DESC_SLOT_B } else { 0 }),
+                    data: b.clone(),
+                }),
+                None => {
+                    ios.push(IoReq::Write {
+                        loc: Loc::new(d.index, d.data_start),
+                        data: b.clone(),
+                    });
+                    ios.push(IoReq::Zero {
+                        loc: Loc::new(d.index, d.data_start + DESC_SLOT_B),
+                        len: DESC_BLOCK_SIZE as u64,
+                    });
+                }
+            }
+        }
+        for d in geo.disks.iter().take(Geometry::desc_set(n as usize)) {
+            ios.push(IoReq::Flush { disk: d.index });
+        }
+        self.queue.extend(ios);
+        self.desc = Some(Box::new(desc));
+        Ok(())
+    }
+
     pub fn unmount(&mut self, now: Ts) -> Result<(), FsError> {
         if self.stage == Stage::Unmounted {
             return Ok(());

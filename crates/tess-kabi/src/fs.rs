@@ -95,6 +95,15 @@ pub struct tess_fs {
     report: Option<tess_core::fs::fsck::Report>,
     /// Encoded reply of the last request ([`tess_fs_take_reply`]).
     reply: Vec<u8>,
+    /// Set for a handle that adds its last disk.
+    add: Option<AddJob>,
+}
+
+struct AddJob {
+    req: tess_proto::ctl::AddDisk,
+    /// Labels of the new disk's members.
+    labels: Vec<Option<NsdLabel>>,
+    started: bool,
 }
 
 struct MkfsJob {
@@ -379,6 +388,7 @@ pub unsafe extern "C" fn tess_fs_open(
         locking: false,
         report: None,
         reply: Vec::new(),
+        add: None,
     }))
 }
 
@@ -440,6 +450,7 @@ pub unsafe extern "C" fn tess_fs_open_recovery(
         locking: false,
         report: None,
         reply: Vec::new(),
+        add: None,
     }))
 }
 
@@ -474,7 +485,123 @@ pub unsafe extern "C" fn tess_fs_open_mkfs(blob: *const u8, len: usize) -> *mut 
         locking: false,
         report: None,
         reply: Vec::new(),
+        add: None,
     }))
+}
+
+/// Create the handle that adds the last disk of a Wire-encoded
+/// [`AddDisk`](tess_proto::ctl::AddDisk). Open its disks like a mount,
+/// mount, then call [`tess_fs_add_disk`] and unmount.
+///
+/// # Safety
+/// `blob` must be readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_open_add_disk(blob: *const u8, len: usize) -> *mut tess_fs {
+    // SAFETY: caller contract.
+    let Ok(req) = tess_proto::ctl::AddDisk::from_slice(unsafe { slice(blob, len) }) else {
+        return core::ptr::null_mut();
+    };
+    let prep = req.prepare.clone();
+    let n = prep.n_disks() as usize;
+    let members = prep.members(n as u32).count();
+    Box::into_raw(Box::new(tess_fs {
+        fs: None,
+        prep,
+        data_start: alloc::vec![None; n],
+        data_end: alloc::vec![u64::MAX; n],
+        mkfs: None,
+        tok: TokClient::new(),
+        held: Vec::new(),
+        recovery: false,
+        locking: false,
+        report: None,
+        reply: Vec::new(),
+        add: Some(AddJob {
+            req,
+            labels: alloc::vec![None; members],
+            started: false,
+        }),
+    }))
+}
+
+/// Add the new disk (after [`tess_fs_mount`]): extend the file system,
+/// then queue the new disk's labels. Retry while it returns
+/// `TESS_NEED_*`.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_add_disk(f: *mut tess_fs, now: tess_ts) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    let Some(job) = f.add.as_ref() else {
+        return TESS_EINVAL;
+    };
+    if job.started {
+        return 0;
+    }
+    let index = f.prep.n_disks();
+    let Some(Some(first)) = job.labels.first().copied() else {
+        return TESS_EINVAL;
+    };
+    let Ok(usage) = tess_format::desc::DiskUsage::from_u8(job.req.usage) else {
+        return TESS_EINVAL;
+    };
+    let nd = tess_core::fs::NewDisk {
+        nsd_id: first.nsd_id,
+        data_start: first.data_start,
+        data_end: f
+            .data_end
+            .get(index as usize - 1)
+            .copied()
+            .unwrap_or(first.data_end),
+        fg: job.req.fg,
+        pool: job.req.pool,
+        usage,
+    };
+    let fs_id = f.prep.fs_id;
+    let labels = job.labels.clone();
+    let r = match f.fs.as_mut() {
+        Some(x) => x.add_disk(&nd, ts(now)),
+        None => return TESS_EINVAL,
+    };
+    if let Err(e) = r {
+        return errno(e);
+    }
+    // Labels last, after the descriptor naming the disk.
+    let mut ios = Vec::new();
+    ios.push(IoReq::Flush { disk: index });
+    for (m, l) in labels.iter().enumerate() {
+        let Some(mut l) = *l else { return TESS_EINVAL };
+        l.fs_id = fs_id;
+        l.disk_index = index;
+        l.label_gen += 1;
+        let Ok(bytes) = l.encode_label() else {
+            return TESS_EINVAL;
+        };
+        let Ok(offs) = tess_format::label::label_offsets(l.size_bytes) else {
+            return TESS_EINVAL;
+        };
+        for off in offs {
+            ios.push(IoReq::Write {
+                loc: tess_core::fs::cache::Loc::new(
+                    tess_core::fs::member_disk(index, m as u32),
+                    off,
+                ),
+                data: <[u8]>::to_vec(&bytes),
+            });
+        }
+    }
+    ios.push(IoReq::Flush { disk: index });
+    if let Some(x) = f.fs.as_mut() {
+        x.queue_io(ios);
+    }
+    if let Some(j) = f.add.as_mut() {
+        j.started = true;
+    }
+    TESS_NEED_IO
 }
 
 /// Queue the writes formatting the file system. Every disk's label must
@@ -565,6 +692,31 @@ pub unsafe extern "C" fn tess_fs_disk_label(
     let Some(d) = f.prep.disks.get(pos) else {
         return TESS_EINVAL;
     };
+    if let Some(job) = f.add.as_mut()
+        && index == f.prep.n_disks()
+    {
+        // The disk being added: free, or labelled for this very disk by
+        // an interrupted add.
+        let free = l.fs_id == [0; 16];
+        let ours = l.fs_id == f.prep.fs_id && l.disk_index == index;
+        if l.nsd_id != d.nsd_id || l.cluster_id != job.req.cluster_id || !(free || ours) {
+            return errno(FsError::Inval);
+        }
+        if let Some(s) = job.labels.get_mut(member as usize) {
+            *s = Some(l);
+        }
+        if let Some(e) = f.data_end.get_mut(index as usize - 1) {
+            *e = (*e).min(l.data_end);
+        }
+        return match f.data_start.get_mut(index as usize - 1) {
+            Some(Some(s)) if *s != l.data_start => errno(FsError::Corrupt),
+            Some(s) => {
+                *s = Some(l.data_start);
+                0
+            }
+            None => TESS_EINVAL,
+        };
+    }
     if let Some(job) = f.mkfs.as_mut() {
         // Formatting: the NSD must belong to the cluster and be free
         // (or, with `force`, belong to a file system no longer configured).
@@ -829,11 +981,13 @@ pub unsafe extern "C" fn tess_fs_mount(f: *mut tess_fs, now: tess_ts) -> i32 {
     }
     if f.fs.is_none() {
         let mut disks = Vec::new();
+        // A handle adding a disk mounts the file system without it.
+        let skip = if f.add.is_some() { f.prep.n_disks() } else { 0 };
         for (d, s) in f
             .prep
             .disks
             .iter()
-            .filter(|d| d.member == 0)
+            .filter(|d| d.member == 0 && d.index != skip)
             .zip(&f.data_start)
         {
             let Some(s) = s else {

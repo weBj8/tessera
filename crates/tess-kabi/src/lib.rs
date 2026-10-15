@@ -85,7 +85,7 @@ pub const TESS_KEY_RANGE: u32 = 2;
 pub const TESS_KEY_INOREC: u32 = 3;
 /// Metadata blocks owned by inode `ino` (`TokenKey::InodeObj`).
 pub const TESS_KEY_INOOBJ: u32 = 4;
-/// Allocation region `ino` of pool 0.
+/// Allocation region: `ino` = pool << 32 | region.
 pub const TESS_KEY_ALLOC: u32 = 5;
 /// Inode allocation region `ino`.
 pub const TESS_KEY_INOALLOC: u32 = 6;
@@ -172,8 +172,8 @@ pub(crate) fn key(key_type: u32, ino: u64) -> Option<TokenKey> {
         TESS_KEY_INOREC => Some(TokenKey::InodeRec { unit: ino }),
         TESS_KEY_INOOBJ => Some(TokenKey::InodeObj { ino }),
         TESS_KEY_ALLOC => Some(TokenKey::AllocRegion {
-            pool: 0,
-            region: u32::try_from(ino).ok()?,
+            pool: u16::try_from(ino >> 32).ok()?,
+            region: ino as u32,
         }),
         TESS_KEY_INOALLOC => Some(TokenKey::InoRegion {
             region: u32::try_from(ino).ok()?,
@@ -196,7 +196,9 @@ pub(crate) fn key_c(k: &TokenKey) -> Option<(u32, u64)> {
         TokenKey::Range { ino } => Some((TESS_KEY_RANGE, *ino)),
         TokenKey::InodeRec { unit } => Some((TESS_KEY_INOREC, *unit)),
         TokenKey::InodeObj { ino } => Some((TESS_KEY_INOOBJ, *ino)),
-        TokenKey::AllocRegion { pool: 0, region } => Some((TESS_KEY_ALLOC, u64::from(*region))),
+        TokenKey::AllocRegion { pool, region } => {
+            Some((TESS_KEY_ALLOC, u64::from(*pool) << 32 | u64::from(*region)))
+        }
         TokenKey::InoRegion { region } => Some((TESS_KEY_INOALLOC, u64::from(*region))),
         TokenKey::Flock { ino } => Some((TESS_KEY_FLOCK, *ino)),
         TokenKey::Open { ino } => Some((TESS_KEY_OPEN, *ino)),
@@ -747,6 +749,38 @@ impl core::fmt::Display for Show<'_> {
             Event::Refused { conn, node } => {
                 write!(f, "connection {conn}: refused hello from node {node}")
             }
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_keys_roundtrip_through_c() {
+        for k in [
+            TokenKey::FsGlobal { what: TOK_META },
+            TokenKey::FsGlobal { what: TOK_JNLTAB },
+            TokenKey::Range { ino: 77 },
+            TokenKey::InodeRec { unit: 9 },
+            TokenKey::InodeObj { ino: 81 },
+            TokenKey::AllocRegion {
+                pool: 0,
+                region: 63,
+            },
+            TokenKey::AllocRegion {
+                pool: 15,
+                region: 7,
+            },
+            TokenKey::InoRegion { region: 3 },
+            TokenKey::Flock { ino: 90 },
+            TokenKey::Open { ino: 91 },
+            TokenKey::Quota { kind: 1, id: 4242 },
+        ] {
+            let (t, i) = key_c(&k).unwrap();
+            assert_eq!(key(t, i), Some(k));
         }
     }
 }

@@ -44,6 +44,7 @@ pub mod genl {
     /// `QUOTA`: blob = [`super::Quota`], reply blob = [`super::QuotaReply`].
     pub const CMD_QUOTA: u8 = 10;
     pub const CMD_POOL: u8 = 11;
+    pub const CMD_ADD_DISK: u8 = 12;
     /// The single attribute carrying a Wire-encoded body.
     pub const ATTR_BLOB: u16 = 1;
 }
@@ -360,6 +361,33 @@ impl Mkfs {
             slot_nodes: Vec::new(),
             policy: Bytes::default(),
         }
+    }
+}
+
+/// Add the last disk of `prepare` (index `prepare.n_disks()`) to a file
+/// system unmounted everywhere (`ADD_DISK`, §19.4). The module opens
+/// every disk like a mount, the new one like mkfs (its label must be free
+/// and of `cluster_id`, or with `force` name this file system's new disk
+/// index from an interrupted add), extends the file system and labels it.
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+#[wire(check)]
+pub struct AddDisk {
+    pub prepare: MountPrepare,
+    pub cluster_id: [u8; 16],
+    pub fg: u32,
+    pub pool: u16,
+    /// `DiskUsage` as u8.
+    pub usage: u8,
+}
+
+impl AddDisk {
+    pub fn check(&self) -> Result<(), WireError> {
+        self.prepare.check()?;
+        if self.prepare.n_disks() < 2 || self.usage > 2 {
+            return Err(WireError::Invalid);
+        }
+        Ok(())
     }
 }
 

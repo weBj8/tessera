@@ -606,6 +606,18 @@ mirror() {
 	log "PASS: mirrored disk survived its server's failure, resync and the loss of the other copy"
 }
 
+# Path of VM $1's second test disk (40 GiB), added to the VM if missing.
+scratch_disk() {
+	local v=$1 sd
+	sd=$(printf %s "$v" | sed 's/-/--/g')
+	if ! ssh "$HOST" incus config device show "$v" | grep -q "^$v-scratch:"; then
+		log "adding a scratch disk to $v" >&2
+		ssh "$HOST" "incus storage volume create default $v-scratch --type=block size=40GiB && incus config device add $v $v-scratch disk pool=default source=$v-scratch" >&2
+		sleep 3
+	fi
+	printf '/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_incus_%s--scratch\n' "$sd"
+}
+
 # xfstests (M1 exit criterion): the generic quick group on the first VM,
 # over a test file system on its data disk and a scratch file system on a
 # second disk (added to the VM if missing). XFSTESTS_GROUP / XFSTESTS_ARGS
@@ -616,11 +628,7 @@ xfstests() {
 	sd=$(printf %s "$v" | sed 's/-/--/g')
 	up
 	check >/dev/null
-	if ! ssh "$HOST" incus config device show "$v" | grep -q "^$v-scratch:"; then
-		log "adding a scratch disk to $v"
-		ssh "$HOST" "incus storage volume create default $v-scratch --type=block size=40GiB && incus config device add $v $v-scratch disk pool=default source=$v-scratch"
-		sleep 3
-	fi
+	scratch_disk "$v" >/dev/null
 	log "building xfstests on $v"
 	vm "$v" "test -d /root/xfstests || git clone -q --depth 1 https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git /root/xfstests
 		pacman -S --needed --noconfirm autoconf automake libtool make gcc acl attr xfsprogs bc python psmisc quota-tools fio liburing libaio >/dev/null
@@ -698,6 +706,30 @@ pools() {
 	done
 	vm "${VMS[1]}" "tess fs fsck fs4" | tee "$LOGS/pools.fsck"
 	grep -q ' 0 problems, 0 repaired, 0 orphans' "$LOGS/pools.fsck"
+
+	log "add a disk to the slow pool (unmounted everywhere), then use it"
+	local before after
+	vm "${VMS[0]}" "tess nsd create x0 --device $(scratch_disk "${VMS[0]}") --force"
+	sleep 2
+	vm "${VMS[1]}" "tess fs add-disk fs4 x0@slow:dataOnly"
+	sleep 2
+	for v in "${VMS[@]}"; do
+		vm "$v" "tess fs mount fs4 $m"
+	done
+	vm "${VMS[2]}" "tess pool list fs4 --mount $m" | tee "$LOGS/pools.list2"
+	grep -q 'slow .*disks p2 x0' "$LOGS/pools.list2"
+	before=$(awk '$2 == "slow" {print $0}' "$LOGS/pools.list" | grep -o 'of [0-9.]* GiB' | head -1)
+	after=$(awk '$2 == "slow" {print $0}' "$LOGS/pools.list2" | grep -o 'of [0-9.]* GiB' | head -1)
+	log "slow pool: $before -> $after"
+	[ "$before" != "$after" ]
+	vm "${VMS[2]}" "dd if=/dev/urandom of=$m/run/big.dat bs=1M count=256 status=none && sync"
+	sha=$(vm "${VMS[2]}" "sha256sum <$m/run/big.dat")
+	[ "$(vm "${VMS[0]}" "echo 3 >/proc/sys/vm/drop_caches; sha256sum <$m/run/big.dat")" = "$sha" ]
+	for v in "${VMS[@]}"; do
+		vm "$v" "umount $m"
+	done
+	vm "${VMS[2]}" "tess fs fsck fs4" | tee "$LOGS/pools.fsck2"
+	grep -q ' 0 problems, 0 repaired, 0 orphans' "$LOGS/pools.fsck2"
 	log "PASS: storage pools, placement and migration"
 }
 

@@ -161,6 +161,10 @@ enum FsCmd {
     /// Delete a file system from the configuration. It must not be
     /// mounted; its disks keep their data until formatted again.
     Delete { name: String },
+    /// Add a disk to a file system unmounted on every node (§19.4):
+    /// `nsd[+mirror]@pool:usage` as for `create`. New files use it at
+    /// once; existing data stays where it is.
+    AddDisk { name: String, disk: String },
     /// List file systems.
     List,
     /// Mount a file system on this node.
@@ -708,7 +712,6 @@ fn run(cli: Cli) -> Res {
                     .find(|f| f.name == fs)
                     .ok_or("no such file system")?;
                 f.policy = text.clone();
-                c.cluster.epoch += 1;
                 Ok(())
             })?;
             println!("policy of {fs} installed, epoch {}", c.cluster.epoch);
@@ -787,6 +790,44 @@ fn run(cli: Cli) -> Res {
                     e.limits.hard_inodes
                 );
             }
+        }
+        Cmd::Fs(FsCmd::AddDisk { name, disk }) => {
+            let c = api.require()?;
+            let f = c
+                .filesystems
+                .iter()
+                .find(|f| f.name == name)
+                .ok_or("no such file system")?;
+            let mut next = c.clone();
+            let mut nf = f.clone();
+            nf.disks.push(disk.clone());
+            next.filesystems.retain(|x| x.name != name);
+            next.add_fs(nf.clone())?;
+            let me = next
+                .node_by_name(&hostname()?)
+                .ok_or("this host is not a cluster node")?
+                .id;
+            let prep = next.mount_prepare(&nf, me)?;
+            let specs = nf.specs();
+            let s = specs.last().ok_or("no disk")?;
+            let first = s.nsds.first().ok_or("no NSD")?;
+            Module::open()?.add_disk(&tess_proto::ctl::AddDisk {
+                prepare: prep,
+                cluster_id: c.cluster_id()?,
+                fg: c.nsd(first)?.fg,
+                pool: nf.pool_id(s.pool).ok_or("unknown pool")?,
+                usage: s.usage,
+            })?;
+            let (_, c) = api.update(|c| {
+                let f = c
+                    .filesystems
+                    .iter_mut()
+                    .find(|f| f.name == name)
+                    .ok_or("no such file system")?;
+                f.disks.push(disk.clone());
+                Ok(())
+            })?;
+            println!("added {disk} to {name}, epoch {}", c.cluster.epoch);
         }
         Cmd::Fs(FsCmd::Delete { name }) => {
             let mounts = std::fs::read_to_string("/proc/mounts")?;
