@@ -81,13 +81,17 @@ void tess_run_actions(void)
 			break;
 		}
 	}
-	/* The listening port follows the installed view. */
-	if (!tm.stopping && tess_node_listen_port(tm.node) != tm.listen_port) {
+	/* The listener follows this node's data endpoint in the view: it
+	 * binds that address only, not every interface (§11.1). */
+	if (!tm.stopping &&
+	    (tess_node_listen_port(tm.node) != tm.listen_port ||
+	     tess_node_listen_ip(tm.node) != tm.listen_ip)) {
 		u16 port = tess_node_listen_port(tm.node);
+		__be32 ip = (__force __be32)tess_node_listen_ip(tm.node);
 
 		tess_tcp_stop_listen();
-		if (tess_tcp_listen(port))
-			pr_err("tessera: cannot listen on port %u\n", port);
+		if (tess_tcp_listen(ip, port))
+			pr_err("tessera: cannot listen on %pI4:%u\n", &ip, port);
 	}
 }
 

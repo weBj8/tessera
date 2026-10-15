@@ -94,7 +94,10 @@ pub mod flags {
     pub const IDEMPOTENT: u32 = 1 << 2;
     /// A CRC32C of the bulk follows the bulk on TCP (`tcpDataCsum`).
     pub const BULK_CSUM: u32 = 1 << 3;
-    pub const ALL: u32 = HAS_BULK | PRIORITY_HIGH | IDEMPOTENT | BULK_CSUM;
+    /// A 16-byte MAC of the connection session (§20.2) ends the frame,
+    /// covering header and body.
+    pub const MAC: u32 = 1 << 4;
+    pub const ALL: u32 = HAS_BULK | PRIORITY_HIGH | IDEMPOTENT | BULK_CSUM | MAC;
 }
 
 /// The 64-byte frame header.
@@ -253,7 +256,12 @@ impl RpcHeader {
         } else {
             0
         };
-        self.body_len as usize + self.bulk_len as usize + csum
+        let mac = if self.flags & flags::MAC != 0 {
+            crate::auth::MAC_LEN
+        } else {
+            0
+        };
+        self.body_len as usize + self.bulk_len as usize + csum + mac
     }
 }
 
@@ -271,6 +279,10 @@ pub struct Frame<'a> {
     pub header: RpcHeader,
     pub body: &'a [u8],
     pub bulk: &'a [u8],
+    /// Header bytes and body, as covered by the MAC.
+    pub covered: &'a [u8],
+    /// The MAC, with [`flags::MAC`].
+    pub mac: Option<&'a [u8]>,
 }
 
 /// Result of [`parse`] on a partial stream buffer.
@@ -304,23 +316,60 @@ pub fn parse(buf: &[u8]) -> Result<Parsed<'_>, WireError> {
     if crc32c_update(crc32c_skip(&h, CRC_OFF), body) != header_crc(&h) {
         return Err(WireError::BadCrc);
     }
+    let mut end = bulk_end;
     if header.flags & flags::BULK_CSUM != 0 {
-        let c = buf.get(bulk_end..total).ok_or(WireError::Truncated)?;
+        let c = buf.get(end..end + 4).ok_or(WireError::Truncated)?;
         let mut a = [0u8; 4];
         a.copy_from_slice(c);
         if crc32c_update(0, bulk) != u32::from_le_bytes(a) {
             return Err(WireError::BadCrc);
         }
+        end += 4;
     }
+    let mac = if header.flags & flags::MAC != 0 {
+        Some(buf.get(end..total).ok_or(WireError::Truncated)?)
+    } else {
+        None
+    };
     Ok(Parsed::Frame {
-        frame: Frame { header, body, bulk },
+        frame: Frame {
+            header,
+            body,
+            bulk,
+            covered: buf.get(..body_end).ok_or(WireError::Truncated)?,
+            mac,
+        },
         used: total,
     })
 }
 
 /// Build a complete TCP frame. `body_len`, `bulk_len` and `HAS_BULK` are
 /// set from the arguments.
-pub fn build(mut header: RpcHeader, body: &[u8], bulk: &[u8]) -> Result<Vec<u8>, WireError> {
+pub fn build(header: RpcHeader, body: &[u8], bulk: &[u8]) -> Result<Vec<u8>, WireError> {
+    build_with(header, body, bulk, None)
+}
+
+/// Build a frame sealed by `session` (§20.2): [`flags::MAC`] is set and
+/// the session's MAC over header and body ends the frame.
+pub fn build_sealed(
+    mut header: RpcHeader,
+    body: &[u8],
+    bulk: &[u8],
+    session: &mut crate::auth::Session,
+) -> Result<Vec<u8>, WireError> {
+    header.flags |= flags::MAC;
+    build_with(header, body, bulk, Some(session))
+}
+
+fn build_with(
+    mut header: RpcHeader,
+    body: &[u8],
+    bulk: &[u8],
+    session: Option<&mut crate::auth::Session>,
+) -> Result<Vec<u8>, WireError> {
+    if session.is_none() {
+        header.flags &= !flags::MAC;
+    }
     header.body_len = u32::try_from(body.len()).map_err(|_| WireError::TooLarge)?;
     header.bulk_len = u32::try_from(bulk.len()).map_err(|_| WireError::TooLarge)?;
     if bulk.is_empty() {
@@ -338,6 +387,13 @@ pub fn build(mut header: RpcHeader, body: &[u8], bulk: &[u8]) -> Result<Vec<u8>,
     out.extend_from_slice(bulk);
     if header.flags & flags::BULK_CSUM != 0 {
         out.extend_from_slice(&crc32c_update(0, bulk).to_le_bytes());
+    }
+    if let Some(s) = session {
+        let covered = out
+            .get(..HEADER_SIZE + body.len())
+            .ok_or(WireError::Truncated)?;
+        let m = s.seal(covered);
+        out.extend_from_slice(&m);
     }
     Ok(out)
 }

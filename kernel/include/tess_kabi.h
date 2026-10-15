@@ -444,6 +444,16 @@ int64_t tess_block_sums(const uint8_t *data, size_t len, uint8_t *out, size_t ca
 uint16_t tess_node_listen_port(const struct tess_node *n);
 
 /**
+ * IPv4 address (network order bytes, as a `u32` read from memory) this
+ * node listens on: its data endpoint in the view, 0 before the first
+ * membership.
+ *
+ * # Safety
+ * `n` must be live.
+ */
+uint32_t tess_node_listen_ip(const struct tess_node *n);
+
+/**
  * Periodic timer.
  *
  * # Safety

@@ -1527,6 +1527,7 @@ Implemented: `tess fs create <name> --nsd <nsd>[+mirror]... [--slots n] [--journ
 - `tess cluster create` makes a cluster CA (Ed25519). `tess node add` issues a node certificate bound to `NodeId`, delivered once via an admin-authenticated join token.
 - Daemon-to-daemon (admin network): gRPC over TLS 1.3 with mutual certs.
 - Kernel-to-kernel: on connection setup, both sides do a Noise-like handshake (`Noise_KK_25519_ChaChaPoly_BLAKE2s`, keys provisioned by `tesserad` into the module via netlink) to authenticate `NodeId` and derive a session key.
+- Implemented (`tess-proto::auth`, `tess-core::net`, `tesserad::key`): `auth` with a shared 32-byte cluster key instead of per-node Noise keys. The dialer's `Hello` carries a 16-byte nonce (`features` bit `FEAT_AUTH`); the acceptor answers with its nonce and a keyed-BLAKE2s proof over both node ids and nonces, and binds the connection only after the dialer's first frame verifies. Session keys per direction come from the cluster key and both nonces; every later frame sets header flag `MAC` and ends with a 16-byte MAC over a sequence number, header and body. Daemon envelopes carry a MAC of the key. See G7 for what is missing.
 - `kernelTransportSecurity`:
   - `auth` (default): handshake only; subsequent messages carry a 16-byte truncated BLAKE2s MAC over header+body (bulk unauthenticated, protected by CRC). Cheap and stops spoofing of tokens and membership.
   - `encrypt`: ChaCha20-Poly1305 or AES-GCM (kernel crypto API, AES-NI) on all traffic including bulk. Costs CPU; for untrusted networks.

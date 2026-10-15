@@ -660,6 +660,12 @@ impl Services {
 
     /// Acquire `key` in `mode` for file system `fs_id` from token server
     /// `server` (§8.2.2). Finishes with [`Out::TokDone`].
+    /// Tokens `node` holds in `fs` according to this node's token server
+    /// table (tests, diagnostics).
+    pub fn ts_held_by(&self, fs: &[u8; 16], node: NodeId) -> Vec<(TokenKey, Mode)> {
+        self.ts.held_by(fs, node)
+    }
+
     pub fn tok_acquire(
         &mut self,
         cookie: u64,
@@ -725,17 +731,24 @@ impl Services {
 
     /// Give up tokens of `fs_id` (encoded `TokRelinquish`), fire and forget.
     pub fn tok_relinquish(&mut self, server: NodeId, fs_id: [u8; 16], r: TokRelinquish) {
-        if r.keys.is_empty() {
-            return;
+        // A message carries at most MAX_RELINQUISH keys: a node that held
+        // more (a busy mount holds thousands) sends several. One message
+        // too big for the wire used to be dropped whole, leaving every
+        // key at the server, which then revoked them from the next mount
+        // of this node forever (its replies name none of these grants).
+        let mut keys = r.keys;
+        while !keys.is_empty() {
+            let rest = keys.split_off(keys.len().min(tess_proto::msg::MAX_RELINQUISH));
+            // A server that is down holds no state worth releasing.
+            let _ = self.call(
+                server,
+                &Body::TokRelinquish(TokRelinquish { keys }),
+                Some(&fs_id),
+                &[],
+                Pending::Ignore,
+            );
+            keys = rest;
         }
-        // A server that is down holds no state worth releasing.
-        let _ = self.call(
-            server,
-            &Body::TokRelinquish(r),
-            Some(&fs_id),
-            &[],
-            Pending::Ignore,
-        );
     }
 
     /// Forget a call whose waiter gave up: no output will mention `cookie`.

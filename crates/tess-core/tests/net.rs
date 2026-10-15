@@ -33,10 +33,17 @@ struct Net {
     dead: Vec<bool>,
     /// Frozen nodes: nothing reaches them, they send nothing.
     frozen: Vec<bool>,
+    /// Cluster key of each node's views.
+    keys: Vec<[u8; 32]>,
 }
 
 fn view(n: u32, epoch: u64, local: u32) -> Membership {
+    view_k(n, epoch, local, [0; 32])
+}
+
+fn view_k(n: u32, epoch: u64, local: u32, auth_key: [u8; 32]) -> Membership {
     Membership {
+        auth_key,
         cluster_id: [7; 16],
         epoch,
         local,
@@ -68,6 +75,7 @@ impl Net {
             chunk,
             dead: vec![false; n],
             frozen: vec![false; n],
+            keys: vec![[0; 32]; n],
         }
     }
 
@@ -75,7 +83,7 @@ impl Net {
         for i in 0..self.nodes.len() {
             self.nodes[i]
                 .node_mut()
-                .set_membership(view(n, epoch, i as u32 + 1), self.now)
+                .set_membership(view_k(n, epoch, i as u32 + 1, self.keys[i]), self.now)
                 .unwrap();
         }
         self.pump();
@@ -175,6 +183,64 @@ fn three_nodes_form_full_mesh() {
             }
         }
     }
+}
+
+/// With a cluster key every connection authenticates (§20.2): nodes with
+/// the key form the mesh and keep it, a node with another key or none is
+/// refused, and a replayed frame drops the connection.
+#[test]
+fn authenticated_mesh() {
+    for chunk in [1, 13, 4096] {
+        let mut net = Net::new(3, chunk);
+        net.keys = vec![[9; 32]; 3];
+        net.install(3, 1);
+        assert!(net.all_up(), "chunk {chunk}");
+        net.advance(PING_INTERVAL_NS);
+        net.advance(PING_INTERVAL_NS);
+        assert!(net.all_up(), "pings verify, chunk {chunk}");
+    }
+    // Node 3 has another key; node 2 has none.
+    for k3 in [[5u8; 32], [0; 32]] {
+        let mut net = Net::new(3, 64);
+        net.keys = vec![[9; 32], [9; 32], k3];
+        net.install(3, 1);
+        net.advance(PING_INTERVAL_NS);
+        let up = |net: &Net, i: usize, peer: u32| {
+            net.nodes[i]
+                .node()
+                .status()
+                .peers
+                .iter()
+                .any(|p| p.node == peer && p.state == PeerState::Up)
+        };
+        assert!(up(&net, 0, 2) && up(&net, 1, 1));
+        assert!(!up(&net, 0, 3) && !up(&net, 1, 3) && !up(&net, 2, 1));
+    }
+    // A replayed frame: the receiver drops the connection.
+    let mut net = Net::new(2, 4096);
+    net.keys = vec![[9; 32]; 2];
+    net.install(2, 1);
+    assert!(net.all_up());
+    net.now += PING_INTERVAL_NS;
+    net.nodes[1].node_mut().tick(net.now);
+    while let Some(o) = net.nodes[1].pop() {
+        if let Out::Net(a) = o {
+            net.apply(1, a);
+        }
+    }
+    let f = net.wire.back().cloned().unwrap();
+    net.wire.push_back(f);
+    net.pump();
+    assert!(
+        net.events
+            .iter()
+            .any(|(i, e)| *i == 0 && matches!(e, Event::ProtoError { .. })),
+        "{:?}",
+        net.events
+    );
+    // The connection comes back with a fresh session.
+    net.advance(2 * PING_INTERVAL_NS);
+    assert!(net.all_up());
 }
 
 #[test]
@@ -294,7 +360,8 @@ mod svc {
     use tess_core::svc::{FsRole, SECTOR, ServeOp};
     use tess_core::tok::TokClient;
     use tess_proto::ctl::{ServeNsds, ServedNsd};
-    use tess_proto::types::{Mode, TessErr, TokenKey};
+    use tess_proto::msg::TokRelinquish;
+    use tess_proto::types::{Mode, Range64, TessErr, TokenKey};
     use tess_proto::wire::{Bytes, Wire};
 
     const FS: [u8; 16] = [0xf5; 16];
@@ -445,6 +512,38 @@ mod svc {
         assert_eq!(c.toks[1].mode(&KEY), Mode::Nl);
         assert_eq!(c.acquire(0, Mode::Xw), Mode::Xw);
         assert_eq!(c.toks[2].mode(&KEY), Mode::Nl);
+    }
+
+    /// A node giving up thousands of tokens at once (unmount after a
+    /// busy run) reaches the server in several messages: none stays
+    /// behind. One message of more than MAX_RELINQUISH keys used to be
+    /// dropped whole.
+    #[test]
+    fn relinquish_of_many_tokens_clears_the_server() {
+        let mut c = Cluster::new();
+        let n = 3 * tess_proto::msg::MAX_RELINQUISH as u64 + 5;
+        for ino in 0..n {
+            let key = TokenKey::InodeRec { unit: ino };
+            c.net.nodes[1].tok_acquire(ino + 100, 1, FS, key, Mode::Xw);
+            let out = c.settle(1);
+            assert!(
+                matches!(
+                    out.as_slice(),
+                    [Out::TokDone {
+                        status: TessErr::Ok,
+                        ..
+                    }]
+                ),
+                "{out:?}"
+            );
+        }
+        assert_eq!(c.net.nodes[0].ts_held_by(&FS, 2).len() as u64, n);
+        let keys = (0..n)
+            .map(|ino| (TokenKey::InodeRec { unit: ino }, Mode::Nl, Range64::FULL))
+            .collect();
+        c.net.nodes[1].tok_relinquish(1, FS, TokRelinquish { keys });
+        assert!(c.settle(1).is_empty());
+        assert!(c.net.nodes[0].ts_held_by(&FS, 2).is_empty());
     }
 
     #[test]

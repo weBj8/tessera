@@ -38,6 +38,7 @@ struct tess_module {
 	struct list_head conns;		/* struct tess_conn, under lock */
 	struct socket *listener;	/* under lock */
 	u16 listen_port;
+	u32 listen_ip;	/* as tess_node_listen_ip */
 	struct work_struct accept_work;
 	bool stopping;
 	struct list_head calls;		/* struct tess_call, under lock */
@@ -86,7 +87,7 @@ void tess_run_actions(void);	/* caller holds tm.lock */
 
 /* net/tcp.c */
 void tess_tcp_init(void);
-int tess_tcp_listen(u16 port);	/* caller holds tm.lock */
+int tess_tcp_listen(__be32 ip, u16 port);	/* caller holds tm.lock */
 void tess_tcp_stop_listen(void);	/* caller holds tm.lock */
 int tess_tcp_connect(u64 id, const u8 ipv4[4], u16 port);
 int tess_tcp_send(u64 id, const u8 *data, size_t len);

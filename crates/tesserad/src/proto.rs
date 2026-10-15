@@ -88,6 +88,33 @@ pub struct Envelope {
     /// the first message naming it (admission, §12.3).
     pub to_name: Bytes,
     pub body: PeerBody,
+    /// MAC of the sender's cluster key over the envelope with this field
+    /// zeroed (§20.2); zero without a key.
+    pub mac: [u8; 16],
+}
+
+impl Envelope {
+    fn mac_of(&self, key: &tess_proto::auth::Key) -> io::Result<[u8; 16]> {
+        let mut e = self.clone();
+        e.mac = [0; 16];
+        let b = e.to_vec().map_err(|x| io::Error::other(x.to_string()))?;
+        Ok(tess_proto::auth::mac(key, &[b"tess-admin-v1", &b]))
+    }
+
+    /// Authenticate with `key` (none: leave the MAC zero).
+    pub fn seal(&mut self, key: Option<&tess_proto::auth::Key>) -> io::Result<()> {
+        self.mac = match key {
+            Some(k) => self.mac_of(k)?,
+            None => [0; 16],
+        };
+        Ok(())
+    }
+
+    /// Whether the envelope carries a valid MAC of `key`.
+    pub fn verify(&self, key: &tess_proto::auth::Key) -> bool {
+        self.mac_of(key)
+            .is_ok_and(|m| tess_proto::auth::ct_eq(&m, &self.mac))
+    }
 }
 
 pub fn write_frame(w: &mut impl Write, v: &impl Wire) -> io::Result<()> {

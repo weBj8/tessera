@@ -254,6 +254,11 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	err = super_setup_bdi(sb);
 	if (err)
 		return err;
+	/* Readahead of up to 4 file system blocks (super_setup_bdi leaves
+	 * it at 0); each block is one disk read (tess_readahead). */
+	sb->s_bdi->ra_pages = min_t(u64, 4 * s->block_size / PAGE_SIZE,
+				    SZ_1M / PAGE_SIZE);
+	sb->s_bdi->io_pages = sb->s_bdi->ra_pages;
 	inode = tess_iget(sb, &root);
 	if (IS_ERR(inode))
 		return PTR_ERR(inode);

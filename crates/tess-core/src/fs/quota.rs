@@ -92,6 +92,9 @@ struct LimitRec {
     granted_inodes: u64,
 }
 
+/// What one node charged for an id. `used_*` are two's complement deltas:
+/// a node may free space another node charged, so one ledger can go below
+/// zero; the sum over all slots (wrapping) is the usage.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Ledger {
     used_bytes: u64,
@@ -335,8 +338,8 @@ impl Ctx<'_> {
         let slot = self.slot;
         for (k, id) in [(kind::USER, uid), (kind::GROUP, gid)] {
             let mut l = self.ledger(k, slot, id)?;
-            l.used_bytes = l.used_bytes.saturating_add_signed(bytes);
-            l.used_inodes = l.used_inodes.saturating_add_signed(inodes);
+            l.used_bytes = l.used_bytes.wrapping_add_signed(bytes);
+            l.used_inodes = l.used_inodes.wrapping_add_signed(inodes);
             let mut r = self.limit_rec(k, id)?;
             if r.l.any() {
                 let (gb, gi) = (r.granted_bytes, r.granted_inodes);
@@ -378,8 +381,8 @@ impl Ctx<'_> {
         let (mut ub, mut ui, mut sb, mut si) = (0u64, 0u64, 0u64, 0u64);
         for s in 0..self.geo.log_slots as u16 {
             let l = self.ledger(k, s, id)?;
-            ub = ub.saturating_add(l.used_bytes);
-            ui = ui.saturating_add(l.used_inodes);
+            ub = ub.wrapping_add(l.used_bytes);
+            ui = ui.wrapping_add(l.used_inodes);
             sb = sb.saturating_add(l.share_bytes);
             si = si.saturating_add(l.share_inodes);
         }

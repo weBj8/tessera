@@ -89,6 +89,10 @@ impl Disks {
     }
 
     fn mount(&mut self, fs_id: [u8; 16], slot: u16) -> Fs {
+        self.mount_cache(fs_id, slot, 64 * MB as usize)
+    }
+
+    fn mount_cache(&mut self, fs_id: [u8; 16], slot: u16, cache: usize) -> Fs {
         let md = self
             .labels
             .iter()
@@ -99,7 +103,7 @@ impl Disks {
                 data_start: l.data_start,
             })
             .collect();
-        let mut fs = Fs::new(fs_id, slot, 0, 1, md, 64 * MB as usize);
+        let mut fs = Fs::new(fs_id, slot, 0, 1, md, cache);
         drive(&mut fs, self, |f| f.mount(now())).unwrap();
         fs
     }
@@ -1119,4 +1123,31 @@ fn avail_blocks_fit_in_one_file() {
         b += n;
     }
     drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+}
+
+/// An offline check of more metadata than the cache holds finishes: what
+/// it found is kept across its `Need` retries instead of read again.
+#[test]
+fn fsck_finishes_with_more_metadata_than_cache() {
+    let mut d = Disks::new(&[512 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let per = fs.block_size() / 8;
+    // 200 files with two indirect blocks each: 400+ metadata blocks, 25
+    // MiB, more than the cache of the check below.
+    for i in 0..200 {
+        let f = create(&mut fs, &mut d, ROOT, &format!("s{i}"), mode::S_IFREG).unwrap();
+        for k in 0..2u64 {
+            drive(&mut fs, &mut d, |x| x.map(f, 10 + k * per, true))
+                .unwrap()
+                .unwrap();
+        }
+    }
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    drop(fs);
+    // 256 blocks of cache (16 MiB of 64 KiB blocks; mounting needs that).
+    let mut fs = d.mount_cache(id, 0, 16 * MB as usize);
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+    assert!(r.inodes >= 200);
 }

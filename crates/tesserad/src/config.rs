@@ -595,6 +595,9 @@ impl ClusterConfig {
             epoch: self.cluster.epoch,
             local,
             members,
+            // The daemon adds the cluster key (it is not in the
+            // replicated configuration).
+            auth_key: [0; 32],
         };
         m.check()
             .map_err(|_| invalid(format!("node {local} is not a member")))?;

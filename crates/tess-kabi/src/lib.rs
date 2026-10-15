@@ -409,6 +409,24 @@ pub unsafe extern "C" fn tess_node_listen_port(n: *const tess_node) -> u16 {
     n.svc.node().listen_endpoint().map_or(0, |e| e.port)
 }
 
+/// IPv4 address (network order bytes, as a `u32` read from memory) this
+/// node listens on: its data endpoint in the view, 0 before the first
+/// membership.
+///
+/// # Safety
+/// `n` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_listen_ip(n: *const tess_node) -> u32 {
+    // SAFETY: caller contract.
+    let Some(n) = (unsafe { n.as_ref() }) else {
+        return 0;
+    };
+    n.svc
+        .node()
+        .listen_endpoint()
+        .map_or(0, |e| u32::from_ne_bytes(e.ipv4))
+}
+
 /// Periodic timer.
 ///
 /// # Safety

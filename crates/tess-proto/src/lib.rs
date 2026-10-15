@@ -21,6 +21,7 @@ extern crate std;
 // Lets `#[derive(Wire)]` refer to `::tess_proto` from inside this crate.
 extern crate self as tess_proto;
 
+pub mod auth;
 pub mod catalog;
 pub mod ctl;
 pub mod frame;

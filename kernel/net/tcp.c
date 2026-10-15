@@ -388,12 +388,12 @@ void tess_tcp_init(void)
 	INIT_WORK(&tm.accept_work, tess_accept);
 }
 
-int tess_tcp_listen(u16 port)
+int tess_tcp_listen(__be32 ip, u16 port)
 {
 	struct sockaddr_in a = {
 		.sin_family = AF_INET,
 		.sin_port = htons(port),
-		.sin_addr.s_addr = htonl(INADDR_ANY),
+		.sin_addr.s_addr = ip,
 	};
 	struct socket *s;
 	int err;
@@ -419,7 +419,8 @@ int tess_tcp_listen(u16 port)
 	write_unlock_bh(&s->sk->sk_callback_lock);
 	tm.listener = s;
 	tm.listen_port = port;
-	pr_info("tessera: listening on tcp port %u\n", port);
+	tm.listen_ip = (__force u32)ip;
+	pr_info("tessera: listening on %pI4:%u\n", &ip, port);
 	queue_work(tm.wq, &tm.accept_work);
 	return 0;
 }
@@ -437,5 +438,6 @@ void tess_tcp_stop_listen(void)
 	write_unlock_bh(&s->sk->sk_callback_lock);
 	tm.listener = NULL;
 	tm.listen_port = 0;
+	tm.listen_ip = 0;
 	sock_release(s);
 }

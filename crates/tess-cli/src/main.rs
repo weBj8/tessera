@@ -25,6 +25,9 @@ struct Cli {
     /// `tesserad` API socket.
     #[arg(long, global = true, default_value = proto::API_SOCKET)]
     socket: PathBuf,
+    /// `tesserad` state directory (cluster key).
+    #[arg(long, global = true, default_value = tesserad::store::DEFAULT_DIR)]
+    state_dir: PathBuf,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -156,7 +159,16 @@ enum ClusterCmd {
         /// This node's id (default 1).
         #[arg(long, default_value_t = 1)]
         id: u32,
+        /// No cluster key: kernel transport and admin messages are not
+        /// authenticated (§20.2).
+        #[arg(long)]
+        no_auth: bool,
     },
+    /// Print this node's cluster key (64 hex digits), to install on a
+    /// node before `tess node add` with `tess cluster join-key`.
+    Key,
+    /// Install the cluster key on this node (before it is added).
+    JoinKey { key: String },
     /// Print the committed configuration.
     Show,
     /// Config store (Raft) state of the local daemon.
@@ -259,11 +271,28 @@ type Res = Result<(), Box<dyn std::error::Error>>;
 fn run(cli: Cli) -> Res {
     let api = Client::new(&cli.socket);
     match cli.cmd {
-        Cmd::Cluster(ClusterCmd::Create { name, data, id }) => {
+        Cmd::Cluster(ClusterCmd::Create {
+            name,
+            data,
+            id,
+            no_auth,
+        }) => {
+            if !no_auth && tesserad::key::load(&cli.state_dir)?.is_none() {
+                tesserad::key::install(&cli.state_dir, &tesserad::key::generate()?)?;
+            }
             let mut c = ClusterConfig::new(&name, random_id()?);
             c.add_node(Some(id), &hostname()?, data, true)?;
             let epoch = api.bootstrap(&c)?;
             println!("created cluster {name} id {}, epoch {epoch}", c.cluster.id);
+        }
+        Cmd::Cluster(ClusterCmd::Key) => {
+            let k = tesserad::key::load(&cli.state_dir)?.ok_or("this node has no cluster key")?;
+            println!("{}", tesserad::key::format(&k));
+        }
+        Cmd::Cluster(ClusterCmd::JoinKey { key }) => {
+            let k = tesserad::key::parse(&key)?;
+            tesserad::key::install(&cli.state_dir, &k)?;
+            println!("cluster key installed");
         }
         Cmd::Cluster(ClusterCmd::Show) => {
             print!("{}", api.require()?.to_toml()?);

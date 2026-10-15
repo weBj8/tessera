@@ -58,6 +58,19 @@ enum Fix {
     FreeInode(u64, DiskInode),
 }
 
+/// What a check found so far, kept across its `Need` retries (the disks
+/// do not change: the check runs unmounted everywhere). Each retry used to
+/// walk everything again; with more metadata than the cache holds, the
+/// reads of one pass evicted those of the last and the check never ended.
+#[derive(Debug, Default)]
+pub struct Memo {
+    ino_states: BTreeMap<u32, Vec<(u64, InoState)>>,
+    inodes: BTreeMap<u64, Option<DiskInode>>,
+    dirents: BTreeMap<u64, Vec<super::dir::DirEntryOut>>,
+    refs: BTreeMap<u64, Vec<(tess_format::addr::DiskAddr, u8)>>,
+    used: BTreeMap<(u32, u32), Vec<u64>>,
+}
+
 /// Collects misses: a check reads a lot, so instead of failing at the
 /// first missing block (and restarting the whole check for each one), it
 /// carries on and queues every read it can see, then fails once.
@@ -85,6 +98,15 @@ impl Fs {
     /// safe to fix. Fails with `Need` until every metadata block it needs
     /// was read (call again after the I/O, like any operation).
     pub fn fsck(&mut self, repair: bool) -> Result<Report, FsError> {
+        let mut memo = self.fsck_memo.take().unwrap_or_default();
+        let r = self.fsck_pass(repair, &mut memo);
+        if r == Err(FsError::Need) {
+            self.fsck_memo = Some(memo);
+        }
+        r
+    }
+
+    fn fsck_pass(&mut self, repair: bool, memo: &mut Memo) -> Result<Report, FsError> {
         self.ready()?;
         let mut r = Report::default();
         let mut fixes = Vec::new();
@@ -94,8 +116,11 @@ impl Fs {
         let mut inos: BTreeMap<u64, Ino> = BTreeMap::new();
         let mut used = Vec::new();
         for reg in 0..geo.n_ino_regions {
-            if let Some(v) = need.take(self.run(|c| c.ino_states(reg)))? {
-                used.extend(v);
+            if let Some(v) = memo.ino_states.get(&reg) {
+                used.extend(v.iter().copied());
+            } else if let Some(v) = need.take(self.run(|c| c.ino_states(reg)))? {
+                used.extend(v.iter().copied());
+                memo.ino_states.insert(reg, v);
             }
         }
         need.check()?;
@@ -103,7 +128,14 @@ impl Fs {
             if st == InoState::Reserved || ino < sysino::FIRST_USER && ino != sysino::ROOT {
                 continue;
             }
-            match need.take(self.run(|c| c.raw_inode(ino))) {
+            let got = match memo.inodes.get(&ino) {
+                Some(v) => Ok(Some(*v)),
+                None => need.take(self.run(|c| c.raw_inode(ino))),
+            };
+            if let Ok(Some(v)) = &got {
+                memo.inodes.insert(ino, *v);
+            }
+            match got {
                 Ok(Some(Some(d))) => {
                     inos.insert(
                         ino,
@@ -135,15 +167,22 @@ impl Fs {
         r.dirs = dirs.len() as u64;
         let mut entries = Vec::new();
         for &dir in &dirs {
+            if let Some(v) = memo.dirents.get(&dir) {
+                entries.extend(v.iter().cloned().map(|e| (dir, e)));
+                continue;
+            }
             let mut pos = 0;
+            let mut got = Vec::new();
             loop {
                 match need.take(self.readdir(dir, pos, 256)) {
                     Ok(Some((v, end))) => {
                         if let Some(e) = v.last() {
                             pos = e.next;
                         }
-                        entries.extend(v.into_iter().map(|e| (dir, e)));
+                        got.extend(v);
                         if end {
+                            entries.extend(got.iter().cloned().map(|e| (dir, e)));
+                            memo.dirents.insert(dir, got);
                             break;
                         }
                     }
@@ -227,10 +266,14 @@ impl Fs {
         // them.
         let mut owners: Vec<u64> = inos.keys().copied().collect();
         owners.extend(sys_files(&geo));
-        let mut lists = Vec::new();
         for &ino in &owners {
+            if memo.refs.contains_key(&ino) {
+                continue;
+            }
             match need.take(self.run(|c| c.block_refs(ino))) {
-                Ok(Some(l)) => lists.push((ino, l)),
+                Ok(Some(l)) => {
+                    memo.refs.insert(ino, l);
+                }
                 Ok(None) => {}
                 Err(FsError::NeedTok) => return Err(FsError::NeedTok),
                 Err(e) => r
@@ -238,15 +281,24 @@ impl Fs {
                     .push(format!("inode {ino}: block map unreadable: {e}")),
             }
         }
-        let mut marked: BTreeSet<(u32, u64)> = BTreeSet::new();
         for reg in 0..geo.n_regions {
             for d in &geo.disks {
+                if memo.used.contains_key(&(reg, d.index)) {
+                    continue;
+                }
                 if let Some(v) = need.take(self.run(|c| c.used_blocks(reg, d.index)))? {
-                    marked.extend(v.into_iter().map(|b| (d.index, b)));
+                    memo.used.insert((reg, d.index), v);
                 }
             }
         }
         need.check()?;
+        let lists = core::mem::take(&mut memo.refs);
+        let mut marked: BTreeSet<(u32, u64)> = BTreeSet::new();
+        for ((_, disk), v) in core::mem::take(&mut memo.used) {
+            for b in v {
+                marked.insert((disk, b));
+            }
+        }
         let mut refs: BTreeMap<(u32, u64), u64> = BTreeMap::new();
         for (ino, list) in lists {
             for (a, _) in list {
@@ -321,10 +373,11 @@ impl Fs {
                         .filter(|(id, u)| have.get(id) != Some(u))
                         .count()
                         + have.keys().filter(|id| !want.contains_key(id)).count();
+                    let kn = if k == 0 { "user" } else { "group" };
                     r.problems.push(format!(
-                        "{} quota usage differs from the inodes for {n} ids",
-                        if k == 0 { "user" } else { "group" }
+                        "{kn} quota usage differs from the inodes for {n} ids"
                     ));
+                    quota_details(&mut r.problems, kn, &have, want);
                     *bad = true;
                 }
             }
@@ -463,5 +516,32 @@ impl super::Ctx<'_> {
         let rec = self.rec(ino)?;
         Ok(tess_format::inode::read_record(rec, ino)?
             .filter(|d| !d.is_free() && d.mode & mode::S_IFMT != 0))
+    }
+}
+
+/// Up to 8 ids whose recorded quota usage differs from what their inodes
+/// hold. Out of line: it keeps `fsck`'s stack frame small.
+#[inline(never)]
+fn quota_details(
+    out: &mut Vec<String>,
+    kn: &str,
+    have: &BTreeMap<u32, (u64, u64)>,
+    want: &BTreeMap<u32, (u64, u64)>,
+) {
+    // Inserted one by one: `collect` into a set sorts with a large frame.
+    let mut ids = BTreeSet::new();
+    for id in want.keys().chain(have.keys()) {
+        ids.insert(*id);
+    }
+    for id in ids
+        .into_iter()
+        .filter(|id| have.get(id) != want.get(id))
+        .take(8)
+    {
+        let (hb, hi) = have.get(&id).copied().unwrap_or_default();
+        let (wb, wi) = want.get(&id).copied().unwrap_or_default();
+        out.push(format!(
+            "  {kn} {id}: recorded {hb} bytes {hi} inodes, inodes hold {wb} bytes {wi} inodes"
+        ));
     }
 }

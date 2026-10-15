@@ -109,10 +109,18 @@ kbuild() {
 down() {
 	local v
 	for v in "${VMS[@]}"; do
-		vm "$v" "for m in \$(awk '\$3 == \"tessera\" {print \$2}' /proc/mounts); do umount \$m; done
+		vm "$v" "for m in \$(awk '\$3 == \"tessera\" {print \$2}' /proc/mounts); do timeout 60 umount \$m; done
 			systemctl stop tesserad 2>/dev/null; systemctl reset-failed tesserad 2>/dev/null; true
 			if lsmod | grep -q '^tessera '; then rmmod tessera; fi
-			rm -rf /var/lib/tessera /etc/tessera; true"
+			rm -rf /var/lib/tessera /etc/tessera; true" || true
+		# A module that cannot be unloaded (a mount stuck in the kernel)
+		# would survive into the next run: restart the VM instead.
+		if vm "$v" "lsmod | grep -q '^tessera '"; then
+			log "$v: tessera module stuck, restarting the VM"
+			ssh "$HOST" "incus restart --force $v"
+			until vm "$v" true 2>/dev/null; do sleep 2; done
+			vm "$v" "rm -rf /var/lib/tessera /etc/tessera"
+		fi
 	done
 }
 
@@ -122,7 +130,7 @@ start() {
 }
 
 up() {
-	local v i=1
+	local v i=1 key
 	down
 	for v in "${VMS[@]}"; do
 		log "starting $v"
@@ -131,8 +139,11 @@ up() {
 	sleep 1
 	log "creating the cluster on $BUILD_VM, adding the other nodes"
 	vm "$BUILD_VM" "tess cluster create harness --id 1 --data $(vm_ip "$BUILD_VM")"
+	# The cluster key goes to each node before it is added (§20.2).
+	key=$(vm "$BUILD_VM" "tess cluster key")
 	for v in "${VMS[@]:1}"; do
 		i=$((i + 1))
+		vm "$v" "tess cluster join-key $key"
 		vm "$BUILD_VM" "tess node add $v --id $i --quorum --data $(vm_ip "$v")"
 	done
 	vm "$BUILD_VM" "tess cluster show" >"$LOGS/cluster.toml"

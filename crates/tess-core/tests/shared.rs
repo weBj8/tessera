@@ -603,3 +603,72 @@ fn freed_xattr_block_is_not_left_cached_elsewhere() {
         Err(FsError::NoData)
     );
 }
+
+/// Byte limits across nodes with data blocks mapped, refused, trimmed and
+/// freed (the harness' quota step): usage stays equal to the inodes.
+#[test]
+fn byte_quota_usage_stays_exact() {
+    use tess_core::fs::quota::{Limits, kind};
+    let mut c = Cluster::new(3);
+    let bs = c.nodes[0].as_ref().unwrap().block_size();
+    let l = Limits {
+        hard_bytes: 8 << 20,
+        hard_inodes: 30,
+        ..Limits::default()
+    };
+    c.op(0, |f| f.set_quota(kind::USER, 4242, l, now()))
+        .unwrap();
+    let mut files = Vec::new();
+    for i in 0..3 {
+        for j in 0..12 {
+            let n = NewInode {
+                mode: mode::S_IFREG | 0o644,
+                uid: 4242,
+                gid: 4242,
+                ..NewInode::default()
+            };
+            match c.op(i, |f| {
+                f.create(ROOT, format!("q{i}-{j}").as_bytes(), n, now())
+            }) {
+                Ok(a) => files.push((i, a.ino)),
+                Err(FsError::Quota) => {}
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+    }
+    assert_eq!(files.len(), 30);
+    // One file grows from another node until the byte limit refuses.
+    let (_, big) = files[0];
+    let mut b = 0;
+    loop {
+        match c.op(2, |f| f.map(big, b, true)) {
+            Ok(_) => b += 1,
+            Err(FsError::Quota) => break,
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    assert!(b * bs <= 8 << 20 && b > 100, "{b}");
+    // Truncate it in budgeted steps from another node, then grow again.
+    while !c.op(1, |f| f.trim(big, 3, 7)).unwrap() {}
+    for k in 3..10 {
+        c.op(0, |f| f.map(big, k, true)).unwrap();
+    }
+    // Unlink some files everywhere.
+    for (k, (_, ino)) in files.iter().enumerate().skip(1).step_by(4) {
+        let name = format!("q{}-{}", k / 12, k % 12);
+        let _ = ino;
+        let i = k % 3;
+        if c.lookup(i, ROOT, &name).is_some() {
+            c.unlink(i, ROOT, &name, false).unwrap();
+        }
+    }
+    for i in 0..3 {
+        c.op(i, |f| f.unmount(now())).unwrap();
+    }
+    for h in c.toks.values_mut() {
+        h.clear();
+    }
+    c.mount(0);
+    let r = c.op(0, |f| f.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+}

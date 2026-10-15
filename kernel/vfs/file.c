@@ -72,6 +72,93 @@ static int tess_read_page(struct inode *inode, struct folio *folio)
 	return err;
 }
 
+/* Folios gathered for one block-sized I/O (64 KiB of 4 KiB pages). */
+#define TESS_BATCH 32
+
+/*
+ * Read `n` folios that are contiguous in the file and lie in one file
+ * system block with one disk read through `buf` (G29), then end the
+ * reads. The block was mapped once by the caller (`disk` 0: a hole).
+ */
+static void read_batch(struct inode *inode, struct folio **f, int n, u32 disk,
+		       u64 off, void *buf)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	loff_t size = i_size_read(inode), pos = folio_pos(f[0]);
+	size_t len = 0, done = 0;
+	int i, err = 0;
+
+	for (i = 0; i < n; i++)
+		len += folio_size(f[i]);
+	if (disk)
+		err = tess_disk_rw(s, disk, off, buf, len, false);
+	for (i = 0; i < n; i++) {
+		size_t fl = folio_size(f[i]);
+
+		if (!err) {
+			if (disk)
+				memcpy_to_folio(f[i], 0, buf + done, fl);
+			else
+				folio_zero_range(f[i], 0, fl);
+			if (pos + done + fl > size)
+				folio_zero_segment(f[i],
+						   max_t(loff_t, size - pos - done, 0),
+						   fl);
+		}
+		folio_end_read(f[i], err == 0);
+		done += fl;
+	}
+}
+
+/*
+ * Readahead: the folios of each file system block are read with one map
+ * and one disk I/O instead of one each (G29). The caller holds the range
+ * token (read_iter, fault), so the data read is covered by it.
+ */
+static void tess_readahead(struct readahead_control *rac)
+{
+	struct inode *inode = rac->mapping->host;
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	u64 bs = s->block_size, blk = U64_MAX, off = 0;
+	struct folio *f[TESS_BATCH], *folio;
+	loff_t size = i_size_read(inode);
+	void *buf = kvmalloc(bs, GFP_NOFS);
+	u32 disk = 0;
+	int n = 0;
+
+	while ((folio = readahead_folio(rac))) {
+		loff_t pos = folio_pos(folio);
+		bool fits;
+
+		if (!buf || pos >= size) {
+			/* No memory: one folio at a time; past EOF: zeroes. */
+			int err = buf ? 0 : tess_read_page(inode, folio);
+
+			if (buf)
+				folio_zero_range(folio, 0, folio_size(folio));
+			folio_end_read(folio, err == 0);
+			continue;
+		}
+		fits = n > 0 && pos / bs == blk && n < TESS_BATCH &&
+		       folio_pos(f[n - 1]) + folio_size(f[n - 1]) == pos;
+		if (!fits && n) {
+			read_batch(inode, f, n, disk, off, buf);
+			n = 0;
+		}
+		if (!n) {
+			if (tess_map(inode, pos, false, &disk, &off)) {
+				folio_end_read(folio, false);
+				continue;
+			}
+			blk = pos / bs;
+		}
+		f[n++] = folio;
+	}
+	if (n)
+		read_batch(inode, f, n, disk, off, buf);
+	kvfree(buf);
+}
+
 static int tess_read_folio(struct file *file, struct folio *folio)
 {
 	int err = tess_read_page(folio->mapping->host, folio);
@@ -104,25 +191,97 @@ static int tess_write_folio(struct inode *inode, struct folio *folio)
 	return err;
 }
 
+/*
+ * Write `n` folios, contiguous in the file and in one file system block
+ * mapped at (`disk`, `off`), with one disk write through `buf` (G29).
+ */
+static int write_batch(struct inode *inode, struct folio **f, int n, u32 disk,
+		       u64 off, void *buf)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	loff_t size = i_size_read(inode), pos = folio_pos(f[0]);
+	size_t len = 0;
+	int i, err;
+
+	for (i = 0; i < n; i++) {
+		size_t fl = folio_size(f[i]);
+
+		/* Bytes past EOF go out as zeroes. */
+		if (pos + len + fl > size)
+			folio_zero_segment(f[i],
+					   max_t(loff_t, size - pos - len, 0), fl);
+		memcpy_from_folio(buf + len, f[i], 0, fl);
+		len += fl;
+	}
+	err = tess_disk_rw(s, disk, off, buf, len, true);
+	for (i = 0; i < n; i++) {
+		if (err)
+			mapping_set_error(inode->i_mapping, err);
+		folio_end_writeback(f[i]);
+	}
+	return err;
+}
+
+/*
+ * Writeback: dirty folios of one file system block go out with one map
+ * and one disk write (G29); without memory for the bounce buffer, one
+ * folio at a time.
+ */
 static int tess_writepages(struct address_space *mapping,
 			   struct writeback_control *wbc)
 {
 	struct inode *inode = mapping->host;
-	struct folio *folio = NULL;
-	int err = 0;
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	u64 bs = s->block_size, blk = U64_MAX, off = 0;
+	struct folio *f[TESS_BATCH], *folio = NULL;
+	void *buf = kvmalloc(bs, GFP_NOFS);
+	u32 disk = 0;
+	int err = 0, n = 0;
 
 	while ((folio = writeback_iter(mapping, wbc, folio, &err))) {
+		loff_t pos = folio_pos(folio);
+		bool fits;
 		int e;
 
 		folio_start_writeback(folio);
 		folio_unlock(folio);
-		e = tess_write_folio(inode, folio);
-		if (e)
-			mapping_set_error(mapping, e);
-		folio_end_writeback(folio);
+		if (!buf || pos >= i_size_read(inode)) {
+			/* Truncated while dirty, or no bounce buffer. */
+			e = buf ? 0 : tess_write_folio(inode, folio);
+			if (e) {
+				mapping_set_error(mapping, e);
+				err = e;
+			}
+			folio_end_writeback(folio);
+			continue;
+		}
+		fits = n > 0 && pos / bs == blk && n < TESS_BATCH &&
+		       folio_pos(f[n - 1]) + folio_size(f[n - 1]) == pos;
+		if (!fits && n) {
+			e = write_batch(inode, f, n, disk, off, buf);
+			if (e)
+				err = e;
+			n = 0;
+		}
+		if (!n) {
+			e = tess_map(inode, pos, true, &disk, &off);
+			if (e) {
+				mapping_set_error(mapping, e);
+				folio_end_writeback(folio);
+				err = e;
+				continue;
+			}
+			blk = pos / bs;
+		}
+		f[n++] = folio;
+	}
+	if (n) {
+		int e = write_batch(inode, f, n, disk, off, buf);
+
 		if (e)
 			err = e;
 	}
+	kvfree(buf);
 	return err;
 }
 
@@ -257,7 +416,10 @@ static ssize_t tess_dio(struct kiocb *iocb, struct iov_iter *it, bool write)
 			if (c != n)
 				err = -EFAULT;
 		} else {
-			err = tess_disk_rw(s, disk, off, buf, n, false);
+			/* The end of a read cut at EOF may not be sector
+			 * aligned: read whole sectors, copy what is asked. */
+			err = tess_disk_rw(s, disk, off, buf,
+					   round_up(n, TESS_DIO_ALIGN), false);
 			if (!err && copy_to_iter(buf, n, it) != n)
 				err = -EFAULT;
 		}
@@ -572,6 +734,7 @@ free:
 
 const struct address_space_operations tess_aops = {
 	.read_folio = tess_read_folio,
+	.readahead = tess_readahead,
 	.writepages = tess_writepages,
 	.dirty_folio = filemap_dirty_folio,
 	.write_begin = tess_write_begin,

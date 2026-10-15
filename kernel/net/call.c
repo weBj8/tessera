@@ -167,8 +167,12 @@ int tess_tok_acquire(u32 server, const u8 fs_id[16], u32 key_type,
 		if (err != -EAGAIN && err != -EBUSY && err != TESS_ERECOVERING)
 			return err;
 		if (waited >= TESS_RECOVERY_RETRY_MS ||
-		    (err == -EBUSY && waited >= TESS_RETRY_MS))
+		    (err == -EBUSY && waited >= TESS_RETRY_MS)) {
+			pr_warn_ratelimited("tessera: token %u/%llu mode %u from server %u: %d after %u ms\n",
+					    key_type, key_ino, mode, server, err,
+					    waited);
 			return err;
+		}
 		msleep(TESS_RETRY_STEP_MS);
 		waited += TESS_RETRY_STEP_MS;
 	}

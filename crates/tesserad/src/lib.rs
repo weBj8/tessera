@@ -6,5 +6,6 @@ pub mod api;
 pub mod config;
 pub mod daemon;
 pub mod genl;
+pub mod key;
 pub mod proto;
 pub mod store;

@@ -280,6 +280,21 @@ pub fn encode_frame_ext(
     crate::frame::build(header, &b, bulk)
 }
 
+/// [`encode_frame`], sealed by `session` when there is one (§20.2).
+pub fn encode_frame_sealed(
+    header: RpcHeader,
+    body: &Body,
+    bulk: &[u8],
+    session: Option<&mut crate::auth::Session>,
+) -> Result<Vec<u8>, WireError> {
+    let Some(s) = session else {
+        return encode_frame(header, body, bulk);
+    };
+    // Validate kind and op exactly as the plain encoder does.
+    encode_frame(header, body, &[])?;
+    crate::frame::build_sealed(header, &body.encode()?, bulk, s)
+}
+
 /// Build the header for `body` with the given routing fields.
 pub fn header_for(body: &Body, xid: u64, src: u32, dst: u32) -> Option<RpcHeader> {
     let (op, kind) = body.op_kind()?;

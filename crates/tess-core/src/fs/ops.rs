@@ -156,6 +156,8 @@ pub struct Fs {
     alloc: AllocState,
     jnl: Option<Journal>,
     queue: VecDeque<IoReq>,
+    /// Results of a check in progress, kept across its `Need` retries.
+    pub(super) fsck_memo: Option<super::fsck::Memo>,
     failed: bool,
     locks: super::Locks,
     /// Recovery handle (§13.2): replay another node's log slot, nothing
@@ -207,6 +209,7 @@ impl Fs {
             alloc: AllocState::default(),
             jnl: None,
             queue: VecDeque::new(),
+            fsck_memo: None,
             failed: false,
             locks: super::Locks::default(),
             recover: false,

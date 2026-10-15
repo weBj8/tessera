@@ -21,6 +21,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
 use tess_proto::PROTO_VERSION;
+use tess_proto::auth::{self, Key, MAC_LEN, NONCE_LEN, Session};
 use tess_proto::catalog::{self, Body};
 use tess_proto::ctl::{Endpoint, Member, Membership, NodeStatus, PeerState, PeerStatus};
 use tess_proto::frame::{self, Kind, Parsed, RpcHeader, Svc};
@@ -40,6 +41,10 @@ pub const PEER_TIMEOUT_NS: u64 = 5_000_000_000;
 pub const RECONNECT_NS: u64 = 1_000_000_000;
 /// A connection that has not completed `Hello` within this time is closed.
 pub const HELLO_TIMEOUT_NS: u64 = 2_000_000_000;
+/// `Hello.features` bit: frames are authenticated (§20.2).
+pub const FEAT_AUTH: u64 = 1;
+/// `Ping` service op of `Hello`/`HelloReply`.
+const HELLO_OP: u16 = 1;
 /// `Goodbye.reason` values.
 pub const BYE_SHUTDOWN: u32 = 1;
 pub const BYE_NOT_MEMBER: u32 = 2;
@@ -117,6 +122,26 @@ struct Conn {
     outgoing: bool,
     rx: Vec<u8>,
     opened_ns: u64,
+    /// Authenticated transport: this side's handshake nonce, then the
+    /// session (every later frame carries its MAC).
+    nonce: [u8; NONCE_LEN],
+    session: Option<Session>,
+    /// Acceptor side: the dialer proved the key with a sealed frame.
+    authed: bool,
+}
+
+impl Conn {
+    fn new(peer: Option<NodeId>, outgoing: bool, now_ns: u64) -> Self {
+        Self {
+            peer,
+            outgoing,
+            rx: Vec::new(),
+            opened_ns: now_ns,
+            nonce: [0; NONCE_LEN],
+            session: None,
+            authed: false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -146,6 +171,9 @@ pub struct Node {
     actions: VecDeque<Action>,
     /// Outstanding calls: xid → destination.
     calls: BTreeMap<u64, NodeId>,
+    /// Accepted connections whose `Hello` was answered but whose dialer
+    /// has not proved the cluster key yet: its boot id and protocol.
+    pending_hello: BTreeMap<ConnId, ([u8; 16], u8)>,
 }
 
 impl Node {
@@ -160,6 +188,7 @@ impl Node {
             now_ns: 0,
             actions: VecDeque::new(),
             calls: BTreeMap::new(),
+            pending_hello: BTreeMap::new(),
         }
     }
 
@@ -200,8 +229,16 @@ impl Node {
     pub fn set_membership(&mut self, m: Membership, now_ns: u64) -> Result<(), TessErr> {
         self.now_ns = now_ns;
         m.check().map_err(|_| TessErr::Proto)?;
-        if let Some(v) = &self.view {
+        if let Some(v) = &mut self.view {
             if *v == m {
+                return Ok(());
+            }
+            // The cluster key arrived or changed within an epoch: new
+            // connections use it; established sessions carry on.
+            let mut same = v.clone();
+            same.auth_key = m.auth_key;
+            if same == m {
+                v.auth_key = m.auth_key;
                 return Ok(());
             }
             if m.epoch <= v.epoch || m.local != v.local || m.cluster_id != v.cluster_id {
@@ -305,15 +342,7 @@ impl Node {
     pub fn on_accepted(&mut self, now_ns: u64) -> ConnId {
         self.now_ns = now_ns;
         let id = self.alloc_conn();
-        self.conns.insert(
-            id,
-            Conn {
-                peer: None,
-                outgoing: false,
-                rx: Vec::new(),
-                opened_ns: now_ns,
-            },
-        );
+        self.conns.insert(id, Conn::new(None, false, now_ns));
         id
     }
 
@@ -324,13 +353,23 @@ impl Node {
             return;
         };
         let Some(local) = self.local() else { return };
+        let (features, noise) = match self.key() {
+            Some(_) => {
+                let na = self.nonce(conn);
+                if let Some(c) = self.conns.get_mut(&conn) {
+                    c.nonce = na;
+                }
+                (FEAT_AUTH, na.to_vec())
+            }
+            None => (0, Vec::new()),
+        };
         let hello = Body::Hello(Hello {
             node: local,
             boot_id: self.boot_id,
             proto_min: PROTO_VERSION,
             proto_max: PROTO_VERSION,
-            features: 0,
-            noise_msg: Bytes::default(),
+            features,
+            noise_msg: Bytes(noise),
         });
         self.request(conn, peer, &hello);
     }
@@ -363,7 +402,14 @@ impl Node {
                 return;
             };
             let rx = core::mem::take(&mut c.rx);
-            let used = match frame::parse(&rx) {
+            let parsed = frame::parse(&rx);
+            if let Ok(Parsed::Frame { frame, .. }) = &parsed
+                && !self.check_mac(conn, frame)
+            {
+                self.proto_error(conn, WireError::BadCrc);
+                return;
+            }
+            let used = match parsed {
                 Ok(Parsed::Need(_)) => 0,
                 Ok(Parsed::Frame { frame, used }) if frame.header.service != Svc::Ping => {
                     self.dispatch_raw(conn, &frame.header, frame.body, frame.bulk);
@@ -443,7 +489,9 @@ impl Node {
             .ok_or(TessErr::Shutdown)?;
         let mut h = RpcHeader::new(Kind::Request, service, op, xid, local, dst);
         h.mem_epoch = self.epoch();
-        let bytes = frame::build(h, body, bulk).map_err(|_| TessErr::Proto)?;
+        let bytes = self
+            .build_raw(conn, h, body, bulk)
+            .map_err(|_| TessErr::Proto)?;
         self.calls.insert(xid, dst);
         self.actions.push_back(Action::Send { conn, bytes });
         Ok(xid)
@@ -506,7 +554,7 @@ impl Node {
         let mut h = RpcHeader::new(Kind::Reply, service, op, xid, local, to);
         h.status = status;
         h.mem_epoch = self.epoch();
-        match frame::build(h, body, bulk) {
+        match self.build_raw(conn, h, body, bulk) {
             Ok(bytes) => self.actions.push_back(Action::Send { conn, bytes }),
             Err(e) => self.proto_error(conn, e),
         }
@@ -609,7 +657,12 @@ impl Node {
         };
         let outgoing = self.conns.get(&conn).is_some_and(|c| c.outgoing);
         let ok_member = m.node < local && self.peers.contains_key(&m.node) && h.src == m.node;
-        if outgoing || !ok_member {
+        let key = self.key();
+        // With a cluster key the dialer must ask for authentication and
+        // send its nonce.
+        let na: Option<[u8; NONCE_LEN]> = m.noise_msg.0.as_slice().try_into().ok();
+        let auth_ok = key.is_none() || (m.features & FEAT_AUTH != 0 && na.is_some());
+        if outgoing || !ok_member || !auth_ok {
             self.event(Event::Refused { conn, node: m.node });
             self.reply_err(conn, h, TessErr::Fenced);
             self.drop_conn(conn);
@@ -620,24 +673,42 @@ impl Node {
             self.drop_conn(conn);
             return;
         }
-        // A new connection from a peer replaces its previous one.
-        if let Some(old) = self.peers.get(&m.node).and_then(|p| p.conn)
-            && old != conn
-        {
-            self.close(old);
-        }
-        if let Some(c) = self.conns.get_mut(&conn) {
-            c.peer = Some(m.node);
-        }
+        let (Some(k), Some(na)) = (key, na) else {
+            // No authentication: bind at once.
+            if let Some(c) = self.conns.get_mut(&conn) {
+                c.peer = Some(m.node);
+            }
+            let r = Body::HelloReply(HelloReply {
+                node: local,
+                boot_id: self.boot_id,
+                proto: PROTO_VERSION,
+                features: 0,
+                noise_msg: Bytes::default(),
+            });
+            self.reply_ping(conn, h, &r);
+            self.pending_hello.insert(conn, (m.boot_id, PROTO_VERSION));
+            self.bind_accepted(conn, m.node);
+            return;
+        };
+        // Answer with our nonce and a proof of the key; the connection is
+        // bound once the dialer's first sealed frame arrives.
+        let nb = self.nonce(conn);
+        let mut noise = nb.to_vec();
+        noise.extend_from_slice(&auth::acceptor_proof(&k, m.node, local, &na, &nb));
         let r = Body::HelloReply(HelloReply {
             node: local,
             boot_id: self.boot_id,
             proto: PROTO_VERSION,
-            features: 0,
-            noise_msg: Bytes::default(),
+            features: FEAT_AUTH,
+            noise_msg: Bytes(noise),
         });
         self.reply_ping(conn, h, &r);
-        self.mark_up(m.node, conn, m.boot_id, PROTO_VERSION);
+        if let Some(c) = self.conns.get_mut(&conn) {
+            c.peer = Some(m.node);
+            c.nonce = nb;
+            c.session = Some(Session::derive(&k, m.node, local, &na, &nb, local));
+        }
+        self.pending_hello.insert(conn, (m.boot_id, PROTO_VERSION));
     }
 
     fn on_hello_reply(&mut self, conn: ConnId, m: HelloReply) {
@@ -649,7 +720,32 @@ impl Node {
             self.proto_error(conn, WireError::Invalid);
             return;
         }
+        if let (Some(k), Some(local)) = (self.key(), self.local()) {
+            let na = self.conns.get(&conn).map(|c| c.nonce).unwrap_or_default();
+            let noise = m.noise_msg.0.as_slice();
+            let ok = m.features & FEAT_AUTH != 0
+                && noise.len() == NONCE_LEN + MAC_LEN
+                && noise.get(..NONCE_LEN).is_some_and(|nb| {
+                    let mut b = [0u8; NONCE_LEN];
+                    b.copy_from_slice(nb);
+                    let proof = auth::acceptor_proof(&k, local, n, &na, &b);
+                    let ok = auth::ct_eq(&proof, noise.get(NONCE_LEN..).unwrap_or(&[]));
+                    if ok && let Some(c) = self.conns.get_mut(&conn) {
+                        c.session = Some(Session::derive(&k, local, n, &na, &b, local));
+                    }
+                    ok
+                });
+            if !ok {
+                self.event(Event::Refused { conn, node: n });
+                self.drop_conn(conn);
+                return;
+            }
+        }
         self.mark_up(n, conn, m.boot_id, m.proto);
+        // The first sealed frame proves the key to the acceptor.
+        if self.key().is_some() {
+            self.ping(n);
+        }
     }
 
     fn mark_up(&mut self, n: NodeId, conn: ConnId, boot_id: [u8; 16], proto: u8) {
@@ -708,15 +804,7 @@ impl Node {
         p.conn = Some(id);
         p.state = PeerState::Connecting;
         let ep = p.member.tcp;
-        self.conns.insert(
-            id,
-            Conn {
-                peer: Some(n),
-                outgoing: true,
-                rx: Vec::new(),
-                opened_ns: self.now_ns,
-            },
-        );
+        self.conns.insert(id, Conn::new(Some(n), true, self.now_ns));
         self.actions.push_back(Action::Connect {
             conn: id,
             ipv4: ep.ipv4,
@@ -773,8 +861,95 @@ impl Node {
         self.send(conn, h, &body);
     }
 
+    /// The cluster key of the current view, if transport authentication
+    /// is on.
+    fn key(&self) -> Option<Key> {
+        self.view
+            .as_ref()
+            .map(|v| v.auth_key)
+            .filter(|k| k.iter().any(|b| *b != 0))
+    }
+
+    /// A fresh handshake nonce: unique per boot (boot id, connection,
+    /// time, a counter), unpredictable without the key.
+    fn nonce(&mut self, conn: ConnId) -> [u8; NONCE_LEN] {
+        let k = self.key().unwrap_or_default();
+        let x = self.next_xid;
+        self.next_xid += 1;
+        let d = auth::kdf(
+            &k,
+            &[
+                b"tess-nonce-v1",
+                &self.boot_id,
+                &conn.to_le_bytes(),
+                &self.now_ns.to_le_bytes(),
+                &x.to_le_bytes(),
+            ],
+        );
+        let mut n = [0u8; NONCE_LEN];
+        for (x, y) in n.iter_mut().zip(d.iter()) {
+            *x = *y;
+        }
+        n
+    }
+
+    fn build_raw(
+        &mut self,
+        conn: ConnId,
+        h: RpcHeader,
+        body: &[u8],
+        bulk: &[u8],
+    ) -> Result<Vec<u8>, WireError> {
+        match self.conns.get_mut(&conn).and_then(|c| c.session.as_mut()) {
+            Some(s) => frame::build_sealed(h, body, bulk, s),
+            None => frame::build(h, body, bulk),
+        }
+    }
+
+    /// Authenticate a received frame (§20.2). With a cluster key, every
+    /// frame of a connection carries the MAC of its session, except the
+    /// `Hello` exchange that sets the session up. The first sealed frame
+    /// from a dialer proves it knows the key: only then is the connection
+    /// bound to its peer.
+    fn check_mac(&mut self, conn: ConnId, f: &frame::Frame<'_>) -> bool {
+        if self.key().is_none() {
+            return f.mac.is_none();
+        }
+        let Some(c) = self.conns.get_mut(&conn) else {
+            return false;
+        };
+        let Some(s) = c.session.as_mut() else {
+            // Only the handshake travels unsealed.
+            return f.mac.is_none() && f.header.service == Svc::Ping && f.header.op == HELLO_OP;
+        };
+        let ok = f.mac.is_some_and(|m| s.open(f.covered, m));
+        if ok && !c.outgoing && !c.authed {
+            c.authed = true;
+            if let Some(n) = c.peer {
+                self.bind_accepted(conn, n);
+            }
+        }
+        ok
+    }
+
+    /// Bind an accepted, authenticated connection to its peer.
+    fn bind_accepted(&mut self, conn: ConnId, n: NodeId) {
+        // A new connection from a peer replaces its previous one.
+        if let Some(old) = self.peers.get(&n).and_then(|p| p.conn)
+            && old != conn
+        {
+            self.close(old);
+        }
+        let (boot_id, proto) = self
+            .pending_hello
+            .remove(&conn)
+            .unwrap_or(([0; 16], PROTO_VERSION));
+        self.mark_up(n, conn, boot_id, proto);
+    }
+
     fn send(&mut self, conn: ConnId, h: RpcHeader, body: &Body) {
-        match catalog::encode_frame(h, body, &[]) {
+        let s = self.conns.get_mut(&conn).and_then(|c| c.session.as_mut());
+        match catalog::encode_frame_sealed(h, body, &[], s) {
             Ok(bytes) => self.actions.push_back(Action::Send { conn, bytes }),
             Err(e) => self.proto_error(conn, e),
         }
@@ -809,6 +984,7 @@ impl Node {
     }
 
     fn forget_conn(&mut self, conn: ConnId) {
+        self.pending_hello.remove(&conn);
         let Some(c) = self.conns.remove(&conn) else {
             return;
         };

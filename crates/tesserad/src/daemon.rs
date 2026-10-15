@@ -83,6 +83,8 @@ struct ModState {
     /// Expel the module for this incarnation (the node was declared
     /// failed, §13.7).
     expel: Option<u32>,
+    /// Cluster key for the kernel transport (zero: none).
+    key: [u8; 32],
 }
 
 type Watch = Arc<(Mutex<ModState>, Condvar)>;
@@ -90,6 +92,9 @@ type Watch = Arc<(Mutex<ModState>, Condvar)>;
 struct Daemon {
     o: Opts,
     store: Store,
+    /// Cluster key (§20.2), loaded from the state directory.
+    key: Option<tess_proto::auth::Key>,
+    key_checked: Option<Instant>,
     ident: Option<Identity>,
     cluster_id: [u8; 16],
     raft: Option<Raft>,
@@ -193,6 +198,7 @@ fn api_listener(l: UnixListener, tx: Sender<Ev>) {
 fn module_loop(w: Watch, tx: Sender<Ev>) {
     let mut last_err = String::new();
     let mut expelled: Option<u32> = None;
+    let mut pushed_key = [0u8; 32];
     loop {
         let st = {
             let (m, cv) = &*w;
@@ -220,7 +226,7 @@ fn module_loop(w: Watch, tx: Sender<Ev>) {
                 let _ = tx.send(Ev::Expelled(inc));
                 return Ok(());
             }
-            push_module(&module, cfg, st.me)?;
+            push_module(&module, cfg, st.me, st.key, &mut pushed_key)?;
             let left = st.lease.map_or(0, |t| {
                 t.saturating_duration_since(Instant::now()).as_millis()
             });
@@ -250,19 +256,24 @@ fn push_module(
     module: &crate::genl::Module,
     cfg: &ClusterConfig,
     me: u32,
+    key: [u8; 32],
+    pushed_key: &mut [u8; 32],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let st = module.status()?;
     if cfg.nodes.iter().all(|n| n.id != me || n.down) {
         return Ok(());
     }
-    if st.epoch != cfg.cluster.epoch || st.local != me {
+    if st.epoch != cfg.cluster.epoch || st.local != me || key != *pushed_key {
         // Mount requests first: they carry no epoch, so the module's epoch
         // only advances once everything of this configuration is in.
         module.set_nsds(&cfg.served_nsds(me)?)?;
         for f in &cfg.filesystems {
             module.mount_prepare(&cfg.mount_prepare(f, me)?)?;
         }
-        module.set_membership(&cfg.membership(me)?)?;
+        let mut view = cfg.membership(me)?;
+        view.auth_key = key;
+        module.set_membership(&view)?;
+        *pushed_key = key;
         eprintln!(
             "tesserad: installed membership epoch {} ({} nodes, {} file systems) as node {me}",
             cfg.cluster.epoch,
@@ -317,6 +328,8 @@ impl Daemon {
         let ident = store.identity()?;
         let mut d = Self {
             store,
+            key: None,
+            key_checked: None,
             ident: None,
             cluster_id: [0; 16],
             raft: None,
@@ -337,11 +350,33 @@ impl Daemon {
             proposing_down: None,
             o,
         };
+        d.check_key();
         if let Some(id) = ident {
             let st = d.store.load()?;
             d.adopt(id, st)?;
         }
         Ok(d)
+    }
+
+    /// Load the cluster key once it exists (at most once a second).
+    fn check_key(&mut self) {
+        if self.key.is_some()
+            || self
+                .key_checked
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.key_checked = Some(Instant::now());
+        match crate::key::load(&self.o.state_dir) {
+            Ok(Some(k)) => {
+                eprintln!("tesserad: cluster key loaded: transport authenticated");
+                self.key = Some(k);
+                self.publish(|st| st.key = k);
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("tesserad: cluster key: {e}"),
+        }
     }
 
     /// Become node `id` with the restored Raft state.
@@ -378,6 +413,7 @@ impl Daemon {
                 if let Some(r) = self.raft.as_mut() {
                     r.tick();
                 }
+                self.check_key();
                 self.liveness()?;
                 self.maybe_rejoin()?;
                 let now = Instant::now();
@@ -400,6 +436,12 @@ impl Daemon {
     }
 
     fn on_peer(&mut self, env: Envelope) -> io::Result<()> {
+        self.check_key();
+        if let Some(k) = self.key.as_ref()
+            && !env.verify(k)
+        {
+            return Ok(());
+        }
         let from_addr = SocketAddrV4::new(Ipv4Addr::from(env.from_ip), env.from_port);
         if self.raft.is_none() {
             // Admission: the first leader message naming this host.
@@ -631,7 +673,7 @@ impl Daemon {
             .and_then(|c| c.nodes.iter().find(|n| n.id == to))
             .map(|n| Bytes(n.name.clone().into_bytes()))
             .unwrap_or_default();
-        let env = Envelope {
+        let mut env = Envelope {
             cluster_id: self.cluster_id,
             from: self.me(),
             from_ip: self.my_ip,
@@ -639,7 +681,11 @@ impl Daemon {
             to,
             to_name,
             body,
+            mac: [0; 16],
         };
+        if env.seal(self.key.as_ref()).is_err() {
+            return;
+        }
         let stale = self.out.get(&to).is_some_and(|(a, _)| *a != addr);
         if stale {
             self.out.remove(&to);

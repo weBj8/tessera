@@ -441,19 +441,25 @@ impl Ctx<'_> {
         let child_span = span(per as u64, level - 1).ok_or(FsError::Corrupt)?;
         let exp = self.ind_expect(ino, gen_, level, first);
         let children = ind_ptrs(self.block(a, &exp)?, per)?;
+        // A missing block does not stop the walk: every read it can see
+        // is queued at once (fsck walks trees bigger than the cache).
+        let mut missing = false;
         for (j, c) in children.iter().enumerate() {
             if !c.is_hole() {
-                self.refs_tree(
+                match self.refs_tree(
                     ino,
                     gen_,
                     c.addr[0],
                     level - 1,
                     first + j as u64 * child_span,
                     out,
-                )?;
+                ) {
+                    Err(FsError::Need) => missing = true,
+                    r => r?,
+                }
             }
         }
-        Ok(())
+        if missing { Err(FsError::Need) } else { Ok(()) }
     }
 
     /// Logical blocks of `ino` that are mapped, in `[from, to)`, sorted.

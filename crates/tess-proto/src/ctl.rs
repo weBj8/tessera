@@ -87,6 +87,8 @@ pub struct Membership {
     pub local: NodeId,
     /// Sorted by `node`, no duplicates, node ids non-zero.
     pub members: Vec<Member>,
+    /// Cluster key for authenticated transport (§20.2); all zero: none.
+    pub auth_key: [u8; 32],
 }
 
 impl Membership {
