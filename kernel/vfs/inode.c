@@ -1046,8 +1046,18 @@ const struct inode_operations tess_special_iops = {
 	.set_acl = tess_set_acl,
 };
 
+/*
+ * Directory offsets are 63-bit hash cookies (§7.8), above s_maxbytes:
+ * any offset a readdir returned must be accepted by lseek.
+ */
+static loff_t tess_dir_llseek(struct file *file, loff_t offset, int whence)
+{
+	return generic_file_llseek_size(file, offset, whence, LLONG_MAX,
+					i_size_read(file_inode(file)));
+}
+
 const struct file_operations tess_dir_fops = {
-	.llseek = generic_file_llseek,
+	.llseek = tess_dir_llseek,
 	.unlocked_ioctl = tess_ioctl,
 	.read = generic_read_dir,
 	.iterate_shared = tess_readdir,
