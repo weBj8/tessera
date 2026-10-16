@@ -164,7 +164,12 @@ fn bootstrap_join_failover_restart() {
             .is_err(),
         "labelled twice without --force"
     );
-    assert!(nodes[1].client().label_disk(3, dev, [8; 16], [10; 16], true).is_err());
+    assert!(
+        nodes[1]
+            .client()
+            .label_disk(3, dev, [8; 16], [10; 16], true)
+            .is_err()
+    );
     // The export follows on every node.
     wait_for("export", || {
         nodes.iter().all(|n| {

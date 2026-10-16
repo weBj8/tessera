@@ -2098,3 +2098,26 @@ fn collapse_and_insert_range() {
     let r = drive(&mut fs, &mut d, |y| y.fsck(false)).unwrap();
     assert!(r.problems.is_empty(), "{r:?}");
 }
+
+/// Space freed by a transaction not committed yet is still allocatable:
+/// an allocation that needs it commits first (generic/371, 427).
+#[test]
+fn freed_space_is_reusable_before_the_commit() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let a = create(&mut fs, &mut d, ROOT, "a", mode::S_IFREG).unwrap();
+    let mut n = 0u64;
+    while drive(&mut fs, &mut d, |x| x.alloc_range(a, n, 16)).is_ok() {
+        n += 16;
+    }
+    assert!(n > 100, "only {n} blocks");
+    let b = create(&mut fs, &mut d, ROOT, "b", mode::S_IFREG).unwrap();
+    fs.sync().unwrap();
+    // Free the last 32 blocks of a; take them for b before any commit.
+    let free = fs.statfs().unwrap().free_blocks;
+    while !drive(&mut fs, &mut d, |x| x.trim(a, n - 32, 256)).unwrap() {}
+    assert!(fs.statfs().unwrap().free_blocks >= free + 32);
+    drive(&mut fs, &mut d, |x| x.alloc_range(b, 0, 16)).unwrap();
+    drive(&mut fs, &mut d, |x| x.alloc_range(b, 16, 16)).unwrap();
+}

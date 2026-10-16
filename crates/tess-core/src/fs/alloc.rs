@@ -91,6 +91,11 @@ impl AllocState {
 
     /// The journal holding the frees is durable: blocks become reusable.
     /// Returns them.
+    /// Freed blocks waiting for the next commit.
+    pub fn n_quarantined(&self) -> u64 {
+        self.quarantine.len() as u64
+    }
+
     pub fn release_quarantine(&mut self) -> BTreeSet<(u32, u64)> {
         self.free_blocks += self.quarantine.len() as u64;
         core::mem::take(&mut self.quarantine)

@@ -317,11 +317,16 @@ void tess_unlock(struct tess_sb *s);
 	__r;								\
 })
 
+/*
+ * The time of a change: the coarse clock, as current_time() of the VFS
+ * (file_update_time, chmod's ctime), so times set here and there are in
+ * order.
+ */
 static inline struct tess_ts tess_now(void)
 {
 	struct timespec64 t;
 
-	ktime_get_real_ts64(&t);
+	ktime_get_coarse_real_ts64(&t);
 	return (struct tess_ts){ .sec = t.tv_sec, .nsec = t.tv_nsec };
 }
 

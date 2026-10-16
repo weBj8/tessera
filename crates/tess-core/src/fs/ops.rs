@@ -835,7 +835,15 @@ impl Fs {
                 self.alloc.quarantine(&eff.freed);
                 self.alloc.allocated(eff.allocated);
             }
-            Err(_) => self.alloc.restore(saved),
+            Err(e) => {
+                self.alloc.restore(saved);
+                // Out of space while freed blocks wait for the commit that
+                // makes their freeing durable: commit, then run again.
+                if e == FsError::NoSpace && self.alloc.n_quarantined() > 0 && !read_only {
+                    self.sync()?;
+                    r = Err(FsError::Need);
+                }
+            }
         }
         self.queue_reads();
         r
@@ -1636,8 +1644,13 @@ impl Fs {
                 .filter(|d| d.status != tess_format::desc::DiskStatus::Removed)
                 .map(|d| d.n_blocks)
                 .sum(),
-            free_blocks: self.alloc.free_blocks,
-            avail_blocks: avail_blocks(self.alloc.free_blocks, geo.block_size()),
+            // Blocks freed but not committed yet are free at the next
+            // commit (an allocation that needs them commits first).
+            free_blocks: self.alloc.free_blocks + self.alloc.n_quarantined(),
+            avail_blocks: avail_blocks(
+                self.alloc.free_blocks + self.alloc.n_quarantined(),
+                geo.block_size(),
+            ),
             files: geo.max_ino(),
         })
     }

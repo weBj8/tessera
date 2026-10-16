@@ -734,6 +734,19 @@ static int tess_getattr(struct mnt_idmap *idmap, const struct path *path,
 			return err;
 	}
 	generic_fillattr(idmap, mask, inode, stat);
+	/* chattr flags (statx attributes). */
+	{
+		u32 fl = TESS_I(inode)->iflags;
+
+		if (fl & TESS_IFL_IMMUTABLE)
+			stat->attributes |= STATX_ATTR_IMMUTABLE;
+		if (fl & TESS_IFL_APPEND)
+			stat->attributes |= STATX_ATTR_APPEND;
+		if (fl & TESS_IFL_NODUMP)
+			stat->attributes |= STATX_ATTR_NODUMP;
+		stat->attributes_mask |= STATX_ATTR_IMMUTABLE |
+					 STATX_ATTR_APPEND | STATX_ATTR_NODUMP;
+	}
 	/* The allocation unit: whole-block I/O is cheapest (§D.2). */
 	stat->blksize = TESS_SB(inode->i_sb)->block_size;
 	return 0;

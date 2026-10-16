@@ -12,10 +12,10 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-use tesserad::disk;
 use tess_proto::ctl::{Mkfs, MkfsDisk as CtlMkfsDisk, PeerState};
 use tesserad::api::Client;
 use tesserad::config::{self, ClusterConfig, FsConfig, NsdConfig, NsdState, hex};
+use tesserad::disk;
 use tesserad::genl::Module;
 use tesserad::proto;
 
@@ -581,7 +581,13 @@ fn run(cli: Cli) -> Res {
             if host == hostname()? {
                 disk::label(&device, c.cluster_id()?, id, force)?;
             } else {
-                api.label_disk(me, &device.display().to_string(), c.cluster_id()?, id, force)?;
+                api.label_disk(
+                    me,
+                    &device.display().to_string(),
+                    c.cluster_id()?,
+                    id,
+                    force,
+                )?;
             }
             let d = NsdConfig {
                 state: NsdState::Up,
