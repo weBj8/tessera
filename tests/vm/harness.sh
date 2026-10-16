@@ -849,7 +849,7 @@ pools() {
 	[ "$(vm "${VMS[2]}" "wc -l <$m/run/during.log")" = 200 ]
 	# Every disk of the slow pool holds part of big.dat.
 	for d in 3 4; do
-		vm "${VMS[2]}" "filefrag -v -b65536 $m/run/big.dat | awk '\$1 ~ /^[0-9]+:\$/ {print \$4}' | tr -d . | awk '{print rshift(\$1 * 65536, 48)}' | grep -qx $d"
+		vm "${VMS[2]}" "filefrag -v -b65536 $m/run/big.dat | awk '\$1 ~ /^[0-9]+:\$/ {print \$4}' | tr -d . | awk '{print int(\$1 / 4294967296)}' | grep -qx $d"
 	done
 
 	log "remove the added disk while mounted everywhere"
@@ -861,7 +861,7 @@ pools() {
 		[ "$(vm "$v" "echo 3 >/proc/sys/vm/drop_caches; sha256sum <$m/run/big.dat")" = "$sha" ]
 	done
 	[ "$(vm "${VMS[0]}" "wc -l <$m/run/during2.log")" = 200 ]
-	vm "${VMS[2]}" "filefrag -v -b65536 $m/run/big.dat | awk '\$1 ~ /^[0-9]+:\$/ {print \$4}' | tr -d . | awk '{print rshift(\$1 * 65536, 48)}' | sort -u" | tee "$LOGS/pools.disks"
+	vm "${VMS[2]}" "filefrag -v -b65536 $m/run/big.dat | awk '\$1 ~ /^[0-9]+:\$/ {print \$4}' | tr -d . | awk '{print int(\$1 / 4294967296)}' | sort -u" | tee "$LOGS/pools.disks"
 	! grep -qx 4 "$LOGS/pools.disks"
 	vm "${VMS[0]}" "tess fs list" | tee "$LOGS/pools.fslist"
 	for v in "${VMS[@]}"; do
