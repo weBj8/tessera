@@ -230,18 +230,20 @@ int tess_set_acl(struct mnt_idmap *idmap, struct dentry *d,
 		if (err)
 			return err;
 	}
-	if (mode != inode->i_mode) {
+	/* The ACL first: storing it may fail (ENOSPC), and then the mode
+	 * must not have changed (generic/449). */
+	err = store_acl(inode, acl, type);
+	if (err || mode == inode->i_mode)
+		return err;
+	{
 		struct iattr ia = {
 			.ia_valid = ATTR_MODE | ATTR_CTIME,
 			.ia_mode = mode,
 			.ia_ctime = current_time(inode),
 		};
 
-		err = tess_set_mode(inode, &ia);
-		if (err)
-			return err;
+		return tess_set_mode(inode, &ia);
 	}
-	return store_acl(inode, acl, type);
 }
 
 /*
