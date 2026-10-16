@@ -18,7 +18,7 @@ Format: `ID` · area · what is missing or wrong → what the design requires (�
 
 ### Configuration and membership
 
-- **G2** · join: a node joins when the leader first contacts it as a learner and names its host; there is no version check or credential exchange (§12.3).
+- **G2** · join: a node joins when the leader first contacts it as a learner and names its host. The shared cluster key is the only credential (`tess cluster join-key` before `tess node add`: admin messages without its MAC are dropped), and a daemon whose build cannot run at the committed feature level stays out (§19.5); there are no per-node credentials or certificates (§12.3, G7).
 - **G4** · membership epoch: this is just the config file's `epoch` counter, with no separate role epoch. Required: membership and role epochs from the config store (§12.7).
 - **G5** · tesserad: node identity comes from `/var/lib/tessera/node.toml` and module updates follow committed changes, but the module itself is still polled every second to notice a reload (no module event channel, §12.8).
 - **G6** · packaging: `dist/tesserad.service` (loads the module with `modprobe`, restarts on failure) and `dist/install.sh` install a build on a node, but there are no distribution packages, no DKMS module source package and no signed modules (§21).
@@ -63,7 +63,7 @@ Format: `ID` · area · what is missing or wrong → what the design requires (�
 - **G31** · mount API: `MOUNT_PREPARE` comes from `tesserad`/`tess` and the VFS mount drives the core directly. `MOUNT_COMMIT`, `UMOUNT`, `SET_ROLES` and log-slot assignment by the FSM do not exist. The log slot is the node's position in node-id order (§K.3, §12.8).
 - **G32** · error handling: a metadata I/O error makes the mount refuse changes. With `errors=remount-ro` (the default) it goes read-only and keeps serving reads (uncommitted changes are dropped); `errors=shutdown` fails every operation, like `FS_IOC_SHUTDOWN` or an expelled node. Missing: an FS panic event to the cluster and a withdraw that lets another node replay this node's journal while it stays up (its committed but not yet checkpointed changes wait until it remounts), and errors on data blocks do not count (§E.4, §F).
 - **G33** · `MKFS` runs synchronously inside the genetlink handler. Formatting very large disks blocks the netlink socket for the duration.
-- **G34** · NSD access: a disk must be local to the mounting node in this step, opened by path with `BLK_OPEN_WRITE`. There is no exclusive holder, no device discovery by label scan, no multipath (§6.1, §11.5).
+- **G34** · NSD access: a disk is opened by the path in the configuration (exclusively, one holder for the whole module, so nothing else can open it for writing while it is served or mounted); other nodes reach it through its server. There is no device discovery by label scan (a renamed device path needs `tess nsd` changes) and no multipath (§6.1, §11.5).
 
 ### Tools
 
