@@ -898,6 +898,8 @@ void tess_reclaim_orphans(struct tess_sb *s)
 		pr_info("tessera: reclaimed %llu orphans\n", freed);
 }
 
+#define TESS_READDIR_BATCH 32
+
 static int tess_readdir(struct file *file, struct dir_context *ctx)
 {
 	struct inode *dir = file_inode(file);
@@ -923,21 +925,30 @@ static int tess_readdir(struct file *file, struct dir_context *ctx)
 			return 0;
 		ctx->pos = 2;
 	}
-	e = kmalloc(sizeof(*e), GFP_KERNEL);
+	/* A batch per core call: each finds its place in the directory
+	 * again, which costs about as much as reading a block. */
+	e = kmalloc_array(TESS_READDIR_BATCH, sizeof(*e), GFP_KERNEL);
 	if (!e)
 		return -ENOMEM;
 	for (;;) {
+		u32 i, n = 0;
+
 		err = tess_meta_begin(s, TESS_MODE_RO);
 		if (err)
 			break;
-		err = TESS_RUN(s, tess_fs_readdir(s->fs, dir->i_ino, ctx->pos, e));
+		err = TESS_RUN(s, tess_fs_readdir(s->fs, dir->i_ino, ctx->pos, e,
+						  TESS_READDIR_BATCH, &n));
 		tess_meta_end(s);
 		if (err)
 			break;
-		if (!dir_emit(ctx, e->name, e->name_len, e->ino, e->ftype))
-			break;
-		ctx->pos = e->next;
+		for (i = 0; i < n; i++) {
+			if (!dir_emit(ctx, e[i].name, e[i].name_len, e[i].ino,
+				      e[i].ftype))
+				goto out;
+			ctx->pos = e[i].next;
+		}
 	}
+out:
 	kfree(e);
 	return err == -ENOENT ? 0 : err;
 }

@@ -1238,12 +1238,18 @@ int32_t tess_fs_extents(struct tess_fs *f,
                         uint32_t *n);
 
 /**
- * The entry at or after position `pos`; `-ENOENT` at the end.
+ * Up to `cap` entries at or after position `pos` into `out`, their count
+ * into `*n`; `-ENOENT` at the end (no entry).
  *
  * # Safety
- * `f` must be live; `out` writable.
+ * `f` must be live; `out` writable for `cap` entries, `n` writable.
  */
-int32_t tess_fs_readdir(struct tess_fs *f, uint64_t dir, uint64_t pos, struct tess_dirent *out);
+int32_t tess_fs_readdir(struct tess_fs *f,
+                        uint64_t dir,
+                        uint64_t pos,
+                        struct tess_dirent *out,
+                        uint32_t cap,
+                        uint32_t *n);
 
 /**
  * Parent of directory `dir`.

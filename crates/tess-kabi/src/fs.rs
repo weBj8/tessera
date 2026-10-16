@@ -1916,36 +1916,46 @@ pub unsafe extern "C" fn tess_fs_extents(
     }
 }
 
-/// The entry at or after position `pos`; `-ENOENT` at the end.
+/// Up to `cap` entries at or after position `pos` into `out`, their count
+/// into `*n`; `-ENOENT` at the end (no entry).
 ///
 /// # Safety
-/// `f` must be live; `out` writable.
+/// `f` must be live; `out` writable for `cap` entries, `n` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_readdir(
     f: *mut tess_fs,
     dir: u64,
     pos: u64,
     out: *mut tess_dirent,
+    cap: u32,
+    n: *mut u32,
 ) -> i32 {
     // SAFETY: caller contract.
-    let (Some(f), Some(out)) = (unsafe { fs(f) }, unsafe { out.as_mut() }) else {
+    let Some(f) = (unsafe { fs(f) }) else {
         return TESS_EINVAL;
     };
+    if out.is_null() || n.is_null() || cap == 0 {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract: `cap` writable entries.
+    let out = unsafe { core::slice::from_raw_parts_mut(out, cap as usize) };
     let view = split_view(dir).1;
-    match viewed(f, dir, |x, d| x.readdir(d, pos, 1)) {
-        Ok((v, _)) => match v.first() {
-            Some(e) => {
-                out.ino = join_view(e.ino, view);
-                out.next = e.next;
-                out.ftype = e.ftype;
-                out.name_len = e.name.len() as u16;
-                if let Some(d) = out.name.get_mut(..e.name.len()) {
+    match viewed(f, dir, |x, d| x.readdir(d, pos, cap as usize)) {
+        Ok((v, _)) if v.is_empty() => errno(FsError::NoEnt),
+        Ok((v, _)) => {
+            for (o, e) in out.iter_mut().zip(&v) {
+                o.ino = join_view(e.ino, view);
+                o.next = e.next;
+                o.ftype = e.ftype;
+                o.name_len = e.name.len() as u16;
+                if let Some(d) = o.name.get_mut(..e.name.len()) {
                     d.copy_from_slice(&e.name);
                 }
-                0
             }
-            None => errno(FsError::NoEnt),
-        },
+            // SAFETY: caller contract.
+            unsafe { put(n, v.len().min(out.len()) as u32) };
+            0
+        }
         Err(e) => errno(e),
     }
 }
