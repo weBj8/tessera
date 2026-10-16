@@ -422,6 +422,8 @@ struct file_system_type tess_fs_type = {
 	.init_fs_context = tess_init_fs_context,
 	.parameters = tess_fs_parameters,
 	.kill_sb = tess_kill_sb,
+	/* Idmapped mounts: ids are mapped at the VFS boundary. */
+	.fs_flags = FS_ALLOW_IDMAP,
 };
 
 static void tess_inode_init_once(void *p)

@@ -245,8 +245,9 @@ static int tess_new(struct mnt_idmap *idmap, struct inode *dir,
 	struct posix_acl *dflt = NULL, *acl = NULL;
 	struct tess_attr a, pa;
 	struct inode *inode;
-	kuid_t uid = current_fsuid();
-	kgid_t gid = current_fsgid();
+	/* The caller's ids as seen through an idmapped mount. */
+	kuid_t uid = mapped_fsuid(idmap, i_user_ns(dir));
+	kgid_t gid = mapped_fsgid(idmap, i_user_ns(dir));
 	unsigned long gen;
 	int err;
 
@@ -319,7 +320,7 @@ static int tess_tmpfile(struct mnt_idmap *idmap, struct inode *dir,
 	struct posix_acl *dflt = NULL, *acl = NULL;
 	struct tess_attr a;
 	struct inode *inode;
-	kgid_t gid = current_fsgid();
+	kgid_t gid = mapped_fsgid(idmap, i_user_ns(dir));
 	int err;
 
 	mode = (mode & ~S_IFMT) | S_IFREG;
@@ -333,7 +334,8 @@ static int tess_tmpfile(struct mnt_idmap *idmap, struct inode *dir,
 		goto release;
 	err = TESS_RUN(s, tess_fs_create_tmp(s->fs, dir->i_ino, mode,
 					     from_kuid(&init_user_ns,
-						       current_fsuid()),
+						       mapped_fsuid(idmap,
+								    i_user_ns(dir))),
 					     from_kgid(&init_user_ns, gid),
 					     tess_now(), &a));
 	tess_meta_end(s);
@@ -512,9 +514,11 @@ static int tess_symlink(struct mnt_idmap *idmap, struct inode *dir,
 					  d->d_name.len, target,
 					  strlen(target),
 					  from_kuid(&init_user_ns,
-						    current_fsuid()),
+						    mapped_fsuid(idmap,
+								 i_user_ns(dir))),
 					  from_kgid(&init_user_ns,
-						    current_fsgid()),
+						    mapped_fsgid(idmap,
+								 i_user_ns(dir))),
 					  tess_now(), &a));
 	if (!err)
 		err = TESS_RUN(s, tess_fs_getattr(s->fs, dir->i_ino, &pa));
@@ -631,11 +635,15 @@ static int tess_setattr(struct mnt_idmap *idmap, struct dentry *d,
 	}
 	if (ia->ia_valid & ATTR_UID) {
 		sa.valid |= TESS_SET_UID;
-		sa.uid = from_kuid(&init_user_ns, ia->ia_uid);
+		sa.uid = from_kuid(&init_user_ns,
+				   from_vfsuid(idmap, i_user_ns(inode),
+					       ia->ia_vfsuid));
 	}
 	if (ia->ia_valid & ATTR_GID) {
 		sa.valid |= TESS_SET_GID;
-		sa.gid = from_kgid(&init_user_ns, ia->ia_gid);
+		sa.gid = from_kgid(&init_user_ns,
+				   from_vfsgid(idmap, i_user_ns(inode),
+					       ia->ia_vfsgid));
 	}
 	if (ia->ia_valid & ATTR_ATIME) {
 		sa.valid |= TESS_SET_ATIME;
