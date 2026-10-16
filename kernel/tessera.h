@@ -167,6 +167,9 @@ struct tess_mount_counters {
  * and the execution of the I/O it queues (§E.3 rule 3).
  */
 struct tess_sb {
+	/* Free bytes at `free_at` (jiffies), for tess_write_space. */
+	atomic64_t free_est;
+	unsigned long free_at;
 	struct mutex lock;
 	unsigned int nofs;		/* memalloc_nofs_save() cookie, under lock */
 	struct tess_fs *fs;

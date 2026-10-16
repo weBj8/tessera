@@ -679,6 +679,64 @@ static ssize_t tess_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	return ret;
 }
 
+/* Blocks per core call of a range operation (bounds one transaction). */
+#define TESS_RANGE_CHUNK 64
+
+/*
+ * Space for a buffered write (or mmap store) of [pos, pos + len). Blocks
+ * are allocated at writeback, which cannot report ENOSPC to the writer:
+ * while the file system has more free space than this node's memory could
+ * hold dirty, nothing is done; below that, the write's holes are allocated
+ * now (as preallocated blocks, which writeback fills). Returns the bytes
+ * from pos that have space (len, or less at ENOSPC), or an error.
+ * Called with the inode locked and its range token held in XW.
+ */
+static ssize_t tess_write_space(struct inode *inode, loff_t pos, size_t len)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	u64 bs = s->block_size, b, last, n;
+	u64 low = (u64)totalram_pages() << PAGE_SHIFT;
+	bool single = false;
+	int err = 0;
+
+	if (!len)
+		return 0;
+	if (time_after(jiffies, READ_ONCE(s->free_at) + HZ / 4) ||
+	    (u64)atomic64_read(&s->free_est) < low) {
+		struct tess_statfs st;
+
+		tess_lock(s);
+		err = tess_fs_statfs(s->fs, &st);
+		tess_unlock(s);
+		if (err)
+			return err;
+		atomic64_set(&s->free_est, st.free_blocks * st.block_size);
+		WRITE_ONCE(s->free_at, jiffies);
+	}
+	if ((u64)atomic64_read(&s->free_est) >= low)
+		return len;
+	last = DIV_ROUND_UP(pos + len, bs);
+	for (b = pos / bs; b < last;) {
+		n = single ? 1 : min_t(u64, last - b, TESS_RANGE_CHUNK);
+		err = tess_meta_begin(s, TESS_MODE_XW);
+		if (err)
+			break;
+		err = TESS_RUN(s, tess_fs_alloc_range(s->fs, inode->i_ino, b, n));
+		tess_meta_end(s);
+		if (err == -ENOSPC && n > 1) {
+			/* Block by block for the part that fits. */
+			single = true;
+			continue;
+		}
+		if (err)
+			break;
+		b += n;
+	}
+	if (b * bs > (u64)pos)
+		return min_t(u64, len, b * bs - pos);
+	return err ? err : -ENOSPC;
+}
+
 static ssize_t tess_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
@@ -693,6 +751,15 @@ static ssize_t tess_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		ret = file_remove_privs(iocb->ki_filp);
 	if (!ret)
 		ret = file_update_time(iocb->ki_filp);
+	if (!ret && !(iocb->ki_flags & IOCB_DIRECT)) {
+		ssize_t room = tess_write_space(inode, iocb->ki_pos,
+						iov_iter_count(from));
+
+		if (room < 0)
+			ret = room;
+		else
+			iov_iter_truncate(from, room);
+	}
 	if (!ret)
 		ret = iocb->ki_flags & IOCB_DIRECT ? tess_dio(iocb, from, true)
 						   : generic_perform_write(iocb, from);
@@ -734,6 +801,16 @@ static vm_fault_t tess_page_mkwrite(struct vm_fault *vmf)
 	err = range_get(inode, TESS_MODE_XW);
 	if (err)
 		return vmf_error(err);
+	{
+		ssize_t room = tess_write_space(inode, folio_pos(page_folio(vmf->page)),
+						folio_size(page_folio(vmf->page)));
+
+		if (room <= 0) {
+			tess_tok_put(TESS_SB(inode->i_sb), TESS_KEY_RANGE,
+				     inode->i_ino);
+			return vmf_error(room ? room : -ENOSPC);
+		}
+	}
 	ret = filemap_page_mkwrite(vmf);
 	tess_tok_put(TESS_SB(inode->i_sb), TESS_KEY_RANGE, inode->i_ino);
 	return ret;
@@ -772,9 +849,6 @@ int tess_fsync(struct file *file, loff_t start, loff_t end,
 	tess_unlock(s);
 	return err;
 }
-
-/* Blocks per core call of a range operation (bounds one transaction). */
-#define TESS_RANGE_CHUNK 64
 
 /*
  * fallocate (§7.5): preallocation (zeroed blocks), PUNCH_HOLE and
