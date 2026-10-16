@@ -1194,6 +1194,23 @@ int32_t tess_fs_trim(struct tess_fs *f, uint64_t ino, uint64_t from, uint64_t bu
 int32_t tess_fs_punch(struct tess_fs *f, uint64_t ino, uint64_t off, uint64_t len);
 
 /**
+ * Move the mapped blocks of `ino` in logical blocks `lo..hi` by `delta`
+ * blocks, at most `budget` per call (collapse/insert range, see
+ * `Fs::shift_blocks`). `*next` is the bound for the next call, or
+ * `u64::MAX` once done.
+ *
+ * # Safety
+ * `f` must be live; `next` writable.
+ */
+int32_t tess_fs_shift_blocks(struct tess_fs *f,
+                             uint64_t ino,
+                             uint64_t lo,
+                             uint64_t hi,
+                             int64_t delta,
+                             uint32_t budget,
+                             uint64_t *next);
+
+/**
  * The first mapped block (`data`) or hole at or after logical block
  * `from`, in `*out`; `-ENXIO` if no data follows.
  *

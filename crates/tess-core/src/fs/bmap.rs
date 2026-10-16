@@ -41,6 +41,9 @@ pub enum Create {
     /// unwritten, without zeroing it. Reads see zeroes until the first
     /// write ([`Create::Data`]) zeroes it and clears the flag.
     Unwritten,
+    /// Put this pointer into the hole (a block moved within its file:
+    /// collapse and insert range). Fails with `Corrupt` if not a hole.
+    Place(BlockPtr),
 }
 
 /// Where the pointer to a block lives.
@@ -352,6 +355,18 @@ impl Ctx<'_> {
             first += slot as u64 * s(level - 1)?;
             ptr = child;
         }
+        if let Create::Place(given) = create {
+            if !ptr.is_hole() {
+                return Err(FsError::Corrupt);
+            }
+            self.set_ptr(ino, d.generation, at, &given)?;
+            self.add_nsub(ino, true)?;
+            return Ok(Some(Mapped {
+                addr: given.addr[0],
+                new: false,
+                unwritten: given.flags & ptr_flags::UNWRITTEN != 0,
+            }));
+        }
         if !ptr.is_hole() {
             let unwritten = ptr.flags & ptr_flags::UNWRITTEN != 0;
             if unwritten && matches!(create, Create::Data | Create::Meta) {
@@ -391,7 +406,7 @@ impl Ctx<'_> {
         match create {
             Create::Data => self.zero_block(a)?,
             Create::Unwritten => p.flags |= ptr_flags::UNWRITTEN,
-            Create::Meta | Create::No => {}
+            Create::Meta | Create::No | Create::Place(_) => {}
         }
         self.set_ptr(ino, d.generation, at, &p)?;
         self.add_nsub(ino, true)?;
@@ -450,6 +465,17 @@ impl Ctx<'_> {
         let new = f(&ptr)?;
         self.set_ptr(ino, d.generation, at, &new)?;
         Ok(Some(ptr))
+    }
+
+    /// Move the pointer of mapped block `from` of `ino` to the hole at
+    /// `to` (collapse/insert range): the data block itself stays.
+    pub(crate) fn move_block(&mut self, ino: u64, from: u64, to: u64) -> Result<(), FsError> {
+        let Some(p) = self.remap(ino, from, |_| Ok(BlockPtr::NULL))? else {
+            return Err(FsError::Corrupt);
+        };
+        self.add_nsub(ino, false)?;
+        self.bmap(ino, to, Create::Place(p))?;
+        Ok(())
     }
 
     /// The pool data blocks of `d` go to: its own if that pool still has

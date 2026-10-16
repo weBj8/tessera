@@ -782,6 +782,97 @@ int tess_fsync(struct file *file, loff_t start, loff_t end,
  * core frees whole blocks and zeroes the covered parts of partial ones on
  * disk, then the page cache of the range is dropped.
  */
+/*
+ * FALLOC_FL_COLLAPSE_RANGE / INSERT_RANGE (§9.5): whole blocks only. The
+ * blocks past the range move by its length (their pointers, not their
+ * data), budgeted per transaction; a crash in the middle leaves the file
+ * partly shifted (G28). Called with the range token in XW, the inode
+ * locked and the mapping's invalidate lock held.
+ */
+static int tess_shift_range(struct inode *inode, int mode, loff_t off,
+			    loff_t len)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	u64 bs = s->block_size, b = off / bs, n = len / bs, bound;
+	loff_t size = i_size_read(inode), nsize;
+	struct tess_setattr sa = { 0 };
+	struct tess_attr a;
+	bool collapse = mode & FALLOC_FL_COLLAPSE_RANGE;
+	int err;
+
+	if (off % bs || len % bs || !len)
+		return -EINVAL;
+	if (collapse ? off + len >= size : off >= size)
+		return -EINVAL;
+	if (!collapse && (len > inode->i_sb->s_maxbytes ||
+			  size > inode->i_sb->s_maxbytes - len))
+		return -EFBIG;
+	err = filemap_write_and_wait_range(inode->i_mapping, off, LLONG_MAX);
+	if (err)
+		return err;
+	truncate_pagecache(inode, off);
+	if (collapse) {
+		/* Free the collapsed blocks, then move the rest down. */
+		loff_t pos, next;
+
+		for (pos = off; !err && pos < off + len; pos = next) {
+			next = min_t(loff_t, off + len,
+				     pos + TESS_RANGE_CHUNK * bs);
+			err = tess_meta_begin(s, TESS_MODE_XW);
+			if (err)
+				break;
+			err = TESS_RUN(s, tess_fs_punch(s->fs, inode->i_ino, pos,
+							next - pos));
+			tess_meta_end(s);
+		}
+	}
+	/* Collapse: blocks from `bound` up move down; insert: blocks from
+	 * `b` below `bound` move up. Each call returns the next bound,
+	 * U64_MAX once done. */
+	bound = collapse ? b + n : U64_MAX;
+	while (!err) {
+		u64 next = U64_MAX;
+
+		err = tess_meta_begin(s, TESS_MODE_XW);
+		if (err)
+			break;
+		err = TESS_RUN(s, collapse ?
+			tess_fs_shift_blocks(s->fs, inode->i_ino, bound, U64_MAX,
+					     -(s64)n, TESS_RANGE_CHUNK, &next) :
+			tess_fs_shift_blocks(s->fs, inode->i_ino, b, bound,
+					     (s64)n, TESS_RANGE_CHUNK, &next));
+		tess_meta_end(s);
+		if (next == U64_MAX)
+			break;
+		bound = next;
+	}
+	if (err)
+		return err;
+	nsize = collapse ? size - len : size + len;
+	sa.valid = TESS_SET_SIZE | TESS_SET_TRUNC | TESS_SET_MTIME |
+		   TESS_SET_CTIME;
+	sa.size = nsize;
+	{
+		struct timespec64 now = inode_set_ctime_current(inode);
+
+		sa.mtime.sec = now.tv_sec;
+		sa.mtime.nsec = now.tv_nsec;
+		sa.ctime = sa.mtime;
+	}
+	err = tess_meta_begin(s, TESS_MODE_XW);
+	if (err)
+		return err;
+	err = TESS_RUN(s, tess_fs_setattr(s->fs, inode->i_ino, &sa, tess_now(),
+					  &a));
+	tess_meta_end(s);
+	if (err)
+		return err;
+	i_size_write(inode, nsize);
+	inode_set_mtime_to_ts(inode, inode_get_ctime(inode));
+	tess_inode_set_attr(inode, &a);
+	return 0;
+}
+
 static long tess_fallocate(struct file *file, int mode, loff_t off,
 			   loff_t len)
 {
@@ -793,14 +884,19 @@ static long tess_fallocate(struct file *file, int mode, loff_t off,
 	int err;
 
 	if (mode & ~(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE |
-		     FALLOC_FL_ZERO_RANGE))
+		     FALLOC_FL_ZERO_RANGE | FALLOC_FL_COLLAPSE_RANGE |
+		     FALLOC_FL_INSERT_RANGE))
 		return -EOPNOTSUPP;
+	if ((mode & (FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_INSERT_RANGE)) &&
+	    (mode & ~(FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_INSERT_RANGE)))
+		return -EINVAL;
 	if (!S_ISREG(inode->i_mode))
 		return -ENODEV;
 	if (check_add_overflow(off, len, &end) || end > inode->i_sb->s_maxbytes)
 		return -EFBIG;
 	/* RLIMIT_FSIZE (SIGXFSZ) when the size would grow. */
-	if (!(mode & (FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE))) {
+	if (!(mode & (FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE |
+		      FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_INSERT_RANGE))) {
 		err = inode_newsize_ok(inode, end);
 		if (err)
 			return err;
@@ -813,6 +909,15 @@ static long tess_fallocate(struct file *file, int mode, loff_t off,
 	if (err)
 		goto out;
 	filemap_invalidate_lock(mapping);
+	if (mode & (FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_INSERT_RANGE)) {
+		if (mode & FALLOC_FL_INSERT_RANGE) {
+			err = inode_newsize_ok(inode, i_size_read(inode) + len);
+			if (err)
+				goto unlock;
+		}
+		err = tess_shift_range(inode, mode, off, len);
+		goto unlock;
+	}
 	if (mode & (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE)) {
 		err = filemap_write_and_wait_range(mapping, off, end - 1);
 		for (pos = off; !err && pos < end; pos = next) {
@@ -842,6 +947,7 @@ static long tess_fallocate(struct file *file, int mode, loff_t off,
 		    end > i_size_read(inode))
 			i_size_write(inode, end);
 	}
+unlock:
 	filemap_invalidate_unlock(mapping);
 	mark_inode_dirty(inode);
 out:

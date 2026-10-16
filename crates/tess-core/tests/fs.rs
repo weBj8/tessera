@@ -2034,3 +2034,67 @@ fn directory_shrinks_when_names_go() {
     let r = drive(&mut fs, &mut d, |f| f.fsck(false)).unwrap();
     assert!(r.problems.is_empty(), "{r:?}");
 }
+
+/// Collapse and insert range move block pointers (the data stays where it
+/// is): the file reads as the shifted model, holes included, through
+/// several budgeted calls and after a remount; fsck finds nothing.
+#[test]
+fn collapse_and_insert_range() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG).unwrap();
+    let bs = fs.block_size() as usize;
+    let n = 40;
+    let mut model: Vec<u8> = (0..n * bs).map(|i| (i / bs) as u8 ^ (i as u8)).collect();
+    write_file(&mut fs, &mut d, f, &model);
+    let shift = |fs: &mut Fs, d: &mut Disks, lo: u64, delta: i64| {
+        let mut b = Some(if delta < 0 { lo } else { u64::MAX });
+        let mut calls = 0;
+        while let Some(x) = b {
+            let (l, h) = if delta < 0 { (x, u64::MAX) } else { (lo, x) };
+            b = drive(fs, d, |y| y.shift_blocks(f, l, h, delta, 7)).unwrap();
+            calls += 1;
+        }
+        calls
+    };
+    let set_size = |fs: &mut Fs, d: &mut Disks, size: u64| {
+        drive(fs, d, |y| {
+            y.setattr(
+                f,
+                SetAttr {
+                    size: Some(size),
+                    truncate: true,
+                    ..SetAttr::default()
+                },
+                now(),
+            )
+        })
+        .unwrap();
+    };
+    // Collapse blocks 5..13.
+    let (off, len) = (5 * bs, 8 * bs);
+    drive(&mut fs, &mut d, |y| y.punch(f, off as u64, len as u64)).unwrap();
+    assert!(shift(&mut fs, &mut d, 13, -8) > 1, "budget not honoured");
+    model.drain(off..off + len);
+    set_size(&mut fs, &mut d, model.len() as u64);
+    assert_eq!(read_file(&mut fs, &mut d, f), model);
+    // Insert 3 blocks of hole at block 2.
+    assert!(shift(&mut fs, &mut d, 2, 3) > 1);
+    let at = 2 * bs;
+    model.splice(at..at, vec![0; 3 * bs]);
+    set_size(&mut fs, &mut d, model.len() as u64);
+    assert_eq!(read_file(&mut fs, &mut d, f), model);
+    for b in 2..5 {
+        assert!(
+            drive(&mut fs, &mut d, |y| y.map(f, b, false))
+                .unwrap()
+                .is_none()
+        );
+    }
+    sync(&mut fs, &mut d);
+    let mut fs = d.mount(id, 0);
+    assert_eq!(read_file(&mut fs, &mut d, f), model);
+    let r = drive(&mut fs, &mut d, |y| y.fsck(false)).unwrap();
+    assert!(r.problems.is_empty(), "{r:?}");
+}

@@ -935,7 +935,7 @@ struct RegionStats {
 
 - `fallocate(mode=0)` allocates full blocks with `UNWRITTEN` set.
 - `FALLOC_FL_PUNCH_HOLE` and `ZERO_RANGE` take `Inode(xw)` and the covering byte range, free or flag blocks, and journal.
-- Implemented: preallocation, `PUNCH_HOLE` and `ZERO_RANGE`, in chunks of 64 blocks per transaction (`kernel/vfs/file.c`). Preallocated blocks are flagged `UNWRITTEN` in their `BlockPtr` (`Create::Unwritten`): reads, readahead and direct reads see a hole, fiemap reports `FIEMAP_EXTENT_UNWRITTEN`, and the first write zeroes the block and clears the flag in the same transaction (`Create::Data`). `ZERO_RANGE` frees and preallocates, so it writes nothing. `SEEK_DATA`/`SEEK_HOLE` and FIEMAP walk the block map a subtree at a time (`Ctx::next_mapped`).
+- Implemented: preallocation, `PUNCH_HOLE` and `ZERO_RANGE`, in chunks of 64 blocks per transaction (`kernel/vfs/file.c`). Preallocated blocks are flagged `UNWRITTEN` in their `BlockPtr` (`Create::Unwritten`): reads, readahead and direct reads see a hole, fiemap reports `FIEMAP_EXTENT_UNWRITTEN`, and the first write zeroes the block and clears the flag in the same transaction (`Create::Data`). `ZERO_RANGE` frees and preallocates, so it writes nothing. `COLLAPSE_RANGE` and `INSERT_RANGE` (whole 64 KiB blocks) move block pointers, not data (`Fs::shift_blocks`, `Create::Place`): collapse frees the range and moves later blocks down from the lowest, insert moves them up from the highest, so every target is a hole; 64 blocks per transaction. `SEEK_DATA`/`SEEK_HOLE` and FIEMAP walk the block map a subtree at a time (`Ctx::next_mapped`).
 - Writeback of sequential files preallocates ahead in units of `writeBehindBlocks` (default 4 × number of disks in pool) to keep stripes contiguous.
 
 ### 9.6 ENOSPC

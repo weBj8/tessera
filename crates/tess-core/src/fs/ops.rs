@@ -1458,6 +1458,49 @@ impl Fs {
     /// blocks in the range are freed, the covered parts of partial blocks
     /// are zeroed on disk. Dirty cached data of the range must have been
     /// written back first.
+    /// Move the mapped blocks of regular file `ino` in logical blocks
+    /// `lo..hi` by `delta` blocks (collapse range: down, insert range: up),
+    /// at most `budget` of them per call: downward from the lowest,
+    /// upward from the highest, so every target is a hole. Returns the
+    /// bound to call again with (the next `lo` going down, the next `hi`
+    /// going up), or `None` once every block in the range moved. The
+    /// caller freed the target range of a collapse first.
+    pub fn shift_blocks(
+        &mut self,
+        ino: u64,
+        lo: u64,
+        hi: u64,
+        delta: i64,
+        budget: usize,
+    ) -> Result<Option<u64>, FsError> {
+        self.ready()?;
+        self.run(|c| {
+            let d = c.inode(ino)?;
+            if d.mode & mode::S_IFMT != mode::S_IFREG || delta == 0 || budget == 0 {
+                return Err(FsError::Inval);
+            }
+            c.need(
+                tess_proto::types::TokenKey::InodeObj { ino },
+                tess_proto::types::Mode::Xw,
+            )?;
+            let v = c.mapped_logicals(ino, lo, hi)?;
+            let take = v.len().min(budget);
+            let moved: Vec<u64> = if delta < 0 {
+                v.iter().take(take).copied().collect()
+            } else {
+                v.iter().rev().take(take).copied().collect()
+            };
+            for l in &moved {
+                let to = l.checked_add_signed(delta).ok_or(FsError::Inval)?;
+                c.move_block(ino, *l, to)?;
+            }
+            if take == v.len() {
+                return Ok(None);
+            }
+            Ok(moved.last().map(|l| if delta < 0 { l + 1 } else { *l }))
+        })
+    }
+
     pub fn punch(&mut self, ino: u64, off: u64, len: u64) -> Result<(), FsError> {
         self.ready()?;
         let end = off.checked_add(len).ok_or(FsError::Inval)?;

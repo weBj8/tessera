@@ -1818,6 +1818,35 @@ pub unsafe extern "C" fn tess_fs_punch(f: *mut tess_fs, ino: u64, off: u64, len:
     result(f.fs().and_then(|x| x.punch(ino, off, len)), |_| ())
 }
 
+/// Move the mapped blocks of `ino` in logical blocks `lo..hi` by `delta`
+/// blocks, at most `budget` per call (collapse/insert range, see
+/// `Fs::shift_blocks`). `*next` is the bound for the next call, or
+/// `u64::MAX` once done.
+///
+/// # Safety
+/// `f` must be live; `next` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_shift_blocks(
+    f: *mut tess_fs,
+    ino: u64,
+    lo: u64,
+    hi: u64,
+    delta: i64,
+    budget: u32,
+    next: *mut u64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    result(
+        f.fs()
+            .and_then(|x| x.shift_blocks(ino, lo, hi, delta, budget as usize)),
+        // SAFETY: caller contract.
+        |n| unsafe { put(next, n.unwrap_or(u64::MAX)) },
+    )
+}
+
 /// The first mapped block (`data`) or hole at or after logical block
 /// `from`, in `*out`; `-ENXIO` if no data follows.
 ///
