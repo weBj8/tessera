@@ -31,6 +31,8 @@ enum {
 	TESS_CMD_ADD_DISK,
 	TESS_CMD_SCRUB,
 	TESS_CMD_METRICS,
+	TESS_CMD_JOB_STEP,
+	TESS_CMD_DISK_STATE,
 };
 
 enum {
@@ -155,6 +157,98 @@ static int tess_resync_cmd(struct sk_buff *skb, struct genl_info *info)
 	}
 	genlmsg_end(msg, hdr);
 	return genlmsg_reply(msg, info);
+}
+
+/* Reply to `info` with blob `out` of `n` bytes (`n` < 0: an error). */
+static int reply_blob(struct genl_info *info, u8 cmd, const u8 *out, int n)
+{
+	struct sk_buff *msg;
+	void *hdr;
+
+	if (n < 0)
+		return n;
+	msg = genlmsg_new(nla_total_size(n), GFP_KERNEL);
+	if (!msg)
+		return -ENOMEM;
+	hdr = genlmsg_put_reply(msg, info, &tess_family, 0, cmd);
+	if (!hdr || nla_put(msg, TESS_A_BLOB, n, out)) {
+		nlmsg_free(msg);
+		return -ENOMEM;
+	}
+	genlmsg_end(msg, hdr);
+	return genlmsg_reply(msg, info);
+}
+
+/* One chunk of a parallel admin job on a file system mounted here. */
+static int tess_job_step_cmd(struct sk_buff *skb, struct genl_info *info)
+{
+	struct nlattr *a = info->attrs[TESS_A_BLOB];
+	char name[TESS_MAX_FS_NAME];
+	struct tess_job_req q;
+	u64 inodes = 0, moved = 0, max_ino;
+	struct tess_sb *s;
+	size_t name_len;
+	u8 out[64];
+	int err;
+
+	if (!a)
+		return -EINVAL;
+	err = tess_job_step_parse(nla_data(a), nla_len(a), name, sizeof(name),
+				  &name_len, &q);
+	if (err)
+		return err;
+	s = tess_mount_get_by_name(name, name_len);
+	if (!s)
+		return -ENOENT;
+	err = tess_job_run(s, &q, &inodes, &moved);
+	tess_lock(s);
+	max_ino = tess_fs_max_ino(s->fs);
+	tess_unlock(s);
+	tess_mount_put(s);
+	if (err)
+		return err;
+	return reply_blob(info, TESS_CMD_JOB_STEP, out,
+			  tess_job_step_done(inodes, moved, max_ino, out,
+					     sizeof(out)));
+}
+
+/*
+ * Change a disk's state (§19.3) on a file system mounted here: under the
+ * barrier token in XW, so every node re-reads the disk table first.
+ */
+static int tess_disk_state_cmd(struct sk_buff *skb, struct genl_info *info)
+{
+	struct nlattr *a = info->attrs[TESS_A_BLOB];
+	char name[TESS_MAX_FS_NAME];
+	u32 index, status;
+	struct tess_sb *s;
+	size_t name_len;
+	u64 used = 0;
+	u8 out[32];
+	int err;
+
+	if (!a)
+		return -EINVAL;
+	err = tess_disk_state_parse(nla_data(a), nla_len(a), name,
+				    sizeof(name), &name_len, &index, &status);
+	if (err)
+		return err;
+	s = tess_mount_get_by_name(name, name_len);
+	if (!s)
+		return -ENOENT;
+	err = tess_meta_begin(s, TESS_MODE_XW);
+	if (!err) {
+		err = TESS_RUN(s, tess_fs_set_disk_status(s->fs, index, status,
+							  &used));
+		tess_meta_end(s);
+	}
+	tess_mount_put(s);
+	pr_info("tessera: disk %u state %u: %d, %llu blocks in use\n", index,
+		status, err, used);
+	if (err)
+		return err;
+	return reply_blob(info, TESS_CMD_DISK_STATE, out,
+			  tess_disk_state_done(used, out, sizeof(out)));
 }
 
 /* Scrub a file system mounted here (§19.7). */
@@ -677,6 +771,16 @@ static const struct genl_small_ops tess_ops[] = {
 		.doit = tess_metrics_cmd,
 		.flags = GENL_ADMIN_PERM,
 	},
+	{
+		.cmd = TESS_CMD_JOB_STEP,
+		.doit = tess_job_step_cmd,
+		.flags = GENL_ADMIN_PERM,
+	},
+	{
+		.cmd = TESS_CMD_DISK_STATE,
+		.doit = tess_disk_state_cmd,
+		.flags = GENL_ADMIN_PERM,
+	},
 };
 
 static struct genl_family tess_family = {
@@ -691,7 +795,7 @@ static struct genl_family tess_family = {
 	.parallel_ops = true,
 	.small_ops = tess_ops,
 	.n_small_ops = ARRAY_SIZE(tess_ops),
-	.resv_start_op = TESS_CMD_METRICS + 1,
+	.resv_start_op = TESS_CMD_DISK_STATE + 1,
 };
 
 int tess_genl_init(void)

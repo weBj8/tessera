@@ -47,6 +47,8 @@ pub mod genl {
     pub const CMD_ADD_DISK: u8 = 12;
     pub const CMD_SCRUB: u8 = 13;
     pub const CMD_METRICS: u8 = 14;
+    pub const CMD_JOB_STEP: u8 = 15;
+    pub const CMD_DISK_STATE: u8 = 16;
     /// The single attribute carrying a Wire-encoded body.
     pub const ATTR_BLOB: u16 = 1;
 }
@@ -204,6 +206,9 @@ pub mod disk_state {
     pub const DOWN: u8 = 1;
     /// Written, not read: being resynchronized from its mirrors.
     pub const RECOVERING: u8 = 2;
+    /// Removed from the file system (`tess fs remove-disk`): holds no
+    /// blocks, never opened.
+    pub const REMOVED: u8 = 3;
 }
 
 /// Most mirror copies of one disk (§10.6).
@@ -308,7 +313,7 @@ fn disks_ok(disks: &[MountDisk]) -> bool {
         };
         if !next
             || d.member >= MAX_MIRRORS
-            || d.state > disk_state::RECOVERING
+            || d.state > disk_state::REMOVED
             || d.dev.0.len() > MAX_DEV_PATH
             || d.dev.0.contains(&0)
             || (d.dev.0.is_empty() && d.server == 0)
@@ -470,6 +475,58 @@ pub struct ScrubDone {
     pub read_errors: u64,
     pub mismatches: u64,
     pub repaired: u64,
+}
+
+/// `JobStep.kind` values (§19.3).
+pub mod job_kind {
+    /// Spread every file's blocks over the `Ready` data disks of its pool.
+    pub const RESTRIPE: u8 = 0;
+    /// Move every block off disk `arg` (an `Emptying` disk).
+    pub const EMPTY_DISK: u8 = 1;
+    /// Move every file's data to pool `arg`.
+    pub const MIGRATE: u8 = 2;
+}
+
+/// One chunk of a parallel admin job (`JOB_STEP`, §19.3): process the
+/// inodes `from_ino..to_ino` of file system `fs_name`, mounted on this
+/// node. Idempotent.
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct JobStep {
+    pub fs_name: Bytes,
+    pub kind: u8,
+    pub arg: u32,
+    pub from_ino: u64,
+    pub to_ino: u64,
+}
+
+/// Reply to `JOB_STEP`.
+#[derive(Wire, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct JobStepDone {
+    /// Inodes of the chunk visited.
+    pub inodes: u64,
+    /// Blocks moved.
+    pub moved: u64,
+    /// One past the largest possible inode number: chunks end there.
+    pub max_ino: u64,
+}
+
+/// Change the state of disk `index` of file system `fs_name`, mounted on
+/// this node (`DISK_STATE`, §19.3): `status` is a `DiskStatus`.
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct DiskState {
+    pub fs_name: Bytes,
+    pub index: u32,
+    pub status: u8,
+}
+
+/// Reply to `DISK_STATE`: blocks still in use on the disk.
+#[derive(Wire, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct DiskStateDone {
+    pub used_blocks: u64,
 }
 
 /// Check file system `fs_name` (`FSCK`, §19.7). It must be unmounted on

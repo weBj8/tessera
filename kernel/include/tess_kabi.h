@@ -200,6 +200,8 @@
 
 #define TESS_DISK_RECOVERING 2
 
+#define TESS_DISK_REMOVED 3
+
 /**
  * Most mirror members of a disk.
  */
@@ -238,6 +240,15 @@
  * [`TESS_NEED_IO`]).
  */
 #define TESS_RENAME_REPLACED 2
+
+/**
+ * `JobStep.kind` values, also the move kinds of [`tess_fs_move_alloc`].
+ */
+#define TESS_JOB_RESTRIPE 0
+
+#define TESS_JOB_EMPTY_DISK 1
+
+#define TESS_JOB_MIGRATE 2
 
 /**
  * [`tess_fs_tok_pin`] results.
@@ -450,6 +461,16 @@ struct tess_counters {
   uint64_t tok_acquires;
   uint64_t tok_acquire_ns;
   uint64_t tok_revokes;
+};
+
+/**
+ * A job chunk request, for the C side.
+ */
+struct tess_job_req {
+  uint32_t kind;
+  uint32_t arg;
+  uint64_t from_ino;
+  uint64_t to_ino;
 };
 
 /**
@@ -988,35 +1009,66 @@ int32_t tess_fs_map(struct tess_fs *f,
 int32_t tess_fs_alloc_range(struct tess_fs *f, uint64_t ino, uint64_t first, uint64_t count);
 
 /**
- * Pool migration step 1 ([`Fs::migrate_alloc`](tess_core::fs::Fs)): up
- * to `max` blocks from `first` into `out` (`*n` of them to copy),
- * `*next` where to continue, `*more` whether to.
+ * Moving data blocks step 1 ([`Fs::move_alloc`](tess_core::fs::Fs);
+ * `kind`/`arg` as `JobStep`): up to `max` blocks from `first` into `out`
+ * (`*n` of them to copy), `*next` where to continue, `*more` whether to.
  *
  * # Safety
  * `f` must be live; `out` writable for `max` entries; `n`, `next` and
  * `more` writable.
  */
-int32_t tess_fs_migrate_alloc(struct tess_fs *f,
-                              uint64_t ino,
-                              uint64_t first,
-                              uint32_t pool,
-                              struct tess_migrate *out,
-                              uint32_t max,
-                              uint32_t *n,
-                              uint64_t *next,
-                              bool *more);
+int32_t tess_fs_move_alloc(struct tess_fs *f,
+                           uint64_t ino,
+                           uint64_t first,
+                           uint32_t kind,
+                           uint32_t arg,
+                           struct tess_migrate *out,
+                           uint32_t max,
+                           uint32_t *n,
+                           uint64_t *next,
+                           bool *more);
 
 /**
- * Pool migration step 2: switch the `n` copied blocks in `moved`.
+ * Moving data blocks step 2: switch the `n` copied blocks in `moved`.
  *
  * # Safety
  * `f` must be live; `moved` readable for `n` entries.
  */
-int32_t tess_fs_migrate_switch(struct tess_fs *f,
-                               uint64_t ino,
-                               uint32_t pool,
-                               const struct tess_migrate *moved,
-                               uint32_t n);
+int32_t tess_fs_move_switch(struct tess_fs *f,
+                            uint64_t ino,
+                            uint32_t kind,
+                            uint32_t arg,
+                            const struct tess_migrate *moved,
+                            uint32_t n);
+
+/**
+ * Allocated user inodes from `from`, at most `max`, into `out`.
+ *
+ * # Safety
+ * `f` must be live; `out` writable for `max` entries; `n` writable.
+ */
+int32_t tess_fs_inodes_from(struct tess_fs *f,
+                            uint64_t from,
+                            uint64_t *out,
+                            uint32_t max,
+                            uint32_t *n);
+
+/**
+ * One past the largest inode number of the file system.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint64_t tess_fs_max_ino(struct tess_fs *f);
+
+/**
+ * Set the state of disk `index` (a `DiskStatus`); `*used` gets the
+ * blocks still in use on it.
+ *
+ * # Safety
+ * `f` must be live; `used` writable.
+ */
+int32_t tess_fs_set_disk_status(struct tess_fs *f, uint32_t index, uint32_t status, uint64_t *used);
 
 /**
  * Storage pool of file `ino`.
@@ -1629,6 +1681,53 @@ void tess_metrics_add(struct tess_metrics *m, struct tess_fs *f, const struct te
  * `m` from [`tess_metrics_new`] (consumed); `out` writable for `cap`.
  */
 int32_t tess_metrics_finish(struct tess_metrics *m, uint8_t *out, size_t cap);
+
+/**
+ * Decode a `JobStep` request (name as for [`tess_resync_parse`]).
+ *
+ * # Safety
+ * `blob` readable for `len`; outputs writable.
+ */
+int32_t tess_job_step_parse(const uint8_t *blob,
+                            size_t len,
+                            uint8_t *name,
+                            size_t cap,
+                            size_t *name_len,
+                            struct tess_job_req *q);
+
+/**
+ * Encode a `JobStepDone` reply; returns its length.
+ *
+ * # Safety
+ * `out` writable for `cap` bytes.
+ */
+int32_t tess_job_step_done(uint64_t inodes,
+                           uint64_t moved,
+                           uint64_t max_ino,
+                           uint8_t *out,
+                           size_t cap);
+
+/**
+ * Decode a `DiskState` request (name as for [`tess_resync_parse`]).
+ *
+ * # Safety
+ * `blob` readable for `len`; outputs writable.
+ */
+int32_t tess_disk_state_parse(const uint8_t *blob,
+                              size_t len,
+                              uint8_t *name,
+                              size_t cap,
+                              size_t *name_len,
+                              uint32_t *index,
+                              uint32_t *status);
+
+/**
+ * Encode a `DiskStateDone` reply; returns its length.
+ *
+ * # Safety
+ * `out` writable for `cap` bytes.
+ */
+int32_t tess_disk_state_done(uint64_t used, uint8_t *out, size_t cap);
 
 #if defined(TESS_KERNEL)
 /**

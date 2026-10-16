@@ -61,6 +61,22 @@ enum Cmd {
     /// Counters of this node and its mounts (§21.1); the same as
     /// tesserad's Prometheus endpoint (`:9273/metrics`).
     Metrics,
+    /// Parallel admin jobs (§19.3).
+    #[command(subcommand)]
+    Job(JobCmdCli),
+}
+
+#[derive(Subcommand)]
+enum JobCmdCli {
+    /// Jobs with their progress.
+    List,
+    /// Wait until a job ends; exit status 1 unless it is done.
+    Wait {
+        id: u64,
+    },
+    Cancel {
+        id: u64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -185,6 +201,28 @@ enum FsCmd {
     /// without mounting it (for `mount -t tessera NAME DIR`, which the
     /// mount.tessera helper runs after this).
     Prepare { name: String },
+    /// Spread every file's data over the disks of its pool (§19.3), run
+    /// as a job by the nodes that mount the file system.
+    Restripe {
+        name: String,
+        /// Return once the job is submitted.
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Move every file's data to a pool (§18.4), as a job.
+    Migrate {
+        name: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Remove a data disk (named by its first NSD) while the file system
+    /// stays in use (§19.3): new blocks stop going to it, a job moves its
+    /// blocks to the other disks of its pool, then it leaves the file
+    /// system and its NSDs are free. Run on a node that mounts the file
+    /// system.
+    RemoveDisk { name: String, disk: String },
     /// Check a file system unmounted on every node (§19.7); exit status 1
     /// if problems remain.
     Fsck {
@@ -573,6 +611,7 @@ fn run(cli: Cli) -> Res {
                 pools,
                 default_pool,
                 policy: String::new(),
+                removed: Vec::new(),
             };
             // Validate before touching any disk. The local module reaches
             // remote disks through their servers, which must already
@@ -806,6 +845,104 @@ fn run(cli: Cli) -> Res {
                 );
             }
         }
+        Cmd::Fs(FsCmd::Restripe { name, no_wait }) => {
+            let id = job_submit(&api, &name, tess_proto::ctl::job_kind::RESTRIPE, 0)?;
+            println!("restripe of {name}: job {id}");
+            if !no_wait {
+                job_wait(&api, id)?;
+            }
+        }
+        Cmd::Fs(FsCmd::Migrate { name, to, no_wait }) => {
+            let c = api.require()?;
+            let f = c
+                .filesystems
+                .iter()
+                .find(|f| f.name == name)
+                .ok_or("no such file system")?;
+            let pool = f.pool_id(&to).ok_or("no such pool")?;
+            let id = job_submit(
+                &api,
+                &name,
+                tess_proto::ctl::job_kind::MIGRATE,
+                u32::from(pool),
+            )?;
+            println!("migration of {name} to {to}: job {id}");
+            if !no_wait {
+                job_wait(&api, id)?;
+            }
+        }
+        Cmd::Fs(FsCmd::RemoveDisk { name, disk }) => {
+            use tess_format::desc::DiskStatus;
+            let c = api.require()?;
+            let f = c
+                .filesystems
+                .iter()
+                .find(|f| f.name == name)
+                .ok_or("no such file system")?;
+            let index = f
+                .groups()
+                .iter()
+                .enumerate()
+                .find(|(i, g)| g.first() == Some(&disk.as_str()) && !f.is_removed(i + 1))
+                .map(|(i, _)| i as u32 + 1)
+                .ok_or_else(|| format!("{disk} is not a disk of {name}"))?;
+            let m = Module::open()?;
+            let state = |st: DiskStatus| {
+                m.disk_state(&tess_proto::ctl::DiskState {
+                    fs_name: tess_proto::wire::Bytes(name.clone().into_bytes()),
+                    index,
+                    status: st as u8,
+                })
+                .map_err(|e| format!("disk {index}: {e} (is {name} mounted here?)"))
+            };
+            let used = state(DiskStatus::Emptying)?.used_blocks;
+            println!("disk {index} ({disk}) emptying: {used} blocks to move");
+            if used > 0 {
+                let id = job_submit(&api, &name, tess_proto::ctl::job_kind::EMPTY_DISK, index)?;
+                println!("job {id}");
+                job_wait(&api, id)?;
+            }
+            state(DiskStatus::Removed)?;
+            let (_, c) = api.update(|c| {
+                let f = c
+                    .filesystems
+                    .iter_mut()
+                    .find(|f| f.name == name)
+                    .ok_or("no such file system")?;
+                if !f.removed.contains(&index) {
+                    f.removed.push(index);
+                }
+                Ok(())
+            })?;
+            println!("removed {disk} from {name}, epoch {}", c.cluster.epoch);
+        }
+        Cmd::Job(JobCmdCli::List) => {
+            let c = api.require()?;
+            println!(
+                "{:>4}  {:<12} {:<10} {:<10} {:>7} {:>9} {:>9}  ERROR",
+                "ID", "FS", "KIND", "STATE", "CHUNKS", "INODES", "MOVED"
+            );
+            for j in &c.jobs {
+                println!(
+                    "{:>4}  {:<12} {:<10} {:<10} {:>7} {:>9} {:>9}  {}",
+                    j.id,
+                    j.fs,
+                    job_kind_name(j.kind),
+                    format!("{:?}", j.state).to_lowercase(),
+                    j.chunks_done,
+                    j.inodes,
+                    j.moved,
+                    j.error
+                );
+            }
+        }
+        Cmd::Job(JobCmdCli::Wait { id }) => job_wait(&api, id)?,
+        Cmd::Job(JobCmdCli::Cancel { id }) => {
+            match api.job(tesserad::proto::JobCmd::Cancel { id })? {
+                tesserad::proto::Response::JobOk { .. } => println!("cancelled job {id}"),
+                r => return Err(format!("unexpected reply {r:?}").into()),
+            }
+        }
         Cmd::Fs(FsCmd::Scrub { name, repair }) => {
             let r = Module::open()?.scrub(&tess_proto::ctl::Scrub {
                 fs_name: tess_proto::wire::Bytes(name.into_bytes()),
@@ -998,6 +1135,58 @@ fn fs_of(
         .ok_or("file system not configured")?
         .clone();
     Ok((dir, f))
+}
+
+fn job_kind_name(k: u8) -> &'static str {
+    match k {
+        tess_proto::ctl::job_kind::RESTRIPE => "restripe",
+        tess_proto::ctl::job_kind::EMPTY_DISK => "empty-disk",
+        tess_proto::ctl::job_kind::MIGRATE => "migrate",
+        _ => "?",
+    }
+}
+
+fn job_submit(
+    api: &tesserad::api::Client,
+    fs: &str,
+    kind: u8,
+    arg: u32,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    match api.job(tesserad::proto::JobCmd::Submit {
+        fs: tess_proto::wire::Bytes(fs.as_bytes().to_vec()),
+        kind,
+        arg,
+    })? {
+        tesserad::proto::Response::JobOk { id } => Ok(id),
+        r => Err(format!("unexpected reply {r:?}").into()),
+    }
+}
+
+/// Wait for job `id` to end, printing progress; an error unless done.
+fn job_wait(api: &tesserad::api::Client, id: u64) -> Result<(), Box<dyn std::error::Error>> {
+    use tesserad::config::JobState;
+    let mut last = String::new();
+    loop {
+        let c = api.require()?;
+        let j = c
+            .jobs
+            .iter()
+            .find(|j| j.id == id)
+            .ok_or_else(|| format!("no job {id}"))?;
+        let line = format!(
+            "job {id}: {:?}, {} chunks, {} inodes, {} blocks moved",
+            j.state, j.chunks_done, j.inodes, j.moved
+        );
+        if line != last {
+            println!("{line}");
+            last = line;
+        }
+        match j.state {
+            JobState::Running => std::thread::sleep(std::time::Duration::from_millis(500)),
+            JobState::Done => return Ok(()),
+            _ => return Err(format!("job {id} {:?}: {}", j.state, j.error).into()),
+        }
+    }
 }
 
 fn human(b: u64) -> String {

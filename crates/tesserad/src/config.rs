@@ -33,6 +33,211 @@ pub struct ClusterConfig {
     pub filesystems: Vec<FsConfig>,
     #[serde(default)]
     pub params: Params,
+    /// Parallel admin jobs (§19.3), newest last. Changed only by job
+    /// commands of the config store, which keep the epoch: a job's
+    /// progress is no configuration change.
+    #[serde(default, rename = "job", skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<Job>,
+}
+
+/// A parallel admin job (§19.3, C.8): a whole file system's inodes in
+/// chunks, claimed by the nodes that mount it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Job {
+    pub id: u64,
+    pub fs: String,
+    /// `job_kind` (restripe, empty-disk, migrate).
+    pub kind: u8,
+    pub arg: u32,
+    pub state: JobState,
+    /// Inodes per chunk.
+    pub chunk: u64,
+    /// First inode not handed out yet.
+    pub next_ino: u64,
+    /// One past the largest inode number, 0 until a chunk reported it.
+    pub max_ino: u64,
+    /// Chunks being processed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claims: Vec<Claim>,
+    /// Chunks to hand out again (their node failed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retry: Vec<(u64, u64)>,
+    pub chunks_done: u64,
+    pub inodes: u64,
+    pub moved: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JobState {
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claim {
+    pub node: u32,
+    pub from: u64,
+    pub to: u64,
+}
+
+/// Inodes per job chunk (§19.3).
+pub const JOB_CHUNK: u64 = 16_384;
+/// Finished jobs kept in the configuration.
+const JOBS_KEPT: usize = 32;
+
+/// A chunk handed to a node: `(job id, fs, kind, arg, from, to)`.
+pub type JobChunk = (u64, String, u8, u32, u64, u64);
+
+impl ClusterConfig {
+    /// Start a job; returns its id.
+    pub fn job_submit(&mut self, fs: &str, kind: u8, arg: u32) -> Result<u64, ConfigError> {
+        if !self.filesystems.iter().any(|f| f.name == fs) {
+            return Err(invalid(format!("no file system {fs}")));
+        }
+        if kind > tess_proto::ctl::job_kind::MIGRATE {
+            return Err(invalid("unknown job kind"));
+        }
+        if self
+            .jobs
+            .iter()
+            .any(|j| j.fs == fs && j.state == JobState::Running)
+        {
+            return Err(invalid(format!("a job is already running on {fs}")));
+        }
+        let id = self.jobs.iter().map(|j| j.id).max().unwrap_or(0) + 1;
+        self.jobs.push(Job {
+            id,
+            fs: fs.to_owned(),
+            kind,
+            arg,
+            state: JobState::Running,
+            chunk: JOB_CHUNK,
+            next_ino: 0,
+            max_ino: 0,
+            claims: Vec::new(),
+            retry: Vec::new(),
+            chunks_done: 0,
+            inodes: 0,
+            moved: 0,
+            error: String::new(),
+        });
+        while self.jobs.len() > JOBS_KEPT {
+            match self.jobs.iter().position(|j| j.state != JobState::Running) {
+                Some(i) => {
+                    self.jobs.remove(i);
+                }
+                None => break,
+            }
+        }
+        Ok(id)
+    }
+
+    /// Hand node `node`, which mounts `mounted`, a chunk of a running job.
+    /// Chunks of nodes declared failed are handed out again first.
+    pub fn job_claim(&mut self, node: u32, mounted: &[String]) -> Option<JobChunk> {
+        let down: BTreeSet<u32> = self.nodes.iter().filter(|n| n.down).map(|n| n.id).collect();
+        for j in &mut self.jobs {
+            if j.state != JobState::Running || !mounted.contains(&j.fs) {
+                continue;
+            }
+            let (lost, kept): (Vec<Claim>, Vec<Claim>) =
+                j.claims.iter().partition(|c| down.contains(&c.node));
+            j.claims = kept;
+            j.retry.extend(lost.iter().map(|c| (c.from, c.to)));
+            let range = if let Some(r) = j.retry.pop() {
+                r
+            } else if j.max_ino == 0 && !j.claims.is_empty() && j.chunks_done == 0 {
+                // The size is known once the first chunk is done.
+                continue;
+            } else if j.max_ino == 0 || j.next_ino < j.max_ino {
+                let r = (j.next_ino, j.next_ino + j.chunk);
+                j.next_ino = r.1;
+                r
+            } else {
+                continue;
+            };
+            j.claims.push(Claim {
+                node,
+                from: range.0,
+                to: range.1,
+            });
+            return Some((j.id, j.fs.clone(), j.kind, j.arg, range.0, range.1));
+        }
+        None
+    }
+
+    /// Node `node` finished the chunk of job `id` starting at `from`.
+    pub fn job_done(
+        &mut self,
+        id: u64,
+        node: u32,
+        from: u64,
+        inodes: u64,
+        moved: u64,
+        max_ino: u64,
+    ) {
+        let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) else {
+            return;
+        };
+        let before = j.claims.len();
+        j.claims.retain(|c| !(c.node == node && c.from == from));
+        if j.claims.len() == before {
+            return; // handed to another node meanwhile
+        }
+        j.chunks_done += 1;
+        j.inodes += inodes;
+        j.moved += moved;
+        j.max_ino = j.max_ino.max(max_ino);
+        if j.state == JobState::Running
+            && j.claims.is_empty()
+            && j.retry.is_empty()
+            && j.max_ino != 0
+            && j.next_ino >= j.max_ino
+        {
+            j.state = JobState::Done;
+        }
+    }
+
+    /// The chunk of job `id` from `from` failed on node `node`.
+    pub fn job_fail(&mut self, id: u64, node: u32, from: u64, error: &str) {
+        if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
+            j.claims.retain(|c| !(c.node == node && c.from == from));
+            if j.state == JobState::Running {
+                j.state = JobState::Failed;
+                j.error = format!("node {node}, inodes from {from}: {error}");
+            }
+        }
+    }
+
+    pub fn job_cancel(&mut self, id: u64) -> bool {
+        match self.jobs.iter_mut().find(|j| j.id == id) {
+            Some(j) if j.state == JobState::Running => {
+                j.state = JobState::Cancelled;
+                j.claims.clear();
+                j.retry.clear();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Node `node` restarted: its chunks are handed out again.
+    pub fn job_release(&mut self, node: u32) {
+        for j in &mut self.jobs {
+            let (lost, kept): (Vec<Claim>, Vec<Claim>) =
+                j.claims.iter().partition(|c| c.node == node);
+            j.claims = kept;
+            if j.state == JobState::Running {
+                j.retry.extend(lost.iter().map(|c| (c.from, c.to)));
+            }
+        }
+    }
 }
 
 /// Cluster-wide tunables (§22).
@@ -136,6 +341,11 @@ pub struct FsConfig {
     /// Policy rules (§18), validated when set.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub policy: String,
+    /// Indices (1-based) of disks removed from the file system (§19.3):
+    /// they keep their place in `disks`, hold nothing and are never
+    /// opened; their NSDs are free for other use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<u32>,
 }
 
 /// One disk of a file system as configured.
@@ -151,6 +361,21 @@ impl FsConfig {
     /// NSD names of each disk (mirror group).
     pub fn groups(&self) -> Vec<Vec<&str>> {
         self.specs().into_iter().map(|d| d.nsds).collect()
+    }
+
+    /// Whether disk `index` (1-based) was removed.
+    pub fn is_removed(&self, index: usize) -> bool {
+        self.removed.contains(&(index as u32))
+    }
+
+    /// NSD names of each disk not removed.
+    pub fn live_groups(&self) -> Vec<Vec<&str>> {
+        self.groups()
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| !self.is_removed(i + 1))
+            .map(|(_, g)| g)
+            .collect()
     }
 
     /// Every disk with its pool and usage.
@@ -281,6 +506,7 @@ impl ClusterConfig {
             nsds: Vec::new(),
             filesystems: Vec::new(),
             params: Params::default(),
+            jobs: Vec::new(),
         }
     }
 
@@ -459,7 +685,7 @@ impl ClusterConfig {
                     }
                 }
             }
-            let groups = f.groups();
+            let groups = f.live_groups();
             let k = f.replicas();
             if !(1..=usize::from(tess_proto::ctl::MAX_MIRRORS)).contains(&k)
                 || groups.iter().any(|g| g.len() != k)
@@ -652,6 +878,25 @@ impl ClusterConfig {
         }
         let mut disks = Vec::new();
         for (i, group) in f.groups().iter().enumerate() {
+            if f.is_removed(i + 1) {
+                // Never opened; its NSD may be gone or reused.
+                for m in 0..f.replicas() {
+                    let nsd_id = group
+                        .get(m)
+                        .and_then(|n| self.nsd(n).ok())
+                        .and_then(|d| parse_hex16(&d.id).ok())
+                        .unwrap_or_default();
+                    disks.push(CtlDisk {
+                        index: i as u32 + 1,
+                        nsd_id,
+                        dev: Bytes::default(),
+                        server: local,
+                        member: m as u8,
+                        state: tess_proto::ctl::disk_state::REMOVED,
+                    });
+                }
+                continue;
+            }
             for (m, name) in group.iter().enumerate() {
                 let d = self.nsd(name)?;
                 disks.push(CtlDisk {
@@ -903,6 +1148,7 @@ mod tests {
             pools: vec!["data".into()],
             default_pool: Some("data".into()),
             policy: "RULE 'a' SET POOL 'system' WHERE NAME LIKE '%.x'".into(),
+            removed: Vec::new(),
         };
         for n in ["p1", "p2"] {
             c.add_nsd(NsdConfig {

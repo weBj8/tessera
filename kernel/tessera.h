@@ -370,6 +370,11 @@ int tess_shutdown(struct super_block *sb, u32 flags);
 extern struct file_system_type tess_fs_type;
 /* Move a regular file's data to pool `pool` (§18.4). */
 int tess_migrate(struct inode *inode, u32 pool, u64 *moved);
+/* Move a regular file's data blocks (`kind` as a JobStep, §19.3). */
+int tess_move(struct inode *inode, u32 kind, u32 arg, u64 *moved);
+/* One chunk of a parallel admin job (§19.3). */
+int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
+		 u64 *inodes, u64 *moved);
 int tess_fiemap(struct inode *inode, struct fiemap_extent_info *fi, u64 start,
 		u64 len);
 int tess_fsync(struct file *file, loff_t start, loff_t end, int datasync);

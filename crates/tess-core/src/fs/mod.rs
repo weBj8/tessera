@@ -35,7 +35,10 @@ use tess_format::block::{self, BlockHeader, BlockTrailer, BlockType, Expect};
 use tess_format::inode::{self, DiskInode};
 
 pub use names::{MAX_LINKS, MAX_SYMLINK, NewLink, Renamed, rename_flags};
-pub use ops::{Attr, DirEntryOut, Fs, IoReq, MountDisk, NewDisk, NewInode, SetAttr, StatFs};
+pub use ops::{
+    Attr, DirEntryOut, Fs, IoReq, MountDisk, MoveSel, NewDisk, NewInode, SetAttr, StatFs,
+    barrier_key,
+};
 
 use alloc::AllocState;
 use bmap::Create;

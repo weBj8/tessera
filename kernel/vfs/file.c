@@ -783,12 +783,12 @@ static int tess_file_release(struct inode *inode, struct file *file)
 #define TESS_MIGRATE_BATCH 16
 
 /*
- * Move a regular file's data to another pool (§18.4): under the range
- * token in XW and the inode lock, with dirty data written back, a batch
- * of blocks is allocated in the target pool, copied, flushed, and the
- * pointers switched; the page cache stays valid (same data).
+ * Move a regular file's data blocks (§18.4, §19.3): `kind`/`arg` as a
+ * JobStep (pool migration, emptying a disk, restripe). Under the file's
+ * range token in XW with its dirty pages written back, blocks are copied
+ * in batches, made durable, then switched over in the block map.
  */
-int tess_migrate(struct inode *inode, u32 pool, u64 *moved)
+int tess_move(struct inode *inode, u32 kind, u32 arg, u64 *moved)
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 	struct tess_migrate *v;
@@ -816,10 +816,10 @@ int tess_migrate(struct inode *inode, u32 pool, u64 *moved)
 		err = tess_meta_begin(s, TESS_MODE_XW);
 		if (err)
 			break;
-		err = TESS_RUN(s, tess_fs_migrate_alloc(s->fs, inode->i_ino,
-							first, pool, v,
-							TESS_MIGRATE_BATCH, &n,
-							&next, &more));
+		err = TESS_RUN(s, tess_fs_move_alloc(s->fs, inode->i_ino, first,
+						     kind, arg, v,
+						     TESS_MIGRATE_BATCH, &n,
+						     &next, &more));
 		tess_meta_end(s);
 		if (err)
 			break;
@@ -839,20 +839,20 @@ int tess_migrate(struct inode *inode, u32 pool, u64 *moved)
 		err = tess_meta_begin(s, TESS_MODE_XW);
 		if (err)
 			break;
-		err = TESS_RUN(s, tess_fs_migrate_switch(s->fs, inode->i_ino,
-							 pool, v, n));
+		err = TESS_RUN(s, tess_fs_move_switch(s->fs, inode->i_ino,
+						      kind, arg, v, n));
 		tess_meta_end(s);
 		*moved += n;
 		first = next;
 		cond_resched();
 	}
-	if (!err) {
+	if (!err && kind == TESS_JOB_MIGRATE) {
 		/* Nothing left outside the pool: it becomes the file's. */
 		err = tess_meta_begin(s, TESS_MODE_XW);
 		if (!err) {
-			err = TESS_RUN(s, tess_fs_migrate_switch(s->fs,
-								 inode->i_ino,
-								 pool, v, 0));
+			err = TESS_RUN(s, tess_fs_move_switch(s->fs,
+							      inode->i_ino,
+							      kind, arg, v, 0));
 			tess_meta_end(s);
 		}
 	}
@@ -861,6 +861,75 @@ int tess_migrate(struct inode *inode, u32 pool, u64 *moved)
 	tess_tok_put(s, TESS_KEY_RANGE, inode->i_ino);
 free:
 	kvfree(buf);
+	kfree(v);
+	return err;
+}
+
+int tess_migrate(struct inode *inode, u32 pool, u64 *moved)
+{
+	return tess_move(inode, TESS_JOB_MIGRATE, pool, moved);
+}
+
+#define TESS_JOB_BATCH 64
+
+/*
+ * One chunk of a parallel admin job (§19.3): move the data of every
+ * allocated inode in from..to (orphans too) as `kind` says.
+ */
+int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
+		 u64 *inodes, u64 *moved)
+{
+	u64 *v = kmalloc_array(TESS_JOB_BATCH, sizeof(*v), GFP_KERNEL);
+	u64 from = q->from_ino;
+	u32 n, i;
+	int err = 0;
+
+	if (!v)
+		return -ENOMEM;
+	while (!err && from < q->to_ino) {
+		err = tess_meta_begin(s, TESS_MODE_RO);
+		if (err)
+			break;
+		err = TESS_RUN(s, tess_fs_inodes_from(s->fs, from, v,
+						      TESS_JOB_BATCH, &n));
+		tess_meta_end(s);
+		for (i = 0; !err && i < n && v[i] < q->to_ino; i++) {
+			struct tess_attr a;
+			struct inode *inode;
+
+			if (fatal_signal_pending(current)) {
+				err = -EINTR;
+				break;
+			}
+			from = v[i] + 1;
+			err = tess_meta_begin(s, TESS_MODE_RO);
+			if (err)
+				break;
+			err = TESS_RUN(s, tess_fs_getattr(s->fs, v[i], &a));
+			tess_meta_end(s);
+			if (err == -ESTALE || err == -ENOENT) {
+				err = 0;	/* freed meanwhile */
+				continue;
+			}
+			if (err)
+				break;
+			(*inodes)++;
+			if (!S_ISREG(a.mode))
+				continue;
+			inode = tess_iget(s->sb, &a);
+			if (IS_ERR(inode)) {
+				err = PTR_ERR(inode);
+				break;
+			}
+			err = tess_move(inode, q->kind, q->arg, moved);
+			iput(inode);
+			if (err == -ESTALE)
+				err = 0;
+			cond_resched();
+		}
+		if (!err && (n < TESS_JOB_BATCH || (n && v[n - 1] >= q->to_ino)))
+			break;
+	}
 	kfree(v);
 	return err;
 }

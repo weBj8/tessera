@@ -1499,6 +1499,9 @@ Implemented: `tess fs create <name> --nsd <nsd>[+mirror]... [--slots n] [--journ
   - rate limited (`--qos maintenance`, §19.4).
 - Jobs operate online with normal tokens; moving blocks of a file uses the file's range token in `XW` per chunk of blocks, and the MN to switch pointers. Moving inode-file blocks uses `FsGlobal(INODE_BLOCK_MOVE, block)` range locks so individual inode tokens are not needed.
 
+- Implemented (POC, G54): job table in the configuration, chunks claimed by every `tesserad` mounting the file system through `JobCmd::Claim` (Raft-replicated, deterministic), run by the module's `JOB_STEP` command (`tess_job_run`: allocated inodes of the chunk, each regular file moved with `tess_move` under its range token in `XW`), reported with `Done`/`Fail`; chunks of nodes declared down or restarted (`Release`) are handed out again. Job kinds: restripe (block `l` of inode `ino` belongs on the `(ino + l) mod n`-th `Ready` data disk of its pool), disk emptying, pool migration. `tess job list|wait|cancel`, `tess fs restripe|migrate|remove-disk`.
+- Disk removal (implemented for data-only disks outside the descriptor set): `DISK_STATE` sets the disk `Emptying` in the disk table under the barrier token `FsGlobal(1)` in `XW` — every operation holds it in `RO`, and every holder commits, checkpoints and re-reads the disk table when it is revoked, so no node allocates on the disk afterwards; an `EMPTY_DISK` job moves its blocks; `DISK_STATE` `Removed` checks the disk's alloc map holds nothing but its descriptor area; the configuration records the index in `removed`, and later mounts never open it.
+
 ### 19.4 QoS
 
 - I/O classes: `normal` (applications), `maintenance` (jobs, resync, scrub), `metadata` (journal, MN, directory).

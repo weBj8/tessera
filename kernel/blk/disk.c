@@ -474,10 +474,13 @@ int tess_disks_open(struct tess_sb *s)
 			m->server = tess_fs_disk_server(s->fs, d->index, j);
 			m->state0 = tess_fs_member_state(s->fs, d->index, j);
 		}
+		/* A removed disk holds nothing and is never opened. */
+		if (d->n && member_state(s, &d->m[0]) == TESS_DISK_REMOVED)
+			continue;
 		for (j = 0; j < d->n; j++) {
 			u32 st = member_state(s, &d->m[j]);
 
-			if (st == TESS_DISK_DOWN)
+			if (st == TESS_DISK_DOWN || st == TESS_DISK_REMOVED)
 				continue;
 			if (!open_member(s, d, j, path) && st == TESS_DISK_UP)
 				any = true;

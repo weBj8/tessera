@@ -16,7 +16,7 @@ use super::alloc::AllocState;
 use super::bmap::Create;
 use super::cache::{Cache, Loc, Tx};
 use super::dir::check_name;
-use super::geo::{Disk, Geometry, sysino};
+use super::geo::{Disk, Geometry, Use, sysino};
 use super::jnl::Journal;
 use super::{Ctx, FsError, ftype_of};
 use tess_proto::types::{Mode, TokenKey};
@@ -171,6 +171,16 @@ pub struct Fs {
     /// Journal commits and the bytes of metadata they logged (§21.1).
     pub commits: u64,
     pub commit_bytes: u64,
+    /// Re-read the descriptor, disk and pool tables and this node's
+    /// journal block list before the next operation: the barrier token
+    /// was (re)granted, and its holder may have changed them (§9.1,
+    /// §19.3).
+    reload: bool,
+    /// Disk indices removed from the file system (no access, not in the
+    /// descriptor set).
+    removed: alloc::collections::BTreeSet<u32>,
+    /// A geometry reload dropped the cached tables and is reading them.
+    reload_started: bool,
 }
 
 /// A disk to add to an unmounted file system (`tess fs add-disk`).
@@ -237,6 +247,9 @@ impl Fs {
             desc_active: Vec::new(),
             commits: 0,
             commit_bytes: 0,
+            reload: false,
+            removed: alloc::collections::BTreeSet::new(),
+            reload_started: false,
         }
     }
 
@@ -456,6 +469,13 @@ impl Fs {
 
     #[inline(never)]
     fn read_tables(&mut self) -> Result<(), FsError> {
+        self.read_tables_keep(false)
+    }
+
+    /// Read the disk and pool tables; `keep`: a mounted file system
+    /// re-reads them, keeping its allocation state.
+    #[inline(never)]
+    fn read_tables_keep(&mut self, keep: bool) -> Result<(), FsError> {
         let a = self.desc.as_ref().ok_or(FsError::Stale)?.disk_table.addr[0];
         let mut geo = self.geo.clone().ok_or(FsError::Stale)?;
         let loc = Loc::new(a.disk, geo.byte_off(a)?);
@@ -481,7 +501,9 @@ impl Fs {
         }
         for (i, e) in entries.iter().enumerate() {
             let md = self.disks.get(i).ok_or(FsError::Inval)?;
-            if md.index != i as u32 + 1 || md.nsd_id != e.nsd_id {
+            if md.index != i as u32 + 1
+                || (md.nsd_id != e.nsd_id && e.status != tess_format::desc::DiskStatus::Removed)
+            {
                 return Err(FsError::Inval);
             }
             let gd = geo.disks.get_mut(i).ok_or(FsError::Corrupt)?;
@@ -527,6 +549,10 @@ impl Fs {
         geo.pools = pools;
         if u32::from(self.slot) >= geo.log_slots {
             return Err(FsError::Inval);
+        }
+        if keep {
+            self.geo = Some(geo);
+            return Ok(());
         }
         self.alloc = AllocState::new(
             geo.n_regions,
@@ -651,6 +677,28 @@ impl Fs {
         // could never be written (G20).
         if self.needs_sync() {
             self.sync()?;
+        }
+        // Every operation of a shared mount holds the barrier token: its
+        // holder in XW (snapshot, disk add/remove) has every other node
+        // quiesced, synced and its cache dropped (§15.1, §19.3).
+        if self.locks.enabled && self.stage == Stage::Ready {
+            let k = barrier_key();
+            if !self
+                .locks
+                .held
+                .get(&k)
+                .is_some_and(|h| crate::tok::covers(*h, Mode::Ro))
+            {
+                self.locks.want = Some((k, Mode::Ro));
+                return Err(FsError::NeedTok);
+            }
+            if self.reload {
+                self.reload = false;
+                if let Err(e) = self.reload_geometry() {
+                    self.reload = true;
+                    return Err(e);
+                }
+            }
         }
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
         let saved = self.alloc.cursor();
@@ -852,29 +900,53 @@ impl Fs {
         self.run(|c| Ok(c.inode(ino)?.pool))
     }
 
-    /// Pool migration, step 1 (§18.4, `tess file migrate`): for up to
-    /// `max` data blocks of `ino` from logical block `first` outside
-    /// `pool`, allocate a block in `pool`; returns the written ones as
-    /// `(logical, from, to)` and where to continue (`None`: done). The
-    /// caller copies each and passes them to [`Fs::migrate_switch`].
-    /// Unwritten (preallocated) blocks hold no data: they move at once.
-    /// The caller holds the file's range token in `XW` with its dirty
-    /// data written back, so the blocks do not change meanwhile. A crash
-    /// before the switch leaks the new blocks until `fsck --repair`.
-    #[allow(clippy::type_complexity)]
+    /// Pool migration (§18.4, `tess file migrate`): [`Fs::move_alloc`]
+    /// with [`MoveSel::Pool`].
     pub fn migrate_alloc(
         &mut self,
         ino: u64,
         first: u64,
         max: usize,
         pool: u16,
-    ) -> Result<(Vec<(u64, Loc, Loc)>, Option<u64>), FsError> {
+    ) -> Result<MoveBatch, FsError> {
+        self.move_alloc(ino, first, max, MoveSel::Pool(pool))
+    }
+
+    /// Step 2 of a pool migration: [`Fs::move_switch`].
+    pub fn migrate_switch(
+        &mut self,
+        ino: u64,
+        pool: u16,
+        moved: &[(u64, Loc, Loc)],
+    ) -> Result<(), FsError> {
+        self.move_switch(ino, MoveSel::Pool(pool), moved)
+    }
+
+    /// Moving data blocks, step 1 (pool migration, disk emptying,
+    /// restripe; §18.4, §19.3): for up to `max` data blocks of `ino` from
+    /// logical block `first` that `sel` wants elsewhere, allocate their
+    /// new block; returns the written ones as `(logical, from, to)` and
+    /// where to continue (`None`: done). The caller copies each, makes the
+    /// copies durable and passes them to [`Fs::move_switch`]. Unwritten
+    /// (preallocated) blocks hold no data: they move at once. The caller
+    /// holds the file's range token in `XW` with its dirty data written
+    /// back, so the blocks do not change meanwhile. A crash before the
+    /// switch leaks the new blocks until `fsck --repair`.
+    pub fn move_alloc(
+        &mut self,
+        ino: u64,
+        first: u64,
+        max: usize,
+        sel: MoveSel,
+    ) -> Result<MoveBatch, FsError> {
         self.ready()?;
         self.run(|c| {
             let d = c.inode(ino)?;
-            let target = super::geo::Use::Data(pool);
-            if d.mode & mode::S_IFMT != mode::S_IFREG
-                || !c.geo.disks.iter().any(|x| x.takes(target))
+            if d.mode & mode::S_IFMT != mode::S_IFREG {
+                return Err(FsError::Inval);
+            }
+            if let MoveSel::Pool(p) = sel
+                && !c.geo.disks.iter().any(|x| x.takes(Use::Data(p)))
             {
                 return Err(FsError::Inval);
             }
@@ -886,14 +958,17 @@ impl Fs {
                     return Ok((out, None));
                 };
                 b = l + 1;
-                if c.geo.disk(a.disk)?.pool == pool {
+                let Some(to_use) = sel.target(c.geo, ino, l, a.disk)? else {
                     continue;
-                }
+                };
                 if n == max {
                     return Ok((out, Some(l)));
                 }
                 n += 1;
-                let to = c.alloc_for(target)?;
+                let to = match to_use {
+                    Target::Any(u) => c.alloc_for(u)?,
+                    Target::Disk(u, disk) => c.alloc_on(u, disk)?,
+                };
                 if uw {
                     c.remap(ino, l, |p| {
                         let mut x = *p;
@@ -908,12 +983,13 @@ impl Fs {
         })
     }
 
-    /// Pool migration, step 2: point each block at its copy and free the
-    /// old one, and make `pool` the file's pool (new blocks go there).
-    pub fn migrate_switch(
+    /// Moving data blocks, step 2: point each block at its copy and free
+    /// the old one; a pool migration also makes the pool the file's pool
+    /// (new blocks go there).
+    pub fn move_switch(
         &mut self,
         ino: u64,
-        pool: u16,
+        sel: MoveSel,
         moved: &[(u64, Loc, Loc)],
     ) -> Result<(), FsError> {
         self.ready()?;
@@ -934,13 +1010,119 @@ impl Fs {
                 }
                 c.free_block(from_a)?;
             }
-            let mut d = c.inode(ino)?;
-            if d.pool != pool {
-                d.pool = pool;
-                c.put_inode(ino, &d)?;
+            if let MoveSel::Pool(pool) = sel {
+                let mut d = c.inode(ino)?;
+                if d.pool != pool {
+                    d.pool = pool;
+                    c.put_inode(ino, &d)?;
+                }
             }
             Ok(())
         })
+    }
+
+    /// Allocated inodes from `from`, at most `max`: the work list of a
+    /// job chunk (§19.3).
+    pub fn inodes_from(&mut self, from: u64, max: usize) -> Result<Vec<u64>, FsError> {
+        self.ready()?;
+        let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+        let per = u64::from(tess_format::inomap::INOS_PER_REGION);
+        let first_r = u32::try_from(from / per).unwrap_or(u32::MAX);
+        let n = geo.n_ino_regions;
+        self.run(|c| {
+            let mut out = Vec::new();
+            for r in first_r..n {
+                for (ino, _) in c.ino_states(r)? {
+                    if ino >= from && ino >= super::geo::sysino::FIRST_USER {
+                        out.push(ino);
+                        if out.len() == max {
+                            return Ok(out);
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Change the state of disk `index` in the disk table (§19.3): `Ready`
+    /// → `Emptying` stops allocation on it, `Emptying` → `Removed` once it
+    /// holds no blocks. Needs the barrier token in `XW`, so every node
+    /// re-reads the disk table before its next operation. Only data-only
+    /// disks outside the descriptor set can be emptied, and only if their
+    /// pool keeps another disk.
+    pub fn set_disk_status(
+        &mut self,
+        index: u32,
+        status: tess_format::desc::DiskStatus,
+    ) -> Result<(), FsError> {
+        use tess_format::desc::{DiskStatus, DiskUsage};
+        self.ready()?;
+        let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+        let d = *geo.disk(index)?;
+        let ok = match (d.status, status) {
+            (a, b) if a == b => true,
+            (DiskStatus::Ready, DiskStatus::Emptying) => {
+                index as usize > Geometry::desc_set(geo.disks.len())
+                    && d.usage == DiskUsage::DataOnly
+                    && geo
+                        .disks
+                        .iter()
+                        .any(|x| x.index != index && x.takes(Use::Data(d.pool)))
+            }
+            (DiskStatus::Emptying, DiskStatus::Ready | DiskStatus::Removed) => true,
+            _ => false,
+        };
+        if !ok {
+            return Err(FsError::Inval);
+        }
+        let ta = self.desc.as_ref().ok_or(FsError::Stale)?.disk_table.addr[0];
+        if status == DiskStatus::Removed && self.disk_used(index)? > 0 {
+            return Err(FsError::NotEmpty);
+        }
+        self.run(|c| {
+            c.need(barrier_key(), Mode::Xw)?;
+            let exp = tess_format::block::Expect {
+                block_type: BlockType::DiskTab,
+                fs_id_lo: c.geo.fs_id_lo,
+                owner_ino: sysino::DISKTAB,
+                owner_gen: 1,
+                logical: 0,
+            };
+            c.block_mut(ta, &exp, |pl| {
+                let mut v: Vec<DiskEntry> = Vec::new();
+                decode_table::<DiskEntry>(pl, &mut |_, e| {
+                    v.push(e);
+                    Ok(())
+                })?;
+                let e = v.get_mut(index as usize - 1).ok_or(FsError::Corrupt)?;
+                e.status = status;
+                encode_table(pl, v.iter())?;
+                Ok(())
+            })
+        })?;
+        self.sync()?;
+        if let Some(g) = self
+            .geo
+            .as_mut()
+            .and_then(|g| g.disks.iter_mut().find(|x| x.index == index))
+        {
+            g.status = status;
+        }
+        // Free space counts `Ready` disks only.
+        self.reload = true;
+        Ok(())
+    }
+
+    /// Blocks of disk `index` in use, apart from its descriptor area
+    /// (alloc map; frees of other nodes count once they committed).
+    pub fn disk_used(&mut self, index: u32) -> Result<u64, FsError> {
+        self.ready()?;
+        let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+        let d = *geo.disk(index)?;
+        let reserve = super::mkfs::DESC_AREA.div_ceil(geo.block_size() as u64);
+        let free = self.run(|c| c.count_free_disk(index))?;
+        Ok(d.n_blocks.saturating_sub(free).saturating_sub(reserve))
     }
 
     /// Blocks and free blocks of pool `pool` (a statistic: alloc maps are
@@ -1271,7 +1453,12 @@ impl Fs {
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
         Ok(StatFs {
             block_size: geo.block_size() as u64,
-            blocks: geo.disks.iter().map(|d| d.n_blocks).sum(),
+            blocks: geo
+                .disks
+                .iter()
+                .filter(|d| d.status != tess_format::desc::DiskStatus::Removed)
+                .map(|d| d.n_blocks)
+                .sum(),
             free_blocks: self.alloc.free_blocks,
             avail_blocks: avail_blocks(self.alloc.free_blocks, geo.block_size()),
             files: geo.max_ino(),
@@ -1333,13 +1520,78 @@ impl Fs {
     /// `Nl` drops the units it covers; that fails with `Inval` while they
     /// are dirty (sync first).
     pub fn tok_changed(&mut self, key: TokenKey, mode: Mode) -> Result<(), FsError> {
+        let barrier = key == barrier_key();
         if mode == Mode::Nl {
+            if barrier && self.locks.held.contains_key(&key) {
+                // Its next holder may change the geometry (disk table):
+                // re-read it once the barrier comes back. Everything else
+                // stays covered by its own tokens.
+                self.reload = true;
+            }
             self.cache.drop_key(&key)?;
             self.locks.held.remove(&key);
         } else {
             self.locks.held.insert(key, mode);
         }
         Ok(())
+    }
+
+    /// Disks of the file system as this node now reaches them (a new
+    /// mount request: disks added or removed). Takes effect at the next
+    /// operation.
+    pub fn set_disks(&mut self, mut disks: Vec<MountDisk>, removed: &[u32]) {
+        disks.sort_unstable_by_key(|d| d.index);
+        self.disks = disks;
+        self.removed = removed.iter().copied().collect();
+        if self.stage == Stage::Ready {
+            self.reload = true;
+        }
+    }
+
+    /// Re-read the geometry (descriptor, disk and pool tables), keeping
+    /// the allocation state (§19.3): the barrier token came back, and its
+    /// holder may have added disks or changed their states.
+    fn reload_geometry(&mut self) -> Result<(), FsError> {
+        let saved_geo = self.geo.clone();
+        // The disk table may have changed (disk states); the descriptor
+        // does not change while mounted.
+        if !self.reload_started {
+            self.forget_geometry_blocks();
+            self.reload_started = true;
+        }
+        let r = self.read_tables_keep(true);
+        self.queue_reads();
+        if let Err(e) = r {
+            if e != FsError::Need {
+                self.reload_started = false;
+            }
+            self.geo = saved_geo;
+            return Err(e);
+        }
+        self.reload_started = false;
+        // Free space of the disks that take blocks: a statistic, read
+        // without tokens.
+        let locking = core::mem::replace(&mut self.locks.enabled, false);
+        let r = self.run(|c| c.count_free());
+        self.locks.enabled = locking;
+        if !matches!(r, Err(FsError::Need)) {
+            self.cache.drop_clean();
+        }
+        self.alloc.free_blocks = r?;
+        Ok(())
+    }
+
+    /// Drop the cached descriptor and table blocks.
+    fn forget_geometry_blocks(&mut self) {
+        let Some(geo) = self.geo.as_ref() else { return };
+        let bs = geo.block_size() as u64;
+        if let Some(desc) = self.desc.as_ref() {
+            for a in [desc.disk_table.addr[0], desc.pool_table.addr[0]] {
+                if let Ok(off) = geo.byte_off(a) {
+                    self.cache.forget_range(a.disk, off, bs);
+                }
+            }
+        }
     }
 
     /// Forget every metadata token (expel, unmount).
@@ -1695,4 +1947,65 @@ pub(super) fn create_in(
     c.put_inode(dir, &p2)?;
     let d = c.inode(ino)?;
     Ok(attr(ino, &d, c.geo))
+}
+
+/// Blocks to copy `(logical, from, to)` and where to continue (`None`:
+/// done), from [`Fs::move_alloc`].
+pub type MoveBatch = (Vec<(u64, Loc, Loc)>, Option<u64>);
+
+/// Which data blocks a move wants elsewhere (§18.4, §19.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveSel {
+    /// Pool migration: every block outside the pool.
+    Pool(u16),
+    /// Emptying a disk: every block on it, to the other disks of its pool.
+    OffDisk(u32),
+    /// Restripe: block `l` of inode `ino` belongs on disk
+    /// `disks[(ino + l) % n]` of the `Ready` data disks of its pool.
+    Stripe,
+}
+
+enum Target {
+    Any(Use),
+    Disk(Use, u32),
+}
+
+impl MoveSel {
+    /// Where block `l` of `ino`, now on `disk`, should go; `None`: stays.
+    fn target(
+        self,
+        geo: &Geometry,
+        ino: u64,
+        l: u64,
+        disk: u32,
+    ) -> Result<Option<Target>, FsError> {
+        let here = geo.disk(disk)?;
+        Ok(match self {
+            Self::Pool(p) => (here.pool != p).then_some(Target::Any(Use::Data(p))),
+            Self::OffDisk(d) => (disk == d).then_some(Target::Any(Use::Data(here.pool))),
+            Self::Stripe => {
+                let u = Use::Data(here.pool);
+                let disks: Vec<u32> = geo
+                    .disks
+                    .iter()
+                    .filter(|x| x.takes(u))
+                    .map(|x| x.index)
+                    .collect();
+                if disks.is_empty() {
+                    return Ok(None);
+                }
+                let want = *disks
+                    .get(((ino.wrapping_add(l)) % disks.len() as u64) as usize)
+                    .ok_or(FsError::Corrupt)?;
+                (want != disk).then_some(Target::Disk(u, want))
+            }
+        })
+    }
+}
+
+/// The barrier token (§15.1, §19.3): see [`crate::tok::TOK_META`].
+pub fn barrier_key() -> TokenKey {
+    TokenKey::FsGlobal {
+        what: crate::tok::TOK_META,
+    }
 }

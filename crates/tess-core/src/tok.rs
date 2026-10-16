@@ -15,9 +15,11 @@ use tess_proto::msg::{
 };
 use tess_proto::types::{Epochs, Mode, NodeId, Range64, TessErr, TokenKey};
 
-/// `FsGlobal` key protecting all metadata of a file system in this build
-/// (namespace, inodes, allocation maps). The full design splits this into
-/// `Inode`, `DirBlock`, `AllocRegion`, `InoRegion` keys (§8.1.1).
+/// `FsGlobal` *barrier* key (§15.1, §19.3): every metadata operation of a
+/// shared mount holds it in `Ro` while it runs; a node that takes it in
+/// `Xw` has every other node quiesced, its journal checkpointed and its
+/// metadata cache dropped, and may change the file system's geometry (disk
+/// table, disk states). Nodes re-read the geometry when they get it back.
 pub const TOK_META: u16 = 1;
 /// `FsGlobal` key of the journal table block (log slot states).
 pub const TOK_JNLTAB: u16 = 2;

@@ -30,6 +30,8 @@ pub enum Cmd {
     AddDisk = 12,
     Scrub = 13,
     Metrics = 14,
+    JobStep = 15,
+    DiskState = 16,
 }
 impl neli::consts::genl::Cmd for Cmd {}
 
@@ -56,6 +58,8 @@ const _: () = assert!(
         && genl::CMD_ADD_DISK == 12
         && genl::CMD_SCRUB == 13
         && genl::CMD_METRICS == 14
+        && genl::CMD_JOB_STEP == 15
+        && genl::CMD_DISK_STATE == 16
 );
 const _: () = assert!(genl::ATTR_BLOB == 1);
 
@@ -164,6 +168,28 @@ impl Module {
             .call(Cmd::Metrics, None)?
             .ok_or("METRICS reply without payload")?;
         Ok(tess_proto::ctl::Metrics::from_slice(&blob)?)
+    }
+
+    /// One chunk of a parallel admin job (§19.3).
+    pub fn job_step(
+        &self,
+        r: &tess_proto::ctl::JobStep,
+    ) -> Result<tess_proto::ctl::JobStepDone, Err> {
+        let blob = self
+            .call(Cmd::JobStep, Some(r.to_vec()?))?
+            .ok_or("JOB_STEP reply without payload")?;
+        Ok(tess_proto::ctl::JobStepDone::from_slice(&blob)?)
+    }
+
+    /// Change a disk's state on a file system mounted here (§19.3).
+    pub fn disk_state(
+        &self,
+        r: &tess_proto::ctl::DiskState,
+    ) -> Result<tess_proto::ctl::DiskStateDone, Err> {
+        let blob = self
+            .call(Cmd::DiskState, Some(r.to_vec()?))?
+            .ok_or("DISK_STATE reply without payload")?;
+        Ok(tess_proto::ctl::DiskStateDone::from_slice(&blob)?)
     }
 
     /// Scrub a file system mounted here (§19.7).

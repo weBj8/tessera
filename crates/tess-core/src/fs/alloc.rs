@@ -146,6 +146,22 @@ impl Ctx<'_> {
         Err(FsError::NoSpace)
     }
 
+    /// Allocate one full block for `u` on disk `disk` (restripe).
+    pub fn alloc_on(&mut self, u: Use, disk: u32) -> Result<DiskAddr, FsError> {
+        if !self.geo.disk(disk)?.takes(u) {
+            return Err(FsError::Inval);
+        }
+        let nr = self.alloc.regions.len();
+        for i in 0..nr {
+            let ri = (self.alloc.next_region + i) % nr;
+            let r = *self.alloc.regions.get(ri).ok_or(FsError::Corrupt)?;
+            if let Some(b) = self.alloc_in(r, disk)? {
+                return Ok(self.geo.block_addr(disk, b));
+            }
+        }
+        Err(FsError::NoSpace)
+    }
+
     fn alloc_in(&mut self, r: u32, disk: u32) -> Result<Option<u64>, FsError> {
         let d = *self.geo.disk(disk)?;
         let (first, end) = self.geo.region_blocks(&d, r);
@@ -274,9 +290,16 @@ impl Ctx<'_> {
     }
 
     /// Count free blocks in every segment (mount-time statistics).
+    /// Free blocks of the disks that take new blocks (`Ready`).
     pub fn count_free(&mut self) -> Result<u64, FsError> {
         let mut free = 0;
-        let disks = self.geo.disks.clone();
+        let disks: Vec<_> = self
+            .geo
+            .disks
+            .iter()
+            .filter(|d| d.status == tess_format::desc::DiskStatus::Ready)
+            .copied()
+            .collect();
         let mut need = false;
         for r in 0..self.geo.n_regions {
             for d in &disks {

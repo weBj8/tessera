@@ -126,7 +126,9 @@ impl Cluster {
     fn revoke(&mut self, j: usize, key: TokenKey, keep: Mode) {
         self.revokes += 1;
         let held = self.toks[&key][&j];
-        if held == Mode::Xw {
+        // The barrier's holders always commit and checkpoint: its new
+        // holder may change anything (as the kernel does).
+        if held == Mode::Xw || key == tess_core::fs::barrier_key() {
             let f = self.nodes[j].as_mut().unwrap();
             f.sync().unwrap();
             self.pump(j);

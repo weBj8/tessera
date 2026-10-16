@@ -1445,3 +1445,113 @@ fn add_disk_to_a_file_system() {
     assert!(r.clean(), "{:?}", r.problems);
     let _ = bs;
 }
+
+/// Emptying a data disk moves its blocks to the other disks of its pool;
+/// an empty disk can be removed; restripe spreads a file over the pool's
+/// disks (§19.3).
+#[test]
+fn empty_remove_and_restripe_disks() {
+    use tess_core::fs::MoveSel;
+    use tess_format::desc::DiskStatus;
+    let mut d = Disks::new(&[64 * MB, 64 * MB, 64 * MB, 64 * MB]);
+    // Disk 1: system (descriptor set of 3: disks 1-3); disks 2-4: pool 1.
+    let id = d.mkfs_pools(1, &[0, 1, 1, 1], 1);
+    let mut fs = d.mount(id, 0);
+    let bs = fs.block_size();
+    let a = create(&mut fs, &mut d, ROOT, "a", mode::S_IFREG | 0o644).unwrap();
+    let mut payload = Vec::new();
+    for b in 0..60u64 {
+        let (loc, _) = drive(&mut fs, &mut d, |x| x.map(a, b, true))
+            .unwrap()
+            .unwrap();
+        let data = vec![b as u8 + 1; bs as usize];
+        d.exec(IoReq::Write {
+            loc,
+            data: data.clone(),
+        });
+        payload.push(data);
+    }
+    let on = |fs: &mut Fs, d: &mut Disks, disk: u32| -> usize {
+        (0..60u64)
+            .filter(|b| {
+                let (loc, _) = drive(fs, d, |x| x.map(a, *b, false)).unwrap().unwrap();
+                tess_core::fs::split_disk(loc.disk).0 == disk
+            })
+            .count()
+    };
+    assert!(on(&mut fs, &mut d, 4) > 0);
+    // Disks in the descriptor set, metadata disks and the last disk of a
+    // pool cannot be emptied.
+    for i in [1, 2] {
+        assert!(
+            drive(&mut fs, &mut d, |x| x
+                .set_disk_status(i, DiskStatus::Emptying))
+            .is_err()
+        );
+    }
+    drive(&mut fs, &mut d, |x| {
+        x.set_disk_status(4, DiskStatus::Emptying)
+    })
+    .unwrap();
+    // Not empty yet: cannot be removed.
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x
+            .set_disk_status(4, DiskStatus::Removed)),
+        Err(FsError::NotEmpty)
+    );
+    let used_before = drive(&mut fs, &mut d, |x| x.disk_used(4)).unwrap();
+    assert!(used_before > 0);
+    let moves = |fs: &mut Fs, d: &mut Disks, sel: MoveSel| {
+        let mut from = Some(0);
+        while let Some(f) = from {
+            let (moved, next) = drive(fs, d, |x| x.move_alloc(a, f, 5, sel)).unwrap();
+            for (_, src, dst) in &moved {
+                let data = d.read(*src, bs as usize);
+                d.exec(IoReq::Write { loc: *dst, data });
+            }
+            drive(fs, d, |x| x.move_switch(a, sel, &moved)).unwrap();
+            from = next;
+        }
+    };
+    moves(&mut fs, &mut d, MoveSel::OffDisk(4));
+    assert_eq!(on(&mut fs, &mut d, 4), 0);
+    // New blocks never go to an emptying disk.
+    for b in 60..80u64 {
+        let (loc, _) = drive(&mut fs, &mut d, |x| x.map(a, b, true))
+            .unwrap()
+            .unwrap();
+        assert_ne!(tess_core::fs::split_disk(loc.disk).0, 4);
+        let data = vec![b as u8 + 1; bs as usize];
+        d.exec(IoReq::Write {
+            loc,
+            data: data.clone(),
+        });
+        payload.push(data);
+    }
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    assert_eq!(drive(&mut fs, &mut d, |x| x.disk_used(4)).unwrap(), 0);
+    let blocks = fs.statfs().unwrap().blocks;
+    drive(&mut fs, &mut d, |x| {
+        x.set_disk_status(4, DiskStatus::Removed)
+    })
+    .unwrap();
+    assert!(fs.statfs().unwrap().blocks < blocks);
+    // Restripe: every block where (ino + l) % 2 says (disks 2 and 3).
+    moves(&mut fs, &mut d, MoveSel::Stripe);
+    for b in 0..80u64 {
+        let (loc, _) = drive(&mut fs, &mut d, |x| x.map(a, b, false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(&d.read(loc, bs as usize), &payload[b as usize]);
+        let want = [2, 3][((a + b) % 2) as usize];
+        assert_eq!(tess_core::fs::split_disk(loc.disk).0, want, "block {b}");
+    }
+    let n = drive(&mut fs, &mut d, |x| x.inodes_from(0, 100)).unwrap();
+    assert_eq!(n, vec![a]);
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    drop(fs);
+    let mut fs = d.mount(id, 0);
+    assert!(fs.statfs().unwrap().blocks < blocks);
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+}

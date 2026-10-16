@@ -350,7 +350,10 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 		 * now); a checkpoint makes sure replaying our journal later
 		 * never reverts their changes. Ending the revoke drops the
 		 * units of the key from the cache. */
-		if (held == TESS_MODE_XW) {
+		/* The barrier's next holder may change anything: every
+		 * holder commits and checkpoints (§19.3). */
+		if (held == TESS_MODE_XW ||
+		    (q->key_type == TESS_KEY_META && held != TESS_MODE_NL)) {
 			err = TESS_RUN(s, tess_fs_sync(s->fs));
 			if (!err)
 				err = TESS_RUN(s, tess_fs_checkpoint(s->fs));

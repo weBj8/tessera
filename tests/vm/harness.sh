@@ -751,12 +751,47 @@ pools() {
 	vm "${VMS[2]}" "dd if=/dev/urandom of=$m/run/big.dat bs=1M count=256 status=none && sync"
 	sha=$(vm "${VMS[2]}" "sha256sum <$m/run/big.dat")
 	[ "$(vm "${VMS[0]}" "echo 3 >/proc/sys/vm/drop_caches; sha256sum <$m/run/big.dat")" = "$sha" ]
+
+	log "restripe (a job on every node) while another node appends"
+	vm "${VMS[1]}" "for i in \$(seq 200); do echo line \$i >>$m/run/during.log; sleep 0.05; done" &
+	vm "${VMS[0]}" "tess fs restripe fs4" | tee "$LOGS/pools.restripe"
+	wait
+	grep -q 'Done' "$LOGS/pools.restripe"
+	vm "${VMS[0]}" "tess job list" | tee "$LOGS/pools.jobs"
+	[ "$(vm "${VMS[2]}" "echo 3 >/proc/sys/vm/drop_caches; sha256sum <$m/run/big.dat")" = "$sha" ]
+	[ "$(vm "${VMS[2]}" "wc -l <$m/run/during.log")" = 200 ]
+	# Every disk of the slow pool holds part of big.dat.
+	for d in 3 4; do
+		vm "${VMS[2]}" "filefrag -v -b65536 $m/run/big.dat | awk '\$1 ~ /^[0-9]+:\$/ {print \$4}' | tr -d . | awk '{print rshift(\$1 * 65536, 48)}' | grep -qx $d"
+	done
+
+	log "remove the added disk while mounted everywhere"
+	vm "${VMS[1]}" "for i in \$(seq 200); do echo more \$i >>$m/run/during2.log; sleep 0.05; done" &
+	vm "${VMS[2]}" "tess fs remove-disk fs4 x0" | tee "$LOGS/pools.remove"
+	wait
+	grep -q 'removed x0 from fs4' "$LOGS/pools.remove"
+	for v in "${VMS[@]}"; do
+		[ "$(vm "$v" "echo 3 >/proc/sys/vm/drop_caches; sha256sum <$m/run/big.dat")" = "$sha" ]
+	done
+	[ "$(vm "${VMS[0]}" "wc -l <$m/run/during2.log")" = 200 ]
+	vm "${VMS[2]}" "filefrag -v -b65536 $m/run/big.dat | awk '\$1 ~ /^[0-9]+:\$/ {print \$4}' | tr -d . | awk '{print rshift(\$1 * 65536, 48)}' | sort -u" | tee "$LOGS/pools.disks"
+	! grep -qx 4 "$LOGS/pools.disks"
+	vm "${VMS[0]}" "tess fs list" | tee "$LOGS/pools.fslist"
 	for v in "${VMS[@]}"; do
 		vm "$v" "umount $m"
 	done
 	vm "${VMS[2]}" "tess fs fsck fs4" | tee "$LOGS/pools.fsck2"
 	grep -q ' 0 problems, 0 repaired, 0 orphans' "$LOGS/pools.fsck2"
-	log "PASS: storage pools, placement and migration"
+	# Mounts afterwards never touch the removed disk.
+	vm "${VMS[0]}" "tess nsd list" | tee "$LOGS/pools.nsds"
+	for v in "${VMS[@]}"; do
+		vm "$v" "tess fs mount fs4 $m"
+	done
+	[ "$(vm "${VMS[1]}" "sha256sum <$m/run/big.dat")" = "$sha" ]
+	for v in "${VMS[@]}"; do
+		vm "$v" "umount $m"
+	done
+	log "PASS: storage pools, placement and migration, restripe, disk removal"
 }
 
 # Stress (M2): fsx on a private file and fsstress in a private directory

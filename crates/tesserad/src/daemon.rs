@@ -33,7 +33,7 @@ use tess_raft::{
 
 use crate::config::{ClusterConfig, parse_hex16};
 use crate::proto::{
-    ConfigCmd, Envelope, PeerBody, RaftStatus, Request, Response, read_frame, write_frame,
+    ConfigCmd, Envelope, JobCmd, PeerBody, RaftStatus, Request, Response, read_frame, write_frame,
 };
 use crate::store::{Identity, Store};
 
@@ -253,6 +253,117 @@ fn module_loop(w: Watch, tx: Sender<Ev>) {
     }
 }
 
+/// Names of the tessera file systems mounted on this node.
+fn mounted_fs() -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_to_string("/proc/mounts")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let (src, _, ty) = (w.next()?, w.next()?, w.next()?);
+            (ty == "tessera").then(|| src.to_owned())
+        })
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Job worker (§19.3): while a job runs on a file system mounted here,
+/// claim its chunks from the config store, run them in the module and
+/// report back. Chunk work is idempotent: a chunk of a node that failed
+/// or restarted is simply run again.
+fn job_loop(w: Watch, socket: std::path::PathBuf) {
+    let client = crate::api::Client::new(socket).retry_for(Duration::from_secs(5));
+    let mut released = false;
+    let mut idle = Duration::from_millis(0);
+    loop {
+        std::thread::sleep(idle);
+        idle = Duration::from_secs(1);
+        let (me, running) = {
+            let g = match w.0.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let running = g.cfg.as_ref().is_some_and(|c| {
+                c.jobs
+                    .iter()
+                    .any(|j| j.state == crate::config::JobState::Running)
+            });
+            (g.me, running)
+        };
+        if me == 0 {
+            continue;
+        }
+        if !released {
+            if client.job(JobCmd::Release { node: me }).is_ok() {
+                released = true;
+            }
+            continue;
+        }
+        if !running {
+            continue;
+        }
+        let mounted: Vec<Bytes> = mounted_fs()
+            .into_iter()
+            .map(|s| Bytes(s.into_bytes()))
+            .collect();
+        if mounted.is_empty() {
+            continue;
+        }
+        let Ok(Response::JobChunk {
+            id,
+            fs,
+            kind,
+            arg,
+            from,
+            to,
+        }) = client.job(JobCmd::Claim { node: me, mounted })
+        else {
+            continue;
+        };
+        if id == 0 {
+            continue;
+        }
+        let r = crate::genl::Module::open().and_then(|m| {
+            m.job_step(&tess_proto::ctl::JobStep {
+                fs_name: fs,
+                kind,
+                arg,
+                from_ino: from,
+                to_ino: to,
+            })
+        });
+        let cmd = match r {
+            Ok(d) => JobCmd::Done {
+                id,
+                node: me,
+                from,
+                inodes: d.inodes,
+                moved: d.moved,
+                max_ino: d.max_ino,
+            },
+            Err(e) => {
+                eprintln!("tesserad: job {id} chunk from inode {from}: {e}");
+                JobCmd::Fail {
+                    id,
+                    node: me,
+                    from,
+                    error: Bytes(e.to_string().into_bytes()),
+                }
+            }
+        };
+        // Reported until the store takes it; then straight to the next.
+        for _ in 0..60 {
+            if client.job(cmd.clone()).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        idle = Duration::from_millis(0);
+    }
+}
+
 /// Push the view if the module's differs from the configuration.
 fn push_module(
     module: &crate::genl::Module,
@@ -307,6 +418,8 @@ pub fn run(o: Opts) -> io::Result<()> {
     if o.module {
         let (w, tx) = (watch.clone(), tx.clone());
         std::thread::spawn(move || module_loop(w, tx));
+        let (w, sock) = (watch.clone(), o.socket.clone());
+        std::thread::spawn(move || job_loop(w, sock));
         if o.metrics_port != 0 {
             let addr = std::net::SocketAddr::from((Ipv4Addr::UNSPECIFIED, o.metrics_port));
             std::thread::spawn(move || {
@@ -599,6 +712,7 @@ impl Daemon {
                 let cmd = ConfigCmd::Cas { base_epoch, config };
                 self.propose(cmd, reply)?;
             }
+            Request::Job(j) => self.propose(ConfigCmd::Job(j), reply)?,
             Request::Status | Request::Bootstrap { .. } => {}
         }
         Ok(())
@@ -776,8 +890,10 @@ impl Daemon {
     }
 
     fn apply(&mut self, cmd: &[u8]) -> Response {
-        let Ok(ConfigCmd::Cas { base_epoch, config }) = ConfigCmd::from_slice(cmd) else {
-            return Response::Error(text("undecodable command"));
+        let (base_epoch, config) = match ConfigCmd::from_slice(cmd) {
+            Ok(ConfigCmd::Cas { base_epoch, config }) => (base_epoch, config),
+            Ok(ConfigCmd::Job(j)) => return self.apply_job(j),
+            Err(_) => return Response::Error(text("undecodable command")),
         };
         let cur = self.cfg.as_ref().map_or(0, |c| c.cluster.epoch);
         if cur != base_epoch {
@@ -791,6 +907,73 @@ impl Daemon {
                 Response::Updated { epoch }
             }
             Err(e) => Response::Error(text(e.to_string())),
+        }
+    }
+
+    /// Apply a job command (deterministic: every replica gets the same
+    /// configuration). The epoch stays: nodes do not reinstall anything.
+    fn apply_job(&mut self, j: JobCmd) -> Response {
+        let Some(c) = self.cfg.as_mut() else {
+            return Response::Error(text("no cluster"));
+        };
+        let s = |b: &Bytes| String::from_utf8_lossy(&b.0).into_owned();
+        match j {
+            JobCmd::Submit { fs, kind, arg } => match c.job_submit(&s(&fs), kind, arg) {
+                Ok(id) => Response::JobOk { id },
+                Err(e) => Response::Error(text(e.to_string())),
+            },
+            JobCmd::Claim { node, mounted } => {
+                let m: Vec<String> = mounted.iter().map(s).collect();
+                match c.job_claim(node, &m) {
+                    Some((id, fs, kind, arg, from, to)) => Response::JobChunk {
+                        id,
+                        fs: Bytes(fs.into_bytes()),
+                        kind,
+                        arg,
+                        from,
+                        to,
+                    },
+                    None => Response::JobChunk {
+                        id: 0,
+                        fs: Bytes::default(),
+                        kind: 0,
+                        arg: 0,
+                        from: 0,
+                        to: 0,
+                    },
+                }
+            }
+            JobCmd::Done {
+                id,
+                node,
+                from,
+                inodes,
+                moved,
+                max_ino,
+            } => {
+                c.job_done(id, node, from, inodes, moved, max_ino);
+                Response::JobOk { id }
+            }
+            JobCmd::Fail {
+                id,
+                node,
+                from,
+                error,
+            } => {
+                c.job_fail(id, node, from, &s(&error));
+                Response::JobOk { id }
+            }
+            JobCmd::Cancel { id } => {
+                if c.job_cancel(id) {
+                    Response::JobOk { id }
+                } else {
+                    Response::Error(text(format!("no running job {id}")))
+                }
+            }
+            JobCmd::Release { node } => {
+                c.job_release(node);
+                Response::JobOk { id: 0 }
+            }
         }
     }
 

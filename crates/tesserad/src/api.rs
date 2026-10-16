@@ -120,6 +120,11 @@ impl Client {
         }
     }
 
+    /// A job command (§19.3).
+    pub fn job(&self, cmd: crate::proto::JobCmd) -> Res<Response> {
+        self.call_retry(&Request::Job(cmd))
+    }
+
     pub fn status(&self) -> Res<RaftStatus> {
         match self.call(&Request::Status)? {
             Response::Status(s) => Ok(s),

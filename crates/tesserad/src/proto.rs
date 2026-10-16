@@ -28,6 +28,45 @@ pub enum Request {
     Bootstrap { config: Bytes } = 2,
     /// Raft view of this daemon.
     Status = 3,
+    /// Parallel admin jobs (§19.3): replicated, keep the epoch.
+    Job(JobCmd) = 4,
+}
+
+/// Job commands of the config store (§19.3).
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[repr(u8)]
+pub enum JobCmd {
+    Submit {
+        fs: Bytes,
+        kind: u8,
+        arg: u32,
+    } = 0,
+    /// A chunk for `node`, which mounts the file systems `mounted`.
+    Claim {
+        node: u32,
+        mounted: Vec<Bytes>,
+    } = 1,
+    Done {
+        id: u64,
+        node: u32,
+        from: u64,
+        inodes: u64,
+        moved: u64,
+        max_ino: u64,
+    } = 2,
+    Fail {
+        id: u64,
+        node: u32,
+        from: u64,
+        error: Bytes,
+    } = 3,
+    Cancel {
+        id: u64,
+    } = 4,
+    /// `node` restarted: hand its chunks out again.
+    Release {
+        node: u32,
+    } = 5,
 }
 
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]
@@ -57,6 +96,19 @@ pub enum Response {
     Retry(Bytes) = 3,
     Error(Bytes) = 4,
     Status(RaftStatus) = 5,
+    /// A job command applied; `id` of a submitted job.
+    JobOk {
+        id: u64,
+    } = 6,
+    /// A chunk to process (`id` 0: none).
+    JobChunk {
+        id: u64,
+        fs: Bytes,
+        kind: u8,
+        arg: u32,
+        from: u64,
+        to: u64,
+    } = 7,
 }
 
 /// Daemon-to-daemon payload.
@@ -144,5 +196,9 @@ pub fn read_frame<T: Wire>(r: &mut impl Read) -> io::Result<T> {
 pub enum ConfigCmd {
     /// Replace the configuration if its epoch is `base_epoch`; the new
     /// one gets epoch `base_epoch + 1`.
-    Cas { base_epoch: u64, config: Bytes } = 0,
+    Cas {
+        base_epoch: u64,
+        config: Bytes,
+    } = 0,
+    Job(JobCmd) = 1,
 }
