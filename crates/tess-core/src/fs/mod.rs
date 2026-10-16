@@ -267,13 +267,29 @@ impl Ctx<'_> {
         }
     }
 
+    /// Verify the metadata block at `loc` (already locked): its CRC once
+    /// after it is read from disk, its header every time.
+    pub fn verify(
+        &mut self,
+        loc: Loc,
+        exp: &Expect,
+    ) -> Result<(BlockHeader, BlockTrailer), FsError> {
+        let bs = self.geo.block_size();
+        if self.tx.has(loc) || self.cache.verified(loc) {
+            return Ok(block::open_trusted(self.read(loc, bs)?, exp)?);
+        }
+        let r = block::open(self.read(loc, bs)?, exp)?;
+        self.cache.set_verified(loc);
+        Ok(r)
+    }
+
     /// Payload of a verified metadata block.
     pub fn block(&mut self, a: DiskAddr, exp: &Expect) -> Result<&[u8], FsError> {
         let loc = self.loc(a)?;
         self.lock(self.block_key(exp), Mode::Ro, loc)?;
         let bs = self.geo.block_size();
+        self.verify(loc, exp)?;
         let b = self.read(loc, bs)?;
-        block::open(b, exp)?;
         let r = block::payload_range(bs)?;
         b.get(r).ok_or(FsError::Corrupt)
     }
@@ -301,14 +317,15 @@ impl Ctx<'_> {
         let loc = self.loc(a)?;
         self.lock(self.block_key(exp), Mode::Xw, loc)?;
         let bs = self.geo.block_size();
+        let (mut hdr, trailer) = self.verify(loc, exp)?;
         let b = self.write(loc, bs, exp.block_type)?;
-        let (mut hdr, trailer) = block::open(b, exp)?;
         let r = f(
             &mut hdr,
             b.get_mut(block::payload_range(bs)?)
                 .ok_or(FsError::Corrupt)?,
         )?;
-        block::seal(b, &hdr, &trailer)?;
+        block::put_header(b, &hdr, &trailer)?;
+        self.tx.unsealed(loc);
         Ok(r)
     }
 
@@ -317,8 +334,8 @@ impl Ctx<'_> {
         let loc = self.loc(a)?;
         self.lock(self.block_key(exp), Mode::Ro, loc)?;
         let bs = self.geo.block_size();
+        let (hdr, _) = self.verify(loc, exp)?;
         let b = self.read(loc, bs)?;
-        let (hdr, _) = block::open(b, exp)?;
         let r = block::payload_range(bs)?;
         Ok((hdr.level, b.get(r).ok_or(FsError::Corrupt)?))
     }
@@ -349,7 +366,8 @@ impl Ctx<'_> {
         let b = self.tx.create(loc, bs, exp.block_type as u16);
         f(b.get_mut(block::payload_range(bs)?)
             .ok_or(FsError::Corrupt)?)?;
-        block::seal(b, &hdr, &BlockTrailer::default())?;
+        block::put_header(b, &hdr, &BlockTrailer::default())?;
+        self.tx.unsealed(loc);
         Ok(())
     }
 

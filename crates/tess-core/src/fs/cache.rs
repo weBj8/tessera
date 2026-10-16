@@ -34,6 +34,9 @@ impl Loc {
 struct Unit {
     data: Vec<u8>,
     dirty: bool,
+    /// A metadata block whose CRC was checked since it was read (or that
+    /// was written here): later opens skip the CRC.
+    verified: bool,
     /// Block type for journal images (`BlockType as u16`).
     kind: u16,
 }
@@ -138,6 +141,17 @@ impl Cache {
         self.units.contains_key(&loc)
     }
 
+    /// Whether the cached block at `loc` passed its CRC check.
+    pub fn verified(&self, loc: Loc) -> bool {
+        self.units.get(&loc).is_some_and(|u| u.verified)
+    }
+
+    pub fn set_verified(&mut self, loc: Loc) {
+        if let Some(u) = self.units.get_mut(&loc) {
+            u.verified = true;
+        }
+    }
+
     /// Queue a read without failing (prefetch).
     pub fn want(&mut self, loc: Loc, len: usize) -> Result<(), FsError> {
         let len = u32::try_from(len).map_err(|_| FsError::Inval)?;
@@ -164,6 +178,7 @@ impl Cache {
             Unit {
                 data,
                 dirty: false,
+                verified: false,
                 kind: 0,
             },
         );
@@ -193,6 +208,7 @@ impl Cache {
             Unit {
                 data,
                 dirty: true,
+                verified: true,
                 kind,
             },
         );
@@ -309,6 +325,8 @@ pub struct Effects {
 #[derive(Default)]
 pub struct Tx {
     w: BTreeMap<Loc, (Vec<u8>, u16)>,
+    /// Metadata blocks of `w` whose CRC is computed in [`Tx::apply`].
+    unsealed: BTreeSet<Loc>,
     /// Ranges to zero on disk before the next data or metadata write
     /// (newly allocated blocks that are not written as a whole unit).
     pub zero: Vec<(Loc, u64)>,
@@ -362,6 +380,16 @@ impl Tx {
         }
     }
 
+    /// Whether this transaction wrote `loc`.
+    pub fn has(&self, loc: Loc) -> bool {
+        self.w.contains_key(&loc)
+    }
+
+    /// The metadata block at `loc` (in `w`) gets its CRC at apply.
+    pub fn unsealed(&mut self, loc: Loc) {
+        self.unsealed.insert(loc);
+    }
+
     /// A fresh zero-filled unit that does not need to be read first.
     pub fn create(&mut self, loc: Loc, len: usize, kind: u16) -> &mut [u8] {
         let e = self.w.entry(loc).or_insert_with(|| (Vec::new(), kind));
@@ -376,7 +404,12 @@ impl Tx {
 
     /// Merge into the cache; returns the side effects to apply.
     pub fn apply(self, cache: &mut Cache) -> Effects {
-        for (loc, (data, kind)) in self.w {
+        for (loc, (mut data, kind)) in self.w {
+            if self.unsealed.contains(&loc) {
+                // Only fails for a unit too short to be a block, which
+                // `put_header` already refused.
+                let _ = tess_format::block::reseal(&mut data);
+            }
             cache.put_dirty(loc, data, kind);
         }
         Effects {

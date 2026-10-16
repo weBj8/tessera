@@ -309,15 +309,51 @@ pub fn seal(
     crate::codec::put_u32(block, BlockHeader::CRC_OFFSET, crc)
 }
 
+/// Write header and trailer into `block` without computing its CRC: the
+/// caller seals it later with [`reseal`] (a block changed several times
+/// is checksummed once).
+pub fn put_header(
+    block: &mut [u8],
+    hdr: &BlockHeader,
+    trailer: &BlockTrailer,
+) -> Result<(), FormatError> {
+    let len = block.len();
+    payload_range(len)?;
+    let mut h = *hdr;
+    h.crc32c = 0;
+    h.to_bytes(block)?;
+    let tail = block
+        .get_mut(len - BlockTrailer::SIZE..)
+        .ok_or(FormatError::Truncated)?;
+    trailer.to_bytes(tail)
+}
+
+/// Recompute the CRC of a block whose header is in place.
+pub fn reseal(block: &mut [u8]) -> Result<(), FormatError> {
+    payload_range(block.len())?;
+    let crc = crc32c_skip(block, BlockHeader::CRC_OFFSET);
+    crate::codec::put_u32(block, BlockHeader::CRC_OFFSET, crc)
+}
+
 /// Decode and fully verify a metadata block: magic, version, CRC, and
 /// owner/type/position against `expect`.
 pub fn open(block: &[u8], expect: &Expect) -> Result<(BlockHeader, BlockTrailer), FormatError> {
-    let len = block.len();
-    payload_range(len)?;
     let hdr = BlockHeader::from_bytes(block)?;
     if crc32c_skip(block, BlockHeader::CRC_OFFSET) != hdr.crc32c {
         return Err(FormatError::BadCrc);
     }
+    open_trusted(block, expect)
+}
+
+/// [`open`] without the CRC check, for a block whose bytes were already
+/// verified (or written by us) since they came from disk.
+pub fn open_trusted(
+    block: &[u8],
+    expect: &Expect,
+) -> Result<(BlockHeader, BlockTrailer), FormatError> {
+    let len = block.len();
+    payload_range(len)?;
+    let hdr = BlockHeader::from_bytes(block)?;
     if hdr.block_type != expect.block_type
         || hdr.fs_id_lo != expect.fs_id_lo
         || hdr.owner_ino != expect.owner_ino

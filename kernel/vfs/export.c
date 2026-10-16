@@ -62,8 +62,18 @@ static struct inode *tess_export_iget(struct super_block *sb, u64 ino, u32 gen)
 	if (err)
 		return ERR_PTR(err);
 	/* Gone (generation 0: any incarnation, from a handle without one). */
-	if ((gen && a.generation != gen) || !a.nlink)
+	if (gen && a.generation != gen)
 		return ERR_PTR(-ESTALE);
+	/* Unlinked: still valid while open here (an orphan, §9.3). */
+	if (!a.nlink) {
+		struct inode *inode = ilookup(sb, ino);
+
+		if (inode && inode->i_generation == a.generation &&
+		    !(inode_state_read_once(inode) & (I_FREEING | I_WILL_FREE)))
+			return inode;
+		iput(inode);
+		return ERR_PTR(-ESTALE);
+	}
 	return tess_iget(sb, &a);
 }
 

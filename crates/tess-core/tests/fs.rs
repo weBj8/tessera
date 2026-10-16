@@ -1873,3 +1873,34 @@ fn read_blocks(fs: &mut Fs, d: &mut Disks, ino: u64, blocks: u64) -> Vec<u8> {
     }
     out
 }
+
+/// The block map addresses exactly `max_file_size` bytes: the last block
+/// below it maps (four levels of indirect blocks), the next one is
+/// `TooBig` instead of wrapping around (xfstests generic/525).
+#[test]
+fn max_file_size_is_the_block_map_limit() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let f = create(&mut fs, &mut d, ROOT, "big", mode::S_IFREG).unwrap();
+    let bs = fs.block_size();
+    let max = fs.max_file_size();
+    assert!(max > 1 << 50 && max <= i64::MAX as u64, "{max}");
+    let last = max / bs - 1;
+    let (loc, _) = drive(&mut fs, &mut d, |x| x.map(f, last, true))
+        .unwrap()
+        .unwrap();
+    d.exec(IoReq::Write {
+        loc,
+        data: vec![0x61; bs as usize],
+    });
+    let again = drive(&mut fs, &mut d, |x| x.map(f, last, false))
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.0, loc);
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.map(f, last + 1, true)).err(),
+        Some(FsError::TooBig)
+    );
+    sync(&mut fs, &mut d);
+}

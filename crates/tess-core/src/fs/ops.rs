@@ -361,6 +361,22 @@ impl Fs {
         self.geo.as_ref().map_or(0, |g| g.block_size() as u64)
     }
 
+    /// Largest file size the block map can address: every tail pointer of
+    /// an inode without inline xattrs over `MAX_LEVELS` levels of indirect
+    /// blocks, at most `i64::MAX` (§7.5).
+    pub fn max_file_size(&self) -> u64 {
+        let Some(g) = self.geo.as_ref() else {
+            return 0;
+        };
+        let bs = g.block_size() as u64;
+        let per = tess_format::inode::ptrs_per_ind(g.block_size()) as u64;
+        let tail = tess_format::inode::tail_ptr_count(g.inode_size, 0) as u64;
+        (0..tess_format::inode::MAX_LEVELS)
+            .try_fold(tail, |s, _| s.checked_mul(per))
+            .and_then(|blocks| blocks.checked_mul(bs))
+            .map_or(i64::MAX as u64, |b| b.min(i64::MAX as u64))
+    }
+
     // ---- mount ----------------------------------------------------------
 
     /// Advance the mount; `Need` until done.

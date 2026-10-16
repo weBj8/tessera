@@ -175,10 +175,10 @@ impl Ctx<'_> {
                 let (a, exp) = self.segment(r, disk, k)?;
                 let loc = Loc::new(a.disk, self.geo.byte_off(a)?);
                 self.lock(self.block_key(&exp), tess_proto::types::Mode::Ro, loc)?;
+                self.verify(loc, &exp)?;
                 let quarantine = &self.alloc.quarantine;
                 let bs = self.geo.block_size();
                 let raw = self.tx.read(self.cache, loc, bs)?;
-                tess_format::block::open(raw, &exp)?;
                 let pl = raw
                     .get(tess_format::block::payload_range(bs)?)
                     .ok_or(FsError::Corrupt)?;

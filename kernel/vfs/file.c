@@ -799,6 +799,12 @@ static long tess_fallocate(struct file *file, int mode, loff_t off,
 		return -ENODEV;
 	if (check_add_overflow(off, len, &end) || end > inode->i_sb->s_maxbytes)
 		return -EFBIG;
+	/* RLIMIT_FSIZE (SIGXFSZ) when the size would grow. */
+	if (!(mode & (FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE))) {
+		err = inode_newsize_ok(inode, end);
+		if (err)
+			return err;
+	}
 	err = range_get(inode, TESS_MODE_XW);
 	if (err)
 		return err;

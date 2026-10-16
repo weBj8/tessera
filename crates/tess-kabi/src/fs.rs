@@ -1080,6 +1080,18 @@ pub unsafe extern "C" fn tess_fs_block_size(f: *mut tess_fs) -> u64 {
         .map_or(0, Fs::block_size)
 }
 
+/// Largest file size of the mounted file system (`s_maxbytes`).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_max_file_size(f: *mut tess_fs) -> u64 {
+    // SAFETY: caller contract.
+    unsafe { fs(f) }
+        .and_then(|f| f.fs.as_ref())
+        .map_or(0, Fs::max_file_size)
+}
+
 /// # Safety
 /// `f` must be live; `out` writable.
 #[unsafe(no_mangle)]

@@ -245,7 +245,8 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_fs_info = s;
 	sb->s_magic = TESSERA_MAGIC;
 	sb->s_op = &tess_sops;
-	sb->s_maxbytes = MAX_LFS_FILESIZE;
+	sb->s_maxbytes = min_t(u64, MAX_LFS_FILESIZE,
+			       tess_fs_max_file_size(s->fs));
 	sb->s_time_gran = 1;
 	sb->s_xattr = tess_xattr_handlers;
 	sb->s_export_op = &tess_export_ops;

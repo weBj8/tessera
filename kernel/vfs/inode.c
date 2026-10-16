@@ -579,6 +579,14 @@ static int tess_setattr(struct mnt_idmap *idmap, struct dentry *d,
 		/* Only a shrink frees blocks: blocks past a grown size are
 		 * preallocated (FALLOC_FL_KEEP_SIZE) and stay. */
 		shrink = ia->ia_size < i_size_read(inode);
+		/* truncate(2) changing the size updates the times too
+		 * (ftruncate passes them). */
+		if (ia->ia_size != i_size_read(inode) &&
+		    !(ia->ia_valid & ATTR_MTIME)) {
+			ia->ia_ctime = inode_set_ctime_current(inode);
+			ia->ia_mtime = ia->ia_ctime;
+			ia->ia_valid |= ATTR_MTIME | ATTR_CTIME;
+		}
 		sa.valid |= TESS_SET_SIZE | (shrink ? TESS_SET_TRUNC : 0);
 		sa.size = ia->ia_size;
 	}
@@ -625,6 +633,11 @@ static int tess_setattr(struct mnt_idmap *idmap, struct dentry *d,
 		inode_set_mtime_to_ts(inode, ts64(a.mtime));
 	}
 	tess_inode_set_attr(inode, &a);
+	/* Times set explicitly win over the in-memory ones (size_valid). */
+	if (ia->ia_valid & ATTR_MTIME)
+		inode_set_mtime_to_ts(inode, ia->ia_mtime);
+	if (ia->ia_valid & ATTR_CTIME)
+		inode_set_ctime_to_ts(inode, ia->ia_ctime);
 	/* The access ACL follows a mode change (§16.2). */
 	if (ia->ia_valid & ATTR_MODE)
 		err = posix_acl_chmod(idmap, d, inode->i_mode);
@@ -665,11 +678,21 @@ static int tess_getattr(struct mnt_idmap *idmap, const struct path *path,
 
 	/* Another node may have changed it; skip only if asked to. */
 	if (!(flags & AT_STATX_DONT_SYNC)) {
+		/* Blocks are allocated at writeback: write dirty pages first
+		 * so st_blocks counts them (as delalloc reservations would). */
+		if (S_ISREG(inode->i_mode) && (mask & STATX_BLOCKS) &&
+		    mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY)) {
+			err = filemap_write_and_wait(inode->i_mapping);
+			if (err)
+				return err;
+		}
 		err = tess_refresh(inode);
 		if (err)
 			return err;
 	}
 	generic_fillattr(idmap, mask, inode, stat);
+	/* The allocation unit: whole-block I/O is cheapest (§D.2). */
+	stat->blksize = TESS_SB(inode->i_sb)->block_size;
 	return 0;
 }
 

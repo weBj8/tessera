@@ -736,7 +736,8 @@ scratch_disk() {
 # xfstests (M1 exit criterion): the generic quick group on the first VM,
 # over a test file system on its data disk and a scratch file system on a
 # second disk (added to the VM if missing). XFSTESTS_GROUP / XFSTESTS_ARGS
-# override what runs; tests/vm/xfstests/exclude lists the tests known not
+# override what runs; XFSTESTS_BATCH=N runs the Nth batch of 20 tests
+# (XFSTESTS_BATCH_SIZE) of the generic quick group; tests/vm/xfstests/exclude lists the tests known not
 # to apply, with reasons. Results go to $LOGS/xfstests.
 xfstests() {
 	local v=$BUILD_VM sd
@@ -758,8 +759,17 @@ xfstests() {
 	vm "$v" "umount /mnt/test /mnt/scratch 2>/dev/null; tess nsd create d1 --device $(data_disk "$v") --force >/dev/null 2>&1 || true
 		tess nsd create s1 --device /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_incus_$sd--scratch --force >/dev/null 2>&1 || true
 		mkfs.tessera xtest >/dev/null && mkfs.tessera xscratch >/dev/null"
-	log "running xfstests ${XFSTESTS_GROUP:--g quick} on $v"
-	vm "$v" "cd /root/xfstests && ./check -E /root/xt/exclude ${XFSTESTS_ARGS:-${XFSTESTS_GROUP:--g quick}} >/root/xfstests.out 2>&1; tail -n 6 /root/xfstests.out" | tee "$LOGS/xfstests.summary"
+	local args=${XFSTESTS_ARGS:-${XFSTESTS_GROUP:--g quick}}
+	if [ -n "${XFSTESTS_BATCH:-}" ]; then
+		# Batch N (from 1) of the generic quick group, in test order,
+		# XFSTESTS_BATCH_SIZE (20) tests each.
+		local size=${XFSTESTS_BATCH_SIZE:-20}
+		args=$(vm "$v" "cd /root/xfstests/tests && grep -l '^_begin_fstest.*\\bquick\\b' generic/[0-9][0-9][0-9]" |
+			sort | sed -n "$(((XFSTESTS_BATCH - 1) * size + 1)),$((XFSTESTS_BATCH * size))p" | tr '\n' ' ')
+		[ -n "$args" ] || { log "xfstests batch $XFSTESTS_BATCH is empty"; return 1; }
+	fi
+	log "running xfstests $args on $v"
+	vm "$v" "cd /root/xfstests && rm -rf results && ./check -E /root/xt/exclude $args >/root/xfstests.out 2>&1; tail -n 6 /root/xfstests.out" | tee "$LOGS/xfstests.summary"
 	mkdir -p "$LOGS/xfstests"
 	vm "$v" "cd /root/xfstests && cat /root/xfstests.out; for f in results/*/*.out.bad; do [ -e \"\$f\" ] && { echo \"=== \$f\"; head -n 40 \"\$f\"; }; done; true" >"$LOGS/xfstests/report" 2>&1
 	if grep -q '^Failures:' "$LOGS/xfstests.summary" ||

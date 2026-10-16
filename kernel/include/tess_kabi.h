@@ -881,6 +881,14 @@ int32_t tess_fs_mount(struct tess_fs *f, struct tess_ts now);
 uint64_t tess_fs_block_size(struct tess_fs *f);
 
 /**
+ * Largest file size of the mounted file system (`s_maxbytes`).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint64_t tess_fs_max_file_size(struct tess_fs *f);
+
+/**
  * # Safety
  * `f` must be live; `out` writable.
  */
