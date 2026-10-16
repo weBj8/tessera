@@ -456,9 +456,9 @@ cluster() {
 	[ -n "$fid" ]
 	vm "${VMS[1]}" "tess quota set fs3 --fileset $fid --inodes 40"
 	for v in "${VMS[@]}"; do
-		vm "$v" "mkdir -p $m/proj/$v && for i in \$(seq 20); do echo x >$m/proj/$v/\$i 2>/dev/null || true; done"
+		vm "$v" "mkdir -p $m/proj/$v 2>/dev/null; for i in \$(seq 20); do echo x >$m/proj/$v/\$i 2>/dev/null || true; done"
 	done
-	# 1 root + 3 directories + 36 files.
+	# The limit of 40 inodes (the root included) holds across the nodes.
 	[ "$(vm "${VMS[2]}" "find $m/proj | wc -l")" -eq 40 ]
 	[ "$(vm "${VMS[1]}" "tess fileset of $m/proj/${VMS[0]}/1" | awk 'NR == 2 {print $2}')" = proj ]
 	vm "${VMS[2]}" "tess fileset list $m" | tee -a "$LOGS/cluster.fileset"
