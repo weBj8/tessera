@@ -148,17 +148,45 @@ void tess_expel(void)
 }
 
 /* A new mount request: live mounts of its file system take its policy. */
-void tess_prepare_changed(const void *blob, size_t len)
+struct tess_prep_work {
+	struct work_struct work;
+	size_t len;
+	u8 blob[];
+};
+
+static void tess_prep_work_fn(struct work_struct *w)
 {
+	struct tess_prep_work *pw = container_of(w, struct tess_prep_work, work);
 	struct tess_sb *s;
 
 	mutex_lock(&tm.mounts_lock);
 	list_for_each_entry(s, &tm.mounts, list) {
 		tess_lock(s);
-		tess_fs_prepare_changed(s->fs, blob, len);
+		tess_fs_prepare_changed(s->fs, pw->blob, pw->len);
 		tess_unlock(s);
 	}
 	mutex_unlock(&tm.mounts_lock);
+	kfree(pw);
+}
+
+/*
+ * Applied asynchronously: a mount may hold its lock while it waits for a
+ * disk server that already runs the next membership epoch, which this
+ * node only installs after the mount requests (tesserad's order).
+ * Waiting for the mount lock here held the epoch back until that I/O
+ * timed out.
+ */
+void tess_prepare_changed(const void *blob, size_t len)
+{
+	struct tess_prep_work *pw = kmalloc(struct_size(pw, blob, len),
+					    GFP_KERNEL);
+
+	if (!pw)
+		return;
+	INIT_WORK(&pw->work, tess_prep_work_fn);
+	pw->len = len;
+	memcpy(pw->blob, blob, len);
+	queue_work(tm.svc_wq, &pw->work);
 }
 
 static void tess_tick(struct work_struct *w)
