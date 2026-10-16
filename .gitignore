@@ -13,3 +13,4 @@
 /kernel/Module.symvers
 /kernel/modules.order
 /kernel/libtess_kabi.a
+tests/vm/run-*.sh

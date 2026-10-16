@@ -658,16 +658,31 @@ failover() {
 	local m=/mnt/fs3 last=${VMS[-1]} t0 t1 acked deadline
 	FS3_TS=$last fs3_up $((${#VMS[@]} - 1)) --lease-ms 5000 --failure-ms 8000 --ping-ms 500 --peer-timeout-ms 3000
 	vm "$last" "mkdir -p $m/fo && rm -f /root/acked"
+	log "$last holds open a 32 MiB file that ${VMS[0]} deletes"
+	vm "$last" "dd if=/dev/urandom of=$m/fo/orphan bs=1M count=32 status=none && sync -f $m/fo/orphan"
+	vm "$last" "nohup sh -c 'exec 3<$m/fo/orphan; sleep 100000' >/dev/null 2>&1 &"
+	sleep 1
+	vm "${VMS[0]}" "rm $m/fo/orphan"
+	local free0
 	log "$last creates and syncs files in a loop"
 	vm "$last" "nohup sh -c 'i=0; while :; do i=\$((i+1)); echo \$i >$m/fo/f\$i && sync -f $m/fo/f\$i && echo f\$i >>/root/acked || break; done' >/dev/null 2>&1 &"
 	sleep 5
 	log "cutting $last off the network"
 	net_cut "$last" down
+	# Before the recovery, which frees the orphan (recovery waits for
+	# the lease first). The token server role moves to this node.
+	free0=$(vm "${VMS[0]}" "stat -f -c %f $m")
 	t0=$SECONDS
 	log "${VMS[0]} creates in the same directory (waits for recovery)"
 	vm "${VMS[0]}" "echo survivor >$m/fo/survivor && sync -f $m/fo/survivor"
 	t1=$SECONDS
 	log "survivors resumed after $((t1 - t0)) s"
+	# The orphan the failed node held open is freed by the recovery.
+	deadline=$((SECONDS + 30))
+	until [ "$(vm "${VMS[0]}" "stat -f -c %f $m")" -ge $((free0 + 400)) ]; do
+		[ $SECONDS -lt $deadline ] || { log "FAIL: the failed node's orphan was not freed"; return 1; }
+		sleep 1
+	done
 	vm "${VMS[0]}" "tess node list" | tee "$LOGS/failover.nodes"
 	grep "$last" "$LOGS/failover.nodes" | grep -q ' down '
 	vm "${VMS[0]}" "tess fs list" | tee "$LOGS/failover.fs"
@@ -690,7 +705,7 @@ failover() {
 		log "FAIL: the expelled mount still works"
 		return 1
 	fi
-	vm "$last" "umount -l $m; sleep 1; tess fs mount fs3 $m"
+	vm "$last" "pkill -f 'sleep 100000'; umount -l $m; sleep 1; tess fs mount fs3 $m"
 	vm "$last" "echo back >$m/fo/back && sync -f $m/fo/back"
 	[ "$(same cat $m/fo/back)" = back ]
 	same ls $m/fo >"$LOGS/failover.ls"
