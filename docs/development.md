@@ -179,26 +179,33 @@ Harness conventions:
 
 ## xfstests
 
-`tests/vm/harness.sh xfstests` runs xfstests' `generic` quick group on the
-first VM: it clones and builds xfstests in `/root/xfstests`, installs the
-helpers from `tests/vm/xfstests/` (`mkfs.tessera`, `fsck.tessera`,
-`mount.tessera`, `setup.sh`), creates NSDs on the data and scratch disks and
-the file systems `xtest` and `xscratch`, then runs `./check`. Mount sources
-are file system names; `setup.sh` teaches xfstests to accept them, like
-virtiofs tags. `/etc/tessera/xfstests.map` names each file system's NSDs, so
+`tests/vm/harness.sh xfstests` runs xfstests' `generic` group on the VMs.
+For each VM it clones and builds xfstests in `/root/xfstests`, installs
+the helpers from `tests/vm/xfstests/` (`mkfs.tessera`, `fsck.tessera`,
+`mount.tessera`, `setup.sh`), and creates its own NSDs and file systems:
+`xdI` and `xtestI` on the data disk, `xsI` and `xscratchI` on a scratch
+disk. The token server of each is the VM itself. Mount sources are file
+system names; `setup.sh` teaches xfstests to accept them, like virtiofs
+tags. `/etc/tessera/xfstests.map` names each file system's NSDs, so
 `mkfs.tessera` can delete and create it again.
 
+The quick group has 647 tests, run in batches of 20. `XFSTESTS_BATCH=N`
+runs batches N, N+1, N+2 at the same time, one per VM:
+
 ```sh
-tests/vm/harness.sh deploy && tests/vm/harness.sh xfstests          # the quick group (several hours)
-XFSTESTS_ARGS="generic/092 generic/531" tests/vm/harness.sh xfstests  # some tests
-XFSTESTS_GROUP="-g auto" tests/vm/harness.sh xfstests
+tests/vm/harness.sh deploy
+XFSTESTS_BATCH=4 tests/vm/harness.sh xfstests       # batches 4, 5, 6
+XFSTESTS_ARGS="generic/092 generic/531" tests/vm/harness.sh xfstests   # first VM
+XFSTESTS_GROUP="-g quick" tests/vm/harness.sh xfstests                # all, first VM
 ```
 
-Output: `/root/xfstests.out` on the VM and `target/vm-logs/xfstests/` (the
-summary, every `.out.bad`). `tests/vm/xfstests/exclude` lists tests that
-don't apply, with the reason. Tests that need what tessera doesn't have
-(reflink, dedupe, collapse/insert range, a block device as `SCRATCH_DEV`)
-report "not run" by themselves.
+Output: `/root/xfstests.out` on each VM and `target/vm-logs/xfstests/VM/`
+(`summary`, and `report` with every `.out.bad`). Tests that need what
+tessera doesn't have (reflink, dedupe, a block device as `SCRATCH_DEV`,
+device mapper) report "not run" by themselves.
+
+Run the harness from a copy (`cp tests/vm/harness.sh tests/vm/run-x.sh`)
+when you mean to edit it during a run: bash reads a script as it runs it.
 
 A test that runs much longer than the others is usually tessera being
 quadratic somewhere: look at the busy process's stack (below) before

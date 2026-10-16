@@ -933,7 +933,22 @@ static long tess_fallocate(struct file *file, int mode, loff_t off,
 		truncate_pagecache_range(inode, off, end - 1);
 	}
 	if (!err && !(mode & FALLOC_FL_PUNCH_HOLE)) {
+		struct tess_statfs st;
+
 		last = DIV_ROUND_UP(end, bs);
+		/*
+		 * More than the free space plus what the file already has:
+		 * ENOSPC now instead of after allocating (and then freeing)
+		 * everything that is free.
+		 */
+		tess_lock(s);
+		err = tess_fs_statfs(s->fs, &st);
+		tess_unlock(s);
+		if (!err && last - off / bs >
+			    st.free_blocks + (inode->i_blocks >> (inode->i_blkbits - 9)))
+			err = -ENOSPC;
+	}
+	if (!err && !(mode & FALLOC_FL_PUNCH_HOLE)) {
 		for (b = off / bs; !err && b < last; b += n) {
 			n = min_t(u64, last - b, TESS_RANGE_CHUNK);
 			err = tess_meta_begin(s, TESS_MODE_XW);

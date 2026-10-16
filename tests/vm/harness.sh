@@ -22,7 +22,7 @@
 #   upgrade   rolling restart of every node under load, then upgrade commit
 #   stress    fsx and fsstress on every node at once (xfstests' ltp tools)
 #   pools     storage pools, placement and migration rules (M5)
-#   xfstests  xfstests generic quick group on the first VM (M1)
+#   xfstests  xfstests: XFSTESTS_BATCH=N runs quick-group batches N.. on all VMs at once
 #   failover  node failure: one VM is frozen holding the metadata token;
 #             the others recover its journal and continue; it rejoins
 #
@@ -810,52 +810,88 @@ scratch_disk() {
 	printf '/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_incus_%s--scratch\n' "$sd"
 }
 
-# xfstests (M1 exit criterion): the generic quick group on the first VM,
-# over a test file system on its data disk and a scratch file system on a
-# second disk (added to the VM if missing). XFSTESTS_GROUP / XFSTESTS_ARGS
-# override what runs; XFSTESTS_BATCH=N runs the Nth batch of 20 tests
-# (XFSTESTS_BATCH_SIZE) of the generic quick group; tests/vm/xfstests/exclude lists the tests known not
-# to apply, with reasons. Results go to $LOGS/xfstests.
-xfstests() {
-	local v=$BUILD_VM sd
-	sd=$(printf %s "$v" | sed 's/-/--/g')
-	up
-	check >/dev/null
+# xfstests (M1 exit criterion): each VM runs xfstests over a test file
+# system on its data disk and a scratch file system on a second disk
+# (added to the VM if missing); tests/vm/xfstests/exclude lists the tests
+# known not to apply, with reasons.
+# xfstests_prep VM INDEX: build xfstests in VM, install the helpers, and
+# create its NSDs (xdI on the data disk, xsI on the scratch disk) and file
+# systems (xtestI, xscratchI).
+xfstests_prep() {
+	local v=$1 i=$2
 	scratch_disk "$v" >/dev/null
 	log "building xfstests on $v"
 	vm "$v" "test -d /root/xfstests || git clone -q --depth 1 https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git /root/xfstests
-		pacman -S --needed --noconfirm autoconf automake libtool make gcc acl attr xfsprogs bc python psmisc quota-tools fio liburing libaio >/dev/null
+		pacman -S --needed --noconfirm autoconf automake libtool make gcc acl attr xfsprogs bc python psmisc quota-tools fio liburing libaio >/dev/null 2>&1
 		cd /root/xfstests && { test -x ltp/fsx && test -x src/godown && test -x src/aio-dio-regress/aio-dio-eof-race || make -k -j8 >/tmp/xfstests-build.log 2>&1 || true; }
-		test -x ltp/fsx && test -x src/godown" 
+		test -x ltp/fsx && test -x src/godown"
 	vm "$v" "rm -rf /root/xt && mkdir -p /root/xt"
 	for f in setup.sh mkfs.tessera fsck.tessera mount.tessera exclude; do
 		ssh "$HOST" "incus file push -q /dev/stdin $v/root/xt/$f" <"$ROOT/tests/vm/xfstests/$f"
 	done
-	vm "$v" "bash /root/xt/setup.sh"
-	log "NSDs and file systems for xfstests"
-	vm "$v" "umount /mnt/test /mnt/scratch 2>/dev/null; tess nsd create d1 --device $(data_disk "$v") --force >/dev/null 2>&1 || true
-		tess nsd create s1 --device /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_incus_$sd--scratch --force >/dev/null 2>&1 || true
-		mkfs.tessera xtest >/dev/null && mkfs.tessera xscratch >/dev/null"
-	local args=${XFSTESTS_ARGS:-${XFSTESTS_GROUP:--g quick}}
-	if [ -n "${XFSTESTS_BATCH:-}" ]; then
-		# Batch N (from 1) of the generic quick group, in test order,
-		# XFSTESTS_BATCH_SIZE (20) tests each.
-		local size=${XFSTESTS_BATCH_SIZE:-20}
-		args=$(vm "$v" "cd /root/xfstests/tests && grep -l '^_begin_fstest.*\\bquick\\b' generic/[0-9][0-9][0-9]" |
-			sort | sed -n "$(((XFSTESTS_BATCH - 1) * size + 1)),$((XFSTESTS_BATCH * size))p" | tr '\n' ' ')
-		[ -n "$args" ] || { log "xfstests batch $XFSTESTS_BATCH is empty"; return 1; }
-	fi
-	log "running xfstests $args on $v"
-	vm "$v" "cd /root/xfstests && rm -rf results && ./check -E /root/xt/exclude $args >/root/xfstests.out 2>&1; tail -n 6 /root/xfstests.out" | tee "$LOGS/xfstests.summary"
-	mkdir -p "$LOGS/xfstests"
-	vm "$v" "cd /root/xfstests && cat /root/xfstests.out; for f in results/*/*.out.bad; do [ -e \"\$f\" ] && { echo \"=== \$f\"; head -n 40 \"\$f\"; }; done; true" >"$LOGS/xfstests/report" 2>&1
-	if grep -q '^Failures:' "$LOGS/xfstests.summary" ||
-		! grep -Eq '^(Passed all [1-9][0-9]* tests|Not run:)' "$LOGS/xfstests/report" ||
-		grep -q '^Interrupted' "$LOGS/xfstests/report"; then
-		log "FAIL: xfstests failures, or none ran (see $LOGS/xfstests/report)"
+	vm "$v" "bash /root/xt/setup.sh $i"
+	log "NSDs and file systems for xfstests on $v"
+	vm "$v" "umount /mnt/test /mnt/scratch 2>/dev/null; tess nsd create xd$i --device $(data_disk "$v") --force >/dev/null 2>&1 || true
+		tess nsd create xs$i --device $(scratch_disk "$v") --force >/dev/null 2>&1 || true
+		mkfs.tessera xtest$i >/dev/null && mkfs.tessera xscratch$i >/dev/null"
+}
+
+# xfstests_batch N: the tests of batch N (from 1) of the generic quick
+# group, in test order, XFSTESTS_BATCH_SIZE (20) each.
+xfstests_batch() {
+	local size=${XFSTESTS_BATCH_SIZE:-20}
+	vm "$BUILD_VM" "cd /root/xfstests/tests && grep -l '^_begin_fstest.*\\bquick\\b' generic/[0-9][0-9][0-9]" |
+		sort | sed -n "$((($1 - 1) * size + 1)),$(($1 * size))p" | tr '\n' ' '
+}
+
+# xfstests_run VM ARGS OUT: run ./check ARGS in VM, report to OUT/;
+# fails on failures or when nothing ran.
+xfstests_run() {
+	local v=$1 args=$2 out=$3
+	mkdir -p "$out"
+	log "running xfstests on $v: $args"
+	vm "$v" "cd /root/xfstests && rm -rf results && ./check -E /root/xt/exclude $args >/root/xfstests.out 2>&1; tail -n 6 /root/xfstests.out" >"$out/summary"
+	vm "$v" "cd /root/xfstests && cat /root/xfstests.out; for f in results/*/*.out.bad; do [ -e \"\$f\" ] && { echo \"=== \$f\"; head -n 40 \"\$f\"; }; done; true" >"$out/report" 2>&1
+	sed "s/^/[$v] /" "$out/summary" >&2
+	if grep -q '^Failures:' "$out/summary" ||
+		! grep -Eq '^(Passed all [1-9][0-9]* tests|Not run:)' "$out/report" ||
+		grep -q '^Interrupted' "$out/report"; then
+		log "FAIL: xfstests on $v (see $out/report)"
 		return 1
 	fi
-	log "PASS: xfstests ${XFSTESTS_GROUP:--g quick}"
+}
+
+# xfstests: run the xfstests generic group on the VMs, each with its own
+# test and scratch file systems. XFSTESTS_BATCH=N runs batches N, N+1, ...
+# in parallel, one per VM (XFSTESTS_VMS of them, default all);
+# XFSTESTS_ARGS runs those tests on the first VM; else -g quick
+# (XFSTESTS_GROUP) on the first VM. Reports: $LOGS/xfstests/VM/.
+xfstests() {
+	local n=${XFSTESTS_VMS:-${#VMS[@]}} k pids=() rc=0 args
+	[ -n "${XFSTESTS_BATCH:-}" ] || n=1
+	up
+	check >/dev/null
+	rm -rf "$LOGS/xfstests"
+	for ((k = 0; k < n; k++)); do
+		xfstests_prep "${VMS[k]}" $((k + 1)) &
+		pids+=($!)
+	done
+	for p in "${pids[@]}"; do wait "$p" || rc=1; done
+	[ $rc = 0 ] || { log "FAIL: xfstests setup"; return 1; }
+	pids=()
+	for ((k = 0; k < n; k++)); do
+		if [ -n "${XFSTESTS_BATCH:-}" ]; then
+			args=$(xfstests_batch $((XFSTESTS_BATCH + k)))
+			[ -n "$args" ] || continue
+		else
+			args=${XFSTESTS_ARGS:-${XFSTESTS_GROUP:--g quick}}
+		fi
+		xfstests_run "${VMS[k]}" "$args" "$LOGS/xfstests/${VMS[k]}" &
+		pids+=($!)
+	done
+	for p in "${pids[@]}"; do wait "$p" || rc=1; done
+	[ $rc = 0 ] || return 1
+	log "PASS: xfstests"
 }
 
 # Storage pools and policy (§9.1, §18, M5 exit criterion): fs4 has a

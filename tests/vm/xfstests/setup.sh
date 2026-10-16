@@ -29,12 +29,17 @@ fi
 test -x src/locktest || make -C src locktest >/dev/null
 install -m 0755 /root/xt/mkfs.tessera /root/xt/fsck.tessera /root/xt/mount.tessera /usr/bin/
 mkdir -p /etc/tessera /mnt/test /mnt/scratch
-printf 'xtest d1\nxscratch s1\n' >/etc/tessera/xfstests.map
-cat >"$X/local.config" <<'CFG'
+# This VM's file systems and NSDs: names are cluster-wide, so each VM
+# running xfstests (argument: its index) has its own.
+i=${1:-1}
+# The scratch file system uses 10 GiB of its disk (`size=`): tests that
+# fill it (fallocate to ENOSPC: generic/103, 213) take time in proportion.
+printf 'xtest%s xd%s\nxscratch%s xs%s size=10G\n' "$i" "$i" "$i" "$i" >/etc/tessera/xfstests.map
+cat >"$X/local.config" <<CFG
 export FSTYP=tessera
-export TEST_DEV=xtest
+export TEST_DEV=xtest$i
 export TEST_DIR=/mnt/test
-export SCRATCH_DEV=xscratch
+export SCRATCH_DEV=xscratch$i
 export SCRATCH_MNT=/mnt/scratch
 CFG
 # Users some tests switch to.
