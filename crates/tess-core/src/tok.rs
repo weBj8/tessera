@@ -414,6 +414,9 @@ pub enum Revoke {
 #[derive(Debug, Default)]
 pub struct TokClient {
     toks: BTreeMap<TokenKey, Held>,
+    /// Keys whose `fresh` is set, so [`TokClient::used`] need not walk
+    /// every cached token (a node can hold hundreds of thousands).
+    fresh: alloc::collections::BTreeSet<TokenKey>,
 }
 
 impl TokClient {
@@ -436,6 +439,7 @@ impl TokClient {
     pub fn touch(&mut self, key: &TokenKey) {
         if let Some(h) = self.toks.get_mut(key) {
             h.fresh = false;
+            self.fresh.remove(key);
         }
     }
 
@@ -447,7 +451,10 @@ impl TokClient {
                 if mode == Mode::Xw {
                     h.xpins += 1;
                 }
-                h.fresh = false;
+                if h.fresh {
+                    h.fresh = false;
+                    self.fresh.remove(key);
+                }
                 Pin::Pinned
             }
             _ => Pin::Acquire,
@@ -513,17 +520,23 @@ impl TokClient {
             e.mode = mode;
             e.seq = seq;
             e.fresh = true;
+            self.fresh.insert(key);
         }
     }
 
     /// An operation that waited for tokens has used them: end the
     /// post-grant grace of every token `f` selects.
     pub fn used(&mut self, f: impl Fn(&TokenKey) -> bool) {
-        for (k, h) in self.toks.iter_mut() {
-            if f(k) {
+        let toks = &mut self.toks;
+        self.fresh.retain(|k| {
+            if !f(k) {
+                return true;
+            }
+            if let Some(h) = toks.get_mut(k) {
                 h.fresh = false;
             }
-        }
+            false
+        });
     }
 
     /// Start handling a revoke of `key`. `force` skips the post-grant grace.
@@ -549,6 +562,7 @@ impl TokClient {
                 let s = h.seq;
                 if h.mode == Mode::Nl && h.pins == 0 {
                     self.toks.remove(&key);
+                    self.fresh.remove(&key);
                 }
                 s
             }
