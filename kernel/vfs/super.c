@@ -110,6 +110,7 @@ static void tess_sb_free(struct tess_sb *s)
 	}
 	tess_disks_close(s);
 	tess_fs_free(s->fs);
+	kfree(s->name);
 	kfree(s);
 }
 
@@ -242,6 +243,11 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	INIT_LIST_HEAD(&s->list);
 	init_waitqueue_head(&s->refs_wq);
 	s->sb = sb;
+	s->name = kstrdup(fc->source, GFP_KERNEL);
+	if (!s->name) {
+		kfree(s);
+		return -ENOMEM;
+	}
 	mutex_init(&s->open_lock);
 	s->open_lock_init = true;
 	mutex_lock(&tm.lock);
@@ -250,6 +256,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (!s->fs) {
 		pr_err("tessera: file system %s was not prepared by tesserad\n",
 		       fc->source);
+		kfree(s->name);
 		kfree(s);
 		return -ENODEV;
 	}
@@ -323,11 +330,34 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	return 0;
 }
 
+/* One super block per file system and node: a second mount shares it. */
+static int tess_test_super(struct super_block *sb, struct fs_context *fc)
+{
+	struct tess_sb *s = TESS_SB(sb);
+
+	return s && s->name && !strcmp(s->name, fc->source);
+}
+
 static int tess_get_tree(struct fs_context *fc)
 {
+	struct super_block *sb;
+	int err;
+
 	if (!fc->source)
 		return invalfc(fc, "file system name required");
-	return get_tree_nodev(fc, tess_fill_super);
+	sb = sget_fc(fc, tess_test_super, set_anon_super_fc);
+	if (IS_ERR(sb))
+		return PTR_ERR(sb);
+	if (!sb->s_root) {
+		err = tess_fill_super(sb, fc);
+		if (err) {
+			deactivate_locked_super(sb);
+			return err;
+		}
+		sb->s_flags |= SB_ACTIVE;
+	}
+	fc->root = dget(sb->s_root);
+	return 0;
 }
 
 enum { Opt_errors };

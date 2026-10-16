@@ -179,6 +179,7 @@ struct tess_sb {
 	struct mutex open_lock;		/* opening members after the mount */
 	bool open_lock_init;
 	bool mounted_once;		/* labels checked by the core */
+	char *name;			/* file system name (mount source) */
 	u64 block_size;
 	struct delayed_work sync_work;
 	bool mounted;
