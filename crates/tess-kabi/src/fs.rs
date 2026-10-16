@@ -228,6 +228,8 @@ fn errno(e: FsError) -> i32 {
         FsError::NeedTok => TESS_NEED_TOK,
         FsError::NoData => -61,
         FsError::Quota => -122,
+        FsError::Xdev => -18,
+        FsError::Busy => -16,
         FsError::NoEnt => -2,
         FsError::Io => -5,
         FsError::Exist => -17,
@@ -3261,4 +3263,115 @@ unsafe fn encode_out(v: &impl Wire, out: *mut u8, cap: usize) -> i32 {
     // SAFETY: caller contract.
     unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), out, b.len()) };
     b.len() as i32
+}
+
+/// `FilesetReq.op` values.
+pub const TESS_FSET_CREATE: u32 = 0;
+pub const TESS_FSET_DELETE: u32 = 1;
+pub const TESS_FSET_LIST: u32 = 2;
+pub const TESS_FSET_OF: u32 = 3;
+const _: () = assert!(
+    TESS_FSET_CREATE == tess_proto::ctl::fileset_op::CREATE as u32
+        && TESS_FSET_DELETE == tess_proto::ctl::fileset_op::DELETE as u32
+        && TESS_FSET_LIST == tess_proto::ctl::fileset_op::LIST as u32
+        && TESS_FSET_OF == tess_proto::ctl::fileset_op::OF as u32
+);
+
+/// Decode a `FilesetReq`: the path (NUL-terminated) into `path` (`cap`
+/// bytes), the name into `name` (64 bytes, `*name_len`), the op.
+///
+/// # Safety
+/// `blob` readable for `len`; outputs writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fileset_parse(
+    blob: *const u8,
+    len: usize,
+    path: *mut u8,
+    cap: usize,
+    name: *mut u8,
+    name_len: *mut usize,
+    op: *mut u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Ok(r) = tess_proto::ctl::FilesetReq::from_slice(unsafe { slice(blob, len) }) else {
+        return TESS_EINVAL;
+    };
+    let p = &r.path.0;
+    if p.len() >= cap || path.is_null() || name.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract; `p.len() < cap`, names are at most 64.
+    unsafe {
+        core::ptr::copy_nonoverlapping(p.as_ptr(), path, p.len());
+        path.add(p.len()).write(0);
+        core::ptr::copy_nonoverlapping(r.name.0.as_ptr(), name, r.name.0.len());
+        put(name_len, r.name.0.len());
+        put(op, u32::from(r.op));
+    }
+    0
+}
+
+/// Run a fileset operation on mount `f` (`ino`: the inode of the path)
+/// and encode the reply into `out`; `*n` its length.
+///
+/// # Safety
+/// `f` live; `name` readable for `name_len`; `out` writable for `cap`;
+/// `n` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_fileset(
+    f: *mut tess_fs,
+    op: u32,
+    ino: u64,
+    name: *const u8,
+    name_len: usize,
+    now: tess_ts,
+    out: *mut u8,
+    cap: usize,
+    n: *mut u32,
+) -> i32 {
+    use tess_core::fs::quota::kind;
+    // SAFETY: caller contract.
+    let (Some(f), name) = (unsafe { fs(f) }, unsafe { slice(name, name_len) }) else {
+        return TESS_EINVAL;
+    };
+    let r = f.fs().and_then(|x| {
+        let ids: Vec<u32> = match op {
+            TESS_FSET_CREATE => alloc::vec![x.fileset_create(name, ino, ts(now))?],
+            TESS_FSET_DELETE => {
+                x.fileset_delete(name)?;
+                Vec::new()
+            }
+            TESS_FSET_LIST => x.filesets()?.iter().map(|e| e.id).collect(),
+            TESS_FSET_OF => alloc::vec![x.fileset_of(ino)?],
+            _ => return Err(tess_core::fs::FsError::Inval),
+        };
+        let all = x.filesets()?;
+        let mut v = Vec::new();
+        for e in all.iter().filter(|e| ids.contains(&e.id)) {
+            let q = x.get_quota(kind::FILESET, e.id).unwrap_or_default();
+            v.push(tess_proto::ctl::FilesetInfo {
+                id: e.id,
+                name: tess_proto::wire::Bytes(e.name.clone()),
+                root_ino: e.root_ino,
+                parent: e.parent,
+                created_ns: e.created_ns,
+                used_bytes: q.used_bytes,
+                used_inodes: q.used_inodes,
+            });
+        }
+        Ok(tess_proto::ctl::FilesetReply { filesets: v })
+    });
+    match r {
+        Ok(rep) => {
+            // SAFETY: caller contract.
+            let len = unsafe { encode_out(&rep, out, cap) };
+            if len < 0 {
+                return len;
+            }
+            // SAFETY: caller contract.
+            unsafe { put(n, len as u32) };
+            0
+        }
+        Err(e) => errno(e),
+    }
 }

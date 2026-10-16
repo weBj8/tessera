@@ -27,7 +27,7 @@ use core::fmt::Write;
 
 use tess_core::net::{Action, Event, Node};
 use tess_core::svc::{Out, ServeOp, Services};
-use tess_core::tok::{TOK_JNLTAB, TOK_META};
+use tess_core::tok::{TOK_FSETTAB, TOK_JNLTAB, TOK_META};
 use tess_proto::ctl::Membership;
 use tess_proto::types::TessErr;
 use tess_proto::types::{Mode, TokenKey};
@@ -98,6 +98,8 @@ pub const TESS_KEY_FLOCK: u32 = 9;
 /// File `ino` is open on this node (`RO`, pinned) or is being freed
 /// (`XW`) (§9.3).
 pub const TESS_KEY_OPEN: u32 = 10;
+/// `FsGlobal` fileset table key (§15.2).
+pub const TESS_KEY_FSETTAB: u32 = 11;
 /// Token modes.
 pub const TESS_MODE_NL: u32 = 0;
 pub const TESS_MODE_RO: u32 = 1;
@@ -179,6 +181,7 @@ pub(crate) fn key(key_type: u32, ino: u64) -> Option<TokenKey> {
             region: u32::try_from(ino).ok()?,
         }),
         TESS_KEY_JNLTAB => Some(TokenKey::FsGlobal { what: TOK_JNLTAB }),
+        TESS_KEY_FSETTAB => Some(TokenKey::FsGlobal { what: TOK_FSETTAB }),
         TESS_KEY_FLOCK => Some(TokenKey::Flock { ino }),
         TESS_KEY_OPEN => Some(TokenKey::Open { ino }),
         TESS_KEY_QUOTA => Some(TokenKey::Quota {
@@ -193,6 +196,7 @@ pub(crate) fn key_c(k: &TokenKey) -> Option<(u32, u64)> {
     match k {
         TokenKey::FsGlobal { what } if *what == TOK_META => Some((TESS_KEY_META, 0)),
         TokenKey::FsGlobal { what } if *what == TOK_JNLTAB => Some((TESS_KEY_JNLTAB, 0)),
+        TokenKey::FsGlobal { what } if *what == TOK_FSETTAB => Some((TESS_KEY_FSETTAB, 0)),
         TokenKey::Range { ino } => Some((TESS_KEY_RANGE, *ino)),
         TokenKey::InodeRec { unit } => Some((TESS_KEY_INOREC, *unit)),
         TokenKey::InodeObj { ino } => Some((TESS_KEY_INOOBJ, *ino)),
@@ -773,6 +777,7 @@ mod tests {
         for k in [
             TokenKey::FsGlobal { what: TOK_META },
             TokenKey::FsGlobal { what: TOK_JNLTAB },
+            TokenKey::FsGlobal { what: TOK_FSETTAB },
             TokenKey::Range { ino: 77 },
             TokenKey::InodeRec { unit: 9 },
             TokenKey::InodeObj { ino: 81 },

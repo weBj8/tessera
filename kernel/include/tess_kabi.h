@@ -122,6 +122,11 @@
 #define TESS_KEY_OPEN 10
 
 /**
+ * `FsGlobal` fileset table key (§15.2).
+ */
+#define TESS_KEY_FSETTAB 11
+
+/**
  * Token modes.
  */
 #define TESS_MODE_NL 0
@@ -288,6 +293,17 @@
  * Longest path of a `POOL` request.
  */
 #define TESS_MAX_POOL_PATH 4096
+
+/**
+ * `FilesetReq.op` values.
+ */
+#define TESS_FSET_CREATE 0
+
+#define TESS_FSET_DELETE 1
+
+#define TESS_FSET_LIST 2
+
+#define TESS_FSET_OF 3
 
 /**
  * Opaque mounted file system.
@@ -1730,6 +1746,39 @@ int32_t tess_disk_state_parse(const uint8_t *blob,
  * `out` writable for `cap` bytes.
  */
 int32_t tess_disk_state_done(uint64_t used, uint8_t *out, size_t cap);
+
+/**
+ * Decode a `FilesetReq`: the path (NUL-terminated) into `path` (`cap`
+ * bytes), the name into `name` (64 bytes, `*name_len`), the op.
+ *
+ * # Safety
+ * `blob` readable for `len`; outputs writable.
+ */
+int32_t tess_fileset_parse(const uint8_t *blob,
+                           size_t len,
+                           uint8_t *path,
+                           size_t cap,
+                           uint8_t *name,
+                           size_t *name_len,
+                           uint32_t *op);
+
+/**
+ * Run a fileset operation on mount `f` (`ino`: the inode of the path)
+ * and encode the reply into `out`; `*n` its length.
+ *
+ * # Safety
+ * `f` live; `name` readable for `name_len`; `out` writable for `cap`;
+ * `n` writable.
+ */
+int32_t tess_fs_fileset(struct tess_fs *f,
+                        uint32_t op,
+                        uint64_t ino,
+                        const uint8_t *name,
+                        size_t name_len,
+                        struct tess_ts now,
+                        uint8_t *out,
+                        size_t cap,
+                        uint32_t *n);
 
 #if defined(TESS_KERNEL)
 /**

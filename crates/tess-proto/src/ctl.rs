@@ -49,6 +49,7 @@ pub mod genl {
     pub const CMD_METRICS: u8 = 14;
     pub const CMD_JOB_STEP: u8 = 15;
     pub const CMD_DISK_STATE: u8 = 16;
+    pub const CMD_FILESET: u8 = 17;
     /// The single attribute carrying a Wire-encoded body.
     pub const ATTR_BLOB: u16 = 1;
 }
@@ -601,6 +602,64 @@ pub struct QuotaUsage {
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
 pub struct QuotaReply {
     pub entries: Vec<QuotaUsage>,
+}
+
+/// `FilesetReq.op` values (§15.2).
+pub mod fileset_op {
+    /// Make the empty directory `path` the root of new fileset `name`.
+    pub const CREATE: u8 = 0;
+    /// Delete fileset `name` (its root must be empty) of the file system
+    /// holding `path`.
+    pub const DELETE: u8 = 1;
+    /// Filesets of the file system holding `path`.
+    pub const LIST: u8 = 2;
+    /// The fileset of `path`.
+    pub const OF: u8 = 3;
+}
+
+/// A fileset request about a mounted file system (`FILESET`, §15.2).
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+#[wire(check)]
+pub struct FilesetReq {
+    pub path: Bytes,
+    pub op: u8,
+    pub name: Bytes,
+}
+
+impl FilesetReq {
+    pub fn check(&self) -> Result<(), WireError> {
+        let p = &self.path.0;
+        if p.is_empty()
+            || p.len() > MAX_POOL_PATH
+            || p.contains(&0)
+            || self.op > fileset_op::OF
+            || self.name.0.len() > 64
+            || self.name.0.contains(&0)
+        {
+            return Err(WireError::Invalid);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct FilesetInfo {
+    pub id: u32,
+    pub name: Bytes,
+    pub root_ino: u64,
+    pub parent: u32,
+    pub created_ns: u64,
+    pub used_bytes: u64,
+    pub used_inodes: u64,
+}
+
+/// Reply to `FILESET`.
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct FilesetReply {
+    pub filesets: Vec<FilesetInfo>,
 }
 
 /// `PoolReq.op` values.

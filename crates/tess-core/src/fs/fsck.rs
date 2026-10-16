@@ -362,20 +362,29 @@ impl Fs {
         let quota = self.run(|c| Ok(c.inode(sysino::QUOTA_USER).is_ok()))?;
         let mut users: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
         let mut groups: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+        let mut fsets: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
         let sub = geo.sub_size();
         for (&ino, i) in &inos {
             if ino < sysino::FIRST_USER {
                 continue;
             }
-            for (m, id) in [(&mut users, i.d.uid), (&mut groups, i.d.gid)] {
+            for (m, id) in [
+                (&mut users, i.d.uid),
+                (&mut groups, i.d.gid),
+                (&mut fsets, i.d.fileset),
+            ] {
                 let e = m.entry(id).or_default();
                 e.0 += i.d.nsub * sub;
                 e.1 += 1;
             }
         }
-        let (mut bad_users, mut bad_groups) = (false, false);
+        let (mut bad_users, mut bad_groups, mut bad_fsets) = (false, false, false);
         if quota {
-            for (k, want, bad) in [(0u8, &users, &mut bad_users), (1, &groups, &mut bad_groups)] {
+            for (k, want, bad) in [
+                (0u8, &users, &mut bad_users),
+                (1, &groups, &mut bad_groups),
+                (2, &fsets, &mut bad_fsets),
+            ] {
                 let have = self.recorded_usage(k)?;
                 if have != *want {
                     let n = want
@@ -383,7 +392,11 @@ impl Fs {
                         .filter(|(id, u)| have.get(id) != Some(u))
                         .count()
                         + have.keys().filter(|id| !want.contains_key(id)).count();
-                    let kn = if k == 0 { "user" } else { "group" };
+                    let kn = match k {
+                        0 => "user",
+                        1 => "group",
+                        _ => "fileset",
+                    };
                     r.problems.push(format!(
                         "{kn} quota usage differs from the inodes for {n} ids"
                     ));
@@ -411,14 +424,18 @@ impl Fs {
                 r.repaired += 1;
             }
             // Recount after the repairs (freed inodes released usage).
-            for (k, bad) in [(0u8, bad_users), (1, bad_groups)] {
+            for (k, bad) in [(0u8, bad_users), (1, bad_groups), (2, bad_fsets)] {
                 if bad {
                     let mut fresh: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
                     for (&ino, i) in &inos {
                         if ino < sysino::FIRST_USER || self.run(|c| c.raw_inode(ino))?.is_none() {
                             continue;
                         }
-                        let id = if k == 0 { i.d.uid } else { i.d.gid };
+                        let id = match k {
+                            0 => i.d.uid,
+                            1 => i.d.gid,
+                            _ => i.d.fileset,
+                        };
                         let d = self.run(|c| c.inode(ino))?;
                         let e = fresh.entry(id).or_default();
                         e.0 += d.nsub * sub;
@@ -511,8 +528,10 @@ fn sys_files(geo: &super::geo::Geometry) -> Vec<u64> {
         sysino::DISKTAB,
         sysino::POOLTAB,
         sysino::JNLTAB,
+        sysino::FSETTAB,
         sysino::QUOTA_USER,
         sysino::QUOTA_GROUP,
+        sysino::QUOTA_FILESET,
         sysino::INO_ALLOC,
     ];
     v.extend(geo.pool_ids().map(|p| sysino::ALLOC_MAP + u64::from(p)));

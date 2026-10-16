@@ -1555,3 +1555,119 @@ fn empty_remove_and_restripe_disks() {
     let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(r.clean(), "{:?}", r.problems);
 }
+
+/// Filesets (§15.2): files below a fileset root belong to it, usage and
+/// limits per fileset hold, names do not move across filesets, a root
+/// cannot be removed until its fileset is deleted.
+#[test]
+fn filesets_scope_usage_and_names() {
+    use tess_core::fs::quota::{Limits, kind};
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let root = create(&mut fs, &mut d, ROOT, "proj", mode::S_IFDIR | 0o755).unwrap();
+    let x0 = create(&mut fs, &mut d, root, "x", mode::S_IFREG).unwrap();
+    // Only an empty directory, never the root directory.
+    for (dir, e) in [(root, FsError::NotEmpty), (ROOT, FsError::Busy)] {
+        assert_eq!(
+            drive(&mut fs, &mut d, |x| x.fileset_create(b"proj", dir, now())),
+            Err(e)
+        );
+    }
+    drive(&mut fs, &mut d, |x| x.unlink(root, b"x", false, now())).unwrap();
+    drive(&mut fs, &mut d, |x| x.free_inode(x0)).unwrap();
+    let fid = drive(&mut fs, &mut d, |x| x.fileset_create(b"proj", root, now())).unwrap();
+    assert_eq!(fid, 1);
+    struct R {
+        ino: u64,
+    }
+    let root = R { ino: root };
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.fileset_of(root.ino)).unwrap(),
+        1
+    );
+    let sub = create(&mut fs, &mut d, root.ino, "sub", mode::S_IFDIR | 0o755).unwrap();
+    let f = create(&mut fs, &mut d, sub, "f", mode::S_IFREG | 0o644).unwrap();
+    let g = create(&mut fs, &mut d, ROOT, "g", mode::S_IFREG | 0o644).unwrap();
+    assert_eq!(drive(&mut fs, &mut d, |x| x.fileset_of(f)).unwrap(), 1);
+    assert_eq!(drive(&mut fs, &mut d, |x| x.fileset_of(g)).unwrap(), 0);
+    // Usage of the fileset: 3 inodes (root, sub, f) and their blocks.
+    for b in 0..4 {
+        drive(&mut fs, &mut d, |x| x.map(f, b, true)).unwrap();
+    }
+    let e = drive(&mut fs, &mut d, |x| x.get_quota(kind::FILESET, 1)).unwrap();
+    assert_eq!(e.used_inodes, 3);
+    assert!(e.used_bytes >= 4 * fs.block_size());
+    // An inode limit holds.
+    drive(&mut fs, &mut d, |x| {
+        x.set_quota(
+            kind::FILESET,
+            1,
+            Limits {
+                hard_inodes: 5,
+                ..Limits::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    create(&mut fs, &mut d, sub, "a", mode::S_IFREG).unwrap();
+    create(&mut fs, &mut d, sub, "b", mode::S_IFREG).unwrap();
+    assert_eq!(
+        create(&mut fs, &mut d, sub, "c", mode::S_IFREG),
+        Err(FsError::Quota)
+    );
+    // The root fileset is not limited.
+    create(&mut fs, &mut d, ROOT, "c", mode::S_IFREG).unwrap();
+    // No rename or link across filesets.
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.rename(
+            ROOT,
+            b"g",
+            sub,
+            b"g",
+            0,
+            now()
+        )),
+        Err(FsError::Xdev)
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.link(g, sub, b"g2", now())).map(|_| ()),
+        Err(FsError::Xdev)
+    );
+    drive(&mut fs, &mut d, |x| {
+        x.rename(sub, b"f", root.ino, b"f", 0, now())
+    })
+    .unwrap();
+    // The root stays until the fileset is deleted, which needs it empty.
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.unlink(ROOT, b"proj", true, now())).map(|_| ()),
+        Err(FsError::Busy)
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.fileset_delete(b"proj")),
+        Err(FsError::NotEmpty)
+    );
+    for (dir, name) in [(sub, "a"), (sub, "b"), (root.ino, "f")] {
+        drive(&mut fs, &mut d, |x| {
+            x.unlink(dir, name.as_bytes(), false, now())
+        })
+        .unwrap();
+    }
+    drive(&mut fs, &mut d, |x| x.free_inode(f)).unwrap();
+    drive(&mut fs, &mut d, |x| x.unlink(root.ino, b"sub", true, now())).unwrap();
+    drive(&mut fs, &mut d, |x| x.fileset_delete(b"proj")).unwrap();
+    let l = drive(&mut fs, &mut d, |x| x.filesets()).unwrap();
+    assert_eq!(l.len(), 1);
+    assert_eq!(l[0].name, b"root");
+    drive(&mut fs, &mut d, |x| x.unlink(ROOT, b"proj", true, now())).unwrap();
+    // The last close frees them (the VFS's evict).
+    for ino in [sub, root.ino] {
+        drive(&mut fs, &mut d, |x| x.free_inode(ino)).unwrap();
+    }
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    drop(fs);
+    let mut fs = d.mount(id, 0);
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+}

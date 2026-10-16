@@ -67,6 +67,22 @@ enum Cmd {
     /// Rolling upgrade (§19.5, K.6).
     #[command(subcommand)]
     Upgrade(UpgradeCmd),
+    /// Filesets of a mounted file system (§15.2).
+    #[command(subcommand)]
+    Fileset(FilesetCmd),
+}
+
+#[derive(Subcommand)]
+enum FilesetCmd {
+    /// Make the empty directory `dir` the root of a new fileset.
+    Create { name: String, dir: PathBuf },
+    /// Delete a fileset of the file system mounted at `mount`; its root
+    /// must be empty (it stays as an ordinary directory).
+    Delete { mount: PathBuf, name: String },
+    /// Filesets of the file system mounted at `mount`, with their usage.
+    List { mount: PathBuf },
+    /// The fileset a file belongs to.
+    Of { path: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -253,10 +269,13 @@ enum QuotaCmd {
     /// Set the limits of a user or group (0 = none) (§17).
     Set {
         fs: String,
-        #[arg(long, conflicts_with = "group")]
+        #[arg(long, conflicts_with_all = ["group", "fileset"])]
         user: Option<u32>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "fileset")]
         group: Option<u32>,
+        /// Fileset id (`tess fileset list`, §15.2).
+        #[arg(long)]
+        fileset: Option<u32>,
         /// Hard limit on bytes (suffixes K, M, G, T).
         #[arg(long, default_value = "0", value_parser = parse_size)]
         bytes: u64,
@@ -267,11 +286,14 @@ enum QuotaCmd {
         #[arg(long, default_value_t = 0)]
         soft_inodes: u64,
     },
-    /// Usage and limits of every user (or group with --groups).
+    /// Usage and limits of every user (or group with --groups, fileset
+    /// with --filesets).
     Report {
         fs: String,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "filesets")]
         groups: bool,
+        #[arg(long)]
+        filesets: bool,
     },
 }
 
@@ -810,15 +832,17 @@ fn run(cli: Cli) -> Res {
                     fs,
                     user,
                     group,
+                    fileset,
                     bytes,
                     soft_bytes,
                     inodes,
                     soft_inodes,
                 } => {
-                    let (kind, id) = match (user, group) {
-                        (Some(u), None) => (0, u),
-                        (None, Some(g)) => (1, g),
-                        _ => return Err("give --user or --group".into()),
+                    let (kind, id) = match (user, group, fileset) {
+                        (Some(u), None, None) => (0, u),
+                        (None, Some(g), None) => (1, g),
+                        (None, None, Some(f)) => (2, f),
+                        _ => return Err("give --user, --group or --fileset".into()),
                     };
                     let l = tess_proto::ctl::QuotaLimits {
                         hard_bytes: bytes,
@@ -828,7 +852,17 @@ fn run(cli: Cli) -> Res {
                     };
                     (fs, 0, kind, id, l)
                 }
-                QuotaCmd::Report { fs, groups } => (fs, 2, u8::from(groups), 0, Default::default()),
+                QuotaCmd::Report {
+                    fs,
+                    groups,
+                    filesets,
+                } => (
+                    fs,
+                    2,
+                    if filesets { 2 } else { u8::from(groups) },
+                    0,
+                    Default::default(),
+                ),
             };
             let r = Module::open()?.quota(&tess_proto::ctl::Quota {
                 fs_name: tess_proto::wire::Bytes(fs.into_bytes()),
@@ -839,7 +873,11 @@ fn run(cli: Cli) -> Res {
             })?;
             println!(
                 "{:>8} {:>14} {:>14} {:>14} {:>10} {:>10} {:>10}",
-                if kind == 0 { "UID" } else { "GID" },
+                match kind {
+                    0 => "UID",
+                    1 => "GID",
+                    _ => "FILESET",
+                },
                 "BYTES",
                 "SOFT",
                 "HARD",
@@ -952,6 +990,40 @@ fn run(cli: Cli) -> Res {
             }
         }
         Cmd::Job(JobCmdCli::Wait { id }) => job_wait(&api, id)?,
+        Cmd::Fileset(c) => {
+            use tess_proto::ctl::fileset_op;
+            let (path, op, name) = match c {
+                FilesetCmd::Create { name, dir } => (dir, fileset_op::CREATE, name),
+                FilesetCmd::Delete { mount, name } => (mount, fileset_op::DELETE, name),
+                FilesetCmd::List { mount } => (mount, fileset_op::LIST, String::new()),
+                FilesetCmd::Of { path } => (path, fileset_op::OF, String::new()),
+            };
+            let abs = std::fs::canonicalize(&path)?;
+            let r = Module::open()?.fileset(&tess_proto::ctl::FilesetReq {
+                path: tess_proto::wire::Bytes(abs.as_os_str().as_encoded_bytes().to_vec()),
+                op,
+                name: tess_proto::wire::Bytes(name.clone().into_bytes()),
+            })?;
+            if op == fileset_op::DELETE {
+                println!("deleted fileset {name}");
+            } else {
+                println!(
+                    "{:>4}  {:<16} {:>6} {:>12} {:>10} {:>10}",
+                    "ID", "NAME", "PARENT", "ROOT INODE", "BYTES", "INODES"
+                );
+                for f in r.filesets {
+                    println!(
+                        "{:>4}  {:<16} {:>6} {:>12} {:>10} {:>10}",
+                        f.id,
+                        String::from_utf8_lossy(&f.name.0),
+                        f.parent,
+                        f.root_ino,
+                        human(f.used_bytes),
+                        f.used_inodes
+                    );
+                }
+            }
+        }
         Cmd::Upgrade(UpgradeCmd::Status) => {
             let c = api.require()?;
             let common = c.nodes.iter().map(|n| n.level).min().unwrap_or(0);

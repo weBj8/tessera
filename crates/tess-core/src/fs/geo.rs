@@ -15,9 +15,13 @@ pub mod sysino {
     pub const DISKTAB: u64 = 3;
     pub const POOLTAB: u64 = 4;
     pub const JNLTAB: u64 = 6;
+    /// Fileset table (§15.2, I.4).
+    pub const FSETTAB: u64 = 7;
     /// User and group quota files (§17).
     pub const QUOTA_USER: u64 = 8;
     pub const QUOTA_GROUP: u64 = 9;
+    /// Fileset quota file (usage and limits per fileset id).
+    pub const QUOTA_FILESET: u64 = 10;
     pub const INO_ALLOC: u64 = 13;
     /// Journal of log slot `s` is inode `JOURNAL_BASE + s`.
     pub const JOURNAL_BASE: u64 = 32;

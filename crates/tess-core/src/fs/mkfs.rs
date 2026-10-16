@@ -380,8 +380,10 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
         sysino::DISKTAB,
         sysino::POOLTAB,
         sysino::JNLTAB,
+        sysino::FSETTAB,
         sysino::QUOTA_USER,
         sysino::QUOTA_GROUP,
+        sysino::QUOTA_FILESET,
         sysino::INO_ALLOC,
     ];
     sys.extend((0..n_pools as u64).map(|i| sysino::ALLOC_MAP + i));
@@ -399,6 +401,7 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
     let disktab = b.alloc(b.meta_disk, 1)?;
     let pooltab = b.alloc(b.meta_disk, 1)?;
     let jnltab = b.alloc(b.meta_disk, 1)?;
+    let fsettab = b.alloc(b.meta_disk, 1)?;
     let root = b.alloc(b.meta_disk, 1)?;
     let mut inomap = Vec::new();
     for _ in 0..p.n_ino_regions {
@@ -467,9 +470,11 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
     b.file(sysino::DISKTAB, sys_inode(reg, now), &[Some(disktab)])?;
     b.file(sysino::POOLTAB, sys_inode(reg, now), &[Some(pooltab)])?;
     b.file(sysino::JNLTAB, sys_inode(reg, now), &[Some(jnltab)])?;
+    b.file(sysino::FSETTAB, sys_inode(reg, now), &[Some(fsettab)])?;
     // Quota files start empty (sparse, §17).
     b.file(sysino::QUOTA_USER, sys_inode(reg, now), &[])?;
     b.file(sysino::QUOTA_GROUP, sys_inode(reg, now), &[])?;
+    b.file(sysino::QUOTA_FILESET, sys_inode(reg, now), &[])?;
     b.file(sysino::INO_ALLOC, sys_inode(reg, now), &inomap)?;
     for (i, v) in amaps.iter().enumerate() {
         let blocks: Vec<Option<DiskAddr>> = v.iter().map(|x| x.map(|(a, _)| a)).collect();
@@ -530,6 +535,18 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
         .collect();
     b.meta(jnltab, BlockType::JnlTab, sysino::JNLTAB, 0, 0, |pl| {
         Ok(encode_table(pl, slots.iter())?)
+    })?;
+    // Fileset 0: the whole file system from the root directory (§15.2).
+    let root_fset = tess_format::systab::FilesetEntry {
+        id: 0,
+        flags: 0,
+        root_ino: sysino::ROOT,
+        parent: 0,
+        created_ns: p.now_ns,
+        name: fset_name(b"root"),
+    };
+    b.meta(fsettab, BlockType::FsetTab, sysino::FSETTAB, 0, 0, |pl| {
+        Ok(encode_table(pl, [root_fset].iter())?)
     })?;
     b.meta(root, BlockType::Dir, sysino::ROOT, 0, 0, |pl| {
         DirBlock::init(pl)?;
@@ -711,6 +728,15 @@ fn pool_flags_of(id: u16, default_pool: u16) -> u16 {
         f |= pool_flags::DEFAULT_PLACEMENT;
     }
     f
+}
+
+/// A fileset name as stored (64 bytes, zero padded).
+pub(crate) fn fset_name(n: &[u8]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    for (d, s) in out.iter_mut().zip(n) {
+        *d = *s;
+    }
+    out
 }
 
 pub(crate) fn pool_name(n: &[u8]) -> [u8; 32] {

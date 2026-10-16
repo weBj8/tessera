@@ -35,6 +35,9 @@ use super::{Ctx, FsError};
 pub mod kind {
     pub const USER: u8 = 0;
     pub const GROUP: u8 = 1;
+    /// Per fileset (§15.2, §17): ids are fileset ids.
+    pub const FILESET: u8 = 2;
+    pub const ALL: [u8; 3] = [USER, GROUP, FILESET];
 }
 
 /// Records per quota block.
@@ -52,7 +55,8 @@ pub const GRACE_NS: u64 = 7 * 24 * 3600 * 1_000_000_000;
 pub fn quota_ino(k: u8) -> u64 {
     match k {
         kind::USER => sysino::QUOTA_USER,
-        _ => sysino::QUOTA_GROUP,
+        kind::GROUP => sysino::QUOTA_GROUP,
+        _ => sysino::QUOTA_FILESET,
     }
 }
 
@@ -250,7 +254,12 @@ impl Ctx<'_> {
 
     /// Whether this file system has quota files (formatted with them).
     fn quota_on(&mut self) -> Result<bool, FsError> {
-        match self.inode(sysino::QUOTA_USER) {
+        self.quota_kind_on(kind::USER)
+    }
+
+    /// Whether the quota file of `k` exists.
+    fn quota_kind_on(&mut self, k: u8) -> Result<bool, FsError> {
+        match self.inode(quota_ino(k)) {
             Ok(_) => Ok(true),
             Err(FsError::Stale) => Ok(false),
             Err(e) => Err(e),
@@ -325,8 +334,7 @@ impl Ctx<'_> {
     /// exceed a limit.
     pub(crate) fn charge(
         &mut self,
-        uid: u32,
-        gid: u32,
+        ids: [u32; 3],
         bytes: i64,
         inodes: i64,
         now: Ts,
@@ -336,7 +344,10 @@ impl Ctx<'_> {
             return Ok(());
         }
         let slot = self.slot;
-        for (k, id) in [(kind::USER, uid), (kind::GROUP, gid)] {
+        for (k, id) in kind::ALL.into_iter().zip(ids) {
+            if k == kind::FILESET && !self.quota_kind_on(k)? {
+                continue;
+            }
             let mut l = self.ledger(k, slot, id)?;
             l.used_bytes = l.used_bytes.wrapping_add_signed(bytes);
             l.used_inodes = l.used_inodes.wrapping_add_signed(inodes);
@@ -420,11 +431,11 @@ impl Fs {
     /// from every node's ledger, so the limit holds from now on.
     pub fn set_quota(&mut self, k: u8, id: u32, l: Limits, now: Ts) -> Result<(), FsError> {
         self.ready()?;
-        if k > kind::GROUP {
+        if k > kind::FILESET {
             return Err(FsError::Inval);
         }
         self.run(|c| {
-            if !c.quota_on()? {
+            if !c.quota_kind_on(k)? {
                 return Err(FsError::Inval);
             }
             let (ub, ui, sb, si) = c.usage(k, id)?;
@@ -451,7 +462,7 @@ impl Fs {
     pub fn get_quota(&mut self, k: u8, id: u32) -> Result<QuotaEntry, FsError> {
         self.ready()?;
         self.run(|c| {
-            if !c.quota_on()? {
+            if !c.quota_kind_on(k)? {
                 return Err(FsError::Inval);
             }
             let (ub, ui, _, _) = c.usage(k, id)?;
@@ -475,7 +486,7 @@ impl Fs {
         for s in 0..=slots {
             let from = s << LEDGER_SHIFT;
             let blocks = self.run(|c| {
-                if !c.quota_on()? {
+                if !c.quota_kind_on(k)? {
                     return Err(FsError::Inval);
                 }
                 c.qblocks(k, from, from + (1 << LEDGER_SHIFT))
@@ -589,6 +600,7 @@ pub(crate) fn quota_key(owner: u64, logical: u64) -> Option<TokenKey> {
     let k = match owner {
         sysino::QUOTA_USER => kind::USER,
         sysino::QUOTA_GROUP => kind::GROUP,
+        sysino::QUOTA_FILESET => kind::FILESET,
         _ => return None,
     };
     Some(TokenKey::Quota {

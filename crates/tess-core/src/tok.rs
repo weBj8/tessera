@@ -23,6 +23,8 @@ use tess_proto::types::{Epochs, Mode, NodeId, Range64, TessErr, TokenKey};
 pub const TOK_META: u16 = 1;
 /// `FsGlobal` key of the journal table block (log slot states).
 pub const TOK_JNLTAB: u16 = 2;
+/// `FsGlobal` key of the fileset table (§15.2).
+pub const TOK_FSETTAB: u16 = 3;
 
 /// Rounds of `Busy` → revoke → re-acquire before an acquire gives up. A
 /// round repeats when a holder's reply is stale (its grant was still in

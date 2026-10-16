@@ -36,7 +36,9 @@ pub mod iflags {
     pub const DATA_CSUM: u32 = 1 << 9;
     pub const DATA_SHIP_DEFAULT: u32 = 1 << 10;
     pub const DIR_HASHED: u32 = 1 << 11;
-    pub const ALL: u32 = (1 << 12) - 1;
+    /// Root directory of a fileset other than the root fileset (§15.2).
+    pub const FSET_ROOT: u32 = 1 << 12;
+    pub const ALL: u32 = (1 << 13) - 1;
 }
 
 /// Maximum indirection levels.

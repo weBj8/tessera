@@ -823,10 +823,11 @@ impl Fs {
             return Err(FsError::Inval);
         }
         self.run(|c| {
-            c.dir_inode(dir)?;
+            let fileset = c.dir_inode(dir)?.fileset;
             let ino = c.alloc_ino()?;
             let generation = init_record(c, ino)?;
             let d = DiskInode {
+                fileset,
                 mode: n.mode,
                 nlink: 0,
                 uid: n.uid,
@@ -861,6 +862,10 @@ impl Fs {
             c.dir_inode(dir)?;
             let (ino, ft) = c.dir_lookup(dir, name)?.ok_or(FsError::NoEnt)?;
             let mut d = c.inode(ino)?;
+            // A fileset root goes with `tess fileset delete` (§15.2).
+            if d.flags & inode::iflags::FSET_ROOT != 0 {
+                return Err(FsError::Busy);
+            }
             match (rmdir, d.is_dir()) {
                 (true, false) => return Err(FsError::NotDir),
                 (false, true) => return Err(FsError::IsDir),
@@ -1929,6 +1934,7 @@ pub(super) fn create_in(
         repl_meta: 1,
         parent_hint: dir,
         pool,
+        fileset: pd.fileset,
         flags: if is_dir { inode::iflags::DIR_HASHED } else { 0 },
         ..DiskInode::default()
     };

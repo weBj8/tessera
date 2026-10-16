@@ -447,6 +447,34 @@ cluster() {
 	vm "${VMS[0]}" "tess quota report fs3" | tee "$LOGS/cluster.quota"
 	grep -q '^ *4242 .* 30 ' "$LOGS/cluster.quota"
 
+	log "filesets: usage and limits per subtree, no rename across them"
+	vm "${VMS[0]}" "mkdir -m 777 $m/proj && tess fileset create proj $m/proj" | tee "$LOGS/cluster.fileset"
+	local fid
+	fid=$(awk '$2 == "proj" {print $1}' "$LOGS/cluster.fileset")
+	[ -n "$fid" ]
+	vm "${VMS[1]}" "tess quota set fs3 --fileset $fid --inodes 40"
+	for v in "${VMS[@]}"; do
+		vm "$v" "mkdir -p $m/proj/$v && for i in \$(seq 20); do echo x >$m/proj/$v/\$i 2>/dev/null || true; done"
+	done
+	# 1 root + 3 directories + 36 files.
+	[ "$(vm "${VMS[2]}" "find $m/proj | wc -l")" -eq 40 ]
+	[ "$(vm "${VMS[1]}" "tess fileset of $m/proj/${VMS[0]}/1" | awk 'NR == 2 {print $2}')" = proj ]
+	vm "${VMS[2]}" "tess fileset list $m" | tee -a "$LOGS/cluster.fileset"
+	grep -Eq "^ +$fid +proj .* 40\$" "$LOGS/cluster.fileset"
+	# rename(2) refuses (EXDEV); mv then copies, as across mounts.
+	vm "${VMS[0]}" "echo y >$m/outside && python3 -c 'import os, errno, sys
+try:
+    os.rename(sys.argv[1], sys.argv[2])
+except OSError as e:
+    sys.exit(0 if e.errno == errno.EXDEV else 1)
+sys.exit(1)' $m/outside $m/proj/outside && rm $m/outside"
+	if vm "${VMS[1]}" "rmdir $m/proj" 2>/dev/null; then
+		log "FAIL: removed a fileset root"
+		return 1
+	fi
+	vm "${VMS[1]}" "rm -rf $m/proj/*"
+	vm "${VMS[2]}" "tess fileset delete $m proj && rmdir $m/proj"
+
 	log "shared writable mappings stay coherent across nodes"
 	vm "${VMS[0]}" "truncate -s 1M $m/mapped"
 	vm "${VMS[0]}" "/root/mmapw $m/mapped 100 stored-by-n1 6 200 12" >"$LOGS/mmap.out" &

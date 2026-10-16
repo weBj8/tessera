@@ -1374,6 +1374,8 @@ A node goes to *panic-unmount* for an FS when it loses its lease beyond `leaseRe
 - Filesets can be linked/unlinked online; an unlinked fileset is unreachable by path but keeps data.
 - Moves (`rename`) across fileset boundaries return `EXDEV`.
 
+- Implemented (POC, G56): `tess fileset create NAME DIR` makes an empty directory (not the root) the root of a new fileset: `DiskInode.fileset` = its id, flag `FSET_ROOT`; files, directories and symlinks inherit the fileset of the directory they are created in. The fileset table (inode 7, one block of 128-byte `FilesetEntry` records: id, root inode, parent fileset, name) is covered by `FsGlobal(3)`. A third quota kind counts and limits bytes and inodes per fileset (inode 10, same ledgers and shares as user/group quotas); fsck recounts it. `rename` and `link` across filesets fail with `EXDEV`; a fileset root cannot be removed or replaced (`EBUSY`) until `tess fileset delete` (root must be empty) turns it back into an ordinary directory. All filesets are dependent ones (one inode space); no link/unlink, no per-fileset snapshots, placement pool or inode space.
+
 ---
 
 ## 16. Extended Attributes and ACLs

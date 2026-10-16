@@ -15,6 +15,7 @@ pub mod alloc;
 pub mod bmap;
 pub mod cache;
 pub mod dir;
+pub mod fileset;
 pub mod fsck;
 pub mod geo;
 pub mod jnl;
@@ -96,6 +97,10 @@ pub enum FsError {
     Quota,
     /// A token must be acquired first ([`Fs::want_tok`]); then retry.
     NeedTok,
+    /// Across filesets (`EXDEV`, §15.2).
+    Xdev,
+    /// In use: a fileset's junction (`EBUSY`).
+    Busy,
 }
 
 impl From<FormatError> for FsError {
@@ -214,6 +219,9 @@ impl Ctx<'_> {
             BlockType::Quota => quota::quota_key(exp.owner_ino, exp.logical),
             BlockType::JnlTab => Some(TokenKey::FsGlobal {
                 what: crate::tok::TOK_JNLTAB,
+            }),
+            BlockType::FsetTab => Some(TokenKey::FsGlobal {
+                what: crate::tok::TOK_FSETTAB,
             }),
             BlockType::Ind | BlockType::Dir | BlockType::Xattr if mutable_ino(exp.owner_ino) => {
                 Some(TokenKey::InodeObj { ino: exp.owner_ino })
@@ -397,17 +405,18 @@ impl Ctx<'_> {
         let bytes = |d: &DiskInode| i64::try_from(d.nsub.saturating_mul(sub)).unwrap_or(i64::MAX);
         let now = new.ctime;
         let new = (!new.is_free()).then_some(new);
+        let who = |d: &DiskInode| [d.uid, d.gid, d.fileset];
         match (old, new) {
             (None, None) => Ok(()),
-            (None, Some(n)) => self.charge(n.uid, n.gid, bytes(n), 1, now, true),
-            (Some(o), None) => self.charge(o.uid, o.gid, -bytes(o), -1, now, false),
-            (Some(o), Some(n)) if (o.uid, o.gid) == (n.uid, n.gid) => {
+            (None, Some(n)) => self.charge(who(n), bytes(n), 1, now, true),
+            (Some(o), None) => self.charge(who(o), -bytes(o), -1, now, false),
+            (Some(o), Some(n)) if who(o) == who(n) => {
                 let delta = bytes(n) - bytes(o);
-                self.charge(n.uid, n.gid, delta, 0, now, delta > 0)
+                self.charge(who(n), delta, 0, now, delta > 0)
             }
             (Some(o), Some(n)) => {
-                self.charge(o.uid, o.gid, -bytes(o), -1, now, false)?;
-                self.charge(n.uid, n.gid, bytes(n), 1, now, true)
+                self.charge(who(o), -bytes(o), -1, now, false)?;
+                self.charge(who(n), bytes(n), 1, now, true)
             }
         }
     }

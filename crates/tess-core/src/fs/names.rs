@@ -92,8 +92,12 @@ impl Ctx<'_> {
         flags: u32,
         now: Ts,
     ) -> Result<Renamed, FsError> {
-        self.dir_inode(sdir)?;
-        self.dir_inode(ddir)?;
+        let sd = self.dir_inode(sdir)?;
+        let dd = self.dir_inode(ddir)?;
+        // Names never move across filesets (§15.2).
+        if sd.fileset != dd.fileset {
+            return Err(FsError::Xdev);
+        }
         let (sino, sft) = self.dir_lookup(sdir, sname)?.ok_or(FsError::NoEnt)?;
         let target = self.dir_lookup(ddir, dname)?;
         let exchange = flags & rename_flags::EXCHANGE != 0;
@@ -142,6 +146,9 @@ impl Ctx<'_> {
             (false, true) => return Err(FsError::IsDir),
             (true, true) if !self.dir_is_empty(tino)? => return Err(FsError::NotEmpty),
             _ => {}
+        }
+        if t.flags & iflags::FSET_ROOT != 0 {
+            return Err(FsError::Busy);
         }
         if s.is_dir() && sdir != ddir {
             self.check_not_below(ddir, sino)?;
@@ -249,10 +256,13 @@ impl Fs {
         self.ready()?;
         check_name(dname)?;
         self.run(|c| {
-            c.dir_inode(ddir)?;
+            let dd = c.dir_inode(ddir)?;
             let mut d = c.inode(ino)?;
             if d.is_dir() {
                 return Err(FsError::Perm);
+            }
+            if d.fileset != dd.fileset {
+                return Err(FsError::Xdev);
             }
             // A link count of 0 is an O_TMPFILE file (or an unlinked open
             // one): the VFS only lets linkat(2) name the former.
@@ -298,7 +308,7 @@ impl Fs {
             return Err(FsError::NameTooLong);
         }
         self.run(|c| {
-            c.dir_inode(dir)?;
+            let fileset = c.dir_inode(dir)?.fileset;
             if c.dir_lookup(dir, name)?.is_some() {
                 return Err(FsError::Exist);
             }
@@ -306,6 +316,7 @@ impl Fs {
             let generation = super::ops::init_record(c, ino)?;
             let inline = target.len() <= inode::inline_capacity(c.geo.inode_size, 0);
             let d = DiskInode {
+                fileset,
                 mode: mode::S_IFLNK | 0o777,
                 nlink: 1,
                 uid: o.uid,

@@ -194,3 +194,54 @@ impl Fixed for JournalSlot {
         Ok(e)
     }
 }
+
+/// One fileset (Appendix I.4, POC layout): a directory subtree with its
+/// own id, usage and limits (§15.2). Fileset 0 is the root directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilesetEntry {
+    pub id: u32,
+    pub flags: u32,
+    /// Root directory of the fileset (its junction in the parent).
+    pub root_ino: u64,
+    /// Fileset holding the junction (0 for the root fileset itself).
+    pub parent: u32,
+    pub created_ns: u64,
+    pub name: [u8; 64],
+}
+
+impl Fixed for FilesetEntry {
+    const SIZE: usize = 128;
+
+    fn encode(&self, w: &mut Writer<'_>) -> Result<(), FormatError> {
+        w.u32(self.id)?;
+        w.u32(self.flags)?;
+        w.u64(self.root_ino)?;
+        w.u32(self.parent)?;
+        w.zeros(4)?;
+        w.u64(self.created_ns)?;
+        w.bytes(&self.name)?;
+        w.zeros(32)
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self, FormatError> {
+        let id = r.u32()?;
+        let flags = r.u32()?;
+        let root_ino = r.u64()?;
+        let parent = r.u32()?;
+        r.zeros(4)?;
+        let created_ns = r.u64()?;
+        let name = r.array()?;
+        r.zeros(32)?;
+        if root_ino == 0 || flags != 0 {
+            return Err(FormatError::OutOfRange);
+        }
+        Ok(Self {
+            id,
+            flags,
+            root_ino,
+            parent,
+            created_ns,
+            name,
+        })
+    }
+}

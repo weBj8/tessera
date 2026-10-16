@@ -33,6 +33,7 @@ enum {
 	TESS_CMD_METRICS,
 	TESS_CMD_JOB_STEP,
 	TESS_CMD_DISK_STATE,
+	TESS_CMD_FILESET,
 };
 
 enum {
@@ -249,6 +250,66 @@ static int tess_disk_state_cmd(struct sk_buff *skb, struct genl_info *info)
 		return err;
 	return reply_blob(info, TESS_CMD_DISK_STATE, out,
 			  tess_disk_state_done(used, out, sizeof(out)));
+}
+
+/*
+ * Filesets (§15.2) of a file system mounted here, named by a path in it.
+ * Creating one turns the empty directory `path` into its root.
+ */
+static int tess_fileset_cmd(struct sk_buff *skb, struct genl_info *info)
+{
+	struct nlattr *a = info->attrs[TESS_A_BLOB];
+	char *path_s, name[64];
+	struct path path;
+	struct inode *inode;
+	struct tess_sb *s;
+	size_t name_len;
+	u32 op, n = 0;
+	u8 *out;
+	int err;
+
+	if (!a)
+		return -EINVAL;
+	path_s = kmalloc(TESS_MAX_POOL_PATH + 1, GFP_KERNEL);
+	out = kmalloc(TESS_STATUS_MAX, GFP_KERNEL);
+	if (!path_s || !out) {
+		err = -ENOMEM;
+		goto free;
+	}
+	err = tess_fileset_parse(nla_data(a), nla_len(a), path_s,
+				 TESS_MAX_POOL_PATH + 1, name, &name_len, &op);
+	if (!err)
+		err = kern_path(path_s, LOOKUP_FOLLOW, &path);
+	if (err)
+		goto free;
+	inode = d_inode(path.dentry);
+	if (inode->i_sb->s_type != &tess_fs_type) {
+		err = -EXDEV;
+		goto put;
+	}
+	s = TESS_SB(inode->i_sb);
+	if (op == TESS_FSET_CREATE && !S_ISDIR(inode->i_mode)) {
+		err = -ENOTDIR;
+		goto put;
+	}
+	err = tess_meta_begin(s, TESS_MODE_XW);
+	if (err)
+		goto put;
+	err = TESS_RUN(s, tess_fs_fileset(s->fs, op, inode->i_ino, (u8 *)name,
+					  name_len, tess_now(), out,
+					  TESS_STATUS_MAX, &n));
+	tess_meta_end(s);
+	/* Cached attributes (the fileset of the root) are checked again. */
+	if (!err && op != TESS_FSET_LIST && op != TESS_FSET_OF)
+		atomic_long_inc(&s->meta_gen);
+	if (!err)
+		err = reply_blob(info, TESS_CMD_FILESET, out, n);
+put:
+	path_put(&path);
+free:
+	kfree(out);
+	kfree(path_s);
+	return err;
 }
 
 /* Scrub a file system mounted here (§19.7). */
@@ -783,6 +844,11 @@ static const struct genl_small_ops tess_ops[] = {
 		.doit = tess_disk_state_cmd,
 		.flags = GENL_ADMIN_PERM,
 	},
+	{
+		.cmd = TESS_CMD_FILESET,
+		.doit = tess_fileset_cmd,
+		.flags = GENL_ADMIN_PERM,
+	},
 };
 
 static struct genl_family tess_family = {
@@ -797,7 +863,7 @@ static struct genl_family tess_family = {
 	.parallel_ops = true,
 	.small_ops = tess_ops,
 	.n_small_ops = ARRAY_SIZE(tess_ops),
-	.resv_start_op = TESS_CMD_DISK_STATE + 1,
+	.resv_start_op = TESS_CMD_FILESET + 1,
 };
 
 int tess_genl_init(void)
