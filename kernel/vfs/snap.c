@@ -104,15 +104,38 @@ static struct inode *tess_snapdir_inode(struct super_block *sb)
 	return inode;
 }
 
-/* `.snapshots` in the root directory: the dentry for it, else NULL. */
+/* Whether `d` in `dir` is `.snapshots` of the live root directory. */
+bool tess_is_snapdir(struct inode *dir, struct dentry *d)
+{
+	return dir->i_ino == TESS_ROOT_INO &&
+	       d->d_name.len == sizeof(TESS_SNAPDIR_NAME) - 1 &&
+	       !memcmp(d->d_name.name, TESS_SNAPDIR_NAME, d->d_name.len);
+}
+
+/* An entry of `.snapshots`: valid while the snapshot exists. */
+int tess_snapdir_revalidate(struct inode *dir, const struct qstr *name,
+			    struct dentry *d)
+{
+	struct tess_sb *s = TESS_SB(dir->i_sb);
+	struct inode *inode = d_inode(d);
+	u64 ino;
+	int err;
+
+	tess_lock(s);
+	err = tess_fs_snapshot_root(s->fs, name->name, name->len, &ino);
+	tess_unlock(s);
+	if (err == -ENOENT)
+		return !inode;
+	if (err)
+		return err;
+	return inode && inode->i_ino == ino;
+}
+
+/* Look up `.snapshots` (tess_is_snapdir() holds), as ->lookup does. */
 struct dentry *tess_snapdir_lookup(struct inode *dir, struct dentry *d)
 {
 	struct inode *inode;
 
-	if (dir->i_ino != TESS_ROOT_INO ||
-	    d->d_name.len != sizeof(TESS_SNAPDIR_NAME) - 1 ||
-	    memcmp(d->d_name.name, TESS_SNAPDIR_NAME, d->d_name.len))
-		return NULL;
 	inode = tess_snapdir_inode(dir->i_sb);
 	if (IS_ERR(inode))
 		return ERR_CAST(inode);

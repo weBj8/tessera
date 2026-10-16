@@ -417,10 +417,14 @@ static int tess_d_revalidate(struct inode *dir, const struct qstr *name,
 	bool valid;
 	int err;
 
+	if (tess_is_snapdir(dir, d))
+		return 1;
 	if (READ_ONCE(d->d_time) == (unsigned long)atomic_long_read(&s->meta_gen))
 		return 1;
 	if (flags & LOOKUP_RCU)
 		return -ECHILD;
+	if (tess_is_snap_ino(dir->i_ino) && !(dir->i_ino >> TESS_SNAP_SHIFT))
+		return tess_snapdir_revalidate(dir, name, d);
 	err = tess_meta_begin(s, TESS_MODE_RO);
 	if (err)
 		return err;

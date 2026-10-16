@@ -185,9 +185,8 @@ static struct dentry *tess_lookup(struct inode *dir, struct dentry *d,
 
 	if (d->d_name.len > 255)
 		return ERR_PTR(-ENAMETOOLONG);
-	inode = (struct inode *)tess_snapdir_lookup(dir, d);
-	if (inode)
-		return (struct dentry *)inode;
+	if (tess_is_snapdir(dir, d))
+		return tess_snapdir_lookup(dir, d);
 	err = tess_meta_begin(s, TESS_MODE_RO);
 	if (err)
 		return ERR_PTR(err);
