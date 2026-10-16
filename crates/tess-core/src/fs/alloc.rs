@@ -23,6 +23,7 @@ pub struct Cursor {
     next_region: usize,
     next_disk: usize,
     hint: BTreeMap<(u32, u32), u64>,
+    ino_hint: BTreeMap<u32, u64>,
 }
 
 #[derive(Debug, Default)]
@@ -35,6 +36,8 @@ pub struct AllocState {
     next_disk: usize,
     /// Next block to try per (region, disk).
     hint: BTreeMap<(u32, u32), u64>,
+    /// Next inode to try per inode region (the search wraps around).
+    pub ino_hint: BTreeMap<u32, u64>,
     /// `(disk, block)` freed since the last durable journal commit.
     quarantine: BTreeSet<(u32, u64)>,
     /// Free blocks, from the mount-time scan plus committed changes.
@@ -66,6 +69,7 @@ impl AllocState {
             next_region: self.next_region,
             next_disk: self.next_disk,
             hint: self.hint.clone(),
+            ino_hint: self.ino_hint.clone(),
         }
     }
 
@@ -73,6 +77,7 @@ impl AllocState {
         self.next_region = c.next_region;
         self.next_disk = c.next_disk;
         self.hint = c.hint;
+        self.ino_hint = c.ino_hint;
     }
 
     pub fn quarantine(&mut self, freed: &[(u32, u64)]) {
@@ -247,9 +252,18 @@ impl Ctx<'_> {
             // between nodes on every change of the user inode.
             let per_unit = (self.geo.sub_size() / self.geo.inode_size as u64).max(1);
             let first_user = sysino::FIRST_USER.div_ceil(per_unit) * per_unit;
-            let from = (u64::from(r) * u64::from(INOS_PER_REGION)).max(first_user);
-            if let Some(ino) = InoMapRef::new(self.block(a, &exp)?)?.find_free(from) {
+            let base = (u64::from(r) * u64::from(INOS_PER_REGION)).max(first_user);
+            // Start after the last inode this node took here (the map is
+            // filled in order); wrap around for inodes freed meanwhile.
+            let hint = self.alloc.ino_hint.get(&r).copied().unwrap_or(base).max(base);
+            let map = InoMapRef::new(self.block(a, &exp)?)?;
+            let found = map.find_free(hint).or_else(|| {
+                map.find_free(base)
+                    .filter(|i| *i < hint)
+            });
+            if let Some(ino) = found {
                 self.block_mut(a, &exp, |pl| Ok(InoMap::new(pl)?.set(ino, InoState::Used)?))?;
+                self.alloc.ino_hint.insert(r, ino + 1);
                 return Ok(ino);
             }
         }

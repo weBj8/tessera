@@ -132,18 +132,50 @@ impl<'a> InoMapRef<'a> {
         Some(get_state(self.p, i as u32))
     }
 
+    /// The state bytes (bits past `n_inodes` are zero, so free).
+    fn states(&self) -> &[u8] {
+        self.p
+            .get(PHDR..payload_len(self.n))
+            .unwrap_or_default()
+    }
+
     pub fn count_used(&self) -> u32 {
-        (0..self.n)
-            .filter(|i| get_state(self.p, *i) != InoState::Free)
-            .count() as u32
+        // A state is used when either of its two bits is set: fold each
+        // pair into its low bit and count, eight bytes at a time.
+        const LOW: u64 = 0x5555_5555_5555_5555;
+        let s = self.states();
+        let (words, rest) = s.as_chunks::<8>();
+        let mut n = 0;
+        for w in words {
+            let v = u64::from_le_bytes(*w);
+            n += ((v | v >> 1) & LOW).count_ones();
+        }
+        for b in rest {
+            n += ((b | b >> 1) & 0x55).count_ones();
+        }
+        n
     }
 
     /// First free inode at or after `from` (absolute), if any.
     pub fn find_free(&self, from: u64) -> Option<u64> {
         let start = from.saturating_sub(self.first).min(u64::from(self.n)) as u32;
-        (start..self.n)
-            .find(|i| get_state(self.p, *i) == InoState::Free)
-            .map(|i| self.first + u64::from(i))
+        let s = self.states();
+        let mut i = start;
+        while i < self.n {
+            // Skip whole bytes whose four states are all used.
+            if i.is_multiple_of(4) {
+                let b = s.get((i / 4) as usize).copied().unwrap_or(0);
+                if (b | b >> 1) & 0x55 == 0x55 {
+                    i += 4;
+                    continue;
+                }
+            }
+            if get_state(self.p, i) == InoState::Free {
+                return Some(self.first + u64::from(i));
+            }
+            i += 1;
+        }
+        None
     }
 }
 
