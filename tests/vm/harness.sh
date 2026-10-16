@@ -705,7 +705,7 @@ failover() {
 		log "FAIL: the expelled mount still works"
 		return 1
 	fi
-	vm "$last" "pkill -f 'sleep 100000'; umount -l $m; sleep 1; tess fs mount fs3 $m"
+	vm "$last" "pkill -f '[s]leep 100000'; umount -l $m; sleep 1; tess fs mount fs3 $m"
 	vm "$last" "echo back >$m/fo/back && sync -f $m/fo/back"
 	[ "$(same cat $m/fo/back)" = back ]
 	same ls $m/fo >"$LOGS/failover.ls"
