@@ -521,6 +521,7 @@ static ssize_t tess_dio(struct kiocb *iocb, struct iov_iter *it, bool write)
 static void prefetch_range(struct file *file, loff_t off, loff_t len)
 {
 	loff_t size = i_size_read(file_inode(file));
+	loff_t window = (loff_t)file->f_ra.ra_pages << PAGE_SHIFT;
 
 	if (off < 0) {
 		len += off;
@@ -529,7 +530,17 @@ static void prefetch_range(struct file *file, loff_t off, loff_t len)
 	if (len <= 0 || off >= size)
 		return;
 	atomic64_inc(&TESS_SB(file_inode(file)->i_sb)->cnt.prefetch_ranges);
-	generic_fadvise(file, off, min(len, size - off), POSIX_FADV_WILLNEED);
+	len = min(len, size - off);
+	/* WILLNEED reads at most one readahead window per call. */
+	while (len > 0) {
+		loff_t n = min_t(loff_t, len, max_t(loff_t, window, PAGE_SIZE));
+
+		generic_fadvise(file, off, n, POSIX_FADV_WILLNEED);
+		off += n;
+		len -= n;
+		if (fatal_signal_pending(current))
+			break;
+	}
 }
 
 /*
@@ -632,12 +643,15 @@ static int tess_fadvise(struct file *file, loff_t off, loff_t len, int advice)
 
 	if (advice != POSIX_FADV_WILLNEED)
 		return generic_fadvise(file, off, len, advice);
+	if (off < 0 || len < 0)
+		return -EINVAL;
 	err = range_get(inode, TESS_MODE_RO);
 	if (err)
 		return err;
-	err = generic_fadvise(file, off, len, advice);
+	/* len 0: to the end of the file. */
+	prefetch_range(file, off, len ? len : LLONG_MAX - off);
 	tess_tok_put(TESS_SB(inode->i_sb), TESS_KEY_RANGE, inode->i_ino);
-	return err;
+	return 0;
 }
 
 static ssize_t tess_read_iter(struct kiocb *iocb, struct iov_iter *to)
