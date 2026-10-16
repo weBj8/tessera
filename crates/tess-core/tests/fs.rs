@@ -1785,7 +1785,7 @@ fn snapshots_keep_old_state() {
     assert_eq!(read_blocks(&mut fs, &mut d, a, 3)[..bs], new_a[..bs]);
     // Snapshot 1: as before every change.
     let check_s1 = |fs: &mut Fs, d: &mut Disks| {
-        let slot = fs.snapshot_slot(b"s1").unwrap();
+        let slot = fs.snapshot_id(b"s1").unwrap();
         fs.set_view(Some(slot));
         let at = drive(fs, d, |x| x.lookup(dir, b"a")).unwrap().unwrap();
         assert_eq!(at.ino, a);
@@ -1808,7 +1808,7 @@ fn snapshots_keep_old_state() {
     };
     check_s1(&mut fs, &mut d);
     // Snapshot 2: renamed, 45 blocks.
-    let slot2 = fs.snapshot_slot(b"s2").unwrap();
+    let slot2 = fs.snapshot_id(b"s2").unwrap();
     fs.set_view(Some(slot2));
     let a2 = drive(&mut fs, &mut d, |x| x.lookup(ROOT, b"a2"))
         .unwrap()

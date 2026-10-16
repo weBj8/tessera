@@ -456,7 +456,15 @@ impl Fs {
 
     /// Read the snapshot table into the geometry (mount, barrier regrant).
     pub(crate) fn load_snaps(&mut self) -> Result<(), FsError> {
-        let (epoch, v) = self.run(|c| c.read_snaps())?;
+        let (epoch, v, a) = self.run(|c| {
+            let (e, v) = c.read_snaps()?;
+            let a = match c.inode(sysino::SNAPTAB) {
+                Ok(_) => Some(c.snaptab()?.0),
+                Err(_) => None,
+            };
+            Ok((e, v, a))
+        })?;
+        self.snaptab_addr = a;
         if let Some(g) = self.geo_mut() {
             g.snap_epoch = epoch;
             g.snap_cow = cow_target(&v);
@@ -484,13 +492,21 @@ impl Fs {
         Ok(out)
     }
 
-    /// Slot of snapshot `name` (valid ones only).
-    pub fn snapshot_slot(&self, name: &[u8]) -> Option<u16> {
+    /// Bring this node's view of the snapshot table up to date: an empty
+    /// operation, which takes the barrier token and re-reads the tables if
+    /// it was lost (§19.3). Repeat while `Need*`.
+    pub fn refresh(&mut self) -> Result<(), FsError> {
+        self.ready()?;
+        self.run(|_| Ok(()))
+    }
+
+    /// Id of snapshot `name` (valid ones only), as this node knows them.
+    pub fn snapshot_id(&self, name: &[u8]) -> Option<u64> {
         self.geometry()?
             .snaps
             .iter()
             .find(|s| s.name == name && s.state == snap_state::VALID)
-            .map(|s| s.slot)
+            .map(|s| s.id)
     }
 
     /// Create snapshot `name` of the whole file system (§15.1). Needs the

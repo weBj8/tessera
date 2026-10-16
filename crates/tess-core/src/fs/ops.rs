@@ -187,9 +187,12 @@ pub struct Fs {
     removed: alloc::collections::BTreeSet<u32>,
     /// A geometry reload dropped the cached tables and is reading them.
     reload_started: bool,
-    /// Snapshot slot read through instead of the live file system (§15.1),
-    /// set around read calls on snapshot inodes ([`Fs::set_view`]).
-    view: Option<u16>,
+    /// Block of the snapshot table, once read (§15.1).
+    pub(super) snaptab_addr: Option<tess_format::addr::DiskAddr>,
+    /// Snapshot (by id) read through instead of the live file system
+    /// (§15.1), set around read calls on snapshot inodes
+    /// ([`Fs::set_view`]); resolved to its slot when the operation runs.
+    view: Option<u64>,
 }
 
 /// A disk to add to an unmounted file system (`tess fs add-disk`).
@@ -260,6 +263,7 @@ impl Fs {
             removed: alloc::collections::BTreeSet::new(),
             reload_started: false,
             view: None,
+            snaptab_addr: None,
         }
     }
 
@@ -334,10 +338,12 @@ impl Fs {
         self.geo.as_mut()
     }
 
-    /// Read operations that follow go through snapshot slot `view` (§15.1)
-    /// instead of the live file system; `None` goes back to it.
-    pub fn set_view(&mut self, view: Option<u16>) {
-        self.view = view;
+    /// Read operations that follow go through snapshot `id` (§15.1)
+    /// instead of the live file system; `None` goes back to it. An id the
+    /// node does not know (after taking the barrier token back) is
+    /// `Stale`.
+    pub fn set_view(&mut self, id: Option<u64>) {
+        self.view = id;
     }
 
     /// The snapshot table is (re)read at mount once the journal is
@@ -726,13 +732,28 @@ impl Fs {
             }
             if self.reload {
                 self.reload = false;
-                if let Err(e) = self.reload_geometry() {
+                // The reload reads live tables (its own operations must
+                // not resolve a snapshot view it has not read yet).
+                let view = self.view.take();
+                let r = self.reload_geometry();
+                self.view = view;
+                if let Err(e) = r {
                     self.reload = true;
                     return Err(e);
                 }
             }
         }
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+        let view = match self.view {
+            None => None,
+            Some(id) => Some(
+                geo.snaps
+                    .iter()
+                    .find(|s| s.id == id && s.state == tess_format::systab::snap_state::VALID)
+                    .map(|s| s.slot)
+                    .ok_or(FsError::Stale)?,
+            ),
+        };
         let saved = self.alloc.cursor();
         let mut c = Ctx {
             geo,
@@ -740,7 +761,7 @@ impl Fs {
             alloc: &mut self.alloc,
             locks: &mut self.locks,
             slot: self.slot,
-            view: self.view,
+            view,
             tx: Tx::default(),
         };
         let r = f(&mut c);
@@ -1653,6 +1674,13 @@ impl Fs {
                     self.cache.forget_range(a.disk, off, bs);
                 }
             }
+        }
+        // The snapshot table, whose block has no token of its own (it
+        // changes only under the barrier in XW).
+        if let Some(a) = self.snaptab_addr
+            && let Ok(off) = geo.byte_off(a)
+        {
+            self.cache.forget_range(a.disk, off, bs);
         }
     }
 

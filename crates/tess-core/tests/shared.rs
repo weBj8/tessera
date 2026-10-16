@@ -713,9 +713,9 @@ fn snapshot_across_nodes() {
     });
     c.unlink(2, ROOT, "a", false).unwrap();
     assert!(c.lookup(1, ROOT, "a").is_none());
+    let sid = c.nodes[0].as_ref().unwrap().snapshot_id(b"s").unwrap();
     for i in 0..3 {
-        let slot = c.nodes[i].as_ref().unwrap().snapshot_slot(b"s").unwrap();
-        c.nodes[i].as_mut().unwrap().set_view(Some(slot));
+        c.nodes[i].as_mut().unwrap().set_view(Some(sid));
         assert_eq!(c.lookup(i, ROOT, "a"), Some(a), "node {i}");
         let (l, _) = c.op(i, |f| f.map(a, 0, false)).unwrap().unwrap();
         assert_eq!(l, loc, "node {i}");
@@ -723,6 +723,82 @@ fn snapshot_across_nodes() {
     }
     while !c.op(1, |f| f.snapshot_delete_step(b"s")).unwrap() {}
     for i in 0..3 {
-        assert!(c.nodes[i].as_ref().unwrap().snapshot_slot(b"s").is_none() || i != 1);
+        c.op(i, |f| f.refresh()).unwrap();
+        assert!(
+            c.nodes[i].as_ref().unwrap().snapshot_id(b"s").is_none(),
+            "node {i}"
+        );
+    }
+}
+
+/// The harness' snapshot step: a directory with a file and a name; the
+/// snapshot on one node; another node overwrites part of the file,
+/// removes the name and creates another; every node reads the old state.
+#[test]
+fn snapshot_harness_sequence() {
+    let mut c = Cluster::new(3);
+    let dmode = NewInode {
+        mode: mode::S_IFDIR | 0o755,
+        ..NewInode::default()
+    };
+    let fmode = NewInode {
+        mode: mode::S_IFREG | 0o644,
+        ..NewInode::default()
+    };
+    let dir = c
+        .op(0, |f| f.create(ROOT, b"snapd", dmode, now()))
+        .unwrap()
+        .ino;
+    let f = c.op(0, |x| x.create(dir, b"f", fmode, now())).unwrap().ino;
+    let mut old = Vec::new();
+    for b in 0..128u64 {
+        let (loc, _) = c.op(0, |x| x.map(f, b, true)).unwrap().unwrap();
+        c.exec(IoReq::Write {
+            loc,
+            data: vec![b as u8; 65536],
+        });
+        old.push(loc);
+    }
+    c.op(0, |x| {
+        x.setattr(
+            f,
+            tess_core::fs::SetAttr {
+                size: Some(8 << 20),
+                ..Default::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    let gone = c
+        .op(0, |x| x.create(dir, b"gone", fmode, now()))
+        .unwrap()
+        .ino;
+    c.op(0, |x| x.sync()).unwrap();
+    c.op(1, |x| x.snapshot_create(b"s1", now())).unwrap();
+    for b in 0..32u64 {
+        let (loc, _) = c.op(2, |x| x.map(f, b, true)).unwrap().unwrap();
+        c.exec(IoReq::Write {
+            loc,
+            data: vec![0xee; 65536],
+        });
+    }
+    c.unlink(2, dir, "gone", false).unwrap();
+    c.op(2, |x| x.create(dir, b"new", fmode, now())).unwrap();
+    c.op(2, |x| x.sync()).unwrap();
+    let sid = c.nodes[1].as_ref().unwrap().snapshot_id(b"s1").unwrap();
+    for i in 0..3 {
+        c.nodes[i].as_mut().unwrap().set_view(Some(sid));
+        assert_eq!(c.lookup(i, ROOT, "snapd"), Some(dir), "node {i}");
+        c.op(i, |x| x.getattr(ROOT)).unwrap();
+        let a = c.op(i, |x| x.getattr(dir)).unwrap();
+        assert_eq!(a.mode & mode::S_IFMT, mode::S_IFDIR);
+        assert_eq!(c.lookup(i, dir, "gone"), Some(gone), "node {i}");
+        assert_eq!(c.lookup(i, dir, "new"), None, "node {i}");
+        for b in 0..128u64 {
+            let (l, _) = c.op(i, |x| x.map(f, b, false)).unwrap().unwrap();
+            assert_eq!(l, old[b as usize], "node {i} block {b}");
+        }
+        c.nodes[i].as_mut().unwrap().set_view(None);
     }
 }

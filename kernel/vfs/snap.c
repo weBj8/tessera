@@ -37,8 +37,8 @@ static struct dentry *snapdir_lookup(struct inode *dir, struct dentry *d,
 	err = tess_meta_begin(s, TESS_MODE_RO);
 	if (err)
 		return ERR_PTR(err);
-	err = tess_fs_snapshot_root(s->fs, d->d_name.name, d->d_name.len,
-				    &ino);
+	err = TESS_RUN(s, tess_fs_snapshot_root(s->fs, d->d_name.name,
+						d->d_name.len, &ino));
 	if (!err)
 		err = TESS_RUN(s, tess_fs_getattr(s->fs, ino, &a));
 	tess_meta_end(s);
@@ -64,10 +64,12 @@ static int snapdir_readdir(struct file *file, struct dir_context *ctx)
 	if (!dir_emit_dots(file, ctx))
 		return 0;
 	for (;;) {
-		tess_lock(s);
-		err = tess_fs_snapshot_at(s->fs, ctx->pos - 2, (u8 *)name, &len,
-					  &ino);
-		tess_unlock(s);
+		err = tess_meta_begin(s, TESS_MODE_RO);
+		if (err)
+			return err;
+		err = TESS_RUN(s, tess_fs_snapshot_at(s->fs, ctx->pos - 2,
+						      (u8 *)name, &len, &ino));
+		tess_meta_end(s);
 		if (err)
 			return err == -ENOENT ? 0 : err;
 		if (!dir_emit(ctx, name, len, ino, DT_DIR))
@@ -121,9 +123,12 @@ int tess_snapdir_revalidate(struct inode *dir, const struct qstr *name,
 	u64 ino;
 	int err;
 
-	tess_lock(s);
-	err = tess_fs_snapshot_root(s->fs, name->name, name->len, &ino);
-	tess_unlock(s);
+	err = tess_meta_begin(s, TESS_MODE_RO);
+	if (err)
+		return err;
+	err = TESS_RUN(s, tess_fs_snapshot_root(s->fs, name->name, name->len,
+						&ino));
+	tess_meta_end(s);
 	if (err == -ENOENT)
 		return !inode;
 	if (err)

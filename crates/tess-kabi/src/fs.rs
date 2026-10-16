@@ -293,20 +293,7 @@ fn viewed<R>(
 ) -> Result<R, tess_core::fs::FsError> {
     let (real, id) = split_view(ino);
     let x = f.fs()?;
-    let slot = match id {
-        None => None,
-        Some(id) => Some(
-            x.geometry()
-                .and_then(|g| {
-                    g.snaps
-                        .iter()
-                        .find(|s| s.id == id && s.state == tess_format::systab::snap_state::VALID)
-                })
-                .map(|s| s.slot)
-                .ok_or(tess_core::fs::FsError::Stale)?,
-        ),
-    };
-    x.set_view(slot);
+    x.set_view(id);
     let r = g(x, real);
     x.set_view(None);
     r
@@ -3566,6 +3553,9 @@ pub unsafe extern "C" fn tess_fs_snapshot_root(
     let (Some(f), name) = (unsafe { fs(f) }, unsafe { slice(name, len) }) else {
         return TESS_EINVAL;
     };
+    if let Err(e) = f.fs().and_then(Fs::refresh) {
+        return errno(e);
+    }
     let id = f.fs.as_ref().and_then(Fs::geometry).and_then(|g| {
         g.snaps
             .iter()
@@ -3599,6 +3589,9 @@ pub unsafe extern "C" fn tess_fs_snapshot_at(
     let Some(f) = (unsafe { fs(f) }) else {
         return TESS_EINVAL;
     };
+    if let Err(e) = f.fs().and_then(Fs::refresh) {
+        return errno(e);
+    }
     let Some(g) = f.fs.as_ref().and_then(Fs::geometry) else {
         return -2;
     };
