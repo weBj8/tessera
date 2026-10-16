@@ -134,7 +134,9 @@ int tess_snapshot_op(struct tess_sb *s, u32 op, const u8 *name, size_t len,
 	switch (op) {
 	case TESS_SNAP_CREATE:
 		/* Dirty pages and attributes belong in the snapshot. */
+		down_read(&s->sb->s_umount);
 		err = sync_filesystem(s->sb);
+		up_read(&s->sb->s_umount);
 		if (err)
 			return err;
 		err = tess_meta_begin(s, TESS_MODE_XW);
