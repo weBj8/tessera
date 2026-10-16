@@ -762,9 +762,11 @@ impl Fs {
             locks: &mut self.locks,
             slot: self.slot,
             view,
+            snap_recs: Vec::new(),
+            snap_dead: Vec::new(),
             tx: Tx::default(),
         };
-        let r = f(&mut c);
+        let r = f(&mut c).and_then(|v| c.snap_flush().map(|()| v));
         let tx = c.tx;
         match r {
             Ok(_) => {

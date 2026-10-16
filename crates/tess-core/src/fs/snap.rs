@@ -103,10 +103,51 @@ impl Ctx<'_> {
     /// snapshot shares it (then the newest one keeps it on its dead list).
     pub(crate) fn release(&mut self, ino: u64, a: DiskAddr, birth: u64) -> Result<(), FsError> {
         if snapped(ino) && birth < self.geo.snap_cow {
-            let slot = self.snap_slot(self.geo.snap_cow)?;
-            return self.dead_append(slot, a, birth);
+            // Appended at the end of the operation (snap_flush).
+            self.snap_dead.push((a, birth));
+            return Ok(());
         }
         self.free_block(a)
+    }
+
+    /// The deferred snapshot work of this operation: record copies and
+    /// dead list appends (§15.1).
+    pub(crate) fn snap_flush(&mut self) -> Result<(), FsError> {
+        if self.snap_recs.is_empty() && self.snap_dead.is_empty() {
+            return Ok(());
+        }
+        let id = self.geo.snap_cow;
+        let slot = self.snap_slot(id)?;
+        let recs = core::mem::take(&mut self.snap_recs);
+        for (ino, rec) in &recs {
+            if self.shadow_has(slot, *ino)? {
+                continue;
+            }
+            // A snapshot being deleted that is newer than this one may
+            // hold what this one sees.
+            let newer: Vec<u16> = self
+                .geo
+                .snaps
+                .iter()
+                .filter(|s| s.id > id)
+                .map(|s| s.slot)
+                .collect();
+            let mut src: Option<Vec<u8>> = None;
+            for s in newer {
+                if let Some(r) = self.shadow_get(s, *ino)? {
+                    src = Some(r.to_vec());
+                    break;
+                }
+            }
+            self.shadow_put(slot, *ino, src.as_deref().unwrap_or(rec))?;
+        }
+        self.snap_recs = recs;
+        let dead = core::mem::take(&mut self.snap_dead);
+        for (a, birth) in &dead {
+            self.dead_append(slot, *a, *birth)?;
+        }
+        self.snap_dead = dead;
+        Ok(())
     }
 
     fn snap_slot(&self, id: u64) -> Result<u16, FsError> {
@@ -223,34 +264,15 @@ impl Ctx<'_> {
     }
 
     /// Before the first change of user inode `ino` after the newest
-    /// snapshot: copy its record into that snapshot's shadow file (§15.1).
-    /// What the snapshot sees is the record of a newer snapshot being
-    /// deleted, if one has it, else the live one.
+    /// snapshot: keep its record as it is now, copied into that
+    /// snapshot's shadow file at the end of the operation (§15.1).
     pub(crate) fn cow_record(&mut self, ino: u64) -> Result<(), FsError> {
-        let id = self.geo.snap_cow;
-        let slot = self.snap_slot(id)?;
-        if self.shadow_has(slot, ino)? {
+        if self.snap_recs.iter().any(|(i, _)| *i == ino) {
             return Ok(());
         }
-        let newer: Vec<u16> = self
-            .geo
-            .snaps
-            .iter()
-            .filter(|s| s.id > id)
-            .map(|s| s.slot)
-            .collect();
-        let mut src: Option<Vec<u8>> = None;
-        for s in newer {
-            if let Some(r) = self.shadow_get(s, ino)? {
-                src = Some(r.to_vec());
-                break;
-            }
-        }
-        let rec = match src {
-            Some(r) => r,
-            None => self.live_rec(ino)?.to_vec(),
-        };
-        self.shadow_put(slot, ino, &rec)
+        let rec = self.live_rec(ino)?.to_vec();
+        self.snap_recs.push((ino, rec));
+        Ok(())
     }
 
     fn dead_unit(

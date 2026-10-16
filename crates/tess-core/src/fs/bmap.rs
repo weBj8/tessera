@@ -95,6 +95,7 @@ impl Ctx<'_> {
     }
 
     /// Allocate an indirect block of `level` covering from `first`.
+    #[inline(never)]
     fn new_ind(
         &mut self,
         ino: u64,
@@ -119,6 +120,7 @@ impl Ctx<'_> {
     }
 
     /// Add one indirection level on top of the tree.
+    #[inline(never)]
     fn add_level(&mut self, ino: u64) -> Result<(), FsError> {
         let mut d = self.inode(ino)?;
         if d.levels >= MAX_LEVELS {
@@ -196,6 +198,7 @@ impl Ctx<'_> {
 
     /// Copy shared indirect block `p` (of `level`, covering from `first`)
     /// to a new block and point `at` at it; returns the new pointer.
+    #[inline(never)]
     fn cow_ind(
         &mut self,
         ino: u64,
@@ -224,6 +227,7 @@ impl Ctx<'_> {
     /// and point `at` at it: a directory block is copied in the
     /// transaction, file data by the embedder ([`super::IoReq::Copy`])
     /// before anything is written into the new block.
+    #[inline(never)]
     fn cow_leaf(
         &mut self,
         ino: u64,

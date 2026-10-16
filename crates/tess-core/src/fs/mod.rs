@@ -144,6 +144,12 @@ pub(crate) struct Ctx<'a> {
     /// Snapshot slot this operation reads (§15.1): inode records resolve
     /// through the snapshot shadow files; nothing may change.
     pub view: Option<u16>,
+    /// Snapshot work of this operation, done at its end (§15.1): records
+    /// as they were before their first change, and blocks released to the
+    /// newest snapshot. Deferred so that it never nests in a block map
+    /// walk (kernel stack).
+    pub snap_recs: Vec<(u64, Vec<u8>)>,
+    pub snap_dead: Vec<(DiskAddr, u64)>,
     pub tx: Tx,
 }
 
