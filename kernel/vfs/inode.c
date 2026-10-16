@@ -221,6 +221,23 @@ static struct dentry *tess_lookup(struct inode *dir, struct dentry *d,
 	return d_splice_alias(inode, d);
 }
 
+/*
+ * `dirsync` / `sync` mounts and `chattr +S` directories (G20): a namespace
+ * change is committed before the call returns. Returns `err` unchanged
+ * when it is already an error.
+ */
+static int tess_dirsync(struct inode *dir, int err)
+{
+	struct tess_sb *s = TESS_SB(dir->i_sb);
+
+	if (err || !IS_DIRSYNC(dir))
+		return err;
+	tess_lock(s);
+	err = TESS_RUN(s, tess_fs_sync(s->fs));
+	tess_unlock(s);
+	return err;
+}
+
 static int tess_new(struct mnt_idmap *idmap, struct inode *dir,
 		    struct dentry *d, umode_t mode, dev_t rdev)
 {
@@ -266,7 +283,7 @@ static int tess_new(struct mnt_idmap *idmap, struct inode *dir,
 	dflt = acl = NULL;
 	set_dentry_gen(d, gen);
 	d_instantiate(d, inode);
-	return err;
+	return tess_dirsync(dir, err);
 release:
 	posix_acl_release(dflt);
 	posix_acl_release(acl);
@@ -372,7 +389,7 @@ static int tess_remove(struct inode *dir, struct dentry *d, bool rmdir)
 	/* The inode is freed by evict_inode once it is no longer in use. */
 	set_nlink(inode, a.nlink);
 	inode_set_ctime_to_ts(inode, ts64(a.ctime));
-	return 0;
+	return tess_dirsync(dir, 0);
 }
 
 static int tess_unlink(struct inode *dir, struct dentry *d)
@@ -447,7 +464,7 @@ static int tess_rename(struct mnt_idmap *idmap, struct inode *odir,
 out:
 	if (range)
 		tess_tok_put(s, TESS_KEY_RANGE, victim->i_ino);
-	return err;
+	return tess_dirsync(odir, err);
 }
 
 static int tess_link(struct dentry *old, struct inode *dir, struct dentry *d)
@@ -475,7 +492,7 @@ static int tess_link(struct dentry *old, struct inode *dir, struct dentry *d)
 	ihold(inode);
 	set_dentry_gen(d, gen);
 	d_instantiate(d, inode);
-	return 0;
+	return tess_dirsync(dir, 0);
 }
 
 static int tess_symlink(struct mnt_idmap *idmap, struct inode *dir,
@@ -510,7 +527,7 @@ static int tess_symlink(struct mnt_idmap *idmap, struct inode *dir,
 		return PTR_ERR(inode);
 	set_dentry_gen(d, gen);
 	d_instantiate(d, inode);
-	return 0;
+	return tess_dirsync(dir, 0);
 }
 
 static const char *tess_get_link(struct dentry *d, struct inode *inode,

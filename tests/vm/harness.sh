@@ -261,6 +261,11 @@ single() {
 		tess fs mount fs1 $mnt"
 	fsops "$v" verify-unlinked $mnt
 	vm "$v" "ls -la $mnt $mnt/dir && df $mnt"
+	log "dirsync: a create is durable when it returns"
+	vm "$v" "umount $mnt && tess fs prepare fs1 && mount -t tessera -o dirsync fs1 $mnt
+		grep \" $mnt \" /proc/mounts | grep -q dirsync
+		touch $mnt/dsync && xfs_io -x -c shutdown $mnt && umount $mnt && tess fs mount fs1 $mnt
+		test -e $mnt/dsync && rm $mnt/dsync"
 	log "errors=remount-ro: a disk I/O error leaves the mount read-only"
 	local dev
 	dev=$(vm "$v" "basename \$(readlink -f $(data_disk "$v"))")

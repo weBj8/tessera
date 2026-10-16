@@ -133,6 +133,7 @@ fstab with a `mount.tessera` helper:
 | --- | --- |
 | `errors=remount-ro` | Default. After a metadata I/O error the mount goes read-only: reads go on, changes fail with `EROFS`, changes not yet committed are lost. `mount -o remount,rw` is refused; unmount and mount again once the disk is fixed (the journal is replayed) |
 | `errors=shutdown` | After a metadata I/O error every operation fails with `EIO`, as after `FS_IOC_SHUTDOWN` |
+| `dirsync`, `sync` | Namespace changes (create, unlink, rename, link, symlink, mkdir) are committed to the journal before they return; `sync` also makes every write synchronous |
 | `ro`, `noatime`, … | The generic VFS options |
 
 ## `tesserad`
