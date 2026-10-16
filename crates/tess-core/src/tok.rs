@@ -527,16 +527,20 @@ impl TokClient {
     /// An operation that waited for tokens has used them: end the
     /// post-grant grace of every token `f` selects.
     pub fn used(&mut self, f: impl Fn(&TokenKey) -> bool) {
-        let toks = &mut self.toks;
-        self.fresh.retain(|k| {
-            if !f(k) {
-                return true;
+        // A plain loop: `BTreeSet::retain` with a closure monomorphizes
+        // into symbols too long for objtool.
+        let mut used = Vec::new();
+        for k in &self.fresh {
+            if f(k) {
+                used.push(*k);
             }
-            if let Some(h) = toks.get_mut(k) {
+        }
+        for k in used {
+            self.fresh.remove(&k);
+            if let Some(h) = self.toks.get_mut(&k) {
                 h.fresh = false;
             }
-            false
-        });
+        }
     }
 
     /// Start handling a revoke of `key`. `force` skips the post-grant grace.

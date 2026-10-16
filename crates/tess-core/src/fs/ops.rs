@@ -165,6 +165,11 @@ pub struct Fs {
     /// Results of a check in progress, kept across its `Need` retries.
     pub(super) fsck_memo: Option<super::fsck::Memo>,
     failed: bool,
+    /// After an I/O error, keep serving operations that change nothing
+    /// (`errors=remount-ro`, the default) instead of failing them all.
+    ro_on_error: bool,
+    /// Shut down (`FS_IOC_SHUTDOWN`): everything fails.
+    shut: bool,
     locks: super::Locks,
     /// Recovery handle (§13.2): replay another node's log slot, nothing
     /// else.
@@ -253,6 +258,8 @@ impl Fs {
             queue: VecDeque::new(),
             fsck_memo: None,
             failed: false,
+            ro_on_error: true,
+            shut: false,
             locks: super::Locks::default(),
             recover: false,
             policy: crate::policy::Policy::default(),
@@ -298,8 +305,13 @@ impl Fs {
         self.cache.fill(loc, data);
     }
 
-    /// An I/O failed: refuse further changes.
+    /// An I/O failed: refuse further changes (G32). Changes not yet
+    /// committed are dropped, so reads see what the disks hold; with
+    /// `errors=remount-ro` reads go on.
     pub fn io_error(&mut self) {
+        if !self.failed && self.ro_on_error {
+            self.cache.drop_all();
+        }
         self.failed = true;
     }
 
@@ -317,11 +329,22 @@ impl Fs {
         }
         let r = self.checkpoint();
         self.failed = true;
+        self.shut = true;
         r
     }
 
     pub fn is_failed(&self) -> bool {
         self.failed
+    }
+
+    /// `errors=remount-ro` (true, the default) or `errors=shutdown`.
+    pub fn set_ro_on_error(&mut self, on: bool) {
+        self.ro_on_error = on;
+    }
+
+    /// Failed, but still serving reads (`errors=remount-ro`).
+    pub fn is_read_only(&self) -> bool {
+        self.failed && self.ro_on_error && !self.shut
     }
 
     fn queue_reads(&mut self) {
@@ -719,17 +742,21 @@ impl Fs {
 
     // ---- operations -----------------------------------------------------
 
+    // Out of line: callers that run many operations (fsck) would add
+    // every instance's frame to their own (kernel frame limit).
+    #[inline(never)]
     pub(super) fn run<R>(
         &mut self,
         f: impl FnOnce(&mut Ctx<'_>) -> Result<R, FsError>,
     ) -> Result<R, FsError> {
-        if self.failed {
+        let read_only = self.is_read_only();
+        if self.failed && !read_only {
             return Err(FsError::Io);
         }
         // Commit before the dirty metadata could outgrow the journal: a
         // commit group holds all of it, and one too big for the journal
         // could never be written (G20).
-        if self.needs_sync() {
+        if !read_only && self.needs_sync() {
             self.sync()?;
         }
         // Every operation of a shared mount holds the barrier token: its
@@ -782,8 +809,12 @@ impl Fs {
             snap_dead: Vec::new(),
             tx: Tx::default(),
         };
-        let r = f(&mut c).and_then(|v| c.snap_flush().map(|()| v));
+        let mut r = f(&mut c).and_then(|v| c.snap_flush().map(|()| v));
         let tx = c.tx;
+        // Read-only after an I/O error: what would change something fails.
+        if read_only && r.is_ok() && !tx.is_empty() {
+            r = Err(FsError::ReadOnly);
+        }
         match r {
             Ok(_) => {
                 let eff = tx.apply(&mut self.cache);

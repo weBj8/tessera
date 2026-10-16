@@ -120,6 +120,17 @@ kind, state (`running`, `done`, `failed`, `cancelled`), progress, and which
 node holds which chunk. The last 32 finished jobs are kept. `tess job list`
 shows them.
 
+## Mount options
+
+`mount -t tessera -o OPTIONS NAME DIR` (after `tess fs prepare NAME`), or in
+fstab with a `mount.tessera` helper:
+
+| Option | Meaning |
+| --- | --- |
+| `errors=remount-ro` | Default. After a metadata I/O error the mount goes read-only: reads go on, changes fail with `EROFS`, changes not yet committed are lost. `mount -o remount,rw` is refused; unmount and mount again once the disk is fixed (the journal is replayed) |
+| `errors=shutdown` | After a metadata I/O error every operation fails with `EIO`, as after `FS_IOC_SHUTDOWN` |
+| `ro`, `noatime`, … | The generic VFS options |
+
 ## `tesserad`
 
 Started by `tesserad.service` after `modprobe tessera`. Options:

@@ -260,7 +260,23 @@ single() {
 	vm "$v" "umount $mnt && systemctl stop tesserad && rmmod tessera && systemctl start tesserad && sleep 2
 		tess fs mount fs1 $mnt"
 	fsops "$v" verify-unlinked $mnt
-	vm "$v" "ls -la $mnt $mnt/dir && df $mnt && umount $mnt"
+	vm "$v" "ls -la $mnt $mnt/dir && df $mnt"
+	log "errors=remount-ro: a disk I/O error leaves the mount read-only"
+	local dev
+	dev=$(vm "$v" "basename \$(readlink -f $(data_disk "$v"))")
+	vm "$v" "echo before >$mnt/err-a && sync -f $mnt"
+	vm "$v" "echo offline >/sys/block/$dev/device/state
+		echo lost >$mnt/err-b; sync -f $mnt 2>/dev/null; sleep 1
+		echo running >/sys/block/$dev/device/state"
+	vm "$v" "awk '\$2 == \"$mnt\" {print \$4}' /proc/mounts" | grep -q '^ro'
+	vm "$v" "dmesg | grep -q 'read-only now'"
+	[ "$(vm "$v" "cat $mnt/err-a")" = before ]
+	if vm "$v" "touch $mnt/err-c" 2>/dev/null; then
+		log "FAIL: a change succeeded on a mount that went read-only"
+		return 1
+	fi
+	vm "$v" "mount -o remount,rw $mnt" 2>/dev/null && { log "FAIL: remounted rw after an I/O error"; return 1; }
+	vm "$v" "umount $mnt && tess fs mount fs1 $mnt && test \"\$(cat $mnt/err-a)\" = before && touch $mnt/err-c && rm $mnt/err-* && umount $mnt"
 	log "offline dump"
 	id=$(vm "$v" "tess fs list" | awk '$1 == "fs1" {print $2}')
 	vm "$v" "tess-tools dump --fs-id $id $(data_disk "$v")" | tee "$LOGS/single.dump"

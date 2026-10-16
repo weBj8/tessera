@@ -1904,3 +1904,37 @@ fn max_file_size_is_the_block_map_limit() {
     );
     sync(&mut fs, &mut d);
 }
+
+/// `errors=remount-ro` (G32): after an I/O error, operations that change
+/// nothing still work, every change fails with `ReadOnly`; with the
+/// shutdown behaviour everything fails.
+#[test]
+fn io_error_leaves_the_mount_read_only() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let f = create(&mut fs, &mut d, ROOT, "keep", mode::S_IFREG).unwrap();
+    write_file(&mut fs, &mut d, f, b"still readable");
+    sync(&mut fs, &mut d);
+    // A change that is never committed, then the I/O error.
+    create(&mut fs, &mut d, ROOT, "lost", mode::S_IFREG).unwrap();
+    fs.io_error();
+    assert!(fs.is_failed() && fs.is_read_only());
+    assert_eq!(read_file(&mut fs, &mut d, f), b"still readable");
+    let n = names(&mut fs, &mut d, ROOT);
+    assert!(n.contains("keep") && !n.contains("lost"), "{n:?}");
+    assert_eq!(
+        create(&mut fs, &mut d, ROOT, "new", mode::S_IFREG),
+        Err(FsError::ReadOnly)
+    );
+    assert_eq!(drive(&mut fs, &mut d, |x| x.sync()), Err(FsError::Io));
+
+    let mut fs = d.mount(id, 0);
+    fs.set_ro_on_error(false);
+    fs.io_error();
+    assert!(!fs.is_read_only());
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.getattr(f)).err(),
+        Some(FsError::Io)
+    );
+}

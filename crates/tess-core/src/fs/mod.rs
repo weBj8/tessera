@@ -102,6 +102,8 @@ pub enum FsError {
     Xdev,
     /// In use: a fileset's junction (`EBUSY`).
     Busy,
+    /// The mount went read-only after an I/O error (`EROFS`, G32).
+    ReadOnly,
 }
 
 impl From<FormatError> for FsError {

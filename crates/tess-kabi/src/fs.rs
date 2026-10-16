@@ -94,6 +94,8 @@ pub struct tess_fs {
     recovery: bool,
     /// Check metadata tokens (applied when the core handle is created).
     locking: bool,
+    /// `errors=shutdown` instead of the default `errors=remount-ro`.
+    errors_shutdown: bool,
     /// Report of the last [`tess_fs_fsck`].
     report: Option<tess_core::fs::fsck::Report>,
     /// Encoded reply of the last request ([`tess_fs_take_reply`]).
@@ -237,6 +239,7 @@ fn errno(e: FsError) -> i32 {
         FsError::Quota => -122,
         FsError::Xdev => -18,
         FsError::Busy => -16,
+        FsError::ReadOnly => -30,
         FsError::NoEnt => -2,
         FsError::Io => -5,
         FsError::Exist => -17,
@@ -432,6 +435,7 @@ pub unsafe extern "C" fn tess_fs_open(
         held: Vec::new(),
         recovery: false,
         locking: false,
+        errors_shutdown: false,
         report: None,
         reply: Vec::new(),
         add: None,
@@ -495,6 +499,7 @@ pub unsafe extern "C" fn tess_fs_open_recovery(
         held: Vec::new(),
         recovery: true,
         locking: false,
+        errors_shutdown: false,
         report: None,
         reply: Vec::new(),
         add: None,
@@ -531,6 +536,7 @@ pub unsafe extern "C" fn tess_fs_open_mkfs(blob: *const u8, len: usize) -> *mut 
         held: Vec::new(),
         recovery: false,
         locking: false,
+        errors_shutdown: false,
         report: None,
         reply: Vec::new(),
         add: None,
@@ -563,6 +569,7 @@ pub unsafe extern "C" fn tess_fs_open_add_disk(blob: *const u8, len: usize) -> *
         held: Vec::new(),
         recovery: false,
         locking: false,
+        errors_shutdown: false,
         report: None,
         reply: Vec::new(),
         add: Some(AddJob {
@@ -1067,6 +1074,7 @@ pub unsafe extern "C" fn tess_fs_mount(f: *mut tess_fs, now: tess_ts) -> i32 {
         });
         if let Some(x) = f.fs.as_mut() {
             x.set_locking(f.locking);
+            x.set_ro_on_error(!f.errors_shutdown);
             // tesserad validated the rules; a policy that fails to parse
             // here places nothing.
             x.set_policy(tess_core::policy::parse(&p.policy.0).unwrap_or_default());
@@ -2038,6 +2046,37 @@ pub unsafe extern "C" fn tess_fs_set_locking(f: *mut tess_fs, on: bool) {
     f.locking = on;
     if let Some(x) = f.fs.as_mut() {
         x.set_locking(on);
+    }
+}
+
+/// `errors=` mount option (G32): `shutdown` true fails every operation
+/// after an I/O error; false (the default, `remount-ro`) keeps serving
+/// those that change nothing.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_set_errors(f: *mut tess_fs, shutdown: u8) {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else { return };
+    f.errors_shutdown = shutdown != 0;
+    if let Some(x) = f.fs.as_mut() {
+        x.set_ro_on_error(!f.errors_shutdown);
+    }
+}
+
+/// Whether the mount failed (an I/O error, a shutdown): 0 no, 1 failed and
+/// read-only (`errors=remount-ro`), 2 failed entirely.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_failed(f: *mut tess_fs) -> u8 {
+    // SAFETY: caller contract.
+    match unsafe { fs(f) }.and_then(|f| f.fs.as_ref()) {
+        Some(x) if x.is_read_only() => 1,
+        Some(x) if x.is_failed() => 2,
+        _ => 0,
     }
 }
 

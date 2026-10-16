@@ -6,12 +6,19 @@
  */
 #include <linux/backing-dev.h>
 #include <linux/fs_context.h>
+#include <linux/fs_parser.h>
+#include <linux/seq_file.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/statfs.h>
 #include <linux/uaccess.h>
 
 #include "../tessera.h"
+
+/* Mount options. */
+struct tess_fc {
+	bool errors_shutdown;
+};
 
 /* Commit dirty metadata at least this often. */
 #define TESS_SYNC_INTERVAL (5 * HZ)
@@ -48,7 +55,7 @@ static void tess_sync_work(struct work_struct *w)
 	tess_lock(s);
 	err = tess_sync_locked(s);
 	tess_unlock(s);
-	if (err && !READ_ONCE(s->expelled))
+	if (err && !READ_ONCE(s->expelled) && !tess_fs_failed(s->fs))
 		pr_err_ratelimited("tessera: periodic sync failed: %d\n", err);
 	if (READ_ONCE(s->mounted))
 		queue_delayed_work(tm.wq, &s->sync_work, TESS_SYNC_INTERVAL);
@@ -183,6 +190,31 @@ static void tess_sops_shutdown(struct super_block *sb)
 	tess_shutdown(sb, FS_SHUTDOWN_FLAGS_NOLOGFLUSH);
 }
 
+/*
+ * After an I/O error the core refuses changes (G32). With errors=remount-ro
+ * (the default) the mount goes read-only and keeps serving reads; with
+ * errors=shutdown every operation fails. Caller holds the mount lock.
+ */
+void tess_check_errors(struct tess_sb *s)
+{
+	struct super_block *sb = s->sb;
+
+	if (!sb || tess_fs_failed(s->fs) != 1 || sb_rdonly(sb))
+		return;
+	sb->s_flags |= SB_RDONLY;
+	pr_crit("tessera: I/O error, file system %16phN is read-only now (errors=remount-ro)\n",
+		s->fs_id);
+}
+
+static int tess_show_options(struct seq_file *m, struct dentry *root)
+{
+	struct tess_sb *s = TESS_SB(root->d_sb);
+
+	if (s->errors_shutdown)
+		seq_puts(m, ",errors=shutdown");
+	return 0;
+}
+
 static const struct super_operations tess_sops = {
 	.alloc_inode = tess_alloc_inode,
 	.free_inode = tess_free_inode,
@@ -192,6 +224,7 @@ static const struct super_operations tess_sops = {
 	.sync_fs = tess_sync_fs,
 	.statfs = tess_statfs,
 	.shutdown = tess_sops_shutdown,
+	.show_options = tess_show_options,
 };
 
 static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
@@ -225,6 +258,8 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	tess_mount_register(s);
 	/* Every metadata unit is read and changed under its token. */
 	tess_fs_set_locking(s->fs, true);
+	s->errors_shutdown = ((struct tess_fc *)fc->fs_private)->errors_shutdown;
+	tess_fs_set_errors(s->fs, s->errors_shutdown);
 	err = tess_disks_open(s);
 	if (!err)
 		/* Mount replays the journal and marks the slot dirty. */
@@ -293,12 +328,73 @@ static int tess_get_tree(struct fs_context *fc)
 	return get_tree_nodev(fc, tess_fill_super);
 }
 
+enum { Opt_errors };
+enum { Opt_errors_ro, Opt_errors_shutdown };
+
+static const struct constant_table tess_param_errors[] = {
+	{ "remount-ro", Opt_errors_ro },
+	{ "shutdown", Opt_errors_shutdown },
+	{}
+};
+
+static const struct fs_parameter_spec tess_fs_parameters[] = {
+	fsparam_enum("errors", Opt_errors, tess_param_errors),
+	{}
+};
+
+static int tess_parse_param(struct fs_context *fc, struct fs_parameter *param)
+{
+	struct tess_fc *ctx = fc->fs_private;
+	struct fs_parse_result result;
+	int opt;
+
+	opt = fs_parse(fc, tess_fs_parameters, param, &result);
+	if (opt < 0)
+		return opt;
+	if (opt == Opt_errors)
+		ctx->errors_shutdown = result.uint_32 == Opt_errors_shutdown;
+	return 0;
+}
+
+static int tess_reconfigure(struct fs_context *fc)
+{
+	struct super_block *sb = fc->root->d_sb;
+	struct tess_sb *s = TESS_SB(sb);
+	struct tess_fc *ctx = fc->fs_private;
+
+	sync_filesystem(sb);
+	/* A mount that failed cannot be made writable again: unmount it. */
+	if (!(fc->sb_flags & SB_RDONLY) && tess_fs_failed(s->fs))
+		return invalfc(fc, "file system failed after an I/O error; unmount it");
+	tess_lock(s);
+	s->errors_shutdown = ctx->errors_shutdown;
+	tess_fs_set_errors(s->fs, s->errors_shutdown);
+	tess_unlock(s);
+	return 0;
+}
+
+static void tess_free_fc(struct fs_context *fc)
+{
+	kfree(fc->fs_private);
+}
+
 static const struct fs_context_operations tess_fc_ops = {
+	.parse_param = tess_parse_param,
 	.get_tree = tess_get_tree,
+	.reconfigure = tess_reconfigure,
+	.free = tess_free_fc,
 };
 
 static int tess_init_fs_context(struct fs_context *fc)
 {
+	struct tess_fc *ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+
+	if (!ctx)
+		return -ENOMEM;
+	/* A remount keeps the current setting unless it names one. */
+	if (fc->purpose == FS_CONTEXT_FOR_RECONFIGURE && fc->root)
+		ctx->errors_shutdown = TESS_SB(fc->root->d_sb)->errors_shutdown;
+	fc->fs_private = ctx;
 	fc->ops = &tess_fc_ops;
 	return 0;
 }
@@ -322,6 +418,7 @@ struct file_system_type tess_fs_type = {
 	.owner = THIS_MODULE,
 	.name = "tessera",
 	.init_fs_context = tess_init_fs_context,
+	.parameters = tess_fs_parameters,
 	.kill_sb = tess_kill_sb,
 };
 

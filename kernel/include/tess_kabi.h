@@ -1274,6 +1274,25 @@ uint32_t tess_fs_tok_mode(struct tess_fs *f, uint32_t key_type, uint64_t ino);
 void tess_fs_set_locking(struct tess_fs *f, bool on);
 
 /**
+ * `errors=` mount option (G32): `shutdown` true fails every operation
+ * after an I/O error; false (the default, `remount-ro`) keeps serving
+ * those that change nothing.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+void tess_fs_set_errors(struct tess_fs *f, uint8_t shutdown);
+
+/**
+ * Whether the mount failed (an I/O error, a shutdown): 0 no, 1 failed and
+ * read-only (`errors=remount-ro`), 2 failed entirely.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint8_t tess_fs_failed(struct tess_fs *f);
+
+/**
  * The token the last operation needs ([`TESS_NEED_TOK`]); false if none.
  *
  * # Safety

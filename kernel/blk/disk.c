@@ -369,6 +369,7 @@ int tess_drain(struct tess_sb *s)
 			pr_err("tessera: I/O %u on disk %u at %llu failed: %d\n",
 			       io.kind, io.disk, io.off, e);
 			tess_fs_io_error(s->fs);
+			tess_check_errors(s);
 			err = -EIO;
 		}
 	}

@@ -189,6 +189,7 @@ struct tess_sb {
 	atomic_long_t meta_gen;
 	/* The node was expelled: every operation fails with -EIO. */
 	bool expelled;
+	bool errors_shutdown;		/* errors=shutdown (G32) */
 	/* Counters (§21.1, METRICS). */
 	struct tess_mount_counters cnt;
 };
@@ -359,6 +360,7 @@ void tess_tokset_done(struct tess_sb *s, struct tess_tokset *ts);
 
 /* vfs/flock.c */
 int tess_flock(struct file *file, int cmd, struct file_lock *fl);
+void tess_check_errors(struct tess_sb *s);
 int tess_posix_lock(struct file *file, int cmd, struct file_lock *fl);
 int tess_plock_call(const u8 fs_id[16], u32 op, u64 ino, u64 owner, u32 pid,
 		    u64 start, u64 end, u32 kind, u8 conflict[TESS_PLOCK_CONFLICT_LEN],
