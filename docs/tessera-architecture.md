@@ -1513,6 +1513,8 @@ Implemented: `tess fs create <name> --nsd <nsd>[+mirror]... [--slots n] [--journ
 - Nodes are upgraded one at a time: unmount, stop `tesserad`, unload module, install, reload, rejoin. Mixed versions must interoperate within one *minor series* (N and N+1).
 - Each node advertises `(proto_min, proto_max, format_features)`; the cluster's *committed level* is the minimum across members. New wire messages and on-disk features are used only after `tess upgrade commit` raises the committed level, after which older nodes can't join.
 
+- Implemented (POC, G55): `tess_proto::FEATURE_LEVEL`/`MIN_FEATURE_LEVEL` per build; each `tesserad` reports its version and level when it starts (`JobCmd::Report`, no epoch change); `cluster.level` is the committed level, raised by `tess upgrade commit` only when every node reported a build supporting it; a `tesserad` whose build cannot run at the committed level does not install the membership in its module. `tess upgrade status`. The harness `upgrade` step restarts every node in turn (unmount, stop, unload, reload, rejoin, mount) while another node appends.
+
 ### 19.6 Versioning
 
 - **Wire**: header `version` = major; incompatible changes only on major bumps. Minor changes add TLV extensions; unknown TLVs with the `critical` bit cause rejection, others are ignored.

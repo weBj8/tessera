@@ -38,6 +38,15 @@ pub use wire::{Wire, WireError};
 /// proto_max]` in `Hello`; frames carry the negotiated major.
 pub const PROTO_VERSION: u8 = 1;
 
+/// Feature level of this build (§19.5): the newest wire messages and
+/// on-disk features it can use. A cluster runs at its *committed* level,
+/// raised by `tess upgrade commit` once every node supports it; a build
+/// whose level is below the committed one cannot join.
+pub const FEATURE_LEVEL: u32 = 1;
+/// Oldest committed level this build can run in (mixed-version window:
+/// N and N+1).
+pub const MIN_FEATURE_LEVEL: u32 = 1;
+
 /// Maximum body size (B.1).
 pub const MAX_BODY: usize = 1 << 20;
 

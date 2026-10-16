@@ -6,7 +6,7 @@
 # on every VM, creates the cluster configuration with `tess`, loads the
 # module, starts tesserad and checks that every node sees all peers up.
 #
-# Usage: tests/vm/harness.sh {deploy|up|check|single|cluster|stress|failover|mirror|pools|xfstests|down|logs|all}
+# Usage: tests/vm/harness.sh {deploy|up|check|single|cluster|stress|failover|mirror|pools|upgrade|xfstests|down|logs|all}
 #
 #   up/check  step 1: cluster formation: config store (Raft) on every
 #             node, full TCP mesh
@@ -19,6 +19,7 @@
 #             concurrent creates/unlinks, renames, hard links and
 #             symlinks, and survive umount + remount
 #   mirror    mirrored disk: its server fails, resync, the other copy fails
+#   upgrade   rolling restart of every node under load, then upgrade commit
 #   stress    fsx and fsstress on every node at once (xfstests' ltp tools)
 #   pools     storage pools, placement and migration rules (M5)
 #   xfstests  xfstests generic quick group on the first VM (M1)
@@ -794,6 +795,44 @@ pools() {
 	log "PASS: storage pools, placement and migration, restripe, disk removal"
 }
 
+# Rolling upgrade (§19.5, K.6): every node in turn unmounts, stops
+# tesserad, unloads and reloads the module (the "new build") and rejoins
+# while another node keeps appending; then the feature level is committed.
+upgrade() {
+	local m=/mnt/fs3 v w n=0 i
+	fs3_up ${#VMS[@]}
+	vm "${VMS[0]}" "tess upgrade status" | tee "$LOGS/upgrade.status"
+	for i in $(seq ${#VMS[@]}); do
+		grep -Eq "^ +$i +[^ ]+ +[0-9.]+ +1\$" "$LOGS/upgrade.status"
+	done
+	for v in "${VMS[@]}"; do
+		# The writer runs on the next node.
+		n=$((n + 1))
+		w=${VMS[$((n % ${#VMS[@]}))]}
+		log "rolling restart of $v while $w appends"
+		vm "$w" "for i in \$(seq 400); do echo $v \$i >>$m/rolling-$n.log; sleep 0.05; done" &
+		sleep 2
+		vm "$v" "umount $m && systemctl stop tesserad && rmmod tessera && dmesg -C && systemctl start tesserad"
+		local deadline=$((SECONDS + 60))
+		until vm "$v" "tess fs mount fs3 $m" 2>/dev/null; do
+			[ $SECONDS -lt $deadline ] || { log "FAIL: $v did not come back"; return 1; }
+			sleep 2
+		done
+		wait
+		[ "$(vm "$v" "wc -l <$m/rolling-$n.log")" = 400 ]
+	done
+	check >/dev/null
+	vm "${VMS[1]}" "tess upgrade commit" | tee "$LOGS/upgrade.commit"
+	grep -q 'committed feature level 1' "$LOGS/upgrade.commit"
+	for v in "${VMS[@]}"; do
+		[ "$(vm "$v" "cat $m/rolling-*.log | wc -l")" = $((400 * ${#VMS[@]})) ]
+		vm "$v" "umount $m"
+	done
+	vm "${VMS[2]}" "tess fs fsck fs3" | tee "$LOGS/upgrade.fsck"
+	grep -q ' 0 problems, 0 repaired, 0 orphans' "$LOGS/upgrade.fsck"
+	log "PASS: rolling restart of every node under load, feature level committed"
+}
+
 # Stress (M2): fsx on a private file and fsstress in a private directory
 # on every node at once, over one file system, then a cross-node listing
 # check and a remount. fsx and fsstress come from xfstests, built on the
@@ -864,6 +903,7 @@ cluster) cluster ;;
 failover) failover ;;
 stress) stress ;;
 mirror) mirror ;;
+upgrade) upgrade ;;
 pools) pools ;;
 xfstests) xfstests ;;
 down) down ;;
@@ -871,12 +911,12 @@ logs) logs ;;
 all)
 	# Each step in its own shell: `set -e` is off inside functions run as
 	# part of an && list, so a failed check would not stop it.
-	for step in deploy up check single cluster stress failover mirror pools; do
+	for step in deploy up check single cluster stress failover mirror pools upgrade; do
 		"$0" "$step" || { log "FAIL: step $step"; exit 1; }
 	done
 	;;
 *)
-	echo "usage: $0 {deploy|up|check|single|cluster|stress|failover|mirror|pools|xfstests|down|logs|all}" >&2
+	echo "usage: $0 {deploy|up|check|single|cluster|stress|failover|mirror|pools|upgrade|xfstests|down|logs|all}" >&2
 	exit 2
 	;;
 esac

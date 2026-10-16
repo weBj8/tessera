@@ -64,6 +64,21 @@ enum Cmd {
     /// Parallel admin jobs (§19.3).
     #[command(subcommand)]
     Job(JobCmdCli),
+    /// Rolling upgrade (§19.5, K.6).
+    #[command(subcommand)]
+    Upgrade(UpgradeCmd),
+}
+
+#[derive(Subcommand)]
+enum UpgradeCmd {
+    /// The committed feature level and the build every node reported.
+    Status,
+    /// Raise the committed feature level (default: the highest every node
+    /// supports). Nodes with older builds cannot join afterwards.
+    Commit {
+        #[arg(long)]
+        level: Option<u32>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -937,6 +952,45 @@ fn run(cli: Cli) -> Res {
             }
         }
         Cmd::Job(JobCmdCli::Wait { id }) => job_wait(&api, id)?,
+        Cmd::Upgrade(UpgradeCmd::Status) => {
+            let c = api.require()?;
+            let common = c.nodes.iter().map(|n| n.level).min().unwrap_or(0);
+            println!(
+                "committed level {}, highest common level {common}, this build {}..={} ({})",
+                c.cluster.level,
+                tess_proto::MIN_FEATURE_LEVEL,
+                tess_proto::FEATURE_LEVEL,
+                env!("CARGO_PKG_VERSION")
+            );
+            println!(
+                "{:>4}  {:<16} {:<12} {:>5}",
+                "ID", "NAME", "VERSION", "LEVEL"
+            );
+            for n in &c.nodes {
+                println!(
+                    "{:>4}  {:<16} {:<12} {:>5}",
+                    n.id,
+                    n.name,
+                    if n.version.is_empty() {
+                        "?"
+                    } else {
+                        &n.version
+                    },
+                    n.level
+                );
+            }
+        }
+        Cmd::Upgrade(UpgradeCmd::Commit { level }) => {
+            let (l, c) = api.update(|c| {
+                let l = match level {
+                    Some(l) => l,
+                    None => c.nodes.iter().map(|n| n.level).min().unwrap_or(0),
+                };
+                c.upgrade_commit(l)?;
+                Ok(l)
+            })?;
+            println!("committed feature level {l}, epoch {}", c.cluster.epoch);
+        }
         Cmd::Job(JobCmdCli::Cancel { id }) => {
             match api.job(tesserad::proto::JobCmd::Cancel { id })? {
                 tesserad::proto::Response::JobOk { .. } => println!("cancelled job {id}"),

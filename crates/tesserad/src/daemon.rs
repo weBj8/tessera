@@ -296,7 +296,13 @@ fn job_loop(w: Watch, socket: std::path::PathBuf) {
             continue;
         }
         if !released {
-            if client.job(JobCmd::Release { node: me }).is_ok() {
+            // This build, then the chunks of the previous run.
+            let report = JobCmd::Report {
+                node: me,
+                version: Bytes(env!("CARGO_PKG_VERSION").as_bytes().to_vec()),
+                level: tess_proto::FEATURE_LEVEL,
+            };
+            if client.job(report).is_ok() && client.job(JobCmd::Release { node: me }).is_ok() {
                 released = true;
             }
             continue;
@@ -375,6 +381,16 @@ fn push_module(
     let st = module.status()?;
     if cfg.nodes.iter().all(|n| n.id != me || n.down) {
         return Ok(());
+    }
+    // A build that cannot run at the committed level stays out (§19.5).
+    if !(tess_proto::MIN_FEATURE_LEVEL..=tess_proto::FEATURE_LEVEL).contains(&cfg.cluster.level) {
+        return Err(format!(
+            "the cluster runs at feature level {}, this build supports {}..={}: not joining",
+            cfg.cluster.level,
+            tess_proto::MIN_FEATURE_LEVEL,
+            tess_proto::FEATURE_LEVEL
+        )
+        .into());
     }
     if st.epoch != cfg.cluster.epoch || st.local != me || key != *pushed_key {
         // Mount requests first: they carry no epoch, so the module's epoch
@@ -972,6 +988,17 @@ impl Daemon {
             }
             JobCmd::Release { node } => {
                 c.job_release(node);
+                Response::JobOk { id: 0 }
+            }
+            JobCmd::Report {
+                node,
+                version,
+                level,
+            } => {
+                if let Some(n) = c.nodes.iter_mut().find(|n| n.id == node) {
+                    n.version = s(&version);
+                    n.level = level;
+                }
                 Response::JobOk { id: 0 }
             }
         }

@@ -67,6 +67,12 @@ pub enum JobCmd {
     Release {
         node: u32,
     } = 5,
+    /// `node`'s tesserad started with this build (§19.5).
+    Report {
+        node: u32,
+        version: Bytes,
+        level: u32,
+    } = 6,
 }
 
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]

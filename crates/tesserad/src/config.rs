@@ -227,6 +227,25 @@ impl ClusterConfig {
         }
     }
 
+    /// Raise the committed feature level (§19.5) to `level`: every node
+    /// must have reported a build supporting it.
+    pub fn upgrade_commit(&mut self, level: u32) -> Result<(), ConfigError> {
+        if level < self.cluster.level {
+            return Err(invalid(format!(
+                "the committed level is {} already",
+                self.cluster.level
+            )));
+        }
+        if let Some(n) = self.nodes.iter().find(|n| n.level < level) {
+            return Err(invalid(format!(
+                "node {} ({}) runs a build of level {} (version {:?}): upgrade it first",
+                n.id, n.name, n.level, n.version
+            )));
+        }
+        self.cluster.level = level;
+        Ok(())
+    }
+
     /// Node `node` restarted: its chunks are handed out again.
     pub fn job_release(&mut self, node: u32) {
         for j in &mut self.jobs {
@@ -429,6 +448,14 @@ pub struct Cluster {
     pub id: String,
     /// Membership epoch; bumped on every change.
     pub epoch: u64,
+    /// Committed feature level (§19.5): every node runs a build that
+    /// supports it; raised by `tess upgrade commit`.
+    #[serde(default = "one")]
+    pub level: u32,
+}
+
+fn one() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -452,6 +479,12 @@ pub struct NodeConfig {
     /// Admin port of `tesserad` (default 1192).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_port: Option<u16>,
+    /// Software version and feature level its `tesserad` reported when it
+    /// last started (§19.5); empty and 0 until then.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub level: u32,
 }
 
 impl NodeConfig {
@@ -501,6 +534,7 @@ impl ClusterConfig {
                 name: name.to_owned(),
                 id: hex(&id),
                 epoch: 1,
+                level: 1,
             },
             nodes: Vec::new(),
             nsds: Vec::new(),
@@ -752,6 +786,8 @@ impl ClusterConfig {
             down: false,
             incarnation: 0,
             admin_port: None,
+            version: String::new(),
+            level: 0,
         });
         next.nodes.sort_by_key(|n| n.id);
         next.cluster.epoch += 1;
