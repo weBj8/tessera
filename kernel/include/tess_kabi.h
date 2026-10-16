@@ -222,6 +222,19 @@
 
 #define TESS_IO_COPY 5
 
+/**
+ * `chattr` flags in `tess_attr.flags` / `tess_setattr.flags`.
+ */
+#define TESS_IFL_IMMUTABLE (1 << 2)
+
+#define TESS_IFL_APPEND (1 << 3)
+
+#define TESS_IFL_NODUMP (1 << 4)
+
+#define TESS_IFL_NOATIME (1 << 13)
+
+#define TESS_IFL_SYNC (1 << 14)
+
 #define TESS_SET_MODE 1
 
 #define TESS_SET_UID 2
@@ -241,6 +254,11 @@
  * `SetAttr::truncate`).
  */
 #define TESS_SET_TRUNC 128
+
+/**
+ * Set the `chattr` flags (`tess_setattr.flags`).
+ */
+#define TESS_SET_FLAGS 256
 
 /**
  * Inode numbers of snapshot files (§15.1): `snapshot id << 48 | ino`.
@@ -409,6 +427,10 @@ struct tess_attr {
   struct tess_ts mtime;
   struct tess_ts ctime;
   struct tess_ts btime;
+  /**
+   * `TESS_IFL_*` bits (`chattr`).
+   */
+  uint32_t flags;
 };
 
 struct tess_setattr {
@@ -423,6 +445,10 @@ struct tess_setattr {
   struct tess_ts atime;
   struct tess_ts mtime;
   struct tess_ts ctime;
+  /**
+   * With `TESS_SET_FLAGS`: every `TESS_IFL_*` bit.
+   */
+  uint32_t flags;
 };
 
 /**

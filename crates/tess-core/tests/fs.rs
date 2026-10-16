@@ -1938,3 +1938,33 @@ fn io_error_leaves_the_mount_read_only() {
         Some(FsError::Io)
     );
 }
+
+/// `chattr` flags are kept in the inode (and nothing else changes them).
+#[test]
+fn chattr_flags_persist() {
+    use tess_format::inode::iflags;
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG).unwrap();
+    let set = |fs: &mut Fs, d: &mut Disks, fl: u32| {
+        drive(fs, d, |x| {
+            x.setattr(
+                f,
+                SetAttr {
+                    flags: Some(fl),
+                    ..SetAttr::default()
+                },
+                now(),
+            )
+        })
+    };
+    let a = set(&mut fs, &mut d, iflags::IMMUTABLE | iflags::NOATIME).unwrap();
+    assert_eq!(a.flags, iflags::IMMUTABLE | iflags::NOATIME);
+    assert_eq!(set(&mut fs, &mut d, iflags::ORPHAN), Err(FsError::Inval));
+    sync(&mut fs, &mut d);
+    let mut fs = d.mount(id, 0);
+    let a = drive(&mut fs, &mut d, |x| x.getattr(f)).unwrap();
+    assert_eq!(a.flags, iflags::IMMUTABLE | iflags::NOATIME);
+    assert_eq!(set(&mut fs, &mut d, 0).unwrap().flags, 0);
+}

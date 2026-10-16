@@ -81,6 +81,8 @@ pub struct Attr {
     pub mtime: Ts,
     pub ctime: Ts,
     pub btime: Ts,
+    /// `iflags::USER` bits (`chattr`).
+    pub flags: u32,
 }
 
 /// Attribute changes for [`Fs::setattr`]; `None` leaves a field as is.
@@ -99,6 +101,8 @@ pub struct SetAttr {
     /// the recorded size: blocks past a size read a moment ago may belong
     /// to a write that extends the file right now.
     pub truncate: bool,
+    /// New `iflags::USER` bits (`chattr`); other bits are kept.
+    pub flags: Option<u32>,
 }
 
 /// Owner and type of a new inode.
@@ -227,6 +231,7 @@ pub(super) fn attr(ino: u64, d: &DiskInode, geo: &Geometry) -> Attr {
         mtime: d.mtime,
         ctime: d.ctime,
         btime: d.btime,
+        flags: d.flags & tess_format::inode::iflags::USER,
     }
 }
 
@@ -1379,6 +1384,13 @@ impl Fs {
             if let Some(t) = s.mtime {
                 d.mtime = t;
             }
+            if let Some(fl) = s.flags {
+                use tess_format::inode::iflags::USER;
+                if fl & !USER != 0 {
+                    return Err(FsError::Inval);
+                }
+                d.flags = (d.flags & !USER) | fl;
+            }
             // An access time update alone (atime) is no change of the
             // inode: ctime stays.
             let atime_only = s.atime.is_some()
@@ -1387,7 +1399,8 @@ impl Fs {
                 && s.gid.is_none()
                 && s.size.is_none()
                 && s.mtime.is_none()
-                && s.ctime.is_none();
+                && s.ctime.is_none()
+                && s.flags.is_none();
             if !atime_only {
                 d.ctime = s.ctime.unwrap_or(now);
                 d.change_count += 1;

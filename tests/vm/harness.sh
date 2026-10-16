@@ -454,6 +454,23 @@ cluster() {
 	vm "${VMS[1]}" "flock -n -s $m/lockf true"
 	wait
 
+	log "chattr flags hold on every node"
+	vm "${VMS[0]}" "echo base >$m/attrf && chattr +i $m/attrf && echo app >$m/appf && chattr +a $m/appf"
+	for v in "${VMS[@]:1}"; do
+		vm "$v" "lsattr $m/attrf" | grep -q '^----i'
+		if vm "$v" "echo x >$m/attrf" 2>/dev/null || vm "$v" "rm -f $m/attrf" 2>/dev/null; then
+			log "FAIL: $v changed an immutable file"
+			return 1
+		fi
+		if vm "$v" "echo x >$m/appf" 2>/dev/null; then
+			log "FAIL: $v truncated an append-only file"
+			return 1
+		fi
+		vm "$v" "echo $v >>$m/appf"
+	done
+	[ "$(vm "${VMS[0]}" "wc -l <$m/appf")" = ${#VMS[@]} ]
+	vm "${VMS[2]}" "chattr -i $m/attrf && chattr -a $m/appf && rm $m/attrf $m/appf"
+
 	log "POSIX byte-range locks are cluster-wide"
 	for v in "${VMS[@]}"; do
 		ssh "$HOST" "incus file push -q /dev/stdin $v/root/plock.py" <"$ROOT/tests/vm/plock.py"

@@ -205,6 +205,8 @@ struct tess_inode {
 	bool size_valid;
 	/* Open files of this inode on this node (each pins Open{ino} RO). */
 	atomic_t opens;
+	/* chattr flags (TESS_IFL_*) as last read from the core. */
+	u32 iflags;
 };
 
 /*

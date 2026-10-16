@@ -169,7 +169,24 @@ pub struct tess_attr {
     pub mtime: tess_ts,
     pub ctime: tess_ts,
     pub btime: tess_ts,
+    /// `TESS_IFL_*` bits (`chattr`).
+    pub flags: u32,
 }
+
+/// `chattr` flags in `tess_attr.flags` / `tess_setattr.flags`.
+pub const TESS_IFL_IMMUTABLE: u32 = 1 << 2;
+pub const TESS_IFL_APPEND: u32 = 1 << 3;
+pub const TESS_IFL_NODUMP: u32 = 1 << 4;
+pub const TESS_IFL_NOATIME: u32 = 1 << 13;
+pub const TESS_IFL_SYNC: u32 = 1 << 14;
+const _: () = {
+    use tess_format::inode::iflags;
+    assert!(TESS_IFL_IMMUTABLE == iflags::IMMUTABLE);
+    assert!(TESS_IFL_APPEND == iflags::APPEND);
+    assert!(TESS_IFL_NODUMP == iflags::NODUMP);
+    assert!(TESS_IFL_NOATIME == iflags::NOATIME);
+    assert!(TESS_IFL_SYNC == iflags::SYNC);
+};
 
 pub const TESS_SET_MODE: u32 = 1;
 pub const TESS_SET_UID: u32 = 2;
@@ -181,6 +198,8 @@ pub const TESS_SET_CTIME: u32 = 64;
 /// With `TESS_SET_SIZE`: a truncate, not an inode writeback (see
 /// `SetAttr::truncate`).
 pub const TESS_SET_TRUNC: u32 = 128;
+/// Set the `chattr` flags (`tess_setattr.flags`).
+pub const TESS_SET_FLAGS: u32 = 256;
 
 #[repr(C)]
 #[allow(non_camel_case_types)]
@@ -194,6 +213,8 @@ pub struct tess_setattr {
     pub atime: tess_ts,
     pub mtime: tess_ts,
     pub ctime: tess_ts,
+    /// With `TESS_SET_FLAGS`: every `TESS_IFL_*` bit.
+    pub flags: u32,
 }
 
 /// One mapped extent of a file (fiemap): `count` blocks from logical
@@ -320,6 +341,7 @@ fn cattr(a: &Attr) -> tess_attr {
         mtime: cts(a.mtime),
         ctime: cts(a.ctime),
         btime: cts(a.btime),
+        flags: a.flags,
     }
 }
 
@@ -1418,6 +1440,7 @@ pub unsafe extern "C" fn tess_fs_setattr(
         mtime: on(TESS_SET_MTIME).then(|| ts(s.mtime)),
         ctime: on(TESS_SET_CTIME).then(|| ts(s.ctime)),
         truncate: on(TESS_SET_TRUNC),
+        flags: on(TESS_SET_FLAGS).then_some(s.flags),
     };
     // SAFETY: caller contract.
     result(

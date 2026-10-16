@@ -38,7 +38,13 @@ pub mod iflags {
     pub const DIR_HASHED: u32 = 1 << 11;
     /// Root directory of a fileset other than the root fileset (§15.2).
     pub const FSET_ROOT: u32 = 1 << 12;
-    pub const ALL: u32 = (1 << 13) - 1;
+    /// Access times are not updated (`chattr +A`).
+    pub const NOATIME: u32 = 1 << 13;
+    /// Changes are written synchronously (`chattr +S`).
+    pub const SYNC: u32 = 1 << 14;
+    pub const ALL: u32 = (1 << 15) - 1;
+    /// The flags users set with `chattr` (`FS_IOC_SETFLAGS`).
+    pub const USER: u32 = IMMUTABLE | APPEND | NODUMP | NOATIME | SYNC;
 }
 
 /// Maximum indirection levels.

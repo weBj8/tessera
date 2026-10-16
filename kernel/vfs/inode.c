@@ -6,6 +6,7 @@
  * lock; the core keeps the change in its journaled metadata cache.
  */
 #include <linux/fs.h>
+#include <linux/fileattr.h>
 #include <linux/pagemap.h>
 #include <linux/slab.h>
 #include <linux/writeback.h>
@@ -40,6 +41,22 @@ void tess_inode_set_attr(struct inode *inode, const struct tess_attr *a)
 	i_gid_write(inode, a->gid);
 	inode->i_generation = a->generation;
 	inode->i_blocks = a->blocks;
+	TESS_I(inode)->iflags = a->flags;
+	/* Snapshot files keep their read-only flags (tess_iget). */
+	if (!tess_is_snap_ino(inode->i_ino)) {
+		unsigned int fl = 0;
+
+		if (a->flags & TESS_IFL_IMMUTABLE)
+			fl |= S_IMMUTABLE;
+		if (a->flags & TESS_IFL_APPEND)
+			fl |= S_APPEND;
+		if (a->flags & TESS_IFL_NOATIME)
+			fl |= S_NOATIME;
+		if (a->flags & TESS_IFL_SYNC)
+			fl |= S_SYNC;
+		inode_set_flags(inode, fl,
+				S_IMMUTABLE | S_APPEND | S_NOATIME | S_SYNC);
+	}
 	inode_set_atime_to_ts(inode, ts64(a->atime));
 	if (!READ_ONCE(TESS_I(inode)->size_valid)) {
 		i_size_write(inode, a->size);
@@ -887,6 +904,10 @@ static int tess_readdir(struct file *file, struct dir_context *ctx)
 	return err == -ENOENT ? 0 : err;
 }
 
+static int tess_fileattr_get(struct dentry *d, struct file_kattr *fa);
+static int tess_fileattr_set(struct mnt_idmap *idmap, struct dentry *d,
+			     struct file_kattr *fa);
+
 const struct inode_operations tess_dir_iops = {
 	.lookup = tess_lookup,
 	.create = tess_create,
@@ -904,9 +925,76 @@ const struct inode_operations tess_dir_iops = {
 	.setattr = tess_setattr,
 	.getattr = tess_getattr,
 	.update_time = tess_update_time,
+	.fileattr_get = tess_fileattr_get,
+	.fileattr_set = tess_fileattr_set,
 };
 
+/* chattr flags (FS_IOC_GETFLAGS/SETFLAGS, FS_IOC_FSGETXATTR). */
+static const struct {
+	u32 fs, tess;
+} tess_fl_map[] = {
+	{ FS_IMMUTABLE_FL, TESS_IFL_IMMUTABLE },
+	{ FS_APPEND_FL, TESS_IFL_APPEND },
+	{ FS_NODUMP_FL, TESS_IFL_NODUMP },
+	{ FS_NOATIME_FL, TESS_IFL_NOATIME },
+	{ FS_SYNC_FL, TESS_IFL_SYNC },
+};
+
+static int tess_fileattr_get(struct dentry *d, struct file_kattr *fa)
+{
+	struct inode *inode = d_inode(d);
+	u32 fl = 0, i;
+	int err;
+
+	err = tess_refresh(inode);
+	if (err)
+		return err;
+	for (i = 0; i < ARRAY_SIZE(tess_fl_map); i++)
+		if (TESS_I(inode)->iflags & tess_fl_map[i].tess)
+			fl |= tess_fl_map[i].fs;
+	if (tess_is_snap_ino(inode->i_ino))
+		fl |= FS_IMMUTABLE_FL;
+	fileattr_fill_flags(fa, fl);
+	return 0;
+}
+
+static int tess_fileattr_set(struct mnt_idmap *idmap, struct dentry *d,
+			     struct file_kattr *fa)
+{
+	struct inode *inode = d_inode(d);
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	struct tess_setattr sa = { .valid = TESS_SET_FLAGS | TESS_SET_CTIME };
+	struct tess_attr a;
+	u32 i, fl = fa->flags;
+	int err;
+
+	if (tess_is_snap_ino(inode->i_ino))
+		return -EROFS;
+	if (fileattr_has_fsx(fa))
+		return -EOPNOTSUPP;
+	for (i = 0; i < ARRAY_SIZE(tess_fl_map); i++) {
+		if (fl & tess_fl_map[i].fs) {
+			sa.flags |= tess_fl_map[i].tess;
+			fl &= ~tess_fl_map[i].fs;
+		}
+	}
+	if (fl)
+		return -EOPNOTSUPP;
+	sa.ctime = tts(inode_set_ctime_current(inode));
+	err = tess_meta_begin(s, TESS_MODE_XW);
+	if (err)
+		return err;
+	err = TESS_RUN(s, tess_fs_setattr(s->fs, inode->i_ino, &sa, tess_now(),
+					  &a));
+	tess_meta_end(s);
+	if (!err)
+		tess_inode_set_attr(inode, &a);
+	return err;
+}
+
 const struct inode_operations tess_file_iops = {
+	.fileattr_get = tess_fileattr_get,
+	.fileattr_set = tess_fileattr_set,
 	.setattr = tess_setattr,
 	.getattr = tess_getattr,
 	.update_time = tess_update_time,
