@@ -1052,6 +1052,16 @@ fn run(cli: Cli) -> Res {
                 FilesetCmd::Of { path } => (path, fileset_op::OF, String::new()),
             };
             let abs = std::fs::canonicalize(&path)?;
+            if op == fileset_op::DELETE {
+                let l = Module::open()?.fileset(&tess_proto::ctl::FilesetReq {
+                    path: tess_proto::wire::Bytes(abs.as_os_str().as_encoded_bytes().to_vec()),
+                    op: fileset_op::LIST,
+                    name: tess_proto::wire::Bytes::default(),
+                })?;
+                if !l.filesets.iter().any(|f| f.name.0 == name.as_bytes()) {
+                    return Err(format!("no fileset {name}").into());
+                }
+            }
             let r = Module::open()?.fileset(&tess_proto::ctl::FilesetReq {
                 path: tess_proto::wire::Bytes(abs.as_os_str().as_encoded_bytes().to_vec()),
                 op,

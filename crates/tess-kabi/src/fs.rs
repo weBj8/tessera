@@ -3410,9 +3410,19 @@ pub unsafe extern "C" fn tess_fs_fileset(
     };
     let r = f.fs().and_then(|x| {
         let ids: Vec<u32> = match op {
-            TESS_FSET_CREATE => alloc::vec![x.fileset_create(name, ino, ts(now))?],
+            // Retried after a missing token: the fileset may exist already.
+            TESS_FSET_CREATE => match x
+                .filesets()?
+                .iter()
+                .find(|e| e.name == name && e.root_ino == ino)
+            {
+                Some(e) => alloc::vec![e.id],
+                None => alloc::vec![x.fileset_create(name, ino, ts(now))?],
+            },
             TESS_FSET_DELETE => {
-                x.fileset_delete(name)?;
+                if x.filesets()?.iter().any(|e| e.name == name) {
+                    x.fileset_delete(name)?;
+                }
                 Vec::new()
             }
             TESS_FSET_LIST => x.filesets()?.iter().map(|e| e.id).collect(),
@@ -3422,7 +3432,9 @@ pub unsafe extern "C" fn tess_fs_fileset(
         let all = x.filesets()?;
         let mut v = Vec::new();
         for e in all.iter().filter(|e| ids.contains(&e.id)) {
-            let q = x.get_quota(kind::FILESET, e.id).unwrap_or_default();
+            // Errors propagate: a missing token (TESS_NEED_TOK) is
+            // acquired by TESS_RUN and the call repeated.
+            let q = x.get_quota(kind::FILESET, e.id)?;
             v.push(tess_proto::ctl::FilesetInfo {
                 id: e.id,
                 name: tess_proto::wire::Bytes(e.name.clone()),
