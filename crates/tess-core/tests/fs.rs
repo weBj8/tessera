@@ -1968,3 +1968,69 @@ fn chattr_flags_persist() {
     assert_eq!(a.flags, iflags::IMMUTABLE | iflags::NOATIME);
     assert_eq!(set(&mut fs, &mut d, 0).unwrap().flags, 0);
 }
+
+/// A directory that shrinks gives its bucket blocks back (G25): buddy
+/// buckets merge once they fit in half a block, every remaining name stays
+/// reachable and readdir sees each exactly once.
+#[test]
+fn directory_shrinks_when_names_go() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let dir = create(&mut fs, &mut d, ROOT, "d", mode::S_IFDIR | 0o755).unwrap();
+    let blocks = |fs: &mut Fs, d: &mut Disks| drive(fs, d, |f| f.getattr(dir)).unwrap().blocks;
+    let empty = blocks(&mut fs, &mut d);
+    let name = |i: u32| format!("a-fairly-long-file-name-to-fill-buckets-{i:06}");
+    let mut want = BTreeSet::new();
+    for i in 0..6000 {
+        create(&mut fs, &mut d, dir, &name(i), mode::S_IFREG | 0o644).unwrap();
+        want.insert(name(i));
+        if fs.needs_sync() {
+            sync(&mut fs, &mut d);
+        }
+    }
+    let full = blocks(&mut fs, &mut d);
+    assert!(full >= 4 * empty, "{full} vs {empty}");
+    // Remove all but every 50th name, checking a few survivors on the way.
+    for i in 0..6000 {
+        if i % 50 == 0 {
+            continue;
+        }
+        let a = drive(&mut fs, &mut d, |f| {
+            f.unlink(dir, name(i).as_bytes(), false, now())
+        })
+        .unwrap();
+        drive(&mut fs, &mut d, |f| f.free_inode(a.ino)).unwrap();
+        want.remove(&name(i));
+        if i % 997 == 0 {
+            for n in want.iter().take(5) {
+                assert!(
+                    drive(&mut fs, &mut d, |f| f.lookup(dir, n.as_bytes()))
+                        .unwrap()
+                        .is_some()
+                );
+            }
+        }
+        if fs.needs_sync() {
+            sync(&mut fs, &mut d);
+        }
+    }
+    assert_eq!(names(&mut fs, &mut d, dir), want);
+    let small = blocks(&mut fs, &mut d);
+    assert!(
+        small * 4 < full,
+        "{small} of {full}: buckets were not merged"
+    );
+    sync(&mut fs, &mut d);
+    let mut fs = d.mount(id, 0);
+    assert_eq!(names(&mut fs, &mut d, dir), want);
+    for n in &want {
+        assert!(
+            drive(&mut fs, &mut d, |f| f.lookup(dir, n.as_bytes()))
+                .unwrap()
+                .is_some()
+        );
+    }
+    let r = drive(&mut fs, &mut d, |f| f.fsck(false)).unwrap();
+    assert!(r.problems.is_empty(), "{r:?}");
+}

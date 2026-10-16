@@ -281,6 +281,16 @@ impl<'a> DirBlockRef<'a> {
     }
 
     /// Bytes still available for entries (after compaction).
+    /// Bytes the entries and their slots take (what a merge must fit).
+    pub fn used_bytes(&self) -> usize {
+        let used: usize = self
+            .iter()
+            .filter_map(Result::ok)
+            .map(|e| entry_size(e.name.len()) + 2)
+            .sum();
+        PHDR + used
+    }
+
     pub fn free_bytes(&self) -> usize {
         let used: usize = self
             .iter()
@@ -445,6 +455,19 @@ impl<'a> DirBlock<'a> {
             bound = off;
         }
         wr16(self.p, 2, heap as u16)
+    }
+
+    /// Merge: copy every entry of `src` (the buddy bucket) into this block,
+    /// keeping `(hash, coll)`. Fails with `NoSpace` (this block unchanged
+    /// only if checked first with [`DirBlockRef::used_bytes`]).
+    pub fn merge_from(&mut self, src: &DirBlockRef<'_>) -> Result<usize, FormatError> {
+        let mut n = 0;
+        for i in 0..src.count() {
+            let e = src.entry(i)?;
+            self.insert_raw(e.ino, e.igen, e.hash, e.coll, e.ftype, e.name)?;
+            n += 1;
+        }
+        Ok(n)
     }
 
     /// Split: move every entry whose [`split_bit`] at `depth` is set into `dst`

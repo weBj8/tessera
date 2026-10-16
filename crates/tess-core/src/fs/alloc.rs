@@ -255,12 +255,17 @@ impl Ctx<'_> {
             let base = (u64::from(r) * u64::from(INOS_PER_REGION)).max(first_user);
             // Start after the last inode this node took here (the map is
             // filled in order); wrap around for inodes freed meanwhile.
-            let hint = self.alloc.ino_hint.get(&r).copied().unwrap_or(base).max(base);
+            let hint = self
+                .alloc
+                .ino_hint
+                .get(&r)
+                .copied()
+                .unwrap_or(base)
+                .max(base);
             let map = InoMapRef::new(self.block(a, &exp)?)?;
-            let found = map.find_free(hint).or_else(|| {
-                map.find_free(base)
-                    .filter(|i| *i < hint)
-            });
+            let found = map
+                .find_free(hint)
+                .or_else(|| map.find_free(base).filter(|i| *i < hint));
             if let Some(ino) = found {
                 self.block_mut(a, &exp, |pl| Ok(InoMap::new(pl)?.set(ino, InoState::Used)?))?;
                 self.alloc.ino_hint.insert(r, ino + 1);

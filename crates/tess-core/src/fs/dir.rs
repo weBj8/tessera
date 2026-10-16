@@ -202,10 +202,62 @@ impl Ctx<'_> {
         let b = self.bucket_mut(dir, &d, h)?;
         let d = self.dir_inode(dir)?;
         let exp = self.dir_expect(dir, &d, b.lb);
-        self.block_mut(b.addr, &exp, |pl| {
+        let ino = self.block_mut(b.addr, &exp, |pl| {
             let (ino, _) = DirBlock::new(pl)?.remove(h, name)?;
             Ok(ino)
-        })
+        })?;
+        self.dir_merge(dir, h)?;
+        Ok(ino)
+    }
+
+    /// After a removal: while the bucket of `hash` and its buddy (same
+    /// depth) together fill at most half a block, fold them into the lower
+    /// one and free the upper one, so a directory that shrinks gives its
+    /// blocks back (§7.8). Not while a snapshot may share the blocks.
+    fn dir_merge(&mut self, dir: u64, hash: u64) -> Result<(), FsError> {
+        if self.geo.snap_cow != 0 {
+            return Ok(());
+        }
+        loop {
+            let d = self.dir_inode(dir)?;
+            let b = self.bucket(dir, &d, hash)?;
+            if b.depth == 0 {
+                return Ok(());
+            }
+            let half = 1u64 << (b.depth - 1);
+            let (lower, upper) = (b.lb & !half, b.lb | half);
+            let Some(lm) = self.bmap(dir, lower, Create::No)? else {
+                return Ok(());
+            };
+            let Some(um) = self.bmap(dir, upper, Create::No)? else {
+                return Ok(());
+            };
+            let (lexp, uexp) = (
+                self.dir_expect(dir, &d, lower),
+                self.dir_expect(dir, &d, upper),
+            );
+            // The buddy may have split further: then they cannot merge.
+            let (ll, lpl) = self.block_level(lm.addr, &lexp)?;
+            let lused = DirBlockRef::new(lpl)?.used_bytes();
+            let cap = lpl.len();
+            let (ul, upl) = self.block_level(um.addr, &uexp)?;
+            if ll != b.depth || ul != b.depth {
+                return Ok(());
+            }
+            let upl = upl.to_vec();
+            let src = DirBlockRef::new(&upl)?;
+            if lused + src.used_bytes() > cap / 2 {
+                return Ok(());
+            }
+            let depth = b.depth - 1;
+            self.block_mut_hdr(lm.addr, &lexp, |hdr, pl| {
+                let mut blk = DirBlock::new(pl)?;
+                blk.merge_from(&src)?;
+                hdr.level = depth;
+                Ok(())
+            })?;
+            self.free_range(dir, upper, upper + 1)?;
+        }
     }
 
     /// Entries from position `pos` (as returned in `next`, or 0..=2 for the

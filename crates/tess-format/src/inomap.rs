@@ -134,9 +134,7 @@ impl<'a> InoMapRef<'a> {
 
     /// The state bytes (bits past `n_inodes` are zero, so free).
     fn states(&self) -> &[u8] {
-        self.p
-            .get(PHDR..payload_len(self.n))
-            .unwrap_or_default()
+        self.p.get(PHDR..payload_len(self.n)).unwrap_or_default()
     }
 
     pub fn count_used(&self) -> u32 {
