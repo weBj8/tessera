@@ -80,6 +80,18 @@ impl Ctx<'_> {
         Err(FsError::Corrupt)
     }
 
+    /// The bucket of `hash`, made private first if a snapshot shares it
+    /// (§15.1): for changing it.
+    fn bucket_mut(&mut self, dir: u64, d: &DiskInode, hash: u64) -> Result<Bucket, FsError> {
+        let b = self.bucket(dir, d, hash)?;
+        if self.geo.snap_cow == 0 {
+            return Ok(b);
+        }
+        self.cow_path(dir, b.lb, true)?;
+        let d = self.dir_inode(dir)?;
+        self.bucket(dir, &d, hash)
+    }
+
     /// Create the first bucket of a new directory.
     pub fn dir_init(&mut self, dir: u64) -> Result<(), FsError> {
         let d = self.inode(dir)?;
@@ -119,8 +131,11 @@ impl Ctx<'_> {
     ) -> Result<(), FsError> {
         let h = name_hash(&self.geo.hash_salt, name);
         loop {
+            let b = {
+                let d = self.dir_inode(dir)?;
+                self.bucket_mut(dir, &d, h)?
+            };
             let d = self.dir_inode(dir)?;
-            let b = self.bucket(dir, &d, h)?;
             let exp = self.dir_expect(dir, &d, b.lb);
             let r = self.block_mut(b.addr, &exp, |pl| {
                 let mut blk = DirBlock::new(pl)?;
@@ -184,7 +199,8 @@ impl Ctx<'_> {
     pub fn dir_remove(&mut self, dir: u64, name: &[u8]) -> Result<u64, FsError> {
         let d = self.dir_inode(dir)?;
         let h = name_hash(&self.geo.hash_salt, name);
-        let b = self.bucket(dir, &d, h)?;
+        let b = self.bucket_mut(dir, &d, h)?;
+        let d = self.dir_inode(dir)?;
         let exp = self.dir_expect(dir, &d, b.lb);
         self.block_mut(b.addr, &exp, |pl| {
             let (ino, _) = DirBlock::new(pl)?.remove(h, name)?;

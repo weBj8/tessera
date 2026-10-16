@@ -67,6 +67,7 @@ pub const TESS_IO_READ: u32 = 1;
 pub const TESS_IO_WRITE: u32 = 2;
 pub const TESS_IO_ZERO: u32 = 3;
 pub const TESS_IO_FLUSH: u32 = 4;
+pub const TESS_IO_COPY: u32 = 5;
 
 /// Metadata cache size per mount.
 const CACHE_BYTES: usize = 64 << 20;
@@ -133,6 +134,9 @@ pub struct tess_io {
     pub off: u64,
     pub len: u64,
     pub data: *const u8,
+    /// Source of a `TESS_IO_COPY`.
+    pub src_disk: u32,
+    pub src_off: u64,
 }
 
 #[repr(C)]
@@ -899,6 +903,8 @@ pub unsafe extern "C" fn tess_fs_pop_io(f: *mut tess_fs, out: *mut tess_io) -> b
         off: 0,
         len: 0,
         data: core::ptr::null(),
+        src_disk: 0,
+        src_off: 0,
     };
     match r {
         IoReq::Read { loc, len } => {
@@ -918,6 +924,12 @@ pub unsafe extern "C" fn tess_fs_pop_io(f: *mut tess_fs, out: *mut tess_io) -> b
         IoReq::Flush { disk } => {
             io.kind = TESS_IO_FLUSH;
             io.disk = disk;
+        }
+        IoReq::Copy { from, to, len } => {
+            // `off`/`disk` are the destination, the source in `src_*`.
+            io.kind = TESS_IO_COPY;
+            (io.disk, io.off, io.len) = (to.disk, to.off, len);
+            (io.src_disk, io.src_off) = (from.disk, from.off);
         }
     }
     *out = io;

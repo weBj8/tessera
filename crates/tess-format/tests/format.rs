@@ -58,6 +58,7 @@ fn arb_ptr() -> impl Strategy<Value = BlockPtr> {
                 addr: [DiskAddr::new(d, s), b, c],
                 nsub,
                 flags,
+                birth: 0,
             })
     ]
 }
@@ -184,6 +185,7 @@ fn sample_desc(desc_gen: u64) -> FsDescriptor {
         addr: [DiskAddr::new(1, 64), DiskAddr::new(2, 64), DiskAddr::NULL],
         nsub: 32,
         flags: 0,
+        birth: 0,
     };
     FsDescriptor {
         fs_id: [0x11; 16],
@@ -307,6 +309,7 @@ fn inode_record_roundtrip() {
         addr: [DiskAddr::new(1, 100), DiskAddr::NULL, DiskAddr::NULL],
         nsub: 2,
         flags: 0,
+        birth: 0,
     };
     inode::write_record(&mut rec, 1234, &d).unwrap();
     inode::set_tail_ptr(&mut rec, 0, 79, &p).unwrap();
@@ -497,6 +500,7 @@ fn sample_records() -> Vec<(u8, Vec<u8>)> {
         addr: [DiskAddr::new(1, 9), DiskAddr::NULL, DiskAddr::NULL],
         nsub: 1,
         flags: 0,
+        birth: 0,
     };
     let mut ptrs = vec![0u8; 96];
     ptr.to_bytes(&mut ptrs[..48]).unwrap();

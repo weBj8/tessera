@@ -299,6 +299,7 @@ impl Cache {
 /// Side effects of a committed transaction.
 pub struct Effects {
     pub zero: Vec<(Loc, u64)>,
+    pub copy: Vec<(Loc, Loc, u64)>,
     pub data: Vec<(Loc, Vec<u8>)>,
     pub freed: Vec<(u32, u64)>,
     pub allocated: u64,
@@ -311,6 +312,9 @@ pub struct Tx {
     /// Ranges to zero on disk before the next data or metadata write
     /// (newly allocated blocks that are not written as a whole unit).
     pub zero: Vec<(Loc, u64)>,
+    /// Data copies `(from, to, len)` (copy-on-write of a block shared with
+    /// a snapshot, §15.1), done before the caller writes into `to`.
+    pub copy: Vec<(Loc, Loc, u64)>,
     /// Data written outside the journal before the transaction commits
     /// (ordered data, e.g. long symlink targets), after the zeroing.
     pub data: Vec<(Loc, Vec<u8>)>,
@@ -377,6 +381,7 @@ impl Tx {
         }
         Effects {
             zero: self.zero,
+            copy: self.copy,
             data: self.data,
             freed: self.freed,
             allocated: self.allocated,

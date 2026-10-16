@@ -22,6 +22,10 @@ pub mod sysino {
     pub const QUOTA_GROUP: u64 = 9;
     /// Fileset quota file (usage and limits per fileset id).
     pub const QUOTA_FILESET: u64 = 10;
+    /// Snapshot table (§15.1, I.5).
+    pub const SNAPTAB: u64 = 11;
+    /// Shadow inode file of the snapshot in slot `s` is `SNAP_BASE + s`.
+    pub const SNAP_BASE: u64 = 16;
     pub const INO_ALLOC: u64 = 13;
     /// Journal of log slot `s` is inode `JOURNAL_BASE + s`.
     pub const JOURNAL_BASE: u64 = 32;
@@ -37,6 +41,20 @@ pub const MAX_LOG_SLOTS: u32 = (sysino::ALLOC_MAP - sysino::JOURNAL_BASE) as u32
 /// Storage pools per file system (§9.1): pool 0 is `system` (all
 /// metadata), the others hold file data only.
 pub const MAX_POOLS: u16 = 16;
+
+/// Snapshots per file system (shadow inode files 16..32).
+pub const MAX_SNAPS: u16 = 16;
+
+/// A snapshot as the core uses it (§15.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snap {
+    pub id: u64,
+    pub slot: u16,
+    /// `snap_state` (valid or being deleted).
+    pub state: u8,
+    pub created_ns: u64,
+    pub name: Vec<u8>,
+}
 
 /// What a block is allocated for (§9.1, §18).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +138,15 @@ pub struct Geometry {
     pub repl_data: u8,
     /// Pools by id (the pool table).
     pub pools: Vec<Pool>,
+    /// Snapshot epoch: new blocks get it as their birth (the largest
+    /// snapshot id ever handed out, §15.1).
+    pub snap_epoch: u64,
+    /// Id of the newest valid snapshot (0: none). Blocks born before it
+    /// are shared with it: copied on write, kept when dropped. Inode
+    /// records not copied since it go to its shadow file first.
+    pub snap_cow: u64,
+    /// Snapshots by increasing id.
+    pub snaps: Vec<Snap>,
 }
 
 impl Geometry {
@@ -343,6 +370,9 @@ mod tests {
             repl_meta: 1,
             repl_data: 1,
             pools: Vec::new(),
+            snap_epoch: 0,
+            snap_cow: 0,
+            snaps: Vec::new(),
         }
     }
 

@@ -97,6 +97,12 @@ impl DiskSet<'_> {
                 }
                 Ok(None)
             }
+            IoReq::Copy { from, to, len } => {
+                let mut b = vec![0u8; len as usize];
+                self.disk(from.disk)?.file.read_exact_at(&mut b, from.off)?;
+                self.disk(to.disk)?.file.write_all_at(&b, to.off)?;
+                Ok(None)
+            }
             IoReq::Flush { disk } => {
                 self.disk(disk)?.file.sync_data()?;
                 Ok(None)

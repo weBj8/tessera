@@ -107,6 +107,13 @@ impl Cluster {
                 d[loc.off as usize..(loc.off + len) as usize].fill(0);
                 None
             }
+            IoReq::Copy { from, to, len } => {
+                let s = &self.disks[tess_core::fs::split_disk(from.disk).0 as usize - 1];
+                let b = s[from.off as usize..(from.off + len) as usize].to_vec();
+                let d = &mut self.disks[tess_core::fs::split_disk(to.disk).0 as usize - 1];
+                d[to.off as usize..to.off as usize + b.len()].copy_from_slice(&b);
+                None
+            }
             IoReq::Flush { .. } => None,
         }
     }

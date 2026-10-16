@@ -43,6 +43,12 @@ pub enum IoReq {
         loc: Loc,
         len: u64,
     },
+    /// Copy `len` bytes from `from` to `to` (copy-on-write, §15.1).
+    Copy {
+        from: Loc,
+        to: Loc,
+        len: u64,
+    },
     /// Make previous writes to `disk` durable.
     Flush {
         disk: u32,
@@ -181,6 +187,9 @@ pub struct Fs {
     removed: alloc::collections::BTreeSet<u32>,
     /// A geometry reload dropped the cached tables and is reading them.
     reload_started: bool,
+    /// Snapshot slot read through instead of the live file system (§15.1),
+    /// set around read calls on snapshot inodes ([`Fs::set_view`]).
+    view: Option<u16>,
 }
 
 /// A disk to add to an unmounted file system (`tess fs add-disk`).
@@ -250,6 +259,7 @@ impl Fs {
             reload: false,
             removed: alloc::collections::BTreeSet::new(),
             reload_started: false,
+            view: None,
         }
     }
 
@@ -320,6 +330,22 @@ impl Fs {
         self.geo.as_ref()
     }
 
+    pub(super) fn geo_mut(&mut self) -> Option<&mut Geometry> {
+        self.geo.as_mut()
+    }
+
+    /// Read operations that follow go through snapshot slot `view` (§15.1)
+    /// instead of the live file system; `None` goes back to it.
+    pub fn set_view(&mut self, view: Option<u16>) {
+        self.view = view;
+    }
+
+    /// The snapshot table is (re)read at mount once the journal is
+    /// replayed.
+    fn recover_snaps_pending(&self) -> bool {
+        !self.recover
+    }
+
     /// This mount's log slot.
     pub fn slot(&self) -> u16 {
         self.slot
@@ -365,6 +391,9 @@ impl Fs {
                     self.sync()?;
                 }
                 Stage::Stats => {
+                    if self.recover_snaps_pending() {
+                        self.load_snaps()?;
+                    }
                     // A statistic: read without tokens, then forget what
                     // was read untracked.
                     let locking = core::mem::replace(&mut self.locks.enabled, false);
@@ -462,6 +491,9 @@ impl Fs {
             repl_meta: desc.def_repl_meta.max(1),
             repl_data: desc.def_repl_data.max(1),
             pools: Vec::new(),
+            snap_epoch: 0,
+            snap_cow: 0,
+            snaps: Vec::new(),
         });
         self.desc = Some(desc);
         Ok(())
@@ -708,6 +740,7 @@ impl Fs {
             alloc: &mut self.alloc,
             locks: &mut self.locks,
             slot: self.slot,
+            view: self.view,
             tx: Tx::default(),
         };
         let r = f(&mut c);
@@ -717,6 +750,9 @@ impl Fs {
                 let eff = tx.apply(&mut self.cache);
                 for (loc, len) in eff.zero {
                     self.queue.push_back(IoReq::Zero { loc, len });
+                }
+                for (from, to, len) in eff.copy {
+                    self.queue.push_back(IoReq::Copy { from, to, len });
                 }
                 for (loc, data) in eff.data {
                     self.queue.push_back(IoReq::Write { loc, data });
@@ -1239,6 +1275,11 @@ impl Fs {
                 if s.truncate || size < d.size {
                     let bs = c.geo.block_size() as u64;
                     c.truncate_blocks(ino, size.div_ceil(bs))?;
+                    if size % bs != 0 {
+                        // Zeroed in place: not in a block a snapshot
+                        // shares (§15.1).
+                        c.cow_path(ino, size / bs, true)?;
+                    }
                     if size % bs != 0
                         && let Some(m) = c.bmap(ino, size / bs, Create::No)?
                     {
@@ -1345,6 +1386,7 @@ impl Fs {
                 if from >= to {
                     return Ok(());
                 }
+                c.cow_path(ino, b, true)?;
                 if let Some(m) = c.bmap(ino, b, Create::No)?
                     && !m.unwritten
                 {
@@ -1583,7 +1625,8 @@ impl Fs {
             self.cache.drop_clean();
         }
         self.alloc.free_blocks = r?;
-        Ok(())
+        // Snapshots may have come or gone.
+        self.load_snaps()
     }
 
     /// Drop the cached descriptor and table blocks.

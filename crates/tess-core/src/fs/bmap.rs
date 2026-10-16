@@ -142,6 +142,155 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// Make every block on the path to `logical` of `ino` private
+    /// (§15.1): shared indirect blocks, and with `leaf` the block itself,
+    /// are copied to new blocks and the shared ones released to the newest
+    /// snapshot. Nothing to do without a snapshot.
+    pub(crate) fn cow_path(&mut self, ino: u64, logical: u64, leaf: bool) -> Result<(), FsError> {
+        if self.geo.snap_cow == 0 || !super::snap::snapped(ino) {
+            return Ok(());
+        }
+        let per = self.per_ind();
+        let d = self.inode(ino)?;
+        if d.flags & inode::iflags::INLINE_DATA != 0 {
+            return Ok(());
+        }
+        let tail = tail_ptr_count(self.geo.inode_size, d.xattr_len);
+        let Some((path, n)) = ptr_path(logical, d.levels, tail, per) else {
+            return Ok(());
+        };
+        let top = *path.first().ok_or(FsError::Corrupt)?;
+        let rec = self.rec(ino)?;
+        let mut ptr = inode::tail_ptr(rec, d.xattr_len, top)?;
+        let mut at = Parent::Tail(top);
+        let s = |l: u8| span(per as u64, l).ok_or(FsError::TooBig);
+        let mut first = top as u64 * s(d.levels)?;
+        for depth in 1..n {
+            if ptr.is_hole() {
+                return Ok(());
+            }
+            let level = d.levels - (depth as u8 - 1);
+            if self.shared(ino, &ptr) {
+                ptr = self.cow_ind(ino, d.generation, at, &ptr, level, first)?;
+            }
+            let slot = *path.get(depth).ok_or(FsError::Corrupt)?;
+            let exp = self.ind_expect(ino, d.generation, level, first);
+            let pl = self.block(ptr.addr[0], &exp)?;
+            let off = slot * BlockPtr::SIZE;
+            let child =
+                BlockPtr::from_bytes(pl.get(off..off + BlockPtr::SIZE).ok_or(FsError::Corrupt)?)?;
+            at = Parent::Ind {
+                addr: ptr.addr[0],
+                level,
+                first,
+                slot,
+            };
+            first += slot as u64 * s(level - 1)?;
+            ptr = child;
+        }
+        if leaf && self.shared(ino, &ptr) {
+            self.cow_leaf(ino, &d, at, &ptr, logical)?;
+        }
+        Ok(())
+    }
+
+    /// Copy shared indirect block `p` (of `level`, covering from `first`)
+    /// to a new block and point `at` at it; returns the new pointer.
+    fn cow_ind(
+        &mut self,
+        ino: u64,
+        gen_: u32,
+        at: Parent,
+        p: &BlockPtr,
+        level: u8,
+        first: u64,
+    ) -> Result<BlockPtr, FsError> {
+        let exp = self.ind_expect(ino, gen_, level, first);
+        let payload = self.block(p.addr[0], &exp)?.to_vec();
+        let a = self.alloc_block()?;
+        self.new_block(a, &exp, level, |pl| {
+            pl.get_mut(..payload.len())
+                .ok_or(FsError::Corrupt)?
+                .copy_from_slice(&payload);
+            Ok(())
+        })?;
+        let np = full_ptr(self.geo, a);
+        self.set_ptr(ino, gen_, at, &np)?;
+        self.release(ino, p.addr[0], p.birth)?;
+        Ok(np)
+    }
+
+    /// Copy shared block `p` (logical `logical` of `ino`) to a new block
+    /// and point `at` at it: a directory block is copied in the
+    /// transaction, file data by the embedder ([`super::IoReq::Copy`])
+    /// before anything is written into the new block.
+    fn cow_leaf(
+        &mut self,
+        ino: u64,
+        d: &tess_format::inode::DiskInode,
+        at: Parent,
+        p: &BlockPtr,
+        logical: u64,
+    ) -> Result<(), FsError> {
+        let mut np = *p;
+        if d.is_dir() {
+            let exp = self.expect(BlockType::Dir, ino, d.generation, logical);
+            let (level, pl) = self.block_level(p.addr[0], &exp)?;
+            let payload = pl.to_vec();
+            let a = self.alloc_block()?;
+            self.new_block(a, &exp, level, |pl| {
+                pl.get_mut(..payload.len())
+                    .ok_or(FsError::Corrupt)?
+                    .copy_from_slice(&payload);
+                Ok(())
+            })?;
+            np.addr[0] = a;
+        } else {
+            let pool = self.data_pool(d);
+            let a = self.alloc_for(super::geo::Use::Data(pool))?;
+            // Preallocated blocks hold nothing to copy.
+            if p.flags & ptr_flags::UNWRITTEN == 0 {
+                let bs = self.geo.block_size() as u64;
+                let (from, to) = (self.loc(p.addr[0])?, self.loc(a)?);
+                self.tx.copy.push((from, to, bs));
+            }
+            np.addr[0] = a;
+        }
+        np.birth = self.geo.snap_epoch;
+        self.set_ptr(ino, d.generation, at, &np)?;
+        self.release(ino, p.addr[0], p.birth)
+    }
+
+    /// Release the whole shared subtree at `p` (of `level`) without
+    /// changing it (the snapshot still reads it); returns the data blocks.
+    fn release_tree(
+        &mut self,
+        ino: u64,
+        gen_: u32,
+        p: &BlockPtr,
+        level: u8,
+        first: u64,
+    ) -> Result<u64, FsError> {
+        let mut n = 0;
+        if level > 0 {
+            let per = self.per_ind();
+            let child_span = span(per as u64, level - 1).ok_or(FsError::TooBig)?;
+            let exp = self.ind_expect(ino, gen_, level, first);
+            let children = ind_ptrs(self.block(p.addr[0], &exp)?, per)?;
+            for (j, c) in children.iter().enumerate() {
+                if !c.is_hole() {
+                    n +=
+                        self.release_tree(ino, gen_, c, level - 1, first + j as u64 * child_span)?;
+                }
+            }
+        } else {
+            n = 1;
+        }
+        self.release(ino, p.addr[0], p.birth)?;
+        self.add_nsub(ino, false)?;
+        Ok(n)
+    }
+
     /// Map `logical` of `ino`. Unless `create` is [`Create::No`], holes
     /// (and missing indirect blocks) are allocated.
     pub fn bmap(
@@ -151,6 +300,10 @@ impl Ctx<'_> {
         create: Create,
     ) -> Result<Option<Mapped>, FsError> {
         let alloc = create != Create::No;
+        if alloc {
+            // Writes go to private blocks (§15.1).
+            self.cow_path(ino, logical, matches!(create, Create::Data | Create::Meta))?;
+        }
         let per = self.per_ind();
         let (path, n, d) = loop {
             let d = self.inode(ino)?;
@@ -259,6 +412,8 @@ impl Ctx<'_> {
         let Some((path, n)) = ptr_path(logical, d.levels, tail, per) else {
             return Ok(None);
         };
+        self.cow_path(ino, logical, false)?;
+        let d = self.inode(ino)?;
         let top = *path.first().ok_or(FsError::Corrupt)?;
         let rec = self.rec(ino)?;
         let mut ptr = inode::tail_ptr(rec, d.xattr_len, top)?;
@@ -362,7 +517,7 @@ impl Ctx<'_> {
                 continue;
             }
             let rec = self.rec(ino)?;
-            let p = inode::tail_ptr(rec, d.xattr_len, i)?;
+            let mut p = inode::tail_ptr(rec, d.xattr_len, i)?;
             if p.is_hole() {
                 continue;
             }
@@ -370,7 +525,17 @@ impl Ctx<'_> {
                 break;
             }
             let r = (from, to);
-            if self.free_tree(ino, d.generation, p.addr[0], d.levels, first, r, budget)? {
+            if self.shared(ino, &p) {
+                if first >= from && first.saturating_add(top_span) <= to {
+                    // Wholly freed: the snapshot keeps it as it is.
+                    let n = self.release_tree(ino, d.generation, &p, d.levels, first)?;
+                    *budget = budget.saturating_sub(n);
+                    self.set_tail_ptr(ino, i, &BlockPtr::NULL)?;
+                    continue;
+                }
+                p = self.cow_ind_or_leaf(ino, Parent::Tail(i), &p, d.levels, first)?;
+            }
+            if self.free_tree(ino, d.generation, &p, d.levels, first, r, budget)? {
                 self.set_tail_ptr(ino, i, &BlockPtr::NULL)?;
             }
         }
@@ -385,18 +550,19 @@ impl Ctx<'_> {
         &mut self,
         ino: u64,
         gen_: u32,
-        a: DiskAddr,
+        p: &BlockPtr,
         level: u8,
         first: u64,
         r: (u64, u64),
         budget: &mut u64,
     ) -> Result<bool, FsError> {
+        let a = p.addr[0];
         if level == 0 {
             if first < r.0 || first >= r.1 || *budget == 0 {
                 return Ok(false);
             }
             *budget -= 1;
-            self.free_block(a)?;
+            self.release(ino, a, p.birth)?;
             self.add_nsub(ino, false)?;
             return Ok(true);
         }
@@ -410,22 +576,28 @@ impl Ctx<'_> {
                 continue;
             }
             let cf = first + j as u64 * child_span;
-            if cf.saturating_add(child_span) > r.0
-                && cf < r.1
-                && *budget > 0
-                && self.free_tree(ino, gen_, c.addr[0], level - 1, cf, r, budget)?
-            {
-                self.set_ptr(
-                    ino,
-                    gen_,
-                    Parent::Ind {
-                        addr: a,
-                        level,
-                        first,
-                        slot: j,
-                    },
-                    &BlockPtr::NULL,
-                )?;
+            let at = Parent::Ind {
+                addr: a,
+                level,
+                first,
+                slot: j,
+            };
+            if cf.saturating_add(child_span) <= r.0 || cf >= r.1 || *budget == 0 {
+                left += 1;
+                continue;
+            }
+            let mut c = *c;
+            if level > 1 && self.shared(ino, &c) {
+                if cf >= r.0 && cf.saturating_add(child_span) <= r.1 {
+                    let n = self.release_tree(ino, gen_, &c, level - 1, cf)?;
+                    *budget = budget.saturating_sub(n);
+                    self.set_ptr(ino, gen_, at, &BlockPtr::NULL)?;
+                    continue;
+                }
+                c = self.cow_ind_or_leaf(ino, at, &c, level - 1, cf)?;
+            }
+            if self.free_tree(ino, gen_, &c, level - 1, cf, r, budget)? {
+                self.set_ptr(ino, gen_, at, &BlockPtr::NULL)?;
             } else {
                 left += 1;
             }
@@ -433,9 +605,26 @@ impl Ctx<'_> {
         if left > 0 {
             return Ok(false);
         }
-        self.free_block(a)?;
+        self.release(ino, a, p.birth)?;
         self.add_nsub(ino, false)?;
         Ok(true)
+    }
+
+    /// Private copy of shared indirect block `p` (level > 0), pointed to
+    /// from `at`; a data block (level 0) is released as it is.
+    fn cow_ind_or_leaf(
+        &mut self,
+        ino: u64,
+        at: Parent,
+        p: &BlockPtr,
+        level: u8,
+        first: u64,
+    ) -> Result<BlockPtr, FsError> {
+        if level == 0 {
+            return Ok(*p);
+        }
+        let g = self.inode(ino)?.generation;
+        self.cow_ind(ino, g, at, p, level, first)
     }
 
     /// The first mapped logical block `>= from` of `ino` and its address,

@@ -23,6 +23,7 @@ pub mod mkfs;
 pub mod names;
 mod ops;
 pub mod quota;
+pub mod snap;
 pub mod xattr;
 
 use ::alloc::collections::BTreeMap;
@@ -140,6 +141,9 @@ pub(crate) struct Ctx<'a> {
     pub locks: &'a mut Locks,
     /// This mount's log slot (its quota ledgers, §17).
     pub slot: u16,
+    /// Snapshot slot this operation reads (§15.1): inode records resolve
+    /// through the snapshot shadow files; nothing may change.
+    pub view: Option<u16>,
     pub tx: Tx,
 }
 
@@ -148,9 +152,14 @@ pub(crate) struct Ctx<'a> {
 /// mappings; their contents have their own keys.
 fn mutable_ino(ino: u64) -> bool {
     ino >= sysino::FIRST_USER
+        || (sysino::SNAP_BASE..sysino::SNAP_BASE + u64::from(geo::MAX_SNAPS)).contains(&ino)
         || matches!(
             ino,
-            sysino::ROOT | sysino::INODE_FILE | sysino::QUOTA_USER | sysino::QUOTA_GROUP
+            sysino::ROOT
+                | sysino::INODE_FILE
+                | sysino::QUOTA_USER
+                | sysino::QUOTA_GROUP
+                | sysino::QUOTA_FILESET
         )
 }
 
@@ -280,6 +289,9 @@ impl Ctx<'_> {
         exp: &Expect,
         f: impl FnOnce(&mut BlockHeader, &mut [u8]) -> Result<R, FsError>,
     ) -> Result<R, FsError> {
+        if self.view.is_some() {
+            return Err(FsError::Perm);
+        }
         let loc = self.loc(a)?;
         self.lock(self.block_key(exp), Mode::Xw, loc)?;
         let bs = self.geo.block_size();
@@ -314,6 +326,9 @@ impl Ctx<'_> {
         level: u8,
         f: impl FnOnce(&mut [u8]) -> Result<(), FsError>,
     ) -> Result<(), FsError> {
+        if self.view.is_some() {
+            return Err(FsError::Perm);
+        }
         let loc = self.loc(a)?;
         self.lock(self.block_key(exp), Mode::Xw, loc)?;
         let bs = self.geo.block_size();
@@ -357,7 +372,19 @@ impl Ctx<'_> {
         ))
     }
 
+    /// The record of `ino` (as the snapshot being viewed sees it, §15.1).
     pub fn rec(&mut self, ino: u64) -> Result<&[u8], FsError> {
+        // System files (the inode file, shadow files) are always live.
+        if let Some(v) = self.view
+            && snap::snapped(ino)
+        {
+            return self.view_rec(v, ino);
+        }
+        self.live_rec(ino)
+    }
+
+    /// The live record of `ino`.
+    pub(crate) fn live_rec(&mut self, ino: u64) -> Result<&[u8], FsError> {
         let (loc, off) = self.inode_loc(ino)?;
         self.lock(self.rec_key(ino), Mode::Ro, loc)?;
         let (isz, sub) = (self.geo.inode_size, self.geo.sub_size() as usize);
@@ -367,6 +394,13 @@ impl Ctx<'_> {
     }
 
     pub fn rec_mut(&mut self, ino: u64) -> Result<&mut [u8], FsError> {
+        if self.view.is_some() {
+            return Err(FsError::Perm);
+        }
+        // The newest snapshot keeps the record as it was (§15.1).
+        if snap::snapped(ino) && self.geo.snap_cow != 0 {
+            self.cow_record(ino)?;
+        }
         let (loc, off) = self.inode_loc(ino)?;
         self.lock(self.rec_key(ino), Mode::Xw, loc)?;
         let (isz, sub) = (self.geo.inode_size, self.geo.sub_size() as usize);
@@ -443,6 +477,7 @@ pub(crate) fn full_ptr(geo: &Geometry, a: DiskAddr) -> BlockPtr {
     let mut p = BlockPtr::NULL;
     p.addr[0] = a;
     p.nsub = geo.subs_per_block() as u16;
+    p.birth = geo.snap_epoch;
     p
 }
 

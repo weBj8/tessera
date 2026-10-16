@@ -245,3 +245,60 @@ impl Fixed for FilesetEntry {
         })
     }
 }
+
+/// `SnapshotEntry.state` values.
+pub mod snap_state {
+    /// The table's first record: `id` 0, `created_ns` holds the snapshot
+    /// epoch (the largest id ever handed out).
+    pub const META: u8 = 0;
+    pub const VALID: u8 = 1;
+    pub const DELETING: u8 = 2;
+}
+
+/// One snapshot (Appendix I.5, POC layout, §15.1): read-only image of the
+/// whole file system at `created_ns`. Its shadow inode file is system
+/// inode `SNAP_BASE + slot`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotEntry {
+    pub id: u64,
+    pub state: u8,
+    pub slot: u16,
+    pub created_ns: u64,
+    pub name: [u8; 64],
+}
+
+impl Fixed for SnapshotEntry {
+    const SIZE: usize = 128;
+
+    fn encode(&self, w: &mut Writer<'_>) -> Result<(), FormatError> {
+        w.u64(self.id)?;
+        w.u8(self.state)?;
+        w.zeros(1)?;
+        w.u16(self.slot)?;
+        w.zeros(4)?;
+        w.u64(self.created_ns)?;
+        w.bytes(&self.name)?;
+        w.zeros(40)
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self, FormatError> {
+        let id = r.u64()?;
+        let state = r.u8()?;
+        r.zeros(1)?;
+        let slot = r.u16()?;
+        r.zeros(4)?;
+        let created_ns = r.u64()?;
+        let name = r.array()?;
+        r.zeros(40)?;
+        if state > snap_state::DELETING || (state == snap_state::META) != (id == 0) {
+            return Err(FormatError::OutOfRange);
+        }
+        Ok(Self {
+            id,
+            state,
+            slot,
+            created_ns,
+            name,
+        })
+    }
+}

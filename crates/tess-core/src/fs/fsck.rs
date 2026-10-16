@@ -310,6 +310,16 @@ impl Fs {
             }
         }
         let mut refs: BTreeMap<(u32, u64), u64> = BTreeMap::new();
+        // Blocks only snapshots hold: their dead lists (§15.1).
+        let mut lists = lists;
+        for s in geo.snaps.clone() {
+            let sh = super::snap::shadow_ino(s.slot);
+            let v = self.dead_blocks(s.slot)?;
+            lists
+                .entry(sh | 1 << 63)
+                .or_default()
+                .extend(v.into_iter().map(|a| (a, 0)));
+        }
         for (ino, list) in lists {
             for (a, _) in list {
                 let b = match geo.addr_block(a) {
@@ -532,8 +542,10 @@ fn sys_files(geo: &super::geo::Geometry) -> Vec<u64> {
         sysino::QUOTA_USER,
         sysino::QUOTA_GROUP,
         sysino::QUOTA_FILESET,
+        sysino::SNAPTAB,
         sysino::INO_ALLOC,
     ];
+    v.extend((0..u64::from(super::geo::MAX_SNAPS)).map(|s| sysino::SNAP_BASE + s));
     v.extend(geo.pool_ids().map(|p| sysino::ALLOC_MAP + u64::from(p)));
     v.extend((0..u64::from(geo.log_slots)).map(|s| sysino::JOURNAL_BASE + s));
     v

@@ -356,6 +356,9 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
                 name: pool_name(&x.name),
             })
             .collect(),
+        snap_epoch: 0,
+        snap_cow: 0,
+        snaps: Vec::new(),
     };
     let reserve = DESC_AREA.div_ceil(bs);
     let mut b = Builder {
@@ -384,8 +387,10 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
         sysino::QUOTA_USER,
         sysino::QUOTA_GROUP,
         sysino::QUOTA_FILESET,
+        sysino::SNAPTAB,
         sysino::INO_ALLOC,
     ];
+    sys.extend((0..u64::from(super::geo::MAX_SNAPS)).map(|s| sysino::SNAP_BASE + s));
     sys.extend((0..n_pools as u64).map(|i| sysino::ALLOC_MAP + i));
     sys.extend((0..u64::from(p.log_slots)).map(|s| sysino::JOURNAL_BASE + s));
     let ifile_len = sys.iter().map(|i| i / ipb).max().unwrap_or(0) + 1;
@@ -402,6 +407,7 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
     let pooltab = b.alloc(b.meta_disk, 1)?;
     let jnltab = b.alloc(b.meta_disk, 1)?;
     let fsettab = b.alloc(b.meta_disk, 1)?;
+    let snaptab = b.alloc(b.meta_disk, 1)?;
     let root = b.alloc(b.meta_disk, 1)?;
     let mut inomap = Vec::new();
     for _ in 0..p.n_ino_regions {
@@ -471,6 +477,11 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
     b.file(sysino::POOLTAB, sys_inode(reg, now), &[Some(pooltab)])?;
     b.file(sysino::JNLTAB, sys_inode(reg, now), &[Some(jnltab)])?;
     b.file(sysino::FSETTAB, sys_inode(reg, now), &[Some(fsettab)])?;
+    b.file(sysino::SNAPTAB, sys_inode(reg, now), &[Some(snaptab)])?;
+    // Shadow inode files of the snapshot slots start empty (§15.1).
+    for s in 0..u64::from(super::geo::MAX_SNAPS) {
+        b.file(sysino::SNAP_BASE + s, sys_inode(reg, now), &[])?;
+    }
     // Quota files start empty (sparse, §17).
     b.file(sysino::QUOTA_USER, sys_inode(reg, now), &[])?;
     b.file(sysino::QUOTA_GROUP, sys_inode(reg, now), &[])?;
@@ -547,6 +558,17 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
     };
     b.meta(fsettab, BlockType::FsetTab, sysino::FSETTAB, 0, 0, |pl| {
         Ok(encode_table(pl, [root_fset].iter())?)
+    })?;
+    // Snapshot table: the epoch record only (§15.1).
+    let snap_meta = tess_format::systab::SnapshotEntry {
+        id: 0,
+        state: tess_format::systab::snap_state::META,
+        slot: 0,
+        created_ns: 0,
+        name: [0; 64],
+    };
+    b.meta(snaptab, BlockType::SnapTab, sysino::SNAPTAB, 0, 0, |pl| {
+        Ok(encode_table(pl, [snap_meta].iter())?)
     })?;
     b.meta(root, BlockType::Dir, sysino::ROOT, 0, 0, |pl| {
         DirBlock::init(pl)?;

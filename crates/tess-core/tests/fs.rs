@@ -63,6 +63,12 @@ impl Disks {
                 d[loc.off as usize..(loc.off + len) as usize].fill(0);
                 None
             }
+            IoReq::Copy { from, to, len } => {
+                let b = self.read(from, len as usize);
+                let d = &mut self.data[tess_core::fs::split_disk(to.disk).0 as usize - 1];
+                d[to.off as usize..to.off as usize + b.len()].copy_from_slice(&b);
+                None
+            }
             IoReq::Flush { .. } => None,
         }
     }
@@ -1670,4 +1676,196 @@ fn filesets_scope_usage_and_names() {
     let mut fs = d.mount(id, 0);
     let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(r.clean(), "{:?}", r.problems);
+}
+
+/// Snapshots (§15.1): a snapshot keeps the file system as it was —
+/// file data overwritten, appended, truncated and deleted, names created,
+/// renamed and removed afterwards — while the live file system moves on;
+/// deleting snapshots frees exactly what only they held.
+#[test]
+fn snapshots_keep_old_state() {
+    let mut d = Disks::new(&[128 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let bs = fs.block_size() as usize;
+    let free0 = fs.statfs().unwrap().free_blocks;
+    let dir = create(&mut fs, &mut d, ROOT, "dir", mode::S_IFDIR | 0o755).unwrap();
+    let a = create(&mut fs, &mut d, dir, "a", mode::S_IFREG | 0o644).unwrap();
+    let b = create(&mut fs, &mut d, ROOT, "b", mode::S_IFREG | 0o644).unwrap();
+    let mut old_a = Vec::new();
+    for i in 0..40u8 {
+        old_a.extend(vec![i + 1; bs]);
+    }
+    write_file(&mut fs, &mut d, a, &old_a);
+    write_file(&mut fs, &mut d, b, &vec![7u8; 3 * bs]);
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            a,
+            SetAttr {
+                size: Some(old_a.len() as u64),
+                ..SetAttr::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    // Names that exist at the snapshot.
+    for i in 0..30 {
+        create(&mut fs, &mut d, dir, &format!("n{i}"), mode::S_IFREG).unwrap();
+    }
+    let sid = drive(&mut fs, &mut d, |x| x.snapshot_create(b"s1", now())).unwrap();
+    assert_eq!(sid, 1);
+    // Live changes after it.
+    let mut new_a = old_a.clone();
+    for blk in [0usize, 5, 39] {
+        new_a[blk * bs..(blk + 1) * bs].fill(0xee);
+        write_block(
+            &mut fs,
+            &mut d,
+            a,
+            blk as u64,
+            &new_a[blk * bs..(blk + 1) * bs],
+        );
+    }
+    for blk in 40..45u64 {
+        write_block(&mut fs, &mut d, a, blk, &vec![0x44; bs]);
+    }
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            a,
+            SetAttr {
+                size: Some(45 * bs as u64),
+                ..SetAttr::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    drive(&mut fs, &mut d, |x| x.unlink(ROOT, b"b", false, now())).unwrap();
+    drive(&mut fs, &mut d, |x| x.free_inode(b)).unwrap();
+    for i in 0..30 {
+        drive(&mut fs, &mut d, |x| {
+            x.unlink(dir, format!("n{i}").as_bytes(), false, now())
+        })
+        .unwrap();
+    }
+    for i in 0..200 {
+        create(&mut fs, &mut d, dir, &format!("m{i}"), mode::S_IFREG).unwrap();
+    }
+    drive(&mut fs, &mut d, |x| {
+        x.rename(dir, b"a", ROOT, b"a2", 0, now())
+    })
+    .unwrap();
+    let s2 = drive(&mut fs, &mut d, |x| x.snapshot_create(b"s2", now())).unwrap();
+    assert_eq!(s2, 2);
+    // More changes after the second snapshot: truncate a2 to 3 blocks.
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            a,
+            SetAttr {
+                size: Some(3 * bs as u64 - 10),
+                truncate: true,
+                ..SetAttr::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    // The live file system.
+    assert!(
+        drive(&mut fs, &mut d, |x| x.lookup(dir, b"a"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        drive(&mut fs, &mut d, |x| x.lookup(ROOT, b"b"))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(read_blocks(&mut fs, &mut d, a, 3)[..bs], new_a[..bs]);
+    // Snapshot 1: as before every change.
+    let check_s1 = |fs: &mut Fs, d: &mut Disks| {
+        let slot = fs.snapshot_slot(b"s1").unwrap();
+        fs.set_view(Some(slot));
+        let at = drive(fs, d, |x| x.lookup(dir, b"a")).unwrap().unwrap();
+        assert_eq!(at.ino, a);
+        assert_eq!(at.size, old_a.len() as u64);
+        assert_eq!(read_blocks(fs, d, a, 40), old_a);
+        let bt = drive(fs, d, |x| x.lookup(ROOT, b"b")).unwrap().unwrap();
+        assert_eq!(read_blocks(fs, d, bt.ino, 3), vec![7u8; 3 * bs]);
+        for i in 0..30 {
+            assert!(
+                drive(fs, d, |x| x.lookup(dir, format!("n{i}").as_bytes()))
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        assert!(drive(fs, d, |x| x.lookup(dir, b"m0")).unwrap().is_none());
+        assert!(drive(fs, d, |x| x.lookup(ROOT, b"a2")).unwrap().is_none());
+        // Read-only.
+        assert_eq!(create(fs, d, dir, "x", mode::S_IFREG), Err(FsError::Perm));
+        fs.set_view(None);
+    };
+    check_s1(&mut fs, &mut d);
+    // Snapshot 2: renamed, 45 blocks.
+    let slot2 = fs.snapshot_slot(b"s2").unwrap();
+    fs.set_view(Some(slot2));
+    let a2 = drive(&mut fs, &mut d, |x| x.lookup(ROOT, b"a2"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(a2.size, 45 * bs as u64);
+    let mut want = new_a.clone();
+    want.extend(vec![0x44; 5 * bs]);
+    assert_eq!(read_blocks(&mut fs, &mut d, a, 45), want);
+    assert!(
+        drive(&mut fs, &mut d, |x| x.lookup(dir, b"m199"))
+            .unwrap()
+            .is_some()
+    );
+    fs.set_view(None);
+    // Survives a remount.
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    drop(fs);
+    let mut fs = d.mount(id, 0);
+    check_s1(&mut fs, &mut d);
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+    // Delete the newer one first: s1 still reads the same.
+    while !drive(&mut fs, &mut d, |x| x.snapshot_delete_step(b"s2")).unwrap() {}
+    check_s1(&mut fs, &mut d);
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+    while !drive(&mut fs, &mut d, |x| x.snapshot_delete_step(b"s1")).unwrap() {}
+    assert!(
+        drive(&mut fs, &mut d, |x| x.snapshots())
+            .unwrap()
+            .is_empty()
+    );
+    // Live data intact; everything only snapshots held is free again.
+    assert_eq!(read_blocks(&mut fs, &mut d, a, 3)[..bs], new_a[..bs]);
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+    let used = free0 - fs.statfs().unwrap().free_blocks;
+    assert!(used < 40, "{used} blocks still used");
+}
+
+fn write_block(fs: &mut Fs, d: &mut Disks, ino: u64, b: u64, data: &[u8]) {
+    let (loc, _) = drive(fs, d, |f| f.map(ino, b, true)).unwrap().unwrap();
+    d.exec(IoReq::Write {
+        loc,
+        data: data.to_vec(),
+    });
+}
+
+fn read_blocks(fs: &mut Fs, d: &mut Disks, ino: u64, blocks: u64) -> Vec<u8> {
+    let bs = fs.block_size() as usize;
+    let mut out = Vec::new();
+    for b in 0..blocks {
+        match drive(fs, d, |f| f.map(ino, b, false)).unwrap() {
+            Some((loc, _)) => out.extend(d.read(loc, bs)),
+            None => out.extend(vec![0u8; bs]),
+        }
+    }
+    out
 }

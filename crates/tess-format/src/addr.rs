@@ -59,6 +59,10 @@ pub struct BlockPtr {
     /// Subblocks used: S for a full block, fewer for a fragment.
     pub nsub: u16,
     pub flags: u16,
+    /// Snapshot epoch the block was allocated in (§15.1): the id of the
+    /// newest snapshot taken before it. Snapshots with a larger id share
+    /// it, so it is copied on write and kept when the file drops it.
+    pub birth: u64,
 }
 
 impl BlockPtr {
@@ -66,6 +70,7 @@ impl BlockPtr {
         addr: [DiskAddr::NULL; MAX_REPL],
         nsub: 0,
         flags: 0,
+        birth: 0,
     };
 
     /// A hole: no replica allocated.
@@ -91,7 +96,7 @@ impl Fixed for BlockPtr {
         }
         w.u16(self.nsub)?;
         w.u16(self.flags)?;
-        w.zeros(8) // 3 × 12 + 2 + 2 = 40, padded to 48
+        w.u64(self.birth) // 3 × 12 + 2 + 2 + 8 = 48
     }
 
     fn decode(r: &mut Reader<'_>) -> Result<Self, FormatError> {
@@ -101,12 +106,17 @@ impl Fixed for BlockPtr {
         }
         let nsub = r.u16()?;
         let flags = r.u16()?;
-        r.zeros(8)?;
+        let birth = r.u64()?;
         if flags & !ptr_flags::ALL != 0 {
             return Err(FormatError::NonZeroReserved);
         }
-        let p = Self { addr, nsub, flags };
-        if p.is_hole() && (nsub != 0 || flags != 0) {
+        let p = Self {
+            addr,
+            nsub,
+            flags,
+            birth,
+        };
+        if p.is_hole() && (nsub != 0 || flags != 0 || birth != 0) {
             return Err(FormatError::Inconsistent);
         }
         if !p.is_hole() && nsub == 0 {
@@ -135,10 +145,12 @@ impl<'a> arbitrary::Arbitrary<'a> for BlockPtr {
             addr,
             nsub: 0,
             flags: 0,
+            birth: 0,
         };
         if !p.is_hole() {
             p.nsub = u16::arbitrary(u)?.max(1);
             p.flags = u16::arbitrary(u)? & ptr_flags::ALL;
+            p.birth = u64::arbitrary(u)?;
         }
         Ok(p)
     }

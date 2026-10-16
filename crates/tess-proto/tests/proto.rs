@@ -57,6 +57,7 @@ fn sample_update() -> Body {
         addr: [DiskAddr::new(1, 64), DiskAddr::new(2, 64), DiskAddr::NULL],
         nsub: 32,
         flags: 0,
+        birth: 0,
     };
     Body::MnUpdate(MnUpdate {
         ino: 1024,
