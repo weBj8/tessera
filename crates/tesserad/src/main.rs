@@ -40,6 +40,13 @@ struct Args {
     /// Prometheus metrics port (0: off).
     #[arg(long, default_value_t = tesserad::metrics::DEFAULT_PORT)]
     metrics_port: u16,
+    /// Address the metrics endpoint listens on.
+    #[arg(long, default_value = "0.0.0.0")]
+    metrics_addr: std::net::Ipv4Addr,
+    /// File whose first line is a bearer token scrapes must send
+    /// (`Authorization: Bearer TOKEN`); without it anyone may scrape.
+    #[arg(long)]
+    metrics_token_file: Option<PathBuf>,
 }
 
 fn hostname() -> std::io::Result<String> {
@@ -57,6 +64,16 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let metrics_access = match &a.metrics_token_file {
+        None => tesserad::metrics::Access::default(),
+        Some(p) => match tesserad::metrics::Access::from_file(p) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("tesserad: metrics token: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
     let o = Opts {
         state_dir: a.state_dir,
         socket: a.socket,
@@ -66,6 +83,8 @@ fn main() -> ExitCode {
         tick: Duration::from_millis(a.tick_ms.max(10)),
         module: !a.no_module,
         metrics_port: a.metrics_port,
+        metrics_addr: a.metrics_addr,
+        metrics_access,
     };
     match run(o) {
         Ok(()) => ExitCode::SUCCESS,

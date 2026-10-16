@@ -196,9 +196,46 @@ fn escape(s: &str) -> String {
         .replace('\n', "\\n")
 }
 
+/// Who may scrape: everyone, or only requests with
+/// `Authorization: Bearer TOKEN` (G53).
+#[derive(Debug, Clone, Default)]
+pub struct Access {
+    pub token: Option<String>,
+}
+
+impl Access {
+    /// The token in the first line of `path` (surrounding whitespace
+    /// ignored); an empty file is refused.
+    pub fn from_file(path: &std::path::Path) -> std::io::Result<Self> {
+        let t = std::fs::read_to_string(path)?;
+        let t = t.lines().next().unwrap_or("").trim().to_owned();
+        if t.is_empty() {
+            return Err(std::io::Error::other(format!(
+                "{}: empty bearer token",
+                path.display()
+            )));
+        }
+        Ok(Self { token: Some(t) })
+    }
+
+    fn allows(&self, auth: Option<&str>) -> bool {
+        match &self.token {
+            None => true,
+            Some(t) => auth
+                .and_then(|a| a.strip_prefix("Bearer "))
+                .is_some_and(|got| ct_eq(got.trim().as_bytes(), t.as_bytes())),
+        }
+    }
+}
+
+/// Constant-time comparison (the token is a secret).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 /// Serve `/metrics` on `addr`, reading the module through `get` per
 /// scrape. Runs forever (its own thread).
-pub fn serve(addr: SocketAddr, get: impl Fn() -> Result<Metrics, String>) {
+pub fn serve(addr: SocketAddr, access: Access, get: impl Fn() -> Result<Metrics, String>) {
     let l = match TcpListener::bind(addr) {
         Ok(l) => l,
         Err(e) => {
@@ -207,24 +244,39 @@ pub fn serve(addr: SocketAddr, get: impl Fn() -> Result<Metrics, String>) {
         }
     };
     for s in l.incoming().flatten() {
-        let _ = handle(s, &get);
+        let _ = handle(s, &access, &get);
     }
 }
 
-fn handle(mut s: TcpStream, get: &impl Fn() -> Result<Metrics, String>) -> std::io::Result<()> {
+fn handle(
+    mut s: TcpStream,
+    access: &Access,
+    get: &impl Fn() -> Result<Metrics, String>,
+) -> std::io::Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(5)))?;
     s.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut r = BufReader::new(s.try_clone()?);
     let mut line = String::new();
     r.read_line(&mut line)?;
-    // Skip the headers.
+    // Headers: only Authorization matters (at most 64 lines are read).
     let mut h = String::new();
-    while r.read_line(&mut h)? > 2 {
+    let mut auth = None;
+    for _ in 0..64 {
         h.clear();
+        if r.read_line(&mut h)? <= 2 {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':')
+            && k.trim().eq_ignore_ascii_case("authorization")
+        {
+            auth = Some(v.trim().to_owned());
+        }
     }
     let path = line.split_whitespace().nth(1).unwrap_or("");
     let (status, body) = if !line.starts_with("GET ") {
         ("405 Method Not Allowed", String::new())
+    } else if !access.allows(auth.as_deref()) {
+        ("401 Unauthorized", String::new())
     } else if path != "/metrics" {
         ("404 Not Found", String::new())
     } else {
@@ -286,18 +338,26 @@ mod tests {
         let addr = l.local_addr().unwrap();
         drop(l);
         let mm = m.clone();
-        std::thread::spawn(move || serve(addr, move || Ok(mm.clone())));
-        let mut body = String::new();
-        for _ in 0..50 {
-            if let Ok(mut c) = TcpStream::connect(addr) {
-                c.write_all(b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n")
-                    .unwrap();
-                std::io::Read::read_to_string(&mut c, &mut body).unwrap();
-                break;
+        let access = Access {
+            token: Some("s3cret".into()),
+        };
+        std::thread::spawn(move || serve(addr, access, move || Ok(mm.clone())));
+        let get = |hdr: &str| {
+            let mut body = String::new();
+            for _ in 0..50 {
+                if let Ok(mut c) = TcpStream::connect(addr) {
+                    write!(c, "GET /metrics HTTP/1.1\r\nHost: x\r\n{hdr}\r\n").unwrap();
+                    std::io::Read::read_to_string(&mut c, &mut body).unwrap();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
             }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+            body
+        };
+        let body = get("Authorization: Bearer s3cret\r\n");
         assert!(body.starts_with("HTTP/1.0 200 OK"), "{body}");
         assert!(body.contains("tessera_token_revokes_total{fs=\"fs\\\"3\"} 3"));
+        assert!(get("").starts_with("HTTP/1.0 401"));
+        assert!(get("Authorization: Bearer s3cre\r\n").starts_with("HTTP/1.0 401"));
     }
 }

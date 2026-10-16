@@ -612,6 +612,11 @@ sys.exit(1)' $m/outside $m/proj/outside && rm $m/outside"
 	grep -q '^tessera_io_bytes_total{fs="fs3",op="write"} [1-9]' "$LOGS/cluster.metrics"
 	grep -q '^tessera_token_revokes_total{fs="fs3"} [1-9]' "$LOGS/cluster.metrics"
 	vm "${VMS[2]}" "exec 3<>/dev/tcp/127.0.0.1/9273 && printf 'GET /metrics HTTP/1.0\r\n\r\n' >&3 && cat <&3" | grep -q '^tessera_membership_epoch [1-9]'
+	log "metrics: a bearer token keeps scrapers without it out"
+	vm "${VMS[2]}" "echo tok-\$RANDOM >/etc/tessera/metrics.token && echo 'TESSERAD_OPTS=--metrics-token-file /etc/tessera/metrics.token' >/etc/default/tesserad && systemctl restart tesserad && sleep 2"
+	vm "${VMS[2]}" "exec 3<>/dev/tcp/127.0.0.1/9273 && printf 'GET /metrics HTTP/1.0\r\n\r\n' >&3 && cat <&3" | grep -q '^HTTP/1.0 401'
+	vm "${VMS[2]}" "exec 3<>/dev/tcp/127.0.0.1/9273 && printf 'GET /metrics HTTP/1.0\r\nAuthorization: Bearer %s\r\n\r\n' \$(cat /etc/tessera/metrics.token) >&3 && cat <&3" | grep -q '^tessera_membership_epoch [1-9]'
+	vm "${VMS[2]}" "rm -f /etc/default/tesserad /etc/tessera/metrics.token && systemctl restart tesserad && sleep 2"
 
 	log "umount everywhere, remount everywhere"
 	for v in "${VMS[@]}"; do

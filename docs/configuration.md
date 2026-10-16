@@ -148,11 +148,16 @@ Started by `tesserad.service` after `modprobe tessera`. Options:
 | `--node` | the host name | This node's name in the configuration |
 | `--admin-port` | 1192 | TCP port between daemons (configuration store, forwarded requests) |
 | `--tick-ms` | 100 | Raft tick; the election timeout is 10 to 20 ticks |
-| `--metrics-port` | 9273 | Prometheus endpoint, `0` turns it off. No authentication (G53) |
+| `--metrics-port` | 9273 | Prometheus endpoint, `0` turns it off |
+| `--metrics-addr` | `0.0.0.0` | Address the metrics endpoint listens on |
+| `--metrics-token-file` | none | File whose first line is a bearer token: scrapes without `Authorization: Bearer TOKEN` get `401`. Without it anyone who reaches the port may scrape (G53) |
 | `--no-module` | off | Don't drive the kernel module (configuration store only; tests) |
 
 `tess` takes `--socket` and `--state-dir` too, for a daemon started with
 other values.
+
+The systemd unit reads extra options from `/etc/default/tesserad`
+(`TESSERAD_OPTS=...`).
 
 ## Files on a node
 
@@ -175,7 +180,7 @@ removed (`tess node remove`) and added again.
 | --- | --- | --- | --- |
 | 1191 | TCP | modules | Kernel transport: tokens, NSD I/O, recovery. Authenticated with the cluster key, not encrypted (G7) |
 | 1192 | TCP | daemons | Configuration store (Raft) and forwarded `tess` requests. Authenticated with the cluster key, not encrypted (G7) |
-| 9273 | HTTP | scraper → daemon | `/metrics`, Prometheus text format. No authentication |
+| 9273 | HTTP | scraper → daemon | `/metrics`, Prometheus text format; a bearer token with `--metrics-token-file`, no TLS |
 
 ## Metrics
 

@@ -47,8 +47,9 @@ kernel. There are no distribution packages yet (G6).
 
 Nodes need to reach each other on the data network (TCP 1191, kernel
 transport and NSD traffic) and the admin port (TCP 1192, `tesserad`). Port
-9273 serves metrics without authentication (G53): keep it off untrusted
-networks.
+9273 serves metrics; protect it with a bearer token
+(`TESSERAD_OPTS=--metrics-token-file /etc/tessera/metrics.token` in
+`/etc/default/tesserad`) or keep it off untrusted networks.
 
 ## 3. Creating the cluster
 
@@ -364,7 +365,9 @@ tess upgrade commit        # raise the committed level; nodes with older builds 
 ## 15. Monitoring
 
 `tesserad` serves Prometheus text on `http://NODE:9273/metrics`
-(`--metrics-port 0` turns it off): per-node and per-mount counters for I/O
+(`--metrics-port 0` turns it off; `--metrics-token-file` requires
+`Authorization: Bearer TOKEN`, which Prometheus sends with
+`authorization: { credentials_file: … }`): per-node and per-mount counters for I/O
 operations, bytes, errors and latency, token acquires and revokes, prefetch,
 cache and dirty bytes, tokens held, space and inodes. `tess metrics` prints
 the same. Kernel messages carry the prefix `tessera:` (`dmesg | grep tessera`);

@@ -55,6 +55,10 @@ pub struct Opts {
     pub module: bool,
     /// Serve Prometheus metrics (§21.1) on this port (0: off).
     pub metrics_port: u16,
+    /// Address the metrics endpoint binds (default all interfaces).
+    pub metrics_addr: Ipv4Addr,
+    /// Bearer token scrapes must present (G53).
+    pub metrics_access: crate::metrics::Access,
 }
 
 pub enum Ev {
@@ -448,9 +452,10 @@ pub fn run(o: Opts) -> io::Result<()> {
         let (w, sock) = (watch.clone(), o.socket.clone());
         std::thread::spawn(move || job_loop(w, sock));
         if o.metrics_port != 0 {
-            let addr = std::net::SocketAddr::from((Ipv4Addr::UNSPECIFIED, o.metrics_port));
+            let addr = std::net::SocketAddr::from((o.metrics_addr, o.metrics_port));
+            let access = o.metrics_access.clone();
             std::thread::spawn(move || {
-                crate::metrics::serve(addr, || {
+                crate::metrics::serve(addr, access, || {
                     crate::genl::Module::open()
                         .and_then(|m| m.metrics())
                         .map_err(|e| e.to_string())

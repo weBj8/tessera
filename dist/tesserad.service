@@ -8,7 +8,10 @@ Wants=network-online.target
 Type=simple
 # The kernel module must be loaded before the daemon drives it.
 ExecStartPre=/usr/sbin/modprobe tessera
-ExecStart=/usr/local/bin/tesserad
+# Options (tesserad --help), e.g. a bearer token for the metrics endpoint:
+#   TESSERAD_OPTS=--metrics-token-file /etc/tessera/metrics.token
+EnvironmentFile=-/etc/default/tesserad
+ExecStart=/usr/local/bin/tesserad $TESSERAD_OPTS
 Restart=on-failure
 RestartSec=2
 # The daemon keeps its durable state here (identity, Raft log).
