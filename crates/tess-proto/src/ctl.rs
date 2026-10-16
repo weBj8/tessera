@@ -383,6 +383,9 @@ pub struct Mkfs {
     pub pools: Vec<Bytes>,
     /// Pool new files go to without a placement rule.
     pub default_pool: u16,
+    /// Use at most this many bytes of each disk's data area (0: all of
+    /// it). Small file systems for tests (`tess fs create --size`).
+    pub max_disk_bytes: u64,
 }
 
 impl Mkfs {

@@ -698,8 +698,15 @@ pub unsafe extern "C" fn tess_fs_mkfs(f: *mut tess_fs) -> i32 {
         return if job.ios.is_empty() { 0 } else { TESS_NEED_IO };
     }
     let mut disks: Vec<CoreMkfsDisk> = Vec::new();
+    let cap = job.req.max_disk_bytes;
     for (d, l) in job.req.disks.iter().zip(&job.labels) {
         let Some(l) = l else { return TESS_EINVAL };
+        // The data area used ends `cap` bytes in (`--size`).
+        let mut l = *l;
+        if cap != 0 {
+            l.data_end = l.data_end.min(l.data_start.saturating_add(cap));
+        }
+        let l = &l;
         if d.disk.member == 0 {
             let mut m = CoreMkfsDisk::new(*l, d.fg);
             m.pool = d.pool;

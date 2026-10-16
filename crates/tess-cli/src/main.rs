@@ -228,6 +228,10 @@ enum FsCmd {
         /// longer configured (after `tess fs delete`).
         #[arg(long)]
         force: bool,
+        /// Use at most this much of each disk (suffixes K, M, G, T), for
+        /// small test file systems.
+        #[arg(long, value_parser = parse_size)]
+        size: Option<u64>,
     },
     /// Delete a file system from the configuration. It must not be
     /// mounted; its disks keep their data until formatted again.
@@ -666,6 +670,7 @@ fn run(cli: Cli) -> Res {
             journal_mib,
             token_server,
             force,
+            size,
         }) => {
             let c = api.require()?;
             let ts = match token_server {
@@ -729,6 +734,7 @@ fn run(cli: Cli) -> Res {
                 default_pool: f
                     .pool_id(f.default_pool.as_deref().unwrap_or("system"))
                     .ok_or("unknown default pool")?,
+                max_disk_bytes: size.unwrap_or(0),
             };
             Module::open()?.mkfs(&req)?;
             api.update(|c| Ok(c.add_fs(f.clone())?))?;

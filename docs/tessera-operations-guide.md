@@ -118,6 +118,7 @@ tess fs list
   node id).
 - Pools: see section 7.
 - `--force` formats NSDs whose label still names a deleted file system.
+- `--size 1G` uses only the first 1 GiB of each disk (small test file systems).
 
 The node running `create` formats the disks through its module (remote
 disks over the NSD protocol), so it takes a while on large disks (G47).
