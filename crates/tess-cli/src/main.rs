@@ -70,6 +70,27 @@ enum Cmd {
     /// Filesets of a mounted file system (§15.2).
     #[command(subcommand)]
     Fileset(FilesetCmd),
+    /// Snapshots of a mounted file system (§15.1), read-only under
+    /// `MOUNT/.snapshots/NAME`.
+    #[command(subcommand)]
+    Snapshot(SnapCmd),
+}
+
+#[derive(Subcommand)]
+enum SnapCmd {
+    /// Snapshot the whole file system mounted at `mount`.
+    Create {
+        mount: PathBuf,
+        name: String,
+    },
+    /// Delete a snapshot; blocks only it holds are freed.
+    Delete {
+        mount: PathBuf,
+        name: String,
+    },
+    List {
+        mount: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -990,6 +1011,38 @@ fn run(cli: Cli) -> Res {
             }
         }
         Cmd::Job(JobCmdCli::Wait { id }) => job_wait(&api, id)?,
+        Cmd::Snapshot(c) => {
+            use tess_proto::ctl::snap_op;
+            let (mount, op, name) = match c {
+                SnapCmd::Create { mount, name } => (mount, snap_op::CREATE, name),
+                SnapCmd::Delete { mount, name } => (mount, snap_op::DELETE, name),
+                SnapCmd::List { mount } => (mount, snap_op::LIST, String::new()),
+            };
+            let abs = std::fs::canonicalize(&mount)?;
+            let r = Module::open()?.snapshot(&tess_proto::ctl::SnapReq {
+                path: tess_proto::wire::Bytes(abs.as_os_str().as_encoded_bytes().to_vec()),
+                op,
+                name: tess_proto::wire::Bytes(name.clone().into_bytes()),
+            })?;
+            match op {
+                snap_op::CREATE => println!("created snapshot {name}"),
+                snap_op::DELETE => println!("deleted snapshot {name}"),
+                _ => {}
+            }
+            println!(
+                "{:>4}  {:<20} {:<10} {:>12}",
+                "ID", "NAME", "STATE", "OWN BLOCKS"
+            );
+            for s in r.snaps {
+                println!(
+                    "{:>4}  {:<20} {:<10} {:>12}",
+                    s.id,
+                    String::from_utf8_lossy(&s.name.0),
+                    if s.deleting { "deleting" } else { "valid" },
+                    s.dead_blocks
+                );
+            }
+        }
         Cmd::Fileset(c) => {
             use tess_proto::ctl::fileset_op;
             let (path, op, name) = match c {

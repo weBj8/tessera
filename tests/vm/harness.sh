@@ -475,6 +475,30 @@ sys.exit(1)' $m/outside $m/proj/outside && rm $m/outside"
 	vm "${VMS[1]}" "rm -rf $m/proj/*"
 	vm "${VMS[2]}" "tess fileset delete $m proj && rmdir $m/proj"
 
+	log "snapshots: the old state under .snapshots on every node, read-only"
+	local ssha
+	vm "${VMS[0]}" "mkdir $m/snapd && dd if=/dev/urandom of=$m/snapd/f bs=1M count=8 status=none && echo keep >$m/snapd/gone && sync"
+	ssha=$(vm "${VMS[0]}" "sha256sum <$m/snapd/f")
+	vm "${VMS[1]}" "tess snapshot create $m s1"
+	vm "${VMS[2]}" "dd if=/dev/urandom of=$m/snapd/f bs=1M count=2 conv=notrunc status=none && rm $m/snapd/gone && echo new >$m/snapd/new && sync"
+	for v in "${VMS[@]}"; do
+		vm "$v" "ls $m/.snapshots | grep -qx s1"
+		[ "$(vm "$v" "sha256sum <$m/.snapshots/s1/snapd/f")" = "$ssha" ]
+		[ "$(vm "$v" "cat $m/.snapshots/s1/snapd/gone")" = keep ]
+		vm "$v" "! test -e $m/.snapshots/s1/snapd/new"
+		[ "$(vm "$v" "sha256sum <$m/snapd/f")" != "$ssha" ]
+		if vm "$v" "echo x >>$m/.snapshots/s1/snapd/f" 2>/dev/null; then
+			log "FAIL: wrote into a snapshot on $v"
+			return 1
+		fi
+	done
+	vm "${VMS[0]}" "tess snapshot list $m" | tee "$LOGS/cluster.snapshots"
+	vm "${VMS[2]}" "tess snapshot delete $m s1"
+	for v in "${VMS[@]}"; do
+		[ -z "$(vm "$v" "ls $m/.snapshots")" ]
+	done
+	vm "${VMS[0]}" "rm -rf $m/snapd"
+
 	log "shared writable mappings stay coherent across nodes"
 	vm "${VMS[0]}" "truncate -s 1M $m/mapped"
 	vm "${VMS[0]}" "/root/mmapw $m/mapped 100 stored-by-n1 6 200 12" >"$LOGS/mmap.out" &

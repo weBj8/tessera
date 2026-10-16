@@ -33,6 +33,7 @@ pub enum Cmd {
     JobStep = 15,
     DiskState = 16,
     Fileset = 17,
+    Snapshot = 18,
 }
 impl neli::consts::genl::Cmd for Cmd {}
 
@@ -62,6 +63,7 @@ const _: () = assert!(
         && genl::CMD_JOB_STEP == 15
         && genl::CMD_DISK_STATE == 16
         && genl::CMD_FILESET == 17
+        && genl::CMD_SNAPSHOT == 18
 );
 const _: () = assert!(genl::ATTR_BLOB == 1);
 
@@ -203,6 +205,17 @@ impl Module {
             .call(Cmd::Fileset, Some(r.to_vec()?))?
             .ok_or("FILESET reply without payload")?;
         Ok(tess_proto::ctl::FilesetReply::from_slice(&blob)?)
+    }
+
+    /// A snapshot request (§15.1).
+    pub fn snapshot(
+        &self,
+        r: &tess_proto::ctl::SnapReq,
+    ) -> Result<tess_proto::ctl::SnapReply, Err> {
+        let blob = self
+            .call(Cmd::Snapshot, Some(r.to_vec()?))?
+            .ok_or("SNAPSHOT reply without payload")?;
+        Ok(tess_proto::ctl::SnapReply::from_slice(&blob)?)
     }
 
     /// Scrub a file system mounted here (§19.7).

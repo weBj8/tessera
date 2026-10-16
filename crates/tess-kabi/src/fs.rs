@@ -265,6 +265,53 @@ fn cts(t: Ts) -> tess_ts {
     }
 }
 
+/// Inode numbers of snapshot files (§15.1): `snapshot id << 48 | ino`.
+/// An id names one snapshot forever (slots are reused), so a cached
+/// inode of a deleted snapshot goes stale.
+pub const TESS_SNAP_SHIFT: u32 = 48;
+
+fn split_view(ino: u64) -> (u64, Option<u64>) {
+    match ino >> TESS_SNAP_SHIFT {
+        0 => (ino, None),
+        id => (ino & ((1 << TESS_SNAP_SHIFT) - 1), Some(id)),
+    }
+}
+
+fn join_view(ino: u64, view: Option<u64>) -> u64 {
+    match view {
+        Some(id) => id << TESS_SNAP_SHIFT | ino,
+        None => ino,
+    }
+}
+
+/// Run `g` on the core with the view of the inode number `ino` (live or a
+/// snapshot), passing the core's inode number.
+fn viewed<R>(
+    f: &mut tess_fs,
+    ino: u64,
+    g: impl FnOnce(&mut Fs, u64) -> Result<R, tess_core::fs::FsError>,
+) -> Result<R, tess_core::fs::FsError> {
+    let (real, id) = split_view(ino);
+    let x = f.fs()?;
+    let slot = match id {
+        None => None,
+        Some(id) => Some(
+            x.geometry()
+                .and_then(|g| {
+                    g.snaps
+                        .iter()
+                        .find(|s| s.id == id && s.state == tess_format::systab::snap_state::VALID)
+                })
+                .map(|s| s.slot)
+                .ok_or(tess_core::fs::FsError::Stale)?,
+        ),
+    };
+    x.set_view(slot);
+    let r = g(x, real);
+    x.set_view(None);
+    r
+}
+
 fn cattr(a: &Attr) -> tess_attr {
     tess_attr {
         ino: a.ino,
@@ -1054,9 +1101,12 @@ pub unsafe extern "C" fn tess_fs_getattr(f: *mut tess_fs, ino: u64, out: *mut te
     let Some(f) = (unsafe { fs(f) }) else {
         return TESS_EINVAL;
     };
-    // SAFETY: caller contract.
-    result(f.fs().and_then(|x| x.getattr(ino)), |a| unsafe {
-        put(out, cattr(&a))
+    let view = split_view(ino).1;
+    result(viewed(f, ino, |x, i| x.getattr(i)), |a| {
+        let mut c = cattr(&a);
+        c.ino = join_view(c.ino, view);
+        // SAFETY: caller contract.
+        unsafe { put(out, c) }
     })
 }
 
@@ -1076,7 +1126,13 @@ pub unsafe extern "C" fn tess_fs_lookup(
     let (Some(f), name) = (unsafe { fs(f) }, unsafe { slice(name, len) }) else {
         return TESS_EINVAL;
     };
-    match f.fs().and_then(|x| x.lookup(dir, name)) {
+    let view = split_view(dir).1;
+    match viewed(f, dir, |x, d| x.lookup(d, name)).map(|o| {
+        o.map(|mut a| {
+            a.ino = join_view(a.ino, view);
+            a
+        })
+    }) {
         Ok(Some(a)) => {
             // SAFETY: caller contract.
             unsafe { put(out, cattr(&a)) };
@@ -1296,7 +1352,7 @@ pub unsafe extern "C" fn tess_fs_readlink(
     let Some(f) = (unsafe { fs(f) }) else {
         return TESS_EINVAL;
     };
-    match f.fs().and_then(|x| x.readlink(ino)) {
+    match viewed(f, ino, |x, i| x.readlink(i)) {
         Ok(t) if t.len() <= cap && !buf.is_null() => {
             // SAFETY: `buf` is writable for `cap >= t.len()` bytes;
             // `out_len` per caller contract.
@@ -1377,7 +1433,10 @@ pub unsafe extern "C" fn tess_fs_map(
     let Some(f) = (unsafe { fs(f) }) else {
         return TESS_EINVAL;
     };
-    result(f.fs().and_then(|x| x.map(ino, logical, create)), |m| {
+    if create && split_view(ino).1.is_some() {
+        return -30; // EROFS
+    }
+    result(viewed(f, ino, |x, i| x.map(i, logical, create)), |m| {
         let (l, n) = m.unwrap_or((Loc::new(0, 0), false));
         // SAFETY: caller contract.
         unsafe {
@@ -1732,7 +1791,7 @@ pub unsafe extern "C" fn tess_fs_seek_block(
     let Some(f) = (unsafe { fs(f) }) else {
         return TESS_EINVAL;
     };
-    match f.fs().and_then(|x| x.seek_block(ino, from, data)) {
+    match viewed(f, ino, |x, i| x.seek_block(i, from, data)) {
         Ok(None) => -6,
         r => result(r, |b| {
             // SAFETY: caller contract.
@@ -1762,7 +1821,7 @@ pub unsafe extern "C" fn tess_fs_extents(
     if out.is_null() {
         return TESS_EINVAL;
     }
-    match f.fs().and_then(|x| x.extents(ino, from, max as usize)) {
+    match viewed(f, ino, |x, i| x.extents(i, from, max as usize)) {
         Ok(v) => {
             for (i, (l, loc, n, uw)) in v.iter().enumerate() {
                 // SAFETY: caller contract: `i < max`.
@@ -1799,10 +1858,11 @@ pub unsafe extern "C" fn tess_fs_readdir(
     let (Some(f), Some(out)) = (unsafe { fs(f) }, unsafe { out.as_mut() }) else {
         return TESS_EINVAL;
     };
-    match f.fs().and_then(|x| x.readdir(dir, pos, 1)) {
+    let view = split_view(dir).1;
+    match viewed(f, dir, |x, d| x.readdir(d, pos, 1)) {
         Ok((v, _)) => match v.first() {
             Some(e) => {
-                out.ino = e.ino;
+                out.ino = join_view(e.ino, view);
                 out.next = e.next;
                 out.ftype = e.ftype;
                 out.name_len = e.name.len() as u16;
@@ -1827,10 +1887,12 @@ pub unsafe extern "C" fn tess_fs_parent(f: *mut tess_fs, dir: u64, out: *mut u64
     let Some(f) = (unsafe { fs(f) }) else {
         return TESS_EINVAL;
     };
-    // SAFETY: caller contract.
-    result(f.fs().and_then(|x| x.parent(dir)), |p| unsafe {
-        put(out, p)
-    })
+    let view = split_view(dir).1;
+    result(
+        viewed(f, dir, |x, d| x.parent(d)).map(|p| join_view(p, view)),
+        // SAFETY: caller contract.
+        |p| unsafe { put(out, p) },
+    )
 }
 
 /// # Safety
@@ -2583,7 +2645,7 @@ pub unsafe extern "C" fn tess_fs_getxattr(
     let (Some(f), n) = (unsafe { fs(f) }, unsafe { slice(name, nlen) }) else {
         return TESS_EINVAL;
     };
-    match f.fs().and_then(|x| x.getxattr(ino, n)) {
+    match viewed(f, ino, |x, i| x.getxattr(i, n)) {
         Ok(v) => {
             // SAFETY: caller contract.
             unsafe { put(len, v.len()) };
@@ -2619,7 +2681,7 @@ pub unsafe extern "C" fn tess_fs_listxattr(
     let Some(f) = (unsafe { fs(f) }) else {
         return TESS_EINVAL;
     };
-    match f.fs().and_then(|x| x.listxattr(ino)) {
+    match viewed(f, ino, |x, i| x.listxattr(i)) {
         Ok(names) => {
             let total: usize = names.iter().map(|n| n.len() + 1).sum();
             // SAFETY: caller contract.
@@ -3375,6 +3437,208 @@ pub unsafe extern "C" fn tess_fs_fileset(
     });
     match r {
         Ok(rep) => {
+            // SAFETY: caller contract.
+            let len = unsafe { encode_out(&rep, out, cap) };
+            if len < 0 {
+                return len;
+            }
+            // SAFETY: caller contract.
+            unsafe { put(n, len as u32) };
+            0
+        }
+        Err(e) => errno(e),
+    }
+}
+
+/// `SnapReq.op` values.
+pub const TESS_SNAP_CREATE: u32 = 0;
+pub const TESS_SNAP_DELETE: u32 = 1;
+pub const TESS_SNAP_LIST: u32 = 2;
+const _: () = assert!(
+    TESS_SNAP_CREATE == tess_proto::ctl::snap_op::CREATE as u32
+        && TESS_SNAP_DELETE == tess_proto::ctl::snap_op::DELETE as u32
+        && TESS_SNAP_LIST == tess_proto::ctl::snap_op::LIST as u32
+);
+
+/// Decode a `SnapReq` (as [`tess_fileset_parse`]).
+///
+/// # Safety
+/// `blob` readable for `len`; outputs writable (`name` 64 bytes).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_snap_parse(
+    blob: *const u8,
+    len: usize,
+    path: *mut u8,
+    cap: usize,
+    name: *mut u8,
+    name_len: *mut usize,
+    op: *mut u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Ok(r) = tess_proto::ctl::SnapReq::from_slice(unsafe { slice(blob, len) }) else {
+        return TESS_EINVAL;
+    };
+    let p = &r.path.0;
+    if p.len() >= cap || path.is_null() || name.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract; `p.len() < cap`, names are at most 64.
+    unsafe {
+        core::ptr::copy_nonoverlapping(p.as_ptr(), path, p.len());
+        path.add(p.len()).write(0);
+        core::ptr::copy_nonoverlapping(r.name.0.as_ptr(), name, r.name.0.len());
+        put(name_len, r.name.0.len());
+        put(op, u32::from(r.op));
+    }
+    0
+}
+
+/// Create snapshot `name` (barrier token in `XW`); `*id` its id.
+///
+/// # Safety
+/// `f` live; `name` readable for `len`; `id` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_snapshot_create(
+    f: *mut tess_fs,
+    name: *const u8,
+    len: usize,
+    now: tess_ts,
+    id: *mut u64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(f), name) = (unsafe { fs(f) }, unsafe { slice(name, len) }) else {
+        return TESS_EINVAL;
+    };
+    // SAFETY: caller contract.
+    result(
+        f.fs().and_then(|x| x.snapshot_create(name, ts(now))),
+        |i| unsafe { put(id, i) },
+    )
+}
+
+/// One step of deleting snapshot `name`; `*done` once it is gone.
+///
+/// # Safety
+/// `f` live; `name` readable for `len`; `done` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_snapshot_delete_step(
+    f: *mut tess_fs,
+    name: *const u8,
+    len: usize,
+    done: *mut bool,
+) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(f), name) = (unsafe { fs(f) }, unsafe { slice(name, len) }) else {
+        return TESS_EINVAL;
+    };
+    // SAFETY: caller contract.
+    result(
+        f.fs().and_then(|x| x.snapshot_delete_step(name)),
+        |d| unsafe { put(done, d) },
+    )
+}
+
+/// Inode number of the root of snapshot `name` (`.snapshots/NAME`), or
+/// `-ENOENT`.
+///
+/// # Safety
+/// `f` live; `name` readable for `len`; `ino` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_snapshot_root(
+    f: *mut tess_fs,
+    name: *const u8,
+    len: usize,
+    ino: *mut u64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(f), name) = (unsafe { fs(f) }, unsafe { slice(name, len) }) else {
+        return TESS_EINVAL;
+    };
+    let id = f.fs.as_ref().and_then(Fs::geometry).and_then(|g| {
+        g.snaps
+            .iter()
+            .find(|s| s.name == name && s.state == tess_format::systab::snap_state::VALID)
+            .map(|s| s.id)
+    });
+    match id {
+        // SAFETY: caller contract.
+        Some(id) => unsafe {
+            put(ino, join_view(tess_core::fs::geo::sysino::ROOT, Some(id)));
+            0
+        },
+        None => -2,
+    }
+}
+
+/// The `i`-th valid snapshot: its name (64 bytes) and root inode number;
+/// `-ENOENT` past the last.
+///
+/// # Safety
+/// `f` live; `name` writable for 64 bytes; `len`, `ino` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_snapshot_at(
+    f: *mut tess_fs,
+    i: u32,
+    name: *mut u8,
+    len: *mut usize,
+    ino: *mut u64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    let Some(g) = f.fs.as_ref().and_then(Fs::geometry) else {
+        return -2;
+    };
+    let Some(s) = g
+        .snaps
+        .iter()
+        .filter(|s| s.state == tess_format::systab::snap_state::VALID)
+        .nth(i as usize)
+    else {
+        return -2;
+    };
+    if name.is_null() || s.name.len() > 64 {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract.
+    unsafe {
+        core::ptr::copy_nonoverlapping(s.name.as_ptr(), name, s.name.len());
+        put(len, s.name.len());
+        put(ino, join_view(tess_core::fs::geo::sysino::ROOT, Some(s.id)));
+    }
+    0
+}
+
+/// Encode the snapshot list into `out`; `*n` its length.
+///
+/// # Safety
+/// `f` live; `out` writable for `cap`; `n` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_snapshot_list(
+    f: *mut tess_fs,
+    out: *mut u8,
+    cap: usize,
+    n: *mut u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    match f.fs().and_then(|x| x.snapshots()) {
+        Ok(v) => {
+            let rep = tess_proto::ctl::SnapReply {
+                snaps: v
+                    .into_iter()
+                    .map(|s| tess_proto::ctl::SnapInfo {
+                        id: s.id,
+                        name: tess_proto::wire::Bytes(s.name),
+                        created_ns: s.created_ns,
+                        deleting: s.deleting,
+                        dead_blocks: s.dead_blocks,
+                    })
+                    .collect(),
+            };
             // SAFETY: caller contract.
             let len = unsafe { encode_out(&rep, out, cap) };
             if len < 0 {

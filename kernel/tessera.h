@@ -332,6 +332,11 @@ void tess_tok_put_mode(struct tess_sb *s, u32 key_type, u64 ino, u32 mode);
 int tess_pin_held(struct tess_sb *s, u32 kt, u64 ino, u32 mode, bool wait);
 /* A new MOUNT_PREPARE: live mounts of its file system take its policy. */
 void tess_prepare_changed(const void *blob, size_t len);
+/* Snapshots in the namespace (vfs/snap.c, §15.1). */
+bool tess_is_snap_ino(u64 ino);
+struct dentry *tess_snapdir_lookup(struct inode *dir, struct dentry *d);
+int tess_snapshot_op(struct tess_sb *s, u32 op, const u8 *name, size_t len,
+		     u8 *out, size_t cap, u32 *n);
 /* Free orphans nobody has open (mount, §9.3). */
 void tess_reclaim_orphans(struct tess_sb *s);
 /* Metadata token pinned and the mount locked, or an error. */

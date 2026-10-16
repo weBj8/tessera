@@ -380,23 +380,26 @@ impl Ctx<'_> {
         }
         let (a, exp) = self.snaptab()?;
         let mut epoch = 0;
-        let mut v: Vec<Snap> = Vec::new();
+        // By id (a map, not a slice sort: kernel stack frames).
+        let mut m: alloc::collections::BTreeMap<u64, Snap> = alloc::collections::BTreeMap::new();
         decode_table::<SnapshotEntry>(self.block(a, &exp)?, &mut |_, e| {
             if e.state == snap_state::META {
                 epoch = e.created_ns;
             } else {
-                v.push(Snap {
-                    id: e.id,
-                    slot: e.slot,
-                    state: e.state,
-                    created_ns: e.created_ns,
-                    name: name_of(&e.name),
-                });
+                m.insert(
+                    e.id,
+                    Snap {
+                        id: e.id,
+                        slot: e.slot,
+                        state: e.state,
+                        created_ns: e.created_ns,
+                        name: name_of(&e.name),
+                    },
+                );
             }
             Ok(())
         })?;
-        v.sort_unstable_by_key(|s| s.id);
-        Ok((epoch, v))
+        Ok((epoch, m.into_values().collect()))
     }
 
     fn write_snaps(&mut self, epoch: u64, v: &[Snap]) -> Result<(), FsError> {
@@ -518,6 +521,10 @@ impl Fs {
                 return Err(FsError::Busy);
             }
             let id = epoch + 1;
+            // Ids name snapshot inodes in the kernel (id << 48).
+            if id >= 1 << 15 {
+                return Err(FsError::NoSpace);
+            }
             v.push(Snap {
                 id,
                 slot,

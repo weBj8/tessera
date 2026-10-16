@@ -114,7 +114,8 @@ impl Fs {
         self.ready()?;
         let mut r = Report::default();
         let mut fixes = Vec::new();
-        let geo = self.geometry().ok_or(FsError::Stale)?.clone();
+        // Boxed: the kernel's stack frame limit.
+        let geo = alloc::boxed::Box::new(self.geometry().ok_or(FsError::Stale)?.clone());
         let mut need = Need(false);
         // 1. Inode maps: every inode in use.
         let mut inos: BTreeMap<u64, Ino> = BTreeMap::new();
@@ -310,16 +311,8 @@ impl Fs {
             }
         }
         let mut refs: BTreeMap<(u32, u64), u64> = BTreeMap::new();
-        // Blocks only snapshots hold: their dead lists (§15.1).
         let mut lists = lists;
-        for s in geo.snaps.clone() {
-            let sh = super::snap::shadow_ino(s.slot);
-            let v = self.dead_blocks(s.slot)?;
-            lists
-                .entry(sh | 1 << 63)
-                .or_default()
-                .extend(v.into_iter().map(|a| (a, 0)));
-        }
+        self.add_dead_lists(&geo, &mut lists)?;
         for (ino, list) in lists {
             for (a, _) in list {
                 let b = match geo.addr_block(a) {
@@ -369,91 +362,12 @@ impl Fs {
             ));
         }
         // 5. Quota usage (§17.2 `tess quota check`): recount per owner.
-        let quota = self.run(|c| Ok(c.inode(sysino::QUOTA_USER).is_ok()))?;
-        let mut users: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
-        let mut groups: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
-        let mut fsets: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
-        let sub = geo.sub_size();
-        for (&ino, i) in &inos {
-            if ino < sysino::FIRST_USER {
-                continue;
-            }
-            for (m, id) in [
-                (&mut users, i.d.uid),
-                (&mut groups, i.d.gid),
-                (&mut fsets, i.d.fileset),
-            ] {
-                let e = m.entry(id).or_default();
-                e.0 += i.d.nsub * sub;
-                e.1 += 1;
-            }
-        }
-        let (mut bad_users, mut bad_groups, mut bad_fsets) = (false, false, false);
-        if quota {
-            for (k, want, bad) in [
-                (0u8, &users, &mut bad_users),
-                (1, &groups, &mut bad_groups),
-                (2, &fsets, &mut bad_fsets),
-            ] {
-                let have = self.recorded_usage(k)?;
-                if have != *want {
-                    let n = want
-                        .iter()
-                        .filter(|(id, u)| have.get(id) != Some(u))
-                        .count()
-                        + have.keys().filter(|id| !want.contains_key(id)).count();
-                    let kn = match k {
-                        0 => "user",
-                        1 => "group",
-                        _ => "fileset",
-                    };
-                    r.problems.push(format!(
-                        "{kn} quota usage differs from the inodes for {n} ids"
-                    ));
-                    quota_details(&mut r.problems, kn, &have, want);
-                    *bad = true;
-                }
-            }
-        }
+        let [bad_users, bad_groups, bad_fsets] = self.check_quota_usage(&inos, &geo, &mut r)?;
         // 6. Repairs, each its own transaction.
         if repair {
-            for f in fixes {
-                match f {
-                    Fix::MapFree(ino) => self.run(|c| c.set_ino_state(ino, InoState::Free))?,
-                    Fix::Nlink(ino, d) => self.run(|c| c.put_inode(ino, &d))?,
-                    Fix::MarkUsed(disk, b) => self.run(|c| c.mark_used(geo.block_addr(disk, b)))?,
-                    Fix::FreeBlock(disk, b) => {
-                        self.run(|c| c.free_block(geo.block_addr(disk, b)))?
-                    }
-                    Fix::FreeInode(ino, mut d) => {
-                        d.nlink = 0;
-                        self.run(|c| c.put_inode(ino, &d))?;
-                        self.free_inode(ino)?;
-                    }
-                }
-                r.repaired += 1;
-            }
+            r.repaired += self.apply_fixes(fixes, &geo)?;
             // Recount after the repairs (freed inodes released usage).
-            for (k, bad) in [(0u8, bad_users), (1, bad_groups), (2, bad_fsets)] {
-                if bad {
-                    let mut fresh: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
-                    for (&ino, i) in &inos {
-                        if ino < sysino::FIRST_USER || self.run(|c| c.raw_inode(ino))?.is_none() {
-                            continue;
-                        }
-                        let id = match k {
-                            0 => i.d.uid,
-                            1 => i.d.gid,
-                            _ => i.d.fileset,
-                        };
-                        let d = self.run(|c| c.inode(ino))?;
-                        let e = fresh.entry(id).or_default();
-                        e.0 += d.nsub * sub;
-                        e.1 += 1;
-                    }
-                    r.repaired += self.rewrite_quota(k, &fresh)?;
-                }
-            }
+            r.repaired += self.recount_quota(&inos, &geo, [bad_users, bad_groups, bad_fsets])?;
             self.sync()?;
         }
         Ok(r)
@@ -584,5 +498,139 @@ fn quota_details(
         out.push(format!(
             "  {kn} {id}: recorded {hb} bytes {hi} inodes, inodes hold {wb} bytes {wi} inodes"
         ));
+    }
+}
+
+impl Fs {
+    /// Blocks only snapshots hold: their dead lists (§15.1), as reference
+    /// lists of pseudo owners. Out of line: keeps `fsck_pass` small.
+    #[inline(never)]
+    fn add_dead_lists(
+        &mut self,
+        geo: &super::geo::Geometry,
+        lists: &mut BTreeMap<u64, Vec<(tess_format::addr::DiskAddr, u8)>>,
+    ) -> Result<(), FsError> {
+        for s in &geo.snaps {
+            let sh = super::snap::shadow_ino(s.slot);
+            let v = self.dead_blocks(s.slot)?;
+            lists
+                .entry(sh | 1 << 63)
+                .or_default()
+                .extend(v.into_iter().map(|a| (a, 0)));
+        }
+        Ok(())
+    }
+}
+
+impl Fs {
+    /// Step 5 of the check: recount quota usage per user, group and
+    /// fileset and compare it with the ledgers; which kinds differ. Out of
+    /// line: keeps `fsck_pass` small.
+    #[inline(never)]
+    fn check_quota_usage(
+        &mut self,
+        inos: &BTreeMap<u64, Ino>,
+        geo: &super::geo::Geometry,
+        r: &mut Report,
+    ) -> Result<[bool; 3], FsError> {
+        let quota = self.run(|c| Ok(c.inode(sysino::QUOTA_USER).is_ok()))?;
+        let mut maps: [BTreeMap<u32, (u64, u64)>; 3] = Default::default();
+        let sub = geo.sub_size();
+        for (&ino, i) in inos {
+            if ino < sysino::FIRST_USER {
+                continue;
+            }
+            for (m, id) in maps.iter_mut().zip([i.d.uid, i.d.gid, i.d.fileset]) {
+                let e = m.entry(id).or_default();
+                e.0 += i.d.nsub * sub;
+                e.1 += 1;
+            }
+        }
+        let mut bad = [false; 3];
+        if !quota {
+            return Ok(bad);
+        }
+        for ((k, want), b) in (0u8..).zip(maps.iter()).zip(bad.iter_mut()) {
+            let have = self.recorded_usage(k)?;
+            if have != *want {
+                let n = want
+                    .iter()
+                    .filter(|(id, u)| have.get(id) != Some(u))
+                    .count()
+                    + have.keys().filter(|id| !want.contains_key(id)).count();
+                let kn = match k {
+                    0 => "user",
+                    1 => "group",
+                    _ => "fileset",
+                };
+                r.problems.push(format!(
+                    "{kn} quota usage differs from the inodes for {n} ids"
+                ));
+                quota_details(&mut r.problems, kn, &have, want);
+                *b = true;
+            }
+        }
+        Ok(bad)
+    }
+}
+
+impl Fs {
+    /// Rewrite the ledgers of the quota kinds in `bad` from a recount
+    /// after the repairs; returns the ids fixed. Out of line: keeps
+    /// `fsck_pass` small.
+    #[inline(never)]
+    fn recount_quota(
+        &mut self,
+        inos: &BTreeMap<u64, Ino>,
+        geo: &super::geo::Geometry,
+        bad: [bool; 3],
+    ) -> Result<u64, FsError> {
+        let mut fixed = 0;
+        for (k, bad) in (0u8..).zip(bad) {
+            if !bad {
+                continue;
+            }
+            let mut fresh: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+            for (&ino, i) in inos {
+                if ino < sysino::FIRST_USER || self.run(|c| c.raw_inode(ino))?.is_none() {
+                    continue;
+                }
+                let id = match k {
+                    0 => i.d.uid,
+                    1 => i.d.gid,
+                    _ => i.d.fileset,
+                };
+                let d = self.run(|c| c.inode(ino))?;
+                let e = fresh.entry(id).or_default();
+                e.0 += d.nsub * geo.sub_size();
+                e.1 += 1;
+            }
+            fixed += self.rewrite_quota(k, &fresh)?;
+        }
+        Ok(fixed)
+    }
+}
+
+impl Fs {
+    /// Apply the repairs, each its own transaction; returns how many.
+    /// Out of line: keeps `fsck_pass` small.
+    #[inline(never)]
+    fn apply_fixes(&mut self, fixes: Vec<Fix>, geo: &super::geo::Geometry) -> Result<u64, FsError> {
+        let mut n = 0;
+        for f in fixes {
+            match f {
+                Fix::MapFree(ino) => self.run(|c| c.set_ino_state(ino, InoState::Free))?,
+                Fix::Nlink(ino, d) => self.run(|c| c.put_inode(ino, &d))?,
+                Fix::MarkUsed(disk, b) => self.run(|c| c.mark_used(geo.block_addr(disk, b)))?,
+                Fix::FreeBlock(disk, b) => self.run(|c| c.free_block(geo.block_addr(disk, b)))?,
+                Fix::FreeInode(ino, mut d) => {
+                    d.nlink = 0;
+                    self.run(|c| c.put_inode(ino, &d))?;
+                    self.free_inode(ino)?;
+                }
+            }
+            n += 1;
+        }
+        Ok(n)
     }
 }

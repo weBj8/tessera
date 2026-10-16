@@ -220,6 +220,8 @@
 
 #define TESS_IO_FLUSH 4
 
+#define TESS_IO_COPY 5
+
 #define TESS_SET_MODE 1
 
 #define TESS_SET_UID 2
@@ -239,6 +241,13 @@
  * `SetAttr::truncate`).
  */
 #define TESS_SET_TRUNC 128
+
+/**
+ * Inode numbers of snapshot files (§15.1): `snapshot id << 48 | ino`.
+ * An id names one snapshot forever (slots are reused), so a cached
+ * inode of a deleted snapshot goes stale.
+ */
+#define TESS_SNAP_SHIFT 48
 
 /**
  * [`tess_fs_rename`] replaced an existing inode (distinct from
@@ -306,6 +315,15 @@
 #define TESS_FSET_OF 3
 
 /**
+ * `SnapReq.op` values.
+ */
+#define TESS_SNAP_CREATE 0
+
+#define TESS_SNAP_DELETE 1
+
+#define TESS_SNAP_LIST 2
+
+/**
  * Opaque mounted file system.
  */
 struct tess_fs;
@@ -365,6 +383,11 @@ struct tess_io {
   uint64_t off;
   uint64_t len;
   const uint8_t *data;
+  /**
+   * Source of a `TESS_IO_COPY`.
+   */
+  uint32_t src_disk;
+  uint64_t src_off;
 };
 
 struct tess_attr {
@@ -1779,6 +1802,73 @@ int32_t tess_fs_fileset(struct tess_fs *f,
                         uint8_t *out,
                         size_t cap,
                         uint32_t *n);
+
+/**
+ * Decode a `SnapReq` (as [`tess_fileset_parse`]).
+ *
+ * # Safety
+ * `blob` readable for `len`; outputs writable (`name` 64 bytes).
+ */
+int32_t tess_snap_parse(const uint8_t *blob,
+                        size_t len,
+                        uint8_t *path,
+                        size_t cap,
+                        uint8_t *name,
+                        size_t *name_len,
+                        uint32_t *op);
+
+/**
+ * Create snapshot `name` (barrier token in `XW`); `*id` its id.
+ *
+ * # Safety
+ * `f` live; `name` readable for `len`; `id` writable.
+ */
+int32_t tess_fs_snapshot_create(struct tess_fs *f,
+                                const uint8_t *name,
+                                size_t len,
+                                struct tess_ts now,
+                                uint64_t *id);
+
+/**
+ * One step of deleting snapshot `name`; `*done` once it is gone.
+ *
+ * # Safety
+ * `f` live; `name` readable for `len`; `done` writable.
+ */
+int32_t tess_fs_snapshot_delete_step(struct tess_fs *f,
+                                     const uint8_t *name,
+                                     size_t len,
+                                     bool *done);
+
+/**
+ * Inode number of the root of snapshot `name` (`.snapshots/NAME`), or
+ * `-ENOENT`.
+ *
+ * # Safety
+ * `f` live; `name` readable for `len`; `ino` writable.
+ */
+int32_t tess_fs_snapshot_root(struct tess_fs *f, const uint8_t *name, size_t len, uint64_t *ino);
+
+/**
+ * The `i`-th valid snapshot: its name (64 bytes) and root inode number;
+ * `-ENOENT` past the last.
+ *
+ * # Safety
+ * `f` live; `name` writable for 64 bytes; `len`, `ino` writable.
+ */
+int32_t tess_fs_snapshot_at(struct tess_fs *f,
+                            uint32_t i,
+                            uint8_t *name,
+                            size_t *len,
+                            uint64_t *ino);
+
+/**
+ * Encode the snapshot list into `out`; `*n` its length.
+ *
+ * # Safety
+ * `f` live; `out` writable for `cap`; `n` writable.
+ */
+int32_t tess_fs_snapshot_list(struct tess_fs *f, uint8_t *out, size_t cap, uint32_t *n);
 
 #if defined(TESS_KERNEL)
 /**

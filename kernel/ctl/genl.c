@@ -34,6 +34,7 @@ enum {
 	TESS_CMD_JOB_STEP,
 	TESS_CMD_DISK_STATE,
 	TESS_CMD_FILESET,
+	TESS_CMD_SNAPSHOT,
 };
 
 enum {
@@ -304,6 +305,49 @@ static int tess_fileset_cmd(struct sk_buff *skb, struct genl_info *info)
 		atomic_long_inc(&s->meta_gen);
 	if (!err)
 		err = reply_blob(info, TESS_CMD_FILESET, out, n);
+put:
+	path_put(&path);
+free:
+	kfree(out);
+	kfree(path_s);
+	return err;
+}
+
+/* Snapshots (§15.1) of the file system mounted at a path. */
+static int tess_snapshot_cmd(struct sk_buff *skb, struct genl_info *info)
+{
+	struct nlattr *a = info->attrs[TESS_A_BLOB];
+	char *path_s, name[64];
+	struct path path;
+	struct inode *inode;
+	size_t name_len;
+	u32 op, n = 0;
+	u8 *out;
+	int err;
+
+	if (!a)
+		return -EINVAL;
+	path_s = kmalloc(TESS_MAX_POOL_PATH + 1, GFP_KERNEL);
+	out = kmalloc(TESS_STATUS_MAX, GFP_KERNEL);
+	if (!path_s || !out) {
+		err = -ENOMEM;
+		goto free;
+	}
+	err = tess_snap_parse(nla_data(a), nla_len(a), path_s,
+			      TESS_MAX_POOL_PATH + 1, name, &name_len, &op);
+	if (!err)
+		err = kern_path(path_s, LOOKUP_FOLLOW, &path);
+	if (err)
+		goto free;
+	inode = d_inode(path.dentry);
+	if (inode->i_sb->s_type != &tess_fs_type) {
+		err = -EXDEV;
+		goto put;
+	}
+	err = tess_snapshot_op(TESS_SB(inode->i_sb), op, (u8 *)name, name_len,
+			       out, TESS_STATUS_MAX, &n);
+	if (!err)
+		err = reply_blob(info, TESS_CMD_SNAPSHOT, out, n);
 put:
 	path_put(&path);
 free:
@@ -849,6 +893,11 @@ static const struct genl_small_ops tess_ops[] = {
 		.doit = tess_fileset_cmd,
 		.flags = GENL_ADMIN_PERM,
 	},
+	{
+		.cmd = TESS_CMD_SNAPSHOT,
+		.doit = tess_snapshot_cmd,
+		.flags = GENL_ADMIN_PERM,
+	},
 };
 
 static struct genl_family tess_family = {
@@ -863,7 +912,7 @@ static struct genl_family tess_family = {
 	.parallel_ops = true,
 	.small_ops = tess_ops,
 	.n_small_ops = ARRAY_SIZE(tess_ops),
-	.resv_start_op = TESS_CMD_FILESET + 1,
+	.resv_start_op = TESS_CMD_SNAPSHOT + 1,
 };
 
 int tess_genl_init(void)

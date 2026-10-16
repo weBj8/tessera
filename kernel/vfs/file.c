@@ -412,6 +412,9 @@ out:
  */
 static int range_get(struct inode *inode, u32 mode)
 {
+	/* Snapshot data never changes: no token. */
+	if (tess_is_snap_ino(inode->i_ino))
+		return mode == TESS_MODE_RO ? 0 : -EROFS;
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 	int err;
 
@@ -964,8 +967,10 @@ static int tess_file_open(struct inode *inode, struct file *file)
 	if (!tf)
 		return -ENOMEM;
 	spin_lock_init(&tf->pat.lock);
-	err = tess_pin_held(TESS_SB(inode->i_sb), TESS_KEY_OPEN, inode->i_ino,
-			    TESS_MODE_RO, true);
+	/* Snapshot files are never freed: no Open token. */
+	err = tess_is_snap_ino(inode->i_ino) ? 0 :
+		tess_pin_held(TESS_SB(inode->i_sb), TESS_KEY_OPEN,
+			      inode->i_ino, TESS_MODE_RO, true);
 	if (err) {
 		kfree(tf);
 		return err;

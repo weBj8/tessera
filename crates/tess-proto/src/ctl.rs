@@ -50,6 +50,7 @@ pub mod genl {
     pub const CMD_JOB_STEP: u8 = 15;
     pub const CMD_DISK_STATE: u8 = 16;
     pub const CMD_FILESET: u8 = 17;
+    pub const CMD_SNAPSHOT: u8 = 18;
     /// The single attribute carrying a Wire-encoded body.
     pub const ATTR_BLOB: u16 = 1;
 }
@@ -660,6 +661,58 @@ pub struct FilesetInfo {
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
 pub struct FilesetReply {
     pub filesets: Vec<FilesetInfo>,
+}
+
+/// `SnapReq.op` values (§15.1).
+pub mod snap_op {
+    pub const CREATE: u8 = 0;
+    pub const DELETE: u8 = 1;
+    pub const LIST: u8 = 2;
+}
+
+/// A snapshot request about the file system mounted at `path` on this
+/// node (`SNAPSHOT`, §15.1).
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+#[wire(check)]
+pub struct SnapReq {
+    pub path: Bytes,
+    pub op: u8,
+    pub name: Bytes,
+}
+
+impl SnapReq {
+    pub fn check(&self) -> Result<(), WireError> {
+        let p = &self.path.0;
+        if p.is_empty()
+            || p.len() > MAX_POOL_PATH
+            || p.contains(&0)
+            || self.op > snap_op::LIST
+            || self.name.0.len() > 64
+            || self.name.0.contains(&0)
+        {
+            return Err(WireError::Invalid);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct SnapInfo {
+    pub id: u64,
+    pub name: Bytes,
+    pub created_ns: u64,
+    pub deleting: bool,
+    /// Blocks only this snapshot holds (its dead list).
+    pub dead_blocks: u64,
+}
+
+/// Reply to `SNAPSHOT`.
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct SnapReply {
+    pub snaps: Vec<SnapInfo>,
 }
 
 /// `PoolReq.op` values.

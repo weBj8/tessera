@@ -67,6 +67,8 @@ static int tess_update_time(struct inode *inode, enum fs_update_time type,
 	struct tess_attr a;
 	int err;
 
+	if (tess_is_snap_ino(inode->i_ino))
+		return 0;	/* read-only: no access times either */
 	if (type != FS_UPD_ATIME)
 		return generic_update_time(inode, type, flags);
 	if (flags & IOCB_NOWAIT)
@@ -116,6 +118,9 @@ struct inode *tess_iget(struct super_block *sb, const struct tess_attr *a)
 		return inode;
 	}
 	tess_inode_set_attr(inode, a);
+	/* Snapshot files are read-only (§15.1). */
+	if (tess_is_snap_ino(a->ino))
+		inode->i_flags |= S_IMMUTABLE | S_NOATIME | S_NOCMTIME;
 	switch (a->mode & S_IFMT) {
 	case S_IFDIR:
 		inode->i_op = &tess_dir_iops;
@@ -180,6 +185,9 @@ static struct dentry *tess_lookup(struct inode *dir, struct dentry *d,
 
 	if (d->d_name.len > 255)
 		return ERR_PTR(-ENAMETOOLONG);
+	inode = (struct inode *)tess_snapdir_lookup(dir, d);
+	if (inode)
+		return (struct dentry *)inode;
 	err = tess_meta_begin(s, TESS_MODE_RO);
 	if (err)
 		return ERR_PTR(err);
@@ -661,9 +669,9 @@ static int tess_getattr(struct mnt_idmap *idmap, const struct path *path,
 }
 
 /* Persist the in-memory size and times (buffered writes change them). */
-int tess_write_inode(struct inode *inode, struct writeback_control *wbc)
+static int tess_write_inode_live(struct tess_sb *s, struct inode *inode,
+				 struct writeback_control *wbc)
 {
-	struct tess_sb *s = TESS_SB(inode->i_sb);
 	struct tess_setattr sa = {
 		.valid = TESS_SET_SIZE | TESS_SET_MTIME | TESS_SET_CTIME,
 		.size = i_size_read(inode),
@@ -689,6 +697,16 @@ int tess_write_inode(struct inode *inode, struct writeback_control *wbc)
 		inode->i_blocks = a.blocks;
 	return err;
 }
+
+int tess_write_inode(struct inode *inode, struct writeback_control *wbc)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+
+	if (tess_is_snap_ino(inode->i_ino))
+		return 0;
+	return tess_write_inode_live(s, inode, wbc);
+}
+
 
 /*
  * Free orphan `ino` of generation `gen` (0: any) if no node has it open:
@@ -734,7 +752,8 @@ void tess_evict_inode(struct inode *inode)
 
 	truncate_inode_pages_final(&inode->i_data);
 	clear_inode(inode);
-	if (inode->i_nlink || !s || READ_ONCE(s->expelled))
+	if (inode->i_nlink || !s || READ_ONCE(s->expelled) ||
+	    tess_is_snap_ino(inode->i_ino))
 		return;
 	err = tess_free_orphan(s, inode->i_ino, inode->i_generation);
 	if (err < 0)

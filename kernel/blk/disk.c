@@ -346,6 +346,22 @@ int tess_drain(struct tess_sb *s)
 		case TESS_IO_FLUSH:
 			e = tess_disk_flush(s, io.disk);
 			break;
+		case TESS_IO_COPY: {
+			/* Copy-on-write of a block shared with a snapshot. */
+			void *buf = kvmalloc(io.len, GFP_NOIO);
+
+			if (!buf) {
+				e = -ENOMEM;
+				break;
+			}
+			e = tess_disk_rw(s, io.src_disk, io.src_off, buf, io.len,
+					 false);
+			if (!e)
+				e = tess_disk_rw(s, io.disk, io.off, buf, io.len,
+						 true);
+			kvfree(buf);
+			break;
+		}
 		default:
 			e = -EINVAL;
 		}
