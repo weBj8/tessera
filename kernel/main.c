@@ -34,6 +34,11 @@ void tess_kfree(uint8_t *p)
 	kvfree(p);
 }
 
+void tess_rust_log(const uint8_t *msg, size_t len)
+{
+	pr_info("tessera: %.*s\n", (int)len, msg);
+}
+
 void tess_rust_panic(const uint8_t *msg, size_t len)
 {
 	pr_emerg("tessera: rust panic at %.*s\n", (int)len, msg);

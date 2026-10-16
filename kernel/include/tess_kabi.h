@@ -1890,6 +1890,10 @@ extern void tess_kfree(uint8_t *p);
 extern void tess_rust_panic(const uint8_t *msg, size_t len);
 #endif
 
+#if defined(TESS_KERNEL)
+extern void tess_rust_log(const uint8_t *msg, size_t len);
+#endif
+
 /**
  * Replace the disks this node serves (Wire-encoded [`ServeNsds`]).
  *

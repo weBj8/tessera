@@ -334,6 +334,7 @@ int tess_pin_held(struct tess_sb *s, u32 kt, u64 ino, u32 mode, bool wait);
 void tess_prepare_changed(const void *blob, size_t len);
 /* Snapshots in the namespace (vfs/snap.c, §15.1). */
 bool tess_is_snap_ino(u64 ino);
+bool tess_is_snapdir_ino(u64 ino);
 bool tess_is_snapdir(struct inode *dir, struct dentry *d);
 int tess_snapdir_revalidate(struct inode *dir, const struct qstr *name,
 			    struct dentry *d);

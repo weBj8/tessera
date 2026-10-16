@@ -12,6 +12,13 @@ unsafe extern "C" {
     /// which does not know this symbol is noreturn, sees a terminated
     /// function on the Rust side.
     fn tess_rust_panic(msg: *const u8, len: usize);
+    fn tess_rust_log(msg: *const u8, len: usize);
+}
+
+/// Log a line (debugging aid).
+pub fn klog(s: &str) {
+    // SAFETY: plain C call on a valid slice.
+    unsafe { tess_rust_log(s.as_ptr(), s.len()) }
 }
 
 struct KernelAlloc;

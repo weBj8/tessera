@@ -25,6 +25,11 @@ bool tess_is_snap_ino(u64 ino)
 	return ino >> TESS_SNAP_SHIFT || ino == TESS_SNAPDIR_INO;
 }
 
+bool tess_is_snapdir_ino(u64 ino)
+{
+	return ino == TESS_SNAPDIR_INO;
+}
+
 static struct dentry *snapdir_lookup(struct inode *dir, struct dentry *d,
 				     unsigned int flags)
 {

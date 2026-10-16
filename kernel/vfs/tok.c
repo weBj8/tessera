@@ -423,7 +423,7 @@ static int tess_d_revalidate(struct inode *dir, const struct qstr *name,
 		return 1;
 	if (flags & LOOKUP_RCU)
 		return -ECHILD;
-	if (tess_is_snap_ino(dir->i_ino) && !(dir->i_ino >> TESS_SNAP_SHIFT))
+	if (tess_is_snapdir_ino(dir->i_ino))
 		return tess_snapdir_revalidate(dir, name, d);
 	err = tess_meta_begin(s, TESS_MODE_RO);
 	if (err)

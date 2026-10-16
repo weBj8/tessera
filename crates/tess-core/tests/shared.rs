@@ -785,6 +785,25 @@ fn snapshot_harness_sequence() {
     }
     c.unlink(2, dir, "gone", false).unwrap();
     c.op(2, |x| x.create(dir, b"new", fmode, now())).unwrap();
+    // Access times of the live root and directory (ls on every node).
+    for i in 0..3 {
+        for ino in [ROOT, dir] {
+            c.op(i, |x| {
+                x.setattr(
+                    ino,
+                    tess_core::fs::SetAttr {
+                        atime: Some(Ts {
+                            sec: 200 + i as i64,
+                            nsec: 0,
+                        }),
+                        ..Default::default()
+                    },
+                    now(),
+                )
+            })
+            .unwrap();
+        }
+    }
     c.op(2, |x| x.sync()).unwrap();
     let sid = c.nodes[1].as_ref().unwrap().snapshot_id(b"s1").unwrap();
     for i in 0..3 {
