@@ -560,6 +560,7 @@ static int tess_setattr(struct mnt_idmap *idmap, struct dentry *d,
 	struct tess_setattr sa = { 0 };
 	struct tess_attr a;
 	bool range = (ia->ia_valid & ATTR_SIZE) && S_ISREG(inode->i_mode);
+	bool shrink = false;
 	int err;
 
 	err = setattr_prepare(idmap, d, ia);
@@ -571,9 +572,14 @@ static int tess_setattr(struct mnt_idmap *idmap, struct dentry *d,
 			return err;
 		/* Write back dirty data first so it cannot land past the new end. */
 		err = filemap_write_and_wait(inode->i_mapping);
+		if (!err && !READ_ONCE(TESS_I(inode)->size_valid))
+			err = tess_refresh(inode);
 		if (err)
 			goto out;
-		sa.valid |= TESS_SET_SIZE | TESS_SET_TRUNC;
+		/* Only a shrink frees blocks: blocks past a grown size are
+		 * preallocated (FALLOC_FL_KEEP_SIZE) and stay. */
+		shrink = ia->ia_size < i_size_read(inode);
+		sa.valid |= TESS_SET_SIZE | (shrink ? TESS_SET_TRUNC : 0);
 		sa.size = ia->ia_size;
 	}
 	if (ia->ia_valid & ATTR_MODE) {
@@ -605,7 +611,7 @@ static int tess_setattr(struct mnt_idmap *idmap, struct dentry *d,
 		goto out;
 	/* Shrinking: free the blocks past the new end in bounded steps
 	 * first (a crash meanwhile leaves holes inside the old size). */
-	if (range)
+	if (shrink)
 		err = tess_trim(s, inode->i_ino,
 				DIV_ROUND_UP(ia->ia_size, s->block_size));
 	if (!err)

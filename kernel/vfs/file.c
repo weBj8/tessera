@@ -953,7 +953,31 @@ free:
 	return err < 0 ? err : 0;
 }
 
+/*
+ * FIBMAP: the "physical block" of logical block `block` (in i_blkbits
+ * units), from the fiemap address disk << 48 | byte offset; 0 for a hole
+ * or a preallocated block (it reads as zeroes).
+ */
+static sector_t tess_bmap(struct address_space *mapping, sector_t block)
+{
+	struct inode *inode = mapping->host;
+	loff_t pos = (loff_t)block << inode->i_blkbits;
+	u64 off;
+	u32 disk;
+
+	if (pos >= i_size_read(inode) || range_get(inode, TESS_MODE_RO))
+		return 0;
+	if (filemap_write_and_wait(mapping) ||
+	    tess_map(inode, pos, false, &disk, &off))
+		disk = 0;
+	tess_tok_put(TESS_SB(inode->i_sb), TESS_KEY_RANGE, inode->i_ino);
+	if (!disk)
+		return 0;
+	return ((u64)disk << 48 | off) >> inode->i_blkbits;
+}
+
 const struct address_space_operations tess_aops = {
+	.bmap = tess_bmap,
 	.read_folio = tess_read_folio,
 	.readahead = tess_readahead,
 	.writepages = tess_writepages,
