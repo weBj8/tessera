@@ -167,6 +167,30 @@ impl Net {
     }
 }
 
+/// A module stays in the cluster and node id it joined (G12).
+#[test]
+fn a_module_joins_one_cluster_only() {
+    let mut net = Net::new(2, 100);
+    net.install(2, 1);
+    let mut other = view(2, 5, 1);
+    other.cluster_id = [8; 16];
+    assert_eq!(
+        net.nodes[0].node_mut().set_membership(other, net.now),
+        Err(tess_proto::types::TessErr::Denied)
+    );
+    assert_eq!(
+        net.nodes[0]
+            .node_mut()
+            .set_membership(view(2, 5, 2), net.now),
+        Err(tess_proto::types::TessErr::Denied)
+    );
+    assert_eq!(net.nodes[0].node().status().cluster_id, [7; 16]);
+    net.nodes[0]
+        .node_mut()
+        .set_membership(view(2, 5, 1), net.now)
+        .unwrap();
+}
+
 /// The peer timeout and ping interval come from the view (G11): with a
 /// 20 s timeout a frozen peer is still up after 6 s, down after 21 s.
 #[test]
@@ -181,9 +205,7 @@ fn transport_timing_follows_the_view() {
     net.pump();
     assert!(net.all_up());
     net.frozen[1] = true;
-    let up = |net: &Net| {
-        net.nodes[0].node().status().peers[0].state == PeerState::Up
-    };
+    let up = |net: &Net| net.nodes[0].node().status().peers[0].state == PeerState::Up;
     for _ in 0..6 {
         net.advance(1_000_000_000);
     }

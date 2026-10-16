@@ -244,7 +244,12 @@ impl Node {
                 v.peer_timeout_ms = m.peer_timeout_ms;
                 return Ok(());
             }
-            if m.epoch <= v.epoch || m.local != v.local || m.cluster_id != v.cluster_id {
+            // One cluster and one node id per host (G12): the module stays
+            // in the cluster it joined until it is reloaded.
+            if m.cluster_id != v.cluster_id || m.local != v.local {
+                return Err(TessErr::Denied);
+            }
+            if m.epoch <= v.epoch {
                 return Err(TessErr::StaleEpoch);
             }
         }
@@ -578,6 +583,7 @@ impl Node {
 
     pub fn status(&self) -> NodeStatus {
         NodeStatus {
+            cluster_id: self.view.as_ref().map_or([0; 16], |v| v.cluster_id),
             boot_id: self.boot_id,
             epoch: self.epoch(),
             local: self.local().unwrap_or(0),

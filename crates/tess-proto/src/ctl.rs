@@ -157,6 +157,8 @@ pub struct NodeStatus {
     pub epoch: u64,
     pub local: NodeId,
     pub peers: Vec<PeerStatus>,
+    /// The cluster the module joined (zero until the first membership).
+    pub cluster_id: [u8; 16],
 }
 
 /// Counters of one mount (`METRICS`, §21.1). Monotonic unless noted.

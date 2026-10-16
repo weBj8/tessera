@@ -31,7 +31,6 @@ Format: `ID` · area · what is missing or wrong → what the design requires (�
 
 ### Kernel module
 
-- **G12** · singleton: one global `struct tess_module tm` per host, so a host can belong to only one cluster. That matches the design, but nothing enforces it or reports it clearly.
 - **G13** · panic: a Rust panic calls `BUG()`. Required: panics never happen on data-dependent paths (enforced by lints today). Any remaining panic should become a FS-level panic/withdraw rather than a host crash (§E.4).
 - **G14** · objtool: the build prints a benign "unexpected end of section" warning for `alloc::alloc::handle_alloc_error`. Fix by providing our own `alloc_error_handler` path, or by teaching the build which Rust symbols are noreturn.
 - **G15** · status RPC: `STATS_GET` copies the status into a fixed 64 KiB buffer, and the membership blob is limited by the 16-bit netlink attribute length (~64 KiB, about 3k members). Large clusters need chunked or dump-style genetlink replies.

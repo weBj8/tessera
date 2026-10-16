@@ -1248,10 +1248,11 @@ fn run(cli: Cli) -> Res {
         Cmd::Node(NodeCmd::Status) => {
             let st = Module::open()?.status()?;
             println!(
-                "node {} epoch {} boot {}",
+                "node {} epoch {} boot {} cluster {}",
                 st.local,
                 st.epoch,
-                hex(&st.boot_id)
+                hex(&st.boot_id),
+                hex(&st.cluster_id)
             );
             println!(
                 "{:>4}  {:<10} {:>5}  {:>10}  BOOT",

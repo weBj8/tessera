@@ -401,6 +401,17 @@ fn push_module(
         }
         let mut view = cfg.membership(me)?;
         view.auth_key = key;
+        if st.epoch != 0 && (st.cluster_id != view.cluster_id || st.local != me) {
+            // One cluster per host (G12): the module keeps the cluster and
+            // node id it joined until it is unloaded.
+            return Err(format!(
+                "the tessera module belongs to cluster {} as node {}, this daemon to cluster {} as node {me}: unmount everything and reload the module (rmmod tessera)",
+                crate::config::hex(&st.cluster_id),
+                st.local,
+                crate::config::hex(&view.cluster_id)
+            )
+            .into());
+        }
         module.set_membership(&view)?;
         *pushed_key = key;
         eprintln!(

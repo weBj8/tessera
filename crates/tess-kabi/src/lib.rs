@@ -327,6 +327,8 @@ pub unsafe extern "C" fn tess_node_set_membership(
             0
         }
         Err(TessErr::StaleEpoch) => TESS_ESTALE,
+        // Another cluster or node id than the one the module joined.
+        Err(TessErr::Denied) => -17,
         Err(_) => TESS_EINVAL,
     }
 }
