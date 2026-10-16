@@ -97,6 +97,10 @@ pub struct Membership {
     pub members: Vec<Member>,
     /// Cluster key for authenticated transport (§20.2); all zero: none.
     pub auth_key: [u8; 32],
+    /// Ping interval of idle peers and dial retry interval, ms (0: 1000).
+    pub ping_ms: u32,
+    /// A peer silent this long is down, ms (0: 5000) (§11.3).
+    pub peer_timeout_ms: u32,
 }
 
 impl Membership {

@@ -44,6 +44,8 @@ fn view(n: u32, epoch: u64, local: u32) -> Membership {
 fn view_k(n: u32, epoch: u64, local: u32, auth_key: [u8; 32]) -> Membership {
     Membership {
         auth_key,
+        ping_ms: 0,
+        peer_timeout_ms: 0,
         cluster_id: [7; 16],
         epoch,
         local,
@@ -163,6 +165,33 @@ impl Net {
                 && s.peers.iter().all(|p| p.state == PeerState::Up)
         })
     }
+}
+
+/// The peer timeout and ping interval come from the view (G11): with a
+/// 20 s timeout a frozen peer is still up after 6 s, down after 21 s.
+#[test]
+fn transport_timing_follows_the_view() {
+    let mut net = Net::new(2, 100);
+    for i in 0..2 {
+        let mut v = view(2, 1, i as u32 + 1);
+        v.ping_ms = 2_000;
+        v.peer_timeout_ms = 20_000;
+        net.nodes[i].node_mut().set_membership(v, net.now).unwrap();
+    }
+    net.pump();
+    assert!(net.all_up());
+    net.frozen[1] = true;
+    let up = |net: &Net| {
+        net.nodes[0].node().status().peers[0].state == PeerState::Up
+    };
+    for _ in 0..6 {
+        net.advance(1_000_000_000);
+    }
+    assert!(up(&net), "down before the configured timeout");
+    for _ in 0..15 {
+        net.advance(1_000_000_000);
+    }
+    assert!(!up(&net), "still up after the configured timeout");
 }
 
 #[test]

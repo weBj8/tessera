@@ -269,6 +269,12 @@ pub struct Params {
     /// A node the leader has not heard from for this long is declared
     /// failed (§12.3); must exceed `lease_ms` plus the longest I/O time.
     pub failure_ms: u64,
+    /// Kernel transport: ping interval of idle peers and dial retry
+    /// interval (§11.3, G11).
+    pub ping_ms: u64,
+    /// Kernel transport: a peer silent this long is treated as down and
+    /// calls to it fail (§11.3).
+    pub peer_timeout_ms: u64,
 }
 
 impl Default for Params {
@@ -276,6 +282,8 @@ impl Default for Params {
         Self {
             lease_ms: 10_000,
             failure_ms: 25_000,
+            ping_ms: 1_000,
+            peer_timeout_ms: 5_000,
         }
     }
 }
@@ -577,9 +585,18 @@ impl ClusterConfig {
         if self.cluster.epoch == 0 {
             return Err(invalid("epoch must be at least 1"));
         }
-        if self.params.lease_ms < 1000 || self.params.failure_ms < self.params.lease_ms + 1000 {
+        let p = &self.params;
+        if p.lease_ms < 1000 || p.failure_ms < p.lease_ms + 1000 {
             return Err(invalid(
                 "params: need lease_ms >= 1000 and failure_ms >= lease_ms + 1000",
+            ));
+        }
+        if !(100..=60_000).contains(&p.ping_ms)
+            || p.peer_timeout_ms < 2 * p.ping_ms
+            || p.peer_timeout_ms > 600_000
+        {
+            return Err(invalid(
+                "params: need 100 <= ping_ms <= 60000 and 2 * ping_ms <= peer_timeout_ms <= 600000",
             ));
         }
         let mut ids = BTreeSet::new();
@@ -1012,6 +1029,8 @@ impl ClusterConfig {
             // The daemon adds the cluster key (it is not in the
             // replicated configuration).
             auth_key: [0; 32],
+            ping_ms: u32::try_from(self.params.ping_ms).unwrap_or(u32::MAX),
+            peer_timeout_ms: u32::try_from(self.params.peer_timeout_ms).unwrap_or(u32::MAX),
         };
         m.check()
             .map_err(|_| invalid(format!("node {local} is not a member")))?;

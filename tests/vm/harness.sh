@@ -629,7 +629,7 @@ net_cut() {
 # operations fail), it rejoins as a new incarnation and remounts.
 failover() {
 	local m=/mnt/fs3 last=${VMS[-1]} t0 t1 acked deadline
-	FS3_TS=$last fs3_up $((${#VMS[@]} - 1)) --lease-ms 5000 --failure-ms 8000
+	FS3_TS=$last fs3_up $((${#VMS[@]} - 1)) --lease-ms 5000 --failure-ms 8000 --ping-ms 500 --peer-timeout-ms 3000
 	vm "$last" "mkdir -p $m/fo && rm -f /root/acked"
 	log "$last creates and syncs files in a loop"
 	vm "$last" "nohup sh -c 'i=0; while :; do i=\$((i+1)); echo \$i >$m/fo/f\$i && sync -f $m/fo/f\$i && echo f\$i >>/root/acked || break; done' >/dev/null 2>&1 &"

@@ -47,6 +47,8 @@ policy = "RULE 'ckpt' SET POOL 'system' WHERE NAME LIKE '%.chk'\n"
 [params]
 lease_ms = 10000
 failure_ms = 25000
+ping_ms = 1000
+peer_timeout_ms = 5000
 ```
 
 ### `[cluster]`
@@ -107,6 +109,8 @@ Set with `tess cluster set`:
 | --- | --- | --- | --- |
 | `lease_ms` | `--lease-ms` | 10000 | Disk lease (§12.5): a node may issue disk I/O only this long after it last heard from the store's leader. At least 1000 |
 | `failure_ms` | `--failure-ms` | 25000 | Silence after which the leader declares a node failed (§12.3). At least `lease_ms + 1000`; it must cover the lease plus the longest I/O |
+| `ping_ms` | `--ping-ms` | 1000 | Kernel transport: ping interval of idle peers and reconnect interval (§11.3). 100 to 60000 |
+| `peer_timeout_ms` | `--peer-timeout-ms` | 5000 | Kernel transport: a peer silent this long is treated as down and calls to it fail, so nobody waits on a frozen node. At least `2 × ping_ms` |
 
 A node failure stops the survivors' operations that need the failed node's
 tokens for about `failure_ms` plus journal replay. Lower values detect

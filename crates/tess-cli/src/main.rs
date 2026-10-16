@@ -351,6 +351,13 @@ enum ClusterCmd {
         /// Silence after which a node is declared failed, in ms (§12.3).
         #[arg(long)]
         failure_ms: Option<u64>,
+        /// Kernel transport ping and reconnect interval, in ms (§11.3).
+        #[arg(long)]
+        ping_ms: Option<u64>,
+        /// Silence after which the kernel transport treats a peer as down,
+        /// in ms (§11.3).
+        #[arg(long)]
+        peer_timeout_ms: Option<u64>,
     },
 }
 
@@ -487,6 +494,8 @@ fn run(cli: Cli) -> Res {
         Cmd::Cluster(ClusterCmd::Set {
             lease_ms,
             failure_ms,
+            ping_ms,
+            peer_timeout_ms,
         }) => {
             let (_, c) = api.update(|c| {
                 if let Some(v) = lease_ms {
@@ -495,12 +504,19 @@ fn run(cli: Cli) -> Res {
                 if let Some(v) = failure_ms {
                     c.params.failure_ms = v;
                 }
+                if let Some(v) = ping_ms {
+                    c.params.ping_ms = v;
+                }
+                if let Some(v) = peer_timeout_ms {
+                    c.params.peer_timeout_ms = v;
+                }
                 c.validate()?;
                 Ok(())
             })?;
+            let p = &c.params;
             println!(
-                "lease_ms {} failure_ms {}, epoch {}",
-                c.params.lease_ms, c.params.failure_ms, c.cluster.epoch
+                "lease_ms {} failure_ms {} ping_ms {} peer_timeout_ms {}, epoch {}",
+                p.lease_ms, p.failure_ms, p.ping_ms, p.peer_timeout_ms, c.cluster.epoch
             );
         }
         Cmd::Node(NodeCmd::Add {

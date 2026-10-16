@@ -38,7 +38,6 @@ pub const PING_INTERVAL_NS: u64 = 1_000_000_000;
 /// treated as down: its connection is dropped and calls to it fail, so
 /// callers do not wait on a frozen or partitioned node.
 pub const PEER_TIMEOUT_NS: u64 = 5_000_000_000;
-pub const RECONNECT_NS: u64 = 1_000_000_000;
 /// A connection that has not completed `Hello` within this time is closed.
 pub const HELLO_TIMEOUT_NS: u64 = 2_000_000_000;
 /// `Hello.features` bit: frames are authenticated (§20.2).
@@ -237,8 +236,12 @@ impl Node {
             // connections use it; established sessions carry on.
             let mut same = v.clone();
             same.auth_key = m.auth_key;
+            same.ping_ms = m.ping_ms;
+            same.peer_timeout_ms = m.peer_timeout_ms;
             if same == m {
                 v.auth_key = m.auth_key;
+                v.ping_ms = m.ping_ms;
+                v.peer_timeout_ms = m.peer_timeout_ms;
                 return Ok(());
             }
             if m.epoch <= v.epoch || m.local != v.local || m.cluster_id != v.cluster_id {
@@ -302,16 +305,33 @@ impl Node {
         Ok(())
     }
 
+    /// Ping and dial interval of the view (G11).
+    fn ping_ns(&self) -> u64 {
+        match self.view.as_ref().map_or(0, |v| v.ping_ms) {
+            0 => PING_INTERVAL_NS,
+            ms => u64::from(ms) * 1_000_000,
+        }
+    }
+
+    /// Silence after which a connected peer is down.
+    fn peer_timeout_ns(&self) -> u64 {
+        match self.view.as_ref().map_or(0, |v| v.peer_timeout_ms) {
+            0 => PEER_TIMEOUT_NS,
+            ms => u64::from(ms) * 1_000_000,
+        }
+    }
+
     /// Periodic work: dial down peers, ping up peers, expire handshakes.
     pub fn tick(&mut self, now_ns: u64) {
         self.now_ns = now_ns;
         let Some(local) = self.local() else { return };
+        let (ping, timeout) = (self.ping_ns(), self.peer_timeout_ns());
+        // A handshake gets two ping intervals.
+        let hello = HELLO_TIMEOUT_NS.max(2 * ping);
         let stale: Vec<ConnId> = self
             .conns
             .iter()
-            .filter(|(id, c)| {
-                now_ns.saturating_sub(c.opened_ns) > HELLO_TIMEOUT_NS && !self.conn_is_up(**id)
-            })
+            .filter(|(id, c)| now_ns.saturating_sub(c.opened_ns) > hello && !self.conn_is_up(**id))
             .map(|(id, _)| *id)
             .collect();
         for c in stale {
@@ -323,16 +343,12 @@ impl Node {
                 continue;
             };
             match p.state {
-                PeerState::Up if now_ns.saturating_sub(p.last_recv_ns) >= PEER_TIMEOUT_NS => {
-                    match p.conn {
-                        Some(c) => self.drop_conn(c),
-                        None => self.mark_down(n),
-                    }
-                }
+                PeerState::Up if now_ns.saturating_sub(p.last_recv_ns) >= timeout => match p.conn {
+                    Some(c) => self.drop_conn(c),
+                    None => self.mark_down(n),
+                },
                 PeerState::Down if n > local && now_ns >= p.next_dial_ns => self.dial(n),
-                PeerState::Up if now_ns.saturating_sub(p.last_ping_ns) >= PING_INTERVAL_NS => {
-                    self.ping(n)
-                }
+                PeerState::Up if now_ns.saturating_sub(p.last_ping_ns) >= ping => self.ping(n),
                 _ => {}
             }
         }
@@ -767,13 +783,14 @@ impl Node {
 
     fn mark_down(&mut self, n: NodeId) {
         let now = self.now_ns;
+        let retry = self.ping_ns();
         if let Some(p) = self.peers.get_mut(&n) {
             let was_up = p.state == PeerState::Up;
             p.conn = None;
             p.state = PeerState::Down;
             p.proto = 0;
             p.rtt_ns = 0;
-            p.next_dial_ns = now + RECONNECT_NS;
+            p.next_dial_ns = now + retry;
             if was_up {
                 self.event(Event::PeerDown { node: n });
             }
