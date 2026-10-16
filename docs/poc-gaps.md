@@ -27,7 +27,7 @@ Format: `ID` · area · what is missing or wrong → what the design requires (�
 
 - **G7** · security: `kernelTransportSecurity = auth` only. Kernel connections authenticate with the 32-byte cluster key (`/var/lib/tessera/cluster.key`, made by `tess cluster create`, copied to a node with `tess cluster join-key` before `tess node add`): nonces in `Hello`/`HelloReply`, an acceptor proof, then a keyed BLAKE2s-128 MAC with a per-direction sequence number on every frame over header and body (bulk only CRC-protected, as designed). Admin (Raft) envelopes carry a MAC of the key but no sequence number (replay within the cluster is possible). Missing: Noise handshake with per-node keys and a CA, encryption, TLS for the admin network, admin roles and audit, key rotation (§20.2, §20.3).
 - **G8** · transport: TCP and IPv4 only, one socket per peer pair. RDMA, IPv6, multiple data networks and per-class lanes are missing (§11.1–11.4).
-- **G9** · backpressure: the kernel TX queue per connection is unbounded (one `kmalloc` per send), and receive has no flow control or credit. Required: bounded send queues, plus credits and backpressure to the core (§11.4).
+- **G9** · backpressure: the kernel TX queue per connection is bounded (256 MiB; a peer that stops reading is disconnected and its calls fail and are retried after the reconnect), but there is no flow control below that: no credits, receive has no limit beyond TCP's, and the core is not told to slow down (§11.4).
 
 ### Kernel module
 

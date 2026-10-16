@@ -19,6 +19,12 @@
 #include "../tessera.h"
 
 #define TESS_RX_BUF (64 * 1024)
+/*
+ * Bytes queued for one peer beyond which it is treated as stuck: the
+ * connection is closed (calls to the peer fail and are retried after the
+ * reconnect) instead of queueing without bound (G9).
+ */
+#define TESS_TXQ_MAX (256 << 20)
 #define TESS_CONNECT_TIMEOUT (2 * HZ)
 
 struct tess_txbuf {
@@ -35,6 +41,8 @@ struct tess_conn {
 	struct sockaddr_in peer;	/* outgoing only */
 	spinlock_t txlock;
 	struct list_head txq;		/* struct tess_txbuf, under txlock */
+	size_t txq_bytes;		/* under txlock */
+	bool overflow;			/* TESS_TXQ_MAX hit: rx work fails it */
 	struct work_struct connect_work, rx_work, tx_work, release_work;
 	void (*old_data_ready)(struct sock *sk);
 	void (*old_state_change)(struct sock *sk);
@@ -163,6 +171,10 @@ static void conn_rx(struct work_struct *w)
 
 		if (!c->sock || READ_ONCE(c->dead))
 			return;
+		if (READ_ONCE(c->overflow)) {
+			conn_failed(c);
+			return;
+		}
 		n = kernel_recvmsg(c->sock, &msg, &iov, 1, iov.iov_len, MSG_DONTWAIT);
 		if (n == -EAGAIN)
 			return;
@@ -203,10 +215,14 @@ static bool conn_flush(struct tess_conn *c, bool block)
 		if (n < b->len) {
 			memmove(b->data, b->data + n, b->len - n);
 			b->len -= n;
+			spin_lock(&c->txlock);
+			c->txq_bytes -= n;
+			spin_unlock(&c->txlock);
 			continue;
 		}
 		spin_lock(&c->txlock);
 		list_del(&b->list);
+		c->txq_bytes -= b->len;
 		spin_unlock(&c->txlock);
 		kvfree(b);
 	}
@@ -320,6 +336,17 @@ int tess_tcp_send(u64 id, const u8 *data, size_t len)
 
 	if (!c)
 		return -ENOTCONN;
+	if (READ_ONCE(c->txq_bytes) + len > TESS_TXQ_MAX) {
+		/* Failed from the rx work: the core hears of it there,
+		 * not from inside its own action loop. */
+		if (!READ_ONCE(c->overflow)) {
+			pr_warn("tessera: connection %llu: %zu bytes queued, peer not reading: closing it\n",
+				id, READ_ONCE(c->txq_bytes));
+			WRITE_ONCE(c->overflow, true);
+			queue_work(tm.wq, &c->rx_work);
+		}
+		return -ENOBUFS;
+	}
 	b = kvmalloc(struct_size(b, data, len), GFP_NOFS);
 	if (!b)
 		return -ENOMEM;
@@ -327,6 +354,7 @@ int tess_tcp_send(u64 id, const u8 *data, size_t len)
 	memcpy(b->data, data, len);
 	spin_lock(&c->txlock);
 	list_add_tail(&b->list, &c->txq);
+	c->txq_bytes += len;
 	spin_unlock(&c->txlock);
 	if (c->sock)
 		queue_work(tm.wq, &c->tx_work);
