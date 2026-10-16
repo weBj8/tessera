@@ -576,9 +576,10 @@ static int tess_setattr(struct mnt_idmap *idmap, struct dentry *d,
 			err = tess_refresh(inode);
 		if (err)
 			goto out;
-		/* Only a shrink frees blocks: blocks past a grown size are
-		 * preallocated (FALLOC_FL_KEEP_SIZE) and stay. */
-		shrink = ia->ia_size < i_size_read(inode);
+		/* Truncating to the size or below frees every block past
+		 * it, preallocated ones too; growing keeps them (as ext4 and
+		 * XFS: generic/092). */
+		shrink = ia->ia_size <= i_size_read(inode);
 		/* truncate(2) changing the size updates the times too
 		 * (ftruncate passes them). */
 		if (ia->ia_size != i_size_read(inode) &&

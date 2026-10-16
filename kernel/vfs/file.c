@@ -979,7 +979,12 @@ static sector_t tess_bmap(struct address_space *mapping, sector_t block)
 	tess_tok_put(TESS_SB(inode->i_sb), TESS_KEY_RANGE, inode->i_ino);
 	if (!disk)
 		return 0;
-	return ((u64)disk << 48 | off) >> inode->i_blkbits;
+	/*
+	 * FIBMAP's block number is an int: report the block on its disk
+	 * (meaningless across disks, as FIBMAP on any multi-device file
+	 * system), never 0, which means a hole.
+	 */
+	return clamp_t(u64, off >> inode->i_blkbits, 1, INT_MAX);
 }
 
 const struct address_space_operations tess_aops = {
