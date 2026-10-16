@@ -157,6 +157,8 @@ up() {
 check() {
 	local v
 	local n=${#VMS[@]} epoch deadline=$((SECONDS + 30)) ok
+	# The current configuration: the cluster may have changed since up.
+	vm "$BUILD_VM" "tess cluster show" >"$LOGS/cluster.toml"
 	epoch=$(sed -n 's/^epoch = //p' "$LOGS/cluster.toml")
 	while :; do
 		ok=1
