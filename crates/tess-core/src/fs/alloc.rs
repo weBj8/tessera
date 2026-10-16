@@ -262,7 +262,11 @@ impl Ctx<'_> {
                 .copied()
                 .unwrap_or(base)
                 .max(base);
-            let map = InoMapRef::new(self.block(a, &exp)?)?;
+            let map = InoMapRef::open(self.block(a, &exp)?)?;
+            // A full region is skipped without scanning it.
+            if map.n_used() >= map.n_inodes() {
+                continue;
+            }
             let found = map
                 .find_free(hint)
                 .or_else(|| map.find_free(base).filter(|i| *i < hint));

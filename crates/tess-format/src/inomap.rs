@@ -83,6 +83,24 @@ fn get_state(p: &[u8], i: u32) -> InoState {
 }
 
 impl<'a> InoMapRef<'a> {
+    /// Decode the header only (the block's CRC was checked when it was
+    /// read; [`InoMapRef::new`] also checks the used counter). For the
+    /// allocation path, which must not scan the whole map every time.
+    pub fn open(p: &'a [u8]) -> Result<Self, FormatError> {
+        let (region, first, n, _) = decode_hdr(p)?;
+        Ok(Self {
+            p,
+            region,
+            first,
+            n,
+        })
+    }
+
+    /// Inodes not free, from the header.
+    pub fn n_used(&self) -> u32 {
+        crate::codec::get_u32(self.p, 20).unwrap_or(0)
+    }
+
     /// Decode and verify the used counter against the states.
     pub fn new(p: &'a [u8]) -> Result<Self, FormatError> {
         let (region, first, n, used) = decode_hdr(p)?;
@@ -196,8 +214,10 @@ impl<'a> InoMap<'a> {
         Ok(Self { p, first, n })
     }
 
+    /// Wrap an existing payload (header checked only, see
+    /// [`InoMapRef::open`]: changes keep the counter consistent).
     pub fn new(p: &'a mut [u8]) -> Result<Self, FormatError> {
-        let v = InoMapRef::new(p)?;
+        let v = InoMapRef::open(p)?;
         let (first, n) = (v.first, v.n);
         Ok(Self { p, first, n })
     }
