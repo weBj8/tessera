@@ -286,8 +286,10 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_xattr = tess_xattr_handlers;
 	sb->s_export_op = &tess_export_ops;
 	sb->s_flags |= SB_POSIXACL;
-	sb->s_blocksize = PAGE_SIZE;
-	sb->s_blocksize_bits = PAGE_SHIFT;
+	/* The allocation unit (FIGETBSZ, FIBMAP units); the page cache does
+	 * not depend on it (no buffer heads). */
+	sb->s_blocksize = s->block_size;
+	sb->s_blocksize_bits = ilog2(s->block_size);
 	set_default_d_op(sb, &tess_dops);
 	/*
 	 * A nodev super block starts on noop_backing_dev_info, which never
