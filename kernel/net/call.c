@@ -575,6 +575,19 @@ done:
 	tess_node_recovered(tm.node, r->fs_id, r->node);
 	tess_run_actions();
 	mutex_unlock(&tm.lock);
+	/*
+	 * Files the failed node had open after they were deleted are orphans
+	 * nobody will close: free them now if this node mounts the file
+	 * system (orphans still open elsewhere are skipped, G26).
+	 */
+	if (has_slot) {
+		struct tess_sb *s = tess_mount_get(r->fs_id);
+
+		if (s) {
+			tess_reclaim_orphans(s);
+			tess_mount_put(s);
+		}
+	}
 	kfree(r);
 }
 
