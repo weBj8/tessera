@@ -219,8 +219,10 @@ single() {
 	local pf0 pf1 want
 	pf() { vm "$v" "tess metrics" | awk '$1 ~ /^tessera_prefetch_ios_total/ && $1 ~ /fs1/ {print $2}'; }
 	pr() { vm "$v" "tess metrics" | awk '$1 ~ /^tessera_prefetch_ranges_total/ && $1 ~ /fs1/ {print $2}'; }
-	vm "$v" "dd if=/dev/urandom of=$mnt/big bs=1M count=64 status=none && sync && echo 3 >/proc/sys/vm/drop_caches"
+	vm "$v" "dd if=/dev/urandom of=$mnt/big bs=1M count=64 status=none && sync"
 	want=$(vm "$v" "sha256sum <$mnt/big")
+	# Cold cache: the checksum above read everything.
+	vm "$v" "echo 3 >/proc/sys/vm/drop_caches"
 	pf0=$(pf)
 	[ "$(vm "$v" "dd if=$mnt/big bs=1M status=none | sha256sum")" = "$want" ]
 	pf1=$(pf)
