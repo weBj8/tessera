@@ -747,8 +747,13 @@ static ssize_t tess_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		return ret;
 	inode_lock(inode);
 	ret = generic_write_checks(iocb, from);
-	if (ret > 0)
-		ret = file_remove_privs(iocb->ki_filp);
+	/* Nothing to write (generic_perform_write would say EFAULT). */
+	if (ret <= 0) {
+		inode_unlock(inode);
+		tess_tok_put(TESS_SB(inode->i_sb), TESS_KEY_RANGE, inode->i_ino);
+		return ret;
+	}
+	ret = file_remove_privs(iocb->ki_filp);
 	if (!ret)
 		ret = file_update_time(iocb->ki_filp);
 	if (!ret && !(iocb->ki_flags & IOCB_DIRECT)) {
