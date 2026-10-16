@@ -685,3 +685,44 @@ fn byte_quota_usage_stays_exact() {
     let r = c.op(0, |f| f.fsck(false)).unwrap();
     assert!(r.clean(), "{:?}", r.problems);
 }
+
+/// A snapshot taken on one node (barrier token in XW) is seen by the
+/// others when they get the barrier back; their later writes copy on
+/// write, and every node reads the old state through the snapshot.
+#[test]
+fn snapshot_across_nodes() {
+    let mut c = Cluster::new(3);
+    let n = NewInode {
+        mode: mode::S_IFREG | 0o644,
+        ..NewInode::default()
+    };
+    let a = c.op(1, |f| f.create(ROOT, b"a", n, now())).unwrap().ino;
+    let (loc, _) = c.op(1, |f| f.map(a, 0, true)).unwrap().unwrap();
+    c.exec(IoReq::Write {
+        loc,
+        data: vec![1; 65536],
+    });
+    c.op(1, |f| f.sync()).unwrap();
+    c.op(0, |f| f.snapshot_create(b"s", now())).unwrap();
+    // Node 2 changes the file: a new block, the old one stays.
+    let (loc2, _) = c.op(2, |f| f.map(a, 0, true)).unwrap().unwrap();
+    assert_ne!(loc2, loc);
+    c.exec(IoReq::Write {
+        loc: loc2,
+        data: vec![2; 65536],
+    });
+    c.unlink(2, ROOT, "a", false).unwrap();
+    assert!(c.lookup(1, ROOT, "a").is_none());
+    for i in 0..3 {
+        let slot = c.nodes[i].as_ref().unwrap().snapshot_slot(b"s").unwrap();
+        c.nodes[i].as_mut().unwrap().set_view(Some(slot));
+        assert_eq!(c.lookup(i, ROOT, "a"), Some(a), "node {i}");
+        let (l, _) = c.op(i, |f| f.map(a, 0, false)).unwrap().unwrap();
+        assert_eq!(l, loc, "node {i}");
+        c.nodes[i].as_mut().unwrap().set_view(None);
+    }
+    while !c.op(1, |f| f.snapshot_delete_step(b"s")).unwrap() {}
+    for i in 0..3 {
+        assert!(c.nodes[i].as_ref().unwrap().snapshot_slot(b"s").is_none() || i != 1);
+    }
+}

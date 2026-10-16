@@ -1578,6 +1578,11 @@ impl Fs {
             self.cache.drop_key(&key)?;
             self.locks.held.remove(&key);
         } else {
+            // Granted anew: the geometry read at mount (or before the
+            // barrier was lost) may be out of date.
+            if barrier && !self.locks.held.contains_key(&key) && self.stage == Stage::Ready {
+                self.reload = true;
+            }
             self.locks.held.insert(key, mode);
         }
         Ok(())
@@ -1599,23 +1604,33 @@ impl Fs {
     /// the allocation state (§19.3): the barrier token came back, and its
     /// holder may have added disks or changed their states.
     fn reload_geometry(&mut self) -> Result<(), FsError> {
-        let saved_geo = self.geo.clone();
         // The disk table may have changed (disk states); the descriptor
-        // does not change while mounted.
+        // does not change while mounted. Every step may stop on a missing
+        // read and is then repeated, so the cached tables are forgotten
+        // once per reload, and the statistic that drops the clean cache
+        // comes last (dropping it earlier made the snapshot table miss
+        // again, forever).
         if !self.reload_started {
             self.forget_geometry_blocks();
             self.reload_started = true;
         }
+        let r = self.reload_steps();
+        if !matches!(r, Err(FsError::Need) | Err(FsError::NeedTok)) {
+            self.reload_started = false;
+        }
+        r
+    }
+
+    fn reload_steps(&mut self) -> Result<(), FsError> {
+        let saved_geo = self.geo.clone();
         let r = self.read_tables_keep(true);
         self.queue_reads();
         if let Err(e) = r {
-            if e != FsError::Need {
-                self.reload_started = false;
-            }
             self.geo = saved_geo;
             return Err(e);
         }
-        self.reload_started = false;
+        // Snapshots may have come or gone.
+        self.load_snaps()?;
         // Free space of the disks that take blocks: a statistic, read
         // without tokens.
         let locking = core::mem::replace(&mut self.locks.enabled, false);
@@ -1625,8 +1640,7 @@ impl Fs {
             self.cache.drop_clean();
         }
         self.alloc.free_blocks = r?;
-        // Snapshots may have come or gone.
-        self.load_snaps()
+        Ok(())
     }
 
     /// Drop the cached descriptor and table blocks.
