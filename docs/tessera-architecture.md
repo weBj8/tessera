@@ -1025,6 +1025,8 @@ Per open file, the *pattern detector* keeps the last 8 accesses `(offset, len)` 
 - A shared *buffer pool budget* (`pagepoolMax`, default 25 % of RAM, min 1 GiB) caps Tessera folios; above 90 % prefetch windows shrink; the kernel's normal reclaim also applies (folios are regular page cache).
 - `pagepoolPinned` (default 0) can pin a minimum amount for latency-sensitive deployments.
 
+- Implemented (POC, G29): `struct tess_pattern` per open file (`kernel/vfs/file.c`, last 8 reads); forward sequential is the kernel's readahead with the window set to `prefetchMax` = 2 × stripe width (min 4 blocks, max 256 MiB); backward reads prefetch the window before them, strided reads the next 16 records; `posix_fadvise(WILLNEED)` and `ioctl(TESS_IOC_PREFETCH)` (up to 16 ranges) prefetch under the range token. Readahead reads each block on the `tessera_ra` workqueue (`prefetchThreads` = 64 per node), the folios locked until read. Counters `tessera_prefetch_ios_total`, `tessera_prefetch_ranges_total`.
+
 ### 10.6 Striping and replication
 
 #### 10.6.1 Stripe layout

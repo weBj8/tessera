@@ -113,6 +113,9 @@ static void tess_put_super(struct super_block *sb)
 
 	WRITE_ONCE(s->mounted, false);
 	cancel_delayed_work_sync(&s->sync_work);
+	/* Prefetch reads hold folios of evicted inodes no longer, but may
+	 * still be finishing. */
+	flush_workqueue(tm.ra_wq);
 	/* Marking the log slot clean changes the journal table. */
 	err = tess_meta_begin(s, TESS_MODE_XW);
 	if (!err) {
@@ -162,6 +165,8 @@ long tess_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	u32 flags;
 
 	switch (cmd) {
+	case TESS_IOC_PREFETCH:
+		return tess_prefetch_ioctl(file, (void __user *)arg);
 	case FS_IOC_SHUTDOWN:
 		if (!capable(CAP_SYS_ADMIN))
 			return -EPERM;
@@ -256,10 +261,12 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	err = super_setup_bdi(sb);
 	if (err)
 		return err;
-	/* Readahead of up to 4 file system blocks (super_setup_bdi leaves
-	 * it at 0); each block is one disk read (tess_readahead). */
-	sb->s_bdi->ra_pages = min_t(u64, 4 * s->block_size / PAGE_SIZE,
-				    SZ_1M / PAGE_SIZE);
+	/* Readahead window (§10.5): up to prefetchMax, here 2 × the stripe
+	 * width (all disks × block size), at least 4 blocks, at most
+	 * 256 MiB; super_setup_bdi leaves it at 0. Each block is one disk
+	 * read, blocks are read in parallel (tess_readahead). */
+	sb->s_bdi->ra_pages = clamp_t(u64, 2 * s->n_disks * s->block_size,
+				      4 * s->block_size, SZ_256M) / PAGE_SIZE;
 	sb->s_bdi->io_pages = sb->s_bdi->ra_pages;
 	inode = tess_iget(sb, &root);
 	if (IS_ERR(inode))

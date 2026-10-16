@@ -2,9 +2,11 @@
 /*
  * Regular files (§10.3, §10.4): buffered I/O through the page cache.
  *
- * Folios are PAGE_SIZE and always lie inside one file system block. The
- * core maps a logical block to a disk location (allocating on writeback);
- * data I/O then goes straight to the disk without the mount lock held.
+ * Folios are up to one file system block large (large folios) and always
+ * lie inside one block. The core maps a logical block to a disk location
+ * (allocating on writeback); data I/O then goes straight to the disk
+ * without the mount lock held. Readahead reads blocks in parallel on a
+ * prefetch workqueue (§10.5).
  *
  * Reads hold the file's range token in RO and writes in XW for the whole
  * system call (§8.4, whole-file ranges in this build). Cached folios are
@@ -12,11 +14,13 @@
  */
 #include <linux/fiemap.h>
 #include <linux/fs.h>
+#include <linux/fadvise.h>
 #include <linux/falloc.h>
 #include <linux/highmem.h>
 #include <linux/mm.h>
 #include <linux/pagemap.h>
 #include <linux/slab.h>
+#include <linux/uaccess.h>
 #include <linux/writeback.h>
 
 #include "../tessera.h"
@@ -111,9 +115,74 @@ static void read_batch(struct inode *inode, struct folio **f, int n, u32 disk,
 }
 
 /*
+ * One block of readahead, read on the prefetch workqueue (§10.5): the
+ * folios stay locked until read, so readers wait for them, and eviction
+ * and invalidation (a revoke) wait as well.
+ */
+struct tess_ra_work {
+	struct work_struct work;
+	struct inode *inode;
+	struct folio *f[TESS_BATCH];
+	int n;
+	u32 disk;
+	u64 off;
+};
+
+static void tess_ra_work_fn(struct work_struct *w)
+{
+	struct tess_ra_work *rw = container_of(w, struct tess_ra_work, work);
+	struct tess_sb *s = TESS_SB(rw->inode->i_sb);
+	void *buf = kvmalloc(s->block_size, GFP_NOFS);
+	int i;
+
+	if (buf) {
+		read_batch(rw->inode, rw->f, rw->n, rw->disk, rw->off, buf);
+		atomic64_inc(&s->cnt.prefetch_ios);
+	} else {
+		for (i = 0; i < rw->n; i++) {
+			int err = tess_read_page(rw->inode, rw->f[i]);
+
+			folio_end_read(rw->f[i], err == 0);
+		}
+	}
+	kvfree(buf);
+	kfree(rw);
+}
+
+/*
+ * Queue the read of `n` folios of one block (mapped at `disk`, `off`);
+ * without memory for the work item, read them here.
+ */
+static void ra_submit(struct inode *inode, struct folio **f, int n, u32 disk,
+		      u64 off, void *buf)
+{
+	struct tess_ra_work *rw;
+
+	if (!disk || n == 0) {
+		/* A hole: nothing to read. */
+		read_batch(inode, f, n, 0, 0, buf);
+		return;
+	}
+	rw = kmalloc(sizeof(*rw), GFP_NOFS | __GFP_NOWARN);
+	if (!rw) {
+		read_batch(inode, f, n, disk, off, buf);
+		return;
+	}
+	INIT_WORK(&rw->work, tess_ra_work_fn);
+	rw->inode = inode;
+	memcpy(rw->f, f, n * sizeof(*f));
+	rw->n = n;
+	rw->disk = disk;
+	rw->off = off;
+	queue_work(tm.ra_wq, &rw->work);
+}
+
+/*
  * Readahead: the folios of each file system block are read with one map
- * and one disk I/O instead of one each (G29). The caller holds the range
- * token (read_iter, fault), so the data read is covered by it.
+ * and one disk I/O (G29), the blocks of a window in parallel on the
+ * prefetch workqueue (§10.5). The caller holds the range token (read_iter,
+ * fault, fadvise), so the data read is covered by it; a revoke waits for
+ * the locked folios before it invalidates them.
  */
 static void tess_readahead(struct readahead_control *rac)
 {
@@ -142,7 +211,7 @@ static void tess_readahead(struct readahead_control *rac)
 		fits = n > 0 && pos / bs == blk && n < TESS_BATCH &&
 		       folio_pos(f[n - 1]) + folio_size(f[n - 1]) == pos;
 		if (!fits && n) {
-			read_batch(inode, f, n, disk, off, buf);
+			ra_submit(inode, f, n, disk, off, buf);
 			n = 0;
 		}
 		if (!n) {
@@ -155,7 +224,7 @@ static void tess_readahead(struct readahead_control *rac)
 		f[n++] = folio;
 	}
 	if (n)
-		read_batch(inode, f, n, disk, off, buf);
+		ra_submit(inode, f, n, disk, off, buf);
 	kvfree(buf);
 }
 
@@ -293,7 +362,8 @@ static int tess_write_begin(const struct kiocb *iocb,
 	struct folio *folio;
 	int err;
 
-	folio = __filemap_get_folio(mapping, pos >> PAGE_SHIFT, FGP_WRITEBEGIN,
+	folio = __filemap_get_folio(mapping, pos >> PAGE_SHIFT,
+				    FGP_WRITEBEGIN | fgf_set_order(len),
 				    mapping_gfp_mask(mapping));
 	if (IS_ERR(folio))
 		return PTR_ERR(folio);
@@ -440,6 +510,133 @@ static ssize_t tess_dio(struct kiocb *iocb, struct iov_iter *it, bool write)
 	return done ? done : err;
 }
 
+/* ---- access patterns and prefetch (§10.5) -------------------------- */
+
+/* Records prefetched ahead of a strided reader. */
+#define TESS_STRIDE_AHEAD 16
+
+static void prefetch_range(struct file *file, loff_t off, loff_t len)
+{
+	loff_t size = i_size_read(file_inode(file));
+
+	if (off < 0) {
+		len += off;
+		off = 0;
+	}
+	if (len <= 0 || off >= size)
+		return;
+	atomic64_inc(&TESS_SB(file_inode(file)->i_sb)->cnt.prefetch_ranges);
+	generic_fadvise(file, off, min(len, size - off), POSIX_FADV_WILLNEED);
+}
+
+/*
+ * Record a buffered read of `len` bytes at `off` and prefetch what its
+ * pattern predicts (§10.5). Sequential forward reading is the kernel's
+ * readahead (window up to prefetchMax); this adds backward sequential and
+ * strided access. Called with the range token held.
+ */
+static void tess_pattern_read(struct file *file, loff_t off, size_t len)
+{
+	struct tess_file *tf = file->private_data;
+	struct tess_pattern *p = &tf->pat;
+	u64 bs = TESS_SB(file_inode(file)->i_sb)->block_size;
+	u64 window = (u64)file->f_ra.ra_pages << PAGE_SHIFT;
+	loff_t pf_off = 0, pf_len = 0, stride;
+	int i, k;
+
+	spin_lock(&p->lock);
+	memmove(&p->off[1], &p->off[0], (TESS_PAT_HIST - 1) * sizeof(u64));
+	memmove(&p->len[1], &p->len[0], (TESS_PAT_HIST - 1) * sizeof(u64));
+	p->off[0] = off;
+	p->len[0] = len;
+	if (p->n < TESS_PAT_HIST)
+		p->n++;
+	if (p->n >= 4) {
+		bool back = true, strided = true;
+
+		stride = (loff_t)p->off[0] - (loff_t)p->off[1];
+		for (i = 0; i < 3; i++) {
+			loff_t d = (loff_t)p->off[i] - (loff_t)p->off[i + 1];
+
+			/* Backward: this access ends where the older one
+			 * starts (within a block). */
+			if (abs((loff_t)(p->off[i] + p->len[i]) -
+				(loff_t)p->off[i + 1]) > bs || d >= 0)
+				back = false;
+			/* Strided: a constant step bigger than a block
+			 * past the record. */
+			if (d != stride || abs(stride) <= (loff_t)(p->len[i] + bs))
+				strided = false;
+		}
+		if (back) {
+			pf_len = max_t(u64, 2 * bs, window);
+			pf_off = off - pf_len;
+		} else if (strided) {
+			/* The next records not prefetched yet. */
+			for (k = 1; k <= TESS_STRIDE_AHEAD; k++) {
+				loff_t o = off + k * stride;
+
+				if (stride > 0 && o < (loff_t)p->prefetched)
+					continue;
+				if (!pf_len)
+					pf_off = o;
+				pf_len = k;
+			}
+			if (pf_len)
+				p->prefetched = off + pf_len * stride + 1;
+			pf_len = -pf_len;	/* record count */
+		}
+	}
+	spin_unlock(&p->lock);
+	if (pf_len > 0) {
+		prefetch_range(file, pf_off, pf_len);
+	} else if (pf_len < 0) {
+		for (k = 0; k < -pf_len; k++)
+			prefetch_range(file, pf_off + k * stride, len);
+	}
+}
+
+/* Hinted prefetch: TESS_IOC_PREFETCH (§10.5). */
+long tess_prefetch_ioctl(struct file *file, void __user *arg)
+{
+	struct inode *inode = file_inode(file);
+	struct tess_prefetch p;
+	u32 i;
+	int err;
+
+	if (!S_ISREG(inode->i_mode))
+		return -EINVAL;
+	if (copy_from_user(&p, arg, sizeof(p)))
+		return -EFAULT;
+	if (p.flags || p.n > TESS_PREFETCH_RANGES)
+		return -EINVAL;
+	err = range_get(inode, TESS_MODE_RO);
+	if (err)
+		return err;
+	for (i = 0; i < p.n; i++)
+		if (p.r[i].len && p.r[i].off <= LLONG_MAX &&
+		    p.r[i].len <= LLONG_MAX)
+			prefetch_range(file, p.r[i].off, p.r[i].len);
+	tess_tok_put(TESS_SB(inode->i_sb), TESS_KEY_RANGE, inode->i_ino);
+	return 0;
+}
+
+/* posix_fadvise: WILLNEED reads ahead under the range token. */
+static int tess_fadvise(struct file *file, loff_t off, loff_t len, int advice)
+{
+	struct inode *inode = file_inode(file);
+	int err;
+
+	if (advice != POSIX_FADV_WILLNEED)
+		return generic_fadvise(file, off, len, advice);
+	err = range_get(inode, TESS_MODE_RO);
+	if (err)
+		return err;
+	err = generic_fadvise(file, off, len, advice);
+	tess_tok_put(TESS_SB(inode->i_sb), TESS_KEY_RANGE, inode->i_ino);
+	return err;
+}
+
 static ssize_t tess_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
@@ -454,7 +651,12 @@ static ssize_t tess_read_iter(struct kiocb *iocb, struct iov_iter *to)
 		inode_unlock_shared(inode);
 		file_accessed(iocb->ki_filp);
 	} else {
+		loff_t pos = iocb->ki_pos;
+
 		ret = generic_file_read_iter(iocb, to);
+		/* Under the range token: what is read ahead is covered. */
+		if (ret > 0)
+			tess_pattern_read(iocb->ki_filp, pos, ret);
 	}
 	tess_tok_put(TESS_SB(inode->i_sb), TESS_KEY_RANGE, inode->i_ino);
 	return ret;
@@ -751,17 +953,26 @@ const struct address_space_operations tess_aops = {
  */
 static int tess_file_open(struct inode *inode, struct file *file)
 {
+	struct tess_file *tf;
 	int err;
 
 	file->f_mode |= FMODE_CAN_ODIRECT;
 	err = generic_file_open(inode, file);
 	if (err)
 		return err;
+	tf = kzalloc(sizeof(*tf), GFP_KERNEL);
+	if (!tf)
+		return -ENOMEM;
+	spin_lock_init(&tf->pat.lock);
 	err = tess_pin_held(TESS_SB(inode->i_sb), TESS_KEY_OPEN, inode->i_ino,
 			    TESS_MODE_RO, true);
-	if (!err)
-		atomic_inc(&TESS_I(inode)->opens);
-	return err;
+	if (err) {
+		kfree(tf);
+		return err;
+	}
+	file->private_data = tf;
+	atomic_inc(&TESS_I(inode)->opens);
+	return 0;
 }
 
 /*
@@ -774,6 +985,8 @@ static int tess_file_release(struct inode *inode, struct file *file)
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 
 	tess_tok_put(s, TESS_KEY_OPEN, inode->i_ino);
+	kfree(file->private_data);
+	file->private_data = NULL;
 	if (atomic_dec_and_test(&TESS_I(inode)->opens) && inode->i_nlink &&
 	    !READ_ONCE(s->expelled) && tess_refresh(inode) == -ESTALE)
 		clear_nlink(inode);
@@ -940,6 +1153,7 @@ const struct file_operations tess_file_fops = {
 	.unlocked_ioctl = tess_ioctl,
 	.llseek = tess_llseek,
 	.fallocate = tess_fallocate,
+	.fadvise = tess_fadvise,
 	.read_iter = tess_read_iter,
 	.write_iter = tess_write_iter,
 	.mmap_prepare = tess_mmap_prepare,

@@ -168,6 +168,11 @@ pub struct MountMetrics {
     pub token_acquires: u64,
     pub token_acquire_ns: u64,
     pub token_revokes: u64,
+    /// Blocks read ahead by the prefetch workers (§10.5).
+    pub prefetch_ios: u64,
+    /// Ranges prefetched for a detected pattern (backward, strided) or a
+    /// hint (`fadvise`, `TESS_IOC_PREFETCH`).
+    pub prefetch_ranges: u64,
     /// Gauges.
     pub tokens_cached: u64,
     pub cache_bytes: u64,

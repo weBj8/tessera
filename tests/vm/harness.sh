@@ -215,6 +215,38 @@ single() {
 		[ \$(dd if=$mnt/pre bs=1 skip=4096 count=1 status=none) = x ]
 		cmp -n 4096 $mnt/pre /dev/zero && cmp -i 4097 -n 1000000 $mnt/pre /dev/zero
 		rm $mnt/pre"
+	log "prefetch: large folios, sequential, backward, strided and hinted reads"
+	local pf0 pf1 want
+	pf() { vm "$v" "tess metrics" | awk '$1 ~ /^tessera_prefetch_ios_total/ && $1 ~ /fs1/ {print $2}'; }
+	pr() { vm "$v" "tess metrics" | awk '$1 ~ /^tessera_prefetch_ranges_total/ && $1 ~ /fs1/ {print $2}'; }
+	vm "$v" "dd if=/dev/urandom of=$mnt/big bs=1M count=64 status=none && sync && echo 3 >/proc/sys/vm/drop_caches"
+	want=$(vm "$v" "sha256sum <$mnt/big")
+	pf0=$(pf)
+	[ "$(vm "$v" "dd if=$mnt/big bs=1M status=none | sha256sum")" = "$want" ]
+	pf1=$(pf)
+	log "sequential read: $((pf1 - pf0)) blocks prefetched"
+	[ "$pf1" -gt "$pf0" ]
+	want=$(vm "$v" "/root/vfsx backward $mnt/big 65536")
+	vm "$v" "echo 3 >/proc/sys/vm/drop_caches"
+	pf0=$(pr)
+	[ "$(vm "$v" "/root/vfsx backward $mnt/big 65536")" = "$want" ]
+	pf1=$(pr)
+	log "backward read: $((pf1 - pf0)) ranges prefetched"
+	[ "$pf1" -gt $((pf0 + 100)) ]
+	want=$(vm "$v" "/root/vfsx strided $mnt/big 4096 1048576 60")
+	vm "$v" "echo 3 >/proc/sys/vm/drop_caches"
+	pf0=$(pr)
+	[ "$(vm "$v" "/root/vfsx strided $mnt/big 4096 1048576 60")" = "$want" ]
+	pf1=$(pr)
+	log "strided read: $((pf1 - pf0)) records prefetched"
+	[ "$pf1" -ge $((pf0 + 40)) ]
+	vm "$v" "echo 3 >/proc/sys/vm/drop_caches"
+	pf0=$(pf)
+	vm "$v" "/root/vfsx prefetch $mnt/big 0 8388608 && sleep 1"
+	pf1=$(pf)
+	log "hinted prefetch of 8 MiB: $((pf1 - pf0)) blocks"
+	[ "$pf1" -ge $((pf0 + 128)) ]
+	vm "$v" "xfs_io -c 'fadvise -w 16m 8m' $mnt/big 2>/dev/null || true; rm $mnt/big"
 	log "umount + remount"
 	vm "$v" "umount $mnt && tess fs mount fs1 $mnt"
 	fsops "$v" verify $mnt

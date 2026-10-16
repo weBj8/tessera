@@ -131,6 +131,18 @@ pub fn render(m: &Metrics) -> String {
             |x| x.token_revokes as f64,
         ),
         one(
+            "tessera_prefetch_ios_total",
+            "File system blocks read ahead by the prefetch workers.",
+            "counter",
+            |x| x.prefetch_ios as f64,
+        ),
+        one(
+            "tessera_prefetch_ranges_total",
+            "Ranges prefetched for a detected access pattern or a hint.",
+            "counter",
+            |x| x.prefetch_ranges as f64,
+        ),
+        one(
             "tessera_token_cached",
             "Tokens this node holds.",
             "gauge",
@@ -253,6 +265,8 @@ mod tests {
                 token_acquires: 5,
                 token_acquire_ns: 0,
                 token_revokes: 3,
+                prefetch_ios: 0,
+                prefetch_ranges: 0,
                 tokens_cached: 9,
                 cache_bytes: 1,
                 cache_dirty_bytes: 0,

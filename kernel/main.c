@@ -199,8 +199,16 @@ static int __init tessera_init(void)
 		err = -ENOMEM;
 		goto free_wq;
 	}
+	/* Prefetch reads: up to prefetchThreads in flight (§10.5). */
+	tm.ra_wq = alloc_workqueue("tessera_ra", WQ_UNBOUND, TESS_PREFETCH_THREADS);
+	if (!tm.ra_wq) {
+		destroy_workqueue(tm.svc_wq);
+		err = -ENOMEM;
+		goto free_wq;
+	}
 	err = tess_genl_init();
 	if (err) {
+		destroy_workqueue(tm.ra_wq);
 		destroy_workqueue(tm.svc_wq);
 		goto free_wq;
 	}
@@ -213,6 +221,7 @@ static int __init tessera_init(void)
 
 genl_exit:
 	tess_genl_exit();
+	destroy_workqueue(tm.ra_wq);
 	destroy_workqueue(tm.svc_wq);
 free_wq:
 	destroy_workqueue(tm.wq);
@@ -237,6 +246,7 @@ static void __exit tessera_exit(void)
 	/* Requests still queued answer to a node that is shutting down. */
 	drain_workqueue(tm.svc_wq);
 	destroy_workqueue(tm.svc_wq);
+	destroy_workqueue(tm.ra_wq);
 	tess_served_close();
 	/* Connection release works drain queued Goodbyes, then free sockets. */
 	drain_workqueue(tm.wq);

@@ -44,6 +44,7 @@ struct tess_module {
 	struct list_head calls;		/* struct tess_call, under lock */
 	atomic64_t next_cookie;
 	struct workqueue_struct *svc_wq;	/* NSD serving, revokes */
+	struct workqueue_struct *ra_wq;		/* prefetch reads (§10.5) */
 	struct rw_semaphore served_sem;	/* served, n_served */
 	struct file **served;		/* disks served to peers */
 	u32 n_served;
@@ -151,10 +152,14 @@ struct tess_disk {
 	struct tess_member m[TESS_MAX_MIRRORS];
 };
 
+/* Prefetch reads in flight per node (prefetchThreads, §10.5). */
+#define TESS_PREFETCH_THREADS 64
+
 /* Counters of one mount (§21.1); updated with atomic64 ops. */
 struct tess_mount_counters {
 	atomic64_t read_ops, read_bytes, write_ops, write_bytes, io_errors,
-		io_ns, tok_acquires, tok_acquire_ns, tok_revokes;
+		io_ns, tok_acquires, tok_acquire_ns, tok_revokes, prefetch_ios,
+		prefetch_ranges;
 };
 
 /*
@@ -200,6 +205,52 @@ struct tess_inode {
 	/* Open files of this inode on this node (each pins Open{ino} RO). */
 	atomic_t opens;
 };
+
+/*
+ * Access pattern of one open regular file (§10.5): the last accesses
+ * (offset, length), classified on each read.
+ */
+#define TESS_PAT_HIST 8
+
+struct tess_pattern {
+	spinlock_t lock;
+	u32 n;				/* accesses recorded, up to HIST */
+	u64 off[TESS_PAT_HIST], len[TESS_PAT_HIST];
+	u64 prefetched;			/* end of the last strided prefetch */
+};
+
+/* Per open regular file (`file->private_data`). */
+struct tess_file {
+	/* Flock mode pinned + 1 (0: none), see vfs/flock.c. */
+	uintptr_t flock_mode;
+	struct tess_pattern pat;
+};
+
+/* Regular files always have a `struct tess_file` (tess_file_open). */
+static inline uintptr_t *tess_flock_slot(struct file *file)
+{
+	if (S_ISREG(file_inode(file)->i_mode))
+		return &((struct tess_file *)file->private_data)->flock_mode;
+	return (uintptr_t *)&file->private_data;
+}
+
+/*
+ * Hinted prefetch (§10.5): `ioctl(fd, TESS_IOC_PREFETCH, &p)` reads the
+ * given ranges of a regular file ahead, in parallel.
+ */
+#define TESS_PREFETCH_RANGES 16
+
+struct tess_prefetch {
+	__u32 n;
+	__u32 flags;		/* 0 */
+	struct {
+		__u64 off, len;
+	} r[TESS_PREFETCH_RANGES];
+};
+
+#define TESS_IOC_PREFETCH _IOW('T', 0x10, struct tess_prefetch)
+
+long tess_prefetch_ioctl(struct file *file, void __user *arg);
 
 static inline struct tess_inode *TESS_I(struct inode *inode)
 {

@@ -3032,6 +3032,8 @@ pub struct tess_counters {
     pub tok_acquires: u64,
     pub tok_acquire_ns: u64,
     pub tok_revokes: u64,
+    pub prefetch_ios: u64,
+    pub prefetch_ranges: u64,
 }
 
 /// A `METRICS` reply being built.
@@ -3092,6 +3094,8 @@ pub unsafe extern "C" fn tess_metrics_add(
         token_acquires: c.tok_acquires,
         token_acquire_ns: c.tok_acquire_ns,
         token_revokes: c.tok_revokes,
+        prefetch_ios: c.prefetch_ios,
+        prefetch_ranges: c.prefetch_ranges,
         tokens_cached: tokens,
         cache_bytes: cache,
         cache_dirty_bytes: dirty,

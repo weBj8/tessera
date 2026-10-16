@@ -125,6 +125,12 @@ struct inode *tess_iget(struct super_block *sb, const struct tess_attr *a)
 		inode->i_op = &tess_file_iops;
 		inode->i_fop = &tess_file_fops;
 		inode->i_mapping->a_ops = &tess_aops;
+		/* Folios up to one file system block: they never span two
+		 * blocks (folios are aligned to their size). */
+		mapping_set_folio_order_range(inode->i_mapping, 0,
+			min_t(unsigned int,
+			      ilog2(TESS_SB(sb)->block_size >> PAGE_SHIFT),
+			      MAX_PAGECACHE_ORDER));
 		break;
 	case S_IFLNK:
 		inode->i_op = &tess_symlink_iops;

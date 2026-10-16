@@ -8,7 +8,8 @@
  * EWOULDBLOCK (LOCK_NB). An unpinned (released) token is given up like
  * any other. A node that fails loses its locks with its tokens (§13).
  *
- * The mode pinned by a file is kept in `file->private_data`.
+ * The mode pinned by a file is kept in its flock slot (tess_flock_slot:
+ * `struct tess_file` of a regular file, `private_data` of a directory).
  *
  * `Open{ino}` tokens (open files, orphan reclaim) use the same revoke
  * rule: a pinned token is kept. See tess_file_open() in vfs/file.c.
@@ -24,7 +25,7 @@
 
 static uintptr_t held_mode(struct file *file)
 {
-	return (uintptr_t)READ_ONCE(file->private_data);
+	return READ_ONCE(*tess_flock_slot(file));
 }
 
 static void unpin(struct tess_sb *s, struct file *file)
@@ -32,7 +33,7 @@ static void unpin(struct tess_sb *s, struct file *file)
 	if (held_mode(file)) {
 		tess_tok_put_mode(s, TESS_KEY_FLOCK, file_inode(file)->i_ino,
 				  held_mode(file) - 1);
-		WRITE_ONCE(file->private_data, NULL);
+		WRITE_ONCE(*tess_flock_slot(file), 0);
 	}
 }
 
@@ -118,7 +119,7 @@ int tess_flock(struct file *file, int cmd, struct file_lock *fl)
 		locks_lock_file_wait(file, &un);
 		return err;
 	}
-	WRITE_ONCE(file->private_data, (void *)(uintptr_t)(mode + 1));
+	WRITE_ONCE(*tess_flock_slot(file), mode + 1);
 	return 0;
 }
 

@@ -672,6 +672,8 @@ static int tess_metrics_cmd(struct sk_buff *skb, struct genl_info *info)
 			.tok_acquires = atomic64_read(&s->cnt.tok_acquires),
 			.tok_acquire_ns = atomic64_read(&s->cnt.tok_acquire_ns),
 			.tok_revokes = atomic64_read(&s->cnt.tok_revokes),
+			.prefetch_ios = atomic64_read(&s->cnt.prefetch_ios),
+			.prefetch_ranges = atomic64_read(&s->cnt.prefetch_ranges),
 		};
 
 		tess_lock(s);
