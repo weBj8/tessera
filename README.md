@@ -104,11 +104,12 @@ tess node add node3 --data 10.0.0.3 --quorum
 tess cluster status                               # voters [1, 2, 3]
 ```
 
-A disk on each node (run each `nsd create` on the node that has the disk),
-one file system over all three, mounted everywhere:
+A disk on each node, one file system over all three, mounted everywhere:
 
 ```sh
-tess nsd create d1 --device /dev/sdb              # on node1; d2 on node2, d3 on node3
+tess nsd create d1 --device /dev/sdb
+tess nsd create d2 --server node2 --device /dev/sdb
+tess nsd create d3 --server node3 --device /dev/sdb
 tess fs create fs1 --nsd d1 --nsd d2 --nsd d3 --slots 3
 tess fs mount fs1 /mnt/fs1                        # on every node
 ```

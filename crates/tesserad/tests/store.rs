@@ -136,6 +136,35 @@ fn bootstrap_join_failover_restart() {
         .unwrap();
     assert_eq!(after.cluster.epoch, 5);
     assert_eq!(nodes[1].client().require().unwrap().cluster.name, "renamed");
+    // A disk on another node is labelled by that node's daemon
+    // (`tess nsd create --server`); a stranger's cluster id is refused.
+    let img = base.join("disk.img");
+    std::fs::File::create(&img)
+        .unwrap()
+        .set_len(64 << 20)
+        .unwrap();
+    let dev = img.to_str().unwrap();
+    nodes[0]
+        .client()
+        .label_disk(3, dev, [7; 16], [9; 16], false)
+        .unwrap();
+    let raw = std::fs::read(&img).unwrap();
+    let offs = tess_format::label::label_offsets(raw.len() as u64).unwrap();
+    let at = offs[0] as usize;
+    let (l, _) = tess_format::label::NsdLabel::choose(
+        &raw[at..at + tess_format::label::LABEL_SIZE],
+        &raw[offs[1] as usize..offs[1] as usize + tess_format::label::LABEL_SIZE],
+    )
+    .unwrap();
+    assert_eq!((l.cluster_id, l.nsd_id), ([7; 16], [9; 16]));
+    assert!(
+        nodes[0]
+            .client()
+            .label_disk(3, dev, [7; 16], [10; 16], false)
+            .is_err(),
+        "labelled twice without --force"
+    );
+    assert!(nodes[1].client().label_disk(3, dev, [8; 16], [10; 16], true).is_err());
     // The export follows on every node.
     wait_for("export", || {
         nodes.iter().all(|n| {

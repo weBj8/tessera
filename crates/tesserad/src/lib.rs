@@ -5,6 +5,7 @@
 pub mod api;
 pub mod config;
 pub mod daemon;
+pub mod disk;
 pub mod genl;
 pub mod key;
 pub mod metrics;

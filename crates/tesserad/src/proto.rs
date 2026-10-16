@@ -30,6 +30,15 @@ pub enum Request {
     Status = 3,
     /// Parallel admin jobs (§19.3): replicated, keep the epoch.
     Job(JobCmd) = 4,
+    /// Write a fresh NSD label to `device` on node `node` (routed to that
+    /// node's daemon, which writes it: `tess nsd create --server`).
+    LabelDisk {
+        node: u32,
+        device: Bytes,
+        cluster_id: [u8; 16],
+        nsd_id: [u8; 16],
+        force: bool,
+    } = 5,
 }
 
 /// Job commands of the config store (§19.3).
@@ -115,6 +124,8 @@ pub enum Response {
         from: u64,
         to: u64,
     } = 7,
+    /// Done (`LabelDisk`).
+    Ok = 8,
 }
 
 /// Daemon-to-daemon payload.

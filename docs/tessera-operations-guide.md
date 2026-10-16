@@ -90,15 +90,17 @@ everything on it first).
 
 ## 4. Disks (NSDs)
 
-Run `tess nsd create` on the node the disk is attached to (G46):
+A disk belongs to the node it is attached to, its server:
 
 ```sh
-tess nsd create d1 --device /dev/disk/by-id/nvme-…   # --fg N for a failure group other than the node id
+tess nsd create d1 --device /dev/disk/by-id/nvme-…   # a disk of this node
+tess nsd create d2 --server node2 --device /dev/disk/by-id/nvme-…   # from any node
 tess nsd list
 ```
 
-It writes a label at the start of the device and adds the NSD to the
-configuration, with this node as its server. `--force` overwrites an
+`--fg N` sets a failure group other than the server's node id. The
+server's daemon writes a label at the start of the device, then the NSD
+goes into the configuration. `--force` overwrites an
 existing label. Use stable device paths (`/dev/disk/by-id/…`): the path is
 stored in the configuration.
 

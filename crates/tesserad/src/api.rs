@@ -70,6 +70,28 @@ impl Client {
         }
     }
 
+    /// Label `device` on node `node` as NSD `nsd_id` of `cluster_id`
+    /// (through that node's daemon).
+    pub fn label_disk(
+        &self,
+        node: u32,
+        device: &str,
+        cluster_id: [u8; 16],
+        nsd_id: [u8; 16],
+        force: bool,
+    ) -> Res<()> {
+        match self.call_retry(&Request::LabelDisk {
+            node,
+            device: tess_proto::wire::Bytes(device.as_bytes().to_vec()),
+            cluster_id,
+            nsd_id,
+            force,
+        })? {
+            Response::Ok => Ok(()),
+            r => Err(format!("unexpected reply {r:?}").into()),
+        }
+    }
+
     /// The committed configuration, `None` if no cluster exists yet.
     pub fn get(&self) -> Res<Option<ClusterConfig>> {
         match self.call_retry(&Request::Get)? {

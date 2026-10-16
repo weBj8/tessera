@@ -12,7 +12,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-mod disk;
+use tesserad::disk;
 use tess_proto::ctl::{Mkfs, MkfsDisk as CtlMkfsDisk, PeerState};
 use tesserad::api::Client;
 use tesserad::config::{self, ClusterConfig, FsConfig, NsdConfig, NsdState, hex};
@@ -181,12 +181,16 @@ enum NsdCmd {
         /// Block device on this node.
         #[arg(long)]
         device: PathBuf,
-        /// Failure group (default: this node's id).
+        /// Failure group (default: the server's node id).
         #[arg(long)]
         fg: Option<u32>,
         /// Overwrite an existing label.
         #[arg(long)]
         force: bool,
+        /// The node the disk is attached to (default: this node). Its
+        /// daemon writes the label.
+        #[arg(long)]
+        server: Option<String>,
     },
     /// List NSDs.
     List,
@@ -559,18 +563,26 @@ fn run(cli: Cli) -> Res {
             device,
             fg,
             force,
+            server,
         }) => {
             let c = api.require()?;
-            let host = hostname()?;
+            let host = match server {
+                Some(s) => s,
+                None => hostname()?,
+            };
             let me = c
                 .node_by_name(&host)
-                .ok_or_else(|| format!("this host ({host}) is not a cluster node"))?
+                .ok_or_else(|| format!("{host} is not a cluster node"))?
                 .id;
             if c.nsds.iter().any(|d| d.name == name) {
                 return Err(format!("NSD {name} exists").into());
             }
             let id = random_id()?;
-            disk::label(&device, c.cluster_id()?, id, force)?;
+            if host == hostname()? {
+                disk::label(&device, c.cluster_id()?, id, force)?;
+            } else {
+                api.label_disk(me, &device.display().to_string(), c.cluster_id()?, id, force)?;
+            }
             let d = NsdConfig {
                 state: NsdState::Up,
                 name: name.clone(),

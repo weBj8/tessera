@@ -698,6 +698,40 @@ impl Daemon {
         if let Request::Bootstrap { config } = req {
             return self.bootstrap(&config.0, reply);
         }
+        if let Request::LabelDisk {
+            node,
+            ref device,
+            cluster_id,
+            nsd_id,
+            force,
+        } = req
+        {
+            if node != self.me() {
+                // Only for a local client: forwarded requests stop here.
+                match reply {
+                    Reply::Local(tx) if node != 0 => {
+                        let req_id = self.next_req;
+                        self.next_req += 1;
+                        self.fwd.insert(req_id, (Instant::now(), tx));
+                        self.send(node, PeerBody::Forward { req_id, req });
+                    }
+                    r => self.reply(r, Response::Error(text("not the disk's node"))),
+                }
+                return Ok(());
+            }
+            // The cluster id must be ours: only members label disks.
+            let resp = if self.cfg.as_ref().and_then(|c| c.cluster_id().ok()) != Some(cluster_id) {
+                Response::Error(text("not a member of that cluster"))
+            } else {
+                let dev = std::path::Path::new(std::str::from_utf8(&device.0).unwrap_or(""));
+                match crate::disk::label(dev, cluster_id, nsd_id, force) {
+                    Ok(()) => Response::Ok,
+                    Err(e) => Response::Error(text(format!("{}: {e}", self.o.name))),
+                }
+            };
+            self.reply(reply, resp);
+            return Ok(());
+        }
         let Some(r) = self.raft.as_ref() else {
             let resp = match req {
                 Request::Get => Response::Config(Bytes::default()),
@@ -745,7 +779,7 @@ impl Daemon {
                 self.propose(cmd, reply)?;
             }
             Request::Job(j) => self.propose(ConfigCmd::Job(j), reply)?,
-            Request::Status | Request::Bootstrap { .. } => {}
+            Request::Status | Request::Bootstrap { .. } | Request::LabelDisk { .. } => {}
         }
         Ok(())
     }
