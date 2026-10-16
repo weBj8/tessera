@@ -12,6 +12,7 @@ extern crate alloc;
 
 pub mod fs;
 pub mod net;
+pub mod plock;
 pub mod policy;
 pub mod svc;
 pub mod tok;

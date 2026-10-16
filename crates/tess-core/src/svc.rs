@@ -17,12 +17,13 @@ use tess_proto::catalog::{self, Body, EXT_FS_ID, Ext, Op};
 use tess_proto::ctl::ServeNsds;
 use tess_proto::frame::Kind;
 use tess_proto::msg::{
-    Empty, NsdFlush, NsdInfo, NsdInfoReply, NsdRead, NsdReadReply, NsdWrite, NsdWriteReply,
-    TokRelinquish,
+    Empty, NsdFlush, NsdInfo, NsdInfoReply, NsdRead, NsdReadReply, NsdWrite, NsdWriteReply, Plock,
+    PlockReply, PlockReq, TokRelinquish, plock,
 };
 use tess_proto::types::{DataLoc, Epochs, IoClass, Mode, NodeId, TessErr, TokenKey};
 
 use crate::net::{Action, Event, Node, Request};
+use crate::plock::PlockTable;
 use crate::tok::{Acquire, Step, TokServer};
 
 /// NSD requests address 512-byte sectors.
@@ -57,6 +58,36 @@ pub fn block_sums(data: &[u8]) -> Vec<u8> {
         out.extend_from_slice(&fnv.to_le_bytes());
     }
     out
+}
+
+/// Bytes of a POSIX lock conflict in [`Out::NsdDone`]: holder node (0
+/// for this node), kind, pid (u32 each, then 4 zero bytes), start and end (u64), little
+/// endian; all zero for none.
+pub const PLOCK_CONFLICT_LEN: usize = 32;
+
+pub fn plock_conflict(c: Option<&(NodeId, Plock)>) -> Vec<u8> {
+    let mut b = Vec::with_capacity(PLOCK_CONFLICT_LEN);
+    let (n, l) = match c {
+        Some((n, l)) => (*n, l.clone()),
+        None => (
+            0,
+            Plock {
+                ino: 0,
+                owner: 0,
+                pid: 0,
+                start: 0,
+                end: 0,
+                kind: 0,
+            },
+        ),
+    };
+    b.extend_from_slice(&n.to_le_bytes());
+    b.extend_from_slice(&u32::from(l.kind).to_le_bytes());
+    b.extend_from_slice(&l.pid.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(&l.start.to_le_bytes());
+    b.extend_from_slice(&l.end.to_le_bytes());
+    b
 }
 
 /// Output for the embedder.
@@ -129,6 +160,12 @@ enum Pending {
         idx: usize,
         op: Op,
     },
+    /// A POSIX lock request; finishes with [`Out::NsdDone`] carrying
+    /// [`plock_conflict`] bytes.
+    Plock {
+        cookie: u64,
+        set: bool,
+    },
     /// Fire-and-forget (relinquish).
     Ignore,
     /// A `TokReport` this node sent as the new token server of `fs_id`.
@@ -148,6 +185,9 @@ struct AcqState {
 pub struct Services {
     node: Node,
     ts: TokServer,
+    /// POSIX lock tables of the file systems this node is the lock home
+    /// (token server) of (§10.10).
+    plocks: BTreeMap<[u8; 16], PlockTable>,
     calls: BTreeMap<u64, Pending>,
     acquires: BTreeMap<u64, AcqState>,
     out: VecDeque<Out>,
@@ -182,6 +222,7 @@ impl Services {
         Self {
             node,
             ts: TokServer::new(),
+            plocks: BTreeMap::new(),
             calls: BTreeMap::new(),
             acquires: BTreeMap::new(),
             out: VecDeque::new(),
@@ -208,6 +249,7 @@ impl Services {
             if mine && !self.serving.contains(&r.fs_id) {
                 self.serving.insert(r.fs_id);
                 self.ts.begin_rebuild(r.fs_id, members.iter().copied());
+                self.plocks.insert(r.fs_id, PlockTable::new());
                 let mut blind = alloc::collections::BTreeSet::new();
                 for n in removed {
                     blind.insert(*n);
@@ -229,6 +271,7 @@ impl Services {
                 self.send_reports();
             } else if !mine && self.serving.remove(&r.fs_id) {
                 self.ts.forget_fs(&r.fs_id);
+                self.plocks.remove(&r.fs_id);
             }
         }
         let known = |f: &[u8; 16]| roles.iter().any(|r| r.fs_id == *f);
@@ -236,6 +279,7 @@ impl Services {
         for f in gone {
             self.serving.remove(&f);
             self.ts.forget_fs(&f);
+            self.plocks.remove(&f);
         }
     }
 
@@ -283,10 +327,12 @@ impl Services {
         from: NodeId,
         xid: u64,
         tokens: Vec<tess_proto::msg::HeldToken>,
+        plocks: Vec<Plock>,
     ) {
         let body = Body::TokReportReply(tess_proto::msg::TokReportReply {
             tokens,
             next_cursor: None,
+            plocks,
         });
         self.reply(from, xid, &body, &[]);
     }
@@ -331,6 +377,32 @@ impl Services {
     /// The journal of `node` in `fs_id` was replayed (§13.1 step 6).
     pub fn recovered(&mut self, fs_id: [u8; 16], node: NodeId) {
         self.ts.recovered(fs_id, node);
+        // A failed node's POSIX locks go with it (§13).
+        if let Some(t) = self.plocks.get_mut(&fs_id) {
+            t.drop_node(node);
+        }
+    }
+
+    /// POSIX locks of `fs_id` at this lock home (tests, status).
+    pub fn plock_table(&self, fs_id: &[u8; 16]) -> Option<&PlockTable> {
+        self.plocks.get(fs_id)
+    }
+
+    /// Set, clear or test a POSIX lock at the lock home `server` of
+    /// `fs_id` (§10.10). Finishes with [`Out::NsdDone`] for `cookie`:
+    /// status `Busy` when a set conflicts, `data` the conflict
+    /// ([`plock_conflict`]) and `size` 1 if there is one.
+    pub fn plock(&mut self, cookie: u64, server: NodeId, fs_id: [u8; 16], req: PlockReq) {
+        let set = req.op == plock::SET;
+        let p = Pending::Plock { cookie, set };
+        if let Err(e) = self.call(server, &Body::Plock(req), Some(&fs_id), &[], p) {
+            self.out.push_back(Out::NsdDone {
+                cookie,
+                status: e,
+                data: plock_conflict(None),
+                size: 0,
+            });
+        }
     }
 
     /// Whether `node`'s tokens of `fs_id` are in recovery.
@@ -444,10 +516,26 @@ impl Services {
         match (body, fs_id) {
             // Tokens of a file system served elsewhere (the role moved):
             // the requester re-reads the role and retries.
-            (Body::TokAcquire(_) | Body::TokRelinquish(_), Some(fs))
+            (Body::TokAcquire(_) | Body::TokRelinquish(_) | Body::Plock(_), Some(fs))
                 if !self.serving.contains(&fs) =>
             {
                 self.reply_err(&r, TessErr::StaleEpoch);
+            }
+            // The lock table is complete once every member reported.
+            (Body::Plock(_), Some(fs)) if self.ts.rebuild(&fs).is_some() => {
+                self.reply_err(&r, TessErr::Recovering);
+            }
+            (Body::Plock(q), Some(fs)) => {
+                let t = self.plocks.entry(fs).or_default();
+                let conflict = if q.op == plock::TEST {
+                    t.test(r.from, &q.lock)
+                } else {
+                    t.set(r.from, &q.lock).err()
+                };
+                let body = Body::PlockReply(PlockReply {
+                    conflict: conflict.into_iter().collect(),
+                });
+                self.reply(r.from, r.xid, &body, &[]);
             }
             (Body::TokReport(_), Some(fs)) => self.out.push_back(Out::Report {
                 from: r.from,
@@ -766,6 +854,8 @@ impl Services {
         }
         self.out
             .retain(|o| !matches!(o, Out::NsdDone { cookie: c, .. } | Out::TokDone { cookie: c, .. } if *c == cookie));
+        self.calls
+            .retain(|_, p| !matches!(p, Pending::Plock { cookie: c, .. } if *c == cookie));
     }
 
     fn on_reply(&mut self, xid: u64, status: TessErr, body: &[u8], bulk: Vec<u8>) {
@@ -780,6 +870,16 @@ impl Services {
                     && let Ok((Body::TokReportReply(m), _)) =
                         Body::decode_for(Op::TokReport, Kind::Reply, status, body)
                 {
+                    if self
+                        .ts
+                        .rebuild(&fs_id)
+                        .is_some_and(|rb| rb.pending.contains(&node))
+                    {
+                        let t = self.plocks.entry(fs_id).or_default();
+                        for l in &m.plocks {
+                            t.apply(node, l);
+                        }
+                    }
                     self.ts.report(fs_id, node, &m.tokens);
                 }
                 // Otherwise the next tick asks again.
@@ -819,6 +919,36 @@ impl Services {
                     }
                 }
                 self.out.push_back(done);
+            }
+            Pending::Plock { cookie, set } => {
+                let reply = (status == TessErr::Ok)
+                    .then(|| Body::decode_for(Op::Plock, Kind::Reply, status, body).ok())
+                    .flatten();
+                let (status, conflict) = match reply {
+                    Some((Body::PlockReply(m), _)) => {
+                        // A holder on this node is reported as node 0.
+                        let local = self.node.local().unwrap_or(0);
+                        let c = m
+                            .conflict
+                            .into_iter()
+                            .next()
+                            .map(|(n, l)| (if n == local { 0 } else { n }, l));
+                        let st = if set && c.is_some() {
+                            TessErr::Busy
+                        } else {
+                            TessErr::Ok
+                        };
+                        (st, c)
+                    }
+                    _ if status == TessErr::Ok => (TessErr::Proto, None),
+                    _ => (status, None),
+                };
+                self.out.push_back(Out::NsdDone {
+                    cookie,
+                    status,
+                    size: u64::from(conflict.is_some()),
+                    data: plock_conflict(conflict.as_ref()),
+                });
             }
             Pending::Acquire { cookie, idx, op } => {
                 let b = if status == TessErr::Ok {

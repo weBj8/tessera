@@ -324,6 +324,11 @@
 #define TESS_SNAP_LIST 2
 
 /**
+ * Bytes of a POSIX lock conflict ([`tess_node_plock`]).
+ */
+#define TESS_PLOCK_CONFLICT_LEN 32
+
+/**
  * Opaque mounted file system.
  */
 struct tess_fs;
@@ -1295,6 +1300,22 @@ void tess_fs_tok_used(struct tess_fs *f);
 void tess_fs_tok_report(struct tess_fs *f, struct tess_node *n, uint32_t from, uint64_t xid);
 
 /**
+ * A POSIX lock request of this mount was granted (or a lock cleared):
+ * keep it for reports to a new lock home (§10.10). `kind` and the range
+ * as in [`tess_node_plock`].
+ *
+ * # Safety
+ * `f` must be live.
+ */
+void tess_fs_plock_held(struct tess_fs *f,
+                        uint64_t ino,
+                        uint64_t owner,
+                        uint32_t pid,
+                        uint64_t start,
+                        uint64_t end,
+                        uint32_t kind);
+
+/**
  * Answer a `TokReport` for a file system not mounted here (nothing held).
  *
  * # Safety
@@ -1982,6 +2003,29 @@ int32_t tess_node_tok_acquire(struct tess_node *n,
                               uint32_t key_type,
                               uint64_t key_ino,
                               uint32_t want);
+
+/**
+ * Set (`op` 0) or test (`op` 1) a POSIX lock of `fs_id` at its lock home
+ * (§10.10): bytes `start..=end` of `ino`, `kind` 0 unlock, 1 read,
+ * 2 write, for lock owner `owner` (unique on this node) of process `pid`.
+ * Completes with `TESS_ACT_NSD_DONE` for `cookie`: status `-EBUSY` when
+ * a set conflicts; `data` the conflict (`TESS_PLOCK_CONFLICT_LEN` bytes:
+ * node, kind, pid as u32, 4 zero bytes, start, end as u64), `size` 1 if
+ * there is one.
+ *
+ * # Safety
+ * `n` live, `fs_id` 16 readable bytes.
+ */
+int32_t tess_node_plock(struct tess_node *n,
+                        uint64_t cookie,
+                        const uint8_t *fs_id,
+                        uint32_t op,
+                        uint64_t ino,
+                        uint64_t owner,
+                        uint32_t pid,
+                        uint64_t start,
+                        uint64_t end,
+                        uint32_t kind);
 
 /**
  * Forget call `cookie` (its waiter gave up).

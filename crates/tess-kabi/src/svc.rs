@@ -205,6 +205,67 @@ pub unsafe extern "C" fn tess_node_tok_acquire(
     0
 }
 
+/// Set (`op` 0) or test (`op` 1) a POSIX lock of `fs_id` at its lock home
+/// (§10.10): bytes `start..=end` of `ino`, `kind` 0 unlock, 1 read,
+/// 2 write, for lock owner `owner` (unique on this node) of process `pid`.
+/// Completes with `TESS_ACT_NSD_DONE` for `cookie`: status `-EBUSY` when
+/// a set conflicts; `data` the conflict (`TESS_PLOCK_CONFLICT_LEN` bytes:
+/// node, kind, pid as u32, 4 zero bytes, start, end as u64), `size` 1 if
+/// there is one.
+///
+/// # Safety
+/// `n` live, `fs_id` 16 readable bytes.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tess_node_plock(
+    n: *mut tess_node,
+    cookie: u64,
+    fs_id: *const u8,
+    op: u32,
+    ino: u64,
+    owner: u64,
+    pid: u32,
+    start: u64,
+    end: u64,
+    kind: u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(n), Some(fs)) = (unsafe { node(n) }, unsafe { id16(fs_id) }) else {
+        return TESS_EINVAL;
+    };
+    let Some(server) = n
+        .prepared
+        .iter()
+        .find(|p| p.fs_id == fs)
+        .map(|p| p.token_server)
+    else {
+        return TESS_EINVAL;
+    };
+    let (Ok(op), Ok(kind)) = (u8::try_from(op), u8::try_from(kind)) else {
+        return TESS_EINVAL;
+    };
+    let req = tess_proto::msg::PlockReq {
+        op,
+        lock: tess_proto::msg::Plock {
+            ino,
+            owner,
+            pid,
+            start,
+            end,
+            kind,
+        },
+    };
+    if req.check().is_err() {
+        return TESS_EINVAL;
+    }
+    n.svc.plock(cookie, server, fs, req);
+    0
+}
+
+/// Bytes of a POSIX lock conflict ([`tess_node_plock`]).
+pub const TESS_PLOCK_CONFLICT_LEN: usize = 32;
+const _: () = assert!(TESS_PLOCK_CONFLICT_LEN == tess_core::svc::PLOCK_CONFLICT_LEN);
+
 /// Forget call `cookie` (its waiter gave up).
 ///
 /// # Safety

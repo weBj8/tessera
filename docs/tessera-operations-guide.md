@@ -247,6 +247,15 @@ tess fileset delete /mnt/fs1 proj             # its root must be empty; stays as
 Renames and hard links across fileset boundaries fail with `EXDEV`, as
 across file systems.
 
+## 8a. Locks
+
+`flock(2)` and POSIX `fcntl` byte-range locks (`F_SETLK`, `F_SETLKW`,
+`F_GETLK`, and the OFD variants) are cluster-wide: a lock taken on one node
+is seen and respected on every other node. Byte-range locks are kept by the
+file system's token server node; `F_GETLK` reports a holder on another node
+with its pid negated. A node that fails loses its locks once its journal is
+recovered. Waiters retry every 20 ms rather than queueing (G48).
+
 ## 9. Snapshots
 
 ```sh

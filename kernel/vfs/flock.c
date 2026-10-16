@@ -18,6 +18,7 @@
 #include <linux/filelock.h>
 #include <linux/fs.h>
 #include <linux/sched/signal.h>
+#include <linux/unaligned.h>
 
 #include "../tessera.h"
 
@@ -157,4 +158,153 @@ void tess_flock_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 	}
 	*kept = TESS_MODE_NL;
 	tess_fs_tok_end_revoke(s->fs, kt, q->key_ino, *kept, seq);
+}
+
+/*
+ * Cluster-wide POSIX byte-range locks (fcntl F_SETLK/F_SETLKW/F_GETLK and
+ * the OFD variants, §10.10). The lock home is the file system's token
+ * server: it keeps every node's locks with their owners and ranges and
+ * refuses conflicting ones. A granted lock is also set in the local VFS
+ * lists, so close() and exit release it through this handler. Unlocks go
+ * local first, so the local lists never hold a lock the home has not
+ * granted. Blocked F_SETLKW waiters retry every FLOCK_RETRY_MS (G48).
+ * A node that fails loses its locks when its journal is recovered.
+ */
+#define TESS_PLOCK_UNLOCK 0
+#define TESS_PLOCK_READ 1
+#define TESS_PLOCK_WRITE 2
+#define TESS_PLOCK_SET 0
+#define TESS_PLOCK_TEST 1
+/* Pid sent for an OFD lock (reported as -1, as locally). */
+#define TESS_PLOCK_OFD_PID U32_MAX
+/* How long a lock request waits for an unreachable or recovering home. */
+#define TESS_PLOCK_RETRY_MS 180000
+
+struct plock_req {
+	u64 ino, owner, start, end;
+	u32 pid, kind;
+};
+
+static int plock_home(struct tess_sb *s, u32 op, const struct plock_req *r,
+		      bool wait, bool intr, u8 *conflict, bool *found)
+{
+	unsigned int waited = 0;
+	int err;
+
+	for (;;) {
+		if (READ_ONCE(s->expelled))
+			return -EIO;
+		err = tess_plock_call(s->fs_id, op, r->ino, r->owner, r->pid,
+				      r->start, r->end, r->kind, conflict,
+				      found);
+		if (!err)
+			return 0;
+		if (err == -EBUSY) {
+			if (!wait)
+				return -EAGAIN;
+		} else if (err != -EAGAIN && err != TESS_ERECOVERING &&
+			   err != -ETIMEDOUT) {
+			return err;
+		} else if (waited >= TESS_PLOCK_RETRY_MS) {
+			pr_warn_ratelimited("tessera: lock home of inode %llu: %d after %u ms\n",
+					    r->ino, err, waited);
+			return err;
+		}
+		if (intr) {
+			if (msleep_interruptible(FLOCK_RETRY_MS) ||
+			    signal_pending(current))
+				return -ERESTARTSYS;
+		} else {
+			msleep(FLOCK_RETRY_MS);
+		}
+		waited += FLOCK_RETRY_MS;
+	}
+}
+
+static void plock_held(struct tess_sb *s, const struct plock_req *r)
+{
+	tess_lock(s);
+	tess_fs_plock_held(s->fs, r->ino, r->owner, r->pid, r->start, r->end,
+			   r->kind);
+	tess_unlock(s);
+}
+
+int tess_posix_lock(struct file *file, int cmd, struct file_lock *fl)
+{
+	struct inode *inode = file_inode(file);
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	u8 c[TESS_PLOCK_CONFLICT_LEN];
+	struct plock_req r;
+	bool found = false;
+	int err;
+
+	if (!(fl->c.flc_flags & FL_POSIX))
+		return -ENOLCK;
+	r.ino = inode->i_ino;
+	r.owner = (u64)(uintptr_t)fl->c.flc_owner;
+	r.pid = (fl->c.flc_flags & FL_OFDLCK) ? TESS_PLOCK_OFD_PID :
+						 (u32)fl->c.flc_pid;
+	r.start = fl->fl_start;
+	r.end = fl->fl_end;
+	r.kind = fl->c.flc_type == F_WRLCK ? TESS_PLOCK_WRITE :
+		 fl->c.flc_type == F_RDLCK ? TESS_PLOCK_READ :
+					     TESS_PLOCK_UNLOCK;
+
+	if (IS_GETLK(cmd)) {
+		err = plock_home(s, TESS_PLOCK_TEST, &r, false, true, c, &found);
+		if (err)
+			return err;
+		if (!found) {
+			fl->c.flc_type = F_UNLCK;
+			return 0;
+		}
+		{
+			u32 node = get_unaligned_le32(c);
+			u32 kind = get_unaligned_le32(c + 4);
+			u32 pid = get_unaligned_le32(c + 8);
+
+			fl->c.flc_type = kind == TESS_PLOCK_WRITE ? F_WRLCK :
+								    F_RDLCK;
+			fl->fl_start = get_unaligned_le64(c + 16);
+			fl->fl_end = get_unaligned_le64(c + 24);
+			fl->c.flc_flags &= ~FL_OFDLCK;
+			if (pid == TESS_PLOCK_OFD_PID) {
+				fl->c.flc_flags |= FL_OFDLCK;
+				fl->c.flc_pid = -1;
+			} else {
+				/* Another node's pid: negative, as remote
+				 * locks are reported (locks_translate_pid). */
+				fl->c.flc_pid = node ? -(pid_t)pid : (pid_t)pid;
+			}
+		}
+		return 0;
+	}
+	if (!IS_SETLK(cmd) && !IS_SETLKW(cmd))
+		return -EINVAL;
+
+	if (r.kind == TESS_PLOCK_UNLOCK) {
+		err = locks_lock_file_wait(file, fl);
+		if (err)
+			return err;
+		/* Must reach the home, even for a process being killed. */
+		err = plock_home(s, TESS_PLOCK_SET, &r, false, false, c, &found);
+		if (!err)
+			plock_held(s, &r);
+		return err;
+	}
+	err = plock_home(s, TESS_PLOCK_SET, &r, IS_SETLKW(cmd), true, c,
+			 &found);
+	if (err)
+		return err;
+	plock_held(s, &r);
+	err = locks_lock_file_wait(file, fl);
+	if (err) {
+		/* Give the home's grant back. Locks of this owner merged
+		 * into it over the range go too (rare: local refusals are
+		 * deadlock detection and allocation failures). */
+		r.kind = TESS_PLOCK_UNLOCK;
+		if (!plock_home(s, TESS_PLOCK_SET, &r, false, false, c, &found))
+			plock_held(s, &r);
+	}
+	return err;
 }

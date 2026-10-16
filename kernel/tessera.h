@@ -359,6 +359,10 @@ void tess_tokset_done(struct tess_sb *s, struct tess_tokset *ts);
 
 /* vfs/flock.c */
 int tess_flock(struct file *file, int cmd, struct file_lock *fl);
+int tess_posix_lock(struct file *file, int cmd, struct file_lock *fl);
+int tess_plock_call(const u8 fs_id[16], u32 op, u64 ino, u64 owner, u32 pid,
+		    u64 start, u64 end, u32 kind, u8 conflict[TESS_PLOCK_CONFLICT_LEN],
+		    bool *found);
 /* Answer a revoke of a Flock token; called with the mount locked. */
 void tess_flock_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 		       u32 *kept, u64 *seq);

@@ -182,6 +182,34 @@ int tess_tok_acquire(u32 server, const u8 fs_id[16], u32 key_type,
 	}
 }
 
+/*
+ * One POSIX lock request to the lock home of `fs_id` (§10.10). 0, -EBUSY
+ * (a set conflicts) or an error; `conflict` and `found` describe the
+ * conflicting lock (tess_node_plock).
+ */
+int tess_plock_call(const u8 fs_id[16], u32 op, u64 ino, u64 owner, u32 pid,
+		    u64 start, u64 end, u32 kind,
+		    u8 conflict[TESS_PLOCK_CONFLICT_LEN], bool *found)
+{
+	struct tess_call c;
+	int err;
+
+	call_init(&c, conflict, TESS_PLOCK_CONFLICT_LEN);
+	mutex_lock(&tm.lock);
+	call_add(&c);
+	err = tess_node_plock(tm.node, c.cookie, fs_id, op, ino, owner, pid,
+			      start, end, kind);
+	if (err)
+		list_del_init(&c.list);
+	else
+		tess_run_actions();
+	mutex_unlock(&tm.lock);
+	if (!err)
+		err = call_wait(&c);
+	*found = c.size != 0;
+	return err;
+}
+
 /* ---- serving local disks to peers (§11.5) ------------------------------- */
 
 struct tess_serve {

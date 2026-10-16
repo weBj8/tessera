@@ -438,6 +438,25 @@ cluster() {
 	vm "${VMS[1]}" "flock -n -s $m/lockf true"
 	wait
 
+	log "POSIX byte-range locks are cluster-wide"
+	for v in "${VMS[@]}"; do
+		ssh "$HOST" "incus file push -q /dev/stdin $v/root/plock.py" <"$ROOT/tests/vm/plock.py"
+	done
+	vm "${VMS[0]}" "python3 /root/plock.py hold $m/lockp 0 100 8" &
+	sleep 3
+	if vm "${VMS[1]}" "python3 /root/plock.py try $m/lockp 50 1"; then
+		log "FAIL: two nodes held overlapping write locks"
+		return 1
+	fi
+	vm "${VMS[1]}" "python3 /root/plock.py try $m/lockp 100 100"
+	vm "${VMS[2]}" "python3 /root/plock.py test $m/lockp 0 1" | tee "$LOGS/cluster.plock"
+	grep -Eq '^w 0 99 -[0-9]+$' "$LOGS/cluster.plock"
+	t=$SECONDS
+	vm "${VMS[2]}" "python3 /root/plock.py wait $m/lockp 90 20"
+	[ $((SECONDS - t)) -ge 2 ]
+	wait
+	vm "${VMS[1]}" "python3 /root/plock.py test $m/lockp 0 0" | grep -qx free
+
 	log "a user quota holds across nodes"
 	vm "${VMS[0]}" "mkdir -m 777 $m/q && tess quota set fs3 --user 4242 --bytes 8M --inodes 30"
 	for v in "${VMS[@]}"; do

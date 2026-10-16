@@ -100,6 +100,9 @@ pub struct tess_fs {
     reply: Vec<u8>,
     /// Set for a handle that adds its last disk.
     add: Option<AddJob>,
+    /// POSIX locks this mount holds (node 0 = this node), reported to a
+    /// new lock home (§10.10).
+    plocks: tess_core::plock::PlockTable,
 }
 
 struct AddJob {
@@ -425,6 +428,7 @@ pub unsafe extern "C" fn tess_fs_open(
         data_end: alloc::vec![u64::MAX; n],
         mkfs: None,
         tok: TokClient::new(),
+        plocks: tess_core::plock::PlockTable::new(),
         held: Vec::new(),
         recovery: false,
         locking: false,
@@ -487,6 +491,7 @@ pub unsafe extern "C" fn tess_fs_open_recovery(
         data_end: alloc::vec![u64::MAX; nd],
         mkfs: None,
         tok: TokClient::new(),
+        plocks: tess_core::plock::PlockTable::new(),
         held: Vec::new(),
         recovery: true,
         locking: false,
@@ -522,6 +527,7 @@ pub unsafe extern "C" fn tess_fs_open_mkfs(blob: *const u8, len: usize) -> *mut 
             started: false,
         }),
         tok: TokClient::new(),
+        plocks: tess_core::plock::PlockTable::new(),
         held: Vec::new(),
         recovery: false,
         locking: false,
@@ -553,6 +559,7 @@ pub unsafe extern "C" fn tess_fs_open_add_disk(blob: *const u8, len: usize) -> *
         data_end: alloc::vec![u64::MAX; n],
         mkfs: None,
         tok: TokClient::new(),
+        plocks: tess_core::plock::PlockTable::new(),
         held: Vec::new(),
         recovery: false,
         locking: false,
@@ -2093,7 +2100,46 @@ pub unsafe extern "C" fn tess_fs_tok_report(
     let (Some(f), Some(n)) = (unsafe { fs(f) }, unsafe { node(n) }) else {
         return;
     };
-    n.svc.tok_report_reply(from, xid, f.tok.report());
+    n.svc
+        .tok_report_reply(from, xid, f.tok.report(), f.plocks.of_node(0));
+}
+
+/// A POSIX lock request of this mount was granted (or a lock cleared):
+/// keep it for reports to a new lock home (§10.10). `kind` and the range
+/// as in [`tess_node_plock`].
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_plock_held(
+    f: *mut tess_fs,
+    ino: u64,
+    owner: u64,
+    pid: u32,
+    start: u64,
+    end: u64,
+    kind: u32,
+) {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return;
+    };
+    let Ok(kind) = u8::try_from(kind) else {
+        return;
+    };
+    if start <= end && kind <= tess_proto::msg::plock::WRITE {
+        f.plocks.apply(
+            0,
+            &tess_proto::msg::Plock {
+                ino,
+                owner,
+                pid,
+                start,
+                end,
+                kind,
+            },
+        );
+    }
 }
 
 /// Answer a `TokReport` for a file system not mounted here (nothing held).
@@ -2104,7 +2150,7 @@ pub unsafe extern "C" fn tess_fs_tok_report(
 pub unsafe extern "C" fn tess_node_tok_report_none(n: *mut tess_node, from: u32, xid: u64) {
     // SAFETY: caller contract.
     if let Some(n) = unsafe { node(n) } {
-        n.svc.tok_report_reply(from, xid, Vec::new());
+        n.svc.tok_report_reply(from, xid, Vec::new(), Vec::new());
     }
 }
 

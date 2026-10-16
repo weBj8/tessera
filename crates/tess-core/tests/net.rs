@@ -375,6 +375,8 @@ mod svc {
         toks: Vec<TokClient>,
         /// `Out::Recover` seen per node.
         recover: Vec<(usize, NodeId)>,
+        /// POSIX locks each node holds (what a mount keeps for reports).
+        plocks: Vec<tess_core::plock::PlockTable>,
     }
 
     impl Cluster {
@@ -404,6 +406,9 @@ mod svc {
                 disk: vec![0; 64 * 1024],
                 toks: (0..3).map(|_| TokClient::new()).collect(),
                 recover: Vec::new(),
+                plocks: (0..3)
+                    .map(|_| tess_core::plock::PlockTable::new())
+                    .collect(),
             };
             // The token server collects everyone's (empty) reports.
             assert!(c.settle(0).is_empty());
@@ -465,7 +470,8 @@ mod svc {
                             Out::Recover { node, .. } => self.recover.push((n, node)),
                             Out::Report { from, xid, .. } => {
                                 let held = self.toks[n].report();
-                                self.net.nodes[n].tok_report_reply(from, xid, held);
+                                let locks = self.plocks[n].of_node(0);
+                                self.net.nodes[n].tok_report_reply(from, xid, held, locks);
                             }
                             o if n == i => done.push(o),
                             o => panic!("unexpected output on node {n}: {o:?}"),
@@ -772,5 +778,129 @@ mod svc {
         assert_eq!(c.toks[2].mode(&K2), Mode::Nl, "the RO holder was revoked");
         // The old server, if it came back with stale state, refuses.
         assert!(!c.net.nodes[2].is_token_server(&FS));
+    }
+
+    /// A conflicting lock: holder node, kind, pid, start, end.
+    type Conflict = (u32, u8, u32, u64, u64);
+
+    impl Cluster {
+        /// A POSIX lock request from node `i`: status and conflict.
+        fn plock(
+            &mut self,
+            i: usize,
+            op: u8,
+            owner: u64,
+            kind: u8,
+            start: u64,
+            end: u64,
+        ) -> (TessErr, Option<Conflict>) {
+            use tess_proto::msg::{Plock, PlockReq, plock};
+            let lock = Plock {
+                ino: 42,
+                owner,
+                pid: 1000 + i as u32,
+                start,
+                end,
+                kind,
+            };
+            let home = if self.net.dead[0] { 2 } else { 1 };
+            self.net.nodes[i].plock(
+                5,
+                home,
+                FS,
+                PlockReq {
+                    op,
+                    lock: lock.clone(),
+                },
+            );
+            let out = self.settle(i);
+            let [
+                Out::NsdDone {
+                    cookie: 5,
+                    status,
+                    data,
+                    size,
+                },
+            ] = out.as_slice()
+            else {
+                panic!("{out:?}");
+            };
+            assert_eq!(data.len(), tess_core::svc::PLOCK_CONFLICT_LEN);
+            if *status == TessErr::Ok && op == plock::SET {
+                self.plocks[i].apply(0, &lock);
+            }
+            let u32_at = |o: usize| u32::from_le_bytes(data[o..o + 4].try_into().unwrap());
+            let u64_at = |o: usize| u64::from_le_bytes(data[o..o + 8].try_into().unwrap());
+            let c = (*size == 1).then(|| {
+                (
+                    u32_at(0),
+                    u32_at(4) as u8,
+                    u32_at(8),
+                    u64_at(16),
+                    u64_at(24),
+                )
+            });
+            (*status, c)
+        }
+    }
+
+    /// POSIX byte-range locks are cluster-wide (§10.10): the lock home
+    /// refuses conflicts between nodes, reports the holder, rebuilds its
+    /// table from the nodes' reports when the role moves, and forgets a
+    /// failed node's locks once it is recovered.
+    #[test]
+    fn posix_locks_across_nodes_and_failover() {
+        use tess_proto::msg::plock::{READ, SET, TEST, UNLOCK, WRITE};
+        let mut c = Cluster::new();
+        assert_eq!(c.plock(1, SET, 1, WRITE, 0, 99).0, TessErr::Ok);
+        assert_eq!(c.plock(2, SET, 1, READ, 50, 50).0, TessErr::Busy);
+        // F_GETLK from node 3 sees node 2's lock, pid and range.
+        let (st, conf) = c.plock(2, TEST, 1, READ, 0, 0);
+        assert_eq!(st, TessErr::Ok);
+        assert_eq!(conf, Some((2, WRITE, 1001, 0, 99)));
+        // The same node's holder is reported as node 0.
+        let (_, conf) = c.plock(1, TEST, 7, WRITE, 10, 10);
+        assert_eq!(conf.map(|c| c.0), Some(0));
+        // Shared readers on two nodes; a writer is refused by both.
+        assert_eq!(c.plock(0, SET, 3, READ, 200, 299).0, TessErr::Ok);
+        assert_eq!(c.plock(2, SET, 3, READ, 250, 349).0, TessErr::Ok);
+        assert_eq!(c.plock(1, SET, 1, WRITE, 260, 260).0, TessErr::Busy);
+        // Node 1 (the lock home) dies; node 2 takes over and rebuilds
+        // the table from node 2's and node 3's reports.
+        c.net.nodes[0].node_mut().shutdown();
+        c.net.dead[0] = true;
+        c.settle(1);
+        let now = c.net.now;
+        for i in 1..3 {
+            let mut v = view(3, 2, i as u32 + 1);
+            v.members.retain(|m| m.node != 1);
+            c.net.nodes[i].set_membership(v, now).unwrap();
+            c.net.nodes[i].update_roles(
+                &[FsRole {
+                    fs_id: FS,
+                    token_server: 2,
+                    slot_nodes: vec![1, 2, 3],
+                }],
+                &[1],
+            );
+        }
+        // Not before node 1's journal is replayed.
+        assert_eq!(c.plock(2, SET, 1, WRITE, 0, 0).0, TessErr::Recovering);
+        c.net.nodes[1].recovered(FS, 1);
+        // Node 2's write lock and node 3's read lock survived the move;
+        // node 1's read lock is gone with it.
+        assert_eq!(c.plock(2, SET, 1, READ, 0, 0).0, TessErr::Busy);
+        assert_eq!(c.plock(1, SET, 1, WRITE, 200, 249).0, TessErr::Ok);
+        assert_eq!(c.plock(1, SET, 1, WRITE, 250, 250).0, TessErr::Busy);
+        // Node 3 fails: its locks go once it is recovered.
+        let now = c.net.now;
+        let mut v = view(3, 3, 2);
+        v.members.retain(|m| m.node == 2);
+        c.net.nodes[1].set_membership(v, now).unwrap();
+        c.net.nodes[1].recovered(FS, 3);
+        assert_eq!(c.plock(1, SET, 1, WRITE, 250, 349).0, TessErr::Ok);
+        assert_eq!(c.plock(1, SET, 1, UNLOCK, 0, u64::MAX).0, TessErr::Ok);
+        let t = c.net.nodes[1].plock_table(&FS).unwrap();
+        assert!(t.is_empty(), "{:?}", t.on(42));
     }
 }

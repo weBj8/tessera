@@ -80,10 +80,56 @@ msgs! {
     pub struct TokShrinkReply { pub released: u32 }
     pub struct TokReport { pub partition: u32, pub cursor: u64 }
     pub struct HeldToken { pub key: TokenKey, pub mode: Mode, pub ranges: Vec<Range64>, pub seq: u64 }
-    pub struct TokReportReply { pub tokens: Vec<HeldToken>, pub next_cursor: Option<u64> }
+    pub struct TokReportReply {
+        pub tokens: Vec<HeldToken>, pub next_cursor: Option<u64>,
+        /// POSIX locks this node holds (§10.10), for the lock table.
+        pub plocks: Vec<Plock>,
+    }
     pub struct TokTimeoutReport { pub ticket: u64, pub key: TokenKey, pub holder: NodeId, pub waited_ms: u32 }
     #[wire(check)]
     pub struct TokUpgradeInPlace { pub req_id: u64, pub epochs: Epochs, pub req: TokReq }
+}
+
+// ---- POSIX byte-range locks (§10.10) -------------------------------------
+/// `Plock.kind` and `PlockReq.op`.
+pub mod plock {
+    pub const UNLOCK: u8 = 0;
+    pub const READ: u8 = 1;
+    pub const WRITE: u8 = 2;
+    /// Set (or clear, with `UNLOCK`) the lock; fails `Busy` on a conflict.
+    pub const SET: u8 = 0;
+    /// Only report the first conflicting lock (`F_GETLK`).
+    pub const TEST: u8 = 1;
+}
+
+/// Most locks one node reports to a new lock home.
+pub const MAX_PLOCKS: usize = 65_536;
+
+msgs! {
+    /// One POSIX lock: bytes `start..=end` of inode `ino`, held by lock
+    /// owner `owner` (unique on its node) of process `pid`.
+    pub struct Plock {
+        pub ino: u64, pub owner: u64, pub pid: u32,
+        pub start: u64, pub end: u64, pub kind: u8,
+    }
+    #[wire(check)]
+    pub struct PlockReq { pub op: u8, pub lock: Plock }
+    /// The conflicting lock, if any (`TEST`, or a `SET` refused `Busy`),
+    /// and the node holding it.
+    pub struct PlockReply { pub conflict: Vec<(NodeId, Plock)> }
+}
+
+impl PlockReq {
+    pub fn check(&self) -> Result<(), WireError> {
+        if self.op > plock::TEST
+            || self.lock.kind > plock::WRITE
+            || self.lock.start > self.lock.end
+            || (self.op == plock::TEST && self.lock.kind == plock::UNLOCK)
+        {
+            return Err(WireError::Invalid);
+        }
+        Ok(())
+    }
 }
 
 impl TokReq {

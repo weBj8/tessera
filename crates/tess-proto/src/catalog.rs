@@ -169,6 +169,7 @@ catalog! {
     Tok/5: TokReport => TokReport, TokReportReply(TokReportReply);
     Tok/6: TokTimeoutReport => TokTimeoutReport, TokTimeoutReportReply(Empty);
     Tok/7: TokUpgradeInPlace => TokUpgradeInPlace, TokUpgradeInPlaceReply(TokGrant);
+    Tok/8: Plock => PlockReq, PlockReply(PlockReply);
 
     TokRev/1: TokRevoke => TokRevoke, TokRevokeReply(TokRevokeReply);
     TokRev/3: TokFetchImage => TokFetchImage, TokFetchImageReply(Empty);

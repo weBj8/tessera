@@ -1208,6 +1208,7 @@ const struct file_operations tess_file_fops = {
 	.mmap_prepare = tess_mmap_prepare,
 	.fsync = tess_fsync,
 	.flock = tess_flock,
+	.lock = tess_posix_lock,
 	.splice_read = copy_splice_read,
 	.splice_write = iter_file_splice_write,
 };
