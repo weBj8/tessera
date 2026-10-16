@@ -1,6 +1,6 @@
 [Unit]
 Description=Tessera node daemon (config store, membership, kernel module control)
-Documentation=file:///usr/share/doc/tessera/tessera-architecture.md
+Documentation=https://forgejo.wolf109909.top/webj8/tessera/src/branch/master/docs/tessera-operations-guide.md
 After=network-online.target
 Wants=network-online.target
 

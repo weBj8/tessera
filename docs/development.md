@@ -1,0 +1,263 @@
+# Developing Tessera
+
+How the code is organized, how to build and test it, and the conventions and
+pitfalls that aren't obvious from the code. The design itself is in
+[tessera-architecture.md](tessera-architecture.md); section numbers (§) in
+code comments refer to it. Shortcuts against the design are tracked in
+[poc-gaps.md](poc-gaps.md).
+
+## Workspace
+
+| Crate | Depends on | Notes |
+| --- | --- | --- |
+| `tess-format` | | On-disk structures, encode/decode, CRC32C, validation. `no_std`, no alloc in the decoders. Golden vectors in `tests/vectors`. |
+| `tess-wire-derive` | | `#[derive(Wire)]` for wire messages. |
+| `tess-proto` | format, wire-derive | Kernel wire protocol: frames, message catalog, the genetlink control messages (`ctl`), the transport MAC (`auth`, keyed BLAKE2s). `no_std` + alloc. |
+| `tess-core` | format, proto | Everything the module decides, as pure state machines: transport and membership (`net`, `svc`), tokens (`tok`: client and server), the file system (`fs/`: `ops`, `bmap`, `alloc`, `jnl`, `dir`, `names`, `xattr`, `quota`, `fileset`, `snap`, `fsck`, `mkfs`, `cache`, `geo`), policy (`policy`). `no_std` + alloc: no I/O, no clocks except where passed in. |
+| `tess-raft` | proto, wire-derive | Sans-I/O Raft for the configuration store. `no_std` + alloc. |
+| `tess-kabi` | core, format, proto | The `extern "C"` functions the module's C code calls (§E.3). The only crate allowed `unsafe`. `kernel/include/tess_kabi.h` is generated from it. |
+| `tesserad` | core, format, proto, raft, cli | The daemon (library + binary): `daemon` (event loop, Raft, module pushes, jobs), `store` (durable Raft state), `config` (the configuration document and its checks), `genl` (generic netlink to the module), `metrics`, `key`, `api`/`proto` (the `tess` socket and the admin protocol). |
+| `tess-cli` | core, format, proto, tesserad | `tess`. Talks to the local `tesserad`; mount-local commands talk to the module through genetlink or ioctls on the mount. |
+| `tess-tools` | core, format | Offline tools over block devices or image files (`label`, `mkfs`, `dump`, `fsck`). Run the same `tess-core` code as the module, with user-space I/O. |
+
+`kernel/` is the module's C code: `main.c` (module init, global state),
+`net/` (kernel TCP sockets, RPC calls), `ctl/genl.c` (genetlink commands from
+`tesserad` and `tess`), `blk/disk.c` (bios, NSD serving, leases), `vfs/`
+(super block, inodes, files and address space ops, tokens, xattrs, flock,
+export ops, snapshots). `kernel/tessera.h` is shared by them.
+
+The C code is glue: it turns VFS calls, bios and socket events into calls to
+`tess-core` through `tess-kabi`, and does what the core asks for (I/O, sends,
+token requests). Decisions belong in `tess-core`, where they can be unit
+tested without a kernel.
+
+Edition 2024. The workspace forbids `unsafe` (except `tess-kabi`) and denies
+`unwrap`, `expect`, `panic` and slice indexing in non-test code: a panic in
+the module is a kernel `BUG()` (G13).
+
+## Building
+
+User space, any Rust stable:
+
+```sh
+cargo build --release -p tess-cli -p tesserad -p tess-tools
+```
+
+The module needs the headers of the target kernel (`/lib/modules/$(uname
+-r)/build`), and a Rust toolchain with `rust-src` (for `-Zbuild-std`):
+
+```sh
+make -C kernel            # KDIR=... for another kernel tree
+```
+
+`kernel/Kbuild` builds `tess-kabi` as a static library for the kernel's own
+target spec (`scripts/target.json` in the kernel build tree) with
+`RUSTC_BOOTSTRAP=1 -Zbuild-std=core,alloc`, copying the kernel's Rust codegen
+flags by hand (G16), then links it with `--gc-sections` into `tess_rust.o`,
+keeping only what the exported `tess_*` functions need. The development VMs
+run Arch Linux with kernel 7.2 and Rust 1.99.
+
+The link step runs `kernel/scripts/check-frames.sh`: it fails when any Rust
+function's stack frame exceeds `CONFIG_FRAME_WARN` (2048 bytes). See
+[Kernel pitfalls](#kernel-pitfalls).
+
+After changing anything `extern "C"` in `tess-kabi`, regenerate the header:
+
+```sh
+cargo fmt
+cbindgen -q --config crates/tess-kabi/cbindgen.toml --crate tess-kabi -o kernel/include/tess_kabi.h
+```
+
+Run it after `cargo fmt`: the VM harness refuses to deploy with a stale
+header.
+
+## Checks before committing
+
+```sh
+cargo fmt --check
+cargo clippy --workspace --all-targets      # no warnings, tests included
+cargo test --workspace
+tests/vm/harness.sh kbuild                  # builds the module on the first VM
+```
+
+`kbuild` is the only check that compiles the module, and so the only one
+that catches stack frames over the limit. Check its exit status rather than
+grepping its output: frame-limit failures contain neither "error" nor
+"warning".
+
+Every shortcut against the design goes into [poc-gaps.md](poc-gaps.md) in the
+same commit, with a new ID; a commit that fixes one deletes its entry and
+names the ID. IDs are never reused.
+
+## Unit tests
+
+`cargo test --workspace` runs in about a minute; nothing needs root, a kernel
+module or a network.
+
+| Test | What it covers |
+| --- | --- |
+| `tess-format/tests/format.rs` | Every on-disk structure round-trips; golden vectors in `tests/vectors` catch any format change (regenerate with `TESS_BLESS=1 cargo test -p tess-format golden` when the change is intended) |
+| `tess-proto/tests/proto.rs` | Message encodings, frames, golden vectors (`TESS_BLESS` too), the MAC against published BLAKE2s vectors |
+| `tess-raft/tests/raft.rs` | Raft in a simulated network with loss, partitions, crashes and membership changes, checking the safety properties |
+| `tesserad/tests/store.rs` | Real `tesserad` processes (`--no-module`) forming a store, failing over, refusing writes without a majority |
+| `tess-core/tests/net.rs` | Transport and membership state machines, authentication, replay, reconnects |
+| `tess-core/tests/fs.rs` | The file system on in-memory disks: every operation, crashes and journal replay, truncate and allocation edge cases, fsck, quotas, pools, jobs, snapshots |
+| `tess-core/tests/shared.rs` | Several nodes sharing one file system through a simulated token server: coherence of cached metadata, quotas across nodes, snapshots seen by other nodes, and a randomized namespace test with crashes checked against a model |
+
+`tess-core`'s in-memory disks (`Disks`) run the same code the module runs,
+including `FsError::Need` retries after cache misses and token waits, so most
+bugs found on the VMs can be reproduced there first. Each bug fix comes with
+a test that fails without it.
+
+For mutation testing (breaking the code on purpose to see a test catch it),
+copy the file to `/tmp` and back. `git checkout FILE` would also drop every
+uncommitted change to it.
+
+## Fuzzing
+
+`fuzz/` is its own cargo-fuzz workspace (outside `cargo test --workspace`):
+
+| Target | What it feeds |
+| --- | --- |
+| `format_decode` | Every on-disk structure decoder |
+| `dir_block` | Directory blocks |
+| `journal_page` | Journal pages |
+| `rpc_frame` | Kernel wire frames, optionally with fixed-up CRCs so body decoders are reached |
+| `rpc_roundtrip` | Message encode/decode round trips |
+
+```sh
+cargo +nightly fuzz run format_decode -- -max_total_time=300   # from fuzz/
+```
+
+## The VM harness
+
+`tests/vm/harness.sh` drives a cluster of incus VMs on a test host over ssh:
+it builds on the first VM, installs on all of them, forms a cluster with
+`tess` and runs one scenario per step. Logs go to `target/vm-logs/`.
+
+| Variable | Default | |
+| --- | --- | --- |
+| `TESS_HOST` | `root@10.4.0.5` | ssh target of the incus host |
+| `TESS_VMS` | `tessera-1 tessera-2 tessera-3` | VM names; node id = position |
+| `TESS_LOGS` | `target/vm-logs` | Captured logs |
+
+Each VM needs a data disk (`/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_incus_<vm>--data`);
+the steps that need a second disk add one (`<vm>--scratch`, 40 GiB) to the
+VM.
+
+| Step | What it does |
+| --- | --- |
+| `deploy` | Builds `tess`, `tesserad`, `tess-tools` and `tessera.ko` on the first VM from the working tree (not git), installs on every VM |
+| `kbuild` | Only builds the module, in a separate directory (compile check) |
+| `up`, `check` | Fresh cluster: cluster key, quorum nodes, Raft voters, full mesh |
+| `single` | One file system on one node: operations, remount, module reload, prefetch |
+| `cluster` | One file system over every VM's disk, mounted everywhere: coherence of data and namespace under concurrent operations, mmap, flock, xattrs and ACLs, quotas, NFS handles, deleted-but-open files, filesets, snapshots, fsck |
+| `stress` | fsx and fsstress on every node at once, cross-node listing, remount, fsck |
+| `failover` | Cuts a node off the network while it writes: lease expiry, failure detection, journal replay by a survivor, rejoin |
+| `mirror` | Mirrored disk: its server fails, resync, the other copy stopped, scrub finds and repairs a corrupted copy |
+| `pools` | Placement and migration rules, migration under concurrent appends, add-disk, restripe, remove-disk while mounted |
+| `upgrade` | Rolling restart of every node under load, `tess upgrade commit` |
+| `xfstests` | xfstests on the first VM (below) |
+| `down`, `logs` | Unmount and unload everywhere; collect `dmesg` and `tesserad` logs |
+| `all` | `deploy` through `upgrade`, each in its own shell (see below) |
+
+A full `all` run takes 25 to 40 minutes. Run a single step while working on
+something: `tests/vm/harness.sh deploy && tests/vm/harness.sh cluster`.
+
+Harness conventions:
+
+- `set -e` is off inside a function called as part of an `&&` or `||` list,
+  so `all` runs each step as its own invocation of the script. Don't chain
+  steps with `&&` inside the script.
+- A failed check prints `FAIL at harness.sh:LINE: COMMAND` (ERR trap). Bare
+  `[ … ]` checks print nothing else, so give important ones a `log` message.
+- `same CMD…` runs `tests/vm/clusterops.sh` on every VM and fails unless all
+  print the same; `samecmd` does that for a plain shell command.
+- `down` restarts a VM whose module can't be unloaded, so a stuck mount
+  doesn't leak into the next run. If a VM resets without a trace, look for
+  a kernel stack overflow (below).
+
+## xfstests
+
+`tests/vm/harness.sh xfstests` runs xfstests' `generic` quick group on the
+first VM: it clones and builds xfstests in `/root/xfstests`, installs the
+helpers from `tests/vm/xfstests/` (`mkfs.tessera`, `fsck.tessera`,
+`mount.tessera`, `setup.sh`), creates NSDs on the data and scratch disks and
+the file systems `xtest` and `xscratch`, then runs `./check`. Mount sources
+are file system names; `setup.sh` teaches xfstests to accept them, like
+virtiofs tags. `/etc/tessera/xfstests.map` names each file system's NSDs, so
+`mkfs.tessera` can delete and create it again.
+
+```sh
+tests/vm/harness.sh deploy && tests/vm/harness.sh xfstests          # the quick group (several hours)
+XFSTESTS_ARGS="generic/092 generic/531" tests/vm/harness.sh xfstests  # some tests
+XFSTESTS_GROUP="-g auto" tests/vm/harness.sh xfstests
+```
+
+Output: `/root/xfstests.out` on the VM and `target/vm-logs/xfstests/` (the
+summary, every `.out.bad`). `tests/vm/xfstests/exclude` lists tests that
+don't apply, with the reason. Tests that need what tessera doesn't have
+(reflink, dedupe, collapse/insert range, a block device as `SCRATCH_DEV`)
+report "not run" by themselves.
+
+A test that runs much longer than the others is usually tessera being
+quadratic somewhere: look at the busy process's stack (below) before
+waiting it out.
+
+## Debugging on the VMs
+
+- `dmesg | grep tessera`: token timeouts name the token, mode and server;
+  failed core calls log their errors.
+- `cat /proc/PID/stack` of a stuck process (several times: a changing stack
+  is a slow loop, not a deadlock); `echo l >/proc/sys/sysrq-trigger` (often,
+  then sort and count the `RIP` lines) shows where busy CPUs spend their time.
+  `echo w` lists blocked tasks.
+- `journalctl -u tesserad` for the daemon; `tess node status` for the
+  module's peers and epoch; `tess cluster status` for Raft.
+- `tess-tools dump` and `tess-tools fsck` read an unmounted file system's
+  disks directly.
+- Delta-debug fsx failures with `fsx --replay-ops` on the saved `.fsxops`;
+  failing operation logs usually shrink to a handful of operations that
+  `tess-core/tests/fs.rs` can replay.
+
+## Kernel pitfalls
+
+These caused real bugs; keep them in mind when changing the module or code
+it runs.
+
+- **Stack.** The kernel stack is 16 KiB and every Rust frame must stay under
+  2048 bytes (the link fails otherwise). `sort`/`sort_unstable_by` on slices
+  and `collect`/`extend` into `BTreeSet`/`BTreeMap` pull in `driftsort`,
+  whose scratch buffer is 4 KiB on the stack: insert one by one or use
+  `sort_unstable`. Move big rarely used code (formatting, fsck reports) into
+  `#[inline(never)]` helpers. Never nest a block map walk inside another on
+  the writeback path (`Ctx::bmap` runs under `tess_writepages`): snapshot
+  copy-on-write defers its work to `Ctx::snap_flush` for this reason. A VM
+  that resets silently under load is most likely a stack overflow.
+- **Locks and tokens.** An operation pins all its tokens until it ends
+  (`tess_tokset`), and pins them in key order, so pins never form a wait
+  cycle between nodes. Anything that frees a block owned by an inode takes
+  that inode's token in `XW` first, so other nodes drop their cached copy
+  before the block is reused. Never wait on the file system lock in code
+  that installs a new membership epoch (`MOUNT_PREPARE` is applied in the
+  background for that reason). Token bookkeeping per operation must not be
+  O(tokens held): a node can hold hundreds of thousands.
+- **Sizes and truncation.** Inode writeback publishes `i_size` without the
+  range token, so only a real truncate (`TESS_SET_TRUNC`) frees blocks past
+  the size; a published size frees nothing. Blocks are allocated at page
+  writeback, so the size on disk can lag the data.
+- **genetlink.** The family is `parallel_ops`: long commands (fsck, mkfs,
+  resync) would otherwise block lease renewals, and the lease would expire
+  under them. Every handler takes its own locks.
+- **Retries.** Core calls return `Need` (I/O or a token) and are run again
+  from the start once it's satisfied (`TESS_RUN`). A call must not change
+  state the retry can't redo, and its working set must fit in the metadata
+  cache, or it never finishes: fsck keeps its progress across retries
+  (`fsck::Memo`) for this reason. Before a retry, read tables before
+  invalidating the cache they live in, or the retry invalidates them again.
+
+## Commits
+
+Small commits with what changed and why in the message; cite the gap ID
+when one is fixed or narrowed. `master` is the only branch; push after each
+milestone.

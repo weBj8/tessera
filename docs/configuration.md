@@ -1,0 +1,180 @@
+# Configuration
+
+Tessera has one configuration for the whole cluster, replicated by the
+configuration store (Raft in `tesserad` on the quorum nodes, §12.2). Every
+change goes through `tess`, which checks it and commits it with
+compare-and-set on the epoch. Don't edit the configuration by hand. Besides
+it, each node has a few local files and `tesserad`'s command-line options.
+
+## The cluster configuration
+
+`tess cluster show` prints the committed document (TOML).
+`/etc/tessera/cluster.toml` on every node is a read-only copy that
+`tesserad` rewrites after each change.
+
+```toml
+[cluster]
+name = "prod"
+id = "45ba75dd60d2e926d786d87f1214ccfb"
+epoch = 12
+level = 1
+
+[[node]]
+id = 1
+name = "node1"
+data = "10.0.0.1:1191"
+quorum = true
+version = "0.1.0"
+level = 1
+
+[[nsd]]
+name = "d1"
+id = "2ddec1e387e47f0ad2f40c3822bfba75"
+server = "node1"
+device = "/dev/disk/by-id/nvme-…"
+fg = 1
+
+[[fs]]
+name = "fs1"
+id = "a4f9f765d9b41d17f53db6d2dd946694"
+log_slots = 4
+token_server = "node1"
+disks = ["d1+d2", "d3@slow:dataOnly"]
+pools = ["slow"]
+default_pool = "slow"
+policy = "RULE 'ckpt' SET POOL 'system' WHERE NAME LIKE '%.chk'\n"
+
+[params]
+lease_ms = 10000
+failure_ms = 25000
+```
+
+### `[cluster]`
+
+| Key | Set by | Meaning |
+| --- | --- | --- |
+| `name` | `tess cluster create NAME` | Cluster name |
+| `id` | `tess cluster create` | Random 128-bit id (32 hex digits) |
+| `epoch` | every change | Membership epoch, bumped on every committed change; modules refuse messages from older epochs (§12.7) |
+| `level` | `tess upgrade commit` | Committed feature level (§19.5). Nodes whose build doesn't support it can't join |
+
+### `[[node]]`
+
+| Key | Set by | Meaning |
+| --- | --- | --- |
+| `id` | `tess node add --id` (default the smallest free id) | Node id, 1 or more. A node's log slot is its position in id order |
+| `name` | `tess node add NAME` | Host name: `tesserad` finds its own entry by it (or by `--node`) |
+| `data` | `--data ip[:port]` | Data network endpoint, IPv4, default port 1191: kernel transport and NSD traffic. The module listens only on this address |
+| `quorum` | `--quorum` | A voting member of the configuration store. Use 3 or 5 quorum nodes |
+| `down` | the store's leader | Declared failed (§12.3); left out of the membership until it rejoins |
+| `incarnation` | the store's leader | Bumped every time the node rejoins after `down` |
+| `admin_port` | (tests) | `tesserad` admin port when it isn't 1192; the admin address is the data address with this port |
+| `version`, `level` | the node's `tesserad` | Build version and feature level it reported when it last started |
+
+### `[[nsd]]`
+
+| Key | Set by | Meaning |
+| --- | --- | --- |
+| `name` | `tess nsd create NAME` | NSD name, unique in the cluster |
+| `id` | `tess nsd create` | 128-bit id, also in the disk's label; the module checks it before serving the disk |
+| `server` | the node `nsd create` ran on | The node the disk is attached to; it serves the disk to the others (one server per NSD, G44) |
+| `device` | `--device` | Device path on `server`. Use a stable path (`/dev/disk/by-id/…`) |
+| `fg` | `--fg` (default the server's node id) | Failure group (§6.2) |
+| `state` | `tess nsd stop/start`, the store's leader | `up` (omitted), `down` or `recovering` (being resynchronized, §6.4) |
+
+### `[[fs]]`
+
+| Key | Set by | Meaning |
+| --- | --- | --- |
+| `name` | `tess fs create NAME` | File system name; `mount -t tessera NAME DIR` |
+| `id` | `tess fs create` | 128-bit id, in every disk's descriptor |
+| `log_slots` | `--slots` (default 8) | Number of metadata journals; at least the number of nodes that mount |
+| `token_server` | `--token-server` (default the lowest node id) | Node running the token server; another node takes over if it fails (§8.3) |
+| `disks` | `--nsd` (repeated), `tess fs add-disk` | Disks in index order. A disk is `nsd`, or `a+b[+c]` for a mirror group of NSDs on different nodes (§10.6), optionally followed by `@pool` and `:dataOnly`, `:metadataOnly` or `:dataAndMetadata` (default). Every disk has the same number of copies |
+| `pools` | `--pool` (repeated) | Pools after `system`, in id order; at most 15 (G52) |
+| `default_pool` | `--default-pool` | Pool for new files without a placement rule (default `system`) |
+| `policy` | `tess policy set` | Policy rules (§18), checked when set, picked up at once by every mounted node |
+| `removed` | `tess fs remove-disk` | 1-based indices of removed disks; they keep their place in `disks` and hold nothing |
+
+Fixed at format time in this build: 64 KiB blocks with 2 KiB subblocks,
+1 KiB inodes, 16 MiB journals per slot (`--journal-mib`).
+
+### `[params]`
+
+Set with `tess cluster set`:
+
+| Key | Option | Default | Meaning |
+| --- | --- | --- | --- |
+| `lease_ms` | `--lease-ms` | 10000 | Disk lease (§12.5): a node may issue disk I/O only this long after it last heard from the store's leader. At least 1000 |
+| `failure_ms` | `--failure-ms` | 25000 | Silence after which the leader declares a node failed (§12.3). At least `lease_ms + 1000`; it must cover the lease plus the longest I/O |
+
+A node failure stops the survivors' operations that need the failed node's
+tokens for about `failure_ms` plus journal replay. Lower values detect
+failures sooner but risk expelling a node that is only slow.
+
+### `[[job]]`
+
+Admin jobs (`tess fs restripe|migrate|remove-disk`) live in the
+configuration so that any node can pick up their chunks: id, file system,
+kind, state (`running`, `done`, `failed`, `cancelled`), progress, and which
+node holds which chunk. The last 32 finished jobs are kept. `tess job list`
+shows them.
+
+## `tesserad`
+
+Started by `tesserad.service` after `modprobe tessera`. Options:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--state-dir` | `/var/lib/tessera` | Durable state: identity (`node.toml`), Raft log and snapshots (`raft/`), cluster key (`cluster.key`) |
+| `--socket` | `/run/tessera/tesserad.sock` | Local API socket for `tess` |
+| `--export` | `/etc/tessera/cluster.toml` | Read-only copy of the committed configuration |
+| `--node` | the host name | This node's name in the configuration |
+| `--admin-port` | 1192 | TCP port between daemons (configuration store, forwarded requests) |
+| `--tick-ms` | 100 | Raft tick; the election timeout is 10 to 20 ticks |
+| `--metrics-port` | 9273 | Prometheus endpoint, `0` turns it off. No authentication (G53) |
+| `--no-module` | off | Don't drive the kernel module (configuration store only; tests) |
+
+`tess` takes `--socket` and `--state-dir` too, for a daemon started with
+other values.
+
+## Files on a node
+
+| Path | What |
+| --- | --- |
+| `/var/lib/tessera/node.toml` | This node's identity (cluster id, node id), written when it first joins |
+| `/var/lib/tessera/raft/` | Raft hard state, log and snapshots (`hs`, `log`, `snap`), fsynced |
+| `/var/lib/tessera/cluster.key` | The 32-byte cluster key (mode 0600): `tess cluster create` or `tess cluster join-key` |
+| `/etc/tessera/cluster.toml` | Copy of the committed configuration |
+| `/run/tessera/tesserad.sock` | `tess` API socket |
+| `/lib/modules/$KVER/extra/tessera.ko` | The module (`install.sh`) |
+| `/etc/systemd/system/tesserad.service` | The unit (`install.sh`) |
+
+Deleting `/var/lib/tessera` makes the node forget the cluster: it has to be
+removed (`tess node remove`) and added again.
+
+## Ports
+
+| Port | Protocol | Between | Use |
+| --- | --- | --- | --- |
+| 1191 | TCP | modules | Kernel transport: tokens, NSD I/O, recovery. Authenticated with the cluster key, not encrypted (G7) |
+| 1192 | TCP | daemons | Configuration store (Raft) and forwarded `tess` requests. Authenticated with the cluster key, not encrypted (G7) |
+| 9273 | HTTP | scraper → daemon | `/metrics`, Prometheus text format. No authentication |
+
+## Metrics
+
+`GET http://NODE:9273/metrics` and `tess metrics` show the same series:
+
+| Series | Labels | Meaning |
+| --- | --- | --- |
+| `tessera_membership_epoch` | | Epoch of this node's membership view |
+| `tessera_lease_remaining_seconds` | | How long the disk lease is still valid |
+| `tessera_rpc_calls_total`, `tessera_rpc_errors_total` | | Kernel RPCs, and those that failed or timed out |
+| `tessera_io_ops_total`, `tessera_io_bytes_total` | `fs`, `op` (`read`, `write`) | Disk I/O of a mount |
+| `tessera_io_errors_total`, `tessera_io_seconds_total` | `fs` | Failed disk I/O, time spent in disk I/O |
+| `tessera_token_acquire_total`, `tessera_token_acquire_seconds_total` | `fs` | Tokens acquired from the token server, time spent waiting |
+| `tessera_token_revokes_total`, `tessera_token_cached` | `fs` | Revokes of this node's tokens, tokens held |
+| `tessera_prefetch_ios_total`, `tessera_prefetch_ranges_total` | `fs` | Blocks read ahead, ranges prefetched |
+| `tessera_metadata_cache_bytes`, `tessera_metadata_dirty_bytes` | `fs` | Metadata cached, and changed but not committed |
+| `tessera_journal_commits_total`, `tessera_journal_bytes_total` | `fs` | Journal commits and bytes logged |
+| `tessera_fs_size_bytes`, `tessera_fs_free_bytes` | `fs` | Size and free space |
