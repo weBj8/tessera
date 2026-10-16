@@ -1495,10 +1495,14 @@ fn empty_remove_and_restripe_disks() {
             .is_err()
         );
     }
-    drive(&mut fs, &mut d, |x| {
-        x.set_disk_status(4, DiskStatus::Emptying)
+    // As the kernel calls it: state change and usage in one call, the
+    // whole call repeated after every missing read.
+    let used = drive(&mut fs, &mut d, |x| {
+        x.set_disk_status(4, DiskStatus::Emptying)?;
+        x.disk_used(4)
     })
     .unwrap();
+    assert!(used > 0);
     // Not empty yet: cannot be removed.
     assert_eq!(
         drive(&mut fs, &mut d, |x| x

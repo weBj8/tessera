@@ -1124,8 +1124,12 @@ impl Fs {
         self.ready()?;
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
         let d = *geo.disk(index)?;
+        // Repeated calls (the embedder retries after a missing read) must
+        // not change anything again: a reload each time never ended.
+        if d.status == status {
+            return Ok(());
+        }
         let ok = match (d.status, status) {
-            (a, b) if a == b => true,
             (DiskStatus::Ready, DiskStatus::Emptying) => {
                 index as usize > Geometry::desc_set(geo.disks.len())
                     && d.usage == DiskUsage::DataOnly
