@@ -57,7 +57,16 @@ while [ $# -gt 0 ]; do
 	esac
 done
 shift
-exec bash -c "$*"
+# Not exec: `incus exec` forwards SIGTERM to the command in the VM and
+# keeps running, so `timeout ssh ...` would never end. Like a real ssh
+# client, die on a signal and take the command with it.
+# Explicit stdin (a background job would get /dev/null), never a tty:
+# incus exec on a tty goes interactive.
+[ -t 0 ] && exec </dev/null
+bash -c "$*" <&0 &
+pid=$!
+trap 'kill -KILL $pid 2>/dev/null; pkill -KILL -P $pid 2>/dev/null; exit 143' TERM INT HUP
+wait $pid
 SH
 	cat >"$shims/scp" <<'SH'
 #!/bin/bash
