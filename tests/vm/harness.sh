@@ -754,7 +754,8 @@ chaos_check() {
 # resynchronizes its disk and rejoins the workload. After every round
 # every acknowledged file must be intact; at the end fsck must be clean.
 # CHAOS_ROUNDS (default 6) rounds; CHAOS_ACTIONS (default
-# "powercut partition daemonkill") are used in turn.
+# "powercut partition daemonkill") are used in turn, on the VMs in turn
+# (CHAOS_VICTIM: always that one).
 chaos() {
 	local m=/mnt/fs3 rounds=${CHAOS_ROUNDS:-6} r v i victim act k t
 	local actions=(${CHAOS_ACTIONS:-powercut partition daemonkill})
@@ -782,7 +783,7 @@ chaos() {
 	: >"$LOGS/chaos.check"
 	for ((r = 1; r <= rounds; r++)); do
 		sleep "${CHAOS_RUN:-20}"
-		victim=${VMS[$(((r - 1) % ${#VMS[@]}))]}
+		victim=${CHAOS_VICTIM:-${VMS[$(((r - 1) % ${#VMS[@]}))]}}
 		act=${actions[$(((r - 1) % ${#actions[@]}))]}
 		k=$(($(printf '%s\n' "${VMS[@]}" | grep -nx "$victim" | cut -d: -f1)))
 		log "round $r/$rounds: $act $victim"

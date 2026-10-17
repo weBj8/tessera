@@ -285,28 +285,11 @@ fn run(cli: Cli) -> Res {
         }
         Cmd::Dump { fs_id, disks, slot } => {
             let fs_id = parse_hex16(&fs_id)?;
-            let mut nsds = Vec::new();
-            let mut md = Vec::new();
-            for (i, p) in disks.iter().enumerate() {
-                let n = Nsd::open(p)?;
-                let l = n.read_label()?;
-                if l.fs_id != fs_id || l.disk_index != i as u32 + 1 {
-                    return Err(format!(
-                        "{} is not disk {} of this file system",
-                        p.display(),
-                        i + 1
-                    )
-                    .into());
-                }
-                md.push(MountDisk {
-                    index: i as u32 + 1,
-                    nsd_id: l.nsd_id,
-                    data_start: l.data_start,
-                });
-                nsds.push(n);
-            }
-            let set = DiskSet { disks: &nsds };
-            let mut fs = Fs::new(fs_id, slot, 0, 1, md, 256 << 20);
+            // Any mirror copy will do, as for fsck.
+            let nsds = open_fs_disks(fs_id, &disks)?;
+            let set = DiskSet { disks: &nsds.0 };
+            let mut fs = Fs::new(fs_id, slot, 0, 1, nsds.1, 256 << 20);
+            fs.set_any_member(true);
             set.drive(&mut fs, |f| f.mount(now()))?;
             let st = fs.statfs().map_err(|e| format!("statfs: {e}"))?;
             println!(
