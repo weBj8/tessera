@@ -8,7 +8,7 @@ performance work are out of scope. Each item names the gaps
 
 | # | Item | Gaps | Test |
 | --- | --- | --- | --- |
-| 1 | Chaos test: power cuts, partitions, daemon kills and token server loss under load on a three-way mirror, every synced file checked, fsck clean | G17 | `harness.sh chaos` |
+| 1 | Chaos test: power cuts, partitions, daemon kills and token server loss under load on a three-way mirror, every synced file checked after a remount, fsck clean. **Done** (b7b482b: 6 rounds, 1174 files, 0 bad, fsck clean; it found mirror divergence, writeback zeroing appends, resync never ending under writes, fsck never ending, remount after expulsion) | G17 | `harness.sh chaos` |
 | 2 | Soak: the chaos test for 24 hours | G17 | `CHAOS_ROUNDS=… harness.sh chaos` |
 | 3 | A node that was paused (VM pause, live migration stall) or lost its lease fences itself before writing again | G50 | chaos: `incus pause` |
 | 4 | Revoke deadlines: a holder that does not answer a revoke is reported and expelled | G39 | unit test |
