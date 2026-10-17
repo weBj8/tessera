@@ -417,7 +417,20 @@ pub struct TokClient {
     /// Keys whose `fresh` is set, so [`TokClient::used`] need not walk
     /// every cached token (a node can hold hundreds of thousands).
     fresh: alloc::collections::BTreeSet<TokenKey>,
+    /// Grants given up (revoked to `Nl` and forgotten): their seq, the
+    /// newest last. A grant reply is installed after the mount lock is
+    /// taken again, so it can come after a revoke of a newer grant of
+    /// the same key (two operations asked at once); installing it then
+    /// made this node believe it held a token the server no longer
+    /// counted, and it went on with cached blocks others changed (lost
+    /// updates). Only the last [`GIVEN_UP_KEEP`] are kept: the window is
+    /// a thread's wakeup.
+    given_up: BTreeMap<TokenKey, u64>,
+    given_up_order: alloc::collections::VecDeque<TokenKey>,
 }
+
+/// Given-up grants remembered by [`TokClient`].
+const GIVEN_UP_KEEP: usize = 16384;
 
 impl TokClient {
     pub fn new() -> Self {
@@ -508,6 +521,13 @@ impl TokClient {
 
     /// A grant arrived. Grants never lower a held mode.
     pub fn granted(&mut self, key: TokenKey, mode: Mode, seq: u64) {
+        if let Some(g) = self.given_up.get(&key).copied() {
+            if seq <= g {
+                // A reply older than a grant already given up.
+                return;
+            }
+            self.given_up.remove(&key);
+        }
         let e = self.toks.entry(key).or_insert(Held {
             mode: Mode::Nl,
             seq: 0,
@@ -555,6 +575,17 @@ impl TokClient {
         }
     }
 
+    fn give_up(&mut self, key: TokenKey, seq: u64) {
+        if self.given_up.insert(key, seq).is_none() {
+            self.given_up_order.push_back(key);
+        }
+        while self.given_up_order.len() > GIVEN_UP_KEEP {
+            if let Some(k) = self.given_up_order.pop_front() {
+                self.given_up.remove(&k);
+            }
+        }
+    }
+
     /// Finish a revoke keeping `kept`; returns the reply for the server.
     pub fn end_revoke(&mut self, ticket: u64, key: TokenKey, kept: Mode) -> TokRevokeReply {
         let seq = match self.toks.get_mut(&key) {
@@ -567,6 +598,7 @@ impl TokClient {
                 if h.mode == Mode::Nl && h.pins == 0 {
                     self.toks.remove(&key);
                     self.fresh.remove(&key);
+                    self.give_up(key, s);
                 }
                 s
             }
@@ -969,6 +1001,27 @@ mod tests {
         let mut ts = TokServer::new();
         ts.relinquish(FS, 1, &c.take_all());
         assert_eq!(c.mode(&META), Mode::Nl);
+    }
+
+    /// Two operations ask for the same key at once: the server grants
+    /// seq 5, then seq 6 (which replaces 5). The reply of 6 is installed
+    /// first and revoked; the reply of 5, installed after, must not bring
+    /// the token back (the server no longer counts this node).
+    #[test]
+    fn a_late_grant_reply_does_not_undo_a_revoke() {
+        let mut c = TokClient::new();
+        c.granted(META, Mode::Ro, 6);
+        assert_eq!(
+            c.begin_revoke(&META, true),
+            Revoke::Proceed { held: Mode::Ro }
+        );
+        assert_eq!(c.end_revoke(1, META, Mode::Nl).seq, 6);
+        c.granted(META, Mode::Ro, 5);
+        assert_eq!(c.mode(&META), Mode::Nl);
+        assert_eq!(c.pin(&META, Mode::Ro), Pin::Acquire);
+        // A newer grant is installed.
+        c.granted(META, Mode::Xw, 7);
+        assert_eq!(c.mode(&META), Mode::Xw);
     }
 
     #[test]

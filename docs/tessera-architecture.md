@@ -820,7 +820,7 @@ Target: P5.
   - `Range{ino}` covers a whole file, `[0, ∞)`. It protects the file's cached data, size and mtime, and is pinned for a whole VFS operation (taken before the mount lock).
   - Not yet: `DirBlock`/`DirName` (a directory is one key), the inode modes (`rs`/`ws`/`rx`) and the metanode, and byte ranges (G37).
 - **Token server.** It runs on the node named by the file system's `token_server` (configuration file). It keeps one table per file system and is selected by the critical `EXT_FS_ID` (0x8001) extension on `TOK`/`TOKREV` requests.
-- **Acquire flow.** The acquire follows §8.2.2: `TokAcquire`, then on `Busy` parallel `TokRevoke` to the holders, then `TokAcquire` with their replies. The server applies a reply only if its `seq` matches the holder's current grant, and repeats `Busy` otherwise.
+- **Acquire flow.** The acquire follows §8.2.2: `TokAcquire`, then on `Busy` parallel `TokRevoke` to the holders, then `TokAcquire` with their replies. The server applies a reply only if its `seq` matches the holder's current grant, and repeats `Busy` otherwise. A grant reply is installed only after the mount lock is taken again, so a reply can arrive after the client already gave up a newer grant of the same key (two operations asked at once); the client remembers the seq of grants it gave up and ignores replies that are not newer (installing one made the node use cached blocks that others had changed: lost updates).
 - **Gaps.** There are no FIFO tickets per key yet. A just-granted token is protected from revokes for 100 ms so that its requester can use it once.
 - **Loopback.** A node acquiring from itself loops the RPC back through `Node::call` without a socket.
 - **Holder side.** Revokes are handled on `tessera_svc`, following §8.2.3:
