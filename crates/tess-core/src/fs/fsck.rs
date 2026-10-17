@@ -71,6 +71,11 @@ pub struct Memo {
     ino_states: BTreeMap<u32, Vec<(u64, InoState)>>,
     inodes: BTreeMap<u64, Option<DiskInode>>,
     dirents: BTreeMap<u64, Vec<super::dir::DirEntryOut>>,
+    /// Directories read in part: the position to go on from and the
+    /// entries so far (a large directory is read over several rounds; from
+    /// the start each time, its first blocks were evicted again before
+    /// its last ones came, and the check never ended).
+    dir_partial: BTreeMap<u64, (u64, Vec<super::dir::DirEntryOut>)>,
     refs: BTreeMap<u64, Vec<(tess_format::addr::DiskAddr, u8)>>,
     used: BTreeMap<(u32, u32), Vec<u64>>,
 }
@@ -183,8 +188,7 @@ impl Fs {
             if need.0 && self.reads_backlog_full() {
                 continue;
             }
-            let mut pos = 0;
-            let mut got = Vec::new();
+            let (mut pos, mut got) = memo.dir_partial.remove(&dir).unwrap_or_default();
             loop {
                 match need.take(self.readdir(dir, pos, 256)) {
                     Ok(Some((v, end))) => {
@@ -198,7 +202,10 @@ impl Fs {
                             break;
                         }
                     }
-                    Ok(None) => break,
+                    Ok(None) => {
+                        memo.dir_partial.insert(dir, (pos, got));
+                        break;
+                    }
                     Err(FsError::NeedTok) => return Err(FsError::NeedTok),
                     Err(e) => {
                         r.problems.push(format!("directory {dir}: unreadable: {e}"));

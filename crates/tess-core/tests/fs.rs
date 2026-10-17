@@ -2129,3 +2129,38 @@ fn freed_space_is_reusable_before_the_commit() {
     drive(&mut fs, &mut d, |x| x.alloc_range(b, 0, 16)).unwrap();
     drive(&mut fs, &mut d, |x| x.alloc_range(b, 16, 16)).unwrap();
 }
+
+/// fsck over directories that together hold more blocks than its cache:
+/// each is read on from where the last round stopped (from the start, its
+/// first blocks were evicted before its last came, and it never ended).
+#[test]
+fn fsck_finishes_with_large_directories() {
+    let mut d = Disks::new(&[512 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let long = "x".repeat(200);
+    // 32 directories of ~12 blocks each (~380 blocks, 24 MiB).
+    for k in 0..32 {
+        let dir = create(
+            &mut fs,
+            &mut d,
+            ROOT,
+            &format!("d{k}"),
+            mode::S_IFDIR | 0o755,
+        )
+        .unwrap();
+        let f = create(&mut fs, &mut d, dir, "f", mode::S_IFREG).unwrap();
+        for i in 0..3000 {
+            let name = format!("{long}{i}");
+            drive(&mut fs, &mut d, |x| x.link(f, dir, name.as_bytes(), now())).unwrap();
+        }
+    }
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    drop(fs);
+    let mut fs = d.mount_cache(id, 0, 16 * MB as usize);
+    d.read_bytes = 0;
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+    assert_eq!(r.dirs, 33);
+    assert!(d.read_bytes < 200 * MB, "{} MiB read", d.read_bytes / MB);
+}
