@@ -121,6 +121,9 @@ impl Fs {
         let mut inos: BTreeMap<u64, Ino> = BTreeMap::new();
         let mut used = Vec::new();
         for reg in 0..geo.n_ino_regions {
+            if need.0 && self.reads_backlog_full() {
+                break;
+            }
             if let Some(v) = memo.ino_states.get(&reg) {
                 used.extend(v.iter().copied());
             } else if let Some(v) = need.take(self.run(|c| c.ino_states(reg)))? {
@@ -135,6 +138,7 @@ impl Fs {
             }
             let got = match memo.inodes.get(&ino) {
                 Some(v) => Ok(Some(*v)),
+                None if need.0 && self.reads_backlog_full() => Ok(None),
                 None => need.take(self.run(|c| c.raw_inode(ino))),
             };
             if let Ok(Some(v)) = &got {
@@ -174,6 +178,9 @@ impl Fs {
         for &dir in &dirs {
             if let Some(v) = memo.dirents.get(&dir) {
                 entries.extend(v.iter().cloned().map(|e| (dir, e)));
+                continue;
+            }
+            if need.0 && self.reads_backlog_full() {
                 continue;
             }
             let mut pos = 0;
@@ -281,6 +288,9 @@ impl Fs {
             if memo.refs.contains_key(&ino) {
                 continue;
             }
+            if need.0 && self.reads_backlog_full() {
+                break;
+            }
             match need.take(self.run(|c| c.block_refs(ino))) {
                 Ok(Some(l)) => {
                     memo.refs.insert(ino, l);
@@ -296,6 +306,9 @@ impl Fs {
             for d in &geo.disks {
                 if memo.used.contains_key(&(reg, d.index)) {
                     continue;
+                }
+                if need.0 && self.reads_backlog_full() {
+                    break;
                 }
                 if let Some(v) = need.take(self.run(|c| c.used_blocks(reg, d.index)))? {
                     memo.used.insert((reg, d.index), v);

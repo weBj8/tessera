@@ -161,6 +161,16 @@ impl Cache {
         Ok(())
     }
 
+    /// Bytes of reads asked for and not queued yet.
+    pub fn wanted_bytes(&self) -> usize {
+        self.wanted.values().map(|l| *l as usize).sum()
+    }
+
+    /// The cache's capacity in bytes.
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
     /// Reads to perform, in disk order.
     pub fn take_wanted(&mut self) -> BTreeMap<Loc, u32> {
         core::mem::take(&mut self.wanted)

@@ -6,7 +6,7 @@
 # on every VM, creates the cluster configuration with `tess`, loads the
 # module, starts tesserad and checks that every node sees all peers up.
 #
-# Usage: tests/vm/harness.sh {deploy|up|check|single|cluster|stress|failover|mirror|pools|upgrade|xfstests|down|logs|all}
+# Usage: tests/vm/harness.sh {deploy|up|check|single|cluster|stress|failover|mirror|pools|upgrade|chaos|xfstests|down|logs|all}
 #
 #   up/check  step 1: cluster formation: config store (Raft) on every
 #             node, full TCP mesh
@@ -25,6 +25,8 @@
 #   xfstests  xfstests: XFSTESTS_BATCH=N runs quick-group batches N.. on all VMs at once
 #   failover  node failure: one VM is frozen holding the metadata token;
 #             the others recover its journal and continue; it rejoins
+#   chaos     power cuts, partitions and daemon kills under load on a
+#             three-way mirror (CHAOS_ROUNDS, CHAOS_ACTIONS)
 #
 # Environment:
 #   TESS_HOST  ssh target of the incus host      (default root@10.4.0.5)
@@ -648,6 +650,162 @@ net_cut() {
 	vm "$1" "ip link set \$(ip -o link | awk -F': ' '\$2 != \"lo\" {print \$2; exit}') $2"
 }
 
+# chaos_state VM: the STATE column of VM in `tess node list` (asked on a
+# node other than VM).
+chaos_state() {
+	local v q
+	for q in "${VMS[@]}"; do
+		[ "$q" = "$1" ] && continue
+		v=$(timeout 20 ssh -o BatchMode=yes "$HOST" incus exec "$q" -- tess node list 2>/dev/null |
+			awk -v n="$1" '$2 == n {print $4}')
+		[ -n "$v" ] && { echo "$v"; return 0; }
+	done
+	return 1
+}
+
+# chaos_wait VM STATE SECONDS: until VM's state is STATE.
+chaos_wait() {
+	local deadline=$((SECONDS + $3))
+	until [ "$(chaos_state "$1")" = "$2" ]; do
+		[ $SECONDS -lt $deadline ] || { log "FAIL: $1 not $2 after $3 s"; return 1; }
+		sleep 1
+	done
+}
+
+# chaos_start VM ROUND: mount fs3 (retrying while the node rejoins) and
+# start the workload.
+chaos_start() {
+	local m=/mnt/fs3 deadline=$((SECONDS + 90))
+	until vm "$1" "mountpoint -q $m || tess fs mount fs3 $m" 2>/dev/null; do
+		[ $SECONDS -lt $deadline ] || { log "FAIL: $1 cannot mount fs3"; return 1; }
+		sleep 2
+	done
+	vm "$1" "nohup /root/chaosw.sh $m $1-r$2 >/root/chaosw-r$2.log 2>&1 &"
+}
+
+# chaos_check: every file any node acknowledged is intact (read on the
+# first node that is up).
+chaos_check() {
+	local v q
+	: >"$LOGS/chaos.acked"
+	for v in "${VMS[@]}"; do
+		vm "$v" "cat /root/acked 2>/dev/null; true" >>"$LOGS/chaos.acked"
+	done
+	q=${VMS[0]}
+	ssh "$HOST" "incus file push -q /dev/stdin $q/root/acked.all" <"$LOGS/chaos.acked"
+	vm "$q" "/root/chaosck.sh /mnt/fs3 /root/acked.all" | tee -a "$LOGS/chaos.check"
+}
+
+# Chaos (production readiness, §13, §14): fs3 is a three-way mirror over
+# one disk per node; every node writes synced files and runs fsstress
+# while, round after round, one node is powered off, cut off the network
+# or loses its daemon. The others must go on; the victim comes back,
+# resynchronizes its disk and rejoins the workload. After every round
+# every acknowledged file must be intact; at the end fsck must be clean.
+# CHAOS_ROUNDS (default 6) rounds; CHAOS_ACTIONS (default
+# "powercut partition daemonkill") are used in turn.
+chaos() {
+	local m=/mnt/fs3 rounds=${CHAOS_ROUNDS:-6} r v i victim act k t
+	local actions=(${CHAOS_ACTIONS:-powercut partition daemonkill})
+	up
+	check >/dev/null
+	vm "$BUILD_VM" "tess cluster set --lease-ms 5000 --failure-ms 8000 --ping-ms 500 --peer-timeout-ms 3000"
+	i=1
+	for v in "${VMS[@]}"; do
+		vm "$v" "tess nsd create d$i --device $(data_disk "$v") --fg $i --force"
+		i=$((i + 1))
+	done
+	sleep 2
+	vm "$BUILD_VM" "tess fs create fs3 --nsd d1+d2+d3 --slots ${#VMS[@]} && tess fs list"
+	sleep 2
+	local src=${VMS[-1]}
+	vm "$src" "test -x /root/xfstests/ltp/fsstress"
+	ssh "$HOST" "incus file pull $src/root/xfstests/ltp/fsstress /tmp/tess-fsstress"
+	for v in "${VMS[@]}"; do
+		ssh "$HOST" "incus file push -q --mode 0755 /tmp/tess-fsstress $v/root/fsstress"
+		ssh "$HOST" "incus file push -q --mode 0755 /dev/stdin $v/root/chaosw.sh" <"$ROOT/tests/vm/chaosw.sh"
+		ssh "$HOST" "incus file push -q --mode 0755 /dev/stdin $v/root/chaosck.sh" <"$ROOT/tests/vm/chaosck.sh"
+		vm "$v" "rm -f /root/acked"
+		chaos_start "$v" 0
+	done
+	: >"$LOGS/chaos.check"
+	for ((r = 1; r <= rounds; r++)); do
+		sleep "${CHAOS_RUN:-20}"
+		victim=${VMS[$(((r - 1) % ${#VMS[@]}))]}
+		act=${actions[$(((r - 1) % ${#actions[@]}))]}
+		k=$(($(printf '%s\n' "${VMS[@]}" | grep -nx "$victim" | cut -d: -f1)))
+		log "round $r/$rounds: $act $victim"
+		t=$SECONDS
+		case $act in
+		powercut)
+			ssh "$HOST" "incus stop --force $victim"
+			chaos_wait "$victim" down 60
+			;;
+		partition)
+			net_cut "$victim" down
+			chaos_wait "$victim" down 60
+			;;
+		daemonkill)
+			vm "$victim" "systemctl kill -s KILL tesserad"
+			;;
+		pause)
+			ssh "$HOST" "incus pause $victim"
+			chaos_wait "$victim" down 60
+			;;
+		esac
+		# The survivors must make progress.
+		for v in "${VMS[@]}"; do
+			[ "$v" = "$victim" ] && continue
+			timeout 120 ssh -o BatchMode=yes "$HOST" incus exec "$v" -- \
+				sh -c "echo $r >$m/w/alive.$v.$r && xfs_io -c fsync $m/w/alive.$v.$r" ||
+				{ log "FAIL: $v stuck after $act of $victim"; logs; return 1; }
+		done
+		log "survivors went on after $((SECONDS - t)) s"
+		case $act in
+		powercut)
+			sleep 5
+			ssh "$HOST" "incus start $victim"
+			until vm "$victim" true 2>/dev/null; do sleep 2; done
+			vm "$victim" "systemctl start tesserad"
+			;;
+		partition)
+			sleep 5
+			net_cut "$victim" up
+			;;
+		pause)
+			sleep 5
+			ssh "$HOST" "incus resume $victim"
+			;;
+		esac
+		chaos_wait "$victim" up 120
+		if [ "$act" != daemonkill ]; then
+			# Expelled: its mount fails until it is mounted again.
+			vm "$victim" "pkill -f '[c]haosw.sh'; pkill -f '[f]sstress'; sleep 1
+				for i in 1 2 3 4 5; do mountpoint -q $m || break; umount -l $m; sleep 1; done; true"
+		fi
+		if vm "$BUILD_VM" "tess nsd list" | awk -v n="d$k" '$1 == n {print $4}' | grep -q down; then
+			log "resynchronizing d$k"
+			vm "${VMS[$(((k) % ${#VMS[@]}))]}" "tess nsd start d$k" | tee -a "$LOGS/chaos.resync"
+		fi
+		[ "$act" = daemonkill ] || chaos_start "$victim" "$r"
+		chaos_check || { logs; return 1; }
+	done
+	log "stopping the workload"
+	for v in "${VMS[@]}"; do
+		vm "$v" "pkill -f '[c]haosw.sh'; pkill -f '[f]sstress'; sleep 2; umount $m"
+	done
+	chaos_check || return 1
+	vm "${VMS[0]}" "tess nsd list" | tee "$LOGS/chaos.nsds"
+	if grep -Eq ' (down|resync)' "$LOGS/chaos.nsds"; then
+		log "FAIL: an NSD is not up"
+		return 1
+	fi
+	vm "${VMS[0]}" "tess fs fsck fs3" | tee "$LOGS/chaos.fsck"
+	grep -q ' 0 problems' "$LOGS/chaos.fsck"
+	logs
+	log "PASS: chaos, $rounds rounds, $(tail -n 1 "$LOGS/chaos.check")"
+}
+
 # Node failure (§13): the last VM, the token server of fs3 and a client
 # without disks, is cut off the network while it creates and syncs files
 # and holds their metadata tokens. The others must get going again once it
@@ -1116,6 +1274,7 @@ check) check ;;
 single) single ;;
 cluster) cluster ;;
 failover) failover ;;
+chaos) chaos ;;
 stress) stress ;;
 mirror) mirror ;;
 upgrade) upgrade ;;
@@ -1126,12 +1285,12 @@ logs) logs ;;
 all)
 	# Each step in its own shell: `set -e` is off inside functions run as
 	# part of an && list, so a failed check would not stop it.
-	for step in deploy up check single cluster stress failover mirror pools upgrade; do
+	for step in deploy up check single cluster stress failover mirror pools upgrade chaos; do
 		"$0" "$step" || { log "FAIL: step $step"; exit 1; }
 	done
 	;;
 *)
-	echo "usage: $0 {deploy|up|check|single|cluster|stress|failover|mirror|pools|upgrade|xfstests|down|logs|all}" >&2
+	echo "usage: $0 {deploy|up|check|single|cluster|stress|failover|mirror|pools|upgrade|chaos|xfstests|down|logs|all}" >&2
 	exit 2
 	;;
 esac

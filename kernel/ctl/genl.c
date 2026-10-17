@@ -9,6 +9,7 @@
 #include <linux/namei.h>
 #include <linux/slab.h>
 #include <net/genetlink.h>
+#include <linux/sched/signal.h>
 
 #include "../tessera.h"
 
@@ -454,8 +455,18 @@ static int tess_fsck_cmd(struct sk_buff *skb, struct genl_info *info)
 		err = TESS_RUN(s, tess_fs_dirty_slots(s->fs, &dirty));
 	if (!err && dirty)
 		err = -EBUSY;
-	if (!err)
-		err = TESS_RUN(s, tess_fs_fsck(s->fs, repair));
+	/* The check reads every metadata block: `kill` stops it. */
+	while (!err) {
+		int r = tess_fs_fsck(s->fs, repair);
+
+		err = tess_drain(s);
+		if (!err && r != TESS_NEED_IO)
+			err = r;
+		if (!err && r == TESS_NEED_IO && fatal_signal_pending(current))
+			err = -EINTR;
+		if (!err && r != TESS_NEED_IO)
+			break;
+	}
 	/* Leave our slot clean whatever happened. */
 	TESS_RUN(s, tess_fs_unmount(s->fs, tess_now()));
 	tess_unlock(s);

@@ -168,6 +168,9 @@ pub struct Fs {
     queue: VecDeque<IoReq>,
     /// Results of a check in progress, kept across its `Need` retries.
     pub(super) fsck_memo: Option<super::fsck::Memo>,
+    /// Offline tools: a disk may be any mirror member, not only the one
+    /// the disk table names (the admin chose the device).
+    any_member: bool,
     failed: bool,
     /// After an I/O error, keep serving operations that change nothing
     /// (`errors=remount-ro`, the default) instead of failing them all.
@@ -262,6 +265,7 @@ impl Fs {
             jnl: None,
             queue: VecDeque::new(),
             fsck_memo: None,
+            any_member: false,
             failed: false,
             ro_on_error: true,
             shut: false,
@@ -299,6 +303,21 @@ impl Fs {
     /// Metadata cache: bytes cached and dirty.
     pub fn cache_bytes(&self) -> (u64, u64) {
         (self.cache.bytes() as u64, self.cache.dirty_bytes() as u64)
+    }
+
+    /// Reads queued or asked for exceed a quarter of the cache: a caller
+    /// collecting misses (fsck) stops there, so the reads of one round do
+    /// not evict each other before the next round uses them.
+    pub(super) fn reads_backlog_full(&self) -> bool {
+        let queued: usize = self
+            .queue
+            .iter()
+            .map(|r| match r {
+                IoReq::Read { len, .. } => *len as usize,
+                _ => 0,
+            })
+            .sum();
+        queued + self.cache.wanted_bytes() >= self.cache.cap() / 4
     }
 
     pub fn pop_io(&mut self) -> Option<IoReq> {
@@ -584,7 +603,9 @@ impl Fs {
         for (i, e) in entries.iter().enumerate() {
             let md = self.disks.get(i).ok_or(FsError::Inval)?;
             if md.index != i as u32 + 1
-                || (md.nsd_id != e.nsd_id && e.status != tess_format::desc::DiskStatus::Removed)
+                || (!self.any_member
+                    && md.nsd_id != e.nsd_id
+                    && e.status != tess_format::desc::DiskStatus::Removed)
             {
                 return Err(FsError::Inval);
             }
@@ -1697,6 +1718,12 @@ impl Fs {
     /// Check metadata tokens (shared mounts): every operation then needs
     /// the token of each unit it touches and fails with
     /// [`FsError::NeedTok`] until the embedder acquired it (§8.1.1).
+    /// Accept any copy of a mirrored disk at mount (offline tools given
+    /// device paths by the admin).
+    pub fn set_any_member(&mut self, on: bool) {
+        self.any_member = on;
+    }
+
     pub fn set_locking(&mut self, on: bool) {
         self.locks.enabled = on;
     }

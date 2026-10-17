@@ -25,6 +25,8 @@ struct Disks {
     labels: Vec<NsdLabel>,
     /// Stop applying writes after this many more requests (power cut).
     cut_after: Option<usize>,
+    /// Bytes read so far.
+    read_bytes: u64,
 }
 
 impl Disks {
@@ -38,6 +40,7 @@ impl Disks {
             data: sizes.iter().map(|s| vec![0; *s as usize]).collect(),
             labels,
             cut_after: None,
+            read_bytes: 0,
         }
     }
 
@@ -142,6 +145,7 @@ impl Disks {
     fn pump(&mut self, fs: &mut Fs) {
         while let Some(r) = fs.pop_io() {
             if let Some((loc, d)) = self.exec(r) {
+                self.read_bytes += d.len() as u64;
                 fs.fill(loc, d);
             }
         }
@@ -1178,9 +1182,9 @@ fn fsck_finishes_with_more_metadata_than_cache() {
     let id = d.mkfs(1);
     let mut fs = d.mount(id, 0);
     let per = fs.block_size() / 8;
-    // 200 files with two indirect blocks each: 400+ metadata blocks, 25
-    // MiB, more than the cache of the check below.
-    for i in 0..200 {
+    // 1000 files with two indirect blocks each: 2000+ metadata blocks,
+    // 125 MiB, eight times the cache of the check below.
+    for i in 0..1000 {
         let f = create(&mut fs, &mut d, ROOT, &format!("s{i}"), mode::S_IFREG).unwrap();
         for k in 0..2u64 {
             drive(&mut fs, &mut d, |x| x.map(f, 10 + k * per, true))
@@ -1192,9 +1196,13 @@ fn fsck_finishes_with_more_metadata_than_cache() {
     drop(fs);
     // 256 blocks of cache (16 MiB of 64 KiB blocks; mounting needs that).
     let mut fs = d.mount_cache(id, 0, 16 * MB as usize);
+    d.read_bytes = 0;
     let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(r.clean(), "{:?}", r.problems);
-    assert!(r.inodes >= 200);
+    assert!(r.inodes >= 1000);
+    // A few reads per block, not one per round for every block left (the
+    // reads of a round fit the cache; before, it never finished).
+    assert!(d.read_bytes < 500 * MB, "{} MiB read", d.read_bytes / MB);
 }
 
 /// `RENAME_WHITEOUT` leaves a character device 0:0 under the old name in

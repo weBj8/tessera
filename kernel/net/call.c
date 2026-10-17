@@ -168,7 +168,10 @@ int tess_tok_acquire(u32 server, const u8 fs_id[16], u32 key_type,
 					    mode, got, seq);
 		if (!err)
 			return 0;
-		if (err != -EAGAIN && err != -EBUSY && err != TESS_ERECOVERING)
+		/* A server that failed or timed out answers again once
+		 * the role moved and the holders were recovered (§13). */
+		if (err != -EAGAIN && err != -EBUSY && err != TESS_ERECOVERING &&
+		    err != -ETIMEDOUT && err != -ENOTCONN && err != -ECONNRESET)
 			return err;
 		if (waited >= TESS_RECOVERY_RETRY_MS ||
 		    (err == -EBUSY && waited >= TESS_RETRY_MS)) {

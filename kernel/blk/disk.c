@@ -59,6 +59,19 @@ static u32 member_state(struct tess_sb *s, struct tess_member *m)
  * the member is declared down meanwhile (its mirrors carry on). */
 #define TESS_MEMBER_RETRY_MS 30000
 
+/*
+ * Errors of a remote member that pass: its server is restarting, moving
+ * to a new epoch, reconnecting or recovering. Retried until it answers,
+ * TESS_MEMBER_RETRY_MS pass or the member is declared down.
+ */
+static bool nsd_transient(int err)
+{
+	return err == -EAGAIN || err == -ENODEV || err == -ETIMEDOUT ||
+	       err == -ENOTCONN || err == -ECONNRESET || err == -ECONNREFUSED ||
+	       err == -EHOSTUNREACH || err == -ENETUNREACH ||
+	       err == TESS_ERECOVERING;
+}
+
 static int nsd_rw(struct tess_sb *s, struct tess_member *m, u64 off,
 		  void *buf, size_t len, bool write)
 {
@@ -74,7 +87,7 @@ static int nsd_rw(struct tess_sb *s, struct tess_member *m, u64 off,
 						 write ? TESS_SERVE_WRITE :
 							 TESS_SERVE_READ,
 						 off, p, n, NULL);
-			if (err != -EAGAIN || waited >= TESS_MEMBER_RETRY_MS ||
+			if (!nsd_transient(err) || waited >= TESS_MEMBER_RETRY_MS ||
 			    (s && member_state(s, m) == TESS_DISK_DOWN))
 				break;
 			msleep(100);
@@ -168,13 +181,18 @@ static void reopen_member(struct tess_sb *s, struct tess_disk *d, u32 i)
 
 /*
  * I/O on logical disk `disk` (§10.6). Reads go to the first up member,
- * then to the others on failure. Writes go to every member that is up or
- * recovering, and succeed if at least one up member took them (a member
- * that misses a write is resynchronized before it is read again). An I/O
- * disk number with a member selector (labels) addresses one member only.
+ * then to the others on failure. A write must reach every member that is
+ * not down: the copies stay identical, so any of them can be read. A
+ * member that cannot take it (server unreachable, not opened) is retried
+ * until it does or the cluster declares it down (its server failed, or
+ * `tess nsd stop`); after TESS_MEMBER_RETRY_MS the write fails. A down
+ * member is resynchronized before it is up again (§14.2). An I/O disk
+ * number with a member selector (labels) addresses one member only.
  */
 static int disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf,
 		   size_t len, bool write);
+static int disk_write(struct tess_sb *s, struct tess_disk *d, u64 off,
+		      void *buf, size_t len);
 
 /* Counted I/O on a logical disk (§21.1); see disk_rw. */
 int tess_disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf, size_t len,
@@ -201,7 +219,6 @@ static int disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf,
 {
 	struct tess_disk *d;
 	int sel, err, first_err = -EIO;
-	bool done = false;
 	u32 i;
 
 	d = get_disk(s, tess_split_disk(disk, &sel));
@@ -217,29 +234,79 @@ static int disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf,
 			return -ENODEV;
 		return member_rw(&d->m[sel], off, buf, len, write);
 	}
+	if (write)
+		return disk_write(s, d, off, buf, len);
 	for (i = 0; i < d->n; i++) {
 		struct tess_member *m = &d->m[i];
-		u32 st = member_state(s, m);
 
-		if (st == TESS_DISK_DOWN || (!write && st != TESS_DISK_UP))
+		if (member_state(s, m) != TESS_DISK_UP)
 			continue;
 		reopen_member(s, d, i);
 		if (!READ_ONCE(m->opened))
 			continue;
-		err = member_rw_s(d->n > 1 ? s : NULL, m, off, buf, len, write);
-		if (!err && !write)
+		err = member_rw_s(d->n > 1 ? s : NULL, m, off, buf, len, false);
+		if (!err)
 			return 0;
-		if (!err && st == TESS_DISK_UP)
-			done = true;
-		if (err) {
-			pr_warn_ratelimited("tessera: disk %u member %u: %s at %llu failed: %d\n",
-					    d->index, i, write ? "write" : "read",
-					    off, err);
-			if (first_err == -EIO)
-				first_err = err;
-		}
+		pr_warn_ratelimited("tessera: disk %u member %u: read at %llu failed: %d\n",
+				    d->index, i, off, err);
+		if (first_err == -EIO)
+			first_err = err;
 	}
-	return done ? 0 : first_err;
+	return first_err;
+}
+
+/* A write to every member of `d` that is not down (see disk_rw). */
+static int disk_write(struct tess_sb *s, struct tess_disk *d, u64 off,
+		      void *buf, size_t len)
+{
+	unsigned long pending = 0;
+	unsigned int waited = 0;
+	bool any = false;
+	int err = 0;
+	u32 i;
+
+	for (i = 0; i < d->n; i++)
+		pending |= BIT(i);
+	for (;;) {
+		for (i = 0; i < d->n; i++) {
+			struct tess_member *m = &d->m[i];
+			u32 st;
+
+			if (!(pending & BIT(i)))
+				continue;
+			st = member_state(s, m);
+			if (st == TESS_DISK_DOWN || st == TESS_DISK_REMOVED) {
+				pending &= ~BIT(i);
+				continue;
+			}
+			reopen_member(s, d, i);
+			if (!READ_ONCE(m->opened)) {
+				err = -ENXIO;
+				continue;
+			}
+			err = member_rw_s(d->n > 1 ? s : NULL, m, off, buf, len,
+					  true);
+			if (!err) {
+				pending &= ~BIT(i);
+				if (st == TESS_DISK_UP)
+					any = true;
+				continue;
+			}
+			pr_warn_ratelimited("tessera: disk %u member %u: write at %llu failed: %d\n",
+					    d->index, i, off, err);
+		}
+		if (!pending)
+			return any ? 0 : -EIO;
+		if (READ_ONCE(s->expelled))
+			return -EIO;
+		if (waited >= TESS_MEMBER_RETRY_MS) {
+			pr_err_ratelimited("tessera: disk %u: a copy did not take a write at %llu for %u ms (%d): failing it\n",
+					   d->index, off, waited, err);
+			return err ? err : -EIO;
+		}
+		msleep(100);
+		waited += 100;
+	}
 }
 
 static int disk_zero(struct tess_sb *s, u32 disk, u64 off, u64 len)

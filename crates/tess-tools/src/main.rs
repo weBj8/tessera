@@ -245,6 +245,7 @@ fn run(cli: Cli) -> Res {
             let nsds = open_fs_disks(fs_id, &disks)?;
             let set = DiskSet { disks: &nsds.0 };
             let mut fs = Fs::new(fs_id, slot, 0, 1, nsds.1, 256 << 20);
+            fs.set_any_member(true);
             set.drive(&mut fs, |f| f.mount(now()))?;
             let dirty = set.drive(&mut fs, Fs::dirty_slots)?;
             if !dirty.is_empty() {
