@@ -2208,6 +2208,7 @@ pub unsafe extern "C" fn tess_fs_tok_report(
     let (Some(f), Some(n)) = (unsafe { fs(f) }, unsafe { node(n) }) else {
         return;
     };
+    f.tok.new_server();
     n.svc
         .tok_report_reply(from, xid, f.tok.report(), f.plocks.of_node(0));
 }

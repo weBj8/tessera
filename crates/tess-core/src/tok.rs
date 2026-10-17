@@ -68,7 +68,6 @@ struct Holder {
 
 #[derive(Debug, Default)]
 struct KeyState {
-    seq: u64,
     holders: Vec<Holder>,
 }
 
@@ -77,6 +76,10 @@ struct KeyState {
 #[derive(Debug, Default)]
 pub struct TokServer {
     fss: BTreeMap<[u8; 16], BTreeMap<TokenKey, KeyState>>,
+    /// Last grant seq per file system: one counter for all keys, so a
+    /// key's seqs keep growing when its state is dropped (no holders
+    /// left) and made again; clients rely on that ([`TokClient::granted`]).
+    seqs: BTreeMap<[u8; 16], u64>,
     next_ticket: u64,
     /// Failed nodes per file system whose journal is being recovered:
     /// their tokens stay, and conflicting requests are denied with
@@ -142,9 +145,10 @@ impl TokServer {
             return;
         }
         let keys = self.fss.entry(fs).or_default();
+        let last = self.seqs.entry(fs).or_default();
         for t in tokens.iter().filter(|t| supported(t.mode)) {
             let st = keys.entry(t.key).or_default();
-            st.seq = st.seq.max(t.seq);
+            *last = (*last).max(t.seq);
             st.holders.retain(|h| h.node != node);
             st.holders.push(Holder {
                 node,
@@ -267,8 +271,9 @@ impl TokServer {
                 continue;
             }
             if conflicting.is_empty() {
-                st.seq += 1;
-                let seq = st.seq;
+                let last = self.seqs.entry(fs).or_default();
+                *last += 1;
+                let seq = *last;
                 let mode = match st.holders.iter().find(|h| h.node == from) {
                     Some(h) if covers(h.mode, r.mode) => h.mode,
                     _ => r.mode,
@@ -584,6 +589,13 @@ impl TokClient {
                 self.given_up.remove(&k);
             }
         }
+    }
+
+    /// A new token server rebuilds its table from this node's report:
+    /// its seqs are not comparable with the old server's.
+    pub fn new_server(&mut self) {
+        self.given_up.clear();
+        self.given_up_order.clear();
     }
 
     /// Finish a revoke keeping `kept`; returns the reply for the server.
@@ -1001,6 +1013,28 @@ mod tests {
         let mut ts = TokServer::new();
         ts.relinquish(FS, 1, &c.take_all());
         assert_eq!(c.mode(&META), Mode::Nl);
+    }
+
+    /// A key's grant seqs keep growing when its state was dropped (its
+    /// last holder unmounted) and made again.
+    #[test]
+    fn seqs_grow_across_dropped_key_state() {
+        let mut ts = TokServer::new();
+        let mut clients = BTreeMap::new();
+        acquire(&mut ts, &mut clients, 1, Mode::Xw);
+        let first = clients
+            .get(&1)
+            .map(|c: &TokClient| c.toks[&META].seq)
+            .unwrap_or(0);
+        let mut c1 = clients.remove(&1).unwrap_or_default();
+        ts.relinquish(FS, 1, &c1.take_all());
+        assert!(ts.holders(&FS, &META).is_empty());
+        acquire(&mut ts, &mut clients, 2, Mode::Xw);
+        let second = clients
+            .get(&2)
+            .map(|c: &TokClient| c.toks[&META].seq)
+            .unwrap_or(0);
+        assert!(second > first, "{second} after {first}");
     }
 
     /// Two operations ask for the same key at once: the server grants
