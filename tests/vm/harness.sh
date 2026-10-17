@@ -153,11 +153,20 @@ kbuild() {
 
 down() {
 	local v
+	# Unmount everywhere first, while every daemon still runs (stopping
+	# them first can leave the others without a quorum, their I/O and
+	# unmounts waiting for it). Bounded from here: an unmount stuck in
+	# the kernel (D state) ignores the VM's own timeout.
 	for v in "${VMS[@]}"; do
-		vm "$v" "for m in \$(awk '\$3 == \"tessera\" {print \$2}' /proc/mounts); do timeout 60 umount \$m; done
+		timeout 120 ssh -o BatchMode=yes "$HOST" incus exec "$v" -- bash -c "$(printf '%q' "
+			pkill -KILL -f '[c]haosw.sh|[f]sstress|[f]sx'
+			for m in \$(awk '\$3 == \"tessera\" {print \$2}' /proc/mounts); do timeout 60 umount \$m; done; true")" || true
+	done
+	for v in "${VMS[@]}"; do
+		timeout 120 ssh -o BatchMode=yes "$HOST" incus exec "$v" -- bash -c "$(printf '%q' "
 			systemctl stop tesserad 2>/dev/null; systemctl reset-failed tesserad 2>/dev/null; true
 			if lsmod | grep -q '^tessera '; then rmmod tessera; fi
-			rm -rf /var/lib/tessera /etc/tessera; true" || true
+			rm -rf /var/lib/tessera /etc/tessera; true")" || true
 		# A module that cannot be unloaded (a mount stuck in the kernel)
 		# would survive into the next run: restart the VM instead.
 		if vm "$v" "lsmod | grep -q '^tessera '"; then
@@ -841,7 +850,12 @@ chaos() {
 	done
 	log "stopping the workload"
 	for v in "${VMS[@]}"; do
-		vm "$v" "pkill -f '[c]haosw.sh'; pkill -f '[f]sstress'; sleep 2; umount $m"
+		# fsstress and dd take a moment to go: wait, then unmount.
+		vm "$v" "pkill -f '[c]haosw.sh'; pkill -f '[f]sstress'
+			for i in \$(seq 30); do pgrep -f '[c]haosw.sh|[f]sstress' >/dev/null || break; sleep 1; done
+			pkill -KILL -f '[c]haosw.sh|[f]sstress'; sleep 1
+			for i in \$(seq 30); do umount $m && break; sleep 1; done
+			! grep -q ' $m tessera ' /proc/mounts"
 	done
 	# Every acknowledged file survives a clean remount (journals and
 	# caches gone), then the copies must all be up and fsck clean.
