@@ -479,21 +479,31 @@ impl Fs {
     }
 
     /// Every id of `k` with usage or limits (§19.1 `tess quota report`).
+    /// A missing block does not stop the walk: every read it can see is
+    /// queued before it fails with `Need` (one read per retry made a
+    /// report over thousands of ids take thousands of retries).
     pub fn report_quota(&mut self, k: u8) -> Result<Vec<QuotaEntry>, FsError> {
         self.ready()?;
         let slots = self.geometry().ok_or(FsError::Stale)?.log_slots as u64;
         let mut ids: alloc::collections::BTreeSet<u32> = alloc::collections::BTreeSet::new();
+        let mut need = false;
         for s in 0..=slots {
             let from = s << LEDGER_SHIFT;
-            let blocks = self.run(|c| {
+            let blocks = match self.run(|c| {
                 if !c.quota_kind_on(k)? {
                     return Err(FsError::Inval);
                 }
                 c.qblocks(k, from, from + (1 << LEDGER_SHIFT))
-            })?;
+            }) {
+                Err(FsError::Need) => {
+                    need = true;
+                    continue;
+                }
+                r => r?,
+            };
             for lb in blocks {
                 let base = (lb & ((1 << LEDGER_SHIFT) - 1)) * PER_BLOCK;
-                let recs = self.run(|c| {
+                let recs = match self.run(|c| {
                     let m = c
                         .bmap(quota_ino(k), lb, Create::No)?
                         .ok_or(FsError::Corrupt)?;
@@ -508,7 +518,13 @@ impl Fs {
                         }
                     }
                     Ok(v)
-                })?;
+                }) {
+                    Err(FsError::Need) => {
+                        need = true;
+                        continue;
+                    }
+                    r => r?,
+                };
                 for i in recs {
                     if let Ok(id) = u32::try_from(base + i) {
                         ids.insert(id);
@@ -516,12 +532,23 @@ impl Fs {
                 }
             }
         }
+        if need {
+            return Err(FsError::Need);
+        }
         let mut out = Vec::new();
         for id in ids {
-            let e = self.get_quota(k, id)?;
-            if e.used_bytes != 0 || e.used_inodes != 0 || e.limits.any() {
-                out.push(e);
+            match self.get_quota(k, id) {
+                Err(FsError::Need) => need = true,
+                r => {
+                    let e = r?;
+                    if e.used_bytes != 0 || e.used_inodes != 0 || e.limits.any() {
+                        out.push(e);
+                    }
+                }
             }
+        }
+        if need {
+            return Err(FsError::Need);
         }
         Ok(out)
     }

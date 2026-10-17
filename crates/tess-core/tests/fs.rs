@@ -2164,3 +2164,57 @@ fn fsck_finishes_with_large_directories() {
     assert_eq!(r.dirs, 33);
     assert!(d.read_bytes < 200 * MB, "{} MiB read", d.read_bytes / MB);
 }
+
+/// fsck keeps what it found when its last steps (quota ledgers) still
+/// need reads: the chaos file system's ledgers had thousands of owners,
+/// their blocks were evicted by the block map walk, and each miss there
+/// threw away the walk's results, so the check started over forever.
+#[test]
+fn fsck_finishes_with_many_quota_owners() {
+    let mut d = Disks::new(&[512 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let per = fs.block_size() / 8;
+    for i in 0..1000u32 {
+        let f = create(&mut fs, &mut d, ROOT, &format!("s{i}"), mode::S_IFREG).unwrap();
+        drive(&mut fs, &mut d, |x| x.map(f, 10 + per, true))
+            .unwrap()
+            .unwrap();
+        drive(&mut fs, &mut d, |x| {
+            x.setattr(
+                f,
+                SetAttr {
+                    uid: Some(10_000 + i * 977),
+                    gid: Some(20_000 + i * 613),
+                    ..SetAttr::default()
+                },
+                now(),
+            )
+        })
+        .unwrap();
+    }
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    drop(fs);
+    let mut fs = d.mount_cache(id, 0, 16 * MB as usize);
+    d.read_bytes = 0;
+    let mut rounds = 0;
+    let r = loop {
+        match fs.fsck(false) {
+            Err(FsError::Need) => {
+                rounds += 1;
+                assert!(
+                    rounds < 5000,
+                    "fsck does not finish ({} MiB read)",
+                    d.read_bytes / MB
+                );
+                d.pump(&mut fs);
+            }
+            other => break other.unwrap(),
+        }
+    };
+    assert!(r.clean(), "{:?}", r.problems);
+    assert!(d.read_bytes < 500 * MB, "{} MiB read", d.read_bytes / MB);
+    // Reads are batched: not a retry of the whole check per ledger block.
+    eprintln!("{rounds} rounds");
+    assert!(rounds < 150, "{rounds} rounds");
+}

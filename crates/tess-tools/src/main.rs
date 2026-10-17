@@ -253,7 +253,19 @@ fn run(cli: Cli) -> Res {
                     format!("log slots {dirty:?} are in use: unmount everywhere first").into(),
                 );
             }
-            let r = set.drive(&mut fs, |f| f.fsck(repair))?;
+            let (t, mut last) = (std::time::Instant::now(), 0);
+            let r = set.drive(&mut fs, |f| {
+                let r = f.fsck(repair);
+                // Progress on stderr every 10 s.
+                let secs = t.elapsed().as_secs();
+                if secs >= last + 10 {
+                    last = secs;
+                    if let Some(p) = f.fsck_progress() {
+                        eprintln!("{secs:>6} s  {p}");
+                    }
+                }
+                r
+            })?;
             for p in &r.problems {
                 println!("{p}");
             }

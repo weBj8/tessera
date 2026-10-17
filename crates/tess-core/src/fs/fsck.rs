@@ -78,6 +78,10 @@ pub struct Memo {
     dir_partial: BTreeMap<u64, (u64, Vec<super::dir::DirEntryOut>)>,
     refs: BTreeMap<u64, Vec<(tess_format::addr::DiskAddr, u8)>>,
     used: BTreeMap<(u32, u32), Vec<u64>>,
+    /// The step the last round stopped in (progress reports).
+    step: u8,
+    /// Recorded quota usage per kind, as read.
+    quota: [Option<BTreeMap<u32, (u64, u64)>>; 3],
 }
 
 /// Collects misses: a check reads a lot, so instead of failing at the
@@ -106,6 +110,22 @@ impl Fs {
     /// Check the whole file system (§19.7); with `repair`, fix what is
     /// safe to fix. Fails with `Need` until every metadata block it needs
     /// was read (call again after the I/O, like any operation).
+    /// Progress of a check that is waiting for reads: the step it is in
+    /// and what it found so far.
+    pub fn fsck_progress(&self) -> Option<String> {
+        let m = self.fsck_memo.as_ref()?;
+        Some(format!(
+            "step {}: {} inode regions, {} inodes, {} directories ({} in part), {} block maps, {} allocation maps",
+            m.step,
+            m.ino_states.len(),
+            m.inodes.len(),
+            m.dirents.len(),
+            m.dir_partial.len(),
+            m.refs.len(),
+            m.used.len()
+        ))
+    }
+
     pub fn fsck(&mut self, repair: bool) -> Result<Report, FsError> {
         let mut memo = self.fsck_memo.take().unwrap_or_default();
         let r = self.fsck_pass(repair, &mut memo);
@@ -136,6 +156,7 @@ impl Fs {
                 memo.ino_states.insert(reg, v);
             }
         }
+        memo.step = 1;
         need.check()?;
         for (ino, st) in used {
             if st == InoState::Reserved || ino < sysino::FIRST_USER && ino != sysino::ROOT {
@@ -170,6 +191,7 @@ impl Fs {
                 Err(e) => r.problems.push(format!("inode {ino}: unreadable: {e}")),
             }
         }
+        memo.step = 2;
         need.check()?;
         r.inodes = inos.len() as u64;
         // 2. Namespace: entries name allocated inodes of the right type.
@@ -214,6 +236,7 @@ impl Fs {
                 }
             }
         }
+        memo.step = 3;
         need.check()?;
         for &dir in &dirs {
             if let Some(i) = inos.get_mut(&dir) {
@@ -322,19 +345,23 @@ impl Fs {
                 }
             }
         }
+        memo.step = 4;
         need.check()?;
-        let lists = core::mem::take(&mut memo.refs);
+        memo.step = 5;
+        // The memo stays as it is until the check ends: a read missing
+        // below (snapshot lists, quota ledgers) must not throw away the
+        // walk above, or the check starts over and never ends.
+        let mut dead = BTreeMap::new();
+        self.add_dead_lists(&geo, &mut dead)?;
         let mut marked: BTreeSet<(u32, u64)> = BTreeSet::new();
-        for ((_, disk), v) in core::mem::take(&mut memo.used) {
-            for b in v {
+        for (&(_, disk), v) in &memo.used {
+            for &b in v {
                 marked.insert((disk, b));
             }
         }
         let mut refs: BTreeMap<(u32, u64), u64> = BTreeMap::new();
-        let mut lists = lists;
-        self.add_dead_lists(&geo, &mut lists)?;
-        for (ino, list) in lists {
-            for (a, _) in list {
+        for (&ino, list) in memo.refs.iter().chain(dead.iter()) {
+            for &(a, _) in list {
                 let b = match geo.addr_block(a) {
                     Ok(b) if geo.disk(a.disk).is_ok_and(|d| b < d.n_blocks) => b,
                     _ => {
@@ -382,7 +409,8 @@ impl Fs {
             ));
         }
         // 5. Quota usage (§17.2 `tess quota check`): recount per owner.
-        let [bad_users, bad_groups, bad_fsets] = self.check_quota_usage(&inos, &geo, &mut r)?;
+        let [bad_users, bad_groups, bad_fsets] =
+            self.check_quota_usage(&inos, &geo, &mut r, &mut memo.quota)?;
         // 6. Repairs, each its own transaction.
         if repair {
             r.repaired += self.apply_fixes(fixes, &geo)?;
@@ -552,6 +580,7 @@ impl Fs {
         inos: &BTreeMap<u64, Ino>,
         geo: &super::geo::Geometry,
         r: &mut Report,
+        seen: &mut [Option<BTreeMap<u32, (u64, u64)>>; 3],
     ) -> Result<[bool; 3], FsError> {
         let quota = self.run(|c| Ok(c.inode(sysino::QUOTA_USER).is_ok()))?;
         let mut maps: [BTreeMap<u32, (u64, u64)>; 3] = Default::default();
@@ -570,8 +599,11 @@ impl Fs {
         if !quota {
             return Ok(bad);
         }
-        for ((k, want), b) in (0u8..).zip(maps.iter()).zip(bad.iter_mut()) {
-            let have = self.recorded_usage(k)?;
+        for (((k, want), b), seen) in (0u8..).zip(maps.iter()).zip(bad.iter_mut()).zip(seen) {
+            let have = match seen {
+                Some(h) => h.clone(),
+                None => seen.insert(self.recorded_usage(k)?).clone(),
+            };
             if have != *want {
                 let n = want
                     .iter()
