@@ -401,6 +401,24 @@ fn parse_ep(s: &str) -> Result<SocketAddrV4, String> {
 /// newer one), plus a margin for the other nodes. A node that lags anyway
 /// is caught by the resync's final verification pass, and NSD servers
 /// refuse its requests until it catches up.
+/// Whether `/proc/self/mountinfo` has tessera file system `name` mounted
+/// on `dir` (spelled as given or canonical).
+fn mounted_here(name: &str, dir: &std::path::Path) -> bool {
+    let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    let want = dir.to_string_lossy().trim_end_matches('/').to_string();
+    info.lines().any(|l| {
+        let f: Vec<&str> = l.split(' ').collect();
+        let Some(sep) = f.iter().position(|x| *x == "-") else {
+            return false;
+        };
+        f.get(4).is_some_and(|m| *m == want)
+            && f.get(sep + 1) == Some(&"tessera")
+            && f.get(sep + 2) == Some(&name)
+    })
+}
+
 fn wait_epoch(api: &Client, epoch: u64) -> Res {
     let t = std::time::Instant::now();
     loop {
@@ -1259,6 +1277,22 @@ fn run(cli: Cli) -> Res {
         Cmd::Fs(FsCmd::Prepare { name }) => prepare(&api.require()?, &name)?,
         Cmd::Fs(FsCmd::Mount { name, dir }) => {
             prepare(&api.require()?, &name)?;
+            if mounted_here(&name, &dir) {
+                if std::fs::metadata(&dir).is_ok() {
+                    println!("{name} is mounted on {} already", dir.display());
+                    return Ok(());
+                }
+                // A mount that failed for good (this node was expelled,
+                // §13): detach it, then mount again.
+                let st = std::process::Command::new("umount")
+                    .args(["-l"])
+                    .arg(&dir)
+                    .status()?;
+                if !st.success() {
+                    return Err(format!("unmounting the failed mount: {st}").into());
+                }
+                println!("detached the failed mount of {name} on {}", dir.display());
+            }
             std::fs::create_dir_all(&dir)?;
             let st = std::process::Command::new("mount")
                 .args(["-i", "-t", "tessera", &name])

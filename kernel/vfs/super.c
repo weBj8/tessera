@@ -335,7 +335,9 @@ static int tess_test_super(struct super_block *sb, struct fs_context *fc)
 {
 	struct tess_sb *s = TESS_SB(sb);
 
-	return s && s->name && !strcmp(s->name, fc->source);
+	/* Never a mount that failed for good: a new mount starts afresh. */
+	return s && s->name && !READ_ONCE(s->expelled) &&
+	       !strcmp(s->name, fc->source);
 }
 
 static int tess_get_tree(struct fs_context *fc)

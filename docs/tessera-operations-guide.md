@@ -384,7 +384,7 @@ the daemon logs to the journal (`journalctl -u tesserad`).
 | A node doesn't join | `tess cluster join-key` on it before `tess node add`; the name must be its host name; ports 1191 and 1192 open |
 | Mount fails | `tess fs list`, `tess node status` (are its peers up?), `tess nsd list` (are the disks up?), `dmesg` |
 | Operations hang | `dmesg` for token timeouts (they name the token, mode and server); `tess node list` for a node that is down but not yet declared failed |
-| I/O errors after a network split | the node was expelled: unmount and mount again |
+| I/O errors after a network split | the node was expelled: `tess fs mount NAME DIR` once it is back up (it detaches the failed mount first) |
 | `EDQUOT` | `tess quota report fs1 [--groups | --filesets]` |
 | A disk shows `down` | its server failed or it was stopped: `tess nsd start NAME` |
 

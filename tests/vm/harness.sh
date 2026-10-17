@@ -679,7 +679,7 @@ chaos_wait() {
 # start the workload.
 chaos_start() {
 	local m=/mnt/fs3 deadline=$((SECONDS + 90))
-	until vm "$1" "mountpoint -q $m || tess fs mount fs3 $m" 2>/dev/null; do
+	until vm "$1" "tess fs mount fs3 $m" 2>/dev/null; do
 		[ $SECONDS -lt $deadline ] || { log "FAIL: $1 cannot mount fs3"; return 1; }
 		sleep 2
 	done
@@ -787,8 +787,9 @@ chaos() {
 		chaos_wait "$victim" up 120
 		if [ "$act" != daemonkill ]; then
 			# Expelled: its mount fails until it is mounted again.
+			# (mountpoint(1) fails on the dead mount: it cannot stat it.)
 			vm "$victim" "pkill -f '[c]haosw.sh'; pkill -f '[f]sstress'; sleep 1
-				for i in 1 2 3 4 5; do mountpoint -q $m || break; umount -l $m; sleep 1; done; true"
+				for i in 1 2 3 4 5; do grep -q ' $m tessera ' /proc/mounts || break; umount -l $m; sleep 1; done; true"
 		fi
 		if vm "$BUILD_VM" "tess nsd list" | awk -v n="d$k" '$1 == n {print $4}' | grep -q down; then
 			log "resynchronizing d$k"
