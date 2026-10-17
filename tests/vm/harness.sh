@@ -804,9 +804,13 @@ chaos() {
 	for v in "${VMS[@]}"; do
 		vm "$v" "pkill -f '[c]haosw.sh'; pkill -f '[f]sstress'; sleep 2; umount $m"
 	done
+	# Every acknowledged file survives a clean remount (journals and
+	# caches gone), then the copies must all be up and fsck clean.
+	vm "${VMS[0]}" "tess fs mount fs3 $m"
 	chaos_check || return 1
+	vm "${VMS[0]}" "umount $m"
 	vm "${VMS[0]}" "tess nsd list" | tee "$LOGS/chaos.nsds"
-	if grep -Eq ' (down|resync)' "$LOGS/chaos.nsds"; then
+	if awk 'NR > 1 && $4 != "up"' "$LOGS/chaos.nsds" | grep -q .; then
 		log "FAIL: an NSD is not up"
 		return 1
 	fi
