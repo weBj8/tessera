@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Performance benchmark on the VM cluster, apart from the harness (which is
+# a correctness smoke test). Compares, on the same virtual disks:
+#   xfs     XFS on tessera-1's data disk (the baseline)
+#   tess1   tessera on that one disk, mounted on tessera-1 only
+#   tess3   tessera striped over the three data disks, mounted on every VM
+#
+#   tests/vm/harness.sh deploy             # the build to measure
+#   tests/vm/bench.sh [CASE...]            # all cases by default
+#   tests/vm/vault.sh start bench 'tests/vm/bench.sh'   # on the host, in tmux
+#
+# Cases: xfs tess1 tess3. Every case wipes the data disks and the cluster
+# (harness `up`). Results: $LOGS/bench/results.txt (one "CASE TEST VALUE
+# UNIT" per line) and results.md (a table). BENCH_SIZE (2G) is the size of
+# the sequential files, BENCH_TIME (30) the seconds of each random test,
+# BENCH_FILES (5000) the files of each metadata test.
+set -euo pipefail
+
+HOST=${TESS_HOST:-root@10.4.0.5}
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+LOGS=${TESS_LOGS:-$ROOT/target/vm-logs}
+OUT=$LOGS/bench
+VMS=(tessera-1 tessera-2 tessera-3)
+SIZE=${BENCH_SIZE:-2G}
+SECS=${BENCH_TIME:-30}
+FILES=${BENCH_FILES:-5000}
+M=/mnt/bench
+
+log() { echo "== $*" >&2; }
+
+vm() {
+	local n=$1
+	shift
+	if [ "$HOST" = local ]; then
+		# -T: never interactive (tmux gives the run a tty).
+		incus exec -T "$n" -- bash -c "$*" </dev/null
+	else
+		ssh -o BatchMode=yes "$HOST" incus exec "$n" -- bash -c "$(printf '%q' "$*")"
+	fi
+}
+
+data_disk() {
+	printf '/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_incus_%s--data' "$(printf %s "$1" | sed 's/-/--/g')"
+}
+
+result() {
+	echo "$1 $2 $3 $4" | tee -a "$OUT/results.txt" >&2
+}
+
+drop_caches() {
+	local v
+	for v in "$@"; do
+		vm "$v" "sync; echo 3 >/proc/sys/vm/drop_caches"
+	done
+}
+
+# fio_run VM NAME ARGS...: one fio job on VM; prints "MiB/s IOPS".
+fio_run() {
+	local v=$1 name=$2
+	shift 2
+	vm "$v" "timeout 900 fio --name=$name --output-format=json $* 2>/dev/null" |
+		python3 -c '
+import json, sys
+j = json.load(sys.stdin)["jobs"]
+bw = sum(x["read"]["bw_bytes"] + x["write"]["bw_bytes"] for x in j) / 2**20
+io = sum(x["read"]["iops"] + x["write"]["iops"] for x in j)
+print(f"{bw:.1f} {io:.0f}")'
+}
+
+# meta VM DIR [N [PREFIX]]: create, stat (cold cache) and unlink N
+# (FILES) files PREFIX* in DIR; prints "creates/s stats/s unlinks/s".
+META_PY='
+import os, sys, time
+d, n = sys.argv[1], int(sys.argv[2])
+p = sys.argv[3] if len(sys.argv) > 3 else "f"
+os.makedirs(d, exist_ok=True)
+t = time.time()
+for i in range(n):
+    os.close(os.open(f"{d}/{p}{i}", os.O_CREAT | os.O_WRONLY, 0o644))
+os.sync()
+c = n / (time.time() - t)
+open("/proc/sys/vm/drop_caches", "w").write("3")
+t = time.time()
+for i in range(n):
+    os.stat(f"{d}/{p}{i}")
+s = n / (time.time() - t)
+t = time.time()
+for i in range(n):
+    os.unlink(f"{d}/{p}{i}")
+os.sync()
+u = n / (time.time() - t)
+print(f"{c:.0f} {s:.0f} {u:.0f}")
+'
+meta() {
+	vm "$1" "timeout 900 python3 -c '$META_PY' $2 ${3:-$FILES} ${4:-f}"
+}
+
+# Single-node tests on VM, file system mounted on $M. Case name $1.
+single_node() {
+	local c=$1 v=${VMS[0]} r
+	log "$c: sequential write, $SIZE in 1 MiB writes, fsync at the end"
+	r=$(fio_run "$v" seqwrite --filename=$M/seq --rw=write --bs=1M --size="$SIZE" --end_fsync=1)
+	result "$c" seq-write "${r% *}" MiB/s
+	drop_caches "$v"
+	log "$c: sequential read, cold cache"
+	r=$(fio_run "$v" seqread --filename=$M/seq --rw=read --bs=1M --size="$SIZE")
+	result "$c" seq-read "${r% *}" MiB/s
+	drop_caches "$v"
+	log "$c: random 4 KiB reads, 4 threads, cold cache, ${SECS} s"
+	r=$(fio_run "$v" randread --filename=$M/seq --rw=randread --bs=4k --size="$SIZE" \
+		--numjobs=4 --time_based --runtime="$SECS" --group_reporting)
+	result "$c" rand-read-4k "${r#* }" IOPS
+	log "$c: random 4 KiB writes, fsync every 32, ${SECS} s"
+	r=$(fio_run "$v" randwrite --filename=$M/seq --rw=randwrite --bs=4k --size="$SIZE" \
+		--fsync=32 --time_based --runtime="$SECS")
+	result "$c" rand-write-4k "${r#* }" IOPS
+	vm "$v" "rm -f $M/seq"
+	log "$c: metadata, $FILES files in one directory"
+	r=$(meta "$v" "$M/meta")
+	read -r cr st ul <<<"$r"
+	result "$c" create "$cr" ops/s
+	result "$c" stat-cold "$st" ops/s
+	result "$c" unlink "$ul" ops/s
+}
+
+case_xfs() {
+	local v=${VMS[0]} d
+	d=$(data_disk "$v")
+	"$ROOT/tests/vm/harness.sh" up >/dev/null
+	log "xfs: mkfs.xfs on $v's data disk"
+	vm "$v" "umount $M 2>/dev/null; wipefs -qa $d; mkfs.xfs -qf $d && mkdir -p $M && mount $d $M"
+	single_node xfs
+	vm "$v" "umount $M; wipefs -qa $d"
+}
+
+case_tess1() {
+	local v=${VMS[0]}
+	"$ROOT/tests/vm/harness.sh" up >/dev/null
+	"$ROOT/tests/vm/harness.sh" check >/dev/null
+	log "tess1: tessera on $v's data disk"
+	vm "$v" "tess nsd create d1 --device $(data_disk "$v") --force >/dev/null
+		tess fs create fsb --nsd d1 --slots 3 >/dev/null && tess fs mount fsb $M >/dev/null"
+	single_node tess1
+	vm "$v" "umount $M"
+}
+
+# Three nodes at once: each runs the same job on its own file or
+# directory; results are the sums.
+parallel() {
+	local tmp i
+	tmp=$(mktemp -d)
+	for i in "${!VMS[@]}"; do
+		"$@" "${VMS[i]}" "$i" >"$tmp/$i" &
+	done
+	wait
+	cat "$tmp"/*
+	rm -rf "$tmp"
+}
+
+p_seqwrite() { fio_run "$1" seqwrite --filename=$M/seq.$2 --rw=write --bs=1M --size="$SIZE" --end_fsync=1; }
+p_seqread() { fio_run "$1" seqread --filename=$M/seq.$2 --rw=read --bs=1M --size="$SIZE"; }
+p_randread() {
+	fio_run "$1" randread --filename=$M/seq.$2 --rw=randread --bs=4k --size="$SIZE" \
+		--numjobs=4 --time_based --runtime="$SECS" --group_reporting
+}
+p_meta_private() { meta "$1" "$M/meta.$2"; }
+# One directory for all: a fifth of the files each (they contend).
+p_meta_shared() { meta "$1" "$M/shared" $((FILES / 5)) "n$2."; }
+# Disjoint 64 MiB ranges of one shared file, 1 MiB writes, fsync.
+p_sharedfile() {
+	fio_run "$1" shared --filename=$M/shared.dat --rw=write --bs=1M --size=64M \
+		--offset=$(($2 * 64))M --end_fsync=1 --allow_file_create=1
+}
+
+sum() { awk -v k="$1" '{s += $k} END {printf "%.0f", s}'; }
+
+case_tess3() {
+	local i r
+	"$ROOT/tests/vm/harness.sh" up >/dev/null
+	"$ROOT/tests/vm/harness.sh" check >/dev/null
+	log "tess3: tessera striped over three data disks, mounted on every VM"
+	for i in "${!VMS[@]}"; do
+		vm "${VMS[i]}" "tess nsd create d$((i + 1)) --device $(data_disk "${VMS[i]}") --force >/dev/null"
+	done
+	sleep 2
+	vm "${VMS[0]}" "tess fs create fsb --nsd d1 --nsd d2 --nsd d3 --slots 3 >/dev/null"
+	sleep 2
+	for i in "${VMS[@]}"; do
+		vm "$i" "tess fs mount fsb $M >/dev/null"
+	done
+	log "tess3: sequential write, $SIZE per node at once"
+	r=$(parallel p_seqwrite | sum 1)
+	result tess3 seq-write "$r" MiB/s
+	drop_caches "${VMS[@]}"
+	log "tess3: sequential read, each node its own file, cold cache"
+	r=$(parallel p_seqread | sum 1)
+	result tess3 seq-read "$r" MiB/s
+	drop_caches "${VMS[@]}"
+	log "tess3: random 4 KiB reads, 4 threads per node, cold cache"
+	r=$(parallel p_randread | sum 2)
+	result tess3 rand-read-4k "$r" IOPS
+	vm "${VMS[0]}" "rm -f $M/seq.*"
+	log "tess3: metadata, each node in its own directory"
+	r=$(parallel p_meta_private)
+	result tess3 create "$(sum 1 <<<"$r")" ops/s
+	result tess3 stat-cold "$(sum 2 <<<"$r")" ops/s
+	result tess3 unlink "$(sum 3 <<<"$r")" ops/s
+	log "tess3: metadata, every node in one shared directory"
+	vm "${VMS[0]}" "mkdir -p $M/shared"
+	r=$(parallel p_meta_shared)
+	result tess3 create-shared-dir "$(sum 1 <<<"$r")" ops/s
+	result tess3 unlink-shared-dir "$(sum 3 <<<"$r")" ops/s
+	log "tess3: every node writes its own range of one shared file"
+	r=$(parallel p_sharedfile | sum 1)
+	result tess3 shared-file-write "$r" MiB/s
+	for i in "${VMS[@]}"; do
+		vm "$i" "umount $M"
+	done
+}
+
+table() {
+	python3 - "$OUT/results.txt" <<'PY'
+import sys
+rows, cases = {}, []
+for line in open(sys.argv[1]):
+    c, t, v, u = line.split()
+    if c not in cases:
+        cases.append(c)
+    rows.setdefault((t, u), {})[c] = float(v)
+print("| test | unit | " + " | ".join(cases) + (" | tess1/xfs |" if "xfs" in cases and "tess1" in cases else " |"))
+print("|---|---|" + "---|" * len(cases) + ("---|" if "xfs" in cases and "tess1" in cases else ""))
+for (t, u), r in rows.items():
+    cells = [f"{r[c]:.0f}" if c in r else "" for c in cases]
+    ratio = ""
+    if "xfs" in cases and "tess1" in cases:
+        ratio = f" {r['tess1'] / r['xfs']:.2f} |" if r.get("xfs") and "tess1" in r else " |"
+    print(f"| {t} | {u} | " + " | ".join(cells) + " |" + ratio)
+PY
+}
+
+mkdir -p "$OUT"
+: >"$OUT/results.txt"
+for c in "${@:-xfs tess1 tess3}"; do
+	for k in $c; do
+		"case_$k"
+	done
+done
+table | tee "$OUT/results.md"

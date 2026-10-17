@@ -217,8 +217,33 @@ tests/vm/vault.sh attach chaos    # watch live, Ctrl-b d to detach
 tests/vm/vault.sh stop chaos
 ```
 
-Edits here never touch a test running there. The header check runs here
-before the copy (the host has no cbindgen).
+Each session runs in its own copy, `/root/tessera-ci/NAME`, so edits here
+and later starts never touch a test running there. The header check runs
+here before the copy (the host has no cbindgen). Sessions share the VMs:
+`start --after-all NAME CMD` waits until every other session has ended.
+
+### Benchmarks
+
+The harness is a correctness smoke test; performance has its own script,
+`tests/vm/bench.sh`. It measures, on the same virtual disks, XFS on
+tessera-1's data disk (the baseline), tessera on that disk mounted on one
+node, and tessera striped over all three data disks and mounted on every
+node: sequential write and read (1 MiB, cold cache), random 4 KiB reads (4
+threads) and writes (fsync every 32), file create, cold stat and unlink
+in one directory, and for three nodes the same directory and one shared
+file. Each case wipes the data disks and the cluster.
+
+```sh
+tests/vm/harness.sh deploy && tests/vm/bench.sh           # here
+tests/vm/vault.sh start --after-all bench 'tests/vm/harness.sh deploy && tests/vm/bench.sh'
+tests/vm/bench.sh tess1                                   # one case
+```
+
+Results: `target/vm-logs/bench/results.txt` (one `CASE TEST VALUE UNIT`
+per line) and `results.md` (a table with tessera/XFS ratios).
+`BENCH_SIZE` (2G), `BENCH_TIME` (30 s) and `BENCH_FILES` (5000) size the
+tests. The disks are virtual disks on one host: compare cases with each
+other, not with hardware.
 
 Run the harness from a copy (`cp tests/vm/harness.sh tests/vm/run-x.sh`)
 when you mean to edit it during a run: bash reads a script as it runs it.
