@@ -132,7 +132,11 @@ deploy() {
 		log "installing on $v"
 		ssh "$HOST" incus file push -q /tmp/tessera-dist.tgz "$v/root/dist.tgz"
 		vm "$v" "set -e; rm -rf /opt/tessera; mkdir -p /opt/tessera; tar -C /opt/tessera -xzf /root/dist.tgz
-			/opt/tessera/install.sh >/dev/null"
+			/opt/tessera/install.sh >/dev/null
+			# On disk before a forced restart can drop the page cache
+			# (it left empty binaries and a masked unit). syncfs of /
+			# only: a tessera mount may be stuck.
+			sync -f /opt/tessera/tessera.ko"
 	done
 }
 
@@ -171,6 +175,7 @@ down() {
 		# would survive into the next run: restart the VM instead.
 		if vm "$v" "lsmod | grep -q '^tessera '"; then
 			log "$v: tessera module stuck, restarting the VM"
+			timeout 20 ssh -o BatchMode=yes "$HOST" incus exec "$v" -- sync -f / || true
 			ssh "$HOST" "incus restart --force $v"
 			until vm "$v" true 2>/dev/null; do sleep 2; done
 			vm "$v" "rm -rf /var/lib/tessera /etc/tessera"
