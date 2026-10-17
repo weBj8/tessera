@@ -252,8 +252,11 @@ static int tess_write_folio(struct inode *inode, struct folio *folio)
 	err = tess_map(inode, pos, true, &disk, &off);
 	if (err)
 		return err;
-	if (pos + len > size)
-		folio_zero_segment(folio, size - pos, len);
+	/*
+	 * Bytes past EOF go out as they are: the folio is not locked during
+	 * writeback, so zeroing them here could wipe a write that is
+	 * extending the file right now. Every read zeroes past EOF.
+	 */
 	p = kmap_local_folio(folio, 0);
 	err = tess_disk_rw(s, disk, off, p, len, true);
 	kunmap_local(p);
@@ -275,11 +278,19 @@ static int write_batch(struct inode *inode, struct folio **f, int n, u32 disk,
 	for (i = 0; i < n; i++) {
 		size_t fl = folio_size(f[i]);
 
-		/* Bytes past EOF go out as zeroes. */
-		if (pos + len + fl > size)
-			folio_zero_segment(f[i],
-					   max_t(loff_t, size - pos - len, 0), fl);
 		memcpy_from_folio(buf + len, f[i], 0, fl);
+		/*
+		 * Bytes past EOF go out as zeroes: zeroed in the copy, never
+		 * in the folio. It is not locked during writeback, and a write
+		 * extending the file may have put its data there already
+		 * (and moves i_size after this read of it; the folio is
+		 * dirty again then and goes out once more).
+		 */
+		if (pos + len + fl > size) {
+			size_t z = max_t(loff_t, size - pos - len, 0);
+
+			memset(buf + len + z, 0, fl - z);
+		}
 		len += fl;
 	}
 	err = tess_disk_rw(s, disk, off, buf, len, true);

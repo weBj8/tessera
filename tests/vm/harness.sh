@@ -263,6 +263,9 @@ single() {
 		tess fs mount fs1 $mnt"
 	fsops "$v" verify-unlinked $mnt
 	vm "$v" "ls -la $mnt $mnt/dir && df $mnt"
+	log "appends racing writeback keep their data"
+	ssh "$HOST" "incus file push -q --mode 0755 /dev/stdin $v/root/wbrace.sh" <"$ROOT/tests/vm/wbrace.sh"
+	vm "$v" "/root/wbrace.sh $mnt 20"
 	log "dirsync: a create is durable when it returns"
 	# -i: not through a mount.tessera helper (xfstests installs one). The
 	# shutdown must hit this mount, never the file system under it.
@@ -756,9 +759,12 @@ chaos() {
 		# The survivors must make progress.
 		for v in "${VMS[@]}"; do
 			[ "$v" = "$victim" ] && continue
-			timeout 120 ssh -o BatchMode=yes "$HOST" incus exec "$v" -- \
-				sh -c "echo $r >$m/w/alive.$v.$r && xfs_io -c fsync $m/w/alive.$v.$r" ||
-				{ log "FAIL: $v stuck after $act of $victim"; logs; return 1; }
+			if ! timeout 120 ssh -o BatchMode=yes "$HOST" incus exec "$v" -- \
+				sh -c "echo $r >$m/w/alive.$v.$r && xfs_io -c fsync $m/w/alive.$v.$r"; then
+				log "FAIL: $v failed after $act of $victim"
+				vm "$v" "ls -ld $m/w; sleep 5; echo $r >$m/w/alive.$v.$r.again && echo retry ok; dmesg | tail -n 40" || true
+				return 1
+			fi
 		done
 		log "survivors went on after $((SECONDS - t)) s"
 		case $act in
@@ -785,7 +791,9 @@ chaos() {
 		fi
 		if vm "$BUILD_VM" "tess nsd list" | awk -v n="d$k" '$1 == n {print $4}' | grep -q down; then
 			log "resynchronizing d$k"
-			vm "${VMS[$(((k) % ${#VMS[@]}))]}" "tess nsd start d$k" | tee -a "$LOGS/chaos.resync"
+			# EAGAIN while the server is still joining: again.
+			vm "${VMS[$(((k) % ${#VMS[@]}))]}" "for i in 1 2 3 4 5 6; do tess nsd start d$k && break; sleep 5; done" |
+				tee -a "$LOGS/chaos.resync"
 		fi
 		[ "$act" = daemonkill ] || chaos_start "$victim" "$r"
 		chaos_check || { logs; return 1; }
