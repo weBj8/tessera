@@ -594,6 +594,8 @@ void tess_disks_close(struct tess_sb *s)
 /* ---- mirror resync (§14.2) ---------------------------------------------- */
 
 #define TESS_RESYNC_STEP (1 << 20)
+/* Passes over the chunks copied by the pass before (tess_resync). */
+#define TESS_RESYNC_PASSES 20
 
 static int member_sums(struct tess_member *m, u64 off, u8 *data, size_t len,
 		       u8 *sums)
@@ -633,9 +635,52 @@ static int used_extents(struct tess_sb *s, u32 index, u64 **ext, u32 *n)
 }
 
 /* Copy the chunks of `[off, off + len)` whose checksums differ. */
+/* Chunks copied in one resync pass, checked again by the next. */
+struct resync_list {
+	u64 *off;
+	u32 n, cap;
+};
+
+static int resync_note(struct resync_list *l, u64 off)
+{
+	if (l->n == l->cap) {
+		u32 cap = l->cap ? 2 * l->cap : 1024;
+		u64 *p = kvmalloc_array(cap, sizeof(*p), GFP_KERNEL);
+
+		if (!p)
+			return -ENOMEM;
+		if (l->n)
+			memcpy(p, l->off, l->n * sizeof(*p));
+		kvfree(l->off);
+		l->off = p;
+		l->cap = cap;
+	}
+	l->off[l->n++] = off;
+	return 0;
+}
+
+/*
+ * Copy the chunk at `o` (`n` bytes) from src to dst and note it: a write
+ * racing with the copy can leave the old content on dst, the next pass
+ * checks the chunk again.
+ */
+static int resync_copy(struct tess_member *src, struct tess_member *dst,
+		       u64 o, size_t n, u8 *a, u64 *copied,
+		       struct resync_list *next)
+{
+	int err = member_rw(src, o, a, n, false);
+
+	if (!err)
+		err = member_rw(dst, o, a, n, true);
+	if (!err)
+		err = resync_note(next, o);
+	*copied += n;
+	return err;
+}
+
 static int resync_range(struct tess_member *src, struct tess_member *dst,
 			u64 off, size_t len, u8 *a, u8 *b, u8 *sa, u8 *sb,
-			u64 *copied, bool *dirty)
+			u64 *copied, struct resync_list *next)
 {
 	size_t c, nc = DIV_ROUND_UP(len, TESS_SUM_CHUNK);
 	int err;
@@ -651,15 +696,38 @@ static int resync_range(struct tess_member *src, struct tess_member *dst,
 
 		if (!memcmp(sa + c * 8, sb + c * 8, 8))
 			continue;
-		*dirty = true;
-		/* A write racing with this copy can leave the old content
-		 * on dst; the next pass sees it. */
-		err = member_rw(src, o, a, n, false);
-		if (!err)
-			err = member_rw(dst, o, a, n, true);
-		*copied += n;
+		err = resync_copy(src, dst, o, n, a, copied, next);
 	}
 	return err;
+}
+
+/*
+ * Check a chunk copied by the last pass. A write lands on the copies one
+ * after the other, so the sums can differ for a moment while it is in
+ * flight: they must differ on a few reads apart before the chunk counts
+ * (and is copied again).
+ */
+static int resync_recheck(struct tess_member *src, struct tess_member *dst,
+			  u64 o, u64 end, u8 *a, u8 *b, u8 *sa, u8 *sb,
+			  u64 *copied, struct resync_list *next)
+{
+	size_t n = min_t(u64, TESS_SUM_CHUNK, end - o);
+	int i, err;
+
+	for (i = 0; i < 4; i++) {
+		if (i)
+			msleep(20);
+		err = tess_lease_wait();
+		if (!err)
+			err = member_sums(src, o, a, n, sa);
+		if (!err)
+			err = member_sums(dst, o, b, n, sb);
+		if (err)
+			return err;
+		if (!memcmp(sa, sb, 8))
+			return 0;
+	}
+	return resync_copy(src, dst, o, n, a, copied, next);
 }
 
 /*
@@ -667,7 +735,10 @@ static int resync_range(struct tess_member *src, struct tess_member *dst,
  * blocks the allocation map marks used (free blocks hold nothing). Writers
  * already write to it (it is `recovering`), so a chunk copied here can
  * only be changed afterwards by a write that also reaches it. Chunks are
- * compared by checksum first; passes repeat until one copies nothing.
+ * compared by checksum first. The first pass scans every used extent;
+ * later passes check only the chunks the pass before copied, until none
+ * is copied (TESS_RESYNC_PASSES at most: under writes, every pass of a
+ * full rescan found chunks in flight and the resync never ended).
  */
 int tess_resync(struct tess_sb *s, u32 index, u32 member, u64 *scanned,
 		u64 *copied)
@@ -675,10 +746,10 @@ int tess_resync(struct tess_sb *s, u32 index, u32 member, u64 *scanned,
 	struct tess_disk *d = get_disk(s, index);
 	struct tess_member *src = NULL, *dst;
 	u8 *a = NULL, *b = NULL, *sa = NULL, *sb = NULL;
-	u64 *ext = NULL;
+	struct resync_list cur = {}, next = {};
+	u64 *ext = NULL, size = 0;
 	u32 n_ext = 0, e;
 	int pass, err = 0;
-	bool dirty = false;
 	u32 i;
 
 	if (!d || member >= d->n)
@@ -708,37 +779,43 @@ int tess_resync(struct tess_sb *s, u32 index, u32 member, u64 *scanned,
 		goto out;
 	}
 	*scanned = *copied = 0;
-	for (pass = 0; pass < 5; pass++) {
-		/* Blocks allocated meanwhile are written to dst as well, but
-		 * a pass re-reads the map to stay exact. */
-		kvfree(ext);
-		ext = NULL;
-		err = used_extents(s, index, &ext, &n_ext);
-		if (err)
-			break;
-		dirty = false;
-		for (e = 0; e < n_ext && !err; e++) {
-			u64 off = ext[2 * e], end = off + ext[2 * e + 1];
+	/* Blocks allocated after this are written to dst as well. */
+	err = used_extents(s, index, &ext, &n_ext);
+	for (e = 0; e < n_ext && !err; e++) {
+		u64 off = ext[2 * e], end = off + ext[2 * e + 1];
 
-			for (; off < end && !err; off += TESS_RESYNC_STEP) {
-				size_t len = min_t(u64, TESS_RESYNC_STEP, end - off);
+		size = max(size, end);
+		for (; off < end && !err; off += TESS_RESYNC_STEP) {
+			size_t len = min_t(u64, TESS_RESYNC_STEP, end - off);
 
-				if (fatal_signal_pending(current)) {
-					err = -EINTR;
-					break;
-				}
-				err = resync_range(src, dst, off, len, a, b, sa, sb,
-						   copied, &dirty);
-				if (pass == 0)
-					*scanned += len;
-			}
+			if (fatal_signal_pending(current))
+				err = -EINTR;
+			else
+				err = resync_range(src, dst, off, len, a, b, sa,
+						   sb, copied, &next);
+			*scanned += len;
 		}
-		if (err || !dirty)
-			break;
 	}
-	if (!err && dirty)
-		err = -EAGAIN;	/* still changing after 5 passes */
+	for (pass = 1; !err && next.n; pass++) {
+		if (pass > TESS_RESYNC_PASSES) {
+			pr_err("tessera: resync of disk %u member %u: %u chunks still differ after %d passes\n",
+			       index, member, next.n, TESS_RESYNC_PASSES);
+			err = -EAGAIN;
+			break;
+		}
+		swap(cur, next);
+		next.n = 0;
+		for (e = 0; e < cur.n && !err; e++) {
+			if (fatal_signal_pending(current))
+				err = -EINTR;
+			else
+				err = resync_recheck(src, dst, cur.off[e], size,
+						     a, b, sa, sb, copied, &next);
+		}
+	}
 out:
+	kvfree(cur.off);
+	kvfree(next.off);
 	kvfree(ext);
 	kvfree(a);
 	kvfree(b);
