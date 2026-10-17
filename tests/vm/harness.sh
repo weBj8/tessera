@@ -40,6 +40,34 @@ HOST=${TESS_HOST:-root@10.4.0.5}
 read -r -a VMS <<<"${TESS_VMS:-tessera-1 tessera-2 tessera-3}"
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 LOGS=${TESS_LOGS:-$ROOT/target/vm-logs}
+
+# TESS_HOST=local: run on the VM host itself (tests/vm/vault.sh). `ssh`
+# and `scp` to it become local commands, with ssh's semantics (arguments
+# joined, run by a shell), as executables so `timeout ssh` works too.
+if [ "$HOST" = local ]; then
+	shims=$ROOT/target/local-shims
+	mkdir -p "$shims"
+	cat >"$shims/ssh" <<'SH'
+#!/bin/bash
+while [ $# -gt 0 ]; do
+	case $1 in
+	-[oplieFJ]) shift 2 ;;
+	-*) shift ;;
+	*) break ;;
+	esac
+done
+shift
+exec bash -c "$*"
+SH
+	cat >"$shims/scp" <<'SH'
+#!/bin/bash
+a=()
+for x; do case $x in -*) ;; *) a+=("${x#*:}") ;; esac; done
+exec cp "${a[@]}"
+SH
+	chmod +x "$shims/ssh" "$shims/scp"
+	PATH=$shims:$PATH
+fi
 SRC=/root/tessera
 BUILD_VM=${VMS[0]}
 
@@ -59,6 +87,8 @@ vm_ip() {
 # kernel/include/tess_kabi.h must match tess-kabi (§E.3 rule 7).
 check_header() {
 	local cb=${CBINDGEN:-cbindgen} tmp
+	# Checked where the tree was synced from (no cbindgen on the host).
+	[ -z "${TESS_SKIP_HEADER_CHECK:-}" ] || return 0
 	command -v "$cb" >/dev/null || cb=$HOME/.cargo/bin/cbindgen
 	tmp=$(mktemp)
 	(cd "$ROOT" && "$cb" -q --config crates/tess-kabi/cbindgen.toml --crate tess-kabi -o "$tmp")
@@ -1285,6 +1315,7 @@ deploy) deploy ;;
 kbuild) kbuild ;;
 up) up ;;
 check) check ;;
+check_header) check_header ;;
 single) single ;;
 cluster) cluster ;;
 failover) failover ;;

@@ -204,6 +204,22 @@ Output: `/root/xfstests.out` on each VM and `target/vm-logs/xfstests/VM/`
 tessera doesn't have (reflink, dedupe, a block device as `SCRATCH_DEV`,
 device mapper) report "not run" by themselves.
 
+Long runs belong on the VM host, in tmux, so they outlive this machine and
+the agent or terminal that started them. `tests/vm/vault.sh` copies the
+tree to `/root/tessera-ci` on the host and runs the command there with
+`TESS_HOST=local` (the harness's `ssh`/`scp` to the host become local):
+
+```sh
+tests/vm/vault.sh start chaos 'CHAOS_ROUNDS=12 tests/vm/harness.sh chaos'
+tests/vm/vault.sh status          # tmux sessions, last lines of each log
+tests/vm/vault.sh log chaos 60    # /root/tessera-ci/chaos.log; ends with "== EXIT n"
+tests/vm/vault.sh attach chaos    # watch live, Ctrl-b d to detach
+tests/vm/vault.sh stop chaos
+```
+
+Edits here never touch a test running there. The header check runs here
+before the copy (the host has no cbindgen).
+
 Run the harness from a copy (`cp tests/vm/harness.sh tests/vm/run-x.sh`)
 when you mean to edit it during a run: bash reads a script as it runs it.
 
