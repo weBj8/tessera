@@ -759,8 +759,9 @@ chaos() {
 		# The survivors must make progress.
 		for v in "${VMS[@]}"; do
 			[ "$v" = "$victim" ] && continue
-			if ! timeout 120 ssh -o BatchMode=yes "$HOST" incus exec "$v" -- \
-				sh -c "echo $r >$m/w/alive.$v.$r && xfs_io -c fsync $m/w/alive.$v.$r"; then
+			# One argument for the host's shell: the redirection must
+			# happen in the VM.
+			if ! ssh -o BatchMode=yes "$HOST" "timeout 120 incus exec $v -- sh -c 'echo $r >$m/w/alive.$v.$r && xfs_io -c fsync $m/w/alive.$v.$r'"; then
 				log "FAIL: $v failed after $act of $victim"
 				vm "$v" "ls -ld $m/w; sleep 5; echo $r >$m/w/alive.$v.$r.again && echo retry ok; dmesg | tail -n 40" || true
 				return 1
