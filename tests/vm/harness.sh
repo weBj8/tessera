@@ -749,7 +749,32 @@ chaos_check() {
 	done
 	q=${VMS[0]}
 	ssh "$HOST" "incus file push -q /dev/stdin $q/root/acked.all" <"$LOGS/chaos.acked"
-	vm "$q" "/root/chaosck.sh /mnt/fs3 /root/acked.all" | tee -a "$LOGS/chaos.check"
+	vm "$q" "/root/chaosck.sh /mnt/fs3 /root/acked.all" | tee -a "$LOGS/chaos.check" && return 0
+	chaos_evidence
+	return 1
+}
+
+# After lost files: keep what tells why. The workload stops, every node
+# unmounts, and fsck runs (orphaned inodes: entries lost; none: whole
+# transactions lost); kernel and daemon logs.
+chaos_evidence() {
+	local v
+	log "lost files: collecting evidence in $LOGS/chaos.evidence"
+	{
+		grep -E '^LOST' "$LOGS/chaos.check" | head -n 5
+		for v in "${VMS[@]}"; do
+			echo "=== $v: names around the first lost file"
+			vm "$v" "ls -la /mnt/fs3/w | grep -c .; dmesg | grep -vE 'DBG|freeing inode' | grep tessera | tail -n 30
+				journalctl -u tesserad --no-pager -o short-precise | tail -n 30" || true
+		done
+		for v in "${VMS[@]}"; do
+			vm "$v" "pkill -f '[c]haosw.sh'; pkill -f '[f]sstress'; sleep 3; pkill -KILL -f '[c]haosw.sh|[f]sstress'
+				for i in \$(seq 20); do umount /mnt/fs3 2>/dev/null && break; sleep 1; done; true" || true
+		done
+		echo "=== fsck"
+		vm "${VMS[0]}" "timeout 900 tess fs fsck fs3 2>&1 | tail -n 80" || true
+	} >"$LOGS/chaos.evidence" 2>&1
+	tail -n 80 "$LOGS/chaos.evidence" >&2
 }
 
 # Chaos (production readiness, §13, §14): fs3 is a three-way mirror over
@@ -805,6 +830,9 @@ chaos() {
 		daemonkill)
 			vm "$victim" "systemctl kill -s KILL tesserad"
 			;;
+		none)
+			# No failure: the workload only (a control run).
+			;;
 		pause)
 			ssh "$HOST" "incus pause $victim"
 			chaos_wait "$victim" down 60
@@ -839,7 +867,7 @@ chaos() {
 			;;
 		esac
 		chaos_wait "$victim" up 120
-		if [ "$act" != daemonkill ]; then
+		if [ "$act" != daemonkill ] && [ "$act" != none ]; then
 			# Expelled: its mount fails until it is mounted again.
 			# (mountpoint(1) fails on the dead mount: it cannot stat it.)
 			vm "$victim" "pkill -f '[c]haosw.sh'; pkill -f '[f]sstress'; sleep 1
@@ -851,7 +879,7 @@ chaos() {
 			vm "${VMS[$(((k) % ${#VMS[@]}))]}" "for i in 1 2 3 4 5 6; do tess nsd start d$k && break; sleep 5; done" |
 				tee -a "$LOGS/chaos.resync"
 		fi
-		[ "$act" = daemonkill ] || chaos_start "$victim" "$r"
+		[ "$act" = daemonkill ] || [ "$act" = none ] || chaos_start "$victim" "$r"
 		chaos_check || { logs; return 1; }
 	done
 	log "stopping the workload"
