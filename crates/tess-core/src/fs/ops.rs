@@ -162,7 +162,7 @@ pub struct Fs {
     stage: Stage,
     geo: Option<Geometry>,
     desc: Option<Box<FsDescriptor>>,
-    cache: Cache,
+    pub(super) cache: Cache,
     alloc: AllocState,
     jnl: Option<Journal>,
     queue: VecDeque<IoReq>,
@@ -189,6 +189,9 @@ pub struct Fs {
     /// Journal commits and the bytes of metadata they logged (§21.1).
     pub commits: u64,
     pub commit_bytes: u64,
+    /// Inside `sync`, folding quota changes (its transaction must not
+    /// commit first).
+    folding: bool,
     /// Re-read the descriptor, disk and pool tables and this node's
     /// journal block list before the next operation: the barrier token
     /// was (re)granted, and its holder may have changed them (§9.1,
@@ -275,6 +278,7 @@ impl Fs {
             desc_active: Vec::new(),
             commits: 0,
             commit_bytes: 0,
+            folding: false,
             reload: false,
             removed: alloc::collections::BTreeSet::new(),
             reload_started: false,
@@ -794,7 +798,7 @@ impl Fs {
         // Commit before the dirty metadata could outgrow the journal: a
         // commit group holds all of it, and one too big for the journal
         // could never be written (G20).
-        if !read_only && self.needs_sync() {
+        if !read_only && !self.folding && self.needs_sync() {
             self.sync()?;
         }
         // Every operation of a shared mount holds the barrier token: its
@@ -1734,13 +1738,22 @@ impl Fs {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.cache.dirty_bytes() > 0
+        self.cache.dirty_bytes() > 0 || !self.cache.qpending.is_empty()
     }
 
     /// Commit all dirty metadata through the journal and write it home.
     pub fn sync(&mut self) -> Result<(), FsError> {
         if self.failed {
             return Err(FsError::Io);
+        }
+        // Quota usage kept aside goes into the ledgers first, in this
+        // commit (with the operations that changed it).
+        if !self.cache.qpending.is_empty() {
+            self.folding = true;
+            let r = self.run(|c| c.fold_quota());
+            self.folding = false;
+            r?;
+            self.cache.qpending.clear();
         }
         if self.cache.dirty_bytes() == 0 {
             return Ok(());

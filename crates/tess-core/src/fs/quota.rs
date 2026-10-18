@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 
 use tess_format::block::BlockType;
 use tess_format::inode::Ts;
-use tess_proto::types::TokenKey;
+use tess_proto::types::{Mode, TokenKey};
 
 use super::bmap::Create;
 use super::geo::sysino;
@@ -348,10 +348,35 @@ impl Ctx<'_> {
             if k == kind::FILESET && !self.quota_kind_on(k)? {
                 continue;
             }
+            let mut r = self.limit_rec(k, id)?;
+            if !r.l.any() {
+                // No limits: only usage changes. It is kept aside and
+                // folded into the ledger record at the next commit
+                // (`Fs::sync`), which needs the block's token in XW:
+                // taken now, so the fold never waits for a token.
+                let (lb, i) = ledger_pos(slot, id);
+                if let Some(m) = self.bmap(quota_ino(k), lb, Create::No)? {
+                    let exp = self.qexpect(k, lb);
+                    let loc = self.loc(m.addr)?;
+                    self.lock(self.block_key(&exp), Mode::Xw, loc)?;
+                    // Read now (no copy): the fold usually finds it cached.
+                    self.block(m.addr, &exp)?;
+                    self.tx.qdelta.push((
+                        (k, id),
+                        super::cache::QDelta {
+                            lb,
+                            addr: m.addr,
+                            i,
+                            bytes,
+                            inodes,
+                        },
+                    ));
+                    continue;
+                }
+            }
             let mut l = self.ledger(k, slot, id)?;
             l.used_bytes = l.used_bytes.wrapping_add_signed(bytes);
             l.used_inodes = l.used_inodes.wrapping_add_signed(inodes);
-            let mut r = self.limit_rec(k, id)?;
             if r.l.any() {
                 let (gb, gi) = (r.granted_bytes, r.granted_inodes);
                 let t = now_ns(now);
@@ -387,9 +412,35 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// Usage of `id` summed over every slot's ledger.
+    /// Fold the usage changes kept aside ([`super::cache::Cache::qpending`])
+    /// into this node's ledger records; the caller clears them once the
+    /// transaction is applied.
+    pub(crate) fn fold_quota(&mut self) -> Result<(), FsError> {
+        let pending: Vec<_> = self.cache.qpending.iter().map(|(k, d)| (k.0, *d)).collect();
+        for (k, d) in pending {
+            let exp = self.qexpect(k, d.lb);
+            self.block_mut(d.addr, &exp, |pl| {
+                let r = pl
+                    .get_mut(d.i * REC..(d.i + 1) * REC)
+                    .ok_or(FsError::Corrupt)?;
+                let mut l = Ledger::decode(r);
+                l.used_bytes = l.used_bytes.wrapping_add_signed(d.bytes);
+                l.used_inodes = l.used_inodes.wrapping_add_signed(d.inodes);
+                l.encode(r);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Usage of `id` summed over every slot's ledger (and this node's
+    /// changes not folded in yet).
     fn usage(&mut self, k: u8, id: u32) -> Result<(u64, u64, u64, u64), FsError> {
         let (mut ub, mut ui, mut sb, mut si) = (0u64, 0u64, 0u64, 0u64);
+        if let Some(d) = self.cache.qpending.get(&(k, id)) {
+            ub = ub.wrapping_add_signed(d.bytes);
+            ui = ui.wrapping_add_signed(d.inodes);
+        }
         for s in 0..self.geo.log_slots as u16 {
             let l = self.ledger(k, s, id)?;
             ub = ub.wrapping_add(l.used_bytes);
@@ -486,6 +537,14 @@ impl Fs {
         self.ready()?;
         let slots = self.geometry().ok_or(FsError::Stale)?.log_slots as u64;
         let mut ids: alloc::collections::BTreeSet<u32> = alloc::collections::BTreeSet::new();
+        // Ids charged here whose usage is not in a ledger record yet.
+        ids.extend(
+            self.cache
+                .qpending
+                .keys()
+                .filter(|(kk, _)| *kk == k)
+                .map(|(_, id)| *id),
+        );
         let mut need = false;
         for s in 0..=slots {
             let from = s << LEDGER_SHIFT;

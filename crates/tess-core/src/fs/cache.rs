@@ -53,6 +53,17 @@ pub struct Dirty<'a> {
     pub data: &'a [u8],
 }
 
+/// A change of this node's quota usage not yet in its ledger record
+/// (§17): ledger block `lb` at `addr`, record `i`.
+#[derive(Clone, Copy, Debug)]
+pub struct QDelta {
+    pub lb: u64,
+    pub addr: tess_format::addr::DiskAddr,
+    pub i: usize,
+    pub bytes: i64,
+    pub inodes: i64,
+}
+
 /// Spare unit buffers kept by a [`Cache`].
 const SPARE_BUFS: usize = 32;
 
@@ -67,6 +78,12 @@ pub struct Cache {
     /// 64 KiB allocation is zeroed pages from the kernel (a sixth of a
     /// create's CPU time went to allocating them).
     spare: Vec<Vec<u8>>,
+    /// Quota usage changes of applied operations, by `(kind, id)`, not
+    /// yet in this node's ledger records: an operation changing a ledger
+    /// record copied its whole block (three per create). Folded into the
+    /// ledgers by `Fs::sync` in the commit that carries the operations,
+    /// so a crash keeps both or neither. Part of the dirty state.
+    pub qpending: BTreeMap<(u8, u32), QDelta>,
     units: BTreeMap<Loc, Unit>,
     /// Reads requested by failed operations: loc → length.
     wanted: BTreeMap<Loc, u32>,
@@ -85,6 +102,7 @@ impl Cache {
         Self {
             ifile: BTreeMap::new(),
             spare: Vec::new(),
+            qpending: BTreeMap::new(),
             loc_key: BTreeMap::new(),
             tags: BTreeMap::new(),
             units: BTreeMap::new(),
@@ -366,6 +384,7 @@ impl Cache {
     /// journal replay restores the last commit).
     pub fn drop_all(&mut self) {
         self.ifile.clear();
+        self.qpending.clear();
         self.units.clear();
         self.bytes = 0;
         self.dirty_bytes = 0;
@@ -426,6 +445,8 @@ pub struct Tx {
     pub freed: Vec<(u32, u64)>,
     /// Blocks allocated by this transaction.
     pub allocated: u64,
+    /// Quota usage changes, merged into [`Cache::qpending`] on apply.
+    pub qdelta: Vec<((u8, u32), QDelta)>,
 }
 
 impl Tx {
@@ -493,6 +514,15 @@ impl Tx {
         for (loc, (data, kind)) in self.w {
             let unsealed = self.unsealed.contains(&loc);
             cache.put_dirty(loc, data, kind, unsealed);
+        }
+        for (key, d) in self.qdelta {
+            let e = cache.qpending.entry(key).or_insert(QDelta {
+                bytes: 0,
+                inodes: 0,
+                ..d
+            });
+            e.bytes = e.bytes.wrapping_add(d.bytes);
+            e.inodes = e.inodes.wrapping_add(d.inodes);
         }
         Effects {
             zero: self.zero,

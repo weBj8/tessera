@@ -2292,3 +2292,48 @@ fn inode_file_map_cache_follows_changes() {
     let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(r.clean(), "{:?}", r.problems);
 }
+
+/// Quota usage changes are kept aside until the next commit and go into
+/// the ledgers in that commit: a crash before it loses the operations
+/// and their usage together, after it keeps both (fsck agrees).
+#[test]
+fn deferred_quota_usage_commits_with_its_operations() {
+    use tess_core::fs::quota::kind;
+    let mut d = Disks::new(&[256 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let uid = |i: u32| 5000 + i % 7;
+    let mk = |fs: &mut Fs, d: &mut Disks, name: &str, u: u32| {
+        let f = create(fs, d, ROOT, name, mode::S_IFREG).unwrap();
+        drive(fs, d, |x| {
+            x.setattr(
+                f,
+                SetAttr {
+                    uid: Some(u),
+                    ..SetAttr::default()
+                },
+                now(),
+            )
+        })
+        .unwrap();
+        drive(fs, d, |x| x.map(f, 0, true)).unwrap().unwrap();
+    };
+    for i in 0..40 {
+        mk(&mut fs, &mut d, &format!("a{i}"), uid(i));
+    }
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    // Seen before any commit too.
+    for i in 0..21 {
+        mk(&mut fs, &mut d, &format!("b{i}"), uid(i));
+    }
+    let e = drive(&mut fs, &mut d, |x| x.get_quota(kind::USER, uid(0))).unwrap();
+    assert_eq!(e.used_inodes, 6 + 3);
+    // Power cut: the b files and their usage are gone.
+    drop(fs);
+    let mut fs = d.mount(id, 0);
+    let e = drive(&mut fs, &mut d, |x| x.get_quota(kind::USER, uid(0))).unwrap();
+    assert_eq!(e.used_inodes, 6);
+    assert_eq!(e.used_bytes, 6 * fs.block_size());
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+}
