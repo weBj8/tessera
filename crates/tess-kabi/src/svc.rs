@@ -96,7 +96,9 @@ pub unsafe extern "C" fn tess_node_nsd_label_ok(
 }
 
 /// Answer a `TESS_ACT_SERVE`: `status` 0 or a negated errno, read data in
-/// `data[..len]`, device size in `size` (`INFO`).
+/// `data[..len]`, device size in `size` (`INFO`). For a read, `crc` is
+/// the CRC32C of the data (`tess_crc_castagnoli`, computed without the module
+/// lock); 0 for other ops (the reply computes what it needs).
 ///
 /// # Safety
 /// `n` must be live; `data` readable for `len` bytes.
@@ -110,11 +112,13 @@ pub unsafe extern "C" fn tess_node_serve_reply(
     data: *const u8,
     len: usize,
     size: u64,
+    crc: u32,
 ) {
     // SAFETY: caller contract.
     let Some(n) = (unsafe { node(n) }) else {
         return;
     };
+    let read = serve_op == crate::TESS_SERVE_READ;
     let op = match serve_op {
         crate::TESS_SERVE_READ => tess_core::svc::ServeOp::Read,
         crate::TESS_SERVE_WRITE => tess_core::svc::ServeOp::Write,
@@ -128,8 +132,25 @@ pub unsafe extern "C" fn tess_node_serve_reply(
         TessErr::Io
     };
     // SAFETY: caller contract.
-    n.svc
-        .serve_reply(from, xid, op, st, unsafe { slice(data, len) }, size);
+    n.svc.serve_reply_crc(
+        from,
+        xid,
+        op,
+        st,
+        unsafe { slice(data, len) },
+        size,
+        read.then_some(crc),
+    );
+}
+
+/// CRC32C (Castagnoli) of `p[..len]`, as the wire and on-disk formats use.
+///
+/// # Safety
+/// `p` readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_crc_castagnoli(p: *const u8, len: usize) -> u32 {
+    // SAFETY: caller contract.
+    tess_format::crc::crc32c(unsafe { slice(p, len) })
 }
 
 /// Start an NSD call (`TESS_SERVE_*` kinds) to `server` for disk `nsd_id`

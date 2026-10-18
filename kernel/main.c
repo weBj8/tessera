@@ -17,21 +17,109 @@ struct tess_module tm;
 
 /* ---- Rust runtime hooks (tess-kabi/src/kernel.rs) ---------------------- */
 
+/*
+ * Large buffers (frames, block payloads) are kept for reuse instead of
+ * freed: every new page is zeroed (init_on_alloc), which was a tenth of
+ * the CPU time of serving reads, under the module lock. Power-of-two
+ * classes from 8 KiB to 256 KiB, TESS_POOL_KEEP of each at most.
+ */
+#define TESS_POOL_MIN_SHIFT 13
+#define TESS_POOL_MAX_SHIFT 18
+#define TESS_POOL_KEEP 32
+
+static struct {
+	spinlock_t lock;
+	void *head;
+	unsigned int n;
+} tess_pool[TESS_POOL_MAX_SHIFT - TESS_POOL_MIN_SHIFT + 1];
+
+static int pool_class(size_t size)
+{
+	int shift;
+
+	if (size <= PAGE_SIZE)
+		return -1;
+	shift = max_t(int, order_base_2(size), TESS_POOL_MIN_SHIFT);
+	return shift > TESS_POOL_MAX_SHIFT ? -1 : shift - TESS_POOL_MIN_SHIFT;
+}
+
+void *tess_buf_alloc(size_t size, gfp_t gfp)
+{
+	int c = pool_class(size);
+	void *p;
+
+	if (c < 0)
+		return kvmalloc(size, gfp);
+	spin_lock(&tess_pool[c].lock);
+	p = tess_pool[c].head;
+	if (p) {
+		tess_pool[c].head = *(void **)p;
+		tess_pool[c].n--;
+	}
+	spin_unlock(&tess_pool[c].lock);
+	return p ? p : kvmalloc(1UL << (c + TESS_POOL_MIN_SHIFT), gfp);
+}
+
+void tess_buf_free(void *p, size_t size)
+{
+	int c = pool_class(size);
+
+	if (!p)
+		return;
+	if (c >= 0) {
+		spin_lock(&tess_pool[c].lock);
+		if (tess_pool[c].n < TESS_POOL_KEEP) {
+			*(void **)p = tess_pool[c].head;
+			tess_pool[c].head = p;
+			tess_pool[c].n++;
+			p = NULL;
+		}
+		spin_unlock(&tess_pool[c].lock);
+	}
+	kvfree(p);
+}
+
+static void tess_pool_init(void)
+{
+	int c;
+
+	for (c = 0; c < ARRAY_SIZE(tess_pool); c++)
+		spin_lock_init(&tess_pool[c].lock);
+}
+
+static void tess_pool_drain(void)
+{
+	int c;
+
+	for (c = 0; c < ARRAY_SIZE(tess_pool); c++) {
+		while (tess_pool[c].head) {
+			void *p = tess_pool[c].head;
+
+			tess_pool[c].head = *(void **)p;
+			kvfree(p);
+		}
+		tess_pool[c].n = 0;
+	}
+}
+
 uint8_t *tess_kmalloc(size_t size, size_t align)
 {
 	if (align > PAGE_SIZE)
 		return NULL;
 	if (size == 0)
 		size = 1;
-	/* kmalloc aligns power-of-two sizes naturally; vmalloc is page aligned. */
+	/* kmalloc aligns power-of-two sizes naturally; vmalloc and the
+	 * pool's buffers (over PAGE_SIZE) are page aligned. */
 	if (align > ARCH_KMALLOC_MINALIGN && size <= PAGE_SIZE)
 		size = roundup_pow_of_two(max(size, align));
-	return kvmalloc(size, GFP_NOFS);
+	return tess_buf_alloc(size, GFP_NOFS);
 }
 
-void tess_kfree(uint8_t *p)
+void tess_kfree(uint8_t *p, size_t size)
 {
-	kvfree(p);
+	if (size == 0)
+		size = 1;
+	tess_buf_free(p, size);
 }
 
 void tess_rust_log(const uint8_t *msg, size_t len)
@@ -201,6 +289,7 @@ static void tess_tick(struct work_struct *w)
 
 static int __init tessera_init(void)
 {
+	tess_pool_init();
 	u8 boot_id[16];
 	int err;
 
@@ -285,6 +374,7 @@ static void __exit tessera_exit(void)
 	drain_workqueue(tm.wq);
 	destroy_workqueue(tm.wq);
 	tess_node_free(tm.node);
+	tess_pool_drain();
 	pr_info("tessera: unloaded\n");
 }
 

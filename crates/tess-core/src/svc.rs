@@ -631,6 +631,22 @@ impl Services {
         data: &[u8],
         size: u64,
     ) {
+        self.serve_reply_crc(from, xid, op, status, data, size, None);
+    }
+
+    /// [`Services::serve_reply`] with the CRC32C of a read's `data`
+    /// computed by the caller already.
+    #[allow(clippy::too_many_arguments)]
+    pub fn serve_reply_crc(
+        &mut self,
+        from: NodeId,
+        xid: u64,
+        op: ServeOp,
+        status: TessErr,
+        data: &[u8],
+        size: u64,
+        crc: Option<u32>,
+    ) {
         if status != TessErr::Ok {
             let o = match op {
                 ServeOp::Read => Op::NsdRead,
@@ -647,7 +663,7 @@ impl Services {
             ServeOp::Read => (
                 Body::NsdReadReply(NsdReadReply {
                     len: data.len() as u32,
-                    crc32c: crc32c(data),
+                    crc32c: crc.unwrap_or_else(|| crc32c(data)),
                 }),
                 data,
             ),

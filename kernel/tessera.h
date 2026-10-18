@@ -130,6 +130,8 @@ struct tess_tok_extra {
 	u32 mode[TESS_TOK_EXTRA_MAX];
 	u64 seq[TESS_TOK_EXTRA_MAX];
 };
+void *tess_buf_alloc(size_t size, gfp_t gfp);
+void tess_buf_free(void *p, size_t size);
 int tess_tok_acquire_with_once(u32 server, const u8 fs_id[16], u32 key_type,
 			       u64 key_ino, u32 mode, struct tess_tok_extra *x,
 			       u32 *got, u64 *seq);

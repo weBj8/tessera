@@ -269,6 +269,7 @@ static void tess_serve_work(struct work_struct *w)
 	void *buf = NULL;
 	size_t buf_len = 0;
 	u64 size = 0;
+	u32 crc = 0;
 	bool member;
 	int err = 0;
 
@@ -290,13 +291,16 @@ static void tess_serve_work(struct work_struct *w)
 	}
 	switch (r->op) {
 	case TESS_SERVE_READ:
-		buf = kvmalloc(r->size, GFP_NOIO);
+		buf = tess_buf_alloc(r->size, GFP_NOIO);
 		if (!buf) {
 			err = -ENOMEM;
 			break;
 		}
 		buf_len = r->size;
 		err = tess_bdev_rw(bdev, r->off, buf, buf_len, false);
+		/* The checksum outside the module lock. */
+		if (!err)
+			crc = tess_crc_castagnoli(buf, buf_len);
 		break;
 	case TESS_SERVE_WRITE:
 		err = tess_bdev_rw(bdev, r->off, r->data, r->len, true);
@@ -340,12 +344,16 @@ out:
 reply:
 	mutex_lock(&tm.lock);
 	tess_node_serve_reply(tm.node, r->from, r->xid, r->op, err, buf,
-			      err ? 0 : buf_len, size);
+			      err ? 0 : buf_len, size, crc);
 	tess_run_actions();
 	mutex_unlock(&tm.lock);
-	if (buf != r->data)
+	if (buf == r->data)
+		buf = NULL;
+	else if (r->op == TESS_SERVE_READ)
+		tess_buf_free(buf, buf_len);
+	else
 		kvfree(buf);
-	kvfree(r->data);
+	tess_buf_free(r->data, r->len);
 	kfree(r);
 }
 
@@ -355,7 +363,7 @@ void tess_queue_serve(const struct tess_action *a)
 
 	lockdep_assert_held(&tm.lock);
 	if (r && a->len) {
-		r->data = kvmalloc(a->len, GFP_NOFS);
+		r->data = tess_buf_alloc(a->len, GFP_NOFS);
 		if (!r->data) {
 			kfree(r);
 			r = NULL;
@@ -364,7 +372,7 @@ void tess_queue_serve(const struct tess_action *a)
 	if (!r) {
 		/* The requester retries or fails the I/O. */
 		tess_node_serve_reply(tm.node, a->from, a->xid, a->serve_op,
-				      -ENOMEM, NULL, 0, 0);
+				      -ENOMEM, NULL, 0, 0, 0);
 		return;
 	}
 	INIT_WORK(&r->work, tess_serve_work);

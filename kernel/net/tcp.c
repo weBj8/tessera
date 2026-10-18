@@ -224,7 +224,7 @@ static bool conn_flush(struct tess_conn *c, bool block)
 		list_del(&b->list);
 		c->txq_bytes -= b->len;
 		spin_unlock(&c->txlock);
-		kvfree(b);
+		tess_buf_free(b, struct_size(b, data, b->len));
 	}
 }
 
@@ -288,7 +288,7 @@ static void conn_release(struct work_struct *w)
 		sock_release(c->sock);
 	}
 	list_for_each_entry_safe(b, tmp, &c->txq, list)
-		kvfree(b);
+		tess_buf_free(b, struct_size(b, data, b->len));
 	kvfree(c->rxbuf);
 	kfree(c);
 }
@@ -347,7 +347,7 @@ int tess_tcp_send(u64 id, const u8 *data, size_t len)
 		}
 		return -ENOBUFS;
 	}
-	b = kvmalloc(struct_size(b, data, len), GFP_NOFS);
+	b = tess_buf_alloc(struct_size(b, data, len), GFP_NOFS);
 	if (!b)
 		return -ENOMEM;
 	b->len = len;

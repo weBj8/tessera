@@ -7,7 +7,8 @@ use core::alloc::{GlobalAlloc, Layout};
 unsafe extern "C" {
     /// `kmalloc(size, GFP_NOFS)` with at least `align` alignment, or NULL.
     fn tess_kmalloc(size: usize, align: usize) -> *mut u8;
-    fn tess_kfree(p: *mut u8);
+    /// Free what `tess_kmalloc(size, _)` returned.
+    fn tess_kfree(p: *mut u8, size: usize);
     /// Never returns (`BUG()`); declared as returning so that objtool,
     /// which does not know this symbol is noreturn, sees a terminated
     /// function on the Rust side.
@@ -34,9 +35,9 @@ unsafe impl GlobalAlloc for KernelAlloc {
         unsafe { tess_kmalloc(layout.size(), layout.align()) }
     }
 
-    unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
-        // SAFETY: `ptr` came from `alloc` above.
-        unsafe { tess_kfree(ptr) }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` came from `alloc` above with this size.
+        unsafe { tess_kfree(ptr, layout.size()) }
     }
 }
 
