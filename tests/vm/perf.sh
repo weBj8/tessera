@@ -54,7 +54,9 @@ if ! vm "grep -q ' $M tessera ' /proc/mounts"; then
 fi
 {
 	echo "# $name: $work"
-	vm "t0=\$(date +%s.%N); perf record -q -a -g -F 2999 -o /tmp/perf.data -- sh -c '$work' >/dev/null 2>&1
+	# The workload as a script: it has quotes of its own.
+	vm "echo $(printf '%s\n' "$work" | base64 -w0) | base64 -d >/tmp/perf-work.sh"
+	vm "t0=\$(date +%s.%N); perf record -q -a -g -F 2999 -o /tmp/perf.data -- sh /tmp/perf-work.sh >/dev/null 2>&1
 		echo \"\$t0 \$(date +%s.%N)\" | awk '{printf \"wall %.2f s\\n\", \$2 - \$1}'"
 	echo "## self"
 	vm "perf report -i /tmp/perf.data --no-children --sort sym -q --stdio -g none --percent-limit 0.7 2>/dev/null | head -40"
