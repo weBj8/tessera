@@ -166,6 +166,9 @@ pub struct Fs {
     alloc: AllocState,
     jnl: Option<Journal>,
     queue: VecDeque<IoReq>,
+    /// Reads merged by `queue_reads`: start and the lengths of the units
+    /// they cover, split again by `fill`.
+    merged: alloc::collections::BTreeMap<Loc, Vec<u32>>,
     /// Results of a check in progress, kept across its `Need` retries.
     pub(super) fsck_memo: Option<super::fsck::Memo>,
     /// Offline tools: a disk may be any mirror member, not only the one
@@ -270,6 +273,7 @@ impl Fs {
             alloc: AllocState::default(),
             jnl: None,
             queue: VecDeque::new(),
+            merged: alloc::collections::BTreeMap::new(),
             fsck_memo: None,
             any_member: false,
             failed: false,
@@ -334,7 +338,18 @@ impl Fs {
 
     /// Bytes read for an [`IoReq::Read`].
     pub fn fill(&mut self, loc: Loc, data: Vec<u8>) {
-        self.cache.fill(loc, data);
+        let Some(parts) = self.merged.remove(&loc) else {
+            self.cache.fill(loc, data);
+            return;
+        };
+        let mut at = 0usize;
+        for len in parts {
+            let n = len as usize;
+            let Some(b) = data.get(at..at + n) else { break };
+            self.cache
+                .fill(Loc::new(loc.disk, loc.off + at as u64), b.to_vec());
+            at += n;
+        }
     }
 
     /// An I/O failed: refuse further changes (G32). Changes not yet
@@ -379,10 +394,39 @@ impl Fs {
         self.failed && self.ro_on_error && !self.shut
     }
 
+    /// Queue the reads asked for; units next to each other on a disk go
+    /// as one read (up to [`MERGE_MAX`] bytes): one disk I/O, not one per
+    /// unit.
     fn queue_reads(&mut self) {
+        let mut run: Option<(Loc, u64, Vec<u32>)> = None;
         for (loc, len) in self.cache.take_wanted() {
-            self.queue.push_back(IoReq::Read { loc, len });
+            if let Some((start, total, parts)) = run.as_mut()
+                && start.disk == loc.disk
+                && start.off + *total == loc.off
+                && *total + u64::from(len) <= MERGE_MAX
+            {
+                *total += u64::from(len);
+                parts.push(len);
+                continue;
+            }
+            if let Some(r) = run.take() {
+                self.push_read(r);
+            }
+            run = Some((loc, u64::from(len), alloc::vec![len]));
         }
+        if let Some(r) = run {
+            self.push_read(r);
+        }
+    }
+
+    fn push_read(&mut self, (loc, total, parts): (Loc, u64, Vec<u32>)) {
+        let len = u32::try_from(total).unwrap_or(u32::MAX);
+        if parts.len() > 1 {
+            self.merged.insert(loc, parts);
+        } else {
+            self.merged.remove(&loc);
+        }
+        self.queue.push_back(IoReq::Read { loc, len });
     }
 
     pub fn geometry(&self) -> Option<&Geometry> {
@@ -2190,11 +2234,53 @@ impl Fs {
     }
 }
 
+/// Largest read `queue_reads` merges adjacent units into.
+const MERGE_MAX: u64 = 256 * 1024;
+
 /// Inode file blocks mapped at once when it grows (4096 inodes, 4 MiB):
 /// growing changes the inode file's record and indirect blocks, which
 /// every node reads, so it takes the inode file's object token from every
 /// other node.
 const IFILE_GROW: u64 = 64;
+
+/// Creates read the record unit of each new inode: when it is not cached,
+/// read with it the following units of its inode file block whose tokens
+/// this node holds (token prefetch got those of its next inodes), in one
+/// read instead of one per unit.
+fn prefetch_recs(c: &mut Ctx<'_>, ino: u64) -> Result<(), FsError> {
+    if c.view.is_some() {
+        return Ok(());
+    }
+    let (loc, _) = c.inode_loc(ino)?;
+    if c.cache.contains(loc) {
+        return Ok(());
+    }
+    let (isz, sub) = (c.geo.inode_size as u64, c.geo.sub_size());
+    let per_unit = (sub / isz).max(1);
+    let end = (ino / c.geo.inodes_per_block() + 1) * c.geo.inodes_per_block();
+    let mut next = (ino / per_unit + 1) * per_unit;
+    let mut k = 1u64;
+    while next < end && k <= 32 {
+        let Some(key) = c.rec_key(next) else { break };
+        if !c
+            .locks
+            .held
+            .get(&key)
+            .is_some_and(|m| crate::tok::covers(*m, Mode::Ro))
+            && c.locks.enabled
+        {
+            break;
+        }
+        let l = Loc::new(loc.disk, loc.off + k * sub);
+        if !c.cache.contains(l) {
+            c.cache.tag(l, key);
+            c.cache.want(l, sub as usize)?;
+        }
+        next += per_unit;
+        k += 1;
+    }
+    Ok(())
+}
 
 /// Prepare the record of a newly allocated inode; returns its generation.
 pub(super) fn init_record(c: &mut Ctx<'_>, ino: u64) -> Result<u32, FsError> {
@@ -2223,6 +2309,7 @@ pub(super) fn init_record(c: &mut Ctx<'_>, ino: u64) -> Result<u32, FsError> {
         c.tx.create(loc, c.geo.sub_size() as usize, BlockType::Inode as u16);
         return Ok(1);
     }
+    prefetch_recs(c, ino)?;
     let rec = c.rec(ino)?;
     Ok(match inode::read_record(rec, ino) {
         Ok(Some(old)) => old.generation.wrapping_add(1).max(1),
