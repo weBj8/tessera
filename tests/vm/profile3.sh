@@ -91,5 +91,34 @@ print(f'{what} {n / (time.time() - t):.0f} ops/s')"
 		echo "## tessera-1 perf, tessera functions with callees"
 		vm "${VMS[0]}" "perf report -i /tmp/p3.data --children --sort sym -q --stdio -g none --percent-limit 2 2>/dev/null | grep -E 'tess|msleep|schedule|wait' | head -40"
 	done
+	# Sequential reads: each node reads its own file, striped over the
+	# three disks (two thirds come from the other nodes), then tessera-2
+	# alone (what one node gets from the cluster).
+	echo "### sequential read: every node its own ${SEQ_MB:=1024} MiB file, cold cache"
+	for v in "${VMS[@]}"; do
+		vm "$v" "dd if=/dev/zero of=$M/$v/seq bs=1M count=$SEQ_MB conv=fsync status=none"
+	done
+	for what in all one; do
+		for v in "${VMS[@]}"; do vm "$v" "sync; echo 3 >/proc/sys/vm/drop_caches; tess metrics >/tmp/m0"; done
+		vm "${VMS[0]}" "perf record -q -a -g -F 1999 -o /tmp/p3r.data -- sleep 5 >/dev/null 2>/tmp/p3r.err" &
+		perf=$!
+		pids=()
+		if [ $what = all ]; then readers=("${VMS[@]}"); else readers=("${VMS[1]}"); fi
+		for v in "${readers[@]}"; do
+			vm "$v" "dd if=$M/$v/seq of=/dev/null bs=1M 2>&1 | tail -n 1" | sed "s/^/$what $v: /" &
+			pids+=($!)
+		done
+		for p in "${pids[@]}"; do wait "$p" || true; done
+		wait "$perf" || true
+		for v in "${VMS[@]}"; do
+			echo "## $what: $v counters (after - before)"
+			vm "$v" "tess metrics >/tmp/m1; paste -d' ' /tmp/m0 /tmp/m1" | awk '
+				NF >= 4 && $1 == $3 && $2 ~ /^[0-9.]+$/ && $4 ~ /^[0-9.]+$/ && $4 - $2 >= 10 { printf "%-64s %s\n", $1, $4 - $2 }'
+		done
+		echo "## $what: tessera-1 perf (5 s), by own time"
+		vm "${VMS[0]}" "cat /tmp/p3r.err | head -3; perf report -i /tmp/p3r.data --no-children --sort sym -q --stdio -g none --percent-limit 0.8 2>&1 | head -40"
+		echo "## $what: tessera-1 perf, with callees"
+		vm "${VMS[0]}" "perf report -i /tmp/p3r.data --children --sort sym -q --stdio -g none --percent-limit 2 2>&1 | head -50"
+	done
 } 2>&1 | tee "$out"
 for v in "${VMS[@]}"; do vm "$v" "umount $M"; done
