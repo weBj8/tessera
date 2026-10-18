@@ -1859,7 +1859,8 @@ fn snapshots_keep_old_state() {
     let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(r.clean(), "{:?}", r.problems);
     let used = free0 - fs.statfs().unwrap().free_blocks;
-    assert!(used < 40, "{used} blocks still used");
+    // (The inode file grows 64 blocks at a time.)
+    assert!(used < 110, "{used} blocks still used");
 }
 
 fn write_block(fs: &mut Fs, d: &mut Disks, ino: u64, b: u64, data: &[u8]) {

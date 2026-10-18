@@ -69,7 +69,24 @@ struct Holder {
 #[derive(Debug, Default)]
 struct KeyState {
     holders: Vec<Holder>,
+    /// A node whose exclusive request was answered `Busy` and is revoking
+    /// the holders: requests of other nodes are turned away meanwhile
+    /// (`Recovering`: retry shortly), or readers that just gave the key
+    /// up took it straight back before the writer's retry and it went
+    /// round again (creates on three nodes passed the inode file's object
+    /// token around thousands of times). Bounded by `budget` denials, so
+    /// a writer that never comes back does not keep others out.
+    waiter: Option<Waiter>,
 }
+
+#[derive(Debug, Clone, Copy)]
+struct Waiter {
+    node: NodeId,
+    budget: u32,
+}
+
+/// Requests of others a [`Waiter`] turns away at most.
+const WAITER_BUDGET: u32 = 64;
 
 /// Token server state for every file system it serves (one partition per
 /// file system).
@@ -229,7 +246,7 @@ impl TokServer {
         }
         let keys = self.fss.entry(fs).or_default();
         let mut results = Vec::new();
-        for r in &a.keys {
+        for (idx, r) in a.keys.iter().enumerate() {
             let st = keys.entry(r.key).or_default();
             // Apply the holders' revoke replies collected by the requester.
             // A reply only counts if it names the grant the holder still has.
@@ -270,7 +287,30 @@ impl TokServer {
                 });
                 continue;
             }
+            // A writer is revoking this key: others wait their turn (a
+            // holder asking again for what it holds is not taking a turn).
+            let holds = st
+                .holders
+                .iter()
+                .any(|h| h.node == from && covers(h.mode, r.mode));
+            if let Some(w) = st.waiter.as_mut()
+                && w.node != from
+                && !holds
+            {
+                if w.budget > 0 {
+                    w.budget -= 1;
+                    results.push(TokResult::Denied {
+                        key: r.key,
+                        err: tess_proto::msg::TokErr::Recovering,
+                    });
+                    continue;
+                }
+                st.waiter = None;
+            }
             if conflicting.is_empty() {
+                if st.waiter.is_some_and(|w| w.node == from) {
+                    st.waiter = None;
+                }
                 let last = self.seqs.entry(fs).or_default();
                 *last += 1;
                 let seq = *last;
@@ -293,6 +333,20 @@ impl TokServer {
                 });
             } else {
                 self.next_ticket += 1;
+                // The main key of an exclusive request (extras, after it,
+                // never wait: they are not revoked for).
+                // Not for locks their users hold (flock, open): a holder
+                // keeps those, and others' non-blocking tries must not wait.
+                if idx == 0
+                    && r.mode == Mode::Xw
+                    && st.waiter.is_none()
+                    && !r.key.is_held_by_users()
+                {
+                    st.waiter = Some(Waiter {
+                        node: from,
+                        budget: WAITER_BUDGET,
+                    });
+                }
                 results.push(TokResult::Busy {
                     key: r.key,
                     holders: conflicting,
@@ -318,7 +372,10 @@ impl TokServer {
                 } else if let Some(h) = st.holders.iter_mut().find(|h| h.node == from) {
                     h.mode = *m;
                 }
-                if st.holders.is_empty() {
+                if st.waiter.is_some_and(|w| w.node == from) {
+                    st.waiter = None;
+                }
+                if st.holders.is_empty() && st.waiter.is_none() {
                     keys.remove(k);
                 }
             }
@@ -364,7 +421,10 @@ impl TokServer {
         if let Some(keys) = self.fss.get_mut(&fs) {
             keys.retain(|_, st| {
                 st.holders.retain(|h| h.node != node);
-                !st.holders.is_empty()
+                if st.waiter.is_some_and(|w| w.node == node) {
+                    st.waiter = None;
+                }
+                !st.holders.is_empty() || st.waiter.is_some()
             });
         }
     }
@@ -1045,6 +1105,98 @@ mod tests {
             ts.acquire(FS, 2, &b).results[0],
             TokResult::Granted { .. }
         ));
+    }
+
+    /// A writer revoking readers keeps them from taking the key straight
+    /// back before its retry; a reader asking meanwhile is told to retry.
+    #[test]
+    fn a_revoking_writer_goes_first() {
+        let k = TokenKey::InodeObj { ino: 1 };
+        let req = |node: u32, mode, replies: Vec<TokRevokeReply>| TokAcquire {
+            req_id: u64::from(node),
+            epochs: Epochs::default(),
+            flags: 0,
+            keys: vec![TokReq {
+                key: k,
+                mode,
+                required: Range64::FULL,
+                desired: Range64::FULL,
+            }],
+            revoke_replies: replies,
+        };
+        let mut ts = TokServer::new();
+        let TokResult::Granted { seq: s2, .. } =
+            ts.acquire(FS, 2, &req(2, Mode::Ro, vec![])).results[0]
+        else {
+            panic!()
+        };
+        // Node 1 wants it exclusive: told to revoke node 2.
+        assert!(matches!(
+            ts.acquire(FS, 1, &req(1, Mode::Xw, vec![])).results[0],
+            TokResult::Busy { .. }
+        ));
+        // Node 2 gives it up; node 3 (or node 2 again) asks before node 1
+        // is back: turned away.
+        let rep = TokRevokeReply {
+            ticket: 1,
+            key: k,
+            kept_mode: Mode::Nl,
+            kept: Vec::new(),
+            seq: s2,
+            data: None,
+        };
+        for n in [3, 2] {
+            assert!(matches!(
+                ts.acquire(FS, n, &req(n, Mode::Ro, vec![rep.clone()]))
+                    .results[0],
+                TokResult::Denied {
+                    err: tess_proto::msg::TokErr::Recovering,
+                    ..
+                }
+            ));
+        }
+        // Node 1's retry is granted, then node 3 waits for node 1 as usual.
+        assert!(matches!(
+            ts.acquire(FS, 1, &req(1, Mode::Xw, vec![rep])).results[0],
+            TokResult::Granted { .. }
+        ));
+        assert!(matches!(
+            ts.acquire(FS, 3, &req(3, Mode::Ro, vec![])).results[0],
+            TokResult::Busy { .. }
+        ));
+    }
+
+    /// A writer that never comes back keeps others out for a while only.
+    #[test]
+    fn a_waiter_gives_way_after_its_budget() {
+        let k = TokenKey::InodeObj { ino: 1 };
+        let req = |node: u32, mode| TokAcquire {
+            req_id: u64::from(node),
+            epochs: Epochs::default(),
+            flags: 0,
+            keys: vec![TokReq {
+                key: k,
+                mode,
+                required: Range64::FULL,
+                desired: Range64::FULL,
+            }],
+            revoke_replies: Vec::new(),
+        };
+        let mut ts = TokServer::new();
+        ts.acquire(FS, 2, &req(2, Mode::Ro));
+        assert!(matches!(
+            ts.acquire(FS, 1, &req(1, Mode::Xw)).results[0],
+            TokResult::Busy { .. }
+        ));
+        let mut denied = 0;
+        while matches!(
+            ts.acquire(FS, 3, &req(3, Mode::Ro)).results[0],
+            TokResult::Denied { .. }
+        ) {
+            denied += 1;
+            assert!(denied <= WAITER_BUDGET);
+        }
+        assert_eq!(denied, WAITER_BUDGET);
     }
 
     /// Extra keys of an acquire are granted where nobody conflicts, never

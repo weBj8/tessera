@@ -1832,11 +1832,6 @@ impl Fs {
         self.locks.want.take()
     }
 
-    /// DEBUG perf: where the last operation stopped for a token.
-    pub fn want_at(&self) -> Option<(&'static str, u32)> {
-        self.locks.want_at.map(|l| (l.file(), l.line()))
-    }
-
     /// Mode in which this node now holds metadata token `key`. Going to
     /// `Nl` drops the units it covers; that fails with `Inval` while they
     /// are dirty (sync first).
@@ -2195,9 +2190,11 @@ impl Fs {
     }
 }
 
-/// Inode file blocks mapped at once when it grows: growing changes the
-/// inode file's record and indirect blocks, which every node reads.
-const IFILE_GROW: u64 = 8;
+/// Inode file blocks mapped at once when it grows (4096 inodes, 4 MiB):
+/// growing changes the inode file's record and indirect blocks, which
+/// every node reads, so it takes the inode file's object token from every
+/// other node.
+const IFILE_GROW: u64 = 64;
 
 /// Prepare the record of a newly allocated inode; returns its generation.
 pub(super) fn init_record(c: &mut Ctx<'_>, ino: u64) -> Result<u32, FsError> {

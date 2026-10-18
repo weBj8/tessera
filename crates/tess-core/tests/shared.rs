@@ -870,8 +870,10 @@ fn tokens_moved_by_parallel_creates() {
     c.asked.clear();
     let r0 = c.revokes;
     for i in 0..600 {
-        c.create(0, d0, &format!("f{i}"), mode::S_IFREG | 0o644).unwrap();
-        c.create(1, d1, &format!("f{i}"), mode::S_IFREG | 0o644).unwrap();
+        c.create(0, d0, &format!("f{i}"), mode::S_IFREG | 0o644)
+            .unwrap();
+        c.create(1, d1, &format!("f{i}"), mode::S_IFREG | 0o644)
+            .unwrap();
     }
     let mut by: std::collections::BTreeMap<String, usize> = Default::default();
     for (k, m) in c.asked.drain(..) {
@@ -883,5 +885,8 @@ fn tokens_moved_by_parallel_creates() {
         };
         *by.entry(s).or_default() += 1;
     }
-    eprintln!("1200 creates on 2 nodes: {} revokes, asked {by:?}", c.revokes - r0);
+    eprintln!(
+        "1200 creates on 2 nodes: {} revokes, asked {by:?}",
+        c.revokes - r0
+    );
 }

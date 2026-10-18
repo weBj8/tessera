@@ -193,7 +193,8 @@ int tess_tok_acquire_with_once(u32 server, const u8 fs_id[16], u32 key_type,
 int tess_tok_acquire(u32 server, const u8 fs_id[16], u32 key_type,
 		     u64 key_ino, u32 mode, u32 *got, u64 *seq)
 {
-	unsigned int waited = 0;
+	/* Short waits first: a writer revoking the key is done in ms. */
+	unsigned int waited = 0, step = 1;
 	int err;
 
 	for (;;) {
@@ -213,8 +214,9 @@ int tess_tok_acquire(u32 server, const u8 fs_id[16], u32 key_type,
 					    waited);
 			return err;
 		}
-		msleep(TESS_RETRY_STEP_MS);
-		waited += TESS_RETRY_STEP_MS;
+		msleep(step);
+		waited += step;
+		step = min(step * 2, TESS_RETRY_STEP_MS);
 	}
 }
 
