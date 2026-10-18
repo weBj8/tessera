@@ -50,7 +50,11 @@ cd $DIR/$name || exit 1
 {
 	if [ -n "$after" ]; then
 		echo "== waiting for the other sessions"
-		while tmux ls -F '#{session_name}' 2>/dev/null | grep '^tess-' | grep -qvx tess-$name; do
+		# Sessions started before this one (a queue: two waiting
+		# sessions must not wait for each other).
+		me=\$(tmux display -p -t tess-$name '#{session_created}')
+		while tmux ls -F '#{session_created} #{session_name}' 2>/dev/null |
+			awk -v me="\$me" -v n=tess-$name '\$2 ~ /^tess-/ && \$2 != n && \$1 <= me' | grep -q .; do
 			sleep 30
 		done
 	fi
