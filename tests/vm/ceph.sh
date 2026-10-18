@@ -24,6 +24,7 @@ fi
 
 VMS=(ceph-1 ceph-2 ceph-3)
 M=/mnt/bench
+# The images: remote is too slow from the host: the TUNA mirror.
 MIRROR=${CEPH_MIRROR:-https://mirrors.ustc.edu.cn/ubuntu}
 
 log() { echo "== $*" >&2; }
@@ -40,7 +41,7 @@ create() {
 	for v in "${VMS[@]}"; do
 		if ! incus info "$v" >/dev/null 2>&1; then
 			log "creating $v"
-			incus init images:ubuntu/24.04/cloud "$v" --vm -c limits.cpu=4 -c limits.memory=4GiB \
+			incus init "${CEPH_IMAGE:-mirror-images:ubuntu/24.04/cloud}" "$v" --vm -c limits.cpu=4 -c limits.memory=4GiB \
 				-c security.secureboot=false -n tessera-br -d root,size=20GiB
 			incus storage volume create default "$v-data" size=40GiB --type=block
 			incus storage volume attach default "$v-data" "$v"
