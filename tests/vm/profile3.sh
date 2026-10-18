@@ -4,7 +4,8 @@
 # data disks and mounted on every VM (as bench.sh's tess3 case); every node
 # creates PROFILE_FILES (3000) files in its own directory at once, then
 # removes them. Per node: wall time and the counters that changed (tokens
-# acquired and revoked, journal commits, disk I/O); perf on tessera-1.
+# acquired and revoked, journal commits, disk I/O), and which token keys
+# (type) each node asked for and gave up (kprobes); perf on tessera-1.
 #
 #   tests/vm/harness.sh deploy && tests/vm/profile3.sh
 #
@@ -58,7 +59,14 @@ print(f'{what} {n / (time.time() - t):.0f} ops/s')"
 {
 	for what in create unlink; do
 		echo "### every node: $what $N files in its own directory"
-		for v in "${VMS[@]}"; do vm "$v" "tess metrics >/tmp/m0"; done
+		for v in "${VMS[@]}"; do
+			vm "$v" "tess metrics >/tmp/m0; cd /sys/kernel/tracing; echo 0 >tracing_on
+				echo 0 >events/kprobes/enable 2>/dev/null; echo >kprobe_events
+				echo 'p:acq tess_tok_acquire_once key=%dx:u32' >>kprobe_events
+				echo 'p:acqx tess_tok_acquire_with_once key=%dx:u32' >>kprobe_events
+				echo 'p:rev tess_fs_tok_begin_revoke key=%si:u32' >>kprobe_events
+				echo >trace; echo 1 >events/kprobes/enable; echo 1 >tracing_on"
+		done
 		vm "${VMS[0]}" "perf record -q -a -g -F 1999 -o /tmp/p3.data -- sleep 8 >/dev/null 2>&1" &
 		perf=$!
 		pids=()
@@ -69,6 +77,9 @@ print(f'{what} {n / (time.time() - t):.0f} ops/s')"
 		for p in "${pids[@]}"; do wait "$p" || true; done
 		wait "$perf" || true
 		for v in "${VMS[@]}"; do
+			echo "## $v token keys asked for (acq, acqx: with extras) and revoked (rev), by key type"
+			vm "$v" "cd /sys/kernel/tracing; echo 0 >tracing_on; echo 0 >events/kprobes/enable
+				grep -oE ' (acq|acqx|rev): .*key=[0-9]+' trace | awk '{print \$1, \$NF}' | sort | uniq -c"
 			echo "## $v counters (after - before)"
 			vm "$v" "tess metrics >/tmp/m1; paste -d' ' /tmp/m0 /tmp/m1" | awk '
 				NF >= 4 && $1 == $3 && $2 ~ /^[0-9.]+$/ && $4 ~ /^[0-9.]+$/ && $4 - $2 >= 10 { printf "%-64s %s\n", $1, $4 - $2 }'
