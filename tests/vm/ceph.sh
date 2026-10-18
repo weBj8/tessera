@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# A CephFS cluster on three VMs beside the tessera ones, as a baseline for
+# bench.sh (cases ceph1 and ceph3). Same shape as the tessera VMs: 4 CPUs,
+# 4 GiB, a 40 GiB data disk each, the same per-VM limits (limits.sh), on
+# the same bridge. Ubuntu 24.04 with its own Ceph packages (Squid),
+# deployed by hand: a monitor, manager and metadata server on ceph-1, one
+# BlueStore OSD per VM on its data disk, the kernel CephFS client.
+#
+#   tests/vm/ceph.sh create        VMs, packages, monitor, manager, MDS
+#   tests/vm/ceph.sh osd VM...     an OSD on each VM's data disk
+#   tests/vm/ceph.sh fs NAME OSD.. a file system on those OSDs only
+#                                  (pools of one copy), the others removed
+#   tests/vm/ceph.sh mount NAME VM...  mounted on /mnt/bench
+#   tests/vm/ceph.sh umount VM...
+#   tests/vm/ceph.sh status
+#   tests/vm/ceph.sh destroy       the VMs and their disks
+set -euo pipefail
+
+HOST=${TESS_HOST:-root@10.4.0.5}
+if [ "$HOST" != local ]; then
+	exec ssh -o BatchMode=yes "$HOST" "TESS_HOST=local bash -s -- $*" <"$0"
+fi
+
+VMS=(ceph-1 ceph-2 ceph-3)
+M=/mnt/bench
+MIRROR=${CEPH_MIRROR:-https://mirrors.ustc.edu.cn/ubuntu}
+
+log() { echo "== $*" >&2; }
+vm() {
+	local n=$1
+	shift
+	incus exec -T "$n" -- bash -c "$*" </dev/null
+}
+ip_of() { incus list "$1" -c 4 -f csv | grep -oE '^[0-9.]+' | head -n 1; }
+data_disk() { printf '/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_incus_%s--data' "$(printf %s "$1" | sed 's/-/--/g')"; }
+
+create() {
+	local v ip1
+	for v in "${VMS[@]}"; do
+		if ! incus info "$v" >/dev/null 2>&1; then
+			log "creating $v"
+			incus init images:ubuntu/24.04/cloud "$v" --vm -c limits.cpu=4 -c limits.memory=4GiB \
+				-c security.secureboot=false -n tessera-br -d root,size=20GiB
+			incus storage volume create default "$v-data" size=40GiB --type=block
+			incus storage volume attach default "$v-data" "$v"
+			incus start "$v"
+		fi
+	done
+	for v in "${VMS[@]}"; do
+		until vm "$v" "systemctl is-system-running --wait >/dev/null 2>&1; test -n \"\$(hostname -I)\"" 2>/dev/null; do
+			sleep 3
+		done
+	done
+	for v in "${VMS[@]}"; do
+		log "installing Ceph on $v"
+		vm "$v" "sed -i 's|http://archive.ubuntu.com/ubuntu|$MIRROR|; s|http://security.ubuntu.com/ubuntu|$MIRROR|' /etc/apt/sources.list.d/ubuntu.sources
+			export DEBIAN_FRONTEND=noninteractive
+			apt-get -qq update && apt-get -qq install -y ceph-mon ceph-mgr ceph-osd ceph-mds ceph-common lvm2 fio python3 >/dev/null
+			ceph --version" &
+	done
+	wait
+	ip1=$(ip_of ceph-1)
+	log "monitor, manager and MDS on ceph-1 ($ip1)"
+	vm ceph-1 "set -e
+		test -e /etc/ceph/ceph.conf && exit 0
+		fsid=\$(uuidgen)
+		cat >/etc/ceph/ceph.conf <<EOF
+[global]
+fsid = \$fsid
+mon_initial_members = ceph-1
+mon_host = $ip1
+public_network = ${ip1%.*}.0/24
+auth_cluster_required = cephx
+auth_service_required = cephx
+auth_client_required = cephx
+osd_pool_default_size = 1
+osd_pool_default_min_size = 1
+mon_allow_pool_size_one = true
+mon_allow_pool_delete = true
+mon_warn_on_pool_no_redundancy = false
+osd_crush_chooseleaf_type = 1
+# 4 GiB VMs: monitor, manager, MDS and an OSD on ceph-1.
+osd_memory_target = 1610612736
+mds_cache_memory_limit = 1073741824
+EOF
+		ceph-authtool --create-keyring /tmp/mon.keyring --gen-key -n mon. --cap mon 'allow *'
+		ceph-authtool --create-keyring /etc/ceph/ceph.client.admin.keyring --gen-key -n client.admin \
+			--cap mon 'allow *' --cap osd 'allow *' --cap mds 'allow *' --cap mgr 'allow *'
+		mkdir -p /var/lib/ceph/bootstrap-osd
+		ceph-authtool --create-keyring /var/lib/ceph/bootstrap-osd/ceph.keyring --gen-key \
+			-n client.bootstrap-osd --cap mon 'profile bootstrap-osd' --cap mgr 'allow r'
+		ceph-authtool /tmp/mon.keyring --import-keyring /etc/ceph/ceph.client.admin.keyring
+		ceph-authtool /tmp/mon.keyring --import-keyring /var/lib/ceph/bootstrap-osd/ceph.keyring
+		chown ceph:ceph /tmp/mon.keyring
+		monmaptool --create --add ceph-1 $ip1 --fsid \$fsid /tmp/monmap
+		install -d -o ceph -g ceph /var/lib/ceph/mon/ceph-ceph-1
+		sudo -u ceph ceph-mon --mkfs -i ceph-1 --monmap /tmp/monmap --keyring /tmp/mon.keyring
+		systemctl enable --now ceph-mon@ceph-1
+		sleep 3
+		ceph mon enable-msgr2
+		install -d -o ceph -g ceph /var/lib/ceph/mgr/ceph-ceph-1
+		ceph auth get-or-create mgr.ceph-1 mon 'allow profile mgr' osd 'allow *' mds 'allow *' \
+			>/var/lib/ceph/mgr/ceph-ceph-1/keyring
+		install -d -o ceph -g ceph /var/lib/ceph/mds/ceph-ceph-1
+		ceph auth get-or-create mds.ceph-1 mon 'profile mds' mgr 'profile mds' mds 'allow *' osd 'allow *' \
+			>/var/lib/ceph/mds/ceph-ceph-1/keyring
+		chown -R ceph:ceph /var/lib/ceph/mgr /var/lib/ceph/mds
+		systemctl enable --now ceph-mgr@ceph-1 ceph-mds@ceph-1
+		ceph config set global osd_pool_default_pg_autoscale_mode off"
+	for v in ceph-2 ceph-3; do
+		for f in /etc/ceph/ceph.conf /etc/ceph/ceph.client.admin.keyring /var/lib/ceph/bootstrap-osd/ceph.keyring; do
+			vm ceph-1 "cat $f" | incus exec -T "$v" -- sh -c "mkdir -p $(dirname $f) && cat >$f"
+		done
+	done
+	status
+}
+
+osd() {
+	local v
+	for v in "$@"; do
+		log "OSD on $v"
+		vm "$v" "set -e
+			ceph-volume lvm list 2>/dev/null | grep -q 'osd id' && exit 0
+			wipefs -qa $(data_disk "$v")
+			ceph-volume lvm create --bluestore --data $(data_disk "$v") >/dev/null 2>&1 ||
+				ceph-volume lvm create --bluestore --data $(data_disk "$v")"
+	done
+	vm ceph-1 "ceph osd tree"
+}
+
+# fs NAME OSD...: a file system whose pools use only those OSDs.
+fs() {
+	local name=$1
+	shift
+	local osds=("$@") rule=r-$name o
+	vm ceph-1 "set -e
+		for f in \$(ceph fs ls -f json | python3 -c 'import json,sys; print(\" \".join(f[\"name\"] for f in json.load(sys.stdin)))'); do
+			ceph fs fail \$f >/dev/null; ceph fs rm \$f --yes-i-really-mean-it
+		done
+		for p in \$(ceph osd pool ls | grep -v '^\\.mgr\$'); do
+			ceph osd pool rm \$p \$p --yes-i-really-really-mean-it
+		done
+		ceph osd crush rm $name-root 2>/dev/null || true
+		ceph osd crush add-bucket $name-root root
+		$(for o in "${osds[@]}"; do
+			h=$name-osd$o
+			echo "ceph osd crush add-bucket $h host; ceph osd crush move $h root=$name-root; ceph osd crush set osd.$o 1.0 host=$h;"
+		done)
+		ceph osd crush rule rm $rule 2>/dev/null || true
+		ceph osd crush rule create-replicated $rule $name-root host
+		for p in $name-meta $name-data; do
+			ceph osd pool create \$p 64 64 replicated $rule
+			ceph osd pool set \$p size 1 --yes-i-really-mean-it
+			ceph osd pool set \$p min_size 1
+		done
+		ceph fs new $name $name-meta $name-data
+		for i in \$(seq 60); do ceph fs status $name 2>/dev/null | grep -q active && break; sleep 2; done
+		for i in \$(seq 120); do ceph pg stat | grep -qE 'unknown|creating|peering|activating' || break; sleep 2; done
+		ceph -s"
+}
+
+mnt() {
+	local name=$1 v
+	shift
+	for v in "$@"; do
+		vm "$v" "mkdir -p $M; grep -q ' $M ceph' /proc/mounts || mount -t ceph admin@.$name=/ $M"
+	done
+}
+
+umnt() {
+	local v
+	for v in "$@"; do vm "$v" "umount $M 2>/dev/null; true"; done
+}
+
+status() {
+	vm ceph-1 "ceph -s; ceph osd tree; ceph fs ls" || true
+}
+
+destroy() {
+	local v
+	for v in "${VMS[@]}"; do
+		incus delete -f "$v" 2>/dev/null || true
+		incus storage volume delete default "$v-data" 2>/dev/null || true
+	done
+}
+
+case ${1:-status} in
+create) create ;;
+osd) shift; osd "$@" ;;
+fs) shift; fs "$@" ;;
+mount) shift; mnt "$@" ;;
+umount) shift; umnt "$@" ;;
+status) status ;;
+destroy) destroy ;;
+*) echo "usage: ceph.sh create|osd|fs|mount|umount|status|destroy" >&2; exit 2 ;;
+esac

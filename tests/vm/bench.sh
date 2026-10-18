@@ -26,6 +26,7 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 LOGS=${TESS_LOGS:-$ROOT/target/vm-logs}
 OUT=$LOGS/bench
 VMS=(tessera-1 tessera-2 tessera-3)
+CEPH_VMS=(ceph-1 ceph-2 ceph-3)
 SIZE=${BENCH_SIZE:-2G}
 SECS=${BENCH_TIME:-30}
 FILES=${BENCH_FILES:-5000}
@@ -179,6 +180,36 @@ p_sharedfile() {
 
 sum() { awk -v k="$1" '{s += $k} END {printf "%.0f", s}'; }
 
+# The three-node tests, the file system mounted on $M on every VM. Case $1.
+multi_node() {
+	local c=$1 r
+	log "$c: sequential write, $SIZE per node at once"
+	r=$(parallel p_seqwrite | sum 1)
+	result $c seq-write "$r" MiB/s
+	drop_caches "${VMS[@]}"
+	log "$c: sequential read, each node its own file, cold cache"
+	r=$(parallel p_seqread | sum 1)
+	result $c seq-read "$r" MiB/s
+	drop_caches "${VMS[@]}"
+	log "$c: random 4 KiB reads, 4 threads per node, cold cache"
+	r=$(parallel p_randread | sum 2)
+	result $c rand-read-4k "$r" IOPS
+	vm "${VMS[0]}" "rm -f $M/seq.*"
+	log "$c: metadata, each node in its own directory"
+	r=$(parallel p_meta_private)
+	result $c create "$(sum 1 <<<"$r")" ops/s
+	result $c stat-cold "$(sum 2 <<<"$r")" ops/s
+	result $c unlink "$(sum 3 <<<"$r")" ops/s
+	log "$c: metadata, every node in one shared directory"
+	vm "${VMS[0]}" "mkdir -p $M/shared"
+	r=$(parallel p_meta_shared)
+	result $c create-shared-dir "$(sum 1 <<<"$r")" ops/s
+	result $c unlink-shared-dir "$(sum 3 <<<"$r")" ops/s
+	log "$c: every node writes its own range of one shared file"
+	r=$(parallel p_sharedfile | sum 1)
+	result $c shared-file-write "$r" MiB/s
+}
+
 case_tess3() {
 	local i r
 	"$ROOT/tests/vm/harness.sh" up >/dev/null
@@ -193,34 +224,34 @@ case_tess3() {
 	for i in "${VMS[@]}"; do
 		vm "$i" "tess fs mount fsb $M >/dev/null"
 	done
-	log "tess3: sequential write, $SIZE per node at once"
-	r=$(parallel p_seqwrite | sum 1)
-	result tess3 seq-write "$r" MiB/s
-	drop_caches "${VMS[@]}"
-	log "tess3: sequential read, each node its own file, cold cache"
-	r=$(parallel p_seqread | sum 1)
-	result tess3 seq-read "$r" MiB/s
-	drop_caches "${VMS[@]}"
-	log "tess3: random 4 KiB reads, 4 threads per node, cold cache"
-	r=$(parallel p_randread | sum 2)
-	result tess3 rand-read-4k "$r" IOPS
-	vm "${VMS[0]}" "rm -f $M/seq.*"
-	log "tess3: metadata, each node in its own directory"
-	r=$(parallel p_meta_private)
-	result tess3 create "$(sum 1 <<<"$r")" ops/s
-	result tess3 stat-cold "$(sum 2 <<<"$r")" ops/s
-	result tess3 unlink "$(sum 3 <<<"$r")" ops/s
-	log "tess3: metadata, every node in one shared directory"
-	vm "${VMS[0]}" "mkdir -p $M/shared"
-	r=$(parallel p_meta_shared)
-	result tess3 create-shared-dir "$(sum 1 <<<"$r")" ops/s
-	result tess3 unlink-shared-dir "$(sum 3 <<<"$r")" ops/s
-	log "tess3: every node writes its own range of one shared file"
-	r=$(parallel p_sharedfile | sum 1)
-	result tess3 shared-file-write "$r" MiB/s
+	multi_node tess3
 	for i in "${VMS[@]}"; do
 		vm "$i" "umount $M"
 	done
+}
+
+# CephFS on the ceph VMs (tests/vm/ceph.sh create first): ceph1, one OSD
+# (ceph-1's data disk) and the client on ceph-1, like tess1; ceph3, an OSD
+# on each VM, pools of one copy over all three (like tess3, striped
+# without mirrors), mounted on every VM. The MDS runs on ceph-1.
+case_ceph1() {
+	local VMS=("${CEPH_VMS[@]}")
+	"$ROOT/tests/vm/ceph.sh" osd ceph-1 >/dev/null
+	log "ceph1: CephFS on ceph-1's OSD, mounted on ceph-1"
+	"$ROOT/tests/vm/ceph.sh" fs cfs1 0 >/dev/null
+	"$ROOT/tests/vm/ceph.sh" mount cfs1 ceph-1
+	single_node ceph1
+	"$ROOT/tests/vm/ceph.sh" umount ceph-1
+}
+
+case_ceph3() {
+	local VMS=("${CEPH_VMS[@]}")
+	"$ROOT/tests/vm/ceph.sh" osd "${VMS[@]}" >/dev/null
+	log "ceph3: CephFS over three OSDs, mounted on every VM"
+	"$ROOT/tests/vm/ceph.sh" fs cfs3 0 1 2 >/dev/null
+	"$ROOT/tests/vm/ceph.sh" mount cfs3 "${VMS[@]}"
+	multi_node ceph3
+	"$ROOT/tests/vm/ceph.sh" umount "${VMS[@]}"
 }
 
 table() {
@@ -235,7 +266,8 @@ for line in open(sys.argv[1]):
 # tess1/xfs: one node against XFS on the same (capped) disk. tess3/tess1:
 # three nodes against one; 3.00 is linear scaling (each node has its own
 # capped disk, link and CPUs, see limits.sh).
-ratios = [(a, b) for a, b in (("tess1", "xfs"), ("tess3", "tess1")) if a in cases and b in cases]
+ratios = [(a, b) for a, b in (("tess1", "xfs"), ("tess3", "tess1"), ("tess1", "ceph1"), ("tess3", "ceph3"))
+          if a in cases and b in cases]
 print("| test | unit | " + " | ".join(cases) + "".join(f" | {a}/{b}" for a, b in ratios) + " |")
 print("|---|---|" + "---|" * (len(cases) + len(ratios)))
 for (t, u), r in rows.items():
@@ -246,10 +278,15 @@ PY
 }
 
 mkdir -p "$OUT"
-: >"$OUT/results.txt"
 # Each VM its own disk, link and CPUs (limits.sh); BENCH_LIMITS=0: none.
+# Results of earlier runs are kept with BENCH_APPEND=1 (the Ceph cases run
+# on their own VMs, with the tessera VMs stopped).
+[ "${BENCH_APPEND:-0}" = 1 ] || : >"$OUT/results.txt"
 if [ "${BENCH_LIMITS:-1}" != 0 ]; then
-	"$ROOT/tests/vm/limits.sh" apply | tee "$OUT/limits.txt" >&2
+	case " $* " in
+	*" ceph"*) LIMIT_VMS="${CEPH_VMS[*]}" "$ROOT/tests/vm/limits.sh" apply | tee "$OUT/limits.txt" >&2 ;;
+	*) "$ROOT/tests/vm/limits.sh" apply | tee "$OUT/limits.txt" >&2 ;;
+	esac
 else
 	echo "no limits" >"$OUT/limits.txt"
 fi

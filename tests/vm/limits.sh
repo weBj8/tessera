@@ -32,10 +32,12 @@ if [ "$HOST" != local ]; then
 	exec ssh -o BatchMode=yes "$HOST" \
 		"$(printf 'LIMIT_%s=%q ' RBPS "${LIMIT_RBPS:-}" WBPS "${LIMIT_WBPS:-}" \
 			RIOPS "${LIMIT_RIOPS:-}" WIOPS "${LIMIT_WIOPS:-}" NET "${LIMIT_NET:-}") \
-		LIMIT_CPUS=$(printf %q "${LIMIT_CPUS:-}") TESS_HOST=local bash -s -- $*" <"$0"
+		LIMIT_CPUS=$(printf %q "${LIMIT_CPUS:-}") LIMIT_VMS=$(printf %q "${LIMIT_VMS:-}") \
+		TESS_HOST=local bash -s -- $*" <"$0"
 fi
 
-VMS=(tessera-1 tessera-2 tessera-3)
+# LIMIT_VMS: other VMs (the Ceph baseline's).
+read -r -a VMS <<<"${LIMIT_VMS:-tessera-1 tessera-2 tessera-3}"
 RBPS=${LIMIT_RBPS:-400M}
 WBPS=${LIMIT_WBPS:-150M}
 RIOPS=${LIMIT_RIOPS:-20000}
