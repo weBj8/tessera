@@ -2418,9 +2418,10 @@ pub unsafe extern "C" fn tess_fs_tok_granted_extra(
     }
 }
 
-/// The keys a create of a new inode in this node's inode regions will
-/// likely ask for next (`n` at most): the record unit tokens of the free
-/// inodes after the last one allocated, in XW, skipping those cached.
+/// The keys creates of new inodes in this node's inode regions will
+/// likely ask for next (`n` at most): for the free inodes after the last
+/// one allocated, their record units and their open, object and range
+/// tokens, in XW, skipping those cached.
 /// Returns how many.
 ///
 /// # Safety
@@ -2439,7 +2440,8 @@ pub unsafe extern "C" fn tess_fs_tok_prefetch(
     };
     let Some(x) = f.fs.as_mut() else { return 0 };
     let mut c = 0usize;
-    for k in x.next_inode_keys(n as usize * 2) {
+    // Up to four keys per inode (record unit, open, object, range).
+    for k in x.next_inode_keys((n as usize).div_ceil(3)) {
         if c == n as usize {
             break;
         }

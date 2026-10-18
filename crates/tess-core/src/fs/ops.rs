@@ -1473,8 +1473,9 @@ impl Fs {
         self.map_how(ino, logical, if create { Create::Data } else { Create::No })
     }
 
-    /// Record unit keys of the inodes this node's next creates will likely
-    /// use (`n` inodes looked at), for token prefetch; nothing on a read-
+    /// Token keys of the inodes this node's next creates will likely use
+    /// (`n` inodes looked at): record unit, open, object and range, for
+    /// token prefetch; nothing on a read-
     /// only, failed or unshared mount, or without the maps cached.
     pub fn next_inode_keys(&mut self, n: usize) -> Vec<TokenKey> {
         if !self.locks.enabled || self.failed || self.is_read_only() || self.stage != Stage::Ready {
@@ -1485,12 +1486,20 @@ impl Fs {
         let r = self.run(|c| {
             let inos = c.next_inodes(n);
             let mut keys: Vec<TokenKey> = Vec::new();
+            let mut unit = None;
             for ino in inos {
+                // Its record unit (shared by neighbours), then what a new
+                // file's open, writes and unlink take: nobody else uses an
+                // inode before it is allocated.
                 if let Some(k) = c.rec_key(ino)
-                    && keys.last() != Some(&k)
+                    && unit != Some(k)
                 {
+                    unit = Some(k);
                     keys.push(k);
                 }
+                keys.push(TokenKey::Open { ino });
+                keys.push(TokenKey::InodeObj { ino });
+                keys.push(TokenKey::Range { ino });
             }
             Ok(keys)
         });

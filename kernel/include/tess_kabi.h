@@ -352,7 +352,7 @@
 /**
  * Most extra keys of [`tess_node_tok_acquire_with`].
  */
-#define TESS_TOK_EXTRA_MAX 32
+#define TESS_TOK_EXTRA_MAX 63
 
 /**
  * Bytes of a POSIX lock conflict ([`tess_node_plock`]).
@@ -1486,9 +1486,10 @@ void tess_fs_tok_granted_extra(struct tess_fs *f,
                                uint64_t seq);
 
 /**
- * The keys a create of a new inode in this node's inode regions will
- * likely ask for next (`n` at most): the record unit tokens of the free
- * inodes after the last one allocated, in XW, skipping those cached.
+ * The keys creates of new inodes in this node's inode regions will
+ * likely ask for next (`n` at most): for the free inodes after the last
+ * one allocated, their record units and their open, object and range
+ * tokens, in XW, skipping those cached.
  * Returns how many.
  *
  * # Safety

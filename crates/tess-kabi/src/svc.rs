@@ -206,7 +206,8 @@ pub unsafe extern "C" fn tess_node_tok_acquire(
 }
 
 /// Most extra keys of [`tess_node_tok_acquire_with`].
-pub const TESS_TOK_EXTRA_MAX: usize = 32;
+pub const TESS_TOK_EXTRA_MAX: usize = 63;
+const _: () = assert!(TESS_TOK_EXTRA_MAX < tess_proto::msg::MAX_ACQUIRE_KEYS);
 
 /// [`tess_node_tok_acquire`] that also asks for `n_extra` more keys
 /// (`extra_type[i]`, `extra_ino[i]` in `extra_mode[i]`), granted only

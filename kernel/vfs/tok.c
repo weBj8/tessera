@@ -83,8 +83,8 @@ static void tok_install_extras(struct tess_sb *s, struct tess_tok_extra *x)
 					  x->mode[i], x->seq[i]);
 }
 
-/* Inode record units of the next creates asked for with one (§8.2). */
-#define TESS_TOK_PREFETCH 16
+/* Tokens of the next creates asked for with one (§8.2). */
+#define TESS_TOK_PREFETCH 60
 
 int tess_tok_get_with(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
 		      struct tess_tok_extra *x)
