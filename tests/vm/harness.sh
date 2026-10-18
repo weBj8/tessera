@@ -772,17 +772,26 @@ chaos_evidence() {
 	log "lost files: collecting evidence in $LOGS/chaos.evidence"
 	{
 		grep -E '^LOST' "$LOGS/chaos.check" | head -n 5
+		local lost
+		lost=$(grep -E '^LOST' "$LOGS/chaos.check" | awk '{print $4}' | head -n 6 | tr '\n' ' ')
 		for v in "${VMS[@]}"; do
-			echo "=== $v: names around the first lost file"
-			vm "$v" "ls -la /mnt/fs3/w | grep -c .; dmesg | grep -vE 'DBG|freeing inode' | grep tessera | tail -n 30
+			# Listed but not found by name: an entry in the wrong bucket;
+			# not listed: the entry is gone.
+			echo "=== $v: lost files in a listing of w, by name, and the entries around them"
+			vm "$v" "ls -f /mnt/fs3/w >/tmp/w.list; wc -l </tmp/w.list
+				for f in $lost; do echo \"\$f: listed \$(grep -cx \$f /tmp/w.list) stat \$(stat -c '%i %s' /mnt/fs3/w/\$f 2>&1 | tail -c 60)\"; done
+				dmesg | grep -vE 'DBG|freeing inode' | grep tessera | tail -n 30
 				journalctl -u tesserad --no-pager -o short-precise | tail -n 30" || true
 		done
 		for v in "${VMS[@]}"; do
 			vm "$v" "pkill -f '[c]haosw.sh'; pkill -f '[f]sstress'; sleep 3; pkill -KILL -f '[c]haosw.sh|[f]sstress'
 				for i in \$(seq 20); do umount /mnt/fs3 2>/dev/null && break; sleep 1; done; true" || true
 		done
-		echo "=== fsck"
-		vm "${VMS[0]}" "timeout 900 tess fs fsck fs3 2>&1 | tail -n 80" || true
+		echo "=== offline fsck of the copy on ${VMS[0]}"
+		local id
+		id=$(vm "${VMS[0]}" "tess fs list" | awk '$1 == "fs3" {print $2}')
+		vm "${VMS[0]}" "systemctl stop tesserad; sleep 1; rmmod tessera
+			timeout 1800 /opt/tessera/tess-tools fsck --fs-id $id $(data_disk "${VMS[0]}") 2>&1 | grep -v '^ *[0-9]* s ' | tail -n 80" || true
 	} >"$LOGS/chaos.evidence" 2>&1
 	tail -n 80 "$LOGS/chaos.evidence" >&2
 }
