@@ -32,6 +32,7 @@ static struct inode *tess_alloc_inode(struct super_block *sb)
 	if (!ti)
 		return NULL;
 	ti->size_valid = false;
+	ti->size_fresh = false;
 	atomic_set(&ti->opens, 0);
 	return &ti->vfs;
 }
@@ -110,8 +111,44 @@ static void tess_sb_free(struct tess_sb *s)
 	}
 	tess_disks_close(s);
 	tess_fs_free(s->fs);
+	tess_bufs_free(s);
 	kfree(s->name);
 	kfree(s);
+}
+
+/*
+ * A bounce buffer of one file system block. Kept and reused: allocating
+ * 64 KiB (16 zeroed pages) for every readahead and writeback batch was a
+ * tenth of the CPU time of reads and writes.
+ */
+void *tess_buf_get(struct tess_sb *s)
+{
+	void *b = NULL;
+
+	spin_lock(&s->bufs_lock);
+	if (s->n_bufs)
+		b = s->bufs[--s->n_bufs];
+	spin_unlock(&s->bufs_lock);
+	return b ? b : kvmalloc(s->block_size, GFP_NOFS);
+}
+
+void tess_buf_put(struct tess_sb *s, void *buf)
+{
+	if (!buf)
+		return;
+	spin_lock(&s->bufs_lock);
+	if (s->n_bufs < TESS_BUF_POOL) {
+		s->bufs[s->n_bufs++] = buf;
+		buf = NULL;
+	}
+	spin_unlock(&s->bufs_lock);
+	kvfree(buf);
+}
+
+void tess_bufs_free(struct tess_sb *s)
+{
+	while (s->n_bufs)
+		kvfree(s->bufs[--s->n_bufs]);
 }
 
 static void tess_put_super(struct super_block *sb)
@@ -239,6 +276,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (!s)
 		return -ENOMEM;
 	mutex_init(&s->lock);
+	spin_lock_init(&s->bufs_lock);
 	INIT_DELAYED_WORK(&s->sync_work, tess_sync_work);
 	INIT_LIST_HEAD(&s->list);
 	init_waitqueue_head(&s->refs_wq);

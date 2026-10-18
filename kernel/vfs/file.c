@@ -145,7 +145,7 @@ static void tess_ra_work_fn(struct work_struct *w)
 {
 	struct tess_ra_work *rw = container_of(w, struct tess_ra_work, work);
 	struct tess_sb *s = TESS_SB(rw->inode->i_sb);
-	void *buf = kvmalloc(s->block_size, GFP_NOFS);
+	void *buf = tess_buf_get(s);
 	int i;
 
 	if (buf) {
@@ -158,7 +158,7 @@ static void tess_ra_work_fn(struct work_struct *w)
 			folio_end_read(rw->f[i], err == 0);
 		}
 	}
-	kvfree(buf);
+	tess_buf_put(s, buf);
 	kfree(rw);
 }
 
@@ -204,7 +204,7 @@ static void tess_readahead(struct readahead_control *rac)
 	u64 bs = s->block_size, blk = U64_MAX, off = 0;
 	struct folio *f[TESS_BATCH], *folio;
 	loff_t size = i_size_read(inode);
-	void *buf = kvmalloc(bs, GFP_NOFS);
+	void *buf = tess_buf_get(s);
 	u32 disk = 0;
 	int n = 0;
 
@@ -238,7 +238,7 @@ static void tess_readahead(struct readahead_control *rac)
 	}
 	if (n)
 		ra_submit(inode, f, n, disk, off, buf);
-	kvfree(buf);
+	tess_buf_put(s, buf);
 }
 
 static int tess_read_folio(struct file *file, struct folio *folio)
@@ -349,7 +349,7 @@ static int tess_writepages(struct address_space *mapping,
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 	u64 bs = s->block_size, blk = U64_MAX;
 	struct folio *f[TESS_BATCH], *folio = NULL;
-	void *buf = kvmalloc(bs, GFP_NOFS);
+	void *buf = tess_buf_get(s);
 	int err = 0, n = 0;
 
 	while ((folio = writeback_iter(mapping, wbc, folio, &err))) {
@@ -387,7 +387,7 @@ static int tess_writepages(struct address_space *mapping,
 		if (e)
 			err = e;
 	}
-	kvfree(buf);
+	tess_buf_put(s, buf);
 	return err;
 }
 
@@ -458,8 +458,16 @@ static int range_get(struct inode *inode, u32 mode)
 	err = tess_tok_get(s, TESS_KEY_RANGE, inode->i_ino, mode);
 	if (err)
 		return err;
-	if (!READ_ONCE(TESS_I(inode)->size_valid)) {
+	/*
+	 * The size is read once per grant of the token: while it is held
+	 * nobody else changes it (a read of every read(2) was a third of
+	 * the CPU time of small random reads).
+	 */
+	if (!READ_ONCE(TESS_I(inode)->size_valid) &&
+	    (mode == TESS_MODE_XW || !READ_ONCE(TESS_I(inode)->size_fresh))) {
 		err = tess_refresh(inode);
+		if (!err)
+			WRITE_ONCE(TESS_I(inode)->size_fresh, true);
 		if (!err && mode == TESS_MODE_XW)
 			WRITE_ONCE(TESS_I(inode)->size_valid, true);
 	}

@@ -381,6 +381,8 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 				/* Others may change the size from now on. */
 				WRITE_ONCE(TESS_I(inode)->size_valid, false);
 			}
+			if (keep == TESS_MODE_NL)
+				WRITE_ONCE(TESS_I(inode)->size_fresh, false);
 			if (!err && keep == TESS_MODE_NL)
 				err = invalidate_inode_pages2(inode->i_mapping);
 			iput(inode);

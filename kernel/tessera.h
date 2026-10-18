@@ -166,6 +166,9 @@ struct tess_mount_counters {
  * Per-mount state. `lock` serialises every call into the Rust `tess_fs`
  * and the execution of the I/O it queues (§E.3 rule 3).
  */
+/* Bounce buffers a mount keeps (tess_buf_get). */
+#define TESS_BUF_POOL 16
+
 struct tess_sb {
 	/* Free bytes at `free_at` (jiffies), for tess_write_space. */
 	atomic64_t free_est;
@@ -196,6 +199,10 @@ struct tess_sb {
 	bool errors_shutdown;		/* errors=shutdown (G32) */
 	/* Counters (§21.1, METRICS). */
 	struct tess_mount_counters cnt;
+	/* Block-sized bounce buffers kept for reuse (tess_buf_get). */
+	spinlock_t bufs_lock;
+	int n_bufs;
+	void *bufs[TESS_BUF_POOL];
 };
 
 /* In-core inode. */
@@ -207,6 +214,12 @@ struct tess_inode {
 	 * the core yet). Cleared when the token is revoked.
 	 */
 	bool size_valid;
+	/*
+	 * The node holds the range token (RO or XW) and read the size since
+	 * it got it: reads need not ask the core again (nobody else can
+	 * change the size meanwhile). Cleared when the token goes.
+	 */
+	bool size_fresh;
 	/* Open files of this inode on this node (each pins Open{ino} RO). */
 	atomic_t opens;
 	/* chattr flags (TESS_IFL_*) as last read from the core. */
@@ -456,5 +469,8 @@ int tess_fiemap(struct inode *inode, struct fiemap_extent_info *fi, u64 start,
 		u64 len);
 int tess_fsync(struct file *file, loff_t start, loff_t end, int datasync);
 int tess_refresh(struct inode *inode);
+void *tess_buf_get(struct tess_sb *s);
+void tess_buf_put(struct tess_sb *s, void *buf);
+void tess_bufs_free(struct tess_sb *s);
 
 #endif /* TESSERA_H */
