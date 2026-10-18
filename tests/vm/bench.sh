@@ -15,6 +15,10 @@
 # UNIT" per line) and results.md (a table). BENCH_SIZE (2G) is the size of
 # the sequential files, BENCH_TIME (30) the seconds of each random test,
 # BENCH_FILES (5000) the files of each metadata test.
+# Every run first caps each VM's disks, link and CPUs (tests/vm/limits.sh;
+# BENCH_LIMITS=0 skips it), so that a VM is one node with its own
+# hardware instead of the whole host, and three nodes have three times as
+# much: tess3/tess1 then measures how tessera scales (3.00 is linear).
 set -euo pipefail
 
 HOST=${TESS_HOST:-root@10.4.0.5}
@@ -228,22 +232,35 @@ for line in open(sys.argv[1]):
     if c not in cases:
         cases.append(c)
     rows.setdefault((t, u), {})[c] = float(v)
-print("| test | unit | " + " | ".join(cases) + (" | tess1/xfs |" if "xfs" in cases and "tess1" in cases else " |"))
-print("|---|---|" + "---|" * len(cases) + ("---|" if "xfs" in cases and "tess1" in cases else ""))
+# tess1/xfs: one node against XFS on the same (capped) disk. tess3/tess1:
+# three nodes against one; 3.00 is linear scaling (each node has its own
+# capped disk, link and CPUs, see limits.sh).
+ratios = [(a, b) for a, b in (("tess1", "xfs"), ("tess3", "tess1")) if a in cases and b in cases]
+print("| test | unit | " + " | ".join(cases) + "".join(f" | {a}/{b}" for a, b in ratios) + " |")
+print("|---|---|" + "---|" * (len(cases) + len(ratios)))
 for (t, u), r in rows.items():
     cells = [f"{r[c]:.0f}" if c in r else "" for c in cases]
-    ratio = ""
-    if "xfs" in cases and "tess1" in cases:
-        ratio = f" {r['tess1'] / r['xfs']:.2f} |" if r.get("xfs") and "tess1" in r else " |"
-    print(f"| {t} | {u} | " + " | ".join(cells) + " |" + ratio)
+    cells += [f"{r[a] / r[b]:.2f}" if r.get(b) and a in r else "" for a, b in ratios]
+    print(f"| {t} | {u} | " + " | ".join(cells) + " |")
 PY
 }
 
 mkdir -p "$OUT"
 : >"$OUT/results.txt"
+# Each VM its own disk, link and CPUs (limits.sh); BENCH_LIMITS=0: none.
+if [ "${BENCH_LIMITS:-1}" != 0 ]; then
+	"$ROOT/tests/vm/limits.sh" apply | tee "$OUT/limits.txt" >&2
+else
+	echo "no limits" >"$OUT/limits.txt"
+fi
 for c in "${@:-xfs tess1 tess3}"; do
 	for k in $c; do
 		"case_$k"
 	done
 done
-table | tee "$OUT/results.md"
+{
+	table
+	echo
+	echo "Limits:"
+	sed 's/^/    /' "$OUT/limits.txt"
+} | tee "$OUT/results.md"
