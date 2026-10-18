@@ -13,7 +13,7 @@ by every node.
 | [docs/tessera-operations-guide.md](docs/tessera-operations-guide.md) | Operations guide: installing, the cluster and its nodes, disks, file systems, mirroring, pools and policy, quotas, filesets, snapshots, maintenance, failures, upgrades |
 | [docs/configuration.md](docs/configuration.md) | The cluster configuration document, every parameter, `tesserad`'s options, ports and files |
 | [docs/development.md](docs/development.md) | Building, testing (unit tests, VM harness, xfstests), conventions and pitfalls for contributors |
-- [docs/benchmarks.md](docs/benchmarks.md): tessera against XFS and CephFS on the test VMs
+| [docs/benchmarks.md](docs/benchmarks.md) | Benchmark results: tessera against XFS and CephFS on the test VMs, and what limits them |
 | [docs/tessera-architecture.md](docs/tessera-architecture.md) | The full design; section numbers (§) in code, help texts and these documents refer to it |
 | [docs/poc-gaps.md](docs/poc-gaps.md) | Every known difference between this build and the full design, with stable IDs (G2, G7, …) |
 
