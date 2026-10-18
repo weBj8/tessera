@@ -53,6 +53,9 @@ pub struct Dirty<'a> {
     pub data: &'a [u8],
 }
 
+/// Spare unit buffers kept by a [`Cache`].
+const SPARE_BUFS: usize = 32;
+
 pub struct Cache {
     /// Inode file block → disk address, as mapped while this node held
     /// the inode file's token (`InodeObj { ino: INODE_FILE }`); every
@@ -60,6 +63,10 @@ pub struct Cache {
     /// create's CPU time). Forgotten when that token goes, when the cache
     /// is dropped, and when this node changes an inode file pointer.
     pub ifile: BTreeMap<u64, tess_format::addr::DiskAddr>,
+    /// Buffers of dropped units, reused for transaction copies: a fresh
+    /// 64 KiB allocation is zeroed pages from the kernel (a sixth of a
+    /// create's CPU time went to allocating them).
+    spare: Vec<Vec<u8>>,
     units: BTreeMap<Loc, Unit>,
     /// Reads requested by failed operations: loc → length.
     wanted: BTreeMap<Loc, u32>,
@@ -77,6 +84,7 @@ impl Cache {
     pub fn new(cap: usize) -> Self {
         Self {
             ifile: BTreeMap::new(),
+            spare: Vec::new(),
             loc_key: BTreeMap::new(),
             tags: BTreeMap::new(),
             units: BTreeMap::new(),
@@ -151,6 +159,7 @@ impl Cache {
             self.loc_key.remove(&l);
             if let Some(u) = self.units.remove(&l) {
                 self.bytes -= u.data.len();
+                self.recycle(u.data);
             }
         }
         Ok(())
@@ -225,6 +234,7 @@ impl Cache {
                 && let Some(u) = self.units.remove(&loc)
             {
                 self.bytes -= u.data.len();
+                self.recycle(u.data);
                 self.untag(loc);
             }
         }
@@ -249,9 +259,38 @@ impl Cache {
             if u.dirty {
                 self.dirty_bytes -= u.data.len();
             }
+            self.recycle(u.data);
         }
         self.bytes += len;
         self.dirty_bytes += len;
+    }
+
+    /// Keep a dropped unit's buffer for [`Cache::copy_of`].
+    fn recycle(&mut self, v: Vec<u8>) {
+        if self.spare.len() < SPARE_BUFS && v.capacity() >= 4096 {
+            self.spare.push(v);
+        }
+    }
+
+    /// A copy of the cached unit at `loc` (`len` bytes), in a reused
+    /// buffer when there is one.
+    pub fn copy_of(&mut self, loc: Loc, len: usize) -> Result<Vec<u8>, FsError> {
+        let i = self.spare.iter().rposition(|v| v.capacity() >= len);
+        let mut v = match i {
+            Some(i) => self.spare.swap_remove(i),
+            None => Vec::new(),
+        };
+        v.clear();
+        match self.get(loc, len) {
+            Ok(src) => {
+                v.extend_from_slice(src);
+                Ok(v)
+            }
+            Err(e) => {
+                self.recycle(v);
+                Err(e)
+            }
+        }
     }
 
     pub fn bytes(&self) -> usize {
@@ -417,7 +456,7 @@ impl Tx {
         let e = match self.w.entry(loc) {
             alloc::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             alloc::collections::btree_map::Entry::Vacant(v) => {
-                v.insert((cache.get(loc, len)?.to_vec(), kind))
+                v.insert((cache.copy_of(loc, len)?, kind))
             }
         };
         if e.0.len() == len {
