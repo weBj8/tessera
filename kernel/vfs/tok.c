@@ -44,6 +44,82 @@ int tess_tok_acquire_counted(struct tess_sb *s, u32 key_type, u64 ino,
 	return err;
 }
 
+/*
+ * Acquire with extra keys (x, may be NULL): one round trip for the main
+ * key and those of the next few operations. A main key that is not
+ * granted at once goes through the usual retries, alone.
+ */
+static int tok_acquire_x(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
+			 struct tess_tok_extra *x, u32 *got, u64 *seq)
+{
+	u64 t0;
+	int err;
+
+	if (!x || !x->n) {
+		if (x)
+			x->n = 0;
+		return tess_tok_acquire_counted(s, key_type, ino, mode, got,
+						seq);
+	}
+	t0 = ktime_get_ns();
+	err = tess_tok_acquire_with_once(0, s->fs_id, key_type, ino, mode, x,
+					 got, seq);
+	atomic64_inc(&s->cnt.tok_acquires);
+	atomic64_add(ktime_get_ns() - t0, &s->cnt.tok_acquire_ns);
+	if (err == -EAGAIN || err == -EBUSY || err == TESS_ERECOVERING ||
+	    err == -ETIMEDOUT || err == -ENOTCONN || err == -ECONNRESET)
+		err = tess_tok_acquire_counted(s, key_type, ino, mode, got,
+					       seq);
+	return err;
+}
+
+/* Install the extras granted with an acquire; mount locked. */
+static void tok_install_extras(struct tess_sb *s, struct tess_tok_extra *x)
+{
+	u32 i;
+
+	for (i = 0; x && i < x->n; i++)
+		tess_fs_tok_granted_extra(s->fs, x->type[i], x->ino[i],
+					  x->mode[i], x->seq[i]);
+}
+
+/* Inode record units of the next creates asked for with one (§8.2). */
+#define TESS_TOK_PREFETCH 16
+
+int tess_tok_get_with(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
+		      struct tess_tok_extra *x)
+{
+	for (;;) {
+		if (READ_ONCE(s->expelled))
+			return -EIO;
+		u32 got;
+		u64 seq;
+		int r, err;
+
+		tess_lock(s);
+		r = tess_fs_tok_pin(s->fs, key_type, ino, mode);
+		tess_unlock(s);
+		if (r == TESS_TOK_PINNED)
+			return 0;
+		if (r < 0)
+			return r;
+		if (r == TESS_TOK_REVOKING) {
+			msleep(1);
+			continue;
+		}
+		err = tok_acquire_x(s, key_type, ino, mode, x, &got, &seq);
+		tess_lock(s);
+		tok_install_extras(s, x);
+		if (x)
+			x->n = 0;	/* asked once */
+		if (!err)
+			tess_fs_tok_granted(s->fs, key_type, ino, got, seq);
+		tess_unlock(s);
+		if (err)
+			return err;
+	}
+}
+
 int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 {
 	for (;;) {
@@ -121,20 +197,35 @@ static int tokent_cmp(const struct tess_tokent *e, u32 key_type, u64 ino)
 	return 0;
 }
 
-/* Acquire a token from the token server; mount locked, dropped meanwhile. */
+/*
+ * Acquire a token from the token server; mount locked, dropped meanwhile.
+ * An inode record unit comes with those of the next free inodes of this
+ * node's regions (creates ask for one per new inode, a round trip each).
+ */
 static int tok_fetch(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 {
+	struct tess_tok_extra *x = NULL;
 	u32 got;
 	u64 seq;
 	int err;
 
+	if (key_type == TESS_KEY_INOREC) {
+		x = kmalloc(sizeof(*x), GFP_NOFS);
+		if (x)
+			x->n = tess_fs_tok_prefetch(s->fs, x->type, x->ino,
+						    x->mode, TESS_TOK_PREFETCH);
+	}
 	tess_unlock(s);
-	if (READ_ONCE(s->expelled))
+	if (READ_ONCE(s->expelled)) {
 		err = -EIO;
-	else
-		err = tess_tok_acquire_counted(s, key_type, ino, mode, &got,
-					       &seq);
+		if (x)
+			x->n = 0;
+	} else {
+		err = tok_acquire_x(s, key_type, ino, mode, x, &got, &seq);
+	}
 	tess_lock(s);
+	tok_install_extras(s, x);
+	kfree(x);
 	if (!err)
 		tess_fs_tok_granted(s->fs, key_type, ino, got, seq);
 	return err;

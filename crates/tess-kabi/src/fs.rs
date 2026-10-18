@@ -2393,6 +2393,73 @@ pub unsafe extern "C" fn tess_fs_tok_granted(
     }
 }
 
+/// A token granted along with another (`tess_node_tok_extras`): cached
+/// like any grant, without the post-grant grace.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_granted_extra(
+    f: *mut tess_fs,
+    key_type: u32,
+    ino: u64,
+    got: u32,
+    seq: u64,
+) {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else { return };
+    if let (Some(k), Some(m)) = (key(key_type, ino), mode(got)) {
+        f.tok.granted_extra(k, m, seq);
+        if key_is_meta(key_type)
+            && let Some(x) = f.fs.as_mut()
+        {
+            let _ = x.tok_changed(k, f.tok.mode(&k));
+        }
+    }
+}
+
+/// The keys a create of a new inode in this node's inode regions will
+/// likely ask for next (`n` at most): the record unit tokens of the free
+/// inodes after the last one allocated, in XW, skipping those cached.
+/// Returns how many.
+///
+/// # Safety
+/// `f` live; the three arrays writable for `n` elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_prefetch(
+    f: *mut tess_fs,
+    key_type: *mut u32,
+    key_ino: *mut u64,
+    mode_out: *mut u32,
+    n: u32,
+) -> u32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return 0;
+    };
+    let Some(x) = f.fs.as_mut() else { return 0 };
+    let mut c = 0usize;
+    for k in x.next_inode_keys(n as usize * 2) {
+        if c == n as usize {
+            break;
+        }
+        if f.tok.mode(&k) != tess_proto::types::Mode::Nl {
+            continue;
+        }
+        let Some((t, i)) = crate::key_c(&k) else {
+            continue;
+        };
+        // SAFETY: c < n.
+        unsafe {
+            *key_type.add(c) = t;
+            *key_ino.add(c) = i;
+            *mode_out.add(c) = crate::TESS_MODE_XW;
+        }
+        c += 1;
+    }
+    c as u32
+}
+
 /// Start a revoke. Returns -1 to wait and retry (local users pin the
 /// token, or it was granted moments ago and `force` is false), else the
 /// held mode (`TESS_MODE_*`): the caller makes the covered state durable or

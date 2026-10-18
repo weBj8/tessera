@@ -20,7 +20,7 @@ use tess_proto::msg::{
     Empty, NsdFlush, NsdInfo, NsdInfoReply, NsdRead, NsdReadReply, NsdWrite, NsdWriteReply, Plock,
     PlockReply, PlockReq, TokRelinquish, plock,
 };
-use tess_proto::types::{DataLoc, Epochs, IoClass, Mode, NodeId, TessErr, TokenKey};
+use tess_proto::types::{DataLoc, Epochs, IoClass, Mode, NodeId, Range64, TessErr, TokenKey};
 
 use crate::net::{Action, Event, Node, Request};
 use crate::plock::PlockTable;
@@ -175,6 +175,9 @@ enum Pending {
     },
 }
 
+/// Extras granted to a finished acquire: server, file system, grants.
+type ExtrasDone = (NodeId, [u8; 16], Vec<(TokenKey, Mode, u64)>);
+
 #[derive(Debug)]
 struct AcqState {
     op: Acquire,
@@ -190,6 +193,9 @@ pub struct Services {
     plocks: BTreeMap<[u8; 16], PlockTable>,
     calls: BTreeMap<u64, Pending>,
     acquires: BTreeMap<u64, AcqState>,
+    /// Extras granted to finished acquires (see [`Services::take_extras`]),
+    /// with the server and file system they came from.
+    extras_done: BTreeMap<u64, ExtrasDone>,
     out: VecDeque<Out>,
     served: ServeNsds,
     /// Last boot id seen per peer.
@@ -225,6 +231,7 @@ impl Services {
             plocks: BTreeMap::new(),
             calls: BTreeMap::new(),
             acquires: BTreeMap::new(),
+            extras_done: BTreeMap::new(),
             out: VecDeque::new(),
             served: ServeNsds { nsds: Vec::new() },
             boots: BTreeMap::new(),
@@ -762,8 +769,24 @@ impl Services {
         key: TokenKey,
         mode: Mode,
     ) {
+        self.tok_acquire_with(cookie, server, fs_id, key, mode, Vec::new());
+    }
+
+    /// [`Services::tok_acquire`] asking for `extras` too where nobody
+    /// holds them in a conflicting mode; those granted are kept for
+    /// [`Services::take_extras`] when [`Out::TokDone`] comes.
+    pub fn tok_acquire_with(
+        &mut self,
+        cookie: u64,
+        server: NodeId,
+        fs_id: [u8; 16],
+        key: TokenKey,
+        mode: Mode,
+        extras: Vec<(TokenKey, Mode)>,
+    ) {
         let local = self.node.local().unwrap_or(0);
-        let mut op = Acquire::new(key, mode, server, local, self.epochs(), cookie);
+        let mut op =
+            Acquire::new(key, mode, server, local, self.epochs(), cookie).with_extras(extras);
         let step = op.start();
         self.acquires.insert(cookie, AcqState { op, fs_id });
         self.run(cookie, step);
@@ -774,7 +797,7 @@ impl Services {
         loop {
             match step {
                 Step::Granted { mode, seq } => {
-                    self.acquires.remove(&cookie);
+                    self.finish_acquire(cookie);
                     self.out.push_back(Out::TokDone {
                         cookie,
                         status: TessErr::Ok,
@@ -784,7 +807,7 @@ impl Services {
                     return;
                 }
                 Step::Failed(e) => {
-                    self.acquires.remove(&cookie);
+                    self.finish_acquire(cookie);
                     self.out.push_back(Out::TokDone {
                         cookie,
                         status: e,
@@ -817,6 +840,24 @@ impl Services {
         }
     }
 
+    fn finish_acquire(&mut self, cookie: u64) {
+        if let Some(a) = self.acquires.remove(&cookie)
+            && !a.op.granted_extra.is_empty()
+        {
+            self.extras_done
+                .insert(cookie, (a.op.server(), a.fs_id, a.op.granted_extra));
+        }
+    }
+
+    /// The extras granted with the acquire of `cookie` (once its
+    /// [`Out::TokDone`] is out): the caller installs them.
+    pub fn take_extras(&mut self, cookie: u64) -> Vec<(TokenKey, Mode, u64)> {
+        self.extras_done
+            .remove(&cookie)
+            .map(|e| e.2)
+            .unwrap_or_default()
+    }
+
     /// Give up tokens of `fs_id` (encoded `TokRelinquish`), fire and forget.
     pub fn tok_relinquish(&mut self, server: NodeId, fs_id: [u8; 16], r: TokRelinquish) {
         // A message carries at most MAX_RELINQUISH keys: a node that held
@@ -842,6 +883,14 @@ impl Services {
     /// Forget a call whose waiter gave up: no output will mention `cookie`.
     pub fn cancel(&mut self, cookie: u64) {
         self.acquires.remove(&cookie);
+        // Extras nobody will install: the server counts them held.
+        if let Some((server, fs_id, ex)) = self.extras_done.remove(&cookie) {
+            let keys = ex
+                .into_iter()
+                .map(|(k, _, _)| (k, Mode::Nl, Range64::FULL))
+                .collect();
+            self.tok_relinquish(server, fs_id, TokRelinquish { keys });
+        }
         let xids: Vec<u64> = self
             .calls
             .iter()

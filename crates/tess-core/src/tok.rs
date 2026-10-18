@@ -549,6 +549,17 @@ impl TokClient {
         }
     }
 
+    /// A token granted unasked, along with another (prefetch): installed
+    /// like [`TokClient::granted`] but without the post-grant grace (no
+    /// operation of this node is waiting for it).
+    pub fn granted_extra(&mut self, key: TokenKey, mode: Mode, seq: u64) {
+        self.granted(key, mode, seq);
+        self.fresh.remove(&key);
+        if let Some(h) = self.toks.get_mut(&key) {
+            h.fresh = false;
+        }
+    }
+
     /// An operation that waited for tokens has used them: end the
     /// post-grant grace of every token `f` selects.
     pub fn used(&mut self, f: impl Fn(&TokenKey) -> bool) {
@@ -698,6 +709,14 @@ pub struct Acquire {
     /// Replies of the current round, by index; `None` until received.
     replies: Vec<Option<(TessErr, Option<Body>)>>,
     collected: Vec<TokRevokeReply>,
+    /// Keys asked for along with `key` in the first request, granted only
+    /// if nobody holds them in a conflicting mode (never revoked for):
+    /// the tokens the requester will likely need next, in one round trip.
+    extras: Vec<(TokenKey, Mode)>,
+    /// Extras the server granted: `(key, mode, seq)`. The requester must
+    /// install them (the server counts them held), whatever the result
+    /// of `key`.
+    pub granted_extra: Vec<(TokenKey, Mode, u64)>,
 }
 
 impl Acquire {
@@ -721,25 +740,52 @@ impl Acquire {
             ticket: 0,
             replies: Vec::new(),
             collected: Vec::new(),
+            extras: Vec::new(),
+            granted_extra: Vec::new(),
         }
+    }
+
+    /// Ask for `extras` in the first request too (see [`Acquire::extras`]).
+    #[must_use]
+    pub fn with_extras(mut self, extras: Vec<(TokenKey, Mode)>) -> Self {
+        self.extras = extras;
+        self.extras.retain(|(k, _)| *k != self.key);
+        self.extras.truncate(tess_proto::msg::MAX_ACQUIRE_KEYS - 1);
+        self
     }
 
     pub fn key(&self) -> TokenKey {
         self.key
     }
 
+    pub fn server(&self) -> NodeId {
+        self.server
+    }
+
     fn acquire_rpc(&mut self) -> Step {
         let replies = core::mem::take(&mut self.collected);
+        let mut keys = vec![TokReq {
+            key: self.key,
+            mode: self.mode,
+            required: Range64::FULL,
+            desired: Range64::FULL,
+        }];
+        // The first request only: a retry after revokes is about `key`.
+        keys.extend(
+            core::mem::take(&mut self.extras)
+                .into_iter()
+                .map(|(key, mode)| TokReq {
+                    key,
+                    mode,
+                    required: Range64::FULL,
+                    desired: Range64::FULL,
+                }),
+        );
         let body = Body::TokAcquire(TokAcquire {
             req_id: self.req_id,
             epochs: self.epochs,
             flags: 0,
-            keys: vec![TokReq {
-                key: self.key,
-                mode: self.mode,
-                required: Range64::FULL,
-                desired: Range64::FULL,
-            }],
+            keys,
             revoke_replies: replies,
         });
         self.phase = Phase::Acquire;
@@ -780,7 +826,16 @@ impl Acquire {
         let Some(Body::TokAcquireReply(g)) = body else {
             return Step::Failed(TessErr::Proto);
         };
-        match g.results.into_iter().find(|r| r.key() == self.key) {
+        let mut mine = None;
+        for r in g.results {
+            if r.key() == self.key {
+                mine.get_or_insert(r);
+            } else if let TokResult::Granted { key, mode, seq, .. } = r {
+                // Busy or denied extras are simply not had.
+                self.granted_extra.push((key, mode, seq));
+            }
+        }
+        match mine {
             Some(TokResult::Granted { mode, seq, .. }) if covers(mode, self.mode) => {
                 Step::Granted { mode, seq }
             }
@@ -990,6 +1045,58 @@ mod tests {
             ts.acquire(FS, 2, &b).results[0],
             TokResult::Granted { .. }
         ));
+    }
+
+    /// Extra keys of an acquire are granted where nobody conflicts, never
+    /// revoked for; a conflicting one is simply left out.
+    #[test]
+    fn extras_are_granted_only_where_free() {
+        let k = |u| TokenKey::InodeRec { unit: u };
+        let mut ts = TokServer::new();
+        // Node 2 holds unit 11.
+        let mut b = Acquire::new(k(11), Mode::Xw, 9, 2, Epochs::default(), 1);
+        let Step::Send(rpcs) = b.start() else {
+            panic!()
+        };
+        let Body::TokAcquire(req) = &rpcs[0].body else {
+            panic!()
+        };
+        ts.acquire(FS, 2, req);
+        // Node 1 asks for unit 10 with 11 and 12.
+        let mut a = Acquire::new(k(10), Mode::Xw, 9, 1, Epochs::default(), 2).with_extras(vec![
+            (k(11), Mode::Xw),
+            (k(12), Mode::Xw),
+            (k(10), Mode::Xw),
+        ]);
+        let Step::Send(rpcs) = a.start() else {
+            panic!()
+        };
+        let Body::TokAcquire(req) = rpcs[0].body.clone() else {
+            panic!()
+        };
+        assert_eq!(req.keys.len(), 3, "the main key is not repeated");
+        let g = ts.acquire(FS, 1, &req);
+        let step = a.reply(0, TessErr::Ok, Some(Body::TokAcquireReply(g)));
+        assert!(matches!(step, Some(Step::Granted { mode: Mode::Xw, .. })));
+        let got: Vec<_> = a.granted_extra.iter().map(|e| e.0).collect();
+        assert_eq!(got, vec![k(12)]);
+        assert_eq!(ts.holders(&FS, &k(11)).len(), 1);
+        assert_eq!(ts.holders(&FS, &k(12)).len(), 1);
+        // A retry after revokes asks for the main key only.
+        let Step::Send(rpcs) = a.acquire_rpc() else {
+            panic!()
+        };
+        let Body::TokAcquire(req) = &rpcs[0].body else {
+            panic!()
+        };
+        assert_eq!(req.keys.len(), 1);
+        // Installed without the grace: revocable at once.
+        let mut c = TokClient::new();
+        c.granted_extra(k(12), Mode::Xw, a.granted_extra[0].2);
+        assert_eq!(
+            c.begin_revoke(&k(12), false),
+            Revoke::Proceed { held: Mode::Xw }
+        );
     }
 
     #[test]

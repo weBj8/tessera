@@ -192,6 +192,9 @@ pub struct Fs {
     /// Inside `sync`, folding quota changes (its transaction must not
     /// commit first).
     folding: bool,
+    /// Inside a probe (`next_inode_keys`) between the retries of another
+    /// operation: no commit, no reload.
+    probing: bool,
     /// Re-read the descriptor, disk and pool tables and this node's
     /// journal block list before the next operation: the barrier token
     /// was (re)granted, and its holder may have changed them (§9.1,
@@ -279,6 +282,7 @@ impl Fs {
             commits: 0,
             commit_bytes: 0,
             folding: false,
+            probing: false,
             reload: false,
             removed: alloc::collections::BTreeSet::new(),
             reload_started: false,
@@ -798,7 +802,7 @@ impl Fs {
         // Commit before the dirty metadata could outgrow the journal: a
         // commit group holds all of it, and one too big for the journal
         // could never be written (G20).
-        if !read_only && !self.folding && self.needs_sync() {
+        if !read_only && !self.folding && !self.probing && self.needs_sync() {
             self.sync()?;
         }
         // Every operation of a shared mount holds the barrier token: its
@@ -815,7 +819,7 @@ impl Fs {
                 self.locks.want = Some((k, Mode::Ro));
                 return Err(FsError::NeedTok);
             }
-            if self.reload {
+            if self.reload && !self.probing {
                 self.reload = false;
                 // The reload reads live tables (its own operations must
                 // not resolve a snapshot view it has not read yet).
@@ -1467,6 +1471,31 @@ impl Fs {
         create: bool,
     ) -> Result<Option<(Loc, bool)>, FsError> {
         self.map_how(ino, logical, if create { Create::Data } else { Create::No })
+    }
+
+    /// Record unit keys of the inodes this node's next creates will likely
+    /// use (`n` inodes looked at), for token prefetch; nothing on a read-
+    /// only, failed or unshared mount, or without the maps cached.
+    pub fn next_inode_keys(&mut self, n: usize) -> Vec<TokenKey> {
+        if !self.locks.enabled || self.failed || self.is_read_only() || self.stage != Stage::Ready {
+            return Vec::new();
+        }
+        // The inode maps are read under their tokens, held already.
+        self.probing = true;
+        let r = self.run(|c| {
+            let inos = c.next_inodes(n);
+            let mut keys: Vec<TokenKey> = Vec::new();
+            for ino in inos {
+                if let Some(k) = c.rec_key(ino)
+                    && keys.last() != Some(&k)
+                {
+                    keys.push(k);
+                }
+            }
+            Ok(keys)
+        });
+        self.probing = false;
+        r.unwrap_or_default()
     }
 
     /// [`Fs::map`] for a write of the whole block: no zeroing, the block

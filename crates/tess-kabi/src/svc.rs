@@ -205,6 +205,105 @@ pub unsafe extern "C" fn tess_node_tok_acquire(
     0
 }
 
+/// Most extra keys of [`tess_node_tok_acquire_with`].
+pub const TESS_TOK_EXTRA_MAX: usize = 32;
+
+/// [`tess_node_tok_acquire`] that also asks for `n_extra` more keys
+/// (`extra_type[i]`, `extra_ino[i]` in `extra_mode[i]`), granted only
+/// where nobody holds them in a conflicting mode: the tokens of the next
+/// few operations in one round trip. Those granted are taken with
+/// [`tess_node_tok_extras`] once `TESS_ACT_TOK_DONE` came.
+///
+/// # Safety
+/// `n` live; `fs_id` 16 bytes; the three arrays `n_extra` long.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_tok_acquire_with(
+    n: *mut tess_node,
+    cookie: u64,
+    server: u32,
+    fs_id: *const u8,
+    key_type: u32,
+    key_ino: u64,
+    want: u32,
+    extra_type: *const u32,
+    extra_ino: *const u64,
+    extra_mode: *const u32,
+    n_extra: u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(n), Some(fs)) = (unsafe { node(n) }, unsafe { id16(fs_id) }) else {
+        return TESS_EINVAL;
+    };
+    let (Some(k), Some(m)) = (key(key_type, key_ino), mode(want)) else {
+        return TESS_EINVAL;
+    };
+    let ne = (n_extra as usize).min(TESS_TOK_EXTRA_MAX);
+    let mut extras = alloc::vec::Vec::new();
+    if ne > 0 && !extra_type.is_null() && !extra_ino.is_null() && !extra_mode.is_null() {
+        // SAFETY: caller contract (`n_extra` elements each).
+        let (t, i, md) = unsafe {
+            (
+                core::slice::from_raw_parts(extra_type, ne),
+                core::slice::from_raw_parts(extra_ino, ne),
+                core::slice::from_raw_parts(extra_mode, ne),
+            )
+        };
+        for ((tj, ij), mj) in t.iter().zip(i).zip(md) {
+            if let (Some(k), Some(m)) = (key(*tj, *ij), mode(*mj)) {
+                extras.push((k, m));
+            }
+        }
+    }
+    let server = if server != 0 {
+        server
+    } else {
+        match n.prepared.iter().find(|p| p.fs_id == fs) {
+            Some(p) => p.token_server,
+            None => return TESS_EINVAL,
+        }
+    };
+    n.svc.tok_acquire_with(cookie, server, fs, k, m, extras);
+    0
+}
+
+/// The extra tokens granted to the acquire `cookie`: up to `cap` into
+/// the arrays; returns how many. The caller installs every one
+/// (`tess_fs_tok_granted_extra`): the server counts them held.
+///
+/// # Safety
+/// `n` live; the four arrays writable for `cap` elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_tok_extras(
+    n: *mut tess_node,
+    cookie: u64,
+    key_type: *mut u32,
+    key_ino: *mut u64,
+    mode_out: *mut u32,
+    seq: *mut u64,
+    cap: u32,
+) -> u32 {
+    // SAFETY: caller contract.
+    let Some(n) = (unsafe { node(n) }) else {
+        return 0;
+    };
+    let ex = n.svc.take_extras(cookie);
+    let mut c = 0usize;
+    for (k, m, s) in ex.into_iter().take(cap as usize) {
+        let Some((t, i)) = crate::key_c(&k) else {
+            continue;
+        };
+        // SAFETY: c < cap.
+        unsafe {
+            *key_type.add(c) = t;
+            *key_ino.add(c) = i;
+            *mode_out.add(c) = crate::mode_c(m);
+            *seq.add(c) = s;
+        }
+        c += 1;
+    }
+    c as u32
+}
+
 /// Set (`op` 0) or test (`op` 1) a POSIX lock of `fs_id` at its lock home
 /// (§10.10): bytes `start..=end` of `ino`, `kind` 0 unlock, 1 read,
 /// 2 write, for lock owner `owner` (unique on this node) of process `pid`.

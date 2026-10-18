@@ -247,6 +247,50 @@ impl Ctx<'_> {
         ))
     }
 
+    /// The inodes `alloc_ino` would hand out next (`n` at most), from the
+    /// cached inode maps only: the record unit keys of a create's likely
+    /// future, for token prefetch. Empty when nothing is cached.
+    pub fn next_inodes(&mut self, n: usize) -> Vec<u64> {
+        let mut out = Vec::new();
+        let per_unit = (self.geo.sub_size() / self.geo.inode_size as u64).max(1);
+        let first_user = sysino::FIRST_USER.div_ceil(per_unit) * per_unit;
+        for i in 0..self.alloc.ino_regions.len() {
+            let Some(&r) = self.alloc.ino_regions.get(i) else {
+                break;
+            };
+            let Ok((a, exp)) = self.ino_map(r) else { break };
+            let base = (u64::from(r) * u64::from(INOS_PER_REGION)).max(first_user);
+            let hint = self
+                .alloc
+                .ino_hint
+                .get(&r)
+                .copied()
+                .unwrap_or(base)
+                .max(base);
+            // Only what is cached: this is a guess, it must not read.
+            let Ok(loc) = self.loc(a) else { break };
+            if !self.cache.contains(loc) {
+                break;
+            }
+            let Ok(pl) = self.block(a, &exp) else { break };
+            let Ok(map) = InoMapRef::open(pl) else { break };
+            let mut from = hint;
+            while out.len() < n {
+                match map.find_free(from) {
+                    Some(ino) => {
+                        out.push(ino);
+                        from = ino + 1;
+                    }
+                    None => break,
+                }
+            }
+            if out.len() >= n || !out.is_empty() {
+                break;
+            }
+        }
+        out
+    }
+
     /// Allocate an inode number.
     pub fn alloc_ino(&mut self) -> Result<u64, FsError> {
         for i in 0..self.alloc.ino_regions.len() {

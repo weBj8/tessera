@@ -350,6 +350,11 @@
 #define TESS_SNAP_LIST 2
 
 /**
+ * Most extra keys of [`tess_node_tok_acquire_with`].
+ */
+#define TESS_TOK_EXTRA_MAX 32
+
+/**
  * Bytes of a POSIX lock conflict ([`tess_node_plock`]).
  */
 #define TESS_PLOCK_CONFLICT_LEN 32
@@ -1468,6 +1473,34 @@ void tess_fs_tok_granted(struct tess_fs *f,
                          uint64_t seq);
 
 /**
+ * A token granted along with another (`tess_node_tok_extras`): cached
+ * like any grant, without the post-grant grace.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+void tess_fs_tok_granted_extra(struct tess_fs *f,
+                               uint32_t key_type,
+                               uint64_t ino,
+                               uint32_t got,
+                               uint64_t seq);
+
+/**
+ * The keys a create of a new inode in this node's inode regions will
+ * likely ask for next (`n` at most): the record unit tokens of the free
+ * inodes after the last one allocated, in XW, skipping those cached.
+ * Returns how many.
+ *
+ * # Safety
+ * `f` live; the three arrays writable for `n` elements.
+ */
+uint32_t tess_fs_tok_prefetch(struct tess_fs *f,
+                              uint32_t *key_type,
+                              uint64_t *key_ino,
+                              uint32_t *mode_out,
+                              uint32_t n);
+
+/**
  * Start a revoke. Returns -1 to wait and retry (local users pin the
  * token, or it was granted moments ago and `force` is false), else the
  * held mode (`TESS_MODE_*`): the caller makes the covered state durable or
@@ -2088,6 +2121,44 @@ int32_t tess_node_tok_acquire(struct tess_node *n,
                               uint32_t key_type,
                               uint64_t key_ino,
                               uint32_t want);
+
+/**
+ * [`tess_node_tok_acquire`] that also asks for `n_extra` more keys
+ * (`extra_type[i]`, `extra_ino[i]` in `extra_mode[i]`), granted only
+ * where nobody holds them in a conflicting mode: the tokens of the next
+ * few operations in one round trip. Those granted are taken with
+ * [`tess_node_tok_extras`] once `TESS_ACT_TOK_DONE` came.
+ *
+ * # Safety
+ * `n` live; `fs_id` 16 bytes; the three arrays `n_extra` long.
+ */
+int32_t tess_node_tok_acquire_with(struct tess_node *n,
+                                   uint64_t cookie,
+                                   uint32_t server,
+                                   const uint8_t *fs_id,
+                                   uint32_t key_type,
+                                   uint64_t key_ino,
+                                   uint32_t want,
+                                   const uint32_t *extra_type,
+                                   const uint64_t *extra_ino,
+                                   const uint32_t *extra_mode,
+                                   uint32_t n_extra);
+
+/**
+ * The extra tokens granted to the acquire `cookie`: up to `cap` into
+ * the arrays; returns how many. The caller installs every one
+ * (`tess_fs_tok_granted_extra`): the server counts them held.
+ *
+ * # Safety
+ * `n` live; the four arrays writable for `cap` elements.
+ */
+uint32_t tess_node_tok_extras(struct tess_node *n,
+                              uint64_t cookie,
+                              uint32_t *key_type,
+                              uint64_t *key_ino,
+                              uint32_t *mode_out,
+                              uint64_t *seq,
+                              uint32_t cap);
 
 /**
  * Set (`op` 0) or test (`op` 1) a POSIX lock of `fs_id` at its lock home

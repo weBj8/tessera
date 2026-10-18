@@ -368,9 +368,24 @@ static int tess_remove(struct inode *dir, struct dentry *d, bool rmdir)
 	bool range = S_ISREG(inode->i_mode);
 	int err;
 
-	/* Other nodes write back and drop the file's data first. */
+	/*
+	 * Other nodes write back and drop the file's data first. The file's
+	 * other tokens an unlink needs (its blocks, and the open token its
+	 * freeing takes) come in the same round trip where nobody holds them.
+	 */
 	if (range) {
-		err = tess_tok_get(s, TESS_KEY_RANGE, inode->i_ino, TESS_MODE_XW);
+		struct tess_tok_extra *x = kmalloc(sizeof(*x), GFP_NOFS);
+
+		if (x) {
+			x->n = 2;
+			x->type[0] = TESS_KEY_INOOBJ;
+			x->type[1] = TESS_KEY_OPEN;
+			x->ino[0] = x->ino[1] = inode->i_ino;
+			x->mode[0] = x->mode[1] = TESS_MODE_XW;
+		}
+		err = tess_tok_get_with(s, TESS_KEY_RANGE, inode->i_ino,
+					TESS_MODE_XW, x);
+		kfree(x);
 		if (err)
 			return err;
 	}

@@ -117,6 +117,22 @@ int tess_nsd_call_once(u32 server, const u8 nsd_id[16], u32 op, u64 off,
 int tess_nsd_call(u32 server, const u8 nsd_id[16], u32 op, u64 off, void *buf,
 		  size_t len, u64 *size);
 /* One attempt: -EBUSY if a holder refused (a held flock). */
+/*
+ * Extra tokens of one acquire (tess_tok_acquire_with_once): in, the keys
+ * to ask for besides the main one; out, those granted (with their seq),
+ * which the caller installs (tess_fs_tok_granted_extra) whatever happened
+ * to the main key: the server counts them held.
+ */
+struct tess_tok_extra {
+	u32 n;
+	u32 type[TESS_TOK_EXTRA_MAX];
+	u64 ino[TESS_TOK_EXTRA_MAX];
+	u32 mode[TESS_TOK_EXTRA_MAX];
+	u64 seq[TESS_TOK_EXTRA_MAX];
+};
+int tess_tok_acquire_with_once(u32 server, const u8 fs_id[16], u32 key_type,
+			       u64 key_ino, u32 mode, struct tess_tok_extra *x,
+			       u32 *got, u64 *seq);
 int tess_tok_acquire_once(u32 server, const u8 fs_id[16], u32 key_type,
 			  u64 key_ino, u32 mode, u32 *got, u64 *seq);
 int tess_tok_acquire(u32 server, const u8 fs_id[16], u32 key_type,
@@ -347,6 +363,9 @@ static inline struct tess_ts tess_now(void)
 /* vfs/tok.c: tokens of a mount (§8). Get/put pin a token in at least
  * `mode`, acquiring it first; no lock may be held. */
 int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode);
+struct tess_tok_extra;
+int tess_tok_get_with(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
+		      struct tess_tok_extra *x);
 void tess_tok_put(struct tess_sb *s, u32 key_type, u64 ino);
 /* tess_tok_acquire from the current token server, counted (§21.1). */
 int tess_tok_acquire_counted(struct tess_sb *s, u32 key_type, u64 ino,

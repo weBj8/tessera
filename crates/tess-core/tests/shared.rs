@@ -38,6 +38,8 @@ struct Cluster {
     /// Nodes whose tokens are held for recovery.
     failed: BTreeSet<usize>,
     revokes: u64,
+    /// Every token asked for (want_tok), in order.
+    asked: Vec<(TokenKey, Mode)>,
 }
 
 impl Cluster {
@@ -56,6 +58,7 @@ impl Cluster {
             toks: BTreeMap::new(),
             failed: BTreeSet::new(),
             revokes: 0,
+            asked: Vec::new(),
         };
         let mut p = MkfsParams::new([0x5a; 16], b"test", [3; 16], n as u32, 1_000_000_000);
         p.journal_bytes = 2 * MB;
@@ -198,6 +201,7 @@ impl Cluster {
                 Err(FsError::Need) => {}
                 Err(FsError::NeedTok) => {
                     let (k, m) = self.nodes[i].as_mut().unwrap().want_tok().unwrap();
+                    self.asked.push((k, m));
                     if !self.acquire(i, k, m) {
                         return Err(FsError::NeedTok);
                     }
@@ -820,4 +824,36 @@ fn snapshot_harness_sequence() {
         }
         c.nodes[i].as_mut().unwrap().set_view(None);
     }
+}
+
+/// Which tokens creates and unlinks ask for on a node that is not alone
+/// (informational: the per-key count of acquires).
+#[test]
+fn tokens_asked_by_creates() {
+    let mut c = Cluster::new(2);
+    c.mount(0);
+    c.mount(1);
+    let dir = c.create(1, ROOT, "d1", mode::S_IFDIR | 0o755).unwrap();
+    c.asked.clear();
+    for i in 0..200 {
+        c.create(1, dir, &format!("f{i}"), mode::S_IFREG | 0o644)
+            .unwrap();
+    }
+    let mut by: std::collections::BTreeMap<String, usize> = Default::default();
+    for (k, m) in c.asked.drain(..) {
+        let s = format!("{k:?}");
+        let s = s.split([' ', '{']).next().unwrap_or("").to_string();
+        *by.entry(format!("{s} {m:?}")).or_default() += 1;
+    }
+    eprintln!("200 creates: {by:?}");
+    for i in 0..200 {
+        c.unlink(1, dir, &format!("f{i}"), false).unwrap();
+    }
+    let mut by: std::collections::BTreeMap<String, usize> = Default::default();
+    for (k, m) in c.asked.drain(..) {
+        let s = format!("{k:?}");
+        let s = s.split([' ', '{']).next().unwrap_or("").to_string();
+        *by.entry(format!("{s} {m:?}")).or_default() += 1;
+    }
+    eprintln!("200 unlinks: {by:?}");
 }
