@@ -2191,6 +2191,24 @@ pub unsafe extern "C" fn tess_fs_want_tok(
     let Some((k, m)) = x.want_tok() else {
         return false;
     };
+    // DEBUG perf: where the inode file's object token is wanted.
+    if k == (tess_proto::types::TokenKey::InodeObj { ino: 1 }) {
+        static mut N: u32 = 0;
+        // SAFETY: under the mount lock; a debug counter.
+        let n = unsafe {
+            N += 1;
+            N
+        };
+        if n <= 40 || n % 500 == 0 {
+            use core::fmt::Write;
+            let mut s = alloc::string::String::new();
+            let _ = write!(s, "tessera: DBG want ifile obj {m:?} #{n} at {:?}", x.want_at());
+            #[cfg(target_os = "none")]
+            crate::kernel::klog(&s);
+            #[cfg(not(target_os = "none"))]
+            let _ = s;
+        }
+    }
     let Some((kt, id)) = crate::key_c(&k) else {
         return false;
     };

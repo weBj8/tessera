@@ -1832,6 +1832,11 @@ impl Fs {
         self.locks.want.take()
     }
 
+    /// DEBUG perf: where the last operation stopped for a token.
+    pub fn want_at(&self) -> Option<(&'static str, u32)> {
+        self.locks.want_at.map(|l| (l.file(), l.line()))
+    }
+
     /// Mode in which this node now holds metadata token `key`. Going to
     /// `Nl` drops the units it covers; that fails with `Inval` while they
     /// are dirty (sync first).

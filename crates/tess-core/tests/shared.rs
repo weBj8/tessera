@@ -857,3 +857,31 @@ fn tokens_asked_by_creates() {
     }
     eprintln!("200 unlinks: {by:?}");
 }
+
+/// Two nodes creating in their own directories at once: which tokens
+/// move between them (informational).
+#[test]
+fn tokens_moved_by_parallel_creates() {
+    let mut c = Cluster::new(2);
+    c.mount(0);
+    c.mount(1);
+    let d0 = c.create(0, ROOT, "d0", mode::S_IFDIR | 0o755).unwrap();
+    let d1 = c.create(1, ROOT, "d1", mode::S_IFDIR | 0o755).unwrap();
+    c.asked.clear();
+    let r0 = c.revokes;
+    for i in 0..600 {
+        c.create(0, d0, &format!("f{i}"), mode::S_IFREG | 0o644).unwrap();
+        c.create(1, d1, &format!("f{i}"), mode::S_IFREG | 0o644).unwrap();
+    }
+    let mut by: std::collections::BTreeMap<String, usize> = Default::default();
+    for (k, m) in c.asked.drain(..) {
+        let s = match k {
+            TokenKey::InodeRec { .. } => format!("InodeRec {m:?}"),
+            TokenKey::InodeObj { ino } if ino < 100 => format!("InodeObj({ino}) {m:?}"),
+            TokenKey::InodeObj { .. } => format!("InodeObj(user) {m:?}"),
+            k => format!("{k:?} {m:?}"),
+        };
+        *by.entry(s).or_default() += 1;
+    }
+    eprintln!("1200 creates on 2 nodes: {} revokes, asked {by:?}", c.revokes - r0);
+}

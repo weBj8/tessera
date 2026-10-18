@@ -856,7 +856,9 @@ chaos() {
 			# happen in the VM.
 			if ! ssh -o BatchMode=yes "$HOST" "timeout 120 incus exec $v -- sh -c 'echo $r >$m/w/alive.$v.$r && xfs_io -c fsync $m/w/alive.$v.$r'"; then
 				log "FAIL: $v failed after $act of $victim"
-				vm "$v" "ls -ld $m/w; sleep 5; echo $r >$m/w/alive.$v.$r.again && echo retry ok; dmesg | tail -n 40" || true
+				vm "$v" "ls -ld $m/w; sleep 5; echo $r >$m/w/alive.$v.$r.again && echo retry ok; dmesg | tail -n 40" 2>&1 |
+					tee "$LOGS/chaos.stuck" || true
+				chaos_evidence
 				return 1
 			fi
 		done

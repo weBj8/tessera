@@ -133,6 +133,8 @@ pub(crate) struct Locks {
     pub held: BTreeMap<TokenKey, Mode>,
     /// The key the last operation stopped on.
     pub want: Option<(TokenKey, Mode)>,
+    /// DEBUG perf: where it stopped.
+    pub want_at: Option<&'static core::panic::Location<'static>>,
 }
 
 /// Per-operation context: geometry, cache and the transaction being built.
@@ -177,6 +179,7 @@ fn mutable_ino(ino: u64) -> bool {
 impl Ctx<'_> {
     /// Require `key` in `mode` (or stronger) for this operation; tag `loc`
     /// with it so losing the key drops the unit.
+    #[track_caller]
     pub fn lock(&mut self, key: Option<TokenKey>, mode: Mode, loc: Loc) -> Result<(), FsError> {
         let Some(key) = key else { return Ok(()) };
         if !self.locks.enabled {
@@ -189,6 +192,7 @@ impl Ctx<'_> {
             .is_some_and(|h| crate::tok::covers(*h, mode));
         if !ok {
             self.locks.want = Some((key, mode));
+            self.locks.want_at = Some(core::panic::Location::caller());
             return Err(FsError::NeedTok);
         }
         self.cache.tag(loc, key);
@@ -196,6 +200,7 @@ impl Ctx<'_> {
     }
 
     /// Require `key` in `mode` without reading anything under it.
+    #[track_caller]
     pub fn need(&mut self, key: TokenKey, mode: Mode) -> Result<(), FsError> {
         if !self.locks.enabled {
             return Ok(());
@@ -209,6 +214,7 @@ impl Ctx<'_> {
             return Ok(());
         }
         self.locks.want = Some((key, mode));
+        self.locks.want_at = Some(core::panic::Location::caller());
         Err(FsError::NeedTok)
     }
 
@@ -297,6 +303,7 @@ impl Ctx<'_> {
     }
 
     /// Payload of a verified metadata block.
+    #[track_caller]
     pub fn block(&mut self, a: DiskAddr, exp: &Expect) -> Result<&[u8], FsError> {
         let loc = self.loc(a)?;
         self.lock(self.block_key(exp), Mode::Ro, loc)?;
@@ -308,6 +315,7 @@ impl Ctx<'_> {
     }
 
     /// Modify the payload of a verified metadata block and reseal it.
+    #[track_caller]
     pub fn block_mut<R>(
         &mut self,
         a: DiskAddr,
@@ -318,6 +326,7 @@ impl Ctx<'_> {
     }
 
     /// Like [`Self::block_mut`], with access to the header (e.g. `level`).
+    #[track_caller]
     pub fn block_mut_hdr<R>(
         &mut self,
         a: DiskAddr,
@@ -343,6 +352,7 @@ impl Ctx<'_> {
     }
 
     /// Header level and payload of a verified metadata block.
+    #[track_caller]
     pub fn block_level(&mut self, a: DiskAddr, exp: &Expect) -> Result<(u8, &[u8]), FsError> {
         let loc = self.loc(a)?;
         self.lock(self.block_key(exp), Mode::Ro, loc)?;
