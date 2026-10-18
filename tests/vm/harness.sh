@@ -739,13 +739,23 @@ chaos_start() {
 	vm "$1" "nohup /root/chaosw.sh $m $1-r$2 >/root/chaosw-r$2.log 2>&1 &"
 }
 
-# chaos_check: every file any node acknowledged is intact (read on the
-# first node that is up).
+# chaos_check [full]: the files the nodes acknowledged are intact (read on
+# the first node). After a round, those acknowledged in the last three
+# rounds (losses hit what was written just before; checking everything
+# every round made rounds ever longer); with `full`, all of them.
 chaos_check() {
-	local v q
+	local v q n from
 	: >"$LOGS/chaos.acked"
 	for v in "${VMS[@]}"; do
-		vm "$v" "cat /root/acked 2>/dev/null; true" >>"$LOGS/chaos.acked"
+		vm "$v" "cat /root/acked 2>/dev/null; true" >"$LOGS/chaos.acked.$v"
+		n=$(wc -l <"$LOGS/chaos.acked.$v")
+		from=0
+		if [ "${1:-}" != full ]; then
+			echo "$n" >>"$LOGS/chaos.mark.$v"
+			from=$(tail -n 4 "$LOGS/chaos.mark.$v" | head -n 1)
+			[ "$(wc -l <"$LOGS/chaos.mark.$v")" -ge 4 ] || from=0
+		fi
+		tail -n +"$((from + 1))" "$LOGS/chaos.acked.$v" >>"$LOGS/chaos.acked"
 	done
 	q=${VMS[0]}
 	ssh "$HOST" "incus file push -q /dev/stdin $q/root/acked.all" <"$LOGS/chaos.acked"
@@ -808,6 +818,7 @@ chaos() {
 		ssh "$HOST" "incus file push -q --mode 0755 /dev/stdin $v/root/chaosw.sh" <"$ROOT/tests/vm/chaosw.sh"
 		ssh "$HOST" "incus file push -q --mode 0755 /dev/stdin $v/root/chaosck.sh" <"$ROOT/tests/vm/chaosck.sh"
 		vm "$v" "rm -f /root/acked"
+		rm -f "$LOGS/chaos.mark.$v"
 		chaos_start "$v" 0
 	done
 	: >"$LOGS/chaos.check"
@@ -894,7 +905,7 @@ chaos() {
 	# Every acknowledged file survives a clean remount (journals and
 	# caches gone), then the copies must all be up and fsck clean.
 	vm "${VMS[0]}" "tess fs mount fs3 $m"
-	chaos_check || return 1
+	chaos_check full || return 1
 	vm "${VMS[0]}" "umount $m"
 	vm "${VMS[0]}" "tess nsd list" | tee "$LOGS/chaos.nsds"
 	if awk 'NR > 1 && $4 != "up"' "$LOGS/chaos.nsds" | grep -q .; then
