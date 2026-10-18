@@ -717,6 +717,17 @@ int32_t tess_node_status(const struct tess_node *n, uint8_t *buf, size_t cap);
 bool tess_node_pop_action(struct tess_node *n, struct tess_action *out);
 
 /**
+ * Take the bytes of the last action returned (`TESS_ACT_SEND`) instead of
+ * copying them: returns the buffer and its allocation size in `*cap`, to
+ * be freed with `tess_kfree(p, *cap)`. NULL if there is none.
+ *
+ * # Safety
+ * `n` live, `cap` writable; only for the module build (the buffer comes
+ * from the module's allocator).
+ */
+uint8_t *tess_node_take_held(struct tess_node *n, size_t *cap);
+
+/**
  * Byte offsets of the two label copies on an NSD of `size` bytes.
  *
  * # Safety

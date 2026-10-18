@@ -93,7 +93,8 @@ void tess_tcp_init(void);
 int tess_tcp_listen(__be32 ip, u16 port);	/* caller holds tm.lock */
 void tess_tcp_stop_listen(void);	/* caller holds tm.lock */
 int tess_tcp_connect(u64 id, const u8 ipv4[4], u16 port);
-int tess_tcp_send(u64 id, const u8 *data, size_t len);
+/* Queues `data` (len bytes) and owns it: freed with tess_kfree(data, cap). */
+int tess_tcp_send(u64 id, u8 *data, size_t len, size_t cap);
 void tess_tcp_close(u64 id);
 void tess_tcp_close_all(void);	/* caller holds tm.lock */
 

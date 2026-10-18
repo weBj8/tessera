@@ -714,6 +714,28 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
     true
 }
 
+/// Take the bytes of the last action returned (`TESS_ACT_SEND`) instead of
+/// copying them: returns the buffer and its allocation size in `*cap`, to
+/// be freed with `tess_kfree(p, *cap)`. NULL if there is none.
+///
+/// # Safety
+/// `n` live, `cap` writable; only for the module build (the buffer comes
+/// from the module's allocator).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_take_held(n: *mut tess_node, cap: *mut usize) -> *mut u8 {
+    // SAFETY: caller contract.
+    let Some(n) = (unsafe { node(n) }) else {
+        return core::ptr::null_mut();
+    };
+    if cap.is_null() || n.held.capacity() == 0 {
+        return core::ptr::null_mut();
+    }
+    let mut v = core::mem::ManuallyDrop::new(core::mem::take(&mut n.held));
+    // SAFETY: caller contract.
+    unsafe { *cap = v.capacity() };
+    v.as_mut_ptr()
+}
+
 struct Text<'a>(&'a mut Vec<u8>);
 
 impl Write for Text<'_> {

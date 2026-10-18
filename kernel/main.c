@@ -147,8 +147,14 @@ void tess_run_actions(void)
 				tess_node_closed(tm.node, a.conn, ktime_get_ns());
 			break;
 		case TESS_ACT_SEND:
-			if (tess_tcp_send(a.conn, a.data, a.len))
+		{
+			/* The frame's buffer goes to the send queue as it is. */
+			size_t cap = 0;
+			u8 *p = tess_node_take_held(tm.node, &cap);
+
+			if (!p || tess_tcp_send(a.conn, p, a.len, cap))
 				pr_warn("tessera: send on conn %llu failed\n", a.conn);
+		}
 			break;
 		case TESS_ACT_CLOSE:
 			tess_tcp_close(a.conn);

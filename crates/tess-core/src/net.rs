@@ -407,6 +407,42 @@ impl Node {
         let Some(c) = self.conns.get_mut(&conn) else {
             return;
         };
+        // Whole frames at the start of `data` are handled where they are
+        // (no copy into the buffer); the rest is buffered.
+        let mut data = data;
+        if c.rx.is_empty() {
+            if let Some(n) = c.peer
+                && let Some(p) = self.peers.get_mut(&n)
+                && p.conn == Some(conn)
+            {
+                p.last_recv_ns = now_ns;
+            }
+            loop {
+                let parsed = frame::parse(data);
+                let used = match &parsed {
+                    Ok(Parsed::Frame { used, .. }) => *used,
+                    Ok(Parsed::Need(_)) => 0,
+                    // Errors are reported by the buffered path below.
+                    Err(_) => 0,
+                };
+                if used == 0 {
+                    break;
+                }
+                if !self.handle_frame(conn, parsed) {
+                    return;
+                }
+                data = data.get(used..).unwrap_or_default();
+                if !self.conns.contains_key(&conn) {
+                    return;
+                }
+            }
+            if data.is_empty() {
+                return;
+            }
+        }
+        let Some(c) = self.conns.get_mut(&conn) else {
+            return;
+        };
         if c.rx.try_reserve(data.len()).is_err() {
             self.proto_error(conn, WireError::NoMem);
             return;
@@ -424,33 +460,13 @@ impl Node {
             };
             let rx = core::mem::take(&mut c.rx);
             let parsed = frame::parse(&rx);
-            if let Ok(Parsed::Frame { frame, .. }) = &parsed
-                && !self.check_mac(conn, frame)
-            {
-                self.proto_error(conn, WireError::BadCrc);
+            let used = match &parsed {
+                Ok(Parsed::Frame { used, .. }) => *used,
+                _ => 0,
+            };
+            if !self.handle_frame(conn, parsed) {
                 return;
             }
-            let used = match parsed {
-                Ok(Parsed::Need(_)) => 0,
-                Ok(Parsed::Frame { frame, used }) if frame.header.service != Svc::Ping => {
-                    self.dispatch_raw(conn, &frame.header, frame.body, frame.bulk);
-                    used
-                }
-                Ok(Parsed::Frame { frame, used }) => match catalog::decode_frame(&frame) {
-                    Ok(m) => {
-                        self.dispatch(conn, m.header, m.body);
-                        used
-                    }
-                    Err(e) => {
-                        self.proto_error(conn, e);
-                        return;
-                    }
-                },
-                Err(e) => {
-                    self.proto_error(conn, e);
-                    return;
-                }
-            };
             // The connection may have been closed by the dispatch.
             let Some(c) = self.conns.get_mut(&conn) else {
                 return;
@@ -460,6 +476,38 @@ impl Node {
             c.rx = rx;
             if used == 0 {
                 return;
+            }
+        }
+    }
+
+    /// Check and dispatch one parsed frame; false (after a protocol error
+    /// on `conn`) if it is bad. `Need` is fine.
+    fn handle_frame(&mut self, conn: ConnId, parsed: Result<Parsed<'_>, WireError>) -> bool {
+        if let Ok(Parsed::Frame { frame, .. }) = &parsed
+            && !self.check_mac(conn, frame)
+        {
+            self.proto_error(conn, WireError::BadCrc);
+            return false;
+        }
+        match parsed {
+            Ok(Parsed::Need(_)) => true,
+            Ok(Parsed::Frame { frame, .. }) if frame.header.service != Svc::Ping => {
+                self.dispatch_raw(conn, &frame.header, frame.body, frame.bulk);
+                true
+            }
+            Ok(Parsed::Frame { frame, .. }) => match catalog::decode_frame(&frame) {
+                Ok(m) => {
+                    self.dispatch(conn, m.header, m.body);
+                    true
+                }
+                Err(e) => {
+                    self.proto_error(conn, e);
+                    false
+                }
+            },
+            Err(e) => {
+                self.proto_error(conn, e);
+                false
             }
         }
     }

@@ -18,7 +18,7 @@
 
 #include "../tessera.h"
 
-#define TESS_RX_BUF (64 * 1024)
+#define TESS_RX_BUF (256 * 1024)
 /*
  * Bytes queued for one peer beyond which it is treated as stuck: the
  * connection is closed (calls to the peer fail and are retried after the
@@ -29,9 +29,17 @@
 
 struct tess_txbuf {
 	struct list_head list;
-	size_t len;
-	u8 data[];
+	size_t len;			/* left to send, from data + off */
+	size_t off;
+	u8 *data;			/* owned: tess_kfree(data, cap) */
+	size_t cap;
 };
+
+static void txbuf_free(struct tess_txbuf *b)
+{
+	tess_kfree(b->data, b->cap);
+	kfree(b);
+}
 
 struct tess_conn {
 	struct list_head list;		/* tm.conns, under tm.lock */
@@ -205,7 +213,7 @@ static bool conn_flush(struct tess_conn *c, bool block)
 		spin_unlock(&c->txlock);
 		if (!b)
 			return true;
-		iov.iov_base = b->data;
+		iov.iov_base = b->data + b->off;
 		iov.iov_len = b->len;
 		n = kernel_sendmsg(c->sock, &msg, &iov, 1, b->len);
 		if (n == -EAGAIN)
@@ -213,7 +221,7 @@ static bool conn_flush(struct tess_conn *c, bool block)
 		if (n < 0)
 			return false;
 		if (n < b->len) {
-			memmove(b->data, b->data + n, b->len - n);
+			b->off += n;
 			b->len -= n;
 			spin_lock(&c->txlock);
 			c->txq_bytes -= n;
@@ -224,7 +232,7 @@ static bool conn_flush(struct tess_conn *c, bool block)
 		list_del(&b->list);
 		c->txq_bytes -= b->len;
 		spin_unlock(&c->txlock);
-		tess_buf_free(b, struct_size(b, data, b->len));
+		txbuf_free(b);
 	}
 }
 
@@ -288,7 +296,7 @@ static void conn_release(struct work_struct *w)
 		sock_release(c->sock);
 	}
 	list_for_each_entry_safe(b, tmp, &c->txq, list)
-		tess_buf_free(b, struct_size(b, data, b->len));
+		txbuf_free(b);
 	kvfree(c->rxbuf);
 	kfree(c);
 }
@@ -329,13 +337,15 @@ int tess_tcp_connect(u64 id, const u8 ipv4[4], u16 port)
 	return 0;
 }
 
-int tess_tcp_send(u64 id, const u8 *data, size_t len)
+int tess_tcp_send(u64 id, u8 *data, size_t len, size_t cap)
 {
 	struct tess_conn *c = conn_find(id);
 	struct tess_txbuf *b;
 
-	if (!c)
+	if (!c) {
+		tess_kfree(data, cap);
 		return -ENOTCONN;
+	}
 	if (READ_ONCE(c->txq_bytes) + len > TESS_TXQ_MAX) {
 		/* Failed from the rx work: the core hears of it there,
 		 * not from inside its own action loop. */
@@ -345,13 +355,18 @@ int tess_tcp_send(u64 id, const u8 *data, size_t len)
 			WRITE_ONCE(c->overflow, true);
 			queue_work(tm.wq, &c->rx_work);
 		}
+		tess_kfree(data, cap);
 		return -ENOBUFS;
 	}
-	b = tess_buf_alloc(struct_size(b, data, len), GFP_NOFS);
-	if (!b)
+	b = kmalloc(sizeof(*b), GFP_NOFS);
+	if (!b) {
+		tess_kfree(data, cap);
 		return -ENOMEM;
+	}
 	b->len = len;
-	memcpy(b->data, data, len);
+	b->off = 0;
+	b->data = data;
+	b->cap = cap;
 	spin_lock(&c->txlock);
 	list_add_tail(&b->list, &c->txq);
 	c->txq_bytes += len;
