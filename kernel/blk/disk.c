@@ -391,7 +391,7 @@ int tess_drain(struct tess_sb *s)
 			continue;
 		switch (io.kind) {
 		case TESS_IO_READ: {
-			void *buf = kvmalloc(io.len, GFP_NOIO);
+			void *buf = tess_buf_alloc(io.len, GFP_NOIO);
 
 			if (!buf) {
 				e = -ENOMEM;
@@ -400,7 +400,7 @@ int tess_drain(struct tess_sb *s)
 			e = tess_disk_rw(s, io.disk, io.off, buf, io.len, false);
 			if (!e)
 				tess_fs_fill(s->fs, io.disk, io.off, buf, io.len);
-			kvfree(buf);
+			tess_buf_free(buf, io.len);
 			break;
 		}
 		case TESS_IO_WRITE:

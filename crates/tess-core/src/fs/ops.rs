@@ -332,8 +332,28 @@ impl Fs {
         queued + self.cache.wanted_bytes() >= self.cache.cap() / 4
     }
 
+    /// The next I/O. Writes that follow each other in the queue and on a
+    /// disk go as one (up to [`MERGE_MAX`] bytes): a commit writes many
+    /// units to the journal and then home, each its own synchronous disk
+    /// I/O before. The order of the queue is kept.
     pub fn pop_io(&mut self) -> Option<IoReq> {
-        self.queue.pop_front()
+        let first = self.queue.pop_front()?;
+        let IoReq::Write { loc, mut data } = first else {
+            return Some(first);
+        };
+        while let Some(IoReq::Write { loc: l, data: d }) = self.queue.front() {
+            if l.disk != loc.disk
+                || loc.off + data.len() as u64 != l.off
+                || (data.len() + d.len()) as u64 > MERGE_MAX
+                || data.try_reserve(d.len()).is_err()
+            {
+                break;
+            }
+            if let Some(IoReq::Write { data: d, .. }) = self.queue.pop_front() {
+                data.extend_from_slice(&d);
+            }
+        }
+        Some(IoReq::Write { loc, data })
     }
 
     /// Bytes read for an [`IoReq::Read`].
