@@ -280,7 +280,13 @@ impl Ctx<'_> {
         if self.tx.has(loc) || self.cache.verified(loc) {
             return Ok(block::open_trusted(self.read(loc, bs)?, exp)?);
         }
-        let r = block::open(self.read(loc, bs)?, exp)?;
+        let b = self.read(loc, bs)?;
+        let r = block::open(b, exp)?;
+        // Contents checked once per read from disk, like the CRC.
+        if exp.block_type == BlockType::Dir {
+            let pl = b.get(block::payload_range(bs)?).ok_or(FsError::Corrupt)?;
+            tess_format::dir::DirBlockRef::check(pl)?;
+        }
         self.cache.set_verified(loc);
         Ok(r)
     }

@@ -2218,3 +2218,50 @@ fn fsck_finishes_with_many_quota_owners() {
     eprintln!("{rounds} rounds");
     assert!(rounds < 150, "{rounds} rounds");
 }
+
+/// A block mapped for a whole-block write is not zeroed and reads as a
+/// hole until the write is reported done; a crash in between leaves a
+/// hole, never the block's old contents.
+#[test]
+fn whole_block_writes_stay_unwritten_until_done() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG).unwrap();
+    let (loc, unwritten) = drive(&mut fs, &mut d, |x| x.map_whole(f, 3))
+        .unwrap()
+        .unwrap();
+    assert!(unwritten);
+    // Nothing zeroed: the block still holds what was there.
+    d.data[loc.disk as usize - 1][loc.off as usize..loc.off as usize + 4].copy_from_slice(b"junk");
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.map(f, 3, false)).unwrap(),
+        None
+    );
+    // Mapped again (another writeback of the block): the same block.
+    let (again, still) = drive(&mut fs, &mut d, |x| x.map_whole(f, 3))
+        .unwrap()
+        .unwrap();
+    assert_eq!((again, still), (loc, true));
+    // Crash before the write is reported: a hole after the replay.
+    sync(&mut fs, &mut d);
+    let mut fs2 = d.mount(id, 0);
+    assert_eq!(
+        drive(&mut fs2, &mut d, |x| x.map(f, 3, false)).unwrap(),
+        None
+    );
+    assert_eq!(
+        &d.data[loc.disk as usize - 1][loc.off as usize..loc.off as usize + 4],
+        b"junk"
+    );
+    drive(&mut fs2, &mut d, |x| x.written(f, 3)).unwrap();
+    assert_eq!(
+        drive(&mut fs2, &mut d, |x| x.map(f, 3, false)).unwrap(),
+        Some((loc, false))
+    );
+    // Written blocks are mapped without the flag.
+    let (_, u) = drive(&mut fs2, &mut d, |x| x.map_whole(f, 3))
+        .unwrap()
+        .unwrap();
+    assert!(!u);
+}

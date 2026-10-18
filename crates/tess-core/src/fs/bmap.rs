@@ -35,6 +35,11 @@ pub enum Create {
     No,
     /// Allocate a data block and queue it for zeroing.
     Data,
+    /// A data block the caller writes as a whole (writeback of a full
+    /// block): allocated flagged unwritten, without zeroing; the caller
+    /// clears the flag once its write is done ([`super::Fs::written`]),
+    /// so a crash in between leaves zeroes, never stale contents.
+    Whole,
     /// Allocate a block the caller writes as a whole metadata unit.
     Meta,
     /// Preallocate (`fallocate`): allocate a data block flagged
@@ -309,7 +314,11 @@ impl Ctx<'_> {
         let alloc = create != Create::No;
         if alloc {
             // Writes go to private blocks (§15.1).
-            self.cow_path(ino, logical, matches!(create, Create::Data | Create::Meta))?;
+            self.cow_path(
+                ino,
+                logical,
+                matches!(create, Create::Data | Create::Meta | Create::Whole),
+            )?;
         }
         let per = self.per_ind();
         let (path, n, d) = loop {
@@ -369,6 +378,14 @@ impl Ctx<'_> {
         }
         if !ptr.is_hole() {
             let unwritten = ptr.flags & ptr_flags::UNWRITTEN != 0;
+            if unwritten && create == Create::Whole {
+                // Stays unwritten until the caller's write is done.
+                return Ok(Some(Mapped {
+                    addr: ptr.addr[0],
+                    new: false,
+                    unwritten: true,
+                }));
+            }
             if unwritten && matches!(create, Create::Data | Create::Meta) {
                 // First write into a preallocated block: it becomes a
                 // fresh one (zeroed, then written by the caller).
@@ -405,7 +422,7 @@ impl Ctx<'_> {
         let mut p = full_ptr(self.geo, a);
         match create {
             Create::Data => self.zero_block(a)?,
-            Create::Unwritten => p.flags |= ptr_flags::UNWRITTEN,
+            Create::Unwritten | Create::Whole => p.flags |= ptr_flags::UNWRITTEN,
             Create::Meta | Create::No | Create::Place(_) => {}
         }
         self.set_ptr(ino, d.generation, at, &p)?;
@@ -413,7 +430,7 @@ impl Ctx<'_> {
         Ok(Some(Mapped {
             addr: a,
             new: create != Create::Unwritten,
-            unwritten: create == Create::Unwritten,
+            unwritten: matches!(create, Create::Unwritten | Create::Whole),
         }))
     }
 

@@ -1,8 +1,10 @@
 //! CRC32C (Castagnoli), as used by every checksummed on-disk structure.
 //!
-//! Table-driven slice-by-8 software implementation. In the kernel build the
-//! C side may replace this with `crc32c()` (hardware accelerated); the result
-//! is identical, which the golden vectors check.
+//! The SSE4.2 `crc32` instruction where the CPU has it (found once with
+//! `cpuid`), else a table-driven slice-by-8 software implementation; both
+//! give the same result, which the tests check. Every metadata block is
+//! checksummed when it is sealed and when it is read: in software this was
+//! a third of the CPU time of a file create.
 
 const POLY: u32 = 0x82F6_3B78; // reflected Castagnoli polynomial
 
@@ -48,6 +50,68 @@ fn tab(s: usize, b: u32) -> u32 {
 
 /// Continue a CRC32C over `data`. Start with `crc = 0`.
 pub fn crc32c_update(crc: u32, data: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if hw::present() {
+        return hw::update(crc, data);
+    }
+    sw_update(crc, data)
+}
+
+#[cfg(target_arch = "x86_64")]
+mod hw {
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    /// 0: not looked up yet, 1: no SSE4.2, 2: SSE4.2.
+    static STATE: AtomicU8 = AtomicU8::new(0);
+
+    pub fn present() -> bool {
+        match STATE.load(Ordering::Relaxed) {
+            0 => {
+                let yes = sse42();
+                STATE.store(if yes { 2 } else { 1 }, Ordering::Relaxed);
+                yes
+            }
+            s => s == 2,
+        }
+    }
+
+    // The only unsafe code of the crate: `cpuid` and `crc32`, which touch
+    // no memory and no vector registers (fine in the kernel too).
+    #[allow(unsafe_code, unused_unsafe)]
+    fn sse42() -> bool {
+        // SAFETY: `cpuid` leaf 1 exists on every x86-64 CPU.
+        let r = unsafe { core::arch::x86_64::__cpuid(1) };
+        r.ecx & (1 << 20) != 0
+    }
+
+    /// The instruction computes the reflected CRC32C without the final
+    /// inversions; `crc32c_update`'s contract adds them.
+    #[allow(unsafe_code)]
+    pub fn update(crc: u32, data: &[u8]) -> u32 {
+        let mut c = u64::from(!crc);
+        let (words, rest) = data.as_chunks::<8>();
+        for w in words {
+            let v = u64::from_le_bytes(*w);
+            // SAFETY: SSE4.2 is present (`present`); register operands only.
+            unsafe {
+                core::arch::asm!("crc32 {c}, {v}", c = inout(reg) c, v = in(reg) v,
+                    options(pure, nomem, nostack, preserves_flags));
+            }
+        }
+        let mut c = c as u32;
+        for b in rest {
+            // SAFETY: as above.
+            unsafe {
+                core::arch::asm!("crc32 {c:e}, {b}", c = inout(reg) c, b = in(reg_byte) *b,
+                    options(pure, nomem, nostack, preserves_flags));
+            }
+        }
+        !c
+    }
+}
+
+/// The software CRC32C (also where the instruction is missing).
+pub fn sw_update(crc: u32, data: &[u8]) -> u32 {
     let mut c = !crc;
     let (chunks, rest) = data.as_chunks::<8>();
     for w in chunks {
@@ -103,6 +167,16 @@ mod tests {
         assert_eq!(crc32c(&[0xffu8; 32]), 0x62A8_AB43);
         let inc: [u8; 32] = core::array::from_fn(|i| i as u8);
         assert_eq!(crc32c(&inc), 0x46DD_794E);
+    }
+
+    #[test]
+    fn hardware_matches_software() {
+        let d: [u8; 4099] = core::array::from_fn(|i| (i * 131 + 7) as u8);
+        for (a, b) in [(0, 0), (0, 1), (3, 100), (0, 4099), (17, 4000)] {
+            let s = d.get(a..b).unwrap_or(&[]);
+            assert_eq!(crc32c_update(0x1234_5678, s), sw_update(0x1234_5678, s));
+            assert_eq!(crc32c_update(0, s), sw_update(0, s));
+        }
     }
 
     #[test]

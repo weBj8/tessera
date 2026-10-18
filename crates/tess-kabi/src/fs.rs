@@ -49,6 +49,11 @@ pub const TESS_NEED_IO: i32 = 1;
 /// acquire it, and retry.
 pub const TESS_NEED_TOK: i32 = 3;
 /// Disk states (`MountDisk.state`).
+/// `tess_fs_map` modes: look up only; allocate a hole (zeroed); allocate
+/// for a write of the whole block (unwritten until `tess_fs_written`).
+pub const TESS_MAP_READ: u32 = 0;
+pub const TESS_MAP_WRITE: u32 = 1;
+pub const TESS_MAP_WHOLE: u32 = 2;
 pub const TESS_DISK_UP: u32 = 0;
 pub const TESS_DISK_DOWN: u32 = 1;
 pub const TESS_DISK_RECOVERING: u32 = 2;
@@ -1468,7 +1473,7 @@ pub unsafe extern "C" fn tess_fs_map(
     f: *mut tess_fs,
     ino: u64,
     logical: u64,
-    create: bool,
+    create: u32,
     disk: *mut u32,
     off: *mut u64,
     fresh: *mut bool,
@@ -1477,10 +1482,15 @@ pub unsafe extern "C" fn tess_fs_map(
     let Some(f) = (unsafe { fs(f) }) else {
         return TESS_EINVAL;
     };
-    if create && split_view(ino).1.is_some() {
+    if create != TESS_MAP_READ && split_view(ino).1.is_some() {
         return -30; // EROFS
     }
-    result(viewed(f, ino, |x, i| x.map(i, logical, create)), |m| {
+    let r = viewed(f, ino, |x, i| match create {
+        TESS_MAP_READ => x.map(i, logical, false),
+        TESS_MAP_WHOLE => x.map_whole(i, logical),
+        _ => x.map(i, logical, true),
+    });
+    result(r, |m| {
         let (l, n) = m.unwrap_or((Loc::new(0, 0), false));
         // SAFETY: caller contract.
         unsafe {
@@ -1489,6 +1499,20 @@ pub unsafe extern "C" fn tess_fs_map(
             put(fresh, n);
         }
     })
+}
+
+/// The write of a whole block mapped with `TESS_MAP_WHOLE` is done
+/// (`Fs::written`).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_written(f: *mut tess_fs, ino: u64, logical: u64) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    result(f.fs().and_then(|x| x.written(ino, logical)), |()| {})
 }
 
 /// Preallocate logical blocks `first..first + count` (`fallocate`).

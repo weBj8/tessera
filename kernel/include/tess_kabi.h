@@ -198,7 +198,15 @@
 
 /**
  * Disk states (`MountDisk.state`).
+ * `tess_fs_map` modes: look up only; allocate a hole (zeroed); allocate
+ * for a write of the whole block (unwritten until `tess_fs_written`).
  */
+#define TESS_MAP_READ 0
+
+#define TESS_MAP_WRITE 1
+
+#define TESS_MAP_WHOLE 2
+
 #define TESS_DISK_UP 0
 
 #define TESS_DISK_DOWN 1
@@ -1075,10 +1083,19 @@ int32_t tess_fs_setattr(struct tess_fs *f,
 int32_t tess_fs_map(struct tess_fs *f,
                     uint64_t ino,
                     uint64_t logical,
-                    bool create,
+                    uint32_t create,
                     uint32_t *disk,
                     uint64_t *off,
                     bool *fresh);
+
+/**
+ * The write of a whole block mapped with `TESS_MAP_WHOLE` is done
+ * (`Fs::written`).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_written(struct tess_fs *f, uint64_t ino, uint64_t logical);
 
 /**
  * Preallocate logical blocks `first..first + count` (`fallocate`).

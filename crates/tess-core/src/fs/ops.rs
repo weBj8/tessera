@@ -1449,19 +1449,53 @@ impl Fs {
         logical: u64,
         create: bool,
     ) -> Result<Option<(Loc, bool)>, FsError> {
+        self.map_how(ino, logical, if create { Create::Data } else { Create::No })
+    }
+
+    /// [`Fs::map`] for a write of the whole block: no zeroing, the block
+    /// stays unwritten (reads see zeroes) until [`Fs::written`]. The flag
+    /// returned says whether it is unwritten.
+    pub fn map_whole(&mut self, ino: u64, logical: u64) -> Result<Option<(Loc, bool)>, FsError> {
+        self.map_how(ino, logical, Create::Whole)
+    }
+
+    fn map_how(
+        &mut self,
+        ino: u64,
+        logical: u64,
+        how: Create,
+    ) -> Result<Option<(Loc, bool)>, FsError> {
         self.ready()?;
         self.run(|c| {
             let d = c.inode(ino)?;
             if d.mode & mode::S_IFMT != mode::S_IFREG {
                 return Err(FsError::Inval);
             }
-            let how = if create { Create::Data } else { Create::No };
             match c.bmap(ino, logical, how)? {
+                // `.1`: unwritten, so the caller calls `written` after.
+                Some(m) if how == Create::Whole => Ok(Some((c.loc(m.addr)?, m.unwritten))),
                 // Preallocated, never written: a hole to readers.
                 Some(m) if m.unwritten => Ok(None),
                 Some(m) => Ok(Some((c.loc(m.addr)?, m.new))),
                 None => Ok(None),
             }
+        })
+    }
+
+    /// The write of a whole block mapped by [`Fs::map_whole`] is done:
+    /// readers see it from now on. Nothing for a block that is no longer
+    /// unwritten or no longer there (truncated meanwhile).
+    pub fn written(&mut self, ino: u64, logical: u64) -> Result<(), FsError> {
+        self.ready()?;
+        self.run(|c| {
+            match c.bmap(ino, logical, Create::No)? {
+                // Clears the flag without zeroing.
+                Some(m) if m.unwritten => {
+                    c.bmap(ino, logical, Create::Meta)?;
+                }
+                _ => {}
+            }
+            Ok(())
         })
     }
 

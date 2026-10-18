@@ -173,10 +173,31 @@ pub struct DirBlockRef<'a> {
 
 impl<'a> DirBlockRef<'a> {
     /// Wrap and structurally validate a payload.
+    /// Wrap a payload: its header is checked. Every accessor is bounds
+    /// checked; the entries themselves are checked once, by
+    /// [`DirBlockRef::check`], when the block is read from disk (checking
+    /// them on every access made a lookup cost a decode of every entry).
     pub fn new(p: &'a [u8]) -> Result<Self, FormatError> {
         let v = Self { p };
-        v.validate()?;
+        v.check_header()?;
         Ok(v)
+    }
+
+    /// Check a payload completely: header, slots, order of the entries
+    /// and that they do not overlap.
+    pub fn check(p: &'a [u8]) -> Result<(), FormatError> {
+        Self { p }.validate()
+    }
+
+    fn check_header(&self) -> Result<(), FormatError> {
+        if self.p.len() < PHDR || self.p.len() > usize::from(u16::MAX) + 1 {
+            return Err(FormatError::OutOfRange);
+        }
+        let heap = self.heap();
+        if heap < PHDR + 2 * self.count() || heap > self.p.len() || !heap.is_multiple_of(8) {
+            return Err(FormatError::Inconsistent);
+        }
+        Ok(())
     }
 
     pub fn count(&self) -> usize {
@@ -188,15 +209,9 @@ impl<'a> DirBlockRef<'a> {
     }
 
     fn validate(&self) -> Result<(), FormatError> {
-        if self.p.len() < PHDR || self.p.len() > usize::from(u16::MAX) + 1 {
-            return Err(FormatError::OutOfRange);
-        }
+        self.check_header()?;
         let n = self.count();
         let heap = self.heap();
-        let slots_end = PHDR + 2 * n;
-        if heap < slots_end || heap > self.p.len() || !heap.is_multiple_of(8) {
-            return Err(FormatError::Inconsistent);
-        }
         let mut prev: Option<(u64, u16)> = None;
         let mut used = 0usize;
         for i in 0..n {

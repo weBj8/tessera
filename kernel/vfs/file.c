@@ -25,25 +25,38 @@
 
 #include "../tessera.h"
 
-/* Disk location of the page at file offset `pos`; *disk == 0 for a hole. */
-static int tess_map(struct inode *inode, loff_t pos, bool create, u32 *disk,
-		    u64 *off)
+/*
+ * Disk location of file offset `pos`; *disk == 0 for a hole. `how`:
+ * TESS_MAP_READ, TESS_MAP_WRITE (a hole gets a block, zeroed by TESS_RUN
+ * before we write into it) or TESS_MAP_WHOLE (the caller writes the whole
+ * block: no zeroing; *unwritten says tess_fs_written must follow).
+ */
+static int tess_map_how(struct inode *inode, loff_t pos, u32 how, u32 *disk,
+			u64 *off, bool *unwritten)
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 	u64 bs = s->block_size;
-	bool fresh;
 	int err;
 
-	/* TESS_RUN also zeroes a fresh block before we write into it. */
-	err = tess_meta_begin(s, create ? TESS_MODE_XW : TESS_MODE_RO);
+	err = tess_meta_begin(s, how == TESS_MAP_READ ? TESS_MODE_RO :
+							TESS_MODE_XW);
 	if (err)
 		return err;
-	err = TESS_RUN(s, tess_fs_map(s->fs, inode->i_ino, pos / bs, create,
-				      disk, off, &fresh));
+	err = TESS_RUN(s, tess_fs_map(s->fs, inode->i_ino, pos / bs, how,
+				      disk, off, unwritten));
 	tess_meta_end(s);
 	if (!err && *disk)
 		*off += pos % bs;
 	return err;
+}
+
+static int tess_map(struct inode *inode, loff_t pos, bool create, u32 *disk,
+		    u64 *off)
+{
+	bool fresh;
+
+	return tess_map_how(inode, pos, create ? TESS_MAP_WRITE : TESS_MAP_READ,
+			    disk, off, &fresh);
 }
 
 static int tess_read_page(struct inode *inode, struct folio *folio)
@@ -264,15 +277,20 @@ static int tess_write_folio(struct inode *inode, struct folio *folio)
 }
 
 /*
- * Write `n` folios, contiguous in the file and in one file system block
- * mapped at (`disk`, `off`), with one disk write through `buf` (G29).
+ * Write `n` folios, contiguous in the file and in one file system block,
+ * with one map and one disk write through `buf` (G29). When they cover the
+ * whole block (or all of it up to EOF), a new block is not zeroed first:
+ * it is written whole and stays unwritten until the write is done, so it
+ * goes out once (it went out twice, as zeroes and then the data).
  */
-static int write_batch(struct inode *inode, struct folio **f, int n, u32 disk,
-		       u64 off, void *buf)
+static int write_batch(struct inode *inode, struct folio **f, int n, void *buf)
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 	loff_t size = i_size_read(inode), pos = folio_pos(f[0]);
+	u64 bs = s->block_size, off;
+	bool whole, unwritten = false;
 	size_t len = 0;
+	u32 disk;
 	int i, err;
 
 	for (i = 0; i < n; i++) {
@@ -293,7 +311,24 @@ static int write_batch(struct inode *inode, struct folio **f, int n, u32 disk,
 		}
 		len += fl;
 	}
-	err = tess_disk_rw(s, disk, off, buf, len, true);
+	whole = pos % bs == 0 && len <= bs && (len == bs || pos + len >= size);
+	err = tess_map_how(inode, pos, whole ? TESS_MAP_WHOLE : TESS_MAP_WRITE,
+			   &disk, &off, &unwritten);
+	if (!err && whole && len < bs) {
+		/* Up to EOF: the rest of the block goes out as zeroes. */
+		memset(buf + len, 0, bs - len);
+		len = bs;
+	}
+	if (!err)
+		err = tess_disk_rw(s, disk, off, buf, len, true);
+	if (!err && whole && unwritten) {
+		err = tess_meta_begin(s, TESS_MODE_XW);
+		if (!err) {
+			err = TESS_RUN(s, tess_fs_written(s->fs, inode->i_ino,
+							  pos / bs));
+			tess_meta_end(s);
+		}
+	}
 	for (i = 0; i < n; i++) {
 		if (err)
 			mapping_set_error(inode->i_mapping, err);
@@ -312,10 +347,9 @@ static int tess_writepages(struct address_space *mapping,
 {
 	struct inode *inode = mapping->host;
 	struct tess_sb *s = TESS_SB(inode->i_sb);
-	u64 bs = s->block_size, blk = U64_MAX, off = 0;
+	u64 bs = s->block_size, blk = U64_MAX;
 	struct folio *f[TESS_BATCH], *folio = NULL;
 	void *buf = kvmalloc(bs, GFP_NOFS);
-	u32 disk = 0;
 	int err = 0, n = 0;
 
 	while ((folio = writeback_iter(mapping, wbc, folio, &err))) {
@@ -338,25 +372,17 @@ static int tess_writepages(struct address_space *mapping,
 		fits = n > 0 && pos / bs == blk && n < TESS_BATCH &&
 		       folio_pos(f[n - 1]) + folio_size(f[n - 1]) == pos;
 		if (!fits && n) {
-			e = write_batch(inode, f, n, disk, off, buf);
+			e = write_batch(inode, f, n, buf);
 			if (e)
 				err = e;
 			n = 0;
 		}
-		if (!n) {
-			e = tess_map(inode, pos, true, &disk, &off);
-			if (e) {
-				mapping_set_error(mapping, e);
-				folio_end_writeback(folio);
-				err = e;
-				continue;
-			}
+		if (!n)
 			blk = pos / bs;
-		}
 		f[n++] = folio;
 	}
 	if (n) {
-		int e = write_batch(inode, f, n, disk, off, buf);
+		int e = write_batch(inode, f, n, buf);
 
 		if (e)
 			err = e;

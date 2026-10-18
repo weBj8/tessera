@@ -1,7 +1,8 @@
 //! Tessera on-disk format (architecture §6.1, §7, Appendices H and I).
 //!
 //! This crate is the single definition of every on-disk structure. It is
-//! `no_std`, contains no `unsafe` code and never panics on data-dependent
+//! `no_std`, contains no `unsafe` code but the CRC32C instruction ([`crc`])
+//! and never panics on data-dependent
 //! paths: decoders take byte slices and return `Result`. It is linked into the
 //! kernel module (through `tess-kabi`) and into all userspace tools, so both
 //! sides parse disks with the same code.
