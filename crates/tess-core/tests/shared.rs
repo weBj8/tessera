@@ -40,6 +40,11 @@ struct Cluster {
     revokes: u64,
     /// Every token asked for (want_tok), in order.
     asked: Vec<(TokenKey, Mode)>,
+    /// Disk reads done.
+    reads: u64,
+    /// Grant with every record unit asked for the keys of the next inodes
+    /// (the kernel's token prefetch).
+    prefetch: bool,
 }
 
 impl Cluster {
@@ -59,6 +64,8 @@ impl Cluster {
             failed: BTreeSet::new(),
             revokes: 0,
             asked: Vec::new(),
+            reads: 0,
+            prefetch: false,
         };
         let mut p = MkfsParams::new([0x5a; 16], b"test", [3; 16], n as u32, 1_000_000_000);
         p.journal_bytes = 2 * MB;
@@ -127,6 +134,7 @@ impl Cluster {
                 return;
             };
             if let Some((loc, d)) = self.exec(r) {
+                self.reads += 1;
                 self.nodes[i].as_mut().unwrap().fill(loc, d);
             }
         }
@@ -204,6 +212,14 @@ impl Cluster {
                     self.asked.push((k, m));
                     if !self.acquire(i, k, m) {
                         return Err(FsError::NeedTok);
+                    }
+                    if self.prefetch && matches!(k, TokenKey::InodeRec { .. }) {
+                        let extra = self.nodes[i].as_mut().unwrap().next_inode_keys(20);
+                        for x in extra.into_iter().take(60) {
+                            if self.toks.get(&x).is_none_or(|h| h.keys().all(|n| *n == i)) {
+                                self.acquire(i, x, Mode::Xw);
+                            }
+                        }
                     }
                 }
                 r => return r,
@@ -889,4 +905,25 @@ fn tokens_moved_by_parallel_creates() {
         "1200 creates on 2 nodes: {} revokes, asked {by:?}",
         c.revokes - r0
     );
+}
+
+/// With token prefetch, a node's creates read the record units of new
+/// inodes in batches (the kernel saw one 2 KiB read per unit).
+#[test]
+fn prefetched_creates_read_records_in_batches() {
+    let mut c = Cluster::new(2);
+    c.prefetch = true;
+    c.mount(0);
+    let d = c.create(0, ROOT, "d", mode::S_IFDIR | 0o755).unwrap();
+    for i in 0..10 {
+        c.create(0, d, &format!("w{i}"), mode::S_IFREG | 0o644)
+            .unwrap();
+    }
+    c.reads = 0;
+    for i in 0..400 {
+        c.create(0, d, &format!("f{i}"), mode::S_IFREG | 0o644)
+            .unwrap();
+    }
+    eprintln!("{} reads for 400 creates", c.reads);
+    assert!(c.reads < 120, "{} reads for 400 creates", c.reads);
 }

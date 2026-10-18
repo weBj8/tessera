@@ -27,6 +27,7 @@ struct Disks {
     cut_after: Option<usize>,
     /// Bytes read so far.
     read_bytes: u64,
+    reads: u64,
 }
 
 impl Disks {
@@ -41,6 +42,7 @@ impl Disks {
             labels,
             cut_after: None,
             read_bytes: 0,
+            reads: 0,
         }
     }
 
@@ -146,6 +148,7 @@ impl Disks {
         while let Some(r) = fs.pop_io() {
             if let Some((loc, d)) = self.exec(r) {
                 self.read_bytes += d.len() as u64;
+                self.reads += 1;
                 fs.fill(loc, d);
             }
         }
@@ -2337,4 +2340,26 @@ fn deferred_quota_usage_commits_with_its_operations() {
     assert_eq!(e.used_bytes, 6 * fs.block_size());
     let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(r.clean(), "{:?}", r.problems);
+}
+
+/// Creates in a cold cache read the record units of new inodes in batches,
+/// not one disk read per unit.
+#[test]
+fn creates_read_inode_records_in_batches() {
+    let mut d = Disks::new(&[256 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    for i in 0..300 {
+        create(&mut fs, &mut d, ROOT, &format!("a{i}"), mode::S_IFREG).unwrap();
+    }
+    sync(&mut fs, &mut d);
+    drop(fs);
+    // Cold cache: the inode file block holding the next inodes is mapped.
+    let mut fs = d.mount(id, 0);
+    d.reads = 0;
+    for i in 0..400 {
+        create(&mut fs, &mut d, ROOT, &format!("b{i}"), mode::S_IFREG).unwrap();
+    }
+    eprintln!("{} reads for 400 creates", d.reads);
+    assert!(d.reads < 100, "{} reads for 400 creates", d.reads);
 }
