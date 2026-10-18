@@ -279,7 +279,7 @@ static int tess_write_folio(struct inode *inode, struct folio *folio)
 /*
  * Write `n` folios, contiguous in the file and in one file system block,
  * with one map and one disk write through `buf` (G29). When they cover the
- * whole block (or all of it up to EOF), a new block is not zeroed first:
+ * whole block, a new block is not zeroed first:
  * it is written whole and stays unwritten until the write is done, so it
  * goes out once (it went out twice, as zeroes and then the data).
  */
@@ -311,14 +311,18 @@ static int write_batch(struct inode *inode, struct folio **f, int n, void *buf)
 		}
 		len += fl;
 	}
-	whole = pos % bs == 0 && len <= bs && (len == bs || pos + len >= size);
+	/*
+	 * Whole blocks only. A batch that ends at EOF inside the block must
+	 * not leave it unwritten: the file may grow meanwhile, and another
+	 * writeback of the block's later folios maps it for a partial write,
+	 * which zeroes an unwritten block first, after (or under) this
+	 * write: the chaos test read the start of a block back as zeroes.
+	 * With every folio of the block in this batch, nobody else writes
+	 * the block back until it is written.
+	 */
+	whole = pos % bs == 0 && len == bs;
 	err = tess_map_how(inode, pos, whole ? TESS_MAP_WHOLE : TESS_MAP_WRITE,
 			   &disk, &off, &unwritten);
-	if (!err && whole && len < bs) {
-		/* Up to EOF: the rest of the block goes out as zeroes. */
-		memset(buf + len, 0, bs - len);
-		len = bs;
-	}
 	if (!err)
 		err = tess_disk_rw(s, disk, off, buf, len, true);
 	if (!err && whole && unwritten) {
