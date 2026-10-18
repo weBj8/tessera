@@ -283,9 +283,11 @@ impl Ctx<'_> {
         let b = self.read(loc, bs)?;
         let r = block::open(b, exp)?;
         // Contents checked once per read from disk, like the CRC.
-        if exp.block_type == BlockType::Dir {
-            let pl = b.get(block::payload_range(bs)?).ok_or(FsError::Corrupt)?;
-            tess_format::dir::DirBlockRef::check(pl)?;
+        let pl = b.get(block::payload_range(bs)?).ok_or(FsError::Corrupt)?;
+        match exp.block_type {
+            BlockType::Dir => tess_format::dir::DirBlockRef::check(pl)?,
+            BlockType::Alloc => tess_format::region::SegmentRef::check(pl)?,
+            _ => {}
         }
         self.cache.set_verified(loc);
         Ok(r)

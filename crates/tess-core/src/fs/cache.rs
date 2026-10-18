@@ -39,6 +39,11 @@ struct Unit {
     verified: bool,
     /// Block type for journal images (`BlockType as u16`).
     kind: u16,
+    /// A metadata block changed since its CRC was computed: sealed by
+    /// [`Cache::seal_dirty`] before it is written (a block changed by many
+    /// operations between two commits is checksummed once, not per
+    /// operation).
+    unsealed: bool,
 }
 
 /// A dirty unit handed to the journal writer.
@@ -190,6 +195,7 @@ impl Cache {
                 dirty: false,
                 verified: false,
                 kind: 0,
+                unsealed: false,
             },
         );
         self.fifo.push_back(loc);
@@ -211,8 +217,9 @@ impl Cache {
     }
 
     /// Store a modified unit as dirty.
-    fn put_dirty(&mut self, loc: Loc, data: Vec<u8>, kind: u16) {
+    fn put_dirty(&mut self, loc: Loc, data: Vec<u8>, kind: u16, unsealed: bool) {
         let len = data.len();
+        let was = self.units.get(&loc).is_some_and(|u| u.dirty && u.unsealed);
         let old = self.units.insert(
             loc,
             Unit {
@@ -220,6 +227,7 @@ impl Cache {
                 dirty: true,
                 verified: true,
                 kind,
+                unsealed: unsealed || was,
             },
         );
         if let Some(u) = old {
@@ -249,6 +257,19 @@ impl Cache {
                 kind: u.kind,
                 data: &u.data,
             })
+    }
+
+    /// Compute the CRC of every dirty metadata block changed since it was
+    /// last sealed; before the dirty units are written (journal commit).
+    pub fn seal_dirty(&mut self) {
+        for u in self.units.values_mut() {
+            if u.dirty && u.unsealed {
+                // Only fails for a unit too short to be a block, which
+                // `put_header` already refused.
+                let _ = tess_format::block::reseal(&mut u.data);
+                u.unsealed = false;
+            }
+        }
     }
 
     /// After the dirty units reached their home locations.
@@ -414,13 +435,9 @@ impl Tx {
 
     /// Merge into the cache; returns the side effects to apply.
     pub fn apply(self, cache: &mut Cache) -> Effects {
-        for (loc, (mut data, kind)) in self.w {
-            if self.unsealed.contains(&loc) {
-                // Only fails for a unit too short to be a block, which
-                // `put_header` already refused.
-                let _ = tess_format::block::reseal(&mut data);
-            }
-            cache.put_dirty(loc, data, kind);
+        for (loc, (data, kind)) in self.w {
+            let unsealed = self.unsealed.contains(&loc);
+            cache.put_dirty(loc, data, kind, unsealed);
         }
         Effects {
             zero: self.zero,

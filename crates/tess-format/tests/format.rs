@@ -489,7 +489,7 @@ fn region_segment() {
     assert!(r.is_used(0, 31) && !r.is_used(1, 4));
     // Corrupt counter detected.
     p[24] ^= 1;
-    assert_eq!(SegmentRef::new(&p).err(), Some(FormatError::Inconsistent));
+    assert_eq!(SegmentRef::check(&p).err(), Some(FormatError::Inconsistent));
     assert_eq!(SegmentInfo::max_blocks(4096 - 88, 5), (4096 - 88 - 40) / 4);
 }
 

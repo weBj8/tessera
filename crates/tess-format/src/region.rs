@@ -95,7 +95,21 @@ fn decode_info(p: &[u8]) -> Result<(SegmentInfo, u32, u64), FormatError> {
 
 impl<'a> SegmentRef<'a> {
     /// Decode and verify counters against the bitmap.
+    /// Wrap a payload: its header is checked (every accessor is bounds
+    /// checked). The bitmap is checked against the counters once, by
+    /// [`SegmentRef::check`], when the block is read from disk: counting it
+    /// on every access was a fifth of the CPU time of a sequential write.
     pub fn new(p: &'a [u8]) -> Result<Self, FormatError> {
+        let (info, _, _) = decode_info(p)?;
+        if PHDR + info.bitmap_bytes() > p.len() {
+            return Err(FormatError::Truncated);
+        }
+        Ok(Self { info, p })
+    }
+
+    /// Check a payload completely: counters match the bitmap, the bytes
+    /// after it are zero.
+    pub fn check(p: &'a [u8]) -> Result<(), FormatError> {
         let (info, ff, fs) = decode_info(p)?;
         let s = Self { info, p };
         let (cf, cs) = s.count_free();
@@ -107,7 +121,7 @@ impl<'a> SegmentRef<'a> {
         {
             return Err(FormatError::NonZeroReserved);
         }
-        Ok(s)
+        Ok(())
     }
 
     pub fn info(&self) -> SegmentInfo {

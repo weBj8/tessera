@@ -580,6 +580,7 @@ impl Fs {
         let a = self.desc.as_ref().ok_or(FsError::Stale)?.disk_table.addr[0];
         let mut geo = self.geo.clone().ok_or(FsError::Stale)?;
         let loc = Loc::new(a.disk, geo.byte_off(a)?);
+        let trusted = self.cache.verified(loc);
         let b = self.cache.get(loc, geo.block_size())?;
         let exp = tess_format::block::Expect {
             block_type: BlockType::DiskTab,
@@ -588,7 +589,12 @@ impl Fs {
             owner_gen: 1,
             logical: 0,
         };
-        tess_format::block::open(b, &exp)?;
+        // A table this node changed is not sealed until the next commit.
+        if trusted {
+            tess_format::block::open_trusted(b, &exp)?;
+        } else {
+            tess_format::block::open(b, &exp)?;
+        }
         let pl = b
             .get(tess_format::block::payload_range(geo.block_size())?)
             .ok_or(FsError::Corrupt)?;
@@ -619,6 +625,7 @@ impl Fs {
         // The pool table.
         let a = self.desc.as_ref().ok_or(FsError::Stale)?.pool_table.addr[0];
         let loc = Loc::new(a.disk, geo.byte_off(a)?);
+        let trusted = self.cache.verified(loc);
         let b = self.cache.get(loc, geo.block_size())?;
         let exp = tess_format::block::Expect {
             block_type: BlockType::PoolTab,
@@ -627,7 +634,12 @@ impl Fs {
             owner_gen: 1,
             logical: 0,
         };
-        tess_format::block::open(b, &exp)?;
+        // A table this node changed is not sealed until the next commit.
+        if trusted {
+            tess_format::block::open_trusted(b, &exp)?;
+        } else {
+            tess_format::block::open(b, &exp)?;
+        }
         let pl = b
             .get(tess_format::block::payload_range(geo.block_size())?)
             .ok_or(FsError::Corrupt)?;
@@ -1735,6 +1747,7 @@ impl Fs {
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
         let j = self.jnl.as_mut().ok_or(FsError::Stale)?;
         let dirty = self.cache.dirty_bytes() as u64;
+        self.cache.seal_dirty();
         let ios = j.commit(geo, self.cache.dirty())?;
         self.queue.extend(ios);
         self.cache.mark_all_clean();
