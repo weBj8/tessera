@@ -2265,3 +2265,30 @@ fn whole_block_writes_stay_unwritten_until_done() {
         .unwrap();
     assert!(!u);
 }
+
+/// Inode lookups go through a cached inode file map; it never hands out
+/// a block the inode file no longer maps (a grow in an operation that
+/// fails, a remount).
+#[test]
+fn inode_file_map_cache_follows_changes() {
+    let mut d = Disks::new(&[256 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let mut files = Vec::new();
+    // Enough inodes to grow the inode file several times.
+    for i in 0..600 {
+        files.push(create(&mut fs, &mut d, ROOT, &format!("f{i}"), mode::S_IFREG).unwrap());
+    }
+    for (i, f) in files.iter().enumerate() {
+        let a = drive(&mut fs, &mut d, |x| x.getattr(*f)).unwrap();
+        assert_eq!(a.ino, *f, "file {i}");
+    }
+    sync(&mut fs, &mut d);
+    drop(fs);
+    let mut fs = d.mount(id, 0);
+    for f in &files {
+        drive(&mut fs, &mut d, |x| x.getattr(*f)).unwrap();
+    }
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+}

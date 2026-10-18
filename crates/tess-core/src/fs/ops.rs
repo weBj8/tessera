@@ -846,6 +846,7 @@ impl Fs {
             snap_recs: Vec::new(),
             snap_dead: Vec::new(),
             tx: Tx::default(),
+            ifile_changed: false,
         };
         let mut r = f(&mut c).and_then(|v| c.snap_flush().map(|()| v));
         let tx = c.tx;

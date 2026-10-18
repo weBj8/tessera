@@ -153,6 +153,9 @@ pub(crate) struct Ctx<'a> {
     pub snap_recs: Vec<(u64, Vec<u8>)>,
     pub snap_dead: Vec<(DiskAddr, u64)>,
     pub tx: Tx,
+    /// This operation changed an inode file pointer: what it maps is not
+    /// committed, so it does not go into the cache's inode file map.
+    pub ifile_changed: bool,
 }
 
 /// Whether the blocks owned by `ino` can change after mkfs. The other
@@ -390,12 +393,27 @@ impl Ctx<'_> {
             return Err(FsError::Stale);
         }
         let ipb = self.geo.inodes_per_block();
+        let lb = ino / ipb;
         let block = if ino < ipb {
             self.geo.ifile_root
+        } else if let Some(a) = self.cache.ifile.get(&lb).copied() {
+            // Mapped under the token, which is still held.
+            self.need(
+                TokenKey::InodeObj {
+                    ino: sysino::INODE_FILE,
+                },
+                Mode::Ro,
+            )?;
+            a
         } else {
-            self.bmap(sysino::INODE_FILE, ino / ipb, Create::No)?
+            let a = self
+                .bmap(sysino::INODE_FILE, lb, Create::No)?
                 .ok_or(FsError::Stale)?
-                .addr
+                .addr;
+            if !self.ifile_changed && self.view.is_none() {
+                self.cache.ifile.insert(lb, a);
+            }
+            a
         };
         let byte = (ino % ipb) * isz;
         let sub = self.geo.sub_size();
@@ -491,6 +509,10 @@ impl Ctx<'_> {
 
     /// Write a block pointer into the inode tail.
     pub fn set_tail_ptr(&mut self, ino: u64, i: usize, p: &BlockPtr) -> Result<(), FsError> {
+        if ino == sysino::INODE_FILE {
+            self.ifile_changed = true;
+            self.cache.ifile.clear();
+        }
         let d = self.inode(ino)?;
         let rec = self.rec_mut(ino)?;
         inode::set_tail_ptr(rec, d.xattr_len, i, p)?;

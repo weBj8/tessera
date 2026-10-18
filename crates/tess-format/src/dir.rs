@@ -340,7 +340,11 @@ impl<'a> DirBlock<'a> {
 
     /// Whether an entry with `name_len` fits (possibly after compaction).
     pub fn fits(&self, name_len: usize) -> bool {
-        self.as_ref().free_bytes() >= entry_size(name_len) + 2
+        let v = self.as_ref();
+        let need = entry_size(name_len) + 2;
+        // The gap between slots and heap is enough without compaction;
+        // else count every entry (free space after compaction).
+        v.heap().saturating_sub(PHDR + 2 * v.count()) >= need || v.free_bytes() >= need
     }
 
     /// Insert a new name. Fails with `Exists` or `NoSpace`.

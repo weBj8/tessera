@@ -54,6 +54,12 @@ pub struct Dirty<'a> {
 }
 
 pub struct Cache {
+    /// Inode file block → disk address, as mapped while this node held
+    /// the inode file's token (`InodeObj { ino: INODE_FILE }`); every
+    /// inode lookup walked the inode file's block map (a fifth of a
+    /// create's CPU time). Forgotten when that token goes, when the cache
+    /// is dropped, and when this node changes an inode file pointer.
+    pub ifile: BTreeMap<u64, tess_format::addr::DiskAddr>,
     units: BTreeMap<Loc, Unit>,
     /// Reads requested by failed operations: loc → length.
     wanted: BTreeMap<Loc, u32>,
@@ -70,6 +76,7 @@ pub struct Cache {
 impl Cache {
     pub fn new(cap: usize) -> Self {
         Self {
+            ifile: BTreeMap::new(),
             loc_key: BTreeMap::new(),
             tags: BTreeMap::new(),
             units: BTreeMap::new(),
@@ -123,6 +130,13 @@ impl Cache {
     /// nothing dropped) if one of them is dirty: changes must be made
     /// durable before a token is given up.
     pub fn drop_key(&mut self, key: &TokenKey) -> Result<(), FsError> {
+        if *key
+            == (TokenKey::InodeObj {
+                ino: crate::fs::geo::sysino::INODE_FILE,
+            })
+        {
+            self.ifile.clear();
+        }
         let Some(locs) = self.tags.get(key) else {
             return Ok(());
         };
@@ -312,6 +326,7 @@ impl Cache {
     /// Forget everything, dirty units too (forced shutdown: they are lost,
     /// journal replay restores the last commit).
     pub fn drop_all(&mut self) {
+        self.ifile.clear();
         self.units.clear();
         self.bytes = 0;
         self.dirty_bytes = 0;
@@ -320,6 +335,7 @@ impl Cache {
     }
 
     pub fn drop_clean(&mut self) {
+        self.ifile.clear();
         let mut bytes = 0;
         self.units.retain(|_, u| {
             if u.dirty {

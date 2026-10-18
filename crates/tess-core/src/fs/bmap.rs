@@ -81,6 +81,10 @@ impl Ctx<'_> {
     }
 
     fn set_ptr(&mut self, ino: u64, gen_: u32, at: Parent, p: &BlockPtr) -> Result<(), FsError> {
+        if ino == super::geo::sysino::INODE_FILE {
+            self.ifile_changed = true;
+            self.cache.ifile.clear();
+        }
         match at {
             Parent::Tail(i) => self.set_tail_ptr(ino, i, p),
             Parent::Ind {
