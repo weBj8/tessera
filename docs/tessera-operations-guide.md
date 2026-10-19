@@ -167,6 +167,20 @@ tess fs scrub fs1             # reads every used block of every copy; exit statu
 tess fs scrub fs1 --repair    # rewrites unreadable or differing copies from the first good one
 ```
 
+Block copies of file data (GPFS replication): each data block has 1 to 3
+copies on disks of different failure groups (`--fg` of `tess nsd create`).
+Metadata has one copy: keep it on mirrored disks, or on disks that stay up.
+
+```sh
+tess fs create fs5 --nsd m1:metadataOnly --nsd a1:dataOnly --nsd b1:dataOnly --copies 2 --max-copies 3
+tess fs set-copies fs5 3            # default for new files, and a job copies every existing file
+tess file set-copies /mnt/fs5/big 1 # one file (mmchattr -r)
+tess file copies /mnt/fs5/big
+tess fs restripe fs5 --replicate    # every block gets its file's count again
+tess nsd stop a1                    # its copies are skipped; reads use the others
+tess nsd start a1                   # a job rewrites its copies and adds missing ones, then it is up
+```
+
 Change the number of mirrors of every disk, mounted and in use (1 to 3):
 
 ```sh
