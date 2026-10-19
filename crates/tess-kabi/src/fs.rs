@@ -3896,7 +3896,8 @@ pub unsafe extern "C" fn tess_job_step_parse(
     if n.len() > cap
         || name.is_null()
         || q.is_null()
-        || move_sel(u32::from(r.kind), r.arg).is_none()
+        || (move_sel(u32::from(r.kind), r.arg).is_none()
+            && u32::from(r.kind) != TESS_JOB_REPLICATE_META)
     {
         return TESS_EINVAL;
     }
