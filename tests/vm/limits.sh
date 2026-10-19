@@ -17,8 +17,9 @@
 #
 # The disk caps are cgroup v2 io.max entries for each VM's data and scratch
 # zvols (the VMs' QEMU processes run in incus.service): both bandwidth and
-# IOPS, per direction. They go away when a zvol's device number changes
-# (the VM restarted): `apply` again (bench.sh does it every run).
+# IOPS, per direction. A VM's start re-attaches its zvols, which drops
+# their entries: `apply` again after any restart (bench.sh does before
+# every case).
 #
 # Defaults model a node with a good SATA SSD and a 10 GbE link; set them
 # with LIMIT_RBPS, LIMIT_WBPS (bytes/s, K/M/G suffixes), LIMIT_RIOPS,
@@ -88,9 +89,6 @@ apply() {
 	[ -w "$CG/io.max" ] || { echo "no $CG/io.max" >&2; exit 1; }
 	for i in "${!VMS[@]}"; do
 		v=${VMS[i]}
-		for d in $(devs "$v"); do
-			echo "$d rbps=$(bytes "$RBPS") wbps=$(bytes "$WBPS") riops=$RIOPS wiops=$WIOPS" >"$CG/io.max"
-		done
 		incus config device override "$v" eth0 >/dev/null 2>&1 || true
 		incus config device set "$v" eth0 limits.ingress="$NET" limits.egress="$NET"
 		if [ "$(incus config get "$v" limits.cpu)" != "${CPUS[i]}" ] ||
@@ -102,6 +100,12 @@ apply() {
 			incus start "$v"
 			until incus exec -T "$v" -- true </dev/null 2>/dev/null; do sleep 2; done
 		fi
+		# After any restart: a VM's start re-attaches its disks, which
+		# drops their io.max entries (so does every power cut, restart
+		# or stop of a VM: apply again after one).
+		for d in $(devs "$v"); do
+			echo "$d rbps=$(bytes "$RBPS") wbps=$(bytes "$WBPS") riops=$RIOPS wiops=$WIOPS" >"$CG/io.max"
+		done
 	done
 	show
 }

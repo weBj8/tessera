@@ -133,6 +133,7 @@ case_xfs() {
 	local v=${VMS[0]} d
 	d=$(data_disk "$v")
 	"$ROOT/tests/vm/harness.sh" up >/dev/null
+	relimit
 	log "xfs: mkfs.xfs on $v's data disk"
 	vm "$v" "umount $M 2>/dev/null; wipefs -qa $d; mkfs.xfs -qf $d && mkdir -p $M && mount $d $M"
 	single_node xfs
@@ -142,6 +143,7 @@ case_xfs() {
 case_tess1() {
 	local v=${VMS[0]}
 	"$ROOT/tests/vm/harness.sh" up >/dev/null
+	relimit
 	"$ROOT/tests/vm/harness.sh" check >/dev/null
 	log "tess1: tessera on $v's data disk"
 	vm "$v" "tess nsd create d1 --device $(data_disk "$v") --force >/dev/null
@@ -220,6 +222,7 @@ multi_node() {
 case_tess3() {
 	local i r
 	"$ROOT/tests/vm/harness.sh" up >/dev/null
+	relimit
 	"$ROOT/tests/vm/harness.sh" check >/dev/null
 	log "tess3: tessera striped over three data disks, mounted on every VM"
 	for i in "${!VMS[@]}"; do
@@ -261,6 +264,12 @@ case_ceph3() {
 	"$ROOT/tests/vm/ceph.sh" umount "${VMS[@]}"
 }
 
+# Disk caps again: `harness.sh up` restarts a VM whose module is stuck,
+# and a restart drops its caps.
+relimit() {
+	[ "${BENCH_LIMITS:-1}" = 0 ] || "$ROOT/tests/vm/limits.sh" apply >/dev/null
+}
+
 table() {
 	python3 - "$OUT/results.txt" <<'PY'
 import sys
@@ -299,6 +308,13 @@ else
 fi
 for c in "${@:-xfs tess1 tess3}"; do
 	for k in $c; do
+		# A VM restart (harness up, a stuck module) drops its disk caps.
+		if [ "${BENCH_LIMITS:-1}" != 0 ]; then
+			case $k in
+			ceph*) LIMIT_VMS="${CEPH_VMS[*]}" "$ROOT/tests/vm/limits.sh" apply >/dev/null ;;
+			*) "$ROOT/tests/vm/limits.sh" apply >/dev/null ;;
+			esac
+		fi
 		"case_$k"
 	done
 done
