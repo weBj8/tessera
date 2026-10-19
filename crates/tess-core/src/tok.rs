@@ -454,7 +454,19 @@ struct Held {
     /// Granted and not used yet: a revoke waits a moment so the requester
     /// that asked for it gets to use it once (anti-livelock).
     fresh: bool,
+    /// A contended token (taken from or shared with another node) is kept
+    /// until then (ms on the caller's clock) before a revoke proceeds, so
+    /// a node working in a directory others work in too does a batch of
+    /// operations per handoff, not one (a handoff costs a commit and a
+    /// checkpoint).
+    hold_until_ms: u64,
+    /// Revoked to a lower mode once (contended).
+    revoked: bool,
 }
+
+/// How long a contended token is kept after it is granted (ms): a batch
+/// of operations per handoff. The kernel forces a revoke after 100 ms.
+pub const HOLD_MS: u64 = 50;
 
 /// Result of [`TokClient::pin`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -586,6 +598,14 @@ impl TokClient {
 
     /// A grant arrived. Grants never lower a held mode.
     pub fn granted(&mut self, key: TokenKey, mode: Mode, seq: u64) {
+        self.granted_at(key, mode, seq, 0);
+    }
+
+    /// [`TokClient::granted`] at `now_ms` (non-zero): a token this node had
+    /// to give up before (or lower) is kept [`HOLD_MS`] before a revoke.
+    pub fn granted_at(&mut self, key: TokenKey, mode: Mode, seq: u64, now_ms: u64) {
+        let contended =
+            self.given_up.contains_key(&key) || self.toks.get(&key).is_some_and(|h| h.revoked);
         if let Some(g) = self.given_up.get(&key).copied() {
             if seq <= g {
                 // A reply older than a grant already given up.
@@ -600,12 +620,17 @@ impl TokClient {
             xpins: 0,
             revoking: false,
             fresh: false,
+            hold_until_ms: 0,
+            revoked: false,
         });
         if seq >= e.seq {
             e.mode = mode;
             e.seq = seq;
             e.fresh = true;
             self.fresh.insert(key);
+            if contended && now_ms != 0 {
+                e.hold_until_ms = now_ms + HOLD_MS;
+            }
         }
     }
 
@@ -641,9 +666,20 @@ impl TokClient {
 
     /// Start handling a revoke of `key`. `force` skips the post-grant grace.
     pub fn begin_revoke(&mut self, key: &TokenKey, force: bool) -> Revoke {
+        self.begin_revoke_at(key, force, 0)
+    }
+
+    /// [`TokClient::begin_revoke`] at `now_ms`: waits while a contended
+    /// token is held (unless `force`).
+    pub fn begin_revoke_at(&mut self, key: &TokenKey, force: bool, now_ms: u64) -> Revoke {
         match self.toks.get_mut(key) {
             None => Revoke::Proceed { held: Mode::Nl },
-            Some(h) if h.pins > 0 || (h.fresh && !force) => Revoke::Wait,
+            Some(h)
+                if h.pins > 0
+                    || (!force && (h.fresh || (now_ms != 0 && h.hold_until_ms > now_ms))) =>
+            {
+                Revoke::Wait
+            }
             Some(h) => {
                 h.revoking = true;
                 Revoke::Proceed { held: h.mode }
@@ -676,7 +712,9 @@ impl TokClient {
                 h.revoking = false;
                 if !covers(kept, h.mode) {
                     h.mode = kept;
+                    h.revoked = true;
                 }
+                h.hold_until_ms = 0;
                 let s = h.seq;
                 if h.mode == Mode::Nl && h.pins == 0 {
                     self.toks.remove(&key);
@@ -1105,6 +1143,51 @@ mod tests {
             ts.acquire(FS, 2, &b).results[0],
             TokResult::Granted { .. }
         ));
+    }
+
+    /// A token this node had to give up is kept a while when it comes
+    /// back (a batch per handoff); a first grant is not held.
+    #[test]
+    fn contended_tokens_are_held_a_while() {
+        let k = TokenKey::InodeObj { ino: 9 };
+        let mut c = TokClient::new();
+        c.granted_at(k, Mode::Xw, 1, 1000);
+        c.used(|_| true);
+        assert_eq!(
+            c.begin_revoke_at(&k, false, 1001),
+            Revoke::Proceed { held: Mode::Xw }
+        );
+        c.end_revoke(1, k, Mode::Nl);
+        // Back again: held HOLD_MS.
+        c.granted_at(k, Mode::Xw, 2, 2000);
+        c.used(|_| true);
+        assert_eq!(
+            c.begin_revoke_at(&k, false, 2000 + HOLD_MS - 1),
+            Revoke::Wait
+        );
+        assert_eq!(
+            c.begin_revoke_at(&k, true, 2001),
+            Revoke::Proceed { held: Mode::Xw }
+        );
+        c.end_revoke(2, k, Mode::Ro);
+        // Lowered, then raised again: held too.
+        c.granted_at(k, Mode::Xw, 3, 3000);
+        c.used(|_| true);
+        assert_eq!(c.begin_revoke_at(&k, false, 3010), Revoke::Wait);
+        assert_eq!(
+            c.begin_revoke_at(&k, false, 3000 + HOLD_MS),
+            Revoke::Proceed { held: Mode::Xw }
+        );
+        // Without a clock nothing is held.
+        let mut d = TokClient::new();
+        d.granted(k, Mode::Xw, 1);
+        d.end_revoke(1, k, Mode::Nl);
+        d.granted(k, Mode::Xw, 2);
+        d.used(|_| true);
+        assert_eq!(
+            d.begin_revoke(&k, false),
+            Revoke::Proceed { held: Mode::Xw }
+        );
     }
 
     /// A writer revoking readers keeps them from taking the key straight

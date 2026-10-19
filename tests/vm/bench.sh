@@ -165,6 +165,10 @@ parallel() {
 
 p_seqwrite() { fio_run "$1" seqwrite --filename=$M/seq.$2 --rw=write --bs=1M --size="$SIZE" --end_fsync=1; }
 p_seqread() { fio_run "$1" seqread --filename=$M/seq.$2 --rw=read --bs=1M --size="$SIZE"; }
+p_randwrite() {
+	fio_run "$1" randwrite --filename=$M/seq.$2 --rw=randwrite --bs=4k --size="$SIZE" \
+		--fsync=32 --time_based --runtime="$SECS"
+}
 p_randread() {
 	fio_run "$1" randread --filename=$M/seq.$2 --rw=randread --bs=4k --size="$SIZE" \
 		--numjobs=4 --time_based --runtime="$SECS" --group_reporting
@@ -194,6 +198,9 @@ multi_node() {
 	log "$c: random 4 KiB reads, 4 threads per node, cold cache"
 	r=$(parallel p_randread | sum 2)
 	result $c rand-read-4k "$r" IOPS
+	log "$c: random 4 KiB writes, fsync every 32, each node its own file"
+	r=$(parallel p_randwrite | sum 2)
+	result $c rand-write-4k "$r" IOPS
 	vm "${VMS[0]}" "rm -f $M/seq.*"
 	log "$c: metadata, each node in its own directory"
 	r=$(parallel p_meta_private)

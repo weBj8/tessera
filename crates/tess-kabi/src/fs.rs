@@ -2380,11 +2380,12 @@ pub unsafe extern "C" fn tess_fs_tok_granted(
     ino: u64,
     got: u32,
     seq: u64,
+    now_ms: u64,
 ) {
     // SAFETY: caller contract.
     let Some(f) = (unsafe { fs(f) }) else { return };
     if let (Some(k), Some(m)) = (key(key_type, ino), mode(got)) {
-        f.tok.granted(k, m, seq);
+        f.tok.granted_at(k, m, seq, now_ms);
         if key_is_meta(key_type)
             && let Some(x) = f.fs.as_mut()
         {
@@ -2475,12 +2476,13 @@ pub unsafe extern "C" fn tess_fs_tok_begin_revoke(
     key_type: u32,
     ino: u64,
     force: bool,
+    now_ms: u64,
 ) -> i32 {
     // SAFETY: caller contract.
     let (Some(f), Some(k)) = (unsafe { fs(f) }, key(key_type, ino)) else {
         return TESS_EINVAL;
     };
-    match f.tok.begin_revoke(&k, force) {
+    match f.tok.begin_revoke_at(&k, force, now_ms) {
         Revoke::Wait => -1,
         Revoke::Proceed { held } => mode_c(held) as i32,
     }

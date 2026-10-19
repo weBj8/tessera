@@ -113,7 +113,8 @@ int tess_tok_get_with(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
 		if (x)
 			x->n = 0;	/* asked once */
 		if (!err)
-			tess_fs_tok_granted(s->fs, key_type, ino, got, seq);
+			tess_fs_tok_granted(s->fs, key_type, ino, got, seq,
+				    tess_now_ms());
 		tess_unlock(s);
 		if (err)
 			return err;
@@ -146,7 +147,8 @@ int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 		if (err)
 			return err;
 		tess_lock(s);
-		tess_fs_tok_granted(s->fs, key_type, ino, got, seq);
+		tess_fs_tok_granted(s->fs, key_type, ino, got, seq,
+				    tess_now_ms());
 		tess_unlock(s);
 	}
 }
@@ -227,7 +229,8 @@ static int tok_fetch(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 	tok_install_extras(s, x);
 	kfree(x);
 	if (!err)
-		tess_fs_tok_granted(s->fs, key_type, ino, got, seq);
+		tess_fs_tok_granted(s->fs, key_type, ino, got, seq,
+				    tess_now_ms());
 	return err;
 }
 
@@ -411,7 +414,8 @@ static u32 begin_revoke(struct tess_sb *s, u32 key_type, u64 ino)
 		int r;
 
 		tess_lock(s);
-		r = tess_fs_tok_begin_revoke(s->fs, key_type, ino, force);
+		r = tess_fs_tok_begin_revoke(s->fs, key_type, ino, force,
+					      tess_now_ms());
 		if (r >= 0)
 			return r;
 		tess_unlock(s);

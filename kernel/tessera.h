@@ -365,6 +365,12 @@ static inline struct tess_ts tess_now(void)
 
 /* vfs/tok.c: tokens of a mount (§8). Get/put pin a token in at least
  * `mode`, acquiring it first; no lock may be held. */
+/* Milliseconds for token hold windows (never 0). */
+static inline u64 tess_now_ms(void)
+{
+	return div_u64(ktime_get_ns(), NSEC_PER_MSEC) + 1;
+}
+
 int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode);
 struct tess_tok_extra;
 int tess_tok_get_with(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,

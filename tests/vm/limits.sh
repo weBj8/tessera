@@ -69,6 +69,20 @@ devs() {
 	done
 }
 
+# pinned VM CPUS: VM's QEMU has a thread pinned to each CPU of CPUS (its
+# vCPUs; unpinned threads may run anywhere).
+pinned() {
+	local p t a n=0 want=",$2,"
+	p=$(pgrep -f "qemu-system.* -name $1 " | head -n 1)
+	[ -n "$p" ] || return 1
+	for t in /proc/"$p"/task/*; do
+		a=$(taskset -cp "${t##*/}" 2>/dev/null | awk '{print $NF}')
+		case $a in *[,-]*) continue ;; esac
+		case $want in *",$a,"*) n=$((n + 1)) ;; esac
+	done
+	[ "$n" -ge "$(echo "$2" | tr ',' '\n' | wc -l)" ]
+}
+
 apply() {
 	local i v d
 	[ -w "$CG/io.max" ] || { echo "no $CG/io.max" >&2; exit 1; }
@@ -79,11 +93,14 @@ apply() {
 		done
 		incus config device override "$v" eth0 >/dev/null 2>&1 || true
 		incus config device set "$v" eth0 limits.ingress="$NET" limits.egress="$NET"
-		if [ "$(incus config get "$v" limits.cpu)" != "${CPUS[i]}" ]; then
-			# A running VM may refuse a new pinning: then at its next
-			# start (stop it first).
-			incus config set "$v" limits.cpu="${CPUS[i]}" ||
-				echo "$v: stop it to pin CPUs ${CPUS[i]}" >&2
+		if [ "$(incus config get "$v" limits.cpu)" != "${CPUS[i]}" ] ||
+			! pinned "$v" "${CPUS[i]}"; then
+			# A running VM takes a new pinning at its next start.
+			echo "$v: pinning CPUs ${CPUS[i]} (restarting it)" >&2
+			incus stop --force "$v" 2>/dev/null || true
+			incus config set "$v" limits.cpu="${CPUS[i]}"
+			incus start "$v"
+			until incus exec -T "$v" -- true </dev/null 2>/dev/null; do sleep 2; done
 		fi
 	done
 	show
@@ -107,7 +124,10 @@ show() {
 	echo "io.max ($CG):"
 	sed 's/^/  /' "$CG/io.max"
 	for v in "${VMS[@]}"; do
-		echo "$v: disks $(devs "$v" | tr '\n' ' ')cpu $(incus config get "$v" limits.cpu --expanded 2>/dev/null || incus config get "$v" limits.cpu)" \
+		local c
+		c=$(incus config get "$v" limits.cpu --expanded 2>/dev/null || incus config get "$v" limits.cpu)
+		pinned "$v" "$c" && c="$c (pinned)"
+		echo "$v: disks $(devs "$v" | tr '\n' ' ')cpu $c" \
 			"net in $(incus config device get "$v" eth0 limits.ingress 2>/dev/null || echo -) out $(incus config device get "$v" eth0 limits.egress 2>/dev/null || echo -)"
 	done
 }

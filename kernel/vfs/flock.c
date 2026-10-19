@@ -64,7 +64,7 @@ int tess_pin_held(struct tess_sb *s, u32 kt, u64 ino, u32 mode, bool wait)
 						    mode, &got, &seq);
 			if (!err) {
 				tess_lock(s);
-				tess_fs_tok_granted(s->fs, kt, ino, got, seq);
+				tess_fs_tok_granted(s->fs, kt, ino, got, seq, 0);
 				tess_unlock(s);
 				continue;
 			}
@@ -151,7 +151,7 @@ void tess_flock_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 		tess_fs_tok_seq(s->fs, kt, q->key_ino, seq);
 		return;
 	}
-	if (tess_fs_tok_begin_revoke(s->fs, kt, q->key_ino, true) < 0) {
+	if (tess_fs_tok_begin_revoke(s->fs, kt, q->key_ino, true, 0) < 0) {
 		*kept = held;
 		tess_fs_tok_seq(s->fs, kt, q->key_ino, seq);
 		return;

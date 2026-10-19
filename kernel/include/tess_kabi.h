@@ -1481,7 +1481,8 @@ void tess_fs_tok_granted(struct tess_fs *f,
                          uint32_t key_type,
                          uint64_t ino,
                          uint32_t got,
-                         uint64_t seq);
+                         uint64_t seq,
+                         uint64_t now_ms);
 
 /**
  * A token granted along with another (`tess_node_tok_extras`): cached
@@ -1521,7 +1522,11 @@ uint32_t tess_fs_tok_prefetch(struct tess_fs *f,
  * # Safety
  * `f` must be live.
  */
-int32_t tess_fs_tok_begin_revoke(struct tess_fs *f, uint32_t key_type, uint64_t ino, bool force);
+int32_t tess_fs_tok_begin_revoke(struct tess_fs *f,
+                                 uint32_t key_type,
+                                 uint64_t ino,
+                                 bool force,
+                                 uint64_t now_ms);
 
 /**
  * Finish a revoke keeping `kept`; writes the grant seq to answer with.
