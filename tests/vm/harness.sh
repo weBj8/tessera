@@ -110,6 +110,13 @@ check_header() {
 }
 
 deploy() {
+	# A failed chaos run may have left a VM paused (frozen): resume it.
+	local fv
+	for fv in "${VMS[@]}"; do
+		if ssh "$HOST" "incus list $fv -c s -f csv" | grep -q FROZEN; then
+			ssh "$HOST" "incus start $fv"
+		fi
+	done
 	local v
 	check_header
 	log "packing source"
