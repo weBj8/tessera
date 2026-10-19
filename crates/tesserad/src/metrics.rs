@@ -306,6 +306,7 @@ mod tests {
             lease_left_ns: 2_500_000_000,
             rpc_calls: 10,
             rpc_errors: 1,
+            failing: Vec::new(),
             mounts: vec![MountMetrics {
                 fs_name: Bytes(b"fs\"3".to_vec()),
                 read_ops: 4,

@@ -273,6 +273,46 @@ fn mounted_fs() -> Vec<String> {
     v
 }
 
+/// Disk failures (§6.4, GPFS: a disk with I/O errors is stopped): the
+/// module reports NSDs whose I/O failed with a device error; each one that
+/// is still up in the configuration is declared down, so every node stops
+/// using it: its block copies are skipped and marked stale, mirrors carry
+/// on. `tess nsd start` brings it back (repair, resync).
+fn failing_loop(socket: std::path::PathBuf) {
+    let client = crate::api::Client::new(socket).retry_for(Duration::from_secs(5));
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let Ok(m) = crate::genl::Module::open().and_then(|m| m.metrics()) else {
+            continue;
+        };
+        if m.failing.is_empty() {
+            continue;
+        }
+        let r = client.update(|c| {
+            let mut n = Vec::new();
+            for d in c.nsds.iter_mut() {
+                let failing =
+                    crate::config::parse_hex16(&d.id).is_ok_and(|id| m.failing.contains(&id));
+                if d.state == crate::config::NsdState::Up && failing {
+                    d.state = crate::config::NsdState::Down;
+                    n.push(d.name.clone());
+                }
+            }
+            if n.is_empty() {
+                return Err("nothing to do".into());
+            }
+            Ok(n)
+        });
+        if let Ok((names, c)) = r {
+            eprintln!(
+                "tesserad: NSD {} failing (I/O errors): declared down, epoch {}",
+                names.join(" "),
+                c.cluster.epoch
+            );
+        }
+    }
+}
+
 /// Job worker (§19.3): while a job runs on a file system mounted here,
 /// claim its chunks from the config store, run them in the module and
 /// report back. Chunk work is idempotent: a chunk of a node that failed
@@ -451,6 +491,8 @@ pub fn run(o: Opts) -> io::Result<()> {
         std::thread::spawn(move || module_loop(w, tx));
         let (w, sock) = (watch.clone(), o.socket.clone());
         std::thread::spawn(move || job_loop(w, sock));
+        let sock = o.socket.clone();
+        std::thread::spawn(move || failing_loop(sock));
         if o.metrics_port != 0 {
             let addr = std::net::SocketAddr::from((o.metrics_addr, o.metrics_port));
             let access = o.metrics_access.clone();

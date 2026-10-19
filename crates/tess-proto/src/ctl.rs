@@ -202,6 +202,9 @@ pub struct Metrics {
     pub rpc_calls: u64,
     pub rpc_errors: u64,
     pub mounts: Vec<MountMetrics>,
+    /// NSDs whose I/O failed with a device error in the last seconds
+    /// (§6.4): tesserad declares them down.
+    pub failing: Vec<[u8; 16]>,
 }
 
 /// Upper bound on disks of one file system in a mount request.

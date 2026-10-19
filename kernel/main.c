@@ -326,6 +326,7 @@ static int __init tessera_init(void)
 	int err;
 
 	mutex_init(&tm.lock);
+	spin_lock_init(&tm.failing_lock);
 	INIT_LIST_HEAD(&tm.conns);
 	INIT_LIST_HEAD(&tm.calls);
 	atomic64_set(&tm.next_cookie, 0);

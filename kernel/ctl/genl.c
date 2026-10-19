@@ -845,6 +845,18 @@ static int tess_metrics_cmd(struct sk_buff *skb, struct genl_info *info)
 		tess_unlock(s);
 	}
 	mutex_unlock(&tm.mounts_lock);
+	{
+		unsigned long t = jiffies;
+		int i;
+
+		spin_lock(&tm.failing_lock);
+		for (i = 0; i < TESS_FAILING_MAX; i++)
+			if (tm.failing_at[i] &&
+			    !time_after(t, tm.failing_at[i] +
+					   msecs_to_jiffies(TESS_FAILING_MS)))
+				tess_metrics_failing(m, tm.failing[i]);
+		spin_unlock(&tm.failing_lock);
+	}
 	n = tess_metrics_finish(m, buf, TESS_STATUS_MAX);
 	if (n < 0) {
 		err = n;

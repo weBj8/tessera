@@ -1638,6 +1638,10 @@ impl Fs {
         self.ready()?;
         self.run(|c| {
             for m in moved {
+                if m.how == move_how::LOST {
+                    c.free_range(ino, m.logical, m.logical + 1)?;
+                    continue;
+                }
                 let to_a = c.geo.addr_of(m.to.disk, m.to.off)?;
                 let slot = usize::from(m.slot);
                 let bit = 1u16 << slot;
@@ -1654,9 +1658,12 @@ impl Fs {
                 }
                 let from_a = c.geo.addr_of(m.from.disk, m.from.off)?;
                 let mut freed = None;
+                let down = c.alloc.down.clone();
                 let old = c.remap(ino, m.logical, |p| {
                     let mut n = *p;
-                    let stale = p.is_stale(slot);
+                    // Moved with another copy's data.
+                    let stale = p.is_stale(slot)
+                        || p.addr.get(slot).is_some_and(|a| down.contains(&a.disk));
                     let s = n.addr.get_mut(slot).ok_or(FsError::Inval)?;
                     match m.how {
                         // A stale copy moves with a fresh copy's data.
@@ -3123,6 +3130,10 @@ pub mod move_how {
     /// disk that was down and missed writes, §14.2); nothing changes in
     /// the block map.
     pub const REWRITE: u8 = 2;
+    /// The block's only good copy was on a disk that is down and being
+    /// removed (`tess fs remove-disk --force`, GPFS `mmdeldisk -p`): it
+    /// is lost and becomes a hole; nothing to copy.
+    pub const LOST: u8 = 3;
 }
 
 /// Which data blocks a move wants elsewhere (§18.4, §19.3).
@@ -3256,6 +3267,25 @@ impl Ctx<'_> {
         }
         let mut np = *p;
         let mut changed = false;
+        // Emptying a disk that is down (lost): copies are made from the
+        // others; a block with no other good copy is lost.
+        if let MoveSel::OffDisk(dd) = sel
+            && down.contains(&dd)
+            && !uw
+            && copies.iter().any(|(_, a)| a.disk == dd)
+            && src(dd).is_none()
+        {
+            let a = copies.iter().find(|(_, a)| a.disk == dd).map(|(_, a)| *a);
+            let at = self.loc(a.ok_or(FsError::Corrupt)?)?;
+            out.push(MoveItem {
+                logical: l,
+                slot: 0,
+                how: move_how::LOST,
+                from: at,
+                to: at,
+            });
+            return Ok(());
+        }
         for (i, a) in &copies {
             let Some(t) = sel.target(self.geo, ino, l, *i, a.disk)? else {
                 continue;
@@ -3277,9 +3307,10 @@ impl Ctx<'_> {
                 self.free_block(*a)?;
                 changed = true;
             } else {
-                // A stale copy moves with the data of a fresh one.
-                let from = if p.is_stale(*i) {
-                    src(0).unwrap_or(*a)
+                // A stale copy, or one on a disk that is down, moves with
+                // the data of a fresh one.
+                let from = if p.is_stale(*i) || down.contains(&a.disk) {
+                    src(a.disk).unwrap_or(*a)
                 } else {
                     *a
                 };

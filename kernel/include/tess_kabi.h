@@ -329,6 +329,11 @@
 #define TESS_JOB_REPLICATE_META 5
 
 /**
+ * `tess_migrate.how` of a block lost with a removed disk (no copy).
+ */
+#define TESS_MOVE_LOST 3
+
+/**
  * `tess_fs_repair_meta` disk bit: move every metadata copy off the
  * disk instead (`Fs::move_meta_off`, emptying it).
  */
@@ -2086,6 +2091,14 @@ struct tess_metrics *tess_metrics_new(uint64_t epoch,
                                       uint64_t lease_left_ns,
                                       uint64_t rpc_calls,
                                       uint64_t rpc_errors);
+
+/**
+ * Add NSD `id` (16 bytes) to the failing NSDs.
+ *
+ * # Safety
+ * `m` from [`tess_metrics_new`]; `id` 16 readable bytes.
+ */
+void tess_metrics_failing(struct tess_metrics *m, const uint8_t *id);
 
 /**
  * Add mount `f` with its C counters `c`; called with the mount locked.

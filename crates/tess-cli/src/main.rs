@@ -305,12 +305,21 @@ enum FsCmd {
         #[arg(long)]
         no_wait: bool,
     },
-    /// Remove a data disk (named by its first NSD) while the file system
-    /// stays in use (§19.3): new blocks stop going to it, a job moves its
-    /// blocks to the other disks of its pool, then it leaves the file
+    /// Remove a disk (named by its first NSD) while the file system stays
+    /// in use (§19.3, GPFS `mmdeldisk`): new blocks stop going to it, a
+    /// job moves its metadata and data elsewhere, then it leaves the file
     /// system and its NSDs are free. Run on a node that mounts the file
     /// system.
-    RemoveDisk { name: String, disk: String },
+    RemoveDisk {
+        name: String,
+        disk: String,
+        /// The disk is down for good (`tess nsd stop`, its server lost):
+        /// its blocks are made again from their other copies; a data
+        /// block with no other good copy is lost and becomes a hole
+        /// (logged with its inode; GPFS `mmdeldisk -p`).
+        #[arg(long)]
+        force: bool,
+    },
     /// Copies of each data block (1 to the maximum fixed at create,
     /// §10.6, §14.1; GPFS `mmchfs -r` plus `mmrestripefs -R`): new files
     /// get them, and a job gives every existing file as many, each copy on
@@ -1411,9 +1420,19 @@ fn run(cli: Cli) -> Res {
                 job_wait(&api, id)?;
             }
         }
-        Cmd::Fs(FsCmd::RemoveDisk { name, disk }) => {
+        Cmd::Fs(FsCmd::RemoveDisk { name, disk, force }) => {
             use tess_format::desc::DiskStatus;
             let c = api.require()?;
+            let down = c.nsd(&disk).is_ok_and(|d| d.state != NsdState::Up);
+            if down && !force {
+                return Err(format!(
+                    "{disk} is not up: start it (tess nsd start), or remove it with --force to make its blocks again from their other copies (blocks with none are lost)"
+                )
+                .into());
+            }
+            if force && !down {
+                return Err(format!("{disk} is up: --force is for a disk that is down for good (tess nsd stop it first)").into());
+            }
             let f = c
                 .filesystems
                 .iter()

@@ -1956,6 +1956,10 @@ pub unsafe extern "C" fn tess_fs_move_descriptor(f: *mut tess_fs, moved: *mut bo
     })
 }
 
+/// `tess_migrate.how` of a block lost with a removed disk (no copy).
+pub const TESS_MOVE_LOST: u8 = 3;
+const _: () = assert!(TESS_MOVE_LOST == tess_core::fs::move_how::LOST);
+
 /// `tess_fs_repair_meta` disk bit: move every metadata copy off the
 /// disk instead (`Fs::move_meta_off`, emptying it).
 pub const TESS_META_OFF: u32 = 1 << 30;
@@ -3859,8 +3863,27 @@ pub extern "C" fn tess_metrics_new(
             rpc_calls,
             rpc_errors,
             mounts: Vec::new(),
+            failing: Vec::new(),
         },
     }))
+}
+
+/// Add NSD `id` (16 bytes) to the failing NSDs.
+///
+/// # Safety
+/// `m` from [`tess_metrics_new`]; `id` 16 readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_metrics_failing(m: *mut tess_metrics, id: *const u8) {
+    // SAFETY: caller contract.
+    let (Some(m), Some(id)) = (
+        unsafe { m.as_mut() },
+        unsafe { slice(id, 16) }.first_chunk::<16>(),
+    ) else {
+        return;
+    };
+    if m.m.failing.len() < 64 && !m.m.failing.contains(id) {
+        m.m.failing.push(*id);
+    }
 }
 
 /// Add mount `f` with its C counters `c`; called with the mount locked.

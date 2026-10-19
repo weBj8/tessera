@@ -30,6 +30,10 @@
 
 #define TESS_TICK_MS 100
 
+#define TESS_FAILING_MAX 16
+/* A failing report is kept this long (tesserad reads it every second). */
+#define TESS_FAILING_MS 10000
+
 struct tess_module {
 	struct mutex lock;
 	struct tess_node *node;
@@ -58,7 +62,15 @@ struct tess_module {
 	atomic64_t rpc_calls, rpc_errors;
 	wait_queue_head_t lease_wq;
 	u32 lease_ms;			/* cluster lease duration */
+	/* NSDs whose I/O failed with a device error lately (§6.4): tesserad
+	 * reads them with METRICS and declares them down. */
+	spinlock_t failing_lock;
+	u8 failing[TESS_FAILING_MAX][16];
+	unsigned long failing_at[TESS_FAILING_MAX];	/* jiffies */
 };
+
+/* Report NSD `nsd_id` failing (a device error on it). */
+void tess_report_failing(const u8 *nsd_id);
 
 /* A caller waiting for an NSD or token call (net/call.c). */
 struct tess_call {

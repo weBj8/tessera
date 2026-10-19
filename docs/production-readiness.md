@@ -31,9 +31,9 @@ downtime. In order:
 | R1 | Block copies of data and metadata over failure groups, per-file data copies, changing copies with a job | `mmcrfs -m/-M/-r/-R`, `mmchfs -m/-r`, `mmchattr -r`, `mmrestripefs -R/-r` | done (62ecf13, 0a7f217) |
 | R2 | Descriptor quorum across failure groups, moved off a down disk | descriptor quorum | done (02ff591) |
 | R3 | Stale copies: a repair rewrites only what missed writes | missed updates, `mmchdisk start` | done (c5d019d) |
-| R4 | Remove a metadata disk or a disk of the descriptor set while mounted | `mmdeldisk` | |
-| R5 | Remove a dead disk: rebuild its copies from the others, report what had none | `mmdeldisk -p`, `mmrestripefs -r` | |
-| R6 | Read errors: the next copy is read and the bad copy rewritten; repeated errors take the disk down | self-heal, `unmountOnDiskFail`/disk down | |
+| R4 | Remove a metadata disk or a disk of the descriptor set while mounted | `mmdeldisk` | done (872e7a9) |
+| R5 | Remove a dead disk: rebuild its copies from the others, report what had none | `mmdeldisk -p`, `mmrestripefs -r` | done |
+| R6 | Read errors: the next copy is read and the bad copy rewritten; repeated errors take the disk down | self-heal, `unmountOnDiskFail`/disk down | done |
 | R7 | Read the local copy first | `readReplicaPolicy=local` | |
 | R8 | Placement rules set copies | `REPLICATE(n)` in `SET POOL` rules | |
 | R9 | Chaos test on block copies (one failure group lost and back, nodes killed meanwhile) | — | |

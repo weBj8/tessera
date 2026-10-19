@@ -1631,6 +1631,12 @@ int tess_move(struct inode *inode, u32 kind, u32 arg, u64 *moved)
 		if (err)
 			break;
 		for (i = 0; !err && i < n; i++) {
+			/* No good copy left (a lost disk removed): a hole. */
+			if (v[i].how == TESS_MOVE_LOST) {
+				pr_warn("tessera: inode %llu block %llu: no good copy left, lost (now a hole)\n",
+					(u64)inode->i_ino, v[i].logical);
+				continue;
+			}
 			/* A copy is read from where its item says: a repair
 			 * reads another copy of the block. */
 			err = tess_disk_rw(s, v[i].from_disk, v[i].from_off,
@@ -1641,7 +1647,8 @@ int tess_move(struct inode *inode, u32 kind, u32 arg, u64 *moved)
 		}
 		/* The copies are durable before anything points at them. */
 		for (i = 0; !err && i < n; i++)
-			if (!i || v[i].to_disk != v[i - 1].to_disk)
+			if (v[i].how != TESS_MOVE_LOST &&
+			    (!i || v[i].to_disk != v[i - 1].to_disk))
 				err = tess_disk_flush(s, v[i].to_disk);
 		if (err)
 			break;

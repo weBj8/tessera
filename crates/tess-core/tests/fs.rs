@@ -3075,3 +3075,147 @@ fn empty_and_remove_a_metadata_disk() {
         assert!(r.clean(), "meta {meta}: {:?}", r.problems);
     }
 }
+
+/// A disk lost for good is removed (GPFS `mmdeldisk -p`, §14.3): with
+/// two copies of data and metadata, everything on it is made again from
+/// the other copies; a block of a file with one copy that was on it is
+/// lost and becomes a hole. Mounts without it, fsck is clean.
+#[test]
+fn remove_a_lost_disk() {
+    use tess_core::fs::{MoveSel, move_how};
+    use tess_format::desc::DiskStatus;
+    let mut d = Disks::new(&[96 * MB, 96 * MB, 96 * MB, 96 * MB]);
+    let id = d.mkfs_meta(2, &[], 0, 2, 2);
+    let mut fs = d.mount(id, 0);
+    let bs = fs.block_size() as usize;
+    let dir = create(&mut fs, &mut d, ROOT, "dir", mode::S_IFDIR | 0o755).unwrap();
+    let mut files = Vec::new();
+    for i in 0..100 {
+        files.push(
+            create(
+                &mut fs,
+                &mut d,
+                dir,
+                &format!("f{i:03}"),
+                mode::S_IFREG | 0o644,
+            )
+            .unwrap(),
+        );
+    }
+    let two = create(&mut fs, &mut d, ROOT, "two", mode::S_IFREG | 0o644).unwrap();
+    let one = create(&mut fs, &mut d, ROOT, "one", mode::S_IFREG | 0o644).unwrap();
+    drive(&mut fs, &mut d, |x| x.set_copies(one, 1)).unwrap();
+    for f in [two, one] {
+        for b in 0..24u64 {
+            let (l, alt, _) = drive(&mut fs, &mut d, |x| {
+                x.map_copies(f, b, tess_core::fs::bmap::Create::Whole)
+            })
+            .unwrap()
+            .unwrap();
+            d.exec(IoReq::Write {
+                loc: l,
+                data: vec![b as u8 + 1; bs],
+                alt,
+            });
+            drive(&mut fs, &mut d, |x| x.written(f, b)).unwrap();
+        }
+    }
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    // The victim: the disk of block 0 of `one`.
+    let victim = drive(&mut fs, &mut d, |x| x.debug_block_copies(one)).unwrap()[0].addr[0].disk;
+    let lost_want: Vec<u64> = drive(&mut fs, &mut d, |x| x.debug_block_copies(one))
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.addr[0].disk == victim)
+        .map(|(b, _)| b as u64)
+        .collect();
+    // It dies.
+    d.down = vec![victim];
+    d.data[victim as usize - 1].fill(0xa5);
+    fs.set_down_disks([victim].into_iter().collect());
+    drive(&mut fs, &mut d, |x| {
+        x.set_disk_status(victim, DiskStatus::Emptying)
+    })
+    .unwrap();
+    assert!(!fs.desc_disks().contains(&victim));
+    let mut from = Some(0);
+    while let Some(f) = from {
+        from = drive(&mut fs, &mut d, |x| {
+            x.move_meta_off(victim, f, u64::MAX, 40)
+        })
+        .unwrap()
+        .1;
+    }
+    let mut lost = Vec::new();
+    for f in files.iter().copied().chain([two, one]) {
+        let mut from = Some(0);
+        while let Some(s) = from {
+            let (mv, next) = drive(&mut fs, &mut d, |x| {
+                x.move_alloc(f, s, 9, MoveSel::OffDisk(victim))
+            })
+            .unwrap();
+            for m in &mv {
+                if m.how == move_how::LOST {
+                    lost.push((f, m.logical));
+                    continue;
+                }
+                let data = d.read(m.from, bs);
+                d.exec(IoReq::Write {
+                    loc: m.to,
+                    data,
+                    alt: tess_core::fs::cache::Alts::NONE,
+                });
+            }
+            drive(&mut fs, &mut d, |x| {
+                x.move_switch(f, MoveSel::OffDisk(victim), &mv)
+            })
+            .unwrap();
+            from = next;
+        }
+    }
+    assert_eq!(
+        lost,
+        lost_want.iter().map(|b| (one, *b)).collect::<Vec<_>>()
+    );
+    assert!(!lost.is_empty());
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    assert_eq!(drive(&mut fs, &mut d, |x| x.disk_used(victim)).unwrap(), 0);
+    drive(&mut fs, &mut d, |x| {
+        x.set_disk_status(victim, DiskStatus::Removed)
+    })
+    .unwrap();
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    let mut fs = d.mount_down(id, 0);
+    for i in 0..100 {
+        assert!(
+            drive(&mut fs, &mut d, |x| x
+                .lookup(dir, format!("f{i:03}").as_bytes()))
+            .unwrap()
+            .is_some()
+        );
+    }
+    for b in 0..24u64 {
+        let (l, alt, _) = drive(&mut fs, &mut d, |x| {
+            x.map_copies(two, b, tess_core::fs::bmap::Create::No)
+        })
+        .unwrap()
+        .unwrap();
+        let got = d
+            .exec(IoReq::Read {
+                loc: l,
+                len: bs as u32,
+                alt,
+            })
+            .unwrap()
+            .1;
+        assert_eq!(got, vec![b as u8 + 1; bs], "two, block {b}");
+        let m = drive(&mut fs, &mut d, |x| {
+            x.map_copies(one, b, tess_core::fs::bmap::Create::No)
+        })
+        .unwrap();
+        assert_eq!(m.is_none(), lost_want.contains(&b), "one, block {b}");
+    }
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+}

@@ -185,6 +185,13 @@ tess nsd stop a1                    # its copies are skipped; reads use the othe
 tess nsd start a1                   # a job rewrites the copies that missed writes, adds missing ones, then it is up
 ```
 
+A disk whose I/O fails (device errors) is declared down by the cluster on
+its own within a few seconds (`tesserad: NSD a1 failing (I/O errors):
+declared down`); reads use the other copies meanwhile, and a metadata copy
+that could not be read is rewritten from a good one. Fix or replace the
+device, then `tess nsd start a1`, or remove it with `tess fs remove-disk
+--force`.
+
 Metadata copies change with a job too (GPFS `mmchfs -m` + `mmrestripefs -R`;
 metadata changes pause while it works):
 
@@ -338,6 +345,20 @@ pause on every node meanwhile) and then its data are moved, then it leaves
 the file system and its NSDs are free. Any disk can go as long as its pool
 keeps a disk for data and, for a metadata disk, another metadata disk takes
 its metadata; a metadata disk cannot be removed while snapshots exist.
+
+A disk lost for good (its device died, its node will not come back) is
+removed with `--force` once it is down (GPFS `mmdeldisk -p`):
+
+```sh
+tess nsd stop h1                    # if the cluster did not mark it down yet
+tess fs remove-disk fs4 h1 --force  # everything on it is made again from the other copies
+```
+
+With two copies of data and metadata nothing is lost. A data block whose
+only good copy was on the disk becomes a hole; the kernel log names each
+one (`inode N block B: no good copy left`). A metadata block with no other
+copy stops the job: run `tess fs fsck --repair` with the file system
+unmounted.
 
 Jobs run on every node that mounts the file system, in chunks of 16,384
 inodes; chunks of a node that fails are handed out again. One job per file

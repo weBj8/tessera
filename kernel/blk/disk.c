@@ -149,12 +149,51 @@ int tess_bdev_rw(struct block_device *bdev, u64 off, void *buf, size_t len,
 	return 0;
 }
 
+void tess_report_failing(const u8 *nsd_id)
+{
+	unsigned long now = jiffies;
+	int i, slot = -1;
+
+	spin_lock(&tm.failing_lock);
+	for (i = 0; i < TESS_FAILING_MAX; i++) {
+		bool old = time_after(now, tm.failing_at[i] +
+					   msecs_to_jiffies(TESS_FAILING_MS));
+
+		if (!old && !memcmp(tm.failing[i], nsd_id, 16)) {
+			slot = i;
+			break;
+		}
+		if (slot < 0 && (old || !tm.failing_at[i]))
+			slot = i;
+	}
+	if (slot >= 0) {
+		memcpy(tm.failing[slot], nsd_id, 16);
+		tm.failing_at[slot] = now ?: 1;
+	}
+	spin_unlock(&tm.failing_lock);
+}
+
+/*
+ * One member's I/O. A device error (EIO, from the local device or the
+ * NSD's server) reports the NSD failing: tesserad declares it down, its
+ * copies are then skipped (§6.4, GPFS: a disk with I/O errors is stopped).
+ */
 static int member_rw_s(struct tess_sb *s, struct tess_member *m, u64 off,
 		       void *buf, size_t len, bool write)
 {
+	int err;
+
 	if (m->bdev_file)
-		return tess_bdev_rw(file_bdev(m->bdev_file), off, buf, len, write);
-	return nsd_rw(s, m, off, buf, len, write);
+		err = tess_bdev_rw(file_bdev(m->bdev_file), off, buf, len,
+				   write);
+	else
+		err = nsd_rw(s, m, off, buf, len, write);
+	if (err == -EIO && !(s && READ_ONCE(s->expelled))) {
+		pr_warn_ratelimited("tessera: NSD %16phN: I/O error, reporting it failing\n",
+				    m->nsd_id);
+		tess_report_failing(m->nsd_id);
+	}
+	return err;
 }
 
 static int member_rw(struct tess_member *m, u64 off, void *buf, size_t len,
@@ -353,9 +392,13 @@ static u32 disk_state(struct tess_sb *s, u32 disk)
  * goes to the first copy on a disk that is up and answers. A write goes
  * to every copy on a disk that is not down (a recovering disk takes it,
  * its other copies being repaired); it succeeds once a copy on an up disk
- * has it and no up disk failed it. `fn` does one copy. `*missed` (if
- * given) gets bit i for each copy a write skipped or that failed on a
- * recovering disk: the caller has it marked stale (§14.2).
+ * has it. A copy on an up disk that fails a write is retried until it
+ * takes it or its disk is declared down (its errors were reported:
+ * tesserad stops it), then it is missed; after TESS_MEMBER_RETRY_MS the
+ * write fails. `fn` does one copy. `*missed` (if given) gets bit i for
+ * each copy a write missed (skipped, failed on a recovering disk, or its
+ * disk went down) or a read failed on: the caller has it marked stale or
+ * rewritten (§14.2).
  */
 static int copies_io(struct tess_sb *s, u32 disk, u64 off,
 		     const struct tess_copy *alt, bool write,
@@ -386,6 +429,8 @@ static int copies_io(struct tess_sb *s, u32 disk, u64 off,
 				return 0;
 			pr_warn_ratelimited("tessera: copy %d of a block (disk %u at %llu) unreadable: %d, trying another\n",
 					    i, c[i].disk, c[i].off, err);
+			if (missed && err == -EIO)
+				*missed |= BIT(i);
 			first_err = err;
 			continue;
 		}
@@ -401,8 +446,29 @@ static int copies_io(struct tess_sb *s, u32 disk, u64 off,
 				*missed |= BIT(i);
 			continue;
 		}
-		if (err)
-			return err;
+		if (err) {
+			unsigned int waited = 0;
+
+			/* Until it takes the write or its disk goes down. */
+			while (err && waited < TESS_MEMBER_RETRY_MS &&
+			       !READ_ONCE(s->expelled)) {
+				msleep(100);
+				waited += 100;
+				st = disk_state(s, c[i].disk);
+				if (st != TESS_DISK_UP)
+					break;
+				err = fn(s, c[i].disk, c[i].off, arg);
+			}
+			if (err && st == TESS_DISK_UP)
+				return err;
+			if (err) {
+				pr_warn_ratelimited("tessera: copy %d of a block (disk %u at %llu) missed a write, its disk is down\n",
+						    i, c[i].disk, c[i].off);
+				if (missed)
+					*missed |= BIT(i);
+				continue;
+			}
+		}
 		done = true;
 	}
 	return done ? 0 : first_err;
@@ -418,6 +484,31 @@ static void copy_at(u32 disk, u64 off, const struct tess_copy *alt, int i,
 	} else {
 		*d = alt[i - 1].disk;
 		*o = alt[i - 1].off;
+	}
+}
+
+/*
+ * A metadata read found copies `bad` unreadable and read another: they
+ * are rewritten with what it read (§14.2, GPFS: a bad replica is
+ * rewritten from a good one). Under s->lock with the block's token held,
+ * so no write to it can be in flight; a copy that fails again stays as it
+ * is (its disk is reported failing).
+ */
+static void heal(struct tess_sb *s, const struct tess_io *io, void *buf,
+		 u32 bad)
+{
+	int i;
+
+	for (i = 0; i < 3; i++) {
+		u32 d;
+		u64 o;
+
+		if (!(bad & BIT(i)))
+			continue;
+		copy_at(io->disk, io->off, io->alt, i, &d, &o);
+		if (!tess_disk_rw(s, d, o, buf, io->len, true))
+			pr_info("tessera: disk %u at %llu: unreadable metadata copy rewritten\n",
+				d, o);
 	}
 }
 
@@ -461,7 +552,9 @@ int tess_loc_rw(struct tess_sb *s, const struct tess_loc *l, void *buf,
 
 	err = copies_io(s, l->disk, l->off, l->alt, write, rw_one, &a,
 			&missed);
-	if (!missed || !l->ino)
+	/* A copy a read failed on is stale too: `tess fs restripe
+	 * --replicate` rewrites it. */
+	if (!missed || !l->ino || (!write && err))
 		return err;
 	/* Copies this write missed are stale from the next commit (§14.2). */
 	tess_lock(s);
@@ -587,9 +680,13 @@ int tess_drain(struct tess_sb *s)
 				e = -ENOMEM;
 				break;
 			}
+			u32 bad = 0;
+
 			a.buf = buf;
 			e = copies_io(s, io.disk, io.off, io.alt, false, rw_one,
-				      &a, NULL);
+				      &a, &bad);
+			if (!e && bad)
+				heal(s, &io, buf, bad);
 			if (!e)
 				tess_fs_fill(s->fs, io.disk, io.off, buf, io.len);
 			tess_buf_free(buf, io.len);
