@@ -281,6 +281,9 @@ pub struct MountPrepare {
     /// Copies of each new metadata block (§10.6, `tess fs set-copies
     /// --meta`); 0: the default recorded at mkfs.
     pub meta_copies: u8,
+    /// Read the first copy that is up, not a local one first
+    /// (`readReplicaPolicy`).
+    pub read_first: bool,
 }
 
 /// Longest policy text.
@@ -439,6 +442,7 @@ impl Mkfs {
             policy: Bytes::default(),
             data_copies: 0,
             meta_copies: 0,
+            read_first: false,
         }
     }
 }

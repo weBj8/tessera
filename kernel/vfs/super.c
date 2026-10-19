@@ -315,6 +315,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 			err = TESS_RUN(s, tess_fs_getattr(s->fs, TESS_ROOT_INO,
 							  &root));
 		s->block_size = tess_fs_block_size(s->fs);
+		WRITE_ONCE(s->read_first, tess_fs_read_first(s->fs));
 		tess_meta_end(s);
 	}
 	if (err) {

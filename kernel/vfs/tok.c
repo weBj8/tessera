@@ -37,8 +37,11 @@ int tess_tok_acquire_counted(struct tess_sb *s, u32 key_type, u64 ino,
 			     u32 mode, u32 *got, u64 *seq)
 {
 	u64 t0 = ktime_get_ns();
-	int err = tess_tok_acquire(0, s->fs_id, key_type, ino, mode, got, seq);
+	int err;
 
+	atomic_inc(&s->tok_inflight);
+	err = tess_tok_acquire(0, s->fs_id, key_type, ino, mode, got, seq);
+	atomic_dec(&s->tok_inflight);
 	atomic64_inc(&s->cnt.tok_acquires);
 	atomic64_add(ktime_get_ns() - t0, &s->cnt.tok_acquire_ns);
 	return err;
@@ -62,8 +65,10 @@ static int tok_acquire_x(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
 						seq);
 	}
 	t0 = ktime_get_ns();
+	atomic_inc(&s->tok_inflight);
 	err = tess_tok_acquire_with_once(0, s->fs_id, key_type, ino, mode, x,
 					 got, seq);
+	atomic_dec(&s->tok_inflight);
 	atomic64_inc(&s->cnt.tok_acquires);
 	atomic64_add(ktime_get_ns() - t0, &s->cnt.tok_acquire_ns);
 	if (err == -EAGAIN || err == -EBUSY || err == TESS_ERECOVERING ||
@@ -490,7 +495,10 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 		 * refuses further changes after an I/O error. */
 		pr_err("tessera: revoke of key %u/%llu: %d\n", q->key_type,
 		       q->key_ino, err);
-	tess_fs_tok_end_revoke(s->fs, q->key_type, q->key_ino, keep, seq);
+	/* Nothing held and nothing asked for: a grant it never got (its
+	 * request timed out) is forgotten by the server. */
+	tess_fs_tok_end_revoke(s->fs, q->key_type, q->key_ino, keep,
+			       !atomic_read(&s->tok_inflight), seq);
 	tess_unlock(s);
 	if (forget)
 		tess_forget_acls(s, q->key_type, q->key_ino);

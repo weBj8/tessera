@@ -235,6 +235,10 @@ struct tess_sb {
 	/* The node was expelled: every operation fails with -EIO. */
 	bool expelled;
 	bool errors_shutdown;		/* errors=shutdown (G32) */
+	bool read_first;		/* readReplicaPolicy=first (§10.6) */
+	/* Token requests to the server in flight (a revoke of a key this
+	 * node does not hold says whether it may still get it). */
+	atomic_t tok_inflight;
 	/* Counters (§21.1, METRICS). */
 	struct tess_mount_counters cnt;
 	/* Block-sized bounce buffers kept for reuse (tess_buf_get). */

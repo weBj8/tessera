@@ -157,7 +157,7 @@ void tess_flock_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 		return;
 	}
 	*kept = TESS_MODE_NL;
-	tess_fs_tok_end_revoke(s->fs, kt, q->key_ino, *kept, seq);
+	tess_fs_tok_end_revoke(s->fs, kt, q->key_ino, *kept, false, seq);
 }
 
 /*

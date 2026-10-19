@@ -658,7 +658,8 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
             }
             None => {
                 // Keys this node never acquires: nothing to give up.
-                let rep = tess_core::tok::TokClient::new().end_revoke(ticket, key, Mode::Nl);
+                let rep =
+                    tess_core::tok::TokClient::new().end_revoke_idle(ticket, key, Mode::Nl, true);
                 if let Ok(b) = rep.to_vec() {
                     n.svc.tok_revoke_reply(from, xid, &b);
                 }

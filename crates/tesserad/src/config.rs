@@ -393,6 +393,26 @@ pub struct FsConfig {
     /// The most metadata copies (fixed at create; 0: not recorded, 3).
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub max_meta_copies: u8,
+    /// Which copy of a block a node reads (GPFS `readReplicaPolicy`):
+    /// `local` (default) a copy on a disk attached to the node if there
+    /// is one, `first` the first copy that is up.
+    #[serde(default, skip_serializing_if = "ReadReplica::is_local")]
+    pub read_replica: ReadReplica,
+}
+
+/// Which copy of a block is read (`FsConfig::read_replica`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReadReplica {
+    #[default]
+    Local,
+    First,
+}
+
+impl ReadReplica {
+    fn is_local(&self) -> bool {
+        *self == Self::Local
+    }
 }
 
 fn is_zero_u8(n: &u8) -> bool {
@@ -1012,6 +1032,7 @@ impl ClusterConfig {
             policy: Bytes(f.policy.clone().into_bytes()),
             data_copies: f.data_copies,
             meta_copies: f.meta_copies,
+            read_first: f.read_replica == ReadReplica::First,
         };
         p.check()
             .map_err(|_| invalid(format!("file system {} is not mountable", f.name)))?;
@@ -1213,6 +1234,7 @@ mod tests {
             .unwrap();
         }
         let mut mf = FsConfig {
+            read_replica: ReadReplica::Local,
             name: "mir".into(),
             id: hex(&[4; 16]),
             log_slots: 3,
@@ -1227,6 +1249,7 @@ mod tests {
         c.add_fs(mf.clone()).unwrap();
         // Pools: dataOnly disks outside system, a policy naming known pools.
         let pf = FsConfig {
+            read_replica: ReadReplica::Local,
             name: "pooled".into(),
             id: hex(&[5; 16]),
             log_slots: 3,

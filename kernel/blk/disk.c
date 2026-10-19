@@ -387,6 +387,22 @@ static u32 disk_state(struct tess_sb *s, u32 disk)
 	return best;
 }
 
+/* Whether logical disk `disk` has a member on a device of this node. */
+static bool disk_is_local(struct tess_sb *s, u32 disk)
+{
+	struct tess_disk *d = get_disk(s, disk);
+	u32 i, n;
+
+	if (!d)
+		return false;
+	n = smp_load_acquire(&d->n);
+	for (i = 0; i < n; i++)
+		if (READ_ONCE(d->m[i].opened) && d->m[i].bdev_file &&
+		    member_state(s, &d->m[i]) == TESS_DISK_UP)
+			return true;
+	return false;
+}
+
 /*
  * I/O on every copy of a block (§10.6): `disk`/`off` and `alt`. A read
  * goes to the first copy on a disk that is up and answers. A write goes
@@ -415,6 +431,31 @@ static int copies_io(struct tess_sb *s, u32 disk, u64 off,
 		return fn(s, disk, off, arg);
 	c[1] = alt[0];
 	c[2] = alt[1];
+	/*
+	 * Reads: a copy on a disk attached to this node first, unless the
+	 * file system reads the first copy (readReplicaPolicy, §10.6).
+	 */
+	if (!write && !READ_ONCE(s->read_first)) {
+		int pass;
+
+		for (pass = 0; pass < 2; pass++) {
+			for (i = 0; i < 3; i++) {
+				if (!c[i].disk ||
+				    disk_is_local(s, c[i].disk) != !pass ||
+				    disk_state(s, c[i].disk) != TESS_DISK_UP)
+					continue;
+				err = fn(s, c[i].disk, c[i].off, arg);
+				if (!err)
+					return 0;
+				pr_warn_ratelimited("tessera: copy %d of a block (disk %u at %llu) unreadable: %d, trying another\n",
+						    i, c[i].disk, c[i].off, err);
+				if (missed && err == -EIO)
+					*missed |= BIT(i);
+				first_err = err;
+			}
+		}
+		return first_err;
+	}
 	for (i = 0; i < 3; i++) {
 		u32 st;
 

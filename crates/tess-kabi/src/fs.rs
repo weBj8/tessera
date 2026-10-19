@@ -487,6 +487,7 @@ pub unsafe extern "C" fn tess_fs_prepare_changed(
     }
     f.prep.data_copies = p.data_copies;
     f.prep.meta_copies = p.meta_copies;
+    f.prep.read_first = p.read_first;
     push_down(f);
     if p.policy == f.prep.policy {
         return grown;
@@ -499,6 +500,17 @@ pub unsafe extern "C" fn tess_fs_prepare_changed(
         x.set_policy(pol);
     }
     grown
+}
+
+/// Whether reads go to the first copy that is up rather than a local
+/// copy first (`readReplicaPolicy=first`).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_read_first(f: *mut tess_fs) -> bool {
+    // SAFETY: caller contract.
+    unsafe { fs(f) }.is_some_and(|f| f.prep.read_first)
 }
 
 /// Tell the core which disks have no member that is up (§6.4): nothing
@@ -2973,6 +2985,7 @@ pub unsafe extern "C" fn tess_fs_tok_end_revoke(
     key_type: u32,
     ino: u64,
     kept: u32,
+    idle: bool,
     seq: *mut u64,
 ) {
     // SAFETY: caller contract.
@@ -2987,7 +3000,7 @@ pub unsafe extern "C" fn tess_fs_tok_end_revoke(
             x.io_error();
             let _ = x.invalidate();
         }
-        let r = f.tok.end_revoke(0, k, m);
+        let r = f.tok.end_revoke_idle(0, k, m, idle);
         // SAFETY: caller contract.
         unsafe { put(seq, r.seq) };
     }

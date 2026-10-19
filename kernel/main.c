@@ -259,6 +259,7 @@ static void tess_prep_work_fn(struct work_struct *w)
 		if (tess_fs_prepare_changed(s->fs, pw->blob, pw->len) > 0 &&
 		    s->disks)
 			tess_disks_members(s);
+		WRITE_ONCE(s->read_first, tess_fs_read_first(s->fs));
 		/* A disk of the descriptor set went down (§7.2): move it. */
 		if (!move && !READ_ONCE(s->expelled) &&
 		    tess_fs_desc_wants_move(s->fs)) {

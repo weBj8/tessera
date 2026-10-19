@@ -58,6 +58,9 @@ pub struct Rule {
     pub name: String,
     pub action: Action,
     pub cond: Option<Expr>,
+    /// `SET POOL 'p' REPLICATE(n)`: copies of each data block of the
+    /// files the rule places (GPFS; at most the file system's maximum).
+    pub replicate: Option<u8>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -288,8 +291,16 @@ fn like(s: &[u8], p: &[u8]) -> bool {
 impl Policy {
     /// The pool of the first matching `SET POOL` rule.
     pub fn place(&self, a: &Attrs<'_>) -> Option<&str> {
+        self.placement(a).map(|(p, _)| p)
+    }
+
+    /// The pool and copies (`REPLICATE`) of the first matching `SET POOL`
+    /// rule.
+    pub fn placement(&self, a: &Attrs<'_>) -> Option<(&str, Option<u8>)> {
         self.rules.iter().find_map(|r| match &r.action {
-            Action::SetPool(p) if r.cond.as_ref().is_none_or(|c| c.truth(a)) => Some(p.as_str()),
+            Action::SetPool(p) if r.cond.as_ref().is_none_or(|c| c.truth(a)) => {
+                Some((p.as_str(), r.replicate))
+            }
             _ => None,
         })
     }
@@ -495,9 +506,22 @@ impl Parser {
         self.nodes = 0;
         self.word("RULE")?;
         let name = self.string()?;
+        let mut replicate = None;
         let action = if self.eat_word("SET") {
             self.word("POOL")?;
-            Action::SetPool(self.string()?)
+            let p = self.string()?;
+            if self.eat_word("REPLICATE") {
+                self.sym("(")?;
+                replicate = Some(match self.next() {
+                    Some(Tok::Int(i)) if (1..=3).contains(&i) => i as u8,
+                    _ => {
+                        self.pos -= 1;
+                        return self.fail("REPLICATE takes 1, 2 or 3");
+                    }
+                });
+                self.sym(")")?;
+            }
+            Action::SetPool(p)
         } else if self.eat_word("MIGRATE") {
             let from = if self.eat_word("FROM") {
                 self.word("POOL")?;
@@ -554,7 +578,12 @@ impl Parser {
             None
         };
         self.eat_sym(";");
-        Ok(Rule { name, action, cond })
+        Ok(Rule {
+            name,
+            action,
+            cond,
+            replicate,
+        })
     }
 
     fn percent(&mut self) -> R<u8> {

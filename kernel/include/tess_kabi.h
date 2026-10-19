@@ -846,6 +846,15 @@ int32_t tess_node_mount_prepare(struct tess_node *n, const uint8_t *blob, size_t
 int32_t tess_fs_prepare_changed(struct tess_fs *f, const uint8_t *blob, size_t len);
 
 /**
+ * Whether reads go to the first copy that is up rather than a local
+ * copy first (`readReplicaPolicy=first`).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+bool tess_fs_read_first(struct tess_fs *f);
+
+/**
  * Start adding a disk to the file system this handle mounts (§19.3):
  * take the disks of the request's prepare (the new disk last) and the
  * add job, so the new disk's label is checked as one being added. Then
@@ -1759,6 +1768,7 @@ void tess_fs_tok_end_revoke(struct tess_fs *f,
                             uint32_t key_type,
                             uint64_t ino,
                             uint32_t kept,
+                            bool idle,
                             uint64_t *seq);
 
 /**

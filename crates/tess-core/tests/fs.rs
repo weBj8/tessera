@@ -3219,3 +3219,29 @@ fn remove_a_lost_disk() {
     let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(r.clean(), "{:?}", r.problems);
 }
+
+/// Placement rules set copies (GPFS `SET POOL ... REPLICATE(n)`): files
+/// a rule matches get its copies, up to the file system's maximum; the
+/// others the default.
+#[test]
+fn placement_rules_set_copies() {
+    let mut d = Disks::new(&[64 * MB, 64 * MB, 64 * MB]);
+    let id = d.mkfs_meta(1, &[], 0, 1, 1);
+    let mut fs = d.mount(id, 0);
+    let p = tess_core::policy::parse(
+        b"RULE 'safe' SET POOL 'system' REPLICATE(3) WHERE NAME LIKE '%.db'\nRULE 'rest' SET POOL 'system'",
+    )
+    .unwrap();
+    fs.set_policy(p);
+    let db = create(&mut fs, &mut d, ROOT, "x.db", mode::S_IFREG | 0o644).unwrap();
+    let tmp = create(&mut fs, &mut d, ROOT, "x.tmp", mode::S_IFREG | 0o644).unwrap();
+    assert_eq!(drive(&mut fs, &mut d, |x| x.copies_of(db)).unwrap(), 3);
+    assert_eq!(drive(&mut fs, &mut d, |x| x.copies_of(tmp)).unwrap(), 1);
+    let (_, alt, _) = drive(&mut fs, &mut d, |x| {
+        x.map_copies(db, 0, tess_core::fs::bmap::Create::Data)
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(alt.iter().count(), 2);
+    assert!(tess_core::policy::parse(b"RULE 'x' SET POOL 'system' REPLICATE(4)").is_err());
+}

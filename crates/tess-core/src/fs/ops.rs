@@ -1296,8 +1296,17 @@ impl Fs {
         if n.mode & mode::S_IFMT == 0 {
             return Err(FsError::Inval);
         }
-        let pool = self.place(name, &n, now);
-        self.run(|c| create_in(c, dir, name, n, now, pool))
+        let (pool, copies) = self.place(name, &n, now);
+        self.run(|c| {
+            let a = create_in(c, dir, name, n, now, pool)?;
+            // A placement rule's REPLICATE(n), up to the maximum.
+            if let Some(k) = copies {
+                let mut d = c.inode(a.ino)?;
+                d.repl_data = k.clamp(1, c.geo.max_repl_data.max(1));
+                c.put_inode(a.ino, &d)?;
+            }
+            Ok(a)
+        })
     }
 
     /// Install the placement rules of the configuration (§18.3). Rules
@@ -1412,15 +1421,15 @@ impl Fs {
         self.alloc.recovering = rec;
     }
 
-    /// Pool of a new regular file `name`: the first matching `SET POOL`
-    /// rule, else the default pool (§18.3).
-    fn place(&self, name: &[u8], n: &NewInode, now: Ts) -> u16 {
+    /// Pool and copies of a new regular file `name`: the first matching
+    /// `SET POOL` rule (its `REPLICATE`), else the default pool (§18.3).
+    fn place(&self, name: &[u8], n: &NewInode, now: Ts) -> (u16, Option<u8>) {
         let Some(geo) = self.geo.as_ref() else {
-            return 0;
+            return (0, None);
         };
         let dflt = geo.default_pool();
         if n.mode & mode::S_IFMT != mode::S_IFREG || !self.policy.places() {
-            return dflt;
+            return (dflt, None);
         }
         let a = crate::policy::Attrs {
             name: Some(name),
@@ -1437,10 +1446,10 @@ impl Fs {
             now: now.sec,
             ..crate::policy::Attrs::default()
         };
-        self.policy
-            .place(&a)
-            .and_then(|p| geo.pool_by_name(p.as_bytes()))
-            .unwrap_or(dflt)
+        match self.policy.placement(&a) {
+            Some((p, k)) => (geo.pool_by_name(p.as_bytes()).unwrap_or(dflt), k),
+            None => (dflt, None),
+        }
     }
 
     /// Create an unnamed regular file (`O_TMPFILE`) with link count 0: it

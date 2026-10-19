@@ -181,6 +181,7 @@ tess fs set-copies fs5 3            # default for new files, and a job copies ev
 tess file set-copies /mnt/fs5/big 1 # one file (mmchattr -r)
 tess file copies /mnt/fs5/big
 tess fs restripe fs5 --replicate    # every block gets its file's count again
+tess fs set-read-replica fs5 first  # read the first copy (default: a copy on a local disk first)
 tess nsd stop a1                    # its copies are skipped; reads use the others
 tess nsd start a1                   # a job rewrites the copies that missed writes, adds missing ones, then it is up
 ```
@@ -243,6 +244,7 @@ every mounted node at once:
 ```sh
 cat >rules <<'EOF'
 RULE 'ckpt' SET POOL 'fast' WHERE NAME LIKE '%.chk'
+RULE 'db' SET POOL 'fast' REPLICATE(3) WHERE NAME LIKE '%.db'
 RULE 'cool' MIGRATE FROM POOL 'fast' THRESHOLD(85, 70) TO POOL 'slow'
     WEIGHT(CURRENT_TIMESTAMP - ACCESS_TIME) WHERE FILE_SIZE > 1 MiB
 RULE 'purge' DELETE FROM POOL 'slow' WHERE NAME LIKE '%.tmp' AND DAYS(CURRENT_TIMESTAMP - ACCESS_TIME) > 30
@@ -254,7 +256,8 @@ tess policy run fs4 /mnt/fs4 --dry-run   # what MIGRATE, DELETE and LIST rules w
 tess policy run fs4 /mnt/fs4
 ```
 
-Placement rules (`SET POOL`) apply when a file is created. `MIGRATE`,
+Placement rules (`SET POOL`, with `REPLICATE(n)` for the copies of each
+block, at most the file system's maximum) apply when a file is created. `MIGRATE`,
 `DELETE` and `LIST` rules apply only when `tess policy run` walks the tree
 (one node, single-threaded: G52). Attributes: `NAME`, `PATH_NAME`,
 `FILE_SIZE`, `KB_ALLOCATED`, `USER_ID`, `GROUP_ID`, `MODE`, `NLINK`,

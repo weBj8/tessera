@@ -336,6 +336,14 @@ enum FsCmd {
         #[arg(long)]
         meta: bool,
     },
+    /// Which copy of a block nodes read (GPFS `readReplicaPolicy`):
+    /// `local` (a copy on a disk of the reading node first, default) or
+    /// `first` (the first copy that is up). Takes effect at once.
+    SetReadReplica {
+        name: String,
+        #[arg(value_parser = ["local", "first"])]
+        policy: String,
+    },
     /// Set the number of mirror NSDs of every disk (1 to 3, §10.6.3a): a
     /// disk's mirrors hold the same copy of everything on it, metadata
     /// included, below the block map. To add, name one free NSD per disk
@@ -949,6 +957,22 @@ fn run(cli: Cli) -> Res {
             })?;
             println!("NSD {name} is down, epoch {}", c.cluster.epoch);
         }
+        Cmd::Fs(FsCmd::SetReadReplica { name, policy }) => {
+            let (_, c) = api.update(|c| {
+                let f = c
+                    .filesystems
+                    .iter_mut()
+                    .find(|f| f.name == name)
+                    .ok_or("no such file system")?;
+                f.read_replica = if policy == "first" {
+                    tesserad::config::ReadReplica::First
+                } else {
+                    tesserad::config::ReadReplica::Local
+                };
+                Ok(())
+            })?;
+            println!("{name} reads the {policy} copy, epoch {}", c.cluster.epoch);
+        }
         Cmd::Fs(FsCmd::SetMirrors {
             name,
             mirrors,
@@ -1105,6 +1129,7 @@ fn run(cli: Cli) -> Res {
                     .ok_or("the cluster has no nodes")?,
             };
             let f = FsConfig {
+                read_replica: tesserad::config::ReadReplica::Local,
                 name: name.clone(),
                 id: hex(&random_id()?),
                 log_slots: slots,

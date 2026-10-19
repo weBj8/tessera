@@ -34,8 +34,8 @@ downtime. In order:
 | R4 | Remove a metadata disk or a disk of the descriptor set while mounted | `mmdeldisk` | done (872e7a9) |
 | R5 | Remove a dead disk: rebuild its copies from the others, report what had none | `mmdeldisk -p`, `mmrestripefs -r` | done |
 | R6 | Read errors: the next copy is read and the bad copy rewritten; repeated errors take the disk down | self-heal, `unmountOnDiskFail`/disk down | done |
-| R7 | Read the local copy first | `readReplicaPolicy=local` | |
-| R8 | Placement rules set copies | `REPLICATE(n)` in `SET POOL` rules | |
+| R7 | Read the local copy first | `readReplicaPolicy=local` | done |
+| R8 | Placement rules set copies | `REPLICATE(n)` in `SET POOL` rules | done |
 | R9 | Chaos test on block copies (one failure group lost and back, nodes killed meanwhile) | — | |
 | R10 | Items 2–10 above | — | |
 | R11 | Release check: full harness, chaos, xfstests quick, 24 h soak, benchmarks against XFS and Ceph | — | |
