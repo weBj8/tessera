@@ -216,6 +216,8 @@ struct tess_sb {
 	struct list_head list;		/* tm.mounts */
 	atomic_t refs;			/* revoke handlers using it */
 	wait_queue_head_t refs_wq;
+	atomic_t wb_inflight;		/* writeback blocks queued, all passes */
+	wait_queue_head_t wb_waitq;
 	/* Bumped whenever the metadata token is lost: cached dentries and
 	 * attributes from before are revalidated (d_time holds the value). */
 	atomic_long_t meta_gen;

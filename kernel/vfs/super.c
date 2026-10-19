@@ -282,6 +282,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	INIT_DELAYED_WORK(&s->sync_work, tess_sync_work);
 	INIT_LIST_HEAD(&s->list);
 	init_waitqueue_head(&s->refs_wq);
+	init_waitqueue_head(&s->wb_waitq);
 	s->sb = sb;
 	s->name = kstrdup(fc->source, GFP_KERNEL);
 	if (!s->name) {
