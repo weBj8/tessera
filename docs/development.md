@@ -209,8 +209,17 @@ the agent or terminal that started them. `tests/vm/vault.sh` copies the
 tree to `/root/tessera-ci` on the host and runs the command there with
 `TESS_HOST=local` (the harness's `ssh`/`scp` to the host become local):
 
+The chaos step (`harness.sh chaos`) cuts power, the network or the daemon
+of one VM per round under load and checks every fsync-confirmed file after
+each round and after a clean remount, then fsck. `CHAOS_ROUNDS` (6),
+`CHAOS_ACTIONS` (`powercut partition daemonkill`, also `pause` and `none`),
+`CHAOS_VICTIM` (default: each VM in turn) and `CHAOS_LAYOUT` (`mirror`: a
+three-way mirror; `copies`: two block copies of data and metadata over
+three failure groups) select what it does.
+
 ```sh
 tests/vm/vault.sh start chaos 'CHAOS_ROUNDS=12 tests/vm/harness.sh chaos'
+tests/vm/vault.sh start chaosc 'CHAOS_LAYOUT=copies tests/vm/harness.sh chaos'
 tests/vm/vault.sh status          # tmux sessions, last lines of each log
 tests/vm/vault.sh log chaos 60    # /root/tessera-ci/chaos.log; ends with "== EXIT n"
 tests/vm/vault.sh attach chaos    # watch live, Ctrl-b d to detach

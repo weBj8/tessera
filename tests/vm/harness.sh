@@ -824,7 +824,13 @@ chaos() {
 		i=$((i + 1))
 	done
 	sleep 2
-	vm "$BUILD_VM" "tess fs create fs3 --nsd d1+d2+d3 --slots ${#VMS[@]} && tess fs list"
+	# CHAOS_LAYOUT=copies: block copies (two of data and metadata over
+	# three failure groups, §10.6.3b) instead of a three-way mirror.
+	if [ "${CHAOS_LAYOUT:-mirror}" = copies ]; then
+		vm "$BUILD_VM" "tess fs create fs3 --nsd d1 --nsd d2 --nsd d3 --copies 2 --meta-copies 2 --slots ${#VMS[@]} && tess fs list"
+	else
+		vm "$BUILD_VM" "tess fs create fs3 --nsd d1+d2+d3 --slots ${#VMS[@]} && tess fs list"
+	fi
 	sleep 2
 	local src=${VMS[-1]}
 	vm "$src" "test -x /root/xfstests/ltp/fsstress"
