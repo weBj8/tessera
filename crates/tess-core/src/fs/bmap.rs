@@ -971,6 +971,12 @@ impl Ctx<'_> {
             let named = matches!(ino, sysino::DISKTAB | sysino::POOLTAB | sysino::JNLTAB)
                 || (ino == sysino::INODE_FILE && first == 0);
             let np = self.fix_meta_copies(p, disk, true, !named, n)?;
+            if np != *p
+                && (sysino::ALLOC_MAP..sysino::ALLOC_MAP + u64::from(super::geo::MAX_POOLS)).contains(&ino)
+                && let Some(e) = self.alloc.segs.get_mut(&(ino, first))
+            {
+                e.0 = np;
+            }
             if ino == sysino::INODE_FILE && first == 0 && np != *p {
                 // Records of inodes below `ipb` are found through it.
                 self.cache.ifile_root = Some(np);

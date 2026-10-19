@@ -47,6 +47,14 @@ pub struct AllocState {
     /// Of `down`, those being repaired (written, not read, §14.2): the
     /// repair may put missing copies there.
     pub recovering: BTreeSet<u32>,
+    /// Block pointers and generations of alloc map segments by `(map
+    /// inode, logical)`, filled at mount (the free count reads every
+    /// segment): an allocation inside a block map walk (an indirect block
+    /// of a growing file) then needs no second, nested walk of the alloc
+    /// map file, which overflowed the kernel stack. The pointers change
+    /// only under the barrier (disks added, metadata copies repaired):
+    /// dropped when it comes back, updated by the repair.
+    pub segs: BTreeMap<(u64, u64), (BlockPtr, u32)>,
 }
 
 impl AllocState {
@@ -120,11 +128,20 @@ impl Ctx<'_> {
         k: u64,
     ) -> Result<(BlockPtr, tess_format::block::Expect), FsError> {
         let (map, logical) = self.geo.seg_logical(region, disk, k)?;
-        let a = self
-            .bmap(map, logical, Create::No)?
-            .ok_or(FsError::Corrupt)?
-            .ptr;
-        let g = self.sys_gen(map)?;
+        let (a, g) = match self.alloc.segs.get(&(map, logical)) {
+            Some(x) => *x,
+            None => {
+                let a = self
+                    .bmap(map, logical, Create::No)?
+                    .ok_or(FsError::Corrupt)?
+                    .ptr;
+                let g = self.sys_gen(map)?;
+                if self.view.is_none() {
+                    self.alloc.segs.insert((map, logical), (a, g));
+                }
+                (a, g)
+            }
+        };
         Ok((a, self.expect(BlockType::Alloc, map, g, logical)))
     }
 
