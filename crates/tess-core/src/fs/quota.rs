@@ -351,7 +351,13 @@ impl Ctx<'_> {
             // Charged before in this transaction without limits: add to
             // it (a writeback group charges every block it maps, three
             // ledger lookups each).
-            if let Some((_, q)) = self.tx.qdelta.iter_mut().rev().find(|(key, _)| *key == (k, id)) {
+            if let Some((_, q)) = self
+                .tx
+                .qdelta
+                .iter_mut()
+                .rev()
+                .find(|(key, _)| *key == (k, id))
+            {
                 q.bytes = q.bytes.wrapping_add(bytes);
                 q.inodes = q.inodes.wrapping_add(inodes);
                 continue;

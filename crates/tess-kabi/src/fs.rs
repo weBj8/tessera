@@ -406,7 +406,8 @@ pub unsafe extern "C" fn tess_node_mount_prepare(
 }
 
 /// A new [`MountPrepare`] (Wire-encoded) arrived: if it is for this mount's
-/// file system, install its policy (§18.3).
+/// file system, install its policy (§18.3) and take its disks. Returns
+/// 1 if disks were added, `TESS_PREP_MEMBERS` set if copies changed.
 ///
 /// # Safety
 /// `f` must be live; `blob` readable for `len` bytes.
@@ -428,7 +429,23 @@ pub unsafe extern "C" fn tess_fs_prepare_changed(
     }
     // Disks added while mounted (§19.3): the C glue opens them, then
     // `tess_fs_disk_join`.
-    let grown = i32::from(extend_disks(f, &p));
+    let mut grown = i32::from(extend_disks(f, &p));
+    // Copies added to or dropped from disks (`tess fs set-copies`): the C
+    // glue adds new members (`tess_disks_members`); dropped ones are no
+    // longer in the prepare, so their state reads as down.
+    if p.n_disks() == f.prep.n_disks() && p.disks != f.prep.disks {
+        // A copy keeps its place: members are only appended or dropped.
+        let same = f.prep.disks.iter().all(|d| {
+            p.disks
+                .iter()
+                .filter(|e| e.index == d.index && e.member == d.member)
+                .all(|e| e.nsd_id == d.nsd_id)
+        });
+        if same {
+            f.prep.disks = p.disks.clone();
+            grown |= TESS_PREP_MEMBERS;
+        }
+    }
     if p.policy == f.prep.policy {
         return grown;
     }
@@ -441,6 +458,9 @@ pub unsafe extern "C" fn tess_fs_prepare_changed(
     }
     grown
 }
+
+/// `tess_fs_prepare_changed`: members of disks changed.
+pub const TESS_PREP_MEMBERS: i32 = 2;
 
 /// Take the disks of `p` past those of the handle (the same disks, one or
 /// more appended); false if there are none (or `p` is not an extension).

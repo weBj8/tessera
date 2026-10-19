@@ -698,14 +698,14 @@ impl Daemon {
         if let Request::Bootstrap { config } = req {
             return self.bootstrap(&config.0, reply);
         }
-        if let Request::LabelDisk {
-            node,
-            ref device,
-            cluster_id,
-            nsd_id,
-            force,
-        } = req
-        {
+        // Requests for a disk of a node: run there (forwarded once).
+        let disk_node = match req {
+            Request::LabelDisk { node, .. }
+            | Request::JoinDisk { node, .. }
+            | Request::ReadLabel { node, .. } => Some(node),
+            _ => None,
+        };
+        if let Some(node) = disk_node {
             if node != self.me() {
                 // Only for a local client: forwarded requests stop here.
                 match reply {
@@ -719,15 +719,59 @@ impl Daemon {
                 }
                 return Ok(());
             }
-            // The cluster id must be ours: only members label disks.
-            let resp = if self.cfg.as_ref().and_then(|c| c.cluster_id().ok()) != Some(cluster_id) {
-                Response::Error(text("not a member of that cluster"))
-            } else {
-                let dev = std::path::Path::new(std::str::from_utf8(&device.0).unwrap_or(""));
-                match crate::disk::label(dev, cluster_id, nsd_id, force) {
-                    Ok(()) => Response::Ok,
-                    Err(e) => Response::Error(text(format!("{}: {e}", self.o.name))),
+            let ours = self.cfg.as_ref().and_then(|c| c.cluster_id().ok());
+            let path =
+                |d: &Bytes| std::path::PathBuf::from(String::from_utf8_lossy(&d.0).into_owned());
+            let err = |name: &str, e: Box<dyn std::error::Error>| {
+                Response::Error(text(format!("{name}: {e}")))
+            };
+            let resp = match req {
+                // The cluster id must be ours: only members label disks.
+                Request::LabelDisk { cluster_id, .. } | Request::JoinDisk { cluster_id, .. }
+                    if ours != Some(cluster_id) =>
+                {
+                    Response::Error(text("not a member of that cluster"))
                 }
+                Request::LabelDisk {
+                    ref device,
+                    cluster_id,
+                    nsd_id,
+                    force,
+                    ..
+                } => match crate::disk::label(&path(device), cluster_id, nsd_id, force) {
+                    Ok(()) => Response::Ok,
+                    Err(e) => err(&self.o.name, e),
+                },
+                Request::JoinDisk {
+                    ref device,
+                    cluster_id,
+                    nsd_id,
+                    fs_id,
+                    index,
+                    min_end,
+                    ..
+                } => match crate::disk::join(
+                    &path(device),
+                    cluster_id,
+                    nsd_id,
+                    fs_id,
+                    index,
+                    min_end,
+                ) {
+                    Ok(()) => Response::Ok,
+                    Err(e) => err(&self.o.name, e),
+                },
+                Request::ReadLabel { ref device, .. } => match crate::disk::read(&path(device)) {
+                    Ok(l) => Response::Label {
+                        nsd_id: l.nsd_id,
+                        fs_id: l.fs_id,
+                        index: l.disk_index,
+                        data_start: l.data_start,
+                        data_end: l.data_end,
+                    },
+                    Err(e) => err(&self.o.name, e),
+                },
+                _ => Response::Error(text("not a disk request")),
             };
             self.reply(reply, resp);
             return Ok(());
@@ -779,7 +823,11 @@ impl Daemon {
                 self.propose(cmd, reply)?;
             }
             Request::Job(j) => self.propose(ConfigCmd::Job(j), reply)?,
-            Request::Status | Request::Bootstrap { .. } | Request::LabelDisk { .. } => {}
+            Request::Status
+            | Request::Bootstrap { .. }
+            | Request::LabelDisk { .. }
+            | Request::JoinDisk { .. }
+            | Request::ReadLabel { .. } => {}
         }
         Ok(())
     }

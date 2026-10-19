@@ -52,8 +52,12 @@ static u32 member_state(struct tess_sb *s, struct tess_member *m)
 	mutex_lock(&tm.lock);
 	st = tess_node_nsd_state(tm.node, s->fs_id, m->nsd_id);
 	mutex_unlock(&tm.lock);
-	/* A handle of a file system not prepared (mkfs) keeps its own. */
-	return st == TESS_STATE_UNKNOWN ? m->state0 : st;
+	/* A mounted file system's copy no longer in its configuration was
+	 * dropped (tess fs set-copies). A handle of a file system not
+	 * prepared (mkfs) keeps its own state. */
+	if (st == TESS_STATE_UNKNOWN)
+		return s->mounted_once ? TESS_DISK_DOWN : m->state0;
+	return st;
 }
 
 /* Transient failures of a member's server are retried this long, unless
@@ -220,7 +224,7 @@ static int disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf,
 {
 	struct tess_disk *d;
 	int sel, err, first_err = -EIO;
-	u32 i;
+	u32 i, n;
 
 	d = get_disk(s, tess_split_disk(disk, &sel));
 	if (!d)
@@ -230,14 +234,16 @@ static int disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf,
 	err = tess_lease_wait();
 	if (err)
 		return err;
+	/* Copies are appended while mounted (tess_disks_members). */
+	n = smp_load_acquire(&d->n);
 	if (sel >= 0) {
-		if (sel >= d->n)
+		if (sel >= n)
 			return -ENODEV;
 		return member_rw(&d->m[sel], off, buf, len, write);
 	}
 	if (write)
 		return disk_write(s, d, off, buf, len);
-	for (i = 0; i < d->n; i++) {
+	for (i = 0; i < n; i++) {
 		struct tess_member *m = &d->m[i];
 
 		if (member_state(s, m) != TESS_DISK_UP)
@@ -245,7 +251,7 @@ static int disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf,
 		reopen_member(s, d, i);
 		if (!READ_ONCE(m->opened))
 			continue;
-		err = member_rw_s(d->n > 1 ? s : NULL, m, off, buf, len, false);
+		err = member_rw_s(n > 1 ? s : NULL, m, off, buf, len, false);
 		if (!err)
 			return 0;
 		pr_warn_ratelimited("tessera: disk %u member %u: read at %llu failed: %d\n",
@@ -262,14 +268,15 @@ static int disk_write(struct tess_sb *s, struct tess_disk *d, u64 off,
 {
 	unsigned long pending = 0;
 	unsigned int waited = 0;
+	u32 n = smp_load_acquire(&d->n);
 	bool any = false;
 	int err = 0;
 	u32 i;
 
-	for (i = 0; i < d->n; i++)
+	for (i = 0; i < n; i++)
 		pending |= BIT(i);
 	for (;;) {
-		for (i = 0; i < d->n; i++) {
+		for (i = 0; i < n; i++) {
 			struct tess_member *m = &d->m[i];
 			u32 st;
 
@@ -285,7 +292,7 @@ static int disk_write(struct tess_sb *s, struct tess_disk *d, u64 off,
 				err = -ENXIO;
 				continue;
 			}
-			err = member_rw_s(d->n > 1 ? s : NULL, m, off, buf, len,
+			err = member_rw_s(n > 1 ? s : NULL, m, off, buf, len,
 					  true);
 			if (!err) {
 				pending &= ~BIT(i);
@@ -360,7 +367,7 @@ int tess_disk_flush(struct tess_sb *s, u32 disk)
 	err = tess_lease_wait();
 	if (err)
 		return err;
-	for (i = 0; i < d->n; i++) {
+	for (i = 0; i < smp_load_acquire(&d->n); i++) {
 		struct tess_member *m = &d->m[i];
 		u32 st = member_state(s, m);
 
@@ -530,6 +537,46 @@ static int open_member(struct tess_sb *s, struct tess_disk *d, u32 i,
  * opened while another member of its disk is up and opened, is skipped:
  * the disk works on its other copies.
  */
+/*
+ * Copies appended to disks of the mounted file system (tess fs
+ * set-copies): take the new members (opened on their first I/O, their
+ * label checked against the file system), written while recovering and
+ * read once up. Mount lock held. Members are only appended, and a member
+ * is complete before the count that publishes it.
+ */
+void tess_disks_members(struct tess_sb *s)
+{
+	u32 i, j, n = READ_ONCE(s->n_disks);
+
+	for (i = 0; i < n; i++) {
+		struct tess_disk *d = &s->disks[i];
+		u32 nm = min_t(u32, tess_fs_n_members(s->fs, d->index),
+			       TESS_MAX_MIRRORS);
+		u8 id[16];
+
+		/* A dropped copy keeps its slot (read as down): a new copy in
+		 * it needs a remount (I/O reads the slots without a lock). */
+		for (j = 0; j < min(nm, d->n); j++) {
+			tess_fs_disk_nsd(s->fs, d->index, j, id);
+			if (memcmp(id, d->m[j].nsd_id, 16))
+				pr_warn_ratelimited("tessera: disk %u copy %u changed while mounted: remount to use it\n",
+						    d->index, j);
+		}
+		if (nm <= d->n)
+			continue;
+		for (j = d->n; j < nm; j++) {
+			struct tess_member *m = &d->m[j];
+
+			memset(m, 0, sizeof(*m));
+			tess_fs_disk_nsd(s->fs, d->index, j, m->nsd_id);
+			m->server = tess_fs_disk_server(s->fs, d->index, j);
+			m->state0 = tess_fs_member_state(s->fs, d->index, j);
+		}
+		smp_store_release(&d->n, nm);
+		pr_info("tessera: disk %u has %u copies\n", d->index, nm);
+	}
+}
+
 /*
  * Disks the file system gained while mounted (§19.3, `tess fs add-disk`
  * on a node that mounts it): open the ones this mount does not have yet

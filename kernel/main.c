@@ -256,7 +256,9 @@ static void tess_prep_work_fn(struct work_struct *w)
 	mutex_lock(&tm.mounts_lock);
 	list_for_each_entry(s, &tm.mounts, list) {
 		tess_lock(s);
-		tess_fs_prepare_changed(s->fs, pw->blob, pw->len);
+		if (tess_fs_prepare_changed(s->fs, pw->blob, pw->len) > 0 &&
+		    s->disks)
+			tess_disks_members(s);
 		tess_unlock(s);
 	}
 	mutex_unlock(&tm.mounts_lock);

@@ -282,6 +282,11 @@
 #define TESS_SNAP_SHIFT 48
 
 /**
+ * `tess_fs_prepare_changed`: members of disks changed.
+ */
+#define TESS_PREP_MEMBERS 2
+
+/**
  * [`tess_fs_rename`] replaced an existing inode (distinct from
  * [`TESS_NEED_IO`]).
  */
@@ -757,7 +762,8 @@ int32_t tess_node_mount_prepare(struct tess_node *n, const uint8_t *blob, size_t
 
 /**
  * A new [`MountPrepare`] (Wire-encoded) arrived: if it is for this mount's
- * file system, install its policy (§18.3).
+ * file system, install its policy (§18.3) and take its disks. Returns
+ * 1 if disks were added, `TESS_PREP_MEMBERS` set if copies changed.
  *
  * # Safety
  * `f` must be live; `blob` readable for `len` bytes.

@@ -1081,11 +1081,38 @@ mirror() {
 	fi
 	vm "${VMS[0]}" "tess fs scrub fs3 --repair" | tee -a "$LOGS/mirror.scrub"
 	vm "${VMS[0]}" "tess fs scrub fs3" | tee -a "$LOGS/mirror.scrub" | grep -q ' 0.0 B unreadable, 0.0 B differing'
+
+	local c3=${VMS[2]} sum3
+	log "a third copy on $c3 while every node mounts fs3 and ${VMS[1]} appends"
+	vm "$c3" "tess nsd create d3 --device $(data_disk "$c3") --fg 3 --force"
+	sleep 2
+	vm "${VMS[1]}" "mkdir -p $m/w; for i in \$(seq 200); do echo copy \$i >>$m/w/copies.log; sleep 0.05; done" &
+	vm "${VMS[0]}" "tess fs set-copies fs3 3 --nsd d3" | tee "$LOGS/mirror.copies"
+	wait
+	grep -q 'fs3 has 3 copies of every disk' "$LOGS/mirror.copies"
+	vm "${VMS[0]}" "tess fs list; tess nsd list" | tee -a "$LOGS/mirror.copies"
+	grep -q 'd1+d2+d3' "$LOGS/mirror.copies"
+	[ "$(vm "${VMS[2]}" "wc -l <$m/w/copies.log")" = 200 ]
+	sum3=$(vm "${VMS[2]}" "cat $m/dir/* $m/w/* | sha256sum")
+	log "the third copy holds everything: stop d1 and d2, read from d3 alone"
+	vm "${VMS[0]}" "tess nsd stop d1 && tess nsd stop d2"
+	for v in "${VMS[@]}"; do
+		vm "$v" "umount $m && tess fs mount fs3 $m"
+	done
+	[ "$(vm "${VMS[1]}" "echo 3 >/proc/sys/vm/drop_caches; cat $m/dir/* $m/w/* | sha256sum")" = "$sum3" ]
+	vm "${VMS[0]}" "tess nsd start d1 && tess nsd start d2" | tee -a "$LOGS/mirror.copies"
+	log "back to two copies: d3 is free again"
+	vm "${VMS[0]}" "tess fs set-copies fs3 2" | tee -a "$LOGS/mirror.copies"
+	grep -q 'free now: d3' "$LOGS/mirror.copies"
+	[ "$(vm "${VMS[2]}" "echo 3 >/proc/sys/vm/drop_caches; cat $m/dir/* $m/w/* | sha256sum")" = "$sum3" ]
+	vm "${VMS[0]}" "sync -f $m && tess fs scrub fs3" | tee -a "$LOGS/mirror.scrub" | grep -q ' 0.0 B unreadable, 0.0 B differing'
 	for v in "${VMS[@]}"; do
 		vm "$v" "umount $m"
 	done
+	vm "${VMS[0]}" "tess fs fsck fs3" | tee "$LOGS/mirror.fsck"
+	grep -q ' 0 problems, 0 repaired, 0 orphans' "$LOGS/mirror.fsck"
 	logs
-	log "PASS: mirrored disk survived its server's failure, resync and the loss of the other copy"
+	log "PASS: mirrored disk survived its server's failure, resync, the loss of the other copy, and a copy added and dropped while mounted"
 }
 
 # Path of VM $1's second test disk (40 GiB), added to the VM if missing.

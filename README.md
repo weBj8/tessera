@@ -67,7 +67,7 @@ still simpler than the design.
 | --- | --- |
 | `tessera.ko` | The file system: `mount -t tessera NAME DIR` (after `tess fs prepare NAME`) or `tess fs mount NAME DIR` |
 | `tesserad` | The per-node daemon (systemd unit `tesserad.service`). Runs this node's member of the configuration store, serves `tess` on `/run/tessera/tesserad.sock`, keeps the module's view of the cluster up to date, serves metrics on port 9273 |
-| `tess` | `cluster` (`create`, `key`, `join-key`, `show`, `status`, `set`), `node` (`add`, `remove`, `list`, `status`), `nsd` (`create`, `list`, `stop`, `start`), `fs` (`create`, `delete`, `list`, `mount`, `prepare`, `add-disk`, `remove-disk`, `restripe`, `migrate`, `scrub`, `fsck`), `quota`, `pool`, `file`, `policy`, `fileset`, `snapshot`, `job`, `upgrade`, `metrics` |
+| `tess` | `cluster` (`create`, `key`, `join-key`, `show`, `status`, `set`), `node` (`add`, `remove`, `list`, `status`), `nsd` (`create`, `list`, `stop`, `start`), `fs` (`create`, `delete`, `list`, `mount`, `prepare`, `add-disk`, `remove-disk`, `set-copies`, `restripe`, `migrate`, `scrub`, `fsck`), `quota`, `pool`, `file`, `policy`, `fileset`, `snapshot`, `job`, `upgrade`, `metrics` |
 | `tess-tools` | `label`, `show-label`, `mkfs`, `dump`, `fsck`: work on disks or images directly, without the module |
 
 ## Build

@@ -167,6 +167,20 @@ tess fs scrub fs1             # reads every used block of every copy; exit statu
 tess fs scrub fs1 --repair    # rewrites unreadable or differing copies from the first good one
 ```
 
+Change the number of copies of every disk, mounted and in use (1 to 3):
+
+```sh
+tess nsd create d5 --server n3 --device /dev/sdc   # a free NSD per disk and added copy
+tess fs set-copies fs1 3 --nsd d5 --nsd d6        # in disk order, each on a node no other copy of its disk is on
+tess fs set-copies fs1 2                          # drop the last copy of every disk; its NSDs are free again
+```
+
+Adding copies writes to the new NSDs at once, copies what the others hold
+(a resync, so run it on a node that mounts the file system), then reads
+from them. A copy dropped while a node mounts the file system keeps its
+slot on that node until it remounts: adding copies again there needs the
+remount.
+
 A file system without mirrors can't survive the loss of a disk's server:
 its I/O to that disk fails after 30 s of retries (G44).
 

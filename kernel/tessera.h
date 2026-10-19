@@ -471,6 +471,7 @@ int tess_bdev_rw(struct block_device *bdev, u64 off, void *buf, size_t len,
 		 bool write);
 int tess_disks_open(struct tess_sb *s);
 int tess_disks_grow(struct tess_sb *s);
+void tess_disks_members(struct tess_sb *s);
 /* Copy what differs to member `member` of disk `index` (§14.2). */
 int tess_resync(struct tess_sb *s, u32 index, u32 member, u64 *scanned,
 		u64 *copied);
