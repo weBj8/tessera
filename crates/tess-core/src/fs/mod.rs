@@ -38,13 +38,13 @@ use tess_format::inode::{self, DiskInode};
 
 pub use names::{MAX_LINKS, MAX_SYMLINK, NewLink, Renamed, rename_flags};
 pub use ops::{
-    Attr, DirEntryOut, Fs, IoReq, MountDisk, MoveSel, NewDisk, NewInode, SetAttr, StatFs,
-    barrier_key,
+    Attr, DirEntryOut, Fs, IoReq, MountDisk, MoveItem, MoveSel, NewDisk, NewInode, SetAttr, StatFs,
+    barrier_key, move_how,
 };
 
 use alloc::AllocState;
 use bmap::Create;
-use cache::{Cache, Loc, Tx};
+use cache::{Alts, Cache, Loc, Tx};
 use geo::{Geometry, sysino};
 
 /// Bits of an I/O request's disk number above the logical disk index:
@@ -523,18 +523,42 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// Queue zeroing of a whole block before it is used.
-    pub fn zero_block(&mut self, a: DiskAddr) -> Result<(), FsError> {
-        let loc = self.loc(a)?;
-        self.tx.zero.push((loc, self.geo.block_size() as u64));
+    /// Queue zeroing of a whole block (every copy) before it is used.
+    pub fn zero_block(&mut self, p: &BlockPtr) -> Result<(), FsError> {
+        let (loc, alt) = self.locs(p)?;
+        self.tx.zero.push((loc, alt, self.geo.block_size() as u64));
         Ok(())
+    }
+
+    /// Location of a block's first copy and its other copies (§10.6).
+    pub fn locs(&self, p: &BlockPtr) -> Result<(Loc, Alts), FsError> {
+        let mut first = None;
+        let mut alt = Alts::NONE;
+        let mut k = 0;
+        for (_, a) in p.replicas() {
+            let l = self.loc(*a)?;
+            if first.is_none() {
+                first = Some(l);
+            } else if let Some(s) = alt.0.get_mut(k) {
+                *s = l;
+                k += 1;
+            }
+        }
+        Ok((first.ok_or(FsError::Corrupt)?, alt))
     }
 }
 
 /// A single-replica pointer to a full block.
 pub(crate) fn full_ptr(geo: &Geometry, a: DiskAddr) -> BlockPtr {
+    copies_ptr(geo, &[a])
+}
+
+/// A pointer to a full block with copies `a` (the first is read first).
+pub(crate) fn copies_ptr(geo: &Geometry, a: &[DiskAddr]) -> BlockPtr {
     let mut p = BlockPtr::NULL;
-    p.addr[0] = a;
+    for (s, x) in p.addr.iter_mut().zip(a) {
+        *s = *x;
+    }
     p.nsub = geo.subs_per_block() as u16;
     p.birth = geo.snap_epoch;
     p

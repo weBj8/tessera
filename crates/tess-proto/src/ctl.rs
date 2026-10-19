@@ -272,6 +272,9 @@ pub struct MountPrepare {
     pub slot_nodes: Vec<NodeId>,
     /// Policy rules (§18, text); placement rules apply at create.
     pub policy: Bytes,
+    /// Copies of each data block of new files (§14.1); 0: the file
+    /// system's recorded default.
+    pub data_copies: u8,
 }
 
 /// Longest policy text.
@@ -371,6 +374,10 @@ pub struct Mkfs {
     pub now_ns: u64,
     /// Copies of every block (mirror group size of each disk, §10.6).
     pub replicas: u8,
+    /// Copies of each data block in the block map (§10.6, §14.1): new
+    /// files' default and the most any file may have (fixed).
+    pub data_copies: u8,
+    pub max_data_copies: u8,
     /// Sorted by `(disk.index, disk.member)` as in [`MountPrepare`];
     /// every disk must carry a free label of `cluster_id`, or with
     /// `force`, any label of its NSD in `cluster_id`.
@@ -421,6 +428,7 @@ impl Mkfs {
             disks: self.disks.iter().map(|d| d.disk.clone()).collect(),
             slot_nodes: Vec::new(),
             policy: Bytes::default(),
+            data_copies: 0,
         }
     }
 }
@@ -501,6 +509,11 @@ pub mod job_kind {
     pub const EMPTY_DISK: u8 = 1;
     /// Move every file's data to pool `arg`.
     pub const MIGRATE: u8 = 2;
+    /// Give every block its file's number of copies (§14.1).
+    pub const REPLICATE: u8 = 3;
+    /// Rewrite every copy on disk `arg` from another copy (the disk
+    /// missed writes while it was down, §14.2).
+    pub const REPAIR: u8 = 4;
 }
 
 /// One chunk of a parallel admin job (`JOB_STEP`, §19.3): process the
@@ -732,6 +745,10 @@ pub mod pool_op {
     pub const MIGRATE: u8 = 1;
     /// Space of pool `pool` of the file system holding `path`.
     pub const STAT: u8 = 2;
+    /// Give the file `pool` copies of each data block (§14.1, `tess file
+    /// set-copies`, GPFS `mmchattr -r`): new blocks get them, existing
+    /// ones are copied (or their extra copies freed) at once.
+    pub const COPIES: u8 = 3;
 }
 
 /// Longest path in a [`PoolReq`].
@@ -751,7 +768,7 @@ pub struct PoolReq {
 impl PoolReq {
     pub fn check(&self) -> Result<(), WireError> {
         let p = &self.path.0;
-        if p.is_empty() || p.len() > MAX_POOL_PATH || p.contains(&0) || self.op > pool_op::STAT {
+        if p.is_empty() || p.len() > MAX_POOL_PATH || p.contains(&0) || self.op > pool_op::COPIES {
             return Err(WireError::Invalid);
         }
         Ok(())
@@ -768,6 +785,8 @@ pub struct PoolReply {
     pub free: u64,
     /// Blocks copied by a migration.
     pub moved: u64,
+    /// Copies of the file's data blocks (§14.1).
+    pub copies: u8,
 }
 
 /// Upper bound on NSDs served by one node.

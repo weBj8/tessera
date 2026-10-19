@@ -110,6 +110,18 @@ impl Ctx<'_> {
         self.free_block(a)
     }
 
+    /// [`Ctx::release`] of every copy of block `p`.
+    pub(crate) fn release_ptr(
+        &mut self,
+        ino: u64,
+        p: &tess_format::addr::BlockPtr,
+    ) -> Result<(), FsError> {
+        for (_, a) in p.replicas() {
+            self.release(ino, *a, p.birth)?;
+        }
+        Ok(())
+    }
+
     /// The deferred snapshot work of this operation: record copies and
     /// dead list appends (§15.1).
     pub(crate) fn snap_flush(&mut self) -> Result<(), FsError> {

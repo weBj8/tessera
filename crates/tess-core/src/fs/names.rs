@@ -327,7 +327,7 @@ impl Fs {
                 ctime: now,
                 btime: now,
                 generation,
-                repl_data: 1,
+                repl_data: c.geo.repl_data,
                 repl_meta: 1,
                 parent_hint: dir,
                 flags: if inline { iflags::INLINE_DATA } else { 0 },
@@ -349,8 +349,8 @@ impl Fs {
                     .map_err(|_| FsError::NoSpace)?;
                 buf.extend_from_slice(target);
                 buf.resize(symlink_io_len(target.len()), 0);
-                let loc = c.loc(m.addr)?;
-                c.tx.data.push((loc, buf));
+                let (loc, alt) = c.locs(&m.ptr)?;
+                c.tx.data.push((loc, alt, buf));
             }
             c.touch_dir(dir, 0, now)?;
             let d = c.inode(ino)?;

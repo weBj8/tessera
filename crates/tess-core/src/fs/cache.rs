@@ -25,8 +25,50 @@ pub struct Loc {
 }
 
 impl Loc {
+    /// No location (disk 0).
+    pub const NONE: Self = Self { disk: 0, off: 0 };
+
     pub fn new(disk: u32, off: u64) -> Self {
         Self { disk, off }
+    }
+
+    pub fn is_none(&self) -> bool {
+        self.disk == 0
+    }
+}
+
+/// The other copies of a location (§10.6): up to two, [`Loc::NONE`] for
+/// none. A block's copies are on disks of different failure groups, each
+/// at its own offset; a unit inside a block has the same offset within
+/// each copy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Alts(pub [Loc; 2]);
+
+impl Default for Loc {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl Alts {
+    pub const NONE: Self = Self([Loc::NONE; 2]);
+
+    pub fn is_none(&self) -> bool {
+        self.0.iter().all(Loc::is_none)
+    }
+
+    /// The copies that exist.
+    pub fn iter(&self) -> impl Iterator<Item = &Loc> {
+        self.0.iter().filter(|l| !l.is_none())
+    }
+
+    /// The same copies `delta` bytes further on.
+    pub fn shifted(&self, delta: u64) -> Self {
+        let mut a = *self;
+        for l in a.0.iter_mut().filter(|l| !l.is_none()) {
+            l.off += delta;
+        }
+        a
     }
 }
 
@@ -417,11 +459,22 @@ impl Cache {
     }
 }
 
+/// A data copy of a transaction: `len` bytes from `from` (or one of its
+/// copies) to `to` and its copies.
+#[derive(Debug, Clone, Copy)]
+pub struct Copy {
+    pub from: Loc,
+    pub from_alt: Alts,
+    pub to: Loc,
+    pub alt: Alts,
+    pub len: u64,
+}
+
 /// Side effects of a committed transaction.
 pub struct Effects {
-    pub zero: Vec<(Loc, u64)>,
-    pub copy: Vec<(Loc, Loc, u64)>,
-    pub data: Vec<(Loc, Vec<u8>)>,
+    pub zero: Vec<(Loc, Alts, u64)>,
+    pub copy: Vec<Copy>,
+    pub data: Vec<(Loc, Alts, Vec<u8>)>,
     pub freed: Vec<(u32, u64)>,
     pub allocated: u64,
 }
@@ -434,13 +487,14 @@ pub struct Tx {
     unsealed: BTreeSet<Loc>,
     /// Ranges to zero on disk before the next data or metadata write
     /// (newly allocated blocks that are not written as a whole unit).
-    pub zero: Vec<(Loc, u64)>,
-    /// Data copies `(from, to, len)` (copy-on-write of a block shared with
-    /// a snapshot, §15.1), done before the caller writes into `to`.
-    pub copy: Vec<(Loc, Loc, u64)>,
+    /// At every copy of the block (`Alts`, §10.6).
+    pub zero: Vec<(Loc, Alts, u64)>,
+    /// Data copies (copy-on-write of a block shared with a snapshot,
+    /// §15.1), done before the caller writes into the target.
+    pub copy: Vec<Copy>,
     /// Data written outside the journal before the transaction commits
     /// (ordered data, e.g. long symlink targets), after the zeroing.
-    pub data: Vec<(Loc, Vec<u8>)>,
+    pub data: Vec<(Loc, Alts, Vec<u8>)>,
     /// Blocks freed by this transaction: `(disk, block)`.
     pub freed: Vec<(u32, u64)>,
     /// Blocks allocated by this transaction.

@@ -28,7 +28,7 @@ use tess_format::systab::{JournalSlot, PoolEntry, SlotState, encode_table, pool_
 use tess_format::{FORMAT_VERSION, Fixed};
 
 use super::bmap::ind_logical;
-use super::cache::Loc;
+use super::cache::{Alts, Loc};
 use super::geo::{Disk, Geometry, MAX_LOG_SLOTS, MAX_POOLS, sysino};
 use super::ops::DESC_SLOT_B;
 use super::{FsError, IoReq, full_ptr};
@@ -49,9 +49,14 @@ pub struct MkfsParams {
     pub log_slots: u32,
     pub journal_bytes: u64,
     pub now_ns: u64,
-    /// Mirror copies per logical disk (recorded in the descriptor).
+    /// Copies of every metadata block and default copies of new files'
+    /// data blocks (§10.6, GPFS `-m`/`-r`), and the most a block may
+    /// ever have (`-M`/`-R`, fixed). Independent of mirrored disks (a
+    /// disk's mirrors copy everything on it below the block map).
     pub repl_meta: u8,
     pub repl_data: u8,
+    pub max_repl_meta: u8,
+    pub max_repl_data: u8,
     /// Storage pools, pool `i` is `pools[i]`; pool 0 is `system` (§9.1).
     pub pools: Vec<PoolSpec>,
     /// Pool new files go to (§18).
@@ -95,6 +100,8 @@ impl MkfsParams {
             now_ns,
             repl_meta: 1,
             repl_data: 1,
+            max_repl_meta: 1,
+            max_repl_data: 1,
             pools: vec![PoolSpec {
                 name: b"system".to_vec(),
             }],
@@ -272,8 +279,16 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
     }) {
         return Err(FsError::Inval);
     }
-    let repl = disks.iter().map(|d| d.mirrors.len() + 1).min().unwrap_or(1) as u8;
-    if p.repl_meta > repl || p.repl_data > repl || p.repl_meta == 0 || p.repl_data == 0 {
+    let r = 1..=tess_format::MAX_REPL as u8;
+    if !r.contains(&p.repl_meta)
+        || !r.contains(&p.repl_data)
+        || !r.contains(&p.max_repl_meta)
+        || !r.contains(&p.max_repl_data)
+        || p.repl_meta > p.max_repl_meta
+        || p.repl_data > p.max_repl_data
+        // Metadata copies in the block map are not implemented yet (G22).
+        || p.repl_meta != 1
+    {
         return Err(FsError::Inval);
     }
     let bs = 1u64 << p.block_shift;
@@ -346,6 +361,8 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
             .collect(),
         repl_meta: p.repl_meta,
         repl_data: p.repl_data,
+        max_repl_meta: p.max_repl_meta,
+        max_repl_data: p.max_repl_data,
         pools: p
             .pools
             .iter()
@@ -663,20 +680,27 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
             out.push(IoReq::Zero {
                 loc: b.loc(*a)?,
                 len: bs,
+                alt: Alts::NONE,
             });
         }
     }
     for (loc, data) in core::mem::take(&mut b.units) {
-        out.push(IoReq::Write { loc, data });
+        out.push(IoReq::Write {
+            loc,
+            data,
+            alt: Alts::NONE,
+        });
     }
     for d in b.geo.disks.iter().take(Geometry::desc_set(disks.len())) {
         out.push(IoReq::Write {
             loc: Loc::new(d.index, d.data_start),
             data: dblock.clone(),
+            alt: Alts::NONE,
         });
         out.push(IoReq::Zero {
             loc: Loc::new(d.index, d.data_start + DESC_SLOT_B),
             len: DESC_BLOCK_SIZE as u64,
+            alt: Alts::NONE,
         });
     }
     labels(disks, p.fs_id, &mut out)?;
@@ -711,8 +735,8 @@ fn descriptor(
         created_at_ns: p.now_ns,
         hash_salt: p.hash_salt,
         inode_size: p.inode_size,
-        max_repl_data: p.repl_data,
-        max_repl_meta: p.repl_meta,
+        max_repl_data: p.max_repl_data,
+        max_repl_meta: p.max_repl_meta,
         def_repl_data: p.repl_data,
         def_repl_meta: p.repl_meta,
         n_pools: p.pools.len() as u16,
@@ -786,6 +810,7 @@ fn labels(disks: &[MkfsDisk], fs_id: [u8; 16], out: &mut Vec<IoReq>) -> Result<(
                 out.push(IoReq::Write {
                     loc: Loc::new(super::member_disk(index, m as u32), off),
                     data: bytes.to_vec(),
+                    alt: Alts::NONE,
                 });
             }
         }

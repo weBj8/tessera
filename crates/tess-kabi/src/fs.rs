@@ -150,6 +150,41 @@ pub struct tess_io {
     /// Source of a `TESS_IO_COPY`.
     pub src_disk: u32,
     pub src_off: u64,
+    /// The other copies of `disk`/`off` (§10.6; disk 0: none): written
+    /// too, read if the first cannot be.
+    pub alt: [tess_copy; 2],
+    /// The other copies of the source of a `TESS_IO_COPY`.
+    pub src_alt: [tess_copy; 2],
+}
+
+/// One copy of a block (§10.6): disk 0 for none.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+#[allow(non_camel_case_types)]
+pub struct tess_copy {
+    pub disk: u32,
+    pub off: u64,
+}
+
+/// Where a block of file data is: its first copy and the others.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+#[allow(non_camel_case_types)]
+pub struct tess_loc {
+    pub disk: u32,
+    pub off: u64,
+    pub alt: [tess_copy; 2],
+}
+
+fn copies(a: &tess_core::fs::cache::Alts) -> [tess_copy; 2] {
+    let mut c = [tess_copy::default(); 2];
+    for (x, l) in c.iter_mut().zip(a.0.iter()) {
+        *x = tess_copy {
+            disk: l.disk,
+            off: l.off,
+        };
+    }
+    c
 }
 
 #[repr(C)]
@@ -446,6 +481,8 @@ pub unsafe extern "C" fn tess_fs_prepare_changed(
             grown |= TESS_PREP_MEMBERS;
         }
     }
+    f.prep.data_copies = p.data_copies;
+    push_down(f);
     if p.policy == f.prep.policy {
         return grown;
     }
@@ -457,6 +494,29 @@ pub unsafe extern "C" fn tess_fs_prepare_changed(
         x.set_policy(pol);
     }
     grown
+}
+
+/// Tell the core which disks have no member that is up (§6.4): nothing
+/// new is allocated on them, so a block's copies go to disks that take
+/// writes now.
+fn push_down(f: &mut tess_fs) {
+    use tess_proto::ctl::disk_state;
+    let mut down = alloc::collections::BTreeSet::new();
+    let mut rec = alloc::collections::BTreeSet::new();
+    for i in 1..=f.prep.n_disks() {
+        if !f.prep.members(i).any(|d| d.state == disk_state::UP) {
+            down.insert(i);
+            if f.prep.members(i).any(|d| d.state == disk_state::RECOVERING) {
+                rec.insert(i);
+            }
+        }
+    }
+    let n = f.prep.data_copies;
+    if let Some(x) = f.fs.as_mut() {
+        x.set_down_disks(down);
+        x.set_recovering_disks(rec);
+        x.set_default_copies(n);
+    }
 }
 
 /// `tess_fs_prepare_changed`: members of disks changed.
@@ -808,6 +868,7 @@ pub unsafe extern "C" fn tess_fs_add_disk(f: *mut tess_fs, now: tess_ts) -> i32 
                     off,
                 ),
                 data: <[u8]>::to_vec(&bytes),
+                alt: tess_core::fs::cache::Alts::NONE,
             });
         }
     }
@@ -863,8 +924,12 @@ pub unsafe extern "C" fn tess_fs_mkfs(f: *mut tess_fs) -> i32 {
     let r = &job.req;
     let mut p = MkfsParams::new(r.fs_id, &r.fs_name.0, r.hash_salt, r.log_slots, r.now_ns);
     p.journal_bytes = r.journal_bytes;
-    p.repl_meta = r.replicas.max(1);
-    p.repl_data = r.replicas.max(1);
+    // Block copies in the block map (§10.6); a disk's mirrors copy
+    // everything on it below the block map.
+    p.repl_meta = 1;
+    p.max_repl_meta = 1;
+    p.repl_data = r.data_copies.max(1);
+    p.max_repl_data = r.max_data_copies.max(p.repl_data);
     p.pools = r
         .pools
         .iter()
@@ -1121,31 +1186,44 @@ pub unsafe extern "C" fn tess_fs_pop_io(f: *mut tess_fs, out: *mut tess_io) -> b
         data: core::ptr::null(),
         src_disk: 0,
         src_off: 0,
+        alt: [tess_copy::default(); 2],
+        src_alt: [tess_copy::default(); 2],
     };
     match r {
-        IoReq::Read { loc, len } => {
+        IoReq::Read { loc, len, alt } => {
             io.kind = TESS_IO_READ;
             (io.disk, io.off, io.len) = (loc.disk, loc.off, u64::from(len));
+            io.alt = copies(&alt);
         }
-        IoReq::Write { loc, data } => {
+        IoReq::Write { loc, data, alt } => {
             io.kind = TESS_IO_WRITE;
             (io.disk, io.off, io.len) = (loc.disk, loc.off, data.len() as u64);
+            io.alt = copies(&alt);
             f.held = data;
             io.data = f.held.as_ptr();
         }
-        IoReq::Zero { loc, len } => {
+        IoReq::Zero { loc, len, alt } => {
             io.kind = TESS_IO_ZERO;
             (io.disk, io.off, io.len) = (loc.disk, loc.off, len);
+            io.alt = copies(&alt);
         }
         IoReq::Flush { disk } => {
             io.kind = TESS_IO_FLUSH;
             io.disk = disk;
         }
-        IoReq::Copy { from, to, len } => {
+        IoReq::Copy {
+            from,
+            from_alt,
+            to,
+            alt,
+            len,
+        } => {
             // `off`/`disk` are the destination, the source in `src_*`.
             io.kind = TESS_IO_COPY;
             (io.disk, io.off, io.len) = (to.disk, to.off, len);
             (io.src_disk, io.src_off) = (from.disk, from.off);
+            io.alt = copies(&alt);
+            io.src_alt = copies(&from_alt);
         }
     }
     *out = io;
@@ -1247,6 +1325,7 @@ pub unsafe extern "C" fn tess_fs_mount(f: *mut tess_fs, now: tess_ts) -> i32 {
             // here places nothing.
             x.set_policy(tess_core::policy::parse(&p.policy.0).unwrap_or_default());
         }
+        push_down(f);
     }
     result(f.fs().and_then(|x| x.mount(ts(now))), |_| ())
 }
@@ -1608,10 +1687,10 @@ pub unsafe extern "C" fn tess_fs_map(
     ino: u64,
     logical: u64,
     create: u32,
-    disk: *mut u32,
-    off: *mut u64,
+    loc: *mut tess_loc,
     fresh: *mut bool,
 ) -> i32 {
+    use tess_core::fs::bmap::Create;
     // SAFETY: caller contract.
     let Some(f) = (unsafe { fs(f) }) else {
         return TESS_EINVAL;
@@ -1619,17 +1698,24 @@ pub unsafe extern "C" fn tess_fs_map(
     if create != TESS_MAP_READ && split_view(ino).1.is_some() {
         return -30; // EROFS
     }
-    let r = viewed(f, ino, |x, i| match create {
-        TESS_MAP_READ => x.map(i, logical, false),
-        TESS_MAP_WHOLE => x.map_whole(i, logical),
-        _ => x.map(i, logical, true),
-    });
+    let how = match create {
+        TESS_MAP_READ => Create::No,
+        TESS_MAP_WHOLE => Create::Whole,
+        _ => Create::Data,
+    };
+    let r = viewed(f, ino, |x, i| x.map_copies(i, logical, how));
     result(r, |m| {
-        let (l, n) = m.unwrap_or((Loc::new(0, 0), false));
+        let (l, a, n) = m.unwrap_or((Loc::new(0, 0), tess_core::fs::cache::Alts::NONE, false));
         // SAFETY: caller contract.
         unsafe {
-            put(disk, l.disk);
-            put(off, l.off);
+            put(
+                loc,
+                tess_loc {
+                    disk: l.disk,
+                    off: l.off,
+                    alt: copies(&a),
+                },
+            );
             put(fresh, n);
         }
     })
@@ -1648,8 +1734,7 @@ pub unsafe extern "C" fn tess_fs_map_range(
     ino: u64,
     first: u64,
     n: u32,
-    disk: *mut u32,
-    off: *mut u64,
+    loc: *mut tess_loc,
     unwritten: *mut bool,
 ) -> i32 {
     // SAFETY: caller contract.
@@ -1659,16 +1744,25 @@ pub unsafe extern "C" fn tess_fs_map_range(
     if n == 0 || n as usize > TESS_MAP_RANGE_MAX || split_view(ino).1.is_some() {
         return TESS_EINVAL;
     }
-    result(f.fs().and_then(|x| x.map_whole_range(ino, first, n)), |v| {
-        for (i, (l, u)) in v.iter().enumerate() {
-            // SAFETY: caller contract (n entries, v has n).
-            unsafe {
-                put(disk.add(i), l.disk);
-                put(off.add(i), l.off);
-                put(unwritten.add(i), *u);
+    result(
+        f.fs().and_then(|x| x.map_whole_range_copies(ino, first, n)),
+        |v| {
+            for (i, (l, a, u)) in v.iter().enumerate() {
+                // SAFETY: caller contract (n entries, v has n).
+                unsafe {
+                    put(
+                        loc.add(i),
+                        tess_loc {
+                            disk: l.disk,
+                            off: l.off,
+                            alt: copies(a),
+                        },
+                    );
+                    put(unwritten.add(i), *u);
+                }
             }
-        }
-    })
+        },
+    )
 }
 
 /// Most blocks of one `tess_fs_map_range`.
@@ -1738,6 +1832,9 @@ pub struct tess_migrate {
     pub to_off: u64,
     pub from_disk: u32,
     pub to_disk: u32,
+    /// Copy slot of the block and what the switch does (`MoveItem`).
+    pub slot: u8,
+    pub how: u8,
 }
 
 /// `JobStep.kind` values, also the move kinds of [`tess_fs_move_alloc`].
@@ -1750,14 +1847,58 @@ const _: () = assert!(
         && TESS_JOB_MIGRATE == tess_proto::ctl::job_kind::MIGRATE as u32
 );
 
+/// Replication (§14.1): `arg` 0: each file's own copies (`tess fs
+/// restripe --replicate`); else every file gets `arg` copies first.
+pub const TESS_JOB_REPLICATE: u32 = 3;
+/// Rewrite the copies on disk `arg` from the others (§14.2).
+pub const TESS_JOB_REPAIR: u32 = 4;
+const _: () = assert!(
+    TESS_JOB_REPLICATE == tess_proto::ctl::job_kind::REPLICATE as u32
+        && TESS_JOB_REPAIR == tess_proto::ctl::job_kind::REPAIR as u32
+);
+
 fn move_sel(kind: u32, arg: u32) -> Option<tess_core::fs::MoveSel> {
     use tess_core::fs::MoveSel;
     match kind {
         TESS_JOB_RESTRIPE => Some(MoveSel::Stripe),
         TESS_JOB_EMPTY_DISK => Some(MoveSel::OffDisk(arg)),
         TESS_JOB_MIGRATE => u16::try_from(arg).ok().map(MoveSel::Pool),
+        TESS_JOB_REPLICATE => u8::try_from(arg).ok().map(MoveSel::Replicate),
+        TESS_JOB_REPAIR => Some(MoveSel::Repair(arg)),
         _ => None,
     }
+}
+
+/// Copies of each new data block of `ino` (`Fs::set_copies`).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_set_copies(f: *mut tess_fs, ino: u64, n: u32) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    let Ok(n) = u8::try_from(n) else {
+        return TESS_EINVAL;
+    };
+    result(f.fs().and_then(|x| x.set_copies(ino, n)), |()| {})
+}
+
+/// Copies of each new data block of `ino` into `*n`.
+///
+/// # Safety
+/// `f` must be live; `n` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_copies_of(f: *mut tess_fs, ino: u64, n: *mut u32) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    result(f.fs().and_then(|x| x.copies_of(ino)), |c| {
+        // SAFETY: caller contract.
+        unsafe { put(n, u32::from(c)) }
+    })
 }
 
 /// Moving data blocks step 1 ([`Fs::move_alloc`](tess_core::fs::Fs);
@@ -1794,15 +1935,17 @@ pub unsafe extern "C" fn tess_fs_move_alloc(
         f.fs()
             .and_then(|x| x.move_alloc(ino, first, max as usize, sel)),
         |(v, nx)| {
-            for (i, (l, a, b)) in v.iter().enumerate() {
+            for (i, m) in v.iter().enumerate() {
                 // SAFETY: caller contract: `i < max`.
                 unsafe {
                     out.add(i).write(tess_migrate {
-                        logical: *l,
-                        from_off: a.off,
-                        to_off: b.off,
-                        from_disk: a.disk,
-                        to_disk: b.disk,
+                        logical: m.logical,
+                        from_off: m.from.off,
+                        to_off: m.to.off,
+                        from_disk: m.from.disk,
+                        to_disk: m.to.disk,
+                        slot: m.slot,
+                        how: m.how,
                     })
                 };
             }
@@ -1840,11 +1983,13 @@ pub unsafe extern "C" fn tess_fs_move_switch(
     for i in 0..n as usize {
         // SAFETY: caller contract.
         let m = unsafe { moved.add(i).read() };
-        v.push((
-            m.logical,
-            tess_core::fs::cache::Loc::new(m.from_disk, m.from_off),
-            tess_core::fs::cache::Loc::new(m.to_disk, m.to_off),
-        ));
+        v.push(tess_core::fs::MoveItem {
+            logical: m.logical,
+            slot: m.slot,
+            how: m.how,
+            from: Loc::new(m.from_disk, m.from_off),
+            to: Loc::new(m.to_disk, m.to_off),
+        });
     }
     result(f.fs().and_then(|x| x.move_switch(ino, sel, &v)), |_| ())
 }
@@ -3388,12 +3533,15 @@ pub const TESS_POOL_GET: u32 = 0;
 pub const TESS_POOL_MIGRATE: u32 = 1;
 /// `PoolReq.op`: space of `pool`.
 pub const TESS_POOL_STAT: u32 = 2;
+/// `PoolReq.op`: `pool` copies of each data block.
+pub const TESS_POOL_COPIES: u32 = 3;
 /// Longest path of a `POOL` request.
 pub const TESS_MAX_POOL_PATH: usize = 4096;
 const _: () = assert!(
     TESS_POOL_GET == tess_proto::ctl::pool_op::GET as u32
         && TESS_POOL_MIGRATE == tess_proto::ctl::pool_op::MIGRATE as u32
         && TESS_POOL_STAT == tess_proto::ctl::pool_op::STAT as u32
+        && TESS_POOL_COPIES == tess_proto::ctl::pool_op::COPIES as u32
         && TESS_MAX_POOL_PATH == tess_proto::ctl::MAX_POOL_PATH
 );
 
@@ -3441,6 +3589,7 @@ pub unsafe extern "C" fn tess_pool_reply(
     blocks: u64,
     free: u64,
     moved: u64,
+    copies: u32,
     out: *mut u8,
     cap: usize,
 ) -> i32 {
@@ -3450,6 +3599,7 @@ pub unsafe extern "C" fn tess_pool_reply(
         blocks,
         free,
         moved,
+        copies: copies as u8,
     };
     let Ok(b) = r.to_vec() else {
         return TESS_EINVAL;

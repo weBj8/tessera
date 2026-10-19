@@ -132,10 +132,13 @@ pub struct Geometry {
     pub ifile_root: DiskAddr,
     /// Sorted by index, indices `1..=n`.
     pub disks: Vec<Disk>,
-    /// Replicas of metadata blocks and default replicas of file data
-    /// (§10.6).
+    /// Copies of metadata blocks and default copies of new files' data
+    /// (§10.6, `def_repl_*`), and the most a block may have (`max_repl_*`,
+    /// fixed at mkfs).
     pub repl_meta: u8,
     pub repl_data: u8,
+    pub max_repl_meta: u8,
+    pub max_repl_data: u8,
     /// Pools by id (the pool table).
     pub pools: Vec<Pool>,
     /// Snapshot epoch: new blocks get it as their birth (the largest
@@ -369,6 +372,8 @@ mod tests {
                 .collect(),
             repl_meta: 1,
             repl_data: 1,
+            max_repl_meta: 1,
+            max_repl_data: 1,
             pools: Vec::new(),
             snap_epoch: 0,
             snap_cow: 0,

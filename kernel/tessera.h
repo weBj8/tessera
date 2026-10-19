@@ -476,6 +476,20 @@ void tess_disks_members(struct tess_sb *s);
 int tess_resync(struct tess_sb *s, u32 index, u32 member, u64 *scanned,
 		u64 *copied);
 void tess_disks_close(struct tess_sb *s);
+int tess_loc_rw(struct tess_sb *s, const struct tess_loc *l, void *buf,
+		size_t len, bool write);
+
+/* The same copies `delta` bytes further on (inside their block). */
+static inline void tess_loc_shift(struct tess_loc *l, u64 delta)
+{
+	int i;
+
+	l->off += delta;
+	for (i = 0; i < 2; i++)
+		if (l->alt[i].disk)
+			l->alt[i].off += delta;
+}
+
 int tess_disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf, size_t len,
 		 bool write);
 int tess_disk_flush(struct tess_sb *s, u32 disk);

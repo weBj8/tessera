@@ -109,29 +109,36 @@ impl Cluster {
     }
 
     fn exec(&mut self, r: IoReq) -> Option<(Loc, Vec<u8>)> {
+        let get = |disks: &Vec<Vec<u8>>, l: Loc, n: usize| {
+            let d = &disks[tess_core::fs::split_disk(l.disk).0 as usize - 1];
+            d[l.off as usize..l.off as usize + n].to_vec()
+        };
+        let put = |disks: &mut Vec<Vec<u8>>, l: Loc, b: &[u8]| {
+            let d = &mut disks[tess_core::fs::split_disk(l.disk).0 as usize - 1];
+            d[l.off as usize..l.off as usize + b.len()].copy_from_slice(b);
+        };
         match r {
-            IoReq::Read { loc, len } => {
-                let d = &self.disks[tess_core::fs::split_disk(loc.disk).0 as usize - 1];
-                Some((
-                    loc,
-                    d[loc.off as usize..loc.off as usize + len as usize].to_vec(),
-                ))
-            }
-            IoReq::Write { loc, data } => {
-                let d = &mut self.disks[tess_core::fs::split_disk(loc.disk).0 as usize - 1];
-                d[loc.off as usize..loc.off as usize + data.len()].copy_from_slice(&data);
+            IoReq::Read { loc, len, .. } => Some((loc, get(&self.disks, loc, len as usize))),
+            IoReq::Write { loc, data, alt } => {
+                for l in core::iter::once(&loc).chain(alt.iter()) {
+                    put(&mut self.disks, *l, &data);
+                }
                 None
             }
-            IoReq::Zero { loc, len } => {
-                let d = &mut self.disks[tess_core::fs::split_disk(loc.disk).0 as usize - 1];
-                d[loc.off as usize..(loc.off + len) as usize].fill(0);
+            IoReq::Zero { loc, len, alt } => {
+                let z = vec![0u8; len as usize];
+                for l in core::iter::once(&loc).chain(alt.iter()) {
+                    put(&mut self.disks, *l, &z);
+                }
                 None
             }
-            IoReq::Copy { from, to, len } => {
-                let s = &self.disks[tess_core::fs::split_disk(from.disk).0 as usize - 1];
-                let b = s[from.off as usize..(from.off + len) as usize].to_vec();
-                let d = &mut self.disks[tess_core::fs::split_disk(to.disk).0 as usize - 1];
-                d[to.off as usize..to.off as usize + b.len()].copy_from_slice(&b);
+            IoReq::Copy {
+                from, to, alt, len, ..
+            } => {
+                let b = get(&self.disks, from, len as usize);
+                for l in core::iter::once(&to).chain(alt.iter()) {
+                    put(&mut self.disks, *l, &b);
+                }
                 None
             }
             IoReq::Flush { .. } => None,
@@ -740,6 +747,7 @@ fn snapshot_across_nodes() {
     c.exec(IoReq::Write {
         loc,
         data: vec![1; 65536],
+        alt: tess_core::fs::cache::Alts::NONE,
     });
     c.op(1, |f| f.sync()).unwrap();
     c.op(0, |f| f.snapshot_create(b"s", now())).unwrap();
@@ -749,6 +757,7 @@ fn snapshot_across_nodes() {
     c.exec(IoReq::Write {
         loc: loc2,
         data: vec![2; 65536],
+        alt: tess_core::fs::cache::Alts::NONE,
     });
     c.unlink(2, ROOT, "a", false).unwrap();
     assert!(c.lookup(1, ROOT, "a").is_none());
@@ -795,6 +804,7 @@ fn snapshot_harness_sequence() {
         c.exec(IoReq::Write {
             loc,
             data: vec![b as u8; 65536],
+            alt: tess_core::fs::cache::Alts::NONE,
         });
         old.push(loc);
     }
@@ -820,6 +830,7 @@ fn snapshot_harness_sequence() {
         c.exec(IoReq::Write {
             loc,
             data: vec![0xee; 65536],
+            alt: tess_core::fs::cache::Alts::NONE,
         });
     }
     c.unlink(2, dir, "gone", false).unwrap();

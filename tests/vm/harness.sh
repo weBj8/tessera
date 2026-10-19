@@ -1087,9 +1087,9 @@ mirror() {
 	vm "$c3" "tess nsd create d3 --device $(data_disk "$c3") --fg 3 --force"
 	sleep 2
 	vm "${VMS[1]}" "mkdir -p $m/w; for i in \$(seq 200); do echo copy \$i >>$m/w/copies.log; sleep 0.05; done" &
-	vm "${VMS[0]}" "tess fs set-copies fs3 3 --nsd d3" | tee "$LOGS/mirror.copies"
+	vm "${VMS[0]}" "tess fs set-mirrors fs3 3 --nsd d3" | tee "$LOGS/mirror.copies"
 	wait
-	grep -q 'fs3 has 3 copies of every disk' "$LOGS/mirror.copies"
+	grep -q 'fs3 has 3 mirrors of every disk' "$LOGS/mirror.copies"
 	vm "${VMS[0]}" "tess fs list; tess nsd list" | tee -a "$LOGS/mirror.copies"
 	grep -q 'd1+d2+d3' "$LOGS/mirror.copies"
 	[ "$(vm "${VMS[2]}" "wc -l <$m/w/copies.log")" = 200 ]
@@ -1102,7 +1102,7 @@ mirror() {
 	[ "$(vm "${VMS[1]}" "echo 3 >/proc/sys/vm/drop_caches; cat $m/dir/* $m/w/* | sha256sum")" = "$sum3" ]
 	vm "${VMS[0]}" "tess nsd start d1 && tess nsd start d2" | tee -a "$LOGS/mirror.copies"
 	log "back to two copies: d3 is free again"
-	vm "${VMS[0]}" "tess fs set-copies fs3 2" | tee -a "$LOGS/mirror.copies"
+	vm "${VMS[0]}" "tess fs set-mirrors fs3 2" | tee -a "$LOGS/mirror.copies"
 	grep -q 'free now: d3' "$LOGS/mirror.copies"
 	[ "$(vm "${VMS[2]}" "echo 3 >/proc/sys/vm/drop_caches; cat $m/dir/* $m/w/* | sha256sum")" = "$sum3" ]
 	vm "${VMS[0]}" "sync -f $m && tess fs scrub fs3" | tee -a "$LOGS/mirror.scrub" | grep -q ' 0.0 B unreadable, 0.0 B differing'
@@ -1219,6 +1219,61 @@ xfstests() {
 # checkpoints on `fast`, the rest goes to `slow`; a MIGRATE rule moves
 # files from `fast` to `slow` while they are open and written on another
 # node; data must stay intact everywhere.
+# Block copies (§10.6, GPFS replication): metadata on ${VMS[0]}, data on
+# ${VMS[1]} and ${VMS[2]} (two failure groups), two copies of each data
+# block. A data disk stops while all nodes write; reads use the other
+# copy; it comes back and its copies are repaired; then the other stops
+# and everything reads from the repaired one. Files change their copies.
+copies() {
+	local m=/mnt/fs5 v sum
+	up
+	check >/dev/null
+	for i in 0 1 2; do
+		v=${VMS[$i]}
+		vm "$v" "tess nsd create c$i --device $(data_disk "$v") --fg $((i + 1)) --force"
+	done
+	sleep 2
+	vm "$BUILD_VM" "tess fs create fs5 --nsd c0:metadataOnly --nsd c1:dataOnly --nsd c2:dataOnly --copies 2 --max-copies 3 --slots ${#VMS[@]} --force"
+	sleep 2
+	for v in "${VMS[@]}"; do
+		vm "$v" "tess fs mount fs5 $m"
+	done
+	vm "${VMS[0]}" "mkdir -p $m/d && for i in \$(seq 20); do dd if=/dev/urandom of=$m/d/f\$i bs=64K count=17 status=none; done && sync -f $m"
+	[ "$(vm "${VMS[1]}" "tess file copies $m/d/f1" | awk '{print $NF}')" = 2 ]
+	log "stopping c1 while ${VMS[1]} and ${VMS[2]} write"
+	vm "${VMS[0]}" "tess nsd stop c1"
+	sleep 2
+	vm "${VMS[1]}" "for i in \$(seq 20); do dd if=/dev/urandom of=$m/d/f\$i bs=64K count=9 conv=notrunc status=none; done; sync -f $m" &
+	vm "${VMS[2]}" "for i in \$(seq 21 40); do dd if=/dev/urandom of=$m/d/f\$i bs=64K count=11 status=none; done; sync -f $m" &
+	wait
+	sum=$(vm "${VMS[0]}" "echo 3 >/proc/sys/vm/drop_caches; cat $m/d/f* | sha256sum")
+	[ "$(vm "${VMS[2]}" "echo 3 >/proc/sys/vm/drop_caches; cat $m/d/f* | sha256sum")" = "$sum" ]
+	log "c1 back: its copies are repaired from c2"
+	vm "${VMS[0]}" "tess nsd start c1" | tee "$LOGS/copies.repair"
+	grep -q 'repaired c1 in fs5' "$LOGS/copies.repair"
+	log "stopping c2: everything reads from the repaired c1"
+	vm "${VMS[0]}" "tess nsd stop c2"
+	sleep 2
+	for v in "${VMS[@]}"; do
+		[ "$(vm "$v" "echo 3 >/proc/sys/vm/drop_caches; cat $m/d/f* | sha256sum")" = "$sum" ] ||
+			{ log "FAIL: $v reads other data from c1"; return 1; }
+	done
+	vm "${VMS[0]}" "tess nsd start c2" | tee -a "$LOGS/copies.repair"
+	log "a file with three copies (two failure groups: two), one with one; then all files with one"
+	vm "${VMS[1]}" "tess file set-copies $m/d/f1 3 && tess file set-copies $m/d/f2 1 && tess file copies $m/d/f2" | tee "$LOGS/copies.file"
+	grep -q 'copies 1' "$LOGS/copies.file"
+	vm "${VMS[2]}" "tess fs set-copies fs5 1" | tee -a "$LOGS/copies.file"
+	grep -q 'Done' "$LOGS/copies.file"
+	[ "$(vm "${VMS[0]}" "echo 3 >/proc/sys/vm/drop_caches; cat $m/d/f* | sha256sum")" = "$sum" ]
+	vm "${VMS[2]}" "tess fs set-copies fs5 2" | tee -a "$LOGS/copies.file"
+	for v in "${VMS[@]}"; do
+		vm "$v" "umount $m"
+	done
+	vm "${VMS[0]}" "tess fs fsck fs5" | tee "$LOGS/copies.fsck"
+	grep -q ' 0 problems, 0 repaired, 0 orphans' "$LOGS/copies.fsck"
+	log "PASS: block copies: a disk down while written, repaired, the other copy lost, copies changed"
+}
+
 pools() {
 	local m=/mnt/fs4 v sha
 	up
@@ -1439,18 +1494,19 @@ stress) stress ;;
 mirror) mirror ;;
 upgrade) upgrade ;;
 pools) pools ;;
+copies) copies ;;
 xfstests) xfstests ;;
 down) down ;;
 logs) logs ;;
 all)
 	# Each step in its own shell: `set -e` is off inside functions run as
 	# part of an && list, so a failed check would not stop it.
-	for step in deploy up check single cluster stress failover mirror pools upgrade chaos; do
+	for step in deploy up check single cluster stress failover mirror copies pools upgrade chaos; do
 		"$0" "$step" || { log "FAIL: step $step"; exit 1; }
 	done
 	;;
 *)
-	echo "usage: $0 {deploy|up|check|single|cluster|stress|failover|mirror|pools|upgrade|chaos|xfstests|down|logs|all}" >&2
+	echo "usage: $0 {deploy|up|check|single|cluster|stress|failover|mirror|copies|pools|upgrade|chaos|xfstests|down|logs|all}" >&2
 	exit 2
 	;;
 esac

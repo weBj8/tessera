@@ -566,6 +566,7 @@ static int tess_pool_cmd(struct sk_buff *skb, struct genl_info *info)
 	u8 out[64];
 	u32 pool = 0;
 	u64 blocks = 0, free = 0, moved = 0;
+	u32 copies = 1;
 	char *name;
 	void *hdr;
 	int err, n;
@@ -593,6 +594,19 @@ static int tess_pool_cmd(struct sk_buff *skb, struct genl_info *info)
 		if (err)
 			goto put;
 	}
+	if (q.op == TESS_POOL_COPIES) {
+		/* New blocks get them; the existing ones are copied now. */
+		err = tess_meta_begin(s, TESS_MODE_XW);
+		if (!err) {
+			err = TESS_RUN(s, tess_fs_set_copies(s->fs, inode->i_ino,
+							     q.pool));
+			tess_meta_end(s);
+		}
+		if (!err)
+			err = tess_move(inode, TESS_JOB_REPLICATE, 0, &moved);
+		if (err)
+			goto put;
+	}
 	err = tess_meta_begin(s, TESS_MODE_RO);
 	if (err)
 		goto put;
@@ -600,14 +614,17 @@ static int tess_pool_cmd(struct sk_buff *skb, struct genl_info *info)
 		pool = q.pool;
 	else
 		err = TESS_RUN(s, tess_fs_pool_of(s->fs, inode->i_ino, &pool));
+	if (!err && q.op != TESS_POOL_STAT && S_ISREG(inode->i_mode))
+		err = TESS_RUN(s, tess_fs_copies_of(s->fs, inode->i_ino,
+						    &copies));
 	if (!err)
 		err = TESS_RUN(s, tess_fs_pool_stats(s->fs, pool, &blocks,
 						     &free));
 	tess_meta_end(s);
 	if (err)
 		goto put;
-	n = tess_pool_reply(pool, s->block_size, blocks, free, moved, out,
-			    sizeof(out));
+	n = tess_pool_reply(pool, s->block_size, blocks, free, moved, copies,
+			    out, sizeof(out));
 	if (n < 0) {
 		err = n;
 		goto put;

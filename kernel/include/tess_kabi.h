@@ -307,6 +307,17 @@
 #define TESS_JOB_MIGRATE 2
 
 /**
+ * Replication (§14.1): `arg` 0: each file's own copies (`tess fs
+ * restripe --replicate`); else every file gets `arg` copies first.
+ */
+#define TESS_JOB_REPLICATE 3
+
+/**
+ * Rewrite the copies on disk `arg` from the others (§14.2).
+ */
+#define TESS_JOB_REPAIR 4
+
+/**
  * [`tess_fs_tok_pin`] results.
  */
 #define TESS_TOK_PINNED 0
@@ -339,6 +350,11 @@
  * `PoolReq.op`: space of `pool`.
  */
 #define TESS_POOL_STAT 2
+
+/**
+ * `PoolReq.op`: `pool` copies of each data block.
+ */
+#define TESS_POOL_COPIES 3
 
 /**
  * Longest path of a `POOL` request.
@@ -426,6 +442,14 @@ struct tess_ts {
 };
 
 /**
+ * One copy of a block (§10.6): disk 0 for none.
+ */
+struct tess_copy {
+  uint32_t disk;
+  uint64_t off;
+};
+
+/**
  * One I/O request. `data` (writes) stays valid until the next call on the
  * same handle.
  */
@@ -440,6 +464,15 @@ struct tess_io {
    */
   uint32_t src_disk;
   uint64_t src_off;
+  /**
+   * The other copies of `disk`/`off` (§10.6; disk 0: none): written
+   * too, read if the first cannot be.
+   */
+  struct tess_copy alt[2];
+  /**
+   * The other copies of the source of a `TESS_IO_COPY`.
+   */
+  struct tess_copy src_alt[2];
 };
 
 struct tess_attr {
@@ -481,6 +514,15 @@ struct tess_setattr {
 };
 
 /**
+ * Where a block of file data is: its first copy and the others.
+ */
+struct tess_loc {
+  uint32_t disk;
+  uint64_t off;
+  struct tess_copy alt[2];
+};
+
+/**
  * One block of a pool migration: copy `from` to `to`, then switch.
  */
 struct tess_migrate {
@@ -489,6 +531,11 @@ struct tess_migrate {
   uint64_t to_off;
   uint32_t from_disk;
   uint32_t to_disk;
+  /**
+   * Copy slot of the block and what the switch does (`MoveItem`).
+   */
+  uint8_t slot;
+  uint8_t how;
 };
 
 /**
@@ -1146,8 +1193,7 @@ int32_t tess_fs_map(struct tess_fs *f,
                     uint64_t ino,
                     uint64_t logical,
                     uint32_t create,
-                    uint32_t *disk,
-                    uint64_t *off,
+                    struct tess_loc *loc,
                     bool *fresh);
 
 /**
@@ -1163,8 +1209,7 @@ int32_t tess_fs_map_range(struct tess_fs *f,
                           uint64_t ino,
                           uint64_t first,
                           uint32_t n,
-                          uint32_t *disk,
-                          uint64_t *off,
+                          struct tess_loc *loc,
                           bool *unwritten);
 
 /**
@@ -1192,6 +1237,22 @@ int32_t tess_fs_written(struct tess_fs *f, uint64_t ino, uint64_t logical);
  * `f` must be live.
  */
 int32_t tess_fs_alloc_range(struct tess_fs *f, uint64_t ino, uint64_t first, uint64_t count);
+
+/**
+ * Copies of each new data block of `ino` (`Fs::set_copies`).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_set_copies(struct tess_fs *f, uint64_t ino, uint32_t n);
+
+/**
+ * Copies of each new data block of `ino` into `*n`.
+ *
+ * # Safety
+ * `f` must be live; `n` writable.
+ */
+int32_t tess_fs_copies_of(struct tess_fs *f, uint64_t ino, uint32_t *n);
 
 /**
  * Moving data blocks step 1 ([`Fs::move_alloc`](tess_core::fs::Fs);
@@ -1909,6 +1970,7 @@ int32_t tess_pool_reply(uint32_t pool,
                         uint64_t blocks,
                         uint64_t free,
                         uint64_t moved,
+                        uint32_t copies,
                         uint8_t *out,
                         size_t cap);
 

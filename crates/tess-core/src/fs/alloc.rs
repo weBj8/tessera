@@ -8,7 +8,7 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
-use tess_format::addr::DiskAddr;
+use tess_format::addr::{BlockPtr, DiskAddr};
 use tess_format::block::BlockType;
 use tess_format::inomap::{INOS_PER_REGION, InoMap, InoMapRef, InoState};
 use tess_format::region::{Segment, SegmentRef};
@@ -42,6 +42,12 @@ pub struct AllocState {
     quarantine: BTreeSet<(u32, u64)>,
     /// Free blocks, from the mount-time scan plus committed changes.
     pub free_blocks: u64,
+    /// Disks that are down (their NSDs, §6.4): nothing new goes to them,
+    /// so a block's copies land on disks that can be written now.
+    pub down: BTreeSet<u32>,
+    /// Of `down`, those being repaired (written, not read, §14.2): the
+    /// repair may put missing copies there.
+    pub recovering: BTreeSet<u32>,
 }
 
 impl AllocState {
@@ -132,11 +138,12 @@ impl Ctx<'_> {
     /// disks that take it (§9.1).
     pub fn alloc_for(&mut self, u: Use) -> Result<DiskAddr, FsError> {
         let nr = self.alloc.regions.len();
+        let down = &self.alloc.down;
         let disks: Vec<u32> = self
             .geo
             .disks
             .iter()
-            .filter(|d| d.takes(u))
+            .filter(|d| d.takes(u) && !down.contains(&d.index))
             .map(|d| d.index)
             .collect();
         let nd = disks.len();
@@ -156,9 +163,80 @@ impl Ctx<'_> {
         Err(FsError::NoSpace)
     }
 
+    /// A block for `u` with `n` copies (§10.6): the first striped as
+    /// [`Ctx::alloc_for`], each other on a disk of a failure group none of
+    /// the copies before is in (as many as the disks allow: with fewer
+    /// failure groups than copies, fewer copies, like GPFS's
+    /// `strictReplication=whenpossible`).
+    pub fn alloc_ptr(&mut self, u: Use, n: u8) -> Result<BlockPtr, FsError> {
+        let first = self.alloc_for(u)?;
+        let mut addrs: Vec<DiskAddr> = alloc::vec![first];
+        while addrs.len() < usize::from(n).min(tess_format::MAX_REPL) {
+            let used: Vec<u32> = addrs
+                .iter()
+                .filter_map(|a| self.geo.disk(a.disk).ok().map(|d| d.fg))
+                .collect();
+            // Disks of a new failure group, from the one after the last
+            // copy's disk (copies spread like the first ones).
+            let last = addrs.last().map_or(0, |a| a.disk);
+            let mut cand: Vec<u32> = self
+                .geo
+                .disks
+                .iter()
+                .filter(|d| {
+                    d.takes(u) && !self.alloc.down.contains(&d.index) && !used.contains(&d.fg)
+                })
+                .map(|d| d.index)
+                .collect();
+            let at = cand.iter().position(|d| *d > last).unwrap_or(0);
+            cand.rotate_left(at);
+            let mut got = None;
+            for d in cand {
+                match self.alloc_on(u, d) {
+                    Ok(a) => {
+                        got = Some(a);
+                        break;
+                    }
+                    Err(FsError::NoSpace) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            match got {
+                Some(a) => addrs.push(a),
+                None => break,
+            }
+        }
+        Ok(super::copies_ptr(self.geo, &addrs))
+    }
+
+    /// A metadata block. One copy: metadata copies are not implemented
+    /// yet (mkfs refuses `repl_meta > 1`; mirrored disks copy metadata).
+    pub fn alloc_meta_ptr(&mut self) -> Result<BlockPtr, FsError> {
+        self.alloc_ptr(Use::Meta, 1)
+    }
+
+    /// Copies of a new data block of `d`: its own count (`repl_data`, set
+    /// from the file system's default when it was created), at most the
+    /// file system's maximum.
+    pub fn data_copies(&self, d: &tess_format::inode::DiskInode) -> u8 {
+        let n = if d.repl_data == 0 {
+            self.geo.repl_data
+        } else {
+            d.repl_data
+        };
+        n.clamp(1, self.geo.max_repl_data.max(1))
+    }
+
     /// Allocate one full block for `u` on disk `disk` (restripe).
     pub fn alloc_on(&mut self, u: Use, disk: u32) -> Result<DiskAddr, FsError> {
-        if !self.geo.disk(disk)?.takes(u) {
+        self.alloc_on_rec(u, disk, false)
+    }
+
+    /// [`Ctx::alloc_on`]; with `rec`, also on a disk being repaired.
+    pub fn alloc_on_rec(&mut self, u: Use, disk: u32, rec: bool) -> Result<DiskAddr, FsError> {
+        let down =
+            self.alloc.down.contains(&disk) && !(rec && self.alloc.recovering.contains(&disk));
+        if !self.geo.disk(disk)?.takes(u) || down {
             return Err(FsError::Inval);
         }
         let nr = self.alloc.regions.len();

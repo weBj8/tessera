@@ -19,7 +19,7 @@ use tess_format::jnl::{
 };
 use tess_format::{LOG_PAGE_SIZE, Writer};
 
-use super::cache::{Cache, Dirty, Loc};
+use super::cache::{Alts, Cache, Dirty, Loc};
 use super::geo::Geometry;
 use super::{FsError, IoReq};
 
@@ -222,6 +222,7 @@ impl Journal {
                     g.push(IoReq::Write {
                         loc: Loc::new(addr.disk, geo.byte_off(addr)?),
                         data: image.to_vec(),
+                        alt: Alts::NONE,
                     });
                     count += 1;
                 }
@@ -267,6 +268,7 @@ impl Journal {
             home.push(IoReq::Write {
                 loc: u.loc,
                 data: u.data.to_vec(),
+                alt: Alts::NONE,
             });
             lsn += 1;
         }
@@ -282,6 +284,7 @@ impl Journal {
             out.push(IoReq::Write {
                 loc: self.page_loc(geo, i)?,
                 data,
+                alt: Alts::NONE,
             });
         }
         push_flushes(&mut out);
@@ -303,6 +306,7 @@ impl Journal {
             v.push(IoReq::Zero {
                 loc: Loc::new(b.disk, geo.byte_off(*b)?),
                 len: geo.block_size() as u64,
+                alt: Alts::NONE,
             });
         }
         Ok(v)

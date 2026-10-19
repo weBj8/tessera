@@ -21,7 +21,10 @@ use super::{Ctx, FsError, full_ptr, ind_ptrs};
 /// Result of a mapping lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Mapped {
+    /// The first copy (`ptr.addr[0]`).
     pub addr: DiskAddr,
+    /// The block's pointer: every copy (§10.6).
+    pub ptr: BlockPtr,
     /// The block was allocated by this lookup and holds no data yet.
     pub new: bool,
     /// Preallocated and never written (`fallocate`): reads see zeroes.
@@ -231,7 +234,7 @@ impl Ctx<'_> {
         })?;
         let np = full_ptr(self.geo, a);
         self.set_ptr(ino, gen_, at, &np)?;
-        self.release(ino, p.addr[0], p.birth)?;
+        self.release_ptr(ino, p)?;
         Ok(np)
     }
 
@@ -263,18 +266,25 @@ impl Ctx<'_> {
             np.addr[0] = a;
         } else {
             let pool = self.data_pool(d);
-            let a = self.alloc_for(super::geo::Use::Data(pool))?;
+            let n = self.data_copies(d);
+            let q = self.alloc_ptr(super::geo::Use::Data(pool), n)?;
             // Preallocated blocks hold nothing to copy.
             if p.flags & ptr_flags::UNWRITTEN == 0 {
                 let bs = self.geo.block_size() as u64;
-                let (from, to) = (self.loc(p.addr[0])?, self.loc(a)?);
-                self.tx.copy.push((from, to, bs));
+                let ((from, from_alt), (to, alt)) = (self.locs(p)?, self.locs(&q)?);
+                self.tx.copy.push(super::cache::Copy {
+                    from,
+                    from_alt,
+                    to,
+                    alt,
+                    len: bs,
+                });
             }
-            np.addr[0] = a;
+            np.addr = q.addr;
         }
         np.birth = self.geo.snap_epoch;
         self.set_ptr(ino, d.generation, at, &np)?;
-        self.release(ino, p.addr[0], p.birth)
+        self.release_ptr(ino, p)
     }
 
     /// Release the whole shared subtree at `p` (of `level`) without
@@ -302,7 +312,7 @@ impl Ctx<'_> {
         } else {
             n = 1;
         }
-        self.release(ino, p.addr[0], p.birth)?;
+        self.release_ptr(ino, p)?;
         self.add_nsub(ino, false)?;
         Ok(n)
     }
@@ -376,6 +386,7 @@ impl Ctx<'_> {
             self.add_nsub(ino, true)?;
             return Ok(Some(Mapped {
                 addr: given.addr[0],
+                ptr: given,
                 new: false,
                 unwritten: given.flags & ptr_flags::UNWRITTEN != 0,
             }));
@@ -386,6 +397,7 @@ impl Ctx<'_> {
                 // Stays unwritten until the caller's write is done.
                 return Ok(Some(Mapped {
                     addr: ptr.addr[0],
+                    ptr,
                     new: false,
                     unwritten: true,
                 }));
@@ -394,18 +406,20 @@ impl Ctx<'_> {
                 // First write into a preallocated block: it becomes a
                 // fresh one (zeroed, then written by the caller).
                 if create == Create::Data {
-                    self.zero_block(ptr.addr[0])?;
+                    self.zero_block(&ptr)?;
                 }
                 ptr.flags &= !ptr_flags::UNWRITTEN;
                 self.set_ptr(ino, d.generation, at, &ptr)?;
                 return Ok(Some(Mapped {
                     addr: ptr.addr[0],
+                    ptr,
                     new: true,
                     unwritten: false,
                 }));
             }
             return Ok(Some(Mapped {
                 addr: ptr.addr[0],
+                ptr,
                 new: false,
                 unwritten,
             }));
@@ -413,26 +427,27 @@ impl Ctx<'_> {
         if !alloc {
             return Ok(None);
         }
-        let a = match create {
+        let mut p = match create {
             // System files (the inode file, quota files) are metadata.
             _ if create == Create::Meta || ino < super::geo::sysino::FIRST_USER => {
-                self.alloc_block()?
+                self.alloc_meta_ptr()?
             }
             _ => {
                 let pool = self.data_pool(&d);
-                self.alloc_for(super::geo::Use::Data(pool))?
+                let n = self.data_copies(&d);
+                self.alloc_ptr(super::geo::Use::Data(pool), n)?
             }
         };
-        let mut p = full_ptr(self.geo, a);
         match create {
-            Create::Data => self.zero_block(a)?,
+            Create::Data => self.zero_block(&p)?,
             Create::Unwritten | Create::Whole => p.flags |= ptr_flags::UNWRITTEN,
             Create::Meta | Create::No | Create::Place(_) => {}
         }
         self.set_ptr(ino, d.generation, at, &p)?;
         self.add_nsub(ino, true)?;
         Ok(Some(Mapped {
-            addr: a,
+            addr: p.addr[0],
+            ptr: p,
             new: create != Create::Unwritten,
             unwritten: matches!(create, Create::Unwritten | Create::Whole),
         }))
@@ -613,7 +628,7 @@ impl Ctx<'_> {
                 return Ok(false);
             }
             *budget -= 1;
-            self.release(ino, a, p.birth)?;
+            self.release_ptr(ino, p)?;
             self.add_nsub(ino, false)?;
             return Ok(true);
         }
@@ -676,6 +691,19 @@ impl Ctx<'_> {
         }
         let g = self.inode(ino)?.generation;
         self.cow_ind(ino, g, at, p, level, first)
+    }
+
+    /// [`Ctx::next_mapped`] with the block's whole pointer (its copies).
+    pub(crate) fn next_mapped_ptr(
+        &mut self,
+        ino: u64,
+        from: u64,
+    ) -> Result<Option<(u64, BlockPtr)>, FsError> {
+        let Some((l, ..)) = self.next_mapped(ino, from)? else {
+            return Ok(None);
+        };
+        let p = self.bmap(ino, l, Create::No)?.ok_or(FsError::Corrupt)?.ptr;
+        Ok(Some((l, p)))
     }
 
     /// The first mapped logical block `>= from` of `ino` and its address,
@@ -762,7 +790,7 @@ impl Ctx<'_> {
                 self.refs_tree(
                     ino,
                     d.generation,
-                    p.addr[0],
+                    &p,
                     d.levels,
                     i as u64 * top_span,
                     &mut out,
@@ -776,12 +804,16 @@ impl Ctx<'_> {
         &mut self,
         ino: u64,
         gen_: u32,
-        a: DiskAddr,
+        p: &BlockPtr,
         level: u8,
         first: u64,
         out: &mut Vec<(DiskAddr, u8)>,
     ) -> Result<(), FsError> {
-        out.push((a, level));
+        // Every copy is referenced (§10.6).
+        for (_, a) in p.replicas() {
+            out.push((*a, level));
+        }
+        let a = p.addr[0];
         if level == 0 {
             return Ok(());
         }
@@ -794,14 +826,7 @@ impl Ctx<'_> {
         let mut missing = false;
         for (j, c) in children.iter().enumerate() {
             if !c.is_hole() {
-                match self.refs_tree(
-                    ino,
-                    gen_,
-                    c.addr[0],
-                    level - 1,
-                    first + j as u64 * child_span,
-                    out,
-                ) {
+                match self.refs_tree(ino, gen_, c, level - 1, first + j as u64 * child_span, out) {
                     Err(FsError::Need) => missing = true,
                     r => r?,
                 }

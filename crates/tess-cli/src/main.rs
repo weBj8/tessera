@@ -152,6 +152,12 @@ enum FileCmd {
         #[arg(long)]
         pool: String,
     },
+    /// Copies of each data block of a file (§14.1).
+    Copies { path: PathBuf },
+    /// Give a file `copies` copies of each data block (1 to the file
+    /// system's maximum; GPFS `mmchattr -r`): its blocks are copied (or
+    /// extra copies freed) now, new ones get them.
+    SetCopies { path: PathBuf, copies: u8 },
 }
 
 #[derive(Subcommand)]
@@ -236,6 +242,13 @@ enum FsCmd {
         /// small test file systems.
         #[arg(long, value_parser = parse_size)]
         size: Option<u64>,
+        /// Copies of each data block of new files (1 to 3, GPFS `-r`),
+        /// each on a disk of another failure group (§10.6).
+        #[arg(long, default_value_t = 1)]
+        copies: u8,
+        /// The most copies any file may ever have (fixed, GPFS `-R`).
+        #[arg(long, default_value_t = 3)]
+        max_copies: u8,
     },
     /// Delete a file system from the configuration. It must not be
     /// mounted; its disks keep their data until formatted again.
@@ -270,6 +283,11 @@ enum FsCmd {
         /// Return once the job is submitted.
         #[arg(long)]
         no_wait: bool,
+        /// Instead: give every block its file's number of copies (§14.1,
+        /// GPFS `mmrestripefs -r`), e.g. after a disk came back or files
+        /// changed their count.
+        #[arg(long)]
+        replicate: bool,
     },
     /// Move every file's data to a pool (§18.4), as a job.
     Migrate {
@@ -285,16 +303,28 @@ enum FsCmd {
     /// system and its NSDs are free. Run on a node that mounts the file
     /// system.
     RemoveDisk { name: String, disk: String },
-    /// Set the number of copies of every disk (1 to 3, §10.6, §14.1). To
-    /// add copies, name one free NSD per disk and added copy (`--nsd`,
-    /// in disk order; each on a node no other copy of its disk is on):
-    /// they are written from now on, copied from the others (a resync,
-    /// run on a node that mounts the file system), then read. To drop
-    /// copies, the last copies of every disk leave and their NSDs are
-    /// free. The file system may be mounted and in use.
+    /// Copies of each data block (1 to the maximum fixed at create,
+    /// §10.6, §14.1; GPFS `mmchfs -r` plus `mmrestripefs -R`): new files
+    /// get them, and a job gives every existing file as many, each copy on
+    /// a disk of another failure group. Mounted and in use.
     SetCopies {
         name: String,
         copies: u8,
+        /// Return once the job is submitted.
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Set the number of mirror NSDs of every disk (1 to 3, §10.6.3a): a
+    /// disk's mirrors hold the same copy of everything on it, metadata
+    /// included, below the block map. To add, name one free NSD per disk
+    /// and added mirror (`--nsd`, in disk order; each on a node no other
+    /// mirror of its disk is on): written from now on, copied from the
+    /// others (a resync, run on a node that mounts the file system), then
+    /// read. To drop, the last mirrors of every disk leave and their NSDs
+    /// are free. Mounted and in use.
+    SetMirrors {
+        name: String,
+        mirrors: u8,
         #[arg(long = "nsd")]
         nsds: Vec<String>,
     },
@@ -440,6 +470,26 @@ fn mounted_here(name: &str, dir: &std::path::Path) -> bool {
 fn resync_nsd(api: &Client, c: &ClusterConfig, name: &str) -> Res {
     for f in c.filesystems.iter() {
         for (i, g) in f.groups().iter().enumerate() {
+            if g.len() == 1 && g.first() == Some(&name) && !f.is_removed(i + 1) {
+                // A disk without mirrors: the block copies on it that
+                // missed writes are rewritten from the others (§14.2), a
+                // job over every file.
+                let t = std::time::Instant::now();
+                let id = job_submit(
+                    api,
+                    &f.name,
+                    tess_proto::ctl::job_kind::REPAIR,
+                    i as u32 + 1,
+                )?;
+                println!("repair of the copies on {name} in {}: job {id}", f.name);
+                job_wait(api, id)?;
+                println!(
+                    "repaired {name} in {}, {:.1} s",
+                    f.name,
+                    t.elapsed().as_secs_f64()
+                );
+                continue;
+            }
             if let Some(m) = g.iter().position(|n| *n == name) {
                 let t = std::time::Instant::now();
                 let r = Module::open()?.resync(&tess_proto::ctl::Resync {
@@ -477,8 +527,8 @@ fn split_spec(spec: &str) -> (Vec<String>, &str) {
     (nsds.split('+').map(str::to_string).collect(), rest)
 }
 
-/// `tess fs set-copies` (see `FsCmd::SetCopies`).
-fn set_copies(api: &Client, name: &str, copies: u8, nsds: &[String]) -> Res {
+/// `tess fs set-mirrors` (see `FsCmd::SetMirrors`).
+fn set_mirrors(api: &Client, name: &str, copies: u8, nsds: &[String]) -> Res {
     let c = api.require()?;
     let f = c
         .filesystems
@@ -488,7 +538,7 @@ fn set_copies(api: &Client, name: &str, copies: u8, nsds: &[String]) -> Res {
         .clone();
     let (cur, want) = (f.replicas(), usize::from(copies));
     if !(1..=usize::from(tess_proto::ctl::MAX_MIRRORS)).contains(&want) {
-        return Err(format!("copies must be 1 to {}", tess_proto::ctl::MAX_MIRRORS).into());
+        return Err(format!("mirrors must be 1 to {}", tess_proto::ctl::MAX_MIRRORS).into());
     }
     // (disk index - 1, its NSDs) of the disks not removed.
     let live: Vec<(usize, Vec<String>)> = f
@@ -501,12 +551,14 @@ fn set_copies(api: &Client, name: &str, copies: u8, nsds: &[String]) -> Res {
     let fs_id = config::parse_hex16(&f.id)?;
     let cluster_id = c.cluster_id()?;
     if want == cur {
-        println!("{name} has {cur} copies of every disk already");
+        println!("{name} has {cur} mirrors of every disk already");
         return Ok(());
     }
     if want < cur {
         if !nsds.is_empty() {
-            return Err("dropping copies takes no --nsd: the last copies of every disk go".into());
+            return Err(
+                "dropping mirrors takes no --nsd: the last mirrors of every disk go".into(),
+            );
         }
         let mut gone = Vec::new();
         for (i, members) in &live {
@@ -517,7 +569,7 @@ fn set_copies(api: &Client, name: &str, copies: u8, nsds: &[String]) -> Res {
                 .any(|n| c.nsd(n).is_ok_and(|d| d.state == NsdState::Up))
             {
                 return Err(format!(
-                    "disk {} would keep no copy that is up ({}): start or resync one first",
+                    "disk {} would keep no mirror that is up ({}): start or resync one first",
                     i + 1,
                     kept.join("+")
                 )
@@ -556,7 +608,7 @@ fn set_copies(api: &Client, name: &str, copies: u8, nsds: &[String]) -> Res {
             )?;
         }
         println!(
-            "{name} has {want} copies of every disk, epoch {}; free now: {}",
+            "{name} has {want} mirrors of every disk, epoch {}; free now: {}",
             c2.cluster.epoch,
             gone.join(" ")
         );
@@ -565,7 +617,7 @@ fn set_copies(api: &Client, name: &str, copies: u8, nsds: &[String]) -> Res {
     let extra = want - cur;
     if nsds.len() != live.len() * extra {
         return Err(format!(
-            "{} NSDs needed (--nsd, one per disk and added copy, in disk order)",
+            "{} NSDs needed (--nsd, one per disk and added mirror, in disk order)",
             live.len() * extra
         )
         .into());
@@ -627,7 +679,7 @@ fn set_copies(api: &Client, name: &str, copies: u8, nsds: &[String]) -> Res {
         Ok(())
     })?;
     println!(
-        "{name}: {want} copies, new ones recovering, epoch {}",
+        "{name}: {want} mirrors, new ones recovering, epoch {}",
         c2.cluster.epoch
     );
     // Every module writes to the new copies before the resync copies.
@@ -635,7 +687,7 @@ fn set_copies(api: &Client, name: &str, copies: u8, nsds: &[String]) -> Res {
     for (_, _, n) in &adds {
         resync_nsd(api, &c2, n)?;
     }
-    println!("{name} has {want} copies of every disk");
+    println!("{name} has {want} mirrors of every disk");
     Ok(())
 }
 
@@ -869,7 +921,54 @@ fn run(cli: Cli) -> Res {
             })?;
             println!("NSD {name} is down, epoch {}", c.cluster.epoch);
         }
-        Cmd::Fs(FsCmd::SetCopies { name, copies, nsds }) => set_copies(&api, &name, copies, &nsds)?,
+        Cmd::Fs(FsCmd::SetMirrors {
+            name,
+            mirrors,
+            nsds,
+        }) => set_mirrors(&api, &name, mirrors, &nsds)?,
+        Cmd::Fs(FsCmd::SetCopies {
+            name,
+            copies,
+            no_wait,
+        }) => {
+            let c = api.require()?;
+            let f = c
+                .filesystems
+                .iter()
+                .find(|f| f.name == name)
+                .ok_or("no such file system")?;
+            let max = if f.max_copies == 0 { 3 } else { f.max_copies };
+            if copies == 0 || copies > max {
+                return Err(format!(
+                    "{name} takes 1 to {max} copies (its maximum, fixed at create)"
+                )
+                .into());
+            }
+            let (_, c) = api.update(|c| {
+                let f = c
+                    .filesystems
+                    .iter_mut()
+                    .find(|f| f.name == name)
+                    .ok_or("no such file system")?;
+                f.data_copies = copies;
+                Ok(())
+            })?;
+            println!(
+                "new files of {name} get {copies} copies, epoch {}",
+                c.cluster.epoch
+            );
+            wait_epoch(&api, c.cluster.epoch)?;
+            let id = job_submit(
+                &api,
+                &name,
+                tess_proto::ctl::job_kind::REPLICATE,
+                u32::from(copies),
+            )?;
+            println!("replication of {name} to {copies} copies: job {id}");
+            if !no_wait {
+                job_wait(&api, id)?;
+            }
+        }
         Cmd::Nsd(NsdCmd::Start { name }) => {
             // Written from now on, read only after the resync.
             let (_, c) = api.update(|c| {
@@ -900,8 +999,26 @@ fn run(cli: Cli) -> Res {
             token_server,
             force,
             size,
+            copies,
+            max_copies,
         }) => {
             let c = api.require()?;
+            if !(1..=3).contains(&copies) || !(copies..=3).contains(&max_copies) {
+                return Err("--copies and --max-copies: 1 to 3, copies at most the maximum".into());
+            }
+            // Each copy on a disk of another failure group.
+            let fgs: std::collections::BTreeSet<u32> = nsds
+                .iter()
+                .filter_map(|d| split_spec(d).0.first().cloned())
+                .filter_map(|n| c.nsd(&n).ok().map(|x| x.fg))
+                .collect();
+            if usize::from(copies) > fgs.len() {
+                eprintln!(
+                    "warning: {copies} copies but {} failure groups: blocks get at most {}",
+                    fgs.len(),
+                    fgs.len()
+                );
+            }
             let ts = match token_server {
                 Some(t) => t,
                 None => c
@@ -920,6 +1037,8 @@ fn run(cli: Cli) -> Res {
                 default_pool,
                 policy: String::new(),
                 removed: Vec::new(),
+                data_copies: copies,
+                max_copies,
             };
             // Validate before touching any disk. The local module reaches
             // remote disks through their servers, which must already
@@ -953,6 +1072,8 @@ fn run(cli: Cli) -> Res {
                 journal_bytes: journal_mib << 20,
                 now_ns: now_ns(),
                 replicas: f.replicas() as u8,
+                data_copies: copies,
+                max_data_copies: max_copies,
                 disks,
                 force,
                 pools: f
@@ -1051,6 +1172,19 @@ fn run(cli: Cli) -> Res {
                     .unwrap_or("?"),
                 human(r.free * r.block_size),
                 human(r.blocks * r.block_size)
+            );
+        }
+        Cmd::File(FileCmd::Copies { path }) => {
+            let r = pool_req(&path, tess_proto::ctl::pool_op::GET, 0)?;
+            println!("{} copies {}", path.display(), r.copies);
+        }
+        Cmd::File(FileCmd::SetCopies { path, copies }) => {
+            let r = pool_req(&path, tess_proto::ctl::pool_op::COPIES, u16::from(copies))?;
+            println!(
+                "{}: {} copies, {} block copies made",
+                path.display(),
+                r.copies,
+                r.moved
             );
         }
         Cmd::File(FileCmd::Migrate { path, pool }) => {
@@ -1170,9 +1304,18 @@ fn run(cli: Cli) -> Res {
                 );
             }
         }
-        Cmd::Fs(FsCmd::Restripe { name, no_wait }) => {
-            let id = job_submit(&api, &name, tess_proto::ctl::job_kind::RESTRIPE, 0)?;
-            println!("restripe of {name}: job {id}");
+        Cmd::Fs(FsCmd::Restripe {
+            name,
+            no_wait,
+            replicate,
+        }) => {
+            let (kind, what) = if replicate {
+                (tess_proto::ctl::job_kind::REPLICATE, "replication")
+            } else {
+                (tess_proto::ctl::job_kind::RESTRIPE, "restripe")
+            };
+            let id = job_submit(&api, &name, kind, 0)?;
+            println!("{what} of {name}: job {id}");
             if !no_wait {
                 job_wait(&api, id)?;
             }
@@ -1614,6 +1757,8 @@ fn job_kind_name(k: u8) -> &'static str {
         tess_proto::ctl::job_kind::RESTRIPE => "restripe",
         tess_proto::ctl::job_kind::EMPTY_DISK => "empty-disk",
         tess_proto::ctl::job_kind::MIGRATE => "migrate",
+        tess_proto::ctl::job_kind::REPLICATE => "replicate",
+        tess_proto::ctl::job_kind::REPAIR => "repair",
         _ => "?",
     }
 }

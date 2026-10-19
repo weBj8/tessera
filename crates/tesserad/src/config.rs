@@ -100,7 +100,7 @@ impl ClusterConfig {
         if !self.filesystems.iter().any(|f| f.name == fs) {
             return Err(invalid(format!("no file system {fs}")));
         }
-        if kind > tess_proto::ctl::job_kind::MIGRATE {
+        if kind > tess_proto::ctl::job_kind::REPAIR {
             return Err(invalid("unknown job kind"));
         }
         if self
@@ -373,6 +373,18 @@ pub struct FsConfig {
     /// opened; their NSDs are free for other use.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed: Vec<u32>,
+    /// Copies of each data block of new files (§14.1, `tess fs
+    /// set-copies`); 0: the default recorded at `tess fs create`.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub data_copies: u8,
+    /// The most copies a data block may have (fixed at `tess fs create`;
+    /// 0: not recorded, 3).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub max_copies: u8,
+}
+
+fn is_zero_u8(n: &u8) -> bool {
+    *n == 0
 }
 
 /// One disk of a file system as configured.
@@ -982,6 +994,7 @@ impl ClusterConfig {
                 .map(|n| n.id)
                 .collect(),
             policy: Bytes(f.policy.clone().into_bytes()),
+            data_copies: f.data_copies,
         };
         p.check()
             .map_err(|_| invalid(format!("file system {} is not mountable", f.name)))?;
@@ -1204,6 +1217,8 @@ mod tests {
             default_pool: Some("data".into()),
             policy: "RULE 'a' SET POOL 'system' WHERE NAME LIKE '%.x'".into(),
             removed: Vec::new(),
+            data_copies: 0,
+            max_copies: 0,
         };
         for n in ["p1", "p2"] {
             c.add_nsd(NsdConfig {

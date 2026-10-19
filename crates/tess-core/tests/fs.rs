@@ -28,6 +28,8 @@ struct Disks {
     /// Bytes read so far.
     read_bytes: u64,
     reads: u64,
+    /// Disks that are down: writes skip them, reads use other copies.
+    down: Vec<u32>,
 }
 
 impl Disks {
@@ -43,6 +45,7 @@ impl Disks {
             cut_after: None,
             read_bytes: 0,
             reads: 0,
+            down: Vec::new(),
         }
     }
 
@@ -50,32 +53,63 @@ impl Disks {
         if let Some(n) = self.cut_after.as_mut() {
             if *n == 0 {
                 return match r {
-                    IoReq::Read { loc, len } => Some((loc, self.read(loc, len as usize))),
+                    IoReq::Read { loc, len, alt } => {
+                        Some((loc, self.read_any(loc, alt, len as usize)))
+                    }
                     _ => None,
                 };
             }
             *n -= 1;
         }
         match r {
-            IoReq::Read { loc, len } => Some((loc, self.read(loc, len as usize))),
-            IoReq::Write { loc, data } => {
-                let d = &mut self.data[tess_core::fs::split_disk(loc.disk).0 as usize - 1];
-                d[loc.off as usize..loc.off as usize + data.len()].copy_from_slice(&data);
+            IoReq::Read { loc, len, alt } => Some((loc, self.read_any(loc, alt, len as usize))),
+            IoReq::Write { loc, data, alt } => {
+                for l in core::iter::once(&loc).chain(alt.iter()) {
+                    self.put(*l, &data);
+                }
                 None
             }
-            IoReq::Zero { loc, len } => {
-                let d = &mut self.data[tess_core::fs::split_disk(loc.disk).0 as usize - 1];
-                d[loc.off as usize..(loc.off + len) as usize].fill(0);
+            IoReq::Zero { loc, len, alt } => {
+                let z = vec![0u8; len as usize];
+                for l in core::iter::once(&loc).chain(alt.iter()) {
+                    self.put(*l, &z);
+                }
                 None
             }
-            IoReq::Copy { from, to, len } => {
-                let b = self.read(from, len as usize);
-                let d = &mut self.data[tess_core::fs::split_disk(to.disk).0 as usize - 1];
-                d[to.off as usize..to.off as usize + b.len()].copy_from_slice(&b);
+            IoReq::Copy {
+                from,
+                from_alt,
+                to,
+                alt,
+                len,
+            } => {
+                let b = self.read_any(from, from_alt, len as usize);
+                for l in core::iter::once(&to).chain(alt.iter()) {
+                    self.put(*l, &b);
+                }
                 None
             }
             IoReq::Flush { .. } => None,
         }
+    }
+
+    /// Write `b` at `l` unless its disk is down (writes skip down disks).
+    fn put(&mut self, l: Loc, b: &[u8]) {
+        let i = tess_core::fs::split_disk(l.disk).0 as usize;
+        if self.down.contains(&(i as u32)) {
+            return;
+        }
+        self.data[i - 1][l.off as usize..l.off as usize + b.len()].copy_from_slice(b);
+    }
+
+    /// Read from the first copy whose disk is not down.
+    fn read_any(&self, loc: Loc, alt: tess_core::fs::cache::Alts, len: usize) -> Vec<u8> {
+        let l = core::iter::once(&loc)
+            .chain(alt.iter())
+            .find(|l| !self.down.contains(&tess_core::fs::split_disk(l.disk).0))
+            .copied()
+            .unwrap_or(loc);
+        self.read(l, len)
     }
 
     fn read(&self, loc: Loc, len: usize) -> Vec<u8> {
@@ -92,7 +126,21 @@ impl Disks {
     /// other than 0 makes it a data-only disk); missing entries are pool
     /// 0.
     fn mkfs_pools(&mut self, slots: u32, pools: &[u16], default_pool: u16) -> [u8; 16] {
+        self.mkfs_copies(slots, pools, default_pool, 1)
+    }
+
+    /// mkfs with `copies` copies of each data block (max 3); every disk is
+    /// its own failure group.
+    fn mkfs_copies(
+        &mut self,
+        slots: u32,
+        pools: &[u16],
+        default_pool: u16,
+        copies: u8,
+    ) -> [u8; 16] {
         let mut p = MkfsParams::new([0x5a; 16], b"test", [3; 16], slots, 1_000_000_000);
+        p.repl_data = copies;
+        p.max_repl_data = 3;
         p.journal_bytes = 2 * MB;
         let n_pools = pools.iter().copied().max().unwrap_or(0) + 1;
         p.pools = (0..n_pools)
@@ -192,6 +240,7 @@ fn write_file(fs: &mut Fs, d: &mut Disks, ino: u64, data: &[u8]) {
         d.exec(IoReq::Write {
             loc,
             data: chunk.to_vec(),
+            alt: tess_core::fs::cache::Alts::NONE,
         });
     }
     let size = data.len() as u64;
@@ -275,6 +324,7 @@ fn create_write_read_unlink_remount() {
     d.exec(IoReq::Write {
         loc,
         data: vec![1; 10],
+        alt: tess_core::fs::cache::Alts::NONE,
     });
     assert_eq!(
         drive(&mut fs, &mut d, |f| f.map(sp, 39_999, false)).unwrap(),
@@ -431,6 +481,7 @@ fn truncate_frees_blocks_past_recorded_size() {
     d.exec(IoReq::Write {
         loc,
         data: vec![0xdc; bs as usize],
+        alt: tess_core::fs::cache::Alts::NONE,
     });
     let set = |fs: &mut Fs, d: &mut Disks, size: u64| {
         drive(fs, d, |x| {
@@ -1007,6 +1058,7 @@ fn punch_seek_extents_and_prealloc() {
         d.exec(IoReq::Write {
             loc,
             data: vec![0xa0 + b as u8; bs as usize],
+            alt: tess_core::fs::cache::Alts::NONE,
         });
         locs.push(loc);
     }
@@ -1343,6 +1395,7 @@ fn pools_placement_and_migration() {
         d.exec(IoReq::Write {
             loc,
             data: data.clone(),
+            alt: tess_core::fs::cache::Alts::NONE,
         });
         payload.push((b * 300, data));
         let (sl, _) = drive(&mut fs, &mut d, |x| x.map(s, b, true))
@@ -1366,15 +1419,20 @@ fn pools_placement_and_migration() {
     while let Some(f) = from {
         let (moved, next) = drive(&mut fs, &mut d, |x| x.migrate_alloc(a, f, 7, 0)).unwrap();
         assert!(moved.len() <= 7);
-        for (_, src, dst) in &moved {
-            let data = d.read(*src, bs as usize);
-            d.exec(IoReq::Write { loc: *dst, data });
+        for m in &moved {
+            let data = d.read(m.from, bs as usize);
+            d.exec(IoReq::Write {
+                loc: m.to,
+                data,
+                alt: tess_core::fs::cache::Alts::NONE,
+            });
         }
         drive(&mut fs, &mut d, |x| x.migrate_switch(a, 0, &moved)).unwrap();
         from = next;
         steps += 1;
     }
-    assert_eq!(steps, 7, "43 blocks, 7 per step");
+    // 43 blocks, at most 7 copies per step (preallocated ones move at once).
+    assert!((6..=7).contains(&steps), "{steps} steps");
     assert_eq!(drive(&mut fs, &mut d, |x| x.pool_of(a)).unwrap(), 0);
     for (l, data) in &payload {
         let (loc, _) = drive(&mut fs, &mut d, |x| x.map(a, *l, false))
@@ -1485,6 +1543,7 @@ fn empty_remove_and_restripe_disks() {
         d.exec(IoReq::Write {
             loc,
             data: data.clone(),
+            alt: tess_core::fs::cache::Alts::NONE,
         });
         payload.push(data);
     }
@@ -1526,9 +1585,13 @@ fn empty_remove_and_restripe_disks() {
         let mut from = Some(0);
         while let Some(f) = from {
             let (moved, next) = drive(fs, d, |x| x.move_alloc(a, f, 5, sel)).unwrap();
-            for (_, src, dst) in &moved {
-                let data = d.read(*src, bs as usize);
-                d.exec(IoReq::Write { loc: *dst, data });
+            for m in &moved {
+                let data = d.read(m.from, bs as usize);
+                d.exec(IoReq::Write {
+                    loc: m.to,
+                    data,
+                    alt: tess_core::fs::cache::Alts::NONE,
+                });
             }
             drive(fs, d, |x| x.move_switch(a, sel, &moved)).unwrap();
             from = next;
@@ -1546,6 +1609,7 @@ fn empty_remove_and_restripe_disks() {
         d.exec(IoReq::Write {
             loc,
             data: data.clone(),
+            alt: tess_core::fs::cache::Alts::NONE,
         });
         payload.push(data);
     }
@@ -1871,6 +1935,7 @@ fn write_block(fs: &mut Fs, d: &mut Disks, ino: u64, b: u64, data: &[u8]) {
     d.exec(IoReq::Write {
         loc,
         data: data.to_vec(),
+        alt: tess_core::fs::cache::Alts::NONE,
     });
 }
 
@@ -1905,6 +1970,7 @@ fn max_file_size_is_the_block_map_limit() {
     d.exec(IoReq::Write {
         loc,
         data: vec![0x61; bs as usize],
+        alt: tess_core::fs::cache::Alts::NONE,
     });
     let again = drive(&mut fs, &mut d, |x| x.map(f, last, false))
         .unwrap()
@@ -2397,6 +2463,157 @@ fn whole_block_ranges_map_and_complete_together() {
             Some((*l, false))
         );
     }
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+}
+
+/// Data blocks with two copies (§10.6): on disks of different failure
+/// groups; written to both; read from the other when one disk is down;
+/// a disk down while written is repaired from the other copy; restripe
+/// --replicate gives existing files more copies; fsck counts every copy.
+#[test]
+fn block_copies_survive_a_down_disk() {
+    use tess_core::fs::MoveSel;
+    use tess_core::fs::bmap::Create;
+    let mut d = Disks::new(&[96 * MB, 96 * MB, 96 * MB]);
+    let id = d.mkfs_copies(1, &[], 0, 2);
+    let mut fs = d.mount(id, 0);
+    let bs = fs.block_size() as usize;
+    let a = create(&mut fs, &mut d, ROOT, "a", mode::S_IFREG | 0o644).unwrap();
+    let write = |fs: &mut Fs, d: &mut Disks, b: u64, v: u8| {
+        let (l, alt, _) = drive(fs, d, |x| x.map_copies(a, b, Create::Whole))
+            .unwrap()
+            .unwrap();
+        d.exec(IoReq::Write {
+            loc: l,
+            data: vec![v; bs],
+            alt,
+        });
+        drive(fs, d, |x| x.written(a, b)).unwrap();
+        (l, alt)
+    };
+    let read = |fs: &mut Fs, d: &mut Disks, b: u64| {
+        let (l, alt, _) = drive(fs, d, |x| x.map_copies(a, b, Create::No))
+            .unwrap()
+            .unwrap();
+        d.exec(IoReq::Read {
+            loc: l,
+            len: bs as u32,
+            alt,
+        })
+        .unwrap()
+        .1
+    };
+    for b in 0..12u64 {
+        let (l, alt) = write(&mut fs, &mut d, b, b as u8 + 1);
+        let copies: Vec<_> = core::iter::once(l).chain(alt.iter().copied()).collect();
+        assert_eq!(copies.len(), 2, "block {b}: {copies:?}");
+        assert_ne!(copies[0].disk, copies[1].disk, "block {b}: same disk");
+    }
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    // Disk 2 goes down: every block reads from its other copy; writes skip
+    // it, and new blocks get their copies on disks 1 and 3.
+    d.down = vec![2];
+    fs.set_down_disks([2u32].into_iter().collect());
+    for b in 0..12u64 {
+        assert_eq!(read(&mut fs, &mut d, b), vec![b as u8 + 1; bs], "block {b}");
+    }
+    for b in 0..12u64 {
+        write(&mut fs, &mut d, b, b as u8 + 101);
+    }
+    for b in 12..20u64 {
+        let (l, alt) = write(&mut fs, &mut d, b, b as u8 + 1);
+        assert!(
+            core::iter::once(l)
+                .chain(alt.iter().copied())
+                .all(|x| x.disk != 2)
+        );
+    }
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    // Back: the copies on disk 2 are stale until repaired.
+    d.down.clear();
+    fs.set_down_disks(Default::default());
+    let mut from = Some(0);
+    while let Some(f) = from {
+        let (moved, next) = drive(&mut fs, &mut d, |x| {
+            x.move_alloc(a, f, 9, MoveSel::Repair(2))
+        })
+        .unwrap();
+        for m in &moved {
+            assert_eq!(m.how, tess_core::fs::move_how::REWRITE);
+            let data = d.read(m.from, bs);
+            d.exec(IoReq::Write {
+                loc: m.to,
+                data,
+                alt: tess_core::fs::cache::Alts::NONE,
+            });
+        }
+        drive(&mut fs, &mut d, |x| {
+            x.move_switch(a, MoveSel::Repair(2), &moved)
+        })
+        .unwrap();
+        from = next;
+    }
+    // Every copy of every block holds the latest data.
+    for b in 0..20u64 {
+        let want = if b < 12 { b as u8 + 101 } else { b as u8 + 1 };
+        let (l, alt, _) = drive(&mut fs, &mut d, |x| x.map_copies(a, b, Create::No))
+            .unwrap()
+            .unwrap();
+        for c in core::iter::once(l).chain(alt.iter().copied()) {
+            assert_eq!(d.read(c, bs), vec![want; bs], "block {b} copy {c:?}");
+        }
+    }
+    // A file of one copy gets a second by replication.
+    let one = create(&mut fs, &mut d, ROOT, "one", mode::S_IFREG | 0o644).unwrap();
+    drive(&mut fs, &mut d, |x| x.set_copies(one, 1)).unwrap();
+    let (l1, alt1, _) = drive(&mut fs, &mut d, |x| x.map_copies(one, 0, Create::Whole))
+        .unwrap()
+        .unwrap();
+    assert!(alt1.is_none());
+    d.exec(IoReq::Write {
+        loc: l1,
+        data: vec![7; bs],
+        alt: alt1,
+    });
+    drive(&mut fs, &mut d, |x| x.written(one, 0)).unwrap();
+    drive(&mut fs, &mut d, |x| x.set_copies(one, 3)).unwrap();
+    let (moved, next) = drive(&mut fs, &mut d, |x| {
+        x.move_alloc(one, 0, 9, MoveSel::Replicate(0))
+    })
+    .unwrap();
+    assert_eq!((moved.len(), next), (2, None));
+    for m in &moved {
+        let data = d.read(m.from, bs);
+        d.exec(IoReq::Write {
+            loc: m.to,
+            data,
+            alt: tess_core::fs::cache::Alts::NONE,
+        });
+    }
+    drive(&mut fs, &mut d, |x| {
+        x.move_switch(one, MoveSel::Replicate(0), &moved)
+    })
+    .unwrap();
+    let (l, alt, _) = drive(&mut fs, &mut d, |x| x.map_copies(one, 0, Create::No))
+        .unwrap()
+        .unwrap();
+    let copies: Vec<_> = core::iter::once(l).chain(alt.iter().copied()).collect();
+    assert_eq!(copies.len(), 3);
+    for c in &copies {
+        assert_eq!(d.read(*c, bs), vec![7; bs]);
+    }
+    // Back to one copy: the others are freed.
+    drive(&mut fs, &mut d, |x| x.set_copies(one, 1)).unwrap();
+    drive(&mut fs, &mut d, |x| {
+        x.move_alloc(one, 0, 9, MoveSel::Replicate(0))
+    })
+    .unwrap();
+    let (_, alt, _) = drive(&mut fs, &mut d, |x| x.map_copies(one, 0, Create::No))
+        .unwrap()
+        .unwrap();
+    assert!(alt.is_none());
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
     let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(r.clean(), "{:?}", r.problems);
 }

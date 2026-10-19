@@ -317,6 +317,108 @@ static int disk_write(struct tess_sb *s, struct tess_disk *d, u64 off,
 	}
 }
 
+/*
+ * State of logical disk `disk` for block copies (§10.6): UP if a member
+ * is up (read and written), RECOVERING if none is up but one is
+ * recovering (written, not read: its copies are being repaired), DOWN
+ * otherwise (its copies are left; repaired when it comes back).
+ */
+static u32 disk_state(struct tess_sb *s, u32 disk)
+{
+	struct tess_disk *d = get_disk(s, disk);
+	u32 i, n, st, best = TESS_DISK_DOWN;
+
+	if (!d)
+		return TESS_DISK_DOWN;
+	n = smp_load_acquire(&d->n);
+	for (i = 0; i < n; i++) {
+		st = member_state(s, &d->m[i]);
+		if (st == TESS_DISK_UP)
+			return TESS_DISK_UP;
+		if (st == TESS_DISK_RECOVERING)
+			best = TESS_DISK_RECOVERING;
+	}
+	return best;
+}
+
+/*
+ * I/O on every copy of a block (§10.6): `disk`/`off` and `alt`. A read
+ * goes to the first copy on a disk that is up and answers. A write goes
+ * to every copy on a disk that is not down (a recovering disk takes it,
+ * its other copies being repaired); it succeeds once a copy on an up disk
+ * has it and no up disk failed it. `fn` does one copy.
+ */
+static int copies_io(struct tess_sb *s, u32 disk, u64 off,
+		     const struct tess_copy *alt, bool write,
+		     int (*fn)(struct tess_sb *s, u32 disk, u64 off, void *arg),
+		     void *arg)
+{
+	struct tess_copy c[1 + 2] = { { .disk = disk, .off = off } };
+	int i, err, first_err = -EIO;
+	bool done = false;
+
+	if (!alt || (!alt[0].disk && !alt[1].disk))
+		return fn(s, disk, off, arg);
+	c[1] = alt[0];
+	c[2] = alt[1];
+	for (i = 0; i < 3; i++) {
+		u32 st;
+
+		if (!c[i].disk)
+			continue;
+		st = disk_state(s, c[i].disk);
+		if (!write) {
+			if (st != TESS_DISK_UP)
+				continue;
+			err = fn(s, c[i].disk, c[i].off, arg);
+			if (!err)
+				return 0;
+			pr_warn_ratelimited("tessera: copy %d of a block (disk %u at %llu) unreadable: %d, trying another\n",
+					    i, c[i].disk, c[i].off, err);
+			first_err = err;
+			continue;
+		}
+		if (st == TESS_DISK_DOWN)
+			continue;
+		err = fn(s, c[i].disk, c[i].off, arg);
+		if (st == TESS_DISK_RECOVERING)
+			continue;	/* the repair rewrites what it missed */
+		if (err)
+			return err;
+		done = true;
+	}
+	return done ? 0 : first_err;
+}
+
+struct rw_arg {
+	void *buf;
+	size_t len;
+	bool write;
+};
+
+static int rw_one(struct tess_sb *s, u32 disk, u64 off, void *arg)
+{
+	struct rw_arg *a = arg;
+
+	return tess_disk_rw(s, disk, off, a->buf, a->len, a->write);
+}
+
+/* Read or write a block of file data at every copy of `l` (copies_io). */
+int tess_loc_rw(struct tess_sb *s, const struct tess_loc *l, void *buf,
+		size_t len, bool write)
+{
+	struct rw_arg a = { .buf = buf, .len = len, .write = write };
+
+	return copies_io(s, l->disk, l->off, l->alt, write, rw_one, &a);
+}
+
+static int disk_zero(struct tess_sb *s, u32 disk, u64 off, u64 len);
+
+static int zero_one(struct tess_sb *s, u32 disk, u64 off, void *arg)
+{
+	return disk_zero(s, disk, off, *(u64 *)arg);
+}
+
 static int disk_zero(struct tess_sb *s, u32 disk, u64 off, u64 len)
 {
 	u64 start = round_down(off, SECTOR_SIZE);
@@ -356,7 +458,7 @@ static int disk_zero(struct tess_sb *s, u32 disk, u64 off, u64 len)
 int tess_disk_flush(struct tess_sb *s, u32 disk)
 {
 	struct tess_disk *d = get_disk(s, tess_split_disk(disk, &(int){ 0 }));
-	bool done = false;
+	bool done = false, up = false, rec = false;
 	int err, first_err = -EIO;
 	u32 i;
 
@@ -373,16 +475,20 @@ int tess_disk_flush(struct tess_sb *s, u32 disk)
 
 		if (st == TESS_DISK_DOWN || !READ_ONCE(m->opened))
 			continue;
+		up |= st == TESS_DISK_UP;
 		err = m->bdev_file ?
 			blkdev_issue_flush(file_bdev(m->bdev_file)) :
 			tess_nsd_call(m->server, m->nsd_id, TESS_SERVE_FLUSH,
 				      0, NULL, 0, NULL);
 		if (!err && st == TESS_DISK_UP)
 			done = true;
-		else if (err && first_err == -EIO)
+		else if (!err)
+			rec = true;
+		else if (first_err == -EIO)
 			first_err = err;
 	}
-	return done ? 0 : first_err;
+	/* A disk being repaired (no member up, §14.2): its flush counts. */
+	return done || (!up && rec) ? 0 : first_err;
 }
 
 /* Execute queued I/O in order. After a failure the rest is discarded. */
@@ -400,23 +506,31 @@ int tess_drain(struct tess_sb *s)
 		switch (io.kind) {
 		case TESS_IO_READ: {
 			void *buf = tess_buf_alloc(io.len, GFP_NOIO);
+			struct rw_arg a = { .len = io.len };
 
 			if (!buf) {
 				e = -ENOMEM;
 				break;
 			}
-			e = tess_disk_rw(s, io.disk, io.off, buf, io.len, false);
+			a.buf = buf;
+			e = copies_io(s, io.disk, io.off, io.alt, false, rw_one,
+				      &a);
 			if (!e)
 				tess_fs_fill(s->fs, io.disk, io.off, buf, io.len);
 			tess_buf_free(buf, io.len);
 			break;
 		}
-		case TESS_IO_WRITE:
-			e = tess_disk_rw(s, io.disk, io.off, (void *)io.data,
-					 io.len, true);
+		case TESS_IO_WRITE: {
+			struct rw_arg a = { .buf = (void *)io.data, .len = io.len,
+					    .write = true };
+
+			e = copies_io(s, io.disk, io.off, io.alt, true, rw_one,
+				      &a);
 			break;
+		}
 		case TESS_IO_ZERO:
-			e = disk_zero(s, io.disk, io.off, io.len);
+			e = copies_io(s, io.disk, io.off, io.alt, true, zero_one,
+				      &io.len);
 			break;
 		case TESS_IO_FLUSH:
 			e = tess_disk_flush(s, io.disk);
@@ -429,11 +543,16 @@ int tess_drain(struct tess_sb *s)
 				e = -ENOMEM;
 				break;
 			}
-			e = tess_disk_rw(s, io.src_disk, io.src_off, buf, io.len,
-					 false);
-			if (!e)
-				e = tess_disk_rw(s, io.disk, io.off, buf, io.len,
-						 true);
+			{
+				struct rw_arg a = { .buf = buf, .len = io.len };
+
+				e = copies_io(s, io.src_disk, io.src_off,
+					      io.src_alt, false, rw_one, &a);
+				a.write = true;
+				if (!e)
+					e = copies_io(s, io.disk, io.off, io.alt,
+						      true, rw_one, &a);
+			}
 			kvfree(buf);
 			break;
 		}

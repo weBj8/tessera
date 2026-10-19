@@ -74,33 +74,60 @@ impl DiskSet<'_> {
             .ok_or_else(|| invalid(format!("no disk {i}")))
     }
 
+    /// Read `b` from the first copy that can be read (§10.6).
+    fn read_any(&self, loc: Loc, alt: &tess_core::fs::cache::Alts, b: &mut [u8]) -> io::Result<()> {
+        let mut last = None;
+        for l in std::iter::once(&loc).chain(alt.iter()) {
+            match self
+                .disk(l.disk)
+                .and_then(|d| d.file.read_exact_at(b, l.off))
+            {
+                Ok(()) => return Ok(()),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| invalid("no copy".into())))
+    }
+
     /// Execute one request; reads return their data.
     pub fn exec(&self, r: IoReq) -> io::Result<Option<(Loc, Vec<u8>)>> {
         match r {
-            IoReq::Read { loc, len } => {
+            IoReq::Read { loc, len, alt } => {
                 let mut b = vec![0u8; len as usize];
-                self.disk(loc.disk)?.file.read_exact_at(&mut b, loc.off)?;
+                self.read_any(loc, &alt, &mut b)?;
                 Ok(Some((loc, b)))
             }
-            IoReq::Write { loc, data } => {
-                self.disk(loc.disk)?.file.write_all_at(&data, loc.off)?;
-                Ok(None)
-            }
-            IoReq::Zero { loc, len } => {
-                let f = &self.disk(loc.disk)?.file;
-                let chunk = vec![0u8; 1 << 20];
-                let mut done = 0;
-                while done < len {
-                    let n = (len - done).min(chunk.len() as u64) as usize;
-                    f.write_all_at(chunk.get(..n).unwrap_or(&[]), loc.off + done)?;
-                    done += n as u64;
+            IoReq::Write { loc, data, alt } => {
+                for l in std::iter::once(&loc).chain(alt.iter()) {
+                    self.disk(l.disk)?.file.write_all_at(&data, l.off)?;
                 }
                 Ok(None)
             }
-            IoReq::Copy { from, to, len } => {
+            IoReq::Zero { loc, len, alt } => {
+                let chunk = vec![0u8; 1 << 20];
+                for l in std::iter::once(&loc).chain(alt.iter()) {
+                    let f = &self.disk(l.disk)?.file;
+                    let mut done = 0;
+                    while done < len {
+                        let n = (len - done).min(chunk.len() as u64) as usize;
+                        f.write_all_at(chunk.get(..n).unwrap_or(&[]), l.off + done)?;
+                        done += n as u64;
+                    }
+                }
+                Ok(None)
+            }
+            IoReq::Copy {
+                from,
+                from_alt,
+                to,
+                alt,
+                len,
+            } => {
                 let mut b = vec![0u8; len as usize];
-                self.disk(from.disk)?.file.read_exact_at(&mut b, from.off)?;
-                self.disk(to.disk)?.file.write_all_at(&b, to.off)?;
+                self.read_any(from, &from_alt, &mut b)?;
+                for l in std::iter::once(&to).chain(alt.iter()) {
+                    self.disk(l.disk)?.file.write_all_at(&b, l.off)?;
+                }
                 Ok(None)
             }
             IoReq::Flush { disk } => {

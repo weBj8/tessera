@@ -14,7 +14,7 @@ use tess_format::systab::{JournalSlot, SlotState, decode_table, encode_table};
 
 use super::alloc::AllocState;
 use super::bmap::Create;
-use super::cache::{Cache, Loc, Tx};
+use super::cache::{Alts, Cache, Loc, Tx};
 use super::dir::check_name;
 use super::geo::{Disk, Geometry, Use, sysino};
 use super::jnl::Journal;
@@ -29,30 +29,28 @@ pub const DESC_SLOT_B: u64 = 512 * 1024;
 /// I/O requested by the core. Execute strictly in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IoReq {
-    /// Read `len` bytes and pass them to [`Fs::fill`].
-    Read {
-        loc: Loc,
-        len: u32,
-    },
-    Write {
-        loc: Loc,
-        data: Vec<u8>,
-    },
-    /// Write `len` zero bytes.
-    Zero {
-        loc: Loc,
-        len: u64,
-    },
-    /// Copy `len` bytes from `from` to `to` (copy-on-write, §15.1).
+    /// Read `len` bytes and pass them to [`Fs::fill`] (under `loc`). The
+    /// same bytes are at each of `alt` (other copies, §10.6): read the
+    /// first copy whose disk can be read.
+    Read { loc: Loc, len: u32, alt: Alts },
+    /// Write `data` at `loc` and at each of `alt` (other copies): done
+    /// once every copy on a disk that is not down has it, and one on a
+    /// disk that is up. A copy on a down disk is left (repaired when its
+    /// disk comes back).
+    Write { loc: Loc, data: Vec<u8>, alt: Alts },
+    /// Write `len` zero bytes (at every copy, as [`IoReq::Write`]).
+    Zero { loc: Loc, len: u64, alt: Alts },
+    /// Copy `len` bytes from `from` (or one of its copies `from_alt`) to
+    /// `to` and its copies `alt` (copy-on-write, §15.1; migration).
     Copy {
         from: Loc,
+        from_alt: Alts,
         to: Loc,
+        alt: Alts,
         len: u64,
     },
     /// Make previous writes to `disk` durable.
-    Flush {
-        disk: u32,
-    },
+    Flush { disk: u32 },
 }
 
 /// One disk of the file system as opened by the embedder.
@@ -201,6 +199,10 @@ pub struct Fs {
     /// Inside a probe (`next_inode_keys`) between the retries of another
     /// operation: no commit, no reload.
     probing: bool,
+    /// Copies of new files' data blocks set by the embedder (0: none) and
+    /// the descriptor's default (§14.1).
+    default_copies: u8,
+    desc_repl_data: u8,
     /// Re-read the descriptor, disk and pool tables and this node's
     /// journal block list before the next operation: the barrier token
     /// was (re)granted, and its holder may have changed them (§9.1,
@@ -291,6 +293,8 @@ impl Fs {
             commit_bytes: 0,
             folding: false,
             probing: false,
+            default_copies: 0,
+            desc_repl_data: 1,
             reload: false,
             removed: alloc::collections::BTreeSet::new(),
             reload_started: false,
@@ -334,13 +338,24 @@ impl Fs {
     /// I/O before. The order of the queue is kept.
     pub fn pop_io(&mut self) -> Option<IoReq> {
         let first = self.queue.pop_front()?;
-        let IoReq::Write { loc, mut data } = first else {
+        // Writes with other copies go alone.
+        let IoReq::Write {
+            loc,
+            mut data,
+            alt: Alts::NONE,
+        } = first
+        else {
             if let IoReq::Read { len, .. } = &first {
                 self.queued_reads = self.queued_reads.saturating_sub(u64::from(*len));
             }
             return Some(first);
         };
-        while let Some(IoReq::Write { loc: l, data: d }) = self.queue.front() {
+        while let Some(IoReq::Write {
+            loc: l,
+            data: d,
+            alt: Alts::NONE,
+        }) = self.queue.front()
+        {
             if l.disk != loc.disk
                 || loc.off + data.len() as u64 != l.off
                 || (data.len() + d.len()) as u64 > MERGE_MAX
@@ -352,7 +367,11 @@ impl Fs {
                 data.extend_from_slice(&d);
             }
         }
-        Some(IoReq::Write { loc, data })
+        Some(IoReq::Write {
+            loc,
+            data,
+            alt: Alts::NONE,
+        })
     }
 
     /// Bytes read for an [`IoReq::Read`].
@@ -447,7 +466,11 @@ impl Fs {
             self.merged.remove(&loc);
         }
         self.queued_reads += u64::from(len);
-        self.queue.push_back(IoReq::Read { loc, len });
+        self.queue.push_back(IoReq::Read {
+            loc,
+            len,
+            alt: Alts::NONE,
+        });
     }
 
     pub fn geometry(&self) -> Option<&Geometry> {
@@ -632,11 +655,15 @@ impl Fs {
                 .collect(),
             repl_meta: desc.def_repl_meta.max(1),
             repl_data: desc.def_repl_data.max(1),
+            max_repl_meta: desc.max_repl_meta.max(1),
+            max_repl_data: desc.max_repl_data.max(1),
             pools: Vec::new(),
             snap_epoch: 0,
             snap_cow: 0,
             snaps: Vec::new(),
         });
+        self.desc_repl_data = desc.def_repl_data.max(1);
+        self.apply_default_copies();
         self.desc = Some(desc);
         Ok(())
     }
@@ -806,12 +833,16 @@ impl Fs {
             self.geo = Some(geo);
             return Ok(());
         }
+        let down = core::mem::take(&mut self.alloc.down);
+        let rec = core::mem::take(&mut self.alloc.recovering);
         self.alloc = AllocState::new(
             geo.n_regions,
             geo.n_ino_regions,
             self.node_pos,
             self.n_nodes,
         );
+        self.alloc.down = down;
+        self.alloc.recovering = rec;
         self.geo = Some(geo);
         Ok(())
     }
@@ -994,14 +1025,20 @@ impl Fs {
         match r {
             Ok(_) => {
                 let eff = tx.apply(&mut self.cache);
-                for (loc, len) in eff.zero {
-                    self.queue.push_back(IoReq::Zero { loc, len });
+                for (loc, alt, len) in eff.zero {
+                    self.queue.push_back(IoReq::Zero { loc, len, alt });
                 }
-                for (from, to, len) in eff.copy {
-                    self.queue.push_back(IoReq::Copy { from, to, len });
+                for c in eff.copy {
+                    self.queue.push_back(IoReq::Copy {
+                        from: c.from,
+                        from_alt: c.from_alt,
+                        to: c.to,
+                        alt: c.alt,
+                        len: c.len,
+                    });
                 }
-                for (loc, data) in eff.data {
-                    self.queue.push_back(IoReq::Write { loc, data });
+                for (loc, alt, data) in eff.data {
+                    self.queue.push_back(IoReq::Write { loc, data, alt });
                 }
                 self.alloc.quarantine(&eff.freed);
                 self.alloc.allocated(eff.allocated);
@@ -1072,6 +1109,63 @@ impl Fs {
         self.policy = p;
     }
 
+    /// Copies of new data blocks of `ino` (§14.1, `tess file set-copies`,
+    /// GPFS `mmchattr -r`): 1 to the file system's maximum. Existing blocks
+    /// keep theirs until a replication job ([`MoveSel::Replicate`]).
+    pub fn set_copies(&mut self, ino: u64, n: u8) -> Result<(), FsError> {
+        self.ready()?;
+        self.run(|c| {
+            if n == 0 || n > c.geo.max_repl_data {
+                return Err(FsError::Inval);
+            }
+            let mut d = c.inode(ino)?;
+            if d.mode & mode::S_IFMT != mode::S_IFREG {
+                return Err(FsError::Inval);
+            }
+            if d.repl_data != n {
+                d.repl_data = n;
+                c.put_inode(ino, &d)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Copies of new data blocks of `ino`.
+    pub fn copies_of(&mut self, ino: u64) -> Result<u8, FsError> {
+        self.ready()?;
+        self.run(|c| {
+            let d = c.inode(ino)?;
+            Ok(c.data_copies(&d))
+        })
+    }
+
+    /// Copies of new files' data blocks (§14.1, `tess fs set-copies`): `n`
+    /// (at most the file system's maximum), 0: the recorded default. Kept
+    /// across remounts by the embedder (it comes with every mount).
+    pub fn set_default_copies(&mut self, n: u8) {
+        self.default_copies = n;
+        self.apply_default_copies();
+    }
+
+    fn apply_default_copies(&mut self) {
+        let (n, rec) = (self.default_copies, self.desc_repl_data);
+        if let Some(g) = self.geo.as_mut() {
+            g.repl_data = if n == 0 { rec } else { n.min(g.max_repl_data) }.max(1);
+        }
+    }
+
+    /// Disks that are down (§6.4): new blocks and their copies go
+    /// elsewhere.
+    pub fn set_down_disks(&mut self, down: alloc::collections::BTreeSet<u32>) {
+        self.alloc.down = down;
+    }
+
+    /// Of the down disks, those being repaired (§14.2): a repair job may
+    /// put missing copies there.
+    pub fn set_recovering_disks(&mut self, rec: alloc::collections::BTreeSet<u32>) {
+        self.alloc.recovering = rec;
+    }
+
     /// Pool of a new regular file `name`: the first matching `SET POOL`
     /// rule, else the default pool (§18.3).
     fn place(&self, name: &[u8], n: &NewInode, now: Ts) -> u16 {
@@ -1127,7 +1221,8 @@ impl Fs {
                 ctime: now,
                 btime: now,
                 generation,
-                repl_data: 1,
+                // New files get the file system's default (§14.1).
+                repl_data: c.geo.repl_data,
                 repl_meta: 1,
                 parent_hint: dir,
                 pool: c.geo.default_pool(),
@@ -1212,21 +1307,22 @@ impl Fs {
         &mut self,
         ino: u64,
         pool: u16,
-        moved: &[(u64, Loc, Loc)],
+        moved: &[MoveItem],
     ) -> Result<(), FsError> {
         self.move_switch(ino, MoveSel::Pool(pool), moved)
     }
 
     /// Moving data blocks, step 1 (pool migration, disk emptying,
-    /// restripe; §18.4, §19.3): for up to `max` data blocks of `ino` from
-    /// logical block `first` that `sel` wants elsewhere, allocate their
-    /// new block; returns the written ones as `(logical, from, to)` and
-    /// where to continue (`None`: done). The caller copies each, makes the
-    /// copies durable and passes them to [`Fs::move_switch`]. Unwritten
-    /// (preallocated) blocks hold no data: they move at once. The caller
-    /// holds the file's range token in `XW` with its dirty data written
-    /// back, so the blocks do not change meanwhile. A crash before the
-    /// switch leaks the new blocks until `fsck --repair`.
+    /// restripe, replication; §18.4, §19.3, §14.1): for up to `max` data
+    /// blocks of `ino` from logical block `first` that `sel` wants
+    /// changed, allocate the new copies; returns what to copy (each
+    /// [`MoveItem`]) and where to continue (`None`: done). The caller
+    /// copies each `from` to `to`, makes the copies durable and passes
+    /// them to [`Fs::move_switch`]. Unwritten (preallocated) blocks hold
+    /// no data and extra copies hold nothing new: they change at once.
+    /// The caller holds the file's range token in `XW` with its dirty data
+    /// written back, so the blocks do not change meanwhile. A crash before
+    /// the switch leaks the new blocks until `fsck --repair`.
     pub fn move_alloc(
         &mut self,
         ino: u64,
@@ -1245,65 +1341,77 @@ impl Fs {
             {
                 return Err(FsError::Inval);
             }
+            if let MoveSel::Replicate(n) = sel
+                && n > 0
+                && d.repl_data != n
+            {
+                if n > c.geo.max_repl_data {
+                    return Err(FsError::Inval);
+                }
+                let mut d2 = d;
+                d2.repl_data = n;
+                c.put_inode(ino, &d2)?;
+            }
+            let d = c.inode(ino)?;
+            let want = c.data_copies(&d);
             let mut out = Vec::new();
             let mut b = first;
-            let mut n = 0;
             loop {
-                let Some((l, a, uw)) = c.next_mapped(ino, b)? else {
+                let Some((l, p)) = c.next_mapped_ptr(ino, b)? else {
                     return Ok((out, None));
                 };
                 b = l + 1;
-                let Some(to_use) = sel.target(c.geo, ino, l, a.disk)? else {
-                    continue;
+                // At most one item per copy the block has or gets.
+                let have = p.replicas().count();
+                let bound = match sel {
+                    MoveSel::Replicate(_) | MoveSel::Repair(_) => have.max(usize::from(want)),
+                    _ => have,
                 };
-                if n == max {
+                if out.len() + bound > max {
+                    if out.is_empty() {
+                        return Err(FsError::Inval);
+                    }
                     return Ok((out, Some(l)));
                 }
-                n += 1;
-                let to = match to_use {
-                    Target::Any(u) => c.alloc_for(u)?,
-                    Target::Disk(u, disk) => c.alloc_on(u, disk)?,
-                };
-                if uw {
-                    c.remap(ino, l, |p| {
-                        let mut x = *p;
-                        x.addr[0] = to;
-                        Ok(x)
-                    })?;
-                    c.free_block(a)?;
-                } else {
-                    out.push((l, c.loc(a)?, c.loc(to)?));
-                }
+                c.move_copies(ino, l, &p, sel, want, &mut out)?;
             }
         })
     }
 
-    /// Moving data blocks, step 2: point each block at its copy and free
-    /// the old one; a pool migration also makes the pool the file's pool
-    /// (new blocks go there).
+    /// Moving data blocks, step 2: point each block at its new copies and
+    /// free the old ones; a pool migration also makes the pool the file's
+    /// pool (new blocks go there).
     pub fn move_switch(
         &mut self,
         ino: u64,
         sel: MoveSel,
-        moved: &[(u64, Loc, Loc)],
+        moved: &[MoveItem],
     ) -> Result<(), FsError> {
         self.ready()?;
         self.run(|c| {
-            for (l, from, to) in moved {
-                let from_a = c.geo.addr_of(from.disk, from.off)?;
-                let to_a = c.geo.addr_of(to.disk, to.off)?;
-                let old = c.remap(ino, *l, |p| {
-                    if p.addr[0] != from_a {
-                        return Err(FsError::Inval);
-                    }
+            for m in moved {
+                let to_a = c.geo.addr_of(m.to.disk, m.to.off)?;
+                let slot = usize::from(m.slot);
+                if m.how == move_how::REWRITE {
+                    continue;
+                }
+                let from_a = c.geo.addr_of(m.from.disk, m.from.off)?;
+                let old = c.remap(ino, m.logical, |p| {
                     let mut n = *p;
-                    n.addr[0] = to_a;
+                    let s = n.addr.get_mut(slot).ok_or(FsError::Inval)?;
+                    match m.how {
+                        move_how::REPLACE if *s == from_a => *s = to_a,
+                        move_how::ADD if s.is_null() => *s = to_a,
+                        _ => return Err(FsError::Inval),
+                    }
                     Ok(n)
                 })?;
                 if old.is_none() {
                     return Err(FsError::Inval);
                 }
-                c.free_block(from_a)?;
+                if m.how == move_how::REPLACE {
+                    c.free_block(from_a)?;
+                }
             }
             if let MoveSel::Pool(pool) = sel {
                 let mut d = c.inode(ino)?;
@@ -1541,8 +1649,13 @@ impl Fs {
                     if size % bs != 0
                         && let Some(m) = c.bmap(ino, size / bs, Create::No)?
                     {
-                        let off = c.geo.byte_off(m.addr)? + size % bs;
-                        c.tx.zero.push((Loc::new(m.addr.disk, off), bs - size % bs));
+                        let (loc, alt) = c.locs(&m.ptr)?;
+                        let at = size % bs;
+                        c.tx.zero.push((
+                            Loc::new(loc.disk, loc.off + at),
+                            alt.shifted(at),
+                            bs - at,
+                        ));
                     }
                     d = c.inode(ino)?;
                 }
@@ -1599,7 +1712,8 @@ impl Fs {
         logical: u64,
         create: bool,
     ) -> Result<Option<(Loc, bool)>, FsError> {
-        self.map_how(ino, logical, if create { Create::Data } else { Create::No })
+        let how = if create { Create::Data } else { Create::No };
+        Ok(self.map_copies(ino, logical, how)?.map(|(l, _, b)| (l, b)))
     }
 
     /// Token keys of the inodes this node's next creates will likely use
@@ -1640,15 +1754,22 @@ impl Fs {
     /// stays unwritten (reads see zeroes) until [`Fs::written`]. The flag
     /// returned says whether it is unwritten.
     pub fn map_whole(&mut self, ino: u64, logical: u64) -> Result<Option<(Loc, bool)>, FsError> {
-        self.map_how(ino, logical, Create::Whole)
+        Ok(self
+            .map_copies(ino, logical, Create::Whole)?
+            .map(|(l, _, b)| (l, b)))
     }
 
-    fn map_how(
+    /// [`Fs::map`] (`how`: `No`, `Data` or `Whole`) with the block's other
+    /// copies (§10.6): data is written to every copy and read from any.
+    pub fn map_copies(
         &mut self,
         ino: u64,
         logical: u64,
         how: Create,
-    ) -> Result<Option<(Loc, bool)>, FsError> {
+    ) -> Result<Option<(Loc, Alts, bool)>, FsError> {
+        if !matches!(how, Create::No | Create::Data | Create::Whole) {
+            return Err(FsError::Inval);
+        }
         self.ready()?;
         self.run(|c| {
             let d = c.inode(ino)?;
@@ -1656,11 +1777,17 @@ impl Fs {
                 return Err(FsError::Inval);
             }
             match c.bmap(ino, logical, how)? {
-                // `.1`: unwritten, so the caller calls `written` after.
-                Some(m) if how == Create::Whole => Ok(Some((c.loc(m.addr)?, m.unwritten))),
+                // `.2`: unwritten, so the caller calls `written` after.
+                Some(m) if how == Create::Whole => {
+                    let (l, a) = c.locs(&m.ptr)?;
+                    Ok(Some((l, a, m.unwritten)))
+                }
                 // Preallocated, never written: a hole to readers.
                 Some(m) if m.unwritten => Ok(None),
-                Some(m) => Ok(Some((c.loc(m.addr)?, m.new))),
+                Some(m) => {
+                    let (l, a) = c.locs(&m.ptr)?;
+                    Ok(Some((l, a, m.new)))
+                }
                 None => Ok(None),
             }
         })
@@ -1676,6 +1803,20 @@ impl Fs {
         first: u64,
         n: u32,
     ) -> Result<Vec<(Loc, bool)>, FsError> {
+        Ok(self
+            .map_whole_range_copies(ino, first, n)?
+            .into_iter()
+            .map(|(l, _, u)| (l, u))
+            .collect())
+    }
+
+    /// [`Fs::map_whole_range`] with each block's other copies.
+    pub fn map_whole_range_copies(
+        &mut self,
+        ino: u64,
+        first: u64,
+        n: u32,
+    ) -> Result<Vec<(Loc, Alts, bool)>, FsError> {
         self.ready()?;
         self.run(|c| {
             let d = c.inode(ino)?;
@@ -1685,7 +1826,8 @@ impl Fs {
             let mut out = Vec::new();
             for b in first..first.saturating_add(u64::from(n)) {
                 let m = c.bmap(ino, b, Create::Whole)?.ok_or(FsError::Io)?;
-                out.push((c.loc(m.addr)?, m.unwritten));
+                let (l, a) = c.locs(&m.ptr)?;
+                out.push((l, a, m.unwritten));
             }
             Ok(out)
         })
@@ -1808,8 +1950,12 @@ impl Fs {
                 if let Some(m) = c.bmap(ino, b, Create::No)?
                     && !m.unwritten
                 {
-                    let at = c.geo.byte_off(m.addr)? + from;
-                    c.tx.zero.push((Loc::new(m.addr.disk, at), to - from));
+                    let (loc, alt) = c.locs(&m.ptr)?;
+                    c.tx.zero.push((
+                        Loc::new(loc.disk, loc.off + from),
+                        alt.shifted(from),
+                        to - from,
+                    ));
                 }
                 Ok(())
             };
@@ -2348,15 +2494,18 @@ impl Fs {
                 Some(a) => ios.push(IoReq::Write {
                     loc: Loc::new(d.index, d.data_start + if a == 0 { DESC_SLOT_B } else { 0 }),
                     data: b.clone(),
+                    alt: Alts::NONE,
                 }),
                 None => {
                     ios.push(IoReq::Write {
                         loc: Loc::new(d.index, d.data_start),
                         data: b.clone(),
+                        alt: Alts::NONE,
                     });
                     ios.push(IoReq::Zero {
                         loc: Loc::new(d.index, d.data_start + DESC_SLOT_B),
                         len: DESC_BLOCK_SIZE as u64,
+                        alt: Alts::NONE,
                     });
                 }
             }
@@ -2503,7 +2652,8 @@ pub(super) fn create_in(
         ctime: now,
         btime: now,
         generation,
-        repl_data: 1,
+        // New files get the file system's default (§14.1).
+        repl_data: c.geo.repl_data,
         repl_meta: 1,
         parent_hint: dir,
         pool,
@@ -2530,7 +2680,31 @@ pub(super) fn create_in(
 
 /// Blocks to copy `(logical, from, to)` and where to continue (`None`:
 /// done), from [`Fs::move_alloc`].
-pub type MoveBatch = (Vec<(u64, Loc, Loc)>, Option<u64>);
+pub type MoveBatch = (Vec<MoveItem>, Option<u64>);
+
+/// One copy to make for a move (§19.3): copy `from` to `to`, then
+/// [`Fs::move_switch`] puts `to` in copy `slot` of block `logical` as
+/// `how` says ([`move_how`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoveItem {
+    pub logical: u64,
+    pub slot: u8,
+    pub how: u8,
+    pub from: Loc,
+    pub to: Loc,
+}
+
+/// [`MoveItem::how`].
+pub mod move_how {
+    /// Copy `slot` (now at `from`) moves to `to`; `from` is freed.
+    pub const REPLACE: u8 = 0;
+    /// A new copy in the empty `slot`; `from` is another copy.
+    pub const ADD: u8 = 1;
+    /// Copy `slot` at `to` is rewritten from another copy at `from` (a
+    /// disk that was down and missed writes, §14.2); nothing changes in
+    /// the block map.
+    pub const REWRITE: u8 = 2;
+}
 
 /// Which data blocks a move wants elsewhere (§18.4, §19.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2540,8 +2714,17 @@ pub enum MoveSel {
     /// Emptying a disk: every block on it, to the other disks of its pool.
     OffDisk(u32),
     /// Restripe: block `l` of inode `ino` belongs on disk
-    /// `disks[(ino + l) % n]` of the `Ready` data disks of its pool.
+    /// `disks[(ino + l) % n]` of the `Ready` data disks of its pool (its
+    /// first copy).
     Stripe,
+    /// Replication (§14.1): every block gets the file's number of copies
+    /// (`Replicate(0)`, `tess fs restripe --replicate`), or the file gets
+    /// `n` copies first (`Replicate(n)`, `tess fs set-copies`, GPFS
+    /// `mmrestripefs -R`), on disks of different failure groups.
+    Replicate(u8),
+    /// Repair: every copy on this disk is rewritten from another copy
+    /// (the disk was down and missed writes, §14.2).
+    Repair(u32),
 }
 
 enum Target {
@@ -2550,19 +2733,21 @@ enum Target {
 }
 
 impl MoveSel {
-    /// Where block `l` of `ino`, now on `disk`, should go; `None`: stays.
+    /// Where copy `slot` of block `l` of `ino`, now on `disk`, should go;
+    /// `None`: stays. Only the first copy is restriped.
     fn target(
         self,
         geo: &Geometry,
         ino: u64,
         l: u64,
+        slot: usize,
         disk: u32,
     ) -> Result<Option<Target>, FsError> {
         let here = geo.disk(disk)?;
         Ok(match self {
             Self::Pool(p) => (here.pool != p).then_some(Target::Any(Use::Data(p))),
             Self::OffDisk(d) => (disk == d).then_some(Target::Any(Use::Data(here.pool))),
-            Self::Stripe => {
+            Self::Stripe if slot == 0 => {
                 let u = Use::Data(here.pool);
                 let disks: Vec<u32> = geo
                     .disks
@@ -2578,7 +2763,176 @@ impl MoveSel {
                     .ok_or(FsError::Corrupt)?;
                 (want != disk).then_some(Target::Disk(u, want))
             }
+            Self::Stripe | Self::Replicate(_) | Self::Repair(_) => None,
         })
+    }
+}
+
+impl Ctx<'_> {
+    /// The copies block `l` of `ino` (pointer `p`) needs for `sel`, into
+    /// `out`: moves of copies, added copies (up to `want`), rewrites of
+    /// copies a down disk missed. Unwritten blocks change at once.
+    fn move_copies(
+        &mut self,
+        ino: u64,
+        l: u64,
+        p: &tess_format::addr::BlockPtr,
+        sel: MoveSel,
+        want: u8,
+        out: &mut Vec<MoveItem>,
+    ) -> Result<(), FsError> {
+        let uw = p.flags & tess_format::addr::ptr_flags::UNWRITTEN != 0;
+        let copies: Vec<(usize, tess_format::addr::DiskAddr)> =
+            p.replicas().map(|(i, a)| (i, *a)).collect();
+        // A copy to read from: on a disk that is not being repaired.
+        let src = |skip: u32| copies.iter().find(|(_, a)| a.disk != skip).map(|(_, a)| *a);
+        // A disk being repaired: its copies missed writes (rewritten from
+        // another copy), and blocks written meanwhile may lack copies (added).
+        let skip = match sel {
+            MoveSel::Repair(disk) => disk,
+            _ => 0,
+        };
+        if skip != 0 && !uw {
+            for (i, a) in &copies {
+                if a.disk == skip
+                    && let Some(f) = src(skip)
+                {
+                    out.push(MoveItem {
+                        logical: l,
+                        slot: *i as u8,
+                        how: move_how::REWRITE,
+                        from: self.loc(f)?,
+                        to: self.loc(*a)?,
+                    });
+                }
+            }
+        }
+        let mut np = *p;
+        let mut changed = false;
+        for (i, a) in &copies {
+            let Some(t) = sel.target(self.geo, ino, l, *i, a.disk)? else {
+                continue;
+            };
+            // Not into a failure group another copy is in.
+            let fgs: Vec<u32> = copies
+                .iter()
+                .filter(|(j, _)| j != i)
+                .filter_map(|(_, x)| self.geo.disk(x.disk).ok().map(|d| d.fg))
+                .collect();
+            let to = match t {
+                Target::Disk(u, disk) => self.alloc_on(u, disk)?,
+                Target::Any(u) => self.alloc_avoiding(u, &fgs, false)?,
+            };
+            if uw {
+                if let Some(s) = np.addr.get_mut(*i) {
+                    *s = to;
+                }
+                self.free_block(*a)?;
+                changed = true;
+            } else {
+                out.push(MoveItem {
+                    logical: l,
+                    slot: *i as u8,
+                    how: move_how::REPLACE,
+                    from: self.loc(*a)?,
+                    to: self.loc(to)?,
+                });
+            }
+        }
+        if matches!(sel, MoveSel::Replicate(_) | MoveSel::Repair(_)) {
+            let have = copies.len();
+            let pool = self.geo.disk(p.addr[0].disk)?.pool;
+            for _ in have..usize::from(want) {
+                let Some(slot) = np.addr.iter().position(|a| a.is_null()) else {
+                    break;
+                };
+                let fgs: Vec<u32> = np
+                    .replicas()
+                    .filter_map(|(_, x)| self.geo.disk(x.disk).ok().map(|d| d.fg))
+                    .collect();
+                let to = match self.alloc_avoiding(Use::Data(pool), &fgs, skip != 0) {
+                    Ok(a) => a,
+                    // No other failure group has room: fewer copies.
+                    Err(FsError::NoSpace) => break,
+                    Err(e) => return Err(e),
+                };
+                if let Some(s) = np.addr.get_mut(slot) {
+                    *s = to;
+                }
+                if uw {
+                    changed = true;
+                } else {
+                    out.push(MoveItem {
+                        logical: l,
+                        slot: slot as u8,
+                        how: move_how::ADD,
+                        from: self.loc(src(skip).ok_or(FsError::Corrupt)?)?,
+                        to: self.loc(to)?,
+                    });
+                    // Reserved here; the switch puts it in.
+                    if let Some(s) = np.addr.get_mut(slot) {
+                        *s = to;
+                    }
+                }
+            }
+            // Fewer copies wanted: the last ones go (not by a repair).
+            let n = if skip != 0 { 0 } else { np.replicas().count() };
+            for slot in (usize::from(want.max(1))..tess_format::MAX_REPL).rev() {
+                if n <= usize::from(want.max(1)) {
+                    break;
+                }
+                if let Some(s) = np.addr.get_mut(slot)
+                    && !s.is_null()
+                {
+                    let a = *s;
+                    *s = tess_format::addr::DiskAddr::NULL;
+                    self.free_block(a)?;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let fin = {
+                let mut x = np;
+                // Copies only reserved for the switch stay out until then.
+                for m in out
+                    .iter()
+                    .filter(|m| m.logical == l && m.how == move_how::ADD)
+                {
+                    if let Some(s) = x.addr.get_mut(usize::from(m.slot)) {
+                        *s = tess_format::addr::DiskAddr::NULL;
+                    }
+                }
+                x
+            };
+            self.remap(ino, l, |_| Ok(fin))?;
+        }
+        Ok(())
+    }
+
+    /// A block for `u` on a disk of a failure group not in `fgs` (`rec`:
+    /// also on a disk being repaired).
+    fn alloc_avoiding(
+        &mut self,
+        u: Use,
+        fgs: &[u32],
+        rec: bool,
+    ) -> Result<tess_format::addr::DiskAddr, FsError> {
+        let cand: Vec<u32> = self
+            .geo
+            .disks
+            .iter()
+            .filter(|d| d.takes(u) && !fgs.contains(&d.fg))
+            .map(|d| d.index)
+            .collect();
+        for d in cand {
+            match self.alloc_on_rec(u, d, rec) {
+                Ok(a) => return Ok(a),
+                Err(FsError::NoSpace | FsError::Inval) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(FsError::NoSpace)
     }
 }
 
