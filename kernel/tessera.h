@@ -164,6 +164,9 @@ struct tess_member {
 	u32 state0;			/* state when the handle was made */
 };
 
+/* Disks a mount has room for (added while mounted: tess_disks_grow). */
+#define TESS_MAX_DISKS_MOUNTED 256
+
 /* A logical disk of the file system: 1 to TESS_MAX_MIRRORS members. */
 struct tess_disk {
 	u32 index;
@@ -198,10 +201,12 @@ struct tess_sb {
 	struct tess_fs *fs;
 	struct super_block *sb;
 	u32 n_disks;
-	struct tess_disk *disks;	/* index - 1 */
+	struct tess_disk *disks;	/* index - 1; never moves */
+	u32 disks_cap;			/* entries allocated */
 	struct mutex open_lock;		/* opening members after the mount */
 	bool open_lock_init;
 	bool mounted_once;		/* labels checked by the core */
+	bool adding;			/* tess fs add-disk on this mount */
 	char *name;			/* file system name (mount source) */
 	u64 block_size;
 	struct delayed_work sync_work;
@@ -326,6 +331,15 @@ void tess_unlock(struct tess_sb *s);
 		if (__e) {						\
 			__r = __e;					\
 			break;						\
+		}							\
+		if (__r == TESS_NEED_DISK) {				\
+			__e = ++__n > TESS_MAX_RETRIES ? -EIO		\
+							: tess_disks_grow(s); \
+			if (__e) {					\
+				__r = __e;				\
+				break;					\
+			}						\
+			continue;					\
 		}							\
 		if (__r == TESS_NEED_TOK) {				\
 			__e = ++__t > TESS_MAX_TOK_ROUNDS ? -EDEADLK	\
@@ -456,6 +470,7 @@ extern const struct export_operations tess_export_ops;
 int tess_bdev_rw(struct block_device *bdev, u64 off, void *buf, size_t len,
 		 bool write);
 int tess_disks_open(struct tess_sb *s);
+int tess_disks_grow(struct tess_sb *s);
 /* Copy what differs to member `member` of disk `index` (§14.2). */
 int tess_resync(struct tess_sb *s, u32 index, u32 member, u64 *scanned,
 		u64 *copied);

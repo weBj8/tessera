@@ -48,6 +48,9 @@ pub const TESS_NEED_IO: i32 = 1;
 /// A metadata token is missing: take it from [`tess_fs_want_tok`],
 /// acquire it, and retry.
 pub const TESS_NEED_TOK: i32 = 3;
+/// A disk added while mounted must be opened first (`tess_fs_n_disks`
+/// grew; then `tess_fs_disk_join`), then retry.
+pub const TESS_NEED_DISK: i32 = 4;
 /// Disk states (`MountDisk.state`).
 /// `tess_fs_map` modes: look up only; allocate a hole (zeroed); allocate
 /// for a write of the whole block (unwritten until `tess_fs_written`).
@@ -261,6 +264,7 @@ fn errno(e: FsError) -> i32 {
     match e {
         FsError::Need => TESS_NEED_IO,
         FsError::NeedTok => TESS_NEED_TOK,
+        FsError::NeedDisk => TESS_NEED_DISK,
         FsError::NoData => -61,
         FsError::Quota => -122,
         FsError::Xdev => -18,
@@ -419,8 +423,14 @@ pub unsafe extern "C" fn tess_fs_prepare_changed(
     let Ok(p) = MountPrepare::from_slice(b) else {
         return TESS_EINVAL;
     };
-    if p.fs_id != f.prep.fs_id || p.policy == f.prep.policy {
+    if p.fs_id != f.prep.fs_id {
         return 0;
+    }
+    // Disks added while mounted (§19.3): the C glue opens them, then
+    // `tess_fs_disk_join`.
+    let grown = i32::from(extend_disks(f, &p));
+    if p.policy == f.prep.policy {
+        return grown;
     }
     let Ok(pol) = tess_core::policy::parse(&p.policy.0) else {
         return TESS_EINVAL;
@@ -429,7 +439,111 @@ pub unsafe extern "C" fn tess_fs_prepare_changed(
     if let Some(x) = f.fs.as_mut() {
         x.set_policy(pol);
     }
+    grown
+}
+
+/// Take the disks of `p` past those of the handle (the same disks, one or
+/// more appended); false if there are none (or `p` is not an extension).
+fn extend_disks(f: &mut tess_fs, p: &MountPrepare) -> bool {
+    let (old, new) = (f.prep.n_disks(), p.n_disks());
+    if new <= old {
+        return false;
+    }
+    let same = f.prep.disks.iter().all(|d| {
+        p.disks
+            .iter()
+            .any(|e| e.index == d.index && e.member == d.member && e.nsd_id == d.nsd_id)
+    });
+    if !same {
+        return false;
+    }
+    f.prep.disks = p.disks.clone();
+    f.data_start.resize(new as usize, None);
+    f.data_end.resize(new as usize, u64::MAX);
+    true
+}
+
+/// Start adding a disk to the file system this handle mounts (§19.3):
+/// take the disks of the request's prepare (the new disk last) and the
+/// add job, so the new disk's label is checked as one being added. Then
+/// the C glue opens the disk, runs [`tess_fs_add_disk`] under the
+/// barrier and ends with [`tess_fs_add_end`].
+///
+/// # Safety
+/// `f` must be live; `blob` readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_add_begin(f: *mut tess_fs, blob: *const u8, len: usize) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    // SAFETY: caller contract.
+    let Ok(req) = tess_proto::ctl::AddDisk::from_slice(unsafe { slice(blob, len) }) else {
+        return TESS_EINVAL;
+    };
+    if f.fs.is_none() || f.add.is_some() || req.prepare.fs_id != f.prep.fs_id {
+        return TESS_EINVAL;
+    }
+    let n = req.prepare.n_disks();
+    if n != f.prep.n_disks() + 1 || !extend_disks(f, &req.prepare.clone()) {
+        return TESS_EINVAL;
+    }
+    let members = f.prep.members(n).count();
+    f.add = Some(AddJob {
+        req,
+        labels: alloc::vec![None; members],
+        started: false,
+    });
     0
+}
+
+/// End the add begun by [`tess_fs_add_begin`].
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_add_end(f: *mut tess_fs) {
+    // SAFETY: caller contract.
+    if let Some(f) = unsafe { fs(f) } {
+        f.add = None;
+    }
+}
+
+/// Disk `index`, added while mounted by another node, is open here (its
+/// members' labels checked; `data_start` from them): it joins the mount.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_disk_join(f: *mut tess_fs, index: u32, data_start: u64) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    let Some(d) = f
+        .prep
+        .disks
+        .iter()
+        .find(|d| d.index == index && d.member == 0)
+    else {
+        return TESS_EINVAL;
+    };
+    let md = MountDisk {
+        index,
+        nsd_id: d.nsd_id,
+        data_start,
+    };
+    if let Some(s) = f.data_start.get_mut(index as usize - 1) {
+        *s = Some(data_start);
+    }
+    match f.fs.as_mut() {
+        Some(x) if x.n_mount_disks() + 1 == index as usize => {
+            x.disk_joined(md);
+            0
+        }
+        Some(x) if x.n_mount_disks() >= index as usize => 0,
+        _ => TESS_EINVAL,
+    }
 }
 
 /// Create the handle for mounting the prepared file system `name`; NULL if

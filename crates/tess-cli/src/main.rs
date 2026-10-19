@@ -249,9 +249,11 @@ enum FsCmd {
         #[arg(long)]
         repair: bool,
     },
-    /// Add a disk to a file system unmounted on every node (§19.4):
-    /// `nsd[+mirror]@pool:usage` as for `create`. New files use it at
-    /// once; existing data stays where it is.
+    /// Add a disk to a file system (§19.4): `nsd[+mirror]@pool:usage` as
+    /// for `create`. Run it on a node that mounts the file system (the
+    /// other nodes may have it mounted too: they pause a moment, then use
+    /// the disk), or with the file system unmounted on every node. New
+    /// files use it at once; `tess fs restripe` spreads existing ones.
     AddDisk { name: String, disk: String },
     /// List file systems.
     List,
@@ -1227,13 +1229,28 @@ fn run(cli: Cli) -> Res {
             let specs = nf.specs();
             let s = specs.last().ok_or("no disk")?;
             let first = s.nsds.first().ok_or("no NSD")?;
-            Module::open()?.add_disk(&tess_proto::ctl::AddDisk {
+            let r = Module::open()?.add_disk(&tess_proto::ctl::AddDisk {
                 prepare: prep,
                 cluster_id: c.cluster_id()?,
                 fg: c.nsd(first)?.fg,
                 pool: nf.pool_id(s.pool).ok_or("unknown pool")?,
                 usage: s.usage,
-            })?;
+            });
+            if let Err(e) = r {
+                let mounted_here = std::fs::read_to_string("/proc/mounts")?.lines().any(|l| {
+                    let mut w = l.split_whitespace();
+                    let (src, _, ty) = (w.next(), w.next(), w.next());
+                    ty == Some("tessera") && src == Some(name.as_str())
+                });
+                if !mounted_here && e.to_string().contains("-16") {
+                    return Err(format!(
+                        "{name} is mounted on other nodes: run add-disk on one of them, \
+                         or unmount it everywhere ({e})"
+                    )
+                    .into());
+                }
+                return Err(e);
+            }
             let (_, c) = api.update(|c| {
                 let f = c
                     .filesystems

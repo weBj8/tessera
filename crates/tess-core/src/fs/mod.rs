@@ -98,6 +98,9 @@ pub enum FsError {
     Quota,
     /// A token must be acquired first ([`Fs::want_tok`]); then retry.
     NeedTok,
+    /// The file system has a disk this mount cannot reach yet (added
+    /// while mounted, §19.3): open it ([`Fs::disk_joined`]), then retry.
+    NeedDisk,
     /// Across filesets (`EXDEV`, §15.2).
     Xdev,
     /// In use: a fileset's junction (`EBUSY`).

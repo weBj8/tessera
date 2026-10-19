@@ -1230,15 +1230,17 @@ pools() {
 	vm "${VMS[1]}" "tess fs fsck fs4" | tee "$LOGS/pools.fsck"
 	grep -q ' 0 problems, 0 repaired, 0 orphans' "$LOGS/pools.fsck"
 
-	log "add a disk to the slow pool (unmounted everywhere), then use it"
+	log "add a disk to the slow pool while mounted everywhere and appended to, then use it"
 	local before after
-	vm "${VMS[0]}" "tess nsd create x0 --device $(scratch_disk "${VMS[0]}") --force"
-	sleep 2
-	vm "${VMS[1]}" "tess fs add-disk fs4 x0@slow:dataOnly"
-	sleep 2
 	for v in "${VMS[@]}"; do
 		vm "$v" "tess fs mount fs4 $m"
 	done
+	vm "${VMS[0]}" "tess nsd create x0 --device $(scratch_disk "${VMS[0]}") --force"
+	sleep 2
+	vm "${VMS[2]}" "for i in \$(seq 200); do echo add \$i >>$m/run/during0.log; sleep 0.05; done" &
+	vm "${VMS[1]}" "tess fs add-disk fs4 x0@slow:dataOnly" | tee "$LOGS/pools.add"
+	wait
+	[ "$(vm "${VMS[0]}" "wc -l <$m/run/during0.log")" = 200 ]
 	vm "${VMS[2]}" "tess pool list fs4 --mount $m" | tee "$LOGS/pools.list2"
 	grep -q 'slow .*disks p2 x0' "$LOGS/pools.list2"
 	before=$(awk '$2 == "slow" {print $0}' "$LOGS/pools.list" | grep -o 'of [0-9.]* GiB' | head -1)

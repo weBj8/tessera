@@ -38,7 +38,8 @@ void tess_unlock(struct tess_sb *s)
 
 static struct tess_disk *get_disk(struct tess_sb *s, u32 disk)
 {
-	if (disk == 0 || disk > s->n_disks)
+	/* Pairs with tess_disks_grow's release: a disk counted is complete. */
+	if (disk == 0 || disk > smp_load_acquire(&s->n_disks))
 		return NULL;
 	return &s->disks[disk - 1];
 }
@@ -462,11 +463,13 @@ static int member_check_label(struct tess_sb *s, struct tess_disk *d, u32 i,
 	if (!err)
 		err = member_rw(m, offs[1], lab + TESS_LABEL_SIZE,
 				TESS_LABEL_SIZE, false);
-	if (!err && s->mounted_once)
+	if (!err && s->mounted_once && !(s->adding && d->index == s->n_disks + 1)) {
 		/* After the mount: check against the file system only. */
 		err = tess_label_verify(lab, lab + TESS_LABEL_SIZE, m->nsd_id,
 					s->fs_id, d->index, &ds);
-	else if (!err)
+		if (!err)
+			d->data_start = ds;
+	} else if (!err)
 		err = tess_fs_disk_label(s->fs, d->index, i, lab,
 					 lab + TESS_LABEL_SIZE);
 	kfree(lab);
@@ -527,6 +530,103 @@ static int open_member(struct tess_sb *s, struct tess_disk *d, u32 i,
  * opened while another member of its disk is up and opened, is skipped:
  * the disk works on its other copies.
  */
+/*
+ * Disks the file system gained while mounted (§19.3, `tess fs add-disk`
+ * on a node that mounts it): open the ones this mount does not have yet
+ * and hand them to the core. Their members' labels are checked against
+ * the file system. Mount lock held; it is dropped while the disks are
+ * opened (a remote one is a round trip), and the array is swapped in
+ * under it (I/O on the old one runs under the mount lock or holds a
+ * reference: blocks never move between disks of the array).
+ */
+int tess_disks_grow(struct tess_sb *s)
+{
+	u32 n = tess_fs_n_disks(s->fs), old = s->n_disks, i, j;
+	unsigned int waited = 0;
+	char *path;
+	int err = 0;
+
+	/*
+	 * The disk table has it but its mount request is still on the way
+	 * (the adder updates the configuration after the disk is in):
+	 * wait for it, the mount lock dropped.
+	 */
+	while (n <= old && !s->adding) {
+		if (waited >= 60000 || READ_ONCE(s->expelled)) {
+			pr_err("tessera: %16phN has a disk not in its configuration\n",
+			       s->fs_id);
+			return -EIO;
+		}
+		tess_unlock(s);
+		msleep(100);
+		waited += 100;
+		tess_lock(s);
+		n = tess_fs_n_disks(s->fs);
+	}
+	if (n <= old)
+		return -EIO;
+	/* In place: I/O workers read the array without the mount lock, so
+	 * it never moves (it was allocated with room to grow). */
+	if (n > s->disks_cap) {
+		pr_err("tessera: %16phN: more than %u disks while mounted, remount\n",
+		       s->fs_id, s->disks_cap);
+		return -EIO;
+	}
+	path = kmalloc(PATH_MAX, GFP_NOFS);
+	if (!path)
+		return -ENOMEM;
+	for (i = old; i < n; i++) {
+		struct tess_disk *d = &s->disks[i];
+
+		memset(d, 0, sizeof(*d));
+		d->index = i + 1;
+		d->n = min_t(u32, tess_fs_n_members(s->fs, d->index),
+			     TESS_MAX_MIRRORS);
+		for (j = 0; j < d->n; j++) {
+			tess_fs_disk_nsd(s->fs, d->index, j, d->m[j].nsd_id);
+			d->m[j].server = tess_fs_disk_server(s->fs, d->index, j);
+			d->m[j].state0 = tess_fs_member_state(s->fs, d->index, j);
+		}
+	}
+	tess_unlock(s);
+	mutex_lock(&s->open_lock);
+	for (i = old; i < n && !err; i++) {
+		struct tess_disk *d = &s->disks[i];
+		bool any = false;
+
+		for (j = 0; j < d->n; j++)
+			if (!open_member(s, d, j, path))
+				any = true;
+		if (!any) {
+			pr_err("tessera: added disk %u: no copy can be opened\n",
+			       d->index);
+			err = -EIO;
+		}
+	}
+	mutex_unlock(&s->open_lock);
+	kfree(path);
+	tess_lock(s);
+	if (err) {
+		for (i = old; i < n; i++)
+			for (j = 0; j < s->disks[i].n; j++)
+				if (s->disks[i].m[j].bdev_file) {
+					bdev_fput(s->disks[i].m[j].bdev_file);
+					s->disks[i].m[j].bdev_file = NULL;
+				}
+		return err;
+	}
+	/* The entries are complete before anyone may index them. */
+	smp_store_release(&s->n_disks, n);
+	/* The adder's core takes its new disk in tess_fs_add_disk. */
+	for (i = old; i < n && !s->adding; i++) {
+		err = tess_fs_disk_join(s->fs, i + 1, s->disks[i].data_start);
+		if (err)
+			break;
+		pr_info("tessera: disk %u joined %16phN\n", i + 1, s->fs_id);
+	}
+	return err;
+}
+
 int tess_disks_open(struct tess_sb *s)
 {
 	char *path;
@@ -534,7 +634,9 @@ int tess_disks_open(struct tess_sb *s)
 	int err = 0;
 
 	s->n_disks = tess_fs_n_disks(s->fs);
-	s->disks = kcalloc(s->n_disks, sizeof(*s->disks), GFP_KERNEL);
+	/* Room for disks added while mounted (tess_disks_grow). */
+	s->disks_cap = max_t(u32, s->n_disks, TESS_MAX_DISKS_MOUNTED);
+	s->disks = kvcalloc(s->disks_cap, sizeof(*s->disks), GFP_KERNEL);
 	path = kmalloc(PATH_MAX, GFP_KERNEL);
 	if (!s->disks || !path) {
 		kfree(path);
@@ -587,7 +689,7 @@ void tess_disks_close(struct tess_sb *s)
 		for (j = 0; j < s->disks[i].n; j++)
 			if (s->disks[i].m[j].bdev_file)
 				bdev_fput(s->disks[i].m[j].bdev_file);
-	kfree(s->disks);
+	kvfree(s->disks);
 	s->disks = NULL;
 }
 

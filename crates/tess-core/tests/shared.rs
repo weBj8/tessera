@@ -45,10 +45,17 @@ struct Cluster {
     /// Grant with every record unit asked for the keys of the next inodes
     /// (the kernel's token prefetch).
     prefetch: bool,
+    /// Disks of the file system (the others are spare NSDs to add).
+    fs_disks: usize,
 }
 
 impl Cluster {
     fn new(n: usize) -> Self {
+        Self::with_disks(n, 2)
+    }
+
+    /// `n` nodes on a file system over the first `fs_disks` of two disks.
+    fn with_disks(n: usize, fs_disks: usize) -> Self {
         let sizes = [96 * MB, 96 * MB];
         let labels: Vec<NsdLabel> = sizes
             .iter()
@@ -66,12 +73,14 @@ impl Cluster {
             asked: Vec::new(),
             reads: 0,
             prefetch: false,
+            fs_disks,
         };
         let mut p = MkfsParams::new([0x5a; 16], b"test", [3; 16], n as u32, 1_000_000_000);
         p.journal_bytes = 2 * MB;
         let md: Vec<MkfsDisk> = c
             .labels
             .iter()
+            .take(fs_disks)
             .enumerate()
             .map(|(i, l)| MkfsDisk::new(*l, i as u32 + 1))
             .collect();
@@ -89,6 +98,7 @@ impl Cluster {
     fn mdisks(&self) -> Vec<MountDisk> {
         self.labels
             .iter()
+            .take(self.fs_disks)
             .enumerate()
             .map(|(i, l)| MountDisk {
                 index: i as u32 + 1,
@@ -207,6 +217,15 @@ impl Cluster {
             self.pump(i);
             match r {
                 Err(FsError::Need) => {}
+                // A disk added while mounted: open it (the kernel's
+                // tess_disks_grow).
+                Err(FsError::NeedDisk) => {
+                    let n = self.nodes[i].as_ref().unwrap().n_mount_disks();
+                    let Some(md) = self.mdisks().get(n).copied() else {
+                        return Err(FsError::NeedDisk);
+                    };
+                    self.nodes[i].as_mut().unwrap().disk_joined(md);
+                }
                 Err(FsError::NeedTok) => {
                     let (k, m) = self.nodes[i].as_mut().unwrap().want_tok().unwrap();
                     self.asked.push((k, m));
@@ -926,4 +945,62 @@ fn prefetched_creates_read_records_in_batches() {
     }
     eprintln!("{} reads for 400 creates", c.reads);
     assert!(c.reads < 120, "{} reads for 400 creates", c.reads);
+}
+
+/// A disk added while two nodes have the file system mounted: the adder
+/// extends it under the barrier, the other node opens the disk at its
+/// next operation, both allocate on it, and a fresh mount finds every
+/// file and a clean file system.
+#[test]
+fn add_disk_while_mounted() {
+    let mut c = Cluster::with_disks(2, 1);
+    let a = c.create(0, ROOT, "a", mode::S_IFREG | 0o644).unwrap();
+    let b = c.create(1, ROOT, "b", mode::S_IFREG | 0o644).unwrap();
+    for blk in 0..8 {
+        c.op(0, |f| f.map(a, blk, true)).unwrap();
+        c.op(1, |f| f.map(b, blk, true)).unwrap();
+    }
+    let free0 = c.nodes[1].as_ref().unwrap().statfs().unwrap().free_blocks;
+    let l = c.labels[1];
+    let nd = tess_core::fs::NewDisk {
+        nsd_id: l.nsd_id,
+        data_start: l.data_start,
+        data_end: l.data_end,
+        fg: 2,
+        pool: 0,
+        usage: tess_format::desc::DiskUsage::DataAndMetadata,
+    };
+    c.op(0, |f| f.add_disk(&nd, now())).unwrap();
+    // Its mount request reaches the other node.
+    c.fs_disks = 2;
+    let d1 = c.create(1, ROOT, "c", mode::S_IFREG | 0o644).unwrap();
+    assert_eq!(c.nodes[1].as_ref().unwrap().n_mount_disks(), 2);
+    assert!(c.nodes[1].as_ref().unwrap().statfs().unwrap().free_blocks > free0 + 1000);
+    let mut on2 = [0; 2];
+    for (n, ino) in [(0, a), (1, d1)] {
+        for blk in 8..48 {
+            let (loc, _) = c.op(n, |f| f.map(ino, blk, true)).unwrap().unwrap();
+            if tess_core::fs::split_disk(loc.disk).0 == 2 {
+                on2[n] += 1;
+            }
+        }
+    }
+    assert!(
+        on2[0] > 10 && on2[1] > 10,
+        "blocks on the new disk: {on2:?}"
+    );
+    for n in 0..2 {
+        c.op(n, |f| f.unmount(now())).unwrap();
+    }
+    c.nodes[0] = None;
+    c.nodes[1] = None;
+    // Unmounting gave every token up.
+    c.toks.clear();
+    c.mount(0);
+    let names = c.names(0, ROOT);
+    for n in ["a", "b", "c"] {
+        assert!(names.contains(n), "{n} missing: {names:?}");
+    }
+    let r = c.op(0, |f| f.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
 }

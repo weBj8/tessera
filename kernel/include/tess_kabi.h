@@ -197,6 +197,12 @@
 #define TESS_NEED_TOK 3
 
 /**
+ * A disk added while mounted must be opened first (`tess_fs_n_disks`
+ * grew; then `tess_fs_disk_join`), then retry.
+ */
+#define TESS_NEED_DISK 4
+
+/**
  * Disk states (`MountDisk.state`).
  * `tess_fs_map` modes: look up only; allocate a hole (zeroed); allocate
  * for a write of the whole block (unwritten until `tess_fs_written`).
@@ -757,6 +763,35 @@ int32_t tess_node_mount_prepare(struct tess_node *n, const uint8_t *blob, size_t
  * `f` must be live; `blob` readable for `len` bytes.
  */
 int32_t tess_fs_prepare_changed(struct tess_fs *f, const uint8_t *blob, size_t len);
+
+/**
+ * Start adding a disk to the file system this handle mounts (§19.3):
+ * take the disks of the request's prepare (the new disk last) and the
+ * add job, so the new disk's label is checked as one being added. Then
+ * the C glue opens the disk, runs [`tess_fs_add_disk`] under the
+ * barrier and ends with [`tess_fs_add_end`].
+ *
+ * # Safety
+ * `f` must be live; `blob` readable for `len` bytes.
+ */
+int32_t tess_fs_add_begin(struct tess_fs *f, const uint8_t *blob, size_t len);
+
+/**
+ * End the add begun by [`tess_fs_add_begin`].
+ *
+ * # Safety
+ * `f` must be live.
+ */
+void tess_fs_add_end(struct tess_fs *f);
+
+/**
+ * Disk `index`, added while mounted by another node, is open here (its
+ * members' labels checked; `data_start` from them): it joins the mount.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_disk_join(struct tess_fs *f, uint32_t index, uint64_t data_start);
 
 /**
  * Create the handle for mounting the prepared file system `name`; NULL if

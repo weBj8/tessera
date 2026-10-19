@@ -641,6 +641,48 @@ impl Fs {
         Ok(())
     }
 
+    /// Re-read the descriptor of a mounted file system that has `n` disks
+    /// now (one was added while mounted). Kept as it is unless the newest
+    /// descriptor names `n` disks (its adder writes it last).
+    #[inline(never)]
+    fn refresh_descriptor(&mut self, n: usize) -> Result<(), FsError> {
+        let set = Geometry::desc_set(n);
+        let replicas = self.gather_descriptors(set)?;
+        let Ok(desc) = choose_descriptor(&replicas, set) else {
+            return Ok(());
+        };
+        if desc.n_disks as usize != n {
+            return Ok(());
+        }
+        self.desc_active = replicas
+            .iter()
+            .map(|r| {
+                [r.a.as_ref(), r.b.as_ref()]
+                    .iter()
+                    .position(|d| d.is_some_and(|d| *d == desc))
+            })
+            .collect();
+        self.desc = Some(Box::new(desc));
+        Ok(())
+    }
+
+    /// A disk added to the file system while it is mounted can be reached
+    /// now (its mount request arrived and its label was checked): it
+    /// joins this mount at the next operation (§19.3).
+    pub fn disk_joined(&mut self, md: MountDisk) {
+        if md.index as usize == self.disks.len() + 1 {
+            self.disks.push(md);
+            if self.stage == Stage::Ready {
+                self.reload = true;
+            }
+        }
+    }
+
+    /// Disks this mount reaches.
+    pub fn n_mount_disks(&self) -> usize {
+        self.disks.len()
+    }
+
     #[inline(never)]
     fn read_tables(&mut self) -> Result<(), FsError> {
         self.read_tables_keep(false)
@@ -676,24 +718,46 @@ impl Fs {
             entries.push(e);
             Ok(())
         })?;
-        if entries.len() != self.disks.len() {
+        // A mounted file system may have grown (a disk added while
+        // mounted, §19.3): a disk in the table this node cannot reach yet
+        // (its mount request is still on the way) joins suspended, and
+        // nothing is allocated on it here until it can.
+        if entries.len() < geo.disks.len() || (!keep && entries.len() != self.disks.len()) {
             return Err(FsError::Inval);
         }
         for (i, e) in entries.iter().enumerate() {
-            let md = self.disks.get(i).ok_or(FsError::Inval)?;
-            if md.index != i as u32 + 1
-                || (!self.any_member
-                    && md.nsd_id != e.nsd_id
-                    && e.status != tess_format::desc::DiskStatus::Removed)
+            let md = self.disks.get(i);
+            if let Some(md) = md
+                && (md.index != i as u32 + 1
+                    || (!self.any_member
+                        && md.nsd_id != e.nsd_id
+                        && e.status != tess_format::desc::DiskStatus::Removed))
             {
                 return Err(FsError::Inval);
+            }
+            if i >= geo.disks.len() {
+                geo.disks.push(Disk {
+                    index: i as u32 + 1,
+                    data_start: 0,
+                    n_blocks: 0,
+                    fg: 0,
+                    pool: 0,
+                    usage: e.usage,
+                    status: tess_format::desc::DiskStatus::Suspended,
+                });
             }
             let gd = geo.disks.get_mut(i).ok_or(FsError::Corrupt)?;
             gd.n_blocks = e.size_sub >> geo.sub_shift;
             gd.fg = e.fg[0];
             gd.pool = e.pool;
             gd.usage = e.usage;
-            gd.status = e.status;
+            match md {
+                Some(md) => {
+                    gd.data_start = md.data_start;
+                    gd.status = e.status;
+                }
+                None => gd.status = tess_format::desc::DiskStatus::Suspended,
+            }
         }
         // The pool table.
         let a = self.desc.as_ref().ok_or(FsError::Stale)?.pool_table.addr[0];
@@ -1987,10 +2051,15 @@ impl Fs {
         // again, forever).
         if !self.reload_started {
             self.forget_geometry_blocks();
+            // The barrier's holder may have changed system files that no
+            // token covers (a disk added grows the allocation map files):
+            // nothing cached is trusted. The barrier's loss synced, so
+            // only clean units go.
+            self.cache.drop_clean();
             self.reload_started = true;
         }
         let r = self.reload_steps();
-        if !matches!(r, Err(FsError::Need) | Err(FsError::NeedTok)) {
+        if !matches!(r, Err(FsError::Need | FsError::NeedTok | FsError::NeedDisk)) {
             self.reload_started = false;
         }
         r
@@ -2003,6 +2072,21 @@ impl Fs {
         if let Err(e) = r {
             self.geo = saved_geo;
             return Err(e);
+        }
+        // A disk added while mounted that this node does not reach yet:
+        // no operation may go on (it could meet a block on it).
+        if self
+            .geo
+            .as_ref()
+            .is_some_and(|g| g.disks.len() > self.disks.len())
+        {
+            return Err(FsError::NeedDisk);
+        }
+        // Disks added while mounted: the descriptor names them too once
+        // their adder wrote it; until then the old one stays.
+        let n = self.geo.as_ref().map_or(0, |g| g.disks.len());
+        if self.desc.as_ref().is_some_and(|d| (d.n_disks as usize) < n) && self.disks.len() >= n {
+            self.refresh_descriptor(n)?;
         }
         // Snapshots may have come or gone.
         self.load_snaps()?;
@@ -2071,9 +2155,10 @@ impl Fs {
         Ok(())
     }
 
-    /// Clean unmount: commit, mark the log slot clean, commit again.
-    /// Add a disk to a file system mounted by this handle alone (the
-    /// caller checked that no node has it mounted, like fsck): build its
+    /// Add a disk to the file system: mounted by this handle alone (the
+    /// caller checked that no node has it mounted, like fsck) or mounted
+    /// on any number of nodes (under the barrier token in `XW`: every node
+    /// re-reads the disk table before its next operation, §19.3). Build its
     /// alloc map segments in its pool's map (one transaction per region),
     /// append it to the disk table, then commit and checkpoint and queue
     /// the new descriptor (one more disk, next generation) on the new
@@ -2156,6 +2241,9 @@ impl Fs {
         for r in 0..geo.n_regions {
             let (first, end) = geo.region_blocks(&d, r);
             self.run(|c| {
+                // Mounted elsewhere too: every node re-reads the geometry
+                // before its next operation.
+                c.need(barrier_key(), Mode::Xw)?;
                 for k in 0..segs {
                     let sf = first + k * cap;
                     if sf >= end {
@@ -2208,6 +2296,7 @@ impl Fs {
         };
         let ta = self.desc.as_ref().ok_or(FsError::Stale)?.disk_table.addr[0];
         self.run(|c| {
+            c.need(barrier_key(), Mode::Xw)?;
             let exp = tess_format::block::Expect {
                 block_type: BlockType::DiskTab,
                 fs_id_lo: c.geo.fs_id_lo,

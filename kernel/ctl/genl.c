@@ -632,6 +632,36 @@ put:
  * Add a disk to a file system unmounted everywhere (§19.4): like fsck,
  * mount it alone (slot clean everywhere), extend it, unmount.
  */
+/*
+ * Add a disk to a file system mounted here (§19.3): the other nodes may
+ * have it mounted too. The new disk is opened on this mount, the core
+ * extends the file system under the barrier token in XW (every node
+ * syncs and stops, then re-reads the disk table and opens the disk once
+ * its mount request names it).
+ */
+static int tess_add_disk_mounted(struct tess_sb *s, const void *blob, size_t len)
+{
+	int err;
+
+	tess_lock(s);
+	err = tess_fs_add_begin(s->fs, blob, len);
+	if (!err) {
+		s->adding = true;
+		err = tess_disks_grow(s);
+	}
+	if (!err)
+		err = TESS_RUN(s, tess_fs_add_disk(s->fs, tess_now()));
+	if (!err)
+		err = TESS_RUN(s, tess_fs_sync(s->fs));
+	s->adding = false;
+	tess_fs_add_end(s->fs);
+	tess_unlock(s);
+	if (!err)
+		pr_info("tessera: added disk %u to mounted %16phN\n", s->n_disks,
+			s->fs_id);
+	return err;
+}
+
 static int tess_add_disk_cmd(struct sk_buff *skb, struct genl_info *info)
 {
 	struct nlattr *a = info->attrs[TESS_A_BLOB];
@@ -658,10 +688,11 @@ static int tess_add_disk_cmd(struct sk_buff *skb, struct genl_info *info)
 		struct tess_sb *m = tess_mount_get(s->fs_id);
 
 		if (m) {
-			tess_mount_put(m);
 			tess_fs_free(s->fs);
 			kfree(s);
-			return -EBUSY;	/* mounted here */
+			err = tess_add_disk_mounted(m, nla_data(a), nla_len(a));
+			tess_mount_put(m);
+			return err;
 		}
 	}
 	err = tess_disks_open(s);

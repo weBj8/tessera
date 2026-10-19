@@ -276,7 +276,7 @@ charged to quotas.
 ## 10. Disks of a mounted file system, jobs
 
 ```sh
-tess fs add-disk fs4 h3@slow:dataOnly      # file system unmounted on every node (G52)
+tess fs add-disk fs4 h3@slow:dataOnly      # on a node that mounts fs4 (or with it unmounted everywhere)
 tess fs restripe fs4                       # spread every file over its pool's disks (job)
 tess fs remove-disk fs4 h1                 # online: empty the disk, then drop it (job)
 tess fs migrate fs4 --to slow              # move all data to one pool (job)
