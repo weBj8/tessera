@@ -1345,8 +1345,9 @@ A node goes to *panic-unmount* for an FS when it loses its lease beyond `leaseRe
 ### 14.1 Replication settings
 
 - Per FS: `maxReplicas` for data and metadata (fixed at mkfs, 1–3), default replicas (changeable).
-- Per file: `repl_data` (1..max), `repl_meta` is FS-wide. Set by `tess file set-repl` or placement policy (§18.3).
+- Per file: `repl_data` (1..max), `repl_meta` is FS-wide. Set by `tess file set-copies` or placement policy (§18.3).
 - Changing replication on existing data is a restripe job (§19.3).
+- Implemented commands (§10.6.3b): `tess fs create --copies N --max-copies M --meta-copies N --max-meta-copies M`; `tess fs set-copies FS N` (default for new files plus a `REPLICATE` job over every file) and `tess fs set-copies FS N --meta` (a `REPLICATE_META` job); `tess file set-copies PATH N`, `tess file copies PATH`; `tess fs restripe FS --replicate`. Not implemented: placement policy setting copies.
 
 ### 14.2 Missed-update logs and resync
 
@@ -1354,16 +1355,18 @@ A node goes to *panic-unmount* for an FS when it loses its lease beyond `leaseRe
 - `tess disk start <nsd>` → disk goes `recovering`; the FSM runs a parallel job over the MUL: for each entry, copy a good replica onto the recovering disk, clear `STALE`. Entries are handed out to workers in batches of 1,024 blocks.
 - When the MUL is empty and no new entries arrived during the last pass, the disk is `up`.
 - If the MUL overflowed (`mulMaxEntries`, default 100 M) the resync falls back to a full metadata scan for blocks with `STALE` bits for that disk.
+- Implemented instead (POC, G22): no MUL and no `STALE` bits. `tess nsd stop NSD` / `tess nsd start NSD`; a disk without mirrors that starts is `recovering` and a `REPAIR` job rewrites every copy on it from another copy (full scan), then it is `up`. A mirror member that starts is resynchronized from its group (§10.6.3a).
 
 ### 14.3 Permanent disk loss
 
-`tess disk remove --force <nsd>` (or `replace`): the FSM scans all inodes in parallel (§19.3) and, for each block with a replica on the lost disk, allocates a new replica elsewhere and copies from a surviving replica. Blocks with no surviving replica are reported (file list in job output) and the affected file ranges return `EIO`.
+Not implemented (G22): only a disk that can still be emptied is removed (`tess fs remove-disk FS NSD`). Design: `tess disk remove --force <nsd>` (or `replace`): the FSM scans all inodes in parallel (§19.3) and, for each block with a replica on the lost disk, allocates a new replica elsewhere and copies from a surviving replica. Blocks with no surviving replica are reported (file list in job output) and the affected file ranges return `EIO`.
 
 ### 14.4 Ill-replicated and ill-placed files
 
-- `ILL_REPLICATED`: some block has fewer good replicas than configured. Set when writing around failures or with `strictReplication=no`; cleared by `tess restripe --replicate`.
-- `ILL_PLACED`: data is not in the pool the policy says or not balanced; cleared by `tess restripe --balance` or `--migrate`.
-- `tess restripe` with no options fixes both, for flagged inodes only (found via a flag index kept in the inode alloc map's per-inode 2-bit status).
+- `ILL_REPLICATED`: some block has fewer good replicas than configured. Set when writing around failures or with `strictReplication=no`; cleared by a replicating restripe.
+- `ILL_PLACED`: data is not in the pool the policy says or not balanced; cleared by a balancing restripe or a migration.
+- A restripe with no options fixes both, for flagged inodes only (found via a flag index kept in the inode alloc map's per-inode 2-bit status).
+- Implemented (POC): no `ILL_*` flags; every job scans every inode. `tess fs restripe FS` balances (spreads each file's first copies over its pool's disks), `tess fs restripe FS --replicate` gives every block its file's copies (GPFS `mmrestripefs -r`), `tess fs migrate FS --pool P` / `tess file migrate PATH --pool P` and `tess policy run FS` move data between pools.
 
 ### 14.5 Checksums
 
@@ -1494,22 +1497,28 @@ At `create`, the kernel evaluates `SET POOL`/`SET REPLICAS`/`SET DATASHIP` rules
 
 | Command | Function |
 |---|---|
-| `tess cluster create --quorum n1,n2,n3` | Bootstrap Raft, cluster CA, cluster id |
-| `tess node add/remove/set` | Membership and designations |
-| `tess nsd create --dev ... --servers ... --fg ...` | Label devices |
-| `tess fs create <name> --nsd ... --block-size ... --inode-size ...` | mkfs |
-| `tess fs set/show/delete` | FS parameters |
-| `tess mount/umount <fs> [-N nodes]` | Cluster-wide mount control |
-| `tess disk add/remove/replace/suspend/resume/start/stop` | Online disk changes |
-| `tess restripe [--balance|--replicate|--migrate]` | Parallel restripe |
-| `tess fileset create/link/unlink/delete` | Filesets |
-| `tess snapshot create/delete/list` | Snapshots |
-| `tess quota set/report/check` | Quotas |
-| `tess policy install/test/run` | Policy |
-| `tess scrub`, `tess fsck` | Integrity |
-| `tess health`, `tess events`, `tess top`, `tess tokens dump` | Observability |
-| `tess config set/get` | Parameters (§22) |
-| `tess upgrade` | Rolling upgrade (§19.5) |
+The design's command set (implemented names in the last column; `—` not implemented):
+
+| Command (design) | Function | Implemented as |
+|---|---|---|
+| `tess cluster create --quorum n1,n2,n3` | Bootstrap Raft, cluster CA, cluster id | `tess cluster create`, `key`, `join-key`, `show`, `status`, `set` |
+| `tess node add/remove/set` | Membership and designations | `tess node add`, `remove`, `list`, `status` |
+| `tess nsd create --dev ... --servers ... --fg ...` | Label devices | `tess nsd create NAME --device DEV [--server N] [--fg N]`, `list` |
+| `tess fs create <name> --nsd ... --block-size ... --inode-size ...` | mkfs | `tess fs create NAME --nsd ... [--copies --max-copies --meta-copies --max-meta-copies --pool ... --slots ...]` |
+| `tess fs set/show/delete` | FS parameters | `tess fs list`, `delete`, `set-copies`, `set-mirrors` |
+| `tess mount/umount <fs> [-N nodes]` | Cluster-wide mount control | `tess fs mount NAME DIR` (this node), `tess fs prepare`; `umount` |
+| `tess disk add/remove/replace/suspend/resume/start/stop` | Online disk changes | `tess fs add-disk`, `tess fs remove-disk`, `tess nsd stop`/`start`; replace, suspend, resume — |
+| `tess restripe [--balance\|--replicate\|--migrate]` | Parallel restripe | `tess fs restripe NAME [--replicate]`, `tess fs migrate NAME --pool P` |
+| `tess fileset create/link/unlink/delete` | Filesets | `tess fileset create`, `delete`, `list`, `of` (linked at create) |
+| `tess snapshot create/delete/list` | Snapshots | the same |
+| `tess quota set/report/check` | Quotas | `tess quota set`, `report`; check is part of `tess fs fsck` |
+| `tess policy install/test/run` | Policy | `tess policy set`, `show`, `run` |
+| `tess scrub`, `tess fsck` | Integrity | `tess fs scrub`, `tess fs fsck` |
+| `tess health`, `tess events`, `tess top`, `tess tokens dump` | Observability | `tess metrics` (and `tesserad`'s `:9273/metrics`) |
+| `tess config set/get` | Parameters (§22) | `tess cluster set` |
+| `tess upgrade` | Rolling upgrade (§19.5) | `tess upgrade status`, `commit` |
+| | Parallel jobs | `tess job list`, `wait`, `cancel` |
+| | Files | `tess file pool`, `migrate`, `copies`, `set-copies`; `tess pool list` |
 
 - Implemented so far: `tess` is a `clap` CLI. `tess cluster create <name>` / `tess cluster show` and `tess node add <host> --data ip[:port] [--id n]` / `node remove` / `node list` edit the cluster configuration (§12.2); `tess node status` queries the local module over netlink. `tess nsd create|list` and `tess fs create|list|mount` manage disks and file systems (§19.2); the configuration file records NSDs (`[[nsd]]`: name, id, server, device, failure group) and file systems (`[[fs]]`: name, id, log slots, NSD names in disk order). The gRPC API, `--json` output and the remaining commands follow with their features.
 
@@ -2066,11 +2075,11 @@ As §6.4, with these transition owners:
 | From → To | Trigger | Actions |
 |---|---|---|
 | `up/ready` → `down` | errors over threshold, admin `stop`, server lost with no other path | descriptor update; nodes stop I/O to it, start MUL |
-| `down` → `recovering` | `tess disk start` | resync job on MUL |
+| `down` → `recovering` | `tess disk start` (implemented: `tess nsd start`) | resync job on MUL (implemented: a `REPAIR` job or a mirror resync, §14.2) |
 | `recovering` → `up/ready` | MUL drained | descriptor update |
 | `recovering` → `unrecovered` | resync failed on > 1 % of entries | event; admin decides replace |
 | `up/ready` → `up/suspended` | `tess disk suspend` | AM excludes disk from new allocations |
-| `up/*` → `up/emptying` | `tess disk remove` | restripe job moving all blocks off |
+| `up/*` → `up/emptying` | `tess disk remove` (implemented: `tess fs remove-disk`) | restripe job moving all blocks off |
 | `up/emptying` → `removed` | job done | disk table entry cleared, label `fs_id` zeroed |
 | any → `removed` | `tess disk remove --force` | §14.3 |
 
@@ -2699,14 +2708,14 @@ Internally (§19.2): FSM chosen → descriptor set selected → system files lai
 
 ### K.4 Adding a disk online
 
-1. `tess disk add scratch --nsd nsdX --pool data`.
+1. `tess disk add scratch --nsd nsdX --pool data` (implemented: `tess fs add-disk scratch nsdX@data`).
 2. FSM: label `fs_id`/`disk_index`, extend every region of `data` pool with the new disk's bitmap segment (each region's owner does it on next access via a `DISKTAB` generation check; unowned regions are extended by the FSM), update descriptor (`n_disks`, generation).
 3. All nodes receive the new disk table on generation change; the AM adds the disk's free space to stats; new allocations include it immediately.
-4. Optional `tess restripe --balance` moves existing data so all disks are equally filled.
+4. Optional `tess fs restripe scratch` moves existing data so all disks are equally filled.
 
 ### K.5 Removing a disk online
 
-1. `tess disk remove scratch --nsd nsdY` → `up/emptying`, excluded from allocation.
+1. `tess disk remove scratch --nsd nsdY` (implemented: `tess fs remove-disk scratch nsdY`) → `up/emptying`, excluded from allocation.
 2. Restripe job (§19.3) finds every block with a replica on nsdY via full inode scan (block-range granular chunks), copies to new locations under `Range XW` per chunk, switches pointers via MN, frees old.
 3. Descriptor set re-chosen if nsdY held a descriptor replica.
 4. `removed` → label cleared.
