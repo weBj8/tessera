@@ -181,9 +181,50 @@ pub struct Envelope {
     /// the first message naming it (admission, §12.3).
     pub to_name: Bytes,
     pub body: PeerBody,
+    /// Replay protection (§20.2): the sender's incarnation (random at its
+    /// start), a number growing with every message it sends in it, and
+    /// its wall clock (ms since the epoch). A receiver drops a message
+    /// whose number it saw already for that incarnation, or whose time is
+    /// further than [`REPLAY_WINDOW_MS`] from its own.
+    pub boot: u64,
+    pub seq: u64,
+    pub time_ms: u64,
     /// MAC of the sender's cluster key over the envelope with this field
     /// zeroed (§20.2); zero without a key.
     pub mac: [u8; 16],
+}
+
+/// Largest clock difference an authenticated admin message may show; a
+/// recorded message is not accepted again once this long has passed.
+pub const REPLAY_WINDOW_MS: u64 = 60_000;
+
+/// Replay protection of authenticated admin messages (§20.2): the highest
+/// message number seen per sender incarnation, and when (ms).
+#[derive(Debug, Default)]
+pub struct ReplayGuard {
+    seen: std::collections::BTreeMap<(u32, u64), (u64, u64)>,
+}
+
+impl ReplayGuard {
+    /// Whether `env` (its MAC checked) is new at wall time `now_ms`:
+    /// within the window, and numbered above what its sender's
+    /// incarnation sent before. Entries older than twice the window go
+    /// (their messages are outside it anyway).
+    pub fn accept(&mut self, env: &Envelope, now_ms: u64) -> bool {
+        if now_ms.abs_diff(env.time_ms) > REPLAY_WINDOW_MS {
+            return false;
+        }
+        let e = self.seen.entry((env.from, env.boot)).or_insert((0, now_ms));
+        if env.seq <= e.0 {
+            return false;
+        }
+        *e = (env.seq, now_ms);
+        if self.seen.len() > 64 {
+            self.seen
+                .retain(|_, (_, t)| now_ms.saturating_sub(*t) < 2 * REPLAY_WINDOW_MS);
+        }
+        true
+    }
 }
 
 impl Envelope {
@@ -242,4 +283,51 @@ pub enum ConfigCmd {
         config: Bytes,
     } = 0,
     Job(JobCmd) = 1,
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+
+    fn env(from: u32, boot: u64, seq: u64, time_ms: u64) -> Envelope {
+        Envelope {
+            cluster_id: [1; 16],
+            from,
+            from_ip: [127, 0, 0, 1],
+            from_port: 1,
+            to: 2,
+            to_name: Bytes::default(),
+            body: PeerBody::ForwardResp {
+                req_id: 1,
+                resp: Response::Ok,
+            },
+            boot,
+            seq,
+            time_ms,
+            mac: [0; 16],
+        }
+    }
+
+    /// A message is accepted once; an old one, one from far in the past
+    /// or future, are not; a restarted sender (new incarnation) starts
+    /// over; the MAC covers the numbers.
+    #[test]
+    fn replays_are_dropped() {
+        let t = 1_000_000_000;
+        let mut g = ReplayGuard::default();
+        assert!(g.accept(&env(1, 7, 1, t), t));
+        assert!(!g.accept(&env(1, 7, 1, t), t + 10));
+        assert!(g.accept(&env(1, 7, 3, t), t + 10));
+        assert!(!g.accept(&env(1, 7, 2, t), t + 10));
+        assert!(g.accept(&env(2, 7, 1, t), t));
+        assert!(!g.accept(&env(1, 8, 1, t - REPLAY_WINDOW_MS - 1), t));
+        assert!(!g.accept(&env(1, 8, 1, t + REPLAY_WINDOW_MS + 1), t));
+        assert!(g.accept(&env(1, 8, 1, t), t + 5));
+        let k: tess_proto::auth::Key = [9; 32];
+        let mut e = env(1, 7, 4, t);
+        e.seal(Some(&k)).unwrap();
+        assert!(e.verify(&k));
+        e.seq = 5;
+        assert!(!e.verify(&k));
+    }
 }

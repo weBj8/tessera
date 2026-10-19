@@ -125,6 +125,31 @@ struct Daemon {
     last_rejoin: Option<Instant>,
     /// A down-proposal is in flight (one at a time).
     proposing_down: Option<Instant>,
+    /// This incarnation (random) and the number of its last message.
+    boot: u64,
+    sent: u64,
+    /// Replay protection (§20.2).
+    seen: crate::proto::ReplayGuard,
+}
+
+/// Milliseconds since the epoch.
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn random_u64() -> u64 {
+    use std::io::Read;
+    let mut b = [0u8; 8];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .is_err()
+    {
+        // Distinct enough per start without /dev/urandom.
+        return wall_ms() ^ u64::from(std::process::id()) << 40;
+    }
+    u64::from_le_bytes(b)
 }
 
 fn text(s: impl Into<String>) -> Bytes {
@@ -547,6 +572,9 @@ impl Daemon {
             expelled: None,
             last_rejoin: None,
             proposing_down: None,
+            boot: random_u64(),
+            sent: 0,
+            seen: crate::proto::ReplayGuard::default(),
             o,
         };
         d.check_key();
@@ -636,10 +664,14 @@ impl Daemon {
 
     fn on_peer(&mut self, env: Envelope) -> io::Result<()> {
         self.check_key();
-        if let Some(k) = self.key.as_ref()
-            && !env.verify(k)
-        {
-            return Ok(());
+        if let Some(k) = self.key.as_ref() {
+            if !env.verify(k) {
+                return Ok(());
+            }
+            // Replays: a message seen already, or recorded long ago.
+            if !self.seen.accept(&env, wall_ms()) {
+                return Ok(());
+            }
         }
         let from_addr = SocketAddrV4::new(Ipv4Addr::from(env.from_ip), env.from_port);
         if self.raft.is_none() {
@@ -963,6 +995,12 @@ impl Daemon {
             to,
             to_name,
             body,
+            boot: self.boot,
+            seq: {
+                self.sent += 1;
+                self.sent
+            },
+            time_ms: wall_ms(),
             mac: [0; 16],
         };
         if env.seal(self.key.as_ref()).is_err() {
