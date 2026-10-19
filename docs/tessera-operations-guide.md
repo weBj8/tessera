@@ -182,7 +182,7 @@ tess file set-copies /mnt/fs5/big 1 # one file (mmchattr -r)
 tess file copies /mnt/fs5/big
 tess fs restripe fs5 --replicate    # every block gets its file's count again
 tess nsd stop a1                    # its copies are skipped; reads use the others
-tess nsd start a1                   # a job rewrites its copies and adds missing ones, then it is up
+tess nsd start a1                   # a job rewrites the copies that missed writes, adds missing ones, then it is up
 ```
 
 Metadata copies change with a job too (GPFS `mmchfs -m` + `mmrestripefs -R`;

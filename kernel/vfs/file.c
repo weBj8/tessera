@@ -1712,9 +1712,10 @@ int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 			err = tess_meta_begin(s, TESS_MODE_XW);
 			if (err)
 				break;
-			err = TESS_RUN(s, tess_fs_repair_meta(s->fs, q->arg, at,
-							      q->to_ino, 256, &c,
-							      &at, &more));
+			err = TESS_RUN(s, tess_fs_repair_meta(s->fs,
+							      q->arg & ~TESS_REPAIR_ALL,
+							      at, q->to_ino, 256,
+							      &c, &at, &more));
 			tess_meta_end(s);
 			*moved += c;
 			cond_resched();

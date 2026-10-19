@@ -280,9 +280,12 @@ impl Ctx<'_> {
                     alt,
                     len: bs,
                 });
+                self.tx.owners.push((to, ino, logical));
             }
             np.addr = q.addr;
         }
+        // The new block's copies are all written fresh.
+        np.flags &= !ptr_flags::STALE_MASK;
         np.birth = self.geo.snap_epoch;
         self.set_ptr(ino, d.generation, at, &np)?;
         self.release_ptr(ino, p)
@@ -392,6 +395,22 @@ impl Ctx<'_> {
             }));
         }
         if !ptr.is_hole() {
+            // Written now: copies on down disks miss it and go stale
+            // (§14.2), in the same transaction, so readers and the repair
+            // know before the write is made.
+            if matches!(create, Create::Data | Create::Whole)
+                && ino >= super::geo::sysino::FIRST_USER
+            {
+                let miss = self.copies_on_down(&ptr) & !ptr.flags & ptr_flags::STALE_MASK;
+                if miss != 0
+                    && ptr
+                        .replicas()
+                        .any(|(i, _)| miss & (1 << i) == 0 && !ptr.is_stale(i))
+                {
+                    ptr.flags |= miss;
+                    self.set_ptr(ino, d.generation, at, &ptr)?;
+                }
+            }
             let unwritten = ptr.flags & ptr_flags::UNWRITTEN != 0;
             if unwritten && create == Create::Whole {
                 // Stays unwritten until the caller's write is done.
@@ -406,7 +425,7 @@ impl Ctx<'_> {
                 // First write into a preallocated block: it becomes a
                 // fresh one (zeroed, then written by the caller).
                 if create == Create::Data {
-                    self.zero_block(&ptr)?;
+                    self.zero_data(ino, logical, &ptr)?;
                 }
                 ptr.flags &= !ptr_flags::UNWRITTEN;
                 self.set_ptr(ino, d.generation, at, &ptr)?;
@@ -439,7 +458,7 @@ impl Ctx<'_> {
             }
         };
         match create {
-            Create::Data => self.zero_block(&p)?,
+            Create::Data => self.zero_data(ino, logical, &p)?,
             Create::Unwritten | Create::Whole => p.flags |= ptr_flags::UNWRITTEN,
             Create::Meta | Create::No | Create::Place(_) => {}
         }
@@ -451,6 +470,39 @@ impl Ctx<'_> {
             new: create != Create::Unwritten,
             unwritten: matches!(create, Create::Unwritten | Create::Whole),
         }))
+    }
+
+    /// Data block `logical` of `ino` (pointer `p`) is about to be written
+    /// in place: its copies on down disks miss it, marked stale now
+    /// (§14.2). Returns the pointer as it is after.
+    pub(crate) fn write_ptr(
+        &mut self,
+        ino: u64,
+        logical: u64,
+        p: &BlockPtr,
+    ) -> Result<BlockPtr, FsError> {
+        let miss = self.copies_on_down(p) & !p.flags & ptr_flags::STALE_MASK;
+        if miss == 0 || ino < super::geo::sysino::FIRST_USER {
+            return Ok(*p);
+        }
+        // Some copy must stay fresh to take the write.
+        if !p
+            .replicas()
+            .any(|(i, _)| miss & (1 << i) == 0 && !p.is_stale(i))
+        {
+            return Ok(*p);
+        }
+        Ok(self
+            .remap(ino, logical, |q| {
+                let mut n = *q;
+                n.flags |= miss;
+                Ok(n)
+            })?
+            .map_or(*p, |_| {
+                let mut n = *p;
+                n.flags |= miss;
+                n
+            }))
     }
 
     /// Replace the pointer to data block `logical` of `ino` with `f(old)`
@@ -972,7 +1024,8 @@ impl Ctx<'_> {
                 || (ino == sysino::INODE_FILE && first == 0);
             let np = self.fix_meta_copies(p, disk, true, !named, n)?;
             if np != *p
-                && (sysino::ALLOC_MAP..sysino::ALLOC_MAP + u64::from(super::geo::MAX_POOLS)).contains(&ino)
+                && (sysino::ALLOC_MAP..sysino::ALLOC_MAP + u64::from(super::geo::MAX_POOLS))
+                    .contains(&ino)
                 && let Some(e) = self.alloc.segs.get_mut(&(ino, first))
             {
                 e.0 = np;

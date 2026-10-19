@@ -532,6 +532,7 @@ pub struct Effects {
     pub data: Vec<(Loc, Alts, Vec<u8>)>,
     pub freed: Vec<(u32, u64)>,
     pub allocated: u64,
+    pub owners: Vec<(Loc, u64, u64)>,
 }
 
 /// Changes made by one operation, merged into the cache on success.
@@ -556,6 +557,10 @@ pub struct Tx {
     pub allocated: u64,
     /// Quota usage changes, merged into [`Cache::qpending`] on apply.
     pub qdelta: Vec<((u8, u32), QDelta)>,
+    /// The file data block `(ino, logical)` of a `zero` or `copy` write,
+    /// by its first location: a copy the write misses (its disk went down
+    /// meanwhile) is marked stale (`Fs::missed`, §14.2).
+    pub owners: Vec<(Loc, u64, u64)>,
 }
 
 impl Tx {
@@ -637,6 +642,7 @@ impl Tx {
             zero: self.zero,
             copy: self.copy,
             data: self.data,
+            owners: self.owners,
             freed: self.freed,
             allocated: self.allocated,
         }

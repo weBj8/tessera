@@ -174,6 +174,10 @@ pub struct tess_loc {
     pub disk: u32,
     pub off: u64,
     pub alt: [tess_copy; 2],
+    /// The file block (`ino` 0: none): a copy a write misses is reported
+    /// for it (`tess_fs_missed_data`).
+    pub ino: u64,
+    pub logical: u64,
 }
 
 fn copies(a: &tess_core::fs::cache::Alts) -> [tess_copy; 2] {
@@ -1716,6 +1720,8 @@ pub unsafe extern "C" fn tess_fs_map(
                     disk: l.disk,
                     off: l.off,
                     alt: copies(&a),
+                    ino,
+                    logical,
                 },
             );
             put(fresh, n);
@@ -1758,6 +1764,8 @@ pub unsafe extern "C" fn tess_fs_map_range(
                             disk: l.disk,
                             off: l.off,
                             alt: copies(a),
+                            ino,
+                            logical: first + i as u64,
                         },
                     );
                     put(unwritten.add(i), *u);
@@ -1852,6 +1860,10 @@ const _: () = assert!(
 /// Replication (§14.1): `arg` 0: each file's own copies (`tess fs
 /// restripe --replicate`); else every file gets `arg` copies first.
 pub const TESS_JOB_REPLICATE: u32 = 3;
+/// `TESS_JOB_REPAIR` argument bit: rewrite every copy on the disk, not
+/// only the stale ones (a node failed while it was down).
+pub const TESS_REPAIR_ALL: u32 = 1 << 31;
+const _: () = assert!(TESS_REPAIR_ALL == tess_proto::ctl::REPAIR_ALL);
 /// Rewrite the copies on disk `arg` from the others (§14.2).
 pub const TESS_JOB_REPAIR: u32 = 4;
 /// Give every metadata block the metadata copies (§10.6).
@@ -1869,10 +1881,46 @@ fn move_sel(kind: u32, arg: u32) -> Option<tess_core::fs::MoveSel> {
         TESS_JOB_EMPTY_DISK => Some(MoveSel::OffDisk(arg)),
         TESS_JOB_MIGRATE => u16::try_from(arg).ok().map(MoveSel::Pool),
         TESS_JOB_REPLICATE => u8::try_from(arg).ok().map(MoveSel::Replicate),
+        TESS_JOB_REPAIR if arg & TESS_REPAIR_ALL != 0 => {
+            Some(MoveSel::RepairAll(arg & !TESS_REPAIR_ALL))
+        }
         TESS_JOB_REPAIR => Some(MoveSel::Repair(arg)),
         // Metadata only: no data moves.
         TESS_JOB_REPLICATE_META => None,
         _ => None,
+    }
+}
+
+/// The copy at `disk`/`off` of the zero or copy write `tess_fs_pop_io`
+/// gave last was skipped (its disk is down) or failed on a recovering
+/// disk: marked stale before the next commit (§14.2).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_missed_copy(f: *mut tess_fs, disk: u32, off: u64) {
+    // SAFETY: caller contract.
+    if let Some(x) = unsafe { fs(f) }.and_then(|f| f.fs.as_mut()) {
+        x.missed_copy(Loc::new(disk, off));
+    }
+}
+
+/// A data write to block `logical` of `ino` missed its copy at
+/// `disk`/`off` (§14.2): marked stale before the next commit.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_missed_data(
+    f: *mut tess_fs,
+    ino: u64,
+    logical: u64,
+    disk: u32,
+    off: u64,
+) {
+    // SAFETY: caller contract.
+    if let Some(x) = unsafe { fs(f) }.and_then(|f| f.fs.as_mut()) {
+        x.missed_data(ino, logical, Loc::new(disk, off));
     }
 }
 

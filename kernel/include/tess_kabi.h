@@ -313,6 +313,12 @@
 #define TESS_JOB_REPLICATE 3
 
 /**
+ * `TESS_JOB_REPAIR` argument bit: rewrite every copy on the disk, not
+ * only the stale ones (a node failed while it was down).
+ */
+#define TESS_REPAIR_ALL (1 << 31)
+
+/**
  * Rewrite the copies on disk `arg` from the others (§14.2).
  */
 #define TESS_JOB_REPAIR 4
@@ -525,6 +531,12 @@ struct tess_loc {
   uint32_t disk;
   uint64_t off;
   struct tess_copy alt[2];
+  /**
+   * The file block (`ino` 0: none): a copy a write misses is reported
+   * for it (`tess_fs_missed_data`).
+   */
+  uint64_t ino;
+  uint64_t logical;
 };
 
 /**
@@ -1242,6 +1254,29 @@ int32_t tess_fs_written(struct tess_fs *f, uint64_t ino, uint64_t logical);
  * `f` must be live.
  */
 int32_t tess_fs_alloc_range(struct tess_fs *f, uint64_t ino, uint64_t first, uint64_t count);
+
+/**
+ * The copy at `disk`/`off` of the zero or copy write `tess_fs_pop_io`
+ * gave last was skipped (its disk is down) or failed on a recovering
+ * disk: marked stale before the next commit (§14.2).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+void tess_fs_missed_copy(struct tess_fs *f, uint32_t disk, uint64_t off);
+
+/**
+ * A data write to block `logical` of `ino` missed its copy at
+ * `disk`/`off` (§14.2): marked stale before the next commit.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+void tess_fs_missed_data(struct tess_fs *f,
+                         uint64_t ino,
+                         uint64_t logical,
+                         uint32_t disk,
+                         uint64_t off);
 
 /**
  * Whether the descriptor set should move off a disk that is down

@@ -509,6 +509,10 @@ pub struct ScrubDone {
 }
 
 /// `JobStep.kind` values (§19.3).
+/// Argument bit of a `job_kind::REPAIR` job: every copy on the disk is
+/// rewritten, not only the stale ones.
+pub const REPAIR_ALL: u32 = 1 << 31;
+
 pub mod job_kind {
     /// Spread every file's blocks over the `Ready` data disks of its pool.
     pub const RESTRIPE: u8 = 0;

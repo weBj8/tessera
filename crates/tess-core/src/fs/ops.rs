@@ -167,6 +167,13 @@ pub struct Fs {
     /// Bytes of the reads in `queue` (`reads_backlog_full` asked for a
     /// sum over the queue on every call: an eighth of fsck's time).
     queued_reads: u64,
+    /// File data block `(ino, logical)` of the queued zero and copy
+    /// writes, by location, and of the one popped last: a copy it misses
+    /// is marked stale (§14.2).
+    io_owner: alloc::collections::BTreeMap<Loc, (u64, u64)>,
+    cur_owner: Option<(u64, u64)>,
+    /// Copies that missed a write, marked stale before the next commit.
+    missed: Vec<(u64, u64, Loc)>,
     /// Reads merged by `queue_reads`: start and the lengths of the units
     /// they cover, split again by `fill`.
     merged: alloc::collections::BTreeMap<Loc, Vec<u32>>,
@@ -285,6 +292,9 @@ impl Fs {
             jnl: None,
             queue: VecDeque::new(),
             queued_reads: 0,
+            io_owner: alloc::collections::BTreeMap::new(),
+            cur_owner: None,
+            missed: Vec::new(),
             merged: alloc::collections::BTreeMap::new(),
             fsck_memo: None,
             any_member: false,
@@ -347,6 +357,13 @@ impl Fs {
     /// I/O before. The order of the queue is kept.
     pub fn pop_io(&mut self) -> Option<IoReq> {
         let first = self.queue.pop_front()?;
+        // The file data block of a zero or copy write (a copy it misses
+        // is marked stale: `Fs::missed_copy`).
+        self.cur_owner = match &first {
+            IoReq::Zero { loc, .. } => self.io_owner.remove(loc),
+            IoReq::Copy { to, .. } => self.io_owner.remove(to),
+            _ => None,
+        };
         // Writes with other copies go alone.
         let IoReq::Write {
             loc,
@@ -1175,6 +1192,9 @@ impl Fs {
         match r {
             Ok(_) => {
                 let eff = tx.apply(&mut self.cache);
+                for (loc, ino, l) in &eff.owners {
+                    self.io_owner.insert(*loc, (*ino, *l));
+                }
                 for (loc, alt, len) in eff.zero {
                     self.queue.push_back(IoReq::Zero { loc, len, alt });
                 }
@@ -1313,6 +1333,43 @@ impl Fs {
         if let Some(g) = self.geo.as_mut() {
             g.repl_data = if n == 0 { rec } else { n.min(g.max_repl_data) }.max(1);
         }
+    }
+
+    /// The copy at `at` of the block of the zero or copy write popped
+    /// last (`pop_io`) missed it (its disk is down): marked stale before
+    /// the next commit (§14.2). A data write the embedder makes itself
+    /// (page writeback, direct I/O) reports with [`Fs::missed_data`].
+    pub fn missed_copy(&mut self, at: Loc) {
+        if let Some((ino, l)) = self.cur_owner {
+            self.missed.push((ino, l, at));
+        }
+    }
+
+    /// Copy `at` of data block `logical` of `ino` missed a write the
+    /// embedder made (§14.2): marked stale before the next commit.
+    pub fn missed_data(&mut self, ino: u64, logical: u64, at: Loc) {
+        self.missed.push((ino, logical, at));
+    }
+
+    fn mark_missed(&mut self) -> Result<(), FsError> {
+        if self.missed.is_empty() || self.is_read_only() {
+            return Ok(());
+        }
+        let v = core::mem::take(&mut self.missed);
+        let r = self.run(|c| {
+            for (ino, l, at) in &v {
+                // A file deleted meanwhile has nothing left to mark.
+                match c.mark_stale_at(*ino, *l, *at) {
+                    Ok(()) | Err(FsError::NoEnt | FsError::Stale | FsError::Inval) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        });
+        if r.is_err() {
+            self.missed = v;
+        }
+        r
     }
 
     /// Disks that are down (§6.4): new blocks and their copies go
@@ -1525,7 +1582,9 @@ impl Fs {
                 // At most one item per copy the block has or gets.
                 let have = p.replicas().count();
                 let bound = match sel {
-                    MoveSel::Replicate(_) | MoveSel::Repair(_) => have.max(usize::from(want)),
+                    MoveSel::Replicate(_) | MoveSel::Repair(_) | MoveSel::RepairAll(_) => {
+                        have.max(usize::from(want))
+                    }
                     _ => have,
                 };
                 if out.len() + bound > max {
@@ -1553,25 +1612,41 @@ impl Fs {
             for m in moved {
                 let to_a = c.geo.addr_of(m.to.disk, m.to.off)?;
                 let slot = usize::from(m.slot);
+                let bit = 1u16 << slot;
                 if m.how == move_how::REWRITE {
+                    // Fresh again (if it is still that copy).
+                    c.remap(ino, m.logical, |p| {
+                        let mut n = *p;
+                        if n.addr.get(slot) == Some(&to_a) {
+                            n.flags &= !bit;
+                        }
+                        Ok(n)
+                    })?;
                     continue;
                 }
                 let from_a = c.geo.addr_of(m.from.disk, m.from.off)?;
+                let mut freed = None;
                 let old = c.remap(ino, m.logical, |p| {
                     let mut n = *p;
+                    let stale = p.is_stale(slot);
                     let s = n.addr.get_mut(slot).ok_or(FsError::Inval)?;
                     match m.how {
-                        move_how::REPLACE if *s == from_a => *s = to_a,
+                        // A stale copy moves with a fresh copy's data.
+                        move_how::REPLACE if *s == from_a || stale => {
+                            freed = Some(*s);
+                            *s = to_a;
+                        }
                         move_how::ADD if s.is_null() => *s = to_a,
                         _ => return Err(FsError::Inval),
                     }
+                    n.flags &= !bit;
                     Ok(n)
                 })?;
                 if old.is_none() {
                     return Err(FsError::Inval);
                 }
-                if m.how == move_how::REPLACE {
-                    c.free_block(from_a)?;
+                if let Some(a) = freed {
+                    c.free_block(a)?;
                 }
             }
             if let MoveSel::Pool(pool) = sel {
@@ -1871,13 +1946,12 @@ impl Fs {
                     if size % bs != 0
                         && let Some(m) = c.bmap(ino, size / bs, Create::No)?
                     {
-                        let (loc, alt) = c.locs(&m.ptr)?;
+                        let p = c.write_ptr(ino, size / bs, &m.ptr)?;
+                        let (loc, alt) = c.locs(&p)?;
                         let at = size % bs;
-                        c.tx.zero.push((
-                            Loc::new(loc.disk, loc.off + at),
-                            alt.shifted(at),
-                            bs - at,
-                        ));
+                        let l = Loc::new(loc.disk, loc.off + at);
+                        c.tx.zero.push((l, alt.shifted(at), bs - at));
+                        c.tx.owners.push((l, ino, size / bs));
                     }
                     d = c.inode(ino)?;
                 }
@@ -2172,12 +2246,11 @@ impl Fs {
                 if let Some(m) = c.bmap(ino, b, Create::No)?
                     && !m.unwritten
                 {
-                    let (loc, alt) = c.locs(&m.ptr)?;
-                    c.tx.zero.push((
-                        Loc::new(loc.disk, loc.off + from),
-                        alt.shifted(from),
-                        to - from,
-                    ));
+                    let p = c.write_ptr(ino, b, &m.ptr)?;
+                    let (loc, alt) = c.locs(&p)?;
+                    let l = Loc::new(loc.disk, loc.off + from);
+                    c.tx.zero.push((l, alt.shifted(from), to - from));
+                    c.tx.owners.push((l, ino, b));
                 }
                 Ok(())
             };
@@ -2322,6 +2395,8 @@ impl Fs {
         if self.failed {
             return Err(FsError::Io);
         }
+        // Copies that missed writes are stale in this commit (§14.2).
+        self.mark_missed()?;
         // Quota usage kept aside goes into the ledgers first, in this
         // commit (with the operations that changed it).
         if !self.cache.qpending.is_empty() {
@@ -2984,9 +3059,26 @@ pub enum MoveSel {
     /// `n` copies first (`Replicate(n)`, `tess fs set-copies`, GPFS
     /// `mmrestripefs -R`), on disks of different failure groups.
     Replicate(u8),
-    /// Repair: every copy on this disk is rewritten from another copy
-    /// (the disk was down and missed writes, §14.2).
+    /// Repair of a disk that was down (§14.2): its stale copies (they
+    /// missed writes) are rewritten from a fresh copy, and blocks written
+    /// meanwhile get the copies they lack.
     Repair(u32),
+    /// The same, rewriting every copy on the disk: after a node failed
+    /// while the disk was down, writes it made may have missed the disk
+    /// without being marked yet (GPFS: a full `mmchdisk start` scan).
+    RepairAll(u32),
+}
+
+impl MoveSel {
+    /// The disk being repaired (0: none) and whether every copy on it is
+    /// rewritten.
+    fn repair(self) -> (u32, bool) {
+        match self {
+            Self::Repair(d) => (d, false),
+            Self::RepairAll(d) => (d, true),
+            _ => (0, false),
+        }
+    }
 }
 
 enum Target {
@@ -3025,7 +3117,7 @@ impl MoveSel {
                     .ok_or(FsError::Corrupt)?;
                 (want != disk).then_some(Target::Disk(u, want))
             }
-            Self::Stripe | Self::Replicate(_) | Self::Repair(_) => None,
+            Self::Stripe | Self::Replicate(_) | Self::Repair(_) | Self::RepairAll(_) => None,
         })
     }
 }
@@ -3046,17 +3138,28 @@ impl Ctx<'_> {
         let uw = p.flags & tess_format::addr::ptr_flags::UNWRITTEN != 0;
         let copies: Vec<(usize, tess_format::addr::DiskAddr)> =
             p.replicas().map(|(i, a)| (i, *a)).collect();
-        // A copy to read from: on a disk that is not being repaired.
-        let src = |skip: u32| copies.iter().find(|(_, a)| a.disk != skip).map(|(_, a)| *a);
-        // A disk being repaired: its copies missed writes (rewritten from
-        // another copy), and blocks written meanwhile may lack copies (added).
-        let skip = match sel {
-            MoveSel::Repair(disk) => disk,
-            _ => 0,
+        let (skip, full) = sel.repair();
+        // A copy to read from: fresh, on a disk that is up and not being
+        // repaired (any copy not on that disk if none is).
+        let down = self.alloc.down.clone();
+        let src = |skip: u32| {
+            copies
+                .iter()
+                .find(|(i, a)| a.disk != skip && !p.is_stale(*i) && !down.contains(&a.disk))
+                .or_else(|| {
+                    copies
+                        .iter()
+                        .find(|(i, a)| a.disk != skip && !p.is_stale(*i))
+                })
+                .map(|(_, a)| *a)
         };
+        // A disk being repaired: its stale copies (or all, `full`) are
+        // rewritten from a fresh one; blocks written meanwhile may lack
+        // copies (added below).
         if skip != 0 && !uw {
             for (i, a) in &copies {
                 if a.disk == skip
+                    && (full || p.is_stale(*i))
                     && let Some(f) = src(skip)
                 {
                     out.push(MoveItem {
@@ -3092,16 +3195,25 @@ impl Ctx<'_> {
                 self.free_block(*a)?;
                 changed = true;
             } else {
+                // A stale copy moves with the data of a fresh one.
+                let from = if p.is_stale(*i) {
+                    src(0).unwrap_or(*a)
+                } else {
+                    *a
+                };
                 out.push(MoveItem {
                     logical: l,
                     slot: *i as u8,
                     how: move_how::REPLACE,
-                    from: self.loc(*a)?,
+                    from: self.loc(from)?,
                     to: self.loc(to)?,
                 });
             }
         }
-        if matches!(sel, MoveSel::Replicate(_) | MoveSel::Repair(_)) {
+        if matches!(
+            sel,
+            MoveSel::Replicate(_) | MoveSel::Repair(_) | MoveSel::RepairAll(_)
+        ) {
             let have = copies.len();
             let pool = self.geo.disk(p.addr[0].disk)?.pool;
             for _ in have..usize::from(want) {
@@ -3137,19 +3249,40 @@ impl Ctx<'_> {
                     }
                 }
             }
-            // Fewer copies wanted: the last ones go (not by a repair).
-            let n = if skip != 0 { 0 } else { np.replicas().count() };
-            for slot in (usize::from(want.max(1))..tess_format::MAX_REPL).rev() {
-                if n <= usize::from(want.max(1)) {
+            // Fewer copies wanted (not by a repair): stale copies go
+            // first, then the last ones.
+            let keep = usize::from(want.max(1));
+            let mut n = if skip != 0 { 0 } else { np.replicas().count() };
+            let order: Vec<usize> = (0..tess_format::MAX_REPL)
+                .rev()
+                .filter(|i| np.is_stale(*i))
+                .chain(
+                    (0..tess_format::MAX_REPL)
+                        .rev()
+                        .filter(|i| !np.is_stale(*i)),
+                )
+                .collect();
+            for slot in order {
+                if n <= keep {
                     break;
+                }
+                // Never the last fresh copy.
+                let fresh_left = np
+                    .replicas()
+                    .filter(|(i, _)| *i != slot && !np.is_stale(*i))
+                    .count();
+                if !np.is_stale(slot) && fresh_left == 0 {
+                    continue;
                 }
                 if let Some(s) = np.addr.get_mut(slot)
                     && !s.is_null()
                 {
                     let a = *s;
                     *s = tess_format::addr::DiskAddr::NULL;
+                    np.flags &= !(1u16 << slot);
                     self.free_block(a)?;
                     changed = true;
+                    n -= 1;
                 }
             }
         }

@@ -353,17 +353,21 @@ static u32 disk_state(struct tess_sb *s, u32 disk)
  * goes to the first copy on a disk that is up and answers. A write goes
  * to every copy on a disk that is not down (a recovering disk takes it,
  * its other copies being repaired); it succeeds once a copy on an up disk
- * has it and no up disk failed it. `fn` does one copy.
+ * has it and no up disk failed it. `fn` does one copy. `*missed` (if
+ * given) gets bit i for each copy a write skipped or that failed on a
+ * recovering disk: the caller has it marked stale (§14.2).
  */
 static int copies_io(struct tess_sb *s, u32 disk, u64 off,
 		     const struct tess_copy *alt, bool write,
 		     int (*fn)(struct tess_sb *s, u32 disk, u64 off, void *arg),
-		     void *arg)
+		     void *arg, u32 *missed)
 {
 	struct tess_copy c[1 + 2] = { { .disk = disk, .off = off } };
 	int i, err, first_err = -EIO;
 	bool done = false;
 
+	if (missed)
+		*missed = 0;
 	if (!alt || (!alt[0].disk && !alt[1].disk))
 		return fn(s, disk, off, arg);
 	c[1] = alt[0];
@@ -385,16 +389,53 @@ static int copies_io(struct tess_sb *s, u32 disk, u64 off,
 			first_err = err;
 			continue;
 		}
-		if (st == TESS_DISK_DOWN)
+		if (st == TESS_DISK_DOWN) {
+			if (missed)
+				*missed |= BIT(i);
 			continue;
+		}
 		err = fn(s, c[i].disk, c[i].off, arg);
-		if (st == TESS_DISK_RECOVERING)
-			continue;	/* the repair rewrites what it missed */
+		if (st == TESS_DISK_RECOVERING) {
+			/* Marked stale: the repair rewrites it. */
+			if (err && missed)
+				*missed |= BIT(i);
+			continue;
+		}
 		if (err)
 			return err;
 		done = true;
 	}
 	return done ? 0 : first_err;
+}
+
+/* The copy `i` of `disk`/`off`/`alt` (0: the first). */
+static void copy_at(u32 disk, u64 off, const struct tess_copy *alt, int i,
+		    u32 *d, u64 *o)
+{
+	if (!i) {
+		*d = disk;
+		*o = off;
+	} else {
+		*d = alt[i - 1].disk;
+		*o = alt[i - 1].off;
+	}
+}
+
+/* Report the copies a queued zero or copy write missed (under s->lock). */
+static void report_missed(struct tess_sb *s, u32 disk, u64 off,
+			  const struct tess_copy *alt, u32 missed)
+{
+	int i;
+
+	for (i = 0; i < 3; i++) {
+		u32 d;
+		u64 o;
+
+		if (!(missed & BIT(i)))
+			continue;
+		copy_at(disk, off, alt, i, &d, &o);
+		tess_fs_missed_copy(s->fs, d, o);
+	}
 }
 
 struct rw_arg {
@@ -415,8 +456,26 @@ int tess_loc_rw(struct tess_sb *s, const struct tess_loc *l, void *buf,
 		size_t len, bool write)
 {
 	struct rw_arg a = { .buf = buf, .len = len, .write = write };
+	u32 missed = 0;
+	int err, i;
 
-	return copies_io(s, l->disk, l->off, l->alt, write, rw_one, &a);
+	err = copies_io(s, l->disk, l->off, l->alt, write, rw_one, &a,
+			&missed);
+	if (!missed || !l->ino)
+		return err;
+	/* Copies this write missed are stale from the next commit (§14.2). */
+	tess_lock(s);
+	for (i = 0; i < 3; i++) {
+		u32 d;
+		u64 o;
+
+		if (!(missed & BIT(i)))
+			continue;
+		copy_at(l->disk, l->off, l->alt, i, &d, &o);
+		tess_fs_missed_data(s->fs, l->ino, l->logical, d, o);
+	}
+	tess_unlock(s);
+	return err;
 }
 
 static int disk_zero(struct tess_sb *s, u32 disk, u64 off, u64 len);
@@ -530,7 +589,7 @@ int tess_drain(struct tess_sb *s)
 			}
 			a.buf = buf;
 			e = copies_io(s, io.disk, io.off, io.alt, false, rw_one,
-				      &a);
+				      &a, NULL);
 			if (!e)
 				tess_fs_fill(s->fs, io.disk, io.off, buf, io.len);
 			tess_buf_free(buf, io.len);
@@ -539,15 +598,23 @@ int tess_drain(struct tess_sb *s)
 		case TESS_IO_WRITE: {
 			struct rw_arg a = { .buf = (void *)io.data, .len = io.len,
 					    .write = true };
+			u32 missed;
 
 			e = copies_io(s, io.disk, io.off, io.alt, true, rw_one,
-				      &a);
+				      &a, &missed);
+			if (!e && missed)
+				report_missed(s, io.disk, io.off, io.alt, missed);
 			break;
 		}
-		case TESS_IO_ZERO:
+		case TESS_IO_ZERO: {
+			u32 missed;
+
 			e = copies_io(s, io.disk, io.off, io.alt, true, zero_one,
-				      &io.len);
+				      &io.len, &missed);
+			if (!e && missed)
+				report_missed(s, io.disk, io.off, io.alt, missed);
 			break;
+		}
 		case TESS_IO_FLUSH:
 			e = tess_disk_flush(s, io.disk);
 			break;
@@ -562,12 +629,17 @@ int tess_drain(struct tess_sb *s)
 			{
 				struct rw_arg a = { .buf = buf, .len = io.len };
 
+				u32 missed = 0;
+
 				e = copies_io(s, io.src_disk, io.src_off,
-					      io.src_alt, false, rw_one, &a);
+					      io.src_alt, false, rw_one, &a, NULL);
 				a.write = true;
 				if (!e)
 					e = copies_io(s, io.disk, io.off, io.alt,
-						      true, rw_one, &a);
+						      true, rw_one, &a, &missed);
+				if (!e && missed)
+					report_missed(s, io.disk, io.off,
+						      io.alt, missed);
 			}
 			kvfree(buf);
 			break;

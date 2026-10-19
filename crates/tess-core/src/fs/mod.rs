@@ -541,17 +541,89 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// Queue zeroing of a whole block (every copy) before it is used.
-    pub fn zero_block(&mut self, p: &BlockPtr) -> Result<(), FsError> {
+    /// Queue zeroing of data block `logical` of `ino` (pointer `p`, every
+    /// fresh copy) before it is used.
+    pub fn zero_data(&mut self, ino: u64, logical: u64, p: &BlockPtr) -> Result<(), FsError> {
         let (loc, alt) = self.locs(p)?;
         self.tx.zero.push((loc, alt, self.geo.block_size() as u64));
+        self.tx.owners.push((loc, ino, logical));
+        Ok(())
+    }
+
+    /// Copy `i` of data block `logical` of `ino`, at `at`, missed a write
+    /// (its disk went down while the write was made): marked stale if
+    /// another copy is fresh (§14.2). Nothing if the block moved since.
+    pub fn mark_stale_at(&mut self, ino: u64, logical: u64, at: Loc) -> Result<(), FsError> {
+        let Some(m) = self.bmap(ino, logical, Create::No)? else {
+            return Ok(());
+        };
+        let p = m.ptr;
+        let mut slot = None;
+        for (i, a) in p.replicas() {
+            if a.disk == at.disk
+                && self.geo.byte_off(*a)? <= at.off
+                && at.off < self.geo.byte_off(*a)? + self.geo.block_size() as u64
+            {
+                slot = Some(i);
+            }
+        }
+        let Some(i) = slot else {
+            return Ok(());
+        };
+        if p.is_stale(i) || !p.replicas().any(|(j, _)| j != i && !p.is_stale(j)) {
+            return Ok(());
+        }
+        self.remap(ino, logical, |q| {
+            let mut n = *q;
+            n.flags |= 1 << i;
+            Ok(n)
+        })?;
         Ok(())
     }
 
     /// Location of a block's first copy and its other copies (§10.6).
+    /// Stale copies (they missed writes while their disk was down,
+    /// §14.2) are left out: never read, and written only by the repair.
     pub fn locs(&self, p: &BlockPtr) -> Result<(Loc, Alts), FsError> {
-        ptr_locs(self.geo, p)
+        ptr_locs(self.geo, &fresh_copies(p))
     }
+
+    /// Copies of `p` on disks that are down now: they will miss the
+    /// writes about to be made (bit `i`: copy `i`).
+    pub fn copies_on_down(&self, p: &BlockPtr) -> u16 {
+        let mut m = 0;
+        for (i, a) in p.replicas() {
+            // A recovering disk takes writes (its repair runs meanwhile).
+            if self.alloc.down.contains(&a.disk) && !self.alloc.recovering.contains(&a.disk) {
+                m |= 1 << i;
+            }
+        }
+        m
+    }
+}
+
+/// `p` without its stale copies, with the first fresh one first. A
+/// block whose copies are all stale keeps them (nothing better to read).
+pub fn fresh_copies(p: &BlockPtr) -> BlockPtr {
+    use tess_format::addr::ptr_flags::STALE_MASK;
+    if p.flags & STALE_MASK == 0 {
+        return *p;
+    }
+    let mut q = *p;
+    let mut k = 0;
+    q.addr = [DiskAddr::NULL; tess_format::MAX_REPL];
+    for (i, a) in p.replicas() {
+        if !p.is_stale(i)
+            && let Some(s) = q.addr.get_mut(k)
+        {
+            *s = *a;
+            k += 1;
+        }
+    }
+    if k == 0 {
+        return *p;
+    }
+    q
 }
 
 /// Location of block `p`'s first copy and its other copies (§10.6).

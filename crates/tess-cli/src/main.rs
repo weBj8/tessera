@@ -488,13 +488,17 @@ fn resync_nsd(api: &Client, c: &ClusterConfig, name: &str) -> Res {
                 // missed writes are rewritten from the others (§14.2), a
                 // job over every file.
                 let t = std::time::Instant::now();
-                let id = job_submit(
-                    api,
-                    &f.name,
-                    tess_proto::ctl::job_kind::REPAIR,
-                    i as u32 + 1,
-                )?;
-                println!("repair of the copies on {name} in {}: job {id}", f.name);
+                // Only the copies marked stale, unless a node failed while
+                // it was down (its writes may have missed the disk without
+                // being marked): then every copy on it.
+                let full = c.nsds.iter().any(|d| d.name == name && d.full_repair);
+                let arg = (i as u32 + 1) | if full { tess_proto::ctl::REPAIR_ALL } else { 0 };
+                let id = job_submit(api, &f.name, tess_proto::ctl::job_kind::REPAIR, arg)?;
+                println!(
+                    "repair of the {} copies on {name} in {}: job {id}",
+                    if full { "" } else { "stale" },
+                    f.name
+                );
                 job_wait(api, id)?;
                 println!(
                     "repaired {name} in {}, {:.1} s",
@@ -527,6 +531,7 @@ fn resync_nsd(api: &Client, c: &ClusterConfig, name: &str) -> Res {
             .find(|d| d.name == name)
             .ok_or("no such NSD")?;
         d.state = NsdState::Up;
+        d.full_repair = false;
         Ok(())
     })?;
     println!("NSD {name} is up, epoch {}", c.cluster.epoch);
@@ -893,6 +898,7 @@ fn run(cli: Cli) -> Res {
                 )?;
             }
             let d = NsdConfig {
+                full_repair: false,
                 state: NsdState::Up,
                 name: name.clone(),
                 id: hex(&id),

@@ -2518,7 +2518,7 @@ fn block_copies_survive_a_down_disk() {
     use tess_core::fs::MoveSel;
     use tess_core::fs::bmap::Create;
     let mut d = Disks::new(&[96 * MB, 96 * MB, 96 * MB]);
-    let id = d.mkfs_copies(1, &[], 0, 2);
+    let id = d.mkfs_meta(1, &[], 0, 2, 2);
     let mut fs = d.mount(id, 0);
     let bs = fs.block_size() as usize;
     let a = create(&mut fs, &mut d, ROOT, "a", mode::S_IFREG | 0o644).unwrap();
@@ -2553,10 +2553,11 @@ fn block_copies_survive_a_down_disk() {
         assert_ne!(copies[0].disk, copies[1].disk, "block {b}: same disk");
     }
     drive(&mut fs, &mut d, |x| x.sync()).unwrap();
-    // Disk 2 goes down: every block reads from its other copy; writes skip
+    let dd = drive(&mut fs, &mut d, |x| x.debug_block_copies(a)).unwrap()[0].addr[1].disk;
+    // The disk of block 0's second copy (dd) goes down: every block reads from its other copy; writes skip
     // it, and new blocks get their copies on disks 1 and 3.
-    d.down = vec![2];
-    fs.set_down_disks([2u32].into_iter().collect());
+    d.down = vec![dd];
+    fs.set_down_disks([dd].into_iter().collect());
     for b in 0..12u64 {
         assert_eq!(read(&mut fs, &mut d, b), vec![b as u8 + 1; bs], "block {b}");
     }
@@ -2568,19 +2569,45 @@ fn block_copies_survive_a_down_disk() {
         assert!(
             core::iter::once(l)
                 .chain(alt.iter().copied())
-                .all(|x| x.disk != 2)
+                .all(|x| x.disk != dd)
         );
     }
     drive(&mut fs, &mut d, |x| x.sync()).unwrap();
-    // Back: the copies on disk 2 are stale until repaired.
+    // Back, recovering (written, not read): the data copies on disk dd
+    // that missed writes are marked stale (§14.2), across a remount;
+    // the repair rewrites its metadata copies and only the stale data
+    // copies.
     d.down.clear();
-    fs.set_down_disks(Default::default());
+    d.recovering = vec![dd];
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    let mut fs = d.mount(id, 0);
+    fs.set_down_disks([dd].into_iter().collect());
+    fs.set_recovering_disks([dd].into_iter().collect());
+    let ps = drive(&mut fs, &mut d, |x| x.debug_block_copies(a)).unwrap();
+    let stale = ps
+        .iter()
+        .filter(|p| p.flags & tess_format::addr::ptr_flags::STALE_MASK != 0)
+        .count();
+    let on2 = ps[..12]
+        .iter()
+        .filter(|p| p.replicas().any(|(_, x)| x.disk == dd))
+        .count();
+    assert_eq!(stale, on2);
+    assert!(on2 > 0);
+    let mut from = Some(0);
+    while let Some(f) = from {
+        from = drive(&mut fs, &mut d, |x| x.repair_meta(dd, f, u64::MAX, 50))
+            .unwrap()
+            .1;
+    }
+    let mut rewrites = 0;
     let mut from = Some(0);
     while let Some(f) = from {
         let (moved, next) = drive(&mut fs, &mut d, |x| {
-            x.move_alloc(a, f, 9, MoveSel::Repair(2))
+            x.move_alloc(a, f, 9, MoveSel::Repair(dd))
         })
         .unwrap();
+        rewrites += moved.len();
         for m in &moved {
             assert_eq!(m.how, tess_core::fs::move_how::REWRITE);
             let data = d.read(m.from, bs);
@@ -2591,11 +2618,27 @@ fn block_copies_survive_a_down_disk() {
             });
         }
         drive(&mut fs, &mut d, |x| {
-            x.move_switch(a, MoveSel::Repair(2), &moved)
+            x.move_switch(a, MoveSel::Repair(dd), &moved)
         })
         .unwrap();
         from = next;
     }
+    // Only the stale copies were rewritten.
+    assert_eq!(rewrites, on2);
+    d.recovering.clear();
+    fs.set_down_disks(Default::default());
+    fs.set_recovering_disks(Default::default());
+    let ps = drive(&mut fs, &mut d, |x| x.debug_block_copies(a)).unwrap();
+    assert!(
+        ps.iter()
+            .all(|p| p.flags & tess_format::addr::ptr_flags::STALE_MASK == 0)
+    );
+    // A second repair finds nothing stale.
+    let (moved, _) = drive(&mut fs, &mut d, |x| {
+        x.move_alloc(a, 0, 64, MoveSel::Repair(dd))
+    })
+    .unwrap();
+    assert!(moved.is_empty(), "{moved:?}");
     // Every copy of every block holds the latest data.
     for b in 0..20u64 {
         let want = if b < 12 { b as u8 + 101 } else { b as u8 + 1 };

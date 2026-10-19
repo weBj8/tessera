@@ -314,6 +314,11 @@ pub struct NsdConfig {
     /// Availability (§6.4).
     #[serde(default, skip_serializing_if = "NsdState::is_up")]
     pub state: NsdState,
+    /// A node failed while this NSD was down: writes it made may have
+    /// missed the NSD without being marked stale, so its repair rewrites
+    /// every block copy on it (§14.2).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full_repair: bool,
 }
 
 /// Availability of an NSD (§6.4).
@@ -915,6 +920,10 @@ impl ClusterConfig {
         for d in self.nsds.iter_mut().filter(|d| d.server == name) {
             d.state = NsdState::Down;
         }
+        // Writes it was making may have missed down NSDs unmarked.
+        for d in self.nsds.iter_mut().filter(|d| d.state != NsdState::Up) {
+            d.full_repair = true;
+        }
         let heir = self
             .nodes
             .iter()
@@ -1141,6 +1150,7 @@ mod tests {
         );
         assert_eq!(c.cluster.epoch, 4, "failed adds must not bump the epoch");
         c.add_nsd(NsdConfig {
+            full_repair: false,
             name: "d1".into(),
             id: hex(&[1; 16]),
             server: "tessera-1".into(),
@@ -1192,6 +1202,7 @@ mod tests {
             ("m3", "tessera-3"),
         ] {
             c.add_nsd(NsdConfig {
+                full_repair: false,
                 name: n.into(),
                 id: hex(&[n.as_bytes()[1]; 16]),
                 server: srv.into(),
@@ -1232,6 +1243,7 @@ mod tests {
         };
         for n in ["p1", "p2"] {
             c.add_nsd(NsdConfig {
+                full_repair: false,
                 name: n.into(),
                 id: hex(&[n.as_bytes()[1] + 0x40; 16]),
                 server: "tessera-1".into(),
