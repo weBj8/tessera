@@ -52,12 +52,12 @@ static u32 member_state(struct tess_sb *s, struct tess_member *m)
 	mutex_lock(&tm.lock);
 	st = tess_node_nsd_state(tm.node, s->fs_id, m->nsd_id);
 	mutex_unlock(&tm.lock);
-	/* A mounted file system's copy no longer in its configuration was
-	 * dropped (tess fs set-copies). A handle of a file system not
-	 * prepared (mkfs) keeps its own state. */
-	if (st == TESS_STATE_UNKNOWN)
-		return s->mounted_once ? TESS_DISK_DOWN : m->state0;
-	return st;
+	/* A mirror dropped from the configuration (tess fs set-mirrors) is
+	 * down. A member not in the configuration yet (a disk being added)
+	 * and a handle not prepared (mkfs) keep their own state. */
+	if (READ_ONCE(m->gone))
+		return TESS_DISK_DOWN;
+	return st == TESS_STATE_UNKNOWN ? m->state0 : st;
 }
 
 /* Transient failures of a member's server are retried this long, unless
@@ -269,7 +269,7 @@ static int disk_write(struct tess_sb *s, struct tess_disk *d, u64 off,
 	unsigned long pending = 0;
 	unsigned int waited = 0;
 	u32 n = smp_load_acquire(&d->n);
-	bool any = false;
+	bool any = false, wrote = false, up = false;
 	int err = 0;
 	u32 i;
 
@@ -287,6 +287,7 @@ static int disk_write(struct tess_sb *s, struct tess_disk *d, u64 off,
 				pending &= ~BIT(i);
 				continue;
 			}
+			up |= st == TESS_DISK_UP;
 			reopen_member(s, d, i);
 			if (!READ_ONCE(m->opened)) {
 				err = -ENXIO;
@@ -296,6 +297,7 @@ static int disk_write(struct tess_sb *s, struct tess_disk *d, u64 off,
 					  true);
 			if (!err) {
 				pending &= ~BIT(i);
+				wrote = true;
 				if (st == TESS_DISK_UP)
 					any = true;
 				continue;
@@ -303,8 +305,13 @@ static int disk_write(struct tess_sb *s, struct tess_disk *d, u64 off,
 			pr_warn_ratelimited("tessera: disk %u member %u: write at %llu failed: %d\n",
 					    d->index, i, off, err);
 		}
+		/*
+		 * Done once an up member has it; a disk with no member up but
+		 * one recovering (block copies being repaired, §14.2) takes
+		 * writes there.
+		 */
 		if (!pending)
-			return any ? 0 : -EIO;
+			return any || (wrote && !up) ? 0 : -EIO;
 		if (READ_ONCE(s->expelled))
 			return -EIO;
 		if (waited >= TESS_MEMBER_RETRY_MS) {
@@ -458,7 +465,7 @@ static int disk_zero(struct tess_sb *s, u32 disk, u64 off, u64 len)
 int tess_disk_flush(struct tess_sb *s, u32 disk)
 {
 	struct tess_disk *d = get_disk(s, tess_split_disk(disk, &(int){ 0 }));
-	bool done = false, up = false, rec = false;
+	bool done = false, up = false, rec = false, live = false;
 	int err, first_err = -EIO;
 	u32 i;
 
@@ -473,7 +480,10 @@ int tess_disk_flush(struct tess_sb *s, u32 disk)
 		struct tess_member *m = &d->m[i];
 		u32 st = member_state(s, m);
 
-		if (st == TESS_DISK_DOWN || !READ_ONCE(m->opened))
+		if (st == TESS_DISK_DOWN)
+			continue;
+		live = true;
+		if (!READ_ONCE(m->opened))
 			continue;
 		up |= st == TESS_DISK_UP;
 		err = m->bdev_file ?
@@ -487,7 +497,13 @@ int tess_disk_flush(struct tess_sb *s, u32 disk)
 		else if (first_err == -EIO)
 			first_err = err;
 	}
-	/* A disk being repaired (no member up, §14.2): its flush counts. */
+	/*
+	 * A disk being repaired (no member up, §14.2): its flush counts. A
+	 * disk that is down took none of the writes (block copies skip it,
+	 * the others failed): nothing to flush.
+	 */
+	if (!live)
+		return 0;
 	return done || (!up && rec) ? 0 : first_err;
 }
 
@@ -673,13 +689,20 @@ void tess_disks_members(struct tess_sb *s)
 			       TESS_MAX_MIRRORS);
 		u8 id[16];
 
-		/* A dropped copy keeps its slot (read as down): a new copy in
+		/* A dropped mirror keeps its slot, down: a different NSD in
 		 * it needs a remount (I/O reads the slots without a lock). */
-		for (j = 0; j < min(nm, d->n); j++) {
-			tess_fs_disk_nsd(s->fs, d->index, j, id);
-			if (memcmp(id, d->m[j].nsd_id, 16))
-				pr_warn_ratelimited("tessera: disk %u copy %u changed while mounted: remount to use it\n",
-						    d->index, j);
+		for (j = 0; j < d->n; j++) {
+			bool gone = j >= nm;
+
+			if (!gone) {
+				tess_fs_disk_nsd(s->fs, d->index, j, id);
+				if (memcmp(id, d->m[j].nsd_id, 16)) {
+					pr_warn_ratelimited("tessera: disk %u mirror %u changed while mounted: remount to use it\n",
+							    d->index, j);
+					gone = true;
+				}
+			}
+			WRITE_ONCE(d->m[j].gone, gone);
 		}
 		if (nm <= d->n)
 			continue;
@@ -1022,6 +1045,11 @@ int tess_resync(struct tess_sb *s, u32 index, u32 member, u64 *scanned,
 
 	if (!d || member >= d->n)
 		return -EINVAL;
+	if (READ_ONCE(d->m[member].gone)) {
+		pr_err("tessera: resync: disk %u mirror %u changed while mounted: remount first\n",
+		       index, member);
+		return -ESTALE;
+	}
 	dst = &d->m[member];
 	reopen_member(s, d, member);
 	if (!dst->opened) {

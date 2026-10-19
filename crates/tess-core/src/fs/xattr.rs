@@ -140,12 +140,12 @@ mod format_tests {
 
 // ---- file system operations ----------------------------------------------
 
-use tess_format::addr::{BlockPtr, DiskAddr};
+use tess_format::addr::BlockPtr;
 use tess_format::block::BlockType;
 use tess_format::inode::{self, DiskInode, Ts, iflags, tail_ptr_count};
 
 use super::ops::Fs;
-use super::{Ctx, FsError, full_ptr};
+use super::{Ctx, FsError};
 use tess_proto::types::Mode;
 
 /// `setxattr` flags (same values as Linux).
@@ -169,7 +169,7 @@ impl Ctx<'_> {
         let d = self.inode(ino)?;
         if !d.xattr_blk.is_hole() {
             let exp = self.xattr_expect(ino, &d);
-            let l = decode(self.block(d.xattr_blk.addr[0], &exp)?)?;
+            let l = decode(self.block(&d.xattr_blk, &exp)?)?;
             return Ok((d, l));
         }
         if d.xattr_len == 0 {
@@ -216,7 +216,7 @@ impl Ctx<'_> {
         let mut d = self.inode(ino)?;
         let len = encoded_len(list);
         let s = u64::from(self.geo.subs_per_block());
-        let old_blk = (!d.xattr_blk.is_hole()).then_some(d.xattr_blk.addr[0]);
+        let old_blk = (!d.xattr_blk.is_hole()).then_some(d.xattr_blk);
         let old_birth = d.xattr_blk.birth;
         if self.inline_fits(ino, &d, len)? {
             // Inline: clear the old area, write the new one at the end.
@@ -253,8 +253,8 @@ impl Ctx<'_> {
         let a = match old_blk.filter(|_| !shared) {
             Some(a) => a,
             None => {
-                let a: DiskAddr = self.alloc_block()?;
-                d.xattr_blk = full_ptr(self.geo, a);
+                let a = self.alloc_meta_ptr()?;
+                d.xattr_blk = a;
                 d.nsub += s;
                 a
             }
@@ -272,15 +272,17 @@ impl Ctx<'_> {
             inode::reseal_record(rec)?;
         }
         let exp = self.xattr_expect(ino, &d);
-        self.new_block(a, &exp, 0, |pl| Ok(encode(list, pl)?))
+        self.new_block(&a, &exp, 0, |pl| Ok(encode(list, pl)?))
     }
 
     /// Free a metadata block owned by `ino` (§8.1.1): it may be reused
     /// for anything, so no other node may keep it cached under its
     /// `InodeObj` token, which this takes in `XW` first.
-    fn free_owned_block(&mut self, ino: u64, a: DiskAddr, birth: u64) -> Result<(), FsError> {
+    fn free_owned_block(&mut self, ino: u64, a: BlockPtr, birth: u64) -> Result<(), FsError> {
         self.need(tess_proto::types::TokenKey::InodeObj { ino }, Mode::Xw)?;
-        self.release(ino, a, birth)
+        let mut p = a;
+        p.birth = birth;
+        self.release_ptr(ino, &p)
     }
 
     /// Free the xattr block of an inode being freed.
@@ -289,7 +291,7 @@ impl Ctx<'_> {
         if d.xattr_blk.is_hole() {
             return Ok(());
         }
-        self.free_owned_block(ino, d.xattr_blk.addr[0], d.xattr_blk.birth)?;
+        self.free_owned_block(ino, d.xattr_blk, d.xattr_blk.birth)?;
         d.xattr_blk = BlockPtr::NULL;
         d.nsub = d.nsub.saturating_sub(u64::from(self.geo.subs_per_block()));
         self.put_inode(ino, &d)

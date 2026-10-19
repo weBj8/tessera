@@ -290,6 +290,8 @@ pub mod kind {
     pub const XATTR_REMOVE: u8 = 51;
     pub const QUOTA_DELTA: u8 = 60;
     pub const BLOCK_IMAGE: u8 = 70;
+    /// A block image of a metadata block with other copies (§10.6).
+    pub const BLOCK_IMAGE_COPIES: u8 = 71;
     pub const ORPHAN_ADD: u8 = 80;
     pub const ORPHAN_DEL: u8 = 81;
     pub const CHECKPOINT: u8 = 90;
@@ -411,6 +413,14 @@ pub enum LogRecord<'a> {
     },
     BlockImage {
         addr: DiskAddr,
+        block_type: u16,
+        image: &'a [u8],
+    },
+    /// [`LogRecord::BlockImage`] of a block with other copies at `alt`
+    /// (`DiskAddr::NULL`: none): replay writes every copy.
+    BlockImageCopies {
+        addr: DiskAddr,
+        alt: [DiskAddr; 2],
         block_type: u16,
         image: &'a [u8],
     },
@@ -710,6 +720,20 @@ impl<'a> LogRecord<'a> {
                     image: r.take(len)?,
                 }
             }
+            BLOCK_IMAGE_COPIES => {
+                let addr = r.get()?;
+                let alt = [r.get()?, r.get()?];
+                r.zeros(4)?;
+                let block_type = r.u16()?;
+                r.zeros(2)?;
+                let len = r.u32()? as usize;
+                Self::BlockImageCopies {
+                    addr,
+                    alt,
+                    block_type,
+                    image: r.take(len)?,
+                }
+            }
             ORPHAN_ADD | ORPHAN_DEL => {
                 let fileset = r.u32()?;
                 r.zeros(4)?;
@@ -758,6 +782,7 @@ impl<'a> LogRecord<'a> {
             Self::XattrRemove { .. } => XATTR_REMOVE,
             Self::QuotaDelta { .. } => QUOTA_DELTA,
             Self::BlockImage { .. } => BLOCK_IMAGE,
+            Self::BlockImageCopies { .. } => BLOCK_IMAGE_COPIES,
             Self::OrphanAdd { .. } => ORPHAN_ADD,
             Self::OrphanDel { .. } => ORPHAN_DEL,
             Self::Checkpoint { .. } => CHECKPOINT,
@@ -785,6 +810,7 @@ impl<'a> LogRecord<'a> {
             Self::XattrRemove { name, .. } => 16 + name.len(),
             Self::QuotaDelta { .. } => 24,
             Self::BlockImage { image, .. } => 24 + image.len(),
+            Self::BlockImageCopies { image, .. } => 48 + image.len(),
             Self::OrphanAdd { .. } | Self::OrphanDel { .. } => 16,
             Self::Checkpoint { .. } => 16,
         }
@@ -984,6 +1010,21 @@ impl<'a> LogRecord<'a> {
                 image,
             } => {
                 w.put(addr)?;
+                w.zeros(4)?;
+                w.u16(*block_type)?;
+                w.zeros(2)?;
+                w.u32(u32::try_from(image.len()).map_err(|_| FormatError::OutOfRange)?)?;
+                w.bytes(image)?;
+            }
+            Self::BlockImageCopies {
+                addr,
+                alt,
+                block_type,
+                image,
+            } => {
+                w.put(addr)?;
+                w.put(&alt[0])?;
+                w.put(&alt[1])?;
                 w.zeros(4)?;
                 w.u16(*block_type)?;
                 w.zeros(2)?;

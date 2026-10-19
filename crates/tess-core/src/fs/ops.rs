@@ -437,12 +437,16 @@ impl Fs {
     /// as one read (up to [`MERGE_MAX`] bytes): one disk I/O, not one per
     /// unit.
     fn queue_reads(&mut self) {
-        let mut run: Option<(Loc, u64, Vec<u32>)> = None;
+        // A run of units next to each other whose other copies are next
+        // to each other the same way (§10.6): one read from any copy.
+        let mut run: Option<(Loc, Alts, u64, Vec<u32>)> = None;
         for (loc, len) in self.cache.take_wanted() {
-            if let Some((start, total, parts)) = run.as_mut()
+            let alt = self.cache.alts_of(loc);
+            if let Some((start, salt, total, parts)) = run.as_mut()
                 && start.disk == loc.disk
                 && start.off + *total == loc.off
                 && *total + u64::from(len) <= MERGE_MAX
+                && salt.shifted(*total) == alt
             {
                 *total += u64::from(len);
                 parts.push(len);
@@ -451,14 +455,14 @@ impl Fs {
             if let Some(r) = run.take() {
                 self.push_read(r);
             }
-            run = Some((loc, u64::from(len), alloc::vec![len]));
+            run = Some((loc, alt, u64::from(len), alloc::vec![len]));
         }
         if let Some(r) = run {
             self.push_read(r);
         }
     }
 
-    fn push_read(&mut self, (loc, total, parts): (Loc, u64, Vec<u32>)) {
+    fn push_read(&mut self, (loc, alt, total, parts): (Loc, Alts, u64, Vec<u32>)) {
         let len = u32::try_from(total).unwrap_or(u32::MAX);
         if parts.len() > 1 {
             self.merged.insert(loc, parts);
@@ -466,11 +470,7 @@ impl Fs {
             self.merged.remove(&loc);
         }
         self.queued_reads += u64::from(len);
-        self.queue.push_back(IoReq::Read {
-            loc,
-            len,
-            alt: Alts::NONE,
-        });
+        self.queue.push_back(IoReq::Read { loc, len, alt });
     }
 
     pub fn geometry(&self) -> Option<&Geometry> {
@@ -638,7 +638,7 @@ impl Fs {
             n_ino_regions: desc.n_ino_regions,
             log_slots: desc.log_slots,
             hash_salt: desc.hash_salt,
-            ifile_root: desc.inode_file_root.addr[0],
+            ifile_root: desc.inode_file_root,
             // Sizes are known after the disk table is read.
             disks: self
                 .disks
@@ -719,9 +719,10 @@ impl Fs {
     /// re-reads them, keeping its allocation state.
     #[inline(never)]
     fn read_tables_keep(&mut self, keep: bool) -> Result<(), FsError> {
-        let a = self.desc.as_ref().ok_or(FsError::Stale)?.disk_table.addr[0];
+        let a = self.desc.as_ref().ok_or(FsError::Stale)?.disk_table;
         let mut geo = self.geo.clone().ok_or(FsError::Stale)?;
-        let loc = Loc::new(a.disk, geo.byte_off(a)?);
+        let (loc, alt) = super::ptr_locs(&geo, &a)?;
+        self.cache.set_alts(loc, alt);
         let trusted = self.cache.verified(loc);
         let b = self.cache.get(loc, geo.block_size())?;
         let exp = tess_format::block::Expect {
@@ -787,8 +788,9 @@ impl Fs {
             }
         }
         // The pool table.
-        let a = self.desc.as_ref().ok_or(FsError::Stale)?.pool_table.addr[0];
-        let loc = Loc::new(a.disk, geo.byte_off(a)?);
+        let a = self.desc.as_ref().ok_or(FsError::Stale)?.pool_table;
+        let (loc, alt) = super::ptr_locs(&geo, &a)?;
+        self.cache.set_alts(loc, alt);
         let trusted = self.cache.verified(loc);
         let b = self.cache.get(loc, geo.block_size())?;
         let exp = tess_format::block::Expect {
@@ -849,11 +851,11 @@ impl Fs {
 
     fn jnltab(
         c: &mut Ctx<'_>,
-    ) -> Result<(tess_format::addr::DiskAddr, tess_format::block::Expect), FsError> {
+    ) -> Result<(tess_format::addr::BlockPtr, tess_format::block::Expect), FsError> {
         let a = c
             .bmap(sysino::JNLTAB, 0, Create::No)?
             .ok_or(FsError::Corrupt)?
-            .addr;
+            .ptr;
         let g = c.inode(sysino::JNLTAB)?.generation;
         Ok((a, c.expect(BlockType::JnlTab, sysino::JNLTAB, g, 0)))
     }
@@ -861,7 +863,7 @@ impl Fs {
     fn slot_entry(c: &mut Ctx<'_>, slot: u16) -> Result<JournalSlot, FsError> {
         let (a, exp) = Self::jnltab(c)?;
         let mut found = None;
-        decode_table::<JournalSlot>(c.block(a, &exp)?, &mut |_, e| {
+        decode_table::<JournalSlot>(c.block(&a, &exp)?, &mut |_, e| {
             if e.slot == slot {
                 found = Some(e);
             }
@@ -877,7 +879,7 @@ impl Fs {
         self.run(|c| {
             let (a, exp) = Self::jnltab(c)?;
             let mut v = Vec::new();
-            decode_table::<JournalSlot>(c.block(a, &exp)?, &mut |_, e| {
+            decode_table::<JournalSlot>(c.block(&a, &exp)?, &mut |_, e| {
                 if e.slot != own && e.state == SlotState::Dirty {
                     v.push(e.slot);
                 }
@@ -899,7 +901,7 @@ impl Fs {
                 blocks.push(
                     c.bmap(e.journal_ino, i, Create::No)?
                         .ok_or(FsError::Corrupt)?
-                        .addr,
+                        .ptr,
                 );
             }
             Ok((e, blocks))
@@ -925,7 +927,7 @@ impl Fs {
         let lsn = self.jnl.as_ref().map_or(0, |j| j.next_seq());
         self.run(|c| {
             let (a, exp) = Self::jnltab(c)?;
-            c.block_mut(a, &exp, |pl| {
+            c.block_mut(&a, &exp, |pl| {
                 let mut v: Vec<JournalSlot> = Vec::new();
                 decode_table::<JournalSlot>(pl, &mut |_, e| {
                     v.push(e);
@@ -1424,6 +1426,61 @@ impl Fs {
         })
     }
 
+    /// Repair the metadata copies on disk `disk` of the inodes in
+    /// `from..to` (system inodes included), at most `max` of them (§14.2;
+    /// [`Ctx::repair_meta_of`]): under the barrier in `XW`, so every node
+    /// has committed and nobody writes metadata until the copies are made
+    /// (the embedder drains this call's I/O first). Returns the copies
+    /// made and where to continue (`None`: done).
+    pub fn repair_meta(
+        &mut self,
+        disk: u32,
+        from: u64,
+        to: u64,
+        max: usize,
+    ) -> Result<(u64, Option<u64>), FsError> {
+        self.ready()?;
+        // Nothing of this node's is dirty: its cached units' copies are
+        // all on disk before blocks get new copies.
+        self.sync()?;
+        let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+        let per = u64::from(tess_format::inomap::INOS_PER_REGION);
+        let n_regions = geo.n_ino_regions;
+        let r = self.run(|c| {
+            if c.locks.enabled {
+                c.need(barrier_key(), Mode::Xw)?;
+            }
+            let mut copies = 0;
+            let mut done = 0;
+            let first_r = u32::try_from(from / per).unwrap_or(u32::MAX);
+            for r in first_r..n_regions {
+                for (ino, _) in c.ino_states(r)? {
+                    if ino < from || ino == 0 {
+                        continue;
+                    }
+                    if ino >= to {
+                        return Ok((copies, None));
+                    }
+                    if done == max {
+                        return Ok((copies, Some(ino)));
+                    }
+                    copies += c.repair_meta_of(ino, disk)?;
+                    done += 1;
+                }
+            }
+            Ok((copies, None))
+        })?;
+        // The copies are durable before the pointers to added ones reach
+        // the journal.
+        if r.0 > 0 {
+            for d in 1..=self.disks.len() as u32 {
+                self.queue.push_back(IoReq::Flush { disk: d });
+            }
+        }
+        self.sync()?;
+        Ok(r)
+    }
+
     /// Allocated inodes from `from`, at most `max`: the work list of a
     /// job chunk (§19.3).
     pub fn inodes_from(&mut self, from: u64, max: usize) -> Result<Vec<u64>, FsError> {
@@ -1483,7 +1540,7 @@ impl Fs {
         if !ok {
             return Err(FsError::Inval);
         }
-        let ta = self.desc.as_ref().ok_or(FsError::Stale)?.disk_table.addr[0];
+        let ta = self.desc.as_ref().ok_or(FsError::Stale)?.disk_table;
         if status == DiskStatus::Removed && self.disk_used(index)? > 0 {
             return Err(FsError::NotEmpty);
         }
@@ -1496,7 +1553,7 @@ impl Fs {
                 owner_gen: 1,
                 logical: 0,
             };
-            c.block_mut(ta, &exp, |pl| {
+            c.block_mut(&ta, &exp, |pl| {
                 let mut v: Vec<DiskEntry> = Vec::new();
                 decode_table::<DiskEntry>(pl, &mut |_, e| {
                     v.push(e);
@@ -2254,6 +2311,7 @@ impl Fs {
         let bs = geo.block_size() as u64;
         if let Some(desc) = self.desc.as_ref() {
             for a in [desc.disk_table.addr[0], desc.pool_table.addr[0]] {
+                // (Their other copies are not cache units.)
                 if let Ok(off) = geo.byte_off(a) {
                     self.cache.forget_range(a.disk, off, bs);
                 }
@@ -2412,7 +2470,7 @@ impl Fs {
                         sub_shift: c.geo.sub_shift,
                     };
                     let s = c.geo.subs_per_block();
-                    c.new_block(m.addr, &exp, 0, |pl| {
+                    c.new_block(&m.ptr, &exp, 0, |pl| {
                         let mut seg = Segment::init(pl, info)?;
                         // The descriptor area at the start of the disk.
                         for b in sf..(sf + u64::from(info.n_blocks)).min(reserve) {
@@ -2440,7 +2498,7 @@ impl Fs {
             mul_ino: 0,
             added_gen: 1,
         };
-        let ta = self.desc.as_ref().ok_or(FsError::Stale)?.disk_table.addr[0];
+        let ta = self.desc.as_ref().ok_or(FsError::Stale)?.disk_table;
         self.run(|c| {
             c.need(barrier_key(), Mode::Xw)?;
             let exp = tess_format::block::Expect {
@@ -2450,7 +2508,7 @@ impl Fs {
                 owner_gen: 1,
                 logical: 0,
             };
-            c.block_mut(ta, &exp, |pl| {
+            c.block_mut(&ta, &exp, |pl| {
                 let mut v: Vec<DiskEntry> = Vec::new();
                 decode_table::<DiskEntry>(pl, &mut |_, e| {
                     v.push(e);
@@ -2573,6 +2631,8 @@ fn prefetch_recs(c: &mut Ctx<'_>, ino: u64) -> Result<(), FsError> {
         }
         let l = Loc::new(loc.disk, loc.off + k * sub);
         if !c.cache.contains(l) {
+            let alt = c.cache.alts_of(loc).shifted(k * sub);
+            c.cache.set_alts(l, alt);
             c.cache.tag(l, key);
             c.cache.want(l, sub as usize)?;
         }
@@ -2912,7 +2972,7 @@ impl Ctx<'_> {
 
     /// A block for `u` on a disk of a failure group not in `fgs` (`rec`:
     /// also on a disk being repaired).
-    fn alloc_avoiding(
+    pub(crate) fn alloc_avoiding(
         &mut self,
         u: Use,
         fgs: &[u32],

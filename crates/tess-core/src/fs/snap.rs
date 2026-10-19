@@ -187,18 +187,17 @@ impl Ctx<'_> {
             None => return Ok(None),
         };
         let sub = self.geo.sub_size();
-        let base = self.geo.byte_off(m.addr)?;
         if m.new {
             // A fresh shadow block: every unit starts zeroed (absent).
             for u in 0..self.geo.block_size() as u64 / sub {
-                let loc = Loc::new(m.addr.disk, base + u * sub);
+                let loc = self.sub_unit(&m.ptr, u * sub)?;
                 self.lock(Some(shadow_key(slot)), Mode::Xw, loc)?;
                 self.tx.create(loc, sub as usize, BlockType::Inode as u16);
             }
         }
         let byte = (ino % ipb) * self.geo.inode_size as u64;
         Ok(Some((
-            Loc::new(m.addr.disk, base + byte / sub * sub),
+            self.sub_unit(&m.ptr, byte / sub * sub)?,
             (byte % sub) as usize,
         )))
     }
@@ -302,17 +301,16 @@ impl Ctx<'_> {
             None => return Ok(None),
         };
         let sub = self.geo.sub_size();
-        let base = self.geo.byte_off(m.addr)?;
         if m.new {
             for u in 0..bs / sub {
-                let loc = Loc::new(m.addr.disk, base + u * sub);
+                let loc = self.sub_unit(&m.ptr, u * sub)?;
                 self.lock(Some(shadow_key(slot)), Mode::Xw, loc)?;
                 self.tx.create(loc, sub as usize, BlockType::Inode as u16);
             }
         }
         let byte = (i % per) * DEAD_ENT as u64;
         Ok(Some((
-            Loc::new(m.addr.disk, base + byte / sub * sub),
+            self.sub_unit(&m.ptr, byte / sub * sub)?,
             (byte % sub) as usize,
         )))
     }
@@ -334,7 +332,10 @@ impl Ctx<'_> {
         let first = (sub - off).min(DEAD_ENT);
         let mut parts = alloc::vec![(loc, off, 0usize, first)];
         if first < DEAD_ENT {
-            parts.push((Loc::new(loc.disk, loc.off + sub as u64), 0, first, DEAD_ENT));
+            let next = Loc::new(loc.disk, loc.off + sub as u64);
+            let alt = self.cache.alts_of(loc).shifted(sub as u64);
+            self.cache.set_alts(next, alt);
+            parts.push((next, 0, first, DEAD_ENT));
         }
         for (l, o, from, to) in parts {
             let n = to - from;
@@ -395,11 +396,13 @@ impl Ctx<'_> {
         Ok((DiskAddr::new(disk, sub), birth))
     }
 
-    fn snaptab(&mut self) -> Result<(DiskAddr, tess_format::block::Expect), FsError> {
+    fn snaptab(
+        &mut self,
+    ) -> Result<(tess_format::addr::BlockPtr, tess_format::block::Expect), FsError> {
         let a = self
             .bmap(sysino::SNAPTAB, 0, Create::No)?
             .ok_or(FsError::Inval)?
-            .addr;
+            .ptr;
         let g = self.inode(sysino::SNAPTAB)?.generation;
         Ok((a, self.expect(BlockType::SnapTab, sysino::SNAPTAB, g, 0)))
     }
@@ -416,7 +419,7 @@ impl Ctx<'_> {
         let mut epoch = 0;
         // By id (a map, not a slice sort: kernel stack frames).
         let mut m: alloc::collections::BTreeMap<u64, Snap> = alloc::collections::BTreeMap::new();
-        decode_table::<SnapshotEntry>(self.block(a, &exp)?, &mut |_, e| {
+        decode_table::<SnapshotEntry>(self.block(&a, &exp)?, &mut |_, e| {
             if e.state == snap_state::META {
                 epoch = e.created_ns;
             } else {
@@ -459,7 +462,7 @@ impl Ctx<'_> {
                 name,
             });
         }
-        self.block_mut(a, &exp, |pl| {
+        self.block_mut(&a, &exp, |pl| {
             encode_table(pl, recs.iter())?;
             Ok(())
         })
@@ -493,7 +496,7 @@ impl Fs {
         let (epoch, v, a) = self.run(|c| {
             let (e, v) = c.read_snaps()?;
             let a = match c.inode(sysino::SNAPTAB) {
-                Ok(_) => Some(c.snaptab()?.0),
+                Ok(_) => Some(c.snaptab()?.0.addr[0]),
                 Err(_) => None,
             };
             Ok((e, v, a))

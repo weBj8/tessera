@@ -41,11 +41,11 @@ fn name_of(e: &FilesetEntry) -> Vec<u8> {
 impl Ctx<'_> {
     fn fsettab(
         &mut self,
-    ) -> Result<(tess_format::addr::DiskAddr, tess_format::block::Expect), FsError> {
+    ) -> Result<(tess_format::addr::BlockPtr, tess_format::block::Expect), FsError> {
         let a = self
             .bmap(sysino::FSETTAB, 0, Create::No)?
             .ok_or(FsError::Inval)?
-            .addr;
+            .ptr;
         let g = self.inode(sysino::FSETTAB)?.generation;
         Ok((a, self.expect(BlockType::FsetTab, sysino::FSETTAB, g, 0)))
     }
@@ -54,7 +54,7 @@ impl Ctx<'_> {
     pub(crate) fn filesets(&mut self) -> Result<Vec<FilesetEntry>, FsError> {
         let (a, exp) = self.fsettab()?;
         let mut v = Vec::new();
-        decode_table::<FilesetEntry>(self.block(a, &exp)?, &mut |_, e| {
+        decode_table::<FilesetEntry>(self.block(&a, &exp)?, &mut |_, e| {
             v.push(e);
             Ok(())
         })?;
@@ -69,7 +69,7 @@ impl Ctx<'_> {
             },
             Mode::Xw,
         )?;
-        self.block_mut(a, &exp, |pl| {
+        self.block_mut(&a, &exp, |pl| {
             if v.len() > records_per_block::<FilesetEntry>(pl.len()) {
                 return Err(FsError::NoSpace);
             }

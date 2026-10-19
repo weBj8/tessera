@@ -1695,6 +1695,30 @@ int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 
 	if (!v)
 		return -ENOMEM;
+	if (q->kind == TESS_JOB_REPAIR) {
+		/*
+		 * Metadata copies on the disk first (§14.2): every inode of the
+		 * chunk, system ones too, under the barrier (others pause).
+		 */
+		u64 at = q->from_ino, c = 0;
+		bool more = true;
+
+		while (!err && more) {
+			if (fatal_signal_pending(current)) {
+				err = -EINTR;
+				break;
+			}
+			err = tess_meta_begin(s, TESS_MODE_XW);
+			if (err)
+				break;
+			err = TESS_RUN(s, tess_fs_repair_meta(s->fs, q->arg, at,
+							      q->to_ino, 256, &c,
+							      &at, &more));
+			tess_meta_end(s);
+			*moved += c;
+			cond_resched();
+		}
+	}
 	while (!err && from < q->to_ino) {
 		err = tess_meta_begin(s, TESS_MODE_RO);
 		if (err)

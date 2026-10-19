@@ -272,7 +272,7 @@ impl Ctx<'_> {
             return Ok(None);
         };
         let exp = self.qexpect(k, logical);
-        let b = self.block(m.addr, &exp)?;
+        let b = self.block(&m.ptr, &exp)?;
         Ok(b.get(i * REC..(i + 1) * REC)
             .and_then(|x| x.try_into().ok()))
     }
@@ -288,16 +288,16 @@ impl Ctx<'_> {
         let ino = quota_ino(k);
         let exp = self.qexpect(k, logical);
         let a = match self.bmap(ino, logical, Create::No)? {
-            Some(m) => m.addr,
+            Some(m) => m.ptr,
             None => {
                 let m = self
                     .bmap(ino, logical, Create::Meta)?
                     .ok_or(FsError::Corrupt)?;
-                self.new_block(m.addr, &exp, 0, |_| Ok(()))?;
-                m.addr
+                self.new_block(&m.ptr, &exp, 0, |_| Ok(()))?;
+                m.ptr
             }
         };
-        self.block_mut(a, &exp, |pl| {
+        self.block_mut(&a, &exp, |pl| {
             f(pl.get_mut(i * REC..(i + 1) * REC).ok_or(FsError::Corrupt)?);
             Ok(())
         })
@@ -371,15 +371,15 @@ impl Ctx<'_> {
                 let (lb, i) = ledger_pos(slot, id);
                 if let Some(m) = self.bmap(quota_ino(k), lb, Create::No)? {
                     let exp = self.qexpect(k, lb);
-                    let loc = self.loc(m.addr)?;
+                    let loc = self.unit(&m.ptr)?;
                     self.lock(self.block_key(&exp), Mode::Xw, loc)?;
                     // Read now (no copy): the fold usually finds it cached.
-                    self.block(m.addr, &exp)?;
+                    self.block(&m.ptr, &exp)?;
                     self.tx.qdelta.push((
                         (k, id),
                         super::cache::QDelta {
                             lb,
-                            addr: m.addr,
+                            addr: m.ptr,
                             i,
                             bytes,
                             inodes,
@@ -433,7 +433,7 @@ impl Ctx<'_> {
         let pending: Vec<_> = self.cache.qpending.iter().map(|(k, d)| (k.0, *d)).collect();
         for (k, d) in pending {
             let exp = self.qexpect(k, d.lb);
-            self.block_mut(d.addr, &exp, |pl| {
+            self.block_mut(&d.addr, &exp, |pl| {
                 let r = pl
                     .get_mut(d.i * REC..(d.i + 1) * REC)
                     .ok_or(FsError::Corrupt)?;
@@ -581,7 +581,7 @@ impl Fs {
                         .bmap(quota_ino(k), lb, Create::No)?
                         .ok_or(FsError::Corrupt)?;
                     let exp = c.qexpect(k, lb);
-                    let b = c.block(m.addr, &exp)?;
+                    let b = c.block(&m.ptr, &exp)?;
                     let mut v = Vec::new();
                     for i in 0..PER_BLOCK as usize {
                         if b.get(i * REC..(i + 1) * REC)

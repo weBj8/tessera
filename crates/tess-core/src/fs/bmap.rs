@@ -16,7 +16,7 @@ use tess_format::addr::{BlockPtr, DiskAddr, ptr_flags};
 use tess_format::block::BlockType;
 use tess_format::inode::{self, MAX_LEVELS, ptr_path, ptrs_per_ind, tail_ptr_count};
 
-use super::{Ctx, FsError, full_ptr, ind_ptrs};
+use super::{Ctx, FsError, ind_ptrs};
 
 /// Result of a mapping lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +59,7 @@ pub enum Create {
 enum Parent {
     Tail(usize),
     Ind {
-        addr: DiskAddr,
+        addr: BlockPtr,
         level: u8,
         first: u64,
         slot: usize,
@@ -97,7 +97,7 @@ impl Ctx<'_> {
                 slot,
             } => {
                 let exp = self.ind_expect(ino, gen_, level, first);
-                self.block_mut(addr, &exp, |pl| {
+                self.block_mut(&addr, &exp, |pl| {
                     let off = slot * BlockPtr::SIZE;
                     p.to_bytes(
                         pl.get_mut(off..off + BlockPtr::SIZE)
@@ -118,10 +118,10 @@ impl Ctx<'_> {
         level: u8,
         first: u64,
         init: &[BlockPtr],
-    ) -> Result<DiskAddr, FsError> {
-        let a = self.alloc_block()?;
+    ) -> Result<BlockPtr, FsError> {
+        let a = self.alloc_meta_ptr()?;
         let exp = self.ind_expect(ino, gen_, level, first);
-        self.new_block(a, &exp, level, |pl| {
+        self.new_block(&a, &exp, level, |pl| {
             for (i, p) in init.iter().enumerate() {
                 let off = i * BlockPtr::SIZE;
                 p.to_bytes(
@@ -152,7 +152,7 @@ impl Ctx<'_> {
         d.levels = level;
         d.nsub += u64::from(self.geo.subs_per_block());
         self.put_inode(ino, &d)?;
-        self.set_tail_ptr(ino, 0, &full_ptr(self.geo, a))?;
+        self.set_tail_ptr(ino, 0, &a)?;
         for i in 1..n {
             self.set_tail_ptr(ino, i, &BlockPtr::NULL)?;
         }
@@ -192,12 +192,12 @@ impl Ctx<'_> {
             }
             let slot = *path.get(depth).ok_or(FsError::Corrupt)?;
             let exp = self.ind_expect(ino, d.generation, level, first);
-            let pl = self.block(ptr.addr[0], &exp)?;
+            let pl = self.block(&ptr, &exp)?;
             let off = slot * BlockPtr::SIZE;
             let child =
                 BlockPtr::from_bytes(pl.get(off..off + BlockPtr::SIZE).ok_or(FsError::Corrupt)?)?;
             at = Parent::Ind {
-                addr: ptr.addr[0],
+                addr: ptr,
                 level,
                 first,
                 slot,
@@ -224,15 +224,16 @@ impl Ctx<'_> {
         first: u64,
     ) -> Result<BlockPtr, FsError> {
         let exp = self.ind_expect(ino, gen_, level, first);
-        let payload = self.block(p.addr[0], &exp)?.to_vec();
-        let a = self.alloc_block()?;
-        self.new_block(a, &exp, level, |pl| {
+        let payload = self.block(p, &exp)?.to_vec();
+        let a = self.alloc_meta_ptr()?;
+        self.new_block(&a, &exp, level, |pl| {
             pl.get_mut(..payload.len())
                 .ok_or(FsError::Corrupt)?
                 .copy_from_slice(&payload);
             Ok(())
         })?;
-        let np = full_ptr(self.geo, a);
+        let mut np = a;
+        np.birth = self.geo.snap_epoch;
         self.set_ptr(ino, gen_, at, &np)?;
         self.release_ptr(ino, p)?;
         Ok(np)
@@ -254,16 +255,16 @@ impl Ctx<'_> {
         let mut np = *p;
         if d.is_dir() {
             let exp = self.expect(BlockType::Dir, ino, d.generation, logical);
-            let (level, pl) = self.block_level(p.addr[0], &exp)?;
+            let (level, pl) = self.block_level(p, &exp)?;
             let payload = pl.to_vec();
-            let a = self.alloc_block()?;
-            self.new_block(a, &exp, level, |pl| {
+            let a = self.alloc_meta_ptr()?;
+            self.new_block(&a, &exp, level, |pl| {
                 pl.get_mut(..payload.len())
                     .ok_or(FsError::Corrupt)?
                     .copy_from_slice(&payload);
                 Ok(())
             })?;
-            np.addr[0] = a;
+            np.addr = a.addr;
         } else {
             let pool = self.data_pool(d);
             let n = self.data_copies(d);
@@ -302,7 +303,7 @@ impl Ctx<'_> {
             let per = self.per_ind();
             let child_span = span(per as u64, level - 1).ok_or(FsError::TooBig)?;
             let exp = self.ind_expect(ino, gen_, level, first);
-            let children = ind_ptrs(self.block(p.addr[0], &exp)?, per)?;
+            let children = ind_ptrs(self.block(p, &exp)?, per)?;
             for (j, c) in children.iter().enumerate() {
                 if !c.is_hole() {
                     n +=
@@ -358,19 +359,18 @@ impl Ctx<'_> {
                 if !alloc {
                     return Ok(None);
                 }
-                let a = self.new_ind(ino, d.generation, level, first, &[])?;
-                ptr = full_ptr(self.geo, a);
+                ptr = self.new_ind(ino, d.generation, level, first, &[])?;
                 self.set_ptr(ino, d.generation, at, &ptr)?;
                 self.add_nsub(ino, true)?;
             }
             let slot = *path.get(depth).ok_or(FsError::Corrupt)?;
             let exp = self.ind_expect(ino, d.generation, level, first);
-            let pl = self.block(ptr.addr[0], &exp)?;
+            let pl = self.block(&ptr, &exp)?;
             let off = slot * BlockPtr::SIZE;
             let child =
                 BlockPtr::from_bytes(pl.get(off..off + BlockPtr::SIZE).ok_or(FsError::Corrupt)?)?;
             at = Parent::Ind {
-                addr: ptr.addr[0],
+                addr: ptr,
                 level,
                 first,
                 slot,
@@ -482,12 +482,12 @@ impl Ctx<'_> {
             let level = d.levels - (depth as u8 - 1);
             let slot = *path.get(depth).ok_or(FsError::Corrupt)?;
             let exp = self.ind_expect(ino, d.generation, level, first);
-            let pl = self.block(ptr.addr[0], &exp)?;
+            let pl = self.block(&ptr, &exp)?;
             let off = slot * BlockPtr::SIZE;
             let child =
                 BlockPtr::from_bytes(pl.get(off..off + BlockPtr::SIZE).ok_or(FsError::Corrupt)?)?;
             at = Parent::Ind {
-                addr: ptr.addr[0],
+                addr: ptr,
                 level,
                 first,
                 slot,
@@ -622,7 +622,6 @@ impl Ctx<'_> {
         r: (u64, u64),
         budget: &mut u64,
     ) -> Result<bool, FsError> {
-        let a = p.addr[0];
         if level == 0 {
             if first < r.0 || first >= r.1 || *budget == 0 {
                 return Ok(false);
@@ -635,7 +634,7 @@ impl Ctx<'_> {
         let per = self.per_ind();
         let child_span = span(per as u64, level - 1).ok_or(FsError::TooBig)?;
         let exp = self.ind_expect(ino, gen_, level, first);
-        let children = ind_ptrs(self.block(a, &exp)?, per)?;
+        let children = ind_ptrs(self.block(p, &exp)?, per)?;
         let mut left = 0;
         for (j, c) in children.iter().enumerate() {
             if c.is_hole() {
@@ -643,7 +642,7 @@ impl Ctx<'_> {
             }
             let cf = first + j as u64 * child_span;
             let at = Parent::Ind {
-                addr: a,
+                addr: *p,
                 level,
                 first,
                 slot: j,
@@ -671,7 +670,7 @@ impl Ctx<'_> {
         if left > 0 {
             return Ok(false);
         }
-        self.release(ino, a, p.birth)?;
+        self.release_ptr(ino, p)?;
         self.add_nsub(ino, false)?;
         Ok(true)
     }
@@ -756,7 +755,7 @@ impl Ctx<'_> {
         let per = self.per_ind();
         let child_span = span(per as u64, level - 1).ok_or(FsError::Corrupt)?;
         let exp = self.ind_expect(ino, gen_, level, first);
-        let children = ind_ptrs(self.block(a, &exp)?, per)?;
+        let children = ind_ptrs(self.block(p, &exp)?, per)?;
         for (j, c) in children.iter().enumerate() {
             let cf = first + j as u64 * child_span;
             if c.is_hole() || cf.saturating_add(child_span) <= from {
@@ -774,8 +773,8 @@ impl Ctx<'_> {
     pub(crate) fn block_refs(&mut self, ino: u64) -> Result<Vec<(DiskAddr, u8)>, FsError> {
         let d = self.inode(ino)?;
         let mut out = Vec::new();
-        if !d.xattr_blk.is_hole() {
-            out.push((d.xattr_blk.addr[0], 0));
+        for (_, a) in d.xattr_blk.replicas() {
+            out.push((*a, 0));
         }
         if d.flags & inode::iflags::INLINE_DATA != 0 {
             return Ok(out);
@@ -813,14 +812,13 @@ impl Ctx<'_> {
         for (_, a) in p.replicas() {
             out.push((*a, level));
         }
-        let a = p.addr[0];
         if level == 0 {
             return Ok(());
         }
         let per = self.per_ind();
         let child_span = span(per as u64, level - 1).ok_or(FsError::Corrupt)?;
         let exp = self.ind_expect(ino, gen_, level, first);
-        let children = ind_ptrs(self.block(a, &exp)?, per)?;
+        let children = ind_ptrs(self.block(p, &exp)?, per)?;
         // A missing block does not stop the walk: every read it can see
         // is queued at once (fsck walks trees bigger than the cache).
         let mut missing = false;
@@ -858,15 +856,7 @@ impl Ctx<'_> {
             let rec = self.rec(ino)?;
             let p = inode::tail_ptr(rec, d.xattr_len, i)?;
             if !p.is_hole() {
-                self.mapped_tree(
-                    ino,
-                    d.generation,
-                    p.addr[0],
-                    d.levels,
-                    first,
-                    (from, to),
-                    &mut out,
-                )?;
+                self.mapped_tree(ino, d.generation, &p, d.levels, first, (from, to), &mut out)?;
             }
         }
         Ok(out)
@@ -877,7 +867,7 @@ impl Ctx<'_> {
         &mut self,
         ino: u64,
         gen_: u32,
-        a: DiskAddr,
+        a: &BlockPtr,
         level: u8,
         first: u64,
         range: (u64, u64),
@@ -898,8 +888,176 @@ impl Ctx<'_> {
             if c.is_hole() || cf >= range.1 || cf.saturating_add(child_span) <= range.0 {
                 continue;
             }
-            self.mapped_tree(ino, gen_, c.addr[0], level - 1, cf, range, out)?;
+            self.mapped_tree(ino, gen_, c, level - 1, cf, range, out)?;
         }
         Ok(())
+    }
+
+    /// Repair the metadata copies of `ino` on disk `disk` (§14.2): every
+    /// copy there of its metadata blocks (indirect blocks, its xattr
+    /// block, and the data blocks of directories, symlinks and system
+    /// files) is rewritten from another copy, and blocks with fewer than
+    /// the file system's metadata copies (written while a disk was down)
+    /// get the missing ones. The caller holds the barrier in `XW`: nobody
+    /// else writes metadata meanwhile. Returns the copies queued.
+    pub(crate) fn repair_meta_of(&mut self, ino: u64, disk: u32) -> Result<u64, FsError> {
+        let d = match self.inode(ino) {
+            Err(FsError::Stale) => return Ok(0),
+            r => r?,
+        };
+        let mut n = 0;
+        if !d.xattr_blk.is_hole() {
+            let np = self.fix_meta_copies(&d.xattr_blk, disk, true, &mut n)?;
+            if np != d.xattr_blk {
+                let mut d2 = self.inode(ino)?;
+                d2.xattr_blk = np;
+                self.put_inode(ino, &d2)?;
+            }
+        }
+        if d.flags & inode::iflags::INLINE_DATA != 0 {
+            return Ok(n);
+        }
+        let meta_leaf = d.is_dir()
+            || d.mode & tess_format::inode::mode::S_IFMT == tess_format::inode::mode::S_IFLNK
+            || ino < super::geo::sysino::FIRST_USER;
+        let per = self.per_ind() as u64;
+        let tail = tail_ptr_count(self.geo.inode_size, d.xattr_len);
+        let top_span = span(per, d.levels).ok_or(FsError::Corrupt)?;
+        for i in 0..tail {
+            let rec = self.rec(ino)?;
+            let p = inode::tail_ptr(rec, d.xattr_len, i)?;
+            if p.is_hole() {
+                continue;
+            }
+            let (gen_, levels) = (d.generation, d.levels);
+            let np = self.repair_tree(
+                ino,
+                gen_,
+                &p,
+                levels,
+                i as u64 * top_span,
+                disk,
+                meta_leaf,
+                &mut n,
+            )?;
+            if np != p {
+                self.set_ptr(ino, gen_, Parent::Tail(i), &np)?;
+            }
+        }
+        Ok(n)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn repair_tree(
+        &mut self,
+        ino: u64,
+        gen_: u32,
+        p: &BlockPtr,
+        level: u8,
+        first: u64,
+        disk: u32,
+        meta_leaf: bool,
+        n: &mut u64,
+    ) -> Result<BlockPtr, FsError> {
+        if level == 0 {
+            // The descriptor names these blocks (with their copies): they
+            // keep theirs (made at mkfs).
+            use super::geo::sysino;
+            let named = matches!(ino, sysino::DISKTAB | sysino::POOLTAB | sysino::JNLTAB)
+                || (ino == sysino::INODE_FILE && first == 0);
+            return if meta_leaf {
+                self.fix_meta_copies(p, disk, !named, n)
+            } else {
+                Ok(*p)
+            };
+        }
+        let np = self.fix_meta_copies(p, disk, true, n)?;
+        let per = self.per_ind();
+        let child_span = span(per as u64, level - 1).ok_or(FsError::Corrupt)?;
+        let exp = self.ind_expect(ino, gen_, level, first);
+        let children = ind_ptrs(self.block(&np, &exp)?, per)?;
+        for (j, c) in children.iter().enumerate() {
+            if c.is_hole() {
+                continue;
+            }
+            let cf = first + j as u64 * child_span;
+            let nc = self.repair_tree(ino, gen_, c, level - 1, cf, disk, meta_leaf, n)?;
+            if nc != *c {
+                let at = Parent::Ind {
+                    addr: np,
+                    level,
+                    first,
+                    slot: j,
+                };
+                self.set_ptr(ino, gen_, at, &nc)?;
+            }
+        }
+        Ok(np)
+    }
+
+    /// Metadata block `p`: queue rewrites of its copies on `disk` from
+    /// another copy, and (with `add`) add the copies it lacks; returns its
+    /// pointer (changed if copies were added).
+    fn fix_meta_copies(
+        &mut self,
+        p: &BlockPtr,
+        disk: u32,
+        add: bool,
+        n: &mut u64,
+    ) -> Result<BlockPtr, FsError> {
+        let bs = self.geo.block_size() as u64;
+        let Some(good) = p.replicas().map(|(_, a)| *a).find(|a| a.disk != disk) else {
+            // No other copy to read: nothing to rewrite from.
+            return Ok(*p);
+        };
+        let from = self.loc(good)?;
+        let on: Vec<DiskAddr> = p
+            .replicas()
+            .map(|(_, a)| *a)
+            .filter(|a| a.disk == disk)
+            .collect();
+        for a in on {
+            let to = self.loc(a)?;
+            self.tx.copy.push(super::cache::Copy {
+                from,
+                from_alt: super::cache::Alts::NONE,
+                to,
+                alt: super::cache::Alts::NONE,
+                len: bs,
+            });
+            *n += 1;
+        }
+        let mut np = *p;
+        while add && np.replicas().count() < usize::from(self.geo.repl_meta) {
+            let Some(slot) = np.addr.iter().position(|a| a.is_null()) else {
+                break;
+            };
+            let fgs: Vec<u32> = np
+                .replicas()
+                .filter_map(|(_, x)| self.geo.disk(x.disk).ok().map(|d| d.fg))
+                .collect();
+            let to = match self.alloc_avoiding(super::geo::Use::Meta, &fgs, true) {
+                Ok(a) => a,
+                Err(FsError::NoSpace) => break,
+                Err(e) => return Err(e),
+            };
+            let tl = self.loc(to)?;
+            self.tx.copy.push(super::cache::Copy {
+                from,
+                from_alt: super::cache::Alts::NONE,
+                to: tl,
+                alt: super::cache::Alts::NONE,
+                len: bs,
+            });
+            if let Some(s) = np.addr.get_mut(slot) {
+                *s = to;
+            }
+            *n += 1;
+        }
+        if np != *p {
+            // Later writes of its cached unit go to every copy.
+            self.unit(&np)?;
+        }
+        Ok(np)
     }
 }

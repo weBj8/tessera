@@ -378,6 +378,9 @@ pub struct Mkfs {
     /// files' default and the most any file may have (fixed).
     pub data_copies: u8,
     pub max_data_copies: u8,
+    /// Copies of each metadata block (§10.6, GPFS `-m`/`-M`).
+    pub meta_copies: u8,
+    pub max_meta_copies: u8,
     /// Sorted by `(disk.index, disk.member)` as in [`MountPrepare`];
     /// every disk must carry a free label of `cluster_id`, or with
     /// `force`, any label of its NSD in `cluster_id`.

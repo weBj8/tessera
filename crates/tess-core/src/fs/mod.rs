@@ -299,9 +299,26 @@ impl Ctx<'_> {
         Ok(r)
     }
 
+    /// The cache unit of metadata block `p` (its first copy), with its
+    /// other copies recorded for reads and writes (§10.6).
+    pub fn unit(&mut self, p: &BlockPtr) -> Result<Loc, FsError> {
+        let (loc, alt) = self.locs(p)?;
+        self.cache.set_alts(loc, alt);
+        Ok(loc)
+    }
+
+    /// The cache unit at byte `at` of metadata block `p` (a subblock
+    /// unit: inode records, shadow records), with its other copies.
+    pub fn sub_unit(&mut self, p: &BlockPtr, at: u64) -> Result<Loc, FsError> {
+        let (loc, alt) = self.locs(p)?;
+        let l = Loc::new(loc.disk, loc.off + at);
+        self.cache.set_alts(l, alt.shifted(at));
+        Ok(l)
+    }
+
     /// Payload of a verified metadata block.
-    pub fn block(&mut self, a: DiskAddr, exp: &Expect) -> Result<&[u8], FsError> {
-        let loc = self.loc(a)?;
+    pub fn block(&mut self, a: &BlockPtr, exp: &Expect) -> Result<&[u8], FsError> {
+        let loc = self.unit(a)?;
         self.lock(self.block_key(exp), Mode::Ro, loc)?;
         let bs = self.geo.block_size();
         self.verify(loc, exp)?;
@@ -313,7 +330,7 @@ impl Ctx<'_> {
     /// Modify the payload of a verified metadata block and reseal it.
     pub fn block_mut<R>(
         &mut self,
-        a: DiskAddr,
+        a: &BlockPtr,
         exp: &Expect,
         f: impl FnOnce(&mut [u8]) -> Result<R, FsError>,
     ) -> Result<R, FsError> {
@@ -323,14 +340,14 @@ impl Ctx<'_> {
     /// Like [`Self::block_mut`], with access to the header (e.g. `level`).
     pub fn block_mut_hdr<R>(
         &mut self,
-        a: DiskAddr,
+        a: &BlockPtr,
         exp: &Expect,
         f: impl FnOnce(&mut BlockHeader, &mut [u8]) -> Result<R, FsError>,
     ) -> Result<R, FsError> {
         if self.view.is_some() {
             return Err(FsError::Perm);
         }
-        let loc = self.loc(a)?;
+        let loc = self.unit(a)?;
         self.lock(self.block_key(exp), Mode::Xw, loc)?;
         let bs = self.geo.block_size();
         let (mut hdr, trailer) = self.verify(loc, exp)?;
@@ -346,8 +363,8 @@ impl Ctx<'_> {
     }
 
     /// Header level and payload of a verified metadata block.
-    pub fn block_level(&mut self, a: DiskAddr, exp: &Expect) -> Result<(u8, &[u8]), FsError> {
-        let loc = self.loc(a)?;
+    pub fn block_level(&mut self, a: &BlockPtr, exp: &Expect) -> Result<(u8, &[u8]), FsError> {
+        let loc = self.unit(a)?;
         self.lock(self.block_key(exp), Mode::Ro, loc)?;
         let bs = self.geo.block_size();
         let (hdr, _) = self.verify(loc, exp)?;
@@ -360,7 +377,7 @@ impl Ctx<'_> {
     /// fill the zeroed payload, and seal it.
     pub fn new_block(
         &mut self,
-        a: DiskAddr,
+        a: &BlockPtr,
         exp: &Expect,
         level: u8,
         f: impl FnOnce(&mut [u8]) -> Result<(), FsError>,
@@ -368,7 +385,7 @@ impl Ctx<'_> {
         if self.view.is_some() {
             return Err(FsError::Perm);
         }
-        let loc = self.loc(a)?;
+        let loc = self.unit(a)?;
         self.lock(self.block_key(exp), Mode::Xw, loc)?;
         let bs = self.geo.block_size();
         let mut hdr = BlockHeader::new(
@@ -412,7 +429,7 @@ impl Ctx<'_> {
             let a = self
                 .bmap(sysino::INODE_FILE, lb, Create::No)?
                 .ok_or(FsError::Stale)?
-                .addr;
+                .ptr;
             if !self.ifile_changed && self.view.is_none() {
                 self.cache.ifile.insert(lb, a);
             }
@@ -420,11 +437,12 @@ impl Ctx<'_> {
         };
         let byte = (ino % ipb) * isz;
         let sub = self.geo.sub_size();
-        let base = self.geo.byte_off(block)?;
-        Ok((
-            Loc::new(block.disk, base + byte / sub * sub),
-            (byte % sub) as usize,
-        ))
+        let (base, alt) = self.locs(&block)?;
+        let at = byte / sub * sub;
+        let loc = Loc::new(base.disk, base.off + at);
+        // The record's subblock unit has the inode file block's copies.
+        self.cache.set_alts(loc, alt.shifted(at));
+        Ok((loc, (byte % sub) as usize))
     }
 
     /// The record of `ino` (as the snapshot being viewed sees it, §15.1).
@@ -532,20 +550,25 @@ impl Ctx<'_> {
 
     /// Location of a block's first copy and its other copies (§10.6).
     pub fn locs(&self, p: &BlockPtr) -> Result<(Loc, Alts), FsError> {
-        let mut first = None;
-        let mut alt = Alts::NONE;
-        let mut k = 0;
-        for (_, a) in p.replicas() {
-            let l = self.loc(*a)?;
-            if first.is_none() {
-                first = Some(l);
-            } else if let Some(s) = alt.0.get_mut(k) {
-                *s = l;
-                k += 1;
-            }
-        }
-        Ok((first.ok_or(FsError::Corrupt)?, alt))
+        ptr_locs(self.geo, p)
     }
+}
+
+/// Location of block `p`'s first copy and its other copies (§10.6).
+pub fn ptr_locs(geo: &Geometry, p: &BlockPtr) -> Result<(Loc, Alts), FsError> {
+    let mut first = None;
+    let mut alt = Alts::NONE;
+    let mut k = 0;
+    for (_, a) in p.replicas() {
+        let l = Loc::new(a.disk, geo.byte_off(*a)?);
+        if first.is_none() {
+            first = Some(l);
+        } else if let Some(s) = alt.0.get_mut(k) {
+            *s = l;
+            k += 1;
+        }
+    }
+    Ok((first.ok_or(FsError::Corrupt)?, alt))
 }
 
 /// A single-replica pointer to a full block.

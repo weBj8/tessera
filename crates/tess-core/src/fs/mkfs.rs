@@ -31,7 +31,7 @@ use super::bmap::ind_logical;
 use super::cache::{Alts, Loc};
 use super::geo::{Disk, Geometry, MAX_LOG_SLOTS, MAX_POOLS, sysino};
 use super::ops::DESC_SLOT_B;
-use super::{FsError, IoReq, full_ptr};
+use super::{FsError, IoReq, copies_ptr, full_ptr};
 
 /// Size of the descriptor area at the start of every data area.
 pub const DESC_AREA: u64 = 1 << 20;
@@ -145,8 +145,9 @@ impl MkfsDisk {
 
 struct Builder {
     geo: Geometry,
-    /// Disk that takes the file system's own metadata at mkfs.
-    meta_disk: u32,
+    /// The disks of each metadata copy (copy `i` on `copy_disks[i]`, each
+    /// of another failure group; §10.6).
+    copy_disks: Vec<u32>,
     /// Next free block per disk (sequential allocation).
     next: Vec<u64>,
     /// Allocated blocks per disk.
@@ -173,11 +174,182 @@ impl Builder {
         Ok(Loc::new(a.disk, self.geo.byte_off(a)?))
     }
 
+    /// `n` consecutive metadata blocks with every copy: copy `i` of block
+    /// `k` is block `k` of the run on `copy_disks[i]`.
+    fn alloc_meta_run(&mut self, n: u64) -> Result<Vec<BlockPtr>, FsError> {
+        let mut runs = Vec::new();
+        for d in self.copy_disks.clone() {
+            runs.push(self.alloc(d, n)?);
+        }
+        let sub = u64::from(self.geo.subs_per_block());
+        Ok((0..n)
+            .map(|k| {
+                let a: Vec<DiskAddr> = runs
+                    .iter()
+                    .map(|r| DiskAddr::new(r.disk, r.sub + k * sub))
+                    .collect();
+                copies_ptr(&self.geo, &a)
+            })
+            .collect())
+    }
+
+    /// The allocation map segments' blocks, one file per pool: one slot
+    /// per (disk, region, segment), in the order of
+    /// `Geometry::seg_logical`.
+    #[inline(never)]
+    #[allow(clippy::type_complexity)]
+    fn alloc_maps(
+        &mut self,
+        n_pools: usize,
+        n_regions: u32,
+    ) -> Result<Vec<Vec<Option<(BlockPtr, SegmentInfo)>>>, FsError> {
+        let b = self;
+        let sub_shift = b.geo.sub_shift;
+        let cap = b.geo.seg_capacity();
+        let mut amaps: Vec<Vec<Option<(BlockPtr, SegmentInfo)>>> = alloc::vec![Vec::new(); n_pools];
+        for d in b.geo.disks.clone() {
+            let segs = b.geo.segs_per_region(&d);
+            for r in 0..n_regions {
+                let (first, end) = b.geo.region_blocks(&d, r);
+                for k in 0..segs {
+                    let sf = first + k * cap;
+                    let (map, logical) = b.geo.seg_logical(r, d.index, k)?;
+                    let v = amaps
+                        .get_mut((map - sysino::ALLOC_MAP) as usize)
+                        .ok_or(FsError::Corrupt)?;
+                    if v.len() as u64 != logical {
+                        return Err(FsError::Corrupt);
+                    }
+                    v.push(if sf < end {
+                        let a = b.alloc_meta()?;
+                        Some((
+                            a,
+                            SegmentInfo {
+                                region: r,
+                                disk: d.index,
+                                first_block: sf,
+                                n_blocks: (end - sf).min(cap) as u32,
+                                sub_shift,
+                            },
+                        ))
+                    } else {
+                        None
+                    });
+                }
+            }
+        }
+        Ok(amaps)
+    }
+
+    /// The journal blocks of every log slot: each copy on its own failure
+    /// group like other metadata, or with one copy the slots spread over
+    /// the metadata disks.
+    #[inline(never)]
+    fn journals(
+        &mut self,
+        slots: u32,
+        jblocks: u64,
+        meta_disks: &[u32],
+    ) -> Result<Vec<Vec<Option<BlockPtr>>>, FsError> {
+        let mut journals = Vec::new();
+        let sub_shift = self.geo.sub_shift;
+        for s in 0..slots {
+            let blocks: Vec<Option<BlockPtr>> = if self.copy_disks.len() > 1 {
+                self.alloc_meta_run(jblocks)?
+                    .into_iter()
+                    .map(Some)
+                    .collect()
+            } else {
+                let disk = *meta_disks
+                    .get(s as usize % meta_disks.len())
+                    .ok_or(FsError::Inval)?;
+                let a = self.alloc(disk, jblocks)?;
+                (0..jblocks)
+                    .map(|i| {
+                        Some(full_ptr(
+                            &self.geo,
+                            DiskAddr::new(disk, a.sub + (i << sub_shift)),
+                        ))
+                    })
+                    .collect()
+            };
+            journals.push(blocks);
+        }
+        Ok(journals)
+    }
+
+    /// The allocation map segments, with every block allocated so far.
+    #[inline(never)]
+    fn segments(&mut self, amaps: &[Vec<Option<(BlockPtr, SegmentInfo)>>]) -> Result<(), FsError> {
+        let used = self.used.clone();
+        for (i, v) in amaps.iter().enumerate() {
+            let map = sysino::ALLOC_MAP + i as u64;
+            for (logical, x) in v.iter().enumerate() {
+                let Some((a, info)) = *x else { continue };
+                let ranges = used
+                    .get((info.disk - 1) as usize)
+                    .cloned()
+                    .unwrap_or_default();
+                let s = self.geo.subs_per_block();
+                self.meta(a, BlockType::Alloc, map, logical as u64, 0, |pl| {
+                    let mut seg = Segment::init(pl, info)?;
+                    let (lo, hi) = (
+                        info.first_block,
+                        info.first_block + u64::from(info.n_blocks),
+                    );
+                    for (f, e) in ranges {
+                        for blk in f.max(lo)..e.min(hi) {
+                            seg.set_range((blk - lo) as u32, 0, s, true, false)?;
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The inode file blocks, with every system inode record.
+    #[inline(never)]
+    fn ifile_blocks(&mut self, ifile: &[Option<BlockPtr>]) -> Result<(), FsError> {
+        let isz = self.geo.inode_size;
+        let ipb = self.geo.inodes_per_block();
+        let inodes = core::mem::take(&mut self.inodes);
+        for (lb, a) in ifile.iter().enumerate() {
+            let Some(a) = a else { continue };
+            let mut blk = vec![0u8; self.geo.block_size()];
+            for (ino, (d, tails)) in inodes.range(lb as u64 * ipb..(lb as u64 + 1) * ipb) {
+                let off = ((ino % ipb) as usize) * isz;
+                let rec = blk.get_mut(off..off + isz).ok_or(FsError::Corrupt)?;
+                for (i, t) in tails.iter().enumerate() {
+                    inode::set_tail_ptr(rec, 0, i, t)?;
+                }
+                inode::write_record(rec, *ino, d)?;
+            }
+            self.put_unit(a, blk)?;
+        }
+        Ok(())
+    }
+
+    /// One metadata block with every copy.
+    fn alloc_meta(&mut self) -> Result<BlockPtr, FsError> {
+        self.alloc_meta_run(1)?.pop().ok_or(FsError::Corrupt)
+    }
+
+    /// Put unit `data` at every copy of `p`.
+    fn put_unit(&mut self, p: &BlockPtr, data: Vec<u8>) -> Result<(), FsError> {
+        for (_, a) in p.replicas() {
+            let loc = self.loc(*a)?;
+            self.units.insert(loc, data.clone());
+        }
+        Ok(())
+    }
+
     /// A sealed metadata block.
     #[inline(never)]
     fn meta(
         &mut self,
-        a: DiskAddr,
+        a: BlockPtr,
         t: BlockType,
         owner: u64,
         logical: u64,
@@ -191,9 +363,7 @@ impl Builder {
         f(b.get_mut(block::payload_range(bs)?)
             .ok_or(FsError::Corrupt)?)?;
         block::seal(&mut b, &hdr, &BlockTrailer::default())?;
-        let loc = self.loc(a)?;
-        self.units.insert(loc, b);
-        Ok(())
+        self.put_unit(&a, b)
     }
 
     /// Register a system inode whose data blocks are `blocks` (in logical
@@ -203,14 +373,14 @@ impl Builder {
         &mut self,
         ino: u64,
         mut d: DiskInode,
-        blocks: &[Option<DiskAddr>],
+        blocks: &[Option<BlockPtr>],
     ) -> Result<(), FsError> {
         let bs = self.geo.block_size();
         let isz = self.geo.inode_size;
         let tail = tail_ptr_count(isz, 0);
         let per = ptrs_per_ind(bs);
         let s = u64::from(self.geo.subs_per_block());
-        let ptr = |a: &Option<DiskAddr>, g: &Geometry| a.map_or(BlockPtr::NULL, |a| full_ptr(g, a));
+        let ptr = |a: &Option<BlockPtr>, _: &Geometry| a.unwrap_or(BlockPtr::NULL);
         d.nsub = blocks.iter().flatten().count() as u64 * s;
         let mut tails = vec![BlockPtr::NULL; tail];
         if blocks.len() <= tail {
@@ -221,7 +391,7 @@ impl Builder {
         } else if blocks.len() <= tail * per {
             d.levels = 1;
             for (i, chunk) in blocks.chunks(per).enumerate() {
-                let a = self.alloc(self.meta_disk, 1)?;
+                let a = self.alloc_meta()?;
                 d.nsub += s;
                 let ptrs: Vec<BlockPtr> = chunk.iter().map(|b| ptr(b, &self.geo)).collect();
                 self.meta(
@@ -241,7 +411,7 @@ impl Builder {
                         Ok(())
                     },
                 )?;
-                *tails.get_mut(i).ok_or(FsError::TooBig)? = full_ptr(&self.geo, a);
+                *tails.get_mut(i).ok_or(FsError::TooBig)? = a;
             }
         } else {
             return Err(FsError::TooBig);
@@ -286,8 +456,6 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
         || !r.contains(&p.max_repl_data)
         || p.repl_meta > p.max_repl_meta
         || p.repl_data > p.max_repl_data
-        // Metadata copies in the block map are not implemented yet (G22).
-        || p.repl_meta != 1
     {
         return Err(FsError::Inval);
     }
@@ -318,17 +486,15 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
     {
         return Err(FsError::Inval);
     }
-    let meta_disk = disks
-        .iter()
-        .position(|d| d.pool == 0 && d.usage != DiskUsage::DataOnly)
-        .ok_or(FsError::Inval)? as u32
-        + 1;
     let meta_disks: Vec<u32> = disks
         .iter()
         .enumerate()
         .filter(|(_, d)| d.pool == 0 && d.usage != DiskUsage::DataOnly)
         .map(|(i, _)| i as u32 + 1)
         .collect();
+    if meta_disks.is_empty() {
+        return Err(FsError::Inval);
+    }
     if !sub_size.is_multiple_of(u64::from(p.inode_size)) {
         // Inode records are cached and journaled per subblock, so a record
         // must never straddle two subblocks.
@@ -345,7 +511,7 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
         n_ino_regions: p.n_ino_regions,
         log_slots: p.log_slots,
         hash_salt: p.hash_salt,
-        ifile_root: DiskAddr::NULL,
+        ifile_root: BlockPtr::NULL,
         disks: disks
             .iter()
             .enumerate()
@@ -377,9 +543,38 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
         snap_cow: 0,
         snaps: Vec::new(),
     };
+    build(p, disks, geo, &meta_disks, n_pools, bs)
+}
+
+/// The second half of [`mkfs`] (kept apart: kernel stack frames).
+#[inline(never)]
+fn build(
+    p: &MkfsParams,
+    disks: &[MkfsDisk],
+    geo: Geometry,
+    meta_disks: &[u32],
+    n_pools: usize,
+    bs: u64,
+) -> Result<Vec<IoReq>, FsError> {
     let reserve = DESC_AREA.div_ceil(bs);
+    // Metadata copies on disks of different failure groups: the first
+    // metadata disk, then the next one of each new failure group.
+    let mut copy_disks: Vec<u32> = Vec::new();
+    for d in meta_disks {
+        let fg = disks.get(*d as usize - 1).map_or(0, |x| x.fg);
+        let taken = copy_disks
+            .iter()
+            .any(|c| disks.get(*c as usize - 1).map_or(0, |x| x.fg) == fg);
+        if !taken && copy_disks.len() < usize::from(p.repl_meta) {
+            copy_disks.push(*d);
+        }
+    }
+    // As many failure groups as metadata copies (GPFS refuses too).
+    if copy_disks.len() < usize::from(p.repl_meta) {
+        return Err(FsError::Inval);
+    }
     let mut b = Builder {
-        meta_disk,
+        copy_disks,
         next: vec![reserve; disks.len()],
         used: disks.iter().map(|_| vec![(0, reserve)]).collect(),
         geo,
@@ -390,7 +585,6 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
         sec: (p.now_ns / 1_000_000_000) as i64,
         nsec: (p.now_ns % 1_000_000_000) as u32,
     };
-    let reg = mode::S_IFREG;
 
     // Inode file blocks for every system inode.
     let ipb = b.geo.inodes_per_block();
@@ -411,108 +605,177 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
     sys.extend((0..n_pools as u64).map(|i| sysino::ALLOC_MAP + i));
     sys.extend((0..u64::from(p.log_slots)).map(|s| sysino::JOURNAL_BASE + s));
     let ifile_len = sys.iter().map(|i| i / ipb).max().unwrap_or(0) + 1;
-    let mut ifile: Vec<Option<DiskAddr>> = vec![None; ifile_len as usize];
+    let mut ifile: Vec<Option<BlockPtr>> = vec![None; ifile_len as usize];
     for i in &sys {
         let slot = ifile.get_mut((i / ipb) as usize).ok_or(FsError::Corrupt)?;
         if slot.is_none() {
-            *slot = Some(b.alloc(b.meta_disk, 1)?);
+            *slot = Some(b.alloc_meta()?);
         }
     }
     b.geo.ifile_root = ifile.first().copied().flatten().ok_or(FsError::Corrupt)?;
 
-    let disktab = b.alloc(b.meta_disk, 1)?;
-    let pooltab = b.alloc(b.meta_disk, 1)?;
-    let jnltab = b.alloc(b.meta_disk, 1)?;
-    let fsettab = b.alloc(b.meta_disk, 1)?;
-    let snaptab = b.alloc(b.meta_disk, 1)?;
-    let root = b.alloc(b.meta_disk, 1)?;
+    let disktab = b.alloc_meta()?;
+    let pooltab = b.alloc_meta()?;
+    let jnltab = b.alloc_meta()?;
+    let fsettab = b.alloc_meta()?;
+    let snaptab = b.alloc_meta()?;
+    let root = b.alloc_meta()?;
     let mut inomap = Vec::new();
     for _ in 0..p.n_ino_regions {
-        inomap.push(Some(b.alloc(b.meta_disk, 1)?));
+        inomap.push(Some(b.alloc_meta()?));
     }
-    // Block alloc maps, one file per pool: one slot per (disk, region,
-    // segment), in the order of `Geometry::seg_logical`.
-    let cap = b.geo.seg_capacity();
-    let mut amaps: Vec<Vec<Option<(DiskAddr, SegmentInfo)>>> = vec![Vec::new(); n_pools];
-    for d in b.geo.disks.clone() {
-        let segs = b.geo.segs_per_region(&d);
-        for r in 0..p.n_regions {
-            let (first, end) = b.geo.region_blocks(&d, r);
-            for k in 0..segs {
-                let sf = first + k * cap;
-                let (map, logical) = b.geo.seg_logical(r, d.index, k)?;
-                let v = amaps
-                    .get_mut((map - sysino::ALLOC_MAP) as usize)
-                    .ok_or(FsError::Corrupt)?;
-                if v.len() as u64 != logical {
-                    return Err(FsError::Corrupt);
-                }
-                v.push(if sf < end {
-                    let a = b.alloc(b.meta_disk, 1)?;
-                    Some((
-                        a,
-                        SegmentInfo {
-                            region: r,
-                            disk: d.index,
-                            first_block: sf,
-                            n_blocks: (end - sf).min(cap) as u32,
-                            sub_shift: p.sub_shift,
-                        },
-                    ))
-                } else {
-                    None
-                });
-            }
-        }
-    }
+    // Block alloc maps, one file per pool.
+    let amaps = b.alloc_maps(n_pools, p.n_regions)?;
     // Journals.
     let jblocks = p.journal_bytes / bs;
     if jblocks == 0 {
         return Err(FsError::Inval);
     }
-    let mut journals = Vec::new();
-    for s in 0..p.log_slots {
-        let disk = *meta_disks
-            .get(s as usize % meta_disks.len())
-            .ok_or(FsError::Inval)?;
-        let a = b.alloc(disk, jblocks)?;
-        let blocks: Vec<Option<DiskAddr>> = (0..jblocks)
-            .map(|i| Some(DiskAddr::new(disk, a.sub + (i << p.sub_shift))))
-            .collect();
-        journals.push(blocks);
-    }
+    let journals = b.journals(p.log_slots, jblocks, meta_disks)?;
 
     // System inodes (indirect blocks are allocated here, before the alloc
     // map bitmaps are filled).
-    b.file(sysino::INODE_FILE, sys_inode(reg, now), &ifile)?;
+    let t = SysBlocks {
+        disktab,
+        pooltab,
+        jnltab,
+        fsettab,
+        snaptab,
+        root,
+    };
+    sys_files(&mut b, now, &t, &ifile, &inomap, &amaps, &journals)?;
+
+    // Metadata blocks.
+    sys_blocks(&mut b, p, disks, &t, &inomap, &sys)?;
+    // Alloc map segments, now that every allocation is known.
+    b.segments(&amaps)?;
+    // Inode file blocks with every system inode record.
+    b.ifile_blocks(&ifile)?;
+
+    let tables = Tables {
+        jnltab,
+        disktab,
+        pooltab,
+    };
+    let dblock = descriptor(p, disks, &b.geo, &tables)?;
+
+    let mut out = Vec::new();
+    for blocks in &journals {
+        for p in blocks.iter().flatten() {
+            for (_, a) in p.replicas() {
+                out.push(IoReq::Zero {
+                    loc: b.loc(*a)?,
+                    len: bs,
+                    alt: Alts::NONE,
+                });
+            }
+        }
+    }
+    for (loc, data) in core::mem::take(&mut b.units) {
+        out.push(IoReq::Write {
+            loc,
+            data,
+            alt: Alts::NONE,
+        });
+    }
+    for d in b.geo.disks.iter().take(Geometry::desc_set(disks.len())) {
+        out.push(IoReq::Write {
+            loc: Loc::new(d.index, d.data_start),
+            data: dblock.clone(),
+            alt: Alts::NONE,
+        });
+        out.push(IoReq::Zero {
+            loc: Loc::new(d.index, d.data_start + DESC_SLOT_B),
+            len: DESC_BLOCK_SIZE as u64,
+            alt: Alts::NONE,
+        });
+    }
+    labels(disks, p.fs_id, &mut out)?;
+    Ok(out)
+}
+
+/// Register the system inodes of a new file system (kept out of [`mkfs`]:
+/// each record is large, kernel stack frames are small).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sys_files(
+    b: &mut Builder,
+    now: Ts,
+    t: &SysBlocks,
+    ifile: &[Option<BlockPtr>],
+    inomap: &[Option<BlockPtr>],
+    amaps: &[Vec<Option<(BlockPtr, SegmentInfo)>>],
+    journals: &[Vec<Option<BlockPtr>>],
+) -> Result<(), FsError> {
+    let reg = mode::S_IFREG;
+    b.file(sysino::INODE_FILE, sys_inode(reg, now), ifile)?;
     let mut rd = sys_inode(mode::S_IFDIR | 0o755, now);
     rd.nlink = 2;
     rd.parent_hint = sysino::ROOT;
     rd.flags = iflags::DIR_HASHED;
-    b.file(sysino::ROOT, rd, &[Some(root)])?;
-    b.file(sysino::DISKTAB, sys_inode(reg, now), &[Some(disktab)])?;
-    b.file(sysino::POOLTAB, sys_inode(reg, now), &[Some(pooltab)])?;
-    b.file(sysino::JNLTAB, sys_inode(reg, now), &[Some(jnltab)])?;
-    b.file(sysino::FSETTAB, sys_inode(reg, now), &[Some(fsettab)])?;
-    b.file(sysino::SNAPTAB, sys_inode(reg, now), &[Some(snaptab)])?;
-    // Shadow inode files of the snapshot slots start empty (§15.1).
-    for s in 0..u64::from(super::geo::MAX_SNAPS) {
-        b.file(sysino::SNAP_BASE + s, sys_inode(reg, now), &[])?;
+    b.file(sysino::ROOT, rd, &[Some(t.root)])?;
+    for (ino, a) in [
+        (sysino::DISKTAB, t.disktab),
+        (sysino::POOLTAB, t.pooltab),
+        (sysino::JNLTAB, t.jnltab),
+        (sysino::FSETTAB, t.fsettab),
+        (sysino::SNAPTAB, t.snaptab),
+    ] {
+        b.file(ino, sys_inode(reg, now), &[Some(a)])?;
     }
-    // Quota files start empty (sparse, §17).
-    b.file(sysino::QUOTA_USER, sys_inode(reg, now), &[])?;
-    b.file(sysino::QUOTA_GROUP, sys_inode(reg, now), &[])?;
-    b.file(sysino::QUOTA_FILESET, sys_inode(reg, now), &[])?;
-    b.file(sysino::INO_ALLOC, sys_inode(reg, now), &inomap)?;
+    // Shadow inode files of the snapshot slots and the quota files start
+    // empty (§15.1, §17).
+    let empty = (0..u64::from(super::geo::MAX_SNAPS))
+        .map(|s| sysino::SNAP_BASE + s)
+        .chain([
+            sysino::QUOTA_USER,
+            sysino::QUOTA_GROUP,
+            sysino::QUOTA_FILESET,
+        ]);
+    for ino in empty {
+        b.file(ino, sys_inode(reg, now), &[])?;
+    }
+    b.file(sysino::INO_ALLOC, sys_inode(reg, now), inomap)?;
     for (i, v) in amaps.iter().enumerate() {
-        let blocks: Vec<Option<DiskAddr>> = v.iter().map(|x| x.map(|(a, _)| a)).collect();
+        let blocks: Vec<Option<BlockPtr>> = v.iter().map(|x| x.map(|(a, _)| a)).collect();
         b.file(sysino::ALLOC_MAP + i as u64, sys_inode(reg, now), &blocks)?;
     }
     for (s, blocks) in journals.iter().enumerate() {
         b.file(sysino::JOURNAL_BASE + s as u64, sys_inode(reg, now), blocks)?;
     }
+    Ok(())
+}
 
-    // Metadata blocks.
+/// The system tables' blocks of a new file system.
+#[derive(Clone, Copy)]
+struct SysBlocks {
+    disktab: BlockPtr,
+    pooltab: BlockPtr,
+    jnltab: BlockPtr,
+    fsettab: BlockPtr,
+    snaptab: BlockPtr,
+    root: BlockPtr,
+}
+
+/// Fill the system tables, the root directory and the inode maps (kept
+/// out of [`mkfs`]: kernel stack frames).
+#[inline(never)]
+fn sys_blocks(
+    b: &mut Builder,
+    p: &MkfsParams,
+    disks: &[MkfsDisk],
+    t: &SysBlocks,
+    inomap: &[Option<BlockPtr>],
+    sys: &[u64],
+) -> Result<(), FsError> {
+    let SysBlocks {
+        disktab,
+        pooltab,
+        jnltab,
+        fsettab,
+        snaptab,
+        root,
+    } = *t;
     let entries: Vec<DiskEntry> = disks
         .iter()
         .zip(b.geo.disks.clone())
@@ -595,7 +858,7 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
         let a = a.ok_or(FsError::Corrupt)?;
         let r = r as u32;
         let first = u64::from(r) * u64::from(INOS_PER_REGION);
-        let sys_ = sys.clone();
+        let sys_ = sys.to_vec();
         b.meta(
             a,
             BlockType::InoAlloc,
@@ -618,100 +881,14 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
             },
         )?;
     }
-    // Alloc map segments, now that every allocation is known.
-    let used = b.used.clone();
-    let segs: Vec<(u64, u64, DiskAddr, SegmentInfo)> = amaps
-        .iter()
-        .enumerate()
-        .flat_map(|(i, v)| {
-            v.iter().enumerate().filter_map(move |(l, x)| {
-                x.map(|(a, info)| (sysino::ALLOC_MAP + i as u64, l as u64, a, info))
-            })
-        })
-        .collect();
-    for (map, logical, a, info) in segs {
-        let ranges = used
-            .get((info.disk - 1) as usize)
-            .cloned()
-            .unwrap_or_default();
-        let s = b.geo.subs_per_block();
-        b.meta(a, BlockType::Alloc, map, logical, 0, |pl| {
-            let mut seg = Segment::init(pl, info)?;
-            let (lo, hi) = (
-                info.first_block,
-                info.first_block + u64::from(info.n_blocks),
-            );
-            for (f, e) in ranges {
-                for blk in f.max(lo)..e.min(hi) {
-                    seg.set_range((blk - lo) as u32, 0, s, true, false)?;
-                }
-            }
-            Ok(())
-        })?;
-    }
-    // Inode file blocks with every system inode record.
-    let isz = b.geo.inode_size;
-    let inodes = core::mem::take(&mut b.inodes);
-    for (lb, a) in ifile.iter().enumerate() {
-        let Some(a) = a else { continue };
-        let mut blk = vec![0u8; b.geo.block_size()];
-        for (ino, (d, tails)) in inodes.range(lb as u64 * ipb..(lb as u64 + 1) * ipb) {
-            let off = ((ino % ipb) as usize) * isz;
-            let rec = blk.get_mut(off..off + isz).ok_or(FsError::Corrupt)?;
-            for (i, t) in tails.iter().enumerate() {
-                inode::set_tail_ptr(rec, 0, i, t)?;
-            }
-            inode::write_record(rec, *ino, d)?;
-        }
-        let loc = b.loc(*a)?;
-        b.units.insert(loc, blk);
-    }
-
-    let tables = Tables {
-        jnltab,
-        disktab,
-        pooltab,
-    };
-    let dblock = descriptor(p, disks, &b.geo, &tables)?;
-
-    let mut out = Vec::new();
-    for blocks in &journals {
-        for a in blocks.iter().flatten() {
-            out.push(IoReq::Zero {
-                loc: b.loc(*a)?,
-                len: bs,
-                alt: Alts::NONE,
-            });
-        }
-    }
-    for (loc, data) in core::mem::take(&mut b.units) {
-        out.push(IoReq::Write {
-            loc,
-            data,
-            alt: Alts::NONE,
-        });
-    }
-    for d in b.geo.disks.iter().take(Geometry::desc_set(disks.len())) {
-        out.push(IoReq::Write {
-            loc: Loc::new(d.index, d.data_start),
-            data: dblock.clone(),
-            alt: Alts::NONE,
-        });
-        out.push(IoReq::Zero {
-            loc: Loc::new(d.index, d.data_start + DESC_SLOT_B),
-            len: DESC_BLOCK_SIZE as u64,
-            alt: Alts::NONE,
-        });
-    }
-    labels(disks, p.fs_id, &mut out)?;
-    Ok(out)
+    Ok(())
 }
 
 /// Locations of the system tables named by the descriptor.
 struct Tables {
-    jnltab: DiskAddr,
-    disktab: DiskAddr,
-    pooltab: DiskAddr,
+    jnltab: BlockPtr,
+    disktab: BlockPtr,
+    pooltab: BlockPtr,
 }
 
 /// The sealed descriptor block. Kept out of line so its large locals do
@@ -745,11 +922,11 @@ fn descriptor(
         n_disks: disks.len() as u32,
         n_regions_meta: p.n_regions,
         n_ino_regions: p.n_ino_regions,
-        inode_file_root: full_ptr(geo, geo.ifile_root),
+        inode_file_root: geo.ifile_root,
         root_fileset_ino: sysino::ROOT,
-        journal_table: full_ptr(geo, t.jnltab),
-        disk_table: full_ptr(geo, t.disktab),
-        pool_table: full_ptr(geo, t.pooltab),
+        journal_table: t.jnltab,
+        disk_table: t.disktab,
+        pool_table: t.pooltab,
         fileset_table: BlockPtr::NULL,
         snapshot_table: BlockPtr::NULL,
         quota_files: [0; 3],

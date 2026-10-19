@@ -14,7 +14,6 @@ use tess_format::inomap::{INOS_PER_REGION, InoMap, InoMapRef, InoState};
 use tess_format::region::{Segment, SegmentRef};
 
 use super::bmap::Create;
-use super::cache::Loc;
 use super::geo::{Use, sysino};
 use super::{Ctx, FsError};
 
@@ -119,19 +118,14 @@ impl Ctx<'_> {
         region: u32,
         disk: u32,
         k: u64,
-    ) -> Result<(DiskAddr, tess_format::block::Expect), FsError> {
+    ) -> Result<(BlockPtr, tess_format::block::Expect), FsError> {
         let (map, logical) = self.geo.seg_logical(region, disk, k)?;
         let a = self
             .bmap(map, logical, Create::No)?
             .ok_or(FsError::Corrupt)?
-            .addr;
+            .ptr;
         let g = self.sys_gen(map)?;
         Ok((a, self.expect(BlockType::Alloc, map, g, logical)))
-    }
-
-    /// Allocate one full block for metadata (`system` pool).
-    pub fn alloc_block(&mut self) -> Result<DiskAddr, FsError> {
-        self.alloc_for(Use::Meta)
     }
 
     /// Allocate one full block for `u`, striping round-robin over the
@@ -209,10 +203,10 @@ impl Ctx<'_> {
         Ok(super::copies_ptr(self.geo, &addrs))
     }
 
-    /// A metadata block. One copy: metadata copies are not implemented
-    /// yet (mkfs refuses `repl_meta > 1`; mirrored disks copy metadata).
+    /// A metadata block with the file system's metadata copies (§10.6).
     pub fn alloc_meta_ptr(&mut self) -> Result<BlockPtr, FsError> {
-        self.alloc_ptr(Use::Meta, 1)
+        let n = self.geo.repl_meta;
+        self.alloc_ptr(Use::Meta, n)
     }
 
     /// Copies of a new data block of `d`: its own count (`repl_data`, set
@@ -261,7 +255,7 @@ impl Ctx<'_> {
             while first + k * cap < hi {
                 let seg_first = first + k * cap;
                 let (a, exp) = self.segment(r, disk, k)?;
-                let loc = Loc::new(a.disk, self.geo.byte_off(a)?);
+                let loc = self.unit(&a)?;
                 self.lock(self.block_key(&exp), tess_proto::types::Mode::Ro, loc)?;
                 self.verify(loc, &exp)?;
                 let quarantine = &self.alloc.quarantine;
@@ -281,7 +275,7 @@ impl Ctx<'_> {
                 });
                 if let Some(b) = found {
                     let s = self.geo.subs_per_block();
-                    self.block_mut(a, &exp, |pl| {
+                    self.block_mut(&a, &exp, |pl| {
                         Segment::new(pl)?.set_range(b as u32, 0, s, true, false)?;
                         Ok(())
                     })?;
@@ -305,7 +299,7 @@ impl Ctx<'_> {
         let rel = block - first;
         let (sa, exp) = self.segment(r, a.disk, rel / cap)?;
         let s = self.geo.subs_per_block();
-        self.block_mut(sa, &exp, |pl| {
+        self.block_mut(&sa, &exp, |pl| {
             Segment::new(pl)?.set_range((rel % cap) as u32, 0, s, false, false)?;
             Ok(())
         })?;
@@ -313,11 +307,11 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    fn ino_map(&mut self, r: u32) -> Result<(DiskAddr, tess_format::block::Expect), FsError> {
+    fn ino_map(&mut self, r: u32) -> Result<(BlockPtr, tess_format::block::Expect), FsError> {
         let a = self
             .bmap(sysino::INO_ALLOC, u64::from(r), Create::No)?
             .ok_or(FsError::Corrupt)?
-            .addr;
+            .ptr;
         let g = self.sys_gen(sysino::INO_ALLOC)?;
         Ok((
             a,
@@ -346,11 +340,11 @@ impl Ctx<'_> {
                 .unwrap_or(base)
                 .max(base);
             // Only what is cached: this is a guess, it must not read.
-            let Ok(loc) = self.loc(a) else { break };
+            let Ok(loc) = self.loc(a.addr[0]) else { break };
             if !self.cache.contains(loc) {
                 break;
             }
-            let Ok(pl) = self.block(a, &exp) else { break };
+            let Ok(pl) = self.block(&a, &exp) else { break };
             let Ok(map) = InoMapRef::open(pl) else { break };
             let mut from = hint;
             while out.len() < n {
@@ -389,7 +383,7 @@ impl Ctx<'_> {
                 .copied()
                 .unwrap_or(base)
                 .max(base);
-            let map = InoMapRef::open(self.block(a, &exp)?)?;
+            let map = InoMapRef::open(self.block(&a, &exp)?)?;
             // A full region is skipped without scanning it.
             if map.n_used() >= map.n_inodes() {
                 continue;
@@ -398,7 +392,11 @@ impl Ctx<'_> {
                 .find_free(hint)
                 .or_else(|| map.find_free(base).filter(|i| *i < hint));
             if let Some(ino) = found {
-                self.block_mut(a, &exp, |pl| Ok(InoMap::new(pl)?.set(ino, InoState::Used)?))?;
+                self.block_mut(
+                    &a,
+                    &exp,
+                    |pl| Ok(InoMap::new(pl)?.set(ino, InoState::Used)?),
+                )?;
                 self.alloc.ino_hint.insert(r, ino + 1);
                 return Ok(ino);
             }
@@ -409,7 +407,11 @@ impl Ctx<'_> {
     pub fn free_ino(&mut self, ino: u64) -> Result<(), FsError> {
         let r = self.geo.ino_region(ino)?;
         let (a, exp) = self.ino_map(r)?;
-        self.block_mut(a, &exp, |pl| Ok(InoMap::new(pl)?.set(ino, InoState::Free)?))
+        self.block_mut(
+            &a,
+            &exp,
+            |pl| Ok(InoMap::new(pl)?.set(ino, InoState::Free)?),
+        )
     }
 
     /// Count free blocks of one disk.
@@ -423,7 +425,7 @@ impl Ctx<'_> {
             let mut k = 0;
             while first + k * cap < end {
                 match self.segment(r, d.index, k).and_then(|(a, exp)| {
-                    let pl = self.block(a, &exp)?;
+                    let pl = self.block(&a, &exp)?;
                     Ok(u64::from(SegmentRef::new(pl)?.count_free().0))
                 }) {
                     Ok(n) => free += n,
@@ -459,7 +461,7 @@ impl Ctx<'_> {
                 while first + k * cap < end {
                     // Queue all segment reads before failing.
                     match self.segment(r, d.index, k).and_then(|(a, exp)| {
-                        let pl = self.block(a, &exp)?;
+                        let pl = self.block(&a, &exp)?;
                         Ok(u64::from(SegmentRef::new(pl)?.count_free().0))
                     }) {
                         Ok(n) => free += n,
@@ -487,7 +489,7 @@ impl Ctx<'_> {
         while first + k * cap < end {
             let seg_first = first + k * cap;
             let (a, exp) = self.segment(r, disk, k)?;
-            let seg = SegmentRef::new(self.block(a, &exp)?)?;
+            let seg = SegmentRef::new(self.block(&a, &exp)?)?;
             for b in 0..seg.info().n_blocks {
                 if seg
                     .block_bits(b)
@@ -511,7 +513,7 @@ impl Ctx<'_> {
         let rel = block - first;
         let (sa, exp) = self.segment(r, a.disk, rel / cap)?;
         let s = self.geo.subs_per_block();
-        self.block_mut(sa, &exp, |pl| {
+        self.block_mut(&sa, &exp, |pl| {
             Segment::new(pl)?.set_range((rel % cap) as u32, 0, s, true, false)?;
             Ok(())
         })?;
@@ -521,7 +523,7 @@ impl Ctx<'_> {
     /// Inodes of inode region `r` and their states (fsck).
     pub(crate) fn ino_states(&mut self, r: u32) -> Result<Vec<(u64, InoState)>, FsError> {
         let (a, exp) = self.ino_map(r)?;
-        let m = InoMapRef::new(self.block(a, &exp)?)?;
+        let m = InoMapRef::new(self.block(&a, &exp)?)?;
         let first = m.first_ino();
         let mut out = Vec::new();
         for i in 0..u64::from(m.n_inodes()) {
@@ -561,6 +563,6 @@ impl Ctx<'_> {
     pub(crate) fn set_ino_state(&mut self, ino: u64, st: InoState) -> Result<(), FsError> {
         let r = self.geo.ino_region(ino)?;
         let (a, exp) = self.ino_map(r)?;
-        self.block_mut(a, &exp, |pl| Ok(InoMap::new(pl)?.set(ino, st)?))
+        self.block_mut(&a, &exp, |pl| Ok(InoMap::new(pl)?.set(ino, st)?))
     }
 }

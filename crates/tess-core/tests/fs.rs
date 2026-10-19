@@ -30,6 +30,8 @@ struct Disks {
     reads: u64,
     /// Disks that are down: writes skip them, reads use other copies.
     down: Vec<u32>,
+    /// Disks being repaired: written, not read.
+    recovering: Vec<u32>,
 }
 
 impl Disks {
@@ -46,6 +48,7 @@ impl Disks {
             read_bytes: 0,
             reads: 0,
             down: Vec::new(),
+            recovering: Vec::new(),
         }
     }
 
@@ -106,10 +109,16 @@ impl Disks {
     fn read_any(&self, loc: Loc, alt: tess_core::fs::cache::Alts, len: usize) -> Vec<u8> {
         let l = core::iter::once(&loc)
             .chain(alt.iter())
-            .find(|l| !self.down.contains(&tess_core::fs::split_disk(l.disk).0))
-            .copied()
-            .unwrap_or(loc);
-        self.read(l, len)
+            .find(|l| {
+                let i = tess_core::fs::split_disk(l.disk).0;
+                !self.down.contains(&i) && !self.recovering.contains(&i)
+            })
+            .copied();
+        // No copy to read: what a dead disk gives back.
+        match l {
+            Some(l) => self.read(l, len),
+            None => vec![0xee; len],
+        }
     }
 
     fn read(&self, loc: Loc, len: usize) -> Vec<u8> {
@@ -138,9 +147,23 @@ impl Disks {
         default_pool: u16,
         copies: u8,
     ) -> [u8; 16] {
+        self.mkfs_meta(slots, pools, default_pool, copies, 1)
+    }
+
+    /// mkfs with `copies` data copies and `meta` metadata copies.
+    fn mkfs_meta(
+        &mut self,
+        slots: u32,
+        pools: &[u16],
+        default_pool: u16,
+        copies: u8,
+        meta: u8,
+    ) -> [u8; 16] {
         let mut p = MkfsParams::new([0x5a; 16], b"test", [3; 16], slots, 1_000_000_000);
         p.repl_data = copies;
         p.max_repl_data = 3;
+        p.repl_meta = meta;
+        p.max_repl_meta = 3;
         p.journal_bytes = 2 * MB;
         let n_pools = pools.iter().copied().max().unwrap_or(0) + 1;
         p.pools = (0..n_pools)
@@ -2614,6 +2637,131 @@ fn block_copies_survive_a_down_disk() {
         .unwrap();
     assert!(alt.is_none());
     drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+}
+
+/// Metadata copies (§10.6, GPFS `-m 2`): every metadata block (inodes,
+/// directories, indirect blocks, maps, journals) has two copies on disks
+/// of different failure groups. A disk goes down: everything is read from
+/// the other copies, changes go on, a crash replays the journal from the
+/// other copies. It comes back: the repair rewrites its copies and adds
+/// those blocks written meanwhile lack; then the other disk goes down and
+/// everything is read from the repaired one; fsck is clean.
+#[test]
+fn metadata_copies_survive_a_down_disk() {
+    use tess_core::fs::MoveSel;
+    let mut d = Disks::new(&[96 * MB, 96 * MB, 96 * MB]);
+    let id = d.mkfs_meta(2, &[], 0, 2, 2);
+    let mut fs = d.mount(id, 0);
+    let bs = fs.block_size() as usize;
+    let dir = create(&mut fs, &mut d, ROOT, "dir", mode::S_IFDIR | 0o755).unwrap();
+    let mut names = Vec::new();
+    for i in 0..300 {
+        let n = format!("f{i:03}");
+        create(&mut fs, &mut d, dir, &n, mode::S_IFREG | 0o644).unwrap();
+        names.push(n);
+    }
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    // Disk 2 down: crash (no unmount), mount again reading the others.
+    d.down = vec![2];
+    drop(fs);
+    let mut fs = d.mount(id, 0);
+    fs.set_down_disks([2u32].into_iter().collect());
+    for n in &names {
+        assert!(
+            drive(&mut fs, &mut d, |x| x.lookup(dir, n.as_bytes()))
+                .unwrap()
+                .is_some(),
+            "{n}"
+        );
+    }
+    // Changes go on without it.
+    for i in 300..500 {
+        let n = format!("f{i:03}");
+        create(&mut fs, &mut d, dir, &n, mode::S_IFREG | 0o644).unwrap();
+        names.push(n);
+    }
+    let big = create(&mut fs, &mut d, ROOT, "big", mode::S_IFREG | 0o644).unwrap();
+    for b in 0..40u64 {
+        let (l, alt, _) = drive(&mut fs, &mut d, |x| {
+            x.map_copies(big, b * 64, tess_core::fs::bmap::Create::Whole)
+        })
+        .unwrap()
+        .unwrap();
+        d.exec(IoReq::Write {
+            loc: l,
+            data: vec![b as u8 + 1; bs],
+            alt,
+        });
+        drive(&mut fs, &mut d, |x| x.written(big, b * 64)).unwrap();
+    }
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    // Disk 2 back, recovering: written, not read; repaired.
+    d.down.clear();
+    d.recovering = vec![2];
+    fs.set_down_disks([2u32].into_iter().collect());
+    fs.set_recovering_disks([2u32].into_iter().collect());
+    let mut copies = 0;
+    let mut from = Some(0);
+    while let Some(f) = from {
+        let (c, next) = drive(&mut fs, &mut d, |x| x.repair_meta(2, f, u64::MAX, 50)).unwrap();
+        copies += c;
+        from = next;
+    }
+    assert!(copies > 0);
+    for ino in [big] {
+        let mut from = Some(0);
+        while let Some(f) = from {
+            let (moved, next) = drive(&mut fs, &mut d, |x| {
+                x.move_alloc(ino, f, 9, MoveSel::Repair(2))
+            })
+            .unwrap();
+            for m in &moved {
+                let data = d.read(m.from, bs);
+                d.exec(IoReq::Write {
+                    loc: m.to,
+                    data,
+                    alt: tess_core::fs::cache::Alts::NONE,
+                });
+            }
+            drive(&mut fs, &mut d, |x| {
+                x.move_switch(ino, MoveSel::Repair(2), &moved)
+            })
+            .unwrap();
+            from = next;
+        }
+    }
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    // Disk 1 down now: everything from the repaired disk 2 (and disk 3).
+    d.recovering.clear();
+    d.down = vec![1];
+    let mut fs = d.mount(id, 1);
+    fs.set_down_disks([1u32].into_iter().collect());
+    for n in &names {
+        assert!(
+            drive(&mut fs, &mut d, |x| x.lookup(dir, n.as_bytes()))
+                .unwrap()
+                .is_some(),
+            "{n} after the repair"
+        );
+    }
+    for b in 0..40u64 {
+        let (l, alt, _) = drive(&mut fs, &mut d, |x| {
+            x.map_copies(big, b * 64, tess_core::fs::bmap::Create::No)
+        })
+        .unwrap()
+        .unwrap();
+        let got = d
+            .exec(IoReq::Read {
+                loc: l,
+                len: bs as u32,
+                alt,
+            })
+            .unwrap()
+            .1;
+        assert_eq!(got, vec![b as u8 + 1; bs], "block {b}");
+    }
     let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(r.clean(), "{:?}", r.problems);
 }

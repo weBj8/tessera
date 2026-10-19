@@ -161,6 +161,7 @@ struct tess_member {
 	u32 server;			/* NSD server when not local */
 	bool local;			/* has a device path on this node */
 	bool opened;			/* label verified, usable */
+	bool gone;			/* dropped from the configuration */
 	u32 state0;			/* state when the handle was made */
 };
 

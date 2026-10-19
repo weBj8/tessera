@@ -422,10 +422,9 @@ impl Fs {
             }
             // The inode file's first block (named by the descriptor) and the
             // descriptor areas.
-            refs.insert(
-                (geo.ifile_root.disk, geo.addr_block(geo.ifile_root)?),
-                sysino::INODE_FILE,
-            );
+            for (_, a) in geo.ifile_root.replicas() {
+                refs.insert((a.disk, geo.addr_block(*a)?), sysino::INODE_FILE);
+            }
             let reserved = DESC_AREA.div_ceil(geo.block_size() as u64);
             r.blocks = refs.len() as u64;
             for &(disk, b) in refs.keys() {

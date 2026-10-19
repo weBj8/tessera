@@ -378,7 +378,7 @@ impl Fs {
                 return Ok(out);
             }
             let m = c.bmap(ino, 0, Create::No)?.ok_or(FsError::Corrupt)?;
-            let loc: Loc = c.loc(m.addr)?;
+            let loc: Loc = c.sub_unit(&m.ptr, 0)?;
             // Freed with the inode record: cached under its token.
             c.lock(c.rec_key(ino), tess_proto::types::Mode::Ro, loc)?;
             let b = c.read(loc, symlink_io_len(n))?;

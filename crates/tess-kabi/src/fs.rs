@@ -926,8 +926,8 @@ pub unsafe extern "C" fn tess_fs_mkfs(f: *mut tess_fs) -> i32 {
     p.journal_bytes = r.journal_bytes;
     // Block copies in the block map (§10.6); a disk's mirrors copy
     // everything on it below the block map.
-    p.repl_meta = 1;
-    p.max_repl_meta = 1;
+    p.repl_meta = r.meta_copies.max(1);
+    p.max_repl_meta = r.max_meta_copies.max(p.repl_meta);
     p.repl_data = r.data_copies.max(1);
     p.max_repl_data = r.max_data_copies.max(p.repl_data);
     p.pools = r
@@ -1867,6 +1867,41 @@ fn move_sel(kind: u32, arg: u32) -> Option<tess_core::fs::MoveSel> {
         TESS_JOB_REPAIR => Some(MoveSel::Repair(arg)),
         _ => None,
     }
+}
+
+/// Repair metadata copies on disk `disk` of inodes `from..to`, at most
+/// `max` (`Fs::repair_meta`): `*copies` made, `*next` where to continue,
+/// `*more` whether to. Takes the barrier token in `XW`.
+///
+/// # Safety
+/// `f` must be live; outputs writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_repair_meta(
+    f: *mut tess_fs,
+    disk: u32,
+    from: u64,
+    to: u64,
+    max: u32,
+    copies: *mut u64,
+    next: *mut u64,
+    more: *mut bool,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    result(
+        f.fs()
+            .and_then(|x| x.repair_meta(disk, from, to, max as usize)),
+        |(c, nx)| {
+            // SAFETY: caller contract.
+            unsafe {
+                put(copies, c);
+                put(next, nx.unwrap_or(0));
+                put(more, nx.is_some());
+            }
+        },
+    )
 }
 
 /// Copies of each new data block of `ino` (`Fs::set_copies`).

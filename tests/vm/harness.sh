@@ -1219,10 +1219,10 @@ xfstests() {
 # checkpoints on `fast`, the rest goes to `slow`; a MIGRATE rule moves
 # files from `fast` to `slow` while they are open and written on another
 # node; data must stay intact everywhere.
-# Block copies (§10.6, GPFS replication): metadata on ${VMS[0]}, data on
-# ${VMS[1]} and ${VMS[2]} (two failure groups), two copies of each data
-# block. A data disk stops while all nodes write; reads use the other
-# copy; it comes back and its copies are repaired; then the other stops
+# Block copies (§10.6, GPFS replication `-m 2 -r 2`): three disks of
+# three failure groups, each holding metadata and data, two copies of
+# every block. A disk stops while all nodes write; reads use the other
+# copies; it comes back and its copies are repaired; then another stops
 # and everything reads from the repaired one. Files change their copies.
 copies() {
 	local m=/mnt/fs5 v sum
@@ -1233,7 +1233,7 @@ copies() {
 		vm "$v" "tess nsd create c$i --device $(data_disk "$v") --fg $((i + 1)) --force"
 	done
 	sleep 2
-	vm "$BUILD_VM" "tess fs create fs5 --nsd c0:metadataOnly --nsd c1:dataOnly --nsd c2:dataOnly --copies 2 --max-copies 3 --slots ${#VMS[@]} --force"
+	vm "$BUILD_VM" "tess fs create fs5 --nsd c0 --nsd c1 --nsd c2 --copies 2 --max-copies 3 --meta-copies 2 --slots ${#VMS[@]} --force"
 	sleep 2
 	for v in "${VMS[@]}"; do
 		vm "$v" "tess fs mount fs5 $m"
@@ -1251,14 +1251,16 @@ copies() {
 	log "c1 back: its copies are repaired from c2"
 	vm "${VMS[0]}" "tess nsd start c1" | tee "$LOGS/copies.repair"
 	grep -q 'repaired c1 in fs5' "$LOGS/copies.repair"
-	log "stopping c2: everything reads from the repaired c1"
-	vm "${VMS[0]}" "tess nsd stop c2"
-	sleep 2
-	for v in "${VMS[@]}"; do
-		[ "$(vm "$v" "echo 3 >/proc/sys/vm/drop_caches; cat $m/d/f* | sha256sum")" = "$sum" ] ||
-			{ log "FAIL: $v reads other data from c1"; return 1; }
+	log "stopping c0, then c2: everything reads from the repaired c1 and the other"
+	for c in c0 c2; do
+		vm "${VMS[1]}" "tess nsd stop $c"
+		sleep 2
+		for v in "${VMS[@]}"; do
+			[ "$(vm "$v" "echo 3 >/proc/sys/vm/drop_caches; ls $m/d | wc -l; cat $m/d/f* | sha256sum")" = "$(printf '40\n%s' "$sum")" ] ||
+				{ log "FAIL: $v reads other data without $c"; return 1; }
+		done
+		vm "${VMS[1]}" "touch $m/new-$c && tess nsd start $c" | tee -a "$LOGS/copies.repair"
 	done
-	vm "${VMS[0]}" "tess nsd start c2" | tee -a "$LOGS/copies.repair"
 	log "a file with three copies (two failure groups: two), one with one; then all files with one"
 	vm "${VMS[1]}" "tess file set-copies $m/d/f1 3 && tess file set-copies $m/d/f2 1 && tess file copies $m/d/f2" | tee "$LOGS/copies.file"
 	grep -q 'copies 1' "$LOGS/copies.file"

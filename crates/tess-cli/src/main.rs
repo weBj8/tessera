@@ -249,6 +249,14 @@ enum FsCmd {
         /// The most copies any file may ever have (fixed, GPFS `-R`).
         #[arg(long, default_value_t = 3)]
         max_copies: u8,
+        /// Copies of each metadata block (1 to 3, GPFS `-m`): inodes,
+        /// directories, indirect blocks, allocation maps, journals; each
+        /// on a metadata disk of another failure group.
+        #[arg(long, default_value_t = 1)]
+        meta_copies: u8,
+        /// The most metadata copies (fixed, GPFS `-M`).
+        #[arg(long, default_value_t = 3)]
+        max_meta_copies: u8,
     },
     /// Delete a file system from the configuration. It must not be
     /// mounted; its disks keep their data until formatted again.
@@ -1001,10 +1009,33 @@ fn run(cli: Cli) -> Res {
             size,
             copies,
             max_copies,
+            meta_copies,
+            max_meta_copies,
         }) => {
             let c = api.require()?;
             if !(1..=3).contains(&copies) || !(copies..=3).contains(&max_copies) {
                 return Err("--copies and --max-copies: 1 to 3, copies at most the maximum".into());
+            }
+            if !(1..=3).contains(&meta_copies) || !(meta_copies..=3).contains(&max_meta_copies) {
+                return Err(
+                    "--meta-copies and --max-meta-copies: 1 to 3, copies at most the maximum"
+                        .into(),
+                );
+            }
+            // Each metadata copy on a metadata disk of another failure
+            // group: mkfs needs as many.
+            let meta_fgs: std::collections::BTreeSet<u32> = nsds
+                .iter()
+                .filter(|d| !d.contains(":dataOnly") && !d.contains('@'))
+                .filter_map(|d| split_spec(d).0.first().cloned())
+                .filter_map(|n| c.nsd(&n).ok().map(|x| x.fg))
+                .collect();
+            if usize::from(meta_copies) > meta_fgs.len() {
+                return Err(format!(
+                    "--meta-copies {meta_copies} needs metadata disks in {meta_copies} failure groups ({} here)",
+                    meta_fgs.len()
+                )
+                .into());
             }
             // Each copy on a disk of another failure group.
             let fgs: std::collections::BTreeSet<u32> = nsds
@@ -1074,6 +1105,8 @@ fn run(cli: Cli) -> Res {
                 replicas: f.replicas() as u8,
                 data_copies: copies,
                 max_data_copies: max_copies,
+                meta_copies,
+                max_meta_copies,
                 disks,
                 force,
                 pools: f

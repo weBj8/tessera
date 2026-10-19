@@ -3,7 +3,7 @@
 
 use alloc::vec::Vec;
 
-use tess_format::addr::DiskAddr;
+use tess_format::addr::{BlockPtr, DiskAddr};
 use tess_format::inomap::INOS_PER_REGION;
 
 use super::FsError;
@@ -129,7 +129,8 @@ pub struct Geometry {
     /// Block 0 of the inode file (descriptor `inode_file_root`); holds
     /// inodes `0..inodes_per_block`, including inode 1 whose tail maps the
     /// rest of the inode file.
-    pub ifile_root: DiskAddr,
+    /// Block 0 of the inode file, every copy.
+    pub ifile_root: BlockPtr,
     /// Sorted by index, indices `1..=n`.
     pub disks: Vec<Disk>,
     /// Copies of metadata blocks and default copies of new files' data
@@ -356,7 +357,7 @@ mod tests {
             n_ino_regions: 16,
             log_slots: 8,
             hash_salt: [2; 16],
-            ifile_root: DiskAddr::new(1, 512),
+            ifile_root: BlockPtr::NULL,
             disks: blocks
                 .iter()
                 .enumerate()

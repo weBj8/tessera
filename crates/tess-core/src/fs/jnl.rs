@@ -13,7 +13,7 @@
 
 use alloc::vec::Vec;
 
-use tess_format::addr::DiskAddr;
+use tess_format::addr::{BlockPtr, DiskAddr};
 use tess_format::jnl::{
     LogPageHeader, LogRecord, MAX_FRAG, PageWriter, REC_HDR, page_flags, parse_page, rec_flags,
 };
@@ -27,8 +27,9 @@ use super::{FsError, IoReq};
 #[derive(Debug, Clone)]
 pub struct Journal {
     pub slot: u16,
-    /// Physical blocks of the journal file in logical order.
-    blocks: Vec<DiskAddr>,
+    /// Blocks of the journal file in logical order, every copy (§10.6:
+    /// a journal on a file system with metadata copies has them too).
+    blocks: Vec<BlockPtr>,
     pages_per_block: u64,
     /// Next page index to write.
     head: u64,
@@ -48,7 +49,7 @@ struct Rec {
 }
 
 impl Journal {
-    pub fn new(slot: u16, blocks: Vec<DiskAddr>, geo: &Geometry) -> Self {
+    pub fn new(slot: u16, blocks: Vec<BlockPtr>, geo: &Geometry) -> Self {
         Self {
             slot,
             blocks,
@@ -88,22 +89,27 @@ impl Journal {
     }
 
     fn page_loc(&self, geo: &Geometry, i: u64) -> Result<Loc, FsError> {
+        Ok(self.page_locs(geo, i)?.0)
+    }
+
+    /// Page `i`'s location and its other copies.
+    fn page_locs(&self, geo: &Geometry, i: u64) -> Result<(Loc, Alts), FsError> {
         let b = self
             .blocks
             .get((i / self.pages_per_block) as usize)
             .ok_or(FsError::Corrupt)?;
-        Ok(Loc::new(
-            b.disk,
-            geo.byte_off(*b)? + (i % self.pages_per_block) * LOG_PAGE_SIZE as u64,
-        ))
+        let (l, alt) = super::ptr_locs(geo, b)?;
+        let at = (i % self.pages_per_block) * LOG_PAGE_SIZE as u64;
+        Ok((Loc::new(l.disk, l.off + at), alt.shifted(at)))
     }
 
     /// Queue reads of every page. Returns `Need` until all are cached.
     fn load(&self, geo: &Geometry, cache: &mut Cache) -> Result<(), FsError> {
         let mut need = false;
         for i in 0..self.n_pages() {
-            let loc = self.page_loc(geo, i)?;
+            let (loc, alt) = self.page_locs(geo, i)?;
             if !cache.contains(loc) {
+                cache.set_alts(loc, alt);
                 cache.want(loc, LOG_PAGE_SIZE)?;
                 need = true;
             }
@@ -153,9 +159,14 @@ impl Journal {
             }
             let recs = self.reassemble(geo, cache, first, ni)?;
             let last_lsn = recs.iter().map(|r| r.lsn).max().unwrap_or(nh.seq);
-            self.checkpointed = !recs
-                .iter()
-                .any(|r| r.lsn >= nh.tail_lsn && r.kind == tess_format::jnl::kind::BLOCK_IMAGE);
+            self.checkpointed = !recs.iter().any(|r| {
+                r.lsn >= nh.tail_lsn
+                    && matches!(
+                        r.kind,
+                        tess_format::jnl::kind::BLOCK_IMAGE
+                            | tess_format::jnl::kind::BLOCK_IMAGE_COPIES
+                    )
+            });
             if replay {
                 out = Self::replay(geo, &recs, nh.tail_lsn)?;
             }
@@ -226,6 +237,25 @@ impl Journal {
                     });
                     count += 1;
                 }
+                (
+                    LogRecord::BlockImageCopies {
+                        addr, alt, image, ..
+                    },
+                    Some(g),
+                ) => {
+                    let mut a = Alts::NONE;
+                    for (s, x) in a.0.iter_mut().zip(alt.iter()) {
+                        if !x.is_null() {
+                            *s = Loc::new(x.disk, geo.byte_off(*x)?);
+                        }
+                    }
+                    g.push(IoReq::Write {
+                        loc: Loc::new(addr.disk, geo.byte_off(addr)?),
+                        data: image.to_vec(),
+                        alt: a,
+                    });
+                    count += 1;
+                }
                 (LogRecord::TxEnd { n_records }, Some(_)) => {
                     if n_records == count {
                         out.extend(group.take().unwrap_or_default());
@@ -259,16 +289,31 @@ impl Journal {
         lsn += 1;
         for u in dirty {
             let addr = geo.addr_of(u.loc.disk, u.loc.off)?;
-            let r = LogRecord::BlockImage {
-                addr,
-                block_type: u.kind,
-                image: u.data,
-            };
-            b.record(&r, lsn, &mut body)?;
+            if u.alt.is_none() {
+                let r = LogRecord::BlockImage {
+                    addr,
+                    block_type: u.kind,
+                    image: u.data,
+                };
+                b.record(&r, lsn, &mut body)?;
+            } else {
+                // Replay writes every copy.
+                let mut alt = [DiskAddr::NULL; 2];
+                for (s, l) in alt.iter_mut().zip(u.alt.iter()) {
+                    *s = geo.addr_of(l.disk, l.off)?;
+                }
+                let r = LogRecord::BlockImageCopies {
+                    addr,
+                    alt,
+                    block_type: u.kind,
+                    image: u.data,
+                };
+                b.record(&r, lsn, &mut body)?;
+            }
             home.push(IoReq::Write {
                 loc: u.loc,
                 data: u.data.to_vec(),
-                alt: Alts::NONE,
+                alt: u.alt,
             });
             lsn += 1;
         }
@@ -281,11 +326,8 @@ impl Journal {
         self.checkpointed = false;
         let mut out = Vec::new();
         for (i, data) in b.pages {
-            out.push(IoReq::Write {
-                loc: self.page_loc(geo, i)?,
-                data,
-                alt: Alts::NONE,
-            });
+            let (loc, alt) = self.page_locs(geo, i)?;
+            out.push(IoReq::Write { loc, data, alt });
         }
         push_flushes(&mut out);
         out.append(&mut home);
@@ -303,10 +345,11 @@ impl Journal {
     pub fn zero_ranges(&self, geo: &Geometry) -> Result<Vec<IoReq>, FsError> {
         let mut v = Vec::new();
         for b in &self.blocks {
+            let (loc, alt) = super::ptr_locs(geo, b)?;
             v.push(IoReq::Zero {
-                loc: Loc::new(b.disk, geo.byte_off(*b)?),
+                loc,
                 len: geo.block_size() as u64,
-                alt: Alts::NONE,
+                alt,
             });
         }
         Ok(v)
@@ -423,9 +466,16 @@ fn push_flushes(out: &mut Vec<IoReq>) {
         .get(since..)
         .unwrap_or(&[])
         .iter()
-        .filter_map(|r| match r {
-            IoReq::Write { loc, .. } | IoReq::Zero { loc, .. } => Some(loc.disk),
-            _ => None,
+        .flat_map(|r| {
+            // Every copy's disk (§10.6).
+            let (loc, alt) = match r {
+                IoReq::Write { loc, alt, .. } | IoReq::Zero { loc, alt, .. } => (Some(*loc), *alt),
+                _ => (None, Alts::NONE),
+            };
+            loc.into_iter()
+                .chain(alt.0)
+                .filter(|l| !l.is_none())
+                .map(|l| l.disk)
         })
         .collect();
     for d in dedup(disks) {

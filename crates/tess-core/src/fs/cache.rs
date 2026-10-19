@@ -91,6 +91,8 @@ struct Unit {
 /// A dirty unit handed to the journal writer.
 pub struct Dirty<'a> {
     pub loc: Loc,
+    /// Its other copies (a metadata block with copies, §10.6).
+    pub alt: Alts,
     pub kind: u16,
     pub data: &'a [u8],
 }
@@ -100,7 +102,7 @@ pub struct Dirty<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct QDelta {
     pub lb: u64,
-    pub addr: tess_format::addr::DiskAddr,
+    pub addr: tess_format::addr::BlockPtr,
     pub i: usize,
     pub bytes: i64,
     pub inodes: i64,
@@ -115,7 +117,7 @@ pub struct Cache {
     /// inode lookup walked the inode file's block map (a fifth of a
     /// create's CPU time). Forgotten when that token goes, when the cache
     /// is dropped, and when this node changes an inode file pointer.
-    pub ifile: BTreeMap<u64, tess_format::addr::DiskAddr>,
+    pub ifile: BTreeMap<u64, tess_format::addr::BlockPtr>,
     /// Buffers of dropped units, reused for transaction copies: a fresh
     /// 64 KiB allocation is zeroed pages from the kernel (a sixth of a
     /// create's CPU time went to allocating them).
@@ -127,6 +129,11 @@ pub struct Cache {
     /// so a crash keeps both or neither. Part of the dirty state.
     pub qpending: BTreeMap<(u8, u32), QDelta>,
     units: BTreeMap<Loc, Unit>,
+    /// The other copies of units of metadata blocks with copies (§10.6),
+    /// set whenever the block is reached through its pointer: reads may
+    /// go to any copy, writes go to every copy. Empty without metadata
+    /// copies.
+    alts: BTreeMap<Loc, Alts>,
     /// Reads requested by failed operations: loc → length.
     wanted: BTreeMap<Loc, u32>,
     /// Clean units in load order, for eviction.
@@ -148,6 +155,7 @@ impl Cache {
             loc_key: BTreeMap::new(),
             tags: BTreeMap::new(),
             units: BTreeMap::new(),
+            alts: BTreeMap::new(),
             wanted: BTreeMap::new(),
             fifo: VecDeque::new(),
             bytes: 0,
@@ -166,6 +174,25 @@ impl Cache {
             Some(u) if u.data.len() == len => Ok(&u.data),
             _ => Err(FsError::Corrupt),
         }
+    }
+
+    /// The unit at `loc` has other copies `alt` (or none).
+    pub fn set_alts(&mut self, loc: Loc, alt: Alts) {
+        if alt.is_none() {
+            if !self.alts.is_empty() {
+                self.alts.remove(&loc);
+            }
+        } else {
+            self.alts.insert(loc, alt);
+        }
+    }
+
+    /// The other copies of the unit at `loc`.
+    pub fn alts_of(&self, loc: Loc) -> Alts {
+        if self.alts.is_empty() {
+            return Alts::NONE;
+        }
+        self.alts.get(&loc).copied().unwrap_or(Alts::NONE)
     }
 
     /// Record that `loc` is covered by token `key`.
@@ -296,6 +323,9 @@ impl Cache {
                 self.bytes -= u.data.len();
                 self.recycle(u.data);
                 self.untag(loc);
+                if !self.alts.is_empty() {
+                    self.alts.remove(&loc);
+                }
             }
         }
     }
@@ -367,6 +397,7 @@ impl Cache {
             .filter(|(_, u)| u.dirty)
             .map(|(l, u)| Dirty {
                 loc: *l,
+                alt: self.alts_of(*l),
                 kind: u.kind,
                 data: &u.data,
             })
@@ -428,6 +459,7 @@ impl Cache {
         self.ifile.clear();
         self.qpending.clear();
         self.units.clear();
+        self.alts.clear();
         self.bytes = 0;
         self.dirty_bytes = 0;
         self.fifo.clear();
@@ -446,6 +478,8 @@ impl Cache {
         self.bytes = bytes;
         self.fifo.clear();
         self.wanted.clear();
+        let units = &self.units;
+        self.alts.retain(|l, _| units.contains_key(l));
         // Rebuild the key index from the surviving (dirty) units; plain
         // loops keep the monomorphized names short enough for objtool.
         let old = core::mem::take(&mut self.loc_key);

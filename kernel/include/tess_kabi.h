@@ -1239,6 +1239,23 @@ int32_t tess_fs_written(struct tess_fs *f, uint64_t ino, uint64_t logical);
 int32_t tess_fs_alloc_range(struct tess_fs *f, uint64_t ino, uint64_t first, uint64_t count);
 
 /**
+ * Repair metadata copies on disk `disk` of inodes `from..to`, at most
+ * `max` (`Fs::repair_meta`): `*copies` made, `*next` where to continue,
+ * `*more` whether to. Takes the barrier token in `XW`.
+ *
+ * # Safety
+ * `f` must be live; outputs writable.
+ */
+int32_t tess_fs_repair_meta(struct tess_fs *f,
+                            uint32_t disk,
+                            uint64_t from,
+                            uint64_t to,
+                            uint32_t max,
+                            uint64_t *copies,
+                            uint64_t *next,
+                            bool *more);
+
+/**
  * Copies of each new data block of `ino` (`Fs::set_copies`).
  *
  * # Safety

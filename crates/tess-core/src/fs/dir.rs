@@ -9,7 +9,6 @@
 use alloc::vec::Vec;
 
 use tess_format::FormatError;
-use tess_format::addr::DiskAddr;
 use tess_format::block::{BlockType, Expect};
 use tess_format::dir::{
     DirBlock, DirBlockRef, KEY_SHIFT, MAX_DEPTH, MAX_NAME, bucket, bucket_block, cookie,
@@ -34,7 +33,7 @@ pub struct DirEntryOut {
 struct Bucket {
     lb: u64,
     depth: u8,
-    addr: DiskAddr,
+    addr: tess_format::addr::BlockPtr,
 }
 
 pub fn check_name(name: &[u8]) -> Result<(), FsError> {
@@ -66,14 +65,14 @@ impl Ctx<'_> {
             let lb = bucket_block(hash, depth);
             if let Some(m) = self.bmap(dir, lb, Create::No)? {
                 let exp = self.dir_expect(dir, d, lb);
-                let (level, _) = self.block_level(m.addr, &exp)?;
+                let (level, _) = self.block_level(&m.ptr, &exp)?;
                 if level > depth || bucket_block(hash, level) != lb {
                     return Err(FsError::Corrupt);
                 }
                 return Ok(Bucket {
                     lb,
                     depth: level,
-                    addr: m.addr,
+                    addr: m.ptr,
                 });
             }
         }
@@ -98,9 +97,9 @@ impl Ctx<'_> {
         let a = self
             .bmap(dir, 0, Create::Meta)?
             .ok_or(FsError::Corrupt)?
-            .addr;
+            .ptr;
         let exp = self.dir_expect(dir, &d, 0);
-        self.new_block(a, &exp, 0, |pl| {
+        self.new_block(&a, &exp, 0, |pl| {
             DirBlock::init(pl)?;
             Ok(())
         })
@@ -111,7 +110,7 @@ impl Ctx<'_> {
         let h = name_hash(&self.geo.hash_salt, name);
         let b = self.bucket(dir, &d, h)?;
         let exp = self.dir_expect(dir, &d, b.lb);
-        let blk = DirBlockRef::new(self.block(b.addr, &exp)?)?;
+        let blk = DirBlockRef::new(self.block(&b.addr, &exp)?)?;
         match blk.find(h, name)? {
             Some(i) => {
                 let e = blk.entry(i)?;
@@ -137,7 +136,7 @@ impl Ctx<'_> {
             };
             let d = self.dir_inode(dir)?;
             let exp = self.dir_expect(dir, &d, b.lb);
-            let r = self.block_mut(b.addr, &exp, |pl| {
+            let r = self.block_mut(&b.addr, &exp, |pl| {
                 let mut blk = DirBlock::new(pl)?;
                 if !blk.fits(name.len()) {
                     return Ok(false);
@@ -168,11 +167,11 @@ impl Ctx<'_> {
         let a2 = self
             .bmap(dir, lb2, Create::Meta)?
             .ok_or(FsError::Corrupt)?
-            .addr;
+            .ptr;
         let exp = self.dir_expect(dir, d, b.lb);
         let mut moved = Vec::new();
         let depth = b.depth;
-        self.block_mut_hdr(b.addr, &exp, |hdr, pl| {
+        self.block_mut_hdr(&b.addr, &exp, |hdr, pl| {
             moved = alloc::vec![0u8; pl.len()];
             let mut dst = DirBlock::init(&mut moved)?;
             DirBlock::new(pl)?.split_into(&mut dst, depth)?;
@@ -182,7 +181,7 @@ impl Ctx<'_> {
         // `bmap` may have changed the inode (nsub); re-read it.
         let mut d2 = self.inode(dir)?;
         let exp2 = self.dir_expect(dir, &d2, lb2);
-        self.new_block(a2, &exp2, depth + 1, |pl| {
+        self.new_block(&a2, &exp2, depth + 1, |pl| {
             pl.get_mut(..moved.len())
                 .ok_or(FsError::Corrupt)?
                 .copy_from_slice(&moved);
@@ -202,7 +201,7 @@ impl Ctx<'_> {
         let b = self.bucket_mut(dir, &d, h)?;
         let d = self.dir_inode(dir)?;
         let exp = self.dir_expect(dir, &d, b.lb);
-        let ino = self.block_mut(b.addr, &exp, |pl| {
+        let ino = self.block_mut(&b.addr, &exp, |pl| {
             let (ino, _) = DirBlock::new(pl)?.remove(h, name)?;
             Ok(ino)
         })?;
@@ -237,10 +236,10 @@ impl Ctx<'_> {
                 self.dir_expect(dir, &d, upper),
             );
             // The buddy may have split further: then they cannot merge.
-            let (ll, lpl) = self.block_level(lm.addr, &lexp)?;
+            let (ll, lpl) = self.block_level(&lm.ptr, &lexp)?;
             let lused = DirBlockRef::new(lpl)?.used_bytes();
             let cap = lpl.len();
-            let (ul, upl) = self.block_level(um.addr, &uexp)?;
+            let (ul, upl) = self.block_level(&um.ptr, &uexp)?;
             if ll != b.depth || ul != b.depth {
                 return Ok(());
             }
@@ -250,7 +249,7 @@ impl Ctx<'_> {
                 return Ok(());
             }
             let depth = b.depth - 1;
-            self.block_mut_hdr(lm.addr, &lexp, |hdr, pl| {
+            self.block_mut_hdr(&lm.ptr, &lexp, |hdr, pl| {
                 let mut blk = DirBlock::new(pl)?;
                 blk.merge_from(&src)?;
                 hdr.level = depth;
@@ -276,7 +275,7 @@ impl Ctx<'_> {
             let h = k << KEY_SHIFT;
             let b = self.bucket(dir, &d, h)?;
             let exp = self.dir_expect(dir, &d, b.lb);
-            let blk = DirBlockRef::new(self.block(b.addr, &exp)?)?;
+            let blk = DirBlockRef::new(self.block(&b.addr, &exp)?)?;
             for i in blk.lower_bound(k, coll)?..blk.count() {
                 if out.len() >= max {
                     return Ok((out, false));
