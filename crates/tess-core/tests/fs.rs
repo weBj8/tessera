@@ -2363,3 +2363,40 @@ fn creates_read_inode_records_in_batches() {
     eprintln!("{} reads for 400 creates", d.reads);
     assert!(d.reads < 100, "{} reads for 400 creates", d.reads);
 }
+
+/// A range of blocks mapped for whole writes in one transaction stays
+/// unwritten (a hole to readers) until `written_range`; blocks already
+/// written are mapped as they are.
+#[test]
+fn whole_block_ranges_map_and_complete_together() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG).unwrap();
+    // Block 2 written before.
+    let (l2, _) = drive(&mut fs, &mut d, |x| x.map_whole(f, 2))
+        .unwrap()
+        .unwrap();
+    drive(&mut fs, &mut d, |x| x.written(f, 2)).unwrap();
+    let v = drive(&mut fs, &mut d, |x| x.map_whole_range(f, 0, 6)).unwrap();
+    assert_eq!(v.len(), 6);
+    assert_eq!(v[2], (l2, false));
+    for (i, (_, u)) in v.iter().enumerate() {
+        assert_eq!(*u, i != 2, "block {i}");
+    }
+    for b in [0, 1, 3, 4, 5] {
+        assert_eq!(
+            drive(&mut fs, &mut d, |x| x.map(f, b, false)).unwrap(),
+            None
+        );
+    }
+    drive(&mut fs, &mut d, |x| x.written_range(f, 0, 6)).unwrap();
+    for (b, (l, _)) in v.iter().enumerate() {
+        assert_eq!(
+            drive(&mut fs, &mut d, |x| x.map(f, b as u64, false)).unwrap(),
+            Some((*l, false))
+        );
+    }
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+}

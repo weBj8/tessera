@@ -1501,6 +1501,64 @@ pub unsafe extern "C" fn tess_fs_map(
     })
 }
 
+/// Map logical blocks `first..first + n` of `ino` for whole-block writes
+/// in one transaction (`Fs::map_whole_range`): each block's disk, offset
+/// and whether it is unwritten (then `tess_fs_written_range` must follow
+/// its write). At most `TESS_MAP_RANGE_MAX` blocks.
+///
+/// # Safety
+/// `f` must be live; `disk`, `off` and `unwritten` must hold `n` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_map_range(
+    f: *mut tess_fs,
+    ino: u64,
+    first: u64,
+    n: u32,
+    disk: *mut u32,
+    off: *mut u64,
+    unwritten: *mut bool,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    if n == 0 || n as usize > TESS_MAP_RANGE_MAX || split_view(ino).1.is_some() {
+        return TESS_EINVAL;
+    }
+    result(f.fs().and_then(|x| x.map_whole_range(ino, first, n)), |v| {
+        for (i, (l, u)) in v.iter().enumerate() {
+            // SAFETY: caller contract (n entries, v has n).
+            unsafe {
+                put(disk.add(i), l.disk);
+                put(off.add(i), l.off);
+                put(unwritten.add(i), *u);
+            }
+        }
+    })
+}
+
+/// Most blocks of one `tess_fs_map_range`.
+pub const TESS_MAP_RANGE_MAX: usize = 32;
+
+/// The writes of blocks mapped by `tess_fs_map_range` are done
+/// (`Fs::written_range`).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_written_range(
+    f: *mut tess_fs,
+    ino: u64,
+    first: u64,
+    n: u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    result(f.fs().and_then(|x| x.written_range(ino, first, n)), |()| {})
+}
+
 /// The write of a whole block mapped with `TESS_MAP_WHOLE` is done
 /// (`Fs::written`).
 ///

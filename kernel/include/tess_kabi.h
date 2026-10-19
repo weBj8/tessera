@@ -282,6 +282,11 @@
 #define TESS_RENAME_REPLACED 2
 
 /**
+ * Most blocks of one `tess_fs_map_range`.
+ */
+#define TESS_MAP_RANGE_MAX 32
+
+/**
  * `JobStep.kind` values, also the move kinds of [`tess_fs_move_alloc`].
  */
 #define TESS_JOB_RESTRIPE 0
@@ -1103,6 +1108,32 @@ int32_t tess_fs_map(struct tess_fs *f,
                     uint32_t *disk,
                     uint64_t *off,
                     bool *fresh);
+
+/**
+ * Map logical blocks `first..first + n` of `ino` for whole-block writes
+ * in one transaction (`Fs::map_whole_range`): each block's disk, offset
+ * and whether it is unwritten (then `tess_fs_written_range` must follow
+ * its write). At most `TESS_MAP_RANGE_MAX` blocks.
+ *
+ * # Safety
+ * `f` must be live; `disk`, `off` and `unwritten` must hold `n` entries.
+ */
+int32_t tess_fs_map_range(struct tess_fs *f,
+                          uint64_t ino,
+                          uint64_t first,
+                          uint32_t n,
+                          uint32_t *disk,
+                          uint64_t *off,
+                          bool *unwritten);
+
+/**
+ * The writes of blocks mapped by `tess_fs_map_range` are done
+ * (`Fs::written_range`).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_written_range(struct tess_fs *f, uint64_t ino, uint64_t first, uint32_t n);
 
 /**
  * The write of a whole block mapped with `TESS_MAP_WHOLE` is done

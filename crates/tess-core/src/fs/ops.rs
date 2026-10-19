@@ -1602,6 +1602,47 @@ impl Fs {
         })
     }
 
+    /// [`Fs::map_whole`] for logical blocks `first..first + n` in one
+    /// transaction (writeback of a sequential stream: one map per block
+    /// queued every block's writer on the mount lock). Each block's
+    /// location and whether it is unwritten.
+    pub fn map_whole_range(
+        &mut self,
+        ino: u64,
+        first: u64,
+        n: u32,
+    ) -> Result<Vec<(Loc, bool)>, FsError> {
+        self.ready()?;
+        self.run(|c| {
+            let d = c.inode(ino)?;
+            if d.mode & mode::S_IFMT != mode::S_IFREG {
+                return Err(FsError::Inval);
+            }
+            let mut out = Vec::new();
+            for b in first..first.saturating_add(u64::from(n)) {
+                let m = c.bmap(ino, b, Create::Whole)?.ok_or(FsError::Io)?;
+                out.push((c.loc(m.addr)?, m.unwritten));
+            }
+            Ok(out)
+        })
+    }
+
+    /// [`Fs::written`] for logical blocks `first..first + n`, one
+    /// transaction.
+    pub fn written_range(&mut self, ino: u64, first: u64, n: u32) -> Result<(), FsError> {
+        self.ready()?;
+        self.run(|c| {
+            for b in first..first.saturating_add(u64::from(n)) {
+                if let Some(m) = c.bmap(ino, b, Create::No)?
+                    && m.unwritten
+                {
+                    c.bmap(ino, b, Create::Meta)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// The write of a whole block mapped by [`Fs::map_whole`] is done:
     /// readers see it from now on. Nothing for a block that is no longer
     /// unwritten or no longer there (truncated meanwhile).
