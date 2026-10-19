@@ -287,6 +287,7 @@ pub enum ConfigCmd {
 
 #[cfg(test)]
 mod replay_tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
     fn env(from: u32, boot: u64, seq: u64, time_ms: u64) -> Envelope {
