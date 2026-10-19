@@ -342,9 +342,88 @@ static int write_batch(struct inode *inode, struct folio **f, int n, void *buf)
 }
 
 /*
+ * Blocks of one writeback written at once: each block's map, disk write
+ * and completion run on a worker, so the disk writes of a sequential
+ * write overlap (and go to all the disks of a striped file at once)
+ * instead of one 64 KiB synchronous write after the other.
+ */
+#define TESS_WB_PAR 8
+
+struct tess_wb {
+	atomic_t pending;
+	int err;
+	wait_queue_head_t wq;
+};
+
+struct tess_wb_work {
+	struct work_struct work;
+	struct inode *inode;
+	struct tess_wb *wb;
+	struct folio *f[TESS_BATCH];
+	int n;
+};
+
+static void tess_wb_work_fn(struct work_struct *w)
+{
+	struct tess_wb_work *ww = container_of(w, struct tess_wb_work, work);
+	struct tess_sb *s = TESS_SB(ww->inode->i_sb);
+	struct tess_wb *wb = ww->wb;
+	void *buf = tess_buf_get(s);
+	int err = 0, i;
+
+	if (buf) {
+		err = write_batch(ww->inode, ww->f, ww->n, buf);
+	} else {
+		for (i = 0; i < ww->n; i++) {
+			int e = tess_write_folio(ww->inode, ww->f[i]);
+
+			if (e) {
+				mapping_set_error(ww->inode->i_mapping, e);
+				err = e;
+			}
+			folio_end_writeback(ww->f[i]);
+		}
+	}
+	tess_buf_put(s, buf);
+	kfree(ww);
+	if (err)
+		WRITE_ONCE(wb->err, err);
+	if (atomic_dec_and_test(&wb->pending))
+		wake_up(&wb->wq);
+}
+
+/* Write a batch on a worker (here when there is no memory for one). */
+static void wb_submit(struct inode *inode, struct tess_wb *wb,
+		      struct folio **f, int n, void *buf)
+{
+	struct tess_wb_work *ww = kmalloc(sizeof(*ww), GFP_NOFS | __GFP_NOWARN);
+	int err;
+
+	if (!ww) {
+		err = write_batch(inode, f, n, buf);
+		if (err)
+			WRITE_ONCE(wb->err, err);
+		return;
+	}
+	INIT_WORK(&ww->work, tess_wb_work_fn);
+	ww->inode = inode;
+	ww->wb = wb;
+	memcpy(ww->f, f, n * sizeof(*f));
+	ww->n = n;
+	atomic_inc(&wb->pending);
+	queue_work(tm.wb_wq, &ww->work);
+}
+
+/* Wait until at most `left` batches of `wb` are in flight. */
+static void wb_wait(struct tess_wb *wb, int left)
+{
+	wait_event(wb->wq, atomic_read(&wb->pending) <= left);
+}
+
+/*
  * Writeback: dirty folios of one file system block go out with one map
- * and one disk write (G29); without memory for the bounce buffer, one
- * folio at a time.
+ * and one disk write (G29), TESS_WB_PAR blocks at once; without memory
+ * for the bounce buffer, one folio at a time.
  */
 static int tess_writepages(struct address_space *mapping,
 			   struct writeback_control *wbc)
@@ -354,7 +433,10 @@ static int tess_writepages(struct address_space *mapping,
 	u64 bs = s->block_size, blk = U64_MAX;
 	struct folio *f[TESS_BATCH], *folio = NULL;
 	void *buf = tess_buf_get(s);
+	struct tess_wb wb = { .pending = ATOMIC_INIT(0) };
 	int err = 0, n = 0;
+
+	init_waitqueue_head(&wb.wq);
 
 	while ((folio = writeback_iter(mapping, wbc, folio, &err))) {
 		loff_t pos = folio_pos(folio);
@@ -376,21 +458,19 @@ static int tess_writepages(struct address_space *mapping,
 		fits = n > 0 && pos / bs == blk && n < TESS_BATCH &&
 		       folio_pos(f[n - 1]) + folio_size(f[n - 1]) == pos;
 		if (!fits && n) {
-			e = write_batch(inode, f, n, buf);
-			if (e)
-				err = e;
+			wb_wait(&wb, TESS_WB_PAR - 1);
+			wb_submit(inode, &wb, f, n, buf);
 			n = 0;
 		}
 		if (!n)
 			blk = pos / bs;
 		f[n++] = folio;
 	}
-	if (n) {
-		int e = write_batch(inode, f, n, buf);
-
-		if (e)
-			err = e;
-	}
+	if (n)
+		wb_submit(inode, &wb, f, n, buf);
+	wb_wait(&wb, 0);
+	if (READ_ONCE(wb.err))
+		err = wb.err;
 	tess_buf_put(s, buf);
 	return err;
 }
