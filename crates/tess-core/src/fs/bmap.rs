@@ -1053,6 +1053,11 @@ impl Ctx<'_> {
             }
             return Ok(np);
         }
+        // Read through the pointer as it is on disk: a copy added below is
+        // made only when this transaction applies (a read queued through
+        // the new pointer could go to it).
+        let exp0 = self.ind_expect(ino, gen_, level, first);
+        self.block(p, &exp0)?;
         let np = self.fix_meta_copies(p, fix, true, n)?;
         if np != *p {
             self.set_ptr(ino, gen_, at, &np)?;

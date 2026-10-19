@@ -2590,8 +2590,10 @@ impl Fs {
         // again, forever).
         if !self.reload_started {
             self.forget_geometry_blocks();
-            // The alloc map files may have grown or got copies.
+            // The alloc map files may have grown or got copies, and so may
+            // the inode file (its map is looked up again).
             self.alloc.segs.clear();
+            self.cache.ifile.clear();
             // The barrier's holder may have changed system files that no
             // token covers (a disk added grows the allocation map files):
             // nothing cached is trusted. The barrier's loss synced, so
