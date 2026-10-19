@@ -161,8 +161,6 @@ static void tess_put_super(struct super_block *sb)
 	/* Prefetch reads hold folios of evicted inodes no longer, but may
 	 * still be finishing. */
 	flush_workqueue(tm.ra_wq);
-	/* Background writeback workers end with the mount's buffers. */
-	flush_workqueue(tm.wb_wq);
 	/* Marking the log slot clean changes the journal table. */
 	err = tess_meta_begin(s, TESS_MODE_XW);
 	if (!err) {
@@ -282,7 +280,6 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	INIT_DELAYED_WORK(&s->sync_work, tess_sync_work);
 	INIT_LIST_HEAD(&s->list);
 	init_waitqueue_head(&s->refs_wq);
-	init_waitqueue_head(&s->wb_waitq);
 	s->sb = sb;
 	s->name = kstrdup(fc->source, GFP_KERNEL);
 	if (!s->name) {

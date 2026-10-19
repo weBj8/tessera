@@ -412,29 +412,13 @@ struct tess_wb_group {
  * than TESS_WB_PAR in flight while its open group (counted, not queued)
  * keeps the count above zero (waking at zero only deadlocked fsync).
  */
-static void wb_done(struct tess_sb *s, struct tess_wb *wb, int err)
+static void wb_done(struct tess_wb *wb, int err)
 {
 	if (err)
 		WRITE_ONCE(wb->err, err);
-	atomic_dec(&s->wb_inflight);
-	wake_up(&s->wb_waitq);
 	atomic_dec(&wb->pending);
 	wake_up(&wb->wq);
 	tess_wb_put(wb);
-}
-
-/*
- * Queue `n` more blocks: at most TESS_WB_PAR blocks of a mount are queued
- * at a time, over all passes (a background pass returns without waiting
- * for its writes; unbounded, thousands queued behind a member that does
- * not answer kept an fsync waiting minutes). Only blocks being queued
- * count: a pass's open group never holds others back.
- */
-static void wb_throttle(struct tess_sb *s, int n)
-{
-	wait_event(s->wb_waitq, atomic_read(&s->wb_inflight) == 0 ||
-				atomic_read(&s->wb_inflight) + n <= TESS_WB_PAR);
-	atomic_add(n, &s->wb_inflight);
 }
 
 /* The last block of a group is written: mark it written, end writeback. */
@@ -473,7 +457,7 @@ static void wb_group_done(struct tess_wb_group *g, struct inode *inode)
 			folio_end_writeback(ww->f[j]);
 		}
 		kfree(ww);
-		wb_done(s, wb, err);
+		wb_done(wb, err);
 	}
 	kfree(g);
 }
@@ -522,7 +506,7 @@ static void tess_wb_work_fn(struct work_struct *w)
 	}
 	tess_buf_put(s, buf);
 	kfree(ww);
-	wb_done(s, wb, err);
+	wb_done(wb, err);
 }
 
 static struct tess_wb_work *wb_work(struct inode *inode, struct tess_wb *wb,
@@ -554,7 +538,6 @@ static void wb_submit(struct inode *inode, struct tess_wb *wb,
 		return;
 	}
 	tess_wb_get(wb);
-	wb_throttle(TESS_SB(inode->i_sb), 1);
 	queue_work(tm.wb_wq, &ww->work);
 }
 
@@ -576,7 +559,6 @@ static void wb_group_submit(struct inode *inode, struct tess_wb_group *g)
 						    g->n, disk, off, g->unwritten));
 		tess_meta_end(s);
 	}
-	wb_throttle(s, g->n);
 	if (err) {
 		/* Each block on its own (maps it, or reports the error). */
 		for (i = 0; i < g->n; i++)
@@ -700,19 +682,10 @@ static int tess_writepages(struct address_space *mapping,
 	if (n)
 		wb_batch(inode, wb, &g, f, n, buf);
 	wb_group_submit(inode, g);
-	/*
-	 * Background writeback (the flusher, a few MiB per pass) does not
-	 * wait for its writes: the next pass starts while they are in
-	 * flight (waiting made one stream's writeback one pass at a time).
-	 * The folios stay under writeback until their blocks are written;
-	 * errors reach the mapping. Data integrity writeback waits.
-	 */
 	if (wb) {
-		if (wbc->sync_mode == WB_SYNC_ALL) {
-			wb_wait(wb, 0);
-			if (READ_ONCE(wb->err))
-				err = wb->err;
-		}
+		wb_wait(wb, 0);
+		if (READ_ONCE(wb->err))
+			err = wb->err;
 		tess_wb_put(wb);
 	}
 	tess_buf_put(s, buf);
