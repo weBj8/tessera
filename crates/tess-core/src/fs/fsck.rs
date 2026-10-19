@@ -150,6 +150,8 @@ impl Fs {
     }
 
     /// Steps 1 to 3 of a check: inodes, namespace, link counts.
+    // Out of line: the kernel's stack frame limit.
+    #[inline(never)]
     fn fsck_steps13(
         &mut self,
         geo: &super::geo::Geometry,
@@ -328,6 +330,8 @@ impl Fs {
         Ok((r, fixes, inos))
     }
 
+    // Out of line: the kernel's stack frame limit.
+    #[inline(never)]
     fn fsck_pass(&mut self, repair: bool, memo: &mut Memo) -> Result<Report, FsError> {
         self.ready()?;
         // Boxed: the kernel's stack frame limit.
