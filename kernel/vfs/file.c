@@ -682,10 +682,19 @@ static int tess_writepages(struct address_space *mapping,
 	if (n)
 		wb_batch(inode, wb, &g, f, n, buf);
 	wb_group_submit(inode, g);
+	/*
+	 * Background writeback (the flusher, a few MiB per pass) does not
+	 * wait for its writes: the next pass starts while they are in
+	 * flight (waiting made one stream's writeback one pass at a time).
+	 * The folios stay under writeback until their blocks are written;
+	 * errors reach the mapping. Data integrity writeback waits.
+	 */
 	if (wb) {
-		wb_wait(wb, 0);
-		if (READ_ONCE(wb->err))
-			err = wb->err;
+		if (wbc->sync_mode == WB_SYNC_ALL) {
+			wb_wait(wb, 0);
+			if (READ_ONCE(wb->err))
+				err = wb->err;
+		}
 		tess_wb_put(wb);
 	}
 	tess_buf_put(s, buf);
