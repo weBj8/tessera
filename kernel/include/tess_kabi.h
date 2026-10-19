@@ -1239,6 +1239,25 @@ int32_t tess_fs_written(struct tess_fs *f, uint64_t ino, uint64_t logical);
 int32_t tess_fs_alloc_range(struct tess_fs *f, uint64_t ino, uint64_t first, uint64_t count);
 
 /**
+ * Whether the descriptor set should move off a disk that is down
+ * (`Fs::desc_wants_move`).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+bool tess_fs_desc_wants_move(struct tess_fs *f);
+
+/**
+ * Move the descriptor set off the disks that are down (§7.2,
+ * `Fs::move_descriptor`): takes the barrier token in `XW`. `*moved`:
+ * whether this call moved it.
+ *
+ * # Safety
+ * `f` must be live; `moved` writable.
+ */
+int32_t tess_fs_move_descriptor(struct tess_fs *f, bool *moved);
+
+/**
  * Repair metadata copies on disk `disk` of inodes `from..to`, at most
  * `max` (`Fs::repair_meta`): `*copies` made, `*next` where to continue,
  * `*more` whether to. Takes the barrier token in `XW`.

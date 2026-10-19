@@ -326,19 +326,48 @@ impl Geometry {
     pub fn max_ino(&self) -> u64 {
         u64::from(self.n_ino_regions) * u64::from(INOS_PER_REGION)
     }
+}
 
-    /// Descriptor set (§7.2): the first 1, 3 or 5 disks. The full design has
-    /// the FSM pick them across failure groups and record the choice; until
-    /// then the set is a pure function of the disk count, so every node
-    /// agrees on it without extra state.
-    pub fn desc_set(n_disks: usize) -> usize {
-        match n_disks {
-            0 => 0,
-            1 | 2 => 1,
-            3 | 4 => 3,
-            _ => 5,
+/// The descriptor set (§7.2, GPFS descriptor quorum): 1, 3 or 5 disks
+/// as the file system has (`legacy_desc_set` of its ready disks), on as
+/// many failure groups as possible: the disks of `keep` that are up
+/// first, then a disk of each failure group not in the set yet, then
+/// others (by index). Disks that are down, emptying, removed or not
+/// reachable yet are not picked.
+pub fn pick_desc_set(
+    geo: &Geometry,
+    down: &alloc::collections::BTreeSet<u32>,
+    keep: &[u32],
+) -> Vec<u32> {
+    use tess_format::desc::DiskStatus;
+    let ready: Vec<&Disk> = geo
+        .disks
+        .iter()
+        .filter(|d| d.status == DiskStatus::Ready)
+        .collect();
+    let want = tess_format::desc::legacy_desc_set(ready.len() as u32) as usize;
+    let ok: Vec<&Disk> = ready
+        .into_iter()
+        .filter(|d| !down.contains(&d.index))
+        .collect();
+    let mut set: Vec<u32> = Vec::new();
+    for k in keep {
+        if set.len() < want && ok.iter().any(|d| d.index == *k) && !set.contains(k) {
+            set.push(*k);
         }
     }
+    let fg_of = |i: u32| ok.iter().find(|d| d.index == i).map_or(0, |d| d.fg);
+    for d in &ok {
+        if set.len() < want && !set.contains(&d.index) && !set.iter().any(|s| fg_of(*s) == d.fg) {
+            set.push(d.index);
+        }
+    }
+    for d in &ok {
+        if set.len() < want && !set.contains(&d.index) {
+            set.push(d.index);
+        }
+    }
+    set
 }
 
 #[cfg(test)]

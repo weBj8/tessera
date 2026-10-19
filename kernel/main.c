@@ -251,7 +251,7 @@ struct tess_prep_work {
 static void tess_prep_work_fn(struct work_struct *w)
 {
 	struct tess_prep_work *pw = container_of(w, struct tess_prep_work, work);
-	struct tess_sb *s;
+	struct tess_sb *s, *move = NULL;
 
 	mutex_lock(&tm.mounts_lock);
 	list_for_each_entry(s, &tm.mounts, list) {
@@ -259,10 +259,34 @@ static void tess_prep_work_fn(struct work_struct *w)
 		if (tess_fs_prepare_changed(s->fs, pw->blob, pw->len) > 0 &&
 		    s->disks)
 			tess_disks_members(s);
+		/* A disk of the descriptor set went down (§7.2): move it. */
+		if (!move && !READ_ONCE(s->expelled) &&
+		    tess_fs_desc_wants_move(s->fs)) {
+			atomic_inc(&s->refs);
+			move = s;
+		}
 		tess_unlock(s);
 	}
 	mutex_unlock(&tm.mounts_lock);
 	kfree(pw);
+	if (move) {
+		/* Outside mounts_lock: the barrier's revokes take it. */
+		bool moved = false;
+		int err = tess_meta_begin(move, TESS_MODE_XW);
+
+		if (!err) {
+			err = TESS_RUN(move, tess_fs_move_descriptor(move->fs,
+								     &moved));
+			tess_meta_end(move);
+		}
+		if (err)
+			pr_warn("tessera: moving the descriptor of %16phN off a down disk: %d\n",
+				move->fs_id, err);
+		else if (moved)
+			pr_info("tessera: descriptor of %16phN moved off a down disk\n",
+				move->fs_id);
+		tess_mount_put(move);
+	}
 }
 
 /*

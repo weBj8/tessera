@@ -83,11 +83,45 @@ pub struct FsDescriptor {
     pub log_slots: u32,
     pub mount_gen: u64,
     pub state: FsState,
+    /// The disks (indexes) holding this descriptor (§7.2, GPFS descriptor
+    /// quorum): up to 5, on different failure groups where possible; 0
+    /// ends the list. All zero (a file system made before): the first 1,
+    /// 3 or 5 disks ([`legacy_desc_set`]).
+    pub desc_disks: [u32; MAX_DESC_DISKS],
+}
+
+/// Most disks holding the descriptor (GPFS: 5 with 5 failure groups).
+pub const MAX_DESC_DISKS: usize = 5;
+
+/// The descriptor set of a file system made before `desc_disks`: the first
+/// 1, 3 or 5 of its `n` disks.
+pub fn legacy_desc_set(n: u32) -> u32 {
+    match n {
+        0 => 0,
+        1 | 2 => 1,
+        3 | 4 => 3,
+        _ => 5,
+    }
 }
 
 impl FsDescriptor {
     pub fn fs_id_lo(&self) -> u64 {
         fs_id_lo(&self.fs_id)
+    }
+
+    /// The disks holding this descriptor ([`FsDescriptor::desc_disks`]):
+    /// the first `.1` of `.0`.
+    pub fn desc_set(&self) -> ([u32; MAX_DESC_DISKS], usize) {
+        let n = self.desc_disks.iter().take_while(|d| **d != 0).count();
+        if n > 0 {
+            return (self.desc_disks, n);
+        }
+        let mut v = [0u32; MAX_DESC_DISKS];
+        let n = legacy_desc_set(self.n_disks) as usize;
+        for (i, d) in v.iter_mut().take(n).enumerate() {
+            *d = i as u32 + 1;
+        }
+        (v, n)
     }
 
     fn validate(&self) -> Result<(), FormatError> {
@@ -197,8 +231,12 @@ impl FsDescriptor {
         w.u64(self.policy_ino)?;
         w.u32(self.log_slots)?;
         w.u32(self.state as u32)?;
-        w.u64(self.mount_gen)
+        w.u64(self.mount_gen)?;
+        for d in &self.desc_disks {
+            w.u32(*d)?;
+        }
         // Remainder of the payload stays zero (reserved).
+        Ok(())
     }
 
     fn decode_payload(r: &mut Reader<'_>) -> Result<Self, FormatError> {
@@ -236,6 +274,11 @@ impl FsDescriptor {
         let log_slots = r.u32()?;
         let state = FsState::from_u32(r.u32()?)?;
         let mount_gen = r.u64()?;
+        // Zero in descriptors made before (reserved space).
+        let mut desc_disks = [0u32; MAX_DESC_DISKS];
+        for d in &mut desc_disks {
+            *d = r.u32()?;
+        }
         r.zeros(r.remaining())?;
         Ok(Self {
             fs_id,
@@ -270,6 +313,7 @@ impl FsDescriptor {
             policy_ino,
             log_slots,
             mount_gen,
+            desc_disks,
             state,
         })
     }
@@ -326,6 +370,70 @@ pub fn choose_descriptor(
         }
     }
     best.cloned().ok_or(FormatError::NoQuorum)
+}
+
+/// Pick the committed descriptor from the replicas read on disks (§7.2,
+/// GPFS descriptor quorum): `replicas` pairs a disk index with what its
+/// two slots hold (disks not read are absent). A candidate is committed if
+/// a strict majority of its own descriptor set ([`FsDescriptor::desc_set`])
+/// holds it; the highest such `desc_gen` wins. A set moves (a disk of it
+/// went down) by writing the next generation, naming the new set, to the
+/// new set: until a majority of that has it, the previous one still has
+/// its majority.
+///
+/// A newer generation seen that could be committed (the disks of its set
+/// holding it plus those not read are a majority) but cannot be shown to
+/// be is a lost quorum, not a reason to fall back to an older one.
+pub fn choose_descriptor_on(replicas: &[(u32, ReplicaSlots)]) -> Result<FsDescriptor, FormatError> {
+    let all = || {
+        replicas
+            .iter()
+            .flat_map(|(_, r)| [r.a.as_ref(), r.b.as_ref()])
+            .flatten()
+    };
+    // (holding it, holding it or not read) of `cand`'s own set.
+    let votes = |cand: &FsDescriptor| {
+        let (set, n) = cand.desc_set();
+        let set = set.get(..n).unwrap_or(&[]);
+        let mut held = 0;
+        let mut maybe = 0;
+        for d in set {
+            match replicas.iter().find(|(i, _)| i == d) {
+                Some((_, r)) => {
+                    if [r.a.as_ref(), r.b.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .any(|x| x == cand)
+                    {
+                        held += 1;
+                        maybe += 1;
+                    }
+                }
+                None => maybe += 1,
+            }
+        }
+        (held, maybe, set.len())
+    };
+    let mut best: Option<&FsDescriptor> = None;
+    for cand in all() {
+        if best.is_some_and(|b| b.desc_gen >= cand.desc_gen) {
+            continue;
+        }
+        let (held, _, n) = votes(cand);
+        if held > n / 2 {
+            best = Some(cand);
+        }
+    }
+    let best = best.ok_or(FormatError::NoQuorum)?;
+    for cand in all() {
+        if cand.desc_gen > best.desc_gen {
+            let (_, maybe, n) = votes(cand);
+            if maybe > n / 2 {
+                return Err(FormatError::NoQuorum);
+            }
+        }
+    }
+    Ok(best.clone())
 }
 
 /// Slot to write the next generation into: the one not holding `current_gen`

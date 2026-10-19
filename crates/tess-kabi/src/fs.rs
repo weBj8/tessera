@@ -1869,6 +1869,38 @@ fn move_sel(kind: u32, arg: u32) -> Option<tess_core::fs::MoveSel> {
     }
 }
 
+/// Whether the descriptor set should move off a disk that is down
+/// (`Fs::desc_wants_move`).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_desc_wants_move(f: *mut tess_fs) -> bool {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return false;
+    };
+    !f.recovery && f.mkfs.is_none() && f.fs.as_ref().is_some_and(|x| x.desc_wants_move())
+}
+
+/// Move the descriptor set off the disks that are down (§7.2,
+/// `Fs::move_descriptor`): takes the barrier token in `XW`. `*moved`:
+/// whether this call moved it.
+///
+/// # Safety
+/// `f` must be live; `moved` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_move_descriptor(f: *mut tess_fs, moved: *mut bool) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    result(f.fs().and_then(|x| x.move_descriptor()), |m| {
+        // SAFETY: caller contract.
+        unsafe { put(moved, m) }
+    })
+}
+
 /// Repair metadata copies on disk `disk` of inodes `from..to`, at most
 /// `max` (`Fs::repair_meta`): `*copies` made, `*next` where to continue,
 /// `*more` whether to. Takes the barrier token in `XW`.

@@ -199,6 +199,25 @@ impl Disks {
         self.mount_cache(fs_id, slot, 64 * MB as usize)
     }
 
+    /// Mount with the disks in `self.down` known down (as the module is
+    /// told before it mounts).
+    fn mount_down(&mut self, fs_id: [u8; 16], slot: u16) -> Fs {
+        let md = self
+            .labels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| MountDisk {
+                index: i as u32 + 1,
+                nsd_id: l.nsd_id,
+                data_start: l.data_start,
+            })
+            .collect();
+        let mut fs = Fs::new(fs_id, slot, 0, 1, md, 64 * MB as usize);
+        fs.set_down_disks(self.down.iter().copied().collect());
+        drive(&mut fs, self, |f| f.mount(now())).unwrap();
+        fs
+    }
+
     fn mount_cache(&mut self, fs_id: [u8; 16], slot: u16, cache: usize) -> Fs {
         let md = self
             .labels
@@ -2764,4 +2783,55 @@ fn metadata_copies_survive_a_down_disk() {
     }
     let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(r.clean(), "{:?}", r.problems);
+}
+
+/// The descriptor set (§7.2, GPFS descriptor quorum): picked on different
+/// failure groups at mkfs; a disk of it goes down and the set moves to a
+/// disk of another failure group, so losing a second disk of the old set
+/// still leaves a majority of the new one; a disk added while mounted is
+/// not needed in it.
+#[test]
+fn descriptor_set_moves_off_a_down_disk() {
+    let mut d = Disks::new(&[96 * MB, 96 * MB, 96 * MB, 96 * MB]);
+    let id = d.mkfs_meta(2, &[], 0, 3, 3);
+    let mut fs = d.mount(id, 0);
+    assert_eq!(fs.desc_disks(), vec![1, 2, 3]);
+    let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG | 0o644).unwrap();
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    // Disk 2 goes down: the set moves to 1, 3, 4.
+    d.down = vec![2];
+    fs.set_down_disks([2u32].into_iter().collect());
+    assert!(fs.desc_wants_move());
+    assert!(drive(&mut fs, &mut d, |x| x.move_descriptor()).unwrap());
+    assert_eq!(fs.desc_disks(), vec![1, 3, 4]);
+    assert!(!fs.desc_wants_move());
+    assert!(!drive(&mut fs, &mut d, |x| x.move_descriptor()).unwrap());
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    // Disks 1 and 2 down: 3 and 4 are a majority of the new set (of the
+    // old one, 1 2 3, only 3 would be left).
+    d.down = vec![1, 2];
+    let mut fs = d.mount_down(id, 1);
+    assert_eq!(fs.desc_disks(), vec![1, 3, 4]);
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.lookup(ROOT, b"f"))
+            .unwrap()
+            .map(|a| a.ino),
+        Some(f)
+    );
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    // Disks 3 and 4 down: no majority of the committed set: no mount.
+    d.down = vec![3, 4];
+    let md = d
+        .labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| MountDisk {
+            index: i as u32 + 1,
+            nsd_id: l.nsd_id,
+            data_start: l.data_start,
+        })
+        .collect();
+    let mut fs = Fs::new(id, 0, 0, 1, md, 64 * MB as usize);
+    fs.set_down_disks([3u32, 4].into_iter().collect());
+    assert!(drive(&mut fs, &mut d, |x| x.mount(now())).is_err());
 }

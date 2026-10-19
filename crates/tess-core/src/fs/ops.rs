@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 use tess_format::block::BlockType;
 use tess_format::desc::DiskEntry;
-use tess_format::desc::{DESC_BLOCK_SIZE, FsDescriptor, ReplicaSlots, choose_descriptor};
+use tess_format::desc::{DESC_BLOCK_SIZE, FsDescriptor, ReplicaSlots, choose_descriptor_on};
 use tess_format::dir::ftype;
 use tess_format::inode::{self, DiskInode, Ts, mode};
 use tess_format::systab::{JournalSlot, SlotState, decode_table, encode_table};
@@ -188,8 +188,11 @@ pub struct Fs {
     /// Placement rules (§18.3), from the configuration.
     policy: crate::policy::Policy,
     /// Descriptor slot (0 = A, 1 = B) holding the committed descriptor on
-    /// each disk of the descriptor set, as read at mount.
-    desc_active: Vec<Option<usize>>,
+    /// each disk read (by disk index), as read or last written.
+    desc_active: Vec<(u32, Option<usize>)>,
+    /// The cached descriptor slots were dropped for a fresh read (kept
+    /// across the retries of one call).
+    desc_dropped: bool,
     /// Journal commits and the bytes of metadata they logged (§21.1).
     pub commits: u64,
     pub commit_bytes: u64,
@@ -289,6 +292,7 @@ impl Fs {
             recover: false,
             policy: crate::policy::Policy::default(),
             desc_active: Vec::new(),
+            desc_dropped: false,
             commits: 0,
             commit_bytes: 0,
             folding: false,
@@ -582,16 +586,22 @@ impl Fs {
         }
     }
 
-    /// Descriptor replicas of the descriptor set (slots A and B per disk).
-    /// Out of line and filled in place: descriptors are large for a kernel
-    /// stack.
+    /// Descriptor slots (A and B) of every disk that is not down (§7.2):
+    /// the committed descriptor names its own set, so all are read. Out of
+    /// line and filled in place: descriptors are large for a kernel stack.
     #[inline(never)]
-    fn gather_descriptors(&mut self, set: usize) -> Result<Vec<ReplicaSlots>, FsError> {
-        let mut replicas: Vec<ReplicaSlots> = Vec::new();
+    fn gather_descriptors(&mut self) -> Result<Vec<(u32, ReplicaSlots)>, FsError> {
+        let mut replicas: Vec<(u32, ReplicaSlots)> = Vec::new();
         let mut need = false;
-        for d in self.disks.iter().take(set) {
-            replicas.push(ReplicaSlots::default());
-            let Some(r) = replicas.last_mut() else { break };
+        for d in self.disks.iter() {
+            // Down (its copies are skipped) or removed (never read).
+            if self.alloc.down.contains(&d.index) || d.data_start == 0 {
+                continue;
+            }
+            replicas.push((d.index, ReplicaSlots::default()));
+            let Some((_, r)) = replicas.last_mut() else {
+                break;
+            };
             for (i, off) in [0, DESC_SLOT_B].into_iter().enumerate() {
                 let loc = Loc::new(d.index, d.data_start + off);
                 match self.cache.get(loc, DESC_BLOCK_SIZE) {
@@ -612,19 +622,27 @@ impl Fs {
         Ok(replicas)
     }
 
+    /// Which slot of each disk holds `desc`.
+    fn active_slots(
+        replicas: &[(u32, ReplicaSlots)],
+        desc: &FsDescriptor,
+    ) -> Vec<(u32, Option<usize>)> {
+        replicas
+            .iter()
+            .map(|(i, r)| {
+                let p = [r.a.as_ref(), r.b.as_ref()]
+                    .iter()
+                    .position(|d| d.is_some_and(|d| *d == *desc));
+                (*i, p)
+            })
+            .collect()
+    }
+
     #[inline(never)]
     fn read_descriptor(&mut self) -> Result<(), FsError> {
-        let set = Geometry::desc_set(self.disks.len());
-        let replicas = self.gather_descriptors(set)?;
-        let desc = Box::new(choose_descriptor(&replicas, set).map_err(|_| FsError::Corrupt)?);
-        self.desc_active = replicas
-            .iter()
-            .map(|r| {
-                [r.a.as_ref(), r.b.as_ref()]
-                    .iter()
-                    .position(|d| d.is_some_and(|d| *d == *desc))
-            })
-            .collect();
+        let replicas = self.gather_descriptors()?;
+        let desc = Box::new(choose_descriptor_on(&replicas).map_err(|_| FsError::Corrupt)?);
+        self.desc_active = Self::active_slots(&replicas, &desc);
         if desc.n_disks as usize != self.disks.len() {
             return Err(FsError::Inval);
         }
@@ -668,29 +686,89 @@ impl Fs {
         Ok(())
     }
 
+    /// Read the committed descriptor again, past the cache (another node
+    /// may have written a newer one): before writing the next generation.
+    /// The caller holds the barrier in `XW`. Retried after `Need` without
+    /// dropping the slots again.
+    #[inline(never)]
+    fn reread_descriptor(&mut self) -> Result<(), FsError> {
+        if !self.desc_dropped {
+            let ds: Vec<(u32, u64)> = self.disks.iter().map(|d| (d.index, d.data_start)).collect();
+            for (i, s) in ds {
+                self.cache
+                    .forget_range(i, s, DESC_SLOT_B + DESC_BLOCK_SIZE as u64);
+            }
+            self.desc_dropped = true;
+        }
+        let replicas = self.gather_descriptors()?;
+        self.desc_dropped = false;
+        let desc = choose_descriptor_on(&replicas).map_err(|_| FsError::Corrupt)?;
+        if desc.desc_gen >= self.desc.as_ref().map_or(0, |d| d.desc_gen) {
+            self.desc_active = Self::active_slots(&replicas, &desc);
+            self.desc = Some(Box::new(desc));
+        }
+        Ok(())
+    }
+
     /// Re-read the descriptor of a mounted file system that has `n` disks
     /// now (one was added while mounted). Kept as it is unless the newest
     /// descriptor names `n` disks (its adder writes it last).
     #[inline(never)]
     fn refresh_descriptor(&mut self, n: usize) -> Result<(), FsError> {
-        let set = Geometry::desc_set(n);
-        let replicas = self.gather_descriptors(set)?;
-        let Ok(desc) = choose_descriptor(&replicas, set) else {
+        let replicas = self.gather_descriptors()?;
+        let Ok(desc) = choose_descriptor_on(&replicas) else {
             return Ok(());
         };
         if desc.n_disks as usize != n {
             return Ok(());
         }
-        self.desc_active = replicas
-            .iter()
-            .map(|r| {
-                [r.a.as_ref(), r.b.as_ref()]
-                    .iter()
-                    .position(|d| d.is_some_and(|d| *d == desc))
-            })
-            .collect();
+        self.desc_active = Self::active_slots(&replicas, &desc);
         self.desc = Some(Box::new(desc));
         Ok(())
+    }
+
+    /// The disks of the descriptor set (§7.2).
+    pub fn desc_disks(&self) -> Vec<u32> {
+        self.desc.as_ref().map_or(Vec::new(), |d| {
+            let (v, n) = d.desc_set();
+            v.get(..n).unwrap_or(&[]).to_vec()
+        })
+    }
+
+    /// The descriptor set should move (§7.2, GPFS): a disk of it is down,
+    /// a majority of it is up, and a disk that is up can take its place.
+    pub fn desc_wants_move(&self) -> bool {
+        let Some(geo) = self.geo.as_ref() else {
+            return false;
+        };
+        let cur = self.desc_disks();
+        let down = cur.iter().filter(|d| self.alloc.down.contains(d)).count();
+        if down == 0 || 2 * (cur.len() - down) <= cur.len() {
+            return false;
+        }
+        let new = super::geo::pick_desc_set(geo, &self.alloc.down, &cur);
+        new.iter().any(|d| !cur.contains(d))
+    }
+
+    /// Move the descriptor set off the disks that are down (§7.2): under
+    /// the barrier in `XW`, read the committed descriptor again and write
+    /// the next generation, naming the new set, to the new set. Returns
+    /// whether it moved.
+    pub fn move_descriptor(&mut self) -> Result<bool, FsError> {
+        self.ready()?;
+        self.run(|c| {
+            if c.locks.enabled {
+                c.need(barrier_key(), Mode::Xw)?;
+            }
+            Ok(())
+        })?;
+        self.reread_descriptor()?;
+        if !self.desc_wants_move() {
+            return Ok(false);
+        }
+        let n = self.desc.as_ref().ok_or(FsError::Stale)?.n_disks;
+        self.write_descriptor(n, false)?;
+        Ok(true)
     }
 
     /// A disk added to the file system while it is mounted can be reached
@@ -1527,7 +1605,7 @@ impl Fs {
         }
         let ok = match (d.status, status) {
             (DiskStatus::Ready, DiskStatus::Emptying) => {
-                index as usize > Geometry::desc_set(geo.disks.len())
+                !self.desc_disks().contains(&index)
                     && d.usage == DiskUsage::DataOnly
                     && geo
                         .disks
@@ -2528,32 +2606,56 @@ impl Fs {
         // 3. Durable and checkpointed, then the descriptor.
         self.sync()?;
         self.checkpoint()?;
-        self.write_descriptor(index)
+        self.write_descriptor(index, true)
     }
 
     /// Queue the descriptor of a file system that now has `n` disks
-    /// (next generation) on its new descriptor set: the inactive slot of
-    /// disks that held it, slot A (B zeroed) on the others.
-    fn write_descriptor(&mut self, n: u32) -> Result<(), FsError> {
+    /// (next generation) on its descriptor set, picked again (§7.2): the
+    /// disks of the old set that are up stay, failure groups it lacks get
+    /// one. The inactive slot of disks holding the committed one, slot A
+    /// (B zeroed) on the others; the old set's other disks keep theirs (a
+    /// majority of the new set holds the newer generation once written).
+    fn write_descriptor(&mut self, n: u32, reread: bool) -> Result<(), FsError> {
+        // Another node may have written one meanwhile.
+        if reread {
+            self.reread_descriptor()?;
+        }
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
         let mut desc = self.desc.as_deref().ok_or(FsError::Stale)?.clone();
+        let (old, k) = desc.desc_set();
+        let old = old.get(..k).unwrap_or(&[]).to_vec();
+        let mut g = geo.clone();
+        g.disks.retain(|d| d.index <= n);
+        let set = super::geo::pick_desc_set(&g, &self.alloc.down, &old);
+        if set.is_empty() {
+            return Err(FsError::Inval);
+        }
         desc.n_disks = n;
         desc.desc_gen += 1;
+        desc.desc_disks = [0; tess_format::desc::MAX_DESC_DISKS];
+        for (s, d) in desc.desc_disks.iter_mut().zip(&set) {
+            *s = *d;
+        }
         let mut b = alloc::vec![0u8; DESC_BLOCK_SIZE];
         desc.encode_block(&mut b)?;
         let mut ios = Vec::new();
-        for (i, d) in geo
-            .disks
-            .iter()
-            .take(Geometry::desc_set(n as usize))
-            .enumerate()
-        {
-            match self.desc_active.get(i).copied().flatten() {
-                Some(a) => ios.push(IoReq::Write {
-                    loc: Loc::new(d.index, d.data_start + if a == 0 { DESC_SLOT_B } else { 0 }),
-                    data: b.clone(),
-                    alt: Alts::NONE,
-                }),
+        let mut active = Vec::new();
+        for i in &set {
+            let d = g.disk(*i)?;
+            let cur = self
+                .desc_active
+                .iter()
+                .find(|(x, _)| x == i)
+                .and_then(|(_, a)| *a);
+            match cur {
+                Some(a) => {
+                    ios.push(IoReq::Write {
+                        loc: Loc::new(d.index, d.data_start + if a == 0 { DESC_SLOT_B } else { 0 }),
+                        data: b.clone(),
+                        alt: Alts::NONE,
+                    });
+                    active.push((*i, Some(1 - a)));
+                }
                 None => {
                     ios.push(IoReq::Write {
                         loc: Loc::new(d.index, d.data_start),
@@ -2565,13 +2667,23 @@ impl Fs {
                         len: DESC_BLOCK_SIZE as u64,
                         alt: Alts::NONE,
                     });
+                    active.push((*i, Some(0)));
                 }
             }
         }
-        for d in geo.disks.iter().take(Geometry::desc_set(n as usize)) {
-            ios.push(IoReq::Flush { disk: d.index });
+        for i in &set {
+            ios.push(IoReq::Flush { disk: *i });
+        }
+        // The slots written hold the committed one from now on; the
+        // cached copies of them are stale.
+        for i in &set {
+            if let Ok(d) = g.disk(*i) {
+                self.cache
+                    .forget_range(*i, d.data_start, DESC_SLOT_B + DESC_BLOCK_SIZE as u64);
+            }
         }
         self.queue.extend(ios);
+        self.desc_active = active;
         self.desc = Some(Box::new(desc));
         Ok(())
     }

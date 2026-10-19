@@ -678,7 +678,8 @@ fn build(
             alt: Alts::NONE,
         });
     }
-    for d in b.geo.disks.iter().take(Geometry::desc_set(disks.len())) {
+    let set = super::geo::pick_desc_set(&b.geo, &Default::default(), &[]);
+    for d in b.geo.disks.iter().filter(|d| set.contains(&d.index)) {
         out.push(IoReq::Write {
             loc: Loc::new(d.index, d.data_start),
             data: dblock.clone(),
@@ -934,6 +935,14 @@ fn descriptor(
         log_slots: p.log_slots,
         mount_gen: 0,
         state: FsState::Clean,
+        desc_disks: {
+            let mut a = [0u32; tess_format::desc::MAX_DESC_DISKS];
+            let set = super::geo::pick_desc_set(geo, &Default::default(), &[]);
+            for (s, d) in a.iter_mut().zip(&set) {
+                *s = *d;
+            }
+            a
+        },
     };
     let mut dblock = vec![0u8; DESC_BLOCK_SIZE];
     desc.encode_block(&mut dblock)?;
