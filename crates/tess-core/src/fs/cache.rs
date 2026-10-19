@@ -277,6 +277,37 @@ impl Cache {
         self.units.contains_key(&loc)
     }
 
+    /// The block at `old` (`len` bytes) is found at `new` from now on (its
+    /// first copy changed: the copy at `old` left it, §19.3): every cached
+    /// unit inside it moves there, with its state and token.
+    pub fn rekey(&mut self, old: Loc, new: Loc, len: u64) {
+        let end = Loc::new(old.disk, old.off + len);
+        let moved = |l: Loc| Loc::new(new.disk, new.off + (l.off - old.off));
+        let keys: Vec<Loc> = self.units.range(old..end).map(|(k, _)| *k).collect();
+        for k in keys {
+            if let Some(u) = self.units.remove(&k)
+                && let Some(x) = self.units.insert(moved(k), u)
+            {
+                self.bytes -= x.data.len();
+            }
+            if let Some(t) = self.loc_key.get(&k).copied() {
+                self.untag(k);
+                self.tag(moved(k), t);
+            }
+            for f in self.fifo.iter_mut().filter(|f| **f == k) {
+                *f = moved(k);
+            }
+        }
+        let alts: Vec<Loc> = self.alts.range(old..end).map(|(k, _)| *k).collect();
+        for k in alts {
+            self.alts.remove(&k);
+        }
+        let wanted: Vec<Loc> = self.wanted.range(old..end).map(|(k, _)| *k).collect();
+        for k in wanted {
+            self.wanted.remove(&k);
+        }
+    }
+
     /// Whether the cached block at `loc` passed its CRC check.
     pub fn verified(&self, loc: Loc) -> bool {
         self.units.get(&loc).is_some_and(|u| u.verified)
@@ -557,6 +588,25 @@ pub struct Tx {
     pub allocated: u64,
     /// Quota usage changes, merged into [`Cache::qpending`] on apply.
     pub qdelta: Vec<((u8, u32), QDelta)>,
+    /// Rarely used parts, boxed: the transaction lives on the stack of
+    /// every operation (kernel frame limit).
+    x: Option<alloc::boxed::Box<TxExtra>>,
+}
+
+/// The rarely used parts of a [`Tx`].
+#[derive(Default)]
+pub struct TxExtra {
+    /// Metadata blocks moved by this transaction (`old`, `new`, length):
+    /// their units are read from `old` until [`Tx::apply`] moves them in
+    /// the cache (`Cache::rekey`), so an aborted transaction leaves the
+    /// cache as it was.
+    moves: Vec<(Loc, Loc, u64)>,
+    /// Other copies of blocks whose copies this transaction changed, set
+    /// in the cache at apply (`Cache::rebase_alts`).
+    pub rebase: Vec<(Loc, u64, Alts)>,
+    /// Block 0 of the inode file, if this transaction moved it or changed
+    /// its copies (until the descriptor names it).
+    pub ifile_root: Option<tess_format::addr::BlockPtr>,
     /// The file data block `(ino, logical)` of a `zero` or `copy` write,
     /// by its first location: a copy the write misses (its disk went down
     /// meanwhile) is marked stale (`Fs::missed`, §14.2).
@@ -564,6 +614,49 @@ pub struct Tx {
 }
 
 impl Tx {
+    /// The rarely used parts, made on first use.
+    pub fn x(&mut self) -> &mut TxExtra {
+        self.x.get_or_insert_with(Default::default)
+    }
+
+    /// Block 0 of the inode file as this transaction left it.
+    pub fn ifile_root(&self) -> Option<tess_format::addr::BlockPtr> {
+        self.x.as_ref().and_then(|x| x.ifile_root)
+    }
+
+    /// Where the unit at `loc` is read from: a block this transaction
+    /// moved is still cached (or on disk) at its old place.
+    pub fn src(&self, loc: Loc) -> Loc {
+        let Some(x) = self.x.as_ref() else {
+            return loc;
+        };
+        for (old, new, len) in &x.moves {
+            if loc.disk == new.disk && loc.off >= new.off && loc.off < new.off + len {
+                return Loc::new(old.disk, old.off + (loc.off - new.off));
+            }
+        }
+        loc
+    }
+
+    /// The metadata block at `old` (`len` bytes) is at `new` from now on:
+    /// its units written by this transaction move, the others are read
+    /// from `old` until the transaction applies.
+    pub fn rekey(&mut self, old: Loc, new: Loc, len: u64) {
+        let old = self.src(old);
+        self.x().moves.push((old, new, len));
+        let end = Loc::new(old.disk, old.off + len);
+        let moved = |l: Loc| Loc::new(new.disk, new.off + (l.off - old.off));
+        let keys: Vec<Loc> = self.w.range(old..end).map(|(k, _)| *k).collect();
+        for k in keys {
+            if let Some(v) = self.w.remove(&k) {
+                self.w.insert(moved(k), v);
+            }
+            if self.unsealed.remove(&k) {
+                self.unsealed.insert(moved(k));
+            }
+        }
+    }
+
     pub fn read<'a>(
         &'a self,
         cache: &'a mut Cache,
@@ -577,7 +670,7 @@ impl Tx {
                 Err(FsError::Corrupt)
             };
         }
-        cache.get(loc, len)
+        cache.get(self.src(loc), len)
     }
 
     /// Writable copy of a unit (copy-on-write from the cache).
@@ -591,7 +684,15 @@ impl Tx {
         let e = match self.w.entry(loc) {
             alloc::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             alloc::collections::btree_map::Entry::Vacant(v) => {
-                v.insert((cache.copy_of(loc, len)?, kind))
+                let from = self.x.as_ref().map_or(loc, |x| {
+                    x.moves
+                        .iter()
+                        .find(|(_, n, l)| {
+                            loc.disk == n.disk && loc.off >= n.off && loc.off < n.off + l
+                        })
+                        .map_or(loc, |(o, n, _)| Loc::new(o.disk, o.off + (loc.off - n.off)))
+                });
+                v.insert((cache.copy_of(from, len)?, kind))
             }
         };
         if e.0.len() == len {
@@ -625,9 +726,19 @@ impl Tx {
 
     /// Merge into the cache; returns the side effects to apply.
     pub fn apply(self, cache: &mut Cache) -> Effects {
+        let x = self.x.map(|b| *b).unwrap_or_default();
+        for (old, new, len) in &x.moves {
+            cache.rekey(*old, *new, *len);
+        }
         for (loc, (data, kind)) in self.w {
             let unsealed = self.unsealed.contains(&loc);
             cache.put_dirty(loc, data, kind, unsealed);
+        }
+        for (l, len, alt) in &x.rebase {
+            cache.rebase_alts(*l, *len, *alt);
+        }
+        if let Some(p) = x.ifile_root {
+            cache.ifile_root = Some(p);
         }
         for (key, d) in self.qdelta {
             let e = cache.qpending.entry(key).or_insert(QDelta {
@@ -642,7 +753,7 @@ impl Tx {
             zero: self.zero,
             copy: self.copy,
             data: self.data,
-            owners: self.owners,
+            owners: x.owners,
             freed: self.freed,
             allocated: self.allocated,
         }

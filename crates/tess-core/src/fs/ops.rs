@@ -798,6 +798,9 @@ impl Fs {
             self.cache.ifile_root = None;
             return Ok(());
         }
+        // What the new descriptor names is home first.
+        self.sync()?;
+        self.checkpoint()?;
         self.reread_descriptor()?;
         let n = {
             let d = self.desc.as_deref_mut().ok_or(FsError::Stale)?;
@@ -1055,9 +1058,12 @@ impl Fs {
     }
 
     #[inline(never)]
-    fn open_journal(&mut self) -> Result<(), FsError> {
+    /// This node's journal slot and its file's blocks.
+    fn journal_blocks(
+        &mut self,
+    ) -> Result<(JournalSlot, Vec<tess_format::addr::BlockPtr>), FsError> {
         let slot = self.slot;
-        let (entry, blocks) = self.run(|c| {
+        self.run(|c| {
             let e = Self::slot_entry(c, slot)?;
             let d = c.inode(e.journal_ino)?;
             let n = d.size / c.geo.block_size() as u64;
@@ -1070,7 +1076,25 @@ impl Fs {
                 );
             }
             Ok((e, blocks))
-        })?;
+        })
+    }
+
+    /// The journal file's blocks may have moved (a disk was emptied while
+    /// mounted, §19.3): log pages go to where they are now.
+    fn refresh_journal_blocks(&mut self) -> Result<(), FsError> {
+        if self.jnl.is_none() {
+            return Ok(());
+        }
+        let (_, blocks) = self.journal_blocks()?;
+        if let Some(j) = self.jnl.as_mut() {
+            j.set_blocks(blocks);
+        }
+        Ok(())
+    }
+
+    fn open_journal(&mut self) -> Result<(), FsError> {
+        let slot = self.slot;
+        let (entry, blocks) = self.journal_blocks()?;
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
         let mut j = match self.jnl.take() {
             Some(j) => j,
@@ -1171,6 +1195,7 @@ impl Fs {
             ),
         };
         let saved = self.alloc.cursor();
+        self.alloc.segs_added.clear();
         let mut c = Ctx {
             geo,
             cache: &mut self.cache,
@@ -1215,6 +1240,9 @@ impl Fs {
             }
             Err(e) => {
                 self.alloc.restore(saved);
+                for k in core::mem::take(&mut self.alloc.segs_added) {
+                    self.alloc.segs.remove(&k);
+                }
                 // Out of space while freed blocks wait for the commit that
                 // makes their freeing durable: commit, then run again.
                 if e == FsError::NoSpace && self.alloc.n_quarantined() > 0 && !read_only {
@@ -1673,6 +1701,33 @@ impl Fs {
         to: u64,
         max: usize,
     ) -> Result<(u64, Option<u64>), FsError> {
+        self.meta_pass(super::bmap::MetaFix::Repair(disk), from, to, max)
+    }
+
+    /// Move every metadata copy off disk `disk` (emptied or lost, §19.3)
+    /// for the inodes in `from..to`, at most `max` of them, as
+    /// [`Fs::repair_meta`]. Nothing for a disk without metadata.
+    pub fn move_meta_off(
+        &mut self,
+        disk: u32,
+        from: u64,
+        to: u64,
+        max: usize,
+    ) -> Result<(u64, Option<u64>), FsError> {
+        let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+        if geo.disk(disk)?.usage == tess_format::desc::DiskUsage::DataOnly {
+            return Ok((0, None));
+        }
+        self.meta_pass(super::bmap::MetaFix::MoveOff(disk), from, to, max)
+    }
+
+    fn meta_pass(
+        &mut self,
+        fix: super::bmap::MetaFix,
+        from: u64,
+        to: u64,
+        max: usize,
+    ) -> Result<(u64, Option<u64>), FsError> {
         self.ready()?;
         // Nothing of this node's is dirty: its cached units' copies are
         // all on disk before blocks get new copies.
@@ -1698,7 +1753,7 @@ impl Fs {
                     if done == max {
                         return Ok((copies, Some(ino)));
                     }
-                    copies += c.repair_meta_of(ino, disk)?;
+                    copies += c.repair_meta_of(ino, fix)?;
                     done += 1;
                 }
             }
@@ -1710,14 +1765,18 @@ impl Fs {
             for d in 1..=self.disks.len() as u32 {
                 self.queue.push_back(IoReq::Flush { disk: d });
             }
+            // This node's journal may have moved: its next commit goes
+            // there (after the copies queued above).
+            if matches!(fix, super::bmap::MetaFix::MoveOff(_)) {
+                self.refresh_journal_blocks()?;
+            }
         }
         self.sync()?;
-        // Done: the descriptor names the copies of the blocks it names.
-        if r.1.is_none() {
-            self.sync()?;
+        if r.0 > 0 && matches!(fix, super::bmap::MetaFix::MoveOff(_)) {
             self.checkpoint()?;
-            self.desc_names_changed()?;
         }
+        // The descriptor names the blocks it names where they are now.
+        self.desc_names_changed()?;
         Ok(r)
     }
 
@@ -1765,14 +1824,29 @@ impl Fs {
         if d.status == status {
             return Ok(());
         }
+        let down = &self.alloc.down;
+        let other = |u: Use| {
+            geo.disks.iter().any(|x| {
+                x.index != index
+                    && x.status == DiskStatus::Ready
+                    && !down.contains(&x.index)
+                    && x.takes(u)
+            })
+        };
         let ok = match (d.status, status) {
             (DiskStatus::Ready, DiskStatus::Emptying) => {
-                !self.desc_disks().contains(&index)
-                    && d.usage == DiskUsage::DataOnly
+                // Its data and metadata need somewhere to go; metadata
+                // blocks a snapshot shares cannot move (G57).
+                (d.usage == DiskUsage::MetadataOnly || other(Use::Data(d.pool)))
+                    && (d.usage == DiskUsage::DataOnly
+                        || (other(Use::Meta) && geo.snaps.is_empty()))
+                    // The descriptor set keeps a majority elsewhere.
                     && geo
                         .disks
                         .iter()
-                        .any(|x| x.index != index && x.takes(Use::Data(d.pool)))
+                        .filter(|x| x.index != index && x.status == DiskStatus::Ready)
+                        .count()
+                        > 0
             }
             (DiskStatus::Emptying, DiskStatus::Ready | DiskStatus::Removed) => true,
             _ => false,
@@ -1815,6 +1889,12 @@ impl Fs {
         }
         // Free space counts `Ready` disks only.
         self.reload = true;
+        // The descriptor set leaves a disk that is emptied (ready disks
+        // only take it), still under the barrier.
+        if status == DiskStatus::Emptying && self.desc_disks().contains(&index) {
+            let n = self.desc.as_ref().ok_or(FsError::Stale)?.n_disks;
+            self.write_descriptor(n, false)?;
+        }
         Ok(())
     }
 
@@ -1951,7 +2031,7 @@ impl Fs {
                         let at = size % bs;
                         let l = Loc::new(loc.disk, loc.off + at);
                         c.tx.zero.push((l, alt.shifted(at), bs - at));
-                        c.tx.owners.push((l, ino, size / bs));
+                        c.tx.x().owners.push((l, ino, size / bs));
                     }
                     d = c.inode(ino)?;
                 }
@@ -2250,7 +2330,7 @@ impl Fs {
                     let (loc, alt) = c.locs(&p)?;
                     let l = Loc::new(loc.disk, loc.off + from);
                     c.tx.zero.push((l, alt.shifted(from), to - from));
-                    c.tx.owners.push((l, ino, b));
+                    c.tx.x().owners.push((l, ino, b));
                 }
                 Ok(())
             };
@@ -2534,6 +2614,8 @@ impl Fs {
         if self.disks.len() >= n {
             self.refresh_descriptor(n)?;
         }
+        // Its journal's blocks may have moved off an emptied disk.
+        self.refresh_journal_blocks()?;
         // Snapshots may have come or gone.
         self.load_snaps()?;
         // Free space of the disks that take blocks: a statistic, read

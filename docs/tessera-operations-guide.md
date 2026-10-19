@@ -331,11 +331,13 @@ tess job cancel 3
 ```
 
 New files use an added disk at once; existing data moves only with
-`restripe`. `remove-disk` takes the first NSD's name of the disk, works only
-for data disks outside the descriptor set (the first 1, 3 or 5 disks), and
-runs on a node that mounts the file system. New blocks stop going to the
-disk, its blocks are moved, then it leaves the file system and its NSDs are
-free.
+`restripe`. `remove-disk` takes the first NSD's name of the disk and runs on
+a node that mounts the file system. New blocks stop going to the disk, the
+descriptor moves off it if it held a copy, its metadata (metadata changes
+pause on every node meanwhile) and then its data are moved, then it leaves
+the file system and its NSDs are free. Any disk can go as long as its pool
+keeps a disk for data and, for a metadata disk, another metadata disk takes
+its metadata; a metadata disk cannot be removed while snapshots exist.
 
 Jobs run on every node that mounts the file system, in chunks of 16,384
 inodes; chunks of a node that fails are handed out again. One job per file

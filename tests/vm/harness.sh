@@ -1275,9 +1275,21 @@ copies() {
 	vm "${VMS[2]}" "tess fs set-copies fs5 2 --meta" | tee -a "$LOGS/copies.meta"
 	[ "$(grep -c Done "$LOGS/copies.meta")" = 2 ]
 	[ "$(vm "${VMS[2]}" "cat $m/meta-* | wc -l")" = 50 ]
+	log "remove c0 (metadata, descriptor set) while mounted everywhere and ${VMS[1]} appends"
+	vm "${VMS[1]}" "for i in \$(seq 200); do echo \$i >> $m/during-rm.log; sleep 0.05; done" &
+	vm "${VMS[2]}" "tess fs remove-disk fs5 c0" | tee "$LOGS/copies.remove"
+	wait
+	grep -q 'removed c0 from fs5' "$LOGS/copies.remove"
+	for v in "${VMS[@]}"; do
+		[ "$(vm "$v" "echo 3 >/proc/sys/vm/drop_caches; ls $m/d | wc -l; cat $m/d/f* | sha256sum")" = "$(printf '40\n%s' "$sum")" ] ||
+			{ log "FAIL: $v reads other data after removing c0"; return 1; }
+		[ "$(vm "$v" "wc -l <$m/during-rm.log")" = 200 ]
+	done
 	for v in "${VMS[@]}"; do
 		vm "$v" "umount $m"
 	done
+	log "mount again after the removal"
+	vm "${VMS[0]}" "tess fs mount fs5 $m && ls $m/d | wc -l && umount $m" | tee -a "$LOGS/copies.remove"
 	vm "${VMS[0]}" "tess fs fsck fs5" | tee "$LOGS/copies.fsck"
 	grep -q ' 0 problems, 0 repaired, 0 orphans' "$LOGS/copies.fsck"
 	log "PASS: block copies: a disk down while written, repaired, the other copy lost, copies changed"

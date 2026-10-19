@@ -1956,9 +1956,14 @@ pub unsafe extern "C" fn tess_fs_move_descriptor(f: *mut tess_fs, moved: *mut bo
     })
 }
 
+/// `tess_fs_repair_meta` disk bit: move every metadata copy off the
+/// disk instead (`Fs::move_meta_off`, emptying it).
+pub const TESS_META_OFF: u32 = 1 << 30;
+
 /// Repair metadata copies on disk `disk` of inodes `from..to`, at most
-/// `max` (`Fs::repair_meta`): `*copies` made, `*next` where to continue,
-/// `*more` whether to. Takes the barrier token in `XW`.
+/// `max` (`Fs::repair_meta`; with `TESS_META_OFF`, move them off it):
+/// `*copies` made, `*next` where to continue, `*more` whether to. Takes
+/// the barrier token in `XW`.
 ///
 /// # Safety
 /// `f` must be live; outputs writable.
@@ -1977,9 +1982,16 @@ pub unsafe extern "C" fn tess_fs_repair_meta(
     let Some(f) = (unsafe { fs(f) }) else {
         return TESS_EINVAL;
     };
+    let empty = disk & TESS_META_OFF != 0;
+    let disk = disk & !TESS_META_OFF;
     result(
-        f.fs()
-            .and_then(|x| x.repair_meta(disk, from, to, max as usize)),
+        f.fs().and_then(|x| {
+            if empty {
+                x.move_meta_off(disk, from, to, max as usize)
+            } else {
+                x.repair_meta(disk, from, to, max as usize)
+            }
+        }),
         |(c, nx)| {
             // SAFETY: caller contract.
             unsafe {

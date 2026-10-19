@@ -55,6 +55,9 @@ pub struct AllocState {
     /// only under the barrier (disks added, metadata copies repaired):
     /// dropped when it comes back, updated by the repair.
     pub segs: BTreeMap<(u64, u64), (BlockPtr, u32)>,
+    /// Keys of `segs` filled by the operation running now: forgotten if
+    /// it fails (they may hold its uncommitted pointers).
+    pub segs_added: Vec<(u64, u64)>,
 }
 
 impl AllocState {
@@ -138,6 +141,7 @@ impl Ctx<'_> {
                 let g = self.sys_gen(map)?;
                 if self.view.is_none() {
                     self.alloc.segs.insert((map, logical), (a, g));
+                    self.alloc.segs_added.push((map, logical));
                 }
                 (a, g)
             }

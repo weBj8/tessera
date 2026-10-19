@@ -1015,3 +1015,93 @@ fn add_disk_while_mounted() {
     let r = c.op(0, |f| f.fsck(false)).unwrap();
     assert!(r.clean(), "{:?}", r.problems);
 }
+
+/// A metadata disk in the descriptor set emptied and removed while two
+/// nodes mount the file system and one keeps working (§19.3): the other
+/// node's journal moves too (it re-reads where its journal is when the
+/// barrier comes back), its crash is recovered from where the journal is
+/// now, and with the old disk gone everything is there and fsck is clean.
+#[test]
+fn remove_a_metadata_disk_while_mounted() {
+    use tess_core::fs::MoveSel;
+    use tess_format::desc::DiskStatus;
+    let mut c = Cluster::new(2);
+    let dir = c.create(1, ROOT, "d", mode::S_IFDIR | 0o755).unwrap();
+    let mut files = Vec::new();
+    for i in 0..40 {
+        files.push(
+            c.create(1, dir, &format!("a{i}"), mode::S_IFREG | 0o644)
+                .unwrap(),
+        );
+    }
+    for (k, f) in files.iter().enumerate().take(8) {
+        for blk in 0..4 {
+            c.op(1, |x| x.map(*f, blk + k as u64, true)).unwrap();
+        }
+    }
+    c.op(1, |x| x.sync()).unwrap();
+    c.op(0, |x| x.set_disk_status(1, DiskStatus::Emptying))
+        .unwrap();
+    let mut from = Some(0);
+    let mut n = 0;
+    let mut step = 0;
+    while let Some(f) = from {
+        let (m, next) = c.op(0, |x| x.move_meta_off(1, f, u64::MAX, 16)).unwrap();
+        n += m;
+        from = next;
+        // The other node works in between.
+        c.create(1, dir, &format!("b{step}"), mode::S_IFREG | 0o644)
+            .unwrap();
+        step += 1;
+    }
+    assert!(n > 0);
+    for f in &files {
+        let mut from = Some(0);
+        while let Some(s) = from {
+            let (mv, next) = c
+                .op(0, |x| x.move_alloc(*f, s, 8, MoveSel::OffDisk(1)))
+                .unwrap();
+            for m in &mv {
+                c.exec(IoReq::Copy {
+                    from: m.from,
+                    from_alt: tess_core::fs::cache::Alts::NONE,
+                    to: m.to,
+                    alt: tess_core::fs::cache::Alts::NONE,
+                    len: 64 * 1024,
+                });
+            }
+            c.op(0, |x| x.move_switch(*f, MoveSel::OffDisk(1), &mv))
+                .unwrap();
+            from = next;
+        }
+    }
+    for i in 0..20 {
+        c.create(1, dir, &format!("c{i}"), mode::S_IFREG | 0o644)
+            .unwrap();
+    }
+    c.op(1, |x| x.sync()).unwrap();
+    c.op(0, |x| x.sync()).unwrap();
+    assert_eq!(c.op(0, |x| x.disk_used(1)).unwrap(), 0);
+    c.op(0, |x| x.set_disk_status(1, DiskStatus::Removed))
+        .unwrap();
+    // More work on node 1, synced, then it dies: replayed from its journal
+    // where it is now.
+    for i in 0..10 {
+        c.create(1, dir, &format!("e{i}"), mode::S_IFREG | 0o644)
+            .unwrap();
+    }
+    c.op(1, |x| x.sync()).unwrap();
+    c.crash_and_recover(1);
+    // The old disk is gone.
+    c.disks[0].fill(0xa5);
+    let names = c.names(0, dir);
+    for want in (0..40)
+        .map(|i| format!("a{i}"))
+        .chain((0..20).map(|i| format!("c{i}")))
+        .chain((0..10).map(|i| format!("e{i}")))
+    {
+        assert!(names.contains(&want), "{want} missing");
+    }
+    let r = c.op(0, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+}

@@ -1598,15 +1598,12 @@ fn empty_remove_and_restripe_disks() {
             .count()
     };
     assert!(on(&mut fs, &mut d, 4) > 0);
-    // Disks in the descriptor set, metadata disks and the last disk of a
-    // pool cannot be emptied.
-    for i in [1, 2] {
-        assert!(
-            drive(&mut fs, &mut d, |x| x
-                .set_disk_status(i, DiskStatus::Emptying))
-            .is_err()
-        );
-    }
+    // The only metadata disk cannot be emptied (nowhere to go).
+    assert!(
+        drive(&mut fs, &mut d, |x| x
+            .set_disk_status(1, DiskStatus::Emptying))
+        .is_err()
+    );
     // As the kernel calls it: state change and usage in one call, the
     // whole call repeated after every missing read.
     let used = drive(&mut fs, &mut d, |x| {
@@ -2946,4 +2943,135 @@ fn metadata_copies_change_after_create() {
     assert!(b.iter().all(|p| p.replicas().count() == 1), "{b:?}");
     let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(r.clean(), "{:?}", r.problems);
+}
+
+/// Emptying a metadata disk in the descriptor set while mounted (§19.3,
+/// GPFS `mmdeldisk`): its metadata (system files, journals, the inode
+/// file, directories, indirect blocks) moves to the other metadata disks,
+/// the descriptor set leaves it, and once its data moved too it is
+/// removed; the file system mounts without it, everything is there and
+/// fsck is clean. With metadata copies 1 and 2.
+#[test]
+fn empty_and_remove_a_metadata_disk() {
+    use tess_core::fs::MoveSel;
+    use tess_format::desc::DiskStatus;
+    for meta in [1u8, 2] {
+        let mut d = Disks::new(&[96 * MB, 96 * MB, 96 * MB, 96 * MB]);
+        let id = d.mkfs_meta(2, &[], 0, 1, meta);
+        let mut fs = d.mount(id, 0);
+        let bs = fs.block_size() as usize;
+        let dir = create(&mut fs, &mut d, ROOT, "dir", mode::S_IFDIR | 0o755).unwrap();
+        let mut files = Vec::new();
+        for i in 0..200 {
+            files.push(
+                create(
+                    &mut fs,
+                    &mut d,
+                    dir,
+                    &format!("f{i:03}"),
+                    mode::S_IFREG | 0o644,
+                )
+                .unwrap(),
+            );
+        }
+        let big = create(&mut fs, &mut d, ROOT, "big", mode::S_IFREG | 0o644).unwrap();
+        for b in 0..40u64 {
+            let (loc, _) = drive(&mut fs, &mut d, |x| x.map(big, b * 64, true))
+                .unwrap()
+                .unwrap();
+            d.exec(IoReq::Write {
+                loc,
+                data: vec![b as u8 + 1; bs],
+                alt: tess_core::fs::cache::Alts::NONE,
+            });
+        }
+        drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+        let victim = 1;
+        assert!(fs.desc_disks().contains(&victim));
+        drive(&mut fs, &mut d, |x| {
+            x.set_disk_status(victim, DiskStatus::Emptying)
+        })
+        .unwrap();
+        assert!(!fs.desc_disks().contains(&victim), "{:?}", fs.desc_disks());
+        // Metadata first (every inode, system ones too), then data.
+        let mut moved = 0;
+        let mut from = Some(0);
+        while let Some(f) = from {
+            let (c, next) = drive(&mut fs, &mut d, |x| {
+                x.move_meta_off(victim, f, u64::MAX, 30)
+            })
+            .unwrap();
+            moved += c;
+            from = next;
+        }
+        assert!(moved > 0);
+        // Data of regular files (directories are metadata).
+        for ino in files.iter().copied().chain([big]) {
+            let mut from = Some(0);
+            while let Some(f) = from {
+                let (mv, next) = drive(&mut fs, &mut d, |x| {
+                    x.move_alloc(ino, f, 9, MoveSel::OffDisk(victim))
+                })
+                .unwrap();
+                for m in &mv {
+                    let data = d.read(m.from, bs);
+                    d.exec(IoReq::Write {
+                        loc: m.to,
+                        data,
+                        alt: tess_core::fs::cache::Alts::NONE,
+                    });
+                }
+                drive(&mut fs, &mut d, |x| {
+                    x.move_switch(ino, MoveSel::OffDisk(victim), &mv)
+                })
+                .unwrap();
+                from = next;
+            }
+        }
+        // Still in use: more files, written through the moved journal.
+        for i in 200..260 {
+            files.push(
+                create(
+                    &mut fs,
+                    &mut d,
+                    dir,
+                    &format!("f{i:03}"),
+                    mode::S_IFREG | 0o644,
+                )
+                .unwrap(),
+            );
+        }
+        drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+        assert_eq!(
+            drive(&mut fs, &mut d, |x| x.disk_used(victim)).unwrap(),
+            0,
+            "meta {meta}"
+        );
+        drive(&mut fs, &mut d, |x| {
+            x.set_disk_status(victim, DiskStatus::Removed)
+        })
+        .unwrap();
+        // A crash now: the journal replays from where it is now.
+        drop(fs);
+        // The disk is gone: its contents are garbage.
+        d.data[victim as usize - 1].fill(0xa5);
+        let mut fs = d.mount(id, 0);
+        for i in 0..260 {
+            assert!(
+                drive(&mut fs, &mut d, |x| x
+                    .lookup(dir, format!("f{i:03}").as_bytes()))
+                .unwrap()
+                .is_some(),
+                "f{i:03} (meta {meta})"
+            );
+        }
+        for b in 0..40u64 {
+            let (loc, _) = drive(&mut fs, &mut d, |x| x.map(big, b * 64, false))
+                .unwrap()
+                .unwrap();
+            assert_eq!(d.read(loc, bs), vec![b as u8 + 1; bs], "block {b}");
+        }
+        let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+        assert!(r.clean(), "meta {meta}: {:?}", r.problems);
+    }
 }

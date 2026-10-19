@@ -49,6 +49,14 @@ struct Rec {
 }
 
 impl Journal {
+    /// The journal file's blocks moved (a disk was emptied, §19.3): the
+    /// same pages, copied, at new places.
+    pub fn set_blocks(&mut self, blocks: Vec<BlockPtr>) {
+        if blocks.len() == self.blocks.len() {
+            self.blocks = blocks;
+        }
+    }
+
     pub fn new(slot: u16, blocks: Vec<BlockPtr>, geo: &Geometry) -> Self {
         Self {
             slot,

@@ -54,6 +54,17 @@ pub enum Create {
     Place(BlockPtr),
 }
 
+/// What a metadata repair pass does to each metadata block (§14.2,
+/// §19.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetaFix {
+    /// Rewrite the copies on this disk (0: none) from another copy, add
+    /// missing copies, free extra ones.
+    Repair(u32),
+    /// Move every copy off this disk (emptied or lost).
+    MoveOff(u32),
+}
+
 /// Where the pointer to a block lives.
 #[derive(Clone, Copy)]
 enum Parent {
@@ -280,7 +291,7 @@ impl Ctx<'_> {
                     alt,
                     len: bs,
                 });
-                self.tx.owners.push((to, ino, logical));
+                self.tx.x().owners.push((to, ino, logical));
             }
             np.addr = q.addr;
         }
@@ -952,14 +963,14 @@ impl Ctx<'_> {
     /// the file system's metadata copies (written while a disk was down)
     /// get the missing ones. The caller holds the barrier in `XW`: nobody
     /// else writes metadata meanwhile. Returns the copies queued.
-    pub(crate) fn repair_meta_of(&mut self, ino: u64, disk: u32) -> Result<u64, FsError> {
+    pub(crate) fn repair_meta_of(&mut self, ino: u64, fix: MetaFix) -> Result<u64, FsError> {
         let d = match self.inode(ino) {
             Err(FsError::Stale) => return Ok(0),
             r => r?,
         };
         let mut n = 0;
         if !d.xattr_blk.is_hole() {
-            let np = self.fix_meta_copies(&d.xattr_blk, disk, true, true, &mut n)?;
+            let np = self.fix_meta_copies(&d.xattr_blk, fix, true, &mut n)?;
             if np != d.xattr_blk {
                 let mut d2 = self.inode(ino)?;
                 d2.xattr_blk = np;
@@ -982,32 +993,35 @@ impl Ctx<'_> {
                 continue;
             }
             let (gen_, levels) = (d.generation, d.levels);
-            let np = self.repair_tree(
+            self.repair_tree(
                 ino,
                 gen_,
                 &p,
+                Parent::Tail(i),
                 levels,
                 i as u64 * top_span,
-                disk,
+                fix,
                 meta_leaf,
                 &mut n,
             )?;
-            if np != p {
-                self.set_ptr(ino, gen_, Parent::Tail(i), &np)?;
-            }
         }
         Ok(n)
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Repair the subtree of block `p`, pointed to from `at`: a block's
+    /// new pointer goes into its parent before anything below it is
+    /// looked at, so lookups during the walk (allocations reading the
+    /// alloc map) see where it is now.
     fn repair_tree(
         &mut self,
         ino: u64,
         gen_: u32,
         p: &BlockPtr,
+        at: Parent,
         level: u8,
         first: u64,
-        disk: u32,
+        fix: MetaFix,
         meta_leaf: bool,
         n: &mut u64,
     ) -> Result<BlockPtr, FsError> {
@@ -1022,21 +1036,27 @@ impl Ctx<'_> {
             use super::geo::sysino;
             let named = matches!(ino, sysino::DISKTAB | sysino::POOLTAB | sysino::JNLTAB)
                 || (ino == sysino::INODE_FILE && first == 0);
-            let np = self.fix_meta_copies(p, disk, true, !named, n)?;
+            let np = self.fix_meta_copies(p, fix, !named, n)?;
             if np != *p
                 && (sysino::ALLOC_MAP..sysino::ALLOC_MAP + u64::from(super::geo::MAX_POOLS))
                     .contains(&ino)
-                && let Some(e) = self.alloc.segs.get_mut(&(ino, first))
             {
-                e.0 = np;
+                // Looked up again (from this transaction's pointers).
+                self.alloc.segs.remove(&(ino, first));
             }
             if ino == sysino::INODE_FILE && first == 0 && np != *p {
                 // Records of inodes below `ipb` are found through it.
-                self.cache.ifile_root = Some(np);
+                self.tx.x().ifile_root = Some(np);
+            }
+            if np != *p {
+                self.set_ptr(ino, gen_, at, &np)?;
             }
             return Ok(np);
         }
-        let np = self.fix_meta_copies(p, disk, true, true, n)?;
+        let np = self.fix_meta_copies(p, fix, true, n)?;
+        if np != *p {
+            self.set_ptr(ino, gen_, at, &np)?;
+        }
         let per = self.per_ind();
         let child_span = span(per as u64, level - 1).ok_or(FsError::Corrupt)?;
         let exp = self.ind_expect(ino, gen_, level, first);
@@ -1046,32 +1066,119 @@ impl Ctx<'_> {
                 continue;
             }
             let cf = first + j as u64 * child_span;
-            let nc = self.repair_tree(ino, gen_, c, level - 1, cf, disk, meta_leaf, n)?;
-            if nc != *c {
-                let at = Parent::Ind {
-                    addr: np,
-                    level,
-                    first,
-                    slot: j,
-                };
-                self.set_ptr(ino, gen_, at, &nc)?;
-            }
+            let at = Parent::Ind {
+                addr: np,
+                level,
+                first,
+                slot: j,
+            };
+            self.repair_tree(ino, gen_, c, at, level - 1, cf, fix, meta_leaf, n)?;
         }
         Ok(np)
     }
 
-    /// Metadata block `p`: queue rewrites of its copies on `disk` from
-    /// another copy (disk 0: none), and (with `add`) add the copies it
-    /// lacks or free those past the metadata copies; returns its pointer
-    /// (changed if copies were added or freed).
+    /// Metadata block `p` as `fix` says; `free`: copies past the metadata
+    /// copies may be freed. Returns its pointer (changed if copies were
+    /// added, moved or freed).
     fn fix_meta_copies(
         &mut self,
         p: &BlockPtr,
-        disk: u32,
-        add: bool,
+        fix: MetaFix,
         free: bool,
         n: &mut u64,
     ) -> Result<BlockPtr, FsError> {
+        match fix {
+            MetaFix::Repair(disk) => self.fix_repair(p, disk, free, n),
+            MetaFix::MoveOff(disk) => self.fix_move_off(p, disk, n),
+        }
+    }
+
+    /// Metadata block `p` off disk `d` (emptied or lost, §19.3, GPFS
+    /// `mmdeldisk`): its copies on `d` are freed and it gets copies on
+    /// other metadata disks (other failure groups than its remaining
+    /// copies) up to the metadata copies, made from a copy not on `d` if
+    /// there is one. Cached units of the block follow its first copy.
+    fn fix_move_off(&mut self, p: &BlockPtr, d: u32, n: &mut u64) -> Result<BlockPtr, FsError> {
+        if !p.replicas().any(|(_, a)| a.disk == d) {
+            return Ok(*p);
+        }
+        let bs = self.geo.block_size() as u64;
+        let keep: Vec<DiskAddr> = p
+            .replicas()
+            .map(|(_, a)| *a)
+            .filter(|a| a.disk != d)
+            .collect();
+        let down = &self.alloc.down;
+        let src = keep
+            .iter()
+            .find(|a| !down.contains(&a.disk))
+            .or(keep.first())
+            .copied()
+            .or_else(|| {
+                // Only on `d`: readable while it is up.
+                (!down.contains(&d))
+                    .then(|| p.replicas().map(|(_, a)| *a).find(|a| a.disk == d))
+                    .flatten()
+            })
+            .ok_or(FsError::Io)?;
+        let from = self.loc(src)?;
+        let mut np = *p;
+        np.addr = [DiskAddr::NULL; tess_format::MAX_REPL];
+        for (s, a) in np.addr.iter_mut().zip(keep.iter()) {
+            *s = *a;
+        }
+        let want = usize::from(self.geo.repl_meta.max(1)).max(1);
+        while np.replicas().count() < want {
+            let Some(slot) = np.addr.iter().position(|a| a.is_null()) else {
+                break;
+            };
+            let fgs: Vec<u32> = np
+                .replicas()
+                .filter_map(|(_, x)| self.geo.disk(x.disk).ok().map(|g| g.fg))
+                .collect();
+            let to = match self.alloc_avoiding(super::geo::Use::Meta, &fgs, false) {
+                Ok(a) => a,
+                Err(FsError::NoSpace) if np.replicas().count() > 0 => break,
+                Err(e) => return Err(e),
+            };
+            self.tx.copy.push(super::cache::Copy {
+                from,
+                from_alt: super::cache::Alts::NONE,
+                to: self.loc(to)?,
+                alt: super::cache::Alts::NONE,
+                len: bs,
+            });
+            if let Some(s) = np.addr.get_mut(slot) {
+                *s = to;
+            }
+            *n += 1;
+        }
+        for (_, a) in p.replicas() {
+            if a.disk == d {
+                self.free_block(*a)?;
+                *n += 1;
+            }
+        }
+        let (old, new) = (self.loc(p.addr[0])?, self.loc(np.addr[0])?);
+        if old != new {
+            self.tx.rekey(old, new, bs);
+        }
+        let (l, alt) = self.locs(&np)?;
+        self.tx.x().rebase.push((l, bs, alt));
+        Ok(np)
+    }
+
+    /// Metadata block `p`: queue rewrites of its copies on `disk` from
+    /// another copy (disk 0: none), add the copies it lacks and (with
+    /// `free`) free those past the metadata copies.
+    fn fix_repair(
+        &mut self,
+        p: &BlockPtr,
+        disk: u32,
+        free: bool,
+        n: &mut u64,
+    ) -> Result<BlockPtr, FsError> {
+        let add = true;
         let bs = self.geo.block_size() as u64;
         let down = &self.alloc.down;
         let good = p
@@ -1149,7 +1256,7 @@ impl Ctx<'_> {
         if np != *p {
             // Later writes of its cached units go to every copy.
             let (l, alt) = self.locs(&np)?;
-            self.cache.rebase_alts(l, bs, alt);
+            self.tx.x().rebase.push((l, bs, alt));
         }
         Ok(np)
     }

@@ -1695,14 +1695,20 @@ int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 
 	if (!v)
 		return -ENOMEM;
-	if (q->kind == TESS_JOB_REPAIR || q->kind == TESS_JOB_REPLICATE_META) {
+	if (q->kind == TESS_JOB_REPAIR || q->kind == TESS_JOB_REPLICATE_META ||
+	    q->kind == TESS_JOB_EMPTY_DISK) {
 		/*
-		 * Metadata copies on the disk first (§14.2), or every block's
-		 * metadata copies (REPLICATE_META, arg 0): every inode of the
+		 * Metadata copies on the disk first (§14.2), every block's
+		 * metadata copies (REPLICATE_META, arg 0), or every metadata
+		 * copy off the disk (EMPTY_DISK, §19.3): every inode of the
 		 * chunk, system ones too, under the barrier (others pause).
 		 */
 		u64 at = q->from_ino, c = 0;
+		u32 disk = q->arg & ~TESS_REPAIR_ALL;
 		bool more = true;
+
+		if (q->kind == TESS_JOB_EMPTY_DISK)
+			disk |= TESS_META_OFF;
 
 		while (!err && more) {
 			if (fatal_signal_pending(current)) {
@@ -1712,8 +1718,7 @@ int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 			err = tess_meta_begin(s, TESS_MODE_XW);
 			if (err)
 				break;
-			err = TESS_RUN(s, tess_fs_repair_meta(s->fs,
-							      q->arg & ~TESS_REPAIR_ALL,
+			err = TESS_RUN(s, tess_fs_repair_meta(s->fs, disk,
 							      at, q->to_ino, 256,
 							      &c, &at, &more));
 			tess_meta_end(s);

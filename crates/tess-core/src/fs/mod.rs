@@ -283,7 +283,7 @@ impl Ctx<'_> {
         exp: &Expect,
     ) -> Result<(BlockHeader, BlockTrailer), FsError> {
         let bs = self.geo.block_size();
-        if self.tx.has(loc) || self.cache.verified(loc) {
+        if self.tx.has(loc) || self.cache.verified(self.tx.src(loc)) {
             return Ok(block::open_trusted(self.read(loc, bs)?, exp)?);
         }
         let b = self.read(loc, bs)?;
@@ -295,7 +295,8 @@ impl Ctx<'_> {
             BlockType::Alloc => tess_format::region::SegmentRef::check(pl)?,
             _ => {}
         }
-        self.cache.set_verified(loc);
+        let src = self.tx.src(loc);
+        self.cache.set_verified(src);
         Ok(r)
     }
 
@@ -415,7 +416,10 @@ impl Ctx<'_> {
         let ipb = self.geo.inodes_per_block();
         let lb = ino / ipb;
         let block = if ino < ipb {
-            self.cache.ifile_root.unwrap_or(self.geo.ifile_root)
+            self.tx
+                .ifile_root()
+                .or(self.cache.ifile_root)
+                .unwrap_or(self.geo.ifile_root)
         } else if let Some(a) = self.cache.ifile.get(&lb).copied() {
             // Mapped under the token, which is still held.
             self.need(
@@ -546,7 +550,7 @@ impl Ctx<'_> {
     pub fn zero_data(&mut self, ino: u64, logical: u64, p: &BlockPtr) -> Result<(), FsError> {
         let (loc, alt) = self.locs(p)?;
         self.tx.zero.push((loc, alt, self.geo.block_size() as u64));
-        self.tx.owners.push((loc, ino, logical));
+        self.tx.x().owners.push((loc, ino, logical));
         Ok(())
     }
 

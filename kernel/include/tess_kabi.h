@@ -329,6 +329,12 @@
 #define TESS_JOB_REPLICATE_META 5
 
 /**
+ * `tess_fs_repair_meta` disk bit: move every metadata copy off the
+ * disk instead (`Fs::move_meta_off`, emptying it).
+ */
+#define TESS_META_OFF (1 << 30)
+
+/**
  * [`tess_fs_tok_pin`] results.
  */
 #define TESS_TOK_PINNED 0
@@ -1299,8 +1305,9 @@ int32_t tess_fs_move_descriptor(struct tess_fs *f, bool *moved);
 
 /**
  * Repair metadata copies on disk `disk` of inodes `from..to`, at most
- * `max` (`Fs::repair_meta`): `*copies` made, `*next` where to continue,
- * `*more` whether to. Takes the barrier token in `XW`.
+ * `max` (`Fs::repair_meta`; with `TESS_META_OFF`, move them off it):
+ * `*copies` made, `*next` where to continue, `*more` whether to. Takes
+ * the barrier token in `XW`.
  *
  * # Safety
  * `f` must be live; outputs writable.
