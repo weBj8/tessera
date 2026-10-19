@@ -348,6 +348,14 @@ impl Ctx<'_> {
             if k == kind::FILESET && !self.quota_kind_on(k)? {
                 continue;
             }
+            // Charged before in this transaction without limits: add to
+            // it (a writeback group charges every block it maps, three
+            // ledger lookups each).
+            if let Some((_, q)) = self.tx.qdelta.iter_mut().rev().find(|(key, _)| *key == (k, id)) {
+                q.bytes = q.bytes.wrapping_add(bytes);
+                q.inodes = q.inodes.wrapping_add(inodes);
+                continue;
+            }
             let mut r = self.limit_rec(k, id)?;
             if !r.l.any() {
                 // No limits: only usage changes. It is kept aside and
