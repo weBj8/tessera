@@ -166,6 +166,9 @@ pub struct Fs {
     alloc: AllocState,
     jnl: Option<Journal>,
     queue: VecDeque<IoReq>,
+    /// Bytes of the reads in `queue` (`reads_backlog_full` asked for a
+    /// sum over the queue on every call: an eighth of fsck's time).
+    queued_reads: u64,
     /// Reads merged by `queue_reads`: start and the lengths of the units
     /// they cover, split again by `fill`.
     merged: alloc::collections::BTreeMap<Loc, Vec<u32>>,
@@ -273,6 +276,7 @@ impl Fs {
             alloc: AllocState::default(),
             jnl: None,
             queue: VecDeque::new(),
+            queued_reads: 0,
             merged: alloc::collections::BTreeMap::new(),
             fsck_memo: None,
             any_member: false,
@@ -321,15 +325,7 @@ impl Fs {
     /// collecting misses (fsck) stops there, so the reads of one round do
     /// not evict each other before the next round uses them.
     pub(super) fn reads_backlog_full(&self) -> bool {
-        let queued: usize = self
-            .queue
-            .iter()
-            .map(|r| match r {
-                IoReq::Read { len, .. } => *len as usize,
-                _ => 0,
-            })
-            .sum();
-        queued + self.cache.wanted_bytes() >= self.cache.cap() / 4
+        self.queued_reads as usize + self.cache.wanted_bytes() >= self.cache.cap() / 4
     }
 
     /// The next I/O. Writes that follow each other in the queue and on a
@@ -339,6 +335,9 @@ impl Fs {
     pub fn pop_io(&mut self) -> Option<IoReq> {
         let first = self.queue.pop_front()?;
         let IoReq::Write { loc, mut data } = first else {
+            if let IoReq::Read { len, .. } = &first {
+                self.queued_reads = self.queued_reads.saturating_sub(u64::from(*len));
+            }
             return Some(first);
         };
         while let Some(IoReq::Write { loc: l, data: d }) = self.queue.front() {
@@ -393,6 +392,7 @@ impl Fs {
         } else {
             self.cache.drop_all();
             self.queue.clear();
+            self.queued_reads = 0;
         }
         let r = self.checkpoint();
         self.failed = true;
@@ -446,6 +446,7 @@ impl Fs {
         } else {
             self.merged.remove(&loc);
         }
+        self.queued_reads += u64::from(len);
         self.queue.push_back(IoReq::Read { loc, len });
     }
 

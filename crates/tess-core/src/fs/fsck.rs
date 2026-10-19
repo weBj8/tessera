@@ -45,6 +45,7 @@ impl Report {
 }
 
 /// An inode as the check sees it.
+#[derive(Debug, Clone)]
 struct Ino {
     d: DiskInode,
     /// Links found in directory entries (`..` counts for directories).
@@ -53,7 +54,11 @@ struct Ino {
     state: InoState,
 }
 
+/// What steps 1 to 3 found: the report so far, repairs, the inodes.
+type Steps13 = (Report, Vec<Fix>, BTreeMap<u64, Ino>);
+
 /// A repair decided by the check, applied once every read is done.
+#[derive(Debug, Clone)]
 enum Fix {
     MapFree(u64),
     Nlink(u64, DiskInode),
@@ -82,6 +87,15 @@ pub struct Memo {
     step: u8,
     /// Recorded quota usage per kind, as read.
     quota: [Option<BTreeMap<u32, (u64, u64)>>; 3],
+    /// The outcome of steps 1 to 3 (inodes, namespace, link counts) once
+    /// every read they need was done: later rounds (the block maps take
+    /// many) start at step 4 instead of redoing them (most of fsck's time
+    /// on a large file system).
+    after3: Option<Steps13>,
+    /// The outcome of step 4 (block references against the allocation
+    /// maps): the quota recount after it reads ledgers over several
+    /// rounds, each of which rebuilt every reference.
+    after4: Option<(Report, Vec<Fix>)>,
 }
 
 /// Collects misses: a check reads a lot, so instead of failing at the
@@ -135,13 +149,15 @@ impl Fs {
         r
     }
 
-    fn fsck_pass(&mut self, repair: bool, memo: &mut Memo) -> Result<Report, FsError> {
-        self.ready()?;
+    /// Steps 1 to 3 of a check: inodes, namespace, link counts.
+    fn fsck_steps13(
+        &mut self,
+        geo: &super::geo::Geometry,
+        memo: &mut Memo,
+        need: &mut Need,
+    ) -> Result<Steps13, FsError> {
         let mut r = Report::default();
         let mut fixes = Vec::new();
-        // Boxed: the kernel's stack frame limit.
-        let geo = alloc::boxed::Box::new(self.geometry().ok_or(FsError::Stale)?.clone());
-        let mut need = Need(false);
         // 1. Inode maps: every inode in use.
         let mut inos: BTreeMap<u64, Ino> = BTreeMap::new();
         let mut used = Vec::new();
@@ -309,104 +325,126 @@ impl Fs {
                     .push(format!("inode {ino}: flagged (orphan or damaged)"));
             }
         }
-        // 4. Blocks: references against the allocation maps. Blocks of
-        // unlinked inodes count as referenced: freeing the inode frees
-        // them.
-        let mut owners: Vec<u64> = inos.keys().copied().collect();
-        owners.extend(sys_files(&geo));
-        for &ino in &owners {
-            if memo.refs.contains_key(&ino) {
-                continue;
+        Ok((r, fixes, inos))
+    }
+
+    fn fsck_pass(&mut self, repair: bool, memo: &mut Memo) -> Result<Report, FsError> {
+        self.ready()?;
+        // Boxed: the kernel's stack frame limit.
+        let geo = alloc::boxed::Box::new(self.geometry().ok_or(FsError::Stale)?.clone());
+        let mut need = Need(false);
+        let (mut r, mut fixes, inos) = match memo.after3.clone() {
+            Some(s) => s,
+            None => {
+                let s = self.fsck_steps13(&geo, memo, &mut need)?;
+                memo.after3 = Some(s.clone());
+                s
             }
-            if need.0 && self.reads_backlog_full() {
-                break;
-            }
-            match need.take(self.run(|c| c.block_refs(ino))) {
-                Ok(Some(l)) => {
-                    memo.refs.insert(ino, l);
-                }
-                Ok(None) => {}
-                Err(FsError::NeedTok) => return Err(FsError::NeedTok),
-                Err(e) => r
-                    .problems
-                    .push(format!("inode {ino}: block map unreadable: {e}")),
-            }
-        }
-        for reg in 0..geo.n_regions {
-            for d in &geo.disks {
-                if memo.used.contains_key(&(reg, d.index)) {
+        };
+        if let Some((r4, f4)) = memo.after4.clone() {
+            r = r4;
+            fixes = f4;
+        } else {
+            // 4. Blocks: references against the allocation maps. Blocks of
+            // unlinked inodes count as referenced: freeing the inode frees
+            // them.
+            let mut owners: Vec<u64> = inos.keys().copied().collect();
+            owners.extend(sys_files(&geo));
+            for &ino in &owners {
+                if memo.refs.contains_key(&ino) {
                     continue;
                 }
                 if need.0 && self.reads_backlog_full() {
                     break;
                 }
-                if let Some(v) = need.take(self.run(|c| c.used_blocks(reg, d.index)))? {
-                    memo.used.insert((reg, d.index), v);
+                match need.take(self.run(|c| c.block_refs(ino))) {
+                    Ok(Some(l)) => {
+                        memo.refs.insert(ino, l);
+                    }
+                    Ok(None) => {}
+                    Err(FsError::NeedTok) => return Err(FsError::NeedTok),
+                    Err(e) => r
+                        .problems
+                        .push(format!("inode {ino}: block map unreadable: {e}")),
                 }
             }
-        }
-        memo.step = 4;
-        need.check()?;
-        memo.step = 5;
-        // The memo stays as it is until the check ends: a read missing
-        // below (snapshot lists, quota ledgers) must not throw away the
-        // walk above, or the check starts over and never ends.
-        let mut dead = BTreeMap::new();
-        self.add_dead_lists(&geo, &mut dead)?;
-        let mut marked: BTreeSet<(u32, u64)> = BTreeSet::new();
-        for (&(_, disk), v) in &memo.used {
-            for &b in v {
-                marked.insert((disk, b));
-            }
-        }
-        let mut refs: BTreeMap<(u32, u64), u64> = BTreeMap::new();
-        for (&ino, list) in memo.refs.iter().chain(dead.iter()) {
-            for &(a, _) in list {
-                let b = match geo.addr_block(a) {
-                    Ok(b) if geo.disk(a.disk).is_ok_and(|d| b < d.n_blocks) => b,
-                    _ => {
-                        r.problems.push(format!(
-                            "inode {ino}: block address {}:{} out of range",
-                            a.disk, a.sub
-                        ));
+            for reg in 0..geo.n_regions {
+                for d in &geo.disks {
+                    if memo.used.contains_key(&(reg, d.index)) {
                         continue;
                     }
-                };
-                if let Some(other) = refs.insert((a.disk, b), ino) {
-                    r.problems.push(format!(
-                        "block {}:{b}: referenced by inodes {other} and {ino}",
-                        a.disk
-                    ));
+                    if need.0 && self.reads_backlog_full() {
+                        break;
+                    }
+                    if let Some(v) = need.take(self.run(|c| c.used_blocks(reg, d.index)))? {
+                        memo.used.insert((reg, d.index), v);
+                    }
                 }
             }
-        }
-        // The inode file's first block (named by the descriptor) and the
-        // descriptor areas.
-        refs.insert(
-            (geo.ifile_root.disk, geo.addr_block(geo.ifile_root)?),
-            sysino::INODE_FILE,
-        );
-        let reserved = DESC_AREA.div_ceil(geo.block_size() as u64);
-        r.blocks = refs.len() as u64;
-        for &(disk, b) in refs.keys() {
-            if !marked.contains(&(disk, b)) {
+            memo.step = 4;
+            need.check()?;
+            memo.step = 5;
+            // The memo stays as it is until the check ends: a read missing
+            // below (snapshot lists, quota ledgers) must not throw away the
+            // walk above, or the check starts over and never ends.
+            let mut dead = BTreeMap::new();
+            self.add_dead_lists(&geo, &mut dead)?;
+            let mut marked: BTreeSet<(u32, u64)> = BTreeSet::new();
+            for (&(_, disk), v) in &memo.used {
+                for &b in v {
+                    marked.insert((disk, b));
+                }
+            }
+            let mut refs: BTreeMap<(u32, u64), u64> = BTreeMap::new();
+            for (&ino, list) in memo.refs.iter().chain(dead.iter()) {
+                for &(a, _) in list {
+                    let b = match geo.addr_block(a) {
+                        Ok(b) if geo.disk(a.disk).is_ok_and(|d| b < d.n_blocks) => b,
+                        _ => {
+                            r.problems.push(format!(
+                                "inode {ino}: block address {}:{} out of range",
+                                a.disk, a.sub
+                            ));
+                            continue;
+                        }
+                    };
+                    if let Some(other) = refs.insert((a.disk, b), ino) {
+                        r.problems.push(format!(
+                            "block {}:{b}: referenced by inodes {other} and {ino}",
+                            a.disk
+                        ));
+                    }
+                }
+            }
+            // The inode file's first block (named by the descriptor) and the
+            // descriptor areas.
+            refs.insert(
+                (geo.ifile_root.disk, geo.addr_block(geo.ifile_root)?),
+                sysino::INODE_FILE,
+            );
+            let reserved = DESC_AREA.div_ceil(geo.block_size() as u64);
+            r.blocks = refs.len() as u64;
+            for &(disk, b) in refs.keys() {
+                if !marked.contains(&(disk, b)) {
+                    r.problems.push(format!(
+                        "block {disk}:{b}: in use but free in the allocation map"
+                    ));
+                    fixes.push(Fix::MarkUsed(disk, b));
+                }
+            }
+            let mut leaked_blocks = 0u64;
+            for &(disk, b) in &marked {
+                if b >= reserved && !refs.contains_key(&(disk, b)) {
+                    leaked_blocks += 1;
+                    fixes.push(Fix::FreeBlock(disk, b));
+                }
+            }
+            if leaked_blocks > 0 {
                 r.problems.push(format!(
-                    "block {disk}:{b}: in use but free in the allocation map"
+                    "{leaked_blocks} blocks marked used but not referenced"
                 ));
-                fixes.push(Fix::MarkUsed(disk, b));
             }
-        }
-        let mut leaked_blocks = 0u64;
-        for &(disk, b) in &marked {
-            if b >= reserved && !refs.contains_key(&(disk, b)) {
-                leaked_blocks += 1;
-                fixes.push(Fix::FreeBlock(disk, b));
-            }
-        }
-        if leaked_blocks > 0 {
-            r.problems.push(format!(
-                "{leaked_blocks} blocks marked used but not referenced"
-            ));
+            memo.after4 = Some((r.clone(), fixes.clone()));
         }
         // 5. Quota usage (§17.2 `tess quota check`): recount per owner.
         let [bad_users, bad_groups, bad_fsets] =

@@ -468,6 +468,22 @@ struct Held {
 /// of operations per handoff. The kernel forces a revoke after 100 ms.
 pub const HOLD_MS: u64 = 50;
 
+/// Keys kept [`HOLD_MS`] when contended: those of user files and
+/// directories (a shared directory, a shared file) and inode records. Not
+/// the system files' (the inode file grows under its object token, and
+/// every node needs it a moment; holding it made nodes creating in their
+/// own directories wait for each other), nor allocation and inode maps,
+/// journals or quota ledgers, which each node has its own of.
+fn held_on_contention(key: &TokenKey) -> bool {
+    match *key {
+        TokenKey::InodeObj { ino } | TokenKey::Range { ino } => {
+            ino >= crate::fs::geo::sysino::FIRST_USER
+        }
+        TokenKey::InodeRec { .. } => true,
+        _ => false,
+    }
+}
+
 /// Result of [`TokClient::pin`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pin {
@@ -604,8 +620,8 @@ impl TokClient {
     /// [`TokClient::granted`] at `now_ms` (non-zero): a token this node had
     /// to give up before (or lower) is kept [`HOLD_MS`] before a revoke.
     pub fn granted_at(&mut self, key: TokenKey, mode: Mode, seq: u64, now_ms: u64) {
-        let contended =
-            self.given_up.contains_key(&key) || self.toks.get(&key).is_some_and(|h| h.revoked);
+        let contended = held_on_contention(&key)
+            && (self.given_up.contains_key(&key) || self.toks.get(&key).is_some_and(|h| h.revoked));
         if let Some(g) = self.given_up.get(&key).copied() {
             if seq <= g {
                 // A reply older than a grant already given up.
@@ -1149,7 +1165,7 @@ mod tests {
     /// back (a batch per handoff); a first grant is not held.
     #[test]
     fn contended_tokens_are_held_a_while() {
-        let k = TokenKey::InodeObj { ino: 9 };
+        let k = TokenKey::InodeObj { ino: 5000 };
         let mut c = TokClient::new();
         c.granted_at(k, Mode::Xw, 1, 1000);
         c.used(|_| true);
@@ -1176,6 +1192,16 @@ mod tests {
         assert_eq!(c.begin_revoke_at(&k, false, 3010), Revoke::Wait);
         assert_eq!(
             c.begin_revoke_at(&k, false, 3000 + HOLD_MS),
+            Revoke::Proceed { held: Mode::Xw }
+        );
+        // A system file's tokens are never held.
+        let ifile = TokenKey::InodeObj { ino: 1 };
+        c.granted_at(ifile, Mode::Xw, 4, 4000);
+        c.end_revoke(4, ifile, Mode::Nl);
+        c.granted_at(ifile, Mode::Xw, 5, 5000);
+        c.used(|_| true);
+        assert_eq!(
+            c.begin_revoke_at(&ifile, false, 5001),
             Revoke::Proceed { held: Mode::Xw }
         );
         // Without a clock nothing is held.
