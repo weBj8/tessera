@@ -167,12 +167,16 @@ tess fs scrub fs1             # reads every used block of every copy; exit statu
 tess fs scrub fs1 --repair    # rewrites unreadable or differing copies from the first good one
 ```
 
-Block copies of file data (GPFS replication): each data block has 1 to 3
-copies on disks of different failure groups (`--fg` of `tess nsd create`).
-Metadata has one copy: keep it on mirrored disks, or on disks that stay up.
+Block copies (GPFS replication): each block has 1 to 3 copies on disks of
+different failure groups (`--fg` of `tess nsd create`). `--meta-copies`
+(GPFS `-m`) sets the copies of every metadata block (inodes, directories,
+maps, journals), fixed at create; `--copies` (GPFS `-r`) the default copies
+of file data, which each file can change. With two copies of both, the
+file system stays mounted and complete when any one failure group is lost.
 
 ```sh
-tess fs create fs5 --nsd m1:metadataOnly --nsd a1:dataOnly --nsd b1:dataOnly --copies 2 --max-copies 3
+tess nsd create a1 --server n1 --device /dev/sdb --fg 1   # one failure group per node (or rack)
+tess fs create fs5 --nsd a1 --nsd b1 --nsd c1 --meta-copies 2 --copies 2 --max-copies 3
 tess fs set-copies fs5 3            # default for new files, and a job copies every existing file
 tess file set-copies /mnt/fs5/big 1 # one file (mmchattr -r)
 tess file copies /mnt/fs5/big
@@ -180,6 +184,9 @@ tess fs restripe fs5 --replicate    # every block gets its file's count again
 tess nsd stop a1                    # its copies are skipped; reads use the others
 tess nsd start a1                   # a job rewrites its copies and adds missing ones, then it is up
 ```
+
+The descriptor (the first 1, 3 or 5 disks) must stay readable: spread those
+disks over failure groups.
 
 Change the number of mirrors of every disk, mounted and in use (1 to 3):
 

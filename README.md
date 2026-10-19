@@ -32,7 +32,10 @@ of VMs (`tests/vm/harness.sh all`):
   carry on (about 18 s at the default timeouts), and the node rejoins;
 - the cluster configuration replicated by Raft in `tesserad` on the quorum
   nodes, an authenticated kernel transport (shared cluster key);
-- mirrored disks (two or three copies on different nodes) with resync and
+- GPFS-style replication: one to three copies of each data and metadata
+  block on disks of different failure groups (per file for data), a lost
+  failure group skipped and repaired by a job when it returns; mirrored
+  disks (two or three copies on different nodes) with resync and
   scrub; storage pools with placement and migration rules; adding, removing
   and restriping disks while mounted, as parallel jobs;
 - user, group and fileset quotas; filesets; snapshots under `.snapshots`;
