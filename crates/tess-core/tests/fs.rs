@@ -2835,3 +2835,72 @@ fn descriptor_set_moves_off_a_down_disk() {
     fs.set_down_disks([3u32, 4].into_iter().collect());
     assert!(drive(&mut fs, &mut d, |x| x.mount(now())).is_err());
 }
+
+/// Metadata copies changed after create (GPFS `mmchfs -m` +
+/// `mmrestripefs -R`): a file system made with one copy gets two (every
+/// metadata block reachable from an inode gets a copy on another failure
+/// group), survives losing the first disk, then goes back to one.
+#[test]
+fn metadata_copies_change_after_create() {
+    let mut d = Disks::new(&[96 * MB, 96 * MB, 96 * MB]);
+    let id = d.mkfs_meta(2, &[], 0, 1, 1);
+    let mut fs = d.mount(id, 0);
+    let dir = create(&mut fs, &mut d, ROOT, "dir", mode::S_IFDIR | 0o755).unwrap();
+    let mut names = Vec::new();
+    for i in 0..300 {
+        let n = format!("g{i:03}");
+        create(&mut fs, &mut d, dir, &n, mode::S_IFREG | 0o644).unwrap();
+        names.push(n);
+    }
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    let replicate = |fs: &mut Fs, d: &mut Disks| {
+        let mut total = 0;
+        let mut from = Some(0);
+        while let Some(f) = from {
+            let (c, next) = drive(fs, d, |x| x.repair_meta(0, f, u64::MAX, 50)).unwrap();
+            total += c;
+            from = next;
+        }
+        total
+    };
+    fs.set_meta_copies(2);
+    assert!(replicate(&mut fs, &mut d) > 0);
+    assert_eq!(
+        replicate(&mut fs, &mut d),
+        0,
+        "a second pass has nothing to do"
+    );
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    // Every directory block has two copies now, and the directory
+    // survives the loss of the disk holding its first copy.
+    let first = {
+        let mut fs = d.mount(id, 0);
+        let b = drive(&mut fs, &mut d, |x| x.debug_block_copies(dir)).unwrap();
+        drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+        assert!(!b.is_empty());
+        assert!(b.iter().all(|p| p.replicas().count() == 2), "{b:?}");
+        b[0].addr[0].disk
+    };
+    d.down = vec![first];
+    let mut fs = d.mount_down(id, 1);
+    for n in &names {
+        assert!(
+            drive(&mut fs, &mut d, |x| x.lookup(dir, n.as_bytes()))
+                .unwrap()
+                .is_some(),
+            "{n} without disk {first}"
+        );
+    }
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    // Back to one copy: the extra ones are freed, fsck agrees.
+    d.down.clear();
+    let mut fs = d.mount(id, 0);
+    fs.set_meta_copies(1);
+    assert!(replicate(&mut fs, &mut d) > 0);
+    let b = drive(&mut fs, &mut d, |x| x.debug_block_copies(dir)).unwrap();
+    assert!(b.iter().all(|p| p.replicas().count() == 1), "{b:?}");
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+}

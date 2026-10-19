@@ -318,6 +318,11 @@
 #define TESS_JOB_REPAIR 4
 
 /**
+ * Give every metadata block the metadata copies (§10.6).
+ */
+#define TESS_JOB_REPLICATE_META 5
+
+/**
  * [`tess_fs_tok_pin`] results.
  */
 #define TESS_TOK_PINNED 0

@@ -482,6 +482,7 @@ pub unsafe extern "C" fn tess_fs_prepare_changed(
         }
     }
     f.prep.data_copies = p.data_copies;
+    f.prep.meta_copies = p.meta_copies;
     push_down(f);
     if p.policy == f.prep.policy {
         return grown;
@@ -511,11 +512,12 @@ fn push_down(f: &mut tess_fs) {
             }
         }
     }
-    let n = f.prep.data_copies;
+    let (n, m) = (f.prep.data_copies, f.prep.meta_copies);
     if let Some(x) = f.fs.as_mut() {
         x.set_down_disks(down);
         x.set_recovering_disks(rec);
         x.set_default_copies(n);
+        x.set_meta_copies(m);
     }
 }
 
@@ -1852,6 +1854,9 @@ const _: () = assert!(
 pub const TESS_JOB_REPLICATE: u32 = 3;
 /// Rewrite the copies on disk `arg` from the others (§14.2).
 pub const TESS_JOB_REPAIR: u32 = 4;
+/// Give every metadata block the metadata copies (§10.6).
+pub const TESS_JOB_REPLICATE_META: u32 = 5;
+const _: () = assert!(TESS_JOB_REPLICATE_META == tess_proto::ctl::job_kind::REPLICATE_META as u32);
 const _: () = assert!(
     TESS_JOB_REPLICATE == tess_proto::ctl::job_kind::REPLICATE as u32
         && TESS_JOB_REPAIR == tess_proto::ctl::job_kind::REPAIR as u32
@@ -1865,6 +1870,8 @@ fn move_sel(kind: u32, arg: u32) -> Option<tess_core::fs::MoveSel> {
         TESS_JOB_MIGRATE => u16::try_from(arg).ok().map(MoveSel::Pool),
         TESS_JOB_REPLICATE => u8::try_from(arg).ok().map(MoveSel::Replicate),
         TESS_JOB_REPAIR => Some(MoveSel::Repair(arg)),
+        // Metadata only: no data moves.
+        TESS_JOB_REPLICATE_META => None,
         _ => None,
     }
 }

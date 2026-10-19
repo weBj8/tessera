@@ -100,7 +100,7 @@ impl ClusterConfig {
         if !self.filesystems.iter().any(|f| f.name == fs) {
             return Err(invalid(format!("no file system {fs}")));
         }
-        if kind > tess_proto::ctl::job_kind::REPAIR {
+        if kind > tess_proto::ctl::job_kind::REPLICATE_META {
             return Err(invalid("unknown job kind"));
         }
         if self
@@ -381,6 +381,13 @@ pub struct FsConfig {
     /// 0: not recorded, 3).
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub max_copies: u8,
+    /// Copies of each metadata block (§10.6, `tess fs set-copies
+    /// --meta`); 0: the default recorded at `tess fs create`.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub meta_copies: u8,
+    /// The most metadata copies (fixed at create; 0: not recorded, 3).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub max_meta_copies: u8,
 }
 
 fn is_zero_u8(n: &u8) -> bool {
@@ -995,6 +1002,7 @@ impl ClusterConfig {
                 .collect(),
             policy: Bytes(f.policy.clone().into_bytes()),
             data_copies: f.data_copies,
+            meta_copies: f.meta_copies,
         };
         p.check()
             .map_err(|_| invalid(format!("file system {} is not mountable", f.name)))?;
@@ -1219,6 +1227,8 @@ mod tests {
             removed: Vec::new(),
             data_copies: 0,
             max_copies: 0,
+            meta_copies: 0,
+            max_meta_copies: 0,
         };
         for n in ["p1", "p2"] {
             c.add_nsd(NsdConfig {

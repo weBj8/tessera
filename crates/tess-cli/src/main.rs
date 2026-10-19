@@ -321,6 +321,11 @@ enum FsCmd {
         /// Return once the job is submitted.
         #[arg(long)]
         no_wait: bool,
+        /// Copies of each metadata block instead (GPFS `mmchfs -m` and
+        /// `mmrestripefs -R`): a job adds or frees copies of every
+        /// metadata block, pausing metadata changes while it works.
+        #[arg(long)]
+        meta: bool,
     },
     /// Set the number of mirror NSDs of every disk (1 to 3, §10.6.3a): a
     /// disk's mirrors hold the same copy of everything on it, metadata
@@ -938,6 +943,7 @@ fn run(cli: Cli) -> Res {
             name,
             copies,
             no_wait,
+            meta,
         }) => {
             let c = api.require()?;
             let f = c
@@ -945,12 +951,37 @@ fn run(cli: Cli) -> Res {
                 .iter()
                 .find(|f| f.name == name)
                 .ok_or("no such file system")?;
-            let max = if f.max_copies == 0 { 3 } else { f.max_copies };
+            let max = match (meta, f.max_copies, f.max_meta_copies) {
+                (false, 0, _) | (true, _, 0) => 3,
+                (false, m, _) | (true, _, m) => m,
+            };
             if copies == 0 || copies > max {
                 return Err(format!(
                     "{name} takes 1 to {max} copies (its maximum, fixed at create)"
                 )
                 .into());
+            }
+            if meta {
+                let (_, c) = api.update(|c| {
+                    let f = c
+                        .filesystems
+                        .iter_mut()
+                        .find(|f| f.name == name)
+                        .ok_or("no such file system")?;
+                    f.meta_copies = copies;
+                    Ok(())
+                })?;
+                println!(
+                    "new metadata blocks of {name} get {copies} copies, epoch {}",
+                    c.cluster.epoch
+                );
+                wait_epoch(&api, c.cluster.epoch)?;
+                let id = job_submit(&api, &name, tess_proto::ctl::job_kind::REPLICATE_META, 0)?;
+                println!("metadata replication of {name} to {copies} copies: job {id}");
+                if !no_wait {
+                    job_wait(&api, id)?;
+                }
+                return Ok(());
             }
             let (_, c) = api.update(|c| {
                 let f = c
@@ -1070,6 +1101,8 @@ fn run(cli: Cli) -> Res {
                 removed: Vec::new(),
                 data_copies: copies,
                 max_copies,
+                meta_copies,
+                max_meta_copies,
             };
             // Validate before touching any disk. The local module reaches
             // remote disks through their servers, which must already
@@ -1792,6 +1825,7 @@ fn job_kind_name(k: u8) -> &'static str {
         tess_proto::ctl::job_kind::MIGRATE => "migrate",
         tess_proto::ctl::job_kind::REPLICATE => "replicate",
         tess_proto::ctl::job_kind::REPAIR => "repair",
+        tess_proto::ctl::job_kind::REPLICATE_META => "replicate-meta",
         _ => "?",
     }
 }

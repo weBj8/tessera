@@ -185,8 +185,18 @@ tess nsd stop a1                    # its copies are skipped; reads use the othe
 tess nsd start a1                   # a job rewrites its copies and adds missing ones, then it is up
 ```
 
-The descriptor (the first 1, 3 or 5 disks) must stay readable: spread those
-disks over failure groups.
+Metadata copies change with a job too (GPFS `mmchfs -m` + `mmrestripefs -R`;
+metadata changes pause while it works):
+
+```sh
+tess fs set-copies fs5 3 --meta     # every metadata block gets 3 copies (at most --max-meta-copies)
+```
+
+The file system descriptor lives on 1, 3 or 5 disks of different failure
+groups (as many as there are) and needs a majority of them. When one of them
+goes down, a mounted node moves it to another disk (`tessera: descriptor of
+... moved off a down disk` in the kernel log), so losing a second disk of
+the first set later keeps the file system mountable.
 
 Change the number of mirrors of every disk, mounted and in use (1 to 3):
 

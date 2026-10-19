@@ -907,7 +907,7 @@ impl Ctx<'_> {
         };
         let mut n = 0;
         if !d.xattr_blk.is_hole() {
-            let np = self.fix_meta_copies(&d.xattr_blk, disk, true, &mut n)?;
+            let np = self.fix_meta_copies(&d.xattr_blk, disk, true, true, &mut n)?;
             if np != d.xattr_blk {
                 let mut d2 = self.inode(ino)?;
                 d2.xattr_blk = np;
@@ -960,18 +960,24 @@ impl Ctx<'_> {
         n: &mut u64,
     ) -> Result<BlockPtr, FsError> {
         if level == 0 {
-            // The descriptor names these blocks (with their copies): they
-            // keep theirs (made at mkfs).
+            // (The descriptor names some of these blocks: written again
+            // once the job is done, `Fs::desc_names_changed`.)
+            if !meta_leaf {
+                return Ok(*p);
+            }
+            // The blocks the descriptor names keep extra copies: until
+            // the descriptor is written again it may name them.
             use super::geo::sysino;
             let named = matches!(ino, sysino::DISKTAB | sysino::POOLTAB | sysino::JNLTAB)
                 || (ino == sysino::INODE_FILE && first == 0);
-            return if meta_leaf {
-                self.fix_meta_copies(p, disk, !named, n)
-            } else {
-                Ok(*p)
-            };
+            let np = self.fix_meta_copies(p, disk, true, !named, n)?;
+            if ino == sysino::INODE_FILE && first == 0 && np != *p {
+                // Records of inodes below `ipb` are found through it.
+                self.cache.ifile_root = Some(np);
+            }
+            return Ok(np);
         }
-        let np = self.fix_meta_copies(p, disk, true, n)?;
+        let np = self.fix_meta_copies(p, disk, true, true, n)?;
         let per = self.per_ind();
         let child_span = span(per as u64, level - 1).ok_or(FsError::Corrupt)?;
         let exp = self.ind_expect(ino, gen_, level, first);
@@ -996,17 +1002,25 @@ impl Ctx<'_> {
     }
 
     /// Metadata block `p`: queue rewrites of its copies on `disk` from
-    /// another copy, and (with `add`) add the copies it lacks; returns its
-    /// pointer (changed if copies were added).
+    /// another copy (disk 0: none), and (with `add`) add the copies it
+    /// lacks or free those past the metadata copies; returns its pointer
+    /// (changed if copies were added or freed).
     fn fix_meta_copies(
         &mut self,
         p: &BlockPtr,
         disk: u32,
         add: bool,
+        free: bool,
         n: &mut u64,
     ) -> Result<BlockPtr, FsError> {
         let bs = self.geo.block_size() as u64;
-        let Some(good) = p.replicas().map(|(_, a)| *a).find(|a| a.disk != disk) else {
+        let down = &self.alloc.down;
+        let good = p
+            .replicas()
+            .map(|(_, a)| *a)
+            .find(|a| a.disk != disk && !down.contains(&a.disk))
+            .or_else(|| p.replicas().map(|(_, a)| *a).find(|a| a.disk != disk));
+        let Some(good) = good else {
             // No other copy to read: nothing to rewrite from.
             return Ok(*p);
         };
@@ -1054,9 +1068,29 @@ impl Ctx<'_> {
             }
             *n += 1;
         }
+        // More copies than wanted (the metadata copies were lowered): the
+        // last ones are freed. Not of blocks a snapshot may share.
+        while free
+            && np.replicas().count() > usize::from(self.geo.repl_meta.max(1))
+            && self.geo.snaps.is_empty()
+        {
+            let Some(slot) = np.addr.iter().rposition(|a| !a.is_null()) else {
+                break;
+            };
+            if slot == 0 {
+                break;
+            }
+            let a = np.addr.get(slot).copied().ok_or(FsError::Corrupt)?;
+            self.free_block(a)?;
+            if let Some(s) = np.addr.get_mut(slot) {
+                *s = DiskAddr::NULL;
+            }
+            *n += 1;
+        }
         if np != *p {
-            // Later writes of its cached unit go to every copy.
-            self.unit(&np)?;
+            // Later writes of its cached units go to every copy.
+            let (l, alt) = self.locs(&np)?;
+            self.cache.rebase_alts(l, bs, alt);
         }
         Ok(np)
     }

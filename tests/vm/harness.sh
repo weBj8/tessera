@@ -1268,6 +1268,13 @@ copies() {
 	grep -q 'Done' "$LOGS/copies.file"
 	[ "$(vm "${VMS[0]}" "echo 3 >/proc/sys/vm/drop_caches; cat $m/d/f* | sha256sum")" = "$sum" ]
 	vm "${VMS[2]}" "tess fs set-copies fs5 2" | tee -a "$LOGS/copies.file"
+	log "metadata copies 3 while ${VMS[1]} writes, then 2"
+	vm "${VMS[1]}" "for i in \$(seq 50); do echo \$i > $m/meta-\$i; done" &
+	vm "${VMS[0]}" "tess fs set-copies fs5 3 --meta" | tee "$LOGS/copies.meta"
+	wait
+	vm "${VMS[2]}" "tess fs set-copies fs5 2 --meta" | tee -a "$LOGS/copies.meta"
+	[ "$(grep -c Done "$LOGS/copies.meta")" = 2 ]
+	[ "$(vm "${VMS[2]}" "cat $m/meta-* | wc -l")" = 50 ]
 	for v in "${VMS[@]}"; do
 		vm "$v" "umount $m"
 	done

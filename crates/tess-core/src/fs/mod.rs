@@ -415,7 +415,7 @@ impl Ctx<'_> {
         let ipb = self.geo.inodes_per_block();
         let lb = ino / ipb;
         let block = if ino < ipb {
-            self.geo.ifile_root
+            self.cache.ifile_root.unwrap_or(self.geo.ifile_root)
         } else if let Some(a) = self.cache.ifile.get(&lb).copied() {
             // Mapped under the token, which is still held.
             self.need(

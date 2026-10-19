@@ -206,6 +206,9 @@ pub struct Fs {
     /// the descriptor's default (§14.1).
     default_copies: u8,
     desc_repl_data: u8,
+    /// Metadata copies from the configuration (0: the descriptor's).
+    meta_copies: u8,
+    desc_repl_meta: u8,
     /// Re-read the descriptor, disk and pool tables and this node's
     /// journal block list before the next operation: the barrier token
     /// was (re)granted, and its holder may have changed them (§9.1,
@@ -299,6 +302,8 @@ impl Fs {
             probing: false,
             default_copies: 0,
             desc_repl_data: 1,
+            meta_copies: 0,
+            desc_repl_meta: 1,
             reload: false,
             removed: alloc::collections::BTreeSet::new(),
             reload_started: false,
@@ -681,6 +686,7 @@ impl Fs {
             snaps: Vec::new(),
         });
         self.desc_repl_data = desc.def_repl_data.max(1);
+        self.desc_repl_meta = desc.def_repl_meta.max(1);
         self.apply_default_copies();
         self.desc = Some(desc);
         Ok(())
@@ -711,20 +717,74 @@ impl Fs {
     }
 
     /// Re-read the descriptor of a mounted file system that has `n` disks
-    /// now (one was added while mounted). Kept as it is unless the newest
-    /// descriptor names `n` disks (its adder writes it last).
+    /// now. Kept as it is unless the committed one is newer and names at
+    /// most `n` disks (an adder writes it last).
     #[inline(never)]
     fn refresh_descriptor(&mut self, n: usize) -> Result<(), FsError> {
         let replicas = self.gather_descriptors()?;
         let Ok(desc) = choose_descriptor_on(&replicas) else {
             return Ok(());
         };
-        if desc.n_disks as usize != n {
+        let cur = self.desc.as_ref().map_or(0, |d| d.desc_gen);
+        if desc.n_disks as usize > n || desc.desc_gen <= cur {
             return Ok(());
         }
         self.desc_active = Self::active_slots(&replicas, &desc);
+        self.cache.ifile_root = None;
+        if let Some(g) = self.geo.as_mut() {
+            g.ifile_root = desc.inode_file_root;
+            g.max_repl_meta = desc.max_repl_meta.max(1);
+            g.max_repl_data = desc.max_repl_data.max(1);
+        }
+        self.desc_repl_meta = desc.def_repl_meta.max(1);
+        self.desc_repl_data = desc.def_repl_data.max(1);
+        self.apply_default_copies();
         self.desc = Some(Box::new(desc));
         Ok(())
+    }
+
+    /// The blocks the descriptor names got copies added or freed (by
+    /// [`Fs::repair_meta`]): write the next generation naming them.
+    /// Under the barrier in `XW`.
+    fn desc_names_changed(&mut self) -> Result<(), FsError> {
+        use tess_format::addr::BlockPtr;
+        let ptrs: [BlockPtr; 4] = self.run(|c| {
+            let mut v = [BlockPtr::NULL; 4];
+            for (s, ino) in v.iter_mut().zip([
+                sysino::INODE_FILE,
+                sysino::DISKTAB,
+                sysino::POOLTAB,
+                sysino::JNLTAB,
+            ]) {
+                *s = c.bmap(ino, 0, Create::No)?.ok_or(FsError::Corrupt)?.ptr;
+            }
+            Ok(v)
+        })?;
+        let d = self.desc.as_deref().ok_or(FsError::Stale)?;
+        let have = [
+            d.inode_file_root,
+            d.disk_table,
+            d.pool_table,
+            d.journal_table,
+        ];
+        if have.iter().zip(&ptrs).all(|(a, b)| a.addr == b.addr) {
+            self.cache.ifile_root = None;
+            return Ok(());
+        }
+        self.reread_descriptor()?;
+        let n = {
+            let d = self.desc.as_deref_mut().ok_or(FsError::Stale)?;
+            d.inode_file_root.addr = ptrs[0].addr;
+            d.disk_table.addr = ptrs[1].addr;
+            d.pool_table.addr = ptrs[2].addr;
+            d.journal_table.addr = ptrs[3].addr;
+            d.n_disks
+        };
+        if let Some(g) = self.geo.as_mut() {
+            g.ifile_root.addr = ptrs[0].addr;
+        }
+        self.cache.ifile_root = None;
+        self.write_descriptor(n, false)
     }
 
     /// The disks of the descriptor set (§7.2).
@@ -1227,7 +1287,18 @@ impl Fs {
         self.apply_default_copies();
     }
 
+    /// Copies of each new metadata block (§10.6, from the configuration;
+    /// 0: the default recorded at mkfs), at most the maximum.
+    pub fn set_meta_copies(&mut self, n: u8) {
+        self.meta_copies = n;
+        self.apply_default_copies();
+    }
+
     fn apply_default_copies(&mut self) {
+        let (m, mrec) = (self.meta_copies, self.desc_repl_meta);
+        if let Some(g) = self.geo.as_mut() {
+            g.repl_meta = if m == 0 { mrec } else { m.min(g.max_repl_meta) }.max(1);
+        }
         let (n, rec) = (self.default_copies, self.desc_repl_data);
         if let Some(g) = self.geo.as_mut() {
             g.repl_data = if n == 0 { rec } else { n.min(g.max_repl_data) }.max(1);
@@ -1556,6 +1627,12 @@ impl Fs {
             }
         }
         self.sync()?;
+        // Done: the descriptor names the copies of the blocks it names.
+        if r.1.is_none() {
+            self.sync()?;
+            self.checkpoint()?;
+            self.desc_names_changed()?;
+        }
         Ok(r)
     }
 
@@ -2363,10 +2440,11 @@ impl Fs {
         {
             return Err(FsError::NeedDisk);
         }
-        // Disks added while mounted: the descriptor names them too once
-        // their adder wrote it; until then the old one stays.
+        // The barrier's holder may have written a newer descriptor (disks
+        // added while mounted, the set moved, copies of the blocks it
+        // names added); until it did, the old one stays.
         let n = self.geo.as_ref().map_or(0, |g| g.disks.len());
-        if self.desc.as_ref().is_some_and(|d| (d.n_disks as usize) < n) && self.disks.len() >= n {
+        if self.disks.len() >= n {
             self.refresh_descriptor(n)?;
         }
         // Snapshots may have come or gone.

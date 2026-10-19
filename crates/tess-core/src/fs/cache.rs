@@ -118,6 +118,9 @@ pub struct Cache {
     /// create's CPU time). Forgotten when that token goes, when the cache
     /// is dropped, and when this node changes an inode file pointer.
     pub ifile: BTreeMap<u64, tess_format::addr::BlockPtr>,
+    /// Block 0 of the inode file with copies added or freed by a metadata
+    /// repair, until the descriptor names them (`Fs::desc_names_changed`).
+    pub ifile_root: Option<tess_format::addr::BlockPtr>,
     /// Buffers of dropped units, reused for transaction copies: a fresh
     /// 64 KiB allocation is zeroed pages from the kernel (a sixth of a
     /// create's CPU time went to allocating them).
@@ -154,6 +157,7 @@ impl Cache {
             qpending: BTreeMap::new(),
             loc_key: BTreeMap::new(),
             tags: BTreeMap::new(),
+            ifile_root: None,
             units: BTreeMap::new(),
             alts: BTreeMap::new(),
             wanted: BTreeMap::new(),
@@ -188,6 +192,23 @@ impl Cache {
     }
 
     /// The other copies of the unit at `loc`.
+    /// The block at `first` (`len` bytes) has the other copies `alt` now:
+    /// every cached unit inside it (inode records, shadow records) takes
+    /// them, so its writes go to the new copies too.
+    pub fn rebase_alts(&mut self, first: Loc, len: u64, alt: Alts) {
+        let end = Loc::new(first.disk, first.off + len);
+        let keys: Vec<Loc> = self
+            .units
+            .range(first..end)
+            .map(|(k, _)| *k)
+            .chain(self.alts.range(first..end).map(|(k, _)| *k))
+            .collect();
+        for k in keys {
+            self.set_alts(k, alt.shifted(k.off - first.off));
+        }
+        self.set_alts(first, alt);
+    }
+
     pub fn alts_of(&self, loc: Loc) -> Alts {
         if self.alts.is_empty() {
             return Alts::NONE;

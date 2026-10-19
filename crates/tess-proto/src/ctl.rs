@@ -275,6 +275,9 @@ pub struct MountPrepare {
     /// Copies of each data block of new files (§14.1); 0: the file
     /// system's recorded default.
     pub data_copies: u8,
+    /// Copies of each new metadata block (§10.6, `tess fs set-copies
+    /// --meta`); 0: the default recorded at mkfs.
+    pub meta_copies: u8,
 }
 
 /// Longest policy text.
@@ -432,6 +435,7 @@ impl Mkfs {
             slot_nodes: Vec::new(),
             policy: Bytes::default(),
             data_copies: 0,
+            meta_copies: 0,
         }
     }
 }
@@ -517,6 +521,9 @@ pub mod job_kind {
     /// Rewrite every copy on disk `arg` from another copy (the disk
     /// missed writes while it was down, §14.2).
     pub const REPAIR: u8 = 4;
+    /// Give every metadata block the file system's metadata copies
+    /// (`tess fs set-copies --meta`, GPFS `mmchfs -m` + `mmrestripefs -R`).
+    pub const REPLICATE_META: u8 = 5;
 }
 
 /// One chunk of a parallel admin job (`JOB_STEP`, §19.3): process the

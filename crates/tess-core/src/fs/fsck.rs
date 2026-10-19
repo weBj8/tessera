@@ -467,6 +467,24 @@ impl Fs {
     /// Damage the file system for fsck tests: set `ino`'s link count to
     /// 5, free its first data block in the allocation map, and remove the
     /// root entry of `orphan` without touching its inode.
+    /// The copies of the blocks of `ino` (tests).
+    #[doc(hidden)]
+    pub fn debug_block_copies(
+        &mut self,
+        ino: u64,
+    ) -> Result<Vec<tess_format::addr::BlockPtr>, FsError> {
+        self.ready()?;
+        self.run(|c| {
+            let mut v = Vec::new();
+            let mut l = 0;
+            while let Some(m) = c.bmap(ino, l, super::bmap::Create::No)? {
+                v.push(m.ptr);
+                l += 1;
+            }
+            Ok(v)
+        })
+    }
+
     #[doc(hidden)]
     pub fn debug_corrupt(&mut self, ino: u64, orphan: u64) -> Result<(), FsError> {
         self.ready()?;
