@@ -598,9 +598,19 @@ impl Fs {
     fn gather_descriptors(&mut self) -> Result<Vec<(u32, ReplicaSlots)>, FsError> {
         let mut replicas: Vec<(u32, ReplicaSlots)> = Vec::new();
         let mut need = false;
+        // Only disks that may hold it: the committed one's set, and ready
+        // disks a newer one may have moved to. Not down disks (their
+        // copies are skipped), nor removed ones (their NSDs may be gone).
+        let cur = self.desc_disks();
         for d in self.disks.iter() {
-            // Down (its copies are skipped) or removed (never read).
-            if self.alloc.down.contains(&d.index) || d.data_start == 0 {
+            let status = self
+                .geo
+                .as_ref()
+                .and_then(|g| g.disk(d.index).ok())
+                .map(|g| g.status);
+            let candidate = cur.contains(&d.index)
+                || status.is_none_or(|s| s == tess_format::desc::DiskStatus::Ready);
+            if self.alloc.down.contains(&d.index) || d.data_start == 0 || !candidate {
                 continue;
             }
             replicas.push((d.index, ReplicaSlots::default()));
