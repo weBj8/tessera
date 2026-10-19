@@ -359,11 +359,31 @@ static int write_batch(struct inode *inode, struct folio **f, int n, void *buf)
 /* More than a group: the open group's blocks are counted, not queued. */
 #define TESS_WB_PAR (2 * TESS_WB_GROUP)
 
+/*
+ * One writeback pass: its blocks in flight. Allocated, with a reference
+ * per block in flight and one for the pass, so a worker's wake-up never
+ * touches it after the pass returned (it was on the pass's stack, and a
+ * waiter could see the last decrement and return before the wake-up).
+ */
 struct tess_wb {
 	atomic_t pending;
+	refcount_t ref;
 	int err;
 	wait_queue_head_t wq;
 };
+
+static void tess_wb_put(struct tess_wb *wb)
+{
+	if (refcount_dec_and_test(&wb->ref))
+		kfree(wb);
+}
+
+/* One more block in flight. */
+static void tess_wb_get(struct tess_wb *wb)
+{
+	refcount_inc(&wb->ref);
+	atomic_inc(&wb->pending);
+}
 
 struct tess_wb_group;
 
@@ -387,12 +407,18 @@ struct tess_wb_group {
 	bool unwritten[TESS_WB_GROUP];
 };
 
+/*
+ * A block is done. Every decrement wakes the pass: it may wait for fewer
+ * than TESS_WB_PAR in flight while its open group (counted, not queued)
+ * keeps the count above zero (waking at zero only deadlocked fsync).
+ */
 static void wb_done(struct tess_wb *wb, int err)
 {
 	if (err)
 		WRITE_ONCE(wb->err, err);
-	if (atomic_dec_and_test(&wb->pending))
-		wake_up(&wb->wq);
+	atomic_dec(&wb->pending);
+	wake_up(&wb->wq);
+	tess_wb_put(wb);
 }
 
 /* The last block of a group is written: mark it written, end writeback. */
@@ -511,7 +537,7 @@ static void wb_submit(struct inode *inode, struct tess_wb *wb,
 			WRITE_ONCE(wb->err, err);
 		return;
 	}
-	atomic_inc(&wb->pending);
+	tess_wb_get(wb);
 	queue_work(tm.wb_wq, &ww->work);
 }
 
@@ -598,7 +624,7 @@ static void wb_batch(struct inode *inode, struct tess_wb *wb,
 		wb_submit(inode, wb, f, n, buf);
 		return;
 	}
-	atomic_inc(&wb->pending);
+	tess_wb_get(wb);
 	g->works[g->n++] = ww;
 }
 
@@ -616,10 +642,16 @@ static int tess_writepages(struct address_space *mapping,
 	struct folio *f[TESS_BATCH], *folio = NULL;
 	struct tess_wb_group *g = NULL;
 	void *buf = tess_buf_get(s);
-	struct tess_wb wb = { .pending = ATOMIC_INIT(0) };
+	struct tess_wb *wb = kzalloc(sizeof(*wb), GFP_NOFS);
 	int err = 0, n = 0;
 
-	init_waitqueue_head(&wb.wq);
+	if (!wb) {
+		tess_buf_put(s, buf);
+		buf = NULL;	/* one folio at a time, below */
+	} else {
+		refcount_set(&wb->ref, 1);
+		init_waitqueue_head(&wb->wq);
+	}
 	while ((folio = writeback_iter(mapping, wbc, folio, &err))) {
 		loff_t pos = folio_pos(folio);
 		bool fits;
@@ -640,7 +672,7 @@ static int tess_writepages(struct address_space *mapping,
 		fits = n > 0 && pos / bs == blk && n < TESS_BATCH &&
 		       folio_pos(f[n - 1]) + folio_size(f[n - 1]) == pos;
 		if (!fits && n) {
-			wb_batch(inode, &wb, &g, f, n, buf);
+			wb_batch(inode, wb, &g, f, n, buf);
 			n = 0;
 		}
 		if (!n)
@@ -648,11 +680,14 @@ static int tess_writepages(struct address_space *mapping,
 		f[n++] = folio;
 	}
 	if (n)
-		wb_batch(inode, &wb, &g, f, n, buf);
+		wb_batch(inode, wb, &g, f, n, buf);
 	wb_group_submit(inode, g);
-	wb_wait(&wb, 0);
-	if (READ_ONCE(wb.err))
-		err = wb.err;
+	if (wb) {
+		wb_wait(wb, 0);
+		if (READ_ONCE(wb->err))
+			err = wb->err;
+		tess_wb_put(wb);
+	}
 	tess_buf_put(s, buf);
 	return err;
 }
