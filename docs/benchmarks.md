@@ -1,8 +1,7 @@
 # Benchmarks
 
-One run of `tests/vm/bench.sh` on 2026-10-19, tessera at commit `c88403d`
-(code; the harness at `d4300ab`), against XFS and CephFS on the same
-virtual hardware. It is a snapshot to compare against, not a tuned
+Runs of `tests/vm/bench.sh` on 2026-10-19 against XFS and CephFS on the
+same virtual hardware. It is a snapshot to compare against, not a tuned
 result: one run per case, no repeats (run-to-run spread on these VMs is
 about ±10% for throughput, more for the shared-directory and shared-file
 tests).
@@ -19,7 +18,7 @@ with its own hardware instead of the whole host:
 |---|---|
 | Disk (cgroup `io.max` on its zvols) | 400 MiB/s read, 150 MiB/s write, 20 000 read IOPS, 10 000 write IOPS |
 | Network (incus NIC limit) | 10 Gbit/s each way; round trip 0.14 ms |
-| CPU | 4 vCPUs (the Ceph VMs were pinned to 4 dedicated cores each; the tessera and XFS cases ran unpinned) |
+| CPU | 4 vCPUs pinned to 4 dedicated physical cores per VM (the first tessera run was unpinned) |
 
 Reads above 400 MiB/s per node are not possible: those cases are at the
 disk cap.
@@ -45,52 +44,74 @@ one shared file.
 
 ## Results
 
+Latest tessera run: 2026-10-19, commit `2c091e5`, tessera and XFS VMs
+pinned to 4 dedicated cores each like the Ceph VMs. Ceph numbers are from
+the first run (`c88403d` day, same limits).
+
 | Test | Unit | xfs | ceph1 | tess1 | ceph3 | tess3 | tess1/xfs | tess1/ceph1 | tess3/ceph3 | tess3/tess1 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| seq-write | MiB/s | 107 | 143 | 82 | 211 | 126 | 0.76 | 0.57 | 0.60 | 1.54 |
-| seq-read | MiB/s | 401 | 400 | 401 | 852 | 1132 | 1.00 | 1.00 | 1.33 | 2.83 |
-| rand-read-4k | IOPS | 72 068 | 10 321 | 71 773 | 22 111 | 44 403 | 1.00 | 6.95 | 2.01 | 0.62 |
-| rand-write-4k | IOPS | 9 422 | 4 366 | 5 817 | | | 0.62 | 1.33 | | |
-| create | ops/s | 36 261 | 3 225 | 5 690 | 6 519 | 8 228 | 0.16 | 1.76 | 1.26 | 1.45 |
-| stat-cold | ops/s | 79 958 | 3 574 | 63 193 | 7 504 | 140 363 | 0.79 | 17.68 | 18.71 | 2.22 |
-| unlink | ops/s | 33 633 | 3 281 | 4 275 | 4 122 | 10 996 | 0.13 | 1.30 | 2.67 | 2.57 |
-| create, shared dir | ops/s | | | | 5 659 | 175 | | | 0.03 | |
-| unlink, shared dir | ops/s | | | | 4 152 | 307 | | | 0.07 | |
-| shared-file write | MiB/s | | | | 128 | 80 | | | 0.62 | |
+| seq-write | MiB/s | 100 | 143 | 80 | 211 | 230 | 0.80 | 0.56 | 1.09 | 2.86 |
+| seq-read | MiB/s | 401 | 400 | 401 | 852 | 1216 | 1.00 | 1.00 | 1.43 | 3.03 |
+| rand-read-4k | IOPS | 72 136 | 10 321 | 71 928 | 22 111 | 47 424 | 1.00 | 6.97 | 2.14 | 0.66 |
+| rand-write-4k | IOPS | 9 429 | 4 366 | 8 814 | | 12 651 | 0.93 | 2.02 | | 1.44 |
+| create | ops/s | 32 871 | 3 225 | 5 787 | 6 519 | 7 838 | 0.18 | 1.79 | 1.20 | 1.35 |
+| stat-cold | ops/s | 74 140 | 3 574 | 64 857 | 7 504 | 158 109 | 0.87 | 18.15 | 21.07 | 2.44 |
+| unlink | ops/s | 32 758 | 3 281 | 4 552 | 4 122 | 11 238 | 0.14 | 1.39 | 2.73 | 2.47 |
+| create, shared dir | ops/s | | | | 5 659 | 4 476 | | | 0.79 | |
+| unlink, shared dir | ops/s | | | | 4 152 | 12 154 | | | 2.93 | |
+| shared-file write | MiB/s | | | | 128 | 137 | | | 1.07 | |
 
 Ratios above 1 favour the first case. `tess3/tess1` is scaling over three
-nodes (3.00 would be linear).
+nodes (3.00 would be linear). The same build passed the harness (single,
+cluster, pools with a disk added while mounted, stress, failover) and six
+chaos rounds (4 878 fsync'd files intact, fsck clean).
+
+### First run (2026-10-19, commit `c88403d`, tessera VMs not pinned)
+
+| Test | Unit | xfs | ceph1 | tess1 | ceph3 | tess3 |
+|---|---|---|---|---|---|---|
+| seq-write | MiB/s | 107 | 143 | 82 | 211 | 126 |
+| seq-read | MiB/s | 401 | 400 | 401 | 852 | 1132 |
+| rand-read-4k | IOPS | 72 068 | 10 321 | 71 773 | 22 111 | 44 403 |
+| rand-write-4k | IOPS | 9 422 | 4 366 | 5 817 | | |
+| create | ops/s | 36 261 | 3 225 | 5 690 | 6 519 | 8 228 |
+| stat-cold | ops/s | 79 958 | 3 574 | 63 193 | 7 504 | 140 363 |
+| unlink | ops/s | 33 633 | 3 281 | 4 275 | 4 122 | 10 996 |
+| create, shared dir | ops/s | | | | 5 659 | 175 |
+| unlink, shared dir | ops/s | | | | 4 152 | 307 |
+| shared-file write | MiB/s | | | | 128 | 80 |
+
+Between the two: a contended token is kept 50 ms when it comes back
+(shared directory 25-40×), writeback maps groups of 32 blocks in one
+transaction and writes up to 64 at once (sequential write 1.8× on three
+nodes), fsck keeps its progress across read rounds.
 
 ## Reading the results
 
 Where tessera is ahead of CephFS:
 
-- **Reads.** Sequential reads reach the disk cap on one node and scale to
-  2.8× on three (CephFS 2.1×); random 4 KiB reads are 7× CephFS on one
-  node, at XFS's rate. Cached block maps and readahead keep tessera's read
-  path local; every CephFS read is a network request to an OSD.
-- **Metadata in a node's own directory.** Creates are 1.3–1.8× and
-  unlinks 1.3–2.7× CephFS; cold stats are 18×, because a node caches
-  attributes under its tokens while CephFS asks the MDS. These scale with
-  nodes (creates 1.45×, unlinks 2.6×, stats 2.2× on three) while CephFS's
-  single MDS caps it.
+- **Reads.** Sequential reads reach the disk cap on one node and scale 3×
+  on three (CephFS 2.1×); random 4 KiB reads are 7× CephFS on one node, at
+  XFS's rate. Cached block maps and readahead keep tessera's read path
+  local; every CephFS read is a network request to an OSD.
+- **Metadata.** Creates are 1.2–1.8× and unlinks 1.4–2.9× CephFS, cold
+  stats about 20×, because a node caches attributes and works under its
+  tokens while CephFS asks its single MDS. Unlinks in one shared directory
+  are 2.9× CephFS since contended tokens are kept for a batch.
+- **Writes on three nodes**: sequential 1.09×, one shared file 1.07×.
 
 Where tessera is behind:
 
-- **Many nodes in one directory: 30× slower than CephFS.** Every create or
-  unlink in a shared directory moves the directory's token between nodes
-  (a revoke, a journal flush, a round trip). CephFS serializes them in its
-  MDS without moving anything. Fix: per-bucket directory tokens or a
-  metanode for hot directories (poc-gaps G37).
-- **Sequential writes: 0.6× CephFS, 0.76× XFS.** Writeback maps and writes
-  one 64 KiB block at a time, synchronously (G29, G30); CephFS streams
-  4 MiB objects.
-- **One shared file from three nodes: 0.6× CephFS.** The file's range
-  token moves between the writers (byte-range tokens, G37).
-- **Random 4 KiB reads on three nodes are below one node** (0.62×): each
+- **Sequential write on one node: 0.56× CephFS, 0.80× XFS.** One stream's
+  writeback is still one 64 KiB disk write per block (64 in flight);
+  CephFS streams 4 MiB objects.
+- **Creates in one shared directory: 0.79× CephFS** (this run; 7 907/s,
+  1.40×, the run before): the directory's token moves between nodes for
+  every batch.
+- **Random 4 KiB reads on three nodes are below one node** (0.66×): each
   4 KiB read fetches a whole 64 KiB block, two thirds of them from another
   node.
-- **Single-node metadata is 0.13–0.16× XFS**: every operation is a
+- **Single-node metadata is 0.14–0.18× XFS**: every operation is a
   journaled transaction under cluster tokens.
 
 The VMs share one host, so the network is a memory copy and the disks are
