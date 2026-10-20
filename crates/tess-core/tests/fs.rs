@@ -32,6 +32,8 @@ struct Disks {
     down: Vec<u32>,
     /// Disks being repaired: written, not read.
     recovering: Vec<u32>,
+    /// Read a block's last copy first (`read_any`).
+    read_last: bool,
 }
 
 impl Disks {
@@ -49,6 +51,7 @@ impl Disks {
             reads: 0,
             down: Vec::new(),
             recovering: Vec::new(),
+            read_last: false,
         }
     }
 
@@ -107,8 +110,14 @@ impl Disks {
 
     /// Read from the first copy whose disk is not down.
     fn read_any(&self, loc: Loc, alt: tess_core::fs::cache::Alts, len: usize) -> Vec<u8> {
-        let l = core::iter::once(&loc)
-            .chain(alt.iter())
+        // The last copy first (as a node reads its local copy first):
+        // every copy a read names must hold the block.
+        let mut all: Vec<Loc> = core::iter::once(&loc).chain(alt.iter()).copied().collect();
+        if self.read_last {
+            all.reverse();
+        }
+        let l = all
+            .iter()
             .find(|l| {
                 let i = tess_core::fs::split_disk(l.disk).0;
                 !self.down.contains(&i) && !self.recovering.contains(&i)
@@ -2883,6 +2892,7 @@ fn descriptor_set_moves_off_a_down_disk() {
 #[test]
 fn metadata_copies_change_after_create() {
     let mut d = Disks::new(&[96 * MB, 96 * MB, 96 * MB]);
+    d.read_last = true;
     let id = d.mkfs_meta(2, &[], 0, 1, 1);
     let mut fs = d.mount(id, 0);
     let dir = create(&mut fs, &mut d, ROOT, "dir", mode::S_IFDIR | 0o755).unwrap();

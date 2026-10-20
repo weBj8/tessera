@@ -439,6 +439,64 @@ pub unsafe extern "C" fn tess_node_tok_revoke_reply(
     }
 }
 
+/// Refuse a revoke: the mount withdrew (§E.4) and waits for recovery.
+///
+/// # Safety
+/// `n` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_tok_revoke_refuse(n: *mut tess_node, from: u32, xid: u64) {
+    // SAFETY: caller contract.
+    if let Some(n) = unsafe { node(n) } {
+        n.svc.tok_revoke_refuse(from, xid);
+    }
+}
+
+/// This node's mount of `fs_id` withdrew after an I/O error (§E.4): ask
+/// the file system's token server to recover its journal and free its
+/// tokens. Repeat until unmount (idempotent).
+///
+/// # Safety
+/// `n` must be live; `fs_id` readable for 16 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_tok_withdraw(n: *mut tess_node, fs_id: *const u8) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(n), Some(fs)) = (unsafe { node(n) }, unsafe { id16(fs_id) }) else {
+        return TESS_EINVAL;
+    };
+    let Some(server) = n
+        .prepared
+        .iter()
+        .find(|p| p.fs_id == fs)
+        .map(|p| p.token_server)
+    else {
+        return TESS_EINVAL;
+    };
+    n.svc.tok_withdraw(server, fs);
+    0
+}
+
+/// Whether the token server took the withdraw of `fs_id`; with `forget`,
+/// drop that (the mount is gone).
+///
+/// # Safety
+/// `n` must be live; `fs_id` readable for 16 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_withdraw_acked(
+    n: *mut tess_node,
+    fs_id: *const u8,
+    forget: bool,
+) -> bool {
+    // SAFETY: caller contract.
+    let (Some(n), Some(fs)) = (unsafe { node(n) }, unsafe { id16(fs_id) }) else {
+        return false;
+    };
+    if forget {
+        n.svc.withdraw_forget(&fs);
+        return false;
+    }
+    n.svc.withdraw_acked(&fs)
+}
+
 /// Give up one token entirely (fire and forget).
 ///
 /// # Safety

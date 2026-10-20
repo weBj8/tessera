@@ -344,7 +344,11 @@ single() {
 		echo running >/sys/block/$dev/device/state"
 	vm "$v" "awk '\$2 == \"$mnt\" {print \$4}' /proc/mounts" | grep -q '^ro'
 	vm "$v" "dmesg | grep -q 'read-only now'"
+	# It withdraws (§E.4): its journal is replayed by the token server
+	# (here itself) before its tokens move; reads wait for that.
+	vm "$v" "dmesg | grep -q 'withdraws after an I/O error'"
 	[ "$(vm "$v" "cat $mnt/err-a")" = before ]
+	vm "$v" "dmesg | grep -q 'replayed, its tokens are released'"
 	if vm "$v" "touch $mnt/err-c" 2>/dev/null; then
 		log "FAIL: a change succeeded on a mount that went read-only"
 		return 1

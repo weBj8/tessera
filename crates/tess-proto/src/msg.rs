@@ -86,6 +86,11 @@ msgs! {
         pub plocks: Vec<Plock>,
     }
     pub struct TokTimeoutReport { pub ticket: u64, pub key: TokenKey, pub holder: NodeId, pub waited_ms: u32 }
+    /// The sender's mount of the file system (`EXT_FS_ID`) failed a
+    /// metadata I/O and stopped all its I/O (§E.4, G32): the token
+    /// server recovers its journal and then frees its tokens, as for a
+    /// failed node, while the node stays up.
+    pub struct TokWithdraw { pub reason: u32 }
     #[wire(check)]
     pub struct TokUpgradeInPlace { pub req_id: u64, pub epochs: Epochs, pub req: TokReq }
 }

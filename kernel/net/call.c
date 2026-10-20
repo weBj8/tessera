@@ -508,6 +508,24 @@ static void tess_revoke_work(struct work_struct *w)
 	u64 seq = 0;
 
 	s = tess_mount_get(q->fs_id);
+	if (s && READ_ONCE(s->withdrawn)) {
+		/* Withdrawn (§E.4): it holds nothing, but until its token
+		 * server took the withdraw it must not say so. */
+		bool refuse = tess_withdrawn_unacked(s);
+
+		tess_mount_put(s);
+		mutex_lock(&tm.lock);
+		if (refuse)
+			tess_node_tok_revoke_refuse(tm.node, q->from, q->xid);
+		else
+			tess_node_tok_revoke_reply(tm.node, q->from, q->xid,
+						   q->ticket, q->key_type,
+						   q->key_ino, TESS_MODE_NL, 0);
+		tess_run_actions();
+		mutex_unlock(&tm.lock);
+		kfree(r);
+		return;
+	}
 	if (s) {
 		tess_handle_revoke(s, q, &kept, &seq);
 		tess_mount_put(s);

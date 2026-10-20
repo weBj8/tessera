@@ -1105,3 +1105,40 @@ fn remove_a_metadata_disk_while_mounted() {
     let r = c.op(0, |x| x.fsck(false)).unwrap();
     assert!(r.clean(), "{:?}", r.problems);
 }
+
+/// A mount that withdraws after a metadata I/O error (§E.4, G32): its
+/// cached metadata (dirty too) goes and every later change fails; another
+/// node replays its journal and gets its tokens. What it committed is
+/// there, what it had not committed is lost (as in a crash), and the
+/// others go on.
+#[test]
+fn a_withdrawn_mount_is_recovered_by_another_node() {
+    let mut c = Cluster::new(2);
+    let dir = c.create(0, ROOT, "d", mode::S_IFDIR | 0o755).unwrap();
+    for i in 0..20 {
+        c.create(1, dir, &format!("ok{i}"), mode::S_IFREG | 0o644)
+            .unwrap();
+    }
+    c.op(1, |x| x.sync()).unwrap();
+    c.create(1, dir, "lost", mode::S_IFREG | 0o644).unwrap();
+    // The I/O error: node 1 withdraws.
+    let mut w = c.nodes[1].take().unwrap();
+    w.withdraw();
+    assert!(w.is_failed());
+    let n = NewInode {
+        mode: mode::S_IFREG | 0o644,
+        ..NewInode::default()
+    };
+    assert!(w.create(dir, b"after", n, now()).is_err());
+    // Node 0's token server recovers node 1's journal; node 1 mounts
+    // again later.
+    c.crash_and_recover(1);
+    for i in 0..20 {
+        assert!(c.lookup(0, dir, &format!("ok{i}")).is_some(), "ok{i}");
+    }
+    assert!(c.lookup(0, dir, "lost").is_none());
+    c.create(0, dir, "next", mode::S_IFREG | 0o644).unwrap();
+    assert!(c.lookup(1, dir, "next").is_some());
+    let r = c.op(0, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+}

@@ -168,6 +168,10 @@ enum Pending {
     },
     /// Fire-and-forget (relinquish).
     Ignore,
+    /// A `TokWithdraw` of `fs_id`: acknowledged once answered `Ok`.
+    Withdraw {
+        fs_id: [u8; 16],
+    },
     /// A `TokReport` this node sent as the new token server of `fs_id`.
     Report {
         fs_id: [u8; 16],
@@ -213,6 +217,8 @@ pub struct Services {
     unresponsive: BTreeMap<NodeId, u64>,
     /// Time of the last tick.
     now_ns: u64,
+    /// File systems whose withdraw the token server acknowledged.
+    withdrawn: alloc::collections::BTreeSet<[u8; 16]>,
 }
 
 /// A revoke not answered this long reports its holder unresponsive.
@@ -255,6 +261,7 @@ impl Services {
             revokes: BTreeMap::new(),
             unresponsive: BTreeMap::new(),
             now_ns: 0,
+            withdrawn: alloc::collections::BTreeSet::new(),
         }
     }
 
@@ -578,9 +585,13 @@ impl Services {
         match (body, fs_id) {
             // Tokens of a file system served elsewhere (the role moved):
             // the requester re-reads the role and retries.
-            (Body::TokAcquire(_) | Body::TokRelinquish(_) | Body::Plock(_), Some(fs))
-                if !self.serving.contains(&fs) =>
-            {
+            (
+                Body::TokAcquire(_)
+                | Body::TokRelinquish(_)
+                | Body::Plock(_)
+                | Body::TokWithdraw(_),
+                Some(fs),
+            ) if !self.serving.contains(&fs) => {
                 self.reply_err(&r, TessErr::StaleEpoch);
             }
             // The lock table is complete once every member reported.
@@ -607,6 +618,21 @@ impl Services {
             (Body::TokAcquire(a), Some(fs)) => {
                 let g = self.ts.acquire(fs, r.from, &a);
                 self.reply(r.from, r.xid, &Body::TokAcquireReply(g), &[]);
+            }
+            (Body::TokWithdraw(_), Some(fs)) => {
+                // Not while the table is rebuilt: the node retries.
+                if self.ts.rebuild(&fs).is_some() {
+                    self.reply_err(&r, TessErr::Recovering);
+                    return;
+                }
+                if self.ts.withdraw(fs, r.from) {
+                    self.out.push_back(Out::Recover {
+                        fs_id: fs,
+                        node: r.from,
+                        rebooted: false,
+                    });
+                }
+                self.reply(r.from, r.xid, &Body::TokWithdrawReply(Empty {}), &[]);
             }
             (Body::TokRelinquish(x), Some(fs)) => {
                 self.ts.relinquish(fs, r.from, &x);
@@ -936,6 +962,42 @@ impl Services {
             .unwrap_or_default()
     }
 
+    /// Refuse a revoke (`Recovering`): this node's mount of its file
+    /// system withdrew and waits for its journal to be recovered, so it
+    /// must not say it holds nothing (the server keeps its entries).
+    pub fn tok_revoke_refuse(&mut self, from: NodeId, xid: u64) {
+        let (svc, code) = Op::TokRevoke.code();
+        self.node
+            .reply(from, xid, svc, code, TessErr::Recovering, &[], &[]);
+    }
+
+    /// This node's mount of `fs_id` withdrew after an I/O error (§E.4):
+    /// ask its token server to recover its journal and free its tokens.
+    /// Fire and forget: the caller repeats it until unmount (idempotent).
+    pub fn tok_withdraw(&mut self, server: NodeId, fs_id: [u8; 16]) {
+        if self.withdrawn.contains(&fs_id) {
+            return;
+        }
+        let _ = self.call(
+            server,
+            &Body::TokWithdraw(tess_proto::msg::TokWithdraw { reason: 0 }),
+            Some(&fs_id),
+            &[],
+            Pending::Withdraw { fs_id },
+        );
+    }
+
+    /// Whether the token server took this node's withdraw of `fs_id`
+    /// (it recovers the journal; revokes may be answered from now on).
+    pub fn withdraw_acked(&self, fs_id: &[u8; 16]) -> bool {
+        self.withdrawn.contains(fs_id)
+    }
+
+    /// The withdrawn mount of `fs_id` is gone (unmounted).
+    pub fn withdraw_forget(&mut self, fs_id: &[u8; 16]) {
+        self.withdrawn.remove(fs_id);
+    }
+
     /// Give up tokens of `fs_id` (encoded `TokRelinquish`), fire and forget.
     pub fn tok_relinquish(&mut self, server: NodeId, fs_id: [u8; 16], r: TokRelinquish) {
         // A message carries at most MAX_RELINQUISH keys: a node that held
@@ -993,6 +1055,11 @@ impl Services {
         };
         match p {
             Pending::Ignore => {}
+            Pending::Withdraw { fs_id } => {
+                if status == TessErr::Ok {
+                    self.withdrawn.insert(fs_id);
+                }
+            }
             Pending::Report { fs_id, node } => {
                 self.reporting.remove(&(fs_id, node));
                 if status == TessErr::Ok

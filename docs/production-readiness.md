@@ -14,7 +14,7 @@ performance work are out of scope. Each item names the gaps
 | 4 | Revoke deadlines: a holder that does not answer a revoke is reported and expelled. **Done** (`a_holder_that_never_answers_a_revoke_is_reported`) | G39 | unit test |
 | 5 | Mirrors: a read error is retried on the other copy in the same request and the bad copy rewritten; an NSD with repeated I/O errors goes `down` | G22, G44 | unit test, mirror step |
 | 6 | Truncate, collapse and insert range finish after a crash (no file left half shifted or with holes inside its size) | G26, G28 | unit test |
-| 7 | Metadata I/O errors withdraw the mount and tell the cluster, which recovers the node's journal | G32 | single step |
+| 7 | Metadata I/O errors withdraw the mount and tell the cluster, which recovers the node's journal. **Done** (`TokWithdraw`; tests `a_withdrawn_mount_is_recovered_*`) | G32 | single step |
 | 8 | Admin messages: replay protection. **Done** (`ReplayGuard`: incarnation, message number and clock under the MAC) | G7 | daemon test |
 | 9 | Build and install: no objtool warnings, a package for the VM image, the harness runnable as one command | G6, G14, G16, G18 | — |
 | 10 | Operations guide: backup, monitoring and alert rules, recovery procedures | G53 | — |
@@ -63,7 +63,7 @@ is c5d019d (`st1`).
   sent after the requester's 60 s call timeout cancelled the acquire (the
   reply is dropped; `NOTHING_HELD` clears it); an unanswered revoke fails
   after 45 s and its holder is declared failed.
-- [ ] **T5** Metadata I/O error: withdraw the mount, tell the cluster,
+- [x] **T5** Metadata I/O error: withdraw the mount, tell the cluster,
   recover the node's journal (item 7, G32).
 - [ ] **T6** Collapse and insert range finish after a crash (item 6, G28);
   truncate and hole punching already resume (G26).

@@ -1791,6 +1791,17 @@ int32_t tess_fs_checkpoint(struct tess_fs *f);
 void tess_fs_expel(struct tess_fs *f);
 
 /**
+ * Withdraw after an I/O error (§E.4, G32): forget every token without
+ * giving it back (the token server keeps them until another node
+ * replayed this node's journal) and drop the cached metadata. The mount
+ * stays failed (read-only or shut down).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+void tess_fs_withdraw(struct tess_fs *f);
+
+/**
  * Forced shutdown: `flush` commits dirty metadata first, else it is
  * dropped; the journal is checkpointed (I/O queued: the caller drains
  * it). Every later operation fails.
@@ -2486,6 +2497,33 @@ void tess_node_tok_revoke_reply(struct tess_node *n,
                                 uint64_t key_ino,
                                 uint32_t kept,
                                 uint64_t seq);
+
+/**
+ * Refuse a revoke: the mount withdrew (§E.4) and waits for recovery.
+ *
+ * # Safety
+ * `n` must be live.
+ */
+void tess_node_tok_revoke_refuse(struct tess_node *n, uint32_t from, uint64_t xid);
+
+/**
+ * This node's mount of `fs_id` withdrew after an I/O error (§E.4): ask
+ * the file system's token server to recover its journal and free its
+ * tokens. Repeat until unmount (idempotent).
+ *
+ * # Safety
+ * `n` must be live; `fs_id` readable for 16 bytes.
+ */
+int32_t tess_node_tok_withdraw(struct tess_node *n, const uint8_t *fs_id);
+
+/**
+ * Whether the token server took the withdraw of `fs_id`; with `forget`,
+ * drop that (the mount is gone).
+ *
+ * # Safety
+ * `n` must be live; `fs_id` readable for 16 bytes.
+ */
+bool tess_node_withdraw_acked(struct tess_node *n, const uint8_t *fs_id, bool forget);
 
 /**
  * Give up one token entirely (fire and forget).

@@ -304,8 +304,35 @@ impl Ctx<'_> {
     /// other copies recorded for reads and writes (§10.6).
     pub fn unit(&mut self, p: &BlockPtr) -> Result<Loc, FsError> {
         let (loc, alt) = self.locs(p)?;
+        let alt = self.readable(alt);
         self.cache.set_alts(loc, alt);
         Ok(loc)
+    }
+
+    /// `alt` without the copies this transaction is making (a metadata
+    /// copy added by a repair, §14.2): they hold nothing until it applies
+    /// and its copy I/O ran, so a read must not go there. The full copies
+    /// are set at apply (`Tx::rebase`). A read queued by a transaction
+    /// that then aborts (`Need`) used to keep them and could read garbage
+    /// (EUCLEAN in `tess fs set-copies --meta` on the VMs).
+    fn readable(&self, alt: Alts) -> Alts {
+        if self.tx.copy.is_empty() {
+            return alt;
+        }
+        let mut out = Alts::NONE;
+        let mut k = 0;
+        for l in alt.iter() {
+            let fresh = self.tx.copy.iter().any(|c| {
+                core::iter::once(&c.to)
+                    .chain(c.alt.iter())
+                    .any(|t| t.disk == l.disk && l.off >= t.off && l.off < t.off + c.len)
+            });
+            if !fresh && let Some(s) = out.0.get_mut(k) {
+                *s = *l;
+                k += 1;
+            }
+        }
+        out
     }
 
     /// The cache unit at byte `at` of metadata block `p` (a subblock
@@ -313,7 +340,8 @@ impl Ctx<'_> {
     pub fn sub_unit(&mut self, p: &BlockPtr, at: u64) -> Result<Loc, FsError> {
         let (loc, alt) = self.locs(p)?;
         let l = Loc::new(loc.disk, loc.off + at);
-        self.cache.set_alts(l, alt.shifted(at));
+        let alt = self.readable(alt.shifted(at));
+        self.cache.set_alts(l, alt);
         Ok(l)
     }
 
@@ -444,8 +472,10 @@ impl Ctx<'_> {
         let (base, alt) = self.locs(&block)?;
         let at = byte / sub * sub;
         let loc = Loc::new(base.disk, base.off + at);
-        // The record's subblock unit has the inode file block's copies.
-        self.cache.set_alts(loc, alt.shifted(at));
+        // The record's subblock unit has the inode file block's copies
+        // (not one this transaction is making).
+        let alt = self.readable(alt.shifted(at));
+        self.cache.set_alts(loc, alt);
         Ok((loc, (byte % sub) as usize))
     }
 

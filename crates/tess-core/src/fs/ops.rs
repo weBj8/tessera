@@ -2692,6 +2692,18 @@ impl Fs {
         Ok(())
     }
 
+    /// Withdraw after an I/O error (§E.4): every cached unit goes, dirty
+    /// ones too (another node replays the journal; what was not committed
+    /// is lost, as in a crash), and nothing queued is written.
+    pub fn withdraw(&mut self) {
+        self.failed = true;
+        self.cache.drop_all();
+        self.queue.clear();
+        self.queued_reads = 0;
+        self.locks.held.clear();
+        self.locks.want = None;
+    }
+
     /// Forget all cached metadata (the metadata token was lost: another
     /// node may change it). Dirty metadata must have been synced.
     pub fn invalidate(&mut self) -> Result<(), FsError> {

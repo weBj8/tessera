@@ -748,6 +748,48 @@ mod svc {
         assert!(c.net.nodes[1].unresponsive().is_empty());
     }
 
+    /// A mount that withdraws after an I/O error (§E.4, G32) while its
+    /// node stays up: the token server recovers its journal, others wait
+    /// (`Recovering`) instead of taking its tokens, then get them; the
+    /// withdraw is acknowledged once, and a second one changes nothing.
+    #[test]
+    fn a_withdrawn_mount_is_recovered_while_its_node_stays_up() {
+        let mut c = Cluster::new();
+        assert_eq!(c.acquire(2, Mode::Xw), Mode::Xw);
+        // Node 3's mount withdraws: it forgets its tokens.
+        c.toks[2] = TokClient::new();
+        c.net.nodes[2].tok_withdraw(1, FS);
+        assert!(c.settle(2).is_empty());
+        assert!(c.net.nodes[2].withdraw_acked(&FS));
+        assert_eq!(c.recover, vec![(0, 3)]);
+        // Its tokens stay until the journal is replayed.
+        c.net.nodes[1].tok_acquire(10, 1, FS, KEY, Mode::Xw);
+        let out = c.settle(1);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Out::TokDone {
+                    cookie: 10,
+                    status: TessErr::Recovering,
+                    ..
+                }]
+            ),
+            "{out:?}"
+        );
+        // Again: nothing new to recover.
+        c.net.nodes[2].tok_withdraw(1, FS);
+        assert!(c.settle(2).is_empty());
+        assert_eq!(c.recover, vec![(0, 3)]);
+        c.net.nodes[0].recovered(FS, 3);
+        assert_eq!(c.acquire(1, Mode::Xw), Mode::Xw);
+        // Unmounted: forgotten; a node holding nothing is not recovered.
+        c.net.nodes[2].withdraw_forget(&FS);
+        assert!(!c.net.nodes[2].withdraw_acked(&FS));
+        c.net.nodes[2].tok_withdraw(1, FS);
+        assert!(c.settle(2).is_empty());
+        assert_eq!(c.recover, vec![(0, 3)]);
+    }
+
     #[test]
     fn frozen_holder_is_recovered_before_its_tokens_move() {
         let mut c = Cluster::new();

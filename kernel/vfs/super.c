@@ -9,6 +9,7 @@
 #include <linux/fs_parser.h>
 #include <linux/seq_file.h>
 #include <linux/module.h>
+#include <linux/pagemap.h>
 #include <linux/slab.h>
 #include <linux/statfs.h>
 #include <linux/uaccess.h>
@@ -158,9 +159,21 @@ static void tess_put_super(struct super_block *sb)
 
 	WRITE_ONCE(s->mounted, false);
 	cancel_delayed_work_sync(&s->sync_work);
+	cancel_delayed_work_sync(&s->withdraw_work);
 	/* Prefetch reads hold folios of evicted inodes no longer, but may
 	 * still be finishing. */
 	flush_workqueue(tm.ra_wq);
+	if (READ_ONCE(s->withdrawn)) {
+		/* Another node replays (or replayed) its journal. */
+		mutex_lock(&tm.lock);
+		tess_node_withdraw_acked(tm.node, s->fs_id, true);
+		mutex_unlock(&tm.lock);
+		pr_info("tessera: withdrawn file system %16phN unmounted\n",
+			s->fs_id);
+		tess_sb_free(s);
+		sb->s_fs_info = NULL;
+		return;
+	}
 	/* Marking the log slot clean changes the journal table. */
 	err = tess_meta_begin(s, TESS_MODE_XW);
 	if (!err) {
@@ -229,19 +242,104 @@ static void tess_sops_shutdown(struct super_block *sb)
 }
 
 /*
+ * Drop the clean page cache of every file: once this node's journal is
+ * recovered, others change any file without revoking from this node.
+ */
+static void tess_drop_pages(struct super_block *sb)
+{
+	struct inode *inode, *toput = NULL;
+
+	spin_lock(&sb->s_inode_list_lock);
+	list_for_each_entry(inode, &sb->s_inodes, i_sb_list) {
+		spin_lock(&inode->i_lock);
+		if ((inode_state_read(inode) & (I_FREEING | I_WILL_FREE | I_NEW)) ||
+		    !inode->i_mapping->nrpages) {
+			spin_unlock(&inode->i_lock);
+			continue;
+		}
+		__iget(inode);
+		spin_unlock(&inode->i_lock);
+		spin_unlock(&sb->s_inode_list_lock);
+		invalidate_mapping_pages(inode->i_mapping, 0, -1);
+		iput(toput);
+		toput = inode;
+		cond_resched();
+		spin_lock(&sb->s_inode_list_lock);
+	}
+	spin_unlock(&sb->s_inode_list_lock);
+	iput(toput);
+}
+
+/*
+ * Tell the token server this mount withdrew (§E.4, G32): it has another
+ * node replay this node's journal and then frees its tokens. Repeated
+ * every second until acknowledged.
+ */
+static void tess_withdraw_work(struct work_struct *w)
+{
+	struct tess_sb *s = container_of(to_delayed_work(w), struct tess_sb,
+					 withdraw_work);
+	bool acked;
+
+	mutex_lock(&tm.lock);
+	acked = tess_node_withdraw_acked(tm.node, s->fs_id, false);
+	if (!acked) {
+		tess_node_tok_withdraw(tm.node, s->fs_id);
+		tess_run_actions();
+	}
+	mutex_unlock(&tm.lock);
+	if (acked) {
+		pr_warn("tessera: file system %16phN withdrawn: another node recovers its journal\n",
+			s->fs_id);
+		atomic_long_inc(&s->meta_gen);
+		tess_drop_pages(s->sb);
+		return;
+	}
+	if (READ_ONCE(s->mounted))
+		queue_delayed_work(tm.wq, &s->withdraw_work, HZ);
+}
+
+/* Whether this mount withdrew and its token server has not taken it yet:
+ * revokes are refused meanwhile (it must not say it holds nothing). */
+bool tess_withdrawn_unacked(struct tess_sb *s)
+{
+	bool acked;
+
+	if (!READ_ONCE(s->withdrawn))
+		return false;
+	mutex_lock(&tm.lock);
+	acked = tess_node_withdraw_acked(tm.node, s->fs_id, false);
+	mutex_unlock(&tm.lock);
+	return !acked;
+}
+
+/*
  * After an I/O error the core refuses changes (G32). With errors=remount-ro
  * (the default) the mount goes read-only and keeps serving reads; with
- * errors=shutdown every operation fails. Caller holds the mount lock.
+ * errors=shutdown every operation fails. Either way the mount withdraws
+ * from the cluster (GPFS: a file system panic on the node): its tokens are
+ * forgotten and another node replays its journal, so the other nodes go
+ * on. Caller holds the mount lock.
  */
 void tess_check_errors(struct tess_sb *s)
 {
 	struct super_block *sb = s->sb;
+	int failed = tess_fs_failed(s->fs);
 
-	if (!sb || tess_fs_failed(s->fs) != 1 || sb_rdonly(sb))
+	if (!sb || !failed || !READ_ONCE(s->mounted))
 		return;
-	sb->s_flags |= SB_RDONLY;
-	pr_crit("tessera: I/O error, file system %16phN is read-only now (errors=remount-ro)\n",
+	if (failed == 1 && !sb_rdonly(sb)) {
+		sb->s_flags |= SB_RDONLY;
+		pr_crit("tessera: I/O error, file system %16phN is read-only now (errors=remount-ro)\n",
+			s->fs_id);
+	}
+	if (READ_ONCE(s->withdrawn) || READ_ONCE(s->expelled))
+		return;
+	WRITE_ONCE(s->withdrawn, true);
+	tess_fs_withdraw(s->fs);
+	pr_crit("tessera: file system %16phN withdraws after an I/O error\n",
 		s->fs_id);
+	queue_delayed_work(tm.wq, &s->withdraw_work, 0);
 }
 
 static int tess_show_options(struct seq_file *m, struct dentry *root)
@@ -278,6 +376,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	mutex_init(&s->lock);
 	spin_lock_init(&s->bufs_lock);
 	INIT_DELAYED_WORK(&s->sync_work, tess_sync_work);
+	INIT_DELAYED_WORK(&s->withdraw_work, tess_withdraw_work);
 	INIT_LIST_HEAD(&s->list);
 	init_waitqueue_head(&s->refs_wq);
 	s->sb = sb;
@@ -483,6 +582,7 @@ static void tess_kill_sb(struct super_block *sb)
 	if (s) {
 		WRITE_ONCE(s->mounted, false);
 		cancel_delayed_work_sync(&s->sync_work);
+		cancel_delayed_work_sync(&s->withdraw_work);
 		tess_sb_free(s);
 	}
 }

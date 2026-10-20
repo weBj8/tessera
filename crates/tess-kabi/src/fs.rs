@@ -3037,6 +3037,23 @@ pub unsafe extern "C" fn tess_fs_expel(f: *mut tess_fs) {
     let _ = f.tok.take_all();
 }
 
+/// Withdraw after an I/O error (§E.4, G32): forget every token without
+/// giving it back (the token server keeps them until another node
+/// replayed this node's journal) and drop the cached metadata. The mount
+/// stays failed (read-only or shut down).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_withdraw(f: *mut tess_fs) {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else { return };
+    if let Some(x) = f.fs.as_mut() {
+        x.withdraw();
+    }
+    let _ = f.tok.take_all();
+}
+
 /// Forced shutdown: `flush` commits dirty metadata first, else it is
 /// dropped; the journal is checkpointed (I/O queued: the caller drains
 /// it). Every later operation fails.

@@ -248,6 +248,10 @@ impl TokServer {
                     .collect(),
             };
         }
+        // A holder being recovered keeps its entries until its journal is
+        // replayed, whatever its revoke replies say (a withdrawn mount
+        // has forgotten its tokens, §E.4).
+        let rec = self.recovering.get(&fs).cloned().unwrap_or_default();
         let keys = self.fss.entry(fs).or_default();
         let mut results = Vec::new();
         for (idx, r) in a.keys.iter().enumerate() {
@@ -261,6 +265,7 @@ impl TokServer {
             for rep in a.revoke_replies.iter().filter(|x| x.key == r.key) {
                 if let Some(i) = st.holders.iter().position(|h| {
                     h.node != from
+                        && !rec.contains(&h.node)
                         && (h.seq == rep.seq
                             || (rep.seq == NOTHING_HELD
                                 && rep.kept_mode == Mode::Nl
@@ -412,6 +417,22 @@ impl TokServer {
             self.recovering.entry(*fs).or_default().insert(node);
         }
         out
+    }
+
+    /// `node` withdrew its mount of `fs` after an I/O error (§E.4): like
+    /// [`TokServer::begin_recovery`] for that file system only. False if
+    /// it holds nothing there (its journal is checkpointed: tokens are
+    /// given up only after a checkpoint) or is being recovered already.
+    pub fn withdraw(&mut self, fs: [u8; 16], node: NodeId) -> bool {
+        let holds = self.fss.get(&fs).is_some_and(|keys| {
+            keys.values()
+                .any(|st| st.holders.iter().any(|h| h.node == node))
+        });
+        if !holds || self.is_recovering(&fs, node) {
+            return false;
+        }
+        self.recovering.entry(fs).or_default().insert(node);
+        true
     }
 
     pub fn is_recovering(&self, fs: &[u8; 16], node: NodeId) -> bool {
