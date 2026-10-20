@@ -200,10 +200,11 @@ enum NsdCmd {
     },
     /// List NSDs.
     List,
-    /// Stop using an NSD: its mirror copies carry on without it (§6.4).
+    /// Stop using an NSD: the other copies of its blocks carry on without
+    /// it (§6.4, §10.6).
     Stop { name: String },
-    /// Bring an NSD back: copy what changed from its mirror (resync), then
-    /// use it again (§6.4, §14.2).
+    /// Bring an NSD back: rewrite the copies on it that missed writes
+    /// from the others (§14.2), then use it again.
     Start { name: String },
 }
 
@@ -213,9 +214,9 @@ enum FsCmd {
     /// kernel module formats it.
     Create {
         name: String,
-        /// One disk: an NSD name, or `a+b[+c]` for NSDs on different nodes
-        /// that hold mirror copies (§10.6), optionally `@pool` and
-        /// `:dataOnly` / `:metadataOnly` / `:dataAndMetadata` (§9.1).
+        /// One disk: an NSD name, optionally `@pool` and `:dataOnly` /
+        /// `:metadataOnly` / `:dataAndMetadata` (§9.1). Replication is
+        /// per block (`--copies`, `--meta-copies`, §10.6).
         #[arg(long = "nsd", required = true)]
         nsds: Vec<String>,
         /// Storage pools after `system`, in id order (e.g. `--pool fast
@@ -261,16 +262,16 @@ enum FsCmd {
     /// Delete a file system from the configuration. It must not be
     /// mounted; its disks keep their data until formatted again.
     Delete { name: String },
-    /// Read every used block of every copy of a file system mounted on
-    /// this node and compare mirror copies (§19.7); `--repair` rewrites
-    /// unreadable or differing copies from the first good one. Exit
+    /// Read every copy of every block of a file system mounted on this
+    /// node and compare them (§19.7, GPFS `mmrestripefs -c`); `--repair`
+    /// rewrites unreadable or differing copies from a good one. Exit
     /// status 1 if problems remain.
     Scrub {
         name: String,
         #[arg(long)]
         repair: bool,
     },
-    /// Add a disk to a file system (§19.4): `nsd[+mirror]@pool:usage` as
+    /// Add a disk to a file system (§19.4): `nsd@pool:usage` as
     /// for `create`. Run it on a node that mounts the file system (the
     /// other nodes may have it mounted too: they pause a moment, then use
     /// the disk), or with the file system unmounted on every node. New
@@ -343,20 +344,6 @@ enum FsCmd {
         name: String,
         #[arg(value_parser = ["local", "first"])]
         policy: String,
-    },
-    /// Set the number of mirror NSDs of every disk (1 to 3, §10.6.3a): a
-    /// disk's mirrors hold the same copy of everything on it, metadata
-    /// included, below the block map. To add, name one free NSD per disk
-    /// and added mirror (`--nsd`, in disk order; each on a node no other
-    /// mirror of its disk is on): written from now on, copied from the
-    /// others (a resync, run on a node that mounts the file system), then
-    /// read. To drop, the last mirrors of every disk leave and their NSDs
-    /// are free. Mounted and in use.
-    SetMirrors {
-        name: String,
-        mirrors: u8,
-        #[arg(long = "nsd")]
-        nsds: Vec<String>,
     },
     /// Check a file system unmounted on every node (§19.7); exit status 1
     /// if problems remain.
@@ -472,10 +459,6 @@ fn parse_ep(s: &str) -> Result<SocketAddrV4, String> {
     config::parse_endpoint(s).map_err(|e| e.to_string())
 }
 
-/// Wait until the local module installed configuration `epoch` (or a
-/// newer one), plus a margin for the other nodes. A node that lags anyway
-/// is caught by the resync's final verification pass, and NSD servers
-/// refuse its requests until it catches up.
 /// Whether `/proc/self/mountinfo` has tessera file system `name` mounted
 /// on `dir` (spelled as given or canonical).
 fn mounted_here(name: &str, dir: &std::path::Path) -> bool {
@@ -494,51 +477,33 @@ fn mounted_here(name: &str, dir: &std::path::Path) -> bool {
     })
 }
 
-/// Copy what NSD `name` (state `recovering`, every module knows it) missed
-/// from its mirrors, in every file system it is a copy in, then set it
-/// `up`. On a node that mounts those file systems.
-fn resync_nsd(api: &Client, c: &ClusterConfig, name: &str) -> Res {
+/// Rewrite the block copies on NSD `name` (state `recovering`, every
+/// module knows it) that missed writes, in every file system it holds a
+/// disk of, then set it `up`. On a node that mounts those file systems.
+fn repair_nsd(api: &Client, c: &ClusterConfig, name: &str) -> Res {
     for f in c.filesystems.iter() {
-        for (i, g) in f.groups().iter().enumerate() {
-            if g.len() == 1 && g.first() == Some(&name) && !f.is_removed(i + 1) {
-                // A disk without mirrors: the block copies on it that
-                // missed writes are rewritten from the others (§14.2), a
-                // job over every file.
-                let t = std::time::Instant::now();
-                // Only the copies marked stale, unless a node failed while
-                // it was down (its writes may have missed the disk without
-                // being marked): then every copy on it.
-                let full = c.nsds.iter().any(|d| d.name == name && d.full_repair);
-                let arg = (i as u32 + 1) | if full { tess_proto::ctl::REPAIR_ALL } else { 0 };
-                let id = job_submit(api, &f.name, tess_proto::ctl::job_kind::REPAIR, arg)?;
-                println!(
-                    "repair of the {} copies on {name} in {}: job {id}",
-                    if full { "" } else { "stale" },
-                    f.name
-                );
-                job_wait(api, id)?;
-                println!(
-                    "repaired {name} in {}, {:.1} s",
-                    f.name,
-                    t.elapsed().as_secs_f64()
-                );
+        for (i, n) in f.nsds().iter().enumerate() {
+            if *n != name || f.is_removed(i + 1) {
                 continue;
             }
-            if let Some(m) = g.iter().position(|n| *n == name) {
-                let t = std::time::Instant::now();
-                let r = Module::open()?.resync(&tess_proto::ctl::Resync {
-                    fs_name: tess_proto::wire::Bytes(f.name.clone().into_bytes()),
-                    index: i as u32 + 1,
-                    member: m as u8,
-                })?;
-                println!(
-                    "resynced {name} in {}: {} of {} MiB differed, {:.1} s",
-                    f.name,
-                    r.copied >> 20,
-                    r.scanned >> 20,
-                    t.elapsed().as_secs_f64()
-                );
-            }
+            let t = std::time::Instant::now();
+            // Only the copies marked stale, unless a node failed while it
+            // was down (its writes may have missed the disk without being
+            // marked): then every copy on it.
+            let full = c.nsds.iter().any(|d| d.name == name && d.full_repair);
+            let arg = (i as u32 + 1) | if full { tess_proto::ctl::REPAIR_ALL } else { 0 };
+            let id = job_submit(api, &f.name, tess_proto::ctl::job_kind::REPAIR, arg)?;
+            println!(
+                "repair of the {}copies on {name} in {}: job {id}",
+                if full { "" } else { "stale " },
+                f.name
+            );
+            job_wait(api, id)?;
+            println!(
+                "repaired {name} in {}, {:.1} s",
+                f.name,
+                t.elapsed().as_secs_f64()
+            );
         }
     }
     let (_, c) = api.update(|c| {
@@ -563,177 +528,16 @@ fn resync_nsd(api: &Client, c: &ClusterConfig, name: &str) -> Res {
     Ok(())
 }
 
-/// The NSD names of a disk spec `a+b@pool:usage`, and the rest.
-fn split_spec(spec: &str) -> (Vec<String>, &str) {
+/// The NSD name of a disk spec `nsd@pool:usage`.
+fn spec_nsd(spec: &str) -> &str {
     let end = spec.find(['@', ':']).unwrap_or(spec.len());
-    let (nsds, rest) = spec.split_at(end);
-    (nsds.split('+').map(str::to_string).collect(), rest)
+    &spec[..end]
 }
 
-/// `tess fs set-mirrors` (see `FsCmd::SetMirrors`).
-fn set_mirrors(api: &Client, name: &str, copies: u8, nsds: &[String]) -> Res {
-    let c = api.require()?;
-    let f = c
-        .filesystems
-        .iter()
-        .find(|f| f.name == name)
-        .ok_or("no such file system")?
-        .clone();
-    let (cur, want) = (f.replicas(), usize::from(copies));
-    if !(1..=usize::from(tess_proto::ctl::MAX_MIRRORS)).contains(&want) {
-        return Err(format!("mirrors must be 1 to {}", tess_proto::ctl::MAX_MIRRORS).into());
-    }
-    // (disk index - 1, its NSDs) of the disks not removed.
-    let live: Vec<(usize, Vec<String>)> = f
-        .disks
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !f.is_removed(i + 1))
-        .map(|(i, d)| (i, split_spec(d).0))
-        .collect();
-    let fs_id = config::parse_hex16(&f.id)?;
-    let cluster_id = c.cluster_id()?;
-    if want == cur {
-        println!("{name} has {cur} mirrors of every disk already");
-        return Ok(());
-    }
-    if want < cur {
-        if !nsds.is_empty() {
-            return Err(
-                "dropping mirrors takes no --nsd: the last mirrors of every disk go".into(),
-            );
-        }
-        let mut gone = Vec::new();
-        for (i, members) in &live {
-            let (kept, drop) = members.split_at(want.min(members.len()));
-            // A disk keeps a copy it can read.
-            if !kept
-                .iter()
-                .any(|n| c.nsd(n).is_ok_and(|d| d.state == NsdState::Up))
-            {
-                return Err(format!(
-                    "disk {} would keep no mirror that is up ({}): start or resync one first",
-                    i + 1,
-                    kept.join("+")
-                )
-                .into());
-            }
-            gone.extend(drop.iter().cloned());
-        }
-        let (_, c2) = api.update(|c| {
-            let f = c
-                .filesystems
-                .iter_mut()
-                .find(|f| f.name == name)
-                .ok_or("no such file system")?;
-            for (i, d) in f.disks.iter_mut().enumerate() {
-                if f.removed.contains(&(i as u32 + 1)) {
-                    continue;
-                }
-                let (members, rest) = split_spec(d);
-                let kept: Vec<String> = members.into_iter().take(want).collect();
-                *d = format!("{}{rest}", kept.join("+"));
-            }
-            Ok(())
-        })?;
-        // No module writes to them once it has the new configuration.
-        wait_epoch(api, c2.cluster.epoch)?;
-        for n in &gone {
-            let d = c.nsd(n)?;
-            api.join_disk(
-                c.node_id(&d.server)?,
-                &d.device,
-                cluster_id,
-                config::parse_hex16(&d.id)?,
-                [0; 16],
-                u32::MAX,
-                0,
-            )?;
-        }
-        println!(
-            "{name} has {want} mirrors of every disk, epoch {}; free now: {}",
-            c2.cluster.epoch,
-            gone.join(" ")
-        );
-        return Ok(());
-    }
-    let extra = want - cur;
-    if nsds.len() != live.len() * extra {
-        return Err(format!(
-            "{} NSDs needed (--nsd, one per disk and added mirror, in disk order)",
-            live.len() * extra
-        )
-        .into());
-    }
-    // (disk index - 1, first copy, new NSD), in disk order.
-    let mut adds: Vec<(usize, String, String)> = Vec::new();
-    let mut new = nsds.iter();
-    for (i, members) in &live {
-        let first = members.first().ok_or("a disk without NSDs")?;
-        for _ in 0..extra {
-            let n = new.next().ok_or("too few NSDs")?;
-            adds.push((*i, first.clone(), n.clone()));
-        }
-    }
-    for (i, first, n) in &adds {
-        if c.filesystems
-            .iter()
-            .any(|f| f.groups().iter().flatten().any(|m| m == n))
-        {
-            return Err(format!("NSD {n} is in use by a file system").into());
-        }
-        // Its label names the file system and disk, if its data area holds
-        // the disk's.
-        let first = c.nsd(first)?;
-        let (_, _, end) = api.read_label(c.node_id(&first.server)?, &first.device)?;
-        let d = c.nsd(n)?;
-        api.join_disk(
-            c.node_id(&d.server)?,
-            &d.device,
-            cluster_id,
-            config::parse_hex16(&d.id)?,
-            fs_id,
-            *i as u32 + 1,
-            end,
-        )?;
-    }
-    // Written from now on (recovering), read once resynchronized.
-    let (_, c2) = api.update(|c| {
-        for (_, _, n) in &adds {
-            let d = c
-                .nsds
-                .iter_mut()
-                .find(|d| &d.name == n)
-                .ok_or("no such NSD")?;
-            d.state = NsdState::Recovering;
-        }
-        let f = c
-            .filesystems
-            .iter_mut()
-            .find(|f| f.name == name)
-            .ok_or("no such file system")?;
-        for (i, _, n) in &adds {
-            let d = f.disks.get_mut(*i).ok_or("the disks changed meanwhile")?;
-            let (mut members, rest) = split_spec(d);
-            let rest = rest.to_string();
-            members.push(n.clone());
-            *d = format!("{}{rest}", members.join("+"));
-        }
-        Ok(())
-    })?;
-    println!(
-        "{name}: {want} mirrors, new ones recovering, epoch {}",
-        c2.cluster.epoch
-    );
-    // Every module writes to the new copies before the resync copies.
-    wait_epoch(api, c2.cluster.epoch)?;
-    for (_, _, n) in &adds {
-        resync_nsd(api, &c2, n)?;
-    }
-    println!("{name} has {want} mirrors of every disk");
-    Ok(())
-}
-
+/// Wait until the local module installed configuration `epoch` (or a
+/// newer one), plus a margin for the other nodes. A node that lags behind
+/// waits for the view before skipping a disk (`view_behind`), and NSD
+/// servers refuse its requests until it catches up.
 fn wait_epoch(api: &Client, epoch: u64) -> Res {
     let t = std::time::Instant::now();
     loop {
@@ -981,11 +785,6 @@ fn run(cli: Cli) -> Res {
             })?;
             println!("{name} reads the {policy} copy, epoch {}", c.cluster.epoch);
         }
-        Cmd::Fs(FsCmd::SetMirrors {
-            name,
-            mirrors,
-            nsds,
-        }) => set_mirrors(&api, &name, mirrors, &nsds)?,
         Cmd::Fs(FsCmd::SetCopies {
             name,
             copies,
@@ -1056,7 +855,7 @@ fn run(cli: Cli) -> Res {
             }
         }
         Cmd::Nsd(NsdCmd::Start { name }) => {
-            // Written from now on, read only after the resync.
+            // Written from now on, read only after the repair.
             let (_, c) = api.update(|c| {
                 let d = c
                     .nsds
@@ -1073,7 +872,7 @@ fn run(cli: Cli) -> Res {
             // Every module must have the new state before the copy starts,
             // or a writer could skip the disk behind the copy.
             wait_epoch(&api, c.cluster.epoch)?;
-            resync_nsd(&api, &c, &name)?;
+            repair_nsd(&api, &c, &name)?;
         }
         Cmd::Fs(FsCmd::Create {
             name,
@@ -1105,8 +904,7 @@ fn run(cli: Cli) -> Res {
             let meta_fgs: std::collections::BTreeSet<u32> = nsds
                 .iter()
                 .filter(|d| !d.contains(":dataOnly") && !d.contains('@'))
-                .filter_map(|d| split_spec(d).0.first().cloned())
-                .filter_map(|n| c.nsd(&n).ok().map(|x| x.fg))
+                .filter_map(|d| c.nsd(spec_nsd(d)).ok().map(|x| x.fg))
                 .collect();
             if usize::from(meta_copies) > meta_fgs.len() {
                 return Err(format!(
@@ -1118,8 +916,7 @@ fn run(cli: Cli) -> Res {
             // Each copy on a disk of another failure group.
             let fgs: std::collections::BTreeSet<u32> = nsds
                 .iter()
-                .filter_map(|d| split_spec(d).0.first().cloned())
-                .filter_map(|n| c.nsd(&n).ok().map(|x| x.fg))
+                .filter_map(|d| c.nsd(spec_nsd(d)).ok().map(|x| x.fg))
                 .collect();
             if usize::from(copies) > fgs.len() {
                 eprintln!(
@@ -1166,10 +963,9 @@ fn run(cli: Cli) -> Res {
             let specs = f.specs();
             for d in &prep.disks {
                 let s = specs.get(d.index as usize - 1).ok_or("bad disk list")?;
-                let n = s.nsds.get(usize::from(d.member)).ok_or("bad disk list")?;
                 disks.push(CtlMkfsDisk {
                     disk: d.clone(),
-                    fg: c.nsd(n)?.fg,
+                    fg: c.nsd(s.nsd)?.fg,
                     pool: f.pool_id(s.pool).ok_or("unknown pool")?,
                     usage: s.usage,
                 });
@@ -1183,7 +979,6 @@ fn run(cli: Cli) -> Res {
                 log_slots: slots,
                 journal_bytes: journal_mib << 20,
                 now_ns: now_ns(),
-                replicas: f.replicas() as u8,
                 data_copies: copies,
                 max_data_copies: max_copies,
                 meta_copies,
@@ -1248,7 +1043,7 @@ fn run(cli: Cli) -> Res {
                 let disks: Vec<String> = specs
                     .iter()
                     .filter(|s| s.pool == *p)
-                    .map(|s| s.nsds.join("+"))
+                    .map(|s| s.nsd.to_string())
                     .collect();
                 let space = match &mount {
                     Some(m) => {
@@ -1472,10 +1267,10 @@ fn run(cli: Cli) -> Res {
                 .find(|f| f.name == name)
                 .ok_or("no such file system")?;
             let index = f
-                .groups()
+                .nsds()
                 .iter()
                 .enumerate()
-                .find(|(i, g)| g.first() == Some(&disk.as_str()) && !f.is_removed(i + 1))
+                .find(|(i, n)| **n == disk.as_str() && !f.is_removed(i + 1))
                 .map(|(i, _)| i as u32 + 1)
                 .ok_or_else(|| format!("{disk} is not a disk of {name}"))?;
             let m = Module::open()?;
@@ -1686,11 +1481,10 @@ fn run(cli: Cli) -> Res {
             let prep = next.mount_prepare(&nf, me)?;
             let specs = nf.specs();
             let s = specs.last().ok_or("no disk")?;
-            let first = s.nsds.first().ok_or("no NSD")?;
             let r = Module::open()?.add_disk(&tess_proto::ctl::AddDisk {
                 prepare: prep,
                 cluster_id: c.cluster_id()?,
-                fg: c.nsd(first)?.fg,
+                fg: c.nsd(s.nsd)?.fg,
                 pool: nf.pool_id(s.pool).ok_or("unknown pool")?,
                 usage: s.usage,
             });

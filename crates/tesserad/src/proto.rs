@@ -39,22 +39,6 @@ pub enum Request {
         nsd_id: [u8; 16],
         force: bool,
     } = 5,
-    /// Make the NSD label on `device` (node `node`) name file system
-    /// `fs_id` and disk `index` (a new mirror member, `tess fs
-    /// set-copies`), or free it again (`fs_id` zero). Joining needs a
-    /// free label of `cluster_id`/`nsd_id` whose data area ends at
-    /// `min_end` or later; leaving needs one naming the file system.
-    JoinDisk {
-        node: u32,
-        device: Bytes,
-        cluster_id: [u8; 16],
-        nsd_id: [u8; 16],
-        fs_id: [u8; 16],
-        index: u32,
-        min_end: u64,
-    } = 6,
-    /// The NSD label on `device` (node `node`).
-    ReadLabel { node: u32, device: Bytes } = 7,
 }
 
 /// Job commands of the config store (§19.3).
@@ -140,16 +124,8 @@ pub enum Response {
         from: u64,
         to: u64,
     } = 7,
-    /// Done (`LabelDisk`, `JoinDisk`).
+    /// Done (`LabelDisk`).
     Ok = 8,
-    /// An NSD label (`ReadLabel`).
-    Label {
-        nsd_id: [u8; 16],
-        fs_id: [u8; 16],
-        index: u32,
-        data_start: u64,
-        data_end: u64,
-    } = 9,
 }
 
 /// Daemon-to-daemon payload.

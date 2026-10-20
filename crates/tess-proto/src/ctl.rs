@@ -36,9 +36,7 @@ pub mod genl {
     /// `EXPEL`: no blob. The node was declared failed: every mount fails
     /// and its tokens are forgotten (§13.7).
     pub const CMD_EXPEL: u8 = 7;
-    /// `RESYNC`: blob = [`super::Resync`], reply blob =
-    /// [`super::ResyncDone`]; runs synchronously.
-    pub const CMD_RESYNC: u8 = 8;
+    // 8 was `RESYNC` (mirror groups, gone).
     /// `FSCK`: blob = [`super::Fsck`], reply blob = [`super::FsckReport`].
     pub const CMD_FSCK: u8 = 9;
     /// `QUOTA`: blob = [`super::Quota`], reply blob = [`super::QuotaReply`].
@@ -248,7 +246,7 @@ pub mod disk_state {
 }
 
 /// Most mirror copies of one disk (§10.6).
-pub const MAX_MIRRORS: u8 = 3;
+pub const MAX_MIRRORS: u8 = 1;
 
 /// One physical disk (NSD) of a file system and how this node reaches it.
 /// The file system addresses logical disks (`index`); a logical disk is a
@@ -401,8 +399,6 @@ pub struct Mkfs {
     pub log_slots: u32,
     pub journal_bytes: u64,
     pub now_ns: u64,
-    /// Copies of every block (mirror group size of each disk, §10.6).
-    pub replicas: u8,
     /// Copies of each data block in the block map (§10.6, §14.1): new
     /// files' default and the most any file may have (fixed).
     pub data_copies: u8,
@@ -432,8 +428,6 @@ impl Mkfs {
         self.prepare().check()?;
         if self.log_slots == 0
             || self.journal_bytes == 0
-            || self.replicas == 0
-            || self.replicas > MAX_MIRRORS
             || self.pools.is_empty()
             || self.pools.len() > MAX_POOLS
             || usize::from(self.default_pool) >= self.pools.len()
@@ -492,26 +486,6 @@ impl AddDisk {
         }
         Ok(())
     }
-}
-
-/// Resynchronize member `member` of disk `index` of a prepared file
-/// system from an up member (`RESYNC`, §14.2): the module compares
-/// checksums chunk by chunk and copies the chunks that differ, repeating
-/// until a pass finds none.
-#[derive(Wire, Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
-pub struct Resync {
-    pub fs_name: Bytes,
-    pub index: u32,
-    pub member: u8,
-}
-
-/// Reply to `RESYNC`.
-#[derive(Wire, Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
-pub struct ResyncDone {
-    pub scanned: u64,
-    pub copied: u64,
 }
 
 /// Scrub file system `fs_name`, mounted on this node (`SCRUB`, §19.7):

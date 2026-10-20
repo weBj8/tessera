@@ -1838,6 +1838,13 @@ impl Fs {
     /// Allocated inodes from `from`, at most `max`: the work list of a
     /// job chunk (§19.3).
     pub fn inodes_from(&mut self, from: u64, max: usize) -> Result<Vec<u64>, FsError> {
+        let from = from.max(super::geo::sysino::FIRST_USER);
+        self.inodes_any_from(from, max)
+    }
+
+    /// [`Fs::inodes_from`] with the system files too (a replica compare
+    /// covers their blocks).
+    pub fn inodes_any_from(&mut self, from: u64, max: usize) -> Result<Vec<u64>, FsError> {
         self.ready()?;
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
         let per = u64::from(tess_format::inomap::INOS_PER_REGION);
@@ -1847,7 +1854,7 @@ impl Fs {
             let mut out = Vec::new();
             for r in first_r..n {
                 for (ino, _) in c.ino_states(r)? {
-                    if ino >= from && ino >= super::geo::sysino::FIRST_USER {
+                    if ino >= from && ino != 0 {
                         out.push(ino);
                         if out.len() == max {
                             return Ok(out);

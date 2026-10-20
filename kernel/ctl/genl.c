@@ -25,7 +25,7 @@ enum {
 	TESS_CMD_SET_NSDS,
 	TESS_CMD_SET_LEASE,
 	TESS_CMD_EXPEL,
-	TESS_CMD_RESYNC,
+	TESS_CMD_UNUSED_8,	/* was RESYNC (mirror groups, gone) */
 	TESS_CMD_FSCK,
 	TESS_CMD_QUOTA,
 	TESS_CMD_POOL,
@@ -113,53 +113,6 @@ static int tess_expel_cmd(struct sk_buff *skb, struct genl_info *info)
 {
 	tess_expel();
 	return 0;
-}
-
-/*
- * Resynchronize a mirror member through a mount of the file system on
- * this node (§14.2). Long-running; the mount lock is taken per chunk.
- */
-static int tess_resync_cmd(struct sk_buff *skb, struct genl_info *info)
-{
-	struct nlattr *a = info->attrs[TESS_A_BLOB];
-	u64 scanned = 0, copied = 0;
-	char name[TESS_MAX_FS_NAME];
-	struct sk_buff *msg;
-	struct tess_sb *s;
-	size_t name_len;
-	u32 index, member;
-	u8 out[32];
-	void *hdr;
-	int err, n;
-
-	if (!a)
-		return -EINVAL;
-	err = tess_resync_parse(nla_data(a), nla_len(a), name, sizeof(name),
-				&name_len, &index, &member);
-	if (err)
-		return err;
-	s = tess_mount_get_by_name(name, name_len);
-	if (!s)
-		return -ENOENT;	/* mount the file system here first */
-	err = tess_resync(s, index, member, &scanned, &copied);
-	tess_mount_put(s);
-	pr_info("tessera: resync of disk %u member %u: %llu bytes scanned, %llu copied: %d\n",
-		index, member, scanned, copied, err);
-	if (err)
-		return err;
-	n = tess_resync_done(scanned, copied, out, sizeof(out));
-	if (n < 0)
-		return n;
-	msg = genlmsg_new(nla_total_size(n), GFP_KERNEL);
-	if (!msg)
-		return -ENOMEM;
-	hdr = genlmsg_put_reply(msg, info, &tess_family, 0, TESS_CMD_RESYNC);
-	if (!hdr || nla_put(msg, TESS_A_BLOB, n, out)) {
-		nlmsg_free(msg);
-		return -ENOMEM;
-	}
-	genlmsg_end(msg, hdr);
-	return genlmsg_reply(msg, info);
 }
 
 /* Reply to `info` with blob `out` of `n` bytes (`n` < 0: an error). */
@@ -926,11 +879,6 @@ static const struct genl_small_ops tess_ops[] = {
 	{
 		.cmd = TESS_CMD_EXPEL,
 		.doit = tess_expel_cmd,
-		.flags = GENL_ADMIN_PERM,
-	},
-	{
-		.cmd = TESS_CMD_RESYNC,
-		.doit = tess_resync_cmd,
 		.flags = GENL_ADMIN_PERM,
 	},
 	{

@@ -1817,3 +1817,252 @@ const struct file_operations tess_file_fops = {
 	.splice_read = copy_splice_read,
 	.splice_write = iter_file_splice_write,
 };
+
+/* ---- replica compare (§19.7, GPFS mmrestripefs --check-conflicting-
+ * replicas) ------------------------------------------------------------- */
+
+#define TESS_SCRUB_ITEMS 64
+
+/*
+ * Read every copy of item `it` and compare them with the first one that
+ * reads. With `repair`, differing or unreadable copies are rewritten from
+ * a reference copy: for metadata one whose checksum holds (the first such
+ * copy), for data the first copy that reads (GPFS lets the file's owner
+ * choose; data copies that missed a write are marked stale and never
+ * compared, so a difference here is a disk fault or a bug).
+ */
+static int scrub_item(struct tess_sb *s, const struct tess_replica_item *it,
+		      bool repair, void *ref, void *buf,
+		      struct tess_scrub_stats *st)
+{
+	bool ok[3] = { }, same[3] = { }, bad_crc[3] = { };
+	int i, r = -1, good = -1, err;
+	size_t len = it->len;
+
+	for (i = 0; i < it->n; i++) {
+		void *b = r < 0 ? ref : buf;
+
+		err = tess_disk_rw(s, it->c[i].disk, it->c[i].off, b, len,
+				   false);
+		st->scanned += len;
+		if (err) {
+			st->read_errors += len;
+			pr_warn("tessera: scrub: inode %llu block %lld: copy %d (disk %u at %llu) unreadable: %d\n",
+				it->ino, (long long)it->logical, i,
+				it->c[i].disk, it->c[i].off, err);
+			continue;
+		}
+		ok[i] = true;
+		if (it->meta)
+			bad_crc[i] = tess_block_bad_crc(b, len);
+		if (r < 0) {
+			r = i;
+			same[i] = true;
+		} else {
+			same[i] = !memcmp(ref, buf, len);
+		}
+		if (good < 0 && !bad_crc[i])
+			good = i;
+	}
+	for (i = 0; i < it->n; i++) {
+		if (!ok[i] || same[i])
+			continue;
+		st->mismatches += len;
+		pr_warn("tessera: scrub: inode %llu block %lld: copy %d (disk %u at %llu) differs from copy %d (disk %u at %llu)%s\n",
+			it->ino, (long long)it->logical, i, it->c[i].disk,
+			it->c[i].off, r, it->c[r].disk, it->c[r].off,
+			it->meta ? " (metadata)" : "");
+	}
+	if (!repair || r < 0)
+		return 0;
+	for (i = 0; i < it->n; i++)
+		if (!ok[i] || !same[i] || bad_crc[i])
+			break;
+	if (i == it->n)
+		return 0;
+	/* The reference: for metadata a copy whose checksum holds. */
+	if (it->meta) {
+		if (good < 0) {
+			pr_err("tessera: scrub: inode %llu: no copy of a metadata block passes its checksum: run tess fs fsck\n",
+			       it->ino);
+			return 0;
+		}
+		r = good;
+	}
+	err = tess_disk_rw(s, it->c[r].disk, it->c[r].off, ref, len, false);
+	if (err)
+		return 0;
+	for (i = 0; i < it->n; i++) {
+		if (i == r)
+			continue;
+		if (ok[i] && !bad_crc[i]) {
+			err = tess_disk_rw(s, it->c[i].disk, it->c[i].off, buf,
+					   len, false);
+			if (!err && !memcmp(ref, buf, len))
+				continue;
+		}
+		err = tess_disk_rw(s, it->c[i].disk, it->c[i].off, ref, len,
+				   true);
+		if (!err)
+			err = tess_disk_flush(s, it->c[i].disk);
+		if (err)
+			return err;
+		st->repaired += len;
+	}
+	return 0;
+}
+
+/* Items of `ino` (`meta` or data from `from`) into a growing array. */
+static int scrub_items(struct tess_sb *s, u64 ino, bool meta, u64 from,
+		       struct tess_replica_item **v, u32 *cap, u32 *n,
+		       u64 *next)
+{
+	int err;
+
+	for (;;) {
+		err = TESS_RUN(s, tess_fs_replica_items(s->fs, ino, meta, from,
+							 TESS_SCRUB_ITEMS, *v,
+							 *cap, n, next));
+		if (err || *n <= *cap)
+			return err;
+		kvfree(*v);
+		*cap = *n;
+		*v = kvmalloc_array(*cap, sizeof(**v), GFP_KERNEL);
+		if (!*v)
+			return -ENOMEM;
+	}
+}
+
+/*
+ * Compare the copies of every replicated block of the file system (§19.7,
+ * GPFS `mmrestripefs --check-conflicting-replicas`); `repair` rewrites
+ * differing or unreadable copies. Metadata is compared under the barrier
+ * (every node has committed and pauses meanwhile), a few seconds at a
+ * time; file data under the file's range token (writers write back and
+ * wait).
+ */
+int tess_scrub(struct tess_sb *s, bool repair, struct tess_scrub_stats *st)
+{
+	struct tess_replica_item *v;
+	u64 *inos, from = 1, next;
+	u32 cap = 256, n, k, i, j;
+	void *ref, *buf;
+	int err = 0;
+
+	v = kvmalloc_array(cap, sizeof(*v), GFP_KERNEL);
+	inos = kmalloc_array(TESS_JOB_BATCH, sizeof(*inos), GFP_KERNEL);
+	ref = kvmalloc(s->block_size, GFP_KERNEL);
+	buf = kvmalloc(s->block_size, GFP_KERNEL);
+	if (!v || !inos || !ref || !buf) {
+		err = -ENOMEM;
+		goto out;
+	}
+	for (;;) {
+		unsigned long until = jiffies + 5 * HZ;
+
+		err = tess_meta_begin(s, TESS_MODE_RO);
+		if (err)
+			break;
+		err = TESS_RUN(s, tess_fs_inodes_any_from(s->fs, from, inos,
+							  TESS_JOB_BATCH, &k));
+		tess_meta_end(s);
+		if (err || !k)
+			break;
+		/* Metadata of the batch, under the barrier. */
+		err = tess_meta_begin(s, TESS_MODE_XW);
+		if (err)
+			break;
+		for (i = 0; !err && i < k; i++) {
+			if (fatal_signal_pending(current)) {
+				err = -EINTR;
+				break;
+			}
+			err = scrub_items(s, inos[i], true, 0, &v, &cap, &n,
+					  &next);
+			if (err == -ESTALE || err == -ENOENT) {
+				err = 0;
+				continue;
+			}
+			for (j = 0; !err && j < n; j++)
+				err = scrub_item(s, &v[j], repair, ref, buf, st);
+			/* Let the others go on now and then. */
+			if (!err && time_after(jiffies, until)) {
+				tess_meta_end(s);
+				cond_resched();
+				err = tess_meta_begin(s, TESS_MODE_XW);
+				if (err)
+					goto out;
+				until = jiffies + 5 * HZ;
+			}
+		}
+		tess_meta_end(s);
+		/* Data of the regular files of the batch. */
+		for (i = 0; !err && i < k; i++) {
+			struct tess_attr a;
+			struct inode *inode;
+			u64 at = 0;
+
+			if (fatal_signal_pending(current)) {
+				err = -EINTR;
+				break;
+			}
+			err = tess_meta_begin(s, TESS_MODE_RO);
+			if (err)
+				break;
+			err = TESS_RUN(s, tess_fs_getattr(s->fs, inos[i], &a));
+			tess_meta_end(s);
+			if (err == -ESTALE || err == -ENOENT) {
+				err = 0;
+				continue;
+			}
+			if (err)
+				break;
+			if (!S_ISREG(a.mode))
+				continue;
+			inode = tess_iget(s->sb, &a);
+			if (IS_ERR(inode)) {
+				err = PTR_ERR(inode);
+				break;
+			}
+			err = range_get(inode, TESS_MODE_RO);
+			if (err) {
+				iput(inode);
+				break;
+			}
+			/* No writes here either while its copies are read. */
+			inode_lock(inode);
+			filemap_invalidate_lock(inode->i_mapping);
+			err = filemap_write_and_wait(inode->i_mapping);
+			while (!err && at != U64_MAX) {
+				err = tess_meta_begin(s, TESS_MODE_RO);
+				if (err)
+					break;
+				err = scrub_items(s, inos[i], false, at, &v, &cap,
+						  &n, &next);
+				tess_meta_end(s);
+				for (j = 0; !err && j < n; j++)
+					err = scrub_item(s, &v[j], repair, ref,
+							 buf, st);
+				at = next;
+				cond_resched();
+			}
+			if (err == -ESTALE)
+				err = 0;
+			filemap_invalidate_unlock(inode->i_mapping);
+			inode_unlock(inode);
+			tess_tok_put(s, TESS_KEY_RANGE, inode->i_ino);
+			iput(inode);
+		}
+		if (err)
+			break;
+		from = inos[k - 1] + 1;
+		if (k < TESS_JOB_BATCH)
+			break;
+	}
+out:
+	kvfree(buf);
+	kvfree(ref);
+	kfree(inos);
+	kvfree(v);
+	return err;
+}

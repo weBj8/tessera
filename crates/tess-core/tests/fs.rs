@@ -3391,3 +3391,65 @@ fn a_wiped_disk_still_up_is_read_around() {
         );
     }
 }
+
+/// Replica compare (§19.7, GPFS `mmrestripefs --check-conflicting-
+/// replicas`): every block with two or more readable copies is listed,
+/// metadata and data; a copy changed behind the file system's back
+/// shows up as differing from the others.
+#[test]
+fn replica_compare_finds_a_differing_copy() {
+    let mut d = Disks::new(&[96 * MB, 96 * MB, 96 * MB]);
+    let id = d.mkfs_meta(2, &[], 0, 2, 2);
+    let mut fs = d.mount(id, 0);
+    let dir = create(&mut fs, &mut d, ROOT, "dir", mode::S_IFDIR | 0o755).unwrap();
+    let f = create(&mut fs, &mut d, dir, "f", mode::S_IFREG | 0o644).unwrap();
+    for b in 0..4 {
+        drive(&mut fs, &mut d, |x| x.map(f, b, true)).unwrap();
+    }
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            f,
+            SetAttr {
+                size: Some(4 * 65536),
+                ..SetAttr::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    let differing = |fs: &mut Fs, d: &mut Disks| {
+        let mut out = Vec::new();
+        let mut n = 0;
+        for (ino, meta) in [(dir, true), (f, true), (f, false)] {
+            let mut from = Some(0);
+            while let Some(s) = from {
+                let (v, next) = drive(fs, d, |x| x.replica_items(ino, meta, s, 16)).unwrap();
+                for it in v {
+                    n += 1;
+                    let first = d.read(it.copies[0], it.len as usize);
+                    if it.copies[1..]
+                        .iter()
+                        .any(|c| d.read(*c, it.len as usize) != first)
+                    {
+                        out.push((it.ino, it.meta, it.logical));
+                    }
+                }
+                from = next;
+            }
+        }
+        (n, out)
+    };
+    let (n, bad) = differing(&mut fs, &mut d);
+    assert!(n >= 5, "the directory block and four data blocks: {n}");
+    assert!(bad.is_empty(), "{bad:?}");
+    // One copy of the directory's block changes behind its back.
+    let it = drive(&mut fs, &mut d, |x| x.replica_items(dir, true, 0, 16))
+        .unwrap()
+        .0;
+    let c = it[0].copies[1];
+    let di = tess_core::fs::split_disk(c.disk).0 as usize - 1;
+    d.data[di][c.off as usize + 100] ^= 0xff;
+    let (_, bad) = differing(&mut fs, &mut d);
+    assert_eq!(bad, vec![(dir, true, 0)]);
+}

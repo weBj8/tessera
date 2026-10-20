@@ -8,11 +8,11 @@ performance work are out of scope. Each item names the gaps
 
 | # | Item | Gaps | Test |
 | --- | --- | --- | --- |
-| 1 | Chaos test: power cuts, partitions, daemon kills and token server loss under load on a three-way mirror, every synced file checked after a remount, fsck clean. **Done** (b7b482b: 6 rounds, 1174 files, 0 bad, fsck clean; it found mirror divergence, writeback zeroing appends, resync never ending under writes, fsck never ending, remount after expulsion) | G17 | `harness.sh chaos` |
+| 1 | Chaos test: power cuts, partitions, daemon kills and token server loss under load (a three-way mirror then; block copies now), every synced file checked after a remount, fsck clean. **Done** (b7b482b: 6 rounds, 1174 files, 0 bad, fsck clean; it found mirror divergence, writeback zeroing appends, resync never ending under writes, fsck never ending, remount after expulsion) | G17 | `harness.sh chaos` |
 | 2 | Soak: the chaos test for 24 hours | G17 | `CHAOS_ROUNDS=… harness.sh chaos` |
 | 3 | A node that was paused (VM pause, live migration stall) or lost its lease fences itself before writing again. **Done** (disk lease checked before every I/O; chaos `pause` rounds pass, 900a225) | G50 | chaos: `incus pause` |
 | 4 | Revoke deadlines: a holder that does not answer a revoke is reported and expelled. **Done** (`a_holder_that_never_answers_a_revoke_is_reported`) | G39 | unit test |
-| 5 | Mirrors: a read error is retried on the other copy in the same request and the bad copy rewritten; an NSD with repeated I/O errors goes `down` | G22, G44 | unit test, mirror step |
+| 5 | Copies: a read error is retried on another copy in the same request and the bad copy rewritten; an NSD with repeated I/O errors goes `down` | G22, G44 | unit test, copies step |
 | 6 | Truncate, collapse and insert range finish after a crash (no file left half shifted or with holes inside its size) | G26, G28 | unit test |
 | 7 | Metadata I/O errors withdraw the mount and tell the cluster, which recovers the node's journal. **Done** (`TokWithdraw`; tests `a_withdrawn_mount_is_recovered_*`) | G32 | single step |
 | 8 | Admin messages: replay protection. **Done** (`ReplayGuard`: incarnation, message number and clock under the MAC) | G7 | daemon test |
@@ -47,16 +47,17 @@ writes and removing c0 (metadata, descriptor set) while mounted pass; the
 copies step fails at the I/O error check (T1). The last full harness pass
 is c5d019d (`st1`).
 
-- [ ] **T1** I/O errors on a copy (R6): with c1's device offline on
+- [x] **T1** I/O errors on a copy (R6): with c1's device offline on
   tessera-2, directory reads failed on every node instead of reading c2,
   and c1 was never declared down. Check which error reaches `copies_io`
   and `member_rw_s` (local `EIO` vs the NSD server's reply status mapped
   to another errno); fall back and report on it. Then rerun the full
-  harness (copies, single, cluster, mirror, pools, stress, failover).
-- [ ] **T2** `tess fs remove-disk --force` (R5) on the VMs: the copies step
+  harness (copies, single, cluster, pools, stress, failover). Done (t17,
+  t23).
+- [x] **T2** `tess fs remove-disk --force` (R5) on the VMs: the copies step
   after T1 (x9 on tessera-1's scratch disk, wiped, removed).
-- [ ] **T3** Chaos on block copies (R9): `CHAOS_LAYOUT=copies`, 6 rounds;
-  then the mirror layout again.
+- [ ] **T3** Chaos on block copies (R9), 6 rounds (mirror groups are gone:
+  replication is per block only, as in GPFS).
 - [x] **T4** Why a token grant reply was lost (the stale-holder hang fixed
   in 7f2ad5c only stops the hang); revoke deadlines: a holder that does
   not answer is reported and expelled (item 4, G39). Done: the grant was
@@ -67,8 +68,9 @@ is c5d019d (`st1`).
   recover the node's journal (item 7, G32).
 - [ ] **T6** Collapse and insert range finish after a crash (item 6, G28);
   truncate and hole punching already resume (G26).
-- [ ] **T7** Mirrors: rewrite the bad mirror copy after a read error (item
-  5); disk down on errors comes with T1.
+- [ ] **T7** Rewrite a bad copy after a read error (item 5; a metadata
+  copy failing its checksum is read from another, `tess fs scrub --repair`
+  rewrites it); disk down on errors came with T1.
 - [ ] **T8** Build and install: no objtool warnings (G14), a package for
   the VM image (G6, G16), the harness as one command (G17, G18) (item 9).
 - [ ] **T9** Operations guide: backup, monitoring and alert rules (G53),

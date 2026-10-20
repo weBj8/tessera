@@ -51,8 +51,7 @@ pub struct MkfsParams {
     pub now_ns: u64,
     /// Copies of every metadata block and default copies of new files'
     /// data blocks (§10.6, GPFS `-m`/`-r`), and the most a block may
-    /// ever have (`-M`/`-R`, fixed). Independent of mirrored disks (a
-    /// disk's mirrors copy everything on it below the block map).
+    /// ever have (`-M`/`-R`, fixed).
     pub repl_meta: u8,
     pub repl_data: u8,
     pub max_repl_meta: u8,
@@ -119,9 +118,6 @@ pub struct MkfsDisk {
     /// Storage pool (index into [`MkfsParams::pools`]).
     pub pool: u16,
     pub usage: DiskUsage,
-    /// Labels of the other NSDs of its mirror group (§10.6). The logical
-    /// disk is as large as the smallest one.
-    pub mirrors: Vec<NsdLabel>,
 }
 
 impl MkfsDisk {
@@ -131,15 +127,11 @@ impl MkfsDisk {
             fg,
             pool: 0,
             usage: DiskUsage::DataAndMetadata,
-            mirrors: Vec::new(),
         }
     }
 
     fn data_end(&self) -> u64 {
-        self.mirrors
-            .iter()
-            .map(|l| l.data_end)
-            .fold(self.label.data_end, u64::min)
+        self.label.data_end
     }
 }
 
@@ -440,13 +432,6 @@ fn sys_inode(mode_: u32, now: Ts) -> DiskInode {
 /// Lay out a file system over `disks` (disk index = position + 1).
 pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
     if disks.is_empty() || p.log_slots == 0 || p.log_slots > MAX_LOG_SLOTS {
-        return Err(FsError::Inval);
-    }
-    // Mirrors share the data layout of their logical disk.
-    if disks.iter().any(|d| {
-        d.mirrors.len() + 1 > tess_format::MAX_REPL
-            || d.mirrors.iter().any(|m| m.data_start != d.label.data_start)
-    }) {
         return Err(FsError::Inval);
     }
     let r = 1..=tess_format::MAX_REPL as u8;
@@ -980,13 +965,12 @@ pub(crate) fn pool_name(n: &[u8]) -> [u8; 32] {
 }
 
 /// Rewrite every label with the file system id and disk index, last.
-/// Each member of a mirror group keeps its own label.
 #[inline(never)]
 fn labels(disks: &[MkfsDisk], fs_id: [u8; 16], out: &mut Vec<IoReq>) -> Result<(), FsError> {
     for (i, d) in disks.iter().enumerate() {
         let index = i as u32 + 1;
         out.push(IoReq::Flush { disk: index });
-        for (m, label) in core::iter::once(&d.label).chain(&d.mirrors).enumerate() {
+        for (m, label) in core::iter::once(&d.label).enumerate() {
             let mut l = *label;
             l.fs_id = fs_id;
             l.disk_index = index;

@@ -224,7 +224,7 @@
 /**
  * Most mirror members of a disk.
  */
-#define TESS_MAX_MIRRORS 3
+#define TESS_MAX_MIRRORS 1
 
 #define TESS_IO_READ 1
 
@@ -564,6 +564,24 @@ struct tess_migrate {
    */
   uint8_t slot;
   uint8_t how;
+};
+
+/**
+ * A block whose copies a replica compare reads (`Fs::replica_items`).
+ */
+struct tess_replica_item {
+  uint64_t ino;
+  /**
+   * Logical block; `u64::MAX` for metadata other than leaves.
+   */
+  uint64_t logical;
+  uint64_t len;
+  /**
+   * Copies in `c` (2 or 3).
+   */
+  uint32_t n;
+  bool meta;
+  struct tess_copy c[3];
 };
 
 /**
@@ -1406,6 +1424,50 @@ int32_t tess_fs_inodes_from(struct tess_fs *f,
                             uint32_t *n);
 
 /**
+ * [`tess_fs_inodes_from`] with the system files (inode 1 up).
+ *
+ * # Safety
+ * As [`tess_fs_inodes_from`].
+ */
+int32_t tess_fs_inodes_any_from(struct tess_fs *f,
+                                uint64_t from,
+                                uint64_t *out,
+                                uint32_t max,
+                                uint32_t *n);
+
+/**
+ * Blocks of `ino` to compare across their copies (§19.7): with `meta`
+ * its metadata blocks (needs the barrier: `TESS_NEED_TOK` until held),
+ * else up to `max` data blocks from logical block `from`. At most `cap`
+ * go to `out`; `*n` is how many there are (more than `cap`: call again
+ * with room). `*next` is where the next data call starts, `u64::MAX`
+ * when done.
+ *
+ * # Safety
+ * `f` must be live; `out` writable for `cap` items; `n`, `next`
+ * writable.
+ */
+int32_t tess_fs_replica_items(struct tess_fs *f,
+                              uint64_t ino,
+                              bool meta,
+                              uint64_t from,
+                              uint32_t max,
+                              struct tess_replica_item *out,
+                              uint32_t cap,
+                              uint32_t *n,
+                              uint64_t *next);
+
+/**
+ * Whether `buf` (`len` bytes, one block) is a sealed metadata block whose
+ * checksum does not match: a copy that is corrupt for sure. Blocks
+ * without a block header (inode file blocks) say false.
+ *
+ * # Safety
+ * `buf` readable for `len` bytes.
+ */
+bool tess_block_bad_crc(const uint8_t *buf, size_t len);
+
+/**
  * One past the largest inode number of the file system.
  *
  * # Safety
@@ -1887,31 +1949,6 @@ uint32_t tess_member_disk(uint32_t index, uint32_t member);
 uint32_t tess_split_disk(uint32_t disk, int32_t *member);
 
 /**
- * Encode a `ResyncDone` reply into `out` (`cap` bytes); returns its
- * length or a negative errno. Decodes the request with
- * [`tess_resync_parse`].
- *
- * # Safety
- * `out` writable for `cap` bytes.
- */
-int32_t tess_resync_done(uint64_t scanned, uint64_t copied, uint8_t *out, size_t cap);
-
-/**
- * Decode a `Resync` request: the file system name goes to `name`
- * (`cap` bytes, not NUL-terminated, length in `*name_len`).
- *
- * # Safety
- * `blob` readable for `len`; outputs writable.
- */
-int32_t tess_resync_parse(const uint8_t *blob,
-                          size_t len,
-                          uint8_t *name,
-                          size_t cap,
-                          size_t *name_len,
-                          uint32_t *index,
-                          uint32_t *member);
-
-/**
  * Whether the handle's file system is named `name`.
  *
  * # Safety
@@ -2093,7 +2130,8 @@ int32_t tess_pool_reply(uint32_t pool,
                         size_t cap);
 
 /**
- * Decode a `Scrub` request (name as for [`tess_resync_parse`]).
+ * Decode a `Scrub` request: the file system name goes to `name` (`cap`
+ * bytes, not NUL-terminated, length in `*name_len`).
  *
  * # Safety
  * `blob` readable for `len`; outputs writable.
@@ -2157,7 +2195,7 @@ void tess_metrics_add(struct tess_metrics *m, struct tess_fs *f, const struct te
 int32_t tess_metrics_finish(struct tess_metrics *m, uint8_t *out, size_t cap);
 
 /**
- * Decode a `JobStep` request (name as for [`tess_resync_parse`]).
+ * Decode a `JobStep` request (name as for [`tess_scrub_parse`]).
  *
  * # Safety
  * `blob` readable for `len`; outputs writable.
@@ -2182,7 +2220,7 @@ int32_t tess_job_step_done(uint64_t inodes,
                            size_t cap);
 
 /**
- * Decode a `DiskState` request (name as for [`tess_resync_parse`]).
+ * Decode a `DiskState` request (name as for [`tess_scrub_parse`]).
  *
  * # Safety
  * `blob` readable for `len`; outputs writable.

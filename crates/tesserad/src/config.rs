@@ -358,9 +358,8 @@ pub struct FsConfig {
     pub log_slots: u32,
     /// Node running the token server of this file system (§8.3).
     pub token_server: String,
-    /// Disks in index order. A disk is one NSD name, or a mirror group
-    /// `a+b[+c]` of NSDs holding identical copies (§10.6); every disk has
-    /// the same number of copies. A disk may end in `@pool` (default
+    /// Disks in index order: one NSD name each (replication is per block,
+    /// §10.6). A disk may end in `@pool` (default
     /// `system`) and `:dataOnly`, `:metadataOnly` or `:dataAndMetadata`
     /// (the default; only `system` disks hold metadata, §9.1).
     pub disks: Vec<String>,
@@ -422,34 +421,28 @@ fn is_zero_u8(n: &u8) -> bool {
 /// One disk of a file system as configured.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskSpec<'a> {
-    pub nsds: Vec<&'a str>,
+    pub nsd: &'a str,
     pub pool: &'a str,
     /// `DiskUsage` as u8 (Appendix I.1).
     pub usage: u8,
 }
 
 impl FsConfig {
-    /// NSD names of each disk (mirror group).
-    pub fn groups(&self) -> Vec<Vec<&str>> {
-        self.specs().into_iter().map(|d| d.nsds).collect()
+    /// NSD name of each disk, in index order.
+    pub fn nsds(&self) -> Vec<&str> {
+        self.specs().into_iter().map(|d| d.nsd).collect()
     }
 
     /// Whether losing NSD `name` leaves every block of this file system
-    /// it holds readable elsewhere: another member of its disk is up
-    /// (mirrors), or every block has two copies (data and metadata
-    /// copies, §10.6). Unknown or unused NSDs: true.
-    pub fn survives_without(&self, name: &str, up: impl Fn(&str) -> bool) -> bool {
-        for (i, g) in self.groups().iter().enumerate() {
-            if self.is_removed(i + 1) || !g.contains(&name) {
-                continue;
-            }
-            let mirror = g.iter().any(|n| *n != name && up(n));
-            let copies = self.data_copies.max(1) >= 2 && self.meta_copies.max(1) >= 2;
-            if !mirror && !copies {
-                return false;
-            }
-        }
-        true
+    /// it holds readable elsewhere: every block has two copies (data and
+    /// metadata copies, §10.6). Unknown or unused NSDs: true.
+    pub fn survives_without(&self, name: &str) -> bool {
+        let used = self
+            .nsds()
+            .iter()
+            .enumerate()
+            .any(|(i, n)| *n == name && !self.is_removed(i + 1));
+        !used || (self.data_copies.max(1) >= 2 && self.meta_copies.max(1) >= 2)
     }
 
     /// Whether disk `index` (1-based) was removed.
@@ -457,13 +450,13 @@ impl FsConfig {
         self.removed.contains(&(index as u32))
     }
 
-    /// NSD names of each disk not removed.
-    pub fn live_groups(&self) -> Vec<Vec<&str>> {
-        self.groups()
+    /// NSD names of the disks not removed.
+    pub fn live_nsds(&self) -> Vec<&str> {
+        self.nsds()
             .into_iter()
             .enumerate()
             .filter(|(i, _)| !self.is_removed(i + 1))
-            .map(|(_, g)| g)
+            .map(|(_, n)| n)
             .collect()
     }
 
@@ -479,12 +472,8 @@ impl FsConfig {
                     Some((r, _)) => (r, u8::MAX),
                     None => (d.as_str(), 2),
                 };
-                let (nsds, pool) = rest.split_once('@').unwrap_or((rest, "system"));
-                DiskSpec {
-                    nsds: nsds.split('+').collect(),
-                    pool,
-                    usage,
-                }
+                let (nsd, pool) = rest.split_once('@').unwrap_or((rest, "system"));
+                DiskSpec { nsd, pool, usage }
             })
             .collect()
     }
@@ -502,11 +491,6 @@ impl FsConfig {
             .iter()
             .position(|p| *p == name)
             .map(|i| i as u16)
-    }
-
-    /// Copies of every block.
-    pub fn replicas(&self) -> usize {
-        self.groups().first().map_or(1, Vec::len)
     }
 }
 
@@ -742,8 +726,7 @@ impl ClusterConfig {
                 {
                     return Err(invalid(format!(
                         "file system {}: disk {} needs a known pool and usage; disks outside the system pool are dataOnly",
-                        f.name,
-                        s.nsds.join("+")
+                        f.name, s.nsd
                     )));
                 }
             }
@@ -798,35 +781,18 @@ impl ClusterConfig {
                     }
                 }
             }
-            let groups = f.live_groups();
-            let k = f.replicas();
-            if !(1..=usize::from(tess_proto::ctl::MAX_MIRRORS)).contains(&k)
-                || groups.iter().any(|g| g.len() != k)
-            {
+            // Mirror groups (`a+b`) are gone: block copies (§10.6).
+            if let Some(d) = f.disks.iter().find(|d| d.contains('+')) {
                 return Err(invalid(format!(
-                    "file system {}: every disk needs the same number (1 to 3) of mirror NSDs",
+                    "file system {}: disk {d}: one NSD per disk (replicate with block copies, --copies / --meta-copies)",
                     f.name
                 )));
             }
-            for d in groups.iter().flatten() {
-                if !nsd_names.contains(d) || !used.insert(*d) {
+            for d in f.live_nsds() {
+                if !nsd_names.contains(&d) || !used.insert(d) {
                     return Err(invalid(format!(
                         "file system {}: unknown or shared NSD {d}",
                         f.name
-                    )));
-                }
-            }
-            for g in &groups {
-                let servers: BTreeSet<&str> = g
-                    .iter()
-                    .filter_map(|n| self.nsds.iter().find(|d| d.name == *n))
-                    .map(|d| d.server.as_str())
-                    .collect();
-                if servers.len() != g.len() {
-                    return Err(invalid(format!(
-                        "file system {}: mirror NSDs {} must be on different nodes",
-                        f.name,
-                        g.join("+")
                     )));
                 }
             }
@@ -996,41 +962,37 @@ impl ClusterConfig {
             )));
         }
         let mut disks = Vec::new();
-        for (i, group) in f.groups().iter().enumerate() {
+        for (i, name) in f.nsds().into_iter().enumerate() {
             if f.is_removed(i + 1) {
                 // Never opened; its NSD may be gone or reused.
-                for m in 0..f.replicas() {
-                    let nsd_id = group
-                        .get(m)
-                        .and_then(|n| self.nsd(n).ok())
-                        .and_then(|d| parse_hex16(&d.id).ok())
-                        .unwrap_or_default();
-                    disks.push(CtlDisk {
-                        index: i as u32 + 1,
-                        nsd_id,
-                        dev: Bytes::default(),
-                        server: local,
-                        member: m as u8,
-                        state: tess_proto::ctl::disk_state::REMOVED,
-                    });
-                }
-                continue;
-            }
-            for (m, name) in group.iter().enumerate() {
-                let d = self.nsd(name)?;
+                let nsd_id = self
+                    .nsd(name)
+                    .ok()
+                    .and_then(|d| parse_hex16(&d.id).ok())
+                    .unwrap_or_default();
                 disks.push(CtlDisk {
                     index: i as u32 + 1,
-                    nsd_id: parse_hex16(&d.id)?,
-                    dev: Bytes(if &d.server == me {
-                        d.device.clone().into_bytes()
-                    } else {
-                        Vec::new()
-                    }),
-                    server: self.node_id(&d.server)?,
-                    member: m as u8,
-                    state: d.state.ctl(),
+                    nsd_id,
+                    dev: Bytes::default(),
+                    server: local,
+                    member: 0,
+                    state: tess_proto::ctl::disk_state::REMOVED,
                 });
+                continue;
             }
+            let d = self.nsd(name)?;
+            disks.push(CtlDisk {
+                index: i as u32 + 1,
+                nsd_id: parse_hex16(&d.id)?,
+                dev: Bytes(if &d.server == me {
+                    d.device.clone().into_bytes()
+                } else {
+                    Vec::new()
+                }),
+                server: self.node_id(&d.server)?,
+                member: 0,
+                state: d.state.ctl(),
+            });
         }
         let p = MountPrepare {
             fs_name: Bytes(f.name.clone().into_bytes()),
@@ -1257,13 +1219,11 @@ mod tests {
             id: hex(&[4; 16]),
             log_slots: 3,
             token_server: "tessera-1".into(),
-            disks: vec!["m2+m3".into()],
+            disks: vec!["m1+m2".into()],
             ..FsConfig::default()
         };
-        assert!(c.add_fs(mf.clone()).is_err(), "mirrors on one node");
-        mf.disks = vec!["m1+m2".into(), "m3".into()];
-        assert!(c.add_fs(mf.clone()).is_err(), "mixed copy counts");
-        mf.disks = vec!["m1+m2".into()];
+        assert!(c.add_fs(mf.clone()).is_err(), "mirror groups are gone");
+        mf.disks = vec!["m1".into(), "m3".into()];
         c.add_fs(mf.clone()).unwrap();
         // Pools: dataOnly disks outside system, a policy naming known pools.
         let pf = FsConfig {
@@ -1295,10 +1255,7 @@ mod tests {
             .unwrap();
         }
         let s = pf.specs();
-        assert_eq!(
-            (s[1].nsds.clone(), s[1].pool, s[1].usage),
-            (vec!["p2"], "data", 1)
-        );
+        assert_eq!((s[1].nsd, s[1].pool, s[1].usage), ("p2", "data", 1));
         for bad in [
             vec!["p1".into(), "p2@data".into()],
             vec!["p1:dataOnly".into(), "p2@data:dataOnly".into()],
@@ -1324,7 +1281,7 @@ mod tests {
         assert_eq!(p.disks.len(), 2);
         assert_eq!(
             (p.disks[1].index, p.disks[1].member, p.disks[1].server),
-            (1, 1, 3)
+            (2, 0, 3)
         );
         c.mark_down(3);
         let p = c.mount_prepare(&mf, 1).unwrap();
@@ -1339,22 +1296,19 @@ mod tests {
     }
 
     /// An NSD with I/O errors is stopped only where nothing depends on it
-    /// alone: a disk with an up mirror, or block copies of everything.
+    /// alone: block copies of everything.
     #[test]
     fn survives_without_an_nsd() {
         let mut f = FsConfig {
             name: "f".into(),
-            disks: vec!["a".into(), "b+c".into()],
+            disks: vec!["a".into(), "b".into()],
             ..FsConfig::default()
         };
-        let all_up = |_: &str| true;
-        assert!(!f.survives_without("a", all_up));
-        assert!(f.survives_without("b", all_up));
-        assert!(!f.survives_without("b", |n| n != "c"));
-        assert!(f.survives_without("x", all_up));
+        assert!(!f.survives_without("a"));
+        assert!(f.survives_without("x"));
         f.data_copies = 2;
-        assert!(!f.survives_without("a", all_up), "metadata has one copy");
+        assert!(!f.survives_without("a"), "metadata has one copy");
         f.meta_copies = 2;
-        assert!(f.survives_without("a", all_up));
+        assert!(f.survives_without("a"));
     }
 }

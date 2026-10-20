@@ -896,6 +896,101 @@ impl Ctx<'_> {
         if missing { Err(FsError::Need) } else { Ok(()) }
     }
 
+    /// Blocks of `ino` with all their copies, for a replica compare
+    /// (§19.7, GPFS `mmrestripefs --check-conflicting-replicas`): with
+    /// `meta` its metadata blocks (extended attribute block, indirect
+    /// blocks, and the blocks of directories, symbolic links and system
+    /// files), each with logical [`u64::MAX`] but leaves; else the data
+    /// blocks of a regular file whose logical block is in `[from, to)`.
+    pub(crate) fn replica_ptrs(
+        &mut self,
+        ino: u64,
+        meta: bool,
+        from: u64,
+        to: u64,
+    ) -> Result<Vec<(u64, BlockPtr)>, FsError> {
+        let d = match self.inode(ino) {
+            Err(FsError::Stale) => return Ok(Vec::new()),
+            r => r?,
+        };
+        let mut out = Vec::new();
+        if meta && !d.xattr_blk.is_hole() {
+            out.push((u64::MAX, d.xattr_blk));
+        }
+        if d.flags & inode::iflags::INLINE_DATA != 0 {
+            return Ok(out);
+        }
+        let meta_leaf = d.is_dir()
+            || d.mode & tess_format::inode::mode::S_IFMT == tess_format::inode::mode::S_IFLNK
+            || ino < super::geo::sysino::FIRST_USER;
+        if !meta && meta_leaf {
+            return Ok(out);
+        }
+        let per = self.per_ind() as u64;
+        let tail = tail_ptr_count(self.geo.inode_size, d.xattr_len);
+        let top_span = span(per, d.levels).ok_or(FsError::Corrupt)?;
+        for i in 0..tail {
+            let first = i as u64 * top_span;
+            if !meta && (first >= to || first.saturating_add(top_span) <= from) {
+                continue;
+            }
+            let rec = self.rec(ino)?;
+            let p = inode::tail_ptr(rec, d.xattr_len, i)?;
+            if !p.is_hole() {
+                let w = (meta, meta_leaf, from, to);
+                self.replica_tree(ino, d.generation, &p, d.levels, first, w, &mut out)?;
+            }
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replica_tree(
+        &mut self,
+        ino: u64,
+        gen_: u32,
+        p: &BlockPtr,
+        level: u8,
+        first: u64,
+        (meta, meta_leaf, from, to): (bool, bool, u64, u64),
+        out: &mut Vec<(u64, BlockPtr)>,
+    ) -> Result<(), FsError> {
+        if level == 0 {
+            let leaf = if meta {
+                meta_leaf
+            } else {
+                first >= from && first < to
+            };
+            if leaf {
+                out.push((first, *p));
+            }
+            return Ok(());
+        }
+        if meta {
+            out.push((u64::MAX, *p));
+        }
+        let per = self.per_ind();
+        let child_span = span(per as u64, level - 1).ok_or(FsError::Corrupt)?;
+        let exp = self.ind_expect(ino, gen_, level, first);
+        let children = ind_ptrs(self.block(p, &exp)?, per)?;
+        for (j, c) in children.iter().enumerate() {
+            let cf = first + j as u64 * child_span;
+            if c.is_hole() || (!meta && (cf >= to || cf.saturating_add(child_span) <= from)) {
+                continue;
+            }
+            self.replica_tree(
+                ino,
+                gen_,
+                c,
+                level - 1,
+                cf,
+                (meta, meta_leaf, from, to),
+                out,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Logical blocks of `ino` that are mapped, in `[from, to)`, sorted.
     pub(crate) fn mapped_logicals(
         &mut self,

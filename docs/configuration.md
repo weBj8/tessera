@@ -39,7 +39,7 @@ name = "fs1"
 id = "a4f9f765d9b41d17f53db6d2dd946694"
 log_slots = 4
 token_server = "node1"
-disks = ["d1+d2", "d3@slow:dataOnly"]
+disks = ["d1", "d2", "d3@slow:dataOnly"]
 pools = ["slow"]
 default_pool = "slow"
 policy = "RULE 'ckpt' SET POOL 'system' WHERE NAME LIKE '%.chk'\n"
@@ -82,7 +82,7 @@ peer_timeout_ms = 5000
 | `server` | the node `nsd create` ran on | The node the disk is attached to; it serves the disk to the others (one server per NSD, G44) |
 | `device` | `--device` | Device path on `server`. Use a stable path (`/dev/disk/by-id/…`) |
 | `fg` | `--fg` (default the server's node id) | Failure group (§6.2) |
-| `state` | `tess nsd stop/start`, the store's leader | `up` (omitted), `down` or `recovering` (being resynchronized, §6.4) |
+| `state` | `tess nsd stop/start`, the store's leader | `up` (omitted), `down` or `recovering` (its copies being repaired, §14.2) |
 
 ### `[[fs]]`
 
@@ -92,7 +92,7 @@ peer_timeout_ms = 5000
 | `id` | `tess fs create` | 128-bit id, in every disk's descriptor |
 | `log_slots` | `--slots` (default 8) | Number of metadata journals; at least the number of nodes that mount |
 | `token_server` | `--token-server` (default the lowest node id) | Node running the token server; another node takes over if it fails (§8.3) |
-| `disks` | `--nsd` (repeated), `tess fs add-disk` | Disks in index order. A disk is `nsd`, or `a+b[+c]` for a mirror group of NSDs on different nodes (§10.6), optionally followed by `@pool` and `:dataOnly`, `:metadataOnly` or `:dataAndMetadata` (default). Every disk has the same number of copies |
+| `disks` | `--nsd` (repeated), `tess fs add-disk` | Disks in index order. A disk is one NSD name (replication is per block, §10.6), optionally followed by `@pool` and `:dataOnly`, `:metadataOnly` or `:dataAndMetadata` (default) |
 | `pools` | `--pool` (repeated) | Pools after `system`, in id order; at most 15 (G52) |
 | `default_pool` | `--default-pool` | Pool for new files without a placement rule (default `system`) |
 | `policy` | `tess policy set` | Policy rules (§18), checked when set, picked up at once by every mounted node |

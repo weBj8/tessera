@@ -165,22 +165,21 @@ void tess_genl_exit(void);
 #define TESSERA_MAGIC 0x54455353	/* "TESS" */
 #define TESS_ROOT_INO 2
 
-/* One disk of a mounted file system and its access path. */
-/* One NSD of a mirror group (§10.6). */
+/* The NSD of a disk of a mounted file system and its access path. */
 struct tess_member {
 	u8 nsd_id[16];
 	struct file *bdev_file;		/* local path, or NULL */
 	u32 server;			/* NSD server when not local */
 	bool local;			/* has a device path on this node */
 	bool opened;			/* label verified, usable */
-	bool gone;			/* dropped from the configuration */
 	u32 state0;			/* state when the handle was made */
 };
 
 /* Disks a mount has room for (added while mounted: tess_disks_grow). */
 #define TESS_MAX_DISKS_MOUNTED 256
 
-/* A logical disk of the file system: 1 to TESS_MAX_MIRRORS members. */
+/* A disk of the file system: one NSD (TESS_MAX_MIRRORS is 1; block
+ * copies replicate, §10.6). */
 struct tess_disk {
 	u32 index;
 	u32 n;
@@ -494,10 +493,7 @@ int tess_bdev_rw(struct block_device *bdev, u64 off, void *buf, size_t len,
 		 bool write);
 int tess_disks_open(struct tess_sb *s);
 int tess_disks_grow(struct tess_sb *s);
-void tess_disks_members(struct tess_sb *s);
 /* Copy what differs to member `member` of disk `index` (§14.2). */
-int tess_resync(struct tess_sb *s, u32 index, u32 member, u64 *scanned,
-		u64 *copied);
 void tess_disks_close(struct tess_sb *s);
 int tess_loc_rw(struct tess_sb *s, const struct tess_loc *l, void *buf,
 		size_t len, bool write);

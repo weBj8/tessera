@@ -285,7 +285,6 @@ fn run(cli: Cli) -> Res {
         }
         Cmd::Dump { fs_id, disks, slot } => {
             let fs_id = parse_hex16(&fs_id)?;
-            // Any mirror copy will do, as for fsck.
             let nsds = open_fs_disks(fs_id, &disks)?;
             let set = DiskSet { disks: &nsds.0 };
             let mut fs = Fs::new(fs_id, slot, 0, 1, nsds.1, 256 << 20);

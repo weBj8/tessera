@@ -92,52 +92,6 @@ impl Client {
         }
     }
 
-    /// Make the label of `device` on node `node` name file system `fs_id`
-    /// and disk `index`, or free it (`fs_id` zero): `Request::JoinDisk`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn join_disk(
-        &self,
-        node: u32,
-        device: &str,
-        cluster_id: [u8; 16],
-        nsd_id: [u8; 16],
-        fs_id: [u8; 16],
-        index: u32,
-        min_end: u64,
-    ) -> Res<()> {
-        match self.call_retry(&Request::JoinDisk {
-            node,
-            device: tess_proto::wire::Bytes(device.as_bytes().to_vec()),
-            cluster_id,
-            nsd_id,
-            fs_id,
-            index,
-            min_end,
-        })? {
-            Response::Ok => Ok(()),
-            Response::Error(e) => Err(String::from_utf8_lossy(&e.0).into_owned().into()),
-            r => Err(format!("unexpected reply {r:?}").into()),
-        }
-    }
-
-    /// The NSD label of `device` on node `node`: (fs id, disk index, data
-    /// end).
-    pub fn read_label(&self, node: u32, device: &str) -> Res<([u8; 16], u32, u64)> {
-        match self.call_retry(&Request::ReadLabel {
-            node,
-            device: tess_proto::wire::Bytes(device.as_bytes().to_vec()),
-        })? {
-            Response::Label {
-                fs_id,
-                index,
-                data_end,
-                ..
-            } => Ok((fs_id, index, data_end)),
-            Response::Error(e) => Err(String::from_utf8_lossy(&e.0).into_owned().into()),
-            r => Err(format!("unexpected reply {r:?}").into()),
-        }
-    }
-
     /// The committed configuration, `None` if no cluster exists yet.
     pub fn get(&self) -> Res<Option<ClusterConfig>> {
         match self.call_retry(&Request::Get)? {

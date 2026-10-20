@@ -154,7 +154,7 @@ VM.
 | `cluster` | One file system over every VM's disk, mounted everywhere: coherence of data and namespace under concurrent operations, mmap, flock, xattrs and ACLs, quotas, NFS handles, deleted-but-open files, filesets, snapshots, fsck |
 | `stress` | fsx and fsstress on every node at once, cross-node listing, remount, fsck |
 | `failover` | Cuts a node off the network while it writes: lease expiry, failure detection, journal replay by a survivor, rejoin |
-| `mirror` | Mirrored disk: its server fails, resync, the other copy stopped, scrub finds and repairs a corrupted copy |
+| `copies` | Block copies: a disk stopped while written and repaired, another lost, copy counts changed (data and metadata), a disk failing with I/O errors, a disk removed with `--force`, the replica compare finds and repairs a corrupted copy |
 | `pools` | Placement and migration rules, migration under concurrent appends, add-disk, restripe, remove-disk while mounted |
 | `upgrade` | Rolling restart of every node under load, `tess upgrade commit` |
 | `xfstests` | xfstests on the first VM (below) |
@@ -213,9 +213,10 @@ The chaos step (`harness.sh chaos`) cuts power, the network or the daemon
 of one VM per round under load and checks every fsync-confirmed file after
 each round and after a clean remount, then fsck. `CHAOS_ROUNDS` (6),
 `CHAOS_ACTIONS` (`powercut partition daemonkill`, also `pause` and `none`),
-`CHAOS_VICTIM` (default: each VM in turn) and `CHAOS_LAYOUT` (`mirror`: a
-three-way mirror; `copies`: two block copies of data and metadata over
-three failure groups) select what it does.
+and `CHAOS_VICTIM` (default: each VM in turn) select what it does; the file
+system has two block copies of data and metadata over three failure groups.
+`CHAOS_CHECK=1` makes every metadata read compare the copies of directory
+blocks and log those that differ (module parameter `check_copies`).
 
 ```sh
 tests/vm/vault.sh start chaos 'CHAOS_ROUNDS=12 tests/vm/harness.sh chaos'
@@ -304,7 +305,7 @@ it runs.
   the size; a published size frees nothing. Blocks are allocated at page
   writeback, so the size on disk can lag the data.
 - **genetlink.** The family is `parallel_ops`: long commands (fsck, mkfs,
-  resync) would otherwise block lease renewals, and the lease would expire
+  scrub) would otherwise block lease renewals, and the lease would expire
   under them. Every handler takes its own locks.
 - **Retries.** Core calls return `Need` (I/O or a token) and are run again
   from the start once it's satisfied (`TESS_RUN`). A call must not change

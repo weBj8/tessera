@@ -62,12 +62,11 @@ pub struct DiskSet<'a> {
 }
 
 impl DiskSet<'_> {
-    /// Disk `i` (an I/O disk number; image files have no mirrors, so
-    /// only member 0 exists).
+    /// Disk `i` (an I/O disk number; one NSD per disk).
     fn disk(&self, i: u32) -> io::Result<&Nsd> {
         let (i, m) = tess_core::fs::split_disk(i);
         if m.is_some_and(|m| m > 0) {
-            return Err(invalid(format!("disk {i} has no mirror member")));
+            return Err(invalid(format!("disk {i} has one NSD only")));
         }
         i.checked_sub(1)
             .and_then(|i| self.disks.get(i as usize))

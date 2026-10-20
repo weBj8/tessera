@@ -6,7 +6,7 @@
 # on every VM, creates the cluster configuration with `tess`, loads the
 # module, starts tesserad and checks that every node sees all peers up.
 #
-# Usage: tests/vm/harness.sh {deploy|up|check|single|cluster|stress|failover|mirror|pools|upgrade|chaos|xfstests|down|logs|all}
+# Usage: tests/vm/harness.sh {deploy|up|check|single|cluster|stress|failover|copies|pools|upgrade|chaos|xfstests|down|logs|all}
 #
 #   up/check  step 1: cluster formation: config store (Raft) on every
 #             node, full TCP mesh
@@ -18,7 +18,8 @@
 #             namespace changes on one node are seen by the others, under
 #             concurrent creates/unlinks, renames, hard links and
 #             symlinks, and survive umount + remount
-#   mirror    mirrored disk: its server fails, resync, the other copy fails
+#   copies    block copies: disks stop, fail and come back (repaired),
+#             copy counts change, a disk is lost, replica compare
 #   upgrade   rolling restart of every node under load, then upgrade commit
 #   stress    fsx and fsstress on every node at once (xfstests' ltp tools)
 #   pools     storage pools, placement and migration rules (M5)
@@ -26,7 +27,7 @@
 #   failover  node failure: one VM is frozen holding the metadata token;
 #             the others recover its journal and continue; it rejoins
 #   chaos     power cuts, partitions and daemon kills under load on a
-#             three-way mirror (CHAOS_ROUNDS, CHAOS_ACTIONS)
+#             two copies of every block (CHAOS_ROUNDS, CHAOS_ACTIONS)
 #
 # Environment:
 #   TESS_HOST  ssh target of the incus host      (default root@10.4.0.5)
@@ -811,11 +812,11 @@ chaos_evidence() {
 	tail -n 80 "$LOGS/chaos.evidence" >&2
 }
 
-# Chaos (production readiness, §13, §14): fs3 is a three-way mirror over
-# one disk per node; every node writes synced files and runs fsstress
+# Chaos (production readiness, §13, §14): fs3 has two copies of every
+# block over one disk per node (three failure groups); every node writes synced files and runs fsstress
 # while, round after round, one node is powered off, cut off the network
 # or loses its daemon. The others must go on; the victim comes back,
-# resynchronizes its disk and rejoins the workload. After every round
+# has its disk repaired and rejoins the workload. After every round
 # every acknowledged file must be intact; at the end fsck must be clean.
 # CHAOS_ROUNDS (default 6) rounds; CHAOS_ACTIONS (default
 # "powercut partition daemonkill") are used in turn, on the VMs in turn
@@ -841,13 +842,9 @@ chaos() {
 		i=$((i + 1))
 	done
 	sleep 2
-	# CHAOS_LAYOUT=copies: block copies (two of data and metadata over
-	# three failure groups, §10.6.3b) instead of a three-way mirror.
-	if [ "${CHAOS_LAYOUT:-mirror}" = copies ]; then
-		vm "$BUILD_VM" "tess fs create fs3 --nsd d1 --nsd d2 --nsd d3 --copies 2 --meta-copies 2 --slots ${#VMS[@]} && tess fs list"
-	else
-		vm "$BUILD_VM" "tess fs create fs3 --nsd d1+d2+d3 --slots ${#VMS[@]} && tess fs list"
-	fi
+	# Block copies: two of data and metadata over three failure groups
+	# (§10.6.3b, GPFS -m 2 -r 2).
+	vm "$BUILD_VM" "tess fs create fs3 --nsd d1 --nsd d2 --nsd d3 --copies 2 --meta-copies 2 --slots ${#VMS[@]} && tess fs list"
 	sleep 2
 	local src=${VMS[-1]}
 	vm "$src" "test -x /root/xfstests/ltp/fsstress"
@@ -942,9 +939,9 @@ chaos() {
 				for i in 1 2 3 4 5; do grep -q ' $m tessera ' /proc/mounts || break; umount -l $m; sleep 1; done; true"
 		fi
 		if vm "$BUILD_VM" "tess nsd list" | awk -v n="d$k" '$1 == n {print $4}' | grep -q down; then
-			log "resynchronizing d$k"
+			log "repairing d$k"
 			for v in "${VMS[@]}"; do
-				vm "$v" "echo 'tessera: chaos round $r: resync d$k' >/dev/kmsg" 2>/dev/null || true
+				vm "$v" "echo 'tessera: chaos round $r: repair d$k' >/dev/kmsg" 2>/dev/null || true
 			done
 			# EAGAIN while the server is still joining: again.
 			vm "${VMS[$(((k) % ${#VMS[@]}))]}" "for i in 1 2 3 4 5 6; do tess nsd start d$k && break; sleep 5; done" |
@@ -1046,115 +1043,6 @@ failover() {
 	done
 	logs
 	log "PASS: node failure recovered in $((t1 - t0)) s, $acked synced files kept, node rejoined"
-}
-
-# Mirrored disks (§10.6, §6.4, §14.2): fs3 has one disk, a mirror group
-# of the data disks of the first two VMs. The second VM is cut off the
-# network while every node writes: it is declared failed and its NSD goes
-# down, the others keep working on the first copy. After it rejoins, its
-# NSD is resynchronized (only what changed is copied); then the first NSD
-# is stopped and everything is read back from the second copy alone.
-mirror() {
-	local m=/mnt/fs3 v t i sha1 sha2 b=${VMS[1]}
-	up
-	check >/dev/null
-	vm "$BUILD_VM" "tess cluster set --lease-ms 5000 --failure-ms 8000"
-	vm "${VMS[0]}" "tess nsd create d1 --device $(data_disk "${VMS[0]}") --fg 1 --force"
-	vm "$b" "tess nsd create d2 --device $(data_disk "$b") --fg 2 --force"
-	sleep 2
-	vm "$BUILD_VM" "tess fs create fs3 --nsd d1+d2 --slots ${#VMS[@]} && tess fs list"
-	sleep 2
-	for v in "${VMS[@]}"; do
-		ssh "$HOST" "incus file push -q /dev/stdin $v/root/clusterops.sh" <"$ROOT/tests/vm/clusterops.sh"
-		vm "$v" "tess fs mount fs3 $m"
-	done
-	sha1=$(cops "${VMS[0]}" put $m/before 5000000)
-	log "cutting $b (server of d2) off the network while ${VMS[0]} and ${VMS[2]} write"
-	net_cut "$b" down
-	t=$SECONDS
-	sha2=$(cops "${VMS[2]}" put $m/during 7000000)
-	vm "${VMS[0]}" "mkdir $m/dir && for i in \$(seq 50); do echo \$i >$m/dir/f\$i; done && sync -f $m/dir"
-	log "writes went on after $((SECONDS - t)) s"
-	vm "${VMS[0]}" "tess nsd list" | tee "$LOGS/mirror.nsds"
-	grep -q '^d2 .* down ' "$LOGS/mirror.nsds"
-	[ "$(cops "${VMS[2]}" sha $m/before)" = "$sha1" ]
-	log "reconnecting $b"
-	net_cut "$b" up
-	t=$((SECONDS + 90))
-	until vm "${VMS[0]}" "tess node list" | grep "$b" | grep -q ' up  *1 '; do
-		[ $SECONDS -lt $t ] || { log "FAIL: $b did not rejoin"; return 1; }
-		sleep 1
-	done
-	vm "$b" "umount -l $m; sleep 1; tess fs mount fs3 $m"
-	log "resynchronizing d2 from d1"
-	vm "${VMS[0]}" "tess nsd start d2" | tee "$LOGS/mirror.resync"
-	grep -q 'd2 is up' "$LOGS/mirror.resync"
-	log "stopping d1: everything is read from d2"
-	vm "${VMS[0]}" "tess nsd stop d1"
-	sleep 4
-	for v in "${VMS[@]}"; do
-		vm "$v" "echo 3 >/proc/sys/vm/drop_caches"
-	done
-	for v in "${VMS[@]}"; do
-		vm "$v" "umount $m && tess fs mount fs3 $m"
-	done
-	[ "$(same sha $m/before)" = "$sha1" ]
-	[ "$(same sha $m/during)" = "$sha2" ]
-	[ "$(same ls $m/dir | wc -l)" -eq 50 ]
-	[ "$(same cat $m/dir/f50)" = 50 ]
-	log "writing with only d2, then bringing d1 back"
-	sha1=$(cops "$b" put $m/after 3000000)
-	vm "${VMS[0]}" "tess nsd start d1" | tee -a "$LOGS/mirror.resync"
-	[ "$(same sha $m/after)" = "$sha1" ]
-	log "scrub: copies agree; a corrupted copy is found and repaired"
-	vm "${VMS[0]}" "sync -f $m && tess fs scrub fs3" | tee "$LOGS/mirror.scrub"
-	grep -q ' 0.0 B unreadable, 0.0 B differing' "$LOGS/mirror.scrub"
-	# Overwrite the first 64 KiB of $m/after on d2's device behind
-	# tessera's back: fiemap's physical address is disk << 48 | byte
-	# offset on the NSD.
-	local phys
-	phys=$(vm "${VMS[0]}" "filefrag -v -b1 $m/after" | awk '$1 == "0:" {gsub(/\.\./, " "); print $4; exit}')
-	phys=$((phys & ((1 << 48) - 1)))
-	log "corrupting d2 at byte $phys"
-	vm "$b" "dd if=/dev/urandom of=$(data_disk "$b") bs=64K seek=$((phys / 65536)) count=1 oflag=direct conv=notrunc status=none"
-	if vm "${VMS[0]}" "tess fs scrub fs3" | tee -a "$LOGS/mirror.scrub" | grep -q ' 0.0 B differing'; then
-		log "FAIL: scrub missed a corrupted copy"
-		return 1
-	fi
-	vm "${VMS[0]}" "tess fs scrub fs3 --repair" | tee -a "$LOGS/mirror.scrub"
-	vm "${VMS[0]}" "tess fs scrub fs3" | tee -a "$LOGS/mirror.scrub" | grep -q ' 0.0 B unreadable, 0.0 B differing'
-
-	local c3=${VMS[2]} sum3
-	log "a third copy on $c3 while every node mounts fs3 and ${VMS[1]} appends"
-	vm "$c3" "tess nsd create d3 --device $(data_disk "$c3") --fg 3 --force"
-	sleep 2
-	vm "${VMS[1]}" "mkdir -p $m/w; for i in \$(seq 200); do echo copy \$i >>$m/w/copies.log; sleep 0.05; done" &
-	vm "${VMS[0]}" "tess fs set-mirrors fs3 3 --nsd d3" | tee "$LOGS/mirror.copies"
-	wait
-	grep -q 'fs3 has 3 mirrors of every disk' "$LOGS/mirror.copies"
-	vm "${VMS[0]}" "tess fs list; tess nsd list" | tee -a "$LOGS/mirror.copies"
-	grep -q 'd1+d2+d3' "$LOGS/mirror.copies"
-	[ "$(vm "${VMS[2]}" "wc -l <$m/w/copies.log")" = 200 ]
-	sum3=$(vm "${VMS[2]}" "cat $m/dir/* $m/w/* | sha256sum")
-	log "the third copy holds everything: stop d1 and d2, read from d3 alone"
-	vm "${VMS[0]}" "tess nsd stop d1 && tess nsd stop d2"
-	for v in "${VMS[@]}"; do
-		vm "$v" "umount $m && tess fs mount fs3 $m"
-	done
-	[ "$(vm "${VMS[1]}" "echo 3 >/proc/sys/vm/drop_caches; cat $m/dir/* $m/w/* | sha256sum")" = "$sum3" ]
-	vm "${VMS[0]}" "tess nsd start d1 && tess nsd start d2" | tee -a "$LOGS/mirror.copies"
-	log "back to two copies: d3 is free again"
-	vm "${VMS[0]}" "tess fs set-mirrors fs3 2" | tee -a "$LOGS/mirror.copies"
-	grep -q 'free now: d3' "$LOGS/mirror.copies"
-	[ "$(vm "${VMS[2]}" "echo 3 >/proc/sys/vm/drop_caches; cat $m/dir/* $m/w/* | sha256sum")" = "$sum3" ]
-	vm "${VMS[0]}" "sync -f $m && tess fs scrub fs3" | tee -a "$LOGS/mirror.scrub" | grep -q ' 0.0 B unreadable, 0.0 B differing'
-	for v in "${VMS[@]}"; do
-		vm "$v" "umount $m"
-	done
-	vm "${VMS[0]}" "tess fs fsck fs3" | tee "$LOGS/mirror.fsck"
-	grep -q ' 0 problems, 0 repaired, 0 orphans' "$LOGS/mirror.fsck"
-	logs
-	log "PASS: mirrored disk survived its server's failure, resync, the loss of the other copy, and a copy added and dropped while mounted"
 }
 
 # Path of VM $1's second test disk (40 GiB), added to the VM if missing.
@@ -1367,12 +1255,34 @@ copies() {
 			{ log "FAIL: $v reads other data after losing x9"; return 1; }
 		vm "$v" "cat $m/one >/dev/null"
 	done
+	log "replica compare: the copies agree; a copy corrupted behind tessera's back is found and repaired"
+	vm "${VMS[0]}" "sync -f $m && tess fs scrub fs5" | tee "$LOGS/copies.scrub"
+	grep -q ' 0.0 B unreadable, 0.0 B differing' "$LOGS/copies.scrub"
+	# fiemap's physical address of the first copy: disk << 48 | byte
+	# offset on its NSD; disk i + 1 is c<i> on VM i.
+	local phys disk victim
+	phys=$(vm "${VMS[0]}" "filefrag -v -b1 $m/d/f1" | awk '$1 == "0:" {gsub(/\.\./, " "); print $4; exit}')
+	disk=$((phys >> 48))
+	victim=${VMS[$((disk - 1))]}
+	phys=$((phys & ((1 << 48) - 1)))
+	log "corrupting disk $disk on $victim at byte $phys"
+	vm "$victim" "dd if=/dev/urandom of=$(data_disk "$victim") bs=64K seek=$((phys / 65536)) count=1 oflag=direct conv=notrunc status=none"
+	if vm "${VMS[0]}" "tess fs scrub fs5" | tee -a "$LOGS/copies.scrub" | grep -q ' 0.0 B differing'; then
+		log "FAIL: the replica compare missed a corrupted copy"
+		return 1
+	fi
+	vm "${VMS[0]}" "tess fs scrub fs5 --repair" | tee -a "$LOGS/copies.scrub"
+	vm "${VMS[0]}" "tess fs scrub fs5" | tee -a "$LOGS/copies.scrub" | grep -q ' 0.0 B unreadable, 0.0 B differing'
+	for v in "${VMS[@]}"; do
+		[ "$(vm "$v" "echo 3 >/proc/sys/vm/drop_caches; ls $m/d | wc -l; cat $m/d/f* | sha256sum")" = "$(printf '40\n%s' "$sum")" ] ||
+			{ log "FAIL: $v reads other data after the repair"; return 1; }
+	done
 	for v in "${VMS[@]}"; do
 		vm "$v" "umount $m"
 	done
 	vm "${VMS[0]}" "tess fs fsck fs5" | tee "$LOGS/copies.fsck"
 	grep -q ' 0 problems, 0 repaired, 0 orphans' "$LOGS/copies.fsck"
-	log "PASS: block copies: a disk down while written, repaired, the other copy lost, copies changed"
+	log "PASS: block copies: a disk down while written, repaired, the other copy lost, copies changed, a corrupted copy repaired"
 }
 
 pools() {
@@ -1592,7 +1502,6 @@ cluster) cluster ;;
 failover) failover ;;
 chaos) chaos ;;
 stress) stress ;;
-mirror) mirror ;;
 upgrade) upgrade ;;
 pools) pools ;;
 copies) copies ;;
@@ -1602,12 +1511,12 @@ logs) logs ;;
 all)
 	# Each step in its own shell: `set -e` is off inside functions run as
 	# part of an && list, so a failed check would not stop it.
-	for step in deploy up check single cluster stress failover mirror copies pools upgrade chaos; do
+	for step in deploy up check single cluster stress failover copies pools upgrade chaos; do
 		"$0" "$step" || { log "FAIL: step $step"; exit 1; }
 	done
 	;;
 *)
-	echo "usage: $0 {deploy|up|check|single|cluster|stress|failover|mirror|copies|pools|upgrade|chaos|xfstests|down|logs|all}" >&2
+	echo "usage: $0 {deploy|up|check|single|cluster|stress|failover|copies|pools|upgrade|chaos|xfstests|down|logs|all}" >&2
 	exit 2
 	;;
 esac

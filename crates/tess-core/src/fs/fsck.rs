@@ -744,4 +744,72 @@ impl Fs {
         }
         Ok(n)
     }
+
+    /// Blocks of `ino` to compare across their copies (§19.7, GPFS
+    /// `mmrestripefs --check-conflicting-replicas`): with `meta` its
+    /// metadata blocks, else up to `max` data blocks of a regular file
+    /// from logical block `from`. Only blocks with two or more copies
+    /// that can be read (not stale, disk not down) are listed. Returns
+    /// where the next call starts (`None`: done).
+    pub fn replica_items(
+        &mut self,
+        ino: u64,
+        meta: bool,
+        from: u64,
+        max: usize,
+    ) -> Result<(Vec<ReplicaItem>, Option<u64>), FsError> {
+        self.ready()?;
+        let bs = self.geometry().ok_or(FsError::Stale)?.block_size() as u64;
+        let to = from.saturating_add(max as u64);
+        if meta {
+            // What this node changed is home before its copies are read.
+            self.sync()?;
+        }
+        self.run(|c| {
+            // Metadata: under the barrier, every node committed and
+            // writes nothing until it is given back.
+            if meta && c.locks.enabled {
+                c.need(super::ops::barrier_key(), tess_proto::types::Mode::Xw)?;
+            }
+            let ptrs = c.replica_ptrs(ino, meta, from, to)?;
+            let mut out = Vec::new();
+            for (logical, p) in &ptrs {
+                let mut copies = Vec::new();
+                for (i, a) in p.replicas() {
+                    if p.is_stale(i) || c.alloc.down.contains(&a.disk) {
+                        continue;
+                    }
+                    copies.push(c.loc(*a)?);
+                }
+                if copies.len() >= 2 {
+                    out.push(ReplicaItem {
+                        ino,
+                        logical: *logical,
+                        meta,
+                        copies,
+                        len: bs,
+                    });
+                }
+            }
+            let next = if meta {
+                None
+            } else {
+                let size = c.inode(ino).map(|d| d.size).unwrap_or(0);
+                (to < size.div_ceil(bs)).then_some(to)
+            };
+            Ok((out, next))
+        })
+    }
+}
+
+/// A block whose copies are compared (`Fs::replica_items`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicaItem {
+    pub ino: u64,
+    /// Logical block (data, leaves); [`u64::MAX`] for other metadata.
+    pub logical: u64,
+    pub meta: bool,
+    /// The copies that can be read, first copy first.
+    pub copies: Vec<super::Loc>,
+    pub len: u64,
 }

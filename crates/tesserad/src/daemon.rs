@@ -319,12 +319,6 @@ fn failing_loop(socket: std::path::PathBuf) {
         }
         let r = client.update(|c| {
             let mut n = Vec::new();
-            let up: Vec<String> = c
-                .nsds
-                .iter()
-                .filter(|d| d.state == crate::config::NsdState::Up)
-                .map(|d| d.name.clone())
-                .collect();
             let fss = c.filesystems.clone();
             for d in c.nsds.iter_mut() {
                 let failing =
@@ -334,9 +328,7 @@ fn failing_loop(socket: std::path::PathBuf) {
                 // (GPFS stops it and the file system panics; here the
                 // mount withdraws on its own errors and recovers once
                 // the device answers again).
-                let redundant = fss
-                    .iter()
-                    .all(|f| f.survives_without(&d.name, |n| up.iter().any(|u| u == n)));
+                let redundant = fss.iter().all(|f| f.survives_without(&d.name));
                 // A copy being repaired that misses a write is behind
                 // again: down, so its repair is run again.
                 let live = matches!(
@@ -848,9 +840,7 @@ impl Daemon {
         }
         // Requests for a disk of a node: run there (forwarded once).
         let disk_node = match req {
-            Request::LabelDisk { node, .. }
-            | Request::JoinDisk { node, .. }
-            | Request::ReadLabel { node, .. } => Some(node),
+            Request::LabelDisk { node, .. } => Some(node),
             _ => None,
         };
         if let Some(node) = disk_node {
@@ -875,9 +865,7 @@ impl Daemon {
             };
             let resp = match req {
                 // The cluster id must be ours: only members label disks.
-                Request::LabelDisk { cluster_id, .. } | Request::JoinDisk { cluster_id, .. }
-                    if ours != Some(cluster_id) =>
-                {
+                Request::LabelDisk { cluster_id, .. } if ours != Some(cluster_id) => {
                     Response::Error(text("not a member of that cluster"))
                 }
                 Request::LabelDisk {
@@ -888,35 +876,6 @@ impl Daemon {
                     ..
                 } => match crate::disk::label(&path(device), cluster_id, nsd_id, force) {
                     Ok(()) => Response::Ok,
-                    Err(e) => err(&self.o.name, e),
-                },
-                Request::JoinDisk {
-                    ref device,
-                    cluster_id,
-                    nsd_id,
-                    fs_id,
-                    index,
-                    min_end,
-                    ..
-                } => match crate::disk::join(
-                    &path(device),
-                    cluster_id,
-                    nsd_id,
-                    fs_id,
-                    index,
-                    min_end,
-                ) {
-                    Ok(()) => Response::Ok,
-                    Err(e) => err(&self.o.name, e),
-                },
-                Request::ReadLabel { ref device, .. } => match crate::disk::read(&path(device)) {
-                    Ok(l) => Response::Label {
-                        nsd_id: l.nsd_id,
-                        fs_id: l.fs_id,
-                        index: l.disk_index,
-                        data_start: l.data_start,
-                        data_end: l.data_end,
-                    },
                     Err(e) => err(&self.o.name, e),
                 },
                 _ => Response::Error(text("not a disk request")),
@@ -971,11 +930,7 @@ impl Daemon {
                 self.propose(cmd, reply)?;
             }
             Request::Job(j) => self.propose(ConfigCmd::Job(j), reply)?,
-            Request::Status
-            | Request::Bootstrap { .. }
-            | Request::LabelDisk { .. }
-            | Request::JoinDisk { .. }
-            | Request::ReadLabel { .. } => {}
+            Request::Status | Request::Bootstrap { .. } | Request::LabelDisk { .. } => {}
         }
         Ok(())
     }

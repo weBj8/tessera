@@ -24,7 +24,7 @@ system.
 | Configuration | One replicated document: nodes, NSDs, file systems, parameters, jobs. `tess cluster show` prints it; every change bumps its epoch. |
 | NSD | A labelled disk attached to one node (its server). Other nodes reach it over TCP through that server (§6.1). |
 | Failure group | NSDs that can fail together; by default the id of the node the disk is on (§6.2). |
-| Disk (of a file system) | One NSD, or a mirror group `a+b[+c]` of NSDs on different nodes holding identical copies (§10.6). |
+| Disk (of a file system) | One NSD. Replication is per block: 1 to 3 copies on disks of different failure groups (§10.6). |
 | Pool | A set of disks of a file system. `system` holds all metadata; other pools hold data only (§9.1). |
 | Log slot | One metadata journal per mounting node. A file system needs at least as many slots as nodes that mount it. |
 | Token server | The node that grants the file system's tokens (distributed locks, §8). Another node takes over if it fails. |
@@ -111,9 +111,8 @@ tess fs create fs1 --nsd d1 --nsd d2 --nsd d3 --slots 4
 tess fs list
 ```
 
-- Disks are numbered in the order given. Each `--nsd` is one disk: an NSD
-  name, or `d1+d2` (two copies) or `d1+d2+d3` (three copies) on different
-  nodes. Every disk of a file system has the same number of copies.
+- Disks are numbered in the order given. Each `--nsd` is one disk (an NSD
+  name); replicate with `--copies` / `--meta-copies` (section 6).
 - `--slots N`: log slots; at least the number of nodes that will mount it
   (default 8). `--journal-mib` sets the journal size per slot (default 16).
 - `--token-server NODE`: where the token server runs (default the lowest
@@ -142,63 +141,67 @@ its position in node-id order.
 `tess fs delete fs1` removes an unmounted file system from the
 configuration; its disks keep their data until formatted again.
 
-## 6. Mirrored disks
+## 6. Replication (block copies)
 
-A disk `d1+d2` keeps a copy of every block (data and metadata) on each NSD.
-When a copy's server fails or a copy is stopped, the file system carries on
-with the others.
-
-```sh
-tess nsd list                 # state: up, down or recovering
-tess nsd stop d1              # stop using d1 (e.g. before maintenance)
-tess nsd start d1             # copy what changed from its mirror, then use it again
-```
-
-When a node is declared failed, the configuration store marks its NSDs
-`down`. After the node is back, `tess nsd start` resynchronizes each of its
-NSDs: only the used blocks that differ are copied, while the file system
-stays mounted and in use, and the NSD reads as `up` again when it's done.
-Nothing brings an NSD back automatically.
-
-Check that copies agree (run on a node that mounts the file system):
-
-```sh
-tess fs scrub fs1             # reads every used block of every copy; exit status 1 on problems
-tess fs scrub fs1 --repair    # rewrites unreadable or differing copies from the first good one
-```
-
-Block copies (GPFS replication): each block has 1 to 3 copies on disks of
-different failure groups (`--fg` of `tess nsd create`). `--meta-copies`
-(GPFS `-m`) sets the copies of every metadata block (inodes, directories,
-maps, journals), fixed at create; `--copies` (GPFS `-r`) the default copies
-of file data, which each file can change. With two copies of both, the
-file system stays mounted and complete when any one failure group is lost.
+Replication works as in IBM Storage Scale (GPFS): each block has 1 to 3
+copies, each on a disk of a different failure group (`--fg` of `tess nsd
+create`; by default one per node, or per rack). `--meta-copies` (GPFS
+`-m`) sets the copies of every metadata block (inodes, directories, maps,
+journals); `--copies` (GPFS `-r`) the default copies of file data, which
+each file can change; `--max-meta-copies` / `--max-copies` (GPFS `-M` /
+`-R`) are fixed at create. With two copies of both, the file system stays
+mounted and complete when any one failure group is lost. A disk is one NSD;
+there are no mirror groups.
 
 ```sh
 tess nsd create a1 --server n1 --device /dev/sdb --fg 1   # one failure group per node (or rack)
 tess fs create fs5 --nsd a1 --nsd b1 --nsd c1 --meta-copies 2 --copies 2 --max-copies 3
 tess fs set-copies fs5 3            # default for new files, and a job copies every existing file
+tess fs set-copies fs5 3 --meta     # every metadata block (GPFS mmchfs -m + mmrestripefs -R)
 tess file set-copies /mnt/fs5/big 1 # one file (mmchattr -r)
 tess file copies /mnt/fs5/big
-tess fs restripe fs5 --replicate    # every block gets its file's count again
+tess fs restripe fs5 --replicate    # every block gets its file's count again (mmrestripefs -r)
 tess fs set-read-replica fs5 first  # read the first copy (default: a copy on a local disk first)
-tess nsd stop a1                    # its copies are skipped; reads use the others
-tess nsd start a1                   # a job rewrites the copies that missed writes, adds missing ones, then it is up
 ```
+
+Disks that stop and come back (GPFS `mmchdisk stop` / `start`):
+
+```sh
+tess nsd list                 # state: up, down or recovering
+tess nsd stop a1              # its copies are skipped and marked stale; reads use the others
+tess nsd start a1             # a job rewrites the copies that missed writes, adds missing ones, then it is up
+```
+
+When a node is declared failed, the configuration store marks its NSDs
+`down`. After the node is back, `tess nsd start` repairs each of its NSDs
+while the file system stays mounted and in use; the NSD reads as `up` again
+when it's done. If it goes down again during the repair (I/O errors, its
+server failed), `tess nsd start` says so: run it again. Nothing brings an
+NSD back automatically.
 
 A disk whose I/O fails (device errors) is declared down by the cluster on
 its own within a few seconds (`tesserad: NSD a1 failing (I/O errors):
-declared down`); reads use the other copies meanwhile, and a metadata copy
-that could not be read is rewritten from a good one. Fix or replace the
-device, then `tess nsd start a1`, or remove it with `tess fs remove-disk
---force`.
+declared down`) when every block on it has another copy; reads use the
+other copies meanwhile, and a metadata copy that fails its checksum is read
+again from another copy. Fix or replace the device, then `tess nsd start
+a1`, or remove it with `tess fs remove-disk --force`. Without two copies of
+data and metadata, the disk stays up and the mount withdraws on its own I/O
+errors (section 10) until the device answers again.
 
-Metadata copies change with a job too (GPFS `mmchfs -m` + `mmrestripefs -R`;
-metadata changes pause while it works):
+Compare the copies of every block (GPFS `mmrestripefs
+--check-conflicting-replicas`; run on a node that mounts the file system):
 
 ```sh
-tess fs set-copies fs5 3 --meta     # every metadata block gets 3 copies (at most --max-meta-copies)
+tess fs scrub fs5             # reads every copy of every replicated block; exit status 1 on problems
+tess fs scrub fs5 --repair    # rewrites differing or unreadable copies
 ```
+
+Metadata is compared under the file system barrier (the other nodes commit
+and pause a few seconds at a time), file data under each file's range
+token. With `--repair` a metadata block is rewritten from a copy whose
+checksum holds, a data block from its first readable copy. Copies that
+missed writes are marked stale and repaired by `tess nsd start`, so a
+difference reported here means a disk fault or a bug.
 
 The file system descriptor lives on 1, 3 or 5 disks of different failure
 groups (as many as there are) and needs a majority of them. When one of them
@@ -206,21 +209,7 @@ goes down, a mounted node moves it to another disk (`tessera: descriptor of
 ... moved off a down disk` in the kernel log), so losing a second disk of
 the first set later keeps the file system mountable.
 
-Change the number of mirrors of every disk, mounted and in use (1 to 3):
-
-```sh
-tess nsd create d5 --server n3 --device /dev/sdc   # a free NSD per disk and added copy
-tess fs set-mirrors fs1 3 --nsd d5 --nsd d6       # in disk order, each on a node no other mirror of its disk is on
-tess fs set-mirrors fs1 2                         # drop the last mirror of every disk; its NSDs are free again
-```
-
-Adding copies writes to the new NSDs at once, copies what the others hold
-(a resync, so run it on a node that mounts the file system), then reads
-from them. A copy dropped while a node mounts the file system keeps its
-slot on that node until it remounts: adding copies again there needs the
-remount.
-
-A file system without mirrors can't survive the loss of a disk's server:
+A file system with one copy can't survive the loss of a disk's server:
 its I/O to that disk fails after 30 s of retries (G44).
 
 ## 7. Storage pools and policy
@@ -234,7 +223,7 @@ tess fs create fs4 --nsd m1 --nsd n1@fast:dataOnly --nsd h1@slow:dataOnly --nsd 
 tess pool list fs4 --mount /mnt/fs4     # disks, size and free space per pool
 ```
 
-A disk spec is `nsd[+mirror]@pool:usage`, with usage `dataAndMetadata`
+A disk spec is `nsd@pool:usage`, with usage `dataAndMetadata`
 (default; `system` only), `metadataOnly` or `dataOnly`. New files go to
 `--default-pool` unless a placement rule says otherwise.
 
@@ -387,8 +376,8 @@ been silent for `failure_ms` (default 25 s). Then:
 
 1. Its disk lease (`lease_ms`, default 10 s) has run out, so it can no longer
    write: NSD servers refuse it, and its own module stops issuing I/O.
-2. The node goes `down` in `tess node list`; its NSDs go `down` (mirrors
-   carry on, section 6).
+2. The node goes `down` in `tess node list`; its NSDs go `down` (the other
+   block copies carry on, section 6).
 3. The token server (or, if the failed node ran it, its successor) replays
    the failed node's journal and frees its tokens. Operations that waited
    for those tokens continue. In the test cluster this takes about 18 s with
@@ -396,7 +385,7 @@ been silent for `failure_ms` (default 25 s). Then:
 
 When the node comes back, it rejoins by itself (new incarnation). Its old
 mounts are dead and return errors: unmount them (`umount -l`) and mount
-again. Then `tess nsd start` its NSDs if they are mirrored.
+again. Then `tess nsd start` its NSDs.
 
 Shorter timeouts detect failures sooner but risk declaring a busy node failed:
 

@@ -23,7 +23,6 @@ pub enum Cmd {
     SetNsds = 5,
     SetLease = 6,
     Expel = 7,
-    Resync = 8,
     Fsck = 9,
     Quota = 10,
     Pool = 11,
@@ -53,7 +52,6 @@ const _: () = assert!(
         && genl::CMD_SET_NSDS == 5
         && genl::CMD_SET_LEASE == 6
         && genl::CMD_EXPEL == 7
-        && genl::CMD_RESYNC == 8
         && genl::CMD_FSCK == 9
         && genl::CMD_QUOTA == 10
         && genl::CMD_POOL == 11
@@ -148,14 +146,6 @@ impl Module {
     pub fn expel(&self) -> Result<(), Err> {
         self.call(Cmd::Expel, None)?;
         Ok(())
-    }
-
-    /// Resynchronize a mirror member (§14.2); returns when done.
-    pub fn resync(&self, r: &tess_proto::ctl::Resync) -> Result<tess_proto::ctl::ResyncDone, Err> {
-        let blob = self
-            .call(Cmd::Resync, Some(r.to_vec()?))?
-            .ok_or("RESYNC reply without payload")?;
-        Ok(tess_proto::ctl::ResyncDone::from_slice(&blob)?)
     }
 
     /// Check an unmounted file system (§19.7).
