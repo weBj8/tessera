@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * TCP transport (§11.4): kernel sockets executing the Rust core's
+ * TCP transport (§13.2): kernel sockets executing the Rust core's
  * CONNECT/SEND/CLOSE actions and feeding received bytes back.
  *
  * Each connection has a connect, rx, tx and release work on tm.wq. Socket
@@ -22,7 +22,7 @@
 /*
  * Bytes queued for one peer beyond which it is treated as stuck: the
  * connection is closed (calls to the peer fail and are retried after the
- * reconnect) instead of queueing without bound (G9).
+ * reconnect) instead of queueing without bound.
  */
 #define TESS_TXQ_MAX (256 << 20)
 #define TESS_CONNECT_TIMEOUT (2 * HZ)

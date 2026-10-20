@@ -30,7 +30,7 @@ pub const DESC_SLOT_B: u64 = 512 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IoReq {
     /// Read `len` bytes and pass them to [`Fs::fill`] (under `loc`). The
-    /// same bytes are at each of `alt` (other copies, §10.6): read the
+    /// same bytes are at each of `alt` (other copies, §12): read the
     /// first copy whose disk can be read.
     Read { loc: Loc, len: u32, alt: Alts },
     /// Write `data` at `loc` and at each of `alt` (other copies): done
@@ -41,7 +41,7 @@ pub enum IoReq {
     /// Write `len` zero bytes (at every copy, as [`IoReq::Write`]).
     Zero { loc: Loc, len: u64, alt: Alts },
     /// Copy `len` bytes from `from` (or one of its copies `from_alt`) to
-    /// `to` and its copies `alt` (copy-on-write, §15.1; migration).
+    /// `to` and its copies `alt` (copy-on-write, §16.1; migration).
     Copy {
         from: Loc,
         from_alt: Alts,
@@ -124,7 +124,7 @@ pub struct StatFs {
     pub files: u64,
 }
 
-/// Metadata blocks kept back from `avail` (§9.6 `reservedPercent` is not
+/// Metadata blocks kept back from `avail` (§10.6 `reservedPercent` is not
 /// implemented; this only keeps a full file system able to delete files).
 const META_RESERVE_BLOCKS: u64 = 16;
 
@@ -169,7 +169,7 @@ pub struct Fs {
     queued_reads: u64,
     /// File data block `(ino, logical)` of the queued zero and copy
     /// writes, by location, and of the one popped last: a copy it misses
-    /// is marked stale (§14.2).
+    /// is marked stale (§12.7).
     io_owner: alloc::collections::BTreeMap<Loc, (u64, u64)>,
     cur_owner: Option<(u64, u64)>,
     /// Copies that missed a write, marked stale before the next commit.
@@ -196,10 +196,10 @@ pub struct Fs {
     /// Shut down (`FS_IOC_SHUTDOWN`): everything fails.
     shut: bool,
     locks: super::Locks,
-    /// Recovery handle (§13.2): replay another node's log slot, nothing
+    /// Recovery handle (§8.4): replay another node's log slot, nothing
     /// else.
     recover: bool,
-    /// Placement rules (§18.3), from the configuration.
+    /// Placement rules (§17.2), from the configuration.
     policy: crate::policy::Policy,
     /// Descriptor slot (0 = A, 1 = B) holding the committed descriptor on
     /// each disk read (by disk index), as read or last written.
@@ -217,7 +217,7 @@ pub struct Fs {
     /// operation: no commit, no reload.
     probing: bool,
     /// Copies of new files' data blocks set by the embedder (0: none) and
-    /// the descriptor's default (§14.1).
+    /// the descriptor's default (§12.1).
     default_copies: u8,
     desc_repl_data: u8,
     /// Metadata copies from the configuration (0: the descriptor's).
@@ -225,18 +225,18 @@ pub struct Fs {
     desc_repl_meta: u8,
     /// Re-read the descriptor, disk and pool tables and this node's
     /// journal block list before the next operation: the barrier token
-    /// was (re)granted, and its holder may have changed them (§9.1,
-    /// §19.3).
+    /// was (re)granted, and its holder may have changed them (§10.1,
+    /// §18.2).
     reload: bool,
     /// Disk indices removed from the file system (no access, not in the
     /// descriptor set).
     removed: alloc::collections::BTreeSet<u32>,
     /// A geometry reload dropped the cached tables and is reading them.
     reload_started: bool,
-    /// Block of the snapshot table, once read (§15.1).
+    /// Block of the snapshot table, once read (§16.1).
     pub(super) snaptab_addr: Option<tess_format::addr::DiskAddr>,
     /// Snapshot (by id) read through instead of the live file system
-    /// (§15.1), set around read calls on snapshot inodes
+    /// (§16.1), set around read calls on snapshot inodes
     /// ([`Fs::set_view`]); resolved to its slot when the operation runs.
     view: Option<u64>,
 }
@@ -333,7 +333,7 @@ impl Fs {
     }
 
     /// A handle that replays and checkpoints log slot `slot` of a failed
-    /// node (§13.2) instead of mounting: [`Fs::mount`] returns `Ok` once
+    /// node (§8.4) instead of mounting: [`Fs::mount`] returns `Ok` once
     /// done. The caller must hold off every node that could change the
     /// metadata the failed node held (its tokens are in recovery).
     pub fn recovery(fs_id: [u8; 16], slot: u16, disks: Vec<MountDisk>, cache_bytes: usize) -> Self {
@@ -427,7 +427,7 @@ impl Fs {
         }
     }
 
-    /// An I/O failed: refuse further changes (G32). Changes not yet
+    /// An I/O failed: refuse further changes. Changes not yet
     /// committed are dropped, so reads see what the disks hold; with
     /// `errors=remount-ro` reads go on.
     pub fn io_error(&mut self) {
@@ -437,7 +437,7 @@ impl Fs {
         self.failed = true;
     }
 
-    /// Forced shutdown (`FS_IOC_SHUTDOWN`, §F): with `flush` dirty
+    /// Forced shutdown (`FS_IOC_SHUTDOWN`, §15.6): with `flush` dirty
     /// metadata is committed first, else it is dropped; every further
     /// operation fails. Every earlier commit was written home already (the
     /// embedder drains each call's I/O), so the journal is checkpointed:
@@ -480,7 +480,7 @@ impl Fs {
     /// unit.
     fn queue_reads(&mut self) {
         // A run of units next to each other whose other copies are next
-        // to each other the same way (§10.6): one read from any copy.
+        // to each other the same way (§12): one read from any copy.
         let mut run: Option<(Loc, Alts, u64, Vec<u32>)> = None;
         for (loc, len) in self.cache.take_wanted() {
             // One copy alone: after another failed its check.
@@ -537,7 +537,7 @@ impl Fs {
         self.geo.as_mut()
     }
 
-    /// Read operations that follow go through snapshot `id` (§15.1)
+    /// Read operations that follow go through snapshot `id` (§16.1)
     /// instead of the live file system; `None` goes back to it. An id the
     /// node does not know (after taking the barrier token back) is
     /// `Stale`.
@@ -893,7 +893,7 @@ impl Fs {
 
     /// A disk added to the file system while it is mounted can be reached
     /// now (its mount request arrived and its label was checked): it
-    /// joins this mount at the next operation (§19.3).
+    /// joins this mount at the next operation (§18.2).
     pub fn disk_joined(&mut self, md: MountDisk) {
         if md.index as usize == self.disks.len() + 1 {
             self.disks.push(md);
@@ -945,7 +945,7 @@ impl Fs {
             Ok(())
         })?;
         // A mounted file system may have grown (a disk added while
-        // mounted, §19.3): a disk in the table this node cannot reach yet
+        // mounted, §18.2): a disk in the table this node cannot reach yet
         // (its mount request is still on the way) joins suspended, and
         // nothing is allocated on it here until it can.
         // The disk this node is adding is in its geometry before the
@@ -1119,7 +1119,7 @@ impl Fs {
     }
 
     /// The journal file's blocks may have moved (a disk was emptied while
-    /// mounted, §19.3): log pages go to where they are now.
+    /// mounted, §18.2): log pages go to where they are now.
     fn refresh_journal_blocks(&mut self) -> Result<(), FsError> {
         if self.jnl.is_none() {
             return Ok(());
@@ -1191,13 +1191,13 @@ impl Fs {
         }
         // Commit before the dirty metadata could outgrow the journal: a
         // commit group holds all of it, and one too big for the journal
-        // could never be written (G20).
+        // could never be written.
         if !read_only && !self.folding && !self.probing && self.needs_sync() {
             self.sync()?;
         }
         // Every operation of a shared mount holds the barrier token: its
         // holder in XW (snapshot, disk add/remove) has every other node
-        // quiesced, synced and its cache dropped (§15.1, §19.3).
+        // quiesced, synced and its cache dropped (§16.1, §18.2).
         if self.locks.enabled && self.stage == Stage::Ready {
             let k = barrier_key();
             if !self
@@ -1348,14 +1348,14 @@ impl Fs {
         })
     }
 
-    /// Install the placement rules of the configuration (§18.3). Rules
+    /// Install the placement rules of the configuration (§17.2). Rules
     /// naming a pool this file system does not have are skipped at
     /// create.
     pub fn set_policy(&mut self, p: crate::policy::Policy) {
         self.policy = p;
     }
 
-    /// Copies of new data blocks of `ino` (§14.1, `tess file set-copies`,
+    /// Copies of new data blocks of `ino` (§12.1, `tess file set-copies`,
     /// GPFS `mmchattr -r`): 1 to the file system's maximum. Existing blocks
     /// keep theirs until a replication job ([`MoveSel::Replicate`]).
     pub fn set_copies(&mut self, ino: u64, n: u8) -> Result<(), FsError> {
@@ -1385,7 +1385,7 @@ impl Fs {
         })
     }
 
-    /// Copies of new files' data blocks (§14.1, `tess fs set-copies`): `n`
+    /// Copies of new files' data blocks (§12.1, `tess fs set-copies`): `n`
     /// (at most the file system's maximum), 0: the recorded default. Kept
     /// across remounts by the embedder (it comes with every mount).
     pub fn set_default_copies(&mut self, n: u8) {
@@ -1393,7 +1393,7 @@ impl Fs {
         self.apply_default_copies();
     }
 
-    /// Copies of each new metadata block (§10.6, from the configuration;
+    /// Copies of each new metadata block (§12, from the configuration;
     /// 0: the default recorded at mkfs), at most the maximum.
     pub fn set_meta_copies(&mut self, n: u8) {
         self.meta_copies = n;
@@ -1413,7 +1413,7 @@ impl Fs {
 
     /// The copy at `at` of the block of the zero or copy write popped
     /// last (`pop_io`) missed it (its disk is down): marked stale before
-    /// the next commit (§14.2). A data write the embedder makes itself
+    /// the next commit (§12.7). A data write the embedder makes itself
     /// (page writeback, direct I/O) reports with [`Fs::missed_data`].
     pub fn missed_copy(&mut self, at: Loc) {
         if let Some((ino, l)) = self.cur_owner {
@@ -1422,7 +1422,7 @@ impl Fs {
     }
 
     /// Copy `at` of data block `logical` of `ino` missed a write the
-    /// embedder made (§14.2): marked stale before the next commit.
+    /// embedder made (§12.7): marked stale before the next commit.
     pub fn missed_data(&mut self, ino: u64, logical: u64, at: Loc) {
         self.missed.push((ino, logical, at));
     }
@@ -1454,14 +1454,14 @@ impl Fs {
         self.alloc.down = down;
     }
 
-    /// Of the down disks, those being repaired (§14.2): a repair job may
+    /// Of the down disks, those being repaired (§12.7): a repair job may
     /// put missing copies there.
     pub fn set_recovering_disks(&mut self, rec: alloc::collections::BTreeSet<u32>) {
         self.alloc.recovering = rec;
     }
 
     /// Pool and copies of a new regular file `name`: the first matching
-    /// `SET POOL` rule (its `REPLICATE`), else the default pool (§18.3).
+    /// `SET POOL` rule (its `REPLICATE`), else the default pool (§17.2).
     fn place(&self, name: &[u8], n: &NewInode, now: Ts) -> (u16, Option<u8>) {
         let Some(geo) = self.geo.as_ref() else {
             return (0, None);
@@ -1515,7 +1515,7 @@ impl Fs {
                 ctime: now,
                 btime: now,
                 generation,
-                // New files get the file system's default (§14.1).
+                // New files get the file system's default (§12.1).
                 repl_data: c.geo.repl_data,
                 repl_meta: 1,
                 parent_hint: dir,
@@ -1523,7 +1523,7 @@ impl Fs {
                 ..DiskInode::default()
             };
             c.put_inode(ino, &d)?;
-            // Unnamed from the start: an orphan until linked (G26).
+            // Unnamed from the start: an orphan until linked.
             c.set_orphan(ino, true)?;
             let d = c.inode(ino)?;
             Ok(attr(ino, &d, c.geo))
@@ -1541,7 +1541,7 @@ impl Fs {
             c.dir_inode(dir)?;
             let (ino, ft) = c.dir_lookup(dir, name)?.ok_or(FsError::NoEnt)?;
             let mut d = c.inode(ino)?;
-            // A fileset root goes with `tess fileset delete` (§15.2).
+            // A fileset root goes with `tess fileset delete` (§16.2).
             if d.flags & inode::iflags::FSET_ROOT != 0 {
                 return Err(FsError::Busy);
             }
@@ -1584,7 +1584,7 @@ impl Fs {
         self.run(|c| Ok(c.inode(ino)?.pool))
     }
 
-    /// Pool migration (§18.4, `tess file migrate`): [`Fs::move_alloc`]
+    /// Pool migration (§17.3, `tess file migrate`): [`Fs::move_alloc`]
     /// with [`MoveSel::Pool`].
     pub fn migrate_alloc(
         &mut self,
@@ -1607,7 +1607,7 @@ impl Fs {
     }
 
     /// Moving data blocks, step 1 (pool migration, disk emptying,
-    /// restripe, replication; §18.4, §19.3, §14.1): for up to `max` data
+    /// restripe, replication; §17.3, §18.2, §12.1): for up to `max` data
     /// blocks of `ino` from logical block `first` that `sel` wants
     /// changed, allocate the new copies; returns what to copy (each
     /// [`MoveItem`]) and where to continue (`None`: done). The caller
@@ -1744,7 +1744,7 @@ impl Fs {
     }
 
     /// Repair the metadata copies on disk `disk` of the inodes in
-    /// `from..to` (system inodes included), at most `max` of them (§14.2;
+    /// `from..to` (system inodes included), at most `max` of them (§12.7;
     /// [`Ctx::repair_meta_of`]): under the barrier in `XW`, so every node
     /// has committed and nobody writes metadata until the copies are made
     /// (the embedder drains this call's I/O first). Returns the copies
@@ -1759,7 +1759,7 @@ impl Fs {
         self.meta_pass(super::bmap::MetaFix::Repair(disk), from, to, max)
     }
 
-    /// Move every metadata copy off disk `disk` (emptied or lost, §19.3)
+    /// Move every metadata copy off disk `disk` (emptied or lost, §18.2)
     /// for the inodes in `from..to`, at most `max` of them, as
     /// [`Fs::repair_meta`]. Nothing for a disk without metadata.
     pub fn move_meta_off(
@@ -1836,7 +1836,7 @@ impl Fs {
     }
 
     /// Allocated inodes from `from`, at most `max`: the work list of a
-    /// job chunk (§19.3).
+    /// job chunk (§18.2).
     pub fn inodes_from(&mut self, from: u64, max: usize) -> Result<Vec<u64>, FsError> {
         let from = from.max(super::geo::sysino::FIRST_USER);
         self.inodes_any_from(from, max)
@@ -1866,7 +1866,7 @@ impl Fs {
         })
     }
 
-    /// Change the state of disk `index` in the disk table (§19.3): `Ready`
+    /// Change the state of disk `index` in the disk table (§18.2): `Ready`
     /// → `Emptying` stops allocation on it, `Emptying` → `Removed` once it
     /// holds no blocks. Needs the barrier token in `XW`, so every node
     /// re-reads the disk table before its next operation. Only data-only
@@ -1898,7 +1898,7 @@ impl Fs {
         let ok = match (d.status, status) {
             (DiskStatus::Ready, DiskStatus::Emptying) => {
                 // Its data and metadata need somewhere to go; metadata
-                // blocks a snapshot shares cannot move (G57).
+                // blocks a snapshot shares cannot move.
                 (d.usage == DiskUsage::MetadataOnly || other(Use::Data(d.pool)))
                     && (d.usage == DiskUsage::DataOnly
                         || (other(Use::Meta) && geo.snaps.is_empty()))
@@ -2013,7 +2013,7 @@ impl Fs {
 
     /// Up to `max` orphans (inodes with no links still allocated: freed
     /// by the last node using them, or left by a crash) with numbers at
-    /// or after `from`, from the inode maps (§9.3, I.10).
+    /// or after `from`, from the inode maps (§10.3, I.10).
     pub fn orphans(&mut self, from: u64, max: usize) -> Result<Vec<u64>, FsError> {
         self.ready()?;
         let n = self.geo.as_ref().ok_or(FsError::Stale)?.n_ino_regions;
@@ -2076,13 +2076,13 @@ impl Fs {
                 // the recorded size: the embedder's size reaches the
                 // record only with the inode's writeback, after its data
                 // blocks were mapped, so the record may still show a
-                // smaller size than the data written (§10.4).
+                // smaller size than the data written (§11.4).
                 if s.truncate || size < d.size {
                     let bs = c.geo.block_size() as u64;
                     c.truncate_blocks(ino, size.div_ceil(bs))?;
                     if size % bs != 0 {
                         // Zeroed in place: not in a block a snapshot
-                        // shares (§15.1).
+                        // shares (§16.1).
                         c.cow_path(ino, size / bs, true)?;
                     }
                     if size % bs != 0
@@ -2198,7 +2198,7 @@ impl Fs {
     }
 
     /// [`Fs::map`] (`how`: `No`, `Data` or `Whole`) with the block's other
-    /// copies (§10.6): data is written to every copy and read from any.
+    /// copies (§12): data is written to every copy and read from any.
     pub fn map_copies(
         &mut self,
         ino: u64,
@@ -2412,7 +2412,7 @@ impl Fs {
     /// Free at most `budget` blocks of a regular file at or past logical
     /// block `from` (and the indirect blocks left empty). Returns whether
     /// none are left. Truncating or freeing a big file in several such
-    /// steps keeps each transaction bounded (G26).
+    /// steps keeps each transaction bounded.
     pub fn trim(&mut self, ino: u64, from: u64, budget: u64) -> Result<bool, FsError> {
         self.ready()?;
         self.run(|c| {
@@ -2537,7 +2537,7 @@ impl Fs {
         if self.failed {
             return Err(FsError::Io);
         }
-        // Copies that missed writes are stale in this commit (§14.2).
+        // Copies that missed writes are stale in this commit (§12.7).
         self.mark_missed()?;
         // Quota usage kept aside goes into the ledgers first, in this
         // commit (with the operations that changed it).
@@ -2571,7 +2571,7 @@ impl Fs {
 
     /// Check metadata tokens (shared mounts): every operation then needs
     /// the token of each unit it touches and fails with
-    /// [`FsError::NeedTok`] until the embedder acquired it (§8.1.1).
+    /// [`FsError::NeedTok`] until the embedder acquired it (§9.1).
     /// Accept any copy of a mirrored disk at mount (offline tools given
     /// device paths by the admin).
     pub fn set_any_member(&mut self, on: bool) {
@@ -2625,7 +2625,7 @@ impl Fs {
     }
 
     /// Re-read the geometry (descriptor, disk and pool tables), keeping
-    /// the allocation state (§19.3): the barrier token came back, and its
+    /// the allocation state (§18.2): the barrier token came back, and its
     /// holder may have added disks or changed their states.
     fn reload_geometry(&mut self) -> Result<(), FsError> {
         // The disk table may have changed (disk states); the descriptor
@@ -2741,7 +2741,7 @@ impl Fs {
         Ok(())
     }
 
-    /// Withdraw after an I/O error (§E.4): every cached unit goes, dirty
+    /// Withdraw after an I/O error (§15.5): every cached unit goes, dirty
     /// ones too (another node replays the journal; what was not committed
     /// is lost, as in a crash), and nothing queued is written.
     pub fn withdraw(&mut self) {
@@ -2766,7 +2766,7 @@ impl Fs {
     /// Add a disk to the file system: mounted by this handle alone (the
     /// caller checked that no node has it mounted, like fsck) or mounted
     /// on any number of nodes (under the barrier token in `XW`: every node
-    /// re-reads the disk table before its next operation, §19.3). Build its
+    /// re-reads the disk table before its next operation, §18.2). Build its
     /// alloc map segments in its pool's map (one transaction per region),
     /// append it to the disk table, then commit and checkpoint and queue
     /// the new descriptor (one more disk, next generation) on the new
@@ -3163,7 +3163,7 @@ pub(super) fn create_in(
         ctime: now,
         btime: now,
         generation,
-        // New files get the file system's default (§14.1).
+        // New files get the file system's default (§12.1).
         repl_data: c.geo.repl_data,
         repl_meta: 1,
         parent_hint: dir,
@@ -3193,7 +3193,7 @@ pub(super) fn create_in(
 /// done), from [`Fs::move_alloc`].
 pub type MoveBatch = (Vec<MoveItem>, Option<u64>);
 
-/// One copy to make for a move (§19.3): copy `from` to `to`, then
+/// One copy to make for a move (§18.2): copy `from` to `to`, then
 /// [`Fs::move_switch`] puts `to` in copy `slot` of block `logical` as
 /// `how` says ([`move_how`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3212,7 +3212,7 @@ pub mod move_how {
     /// A new copy in the empty `slot`; `from` is another copy.
     pub const ADD: u8 = 1;
     /// Copy `slot` at `to` is rewritten from another copy at `from` (a
-    /// disk that was down and missed writes, §14.2); nothing changes in
+    /// disk that was down and missed writes, §12.7); nothing changes in
     /// the block map.
     pub const REWRITE: u8 = 2;
     /// The block's only good copy was on a disk that is down and being
@@ -3221,7 +3221,7 @@ pub mod move_how {
     pub const LOST: u8 = 3;
 }
 
-/// Which data blocks a move wants elsewhere (§18.4, §19.3).
+/// Which data blocks a move wants elsewhere (§17.3, §18.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoveSel {
     /// Pool migration: every block outside the pool.
@@ -3232,12 +3232,12 @@ pub enum MoveSel {
     /// `disks[(ino + l) % n]` of the `Ready` data disks of its pool (its
     /// first copy).
     Stripe,
-    /// Replication (§14.1): every block gets the file's number of copies
+    /// Replication (§12.1): every block gets the file's number of copies
     /// (`Replicate(0)`, `tess fs restripe --replicate`), or the file gets
     /// `n` copies first (`Replicate(n)`, `tess fs set-copies`, GPFS
     /// `mmrestripefs -R`), on disks of different failure groups.
     Replicate(u8),
-    /// Repair of a disk that was down (§14.2): its stale copies (they
+    /// Repair of a disk that was down (§12.7): its stale copies (they
     /// missed writes) are rewritten from a fresh copy, and blocks written
     /// meanwhile get the copies they lack.
     Repair(u32),
@@ -3529,7 +3529,7 @@ impl Ctx<'_> {
     }
 }
 
-/// The barrier token (§15.1, §19.3): see [`crate::tok::TOK_META`].
+/// The barrier token (§16.1, §18.2): see [`crate::tok::TOK_META`].
 pub fn barrier_key() -> TokenKey {
     TokenKey::FsGlobal {
         what: crate::tok::TOK_META,

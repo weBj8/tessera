@@ -1,4 +1,4 @@
-//! Snapshots (§15.1): read-only, copy-on-write images of the whole file
+//! Snapshots (§16.1): read-only, copy-on-write images of the whole file
 //! system.
 //!
 //! - Every block pointer carries the *birth* epoch of its block: the id of
@@ -41,7 +41,7 @@ use super::geo::{MAX_SNAPS, Snap, sysino};
 use super::ops::{Fs, barrier_key};
 use super::{Ctx, FsError};
 
-/// First logical block of a shadow file's dead list (§15.1); records
+/// First logical block of a shadow file's dead list (§16.1); records
 /// occupy the blocks below it.
 const DEAD_LB: u64 = 1 << 32;
 /// Bytes per dead list entry: disk (u32), pad, sub (u64), birth (u64).
@@ -123,7 +123,7 @@ impl Ctx<'_> {
     }
 
     /// The deferred snapshot work of this operation: record copies and
-    /// dead list appends (§15.1).
+    /// dead list appends (§16.1).
     pub(crate) fn snap_flush(&mut self) -> Result<(), FsError> {
         if self.snap_recs.is_empty() && self.snap_dead.is_empty() {
             return Ok(());
@@ -276,7 +276,7 @@ impl Ctx<'_> {
 
     /// Before the first change of user inode `ino` after the newest
     /// snapshot: keep its record as it is now, copied into that
-    /// snapshot's shadow file at the end of the operation (§15.1).
+    /// snapshot's shadow file at the end of the operation (§16.1).
     pub(crate) fn cow_record(&mut self, ino: u64) -> Result<(), FsError> {
         if self.snap_recs.iter().any(|(i, _)| *i == ino) {
             return Ok(());
@@ -531,7 +531,7 @@ impl Fs {
 
     /// Bring this node's view of the snapshot table up to date: an empty
     /// operation, which takes the barrier token and re-reads the tables if
-    /// it was lost (§19.3). Repeat while `Need*`.
+    /// it was lost (§18.2). Repeat while `Need*`.
     pub fn refresh(&mut self) -> Result<(), FsError> {
         self.ready()?;
         self.run(|_| Ok(()))
@@ -546,7 +546,7 @@ impl Fs {
             .map(|s| s.id)
     }
 
-    /// Create snapshot `name` of the whole file system (§15.1). Needs the
+    /// Create snapshot `name` of the whole file system (§16.1). Needs the
     /// barrier token in `Xw`; every node commits first. Returns its id.
     pub fn snapshot_create(&mut self, name: &[u8], now: Ts) -> Result<u64, FsError> {
         self.ready()?;
@@ -597,7 +597,7 @@ impl Fs {
         Ok(epoch)
     }
 
-    /// One step of deleting snapshot `name` (§15.1); `true` once it is
+    /// One step of deleting snapshot `name` (§16.1); `true` once it is
     /// gone. Each step is one transaction under the barrier token in
     /// `Xw`, so a deletion interrupted by a crash continues where it was.
     pub fn snapshot_delete_step(&mut self, name: &[u8]) -> Result<bool, FsError> {

@@ -28,7 +28,7 @@ pub enum Request {
     Bootstrap { config: Bytes } = 2,
     /// Raft view of this daemon.
     Status = 3,
-    /// Parallel admin jobs (§19.3): replicated, keep the epoch.
+    /// Parallel admin jobs (§18.2): replicated, keep the epoch.
     Job(JobCmd) = 4,
     /// Write a fresh NSD label to `device` on node `node` (routed to that
     /// node's daemon, which writes it: `tess nsd create --server`).
@@ -41,7 +41,7 @@ pub enum Request {
     } = 5,
 }
 
-/// Job commands of the config store (§19.3).
+/// Job commands of the config store (§18.2).
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]
 #[repr(u8)]
 pub enum JobCmd {
@@ -76,7 +76,7 @@ pub enum JobCmd {
     Release {
         node: u32,
     } = 5,
-    /// `node`'s tesserad started with this build (§19.5).
+    /// `node`'s tesserad started with this build (§18.4).
     Report {
         node: u32,
         version: Bytes,
@@ -154,7 +154,7 @@ pub struct Envelope {
     pub from_port: u16,
     pub to: u32,
     /// Host name of the receiver: a node that has not joined yet accepts
-    /// the first message naming it (admission, §12.3).
+    /// the first message naming it (admission, §14.3).
     pub to_name: Bytes,
     pub body: PeerBody,
     /// Replay protection (§20.2): the sender's incarnation (random at its

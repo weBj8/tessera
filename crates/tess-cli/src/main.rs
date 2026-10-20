@@ -1,7 +1,7 @@
-//! `tess`: Tessera administration CLI (§19.1).
+//! `tess`: Tessera administration CLI (§18.1).
 //!
 //! Configuration commands go to the local `tesserad`, which commits them
-//! through the config store (§12.2) with a compare-and-set on the
+//! through the config store (§14.1) with a compare-and-set on the
 //! configuration epoch; `node status` talks to the local kernel module over
 //! generic netlink; `nsd create` labels a local disk; `fs create` formats
 //! through the local module.
@@ -46,31 +46,31 @@ enum Cmd {
     /// File systems.
     #[command(subcommand)]
     Fs(FsCmd),
-    /// Quotas of a file system mounted on this node (§17).
+    /// Quotas of a file system mounted on this node (§16.3).
     #[command(subcommand)]
     Quota(QuotaCmd),
-    /// Storage pools of a file system (§9.1).
+    /// Storage pools of a file system (§10.1).
     #[command(subcommand)]
     Pool(PoolCmd),
     /// Files of a file system mounted on this node.
     #[command(subcommand)]
     File(FileCmd),
-    /// Policy rules of a file system (§18).
+    /// Policy rules of a file system (§17).
     #[command(subcommand)]
     Policy(PolicyCmd),
     /// Counters of this node and its mounts (§21.1); the same as
     /// tesserad's Prometheus endpoint (`:9273/metrics`).
     Metrics,
-    /// Parallel admin jobs (§19.3).
+    /// Parallel admin jobs (§18.2).
     #[command(subcommand)]
     Job(JobCmdCli),
-    /// Rolling upgrade (§19.5, K.6).
+    /// Rolling upgrade (§18.4, K.6).
     #[command(subcommand)]
     Upgrade(UpgradeCmd),
-    /// Filesets of a mounted file system (§15.2).
+    /// Filesets of a mounted file system (§16.2).
     #[command(subcommand)]
     Fileset(FilesetCmd),
-    /// Snapshots of a mounted file system (§15.1), read-only under
+    /// Snapshots of a mounted file system (§16.1), read-only under
     /// `MOUNT/.snapshots/NAME`.
     #[command(subcommand)]
     Snapshot(SnapCmd),
@@ -146,13 +146,13 @@ enum PoolCmd {
 enum FileCmd {
     /// Storage pool of a file.
     Pool { path: PathBuf },
-    /// Move a file's data to another pool while it stays in use (§18.4).
+    /// Move a file's data to another pool while it stays in use (§17.3).
     Migrate {
         path: PathBuf,
         #[arg(long)]
         pool: String,
     },
-    /// Copies of each data block of a file (§14.1).
+    /// Copies of each data block of a file (§12.1).
     Copies { path: PathBuf },
     /// Give a file `copies` copies of each data block (1 to the file
     /// system's maximum; GPFS `mmchattr -r`): its blocks are copied (or
@@ -168,7 +168,7 @@ enum PolicyCmd {
     /// Print the installed rules.
     Show { fs: String },
     /// Run the MIGRATE, DELETE and LIST rules over the files under
-    /// `dir` (a mount of `fs`) once (§18.4). `--dry-run` only prints what
+    /// `dir` (a mount of `fs`) once (§17.3). `--dry-run` only prints what
     /// would be done.
     Run {
         fs: String,
@@ -201,10 +201,10 @@ enum NsdCmd {
     /// List NSDs.
     List,
     /// Stop using an NSD: the other copies of its blocks carry on without
-    /// it (§6.4, §10.6).
+    /// it (§6.4, §12).
     Stop { name: String },
     /// Bring an NSD back: rewrite the copies on it that missed writes
-    /// from the others (§14.2), then use it again.
+    /// from the others (§12.7), then use it again.
     Start { name: String },
 }
 
@@ -215,8 +215,8 @@ enum FsCmd {
     Create {
         name: String,
         /// One disk: an NSD name, optionally `@pool` and `:dataOnly` /
-        /// `:metadataOnly` / `:dataAndMetadata` (§9.1). Replication is
-        /// per block (`--copies`, `--meta-copies`, §10.6).
+        /// `:metadataOnly` / `:dataAndMetadata` (§10.1). Replication is
+        /// per block (`--copies`, `--meta-copies`, §12).
         #[arg(long = "nsd", required = true)]
         nsds: Vec<String>,
         /// Storage pools after `system`, in id order (e.g. `--pool fast
@@ -244,7 +244,7 @@ enum FsCmd {
         #[arg(long, value_parser = parse_size)]
         size: Option<u64>,
         /// Copies of each data block of new files (1 to 3, GPFS `-r`),
-        /// each on a disk of another failure group (§10.6).
+        /// each on a disk of another failure group (§12).
         #[arg(long, default_value_t = 1)]
         copies: u8,
         /// The most copies any file may ever have (fixed, GPFS `-R`).
@@ -263,7 +263,7 @@ enum FsCmd {
     /// mounted; its disks keep their data until formatted again.
     Delete { name: String },
     /// Read every copy of every block of a file system mounted on this
-    /// node and compare them (§19.7, GPFS `mmrestripefs -c`); `--repair`
+    /// node and compare them (§18.5, GPFS `mmrestripefs -c`); `--repair`
     /// rewrites unreadable or differing copies from a good one. Exit
     /// status 1 if problems remain.
     Scrub {
@@ -271,7 +271,7 @@ enum FsCmd {
         #[arg(long)]
         repair: bool,
     },
-    /// Add a disk to a file system (§19.4): `nsd@pool:usage` as
+    /// Add a disk to a file system (§18): `nsd@pool:usage` as
     /// for `create`. Run it on a node that mounts the file system (the
     /// other nodes may have it mounted too: they pause a moment, then use
     /// the disk), or with the file system unmounted on every node. New
@@ -285,20 +285,20 @@ enum FsCmd {
     /// without mounting it (for `mount -t tessera NAME DIR`, which the
     /// mount.tessera helper runs after this).
     Prepare { name: String },
-    /// Spread every file's data over the disks of its pool (§19.3), run
+    /// Spread every file's data over the disks of its pool (§18.2), run
     /// as a job by the nodes that mount the file system.
     Restripe {
         name: String,
         /// Return once the job is submitted.
         #[arg(long)]
         no_wait: bool,
-        /// Instead: give every block its file's number of copies (§14.1,
+        /// Instead: give every block its file's number of copies (§12.1,
         /// GPFS `mmrestripefs -r`), e.g. after a disk came back or files
         /// changed their count.
         #[arg(long)]
         replicate: bool,
     },
-    /// Move every file's data to a pool (§18.4), as a job.
+    /// Move every file's data to a pool (§17.3), as a job.
     Migrate {
         name: String,
         #[arg(long)]
@@ -307,7 +307,7 @@ enum FsCmd {
         no_wait: bool,
     },
     /// Remove a disk (named by its first NSD) while the file system stays
-    /// in use (§19.3, GPFS `mmdeldisk`): new blocks stop going to it, a
+    /// in use (§18.2, GPFS `mmdeldisk`): new blocks stop going to it, a
     /// job moves its metadata and data elsewhere, then it leaves the file
     /// system and its NSDs are free. Run on a node that mounts the file
     /// system.
@@ -322,7 +322,7 @@ enum FsCmd {
         force: bool,
     },
     /// Copies of each data block (1 to the maximum fixed at create,
-    /// §10.6, §14.1; GPFS `mmchfs -r` plus `mmrestripefs -R`): new files
+    /// §12, §12.1; GPFS `mmchfs -r` plus `mmrestripefs -R`): new files
     /// get them, and a job gives every existing file as many, each copy on
     /// a disk of another failure group. Mounted and in use.
     SetCopies {
@@ -345,7 +345,7 @@ enum FsCmd {
         #[arg(value_parser = ["local", "first"])]
         policy: String,
     },
-    /// Check a file system unmounted on every node (§19.7); exit status 1
+    /// Check a file system unmounted on every node (§18.5); exit status 1
     /// if problems remain.
     Fsck {
         name: String,
@@ -357,14 +357,14 @@ enum FsCmd {
 
 #[derive(Subcommand)]
 enum QuotaCmd {
-    /// Set the limits of a user or group (0 = none) (§17).
+    /// Set the limits of a user or group (0 = none) (§16.3).
     Set {
         fs: String,
         #[arg(long, conflicts_with_all = ["group", "fileset"])]
         user: Option<u32>,
         #[arg(long, conflicts_with = "fileset")]
         group: Option<u32>,
-        /// Fileset id (`tess fileset list`, §15.2).
+        /// Fileset id (`tess fileset list`, §16.2).
         #[arg(long)]
         fileset: Option<u32>,
         /// Hard limit on bytes (suffixes K, M, G, T).
@@ -413,19 +413,19 @@ enum ClusterCmd {
     Show,
     /// Config store (Raft) state of the local daemon.
     Status,
-    /// Change cluster parameters (§22).
+    /// Change cluster parameters (§14.1).
     Set {
-        /// Disk lease duration in ms (§12.5).
+        /// Disk lease duration in ms (§14.4).
         #[arg(long)]
         lease_ms: Option<u64>,
-        /// Silence after which a node is declared failed, in ms (§12.3).
+        /// Silence after which a node is declared failed, in ms (§14.3).
         #[arg(long)]
         failure_ms: Option<u64>,
-        /// Kernel transport ping and reconnect interval, in ms (§11.3).
+        /// Kernel transport ping and reconnect interval, in ms (§13.3).
         #[arg(long)]
         ping_ms: Option<u64>,
         /// Silence after which the kernel transport treats a peer as down,
-        /// in ms (§11.3).
+        /// in ms (§13.3).
         #[arg(long)]
         peer_timeout_ms: Option<u64>,
     },
@@ -1552,7 +1552,7 @@ fn run(cli: Cli) -> Res {
                     return Ok(());
                 }
                 // A mount that failed for good (this node was expelled,
-                // §13): detach it, then mount again.
+                // §15): detach it, then mount again.
                 let st = std::process::Command::new("umount")
                     .args(["-l"])
                     .arg(&dir)
@@ -1752,7 +1752,7 @@ fn human(b: u64) -> String {
 }
 
 /// One pass of the MIGRATE, DELETE and LIST rules over the files under
-/// `dir` (§18.4). Files are visited in directory order; rules are tried
+/// `dir` (§17.3). Files are visited in directory order; rules are tried
 /// in order and the first matching rule of each kind applies. MIGRATE
 /// with a THRESHOLD runs only while its source pool is above the high
 /// mark and stops at the low mark, moving the heaviest files first.

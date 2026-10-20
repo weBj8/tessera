@@ -3,8 +3,8 @@
 How the code is organized, how to build and test it, and the conventions and
 pitfalls that aren't obvious from the code. The design itself is in
 [tessera-architecture.md](tessera-architecture.md); section numbers (§) in
-code comments refer to it. Shortcuts against the design are tracked in
-[poc-gaps.md](poc-gaps.md).
+code comments refer to it. Change the architecture first when the design
+changes, then the code.
 
 ## Workspace
 
@@ -15,7 +15,7 @@ code comments refer to it. Shortcuts against the design are tracked in
 | `tess-proto` | format, wire-derive | Kernel wire protocol: frames, message catalog, the genetlink control messages (`ctl`), the transport MAC (`auth`, keyed BLAKE2s). `no_std` + alloc. |
 | `tess-core` | format, proto | Everything the module decides, as pure state machines: transport and membership (`net`, `svc`), tokens (`tok`: client and server), the file system (`fs/`: `ops`, `bmap`, `alloc`, `jnl`, `dir`, `names`, `xattr`, `quota`, `fileset`, `snap`, `fsck`, `mkfs`, `cache`, `geo`), policy (`policy`). `no_std` + alloc: no I/O, no clocks except where passed in. |
 | `tess-raft` | proto, wire-derive | Sans-I/O Raft for the configuration store. `no_std` + alloc. |
-| `tess-kabi` | core, format, proto | The `extern "C"` functions the module's C code calls (§E.3). The only crate allowed `unsafe`. `kernel/include/tess_kabi.h` is generated from it. |
+| `tess-kabi` | core, format, proto | The `extern "C"` functions the module's C code calls (§1.5). The only crate allowed `unsafe`. `kernel/include/tess_kabi.h` is generated from it. |
 | `tesserad` | core, format, proto, raft, cli | The daemon (library + binary): `daemon` (event loop, Raft, module pushes, jobs), `store` (durable Raft state), `config` (the configuration document and its checks), `genl` (generic netlink to the module), `metrics`, `key`, `api`/`proto` (the `tess` socket and the admin protocol). |
 | `tess-cli` | core, format, proto, tesserad | `tess`. Talks to the local `tesserad`; mount-local commands talk to the module through genetlink or ioctls on the mount. |
 | `tess-tools` | core, format | Offline tools over block devices or image files (`label`, `mkfs`, `dump`, `fsck`). Run the same `tess-core` code as the module, with user-space I/O. |
@@ -33,7 +33,7 @@ tested without a kernel.
 
 Edition 2024. The workspace forbids `unsafe` (except `tess-kabi`) and denies
 `unwrap`, `expect`, `panic` and slice indexing in non-test code: a panic in
-the module is a kernel `BUG()` (G13).
+the module is a kernel `BUG()`.
 
 ## Building
 
@@ -53,7 +53,7 @@ make -C kernel            # KDIR=... for another kernel tree
 `kernel/Kbuild` builds `tess-kabi` as a static library for the kernel's own
 target spec (`scripts/target.json` in the kernel build tree) with
 `RUSTC_BOOTSTRAP=1 -Zbuild-std=core,alloc`, copying the kernel's Rust codegen
-flags by hand (G16), then links it with `--gc-sections` into `tess_rust.o`,
+flags by hand, then links it with `--gc-sections` into `tess_rust.o`,
 keeping only what the exported `tess_*` functions need. The development VMs
 run Arch Linux with kernel 7.2 and Rust 1.99.
 
@@ -84,10 +84,6 @@ tests/vm/harness.sh kbuild                  # builds the module on the first VM
 that catches stack frames over the limit. Check its exit status rather than
 grepping its output: frame-limit failures contain neither "error" nor
 "warning".
-
-Every shortcut against the design goes into [poc-gaps.md](poc-gaps.md) in the
-same commit, with a new ID; a commit that fixes one deletes its entry and
-names the ID. IDs are never reused.
 
 ## Unit tests
 

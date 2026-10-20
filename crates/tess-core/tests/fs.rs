@@ -1412,7 +1412,7 @@ fn orphans_are_tracked_until_freed() {
     assert!(r.clean() && r.orphans == 0, "{:?}", r.problems);
 }
 
-/// Storage pools (§9.1, §18): metadata stays on `system` disks, file data
+/// Storage pools (§10.1, §17): metadata stays on `system` disks, file data
 /// goes to the default pool or where a placement rule says, and a file
 /// migrates between pools with its data intact.
 #[test]
@@ -1574,7 +1574,7 @@ fn add_disk_to_a_file_system() {
 
 /// Emptying a data disk moves its blocks to the other disks of its pool;
 /// an empty disk can be removed; restripe spreads a file over the pool's
-/// disks (§19.3).
+/// disks (§18.2).
 #[test]
 fn empty_remove_and_restripe_disks() {
     use tess_core::fs::MoveSel;
@@ -1689,7 +1689,7 @@ fn empty_remove_and_restripe_disks() {
     assert!(r.clean(), "{:?}", r.problems);
 }
 
-/// Filesets (§15.2): files below a fileset root belong to it, usage and
+/// Filesets (§16.2): files below a fileset root belong to it, usage and
 /// limits per fileset hold, names do not move across filesets, a root
 /// cannot be removed until its fileset is deleted.
 #[test]
@@ -1805,7 +1805,7 @@ fn filesets_scope_usage_and_names() {
     assert!(r.clean(), "{:?}", r.problems);
 }
 
-/// Snapshots (§15.1): a snapshot keeps the file system as it was —
+/// Snapshots (§16.1): a snapshot keeps the file system as it was —
 /// file data overwritten, appended, truncated and deleted, names created,
 /// renamed and removed afterwards — while the live file system moves on;
 /// deleting snapshots frees exactly what only they held.
@@ -2031,7 +2031,7 @@ fn max_file_size_is_the_block_map_limit() {
     sync(&mut fs, &mut d);
 }
 
-/// `errors=remount-ro` (G32): after an I/O error, operations that change
+/// `errors=remount-ro`: after an I/O error, operations that change
 /// nothing still work, every change fails with `ReadOnly`; with the
 /// shutdown behaviour everything fails.
 #[test]
@@ -2095,7 +2095,7 @@ fn chattr_flags_persist() {
     assert_eq!(set(&mut fs, &mut d, 0).unwrap().flags, 0);
 }
 
-/// A directory that shrinks gives its bucket blocks back (G25): buddy
+/// A directory that shrinks gives its bucket blocks back: buddy
 /// buckets merge once they fit in half a block, every remaining name stays
 /// reachable and readdir sees each exactly once.
 #[test]
@@ -2515,7 +2515,7 @@ fn whole_block_ranges_map_and_complete_together() {
     assert!(r.clean(), "{:?}", r.problems);
 }
 
-/// Data blocks with two copies (§10.6): on disks of different failure
+/// Data blocks with two copies (§12): on disks of different failure
 /// groups; written to both; read from the other when one disk is down;
 /// a disk down while written is repaired from the other copy; restripe
 /// --replicate gives existing files more copies; fsck counts every copy.
@@ -2580,7 +2580,7 @@ fn block_copies_survive_a_down_disk() {
     }
     drive(&mut fs, &mut d, |x| x.sync()).unwrap();
     // Back, recovering (written, not read): the data copies on disk dd
-    // that missed writes are marked stale (§14.2), across a remount;
+    // that missed writes are marked stale (§12.7), across a remount;
     // the repair rewrites its metadata copies and only the stale data
     // copies.
     d.down.clear();
@@ -2709,7 +2709,7 @@ fn block_copies_survive_a_down_disk() {
     assert!(r.clean(), "{:?}", r.problems);
 }
 
-/// Metadata copies (§10.6, GPFS `-m 2`): every metadata block (inodes,
+/// Metadata copies (§12, GPFS `-m 2`): every metadata block (inodes,
 /// directories, indirect blocks, maps, journals) has two copies on disks
 /// of different failure groups. A disk goes down: everything is read from
 /// the other copies, changes go on, a crash replays the journal from the
@@ -2955,7 +2955,7 @@ fn metadata_copies_change_after_create() {
     assert!(r.clean(), "{:?}", r.problems);
 }
 
-/// Emptying a metadata disk in the descriptor set while mounted (§19.3,
+/// Emptying a metadata disk in the descriptor set while mounted (§18.2,
 /// GPFS `mmdeldisk`): its metadata (system files, journals, the inode
 /// file, directories, indirect blocks) moves to the other metadata disks,
 /// the descriptor set leaves it, and once its data moved too it is
@@ -3086,7 +3086,7 @@ fn empty_and_remove_a_metadata_disk() {
     }
 }
 
-/// A disk lost for good is removed (GPFS `mmdeldisk -p`, §14.3): with
+/// A disk lost for good is removed (GPFS `mmdeldisk -p`, §12.9): with
 /// two copies of data and metadata, everything on it is made again from
 /// the other copies; a block of a file with one copy that was on it is
 /// lost and becomes a hole. Mounts without it, fsck is clean.
@@ -3256,7 +3256,7 @@ fn placement_rules_set_copies() {
     assert!(tess_core::policy::parse(b"RULE 'x' SET POOL 'system' REPLICATE(4)").is_err());
 }
 
-/// A disk added after another was removed (§19.3, the copies harness
+/// A disk added after another was removed (§18.2, the copies harness
 /// step): the removed disk keeps its index (never read, `data_start` 0 in
 /// the mount), the new one comes after it, and the result is clean.
 #[test]
@@ -3351,7 +3351,7 @@ fn add_a_disk_after_removing_one() {
     assert!(r.clean(), "{:?}", r.problems);
 }
 
-/// Self-heal of metadata reads (§14.2): a disk whose contents are garbage
+/// Self-heal of metadata reads (§12.7): a disk whose contents are garbage
 /// while it still counts as up (wiped or replaced before it was declared
 /// down) fails the checks of the blocks read from it; each is read again
 /// from its other copies, so with two copies of metadata everything is
@@ -3392,7 +3392,7 @@ fn a_wiped_disk_still_up_is_read_around() {
     }
 }
 
-/// Replica compare (§19.7, GPFS `mmrestripefs --check-conflicting-
+/// Replica compare (§18.5, GPFS `mmrestripefs --check-conflicting-
 /// replicas`): every block with two or more readable copies is listed,
 /// metadata and data; a copy changed behind the file system's back
 /// shows up as differing from the others.

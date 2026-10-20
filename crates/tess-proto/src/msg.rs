@@ -1,4 +1,4 @@
-//! Message bodies of the kernel RPC services (Appendix B.2–B.9).
+//! Message bodies of the kernel RPC services (§13.4).
 //!
 //! Each struct is the body of one `(service, op, kind)`; the catalog in
 //! [`crate::catalog`] maps codes to these types. Field order is the wire
@@ -54,7 +54,7 @@ msgs! {
     pub struct Goodbye { pub reason: u32 }
 }
 
-// ---- B.3 TOK (§8.2.1) --------------------------------------------------
+// ---- B.3 TOK (§9.3) --------------------------------------------------
 /// `TokAcquire.flags`.
 pub mod acq_flags {
     pub const TRY: u32 = 1 << 0;
@@ -70,7 +70,7 @@ msgs! {
     pub struct TokAcquire {
         pub req_id: u64, pub epochs: Epochs, pub flags: u32,
         pub keys: Vec<TokReq>,
-        /// Second round only: replies collected from holders (§8.2.2).
+        /// Second round only: replies collected from holders (§9.3).
         pub revoke_replies: Vec<TokRevokeReply>,
     }
     pub struct TokGrant { pub req_id: u64, pub results: Vec<TokResult> }
@@ -82,12 +82,12 @@ msgs! {
     pub struct HeldToken { pub key: TokenKey, pub mode: Mode, pub ranges: Vec<Range64>, pub seq: u64 }
     pub struct TokReportReply {
         pub tokens: Vec<HeldToken>, pub next_cursor: Option<u64>,
-        /// POSIX locks this node holds (§10.10), for the lock table.
+        /// POSIX locks this node holds (§11.9), for the lock table.
         pub plocks: Vec<Plock>,
     }
     pub struct TokTimeoutReport { pub ticket: u64, pub key: TokenKey, pub holder: NodeId, pub waited_ms: u32 }
     /// The sender's mount of the file system (`EXT_FS_ID`) failed a
-    /// metadata I/O and stopped all its I/O (§E.4, G32): the token
+    /// metadata I/O and stopped all its I/O (§15.5): the token
     /// server recovers its journal and then frees its tokens, as for a
     /// failed node, while the node stays up.
     pub struct TokWithdraw { pub reason: u32 }
@@ -95,7 +95,7 @@ msgs! {
     pub struct TokUpgradeInPlace { pub req_id: u64, pub epochs: Epochs, pub req: TokReq }
 }
 
-// ---- POSIX byte-range locks (§10.10) -------------------------------------
+// ---- POSIX byte-range locks (§11.9) -------------------------------------
 /// `Plock.kind` and `PlockReq.op`.
 pub mod plock {
     pub const UNLOCK: u8 = 0;
@@ -328,7 +328,7 @@ msgs! {
     pub struct NsdWriteReply { pub nsect: u32 }
     pub struct NsdFlush { pub nsd_id: [u8; 16] }
     pub struct NsdInfo { pub nsd_id: [u8; 16] }
-    /// Checksums of a range for a mirror resync (§14.2): the reply bulk
+    /// Checksums of a range for a mirror resync (§12.7): the reply bulk
     /// holds one 8-byte sum per 64 KiB, computed by the server.
     pub struct NsdSum { pub nsd_id: [u8; 16], pub sector: u64, pub nsect: u32 }
     pub struct NsdInfoReply { pub size: u64, pub sector_size: u32, pub wcache: bool, pub pi: bool, pub state: u8 }

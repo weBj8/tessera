@@ -1,5 +1,5 @@
-//! Tokens (§8): the token server table, the client token cache with local
-//! pins, and the requester-driven acquire flow of §8.2.2.
+//! Tokens (§9): the token server table, the client token cache with local
+//! pins, and the requester-driven acquire flow of §9.3.
 //!
 //! Supported so far: whole-object `RO`/`XW` tokens on any generic key
 //! (`Range` keys are always granted as `[0, ∞)`). Everything here is a pure
@@ -15,7 +15,7 @@ use tess_proto::msg::{
 };
 use tess_proto::types::{Epochs, Mode, NodeId, Range64, TessErr, TokenKey};
 
-/// `FsGlobal` *barrier* key (§15.1, §19.3): every metadata operation of a
+/// `FsGlobal` *barrier* key (§16.1, §18.2): every metadata operation of a
 /// shared mount holds it in `Ro` while it runs; a node that takes it in
 /// `Xw` has every other node quiesced, its journal checkpointed and its
 /// metadata cache dropped, and may change the file system's geometry (disk
@@ -23,7 +23,7 @@ use tess_proto::types::{Epochs, Mode, NodeId, Range64, TessErr, TokenKey};
 pub const TOK_META: u16 = 1;
 /// `FsGlobal` key of the journal table block (log slot states).
 pub const TOK_JNLTAB: u16 = 2;
-/// `FsGlobal` key of the fileset table (§15.2).
+/// `FsGlobal` key of the fileset table (§16.2).
 pub const TOK_FSETTAB: u16 = 3;
 
 /// Rounds of `Busy` → revoke → re-acquire before an acquire gives up. A
@@ -33,7 +33,7 @@ pub const MAX_ROUNDS: u32 = 10_000;
 /// Revoke deadline sent to holders.
 pub const REVOKE_DEADLINE_MS: u32 = 30_000;
 
-/// Generic-mode compatibility (§8.1.2): `RO` is shared, `XW` exclusive.
+/// Generic-mode compatibility (§9.2): `RO` is shared, `XW` exclusive.
 pub fn compatible(a: Mode, b: Mode) -> bool {
     matches!((a, b), (Mode::Nl, _) | (_, Mode::Nl) | (Mode::Ro, Mode::Ro))
 }
@@ -104,16 +104,16 @@ pub struct TokServer {
     seqs: BTreeMap<[u8; 16], u64>,
     /// Failed nodes per file system whose journal is being recovered:
     /// their tokens stay, and conflicting requests are denied with
-    /// `Recovering` until [`TokServer::recovered`] (§13.1 step 1).
+    /// `Recovering` until [`TokServer::recovered`] (§15.1 step 1).
     recovering: BTreeMap<[u8; 16], alloc::collections::BTreeSet<NodeId>>,
     /// File systems whose table is being rebuilt after this node took the
-    /// token server role (§13.3): members that still have to report, and
+    /// token server role (§15.2): members that still have to report, and
     /// failed nodes whose tokens are unknown. Every request is denied
     /// with `Recovering` until both are empty.
     rebuilding: BTreeMap<[u8; 16], Rebuild>,
 }
 
-/// State of a token table rebuild (§13.3).
+/// State of a token table rebuild (§15.2).
 #[derive(Debug, Default, Clone)]
 pub struct Rebuild {
     /// Members that have not reported yet.
@@ -125,7 +125,7 @@ pub struct Rebuild {
 
 impl TokServer {
     /// Start serving `fs` with a table rebuilt from the reports of
-    /// `members` (§13.3). Drops any state from an earlier term.
+    /// `members` (§15.2). Drops any state from an earlier term.
     pub fn begin_rebuild(&mut self, fs: [u8; 16], members: impl IntoIterator<Item = NodeId>) {
         self.fss.remove(&fs);
         self.recovering.remove(&fs);
@@ -233,7 +233,7 @@ impl TokServer {
         Self::default()
     }
 
-    /// Handle `TokAcquire` from `from` (§8.2.2).
+    /// Handle `TokAcquire` from `from` (§9.3).
     pub fn acquire(&mut self, fs: [u8; 16], from: NodeId, a: &TokAcquire) -> TokGrant {
         if self.rebuilding.contains_key(&fs) {
             return TokGrant {
@@ -250,7 +250,7 @@ impl TokServer {
         }
         // A holder being recovered keeps its entries until its journal is
         // replayed, whatever its revoke replies say (a withdrawn mount
-        // has forgotten its tokens, §E.4).
+        // has forgotten its tokens, §15.5).
         let rec = self.recovering.get(&fs).cloned().unwrap_or_default();
         let keys = self.fss.entry(fs).or_default();
         let mut results = Vec::new();
@@ -419,7 +419,7 @@ impl TokServer {
         out
     }
 
-    /// `node` withdrew its mount of `fs` after an I/O error (§E.4): like
+    /// `node` withdrew its mount of `fs` after an I/O error (§15.5): like
     /// [`TokServer::begin_recovery`] for that file system only. False if
     /// it holds nothing there (its journal is checkpointed: tokens are
     /// given up only after a checkpoint) or is being recovered already.
@@ -519,7 +519,7 @@ impl TokServer {
 struct Held {
     mode: Mode,
     seq: u64,
-    /// Local users that must finish before a revoke proceeds (§8.2.3).
+    /// Local users that must finish before a revoke proceeds (§9.4).
     pins: u32,
     /// Pins that need `Xw` (taken with [`TokClient::pin`] in `Xw`): a
     /// pinned token held in `Xw` with none of them may be lowered to `Ro`.
@@ -847,7 +847,7 @@ impl TokClient {
     }
 
     /// Everything held, for `TokRelinquish` at unmount. Clears the cache.
-    /// Everything held, for a new token server's `TokReport` (§13.3).
+    /// Everything held, for a new token server's `TokReport` (§15.2).
     pub fn report(&self) -> Vec<tess_proto::msg::HeldToken> {
         self.toks
             .iter()
@@ -870,7 +870,7 @@ impl TokClient {
     }
 }
 
-// ---- requester-driven acquire (§8.2.2) ---------------------------------
+// ---- requester-driven acquire (§9.3) ---------------------------------
 
 /// One message to send for an [`Acquire`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1074,7 +1074,7 @@ impl Acquire {
                         .collect(),
                 )
             }
-            // A holder failed and is being recovered (§13.1): try again
+            // A holder failed and is being recovered (§15.1): try again
             // later.
             Some(TokResult::Denied {
                 err: tess_proto::msg::TokErr::Recovering,
@@ -1101,7 +1101,7 @@ impl Acquire {
                     self.collected.push(rep);
                 }
                 // The holder is down: it keeps its tokens until it is
-                // declared failed and recovered (§13.1); retry later
+                // declared failed and recovered (§15.1); retry later
                 // instead of spinning.
                 (TessErr::Shutdown | TessErr::StaleEpoch, _) => unreachable = true,
                 (TessErr::Ok, Some(Body::TokRevokeReply(rep))) if rep.key == self.key => {

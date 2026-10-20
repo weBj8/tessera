@@ -1,4 +1,4 @@
-//! Filesets (§15.2): named directory subtrees with their own id. Every
+//! Filesets (§16.2): named directory subtrees with their own id. Every
 //! inode records its fileset (`DiskInode.fileset`, inherited from the
 //! directory it is created in); usage and limits per fileset are a third
 //! quota kind ([`super::quota::kind::FILESET`]). Moving a name across
@@ -80,7 +80,7 @@ impl Ctx<'_> {
 }
 
 impl Fs {
-    /// Create fileset `name` rooted at the empty directory `root` (§15.2):
+    /// Create fileset `name` rooted at the empty directory `root` (§16.2):
     /// files created below it belong to it.
     pub fn fileset_create(&mut self, name: &[u8], root: u64, now: Ts) -> Result<u32, FsError> {
         self.ready()?;

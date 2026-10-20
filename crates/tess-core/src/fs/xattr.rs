@@ -1,4 +1,4 @@
-//! Extended attributes (§16.1).
+//! Extended attributes (§16.4).
 //!
 //! An inode's attributes are one sorted list, stored inline at the end of
 //! the inode tail when it fits there without displacing block pointers or
@@ -243,7 +243,7 @@ impl Ctx<'_> {
         if len > bs - tess_format::block::MIN_META_BLOCK {
             return Err(FsError::NoSpace);
         }
-        // A block a snapshot shares is never rewritten in place (§15.1).
+        // A block a snapshot shares is never rewritten in place (§16.1).
         let shared = self.shared(ino, &d.xattr_blk);
         if shared && let Some(a) = old_blk {
             self.free_owned_block(ino, a, old_birth)?;
@@ -275,7 +275,7 @@ impl Ctx<'_> {
         self.new_block(&a, &exp, 0, |pl| Ok(encode(list, pl)?))
     }
 
-    /// Free a metadata block owned by `ino` (§8.1.1): it may be reused
+    /// Free a metadata block owned by `ino` (§9.1): it may be reused
     /// for anything, so no other node may keep it cached under its
     /// `InodeObj` token, which this takes in `XW` first.
     fn free_owned_block(&mut self, ino: u64, a: BlockPtr, birth: u64) -> Result<(), FsError> {

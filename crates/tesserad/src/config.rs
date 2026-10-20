@@ -1,4 +1,4 @@
-//! Cluster configuration (§12.2) as a TOML document.
+//! Cluster configuration (§14.1) as a TOML document.
 //!
 //! The configuration is one document, replicated by the Raft group of the
 //! quorum nodes (`tesserad::daemon`); `tess` changes it with a
@@ -33,14 +33,14 @@ pub struct ClusterConfig {
     pub filesystems: Vec<FsConfig>,
     #[serde(default)]
     pub params: Params,
-    /// Parallel admin jobs (§19.3), newest last. Changed only by job
+    /// Parallel admin jobs (§18.2), newest last. Changed only by job
     /// commands of the config store, which keep the epoch: a job's
     /// progress is no configuration change.
     #[serde(default, rename = "job", skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<Job>,
 }
 
-/// A parallel admin job (§19.3, C.8): a whole file system's inodes in
+/// A parallel admin job (§18.2, C.8): a whole file system's inodes in
 /// chunks, claimed by the nodes that mount it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -86,7 +86,7 @@ pub struct Claim {
     pub to: u64,
 }
 
-/// Inodes per job chunk (§19.3).
+/// Inodes per job chunk (§18.2).
 pub const JOB_CHUNK: u64 = 16_384;
 /// Finished jobs kept in the configuration.
 const JOBS_KEPT: usize = 32;
@@ -227,7 +227,7 @@ impl ClusterConfig {
         }
     }
 
-    /// Raise the committed feature level (§19.5) to `level`: every node
+    /// Raise the committed feature level (§18.4) to `level`: every node
     /// must have reported a build supporting it.
     pub fn upgrade_commit(&mut self, level: u32) -> Result<(), ConfigError> {
         if level < self.cluster.level {
@@ -259,21 +259,21 @@ impl ClusterConfig {
     }
 }
 
-/// Cluster-wide tunables (§22).
+/// Cluster-wide tunables (§14.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Params {
-    /// Disk lease duration (§12.5): a node may issue I/O only within this
+    /// Disk lease duration (§14.4): a node may issue I/O only within this
     /// long after it last heard from the config store leader.
     pub lease_ms: u64,
     /// A node the leader has not heard from for this long is declared
-    /// failed (§12.3); must exceed `lease_ms` plus the longest I/O time.
+    /// failed (§14.3); must exceed `lease_ms` plus the longest I/O time.
     pub failure_ms: u64,
     /// Kernel transport: ping interval of idle peers and dial retry
-    /// interval (§11.3, G11).
+    /// interval (§13.3).
     pub ping_ms: u64,
     /// Kernel transport: a peer silent this long is treated as down and
-    /// calls to it fail (§11.3).
+    /// calls to it fail (§13.3).
     pub peer_timeout_ms: u64,
 }
 
@@ -316,7 +316,7 @@ pub struct NsdConfig {
     pub state: NsdState,
     /// A node failed while this NSD was down: writes it made may have
     /// missed the NSD without being marked stale, so its repair rewrites
-    /// every block copy on it (§14.2).
+    /// every block copy on it (§12.7).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub full_repair: bool,
 }
@@ -327,10 +327,11 @@ pub struct NsdConfig {
 pub enum NsdState {
     #[default]
     Up,
-    /// Not used: its server failed or it was stopped. Its mirror copies
-    /// carry on; it needs a resync before it is used again.
+    /// Not used: its server failed, its device failed, or it was stopped.
+    /// The other copies of its blocks carry on; it is repaired before it
+    /// is used again (§12.7).
     Down,
-    /// Written but not read while a resync copies its mirror's content.
+    /// Written but not read while its repair job runs (§12.7).
     Recovering,
 }
 
@@ -356,28 +357,28 @@ pub struct FsConfig {
     pub id: String,
     /// Log slots; node `i` (in node id order) mounts with slot `i`.
     pub log_slots: u32,
-    /// Node running the token server of this file system (§8.3).
+    /// Node running the token server of this file system (§9.7).
     pub token_server: String,
     /// Disks in index order: one NSD name each (replication is per block,
-    /// §10.6). A disk may end in `@pool` (default
+    /// §12). A disk may end in `@pool` (default
     /// `system`) and `:dataOnly`, `:metadataOnly` or `:dataAndMetadata`
-    /// (the default; only `system` disks hold metadata, §9.1).
+    /// (the default; only `system` disks hold metadata, §10.1).
     pub disks: Vec<String>,
-    /// Storage pools after `system`, in id order (§9.1).
+    /// Storage pools after `system`, in id order (§10.1).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pools: Vec<String>,
     /// Pool new files go to without a placement rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_pool: Option<String>,
-    /// Policy rules (§18), validated when set.
+    /// Policy rules (§17), validated when set.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub policy: String,
-    /// Indices (1-based) of disks removed from the file system (§19.3):
+    /// Indices (1-based) of disks removed from the file system (§18.2):
     /// they keep their place in `disks`, hold nothing and are never
     /// opened; their NSDs are free for other use.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed: Vec<u32>,
-    /// Copies of each data block of new files (§14.1, `tess fs
+    /// Copies of each data block of new files (§12.1, `tess fs
     /// set-copies`); 0: the default recorded at `tess fs create`.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub data_copies: u8,
@@ -385,7 +386,7 @@ pub struct FsConfig {
     /// 0: not recorded, 3).
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub max_copies: u8,
-    /// Copies of each metadata block (§10.6, `tess fs set-copies
+    /// Copies of each metadata block (§12, `tess fs set-copies
     /// --meta`); 0: the default recorded at `tess fs create`.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub meta_copies: u8,
@@ -423,7 +424,7 @@ fn is_zero_u8(n: &u8) -> bool {
 pub struct DiskSpec<'a> {
     pub nsd: &'a str,
     pub pool: &'a str,
-    /// `DiskUsage` as u8 (Appendix I.1).
+    /// `DiskUsage` as u8 (§7.4).
     pub usage: u8,
 }
 
@@ -435,7 +436,7 @@ impl FsConfig {
 
     /// Whether losing NSD `name` leaves every block of this file system
     /// it holds readable elsewhere: every block has two copies (data and
-    /// metadata copies, §10.6). Unknown or unused NSDs: true.
+    /// metadata copies, §12). Unknown or unused NSDs: true.
     pub fn survives_without(&self, name: &str) -> bool {
         let used = self
             .nsds()
@@ -502,7 +503,7 @@ pub struct Cluster {
     pub id: String,
     /// Membership epoch; bumped on every change.
     pub epoch: u64,
-    /// Committed feature level (§19.5): every node runs a build that
+    /// Committed feature level (§18.4): every node runs a build that
     /// supports it; raised by `tess upgrade commit`.
     #[serde(default = "one")]
     pub level: u32,
@@ -520,21 +521,21 @@ pub struct NodeConfig {
     pub name: String,
     /// Data network endpoint (`ip:port`).
     pub data: SocketAddrV4,
-    /// Quorum node: a voting member of the config store (§12.2, §12.4).
+    /// Quorum node: a voting member of the config store (§14.1, §14.2).
     #[serde(default)]
     pub quorum: bool,
-    /// Declared failed by the config store leader (§12.3): not part of
+    /// Declared failed by the config store leader (§14.3): not part of
     /// the membership pushed to the modules until it rejoins.
     #[serde(default, skip_serializing_if = "is_false")]
     pub down: bool,
-    /// Bumped on every rejoin after `down` (§12.7).
+    /// Bumped on every rejoin after `down` (§14.3).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub incarnation: u32,
     /// Admin port of `tesserad` (default 1192).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_port: Option<u16>,
     /// Software version and feature level its `tesserad` reported when it
-    /// last started (§19.5); empty and 0 until then.
+    /// last started (§18.4); empty and 0 until then.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub version: String,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -781,7 +782,7 @@ impl ClusterConfig {
                     }
                 }
             }
-            // Mirror groups (`a+b`) are gone: block copies (§10.6).
+            // Mirror groups (`a+b`) are gone: block copies (§12).
             if let Some(d) = f.disks.iter().find(|d| d.contains('+')) {
                 return Err(invalid(format!(
                     "file system {}: disk {d}: one NSD per disk (replicate with block copies, --copies / --meta-copies)",
@@ -857,7 +858,7 @@ impl ClusterConfig {
             .ok_or_else(|| invalid(format!("no node {name}")))
     }
 
-    /// The disks node `local` serves to the others (`SET_NSDS`, §11.5).
+    /// The disks node `local` serves to the others (`SET_NSDS`, §13.5).
     pub fn served_nsds(&self, local: u32) -> Result<ServeNsds, ConfigError> {
         let me = self
             .nodes
@@ -905,9 +906,9 @@ impl ClusterConfig {
         Ok(())
     }
 
-    /// Declare node `id` failed (§12.3): it leaves the membership, and the
+    /// Declare node `id` failed (§14.3): it leaves the membership, and the
     /// token server role of every file system it served moves to the up
-    /// node with the lowest id (§13.3).
+    /// node with the lowest id (§15.2).
     pub fn mark_down(&mut self, id: u32) {
         let Some(name) = self
             .nodes
@@ -920,7 +921,7 @@ impl ClusterConfig {
         if let Some(n) = self.nodes.iter_mut().find(|n| n.id == id) {
             n.down = true;
         }
-        // Its disks are unreachable: mirrors carry on without them (§6.4).
+        // Its disks are unreachable: the other copies carry on (§6.4).
         for d in self.nsds.iter_mut().filter(|d| d.server == name) {
             d.state = NsdState::Down;
         }
@@ -945,7 +946,7 @@ impl ClusterConfig {
         }
     }
 
-    /// The mount request of file system `f` for node `local` (§K.3): the
+    /// The mount request of file system `f` for node `local` (§14.6): the
     /// log slot is the node's position in node id order, and only disks
     /// attached to `local` get a device path.
     pub fn mount_prepare(&self, f: &FsConfig, local: u32) -> Result<MountPrepare, ConfigError> {
@@ -1035,7 +1036,7 @@ impl ClusterConfig {
         Ok(())
     }
 
-    /// The membership view for node `local` (§12.7). In this build every
+    /// The membership view for node `local` (§14.3). In this build every
     /// configured node is a member.
     pub fn membership(&self, local: u32) -> Result<Membership, ConfigError> {
         let mut members: Vec<Member> = self

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Super block (§10.2): `mount -t tessera <fsname> <dir>`. The file system
+ * Super block (§11.2): `mount -t tessera <fsname> <dir>`. The file system
  * must have been prepared by tesserad (MOUNT_PREPARE); the mount opens its
  * disks, replays the journal if needed and reads the root directory.
  */
@@ -190,7 +190,7 @@ static void tess_put_super(struct super_block *sb)
 }
 
 /*
- * FS_IOC_SHUTDOWN (§F): stop the file system as if the node crashed.
+ * FS_IOC_SHUTDOWN (§15.6): stop the file system as if the node crashed.
  * DEFAULT writes back data and commits metadata first, LOGFLUSH commits
  * metadata only, NOLOGFLUSH drops what is not committed. Afterwards every
  * operation fails with -EIO (the mount behaves as an expelled one) until
@@ -271,7 +271,7 @@ static void tess_drop_pages(struct super_block *sb)
 }
 
 /*
- * Tell the token server this mount withdrew (§E.4, G32): it has another
+ * Tell the token server this mount withdrew (§15.5): it has another
  * node replay this node's journal and then frees its tokens. Repeated
  * every second until acknowledged.
  */
@@ -314,7 +314,7 @@ bool tess_withdrawn_unacked(struct tess_sb *s)
 }
 
 /*
- * After an I/O error the core refuses changes (G32). With errors=remount-ro
+ * After an I/O error the core refuses changes. With errors=remount-ro
  * (the default) the mount goes read-only and keeps serving reads; with
  * errors=shutdown every operation fails. Either way the mount withdraws
  * from the cluster (GPFS: a file system panic on the node): its tokens are
@@ -444,7 +444,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	err = super_setup_bdi(sb);
 	if (err)
 		return err;
-	/* Readahead window (§10.5): up to prefetchMax, here 2 × the stripe
+	/* Readahead window (§11.5): up to prefetchMax, here 2 × the stripe
 	 * width (all disks × block size), at least 4 blocks, at most
 	 * 256 MiB; super_setup_bdi leaves it at 0. Each block is one disk
 	 * read, blocks are read in parallel (tess_readahead). */

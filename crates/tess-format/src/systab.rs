@@ -1,4 +1,4 @@
-//! System file record tables (Appendix I).
+//! System file record tables (§7.4).
 //!
 //! Every system-table block is a metadata block whose payload is
 //! `count: u32, _pad: u32, records[count]`; records never cross blocks.
@@ -195,8 +195,8 @@ impl Fixed for JournalSlot {
     }
 }
 
-/// One fileset (Appendix I.4, POC layout): a directory subtree with its
-/// own id, usage and limits (§15.2). Fileset 0 is the root directory.
+/// One fileset (§7.4): a directory subtree with its
+/// own id, usage and limits (§16.2). Fileset 0 is the root directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FilesetEntry {
     pub id: u32,
@@ -255,7 +255,7 @@ pub mod snap_state {
     pub const DELETING: u8 = 2;
 }
 
-/// One snapshot (Appendix I.5, POC layout, §15.1): read-only image of the
+/// One snapshot (§7.4, §16.1): read-only image of the
 /// whole file system at `created_ns`. Its shadow inode file is system
 /// inode `SNAP_BASE + slot`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,4 +1,4 @@
-//! Policy rules (§18): a small SQL-like language for placement at create
+//! Policy rules (§17): a small SQL-like language for placement at create
 //! (`SET POOL`), migration between pools (`MIGRATE`), deletion (`DELETE`)
 //! and listing (`LIST`).
 //!

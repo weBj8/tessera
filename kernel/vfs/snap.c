@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Snapshots in the namespace (§15.1): `<mount>/.snapshots/<name>/...` is
+ * Snapshots in the namespace (§16.1): `<mount>/.snapshots/<name>/...` is
  * the file system as it was when snapshot <name> was taken, read-only.
  *
  * `.snapshots` is a synthetic directory (inode TESS_SNAPDIR_INO) found by

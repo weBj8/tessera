@@ -1,5 +1,5 @@
-//! Message catalog (Appendix B): `(service, op, kind)` → body type, plus the
-//! trailing TLV extension area (§11.2).
+//! Message catalog (§13): `(service, op, kind)` → body type, plus the
+//! trailing TLV extension area (§13.2).
 //!
 //! A body is the message encoding followed by an extension area:
 //! zero or more `{ type: u16, len: u16, value: [u8; len] }` records up to the
@@ -7,7 +7,7 @@
 //! that does not know a critical type rejects the message
 //! ([`WireError::CriticalExt`]); unknown non-critical types are skipped. New
 //! optional fields are added as extensions, so old receivers keep working
-//! within one protocol major version (§19.6).
+//! within one protocol major version (§19).
 
 use alloc::vec::Vec;
 

@@ -7,7 +7,7 @@
 )]
 
 //! Several nodes share one file system through per-unit metadata tokens
-//! (§8.1.1): an in-memory token server grants and revokes keys exactly as
+//! (§9.1): an in-memory token server grants and revokes keys exactly as
 //! the kernel does (sync, checkpoint, drop), and a model checks that every
 //! node always sees the same namespace, across crashes and recovery.
 
@@ -1017,7 +1017,7 @@ fn add_disk_while_mounted() {
 }
 
 /// A metadata disk in the descriptor set emptied and removed while two
-/// nodes mount the file system and one keeps working (§19.3): the other
+/// nodes mount the file system and one keeps working (§18.2): the other
 /// node's journal moves too (it re-reads where its journal is when the
 /// barrier comes back), its crash is recovered from where the journal is
 /// now, and with the old disk gone everything is there and fsck is clean.
@@ -1106,7 +1106,7 @@ fn remove_a_metadata_disk_while_mounted() {
     assert!(r.clean(), "{:?}", r.problems);
 }
 
-/// A mount that withdraws after a metadata I/O error (§E.4, G32): its
+/// A mount that withdraws after a metadata I/O error (§15.5): its
 /// cached metadata (dirty too) goes and every later change fails; another
 /// node replays its journal and gets its tokens. What it committed is
 /// there, what it had not committed is lost (as in a crash), and the
@@ -1143,7 +1143,7 @@ fn a_withdrawn_mount_is_recovered_by_another_node() {
     assert!(r.clean(), "{:?}", r.problems);
 }
 
-/// A disk added right after another node held the barrier (§19.3): the
+/// A disk added right after another node held the barrier (§18.2): the
 /// adder re-reads its geometry when the barrier comes back, in the middle
 /// of the add, while its disk table does not have the new disk yet (the
 /// VM copies step got EINVAL there).

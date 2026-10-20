@@ -1,5 +1,5 @@
 //! Namespace operations beyond create/unlink: rename, hard links and
-//! symbolic links (§D.2, §D.5).
+//! symbolic links (§11.2, §11.2).
 
 use alloc::vec::Vec;
 
@@ -61,7 +61,7 @@ impl Ctx<'_> {
     }
 
     /// `Inval` if `dir` is `ancestor` or lies below it. Walks the parent
-    /// hints up to the root (§D.5); the metadata token excludes concurrent
+    /// hints up to the root (§11.2); the metadata token excludes concurrent
     /// renames that could make the walk race.
     fn check_not_below(&mut self, dir: u64, ancestor: u64) -> Result<(), FsError> {
         let mut p = dir;
@@ -94,7 +94,7 @@ impl Ctx<'_> {
     ) -> Result<Renamed, FsError> {
         let sd = self.dir_inode(sdir)?;
         let dd = self.dir_inode(ddir)?;
-        // Names never move across filesets (§15.2).
+        // Names never move across filesets (§16.2).
         if sd.fileset != dd.fileset {
             return Err(FsError::Xdev);
         }
@@ -290,7 +290,7 @@ impl Fs {
 
     /// Create the symbolic link `name` in `dir` pointing to `target`.
     /// Short targets live in the inode tail; longer ones in a data block
-    /// written before the transaction commits (§D.2).
+    /// written before the transaction commits (§11.2).
     pub fn symlink(
         &mut self,
         dir: u64,

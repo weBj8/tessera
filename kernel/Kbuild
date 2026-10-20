@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# tessera.ko = C glue + tess-kabi static library (§10.1, §E.3).
+# tessera.ko = C glue + tess-kabi static library (§11.1, §1.5).
 
 obj-m := tessera.o
 tessera-y := main.o net/tcp.o net/call.o ctl/genl.o blk/disk.o vfs/super.o \

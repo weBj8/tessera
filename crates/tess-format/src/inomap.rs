@@ -1,4 +1,4 @@
-//! Inode allocation map blocks (Appendix I.8).
+//! Inode allocation map blocks (§7.5).
 //!
 //! The inode alloc map (inode 13) is split into `InoRegion`s of
 //! [`INOS_PER_REGION`] inodes. Region `r` is stored as one `InoAlloc`

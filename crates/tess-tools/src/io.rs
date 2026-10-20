@@ -73,7 +73,7 @@ impl DiskSet<'_> {
             .ok_or_else(|| invalid(format!("no disk {i}")))
     }
 
-    /// Read `b` from the first copy that can be read (§10.6).
+    /// Read `b` from the first copy that can be read (§12).
     fn read_any(&self, loc: Loc, alt: &tess_core::fs::cache::Alts, b: &mut [u8]) -> io::Result<()> {
         let mut last = None;
         for l in std::iter::once(&loc).chain(alt.iter()) {

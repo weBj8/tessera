@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Tokens of a mount (§8): pinning for local operations, acquisition from
- * the token server, and revoke handling (§8.2.3).
+ * Tokens of a mount (§9): pinning for local operations, acquisition from
+ * the token server, and revoke handling (§9.4).
  *
  * Two kinds of token are used. Metadata tokens cover metadata cache
- * units (§8.1.1): an inode record unit, the blocks owned by an inode
+ * units (§9.1): an inode record unit, the blocks owned by an inode
  * (directory and indirect blocks), an allocation region, an inode
  * allocation region, the journal table. The core asks for them while it
  * runs an operation (TESS_NEED_TOK): TESS_RUN then drops the mount lock,
@@ -88,7 +88,7 @@ static void tok_install_extras(struct tess_sb *s, struct tess_tok_extra *x)
 					  x->mode[i], x->seq[i]);
 }
 
-/* Tokens of the next creates asked for with one (§8.2). */
+/* Tokens of the next creates asked for with one (§9.3). */
 #define TESS_TOK_PREFETCH 60
 
 int tess_tok_get_with(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
@@ -451,7 +451,7 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 		 * never reverts their changes. Ending the revoke drops the
 		 * units of the key from the cache. */
 		/* The barrier's next holder may change anything: every
-		 * holder commits and checkpoints (§19.3). */
+		 * holder commits and checkpoints (§18.2). */
 		if (held == TESS_MODE_XW ||
 		    (q->key_type == TESS_KEY_META && held != TESS_MODE_NL)) {
 			err = TESS_RUN(s, tess_fs_sync(s->fs));

@@ -4,9 +4,8 @@ How to run a Tessera cluster with this build: installing it, forming the
 cluster, adding disks and file systems, and the everyday and emergency
 procedures. The design behind each step is in
 [tessera-architecture.md](tessera-architecture.md) (§ numbers); every
-setting is in [configuration.md](configuration.md). Where this build is
-still simpler than the design, the gap's ID from [poc-gaps.md](poc-gaps.md)
-is given.
+setting is in [configuration.md](configuration.md). Each command names the
+IBM Storage Scale command it corresponds to.
 
 All `tess` commands run as root on a cluster node and talk to that node's
 `tesserad` (`/run/tessera/tesserad.sock`). Commands that change the
@@ -20,14 +19,14 @@ system.
 | Term | Meaning |
 | --- | --- |
 | Node | A Linux host running `tesserad` and `tessera.ko`, with a node id and a data network address (§5). |
-| Quorum node | A node that votes in the configuration store (Raft in `tesserad`, §12.2). Use 3 or 5. The store needs a majority of them to change anything. |
+| Quorum node | A node that votes in the configuration store (Raft in `tesserad`, §14.1). Use 3 or 5. The store needs a majority of them to change anything. |
 | Configuration | One replicated document: nodes, NSDs, file systems, parameters, jobs. `tess cluster show` prints it; every change bumps its epoch. |
 | NSD | A labelled disk attached to one node (its server). Other nodes reach it over TCP through that server (§6.1). |
 | Failure group | NSDs that can fail together; by default the id of the node the disk is on (§6.2). |
-| Disk (of a file system) | One NSD. Replication is per block: 1 to 3 copies on disks of different failure groups (§10.6). |
-| Pool | A set of disks of a file system. `system` holds all metadata; other pools hold data only (§9.1). |
+| Disk (of a file system) | One NSD. Replication is per block: 1 to 3 copies on disks of different failure groups (§12). |
+| Pool | A set of disks of a file system. `system` holds all metadata; other pools hold data only (§10.1). |
 | Log slot | One metadata journal per mounting node. A file system needs at least as many slots as nodes that mount it. |
-| Token server | The node that grants the file system's tokens (distributed locks, §8). Another node takes over if it fails. |
+| Token server | The node that grants the file system's tokens (distributed locks, §9). Another node takes over if it fails. |
 
 ## 2. Installing
 
@@ -43,7 +42,7 @@ systemctl enable --now tesserad      # loads the module (modprobe tessera) and s
 `install.sh` puts the programs in `/usr/local/bin`, the module in
 `/lib/modules/$KVER/extra` (then `depmod`) and the unit in
 `/etc/systemd/system`. The module must be built for exactly the running
-kernel. There are no distribution packages yet (G6).
+kernel. There are no distribution packages yet.
 
 Nodes need to reach each other on the data network (TCP 1191, kernel
 transport and NSD traffic) and the admin port (TCP 1192, `tesserad`). Port
@@ -62,7 +61,7 @@ tess cluster key                              # 64 hex digits
 
 `create` makes a 32-byte cluster key (`/var/lib/tessera/cluster.key`). Every
 kernel connection and every admin message between daemons is authenticated
-with it (§20.2; no encryption yet, G7). `--no-auth` creates a cluster
+with it (§20.2; no encryption yet). `--no-auth` creates a cluster
 without a key; don't use it outside tests.
 
 For every other node: install the key on it **first**, then add it from any
@@ -122,7 +121,7 @@ tess fs list
 - `--size 1G` uses only the first 1 GiB of each disk (small test file systems).
 
 The node running `create` formats the disks through its module (remote
-disks over the NSD protocol), so it takes a while on large disks (G47).
+disks over the NSD protocol), so it takes a while on large disks.
 
 Mount on each node:
 
@@ -210,11 +209,11 @@ goes down, a mounted node moves it to another disk (`tessera: descriptor of
 the first set later keeps the file system mountable.
 
 A file system with one copy can't survive the loss of a disk's server:
-its I/O to that disk fails after 30 s of retries (G44).
+its I/O to that disk fails after 30 s of retries.
 
 ## 7. Storage pools and policy
 
-Pools are fixed when the file system is created (up to 16, G52). `system`
+Pools are fixed when the file system is created (up to 16). `system`
 holds the metadata; the others hold data:
 
 ```sh
@@ -227,7 +226,7 @@ A disk spec is `nsd@pool:usage`, with usage `dataAndMetadata`
 (default; `system` only), `metadataOnly` or `dataOnly`. New files go to
 `--default-pool` unless a placement rule says otherwise.
 
-Rules are SQL-like text (§18), stored in the configuration and picked up by
+Rules are SQL-like text (§17), stored in the configuration and picked up by
 every mounted node at once:
 
 ```sh
@@ -248,7 +247,7 @@ tess policy run fs4 /mnt/fs4
 Placement rules (`SET POOL`, with `REPLICATE(n)` for the copies of each
 block, at most the file system's maximum) apply when a file is created. `MIGRATE`,
 `DELETE` and `LIST` rules apply only when `tess policy run` walks the tree
-(one node, single-threaded: G52). Attributes: `NAME`, `PATH_NAME`,
+(one node, single-threaded:). Attributes: `NAME`, `PATH_NAME`,
 `FILE_SIZE`, `KB_ALLOCATED`, `USER_ID`, `GROUP_ID`, `MODE`, `NLINK`,
 `ACCESS_TIME`, `MODIFICATION_TIME`, `CHANGE_TIME`, `CREATION_TIME`,
 `POOL_NAME`, `FILESET_NAME`; functions `DAYS`, `HOURS`, `LENGTH`, `LOWER`,
@@ -277,11 +276,11 @@ tess quota set fs1 --group 100 --bytes 1T
 tess quota report fs1 [--groups | --filesets]
 ```
 
-Limits of 0 mean none; grace periods are 7 days (G51). Space is charged when
+Limits of 0 mean none; grace periods are 7 days. Space is charged when
 a block is allocated, which for buffered writes is at writeback, so a write
-can fail with `EDQUOT` at `fsync` or `close` rather than at `write` (G51).
+can fail with `EDQUOT` at `fsync` or `close` rather than at `write`.
 
-A fileset is a subtree with its own id, usage and limits (§15.2). It starts
+A fileset is a subtree with its own id, usage and limits (§16.2). It starts
 on an empty directory:
 
 ```sh
@@ -302,7 +301,7 @@ across file systems.
 is seen and respected on every other node. Byte-range locks are kept by the
 file system's token server node; `F_GETLK` reports a holder on another node
 with its pid negated. A node that fails loses its locks once its journal is
-recovered. Waiters retry every 20 ms rather than queueing (G48).
+recovered. Waiters retry every 20 ms rather than queueing.
 
 ## 9. Snapshots
 
@@ -313,7 +312,7 @@ tess snapshot list /mnt/fs1
 tess snapshot delete /mnt/fs1 nightly        # frees blocks only it held
 ```
 
-A snapshot covers the whole file system (G57; at most 16). Creating one waits
+A snapshot covers the whole file system (at most 16). Creating one waits
 for every node to commit its changes. Blocks a snapshot holds are not
 charged to quotas.
 
@@ -354,7 +353,7 @@ unmounted.
 
 Jobs run on every node that mounts the file system, in chunks of 16,384
 inodes; chunks of a node that fails are handed out again. One job per file
-system at a time (G54).
+system at a time.
 
 ## 11. Checking a file system
 
@@ -394,7 +393,7 @@ tess cluster set --lease-ms 5000 --failure-ms 8000   # failure_ms must exceed le
 ```
 
 A node whose local disks are seen by other nodes directly (shared LUNs)
-isn't fenced from them: there are no SCSI persistent reservations yet (G50).
+isn't fenced from them: there are no SCSI persistent reservations yet.
 
 ## 13. Losing quorum
 

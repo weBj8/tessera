@@ -1,4 +1,4 @@
-//! Journal writer, mount-time scan and replay (§7.9, §13.2, Appendix H).
+//! Journal writer, mount-time scan and replay (§8, §7.9).
 //!
 //! Each sync writes one commit group: `TxBegin`, one `BlockImage` per dirty
 //! metadata unit, `TxEnd`, in log pages whose last page carries `COMMIT`.
@@ -27,7 +27,7 @@ use super::{FsError, IoReq};
 #[derive(Debug, Clone)]
 pub struct Journal {
     pub slot: u16,
-    /// Blocks of the journal file in logical order, every copy (§10.6:
+    /// Blocks of the journal file in logical order, every copy (§12:
     /// a journal on a file system with metadata copies has them too).
     blocks: Vec<BlockPtr>,
     pages_per_block: u64,
@@ -49,7 +49,7 @@ struct Rec {
 }
 
 impl Journal {
-    /// The journal file's blocks moved (a disk was emptied, §19.3): the
+    /// The journal file's blocks moved (a disk was emptied, §18.2): the
     /// same pages, copied, at new places.
     pub fn set_blocks(&mut self, blocks: Vec<BlockPtr>) {
         if blocks.len() == self.blocks.len() {
@@ -71,7 +71,7 @@ impl Journal {
 
     /// Write an empty commit group after the last one, so that replaying
     /// this journal applies nothing. Needed before other nodes may change
-    /// the metadata this node logged (metadata token given up, §13.2):
+    /// the metadata this node logged (metadata token given up, §8.4):
     /// replaying an older group would revert their changes. Returns no I/O
     /// if the journal is already checkpointed.
     pub fn checkpoint(&mut self, geo: &Geometry) -> Result<Vec<IoReq>, FsError> {
@@ -475,7 +475,7 @@ fn push_flushes(out: &mut Vec<IoReq>) {
         .unwrap_or(&[])
         .iter()
         .flat_map(|r| {
-            // Every copy's disk (§10.6).
+            // Every copy's disk (§12).
             let (loc, alt) = match r {
                 IoReq::Write { loc, alt, .. } | IoReq::Zero { loc, alt, .. } => (Some(*loc), *alt),
                 _ => (None, Alts::NONE),

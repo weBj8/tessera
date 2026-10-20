@@ -1,12 +1,12 @@
 # Tessera
 
-A shared-disk parallel file system for Linux, written in Rust, described in
+A shared-disk parallel file system for Linux: a subset of IBM Storage Scale
+(GPFS) with its concepts and behaviour, written in Rust and C, described in
 [`docs/tessera-architecture.md`](docs/tessera-architecture.md). Every node
 mounts the same POSIX file system through a kernel module (`tessera.ko`, no
-FUSE) and reads and writes the disks directly. Distributed tokens keep the
-nodes coherent; there is no metadata server on the data path. Disks are either
-attached to one node and served to the others over TCP (NSD servers) or seen
-by every node.
+FUSE) and reads and writes every disk, its own directly and the others'
+through their NSD servers. Distributed tokens keep the nodes coherent; there
+is no metadata server. Blocks are replicated over failure groups.
 
 | Document | For |
 | --- | --- |
@@ -14,14 +14,14 @@ by every node.
 | [docs/configuration.md](docs/configuration.md) | The cluster configuration document, every parameter, `tesserad`'s options, ports and files |
 | [docs/development.md](docs/development.md) | Building, testing (unit tests, VM harness, xfstests), conventions and pitfalls for contributors |
 | [docs/benchmarks.md](docs/benchmarks.md) | Benchmark results: tessera against XFS and CephFS on the test VMs, and what limits them |
-| [docs/tessera-architecture.md](docs/tessera-architecture.md) | The full design; section numbers (§) in code, help texts and these documents refer to it |
-| [docs/poc-gaps.md](docs/poc-gaps.md) | Every known difference between this build and the full design, with stable IDs (G2, G7, …) |
-| [docs/production-readiness.md](docs/production-readiness.md) | What 1.0 is (a working, stable, competitive subset of IBM Storage Scale), the GPFS feature map, the TODO list and which gaps 1.0 fixes or accepts |
+| [docs/tessera-architecture.md](docs/tessera-architecture.md) | The design, section by section against IBM Storage Scale; section numbers (§) in code, help texts and these documents refer to it |
 
 ## Status
 
-Version 0.1.0, on the way to v1.0. What works, tested on a three-node cluster
-of VMs (`tests/vm/harness.sh all`):
+Version 0.1.0, on the way to 1.0: a working, stable subset of IBM Storage
+Scale for clusters of virtual machines, at or above CephFS on the benchmarks.
+Tested on a three-node cluster of VMs (`tests/vm/harness.sh all`, chaos
+rounds, the xfstests `generic` quick group):
 
 - one POSIX file system mounted on every node at once, coherent across
   nodes: data, sizes and times, namespace operations (rename, hard links,
@@ -30,21 +30,20 @@ of VMs (`tests/vm/harness.sh all`):
   `fiemap`, `O_DIRECT`, `O_TMPFILE`;
 - per-node metadata journals and node failure recovery: a failed node is
   fenced by its disk lease, a survivor replays its journal and the others
-  carry on (about 18 s at the default timeouts), and the node rejoins;
+  carry on, and the node rejoins;
 - the cluster configuration replicated by Raft in `tesserad` on the quorum
   nodes, an authenticated kernel transport (shared cluster key);
-- GPFS-style replication: one to three copies of each data and metadata
+- replication as in GPFS: one to three copies of each data and metadata
   block on disks of different failure groups (per file for data), a lost
   failure group skipped and repaired by a job when it returns, and a
-  replica compare (scrub); storage pools with placement and migration rules; adding, removing
-  and restriping disks while mounted, as parallel jobs;
-- user, group and fileset quotas; filesets; snapshots under `.snapshots`;
+  replica compare (`tess fs scrub`); storage pools with placement and
+  migration rules; adding, removing and restriping disks while mounted, as
+  parallel jobs;
+- user, group and fileset quotas; dependent filesets; global snapshots;
 - offline `fsck`, Prometheus metrics, rolling upgrades with feature levels.
 
-The xfstests `generic` quick group is the last v1.0 step. RDMA, SCSI-3
-fencing of shared LUNs and large-scale soak tests need hardware the test
-cluster doesn't have. [docs/poc-gaps.md](docs/poc-gaps.md) lists what is
-still simpler than the design.
+What 1.0 leaves out of GPFS (RDMA, shared LUNs, encryption, independent
+filesets, …) is listed in the architecture's non-goals (§2).
 
 ## Layout
 
@@ -53,7 +52,7 @@ still simpler than the design.
 | `crates/tess-format` | On-disk format: structures, encode/decode, CRC32C, validation (`no_std`) |
 | `crates/tess-proto` | Kernel wire protocol: RPC framing and message catalog (`no_std` + alloc) |
 | `crates/tess-wire-derive` | `#[derive(Wire)]` for wire messages |
-| `crates/tess-core` | Everything the module decides, as pure logic (`no_std` + alloc): transport and membership state machines, token client and server, file system operations, block maps, allocation, journal, directories, xattrs, quotas, filesets, snapshots, mirroring, policy, fsck |
+| `crates/tess-core` | Everything the module decides, as pure logic (`no_std` + alloc): transport and membership state machines, token client and server, file system operations, block maps, allocation, journal, directories, xattrs, quotas, filesets, snapshots, replication, policy, fsck |
 | `crates/tess-raft` | Sans-I/O Raft for the configuration store (`no_std` + alloc) |
 | `crates/tess-kabi` | The `extern "C"` boundary between the module's C code and `tess-core`; `kernel/include/tess_kabi.h` is generated from it |
 | `crates/tesserad` | The node daemon: configuration store, membership, failure detection, jobs, metrics, module control over generic netlink |

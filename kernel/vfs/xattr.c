@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Extended attributes and POSIX ACLs (§16). Attributes are stored by the
+ * Extended attributes and POSIX ACLs (§16.4). Attributes are stored by the
  * core under their full name (`user.x`, `system.posix_acl_access`); the
  * handlers here only map VFS calls to it. Reads and writes go through
  * the inode's metadata tokens like any other metadata.
@@ -166,7 +166,7 @@ out:
 	return err ? err : out;
 }
 
-/* ---- POSIX ACLs (§16.2) ------------------------------------------------- */
+/* ---- POSIX ACLs (§16.5) ------------------------------------------------- */
 
 struct posix_acl *tess_get_inode_acl(struct inode *inode, int type, bool rcu)
 {
@@ -247,7 +247,7 @@ int tess_set_acl(struct mnt_idmap *idmap, struct dentry *d,
 }
 
 /*
- * Inherit the parent's default ACL (§16.2): called with the mode about to
+ * Inherit the parent's default ACL (§16.5): called with the mode about to
  * be created; adjusts it and returns the ACLs to store on the new inode.
  */
 int tess_acl_create(struct inode *dir, umode_t *mode,

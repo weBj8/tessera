@@ -1,4 +1,4 @@
-//! Cluster service entry points (§8.2, §11.5): NSD client calls, serving
+//! Cluster service entry points (§9.3, §13.5): NSD client calls, serving
 //! local disks to peers, and token acquire/revoke/relinquish. Results come
 //! back through [`crate::tess_node_pop_action`]. Same locking rules as the
 //! rest of `tess_node`.
@@ -327,7 +327,7 @@ pub unsafe extern "C" fn tess_node_tok_extras(
 }
 
 /// Set (`op` 0) or test (`op` 1) a POSIX lock of `fs_id` at its lock home
-/// (§10.10): bytes `start..=end` of `ino`, `kind` 0 unlock, 1 read,
+/// (§11.9): bytes `start..=end` of `ino`, `kind` 0 unlock, 1 read,
 /// 2 write, for lock owner `owner` (unique on this node) of process `pid`.
 /// Completes with `TESS_ACT_NSD_DONE` for `cookie`: status `-EBUSY` when
 /// a set conflicts; `data` the conflict (`TESS_PLOCK_CONFLICT_LEN` bytes:
@@ -439,7 +439,7 @@ pub unsafe extern "C" fn tess_node_tok_revoke_reply(
     }
 }
 
-/// Refuse a revoke: the mount withdrew (§E.4) and waits for recovery.
+/// Refuse a revoke: the mount withdrew (§15.5) and waits for recovery.
 ///
 /// # Safety
 /// `n` must be live.
@@ -451,7 +451,7 @@ pub unsafe extern "C" fn tess_node_tok_revoke_refuse(n: *mut tess_node, from: u3
     }
 }
 
-/// This node's mount of `fs_id` withdrew after an I/O error (§E.4): ask
+/// This node's mount of `fs_id` withdrew after an I/O error (§15.5): ask
 /// the file system's token server to recover its journal and free its
 /// tokens. Repeat until unmount (idempotent).
 ///

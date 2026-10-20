@@ -27,7 +27,7 @@ disk cap.
 |---|---|
 | `xfs` | XFS on tessera-1's data disk (local file system baseline) |
 | `tess1` | tessera on that disk, mounted on tessera-1 only |
-| `tess3` | tessera striped over the three data disks (no mirror), mounted on all three VMs, each running the test at once; results are sums |
+| `tess3` | tessera striped over the three data disks (one copy), mounted on all three VMs, each running the test at once; results are sums |
 | `ceph1` | CephFS (Ceph 19.2.3 Squid, Ubuntu 24.04, kernel client), one BlueStore OSD on ceph-1's data disk, mounted on ceph-1; monitor, manager and MDS on ceph-1 |
 | `ceph3` | CephFS over three OSDs (pools of one copy, like `tess3`), mounted on all three VMs; one active MDS on ceph-1 |
 

@@ -1,12 +1,12 @@
 //! `extern "C"` boundary between the `tessera.ko` C glue and `tess-core`
-//! (architecture §10.1, §E.3).
+//! (architecture §11.1, §1.5).
 //!
 //! This is the only crate in the module with `unsafe`: it turns C
 //! `(ptr, len)` pairs into slices, owns the opaque [`tess_node`] handle and
 //! provides the kernel global allocator and panic handler. Rust never holds
 //! kernel object pointers; connections are integer ids, and all callouts
 //! are returned to C as [`tess_action`]s instead of being called directly,
-//! so the C side keeps full control of locking and sleeping (§E.3 rules
+//! so the C side keeps full control of locking and sleeping (§1.5 rules
 //! 2–4). Every entry point must be called with the caller's per-node lock
 //! held.
 //!
@@ -93,12 +93,12 @@ pub const TESS_KEY_INOALLOC: u32 = 6;
 pub const TESS_KEY_JNLTAB: u32 = 7;
 /// Quota block: `ino` = kind << 32 | logical block.
 pub const TESS_KEY_QUOTA: u32 = 8;
-/// Cluster-wide `flock` of file `ino` (§10.10).
+/// Cluster-wide `flock` of file `ino` (§11.9).
 pub const TESS_KEY_FLOCK: u32 = 9;
 /// File `ino` is open on this node (`RO`, pinned) or is being freed
-/// (`XW`) (§9.3).
+/// (`XW`) (§10.3).
 pub const TESS_KEY_OPEN: u32 = 10;
-/// `FsGlobal` fileset table key (§15.2).
+/// `FsGlobal` fileset table key (§16.2).
 pub const TESS_KEY_FSETTAB: u32 = 11;
 /// Token modes.
 pub const TESS_MODE_NL: u32 = 0;
@@ -287,7 +287,7 @@ pub unsafe extern "C" fn tess_node_free(n: *mut tess_node) {
     }
 }
 
-/// Install a Wire-encoded [`Membership`] (`SET_MEMBERSHIP`, §12.7).
+/// Install a Wire-encoded [`Membership`] (`SET_MEMBERSHIP`, §14.3).
 ///
 /// # Safety
 /// `n` as for [`tess_node_free`] but still live; `blob` readable for `len`.
@@ -347,7 +347,7 @@ pub unsafe extern "C" fn tess_node_recovered(n: *mut tess_node, fs_id: *const u8
 }
 
 /// Whether `node_id` is a member of the current view (NSD-server fencing,
-/// §12.6).
+/// §14.5).
 ///
 /// # Safety
 /// `n` must be live.

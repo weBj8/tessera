@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Daemon–module control channel (§12.8): generic netlink family
+ * Daemon–module control channel (§14.6): generic netlink family
  * "tessera". Each command carries one TESS_A_BLOB attribute with a
  * Wire-encoded body from tess-proto::ctl; the C side never parses it.
  * Commands need CAP_SYS_ADMIN in the initial user namespace.
@@ -169,7 +169,7 @@ static int tess_job_step_cmd(struct sk_buff *skb, struct genl_info *info)
 }
 
 /*
- * Change a disk's state (§19.3) on a file system mounted here: under the
+ * Change a disk's state (§18.2) on a file system mounted here: under the
  * barrier token in XW, so every node re-reads the disk table first.
  */
 static int tess_disk_state_cmd(struct sk_buff *skb, struct genl_info *info)
@@ -208,7 +208,7 @@ static int tess_disk_state_cmd(struct sk_buff *skb, struct genl_info *info)
 }
 
 /*
- * Filesets (§15.2) of a file system mounted here, named by a path in it.
+ * Filesets (§16.2) of a file system mounted here, named by a path in it.
  * Creating one turns the empty directory `path` into its root.
  */
 static int tess_fileset_cmd(struct sk_buff *skb, struct genl_info *info)
@@ -267,7 +267,7 @@ free:
 	return err;
 }
 
-/* Snapshots (§15.1) of the file system mounted at a path. */
+/* Snapshots (§16.1) of the file system mounted at a path. */
 static int tess_snapshot_cmd(struct sk_buff *skb, struct genl_info *info)
 {
 	struct nlattr *a = info->attrs[TESS_A_BLOB];
@@ -310,7 +310,7 @@ free:
 	return err;
 }
 
-/* Scrub a file system mounted here (§19.7). */
+/* Scrub a file system mounted here (§18.5). */
 static int tess_scrub_cmd(struct sk_buff *skb, struct genl_info *info)
 {
 	struct nlattr *a = info->attrs[TESS_A_BLOB];
@@ -355,7 +355,7 @@ static int tess_scrub_cmd(struct sk_buff *skb, struct genl_info *info)
 }
 
 /*
- * Offline check (§19.7) through this node's disk access paths: a private
+ * Offline check (§18.5) through this node's disk access paths: a private
  * handle of the prepared file system, refused while any other log slot is
  * in use (mounted somewhere). Synchronous.
  */
@@ -452,7 +452,7 @@ free:
 	return err;
 }
 
-/* Quota limits and usage (§17) through a mount of the file system here. */
+/* Quota limits and usage (§16.3) through a mount of the file system here. */
 static int tess_quota_cmd(struct sk_buff *skb, struct genl_info *info)
 {
 	struct nlattr *a = info->attrs[TESS_A_BLOB];
@@ -505,7 +505,7 @@ out:
 
 /*
  * Storage pool of a file, pool space, or moving a file's data to another
- * pool (§9.1, §18.4). The file is named by path; its file system must be
+ * pool (§10.1, §17.3). The file is named by path; its file system must be
  * mounted here.
  */
 static int tess_pool_cmd(struct sk_buff *skb, struct genl_info *info)
@@ -599,11 +599,11 @@ put:
 }
 
 /*
- * Add a disk to a file system unmounted everywhere (§19.4): like fsck,
+ * Add a disk to a file system unmounted everywhere (§18): like fsck,
  * mount it alone (slot clean everywhere), extend it, unmount.
  */
 /*
- * Add a disk to a file system mounted here (§19.3): the other nodes may
+ * Add a disk to a file system mounted here (§18.2): the other nodes may
  * have it mounted too. The new disk is opened on this mount, the core
  * extends the file system under the barrier token in XW (every node
  * syncs and stops, then re-reads the disk table and opens the disk once

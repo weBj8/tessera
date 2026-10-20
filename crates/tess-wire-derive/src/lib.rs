@@ -1,5 +1,5 @@
 //! `#[derive(Wire)]`: field-by-field little-endian encode/decode for
-//! Tessera wire messages (architecture §11.2, Appendix B).
+//! Tessera wire messages (architecture §13.2, §13).
 //!
 //! - Structs (named, tuple or unit): fields in declaration order.
 //! - Enums: a `u8` tag followed by the variant's fields. The tag is the

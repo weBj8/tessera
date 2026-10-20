@@ -79,7 +79,7 @@ impl core::fmt::Display for FormatError {
     }
 }
 
-/// On-disk format version written by this code (§19.6).
+/// On-disk format version written by this code (§19).
 pub const FORMAT_VERSION: u32 = 1;
 
 /// Maximum replicas per block (§7.1).
@@ -89,7 +89,7 @@ pub const MAX_REPL: usize = 3;
 pub const DESC_SLOT_SIZE: u64 = 512 * 1024;
 pub const DESC_AREA_SIZE: u64 = 2 * DESC_SLOT_SIZE;
 
-/// Log page size (§7.9.1).
+/// Log page size (§7.9).
 pub const LOG_PAGE_SIZE: usize = 4096;
 
 /// Well-known system inode numbers (§7.4).

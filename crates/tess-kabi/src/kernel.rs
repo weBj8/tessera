@@ -1,6 +1,6 @@
 //! Kernel runtime for the `no_std` build: global allocator over the C
 //! helpers `tess_kmalloc`/`tess_kfree` and a panic handler that calls
-//! `tess_rust_panic` (which `BUG()`s, §E.3 rules 5–6).
+//! `tess_rust_panic` (which `BUG()`s, §1.5 rules 5–6).
 
 use core::alloc::{GlobalAlloc, Layout};
 

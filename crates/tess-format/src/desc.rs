@@ -1,4 +1,4 @@
-//! File system descriptor (§7.2) and disk table entries (Appendix I.1).
+//! File system descriptor (§7.2) and disk table entries (§7.4).
 //!
 //! A descriptor replica is a 1 MiB area at `data_start` of an NSD in the
 //! descriptor set, with two 512 KiB slots (A at offset 0, B at 512 KiB). Each
@@ -35,7 +35,7 @@ impl FsState {
     }
 }
 
-/// Feature bits (§19.6).
+/// Feature bits (§19).
 pub mod features {
     /// incompat: compact block pointers (maxReplicas 1 or 2). Not yet supported.
     pub const INCOMPAT_COMPACT_PTR: u64 = 1 << 0;
@@ -68,7 +68,7 @@ pub struct FsDescriptor {
     pub sys_sub_shift: u8,
     pub n_disks: u32,
     pub n_regions_meta: u32,
-    /// Inode alloc map regions (Appendix I.8); inode numbers are below
+    /// Inode alloc map regions (§7.5); inode numbers are below
     /// `n_ino_regions × INOS_PER_REGION`.
     pub n_ino_regions: u32,
     pub inode_file_root: BlockPtr,
@@ -505,7 +505,7 @@ u8_enum!(
     Removed = 5
 );
 
-/// Disk table entry (Appendix I.1). 64 bytes.
+/// Disk table entry (§7.4). 64 bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiskEntry {
     pub nsd_id: [u8; 16],

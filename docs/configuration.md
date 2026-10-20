@@ -1,7 +1,7 @@
 # Configuration
 
 Tessera has one configuration for the whole cluster, replicated by the
-configuration store (Raft in `tesserad` on the quorum nodes, §12.2). Every
+configuration store (Raft in `tesserad` on the quorum nodes, §14.1). Every
 change goes through `tess`, which checks it and commits it with
 compare-and-set on the epoch. Don't edit the configuration by hand. Besides
 it, each node has a few local files and `tesserad`'s command-line options.
@@ -57,8 +57,8 @@ peer_timeout_ms = 5000
 | --- | --- | --- |
 | `name` | `tess cluster create NAME` | Cluster name |
 | `id` | `tess cluster create` | Random 128-bit id (32 hex digits) |
-| `epoch` | every change | Membership epoch, bumped on every committed change; modules refuse messages from older epochs (§12.7) |
-| `level` | `tess upgrade commit` | Committed feature level (§19.5). Nodes whose build doesn't support it can't join |
+| `epoch` | every change | Membership epoch, bumped on every committed change; modules refuse messages from older epochs (§14.3) |
+| `level` | `tess upgrade commit` | Committed feature level (§18.4). Nodes whose build doesn't support it can't join |
 
 ### `[[node]]`
 
@@ -68,7 +68,7 @@ peer_timeout_ms = 5000
 | `name` | `tess node add NAME` | Host name: `tesserad` finds its own entry by it (or by `--node`) |
 | `data` | `--data ip[:port]` | Data network endpoint, IPv4, default port 1191: kernel transport and NSD traffic. The module listens only on this address |
 | `quorum` | `--quorum` | A voting member of the configuration store. Use 3 or 5 quorum nodes |
-| `down` | the store's leader | Declared failed (§12.3); left out of the membership until it rejoins |
+| `down` | the store's leader | Declared failed (§14.3); left out of the membership until it rejoins |
 | `incarnation` | the store's leader | Bumped every time the node rejoins after `down` |
 | `admin_port` | (tests) | `tesserad` admin port when it isn't 1192; the admin address is the data address with this port |
 | `version`, `level` | the node's `tesserad` | Build version and feature level it reported when it last started |
@@ -79,10 +79,10 @@ peer_timeout_ms = 5000
 | --- | --- | --- |
 | `name` | `tess nsd create NAME` | NSD name, unique in the cluster |
 | `id` | `tess nsd create` | 128-bit id, also in the disk's label; the module checks it before serving the disk |
-| `server` | the node `nsd create` ran on | The node the disk is attached to; it serves the disk to the others (one server per NSD, G44) |
+| `server` | the node `nsd create` ran on | The node the disk is attached to; it serves the disk to the others (one server per NSD) |
 | `device` | `--device` | Device path on `server`. Use a stable path (`/dev/disk/by-id/…`) |
 | `fg` | `--fg` (default the server's node id) | Failure group (§6.2) |
-| `state` | `tess nsd stop/start`, the store's leader | `up` (omitted), `down` or `recovering` (its copies being repaired, §14.2) |
+| `state` | `tess nsd stop/start`, the store's leader | `up` (omitted), `down` or `recovering` (its copies being repaired, §12.7) |
 
 ### `[[fs]]`
 
@@ -91,11 +91,11 @@ peer_timeout_ms = 5000
 | `name` | `tess fs create NAME` | File system name; `mount -t tessera NAME DIR` |
 | `id` | `tess fs create` | 128-bit id, in every disk's descriptor |
 | `log_slots` | `--slots` (default 8) | Number of metadata journals; at least the number of nodes that mount |
-| `token_server` | `--token-server` (default the lowest node id) | Node running the token server; another node takes over if it fails (§8.3) |
-| `disks` | `--nsd` (repeated), `tess fs add-disk` | Disks in index order. A disk is one NSD name (replication is per block, §10.6), optionally followed by `@pool` and `:dataOnly`, `:metadataOnly` or `:dataAndMetadata` (default) |
-| `pools` | `--pool` (repeated) | Pools after `system`, in id order; at most 15 (G52) |
+| `token_server` | `--token-server` (default the lowest node id) | Node running the token server; another node takes over if it fails (§9.7) |
+| `disks` | `--nsd` (repeated), `tess fs add-disk` | Disks in index order. A disk is one NSD name (replication is per block, §12), optionally followed by `@pool` and `:dataOnly`, `:metadataOnly` or `:dataAndMetadata` (default) |
+| `pools` | `--pool` (repeated) | Pools after `system`, in id order; at most 15 |
 | `default_pool` | `--default-pool` | Pool for new files without a placement rule (default `system`) |
-| `policy` | `tess policy set` | Policy rules (§18), checked when set, picked up at once by every mounted node |
+| `policy` | `tess policy set` | Policy rules (§17), checked when set, picked up at once by every mounted node |
 | `removed` | `tess fs remove-disk` | 1-based indices of removed disks; they keep their place in `disks` and hold nothing |
 
 Fixed at format time in this build: 64 KiB blocks with 2 KiB subblocks,
@@ -107,9 +107,9 @@ Set with `tess cluster set`:
 
 | Key | Option | Default | Meaning |
 | --- | --- | --- | --- |
-| `lease_ms` | `--lease-ms` | 10000 | Disk lease (§12.5): a node may issue disk I/O only this long after it last heard from the store's leader. At least 1000 |
-| `failure_ms` | `--failure-ms` | 25000 | Silence after which the leader declares a node failed (§12.3). At least `lease_ms + 1000`; it must cover the lease plus the longest I/O |
-| `ping_ms` | `--ping-ms` | 1000 | Kernel transport: ping interval of idle peers and reconnect interval (§11.3). 100 to 60000 |
+| `lease_ms` | `--lease-ms` | 10000 | Disk lease (§14.4): a node may issue disk I/O only this long after it last heard from the store's leader. At least 1000 |
+| `failure_ms` | `--failure-ms` | 25000 | Silence after which the leader declares a node failed (§14.3). At least `lease_ms + 1000`; it must cover the lease plus the longest I/O |
+| `ping_ms` | `--ping-ms` | 1000 | Kernel transport: ping interval of idle peers and reconnect interval (§13.3). 100 to 60000 |
 | `peer_timeout_ms` | `--peer-timeout-ms` | 5000 | Kernel transport: a peer silent this long is treated as down and calls to it fail, so nobody waits on a frozen node. At least `2 × ping_ms` |
 
 A node failure stops the survivors' operations that need the failed node's
@@ -150,7 +150,7 @@ Started by `tesserad.service` after `modprobe tessera`. Options:
 | `--tick-ms` | 100 | Raft tick; the election timeout is 10 to 20 ticks |
 | `--metrics-port` | 9273 | Prometheus endpoint, `0` turns it off |
 | `--metrics-addr` | `0.0.0.0` | Address the metrics endpoint listens on |
-| `--metrics-token-file` | none | File whose first line is a bearer token: scrapes without `Authorization: Bearer TOKEN` get `401`. Without it anyone who reaches the port may scrape (G53) |
+| `--metrics-token-file` | none | File whose first line is a bearer token: scrapes without `Authorization: Bearer TOKEN` get `401`. Without it anyone who reaches the port may scrape |
 | `--no-module` | off | Don't drive the kernel module (configuration store only; tests) |
 
 `tess` takes `--socket` and `--state-dir` too, for a daemon started with
@@ -178,8 +178,8 @@ removed (`tess node remove`) and added again.
 
 | Port | Protocol | Between | Use |
 | --- | --- | --- | --- |
-| 1191 | TCP | modules | Kernel transport: tokens, NSD I/O, recovery. Authenticated with the cluster key, not encrypted (G7) |
-| 1192 | TCP | daemons | Configuration store (Raft) and forwarded `tess` requests. Authenticated with the cluster key, not encrypted (G7) |
+| 1191 | TCP | modules | Kernel transport: tokens, NSD I/O, recovery. Authenticated with the cluster key, not encrypted |
+| 1192 | TCP | daemons | Configuration store (Raft) and forwarded `tess` requests. Authenticated with the cluster key, not encrypted |
 | 9273 | HTTP | scraper → daemon | `/metrics`, Prometheus text format; a bearer token with `--metrics-token-file`, no TLS |
 
 ## Metrics

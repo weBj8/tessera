@@ -1,4 +1,4 @@
-//! File system entry points (§10.2): mount preparation, the mounted
+//! File system entry points (§11.2): mount preparation, the mounted
 //! [`Fs`] handle, its I/O queue and the VFS operations.
 //!
 //! Every operation returns 0, [`TESS_NEED_IO`] or a negated errno. On
@@ -95,7 +95,7 @@ pub struct tess_fs {
     data_end: Vec<u64>,
     /// Set for a handle that formats instead of mounting.
     mkfs: Option<MkfsJob>,
-    /// This node's tokens of the file system (§8.2).
+    /// This node's tokens of the file system (§9.3).
     tok: TokClient,
     held: Vec<u8>,
     /// Replays a failed node's log slot instead of mounting.
@@ -111,7 +111,7 @@ pub struct tess_fs {
     /// Set for a handle that adds its last disk.
     add: Option<AddJob>,
     /// POSIX locks this mount holds (node 0 = this node), reported to a
-    /// new lock home (§10.10).
+    /// new lock home (§11.9).
     plocks: tess_core::plock::PlockTable,
 }
 
@@ -150,14 +150,14 @@ pub struct tess_io {
     /// Source of a `TESS_IO_COPY`.
     pub src_disk: u32,
     pub src_off: u64,
-    /// The other copies of `disk`/`off` (§10.6; disk 0: none): written
+    /// The other copies of `disk`/`off` (§12; disk 0: none): written
     /// too, read if the first cannot be.
     pub alt: [tess_copy; 2],
     /// The other copies of the source of a `TESS_IO_COPY`.
     pub src_alt: [tess_copy; 2],
 }
 
-/// One copy of a block (§10.6): disk 0 for none.
+/// One copy of a block (§12): disk 0 for none.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 #[allow(non_camel_case_types)]
@@ -340,7 +340,7 @@ fn cts(t: Ts) -> tess_ts {
     }
 }
 
-/// Inode numbers of snapshot files (§15.1): `snapshot id << 48 | ino`.
+/// Inode numbers of snapshot files (§16.1): `snapshot id << 48 | ino`.
 /// An id names one snapshot forever (slots are reused), so a cached
 /// inode of a deleted snapshot goes stale.
 pub const TESS_SNAP_SHIFT: u32 = 48;
@@ -445,7 +445,7 @@ pub unsafe extern "C" fn tess_node_mount_prepare(
 }
 
 /// A new [`MountPrepare`] (Wire-encoded) arrived: if it is for this mount's
-/// file system, install its policy (§18.3) and take its disks. Returns
+/// file system, install its policy (§17.2) and take its disks. Returns
 /// 1 if disks were added, `TESS_PREP_MEMBERS` set if copies changed.
 ///
 /// # Safety
@@ -466,7 +466,7 @@ pub unsafe extern "C" fn tess_fs_prepare_changed(
     if p.fs_id != f.prep.fs_id {
         return 0;
     }
-    // Disks added while mounted (§19.3): the C glue opens them, then
+    // Disks added while mounted (§18.2): the C glue opens them, then
     // `tess_fs_disk_join`.
     let mut grown = i32::from(extend_disks(f, &p));
     // Copies added to or dropped from disks (`tess fs set-copies`): the C
@@ -561,7 +561,7 @@ fn extend_disks(f: &mut tess_fs, p: &MountPrepare) -> bool {
     true
 }
 
-/// Start adding a disk to the file system this handle mounts (§19.3):
+/// Start adding a disk to the file system this handle mounts (§18.2):
 /// take the disks of the request's prepare (the new disk last) and the
 /// add job, so the new disk's label is checked as one being added. Then
 /// the C glue opens the disk, runs [`tess_fs_add_disk`] under the
@@ -705,7 +705,7 @@ pub unsafe extern "C" fn tess_node_has_slot(
 }
 
 /// Create a handle that replays the log slot of failed node `failed` in
-/// the prepared file system `fs_id` (§13.2): open and verify its disks
+/// the prepared file system `fs_id` (§8.4): open and verify its disks
 /// like a mount, then drive [`tess_fs_mount`] to completion. NULL if the
 /// file system is not prepared or `failed` owns no log slot.
 ///
@@ -951,7 +951,7 @@ pub unsafe extern "C" fn tess_fs_mkfs(f: *mut tess_fs) -> i32 {
     let r = &job.req;
     let mut p = MkfsParams::new(r.fs_id, &r.fs_name.0, r.hash_salt, r.log_slots, r.now_ns);
     p.journal_bytes = r.journal_bytes;
-    // Block copies in the block map (§10.6).
+    // Block copies in the block map (§12).
     p.repl_meta = r.meta_copies.max(1);
     p.max_repl_meta = r.max_meta_copies.max(p.repl_meta);
     p.repl_data = r.data_copies.max(1);
@@ -1326,9 +1326,9 @@ pub unsafe extern "C" fn tess_fs_mount(f: *mut tess_fs, now: tess_ts) -> i32 {
             .filter(|d| d.member == 0 && d.index != skip)
             .zip(&f.data_start)
         {
-            // A removed disk is never read (§19.3). A disk that is down
+            // A removed disk is never read (§18.2). A disk that is down
             // (every member) is not opened: its block copies are read
-            // elsewhere (§10.6); its data area starts where every NSD
+            // elsewhere (§12); its data area starts where every NSD
             // label puts it, so its copies' locations stay right.
             let removed = d.state == tess_proto::ctl::disk_state::REMOVED;
             let down = f
@@ -1887,16 +1887,16 @@ const _: () = assert!(
         && TESS_JOB_MIGRATE == tess_proto::ctl::job_kind::MIGRATE as u32
 );
 
-/// Replication (§14.1): `arg` 0: each file's own copies (`tess fs
+/// Replication (§12.1): `arg` 0: each file's own copies (`tess fs
 /// restripe --replicate`); else every file gets `arg` copies first.
 pub const TESS_JOB_REPLICATE: u32 = 3;
 /// `TESS_JOB_REPAIR` argument bit: rewrite every copy on the disk, not
 /// only the stale ones (a node failed while it was down).
 pub const TESS_REPAIR_ALL: u32 = 1 << 31;
 const _: () = assert!(TESS_REPAIR_ALL == tess_proto::ctl::REPAIR_ALL);
-/// Rewrite the copies on disk `arg` from the others (§14.2).
+/// Rewrite the copies on disk `arg` from the others (§12.7).
 pub const TESS_JOB_REPAIR: u32 = 4;
-/// Give every metadata block the metadata copies (§10.6).
+/// Give every metadata block the metadata copies (§12).
 pub const TESS_JOB_REPLICATE_META: u32 = 5;
 const _: () = assert!(TESS_JOB_REPLICATE_META == tess_proto::ctl::job_kind::REPLICATE_META as u32);
 const _: () = assert!(
@@ -1923,7 +1923,7 @@ fn move_sel(kind: u32, arg: u32) -> Option<tess_core::fs::MoveSel> {
 
 /// The copy at `disk`/`off` of the zero or copy write `tess_fs_pop_io`
 /// gave last was skipped (its disk is down) or failed on a recovering
-/// disk: marked stale before the next commit (§14.2).
+/// disk: marked stale before the next commit (§12.7).
 ///
 /// # Safety
 /// `f` must be live.
@@ -1936,7 +1936,7 @@ pub unsafe extern "C" fn tess_fs_missed_copy(f: *mut tess_fs, disk: u32, off: u6
 }
 
 /// A data write to block `logical` of `ino` missed its copy at
-/// `disk`/`off` (§14.2): marked stale before the next commit.
+/// `disk`/`off` (§12.7): marked stale before the next commit.
 ///
 /// # Safety
 /// `f` must be live.
@@ -2241,7 +2241,7 @@ pub struct tess_replica_item {
     pub c: [tess_copy; 3],
 }
 
-/// Blocks of `ino` to compare across their copies (§19.7): with `meta`
+/// Blocks of `ino` to compare across their copies (§18.5): with `meta`
 /// its metadata blocks (needs the barrier: `TESS_NEED_TOK` until held),
 /// else up to `max` data blocks from logical block `from`. At most `cap`
 /// go to `out`; `*n` is how many there are (more than `cap`: call again
@@ -2762,7 +2762,7 @@ pub unsafe extern "C" fn tess_fs_tok_mode(f: *mut tess_fs, key_type: u32, ino: u
     }
 }
 
-/// Check metadata tokens in every operation (shared mounts, §8.1.1).
+/// Check metadata tokens in every operation (shared mounts, §9.1).
 ///
 /// # Safety
 /// `f` must be live.
@@ -2776,7 +2776,7 @@ pub unsafe extern "C" fn tess_fs_set_locking(f: *mut tess_fs, on: bool) {
     }
 }
 
-/// `errors=` mount option (G32): `shutdown` true fails every operation
+/// `errors=` mount option: `shutdown` true fails every operation
 /// after an I/O error; false (the default, `remount-ro`) keeps serving
 /// those that change nothing.
 ///
@@ -2851,7 +2851,7 @@ pub unsafe extern "C" fn tess_fs_tok_used(f: *mut tess_fs) {
 }
 
 /// Answer a new token server's `TokReport` with the tokens this mount
-/// holds (§13.3).
+/// holds (§15.2).
 ///
 /// # Safety
 /// `f` and `n` must be live.
@@ -2872,7 +2872,7 @@ pub unsafe extern "C" fn tess_fs_tok_report(
 }
 
 /// A POSIX lock request of this mount was granted (or a lock cleared):
-/// keep it for reports to a new lock home (§10.10). `kind` and the range
+/// keep it for reports to a new lock home (§11.9). `kind` and the range
 /// as in [`tess_node_plock`].
 ///
 /// # Safety
@@ -3167,7 +3167,7 @@ pub unsafe extern "C" fn tess_fs_checkpoint(f: *mut tess_fs) -> i32 {
     result(f.fs().and_then(Fs::checkpoint), |_| ())
 }
 
-/// The node was expelled (§13.7): the mount fails every further
+/// The node was expelled (§15.5): the mount fails every further
 /// operation, and its tokens are forgotten without being given back (the
 /// token server already recovered them).
 ///
@@ -3184,7 +3184,7 @@ pub unsafe extern "C" fn tess_fs_expel(f: *mut tess_fs) {
     let _ = f.tok.take_all();
 }
 
-/// Withdraw after an I/O error (§E.4, G32): forget every token without
+/// Withdraw after an I/O error (§15.5): forget every token without
 /// giving it back (the token server keeps them until another node
 /// replayed this node's journal) and drop the cached metadata. The mount
 /// stays failed (read-only or shut down).
@@ -3382,7 +3382,7 @@ pub unsafe extern "C" fn tess_fs_dirty_slots(f: *mut tess_fs, n: *mut u32) -> i3
     })
 }
 
-/// Run the consistency check (§19.7); the report is kept for
+/// Run the consistency check (§18.5); the report is kept for
 /// [`tess_fs_fsck_report`].
 ///
 /// # Safety

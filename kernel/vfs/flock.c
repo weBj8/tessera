@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Cluster-wide flock(2) (§10.10). A held lock is a `Flock{ino}` token
+ * Cluster-wide flock(2) (§11.9). A held lock is a `Flock{ino}` token
  * pinned in RO (LOCK_SH) or XW (LOCK_EX) on top of the local VFS flock,
  * which orders the processes of this node. A revoke of a pinned Flock
  * token is answered at once with the mode kept, so another node's
  * request fails with -EBUSY and is retried (blocking) or reported as
  * EWOULDBLOCK (LOCK_NB). An unpinned (released) token is given up like
- * any other. A node that fails loses its locks with its tokens (§13).
+ * any other. A node that fails loses its locks with its tokens (§15).
  *
  * The mode pinned by a file is kept in its flock slot (tess_flock_slot:
  * `struct tess_file` of a regular file, `private_data` of a directory).
@@ -162,12 +162,12 @@ void tess_flock_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 
 /*
  * Cluster-wide POSIX byte-range locks (fcntl F_SETLK/F_SETLKW/F_GETLK and
- * the OFD variants, §10.10). The lock home is the file system's token
+ * the OFD variants, §11.9). The lock home is the file system's token
  * server: it keeps every node's locks with their owners and ranges and
  * refuses conflicting ones. A granted lock is also set in the local VFS
  * lists, so close() and exit release it through this handler. Unlocks go
  * local first, so the local lists never hold a lock the home has not
- * granted. Blocked F_SETLKW waiters retry every FLOCK_RETRY_MS (G48).
+ * granted. Blocked F_SETLKW waiters retry every FLOCK_RETRY_MS.
  * A node that fails loses its locks when its journal is recovered.
  */
 #define TESS_PLOCK_UNLOCK 0

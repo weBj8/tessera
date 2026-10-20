@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Tessera kernel module: shared declarations of the C glue (§10.1).
+ * Tessera kernel module: shared declarations of the C glue (§11.1).
  *
  * Locking: `tm.lock` (a mutex) serialises every call into the Rust core
  * (`struct tess_node`) and protects the connection and call lists. Socket
@@ -48,14 +48,14 @@ struct tess_module {
 	struct list_head calls;		/* struct tess_call, under lock */
 	atomic64_t next_cookie;
 	struct workqueue_struct *svc_wq;	/* NSD serving, revokes */
-	struct workqueue_struct *ra_wq;		/* prefetch reads (§10.5) */
+	struct workqueue_struct *ra_wq;		/* prefetch reads (§11.5) */
 	struct workqueue_struct *wb_wq;		/* parallel writeback */
 	struct rw_semaphore served_sem;	/* served, n_served */
 	struct file **served;		/* disks served to peers */
 	u32 n_served;
 	struct mutex mounts_lock;
 	struct list_head mounts;	/* struct tess_sb, under mounts_lock */
-	/* Disk lease (§12.5): no disk or NSD I/O at or after this time
+	/* Disk lease (§14.4): no disk or NSD I/O at or after this time
 	 * (ktime_get_ns). Set by tesserad with SET_LEASE. */
 	atomic64_t lease_until;
 	/* RPC calls waited for, and those that failed (§21.1). */
@@ -114,7 +114,7 @@ void tess_tcp_close_all(void);	/* caller holds tm.lock */
 /* Wait (bounded) for a valid disk lease; 0 or -EIO. */
 int tess_lease_wait(void);
 void tess_set_lease(u32 valid_ms);
-/* The node was declared failed: fail every mount (§13.7). */
+/* The node was declared failed: fail every mount (§15.5). */
 void tess_expel(void);
 
 /* net/call.c */
@@ -179,7 +179,7 @@ struct tess_member {
 #define TESS_MAX_DISKS_MOUNTED 256
 
 /* A disk of the file system: one NSD (TESS_MAX_MIRRORS is 1; block
- * copies replicate, §10.6). */
+ * copies replicate, §12). */
 struct tess_disk {
 	u32 index;
 	u32 n;
@@ -187,7 +187,7 @@ struct tess_disk {
 	struct tess_member m[TESS_MAX_MIRRORS];
 };
 
-/* Prefetch reads in flight per node (prefetchThreads, §10.5). */
+/* Prefetch reads in flight per node (prefetchThreads, §11.5). */
 #define TESS_PREFETCH_THREADS 64
 
 /* Counters of one mount (§21.1); updated with atomic64 ops. */
@@ -199,7 +199,7 @@ struct tess_mount_counters {
 
 /*
  * Per-mount state. `lock` serialises every call into the Rust `tess_fs`
- * and the execution of the I/O it queues (§E.3 rule 3).
+ * and the execution of the I/O it queues (§1.5 rule 3).
  */
 /* Bounce buffers a mount keeps (tess_buf_get). */
 #define TESS_BUF_POOL 16
@@ -233,12 +233,12 @@ struct tess_sb {
 	atomic_long_t meta_gen;
 	/* The node was expelled: every operation fails with -EIO. */
 	bool expelled;
-	/* Withdrawn after a metadata I/O error (§E.4, G32): tokens forgotten,
+	/* Withdrawn after a metadata I/O error (§15.5): tokens forgotten,
 	 * the token server has another node replay this node's journal. */
 	bool withdrawn;
 	struct delayed_work withdraw_work;
-	bool errors_shutdown;		/* errors=shutdown (G32) */
-	bool read_first;		/* readReplicaPolicy=first (§10.6) */
+	bool errors_shutdown;		/* errors=shutdown */
+	bool read_first;		/* readReplicaPolicy=first (§12) */
 	/* Token requests to the server in flight (a revoke of a key this
 	 * node does not hold says whether it may still get it). */
 	atomic_t tok_inflight;
@@ -272,7 +272,7 @@ struct tess_inode {
 };
 
 /*
- * Access pattern of one open regular file (§10.5): the last accesses
+ * Access pattern of one open regular file (§11.5): the last accesses
  * (offset, length), classified on each read.
  */
 #define TESS_PAT_HIST 8
@@ -300,7 +300,7 @@ static inline uintptr_t *tess_flock_slot(struct file *file)
 }
 
 /*
- * Hinted prefetch (§10.5): `ioctl(fd, TESS_IOC_PREFETCH, &p)` reads the
+ * Hinted prefetch (§11.5): `ioctl(fd, TESS_IOC_PREFETCH, &p)` reads the
  * given ranges of a regular file ahead, in parallel.
  */
 #define TESS_PREFETCH_RANGES 16
@@ -399,7 +399,7 @@ static inline struct tess_ts tess_now(void)
 	return (struct tess_ts){ .sec = t.tv_sec, .nsec = t.tv_nsec };
 }
 
-/* vfs/tok.c: tokens of a mount (§8). Get/put pin a token in at least
+/* vfs/tok.c: tokens of a mount (§9). Get/put pin a token in at least
  * `mode`, acquiring it first; no lock may be held. */
 /* Milliseconds for token hold windows (never 0). */
 static inline u64 tess_now_ms(void)
@@ -421,7 +421,7 @@ void tess_tok_put_mode(struct tess_sb *s, u32 key_type, u64 ino, u32 mode);
 int tess_pin_held(struct tess_sb *s, u32 kt, u64 ino, u32 mode, bool wait);
 /* A new MOUNT_PREPARE: live mounts of its file system take its policy. */
 void tess_prepare_changed(const void *blob, size_t len);
-/* Snapshots in the namespace (vfs/snap.c, §15.1). */
+/* Snapshots in the namespace (vfs/snap.c, §16.1). */
 bool tess_is_snap_ino(u64 ino);
 bool tess_is_snapdir_ino(u64 ino);
 bool tess_is_snapdir(struct inode *dir, struct dentry *d);
@@ -430,7 +430,7 @@ int tess_snapdir_revalidate(struct inode *dir, const struct qstr *name,
 struct dentry *tess_snapdir_lookup(struct inode *dir, struct dentry *d);
 int tess_snapshot_op(struct tess_sb *s, u32 op, const u8 *name, size_t len,
 		     u8 *out, size_t cap, u32 *n);
-/* Free orphans nobody has open (mount, §9.3). */
+/* Free orphans nobody has open (mount, §10.3). */
 void tess_reclaim_orphans(struct tess_sb *s);
 /* Metadata token pinned and the mount locked, or an error. */
 /*
@@ -493,7 +493,7 @@ int tess_bdev_rw(struct block_device *bdev, u64 off, void *buf, size_t len,
 		 bool write);
 int tess_disks_open(struct tess_sb *s);
 int tess_disks_grow(struct tess_sb *s);
-/* Copy what differs to member `member` of disk `index` (§14.2). */
+/* Copy what differs to member `member` of disk `index` (§12.7). */
 void tess_disks_close(struct tess_sb *s);
 int tess_loc_rw(struct tess_sb *s, const struct tess_loc *l, void *buf,
 		size_t len, bool write);
@@ -536,11 +536,11 @@ extern const struct address_space_operations tess_aops;
 long tess_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
 int tess_shutdown(struct super_block *sb, u32 flags);
 extern struct file_system_type tess_fs_type;
-/* Move a regular file's data to pool `pool` (§18.4). */
+/* Move a regular file's data to pool `pool` (§17.3). */
 int tess_migrate(struct inode *inode, u32 pool, u64 *moved);
-/* Move a regular file's data blocks (`kind` as a JobStep, §19.3). */
+/* Move a regular file's data blocks (`kind` as a JobStep, §18.2). */
 int tess_move(struct inode *inode, u32 kind, u32 arg, u64 *moved);
-/* One chunk of a parallel admin job (§19.3). */
+/* One chunk of a parallel admin job (§18.2). */
 int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 		 u64 *inodes, u64 *moved);
 int tess_fiemap(struct inode *inode, struct fiemap_extent_info *fi, u64 start,

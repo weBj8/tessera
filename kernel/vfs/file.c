@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Regular files (§10.3, §10.4): buffered I/O through the page cache.
+ * Regular files (§11.3, §11.4): buffered I/O through the page cache.
  *
  * Folios are up to one file system block large (large folios) and always
  * lie inside one block. The core maps a logical block to a disk location
  * (allocating on writeback); data I/O then goes straight to the disk
  * without the mount lock held. Readahead reads blocks in parallel on a
- * prefetch workqueue (§10.5).
+ * prefetch workqueue (§11.5).
  *
  * Reads hold the file's range token in RO and writes in XW for the whole
- * system call (§8.4, whole-file ranges in this build). Cached folios are
+ * system call (§9.2, whole-file ranges in this build). Cached folios are
  * valid while the token is held; a revoke writes them back and drops them.
  */
 #include <linux/fiemap.h>
@@ -26,7 +26,7 @@
 #include "../tessera.h"
 
 /*
- * Disk location of file offset `pos` (every copy of its block, §10.6);
+ * Disk location of file offset `pos` (every copy of its block, §12);
  * l->disk == 0 for a hole. `how`: TESS_MAP_READ, TESS_MAP_WRITE (a hole
  * gets a block, zeroed by TESS_RUN before we write into it) or
  * TESS_MAP_WHOLE (the caller writes the whole block: no zeroing;
@@ -94,7 +94,7 @@ static int tess_read_page(struct inode *inode, struct folio *folio)
 
 /*
  * Read `n` folios that are contiguous in the file and lie in one file
- * system block with one disk read through `buf` (G29), then end the
+ * system block with one disk read through `buf`, then end the
  * reads. The block was mapped once by the caller (`l->disk` 0: a hole).
  */
 static void read_batch(struct inode *inode, struct folio **f, int n,
@@ -128,7 +128,7 @@ static void read_batch(struct inode *inode, struct folio **f, int n,
 }
 
 /*
- * One block of readahead, read on the prefetch workqueue (§10.5): the
+ * One block of readahead, read on the prefetch workqueue (§11.5): the
  * folios stay locked until read, so readers wait for them, and eviction
  * and invalidation (a revoke) wait as well.
  */
@@ -190,8 +190,8 @@ static void ra_submit(struct inode *inode, struct folio **f, int n,
 
 /*
  * Readahead: the folios of each file system block are read with one map
- * and one disk I/O (G29), the blocks of a window in parallel on the
- * prefetch workqueue (§10.5). The caller holds the range token (read_iter,
+ * and one disk I/O, the blocks of a window in parallel on the
+ * prefetch workqueue (§11.5). The caller holds the range token (read_iter,
  * fault, fadvise), so the data read is covered by it; a revoke waits for
  * the locked folios before it invalidates them.
  */
@@ -275,7 +275,7 @@ static int tess_write_folio(struct inode *inode, struct folio *folio)
 
 /*
  * Write `n` folios, contiguous in the file and in one file system block,
- * with one map and one disk write through `buf` (G29). When they cover the
+ * with one map and one disk write through `buf`. When they cover the
  * whole block, a new block is not zeroed first:
  * it is written whole and stays unwritten until the write is done, so it
  * goes out once (it went out twice, as zeroes and then the data).
@@ -627,7 +627,7 @@ static void wb_batch(struct inode *inode, struct tess_wb *wb,
 
 /*
  * Writeback: dirty folios of one file system block go out with one disk
- * write (G29), groups of whole blocks mapped together, TESS_WB_PAR blocks
+ * write, groups of whole blocks mapped together, TESS_WB_PAR blocks
  * at once; without memory for the bounce buffer, one folio at a time.
  */
 static int tess_writepages(struct address_space *mapping,
@@ -855,7 +855,7 @@ static ssize_t tess_dio(struct kiocb *iocb, struct iov_iter *it, bool write)
 	return done ? done : err;
 }
 
-/* ---- access patterns and prefetch (§10.5) -------------------------- */
+/* ---- access patterns and prefetch (§11.5) -------------------------- */
 
 /* Records prefetched ahead of a strided reader. */
 #define TESS_STRIDE_AHEAD 16
@@ -887,7 +887,7 @@ static void prefetch_range(struct file *file, loff_t off, loff_t len)
 
 /*
  * Record a buffered read of `len` bytes at `off` and prefetch what its
- * pattern predicts (§10.5). Sequential forward reading is the kernel's
+ * pattern predicts (§11.5). Sequential forward reading is the kernel's
  * readahead (window up to prefetchMax); this adds backward sequential and
  * strided access. Called with the range token held.
  */
@@ -952,7 +952,7 @@ static void tess_pattern_read(struct file *file, loff_t off, size_t len)
 	}
 }
 
-/* Hinted prefetch: TESS_IOC_PREFETCH (§10.5). */
+/* Hinted prefetch: TESS_IOC_PREFETCH (§11.5). */
 long tess_prefetch_ioctl(struct file *file, void __user *arg)
 {
 	struct inode *inode = file_inode(file);
@@ -1118,7 +1118,7 @@ static ssize_t tess_write_iter(struct kiocb *iocb, struct iov_iter *from)
 }
 
 /*
- * Shared mappings (§10.8). A read fault holds the range token in RO while
+ * Shared mappings (§11.7). A read fault holds the range token in RO while
  * it brings the folio into the page cache; a write fault holds it in XW
  * while it dirties the folio. Mapped folios stay valid while the token is
  * cached: a revoke writes them back, which write-protects their PTEs (the
@@ -1204,10 +1204,10 @@ int tess_fsync(struct file *file, loff_t start, loff_t end,
  * disk, then the page cache of the range is dropped.
  */
 /*
- * FALLOC_FL_COLLAPSE_RANGE / INSERT_RANGE (§9.5): whole blocks only. The
+ * FALLOC_FL_COLLAPSE_RANGE / INSERT_RANGE (§10.5): whole blocks only. The
  * blocks past the range move by its length (their pointers, not their
  * data), budgeted per transaction; a crash in the middle leaves the file
- * partly shifted (G28). Called with the range token in XW, the inode
+ * partly shifted. Called with the range token in XW, the inode
  * locked and the mapping's invalidate lock held.
  */
 static int tess_shift_range(struct inode *inode, int mode, loff_t off,
@@ -1481,7 +1481,7 @@ int tess_fiemap(struct inode *inode, struct fiemap_extent_info *fi, u64 start,
 			if (ex[i].unwritten)
 				fl |= FIEMAP_EXTENT_UNWRITTEN;
 			/* Physical address: disk << 48 | byte offset
-			 * (§D.12). */
+			 * (§10.5). */
 			err = fiemap_fill_next_extent(fi, l,
 						      (u64)ex[i].disk << 48 |
 							      ex[i].off,
@@ -1541,7 +1541,7 @@ const struct address_space_operations tess_aops = {
 /*
  * Opening pins the file's Open token in RO until the release: a node
  * that unlinks the last name frees the file only when no node has it
- * open (§9.3); the last node to close it does otherwise.
+ * open (§10.3); the last node to close it does otherwise.
  */
 static int tess_file_open(struct inode *inode, struct file *file)
 {
@@ -1590,7 +1590,7 @@ static int tess_file_release(struct inode *inode, struct file *file)
 #define TESS_MIGRATE_BATCH 16
 
 /*
- * Move a regular file's data blocks (§18.4, §19.3): `kind`/`arg` as a
+ * Move a regular file's data blocks (§17.3, §18.2): `kind`/`arg` as a
  * JobStep (pool migration, emptying a disk, restripe). Under the file's
  * range token in XW with its dirty pages written back, blocks are copied
  * in batches, made durable, then switched over in the block map.
@@ -1689,7 +1689,7 @@ int tess_migrate(struct inode *inode, u32 pool, u64 *moved)
 #define TESS_JOB_BATCH 64
 
 /*
- * One chunk of a parallel admin job (§19.3): move the data of every
+ * One chunk of a parallel admin job (§18.2): move the data of every
  * allocated inode in from..to (orphans too) as `kind` says.
  */
 int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
@@ -1705,9 +1705,9 @@ int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 	if (q->kind == TESS_JOB_REPAIR || q->kind == TESS_JOB_REPLICATE_META ||
 	    q->kind == TESS_JOB_EMPTY_DISK) {
 		/*
-		 * Metadata copies on the disk first (§14.2), every block's
+		 * Metadata copies on the disk first (§12.7), every block's
 		 * metadata copies (REPLICATE_META, arg 0), or every metadata
-		 * copy off the disk (EMPTY_DISK, §19.3): every inode of the
+		 * copy off the disk (EMPTY_DISK, §18.2): every inode of the
 		 * chunk, system ones too, under the barrier (others pause).
 		 */
 		u64 at = q->from_ino, c = 0;
@@ -1818,7 +1818,7 @@ const struct file_operations tess_file_fops = {
 	.splice_write = iter_file_splice_write,
 };
 
-/* ---- replica compare (§19.7, GPFS mmrestripefs --check-conflicting-
+/* ---- replica compare (§18.5, GPFS mmrestripefs --check-conflicting-
  * replicas) ------------------------------------------------------------- */
 
 #define TESS_SCRUB_ITEMS 64
@@ -1934,7 +1934,7 @@ static int scrub_items(struct tess_sb *s, u64 ino, bool meta, u64 from,
 }
 
 /*
- * Compare the copies of every replicated block of the file system (§19.7,
+ * Compare the copies of every replicated block of the file system (§18.5,
  * GPFS `mmrestripefs --check-conflicting-replicas`); `repair` rewrites
  * differing or unreadable copies. Metadata is compared under the barrier
  * (every node has committed and pauses meanwhile), a few seconds at a

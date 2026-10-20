@@ -1,4 +1,4 @@
-//! Daemon ↔ module control payloads (§12.8).
+//! Daemon ↔ module control payloads (§14.6).
 //!
 //! These bodies travel as the `TESS_A_BLOB` attribute of the `tessera`
 //! generic netlink family, encoded with the same [`Wire`](crate::wire::Wire)
@@ -14,7 +14,7 @@ use arbitrary::Arbitrary;
 use crate::types::NodeId;
 use crate::wire::{Bytes, WireError};
 
-/// Upper bound on members in one view (§G limits, cluster size).
+/// Upper bound on members in one view (§22.1 limits, cluster size).
 pub const MAX_MEMBERS: usize = 16_384;
 
 /// Generic netlink family name, version and commands.
@@ -31,10 +31,10 @@ pub mod genl {
     pub const CMD_MKFS: u8 = 4;
     /// `SET_NSDS`: blob = [`super::ServeNsds`].
     pub const CMD_SET_NSDS: u8 = 5;
-    /// `SET_LEASE`: blob = [`super::Lease`] (§12.5).
+    /// `SET_LEASE`: blob = [`super::Lease`] (§14.4).
     pub const CMD_SET_LEASE: u8 = 6;
     /// `EXPEL`: no blob. The node was declared failed: every mount fails
-    /// and its tokens are forgotten (§13.7).
+    /// and its tokens are forgotten (§15.5).
     pub const CMD_EXPEL: u8 = 7;
     // 8 was `RESYNC` (mirror groups, gone).
     /// `FSCK`: blob = [`super::Fsck`], reply blob = [`super::FsckReport`].
@@ -53,7 +53,7 @@ pub mod genl {
     pub const ATTR_BLOB: u16 = 1;
 }
 
-/// Disk lease (§12.5): the node may issue I/O for `valid_ms` from now.
+/// Disk lease (§14.4): the node may issue I/O for `valid_ms` from now.
 #[derive(Wire, Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
 pub struct Lease {
@@ -64,7 +64,7 @@ pub struct Lease {
     pub lease_ms: u32,
 }
 
-/// One data-network endpoint of a member (§11.1, TCP only for now).
+/// One data-network endpoint of a member (§13.1, TCP only for now).
 #[derive(Wire, Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
 pub struct Endpoint {
@@ -78,11 +78,11 @@ pub struct Member {
     pub node: NodeId,
     pub tcp: Endpoint,
     /// Bumped every time the node rejoins after being declared failed: a
-    /// new incarnation holds none of the old one's tokens (§12.7).
+    /// new incarnation holds none of the old one's tokens (§14.3).
     pub incarnation: u32,
 }
 
-/// A membership view pushed by `tesserad` (`SET_MEMBERSHIP`, §12.7).
+/// A membership view pushed by `tesserad` (`SET_MEMBERSHIP`, §14.3).
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
 #[wire(check)]
@@ -97,7 +97,7 @@ pub struct Membership {
     pub auth_key: [u8; 32],
     /// Ping interval of idle peers and dial retry interval, ms (0: 1000).
     pub ping_ms: u32,
-    /// A peer silent this long is down, ms (0: 5000) (§11.3).
+    /// A peer silent this long is down, ms (0: 5000) (§13.3).
     pub peer_timeout_ms: u32,
 }
 
@@ -157,14 +157,14 @@ pub struct NodeStatus {
     pub peers: Vec<PeerStatus>,
     /// The cluster the module joined (zero until the first membership).
     pub cluster_id: [u8; 16],
-    /// File systems this node is the token server of (§13.3).
+    /// File systems this node is the token server of (§15.2).
     pub ts: Vec<TsStatus>,
 }
 
 /// The token server of one file system on this node: a table being
 /// rebuilt waits for the reports of `pending` and the recovery of
 /// `blind`; `recovering` nodes keep their tokens until their journals are
-/// replayed (§13.1).
+/// replayed (§15.1).
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
 pub struct TsStatus {
@@ -190,7 +190,7 @@ pub struct MountMetrics {
     pub token_acquires: u64,
     pub token_acquire_ns: u64,
     pub token_revokes: u64,
-    /// Blocks read ahead by the prefetch workers (§10.5).
+    /// Blocks read ahead by the prefetch workers (§11.5).
     pub prefetch_ios: u64,
     /// Ranges prefetched for a detected pattern (backward, strided) or a
     /// hint (`fadvise`, `TESS_IOC_PREFETCH`).
@@ -220,7 +220,7 @@ pub struct Metrics {
     /// (§6.4): tesserad declares them down.
     pub failing: Vec<[u8; 16]>,
     /// Nodes that did not answer a token revoke within the deadline in
-    /// the last minute (`TokTimeoutReport`, §8.2.3): tesserad has the
+    /// the last minute (`TokTimeoutReport`, §9.4): tesserad has the
     /// cluster declare them failed.
     pub unresponsive: Vec<u32>,
 }
@@ -238,20 +238,18 @@ pub mod disk_state {
     pub const UP: u8 = 0;
     /// Neither read nor written (its server failed); its copies go stale.
     pub const DOWN: u8 = 1;
-    /// Written, not read: being resynchronized from its mirrors.
+    /// Written, not read: its copies are being repaired (§12.7).
     pub const RECOVERING: u8 = 2;
     /// Removed from the file system (`tess fs remove-disk`): holds no
     /// blocks, never opened.
     pub const REMOVED: u8 = 3;
 }
 
-/// Most mirror copies of one disk (§10.6).
+/// NSDs per disk of a file system: one (replication is per block, §12;
+/// `member` is always 0).
 pub const MAX_MIRRORS: u8 = 1;
 
-/// One physical disk (NSD) of a file system and how this node reaches it.
-/// The file system addresses logical disks (`index`); a logical disk is a
-/// mirror group of 1 to [`MAX_MIRRORS`] NSDs (`member` 0 first) that hold
-/// identical copies (§10.6).
+/// The NSD of one disk of a file system and how this node reaches it.
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
 pub struct MountDisk {
@@ -262,13 +260,13 @@ pub struct MountDisk {
     pub dev: Bytes,
     /// NSD server reached through the NSD protocol when `dev` is empty.
     pub server: NodeId,
-    /// Position in the mirror group of `index`.
+    /// Always 0 (one NSD per disk).
     pub member: u8,
     /// [`disk_state`].
     pub state: u8,
 }
 
-/// Prepares a mount (`MOUNT_PREPARE`, §12.8, K.3): everything the module
+/// Prepares a mount (`MOUNT_PREPARE`, §14.6, K.3): everything the module
 /// needs to build the super block when `mount -t tessera <fs_name>` follows.
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
@@ -278,7 +276,7 @@ pub struct MountPrepare {
     pub fs_id: [u8; 16],
     /// The node this request is for.
     pub local: NodeId,
-    /// Token server of this file system (§8.3).
+    /// Token server of this file system (§9.7).
     pub token_server: NodeId,
     /// Journal log slot of this node.
     pub slot: u16,
@@ -289,14 +287,14 @@ pub struct MountPrepare {
     /// each index.
     pub disks: Vec<MountDisk>,
     /// Owner of each log slot (node id, 0 = unused): the token server
-    /// replays the slot of a failed node (§13.1).
+    /// replays the slot of a failed node (§15.1).
     pub slot_nodes: Vec<NodeId>,
-    /// Policy rules (§18, text); placement rules apply at create.
+    /// Policy rules (§17, text); placement rules apply at create.
     pub policy: Bytes,
-    /// Copies of each data block of new files (§14.1); 0: the file
+    /// Copies of each data block of new files (§12.1); 0: the file
     /// system's recorded default.
     pub data_copies: u8,
-    /// Copies of each new metadata block (§10.6, `tess fs set-copies
+    /// Copies of each new metadata block (§12, `tess fs set-copies
     /// --meta`); 0: the default recorded at mkfs.
     pub meta_copies: u8,
     /// Read the first copy that is up, not a local one first
@@ -376,7 +374,7 @@ pub struct MkfsDisk {
     /// Failure group.
     pub fg: u32,
     /// Storage pool (index into [`Mkfs::pools`]) and usage (`DiskUsage`
-    /// as u8, Appendix I.1).
+    /// as u8, §7.4).
     pub pool: u16,
     pub usage: u8,
 }
@@ -384,7 +382,7 @@ pub struct MkfsDisk {
 /// Most storage pools per file system.
 pub const MAX_POOLS: usize = 16;
 
-/// Create a file system (`MKFS`, §19.2). The module writes it through its
+/// Create a file system (`MKFS`, §18). The module writes it through its
 /// own disk access paths, so disks attached to other nodes work as well.
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
@@ -399,11 +397,11 @@ pub struct Mkfs {
     pub log_slots: u32,
     pub journal_bytes: u64,
     pub now_ns: u64,
-    /// Copies of each data block in the block map (§10.6, §14.1): new
+    /// Copies of each data block in the block map (§12, §12.1): new
     /// files' default and the most any file may have (fixed).
     pub data_copies: u8,
     pub max_data_copies: u8,
-    /// Copies of each metadata block (§10.6, GPFS `-m`/`-M`).
+    /// Copies of each metadata block (§12, GPFS `-m`/`-M`).
     pub meta_copies: u8,
     pub max_meta_copies: u8,
     /// Sorted by `(disk.index, disk.member)` as in [`MountPrepare`];
@@ -462,7 +460,7 @@ impl Mkfs {
 }
 
 /// Add the last disk of `prepare` (index `prepare.n_disks()`) to a file
-/// system unmounted everywhere (`ADD_DISK`, §19.4). The module opens
+/// system unmounted everywhere (`ADD_DISK`, §18). The module opens
 /// every disk like a mount, the new one like mkfs (its label must be free
 /// and of `cluster_id`, or with `force` name this file system's new disk
 /// index from an interrupted add), extends the file system and labels it.
@@ -488,10 +486,9 @@ impl AddDisk {
     }
 }
 
-/// Scrub file system `fs_name`, mounted on this node (`SCRUB`, §19.7):
-/// read every used block of every copy, compare mirror copies, and with
-/// `repair` rewrite unreadable or differing copies from the first good
-/// one.
+/// Scrub file system `fs_name`, mounted on this node (`SCRUB`, §18.5):
+/// read every copy of every replicated block and compare them (§12.8),
+/// and with `repair` rewrite unreadable or differing copies.
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
 pub struct Scrub {
@@ -509,7 +506,7 @@ pub struct ScrubDone {
     pub repaired: u64,
 }
 
-/// `JobStep.kind` values (§19.3).
+/// `JobStep.kind` values (§18.2).
 /// Argument bit of a `job_kind::REPAIR` job: every copy on the disk is
 /// rewritten, not only the stale ones.
 pub const REPAIR_ALL: u32 = 1 << 31;
@@ -521,17 +518,17 @@ pub mod job_kind {
     pub const EMPTY_DISK: u8 = 1;
     /// Move every file's data to pool `arg`.
     pub const MIGRATE: u8 = 2;
-    /// Give every block its file's number of copies (§14.1).
+    /// Give every block its file's number of copies (§12.1).
     pub const REPLICATE: u8 = 3;
     /// Rewrite every copy on disk `arg` from another copy (the disk
-    /// missed writes while it was down, §14.2).
+    /// missed writes while it was down, §12.7).
     pub const REPAIR: u8 = 4;
     /// Give every metadata block the file system's metadata copies
     /// (`tess fs set-copies --meta`, GPFS `mmchfs -m` + `mmrestripefs -R`).
     pub const REPLICATE_META: u8 = 5;
 }
 
-/// One chunk of a parallel admin job (`JOB_STEP`, §19.3): process the
+/// One chunk of a parallel admin job (`JOB_STEP`, §18.2): process the
 /// inodes `from_ino..to_ino` of file system `fs_name`, mounted on this
 /// node. Idempotent.
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]
@@ -557,7 +554,7 @@ pub struct JobStepDone {
 }
 
 /// Change the state of disk `index` of file system `fs_name`, mounted on
-/// this node (`DISK_STATE`, §19.3): `status` is a `DiskStatus`.
+/// this node (`DISK_STATE`, §18.2): `status` is a `DiskStatus`.
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
 pub struct DiskState {
@@ -573,7 +570,7 @@ pub struct DiskStateDone {
     pub used_blocks: u64,
 }
 
-/// Check file system `fs_name` (`FSCK`, §19.7). It must be unmounted on
+/// Check file system `fs_name` (`FSCK`, §18.5). It must be unmounted on
 /// every node.
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
@@ -601,7 +598,7 @@ pub struct FsckReport {
     pub orphans: u64,
 }
 
-/// Quota limits of one id (0 = none, §17).
+/// Quota limits of one id (0 = none, §16.3).
 #[derive(Wire, Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
 pub struct QuotaLimits {
@@ -612,7 +609,7 @@ pub struct QuotaLimits {
 }
 
 /// Quota request on file system `fs_name`, mounted on this node
-/// (`QUOTA`, §17): `op` 0 sets `limits` of `(kind, id)`, 1 reads it, 2
+/// (`QUOTA`, §16.3): `op` 0 sets `limits` of `(kind, id)`, 1 reads it, 2
 /// reports every id of `kind`. `kind`: 0 user, 1 group.
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
@@ -642,7 +639,7 @@ pub struct QuotaReply {
     pub entries: Vec<QuotaUsage>,
 }
 
-/// `FilesetReq.op` values (§15.2).
+/// `FilesetReq.op` values (§16.2).
 pub mod fileset_op {
     /// Make the empty directory `path` the root of new fileset `name`.
     pub const CREATE: u8 = 0;
@@ -655,7 +652,7 @@ pub mod fileset_op {
     pub const OF: u8 = 3;
 }
 
-/// A fileset request about a mounted file system (`FILESET`, §15.2).
+/// A fileset request about a mounted file system (`FILESET`, §16.2).
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
 #[wire(check)]
@@ -700,7 +697,7 @@ pub struct FilesetReply {
     pub filesets: Vec<FilesetInfo>,
 }
 
-/// `SnapReq.op` values (§15.1).
+/// `SnapReq.op` values (§16.1).
 pub mod snap_op {
     pub const CREATE: u8 = 0;
     pub const DELETE: u8 = 1;
@@ -708,7 +705,7 @@ pub mod snap_op {
 }
 
 /// A snapshot request about the file system mounted at `path` on this
-/// node (`SNAPSHOT`, §15.1).
+/// node (`SNAPSHOT`, §16.1).
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
 #[wire(check)]
@@ -760,7 +757,7 @@ pub mod pool_op {
     pub const MIGRATE: u8 = 1;
     /// Space of pool `pool` of the file system holding `path`.
     pub const STAT: u8 = 2;
-    /// Give the file `pool` copies of each data block (§14.1, `tess file
+    /// Give the file `pool` copies of each data block (§12.1, `tess file
     /// set-copies`, GPFS `mmchattr -r`): new blocks get them, existing
     /// ones are copied (or their extra copies freed) at once.
     pub const COPIES: u8 = 3;
@@ -770,7 +767,7 @@ pub mod pool_op {
 pub const MAX_POOL_PATH: usize = 4096;
 
 /// A storage pool request about a file of a mounted file system (`POOL`,
-/// §9.1, §18.4).
+/// §10.1, §17.3).
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
 #[wire(check)]
@@ -800,14 +797,14 @@ pub struct PoolReply {
     pub free: u64,
     /// Blocks copied by a migration.
     pub moved: u64,
-    /// Copies of the file's data blocks (§14.1).
+    /// Copies of the file's data blocks (§12.1).
     pub copies: u8,
 }
 
 /// Upper bound on NSDs served by one node.
 pub const MAX_SERVED_NSDS: usize = 1024;
 
-/// One local disk this node serves to others (§11.5).
+/// One local disk this node serves to others (§13.5).
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
 pub struct ServedNsd {

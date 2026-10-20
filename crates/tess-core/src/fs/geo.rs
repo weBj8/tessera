@@ -15,21 +15,21 @@ pub mod sysino {
     pub const DISKTAB: u64 = 3;
     pub const POOLTAB: u64 = 4;
     pub const JNLTAB: u64 = 6;
-    /// Fileset table (§15.2, I.4).
+    /// Fileset table (§16.2, I.4).
     pub const FSETTAB: u64 = 7;
-    /// User and group quota files (§17).
+    /// User and group quota files (§16.3).
     pub const QUOTA_USER: u64 = 8;
     pub const QUOTA_GROUP: u64 = 9;
     /// Fileset quota file (usage and limits per fileset id).
     pub const QUOTA_FILESET: u64 = 10;
-    /// Snapshot table (§15.1, I.5).
+    /// Snapshot table (§16.1, I.5).
     pub const SNAPTAB: u64 = 11;
     /// Shadow inode file of the snapshot in slot `s` is `SNAP_BASE + s`.
     pub const SNAP_BASE: u64 = 16;
     pub const INO_ALLOC: u64 = 13;
     /// Journal of log slot `s` is inode `JOURNAL_BASE + s`.
     pub const JOURNAL_BASE: u64 = 32;
-    /// Alloc map file of pool `p` is inode `ALLOC_MAP + p` (§9.1).
+    /// Alloc map file of pool `p` is inode `ALLOC_MAP + p` (§10.1).
     pub const ALLOC_MAP: u64 = 64;
     /// First inode number handed out to users.
     pub const FIRST_USER: u64 = ALLOC_MAP + super::MAX_POOLS as u64;
@@ -38,14 +38,14 @@ pub mod sysino {
 /// Maximum log slots: journals live in the reserved inode range 32..64.
 pub const MAX_LOG_SLOTS: u32 = (sysino::ALLOC_MAP - sysino::JOURNAL_BASE) as u32;
 
-/// Storage pools per file system (§9.1): pool 0 is `system` (all
+/// Storage pools per file system (§10.1): pool 0 is `system` (all
 /// metadata), the others hold file data only.
 pub const MAX_POOLS: u16 = 16;
 
 /// Snapshots per file system (shadow inode files 16..32).
 pub const MAX_SNAPS: u16 = 16;
 
-/// A snapshot as the core uses it (§15.1).
+/// A snapshot as the core uses it (§16.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snap {
     pub id: u64,
@@ -56,7 +56,7 @@ pub struct Snap {
     pub name: Vec<u8>,
 }
 
-/// What a block is allocated for (§9.1, §18).
+/// What a block is allocated for (§10.1, §17).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Use {
     /// Metadata: disks of the `system` pool that take metadata.
@@ -76,7 +76,7 @@ pub struct Disk {
     pub n_blocks: u64,
     /// Failure group (§6.2): replicas of a block go to different ones.
     pub fg: u32,
-    /// Storage pool (§9.1).
+    /// Storage pool (§10.1).
     pub pool: u16,
     pub usage: tess_format::desc::DiskUsage,
     /// New blocks go only to `Ready` disks (an emptying or removed disk
@@ -107,7 +107,7 @@ impl Disk {
     }
 }
 
-/// A storage pool as the core uses it (Appendix I.2).
+/// A storage pool as the core uses it (§7.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pool {
     pub id: u16,
@@ -134,7 +134,7 @@ pub struct Geometry {
     /// Sorted by index, indices `1..=n`.
     pub disks: Vec<Disk>,
     /// Copies of metadata blocks and default copies of new files' data
-    /// (§10.6, `def_repl_*`), and the most a block may have (`max_repl_*`,
+    /// (§12, `def_repl_*`), and the most a block may have (`max_repl_*`,
     /// fixed at mkfs).
     pub repl_meta: u8,
     pub repl_data: u8,
@@ -143,7 +143,7 @@ pub struct Geometry {
     /// Pools by id (the pool table).
     pub pools: Vec<Pool>,
     /// Snapshot epoch: new blocks get it as their birth (the largest
-    /// snapshot id ever handed out, §15.1).
+    /// snapshot id ever handed out, §16.1).
     pub snap_epoch: u64,
     /// Id of the newest valid snapshot (0: none). Blocks born before it
     /// are shared with it: copied on write, kept when dropped. Inode

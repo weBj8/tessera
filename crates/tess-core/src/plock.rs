@@ -1,5 +1,5 @@
 //! POSIX byte-range locks (`fcntl` `F_SETLK`/`F_GETLK`, OFD locks) of one
-//! file system, kept by its lock home: the token server node (§10.10).
+//! file system, kept by its lock home: the token server node (§11.9).
 //!
 //! Every lock is held by an owner, `(node, owner)`, where `owner` is unique
 //! on its node (the kernel's `fl_owner`). Locks of one owner never overlap

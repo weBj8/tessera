@@ -1,4 +1,4 @@
-//! Quotas (§17): space and inode limits per user and group.
+//! Quotas (§16.3): space and inode limits per user and group.
 //!
 //! Each kind (user, group) has one sparse quota file. It holds two kinds of
 //! records, 64 bytes each, [`PER_BLOCK`] to a metadata block:
@@ -15,7 +15,7 @@
 //! Ledger blocks of a slot are only ever written by the node that owns
 //! the slot: they stay cached in `XW` there and never move. For an id
 //! with limits, a node draws shares of up to [`SHARE_BYTES`] from the limit
-//! record (`XW` on it, briefly) and charges against them locally (§17.2),
+//! record (`XW` on it, briefly) and charges against them locally (§16.3),
 //! so the limit holds across nodes (`granted <= hard`) while nodes rarely
 //! touch the shared record. Freed space returns to the local share; a
 //! share over twice the chunk goes back to the limit record.
@@ -35,7 +35,7 @@ use super::{Ctx, FsError};
 pub mod kind {
     pub const USER: u8 = 0;
     pub const GROUP: u8 = 1;
-    /// Per fileset (§15.2, §17): ids are fileset ids.
+    /// Per fileset (§16.2, §16.3): ids are fileset ids.
     pub const FILESET: u8 = 2;
     pub const ALL: [u8; 3] = [USER, GROUP, FILESET];
 }
@@ -45,7 +45,7 @@ pub const PER_BLOCK: u64 = 512;
 const REC: usize = 64;
 /// Ledger blocks of slot `s` start at `(s + 1) << LEDGER_SHIFT`.
 const LEDGER_SHIFT: u32 = 24;
-/// Share drawn at once (§17.2).
+/// Share drawn at once (§16.3).
 pub const SHARE_BYTES: u64 = 64 << 20;
 pub const SHARE_INODES: u64 = 1024;
 /// Default grace period after a soft limit is exceeded.
@@ -204,7 +204,7 @@ fn settle(
         return Ok(0);
     }
     // Near a hard limit shares shrink to what is needed, and unused shares
-    // go back at once, so one node's leftover never blocks another (§17.2).
+    // go back at once, so one node's leftover never blocks another (§16.3).
     let near = |granted: u64| hard != 0 && hard.saturating_sub(granted) < 4 * chunk;
     if share < 0 {
         let need = (-share) as u64;
@@ -492,7 +492,7 @@ fn limit_pos(id: u32) -> (u64, usize) {
 }
 
 impl Fs {
-    /// Set the limits of `id` (§17.1). The granted total is recomputed
+    /// Set the limits of `id` (§16.3). The granted total is recomputed
     /// from every node's ledger, so the limit holds from now on.
     pub fn set_quota(&mut self, k: u8, id: u32, l: Limits, now: Ts) -> Result<(), FsError> {
         self.ready()?;
@@ -543,7 +543,7 @@ impl Fs {
         })
     }
 
-    /// Every id of `k` with usage or limits (§19.1 `tess quota report`).
+    /// Every id of `k` with usage or limits (§18.1 `tess quota report`).
     /// A missing block does not stop the walk: every read it can see is
     /// queued before it fails with `Need` (one read per retry made a
     /// report over thousands of ids take thousands of retries).
@@ -694,7 +694,7 @@ impl Fs {
     }
 }
 
-/// Keys of quota blocks (§8.1.1): a limit block is shared by every node
+/// Keys of quota blocks (§9.1): a limit block is shared by every node
 /// that charges one of its ids; a ledger block is private to its slot.
 pub(crate) fn quota_key(owner: u64, logical: u64) -> Option<TokenKey> {
     let k = match owner {

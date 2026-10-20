@@ -37,7 +37,7 @@ impl Loc {
     }
 }
 
-/// The other copies of a location (§10.6): up to two, [`Loc::NONE`] for
+/// The other copies of a location (§12): up to two, [`Loc::NONE`] for
 /// none. A block's copies are on disks of different failure groups, each
 /// at its own offset; a unit inside a block has the same offset within
 /// each copy.
@@ -91,14 +91,14 @@ struct Unit {
 /// A dirty unit handed to the journal writer.
 pub struct Dirty<'a> {
     pub loc: Loc,
-    /// Its other copies (a metadata block with copies, §10.6).
+    /// Its other copies (a metadata block with copies, §12).
     pub alt: Alts,
     pub kind: u16,
     pub data: &'a [u8],
 }
 
 /// A change of this node's quota usage not yet in its ledger record
-/// (§17): ledger block `lb` at `addr`, record `i`.
+/// (§16.3): ledger block `lb` at `addr`, record `i`.
 #[derive(Clone, Copy, Debug)]
 pub struct QDelta {
     pub lb: u64,
@@ -132,12 +132,12 @@ pub struct Cache {
     /// so a crash keeps both or neither. Part of the dirty state.
     pub qpending: BTreeMap<(u8, u32), QDelta>,
     units: BTreeMap<Loc, Unit>,
-    /// The other copies of units of metadata blocks with copies (§10.6),
+    /// The other copies of units of metadata blocks with copies (§12),
     /// set whenever the block is reached through its pointer: reads may
     /// go to any copy, writes go to every copy. Empty without metadata
     /// copies.
     alts: BTreeMap<Loc, Alts>,
-    /// Units read again copy by copy after one failed its check (§14.2,
+    /// Units read again copy by copy after one failed its check (§12.7,
     /// self-heal): the copies, and how many were tried. The read of a
     /// unit here goes to copy `tried - 1` (0: `loc` itself) alone.
     pub retry: BTreeMap<Loc, (u8, Alts)>,
@@ -148,7 +148,7 @@ pub struct Cache {
     bytes: usize,
     dirty_bytes: usize,
     cap: usize,
-    /// Token covering each unit read under one (§8.1.1), and the reverse.
+    /// Token covering each unit read under one (§9.1), and the reverse.
     loc_key: BTreeMap<Loc, TokenKey>,
     tags: BTreeMap<TokenKey, BTreeSet<Loc>>,
 }
@@ -283,7 +283,7 @@ impl Cache {
     }
 
     /// The block at `old` (`len` bytes) is found at `new` from now on (its
-    /// first copy changed: the copy at `old` left it, §19.3): every cached
+    /// first copy changed: the copy at `old` left it, §18.2): every cached
     /// unit inside it moves there, with its state and token.
     pub fn rekey(&mut self, old: Loc, new: Loc, len: u64) {
         let end = Loc::new(old.disk, old.off + len);
@@ -618,10 +618,10 @@ pub struct Tx {
     unsealed: BTreeSet<Loc>,
     /// Ranges to zero on disk before the next data or metadata write
     /// (newly allocated blocks that are not written as a whole unit).
-    /// At every copy of the block (`Alts`, §10.6).
+    /// At every copy of the block (`Alts`, §12).
     pub zero: Vec<(Loc, Alts, u64)>,
     /// Data copies (copy-on-write of a block shared with a snapshot,
-    /// §15.1), done before the caller writes into the target.
+    /// §16.1), done before the caller writes into the target.
     pub copy: Vec<Copy>,
     /// Data written outside the journal before the transaction commits
     /// (ordered data, e.g. long symlink targets), after the zeroing.
@@ -653,7 +653,7 @@ pub struct TxExtra {
     pub ifile_root: Option<tess_format::addr::BlockPtr>,
     /// The file data block `(ino, logical)` of a `zero` or `copy` write,
     /// by its first location: a copy the write misses (its disk went down
-    /// meanwhile) is marked stale (`Fs::missed`, §14.2).
+    /// meanwhile) is marked stale (`Fs::missed`, §12.7).
     pub owners: Vec<(Loc, u64, u64)>,
 }
 

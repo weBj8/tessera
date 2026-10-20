@@ -1,4 +1,4 @@
-//! Userspace side of the `tessera` generic netlink family (§12.8).
+//! Userspace side of the `tessera` generic netlink family (§14.6).
 
 use neli::consts::nl::NlmF;
 use neli::consts::socket::NlFamily;
@@ -136,19 +136,19 @@ impl Module {
         Ok(())
     }
 
-    /// Renew the disk lease (§12.5).
+    /// Renew the disk lease (§14.4).
     pub fn set_lease(&self, l: &tess_proto::ctl::Lease) -> Result<(), Err> {
         self.call(Cmd::SetLease, Some(l.to_vec()?))?;
         Ok(())
     }
 
-    /// The node was declared failed: fail every mount (§13.7).
+    /// The node was declared failed: fail every mount (§15.5).
     pub fn expel(&self) -> Result<(), Err> {
         self.call(Cmd::Expel, None)?;
         Ok(())
     }
 
-    /// Check an unmounted file system (§19.7).
+    /// Check an unmounted file system (§18.5).
     pub fn fsck(&self, r: &tess_proto::ctl::Fsck) -> Result<tess_proto::ctl::FsckReport, Err> {
         let blob = self
             .call(Cmd::Fsck, Some(r.to_vec()?))?
@@ -164,7 +164,7 @@ impl Module {
         Ok(tess_proto::ctl::Metrics::from_slice(&blob)?)
     }
 
-    /// One chunk of a parallel admin job (§19.3).
+    /// One chunk of a parallel admin job (§18.2).
     pub fn job_step(
         &self,
         r: &tess_proto::ctl::JobStep,
@@ -175,7 +175,7 @@ impl Module {
         Ok(tess_proto::ctl::JobStepDone::from_slice(&blob)?)
     }
 
-    /// Change a disk's state on a file system mounted here (§19.3).
+    /// Change a disk's state on a file system mounted here (§18.2).
     pub fn disk_state(
         &self,
         r: &tess_proto::ctl::DiskState,
@@ -186,7 +186,7 @@ impl Module {
         Ok(tess_proto::ctl::DiskStateDone::from_slice(&blob)?)
     }
 
-    /// A fileset request (§15.2).
+    /// A fileset request (§16.2).
     pub fn fileset(
         &self,
         r: &tess_proto::ctl::FilesetReq,
@@ -197,7 +197,7 @@ impl Module {
         Ok(tess_proto::ctl::FilesetReply::from_slice(&blob)?)
     }
 
-    /// A snapshot request (§15.1).
+    /// A snapshot request (§16.1).
     pub fn snapshot(
         &self,
         r: &tess_proto::ctl::SnapReq,
@@ -208,7 +208,7 @@ impl Module {
         Ok(tess_proto::ctl::SnapReply::from_slice(&blob)?)
     }
 
-    /// Scrub a file system mounted here (§19.7).
+    /// Scrub a file system mounted here (§18.5).
     pub fn scrub(&self, r: &tess_proto::ctl::Scrub) -> Result<tess_proto::ctl::ScrubDone, Err> {
         let blob = self
             .call(Cmd::Scrub, Some(r.to_vec()?))?
@@ -222,7 +222,7 @@ impl Module {
         Ok(())
     }
 
-    /// Storage pool of a file, pool space, or migration (§18.4).
+    /// Storage pool of a file, pool space, or migration (§17.3).
     pub fn pool(&self, r: &tess_proto::ctl::PoolReq) -> Result<tess_proto::ctl::PoolReply, Err> {
         let blob = self
             .call(Cmd::Pool, Some(r.to_vec()?))?
@@ -230,7 +230,7 @@ impl Module {
         Ok(tess_proto::ctl::PoolReply::from_slice(&blob)?)
     }
 
-    /// Quota limits and usage (§17) of a file system mounted here.
+    /// Quota limits and usage (§16.3) of a file system mounted here.
     pub fn quota(&self, q: &tess_proto::ctl::Quota) -> Result<tess_proto::ctl::QuotaReply, Err> {
         let blob = self
             .call(Cmd::Quota, Some(q.to_vec()?))?

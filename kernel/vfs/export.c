@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * NFS export (§10.10, M6): file handles are (inode number, generation),
+ * NFS export (§11.9, M6): file handles are (inode number, generation),
  * with the parent's appended when the handle must be connectable. A
  * handle names one incarnation of an inode: a number reused after an
  * unlink has another generation and the handle goes stale.
@@ -64,7 +64,7 @@ static struct inode *tess_export_iget(struct super_block *sb, u64 ino, u32 gen)
 	/* Gone (generation 0: any incarnation, from a handle without one). */
 	if (gen && a.generation != gen)
 		return ERR_PTR(-ESTALE);
-	/* Unlinked: still valid while open here (an orphan, §9.3). */
+	/* Unlinked: still valid while open here (an orphan, §10.3). */
 	if (!a.nlink) {
 		struct inode *inode = ilookup(sb, ino);
 

@@ -197,7 +197,7 @@ fn escape(s: &str) -> String {
 }
 
 /// Who may scrape: everyone, or only requests with
-/// `Authorization: Bearer TOKEN` (G53).
+/// `Authorization: Bearer TOKEN`.
 #[derive(Debug, Clone, Default)]
 pub struct Access {
     pub token: Option<String>,

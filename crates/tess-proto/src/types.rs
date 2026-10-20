@@ -1,4 +1,4 @@
-//! Common wire types (Appendix B.1, §8.1).
+//! Common wire types (§19.1, §9.1).
 
 use alloc::vec::Vec;
 use tess_format::addr::BlockPtr;
@@ -79,7 +79,7 @@ pub struct BlockImageRef {
     pub crc32c: u32,
 }
 
-/// Lockable objects (§8.1.1). Tag = declaration order.
+/// Lockable objects (§9.1). Tag = declaration order.
 #[derive(Wire, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
 pub enum TokenKey {
@@ -122,7 +122,7 @@ pub enum TokenKey {
     },
     /// One metadata cache unit of inode records (the inodes
     /// `unit * per_unit ..`): their bytes are cached and journaled
-    /// together (§8.1.1, per-unit refinement of `Inode`).
+    /// together (§9.1, per-unit refinement of `Inode`).
     InodeRec {
         unit: u64,
     },
@@ -134,7 +134,7 @@ pub enum TokenKey {
     /// The file is open on the holder (`Ro`, pinned while it is), or the
     /// holder frees it once unlinked (`Xw`): a pinned `Ro` is kept on
     /// revoke, so an unlinked file is freed by the last node to close it
-    /// (§9.3 orphan step).
+    /// (§10.3 orphan step).
     Open {
         ino: Ino,
     },
@@ -154,7 +154,7 @@ impl TokenKey {
     }
 }
 
-/// Token modes (§8.1.2). Generic modes for all keys except `Inode`, inode
+/// Token modes (§9.2). Generic modes for all keys except `Inode`, inode
 /// modes for `Inode` only; `Nl` is valid for both.
 #[derive(Wire, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
@@ -233,7 +233,7 @@ pub struct ErrInfo {
     pub hint_epochs: Epochs,
 }
 
-/// Pending inode changes of a `ws` writer (§8.6.2).
+/// Pending inode changes of a `ws` writer (§9.2).
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
 pub struct InodeDelta {
@@ -293,7 +293,7 @@ pub struct Sge {
 pub enum DataLoc {
     /// In the frame bulk (TCP).
     Tcp = 0,
-    /// Client memory the server RDMA READs/WRITEs (§11.3).
+    /// Client memory the server RDMA READs/WRITEs (§13.3).
     Rdma(Vec<Sge>) = 1,
 }
 

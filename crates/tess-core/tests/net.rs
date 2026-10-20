@@ -167,7 +167,7 @@ impl Net {
     }
 }
 
-/// A module stays in the cluster and node id it joined (G12).
+/// A module stays in the cluster and node id it joined.
 #[test]
 fn a_module_joins_one_cluster_only() {
     let mut net = Net::new(2, 100);
@@ -191,7 +191,7 @@ fn a_module_joins_one_cluster_only() {
         .unwrap();
 }
 
-/// The peer timeout and ping interval come from the view (G11): with a
+/// The peer timeout and ping interval come from the view: with a
 /// 20 s timeout a frozen peer is still up after 6 s, down after 21 s.
 #[test]
 fn transport_timing_follows_the_view() {
@@ -725,7 +725,7 @@ mod svc {
     }
 
     /// A holder whose transport is fine but whose mount never answers a
-    /// revoke (§8.2.3, G39): past the deadline the acquire fails (its
+    /// revoke (§9.4): past the deadline the acquire fails (its
     /// caller retries) and the holder is reported unresponsive, for
     /// tesserad to have it declared failed.
     #[test]
@@ -775,7 +775,7 @@ mod svc {
         assert!(c.net.nodes[1].unresponsive().is_empty());
     }
 
-    /// A mount that withdraws after an I/O error (§E.4, G32) while its
+    /// A mount that withdraws after an I/O error (§15.5) while its
     /// node stays up: the token server recovers its journal, others wait
     /// (`Recovering`) instead of taking its tokens, then get them; the
     /// withdraw is acknowledged once, and a second one changes nothing.
@@ -817,7 +817,7 @@ mod svc {
         assert_eq!(c.recover, vec![(0, 3)]);
     }
 
-    /// The token server role moves (§13.3) while a member cannot report
+    /// The token server role moves (§15.2) while a member cannot report
     /// (cut off): once that member is declared failed, the rebuild waits
     /// for the recovery of its journal instead of its report, and the
     /// file system serves again (chaos: the cut node held the role).
@@ -1099,7 +1099,7 @@ mod svc {
         }
     }
 
-    /// POSIX byte-range locks are cluster-wide (§10.10): the lock home
+    /// POSIX byte-range locks are cluster-wide (§11.9): the lock home
     /// refuses conflicts between nodes, reports the holder, rebuilds its
     /// table from the nodes' reports when the role moves, and forgets a
     /// failed node's locks once it is recovered.

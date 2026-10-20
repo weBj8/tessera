@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Tessera kernel module entry (§10.1): module init/exit, the Rust runtime
+ * Tessera kernel module entry (§11.1): module init/exit, the Rust runtime
  * hooks (allocator, panic) and the action pump that executes what the
  * Rust core asks for.
  */
@@ -181,7 +181,7 @@ void tess_run_actions(void)
 		}
 	}
 	/* The listener follows this node's data endpoint in the view: it
-	 * binds that address only, not every interface (§11.1). */
+	 * binds that address only, not every interface (§13.1). */
 	if (!tm.stopping &&
 	    (tess_node_listen_port(tm.node) != tm.listen_port ||
 	     tess_node_listen_ip(tm.node) != tm.listen_ip)) {
@@ -194,7 +194,7 @@ void tess_run_actions(void)
 	}
 }
 
-/* ---- disk lease (§12.5) ------------------------------------------------- */
+/* ---- disk lease (§14.4) ------------------------------------------------- */
 
 /* I/O waits this long for a lease renewal before it fails. */
 #define TESS_LEASE_WAIT (30 * HZ)
@@ -357,7 +357,7 @@ static int __init tessera_init(void)
 		err = -ENOMEM;
 		goto free_wq;
 	}
-	/* Prefetch reads: up to prefetchThreads in flight (§10.5). */
+	/* Prefetch reads: up to prefetchThreads in flight (§11.5). */
 	tm.ra_wq = alloc_workqueue("tessera_ra", WQ_UNBOUND, TESS_PREFETCH_THREADS);
 	if (!tm.ra_wq) {
 		destroy_workqueue(tm.svc_wq);

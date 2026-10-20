@@ -1,4 +1,4 @@
-//! Single-node file system logic (§7, §9, §13.2).
+//! Single-node file system logic (§7, §10, §8.4).
 //!
 //! [`Fs`] implements the namespace and block-mapping operations of a mounted
 //! file system on top of the metadata [`cache`]. It never performs I/O
@@ -48,7 +48,7 @@ use cache::{Alts, Cache, Loc, Tx};
 use geo::{Geometry, sysino};
 
 /// Bits of an I/O request's disk number above the logical disk index:
-/// `0` addresses the logical disk (every mirror copy, §10.6), `m + 1`
+/// `0` addresses the logical disk (every mirror copy, §12), `m + 1`
 /// only member `m` of its mirror group (labels are per member).
 pub const MEMBER_SHIFT: u32 = 24;
 
@@ -99,13 +99,13 @@ pub enum FsError {
     /// A token must be acquired first ([`Fs::want_tok`]); then retry.
     NeedTok,
     /// The file system has a disk this mount cannot reach yet (added
-    /// while mounted, §19.3): open it ([`Fs::disk_joined`]), then retry.
+    /// while mounted, §18.2): open it ([`Fs::disk_joined`]), then retry.
     NeedDisk,
-    /// Across filesets (`EXDEV`, §15.2).
+    /// Across filesets (`EXDEV`, §16.2).
     Xdev,
     /// In use: a fileset's junction (`EBUSY`).
     Busy,
-    /// The mount went read-only after an I/O error (`EROFS`, G32).
+    /// The mount went read-only after an I/O error (`EROFS`).
     ReadOnly,
 }
 
@@ -125,7 +125,7 @@ impl core::fmt::Display for FsError {
     }
 }
 
-/// Metadata tokens as the core sees them (§8.1.1). Every cached metadata
+/// Metadata tokens as the core sees them (§9.1). Every cached metadata
 /// unit is covered by one key; an operation may read a unit only while
 /// the node holds the key in `Ro` or `Xw`, and change it only in `Xw`.
 /// Losing a key drops the units it covers from the cache; giving up `Xw`
@@ -144,12 +144,12 @@ pub(crate) struct Ctx<'a> {
     pub cache: &'a mut Cache,
     pub alloc: &'a mut AllocState,
     pub locks: &'a mut Locks,
-    /// This mount's log slot (its quota ledgers, §17).
+    /// This mount's log slot (its quota ledgers, §16.3).
     pub slot: u16,
-    /// Snapshot slot this operation reads (§15.1): inode records resolve
+    /// Snapshot slot this operation reads (§16.1): inode records resolve
     /// through the snapshot shadow files; nothing may change.
     pub view: Option<u16>,
-    /// Snapshot work of this operation, done at its end (§15.1): records
+    /// Snapshot work of this operation, done at its end (§16.1): records
     /// as they were before their first change, and blocks released to the
     /// newest snapshot. Deferred so that it never nests in a block map
     /// walk (kernel stack).
@@ -312,7 +312,7 @@ impl Ctx<'_> {
     }
 
     /// The unit at `loc` failed its check with `e`: if it has another copy
-    /// not tried yet, read that one (self-heal, §14.2; a copy may be
+    /// not tried yet, read that one (self-heal, §12.7; a copy may be
     /// garbage: a disk wiped, or replaced, before it was declared down)
     /// and return `Need`; else `e`.
     pub fn bad_copy(&mut self, loc: Loc, len: usize, e: FsError) -> FsError {
@@ -328,7 +328,7 @@ impl Ctx<'_> {
     }
 
     /// The cache unit of metadata block `p` (its first copy), with its
-    /// other copies recorded for reads and writes (§10.6).
+    /// other copies recorded for reads and writes (§12).
     pub fn unit(&mut self, p: &BlockPtr) -> Result<Loc, FsError> {
         let (loc, alt) = self.locs(p)?;
         let alt = self.readable(alt);
@@ -337,7 +337,7 @@ impl Ctx<'_> {
     }
 
     /// `alt` without the copies this transaction is making (a metadata
-    /// copy added by a repair, §14.2): they hold nothing until it applies
+    /// copy added by a repair, §12.7): they hold nothing until it applies
     /// and its copy I/O ran, so a read must not go there. The full copies
     /// are set at apply (`Tx::rebase`). A read queued by a transaction
     /// that then aborts (`Need`) used to keep them and could read garbage
@@ -506,7 +506,7 @@ impl Ctx<'_> {
         Ok((loc, (byte % sub) as usize))
     }
 
-    /// The record of `ino` (as the snapshot being viewed sees it, §15.1).
+    /// The record of `ino` (as the snapshot being viewed sees it, §16.1).
     pub fn rec(&mut self, ino: u64) -> Result<&[u8], FsError> {
         // System files (the inode file, shadow files) are always live.
         if let Some(v) = self.view
@@ -531,7 +531,7 @@ impl Ctx<'_> {
         if self.view.is_some() {
             return Err(FsError::Perm);
         }
-        // The newest snapshot keeps the record as it was (§15.1).
+        // The newest snapshot keeps the record as it was (§16.1).
         if snap::snapped(ino) && self.geo.snap_cow != 0 {
             self.cow_record(ino)?;
         }
@@ -556,7 +556,7 @@ impl Ctx<'_> {
             }
             Ok(_) => Err(FsError::Stale),
             // A record that fails its checksum: another copy of its
-            // inode file block may hold it (self-heal, §14.2).
+            // inode file block may hold it (self-heal, §12.7).
             Err(e) => {
                 let e = FsError::from(e);
                 if self.view.is_some() {
@@ -570,7 +570,7 @@ impl Ctx<'_> {
     }
 
     /// Write the record of `ino`. For user inodes, quota usage follows
-    /// the change (§17): allocated space (`nsub`), the inode itself, and
+    /// the change (§16.3): allocated space (`nsub`), the inode itself, and
     /// both on a change of owner.
     pub fn put_inode(&mut self, ino: u64, d: &DiskInode) -> Result<(), FsError> {
         if ino >= sysino::FIRST_USER {
@@ -630,7 +630,7 @@ impl Ctx<'_> {
 
     /// Copy `i` of data block `logical` of `ino`, at `at`, missed a write
     /// (its disk went down while the write was made): marked stale if
-    /// another copy is fresh (§14.2). Nothing if the block moved since.
+    /// another copy is fresh (§12.7). Nothing if the block moved since.
     pub fn mark_stale_at(&mut self, ino: u64, logical: u64, at: Loc) -> Result<(), FsError> {
         let Some(m) = self.bmap(ino, logical, Create::No)? else {
             return Ok(());
@@ -659,9 +659,9 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// Location of a block's first copy and its other copies (§10.6).
+    /// Location of a block's first copy and its other copies (§12).
     /// Stale copies (they missed writes while their disk was down,
-    /// §14.2) are left out: never read, and written only by the repair.
+    /// §12.7) are left out: never read, and written only by the repair.
     pub fn locs(&self, p: &BlockPtr) -> Result<(Loc, Alts), FsError> {
         ptr_locs(self.geo, &fresh_copies(p))
     }
@@ -704,7 +704,7 @@ pub fn fresh_copies(p: &BlockPtr) -> BlockPtr {
     q
 }
 
-/// Location of block `p`'s first copy and its other copies (§10.6).
+/// Location of block `p`'s first copy and its other copies (§12).
 pub fn ptr_locs(geo: &Geometry, p: &BlockPtr) -> Result<(Loc, Alts), FsError> {
     let mut first = None;
     let mut alt = Alts::NONE;

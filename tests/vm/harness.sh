@@ -94,7 +94,7 @@ vm_ip() {
 	ssh -o BatchMode=yes "$HOST" incus list "$1" -c 4 -f csv | sed 's/ .*//'
 }
 
-# kernel/include/tess_kabi.h must match tess-kabi (§E.3 rule 7).
+# kernel/include/tess_kabi.h must match tess-kabi (§1.5 rule 7).
 check_header() {
 	local cb=${CBINDGEN:-cbindgen} tmp
 	# Checked where the tree was synced from (no cbindgen on the host).
@@ -345,7 +345,7 @@ single() {
 		echo running >/sys/block/$dev/device/state"
 	vm "$v" "awk '\$2 == \"$mnt\" {print \$4}' /proc/mounts" | grep -q '^ro'
 	vm "$v" "dmesg | grep -q 'read-only now'"
-	# It withdraws (§E.4): its journal is replayed by the token server
+	# It withdraws (§15.5): its journal is replayed by the token server
 	# (here itself) before its tokens move; reads wait for that.
 	vm "$v" "dmesg | grep -q 'withdraws after an I/O error'"
 	[ "$(vm "$v" "cat $mnt/err-a")" = before ]
@@ -812,7 +812,7 @@ chaos_evidence() {
 	tail -n 80 "$LOGS/chaos.evidence" >&2
 }
 
-# Chaos (production readiness, §13, §14): fs3 has two copies of every
+# Chaos (production readiness, §15, §12): fs3 has two copies of every
 # block over one disk per node (three failure groups); every node writes synced files and runs fsstress
 # while, round after round, one node is powered off, cut off the network
 # or loses its daemon. The others must go on; the victim comes back,
@@ -843,7 +843,7 @@ chaos() {
 	done
 	sleep 2
 	# Block copies: two of data and metadata over three failure groups
-	# (§10.6.3b, GPFS -m 2 -r 2).
+	# (§12, GPFS -m 2 -r 2).
 	vm "$BUILD_VM" "tess fs create fs3 --nsd d1 --nsd d2 --nsd d3 --copies 2 --meta-copies 2 --slots ${#VMS[@]} && tess fs list"
 	sleep 2
 	local src=${VMS[-1]}
@@ -975,7 +975,7 @@ chaos() {
 	log "PASS: chaos, $rounds rounds, $(tail -n 1 "$LOGS/chaos.check")"
 }
 
-# Node failure (§13): the last VM, the token server of fs3 and a client
+# Node failure (§15): the last VM, the token server of fs3 and a client
 # without disks, is cut off the network while it creates and syncs files
 # and holds their metadata tokens. The others must get going again once it
 # is declared failed: the token server role moves to the first VM, which
@@ -1143,13 +1143,13 @@ xfstests() {
 	log "PASS: xfstests"
 }
 
-# Storage pools and policy (§9.1, §18, M5 exit criterion): fs4 has a
+# Storage pools and policy (§10.1, §17, M5 exit criterion): fs4 has a
 # `system` pool (metadata) on the first VM's data disk, a `fast` pool on
 # the second's and a `slow` pool on the third's. A placement rule puts
 # checkpoints on `fast`, the rest goes to `slow`; a MIGRATE rule moves
 # files from `fast` to `slow` while they are open and written on another
 # node; data must stay intact everywhere.
-# Block copies (§10.6, GPFS replication `-m 2 -r 2`): three disks of
+# Block copies (§12, GPFS replication `-m 2 -r 2`): three disks of
 # three failure groups, each holding metadata and data, two copies of
 # every block. A disk stops while all nodes write; reads use the other
 # copies; it comes back and its copies are repaired; then another stops
@@ -1393,7 +1393,7 @@ pools() {
 	log "PASS: storage pools, placement and migration, restripe, disk removal"
 }
 
-# Rolling upgrade (§19.5, K.6): every node in turn unmounts, stops
+# Rolling upgrade (§18.4, K.6): every node in turn unmounts, stops
 # tesserad, unloads and reloads the module (the "new build") and rejoins
 # while another node keeps appending; then the feature level is committed.
 upgrade() {

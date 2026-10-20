@@ -23,7 +23,7 @@ use super::{Ctx, FsError, ind_ptrs};
 pub struct Mapped {
     /// The first copy (`ptr.addr[0]`).
     pub addr: DiskAddr,
-    /// The block's pointer: every copy (§10.6).
+    /// The block's pointer: every copy (§12).
     pub ptr: BlockPtr,
     /// The block was allocated by this lookup and holds no data yet.
     pub new: bool,
@@ -54,8 +54,8 @@ pub enum Create {
     Place(BlockPtr),
 }
 
-/// What a metadata repair pass does to each metadata block (§14.2,
-/// §19.3).
+/// What a metadata repair pass does to each metadata block (§12.7,
+/// §18.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetaFix {
     /// Rewrite the copies on this disk (0: none) from another copy, add
@@ -171,7 +171,7 @@ impl Ctx<'_> {
     }
 
     /// Make every block on the path to `logical` of `ino` private
-    /// (§15.1): shared indirect blocks, and with `leaf` the block itself,
+    /// (§16.1): shared indirect blocks, and with `leaf` the block itself,
     /// are copied to new blocks and the shared ones released to the newest
     /// snapshot. Nothing to do without a snapshot.
     pub(crate) fn cow_path(&mut self, ino: u64, logical: u64, leaf: bool) -> Result<(), FsError> {
@@ -342,7 +342,7 @@ impl Ctx<'_> {
     ) -> Result<Option<Mapped>, FsError> {
         let alloc = create != Create::No;
         if alloc {
-            // Writes go to private blocks (§15.1).
+            // Writes go to private blocks (§16.1).
             self.cow_path(
                 ino,
                 logical,
@@ -407,7 +407,7 @@ impl Ctx<'_> {
         }
         if !ptr.is_hole() {
             // Written now: copies on down disks miss it and go stale
-            // (§14.2), in the same transaction, so readers and the repair
+            // (§12.7), in the same transaction, so readers and the repair
             // know before the write is made.
             if matches!(create, Create::Data | Create::Whole)
                 && ino >= super::geo::sysino::FIRST_USER
@@ -485,7 +485,7 @@ impl Ctx<'_> {
 
     /// Data block `logical` of `ino` (pointer `p`) is about to be written
     /// in place: its copies on down disks miss it, marked stale now
-    /// (§14.2). Returns the pointer as it is after.
+    /// (§12.7). Returns the pointer as it is after.
     pub(crate) fn write_ptr(
         &mut self,
         ino: u64,
@@ -871,7 +871,7 @@ impl Ctx<'_> {
         first: u64,
         out: &mut Vec<(DiskAddr, u8)>,
     ) -> Result<(), FsError> {
-        // Every copy is referenced (§10.6).
+        // Every copy is referenced (§12).
         for (_, a) in p.replicas() {
             out.push((*a, level));
         }
@@ -897,7 +897,7 @@ impl Ctx<'_> {
     }
 
     /// Blocks of `ino` with all their copies, for a replica compare
-    /// (§19.7, GPFS `mmrestripefs --check-conflicting-replicas`): with
+    /// (§18.5, GPFS `mmrestripefs --check-conflicting-replicas`): with
     /// `meta` its metadata blocks (extended attribute block, indirect
     /// blocks, and the blocks of directories, symbolic links and system
     /// files), each with logical [`u64::MAX`] but leaves; else the data
@@ -1051,7 +1051,7 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// Repair the metadata copies of `ino` on disk `disk` (§14.2): every
+    /// Repair the metadata copies of `ino` on disk `disk` (§12.7): every
     /// copy there of its metadata blocks (indirect blocks, its xattr
     /// block, and the data blocks of directories, symlinks and system
     /// files) is rewritten from another copy, and blocks with fewer than
@@ -1193,7 +1193,7 @@ impl Ctx<'_> {
         }
     }
 
-    /// Metadata block `p` off disk `d` (emptied or lost, §19.3, GPFS
+    /// Metadata block `p` off disk `d` (emptied or lost, §18.2, GPFS
     /// `mmdeldisk`): its copies on `d` are freed and it gets copies on
     /// other metadata disks (other failure groups than its remaining
     /// copies) up to the metadata copies, made from a copy not on `d` if

@@ -1,4 +1,4 @@
-//! Consistency check (§19.7): walks every allocated inode, its block map
+//! Consistency check (§18.5): walks every allocated inode, its block map
 //! and directory entries, and compares them with the inode and block
 //! allocation maps and the link counts.
 //!
@@ -121,7 +121,7 @@ impl Need {
 }
 
 impl Fs {
-    /// Check the whole file system (§19.7); with `repair`, fix what is
+    /// Check the whole file system (§18.5); with `repair`, fix what is
     /// safe to fix. Fails with `Need` until every metadata block it needs
     /// was read (call again after the I/O, like any operation).
     /// Progress of a check that is waiting for reads: the step it is in
@@ -449,7 +449,7 @@ impl Fs {
             }
             memo.after4 = Some((r.clone(), fixes.clone()));
         }
-        // 5. Quota usage (§17.2 `tess quota check`): recount per owner.
+        // 5. Quota usage (§16.3 `tess quota check`): recount per owner.
         let [bad_users, bad_groups, bad_fsets] =
             self.check_quota_usage(&inos, &geo, &mut r, &mut memo.quota)?;
         // 6. Repairs, each its own transaction.
@@ -519,7 +519,7 @@ impl Fs {
 impl Fs {
     /// Byte extents of disk `index` that hold data: the descriptor area
     /// and every block the allocation map marks used, coalesced, sorted
-    /// (mirror resync copies only these, §14.2).
+    /// (mirror resync copies only these, §12.7).
     pub fn used_extents(&mut self, index: u32) -> Result<Vec<(u64, u64)>, FsError> {
         self.ready()?;
         let geo = self.geometry().ok_or(FsError::Stale)?.clone();
@@ -609,7 +609,7 @@ fn quota_details(
 }
 
 impl Fs {
-    /// Blocks only snapshots hold: their dead lists (§15.1), as reference
+    /// Blocks only snapshots hold: their dead lists (§16.1), as reference
     /// lists of pseudo owners. Out of line: keeps `fsck_pass` small.
     #[inline(never)]
     fn add_dead_lists(
@@ -745,7 +745,7 @@ impl Fs {
         Ok(n)
     }
 
-    /// Blocks of `ino` to compare across their copies (§19.7, GPFS
+    /// Blocks of `ino` to compare across their copies (§18.5, GPFS
     /// `mmrestripefs --check-conflicting-replicas`): with `meta` its
     /// metadata blocks, else up to `max` data blocks of a regular file
     /// from logical block `from`. Only blocks with two or more copies

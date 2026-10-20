@@ -1,4 +1,4 @@
-//! `mkfs`: lay out a new file system over a set of labelled NSDs (§19.2).
+//! `mkfs`: lay out a new file system over a set of labelled NSDs (§18).
 //!
 //! Produces the complete list of writes; the caller performs them through
 //! whatever NSD access path it has. Layout:
@@ -50,15 +50,15 @@ pub struct MkfsParams {
     pub journal_bytes: u64,
     pub now_ns: u64,
     /// Copies of every metadata block and default copies of new files'
-    /// data blocks (§10.6, GPFS `-m`/`-r`), and the most a block may
+    /// data blocks (§12, GPFS `-m`/`-r`), and the most a block may
     /// ever have (`-M`/`-R`, fixed).
     pub repl_meta: u8,
     pub repl_data: u8,
     pub max_repl_meta: u8,
     pub max_repl_data: u8,
-    /// Storage pools, pool `i` is `pools[i]`; pool 0 is `system` (§9.1).
+    /// Storage pools, pool `i` is `pools[i]`; pool 0 is `system` (§10.1).
     pub pools: Vec<PoolSpec>,
-    /// Pool new files go to (§18).
+    /// Pool new files go to (§17).
     pub default_pool: u16,
 }
 
@@ -138,7 +138,7 @@ impl MkfsDisk {
 struct Builder {
     geo: Geometry,
     /// The disks of each metadata copy (copy `i` on `copy_disks[i]`, each
-    /// of another failure group; §10.6).
+    /// of another failure group; §12).
     copy_disks: Vec<u32>,
     /// Next free block per disk (sequential allocation).
     next: Vec<u64>,
@@ -710,7 +710,7 @@ fn sys_files(
         b.file(ino, sys_inode(reg, now), &[Some(a)])?;
     }
     // Shadow inode files of the snapshot slots and the quota files start
-    // empty (§15.1, §17).
+    // empty (§16.1, §16.3).
     let empty = (0..u64::from(super::geo::MAX_SNAPS))
         .map(|s| sysino::SNAP_BASE + s)
         .chain([
@@ -813,7 +813,7 @@ fn sys_blocks(
     b.meta(jnltab, BlockType::JnlTab, sysino::JNLTAB, 0, 0, |pl| {
         Ok(encode_table(pl, slots.iter())?)
     })?;
-    // Fileset 0: the whole file system from the root directory (§15.2).
+    // Fileset 0: the whole file system from the root directory (§16.2).
     let root_fset = tess_format::systab::FilesetEntry {
         id: 0,
         flags: 0,
@@ -825,7 +825,7 @@ fn sys_blocks(
     b.meta(fsettab, BlockType::FsetTab, sysino::FSETTAB, 0, 0, |pl| {
         Ok(encode_table(pl, [root_fset].iter())?)
     })?;
-    // Snapshot table: the epoch record only (§15.1).
+    // Snapshot table: the epoch record only (§16.1).
     let snap_meta = tess_format::systab::SnapshotEntry {
         id: 0,
         state: tess_format::systab::snap_state::META,

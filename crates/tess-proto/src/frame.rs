@@ -1,4 +1,4 @@
-//! RPC framing (§11.2).
+//! RPC framing (§13.2).
 //!
 //! A frame is a 64-byte [`RpcHeader`], `body_len` bytes of body and
 //! `bulk_len` bytes of bulk payload. On TCP the bulk follows the body in the
@@ -47,7 +47,7 @@ impl Kind {
     }
 }
 
-/// Service codes (Appendix B).
+/// Service codes (§13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[repr(u16)]
@@ -79,7 +79,7 @@ impl Svc {
         })
     }
 
-    /// High-priority services get reserved credits (§11.2).
+    /// High-priority services get reserved credits (§13.2).
     pub fn high_priority(self) -> bool {
         !matches!(self, Self::Nsd | Self::Ship | Self::Alloc)
     }

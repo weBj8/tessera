@@ -1,4 +1,4 @@
-//! Cluster services on the node transport (§8.2, §8.3, §11.5): the token
+//! Cluster services on the node transport (§9.3, §9.7, §13.5): the token
 //! server, requester-driven token acquires, NSD client calls and dispatch
 //! of NSD requests to the embedder.
 //!
@@ -130,7 +130,7 @@ pub enum Out {
         rebooted: bool,
     },
     /// A new token server asks which tokens this node holds in `fs_id`
-    /// (§13.3); answer with [`Services::tok_report_reply`].
+    /// (§15.2); answer with [`Services::tok_report_reply`].
     Report {
         from: NodeId,
         xid: u64,
@@ -193,7 +193,7 @@ pub struct Services {
     node: Node,
     ts: TokServer,
     /// POSIX lock tables of the file systems this node is the lock home
-    /// (token server) of (§10.10).
+    /// (token server) of (§11.9).
     plocks: BTreeMap<[u8; 16], PlockTable>,
     calls: BTreeMap<u64, Pending>,
     acquires: BTreeMap<u64, AcqState>,
@@ -204,16 +204,16 @@ pub struct Services {
     served: ServeNsds,
     /// Last boot id seen per peer.
     boots: BTreeMap<NodeId, [u8; 16]>,
-    /// File systems this node is the token server of (§5.2).
+    /// File systems this node is the token server of (§5).
     serving: alloc::collections::BTreeSet<[u8; 16]>,
     /// Reports in flight: `(fs, node)`.
     reporting: alloc::collections::BTreeSet<([u8; 16], NodeId)>,
-    /// Revokes in flight (§8.2.3): xid → (holder, sent at). One not
+    /// Revokes in flight (§9.4): xid → (holder, sent at). One not
     /// answered within the deadline fails its acquire and reports the
     /// holder unresponsive.
     revokes: BTreeMap<u64, (NodeId, u64)>,
     /// Holders that did not answer a revoke within the deadline, and when
-    /// (`TokTimeoutReport`, G39): `tesserad` has the cluster expel them.
+    /// (`TokTimeoutReport`): `tesserad` has the cluster expel them.
     unresponsive: BTreeMap<NodeId, u64>,
     /// Time of the last tick.
     now_ns: u64,
@@ -266,7 +266,7 @@ impl Services {
     }
 
     /// Holders that did not answer a revoke within its deadline lately
-    /// (`TokTimeoutReport`, §8.2.3): the cluster expels them (G39).
+    /// (`TokTimeoutReport`, §9.4): the cluster expels them.
     pub fn unresponsive(&self) -> Vec<NodeId> {
         let now = self.now_ns;
         self.unresponsive
@@ -300,7 +300,7 @@ impl Services {
             .retain(|_, t| now.saturating_sub(*t) < UNRESPONSIVE_KEEP_NS);
     }
 
-    /// Install the token server roles after a view change (§13.3).
+    /// Install the token server roles after a view change (§15.2).
     /// `removed`: nodes (or incarnations) that left the view in this
     /// change. A file system this node starts serving gets a table rebuilt
     /// from every member's report; nodes whose tokens nobody can report
@@ -426,7 +426,7 @@ impl Services {
         &mut self.node
     }
 
-    /// Install a membership view (§12.7). Nodes that left it failed (or
+    /// Install a membership view (§14.3). Nodes that left it failed (or
     /// were removed): their tokens go into recovery.
     pub fn set_membership(
         &mut self,
@@ -498,10 +498,10 @@ impl Services {
         }
     }
 
-    /// The journal of `node` in `fs_id` was replayed (§13.1 step 6).
+    /// The journal of `node` in `fs_id` was replayed (§15.1 step 6).
     pub fn recovered(&mut self, fs_id: [u8; 16], node: NodeId) {
         self.ts.recovered(fs_id, node);
-        // A failed node's POSIX locks go with it (§13).
+        // A failed node's POSIX locks go with it (§15).
         if let Some(t) = self.plocks.get_mut(&fs_id) {
             t.drop_node(node);
         }
@@ -513,7 +513,7 @@ impl Services {
     }
 
     /// Set, clear or test a POSIX lock at the lock home `server` of
-    /// `fs_id` (§10.10). Finishes with [`Out::NsdDone`] for `cookie`:
+    /// `fs_id` (§11.9). Finishes with [`Out::NsdDone`] for `cookie`:
     /// status `Busy` when a set conflicts, `data` the conflict
     /// ([`plock_conflict`]) and `size` 1 if there is one.
     pub fn plock(&mut self, cookie: u64, server: NodeId, fs_id: [u8; 16], req: PlockReq) {
@@ -906,7 +906,7 @@ impl Services {
     }
 
     /// Acquire `key` in `mode` for file system `fs_id` from token server
-    /// `server` (§8.2.2). Finishes with [`Out::TokDone`].
+    /// `server` (§9.3). Finishes with [`Out::TokDone`].
     /// Tokens `node` holds in `fs` according to this node's token server
     /// table (tests, diagnostics).
     pub fn ts_held_by(&self, fs: &[u8; 16], node: NodeId) -> Vec<(TokenKey, Mode)> {
@@ -1026,7 +1026,7 @@ impl Services {
             .reply(from, xid, svc, code, TessErr::Recovering, &[], &[]);
     }
 
-    /// This node's mount of `fs_id` withdrew after an I/O error (§E.4):
+    /// This node's mount of `fs_id` withdrew after an I/O error (§15.5):
     /// ask its token server to recover its journal and free its tokens.
     /// Fire and forget: the caller repeats it until unmount (idempotent).
     pub fn tok_withdraw(&mut self, server: NodeId, fs_id: [u8; 16]) {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Calls into cluster services (§8.2, §11.5): waiters for NSD and token
+ * Calls into cluster services (§9.3, §13.5): waiters for NSD and token
  * calls, and the work items that serve NSD requests and handle token
  * revokes coming from peers.
  *
@@ -203,7 +203,7 @@ int tess_tok_acquire(u32 server, const u8 fs_id[16], u32 key_type,
 		if (!err)
 			return 0;
 		/* A server that failed or timed out answers again once
-		 * the role moved and the holders were recovered (§13). */
+		 * the role moved and the holders were recovered (§15). */
 		if (err != -EAGAIN && err != -EBUSY && err != TESS_ERECOVERING &&
 		    err != -ETIMEDOUT && err != -ENOTCONN && err != -ECONNRESET)
 			return err;
@@ -221,7 +221,7 @@ int tess_tok_acquire(u32 server, const u8 fs_id[16], u32 key_type,
 }
 
 /*
- * One POSIX lock request to the lock home of `fs_id` (§10.10). 0, -EBUSY
+ * One POSIX lock request to the lock home of `fs_id` (§11.9). 0, -EBUSY
  * (a set conflicts) or an error; `conflict` and `found` describe the
  * conflicting lock (tess_node_plock).
  */
@@ -248,7 +248,7 @@ int tess_plock_call(const u8 fs_id[16], u32 op, u64 ino, u64 owner, u32 pid,
 	return err;
 }
 
-/* ---- serving local disks to peers (§11.5) ------------------------------- */
+/* ---- serving local disks to peers (§13.5) ------------------------------- */
 
 struct tess_serve {
 	struct work_struct work;
@@ -273,7 +273,7 @@ static void tess_serve_work(struct work_struct *w)
 	bool member;
 	int err = 0;
 
-	/* NSD-server fencing (§12.6): nothing from a node that left the
+	/* NSD-server fencing (§14.5): nothing from a node that left the
 	 * membership, even if its request was queued before. */
 	mutex_lock(&tm.lock);
 	member = tess_node_is_member(tm.node, r->from);
@@ -492,7 +492,7 @@ void tess_served_close(void)
 	up_write(&tm.served_sem);
 }
 
-/* ---- token revokes from peers (§8.2.3) ----------------------------------- */
+/* ---- token revokes from peers (§9.4) ----------------------------------- */
 
 struct tess_revoke {
 	struct work_struct work;
@@ -509,7 +509,7 @@ static void tess_revoke_work(struct work_struct *w)
 
 	s = tess_mount_get(q->fs_id);
 	if (s && READ_ONCE(s->withdrawn)) {
-		/* Withdrawn (§E.4): it holds nothing, but until its token
+		/* Withdrawn (§15.5): it holds nothing, but until its token
 		 * server took the withdraw it must not say so. */
 		bool refuse = tess_withdrawn_unacked(s);
 
@@ -553,7 +553,7 @@ void tess_queue_revoke(const struct tess_action *a)
 	queue_work(tm.svc_wq, &r->work);
 }
 
-/* ---- recovery of a failed node's journal (§13.1, §13.2) ------------------ */
+/* ---- recovery of a failed node's journal (§15.1, §8.4) ------------------ */
 
 struct tess_recover {
 	struct work_struct work;
@@ -609,7 +609,7 @@ static void tess_recover_work(struct work_struct *w)
 		goto done;
 	}
 	if (!r->rebooted) {
-		/* Fence (§12.5): the failed node may write until its lease
+		/* Fence (§14.4): the failed node may write until its lease
 		 * runs out; add the longest leader overlap and I/O time. */
 		u32 wait = READ_ONCE(tm.lease_ms);
 
@@ -642,7 +642,7 @@ done:
 	/*
 	 * Files the failed node had open after they were deleted are orphans
 	 * nobody will close: free them now if this node mounts the file
-	 * system (orphans still open elsewhere are skipped, G26).
+	 * system (orphans still open elsewhere are skipped).
 	 */
 	if (has_slot) {
 		struct tess_sb *s = tess_mount_get(r->fs_id);
@@ -667,7 +667,7 @@ void tess_queue_recover(const struct tess_action *a)
 	queue_work(tm.svc_wq, &r->work);
 }
 
-/* ---- token reports for a new token server (§13.3) ------------------------ */
+/* ---- token reports for a new token server (§15.2) ------------------------ */
 
 struct tess_report {
 	struct work_struct work;

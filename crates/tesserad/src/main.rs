@@ -1,4 +1,4 @@
-//! `tesserad`: the per-node daemon (§12).
+//! `tesserad`: the per-node daemon (§14).
 //!
 //! It runs this node's member of the config store (Raft over the quorum
 //! nodes, `tesserad::daemon`), serves `tess` on a local socket, and keeps

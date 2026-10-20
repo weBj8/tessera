@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Inodes and directories (§10.2): lookup, create, mkdir, mknod, unlink,
+ * Inodes and directories (§11.2): lookup, create, mkdir, mknod, unlink,
  * rmdir, setattr, getattr, readdir. Each operation pins the tokens it needs
  * (vfs/tok.c), then makes one call into the Rust core under the mount
  * lock; the core keeps the change in its journaled metadata cache.
@@ -135,7 +135,7 @@ struct inode *tess_iget(struct super_block *sb, const struct tess_attr *a)
 		return inode;
 	}
 	tess_inode_set_attr(inode, a);
-	/* Snapshot files are read-only (§15.1). */
+	/* Snapshot files are read-only (§16.1). */
 	if (tess_is_snap_ino(a->ino))
 		inode->i_flags |= S_IMMUTABLE | S_NOATIME | S_NOCMTIME;
 	switch (a->mode & S_IFMT) {
@@ -222,7 +222,7 @@ static struct dentry *tess_lookup(struct inode *dir, struct dentry *d,
 }
 
 /*
- * `dirsync` / `sync` mounts and `chattr +S` directories (G20): a namespace
+ * `dirsync` / `sync` mounts and `chattr +S` directories: a namespace
  * change is committed before the call returns. Returns `err` unchanged
  * when it is already an error.
  */
@@ -256,7 +256,7 @@ static int tess_new(struct mnt_idmap *idmap, struct inode *dir,
 		if (S_ISDIR(mode))
 			mode |= S_ISGID;
 	}
-	/* The parent's default ACL shapes the mode and ACLs (§16.2). */
+	/* The parent's default ACL shapes the mode and ACLs (§16.5). */
 	err = tess_acl_create(dir, &mode, &dflt, &acl);
 	if (err)
 		return err;
@@ -420,7 +420,7 @@ static int tess_rmdir(struct inode *dir, struct dentry *d)
 }
 
 /*
- * rename (§D.5). The metadata token in XW makes the whole operation,
+ * rename (§11.2). The metadata token in XW makes the whole operation,
  * including the check that a directory is not moved below itself, atomic
  * cluster-wide. A replaced regular file's range token is taken first, as
  * for unlink.
@@ -577,7 +577,7 @@ static const char *tess_get_link(struct dentry *d, struct inode *inode,
 	return buf;
 }
 
-/* Data blocks freed per transaction when a file shrinks or goes (G26). */
+/* Data blocks freed per transaction when a file shrinks or goes. */
 #define TESS_TRIM_BUDGET 1024
 
 /*
@@ -696,7 +696,7 @@ static int tess_setattr(struct mnt_idmap *idmap, struct dentry *d,
 		inode_set_mtime_to_ts(inode, ia->ia_mtime);
 	if (ia->ia_valid & ATTR_CTIME)
 		inode_set_ctime_to_ts(inode, ia->ia_ctime);
-	/* The access ACL follows a mode change (§16.2). */
+	/* The access ACL follows a mode change (§16.5). */
 	if (ia->ia_valid & ATTR_MODE)
 		err = posix_acl_chmod(idmap, d, inode->i_mode);
 out:
@@ -762,7 +762,7 @@ static int tess_getattr(struct mnt_idmap *idmap, const struct path *path,
 		stat->attributes_mask |= STATX_ATTR_IMMUTABLE |
 					 STATX_ATTR_APPEND | STATX_ATTR_NODUMP;
 	}
-	/* The allocation unit: whole-block I/O is cheapest (§D.2). */
+	/* The allocation unit: whole-block I/O is cheapest (§11.2). */
 	stat->blksize = TESS_SB(inode->i_sb)->block_size;
 	return 0;
 }
@@ -875,7 +875,7 @@ static bool tess_inode_open_here(struct tess_sb *s, u64 ino)
 
 /*
  * Free the orphans nobody has open: left by a crash, or unlinked while
- * open on a node that went away (§9.3, I.10). Runs at mount.
+ * open on a node that went away (§10.3, I.10). Runs at mount.
  */
 void tess_reclaim_orphans(struct tess_sb *s)
 {

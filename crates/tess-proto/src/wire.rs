@@ -1,4 +1,4 @@
-//! Wire encoding (Appendix B.1).
+//! Wire encoding (§19.1).
 //!
 //! Integers are little-endian with no implicit padding. Variable-length
 //! byte strings are `u32 len + bytes`, vectors are `u32 count + elements`,

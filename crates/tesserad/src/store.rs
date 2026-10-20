@@ -1,4 +1,4 @@
-//! Durable state of the config store (§12.2) under `/var/lib/tessera`:
+//! Durable state of the config store (§14.1) under `/var/lib/tessera`:
 //!
 //! ```text
 //! node.toml     identity: cluster id, node id, name (written at join)
@@ -21,7 +21,7 @@ use tess_raft::{Entry, HardState, Restored, Snapshot};
 
 pub const DEFAULT_DIR: &str = "/var/lib/tessera";
 
-/// Who this node is (§12.1).
+/// Who this node is (§14.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Identity {

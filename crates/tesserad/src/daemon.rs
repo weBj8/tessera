@@ -1,4 +1,4 @@
-//! The `tesserad` event loop (§12.1, §12.2).
+//! The `tesserad` event loop (§14.1, §14.1).
 //!
 //! One thread owns the Raft node, its durable [`Store`] and the applied
 //! configuration; every input reaches it as an [`Ev`] on one channel:
@@ -12,7 +12,7 @@
 //! replicated to as a learner and promoted once it caught up, one voter
 //! change at a time. A daemon that never joined adopts its identity
 //! (cluster id, node id) from the first leader message that names its
-//! host (§12.3 admission; unauthenticated in this build, POC gap G7).
+//! host (§14.3), authenticated by the cluster key (§20.2).
 //!
 //! A second thread keeps the kernel module in line with the applied
 //! configuration (`SET_NSDS`, `MOUNT_PREPARE`, `SET_MEMBERSHIP`).
@@ -57,7 +57,7 @@ pub struct Opts {
     pub metrics_port: u16,
     /// Address the metrics endpoint binds (default all interfaces).
     pub metrics_addr: Ipv4Addr,
-    /// Bearer token scrapes must present (G53).
+    /// Bearer token scrapes must present.
     pub metrics_access: crate::metrics::Access,
 }
 
@@ -84,10 +84,10 @@ enum Reply {
 struct ModState {
     cfg: Option<ClusterConfig>,
     me: u32,
-    /// Disk lease end (§12.5); `None` = no lease.
+    /// Disk lease end (§14.4); `None` = no lease.
     lease: Option<Instant>,
     /// Expel the module for this incarnation (the node was declared
-    /// failed, §13.7).
+    /// failed, §15.5).
     expel: Option<u32>,
     /// Cluster key for the kernel transport (zero: none).
     key: [u8; 32],
@@ -356,7 +356,7 @@ fn failing_loop(socket: std::path::PathBuf) {
 }
 
 /// Token holders that did not answer a revoke within the deadline
-/// (`TokTimeoutReport`, §8.2.3, G39): declared failed, so the module
+/// (`TokTimeoutReport`, §9.4): declared failed, so the module
 /// expels them, their journals are recovered and their tokens freed; a
 /// node that is alive rejoins as a new incarnation.
 fn expel_unresponsive(
@@ -404,7 +404,7 @@ fn expel_unresponsive(
     }
 }
 
-/// Job worker (§19.3): while a job runs on a file system mounted here,
+/// Job worker (§18.2): while a job runs on a file system mounted here,
 /// claim its chunks from the config store, run them in the module and
 /// report back. Chunk work is idempotent: a chunk of a node that failed
 /// or restarted is simply run again.
@@ -517,7 +517,7 @@ fn push_module(
     if cfg.nodes.iter().all(|n| n.id != me || n.down) {
         return Ok(());
     }
-    // A build that cannot run at the committed level stays out (§19.5).
+    // A build that cannot run at the committed level stays out (§18.4).
     if !(tess_proto::MIN_FEATURE_LEVEL..=tess_proto::FEATURE_LEVEL).contains(&cfg.cluster.level) {
         return Err(format!(
             "the cluster runs at feature level {}, this build supports {}..={}: not joining",
@@ -537,7 +537,7 @@ fn push_module(
         let mut view = cfg.membership(me)?;
         view.auth_key = key;
         if st.epoch != 0 && (st.cluster_id != view.cluster_id || st.local != me) {
-            // One cluster per host (G12): the module keeps the cluster and
+            // One cluster per host: the module keeps the cluster and
             // node id it joined until it is unloaded.
             return Err(format!(
                 "the tessera module belongs to cluster {} as node {}, this daemon to cluster {} as node {me}: unmount everything and reload the module (rmmod tessera)",
@@ -1276,7 +1276,7 @@ impl Daemon {
     }
 
     /// Per tick: renew this node's disk lease, and on the leader declare
-    /// silent nodes failed (§12.3, §12.5).
+    /// silent nodes failed (§14.3, §14.4).
     fn liveness(&mut self) -> io::Result<()> {
         let now = Instant::now();
         let p = self.params();

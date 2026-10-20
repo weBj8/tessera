@@ -207,7 +207,7 @@ impl Fixed for BlockHeader {
     }
 }
 
-/// Recent writers of a block: up to 4 LSNs from distinct slots (§7.3, §13.2).
+/// Recent writers of a block: up to 4 LSNs from distinct slots (§7.3, §8.4).
 /// Zero entries are empty. 32 bytes at the end of every metadata block.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BlockTrailer {

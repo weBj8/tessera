@@ -80,7 +80,7 @@ impl Ctx<'_> {
     }
 
     /// The bucket of `hash`, made private first if a snapshot shares it
-    /// (§15.1): for changing it.
+    /// (§16.1): for changing it.
     fn bucket_mut(&mut self, dir: u64, d: &DiskInode, hash: u64) -> Result<Bucket, FsError> {
         let b = self.bucket(dir, d, hash)?;
         if self.geo.snap_cow == 0 {

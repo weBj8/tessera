@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-# POSIX byte-range lock helper for the VM harness (fcntl, §10.10).
+# POSIX byte-range lock helper for the VM harness (fcntl, §11.9).
 #   plock.py hold FILE START LEN SECONDS   write-lock a range, hold it
 #   plock.py try FILE START LEN [r|w]      non-blocking set; exit 1 if refused
 #   plock.py wait FILE START LEN           blocking write lock (F_SETLKW)

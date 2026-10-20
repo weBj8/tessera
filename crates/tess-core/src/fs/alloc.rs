@@ -1,4 +1,4 @@
-//! Block and inode allocation (§7.7, §9.1, Appendix I.8).
+//! Block and inode allocation (§7.7, §10.1, §7.5).
 //!
 //! Blocks are allocated as whole blocks from the regions this node uses,
 //! striping across disks round-robin. Freed blocks are quarantined until
@@ -44,7 +44,7 @@ pub struct AllocState {
     /// Disks that are down (their NSDs, §6.4): nothing new goes to them,
     /// so a block's copies land on disks that can be written now.
     pub down: BTreeSet<u32>,
-    /// Of `down`, those being repaired (written, not read, §14.2): the
+    /// Of `down`, those being repaired (written, not read, §12.7): the
     /// repair may put missing copies there.
     pub recovering: BTreeSet<u32>,
     /// Block pointers and generations of alloc map segments by `(map
@@ -150,7 +150,7 @@ impl Ctx<'_> {
     }
 
     /// Allocate one full block for `u`, striping round-robin over the
-    /// disks that take it (§9.1).
+    /// disks that take it (§10.1).
     pub fn alloc_for(&mut self, u: Use) -> Result<DiskAddr, FsError> {
         let nr = self.alloc.regions.len();
         let down = &self.alloc.down;
@@ -178,7 +178,7 @@ impl Ctx<'_> {
         Err(FsError::NoSpace)
     }
 
-    /// A block for `u` with `n` copies (§10.6): the first striped as
+    /// A block for `u` with `n` copies (§12): the first striped as
     /// [`Ctx::alloc_for`], each other on a disk of a failure group none of
     /// the copies before is in (as many as the disks allow: with fewer
     /// failure groups than copies, fewer copies, like GPFS's
@@ -224,7 +224,7 @@ impl Ctx<'_> {
         Ok(super::copies_ptr(self.geo, &addrs))
     }
 
-    /// A metadata block with the file system's metadata copies (§10.6).
+    /// A metadata block with the file system's metadata copies (§12).
     pub fn alloc_meta_ptr(&mut self) -> Result<BlockPtr, FsError> {
         let n = self.geo.repl_meta;
         self.alloc_ptr(Use::Meta, n)
@@ -559,7 +559,7 @@ impl Ctx<'_> {
 
     /// Mark `ino` an orphan (no links, still allocated) or not: the
     /// `ORPHAN` inode flag and `UsedFlagged` in its inode map, in the
-    /// caller's transaction (§9.3, I.10). Orphans are freed by the last
+    /// caller's transaction (§10.3, I.10). Orphans are freed by the last
     /// node using them, or found again by [`super::ops::Fs::orphans`] after
     /// a crash.
     pub(crate) fn set_orphan(&mut self, ino: u64, on: bool) -> Result<(), FsError> {

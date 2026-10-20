@@ -1,4 +1,4 @@
-//! Node-to-node transport state machine (§11.2, §11.4, §12.7, B.2).
+//! Node-to-node transport state machine (§13.2, §13.2, §14.3, B.2).
 //!
 //! [`Node`] owns the membership view, one logical connection per peer and
 //! the `PING` service (`Hello`, `Ping`, `Goodbye`). It never touches a
@@ -234,7 +234,7 @@ impl Node {
         self.actions.pop_front()
     }
 
-    /// Install a membership view (§12.7). Views with an epoch not newer
+    /// Install a membership view (§14.3). Views with an epoch not newer
     /// than the current one are rejected, except an identical re-push.
     pub fn set_membership(&mut self, m: Membership, now_ns: u64) -> Result<(), TessErr> {
         self.now_ns = now_ns;
@@ -255,7 +255,7 @@ impl Node {
                 v.peer_timeout_ms = m.peer_timeout_ms;
                 return Ok(());
             }
-            // One cluster and one node id per host (G12): the module stays
+            // One cluster and one node id per host: the module stays
             // in the cluster it joined until it is reloaded.
             if m.cluster_id != v.cluster_id || m.local != v.local {
                 return Err(TessErr::Denied);
@@ -321,7 +321,7 @@ impl Node {
         Ok(())
     }
 
-    /// Ping and dial interval of the view (G11).
+    /// Ping and dial interval of the view.
     fn ping_ns(&self) -> u64 {
         match self.view.as_ref().map_or(0, |v| v.ping_ms) {
             0 => PING_INTERVAL_NS,

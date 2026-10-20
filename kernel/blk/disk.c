@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Disk access for a mount (§6.1, §11.5): opens each NSD of the file system
+ * Disk access for a mount (§6.1, §13.5): opens each NSD of the file system
  * through its access path (a local block device, or the NSD protocol to
  * the disk's server) and executes the I/O queued by the Rust core. A disk
- * of the file system is a mirror group of 1 to 3 NSDs (§10.6): writes go
- * to every member that is up or recovering, reads to the first up one.
+ * of the file system is one NSD; a block has 1 to 3 copies on disks of
+ * different failure groups (§12): writes go to every copy whose disk is
+ * up or recovering, reads to a fresh copy on an up disk.
  *
  * Metadata I/O is synchronous and runs under the mount lock; it is small
  * and the core batches it per operation. Remote requests are split into
@@ -239,13 +240,13 @@ static void reopen_member(struct tess_sb *s, struct tess_disk *d, u32 i)
 }
 
 /*
- * I/O on logical disk `disk` (§10.6). Reads go to the first up member,
+ * I/O on logical disk `disk` (§12). Reads go to the first up member,
  * then to the others on failure. A write must reach every member that is
  * not down: the copies stay identical, so any of them can be read. A
  * member that cannot take it (server unreachable, not opened) is retried
  * until it does or the cluster declares it down (its server failed, or
  * `tess nsd stop`); after TESS_MEMBER_RETRY_MS the write fails. A down
- * member is resynchronized before it is up again (§14.2). An I/O disk
+ * member is resynchronized before it is up again (§12.7). An I/O disk
  * number with a member selector (labels) addresses one member only.
  */
 static int disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf,
@@ -365,7 +366,7 @@ static int disk_write(struct tess_sb *s, struct tess_disk *d, u64 off,
 		}
 		/*
 		 * Done once an up member has it; a disk with no member up but
-		 * one recovering (block copies being repaired, §14.2) takes
+		 * one recovering (block copies being repaired, §12.7) takes
 		 * writes there.
 		 */
 		if (!pending)
@@ -383,7 +384,7 @@ static int disk_write(struct tess_sb *s, struct tess_disk *d, u64 off,
 }
 
 /*
- * State of logical disk `disk` for block copies (§10.6): UP if a member
+ * State of logical disk `disk` for block copies (§12): UP if a member
  * is up (read and written), RECOVERING if none is up but one is
  * recovering (written, not read: its copies are being repaired), DOWN
  * otherwise (its copies are left; repaired when it comes back).
@@ -437,7 +438,7 @@ static void report_disk_failing(struct tess_sb *s, u32 disk)
 }
 
 /*
- * I/O on every copy of a block (§10.6): `disk`/`off` and `alt`. A read
+ * I/O on every copy of a block (§12): `disk`/`off` and `alt`. A read
  * goes to the first copy on a disk that is up and answers. A write goes
  * to every copy on a disk that is not down (a recovering disk takes it,
  * its other copies being repaired); it succeeds once a copy on an up disk
@@ -447,7 +448,7 @@ static void report_disk_failing(struct tess_sb *s, u32 disk)
  * write fails. `fn` does one copy. `*missed` (if given) gets bit i for
  * each copy a write missed (skipped, failed on a recovering disk, or its
  * disk went down) or a read failed on: the caller has it marked stale or
- * rewritten (§14.2).
+ * rewritten (§12.7).
  */
 static int copies_io(struct tess_sb *s, u32 disk, u64 off,
 		     const struct tess_copy *alt, bool write,
@@ -493,7 +494,7 @@ static int copies_io(struct tess_sb *s, u32 disk, u64 off,
 	}
 	/*
 	 * Reads: a copy on a disk attached to this node first, unless the
-	 * file system reads the first copy (readReplicaPolicy, §10.6).
+	 * file system reads the first copy (readReplicaPolicy, §12).
 	 */
 	if (!write && !READ_ONCE(s->read_first)) {
 		int pass;
@@ -617,7 +618,7 @@ static void copy_at(u32 disk, u64 off, const struct tess_copy *alt, int i,
 
 /*
  * A metadata read found copies `bad` unreadable and read another: they
- * are rewritten with what it read (§14.2, GPFS: a bad replica is
+ * are rewritten with what it read (§12.7, GPFS: a bad replica is
  * rewritten from a good one). Under s->lock with the block's token held,
  * so no write to it can be in flight; a copy that fails again stays as it
  * is (its disk is reported failing).
@@ -706,7 +707,7 @@ static void compare_copies(struct tess_sb *s, const struct tess_io *io,
 			;
 		for (k = at; k < io->len; k++)
 			ndiff += x[k] != y[k];
-		/* The 64 KiB block holding it, header fields (§I.2). */
+		/* The 64 KiB block holding it, header fields (§7.4). */
 		b = at & ~(size_t)0xffff;
 		/*
 		 * Only directory blocks: a read merged with its neighbours
@@ -739,7 +740,7 @@ int tess_loc_rw(struct tess_sb *s, const struct tess_loc *l, void *buf,
 	 * --replicate` rewrites it. */
 	if (!missed || !l->ino || (!write && err))
 		return err;
-	/* Copies this write missed are stale from the next commit (§14.2). */
+	/* Copies this write missed are stale from the next commit (§12.7). */
 	tess_lock(s);
 	for (i = 0; i < 3; i++) {
 		u32 d;
@@ -771,7 +772,7 @@ static int disk_zero(struct tess_sb *s, u32 disk, u64 off, u64 len)
 	if (!get_disk(s, disk))
 		return -ENODEV;
 	if (start == off && end == off + len) {
-		/* Zeroes in bounded pieces, through every mirror. */
+		/* Zeroes in bounded pieces. */
 		u64 step = min_t(u64, len, TESS_NSD_MAX);
 
 		buf = kvzalloc(step, GFP_NOIO);
@@ -863,7 +864,7 @@ int tess_disk_flush(struct tess_sb *s, u32 disk)
 			first_err = err;
 	}
 	/*
-	 * A disk being repaired (no member up, §14.2): its flush counts. A
+	 * A disk being repaired (no member up, §12.7): its flush counts. A
 	 * disk that is down took none of the writes (block copies skip it,
 	 * the others failed): nothing to flush.
 	 */
@@ -1017,7 +1018,7 @@ static int open_member(struct tess_sb *s, struct tess_disk *d, u32 i,
 	if (n < 0)
 		return n;
 	if (n == 0) {
-		/* Remote: the NSD protocol to the disk's server (§11.5). */
+		/* Remote: the NSD protocol to the disk's server (§13.5). */
 		err = tess_nsd_call_once(m->server, m->nsd_id, TESS_SERVE_INFO,
 					 0, NULL, 0, &size);
 		if (err) {
@@ -1057,7 +1058,7 @@ static int open_member(struct tess_sb *s, struct tess_disk *d, u32 i,
  * the disk works on its other copies.
  */
 /*
- * Disks the file system gained while mounted (§19.3, `tess fs add-disk`
+ * Disks the file system gained while mounted (§18.2, `tess fs add-disk`
  * on a node that mounts it): open the ones this mount does not have yet
  * and hand them to the core. Their members' labels are checked against
  * the file system. Mount lock held; it is dropped while the disks are
@@ -1201,7 +1202,7 @@ int tess_disks_open(struct tess_sb *s)
 		}
 		/*
 		 * A disk declared down is skipped: its block copies are read
-		 * from other disks (§10.6), and without copies its blocks fail
+		 * from other disks (§12), and without copies its blocks fail
 		 * when used. A disk that should work but cannot be opened is
 		 * an error.
 		 */

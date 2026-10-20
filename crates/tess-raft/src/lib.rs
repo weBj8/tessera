@@ -1,4 +1,4 @@
-//! Raft consensus for the cluster configuration store (§12.2).
+//! Raft consensus for the cluster configuration store (§14.1).
 //!
 //! Sans-I/O like the rest of the core: [`Raft`] never touches disks,
 //! sockets or clocks. The embedder (`tesserad`) feeds it messages
@@ -418,7 +418,7 @@ impl Raft {
 
     /// True while this node is leader and a majority answered within the
     /// last `ticks` ticks: no other leader can have been elected in that
-    /// window (§12.5 lease grants come only from such a leader).
+    /// window (§14.4 lease grants come only from such a leader).
     pub fn leader_lease(&self, ticks: u32) -> bool {
         self.role == Role::Leader && self.quorum_recent(ticks.min(self.cfg.election_ticks))
     }

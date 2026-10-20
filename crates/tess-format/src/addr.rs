@@ -59,7 +59,7 @@ pub struct BlockPtr {
     /// Subblocks used: S for a full block, fewer for a fragment.
     pub nsub: u16,
     pub flags: u16,
-    /// Snapshot epoch the block was allocated in (§15.1): the id of the
+    /// Snapshot epoch the block was allocated in (§16.1): the id of the
     /// newest snapshot taken before it. Snapshots with a larger id share
     /// it, so it is copied on write and kept when the file drops it.
     pub birth: u64,

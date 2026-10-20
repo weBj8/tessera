@@ -142,7 +142,7 @@ impl Client {
         }
     }
 
-    /// A job command (§19.3).
+    /// A job command (§18.2).
     pub fn job(&self, cmd: crate::proto::JobCmd) -> Res<Response> {
         self.call_retry(&Request::Job(cmd))
     }

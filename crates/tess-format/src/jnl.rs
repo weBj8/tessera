@@ -1,4 +1,4 @@
-//! Journal log pages and records (§7.9, Appendix H).
+//! Journal log pages and records (§8, §7.9).
 //!
 //! Page layout (4 KiB):
 //!
@@ -268,7 +268,7 @@ impl<'a> Iterator for PageIter<'a> {
     }
 }
 
-/// Record kinds (Appendix H).
+/// Record kinds (§7.9).
 pub mod kind {
     pub const TX_BEGIN: u8 = 1;
     pub const TX_END: u8 = 2;
@@ -290,7 +290,7 @@ pub mod kind {
     pub const XATTR_REMOVE: u8 = 51;
     pub const QUOTA_DELTA: u8 = 60;
     pub const BLOCK_IMAGE: u8 = 70;
-    /// A block image of a metadata block with other copies (§10.6).
+    /// A block image of a metadata block with other copies (§12).
     pub const BLOCK_IMAGE_COPIES: u8 = 71;
     pub const ORPHAN_ADD: u8 = 80;
     pub const ORPHAN_DEL: u8 = 81;

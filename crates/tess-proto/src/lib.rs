@@ -1,4 +1,4 @@
-//! Tessera kernel wire protocol (architecture §11.2, Appendix B).
+//! Tessera kernel wire protocol (architecture §13.2, §13).
 //!
 //! `no_std` + `alloc`, no `unsafe`, no panics on data-dependent paths. The
 //! same crate is linked into the kernel module (through `tess-kabi`) and
@@ -34,11 +34,11 @@ pub use frame::{Kind, RpcHeader, Svc};
 pub use types::TessErr;
 pub use wire::{Wire, WireError};
 
-/// Wire protocol major version (§19.6). Peers negotiate `[proto_min,
+/// Wire protocol major version (§19). Peers negotiate `[proto_min,
 /// proto_max]` in `Hello`; frames carry the negotiated major.
 pub const PROTO_VERSION: u8 = 1;
 
-/// Feature level of this build (§19.5): the newest wire messages and
+/// Feature level of this build (§18.4): the newest wire messages and
 /// on-disk features it can use. A cluster runs at its *committed* level,
 /// raised by `tess upgrade commit` once every node supports it; a build
 /// whose level is below the committed one cannot join.

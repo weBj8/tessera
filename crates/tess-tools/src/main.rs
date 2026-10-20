@@ -1,4 +1,4 @@
-//! `tess-tools`: offline disk tools (§19.1, §23): NSD labels, `mkfs` and
+//! `tess-tools`: offline disk tools (§18.1, §23): NSD labels, `mkfs` and
 //! `dump` on block devices or image files.
 //!
 //! These run on a node that can open every disk directly; the cluster
@@ -68,7 +68,7 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         slot: u16,
     },
-    /// Check an unmounted file system (§19.7); exit status 1 if it is not
+    /// Check an unmounted file system (§18.5); exit status 1 if it is not
     /// clean.
     Fsck {
         /// File system id (32 hex digits).
