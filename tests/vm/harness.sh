@@ -794,6 +794,8 @@ chaos_evidence() {
 			vm "$v" "ls -f /mnt/fs3/w >/tmp/w.list; wc -l </tmp/w.list
 				for f in $lost; do echo \"\$f: listed \$(grep -cx \$f /tmp/w.list) stat \$(stat -c '%i %s' /mnt/fs3/w/\$f 2>&1 | tail -c 60)\"; done
 				dmesg | grep -vE 'DBG|freeing inode' | grep tessera | tail -n 30
+				echo '--- copies that differed (check_copies) and the rounds'
+				dmesg | grep -E 'CHECK|chaos round' | head -n 60
 				journalctl -u tesserad --no-pager -o short-precise | tail -n 30" || true
 		done
 		for v in "${VMS[@]}"; do
@@ -821,6 +823,15 @@ chaos_evidence() {
 chaos() {
 	local m=/mnt/fs3 rounds=${CHAOS_ROUNDS:-6} r v i victim act k t
 	local actions=(${CHAOS_ACTIONS:-powercut partition daemonkill})
+	# CHAOS_CHECK=1: every metadata read compares all copies and logs
+	# differing ones (module parameter check_copies, also after reboots).
+	for v in "${VMS[@]}"; do
+		if [ -n "${CHAOS_CHECK:-}" ]; then
+			vm "$v" "echo 'options tessera check_copies=1' >/etc/modprobe.d/tessera-check.conf"
+		else
+			vm "$v" "rm -f /etc/modprobe.d/tessera-check.conf"
+		fi
+	done
 	up
 	check >/dev/null
 	vm "$BUILD_VM" "tess cluster set --lease-ms 5000 --failure-ms 8000 --ping-ms 500 --peer-timeout-ms 3000"
@@ -856,6 +867,9 @@ chaos() {
 		act=${actions[$(((r - 1) % ${#actions[@]}))]}
 		k=$(($(printf '%s\n' "${VMS[@]}" | grep -nx "$victim" | cut -d: -f1)))
 		log "round $r/$rounds: $act $victim"
+		for v in "${VMS[@]}"; do
+			vm "$v" "echo 'tessera: chaos round $r: $act $victim' >/dev/kmsg" 2>/dev/null || true
+		done
 		t=$SECONDS
 		case $act in
 		powercut)
@@ -929,6 +943,9 @@ chaos() {
 		fi
 		if vm "$BUILD_VM" "tess nsd list" | awk -v n="d$k" '$1 == n {print $4}' | grep -q down; then
 			log "resynchronizing d$k"
+			for v in "${VMS[@]}"; do
+				vm "$v" "echo 'tessera: chaos round $r: resync d$k' >/dev/kmsg" 2>/dev/null || true
+			done
 			# EAGAIN while the server is still joining: again.
 			vm "${VMS[$(((k) % ${#VMS[@]}))]}" "for i in 1 2 3 4 5 6; do tess nsd start d$k && break; sleep 5; done" |
 				tee -a "$LOGS/chaos.resync"

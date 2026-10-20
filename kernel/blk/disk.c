@@ -631,6 +631,49 @@ static int rw_one(struct tess_sb *s, u32 disk, u64 off, void *arg)
 	return tess_disk_rw(s, disk, off, a->buf, a->len, a->write);
 }
 
+/*
+ * Debugging aid (module parameter check_copies): after a metadata read,
+ * read every other copy whose disk is up and log the ones that differ
+ * (a copy that missed a write without being repaired).
+ */
+static bool check_copies;
+module_param(check_copies, bool, 0644);
+MODULE_PARM_DESC(check_copies, "compare every copy of each metadata block read (debugging)");
+
+static void compare_copies(struct tess_sb *s, const struct tess_io *io,
+			   const void *buf)
+{
+	struct tess_copy c[3] = { { .disk = io->disk, .off = io->off },
+				  io->alt[0], io->alt[1] };
+	void *tmp;
+	int i;
+
+	if (!io->alt[0].disk && !io->alt[1].disk)
+		return;
+	tmp = tess_buf_alloc(io->len, GFP_NOIO);
+	if (!tmp)
+		return;
+	for (i = 0; i < 3; i++) {
+		size_t at;
+
+		if (!c[i].disk || disk_state(s, c[i].disk) != TESS_DISK_UP)
+			continue;
+		if (tess_disk_rw(s, c[i].disk, c[i].off, tmp, io->len, false))
+			continue;
+		if (!memcmp(tmp, buf, io->len))
+			continue;
+		for (at = 0; at < io->len && ((u8 *)tmp)[at] == ((const u8 *)buf)[at]; at++)
+			;
+		pr_warn("tessera: CHECK unit %u/%llu len %llu: copy %d (disk %u at %llu) differs from the one read at byte %zu (owner %llu logical %llu / %llu %llu)\n",
+			io->disk, io->off, io->len, i, c[i].disk, c[i].off, at,
+			*(const u64 *)((const u8 *)buf + 16),
+			*(const u64 *)((const u8 *)buf + 28),
+			*(const u64 *)((u8 *)tmp + 16),
+			*(const u64 *)((u8 *)tmp + 28));
+	}
+	tess_buf_free(tmp, io->len);
+}
+
 /* Read or write a block of file data at every copy of `l` (copies_io). */
 int tess_loc_rw(struct tess_sb *s, const struct tess_loc *l, void *buf,
 		size_t len, bool write)
@@ -806,6 +849,8 @@ int tess_drain(struct tess_sb *s)
 				      &a, &bad);
 			if (!e && bad)
 				heal(s, &io, buf, bad);
+			if (!e && READ_ONCE(check_copies))
+				compare_copies(s, &io, buf);
 			if (!e)
 				tess_fs_fill(s->fs, io.disk, io.off, buf, io.len);
 			tess_buf_free(buf, io.len);
