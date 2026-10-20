@@ -434,9 +434,35 @@ impl Services {
         now_ns: u64,
     ) -> Result<(), TessErr> {
         let before = self.node.members();
+        let me = self.node.local();
         self.node.set_membership(m, now_ns)?;
         let after = self.node.members();
+        // This node was expelled and is back as a new incarnation: the
+        // cluster moved its roles and recovered its journals meanwhile.
+        // What it served is stale (a second replay of its own journal,
+        // read from its own out-of-date copy, overwrote newer blocks in
+        // chaos); the new token server's view decides.
+        let reborn = me.is_some_and(|l| {
+            before
+                .iter()
+                .any(|(n, inc)| *n == l && after.iter().all(|(a, i)| *a != l || *i != *inc))
+        });
+        if reborn {
+            let served: Vec<[u8; 16]> = self.serving.iter().copied().collect();
+            for fs in served {
+                self.ts.forget_fs(&fs);
+                self.plocks.remove(&fs);
+            }
+            self.serving.clear();
+            self.reporting.clear();
+            self.out.retain(|o| !matches!(o, Out::Recover { .. }));
+            return Ok(());
+        }
         for (n, inc) in before {
+            // Never this node itself: another node recovers it.
+            if Some(n) == me {
+                continue;
+            }
             // Gone, or back as a new incarnation: the old one failed.
             if after.iter().all(|(a, i)| *a != n || *i != inc) {
                 // Its missed revoke deadline is answered: it was declared

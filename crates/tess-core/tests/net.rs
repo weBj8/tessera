@@ -870,6 +870,31 @@ mod svc {
         );
     }
 
+    /// A token server that was expelled and comes back as a new
+    /// incarnation (chaos: cut off while it served the tokens) never
+    /// recovers anyone from its stale table, itself least of all: the
+    /// cluster did that while it was away, and a second replay of its
+    /// journal would overwrite newer blocks.
+    #[test]
+    fn a_reborn_token_server_recovers_nobody() {
+        let mut c = Cluster::new();
+        assert_eq!(c.acquire(0, Mode::Xw), Mode::Xw);
+        assert_eq!(c.acquire(2, Mode::Ro), Mode::Ro);
+        // Node 1 (the token server) is back as incarnation 1, and node
+        // 3 as incarnation 1 too (it failed meanwhile).
+        let now = c.net.now;
+        let mut v = view(3, 5, 1);
+        for m in v.members.iter_mut() {
+            if m.node == 1 || m.node == 3 {
+                m.incarnation = 1;
+            }
+        }
+        c.net.nodes[0].set_membership(v, now).unwrap();
+        let _ = c.settle(0);
+        assert!(c.recover.iter().all(|(n, _)| *n != 0), "{:?}", c.recover);
+        assert!(!c.net.nodes[0].is_token_server(&FS));
+    }
+
     #[test]
     fn frozen_holder_is_recovered_before_its_tokens_move() {
         let mut c = Cluster::new();
