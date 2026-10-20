@@ -3350,3 +3350,44 @@ fn add_a_disk_after_removing_one() {
     let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(r.clean(), "{:?}", r.problems);
 }
+
+/// Self-heal of metadata reads (§14.2): a disk whose contents are garbage
+/// while it still counts as up (wiped or replaced before it was declared
+/// down) fails the checks of the blocks read from it; each is read again
+/// from its other copies, so with two copies of metadata everything is
+/// still found.
+#[test]
+fn a_wiped_disk_still_up_is_read_around() {
+    let mut d = Disks::new(&[96 * MB, 96 * MB, 96 * MB]);
+    let id = d.mkfs_meta(2, &[], 0, 2, 2);
+    let mut fs = d.mount(id, 0);
+    let dir = create(&mut fs, &mut d, ROOT, "dir", mode::S_IFDIR | 0o755).unwrap();
+    for i in 0..200 {
+        create(
+            &mut fs,
+            &mut d,
+            dir,
+            &format!("f{i:03}"),
+            mode::S_IFREG | 0o644,
+        )
+        .unwrap();
+    }
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    // The disk of the directory's first block copy: garbage past its
+    // descriptor area.
+    let mut fs = d.mount(id, 0);
+    let victim = drive(&mut fs, &mut d, |x| x.debug_block_copies(dir)).unwrap()[0].addr[0].disk;
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    let start = d.labels[victim as usize - 1].data_start as usize + MB as usize;
+    d.data[victim as usize - 1][start..].fill(0x5a);
+    let mut fs = d.mount(id, 1);
+    for i in 0..200 {
+        assert!(
+            drive(&mut fs, &mut d, |x| x
+                .lookup(dir, format!("f{i:03}").as_bytes()))
+            .unwrap()
+            .is_some(),
+            "f{i:03}"
+        );
+    }
+}

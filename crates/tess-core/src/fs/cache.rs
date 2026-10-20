@@ -137,6 +137,10 @@ pub struct Cache {
     /// go to any copy, writes go to every copy. Empty without metadata
     /// copies.
     alts: BTreeMap<Loc, Alts>,
+    /// Units read again copy by copy after one failed its check (§14.2,
+    /// self-heal): the copies, and how many were tried. The read of a
+    /// unit here goes to copy `tried - 1` (0: `loc` itself) alone.
+    pub retry: BTreeMap<Loc, (u8, Alts)>,
     /// Reads requested by failed operations: loc → length.
     wanted: BTreeMap<Loc, u32>,
     /// Clean units in load order, for eviction.
@@ -160,6 +164,7 @@ impl Cache {
             ifile_root: None,
             units: BTreeMap::new(),
             alts: BTreeMap::new(),
+            retry: BTreeMap::new(),
             wanted: BTreeMap::new(),
             fifo: VecDeque::new(),
             bytes: 0,
@@ -492,6 +497,45 @@ impl Cache {
 
     /// Drop clean units inside `[off, off + len)` of `disk` (a freed block
     /// that may be reused with a different unit layout).
+    /// The unit at `loc` (`len` bytes) failed its check (a copy holds
+    /// garbage: wiped, or a write it missed): read it again from its next
+    /// copy not in `skip` (disks that are down). False when every copy
+    /// was tried (it is corrupt).
+    pub fn retry_copy(&mut self, loc: Loc, len: usize, skip: impl Fn(u32) -> bool) -> bool {
+        let (mut tried, alt) = self
+            .retry
+            .get(&loc)
+            .copied()
+            .unwrap_or((0, self.alts_of(loc)));
+        if alt.is_none() {
+            return false;
+        }
+        let copies: Vec<Loc> = core::iter::once(loc).chain(alt.iter().copied()).collect();
+        loop {
+            tried += 1;
+            let Some(c) = copies.get(usize::from(tried) - 1) else {
+                self.retry.remove(&loc);
+                return false;
+            };
+            if !skip(c.disk) {
+                break;
+            }
+        }
+        self.retry.insert(loc, (tried, alt));
+        self.forget(loc);
+        let _ = self.want(loc, len);
+        true
+    }
+
+    /// The copy the next read of `loc` goes to, if it is being read copy
+    /// by copy ([`Cache::retry_copy`]).
+    pub fn retry_source(&self, loc: Loc) -> Option<Loc> {
+        let (tried, alt) = self.retry.get(&loc)?;
+        core::iter::once(loc)
+            .chain(alt.iter().copied())
+            .nth(usize::from(*tried).checked_sub(1)?)
+    }
+
     pub fn forget_range(&mut self, disk: u32, off: u64, len: u64) {
         let keys: Vec<Loc> = self
             .units

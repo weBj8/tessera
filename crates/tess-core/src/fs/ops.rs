@@ -177,6 +177,8 @@ pub struct Fs {
     /// Reads merged by `queue_reads`: start and the lengths of the units
     /// they cover, split again by `fill`.
     merged: alloc::collections::BTreeMap<Loc, Vec<u32>>,
+    /// Reads of one copy of a unit (`Cache::retry_copy`): copy → unit.
+    redirect: alloc::collections::BTreeMap<Loc, Loc>,
     /// Results of a check in progress, kept across its `Need` retries.
     pub(super) fsck_memo: Option<super::fsck::Memo>,
     /// Offline tools: a disk may be any mirror member, not only the one
@@ -298,6 +300,7 @@ impl Fs {
             cur_owner: None,
             missed: Vec::new(),
             merged: alloc::collections::BTreeMap::new(),
+            redirect: alloc::collections::BTreeMap::new(),
             fsck_memo: None,
             any_member: false,
             failed: false,
@@ -405,6 +408,7 @@ impl Fs {
 
     /// Bytes read for an [`IoReq::Read`].
     pub fn fill(&mut self, loc: Loc, data: Vec<u8>) {
+        let loc = self.redirect.remove(&loc).unwrap_or(loc);
         let Some(parts) = self.merged.remove(&loc) else {
             self.cache.fill(loc, data);
             return;
@@ -475,6 +479,20 @@ impl Fs {
         // to each other the same way (§10.6): one read from any copy.
         let mut run: Option<(Loc, Alts, u64, Vec<u32>)> = None;
         for (loc, len) in self.cache.take_wanted() {
+            // One copy alone: after another failed its check.
+            if let Some(c) = self.cache.retry_source(loc) {
+                if c != loc {
+                    self.redirect.insert(c, loc);
+                }
+                self.merged.remove(&c);
+                self.queued_reads += u64::from(len);
+                self.queue.push_back(IoReq::Read {
+                    loc: c,
+                    len,
+                    alt: Alts::NONE,
+                });
+                continue;
+            }
             let alt = self.cache.alts_of(loc);
             if let Some((start, salt, total, parts)) = run.as_mut()
                 && start.disk == loc.disk

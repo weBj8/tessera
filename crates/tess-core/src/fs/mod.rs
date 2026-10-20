@@ -287,17 +287,44 @@ impl Ctx<'_> {
             return Ok(block::open_trusted(self.read(loc, bs)?, exp)?);
         }
         let b = self.read(loc, bs)?;
-        let r = block::open(b, exp)?;
-        // Contents checked once per read from disk, like the CRC.
-        let pl = b.get(block::payload_range(bs)?).ok_or(FsError::Corrupt)?;
-        match exp.block_type {
-            BlockType::Dir => tess_format::dir::DirBlockRef::check(pl)?,
-            BlockType::Alloc => tess_format::region::SegmentRef::check(pl)?,
-            _ => {}
-        }
+        let checked = (|| {
+            let r = block::open(b, exp)?;
+            // Contents checked once per read from disk, like the CRC.
+            let pl = b.get(block::payload_range(bs)?).ok_or(FsError::Corrupt)?;
+            match exp.block_type {
+                BlockType::Dir => tess_format::dir::DirBlockRef::check(pl)?,
+                BlockType::Alloc => tess_format::region::SegmentRef::check(pl)?,
+                _ => {}
+            }
+            Ok::<_, FsError>(r)
+        })();
         let src = self.tx.src(loc);
-        self.cache.set_verified(src);
-        Ok(r)
+        match checked {
+            Ok(r) => {
+                self.cache.set_verified(src);
+                if !self.cache.retry.is_empty() {
+                    self.cache.retry.remove(&src);
+                }
+                Ok(r)
+            }
+            Err(e) => Err(self.bad_copy(src, bs, e)),
+        }
+    }
+
+    /// The unit at `loc` failed its check with `e`: if it has another copy
+    /// not tried yet, read that one (self-heal, §14.2; a copy may be
+    /// garbage: a disk wiped, or replaced, before it was declared down)
+    /// and return `Need`; else `e`.
+    pub fn bad_copy(&mut self, loc: Loc, len: usize, e: FsError) -> FsError {
+        if self.tx.has(loc) || e == FsError::Need {
+            return e;
+        }
+        let down = &self.alloc.down;
+        if self.cache.retry_copy(loc, len, |d| down.contains(&d)) {
+            FsError::Need
+        } else {
+            e
+        }
     }
 
     /// The cache unit of metadata block `p` (its first copy), with its
@@ -519,9 +546,26 @@ impl Ctx<'_> {
     /// The inode `ino`; `Stale` if it is not allocated.
     pub fn inode(&mut self, ino: u64) -> Result<DiskInode, FsError> {
         let rec = self.rec(ino)?;
-        match inode::read_record(rec, ino)? {
-            Some(d) if !d.is_free() => Ok(d),
-            _ => Err(FsError::Stale),
+        match inode::read_record(rec, ino) {
+            Ok(Some(d)) if !d.is_free() => {
+                if !self.cache.retry.is_empty() && self.view.is_none() {
+                    let (loc, _) = self.inode_loc(ino)?;
+                    self.cache.retry.remove(&loc);
+                }
+                Ok(d)
+            }
+            Ok(_) => Err(FsError::Stale),
+            // A record that fails its checksum: another copy of its
+            // inode file block may hold it (self-heal, §14.2).
+            Err(e) => {
+                let e = FsError::from(e);
+                if self.view.is_some() {
+                    return Err(e);
+                }
+                let (loc, _) = self.inode_loc(ino)?;
+                let sub = self.geo.sub_size() as usize;
+                Err(self.bad_copy(loc, sub, e))
+            }
         }
     }
 

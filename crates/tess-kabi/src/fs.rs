@@ -867,7 +867,7 @@ pub unsafe extern "C" fn tess_fs_add_disk(f: *mut tess_fs, now: tess_ts) -> i32 
     };
     if let Err(e) = r {
         #[cfg(target_os = "none")]
-        if e != FsError::Need {
+        if !matches!(e, FsError::Need | FsError::NeedTok | FsError::NeedDisk) {
             let why = f.fs.as_mut().map_or("", |x| x.take_why());
             crate::kernel::klog(&alloc::format!(
                 "tessera: add disk {index}: {e:?} {why} (mount disks {}, desc set {:?})",
