@@ -1321,9 +1321,19 @@ pub unsafe extern "C" fn tess_fs_mount(f: *mut tess_fs, now: tess_ts) -> i32 {
             .filter(|d| d.member == 0 && d.index != skip)
             .zip(&f.data_start)
         {
-            // A removed disk is never read (§19.3).
+            // A removed disk is never read (§19.3). A disk that is down
+            // (every member) is not opened: its block copies are read
+            // elsewhere (§10.6); its data area starts where every NSD
+            // label puts it, so its copies' locations stay right.
             let removed = d.state == tess_proto::ctl::disk_state::REMOVED;
-            let Some(s) = s.or(removed.then_some(0)) else {
+            let down = f
+                .prep
+                .members(d.index)
+                .all(|m| m.state == tess_proto::ctl::disk_state::DOWN);
+            let Some(s) = s
+                .or(removed.then_some(0))
+                .or(down.then_some(tess_format::label::DATA_ALIGN))
+            else {
                 // A label of every disk must be verified first.
                 return TESS_EINVAL;
             };
