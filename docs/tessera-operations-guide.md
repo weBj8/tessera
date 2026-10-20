@@ -197,8 +197,9 @@ tess fs scrub fs5 --repair    # rewrites differing or unreadable copies
 
 Metadata is compared under the file system barrier (the other nodes commit
 and pause a few seconds at a time), file data under each file's range
-token. With `--repair` a metadata block is rewritten from a copy whose
-checksum holds, a data block from its first readable copy. Copies that
+token. With `--repair` a metadata block is rewritten from its newest copy
+whose checksum holds (every metadata block carries a version), a data block
+from its first readable copy. Copies that
 missed writes are marked stale and repaired by `tess nsd start`, so a
 difference reported here means a disk fault or a bug.
 

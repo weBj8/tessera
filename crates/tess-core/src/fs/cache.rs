@@ -88,6 +88,31 @@ struct Unit {
     unsealed: bool,
 }
 
+/// A metadata block read or written (tracing, `Cache::trace`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetaEvent {
+    pub what: MetaOp,
+    pub loc: Loc,
+    pub block_type: u16,
+    pub owner: u64,
+    pub logical: u64,
+    /// Version read, or written over (`Write`).
+    pub base: u64,
+    /// Version written; for `StaleRead` the newest this node saw.
+    pub lsn: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MetaOp {
+    Read = 1,
+    Write = 2,
+    /// A read returned an older version than this node saw before.
+    StaleRead = 3,
+    /// Journal replay wrote this version.
+    Replay = 4,
+}
+
 /// A dirty unit handed to the journal writer.
 pub struct Dirty<'a> {
     pub loc: Loc,
@@ -143,6 +168,17 @@ pub struct Cache {
     pub retry: BTreeMap<Loc, (u8, Alts)>,
     /// Reads requested by failed operations: loc → length.
     wanted: BTreeMap<Loc, u32>,
+    /// Version clock of metadata blocks (`BlockHeader::lsn`, §7.9): the
+    /// highest version read or written here. A commit stamps every block
+    /// it changes with one more, so versions only grow, across nodes too
+    /// (a block is read before it is changed: a Lamport clock).
+    pub vclock: u64,
+    /// Debugging (`Fs::set_trace`): metadata block reads and writes are
+    /// recorded in `events` for the embedder to log, and a read of an
+    /// older version than this node saw of the same block is reported.
+    pub trace: bool,
+    pub events: Vec<MetaEvent>,
+    seen: BTreeMap<Loc, (tess_format::block::Peek, u64)>,
     /// Clean units in load order, for eviction.
     fifo: VecDeque<Loc>,
     bytes: usize,
@@ -165,6 +201,10 @@ impl Cache {
             units: BTreeMap::new(),
             alts: BTreeMap::new(),
             retry: BTreeMap::new(),
+            vclock: 0,
+            trace: false,
+            events: Vec::new(),
+            seen: BTreeMap::new(),
             wanted: BTreeMap::new(),
             fifo: VecDeque::new(),
             bytes: 0,
@@ -354,6 +394,12 @@ impl Cache {
         if self.units.contains_key(&loc) {
             return;
         }
+        if let Some(p) = tess_format::block::peek(&data) {
+            self.vclock = self.vclock.max(p.lsn);
+            if self.trace {
+                self.note(MetaOp::Read, loc, &p, p.lsn, p.lsn);
+            }
+        }
         self.bytes += data.len();
         self.units.insert(
             loc,
@@ -463,13 +509,79 @@ impl Cache {
     /// Compute the CRC of every dirty metadata block changed since it was
     /// last sealed; before the dirty units are written (journal commit).
     pub fn seal_dirty(&mut self) {
-        for u in self.units.values_mut() {
+        // One version for the whole commit, above every version seen.
+        let v = self.vclock + 1;
+        let mut stamped = false;
+        let mut ev = Vec::new();
+        for (l, u) in self.units.iter_mut() {
             if u.dirty && u.unsealed {
+                let p = tess_format::block::peek(&u.data);
                 // Only fails for a unit too short to be a block, which
                 // `put_header` already refused.
+                if p.is_some() && tess_format::block::set_lsn(&mut u.data, v).is_ok() {
+                    stamped = true;
+                }
                 let _ = tess_format::block::reseal(&mut u.data);
                 u.unsealed = false;
+                if let (true, Some(p)) = (self.trace, p) {
+                    ev.push((*l, p));
+                }
             }
+        }
+        if stamped {
+            self.vclock = v;
+        }
+        for (l, p) in ev {
+            self.note(MetaOp::Write, l, &p, p.lsn, v);
+        }
+    }
+
+    /// Turn tracing on or off (off forgets what was seen).
+    pub fn set_trace(&mut self, on: bool) {
+        self.trace = on;
+        if !on {
+            self.events.clear();
+            self.seen.clear();
+        }
+    }
+
+    /// Record a traced event; reads of an older version than seen before
+    /// are reported as `StaleRead`.
+    pub fn note(
+        &mut self,
+        what: MetaOp,
+        loc: Loc,
+        p: &tess_format::block::Peek,
+        base: u64,
+        lsn: u64,
+    ) {
+        let mut what = what;
+        let mut lsn = lsn;
+        match self.seen.get(&loc) {
+            Some((q, newest)) if q.same_block(p) && what == MetaOp::Read && *newest > p.lsn => {
+                what = MetaOp::StaleRead;
+                lsn = *newest;
+            }
+            _ => {}
+        }
+        let newest = match self.seen.get(&loc) {
+            Some((q, n)) if q.same_block(p) => (*n).max(lsn),
+            _ => lsn,
+        };
+        if self.seen.len() >= 1 << 20 {
+            self.seen.clear();
+        }
+        self.seen.insert(loc, (*p, newest));
+        if self.events.len() < 4096 {
+            self.events.push(MetaEvent {
+                what,
+                loc,
+                block_type: p.block_type,
+                owner: p.owner_ino,
+                logical: p.logical,
+                base,
+                lsn,
+            });
         }
     }
 

@@ -177,6 +177,17 @@ impl Journal {
             });
             if replay {
                 out = Self::replay(geo, &recs, nh.tail_lsn)?;
+                // Versions written by the replay count as seen (§7.3).
+                for r in &out {
+                    if let IoReq::Write { loc, data, .. } = r
+                        && let Some(p) = tess_format::block::peek(data)
+                    {
+                        cache.vclock = cache.vclock.max(p.lsn);
+                        if cache.trace {
+                            cache.note(super::cache::MetaOp::Replay, *loc, &p, p.lsn, p.lsn);
+                        }
+                    }
+                }
             }
             self.head = (ni + 1) % n;
             self.wrap = if self.head == 0 { nh.wrap + 1 } else { nh.wrap };

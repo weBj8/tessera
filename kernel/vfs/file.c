@@ -1826,8 +1826,8 @@ const struct file_operations tess_file_fops = {
 /*
  * Read every copy of item `it` and compare them with the first one that
  * reads. With `repair`, differing or unreadable copies are rewritten from
- * a reference copy: for metadata one whose checksum holds (the first such
- * copy), for data the first copy that reads (GPFS lets the file's owner
+ * a reference copy: for metadata the newest version (§7.3) whose checksum
+ * holds, for data the first copy that reads (GPFS lets the file's owner
  * choose; data copies that missed a write are marked stale and never
  * compared, so a difference here is a disk fault or a bug).
  */
@@ -1836,6 +1836,7 @@ static int scrub_item(struct tess_sb *s, const struct tess_replica_item *it,
 		      struct tess_scrub_stats *st)
 {
 	bool ok[3] = { }, same[3] = { }, bad_crc[3] = { };
+	u64 ver[3] = { };
 	int i, r = -1, good = -1, err;
 	size_t len = it->len;
 
@@ -1853,25 +1854,28 @@ static int scrub_item(struct tess_sb *s, const struct tess_replica_item *it,
 			continue;
 		}
 		ok[i] = true;
-		if (it->meta)
+		if (it->meta) {
 			bad_crc[i] = tess_block_bad_crc(b, len);
+			ver[i] = tess_block_version(b, len);
+		}
 		if (r < 0) {
 			r = i;
 			same[i] = true;
 		} else {
 			same[i] = !memcmp(ref, buf, len);
 		}
-		if (good < 0 && !bad_crc[i])
+		/* The newest valid version (§7.3): the others missed writes. */
+		if (!bad_crc[i] && (good < 0 || ver[i] > ver[good]))
 			good = i;
 	}
 	for (i = 0; i < it->n; i++) {
 		if (!ok[i] || same[i])
 			continue;
 		st->mismatches += len;
-		pr_warn("tessera: scrub: inode %llu block %lld: copy %d (disk %u at %llu) differs from copy %d (disk %u at %llu)%s\n",
+		pr_warn("tessera: scrub: inode %llu block %lld: copy %d (disk %u at %llu, version %llu) differs from copy %d (disk %u at %llu, version %llu)%s\n",
 			it->ino, (long long)it->logical, i, it->c[i].disk,
-			it->c[i].off, r, it->c[r].disk, it->c[r].off,
-			it->meta ? " (metadata)" : "");
+			it->c[i].off, ver[i], r, it->c[r].disk, it->c[r].off,
+			ver[r], it->meta ? " (metadata)" : "");
 	}
 	if (!repair || r < 0)
 		return 0;
@@ -1880,7 +1884,7 @@ static int scrub_item(struct tess_sb *s, const struct tess_replica_item *it,
 			break;
 	if (i == it->n)
 		return 0;
-	/* The reference: for metadata a copy whose checksum holds. */
+	/* The reference: for metadata the newest copy whose checksum holds. */
 	if (it->meta) {
 		if (good < 0) {
 			pr_err("tessera: scrub: inode %llu: no copy of a metadata block passes its checksum: run tess fs fsck\n",

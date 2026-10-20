@@ -328,6 +328,81 @@ pub fn put_header(
     trailer.to_bytes(tail)
 }
 
+/// Who a metadata block belongs to and its version, read from its header
+/// without checking anything but the magic (see [`peek`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Peek {
+    pub block_type: u16,
+    pub owner_ino: u64,
+    pub owner_gen: u32,
+    pub logical: u64,
+    /// The block's version (`BlockHeader::lsn`): raised at every commit
+    /// that changes it, a Lamport clock over the cluster (§7.9).
+    pub lsn: u64,
+}
+
+impl Peek {
+    /// Same block of the same owner (versions are comparable).
+    pub fn same_block(&self, o: &Peek) -> bool {
+        self.block_type == o.block_type
+            && self.owner_ino == o.owner_ino
+            && self.owner_gen == o.owner_gen
+            && self.logical == o.logical
+    }
+}
+
+/// Byte offset of `lsn` in the header.
+pub const LSN_OFFSET: usize = 40;
+
+/// The identity and version of a metadata block (its magic must match its
+/// type; nothing else is checked), `None` for anything else.
+pub fn peek(block: &[u8]) -> Option<Peek> {
+    let u16_at = |o: usize| {
+        block
+            .get(o..o + 2)
+            .and_then(|b| b.try_into().ok())
+            .map(u16::from_le_bytes)
+    };
+    let u32_at = |o: usize| {
+        block
+            .get(o..o + 4)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+    };
+    let u64_at = |o: usize| {
+        block
+            .get(o..o + 8)
+            .and_then(|b| b.try_into().ok())
+            .map(u64::from_le_bytes)
+    };
+    let t = u16_at(4)?;
+    let bt = BlockType::from_u16(t).ok()?;
+    if u32_at(0)? != bt.magic() {
+        return None;
+    }
+    Some(Peek {
+        block_type: t,
+        owner_ino: u64_at(16)?,
+        owner_gen: u32_at(24)?,
+        logical: u64_at(32)?,
+        lsn: u64_at(LSN_OFFSET)?,
+    })
+}
+
+/// Whether a block with a header has a CRC that matches.
+pub fn crc_ok(block: &[u8]) -> bool {
+    block
+        .get(BlockHeader::CRC_OFFSET..BlockHeader::CRC_OFFSET + 4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+        .is_some_and(|c| crc32c_skip(block, BlockHeader::CRC_OFFSET) == c)
+}
+
+/// Set the version of a block whose header is in place (reseal after).
+pub fn set_lsn(block: &mut [u8], lsn: u64) -> Result<(), FormatError> {
+    crate::codec::put_u64(block, LSN_OFFSET, lsn)
+}
+
 /// Recompute the CRC of a block whose header is in place.
 pub fn reseal(block: &mut [u8]) -> Result<(), FormatError> {
     payload_range(block.len())?;

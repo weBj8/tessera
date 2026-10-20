@@ -411,6 +411,18 @@ impl Fs {
     }
 
     /// Bytes read for an [`IoReq::Read`].
+    /// Trace metadata block reads and writes with their versions (§7.3,
+    /// debugging): see [`Fs::take_meta_events`].
+    pub fn set_meta_trace(&mut self, on: bool) {
+        self.cache.set_trace(on);
+    }
+
+    /// Up to `max` traced metadata events, oldest first.
+    pub fn take_meta_events(&mut self, max: usize) -> Vec<super::cache::MetaEvent> {
+        let n = max.min(self.cache.events.len());
+        self.cache.events.drain(..n).collect()
+    }
+
     pub fn fill(&mut self, loc: Loc, data: Vec<u8>) {
         let loc = self.redirect.remove(&loc).unwrap_or(loc);
         let Some(parts) = self.merged.remove(&loc) else {

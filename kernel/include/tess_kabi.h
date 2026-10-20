@@ -585,6 +585,24 @@ struct tess_replica_item {
 };
 
 /**
+ * A traced metadata block read or write (§7.3, debugging).
+ */
+struct tess_meta_event {
+  /**
+   * 1 read, 2 write (commit), 3 read of an older version than this
+   * node saw, 4 written by a journal replay.
+   */
+  uint8_t what;
+  uint16_t block_type;
+  uint32_t disk;
+  uint64_t off;
+  uint64_t owner;
+  uint64_t logical;
+  uint64_t base;
+  uint64_t lsn;
+};
+
+/**
  * One mapped extent of a file (fiemap): `count` blocks from logical
  * block `logical`, contiguous on disk `disk` from byte `off`.
  */
@@ -1456,6 +1474,31 @@ int32_t tess_fs_replica_items(struct tess_fs *f,
                               uint32_t cap,
                               uint32_t *n,
                               uint64_t *next);
+
+/**
+ * The version of metadata block `buf` (`len` bytes; `BlockHeader::lsn`,
+ * §7.3), 0 for a block without a header (inode file blocks).
+ *
+ * # Safety
+ * `buf` readable for `len` bytes.
+ */
+uint64_t tess_block_version(const uint8_t *buf, size_t len);
+
+/**
+ * Turn metadata tracing of mount `f` on or off.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+void tess_fs_set_meta_trace(struct tess_fs *f, bool on);
+
+/**
+ * Up to `cap` traced metadata events into `out`; returns how many.
+ *
+ * # Safety
+ * `f` must be live; `out` writable for `cap` events.
+ */
+uint32_t tess_fs_take_meta_events(struct tess_fs *f, struct tess_meta_event *out, uint32_t cap);
 
 /**
  * Whether `buf` (`len` bytes, one block) is a sealed metadata block whose

@@ -179,3 +179,11 @@ pub fn put_u32(buf: &mut [u8], off: usize, v: u32) -> Result<(), FormatError> {
     s.copy_from_slice(&v.to_le_bytes());
     Ok(())
 }
+
+/// Write a little-endian u64 at `off` without a cursor.
+pub fn put_u64(buf: &mut [u8], off: usize, v: u64) -> Result<(), FormatError> {
+    let end = off.checked_add(8).ok_or(FormatError::Truncated)?;
+    let s = buf.get_mut(off..end).ok_or(FormatError::Truncated)?;
+    s.copy_from_slice(&v.to_le_bytes());
+    Ok(())
+}

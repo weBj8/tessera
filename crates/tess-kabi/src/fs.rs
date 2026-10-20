@@ -2305,6 +2305,91 @@ pub unsafe extern "C" fn tess_fs_replica_items(
     )
 }
 
+/// The version of metadata block `buf` (`len` bytes; `BlockHeader::lsn`,
+/// §7.3), 0 for a block without a header (inode file blocks).
+///
+/// # Safety
+/// `buf` readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_block_version(buf: *const u8, len: usize) -> u64 {
+    if buf.is_null() {
+        return 0;
+    }
+    // SAFETY: caller contract.
+    let b = unsafe { slice(buf, len) };
+    tess_format::block::peek(b).map_or(0, |p| p.lsn)
+}
+
+/// A traced metadata block read or write (§7.3, debugging).
+#[repr(C)]
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, Default)]
+pub struct tess_meta_event {
+    /// 1 read, 2 write (commit), 3 read of an older version than this
+    /// node saw, 4 written by a journal replay.
+    pub what: u8,
+    pub block_type: u16,
+    pub disk: u32,
+    pub off: u64,
+    pub owner: u64,
+    pub logical: u64,
+    pub base: u64,
+    pub lsn: u64,
+}
+
+/// Turn metadata tracing of mount `f` on or off.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_set_meta_trace(f: *mut tess_fs, on: bool) {
+    // SAFETY: caller contract.
+    if let Some(f) = unsafe { fs(f) }
+        && let Ok(x) = f.fs()
+    {
+        x.set_meta_trace(on);
+    }
+}
+
+/// Up to `cap` traced metadata events into `out`; returns how many.
+///
+/// # Safety
+/// `f` must be live; `out` writable for `cap` events.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_take_meta_events(
+    f: *mut tess_fs,
+    out: *mut tess_meta_event,
+    cap: u32,
+) -> u32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return 0;
+    };
+    if out.is_null() {
+        return 0;
+    }
+    let Ok(x) = f.fs() else {
+        return 0;
+    };
+    let v = x.take_meta_events(cap as usize);
+    for (i, e) in v.iter().enumerate() {
+        // SAFETY: caller contract: `i < cap`.
+        unsafe {
+            out.add(i).write(tess_meta_event {
+                what: e.what as u8,
+                block_type: e.block_type,
+                disk: e.loc.disk,
+                off: e.loc.off,
+                owner: e.owner,
+                logical: e.logical,
+                base: e.base,
+                lsn: e.lsn,
+            })
+        };
+    }
+    v.len() as u32
+}
+
 /// Whether `buf` (`len` bytes, one block) is a sealed metadata block whose
 /// checksum does not match: a copy that is corrupt for sure. Blocks
 /// without a block header (inode file blocks) say false.

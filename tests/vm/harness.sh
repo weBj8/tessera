@@ -795,10 +795,15 @@ chaos_evidence() {
 			vm "$v" "ls -f /mnt/fs3/w >/tmp/w.list; wc -l </tmp/w.list
 				for f in $lost; do echo \"\$f: listed \$(grep -cx \$f /tmp/w.list) stat \$(stat -c '%i %s' /mnt/fs3/w/\$f 2>&1 | tail -c 60)\"; done
 				dmesg | grep -vE 'DBG|freeing inode' | grep tessera | tail -n 30
-				echo '--- copies that differed (check_copies) and the rounds'
-				dmesg | grep -E 'CHECK|chaos round' | head -n 60
+				echo '--- copies that differed (check_copies), stale reads (trace_meta) and the rounds'
+				dmesg | grep -E 'CHECK|STALE|chaos round' | head -n 80
 				journalctl -u tesserad --no-pager -o short-precise | tail -n 30" || true
 		done
+		if [ -n "${CHAOS_TRACE:-}" ]; then
+			for v in "${VMS[@]}"; do
+				vm "$v" "cat /sys/kernel/tracing/trace" >"$LOGS/chaos.trace.$v" 2>&1 || true
+			done
+		fi
 		for v in "${VMS[@]}"; do
 			vm "$v" "pkill -f '[c]haosw.sh'; pkill -f '[f]sstress'; sleep 3; pkill -KILL -f '[c]haosw.sh|[f]sstress'
 				for i in \$(seq 20); do umount /mnt/fs3 2>/dev/null && break; sleep 1; done; true" || true
@@ -826,11 +831,20 @@ chaos() {
 	local actions=(${CHAOS_ACTIONS:-powercut partition daemonkill})
 	# CHAOS_CHECK=1: every metadata read compares all copies and logs
 	# differing ones (module parameter check_copies, also after reboots).
+	# CHAOS_TRACE=1: every metadata block read, written or replayed is
+	# traced with its version (trace_meta, §7.3; ftrace buffer, saved with
+	# the evidence) and a read older than the node saw is logged STALE.
 	for v in "${VMS[@]}"; do
-		if [ -n "${CHAOS_CHECK:-}" ]; then
-			vm "$v" "echo 'options tessera check_copies=1' >/etc/modprobe.d/tessera-check.conf"
+		local opts=""
+		[ -n "${CHAOS_CHECK:-}" ] && opts="$opts check_copies=1"
+		[ -n "${CHAOS_TRACE:-}" ] && opts="$opts trace_meta=1"
+		if [ -n "$opts" ]; then
+			vm "$v" "echo 'options tessera$opts' >/etc/modprobe.d/tessera-check.conf"
 		else
 			vm "$v" "rm -f /etc/modprobe.d/tessera-check.conf"
+		fi
+		if [ -n "${CHAOS_TRACE:-}" ]; then
+			vm "$v" "echo 262144 >/sys/kernel/tracing/buffer_size_kb; echo >/sys/kernel/tracing/trace" || true
 		fi
 	done
 	up
@@ -865,7 +879,7 @@ chaos() {
 		k=$(($(printf '%s\n' "${VMS[@]}" | grep -nx "$victim" | cut -d: -f1)))
 		log "round $r/$rounds: $act $victim"
 		for v in "${VMS[@]}"; do
-			vm "$v" "echo 'tessera: chaos round $r: $act $victim' >/dev/kmsg" 2>/dev/null || true
+			vm "$v" "echo 'tessera: chaos round $r: $act $victim' >/dev/kmsg; echo 'chaos round $r: $act $victim' >/sys/kernel/tracing/trace_marker" 2>/dev/null || true
 		done
 		t=$SECONDS
 		case $act in
@@ -941,7 +955,7 @@ chaos() {
 		if vm "$BUILD_VM" "tess nsd list" | awk -v n="d$k" '$1 == n {print $4}' | grep -q down; then
 			log "repairing d$k"
 			for v in "${VMS[@]}"; do
-				vm "$v" "echo 'tessera: chaos round $r: repair d$k' >/dev/kmsg" 2>/dev/null || true
+				vm "$v" "echo 'tessera: chaos round $r: repair d$k' >/dev/kmsg; echo 'chaos round $r: repair d$k' >/sys/kernel/tracing/trace_marker" 2>/dev/null || true
 			done
 			# EAGAIN while the server is still joining: again.
 			vm "${VMS[$(((k) % ${#VMS[@]}))]}" "for i in 1 2 3 4 5 6; do tess nsd start d$k && break; sleep 5; done" |

@@ -672,6 +672,44 @@ static int rw_one(struct tess_sb *s, u32 disk, u64 off, void *arg)
 }
 
 /*
+ * Debugging aid (module parameter trace_meta): every metadata block a
+ * mount reads, writes home or replays is logged with its version
+ * (§7.3) to the trace buffer, and a read of an older version than the
+ * node saw before is logged as STALE to the kernel log.
+ */
+static bool trace_meta;
+module_param(trace_meta, bool, 0644);
+MODULE_PARM_DESC(trace_meta, "trace metadata block versions (debugging)");
+
+static void meta_trace(struct tess_sb *s)
+{
+	struct tess_meta_event ev[32];
+	bool on = READ_ONCE(trace_meta);
+	u32 n, i;
+
+	if (on != s->meta_trace) {
+		s->meta_trace = on;
+		tess_fs_set_meta_trace(s->fs, on);
+	}
+	if (!on)
+		return;
+	while ((n = tess_fs_take_meta_events(s->fs, ev, ARRAY_SIZE(ev)))) {
+		for (i = 0; i < n; i++) {
+			const struct tess_meta_event *e = &ev[i];
+
+			if (e->what == 3)
+				pr_warn("tessera: STALE read: type %u owner %llu logical %llu at %u/%llu version %llu, saw %llu\n",
+					e->block_type, e->owner, e->logical,
+					e->disk, e->off, e->base, e->lsn);
+			trace_printk("tessera meta %u t%u o%llu l%llu %u/%llu %llu->%llu\n",
+				     e->what, e->block_type, e->owner,
+				     e->logical, e->disk, e->off, e->base,
+				     e->lsn);
+		}
+	}
+}
+
+/*
  * Debugging aid (module parameter check_copies): after a metadata read,
  * read every other copy whose disk is up and log the ones that differ
  * (a copy that missed a write without being repaired).
@@ -880,6 +918,7 @@ int tess_drain(struct tess_sb *s)
 	int err = 0;
 
 	lockdep_assert_held(&s->lock);
+	meta_trace(s);
 	while (tess_fs_pop_io(s->fs, &io)) {
 		int e = 0;
 

@@ -3574,3 +3574,46 @@ fn desc_only_disk_gives_a_third_failure_group() {
         d.down.clear();
     }
 }
+
+/// Metadata block versions (§7.3): every commit stamps the blocks it
+/// changes with one more than any version the node has seen, so a block's
+/// versions only grow, across remounts too.
+#[test]
+fn metadata_versions_only_grow() {
+    let mut d = Disks::new(&[96 * MB]);
+    let id = d.mkfs(2);
+    let mut fs = d.mount(id, 0);
+    let dir = create(&mut fs, &mut d, ROOT, "d", mode::S_IFDIR | 0o755).unwrap();
+    let mut last = 0u64;
+    let version = |d: &Disks| -> u64 {
+        // The directory's first block: the only DIR block owned by `dir`.
+        let mut best = 0;
+        for off in (0..d.data[0].len()).step_by(64 * 1024) {
+            if let Some(p) = tess_format::block::peek(&d.data[0][off..off + 64 * 1024])
+                && p.owner_ino == dir
+                && p.block_type == tess_format::block::BlockType::Dir as u16
+            {
+                best = best.max(p.lsn);
+            }
+        }
+        best
+    };
+    for round in 0..3 {
+        for i in 0..5 {
+            create(
+                &mut fs,
+                &mut d,
+                dir,
+                &format!("r{round}f{i}"),
+                mode::S_IFREG | 0o644,
+            )
+            .unwrap();
+            drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+            let v = version(&d);
+            assert!(v > last, "round {round} file {i}: {v} after {last}");
+            last = v;
+        }
+        drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+        fs = d.mount(id, 0);
+    }
+}

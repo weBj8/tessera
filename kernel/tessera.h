@@ -239,6 +239,7 @@ struct tess_sb {
 	struct delayed_work withdraw_work;
 	bool errors_shutdown;		/* errors=shutdown */
 	bool read_first;		/* readReplicaPolicy=first (§12) */
+	bool meta_trace;		/* trace_meta applied to this mount */
 	/* Token requests to the server in flight (a revoke of a key this
 	 * node does not hold says whether it may still get it). */
 	atomic_t tok_inflight;
