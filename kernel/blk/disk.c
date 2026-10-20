@@ -708,7 +708,7 @@ int tess_disk_flush(struct tess_sb *s, u32 disk)
 	struct tess_disk *d = get_disk(s, tess_split_disk(disk, &(int){ 0 }));
 	bool done = false, up = false, rec = false, live = false;
 	int err, first_err = -EIO;
-	u32 i;
+	u32 i, nlive = 0, gone = 0;
 
 	if (!d)
 		return -ENODEV;
@@ -728,13 +728,39 @@ int tess_disk_flush(struct tess_sb *s, u32 disk)
 		if (st == TESS_DISK_DOWN || st == TESS_DISK_REMOVED)
 			continue;
 		live = true;
+		nlive++;
 		if (!READ_ONCE(m->opened))
 			continue;
 		up |= st == TESS_DISK_UP;
-		err = m->bdev_file ?
-			blkdev_issue_flush(file_bdev(m->bdev_file)) :
-			tess_nsd_call(m->server, m->nsd_id, TESS_SERVE_FLUSH,
-				      0, NULL, 0, NULL);
+		if (m->bdev_file) {
+			err = blkdev_issue_flush(file_bdev(m->bdev_file));
+		} else {
+			unsigned int waited = 0;
+
+			/* Like nsd_rw: a server that is restarting is waited
+			 * for, one declared down meanwhile no longer. */
+			for (;;) {
+				if (READ_ONCE(s->expelled))
+					return -EIO;
+				err = tess_nsd_call_once(m->server, m->nsd_id,
+							 TESS_SERVE_FLUSH, 0,
+							 NULL, 0, NULL);
+				if (!nsd_transient(err) ||
+				    waited >= TESS_MEMBER_RETRY_MS)
+					break;
+				st = member_state(s, m);
+				if (st == TESS_DISK_DOWN || st == TESS_DISK_REMOVED)
+					break;
+				msleep(100);
+				waited += 100;
+			}
+			if (err && (st == TESS_DISK_DOWN ||
+				    st == TESS_DISK_REMOVED)) {
+				/* Down now: like one skipped above. */
+				gone++;
+				continue;
+			}
+		}
 		if (!err && st == TESS_DISK_UP)
 			done = true;
 		else if (!err)
@@ -747,7 +773,7 @@ int tess_disk_flush(struct tess_sb *s, u32 disk)
 	 * disk that is down took none of the writes (block copies skip it,
 	 * the others failed): nothing to flush.
 	 */
-	if (!live)
+	if (!live || gone == nlive)
 		return 0;
 	return done || (!up && rec) ? 0 : first_err;
 }
