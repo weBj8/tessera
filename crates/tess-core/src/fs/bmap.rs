@@ -85,6 +85,10 @@ fn span(per: u64, level: u8) -> Option<u64> {
     (0..level).try_fold(1u64, |s, _| s.checked_mul(per))
 }
 
+/// Level marker of [`Ctx::block_refs`] entries naming a block with two
+/// copies in one failure group (§12.2).
+pub(crate) const SAME_FG: u8 = u8::MAX;
+
 impl Ctx<'_> {
     fn per_ind(&self) -> usize {
         ptrs_per_ind(self.geo.block_size())
@@ -832,7 +836,9 @@ impl Ctx<'_> {
     }
 
     /// Every block the block map of `ino` references, with its level
-    /// (0 = data, else indirect), in tree order (fsck).
+    /// (0 = data, else indirect), in tree order (fsck). An entry with level
+    /// [`SAME_FG`] is no reference: its block has two copies in one
+    /// failure group.
     pub(crate) fn block_refs(&mut self, ino: u64) -> Result<Vec<(DiskAddr, u8)>, FsError> {
         let d = self.inode(ino)?;
         let mut out = Vec::new();
@@ -862,6 +868,7 @@ impl Ctx<'_> {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn refs_tree(
         &mut self,
         ino: u64,
@@ -874,6 +881,15 @@ impl Ctx<'_> {
         // Every copy is referenced (§12).
         for (_, a) in p.replicas() {
             out.push((*a, level));
+        }
+        // Two copies in one failure group (§12.2): reported by fsck.
+        let mut fgs: Vec<u32> = Vec::new();
+        for (_, a) in p.replicas() {
+            fgs.push(self.geo.disk(a.disk).map_or(u32::MAX, |d| d.fg));
+        }
+        fgs.sort_unstable();
+        if fgs.windows(2).any(|w| w.first() == w.get(1)) {
+            out.push((p.addr[0], SAME_FG));
         }
         if level == 0 {
             return Ok(());

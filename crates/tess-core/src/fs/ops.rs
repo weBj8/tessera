@@ -3392,6 +3392,9 @@ impl Ctx<'_> {
                 .filter_map(|(_, x)| self.geo.disk(x.disk).ok().map(|d| d.fg))
                 .collect();
             let to = match t {
+                // Never two copies in one failure group (§12.2): the
+                // stripe's disk is in another copy's, the block stays.
+                Target::Disk(_, disk) if fgs.contains(&self.geo.disk(disk)?.fg) => continue,
                 Target::Disk(u, disk) => self.alloc_on(u, disk)?,
                 Target::Any(u) => self.alloc_avoiding(u, &fgs, false)?,
             };

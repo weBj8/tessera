@@ -3617,3 +3617,135 @@ fn metadata_versions_only_grow() {
         fs = d.mount(id, 0);
     }
 }
+
+/// The copies VM step in the core: two data and metadata copies over
+/// three disks; every file to one copy and back to two; disk 1 emptied and
+/// removed; a disk 4 added, restripe, replicate; then disk 2 down: every
+/// block must still have a fresh copy on an up disk.
+#[test]
+fn copies_harness_sequence() {
+    use tess_core::fs::MoveSel;
+    use tess_core::fs::bmap::Create;
+    use tess_format::desc::DiskStatus;
+    let mut d = Disks::new(&[96 * MB, 96 * MB, 96 * MB, 96 * MB]);
+    // Disk 4 joins later: mkfs over the first three.
+    let l4 = d.labels.pop().unwrap();
+    let data4 = d.data.pop().unwrap();
+    let id = d.mkfs_meta(3, &[], 0, 2, 2);
+    let mut fs = d.mount(id, 0);
+    let bs = fs.block_size() as usize;
+    let dir = create(&mut fs, &mut d, ROOT, "d", mode::S_IFDIR | 0o755).unwrap();
+    let mut files = Vec::new();
+    for i in 0..40u64 {
+        let f = create(
+            &mut fs,
+            &mut d,
+            dir,
+            &format!("f{i}"),
+            mode::S_IFREG | 0o644,
+        )
+        .unwrap();
+        for b in 0..17u64 {
+            let (l, alt, _) = drive(&mut fs, &mut d, |x| x.map_copies(f, b, Create::Whole))
+                .unwrap()
+                .unwrap();
+            d.exec(IoReq::Write {
+                loc: l,
+                data: vec![(i * 17 + b) as u8; bs],
+                alt,
+            });
+            drive(&mut fs, &mut d, |x| x.written(f, b)).unwrap();
+        }
+        files.push(f);
+    }
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    let run = |fs: &mut Fs, d: &mut Disks, sel: MoveSel, files: &[u64]| {
+        for f in files {
+            let mut from = Some(0);
+            while let Some(s) = from {
+                let (mv, next) = drive(fs, d, |x| x.move_alloc(*f, s, 9, sel)).unwrap();
+                for m in &mv {
+                    d.exec(IoReq::Copy {
+                        from: m.from,
+                        from_alt: tess_core::fs::cache::Alts::NONE,
+                        to: m.to,
+                        alt: tess_core::fs::cache::Alts::NONE,
+                        len: bs as u64,
+                    });
+                }
+                drive(fs, d, |x| x.move_switch(*f, sel, &mv)).unwrap();
+                from = next;
+            }
+        }
+        drive(fs, d, |x| x.sync()).unwrap();
+    };
+
+    let distinct = |fs: &mut Fs, d: &mut Disks, step: &str, files: &[u64]| {
+        for (i, f) in files.iter().enumerate() {
+            for p in drive(fs, d, |x| x.debug_block_copies(*f)).unwrap() {
+                let ds: Vec<u32> = p.replicas().map(|(_, a)| a.disk).collect();
+                let mut u = ds.clone();
+                u.sort_unstable();
+                u.dedup();
+                assert_eq!(u.len(), ds.len(), "{step}: f{i}: {p:?}");
+            }
+        }
+    };
+    distinct(&mut fs, &mut d, "written", &files);
+    // One copy, then two again (tess fs set-copies fs5 1, 2).
+    for n in [1u8, 2] {
+        fs.set_default_copies(n);
+        run(&mut fs, &mut d, MoveSel::Replicate(n), &files);
+        distinct(&mut fs, &mut d, "set-copies", &files);
+    }
+    // Remove disk 1.
+    drive(&mut fs, &mut d, |x| {
+        x.set_disk_status(1, DiskStatus::Emptying)
+    })
+    .unwrap();
+    let mut from = Some(0);
+    while let Some(s) = from {
+        from = drive(&mut fs, &mut d, |x| x.move_meta_off(1, s, u64::MAX, 30))
+            .unwrap()
+            .1;
+    }
+    run(&mut fs, &mut d, MoveSel::OffDisk(1), &files);
+    distinct(&mut fs, &mut d, "off disk 1", &files);
+    assert_eq!(drive(&mut fs, &mut d, |x| x.disk_used(1)).unwrap(), 0);
+    drive(&mut fs, &mut d, |x| {
+        x.set_disk_status(1, DiskStatus::Removed)
+    })
+    .unwrap();
+    // Add disk 4, restripe, replicate.
+    d.labels.push(l4);
+    d.data.push(data4);
+    let nd = tess_core::fs::NewDisk {
+        nsd_id: l4.nsd_id,
+        data_start: l4.data_start,
+        data_end: l4.data_end,
+        fg: 4,
+        pool: 0,
+        usage: tess_format::desc::DiskUsage::DataAndMetadata,
+    };
+    drive(&mut fs, &mut d, |x| x.add_disk(&nd, now())).unwrap();
+    run(&mut fs, &mut d, MoveSel::Stripe, &files);
+    distinct(&mut fs, &mut d, "restripe", &files);
+    run(&mut fs, &mut d, MoveSel::Replicate(0), &files);
+    distinct(&mut fs, &mut d, "replicate", &files);
+    // Disk 2 down: every block has a fresh copy elsewhere, not on disk 1.
+    for (i, f) in files.iter().enumerate() {
+        for p in drive(&mut fs, &mut d, |x| x.debug_block_copies(*f)).unwrap() {
+            let fresh: Vec<u32> = p
+                .replicas()
+                .filter(|(j, _)| !p.is_stale(*j))
+                .map(|(_, a)| a.disk)
+                .collect();
+            assert!(
+                fresh.iter().any(|x| *x == 3 || *x == 4) && !fresh.contains(&1),
+                "f{i}: {p:?}"
+            );
+        }
+    }
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+}

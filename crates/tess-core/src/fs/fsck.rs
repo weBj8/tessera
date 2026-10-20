@@ -401,7 +401,14 @@ impl Fs {
             }
             let mut refs: BTreeMap<(u32, u64), u64> = BTreeMap::new();
             for (&ino, list) in memo.refs.iter().chain(dead.iter()) {
-                for &(a, _) in list {
+                for &(a, lv) in list {
+                    if lv == super::bmap::SAME_FG {
+                        r.problems.push(format!(
+                            "inode {ino}: block {}:{} has two copies in one failure group",
+                            a.disk, a.sub
+                        ));
+                        continue;
+                    }
                     let b = match geo.addr_block(a) {
                         Ok(b) if geo.disk(a.disk).is_ok_and(|d| b < d.n_blocks) => b,
                         _ => {

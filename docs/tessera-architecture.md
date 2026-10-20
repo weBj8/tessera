@@ -722,6 +722,7 @@ With two copies of both data and metadata, the file system stays mounted and com
 - The first copy of a data block follows the stripe (§10.2); each further copy goes to a disk of a failure group none of the earlier copies is in, starting after the previous copy's disk, among ready disks of the file's pool that are not down.
 - Metadata blocks get their copies the same way among the `system` pool's metadata disks. The system files' blocks get theirs at creation; the descriptor names every copy of the blocks it points to.
 - With fewer failure groups than copies, a block gets as many copies as there are failure groups and the inode is flagged ill-replicated, to be fixed by `tess fs restripe --replicate` once there are enough.
+- No operation ever puts two copies of a block in one failure group: a restripe that would move a block's first copy to a disk in the failure group of another copy leaves it where it is, and moves off a disk, migrations and repairs pick their targets outside the other copies' failure groups.
 
 ### 12.3 I/O on copies
 
