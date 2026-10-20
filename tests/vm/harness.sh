@@ -1291,15 +1291,19 @@ copies() {
 			{ log "FAIL: $v reads other data after removing c0"; return 1; }
 		[ "$(vm "$v" "wc -l <$m/during-rm.log")" = 200 ]
 	done
+	log "mount again without c0"
 	for v in "${VMS[@]}"; do
 		vm "$v" "umount $m"
+	done
+	for v in "${VMS[@]}"; do
+		vm "$v" "tess fs mount fs5 $m"
 	done
 	log "c1's device fails (offline): I/O errors declare it down, everyone reads the other copies; back, repaired"
 	local dev
 	dev=$(vm "${VMS[1]}" "basename \$(readlink -f $(data_disk "${VMS[1]}"))")
 	vm "${VMS[1]}" "echo offline > /sys/block/$dev/device/state"
 	for v in "${VMS[@]}"; do
-		vm "$v" "echo 3 >/proc/sys/vm/drop_caches; cat $m/d/f* >/dev/null; touch $m/err-$v" || true
+		vm "$v" "echo 3 >/proc/sys/vm/drop_caches; cat $m/d/f* >/dev/null; touch $m/err-$v"
 	done
 	for _ in $(seq 30); do
 		vm "${VMS[0]}" "tess nsd list" | grep -q '^c1 .*down' && break
@@ -1315,9 +1319,6 @@ copies() {
 	vm "${VMS[1]}" "tess nsd start c1" | tee -a "$LOGS/copies.ioerr"
 	grep -q 'repaired c1 in fs5' "$LOGS/copies.ioerr"
 	log "a disk lost for good: x9 (${VMS[0]}'s scratch disk, failure group 4) added, then wiped and removed with --force"
-	for v in "${VMS[@]}"; do
-		vm "$v" "tess fs mount fs5 $m"
-	done
 	vm "${VMS[0]}" "tess nsd create x9 --device $(scratch_disk "${VMS[0]}") --fg 4 --force"
 	vm "${VMS[0]}" "tess fs add-disk fs5 x9 && tess fs restripe fs5 && tess fs restripe fs5 --replicate" | tee "$LOGS/copies.lost"
 	vm "${VMS[0]}" "dd if=/dev/urandom of=$m/one bs=64K count=32 status=none && tess file set-copies $m/one 1 && sync -f $m"
