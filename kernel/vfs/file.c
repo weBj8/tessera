@@ -1725,8 +1725,15 @@ int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 			err = tess_meta_begin(s, TESS_MODE_XW);
 			if (err)
 				break;
+			/*
+			 * A few inodes per turn: the barrier and the mount lock
+			 * are held meanwhile, and a revoke of the barrier must
+			 * be answered within its deadline (a turn of 256 inodes
+			 * copying blocks over the network took more than 45 s
+			 * and got this node expelled).
+			 */
 			err = TESS_RUN(s, tess_fs_repair_meta(s->fs, disk,
-							      at, q->to_ino, 256,
+							      at, q->to_ino, 16,
 							      &c, &at, &more));
 			tess_meta_end(s);
 			*moved += c;

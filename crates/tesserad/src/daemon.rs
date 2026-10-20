@@ -381,7 +381,12 @@ fn expel_unresponsive(
             let Some(x) = c.nodes.iter().find(|x| x.id == *id) else {
                 continue;
             };
-            if x.down || done.get(id).is_some_and(|(inc, _)| *inc >= x.incarnation) {
+            // Not again within a minute: the module reports a holder for
+            // that long, while it rejoins as a new incarnation.
+            let recent = done
+                .get(id)
+                .is_some_and(|(_, t)| t.elapsed() < Duration::from_secs(90));
+            if x.down || recent {
                 continue;
             }
             n.push((*id, x.incarnation));

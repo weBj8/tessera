@@ -439,6 +439,9 @@ impl Services {
         for (n, inc) in before {
             // Gone, or back as a new incarnation: the old one failed.
             if after.iter().all(|(a, i)| *a != n || *i != inc) {
+                // Its missed revoke deadline is answered: it was declared
+                // failed (a rejoined incarnation is not reported again).
+                self.unresponsive.remove(&n);
                 self.fail_node(n, false);
                 // A table being rebuilt waits for its report no longer:
                 // its tokens wait for the recovery of its journal.
