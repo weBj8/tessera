@@ -318,10 +318,25 @@ fn failing_loop(socket: std::path::PathBuf) {
         }
         let r = client.update(|c| {
             let mut n = Vec::new();
+            let up: Vec<String> = c
+                .nsds
+                .iter()
+                .filter(|d| d.state == crate::config::NsdState::Up)
+                .map(|d| d.name.clone())
+                .collect();
+            let fss = c.filesystems.clone();
             for d in c.nsds.iter_mut() {
                 let failing =
                     crate::config::parse_hex16(&d.id).is_ok_and(|id| m.failing.contains(&id));
-                if d.state == crate::config::NsdState::Up && failing {
+                // Only where the data stays readable: stopping the only
+                // copy of something turns a passing error into a loss
+                // (GPFS stops it and the file system panics; here the
+                // mount withdraws on its own errors and recovers once
+                // the device answers again).
+                let redundant = fss
+                    .iter()
+                    .all(|f| f.survives_without(&d.name, |n| up.iter().any(|u| u == n)));
+                if d.state == crate::config::NsdState::Up && failing && redundant {
                     d.state = crate::config::NsdState::Down;
                     n.push(d.name.clone());
                 }

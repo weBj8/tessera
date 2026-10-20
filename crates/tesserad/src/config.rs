@@ -434,6 +434,24 @@ impl FsConfig {
         self.specs().into_iter().map(|d| d.nsds).collect()
     }
 
+    /// Whether losing NSD `name` leaves every block of this file system
+    /// it holds readable elsewhere: another member of its disk is up
+    /// (mirrors), or every block has two copies (data and metadata
+    /// copies, §10.6). Unknown or unused NSDs: true.
+    pub fn survives_without(&self, name: &str, up: impl Fn(&str) -> bool) -> bool {
+        for (i, g) in self.groups().iter().enumerate() {
+            if self.is_removed(i + 1) || !g.contains(&name) {
+                continue;
+            }
+            let mirror = g.iter().any(|n| *n != name && up(n));
+            let copies = self.data_copies.max(1) >= 2 && self.meta_copies.max(1) >= 2;
+            if !mirror && !copies {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Whether disk `index` (1-based) was removed.
     pub fn is_removed(&self, index: usize) -> bool {
         self.removed.contains(&(index as u32))
@@ -1318,5 +1336,25 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// An NSD with I/O errors is stopped only where nothing depends on it
+    /// alone: a disk with an up mirror, or block copies of everything.
+    #[test]
+    fn survives_without_an_nsd() {
+        let mut f = FsConfig {
+            name: "f".into(),
+            disks: vec!["a".into(), "b+c".into()],
+            ..FsConfig::default()
+        };
+        let all_up = |_: &str| true;
+        assert!(!f.survives_without("a", all_up));
+        assert!(f.survives_without("b", all_up));
+        assert!(!f.survives_without("b", |n| n != "c"));
+        assert!(f.survives_without("x", all_up));
+        f.data_copies = 2;
+        assert!(!f.survives_without("a", all_up), "metadata has one copy");
+        f.meta_copies = 2;
+        assert!(f.survives_without("a", all_up));
     }
 }

@@ -907,7 +907,16 @@ chaos() {
 			ssh "$HOST" "incus resume $victim"
 			;;
 		esac
-		chaos_wait "$victim" up 120
+		if ! chaos_wait "$victim" up 120; then
+			# Why it did not come back: every node's view, its daemon
+			# and module logs, the victim's stuck tasks.
+			for v in "${VMS[@]}"; do
+				echo "### $v"
+				vm "$v" "tess node list; tess cluster status; journalctl -u tesserad --no-pager -n 40 -o short-monotonic; dmesg | grep -i tessera | tail -n 30" 2>&1
+			done >"$LOGS/chaos.notup" || true
+			vm "$victim" "for p in \$(pgrep -f 'tesserad|chaosw|fsstress|tess '); do echo == \$p \$(cat /proc/\$p/comm); cat /proc/\$p/task/*/stack 2>/dev/null | sort | uniq -c | sort -rn | head -12; done" >>"$LOGS/chaos.notup" 2>&1 || true
+			return 1
+		fi
 		if [ "$act" != daemonkill ] && [ "$act" != none ]; then
 			# Expelled: its mount fails until it is mounted again.
 			# (mountpoint(1) fails on the dead mount: it cannot stat it.)
