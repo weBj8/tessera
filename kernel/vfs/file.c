@@ -1722,21 +1722,30 @@ int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 				err = -EINTR;
 				break;
 			}
+			unsigned long until = jiffies + 10 * HZ;
+
 			err = tess_meta_begin(s, TESS_MODE_XW);
 			if (err)
 				break;
 			/*
-			 * A few inodes per turn: the barrier and the mount lock
-			 * are held meanwhile, and a revoke of the barrier must
-			 * be answered within its deadline (a turn of 256 inodes
-			 * copying blocks over the network took more than 45 s
-			 * and got this node expelled).
+			 * The barrier is held for at most about 10 s at a time:
+			 * a revoke of it must be answered within its deadline
+			 * (a turn of 256 inodes copying blocks over the network
+			 * took more than 45 s and got this node expelled), but
+			 * each time it moves every node commits and checkpoints
+			 * (turns of 16 inodes made a repair take hours). Steps
+			 * of 16 inodes until the time is up.
 			 */
-			err = TESS_RUN(s, tess_fs_repair_meta(s->fs, disk,
-							      at, q->to_ino, 16,
-							      &c, &at, &more));
+			do {
+				c = 0;
+				err = TESS_RUN(s, tess_fs_repair_meta(s->fs, disk,
+								      at, q->to_ino,
+								      16, &c, &at,
+								      &more));
+				*moved += c;
+			} while (!err && more && time_before(jiffies, until) &&
+				 !fatal_signal_pending(current));
 			tess_meta_end(s);
-			*moved += c;
 			cond_resched();
 		}
 		if (q->kind == TESS_JOB_REPLICATE_META) {

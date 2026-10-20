@@ -710,6 +710,13 @@ static void compare_copies(struct tess_sb *s, const struct tess_io *io,
 			ndiff += x[k] != y[k];
 		/* The 64 KiB block holding it, header fields (§I.2). */
 		b = at & ~(size_t)0xffff;
+		/*
+		 * Only directory blocks: a read merged with its neighbours
+		 * (256 KiB) also covers blocks other nodes are writing under
+		 * their tokens (allocation maps), which differ in passing.
+		 */
+		if (memcmp(x + b, "TEDR", 4))
+			continue;
 		pr_warn("tessera: CHECK unit %u/%llu len %llu read_first %d: copy %d (disk %u at %llu) differs at byte %zu, %zu bytes; block at %zu: magic %.4s owner %llu logical %llu / magic %.4s owner %llu logical %llu\n",
 			io->disk, io->off, io->len, READ_ONCE(s->read_first), i,
 			c[i].disk, c[i].off, at, ndiff, b, (const char *)x + b,
