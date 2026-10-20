@@ -531,8 +531,12 @@ static int copies_io(struct tess_sb *s, u32 disk, u64 off,
 		err = fn(s, c[i].disk, c[i].off, arg);
 		if (st == TESS_DISK_RECOVERING) {
 			/* Marked stale: the repair rewrites it. */
-			if (err && missed)
-				*missed |= BIT(i);
+			if (err) {
+				pr_warn_ratelimited("tessera: copy %d of a block (disk %u at %llu) being repaired missed a write: %d\n",
+						    i, c[i].disk, c[i].off, err);
+				if (missed)
+					*missed |= BIT(i);
+			}
 			continue;
 		}
 		if (err) {
@@ -654,7 +658,8 @@ static void compare_copies(struct tess_sb *s, const struct tess_io *io,
 	if (!tmp)
 		return;
 	for (i = 0; i < 3; i++) {
-		size_t at;
+		size_t at, b, ndiff = 0, k;
+		const u8 *x = buf, *y = tmp;
 
 		if (!c[i].disk || disk_state(s, c[i].disk) != TESS_DISK_UP)
 			continue;
@@ -662,14 +667,18 @@ static void compare_copies(struct tess_sb *s, const struct tess_io *io,
 			continue;
 		if (!memcmp(tmp, buf, io->len))
 			continue;
-		for (at = 0; at < io->len && ((u8 *)tmp)[at] == ((const u8 *)buf)[at]; at++)
+		for (at = 0; at < io->len && x[at] == y[at]; at++)
 			;
-		pr_warn("tessera: CHECK unit %u/%llu len %llu: copy %d (disk %u at %llu) differs from the one read at byte %zu (owner %llu logical %llu / %llu %llu)\n",
-			io->disk, io->off, io->len, i, c[i].disk, c[i].off, at,
-			*(const u64 *)((const u8 *)buf + 16),
-			*(const u64 *)((const u8 *)buf + 28),
-			*(const u64 *)((u8 *)tmp + 16),
-			*(const u64 *)((u8 *)tmp + 28));
+		for (k = at; k < io->len; k++)
+			ndiff += x[k] != y[k];
+		/* The 64 KiB block holding it, header fields (§I.2). */
+		b = at & ~(size_t)0xffff;
+		pr_warn("tessera: CHECK unit %u/%llu len %llu read_first %d: copy %d (disk %u at %llu) differs at byte %zu, %zu bytes; block at %zu: magic %.4s owner %llu logical %llu / magic %.4s owner %llu logical %llu\n",
+			io->disk, io->off, io->len, READ_ONCE(s->read_first), i,
+			c[i].disk, c[i].off, at, ndiff, b, (const char *)x + b,
+			*(const u64 *)(x + b + 16), *(const u64 *)(x + b + 32),
+			(const char *)y + b, *(const u64 *)(y + b + 16),
+			*(const u64 *)(y + b + 32));
 	}
 	tess_buf_free(tmp, io->len);
 }
