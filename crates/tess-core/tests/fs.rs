@@ -3323,6 +3323,15 @@ fn add_a_disk_after_removing_one() {
         .collect();
     let mut fs = Fs::new(id, 0, 0, 1, md, 64 * MB as usize);
     drive(&mut fs, &mut d, |x| x.mount(now())).unwrap();
+    eprintln!("set after removal {:?}", fs.desc_disks());
+    // Then disk 2 is down a while (the descriptor set moves if it can)
+    // and comes back (the harness: c1's device fails, repaired).
+    fs.set_down_disks([2u32].into_iter().collect());
+    d.down = vec![2];
+    let _ = drive(&mut fs, &mut d, |x| x.move_descriptor());
+    eprintln!("set while 2 down {:?}", fs.desc_disks());
+    d.down.clear();
+    fs.set_down_disks(Default::default());
     let l = all[3];
     d.labels.push(l);
     let nd = tess_core::fs::NewDisk {

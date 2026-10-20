@@ -183,6 +183,8 @@ pub struct Fs {
     /// the disk table names (the admin chose the device).
     any_member: bool,
     failed: bool,
+    /// Why the last call failed with `Inval`, when known (for the log).
+    why: &'static str,
     /// After an I/O error, keep serving operations that change nothing
     /// (`errors=remount-ro`, the default) instead of failing them all.
     ro_on_error: bool,
@@ -299,6 +301,7 @@ impl Fs {
             fsck_memo: None,
             any_member: false,
             failed: false,
+            why: "",
             ro_on_error: true,
             shut: false,
             locks: super::Locks::default(),
@@ -443,6 +446,11 @@ impl Fs {
         self.failed = true;
         self.shut = true;
         r
+    }
+
+    /// Why the last call failed with `Inval` (empty if not known); cleared.
+    pub fn take_why(&mut self) -> &'static str {
+        core::mem::take(&mut self.why)
     }
 
     pub fn is_failed(&self) -> bool {
@@ -2683,6 +2691,7 @@ impl Fs {
             return Err(FsError::Io);
         }
         if self.cache.dirty_bytes() > 0 {
+            self.why = "checkpoint with uncommitted metadata";
             return Err(FsError::Inval);
         }
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
@@ -2731,17 +2740,27 @@ impl Fs {
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
         let bs = geo.block_size() as u64;
         let index = geo.disks.len() as u32 + 1;
-        if self.disks.len() as u32 + 1 != index
-            || nd.data_end <= nd.data_start
-            || !geo.pools.iter().any(|p| p.id == nd.pool)
-            || nd.usage == DiskUsage::DescOnly
+        let why = if self.disks.len() as u32 + 1 != index {
+            Some("the mount's disks and the disk table differ")
+        } else if nd.data_end <= nd.data_start {
+            Some("the disk has no data area")
+        } else if !geo.pools.iter().any(|p| p.id == nd.pool) {
+            Some("no such pool")
+        } else if nd.usage == DiskUsage::DescOnly
             || (nd.pool != 0 && nd.usage != DiskUsage::DataOnly)
         {
+            Some("a disk of a pool other than system holds data only")
+        } else {
+            None
+        };
+        if let Some(w) = why {
+            self.why = w;
             return Err(FsError::Inval);
         }
         let n_blocks = (nd.data_end - nd.data_start) / bs;
         let reserve = super::mkfs::DESC_AREA.div_ceil(bs);
         if n_blocks <= reserve + 1 {
+            self.why = "the disk is too small";
             return Err(FsError::Inval);
         }
         // The disk joins the geometry suspended (nothing allocates on it)
@@ -2873,7 +2892,7 @@ impl Fs {
                     return Ok(());
                 }
                 if v.len() as u32 + 1 != index {
-                    return Err(FsError::Inval);
+                    return Err(FsError::Corrupt);
                 }
                 v.push(entry);
                 tess_format::systab::encode_table(pl, v.iter())?;
@@ -2905,6 +2924,7 @@ impl Fs {
         g.disks.retain(|d| d.index <= n);
         let set = super::geo::pick_desc_set(&g, &self.alloc.down, &old);
         if set.is_empty() {
+            self.why = "no disk can hold the descriptor";
             return Err(FsError::Inval);
         }
         desc.n_disks = n;
