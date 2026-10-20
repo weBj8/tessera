@@ -162,6 +162,9 @@ struct Peer {
 pub struct Node {
     boot_id: [u8; 16],
     view: Option<Membership>,
+    /// Newest membership epoch an authenticated peer frame named: newer
+    /// than ours means this node's view (disk states) is behind.
+    seen_epoch: u64,
     peers: BTreeMap<NodeId, Peer>,
     conns: BTreeMap<ConnId, Conn>,
     next_conn: ConnId,
@@ -180,6 +183,7 @@ impl Node {
         Self {
             boot_id,
             view: None,
+            seen_epoch: 0,
             peers: BTreeMap::new(),
             conns: BTreeMap::new(),
             next_conn: 1,
@@ -203,6 +207,13 @@ impl Node {
 
     pub fn epoch(&self) -> u64 {
         self.view.as_ref().map_or(0, |v| v.epoch)
+    }
+
+    /// Whether a peer is already in a newer view than this node: its disk
+    /// states may be out of date (a disk back up still down here), so a
+    /// write skipping a copy waits for the new view.
+    pub fn view_behind(&self) -> bool {
+        self.seen_epoch > self.epoch()
     }
 
     /// `(node, incarnation)` of every member of the current view.
@@ -488,6 +499,13 @@ impl Node {
         {
             self.proto_error(conn, WireError::BadCrc);
             return false;
+        }
+        // A peer of an authenticated, bound connection in a newer view.
+        if let Ok(Parsed::Frame { frame, .. }) = &parsed
+            && self.conn_peer(conn).is_some()
+            && frame.header.mem_epoch > self.seen_epoch
+        {
+            self.seen_epoch = frame.header.mem_epoch;
         }
         match parsed {
             Ok(Parsed::Need(_)) => true,

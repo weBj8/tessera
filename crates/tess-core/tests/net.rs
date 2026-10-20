@@ -344,6 +344,33 @@ fn reconnects_after_peer_restart() {
     );
 }
 
+/// A node learns from its peers' frames that they are in a newer view
+/// (disk states changed): its writes that skip a down disk wait for it.
+#[test]
+fn a_node_behind_the_view_knows_it() {
+    let mut net = Net::new(3, 64);
+    net.install(3, 1);
+    assert!(net.all_up());
+    assert!(!net.nodes[1].node().view_behind());
+    // Nodes 1 and 3 move to epoch 2; node 2 has not yet.
+    for i in [0usize, 2] {
+        net.nodes[i]
+            .node_mut()
+            .set_membership(view(3, 2, i as u32 + 1), net.now)
+            .unwrap();
+    }
+    for _ in 0..5 {
+        net.advance(1_000_000_000);
+    }
+    assert!(net.nodes[1].node().view_behind());
+    assert!(!net.nodes[0].node().view_behind());
+    net.nodes[1]
+        .node_mut()
+        .set_membership(view(3, 2, 2), net.now)
+        .unwrap();
+    assert!(!net.nodes[1].node().view_behind());
+}
+
 #[test]
 fn view_changes() {
     let mut net = Net::new(3, 64);

@@ -747,6 +747,15 @@ uint32_t tess_node_listen_ip(const struct tess_node *n);
 void tess_node_tick(struct tess_node *n, uint64_t now_ns);
 
 /**
+ * Whether a peer is in a newer membership view than this node
+ * ([`tess_core::net::Node::view_behind`]).
+ *
+ * # Safety
+ * `n` must be live.
+ */
+bool tess_node_view_behind(const struct tess_node *n);
+
+/**
  * Register an accepted connection; returns its id.
  *
  * # Safety

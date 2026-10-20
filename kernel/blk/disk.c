@@ -453,6 +453,33 @@ static int copies_io(struct tess_sb *s, u32 disk, u64 off,
 	c[1] = alt[0];
 	c[2] = alt[1];
 	/*
+	 * A write that would skip a copy whose disk is down here: if a peer
+	 * is in a newer view already, that disk may be back (recovering,
+	 * its copies being repaired); skipping it now would leave a copy
+	 * the repair already rewrote out of date, unrecorded (metadata has
+	 * no stale bits). Wait for the new view first.
+	 */
+	if (write) {
+		bool skips = false;
+		unsigned int waited = 0;
+
+		for (i = 0; i < 3; i++)
+			if (c[i].disk && disk_state(s, c[i].disk) == TESS_DISK_DOWN)
+				skips = true;
+		while (skips && waited < TESS_MEMBER_RETRY_MS &&
+		       !READ_ONCE(s->expelled)) {
+			bool behind;
+
+			mutex_lock(&tm.lock);
+			behind = tess_node_view_behind(tm.node);
+			mutex_unlock(&tm.lock);
+			if (!behind)
+				break;
+			msleep(20);
+			waited += 20;
+		}
+	}
+	/*
 	 * Reads: a copy on a disk attached to this node first, unless the
 	 * file system reads the first copy (readReplicaPolicy, §10.6).
 	 */

@@ -462,6 +462,17 @@ pub unsafe extern "C" fn tess_node_tick(n: *mut tess_node, now_ns: u64) {
     }
 }
 
+/// Whether a peer is in a newer membership view than this node
+/// ([`tess_core::net::Node::view_behind`]).
+///
+/// # Safety
+/// `n` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_view_behind(n: *const tess_node) -> bool {
+    // SAFETY: caller contract.
+    unsafe { n.as_ref() }.is_some_and(|n| n.svc.node().view_behind())
+}
+
 /// Register an accepted connection; returns its id.
 ///
 /// # Safety
