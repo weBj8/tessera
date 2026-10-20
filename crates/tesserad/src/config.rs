@@ -361,8 +361,9 @@ pub struct FsConfig {
     pub token_server: String,
     /// Disks in index order: one NSD name each (replication is per block,
     /// §12). A disk may end in `@pool` (default
-    /// `system`) and `:dataOnly`, `:metadataOnly` or `:dataAndMetadata`
-    /// (the default; only `system` disks hold metadata, §10.1).
+    /// `system`) and `:dataOnly`, `:metadataOnly`, `:dataAndMetadata` (the
+    /// default; only `system` disks hold metadata, §6.3) or `:descOnly` (a
+    /// descriptor copy only, §7.2).
     pub disks: Vec<String>,
     /// Storage pools after `system`, in id order (§10.1).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -470,6 +471,7 @@ impl FsConfig {
                     Some((r, "metadataOnly")) => (r, 0),
                     Some((r, "dataOnly")) => (r, 1),
                     Some((r, "dataAndMetadata")) => (r, 2),
+                    Some((r, "descOnly")) => (r, 3),
                     Some((r, _)) => (r, u8::MAX),
                     None => (d.as_str(), 2),
                 };
@@ -721,7 +723,7 @@ impl ClusterConfig {
                 )));
             }
             for s in f.specs() {
-                if s.usage > 2
+                if s.usage > 3
                     || f.pool_id(s.pool).is_none()
                     || (s.pool != "system" && s.usage != 1)
                 {
@@ -740,7 +742,11 @@ impl ClusterConfig {
                         f.name
                     )));
                 }
-                if i == 0 && !specs.iter().any(|s| s.pool == "system" && s.usage != 1) {
+                if i == 0
+                    && !specs
+                        .iter()
+                        .any(|s| s.pool == "system" && matches!(s.usage, 0 | 2))
+                {
                     return Err(invalid(format!(
                         "file system {}: the system pool needs a disk holding metadata",
                         f.name
@@ -748,7 +754,11 @@ impl ClusterConfig {
                 }
             }
             let dp = f.default_pool.as_deref().unwrap_or("system");
-            if !f.specs().iter().any(|s| s.pool == dp && s.usage != 0) {
+            if !f
+                .specs()
+                .iter()
+                .any(|s| s.pool == dp && matches!(s.usage, 1 | 2))
+            {
                 return Err(invalid(format!(
                     "file system {}: default pool {dp} needs a disk holding data",
                     f.name

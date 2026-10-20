@@ -215,7 +215,8 @@ enum FsCmd {
     Create {
         name: String,
         /// One disk: an NSD name, optionally `@pool` and `:dataOnly` /
-        /// `:metadataOnly` / `:dataAndMetadata` (§10.1). Replication is
+        /// `:metadataOnly` / `:dataAndMetadata` / `:descOnly` (a
+        /// descriptor copy only, for a third failure group, §7.2). Replication is
         /// per block (`--copies`, `--meta-copies`, §12).
         #[arg(long = "nsd", required = true)]
         nsds: Vec<String>,

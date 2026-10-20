@@ -461,7 +461,7 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
         || (0..n_pools).any(|i| !disks.iter().any(|d| usize::from(d.pool) == i))
         || disks.iter().any(|d| {
             usize::from(d.pool) >= n_pools
-                || d.usage == DiskUsage::DescOnly
+                || (d.usage == DiskUsage::DescOnly && d.pool != 0)
                 || (d.pool != 0 && d.usage != DiskUsage::DataOnly)
         })
         || !disks.iter().any(|d| {
@@ -474,7 +474,13 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
     let meta_disks: Vec<u32> = disks
         .iter()
         .enumerate()
-        .filter(|(_, d)| d.pool == 0 && d.usage != DiskUsage::DataOnly)
+        .filter(|(_, d)| {
+            d.pool == 0
+                && matches!(
+                    d.usage,
+                    DiskUsage::MetadataOnly | DiskUsage::DataAndMetadata
+                )
+        })
         .map(|(i, _)| i as u32 + 1)
         .collect();
     if meta_disks.is_empty() {

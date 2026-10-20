@@ -202,11 +202,25 @@ checksum holds, a data block from its first readable copy. Copies that
 missed writes are marked stale and repaired by `tess nsd start`, so a
 difference reported here means a disk fault or a bug.
 
-The file system descriptor lives on 1, 3 or 5 disks of different failure
-groups (as many as there are) and needs a majority of them. When one of them
-goes down, a mounted node moves it to another disk (`tessera: descriptor of
-... moved off a down disk` in the kernel log), so losing a second disk of
-the first set later keeps the file system mountable.
+The file system descriptor has copies on several disks, as in GPFS: five if
+the file system's disks span five failure groups, else three if it has
+three disks, else one on each disk. They go to different failure groups
+where possible, and a majority must stay readable (`mmlsdisk -L` shows
+them as `desc`; here the kernel log names them when they move). When a disk
+holding one goes down, a mounted node moves the copy to another disk
+(`tessera: descriptor of ... moved off a down disk`), so a later loss of a
+second disk keeps the file system mountable. A mount without a majority
+fails with "No such device" (descriptor quorum lost).
+
+With two failure groups, one holds two of the three copies, and losing it
+stops the file system even with two copies of every block. Give such a file
+system a disk in a third failure group; it can be a small disk that holds
+only a descriptor copy:
+
+```sh
+tess nsd create q1 --device /dev/vdc --server node3 --fg 3
+tess fs add-disk fs1 q1:descOnly
+```
 
 A file system with one copy can't survive the loss of a disk's server:
 its I/O to that disk fails after 30 s of retries.
@@ -223,7 +237,8 @@ tess pool list fs4 --mount /mnt/fs4     # disks, size and free space per pool
 ```
 
 A disk spec is `nsd@pool:usage`, with usage `dataAndMetadata`
-(default; `system` only), `metadataOnly` or `dataOnly`. New files go to
+(default; `system` only), `metadataOnly`, `descOnly` (`system` only: a
+descriptor copy and nothing else, §7.2) or `dataOnly`. New files go to
 `--default-pool` unless a placement rule says otherwise.
 
 Rules are SQL-like text (§17), stored in the configuration and picked up by

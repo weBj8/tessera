@@ -85,6 +85,9 @@ pub enum FsError {
     Io,
     /// On-disk metadata failed verification.
     Corrupt,
+    /// No majority of the descriptor set could be read (§7.2): the file
+    /// system can't be used until enough of its disks are back.
+    NoQuorum,
     /// Not mounted, or the operation does not apply in the current state.
     Stale,
     /// Operation not permitted on this kind of inode (e.g. `link` of a
@@ -114,6 +117,7 @@ impl From<FormatError> for FsError {
         match e {
             FormatError::NotFound => Self::NoEnt,
             FormatError::Exists => Self::Exist,
+            FormatError::NoQuorum => Self::NoQuorum,
             _ => Self::Corrupt,
         }
     }

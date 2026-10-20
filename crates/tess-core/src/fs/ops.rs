@@ -703,7 +703,7 @@ impl Fs {
     #[inline(never)]
     fn read_descriptor(&mut self) -> Result<(), FsError> {
         let replicas = self.gather_descriptors()?;
-        let desc = Box::new(choose_descriptor_on(&replicas).map_err(|_| FsError::Corrupt)?);
+        let desc = Box::new(choose_descriptor_on(&replicas).map_err(FsError::from)?);
         self.desc_active = Self::active_slots(&replicas, &desc);
         if desc.n_disks as usize != self.disks.len() {
             return Err(FsError::Inval);
@@ -765,7 +765,7 @@ impl Fs {
         }
         let replicas = self.gather_descriptors()?;
         self.desc_dropped = false;
-        let desc = choose_descriptor_on(&replicas).map_err(|_| FsError::Corrupt)?;
+        let desc = choose_descriptor_on(&replicas).map_err(FsError::from)?;
         if desc.desc_gen >= self.desc.as_ref().map_or(0, |d| d.desc_gen) {
             self.desc_active = Self::active_slots(&replicas, &desc);
             self.desc = Some(Box::new(desc));
@@ -2786,9 +2786,7 @@ impl Fs {
             Some("the disk has no data area")
         } else if !geo.pools.iter().any(|p| p.id == nd.pool) {
             Some("no such pool")
-        } else if nd.usage == DiskUsage::DescOnly
-            || (nd.pool != 0 && nd.usage != DiskUsage::DataOnly)
-        {
+        } else if nd.pool != 0 && nd.usage != DiskUsage::DataOnly {
             Some("a disk of a pool other than system holds data only")
         } else {
             None

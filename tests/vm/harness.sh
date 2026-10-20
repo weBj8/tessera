@@ -1222,6 +1222,12 @@ copies() {
 	for v in "${VMS[@]}"; do
 		vm "$v" "tess fs mount fs5 $m"
 	done
+	# Three disks again (a file system on two disks loses its descriptor
+	# quorum with either, as in GPFS without a descOnly disk): x9 is
+	# ${VMS[0]}'s scratch disk, failure group 4.
+	log "add x9 while mounted, restripe, replicate"
+	vm "${VMS[0]}" "tess nsd create x9 --device $(scratch_disk "${VMS[0]}") --fg 4 --force"
+	vm "${VMS[0]}" "tess fs add-disk fs5 x9 && tess fs restripe fs5 && tess fs restripe fs5 --replicate" | tee "$LOGS/copies.lost"
 	log "c1's device fails (offline): I/O errors declare it down, everyone reads the other copies; back, repaired"
 	local dev
 	dev=$(vm "${VMS[1]}" "basename \$(readlink -f $(data_disk "${VMS[1]}"))")
@@ -1242,9 +1248,7 @@ copies() {
 	vm "${VMS[1]}" "echo running > /sys/block/$dev/device/state"
 	vm "${VMS[1]}" "tess nsd start c1" | tee -a "$LOGS/copies.ioerr"
 	grep -q 'repaired c1 in fs5' "$LOGS/copies.ioerr"
-	log "a disk lost for good: x9 (${VMS[0]}'s scratch disk, failure group 4) added, then wiped and removed with --force"
-	vm "${VMS[0]}" "tess nsd create x9 --device $(scratch_disk "${VMS[0]}") --fg 4 --force"
-	vm "${VMS[0]}" "tess fs add-disk fs5 x9 && tess fs restripe fs5 && tess fs restripe fs5 --replicate" | tee "$LOGS/copies.lost"
+	log "a disk lost for good: x9 wiped and removed with --force"
 	vm "${VMS[0]}" "dd if=/dev/urandom of=$m/one bs=64K count=32 status=none && tess file set-copies $m/one 1 && sync -f $m"
 	vm "${VMS[1]}" "tess nsd stop x9"
 	vm "${VMS[0]}" "dd if=/dev/zero of=$(scratch_disk "${VMS[0]}") bs=1M count=64 oflag=direct status=none"

@@ -321,6 +321,8 @@ fn errno(e: FsError) -> i32 {
         FsError::NotEmpty => -39,
         FsError::Stale => -116,
         FsError::Corrupt => -117,
+        // ENODEV: "descriptor quorum lost" (§7.2).
+        FsError::NoQuorum => -19,
         FsError::Perm => -1,
         FsError::TooManyLinks => -31,
     }

@@ -92,7 +92,7 @@ peer_timeout_ms = 5000
 | `id` | `tess fs create` | 128-bit id, in every disk's descriptor |
 | `log_slots` | `--slots` (default 8) | Number of metadata journals; at least the number of nodes that mount |
 | `token_server` | `--token-server` (default the lowest node id) | Node running the token server; another node takes over if it fails (§9.7) |
-| `disks` | `--nsd` (repeated), `tess fs add-disk` | Disks in index order. A disk is one NSD name (replication is per block, §12), optionally followed by `@pool` and `:dataOnly`, `:metadataOnly` or `:dataAndMetadata` (default) |
+| `disks` | `--nsd` (repeated), `tess fs add-disk` | Disks in index order. A disk is one NSD name (replication is per block, §12), optionally followed by `@pool` and `:dataOnly`, `:metadataOnly`, `:dataAndMetadata` (default) or `:descOnly` (a descriptor copy only) |
 | `pools` | `--pool` (repeated) | Pools after `system`, in id order; at most 15 |
 | `default_pool` | `--default-pool` | Pool for new files without a placement rule (default `system`) |
 | `policy` | `tess policy set` | Policy rules (§17), checked when set, picked up at once by every mounted node |

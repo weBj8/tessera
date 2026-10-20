@@ -3453,3 +3453,124 @@ fn replica_compare_finds_a_differing_copy() {
     let (_, bad) = differing(&mut fs, &mut d);
     assert_eq!(bad, vec![(dir, true, 0)]);
 }
+
+/// Descriptor copies as GPFS (§7.2): a file system left with two disks
+/// keeps a copy on each; one more disk of a third failure group gives it
+/// three copies, so it survives losing any one disk.
+#[test]
+fn descriptor_set_follows_gpfs() {
+    use tess_core::fs::MoveSel;
+    use tess_format::desc::DiskStatus;
+    let mut d = Disks::new(&[96 * MB, 96 * MB, 96 * MB]);
+    let id = d.mkfs_meta(2, &[], 0, 2, 2);
+    let mut fs = d.mount(id, 0);
+    let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG | 0o644).unwrap();
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    assert_eq!(fs.desc_disks().len(), 3, "{:?}", fs.desc_disks());
+    // Remove disk 1: two disks left, a copy on each.
+    drive(&mut fs, &mut d, |x| {
+        x.set_disk_status(1, DiskStatus::Emptying)
+    })
+    .unwrap();
+    let mut from = Some(0);
+    while let Some(s) = from {
+        from = drive(&mut fs, &mut d, |x| x.move_meta_off(1, s, u64::MAX, 30))
+            .unwrap()
+            .1;
+    }
+    let (mv, _) = drive(&mut fs, &mut d, |x| {
+        x.move_alloc(f, 0, 9, MoveSel::OffDisk(1))
+    })
+    .unwrap();
+    drive(&mut fs, &mut d, |x| {
+        x.move_switch(f, MoveSel::OffDisk(1), &mv)
+    })
+    .unwrap();
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    drive(&mut fs, &mut d, |x| {
+        x.set_disk_status(1, DiskStatus::Removed)
+    })
+    .unwrap();
+    let mut set = fs.desc_disks();
+    set.sort_unstable();
+    assert_eq!(set, vec![2, 3]);
+    drop(fs);
+    // Losing either of two copies loses the majority: the mount says so.
+    d.down = vec![2];
+    let md: Vec<MountDisk> = d
+        .labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| MountDisk {
+            index: i as u32 + 1,
+            nsd_id: l.nsd_id,
+            data_start: l.data_start,
+        })
+        .collect();
+    let mut fs = Fs::new(id, 0, 0, 1, md, 64 * MB as usize);
+    fs.set_down_disks([2u32].into_iter().collect());
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.mount(now())),
+        Err(FsError::NoQuorum)
+    );
+}
+
+/// Two failure groups plus a descOnly disk of a third (§7.2, §6.3): the
+/// descriptor has three copies, nothing else goes on the descOnly disk,
+/// and the file system survives losing either data disk.
+#[test]
+fn desc_only_disk_gives_a_third_failure_group() {
+    let mut d = Disks::new(&[96 * MB, 96 * MB, 32 * MB]);
+    let mut p = MkfsParams::new([0x5a; 16], b"test", [3; 16], 2, 1_000_000_000);
+    p.repl_data = 2;
+    p.max_repl_data = 3;
+    p.repl_meta = 2;
+    p.max_repl_meta = 3;
+    p.journal_bytes = 2 * MB;
+    let disks: Vec<MkfsDisk> = d
+        .labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let mut m = MkfsDisk::new(*l, i as u32 + 1);
+            if i == 2 {
+                m.usage = tess_format::desc::DiskUsage::DescOnly;
+            }
+            m
+        })
+        .collect();
+    for r in mkfs(&p, &disks).unwrap() {
+        assert!(d.exec(r).is_none());
+    }
+    let id = p.fs_id;
+    let mut fs = d.mount(id, 0);
+    let dir = create(&mut fs, &mut d, ROOT, "d", mode::S_IFDIR | 0o755).unwrap();
+    for i in 0..50 {
+        create(
+            &mut fs,
+            &mut d,
+            dir,
+            &format!("f{i}"),
+            mode::S_IFREG | 0o644,
+        )
+        .unwrap();
+    }
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    let mut set = fs.desc_disks();
+    set.sort_unstable();
+    assert_eq!(set, vec![1, 2, 3]);
+    assert_eq!(drive(&mut fs, &mut d, |x| x.disk_used(3)).unwrap(), 0);
+    drop(fs);
+    for lost in [1u32, 2] {
+        d.down = vec![lost];
+        let mut fs = d.mount_down(id, 0);
+        assert!(
+            drive(&mut fs, &mut d, |x| x.lookup(dir, b"f49"))
+                .unwrap()
+                .is_some(),
+            "disk {lost} down"
+        );
+        drop(fs);
+        d.down.clear();
+    }
+}

@@ -328,12 +328,11 @@ impl Geometry {
     }
 }
 
-/// The descriptor set (§7.2, GPFS descriptor quorum): 1, 3 or 5 disks
-/// as the file system has (`legacy_desc_set` of its ready disks), on as
-/// many failure groups as possible: the disks of `keep` that are up
-/// first, then a disk of each failure group not in the set yet, then
-/// others (by index). Disks that are down, emptying, removed or not
-/// reachable yet are not picked.
+/// The descriptor set (§7.2, as GPFS): of the disks that can hold it
+/// (ready, not down), five if they span five failure groups, else three
+/// if there are three, else every one (one or two). On as many failure
+/// groups as possible: the disks of `keep` first, then a disk of each
+/// failure group not in the set yet, then others (by index).
 pub fn pick_desc_set(
     geo: &Geometry,
     down: &alloc::collections::BTreeSet<u32>,
@@ -345,11 +344,20 @@ pub fn pick_desc_set(
         .iter()
         .filter(|d| d.status == DiskStatus::Ready)
         .collect();
-    let want = tess_format::desc::legacy_desc_set(ready.len() as u32) as usize;
     let ok: Vec<&Disk> = ready
         .into_iter()
         .filter(|d| !down.contains(&d.index))
         .collect();
+    let mut fgs: Vec<u32> = ok.iter().map(|d| d.fg).collect();
+    fgs.sort_unstable();
+    fgs.dedup();
+    let want = if fgs.len() >= 5 {
+        5
+    } else if ok.len() >= 3 {
+        3
+    } else {
+        ok.len()
+    };
     let mut set: Vec<u32> = Vec::new();
     for k in keep {
         if set.len() < want && ok.iter().any(|d| d.index == *k) && !set.contains(k) {

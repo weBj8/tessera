@@ -1209,19 +1209,19 @@ impl Ctx<'_> {
             .filter(|a| a.disk != d)
             .collect();
         let down = &self.alloc.down;
-        let src = keep
-            .iter()
-            .find(|a| !down.contains(&a.disk))
-            .or(keep.first())
-            .copied()
-            .or_else(|| {
-                // Only on `d`: readable while it is up.
-                (!down.contains(&d))
-                    .then(|| p.replicas().map(|(_, a)| *a).find(|a| a.disk == d))
-                    .flatten()
-            })
-            .ok_or(FsError::Io)?;
-        let from = self.loc(src)?;
+        let (from, from_alt) = match self.meta_src(p, d)? {
+            Some(s) => s,
+            // Only on `d`: readable while it is up.
+            None if !down.contains(&d) => {
+                let a = p
+                    .replicas()
+                    .map(|(_, a)| *a)
+                    .find(|a| a.disk == d)
+                    .ok_or(FsError::Io)?;
+                (self.loc(a)?, super::cache::Alts::NONE)
+            }
+            None => return Err(FsError::Io),
+        };
         let mut np = *p;
         np.addr = [DiskAddr::NULL; tess_format::MAX_REPL];
         for (s, a) in np.addr.iter_mut().zip(keep.iter()) {
@@ -1243,7 +1243,7 @@ impl Ctx<'_> {
             };
             self.tx.copy.push(super::cache::Copy {
                 from,
-                from_alt: super::cache::Alts::NONE,
+                from_alt,
                 to: self.loc(to)?,
                 alt: super::cache::Alts::NONE,
                 len: bs,
@@ -1268,6 +1268,37 @@ impl Ctx<'_> {
         Ok(np)
     }
 
+    /// Where to copy metadata block `p` from, avoiding disk `skip` (0:
+    /// none): its copies on other disks, those on up disks first, each a
+    /// fallback for the one before (a copy that turns out unreadable is
+    /// not the end of the copy, §12.3). `None` without such a copy.
+    fn meta_src(
+        &self,
+        p: &BlockPtr,
+        skip: u32,
+    ) -> Result<Option<(super::cache::Loc, super::cache::Alts)>, FsError> {
+        let down = &self.alloc.down;
+        let mut v: Vec<DiskAddr> = Vec::new();
+        for (_, a) in p.replicas() {
+            if a.disk != skip && !down.contains(&a.disk) {
+                v.push(*a);
+            }
+        }
+        for (_, a) in p.replicas() {
+            if a.disk != skip && down.contains(&a.disk) {
+                v.push(*a);
+            }
+        }
+        let Some(first) = v.first() else {
+            return Ok(None);
+        };
+        let mut alt = super::cache::Alts::NONE;
+        for (s, a) in alt.0.iter_mut().zip(v.iter().skip(1)) {
+            *s = self.loc(*a)?;
+        }
+        Ok(Some((self.loc(*first)?, alt)))
+    }
+
     /// Metadata block `p`: queue rewrites of its copies on `disk` from
     /// another copy (disk 0: none), add the copies it lacks and (with
     /// `free`) free those past the metadata copies.
@@ -1280,17 +1311,10 @@ impl Ctx<'_> {
     ) -> Result<BlockPtr, FsError> {
         let add = true;
         let bs = self.geo.block_size() as u64;
-        let down = &self.alloc.down;
-        let good = p
-            .replicas()
-            .map(|(_, a)| *a)
-            .find(|a| a.disk != disk && !down.contains(&a.disk))
-            .or_else(|| p.replicas().map(|(_, a)| *a).find(|a| a.disk != disk));
-        let Some(good) = good else {
+        let Some((from, from_alt)) = self.meta_src(p, disk)? else {
             // No other copy to read: nothing to rewrite from.
             return Ok(*p);
         };
-        let from = self.loc(good)?;
         let on: Vec<DiskAddr> = p
             .replicas()
             .map(|(_, a)| *a)
@@ -1300,7 +1324,7 @@ impl Ctx<'_> {
             let to = self.loc(a)?;
             self.tx.copy.push(super::cache::Copy {
                 from,
-                from_alt: super::cache::Alts::NONE,
+                from_alt,
                 to,
                 alt: super::cache::Alts::NONE,
                 len: bs,
@@ -1324,7 +1348,7 @@ impl Ctx<'_> {
             let tl = self.loc(to)?;
             self.tx.copy.push(super::cache::Copy {
                 from,
-                from_alt: super::cache::Alts::NONE,
+                from_alt,
                 to: tl,
                 alt: super::cache::Alts::NONE,
                 len: bs,

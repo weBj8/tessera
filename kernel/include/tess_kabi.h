@@ -111,18 +111,18 @@
 #define TESS_KEY_QUOTA 8
 
 /**
- * Cluster-wide `flock` of file `ino` (§10.10).
+ * Cluster-wide `flock` of file `ino` (§11.9).
  */
 #define TESS_KEY_FLOCK 9
 
 /**
  * File `ino` is open on this node (`RO`, pinned) or is being freed
- * (`XW`) (§9.3).
+ * (`XW`) (§10.3).
  */
 #define TESS_KEY_OPEN 10
 
 /**
- * `FsGlobal` fileset table key (§15.2).
+ * `FsGlobal` fileset table key (§16.2).
  */
 #define TESS_KEY_FSETTAB 11
 
@@ -275,7 +275,7 @@
 #define TESS_SET_FLAGS 256
 
 /**
- * Inode numbers of snapshot files (§15.1): `snapshot id << 48 | ino`.
+ * Inode numbers of snapshot files (§16.1): `snapshot id << 48 | ino`.
  * An id names one snapshot forever (slots are reused), so a cached
  * inode of a deleted snapshot goes stale.
  */
@@ -307,7 +307,7 @@
 #define TESS_JOB_MIGRATE 2
 
 /**
- * Replication (§14.1): `arg` 0: each file's own copies (`tess fs
+ * Replication (§12.1): `arg` 0: each file's own copies (`tess fs
  * restripe --replicate`); else every file gets `arg` copies first.
  */
 #define TESS_JOB_REPLICATE 3
@@ -319,12 +319,12 @@
 #define TESS_REPAIR_ALL (1 << 31)
 
 /**
- * Rewrite the copies on disk `arg` from the others (§14.2).
+ * Rewrite the copies on disk `arg` from the others (§12.7).
  */
 #define TESS_JOB_REPAIR 4
 
 /**
- * Give every metadata block the metadata copies (§10.6).
+ * Give every metadata block the metadata copies (§12).
  */
 #define TESS_JOB_REPLICATE_META 5
 
@@ -464,7 +464,7 @@ struct tess_ts {
 };
 
 /**
- * One copy of a block (§10.6): disk 0 for none.
+ * One copy of a block (§12): disk 0 for none.
  */
 struct tess_copy {
   uint32_t disk;
@@ -487,7 +487,7 @@ struct tess_io {
   uint32_t src_disk;
   uint64_t src_off;
   /**
-   * The other copies of `disk`/`off` (§10.6; disk 0: none): written
+   * The other copies of `disk`/`off` (§12; disk 0: none): written
    * too, read if the first cannot be.
    */
   struct tess_copy alt[2];
@@ -684,7 +684,7 @@ struct tess_node *tess_node_new(const uint8_t *boot_id);
 void tess_node_free(struct tess_node *n);
 
 /**
- * Install a Wire-encoded [`Membership`] (`SET_MEMBERSHIP`, §12.7).
+ * Install a Wire-encoded [`Membership`] (`SET_MEMBERSHIP`, §14.3).
  *
  * # Safety
  * `n` as for [`tess_node_free`] but still live; `blob` readable for `len`.
@@ -705,7 +705,7 @@ void tess_node_recovered(struct tess_node *n, const uint8_t *fs_id, uint32_t nod
 
 /**
  * Whether `node_id` is a member of the current view (NSD-server fencing,
- * §12.6).
+ * §14.5).
  *
  * # Safety
  * `n` must be live.
@@ -864,7 +864,7 @@ int32_t tess_node_mount_prepare(struct tess_node *n, const uint8_t *blob, size_t
 
 /**
  * A new [`MountPrepare`] (Wire-encoded) arrived: if it is for this mount's
- * file system, install its policy (§18.3) and take its disks. Returns
+ * file system, install its policy (§17.2) and take its disks. Returns
  * 1 if disks were added, `TESS_PREP_MEMBERS` set if copies changed.
  *
  * # Safety
@@ -882,7 +882,7 @@ int32_t tess_fs_prepare_changed(struct tess_fs *f, const uint8_t *blob, size_t l
 bool tess_fs_read_first(struct tess_fs *f);
 
 /**
- * Start adding a disk to the file system this handle mounts (§19.3):
+ * Start adding a disk to the file system this handle mounts (§18.2):
  * take the disks of the request's prepare (the new disk last) and the
  * add job, so the new disk's label is checked as one being added. Then
  * the C glue opens the disk, runs [`tess_fs_add_disk`] under the
@@ -930,7 +930,7 @@ bool tess_node_has_slot(const struct tess_node *n, const uint8_t *fs_id, uint32_
 
 /**
  * Create a handle that replays the log slot of failed node `failed` in
- * the prepared file system `fs_id` (§13.2): open and verify its disks
+ * the prepared file system `fs_id` (§8.4): open and verify its disks
  * like a mount, then drive [`tess_fs_mount`] to completion. NULL if the
  * file system is not prepared or `failed` owns no log slot.
  *
@@ -1305,7 +1305,7 @@ int32_t tess_fs_alloc_range(struct tess_fs *f, uint64_t ino, uint64_t first, uin
 /**
  * The copy at `disk`/`off` of the zero or copy write `tess_fs_pop_io`
  * gave last was skipped (its disk is down) or failed on a recovering
- * disk: marked stale before the next commit (§14.2).
+ * disk: marked stale before the next commit (§12.7).
  *
  * # Safety
  * `f` must be live.
@@ -1314,7 +1314,7 @@ void tess_fs_missed_copy(struct tess_fs *f, uint32_t disk, uint64_t off);
 
 /**
  * A data write to block `logical` of `ino` missed its copy at
- * `disk`/`off` (§14.2): marked stale before the next commit.
+ * `disk`/`off` (§12.7): marked stale before the next commit.
  *
  * # Safety
  * `f` must be live.
@@ -1436,7 +1436,7 @@ int32_t tess_fs_inodes_any_from(struct tess_fs *f,
                                 uint32_t *n);
 
 /**
- * Blocks of `ino` to compare across their copies (§19.7): with `meta`
+ * Blocks of `ino` to compare across their copies (§18.5): with `meta`
  * its metadata blocks (needs the barrier: `TESS_NEED_TOK` until held),
  * else up to `max` data blocks from logical block `from`. At most `cap`
  * go to `out`; `*n` is how many there are (more than `cap`: call again
@@ -1649,7 +1649,7 @@ void tess_fs_tok_unpin(struct tess_fs *f, uint32_t key_type, uint64_t ino);
 uint32_t tess_fs_tok_mode(struct tess_fs *f, uint32_t key_type, uint64_t ino);
 
 /**
- * Check metadata tokens in every operation (shared mounts, §8.1.1).
+ * Check metadata tokens in every operation (shared mounts, §9.1).
  *
  * # Safety
  * `f` must be live.
@@ -1657,7 +1657,7 @@ uint32_t tess_fs_tok_mode(struct tess_fs *f, uint32_t key_type, uint64_t ino);
 void tess_fs_set_locking(struct tess_fs *f, bool on);
 
 /**
- * `errors=` mount option (G32): `shutdown` true fails every operation
+ * `errors=` mount option: `shutdown` true fails every operation
  * after an I/O error; false (the default, `remount-ro`) keeps serving
  * those that change nothing.
  *
@@ -1694,7 +1694,7 @@ void tess_fs_tok_used(struct tess_fs *f);
 
 /**
  * Answer a new token server's `TokReport` with the tokens this mount
- * holds (§13.3).
+ * holds (§15.2).
  *
  * # Safety
  * `f` and `n` must be live.
@@ -1703,7 +1703,7 @@ void tess_fs_tok_report(struct tess_fs *f, struct tess_node *n, uint32_t from, u
 
 /**
  * A POSIX lock request of this mount was granted (or a lock cleared):
- * keep it for reports to a new lock home (§10.10). `kind` and the range
+ * keep it for reports to a new lock home (§11.9). `kind` and the range
  * as in [`tess_node_plock`].
  *
  * # Safety
@@ -1852,7 +1852,7 @@ void tess_fs_tok_end_revoke(struct tess_fs *f,
 int32_t tess_fs_checkpoint(struct tess_fs *f);
 
 /**
- * The node was expelled (§13.7): the mount fails every further
+ * The node was expelled (§15.5): the mount fails every further
  * operation, and its tokens are forgotten without being given back (the
  * token server already recovered them).
  *
@@ -1862,7 +1862,7 @@ int32_t tess_fs_checkpoint(struct tess_fs *f);
 void tess_fs_expel(struct tess_fs *f);
 
 /**
- * Withdraw after an I/O error (§E.4, G32): forget every token without
+ * Withdraw after an I/O error (§15.5): forget every token without
  * giving it back (the token server keeps them until another node
  * replayed this node's journal) and drop the cached metadata. The mount
  * stays failed (read-only or shut down).
@@ -1967,7 +1967,7 @@ bool tess_fs_name_is(struct tess_fs *f, const uint8_t *name, size_t len);
 int32_t tess_fs_dirty_slots(struct tess_fs *f, uint32_t *n);
 
 /**
- * Run the consistency check (§19.7); the report is kept for
+ * Run the consistency check (§18.5); the report is kept for
  * [`tess_fs_fsck_report`].
  *
  * # Safety
@@ -2500,7 +2500,7 @@ uint32_t tess_node_tok_extras(struct tess_node *n,
 
 /**
  * Set (`op` 0) or test (`op` 1) a POSIX lock of `fs_id` at its lock home
- * (§10.10): bytes `start..=end` of `ino`, `kind` 0 unlock, 1 read,
+ * (§11.9): bytes `start..=end` of `ino`, `kind` 0 unlock, 1 read,
  * 2 write, for lock owner `owner` (unique on this node) of process `pid`.
  * Completes with `TESS_ACT_NSD_DONE` for `cookie`: status `-EBUSY` when
  * a set conflicts; `data` the conflict (`TESS_PLOCK_CONFLICT_LEN` bytes:
@@ -2546,7 +2546,7 @@ void tess_node_tok_revoke_reply(struct tess_node *n,
                                 uint64_t seq);
 
 /**
- * Refuse a revoke: the mount withdrew (§E.4) and waits for recovery.
+ * Refuse a revoke: the mount withdrew (§15.5) and waits for recovery.
  *
  * # Safety
  * `n` must be live.
@@ -2554,7 +2554,7 @@ void tess_node_tok_revoke_reply(struct tess_node *n,
 void tess_node_tok_revoke_refuse(struct tess_node *n, uint32_t from, uint64_t xid);
 
 /**
- * This node's mount of `fs_id` withdrew after an I/O error (§E.4): ask
+ * This node's mount of `fs_id` withdrew after an I/O error (§15.5): ask
  * the file system's token server to recover its journal and free its
  * tokens. Repeat until unmount (idempotent).
  *
