@@ -673,7 +673,7 @@ int tess_disk_flush(struct tess_sb *s, u32 disk)
 		struct tess_member *m = &d->m[i];
 		u32 st = member_state(s, m);
 
-		if (st == TESS_DISK_DOWN)
+		if (st == TESS_DISK_DOWN || st == TESS_DISK_REMOVED)
 			continue;
 		live = true;
 		if (!READ_ONCE(m->opened))
@@ -1047,7 +1047,7 @@ int tess_disks_open(struct tess_sb *s)
 	}
 	for (i = 0; i < s->n_disks && !err; i++) {
 		struct tess_disk *d = &s->disks[i];
-		bool any = false;
+		bool any = false, all_down = true;
 
 		d->index = i + 1;
 		d->n = min_t(u32, tess_fs_n_members(s->fs, d->index),
@@ -1067,10 +1067,21 @@ int tess_disks_open(struct tess_sb *s)
 
 			if (st == TESS_DISK_DOWN || st == TESS_DISK_REMOVED)
 				continue;
-			if (!open_member(s, d, j, path) && st == TESS_DISK_UP)
+			all_down = false;
+			if (!open_member(s, d, j, path) &&
+			    (st == TESS_DISK_UP || st == TESS_DISK_RECOVERING))
 				any = true;
 		}
-		if (!any) {
+		/*
+		 * A disk declared down is skipped: its block copies are read
+		 * from other disks (§10.6), and without copies its blocks fail
+		 * when used. A disk that should work but cannot be opened is
+		 * an error.
+		 */
+		if (!any && all_down && d->n) {
+			pr_warn("tessera: disk %u is down, using the other copies\n",
+				d->index);
+		} else if (!any) {
 			pr_err("tessera: disk %u has no usable copy\n",
 			       d->index);
 			err = -EIO;
