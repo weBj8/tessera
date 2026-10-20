@@ -428,6 +428,8 @@ mod svc {
         recover: Vec<(usize, NodeId)>,
         /// POSIX locks each node holds (what a mount keeps for reports).
         plocks: Vec<tess_core::plock::PlockTable>,
+        /// Nodes whose embedder never answers a revoke (stuck mount).
+        deaf: [bool; 3],
     }
 
     impl Cluster {
@@ -460,6 +462,7 @@ mod svc {
                 plocks: (0..3)
                     .map(|_| tess_core::plock::PlockTable::new())
                     .collect(),
+                deaf: [false; 3],
             };
             // The token server collects everyone's (empty) reports.
             assert!(c.settle(0).is_empty());
@@ -513,6 +516,9 @@ mod svc {
                                 ticket,
                                 ..
                             } => {
+                                if self.deaf[n] {
+                                    continue;
+                                }
                                 let t = &mut self.toks[n];
                                 let _ = t.begin_revoke(&key, true);
                                 let rep = t.end_revoke(ticket, key, want_mode).to_vec().unwrap();
@@ -689,6 +695,57 @@ mod svc {
             ),
             "{out:?}"
         );
+    }
+
+    /// A holder whose transport is fine but whose mount never answers a
+    /// revoke (§8.2.3, G39): past the deadline the acquire fails (its
+    /// caller retries) and the holder is reported unresponsive, for
+    /// tesserad to have it declared failed.
+    #[test]
+    fn a_holder_that_never_answers_a_revoke_is_reported() {
+        let mut c = Cluster::new();
+        assert_eq!(c.acquire(2, Mode::Xw), Mode::Xw);
+        c.deaf[2] = true;
+        c.net.nodes[1].tok_acquire(9, 1, FS, KEY, Mode::Ro);
+        assert!(c.settle(1).is_empty());
+        let step = 1_000_000_000;
+        for k in 0..44 {
+            c.net.advance(step);
+            let now = c.net.now;
+            for i in 0..3 {
+                c.net.nodes[i].tick(now);
+            }
+            assert!(c.settle(1).is_empty(), "after {k} s");
+            assert!(c.net.nodes[1].unresponsive().is_empty());
+        }
+        for _ in 0..2 {
+            c.net.advance(step);
+            let now = c.net.now;
+            for i in 0..3 {
+                c.net.nodes[i].tick(now);
+            }
+        }
+        let out = c.settle(1);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Out::TokDone {
+                    cookie: 9,
+                    status: TessErr::Shutdown,
+                    ..
+                }]
+            ),
+            "{out:?}"
+        );
+        assert_eq!(c.net.nodes[1].unresponsive(), vec![3]);
+        assert!(c.net.nodes[0].unresponsive().is_empty());
+        // Reported for a minute, then forgotten.
+        for _ in 0..61 {
+            c.net.advance(step);
+            let now = c.net.now;
+            c.net.nodes[1].tick(now);
+        }
+        assert!(c.net.nodes[1].unresponsive().is_empty());
     }
 
     #[test]

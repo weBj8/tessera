@@ -204,7 +204,22 @@ pub struct Services {
     serving: alloc::collections::BTreeSet<[u8; 16]>,
     /// Reports in flight: `(fs, node)`.
     reporting: alloc::collections::BTreeSet<([u8; 16], NodeId)>,
+    /// Revokes in flight (§8.2.3): xid → (holder, sent at). One not
+    /// answered within the deadline fails its acquire and reports the
+    /// holder unresponsive.
+    revokes: BTreeMap<u64, (NodeId, u64)>,
+    /// Holders that did not answer a revoke within the deadline, and when
+    /// (`TokTimeoutReport`, G39): `tesserad` has the cluster expel them.
+    unresponsive: BTreeMap<NodeId, u64>,
+    /// Time of the last tick.
+    now_ns: u64,
 }
+
+/// A revoke not answered this long reports its holder unresponsive.
+pub const REVOKE_EXPEL_NS: u64 = 45_000_000_000;
+
+/// How long a holder that missed a revoke deadline stays reported.
+const UNRESPONSIVE_KEEP_NS: u64 = 60_000_000_000;
 
 /// The token server role of one file system (from `MOUNT_PREPARE`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,7 +252,45 @@ impl Services {
             boots: BTreeMap::new(),
             serving: alloc::collections::BTreeSet::new(),
             reporting: alloc::collections::BTreeSet::new(),
+            revokes: BTreeMap::new(),
+            unresponsive: BTreeMap::new(),
+            now_ns: 0,
         }
+    }
+
+    /// Holders that did not answer a revoke within its deadline lately
+    /// (`TokTimeoutReport`, §8.2.3): the cluster expels them (G39).
+    pub fn unresponsive(&self) -> Vec<NodeId> {
+        let now = self.now_ns;
+        self.unresponsive
+            .iter()
+            .filter(|(_, t)| now.saturating_sub(**t) < UNRESPONSIVE_KEEP_NS)
+            .map(|(n, _)| *n)
+            .collect()
+    }
+
+    /// Revokes past their deadline: the holder did not answer. The acquire
+    /// fails (its caller retries) and the holder is reported.
+    fn expire_revokes(&mut self) {
+        // Past the deadline the holder gives (a holder may be slow: its
+        // journal commit waits on disks retrying for up to 30 s), before
+        // the waiter's own call timeout (60 s) cancels the acquire.
+        let deadline = REVOKE_EXPEL_NS;
+        let now = self.now_ns;
+        let late: Vec<(u64, NodeId)> = self
+            .revokes
+            .iter()
+            .filter(|(_, (_, t))| now.saturating_sub(*t) >= deadline)
+            .map(|(x, (n, _))| (*x, *n))
+            .collect();
+        for (xid, holder) in late {
+            self.revokes.remove(&xid);
+            self.node.cancel(xid);
+            self.unresponsive.insert(holder, now);
+            self.on_reply(xid, TessErr::Shutdown, &[], Vec::new());
+        }
+        self.unresponsive
+            .retain(|_, t| now.saturating_sub(*t) < UNRESPONSIVE_KEEP_NS);
     }
 
     /// Install the token server roles after a view change (§13.3).
@@ -324,8 +377,10 @@ impl Services {
 
     /// Periodic work: transport tick, outstanding reports.
     pub fn tick(&mut self, now_ns: u64) {
+        self.now_ns = now_ns;
         self.node.tick(now_ns);
         self.send_reports();
+        self.expire_revokes();
     }
 
     /// Answer a `TokReport` with the tokens this node holds.
@@ -840,10 +895,17 @@ impl Services {
                     for (idx, rpc) in rpcs.into_iter().enumerate() {
                         let op = rpc.body.op_kind().map_or(Op::TokAcquire, |(o, _)| o);
                         let p = Pending::Acquire { cookie, idx, op };
-                        if let Err(e) = self.call(rpc.dst, &rpc.body, Some(&fs_id), &[], p) {
+                        match self.call(rpc.dst, &rpc.body, Some(&fs_id), &[], p) {
+                            Ok(xid) => {
+                                if op == Op::TokRevoke {
+                                    self.revokes.insert(xid, (rpc.dst, self.now_ns));
+                                }
+                            }
                             // A call that cannot be sent fails immediately.
-                            if let Some(a) = self.acquires.get_mut(&cookie) {
-                                next = a.op.reply(idx, e, None).or(next);
+                            Err(e) => {
+                                if let Some(a) = self.acquires.get_mut(&cookie) {
+                                    next = a.op.reply(idx, e, None).or(next);
+                                }
                             }
                         }
                     }
@@ -915,6 +977,7 @@ impl Services {
             .collect();
         for x in xids {
             self.calls.remove(&x);
+            self.revokes.remove(&x);
             self.node.cancel(x);
         }
         self.out
@@ -924,6 +987,7 @@ impl Services {
     }
 
     fn on_reply(&mut self, xid: u64, status: TessErr, body: &[u8], bulk: Vec<u8>) {
+        self.revokes.remove(&xid);
         let Some(p) = self.calls.remove(&xid) else {
             return;
         };

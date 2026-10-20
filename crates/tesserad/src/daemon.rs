@@ -310,6 +310,9 @@ fn failing_loop(socket: std::path::PathBuf) {
         let Ok(m) = crate::genl::Module::open().and_then(|m| m.metrics()) else {
             continue;
         };
+        if !m.unresponsive.is_empty() {
+            expel_unresponsive(&client, &m.unresponsive);
+        }
         if m.failing.is_empty() {
             continue;
         }
@@ -335,6 +338,32 @@ fn failing_loop(socket: std::path::PathBuf) {
                 c.cluster.epoch
             );
         }
+    }
+}
+
+/// Token holders that did not answer a revoke within the deadline
+/// (`TokTimeoutReport`, §8.2.3, G39): declared failed, so the module
+/// expels them, their journals are recovered and their tokens freed; a
+/// node that is alive rejoins as a new incarnation.
+fn expel_unresponsive(client: &crate::api::Client, nodes: &[u32]) {
+    let r = client.update(|c| {
+        let mut n = Vec::new();
+        for id in nodes {
+            if c.nodes.iter().any(|x| x.id == *id && !x.down) {
+                c.mark_down(*id);
+                n.push(*id);
+            }
+        }
+        if n.is_empty() {
+            return Err("nothing to do".into());
+        }
+        Ok(n)
+    });
+    if let Ok((ids, c)) = r {
+        eprintln!(
+            "tesserad: node(s) {ids:?} did not answer a token revoke in time: declared failed, epoch {}",
+            c.cluster.epoch
+        );
     }
 }
 

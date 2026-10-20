@@ -199,6 +199,8 @@ up() {
 	local v i=1 key
 	down
 	for v in "${VMS[@]}"; do
+		# A device a failed copies step left offline.
+		vm "$v" "for f in /sys/block/sd*/device/state; do echo running >\$f; done"
 		log "starting $v"
 		start "$v"
 	done

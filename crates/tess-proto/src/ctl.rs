@@ -205,6 +205,10 @@ pub struct Metrics {
     /// NSDs whose I/O failed with a device error in the last seconds
     /// (§6.4): tesserad declares them down.
     pub failing: Vec<[u8; 16]>,
+    /// Nodes that did not answer a token revoke within the deadline in
+    /// the last minute (`TokTimeoutReport`, §8.2.3): tesserad has the
+    /// cluster declare them failed.
+    pub unresponsive: Vec<u32>,
 }
 
 /// Upper bound on disks of one file system in a mount request.

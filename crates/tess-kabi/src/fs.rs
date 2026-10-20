@@ -3877,8 +3877,23 @@ pub extern "C" fn tess_metrics_new(
             rpc_errors,
             mounts: Vec::new(),
             failing: Vec::new(),
+            unresponsive: Vec::new(),
         },
     }))
+}
+
+/// Add the holders that missed a revoke deadline (`Services::unresponsive`).
+/// Called with the node locked.
+///
+/// # Safety
+/// `m` from [`tess_metrics_new`]; `n` live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_metrics_node(m: *mut tess_metrics, n: *const crate::tess_node) {
+    // SAFETY: caller contract.
+    let (Some(m), Some(n)) = (unsafe { m.as_mut() }, unsafe { n.as_ref() }) else {
+        return;
+    };
+    m.m.unresponsive = n.svc.unresponsive();
 }
 
 /// Add NSD `id` (16 bytes) to the failing NSDs.

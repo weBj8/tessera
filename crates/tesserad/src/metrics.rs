@@ -307,6 +307,7 @@ mod tests {
             rpc_calls: 10,
             rpc_errors: 1,
             failing: Vec::new(),
+            unresponsive: Vec::new(),
             mounts: vec![MountMetrics {
                 fs_name: Bytes(b"fs\"3".to_vec()),
                 read_ops: 4,

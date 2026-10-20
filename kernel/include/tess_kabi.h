@@ -2103,6 +2103,15 @@ struct tess_metrics *tess_metrics_new(uint64_t epoch,
                                       uint64_t rpc_errors);
 
 /**
+ * Add the holders that missed a revoke deadline (`Services::unresponsive`).
+ * Called with the node locked.
+ *
+ * # Safety
+ * `m` from [`tess_metrics_new`]; `n` live.
+ */
+void tess_metrics_node(struct tess_metrics *m, const struct tess_node *n);
+
+/**
  * Add NSD `id` (16 bytes) to the failing NSDs.
  *
  * # Safety

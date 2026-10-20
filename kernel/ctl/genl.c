@@ -824,6 +824,9 @@ static int tess_metrics_cmd(struct sk_buff *skb, struct genl_info *info)
 	m = tess_metrics_new(epoch, until > now ? until - now : 0,
 			     atomic64_read(&tm.rpc_calls),
 			     atomic64_read(&tm.rpc_errors));
+	mutex_lock(&tm.lock);
+	tess_metrics_node(m, tm.node);
+	mutex_unlock(&tm.lock);
 	mutex_lock(&tm.mounts_lock);
 	list_for_each_entry(s, &tm.mounts, list) {
 		struct tess_counters c = {
