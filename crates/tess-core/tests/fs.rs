@@ -3255,3 +3255,89 @@ fn placement_rules_set_copies() {
     assert_eq!(alt.iter().count(), 2);
     assert!(tess_core::policy::parse(b"RULE 'x' SET POOL 'system' REPLICATE(4)").is_err());
 }
+
+/// A disk added after another was removed (§19.3, the copies harness
+/// step): the removed disk keeps its index (never read, `data_start` 0 in
+/// the mount), the new one comes after it, and the result is clean.
+#[test]
+fn add_a_disk_after_removing_one() {
+    use tess_core::fs::MoveSel;
+    use tess_format::desc::DiskStatus;
+    let mut d = Disks::new(&[96 * MB, 96 * MB, 96 * MB, 96 * MB]);
+    let all = d.labels.clone();
+    d.labels.truncate(3);
+    let id = d.mkfs_meta(2, &[], 0, 2, 2);
+    let mut fs = d.mount(id, 0);
+    let bs = fs.block_size() as usize;
+    let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG | 0o644).unwrap();
+    for b in 0..8 {
+        drive(&mut fs, &mut d, |x| x.map(f, b, true)).unwrap();
+    }
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    drive(&mut fs, &mut d, |x| {
+        x.set_disk_status(1, DiskStatus::Emptying)
+    })
+    .unwrap();
+    let mut from = Some(0);
+    while let Some(s) = from {
+        from = drive(&mut fs, &mut d, |x| x.move_meta_off(1, s, u64::MAX, 40))
+            .unwrap()
+            .1;
+    }
+    let mut from = Some(0);
+    while let Some(s) = from {
+        let (mv, next) = drive(&mut fs, &mut d, |x| {
+            x.move_alloc(f, s, 9, MoveSel::OffDisk(1))
+        })
+        .unwrap();
+        for m in &mv {
+            let data = d.read(m.from, bs);
+            d.exec(IoReq::Write {
+                loc: m.to,
+                data,
+                alt: tess_core::fs::cache::Alts::NONE,
+            });
+        }
+        drive(&mut fs, &mut d, |x| {
+            x.move_switch(f, MoveSel::OffDisk(1), &mv)
+        })
+        .unwrap();
+        from = next;
+    }
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    drive(&mut fs, &mut d, |x| {
+        x.set_disk_status(1, DiskStatus::Removed)
+    })
+    .unwrap();
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    // Mounted again as the module does: the removed disk with data_start 0.
+    let md: Vec<MountDisk> = d
+        .labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| MountDisk {
+            index: i as u32 + 1,
+            nsd_id: l.nsd_id,
+            data_start: if i == 0 { 0 } else { l.data_start },
+        })
+        .collect();
+    let mut fs = Fs::new(id, 0, 0, 1, md, 64 * MB as usize);
+    drive(&mut fs, &mut d, |x| x.mount(now())).unwrap();
+    let l = all[3];
+    d.labels.push(l);
+    let nd = tess_core::fs::NewDisk {
+        nsd_id: l.nsd_id,
+        data_start: l.data_start,
+        data_end: l.data_end,
+        fg: 4,
+        pool: 0,
+        usage: tess_format::desc::DiskUsage::DataAndMetadata,
+    };
+    drive(&mut fs, &mut d, |x| x.add_disk(&nd, now())).unwrap();
+    let g = create(&mut fs, &mut d, ROOT, "g", mode::S_IFREG | 0o644).unwrap();
+    for b in 0..40 {
+        drive(&mut fs, &mut d, |x| x.map(g, b, true)).unwrap();
+    }
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+}

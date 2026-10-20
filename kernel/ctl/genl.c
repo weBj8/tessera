@@ -676,6 +676,9 @@ static int tess_add_disk_mounted(struct tess_sb *s, const void *blob, size_t len
 	if (!err)
 		pr_info("tessera: added disk %u to mounted %16phN\n", s->n_disks,
 			s->fs_id);
+	else
+		pr_warn("tessera: adding a disk to mounted %16phN failed: %d\n",
+			s->fs_id, err);
 	return err;
 }
 
@@ -697,6 +700,7 @@ static int tess_add_disk_cmd(struct sk_buff *skb, struct genl_info *info)
 	INIT_LIST_HEAD(&s->list);
 	s->fs = tess_fs_open_add_disk(nla_data(a), nla_len(a));
 	if (!s->fs) {
+		pr_warn("tessera: add disk: bad request\n");
 		kfree(s);
 		return -EINVAL;
 	}

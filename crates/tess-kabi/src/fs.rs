@@ -583,8 +583,10 @@ pub unsafe extern "C" fn tess_fs_add_begin(f: *mut tess_fs, blob: *const u8, len
         return TESS_EINVAL;
     }
     let n = req.prepare.n_disks();
+    // EXDEV: the mount's disks differ from the request's (it was made
+    // from another configuration than the one mounted).
     if n != f.prep.n_disks() + 1 || !extend_disks(f, &req.prepare.clone()) {
-        return TESS_EINVAL;
+        return -18;
     }
     let members = f.prep.members(n).count();
     f.add = Some(AddJob {
@@ -838,8 +840,9 @@ pub unsafe extern "C" fn tess_fs_add_disk(f: *mut tess_fs, now: tess_ts) -> i32 
         return 0;
     }
     let index = f.prep.n_disks();
+    // ENOKEY: the new disk's label was not read (not opened).
     let Some(Some(first)) = job.labels.first().copied() else {
-        return TESS_EINVAL;
+        return -126;
     };
     let Ok(usage) = tess_format::desc::DiskUsage::from_u8(job.req.usage) else {
         return TESS_EINVAL;
