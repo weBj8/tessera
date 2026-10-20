@@ -97,6 +97,14 @@ static int nsd_rw(struct tess_sb *s, struct tess_member *m, u64 off,
 		int err;
 
 		for (;;) {
+			/*
+			 * A mount expelled meanwhile writes nothing more: once
+			 * this node rejoined (a new incarnation the servers
+			 * accept), a retry would land an old write over what
+			 * the others wrote since (chaos: a network cut).
+			 */
+			if (s && READ_ONCE(s->expelled))
+				return -EIO;
 			err = tess_nsd_call_once(m->server, m->nsd_id,
 						 write ? TESS_SERVE_WRITE :
 							 TESS_SERVE_READ,
@@ -282,6 +290,10 @@ static int disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf,
 	err = tess_lease_wait();
 	if (err)
 		return err;
+	/* Expelled while it waited for a lease: the lease it got is the
+	 * next incarnation's. */
+	if (READ_ONCE(s->expelled))
+		return -EIO;
 	/* Copies are appended while mounted (tess_disks_members). */
 	n = smp_load_acquire(&d->n);
 	if (sel >= 0) {
@@ -678,6 +690,10 @@ int tess_disk_flush(struct tess_sb *s, u32 disk)
 	err = tess_lease_wait();
 	if (err)
 		return err;
+	/* Expelled while it waited for a lease: the lease it got is the
+	 * next incarnation's. */
+	if (READ_ONCE(s->expelled))
+		return -EIO;
 	for (i = 0; i < smp_load_acquire(&d->n); i++) {
 		struct tess_member *m = &d->m[i];
 		u32 st = member_state(s, m);
