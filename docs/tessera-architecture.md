@@ -229,7 +229,7 @@ The label is 512 bytes, written at byte 4096 and at 64 KiB before the end of the
 
 ### 6.3 Storage pools
 
-- Pool 0, `system`, holds all metadata; its disks have usage `dataAndMetadata` (default) or `metadataOnly`. Further pools (`fast`, `slow`, …) hold file data only; their disks are `dataOnly`.
+- Pool 0, `system`, holds all metadata; its disks have usage `dataAndMetadata` (default), `metadataOnly`, or `descOnly` (holds only a descriptor copy, to give the descriptor a third failure group, §7.2). Further pools (`fast`, `slow`, …) hold file data only; their disks are `dataOnly`.
 - A file system has up to 16 pools, declared at creation; one of them is the default pool for new files.
 - A file's data lives in one pool, chosen at creation by placement rules (§17) and moved by migration rules or `tess file migrate`. Its metadata (inode, indirect blocks, directory blocks, extended attribute block) is always in `system`.
 - Every pool uses the file system's block size, 64 KiB.
@@ -317,7 +317,8 @@ The descriptor is the file system's superblock. It lives in the first 1 MiB of t
 
 Rules (GPFS descriptor quorum):
 
-- **Set.** 1, 3 or 5 disks: 1 with one or two disks, 3 with three or four, 5 with five or more. They are spread over as many failure groups as possible; with only two failure groups, three copies are kept over the two, so losing either failure group leaves a copy.
+- **Set** (as GPFS): five copies if the file system has at least five failure groups; else three if it has at least three disks; else one on each disk (one or two). The copies go to different failure groups where possible, avoiding disks that are down or being removed.
+- **What survives.** A majority of the set must stay readable: five copies tolerate losing two, three tolerate losing one, and with one or two copies losing one may stop the file system. With two failure groups, one of them holds two of the three copies, and losing that one stops the file system; a disk of a third failure group, which may be a small `descOnly` disk, avoids this.
 - **Read.** A node reads both slots of every disk that is not down and takes the highest `desc_gen` held by a strict majority of the set that generation names. If a newer generation could still have a majority among the disks it could not read, the mount fails (descriptor quorum lost) instead of falling back to an older one.
 - **Write.** Only the holder of the barrier token writes the descriptor (§9.6): it re-reads the current one, writes the inactive slot of every disk of the (possibly new) set with `desc_gen + 1`, and flushes. Disk additions, removals, moves of the blocks the descriptor names, and metadata copy changes write it.
 - **Moving the set.** When a disk of the set goes down or is being removed, and another ready disk can take its place (in a failure group the set lacks, else any), a mounted node takes the barrier, writes the next generation on the new set and releases it. Losing the set's majority loses the file system until enough of its disks come back.
@@ -1224,7 +1225,7 @@ A release passes every step, the xfstests quick group, chaos three runs in a row
 | Replication model | GPFS block copies over failure groups; no mirror groups | §12 |
 | Repair after a disk was down | Missed-update flags on inodes; repair visits flagged inodes only | §12.4, §12.7 |
 | Copy versions | Lamport version per metadata block in its header | §7.3 |
-| Descriptor copies with two failure groups | Three copies over the two | §7.2 |
+| Descriptor copies | As GPFS: 5 with five failure groups, else 3 with three disks, else one per disk; a `descOnly` disk as third failure group | §7.2 |
 | Token server | One per file system, moved to the lowest up node on failure, rebuilt from reports | §9, §15.2 |
 | Recovery of a withdrawn mount | Like a failed node, without expelling it | §15.5 |
 | Journal | Physical commit groups, checkpoint before giving up a token | §8 |
