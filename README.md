@@ -16,6 +16,7 @@ by every node.
 | [docs/benchmarks.md](docs/benchmarks.md) | Benchmark results: tessera against XFS and CephFS on the test VMs, and what limits them |
 | [docs/tessera-architecture.md](docs/tessera-architecture.md) | The full design; section numbers (§) in code, help texts and these documents refer to it |
 | [docs/poc-gaps.md](docs/poc-gaps.md) | Every known difference between this build and the full design, with stable IDs (G2, G7, …) |
+| [docs/production-readiness.md](docs/production-readiness.md) | What 1.0 is (a working, stable, competitive subset of IBM Storage Scale), the GPFS feature map, the TODO list and which gaps 1.0 fixes or accepts |
 
 ## Status
 

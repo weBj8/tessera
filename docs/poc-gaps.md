@@ -4,7 +4,8 @@ This file lists every known difference between the POC and the full design in
 `tessera-architecture.md`. The POC keeps the full design's structure (§10.1
 crate split, tess-kabi boundary, tesserad + genetlink, tess-proto over kernel
 TCP). The items below are functional subsets, shortcuts or missing hardening.
-Each one has to be fixed on the way to production.
+Each one is either fixed for 1.0 or an accepted limit of 1.0: see the gap
+tables of [production-readiness.md](production-readiness.md).
 
 Rules:
 
