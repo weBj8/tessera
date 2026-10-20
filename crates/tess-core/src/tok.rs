@@ -435,6 +435,47 @@ impl TokServer {
         true
     }
 
+    /// State of every file system served here (status).
+    pub fn status(&self) -> Vec<tess_proto::ctl::TsStatus> {
+        // One by one (collecting into a set sorts on the stack: kernel
+        // frame limit).
+        let mut fss = alloc::collections::BTreeSet::new();
+        for k in self
+            .fss
+            .keys()
+            .chain(self.rebuilding.keys())
+            .chain(self.recovering.keys())
+        {
+            fss.insert(*k);
+        }
+        let mut out = Vec::new();
+        for fs in fss {
+            let rb = self.rebuilding.get(&fs);
+            let mut st = tess_proto::ctl::TsStatus {
+                fs_id: fs,
+                rebuilding: rb.is_some(),
+                pending: Vec::new(),
+                blind: Vec::new(),
+                recovering: Vec::new(),
+            };
+            if let Some(r) = rb {
+                for n in &r.pending {
+                    st.pending.push(*n);
+                }
+                for n in &r.blind {
+                    st.blind.push(*n);
+                }
+            }
+            if let Some(s) = self.recovering.get(&fs) {
+                for n in s {
+                    st.recovering.push(*n);
+                }
+            }
+            out.push(st);
+        }
+        out
+    }
+
     pub fn is_recovering(&self, fs: &[u8; 16], node: NodeId) -> bool {
         self.recovering.get(fs).is_some_and(|s| s.contains(&node))
     }

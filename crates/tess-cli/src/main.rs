@@ -1798,6 +1798,21 @@ fn run(cli: Cli) -> Res {
                     hex(&p.boot_id)
                 );
             }
+            for t in &st.ts {
+                println!(
+                    "token server of {}: {}recovering {:?}",
+                    hex(&t.fs_id),
+                    if t.rebuilding {
+                        format!(
+                            "rebuilding (reports from {:?}, lost {:?}), ",
+                            t.pending, t.blind
+                        )
+                    } else {
+                        String::new()
+                    },
+                    t.recovering
+                );
+            }
         }
     }
     Ok(())

@@ -540,7 +540,7 @@ pub unsafe extern "C" fn tess_node_status(n: *const tess_node, buf: *mut u8, cap
     let Some(n) = (unsafe { n.as_ref() }) else {
         return TESS_EINVAL;
     };
-    let Ok(v) = n.svc.node().status().to_vec() else {
+    let Ok(v) = n.svc.status().to_vec() else {
         return TESS_EINVAL;
     };
     if v.len() > cap || buf.is_null() || v.len() > i32::MAX as usize {

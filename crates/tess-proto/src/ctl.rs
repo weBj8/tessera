@@ -159,6 +159,22 @@ pub struct NodeStatus {
     pub peers: Vec<PeerStatus>,
     /// The cluster the module joined (zero until the first membership).
     pub cluster_id: [u8; 16],
+    /// File systems this node is the token server of (§13.3).
+    pub ts: Vec<TsStatus>,
+}
+
+/// The token server of one file system on this node: a table being
+/// rebuilt waits for the reports of `pending` and the recovery of
+/// `blind`; `recovering` nodes keep their tokens until their journals are
+/// replayed (§13.1).
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct TsStatus {
+    pub fs_id: [u8; 16],
+    pub rebuilding: bool,
+    pub pending: Vec<NodeId>,
+    pub blind: Vec<NodeId>,
+    pub recovering: Vec<NodeId>,
 }
 
 /// Counters of one mount (`METRICS`, §21.1). Monotonic unless noted.

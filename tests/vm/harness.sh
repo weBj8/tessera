@@ -886,6 +886,10 @@ chaos() {
 				log "FAIL: $v failed after $act of $victim"
 				vm "$v" "ls -ld $m/w; sleep 5; echo $r >$m/w/alive.$v.$r.again && echo retry ok; dmesg | tail -n 40" 2>&1 |
 					tee "$LOGS/chaos.stuck" || true
+				for q in "${VMS[@]}"; do
+					echo "### $q"
+					vm "$q" "tess cluster status; tess node list; dmesg | grep -i tessera | grep -vE 'serving|write at' | tail -n 25" 2>&1
+				done >>"$LOGS/chaos.stuck" || true
 				chaos_evidence
 				return 1
 			fi

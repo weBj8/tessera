@@ -790,6 +790,59 @@ mod svc {
         assert_eq!(c.recover, vec![(0, 3)]);
     }
 
+    /// The token server role moves (§13.3) while a member cannot report
+    /// (cut off): once that member is declared failed, the rebuild waits
+    /// for the recovery of its journal instead of its report, and the
+    /// file system serves again (chaos: the cut node held the role).
+    #[test]
+    fn a_rebuild_does_not_wait_for_a_member_that_failed() {
+        let mut c = Cluster::new();
+        assert_eq!(c.acquire(2, Mode::Ro), Mode::Ro);
+        c.net.frozen[2] = true;
+        // Node 2 takes the role over; node 3 cannot report.
+        for i in 0..2 {
+            c.net.nodes[i].update_roles(
+                &[FsRole {
+                    fs_id: FS,
+                    token_server: 2,
+                    slot_nodes: vec![1, 2, 3],
+                }],
+                &[],
+            );
+        }
+        assert!(c.settle(1).is_empty());
+        let st = c.net.nodes[1].status();
+        assert!(
+            st.ts.iter().any(|t| t.rebuilding && t.pending.contains(&3)),
+            "{st:?}"
+        );
+        // Node 3 is declared failed.
+        let now = c.net.now;
+        for i in 0..2 {
+            let mut v = view(3, 2, i as u32 + 1);
+            v.members.retain(|m| m.node != 3);
+            c.net.nodes[i].set_membership(v, now).unwrap();
+        }
+        assert!(c.settle(1).is_empty());
+        assert!(c.recover.contains(&(1, 3)), "{:?}", c.recover);
+        c.net.nodes[1].recovered(FS, 3);
+        let st = c.net.nodes[1].status();
+        assert!(st.ts.iter().all(|t| !t.rebuilding), "{st:?}");
+        c.net.nodes[0].tok_acquire(11, 2, FS, KEY, Mode::Xw);
+        let out = c.settle(0);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Out::TokDone {
+                    cookie: 11,
+                    status: TessErr::Ok,
+                    ..
+                }]
+            ),
+            "{out:?}"
+        );
+    }
+
     #[test]
     fn frozen_holder_is_recovered_before_its_tokens_move() {
         let mut c = Cluster::new();

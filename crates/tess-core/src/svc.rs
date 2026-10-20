@@ -410,6 +410,18 @@ impl Services {
         &self.node
     }
 
+    /// The node's status with its token server state.
+    pub fn status(&self) -> tess_proto::ctl::NodeStatus {
+        let mut st = self.node.status();
+        st.ts = self
+            .ts
+            .status()
+            .into_iter()
+            .filter(|t| self.serving.contains(&t.fs_id))
+            .collect();
+        st
+    }
+
     pub fn node_mut(&mut self) -> &mut Node {
         &mut self.node
     }
@@ -428,6 +440,20 @@ impl Services {
             // Gone, or back as a new incarnation: the old one failed.
             if after.iter().all(|(a, i)| *a != n || *i != inc) {
                 self.fail_node(n, false);
+                // A table being rebuilt waits for its report no longer:
+                // its tokens wait for the recovery of its journal.
+                let fss: Vec<[u8; 16]> = self.serving.iter().copied().collect();
+                for fs in fss {
+                    let pending = self.ts.rebuild(&fs).is_some_and(|r| r.pending.contains(&n));
+                    if pending && self.ts.rebuild_lost(&fs, n) {
+                        self.reporting.remove(&(fs, n));
+                        self.out.push_back(Out::Recover {
+                            fs_id: fs,
+                            node: n,
+                            rebooted: after.iter().any(|(a, _)| *a == n),
+                        });
+                    }
+                }
             }
         }
         Ok(())

@@ -646,6 +646,7 @@ impl Node {
                     rtt_ns: p.rtt_ns,
                 })
                 .collect(),
+            ts: Vec::new(),
         }
     }
 
