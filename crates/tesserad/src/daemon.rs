@@ -305,13 +305,14 @@ fn mounted_fs() -> Vec<String> {
 /// on. `tess nsd start` brings it back (repair, resync).
 fn failing_loop(socket: std::path::PathBuf) {
     let client = crate::api::Client::new(socket).retry_for(Duration::from_secs(5));
+    let mut expelled = std::collections::BTreeMap::new();
     loop {
         std::thread::sleep(Duration::from_secs(1));
         let Ok(m) = crate::genl::Module::open().and_then(|m| m.metrics()) else {
             continue;
         };
         if !m.unresponsive.is_empty() {
-            expel_unresponsive(&client, &m.unresponsive);
+            expel_unresponsive(&client, &m.unresponsive, &mut expelled);
         }
         if m.failing.is_empty() {
             continue;
@@ -336,7 +337,13 @@ fn failing_loop(socket: std::path::PathBuf) {
                 let redundant = fss
                     .iter()
                     .all(|f| f.survives_without(&d.name, |n| up.iter().any(|u| u == n)));
-                if d.state == crate::config::NsdState::Up && failing && redundant {
+                // A copy being repaired that misses a write is behind
+                // again: down, so its repair is run again.
+                let live = matches!(
+                    d.state,
+                    crate::config::NsdState::Up | crate::config::NsdState::Recovering
+                );
+                if live && failing && redundant {
                     d.state = crate::config::NsdState::Down;
                     n.push(d.name.clone());
                 }
@@ -360,21 +367,39 @@ fn failing_loop(socket: std::path::PathBuf) {
 /// (`TokTimeoutReport`, §8.2.3, G39): declared failed, so the module
 /// expels them, their journals are recovered and their tokens freed; a
 /// node that is alive rejoins as a new incarnation.
-fn expel_unresponsive(client: &crate::api::Client, nodes: &[u32]) {
+fn expel_unresponsive(
+    client: &crate::api::Client,
+    nodes: &[u32],
+    done: &mut std::collections::BTreeMap<u32, (u32, Instant)>,
+) {
+    // Once per incarnation: the module reports a holder for a minute
+    // after its miss, while it has rejoined as a new incarnation already
+    // (it was expelled every two seconds until the report expired).
     let r = client.update(|c| {
         let mut n = Vec::new();
         for id in nodes {
-            if c.nodes.iter().any(|x| x.id == *id && !x.down) {
-                c.mark_down(*id);
-                n.push(*id);
+            let Some(x) = c.nodes.iter().find(|x| x.id == *id) else {
+                continue;
+            };
+            if x.down || done.get(id).is_some_and(|(inc, _)| *inc >= x.incarnation) {
+                continue;
             }
+            n.push((*id, x.incarnation));
         }
         if n.is_empty() {
             return Err("nothing to do".into());
         }
+        for (id, _) in &n {
+            c.mark_down(*id);
+        }
         Ok(n)
     });
+    done.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(300));
     if let Ok((ids, c)) = r {
+        for (id, inc) in &ids {
+            done.insert(*id, (*inc, Instant::now()));
+        }
+        let ids: Vec<u32> = ids.iter().map(|(i, _)| *i).collect();
         eprintln!(
             "tesserad: node(s) {ids:?} did not answer a token revoke in time: declared failed, epoch {}",
             c.cluster.epoch

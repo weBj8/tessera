@@ -547,6 +547,14 @@ fn resync_nsd(api: &Client, c: &ClusterConfig, name: &str) -> Res {
             .iter_mut()
             .find(|d| d.name == name)
             .ok_or("no such NSD")?;
+        // Declared down again while it was repaired (a write to it
+        // failed): its copies are behind again; start it again.
+        if d.state != NsdState::Recovering {
+            return Err(format!(
+                "{name} went down while it was repaired (I/O errors or its server failed): run tess nsd start {name} again"
+            )
+            .into());
+        }
         d.state = NsdState::Up;
         d.full_repair = false;
         Ok(())

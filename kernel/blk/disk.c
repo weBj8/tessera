@@ -424,6 +424,20 @@ static bool disk_is_local(struct tess_sb *s, u32 disk)
 	return false;
 }
 
+/* Report every member of logical disk `disk` failing (tesserad declares
+ * the NSDs down where their data stays readable). */
+static void report_disk_failing(struct tess_sb *s, u32 disk)
+{
+	struct tess_disk *d = get_disk(s, disk);
+	u32 i, n;
+
+	if (!d)
+		return;
+	n = smp_load_acquire(&d->n);
+	for (i = 0; i < n; i++)
+		tess_report_failing(d->m[i].nsd_id);
+}
+
 /*
  * I/O on every copy of a block (§10.6): `disk`/`off` and `alt`. A read
  * goes to the first copy on a disk that is up and answers. A write goes
@@ -529,16 +543,39 @@ static int copies_io(struct tess_sb *s, u32 disk, u64 off,
 			continue;
 		}
 		err = fn(s, c[i].disk, c[i].off, arg);
-		if (st == TESS_DISK_RECOVERING) {
-			/* Marked stale: the repair rewrites it. */
+		if (err && st == TESS_DISK_RECOVERING) {
+			unsigned int waited = 0;
+
+			/*
+			 * A copy being repaired takes every write like one that
+			 * is up: metadata has no stale bit, so one it misses
+			 * would stay behind once the disk is up (chaos: its
+			 * server had just come back). Retried a few seconds (a
+			 * long wait under the mount lock would hold up revokes
+			 * past their deadline); one that still fails is
+			 * reported failing: declared down again, its repair is
+			 * run again.
+			 */
+			while (err && waited < 5000 &&
+			       !READ_ONCE(s->expelled)) {
+				msleep(100);
+				waited += 100;
+				st = disk_state(s, c[i].disk);
+				if (st != TESS_DISK_RECOVERING && st != TESS_DISK_UP)
+					break;
+				err = fn(s, c[i].disk, c[i].off, arg);
+			}
 			if (err) {
 				pr_warn_ratelimited("tessera: copy %d of a block (disk %u at %llu) being repaired missed a write: %d\n",
 						    i, c[i].disk, c[i].off, err);
+				report_disk_failing(s, c[i].disk);
 				if (missed)
 					*missed |= BIT(i);
 			}
 			continue;
 		}
+		if (st == TESS_DISK_RECOVERING)
+			continue;
 		if (err) {
 			unsigned int waited = 0;
 
