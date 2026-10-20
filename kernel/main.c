@@ -229,8 +229,12 @@ void tess_expel(void)
 	/* No I/O from here on until tesserad grants a new lease. */
 	atomic64_set(&tm.lease_until, 0);
 	mutex_lock(&tm.mounts_lock);
-	list_for_each_entry(s, &tm.mounts, list) {
+	/* Every mount first: I/O retrying under one mount's lock sees it
+	 * and gives up, so the locks below come free. */
+	list_for_each_entry(s, &tm.mounts, list)
 		WRITE_ONCE(s->expelled, true);
+	wake_up_all(&tm.lease_wq);
+	list_for_each_entry(s, &tm.mounts, list) {
 		tess_lock(s);
 		tess_fs_expel(s->fs);
 		tess_unlock(s);

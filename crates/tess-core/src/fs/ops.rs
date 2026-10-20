@@ -187,6 +187,9 @@ pub struct Fs {
     failed: bool,
     /// Why the last call failed with `Inval`, when known (for the log).
     why: &'static str,
+    /// The disk `add_disk` is adding (in the geometry, not yet in the
+    /// disk table).
+    adding: Option<u32>,
     /// After an I/O error, keep serving operations that change nothing
     /// (`errors=remount-ro`, the default) instead of failing them all.
     ro_on_error: bool,
@@ -305,6 +308,7 @@ impl Fs {
             any_member: false,
             failed: false,
             why: "",
+            adding: None,
             ro_on_error: true,
             shut: false,
             locks: super::Locks::default(),
@@ -944,7 +948,16 @@ impl Fs {
         // mounted, §19.3): a disk in the table this node cannot reach yet
         // (its mount request is still on the way) joins suspended, and
         // nothing is allocated on it here until it can.
-        if entries.len() < geo.disks.len() || (!keep && entries.len() != self.disks.len()) {
+        // The disk this node is adding is in its geometry before the
+        // table has it (a reload under the barrier in the middle of
+        // `add_disk`, when the barrier went to another node and came
+        // back): it stays as it is.
+        let adding = self.adding.is_some_and(|i| i as usize == geo.disks.len())
+            && entries.len() + 1 == geo.disks.len();
+        if (entries.len() < geo.disks.len() && !adding)
+            || (!keep && entries.len() != self.disks.len())
+        {
+            self.why = "the disk table has fewer disks than the mount";
             return Err(FsError::Inval);
         }
         for (i, e) in entries.iter().enumerate() {
@@ -2643,11 +2656,13 @@ impl Fs {
             return Err(e);
         }
         // A disk added while mounted that this node does not reach yet:
-        // no operation may go on (it could meet a block on it).
+        // no operation may go on (it could meet a block on it). Not the
+        // one this node is adding (it joins when the add is done).
+        let adding = usize::from(self.adding.is_some());
         if self
             .geo
             .as_ref()
-            .is_some_and(|g| g.disks.len() > self.disks.len())
+            .is_some_and(|g| g.disks.len() > self.disks.len() + adding)
         {
             return Err(FsError::NeedDisk);
         }
@@ -2794,7 +2809,9 @@ impl Fs {
             status: DiskStatus::Suspended,
         });
         let saved = self.geo.replace(g);
+        self.adding = Some(index);
         let r = self.add_disk_steps(index, nd, n_blocks, reserve, now);
+        self.adding = None;
         match r {
             Ok(()) => {
                 if let Some(d) = self

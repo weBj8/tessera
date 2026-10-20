@@ -847,7 +847,14 @@ static int tess_metrics_cmd(struct sk_buff *skb, struct genl_info *info)
 			.prefetch_ranges = atomic64_read(&s->cnt.prefetch_ranges),
 		};
 
-		tess_lock(s);
+		/*
+		 * Never wait for a mount here: its lock may be held by I/O
+		 * that waits for this node's expel, which needs mounts_lock
+		 * (tesserad polls metrics every second). A busy mount is left
+		 * out of this reply.
+		 */
+		if (!tess_trylock(s))
+			continue;
 		tess_metrics_add(m, s->fs, &c);
 		tess_unlock(s);
 	}

@@ -329,6 +329,7 @@ static inline struct tess_sb *TESS_SB(struct super_block *sb)
 }
 
 void tess_lock(struct tess_sb *s);
+bool tess_trylock(struct tess_sb *s);
 void tess_unlock(struct tess_sb *s);
 
 /*

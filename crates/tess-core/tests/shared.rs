@@ -1142,3 +1142,33 @@ fn a_withdrawn_mount_is_recovered_by_another_node() {
     let r = c.op(0, |x| x.fsck(false)).unwrap();
     assert!(r.clean(), "{:?}", r.problems);
 }
+
+/// A disk added right after another node held the barrier (§19.3): the
+/// adder re-reads its geometry when the barrier comes back, in the middle
+/// of the add, while its disk table does not have the new disk yet (the
+/// VM copies step got EINVAL there).
+#[test]
+fn add_disk_after_the_barrier_moved() {
+    let mut c = Cluster::with_disks(2, 1);
+    let a = c.create(0, ROOT, "a", mode::S_IFREG | 0o644).unwrap();
+    c.op(0, |f| f.map(a, 0, true)).unwrap();
+    // Node 1 takes the barrier: node 0 re-reads its geometry next time.
+    c.op(1, |f| f.move_descriptor()).unwrap();
+    let l = c.labels[1];
+    let nd = tess_core::fs::NewDisk {
+        nsd_id: l.nsd_id,
+        data_start: l.data_start,
+        data_end: l.data_end,
+        fg: 2,
+        pool: 0,
+        usage: tess_format::desc::DiskUsage::DataAndMetadata,
+    };
+    c.op(0, |f| f.add_disk(&nd, now())).unwrap();
+    c.fs_disks = 2;
+    let b = c.create(1, ROOT, "b", mode::S_IFREG | 0o644).unwrap();
+    for blk in 0..16 {
+        c.op(1, |f| f.map(b, blk, true)).unwrap();
+    }
+    let r = c.op(0, |f| f.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+}

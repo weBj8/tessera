@@ -27,6 +27,15 @@ void tess_lock(struct tess_sb *s)
 	s->nofs = memalloc_nofs_save();
 }
 
+/* tess_lock if the mount lock is free now. */
+bool tess_trylock(struct tess_sb *s)
+{
+	if (!mutex_trylock(&s->lock))
+		return false;
+	s->nofs = memalloc_nofs_save();
+	return true;
+}
+
 void tess_unlock(struct tess_sb *s)
 {
 	memalloc_nofs_restore(s->nofs);
