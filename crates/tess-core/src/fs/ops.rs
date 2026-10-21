@@ -463,7 +463,7 @@ impl Fs {
         self.failed = true;
     }
 
-    /// Forced shutdown (`FS_IOC_SHUTDOWN`, §15.6): with `flush` dirty
+    /// Forced shutdown (`FS_IOC_SHUTDOWN`, §15.7): with `flush` dirty
     /// metadata is committed first, else it is dropped; every further
     /// operation fails. Every earlier commit was written home already (the
     /// embedder drains each call's I/O), so the journal is checkpointed:

@@ -109,7 +109,7 @@ A FUSE client pays context switches and copies per request and can't take part i
 
 Code that parses untrusted bytes or holds distributed state is safe `no_std` Rust (`tess-format`, `tess-proto`, `tess-core`, `tess-raft`), linked into the module as a static library; code that uses kernel frameworks (VFS, page cache, bio, sockets, genetlink) is a thin C layer. The two meet in one crate, `tess-kabi`: C passes `(pointer, length)` pairs and integer handles, Rust returns results and queued actions (I/O to do, messages to send), and C owns every lock and every sleep. The same Rust code runs in userspace for the tools (`tess-tools`) and for unit tests, so format, journal, token and recovery logic is tested without a kernel.
 
-Rules on the Rust side: no `unsafe` outside `tess-kabi`; no panic on a data-dependent path (decoding returns errors; `unwrap`, `expect` and indexing are denied by lints); no stack frame above 2 KiB (kernel stacks are 16 KiB); bounded allocation on I/O paths. A panic that still happens withdraws the affected mount (§15.5) instead of stopping the host.
+Rules on the Rust side: no `unsafe` outside `tess-kabi`; no panic on a data-dependent path (decoding returns errors; `unwrap`, `expect` and indexing are denied by lints); no stack frame above 2 KiB (kernel stacks are 16 KiB); bounded allocation on I/O paths. A panic that still happens stops Tessera on that node, not the host (§15.6).
 
 ---
 
@@ -926,13 +926,23 @@ A mount of a `dirty` log slot replays it (§8.4). The first node to mount after 
 
 ### 15.5 Withdraw
 
-A metadata I/O error (or a Rust panic on a data path) makes the mount *withdraw* while the node stays a member (GPFS: a file system panic on one node):
+A metadata I/O error makes the mount *withdraw* while the node stays a member (GPFS: a file system panic on one node):
 
 - With `errors=remount-ro` (default) the mount turns read-only and keeps serving reads once recovered; with `errors=shutdown` everything fails.
 - The mount drops its cached metadata (dirty too) and queued I/O, forgets its tokens without giving them back, and sends `TokWithdraw` to the token server every second until answered. The server recovers the node's journal for that file system as for a failed node (§15.1); until the withdraw is taken the node refuses revokes, since it must not say it holds nothing while the server may still believe its claims.
 - Then the mount drops its clean page cache; reads take tokens again. Unmount skips the journal (it was replayed).
 
-### 15.6 Failure catalog
+### 15.6 Internal errors
+
+A Rust panic means the module's state can no longer be trusted (`panic=abort`: nothing unwinds, the panicking call holds its locks). GPFS treats an internal assertion the same way: the daemon stops and the node is expelled. Tessera:
+
+1. Marks the module poisoned and logs the panic with a stack trace. The panicking task never returns; it sleeps for good, holding its locks.
+2. Fences the node at once: its disk lease counts as expired, so no disk I/O is issued; its NSD server refuses requests; incoming kernel connections are closed. No Rust code runs on the poisoned state again.
+3. `tesserad` sees the poisoned module in its next poll and has the configuration leader declare the node failed (§14.3), so the token servers recover its journals and tokens (§15.1). It does not rejoin.
+
+The other nodes carry on after the usual recovery. On the poisoned node, processes using Tessera fail or wait until the node is rebooted; the rest of the host keeps running. A panic is a bug: the log names its source location.
+
+### 15.7 Failure catalog
 
 | Failure | Detected by | Effect | Handling | Operator |
 |---|---|---|---|---|
@@ -949,6 +959,7 @@ A metadata I/O error (or a Rust panic on a data path) makes the mount *withdraw*
 | All copies of a metadata block bad | block check | operations on that inode fail `EUCLEAN` | mount stays | `tess fs fsck --repair` |
 | Holder does not answer a revoke | revoke deadline | requester waits 45 s | holder expelled | — |
 | Metadata write error | I/O path | mount read-only | withdraw, journal recovered by another node | fix, remount |
+| Internal error (Rust panic) | panic handler | Tessera stops on that node | node fenced and declared failed, recovered as a crash | report the bug, reboot the node |
 
 ---
 

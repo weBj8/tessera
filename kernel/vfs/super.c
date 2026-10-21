@@ -190,7 +190,7 @@ static void tess_put_super(struct super_block *sb)
 }
 
 /*
- * FS_IOC_SHUTDOWN (§15.6): stop the file system as if the node crashed.
+ * FS_IOC_SHUTDOWN (§15.7): stop the file system as if the node crashed.
  * DEFAULT writes back data and commits metadata first, LOGFLUSH commits
  * metadata only, NOLOGFLUSH drops what is not committed. Afterwards every
  * operation fails with -EIO (the mount behaves as an expelled one) until
