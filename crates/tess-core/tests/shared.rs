@@ -164,9 +164,19 @@ impl Cluster {
         // The barrier's holders always commit and checkpoint: its new
         // holder may change anything (as the kernel does).
         if held == Mode::Xw || key == tess_core::fs::barrier_key() {
-            let f = self.nodes[j].as_mut().unwrap();
-            f.sync().unwrap();
-            self.pump(j);
+            // A commit may read (its missed-update list, §12.4), never
+            // take a token: Need is retried, NeedTok is a bug.
+            loop {
+                let r = self.nodes[j].as_mut().unwrap().sync();
+                self.pump(j);
+                match r {
+                    Err(FsError::Need) => continue,
+                    r => {
+                        r.unwrap();
+                        break;
+                    }
+                }
+            }
             self.nodes[j].as_mut().unwrap().checkpoint().unwrap();
             self.pump(j);
         }
@@ -973,7 +983,7 @@ fn add_disk_while_mounted() {
     }
     let free0 = c.nodes[1].as_ref().unwrap().statfs().unwrap().free_blocks;
     let l = c.labels[1];
-    let nd = tess_core::fs::NewDisk {
+    let new_disk = tess_core::fs::NewDisk {
         nsd_id: l.nsd_id,
         data_start: l.data_start,
         data_end: l.data_end,
@@ -981,7 +991,7 @@ fn add_disk_while_mounted() {
         pool: 0,
         usage: tess_format::desc::DiskUsage::DataAndMetadata,
     };
-    c.op(0, |f| f.add_disk(&nd, now())).unwrap();
+    c.op(0, |f| f.add_disk(&new_disk, now())).unwrap();
     // Its mount request reaches the other node.
     c.fs_disks = 2;
     let d1 = c.create(1, ROOT, "c", mode::S_IFREG | 0o644).unwrap();
@@ -1155,7 +1165,7 @@ fn add_disk_after_the_barrier_moved() {
     // Node 1 takes the barrier: node 0 re-reads its geometry next time.
     c.op(1, |f| f.move_descriptor()).unwrap();
     let l = c.labels[1];
-    let nd = tess_core::fs::NewDisk {
+    let new_disk = tess_core::fs::NewDisk {
         nsd_id: l.nsd_id,
         data_start: l.data_start,
         data_end: l.data_end,
@@ -1163,7 +1173,7 @@ fn add_disk_after_the_barrier_moved() {
         pool: 0,
         usage: tess_format::desc::DiskUsage::DataAndMetadata,
     };
-    c.op(0, |f| f.add_disk(&nd, now())).unwrap();
+    c.op(0, |f| f.add_disk(&new_disk, now())).unwrap();
     c.fs_disks = 2;
     let b = c.create(1, ROOT, "b", mode::S_IFREG | 0o644).unwrap();
     for blk in 0..16 {
@@ -1171,4 +1181,30 @@ fn add_disk_after_the_barrier_moved() {
     }
     let r = c.op(0, |f| f.fsck(false)).unwrap();
     assert!(r.clean(), "{:?}", r.problems);
+}
+
+/// A commit made while a disk is down records misses in the node's list
+/// (§12.4) without needing any token: a revoke commits, and it must not
+/// wait for tokens (VM: revokes hung and nodes were expelled).
+#[test]
+fn a_commit_with_a_disk_down_needs_no_token() {
+    let mut c = Cluster::new(2);
+    let dir = c.create(1, ROOT, "d", mode::S_IFDIR | 0o755).unwrap();
+    for i in 0..5 {
+        c.create(1, dir, &format!("a{i}"), mode::S_IFREG | 0o644)
+            .unwrap();
+    }
+    c.op(1, |x| x.sync()).unwrap();
+    // Disk 2 down on node 1; node 1 keeps changing its directory.
+    c.nodes[1]
+        .as_mut()
+        .unwrap()
+        .set_down_disks([2u32].into_iter().collect());
+    for i in 0..5 {
+        c.create(1, dir, &format!("b{i}"), mode::S_IFREG | 0o644)
+            .unwrap();
+    }
+    // Node 0 takes the directory: node 1 commits inside the revoke.
+    let names = c.names(0, dir);
+    assert!(names.contains("b4"), "{names:?}");
 }

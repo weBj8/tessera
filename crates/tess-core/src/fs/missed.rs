@@ -28,6 +28,9 @@ use super::{Ctx, FsError};
 pub struct MissState {
     /// Misses not in this slot's list yet: `(disk, ino)`.
     pub pending: BTreeSet<(u32, u64)>,
+    /// This slot's list blocks, read when the journal was opened (a
+    /// commit must not need tokens to find them); `None`: no list.
+    pub blocks: Option<Vec<(BlockPtr, tess_format::block::Expect)>>,
     /// Inodes a repair of `disk` started as repair generation `sgen`
     /// visits (`None`: every inode), loaded by [`Fs::load_repair_scope`].
     pub scope: Option<(u32, u32, Option<BTreeSet<u64>>)>,
@@ -44,7 +47,7 @@ impl Ctx<'_> {
     /// repair visits every inode).
     /// `log`: the slot's log blocks, if known (a commit knows its own and
     /// must not wait for the journal table's token).
-    fn missed_blocks(
+    pub(super) fn missed_blocks(
         &mut self,
         slot: u16,
         log: Option<u64>,
@@ -94,13 +97,14 @@ impl Ctx<'_> {
 
     /// Add `new` misses to this slot's list, dropping retired entries.
     /// Returns false if the journal has no list.
-    fn missed_flush(&mut self, new: &BTreeSet<(u32, u64)>, log: u64) -> Result<bool, FsError> {
+    fn missed_flush(
+        &mut self,
+        new: &BTreeSet<(u32, u64)>,
+        blocks: &[(BlockPtr, tess_format::block::Expect)],
+    ) -> Result<bool, FsError> {
         let slot = self.slot;
-        let Some(blocks) = self.missed_blocks(slot, Some(log))? else {
-            return Ok(false);
-        };
         let mut set: BTreeSet<MissedEntry> = BTreeSet::new();
-        for (p, exp) in &blocks {
+        for (p, exp) in blocks {
             decode_table::<MissedEntry>(self.block(p, exp)?, &mut |_, e| {
                 set.insert(e);
                 Ok(())
@@ -113,7 +117,7 @@ impl Ctx<'_> {
         // This node's journal (its log pages and this list) misses the
         // down disks it has copies on (its blocks are placed alike: the
         // list's tells).
-        for (p, _) in &blocks {
+        for (p, _) in blocks {
             for (_, a) in p.replicas() {
                 if self.alloc.down.contains(&a.disk) && !self.alloc.recovering.contains(&a.disk) {
                     add.insert((a.disk, jino));
@@ -273,11 +277,12 @@ impl Fs {
         if self.is_read_only() {
             return Ok(());
         }
-        let Some(log) = self.log_blocks() else {
+        let Some(blocks) = self.miss.blocks.clone() else {
+            self.miss.pending.clear();
             return Ok(());
         };
         let pending = core::mem::take(&mut self.miss.pending);
-        let r = self.run_untracked(|c| c.missed_flush(&pending, log));
+        let r = self.run_untracked(|c| c.missed_flush(&pending, &blocks));
         if r.is_err() {
             self.miss.pending = pending;
         }

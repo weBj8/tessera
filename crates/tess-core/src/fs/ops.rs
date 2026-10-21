@@ -1141,9 +1141,11 @@ impl Fs {
         &mut self,
     ) -> Result<(JournalSlot, Vec<tess_format::addr::BlockPtr>), FsError> {
         let slot = self.slot;
-        self.run(|c| {
+        let (e, blocks, list) = self.run(|c| {
             let e = Self::slot_entry(c, slot)?;
-            // The log only: the missed-update list follows it (§12.4).
+            // The log, then the missed-update list (§12.4), kept for the
+            // commits: they write it without taking tokens (a commit runs
+            // inside revokes).
             let n = e.size / c.geo.block_size() as u64;
             let mut blocks = Vec::new();
             for i in 0..n {
@@ -1153,8 +1155,11 @@ impl Fs {
                         .ptr,
                 );
             }
-            Ok((e, blocks))
-        })
+            let list = c.missed_blocks(slot, Some(n))?;
+            Ok((e, blocks, list))
+        })?;
+        self.miss.blocks = list;
+        Ok((e, blocks))
     }
 
     /// The journal file's blocks may have moved (a disk was emptied while
@@ -1547,14 +1552,6 @@ impl Fs {
             // Metadata (§12.4): no stale bit, no known owner.
             None => self.miss_unknown(at),
         }
-    }
-
-    /// Blocks of this mount's log (its journal file holds the
-    /// missed-update list after them).
-    pub(super) fn log_blocks(&self) -> Option<u64> {
-        let geo = self.geo.as_ref()?;
-        let j = self.jnl.as_ref()?;
-        Some(j.bytes() / geo.block_size() as u64)
     }
 
     /// Copy `at` of data block `logical` of `ino` missed a write the
