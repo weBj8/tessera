@@ -2629,33 +2629,79 @@ pub unsafe extern "C" fn tess_fs_punch(f: *mut tess_fs, ino: u64, off: u64, len:
     result(f.fs().and_then(|x| x.punch(ino, off, len)), |_| ())
 }
 
-/// Move the mapped blocks of `ino` in logical blocks `lo..hi` by `delta`
-/// blocks, at most `budget` per call (collapse/insert range, see
-/// `Fs::shift_blocks`). `*next` is the bound for the next call, or
-/// `u64::MAX` once done.
+/// Start a collapse (`collapse`) or insert of `n` blocks at logical
+/// block `first` of `ino` (`Fs::shift_begin`, §10.5).
 ///
 /// # Safety
-/// `f` must be live; `next` writable.
+/// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_shift_blocks(
+pub unsafe extern "C" fn tess_fs_shift_begin(
     f: *mut tess_fs,
     ino: u64,
-    lo: u64,
-    hi: u64,
-    delta: i64,
-    budget: u32,
-    next: *mut u64,
+    collapse: bool,
+    first: u64,
+    n: u64,
 ) -> i32 {
     // SAFETY: caller contract.
     let Some(f) = (unsafe { fs(f) }) else {
         return TESS_EINVAL;
     };
     result(
-        f.fs()
-            .and_then(|x| x.shift_blocks(ino, lo, hi, delta, budget as usize)),
-        // SAFETY: caller contract.
-        |n| unsafe { put(next, n.unwrap_or(u64::MAX)) },
+        f.fs().and_then(|x| x.shift_begin(ino, collapse, first, n)),
+        |()| (),
     )
+}
+
+/// One step (at most `budget` blocks) of the shift recorded in `ino`
+/// (`Fs::shift_step`); `*done` once it is complete.
+///
+/// # Safety
+/// `f` must be live; `done` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_shift_step(
+    f: *mut tess_fs,
+    ino: u64,
+    budget: u32,
+    done: *mut bool,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    // SAFETY: caller contract.
+    result(
+        f.fs().and_then(|x| x.shift_step(ino, budget as usize)),
+        |d| unsafe { put(done, d) },
+    )
+}
+
+/// Up to `max` files with a shift left unfinished (`Fs::shifts`).
+///
+/// # Safety
+/// `f` must be live; `out` writable for `max`; `n` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_shifts(
+    f: *mut tess_fs,
+    from: u64,
+    out: *mut u64,
+    max: u32,
+    n: *mut u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    if out.is_null() {
+        return TESS_EINVAL;
+    }
+    result(f.fs().and_then(|x| x.shifts(from, max as usize)), |v| {
+        for (i, ino) in v.iter().enumerate() {
+            // SAFETY: caller contract: `i < max`.
+            unsafe { out.add(i).write(*ino) };
+        }
+        // SAFETY: caller contract.
+        unsafe { put(n, v.len() as u32) };
+    })
 }
 
 /// The first mapped block (`data`) or hole at or after logical block

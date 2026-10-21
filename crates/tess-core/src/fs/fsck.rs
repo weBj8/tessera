@@ -295,7 +295,10 @@ impl Fs {
                 d.nlink = want;
                 fixes.push(Fix::Nlink(ino, d));
             }
-            if i.state == InoState::UsedFlagged {
+            // A shift left by a crash (§10.5) is finished at mount.
+            if i.state == InoState::UsedFlagged
+                && i.d.shift.op == tess_format::inode::shift_op::NONE
+            {
                 r.problems
                     .push(format!("inode {ino}: flagged (orphan or damaged)"));
             }

@@ -463,6 +463,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	WRITE_ONCE(s->mounted_once, true);
 	queue_delayed_work(tm.wq, &s->sync_work, TESS_SYNC_INTERVAL);
 	tess_reclaim_orphans(s);
+	tess_finish_shifts(s);
 	pr_info("tessera: mounted %s, block size %llu, %u disks\n", fc->source,
 		s->block_size, s->n_disks);
 	return 0;

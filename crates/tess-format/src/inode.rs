@@ -109,13 +109,40 @@ pub struct DiskInode {
     pub parent_hint: u64,
     pub snap_link: u64,
     pub xattr_blk: BlockPtr,
-    pub acl_id: u64,
+    /// A collapse or insert range in progress (§10.5): its state, so
+    /// that a crash leaves it finishable.
+    pub shift: Shift,
     pub rdev: u64,
     pub change_count: u64,
     /// Directory: max bucket depth D (§7.8). 0 for non-directories.
     pub dir_max_depth: u8,
     /// Bytes of inline xattrs at the end of the tail.
     pub xattr_len: u16,
+}
+
+/// State of a collapse or insert range on a file (§10.5). Each step
+/// changes it in the transaction that moves the blocks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Shift {
+    /// [`shift_op`]: none, collapse (freeing, then moving), insert.
+    pub op: u8,
+    /// First logical block of the range.
+    pub first: u64,
+    /// Blocks in the range.
+    pub n: u64,
+    /// Progress: collapse moves blocks from here up; insert moves blocks
+    /// below here.
+    pub bound: u64,
+}
+
+pub mod shift_op {
+    pub const NONE: u8 = 0;
+    /// Collapse: freeing the blocks of the range.
+    pub const COLLAPSE_FREE: u8 = 1;
+    /// Collapse: moving the blocks past it down.
+    pub const COLLAPSE_MOVE: u8 = 2;
+    /// Insert: moving the blocks from `first` up.
+    pub const INSERT: u8 = 3;
 }
 
 /// `S_IFMT` and file type bits (same values as Linux).
@@ -201,13 +228,16 @@ impl DiskInode {
         w.u64(self.parent_hint)?;
         w.u64(self.snap_link)?;
         w.put(&self.xattr_blk)?;
-        w.u64(self.acl_id)?;
+        w.u64(self.shift.first)?;
         w.u64(self.rdev)?;
         w.u64(self.change_count)?;
         w.u8(self.dir_max_depth)?;
         w.zeros(1)?;
         w.u16(self.xattr_len)?;
-        w.zeros(20)
+        w.u8(self.shift.op)?;
+        w.zeros(3)?;
+        w.u64(self.shift.n)?;
+        w.u64(self.shift.bound)
     }
 
     fn decode_fixed(r: &mut Reader<'_>) -> Result<(Self, u32), FormatError> {
@@ -247,13 +277,19 @@ impl DiskInode {
         d.parent_hint = r.u64()?;
         d.snap_link = r.u64()?;
         d.xattr_blk = r.get()?;
-        d.acl_id = r.u64()?;
+        d.shift.first = r.u64()?;
         d.rdev = r.u64()?;
         d.change_count = r.u64()?;
         d.dir_max_depth = r.u8()?;
         r.zeros(1)?;
         d.xattr_len = r.u16()?;
-        r.zeros(20)?;
+        d.shift.op = r.u8()?;
+        r.zeros(3)?;
+        d.shift.n = r.u64()?;
+        d.shift.bound = r.u64()?;
+        if d.shift.op > shift_op::INSERT {
+            return Err(FormatError::BadEnum);
+        }
         Ok((d, ino_lo))
     }
 }

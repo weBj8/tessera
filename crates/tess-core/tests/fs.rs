@@ -2174,12 +2174,14 @@ fn collapse_and_insert_range() {
     let n = 40;
     let mut model: Vec<u8> = (0..n * bs).map(|i| (i / bs) as u8 ^ (i as u8)).collect();
     write_file(&mut fs, &mut d, f, &model);
+    // Collapse: `lo` is the end of the range; insert: its start.
     let shift = |fs: &mut Fs, d: &mut Disks, lo: u64, delta: i64| {
-        let mut b = Some(if delta < 0 { lo } else { u64::MAX });
+        let collapse = delta < 0;
+        let n = delta.unsigned_abs();
+        let first = if collapse { lo - n } else { lo };
+        drive(fs, d, |y| y.shift_begin(f, collapse, first, n)).unwrap();
         let mut calls = 0;
-        while let Some(x) = b {
-            let (l, h) = if delta < 0 { (x, u64::MAX) } else { (lo, x) };
-            b = drive(fs, d, |y| y.shift_blocks(f, l, h, delta, 7)).unwrap();
+        while !drive(fs, d, |y| y.shift_step(f, 7)).unwrap() {
             calls += 1;
         }
         calls
@@ -3868,4 +3870,55 @@ fn repair_visits_only_listed_inodes() {
     );
     let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(r.clean(), "{:?}", r.problems);
+}
+
+/// Collapse and insert range survive a crash (§10.5): the shift is
+/// recorded in the inode; a crash after any step leaves it to be finished
+/// (`shifts` lists it, `shift_step` completes it), and the file then
+/// reads as the shifted model.
+#[test]
+fn shift_range_finishes_after_a_crash() {
+    let bs = 64 * 1024usize;
+    for (collapse, crash_after) in [(true, 1), (true, 3), (true, 6), (false, 1), (false, 4)] {
+        let mut d = Disks::new(&[64 * MB]);
+        let id = d.mkfs(1);
+        let mut fs = d.mount(id, 0);
+        let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG).unwrap();
+        let n = 40;
+        let mut model: Vec<u8> = (0..n * bs).map(|i| (i / bs) as u8 ^ (i as u8)).collect();
+        write_file(&mut fs, &mut d, f, &model);
+        let (first, len) = (5u64, 8u64);
+        drive(&mut fs, &mut d, |x| x.shift_begin(f, collapse, first, len)).unwrap();
+        // A few steps, each committed, then a crash.
+        for _ in 0..crash_after {
+            if drive(&mut fs, &mut d, |x| x.shift_step(f, 3)).unwrap() {
+                break;
+            }
+            sync(&mut fs, &mut d);
+        }
+        drop(fs);
+        let mut fs = d.mount(id, 0);
+        let left = drive(&mut fs, &mut d, |x| x.shifts(0, 10)).unwrap();
+        assert_eq!(left, vec![f], "collapse {collapse} after {crash_after}");
+        while !drive(&mut fs, &mut d, |x| x.shift_step(f, 3)).unwrap() {}
+        assert!(
+            drive(&mut fs, &mut d, |x| x.shifts(0, 10))
+                .unwrap()
+                .is_empty()
+        );
+        let (o, l) = (first as usize * bs, len as usize * bs);
+        if collapse {
+            model.drain(o..o + l);
+        } else {
+            model.splice(o..o, vec![0; l]);
+        }
+        assert_eq!(
+            read_file(&mut fs, &mut d, f),
+            model,
+            "collapse {collapse} after {crash_after}"
+        );
+        sync(&mut fs, &mut d);
+        let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+        assert!(r.clean(), "{:?}", r.problems);
+    }
 }

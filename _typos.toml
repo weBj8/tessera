@@ -4,9 +4,8 @@ nd = "nd"
 
 [default.extend-words]
 nd = "nd"
-# `filp`: the kernel's name for a struct file pointer.
+# Kernel names: `filp` (struct file pointer), `iput` (drop an inode).
 filp = "filp"
 iput = "iput"
 # "extendible hashing" is the name of the directory scheme (§7.8).
 extendible = "extendible"
-iput = "iput"

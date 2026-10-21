@@ -1204,17 +1204,38 @@ int tess_fsync(struct file *file, loff_t start, loff_t end,
  * disk, then the page cache of the range is dropped.
  */
 /*
+ * Run the shift recorded in `ino` to its end (§10.5), a few blocks per
+ * transaction; each step records its progress in the inode, so a crash
+ * leaves it to tess_finish_shifts at the next mount.
+ */
+static int tess_shift_run(struct tess_sb *s, u64 ino)
+{
+	bool done = false;
+	int err = 0;
+
+	while (!err && !done) {
+		err = tess_meta_begin(s, TESS_MODE_XW);
+		if (err)
+			break;
+		err = TESS_RUN(s, tess_fs_shift_step(s->fs, ino, TESS_RANGE_CHUNK,
+						     &done));
+		tess_meta_end(s);
+		cond_resched();
+	}
+	return err;
+}
+
+/*
  * FALLOC_FL_COLLAPSE_RANGE / INSERT_RANGE (§10.5): whole blocks only. The
  * blocks past the range move by its length (their pointers, not their
- * data), budgeted per transaction; a crash in the middle leaves the file
- * partly shifted. Called with the range token in XW, the inode
- * locked and the mapping's invalidate lock held.
+ * data). Called with the range token in XW, the inode locked and the
+ * mapping's invalidate lock held.
  */
 static int tess_shift_range(struct inode *inode, int mode, loff_t off,
 			    loff_t len)
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
-	u64 bs = s->block_size, b = off / bs, n = len / bs, bound;
+	u64 bs = s->block_size;
 	loff_t size = i_size_read(inode), nsize;
 	struct tess_setattr sa = { 0 };
 	struct tess_attr a;
@@ -1232,47 +1253,22 @@ static int tess_shift_range(struct inode *inode, int mode, loff_t off,
 	if (err)
 		return err;
 	truncate_pagecache(inode, off);
-	if (collapse) {
-		/* Free the collapsed blocks, then move the rest down. */
-		loff_t pos, next;
-
-		for (pos = off; !err && pos < off + len; pos = next) {
-			next = min_t(loff_t, off + len,
-				     pos + TESS_RANGE_CHUNK * bs);
-			err = tess_meta_begin(s, TESS_MODE_XW);
-			if (err)
-				break;
-			err = TESS_RUN(s, tess_fs_punch(s->fs, inode->i_ino, pos,
-							next - pos));
-			tess_meta_end(s);
-		}
-	}
-	/* Collapse: blocks from `bound` up move down; insert: blocks from
-	 * `b` below `bound` move up. Each call returns the next bound,
-	 * U64_MAX once done. */
-	bound = collapse ? b + n : U64_MAX;
-	while (!err) {
-		u64 next = U64_MAX;
-
-		err = tess_meta_begin(s, TESS_MODE_XW);
-		if (err)
-			break;
-		err = TESS_RUN(s, collapse ?
-			tess_fs_shift_blocks(s->fs, inode->i_ino, bound, U64_MAX,
-					     -(s64)n, TESS_RANGE_CHUNK, &next) :
-			tess_fs_shift_blocks(s->fs, inode->i_ino, b, bound,
-					     (s64)n, TESS_RANGE_CHUNK, &next));
-		tess_meta_end(s);
-		if (next == U64_MAX)
-			break;
-		bound = next;
-	}
+	/* The inode's size must be on record before the shift changes it. */
+	err = write_inode_now(inode, 1);
+	if (err)
+		return err;
+	err = tess_meta_begin(s, TESS_MODE_XW);
+	if (err)
+		return err;
+	err = TESS_RUN(s, tess_fs_shift_begin(s->fs, inode->i_ino, collapse,
+					      off / bs, len / bs));
+	tess_meta_end(s);
+	if (!err)
+		err = tess_shift_run(s, inode->i_ino);
 	if (err)
 		return err;
 	nsize = collapse ? size - len : size + len;
-	sa.valid = TESS_SET_SIZE | TESS_SET_TRUNC | TESS_SET_MTIME |
-		   TESS_SET_CTIME;
-	sa.size = nsize;
+	sa.valid = TESS_SET_MTIME | TESS_SET_CTIME;
 	{
 		struct timespec64 now = inode_set_ctime_current(inode);
 
@@ -1292,6 +1288,39 @@ static int tess_shift_range(struct inode *inode, int mode, loff_t off,
 	inode_set_mtime_to_ts(inode, inode_get_ctime(inode));
 	tess_inode_set_attr(inode, &a);
 	return 0;
+}
+
+/*
+ * Finish the collapse and insert ranges a crash left unfinished (§10.5),
+ * at mount, under each file's range token.
+ */
+void tess_finish_shifts(struct tess_sb *s)
+{
+	u64 v[16], from = 0;
+	u32 n, i;
+	int err;
+
+	do {
+		err = tess_meta_begin(s, TESS_MODE_RO);
+		if (err)
+			break;
+		err = TESS_RUN(s, tess_fs_shifts(s->fs, from, v, ARRAY_SIZE(v), &n));
+		tess_meta_end(s);
+		for (i = 0; !err && i < n; i++) {
+			from = v[i] + 1;
+			err = tess_pin_held(s, TESS_KEY_RANGE, v[i], TESS_MODE_XW,
+					    true);
+			if (err)
+				break;
+			err = tess_shift_run(s, v[i]);
+			tess_tok_put_mode(s, TESS_KEY_RANGE, v[i], TESS_MODE_XW);
+			if (!err)
+				pr_info("tessera: finished the collapse/insert range of inode %llu\n",
+					v[i]);
+		}
+	} while (!err && n == ARRAY_SIZE(v));
+	if (err)
+		pr_warn("tessera: finishing collapse/insert ranges: %d\n", err);
 }
 
 static long tess_fallocate(struct file *file, int mode, loff_t off,

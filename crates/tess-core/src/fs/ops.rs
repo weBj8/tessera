@@ -2471,53 +2471,161 @@ impl Fs {
         })
     }
 
-    /// Punch a hole over bytes `off..off + len` of a regular file: whole
-    /// blocks in the range are freed, the covered parts of partial blocks
-    /// are zeroed on disk. Dirty cached data of the range must have been
+    /// Start a collapse (`collapse`) or insert of `n` blocks at logical
+    /// block `first` of regular file `ino` (§10.5): records it in the
+    /// inode and flags the inode in its map, so that a crash leaves it to
+    /// be finished by [`Fs::shift_step`] at the next mount. Data must be
     /// written back first.
-    /// Move the mapped blocks of regular file `ino` in logical blocks
-    /// `lo..hi` by `delta` blocks (collapse range: down, insert range: up),
-    /// at most `budget` of them per call: downward from the lowest,
-    /// upward from the highest, so every target is a hole. Returns the
-    /// bound to call again with (the next `lo` going down, the next `hi`
-    /// going up), or `None` once every block in the range moved. The
-    /// caller freed the target range of a collapse first.
-    pub fn shift_blocks(
+    pub fn shift_begin(
         &mut self,
         ino: u64,
-        lo: u64,
-        hi: u64,
-        delta: i64,
-        budget: usize,
-    ) -> Result<Option<u64>, FsError> {
+        collapse: bool,
+        first: u64,
+        n: u64,
+    ) -> Result<(), FsError> {
+        use tess_format::inode::shift_op;
         self.ready()?;
         self.run(|c| {
-            let d = c.inode(ino)?;
-            if d.mode & mode::S_IFMT != mode::S_IFREG || delta == 0 || budget == 0 {
+            let mut d = c.inode(ino)?;
+            if d.mode & mode::S_IFMT != mode::S_IFREG || n == 0 {
                 return Err(FsError::Inval);
+            }
+            if d.shift.op != shift_op::NONE {
+                return Err(FsError::Busy);
+            }
+            let bs = c.geo.block_size() as u64;
+            let end = first.checked_add(n).ok_or(FsError::Inval)?;
+            // As the kernel: a collapse ends before EOF, an insert starts
+            // before it.
+            let past = if collapse { end } else { first };
+            if past.checked_mul(bs).is_none_or(|b| b >= d.size) {
+                return Err(FsError::Inval);
+            }
+            d.shift = tess_format::inode::Shift {
+                op: if collapse {
+                    shift_op::COLLAPSE_FREE
+                } else {
+                    shift_op::INSERT
+                },
+                first,
+                n,
+                bound: if collapse { first } else { u64::MAX },
+            };
+            c.put_inode(ino, &d)?;
+            c.set_ino_state(ino, tess_format::inomap::InoState::UsedFlagged)
+        })
+    }
+
+    /// One step of the shift recorded in `ino` (at most `budget` blocks):
+    /// frees the collapsed range, then moves the blocks past it, then sets
+    /// the new size and clears the record, each in one transaction with
+    /// the record's progress. Returns whether it is done (`Ok(true)` also
+    /// when there was nothing to do).
+    pub fn shift_step(&mut self, ino: u64, budget: usize) -> Result<bool, FsError> {
+        use tess_format::inode::shift_op;
+        self.ready()?;
+        let bs = self.geo.as_ref().ok_or(FsError::Stale)?.block_size() as u64;
+        self.run(|c| {
+            let mut d = c.inode(ino)?;
+            let s = d.shift;
+            if s.op == shift_op::NONE {
+                return Ok(true);
             }
             c.need(
                 tess_proto::types::TokenKey::InodeObj { ino },
                 tess_proto::types::Mode::Xw,
             )?;
-            let v = c.mapped_logicals(ino, lo, hi)?;
-            let take = v.len().min(budget);
-            let moved: Vec<u64> = if delta < 0 {
-                v.iter().take(take).copied().collect()
-            } else {
-                v.iter().rev().take(take).copied().collect()
-            };
-            for l in &moved {
-                let to = l.checked_add_signed(delta).ok_or(FsError::Inval)?;
-                c.move_block(ino, *l, to)?;
+            let end = s.first.saturating_add(s.n);
+            match s.op {
+                shift_op::COLLAPSE_FREE => {
+                    // Freeing is idempotent: no block has moved yet.
+                    let mut left = budget as u64;
+                    c.free_range_budget(ino, s.first, end, &mut left)?;
+                    if c.mapped_logicals(ino, s.first, end)?.is_empty() {
+                        d = c.inode(ino)?;
+                        d.shift.op = shift_op::COLLAPSE_MOVE;
+                        d.shift.bound = end;
+                        c.put_inode(ino, &d)?;
+                    }
+                    Ok(false)
+                }
+                shift_op::COLLAPSE_MOVE | shift_op::INSERT => {
+                    let collapse = s.op == shift_op::COLLAPSE_MOVE;
+                    let (lo, hi) = if collapse {
+                        (s.bound, u64::MAX)
+                    } else {
+                        (s.first, s.bound)
+                    };
+                    let v = c.mapped_logicals(ino, lo, hi)?;
+                    let take = v.len().min(budget.max(1));
+                    let moved: Vec<u64> = if collapse {
+                        v.iter().take(take).copied().collect()
+                    } else {
+                        v.iter().rev().take(take).copied().collect()
+                    };
+                    for l in &moved {
+                        let to = if collapse {
+                            l.checked_sub(s.n)
+                        } else {
+                            l.checked_add(s.n)
+                        }
+                        .ok_or(FsError::Inval)?;
+                        c.move_block(ino, *l, to)?;
+                    }
+                    d = c.inode(ino)?;
+                    if take < v.len() {
+                        if let Some(l) = moved.last() {
+                            d.shift.bound = if collapse { l + 1 } else { *l };
+                        }
+                        c.put_inode(ino, &d)?;
+                        return Ok(false);
+                    }
+                    // Every block moved: the new size, the record gone.
+                    d.size = if collapse {
+                        d.size.saturating_sub(s.n * bs)
+                    } else {
+                        d.size.saturating_add(s.n * bs)
+                    };
+                    d.shift = tess_format::inode::Shift::default();
+                    c.put_inode(ino, &d)?;
+                    if d.flags & inode::iflags::ORPHAN == 0 {
+                        c.set_ino_state(ino, tess_format::inomap::InoState::Used)?;
+                    }
+                    Ok(true)
+                }
+                _ => Err(FsError::Corrupt),
             }
-            if take == v.len() {
-                return Ok(None);
-            }
-            Ok(moved.last().map(|l| if delta < 0 { l + 1 } else { *l }))
         })
     }
 
+    /// Up to `max` files with a shift left unfinished by a crash, from
+    /// `from` (§10.5): flagged in the inode maps like orphans.
+    pub fn shifts(&mut self, from: u64, max: usize) -> Result<Vec<u64>, FsError> {
+        self.ready()?;
+        let n = self.geo.as_ref().ok_or(FsError::Stale)?.n_ino_regions;
+        self.run(|c| {
+            let mut out = Vec::new();
+            for r in 0..n {
+                for (ino, st) in c.ino_states(r)? {
+                    if st != tess_format::inomap::InoState::UsedFlagged || ino < from {
+                        continue;
+                    }
+                    if c.inode(ino)?.shift.op != tess_format::inode::shift_op::NONE {
+                        out.push(ino);
+                        if out.len() == max {
+                            return Ok(out);
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Punch a hole over bytes `off..off + len` of a regular file: whole
+    /// blocks in the range are freed, the covered parts of partial blocks
+    /// are zeroed on disk. Dirty cached data of the range must have been
+    /// written back first.
     pub fn punch(&mut self, ino: u64, off: u64, len: u64) -> Result<(), FsError> {
         self.ready()?;
         let end = off.checked_add(len).ok_or(FsError::Inval)?;

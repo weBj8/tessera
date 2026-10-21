@@ -1606,21 +1606,34 @@ int32_t tess_fs_trim(struct tess_fs *f, uint64_t ino, uint64_t from, uint64_t bu
 int32_t tess_fs_punch(struct tess_fs *f, uint64_t ino, uint64_t off, uint64_t len);
 
 /**
- * Move the mapped blocks of `ino` in logical blocks `lo..hi` by `delta`
- * blocks, at most `budget` per call (collapse/insert range, see
- * `Fs::shift_blocks`). `*next` is the bound for the next call, or
- * `u64::MAX` once done.
+ * Start a collapse (`collapse`) or insert of `n` blocks at logical
+ * block `first` of `ino` (`Fs::shift_begin`, §10.5).
  *
  * # Safety
- * `f` must be live; `next` writable.
+ * `f` must be live.
  */
-int32_t tess_fs_shift_blocks(struct tess_fs *f,
-                             uint64_t ino,
-                             uint64_t lo,
-                             uint64_t hi,
-                             int64_t delta,
-                             uint32_t budget,
-                             uint64_t *next);
+int32_t tess_fs_shift_begin(struct tess_fs *f,
+                            uint64_t ino,
+                            bool collapse,
+                            uint64_t first,
+                            uint64_t n);
+
+/**
+ * One step (at most `budget` blocks) of the shift recorded in `ino`
+ * (`Fs::shift_step`); `*done` once it is complete.
+ *
+ * # Safety
+ * `f` must be live; `done` writable.
+ */
+int32_t tess_fs_shift_step(struct tess_fs *f, uint64_t ino, uint32_t budget, bool *done);
+
+/**
+ * Up to `max` files with a shift left unfinished (`Fs::shifts`).
+ *
+ * # Safety
+ * `f` must be live; `out` writable for `max`; `n` writable.
+ */
+int32_t tess_fs_shifts(struct tess_fs *f, uint64_t from, uint64_t *out, uint32_t max, uint32_t *n);
 
 /**
  * The first mapped block (`data`) or hole at or after logical block

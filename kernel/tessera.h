@@ -433,6 +433,7 @@ int tess_snapshot_op(struct tess_sb *s, u32 op, const u8 *name, size_t len,
 		     u8 *out, size_t cap, u32 *n);
 /* Free orphans nobody has open (mount, §10.3). */
 void tess_reclaim_orphans(struct tess_sb *s);
+void tess_finish_shifts(struct tess_sb *s);
 /* Metadata token pinned and the mount locked, or an error. */
 /*
  * Acquire the metadata token the last core call asked for; called with the
