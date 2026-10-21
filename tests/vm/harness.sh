@@ -1537,14 +1537,17 @@ panic_step() {
 	FS3_TS=$last fs3_up $((${#VMS[@]} - 1)) --lease-ms 5000 --failure-ms 8000 --ping-ms 500 --peer-timeout-ms 3000
 	vm "$last" "mkdir -p $m/pa && for i in 1 2 3 4 5; do echo \$i >$m/pa/f\$i; done && sync -f $m/pa/f5"
 	log "$last: injected internal error"
-	vm "$last" "echo tessera-panic >/sys/module/tessera/parameters/inject_panic" || true
+	# The writing task is the one that panics, and it never returns
+	# (§15.6): detached, or this step would wait for it forever.
+	vm "$last" "setsid sh -c 'echo tessera-panic >/sys/module/tessera/parameters/inject_panic' </dev/null >/dev/null 2>&1 &"
 	t0=$SECONDS
+	sleep 2
 	vm "$last" "dmesg | grep -q 'internal error (Rust panic)'"
 	# The host is fine: it runs commands, its other file systems work.
 	vm "$last" "echo ok >/root/panic-alive && cat /root/panic-alive" | grep -q ok
 	log "${VMS[0]} creates in the same directory (waits for recovery)"
 	vm "${VMS[0]}" "echo survivor >$m/pa/survivor && sync -f $m/pa/survivor"
-	log "survivors resumed after $((SECONDS - t0)) s"
+	log "survivors resumed after $((SECONDS - t0)) s (from the panic)"
 	deadline=$((SECONDS + 60))
 	until vm "${VMS[0]}" "tess node list" | grep "$last" | grep -q ' down '; do
 		[ $SECONDS -lt $deadline ] || { log "FAIL: $last was not declared failed"; return 1; }
