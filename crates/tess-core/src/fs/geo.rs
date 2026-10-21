@@ -35,6 +35,10 @@ pub mod sysino {
     pub const FIRST_USER: u64 = ALLOC_MAP + super::MAX_POOLS as u64;
 }
 
+/// Blocks after the log in each journal file: the slot's missed-update
+/// list (§12.4).
+pub const MISSED_BLOCKS: u64 = 4;
+
 /// Maximum log slots: journals live in the reserved inode range 32..64.
 pub const MAX_LOG_SLOTS: u32 = (sysino::ALLOC_MAP - sysino::JOURNAL_BASE) as u32;
 

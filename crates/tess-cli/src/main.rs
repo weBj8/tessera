@@ -494,18 +494,43 @@ fn repair_nsd(api: &Client, c: &ClusterConfig, name: &str) -> Res {
                 continue;
             }
             let t = std::time::Instant::now();
-            // Only the copies marked stale, unless a node failed while it
-            // was down (its writes may have missed the disk without being
-            // marked): then every copy on it.
+            // The inodes on the missed-update lists (§12.4), unless a node
+            // failed while it was down (data writes it made may have
+            // missed the disk unrecorded): then every inode.
             let full = c.nsds.iter().any(|d| d.name == name && d.full_repair);
             let arg = (i as u32 + 1) | if full { tess_proto::ctl::REPAIR_ALL } else { 0 };
+            let repair_gen = |st: u8| -> Res {
+                Module::open()?
+                    .disk_state(&tess_proto::ctl::DiskState {
+                        fs_name: tess_proto::wire::Bytes(f.name.clone().into_bytes()),
+                        index: i as u32 + 1,
+                        status: st,
+                    })
+                    .map_err(|e| format!("{}: {e} (is it mounted here?)", f.name))?;
+                Ok(())
+            };
+            // Misses recorded from now on belong to this repair.
+            repair_gen(tess_proto::ctl::DISK_REPAIR_BEGIN)?;
             let id = job_submit(api, &f.name, tess_proto::ctl::job_kind::REPAIR, arg)?;
             println!(
-                "repair of the {}copies on {name} in {}: job {id}",
-                if full { "" } else { "stale " },
+                "repair of {} on {name} in {}: job {id}",
+                if full {
+                    "every copy"
+                } else {
+                    "the copies that missed writes"
+                },
                 f.name
             );
             job_wait(api, id)?;
+            // Down again meanwhile: its misses stay listed.
+            let now = api.require()?;
+            if now
+                .nsds
+                .iter()
+                .any(|d| d.name == name && d.state == NsdState::Recovering)
+            {
+                repair_gen(tess_proto::ctl::DISK_REPAIR_END)?;
+            }
             println!(
                 "repaired {name} in {}, {:.1} s",
                 f.name,

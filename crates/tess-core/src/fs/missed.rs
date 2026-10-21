@@ -1,0 +1,399 @@
+//! Missed-update lists (§12.4): which inodes have copies on a disk that
+//! missed writes, so a repair of the disk visits only them (GPFS
+//! `dataUpdateMiss`/`metaUpdateMiss`).
+//!
+//! Each log slot's list is the last [`MISSED_BLOCKS`] blocks of its
+//! journal file (block type `Mul`): entries `(disk, rgen, ino)`, written
+//! by the slot's node only, without tokens, in the commits that carry the
+//! writes they describe. A disk's repair generations
+//! (`DiskEntry::repair_gen`: started in the high 32 bits, completed in the
+//! low 32) make an entry current while its `rgen` is at least the disk's
+//! completed generation; a completed repair retires every older entry.
+
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec::Vec;
+
+use tess_format::addr::BlockPtr;
+use tess_format::block::BlockType;
+use tess_format::systab::{MissedEntry, decode_table, encode_table, records_per_block};
+
+use super::bmap::Create;
+use super::cache::Loc;
+use super::geo::{MISSED_BLOCKS, sysino};
+use super::ops::Fs;
+use super::{Ctx, FsError};
+
+/// Missed-update state of a mount.
+#[derive(Default)]
+pub struct MissState {
+    /// Misses not in this slot's list yet: `(disk, ino)`.
+    pub pending: BTreeSet<(u32, u64)>,
+    /// Inodes a repair of `disk` started as repair generation `sgen`
+    /// visits (`None`: every inode), loaded by [`Fs::load_repair_scope`].
+    pub scope: Option<(u32, u32, Option<BTreeSet<u64>>)>,
+}
+
+/// Started and completed repair generations of a disk.
+pub(crate) fn rgens(g: u64) -> (u32, u32) {
+    ((g >> 32) as u32, g as u32)
+}
+
+impl Ctx<'_> {
+    /// The list blocks of `slot` with what they are expected to hold;
+    /// `None` for a journal without them (made before lists existed: a
+    /// repair visits every inode).
+    /// `log`: the slot's log blocks, if known (a commit knows its own and
+    /// must not wait for the journal table's token).
+    fn missed_blocks(
+        &mut self,
+        slot: u16,
+        log: Option<u64>,
+    ) -> Result<Option<Vec<(BlockPtr, tess_format::block::Expect)>>, FsError> {
+        let bs = self.geo.block_size() as u64;
+        let log = match log {
+            Some(n) => n,
+            None => Fs::slot_entry(self, slot)?.size / bs,
+        };
+        let ino = sysino::JOURNAL_BASE + u64::from(slot);
+        let d = self.inode(ino)?;
+        if d.size < (log + MISSED_BLOCKS) * bs {
+            return Ok(None);
+        }
+        let mut v = Vec::new();
+        for k in 0..MISSED_BLOCKS {
+            let Some(m) = self.bmap(ino, log + k, Create::No)? else {
+                return Ok(None);
+            };
+            let exp = self.expect(BlockType::Mul, ino, d.generation, log + k);
+            v.push((m.ptr, exp));
+        }
+        Ok(Some(v))
+    }
+
+    /// Entries of `slot`'s list.
+    fn missed_entries(&mut self, slot: u16) -> Result<Option<Vec<MissedEntry>>, FsError> {
+        let Some(blocks) = self.missed_blocks(slot, None)? else {
+            return Ok(None);
+        };
+        let mut out = Vec::new();
+        for (p, exp) in &blocks {
+            decode_table::<MissedEntry>(self.block(p, exp)?, &mut |_, e| {
+                out.push(e);
+                Ok(())
+            })?;
+        }
+        Ok(Some(out))
+    }
+
+    /// Whether entry `e` is still current (its disk not repaired since).
+    fn missed_current(&self, e: &MissedEntry) -> bool {
+        self.geo
+            .disk(e.disk)
+            .is_ok_and(|d| e.rgen >= rgens(d.rgen).1)
+    }
+
+    /// Add `new` misses to this slot's list, dropping retired entries.
+    /// Returns false if the journal has no list.
+    fn missed_flush(&mut self, new: &BTreeSet<(u32, u64)>, log: u64) -> Result<bool, FsError> {
+        let slot = self.slot;
+        let Some(blocks) = self.missed_blocks(slot, Some(log))? else {
+            return Ok(false);
+        };
+        let mut set: BTreeSet<MissedEntry> = BTreeSet::new();
+        for (p, exp) in &blocks {
+            decode_table::<MissedEntry>(self.block(p, exp)?, &mut |_, e| {
+                set.insert(e);
+                Ok(())
+            })?;
+        }
+        let before = set.clone();
+        set.retain(|e| self.missed_current(e));
+        let jino = sysino::JOURNAL_BASE + u64::from(slot);
+        let mut add: BTreeSet<(u32, u64)> = new.clone();
+        // This node's journal (its log pages and this list) misses the
+        // down disks it has copies on (its blocks are placed alike: the
+        // list's tells).
+        for (p, _) in &blocks {
+            for (_, a) in p.replicas() {
+                if self.alloc.down.contains(&a.disk) && !self.alloc.recovering.contains(&a.disk) {
+                    add.insert((a.disk, jino));
+                }
+            }
+        }
+        for (disk, ino) in add {
+            let Ok(d) = self.geo.disk(disk) else {
+                continue;
+            };
+            let rgen = rgens(d.rgen).0;
+            // Already listed (or the whole disk is).
+            if set.contains(&MissedEntry { disk, rgen, ino })
+                || set.contains(&MissedEntry { disk, rgen, ino: 0 })
+            {
+                continue;
+            }
+            set.insert(MissedEntry { disk, rgen, ino });
+        }
+        let per = records_per_block::<MissedEntry>(
+            tess_format::block::payload_range(self.geo.block_size())?.len(),
+        );
+        let cap = per * blocks.len();
+        // Full: the disk with the most entries is listed whole (inode 0).
+        while set.len() > cap {
+            let mut count: BTreeMap<u32, usize> = BTreeMap::new();
+            for e in &set {
+                *count.entry(e.disk).or_default() += 1;
+            }
+            let Some((&disk, _)) = count.iter().max_by_key(|(_, n)| **n) else {
+                break;
+            };
+            let rgen = self.geo.disk(disk).map_or(0, |d| rgens(d.rgen).0);
+            set.retain(|e| e.disk != disk);
+            set.insert(MissedEntry { disk, rgen, ino: 0 });
+        }
+        if set == before {
+            return Ok(true);
+        }
+        let all: Vec<MissedEntry> = set.into_iter().collect();
+        for (i, (p, exp)) in blocks.iter().enumerate() {
+            let part: Vec<MissedEntry> = all.iter().skip(i * per).take(per).copied().collect();
+            self.block_mut(p, exp, |pl| Ok(encode_table(pl, part.iter())?))?;
+        }
+        Ok(true)
+    }
+
+    /// The inodes on any slot's list with a current entry for `disk`;
+    /// `None`: every inode. Under the barrier in `XW` (every node has
+    /// committed its list).
+    fn missed_scope(&mut self, disk: u32) -> Result<Option<BTreeSet<u64>>, FsError> {
+        let mut out = BTreeSet::new();
+        for slot in 0..self.geo.log_slots as u16 {
+            let Some(v) = self.missed_entries(slot)? else {
+                return Ok(None);
+            };
+            for e in v {
+                if e.disk != disk || !self.missed_current(&e) {
+                    continue;
+                }
+                if e.ino == 0 {
+                    return Ok(None);
+                }
+                out.insert(e.ino);
+            }
+        }
+        Ok(Some(out))
+    }
+}
+
+impl Fs {
+    /// Inode `ino` has a copy on every down disk that missed a write.
+    pub(super) fn miss_on_down(&mut self, ino: u64) {
+        let down: Vec<u32> = self.alloc.down.iter().copied().collect();
+        for d in down {
+            self.miss.pending.insert((d, ino));
+        }
+    }
+
+    /// A copy at `at` of a unit with no known owner missed a write (a
+    /// metadata write failed on a disk being repaired): its next repair
+    /// visits every inode.
+    pub(super) fn miss_unknown(&mut self, at: Loc) {
+        self.miss_at(at, 0);
+    }
+
+    /// Copy `at` of a block of `ino` missed a write.
+    pub(super) fn miss_at(&mut self, at: Loc, ino: u64) {
+        let disk = super::split_disk(at.disk).0;
+        self.miss.pending.insert((disk, ino));
+    }
+
+    /// The owners of dirty units with a copy on a down disk (their writes
+    /// at this commit miss it), or with fewer copies than metadata gets
+    /// (allocated while a disk was down: the repair adds the missing
+    /// ones).
+    pub(super) fn miss_dirty(&mut self) {
+        if self.alloc.down.is_empty() {
+            return;
+        }
+        let want = self.geometry().map_or(1, |g| usize::from(g.repl_meta));
+        let down: Vec<u32> = self
+            .alloc
+            .down
+            .iter()
+            .filter(|d| !self.alloc.recovering.contains(d))
+            .copied()
+            .collect();
+        let mut v = Vec::new();
+        for u in self.cache.dirty() {
+            let mut on: Vec<u32> = Vec::new();
+            for l in core::iter::once(&u.loc).chain(u.alt.iter()) {
+                let d = super::split_disk(l.disk).0;
+                if down.contains(&d) {
+                    on.push(d);
+                }
+            }
+            if 1 + u.alt.iter().count() < want {
+                on.extend(down.iter().copied());
+            }
+            if on.is_empty() {
+                continue;
+            }
+            let owner = unit_owner(u.data, u.kind);
+            for d in on {
+                v.push((d, owner));
+            }
+        }
+        self.miss.pending.extend(v);
+    }
+
+    /// The images a replay writes with a copy on a down disk (§12.4):
+    /// recorded on the replayed slot's list.
+    pub(super) fn miss_replay(&mut self, ios: &[super::IoReq]) {
+        if self.alloc.down.is_empty() {
+            return;
+        }
+        for r in ios {
+            if let super::IoReq::Write { loc, data, alt } = r {
+                for l in core::iter::once(loc).chain(alt.iter()) {
+                    let d = super::split_disk(l.disk).0;
+                    if self.alloc.down.contains(&d) {
+                        let o = unit_owner(data, 0);
+                        self.miss.pending.insert((d, o));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Write pending misses into this slot's list (before a commit seals
+    /// the dirty units: the list goes in the same commit).
+    pub(super) fn miss_flush(&mut self) -> Result<(), FsError> {
+        if self.miss.pending.is_empty() && self.alloc.down.is_empty() {
+            return Ok(());
+        }
+        if self.is_read_only() {
+            return Ok(());
+        }
+        let Some(log) = self.log_blocks() else {
+            return Ok(());
+        };
+        let pending = core::mem::take(&mut self.miss.pending);
+        let r = self.run_untracked(|c| c.missed_flush(&pending, log));
+        if r.is_err() {
+            self.miss.pending = pending;
+        }
+        r.map(|_| ())
+    }
+
+    /// Load the inodes a repair of `disk` visits (§12.7). Under the
+    /// barrier in `XW`: the other slots' lists are read past the cache.
+    pub fn load_repair_scope(&mut self, disk: u32) -> Result<bool, FsError> {
+        self.ready()?;
+        let sgen = self.started_gen(disk).ok_or(FsError::Inval)?;
+        // Loaded for this repair already (every chunk of the job asks).
+        if let Some((d, g, s)) = &self.miss.scope
+            && *d == disk
+            && *g == sgen
+        {
+            return Ok(s.is_none());
+        }
+        if !self.miss_forgot {
+            self.forget_lists()?;
+            self.miss_forgot = true;
+        }
+        let r = self.run(|c| {
+            if c.locks.enabled {
+                c.need(super::ops::barrier_key(), tess_proto::types::Mode::Xw)?;
+            }
+            c.missed_scope(disk)
+        });
+        let s = r?;
+        self.miss_forgot = false;
+        let full = s.is_none();
+        self.miss.scope = Some((disk, sgen, s));
+        Ok(full)
+    }
+
+    /// Drop cached list blocks of other slots (their nodes write them
+    /// without tokens).
+    fn forget_lists(&mut self) -> Result<(), FsError> {
+        let own = self.slot;
+        let slots = self.geometry().map_or(0, |g| g.log_slots) as u16;
+        let mut locs = Vec::new();
+        for s in 0..slots {
+            if s == own {
+                continue;
+            }
+            let r = self.run(|c| c.missed_blocks(s, None));
+            if let Ok(Some(v)) = r {
+                for (p, _) in v {
+                    for (_, a) in p.replicas() {
+                        if let Some(g) = self.geometry()
+                            && let Ok(off) = g.byte_off(*a)
+                        {
+                            locs.push(Loc::new(a.disk, off));
+                        }
+                    }
+                }
+            }
+        }
+        for l in locs {
+            self.cache.forget(l);
+        }
+        Ok(())
+    }
+
+    /// The inodes a repair of `disk` visits (`None`: every inode, or no
+    /// scope loaded).
+    pub(super) fn repair_scope(&self, disk: u32) -> Option<BTreeSet<u64>> {
+        let sgen = self.started_gen(disk)?;
+        match &self.miss.scope {
+            Some((d, g, Some(set))) if *d == disk && *g == sgen => Some(set.clone()),
+            _ => None,
+        }
+    }
+
+    fn started_gen(&self, disk: u32) -> Option<u32> {
+        self.geometry()?.disk(disk).ok().map(|d| rgens(d.rgen).0)
+    }
+
+    /// Allocated inodes from `from` a repair of `disk` visits, at most
+    /// `max` (the data part of a repair job, §12.7).
+    pub fn repair_inodes_from(
+        &mut self,
+        disk: u32,
+        from: u64,
+        max: usize,
+    ) -> Result<Vec<u64>, FsError> {
+        match self.repair_scope(disk) {
+            Some(set) => {
+                let from = from.max(sysino::FIRST_USER);
+                Ok(set.range(from..).take(max).copied().collect())
+            }
+            None => self.inodes_from(from, max),
+        }
+    }
+
+    /// Start (`done` false) or complete a repair of disk `index`: raise
+    /// its started repair generation, or set the completed one to it
+    /// (retiring older entries). Under the barrier in `XW`.
+    pub fn repair_gen(&mut self, index: u32, done: bool) -> Result<(), FsError> {
+        self.ready()?;
+        // From the generations this mount knows (updated once committed):
+        // retries after a missing read set the same value.
+        let g = self.geometry().ok_or(FsError::Stale)?.disk(index)?.rgen;
+        let (s, c) = rgens(g);
+        let (s, c) = if done { (s, s) } else { (s.wrapping_add(1), c) };
+        let v = (u64::from(s) << 32) | u64::from(c);
+        self.change_disk_entry(index, |e| e.repair_gen = v)?;
+        if done {
+            self.miss.scope = None;
+        }
+        Ok(())
+    }
+}
+
+/// Owner of a metadata unit: the inode its block header names; units
+/// without a header are inode records (the inode file).
+fn unit_owner(data: &[u8], _kind: u16) -> u64 {
+    tess_format::block::peek(data).map_or(sysino::INODE_FILE, |p| p.owner_ino)
+}

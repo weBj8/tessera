@@ -155,13 +155,13 @@ pub struct Fs {
     fs_id: [u8; 16],
     node_pos: u32,
     n_nodes: u32,
-    slot: u16,
+    pub(super) slot: u16,
     disks: Vec<MountDisk>,
     stage: Stage,
     geo: Option<Geometry>,
     desc: Option<Box<FsDescriptor>>,
     pub(super) cache: Cache,
-    alloc: AllocState,
+    pub(super) alloc: AllocState,
     jnl: Option<Journal>,
     queue: VecDeque<IoReq>,
     /// Bytes of the reads in `queue` (`reads_backlog_full` asked for a
@@ -174,6 +174,13 @@ pub struct Fs {
     cur_owner: Option<(u64, u64)>,
     /// Copies that missed a write, marked stale before the next commit.
     missed: Vec<(u64, u64, Loc)>,
+    /// Missed-update list state (§12.4).
+    pub(super) miss: super::missed::MissState,
+    /// The journal was replayed (recovery handle).
+    replayed: bool,
+    /// Other slots' list blocks were dropped from the cache for the
+    /// repair scope being loaded (kept across its `Need` retries).
+    pub(super) miss_forgot: bool,
     /// Reads merged by `queue_reads`: start and the lengths of the units
     /// they cover, split again by `fill`.
     merged: alloc::collections::BTreeMap<Loc, Vec<u32>>,
@@ -302,6 +309,9 @@ impl Fs {
             io_owner: alloc::collections::BTreeMap::new(),
             cur_owner: None,
             missed: Vec::new(),
+            miss: super::missed::MissState::default(),
+            miss_forgot: false,
+            replayed: false,
             merged: alloc::collections::BTreeMap::new(),
             redirect: alloc::collections::BTreeMap::new(),
             fsck_memo: None,
@@ -609,8 +619,18 @@ impl Fs {
                 Stage::Descriptor => self.read_descriptor()?,
                 Stage::Tables => self.read_tables()?,
                 Stage::Journal => {
-                    self.open_journal()?;
+                    // A recovery handle replays once: its retries (reading
+                    // the missed-update list) must not replay again.
+                    if !(self.recover && self.replayed) {
+                        self.open_journal()?;
+                        self.replayed = true;
+                    }
                     if self.recover {
+                        // Images it replayed past down disks go on the
+                        // slot's list, through its journal (§12.4).
+                        if !self.miss.pending.is_empty() {
+                            self.sync()?;
+                        }
                         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
                         let j = self.jnl.as_mut().ok_or(FsError::Stale)?;
                         let ios = j.checkpoint(geo)?;
@@ -1000,6 +1020,7 @@ impl Fs {
             gd.fg = e.fg[0];
             gd.pool = e.pool;
             gd.usage = e.usage;
+            gd.rgen = e.repair_gen;
             match md {
                 Some(md) => {
                     gd.data_start = md.data_start;
@@ -1081,7 +1102,7 @@ impl Fs {
         Ok((a, c.expect(BlockType::JnlTab, sysino::JNLTAB, g, 0)))
     }
 
-    fn slot_entry(c: &mut Ctx<'_>, slot: u16) -> Result<JournalSlot, FsError> {
+    pub(super) fn slot_entry(c: &mut Ctx<'_>, slot: u16) -> Result<JournalSlot, FsError> {
         let (a, exp) = Self::jnltab(c)?;
         let mut found = None;
         decode_table::<JournalSlot>(c.block(&a, &exp)?, &mut |_, e| {
@@ -1118,8 +1139,8 @@ impl Fs {
         let slot = self.slot;
         self.run(|c| {
             let e = Self::slot_entry(c, slot)?;
-            let d = c.inode(e.journal_ino)?;
-            let n = d.size / c.geo.block_size() as u64;
+            // The log only: the missed-update list follows it (§12.4).
+            let n = e.size / c.geo.block_size() as u64;
             let mut blocks = Vec::new();
             for i in 0..n {
                 blocks.push(
@@ -1156,6 +1177,8 @@ impl Fs {
         let r = j.scan(geo, &mut self.cache, entry.state == SlotState::Dirty);
         self.jnl = Some(j);
         let replay = r?;
+        // Images replayed with a copy on a down disk miss it (§12.4).
+        self.miss_replay(&replay);
         if !replay.is_empty() {
             self.queue.extend(replay);
             // Home locations changed under the cache.
@@ -1195,6 +1218,59 @@ impl Fs {
     // Out of line: callers that run many operations (fsck) would add
     // every instance's frame to their own (kernel frame limit).
     #[inline(never)]
+    /// [`Fs::run`] for work that must not commit first (it runs inside
+    /// a commit: the missed-update list).
+    pub(super) fn run_untracked<R>(
+        &mut self,
+        f: impl FnOnce(&mut Ctx<'_>) -> Result<R, FsError>,
+    ) -> Result<R, FsError> {
+        let folding = core::mem::replace(&mut self.folding, true);
+        let r = self.run(f);
+        self.folding = folding;
+        r
+    }
+
+    /// Change the disk table entry of disk `index` under the barrier in
+    /// `XW`, commit, and update the geometry.
+    pub(super) fn change_disk_entry(
+        &mut self,
+        index: u32,
+        f: impl Fn(&mut DiskEntry),
+    ) -> Result<(), FsError> {
+        let ta = self.desc.as_ref().ok_or(FsError::Stale)?.disk_table;
+        let e = self.run(|c| {
+            c.need(barrier_key(), Mode::Xw)?;
+            let exp = tess_format::block::Expect {
+                block_type: BlockType::DiskTab,
+                fs_id_lo: c.geo.fs_id_lo,
+                owner_ino: sysino::DISKTAB,
+                owner_gen: 1,
+                logical: 0,
+            };
+            c.block_mut(&ta, &exp, |pl| {
+                let mut v: Vec<DiskEntry> = Vec::new();
+                decode_table::<DiskEntry>(pl, &mut |_, e| {
+                    v.push(e);
+                    Ok(())
+                })?;
+                let e = v.get_mut(index as usize - 1).ok_or(FsError::Corrupt)?;
+                f(e);
+                let e = *e;
+                encode_table(pl, v.iter())?;
+                Ok(e)
+            })
+        })?;
+        self.sync()?;
+        if let Some(g) = self
+            .geo
+            .as_mut()
+            .and_then(|g| g.disks.iter_mut().find(|x| x.index == index))
+        {
+            g.rgen = e.repair_gen;
+        }
+        Ok(())
+    }
+
     pub(super) fn run<R>(
         &mut self,
         f: impl FnOnce(&mut Ctx<'_>) -> Result<R, FsError>,
@@ -1272,6 +1348,9 @@ impl Fs {
                 let eff = tx.apply(&mut self.cache);
                 for (loc, ino, l) in &eff.owners {
                     self.io_owner.insert(*loc, (*ino, *l));
+                }
+                for ino in &eff.short {
+                    self.miss_on_down(*ino);
                 }
                 for (loc, alt, len) in eff.zero {
                     self.queue.push_back(IoReq::Zero { loc, len, alt });
@@ -1430,9 +1509,19 @@ impl Fs {
     /// the next commit (§12.7). A data write the embedder makes itself
     /// (page writeback, direct I/O) reports with [`Fs::missed_data`].
     pub fn missed_copy(&mut self, at: Loc) {
-        if let Some((ino, l)) = self.cur_owner {
-            self.missed.push((ino, l, at));
+        match self.cur_owner {
+            Some((ino, l)) => self.missed.push((ino, l, at)),
+            // Metadata (§12.4): no stale bit, no known owner.
+            None => self.miss_unknown(at),
         }
+    }
+
+    /// Blocks of this mount's log (its journal file holds the
+    /// missed-update list after them).
+    pub(super) fn log_blocks(&self) -> Option<u64> {
+        let geo = self.geo.as_ref()?;
+        let j = self.jnl.as_ref()?;
+        Some(j.bytes() / geo.block_size() as u64)
     }
 
     /// Copy `at` of data block `logical` of `ino` missed a write the
@@ -1448,6 +1537,7 @@ impl Fs {
         let v = core::mem::take(&mut self.missed);
         let r = self.run(|c| {
             for (ino, l, at) in &v {
+                // (and on the missed-update list, below)
                 // A file deleted meanwhile has nothing left to mark.
                 match c.mark_stale_at(*ino, *l, *at) {
                     Ok(()) | Err(FsError::NoEnt | FsError::Stale | FsError::Inval) => {}
@@ -1458,6 +1548,10 @@ impl Fs {
         });
         if r.is_err() {
             self.missed = v;
+        } else {
+            for (ino, _, at) in &v {
+                self.miss_at(*at, *ino);
+            }
         }
         r
     }
@@ -1804,6 +1898,11 @@ impl Fs {
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
         let per = u64::from(tess_format::inomap::INOS_PER_REGION);
         let n_regions = geo.n_ino_regions;
+        // A repair visits the inodes on the missed-update lists (§12.7).
+        let scope = match fix {
+            super::bmap::MetaFix::Repair(d) => self.repair_scope(d),
+            _ => None,
+        };
         let r = self.run(|c| {
             if c.locks.enabled {
                 c.need(barrier_key(), Mode::Xw)?;
@@ -1821,6 +1920,9 @@ impl Fs {
                     }
                     if done == max {
                         return Ok((copies, Some(ino)));
+                    }
+                    if scope.as_ref().is_some_and(|s| !s.contains(&ino)) {
+                        continue;
                     }
                     copies += c.repair_meta_of(ino, fix)?;
                     done += 1;
@@ -2562,6 +2664,10 @@ impl Fs {
             r?;
             self.cache.qpending.clear();
         }
+        // Misses go on this slot's list in this commit (§12.4).
+        self.miss_dirty();
+        self.miss_flush()?;
+        self.miss_dirty();
         if self.cache.dirty_bytes() == 0 {
             return Ok(());
         }

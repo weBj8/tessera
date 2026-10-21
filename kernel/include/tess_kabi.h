@@ -1393,6 +1393,29 @@ int32_t tess_fs_repair_meta(struct tess_fs *f,
                             bool *more);
 
 /**
+ * Load the inodes a repair of `disk` visits (§12.7, from the
+ * missed-update lists); `*full`: every inode. Takes the barrier in `XW`.
+ *
+ * # Safety
+ * `f` must be live; `full` writable.
+ */
+int32_t tess_fs_load_repair_scope(struct tess_fs *f, uint32_t disk, bool *full);
+
+/**
+ * [`tess_fs_inodes_from`] for a repair of `disk`: only the inodes it
+ * visits (its loaded scope).
+ *
+ * # Safety
+ * As [`tess_fs_inodes_from`].
+ */
+int32_t tess_fs_repair_inodes_from(struct tess_fs *f,
+                                   uint32_t disk,
+                                   uint64_t from,
+                                   uint64_t *out,
+                                   uint32_t max,
+                                   uint32_t *n);
+
+/**
  * Copies of each new data block of `ino` (`Fs::set_copies`).
  *
  * # Safety

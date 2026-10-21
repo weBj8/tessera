@@ -284,6 +284,9 @@ impl Ctx<'_> {
             let pool = self.data_pool(d);
             let n = self.data_copies(d);
             let q = self.alloc_ptr(super::geo::Use::Data(pool), n)?;
+            if q.replicas().count() < usize::from(n) {
+                self.tx.x().short.push(ino);
+            }
             // Preallocated blocks hold nothing to copy.
             if p.flags & ptr_flags::UNWRITTEN == 0 {
                 let bs = self.geo.block_size() as u64;
@@ -424,6 +427,8 @@ impl Ctx<'_> {
                 {
                     ptr.flags |= miss;
                     self.set_ptr(ino, d.generation, at, &ptr)?;
+                    // On the missed-update list of the down disks (§12.4).
+                    self.tx.x().short.push(ino);
                 }
             }
             let unwritten = ptr.flags & ptr_flags::UNWRITTEN != 0;
@@ -469,7 +474,11 @@ impl Ctx<'_> {
             _ => {
                 let pool = self.data_pool(&d);
                 let n = self.data_copies(&d);
-                self.alloc_ptr(super::geo::Use::Data(pool), n)?
+                let p = self.alloc_ptr(super::geo::Use::Data(pool), n)?;
+                if p.replicas().count() < usize::from(n) {
+                    self.tx.x().short.push(ino);
+                }
+                p
             }
         };
         match create {
@@ -507,6 +516,8 @@ impl Ctx<'_> {
         {
             return Ok(*p);
         }
+        // On the missed-update list of the down disks (§12.4).
+        self.tx.x().short.push(ino);
         Ok(self
             .remap(ino, logical, |q| {
                 let mut n = *q;

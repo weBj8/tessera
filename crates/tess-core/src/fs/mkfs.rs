@@ -623,7 +623,8 @@ fn build(
     if jblocks == 0 {
         return Err(FsError::Inval);
     }
-    let journals = b.journals(p.log_slots, jblocks, meta_disks)?;
+    // The log, then the slot's missed-update list (§12.4).
+    let journals = b.journals(p.log_slots, jblocks + super::geo::MISSED_BLOCKS, meta_disks)?;
 
     // System inodes (indirect blocks are allocated here, before the alloc
     // map bitmaps are filled).
@@ -639,6 +640,28 @@ fn build(
 
     // Metadata blocks.
     sys_blocks(&mut b, p, disks, &t, &inomap, &sys)?;
+    // Empty missed-update lists.
+    for (s, blocks) in journals.iter().enumerate() {
+        for k in 0..super::geo::MISSED_BLOCKS {
+            let l = jblocks + k;
+            let Some(Some(a)) = blocks.get(l as usize) else {
+                return Err(FsError::Corrupt);
+            };
+            b.meta(
+                *a,
+                BlockType::Mul,
+                sysino::JOURNAL_BASE + s as u64,
+                l,
+                0,
+                |pl| {
+                    Ok(encode_table::<tess_format::systab::MissedEntry>(
+                        pl,
+                        [].iter(),
+                    )?)
+                },
+            )?;
+        }
+    }
     // Alloc map segments, now that every allocation is known.
     b.segments(&amaps)?;
     // Inode file blocks with every system inode record.

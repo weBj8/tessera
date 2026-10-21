@@ -1716,6 +1716,17 @@ int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 
 		if (q->kind == TESS_JOB_EMPTY_DISK)
 			disk |= TESS_META_OFF;
+		/* A repair visits the inodes on the missed-update lists. */
+		if (q->kind == TESS_JOB_REPAIR && !(q->arg & TESS_REPAIR_ALL)) {
+			bool full;
+
+			err = tess_meta_begin(s, TESS_MODE_XW);
+			if (!err) {
+				err = TESS_RUN(s, tess_fs_load_repair_scope(s->fs, disk,
+									    &full));
+				tess_meta_end(s);
+			}
+		}
 
 		while (!err && more) {
 			if (fatal_signal_pending(current)) {
@@ -1757,8 +1768,13 @@ int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 		err = tess_meta_begin(s, TESS_MODE_RO);
 		if (err)
 			break;
-		err = TESS_RUN(s, tess_fs_inodes_from(s->fs, from, v,
-						      TESS_JOB_BATCH, &n));
+		if (q->kind == TESS_JOB_REPAIR && !(q->arg & TESS_REPAIR_ALL))
+			err = TESS_RUN(s, tess_fs_repair_inodes_from(s->fs,
+					q->arg & ~TESS_REPAIR_ALL, from, v,
+					TESS_JOB_BATCH, &n));
+		else
+			err = TESS_RUN(s, tess_fs_inodes_from(s->fs, from, v,
+							      TESS_JOB_BATCH, &n));
 		tess_meta_end(s);
 		for (i = 0; !err && i < n && v[i] < q->to_ino; i++) {
 			struct tess_attr a;

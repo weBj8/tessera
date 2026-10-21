@@ -19,6 +19,7 @@ pub mod fileset;
 pub mod fsck;
 pub mod geo;
 pub mod jnl;
+mod missed;
 pub mod mkfs;
 pub mod names;
 mod ops;

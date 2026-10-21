@@ -149,19 +149,18 @@ impl Fs {
         r
     }
 
-    /// Steps 1 to 3 of a check: inodes, namespace, link counts.
-    // Out of line: the kernel's stack frame limit.
+    /// Step 1 of fsck: every inode in use (out of line: the kernel's stack
+    /// frame limit).
     #[inline(never)]
-    fn fsck_steps13(
+    fn fsck_step1(
         &mut self,
         geo: &super::geo::Geometry,
         memo: &mut Memo,
         need: &mut Need,
-    ) -> Result<Steps13, FsError> {
-        let mut r = Report::default();
-        let mut fixes = Vec::new();
-        // 1. Inode maps: every inode in use.
-        let mut inos: BTreeMap<u64, Ino> = BTreeMap::new();
+        inos: &mut BTreeMap<u64, Ino>,
+        r: &mut Report,
+        fixes: &mut Vec<Fix>,
+    ) -> Result<(), FsError> {
         let mut used = Vec::new();
         for reg in 0..geo.n_ino_regions {
             if need.0 && self.reads_backlog_full() {
@@ -211,6 +210,23 @@ impl Fs {
         }
         memo.step = 2;
         need.check()?;
+        Ok(())
+    }
+
+    /// Steps 1 to 3 of a check: inodes, namespace, link counts.
+    // Out of line: the kernel's stack frame limit.
+    #[inline(never)]
+    fn fsck_steps13(
+        &mut self,
+        geo: &super::geo::Geometry,
+        memo: &mut Memo,
+        need: &mut Need,
+    ) -> Result<Steps13, FsError> {
+        let mut r = Report::default();
+        let mut fixes = Vec::new();
+        // 1. Inode maps: every inode in use.
+        let mut inos: BTreeMap<u64, Ino> = BTreeMap::new();
+        self.fsck_step1(geo, memo, need, &mut inos, &mut r, &mut fixes)?;
         r.inodes = inos.len() as u64;
         // 2. Namespace: entries name allocated inodes of the right type.
         let dirs: Vec<u64> = inos
@@ -256,50 +272,7 @@ impl Fs {
         }
         memo.step = 3;
         need.check()?;
-        for &dir in &dirs {
-            if let Some(i) = inos.get_mut(&dir) {
-                // `.`, plus the entry in its parent counted below.
-                i.links += 1;
-            }
-        }
-        for (dir, e) in &entries {
-            let name = String::from_utf8_lossy(&e.name);
-            let mut subdir = false;
-            match inos.get_mut(&e.ino) {
-                None => r.problems.push(format!(
-                    "directory {dir}: entry {name:?} names free inode {}",
-                    e.ino
-                )),
-                Some(t) => {
-                    t.links += 1;
-                    if e.ftype != ftype_of(t.d.mode) {
-                        r.problems.push(format!(
-                            "directory {dir}: entry {name:?} has type {} but inode {} is {}",
-                            e.ftype,
-                            e.ino,
-                            ftype_of(t.d.mode)
-                        ));
-                    }
-                    if t.d.is_dir() {
-                        subdir = true;
-                        if t.d.parent_hint != *dir {
-                            r.problems.push(format!(
-                                "directory {}: parent is {dir}, recorded {}",
-                                e.ino, t.d.parent_hint
-                            ));
-                        }
-                    }
-                }
-            }
-            if subdir && let Some(p) = inos.get_mut(dir) {
-                // Its `..` links back here.
-                p.links += 1;
-            }
-        }
-        if let Some(root) = inos.get_mut(&sysino::ROOT) {
-            // The root is its own parent: `..` once more.
-            root.links += 1;
-        }
+        count_links(&dirs, &entries, &mut inos, &mut r);
         // 3. Link counts and unreachable inodes.
         for (&ino, i) in &inos {
             let (want, have) = (i.links, i.d.nlink);
@@ -819,4 +792,59 @@ pub struct ReplicaItem {
     /// The copies that can be read, first copy first.
     pub copies: Vec<super::Loc>,
     pub len: u64,
+}
+
+/// Step 2 of fsck: count the links each entry gives (out of line: the
+/// kernel's stack frame limit).
+#[inline(never)]
+fn count_links(
+    dirs: &[u64],
+    entries: &[(u64, super::DirEntryOut)],
+    inos: &mut BTreeMap<u64, Ino>,
+    r: &mut Report,
+) {
+    for &dir in dirs {
+        if let Some(i) = inos.get_mut(&dir) {
+            // `.`, plus the entry in its parent counted below.
+            i.links += 1;
+        }
+    }
+    for (dir, e) in entries {
+        let name = String::from_utf8_lossy(&e.name);
+        let mut subdir = false;
+        match inos.get_mut(&e.ino) {
+            None => r.problems.push(format!(
+                "directory {dir}: entry {name:?} names free inode {}",
+                e.ino
+            )),
+            Some(t) => {
+                t.links += 1;
+                if e.ftype != ftype_of(t.d.mode) {
+                    r.problems.push(format!(
+                        "directory {dir}: entry {name:?} has type {} but inode {} is {}",
+                        e.ftype,
+                        e.ino,
+                        ftype_of(t.d.mode)
+                    ));
+                }
+                if t.d.is_dir() {
+                    subdir = true;
+                    if t.d.parent_hint != *dir {
+                        r.problems.push(format!(
+                            "directory {}: parent is {dir}, recorded {}",
+                            e.ino, t.d.parent_hint
+                        ));
+                    }
+                }
+            }
+        }
+        if subdir && let Some(p) = inos.get_mut(dir) {
+            // Its `..` links back here.
+            p.links += 1;
+        }
+    }
+    if let Some(root) = inos.get_mut(&sysino::ROOT) {
+        // The root is its own parent: `..` once more.
+        root.links += 1;
+    }
 }

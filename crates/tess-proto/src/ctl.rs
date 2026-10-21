@@ -557,8 +557,16 @@ pub struct JobStepDone {
     pub max_ino: u64,
 }
 
+/// `DiskState::status` that starts a repair of the disk (§12.7): raises
+/// its started repair generation.
+pub const DISK_REPAIR_BEGIN: u8 = 0xf0;
+/// `DiskState::status` that completes a repair of the disk: misses
+/// recorded before it began are retired.
+pub const DISK_REPAIR_END: u8 = 0xf1;
+
 /// Change the state of disk `index` of file system `fs_name`, mounted on
-/// this node (`DISK_STATE`, §18.2): `status` is a `DiskStatus`.
+/// this node (`DISK_STATE`, §18.2): `status` is a `DiskStatus`, or
+/// [`DISK_REPAIR_BEGIN`] / [`DISK_REPAIR_END`].
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
 pub struct DiskState {

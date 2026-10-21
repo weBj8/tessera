@@ -753,12 +753,11 @@ When a write skips or fails a copy (its disk down or failing), the copy has miss
 ### 12.7 Repair (`tess nsd start`)
 
 1. The NSD goes `recovering`: every node writes to it, nobody reads from it.
-2. `tess` waits until every node runs the new configuration epoch.
+2. `tess` waits until every node runs the new configuration epoch, then raises the disk's started repair generation (misses recorded from then on carry it).
 3. A `REPAIR` job (§18.2) collects, under the barrier, the inodes of every slot's list with a current entry for the disk (every inode if one entry is for inode 0, or if the disk is marked for a full repair) and visits them:
    - metadata first, under the barrier, at most about 10 seconds per turn: every copy on the disk of the inode's metadata blocks is rewritten from a fresh copy (the newest version, §7.3), and blocks with fewer than the configured copies get the missing ones;
    - then data, under the file's range token: each stale copy on the disk is rewritten from a fresh copy and its bit cleared; blocks that lack copies get them.
-4. A last step under the barrier visits the entries recorded since step 3 (writes that failed on the recovering disk), then raises the disk's repair generation in the disk table, retiring its entries.
-5. If the disk went down again during the repair, the generation is not raised, `tess nsd start` reports it and leaves the disk down; else it sets the NSD `up`.
+4. If the disk went down again during the repair (a write to it failed), `tess nsd start` reports it and leaves it down, its entries all current. Else it sets the completed repair generation to the started one, retiring every entry recorded before the repair began, and sets the NSD `up`. Entries recorded during the repair (only a write that failed on the recovering disk makes one, and that declares the disk down again) stay current for its next repair.
 
 Repair time is proportional to what changed while the disk was down.
 

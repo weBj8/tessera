@@ -1525,7 +1525,7 @@ fn add_disk_to_a_file_system() {
     }
     let free0 = fs.statfs().unwrap().free_blocks;
     let l = all[1];
-    let nd = tess_core::fs::NewDisk {
+    let new_disk = tess_core::fs::NewDisk {
         nsd_id: l.nsd_id,
         data_start: l.data_start,
         data_end: l.data_end,
@@ -1534,10 +1534,10 @@ fn add_disk_to_a_file_system() {
         usage: tess_format::desc::DiskUsage::DataAndMetadata,
     };
     // Wrong pool, and a data-only disk in system that is fine.
-    let mut bad = nd;
+    let mut bad = new_disk;
     bad.pool = 3;
     assert!(drive(&mut fs, &mut d, |x| x.add_disk(&bad, now())).is_err());
-    drive(&mut fs, &mut d, |x| x.add_disk(&nd, now())).unwrap();
+    drive(&mut fs, &mut d, |x| x.add_disk(&new_disk, now())).unwrap();
     assert!(fs.statfs().unwrap().free_blocks > free0 + 1000);
     // The new disk is used right away.
     let g = create(&mut fs, &mut d, ROOT, "after", mode::S_IFREG | 0o644).unwrap();
@@ -3334,7 +3334,7 @@ fn add_a_disk_after_removing_one() {
     fs.set_down_disks(Default::default());
     let l = all[3];
     d.labels.push(l);
-    let nd = tess_core::fs::NewDisk {
+    let new_disk = tess_core::fs::NewDisk {
         nsd_id: l.nsd_id,
         data_start: l.data_start,
         data_end: l.data_end,
@@ -3342,7 +3342,7 @@ fn add_a_disk_after_removing_one() {
         pool: 0,
         usage: tess_format::desc::DiskUsage::DataAndMetadata,
     };
-    drive(&mut fs, &mut d, |x| x.add_disk(&nd, now())).unwrap();
+    drive(&mut fs, &mut d, |x| x.add_disk(&new_disk, now())).unwrap();
     let g = create(&mut fs, &mut d, ROOT, "g", mode::S_IFREG | 0o644).unwrap();
     for b in 0..40 {
         drive(&mut fs, &mut d, |x| x.map(g, b, true)).unwrap();
@@ -3719,7 +3719,7 @@ fn copies_harness_sequence() {
     // Add disk 4, restripe, replicate.
     d.labels.push(l4);
     d.data.push(data4);
-    let nd = tess_core::fs::NewDisk {
+    let new_disk = tess_core::fs::NewDisk {
         nsd_id: l4.nsd_id,
         data_start: l4.data_start,
         data_end: l4.data_end,
@@ -3727,7 +3727,7 @@ fn copies_harness_sequence() {
         pool: 0,
         usage: tess_format::desc::DiskUsage::DataAndMetadata,
     };
-    drive(&mut fs, &mut d, |x| x.add_disk(&nd, now())).unwrap();
+    drive(&mut fs, &mut d, |x| x.add_disk(&new_disk, now())).unwrap();
     run(&mut fs, &mut d, MoveSel::Stripe, &files);
     distinct(&mut fs, &mut d, "restripe", &files);
     run(&mut fs, &mut d, MoveSel::Replicate(0), &files);
@@ -3746,6 +3746,111 @@ fn copies_harness_sequence() {
             );
         }
     }
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+}
+
+/// Missed-update lists (§12.4, §12.7): with disk 2 down, only the files
+/// whose blocks with a copy there were overwritten meanwhile (and the
+/// metadata those writes changed) are listed for its repair; the lists
+/// survive a remount and a completed repair retires them.
+#[test]
+fn repair_visits_only_listed_inodes() {
+    use tess_core::fs::bmap::Create;
+    let mut d = Disks::new(&[96 * MB, 96 * MB, 96 * MB]);
+    let id = d.mkfs_meta(2, &[], 0, 2, 2);
+    let mut fs = d.mount(id, 0);
+    let bs = fs.block_size() as usize;
+    let dir = create(&mut fs, &mut d, ROOT, "d", mode::S_IFDIR | 0o755).unwrap();
+    let mut files = Vec::new();
+    let write = |fs: &mut Fs, d: &mut Disks, f: u64, b: u64, v: u8| {
+        let (l, alt, _) = drive(fs, d, |x| x.map_copies(f, b, Create::Whole))
+            .unwrap()
+            .unwrap();
+        d.exec(IoReq::Write {
+            loc: l,
+            data: vec![v; bs],
+            alt,
+        });
+        drive(fs, d, |x| x.written(f, b)).unwrap();
+        // Copies a down disk skipped (the kernel reports them, §12.4).
+        for c in core::iter::once(l).chain(alt.iter().copied()) {
+            if d.down.contains(&tess_core::fs::split_disk(c.disk).0) {
+                fs.missed_data(f, b, c);
+            }
+        }
+    };
+    for i in 0..30 {
+        let f = create(
+            &mut fs,
+            &mut d,
+            dir,
+            &format!("f{i}"),
+            mode::S_IFREG | 0o644,
+        )
+        .unwrap();
+        for b in 0..4u64 {
+            write(&mut fs, &mut d, f, b, 1);
+        }
+        files.push(f);
+    }
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    // The disk to lose: one holding a copy of file data.
+    let dd = drive(&mut fs, &mut d, |x| x.debug_block_copies(files[0])).unwrap()[0].addr[1].disk;
+    // Nothing missed yet: an empty scope.
+    let full = drive(&mut fs, &mut d, |x| x.load_repair_scope(dd)).unwrap();
+    assert!(!full);
+    assert!(
+        drive(&mut fs, &mut d, |x| x.repair_inodes_from(dd, 0, 1000))
+            .unwrap()
+            .is_empty()
+    );
+    // Disk dd down: three files with a copy there overwritten.
+    let on2 = |fs: &mut Fs, d: &mut Disks, f: u64| {
+        drive(fs, d, |x| x.debug_block_copies(f))
+            .unwrap()
+            .iter()
+            .any(|p| p.replicas().any(|(_, a)| a.disk == dd))
+    };
+    let mut written = Vec::new();
+    for f in files.clone() {
+        if written.len() < 3 && on2(&mut fs, &mut d, f) {
+            written.push(f);
+        }
+    }
+    assert_eq!(written.len(), 3, "too few files with a copy on disk {dd}");
+    d.down = vec![dd];
+    fs.set_down_disks([dd].into_iter().collect());
+    for f in written.clone() {
+        for b in 0..4u64 {
+            write(&mut fs, &mut d, f, b, 7);
+        }
+    }
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    // Remount: the list is on disk.
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    let mut fs = d.mount_down(id, 0);
+    // Back, recovering: written, not read (its copies are behind).
+    d.recovering = vec![dd];
+    fs.set_recovering_disks([dd].into_iter().collect());
+    drive(&mut fs, &mut d, |x| x.repair_gen(dd, false)).unwrap();
+    let full = drive(&mut fs, &mut d, |x| x.load_repair_scope(dd)).unwrap();
+    assert!(!full);
+    let scope = drive(&mut fs, &mut d, |x| x.repair_inodes_from(dd, 0, 1000)).unwrap();
+    for f in &written {
+        assert!(scope.contains(f), "{f} not in {scope:?}");
+    }
+    let others = files.iter().filter(|f| scope.contains(f)).count();
+    assert_eq!(others, written.len(), "{scope:?}");
+    // Done: retired (the repair itself is tested elsewhere).
+    drive(&mut fs, &mut d, |x| x.repair_gen(dd, true)).unwrap();
+    drive(&mut fs, &mut d, |x| x.repair_gen(dd, false)).unwrap();
+    drive(&mut fs, &mut d, |x| x.load_repair_scope(dd)).unwrap();
+    assert!(
+        drive(&mut fs, &mut d, |x| x.repair_inodes_from(dd, 0, 1000))
+            .unwrap()
+            .is_empty()
+    );
     let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(r.clean(), "{:?}", r.problems);
 }

@@ -730,12 +730,12 @@ pub unsafe extern "C" fn tess_fs_open_recovery(
         return core::ptr::null_mut();
     };
     p.slot = slot as u16;
-    let nd = p.n_disks() as usize;
+    let n_disks = p.n_disks() as usize;
     Box::into_raw(Box::new(tess_fs {
         fs: None,
         prep: p,
-        data_start: alloc::vec![None; nd],
-        data_end: alloc::vec![u64::MAX; nd],
+        data_start: alloc::vec![None; n_disks],
+        data_end: alloc::vec![u64::MAX; n_disks],
         mkfs: None,
         tok: TokClient::new(),
         plocks: tess_core::plock::PlockTable::new(),
@@ -849,7 +849,7 @@ pub unsafe extern "C" fn tess_fs_add_disk(f: *mut tess_fs, now: tess_ts) -> i32 
     let Ok(usage) = tess_format::desc::DiskUsage::from_u8(job.req.usage) else {
         return TESS_EINVAL;
     };
-    let nd = tess_core::fs::NewDisk {
+    let new_disk = tess_core::fs::NewDisk {
         nsd_id: first.nsd_id,
         data_start: first.data_start,
         data_end: f
@@ -864,7 +864,7 @@ pub unsafe extern "C" fn tess_fs_add_disk(f: *mut tess_fs, now: tess_ts) -> i32 
     let fs_id = f.prep.fs_id;
     let labels = job.labels.clone();
     let r = match f.fs.as_mut() {
-        Some(x) => x.add_disk(&nd, ts(now)),
+        Some(x) => x.add_disk(&new_disk, ts(now)),
         None => return TESS_EINVAL,
     };
     if let Err(e) = r {
@@ -2039,6 +2039,62 @@ pub unsafe extern "C" fn tess_fs_repair_meta(
     )
 }
 
+/// Load the inodes a repair of `disk` visits (§12.7, from the
+/// missed-update lists); `*full`: every inode. Takes the barrier in `XW`.
+///
+/// # Safety
+/// `f` must be live; `full` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_load_repair_scope(
+    f: *mut tess_fs,
+    disk: u32,
+    full: *mut bool,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    // SAFETY: caller contract.
+    result(f.fs().and_then(|x| x.load_repair_scope(disk)), |v| unsafe {
+        put(full, v)
+    })
+}
+
+/// [`tess_fs_inodes_from`] for a repair of `disk`: only the inodes it
+/// visits (its loaded scope).
+///
+/// # Safety
+/// As [`tess_fs_inodes_from`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_repair_inodes_from(
+    f: *mut tess_fs,
+    disk: u32,
+    from: u64,
+    out: *mut u64,
+    max: u32,
+    n: *mut u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    if out.is_null() {
+        return TESS_EINVAL;
+    }
+    result(
+        f.fs()
+            .and_then(|x| x.repair_inodes_from(disk, from, max as usize)),
+        |v| {
+            for (i, ino) in v.iter().enumerate() {
+                // SAFETY: caller contract: `i < max`.
+                unsafe { out.add(i).write(*ino) };
+            }
+            // SAFETY: caller contract.
+            unsafe { put(n, v.len() as u32) };
+        },
+    )
+}
+
 /// Copies of each new data block of `ino` (`Fs::set_copies`).
 ///
 /// # Safety
@@ -2439,6 +2495,16 @@ pub unsafe extern "C" fn tess_fs_set_disk_status(
     let Some(f) = (unsafe { fs(f) }) else {
         return TESS_EINVAL;
     };
+    if let Ok(s @ (tess_proto::ctl::DISK_REPAIR_BEGIN | tess_proto::ctl::DISK_REPAIR_END)) =
+        u8::try_from(status)
+    {
+        let done = s == tess_proto::ctl::DISK_REPAIR_END;
+        // SAFETY: caller contract.
+        return result(
+            f.fs().and_then(|x| x.repair_gen(index, done)),
+            |()| unsafe { put(used, 0) },
+        );
+    }
     let Ok(st) = u8::try_from(status)
         .map_err(|_| ())
         .and_then(|s| tess_format::desc::DiskStatus::from_u8(s).map_err(|_| ()))

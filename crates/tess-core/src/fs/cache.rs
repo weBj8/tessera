@@ -720,6 +720,7 @@ pub struct Effects {
     pub freed: Vec<(u32, u64)>,
     pub allocated: u64,
     pub owners: Vec<(Loc, u64, u64)>,
+    pub short: Vec<u64>,
 }
 
 /// Changes made by one operation, merged into the cache on success.
@@ -767,6 +768,10 @@ pub struct TxExtra {
     /// by its first location: a copy the write misses (its disk went down
     /// meanwhile) is marked stale (`Fs::missed`, §12.7).
     pub owners: Vec<(Loc, u64, u64)>,
+    /// Inodes given data blocks with fewer copies than asked, or whose
+    /// copies on down disks went stale (§12.4): on the missed-update list
+    /// of every down disk.
+    pub short: Vec<u64>,
 }
 
 impl Tx {
@@ -910,6 +915,7 @@ impl Tx {
             copy: self.copy,
             data: self.data,
             owners: x.owners,
+            short: x.short,
             freed: self.freed,
             allocated: self.allocated,
         }
