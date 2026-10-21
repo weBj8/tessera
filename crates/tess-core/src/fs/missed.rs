@@ -189,6 +189,11 @@ impl Ctx<'_> {
 }
 
 impl Fs {
+    /// Misses not written to this slot's list yet (tests).
+    pub fn pending_misses(&self) -> usize {
+        self.miss.pending.len()
+    }
+
     /// Inode `ino` has a copy on every down disk that missed a write.
     pub(super) fn miss_on_down(&mut self, ino: u64) {
         let down: Vec<u32> = self.alloc.down.iter().copied().collect();
@@ -271,7 +276,15 @@ impl Fs {
     /// Write pending misses into this slot's list (before a commit seals
     /// the dirty units: the list goes in the same commit).
     pub(super) fn miss_flush(&mut self) -> Result<(), FsError> {
-        if self.miss.pending.is_empty() && self.alloc.down.is_empty() {
+        // Nothing missed: nothing to write. (A commit inside a revoke may
+        // run without the barrier token, which any transaction needs.)
+        if self.miss.pending.is_empty() {
+            return Ok(());
+        }
+        // Without the barrier (it was taken away, every change committed
+        // then), misses reported since (failed writes) wait for the next
+        // commit that holds it.
+        if !self.holds_barrier() {
             return Ok(());
         }
         if self.is_read_only() {

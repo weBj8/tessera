@@ -1228,10 +1228,10 @@ impl Fs {
     /// line: `sync` is inlined into callers (kernel stack frames).
     #[inline(never)]
     fn miss_commit(&mut self) -> Result<(), FsError> {
+        // The list's own blocks are recorded by the flush itself: calling
+        // miss_dirty after it left a miss pending after every commit.
         self.miss_dirty();
-        self.miss_flush()?;
-        self.miss_dirty();
-        Ok(())
+        self.miss_flush()
     }
 
     /// Queue the rewrites of bad metadata copies (§12.3). Out of line:
@@ -1246,6 +1246,17 @@ impl Fs {
                 alt: Alts::NONE,
             });
         }
+    }
+
+    /// Whether this mount may run a transaction now: unshared, or holding
+    /// the barrier token.
+    pub(super) fn holds_barrier(&self) -> bool {
+        !self.locks.enabled
+            || self
+                .locks
+                .held
+                .get(&barrier_key())
+                .is_some_and(|h| crate::tok::covers(*h, Mode::Ro))
     }
 
     /// [`Fs::run`] for work that must not commit first (it runs inside

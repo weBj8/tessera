@@ -56,6 +56,16 @@ impl Cluster {
 
     /// `n` nodes on a file system over the first `fs_disks` of two disks.
     fn with_disks(n: usize, fs_disks: usize) -> Self {
+        Self::build(n, fs_disks, 1)
+    }
+
+    /// `n` nodes on two disks of failure groups 1 and 2, every data and
+    /// metadata block with `copies` copies.
+    fn with_copies(n: usize, copies: u8) -> Self {
+        Self::build(n, 2, copies)
+    }
+
+    fn build(n: usize, fs_disks: usize, copies: u8) -> Self {
         let sizes = [96 * MB, 96 * MB];
         let labels: Vec<NsdLabel> = sizes
             .iter()
@@ -77,12 +87,20 @@ impl Cluster {
         };
         let mut p = MkfsParams::new([0x5a; 16], b"test", [3; 16], n as u32, 1_000_000_000);
         p.journal_bytes = 2 * MB;
+        p.repl_data = copies;
+        p.max_repl_data = copies.max(2);
+        p.repl_meta = copies;
+        p.max_repl_meta = copies.max(2);
         let md: Vec<MkfsDisk> = c
             .labels
             .iter()
             .take(fs_disks)
             .enumerate()
-            .map(|(i, l)| MkfsDisk::new(*l, i as u32 + 1))
+            .map(|(i, l)| {
+                let mut m = MkfsDisk::new(*l, i as u32 + 1);
+                m.fg = i as u32 + 1;
+                m
+            })
             .collect();
         for r in mkfs(&p, &md).unwrap() {
             c.exec(r);
@@ -172,7 +190,10 @@ impl Cluster {
                 match r {
                     Err(FsError::Need) => continue,
                     r => {
-                        r.unwrap();
+                        if r.is_err() {
+                            let w = self.nodes[j].as_mut().unwrap().want_tok();
+                            panic!("commit of node {j} revoking {key:?}: {r:?} wants {w:?}");
+                        }
                         break;
                     }
                 }
@@ -1207,4 +1228,55 @@ fn a_commit_with_a_disk_down_needs_no_token() {
     // Node 0 takes the directory: node 1 commits inside the revoke.
     let names = c.names(0, dir);
     assert!(names.contains("b4"), "{names:?}");
+}
+
+/// The copies VM step in the core (§12.4, §12.7): with disk 2 down, node
+/// 1 creates files; disk 2 comes back recovering; node 0 runs the repair
+/// (raise the started generation, load the scope, metadata, data, raise
+/// the completed one) while node 1 keeps its tokens. No commit may need a
+/// token (it would deadlock a revoke on a VM) and the scope holds what
+/// node 1 changed.
+#[test]
+fn repair_with_another_node_writing() {
+    let mut c = Cluster::with_copies(2, 2);
+    let dir = c.create(1, ROOT, "d", mode::S_IFDIR | 0o755).unwrap();
+    c.op(1, |x| x.sync()).unwrap();
+    for i in 0..2 {
+        c.nodes[i]
+            .as_mut()
+            .unwrap()
+            .set_down_disks([2u32].into_iter().collect());
+    }
+    let mut files = Vec::new();
+    for i in 0..20 {
+        files.push(
+            c.create(1, dir, &format!("f{i}"), mode::S_IFREG | 0o644)
+                .unwrap(),
+        );
+    }
+    c.op(1, |x| x.sync()).unwrap();
+    // Disk 2 back, recovering.
+    for i in 0..2 {
+        let f = c.nodes[i].as_mut().unwrap();
+        f.set_down_disks([2u32].into_iter().collect());
+        f.set_recovering_disks([2u32].into_iter().collect());
+    }
+    c.op(0, |x| x.repair_gen(2, false)).unwrap();
+    let full = c.op(0, |x| x.load_repair_scope(2)).unwrap();
+    assert!(!full);
+    let scope = c.op(0, |x| x.repair_inodes_from(2, 0, 1000)).unwrap();
+    assert!(scope.contains(&dir), "{dir} not in {scope:?}");
+    let mut from = Some(0);
+    while let Some(f) = from {
+        from = c.op(0, |x| x.repair_meta(2, f, u64::MAX, 16)).unwrap().1;
+    }
+    // Node 1 keeps working meanwhile.
+    c.create(1, dir, "after", mode::S_IFREG | 0o644).unwrap();
+    c.op(0, |x| x.repair_gen(2, true)).unwrap();
+    assert!(c.names(0, dir).contains("after"));
+    // Every node's misses were written: none left pending after a sync.
+    for i in 0..2 {
+        c.op(i, |x| x.sync()).unwrap();
+        assert_eq!(c.nodes[i].as_ref().unwrap().pending_misses(), 0, "node {i}");
+    }
 }
