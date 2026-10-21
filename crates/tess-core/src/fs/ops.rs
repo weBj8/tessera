@@ -1219,9 +1219,6 @@ impl Fs {
 
     // ---- operations -----------------------------------------------------
 
-    // Out of line: callers that run many operations (fsck) would add
-    // every instance's frame to their own (kernel frame limit).
-    #[inline(never)]
     /// Record this commit's misses in this slot's list (§12.4). Out of
     /// line: `sync` is inlined into callers (kernel stack frames).
     #[inline(never)]
@@ -1299,8 +1296,8 @@ impl Fs {
         Ok(())
     }
 
-    // Never inlined: each caller would carry its whole frame (Ctx, the
-    // transaction's effects) next to its own, past the kernel's 2 KiB.
+    // Out of line: callers that run many operations (fsck) would add
+    // every instance's frame to their own (kernel frame limit).
     #[inline(never)]
     pub(super) fn run<R>(
         &mut self,
