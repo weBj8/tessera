@@ -836,6 +836,41 @@ static int disk_zero(struct tess_sb *s, u32 disk, u64 off, u64 len)
 	return err;
 }
 
+/*
+ * Zero a range inside a block that is not sector aligned (the tail of a
+ * block at a new EOF): read the sectors around it from any readable copy,
+ * zero the range, write them to every copy. Each copy reading itself
+ * failed on a copy being repaired (not readable) and declared its disk
+ * down again (chaos: a truncate during a repair).
+ */
+static int zero_unaligned(struct tess_sb *s, const struct tess_io *io,
+			  u32 *missed)
+{
+	u64 start = round_down(io->off, SECTOR_SIZE);
+	u64 end = round_up(io->off + io->len, SECTOR_SIZE);
+	u64 shift = io->off - start;
+	struct tess_copy alt[2];
+	struct rw_arg a = { .len = end - start };
+	int i, e;
+
+	a.buf = kvmalloc(end - start, GFP_NOIO);
+	if (!a.buf)
+		return -ENOMEM;
+	for (i = 0; i < 2; i++) {
+		alt[i] = io->alt[i];
+		if (alt[i].disk)
+			alt[i].off -= shift;
+	}
+	e = copies_io(s, io->disk, start, alt, false, rw_one, &a, NULL);
+	if (!e) {
+		memset(a.buf + shift, 0, io->len);
+		a.write = true;
+		e = copies_io(s, io->disk, start, alt, true, rw_one, &a, missed);
+	}
+	kvfree(a.buf);
+	return e;
+}
+
 int tess_disk_flush(struct tess_sb *s, u32 disk)
 {
 	struct tess_disk *d = get_disk(s, tess_split_disk(disk, &(int){ 0 }));
@@ -961,8 +996,12 @@ int tess_drain(struct tess_sb *s)
 		case TESS_IO_ZERO: {
 			u32 missed;
 
-			e = copies_io(s, io.disk, io.off, io.alt, true, zero_one,
-				      &io.len, &missed);
+			if ((io.off | io.len) & (SECTOR_SIZE - 1)) {
+				e = zero_unaligned(s, &io, &missed);
+			} else {
+				e = copies_io(s, io.disk, io.off, io.alt, true,
+					      zero_one, &io.len, &missed);
+			}
 			if (!e && missed)
 				report_missed(s, io.disk, io.off, io.alt, missed);
 			break;
@@ -986,9 +1025,20 @@ int tess_drain(struct tess_sb *s)
 				e = copies_io(s, io.src_disk, io.src_off,
 					      io.src_alt, false, rw_one, &a, NULL);
 				a.write = true;
-				if (!e)
+				if (!e) {
 					e = copies_io(s, io.disk, io.off, io.alt,
 						      true, rw_one, &a, &missed);
+					/*
+					 * A single copy (a repair's rewrite) whose
+					 * disk went down meanwhile: missed, not a
+					 * mount error (its repair runs again).
+					 */
+					if (e == -EIO && !io.alt[0].disk &&
+					    disk_state(s, io.disk) == TESS_DISK_DOWN) {
+						e = 0;
+						missed = 1;
+					}
+				}
 				if (!e && missed)
 					report_missed(s, io.disk, io.off,
 						      io.alt, missed);
