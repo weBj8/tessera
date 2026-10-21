@@ -643,6 +643,16 @@ impl Cache {
         true
     }
 
+    /// The cached unit one of whose copies is at `at` (its data and block
+    /// type), to name the owner of a metadata write that missed `at`.
+    pub fn unit_with_copy(&self, at: Loc) -> Option<(&[u8], u16)> {
+        if let Some(u) = self.units.get(&at) {
+            return Some((&u.data, u.kind));
+        }
+        let (loc, _) = self.alts.iter().find(|(_, a)| a.iter().any(|l| *l == at))?;
+        self.units.get(loc).map(|u| (u.data.as_slice(), u.kind))
+    }
+
     /// The unit at `loc` (`len` bytes) passed its check after copies
     /// before it failed theirs ([`Cache::retry_copy`]): those copies, on
     /// disks not in `skip`, are rewritten with it (§12.3).

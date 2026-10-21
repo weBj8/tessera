@@ -206,7 +206,13 @@ impl Fs {
     /// metadata write failed on a disk being repaired): its next repair
     /// visits every inode.
     pub(super) fn miss_unknown(&mut self, at: Loc) {
-        self.miss_at(at, 0);
+        // The unit written is still cached (written by a commit of this
+        // node): its owner. Every inode only if it is gone.
+        let owner = self
+            .cache
+            .unit_with_copy(at)
+            .map_or(0, |(data, kind)| unit_owner(data, kind));
+        self.miss_at(at, owner);
     }
 
     /// Copy `at` of a block of `ino` missed a write.
