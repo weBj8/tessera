@@ -179,7 +179,8 @@ static void conn_rx(struct work_struct *w)
 
 		if (!c->sock || READ_ONCE(c->dead))
 			return;
-		if (READ_ONCE(c->overflow)) {
+		/* Poisoned (§15.6): no message reaches the Rust core. */
+		if (READ_ONCE(c->overflow) || READ_ONCE(tm.poisoned)) {
 			conn_failed(c);
 			return;
 		}

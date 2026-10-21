@@ -2467,6 +2467,13 @@ extern void tess_rust_panic(const uint8_t *msg, size_t len);
 extern void tess_rust_log(const uint8_t *msg, size_t len);
 #endif
 
+#if defined(TESS_KERNEL)
+/**
+ * Panic on purpose (the module's `inject_panic` test hook, §15.6).
+ */
+void tess_debug_panic(void);
+#endif
+
 /**
  * Replace the disks this node serves (Wire-encoded [`ServeNsds`]).
  *

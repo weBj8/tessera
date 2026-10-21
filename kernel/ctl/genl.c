@@ -954,8 +954,20 @@ static const struct genl_small_ops tess_ops[] = {
 	},
 };
 
+/*
+ * A poisoned module (§15.6) runs no Rust code: every command fails with
+ * ENOTRECOVERABLE, which tesserad takes as "have this node declared
+ * failed".
+ */
+static int tess_pre_doit(const struct genl_split_ops *ops, struct sk_buff *skb,
+			 struct genl_info *info)
+{
+	return READ_ONCE(tm.poisoned) ? -ENOTRECOVERABLE : 0;
+}
+
 static struct genl_family tess_family = {
 	.name = "tessera",
+	.pre_doit = tess_pre_doit,
 	.version = TESS_GENL_VERSION,
 	.maxattr = TESS_A_COUNT - 1,
 	.policy = tess_policy,

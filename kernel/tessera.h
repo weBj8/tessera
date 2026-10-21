@@ -37,6 +37,9 @@
 struct tess_module {
 	struct mutex lock;
 	struct tess_node *node;
+	/* A Rust panic poisoned the module (§15.6): no Rust code runs,
+	 * no I/O is issued, tesserad has the node declared failed. */
+	bool poisoned;
 	struct workqueue_struct *wq;
 	struct delayed_work tick;
 	struct list_head conns;		/* struct tess_conn, under lock */

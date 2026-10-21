@@ -119,6 +119,14 @@ deploy() {
 		fi
 	done
 	local v
+	# A VM just (re)started answers only once its agent runs.
+	for v in "${VMS[@]}"; do
+		local t=$((SECONDS + 180))
+		until vm "$v" true 2>/dev/null; do
+			[ $SECONDS -lt $t ] || { log "FAIL: $v's agent did not come up"; return 1; }
+			sleep 2
+		done
+	done
 	check_header
 	log "packing source"
 	local tgz
@@ -1521,6 +1529,41 @@ logs() {
 	done
 }
 
+# An internal error (Rust panic) on one node (§15.6): that node stops
+# Tessera and is declared failed, the others recover it and carry on,
+# and the host itself keeps running. Restarts the VM afterwards.
+panic_step() {
+	local m=/mnt/fs3 last=${VMS[-1]} t0 deadline
+	FS3_TS=$last fs3_up $((${#VMS[@]} - 1)) --lease-ms 5000 --failure-ms 8000 --ping-ms 500 --peer-timeout-ms 3000
+	vm "$last" "mkdir -p $m/pa && for i in 1 2 3 4 5; do echo \$i >$m/pa/f\$i; done && sync -f $m/pa/f5"
+	log "$last: injected internal error"
+	vm "$last" "echo tessera-panic >/sys/module/tessera/parameters/inject_panic" || true
+	t0=$SECONDS
+	vm "$last" "dmesg | grep -q 'internal error (Rust panic)'"
+	# The host is fine: it runs commands, its other file systems work.
+	vm "$last" "echo ok >/root/panic-alive && cat /root/panic-alive" | grep -q ok
+	log "${VMS[0]} creates in the same directory (waits for recovery)"
+	vm "${VMS[0]}" "echo survivor >$m/pa/survivor && sync -f $m/pa/survivor"
+	log "survivors resumed after $((SECONDS - t0)) s"
+	deadline=$((SECONDS + 60))
+	until vm "${VMS[0]}" "tess node list" | grep "$last" | grep -q ' down '; do
+		[ $SECONDS -lt $deadline ] || { log "FAIL: $last was not declared failed"; return 1; }
+		sleep 1
+	done
+	vm "$last" "journalctl -u tesserad -b --no-pager -o cat | grep -q 'internal error: this node is declared failed'"
+	for i in 1 2 3 4 5; do
+		[ "$(vm "${VMS[1]}" "cat $m/pa/f$i")" = "$i" ]
+	done
+	for v in "${VMS[@]:0:${#VMS[@]}-1}"; do
+		vm "$v" "umount $m"
+	done
+	logs
+	log "$last: rebooting (the documented recovery)"
+	ssh "$HOST" "incus restart --force $last"
+	until vm "$last" true 2>/dev/null; do sleep 2; done
+	log "PASS: an internal error stopped Tessera on $last only; the cluster recovered it"
+}
+
 mkdir -p "$LOGS"
 case ${1:-all} in
 deploy) deploy ;;
@@ -1531,6 +1574,7 @@ check_header) check_header ;;
 single) single ;;
 cluster) cluster ;;
 failover) failover ;;
+panic) panic_step ;;
 chaos) chaos ;;
 stress) stress ;;
 upgrade) upgrade ;;
@@ -1542,12 +1586,12 @@ logs) logs ;;
 all)
 	# Each step in its own shell: `set -e` is off inside functions run as
 	# part of an && list, so a failed check would not stop it.
-	for step in deploy up check single cluster stress failover copies pools upgrade chaos; do
+	for step in deploy up check single cluster stress failover panic copies pools upgrade chaos; do
 		"$0" "$step" || { log "FAIL: step $step"; exit 1; }
 	done
 	;;
 *)
-	echo "usage: $0 {deploy|up|check|single|cluster|stress|failover|copies|pools|upgrade|chaos|xfstests|down|logs|all}" >&2
+	echo "usage: $0 {deploy|up|check|single|cluster|stress|failover|panic|copies|pools|upgrade|chaos|xfstests|down|logs|all}" >&2
 	exit 2
 	;;
 esac

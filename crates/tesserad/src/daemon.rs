@@ -303,13 +303,24 @@ fn mounted_fs() -> Vec<String> {
 /// is still up in the configuration is declared down, so every node stops
 /// using it: its block copies are skipped and marked stale, mirrors carry
 /// on. `tess nsd start` brings it back (repair, resync).
-fn failing_loop(socket: std::path::PathBuf) {
+fn failing_loop(watch: Watch, socket: std::path::PathBuf) {
     let client = crate::api::Client::new(socket).retry_for(Duration::from_secs(5));
     let mut expelled = std::collections::BTreeMap::new();
+    let mut declared = false;
     loop {
         std::thread::sleep(Duration::from_secs(1));
-        let Ok(m) = crate::genl::Module::open().and_then(|m| m.metrics()) else {
-            continue;
+        let m = match crate::genl::Module::open().and_then(|m| m.metrics()) {
+            Ok(m) => m,
+            Err(e) if crate::genl::is_poisoned(e.as_ref()) => {
+                // §15.6: this node stops; the cluster recovers it as a
+                // crash. It stays down: rejoining needs a reboot.
+                let me = watch.0.lock().map_or(0, |s| s.me);
+                if !declared && me != 0 {
+                    declared = declare_self_failed(&client, me);
+                }
+                continue;
+            }
+            Err(_) => continue,
         };
         if !m.unresponsive.is_empty() {
             expel_unresponsive(&client, &m.unresponsive, &mut expelled);
@@ -351,6 +362,35 @@ fn failing_loop(socket: std::path::PathBuf) {
                 names.join(" "),
                 c.cluster.epoch
             );
+        }
+    }
+}
+
+/// The module is poisoned (§15.6): have the cluster declare this node
+/// failed, as `tess node` would for a crash. Returns whether it is done.
+fn declare_self_failed(client: &crate::api::Client, id: u32) -> bool {
+    let r = client.update(|c| {
+        let n = c.nodes.iter().find(|x| x.id == id).ok_or("no such node")?;
+        if n.down {
+            return Err("nothing to do".into());
+        }
+        c.mark_down(id);
+        Ok(())
+    });
+    match r {
+        Ok(((), c)) => {
+            eprintln!(
+                "tesserad: the tessera module hit an internal error: this node is declared failed (epoch {}); reboot it",
+                c.cluster.epoch
+            );
+            true
+        }
+        Err(e) if e.to_string().contains("nothing to do") => true,
+        Err(e) => {
+            eprintln!(
+                "tesserad: the tessera module hit an internal error; declaring this node failed: {e}"
+            );
+            false
         }
     }
 }
@@ -582,8 +622,8 @@ pub fn run(o: Opts) -> io::Result<()> {
         std::thread::spawn(move || module_loop(w, tx));
         let (w, sock) = (watch.clone(), o.socket.clone());
         std::thread::spawn(move || job_loop(w, sock));
-        let sock = o.socket.clone();
-        std::thread::spawn(move || failing_loop(sock));
+        let (w, sock) = (watch.clone(), o.socket.clone());
+        std::thread::spawn(move || failing_loop(w, sock));
         if o.metrics_port != 0 {
             let addr = std::net::SocketAddr::from((o.metrics_addr, o.metrics_port));
             let access = o.metrics_access.clone();

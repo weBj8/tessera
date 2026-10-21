@@ -56,3 +56,10 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
         core::hint::spin_loop();
     }
 }
+
+/// Panic on purpose (the module's `inject_panic` test hook, §15.6).
+#[unsafe(no_mangle)]
+#[allow(clippy::panic)]
+pub extern "C" fn tess_debug_panic() {
+    panic!("injected panic (inject_panic)");
+}

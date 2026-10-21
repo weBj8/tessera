@@ -127,11 +127,48 @@ void tess_rust_log(const uint8_t *msg, size_t len)
 	pr_warn("%.*s\n", (int)len, msg);
 }
 
+/*
+ * A Rust panic (§15.6): the module's state can't be trusted any more and
+ * the panicking call holds its locks. Fence this node (no lease, so no
+ * disk I/O; NSD requests and peer messages are refused below), let
+ * tesserad have it declared failed, and park this task for good: the
+ * host keeps running, the cluster recovers the node as if it crashed.
+ */
 void tess_rust_panic(const uint8_t *msg, size_t len)
 {
-	pr_emerg("tessera: rust panic at %.*s\n", (int)len, msg);
-	BUG();
+	WRITE_ONCE(tm.poisoned, true);
+	atomic64_set(&tm.lease_until, 0);
+	pr_emerg("tessera: internal error (Rust panic) at %.*s: Tessera stops on this node; reboot it\n",
+		 (int)len, msg);
+	dump_stack();
+	wake_up_all(&tm.lease_wq);
+	/* Can't sleep here (never expected: Rust runs in process context). */
+	if (!preemptible() && in_atomic())
+		BUG();
+	for (;;) {
+		/* Idle: not a hung task, not load. */
+		set_current_state(TASK_IDLE);
+		schedule();
+	}
 }
+
+/*
+ * Test hook (§15.6): writing the magic value to the `inject_panic`
+ * parameter panics in Rust, as an internal error would.
+ */
+static int inject_panic_set(const char *val, const struct kernel_param *kp)
+{
+	if (strcmp(strim((char *)val), "tessera-panic"))
+		return -EINVAL;
+	tess_debug_panic();
+	return 0;
+}
+
+static const struct kernel_param_ops inject_panic_ops = {
+	.set = inject_panic_set,
+};
+module_param_cb(inject_panic, &inject_panic_ops, NULL, S_IWUSR);
+MODULE_PARM_DESC(inject_panic, "write tessera-panic to make the module hit an internal error (testing)");
 
 /* ---- action pump --------------------------------------------------------- */
 
@@ -201,14 +238,18 @@ void tess_run_actions(void)
 
 static bool lease_valid(void)
 {
-	return ktime_get_ns() < (u64)atomic64_read(&tm.lease_until);
+	return ktime_get_ns() < (u64)atomic64_read(&tm.lease_until) &&
+	       !READ_ONCE(tm.poisoned);
 }
 
 int tess_lease_wait(void)
 {
 	if (likely(lease_valid()))
 		return 0;
-	wait_event_timeout(tm.lease_wq, lease_valid(), TESS_LEASE_WAIT);
+	if (READ_ONCE(tm.poisoned))
+		return -EIO;
+	wait_event_timeout(tm.lease_wq, lease_valid() || READ_ONCE(tm.poisoned),
+			   TESS_LEASE_WAIT);
 	if (lease_valid())
 		return 0;
 	pr_err_ratelimited("tessera: no disk lease, failing I/O\n");

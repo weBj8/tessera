@@ -67,6 +67,24 @@ const _: () = assert!(genl::ATTR_BLOB == 1);
 
 type Err = Box<dyn std::error::Error>;
 
+/// The module hit an internal error (a Rust panic, §15.6): Tessera stops
+/// on this node, which must be declared failed.
+#[derive(Debug)]
+pub struct Poisoned;
+
+impl std::fmt::Display for Poisoned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the tessera module hit an internal error; reboot this node")
+    }
+}
+
+impl std::error::Error for Poisoned {}
+
+/// Whether `e` says the module is poisoned.
+pub fn is_poisoned(e: &(dyn std::error::Error + 'static)) -> bool {
+    e.downcast_ref::<Poisoned>().is_some()
+}
+
 pub struct Module {
     sock: NlRouter,
     family: u16,
@@ -104,7 +122,15 @@ impl Module {
         )?;
         let mut out = None;
         for r in recv {
-            let r = r?;
+            let r = match r {
+                Ok(r) => r,
+                // ENOTRECOVERABLE: the module hit an internal error
+                // (§15.6) and runs nothing any more.
+                Err(neli::err::RouterError::Nlmsgerr(e)) if *e.error() == -131 => {
+                    return Err(Box::new(Poisoned));
+                }
+                Err(e) => return Err(e.into()),
+            };
             if let Some(p) = r.get_payload()
                 && let Some(a) = p.attrs().get_attr_handle().get_attribute(Attr::Blob)
             {
