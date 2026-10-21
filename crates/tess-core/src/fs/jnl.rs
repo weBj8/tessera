@@ -239,9 +239,14 @@ impl Journal {
             // The newest group's write intents (§12.4a).
             self.found.clear();
             if replay {
+                // Every group lists the intents first, after `TxBegin`: a
+                // torn group's list is complete once another record (an
+                // image, `TxEnd`) follows it.
                 let mut ended = false;
                 for r in recs.iter().filter(|r| r.lsn >= nh.tail_lsn) {
-                    if r.kind == tess_format::jnl::kind::TX_END {
+                    if r.kind != tess_format::jnl::kind::WRITE_INTENT
+                        && r.kind != tess_format::jnl::kind::TX_BEGIN
+                    {
                         ended = true;
                     }
                     if r.kind == tess_format::jnl::kind::WRITE_INTENT
@@ -251,8 +256,8 @@ impl Journal {
                         self.found.push((ino, first, count));
                     }
                 }
-                // A torn newest group: the one before it (not read) had
-                // intents too. Every file, then.
+                // A group torn inside its intent list: the one before it
+                // (not read) had intents too. Every file, then.
                 if !ended {
                     self.found.push((0, 0, 0));
                 }

@@ -752,6 +752,13 @@ chaos_wait() {
 
 # chaos_start VM ROUND: mount fs3 (retrying while the node rejoins) and
 # start the workload.
+# CHAOS_TRACE: a large trace buffer (a reboot resets it to the default
+# 1.4 MiB per CPU, minutes of events); tracing on again.
+chaos_trace_buf() {
+	[ -n "${CHAOS_TRACE:-}" ] || return 0
+	vm "$1" "echo 65536 >/sys/kernel/tracing/buffer_size_kb; echo 1 >/sys/kernel/tracing/tracing_on" || true
+}
+
 chaos_start() {
 	local m=/mnt/fs3 deadline=$((SECONDS + 90))
 	until vm "$1" "tess fs mount fs3 $m" 2>/dev/null; do
@@ -808,8 +815,10 @@ chaos_evidence() {
 				journalctl -u tesserad --no-pager -o short-precise | tail -n 30" || true
 		done
 		if [ -n "${CHAOS_TRACE:-}" ]; then
+			# Kept in each VM (large); the directory block writes here.
 			for v in "${VMS[@]}"; do
-				vm "$v" "cat /sys/kernel/tracing/trace" >"$LOGS/chaos.trace.$v" 2>&1 || true
+				vm "$v" "echo 0 >/sys/kernel/tracing/tracing_on; cat /sys/kernel/tracing/trace >/root/chaos.trace
+					grep -E 'meta 2 t4 |meta 3 |chaos round' /root/chaos.trace | tail -n 20000" >"$LOGS/chaos.trace.$v" 2>&1 || true
 			done
 		fi
 		for v in "${VMS[@]}"; do
@@ -852,7 +861,7 @@ chaos() {
 			vm "$v" "rm -f /etc/modprobe.d/tessera-check.conf"
 		fi
 		if [ -n "${CHAOS_TRACE:-}" ]; then
-			vm "$v" "echo 262144 >/sys/kernel/tracing/buffer_size_kb; echo >/sys/kernel/tracing/trace" || true
+			chaos_trace_buf "$v"
 		fi
 	done
 	up
@@ -969,6 +978,7 @@ chaos() {
 			vm "${VMS[$(((k) % ${#VMS[@]}))]}" "for i in 1 2 3 4 5 6; do tess nsd start d$k && break; sleep 5; done" |
 				tee -a "$LOGS/chaos.resync"
 		fi
+		[ "$act" = powercut ] && chaos_trace_buf "$victim"
 		[ "$act" = daemonkill ] || [ "$act" = none ] || chaos_start "$victim" "$r"
 		chaos_check || { logs; return 1; }
 	done

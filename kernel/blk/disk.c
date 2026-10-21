@@ -697,10 +697,16 @@ static void meta_trace(struct tess_sb *s)
 		for (i = 0; i < n; i++) {
 			const struct tess_meta_event *e = &ev[i];
 
-			if (e->what == 3)
+			if (e->what == 3) {
 				pr_warn("tessera: STALE read: type %u owner %llu logical %llu at %u/%llu version %llu, saw %llu\n",
 					e->block_type, e->owner, e->logical,
 					e->disk, e->off, e->base, e->lsn);
+				/* Keep the history that led here. */
+				if (tracing_is_on()) {
+					tracing_off();
+					pr_warn("tessera: trace buffer frozen at the first STALE read\n");
+				}
+			}
 			trace_printk("tessera meta %u t%u o%llu l%llu %u/%llu %llu->%llu\n",
 				     e->what, e->block_type, e->owner,
 				     e->logical, e->disk, e->off, e->base,
