@@ -70,10 +70,31 @@ static int tess_mount_prepare(struct sk_buff *skb, struct genl_info *info)
 	struct nlattr *a = info->attrs[TESS_A_BLOB];
 	int err;
 
+	bool was_down[TESS_FAILING_MAX];
+	int i;
+
 	if (!a)
 		return -EINVAL;
 	mutex_lock(&tm.lock);
+	spin_lock(&tm.failing_lock);
+	for (i = 0; i < TESS_FAILING_MAX; i++)
+		was_down[i] = tm.failing_at[i] &&
+			      tess_node_nsd_down(tm.node, tm.failing[i]);
+	spin_unlock(&tm.failing_lock);
 	err = tess_node_mount_prepare(tm.node, nla_data(a), nla_len(a));
+	/*
+	 * Errors an NSD had before it was declared down led to that; once
+	 * it is started again (recovering, §12.7) they are history, not a
+	 * reason to declare it down again. Errors after that count.
+	 */
+	if (!err) {
+		spin_lock(&tm.failing_lock);
+		for (i = 0; i < TESS_FAILING_MAX; i++)
+			if (was_down[i] && tm.failing_at[i] &&
+			    !tess_node_nsd_down(tm.node, tm.failing[i]))
+				tm.failing_at[i] = 0;
+		spin_unlock(&tm.failing_lock);
+	}
 	mutex_unlock(&tm.lock);
 	if (!err)
 		tess_prepare_changed(nla_data(a), nla_len(a));

@@ -3861,6 +3861,23 @@ pub unsafe extern "C" fn tess_node_nsd_state(
         .map_or(TESS_STATE_UNKNOWN, |x| u32::from(x.state))
 }
 
+/// Whether NSD `nsd_id` is down (§6.4) in some prepared file system.
+///
+/// # Safety
+/// `n` must be live; `nsd_id` readable for 16 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_nsd_down(n: *const tess_node, nsd_id: *const u8) -> u8 {
+    // SAFETY: caller contract.
+    let (Some(n), Some(d)) = (unsafe { n.as_ref() }, unsafe { crate::id16(nsd_id) }) else {
+        return 0;
+    };
+    u8::from(n.prepared.iter().any(|p| {
+        p.disks
+            .iter()
+            .any(|x| x.nsd_id == d && x.state == tess_proto::ctl::disk_state::DOWN)
+    }))
+}
+
 /// [`tess_node_nsd_state`] of an NSD in no prepared file system.
 pub const TESS_STATE_UNKNOWN: u32 = 255;
 

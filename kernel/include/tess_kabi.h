@@ -2145,6 +2145,14 @@ uint32_t tess_node_nsd_state(const struct tess_node *n,
                              const uint8_t *nsd_id);
 
 /**
+ * Whether NSD `nsd_id` is down (§6.4) in some prepared file system.
+ *
+ * # Safety
+ * `n` must be live; `nsd_id` readable for 16 bytes.
+ */
+uint8_t tess_node_nsd_down(const struct tess_node *n, const uint8_t *nsd_id);
+
+/**
  * Decode a `POOL` request: its path (NUL-terminated) into `path`.
  *
  * # Safety
