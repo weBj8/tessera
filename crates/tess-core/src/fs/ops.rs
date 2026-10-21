@@ -198,6 +198,8 @@ pub struct Fs {
     pub(super) miss: alloc::boxed::Box<super::missed::MissState>,
     /// The journal was replayed (recovery handle).
     replayed: bool,
+    /// The disks whose free space was last counted (at mount or a reload).
+    free_counted: Option<Vec<(u32, u64)>>,
     /// Bad metadata copies rewritten from a good one (§12.3).
     pub heals: u64,
     /// Write intent state (§12.4a). Boxed: `Fs` is built on the kernel
@@ -337,6 +339,7 @@ impl Fs {
             miss: alloc::boxed::Box::default(),
             miss_forgot: false,
             replayed: false,
+            free_counted: None,
             heals: 0,
             intent: alloc::boxed::Box::default(),
             merged: alloc::collections::BTreeMap::new(),
@@ -686,6 +689,7 @@ impl Fs {
                         self.cache.drop_clean();
                     }
                     self.alloc.free_blocks = r?;
+                    self.free_counted = Some(self.taking_disks());
                 }
                 Stage::Ready | Stage::Recovered => return Ok(()),
                 Stage::Unmounted => return Err(FsError::Stale),
@@ -3152,7 +3156,18 @@ impl Fs {
         // Snapshots may have come or gone.
         self.load_snaps()?;
         // Free space of the disks that take blocks: a statistic, read
-        // without tokens.
+        // without tokens, counted again only when the disks that take
+        // blocks changed. Counting on every return of the barrier read
+        // every allocation map block each time: a repair, which takes the
+        // barrier every few seconds, left the other nodes rereading the
+        // maps under their mount lock (chaos: a repair stalled for an
+        // hour, the nodes' revokes waiting on the lock).
+        // (Compared with the set last counted: a retried reload has the
+        // new tables already.)
+        let takes = self.taking_disks();
+        if self.free_counted.as_ref() == Some(&takes) {
+            return Ok(());
+        }
         let locking = core::mem::replace(&mut self.locks.enabled, false);
         let r = self.run(|c| c.count_free());
         self.locks.enabled = locking;
@@ -3160,7 +3175,22 @@ impl Fs {
             self.cache.drop_clean();
         }
         self.alloc.free_blocks = r?;
+        self.free_counted = Some(takes);
         Ok(())
+    }
+
+    /// The disks that take new blocks, as the free space counts them.
+    fn taking_disks(&self) -> Vec<(u32, u64)> {
+        self.geo
+            .as_ref()
+            .map(|g| {
+                g.disks
+                    .iter()
+                    .filter(|d| d.status == tess_format::desc::DiskStatus::Ready)
+                    .map(|d| (d.index, d.n_blocks))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Drop the cached descriptor and table blocks.

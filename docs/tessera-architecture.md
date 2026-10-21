@@ -573,7 +573,7 @@ Per file system the server keeps, per key, its holders with their modes and gran
 - A node allocates blocks only from regions whose `AllocRegion` token it holds in `XW`. It starts from a region derived from its node id and moves on when one is full, so nodes allocate from different regions and rarely conflict.
 - Owning a region means the node caches its segments, changes them in memory, journals them in its own commits and writes them home with its commits.
 - Inodes are allocated the same way from `InoRegion` blocks of the inode allocation map, searching from the last inode this node took there; a full region is skipped by its header count.
-- Free space for `statfs` is counted from the maps at mount and kept up to date with the node's own allocations and frees; other nodes' changes are seen when a region is read again.
+- Free space for `statfs` is counted from the maps at mount, and again when the disks that take new blocks change (a disk added, emptied or removed), and kept up to date with the node's own allocations and frees; other nodes' changes are seen when a region is read again. It is not counted again on every return of the barrier token: a repair takes the barrier every few seconds, and recounting read every allocation map block each time.
 
 ### 10.2 Placement
 
