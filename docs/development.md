@@ -85,6 +85,12 @@ that catches stack frames over the limit. Check its exit status rather than
 grepping its output: frame-limit failures contain neither "error" nor
 "warning".
 
+For editors and clangd, `kernel/scripts/compdb.sh` writes
+`compile_commands.json` from the compile commands of the last `kbuild` and
+copies that kernel's headers to `target/kheaders/` (once per kernel
+release). `.clangd` drops the gcc-only flags. Run it again after the VM
+kernel changes or a C file is added.
+
 ## Unit tests
 
 `cargo test --workspace` runs in about a minute; nothing needs root, a kernel

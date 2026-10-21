@@ -1,0 +1,6 @@
+[default.extend-identifiers]
+# `nd`: a new disk (NewDisk) in tess-core.
+nd = "nd"
+
+[default.extend-words]
+nd = "nd"

@@ -1,0 +1,40 @@
+# clangd for the kernel module's C (compile_commands.json from
+# kernel/scripts/compdb.sh). Kbuild compiles with gcc: drop the flags
+# clang does not know, and check like the kernel's clang builds do.
+CompileFlags:
+  Remove:
+    - -mindirect-branch=*
+    - -mindirect-branch-register
+    - -mindirect-branch-cs-prefix
+    - -mfunction-return=*
+    - -mharden-sls=*
+    - -mrecord-mcount
+    - -mskip-rax-setup
+    - -mpreferred-stack-boundary=*
+    - -mstack-protector-guard-*
+    - -falign-jumps=*
+    - -falign-loops=*
+    - -fno-allow-store-data-races
+    - -fconserve-stack
+    - -fzero-init-padding-bits=*
+    - -fdiagnostics-show-context=*
+    - -fmin-function-alignment=*
+    - -fno-stack-clash-protection
+    - -fno-delete-null-pointer-checks
+    - -fpatchable-function-entry=*
+    - -Wimplicit-fallthrough=*
+    - -Wno-unterminated-string-initialization
+    - -Wno-alloc-size-larger-than
+    - -Wno-dangling-pointer
+    - -Wno-stringop-overflow
+    - -Wvla-larger-than=*
+    - -Wframe-larger-than=*
+    - -Wcast-function-type
+    - -fms-extensions
+    - -pg
+  Add:
+    - -Wno-unknown-warning-option
+    - -Wno-gnu-variable-sized-type-not-at-end
+    - -Wno-address-of-packed-member
+    - -fms-extensions
+    - -Wno-microsoft-anon-tag

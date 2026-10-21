@@ -14,3 +14,4 @@
 /kernel/modules.order
 /kernel/libtess_kabi.a
 tests/vm/run-*.sh
+/compile_commands.json
