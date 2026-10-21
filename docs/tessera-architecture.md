@@ -769,7 +769,12 @@ GPFS `mmrestripefs --check-conflicting-replicas` and `mmrestripefile -c`. On a n
 - its metadata blocks (extended attribute block, indirect blocks, the blocks of directories, symlinks and system files) under the barrier, at most about 5 seconds per turn;
 - a regular file's data blocks under its range token, with its own dirty pages written back.
 
-Every readable copy (fresh, disk up) is read and compared with the first. Differences and unreadable copies are logged with inode, block and disks and counted; `--repair` rewrites them from a reference: for metadata, the copy whose checksum holds and whose version (§7.3) is newest; for data, the first readable copy (GPFS lets the file's owner choose; a difference in data means a disk fault, since copies that missed writes are marked stale).
+Every readable copy (fresh, disk up) is read and compared with the first. Differences and unreadable copies are logged with inode, block, disks and versions, and counted. `--repair` rewrites them from a reference copy:
+
+- **Metadata**: the copy whose checksum holds and whose version (§7.3) is newest. Tessera chooses it online, where GPFS needs an offline `mmfsck -m`: the block versions tell a stale copy from a current one.
+- **Data** has no checksum, so Tessera can't tell which copy is right, and, as in GPFS, the operator chooses: `--exclude NSD[,NSD…]` (GPFS `diskReadExclusionList`) names the disks whose copies are not to be trusted, and the reference is the first readable copy on another disk. Without `--exclude`, differing data copies are reported and left as they are. A copy that can't be read is rewritten from the readable ones when those agree.
+
+A difference in data means a disk fault or a bug, since copies that missed writes are marked stale and never compared. The repair of a corrupt data copy is therefore: compare, read the reported files to check which disk is wrong, then compare again with `--repair --exclude` that disk.
 
 ### 12.9 Losing a disk for good
 
@@ -1037,7 +1042,7 @@ One CLI, `tess`, talking to the local `tesserad` (root only). Every command corr
 | `fs restripe [--replicate]`, `fs migrate` | `mmrestripefs -b`, `-r`, `-p` | restripe |
 | `fs set-copies [--meta]`, `file set-copies`, `file copies` | `mmchfs -r/-m` + `mmrestripefs -R`, `mmchattr -r`, `mmlsattr` | replication |
 | `fs set-read-replica` | `mmchconfig readReplicaPolicy` | read copy |
-| `fs scrub [--repair]` | `mmrestripefs --check-conflicting-replicas` | replica compare |
+| `fs scrub [--repair [--exclude NSD,…]]` | `mmrestripefs --check-conflicting-replicas`, `diskReadExclusionList` + `mmrestripefile -c` | replica compare and repair |
 | `fs fsck [--repair]` | `mmfsck` (offline) | consistency check |
 | `pool list`, `file pool`, `file migrate` | `mmlspool`, `mmlsattr`, `mmchattr -P` | pools |
 | `policy set`, `show`, `run` | `mmchpolicy`, `mmlspolicy`, `mmapplypolicy` | policy |
