@@ -166,6 +166,9 @@ pub struct Cache {
     /// self-heal): the copies, and how many were tried. The read of a
     /// unit here goes to copy `tried - 1` (0: `loc` itself) alone.
     pub retry: BTreeMap<Loc, (u8, Alts)>,
+    /// Copies found bad and rewritten from the good one read after them
+    /// (§12.3 self-heal): queued by the embedder after the operation.
+    pub heal: Vec<(Loc, Vec<u8>)>,
     /// Reads requested by failed operations: loc → length.
     wanted: BTreeMap<Loc, u32>,
     /// Version clock of metadata blocks (`BlockHeader::lsn`, §7.9): the
@@ -201,6 +204,7 @@ impl Cache {
             units: BTreeMap::new(),
             alts: BTreeMap::new(),
             retry: BTreeMap::new(),
+            heal: Vec::new(),
             vclock: 0,
             trace: false,
             events: Vec::new(),
@@ -637,6 +641,28 @@ impl Cache {
         self.forget(loc);
         let _ = self.want(loc, len);
         true
+    }
+
+    /// The unit at `loc` (`len` bytes) passed its check after copies
+    /// before it failed theirs ([`Cache::retry_copy`]): those copies, on
+    /// disks not in `skip`, are rewritten with it (§12.3).
+    #[inline(never)]
+    pub fn healed(&mut self, loc: Loc, len: usize, skip: &dyn Fn(u32) -> bool) {
+        let Some((tried, alt)) = self.retry.remove(&loc) else {
+            return;
+        };
+        let Some(good) = self.units.get(&loc).map(|u| u.data.clone()) else {
+            return;
+        };
+        if good.len() != len {
+            return;
+        }
+        let copies: Vec<Loc> = core::iter::once(loc).chain(alt.iter().copied()).collect();
+        for c in copies.iter().take(usize::from(tried).saturating_sub(1)) {
+            if !skip(c.disk) {
+                self.heal.push((*c, good.clone()));
+            }
+        }
     }
 
     /// The copy the next read of `loc` goes to, if it is being read copy

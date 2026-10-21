@@ -308,7 +308,8 @@ impl Ctx<'_> {
             Ok(r) => {
                 self.cache.set_verified(src);
                 if !self.cache.retry.is_empty() {
-                    self.cache.retry.remove(&src);
+                    let down = &self.alloc.down;
+                    self.cache.healed(src, bs, &|d| down.contains(&d));
                 }
                 Ok(r)
             }
@@ -555,7 +556,9 @@ impl Ctx<'_> {
             Ok(Some(d)) if !d.is_free() => {
                 if !self.cache.retry.is_empty() && self.view.is_none() {
                     let (loc, _) = self.inode_loc(ino)?;
-                    self.cache.retry.remove(&loc);
+                    let sub = self.geo.sub_size() as usize;
+                    let down = &self.alloc.down;
+                    self.cache.healed(loc, sub, &|d| down.contains(&d));
                 }
                 Ok(d)
             }

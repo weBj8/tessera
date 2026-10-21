@@ -3351,11 +3351,12 @@ fn add_a_disk_after_removing_one() {
     assert!(r.clean(), "{:?}", r.problems);
 }
 
-/// Self-heal of metadata reads (§12.7): a disk whose contents are garbage
+/// Self-heal of metadata reads (§12.3): a disk whose contents are garbage
 /// while it still counts as up (wiped or replaced before it was declared
 /// down) fails the checks of the blocks read from it; each is read again
 /// from its other copies, so with two copies of metadata everything is
-/// still found.
+/// still found, and the bad copies read are rewritten with the good ones:
+/// a remount reading the wiped disk first finds them intact.
 #[test]
 fn a_wiped_disk_still_up_is_read_around() {
     let mut d = Disks::new(&[96 * MB, 96 * MB, 96 * MB]);
@@ -3390,6 +3391,20 @@ fn a_wiped_disk_still_up_is_read_around() {
             "f{i:03}"
         );
     }
+    assert!(fs.heals > 0);
+    // Healed: the directory's copy on the wiped disk holds it again.
+    let p = drive(&mut fs, &mut d, |x| x.debug_block_copies(dir)).unwrap()[0];
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    let bs = 64 * 1024;
+    let mut copies = Vec::new();
+    for (_, a) in p.replicas() {
+        let off = d.labels[a.disk as usize - 1].data_start as usize + (a.sub as usize) * 2048;
+        copies.push(d.data[a.disk as usize - 1][off..off + bs].to_vec());
+    }
+    assert!(
+        copies.windows(2).all(|w| w[0] == w[1]),
+        "copies differ after the heal"
+    );
 }
 
 /// Replica compare (§18.5, GPFS `mmrestripefs --check-conflicting-

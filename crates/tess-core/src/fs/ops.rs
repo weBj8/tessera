@@ -175,9 +175,12 @@ pub struct Fs {
     /// Copies that missed a write, marked stale before the next commit.
     missed: Vec<(u64, u64, Loc)>,
     /// Missed-update list state (§12.4).
-    pub(super) miss: super::missed::MissState,
+    /// Boxed: `Fs` is built on the kernel stack (2 KiB frames).
+    pub(super) miss: alloc::boxed::Box<super::missed::MissState>,
     /// The journal was replayed (recovery handle).
     replayed: bool,
+    /// Bad metadata copies rewritten from a good one (§12.3).
+    pub heals: u64,
     /// Other slots' list blocks were dropped from the cache for the
     /// repair scope being loaded (kept across its `Need` retries).
     pub(super) miss_forgot: bool,
@@ -309,9 +312,10 @@ impl Fs {
             io_owner: alloc::collections::BTreeMap::new(),
             cur_owner: None,
             missed: Vec::new(),
-            miss: super::missed::MissState::default(),
+            miss: alloc::boxed::Box::default(),
             miss_forgot: false,
             replayed: false,
+            heals: 0,
             merged: alloc::collections::BTreeMap::new(),
             redirect: alloc::collections::BTreeMap::new(),
             fsck_memo: None,
@@ -1218,6 +1222,30 @@ impl Fs {
     // Out of line: callers that run many operations (fsck) would add
     // every instance's frame to their own (kernel frame limit).
     #[inline(never)]
+    /// Record this commit's misses in this slot's list (§12.4). Out of
+    /// line: `sync` is inlined into callers (kernel stack frames).
+    #[inline(never)]
+    fn miss_commit(&mut self) -> Result<(), FsError> {
+        self.miss_dirty();
+        self.miss_flush()?;
+        self.miss_dirty();
+        Ok(())
+    }
+
+    /// Queue the rewrites of bad metadata copies (§12.3). Out of line:
+    /// `run` is inlined into many callers (kernel stack frames).
+    #[inline(never)]
+    fn queue_heals(&mut self) {
+        for (loc, data) in core::mem::take(&mut self.cache.heal) {
+            self.heals += 1;
+            self.queue.push_back(IoReq::Write {
+                loc,
+                data,
+                alt: Alts::NONE,
+            });
+        }
+    }
+
     /// [`Fs::run`] for work that must not commit first (it runs inside
     /// a commit: the missed-update list).
     pub(super) fn run_untracked<R>(
@@ -1271,6 +1299,9 @@ impl Fs {
         Ok(())
     }
 
+    // Never inlined: each caller would carry its whole frame (Ctx, the
+    // transaction's effects) next to its own, past the kernel's 2 KiB.
+    #[inline(never)]
     pub(super) fn run<R>(
         &mut self,
         f: impl FnOnce(&mut Ctx<'_>) -> Result<R, FsError>,
@@ -1339,6 +1370,11 @@ impl Fs {
         };
         let mut r = f(&mut c).and_then(|v| c.snap_flush().map(|()| v));
         let tx = c.tx;
+        // Bad copies found and read past are rewritten with the good one
+        // (§12.3), whatever became of the operation.
+        if !self.cache.heal.is_empty() {
+            self.queue_heals();
+        }
         // Read-only after an I/O error: what would change something fails.
         if read_only && r.is_ok() && !tx.is_empty() {
             r = Err(FsError::ReadOnly);
@@ -2665,9 +2701,9 @@ impl Fs {
             self.cache.qpending.clear();
         }
         // Misses go on this slot's list in this commit (§12.4).
-        self.miss_dirty();
-        self.miss_flush()?;
-        self.miss_dirty();
+        if !self.alloc.down.is_empty() || !self.miss.pending.is_empty() {
+            self.miss_commit()?;
+        }
         if self.cache.dirty_bytes() == 0 {
             return Ok(());
         }
