@@ -1195,6 +1195,12 @@ copies() {
 	log "c1 back: its copies are repaired from c2"
 	vm "${VMS[0]}" "tess nsd start c1" | tee "$LOGS/copies.repair"
 	grep -q 'repaired c1 in fs5' "$LOGS/copies.repair"
+	# Missed-update lists (§12.4): the repair visits only the 40 files
+	# written meanwhile and a few system files, not every inode.
+	local visited
+	visited=$(grep -o 'Done, [0-9]* chunks, [0-9]* inodes' "$LOGS/copies.repair" | tail -n 1 | awk '{print $4}')
+	log "the repair visited $visited inodes"
+	[ "$visited" -le 45 ] || { log "FAIL: the repair visited $visited inodes, not only those that missed writes"; return 1; }
 	log "stopping c0, then c2: everything reads from the repaired c1 and the other"
 	for c in c0 c2; do
 		vm "${VMS[1]}" "tess nsd stop $c"
