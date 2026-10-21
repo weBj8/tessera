@@ -3986,23 +3986,42 @@ pub unsafe extern "C" fn tess_scrub_parse(
     name: *mut u8,
     cap: usize,
     name_len: *mut usize,
-    repair: *mut bool,
+    req: *mut tess_scrub_req,
 ) -> i32 {
     // SAFETY: caller contract.
     let Ok(r) = tess_proto::ctl::Scrub::from_slice(unsafe { slice(blob, len) }) else {
         return TESS_EINVAL;
     };
     let n = &r.fs_name.0;
-    if n.len() > cap || name.is_null() {
+    // SAFETY: caller contract.
+    let Some(q) = (unsafe { req.as_mut() }) else {
         return TESS_EINVAL;
+    };
+    if n.len() > cap || name.is_null() || r.exclude.len() > q.exclude.len() {
+        return TESS_EINVAL;
+    }
+    q.repair = r.repair;
+    q.n_exclude = r.exclude.len() as u32;
+    for (s, d) in q.exclude.iter_mut().zip(r.exclude.iter()) {
+        *s = *d;
     }
     // SAFETY: caller contract.
     unsafe {
         core::ptr::copy_nonoverlapping(n.as_ptr(), name, n.len());
         put(name_len, n.len());
-        put(repair, r.repair);
     }
     0
+}
+
+/// A `SCRUB` request for the C side (§12.8).
+#[repr(C)]
+#[allow(non_camel_case_types)]
+#[derive(Default)]
+pub struct tess_scrub_req {
+    pub repair: bool,
+    pub n_exclude: u32,
+    /// Disks whose data copies are never the reference of a repair.
+    pub exclude: [u32; 16],
 }
 
 /// Scrub counters (bytes), for the C side.

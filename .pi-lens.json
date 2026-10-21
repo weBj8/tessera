@@ -1,0 +1,10 @@
+{
+  "rules": {
+    "no-reserved-identifiers": {
+      "ignorePaths": ["kernel/**"]
+    },
+    "no-stdlib-name-as-id": {
+      "ignorePaths": ["kernel/**"]
+    }
+  }
+}

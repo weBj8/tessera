@@ -516,7 +516,11 @@ pub struct DiskEntry {
     /// Topology vector; `[fg, 0, 0]` for a flat failure group.
     pub fg: [u32; 3],
     pub size_sub: u64,
-    pub mul_ino: u64,
+    /// Repair generations (§12.4): the last one started in the high 32
+    /// bits, the last one completed in the low 32. A missed-update entry
+    /// for this disk is current while its generation is at least the
+    /// completed one.
+    pub repair_gen: u64,
     pub added_gen: u64,
 }
 
@@ -534,7 +538,7 @@ impl Fixed for DiskEntry {
             w.u32(*f)?;
         }
         w.u64(self.size_sub)?;
-        w.u64(self.mul_ino)?;
+        w.u64(self.repair_gen)?;
         w.u64(self.added_gen)?;
         w.zeros(4)
     }
@@ -555,7 +559,7 @@ impl Fixed for DiskEntry {
             status,
             fg,
             size_sub: r.u64()?,
-            mul_ino: r.u64()?,
+            repair_gen: r.u64()?,
             added_gen: r.u64()?,
         };
         r.zeros(4)?;

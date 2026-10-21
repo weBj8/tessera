@@ -276,7 +276,7 @@ fn disk_entry_roundtrip() {
         status: DiskStatus::Ready,
         fg: [2, 0, 0],
         size_sub: 1 << 20,
-        mul_ino: 0,
+        repair_gen: 0,
         added_gen: 1,
     };
     let mut b = [0u8; 64];

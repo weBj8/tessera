@@ -1825,16 +1825,29 @@ const struct file_operations tess_file_fops = {
 
 /*
  * Read every copy of item `it` and compare them with the first one that
- * reads. With `repair`, differing or unreadable copies are rewritten from
- * a reference copy: for metadata the newest version (§7.3) whose checksum
- * holds, for data the first copy that reads (GPFS lets the file's owner
- * choose; data copies that missed a write are marked stale and never
- * compared, so a difference here is a disk fault or a bug).
+ * reads. With `req->repair`, differing or unreadable copies are rewritten
+ * from a reference copy (§12.8): for metadata the newest version (§7.3)
+ * whose checksum holds; for data, which has nothing to tell a good copy
+ * from a bad one, the first readable copy on a disk the operator did not
+ * exclude (GPFS diskReadExclusionList). Without exclusions differing data
+ * is only reported; unreadable data copies are rewritten when the
+ * readable ones agree.
  */
+static bool scrub_excluded(const struct tess_scrub_req *req, u32 disk)
+{
+	u32 i;
+
+	for (i = 0; i < req->n_exclude && i < ARRAY_SIZE(req->exclude); i++)
+		if (req->exclude[i] == disk)
+			return true;
+	return false;
+}
+
 static int scrub_item(struct tess_sb *s, const struct tess_replica_item *it,
-		      bool repair, void *ref, void *buf,
+		      const struct tess_scrub_req *req, void *ref, void *buf,
 		      struct tess_scrub_stats *st)
 {
+	bool differ = false;
 	bool ok[3] = { }, same[3] = { }, bad_crc[3] = { };
 	u64 ver[3] = { };
 	int i, r = -1, good = -1, err;
@@ -1871,13 +1884,14 @@ static int scrub_item(struct tess_sb *s, const struct tess_replica_item *it,
 	for (i = 0; i < it->n; i++) {
 		if (!ok[i] || same[i])
 			continue;
+		differ = true;
 		st->mismatches += len;
 		pr_warn("tessera: scrub: inode %llu block %lld: copy %d (disk %u at %llu, version %llu) differs from copy %d (disk %u at %llu, version %llu)%s\n",
 			it->ino, (long long)it->logical, i, it->c[i].disk,
 			it->c[i].off, ver[i], r, it->c[r].disk, it->c[r].off,
 			ver[r], it->meta ? " (metadata)" : "");
 	}
-	if (!repair || r < 0)
+	if (!req->repair || r < 0)
 		return 0;
 	for (i = 0; i < it->n; i++)
 		if (!ok[i] || !same[i] || bad_crc[i])
@@ -1892,6 +1906,23 @@ static int scrub_item(struct tess_sb *s, const struct tess_replica_item *it,
 			return 0;
 		}
 		r = good;
+	} else if (differ) {
+		/* Data: only from a copy the operator trusts. */
+		if (!req->n_exclude) {
+			pr_warn("tessera: scrub: inode %llu block %lld: data copies differ; left as they are (repair with --exclude NSD naming the disk to distrust)\n",
+				it->ino, (long long)it->logical);
+			return 0;
+		}
+		for (r = -1, i = 0; i < it->n; i++)
+			if (ok[i] && !scrub_excluded(req, it->c[i].disk)) {
+				r = i;
+				break;
+			}
+		if (r < 0) {
+			pr_warn("tessera: scrub: inode %llu block %lld: every readable copy is on an excluded disk\n",
+				it->ino, (long long)it->logical);
+			return 0;
+		}
 	}
 	err = tess_disk_rw(s, it->c[r].disk, it->c[r].off, ref, len, false);
 	if (err)
@@ -1945,7 +1976,8 @@ static int scrub_items(struct tess_sb *s, u64 ino, bool meta, u64 from,
  * time; file data under the file's range token (writers write back and
  * wait).
  */
-int tess_scrub(struct tess_sb *s, bool repair, struct tess_scrub_stats *st)
+int tess_scrub(struct tess_sb *s, const struct tess_scrub_req *req,
+	       struct tess_scrub_stats *st)
 {
 	struct tess_replica_item *v;
 	u64 *inos, from = 1, next;
@@ -1988,7 +2020,7 @@ int tess_scrub(struct tess_sb *s, bool repair, struct tess_scrub_stats *st)
 				continue;
 			}
 			for (j = 0; !err && j < n; j++)
-				err = scrub_item(s, &v[j], repair, ref, buf, st);
+				err = scrub_item(s, &v[j], req, ref, buf, st);
 			/* Let the others go on now and then. */
 			if (!err && time_after(jiffies, until)) {
 				tess_meta_end(s);
@@ -2045,7 +2077,7 @@ int tess_scrub(struct tess_sb *s, bool repair, struct tess_scrub_stats *st)
 						  &n, &next);
 				tess_meta_end(s);
 				for (j = 0; !err && j < n; j++)
-					err = scrub_item(s, &v[j], repair, ref,
+					err = scrub_item(s, &v[j], req, ref,
 							 buf, st);
 				at = next;
 				cond_resched();

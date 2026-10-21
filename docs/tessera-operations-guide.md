@@ -192,7 +192,8 @@ Compare the copies of every block (GPFS `mmrestripefs
 
 ```sh
 tess fs scrub fs5             # reads every copy of every replicated block; exit status 1 on problems
-tess fs scrub fs5 --repair    # rewrites differing or unreadable copies
+tess fs scrub fs5 --repair    # metadata from its newest valid copy; unreadable copies from agreeing ones
+tess fs scrub fs5 --repair --exclude c1   # differing data copies too, from a copy not on c1
 ```
 
 Metadata is compared under the file system barrier (the other nodes commit

@@ -648,6 +648,18 @@ struct tess_pool_req {
 };
 
 /**
+ * A `SCRUB` request for the C side (§12.8).
+ */
+struct tess_scrub_req {
+  bool repair;
+  uint32_t n_exclude;
+  /**
+   * Disks whose data copies are never the reference of a repair.
+   */
+  uint32_t exclude[16];
+};
+
+/**
  * Scrub counters (bytes), for the C side.
  */
 struct tess_scrub_stats {
@@ -2192,7 +2204,7 @@ int32_t tess_scrub_parse(const uint8_t *blob,
                          uint8_t *name,
                          size_t cap,
                          size_t *name_len,
-                         bool *repair);
+                         struct tess_scrub_req *req);
 
 /**
  * Encode a `ScrubDone` reply; returns its length.

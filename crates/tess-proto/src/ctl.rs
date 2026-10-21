@@ -494,6 +494,10 @@ impl AddDisk {
 pub struct Scrub {
     pub fs_name: Bytes,
     pub repair: bool,
+    /// Disks (indices) whose data copies are not a repair's reference
+    /// (GPFS `diskReadExclusionList`, §12.8). Data mismatches are
+    /// repaired only with at least one.
+    pub exclude: Vec<u32>,
 }
 
 /// Reply to `SCRUB` (bytes).

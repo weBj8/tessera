@@ -302,3 +302,33 @@ impl Fixed for SnapshotEntry {
         })
     }
 }
+
+/// One entry of a missed-update list (§12.4): a copy on disk `disk` of
+/// a block of inode `ino` missed a write, recorded while the disk's
+/// repair generation was `rgen` (inode 0: every inode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct MissedEntry {
+    pub disk: u32,
+    pub rgen: u32,
+    pub ino: u64,
+}
+
+impl Fixed for MissedEntry {
+    const SIZE: usize = 16;
+
+    fn encode(&self, w: &mut Writer<'_>) -> Result<(), FormatError> {
+        w.u32(self.disk)?;
+        w.u32(self.rgen)?;
+        w.u64(self.ino)
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self, FormatError> {
+        let disk = r.u32()?;
+        let rgen = r.u32()?;
+        let ino = r.u64()?;
+        if disk == 0 {
+            return Err(FormatError::OutOfRange);
+        }
+        Ok(Self { disk, rgen, ino })
+    }
+}

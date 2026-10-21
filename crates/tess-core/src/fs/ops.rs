@@ -743,6 +743,7 @@ impl Fs {
                     pool: 0,
                     usage: tess_format::desc::DiskUsage::DataAndMetadata,
                     status: tess_format::desc::DiskStatus::Ready,
+                    rgen: 0,
                 })
                 .collect(),
             repl_meta: desc.def_repl_meta.max(1),
@@ -991,6 +992,7 @@ impl Fs {
                     pool: 0,
                     usage: e.usage,
                     status: tess_format::desc::DiskStatus::Suspended,
+                    rgen: 0,
                 });
             }
             let gd = geo.disks.get_mut(i).ok_or(FsError::Corrupt)?;
@@ -2786,7 +2788,7 @@ impl Fs {
     /// these writes and adds it to the configuration. Each step is
     /// skipped when done already, so a call interrupted by `Need` is
     /// simply repeated.
-    pub fn add_disk(&mut self, nd: &NewDisk, now: Ts) -> Result<(), FsError> {
+    pub fn add_disk(&mut self, new_disk: &NewDisk, now: Ts) -> Result<(), FsError> {
         use tess_format::desc::{DiskStatus, DiskUsage};
         self.ready()?;
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
@@ -2794,11 +2796,11 @@ impl Fs {
         let index = geo.disks.len() as u32 + 1;
         let why = if self.disks.len() as u32 + 1 != index {
             Some("the mount's disks and the disk table differ")
-        } else if nd.data_end <= nd.data_start {
+        } else if new_disk.data_end <= new_disk.data_start {
             Some("the disk has no data area")
-        } else if !geo.pools.iter().any(|p| p.id == nd.pool) {
+        } else if !geo.pools.iter().any(|p| p.id == new_disk.pool) {
             Some("no such pool")
-        } else if nd.pool != 0 && nd.usage != DiskUsage::DataOnly {
+        } else if new_disk.pool != 0 && new_disk.usage != DiskUsage::DataOnly {
             Some("a disk of a pool other than system holds data only")
         } else {
             None
@@ -2807,7 +2809,7 @@ impl Fs {
             self.why = w;
             return Err(FsError::Inval);
         }
-        let n_blocks = (nd.data_end - nd.data_start) / bs;
+        let n_blocks = (new_disk.data_end - new_disk.data_start) / bs;
         let reserve = super::mkfs::DESC_AREA.div_ceil(bs);
         if n_blocks <= reserve + 1 {
             self.why = "the disk is too small";
@@ -2818,16 +2820,17 @@ impl Fs {
         let mut g = geo.clone();
         g.disks.push(Disk {
             index,
-            data_start: nd.data_start,
+            data_start: new_disk.data_start,
             n_blocks,
-            fg: nd.fg,
-            pool: nd.pool,
-            usage: nd.usage,
+            fg: new_disk.fg,
+            pool: new_disk.pool,
+            usage: new_disk.usage,
             status: DiskStatus::Suspended,
+            rgen: 0,
         });
         let saved = self.geo.replace(g);
         self.adding = Some(index);
-        let r = self.add_disk_steps(index, nd, n_blocks, reserve, now);
+        let r = self.add_disk_steps(index, new_disk, n_blocks, reserve, now);
         self.adding = None;
         match r {
             Ok(()) => {
@@ -2840,8 +2843,8 @@ impl Fs {
                 }
                 self.disks.push(MountDisk {
                     index,
-                    nsd_id: nd.nsd_id,
-                    data_start: nd.data_start,
+                    nsd_id: new_disk.nsd_id,
+                    data_start: new_disk.data_start,
                 });
                 self.alloc.free_blocks += n_blocks - reserve;
                 Ok(())
@@ -2856,7 +2859,7 @@ impl Fs {
     fn add_disk_steps(
         &mut self,
         index: u32,
-        nd: &NewDisk,
+        new_disk: &NewDisk,
         n_blocks: u64,
         reserve: u64,
         _now: Ts,
@@ -2914,14 +2917,14 @@ impl Fs {
         }
         // 2. The disk table entry.
         let entry = DiskEntry {
-            nsd_id: nd.nsd_id,
-            pool: nd.pool,
-            usage: nd.usage,
+            nsd_id: new_disk.nsd_id,
+            pool: new_disk.pool,
+            usage: new_disk.usage,
             avail: DiskAvail::Up,
             status: DiskStatus::Ready,
-            fg: [nd.fg, 0, 0],
+            fg: [new_disk.fg, 0, 0],
             size_sub: n_blocks << geo.sub_shift,
-            mul_ino: 0,
+            repair_gen: 0,
             added_gen: 1,
         };
         let ta = self.desc.as_ref().ok_or(FsError::Stale)?.disk_table;

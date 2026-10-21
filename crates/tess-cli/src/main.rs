@@ -264,13 +264,19 @@ enum FsCmd {
     /// mounted; its disks keep their data until formatted again.
     Delete { name: String },
     /// Read every copy of every block of a file system mounted on this
-    /// node and compare them (§18.5, GPFS `mmrestripefs -c`); `--repair`
-    /// rewrites unreadable or differing copies from a good one. Exit
-    /// status 1 if problems remain.
+    /// node and compare them (§12.8, GPFS `mmrestripefs
+    /// --check-conflicting-replicas`). `--repair` rewrites metadata copies
+    /// from the newest valid one and unreadable copies from readable ones
+    /// that agree; differing data copies only with `--exclude` naming the
+    /// NSDs not to trust (GPFS `diskReadExclusionList`). Exit status 1 if
+    /// problems remain.
     Scrub {
         name: String,
         #[arg(long)]
         repair: bool,
+        /// NSDs whose data copies are not used to repair (comma-separated).
+        #[arg(long, value_delimiter = ',', requires = "repair")]
+        exclude: Vec<String>,
     },
     /// Add a disk to a file system (§18): `nsd@pool:usage` as
     /// for `create`. Run it on a node that mounts the file system (the
@@ -1446,10 +1452,30 @@ fn run(cli: Cli) -> Res {
                 r => return Err(format!("unexpected reply {r:?}").into()),
             }
         }
-        Cmd::Fs(FsCmd::Scrub { name, repair }) => {
+        Cmd::Fs(FsCmd::Scrub {
+            name,
+            repair,
+            exclude,
+        }) => {
+            let c = api.require()?;
+            let f = c
+                .filesystems
+                .iter()
+                .find(|f| f.name == name)
+                .ok_or("no such file system")?;
+            let mut idx = Vec::new();
+            for x in &exclude {
+                let i = f
+                    .nsds()
+                    .iter()
+                    .position(|n| n == x)
+                    .ok_or_else(|| format!("{x} is not a disk of {name}"))?;
+                idx.push(i as u32 + 1);
+            }
             let r = Module::open()?.scrub(&tess_proto::ctl::Scrub {
                 fs_name: tess_proto::wire::Bytes(name.into_bytes()),
                 repair,
+                exclude: idx,
             })?;
             println!(
                 "scrubbed {}: {} unreadable, {} differing between copies, {} repaired",

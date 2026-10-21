@@ -4,3 +4,5 @@ nd = "nd"
 
 [default.extend-words]
 nd = "nd"
+# `filp`: the kernel's name for a struct file pointer.
+filp = "filp"

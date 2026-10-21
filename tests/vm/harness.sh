@@ -1289,7 +1289,14 @@ copies() {
 		log "FAIL: the replica compare missed a corrupted copy"
 		return 1
 	fi
-	vm "${VMS[0]}" "tess fs scrub fs5 --repair" | tee -a "$LOGS/copies.scrub"
+	# Data copies have nothing to tell the good one: without --exclude a
+	# repair leaves them (GPFS: the owner chooses the reference, §12.8).
+	vm "${VMS[0]}" "tess fs scrub fs5 --repair" | tee -a "$LOGS/copies.scrub" || true
+	if vm "${VMS[0]}" "tess fs scrub fs5" | tee -a "$LOGS/copies.scrub" | grep -q ' 0.0 B differing'; then
+		log "FAIL: a repair without --exclude chose a data copy"
+		return 1
+	fi
+	vm "${VMS[0]}" "tess fs scrub fs5 --repair --exclude c$((disk - 1))" | tee -a "$LOGS/copies.scrub"
 	vm "${VMS[0]}" "tess fs scrub fs5" | tee -a "$LOGS/copies.scrub" | grep -q ' 0.0 B unreadable, 0.0 B differing'
 	for v in "${VMS[@]}"; do
 		[ "$(vm "$v" "echo 3 >/proc/sys/vm/drop_caches; ls $m/d | wc -l; cat $m/d/f* | sha256sum")" = "$(printf '40\n%s' "$sum")" ] ||

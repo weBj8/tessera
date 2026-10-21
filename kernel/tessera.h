@@ -513,7 +513,8 @@ static inline void tess_loc_shift(struct tess_loc *l, u64 delta)
 int tess_disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf, size_t len,
 		 bool write);
 int tess_disk_flush(struct tess_sb *s, u32 disk);
-int tess_scrub(struct tess_sb *s, bool repair, struct tess_scrub_stats *st);
+int tess_scrub(struct tess_sb *s, const struct tess_scrub_req *req,
+	       struct tess_scrub_stats *st);
 int tess_drain(struct tess_sb *s);	/* caller holds s->lock */
 
 /* vfs/super.c */

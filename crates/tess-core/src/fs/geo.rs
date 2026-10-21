@@ -82,6 +82,8 @@ pub struct Disk {
     /// New blocks go only to `Ready` disks (an emptying or removed disk
     /// keeps the blocks it has until they are moved).
     pub status: tess_format::desc::DiskStatus,
+    /// Repair generations (`DiskEntry::repair_gen`, §12.4).
+    pub rgen: u64,
 }
 
 impl Disk {
@@ -406,6 +408,7 @@ mod tests {
                     pool: (i % 2) as u16,
                     usage: tess_format::desc::DiskUsage::DataAndMetadata,
                     status: tess_format::desc::DiskStatus::Ready,
+                    rgen: 0,
                 })
                 .collect(),
             repl_meta: 1,

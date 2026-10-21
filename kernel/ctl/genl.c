@@ -41,10 +41,10 @@ enum {
 enum {
 	TESS_A_UNSPEC,
 	TESS_A_BLOB,
-	__TESS_A_MAX,
+	TESS_A_COUNT,
 };
 
-static const struct nla_policy tess_policy[__TESS_A_MAX] = {
+static const struct nla_policy tess_policy[TESS_A_COUNT] = {
 	[TESS_A_BLOB] = { .type = NLA_BINARY, .len = U16_MAX - NLA_HDRLEN },
 };
 
@@ -340,7 +340,7 @@ static int tess_scrub_cmd(struct sk_buff *skb, struct genl_info *info)
 	struct sk_buff *msg;
 	struct tess_sb *s;
 	size_t name_len;
-	bool repair;
+	struct tess_scrub_req req = { };
 	u8 out[64];
 	void *hdr;
 	int err, n;
@@ -348,13 +348,13 @@ static int tess_scrub_cmd(struct sk_buff *skb, struct genl_info *info)
 	if (!a)
 		return -EINVAL;
 	err = tess_scrub_parse(nla_data(a), nla_len(a), name, sizeof(name),
-			       &name_len, &repair);
+			       &name_len, &req);
 	if (err)
 		return err;
 	s = tess_mount_get_by_name(name, name_len);
 	if (!s)
 		return -ENOENT;	/* mount the file system here first */
-	err = tess_scrub(s, repair, &st);
+	err = tess_scrub(s, &req, &st);
 	tess_mount_put(s);
 	pr_info("tessera: scrub: %llu bytes, %llu unreadable, %llu differing, %llu repaired: %d\n",
 		st.scanned, st.read_errors, st.mismatches, st.repaired, err);
@@ -539,7 +539,7 @@ static int tess_pool_cmd(struct sk_buff *skb, struct genl_info *info)
 	struct tess_sb *s;
 	u8 out[64];
 	u32 pool = 0;
-	u64 blocks = 0, free = 0, moved = 0;
+	u64 blocks = 0, free_b = 0, moved = 0;
 	u32 copies = 1;
 	char *name;
 	void *hdr;
@@ -593,11 +593,11 @@ static int tess_pool_cmd(struct sk_buff *skb, struct genl_info *info)
 						    &copies));
 	if (!err)
 		err = TESS_RUN(s, tess_fs_pool_stats(s->fs, pool, &blocks,
-						     &free));
+						     &free_b));
 	tess_meta_end(s);
 	if (err)
 		goto put;
-	n = tess_pool_reply(pool, s->block_size, blocks, free, moved, copies,
+	n = tess_pool_reply(pool, s->block_size, blocks, free_b, moved, copies,
 			    out, sizeof(out));
 	if (n < 0) {
 		err = n;
@@ -957,7 +957,7 @@ static const struct genl_small_ops tess_ops[] = {
 static struct genl_family tess_family = {
 	.name = "tessera",
 	.version = TESS_GENL_VERSION,
-	.maxattr = __TESS_A_MAX - 1,
+	.maxattr = TESS_A_COUNT - 1,
 	.policy = tess_policy,
 	.module = THIS_MODULE,
 	/* Each command takes the locks it needs. Long commands (fsck,

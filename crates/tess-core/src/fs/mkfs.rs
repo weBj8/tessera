@@ -514,6 +514,7 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
                 pool: d.pool,
                 usage: d.usage,
                 status: DiskStatus::Ready,
+                rgen: 0,
             })
             .collect(),
         repl_meta: p.repl_meta,
@@ -779,7 +780,7 @@ fn sys_blocks(
             status: DiskStatus::Ready,
             fg: [d.fg, 0, 0],
             size_sub: g.n_blocks << p.sub_shift,
-            mul_ino: 0,
+            repair_gen: 0,
             added_gen: 1,
         })
         .collect();
