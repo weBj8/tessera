@@ -292,6 +292,8 @@ pub mod kind {
     pub const BLOCK_IMAGE: u8 = 70;
     /// A block image of a metadata block with other copies (§12).
     pub const BLOCK_IMAGE_COPIES: u8 = 71;
+    /// Blocks of a file with copies that writes may have in flight (§12.4a).
+    pub const WRITE_INTENT: u8 = 72;
     pub const ORPHAN_ADD: u8 = 80;
     pub const ORPHAN_DEL: u8 = 81;
     pub const CHECKPOINT: u8 = 90;
@@ -423,6 +425,13 @@ pub enum LogRecord<'a> {
         alt: [DiskAddr; 2],
         block_type: u16,
         image: &'a [u8],
+    },
+    /// Blocks `first..first + count` of `ino` (inode 0: every file) may
+    /// have writes in flight to their copies (§12.4a).
+    WriteIntent {
+        ino: u64,
+        first: u64,
+        count: u32,
     },
     OrphanAdd {
         fileset: u32,
@@ -734,6 +743,13 @@ impl<'a> LogRecord<'a> {
                     image: r.take(len)?,
                 }
             }
+            WRITE_INTENT => {
+                let ino = r.u64()?;
+                let first = r.u64()?;
+                let count = r.u32()?;
+                r.zeros(4)?;
+                Self::WriteIntent { ino, first, count }
+            }
             ORPHAN_ADD | ORPHAN_DEL => {
                 let fileset = r.u32()?;
                 r.zeros(4)?;
@@ -783,6 +799,7 @@ impl<'a> LogRecord<'a> {
             Self::QuotaDelta { .. } => QUOTA_DELTA,
             Self::BlockImage { .. } => BLOCK_IMAGE,
             Self::BlockImageCopies { .. } => BLOCK_IMAGE_COPIES,
+            Self::WriteIntent { .. } => WRITE_INTENT,
             Self::OrphanAdd { .. } => ORPHAN_ADD,
             Self::OrphanDel { .. } => ORPHAN_DEL,
             Self::Checkpoint { .. } => CHECKPOINT,
@@ -811,6 +828,7 @@ impl<'a> LogRecord<'a> {
             Self::QuotaDelta { .. } => 24,
             Self::BlockImage { image, .. } => 24 + image.len(),
             Self::BlockImageCopies { image, .. } => 48 + image.len(),
+            Self::WriteIntent { .. } => 24,
             Self::OrphanAdd { .. } | Self::OrphanDel { .. } => 16,
             Self::Checkpoint { .. } => 16,
         }
@@ -1030,6 +1048,12 @@ impl<'a> LogRecord<'a> {
                 w.zeros(2)?;
                 w.u32(u32::try_from(image.len()).map_err(|_| FormatError::OutOfRange)?)?;
                 w.bytes(image)?;
+            }
+            Self::WriteIntent { ino, first, count } => {
+                w.u64(*ino)?;
+                w.u64(*first)?;
+                w.u32(*count)?;
+                w.zeros(4)?;
             }
             Self::OrphanAdd { fileset, ino } | Self::OrphanDel { fileset, ino } => {
                 w.u32(*fileset)?;

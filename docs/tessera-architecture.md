@@ -435,7 +435,8 @@ struct DiskInode {               // 1 KiB record: fixed part + tail
 - The journal is a circular log of 4 KiB pages. A page header has `magic`, `slot`, `used`, `seq` (first LSN in the page), `wrap` (times the log wrapped), `flags` (`COMMIT` on the last page of a group), `tail_lsn` (first LSN of the page's group) and a CRC32C over the page.
 - Records are fragments `kind, flags (CONT, LAST), tx, lsn, body` padded to 8 bytes; a record may span pages but never a commit group.
 - **Commit groups** are physical: `TxBegin`, one `BlockImage` per changed metadata unit (a block, or one inode subblock), `TxEnd{n}`. A group is valid only if its `TxEnd` is present and counts its records. An image names the unit's other copies.
-- An empty group is a **checkpoint**: replaying a journal whose newest group is a checkpoint applies nothing (§8.2).
+- Every group also lists the node's open **write intents** (§12.4a): `WriteIntent{ino, first, count}` records, ranges of file blocks with copies that writes of this node may have in flight.
+- A group without images is a **checkpoint**: replaying a journal whose newest group is a checkpoint applies nothing (§8.2). Only the newest group's intents count.
 
 ---
 
@@ -737,8 +738,21 @@ When a write skips or fails a copy (its disk down or failing), the copy has miss
 - **Data**: the copy's `STALE` bit is set in the block pointer, in the commit that carries the write; the file's inode goes on the list.
 - **Metadata** has no stale bit: a commit puts on the list the owner of every unit it writes with a copy on a down disk (the inode whose directory, indirect, extended attribute, journal or system file block it is, from the block header; for inode records, the inode file). A copy that fails during the write is recorded in the next commit.
 - **Recovery** replays a failed node's journal (§15.1) with the same rule: images with a copy on a down disk put their owner on the failed slot's list.
-- **Unrecorded misses.** Data writes a failed node made that skipped a disk already down before it failed are not in its journal. The configuration marks such disks for a full repair, which visits every inode.
+- **Failed nodes.** Data writes a failed node had in flight, or made past a down disk without committing the stale bit, are covered by its write intents (§12.4a): recovery puts their inodes on the failed slot's list.
 - **Lists.** The last four blocks of each journal file hold the slot's list, metadata blocks of entries `(disk, repair generation, inode)`; only the slot's node writes them (a recovering node, while it holds the slot), as part of its commits. An entry is current while its disk's repair generation in the disk table equals the entry's; a completed repair raises the disk's generation, which retires every entry for it at once. A node drops retired entries from its list as it writes it. When a slot's list is full, it records one entry with inode 0 for the disk: the next repair of that disk visits every inode.
+
+### 12.4a Write intents
+
+A data write goes to every copy of the block at once. A node that fails during it can leave the copies different: some new, some old, and nothing records which. GPFS protects replica writes with its journal, so after a node failure log recovery alone makes the replicas consistent (*Problem Determination Guide*, "Replica mismatches"; `mmchconfig dataDiskCacheProtectionMethod`). Tessera does the same with write intents:
+
+- **Before** a node writes a block that has more than one copy, the block's range (the block's 64 blocks, aligned) is in a write intent durable in its journal: if it is not yet, the node writes a group holding its intents (a checkpoint group, one log page and a flush) before the data. A block written into unwritten space needs none: it stays unwritten, a hole to readers, until a commit after the write marks it written.
+- **Every group** the node writes lists all its open intents, so the newest group always has them.
+- **Retirement.** An intent stays open while writes mapped under it may be in flight. The node counts data writes in flight per epoch (counted when mapped, under the mount lock); the periodic sync, finding no write of the previous epoch in flight, closes the intents last used before the current epoch and starts a new one. A closed intent leaves with the next group. A file being written keeps its intents open, so a stream of writes costs one intent group per 4 MiB range, not one per write.
+- **Bound.** At most 1024 intents are open; past that the node lists one intent for inode 0, "every file".
+- **Recovery** (§15.1) reads the intents of the failed node's newest group, after the replay:
+  - their inodes go on the failed slot's missed-update list for every disk that is down (inode 0: an entry that makes the next repair visit every inode), so the disk's repair covers the writes it missed. No stale bit is set (a recovering node changes no metadata: it holds no token of those files); the repair rewrites every copy on the disk of each inode it visits;
+  - for every block in an intent's range with copies on disks that are up, the first fresh copy on an up disk is copied over the others, which makes them agree again. The write was never acknowledged, so either content is right as long as all copies have it. A recovering node (the token server of the failed node's tokens) does this only for files whose range token the failed node held in `XW` in its table: nobody gets those before the recovery is done. A file it had given up has no write in flight (a range revoke writes the file's pages back first), and another node may be writing it now.
+  - A node replaying its own journal at mount has no tokens to be sure nobody writes: on a shared mount it lists the inodes for down disks and leaves the copies on up disks. These, and intents for inode 0, are logged as unresolved; `tess fs scrub` finds copies left different.
 
 ### 12.5 Read replica policy
 
@@ -754,9 +768,9 @@ When a write skips or fails a copy (its disk down or failing), the copy has miss
 
 1. The NSD goes `recovering`: every node writes to it, nobody reads from it.
 2. `tess` waits until every node runs the new configuration epoch, then raises the disk's started repair generation (misses recorded from then on carry it).
-3. A `REPAIR` job (§18.2) collects, under the barrier, the inodes of every slot's list with a current entry for the disk (every inode if one entry is for inode 0, or if the disk is marked for a full repair) and visits them:
+3. A `REPAIR` job (§18.2) collects, under the barrier, the inodes of every slot's list with a current entry for the disk (every inode if one entry is for inode 0) and visits them:
    - metadata first, under the barrier, at most about 10 seconds per turn: every copy on the disk of the inode's metadata blocks is rewritten from a fresh copy (the newest version, §7.3), and blocks with fewer than the configured copies get the missing ones;
-   - then data, under the file's range token: each stale copy on the disk is rewritten from a fresh copy and its bit cleared; blocks that lack copies get them.
+   - then data, under the file's range token: every copy on the disk is rewritten from a fresh copy (copies that missed a write are not all marked stale, §12.4a) and stale bits are cleared; blocks that lack copies get them.
 4. If the disk went down again during the repair (a write to it failed), `tess nsd start` reports it and leaves it down, its entries all current. Else it sets the completed repair generation to the started one, retiring every entry recorded before the repair began, and sets the NSD `up`. Entries recorded during the repair (only a write that failed on the recovering disk makes one, and that declares the disk down again) stay current for its next repair.
 
 Repair time is proportional to what changed while the disk was down.
@@ -842,7 +856,7 @@ Peers ping every `ping_ms` (default 1 s) while idle, redial a lost peer every `p
 
 GPFS keeps its configuration in the CCR on the quorum nodes. Tessera keeps it in a Raft group (`tess-raft`, driven by `tesserad`) over the quorum nodes:
 
-- The state is one document: cluster id, name and key fingerprint, nodes (name, id, data address, quorum flag, down flag, incarnation), NSDs (name, id, server, device, failure group, availability, full repair), file systems (name, id, log slots, token server, disks, pools, default pool, policy, removed disks, copy counts, read replica policy), parameters, jobs, and the epoch.
+- The state is one document: cluster id, name and key fingerprint, nodes (name, id, data address, quorum flag, down flag, incarnation), NSDs (name, id, server, device, failure group, availability), file systems (name, id, log slots, token server, disks, pools, default pool, policy, removed disks, copy counts, read replica policy), parameters, jobs, and the epoch.
 - A change is a compare-and-set on the epoch: `tess` reads the document, changes it and sends it with the epoch it read; the leader commits it only if the epoch still matches, then raises the epoch. Concurrent commands never lose updates.
 - Reads go to the leader, which answers when it can prove it is still the leader.
 - Raft log, hard state and snapshots are files under `/var/lib/tessera/raft`, each write fsynced before dependent messages go out. Daemons talk over the admin port (data address, port 1192), authenticated by the cluster key.
@@ -900,7 +914,7 @@ When a view drops a node, or a node comes back with a new incarnation or boot id
 
 1. Puts the node into recovery for that file system: acquires that conflict with its tokens, and acquires from the node itself, get `Recovering`; the requesters retry for up to 3 minutes. Tokens other nodes already hold keep working.
 2. Waits for the lease rule (§14.4); a node that rebooted can't write any more and needs no wait.
-3. Opens a recovery handle on the node's log slot, replays its journal (§8.4), records on the slot's missed-update list the owners of images that skipped a down disk (§12.4), and writes a checkpoint.
+3. Opens a recovery handle on the node's log slot, replays its journal (§8.4), records on the slot's missed-update list the owners of images that skipped a down disk (§12.4), resolves its write intents (§12.4a), and writes a checkpoint.
 4. Drops the node's tokens and POSIX locks; frees orphans whose last opener was that node.
 
 A failed replay is retried; while it keeps failing, the tokens stay held. A node never recovers its own slot: a node that comes back as a new incarnation drops the roles and the recoveries it had queued before; the cluster's current view decides who recovers whom.

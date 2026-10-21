@@ -985,6 +985,14 @@ chaos() {
 	# caches gone), then the copies must all be up and fsck clean.
 	vm "${VMS[0]}" "tess fs mount fs3 $m"
 	chaos_check full || return 1
+	# Every copy of every block agrees: writes in flight when a node died
+	# were made consistent by its recovery (write intents, §12.4a).
+	vm "${VMS[0]}" "tess fs scrub fs3" | tee "$LOGS/chaos.scrub"
+	if ! grep -q ' 0.0 B unreadable, 0.0 B differing' "$LOGS/chaos.scrub"; then
+		log "FAIL: block copies differ after the chaos rounds"
+		return 1
+	fi
+	vm "${VMS[0]}" "dmesg | grep 'write intents'" | tee "$LOGS/chaos.intents" || true
 	vm "${VMS[0]}" "umount $m"
 	vm "${VMS[0]}" "tess nsd list" | tee "$LOGS/chaos.nsds"
 	if awk 'NR > 1 && $4 != "up"' "$LOGS/chaos.nsds" | grep -q .; then

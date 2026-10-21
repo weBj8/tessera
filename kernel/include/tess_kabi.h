@@ -1393,6 +1393,26 @@ int32_t tess_fs_repair_meta(struct tess_fs *f,
                             bool *more);
 
 /**
+ * Write intents of a mount or recovery (§12.4a): `out[0]` open now,
+ * `[1]` intent groups written, `[2]` intents a replay found, `[3]` blocks
+ * whose copies it made agree, `[4]` 1 if some could not be resolved.
+ *
+ * # Safety
+ * `f` must be live; `out` writable for 5 values.
+ */
+void tess_fs_intent_stats(struct tess_fs *f, uint64_t *out);
+
+/**
+ * The data writes of every write epoch before the current one are done
+ * (§12.4a): close the write intents last used then. Returns the new
+ * epoch (0: none, nothing changed).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint32_t tess_fs_intent_rotate(struct tess_fs *f);
+
+/**
  * Load the inodes a repair of `disk` visits (§12.7, from the
  * missed-update lists); `*full`: every inode. Takes the barrier in `XW`.
  *

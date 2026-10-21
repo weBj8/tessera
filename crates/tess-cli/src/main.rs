@@ -494,9 +494,9 @@ fn repair_nsd(api: &Client, c: &ClusterConfig, name: &str) -> Res {
                 continue;
             }
             let t = std::time::Instant::now();
-            // The inodes on the missed-update lists (§12.4), unless a node
-            // failed while it was down (data writes it made may have
-            // missed the disk unrecorded): then every inode.
+            // The inodes on the missed-update lists (§12.4, write intents of
+            // failed nodes included, §12.4a); every inode only for a
+            // configuration marked so by an older version.
             let full = c.nsds.iter().any(|d| d.name == name && d.full_repair);
             let arg = (i as u32 + 1) | if full { tess_proto::ctl::REPAIR_ALL } else { 0 };
             let repair_gen = |st: u8| -> Res {

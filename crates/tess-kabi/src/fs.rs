@@ -110,6 +110,9 @@ pub struct tess_fs {
     reply: Vec<u8>,
     /// Set for a handle that adds its last disk.
     add: Option<AddJob>,
+    /// A recovery handle: files whose range token the failed node held in
+    /// XW (this node's token server table, §12.4a).
+    recover_files: alloc::collections::BTreeSet<u64>,
     /// POSIX locks this mount holds (node 0 = this node), reported to a
     /// new lock home (§11.9).
     plocks: tess_core::plock::PlockTable,
@@ -682,6 +685,7 @@ pub unsafe extern "C" fn tess_fs_open(
         report: None,
         reply: Vec::new(),
         add: None,
+        recover_files: alloc::collections::BTreeSet::new(),
     }))
 }
 
@@ -731,6 +735,18 @@ pub unsafe extern "C" fn tess_fs_open_recovery(
     };
     p.slot = slot as u16;
     let n_disks = p.n_disks() as usize;
+    // Files whose copies its writes may have left different (§12.4a):
+    // those whose range token it held in XW in this node's table (the
+    // recovering node is their token server; nobody gets them until the
+    // recovery is done). A file it gave up had its writes finished first.
+    let mut recover_files = alloc::collections::BTreeSet::new();
+    for (k, m) in n.svc.ts_held_by(&id, failed) {
+        if let tess_proto::types::TokenKey::Range { ino } = k
+            && m == tess_proto::types::Mode::Xw
+        {
+            recover_files.insert(ino);
+        }
+    }
     Box::into_raw(Box::new(tess_fs {
         fs: None,
         prep: p,
@@ -746,6 +762,7 @@ pub unsafe extern "C" fn tess_fs_open_recovery(
         report: None,
         reply: Vec::new(),
         add: None,
+        recover_files,
     }))
 }
 
@@ -783,6 +800,7 @@ pub unsafe extern "C" fn tess_fs_open_mkfs(blob: *const u8, len: usize) -> *mut 
         report: None,
         reply: Vec::new(),
         add: None,
+        recover_files: alloc::collections::BTreeSet::new(),
     }))
 }
 
@@ -815,6 +833,7 @@ pub unsafe extern "C" fn tess_fs_open_add_disk(blob: *const u8, len: usize) -> *
         errors_shutdown: false,
         report: None,
         reply: Vec::new(),
+        recover_files: alloc::collections::BTreeSet::new(),
         add: Some(AddJob {
             req,
             labels: alloc::vec![None; members],
@@ -1350,22 +1369,30 @@ pub unsafe extern "C" fn tess_fs_mount(f: *mut tess_fs, now: tess_ts) -> i32 {
                 data_start: s,
             });
         }
-        let p = &f.prep;
-        f.fs = Some(if f.recovery {
-            Fs::recovery(p.fs_id, p.slot, disks, RECOVERY_CACHE_BYTES)
-        } else {
-            Fs::new(p.fs_id, p.slot, p.node_pos, p.n_nodes, disks, CACHE_BYTES)
-        });
-        if let Some(x) = f.fs.as_mut() {
-            x.set_locking(f.locking);
-            x.set_ro_on_error(!f.errors_shutdown);
-            // tesserad validated the rules; a policy that fails to parse
-            // here places nothing.
-            x.set_policy(tess_core::policy::parse(&p.policy.0).unwrap_or_default());
-        }
+        open_core(f, disks);
         push_down(f);
     }
     result(f.fs().and_then(|x| x.mount(ts(now))), |_| ())
+}
+
+/// Create the core handle of `f` over `disks`. Out of line: `Fs` is built
+/// on the stack (kernel frame limit in `tess_fs_mount`).
+#[inline(never)]
+fn open_core(f: &mut tess_fs, disks: Vec<MountDisk>) {
+    let p = &f.prep;
+    f.fs = Some(if f.recovery {
+        Fs::recovery(p.fs_id, p.slot, disks, RECOVERY_CACHE_BYTES)
+    } else {
+        Fs::new(p.fs_id, p.slot, p.node_pos, p.n_nodes, disks, CACHE_BYTES)
+    });
+    if let Some(x) = f.fs.as_mut() {
+        x.set_locking(f.locking);
+        x.set_ro_on_error(!f.errors_shutdown);
+        // tesserad validated the rules; a policy that fails to parse
+        // here places nothing.
+        x.set_policy(tess_core::policy::parse(&p.policy.0).unwrap_or_default());
+        x.set_recover_files(core::mem::take(&mut f.recover_files));
+    }
 }
 
 /// File system block size (valid after mount).
@@ -1913,10 +1940,10 @@ fn move_sel(kind: u32, arg: u32) -> Option<tess_core::fs::MoveSel> {
         TESS_JOB_EMPTY_DISK => Some(MoveSel::OffDisk(arg)),
         TESS_JOB_MIGRATE => u16::try_from(arg).ok().map(MoveSel::Pool),
         TESS_JOB_REPLICATE => u8::try_from(arg).ok().map(MoveSel::Replicate),
-        TESS_JOB_REPAIR if arg & TESS_REPAIR_ALL != 0 => {
-            Some(MoveSel::RepairAll(arg & !TESS_REPAIR_ALL))
-        }
-        TESS_JOB_REPAIR => Some(MoveSel::Repair(arg)),
+        // Every copy on the disk of each inode visited: the listed ones
+        // (§12.7) may have missed writes not marked stale (a failed
+        // node's write intents, §12.4a).
+        TESS_JOB_REPAIR => Some(MoveSel::RepairAll(arg & !TESS_REPAIR_ALL)),
         // Metadata only: no data moves.
         TESS_JOB_REPLICATE_META => None,
         _ => None,
@@ -2037,6 +2064,43 @@ pub unsafe extern "C" fn tess_fs_repair_meta(
             }
         },
     )
+}
+
+/// Write intents of a mount or recovery (§12.4a): `out[0]` open now,
+/// `[1]` intent groups written, `[2]` intents a replay found, `[3]` blocks
+/// whose copies it made agree, `[4]` 1 if some could not be resolved.
+///
+/// # Safety
+/// `f` must be live; `out` writable for 5 values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_intent_stats(f: *mut tess_fs, out: *mut u64) {
+    // SAFETY: caller contract.
+    let Some(Ok(x)) = (unsafe { fs(f) }).map(|f| f.fs()) else {
+        return;
+    };
+    if out.is_null() {
+        return;
+    }
+    let (a, b, c, d, e) = x.intent_stats();
+    for (i, v) in [a, b, c, d, u64::from(e)].iter().enumerate() {
+        // SAFETY: caller contract: 5 values.
+        unsafe { out.add(i).write(*v) };
+    }
+}
+
+/// The data writes of every write epoch before the current one are done
+/// (§12.4a): close the write intents last used then. Returns the new
+/// epoch (0: none, nothing changed).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_intent_rotate(f: *mut tess_fs) -> u32 {
+    // SAFETY: caller contract.
+    match unsafe { fs(f) }.map(|f| f.fs()) {
+        Some(Ok(x)) => x.intent_rotate(),
+        _ => 0,
+    }
 }
 
 /// Load the inodes a repair of `disk` visits (§12.7, from the

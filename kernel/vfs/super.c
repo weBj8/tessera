@@ -55,6 +55,14 @@ static void tess_sync_work(struct work_struct *w)
 	int err;
 
 	tess_lock(s);
+	/* The previous epoch's data writes are done: its write intents
+	 * close (§12.4a) and leave with this sync's group. */
+	if (!atomic_read(&s->wr_inflight[(s->wr_epoch - 1) & 1])) {
+		u32 e = tess_fs_intent_rotate(s->fs);
+
+		if (e)
+			s->wr_epoch = e;
+	}
 	err = tess_sync_locked(s);
 	tess_unlock(s);
 	if (err && !READ_ONCE(s->expelled) && !tess_fs_failed(s->fs))
@@ -376,6 +384,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	mutex_init(&s->lock);
 	spin_lock_init(&s->bufs_lock);
 	INIT_DELAYED_WORK(&s->sync_work, tess_sync_work);
+	s->wr_epoch = 1;	/* the core's first write epoch */
 	INIT_DELAYED_WORK(&s->withdraw_work, tess_withdraw_work);
 	INIT_LIST_HEAD(&s->list);
 	init_waitqueue_head(&s->refs_wq);

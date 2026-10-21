@@ -314,9 +314,9 @@ pub struct NsdConfig {
     /// Availability (§6.4).
     #[serde(default, skip_serializing_if = "NsdState::is_up")]
     pub state: NsdState,
-    /// A node failed while this NSD was down: writes it made may have
-    /// missed the NSD without being marked stale, so its repair rewrites
-    /// every block copy on it (§12.7).
+    /// Its next repair visits every inode (§12.7). No longer set (node
+    /// failures are covered by write intents, §12.4a); kept for
+    /// configurations that have it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub full_repair: bool,
 }
@@ -935,10 +935,8 @@ impl ClusterConfig {
         for d in self.nsds.iter_mut().filter(|d| d.server == name) {
             d.state = NsdState::Down;
         }
-        // Writes it was making may have missed down NSDs unmarked.
-        for d in self.nsds.iter_mut().filter(|d| d.state != NsdState::Up) {
-            d.full_repair = true;
-        }
+        // Writes it was making are in its journal's write intents: its
+        // recovery lists them for the down NSDs' repairs (§12.4a).
         let heir = self
             .nodes
             .iter()

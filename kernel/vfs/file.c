@@ -30,10 +30,14 @@
  * l->disk == 0 for a hole. `how`: TESS_MAP_READ, TESS_MAP_WRITE (a hole
  * gets a block, zeroed by TESS_RUN before we write into it) or
  * TESS_MAP_WHOLE (the caller writes the whole block: no zeroing;
- * *unwritten says tess_fs_written must follow).
+ * *unwritten says tess_fs_written must follow). A write (`ep` set) is
+ * counted in the current write epoch, under the mount lock (§12.4a):
+ * the caller calls tess_wr_end(s, *ep) once the data is written or
+ * failed. The map has written the journal group with the block's write
+ * intent if it was new.
  */
 static int tess_map_how(struct inode *inode, loff_t pos, u32 how,
-			struct tess_loc *l, bool *unwritten)
+			struct tess_loc *l, bool *unwritten, u32 *ep)
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 	u64 bs = s->block_size;
@@ -45,6 +49,8 @@ static int tess_map_how(struct inode *inode, loff_t pos, u32 how,
 		return err;
 	err = TESS_RUN(s, tess_fs_map(s->fs, inode->i_ino, pos / bs, how, l,
 				      unwritten));
+	if (!err && ep)
+		*ep = tess_wr_begin(s);
 	tess_meta_end(s);
 	if (!err && l->disk)
 		tess_loc_shift(l, pos % bs);
@@ -52,12 +58,12 @@ static int tess_map_how(struct inode *inode, loff_t pos, u32 how,
 }
 
 static int tess_map(struct inode *inode, loff_t pos, bool create,
-		    struct tess_loc *l)
+		    struct tess_loc *l, u32 *ep)
 {
 	bool fresh;
 
 	return tess_map_how(inode, pos, create ? TESS_MAP_WRITE : TESS_MAP_READ,
-			    l, &fresh);
+			    l, &fresh, ep);
 }
 
 static int tess_read_page(struct inode *inode, struct folio *folio)
@@ -74,7 +80,7 @@ static int tess_read_page(struct inode *inode, struct folio *folio)
 		folio_zero_range(folio, 0, len);
 		return 0;
 	}
-	err = tess_map(inode, pos, false, &l);
+	err = tess_map(inode, pos, false, &l, NULL);
 	if (err)
 		return err;
 	if (!l.disk) {
@@ -226,7 +232,7 @@ static void tess_readahead(struct readahead_control *rac)
 			n = 0;
 		}
 		if (!n) {
-			if (tess_map(inode, pos, false, &loc)) {
+			if (tess_map(inode, pos, false, &loc, NULL)) {
 				folio_end_read(folio, false);
 				continue;
 			}
@@ -254,12 +260,13 @@ static int tess_write_folio(struct inode *inode, struct folio *folio)
 	loff_t pos = folio_pos(folio);
 	size_t len = folio_size(folio);
 	struct tess_loc l;
+	u32 ep;
 	void *p;
 	int err;
 
 	if (pos >= size)
 		return 0;	/* truncated while dirty */
-	err = tess_map(inode, pos, true, &l);
+	err = tess_map(inode, pos, true, &l, &ep);
 	if (err)
 		return err;
 	/*
@@ -270,6 +277,7 @@ static int tess_write_folio(struct inode *inode, struct folio *folio)
 	p = kmap_local_folio(folio, 0);
 	err = tess_loc_rw(s, &l, p, len, true);
 	kunmap_local(p);
+	tess_wr_end(s, ep);
 	return err;
 }
 
@@ -288,6 +296,7 @@ static int write_batch(struct inode *inode, struct folio **f, int n, void *buf)
 	bool whole, unwritten = false;
 	struct tess_loc l;
 	size_t len = 0;
+	u32 ep;
 	int i, err;
 
 	for (i = 0; i < n; i++) {
@@ -319,9 +328,11 @@ static int write_batch(struct inode *inode, struct folio **f, int n, void *buf)
 	 */
 	whole = pos % bs == 0 && len == bs;
 	err = tess_map_how(inode, pos, whole ? TESS_MAP_WHOLE : TESS_MAP_WRITE,
-			   &l, &unwritten);
-	if (!err)
+			   &l, &unwritten, &ep);
+	if (!err) {
 		err = tess_loc_rw(s, &l, buf, len, true);
+		tess_wr_end(s, ep);
+	}
 	if (!err && whole && unwritten) {
 		err = tess_meta_begin(s, TESS_MODE_XW);
 		if (!err) {
@@ -399,6 +410,7 @@ struct tess_wb_group {
 	atomic_t left;
 	u64 first;			/* logical block of works[0] */
 	int n;
+	u32 ep;				/* write epoch counted in (§12.4a) */
 	struct tess_wb_work *works[TESS_WB_GROUP];
 	bool unwritten[TESS_WB_GROUP];
 };
@@ -423,6 +435,7 @@ static void wb_group_done(struct tess_wb_group *g, struct inode *inode)
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 	int i, j, err = 0, lo = 0, k;
 
+	tess_wr_end(s, g->ep);
 	for (i = 0; i < g->n; i++)
 		if (g->works[i]->err)
 			err = g->works[i]->err;
@@ -553,6 +566,8 @@ static void wb_group_submit(struct inode *inode, struct tess_wb_group *g)
 	if (!err) {
 		err = TESS_RUN(s, tess_fs_map_range(s->fs, inode->i_ino, g->first,
 						    g->n, loc, g->unwritten));
+		if (!err)
+			g->ep = tess_wr_begin(s);
 		tess_meta_end(s);
 	}
 	if (err) {
@@ -815,17 +830,20 @@ static ssize_t tess_dio(struct kiocb *iocb, struct iov_iter *it, bool write)
 		u64 in = pos % bs, n = min_t(u64, bs - in, count - done);
 		struct tess_loc l;
 		size_t c;
+		u32 ep;
 
-		err = tess_map(inode, pos, write, &l);
+		err = tess_map(inode, pos, write, &l, write ? &ep : NULL);
 		if (err)
 			break;
 		if (write) {
 			c = copy_from_iter(buf, n, it);
-			if (c != n) {
+			if (c == n)
+				err = tess_loc_rw(s, &l, buf, n, true);
+			else
 				err = -EFAULT;
+			tess_wr_end(s, ep);
+			if (err)
 				break;
-			}
-			err = tess_loc_rw(s, &l, buf, n, true);
 		} else if (!l.disk) {
 			c = iov_iter_zero(n, it);
 			if (c != n)
@@ -1543,7 +1561,7 @@ static sector_t tess_bmap(struct address_space *mapping, sector_t block)
 
 	if (pos >= i_size_read(inode) || range_get(inode, TESS_MODE_RO))
 		return 0;
-	if (filemap_write_and_wait(mapping) || tess_map(inode, pos, false, &l))
+	if (filemap_write_and_wait(mapping) || tess_map(inode, pos, false, &l, NULL))
 		l.disk = 0;
 	tess_tok_put(TESS_SB(inode->i_sb), TESS_KEY_RANGE, inode->i_ino);
 	if (!l.disk)

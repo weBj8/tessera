@@ -587,6 +587,15 @@ static int recover_once(const u8 fs_id[16], u32 node)
 		err = TESS_RUN(s, tess_fs_mount(s->fs, tess_now()));
 		tess_unlock(s);
 	}
+	if (!err) {
+		u64 st[5] = { };
+
+		tess_fs_intent_stats(s->fs, st);
+		if (st[2])
+			pr_info("tessera: node %u had %llu write intents: copies of %llu blocks made to agree%s\n",
+				node, st[2], st[3],
+				st[4] ? "; some unresolved, run tess fs scrub" : "");
+	}
 	tess_disks_close(s);
 	tess_fs_free(s->fs);
 	kfree(s);

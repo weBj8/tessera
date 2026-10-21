@@ -10,7 +10,11 @@
 //! `(wrap, seq)`), walks back to its `tail_lsn` and re-applies the images of
 //! every complete group from there. Images are physical, so replay is
 //! idempotent.
+//!
+//! Every group also lists the node's open write intents (§12.4a): ranges
+//! of file blocks with copies that its data writes may have in flight.
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use tess_format::addr::{BlockPtr, DiskAddr};
@@ -39,7 +43,24 @@ pub struct Journal {
     /// The newest group on disk is an empty checkpoint group: replay of
     /// this journal is a no-op.
     checkpointed: bool,
+    /// Open write intents (§12.4a): `(ino, range)` to the epoch they were
+    /// last used in.
+    intents: BTreeMap<(u64, u64), u32>,
+    /// An intent opened since the last group: the next data write must
+    /// wait for a group listing it.
+    intents_new: bool,
+    /// Current write epoch (the embedder counts the data writes in flight
+    /// of each).
+    epoch: u32,
+    /// Write intents of the newest group found by a replaying scan:
+    /// `(ino, first block, count)`.
+    pub found: Vec<(u64, u64, u32)>,
 }
+
+/// Blocks per write intent (§12.4a): 4 MiB of 64 KiB blocks.
+pub const INTENT_BLOCKS: u64 = 64;
+/// Intents a group lists one by one; past that it lists inode 0.
+pub const MAX_INTENTS: usize = 1024;
 
 /// A record reassembled from page fragments.
 struct Rec {
@@ -66,7 +87,55 @@ impl Journal {
             seq: 1,
             wrap: 0,
             checkpointed: false,
+            intents: BTreeMap::new(),
+            intents_new: false,
+            epoch: 1,
+            found: Vec::new(),
         }
+    }
+
+    /// A data write to block `logical` of `ino`, which has copies, is
+    /// about to be made (§12.4a). Returns whether its intent is new: the
+    /// write must wait for [`Journal::intent_group`].
+    pub fn note_write(&mut self, ino: u64, logical: u64) -> bool {
+        let e = self.epoch;
+        match self.intents.insert((ino, logical / INTENT_BLOCKS), e) {
+            Some(_) => false,
+            None => {
+                self.intents_new = true;
+                true
+            }
+        }
+    }
+
+    /// Whether an intent was opened since the last group.
+    pub fn intents_pending(&self) -> bool {
+        self.intents_new
+    }
+
+    /// A group listing the open intents (a checkpoint group: it carries
+    /// no images), written before data writes under a new intent.
+    pub fn intent_group(&mut self, geo: &Geometry) -> Result<Vec<IoReq>, FsError> {
+        let out = self.commit(geo, core::iter::empty())?;
+        // No images: replaying it applies nothing (an earlier group's home
+        // writes were queued before this group's pages).
+        self.checkpointed = true;
+        Ok(out)
+    }
+
+    /// The writes of every epoch before the current one are done (the
+    /// embedder counted them): close the intents last used then and start
+    /// a new epoch. Returns the new epoch.
+    pub fn intent_rotate(&mut self) -> u32 {
+        let e = self.epoch;
+        self.intents.retain(|_, last| *last >= e);
+        self.epoch = e.wrapping_add(1);
+        self.epoch
+    }
+
+    /// Open intents (tests, statistics).
+    pub fn open_intents(&self) -> usize {
+        self.intents.len()
     }
 
     /// Write an empty commit group after the last one, so that replaying
@@ -167,6 +236,27 @@ impl Journal {
             }
             let recs = self.reassemble(geo, cache, first, ni)?;
             let last_lsn = recs.iter().map(|r| r.lsn).max().unwrap_or(nh.seq);
+            // The newest group's write intents (§12.4a).
+            self.found.clear();
+            if replay {
+                let mut ended = false;
+                for r in recs.iter().filter(|r| r.lsn >= nh.tail_lsn) {
+                    if r.kind == tess_format::jnl::kind::TX_END {
+                        ended = true;
+                    }
+                    if r.kind == tess_format::jnl::kind::WRITE_INTENT
+                        && let Ok(LogRecord::WriteIntent { ino, first, count }) =
+                            LogRecord::decode(r.kind, &r.body)
+                    {
+                        self.found.push((ino, first, count));
+                    }
+                }
+                // A torn newest group: the one before it (not read) had
+                // intents too. Every file, then.
+                if !ended {
+                    self.found.push((0, 0, 0));
+                }
+            }
             self.checkpointed = !recs.iter().any(|r| {
                 r.lsn >= nh.tail_lsn
                     && matches!(
@@ -275,6 +365,7 @@ impl Journal {
                     });
                     count += 1;
                 }
+                (LogRecord::WriteIntent { .. }, Some(_)) => count += 1,
                 (LogRecord::TxEnd { n_records }, Some(_)) => {
                     if n_records == count {
                         out.extend(group.take().unwrap_or_default());
@@ -306,6 +397,27 @@ impl Journal {
         let mut body = Vec::new();
         b.record(&LogRecord::TxBegin, lsn, &mut body)?;
         lsn += 1;
+        // Every group lists the open write intents (§12.4a).
+        if self.intents.len() > MAX_INTENTS {
+            let r = LogRecord::WriteIntent {
+                ino: 0,
+                first: 0,
+                count: 0,
+            };
+            b.record(&r, lsn, &mut body)?;
+            lsn += 1;
+        } else {
+            for &(ino, range) in self.intents.keys() {
+                let r = LogRecord::WriteIntent {
+                    ino,
+                    first: range * INTENT_BLOCKS,
+                    count: INTENT_BLOCKS as u32,
+                };
+                b.record(&r, lsn, &mut body)?;
+                lsn += 1;
+            }
+        }
+        self.intents_new = false;
         for u in dirty {
             let addr = geo.addr_of(u.loc.disk, u.loc.off)?;
             if u.alt.is_none() {

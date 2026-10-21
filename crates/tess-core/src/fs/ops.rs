@@ -53,6 +53,25 @@ pub enum IoReq {
     Flush { disk: u32 },
 }
 
+/// Write intent state of a mount or recovery handle (§12.4a).
+#[derive(Debug, Default)]
+struct IntentState {
+    /// Intent groups written.
+    groups: u64,
+    /// Intents a replay found, and blocks whose copies it made agree.
+    found: u64,
+    resyncs: u64,
+    /// Files whose copies a recovery handle makes agree: the failed node
+    /// held their range token in XW, so it may have had writes in flight
+    /// and nobody else writes them before the recovery is done.
+    recover_files: alloc::collections::BTreeSet<u64>,
+    /// The intents found by the replay were resolved.
+    resolved: bool,
+    /// Some could not be (inode 0, or own journal at a shared mount):
+    /// copies may differ until a scrub.
+    unresolved: bool,
+}
+
 /// One disk of the file system as opened by the embedder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MountDisk {
@@ -181,6 +200,9 @@ pub struct Fs {
     replayed: bool,
     /// Bad metadata copies rewritten from a good one (§12.3).
     pub heals: u64,
+    /// Write intent state (§12.4a). Boxed: `Fs` is built on the kernel
+    /// stack.
+    intent: alloc::boxed::Box<IntentState>,
     /// Other slots' list blocks were dropped from the cache for the
     /// repair scope being loaded (kept across its `Need` retries).
     pub(super) miss_forgot: bool,
@@ -316,6 +338,7 @@ impl Fs {
             miss_forgot: false,
             replayed: false,
             heals: 0,
+            intent: alloc::boxed::Box::default(),
             merged: alloc::collections::BTreeMap::new(),
             redirect: alloc::collections::BTreeMap::new(),
             fsck_memo: None,
@@ -614,6 +637,7 @@ impl Fs {
         r
     }
 
+    #[inline(never)]
     fn mount_steps(&mut self, now: Ts) -> Result<(), FsError> {
         if self.failed {
             return Err(FsError::Io);
@@ -625,10 +649,12 @@ impl Fs {
                 Stage::Journal => {
                     // A recovery handle replays once: its retries (reading
                     // the missed-update list) must not replay again.
-                    if !(self.recover && self.replayed) {
+                    if !self.replayed {
                         self.open_journal()?;
                         self.replayed = true;
                     }
+                    // Writes the node had in flight (§12.4a).
+                    self.resolve_intents()?;
                     if self.recover {
                         // Images it replayed past down disks go on the
                         // slot's list, through its journal (§12.4).
@@ -2366,7 +2392,7 @@ impl Fs {
             return Err(FsError::Inval);
         }
         self.ready()?;
-        self.run(|c| {
+        let r = self.run(|c| {
             let d = c.inode(ino)?;
             if d.mode & mode::S_IFMT != mode::S_IFREG {
                 return Err(FsError::Inval);
@@ -2385,7 +2411,168 @@ impl Fs {
                 }
                 None => Ok(None),
             }
-        })
+        })?;
+        // A write to a block with copies: its intent first (§12.4a). A
+        // whole block written into unwritten space needs none.
+        if how != Create::No
+            && let Some((_, a, flag)) = &r
+            && !a.is_none()
+            && !(how == Create::Whole && *flag)
+        {
+            self.note_intents(ino, core::iter::once(logical))?;
+        }
+        Ok(r)
+    }
+
+    /// Data writes to blocks of `ino` with copies are about to be made:
+    /// open their write intents, and if one is new queue a journal group
+    /// listing them, which the embedder writes (and flushes) before it
+    /// returns from this call, so before the data (§12.4a).
+    fn note_intents(&mut self, ino: u64, blocks: impl Iterator<Item = u64>) -> Result<(), FsError> {
+        let Some(j) = self.jnl.as_mut() else {
+            return Ok(());
+        };
+        for b in blocks {
+            j.note_write(ino, b);
+        }
+        if j.intents_pending() {
+            let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+            let ios = j.intent_group(geo)?;
+            self.intent.groups += 1;
+            self.queue.extend(ios);
+        }
+        Ok(())
+    }
+
+    /// The data writes of every write epoch before the current one are
+    /// done (the embedder counts them, §12.4a): close the write intents
+    /// last used then. The next group leaves them out.
+    /// Returns the new epoch (0: no journal).
+    pub fn intent_rotate(&mut self) -> u32 {
+        self.jnl.as_mut().map_or(0, |j| j.intent_rotate())
+    }
+
+    /// A recovery handle: the files whose range token the failed node held
+    /// in XW (from the token server's table, §12.4a).
+    pub fn set_recover_files(&mut self, files: alloc::collections::BTreeSet<u64>) {
+        self.intent.recover_files = files;
+    }
+
+    /// Resolve the write intents the replay found (§12.4a): their inodes
+    /// go on the slot's missed-update list for every down disk (the
+    /// repair rewrites every copy there of a listed inode), and the
+    /// blocks' copies on up disks are made to agree (the first fresh copy
+    /// on an up disk copied over the others). No metadata changes: a
+    /// recovery handle holds no token. Runs once per mount or recovery.
+    /// Out of line: the mount steps are inlined into `tess_fs_mount`
+    /// (kernel frame limit).
+    #[inline(never)]
+    fn resolve_intents(&mut self) -> Result<(), FsError> {
+        if self.intent.resolved {
+            return Ok(());
+        }
+        let found = self
+            .jnl
+            .as_ref()
+            .map(|j| j.found.clone())
+            .unwrap_or_default();
+        if found.is_empty() {
+            self.intent.resolved = true;
+            return Ok(());
+        }
+        let down: Vec<u32> = self
+            .alloc
+            .down
+            .iter()
+            .filter(|d| !self.alloc.recovering.contains(d))
+            .copied()
+            .collect();
+        // A node replaying its own journal at mount on a shared file
+        // system: the others recovered it already (this is a full cluster
+        // restart, nobody writes), but it holds no token to be sure: the
+        // copies are left to the repair and scrub.
+        let copy = self.recover || !self.locks.enabled;
+        let files = self.intent.recover_files.clone();
+        let own = !self.recover;
+        let bs = self.geo.as_ref().ok_or(FsError::Stale)?.block_size() as u64;
+        let r = self.run(|c| {
+            let mut out = Vec::new();
+            if !copy {
+                return Ok(out);
+            }
+            for &(ino, first, count) in &found {
+                // A file it no longer held: its writes were done first.
+                if ino == 0 || (!own && !files.contains(&ino)) {
+                    continue;
+                }
+                match c.inode(ino) {
+                    Ok(d) if d.mode & mode::S_IFMT == mode::S_IFREG => {}
+                    Err(e @ (FsError::Need | FsError::NeedTok)) => return Err(e),
+                    _ => continue,
+                }
+                for b in first..first.saturating_add(u64::from(count)) {
+                    let Some(m) = c.bmap(ino, b, Create::No)? else {
+                        continue;
+                    };
+                    if m.unwritten {
+                        continue;
+                    }
+                    let p = super::fresh_copies(&m.ptr);
+                    let mut src = None;
+                    let mut dst: Vec<Loc> = Vec::new();
+                    for (_, a) in p.replicas() {
+                        if down.contains(&a.disk) {
+                            // Missed the write: the disk's repair (listed).
+                        } else if src.is_none() && !c.alloc.recovering.contains(&a.disk) {
+                            src = Some(c.loc(*a)?);
+                        } else {
+                            dst.push(c.loc(*a)?);
+                        }
+                    }
+                    if let (Some(from), Some((to, rest))) = (src, dst.split_first()) {
+                        let mut alt = Alts::NONE;
+                        for (s, l) in alt.0.iter_mut().zip(rest.iter()) {
+                            *s = *l;
+                        }
+                        out.push(IoReq::Copy {
+                            from,
+                            from_alt: Alts::NONE,
+                            to: *to,
+                            alt,
+                            len: bs,
+                        });
+                    }
+                }
+            }
+            Ok(out)
+        })?;
+        if found.iter().any(|f| f.0 == 0) || !copy {
+            self.intent.unresolved = true;
+        }
+        self.intent.found = found.len() as u64;
+        self.intent.resyncs = r.len() as u64;
+        self.queue.extend(r);
+        for &(ino, _, _) in &found {
+            for d in &down {
+                self.miss.pending.insert((*d, ino));
+            }
+        }
+        self.intent.resolved = true;
+        Ok(())
+    }
+
+    /// Write intents: open now, groups written for new ones, and, for a
+    /// recovery, intents found and blocks whose copies it made agree.
+    /// The last: some could not be resolved (copies may differ until a
+    /// scrub).
+    pub fn intent_stats(&self) -> (u64, u64, u64, u64, bool) {
+        (
+            self.jnl.as_ref().map_or(0, |j| j.open_intents() as u64),
+            self.intent.groups,
+            self.intent.found,
+            self.intent.resyncs,
+            self.intent.unresolved,
+        )
     }
 
     /// [`Fs::map_whole`] for logical blocks `first..first + n` in one
@@ -2413,7 +2600,7 @@ impl Fs {
         n: u32,
     ) -> Result<Vec<(Loc, Alts, bool)>, FsError> {
         self.ready()?;
-        self.run(|c| {
+        let out = self.run(|c| {
             let d = c.inode(ino)?;
             if d.mode & mode::S_IFMT != mode::S_IFREG {
                 return Err(FsError::Inval);
@@ -2425,7 +2612,18 @@ impl Fs {
                 out.push((l, a, m.unwritten));
             }
             Ok(out)
-        })
+        })?;
+        // Blocks with copies overwritten in place need their intent.
+        let over: Vec<u64> = out
+            .iter()
+            .zip(first..)
+            .filter(|((_, a, unwritten), _)| !a.is_none() && !*unwritten)
+            .map(|(_, b)| b)
+            .collect();
+        if !over.is_empty() {
+            self.note_intents(ino, over.into_iter())?;
+        }
+        Ok(out)
     }
 
     /// [`Fs::written`] for logical blocks `first..first + n`, one

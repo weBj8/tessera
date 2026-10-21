@@ -35,6 +35,8 @@ struct Cluster {
     nodes: Vec<Option<Fs>>,
     /// Token table: key → (node, mode) holders.
     toks: BTreeMap<TokenKey, BTreeMap<usize, Mode>>,
+    /// Disks down for a recovery handle.
+    recover_down: Option<BTreeSet<u32>>,
     /// Nodes whose tokens are held for recovery.
     failed: BTreeSet<usize>,
     revokes: u64,
@@ -59,14 +61,19 @@ impl Cluster {
         Self::build(n, fs_disks, 1)
     }
 
-    /// `n` nodes on two disks of failure groups 1 and 2, every data and
-    /// metadata block with `copies` copies.
+    /// `n` nodes on three disks of failure groups 1, 2 and 3 (a
+    /// descriptor quorum survives one down), every data and metadata
+    /// block with `copies` copies.
     fn with_copies(n: usize, copies: u8) -> Self {
-        Self::build(n, 2, copies)
+        Self::build(n, 3, copies)
     }
 
     fn build(n: usize, fs_disks: usize, copies: u8) -> Self {
-        let sizes = [96 * MB, 96 * MB];
+        let sizes: &[u64] = if fs_disks > 2 {
+            &[96 * MB, 96 * MB, 96 * MB]
+        } else {
+            &[96 * MB, 96 * MB]
+        };
         let labels: Vec<NsdLabel> = sizes
             .iter()
             .enumerate()
@@ -78,6 +85,7 @@ impl Cluster {
             fs_id: [0; 16],
             nodes: Vec::new(),
             toks: BTreeMap::new(),
+            recover_down: None,
             failed: BTreeSet::new(),
             revokes: 0,
             asked: Vec::new(),
@@ -305,6 +313,20 @@ impl Cluster {
         self.nodes[i] = None;
         self.failed.insert(i);
         let mut r = Fs::recovery(self.fs_id, i as u16, self.mdisks(), 64 * MB as usize);
+        // Files it was writing (range token in XW), as the kernel takes
+        // them from the token server's table (§12.4a).
+        let files = self
+            .toks
+            .iter()
+            .filter_map(|(k, h)| match (k, h.get(&i)) {
+                (TokenKey::Range { ino }, Some(Mode::Xw)) => Some(*ino),
+                _ => None,
+            })
+            .collect();
+        r.set_recover_files(files);
+        if let Some(d) = &self.recover_down {
+            r.set_down_disks(d.clone());
+        }
         loop {
             let res = r.mount(now());
             let mut any = false;
@@ -1238,7 +1260,7 @@ fn a_commit_with_a_disk_down_needs_no_token() {
 /// node 1 changed.
 #[test]
 fn repair_with_another_node_writing() {
-    let mut c = Cluster::with_copies(2, 2);
+    let mut c = Cluster::build(2, 2, 2);
     let dir = c.create(1, ROOT, "d", mode::S_IFDIR | 0o755).unwrap();
     c.op(1, |x| x.sync()).unwrap();
     for i in 0..2 {
@@ -1279,4 +1301,76 @@ fn repair_with_another_node_writing() {
         c.op(i, |x| x.sync()).unwrap();
         assert_eq!(c.nodes[i].as_ref().unwrap().pending_misses(), 0, "node {i}");
     }
+}
+
+/// Write intents (§12.4a): node 1 overwrites a block with two copies and
+/// dies with only one copy written. Its intent was in its journal before
+/// the write; the recovery makes the copies agree. With a disk down, the
+/// file goes on the missed-update list for that disk's repair instead.
+#[test]
+fn write_intents_make_copies_agree_after_a_crash() {
+    use tess_core::fs::bmap::Create;
+    let mut c = Cluster::with_copies(2, 2);
+    let f = c.create(1, ROOT, "f", mode::S_IFREG | 0o644).unwrap();
+    // Range token in XW, as the kernel holds it while writing.
+    assert!(c.acquire(1, TokenKey::Range { ino: f }, Mode::Xw));
+    let bs = c.nodes[1].as_ref().unwrap().block_size() as usize;
+    let write = |c: &mut Cluster, b: u64, v: u8, both: bool| {
+        let (l, alt, _) = c
+            .op(1, |x| x.map_copies(f, b, Create::Data))
+            .unwrap()
+            .unwrap();
+        // The intent group was written by the map, before this write.
+        let mut alt2 = alt;
+        if !both {
+            alt2 = tess_core::fs::cache::Alts::NONE;
+        }
+        c.exec(IoReq::Write {
+            loc: l,
+            data: vec![v; bs],
+            alt: alt2,
+        });
+        (l, alt)
+    };
+    for b in 0..3 {
+        write(&mut c, b, 1, true);
+    }
+    c.op(1, |x| x.sync()).unwrap();
+    let st = c.nodes[1].as_ref().unwrap().intent_stats();
+    assert!(
+        st.0 >= 1 && st.1 >= 1,
+        "intents open, groups written: {st:?}"
+    );
+    // Overwrite block 1, only its first copy reaches the disk: crash.
+    let (l, alt) = write(&mut c, 1, 9, false);
+    let read = |c: &Cluster, at: tess_core::fs::cache::Loc| {
+        let d = &c.disks[tess_core::fs::split_disk(at.disk).0 as usize - 1];
+        d[at.off as usize..at.off as usize + bs].to_vec()
+    };
+    let other = alt.0[0];
+    assert_ne!(
+        read(&c, l),
+        read(&c, other),
+        "copies differ before recovery"
+    );
+    c.crash_and_recover(1);
+    assert_eq!(read(&c, l), read(&c, other), "copies agree after recovery");
+    assert_eq!(read(&c, l)[0], 9);
+
+    // With the second copy's disk down: no copy, the file is listed.
+    assert!(c.acquire(1, TokenKey::Range { ino: f }, Mode::Xw));
+    write(&mut c, 2, 5, false);
+    let dd = tess_core::fs::split_disk(other.disk).0;
+    c.recover_down = Some([dd].into_iter().collect());
+    c.crash_and_recover(1);
+    c.recover_down = None;
+    for i in 0..2 {
+        let x = c.nodes[i].as_mut().unwrap();
+        x.set_down_disks([dd].into_iter().collect());
+        x.set_recovering_disks([dd].into_iter().collect());
+    }
+    c.op(0, |x| x.repair_gen(dd, false)).unwrap();
+    assert!(!c.op(0, |x| x.load_repair_scope(dd)).unwrap());
+    let scope = c.op(0, |x| x.repair_inodes_from(dd, 0, 1000)).unwrap();
+    assert!(scope.contains(&f), "{f} not in {scope:?}");
 }

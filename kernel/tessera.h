@@ -246,6 +246,14 @@ struct tess_sb {
 	/* Token requests to the server in flight (a revoke of a key this
 	 * node does not hold says whether it may still get it). */
 	atomic_t tok_inflight;
+	/*
+	 * Write intents (§12.4a): data writes in flight per write epoch
+	 * (parity of the epoch), counted when mapped under the mount lock.
+	 * The periodic sync closes the intents of an epoch once its writes
+	 * are done. wr_epoch changes under the mount lock only.
+	 */
+	u32 wr_epoch;
+	atomic_t wr_inflight[2];
 	/* Counters (§21.1, METRICS). */
 	struct tess_mount_counters cnt;
 	/* Block-sized bounce buffers kept for reuse (tess_buf_get). */
@@ -517,6 +525,18 @@ static inline void tess_loc_shift(struct tess_loc *l, u64 delta)
 int tess_disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf, size_t len,
 		 bool write);
 int tess_disk_flush(struct tess_sb *s, u32 disk);
+/* Data writes in flight, for write intents (§12.4a). */
+static inline u32 tess_wr_begin(struct tess_sb *s)
+{
+	atomic_inc(&s->wr_inflight[s->wr_epoch & 1]);
+	return s->wr_epoch;
+}
+
+static inline void tess_wr_end(struct tess_sb *s, u32 epoch)
+{
+	atomic_dec(&s->wr_inflight[epoch & 1]);
+}
+
 int tess_scrub(struct tess_sb *s, const struct tess_scrub_req *req,
 	       struct tess_scrub_stats *st);
 int tess_drain(struct tess_sb *s);	/* caller holds s->lock */
