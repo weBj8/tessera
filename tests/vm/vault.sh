@@ -93,7 +93,8 @@ RUN
 	;;
 wait)
 	name=$2
-	deadline=$(($(date +%s) + ${3:-900} * 60))
+	t0=$(date +%s)
+	deadline=$((t0 + ${3:-900} * 60))
 	misses=0
 	while :; do
 		# The log's last line, then whether the session still runs.
@@ -111,14 +112,19 @@ wait)
 		last=$(printf '%s\n' "$st" | head -n 1)
 		state=$(printf '%s\n' "$st" | tail -n 1)
 		case $last in "== EXIT "*) break ;; esac
+		# Not started yet (a wait issued with its start): a grace minute.
+		if [ "$state" = GONE ] && [ "$last" = GONE ] && [ $(($(date +%s) - t0)) -lt 60 ]; then
+			sleep 10
+			continue
+		fi
 		if [ "$state" = GONE ]; then
 			echo "== tess-$name ended without an EXIT line (killed, or the host restarted)"
-			ssh "$HOST" "tail -n 30 $DIR/$name.log"
+			ssh "$HOST" "tail -n 30 $DIR/$name.log" || true
 			exit 3
 		fi
 		if [ "$(date +%s)" -ge "$deadline" ]; then
 			echo "== tess-$name still running after ${3:-900} min"
-			ssh "$HOST" "tail -n 30 $DIR/$name.log"
+			ssh "$HOST" "tail -n 30 $DIR/$name.log" || true
 			exit 4
 		fi
 		sleep 60
