@@ -354,7 +354,6 @@ and ends with a 32-byte trailer. Rules:
 | 7 | fileset table |
 | 8, 9, 10 | user, group and fileset quota files |
 | 11 | snapshot table |
-| 12 | missed-update lists (§12.4) |
 | 13 | inode allocation map |
 | 16–31 | shadow inode files of snapshot slots 0–15 |
 | 32–63 | journals of log slots 0–31 |
@@ -364,7 +363,7 @@ and ends with a 32-byte trailer. Rules:
 System files are ordinary inodes to the allocator and the journal: block-mapped, journaled, with metadata copies, never visible in the namespace and not charged to quotas. Records never cross a block; each system table block holds a count and fixed-size records:
 
 - **Disk table** (64-byte entries, by disk number): NSD id, pool, usage, availability, status, failure group, size, the generation it was added in, and its repair generation (raised by each completed repair, §12.7).
-- **Missed-update lists** (inode 12): four blocks per log slot (§12.4).
+- **Journals** (inodes 32–63): the log (§7.9), then the slot's missed-update list in four more blocks (§12.4).
 - **Pool table** (128-byte entries): id, name, block and subblock size, number of allocation regions, flags.
 - **Journal table** (48-byte entries): slot, state (`free`, `clean`, `dirty`), node, size, last mount time, version clock at the last clean unmount.
 - **Fileset table** (128-byte entries): id, root inode, parent fileset, name.
@@ -432,10 +431,10 @@ struct DiskInode {               // 1 KiB record: fixed part + tail
 
 ### 7.9 Journals
 
-- Each mounting node owns a log slot (its position in node-id order) and writes its metadata changes to that slot's journal, a system file of 16 MiB by default (`--journal-mib`) in `system`, with metadata copies like any metadata.
+- Each mounting node owns a log slot (its position in node-id order) and writes its metadata changes to that slot's journal, a system file of 16 MiB of log by default (`--journal-mib`) in `system`, with metadata copies like any metadata. Four blocks after the log hold the slot's missed-update list (§12.4).
 - The journal is a circular log of 4 KiB pages. A page header has `magic`, `slot`, `used`, `seq` (first LSN in the page), `wrap` (times the log wrapped), `flags` (`COMMIT` on the last page of a group), `tail_lsn` (first LSN of the page's group) and a CRC32C over the page.
 - Records are fragments `kind, flags (CONT, LAST), tx, lsn, body` padded to 8 bytes; a record may span pages but never a commit group.
-- **Commit groups** are physical: `TxBegin`, one `BlockImage` per changed metadata unit (a block, or one inode subblock), `TxEnd{n}`. A group is valid only if its `TxEnd` is present and counts its records. An image names the unit's other copies and its owner (the inode whose metadata it is; for an inode subblock, its first inode), so a replay that skips a copy on a down disk can record the miss (§12.4).
+- **Commit groups** are physical: `TxBegin`, one `BlockImage` per changed metadata unit (a block, or one inode subblock), `TxEnd{n}`. A group is valid only if its `TxEnd` is present and counts its records. An image names the unit's other copies.
 - An empty group is a **checkpoint**: replaying a journal whose newest group is a checkpoint applies nothing (§8.2).
 
 ---
@@ -736,9 +735,10 @@ With two copies of both data and metadata, the file system stays mounted and com
 When a write skips or fails a copy (its disk down or failing), the copy has missed an update, and the inode it belongs to is recorded, so a repair visits only those inodes. GPFS records the same as `dataUpdateMiss` and `metaUpdateMiss` flags on the inode; Tessera keeps the record in a list per log slot instead, which its node writes without taking any token, in the same commit as the writes it describes.
 
 - **Data**: the copy's `STALE` bit is set in the block pointer, in the commit that carries the write; the file's inode goes on the list.
-- **Metadata** has no stale bit: a commit puts on the list the owner of every unit it writes with a copy on a down disk (the inode whose directory, indirect, extended attribute or system file block it is; for an inode subblock, its two inodes). A copy that fails during the write is recorded in the next commit.
-- **Recovery** replays a failed node's journal (§15.1) with the same rule: images with a copy on a down disk put their owner on the failed slot's list, from the owner each image names (§7.9).
-- **Lists.** The missed-update file (inode 12) has four blocks per log slot, each a metadata block of entries `(disk, repair generation, inode)`; only the slot's node writes them (a recovering node, while it holds the slot). An entry is current while its disk's repair generation in the disk table equals the entry's; a completed repair raises the disk's generation, which retires every entry for it at once. A node drops retired entries from its list as it writes it. When a slot's list is full, it records one entry with inode 0 for the disk: the next repair of that disk visits every inode.
+- **Metadata** has no stale bit: a commit puts on the list the owner of every unit it writes with a copy on a down disk (the inode whose directory, indirect, extended attribute, journal or system file block it is, from the block header; for inode records, the inode file). A copy that fails during the write is recorded in the next commit.
+- **Recovery** replays a failed node's journal (§15.1) with the same rule: images with a copy on a down disk put their owner on the failed slot's list.
+- **Unrecorded misses.** Data writes a failed node made that skipped a disk already down before it failed are not in its journal. The configuration marks such disks for a full repair, which visits every inode.
+- **Lists.** The last four blocks of each journal file hold the slot's list, metadata blocks of entries `(disk, repair generation, inode)`; only the slot's node writes them (a recovering node, while it holds the slot), as part of its commits. An entry is current while its disk's repair generation in the disk table equals the entry's; a completed repair raises the disk's generation, which retires every entry for it at once. A node drops retired entries from its list as it writes it. When a slot's list is full, it records one entry with inode 0 for the disk: the next repair of that disk visits every inode.
 
 ### 12.5 Read replica policy
 
@@ -754,7 +754,7 @@ When a write skips or fails a copy (its disk down or failing), the copy has miss
 
 1. The NSD goes `recovering`: every node writes to it, nobody reads from it.
 2. `tess` waits until every node runs the new configuration epoch.
-3. A `REPAIR` job (§18.2) collects, under the barrier, the inodes of every slot's list with a current entry for the disk (every inode if one entry is for inode 0) and visits them:
+3. A `REPAIR` job (§18.2) collects, under the barrier, the inodes of every slot's list with a current entry for the disk (every inode if one entry is for inode 0, or if the disk is marked for a full repair) and visits them:
    - metadata first, under the barrier, at most about 10 seconds per turn: every copy on the disk of the inode's metadata blocks is rewritten from a fresh copy (the newest version, §7.3), and blocks with fewer than the configured copies get the missing ones;
    - then data, under the file's range token: each stale copy on the disk is rewritten from a fresh copy and its bit cleared; blocks that lack copies get them.
 4. A last step under the barrier visits the entries recorded since step 3 (writes that failed on the recovering disk), then raises the disk's repair generation in the disk table, retiring its entries.
@@ -838,7 +838,7 @@ Peers ping every `ping_ms` (default 1 s) while idle, redial a lost peer every `p
 
 GPFS keeps its configuration in the CCR on the quorum nodes. Tessera keeps it in a Raft group (`tess-raft`, driven by `tesserad`) over the quorum nodes:
 
-- The state is one document: cluster id, name and key fingerprint, nodes (name, id, data address, quorum flag, down flag, incarnation), NSDs (name, id, server, device, failure group, availability), file systems (name, id, log slots, token server, disks, pools, default pool, policy, removed disks, copy counts, read replica policy), parameters, jobs, and the epoch.
+- The state is one document: cluster id, name and key fingerprint, nodes (name, id, data address, quorum flag, down flag, incarnation), NSDs (name, id, server, device, failure group, availability, full repair), file systems (name, id, log slots, token server, disks, pools, default pool, policy, removed disks, copy counts, read replica policy), parameters, jobs, and the epoch.
 - A change is a compare-and-set on the epoch: `tess` reads the document, changes it and sends it with the epoch it read; the leader commits it only if the epoch still matches, then raises the epoch. Concurrent commands never lose updates.
 - Reads go to the leader, which answers when it can prove it is still the leader.
 - Raft log, hard state and snapshots are files under `/var/lib/tessera/raft`, each write fsynced before dependent messages go out. Daemons talk over the admin port (data address, port 1192), authenticated by the cluster key.
@@ -1227,7 +1227,7 @@ A release passes every step, the xfstests quick group, chaos three runs in a row
 |---|---|---|
 | What Tessera is | A subset of IBM Storage Scale with its concepts and behaviour | §1.2 |
 | Replication model | GPFS block copies over failure groups; no mirror groups | §12 |
-| Repair after a disk was down | Missed-update lists per log slot, written in the commits that miss; repair visits the listed inodes only | §12.4, §12.7 |
+| Repair after a disk was down | Missed-update lists per log slot in the journal file, written in the commits that miss; repair visits the listed inodes only | §12.4, §12.7 |
 | Copy versions | Lamport version per metadata block in its header | §7.3 |
 | Descriptor copies | As GPFS: 5 with five failure groups, else 3 with three disks, else one per disk; a `descOnly` disk as third failure group | §7.2 |
 | Token server | One per file system, moved to the lowest up node on failure, rebuilt from reports | §9, §15.2 |
