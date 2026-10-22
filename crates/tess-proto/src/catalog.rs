@@ -165,54 +165,16 @@ catalog! {
 
     Tok/1: TokAcquire => TokAcquire, TokAcquireReply(TokGrant);
     Tok/3: TokRelinquish => TokRelinquish, TokRelinquishReply(Empty);
-    Tok/4: TokShrink => TokShrink, TokShrinkReply(TokShrinkReply);
     Tok/5: TokReport => TokReport, TokReportReply(TokReportReply);
-    Tok/6: TokTimeoutReport => TokTimeoutReport, TokTimeoutReportReply(Empty);
-    Tok/7: TokUpgradeInPlace => TokUpgradeInPlace, TokUpgradeInPlaceReply(TokGrant);
     Tok/8: Plock => PlockReq, PlockReply(PlockReply);
     Tok/9: TokWithdraw => TokWithdraw, TokWithdrawReply(Empty);
 
     TokRev/1: TokRevoke => TokRevoke, TokRevokeReply(TokRevokeReply);
-    TokRev/3: TokFetchImage => TokFetchImage, TokFetchImageReply(Empty);
-
-    Mn/1: MnUpdate => MnUpdate, MnUpdateReply(MnUpdateAck);
-    Mn/3: MnGetattr => MnGetattr, MnGetattrReply(MnGetattrReply);
-    Mn/4: MnReadPtrs => MnReadPtrs, MnReadPtrsReply(MnReadPtrsReply);
-    Mn/5: MnSetattr => MnSetattr, MnSetattrReply(MnSetattrReply);
-    Mn/6: MnRelinquished => MnRelinquished;
-    Mn/7: MnDirOp => MnDirOp, MnDirOpReply(MnDirOpReply);
-
-    Alloc/1: AllocWant => AllocWant, AllocWantReply(AllocWantReply);
-    Alloc/2: AllocReport => AllocReport, AllocReportReply(Empty);
-    Alloc/3: AllocHints => AllocHints;
-    Alloc/4: AllocFree => AllocFree, AllocFreeReply(Empty);
-    Alloc/5: AllocRelease => AllocRelease, AllocReleaseReply(Empty);
-    Alloc/6: InoWant => InoWant, InoWantReply(AllocWantReply);
 
     Nsd/1: NsdRead => NsdRead, NsdReadReply(NsdReadReply);
     Nsd/2: NsdWrite => NsdWrite, NsdWriteReply(NsdWriteReply);
     Nsd/3: NsdFlush => NsdFlush, NsdFlushReply(Empty);
     Nsd/4: NsdInfo => NsdInfo, NsdInfoReply(NsdInfoReply);
-    Nsd/5: NsdBatch => NsdBatch, NsdBatchReply(NsdBatchReply);
-    Nsd/6: NsdSum => NsdSum, NsdSumReply(NsdReadReply);
-
-    Ship/1: ShipJoin => ShipJoin, ShipJoinReply(Empty);
-    Ship/2: ShipReady => ShipReady;
-    Ship/3: ShipRead => ShipIo, ShipReadReply(ShipIoReply);
-    Ship/4: ShipWrite => ShipIo, ShipWriteReply(ShipIoReply);
-    Ship/5: ShipEnd => ShipEnd, ShipEndReply(Empty);
-    Ship/6: ShipAbort => ShipAbort;
-
-    Recov/1: RecovFreeze => RecovFreeze, RecovFreezeReply(Empty);
-    Recov/2: RecovReplayDone => RecovNode, RecovReplayDoneReply(Empty);
-    Recov/3: RecovRelease => RecovNode, RecovReleaseReply(Empty);
-    Recov/4: RecovResendDeltas => RecovResendDeltas, RecovResendDeltasReply(Empty);
-    Recov/5: SnapBarrier => SnapBarrier, SnapBarrierReply(Empty);
-
-    Lock/1: LockReq => LockReq, LockReqReply(LockGrant);
-    Lock/2: LockGrant => LockGrant;
-    Lock/3: LockCancel => LockCancel, LockCancelReply(Empty);
-    Lock/4: LockReclaim => LockReclaim, LockReclaimReply(Empty);
 }
 
 /// A fully decoded frame.

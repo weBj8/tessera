@@ -55,12 +55,9 @@ pub enum Svc {
     Ping = 1,
     Tok = 2,
     TokRev = 3,
-    Mn = 4,
-    Alloc = 5,
+    // 4, 5, 7, 8 and 9 were services never used (metanode, allocation
+    // manager, shipping, recovery, locks); their codes stay unassigned.
     Nsd = 6,
-    Ship = 7,
-    Recov = 8,
-    Lock = 9,
 }
 
 impl Svc {
@@ -69,19 +66,14 @@ impl Svc {
             1 => Self::Ping,
             2 => Self::Tok,
             3 => Self::TokRev,
-            4 => Self::Mn,
-            5 => Self::Alloc,
             6 => Self::Nsd,
-            7 => Self::Ship,
-            8 => Self::Recov,
-            9 => Self::Lock,
             _ => return Err(WireError::UnknownOp),
         })
     }
 
     /// High-priority services get reserved credits (§13.2).
     pub fn high_priority(self) -> bool {
-        !matches!(self, Self::Nsd | Self::Ship | Self::Alloc)
+        !matches!(self, Self::Nsd)
     }
 }
 

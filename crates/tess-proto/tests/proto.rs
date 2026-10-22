@@ -7,8 +7,6 @@
 
 use arbitrary::{Arbitrary, Unstructured};
 use proptest::prelude::*;
-use tess_format::addr::{BlockPtr, DiskAddr};
-use tess_format::inode::Ts;
 use tess_proto::catalog::{self, Body, EXT_CRITICAL, Op};
 use tess_proto::frame::{self, HEADER_SIZE, Kind, Parsed, RpcHeader, Svc, flags};
 use tess_proto::msg::*;
@@ -49,34 +47,6 @@ fn sample_acquire() -> Body {
             },
         ],
         revoke_replies: vec![],
-    })
-}
-
-fn sample_update() -> Body {
-    let p = BlockPtr {
-        addr: [DiskAddr::new(1, 64), DiskAddr::new(2, 64), DiskAddr::NULL],
-        nsub: 32,
-        flags: 0,
-        birth: 0,
-    };
-    Body::MnUpdate(MnUpdate {
-        ino: 1024,
-        generation: 3,
-        delta: InodeDelta {
-            max_size: 1 << 20,
-            max_mtime: Ts {
-                sec: 1_700_000_000,
-                nsec: 5,
-            },
-            ctime: Ts {
-                sec: 1_700_000_000,
-                nsec: 5,
-            },
-            nsub_delta: 32,
-            new_ptrs: vec![(0, p)],
-            seq: 1,
-        },
-        flags: MN_SYNC,
     })
 }
 
@@ -185,7 +155,7 @@ fn stream_parse_incremental_and_crc() {
 #[test]
 fn errors_and_cancel() {
     // Error reply: status in header, ErrInfo body.
-    let mut h = header(Kind::Reply, Op::MnUpdate);
+    let mut h = header(Kind::Reply, Op::TokAcquire);
     h.status = TessErr::NotMetanode;
     let body = Body::Error(ErrInfo {
         hint_node: 3,
@@ -200,7 +170,7 @@ fn errors_and_cancel() {
     assert_eq!(m.body, Some(body));
 
     // Error body with Ok status is refused at encode.
-    let h = header(Kind::Reply, Op::MnUpdate);
+    let h = header(Kind::Reply, Op::TokAcquire);
     assert!(
         catalog::encode_frame(
             h,
@@ -328,10 +298,6 @@ fn message_invariants() {
     let Body::NsdWrite(w) = sample_write() else {
         panic!()
     };
-    let batch = NsdBatch {
-        ios: vec![NsdIo::Write(w.clone()); MAX_NSD_BATCH + 1],
-    };
-    assert_eq!(inv(&Body::NsdBatch(batch)), Err(WireError::TooMany));
     let mut w0 = w;
     w0.nsect = 0;
     assert_eq!(inv(&Body::NsdWrite(w0)), Err(WireError::Invalid));
@@ -356,7 +322,7 @@ fn op_table_is_consistent() {
         assert!(seen.insert((svc, code)), "duplicate code for {op:?}");
         assert_eq!(Op::from_code(svc, code).unwrap(), *op);
     }
-    assert_eq!(Op::ALL.len(), 46);
+    assert_eq!(Op::ALL.len(), 13);
     assert!(!Op::Goodbye.has_reply() && Op::TokAcquire.has_reply());
     assert_eq!(Op::from_code(Svc::Tok, 2), Err(WireError::UnknownOp)); // TokGrant is the reply of 1
 }
@@ -409,19 +375,12 @@ proptest! {
 /// `TESS_BLESS=1 cargo test -p tess-proto golden`.
 #[test]
 fn golden() {
-    let ack = Body::MnUpdateReply(MnUpdateAck {
-        ino: 1024,
-        seq: 1,
-        committed_lsn: 99,
-    });
     let ping = Body::Ping(Ping {
         t_send_ns: 123_456_789,
     });
     let out = [
         ("ping.bin", frame_of(&ping, &[])),
         ("tok_acquire.bin", frame_of(&sample_acquire(), &[])),
-        ("mn_update.bin", frame_of(&sample_update(), &[])),
-        ("mn_update_ack.bin", frame_of(&ack, &[])),
         ("nsd_write.bin", frame_of(&sample_write(), &[0x5a; 4096])),
     ];
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors");

@@ -123,7 +123,6 @@ pub unsafe extern "C" fn tess_node_serve_reply(
         crate::TESS_SERVE_READ => tess_core::svc::ServeOp::Read,
         crate::TESS_SERVE_WRITE => tess_core::svc::ServeOp::Write,
         crate::TESS_SERVE_FLUSH => tess_core::svc::ServeOp::Flush,
-        crate::TESS_SERVE_SUM => tess_core::svc::ServeOp::Sum,
         _ => tess_core::svc::ServeOp::Info,
     };
     let st = if status == 0 {
@@ -185,7 +184,6 @@ pub unsafe extern "C" fn tess_node_nsd_call(
             .nsd_write(cookie, server, id, off, unsafe { slice(data, len) }),
         crate::TESS_SERVE_FLUSH => n.svc.nsd_flush(cookie, server, id),
         crate::TESS_SERVE_INFO => n.svc.nsd_info(cookie, server, id),
-        crate::TESS_SERVE_SUM => n.svc.nsd_sum(cookie, server, id, off, l32),
         _ => return TESS_EINVAL,
     }
     0

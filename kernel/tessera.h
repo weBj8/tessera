@@ -127,8 +127,7 @@ void tess_queue_revoke(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_recover(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_report(const struct tess_action *a);	/* under tm.lock */
 /* One NSD call without retries (-EAGAIN: transient). `buf` holds write
- * data or receives read data (`len` bytes) or checksums (8 bytes per
- * TESS_SUM_CHUNK of `len`). */
+ * data or receives read data (`len` bytes). */
 int tess_nsd_call_once(u32 server, const u8 nsd_id[16], u32 op, u64 off,
 		       void *buf, size_t len, u64 *size);
 int tess_nsd_call(u32 server, const u8 nsd_id[16], u32 op, u64 off, void *buf,

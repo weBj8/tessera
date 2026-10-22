@@ -93,16 +93,14 @@ int tess_nsd_call_once(u32 server, const u8 nsd_id[16], u32 op, u64 off,
 {
 	struct tess_call c;
 	bool read = op == TESS_SERVE_READ;
-	bool sum = op == TESS_SERVE_SUM;
-	size_t recv = read ? len :
-		      sum ? DIV_ROUND_UP(len, TESS_SUM_CHUNK) * 8 : 0;
+	size_t recv = read ? len : 0;
 	int err;
 
 	call_init(&c, recv ? buf : NULL, recv);
 	mutex_lock(&tm.lock);
 	call_add(&c);
 	err = tess_node_nsd_call(tm.node, c.cookie, server, nsd_id, op, off,
-				 read || sum ? NULL : buf, len);
+				 read ? NULL : buf, len);
 	if (err)
 		list_del_init(&c.list);
 	else
@@ -314,28 +312,6 @@ static void tess_serve_work(struct work_struct *w)
 	case TESS_SERVE_INFO:
 		size = bdev_nr_bytes(bdev);
 		break;
-	case TESS_SERVE_SUM: {
-		size_t n = DIV_ROUND_UP(r->size, TESS_SUM_CHUNK) * 8;
-		void *data = kvmalloc(r->size, GFP_NOIO);
-		s64 got;
-
-		buf = kvmalloc(n, GFP_NOIO);
-		if (!data || !buf) {
-			kvfree(data);
-			err = -ENOMEM;
-			break;
-		}
-		err = tess_bdev_rw(bdev, r->off, data, r->size, false);
-		if (!err) {
-			got = tess_block_sums(data, r->size, buf, n);
-			if (got < 0)
-				err = got;
-			else
-				buf_len = got;
-		}
-		kvfree(data);
-		break;
-	}
 	default:
 		err = -EINVAL;
 	}

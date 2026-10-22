@@ -147,17 +147,6 @@
 #define TESS_SERVE_INFO 4
 
 /**
- * Checksums of a range ([`tess_block_sums`]): `size` bytes at `off`;
- * the reply carries 8 bytes per [`TESS_SUM_CHUNK`].
- */
-#define TESS_SERVE_SUM 5
-
-/**
- * Bytes per checksum of [`tess_block_sums`].
- */
-#define TESS_SUM_CHUNK 65536
-
-/**
  * Errors returned by entry points (negated errno values).
  */
 #define TESS_EINVAL -22
@@ -750,15 +739,6 @@ bool tess_node_is_member(const struct tess_node *n, uint32_t node_id);
  * `blob` readable for `len` bytes; outputs writable.
  */
 int32_t tess_lease_parse(const uint8_t *blob, size_t len, uint32_t *valid_ms, uint32_t *lease_ms);
-
-/**
- * Checksums of `data[..len]` (8 bytes per [`TESS_SUM_CHUNK`]) into
- * `out` (`cap` bytes); returns the bytes written or a negative errno.
- *
- * # Safety
- * `data` readable for `len` bytes; `out` writable for `cap` bytes.
- */
-int64_t tess_block_sums(const uint8_t *data, size_t len, uint8_t *out, size_t cap);
 
 /**
  * Membership epoch of this node's view (0 before the first).

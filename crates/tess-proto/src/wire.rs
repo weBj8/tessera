@@ -363,7 +363,7 @@ impl Wire for Bytes {
 }
 
 /// On-disk structures travel in their on-disk encoding (same codec, same
-/// validation), so a pointer read from disk and one received in `MnUpdate`
+/// validation), so a structure read from disk and one received in a message
 /// are checked by identical code.
 macro_rules! via_fixed {
     ($($t:ty),*) => {$(

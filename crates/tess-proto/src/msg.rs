@@ -6,7 +6,6 @@
 //! decode, so `tess-core` only ever sees well-formed messages.
 
 use alloc::vec::Vec;
-use tess_format::addr::{BlockPtr, DiskAddr};
 use tess_wire_derive::Wire;
 
 #[cfg(feature = "arbitrary")]
@@ -34,7 +33,6 @@ fn at_most<T>(v: &[T], n: usize) -> Result<(), WireError> {
 
 /// Limits of B.3/B.7.
 pub const MAX_RELINQUISH: usize = 1024;
-pub const MAX_NSD_BATCH: usize = 64;
 pub const MAX_ACQUIRE_KEYS: usize = 64;
 pub const MAX_HOLDERS: usize = 16_384;
 
@@ -76,8 +74,6 @@ msgs! {
     pub struct TokGrant { pub req_id: u64, pub results: Vec<TokResult> }
     #[wire(check)]
     pub struct TokRelinquish { pub keys: Vec<(TokenKey, Mode, Range64)> }
-    pub struct TokShrink { pub target_count: u32, pub key_types_mask: u32 }
-    pub struct TokShrinkReply { pub released: u32 }
     pub struct TokReport { pub partition: u32, pub cursor: u64 }
     pub struct HeldToken { pub key: TokenKey, pub mode: Mode, pub ranges: Vec<Range64>, pub seq: u64 }
     pub struct TokReportReply {
@@ -85,14 +81,11 @@ msgs! {
         /// POSIX locks this node holds (§11.9), for the lock table.
         pub plocks: Vec<Plock>,
     }
-    pub struct TokTimeoutReport { pub ticket: u64, pub key: TokenKey, pub holder: NodeId, pub waited_ms: u32 }
     /// The sender's mount of the file system (`EXT_FS_ID`) failed a
     /// metadata I/O and stopped all its I/O (§15.5): the token
     /// server recovers its journal and then frees its tokens, as for a
     /// failed node, while the node stays up.
     pub struct TokWithdraw { pub reason: u32 }
-    #[wire(check)]
-    pub struct TokUpgradeInPlace { pub req_id: u64, pub epochs: Epochs, pub req: TokReq }
 }
 
 // ---- POSIX byte-range locks (§11.9) -------------------------------------
@@ -170,12 +163,6 @@ impl TokRelinquish {
     }
 }
 
-impl TokUpgradeInPlace {
-    pub fn check(&self) -> Result<(), WireError> {
-        self.req.check()
-    }
-}
-
 /// Reason in `TokResult::Denied`.
 #[derive(Wire, Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
@@ -237,7 +224,6 @@ msgs! {
         pub ticket: u64, pub key: TokenKey, pub kept_mode: Mode,
         pub kept: Vec<Range64>, pub seq: u64, pub data: Option<BlockImageRef>,
     }
-    pub struct TokFetchImage { pub ticket: u64, pub key: TokenKey }
 }
 
 impl TokRevoke {
@@ -253,70 +239,12 @@ impl TokRevokeReply {
     }
 }
 
-// ---- B.5 MN ------------------------------------------------------------
-pub const MN_SYNC: u32 = 1;
-
-/// Changes requested through `MnSetattr`; `size` is a truncate.
-#[derive(Wire, Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
-pub enum DirOpKind {
-    Insert = 0,
-    Remove = 1,
-    Rename = 2,
-}
-
-msgs! {
-    #[wire(check)]
-    pub struct MnUpdate { pub ino: Ino, pub generation: u32, pub delta: InodeDelta, pub flags: u32 }
-    pub struct MnUpdateAck { pub ino: Ino, pub seq: u64, pub committed_lsn: u64 }
-    pub struct MnGetattr { pub ino: Ino, pub generation: u32, pub want_mask: u32 }
-    pub struct MnGetattrReply { pub attrs: Attrs, pub change_count: u64 }
-    pub struct MnReadPtrs { pub ino: Ino, pub logical_start: u64, pub count: u32 }
-    pub struct MnReadPtrsReply { pub ptrs: Vec<BlockPtr> }
-    pub struct MnSetattr { pub ino: Ino, pub generation: u32, pub mask: u32, pub attrs: Attrs }
-    pub struct MnSetattrReply { pub attrs: Attrs }
-    pub struct MnRelinquished { pub ino: Ino, pub new_mn: NodeId }
-    pub struct DirEntryOp { pub name: Bytes, pub ino: Ino, pub generation: u32, pub dtype: u8, pub new_name: Option<Bytes> }
-    pub struct MnDirOp { pub dir: Ino, pub op: DirOpKind, pub entries: Vec<DirEntryOp> }
-    pub struct MnDirOpReply { pub results: Vec<TessErr> }
-}
-
-impl MnUpdate {
-    pub fn check(&self) -> Result<(), WireError> {
-        if self.flags & !MN_SYNC != 0 {
-            return Err(WireError::NonZeroReserved);
-        }
-        Ok(())
-    }
-}
-
-// ---- B.6 ALLOC ---------------------------------------------------------
-msgs! {
-    pub struct AllocWant { pub pool: u16, pub need_full: u64, pub need_sub: u64, pub prefer_disks: Vec<u32>, pub urgent: bool }
-    pub struct AllocWantReply { pub regions: Vec<u32> }
-    pub struct AllocReport { pub pool: u16, pub region: u32, pub seq: u64, pub free_full: Vec<u32>, pub free_sub: u64 }
-    /// `owners` as runs `(first_region, count, owner)`.
-    pub struct AllocHints { pub generation: u64, pub owners: Vec<(u32, u32, NodeId)> }
-    pub struct AllocFree { pub pool: u16, pub region: u32, pub addrs: Vec<(DiskAddr, u16)> }
-    pub struct AllocRelease { pub pool: u16, pub region: u32 }
-    pub struct InoWant { pub fileset: u32, pub count: u32 }
-}
-
 // ---- B.7 NSD -----------------------------------------------------------
 /// `NsdWrite.flags`.
 pub mod nsd_flags {
     pub const FUA: u32 = 1 << 0;
     pub const PREFLUSH: u32 = 1 << 1;
     pub const ALL: u32 = FUA | PREFLUSH;
-}
-
-/// One element of `NsdBatch`.
-#[derive(Wire, Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
-#[repr(u8)]
-pub enum NsdIo {
-    Read(NsdRead) = 1,
-    Write(NsdWrite) = 2,
 }
 
 msgs! {
@@ -328,13 +256,7 @@ msgs! {
     pub struct NsdWriteReply { pub nsect: u32 }
     pub struct NsdFlush { pub nsd_id: [u8; 16] }
     pub struct NsdInfo { pub nsd_id: [u8; 16] }
-    /// Checksums of a range for a mirror resync (§12.7): the reply bulk
-    /// holds one 8-byte sum per 64 KiB, computed by the server.
-    pub struct NsdSum { pub nsd_id: [u8; 16], pub sector: u64, pub nsect: u32 }
     pub struct NsdInfoReply { pub size: u64, pub sector_size: u32, pub wcache: bool, pub pi: bool, pub state: u8 }
-    #[wire(check)]
-    pub struct NsdBatch { pub ios: Vec<NsdIo> }
-    pub struct NsdBatchReply { pub results: Vec<(TessErr, u32)> }
 }
 
 impl NsdRead {
@@ -358,55 +280,7 @@ impl NsdWrite {
     }
 }
 
-impl NsdBatch {
-    pub fn check(&self) -> Result<(), WireError> {
-        at_most(&self.ios, MAX_NSD_BATCH)?;
-        if self.ios.is_empty() {
-            Err(WireError::Invalid)
-        } else {
-            Ok(())
-        }
-    }
-}
-
-// ---- B.8 SHIP ----------------------------------------------------------
 msgs! {
-    pub struct ShipJoin { pub ino: Ino, pub group_id: u64, pub nodes: Vec<NodeId>, pub chunk: u64, pub map_hash: u64 }
-    pub struct ShipReady { pub ino: Ino, pub group_id: u64 }
-    pub struct ShipIo { pub ino: Ino, pub group_id: u64, pub off: u64, pub len: u32, pub data: DataLoc }
-    pub struct ShipIoReply { pub len: u32 }
-    pub struct ShipEnd { pub ino: Ino, pub group_id: u64 }
-    pub struct ShipAbort { pub ino: Ino, pub group_id: u64, pub failed: NodeId }
-}
-
-// ---- B.9 RECOV and LOCK ------------------------------------------------
-#[derive(Wire, Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
-pub enum SnapPhase {
-    Quiesce = 0,
-    Resume = 1,
-}
-
-#[derive(Wire, Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
-pub enum LockType {
-    Read = 0,
-    Write = 1,
-    Unlock = 2,
-}
-
-msgs! {
-    pub struct RecovFreeze { pub epoch: u64, pub failed: Vec<NodeId> }
-    pub struct RecovNode { pub epoch: u64, pub node: NodeId }
-    pub struct RecovResendDeltas { pub inos: Vec<Ino> }
-    pub struct SnapBarrier { pub fileset: u32, pub snap_id: u32, pub phase: SnapPhase }
-    /// POSIX/OFD/flock owner: `(node, owner cookie)`.
-    pub struct LockOwner { pub node: NodeId, pub pid: u32, pub cookie: u64 }
-    pub struct LockReq { pub ino: Ino, pub owner: LockOwner, pub kind: LockType, pub start: u64, pub len: u64, pub wait: bool }
-    pub struct LockGrant { pub ino: Ino, pub owner: LockOwner, pub start: u64, pub len: u64, pub conflict: Option<LockOwner> }
-    pub struct LockCancel { pub ino: Ino, pub owner: LockOwner }
-    pub struct HeldLock { pub owner: LockOwner, pub kind: LockType, pub start: u64, pub len: u64 }
-    pub struct LockReclaim { pub ino: Ino, pub locks: Vec<HeldLock> }
     /// Empty body (acks and oneways without fields).
     pub struct Empty {}
 }
