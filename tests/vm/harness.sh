@@ -819,7 +819,7 @@ chaos_evidence() {
 			# Kept in each VM (large); the directory block writes here.
 			for v in "${VMS[@]}"; do
 				vm "$v" "echo 0 >/sys/kernel/tracing/tracing_on; cat /sys/kernel/tracing/trace >/root/chaos.trace
-					grep -E 'meta 2 t4 |meta 3 |chaos round' /root/chaos.trace | tail -n 20000" >"$LOGS/chaos.trace.$v" 2>&1 || true
+					grep -E 'meta [2356] t4 |chaos round' /root/chaos.trace | tail -n 40000" >"$LOGS/chaos.trace.$v" 2>&1 || true
 			done
 		fi
 		for v in "${VMS[@]}"; do

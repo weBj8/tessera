@@ -3063,6 +3063,25 @@ impl Fs {
     /// are dirty (sync first).
     pub fn tok_changed(&mut self, key: TokenKey, mode: Mode) -> Result<(), FsError> {
         let barrier = key == barrier_key();
+        if self.cache.trace {
+            let kind = match key {
+                TokenKey::InodeObj { ino } => Some((4, ino)),
+                TokenKey::Inode { ino } => Some((3, ino)),
+                _ if barrier => Some((1, 0)),
+                _ => None,
+            };
+            if let Some((k, ino)) = kind {
+                self.cache.push_event(super::cache::MetaEvent {
+                    what: super::cache::MetaOp::Token,
+                    loc: Loc::new(0, 0),
+                    block_type: k,
+                    owner: ino,
+                    logical: mode as u64,
+                    base: self.locks.held.get(&key).map_or(0, |m| *m as u64),
+                    lsn: 0,
+                });
+            }
+        }
         if mode == Mode::Nl {
             if barrier && self.locks.held.contains_key(&key) {
                 // Its next holder may change the geometry (disk table):

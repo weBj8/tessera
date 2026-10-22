@@ -111,6 +111,13 @@ pub enum MetaOp {
     StaleRead = 3,
     /// Journal replay wrote this version.
     Replay = 4,
+    /// A metadata token changed: `block_type` its kind (3 inode record,
+    /// 4 inode object, 1 the barrier), `owner` its inode, `logical` the
+    /// mode now held and `base` the one held before (`Mode`: 0 none, 1
+    /// RO, 2 XW).
+    Token = 5,
+    /// A clean (or uncached) unit was modified: `base` the version it had.
+    Dirty = 6,
 }
 
 /// A dirty unit handed to the journal writer.
@@ -441,6 +448,24 @@ impl Cache {
     fn put_dirty(&mut self, loc: Loc, data: Vec<u8>, kind: u16, unsealed: bool) {
         let len = data.len();
         let was = self.units.get(&loc).is_some_and(|u| u.dirty && u.unsealed);
+        if self.trace && !self.units.get(&loc).is_some_and(|u| u.dirty) {
+            let base = self
+                .units
+                .get(&loc)
+                .and_then(|u| tess_format::block::peek(&u.data))
+                .map_or(0, |p| p.lsn);
+            if let Some(p) = tess_format::block::peek(&data) {
+                self.push_event(MetaEvent {
+                    what: MetaOp::Dirty,
+                    loc,
+                    block_type: p.block_type,
+                    owner: p.owner_ino,
+                    logical: p.logical,
+                    base,
+                    lsn: 0,
+                });
+            }
+        }
         let old = self.units.insert(
             loc,
             Unit {
@@ -576,16 +601,21 @@ impl Cache {
             self.seen.clear();
         }
         self.seen.insert(loc, (*p, newest));
-        if self.events.len() < 4096 {
-            self.events.push(MetaEvent {
-                what,
-                loc,
-                block_type: p.block_type,
-                owner: p.owner_ino,
-                logical: p.logical,
-                base,
-                lsn,
-            });
+        self.push_event(MetaEvent {
+            what,
+            loc,
+            block_type: p.block_type,
+            owner: p.owner_ino,
+            logical: p.logical,
+            base,
+            lsn,
+        });
+    }
+
+    /// Queue a traced event (dropped past 64k events not taken).
+    pub fn push_event(&mut self, e: MetaEvent) {
+        if self.events.len() < 1 << 16 {
+            self.events.push(e);
         }
     }
 
