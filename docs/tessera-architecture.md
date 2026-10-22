@@ -654,7 +654,8 @@ write(fd, off, len)
 writeback (writepages):
   ├─ gather the dirty folios of each block; runs of whole blocks form groups of up to 32
   ├─ map the group in one transaction (new whole blocks UNWRITTEN)
-  ├─ write the blocks on the writeback workqueue, every copy, up to 64 in flight
+  ├─ write the blocks on the writeback workqueue, every copy, up to 64 in flight; blocks that
+  │  follow each other on every copy's disk go out as one write of up to 16 blocks (1 MiB)
   └─ the last write of the group marks it written in one transaction, then ends the folios' writeback
 ```
 

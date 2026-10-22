@@ -770,11 +770,16 @@ static void compare_copies(struct tess_sb *s, const struct tess_io *io,
 	tess_buf_free(tmp, io->len);
 }
 
-/* Read or write a block of file data at every copy of `l` (copies_io). */
+/*
+ * Read or write file data at every copy of `l` (copies_io): one block, or
+ * a run of `len / block size` blocks that follow each other in the file
+ * and on every copy's disk (writeback merges them into one I/O).
+ */
 int tess_loc_rw(struct tess_sb *s, const struct tess_loc *l, void *buf,
 		size_t len, bool write)
 {
 	struct rw_arg a = { .buf = buf, .len = len, .write = write };
+	u64 bs = s->block_size, b, nb = max_t(u64, 1, len / bs);
 	u32 missed = 0;
 	int err, i;
 
@@ -793,7 +798,9 @@ int tess_loc_rw(struct tess_sb *s, const struct tess_loc *l, void *buf,
 		if (!(missed & BIT(i)))
 			continue;
 		copy_at(l->disk, l->off, l->alt, i, &d, &o);
-		tess_fs_missed_data(s->fs, l->ino, l->logical, d, o);
+		for (b = 0; b < nb; b++)
+			tess_fs_missed_data(s->fs, l->ino, l->logical + b, d,
+					    o + b * bs);
 	}
 	tess_unlock(s);
 	return err;

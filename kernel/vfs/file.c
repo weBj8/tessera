@@ -366,6 +366,13 @@ static int write_batch(struct inode *inode, struct folio **f, int n, void *buf)
 #define TESS_WB_GROUP TESS_MAP_RANGE_MAX
 /* More than a group: the open group's blocks are counted, not queued. */
 #define TESS_WB_PAR (2 * TESS_WB_GROUP)
+/*
+ * Blocks of a group that follow each other on every copy's disk go out
+ * as one write of up to TESS_WB_RUN blocks (1 MiB, the NSD request
+ * limit): one 64 KiB write per block kept a stream at about half the
+ * disk's speed.
+ */
+#define TESS_WB_RUN 16
 
 /*
  * One writeback pass: its blocks in flight. Allocated, with a reference
@@ -403,6 +410,8 @@ struct tess_wb_work {
 	struct folio *f[TESS_BATCH];
 	int n;
 	struct tess_loc loc;		/* mapped by the group */
+	int idx;			/* in the group */
+	int run;			/* blocks it writes from idx (0: in another's run) */
 	int err;
 };
 
@@ -482,21 +491,46 @@ static void tess_wb_work_fn(struct work_struct *w)
 	int err = 0, i;
 
 	if (g) {
+		int k = max(ww->run, 1), j;
 		size_t len = 0;
+		void *rbuf = buf;
 
-		if (!buf) {
+		/* A run of blocks: one buffer, one write. */
+		if (k > 1) {
+			rbuf = kvmalloc(k * s->block_size, GFP_NOFS);
+			if (!rbuf) {
+				k = 1;	/* each block of the run alone, below */
+				rbuf = buf;
+			}
+		}
+		if (!rbuf) {
 			err = -ENOMEM;
 		} else {
-			for (i = 0; i < ww->n; i++) {
-				memcpy_from_folio(buf + len, ww->f[i], 0,
-						  folio_size(ww->f[i]));
-				len += folio_size(ww->f[i]);
+			for (j = 0; j < k; j++) {
+				struct tess_wb_work *x = g->works[ww->idx + j];
+
+				for (i = 0; i < x->n; i++) {
+					memcpy_from_folio(rbuf + len, x->f[i], 0,
+							  folio_size(x->f[i]));
+					len += folio_size(x->f[i]);
+				}
 			}
-			err = tess_loc_rw(s, &ww->loc, buf, len, true);
+			err = tess_loc_rw(s, &ww->loc, rbuf, len, true);
 		}
+		if (rbuf && rbuf != buf)
+			kvfree(rbuf);
 		tess_buf_put(s, buf);
-		ww->err = err;
-		if (atomic_dec_and_test(&g->left))
+		for (j = 0; j < k; j++)
+			g->works[ww->idx + j]->err = err;
+		/* A run that could not get its buffer: the rest one by one. */
+		if (k < ww->run)
+			for (j = 1; j < ww->run; j++) {
+				struct tess_wb_work *x = g->works[ww->idx + j];
+
+				x->run = 1;
+				queue_work(tm.wb_wq, &x->work);
+			}
+		if (atomic_sub_and_test(k, &g->left))
 			wb_group_done(g, inode);
 		return;
 	}
@@ -550,6 +584,23 @@ static void wb_submit(struct inode *inode, struct tess_wb *wb,
 	queue_work(tm.wb_wq, &ww->work);
 }
 
+/* Whether block `b` follows block `a` on the disk of every copy. */
+static bool loc_follows(const struct tess_loc *a, const struct tess_loc *b,
+			u64 bs)
+{
+	int j;
+
+	if (b->disk != a->disk || b->off != a->off + bs)
+		return false;
+	for (j = 0; j < ARRAY_SIZE(a->alt); j++) {
+		if (b->alt[j].disk != a->alt[j].disk)
+			return false;
+		if (a->alt[j].disk && b->alt[j].off != a->alt[j].off + bs)
+			return false;
+	}
+	return true;
+}
+
 /* Map a group in one transaction and queue its blocks' writes. */
 static void wb_group_submit(struct inode *inode, struct tess_wb_group *g)
 {
@@ -582,10 +633,23 @@ static void wb_group_submit(struct inode *inode, struct tess_wb_group *g)
 	for (i = 0; i < g->n; i++) {
 		g->works[i]->g = g;
 		g->works[i]->loc = loc[i];
+		g->works[i]->idx = i;
+		g->works[i]->run = 0;
+	}
+	/* Runs of blocks that follow each other on every copy. */
+	for (i = 0; i < g->n;) {
+		int k = 1;
+
+		while (i + k < g->n && k < TESS_WB_RUN &&
+		       loc_follows(&loc[i + k - 1], &loc[i + k], s->block_size))
+			k++;
+		g->works[i]->run = k;
+		i += k;
 	}
 	kfree(loc);
 	for (i = 0; i < g->n; i++)
-		queue_work(tm.wb_wq, &g->works[i]->work);
+		if (g->works[i]->run)
+			queue_work(tm.wb_wq, &g->works[i]->work);
 }
 
 /* Wait until at most `left` batches of `wb` are in flight. */
