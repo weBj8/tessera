@@ -1786,13 +1786,13 @@ int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 			if (err)
 				break;
 			/*
-			 * The barrier is held for at most about 10 s at a time:
-			 * a revoke of it must be answered within its deadline
+			 * Turns of at most about 10 s with the mount locked: a
+			 * revoke of a token the step holds (the barrier for
+			 * system files and moves, an inode's tokens for a
+			 * repair, §18.2) must be answered within its deadline
 			 * (a turn of 256 inodes copying blocks over the network
-			 * took more than 45 s and got this node expelled), but
-			 * each time it moves every node commits and checkpoints
-			 * (turns of 16 inodes made a repair take hours). Steps
-			 * of 16 inodes until the time is up.
+			 * took more than 45 s and got this node expelled).
+			 * Steps of 16 inodes until the time is up.
 			 */
 			do {
 				c = 0;

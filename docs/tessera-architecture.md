@@ -769,7 +769,7 @@ A data write goes to every copy of the block at once. A node that fails during i
 1. The NSD goes `recovering`: every node writes to it, nobody reads from it.
 2. `tess` waits until every node runs the new configuration epoch, then raises the disk's started repair generation (misses recorded from then on carry it).
 3. A `REPAIR` job (§18.2) collects, under the barrier, the inodes of every slot's list with a current entry for the disk (every inode if one entry is for inode 0) and visits them:
-   - metadata first, under the barrier, at most about 10 seconds per turn: every copy on the disk of the inode's metadata blocks is rewritten from a fresh copy (the newest version, §7.3), and blocks with fewer than the configured copies get the missing ones;
+   - metadata first, in turns of at most about 10 seconds, under the inode's object and record tokens (the barrier for system files, §18.2): every copy on the disk of the inode's metadata blocks is rewritten from a fresh copy (the newest version, §7.3), and blocks with fewer than the configured copies get the missing ones;
    - then data, under the file's range token: every copy on the disk is rewritten from a fresh copy (copies that missed a write are not all marked stale, §12.4a) and stale bits are cleared; blocks that lack copies get them.
 4. If the disk went down again during the repair (a write to it failed), `tess nsd start` reports it and leaves it down, its entries all current. Else it sets the completed repair generation to the started one, retiring every entry recorded before the repair began, and sets the NSD `up`. Entries recorded during the repair (only a write that failed on the recovering disk makes one, and that declares the disk down again) stay current for its next repair.
 
@@ -1081,7 +1081,7 @@ One CLI, `tess`, talking to the local `tesserad` (root only). Every command corr
 
 - Whole-file-system work runs as jobs: restripe, re-replication, repair of a disk, disk emptying, pool migration, metadata copy changes.
 - A job lives in the configuration (`[[job]]`, changed by job commands of the configuration store without an epoch change). It is split into chunks of 16,384 inodes; every `tesserad` that mounts the file system claims chunks, runs them in its module (`JOB_STEP`) and reports them done or failed. Chunks of a node declared failed or restarted go back to the pool. One job runs per file system at a time.
-- In a chunk, metadata work runs under the barrier token in steps of at most about 10 seconds; each regular file's data moves under its range token in `XW`, in batches of 16 blocks that are copied, flushed and switched.
+- In a chunk, metadata work runs in steps of at most about 10 seconds: under the barrier token for system files, and for moving metadata off a disk or changing metadata copies; a repair of a user inode's metadata copies needs only that inode's object token (`RO`, so nobody else changes its blocks meanwhile) and record token. Each regular file's data moves under its range token in `XW`, in batches of 16 blocks that are copied, flushed and switched.
 - Repair jobs visit only inodes on the missed-update lists (§12.4).
 
 ### 18.3 Disks while mounted

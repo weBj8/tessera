@@ -1989,8 +1989,17 @@ impl Fs {
             super::bmap::MetaFix::Repair(d) => self.repair_scope(d),
             _ => None,
         };
+        // A repair of a user inode's metadata needs only that inode's tokens
+        // (§12.7): its object token keeps every other node from changing
+        // its blocks (one that held it in XW committed when giving it up),
+        // and its record token covers the pointers. System files and the
+        // other fixes need the barrier. A repair under the barrier for
+        // every step made the job, the other nodes' work and the other
+        // nodes' chunks of the job hand the barrier back and forth, every
+        // node dropping its cache each time: a repair under load stalled.
+        let per_inode = matches!(fix, super::bmap::MetaFix::Repair(_));
         let r = self.run(|c| {
-            if c.locks.enabled {
+            if c.locks.enabled && !per_inode {
                 c.need(barrier_key(), Mode::Xw)?;
             }
             let mut copies = 0;
@@ -2009,6 +2018,13 @@ impl Fs {
                     }
                     if scope.as_ref().is_some_and(|s| !s.contains(&ino)) {
                         continue;
+                    }
+                    if c.locks.enabled && per_inode {
+                        if ino < sysino::FIRST_USER {
+                            c.need(barrier_key(), Mode::Xw)?;
+                        } else {
+                            c.need(TokenKey::InodeObj { ino }, Mode::Ro)?;
+                        }
                     }
                     copies += c.repair_meta_of(ino, fix)?;
                     done += 1;
