@@ -5,6 +5,9 @@ obj-m := tessera.o
 tessera-y := main.o net/tcp.o net/call.o ctl/genl.o blk/disk.o vfs/super.o \
 	vfs/inode.o vfs/file.o vfs/tok.o vfs/xattr.o vfs/flock.o vfs/export.o vfs/snap.o tess_rust.o
 ccflags-y := -I$(src)
+# The release (workspace version), shown in /sys/module/tessera/version.
+TESS_VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' $(src)/../Cargo.toml | head -n 1)
+ccflags-y += -DTESS_VERSION='"$(TESS_VERSION)"'
 
 # Rust codegen flags matching the kernel build (arch/x86/Makefile and the
 # top-level Makefile): kernel target spec, kernel code model, no red zone,

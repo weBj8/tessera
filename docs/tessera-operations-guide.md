@@ -30,19 +30,42 @@ system.
 
 ## 2. Installing
 
-Build the programs and the module ([development.md](development.md)), put
-`tessera.ko`, `tess`, `tesserad`, `tess-tools`, `dist/tesserad.service` and
-`dist/install.sh` in one directory on every node, and run as root:
+Tessera ships as two packages, built for Arch Linux (the distribution the
+test cluster runs) from a release source tarball:
+
+| Package | Contents |
+|---|---|
+| `tessera` | `tess`, `tesserad`, `tess-tools` in `/usr/bin`, `tesserad.service`, `/etc/default/tesserad`, the documentation |
+| `tessera-dkms` | The module's source in `/usr/src/tessera-VERSION`; DKMS builds `tessera.ko` for every installed kernel, and again for each kernel installed later |
+
+Build them once, on a machine with Rust (`rustup`, with the `rust-src`
+component) and `base-devel`:
 
 ```sh
-./install.sh                         # KVER=... for another kernel than the running one
-systemctl enable --now tesserad      # loads the module (modprobe tessera) and starts the daemon
+dist/package.sh .                     # tessera-VERSION.tar.gz: committed sources, crates vendored
+sed "s/@VERSION@/VERSION/" dist/arch/PKGBUILD >PKGBUILD
+makepkg -f                            # tessera-VERSION-1-x86_64.pkg.tar.zst, tessera-dkms-…
 ```
 
-`install.sh` puts the programs in `/usr/local/bin`, the module in
-`/lib/modules/$KVER/extra` (then `depmod`) and the unit in
-`/etc/systemd/system`. The module must be built for exactly the running
-kernel. There are no distribution packages yet.
+Install both on every node, then start the daemon:
+
+```sh
+pacman -U tessera-*.pkg.tar.zst       # DKMS builds the module for the running kernel
+systemctl enable --now tesserad       # loads the module (modprobe tessera) and starts the daemon
+modinfo -F version tessera            # the release the module was built from
+```
+
+The DKMS build needs the kernel's headers (`linux-headers` for the stock
+kernel) and a Rust toolchain on the node (the module links Rust code built
+with the kernel's flags). Options for `tesserad` go in
+`/etc/default/tesserad`.
+
+Without packages (development builds), `dist/install.sh` installs the
+programs in `/usr/local/bin`, the module in `/lib/modules/$KVER/extra` and
+the unit in `/etc/systemd/system` from one directory holding `tessera.ko`,
+`tess`, `tesserad`, `tess-tools` and `tesserad.service`
+([development.md](development.md)). Use one way or the other on a node, not
+both.
 
 Nodes need to reach each other on the data network (TCP 1191, kernel
 transport and NSD traffic) and the admin port (TCP 1192, `tesserad`). Port
@@ -428,7 +451,7 @@ Upgrade one node at a time while the others keep working:
 ```sh
 umount /mnt/fs1
 systemctl stop tesserad && rmmod tessera
-./install.sh                                  # the new build
+pacman -U tessera-*.pkg.tar.zst               # the new release (DKMS rebuilds the module)
 systemctl start tesserad
 tess fs mount fs1 /mnt/fs1
 ```

@@ -1,0 +1,53 @@
+# Maintainer: Tessera developers
+# Packages for Arch Linux (the test cluster's distribution). Build from
+# the source tarball dist/package.sh makes, in the same directory:
+#   dist/package.sh . && makepkg -f
+pkgbase=tessera
+pkgname=(tessera tessera-dkms)
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc="Tessera shared-disk cluster file system"
+arch=(x86_64)
+url="https://forgejo.wolf109909.top/webj8/tessera"
+license=(GPL-2.0-only)
+makedepends=(rust cargo)
+source=("tessera-$pkgver.tar.gz")
+sha256sums=(SKIP)
+options=(!lto !debug)
+
+build() {
+	cd "tessera-$pkgver"
+	cargo build --release --offline --locked -p tess-cli -p tesserad -p tess-tools
+}
+
+check() {
+	cd "tessera-$pkgver"
+	cargo test --release --offline --locked -p tess-format -p tess-proto --quiet
+}
+
+package_tessera() {
+	pkgdesc="Tessera cluster file system: daemon, administration commands, systemd unit"
+	depends=(glibc gcc-libs tessera-dkms)
+	backup=(etc/default/tesserad)
+	cd "tessera-$pkgver"
+	install -Dm755 target/release/tess "$pkgdir/usr/bin/tess"
+	install -Dm755 target/release/tesserad "$pkgdir/usr/bin/tesserad"
+	install -Dm755 target/release/tess-tools "$pkgdir/usr/bin/tess-tools"
+	sed 's|/usr/local/bin/tesserad|/usr/bin/tesserad|' dist/tesserad.service |
+		install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/system/tesserad.service"
+	install -Dm644 dist/tesserad.default "$pkgdir/etc/default/tesserad"
+	install -Dm644 dist/tessera.modules-load "$pkgdir/usr/lib/modules-load.d/tessera.conf"
+	install -d "$pkgdir/usr/share/doc/tessera"
+	install -m644 README.md docs/*.md "$pkgdir/usr/share/doc/tessera/"
+}
+
+package_tessera-dkms() {
+	pkgdesc="Tessera cluster file system: kernel module (DKMS)"
+	# The module is Rust built with build-std: a toolchain with rust-src.
+	depends=(dkms rust make)
+	cd "tessera-$pkgver"
+	local dst="$pkgdir/usr/src/tessera-$pkgver"
+	install -d "$dst"
+	cp -a Cargo.toml Cargo.lock .cargo crates kernel vendor dkms.conf "$dst/"
+	rm -rf "$dst/kernel/rust-target"
+}

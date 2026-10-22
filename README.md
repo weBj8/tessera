@@ -59,7 +59,7 @@ filesets, …) is listed in the architecture's non-goals (§2).
 | `crates/tess-cli` | `tess`, the administration CLI |
 | `crates/tess-tools` | `tess-tools`: offline disk tools (labels, `mkfs`, `dump`, `fsck`) in user space |
 | `kernel/` | `tessera.ko`: C glue for the VFS, block layer, TCP and generic netlink, linked with `tess-kabi` |
-| `dist/` | `install.sh` and the systemd unit |
+| `dist/` | Packaging: `package.sh` (release source tarball), `arch/PKGBUILD` (packages, module by DKMS), the systemd unit; `install.sh` for development builds |
 | `tests/vm/` | VM cluster harness and its helpers, xfstests support |
 | `fuzz/` | cargo-fuzz targets for the format and protocol decoders |
 
@@ -89,11 +89,12 @@ before committing and the VM tests.
 
 ## Try it
 
-On every node, as root, from a directory with `tessera.ko`, `tess`,
-`tesserad`, `tess-tools`, `tesserad.service` and `install.sh`:
+On every node, as root, install the packages
+([operations guide §2](docs/tessera-operations-guide.md#2-installing)) and
+start the daemon:
 
 ```sh
-./install.sh && systemctl enable --now tesserad
+pacman -U tessera-*.pkg.tar.zst && systemctl enable --now tesserad
 ```
 
 Then, on the first node:

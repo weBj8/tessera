@@ -1,0 +1,4 @@
+# Options for tesserad (tesserad --help), read by tesserad.service.
+# For example a bearer token for the metrics endpoint:
+#   TESSERAD_OPTS=--metrics-token-file /etc/tessera/metrics.token
+TESSERAD_OPTS=

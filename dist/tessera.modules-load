@@ -1,0 +1,2 @@
+# Load the Tessera module at boot (tesserad.service also loads it).
+tessera

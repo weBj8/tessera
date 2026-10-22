@@ -6,7 +6,7 @@
 # on every VM, creates the cluster configuration with `tess`, loads the
 # module, starts tesserad and checks that every node sees all peers up.
 #
-# Usage: tests/vm/harness.sh {deploy|restart|up|check|single|cluster|stress|failover|copies|pools|upgrade|chaos|xfstests|down|logs|all}
+# Usage: tests/vm/harness.sh {deploy|package|restart|up|check|single|cluster|stress|failover|copies|pools|upgrade|chaos|xfstests|down|logs|all}
 #
 #   up/check  step 1: cluster formation: config store (Raft) on every
 #             node, full TCP mesh
@@ -154,6 +154,57 @@ deploy() {
 			# only: a tessera mount may be stuck.
 			sync -f /opt/tessera/tessera.ko"
 	done
+}
+
+# Install from the release packages instead of a deploy: the source
+# tarball (dist/package.sh, committed files only), packages built with
+# makepkg on the build VM (dist/arch/PKGBUILD), installed with pacman on
+# every VM; DKMS builds the module for the running kernel. What a deploy
+# installed by hand is removed first, so the packaged files are the ones
+# that run.
+package_step() {
+	local ver tgz pkgs v
+	ver=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -n 1)
+	log "source tarball (committed files: HEAD $(git -C "$ROOT" rev-parse --short HEAD))"
+	tgz=$("$ROOT/dist/package.sh" "$LOGS/pkg")
+	sed "s/@VERSION@/$ver/" "$ROOT/dist/arch/PKGBUILD" >"$LOGS/pkg/PKGBUILD"
+	scp -q "$tgz" "$LOGS/pkg/PKGBUILD" "$HOST:/tmp/"
+	ssh "$HOST" "incus exec $BUILD_VM -- mkdir -p /root/pkg && incus file push -q /tmp/PKGBUILD /tmp/$(basename "$tgz") $BUILD_VM/root/pkg/"
+	log "makepkg on $BUILD_VM"
+	vm "$BUILD_VM" "set -e
+		id builder >/dev/null 2>&1 || useradd -m builder
+		rm -rf /home/builder/pkg; cp -r /root/pkg /home/builder/pkg; chown -R builder /home/builder/pkg
+		# The builder's toolchain is root's (rustup), read-only.
+		cd /home/builder/pkg
+		su builder -c 'export RUSTUP_HOME=/root/.rustup CARGO_HOME=/home/builder/.cargo PATH=/root/.cargo/bin:\$PATH; makepkg -f --nodeps --noconfirm' >/root/pkg/makepkg.log 2>&1 ||
+			{ tail -n 40 /root/pkg/makepkg.log; exit 1; }
+		rm -rf /root/pkg/out; mkdir -p /root/pkg/out; cp /home/builder/pkg/*.pkg.tar.* /root/pkg/out/
+		ls /root/pkg/out"
+	pkgs=$(vm "$BUILD_VM" "cd /root/pkg/out && ls *.pkg.tar.*" | tr '\n' ' ')
+	for p in $pkgs; do
+		ssh "$HOST" "incus file pull -q $BUILD_VM/root/pkg/out/$p /tmp/$p"
+	done
+	for v in "${VMS[@]}"; do
+		log "installing the packages on $v"
+		for p in $pkgs; do
+			ssh "$HOST" "incus file push -q /tmp/$p $v/root/$p"
+		done
+		vm "$v" "set -e
+			systemctl stop tesserad 2>/dev/null || true
+			if lsmod | grep -q '^tessera '; then rmmod tessera; fi
+			rm -f /usr/local/bin/tess /usr/local/bin/tesserad /usr/local/bin/tess-tools \
+				/etc/systemd/system/tesserad.service /lib/modules/*/extra/tessera.ko*
+			depmod -a
+			cd /root && pacman -U --noconfirm --needed $pkgs >/root/pacman.log 2>&1 ||
+				{ tail -n 40 /root/pacman.log; exit 1; }
+			systemctl daemon-reload
+			dkms status tessera | grep -q \"\$(uname -r).*installed\"
+			[ \"\$(modinfo -F version tessera)\" = $ver ]
+			[ \"\$(command -v tesserad)\" = /usr/bin/tesserad ]
+			tess --version | grep -q $ver
+			sync -f /usr/bin/tesserad"
+	done
+	log "PASS: tessera $ver packages built and installed on ${VMS[*]} (module by DKMS)"
 }
 
 # Build only the kernel module on the build VM (fast compile check).
@@ -830,7 +881,7 @@ chaos_evidence() {
 		local id
 		id=$(vm "${VMS[0]}" "tess fs list" | awk '$1 == "fs3" {print $2}')
 		vm "${VMS[0]}" "systemctl stop tesserad; sleep 1; rmmod tessera
-			timeout 1800 /opt/tessera/tess-tools fsck --fs-id $id $(data_disk "${VMS[0]}") 2>&1 | grep -v '^ *[0-9]* s ' | tail -n 80" || true
+			timeout 1800 tess-tools fsck --fs-id $id $(data_disk "${VMS[0]}") 2>&1 | grep -v '^ *[0-9]* s ' | tail -n 80" || true
 	} >"$LOGS/chaos.evidence" 2>&1
 	tail -n 80 "$LOGS/chaos.evidence" >&2
 }
@@ -1610,6 +1661,7 @@ panic_step() {
 mkdir -p "$LOGS"
 case ${1:-all} in
 deploy) deploy ;;
+package) package_step ;;
 restart) restart_vms ;;
 kbuild) kbuild ;;
 up) up ;;
@@ -1635,7 +1687,7 @@ all)
 	done
 	;;
 *)
-	echo "usage: $0 {deploy|restart|up|check|single|cluster|stress|failover|panic|copies|pools|upgrade|chaos|xfstests|down|logs|all}" >&2
+	echo "usage: $0 {deploy|package|restart|up|check|single|cluster|stress|failover|panic|copies|pools|upgrade|chaos|xfstests|down|logs|all}" >&2
 	exit 2
 	;;
 esac

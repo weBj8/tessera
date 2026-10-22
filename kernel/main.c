@@ -470,5 +470,8 @@ module_init(tessera_init);
 module_exit(tessera_exit);
 
 MODULE_LICENSE("GPL");
+#ifdef TESS_VERSION
+MODULE_VERSION(TESS_VERSION);
+#endif
 MODULE_DESCRIPTION("Tessera parallel cluster file system");
 MODULE_AUTHOR("Tessera developers");
