@@ -721,7 +721,7 @@ With two copies of both data and metadata, the file system stays mounted and com
 
 - The first copy of a data block follows the stripe (§10.2); each further copy goes to a disk of a failure group none of the earlier copies is in, starting after the previous copy's disk, among ready disks of the file's pool that are not down.
 - Metadata blocks get their copies the same way among the `system` pool's metadata disks. The system files' blocks get theirs at creation; the descriptor names every copy of the blocks it points to.
-- With fewer failure groups than copies, a block gets as many copies as there are failure groups and the inode is flagged ill-replicated, to be fixed by `tess fs restripe --replicate` once there are enough.
+- With fewer failure groups than copies (or with disks down), a block gets as many copies as it can, like GPFS `strictReplication=whenpossible`. A block short of copies because a disk is down puts its file on the missed-update lists (§12.4), and the disk's repair adds the missing copies. One short because there are not enough failure groups stays so until there are and `tess fs restripe --replicate` runs; `tess file copies` shows a file's blocks' copies. (The inode flag `ILL_REPLICATED` is reserved, unused.)
 - No operation ever puts two copies of a block in one failure group: a restripe that would move a block's first copy to a disk in the failure group of another copy leaves it where it is, and moves off a disk, migrations and repairs pick their targets outside the other copies' failure groups.
 
 ### 12.3 I/O on copies
@@ -1115,7 +1115,7 @@ Each build has a feature level and a minimum level it can run at. `tesserad` rep
 
 ### 19.3 Configuration
 
-The configuration document has a schema version; the leader migrates it once the committed feature level is raised.
+The committed feature level (`cluster.level`) versions the configuration document. A feature level adds fields only with defaults, which builds of that level read; a build that does not support the committed level refuses to join (§18.4), so no node ever reads a document it does not understand, and no migration step is needed. A change that cannot be expressed that way needs a new level whose builds convert the document when the level is committed.
 
 ---
 
