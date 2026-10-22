@@ -6,7 +6,7 @@
 # on every VM, creates the cluster configuration with `tess`, loads the
 # module, starts tesserad and checks that every node sees all peers up.
 #
-# Usage: tests/vm/harness.sh {deploy|up|check|single|cluster|stress|failover|copies|pools|upgrade|chaos|xfstests|down|logs|all}
+# Usage: tests/vm/harness.sh {deploy|restart|up|check|single|cluster|stress|failover|copies|pools|upgrade|chaos|xfstests|down|logs|all}
 #
 #   up/check  step 1: cluster formation: config store (Raft) on every
 #             node, full TCP mesh
@@ -189,8 +189,9 @@ down() {
 			rm -rf /var/lib/tessera /etc/tessera; true")" || true
 		# A module that cannot be unloaded (a mount stuck in the kernel)
 		# would survive into the next run: restart the VM instead.
-		if vm "$v" "lsmod | grep -q '^tessera '"; then
-			log "$v: tessera module stuck, restarting the VM"
+		if ! timeout 60 ssh -o BatchMode=yes "$HOST" incus exec "$v" -- true || vm "$v" "lsmod | grep -q '^tessera '"; then
+			log "$v: tessera module stuck (or the VM hangs), restarting the VM; console in $LOGS/$v.console"
+			save_console "$v"
 			timeout 20 ssh -o BatchMode=yes "$HOST" incus exec "$v" -- sync -f / || true
 			ssh "$HOST" "incus restart --force $v"
 			until vm "$v" true 2>/dev/null; do sleep 2; done
@@ -1539,9 +1540,30 @@ wait_all() {
 	return $rc
 }
 
+# The VM's serial console since its boot (kernel oopses, stack overflows,
+# lockups that never reach its log files), before a restart wipes it.
+save_console() {
+	ssh "$HOST" "incus console $1 --show-log 2>/dev/null | tail -n 400" >"$LOGS/$1.console" 2>&1 || true
+}
+
+# Restart every VM (a clean start for a run), keeping each one's console
+# from before in $LOGS/NAME.console.prev.
+restart_vms() {
+	local v
+	for v in "${VMS[@]}"; do
+		save_console "$v"
+		mv -f "$LOGS/$v.console" "$LOGS/$v.console.prev" 2>/dev/null || true
+		ssh "$HOST" "incus restart --force $v 2>/dev/null || incus start $v"
+	done
+	for v in "${VMS[@]}"; do
+		until vm "$v" true 2>/dev/null; do sleep 2; done
+	done
+}
+
 logs() {
 	local v
 	for v in "${VMS[@]}"; do
+		save_console "$v"
 		vm "$v" "dmesg | grep tessera" >"$LOGS/$v.dmesg" || true
 		vm "$v" "journalctl -u tesserad -b --no-pager -o cat" >"$LOGS/$v.tesserad" 2>&1 || true
 	done
@@ -1588,6 +1610,7 @@ panic_step() {
 mkdir -p "$LOGS"
 case ${1:-all} in
 deploy) deploy ;;
+restart) restart_vms ;;
 kbuild) kbuild ;;
 up) up ;;
 check) check ;;
@@ -1612,7 +1635,7 @@ all)
 	done
 	;;
 *)
-	echo "usage: $0 {deploy|up|check|single|cluster|stress|failover|panic|copies|pools|upgrade|chaos|xfstests|down|logs|all}" >&2
+	echo "usage: $0 {deploy|restart|up|check|single|cluster|stress|failover|panic|copies|pools|upgrade|chaos|xfstests|down|logs|all}" >&2
 	exit 2
 	;;
 esac

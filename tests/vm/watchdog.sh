@@ -59,6 +59,8 @@ evidence() {
 		in_vm "$v" "journalctl -u tesserad -b --no-pager -o short-monotonic | tail -n 40"
 		echo "### cluster view"
 		in_vm "$v" "tess cluster status; tess node list; tess nsd list; tess fs list"
+		echo "### serial console (oopses, lockups)"
+		timeout 30 incus console "$v" --show-log 2>&1 | grep -aiE -B2 -A40 'BUG|Oops|panic|lockup|stack guard|RIP:|Call Trace' | tail -n 120
 	done
 }
 
