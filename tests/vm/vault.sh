@@ -113,7 +113,7 @@ wait)
 		state=$(printf '%s\n' "$st" | tail -n 1)
 		case $last in "== EXIT "*) break ;; esac
 		# Not started yet (a wait issued with its start): a grace minute.
-		if [ "$state" = GONE ] && [ "$last" = GONE ] && [ $(($(date +%s) - t0)) -lt 60 ]; then
+		if [ "$state" = GONE ] && [ "$last" = "$state" ] && [ $(($(date +%s) - t0)) -lt 120 ]; then
 			sleep 10
 			continue
 		fi
