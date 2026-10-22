@@ -10,7 +10,8 @@
 #   tests/vm/bench.sh [CASE...]            # all cases by default
 #   tests/vm/vault.sh start bench 'tests/vm/bench.sh'   # on the host, in tmux
 #
-# Cases: xfs tess1 tess3. Every case wipes the data disks and the cluster
+# Cases: xfs tess1 tess3 tess3c2 ceph1 ceph3 ceph3c2 (c2: two copies of
+# every block, GPFS -m 2 -r 2 against Ceph pools of size 2). Every case wipes the data disks and the cluster
 # (harness `up`). Results: $LOGS/bench/results.txt (one "CASE TEST VALUE
 # UNIT" per line) and results.md (a table). BENCH_SIZE (2G) is the size of
 # the sequential files, BENCH_TIME (30) the seconds of each random test,
@@ -219,22 +220,29 @@ multi_node() {
 	result $c shared-file-write "$r" MiB/s
 }
 
-case_tess3() {
-	local i r
+case_tess3() { tess_multi tess3 1; }
+
+# tess3c2: as tess3 with two copies of every data and metadata block, each
+# disk its own failure group (GPFS -m 2 -r 2); compare with ceph3c2.
+case_tess3c2() { tess_multi tess3c2 2; }
+
+# tess_multi CASE COPIES
+tess_multi() {
+	local i case=$1 copies=$2
 	"$ROOT/tests/vm/harness.sh" up >/dev/null
 	relimit
 	"$ROOT/tests/vm/harness.sh" check >/dev/null
-	log "tess3: tessera striped over three data disks, mounted on every VM"
+	log "$case: tessera striped over three data disks, $copies cop(ies), mounted on every VM"
 	for i in "${!VMS[@]}"; do
-		vm "${VMS[i]}" "tess nsd create d$((i + 1)) --device $(data_disk "${VMS[i]}") --force >/dev/null"
+		vm "${VMS[i]}" "tess nsd create d$((i + 1)) --device $(data_disk "${VMS[i]}") --fg $((i + 1)) --force >/dev/null"
 	done
 	sleep 2
-	vm "${VMS[0]}" "tess fs create fsb --nsd d1 --nsd d2 --nsd d3 --slots 3 >/dev/null"
+	vm "${VMS[0]}" "tess fs create fsb --nsd d1 --nsd d2 --nsd d3 --slots 3 --copies $copies --meta-copies $copies >/dev/null"
 	sleep 2
 	for i in "${VMS[@]}"; do
 		vm "$i" "tess fs mount fsb $M >/dev/null"
 	done
-	multi_node tess3
+	multi_node "$case"
 	for i in "${VMS[@]}"; do
 		vm "$i" "umount $M"
 	done
@@ -254,13 +262,18 @@ case_ceph1() {
 	"$ROOT/tests/vm/ceph.sh" umount ceph-1
 }
 
-case_ceph3() {
-	local VMS=("${CEPH_VMS[@]}")
+case_ceph3() { ceph_multi ceph3 1; }
+
+# ceph3c2: pools of size 2 (min_size 1), one copy per OSD host.
+case_ceph3c2() { ceph_multi ceph3c2 2; }
+
+ceph_multi() {
+	local VMS=("${CEPH_VMS[@]}") case=$1 size=$2
 	"$ROOT/tests/vm/ceph.sh" osd "${VMS[@]}" >/dev/null
-	log "ceph3: CephFS over three OSDs, mounted on every VM"
-	"$ROOT/tests/vm/ceph.sh" fs cfs3 0 1 2 >/dev/null
+	log "$case: CephFS over three OSDs, pools of size $size, mounted on every VM"
+	CEPH_SIZE=$size "$ROOT/tests/vm/ceph.sh" fs cfs3 0 1 2 >/dev/null
 	"$ROOT/tests/vm/ceph.sh" mount cfs3 "${VMS[@]}"
-	multi_node ceph3
+	multi_node "$case"
 	"$ROOT/tests/vm/ceph.sh" umount "${VMS[@]}"
 }
 
@@ -282,7 +295,7 @@ for line in open(sys.argv[1]):
 # tess1/xfs: one node against XFS on the same (capped) disk. tess3/tess1:
 # three nodes against one; 3.00 is linear scaling (each node has its own
 # capped disk, link and CPUs, see limits.sh).
-ratios = [(a, b) for a, b in (("tess1", "xfs"), ("tess3", "tess1"), ("tess1", "ceph1"), ("tess3", "ceph3"))
+ratios = [(a, b) for a, b in (("tess1", "xfs"), ("tess3", "tess1"), ("tess1", "ceph1"), ("tess3", "ceph3"), ("tess3c2", "ceph3c2"))
           if a in cases and b in cases]
 print("| test | unit | " + " | ".join(cases) + "".join(f" | {a}/{b}" for a, b in ratios) + " |")
 print("|---|---|" + "---|" * (len(cases) + len(ratios)))

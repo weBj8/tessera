@@ -152,7 +152,7 @@ fs() {
 		ceph osd crush rule create-replicated $rule $name-root host
 		for p in $name-meta $name-data; do
 			ceph osd pool create \$p 64 64 replicated $rule
-			ceph osd pool set \$p size 1 --yes-i-really-mean-it
+			ceph osd pool set \$p size ${CEPH_SIZE:-1} --yes-i-really-mean-it
 			ceph osd pool set \$p min_size 1
 		done
 		ceph fs new $name $name-meta $name-data
