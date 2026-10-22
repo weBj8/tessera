@@ -16,7 +16,9 @@
 #             freshly restarted VMs, every one clean
 #   xfstests  the generic quick group, XFSTESTS_BATCHES (33) batches of 20,
 #             three VMs at once
-#   bench     tests/vm/bench.sh: XFS, one and three nodes (with the caps)
+#   bench     tests/vm/bench.sh: XFS, one and three nodes, three nodes with
+#             two copies, then CephFS the same way on the ceph VMs (made by
+#             tests/vm/ceph.sh create; BENCH_CEPH=0 skips Ceph)
 #
 # The VMs are restarted before each stage. A failed stage is recorded and
 # the next one runs (each starts from a clean cluster); the exit status is
@@ -64,6 +66,15 @@ stage() {
 		failed=$((failed + 1))
 		echo "| $name | **FAIL** ($rc) | $(((SECONDS - t0) / 60)) min | $notes |" >>"$REPORT"
 		echo "== stage $name: FAIL ($rc); log: $OUT/$name.log"
+	fi
+}
+
+# A command on the VM host (locally when run there, TESS_HOST=local).
+host() {
+	if [ "${TESS_HOST:-root@10.4.0.5}" = local ]; then
+		sh -c "$1"
+	else
+		ssh "${TESS_HOST:-root@10.4.0.5}" "$1"
 	fi
 }
 
@@ -123,7 +134,19 @@ xfstests_all() {
 
 bench_run() {
 	"$H" restart || return 1
-	"$ROOT/tests/vm/bench.sh" && cp "$ROOT/target/vm-logs/bench/results.md" "$OUT/bench.md"
+	"$ROOT/tests/vm/bench.sh" xfs tess1 tess3 tess3c2 || return 1
+	if [ "${BENCH_CEPH:-1}" != 0 ]; then
+		# Ceph runs on its own VMs, with the tessera VMs stopped.
+		local v rc
+		for v in tessera-1 tessera-2 tessera-3; do host "incus stop --force $v" || true; done
+		for v in ceph-1 ceph-2 ceph-3; do host "incus start $v" 2>/dev/null || true; done
+		BENCH_APPEND=1 "$ROOT/tests/vm/bench.sh" ceph1 ceph3 ceph3c2
+		rc=$?
+		for v in ceph-1 ceph-2 ceph-3; do host "incus stop --force $v" || true; done
+		for v in tessera-1 tessera-2 tessera-3; do host "incus start $v" || true; done
+		[ $rc = 0 ] || return 1
+	fi
+	cp "$ROOT/target/vm-logs/bench/results.md" "$OUT/bench.md"
 }
 
 for s in $STAGES; do
