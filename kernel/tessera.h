@@ -212,6 +212,10 @@ struct tess_sb {
 	unsigned long free_at;
 	struct mutex lock;
 	unsigned int nofs;		/* memalloc_nofs_save() cookie, under lock */
+	/* Who holds `lock` and since when (jiffies): a revoke kept waiting
+	 * for it shows the holder's stack (tess_lock_report). */
+	pid_t lock_pid;
+	unsigned long lock_at;
 	struct tess_fs *fs;
 	struct super_block *sb;
 	u32 n_disks;
@@ -341,6 +345,7 @@ static inline struct tess_sb *TESS_SB(struct super_block *sb)
 void tess_lock(struct tess_sb *s);
 bool tess_trylock(struct tess_sb *s);
 void tess_unlock(struct tess_sb *s);
+void tess_lock_report(struct tess_sb *s, const char *why);
 
 /*
  * Run a tess_fs_* call until it no longer needs I/O, executing the queued

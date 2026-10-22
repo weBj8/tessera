@@ -15,17 +15,25 @@
 #include <linux/blkdev.h>
 #include <linux/delay.h>
 #include <linux/mm.h>
+#include <linux/sched/debug.h>
 #include <linux/sched/mm.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 
 #include "../tessera.h"
 
+static void lock_taken(struct tess_sb *s)
+{
+	/* Reclaim must never re-enter the file system while we hold it. */
+	s->nofs = memalloc_nofs_save();
+	WRITE_ONCE(s->lock_pid, current->pid);
+	WRITE_ONCE(s->lock_at, jiffies);
+}
+
 void tess_lock(struct tess_sb *s)
 {
 	mutex_lock(&s->lock);
-	/* Reclaim must never re-enter the file system while we hold it. */
-	s->nofs = memalloc_nofs_save();
+	lock_taken(s);
 }
 
 /* tess_lock if the mount lock is free now. */
@@ -33,14 +41,44 @@ bool tess_trylock(struct tess_sb *s)
 {
 	if (!mutex_trylock(&s->lock))
 		return false;
-	s->nofs = memalloc_nofs_save();
+	lock_taken(s);
 	return true;
 }
 
 void tess_unlock(struct tess_sb *s)
 {
+	WRITE_ONCE(s->lock_pid, 0);
 	memalloc_nofs_restore(s->nofs);
 	mutex_unlock(&s->lock);
+}
+
+/*
+ * The mount lock has kept `why` waiting long: log who holds it, for how
+ * long, and its stack (a revoke not answered in time gets this node
+ * declared failed).
+ */
+void tess_lock_report(struct tess_sb *s, const char *why)
+{
+	pid_t pid = READ_ONCE(s->lock_pid);
+	unsigned long at = READ_ONCE(s->lock_at);
+	struct task_struct *t;
+
+	if (!pid) {
+		pr_warn("tessera: %s waits for the mount lock of %16phN (holder unknown)\n",
+			why, s->fs_id);
+		return;
+	}
+	pr_warn("tessera: %s waits for the mount lock of %16phN, held by pid %d for %u ms:\n",
+		why, s->fs_id, pid, jiffies_to_msecs(jiffies - at));
+	rcu_read_lock();
+	t = pid_task(find_vpid(pid), PIDTYPE_PID);
+	if (t)
+		get_task_struct(t);
+	rcu_read_unlock();
+	if (t) {
+		sched_show_task(t);
+		put_task_struct(t);
+	}
 }
 
 
@@ -678,7 +716,7 @@ static int rw_one(struct tess_sb *s, u32 disk, u64 off, void *arg)
  * node saw before is logged as STALE to the kernel log.
  */
 static bool trace_meta;
-module_param(trace_meta, bool, 0644);
+module_param(trace_meta, bool, S_IRUGO | S_IWUSR);
 MODULE_PARM_DESC(trace_meta, "trace metadata block versions (debugging)");
 
 static void meta_trace(struct tess_sb *s)
@@ -721,7 +759,7 @@ static void meta_trace(struct tess_sb *s)
  * (a copy that missed a write without being repaired).
  */
 static bool check_copies;
-module_param(check_copies, bool, 0644);
+module_param(check_copies, bool, S_IRUGO | S_IWUSR);
 MODULE_PARM_DESC(check_copies, "compare every copy of each metadata block read (debugging)");
 
 static void compare_copies(struct tess_sb *s, const struct tess_io *io,

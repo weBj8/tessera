@@ -412,13 +412,26 @@ static u32 kept_mode(u32 held, u32 want)
 static u32 begin_revoke(struct tess_sb *s, u32 key_type, u64 ino)
 {
 	unsigned long start = jiffies;
+	bool reported = false;
 
 	for (;;) {
 		bool force = time_after(jiffies, start +
 					msecs_to_jiffies(TESS_REVOKE_GRACE_MS));
 		int r;
 
-		tess_lock(s);
+		/* Kept waiting for the mount lock: say by whom, while there
+		 * is still time before the revoke deadline (45 s). */
+		while (!tess_trylock(s)) {
+			if (!reported && time_after(jiffies, start + 20 * HZ)) {
+				char why[48];
+
+				snprintf(why, sizeof(why), "revoke of key %u/%llu",
+					 key_type, ino);
+				tess_lock_report(s, why);
+				reported = true;
+			}
+			msleep(1);
+		}
 		r = tess_fs_tok_begin_revoke(s->fs, key_type, ino, force,
 					      tess_now_ms());
 		if (r >= 0)
