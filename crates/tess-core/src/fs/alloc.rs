@@ -17,6 +17,10 @@ use super::bmap::Create;
 use super::geo::{Use, sysino};
 use super::{Ctx, FsError};
 
+/// Free blocks only operations that free space may take (§10.6), as this
+/// node counts them.
+pub const RESERVE_BLOCKS: u64 = 64;
+
 /// Saved allocation cursors.
 pub struct Cursor {
     next_region: usize,
@@ -41,6 +45,9 @@ pub struct AllocState {
     quarantine: BTreeSet<(u32, u64)>,
     /// Free blocks, from the mount-time scan plus committed changes.
     pub free_blocks: u64,
+    /// The operation running frees space (unlink, truncate, punch): it
+    /// may use the reserve (§10.6).
+    pub freeing: bool,
     /// Disks that are down (their NSDs, §6.4): nothing new goes to them,
     /// so a block's copies land on disks that can be written now.
     pub down: BTreeSet<u32>,
@@ -150,8 +157,14 @@ impl Ctx<'_> {
     }
 
     /// Allocate one full block for `u`, striping round-robin over the
-    /// disks that take it (§10.1).
+    /// disks that take it (§10.1). The last [`RESERVE_BLOCKS`] free blocks
+    /// are kept for operations that free space (§10.6): a file system
+    /// filled by writes can still delete and truncate (a snapshot's
+    /// copy-on-write of the indirect blocks they change needs blocks).
     pub fn alloc_for(&mut self, u: Use) -> Result<DiskAddr, FsError> {
+        if !self.alloc.freeing && self.alloc.free_blocks <= RESERVE_BLOCKS {
+            return Err(FsError::NoSpace);
+        }
         let nr = self.alloc.regions.len();
         let down = &self.alloc.down;
         let disks: Vec<u32> = self

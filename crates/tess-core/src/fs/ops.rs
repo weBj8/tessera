@@ -1716,6 +1716,21 @@ impl Fs {
     pub fn unlink(&mut self, dir: u64, name: &[u8], rmdir: bool, now: Ts) -> Result<Attr, FsError> {
         self.ready()?;
         check_name(name)?;
+        self.freeing(|f| f.unlink_in(dir, name, rmdir, now))
+    }
+
+    /// Run `op`, which frees space, allowed to use the reserve (§10.6).
+    fn freeing<R>(
+        &mut self,
+        op: impl FnOnce(&mut Self) -> Result<R, FsError>,
+    ) -> Result<R, FsError> {
+        self.alloc.freeing = true;
+        let r = op(self);
+        self.alloc.freeing = false;
+        r
+    }
+
+    fn unlink_in(&mut self, dir: u64, name: &[u8], rmdir: bool, now: Ts) -> Result<Attr, FsError> {
         self.run(|c| {
             c.dir_inode(dir)?;
             let (ino, ft) = c.dir_lookup(dir, name)?.ok_or(FsError::NoEnt)?;
@@ -2227,6 +2242,10 @@ impl Fs {
     /// Release an inode with no links: free its blocks and the inode.
     pub fn free_inode(&mut self, ino: u64) -> Result<(), FsError> {
         self.ready()?;
+        self.freeing(|f| f.free_inode_in(ino))
+    }
+
+    fn free_inode_in(&mut self, ino: u64) -> Result<(), FsError> {
         self.run(|c| {
             let d = c.inode(ino)?;
             if d.nlink != 0 {
@@ -2253,6 +2272,13 @@ impl Fs {
 
     pub fn setattr(&mut self, ino: u64, s: SetAttr, now: Ts) -> Result<Attr, FsError> {
         self.ready()?;
+        if s.size.is_some() {
+            return self.freeing(|f| f.setattr_in(ino, s, now));
+        }
+        self.setattr_in(ino, s, now)
+    }
+
+    fn setattr_in(&mut self, ino: u64, s: SetAttr, now: Ts) -> Result<Attr, FsError> {
         self.run(|c| {
             let mut d = c.inode(ino)?;
             if let Some(size) = s.size {
@@ -2838,6 +2864,10 @@ impl Fs {
     /// written back first.
     pub fn punch(&mut self, ino: u64, off: u64, len: u64) -> Result<(), FsError> {
         self.ready()?;
+        self.freeing(|f| f.punch_in(ino, off, len))
+    }
+
+    fn punch_in(&mut self, ino: u64, off: u64, len: u64) -> Result<(), FsError> {
         let end = off.checked_add(len).ok_or(FsError::Inval)?;
         self.run(|c| {
             let d = c.inode(ino)?;

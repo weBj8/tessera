@@ -601,7 +601,7 @@ Per file system the server keeps, per key, its holders with their modes and gran
 ### 10.6 ENOSPC
 
 - Data blocks are allocated at writeback. While the file system has more free space than the node has RAM, a buffered write only dirties pages; below that, a write first reserves the blocks it fills (allocating them `UNWRITTEN`), so it gets `ENOSPC` itself instead of failing at writeback.
-- Metadata always has room for the operations that free space (unlink, truncate): the allocator keeps a small reserve in `system` that only those may use.
+- Metadata always has room for the operations that free space (unlink, rmdir, truncate, punch, freeing an orphan): the allocator keeps the last 64 free blocks a node counts for them. They need blocks on a full file system when a snapshot makes them copy a directory, inode or indirect block before changing it.
 
 ---
 

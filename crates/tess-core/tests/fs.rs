@@ -3922,3 +3922,77 @@ fn shift_range_finishes_after_a_crash() {
         assert!(r.clean(), "{:?}", r.problems);
     }
 }
+
+/// The allocation reserve (§10.6): writes fill the file system until
+/// ENOSPC, yet a truncate and an unlink still work, and space comes back.
+#[test]
+fn full_file_system_can_still_free_space() {
+    use tess_core::fs::bmap::Create;
+    let mut d = Disks::new(&[24 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let bs = fs.block_size() as usize;
+    let f = create(&mut fs, &mut d, ROOT, "big", mode::S_IFREG | 0o644).unwrap();
+    let mut n = 0u64;
+    // Some blocks first, then a snapshot: freeing them later must copy
+    // the inode and indirect blocks it changes, which needs blocks (the
+    // reserve, §10.6).
+    for _ in 0..40 {
+        let (l, alt, _) = drive(&mut fs, &mut d, |x| x.map_copies(f, n, Create::Whole))
+            .unwrap()
+            .unwrap();
+        d.exec(IoReq::Write {
+            loc: l,
+            data: vec![1; bs],
+            alt,
+        });
+        drive(&mut fs, &mut d, |x| x.written(f, n)).unwrap();
+        n += 1;
+    }
+    // A directory left alone after the snapshot: removing a name from it
+    // copies its block first.
+    let keep = create(&mut fs, &mut d, ROOT, "keep", mode::S_IFDIR | 0o755).unwrap();
+    create(&mut fs, &mut d, keep, "x", mode::S_IFREG | 0o644).unwrap();
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    drive(&mut fs, &mut d, |x| x.snapshot_create(b"s", now())).unwrap();
+    let g = create(&mut fs, &mut d, ROOT, "small", mode::S_IFREG | 0o644).unwrap();
+    loop {
+        match drive(&mut fs, &mut d, |x| x.map_copies(f, n, Create::Whole)) {
+            Ok(Some((l, alt, _))) => {
+                d.exec(IoReq::Write {
+                    loc: l,
+                    data: vec![1; bs],
+                    alt,
+                });
+                drive(&mut fs, &mut d, |x| x.written(f, n)).unwrap();
+                n += 1;
+            }
+            Err(FsError::NoSpace) => break,
+            r => panic!("{r:?}"),
+        }
+    }
+    assert!(n > 16, "{n} blocks written");
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    // Full: new blocks fail, freeing works.
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.map_copies(g, 0, Create::Whole)).unwrap_err(),
+        FsError::NoSpace
+    );
+    drive(&mut fs, &mut d, |x| x.unlink(keep, b"x", false, now())).unwrap();
+    let s = SetAttr {
+        size: Some(bs as u64 * (n / 2)),
+        truncate: true,
+        ..Default::default()
+    };
+    drive(&mut fs, &mut d, |x| x.setattr(f, s, now())).unwrap();
+    drive(&mut fs, &mut d, |x| x.unlink(ROOT, b"big", false, now())).unwrap();
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    // The snapshot keeps the first 40 blocks; the rest came back.
+    assert!(
+        drive(&mut fs, &mut d, |x| x.map_copies(g, 0, Create::Whole))
+            .unwrap()
+            .is_some()
+    );
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+}
