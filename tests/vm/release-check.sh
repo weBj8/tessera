@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# The release check: everything a release must pass, in one command, with
+# one report. Runs from the committed tree (HEAD) and installs the release
+# packages, not a development deploy.
+#
+#   tests/vm/release-check.sh [STAGE...]
+#   tests/vm/vault.sh start --stall 60 --max 2880 release 'tests/vm/release-check.sh'
+#
+# Stages, in order (all by default):
+#   local     cargo fmt --check, clippy -D warnings, the workspace tests,
+#             the generated header up to date
+#   package   release packages built and installed on every VM (DKMS)
+#   harness   single cluster stress failover panic copies pools upgrade
+#   chaos     CHAOS_RUNS (3) chaos runs of CHAOS_ROUNDS (6) rounds, each on
+#             freshly restarted VMs, every one clean
+#   xfstests  the generic quick group, XFSTESTS_BATCHES (33) batches of 20,
+#             three VMs at once
+#   bench     tests/vm/bench.sh: XFS, one and three nodes (with the caps)
+#
+# The VMs are restarted before each stage. A failed stage is recorded and
+# the next one runs (each starts from a clean cluster); the exit status is
+# 0 only if every stage passed. Report: target/vm-logs/release/report.md
+# (stage, result, time, the lines that say why); each stage's full output
+# in target/vm-logs/release/STAGE.log.
+set -uo pipefail
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+H=$ROOT/tests/vm/harness.sh
+OUT=$ROOT/target/vm-logs/release
+CHAOS_RUNS=${CHAOS_RUNS:-3}
+CHAOS_ROUNDS=${CHAOS_ROUNDS:-6}
+STAGES=${*:-local package harness chaos xfstests bench}
+mkdir -p "$OUT"
+REPORT=$OUT/report.md
+ver=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -n 1)
+rev=$(git -C "$ROOT" rev-parse --short HEAD)
+dirty=$(git -C "$ROOT" status --porcelain --untracked-files=no | wc -l)
+failed=0
+
+{
+	echo "# Release check: tessera $ver ($rev)"
+	echo
+	echo "Started $(date -u '+%F %T UTC')."
+	[ "$dirty" = 0 ] || echo "**Working tree has $dirty uncommitted changes**: the packages hold HEAD only; local checks see the working tree."
+	echo
+	echo "| Stage | Result | Time | Notes |"
+	echo "|---|---|---|---|"
+} >"$REPORT"
+
+# stage NAME CMD...: run, log, add a report row (notes: the lines that
+# matter from the log).
+stage() {
+	local name=$1 t0=$SECONDS rc notes
+	shift
+	echo "== stage $name: $(date '+%T')"
+	"$@" >"$OUT/$name.log" 2>&1
+	rc=$?
+	notes=$(grep -aE '^== (PASS|FAIL)|^######## |FAIL:|LOST|Failures:|Passed all|problems' "$OUT/$name.log" |
+		grep -avE 'PASS: 3 nodes, membership' | tail -n 6 | sed 's/|/\\|/g' | tr '\n' ';' | sed 's/;$//; s/;/<br>/g')
+	if [ $rc = 0 ]; then
+		echo "| $name | PASS | $(((SECONDS - t0) / 60)) min | $notes |" >>"$REPORT"
+		echo "== stage $name: PASS"
+	else
+		failed=$((failed + 1))
+		echo "| $name | **FAIL** ($rc) | $(((SECONDS - t0) / 60)) min | $notes |" >>"$REPORT"
+		echo "== stage $name: FAIL ($rc); log: $OUT/$name.log"
+	fi
+}
+
+local_checks() {
+	cd "$ROOT" || return 1
+	cargo fmt --all -- --check &&
+		cargo clippy --workspace --all-targets --quiet -- -D warnings &&
+		cargo test --workspace --quiet &&
+		"$H" check_header
+}
+
+harness_steps() {
+	local s
+	"$H" restart || return 1
+	for s in single cluster stress failover panic copies pools upgrade; do
+		echo "######## $s"
+		if timeout 3600 "$H" "$s"; then
+			echo "######## $s PASS"
+		else
+			echo "######## $s FAIL"
+			return 1
+		fi
+	done
+}
+
+chaos_runs() {
+	local i rc=0
+	for i in $(seq "$CHAOS_RUNS"); do
+		"$H" restart || return 1
+		echo "######## chaos run $i/$CHAOS_RUNS"
+		if CHAOS_ROUNDS=$CHAOS_ROUNDS timeout 14400 "$H" chaos; then
+			echo "######## chaos run $i PASS"
+		else
+			echo "######## chaos run $i FAIL"
+			rc=1
+		fi
+		cp "$ROOT/target/vm-logs/step.chaos" "$OUT/chaos-$i.step" 2>/dev/null || true
+	done
+	return $rc
+}
+
+xfstests_all() {
+	local b rc=0 n=${XFSTESTS_BATCHES:-33}
+	"$H" restart || return 1
+	for ((b = 1; b <= n; b += 3)); do
+		echo "######## xfstests batches $b-$((b + 2))"
+		if XFSTESTS_BATCH=$b timeout 7200 "$H" xfstests; then
+			echo "######## batches $b PASS"
+		else
+			echo "######## batches $b FAIL"
+			rc=1
+		fi
+		cp -r "$ROOT/target/vm-logs/xfstests" "$OUT/xfstests-$b" 2>/dev/null || true
+	done
+	return $rc
+}
+
+bench_run() {
+	"$H" restart || return 1
+	"$ROOT/tests/vm/bench.sh" && cp "$ROOT/target/vm-logs/bench/results.md" "$OUT/bench.md"
+}
+
+for s in $STAGES; do
+	case $s in
+	local) stage local local_checks ;;
+	package) stage package sh -c "'$H' restart && '$H' package" ;;
+	harness) stage harness harness_steps ;;
+	chaos) stage chaos chaos_runs ;;
+	xfstests) stage xfstests xfstests_all ;;
+	bench) stage bench bench_run ;;
+	*)
+		echo "unknown stage $s" >&2
+		exit 2
+		;;
+	esac
+done
+
+{
+	echo
+	echo "Finished $(date -u '+%F %T UTC'): $failed failed stage(s)."
+	[ -f "$OUT/bench.md" ] && { echo; echo "## Benchmark"; echo; cat "$OUT/bench.md"; }
+} >>"$REPORT"
+cat "$REPORT"
+[ "$failed" = 0 ]

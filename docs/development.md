@@ -180,6 +180,31 @@ Harness conventions:
   doesn't leak into the next run. If a VM resets without a trace, look for
   a kernel stack overflow (below).
 
+## Release check
+
+`tests/vm/release-check.sh` runs everything a release must pass and
+writes one report, `target/vm-logs/release/report.md`:
+
+| Stage | What |
+|---|---|
+| `local` | `cargo fmt --check`, clippy with `-D warnings`, the workspace tests, the generated header |
+| `package` | The release packages (`dist/package.sh`, `dist/arch/PKGBUILD`) built and installed on every VM, the module by DKMS |
+| `harness` | single, cluster, stress, failover, panic, copies, pools, upgrade |
+| `chaos` | `CHAOS_RUNS` (3) chaos runs of `CHAOS_ROUNDS` (6) rounds, each on freshly restarted VMs |
+| `xfstests` | The generic quick group, all batches, three VMs at once |
+| `bench` | `tests/vm/bench.sh` (XFS, one and three nodes); the table goes in the report |
+
+The packages hold the committed tree (HEAD), so commit first. The stages
+after `package` test the installed packages. A failed stage is recorded
+and the next one still runs; the exit status is 0 only if all passed. It
+takes most of a day, so run it on the VM host:
+
+```sh
+tests/vm/vault.sh start --stall 60 --max 2880 release 'tests/vm/release-check.sh'
+tests/vm/vault.sh wait release 2880
+tests/vm/release-check.sh local package harness    # some stages only
+```
+
 ## xfstests
 
 `tests/vm/harness.sh xfstests` runs xfstests' `generic` group on the VMs.
