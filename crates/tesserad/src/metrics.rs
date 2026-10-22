@@ -11,8 +11,9 @@ use tess_proto::ctl::Metrics;
 
 pub const DEFAULT_PORT: u16 = 9273;
 
-/// Prometheus text exposition of `m`.
-pub fn render(m: &Metrics) -> String {
+/// Prometheus text exposition of `m`, with the cluster's NSD states and
+/// job progress from `cfg` (the committed configuration, when known).
+pub fn render(m: &Metrics, cfg: Option<&crate::config::ClusterConfig>) -> String {
     let mut o = String::new();
     let mut gauge = |name: &str, help: &str, kind: &str, rows: &[(String, f64)]| {
         let _ = writeln!(o, "# HELP {name} {help}");
@@ -187,7 +188,52 @@ pub fn render(m: &Metrics) -> String {
     ] {
         gauge(&name, &help, &kind, &rows);
     }
+    if let Some(c) = cfg {
+        cluster_metrics(&mut o, c);
+    }
     o
+}
+
+/// NSD availability and job progress, from the configuration (§21.1).
+fn cluster_metrics(o: &mut String, c: &crate::config::ClusterConfig) {
+    use crate::config::{JobState, NsdState};
+    let _ = writeln!(
+        o,
+        "# HELP tessera_nsd_up NSD availability: 1 up, 0 down, 0.5 recovering (its repair runs)."
+    );
+    let _ = writeln!(o, "# TYPE tessera_nsd_up gauge");
+    for n in &c.nsds {
+        let v = match n.state {
+            NsdState::Up => 1.0,
+            NsdState::Recovering => 0.5,
+            NsdState::Down => 0.0,
+        };
+        let _ = writeln!(o, "tessera_nsd_up{{nsd=\"{}\"}} {v}", escape(&n.name));
+    }
+    let _ = writeln!(
+        o,
+        "# HELP tessera_job_chunks_done Chunks of an admin job done."
+    );
+    let _ = writeln!(o, "# TYPE tessera_job_chunks_done gauge");
+    let _ = writeln!(
+        o,
+        "# HELP tessera_job_chunks_total Chunks of an admin job (0 until the first chunk reported the inode count)."
+    );
+    let _ = writeln!(o, "# TYPE tessera_job_chunks_total gauge");
+    let _ = writeln!(o, "# HELP tessera_job_failed 1 if an admin job failed.");
+    let _ = writeln!(o, "# TYPE tessera_job_failed gauge");
+    for j in &c.jobs {
+        let l = format!("fs=\"{}\",job=\"{}\"", escape(&j.fs), j.id);
+        let total = if j.max_ino == 0 || j.chunk == 0 {
+            0
+        } else {
+            j.max_ino.div_ceil(j.chunk)
+        };
+        let _ = writeln!(o, "tessera_job_chunks_done{{{l}}} {}", j.chunks_done);
+        let _ = writeln!(o, "tessera_job_chunks_total{{{l}}} {total}");
+        let failed = u8::from(j.state == JobState::Failed);
+        let _ = writeln!(o, "tessera_job_failed{{{l}}} {failed}");
+    }
 }
 
 fn escape(s: &str) -> String {
@@ -235,7 +281,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Serve `/metrics` on `addr`, reading the module through `get` per
 /// scrape. Runs forever (its own thread).
-pub fn serve(addr: SocketAddr, access: Access, get: impl Fn() -> Result<Metrics, String>) {
+pub fn serve(addr: SocketAddr, access: Access, get: impl Fn() -> Result<String, String>) {
     let l = match TcpListener::bind(addr) {
         Ok(l) => l,
         Err(e) => {
@@ -251,7 +297,7 @@ pub fn serve(addr: SocketAddr, access: Access, get: impl Fn() -> Result<Metrics,
 fn handle(
     mut s: TcpStream,
     access: &Access,
-    get: &impl Fn() -> Result<Metrics, String>,
+    get: &impl Fn() -> Result<String, String>,
 ) -> std::io::Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(5)))?;
     s.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -281,7 +327,7 @@ fn handle(
         ("404 Not Found", String::new())
     } else {
         match get() {
-            Ok(m) => ("200 OK", render(&m)),
+            Ok(t) => ("200 OK", t),
             Err(e) => ("503 Service Unavailable", format!("{e}\n")),
         }
     };
@@ -331,7 +377,7 @@ mod tests {
                 block_size: 65536,
             }],
         };
-        let t = render(&m);
+        let t = render(&m, None);
         assert!(t.contains("tessera_membership_epoch 7\n"));
         assert!(t.contains("tessera_lease_remaining_seconds 2.5\n"));
         assert!(t.contains("tessera_io_bytes_total{fs=\"fs\\\"3\",op=\"write\"} 8192\n"));
@@ -343,7 +389,7 @@ mod tests {
         let access = Access {
             token: Some("s3cret".into()),
         };
-        std::thread::spawn(move || serve(addr, access, move || Ok(mm.clone())));
+        std::thread::spawn(move || serve(addr, access, move || Ok(render(&mm, None))));
         let get = |hdr: &str| {
             let mut body = String::new();
             for _ in 0..50 {
@@ -361,5 +407,67 @@ mod tests {
         assert!(body.contains("tessera_token_revokes_total{fs=\"fs\\\"3\"} 3"));
         assert!(get("").starts_with("HTTP/1.0 401"));
         assert!(get("Authorization: Bearer s3cre\r\n").starts_with("HTTP/1.0 401"));
+    }
+
+    #[test]
+    fn nsd_and_job_metrics_come_from_the_configuration() {
+        let c: crate::config::ClusterConfig = toml::from_str(
+            r#"
+            [cluster]
+            id = "0123456789abcdef0123456789abcdef"
+            name = "t"
+            epoch = 3
+            [[nsd]]
+            name = "d1"
+            id = "00000000000000000000000000000001"
+            server = "a"
+            device = "/dev/x"
+            fg = 1
+            state = "down"
+            [[nsd]]
+            name = "d2"
+            id = "00000000000000000000000000000002"
+            server = "b"
+            device = "/dev/y"
+            fg = 2
+            [[job]]
+            id = 7
+            fs = "fs1"
+            kind = 4
+            arg = 1
+            state = "failed"
+            chunk = 100
+            next_ino = 300
+            max_ino = 250
+            chunks_done = 2
+            inodes = 0
+            moved = 0
+            "#,
+        )
+        .unwrap();
+        let m = Metrics {
+            epoch: 3,
+            lease_left_ns: 0,
+            rpc_calls: 0,
+            rpc_errors: 0,
+            failing: Vec::new(),
+            unresponsive: Vec::new(),
+            mounts: Vec::new(),
+        };
+        let t = render(&m, Some(&c));
+        assert!(t.contains("tessera_nsd_up{nsd=\"d1\"} 0"), "{t}");
+        assert!(t.contains("tessera_nsd_up{nsd=\"d2\"} 1"), "{t}");
+        assert!(
+            t.contains("tessera_job_chunks_done{fs=\"fs1\",job=\"7\"} 2"),
+            "{t}"
+        );
+        assert!(
+            t.contains("tessera_job_chunks_total{fs=\"fs1\",job=\"7\"} 3"),
+            "{t}"
+        );
+        assert!(
+            t.contains("tessera_job_failed{fs=\"fs1\",job=\"7\"} 1"),
+            "{t}"
+        );
     }
 }

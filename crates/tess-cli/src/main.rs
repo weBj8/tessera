@@ -1060,7 +1060,11 @@ fn run(cli: Cli) -> Res {
             }
         }
         Cmd::Metrics => {
-            print!("{}", tesserad::metrics::render(&Module::open()?.metrics()?));
+            let cfg = api.get().ok().flatten();
+            print!(
+                "{}",
+                tesserad::metrics::render(&Module::open()?.metrics()?, cfg.as_ref())
+            );
         }
         Cmd::Pool(PoolCmd::List { fs, mount }) => {
             let c = api.require()?;

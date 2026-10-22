@@ -627,11 +627,17 @@ pub fn run(o: Opts) -> io::Result<()> {
         if o.metrics_port != 0 {
             let addr = std::net::SocketAddr::from((o.metrics_addr, o.metrics_port));
             let access = o.metrics_access.clone();
+            let w = watch.clone();
             std::thread::spawn(move || {
                 crate::metrics::serve(addr, access, || {
-                    crate::genl::Module::open()
+                    let m = crate::genl::Module::open()
                         .and_then(|m| m.metrics())
-                        .map_err(|e| e.to_string())
+                        .map_err(|e| e.to_string())?;
+                    let cfg = match w.0.lock() {
+                        Ok(g) => g.cfg.clone(),
+                        Err(p) => p.into_inner().cfg.clone(),
+                    };
+                    Ok(crate::metrics::render(&m, cfg.as_ref()))
                 })
             });
         }

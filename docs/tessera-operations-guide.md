@@ -471,11 +471,121 @@ tess upgrade commit        # raise the committed level; nodes with older builds 
 `Authorization: Bearer TOKEN`, which Prometheus sends with
 `authorization: { credentials_file: … }`): per-node and per-mount counters for I/O
 operations, bytes, errors and latency, token acquires and revokes, prefetch,
-cache and dirty bytes, tokens held, space and inodes. `tess metrics` prints
-the same. Kernel messages carry the prefix `tessera:` (`dmesg | grep tessera`);
-the daemon logs to the journal (`journalctl -u tesserad`).
+cache and dirty bytes, tokens held, space and inodes; per NSD its
+availability (`tessera_nsd_up`: 1 up, 0.5 being repaired, 0 down); per admin
+job its progress and whether it failed. `tess metrics` prints the same.
+Kernel messages carry the prefix `tessera:` (`dmesg | grep tessera`); the
+daemon logs to the journal (`journalctl -u tesserad`).
+
+### 15.1 Alerts
+
+Prometheus rules for what an operator must act on. Every node exports the
+cluster-wide series (NSDs, jobs) from its copy of the configuration; group
+by the label, not by instance.
+
+```yaml
+groups:
+- name: tessera
+  rules:
+  - alert: TesseraLeaseLow          # the node is about to stop issuing I/O (section 12, 13)
+    expr: tessera_lease_remaining_seconds < 3
+    for: 30s
+  - alert: TesseraNsdDown           # a disk is down: blocks have one copy fewer
+    expr: max by (nsd) (tessera_nsd_up) == 0
+    for: 1m
+  - alert: TesseraNsdRepairLong     # a repair running for over an hour
+    expr: max by (nsd) (tessera_nsd_up) == 0.5
+    for: 1h
+  - alert: TesseraFsFull
+    expr: tessera_fs_free_bytes / tessera_fs_size_bytes < 0.1
+    for: 10m
+  - alert: TesseraIoErrors          # disk errors seen by a mount
+    expr: increase(tessera_io_errors_total[10m]) > 0
+  - alert: TesseraRpcErrors         # kernel calls to other nodes failing
+    expr: rate(tessera_rpc_errors_total[5m]) > 1
+    for: 5m
+  - alert: TesseraMembershipChurn   # nodes declared failed or rejoining repeatedly
+    expr: changes(tessera_membership_epoch[30m]) > 6
+  - alert: TesseraJobFailed
+    expr: max by (fs, job) (tessera_job_failed) == 1
+  - alert: TesseraDirtyStuck        # metadata not committed (journal or disk trouble)
+    expr: tessera_metadata_dirty_bytes > 0 and changes(tessera_journal_commits_total[10m]) == 0
+    for: 10m
+```
+
+Kernel log lines that need a person: `withdraws after an I/O error` (a
+mount stopped, section 16.2), `declared failed`, `internal error (Rust panic)`
+(section 16.2), `recovery of node N … failed`, `scrub: … differs`.
 
 ## 16. Troubleshooting
+
+### 16.1 Commands by GPFS name
+
+Every `tess` command and the IBM Storage Scale command it stands for:
+
+| GPFS | `tess` |
+|---|---|
+| `mmcrcluster`, `mmlscluster`, `mmchconfig` | `tess cluster create`, `show`, `set` |
+| `mmaddnode`, `mmdelnode`, `mmgetstate` | `tess node add`, `remove`, `list`, `status` |
+| `mmcrnsd`, `mmlsnsd`, `mmlsdisk` | `tess nsd create`, `list` |
+| `mmchdisk stop`, `mmchdisk start` | `tess nsd stop`, `tess nsd start` |
+| `mmcrfs`, `mmlsfs`, `mmdelfs`, `mmmount` | `tess fs create`, `list`, `delete`, `mount` |
+| `mmadddisk`, `mmdeldisk [-p]` | `tess fs add-disk`, `remove-disk [--force]` |
+| `mmrestripefs -b`, `-r`, `-p` | `tess fs restripe`, `restripe --replicate`, `migrate` |
+| `mmchfs -r`/`-m` + `mmrestripefs -R` | `tess fs set-copies N [--meta]` |
+| `mmchattr -r`, `mmlsattr` | `tess file set-copies`, `copies` |
+| `mmchattr -P` | `tess file migrate` |
+| `mmchconfig readReplicaPolicy` | `tess fs set-read-replica` |
+| `mmrestripefs --check-conflicting-replicas` | `tess fs scrub [--repair [--exclude NSD]]` |
+| `mmfsck` (offline) | `tess fs fsck [--repair]`, `tess-tools fsck` |
+| `mmlspool` | `tess pool list` |
+| `mmchpolicy`, `mmlspolicy`, `mmapplypolicy` | `tess policy set`, `show`, `run` |
+| `mmcrfileset`, `mmdelfileset`, `mmlsfileset` | `tess fileset create`, `delete`, `list`, `of` |
+| `mmcrsnapshot`, `mmdelsnapshot`, `mmlssnapshot` | `tess snapshot create`, `delete`, `list` |
+| `mmsetquota`, `mmrepquota` | `tess quota set`, `report` |
+| `mmchconfig release=LATEST` | `tess upgrade status`, `commit` |
+| `mmperfmon query` | `tess metrics`, `:9273/metrics` |
+
+### 16.2 Recovery procedures
+
+**A disk failed** (`tessera_nsd_up` 0, `tess nsd list` shows `down`). The
+other copies carry on. When the device is back (or replaced by one with
+the same label):
+
+```sh
+tess nsd start d2              # repairs the copies that missed writes, then marks it up
+```
+
+If it will not come back: `tess fs remove-disk FS d2 --force` moves every
+block's remaining copies elsewhere and frees the NSD; then add a new disk
+(`tess fs add-disk`) and `tess fs restripe FS --replicate`.
+
+**A node failed.** Nothing to do for the file systems (section 12). When it
+is back: `umount -l` its old mounts, mount again, `tess nsd start` its
+NSDs.
+
+**A mount withdrew** (kernel log `withdraws after an I/O error`, the mount
+read-only or shut down). Its node had metadata I/O errors; another node already replayed
+its journal. Fix the cause (`dmesg`: which disk), then `umount` and mount
+again on that node.
+
+**Internal error** (kernel log `internal error (Rust panic)`, `tesserad`
+logs `this node is declared failed`). Tessera stopped on that node; the
+others recovered it as after a crash. Keep the kernel log (it names the
+source location) for the bug report, then reboot the node.
+
+**Copies differ** (`tess fs scrub` reports them). Metadata is repaired
+from the newest valid copy: `tess fs scrub FS --repair`. For data, read the
+files it names to see which disk holds the wrong copy, then
+`tess fs scrub FS --repair --exclude THAT_NSD`.
+
+**Quorum lost** (section 13): bring quorum nodes back; nothing else helps.
+
+**Consistency check.** After a crash nothing is needed (journals are
+replayed). If a mount reports `Structure needs cleaning`, unmount the file
+system everywhere and run `tess fs fsck FS`, then `--repair`.
+
+### 16.3 Symptoms
 
 | Symptom | Look at |
 | --- | --- |

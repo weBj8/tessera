@@ -1158,8 +1158,8 @@ Per-node identities and certificates, encryption of data in flight or at rest, a
 | `tessera_journal_commits_total`, `tessera_journal_bytes_total` | fs |
 | `tessera_fs_size_bytes`, `tessera_fs_free_bytes` | fs |
 | `tessera_prefetch_ios_total`, `tessera_prefetch_ranges_total` | fs |
-| `tessera_nsd_up` | nsd |
-| `tessera_job_chunks_done`, `tessera_job_chunks_total` | fs, job |
+| `tessera_nsd_up` (1 up, 0.5 recovering, 0 down; from the configuration) | nsd |
+| `tessera_job_chunks_done`, `tessera_job_chunks_total`, `tessera_job_failed` | fs, job |
 
 ### 21.2 Logs and alerts
 
