@@ -6,7 +6,7 @@
 //! is the membership epoch pushed into the module. Each daemon exports the
 //! committed document to `/etc/tessera/cluster.toml` for inspection.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
@@ -84,6 +84,11 @@ pub struct Claim {
     pub node: u32,
     pub from: u64,
     pub to: u64,
+    /// The node's incarnation when it claimed: a claim of an earlier one
+    /// (the node was declared failed and rejoined, its work died with
+    /// it) goes back to the queue.
+    #[serde(default)]
+    pub incarnation: u32,
 }
 
 /// Inodes per job chunk (§18.2).
@@ -141,13 +146,25 @@ impl ClusterConfig {
     /// Hand node `node`, which mounts `mounted`, a chunk of a running job.
     /// Chunks of nodes declared failed are handed out again first.
     pub fn job_claim(&mut self, node: u32, mounted: &[String]) -> Option<JobChunk> {
-        let down: BTreeSet<u32> = self.nodes.iter().filter(|n| n.down).map(|n| n.id).collect();
+        // Claims of nodes that are down or rejoined since (a new
+        // incarnation): their chunks are claimed again. (A node expelled
+        // during the first chunk kept the claim after it rejoined, and
+        // every other node waited for that chunk for good, wi13.)
+        let live: BTreeMap<u32, u32> = self
+            .nodes
+            .iter()
+            .filter(|n| !n.down)
+            .map(|n| (n.id, n.incarnation))
+            .collect();
+        let inc = live.get(&node).copied().unwrap_or(0);
         for j in &mut self.jobs {
             if j.state != JobState::Running || !mounted.contains(&j.fs) {
                 continue;
             }
-            let (lost, kept): (Vec<Claim>, Vec<Claim>) =
-                j.claims.iter().partition(|c| down.contains(&c.node));
+            let (lost, kept): (Vec<Claim>, Vec<Claim>) = j
+                .claims
+                .iter()
+                .partition(|c| live.get(&c.node) != Some(&c.incarnation));
             j.claims = kept;
             j.retry.extend(lost.iter().map(|c| (c.from, c.to)));
             let range = if let Some(r) = j.retry.pop() {
@@ -166,6 +183,7 @@ impl ClusterConfig {
                 node,
                 from: range.0,
                 to: range.1,
+                incarnation: inc,
             });
             return Some((j.id, j.fs.clone(), j.kind, j.arg, range.0, range.1));
         }
@@ -1155,6 +1173,31 @@ mod tests {
             .unwrap();
         }
         c
+    }
+
+    /// A node that claimed the first chunk of a job and was declared
+    /// failed and rejoined (a new incarnation) gives the chunk back: the
+    /// other nodes waited for it for good (wi13).
+    #[test]
+    fn claims_of_an_earlier_incarnation_go_back() {
+        let mut c = three();
+        c.filesystems.push(FsConfig {
+            name: "fs".into(),
+            ..FsConfig::default()
+        });
+        let id = c.job_submit("fs", 0, 0).unwrap();
+        let fs = vec!["fs".to_owned()];
+        let (jid, _, _, _, from, _) = c.job_claim(2, &fs).unwrap();
+        assert_eq!((jid, from), (id, 0));
+        // The size is known only after the first chunk: others wait.
+        assert!(c.job_claim(3, &fs).is_none());
+        // Node 2 is declared failed and rejoins.
+        c.mark_down(2);
+        let n = c.nodes.iter_mut().find(|n| n.id == 2).unwrap();
+        n.down = false;
+        n.incarnation += 1;
+        let (_, _, _, _, from, _) = c.job_claim(3, &fs).unwrap();
+        assert_eq!(from, 0, "node 3 takes the chunk node 2 lost");
     }
 
     #[test]

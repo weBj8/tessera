@@ -283,14 +283,16 @@ fn module_loop(w: Watch, tx: Sender<Ev>) {
 }
 
 /// Names of the tessera file systems mounted on this node.
+/// File systems mounted read-write here (a job writes; a mount that
+/// failed or withdrew is read-only and would fail every chunk it took).
 fn mounted_fs() -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_to_string("/proc/mounts")
         .unwrap_or_default()
         .lines()
         .filter_map(|l| {
             let mut w = l.split_whitespace();
-            let (src, _, ty) = (w.next()?, w.next()?, w.next()?);
-            (ty == "tessera").then(|| src.to_owned())
+            let (src, _, ty, opts) = (w.next()?, w.next()?, w.next()?, w.next()?);
+            (ty == "tessera" && opts.split(',').any(|o| o == "rw")).then(|| src.to_owned())
         })
         .collect();
     v.sort();
@@ -515,6 +517,7 @@ fn job_loop(w: Watch, socket: std::path::PathBuf) {
         if id == 0 {
             continue;
         }
+        let fs_name = String::from_utf8_lossy(&fs.0).into_owned();
         let r = crate::genl::Module::open().and_then(|m| {
             m.job_step(&tess_proto::ctl::JobStep {
                 fs_name: fs,
@@ -533,6 +536,15 @@ fn job_loop(w: Watch, socket: std::path::PathBuf) {
                 moved: d.moved,
                 max_ino: d.max_ino,
             },
+            // The mount failed under the chunk (this node was expelled, or
+            // the mount withdrew): not the job's fault, another node takes
+            // the chunk.
+            Err(e) if !mounted_fs().contains(&fs_name) => {
+                eprintln!(
+                    "tesserad: job {id} chunk from inode {from}: {e}; {fs_name} is not mounted read-write here any more, giving the chunk back"
+                );
+                JobCmd::Release { node: me }
+            }
             Err(e) => {
                 eprintln!("tesserad: job {id} chunk from inode {from}: {e}");
                 JobCmd::Fail {
