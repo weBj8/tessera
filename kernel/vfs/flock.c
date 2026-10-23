@@ -149,15 +149,18 @@ void tess_flock_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 			tess_fs_tok_lower(s->fs, kt, q->key_ino, *kept);
 		}
 		tess_fs_tok_seq(s->fs, kt, q->key_ino, seq);
+		tess_fs_tok_answered(s->fs, kt, q->key_ino, q->ticket);
 		return;
 	}
 	if (tess_fs_tok_begin_revoke(s->fs, kt, q->key_ino, true, 0) < 0) {
 		*kept = held;
 		tess_fs_tok_seq(s->fs, kt, q->key_ino, seq);
+		tess_fs_tok_answered(s->fs, kt, q->key_ino, q->ticket);
 		return;
 	}
 	*kept = TESS_MODE_NL;
-	tess_fs_tok_end_revoke(s->fs, kt, q->key_ino, *kept, false, seq);
+	tess_fs_tok_end_revoke(s->fs, kt, q->key_ino, *kept, false, q->ticket,
+			       seq);
 }
 
 /*

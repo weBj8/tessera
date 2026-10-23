@@ -275,24 +275,28 @@ impl TokServer {
         for (idx, r) in a.keys.iter().enumerate() {
             let st = keys.entry(r.key).or_default();
             // Apply the holders' revoke replies collected by the requester.
-            // A reply only counts if it names the grant the holder still
-            // has, or says the holder has nothing and waits for nothing
-            // (`NOTHING_HELD`): then a grant made before the revoke round
-            // (its ticket is the last seq then) never reached it (its
-            // request timed out), and is forgotten.
+            // A reply counts if it names the grant the holder has, or if
+            // that grant was made before the revoke round (its ticket is
+            // the last seq then): a holder answering at a ticket refuses
+            // every grant of the key up to it that has not reached it yet
+            // (a request that timed out, a reply still on its way), so
+            // what it answers is all it will ever hold of them. (Matching
+            // the seq alone left a holder whose upgrade timed out with a
+            // grant it never had, and every request for the key was
+            // answered Busy for good, wi12.)
             for rep in a.revoke_replies.iter().filter(|x| x.key == r.key) {
                 if let Some(i) = st.holders.iter().position(|h| {
                     h.node != from
                         && !rec.contains(&h.node)
-                        && (h.seq == rep.seq
-                            || (rep.seq == NOTHING_HELD
-                                && rep.kept_mode == Mode::Nl
-                                && h.seq <= rep.ticket))
+                        && (h.seq == rep.seq || h.seq <= rep.ticket)
                 }) {
                     if rep.kept_mode == Mode::Nl {
                         st.holders.remove(i);
                     } else if let Some(h) = st.holders.get_mut(i) {
                         h.mode = rep.kept_mode;
+                        if rep.seq != NOTHING_HELD && rep.seq != 0 {
+                            h.seq = rep.seq;
+                        }
                     }
                 }
             }
@@ -812,6 +816,28 @@ impl TokClient {
         }
     }
 
+    /// Tokens that hold up a revoke now (pinned, being revoked, fresh, or
+    /// in a hold window), for diagnosis: `(key, mode, pins, xpins,
+    /// revoking, fresh, hold_until_ms)`, at most `max`.
+    pub fn busy(&self, max: usize) -> Vec<(TokenKey, Mode, u32, u32, bool, bool, u64)> {
+        self.toks
+            .iter()
+            .filter(|(_, h)| h.pins > 0 || h.revoking || h.fresh)
+            .take(max)
+            .map(|(k, h)| {
+                (
+                    *k,
+                    h.mode,
+                    h.pins,
+                    h.xpins,
+                    h.revoking,
+                    h.fresh,
+                    h.hold_until_ms,
+                )
+            })
+            .collect()
+    }
+
     /// A new token server rebuilds its table from this node's report:
     /// its seqs are not comparable with the old server's.
     pub fn new_server(&mut self) {
@@ -832,15 +858,25 @@ impl TokClient {
         let mut r = self.end_revoke(ticket, key, kept);
         if idle && r.seq == 0 && kept == Mode::Nl {
             r.seq = NOTHING_HELD;
-            // The server forgets every grant of the key up to the round's
-            // ticket on this answer: one still on its way here must not
-            // be installed (two nodes would hold the key, wi9).
-            let g = self.given_up.get(&key).copied().unwrap_or(0);
-            if ticket > g {
-                self.give_up(key, ticket);
-            }
         }
+        self.answered(key, ticket);
         r
+    }
+
+    /// A revoke of `key` at `ticket` was answered with what this node
+    /// holds: the server takes that answer for every grant of the key up
+    /// to the ticket, so one of them still on its way here (its request
+    /// timed out, or the reply is late) must never be installed (two
+    /// nodes would hold the key, wi9; or the server would wait for a
+    /// grant the node never had, wi12).
+    pub fn answered(&mut self, key: TokenKey, ticket: u64) {
+        if ticket == 0 || ticket == NOTHING_HELD {
+            return;
+        }
+        let g = self.given_up.get(&key).copied().unwrap_or(0);
+        if ticket > g {
+            self.give_up(key, ticket);
+        }
     }
 
     /// Finish a revoke keeping `kept`; returns the reply for the server.
@@ -1618,24 +1654,16 @@ mod tests {
             panic!()
         };
         let mut c1 = TokClient::new();
-        // Node 1 has a request in flight: its reply does not count.
+        // Node 1 answers at the round's ticket (with a request in flight
+        // or not): the grant is forgotten, and node 1 refuses it if it
+        // arrives late.
         let rep = c1.end_revoke_idle(revoke_ticket, k, Mode::Nl, false);
-        assert!(matches!(
-            ts.acquire(FS, 2, &req(2, vec![rep])).results[0],
-            TokResult::Busy { .. }
-        ));
-        // Idle: the grant is forgotten.
-        let TokResult::Busy { revoke_ticket, .. } =
-            ts.acquire(FS, 2, &req(2, vec![])).results[0].clone()
-        else {
-            panic!()
-        };
-        let rep = c1.end_revoke_idle(revoke_ticket, k, Mode::Nl, true);
-        assert_eq!(rep.seq, NOTHING_HELD);
         assert!(matches!(
             ts.acquire(FS, 2, &req(2, vec![rep])).results[0],
             TokResult::Granted { .. }
         ));
+        c1.granted(k, Mode::Xw, 1);
+        assert_eq!(c1.mode(&k), Mode::Nl, "a late grant is refused");
         // An idle reply never drops a grant made after its round.
         let TokResult::Busy { revoke_ticket, .. } =
             ts.acquire(FS, 1, &req(1, vec![])).results[0].clone()

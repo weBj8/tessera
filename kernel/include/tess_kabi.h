@@ -1836,6 +1836,16 @@ uint8_t tess_key_is_meta(uint32_t key_type);
 void tess_fs_tok_seq(struct tess_fs *f, uint32_t key_type, uint64_t ino, uint64_t *seq);
 
 /**
+ * A revoke of the key at `ticket` was answered keeping what is held (a
+ * pinned lock or open token): grants of the key up to the ticket still
+ * on their way are refused ([`tess_core::tok::TokClient::answered`]).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+void tess_fs_tok_answered(struct tess_fs *f, uint32_t key_type, uint64_t ino, uint64_t ticket);
+
+/**
  * Release a pin taken by [`tess_fs_tok_pin`] in `mode`.
  *
  * # Safety
@@ -1925,6 +1935,15 @@ int32_t tess_fs_tok_begin_revoke(struct tess_fs *f,
                                  uint64_t now_ms);
 
 /**
+ * Log the tokens that hold up revokes on this mount (pinned, revoking,
+ * fresh), for a hang's diagnosis: at most 64.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+void tess_fs_tok_dump(struct tess_fs *f);
+
+/**
  * Finish a revoke keeping `kept`; writes the grant seq to answer with.
  *
  * # Safety
@@ -1935,6 +1954,7 @@ void tess_fs_tok_end_revoke(struct tess_fs *f,
                             uint64_t ino,
                             uint32_t kept,
                             bool idle,
+                            uint64_t ticket,
                             uint64_t *seq);
 
 /**

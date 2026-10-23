@@ -3223,6 +3223,25 @@ pub unsafe extern "C" fn tess_fs_tok_seq(f: *mut tess_fs, key_type: u32, ino: u6
     }
 }
 
+/// A revoke of the key at `ticket` was answered keeping what is held (a
+/// pinned lock or open token): grants of the key up to the ticket still
+/// on their way are refused ([`tess_core::tok::TokClient::answered`]).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_answered(
+    f: *mut tess_fs,
+    key_type: u32,
+    ino: u64,
+    ticket: u64,
+) {
+    // SAFETY: caller contract.
+    if let (Some(f), Some(k)) = (unsafe { fs(f) }, key(key_type, ino)) {
+        f.tok.answered(k, ticket);
+    }
+}
+
 /// Release a pin taken by [`tess_fs_tok_pin`] in `mode`.
 ///
 /// # Safety
@@ -3392,6 +3411,28 @@ pub unsafe extern "C" fn tess_fs_tok_begin_revoke(
     }
 }
 
+/// Log the tokens that hold up revokes on this mount (pinned, revoking,
+/// fresh), for a hang's diagnosis: at most 64.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_dump(f: *mut tess_fs) {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return;
+    };
+    let v = f.tok.busy(64);
+    crate::log(&alloc::format!("tessera: {} busy tokens:", v.len()));
+    for (k, m, pins, xpins, rev, fresh, until) in v {
+        let (t, i) = crate::key_c(&k).unwrap_or((0, 0));
+        crate::log(&alloc::format!(
+            "tessera:   key {t}/{i} mode {} pins {pins} xpins {xpins} revoking {rev} fresh {fresh} hold_until {until}",
+            mode_c(m)
+        ));
+    }
+}
+
 /// Finish a revoke keeping `kept`; writes the grant seq to answer with.
 ///
 /// # Safety
@@ -3403,6 +3444,7 @@ pub unsafe extern "C" fn tess_fs_tok_end_revoke(
     ino: u64,
     kept: u32,
     idle: bool,
+    ticket: u64,
     seq: *mut u64,
 ) {
     // SAFETY: caller contract.
@@ -3417,7 +3459,7 @@ pub unsafe extern "C" fn tess_fs_tok_end_revoke(
             x.io_error();
             let _ = x.invalidate();
         }
-        let r = f.tok.end_revoke_idle(0, k, m, idle);
+        let r = f.tok.end_revoke_idle(ticket, k, m, idle);
         // SAFETY: caller contract.
         unsafe { put(seq, r.seq) };
     }

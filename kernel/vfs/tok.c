@@ -460,6 +460,16 @@ static u32 begin_revoke(struct tess_sb *s, u32 key_type, u64 ino)
 					      tess_now_ms());
 		if (r >= 0)
 			return r;
+		/*
+		 * Kept waiting for the token's users (pins): say which, while
+		 * there is still time before the revoke deadline.
+		 */
+		if (!reported && time_after(jiffies, start + 20 * HZ)) {
+			pr_warn("tessera: revoke of key %u/%llu waits 20 s for its users\n",
+				key_type, ino);
+			tess_fs_tok_dump(s->fs);
+			reported = true;
+		}
 		tess_unlock(s);
 		msleep(1);
 	}
@@ -535,7 +545,7 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 	/* Nothing held and nothing asked for: a grant it never got (its
 	 * request timed out) is forgotten by the server. */
 	tess_fs_tok_end_revoke(s->fs, q->key_type, q->key_ino, keep,
-			       !atomic_read(&s->tok_inflight), seq);
+			       !atomic_read(&s->tok_inflight), q->ticket, seq);
 	tess_unlock(s);
 	if (forget)
 		tess_forget_acls(s, q->key_type, q->key_ino);

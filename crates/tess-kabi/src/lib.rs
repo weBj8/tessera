@@ -19,6 +19,17 @@ extern crate alloc;
 pub mod fs;
 #[cfg(target_os = "none")]
 mod kernel;
+
+/// A line in the kernel log (warning level); stderr on the host.
+pub(crate) fn log(s: &str) {
+    #[cfg(target_os = "none")]
+    kernel::klog(s);
+    #[cfg(not(target_os = "none"))]
+    {
+        extern crate std;
+        std::eprintln!("{s}");
+    }
+}
 pub mod svc;
 
 use alloc::boxed::Box;
