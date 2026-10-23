@@ -1091,7 +1091,8 @@ impl Ctx<'_> {
             r => r?,
         };
         let mut n = 0;
-        if !d.xattr_blk.is_hole() {
+        let from = self.repair_win.map_or(0, |w| w.0);
+        if from == 0 && !d.xattr_blk.is_hole() {
             let np = self.fix_meta_copies(&d.xattr_blk, fix, true, &mut n)?;
             if np != d.xattr_blk {
                 let mut d2 = self.inode(ino)?;
@@ -1109,6 +1110,10 @@ impl Ctx<'_> {
         let tail = tail_ptr_count(self.geo.inode_size, d.xattr_len);
         let top_span = span(per, d.levels).ok_or(FsError::Corrupt)?;
         for i in 0..tail {
+            // Wholly before the window: done by an earlier one.
+            if (i as u64 + 1).saturating_mul(top_span) <= from {
+                continue;
+            }
             let rec = self.rec(ino)?;
             let p = inode::tail_ptr(rec, d.xattr_len, i)?;
             if p.is_hole() {
@@ -1147,6 +1152,27 @@ impl Ctx<'_> {
         meta_leaf: bool,
         n: &mut u64,
     ) -> Result<BlockPtr, FsError> {
+        // A window (§18.2): blocks from its first logical block on, at
+        // most its budget of them; where it stopped is the next one's
+        // start. An indirect block before the window was done with the
+        // window that reached its first leaf.
+        if let Some((from, budget)) = self.repair_win {
+            if self.repair_next.is_some() {
+                return Ok(*p);
+            }
+            if first >= from {
+                if budget == 0 {
+                    self.repair_next = Some(first);
+                    return Ok(*p);
+                }
+                if level > 0 || meta_leaf {
+                    self.repair_win = Some((from, budget - 1));
+                }
+            } else if level == 0 {
+                return Ok(*p);
+            }
+        }
+        let in_win = self.repair_win.is_none_or(|w| first >= w.0);
         if level == 0 {
             // (The descriptor names some of these blocks: written again
             // once the job is done, `Fs::desc_names_changed`.)
@@ -1180,7 +1206,11 @@ impl Ctx<'_> {
         // the new pointer could go to it).
         let exp0 = self.ind_expect(ino, gen_, level, first);
         self.block(p, &exp0)?;
-        let np = self.fix_meta_copies(p, fix, true, n)?;
+        let np = if in_win {
+            self.fix_meta_copies(p, fix, true, n)?
+        } else {
+            *p
+        };
         if np != *p {
             self.set_ptr(ino, gen_, at, &np)?;
         }
@@ -1193,6 +1223,11 @@ impl Ctx<'_> {
                 continue;
             }
             let cf = first + j as u64 * child_span;
+            if let Some((from, _)) = self.repair_win
+                && cf.saturating_add(child_span) <= from
+            {
+                continue;
+            }
             let at = Parent::Ind {
                 addr: np,
                 level,

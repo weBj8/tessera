@@ -37,6 +37,8 @@ struct Cluster {
     toks: BTreeMap<TokenKey, BTreeMap<usize, Mode>>,
     /// Disks down for a recovery handle.
     recover_down: Option<BTreeSet<u32>>,
+    /// Disks lost (their contents gone): reads skip them.
+    lost: BTreeSet<u32>,
     /// Nodes whose tokens are held for recovery.
     failed: BTreeSet<usize>,
     revokes: u64,
@@ -86,6 +88,7 @@ impl Cluster {
             nodes: Vec::new(),
             toks: BTreeMap::new(),
             recover_down: None,
+            lost: BTreeSet::new(),
             failed: BTreeSet::new(),
             revokes: 0,
             asked: Vec::new(),
@@ -144,7 +147,16 @@ impl Cluster {
             d[l.off as usize..l.off as usize + b.len()].copy_from_slice(b);
         };
         match r {
-            IoReq::Read { loc, len, .. } => Some((loc, get(&self.disks, loc, len as usize))),
+            // The kernel reads the first copy not on a disk it knows is
+            // down (§12.3).
+            IoReq::Read { loc, len, alt } => {
+                let at = core::iter::once(&loc)
+                    .chain(alt.iter())
+                    .find(|l| !self.lost.contains(&tess_core::fs::split_disk(l.disk).0))
+                    .copied()
+                    .unwrap_or(loc);
+                Some((loc, get(&self.disks, at, len as usize)))
+            }
             IoReq::Write { loc, data, alt } => {
                 for l in core::iter::once(&loc).chain(alt.iter()) {
                     put(&mut self.disks, *l, &data);
@@ -1373,4 +1385,75 @@ fn write_intents_make_copies_agree_after_a_crash() {
     assert!(!c.op(0, |x| x.load_repair_scope(dd)).unwrap());
     let scope = c.op(0, |x| x.repair_inodes_from(dd, 0, 1000)).unwrap();
     assert!(scope.contains(&f), "{f} not in {scope:?}");
+}
+
+/// A repair of an inode with many metadata blocks (the inode file, a big
+/// directory) goes in windows of `REPAIR_WINDOW` blocks, one step each
+/// (§18.2: a step that repaired the whole inode file held the mount past
+/// the revoke deadline, wi15), and still repairs every copy: after it,
+/// the other disk can be lost.
+#[test]
+fn repair_of_a_large_inode_goes_in_windows() {
+    let mut c = Cluster::with_copies(2, 2);
+    let dir = c.create(1, ROOT, "d", mode::S_IFDIR | 0o755).unwrap();
+    // Enough inodes for the inode file to span more than two windows,
+    // created with every disk up (copies on all three).
+    let n = 9000;
+    for i in 0..n {
+        c.create(1, dir, &format!("f{i}"), mode::S_IFREG | 0o644)
+            .unwrap();
+    }
+    c.op(1, |x| x.sync()).unwrap();
+    // Disk 2 down: every other file removed, so records all over the
+    // inode file and the directory's blocks change without disk 2.
+    for i in 0..2 {
+        c.nodes[i]
+            .as_mut()
+            .unwrap()
+            .set_down_disks([2u32].into_iter().collect());
+    }
+    for i in (0..n).step_by(2) {
+        c.unlink(1, dir, &format!("f{i}"), false).unwrap();
+    }
+    c.op(1, |x| x.sync()).unwrap();
+    for i in 0..2 {
+        let f = c.nodes[i].as_mut().unwrap();
+        f.set_down_disks([2u32].into_iter().collect());
+        f.set_recovering_disks([2u32].into_iter().collect());
+    }
+    c.op(0, |x| x.repair_gen(2, false)).unwrap();
+    assert!(!c.op(0, |x| x.load_repair_scope(2)).unwrap());
+    let scope = c.op(0, |x| x.repair_inodes_from(2, 0, 100_000)).unwrap();
+    let mut from = Some(0);
+    let mut steps = 0;
+    while let Some(f) = from {
+        from = c.op(0, |x| x.repair_meta(2, f, u64::MAX, 1)).unwrap().1;
+        steps += 1;
+    }
+    // The scope: the directory, the inode file and two other system
+    // files (4 steps, and one to end); the inode file takes several.
+    assert_eq!(scope.len(), 1, "{scope:?}");
+    assert!(steps >= 6, "{steps} steps: the inode file in one");
+    for i in 0..2 {
+        let f = c.nodes[i].as_mut().unwrap();
+        f.set_down_disks(Default::default());
+        f.set_recovering_disks(Default::default());
+    }
+    c.op(0, |x| x.repair_gen(2, true)).unwrap();
+    // Every copy on disk 2 is good: lose disk 1 (the descriptor keeps
+    // its quorum on disks 2 and 3) and read everything.
+    for i in 0..2 {
+        c.op(i, |f| f.unmount(now())).unwrap();
+    }
+    for h in c.toks.values_mut() {
+        h.clear();
+    }
+    let mut f = Fs::new(c.fs_id, 0, 0, 2, c.mdisks(), 64 * MB as usize);
+    f.set_locking(true);
+    f.set_down_disks([1u32].into_iter().collect());
+    c.nodes[0] = Some(f);
+    c.op(0, |f| f.mount(now())).unwrap();
+    c.disks[0].fill(0xa5);
+    c.lost.insert(1);
+    assert_eq!(c.names(0, dir).len(), n / 2);
 }

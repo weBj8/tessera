@@ -53,6 +53,9 @@ pub enum IoReq {
     Flush { disk: u32 },
 }
 
+/// Metadata blocks of one inode a repair step does at most (§18.2).
+pub const REPAIR_WINDOW: u32 = 64;
+
 /// Write intent state of a mount or recovery handle (§12.4a).
 #[derive(Debug, Default)]
 struct IntentState {
@@ -1410,6 +1413,8 @@ impl Fs {
             snap_dead: Vec::new(),
             tx: Tx::default(),
             ifile_changed: false,
+            repair_win: None,
+            repair_next: None,
         };
         let mut r = f(&mut c).and_then(|v| c.snap_flush().map(|()| v));
         let tx = c.tx;
@@ -1973,6 +1978,7 @@ impl Fs {
     /// [`Fs::meta_pass`] of a repair on a shared mount: the inodes in
     /// `from..to` (those in `scope` if given), at most `max`, one
     /// transaction each under the inode's own tokens.
+    #[allow(clippy::too_many_lines)]
     fn repair_pass(
         &mut self,
         fix: super::bmap::MetaFix,
@@ -2007,15 +2013,37 @@ impl Fs {
             if done == max {
                 return Ok((copies, Some(ino)));
             }
-            copies += self.run(|c| {
+            // A window of at most REPAIR_WINDOW of its metadata blocks:
+            // one step never holds the mount long (an inode file or an
+            // allocation map of thousands of blocks repaired whole held
+            // it past the revoke deadline, wi15). Where it stopped is
+            // kept for the next step, which starts at this inode again.
+            let start = match self.miss.repair_cursor {
+                Some((i, b)) if i == ino => b,
+                _ => 0,
+            };
+            let (n, next) = self.run(|c| {
                 if ino < sysino::FIRST_USER {
                     c.need(barrier_key(), Mode::Xw)?;
                 } else {
                     c.need(TokenKey::InodeObj { ino }, Mode::Ro)?;
                 }
-                c.repair_meta_of(ino, fix)
+                c.repair_win = Some((start, REPAIR_WINDOW));
+                c.repair_next = None;
+                let n = c.repair_meta_of(ino, fix)?;
+                Ok((n, c.repair_next))
             })?;
-            cur = ino + 1;
+            copies += n;
+            match next {
+                Some(b) => {
+                    self.miss.repair_cursor = Some((ino, b));
+                    return Ok((copies, Some(ino)));
+                }
+                None => {
+                    self.miss.repair_cursor = None;
+                    cur = ino + 1;
+                }
+            }
         }
         Ok((copies, None))
     }

@@ -34,6 +34,9 @@ pub struct MissState {
     /// Inodes a repair of `disk` started as repair generation `sgen`
     /// visits (`None`: every inode), loaded by [`Fs::load_repair_scope`].
     pub scope: Option<(u32, u32, Option<BTreeSet<u64>>)>,
+    /// Where a repair step stopped inside an inode: `(inode, logical
+    /// block)` (§18.2).
+    pub repair_cursor: Option<(u64, u64)>,
 }
 
 /// Started and completed repair generations of a disk.

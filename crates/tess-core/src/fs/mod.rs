@@ -164,6 +164,11 @@ pub(crate) struct Ctx<'a> {
     /// This operation changed an inode file pointer: what it maps is not
     /// committed, so it does not go into the cache's inode file map.
     pub ifile_changed: bool,
+    /// A repair window of one inode's metadata blocks (§18.2): the
+    /// leaves from this logical block on, at most this many blocks.
+    pub repair_win: Option<(u64, u32)>,
+    /// Where the window ended (`None`: the inode is done).
+    pub repair_next: Option<u64>,
 }
 
 /// Whether the blocks owned by `ino` can change after mkfs. The other
