@@ -774,13 +774,14 @@ impl Fs {
                     });
                 }
             }
-            let next = if meta {
-                None
-            } else {
-                let size = c.inode(ino).map(|d| d.size).unwrap_or(0);
-                (to < size.div_ceil(bs)).then_some(to)
+            // The next window: data up to the size; metadata up to the
+            // last logical block the tree maps (its levels' span).
+            let end = match c.inode(ino) {
+                Ok(d) if meta => c.mapped_span(&d),
+                Ok(d) => d.size.div_ceil(bs),
+                Err(_) => 0,
             };
-            Ok((out, next))
+            Ok((out, (to < end).then_some(to)))
         })
     }
 }

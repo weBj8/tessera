@@ -2125,8 +2125,6 @@ int tess_scrub(struct tess_sb *s, const struct tess_scrub_req *req,
 		goto out;
 	}
 	for (;;) {
-		unsigned long until = jiffies + 5 * HZ;
-
 		err = tess_meta_begin(s, TESS_MODE_RO);
 		if (err)
 			break;
@@ -2135,34 +2133,41 @@ int tess_scrub(struct tess_sb *s, const struct tess_scrub_req *req,
 		tess_meta_end(s);
 		if (err || !k)
 			break;
-		/* Metadata of the batch, under the barrier. */
-		err = tess_meta_begin(s, TESS_MODE_XW);
-		if (err)
-			break;
+		/*
+		 * Metadata of the batch, under the barrier, a window of
+		 * TESS_SCRUB_ITEMS logical blocks of one inode at a time:
+		 * the mount is locked for one window (an inode file of
+		 * thousands of blocks compared whole, its copies read over
+		 * the network, held it past the revoke deadline, wi16).
+		 */
 		for (i = 0; !err && i < k; i++) {
-			if (fatal_signal_pending(current)) {
-				err = -EINTR;
-				break;
-			}
-			err = scrub_items(s, inos[i], true, 0, &v, &cap, &n,
-					  &next);
-			if (err == -ESTALE || err == -ENOENT) {
-				err = 0;
-				continue;
-			}
-			for (j = 0; !err && j < n; j++)
-				err = scrub_item(s, &v[j], req, ref, buf, st);
-			/* Let the others go on now and then. */
-			if (!err && time_after(jiffies, until)) {
-				tess_meta_end(s);
-				cond_resched();
+			u64 at = 0;
+			bool more = true;
+
+			while (!err && more) {
+				if (fatal_signal_pending(current)) {
+					err = -EINTR;
+					break;
+				}
 				err = tess_meta_begin(s, TESS_MODE_XW);
 				if (err)
 					goto out;
-				until = jiffies + 5 * HZ;
+				err = scrub_items(s, inos[i], true, at, &v, &cap,
+						  &n, &next);
+				if (err == -ESTALE || err == -ENOENT) {
+					tess_meta_end(s);
+					err = 0;
+					break;
+				}
+				for (j = 0; !err && j < n; j++)
+					err = scrub_item(s, &v[j], req, ref, buf,
+							 st);
+				tess_meta_end(s);
+				more = next != U64_MAX && next > at;
+				at = next;
+				cond_resched();
 			}
 		}
-		tess_meta_end(s);
 		/* Data of the regular files of the batch. */
 		for (i = 0; !err && i < k; i++) {
 			struct tess_attr a;

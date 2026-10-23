@@ -94,6 +94,13 @@ impl Ctx<'_> {
         ptrs_per_ind(self.geo.block_size())
     }
 
+    /// Logical blocks an inode's block tree can map (its tail pointers
+    /// times the span of its levels).
+    pub(crate) fn mapped_span(&self, d: &inode::DiskInode) -> u64 {
+        let tail = tail_ptr_count(self.geo.inode_size, d.xattr_len) as u64;
+        span(self.per_ind() as u64, d.levels).map_or(u64::MAX, |s| s.saturating_mul(tail))
+    }
+
     fn ind_expect(&self, ino: u64, gen_: u32, level: u8, first: u64) -> tess_format::block::Expect {
         self.expect(BlockType::Ind, ino, gen_, ind_logical(first, level))
     }
@@ -941,7 +948,7 @@ impl Ctx<'_> {
             r => r?,
         };
         let mut out = Vec::new();
-        if meta && !d.xattr_blk.is_hole() {
+        if meta && from == 0 && !d.xattr_blk.is_hole() {
             out.push((u64::MAX, d.xattr_blk));
         }
         if d.flags & inode::iflags::INLINE_DATA != 0 {
@@ -956,9 +963,13 @@ impl Ctx<'_> {
         let per = self.per_ind() as u64;
         let tail = tail_ptr_count(self.geo.inode_size, d.xattr_len);
         let top_span = span(per, d.levels).ok_or(FsError::Corrupt)?;
+        // Metadata too goes in windows (§18.5): `[from, to)` is the range
+        // of logical blocks whose leaves and indirect blocks are listed
+        // (an indirect block is listed by the window of its first block;
+        // the xattr block by the first window).
         for i in 0..tail {
             let first = i as u64 * top_span;
-            if !meta && (first >= to || first.saturating_add(top_span) <= from) {
+            if first >= to || first.saturating_add(top_span) <= from {
                 continue;
             }
             let rec = self.rec(ino)?;
@@ -983,17 +994,13 @@ impl Ctx<'_> {
         out: &mut Vec<(u64, BlockPtr)>,
     ) -> Result<(), FsError> {
         if level == 0 {
-            let leaf = if meta {
-                meta_leaf
-            } else {
-                first >= from && first < to
-            };
+            let leaf = if meta { meta_leaf } else { true } && first >= from && first < to;
             if leaf {
                 out.push((first, *p));
             }
             return Ok(());
         }
-        if meta {
+        if meta && first >= from && first < to {
             out.push((u64::MAX, *p));
         }
         let per = self.per_ind();
@@ -1002,7 +1009,11 @@ impl Ctx<'_> {
         let children = ind_ptrs(self.block(p, &exp)?, per)?;
         for (j, c) in children.iter().enumerate() {
             let cf = first + j as u64 * child_span;
-            if c.is_hole() || (!meta && (cf >= to || cf.saturating_add(child_span) <= from)) {
+            if c.is_hole() || cf >= to || cf.saturating_add(child_span) <= from {
+                continue;
+            }
+            // Data leaves of a file: nothing below for metadata.
+            if meta && !meta_leaf && level == 1 {
                 continue;
             }
             self.replica_tree(

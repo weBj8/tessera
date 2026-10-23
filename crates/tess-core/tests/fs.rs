@@ -3471,6 +3471,56 @@ fn replica_compare_finds_a_differing_copy() {
     assert_eq!(bad, vec![(dir, true, 0)]);
 }
 
+/// The metadata of a large inode (the inode file) is compared in windows
+/// of logical blocks (§18.5: the whole inode file in one step held the
+/// mount past the revoke deadline, wi16), and the windows together list
+/// every metadata block once.
+#[test]
+fn replica_items_of_large_metadata_come_in_windows() {
+    let mut d = Disks::new(&[96 * MB, 96 * MB, 96 * MB]);
+    let id = d.mkfs_meta(2, &[], 0, 2, 2);
+    let mut fs = d.mount(id, 0);
+    let dir = create(&mut fs, &mut d, ROOT, "d", mode::S_IFDIR | 0o755).unwrap();
+    for i in 0..9000 {
+        create(
+            &mut fs,
+            &mut d,
+            dir,
+            &format!("f{i}"),
+            mode::S_IFREG | 0o644,
+        )
+        .unwrap();
+    }
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    let ifile = 1;
+    let whole = drive(&mut fs, &mut d, |x| {
+        x.replica_items(ifile, true, 0, u64::MAX as usize)
+    })
+    .unwrap();
+    assert!(whole.1.is_none());
+    let mut windows = 0;
+    let mut all = Vec::new();
+    let mut from = Some(0);
+    while let Some(s) = from {
+        let (v, next) = drive(&mut fs, &mut d, |x| x.replica_items(ifile, true, s, 16)).unwrap();
+        assert!(
+            v.len() <= 16 + 4,
+            "a window lists its blocks and their indirect ones: {}",
+            v.len()
+        );
+        all.extend(v);
+        from = next;
+        windows += 1;
+    }
+    assert!(windows > 4, "{windows} windows");
+    let key = |it: &tess_core::fs::fsck::ReplicaItem| (it.logical, it.copies.clone());
+    let mut a: Vec<_> = all.iter().map(key).collect();
+    let mut b: Vec<_> = whole.0.iter().map(key).collect();
+    a.sort();
+    b.sort();
+    assert_eq!(a, b, "the windows list what one pass lists");
+}
+
 /// Descriptor copies as GPFS (§7.2): a file system left with two disks
 /// keeps a copy on each; one more disk of a third failure group gives it
 /// three copies, so it survives losing any one disk.
