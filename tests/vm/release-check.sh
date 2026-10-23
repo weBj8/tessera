@@ -5,7 +5,12 @@
 # packages, not a development deploy.
 #
 #   tests/vm/release-check.sh [STAGE...]
-#   tests/vm/vault.sh start --stall 60 --max 2880 release 'tests/vm/release-check.sh'
+#   tests/vm/release-check.sh --prepare      (here, then:)
+#   tests/vm/vault.sh start --stall 60 --max 2880 release 'tests/vm/release-check.sh package harness chaos xfstests bench'
+#
+# --prepare runs the local stage and makes the source tarball (the release
+# packages' source, HEAD only) into dist/prebuilt, which a copy of the tree
+# without .git (vault.sh) builds the packages from.
 #
 # Stages, in order (all by default):
 #   local     cargo fmt --check, clippy -D warnings, the workspace tests,
@@ -35,8 +40,18 @@ STAGES=${*:-local package harness chaos xfstests bench}
 mkdir -p "$OUT"
 REPORT=$OUT/report.md
 ver=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -n 1)
-rev=$(git -C "$ROOT" rev-parse --short HEAD)
-dirty=$(git -C "$ROOT" status --porcelain --untracked-files=no | wc -l)
+if [ "${1:-}" = --prepare ]; then
+	mkdir -p "$ROOT/dist/prebuilt"
+	rm -f "$ROOT/dist/prebuilt/"*
+	(cd "$ROOT" && cargo fmt --all -- --check && cargo clippy --workspace --all-targets --quiet -- -D warnings &&
+		cargo test --workspace --quiet && tests/vm/harness.sh check_header) || exit 1
+	"$ROOT/dist/package.sh" "$ROOT/dist/prebuilt" >/dev/null || exit 1
+	echo "$(git -C "$ROOT" rev-parse --short HEAD) $(date -u '+%F %T UTC'), local checks passed" >"$ROOT/dist/prebuilt/REVISION"
+	ls -la "$ROOT/dist/prebuilt"
+	exit 0
+fi
+rev=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || cat "$ROOT/dist/prebuilt/REVISION" 2>/dev/null)
+dirty=$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null | wc -l)
 failed=0
 
 {

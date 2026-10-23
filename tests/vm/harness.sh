@@ -165,8 +165,17 @@ deploy() {
 package_step() {
 	local ver tgz pkgs v
 	ver=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -n 1)
-	log "source tarball (committed files: HEAD $(git -C "$ROOT" rev-parse --short HEAD))"
-	tgz=$("$ROOT/dist/package.sh" "$LOGS/pkg")
+	mkdir -p "$LOGS/pkg"
+	# Made beforehand where the tree is a git checkout with the VMs'
+	# toolchain (dist/prebuilt, tests/vm/release-check.sh --prepare): a
+	# copy of the tree (vault.sh) has no .git to archive.
+	tgz=$ROOT/dist/prebuilt/tessera-$ver.tar.gz
+	if [ -f "$tgz" ]; then
+		log "source tarball: prebuilt ($(cat "$ROOT/dist/prebuilt/REVISION" 2>/dev/null))"
+	else
+		log "source tarball (committed files: HEAD $(git -C "$ROOT" rev-parse --short HEAD))"
+		tgz=$("$ROOT/dist/package.sh" "$LOGS/pkg")
+	fi
 	sed "s/@VERSION@/$ver/" "$ROOT/dist/arch/PKGBUILD" >"$LOGS/pkg/PKGBUILD"
 	scp -q "$tgz" "$LOGS/pkg/PKGBUILD" "$HOST:/tmp/"
 	ssh "$HOST" "incus exec $BUILD_VM -- mkdir -p /root/pkg && incus file push -q /tmp/PKGBUILD /tmp/$(basename "$tgz") $BUILD_VM/root/pkg/"
