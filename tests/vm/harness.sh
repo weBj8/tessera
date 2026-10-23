@@ -183,9 +183,12 @@ package_step() {
 	vm "$BUILD_VM" "set -e
 		id builder >/dev/null 2>&1 || useradd -m builder
 		rm -rf /home/builder/pkg; cp -r /root/pkg /home/builder/pkg; chown -R builder /home/builder/pkg
-		# The builder's toolchain is root's (rustup), read-only.
+		# The builder's toolchain is root's (rustup), read-only: makepkg
+		# does not run as root.
+		chmod 711 /root
+		chmod -R o+rX /root/.rustup
 		cd /home/builder/pkg
-		su builder -c 'export RUSTUP_HOME=/root/.rustup CARGO_HOME=/home/builder/.cargo PATH=/root/.cargo/bin:\$PATH; makepkg -f --nodeps --noconfirm' >/root/pkg/makepkg.log 2>&1 ||
+		su builder -c 'export RUSTUP_HOME=/root/.rustup RUSTUP_TOOLCHAIN=stable CARGO_HOME=/home/builder/.cargo PATH=/root/.cargo/bin:\$PATH; makepkg -f --nodeps --noconfirm' >/root/pkg/makepkg.log 2>&1 ||
 			{ tail -n 40 /root/pkg/makepkg.log; exit 1; }
 		rm -rf /root/pkg/out; mkdir -p /root/pkg/out; cp /home/builder/pkg/*.pkg.tar.* /root/pkg/out/
 		ls /root/pkg/out"
