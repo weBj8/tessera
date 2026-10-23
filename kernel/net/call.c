@@ -664,6 +664,7 @@ struct tess_report {
 	struct work_struct work;
 	u32 from;
 	u64 xid;
+	u64 cursor;	/* the page asked for (§15.2) */
 	u8 fs_id[16];
 };
 
@@ -676,7 +677,7 @@ static void tess_report_work(struct work_struct *w)
 		/* Mount lock before tm.lock, as everywhere. */
 		tess_lock(s);
 		mutex_lock(&tm.lock);
-		tess_fs_tok_report(s->fs, tm.node, r->from, r->xid);
+		tess_fs_tok_report(s->fs, tm.node, r->from, r->xid, r->cursor);
 		tess_run_actions();
 		mutex_unlock(&tm.lock);
 		tess_unlock(s);
@@ -698,6 +699,7 @@ void tess_queue_report(const struct tess_action *a)
 	INIT_WORK(&r->work, tess_report_work);
 	r->from = a->from;
 	r->xid = a->xid;
+	r->cursor = a->off;
 	memcpy(r->fs_id, a->fs_id, 16);
 	queue_work(tm.svc_wq, &r->work);
 }

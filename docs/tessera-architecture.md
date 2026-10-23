@@ -925,7 +925,7 @@ A failed replay is retried; while it keeps failing, the tokens stay held. A node
 
 When the leader declares the token server's node failed, the same configuration change names a new token server (the up node with the lowest id). Every node learns it from `MOUNT_PREPARE` before the new view. The new server:
 
-1. Asks every member for the tokens and POSIX locks it holds (`TokReport`), retrying until each answered.
+1. Asks every member for the tokens and POSIX locks it holds (`TokReport`), retrying until each answered. A report comes in pages of at most 8192 tokens (a node can hold more than one message carries): the member answers from a snapshot taken for the first page, each reply names the cursor of the next, and the server asks again until the last page.
 2. Recovers every node whose tokens nobody can report: the failed server, and log slot owners outside the view.
 3. Refuses every request with `Recovering` until both are done. A member declared failed while its report is pending is recovered instead of waited for.
 

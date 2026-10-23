@@ -1790,7 +1790,11 @@ void tess_fs_tok_used(struct tess_fs *f);
  * # Safety
  * `f` and `n` must be live.
  */
-void tess_fs_tok_report(struct tess_fs *f, struct tess_node *n, uint32_t from, uint64_t xid);
+void tess_fs_tok_report(struct tess_fs *f,
+                        struct tess_node *n,
+                        uint32_t from,
+                        uint64_t xid,
+                        uint64_t cursor);
 
 /**
  * A POSIX lock request of this mount was granted (or a lock cleared):

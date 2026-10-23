@@ -672,11 +672,17 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
             n.held = d;
             data = true;
         }
-        Out::Report { from, xid, fs_id } => {
+        Out::Report {
+            from,
+            xid,
+            fs_id,
+            cursor,
+        } => {
             r.kind = TESS_ACT_REPORT;
             r.from = from;
             r.xid = xid;
             r.fs_id = fs_id;
+            r.off = cursor;
         }
         Out::Recover {
             fs_id,

@@ -552,10 +552,16 @@ mod svc {
                                 self.net.nodes[n].tok_revoke_reply(from, xid, &rep);
                             }
                             Out::Recover { node, .. } => self.recover.push((n, node)),
-                            Out::Report { from, xid, .. } => {
-                                let held = self.toks[n].report();
-                                let locks = self.plocks[n].of_node(0);
-                                self.net.nodes[n].tok_report_reply(from, xid, held, locks);
+                            Out::Report {
+                                from, xid, cursor, ..
+                            } => {
+                                let (held, next) = self.toks[n].report_page(cursor);
+                                let locks = if cursor == 0 {
+                                    self.plocks[n].of_node(0)
+                                } else {
+                                    Vec::new()
+                                };
+                                self.net.nodes[n].tok_report_reply(from, xid, held, next, locks);
                             }
                             o if n == i => done.push(o),
                             o => panic!("unexpected output on node {n}: {o:?}"),

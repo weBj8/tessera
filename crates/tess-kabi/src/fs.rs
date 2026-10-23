@@ -3124,14 +3124,20 @@ pub unsafe extern "C" fn tess_fs_tok_report(
     n: *mut tess_node,
     from: u32,
     xid: u64,
+    cursor: u64,
 ) {
     // SAFETY: caller contract.
     let (Some(f), Some(n)) = (unsafe { fs(f) }, unsafe { node(n) }) else {
         return;
     };
-    f.tok.new_server();
-    n.svc
-        .tok_report_reply(from, xid, f.tok.report(), f.plocks.of_node(0));
+    let (page, next) = f.tok.report_page(cursor);
+    // POSIX locks with the first page.
+    let plocks = if cursor == 0 {
+        f.plocks.of_node(0)
+    } else {
+        Vec::new()
+    };
+    n.svc.tok_report_reply(from, xid, page, next, plocks);
 }
 
 /// A POSIX lock request of this mount was granted (or a lock cleared):
@@ -3180,7 +3186,8 @@ pub unsafe extern "C" fn tess_fs_plock_held(
 pub unsafe extern "C" fn tess_node_tok_report_none(n: *mut tess_node, from: u32, xid: u64) {
     // SAFETY: caller contract.
     if let Some(n) = unsafe { node(n) } {
-        n.svc.tok_report_reply(from, xid, Vec::new(), Vec::new());
+        n.svc
+            .tok_report_reply(from, xid, Vec::new(), None, Vec::new());
     }
 }
 

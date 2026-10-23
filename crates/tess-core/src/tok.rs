@@ -157,13 +157,31 @@ impl TokServer {
         self.rebuilding.get(fs)
     }
 
-    /// Install the tokens `node` reports holding in `fs`.
+    /// Install the tokens `node` reports holding in `fs` (its last page).
     pub fn report(&mut self, fs: [u8; 16], node: NodeId, tokens: &[tess_proto::msg::HeldToken]) {
-        let Some(rb) = self.rebuilding.get_mut(&fs) else {
+        if !self.report_part(fs, node, tokens) {
             return;
-        };
-        if !rb.pending.remove(&node) {
-            return;
+        }
+        if let Some(rb) = self.rebuilding.get_mut(&fs) {
+            rb.pending.remove(&node);
+        }
+        self.finish_rebuild(fs);
+    }
+
+    /// Install a page of `node`'s report (more follow). Returns whether
+    /// its report was awaited.
+    pub fn report_part(
+        &mut self,
+        fs: [u8; 16],
+        node: NodeId,
+        tokens: &[tess_proto::msg::HeldToken],
+    ) -> bool {
+        if !self
+            .rebuilding
+            .get(&fs)
+            .is_some_and(|rb| rb.pending.contains(&node))
+        {
+            return false;
         }
         let keys = self.fss.entry(fs).or_default();
         let last = self.seqs.entry(fs).or_default();
@@ -177,7 +195,7 @@ impl TokServer {
                 seq: t.seq,
             });
         }
-        self.finish_rebuild(fs);
+        true
     }
 
     /// A member that had to report failed: its tokens are unknown until
@@ -594,10 +612,16 @@ pub struct TokClient {
     /// a thread's wakeup.
     given_up: BTreeMap<TokenKey, u64>,
     given_up_order: alloc::collections::VecDeque<TokenKey>,
+    /// The report being sent in pages ([`TokClient::report_page`]).
+    report_snap: Vec<tess_proto::msg::HeldToken>,
 }
 
 /// Given-up grants remembered by [`TokClient`].
 const GIVEN_UP_KEEP: usize = 16384;
+
+/// Tokens per report page (about 50 bytes each; a message body is at most
+/// 1 MiB).
+pub const REPORT_PAGE: usize = 8192;
 
 impl TokClient {
     pub fn new() -> Self {
@@ -855,6 +879,26 @@ impl TokClient {
 
     /// Everything held, for `TokRelinquish` at unmount. Clears the cache.
     /// Everything held, for a new token server's `TokReport` (§15.2).
+    /// A page of the report to a new token server (§15.2): tokens
+    /// `cursor..` of a snapshot taken at cursor 0 (a page is one message;
+    /// a node can hold more tokens than one carries). The cursor of the
+    /// next page, if any.
+    pub fn report_page(&mut self, cursor: u64) -> (Vec<tess_proto::msg::HeldToken>, Option<u64>) {
+        if cursor == 0 {
+            self.new_server();
+            self.report_snap = self.report();
+        }
+        let from = (cursor as usize).min(self.report_snap.len());
+        let to = (from + REPORT_PAGE).min(self.report_snap.len());
+        let page = self.report_snap.get(from..to).unwrap_or_default().to_vec();
+        if to < self.report_snap.len() {
+            (page, Some(to as u64))
+        } else {
+            self.report_snap = Vec::new();
+            (page, None)
+        }
+    }
+
     pub fn report(&self) -> Vec<tess_proto::msg::HeldToken> {
         self.toks
             .iter()
@@ -1603,6 +1647,47 @@ mod tests {
             ts.acquire(FS, 1, &req(1, vec![old])).results[0],
             TokResult::Busy { .. }
         ));
+    }
+
+    /// A report larger than one message comes in pages (wi10: a node
+    /// held more tokens than one reply carries, its reply never arrived,
+    /// and the new token server waited for it forever).
+    #[test]
+    fn report_comes_in_pages() {
+        let mut c = TokClient::new();
+        let n = REPORT_PAGE * 2 + 17;
+        for i in 0..n as u64 {
+            c.granted(TokenKey::InodeObj { ino: 100 + i }, Mode::Ro, i + 1);
+        }
+        let mut ts = TokServer::new();
+        ts.begin_rebuild(FS, [5]);
+        let mut cursor = 0;
+        let mut pages = 0;
+        loop {
+            let (page, next) = c.report_page(cursor);
+            assert!(page.len() <= REPORT_PAGE);
+            let body = Body::TokReportReply(tess_proto::msg::TokReportReply {
+                tokens: page.clone(),
+                next_cursor: next,
+                plocks: Vec::new(),
+            });
+            assert!(body.encode().is_ok(), "a page fits one message");
+            pages += 1;
+            match next {
+                Some(x) => {
+                    assert!(ts.report_part(FS, 5, &page));
+                    assert!(ts.rebuild(&FS).is_some(), "still waiting for pages");
+                    cursor = x;
+                }
+                None => {
+                    ts.report(FS, 5, &page);
+                    break;
+                }
+            }
+        }
+        assert_eq!(pages, 3);
+        assert!(ts.rebuild(&FS).is_none(), "rebuilt");
+        assert_eq!(ts.held_by(&FS, 5).len(), n);
     }
 
     /// A grant that reaches a node after it answered a revoke round

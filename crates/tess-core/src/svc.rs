@@ -114,6 +114,8 @@ pub enum Out {
         from: NodeId,
         xid: u64,
         fs_id: [u8; 16],
+        /// Tokens already reported (the page to answer starts there).
+        cursor: u64,
     },
     /// Execute an NSD request on served disk `nsd` (index into the list
     /// of [`Services::set_nsds`]); answer with [`Services::serve_reply`].
@@ -187,6 +189,8 @@ pub struct Services {
     serving: alloc::collections::BTreeSet<[u8; 16]>,
     /// Reports in flight: `(fs, node)`.
     reporting: alloc::collections::BTreeSet<([u8; 16], NodeId)>,
+    /// Pages of a report received so far: the cursor of the next one.
+    report_cursor: BTreeMap<([u8; 16], NodeId), u64>,
     /// Revokes in flight (§9.4): xid → (holder, sent at). One not
     /// answered within the deadline fails its acquire and reports the
     /// holder unresponsive.
@@ -237,6 +241,7 @@ impl Services {
             boots: BTreeMap::new(),
             serving: alloc::collections::BTreeSet::new(),
             reporting: alloc::collections::BTreeSet::new(),
+            report_cursor: BTreeMap::new(),
             revokes: BTreeMap::new(),
             unresponsive: BTreeMap::new(),
             now_ns: 0,
@@ -341,9 +346,13 @@ impl Services {
                 if self.reporting.contains(&(fs, n)) {
                     continue;
                 }
+                // A report comes in pages (a node can hold more tokens than
+                // one message carries): the next one from where the last
+                // ended.
+                let cursor = self.report_cursor.get(&(fs, n)).copied().unwrap_or(0);
                 let body = Body::TokReport(tess_proto::msg::TokReport {
                     partition: 0,
-                    cursor: 0,
+                    cursor,
                 });
                 if self
                     .call(
@@ -375,11 +384,12 @@ impl Services {
         from: NodeId,
         xid: u64,
         tokens: Vec<tess_proto::msg::HeldToken>,
+        next_cursor: Option<u64>,
         plocks: Vec<Plock>,
     ) {
         let body = Body::TokReportReply(tess_proto::msg::TokReportReply {
             tokens,
-            next_cursor: None,
+            next_cursor,
             plocks,
         });
         self.reply(from, xid, &body, &[]);
@@ -644,10 +654,11 @@ impl Services {
                 });
                 self.reply(r.from, r.xid, &body, &[]);
             }
-            (Body::TokReport(_), Some(fs)) => self.out.push_back(Out::Report {
+            (Body::TokReport(t), Some(fs)) => self.out.push_back(Out::Report {
                 from: r.from,
                 xid: r.xid,
                 fs_id: fs,
+                cursor: t.cursor,
             }),
             (Body::TokAcquire(a), Some(fs)) => {
                 let g = self.ts.acquire(fs, r.from, &a);
@@ -1087,9 +1098,23 @@ impl Services {
                             t.apply(node, l);
                         }
                     }
-                    self.ts.report(fs_id, node, &m.tokens);
+                    match m.next_cursor {
+                        // More pages: the next tick asks for the next one.
+                        Some(c) => {
+                            self.ts.report_part(fs_id, node, &m.tokens);
+                            self.report_cursor.insert((fs_id, node), c);
+                        }
+                        None => {
+                            self.ts.report(fs_id, node, &m.tokens);
+                            self.report_cursor.remove(&(fs_id, node));
+                        }
+                    }
+                } else {
+                    // Otherwise the next tick asks again, from the start (a
+                    // new snapshot; the pages installed so far stay, at
+                    // worst tokens it has given up since).
+                    self.report_cursor.remove(&(fs_id, node));
                 }
-                // Otherwise the next tick asks again.
             }
             Pending::Nsd { cookie, op } => {
                 let mut done = Out::NsdDone {
