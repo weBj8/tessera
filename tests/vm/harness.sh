@@ -212,7 +212,8 @@ package_step() {
 			systemctl daemon-reload
 			dkms status tessera | grep -q \"\$(uname -r).*installed\"
 			[ \"\$(modinfo -F version tessera)\" = $ver ]
-			[ \"\$(command -v tesserad)\" = /usr/bin/tesserad ]
+			# /usr/sbin is /usr/bin on Arch.
+			[ \"\$(readlink -f \$(command -v tesserad))\" = /usr/bin/tesserad ]
 			tess --version | grep -q $ver
 			sync -f /usr/bin/tesserad"
 	done
