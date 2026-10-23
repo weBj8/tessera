@@ -1029,6 +1029,16 @@ chaos() {
 			# EAGAIN while the server is still joining: again.
 			vm "${VMS[$(((k) % ${#VMS[@]}))]}" "for i in 1 2 3 4 5 6; do tess nsd start d$k && break; sleep 5; done" |
 				tee -a "$LOGS/chaos.resync"
+			# A disk left recovering makes the next round's failure a
+			# loss of every copy: the round fails here, not later.
+			if ! vm "$BUILD_VM" "tess nsd list" | awk -v n="d$k" '$1 == n {print $4}' | grep -qx up; then
+				log "FAIL: d$k was not repaired (repair jobs failed, see chaos.resync)"
+				for v in "${VMS[@]}"; do
+					vm "$v" "dmesg | grep tessera | grep -vE 'meta_trace|serving' | tail -n 40" >"$LOGS/$v.repairfail" 2>&1 || true
+				done
+				logs
+				return 1
+			fi
 		fi
 		[ "$act" = powercut ] && chaos_trace_buf "$victim"
 		[ "$act" = daemonkill ] || [ "$act" = none ] || chaos_start "$victim" "$r"

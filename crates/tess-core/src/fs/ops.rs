@@ -1970,6 +1970,56 @@ impl Fs {
         self.meta_pass(super::bmap::MetaFix::MoveOff(disk), from, to, max)
     }
 
+    /// [`Fs::meta_pass`] of a repair on a shared mount: the inodes in
+    /// `from..to` (those in `scope` if given), at most `max`, one
+    /// transaction each under the inode's own tokens.
+    fn repair_pass(
+        &mut self,
+        fix: super::bmap::MetaFix,
+        from: u64,
+        to: u64,
+        max: usize,
+        scope: Option<&alloc::collections::BTreeSet<u64>>,
+    ) -> Result<(u64, Option<u64>), FsError> {
+        let per = u64::from(tess_format::inomap::INOS_PER_REGION);
+        let n_regions = self.geo.as_ref().ok_or(FsError::Stale)?.n_ino_regions;
+        let mut copies = 0;
+        let mut cur = from.max(1);
+        for done in 0..=max {
+            // The next inode to repair.
+            let next = match scope {
+                Some(s) => s.range(cur..to).next().copied(),
+                None => self.run(|c| {
+                    let first_r = u32::try_from(cur / per).unwrap_or(u32::MAX);
+                    for r in first_r..n_regions {
+                        for (ino, _) in c.ino_states(r)? {
+                            if ino >= cur {
+                                return Ok((ino < to).then_some(ino));
+                            }
+                        }
+                    }
+                    Ok(None)
+                })?,
+            };
+            let Some(ino) = next else {
+                return Ok((copies, None));
+            };
+            if done == max {
+                return Ok((copies, Some(ino)));
+            }
+            copies += self.run(|c| {
+                if ino < sysino::FIRST_USER {
+                    c.need(barrier_key(), Mode::Xw)?;
+                } else {
+                    c.need(TokenKey::InodeObj { ino }, Mode::Ro)?;
+                }
+                c.repair_meta_of(ino, fix)
+            })?;
+            cur = ino + 1;
+        }
+        Ok((copies, None))
+    }
+
     fn meta_pass(
         &mut self,
         fix: super::bmap::MetaFix,
@@ -1998,40 +2048,48 @@ impl Fs {
         // nodes' chunks of the job hand the barrier back and forth, every
         // node dropping its cache each time: a repair under load stalled.
         let per_inode = matches!(fix, super::bmap::MetaFix::Repair(_));
-        let r = self.run(|c| {
-            if c.locks.enabled && !per_inode {
-                c.need(barrier_key(), Mode::Xw)?;
-            }
-            let mut copies = 0;
-            let mut done = 0;
-            let first_r = u32::try_from(from / per).unwrap_or(u32::MAX);
-            for r in first_r..n_regions {
-                for (ino, _) in c.ino_states(r)? {
-                    if ino < from || ino == 0 {
-                        continue;
-                    }
-                    if ino >= to {
-                        return Ok((copies, None));
-                    }
-                    if done == max {
-                        return Ok((copies, Some(ino)));
-                    }
-                    if scope.as_ref().is_some_and(|s| !s.contains(&ino)) {
-                        continue;
-                    }
-                    if c.locks.enabled && per_inode {
-                        if ino < sysino::FIRST_USER {
-                            c.need(barrier_key(), Mode::Xw)?;
-                        } else {
-                            c.need(TokenKey::InodeObj { ino }, Mode::Ro)?;
-                        }
-                    }
-                    copies += c.repair_meta_of(ino, fix)?;
-                    done += 1;
+        // Each inode in its own transaction: a token it needs restarts only
+        // that inode's work (one transaction for a step of 16 restarted
+        // from the first inode at each new token, held the mount lock
+        // past 20 s and revokes waited, wi11).
+        let r = if per_inode && self.locks.enabled {
+            self.repair_pass(fix, from, to, max, scope.as_ref())?
+        } else {
+            self.run(|c| {
+                if c.locks.enabled && !per_inode {
+                    c.need(barrier_key(), Mode::Xw)?;
                 }
-            }
-            Ok((copies, None))
-        })?;
+                let mut copies = 0;
+                let mut done = 0;
+                let first_r = u32::try_from(from / per).unwrap_or(u32::MAX);
+                for r in first_r..n_regions {
+                    for (ino, _) in c.ino_states(r)? {
+                        if ino < from || ino == 0 {
+                            continue;
+                        }
+                        if ino >= to {
+                            return Ok((copies, None));
+                        }
+                        if done == max {
+                            return Ok((copies, Some(ino)));
+                        }
+                        if scope.as_ref().is_some_and(|s| !s.contains(&ino)) {
+                            continue;
+                        }
+                        if c.locks.enabled && per_inode {
+                            if ino < sysino::FIRST_USER {
+                                c.need(barrier_key(), Mode::Xw)?;
+                            } else {
+                                c.need(TokenKey::InodeObj { ino }, Mode::Ro)?;
+                            }
+                        }
+                        copies += c.repair_meta_of(ino, fix)?;
+                        done += 1;
+                    }
+                }
+                Ok((copies, None))
+            })?
+        };
         // The copies are durable before the pointers to added ones reach
         // the journal.
         if r.0 > 0 {
