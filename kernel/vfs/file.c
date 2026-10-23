@@ -1839,30 +1839,34 @@ int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 			}
 		}
 
+		/*
+		 * A repair takes each inode's own tokens (§18.2): the mount is
+		 * locked for one inode at a time, so a revoke waits for one
+		 * inode's copies at most (a turn of 16-inode steps held it
+		 * past the 45 s deadline when copies went over the network,
+		 * and the node was expelled, wi14). Moves and metadata copy
+		 * changes run under the barrier: turns of about 10 s, steps
+		 * of 16 inodes (each hand-over of the barrier makes every node
+		 * commit, so short turns made those jobs take hours).
+		 */
+		bool repair = q->kind == TESS_JOB_REPAIR;
+		u32 step = repair ? 1 : 16;
+
 		while (!err && more) {
 			if (fatal_signal_pending(current)) {
 				err = -EINTR;
 				break;
 			}
-			unsigned long until = jiffies + 10 * HZ;
+			unsigned long until = jiffies + (repair ? 0 : 10 * HZ);
 
 			err = tess_meta_begin(s, TESS_MODE_XW);
 			if (err)
 				break;
-			/*
-			 * Turns of at most about 10 s with the mount locked: a
-			 * revoke of a token the step holds (the barrier for
-			 * system files and moves, an inode's tokens for a
-			 * repair, §18.2) must be answered within its deadline
-			 * (a turn of 256 inodes copying blocks over the network
-			 * took more than 45 s and got this node expelled).
-			 * Steps of 16 inodes until the time is up.
-			 */
 			do {
 				c = 0;
 				err = TESS_RUN(s, tess_fs_repair_meta(s->fs, disk,
 								      at, q->to_ino,
-								      16, &c, &at,
+								      step, &c, &at,
 								      &more));
 				*moved += c;
 			} while (!err && more && time_before(jiffies, until) &&

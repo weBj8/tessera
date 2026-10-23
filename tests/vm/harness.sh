@@ -1021,6 +1021,26 @@ chaos() {
 			vm "$victim" "pkill -f '[c]haosw.sh'; pkill -f '[f]sstress'; sleep 1
 				for i in 1 2 3 4 5; do grep -q ' $m tessera ' /proc/mounts || break; umount -l $m; sleep 1; done; true"
 		fi
+		# Other nodes the round expelled meanwhile (a revoke not answered
+		# in time): logged, mounted again with their workload, as an
+		# operator would. Their disks are repaired below.
+		for v in "${VMS[@]}"; do
+			[ "$v" = "$victim" ] && continue
+			if ! vm "$v" "stat -t $m/w >/dev/null 2>&1"; then
+				log "collateral: $v's mount failed during the round (expelled), mounting it again"
+				vm "$v" "pkill -f '[c]haosw.sh'; pkill -f '[f]sstress'; sleep 1
+					for i in 1 2 3 4 5; do grep -q ' $m tessera ' /proc/mounts || break; umount -l $m; sleep 1; done; true"
+				chaos_start "$v" "$r.c" || return 1
+			fi
+		done
+		for j in $(seq ${#VMS[@]}); do
+			[ "$j" = "$k" ] && continue
+			if vm "$BUILD_VM" "tess nsd list" | awk -v n="d$j" '$1 == n {print $4}' | grep -q down; then
+				log "collateral: d$j went down during the round, repairing it"
+				vm "${VMS[$((j % ${#VMS[@]}))]}" "for i in 1 2 3 4 5 6; do tess nsd start d$j && break; sleep 5; done" |
+					tee -a "$LOGS/chaos.resync"
+			fi
+		done
 		if vm "$BUILD_VM" "tess nsd list" | awk -v n="d$k" '$1 == n {print $4}' | grep -q down; then
 			log "repairing d$k"
 			for v in "${VMS[@]}"; do
