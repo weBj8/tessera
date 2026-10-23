@@ -58,20 +58,59 @@ modinfo -F version tessera            # the release the module was built from
 The DKMS build needs the kernel's headers (`linux-headers` for the stock
 kernel) and a Rust toolchain on the node (the module links Rust code built
 with the kernel's flags). Options for `tesserad` go in
-`/etc/default/tesserad`.
+`/etc/default/tesserad`. These packages provide only the systemd service;
+OpenRC uses the development-build installer below. Use one installation
+method or the other on a node, not both.
 
-Without packages (development builds), `dist/install.sh` installs the
-programs in `/usr/local/bin`, the module in `/lib/modules/$KVER/extra` and
-the unit in `/etc/systemd/system` from one directory holding `tessera.ko`,
-`tess`, `tesserad`, `tess-tools` and `tesserad.service`
-([development.md](development.md)). Use one way or the other on a node, not
-both.
+Without packages (development builds), build the programs and the module
+([development.md](development.md)), put
+`tessera.ko`, `tess`, `tesserad`, `tess-tools`, `dist/tesserad.service`,
+`dist/tesserad.openrc` and `dist/install.sh` in one directory on every node,
+and run as root:
+
+```sh
+./install.sh                         # KVER=... for another kernel than the running one
+```
+
+The installer selects active systemd (`/run/systemd/system`) first, then
+OpenRC (`/run/openrc`); unsupported init systems are rejected before any
+installation writes. It puts the programs in `/usr/local/bin`, the module
+in `/lib/modules/$KVER/extra` (then `depmod`), and either the systemd unit in
+`/etc/systemd/system/tesserad.service` or the executable OpenRC service in
+`/etc/init.d/tesserad`. It does not enable or start the service. Run the
+command for this node's init system:
+
+| Init | Enable at boot and start now |
+| --- | --- |
+| systemd | `systemctl enable --now tesserad` |
+| OpenRC | `rc-update add tesserad default && rc-service tesserad start` |
+
+Both services load the module with `modprobe tessera` before starting the
+daemon as root. The module must be built for exactly the running kernel.
+Their native supervision policies differ; see
+[configuration.md](configuration.md#tesserad).
 
 Nodes need to reach each other on the data network (TCP 1191, kernel
 transport and NSD traffic) and the admin port (TCP 1192, `tesserad`). Port
-9273 serves metrics; protect it with a bearer token
-(`TESSERAD_OPTS=--metrics-token-file /etc/tessera/metrics.token` in
-`/etc/default/tesserad`) or keep it off untrusted networks.
+9273 serves metrics; protect it with a bearer token or keep it off untrusted
+networks. Put options in `/etc/default/tesserad` on systemd or
+`/etc/conf.d/tesserad` on OpenRC (create the file if absent):
+
+```sh
+TESSERAD_OPTS="--metrics-token-file /etc/tessera/metrics.token"
+```
+
+The installer preserves both option files. Restart the service after
+changing options (`systemctl restart tesserad` or `rc-service tesserad restart`).
+
+### Stopping a node
+
+Unmount every Tessera file system on the node before stopping its daemon.
+Keep a majority of quorum nodes running. Use `systemctl stop tesserad` on
+systemd, or `rc-service tesserad stop` on OpenRC. Neither command unloads
+`tessera.ko` or deletes durable state in `/var/lib/tessera`; do not delete
+that directory during maintenance. Unload the module separately only when
+replacing it, after stopping the daemon and unmounting all Tessera mounts.
 
 ## 3. Creating the cluster
 
@@ -446,15 +485,25 @@ storage, and back it up with the node.
 
 ## 14. Rolling upgrades
 
-Upgrade one node at a time while the others keep working:
+Upgrade one node at a time while the others keep working. Unmount every
+Tessera file system on that node. For Arch packages:
 
 ```sh
-umount /mnt/fs1
+umount /mnt/fs1                            # repeat for every Tessera mount on this node
 systemctl stop tesserad && rmmod tessera
-pacman -U tessera-*.pkg.tar.zst               # the new release (DKMS rebuilds the module)
+pacman -U tessera-*.pkg.tar.zst             # the new release (DKMS rebuilds the module)
 systemctl start tesserad
 tess fs mount fs1 /mnt/fs1
 ```
+
+For development builds, replace the package update with `./install.sh`
+from the new build's directory. On OpenRC, stop and start with
+`rc-service tesserad stop` and `rc-service tesserad start` instead of
+`systemctl`. Only replace the module and programs after `rmmod tessera`
+succeeds.
+
+Keep `/var/lib/tessera` and the daemon option file across upgrades; the
+installer does not overwrite them.
 
 Each `tesserad` reports its version and feature level when it starts. When
 every node runs the new build:
@@ -475,7 +524,10 @@ cache and dirty bytes, tokens held, space and inodes; per NSD its
 availability (`tessera_nsd_up`: 1 up, 0.5 being repaired, 0 down); per admin
 job its progress and whether it failed. `tess metrics` prints the same.
 Kernel messages carry the prefix `tessera:` (`dmesg | grep tessera`); the
-daemon logs to the journal (`journalctl -u tesserad`).
+daemon logs to the journal on systemd (`journalctl -u tesserad`). On
+OpenRC, stdout goes to `/var/log/tesserad.log` and stderr to
+`/var/log/tesserad.err` (both root-only). Arrange file-log rotation with the
+host's log rotation tools.
 
 ### 15.1 Alerts
 
@@ -589,7 +641,8 @@ system everywhere and run `tess fs fsck FS`, then `--repair`.
 
 | Symptom | Look at |
 | --- | --- |
-| `tess` says it can't reach the daemon | `systemctl status tesserad`; the module must be loadable (`modprobe tessera`) |
+| `tess` says it can't reach the daemon | `systemctl status tesserad` (systemd) or `rc-service tesserad status` (OpenRC); check the daemon logs above. Startup requires `modprobe tessera` to succeed; check `dmesg` and that the module matches the running kernel |
+| Daemon stopped but module still loaded | Expected: stopping the service preserves state and does not unload the module; unmount every Tessera mount and stop the daemon before a manual `rmmod tessera` |
 | A node doesn't join | `tess cluster join-key` on it before `tess node add`; the name must be its host name; ports 1191 and 1192 open |
 | Mount fails | `tess fs list`, `tess node status` (are its peers up?), `tess nsd list` (are the disks up?), `dmesg` |
 | Operations hang | `dmesg` for token timeouts (they name the token, mode and server); `tess node list` for a node that is down but not yet declared failed |
@@ -597,5 +650,5 @@ system everywhere and run `tess fs fsck FS`, then `--repair`.
 | `EDQUOT` | `tess quota report fs1 [--groups | --filesets]` |
 | A disk shows `down` | its server failed or it was stopped: `tess nsd start NAME` |
 
-The test cluster scripts in `tests/vm/harness.sh` go through most of this
-guide end to end; they are a good reference for exact command sequences.
+The systemd test cluster scripts in `tests/vm/harness.sh` go through most of
+this guide end to end; they are a good reference for exact command sequences.
