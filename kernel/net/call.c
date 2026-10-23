@@ -604,10 +604,16 @@ static void tess_recover_work(struct work_struct *w)
 			r->node, r->fs_id, wait);
 		msleep(wait);
 	}
-	while ((err = recover_once(r->fs_id, r->node)) && !READ_ONCE(tm.stopping) &&
-	       ++tries < 60) {
-		pr_warn("tessera: recovery of node %u failed (%d), retrying\n",
-			r->node, err);
+	/*
+	 * Until it works: a disk its journal needs may be up but unreachable
+	 * (its server failed too, and declaring it down would have left
+	 * blocks without a copy, §12.6). It answers once its node is back.
+	 */
+	while ((err = recover_once(r->fs_id, r->node)) && !READ_ONCE(tm.stopping)) {
+		++tries;
+		if (tries <= 3 || tries % 60 == 0)
+			pr_warn("tessera: recovery of node %u failed (%d), retrying (try %u)\n",
+				r->node, err, tries);
 		msleep(1000);
 	}
 	if (err) {

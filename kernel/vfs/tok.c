@@ -33,15 +33,33 @@
  * once (anti-livelock), then revoked regardless. */
 #define TESS_REVOKE_GRACE_MS 100
 
+/*
+ * Token requests in flight (s->tok_inflight) count from before the request
+ * is sent until its grant is installed under the mount lock (or it failed):
+ * a revoke answered meanwhile must not say this node holds nothing and
+ * waits for nothing (NOTHING_HELD). The server forgets a grant on that
+ * answer; a grant installed after it had two nodes holding a token in XW
+ * (wi9: a directory block changed by two nodes at once, entries lost).
+ * The callers below wrap each request in tok_inflight_begin/end.
+ */
+static inline void tok_inflight_begin(struct tess_sb *s)
+{
+	atomic_inc(&s->tok_inflight);
+}
+
+static inline void tok_inflight_end(struct tess_sb *s)
+{
+	atomic_dec(&s->tok_inflight);
+}
+
+/* A request; tok_inflight is held by the caller until it is installed. */
 int tess_tok_acquire_counted(struct tess_sb *s, u32 key_type, u64 ino,
 			     u32 mode, u32 *got, u64 *seq)
 {
 	u64 t0 = ktime_get_ns();
 	int err;
 
-	atomic_inc(&s->tok_inflight);
 	err = tess_tok_acquire(0, s->fs_id, key_type, ino, mode, got, seq);
-	atomic_dec(&s->tok_inflight);
 	atomic64_inc(&s->cnt.tok_acquires);
 	atomic64_add(ktime_get_ns() - t0, &s->cnt.tok_acquire_ns);
 	return err;
@@ -65,10 +83,8 @@ static int tok_acquire_x(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
 						seq);
 	}
 	t0 = ktime_get_ns();
-	atomic_inc(&s->tok_inflight);
 	err = tess_tok_acquire_with_once(0, s->fs_id, key_type, ino, mode, x,
 					 got, seq);
-	atomic_dec(&s->tok_inflight);
 	atomic64_inc(&s->cnt.tok_acquires);
 	atomic64_add(ktime_get_ns() - t0, &s->cnt.tok_acquire_ns);
 	if (err == -EAGAIN || err == -EBUSY || err == TESS_ERECOVERING ||
@@ -112,6 +128,7 @@ int tess_tok_get_with(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
 			msleep(1);
 			continue;
 		}
+		tok_inflight_begin(s);
 		err = tok_acquire_x(s, key_type, ino, mode, x, &got, &seq);
 		tess_lock(s);
 		tok_install_extras(s, x);
@@ -120,6 +137,7 @@ int tess_tok_get_with(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
 		if (!err)
 			tess_fs_tok_granted(s->fs, key_type, ino, got, seq,
 				    tess_now_ms());
+		tok_inflight_end(s);
 		tess_unlock(s);
 		if (err)
 			return err;
@@ -147,13 +165,17 @@ int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 			continue;
 		}
 		/* Server 0: the file system's current token server. */
+		tok_inflight_begin(s);
 		err = tess_tok_acquire_counted(s, key_type, ino, mode, &got,
 					       &seq);
-		if (err)
+		if (err) {
+			tok_inflight_end(s);
 			return err;
+		}
 		tess_lock(s);
 		tess_fs_tok_granted(s->fs, key_type, ino, got, seq,
 				    tess_now_ms());
+		tok_inflight_end(s);
 		tess_unlock(s);
 	}
 }
@@ -222,6 +244,7 @@ static int tok_fetch(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 			x->n = tess_fs_tok_prefetch(s->fs, x->type, x->ino,
 						    x->mode, TESS_TOK_PREFETCH);
 	}
+	tok_inflight_begin(s);
 	tess_unlock(s);
 	if (READ_ONCE(s->expelled)) {
 		err = -EIO;
@@ -236,6 +259,7 @@ static int tok_fetch(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 	if (!err)
 		tess_fs_tok_granted(s->fs, key_type, ino, got, seq,
 				    tess_now_ms());
+	tok_inflight_end(s);
 	return err;
 }
 

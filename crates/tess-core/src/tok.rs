@@ -808,6 +808,13 @@ impl TokClient {
         let mut r = self.end_revoke(ticket, key, kept);
         if idle && r.seq == 0 && kept == Mode::Nl {
             r.seq = NOTHING_HELD;
+            // The server forgets every grant of the key up to the round's
+            // ticket on this answer: one still on its way here must not
+            // be installed (two nodes would hold the key, wi9).
+            let g = self.given_up.get(&key).copied().unwrap_or(0);
+            if ticket > g {
+                self.give_up(key, ticket);
+            }
         }
         r
     }
@@ -1596,5 +1603,50 @@ mod tests {
             ts.acquire(FS, 1, &req(1, vec![old])).results[0],
             TokResult::Busy { .. }
         ));
+    }
+
+    /// A grant that reaches a node after it answered a revoke round
+    /// "nothing held" is not installed: the server forgot it on that
+    /// answer and may have granted the key to another node (wi9: two
+    /// nodes changed one directory block at once, entries were lost).
+    #[test]
+    fn a_grant_after_nothing_held_is_refused() {
+        let mut ts = TokServer::new();
+        let k = TokenKey::InodeObj { ino: 80 };
+        let req = |node: u32, replies: Vec<TokRevokeReply>| TokAcquire {
+            req_id: u64::from(node),
+            epochs: Epochs::default(),
+            flags: 0,
+            keys: vec![TokReq {
+                key: k,
+                mode: Mode::Xw,
+                required: Range64::FULL,
+                desired: Range64::FULL,
+            }],
+            revoke_replies: replies,
+        };
+        // Node 1's grant is on its way (its acquire not installed yet).
+        let TokResult::Granted { seq: s1, .. } = ts.acquire(FS, 1, &req(1, vec![])).results[0]
+        else {
+            panic!()
+        };
+        // Node 2 asks; node 1 answers the revoke before the grant arrives.
+        let TokResult::Busy { revoke_ticket, .. } =
+            ts.acquire(FS, 2, &req(2, vec![])).results[0].clone()
+        else {
+            panic!()
+        };
+        let mut c1 = TokClient::new();
+        let rep = c1.end_revoke_idle(revoke_ticket, k, Mode::Nl, true);
+        assert!(matches!(
+            ts.acquire(FS, 2, &req(2, vec![rep])).results[0],
+            TokResult::Granted { .. }
+        ));
+        // The late grant: refused.
+        c1.granted(k, Mode::Xw, s1);
+        assert_eq!(c1.mode(&k), Mode::Nl);
+        // A newer one is installed.
+        c1.granted(k, Mode::Xw, revoke_ticket + 5);
+        assert_eq!(c1.mode(&k), Mode::Xw);
     }
 }

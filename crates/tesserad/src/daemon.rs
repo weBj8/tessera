@@ -330,25 +330,34 @@ fn failing_loop(watch: Watch, socket: std::path::PathBuf) {
         }
         let r = client.update(|c| {
             let mut n = Vec::new();
-            let fss = c.filesystems.clone();
-            for d in c.nsds.iter_mut() {
-                let failing =
-                    crate::config::parse_hex16(&d.id).is_ok_and(|id| m.failing.contains(&id));
-                // Only where the data stays readable: stopping the only
-                // copy of something turns a passing error into a loss
-                // (GPFS stops it and the file system panics; here the
-                // mount withdraws on its own errors and recovers once
-                // the device answers again).
-                let redundant = fss.iter().all(|f| f.survives_without(&d.name));
-                // A copy being repaired that misses a write is behind
-                // again: down, so its repair is run again.
-                let live = matches!(
-                    d.state,
-                    crate::config::NsdState::Up | crate::config::NsdState::Recovering
-                );
-                if live && failing && redundant {
+            let names: Vec<String> = c
+                .nsds
+                .iter()
+                .filter(|d| {
+                    // A copy being repaired that misses a write is behind
+                    // again: down, so its repair is run again.
+                    matches!(
+                        d.state,
+                        crate::config::NsdState::Up | crate::config::NsdState::Recovering
+                    ) && crate::config::parse_hex16(&d.id).is_ok_and(|id| m.failing.contains(&id))
+                })
+                .map(|d| d.name.clone())
+                .collect();
+            for name in names {
+                // Only where every block keeps an available copy (§12.6):
+                // stopping the last one turns a passing error into a loss
+                // (GPFS stops the file system; here the mount withdraws on
+                // its own errors and recovers once the device answers).
+                // A recovering NSD's copies are not available anyway.
+                let recovering = c
+                    .nsds
+                    .iter()
+                    .any(|d| d.name == name && d.state == crate::config::NsdState::Recovering);
+                if (recovering || c.may_go_down(&name))
+                    && let Some(d) = c.nsds.iter_mut().find(|d| d.name == name)
+                {
                     d.state = crate::config::NsdState::Down;
-                    n.push(d.name.clone());
+                    n.push(name);
                 }
             }
             if n.is_empty() {

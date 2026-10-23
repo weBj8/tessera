@@ -435,18 +435,6 @@ impl FsConfig {
         self.specs().into_iter().map(|d| d.nsd).collect()
     }
 
-    /// Whether losing NSD `name` leaves every block of this file system
-    /// it holds readable elsewhere: every block has two copies (data and
-    /// metadata copies, §12). Unknown or unused NSDs: true.
-    pub fn survives_without(&self, name: &str) -> bool {
-        let used = self
-            .nsds()
-            .iter()
-            .enumerate()
-            .any(|(i, n)| *n == name && !self.is_removed(i + 1));
-        !used || (self.data_copies.max(1) >= 2 && self.meta_copies.max(1) >= 2)
-    }
-
     /// Whether disk `index` (1-based) was removed.
     pub fn is_removed(&self, index: usize) -> bool {
         self.removed.contains(&(index as u32))
@@ -931,9 +919,21 @@ impl ClusterConfig {
         if let Some(n) = self.nodes.iter_mut().find(|n| n.id == id) {
             n.down = true;
         }
-        // Its disks are unreachable: the other copies carry on (§6.4).
-        for d in self.nsds.iter_mut().filter(|d| d.server == name) {
-            d.state = NsdState::Down;
+        // Its disks are unreachable: the other copies carry on (§6.4),
+        // where every block keeps one (§12.6). The others stay up and
+        // wait for it to come back.
+        let mine: Vec<String> = self
+            .nsds
+            .iter()
+            .filter(|d| d.server == name && d.state != NsdState::Down)
+            .map(|d| d.name.clone())
+            .collect();
+        for n in mine {
+            if self.may_go_down(&n)
+                && let Some(d) = self.nsds.iter_mut().find(|d| d.name == n)
+            {
+                d.state = NsdState::Down;
+            }
         }
         // Writes it was making are in its journal's write intents: its
         // recovery lists them for the down NSDs' repairs (§12.4a).
@@ -952,6 +952,39 @@ impl ClusterConfig {
                 f.token_server = heir.clone();
             }
         }
+    }
+
+    /// Whether NSD `name` may be declared down (§12.6): in every file
+    /// system using it, the failure groups with a disk down or recovering,
+    /// with this one, stay fewer than its copies of data and of metadata,
+    /// so every block keeps an available copy.
+    pub fn may_go_down(&self, name: &str) -> bool {
+        let fg_of = |n: &str| self.nsds.iter().find(|d| d.name == n).map(|d| d.fg);
+        let Some(my_fg) = fg_of(name) else {
+            return true;
+        };
+        self.filesystems.iter().all(|f| {
+            let live = f.live_nsds();
+            if !live.contains(&name) {
+                return true;
+            }
+            let mut lost: Vec<u32> = vec![my_fg];
+            for n in live {
+                let gone = self
+                    .nsds
+                    .iter()
+                    .find(|d| d.name == n)
+                    .is_some_and(|d| d.state != NsdState::Up);
+                if gone
+                    && let Some(g) = fg_of(n)
+                    && !lost.contains(&g)
+                {
+                    lost.push(g);
+                }
+            }
+            let copies = u32::from(f.data_copies.max(1).min(f.meta_copies.max(1)));
+            (lost.len() as u32) < copies
+        })
     }
 
     /// The mount request of file system `f` for node `local` (§14.6): the
@@ -1292,9 +1325,11 @@ mod tests {
             (p.disks[1].index, p.disks[1].member, p.disks[1].server),
             (2, 0, 3)
         );
+        // One copy: m3's blocks have no other, so it stays up when its
+        // server fails and waits for it (§12.6).
         c.mark_down(3);
         let p = c.mount_prepare(&mf, 1).unwrap();
-        assert_eq!(p.disks[1].state, tess_proto::ctl::disk_state::DOWN);
+        assert_eq!(p.disks[1].state, tess_proto::ctl::disk_state::UP);
         assert!(ClusterConfig::parse("[cluster]\nname='a'\nid='zz'\nepoch=1\n").is_err());
         assert!(
             ClusterConfig::parse(
@@ -1304,20 +1339,46 @@ mod tests {
         );
     }
 
-    /// An NSD with I/O errors is stopped only where nothing depends on it
-    /// alone: block copies of everything.
+    /// An NSD goes down only while every block keeps an available copy
+    /// (§12.6): with two copies, one failure group at a time; the node
+    /// failure that would take a second one leaves its disk up.
     #[test]
-    fn survives_without_an_nsd() {
-        let mut f = FsConfig {
+    fn nsds_go_down_only_while_a_copy_stays() {
+        let mut c = three();
+        for (i, n) in ["c1", "c2", "c3"].iter().enumerate() {
+            c.nsds.push(NsdConfig {
+                name: (*n).into(),
+                id: format!("{:032x}", i + 1),
+                server: format!("tessera-{}", i + 1),
+                device: "/dev/x".into(),
+                fg: i as u32 + 1,
+                state: NsdState::Up,
+                full_repair: false,
+            });
+        }
+        c.filesystems.push(FsConfig {
             name: "f".into(),
-            disks: vec!["a".into(), "b".into()],
+            disks: vec!["c1".into(), "c2".into(), "c3".into()],
+            data_copies: 2,
+            meta_copies: 2,
+            token_server: "tessera-1".into(),
             ..FsConfig::default()
-        };
-        assert!(!f.survives_without("a"));
-        assert!(f.survives_without("x"));
-        f.data_copies = 2;
-        assert!(!f.survives_without("a"), "metadata has one copy");
-        f.meta_copies = 2;
-        assert!(f.survives_without("a"));
+        });
+        assert!(c.may_go_down("c1"));
+        c.mark_down(1);
+        let st = |c: &ClusterConfig, n: &str| c.nsds.iter().find(|d| d.name == n).unwrap().state;
+        assert_eq!(st(&c, "c1"), NsdState::Down);
+        // A second failure group would leave blocks without a copy.
+        assert!(!c.may_go_down("c2"));
+        c.mark_down(2);
+        assert_eq!(st(&c, "c2"), NsdState::Up, "stays up, waits for its node");
+        assert!(c.nodes.iter().find(|n| n.id == 2).unwrap().down);
+        // One copy of metadata: no disk may go down.
+        c.filesystems[0].meta_copies = 1;
+        c.nsds[0].state = NsdState::Up;
+        assert!(!c.may_go_down("c3"));
+        // An NSD no file system uses: always.
+        c.filesystems.clear();
+        assert!(c.may_go_down("c3"));
     }
 }

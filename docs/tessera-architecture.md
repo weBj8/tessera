@@ -243,7 +243,7 @@ A disk has two independent states, as in GPFS:
 | State | Reads | Writes | Set by |
 |---|---|---|---|
 | `up` | yes | yes | `tess nsd start` once its repair is done |
-| `down` | no | skipped, the block's copy marked stale | `tess nsd stop`; the configuration leader when the NSD's server fails or its device reports I/O errors (§12.6) |
+| `down` | no | skipped, the block's copy marked stale | `tess nsd stop`; the configuration leader when the NSD's server fails or its device reports I/O errors, if every block on it keeps an available copy (§12.6) |
 | `recovering` | no | yes | `tess nsd start`, while the repair job runs |
 
 **Status**, per disk, in the file system's disk table (GPFS `status`):
@@ -761,8 +761,9 @@ A data write goes to every copy of the block at once. A node that fails during i
 
 ### 12.6 Disk failures
 
-- A device error (local `EIO`, or the NSD server reporting one) on a copy reports the NSD failing to `tesserad`, which declares it down through the configuration store, but only if every block on it has another copy (two copies of data and metadata in every file system using it). Otherwise the disk stays up and the mount that hit the error withdraws (§15.5) until the device answers again: stopping the only copy would turn a passing error into a loss.
-- When an NSD's server node is declared failed, its NSDs are declared down in the same configuration change.
+- An NSD is declared down only while every block on it keeps an available copy: in each file system using it, the failure groups with a disk down (or recovering), counting this one, are fewer than the file system's copies of data and of metadata. A block's copies are in distinct failure groups (§12.2), so one of them is then still up. Otherwise the NSD stays `up`, unreachable or failing, and I/O to it waits (or the mount withdraws, below) until it answers again: stopping the last available copy of a block would turn a passing outage into a loss, and in GPFS the file system stops then too.
+- A device error (local `EIO`, or the NSD server reporting one) on a copy reports the NSD failing to `tesserad`, which declares it down through the configuration store under that rule. Otherwise the mount that hit the error withdraws (§15.5) until the device answers again.
+- When an NSD's server node is declared failed, its NSDs are declared down in the same configuration change, under the same rule. One that stays up waits for the node to return: a node expelled for a late revoke (§18.3) rejoins within seconds and serves it again, and its journal's recovery (§15.1), which may need it, then goes on.
 - `tess nsd stop` and `tess nsd start` do the same by hand (GPFS `mmchdisk stop|start`).
 
 ### 12.7 Repair (`tess nsd start`)
@@ -870,7 +871,7 @@ The cluster works while a majority of quorum nodes can talk to each other and el
 
 ### 14.3 Failure detection and expel
 
-- The leader records when it last heard from each node's daemon. A node silent for `failure_ms` (default 25 s) is declared failed: `down` is set in the configuration, which is a new epoch without it, and its NSDs go down (§12.6).
+- The leader records when it last heard from each node's daemon. A node silent for `failure_ms` (default 25 s) is declared failed: `down` is set in the configuration, which is a new epoch without it, and its NSDs go down where every block keeps an available copy (§12.6).
 - A node reported for missing a revoke deadline (§9.3) is declared failed the same way, at most once per 90 seconds per node (GPFS expel).
 - A failed node's daemon learns from the committed configuration that it was declared failed, tells its module to expel itself (every mount fails all operations, its tokens are forgotten without being returned, I/O stops), and asks to rejoin: `down` is cleared and its incarnation raised. Mounts of the old incarnation must be unmounted and mounted again.
 
