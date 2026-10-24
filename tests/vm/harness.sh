@@ -163,7 +163,7 @@ deploy() {
 		cd $SRC && cargo build --release --quiet -p tess-cli -p tesserad -p tess-tools
 		make -s -C kernel
 		mkdir -p /root/dist && cp kernel/tessera.ko target/release/tess target/release/tesserad \
-			target/release/tess-tools dist/tesserad.service dist/install.sh /root/dist/
+			target/release/tess-tools dist/tesserad.service dist/tesserad.openrc dist/install.sh /root/dist/
 		tar -C /root/dist -czf /root/dist.tgz ."
 	ssh "$HOST" "incus file pull -q $BUILD_VM/root/dist.tgz /tmp/tessera-dist.tgz"
 	for v in "${VMS[@]}"; do

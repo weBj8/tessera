@@ -59,7 +59,7 @@ filesets, …) is listed in the architecture's non-goals (§2).
 | `crates/tess-cli` | `tess`, the administration CLI |
 | `crates/tess-tools` | `tess-tools`: offline disk tools (labels, `mkfs`, `dump`, `fsck`) in user space |
 | `kernel/` | `tessera.ko`: C glue for the VFS, block layer, TCP and generic netlink, linked with `tess-kabi` |
-| `dist/` | Packaging: `package.sh` (release source tarball), `arch/PKGBUILD` (packages, module by DKMS), the systemd unit; `install.sh` for development builds |
+| `dist/` | Packaging: `package.sh` (release source tarball), `arch/PKGBUILD` (packages, module by DKMS), the systemd unit and OpenRC service; `install.sh` for development builds |
 | `tests/vm/` | VM cluster harness and its helpers, xfstests support |
 | `fuzz/` | cargo-fuzz targets for the format and protocol decoders |
 
@@ -68,7 +68,7 @@ filesets, …) is listed in the architecture's non-goals (§2).
 | Program | Commands |
 | --- | --- |
 | `tessera.ko` | The file system: `mount -t tessera NAME DIR` (after `tess fs prepare NAME`) or `tess fs mount NAME DIR` |
-| `tesserad` | The per-node daemon (systemd unit `tesserad.service`). Runs this node's member of the configuration store, serves `tess` on `/run/tessera/tesserad.sock`, keeps the module's view of the cluster up to date, serves metrics on port 9273 |
+| `tesserad` | The per-node daemon (systemd or OpenRC service `tesserad`). Runs this node's member of the configuration store, serves `tess` on `/run/tessera/tesserad.sock`, keeps the module's view of the cluster up to date, serves metrics on port 9273 |
 | `tess` | `cluster` (`create`, `key`, `join-key`, `show`, `status`, `set`), `node` (`add`, `remove`, `list`, `status`), `nsd` (`create`, `list`, `stop`, `start`), `fs` (`create`, `delete`, `list`, `mount`, `prepare`, `add-disk`, `remove-disk`, `set-copies`, `set-mirrors`, `restripe`, `migrate`, `scrub`, `fsck`), `quota`, `pool`, `file` (`pool`, `migrate`, `copies`, `set-copies`), `policy`, `fileset`, `snapshot`, `job`, `upgrade`, `metrics` |
 | `tess-tools` | `label`, `show-label`, `mkfs`, `dump`, `fsck`: work on disks or images directly, without the module |
 
@@ -89,13 +89,32 @@ before committing and the VM tests.
 
 ## Try it
 
-On every node, as root, install the packages
+On every Arch Linux node, as root, install the packages
 ([operations guide §2](docs/tessera-operations-guide.md#2-installing)) and
-start the daemon:
+start the daemon with systemd:
 
 ```sh
 pacman -U tessera-*.pkg.tar.zst && systemctl enable --now tesserad
 ```
+
+For development builds, including OpenRC nodes, run from a directory with
+`tessera.ko`, `tess`, `tesserad`, `tess-tools`, `tesserad.service`,
+`tesserad.openrc` and `install.sh`:
+
+```sh
+./install.sh
+```
+
+The installer detects the active init system. Enable and start its service:
+
+| Init | Command |
+| --- | --- |
+| systemd | `systemctl enable --now tesserad` |
+| OpenRC | `rc-update add tesserad default && rc-service tesserad start` |
+
+Both services load `tessera.ko` before starting the daemon. Extra options go
+in `TESSERAD_OPTS` in `/etc/default/tesserad` (systemd) or
+`/etc/conf.d/tesserad` (OpenRC); the installer preserves these files.
 
 Then, on the first node:
 

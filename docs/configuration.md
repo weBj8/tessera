@@ -138,7 +138,18 @@ fstab with a `mount.tessera` helper:
 
 ## `tesserad`
 
-Started by `tesserad.service` after `modprobe tessera`. Options:
+Started as root by systemd (`tesserad.service`) or OpenRC (`tesserad`)
+after `modprobe tessera`; a module-load failure prevents daemon startup.
+Both services set a file descriptor limit of 65536.
+
+The systemd unit uses `Restart=on-failure`. OpenRC uses `supervise-daemon`
+for the foreground process and respawns it even after exit status 0. Its
+configured 2-second respawn delay is a baseline; native supervisor defaults
+may add backoff or rate limits. An OpenRC `start_pre` failure aborts the
+initial start without automatic supervisor retries. Supervised respawns
+do not rerun `start_pre`.
+
+Options:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -156,8 +167,18 @@ Started by `tesserad.service` after `modprobe tessera`. Options:
 `tess` takes `--socket` and `--state-dir` too, for a daemon started with
 other values.
 
-The systemd unit reads extra options from `/etc/default/tesserad`
-(`TESSERAD_OPTS=...`).
+Set extra options in `TESSERAD_OPTS` in `/etc/default/tesserad` (systemd)
+or `/etc/conf.d/tesserad` (OpenRC), for example:
+
+```sh
+TESSERAD_OPTS="--metrics-token-file /etc/tessera/metrics.token"
+```
+
+Create the appropriate file if absent; `install.sh` leaves both files
+unchanged. After editing, restart with `systemctl restart tesserad` or
+`rc-service tesserad restart`, respectively. Stopping either service
+preserves `/var/lib/tessera` and leaves the kernel module loaded. The daemon
+creates its socket's parent directory and removes any stale socket at startup.
 
 ## Files on a node
 
@@ -169,7 +190,11 @@ The systemd unit reads extra options from `/etc/default/tesserad`
 | `/etc/tessera/cluster.toml` | Copy of the committed configuration |
 | `/run/tessera/tesserad.sock` | `tess` API socket |
 | `/lib/modules/$KVER/extra/tessera.ko` | The module (`install.sh`) |
-| `/etc/systemd/system/tesserad.service` | The unit (`install.sh`) |
+| `/etc/systemd/system/tesserad.service` | The systemd unit (`install.sh` on systemd) |
+| `/etc/init.d/tesserad` | The OpenRC service (`install.sh` on OpenRC) |
+| `/etc/default/tesserad` | Optional systemd daemon options (`TESSERAD_OPTS`) |
+| `/etc/conf.d/tesserad` | Optional OpenRC daemon options (`TESSERAD_OPTS`, shell syntax) |
+| `/var/log/tesserad.log`, `/var/log/tesserad.err` | OpenRC daemon stdout and stderr (root-only; arrange rotation with host tools); systemd uses `journalctl -u tesserad` |
 
 Deleting `/var/lib/tessera` makes the node forget the cluster: it has to be
 removed (`tess node remove`) and added again.

@@ -1,0 +1,23 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: GPL-2.0-only
+# shellcheck shell=sh disable=SC2034
+
+description="Tessera node daemon (config store, membership, kernel module control)"
+supervisor=supervise-daemon
+command=/usr/local/bin/tesserad
+command_args="${TESSERAD_OPTS:-}"
+command_user=root:root
+respawn_delay=2
+rc_ulimit="-n 65536"
+output_log=/var/log/tesserad.log
+error_log=/var/log/tesserad.err
+
+depend() {
+	need net
+}
+
+start_pre() {
+	modprobe tessera || return $?
+	checkpath --directory --mode 0755 --owner root:root /var/lib/tessera /run/tessera || return $?
+	checkpath --file --mode 0600 --owner root:root "$output_log" "$error_log"
+}
