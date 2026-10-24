@@ -53,7 +53,8 @@ start)
 		shift
 	done
 	name=$1 cmd=$2
-	rm_old="rm -f $DIR/$name.stall $DIR/$name.stalled"
+	# The old log too: a wait would read its EXIT line (a reused name).
+	rm_old="rm -f $DIR/$name.stall $DIR/$name.stalled $DIR/$name.log $DIR/$name.pgid"
 	if ssh "$HOST" "tmux has-session -t tess-$name" 2>/dev/null; then
 		echo "tess-$name is running already" >&2
 		exit 1
