@@ -35,6 +35,8 @@ replace-with = "vendored-sources"
 directory = "vendor"
 CFG
 sed "s/@VERSION@/$ver/" "$root/dist/dkms.conf" >"$tmp/$name/dkms.conf"
+# The commit packaged (installed with the sources: checked after install).
+git -C "$root" rev-parse --short HEAD >"$tmp/$name/REVISION"
 tar -C "$tmp" -czf "$out/$name.tar.gz" "$name"
 sha256sum "$out/$name.tar.gz" | cut -d' ' -f1 >"$out/$name.tar.gz.sha256"
 echo "$out/$name.tar.gz"

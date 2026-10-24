@@ -198,6 +198,7 @@ package_step() {
 		log "source tarball (committed files: HEAD $(git -C "$ROOT" rev-parse --short HEAD))"
 		tgz=$("$ROOT/dist/package.sh" "$LOGS/pkg")
 	fi
+	rev=$(tar -xzOf "$tgz" "tessera-$ver/REVISION")
 	sed "s/@VERSION@/$ver/" "$ROOT/dist/arch/PKGBUILD" >"$LOGS/pkg/PKGBUILD"
 	scp -q "$tgz" "$LOGS/pkg/PKGBUILD" "$HOST:/tmp/"
 	ssh "$HOST" "incus exec $BUILD_VM -- mkdir -p /root/pkg && incus file push -q /tmp/PKGBUILD /tmp/$(basename "$tgz") $BUILD_VM/root/pkg/"
@@ -229,8 +230,17 @@ package_step() {
 			rm -f /usr/local/bin/tess /usr/local/bin/tesserad /usr/local/bin/tess-tools \
 				/etc/systemd/system/tesserad.service /lib/modules/*/extra/tessera.ko*
 			depmod -a
-			cd /root && pacman -U --noconfirm --needed $pkgs >/root/pacman.log 2>&1 ||
+			# Removed first: the version does not change between builds,
+			# and pacman -U --needed skipped the new ones (every run after
+			# the first kept its old module and binaries).
+			pacman -Rdd --noconfirm tessera tessera-dkms >/dev/null 2>&1 || true
+			dkms remove tessera/$ver --all >/dev/null 2>&1 || true
+			rm -rf /usr/src/tessera-$ver
+			cd /root && pacman -U --noconfirm $pkgs >/root/pacman.log 2>&1 ||
 				{ tail -n 40 /root/pacman.log; exit 1; }
+			# The tree installed is the one packaged.
+			[ \"\$(cat /usr/src/tessera-$ver/REVISION)\" = \"$rev\" ] ||
+				{ echo \"installed source is \$(cat /usr/src/tessera-$ver/REVISION 2>&1), not $rev\"; exit 1; }
 			systemctl daemon-reload
 			dkms status tessera | grep -q \"\$(uname -r).*installed\"
 			[ \"\$(modinfo -F version tessera)\" = $ver ]

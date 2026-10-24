@@ -38,7 +38,7 @@ package_tessera() {
 	install -Dm644 dist/tesserad.default "$pkgdir/etc/default/tesserad"
 	install -Dm644 dist/tessera.modules-load "$pkgdir/usr/lib/modules-load.d/tessera.conf"
 	install -d "$pkgdir/usr/share/doc/tessera"
-	install -m644 README.md docs/*.md "$pkgdir/usr/share/doc/tessera/"
+	install -m644 README.md REVISION docs/*.md "$pkgdir/usr/share/doc/tessera/"
 }
 
 package_tessera-dkms() {
@@ -48,6 +48,6 @@ package_tessera-dkms() {
 	cd "tessera-$pkgver"
 	local dst="$pkgdir/usr/src/tessera-$pkgver"
 	install -d "$dst"
-	cp -a Cargo.toml Cargo.lock .cargo crates kernel vendor dkms.conf "$dst/"
+	cp -a Cargo.toml Cargo.lock .cargo crates kernel vendor dkms.conf REVISION "$dst/"
 	rm -rf "$dst/kernel/rust-target"
 }
