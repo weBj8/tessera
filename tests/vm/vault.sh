@@ -79,6 +79,7 @@ cd $DIR/$name || exit 1
 	# Its own process group, for the watchdog to stop all of it.
 	TESS_HOST=local TESS_SKIP_HEADER_CHECK=1 setsid sh ../$name.cmd </dev/null &
 	pid=\$!
+	echo \$pid >../$name.pgid
 	STALL_MIN=$stall MAX_MIN=$max VAULT_DIR=$DIR bash tests/vm/watchdog.sh \$pid $name &
 	wd=\$!
 	wait \$pid
@@ -149,7 +150,16 @@ log)
 	ssh "$HOST" "tail -n ${3:-40} $DIR/$2.log"
 	;;
 stop)
-	ssh "$HOST" "tmux kill-session -t tess-$2"
+	# The command runs in its own process group (setsid): killing the
+	# tmux session alone left it running (release2 kept restarting the
+	# VMs under release3). Kill the group, wait for it, then the session.
+	ssh "$HOST" "pg=\$(cat $DIR/$2.pgid 2>/dev/null)
+		if [ -n \"\$pg\" ] && kill -0 -- -\$pg 2>/dev/null; then
+			kill -TERM -- -\$pg
+			for i in 1 2 3 4 5 6; do kill -0 -- -\$pg 2>/dev/null || break; sleep 5; done
+			kill -KILL -- -\$pg 2>/dev/null
+		fi
+		tmux kill-session -t tess-$2 2>/dev/null; true"
 	;;
 attach)
 	exec ssh -t "$HOST" "tmux attach -t tess-$2"
