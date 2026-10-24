@@ -1676,6 +1676,31 @@ restart_vms() {
 	done
 }
 
+# Everything that explains a failed step, into $1 (default
+# $LOGS/evidence), before a cleanup restarts the VMs: per VM its whole
+# serial console, the tessera and fault lines of its kernel log, the
+# daemon's log, the cluster's view and the stacks of tasks in tessera.
+# Every command has a time limit: a VM may hang.
+evidence() {
+	local d=${1:-$LOGS/evidence} v
+	mkdir -p "$d"
+	for v in "${VMS[@]}"; do
+		timeout 60 ssh "$HOST" "incus console $v --show-log 2>/dev/null" >"$d/$v.console" 2>&1 || true
+		timeout 60 ssh "$HOST" "incus list $v -c ns -f csv" >"$d/$v.state" 2>&1 || true
+		timeout 90 ssh -o BatchMode=yes "$HOST" incus exec "$v" -- bash -c "$(printf '%q' "
+			uptime; echo
+			dmesg | grep -aE 'tessera|BUG|Oops|blocked for|lockup|stack guard|Call Trace|RIP:|oom' | grep -v meta_trace | tail -n 3000
+			echo; echo '### tesserad'; journalctl -u tesserad -b --no-pager -o short-monotonic | tail -n 400
+			echo; echo '### cluster'; timeout 10 tess cluster status; timeout 10 tess node list; timeout 10 tess nsd list; timeout 10 tess fs list; timeout 10 tess job list
+			echo; echo '### tasks in tessera'
+			for t in /proc/[0-9]*/task/[0-9]*; do
+				grep -q tess \$t/stack 2>/dev/null || continue
+				echo \"-- \$(cat \$t/comm) \${t#/proc/} \$(cut -d' ' -f3 \$t/stat)\"; head -n 16 \$t/stack
+			done 2>/dev/null | head -n 600")" >"$d/$v.txt" 2>&1 || true
+	done
+	log "evidence in $d"
+}
+
 logs() {
 	local v
 	for v in "${VMS[@]}"; do
@@ -1726,6 +1751,7 @@ panic_step() {
 mkdir -p "$LOGS"
 case ${1:-all} in
 deploy) deploy ;;
+evidence) evidence "${2:-}" ;;
 package) package_step ;;
 restart) restart_vms ;;
 kbuild) kbuild ;;

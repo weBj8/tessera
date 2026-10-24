@@ -60,6 +60,15 @@ int tess_tok_acquire_counted(struct tess_sb *s, u32 key_type, u64 ino,
 	int err;
 
 	err = tess_tok_acquire(0, s->fs_id, key_type, ino, mode, got, seq);
+	/*
+	 * Given up after the recovery wait (TESS_RECOVERY_RETRY_MS): an I/O
+	 * error to the caller, not the transport's code (mkdir returned
+	 * EINPROGRESS, release2, while a failed node's recovery waited for
+	 * its disk).
+	 */
+	if (err == TESS_ERECOVERING || err == -EAGAIN || err == -ETIMEDOUT ||
+	    err == -ENOTCONN || err == -ECONNRESET)
+		err = -EIO;
 	atomic64_inc(&s->cnt.tok_acquires);
 	atomic64_add(ktime_get_ns() - t0, &s->cnt.tok_acquire_ns);
 	return err;

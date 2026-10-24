@@ -101,8 +101,9 @@ local_checks() {
 		"$H" check_header
 }
 
+# Every step, each from a cleanup (a failed one does not hide the rest).
 harness_steps() {
-	local s
+	local s rc=0
 	"$H" restart || return 1
 	for s in single cluster stress failover panic copies pools upgrade; do
 		echo "######## $s"
@@ -110,9 +111,12 @@ harness_steps() {
 			echo "######## $s PASS"
 		else
 			echo "######## $s FAIL"
-			return 1
+			"$H" evidence "$OUT/evidence-$s"
+			"$H" restart
+			rc=1
 		fi
 	done
+	return $rc
 }
 
 chaos_runs() {
@@ -124,6 +128,7 @@ chaos_runs() {
 			echo "######## chaos run $i PASS"
 		else
 			echo "######## chaos run $i FAIL"
+			"$H" evidence "$OUT/evidence-chaos-$i"
 			rc=1
 		fi
 		cp "$ROOT/target/vm-logs/step.chaos" "$OUT/chaos-$i.step" 2>/dev/null || true
