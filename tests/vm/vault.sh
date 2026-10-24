@@ -153,11 +153,13 @@ stop)
 	# The command runs in its own process group (setsid): killing the
 	# tmux session alone left it running (release2 kept restarting the
 	# VMs under release3). Kill the group, wait for it, then the session.
-	ssh "$HOST" "pg=\$(cat $DIR/$2.pgid 2>/dev/null)
-		if [ -n \"\$pg\" ] && kill -0 -- -\$pg 2>/dev/null; then
-			kill -TERM -- -\$pg
-			for i in 1 2 3 4 5 6; do kill -0 -- -\$pg 2>/dev/null || break; sleep 5; done
-			kill -KILL -- -\$pg 2>/dev/null
+	# By session (setsid): \`timeout\` gives its child a process group
+	# of its own, so a group kill left chaos runs going (release4).
+	ssh "$HOST" "sid=\$(cat $DIR/$2.pgid 2>/dev/null)
+		if [ -n \"\$sid\" ] && pgrep -s \$sid >/dev/null; then
+			pkill -TERM -s \$sid
+			for i in 1 2 3 4 5 6; do pgrep -s \$sid >/dev/null || break; sleep 5; done
+			pkill -KILL -s \$sid 2>/dev/null
 		fi
 		tmux kill-session -t tess-$2 2>/dev/null; true"
 	;;

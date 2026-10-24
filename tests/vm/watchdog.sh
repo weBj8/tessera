@@ -3,7 +3,12 @@
 # Watchdog for a test session on the VM host (started by tests/vm/vault.sh
 # next to the session's command): no test may wait forever.
 #
-#   watchdog.sh PGID NAME
+#   watchdog.sh SID NAME
+#
+# SID: the command's session (it runs under setsid). Processes are found
+# and stopped by session, not process group: `timeout` puts its child in
+# a group of its own, which a group kill missed (release4's chaos run
+# kept going after the watchdog and `vault.sh stop`).
 #
 # Every minute it looks at the session's log ($DIR/NAME.log) and its
 # harness logs ($DIR/NAME/target/vm-logs). The command is stopped when
@@ -41,7 +46,7 @@ evidence() {
 	echo "== $(date)"
 	echo
 	echo "### the command's processes (the step and VM command it is in)"
-	ps -o pid,etime,stat,args --forest -g "$pgid" 2>&1 | cut -c1-250
+	ps -o pid,etime,stat,args --forest -s "$pgid" 2>&1 | cut -c1-250
 	echo
 	echo "### VM states"
 	timeout 30 incus list -c ns -f csv 2>&1
@@ -65,7 +70,7 @@ evidence() {
 }
 
 while sleep 60; do
-	kill -0 -- "-$pgid" 2>/dev/null || exit 0
+	pgrep -s "$pgid" >/dev/null || exit 0
 	now=$(date +%s)
 	last=$(newest)
 	[ -n "$last" ] || last=$t0
@@ -80,11 +85,11 @@ while sleep 60; do
 	echo "== WATCHDOG: $why; evidence in $DIR/$name.stall"
 	evidence "$why" >"$DIR/$name.stall" 2>&1
 	echo "$why" >"$DIR/$name.stalled"
-	kill -TERM -- "-$pgid" 2>/dev/null
+	pkill -TERM -s "$pgid" 2>/dev/null
 	for _ in 1 2 3 4; do
 		sleep 5
-		kill -0 -- "-$pgid" 2>/dev/null || exit 0
+		pgrep -s "$pgid" >/dev/null || exit 0
 	done
-	kill -KILL -- "-$pgid" 2>/dev/null
+	pkill -KILL -s "$pgid" 2>/dev/null
 	exit 0
 done
