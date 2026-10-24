@@ -754,7 +754,7 @@ impl Fs {
             if meta && c.locks.enabled {
                 c.need(super::ops::barrier_key(), tess_proto::types::Mode::Xw)?;
             }
-            let ptrs = c.replica_ptrs(ino, meta, from, to)?;
+            let (ptrs, nx) = c.replica_ptrs(ino, meta, from, to)?;
             let mut out = Vec::new();
             for (logical, p) in &ptrs {
                 let mut copies = Vec::new();
@@ -774,14 +774,14 @@ impl Fs {
                     });
                 }
             }
-            // The next window: data up to the size; metadata up to the
-            // last logical block the tree maps (its levels' span).
+            // The next window: at the next mapped block (data: below the
+            // size).
             let end = match c.inode(ino) {
-                Ok(d) if meta => c.mapped_span(&d),
+                Ok(_) if meta => u64::MAX,
                 Ok(d) => d.size.div_ceil(bs),
                 Err(_) => 0,
             };
-            Ok((out, (to < end).then_some(to)))
+            Ok((out, nx.filter(|n| *n < end)))
         })
     }
 }

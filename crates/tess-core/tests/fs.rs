@@ -3519,6 +3519,49 @@ fn replica_items_of_large_metadata_come_in_windows() {
     a.sort();
     b.sort();
     assert_eq!(a, b, "the windows list what one pass lists");
+    // A sparse file with a block far out (a deep tree): a few windows,
+    // not one per 16 blocks of its span (the scrub ran for hours, wi16).
+    let f = create(&mut fs, &mut d, ROOT, "sparse", mode::S_IFREG | 0o644).unwrap();
+    let bs = fs.block_size() as usize;
+    for b in [0u64, 1 << 30] {
+        let (l, alt, _) = drive(&mut fs, &mut d, |x| {
+            x.map_copies(f, b, tess_core::fs::bmap::Create::Whole)
+        })
+        .unwrap()
+        .unwrap();
+        d.exec(IoReq::Write {
+            loc: l,
+            data: vec![7; bs],
+            alt,
+        });
+        drive(&mut fs, &mut d, |x| x.written(f, b)).unwrap();
+    }
+    let s = SetAttr {
+        size: Some(((1u64 << 30) + 1) * bs as u64),
+        ..Default::default()
+    };
+    drive(&mut fs, &mut d, |x| x.setattr(f, s, now())).unwrap();
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    for meta in [true, false] {
+        let mut windows = 0;
+        let mut n = 0;
+        let mut from = Some(0);
+        while let Some(s) = from {
+            let (v, next) = drive(&mut fs, &mut d, |x| x.replica_items(f, meta, s, 16)).unwrap();
+            n += v.len();
+            if let Some(x) = next {
+                assert!(x > s, "windows move on");
+            }
+            from = next;
+            windows += 1;
+            assert!(windows < 50, "{windows} windows (meta {meta})");
+        }
+        if !meta {
+            assert_eq!(n, 2, "both data blocks");
+        } else {
+            assert!(n >= 2, "its indirect blocks: {n}");
+        }
+    }
 }
 
 /// Descriptor copies as GPFS (§7.2): a file system left with two disks

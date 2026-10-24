@@ -90,6 +90,28 @@ vm() {
 	ssh -o BatchMode=yes "$HOST" incus exec "$name" -- bash -c "$(printf '%q' "$*")"
 }
 
+# A long tess command in VM $1 (a repair: tens of minutes) that survives
+# a dropped incus exec connection (wi: "read vsock ... connection reset by
+# peer" left a repair running and failed the round): run detached in the
+# VM, its output in a file, waited for and shown. Exit status: the
+# command's.
+vm_long() {
+	local name=$1 id
+	shift
+	id=long.$$.$RANDOM
+	# (In a subshell: an `exit` in the command still writes the status.)
+	vm "$name" "setsid bash -c $(printf '%q' "( $* ); echo \$? >/root/$id.rc") >/root/$id.out 2>&1 </dev/null &"
+	local seen=0 n
+	until vm "$name" "test -e /root/$id.rc" 2>/dev/null; do
+		n=$(vm "$name" "wc -l </root/$id.out" 2>/dev/null) || n=$seen
+		if [ "${n:-0}" -gt "$seen" ]; then
+			vm "$name" "sed -n '$((seen + 1)),${n}p' /root/$id.out" 2>/dev/null && seen=$n
+		fi
+		sleep 5
+	done
+	vm "$name" "sed -n '$((seen + 1)),\$p' /root/$id.out; rc=\$(cat /root/$id.rc); rm -f /root/$id.out /root/$id.rc; exit \$rc"
+}
+
 vm_ip() {
 	ssh -o BatchMode=yes "$HOST" incus list "$1" -c 4 -f csv | sed 's/ .*//'
 }
@@ -1050,7 +1072,7 @@ chaos() {
 			[ "$j" = "$k" ] && continue
 			if vm "$BUILD_VM" "tess nsd list" | awk -v n="d$j" '$1 == n {print $4}' | grep -q down; then
 				log "collateral: d$j went down during the round, repairing it"
-				vm "${VMS[$((j % ${#VMS[@]}))]}" "for i in 1 2 3 4 5 6; do tess nsd start d$j && break; sleep 5; done" |
+				vm_long "${VMS[$((j % ${#VMS[@]}))]}" "for i in 1 2 3 4 5 6; do tess nsd start d$j && break; sleep 5; done" |
 					tee -a "$LOGS/chaos.resync"
 			fi
 		done
@@ -1060,7 +1082,7 @@ chaos() {
 				vm "$v" "echo 'tessera: chaos round $r: repair d$k' >/dev/kmsg; echo 'chaos round $r: repair d$k' >/sys/kernel/tracing/trace_marker" 2>/dev/null || true
 			done
 			# EAGAIN while the server is still joining: again.
-			vm "${VMS[$(((k) % ${#VMS[@]}))]}" "for i in 1 2 3 4 5 6; do tess nsd start d$k && break; sleep 5; done" |
+			vm_long "${VMS[$(((k) % ${#VMS[@]}))]}" "for i in 1 2 3 4 5 6; do tess nsd start d$k && break; sleep 5; done" |
 				tee -a "$LOGS/chaos.resync"
 			# A disk left recovering makes the next round's failure a
 			# loss of every copy: the round fails here, not later.
@@ -1092,7 +1114,7 @@ chaos() {
 	chaos_check full || return 1
 	# Every copy of every block agrees: writes in flight when a node died
 	# were made consistent by its recovery (write intents, §12.4a).
-	vm "${VMS[0]}" "tess fs scrub fs3" | tee "$LOGS/chaos.scrub"
+	vm_long "${VMS[0]}" "tess fs scrub fs3" | tee "$LOGS/chaos.scrub"
 	if ! grep -q ' 0.0 B unreadable, 0.0 B differing' "$LOGS/chaos.scrub"; then
 		log "FAIL: block copies differ after the chaos rounds"
 		return 1

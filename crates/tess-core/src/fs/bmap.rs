@@ -85,6 +85,10 @@ fn span(per: u64, level: u8) -> Option<u64> {
     (0..level).try_fold(1u64, |s, _| s.checked_mul(per))
 }
 
+/// Blocks of a window of [`Ctx::replica_ptrs`] (logical block, pointer)
+/// and where the next window starts.
+type ReplicaPtrs = (Vec<(u64, BlockPtr)>, Option<u64>);
+
 /// Level marker of [`Ctx::block_refs`] entries naming a block with two
 /// copies in one failure group (§12.2).
 pub(crate) const SAME_FG: u8 = u8::MAX;
@@ -92,13 +96,6 @@ pub(crate) const SAME_FG: u8 = u8::MAX;
 impl Ctx<'_> {
     fn per_ind(&self) -> usize {
         ptrs_per_ind(self.geo.block_size())
-    }
-
-    /// Logical blocks an inode's block tree can map (its tail pointers
-    /// times the span of its levels).
-    pub(crate) fn mapped_span(&self, d: &inode::DiskInode) -> u64 {
-        let tail = tail_ptr_count(self.geo.inode_size, d.xattr_len) as u64;
-        span(self.per_ind() as u64, d.levels).map_or(u64::MAX, |s| s.saturating_mul(tail))
     }
 
     fn ind_expect(&self, ino: u64, gen_: u32, level: u8, first: u64) -> tess_format::block::Expect {
@@ -942,9 +939,9 @@ impl Ctx<'_> {
         meta: bool,
         from: u64,
         to: u64,
-    ) -> Result<Vec<(u64, BlockPtr)>, FsError> {
+    ) -> Result<ReplicaPtrs, FsError> {
         let d = match self.inode(ino) {
-            Err(FsError::Stale) => return Ok(Vec::new()),
+            Err(FsError::Stale) => return Ok((Vec::new(), None)),
             r => r?,
         };
         let mut out = Vec::new();
@@ -952,13 +949,13 @@ impl Ctx<'_> {
             out.push((u64::MAX, d.xattr_blk));
         }
         if d.flags & inode::iflags::INLINE_DATA != 0 {
-            return Ok(out);
+            return Ok((out, None));
         }
         let meta_leaf = d.is_dir()
             || d.mode & tess_format::inode::mode::S_IFMT == tess_format::inode::mode::S_IFLNK
             || ino < super::geo::sysino::FIRST_USER;
         if !meta && meta_leaf {
-            return Ok(out);
+            return Ok((out, None));
         }
         let per = self.per_ind() as u64;
         let tail = tail_ptr_count(self.geo.inode_size, d.xattr_len);
@@ -966,20 +963,41 @@ impl Ctx<'_> {
         // Metadata too goes in windows (§18.5): `[from, to)` is the range
         // of logical blocks whose leaves and indirect blocks are listed
         // (an indirect block is listed by the window of its first block;
-        // the xattr block by the first window).
+        // the xattr block by the first window). `next`: the first logical
+        // block of the next mapped subtree past the window, where the next
+        // window starts (holes are skipped: a sparse or deep tree is not
+        // walked a window at a time over its whole span, wi16's scrub).
+        let mut next = None;
         for i in 0..tail {
             let first = i as u64 * top_span;
-            if first >= to || first.saturating_add(top_span) <= from {
+            if first.saturating_add(top_span) <= from {
                 continue;
             }
             let rec = self.rec(ino)?;
             let p = inode::tail_ptr(rec, d.xattr_len, i)?;
-            if !p.is_hole() {
-                let w = (meta, meta_leaf, from, to);
-                self.replica_tree(ino, d.generation, &p, d.levels, first, w, &mut out)?;
+            if p.is_hole() {
+                continue;
+            }
+            if first >= to {
+                next = Some(first);
+                break;
+            }
+            let w = (meta, meta_leaf, from, to);
+            self.replica_tree(
+                ino,
+                d.generation,
+                &p,
+                d.levels,
+                first,
+                w,
+                &mut out,
+                &mut next,
+            )?;
+            if next.is_some() {
+                break;
             }
         }
-        Ok(out)
+        Ok((out, next))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -992,6 +1010,7 @@ impl Ctx<'_> {
         first: u64,
         (meta, meta_leaf, from, to): (bool, bool, u64, u64),
         out: &mut Vec<(u64, BlockPtr)>,
+        next: &mut Option<u64>,
     ) -> Result<(), FsError> {
         if level == 0 {
             let leaf = if meta { meta_leaf } else { true } && first >= from && first < to;
@@ -1009,12 +1028,16 @@ impl Ctx<'_> {
         let children = ind_ptrs(self.block(p, &exp)?, per)?;
         for (j, c) in children.iter().enumerate() {
             let cf = first + j as u64 * child_span;
-            if c.is_hole() || cf >= to || cf.saturating_add(child_span) <= from {
+            // Data leaves of a file: nothing below for metadata.
+            if c.is_hole()
+                || cf.saturating_add(child_span) <= from
+                || (meta && !meta_leaf && level == 1)
+            {
                 continue;
             }
-            // Data leaves of a file: nothing below for metadata.
-            if meta && !meta_leaf && level == 1 {
-                continue;
+            if cf >= to {
+                *next = Some(cf);
+                return Ok(());
             }
             self.replica_tree(
                 ino,
@@ -1024,7 +1047,11 @@ impl Ctx<'_> {
                 cf,
                 (meta, meta_leaf, from, to),
                 out,
+                next,
             )?;
+            if next.is_some() {
+                return Ok(());
+            }
         }
         Ok(())
     }

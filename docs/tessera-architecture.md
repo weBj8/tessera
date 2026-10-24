@@ -781,7 +781,7 @@ Repair time is proportional to what changed while the disk was down.
 
 GPFS `mmrestripefs --check-conflicting-replicas` and `mmrestripefile -c`. On a node that mounts the file system, every inode (system files too) is visited:
 
-- its metadata blocks (extended attribute block, indirect blocks, the blocks of directories, symlinks and system files) under the barrier, one window of 64 logical blocks of one inode per turn (an indirect block in the window of its first block), so a revoke never waits for more than one window's copies;
+- its metadata blocks (extended attribute block, indirect blocks, the blocks of directories, symlinks and system files) under the barrier, one window of 64 logical blocks of one inode per turn (an indirect block in the window of its first block; the next window starts at the next mapped block, holes skipped), so a revoke never waits for more than one window's copies;
 - a regular file's data blocks under its range token, with its own dirty pages written back.
 
 Every readable copy (fresh, disk up) is read and compared with the first. Differences and unreadable copies are logged with inode, block, disks and versions, and counted. `--repair` rewrites them from a reference copy:
