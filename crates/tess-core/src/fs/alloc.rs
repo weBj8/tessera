@@ -65,6 +65,27 @@ pub struct AllocState {
     /// Keys of `segs` filled by the operation running now: forgotten if
     /// it fails (they may hold its uncommitted pointers).
     pub segs_added: Vec<(u64, u64)>,
+    /// Segment lookups deferred to the top of the stack. Boxed: `Fs` is
+    /// built on the kernel stack.
+    pub seg_wait: alloc::boxed::Box<SegWait>,
+}
+
+/// Segments an operation needed that [`AllocState::segs`] did not have
+/// (it was dropped by a reload, which no longer counts the free space, so
+/// no longer refills it): looked up before the operation runs again, at
+/// the top of the stack, never nested in another walk (a create's three
+/// nested block map walks overflowed the 16 KiB kernel stack and reset
+/// the VM, release2-4).
+#[derive(Debug, Default)]
+pub struct SegWait {
+    /// To look up.
+    pub want: Vec<(u64, u64)>,
+    /// `want` is being looked up (the walks are not nested).
+    pub resolving: bool,
+    /// Looked up for the operation running now and still missed (its own
+    /// transaction moved or created them: a repair, a disk added): it
+    /// looks those up itself, nested. Cleared when an operation completes.
+    pub tried: BTreeSet<(u64, u64)>,
 }
 
 impl AllocState {
@@ -130,6 +151,37 @@ impl Ctx<'_> {
         Ok(self.inode(ino)?.generation)
     }
 
+    /// Look up the segments operations needed ([`AllocState::segs_want`])
+    /// into the cache, with nothing else on the stack (§10.1). The
+    /// pointers are the committed ones: nothing has run in this
+    /// transaction yet, so they are kept whatever becomes of it.
+    pub(super) fn resolve_segs(&mut self) -> Result<(), FsError> {
+        if self.alloc.seg_wait.want.is_empty() {
+            return Ok(());
+        }
+        self.alloc.seg_wait.resolving = true;
+        let r = self.resolve_segs_in();
+        self.alloc.seg_wait.resolving = false;
+        r
+    }
+
+    #[inline(never)]
+    fn resolve_segs_in(&mut self) -> Result<(), FsError> {
+        while let Some(&(map, logical)) = self.alloc.seg_wait.want.last() {
+            if !self.alloc.segs.contains_key(&(map, logical)) {
+                let a = self
+                    .bmap(map, logical, Create::No)?
+                    .ok_or(FsError::Corrupt)?
+                    .ptr;
+                let g = self.sys_gen(map)?;
+                self.alloc.segs.insert((map, logical), (a, g));
+            }
+            self.alloc.seg_wait.tried.insert((map, logical));
+            self.alloc.seg_wait.want.pop();
+        }
+        Ok(())
+    }
+
     /// Address of alloc map segment `k` of `(region, disk)`.
     fn segment(
         &mut self,
@@ -140,6 +192,16 @@ impl Ctx<'_> {
         let (map, logical) = self.geo.seg_logical(region, disk, k)?;
         let (a, g) = match self.alloc.segs.get(&(map, logical)) {
             Some(x) => *x,
+            // Inside an operation: looked up before it runs again.
+            None if !self.alloc.seg_wait.resolving
+                && self.view.is_none()
+                && !self.alloc.seg_wait.tried.contains(&(map, logical)) =>
+            {
+                if !self.alloc.seg_wait.want.contains(&(map, logical)) {
+                    self.alloc.seg_wait.want.push((map, logical));
+                }
+                return Err(FsError::Need);
+            }
             None => {
                 let a = self
                     .bmap(map, logical, Create::No)?

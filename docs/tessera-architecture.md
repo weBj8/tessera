@@ -109,7 +109,7 @@ A FUSE client pays context switches and copies per request and can't take part i
 
 Code that parses untrusted bytes or holds distributed state is safe `no_std` Rust (`tess-format`, `tess-proto`, `tess-core`, `tess-raft`), linked into the module as a static library; code that uses kernel frameworks (VFS, page cache, bio, sockets, genetlink) is a thin C layer. The two meet in one crate, `tess-kabi`: C passes `(pointer, length)` pairs and integer handles, Rust returns results and queued actions (I/O to do, messages to send), and C owns every lock and every sleep. The same Rust code runs in userspace for the tools (`tess-tools`) and for unit tests, so format, journal, token and recovery logic is tested without a kernel.
 
-Rules on the Rust side: no `unsafe` outside `tess-kabi`; no panic on a data-dependent path (decoding returns errors; `unwrap`, `expect` and indexing are denied by lints); no stack frame above 2 KiB (kernel stacks are 16 KiB); bounded allocation on I/O paths. A panic that still happens stops Tessera on that node, not the host (§15.6).
+Rules on the Rust side: no `unsafe` outside `tess-kabi`; no panic on a data-dependent path (decoding returns errors; `unwrap`, `expect` and indexing are denied by lints); no stack frame above 2 KiB (kernel stacks are 16 KiB); bounded allocation on I/O paths. Block map walks do not nest more than twice: a lookup an operation would make inside another walk (an allocation map segment, while allocating an indirect block of a file) is deferred, the operation restarts after it is done at the top of the stack (three nested walks reached 15 KiB and reset the VM). A panic that still happens stops Tessera on that node, not the host (§15.6).
 
 ---
 

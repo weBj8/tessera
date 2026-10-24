@@ -1416,7 +1416,13 @@ impl Fs {
             repair_win: None,
             repair_next: None,
         };
-        let mut r = f(&mut c).and_then(|v| c.snap_flush().map(|()| v));
+        let mut r = c
+            .resolve_segs()
+            .and_then(|()| f(&mut c))
+            .and_then(|v| c.snap_flush().map(|()| v));
+        if r.is_ok() && !c.alloc.seg_wait.tried.is_empty() {
+            c.alloc.seg_wait.tried.clear();
+        }
         let tx = c.tx;
         // Bad copies found and read past are rewritten with the good one
         // (§12.3), whatever became of the operation.
