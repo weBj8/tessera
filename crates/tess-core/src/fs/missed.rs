@@ -37,6 +37,12 @@ pub struct MissState {
     /// Where a repair step stopped inside an inode: `(inode, logical
     /// block)` (§18.2).
     pub repair_cursor: Option<(u64, u64)>,
+    /// A repair step's progress: `(its from, next inode)`.
+    pub repair_resume: Option<(u64, u64)>,
+    /// Repair windows run, and the most metadata blocks one of them took
+    /// (statistics, tests).
+    pub repair_windows: u64,
+    pub repair_widest: u32,
 }
 
 /// Started and completed repair generations of a disk.
@@ -192,6 +198,12 @@ impl Ctx<'_> {
 }
 
 impl Fs {
+    /// Repair windows this mount ran (one transaction each) and the most
+    /// metadata blocks one took (tests).
+    pub fn repair_windows(&self) -> (u64, u32) {
+        (self.miss.repair_windows, self.miss.repair_widest)
+    }
+
     /// Misses not written to this slot's list yet (tests).
     pub fn pending_misses(&self) -> usize {
         self.miss.pending.len()

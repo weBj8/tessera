@@ -1996,7 +1996,14 @@ impl Fs {
         let per = u64::from(tess_format::inomap::INOS_PER_REGION);
         let n_regions = self.geo.as_ref().ok_or(FsError::Stale)?.n_ino_regions;
         let mut copies = 0;
-        let mut cur = from.max(1);
+        // Resumed where an earlier try of this step stopped: each inode
+        // commits on its own, and a token taken away from a later one
+        // (Need) ends the call; starting again at `from` redid every inode
+        // before it, forever while another node kept writing.
+        let mut cur = match self.miss.repair_resume {
+            Some((f, c)) if f == from && c > from => c,
+            _ => from.max(1),
+        };
         for done in 0..=max {
             // The next inode to repair.
             let next = match scope {
@@ -2037,17 +2044,23 @@ impl Fs {
                 c.repair_win = Some((start, REPAIR_WINDOW));
                 c.repair_next = None;
                 let n = c.repair_meta_of(ino, fix)?;
-                Ok((n, c.repair_next))
+                let used = REPAIR_WINDOW - c.repair_win.map_or(0, |w| w.1);
+                Ok(((n, used), c.repair_next))
             })?;
+            let (n, used) = n;
             copies += n;
+            self.miss.repair_windows += 1;
+            self.miss.repair_widest = self.miss.repair_widest.max(used);
             match next {
                 Some(b) => {
                     self.miss.repair_cursor = Some((ino, b));
+                    self.miss.repair_resume = None;
                     return Ok((copies, Some(ino)));
                 }
                 None => {
                     self.miss.repair_cursor = None;
                     cur = ino + 1;
+                    self.miss.repair_resume = Some((from, cur));
                 }
             }
         }
@@ -2081,7 +2094,11 @@ impl Fs {
         // every step made the job, the other nodes' work and the other
         // nodes' chunks of the job hand the barrier back and forth, every
         // node dropping its cache each time: a repair under load stalled.
-        let per_inode = matches!(fix, super::bmap::MetaFix::Repair(_));
+        // (Repair(0) is a change of metadata copies: under the barrier,
+        // which the kernel holds for it; an inode token wanted under it
+        // waited for a node that needs the barrier to give it up, and the
+        // job failed with EIO, release5.)
+        let per_inode = matches!(fix, super::bmap::MetaFix::Repair(d) if d != 0);
         // Each inode in its own transaction: a token it needs restarts only
         // that inode's work (one transaction for a step of 16 restarted
         // from the first inode at each new token, held the mount lock

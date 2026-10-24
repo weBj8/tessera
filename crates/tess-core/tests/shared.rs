@@ -1425,15 +1425,16 @@ fn repair_of_a_large_inode_goes_in_windows() {
     assert!(!c.op(0, |x| x.load_repair_scope(2)).unwrap());
     let scope = c.op(0, |x| x.repair_inodes_from(2, 0, 100_000)).unwrap();
     let mut from = Some(0);
-    let mut steps = 0;
+    let (w0, _) = c.nodes[0].as_ref().unwrap().repair_windows();
     while let Some(f) = from {
         from = c.op(0, |x| x.repair_meta(2, f, u64::MAX, 1)).unwrap().1;
-        steps += 1;
     }
-    // The scope: the directory, the inode file and two other system
-    // files (4 steps, and one to end); the inode file takes several.
+    // The scope: the directory, and system files (the inode file, maps);
+    // the inode file's ~200 changed blocks take several 64-block windows.
     assert_eq!(scope.len(), 1, "{scope:?}");
-    assert!(steps >= 6, "{steps} steps: the inode file in one");
+    let (w, widest) = c.nodes[0].as_ref().unwrap().repair_windows();
+    assert!(w - w0 >= 4, "{} windows: the inode file in one", w - w0);
+    assert!(widest <= 64, "a window of {widest} metadata blocks");
     for i in 0..2 {
         let f = c.nodes[i].as_mut().unwrap();
         f.set_down_disks(Default::default());
@@ -1456,4 +1457,35 @@ fn repair_of_a_large_inode_goes_in_windows() {
     c.disks[0].fill(0xa5);
     c.lost.insert(1);
     assert_eq!(c.names(0, dir).len(), n / 2);
+}
+
+/// Metadata copies changed after creation on a shared mount while another
+/// node writes (`tess fs set-copies FS 3 --meta`, release5's copies step:
+/// the job failed with EIO).
+#[test]
+fn metadata_copies_change_while_shared() {
+    let mut c = Cluster::with_copies(2, 2);
+    let dir = c.create(1, ROOT, "d", mode::S_IFDIR | 0o755).unwrap();
+    for i in 0..40 {
+        c.create(1, dir, &format!("f{i}"), mode::S_IFREG | 0o644)
+            .unwrap();
+    }
+    c.op(1, |x| x.sync()).unwrap();
+    for i in 0..2 {
+        c.nodes[i].as_mut().unwrap().set_meta_copies(3);
+    }
+    let mut from = Some(0);
+    let mut k = 0;
+    while let Some(f) = from {
+        // Under the barrier, as the kernel runs it.
+        assert!(c.acquire(0, tess_core::fs::barrier_key(), Mode::Xw));
+        let r = c.op(0, |x| x.repair_meta(0, f, u64::MAX, 16));
+        let (_, next) = r.unwrap_or_else(|e| panic!("step from {f}: {e:?}"));
+        from = next;
+        c.create(1, dir, &format!("g{k}"), mode::S_IFREG | 0o644)
+            .unwrap();
+        k += 1;
+        assert!(k < 10_000);
+    }
+    assert_eq!(c.names(0, dir).len(), 40 + k);
 }
