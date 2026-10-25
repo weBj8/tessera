@@ -4089,3 +4089,37 @@ fn full_file_system_can_still_free_space() {
     let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(r.clean(), "{:?}", r.problems);
 }
+
+/// Scrub compares written data only (§12.8): the copies of a preallocated
+/// block hold whatever their disks had and are never read.
+#[test]
+fn scrub_skips_unwritten_blocks() {
+    let mut d = Disks::new(&[96 * MB, 96 * MB, 96 * MB]);
+    let id = d.mkfs_meta(2, &[], 0, 2, 2);
+    let mut fs = d.mount(id, 0);
+    let f = create(&mut fs, &mut d, ROOT, "pre", mode::S_IFREG | 0o644).unwrap();
+    // Two preallocated blocks (fallocate).
+    drive(&mut fs, &mut d, |x| x.alloc_range(f, 0, 2)).unwrap();
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    let alts: Vec<_> = drive(&mut fs, &mut d, |x| x.debug_block_copies(f))
+        .unwrap()
+        .iter()
+        .map(|p| {
+            let l: Vec<_> = p.replicas().map(|(_, a)| *a).collect();
+            (l[0], l[1])
+        })
+        .collect();
+    assert_eq!(alts.len(), 2);
+    let geo = fs.geometry().unwrap().clone();
+    // What the disks hold there differs between the copies.
+    let bs = fs.block_size() as usize;
+    for (i, (a, b)) in alts.iter().enumerate() {
+        d.put(
+            Loc::new(a.disk, geo.byte_off(*a).unwrap()),
+            &vec![i as u8 + 1; bs],
+        );
+        d.put(Loc::new(b.disk, geo.byte_off(*b).unwrap()), &vec![0xee; bs]);
+    }
+    let (items, _) = drive(&mut fs, &mut d, |x| x.replica_items(f, false, 0, 16)).unwrap();
+    assert!(items.is_empty(), "preallocated blocks compared: {items:?}");
+}

@@ -757,6 +757,18 @@ impl Fs {
             let (ptrs, nx) = c.replica_ptrs(ino, meta, from, to)?;
             let mut out = Vec::new();
             for (logical, p) in &ptrs {
+                // Preallocated (unwritten) or known-zero data blocks: what
+                // their copies hold on disk was never written and is never
+                // read (reads return zeros), so it may differ (release5's
+                // scrub reported 4.3 GiB of fsstress's preallocations).
+                if !meta
+                    && p.flags
+                        & (tess_format::addr::ptr_flags::UNWRITTEN
+                            | tess_format::addr::ptr_flags::ZERO)
+                        != 0
+                {
+                    continue;
+                }
                 let mut copies = Vec::new();
                 for (i, a) in p.replicas() {
                     if p.is_stale(i) || c.alloc.down.contains(&a.disk) {

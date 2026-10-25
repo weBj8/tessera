@@ -54,12 +54,18 @@ evidence() {
 		echo
 		echo "######## $v"
 		echo "### tessera kernel log (last 80)"
-		in_vm "$v" "dmesg | grep -iE 'tessera|BUG|Oops|blocked for more|stack guard|soft lockup|rcu' | tail -n 80"
-		echo "### tasks in tessera code (stacks)"
-		in_vm "$v" 'for t in /proc/[0-9]*/task/[0-9]*; do
-				s=$(cat $t/stack 2>/dev/null) || continue
-				case $s in *tess*) echo "-- $(cat $t/comm) ${t#/proc/} $(cut -d" " -f3 $t/stat)"; echo "$s" ;; esac
-			done | head -n 300'
+		in_vm "$v" "dmesg | grep -aE 'tessera|BUG|Oops|blocked for more|stack guard|soft lockup|rcu.*(stall|detected)' | tail -n 200"
+		echo "### tasks in tessera code (stacks, twice 10 s apart: a running one that moved is looping)"
+		for k in 1 2; do
+			echo "-- sample $k"
+			in_vm "$v" 'for t in /proc/[0-9]*/task/[0-9]*; do
+					s=$(cat $t/stack 2>/dev/null) || continue
+					case $s in *tess*) echo "-- $(cat $t/comm) ${t#/proc/} $(cut -d" " -f3 $t/stat)"; echo "$s" ;; esac
+				done | head -n 300'
+			[ $k = 2 ] || sleep 10
+		done
+		echo "### tessera counters"
+		in_vm "$v" "tess metrics 2>/dev/null | grep -E '^tessera_(io|token|disk|nsd)' | head -n 40"
 		echo "### tesserad (last 40)"
 		in_vm "$v" "journalctl -u tesserad -b --no-pager -o short-monotonic | tail -n 40"
 		echo "### cluster view"
