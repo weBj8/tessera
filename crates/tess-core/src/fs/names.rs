@@ -28,7 +28,7 @@ pub const MAX_SYMLINK: usize = 4095;
 
 /// Alignment of the data written for a symlink target that does not fit
 /// inline (disk sector granularity of the embedder).
-const SYMLINK_IO_ALIGN: usize = 4096;
+pub(crate) const SYMLINK_IO_ALIGN: usize = 4096;
 
 /// Owner of a new symbolic link.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

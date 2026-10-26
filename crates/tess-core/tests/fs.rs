@@ -4123,3 +4123,26 @@ fn scrub_skips_unwritten_blocks() {
     let (items, _) = drive(&mut fs, &mut d, |x| x.replica_items(f, false, 0, 16)).unwrap();
     assert!(items.is_empty(), "preallocated blocks compared: {items:?}");
 }
+
+/// A symbolic link's block is compared on its target's bytes only (§12.8):
+/// the rest of the block was never written and differs between copies.
+#[test]
+fn scrub_compares_a_symlink_target_only() {
+    let mut d = Disks::new(&[96 * MB, 96 * MB, 96 * MB]);
+    let id = d.mkfs_meta(2, &[], 0, 2, 2);
+    let mut fs = d.mount(id, 0);
+    let target = vec![b'x'; 2000];
+    let ino = drive(&mut fs, &mut d, |x| {
+        x.symlink(ROOT, b"l", &target, NewLink { uid: 0, gid: 0 }, now())
+    })
+    .unwrap()
+    .ino;
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    let (items, _) = drive(&mut fs, &mut d, |x| x.replica_items(ino, true, 0, 16)).unwrap();
+    let it = items
+        .iter()
+        .find(|i| i.logical == 0)
+        .expect("the target block");
+    assert_eq!(it.len, 4096, "{it:?}");
+    assert!(!it.meta, "compared as data: no header to check");
+}

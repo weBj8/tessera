@@ -755,6 +755,13 @@ impl Fs {
                 c.need(super::ops::barrier_key(), tess_proto::types::Mode::Xw)?;
             }
             let (ptrs, nx) = c.replica_ptrs(ino, meta, from, to)?;
+            // A symbolic link's block holds its target in its first bytes
+            // only (written alone, no header): compared there, as data
+            // (release6's scrub reported every block-stored link whose
+            // block had old contents past the target).
+            let lnk = meta
+                && matches!(c.inode(ino), Ok(d) if d.mode & tess_format::inode::mode::S_IFMT
+                    == tess_format::inode::mode::S_IFLNK);
             let mut out = Vec::new();
             for (logical, p) in &ptrs {
                 // Preallocated (unwritten) or known-zero data blocks: what
@@ -777,12 +784,17 @@ impl Fs {
                     copies.push(c.loc(*a)?);
                 }
                 if copies.len() >= 2 {
+                    let target = lnk && *logical == 0;
                     out.push(ReplicaItem {
                         ino,
                         logical: *logical,
-                        meta,
+                        meta: meta && !target,
                         copies,
-                        len: bs,
+                        len: if target {
+                            super::names::SYMLINK_IO_ALIGN as u64
+                        } else {
+                            bs
+                        },
                     });
                 }
             }

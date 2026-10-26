@@ -130,7 +130,15 @@ static int nsd_rw(struct tess_sb *s, struct tess_member *m, u64 off,
 
 	while (len) {
 		size_t n = min_t(size_t, len, TESS_NSD_MAX);
-		unsigned int waited = 0;
+		/*
+		 * The limit is wall time: each try may itself wait for the
+		 * call timeout (60 s), and counting only the sleeps between
+		 * tries made a member that never answered hold its caller
+		 * for hours (release6: every node waited in one NSD call
+		 * after a daemon kill, the mount lock held).
+		 */
+		unsigned long until = jiffies + msecs_to_jiffies(TESS_MEMBER_RETRY_MS);
+		unsigned int tries = 0;
 		int err;
 
 		for (;;) {
@@ -146,11 +154,14 @@ static int nsd_rw(struct tess_sb *s, struct tess_member *m, u64 off,
 						 write ? TESS_SERVE_WRITE :
 							 TESS_SERVE_READ,
 						 off, p, n, NULL);
-			if (!nsd_transient(err) || waited >= TESS_MEMBER_RETRY_MS ||
+			if (!nsd_transient(err) || time_after(jiffies, until) ||
 			    (s && member_state(s, m) == TESS_DISK_DOWN))
 				break;
+			if (++tries == 1 || err == -ETIMEDOUT)
+				pr_warn_ratelimited("tessera: NSD %16phN on node %u: %s at %llu: %d, retrying\n",
+						    m->nsd_id, m->server,
+						    write ? "write" : "read", off, err);
 			msleep(100);
-			waited += 100;
 		}
 		if (err)
 			return err;
@@ -364,7 +375,8 @@ static int disk_write(struct tess_sb *s, struct tess_disk *d, u64 off,
 		      void *buf, size_t len)
 {
 	unsigned long pending = 0;
-	unsigned int waited = 0;
+	/* Wall time, as in nsd_rw: each try may wait for a call timeout. */
+	unsigned long t0 = jiffies;
 	u32 n = smp_load_acquire(&d->n);
 	bool any = false, wrote = false, up = false;
 	int err = 0;
@@ -411,13 +423,12 @@ static int disk_write(struct tess_sb *s, struct tess_disk *d, u64 off,
 			return any || (wrote && !up) ? 0 : -EIO;
 		if (READ_ONCE(s->expelled))
 			return -EIO;
-		if (waited >= TESS_MEMBER_RETRY_MS) {
+		if (time_after(jiffies, t0 + msecs_to_jiffies(TESS_MEMBER_RETRY_MS))) {
 			pr_err_ratelimited("tessera: disk %u: a copy did not take a write at %llu for %u ms (%d): failing it\n",
-					   d->index, off, waited, err);
+					   d->index, off, jiffies_to_msecs(jiffies - t0), err);
 			return err ? err : -EIO;
 		}
 		msleep(100);
-		waited += 100;
 	}
 }
 
@@ -581,7 +592,7 @@ static int copies_io(struct tess_sb *s, u32 disk, u64 off,
 		}
 		err = fn(s, c[i].disk, c[i].off, arg);
 		if (err && st == TESS_DISK_RECOVERING) {
-			unsigned int waited = 0;
+			unsigned long until = jiffies + msecs_to_jiffies(5000);
 
 			/*
 			 * A copy being repaired takes every write like one that
@@ -593,10 +604,9 @@ static int copies_io(struct tess_sb *s, u32 disk, u64 off,
 			 * reported failing: declared down again, its repair is
 			 * run again.
 			 */
-			while (err && waited < 5000 &&
+			while (err && time_before(jiffies, until) &&
 			       !READ_ONCE(s->expelled)) {
 				msleep(100);
-				waited += 100;
 				st = disk_state(s, c[i].disk);
 				if (st != TESS_DISK_RECOVERING && st != TESS_DISK_UP)
 					break;
