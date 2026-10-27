@@ -217,7 +217,8 @@ pub struct Fs {
     /// Reads of one copy of a unit (`Cache::retry_copy`): copy → unit.
     redirect: alloc::collections::BTreeMap<Loc, Loc>,
     /// Results of a check in progress, kept across its `Need` retries.
-    pub(super) fsck_memo: Option<super::fsck::Memo>,
+    /// Boxed: `Fs` is built on the kernel stack.
+    pub(super) fsck_memo: Option<alloc::boxed::Box<super::fsck::Memo>>,
     /// Offline tools: a disk may be any mirror member, not only the one
     /// the disk table names (the admin chose the device).
     any_member: bool,

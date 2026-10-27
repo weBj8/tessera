@@ -67,6 +67,9 @@ enum Fix {
     FreeInode(u64, DiskInode),
 }
 
+/// Indirect blocks one window of a block map walk reads at most (fsck).
+const REFS_WINDOW: u32 = 64;
+
 /// What a check found so far, kept across its `Need` retries (the disks
 /// do not change: the check runs unmounted everywhere). Each retry used to
 /// walk everything again; with more metadata than the cache holds, the
@@ -82,6 +85,9 @@ pub struct Memo {
     /// its last ones came, and the check never ended).
     dir_partial: BTreeMap<u64, (u64, Vec<super::dir::DirEntryOut>)>,
     refs: BTreeMap<u64, Vec<(tess_format::addr::DiskAddr, u8)>>,
+    /// Block maps walked in part: the logical block to go on from and the
+    /// references so far.
+    refs_partial: BTreeMap<u64, (u64, Vec<(tess_format::addr::DiskAddr, u8)>)>,
     used: BTreeMap<(u32, u32), Vec<u64>>,
     /// The step the last round stopped in (progress reports).
     step: u8,
@@ -330,22 +336,39 @@ impl Fs {
             // them.
             let mut owners: Vec<u64> = inos.keys().copied().collect();
             owners.extend(sys_files(&geo));
-            for &ino in &owners {
+            'owners: for &ino in &owners {
                 if memo.refs.contains_key(&ino) {
                     continue;
                 }
-                if need.0 && self.reads_backlog_full() {
-                    break;
-                }
-                match need.take(self.run(|c| c.block_refs(ino))) {
-                    Ok(Some(l)) => {
-                        memo.refs.insert(ino, l);
+                // A window at a time (a block map larger than the cache),
+                // kept across rounds like a large directory.
+                loop {
+                    if need.0 && self.reads_backlog_full() {
+                        break 'owners;
                     }
-                    Ok(None) => {}
-                    Err(FsError::NeedTok) => return Err(FsError::NeedTok),
-                    Err(e) => r
-                        .problems
-                        .push(format!("inode {ino}: block map unreadable: {e}")),
+                    let from = memo.refs_partial.get(&ino).map_or(0, |p| p.0);
+                    match need.take(self.run(|c| c.block_refs_from(ino, from, REFS_WINDOW))) {
+                        Ok(Some((l, next))) => {
+                            let e = memo.refs_partial.entry(ino).or_insert((0, Vec::new()));
+                            e.1.extend(l);
+                            match next {
+                                Some(n) => e.0 = n,
+                                None => {
+                                    if let Some((_, v)) = memo.refs_partial.remove(&ino) {
+                                        memo.refs.insert(ino, v);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(FsError::NeedTok) => return Err(FsError::NeedTok),
+                        Err(e) => {
+                            r.problems
+                                .push(format!("inode {ino}: block map unreadable: {e}"));
+                            break;
+                        }
+                    }
                 }
             }
             for reg in 0..geo.n_regions {

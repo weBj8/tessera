@@ -4146,3 +4146,30 @@ fn scrub_compares_a_symlink_target_only() {
     assert_eq!(it.len, 4096, "{it:?}");
     assert!(!it.meta, "compared as data: no header to check");
 }
+
+/// fsck walks a block map larger than its cache a window at a time
+/// (release7: a sparse file with thousands of indirect blocks made an
+/// offline check re-read the disk without end).
+#[test]
+fn fsck_finishes_with_a_block_map_larger_than_cache() {
+    let mut d = Disks::new(&[512 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let per = fs.block_size() / 8;
+    // One block in each of 600 level-1 regions: 600 indirect blocks (and
+    // their parents), 37 MiB, more than twice the cache below.
+    let f = create(&mut fs, &mut d, ROOT, "sparse", mode::S_IFREG).unwrap();
+    for k in 0..600u64 {
+        drive(&mut fs, &mut d, |x| x.map(f, k * per, true))
+            .unwrap()
+            .unwrap();
+    }
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    drop(fs);
+    let mut fs = d.mount_cache(id, 0, 16 * MB as usize);
+    d.read_bytes = 0;
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+    assert!(r.blocks >= 1200, "{} blocks", r.blocks);
+    assert!(d.read_bytes < 300 * MB, "{} MiB read", d.read_bytes / MB);
+}

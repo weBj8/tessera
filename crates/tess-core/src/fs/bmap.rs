@@ -85,6 +85,21 @@ fn span(per: u64, level: u8) -> Option<u64> {
     (0..level).try_fold(1u64, |s, _| s.checked_mul(per))
 }
 
+/// References of a window of [`Ctx::block_refs_from`] and where the next
+/// starts.
+type RefsPage = (Vec<(DiskAddr, u8)>, Option<u64>);
+
+/// A window of [`Ctx::block_refs_from`].
+struct RefsWin {
+    from: u64,
+    /// Indirect blocks it may still read.
+    budget: u32,
+    /// Where the next window starts.
+    next: Option<u64>,
+    /// A block it needs was not cached (its read is queued).
+    missing: bool,
+}
+
 /// Blocks of a window of [`Ctx::replica_ptrs`] (logical block, pointer)
 /// and where the next window starts.
 type ReplicaPtrs = (Vec<(u64, BlockPtr)>, Option<u64>);
@@ -881,6 +896,129 @@ impl Ctx<'_> {
             }
         }
         Ok(out)
+    }
+
+    /// [`Ctx::block_refs`] a window at a time (fsck, §15.4): the blocks
+    /// of `ino` from logical block `from` on, reading at most about
+    /// `budget` indirect blocks, and where the next window starts (`None`:
+    /// done). An indirect block is listed by the window its first logical
+    /// block falls in; a window ends only between two children of an
+    /// indirect block (never at a first child), so none is listed twice.
+    /// A tree larger than the cache walked whole re-read every block on
+    /// each try, each read evicting an earlier one (release7: an offline
+    /// check read 34 GiB from one disk in 6 minutes and did not end).
+    pub(crate) fn block_refs_from(
+        &mut self,
+        ino: u64,
+        from: u64,
+        budget: u32,
+    ) -> Result<RefsPage, FsError> {
+        let d = self.inode(ino)?;
+        let mut out = Vec::new();
+        if from == 0 {
+            for (_, a) in d.xattr_blk.replicas() {
+                out.push((*a, 0));
+            }
+        }
+        if d.flags & inode::iflags::INLINE_DATA != 0 {
+            return Ok((out, None));
+        }
+        let per = self.per_ind() as u64;
+        let tail = tail_ptr_count(self.geo.inode_size, d.xattr_len);
+        let top_span = span(per, d.levels).ok_or(FsError::Corrupt)?;
+        let mut w = RefsWin {
+            from,
+            budget,
+            next: None,
+            missing: false,
+        };
+        for i in 0..tail {
+            let first = i as u64 * top_span;
+            if first.saturating_add(top_span) <= from {
+                continue;
+            }
+            let rec = self.rec(ino)?;
+            let p = inode::tail_ptr(rec, d.xattr_len, i)?;
+            if p.is_hole() {
+                continue;
+            }
+            if i > 0 && first > from && w.budget == 0 {
+                w.next = Some(first);
+                break;
+            }
+            self.refs_win(ino, d.generation, &p, d.levels, first, &mut w, &mut out)?;
+            if w.next.is_some() {
+                break;
+            }
+        }
+        if w.missing {
+            return Err(FsError::Need);
+        }
+        Ok((out, w.next))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn refs_win(
+        &mut self,
+        ino: u64,
+        gen_: u32,
+        p: &BlockPtr,
+        level: u8,
+        first: u64,
+        w: &mut RefsWin,
+        out: &mut Vec<(DiskAddr, u8)>,
+    ) -> Result<(), FsError> {
+        if first >= w.from {
+            self.refs_ptr(p, level, out);
+        }
+        if level == 0 {
+            return Ok(());
+        }
+        let per = self.per_ind();
+        let child_span = span(per as u64, level - 1).ok_or(FsError::Corrupt)?;
+        let exp = self.ind_expect(ino, gen_, level, first);
+        w.budget = w.budget.saturating_sub(1);
+        let children = match self.block(p, &exp) {
+            Ok(b) => ind_ptrs(b, per)?,
+            // Every read of the window is queued at once.
+            Err(FsError::Need) => {
+                w.missing = true;
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        for (j, c) in children.iter().enumerate() {
+            let cf = first + j as u64 * child_span;
+            if c.is_hole() || cf.saturating_add(child_span) <= w.from {
+                continue;
+            }
+            // Out of budget: stop before a later child of an indirect
+            // block (one listed already), never before its first.
+            if level > 1 && j > 0 && cf > w.from && w.budget == 0 {
+                w.next = Some(cf);
+                return Ok(());
+            }
+            self.refs_win(ino, gen_, c, level - 1, cf, w, out)?;
+            if w.next.is_some() {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// List the copies of `p` (and a same failure group report).
+    fn refs_ptr(&self, p: &BlockPtr, level: u8, out: &mut Vec<(DiskAddr, u8)>) {
+        for (_, a) in p.replicas() {
+            out.push((*a, level));
+        }
+        let mut fgs: Vec<u32> = Vec::new();
+        for (_, a) in p.replicas() {
+            fgs.push(self.geo.disk(a.disk).map_or(u32::MAX, |d| d.fg));
+        }
+        fgs.sort_unstable();
+        if fgs.windows(2).any(|w| w.first() == w.get(1)) {
+            out.push((p.addr[0], SAME_FG));
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
