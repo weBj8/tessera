@@ -573,7 +573,7 @@ Per file system the server keeps, per key, its holders with their modes and gran
 - A node allocates blocks only from regions whose `AllocRegion` token it holds in `XW`. It starts from a region derived from its node id and moves on when one is full, so nodes allocate from different regions and rarely conflict.
 - Owning a region means the node caches its segments, changes them in memory, journals them in its own commits and writes them home with its commits.
 - Inodes are allocated the same way from `InoRegion` blocks of the inode allocation map, searching from the last inode this node took there; a full region is skipped by its header count.
-- Free space for `statfs` is counted from the maps at mount, and again when the disks that take new blocks change (a disk added, emptied or removed), and kept up to date with the node's own allocations and frees; other nodes' changes are seen when a region is read again. It is not counted again on every return of the barrier token: a repair takes the barrier every few seconds, and recounting read every allocation map block each time.
+- Each node counts free space from the maps at mount, and again when the disks that take new blocks change (a disk added, emptied or removed), and keeps it up to date with its own allocations and frees. This count only seeds the allocation manager (§10.7) and stands in until the manager knows every region. It is not counted again on every return of the barrier token: a repair takes the barrier every few seconds, and recounting read every allocation map block each time.
 
 ### 10.2 Placement
 
@@ -602,6 +602,19 @@ Per file system the server keeps, per key, its holders with their modes and gran
 
 - Data blocks are allocated at writeback. While the file system has more free space than the node has RAM, a buffered write only dirties pages; below that, a write first reserves the blocks it fills (allocating them `UNWRITTEN`), so it gets `ENOSPC` itself instead of failing at writeback.
 - Metadata always has room for the operations that free space (unlink, rmdir, truncate, punch, freeing an orphan): the allocator keeps the last 64 free blocks a node counts for them. They need blocks on a full file system when a snapshot makes them copy a directory, inode or indirect block before changing it.
+
+### 10.7 Allocation manager
+
+As in GPFS, the token server of a file system is also its allocation manager: it keeps an approximate, cluster-wide record of free blocks and used inodes. `statfs`, the `ENOSPC` reserve (§10.6) and the choice of regions use that record, not a node's own count.
+
+- **Reports.** Every 5 s each node sends `AllocReport` (Tok/10). It carries the free full blocks of each alloc map segment it changed and the used inodes of each inode region it changed, as of the transactions it applied. It also carries the segments of a region it found without a block it could take; those counts include blocks freed and not committed yet. A report holds at most 4,096 of each; the rest follows at once.
+- **Who may set a value.** A count is taken only while its sender holds the region's token (`AllocRegion` or `InoRegion`) in a mode other than `NL`. Nobody else can change the region then, so a late report from a node that has lost the region cannot overwrite the count of its next holder.
+- **Seeds.** What the manager does not know is unknown: everything on a new manager after a view change, and the regions that a failed or withdrawn node held in `XW`, whose last changes come back through journal replay and are never reported. The summary then asks the reporter for a *seed*. The reporter sends the per-segment and per-inode-region counts it read from the maps at mount, without tokens. If it was already asked once and sent them, it counts the maps again. A seed fills only unknown values. If a seeder stays silent for 60 s, the next reporter is asked.
+- **Summary.** The reply (`AllocSummary`) gives, for each of the reporter's disks, the free blocks per region, plus the used inodes and whether every count is known. A node adds its own changes not yet counted (reports unanswered, changes since its last report). Once every count is known, that gives:
+  - `statfs` `f_bfree`/`f_bavail` and `f_ffree`;
+  - the reserve: below `RESERVE_BLOCKS` free, only operations that free space may allocate.
+- **Regions.** `alloc_for` first tries regions that the manager counts as having free blocks. It skips regions that the manager counts as full unless this node holds them in `XW` (its cached maps are exact). Only if nothing else has room does it read the skipped regions. On a full file system, an allocation therefore no longer reads, and pins the token of, every region.
+- The record is a statistic. Allocation itself is still decided by the bitmaps under the region token, so a stale count can cost a wasted read or an early `ENOSPC` near full, never a double allocation.
 
 ---
 
@@ -839,7 +852,7 @@ Peers ping every `ping_ms` (default 1 s) while idle, redial a lost peer every `p
 | Service | Operations |
 |---|---|
 | PING (1) | `Hello` (handshake: node id, boot id, epoch, nonce), `Ping`, `Goodbye` |
-| TOK (2) | `TokAcquire`, `TokRelinquish`, `TokReport`, `Plock`, `TokWithdraw` |
+| TOK (2) | `TokAcquire`, `TokRelinquish`, `TokReport`, `Plock`, `TokWithdraw`, `AllocReport` (§10.7) |
 | TOKREV (3) | `TokRevoke` |
 | NSD (6) | `NsdRead`, `NsdWrite`, `NsdFlush`, `NsdInfo` |
 

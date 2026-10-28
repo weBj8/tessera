@@ -78,10 +78,14 @@ void tess_call_done(const struct tess_action *a)
 		c->seq = a->seq;
 		c->size = a->size;
 		if (!c->status && c->buf) {
-			if (a->len == c->buf_len)
+			if (a->len == c->buf_len ||
+			    (c->var_len && a->len <= c->buf_len)) {
 				memcpy(c->buf, a->data, a->len);
-			else
+				if (c->var_len)
+					c->size = a->len;
+			} else {
 				c->status = -EIO;
+			}
 		}
 		complete(&c->done);
 		return;
@@ -111,6 +115,29 @@ int tess_nsd_call_once(u32 server, const u8 nsd_id[16], u32 op, u64 off,
 	err = call_wait(&c);
 	if (!err && size)
 		*size = c.size;
+	return err;
+}
+
+int tess_alloc_report_call(const u8 fs_id[16], const void *rep, size_t rep_len,
+			   void *buf, size_t cap, size_t *len)
+{
+	struct tess_call c;
+	int err;
+
+	call_init(&c, buf, cap);
+	c.var_len = true;
+	mutex_lock(&tm.lock);
+	call_add(&c);
+	err = tess_node_alloc_report(tm.node, c.cookie, fs_id, rep, rep_len);
+	if (err)
+		list_del_init(&c.list);
+	else
+		tess_run_actions();
+	mutex_unlock(&tm.lock);
+	if (!err)
+		err = call_wait(&c);
+	if (!err)
+		*len = c.size;
 	return err;
 }
 

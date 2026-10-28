@@ -19,6 +19,7 @@ use super::dir::check_name;
 use super::geo::{Disk, Geometry, Use, sysino};
 use super::jnl::Journal;
 use super::{Ctx, FsError, ftype_of};
+use tess_proto::msg::AllocReport;
 use tess_proto::types::{Mode, TokenKey};
 
 pub use super::dir::DirEntryOut;
@@ -144,6 +145,8 @@ pub struct StatFs {
     /// for metadata (directories, inodes, allocation maps).
     pub avail_blocks: u64,
     pub files: u64,
+    /// Inodes not in use.
+    pub free_files: u64,
 }
 
 /// Metadata blocks kept back from `avail` (§10.6 `reservedPercent` is not
@@ -153,6 +156,9 @@ const META_RESERVE_BLOCKS: u64 = 16;
 /// Data blocks a writer can fill out of `free`: each needs its share of an
 /// indirect block (a level-1 block maps `ptrs_per_ind` of them; higher
 /// levels are rounded into the reserve).
+/// Most segments (and inode regions) in one allocation report.
+const ALLOC_REPORT_MAX: usize = 4096;
+
 fn avail_blocks(free: u64, bs: usize) -> u64 {
     let per = tess_format::inode::ptrs_per_ind(bs) as u64;
     let n = free.saturating_sub(META_RESERVE_BLOCKS);
@@ -692,7 +698,7 @@ impl Fs {
                     if !matches!(r, Err(FsError::Need)) {
                         self.cache.drop_clean();
                     }
-                    self.alloc.free_blocks = r?;
+                    self.counted(r?);
                     self.free_counted = Some(self.taking_disks());
                 }
                 Stage::Ready | Stage::Recovered => return Ok(()),
@@ -1437,6 +1443,7 @@ impl Fs {
         match r {
             Ok(_) => {
                 let eff = tx.apply(&mut self.cache);
+                self.alloc.mgr.applied(&eff);
                 for (loc, ino, l) in &eff.owners {
                     self.io_owner.insert(*loc, (*ino, *l));
                 }
@@ -3122,6 +3129,14 @@ impl Fs {
 
     pub fn statfs(&self) -> Result<StatFs, FsError> {
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+        // The cluster-wide count of the allocation manager (§10.7), else
+        // this node's. Blocks freed but not committed yet are free at the
+        // next commit (an allocation that needs them commits first).
+        let free = self
+            .alloc
+            .mgr
+            .free_blocks()
+            .unwrap_or(self.alloc.free_blocks + self.alloc.n_quarantined());
         Ok(StatFs {
             block_size: geo.block_size() as u64,
             blocks: geo
@@ -3130,14 +3145,10 @@ impl Fs {
                 .filter(|d| d.status != tess_format::desc::DiskStatus::Removed)
                 .map(|d| d.n_blocks)
                 .sum(),
-            // Blocks freed but not committed yet are free at the next
-            // commit (an allocation that needs them commits first).
-            free_blocks: self.alloc.free_blocks + self.alloc.n_quarantined(),
-            avail_blocks: avail_blocks(
-                self.alloc.free_blocks + self.alloc.n_quarantined(),
-                geo.block_size(),
-            ),
+            free_blocks: free,
+            avail_blocks: avail_blocks(free, geo.block_size()),
             files: geo.max_ino(),
+            free_files: geo.max_ino().saturating_sub(self.alloc.mgr.used_inodes()),
         })
     }
 
@@ -3349,9 +3360,72 @@ impl Fs {
         if !matches!(r, Err(FsError::Need)) {
             self.cache.drop_clean();
         }
-        self.alloc.free_blocks = r?;
+        self.counted(r?);
         self.free_counted = Some(takes);
         Ok(())
+    }
+
+    /// Free space and inodes counted from the maps: this node's count and
+    /// the allocation manager's seed (§10.7).
+    fn counted(&mut self, c: super::alloc::Counted) {
+        self.alloc.free_blocks = c.free;
+        let m = &mut self.alloc.mgr;
+        m.used_local = c.inos.iter().map(|(_, n)| i64::from(*n)).sum();
+        m.seed_segs = c.segs;
+        m.seed_inos = c.inos;
+        m.recount = false;
+    }
+
+    /// The next report to the allocation manager (§10.7): its id (for
+    /// [`Self::alloc_summary`]) and the encoded
+    /// [`tess_proto::msg::AllocReport`]. Sent with every periodic commit;
+    /// may count the maps again first (`Need`: call again).
+    pub fn alloc_report(&mut self) -> Result<(u64, AllocReport), FsError> {
+        self.ready()?;
+        if self.alloc.mgr.recount {
+            let locking = core::mem::replace(&mut self.locks.enabled, false);
+            let r = self.run(|c| c.count_free());
+            self.locks.enabled = locking;
+            if !matches!(r, Err(FsError::Need)) {
+                self.cache.drop_clean();
+            }
+            self.counted(r?);
+        }
+        let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+        let disks = geo
+            .disks
+            .iter()
+            .filter(|d| d.status == tess_format::desc::DiskStatus::Ready)
+            .map(|d| tess_proto::msg::AllocDisk {
+                disk: d.index,
+                pool: d.pool,
+                segs_per_region: u32::try_from(geo.segs_per_region(d)).unwrap_or(u32::MAX),
+            })
+            .collect();
+        let (n_regions, n_ino_regions) = (geo.n_regions, geo.n_ino_regions);
+        let (id, segs, inos, seed) = self.alloc.mgr.take(ALLOC_REPORT_MAX);
+        Ok((
+            id,
+            AllocReport {
+                n_regions,
+                n_ino_regions,
+                disks,
+                segs,
+                inos,
+                seed,
+            },
+        ))
+    }
+
+    /// Whether another allocation report should be sent at once.
+    pub fn alloc_report_due(&self) -> bool {
+        self.alloc.mgr.due(ALLOC_REPORT_MAX)
+    }
+
+    /// The manager's answer to report `id` (`None`: not delivered).
+    pub fn alloc_summary(&mut self, id: u64, sum: Option<tess_proto::msg::AllocSummary>) {
+        let taking: Vec<u32> = self.taking_disks().iter().map(|(d, _)| *d).collect();
+        self.alloc.mgr.done(id, sum, &taking);
     }
 
     /// The disks that take new blocks, as the free space counts them.

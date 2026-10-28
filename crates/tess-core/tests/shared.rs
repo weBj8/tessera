@@ -1489,3 +1489,92 @@ fn metadata_copies_change_while_shared() {
     }
     assert_eq!(c.names(0, dir).len(), 40 + k);
 }
+
+impl Cluster {
+    /// Node `i` reports to the allocation manager `m` (the kernel's
+    /// alloc work, §10.7) until nothing more is due.
+    fn alloc_report(&mut self, i: usize, m: &mut tess_core::allocmgr::AllocMgr) {
+        for _ in 0..32 {
+            let (id, rep) = self.op(i, |f| f.alloc_report()).unwrap();
+            let toks = &self.toks;
+            let sum = m.report(
+                i as u32 + 1,
+                &rep,
+                |k| {
+                    toks.get(k)
+                        .and_then(|h| h.get(&i))
+                        .is_some_and(|m| *m != Mode::Nl)
+                },
+                0,
+            );
+            let f = self.nodes[i].as_mut().unwrap();
+            f.alloc_summary(id, Some(sum));
+            if !f.alloc_report_due() {
+                return;
+            }
+        }
+        panic!("reports of node {i} never end");
+    }
+}
+
+#[test]
+fn free_space_and_inodes_are_counted_cluster_wide() {
+    let mut c = Cluster::new(2);
+    let mut m = tess_core::allocmgr::AllocMgr::new();
+    for i in 0..2 {
+        c.alloc_report(i, &mut m);
+    }
+    let st = |c: &Cluster, i: usize| c.nodes[i].as_ref().unwrap().statfs().unwrap();
+    let (f0, f1) = (st(&c, 0), st(&c, 1));
+    eprintln!("statfs {f0:?}");
+    assert!(f0.free_files > f0.files / 2, "{f0:?}");
+    assert_eq!(f0.free_blocks, f1.free_blocks);
+    assert_eq!(f0.free_files, f1.free_files);
+    // Node 0 creates files and gives one 200 blocks.
+    let n = NewInode {
+        mode: mode::S_IFREG | 0o644,
+        ..NewInode::default()
+    };
+    let mut inos = Vec::new();
+    for j in 0..5 {
+        inos.push(
+            c.op(0, |f| f.create(ROOT, format!("a{j}").as_bytes(), n, now()))
+                .unwrap()
+                .ino,
+        );
+    }
+    c.op(0, |f| f.alloc_range(inos[0], 0, 200)).unwrap();
+    c.op(0, |f| f.sync()).unwrap();
+    // Node 1 sees it once node 0 reported and node 1 heard back.
+    c.alloc_report(0, &mut m);
+    c.alloc_report(1, &mut m);
+    let g1 = st(&c, 1);
+    assert!(
+        g1.free_blocks + 200 <= f1.free_blocks,
+        "{} then {}",
+        f1.free_blocks,
+        g1.free_blocks
+    );
+    assert_eq!(g1.free_files, f1.free_files - 5);
+    assert_eq!(st(&c, 0).free_blocks, g1.free_blocks);
+    // Freed on node 1: node 0 sees the blocks back.
+    for j in 0..5 {
+        c.op(1, |f| {
+            f.unlink(ROOT, format!("a{j}").as_bytes(), false, now())
+        })
+        .unwrap();
+    }
+    // The last closer frees them (here node 1).
+    for ino in &inos {
+        c.op(1, |f| f.free_inode(*ino)).unwrap();
+    }
+    c.op(1, |f| f.sync()).unwrap();
+    c.alloc_report(1, &mut m);
+    c.alloc_report(0, &mut m);
+    let h0 = st(&c, 0);
+    assert_eq!(h0.free_files, f0.free_files);
+    // As counted from the maps.
+    let (_, exact) = c.op(0, |f| f.pool_stats(0)).unwrap();
+    assert_eq!(h0.free_blocks, exact, "{} before", f0.free_blocks);
+    assert_eq!(st(&c, 1).free_blocks, exact);
+}

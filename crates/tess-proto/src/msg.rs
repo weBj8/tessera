@@ -88,6 +88,61 @@ msgs! {
     pub struct TokWithdraw { pub reason: u32 }
 }
 
+// ---- Allocation manager (§10.7) ----------------------------------------
+/// Most segments or inode regions in one [`AllocReport`].
+pub const MAX_ALLOC_ENTRIES: usize = 32_768;
+/// Most disks in an [`AllocReport`] or [`AllocSummary`].
+pub const MAX_ALLOC_DISKS: usize = 4096;
+
+msgs! {
+    /// A disk that takes new blocks, as the reporter's geometry has it:
+    /// its pool and the number of alloc map segments per region.
+    pub struct AllocDisk { pub disk: u32, pub pool: u16, pub segs_per_region: u32 }
+    /// Free full blocks of segment `seg` of `disk` (`region ×
+    /// segs_per_region + k`).
+    pub struct AllocSeg { pub disk: u32, pub seg: u32, pub free: u32 }
+    /// A node's allocation changes, to the file system's allocation
+    /// manager (its token server, `EXT_FS_ID`): the free blocks of the
+    /// segments and the used inodes of the inode regions it changed, as of
+    /// its last commit. Values of a region count only while the sender
+    /// holds its token in `XW`; a `seed` (counted from disk, without
+    /// tokens) only fills what the manager does not know.
+    #[wire(check)]
+    pub struct AllocReport {
+        pub n_regions: u32, pub n_ino_regions: u32,
+        pub disks: Vec<AllocDisk>,
+        pub segs: Vec<AllocSeg>,
+        /// `(inode region, used inodes)`.
+        pub inos: Vec<(u32, u32)>,
+        pub seed: bool,
+    }
+    /// Free blocks of one disk per region (`u64::MAX`: not known).
+    pub struct AllocDiskFree { pub disk: u32, pub regions: Vec<u64> }
+    /// The manager's view, for the reporter's disks: free blocks per disk
+    /// and region, used inodes, whether every count is known, and whether
+    /// the reporter should send a seed.
+    #[wire(check)]
+    pub struct AllocSummary {
+        pub complete: bool, pub want_seed: bool,
+        pub disks: Vec<AllocDiskFree>,
+        pub used_inodes: u64,
+    }
+}
+
+impl AllocReport {
+    pub fn check(&self) -> Result<(), WireError> {
+        at_most(&self.disks, MAX_ALLOC_DISKS)?;
+        at_most(&self.segs, MAX_ALLOC_ENTRIES)?;
+        at_most(&self.inos, MAX_ALLOC_ENTRIES)
+    }
+}
+
+impl AllocSummary {
+    pub fn check(&self) -> Result<(), WireError> {
+        at_most(&self.disks, MAX_ALLOC_DISKS)
+    }
+}
+
 // ---- POSIX byte-range locks (§11.9) -------------------------------------
 /// `Plock.kind` and `PlockReq.op`.
 pub mod plock {

@@ -300,6 +300,8 @@ pub struct tess_statfs {
     /// Free blocks usable for file data (`f_bavail`).
     pub avail_blocks: u64,
     pub files: u64,
+    /// Inodes not in use (`f_ffree`).
+    pub free_files: u64,
 }
 
 fn errno(e: FsError) -> i32 {
@@ -2914,10 +2916,98 @@ pub unsafe extern "C" fn tess_fs_statfs(f: *mut tess_fs, out: *mut tess_statfs) 
             free_blocks: s.free_blocks,
             avail_blocks: s.avail_blocks,
             files: s.files,
+            free_files: s.free_files,
         };
         // SAFETY: caller contract.
         unsafe { put(out, v) }
     })
+}
+
+/// The next report to the allocation manager (§10.7), Wire-encoded
+/// [`tess_proto::msg::AllocReport`] into `out[..cap]`; its id in `id`.
+/// Returns the length, or a negated errno (`TESS_NEED_IO`: call again
+/// after the I/O, under the same rules as other core calls).
+///
+/// # Safety
+/// `f` must be live; `out` writable for `cap` bytes; `id` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_alloc_report(
+    f: *mut tess_fs,
+    out: *mut u8,
+    cap: usize,
+    id: *mut u64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    let x = match f.fs() {
+        Ok(x) => x,
+        Err(e) => return errno(e),
+    };
+    let (rid, rep) = match x.alloc_report() {
+        Ok(v) => v,
+        Err(e) => return errno(e),
+    };
+    let v = match tess_proto::wire::Wire::to_vec(&rep) {
+        Ok(v) if v.len() <= cap && !out.is_null() && i32::try_from(v.len()).is_ok() => v,
+        _ => {
+            x.alloc_summary(rid, None);
+            return TESS_EINVAL;
+        }
+    };
+    // SAFETY: `out` is writable for `cap >= v.len()` bytes.
+    unsafe { core::ptr::copy_nonoverlapping(v.as_ptr(), out, v.len()) };
+    // SAFETY: caller contract.
+    unsafe { put(id, rid) };
+    v.len() as i32
+}
+
+/// The allocation manager's answer to report `id`: the Wire-encoded
+/// [`tess_proto::msg::AllocSummary`] in `data[..len]`, or `data` null
+/// (the report was not delivered).
+///
+/// # Safety
+/// `f` must be live; `data` null or readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_alloc_summary(
+    f: *mut tess_fs,
+    id: u64,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    let x = match f.fs() {
+        Ok(x) => x,
+        Err(e) => return errno(e),
+    };
+    let sum = if data.is_null() {
+        None
+    } else {
+        // SAFETY: caller contract.
+        let b = unsafe { core::slice::from_raw_parts(data, len) };
+        <tess_proto::msg::AllocSummary as tess_proto::wire::Wire>::from_slice(b).ok()
+    };
+    x.alloc_summary(id, sum);
+    0
+}
+
+/// Whether another allocation report should be sent at once (a seed the
+/// manager waits for, or more changes than one report carries).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_alloc_report_due(f: *mut tess_fs) -> u8 {
+    // SAFETY: caller contract.
+    u8::from(
+        unsafe { fs(f) }
+            .and_then(|f| f.fs().ok())
+            .is_some_and(|x| x.alloc_report_due()),
+    )
 }
 
 /// Whether enough metadata is dirty that it should be committed now.

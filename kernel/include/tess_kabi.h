@@ -626,6 +626,10 @@ struct tess_statfs {
    */
   uint64_t avail_blocks;
   uint64_t files;
+  /**
+   * Inodes not in use (`f_ffree`).
+   */
+  uint64_t free_files;
 };
 
 /**
@@ -1691,6 +1695,36 @@ int32_t tess_fs_parent(struct tess_fs *f, uint64_t dir, uint64_t *out);
 int32_t tess_fs_statfs(struct tess_fs *f, struct tess_statfs *out);
 
 /**
+ * The next report to the allocation manager (§10.7), Wire-encoded
+ * [`tess_proto::msg::AllocReport`] into `out[..cap]`; its id in `id`.
+ * Returns the length, or a negated errno (`TESS_NEED_IO`: call again
+ * after the I/O, under the same rules as other core calls).
+ *
+ * # Safety
+ * `f` must be live; `out` writable for `cap` bytes; `id` writable.
+ */
+int32_t tess_fs_alloc_report(struct tess_fs *f, uint8_t *out, size_t cap, uint64_t *id);
+
+/**
+ * The allocation manager's answer to report `id`: the Wire-encoded
+ * [`tess_proto::msg::AllocSummary`] in `data[..len]`, or `data` null
+ * (the report was not delivered).
+ *
+ * # Safety
+ * `f` must be live; `data` null or readable for `len` bytes.
+ */
+int32_t tess_fs_alloc_summary(struct tess_fs *f, uint64_t id, const uint8_t *data, size_t len);
+
+/**
+ * Whether another allocation report should be sent at once (a seed the
+ * manager waits for, or more changes than one report carries).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint8_t tess_fs_alloc_report_due(struct tess_fs *f);
+
+/**
  * Whether enough metadata is dirty that it should be committed now.
  *
  * # Safety
@@ -2692,6 +2726,21 @@ void tess_node_tok_revoke_refuse(struct tess_node *n, uint32_t from, uint64_t xi
  * `n` must be live; `fs_id` readable for 16 bytes.
  */
 int32_t tess_node_tok_withdraw(struct tess_node *n, const uint8_t *fs_id);
+
+/**
+ * Send a Wire-encoded [`tess_proto::msg::AllocReport`] to the allocation
+ * manager of `fs_id` (its token server, §10.7); finishes with a
+ * `TESS_ACT_NSD_DONE` for `cookie` whose data is the Wire-encoded
+ * [`tess_proto::msg::AllocSummary`].
+ *
+ * # Safety
+ * `n` must be live; `fs_id` readable for 16 bytes; `blob` for `len`.
+ */
+int32_t tess_node_alloc_report(struct tess_node *n,
+                               uint64_t cookie,
+                               const uint8_t *fs_id,
+                               const uint8_t *blob,
+                               size_t len);
 
 /**
  * Whether the token server took the withdraw of `fs_id`; with `forget`,

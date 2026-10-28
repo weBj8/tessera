@@ -71,6 +71,58 @@ static void tess_sync_work(struct work_struct *w)
 		queue_delayed_work(tm.wq, &s->sync_work, TESS_SYNC_INTERVAL);
 }
 
+/* Buffers of an allocation report and of the manager's summary. */
+#define TESS_ALLOC_REP_MAX (256 << 10)
+#define TESS_ALLOC_SUM_MAX (1 << 20)
+/* Reports sent back to back at most (seed pages, a backlog). */
+#define TESS_ALLOC_ROUNDS 16
+
+/*
+ * Report this node's allocation changes to the allocation manager (the
+ * token server, §10.7) and take its cluster-wide counts: statfs, the
+ * ENOSPC reserve and the regions worth reading come from them. Not under
+ * the mount lock while the call waits.
+ */
+static void tess_alloc_work(struct work_struct *w)
+{
+	struct tess_sb *s = container_of(to_delayed_work(w), struct tess_sb,
+					 alloc_work);
+	int i;
+
+	if (!s->alloc_rep)
+		s->alloc_rep = kvmalloc(TESS_ALLOC_REP_MAX, GFP_KERNEL);
+	if (!s->alloc_sum)
+		s->alloc_sum = kvmalloc(TESS_ALLOC_SUM_MAX, GFP_KERNEL);
+	for (i = 0; s->alloc_rep && s->alloc_sum && i < TESS_ALLOC_ROUNDS; i++) {
+		size_t len = 0;
+		bool again;
+		u64 id = 0;
+		int n, err;
+
+		if (!READ_ONCE(s->mounted) || READ_ONCE(s->expelled) ||
+		    READ_ONCE(s->withdrawn))
+			break;
+		tess_lock(s);
+		n = TESS_RUN(s, tess_fs_alloc_report(s->fs, s->alloc_rep,
+						     TESS_ALLOC_REP_MAX, &id));
+		tess_unlock(s);
+		if (n <= 0)
+			break;
+		err = tess_alloc_report_call(s->fs_id, s->alloc_rep, n,
+					     s->alloc_sum, TESS_ALLOC_SUM_MAX,
+					     &len);
+		tess_lock(s);
+		tess_fs_alloc_summary(s->fs, id, err ? NULL : s->alloc_sum,
+				      len);
+		again = tess_fs_alloc_report_due(s->fs);
+		tess_unlock(s);
+		if (err || !again)
+			break;
+	}
+	if (READ_ONCE(s->mounted))
+		queue_delayed_work(tm.wq, &s->alloc_work, TESS_SYNC_INTERVAL);
+}
+
 static int tess_sync_fs(struct super_block *sb, int wait)
 {
 	struct tess_sb *s = TESS_SB(sb);
@@ -100,7 +152,7 @@ static int tess_statfs(struct dentry *d, struct kstatfs *buf)
 	buf->f_bfree = st.free_blocks;
 	buf->f_bavail = st.avail_blocks;
 	buf->f_files = st.files;
-	buf->f_ffree = 0;
+	buf->f_ffree = st.free_files;
 	buf->f_namelen = 255;
 	return 0;
 }
@@ -121,6 +173,8 @@ static void tess_sb_free(struct tess_sb *s)
 	tess_disks_close(s);
 	tess_fs_free(s->fs);
 	tess_bufs_free(s);
+	kvfree(s->alloc_rep);
+	kvfree(s->alloc_sum);
 	kfree(s->name);
 	kfree(s);
 }
@@ -167,6 +221,7 @@ static void tess_put_super(struct super_block *sb)
 
 	WRITE_ONCE(s->mounted, false);
 	cancel_delayed_work_sync(&s->sync_work);
+	cancel_delayed_work_sync(&s->alloc_work);
 	cancel_delayed_work_sync(&s->withdraw_work);
 	/* Prefetch reads hold folios of evicted inodes no longer, but may
 	 * still be finishing. */
@@ -384,6 +439,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	mutex_init(&s->lock);
 	spin_lock_init(&s->bufs_lock);
 	INIT_DELAYED_WORK(&s->sync_work, tess_sync_work);
+	INIT_DELAYED_WORK(&s->alloc_work, tess_alloc_work);
 	s->wr_epoch = 1;	/* the core's first write epoch */
 	INIT_DELAYED_WORK(&s->withdraw_work, tess_withdraw_work);
 	INIT_LIST_HEAD(&s->list);
@@ -471,6 +527,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	 * only (the core has verified the labels). */
 	WRITE_ONCE(s->mounted_once, true);
 	queue_delayed_work(tm.wq, &s->sync_work, TESS_SYNC_INTERVAL);
+	queue_delayed_work(tm.wq, &s->alloc_work, 0);
 	tess_reclaim_orphans(s);
 	tess_finish_shifts(s);
 	pr_info("tessera: mounted %s, block size %llu, %u disks\n", fc->source,
@@ -592,6 +649,7 @@ static void tess_kill_sb(struct super_block *sb)
 	if (s) {
 		WRITE_ONCE(s->mounted, false);
 		cancel_delayed_work_sync(&s->sync_work);
+		cancel_delayed_work_sync(&s->alloc_work);
 		cancel_delayed_work_sync(&s->withdraw_work);
 		tess_sb_free(s);
 	}

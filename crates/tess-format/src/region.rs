@@ -128,6 +128,12 @@ impl<'a> SegmentRef<'a> {
         self.info
     }
 
+    /// Fully free blocks, from the header counter (checked against the
+    /// bitmap when the block was read, kept up to date by every change).
+    pub fn free_full(&self) -> u32 {
+        decode_info(self.p).map_or(0, |(_, ff, _)| ff)
+    }
+
     fn bitmap(&self) -> &[u8] {
         self.p
             .get(PHDR..PHDR + self.info.bitmap_bytes())

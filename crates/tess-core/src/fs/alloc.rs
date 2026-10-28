@@ -21,6 +21,14 @@ use super::{Ctx, FsError};
 /// node counts them.
 pub const RESERVE_BLOCKS: u64 = 64;
 
+/// What [`Ctx::count_free`] counted.
+#[derive(Debug, Default)]
+pub struct Counted {
+    pub free: u64,
+    pub segs: Vec<tess_proto::msg::AllocSeg>,
+    pub inos: Vec<(u32, u32)>,
+}
+
 /// Saved allocation cursors.
 pub struct Cursor {
     next_region: usize,
@@ -68,6 +76,230 @@ pub struct AllocState {
     /// Segment lookups deferred to the top of the stack. Boxed: `Fs` is
     /// built on the kernel stack.
     pub seg_wait: alloc::boxed::Box<SegWait>,
+    /// Cluster-wide counts of the allocation manager (§10.7). Boxed: `Fs`
+    /// is built on the kernel stack.
+    pub mgr: alloc::boxed::Box<MgrState>,
+}
+
+/// A report sent and not answered yet.
+#[derive(Debug, Default)]
+pub struct Inflight {
+    segs: BTreeMap<(u32, u32), u32>,
+    inos: BTreeMap<u32, u32>,
+    seed: bool,
+    delta_blocks: i64,
+    delta_inodes: i64,
+}
+
+/// The manager's last summary.
+#[derive(Debug, Default)]
+pub struct MgrView {
+    /// Free blocks per disk and region (`u64::MAX`: not known).
+    pub regions: BTreeMap<u32, Vec<u64>>,
+    /// Free blocks of the disks that take blocks, if every count is known.
+    pub base_free: Option<u64>,
+    /// Used inodes, if every count is known.
+    pub used_inodes: Option<u64>,
+}
+
+/// This node's side of the allocation manager (§10.7): what it changed
+/// since its last report, its reports in flight, the manager's last
+/// summary.
+#[derive(Debug, Default)]
+pub struct MgrState {
+    /// Free full blocks of the segments `(disk, seg)` changed since the
+    /// last report (`seg` = `region × segs_per_region + k`).
+    pub segs: BTreeMap<(u32, u32), u32>,
+    /// Used inodes of the inode regions changed since the last report.
+    pub inos: BTreeMap<u32, u32>,
+    /// Blocks freed minus blocks allocated since the last report.
+    pub delta_blocks: i64,
+    /// Inodes allocated minus inodes freed since the last report.
+    pub delta_inodes: i64,
+    pub inflight: BTreeMap<u64, Inflight>,
+    next_id: u64,
+    /// Counts read from disk, sent if the manager asks for a seed.
+    pub seed_segs: Vec<tess_proto::msg::AllocSeg>,
+    pub seed_inos: Vec<(u32, u32)>,
+    /// The manager asked for a seed.
+    pub want_seed: bool,
+    /// ... and there is none: count the maps again.
+    pub recount: bool,
+    pub view: Option<MgrView>,
+    /// Used inodes as this node counts them (mount count and its own
+    /// changes): `statfs` until the manager knows them.
+    pub used_local: i64,
+}
+
+impl MgrState {
+    /// A committed transaction's changes.
+    pub fn applied(&mut self, eff: &super::cache::Effects) {
+        for (k, v) in &eff.seg_free {
+            self.segs.insert(*k, *v);
+        }
+        for (k, v) in &eff.ino_used {
+            self.inos.insert(*k, *v);
+        }
+        let freed = eff.freed.len() as i64;
+        self.delta_blocks += freed - eff.allocated as i64;
+        self.delta_inodes += eff.ino_delta;
+        self.used_local += eff.ino_delta;
+    }
+
+    /// Take the next report's entries: a seed page if the manager asked
+    /// for one and it is counted, else the changes (at most `max` of
+    /// each). Returns `(id, segs, inos, seed)`.
+    pub fn take(
+        &mut self,
+        max: usize,
+    ) -> (u64, Vec<tess_proto::msg::AllocSeg>, Vec<(u32, u32)>, bool) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut f = Inflight::default();
+        let (segs, inos) =
+            if self.want_seed && !(self.seed_segs.is_empty() && self.seed_inos.is_empty()) {
+                f.seed = true;
+                let ns = self.seed_segs.len().min(max);
+                let ni = self.seed_inos.len().min(max);
+                let segs: Vec<_> = self.seed_segs.drain(..ns).collect();
+                let inos: Vec<_> = self.seed_inos.drain(..ni).collect();
+                for s in &segs {
+                    f.segs.insert((s.disk, s.seg), s.free);
+                }
+                for (r, u) in &inos {
+                    f.inos.insert(*r, *u);
+                }
+                (segs, inos)
+            } else {
+                while f.segs.len() < max {
+                    let Some((k, v)) = self.segs.pop_first() else {
+                        break;
+                    };
+                    f.segs.insert(k, v);
+                }
+                while f.inos.len() < max {
+                    let Some((k, v)) = self.inos.pop_first() else {
+                        break;
+                    };
+                    f.inos.insert(k, v);
+                }
+                f.delta_blocks = core::mem::take(&mut self.delta_blocks);
+                f.delta_inodes = core::mem::take(&mut self.delta_inodes);
+                let segs = f
+                    .segs
+                    .iter()
+                    .map(|((disk, seg), free)| tess_proto::msg::AllocSeg {
+                        disk: *disk,
+                        seg: *seg,
+                        free: *free,
+                    })
+                    .collect();
+                let inos = f.inos.iter().map(|(r, u)| (*r, *u)).collect();
+                (segs, inos)
+            };
+        let seed = f.seed;
+        self.inflight.insert(id, f);
+        (id, segs, inos, seed)
+    }
+
+    /// The answer to report `id`: the manager's summary, or `None` (not
+    /// delivered: its entries are sent again unless newer ones are).
+    /// `taking` are the disks that take new blocks.
+    pub fn done(&mut self, id: u64, sum: Option<tess_proto::msg::AllocSummary>, taking: &[u32]) {
+        let f = self.inflight.remove(&id);
+        let Some(sum) = sum else {
+            if let Some(f) = f {
+                if f.seed {
+                    for ((disk, seg), free) in f.segs {
+                        self.seed_segs
+                            .push(tess_proto::msg::AllocSeg { disk, seg, free });
+                    }
+                    self.seed_inos.extend(f.inos);
+                } else {
+                    for (k, v) in f.segs {
+                        self.segs.entry(k).or_insert(v);
+                    }
+                    for (k, v) in f.inos {
+                        self.inos.entry(k).or_insert(v);
+                    }
+                    self.delta_blocks += f.delta_blocks;
+                    self.delta_inodes += f.delta_inodes;
+                }
+            }
+            return;
+        };
+        let mut v = MgrView::default();
+        for d in sum.disks {
+            v.regions.insert(d.disk, d.regions);
+        }
+        if sum.complete {
+            let mut base = Some(0u64);
+            for d in taking {
+                base = match (base, v.regions.get(d)) {
+                    (Some(b), Some(r)) if !r.contains(&u64::MAX) => {
+                        Some(b.saturating_add(r.iter().sum::<u64>()))
+                    }
+                    _ => None,
+                };
+            }
+            v.base_free = base;
+            v.used_inodes = Some(sum.used_inodes);
+        }
+        self.view = Some(v);
+        self.want_seed = sum.want_seed;
+        if !sum.want_seed {
+            self.seed_segs = Vec::new();
+            self.seed_inos = Vec::new();
+            self.recount = false;
+        } else if self.seed_segs.is_empty()
+            && self.seed_inos.is_empty()
+            && !f.is_some_and(|f| f.seed)
+        {
+            // Asked again after the seed was sent: what it lacks was lost
+            // since (a failed node's regions). Count again.
+            self.recount = true;
+        }
+    }
+
+    /// Whether another report should follow at once: a seed the manager
+    /// waits for, or more changes than one report carries.
+    pub fn due(&self, max: usize) -> bool {
+        (self.want_seed
+            && (self.recount || !(self.seed_segs.is_empty() && self.seed_inos.is_empty())))
+            || self.segs.len() > max
+            || self.inos.len() > max
+    }
+
+    fn deltas(&self) -> (i64, i64) {
+        let b = self.inflight.values().map(|f| f.delta_blocks).sum::<i64>() + self.delta_blocks;
+        let i = self.inflight.values().map(|f| f.delta_inodes).sum::<i64>() + self.delta_inodes;
+        (b, i)
+    }
+
+    /// Free blocks of the file system: the manager's count and this
+    /// node's changes it has not counted yet. `None` until it knows all.
+    pub fn free_blocks(&self) -> Option<u64> {
+        let base = self.view.as_ref()?.base_free?;
+        Some((base as i64).saturating_add(self.deltas().0).max(0) as u64)
+    }
+
+    /// Used inodes of the file system (the manager's, else this node's
+    /// count).
+    pub fn used_inodes(&self) -> u64 {
+        match self.view.as_ref().and_then(|v| v.used_inodes) {
+            Some(u) => (u as i64).saturating_add(self.deltas().1).max(0) as u64,
+            None => self.used_local.max(0) as u64,
+        }
+    }
+
+    /// Whether the manager counts no free block in region `r` of `disk`.
+    pub fn known_full(&self, disk: u32, r: u32) -> bool {
+        self.view
+            .as_ref()
+            .and_then(|v| v.regions.get(&disk))
+            .and_then(|x| x.get(r as usize))
+            == Some(&0)
+    }
 }
 
 /// Segments an operation needed that [`AllocState::segs`] did not have
@@ -133,6 +365,12 @@ impl AllocState {
         self.free_blocks = self.free_blocks.saturating_sub(n);
     }
 
+    /// Free blocks for the reserve (§10.6): the cluster-wide count when the
+    /// allocation manager knows it (§10.7), else this node's.
+    pub fn free_estimate(&self) -> u64 {
+        self.mgr.free_blocks().unwrap_or(self.free_blocks)
+    }
+
     /// The journal holding the frees is durable: blocks become reusable.
     /// Returns them.
     /// Freed blocks waiting for the next commit.
@@ -182,6 +420,15 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// Segment `k` of region `r` of disk `d` now has `free` free full
+    /// blocks (reported to the allocation manager, §10.7).
+    fn seg_changed(&mut self, d: &super::geo::Disk, r: u32, k: u64, free: u32) {
+        let spr = self.geo.segs_per_region(d);
+        if let Ok(seg) = u32::try_from(u64::from(r) * spr + k) {
+            self.tx.x().seg_free.push(((d.index, seg), free));
+        }
+    }
+
     /// Address of alloc map segment `k` of `(region, disk)`.
     fn segment(
         &mut self,
@@ -224,7 +471,7 @@ impl Ctx<'_> {
     /// filled by writes can still delete and truncate (a snapshot's
     /// copy-on-write of the indirect blocks they change needs blocks).
     pub fn alloc_for(&mut self, u: Use) -> Result<DiskAddr, FsError> {
-        if !self.alloc.freeing && self.alloc.free_blocks <= RESERVE_BLOCKS {
+        if !self.alloc.freeing && self.alloc.free_estimate() <= RESERVE_BLOCKS {
             return Err(FsError::NoSpace);
         }
         let nr = self.alloc.regions.len();
@@ -237,20 +484,50 @@ impl Ctx<'_> {
             .map(|d| d.index)
             .collect();
         let nd = disks.len();
-        for i in 0..nr {
-            let ri = (self.alloc.next_region + i) % nr;
-            let r = *self.alloc.regions.get(ri).ok_or(FsError::Corrupt)?;
-            for j in 0..nd {
-                let di = (self.alloc.next_disk + j) % nd;
-                let disk = *disks.get(di).ok_or(FsError::Corrupt)?;
-                if let Some(b) = self.alloc_in(r, disk)? {
-                    self.alloc.next_region = ri;
-                    self.alloc.next_disk = (di + 1) % nd;
-                    return Ok(self.geo.block_addr(disk, b));
+        // First the regions the allocation manager counts free blocks in
+        // (§10.7), then, if none had any, the others (its counts lag).
+        let mut skipped = false;
+        for pass in 0..2 {
+            if pass == 1 && !skipped {
+                break;
+            }
+            for i in 0..nr {
+                let ri = (self.alloc.next_region + i) % nr;
+                let r = *self.alloc.regions.get(ri).ok_or(FsError::Corrupt)?;
+                for j in 0..nd {
+                    let di = (self.alloc.next_disk + j) % nd;
+                    let disk = *disks.get(di).ok_or(FsError::Corrupt)?;
+                    let full = self.known_full(r, disk);
+                    skipped |= full;
+                    if full != (pass == 1) {
+                        continue;
+                    }
+                    if let Some(b) = self.alloc_in(r, disk)? {
+                        self.alloc.next_region = ri;
+                        self.alloc.next_disk = (di + 1) % nd;
+                        return Ok(self.geo.block_addr(disk, b));
+                    }
                 }
             }
         }
         Err(FsError::NoSpace)
+    }
+
+    /// Whether region `r` of `disk` is not worth reading for a free block:
+    /// the allocation manager counts none there (§10.7), and this node
+    /// does not own the region (whose maps it has cached, exact).
+    fn known_full(&self, r: u32, disk: u32) -> bool {
+        if !self.alloc.mgr.known_full(disk, r) {
+            return false;
+        }
+        let Ok(d) = self.geo.disk(disk) else {
+            return false;
+        };
+        let key = tess_proto::types::TokenKey::AllocRegion {
+            pool: d.pool,
+            region: r,
+        };
+        !self.locks.enabled || self.locks.held.get(&key) != Some(&tess_proto::types::Mode::Xw)
     }
 
     /// A block for `u` with `n` copies (§12): the first striped as
@@ -330,11 +607,22 @@ impl Ctx<'_> {
             return Err(FsError::Inval);
         }
         let nr = self.alloc.regions.len();
-        for i in 0..nr {
-            let ri = (self.alloc.next_region + i) % nr;
-            let r = *self.alloc.regions.get(ri).ok_or(FsError::Corrupt)?;
-            if let Some(b) = self.alloc_in(r, disk)? {
-                return Ok(self.geo.block_addr(disk, b));
+        let mut skipped = false;
+        for pass in 0..2 {
+            if pass == 1 && !skipped {
+                break;
+            }
+            for i in 0..nr {
+                let ri = (self.alloc.next_region + i) % nr;
+                let r = *self.alloc.regions.get(ri).ok_or(FsError::Corrupt)?;
+                let full = self.known_full(r, disk);
+                skipped |= full;
+                if full != (pass == 1) {
+                    continue;
+                }
+                if let Some(b) = self.alloc_in(r, disk)? {
+                    return Ok(self.geo.block_addr(disk, b));
+                }
             }
         }
         Err(FsError::NoSpace)
@@ -345,6 +633,10 @@ impl Ctx<'_> {
         let (first, end) = self.geo.region_blocks(&d, r);
         let cap = self.geo.seg_capacity();
         let hint = self.alloc.hint.get(&(r, disk)).copied().unwrap_or(first);
+        // Free full blocks of the segments read: if the region has none
+        // the node can take, they are reported (§10.7; they count blocks
+        // freed and not committed yet).
+        let mut seen = Vec::new();
         // Two passes: from the hint to the end, then from the start.
         for (lo, hi) in [(hint.max(first), end), (first, hint.min(end))] {
             let mut k = (lo - first) / cap;
@@ -361,6 +653,7 @@ impl Ctx<'_> {
                     .get(tess_format::block::payload_range(bs)?)
                     .ok_or(FsError::Corrupt)?;
                 let seg = SegmentRef::new(pl)?;
+                seen.push((k, seg.free_full()));
                 let n = u64::from(seg.info().n_blocks);
                 let start = lo.saturating_sub(seg_first);
                 let stop = (hi - seg_first).min(n);
@@ -371,15 +664,23 @@ impl Ctx<'_> {
                 });
                 if let Some(b) = found {
                     let s = self.geo.subs_per_block();
-                    self.block_mut(&a, &exp, |pl| {
-                        Segment::new(pl)?.set_range(b as u32, 0, s, true, false)?;
-                        Ok(())
+                    let ff = self.block_mut(&a, &exp, |pl| {
+                        let mut g = Segment::new(pl)?;
+                        g.set_range(b as u32, 0, s, true, false)?;
+                        Ok(g.as_ref().free_full())
                     })?;
+                    self.seg_changed(&d, r, k, ff);
                     self.alloc.hint.insert((r, disk), seg_first + b + 1);
                     self.tx.allocated += 1;
                     return Ok(Some(seg_first + b));
                 }
                 k += 1;
+            }
+        }
+        let spr = self.geo.segs_per_region(&d);
+        for (k, free) in seen {
+            if let Ok(seg) = u32::try_from(u64::from(r) * spr + k) {
+                self.alloc.mgr.segs.insert((disk, seg), free);
             }
         }
         Ok(None)
@@ -395,10 +696,12 @@ impl Ctx<'_> {
         let rel = block - first;
         let (sa, exp) = self.segment(r, a.disk, rel / cap)?;
         let s = self.geo.subs_per_block();
-        self.block_mut(&sa, &exp, |pl| {
-            Segment::new(pl)?.set_range((rel % cap) as u32, 0, s, false, false)?;
-            Ok(())
+        let ff = self.block_mut(&sa, &exp, |pl| {
+            let mut g = Segment::new(pl)?;
+            g.set_range((rel % cap) as u32, 0, s, false, false)?;
+            Ok(g.as_ref().free_full())
         })?;
+        self.seg_changed(&d, r, rel / cap, ff);
         self.tx.freed.push((a.disk, block));
         Ok(())
     }
@@ -488,11 +791,14 @@ impl Ctx<'_> {
                 .find_free(hint)
                 .or_else(|| map.find_free(base).filter(|i| *i < hint));
             if let Some(ino) = found {
-                self.block_mut(
-                    &a,
-                    &exp,
-                    |pl| Ok(InoMap::new(pl)?.set(ino, InoState::Used)?),
-                )?;
+                let used = self.block_mut(&a, &exp, |pl| {
+                    let mut m = InoMap::new(pl)?;
+                    m.set(ino, InoState::Used)?;
+                    Ok(m.as_ref().n_used())
+                })?;
+                let x = self.tx.x();
+                x.ino_used.push((r, used));
+                x.ino_delta += 1;
                 self.alloc.ino_hint.insert(r, ino + 1);
                 return Ok(ino);
             }
@@ -503,11 +809,15 @@ impl Ctx<'_> {
     pub fn free_ino(&mut self, ino: u64) -> Result<(), FsError> {
         let r = self.geo.ino_region(ino)?;
         let (a, exp) = self.ino_map(r)?;
-        self.block_mut(
-            &a,
-            &exp,
-            |pl| Ok(InoMap::new(pl)?.set(ino, InoState::Free)?),
-        )
+        let used = self.block_mut(&a, &exp, |pl| {
+            let mut m = InoMap::new(pl)?;
+            m.set(ino, InoState::Free)?;
+            Ok(m.as_ref().n_used())
+        })?;
+        let x = self.tx.x();
+        x.ino_used.push((r, used));
+        x.ino_delta -= 1;
+        Ok(())
     }
 
     /// Count free blocks of one disk.
@@ -537,10 +847,13 @@ impl Ctx<'_> {
         Ok(free)
     }
 
-    /// Count free blocks in every segment (mount-time statistics).
-    /// Free blocks of the disks that take new blocks (`Ready`).
-    pub fn count_free(&mut self) -> Result<u64, FsError> {
-        let mut free = 0;
+    /// Count free blocks in every segment (mount-time statistics) of the
+    /// disks that take new blocks (`Ready`), and used inodes in every
+    /// inode region. Returns the free blocks and the counts per segment
+    /// and inode region, a seed for the allocation manager (§10.7; slots
+    /// past a region's last segment count 0).
+    pub fn count_free(&mut self) -> Result<Counted, FsError> {
+        let mut c = Counted::default();
         let disks: Vec<_> = self
             .geo
             .disks
@@ -549,29 +862,55 @@ impl Ctx<'_> {
             .copied()
             .collect();
         let mut need = false;
+        let cap = self.geo.seg_capacity();
         for r in 0..self.geo.n_regions {
             for d in &disks {
                 let (first, end) = self.geo.region_blocks(d, r);
-                let cap = self.geo.seg_capacity();
-                let mut k = 0;
-                while first + k * cap < end {
+                let spr = self.geo.segs_per_region(d);
+                for k in 0..spr {
+                    let seg =
+                        u32::try_from(u64::from(r) * spr + k).map_err(|_| FsError::Corrupt)?;
+                    if first + k * cap >= end {
+                        c.segs.push(tess_proto::msg::AllocSeg {
+                            disk: d.index,
+                            seg,
+                            free: 0,
+                        });
+                        continue;
+                    }
                     // Queue all segment reads before failing.
                     match self.segment(r, d.index, k).and_then(|(a, exp)| {
                         let pl = self.block(&a, &exp)?;
-                        Ok(u64::from(SegmentRef::new(pl)?.count_free().0))
+                        Ok(SegmentRef::new(pl)?.count_free().0)
                     }) {
-                        Ok(n) => free += n,
+                        Ok(n) => {
+                            c.free += u64::from(n);
+                            c.segs.push(tess_proto::msg::AllocSeg {
+                                disk: d.index,
+                                seg,
+                                free: n,
+                            });
+                        }
                         Err(FsError::Need) => need = true,
                         Err(e) => return Err(e),
                     }
-                    k += 1;
                 }
+            }
+        }
+        for r in 0..self.geo.n_ino_regions {
+            match self.ino_map(r).and_then(|(a, exp)| {
+                let pl = self.block(&a, &exp)?;
+                Ok(InoMapRef::open(pl)?.n_used())
+            }) {
+                Ok(n) => c.inos.push((r, n)),
+                Err(FsError::Need) => need = true,
+                Err(e) => return Err(e),
             }
         }
         if need {
             return Err(FsError::Need);
         }
-        Ok(free)
+        Ok(c)
     }
 
     /// Physical blocks of `(region, disk)` marked used in the alloc map
@@ -609,10 +948,12 @@ impl Ctx<'_> {
         let rel = block - first;
         let (sa, exp) = self.segment(r, a.disk, rel / cap)?;
         let s = self.geo.subs_per_block();
-        self.block_mut(&sa, &exp, |pl| {
-            Segment::new(pl)?.set_range((rel % cap) as u32, 0, s, true, false)?;
-            Ok(())
+        let ff = self.block_mut(&sa, &exp, |pl| {
+            let mut g = Segment::new(pl)?;
+            g.set_range((rel % cap) as u32, 0, s, true, false)?;
+            Ok(g.as_ref().free_full())
         })?;
+        self.seg_changed(&d, r, rel / cap, ff);
         Ok(())
     }
 

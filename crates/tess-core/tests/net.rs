@@ -1164,4 +1164,76 @@ mod svc {
         let t = c.net.nodes[1].plock_table(&FS).unwrap();
         assert!(t.is_empty(), "{:?}", t.on(42));
     }
+
+    impl Cluster {
+        /// An allocation report from node `i` to the manager on node 1.
+        fn alloc_report(
+            &mut self,
+            i: usize,
+            segs: &[(u32, u32)],
+            seed: bool,
+        ) -> tess_proto::msg::AllocSummary {
+            use tess_proto::msg::{AllocDisk, AllocReport, AllocSeg, AllocSummary};
+            let r = AllocReport {
+                n_regions: 2,
+                n_ino_regions: 1,
+                disks: vec![AllocDisk {
+                    disk: 1,
+                    pool: 0,
+                    segs_per_region: 1,
+                }],
+                segs: segs
+                    .iter()
+                    .map(|(seg, free)| AllocSeg {
+                        disk: 1,
+                        seg: *seg,
+                        free: *free,
+                    })
+                    .collect(),
+                inos: if seed { vec![(0, 4)] } else { Vec::new() },
+                seed,
+            };
+            self.net.nodes[i].alloc_report(Some(9), 1, FS, r);
+            let out = self.settle(i);
+            let [
+                Out::NsdDone {
+                    cookie: 9,
+                    status: TessErr::Ok,
+                    data,
+                    ..
+                },
+            ] = out.as_slice()
+            else {
+                panic!("{out:?}");
+            };
+            AllocSummary::from_slice(data).unwrap()
+        }
+    }
+
+    /// The allocation manager (§10.7) answers reports with the cluster's
+    /// counts; only a holder of a region's token changes its count.
+    #[test]
+    fn allocation_reports_reach_the_manager() {
+        let mut c = Cluster::new();
+        let s = c.alloc_report(1, &[], false);
+        assert!(s.want_seed && !s.complete);
+        let s = c.alloc_report(1, &[(0, 10), (1, 20)], true);
+        assert!(s.complete && !s.want_seed);
+        assert_eq!(s.disks[0].regions, vec![10, 20]);
+        assert_eq!(s.used_inodes, 4);
+        // Node 3 holds nothing: its count of region 0 is not taken.
+        let s = c.alloc_report(2, &[(0, 0)], false);
+        assert_eq!(s.disks[0].regions, vec![10, 20]);
+        let key = TokenKey::AllocRegion { pool: 0, region: 0 };
+        c.net.nodes[2].tok_acquire(7, 1, FS, key, Mode::Xw);
+        assert!(matches!(
+            c.settle(2).as_slice(),
+            [Out::TokDone {
+                status: TessErr::Ok,
+                ..
+            }]
+        ));
+        let s = c.alloc_report(2, &[(0, 3)], false);
+        assert_eq!(s.disks[0].regions, vec![3, 20]);
+    }
 }

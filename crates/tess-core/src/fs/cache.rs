@@ -787,6 +787,12 @@ pub struct Effects {
     pub allocated: u64,
     pub owners: Vec<(Loc, u64, u64)>,
     pub short: Vec<u64>,
+    /// Free full blocks of the alloc map segments changed `((disk, seg),
+    /// free)`, used inodes of the inode regions changed, inodes allocated
+    /// minus freed (§10.7).
+    pub seg_free: Vec<((u32, u32), u32)>,
+    pub ino_used: Vec<(u32, u32)>,
+    pub ino_delta: i64,
 }
 
 /// Changes made by one operation, merged into the cache on success.
@@ -838,6 +844,10 @@ pub struct TxExtra {
     /// copies on down disks went stale (§12.4): on the missed-update list
     /// of every down disk.
     pub short: Vec<u64>,
+    /// See [`Effects::seg_free`].
+    pub seg_free: Vec<((u32, u32), u32)>,
+    pub ino_used: Vec<(u32, u32)>,
+    pub ino_delta: i64,
 }
 
 impl Tx {
@@ -982,6 +992,9 @@ impl Tx {
             data: self.data,
             owners: x.owners,
             short: x.short,
+            seg_free: x.seg_free,
+            ino_used: x.ino_used,
+            ino_delta: x.ino_delta,
             freed: self.freed,
             allocated: self.allocated,
         }

@@ -86,6 +86,7 @@ struct tess_call {
 	u64 size;
 	void *buf;			/* read destination */
 	size_t buf_len;
+	bool var_len;			/* reply up to buf_len, its length in size */
 };
 
 /* A token revoke from a peer. */
@@ -155,6 +156,10 @@ int tess_tok_acquire_once(u32 server, const u8 fs_id[16], u32 key_type,
 			  u64 key_ino, u32 mode, u32 *got, u64 *seq);
 int tess_tok_acquire(u32 server, const u8 fs_id[16], u32 key_type,
 		     u64 key_ino, u32 mode, u32 *got, u64 *seq);
+/* Send an allocation report (§10.7) of `fs_id`; the summary goes to
+ * buf[..cap], its length in *len. */
+int tess_alloc_report_call(const u8 fs_id[16], const void *rep, size_t rep_len,
+			   void *buf, size_t cap, size_t *len);
 int tess_served_reopen(void);
 void tess_served_close(void);
 
@@ -228,6 +233,9 @@ struct tess_sb {
 	char *name;			/* file system name (mount source) */
 	u64 block_size;
 	struct delayed_work sync_work;
+	/* Reports to the allocation manager (§10.7), and their buffers. */
+	struct delayed_work alloc_work;
+	void *alloc_rep, *alloc_sum;
 	bool mounted;
 	u8 fs_id[16];
 	u32 token_server;

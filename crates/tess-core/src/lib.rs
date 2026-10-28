@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+pub mod allocmgr;
 pub mod fs;
 pub mod net;
 pub mod plock;

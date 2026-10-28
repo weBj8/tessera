@@ -22,6 +22,7 @@ use tess_proto::msg::{
 };
 use tess_proto::types::{DataLoc, Epochs, IoClass, Mode, NodeId, Range64, TessErr, TokenKey};
 
+use crate::allocmgr::AllocMgr;
 use crate::net::{Action, Event, Node, Request};
 use crate::plock::PlockTable;
 use crate::tok::{Acquire, Step, TokServer};
@@ -202,6 +203,8 @@ pub struct Services {
     now_ns: u64,
     /// File systems whose withdraw the token server acknowledged.
     withdrawn: alloc::collections::BTreeSet<[u8; 16]>,
+    /// Allocation records of the file systems served here (§10.7).
+    allocs: BTreeMap<[u8; 16], AllocMgr>,
 }
 
 /// A revoke not answered this long reports its holder unresponsive.
@@ -246,6 +249,7 @@ impl Services {
             unresponsive: BTreeMap::new(),
             now_ns: 0,
             withdrawn: alloc::collections::BTreeSet::new(),
+            allocs: BTreeMap::new(),
         }
     }
 
@@ -301,6 +305,7 @@ impl Services {
                 self.serving.insert(r.fs_id);
                 self.ts.begin_rebuild(r.fs_id, members.iter().copied());
                 self.plocks.insert(r.fs_id, PlockTable::new());
+                self.allocs.insert(r.fs_id, AllocMgr::new());
                 let mut blind = alloc::collections::BTreeSet::new();
                 for n in removed {
                     blind.insert(*n);
@@ -323,6 +328,7 @@ impl Services {
             } else if !mine && self.serving.remove(&r.fs_id) {
                 self.ts.forget_fs(&r.fs_id);
                 self.plocks.remove(&r.fs_id);
+                self.allocs.remove(&r.fs_id);
             }
         }
         let known = |f: &[u8; 16]| roles.iter().any(|r| r.fs_id == *f);
@@ -331,6 +337,7 @@ impl Services {
             self.serving.remove(&f);
             self.ts.forget_fs(&f);
             self.plocks.remove(&f);
+            self.allocs.remove(&f);
         }
     }
 
@@ -442,6 +449,7 @@ impl Services {
                 self.ts.forget_fs(&fs);
                 self.plocks.remove(&fs);
             }
+            self.allocs.clear();
             self.serving.clear();
             self.reporting.clear();
             self.out.retain(|o| !matches!(o, Out::Recover { .. }));
@@ -477,7 +485,33 @@ impl Services {
         Ok(())
     }
 
+    /// The allocation counts of the regions `node` holds in `XW` in `fs`
+    /// (all served file systems if `None`) are lost with it: its journal
+    /// replays its last changes, nobody reports them (§10.7).
+    fn forget_alloc_of(&mut self, node: NodeId, fs: Option<[u8; 16]>) {
+        let fss: Vec<[u8; 16]> = match fs {
+            Some(f) => alloc::vec![f],
+            None => self.allocs.keys().copied().collect(),
+        };
+        for f in fss {
+            let keys: Vec<TokenKey> = self
+                .ts
+                .held_by(&f, node)
+                .into_iter()
+                .filter(|(k, m)| {
+                    *m == Mode::Xw
+                        && matches!(k, TokenKey::AllocRegion { .. } | TokenKey::InoRegion { .. })
+                })
+                .map(|(k, _)| k)
+                .collect();
+            if let Some(m) = self.allocs.get_mut(&f) {
+                m.forget(&keys);
+            }
+        }
+    }
+
     fn fail_node(&mut self, node: NodeId, rebooted: bool) {
+        self.forget_alloc_of(node, None);
         for fs_id in self.ts.begin_recovery(node) {
             self.out.push_back(Out::Recover {
                 fs_id,
@@ -633,6 +667,7 @@ impl Services {
                 Body::TokAcquire(_)
                 | Body::TokRelinquish(_)
                 | Body::Plock(_)
+                | Body::AllocReport(_)
                 | Body::TokWithdraw(_),
                 Some(fs),
             ) if !self.serving.contains(&fs) => {
@@ -660,6 +695,22 @@ impl Services {
                 fs_id: fs,
                 cursor: t.cursor,
             }),
+            (Body::AllocReport(a), Some(fs)) => {
+                let now = self.now_ns;
+                let ts = &self.ts;
+                let from = r.from;
+                let sum = self.allocs.entry(fs).or_default().report(
+                    from,
+                    &a,
+                    |k| {
+                        ts.holders(&fs, k)
+                            .iter()
+                            .any(|(n, m)| *n == from && *m != Mode::Nl)
+                    },
+                    now,
+                );
+                self.reply(r.from, r.xid, &Body::AllocReportReply(sum), &[]);
+            }
             (Body::TokAcquire(a), Some(fs)) => {
                 let g = self.ts.acquire(fs, r.from, &a);
                 self.reply(r.from, r.xid, &Body::TokAcquireReply(g), &[]);
@@ -670,6 +721,7 @@ impl Services {
                     self.reply_err(&r, TessErr::Recovering);
                     return;
                 }
+                self.forget_alloc_of(r.from, Some(fs));
                 if self.ts.withdraw(fs, r.from) {
                     self.out.push_back(Out::Recover {
                         fs_id: fs,
@@ -862,6 +914,35 @@ impl Services {
             data_crc: crc32c(data),
         });
         self.nsd_call(cookie, server, body, data);
+    }
+
+    /// Send `r` to the allocation manager of `fs_id` (its token server,
+    /// §10.7). With a `cookie`, finishes with [`Out::NsdDone`] whose `data`
+    /// is the encoded [`tess_proto::msg::AllocSummary`]; without, nobody
+    /// waits for the answer.
+    pub fn alloc_report(
+        &mut self,
+        cookie: Option<u64>,
+        server: NodeId,
+        fs_id: [u8; 16],
+        r: tess_proto::msg::AllocReport,
+    ) {
+        let p = match cookie {
+            Some(cookie) => Pending::Nsd {
+                cookie,
+                op: Op::AllocReport,
+            },
+            None => Pending::Ignore,
+        };
+        let res = self.call(server, &Body::AllocReport(r), Some(&fs_id), &[], p);
+        if let (Err(e), Some(cookie)) = (res, cookie) {
+            self.out.push_back(Out::NsdDone {
+                cookie,
+                status: e,
+                data: Vec::new(),
+                size: 0,
+            });
+        }
     }
 
     pub fn nsd_flush(&mut self, cookie: u64, server: NodeId, nsd_id: [u8; 16]) {
@@ -1143,6 +1224,14 @@ impl Services {
                             }
                         }
                         Ok(Body::NsdWriteReply(_) | Body::NsdFlushReply(_)) => {}
+                        Ok(Body::AllocReportReply(m)) => {
+                            if let Out::NsdDone { data, status, .. } = &mut done {
+                                match tess_proto::wire::Wire::to_vec(&m) {
+                                    Ok(v) => *data = v,
+                                    Err(_) => *status = TessErr::Proto,
+                                }
+                            }
+                        }
                         _ => {
                             if let Out::NsdDone { status, .. } = &mut done {
                                 *status = TessErr::Proto;

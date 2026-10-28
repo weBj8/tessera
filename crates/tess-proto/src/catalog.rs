@@ -168,6 +168,7 @@ catalog! {
     Tok/5: TokReport => TokReport, TokReportReply(TokReportReply);
     Tok/8: Plock => PlockReq, PlockReply(PlockReply);
     Tok/9: TokWithdraw => TokWithdraw, TokWithdrawReply(Empty);
+    Tok/10: AllocReport => AllocReport, AllocReportReply(AllocSummary);
 
     TokRev/1: TokRevoke => TokRevoke, TokRevokeReply(TokRevokeReply);
 

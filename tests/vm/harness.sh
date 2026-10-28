@@ -172,6 +172,15 @@ deploy() {
 	for v in "${VMS[@]}"; do
 		log "installing on $v"
 		ssh "$HOST" incus file push -q /tmp/tessera-dist.tgz "$v/root/dist.tgz"
+		# What a package step installed goes first: DKMS's module
+		# (updates/) is found before ours (extra/), and /usr/bin is on
+		# the PATH too (a deploy after a release run kept running the
+		# packaged module). The loaded module stays until \`up\`.
+		vm "$v" "set -e
+			pacman -Rdd --noconfirm tessera tessera-dkms >/dev/null 2>&1 || true
+			rm -rf /var/lib/dkms/tessera /usr/src/tessera-*
+			rm -f /lib/modules/*/updates/dkms/tessera.ko*
+			depmod -a"
 		vm "$v" "set -e; rm -rf /opt/tessera; mkdir -p /opt/tessera; tar -C /opt/tessera -xzf /root/dist.tgz
 			/opt/tessera/install.sh >/dev/null
 			# On disk before a forced restart can drop the page cache
@@ -784,6 +793,28 @@ sys.exit(1)' $m/outside $m/proj/outside && rm $m/outside"
 	done
 	[ "$(vm "${VMS[0]}" "df --output=used $m | tail -1")" -lt $((used0 - 60000)) ]
 
+	log "free space and inodes are counted cluster-wide (allocation manager)"
+	local u3 i3 t
+	# From the same count on both nodes: the held file's blocks freed
+	# just now reach node 3 with the next report rounds.
+	for t in $(seq 60); do
+		[ "$(vm "${VMS[2]}" "df --output=used $m | tail -1")" = "$(vm "${VMS[0]}" "df --output=used $m | tail -1")" ] && break
+		sleep 1
+	done
+	u3=$(vm "${VMS[2]}" "df --output=used $m | tail -1")
+	i3=$(vm "${VMS[2]}" "df --output=iused $m | tail -1")
+	vm "${VMS[0]}" "mkdir $m/am && dd if=/dev/zero of=$m/am/f bs=1M count=200 status=none && touch $m/am/i{1..50} && sync"
+	# Seen on another node within a few report rounds (5 s each).
+	for t in $(seq 60); do
+		[ "$(vm "${VMS[2]}" "df --output=used $m | tail -1")" -ge $((u3 + 190000)) ] &&
+			[ "$(vm "${VMS[2]}" "df --output=iused $m | tail -1")" -ge $((i3 + 51)) ] && break
+		sleep 1
+	done
+	vm "${VMS[2]}" "df $m; df -i $m"
+	[ "$(vm "${VMS[2]}" "df --output=used $m | tail -1")" -ge $((u3 + 190000)) ]
+	[ "$(vm "${VMS[2]}" "df --output=iused $m | tail -1")" -ge $((i3 + 51)) ]
+	vm "${VMS[1]}" "rm -r $m/am && sync"
+
 	log "rename with RENAME_WHITEOUT leaves a whiteout seen everywhere"
 	vm "${VMS[2]}" "echo w >$m/wo && /root/vfsx whiteout $m/wo $m/wo2" | grep -qx 'chr 0:0'
 	[ "$(samecmd stat -c %F:%t:%T $m/wo)" = "character special file:0:0" ]
@@ -1157,20 +1188,26 @@ failover() {
 	local m=/mnt/fs3 last=${VMS[-1]} t0 t1 acked deadline
 	FS3_TS=$last fs3_up $((${#VMS[@]} - 1)) --lease-ms 5000 --failure-ms 8000 --ping-ms 500 --peer-timeout-ms 3000
 	vm "$last" "mkdir -p $m/fo && rm -f /root/acked"
+	# Blocks in use that no file in the tree accounts for (metadata), in
+	# file system blocks: the orphan adds 512 until it is freed. Not the
+	# free count alone: the failed node's last allocations, never
+	# reported, are counted again by the recovery (§10.7).
+	unseen() {
+		vm "${VMS[0]}" "echo \$(( \$(stat -f -c '%b - %f' $m) - \$(du -s --block-size=64K $m | cut -f1) ))"
+	}
+	local unseen0
+	unseen0=$(unseen)
 	log "$last holds open a 32 MiB file that ${VMS[0]} deletes"
 	vm "$last" "dd if=/dev/urandom of=$m/fo/orphan bs=1M count=32 status=none && sync -f $m/fo/orphan"
 	vm "$last" "nohup sh -c 'exec 3<$m/fo/orphan; sleep 100000' >/dev/null 2>&1 &"
 	sleep 1
 	vm "${VMS[0]}" "rm $m/fo/orphan"
-	local free0
 	log "$last creates and syncs files in a loop"
 	vm "$last" "nohup sh -c 'i=0; while :; do i=\$((i+1)); echo \$i >$m/fo/f\$i && sync -f $m/fo/f\$i && echo f\$i >>/root/acked || break; done' >/dev/null 2>&1 &"
 	sleep 5
 	log "cutting $last off the network"
 	net_cut "$last" down
-	# Before the recovery, which frees the orphan (recovery waits for
-	# the lease first). The token server role moves to this node.
-	free0=$(vm "${VMS[0]}" "stat -f -c %f $m")
+	# The token server role moves to this node.
 	t0=$SECONDS
 	log "${VMS[0]} creates in the same directory (waits for recovery)"
 	vm "${VMS[0]}" "echo survivor >$m/fo/survivor && sync -f $m/fo/survivor"
@@ -1178,8 +1215,8 @@ failover() {
 	log "survivors resumed after $((t1 - t0)) s"
 	# The orphan the failed node held open is freed by the recovery.
 	deadline=$((SECONDS + 30))
-	until [ "$(vm "${VMS[0]}" "stat -f -c %f $m")" -ge $((free0 + 400)) ]; do
-		[ $SECONDS -lt $deadline ] || { log "FAIL: the failed node's orphan was not freed"; return 1; }
+	until [ "$(unseen)" -le $((unseen0 + 200)) ]; do
+		[ $SECONDS -lt $deadline ] || { log "FAIL: the failed node's orphan was not freed ($(unseen) blocks unseen, $unseen0 before)"; return 1; }
 		sleep 1
 	done
 	vm "${VMS[0]}" "tess node list" | tee "$LOGS/failover.nodes"

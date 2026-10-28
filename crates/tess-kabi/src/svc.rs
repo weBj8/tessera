@@ -473,6 +473,42 @@ pub unsafe extern "C" fn tess_node_tok_withdraw(n: *mut tess_node, fs_id: *const
     0
 }
 
+/// Send a Wire-encoded [`tess_proto::msg::AllocReport`] to the allocation
+/// manager of `fs_id` (its token server, §10.7); finishes with a
+/// `TESS_ACT_NSD_DONE` for `cookie` whose data is the Wire-encoded
+/// [`tess_proto::msg::AllocSummary`].
+///
+/// # Safety
+/// `n` must be live; `fs_id` readable for 16 bytes; `blob` for `len`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_alloc_report(
+    n: *mut tess_node,
+    cookie: u64,
+    fs_id: *const u8,
+    blob: *const u8,
+    len: usize,
+) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(n), Some(fs), b) = (unsafe { node(n) }, unsafe { id16(fs_id) }, unsafe {
+        slice(blob, len)
+    }) else {
+        return TESS_EINVAL;
+    };
+    let Some(server) = n
+        .prepared
+        .iter()
+        .find(|p| p.fs_id == fs)
+        .map(|p| p.token_server)
+    else {
+        return TESS_EINVAL;
+    };
+    let Ok(r) = tess_proto::msg::AllocReport::from_slice(b) else {
+        return TESS_EINVAL;
+    };
+    n.svc.alloc_report(Some(cookie), server, fs, r);
+    0
+}
+
 /// Whether the token server took the withdraw of `fs_id`; with `forget`,
 /// drop that (the mount is gone).
 ///
