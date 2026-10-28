@@ -343,4 +343,55 @@ mod tests {
                 .want_seed
         );
     }
+
+    #[test]
+    fn an_added_disk_is_unknown_until_seeded() {
+        let mut m = AllocMgr::new();
+        assert!(m.report(1, &full_seed(), |_| false, 0).complete);
+        let mut r = report(&[], &[], false);
+        r.disks.push(AllocDisk {
+            disk: 3,
+            pool: 0,
+            segs_per_region: 1,
+        });
+        let s = m.report(2, &r, |_| false, 1);
+        assert!(!s.complete && s.want_seed);
+        assert_eq!(s.disks[2].regions, alloc::vec![u64::MAX, u64::MAX]);
+        // The known disks keep their counts.
+        assert_eq!(s.disks[0].regions, alloc::vec![20, 20]);
+        r.segs = alloc::vec![
+            AllocSeg {
+                disk: 3,
+                seg: 0,
+                free: 4
+            },
+            AllocSeg {
+                disk: 3,
+                seg: 1,
+                free: 6
+            },
+            // Past the disk's segments: ignored.
+            AllocSeg {
+                disk: 3,
+                seg: 2,
+                free: 99
+            },
+        ];
+        r.seed = true;
+        let s = m.report(2, &r, |_| false, 2);
+        assert!(s.complete && !s.want_seed);
+        assert_eq!(s.disks[2].regions, alloc::vec![4, 6]);
+    }
+
+    #[test]
+    fn a_grown_disk_is_counted_again() {
+        let mut m = AllocMgr::new();
+        m.report(1, &full_seed(), |_| false, 0);
+        let mut r = report(&[], &[], false);
+        r.disks[1].segs_per_region = 2;
+        let s = m.report(1, &r, |_| true, 1);
+        assert!(!s.complete && s.want_seed);
+        assert_eq!(s.disks[1].regions, alloc::vec![u64::MAX, u64::MAX]);
+        assert_eq!(s.disks[0].regions, alloc::vec![20, 20]);
+    }
 }
