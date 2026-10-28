@@ -41,6 +41,9 @@ HOST=${TESS_HOST:-root@10.4.0.5}
 read -r -a VMS <<<"${TESS_VMS:-tessera-1 tessera-2 tessera-3}"
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 LOGS=${TESS_LOGS:-$ROOT/target/vm-logs}
+# The chaos workload's processes in a VM (pkill -f): chaosw.sh, its
+# fsstress and its removal of earlier runs' fsstress trees.
+CHAOS_PROCS='[c]haosw.sh|[f]sstress|[r]m -rf /mnt/fs3/s/'
 
 # TESS_HOST=local: run on the VM host itself (tests/vm/vault.sh). `ssh`
 # and `scp` to it become local commands, with ssh's semantics (arguments
@@ -275,7 +278,7 @@ down() {
 	# the kernel (D state) ignores the VM's own timeout.
 	for v in "${VMS[@]}"; do
 		timeout 120 ssh -o BatchMode=yes "$HOST" incus exec "$v" -- bash -c "$(printf '%q' "
-			pkill -KILL -f '[c]haosw.sh|[f]sstress|[f]sx'
+			pkill -KILL -f '$CHAOS_PROCS|[f]sx'
 			for m in \$(awk '\$3 == \"tessera\" {print \$2}' /proc/mounts); do timeout 60 umount \$m; done; true")" || true
 	done
 	for v in "${VMS[@]}"; do
@@ -919,7 +922,7 @@ chaos_evidence() {
 			done
 		fi
 		for v in "${VMS[@]}"; do
-			vm "$v" "pkill -f '[c]haosw.sh'; pkill -f '[f]sstress'; sleep 3; pkill -KILL -f '[c]haosw.sh|[f]sstress'
+			vm "$v" "pkill -f '$CHAOS_PROCS'; sleep 3; pkill -KILL -f '$CHAOS_PROCS'
 				for i in \$(seq 20); do umount /mnt/fs3 2>/dev/null && break; sleep 1; done; true" || true
 		done
 		echo "=== offline fsck of the copy on ${VMS[0]}"
@@ -1063,7 +1066,7 @@ chaos() {
 		if [ "$act" != daemonkill ] && [ "$act" != none ]; then
 			# Expelled: its mount fails until it is mounted again.
 			# (mountpoint(1) fails on the dead mount: it cannot stat it.)
-			vm "$victim" "pkill -f '[c]haosw.sh'; pkill -f '[f]sstress'; sleep 1
+			vm "$victim" "pkill -f '$CHAOS_PROCS'; sleep 1
 				for i in 1 2 3 4 5; do grep -q ' $m tessera ' /proc/mounts || break; umount -l $m; sleep 1; done; true"
 		fi
 		# Other nodes the round expelled meanwhile (a revoke not answered
@@ -1073,7 +1076,7 @@ chaos() {
 			[ "$v" = "$victim" ] && continue
 			if ! vm "$v" "stat -t $m/w >/dev/null 2>&1"; then
 				log "collateral: $v's mount failed during the round (expelled), mounting it again"
-				vm "$v" "pkill -f '[c]haosw.sh'; pkill -f '[f]sstress'; sleep 1
+				vm "$v" "pkill -f '$CHAOS_PROCS'; sleep 1
 					for i in 1 2 3 4 5; do grep -q ' $m tessera ' /proc/mounts || break; umount -l $m; sleep 1; done; true"
 				chaos_start "$v" "$r.c" || return 1
 			fi
@@ -1112,9 +1115,9 @@ chaos() {
 	log "stopping the workload"
 	for v in "${VMS[@]}"; do
 		# fsstress and dd take a moment to go: wait, then unmount.
-		vm "$v" "pkill -f '[c]haosw.sh'; pkill -f '[f]sstress'
-			for i in \$(seq 30); do pgrep -f '[c]haosw.sh|[f]sstress' >/dev/null || break; sleep 1; done
-			pkill -KILL -f '[c]haosw.sh|[f]sstress'; sleep 1
+		vm "$v" "pkill -f '$CHAOS_PROCS'
+			for i in \$(seq 30); do pgrep -f '$CHAOS_PROCS' >/dev/null || break; sleep 1; done
+			pkill -KILL -f '$CHAOS_PROCS'; sleep 1
 			for i in \$(seq 30); do umount $m && break; sleep 1; done
 			! grep -q ' $m tessera ' /proc/mounts"
 	done

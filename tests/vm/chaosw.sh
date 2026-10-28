@@ -6,9 +6,17 @@
 # once the file is durable: written with fsync, or (every fifth) written
 # to a temporary name, fsynced, renamed and its directory fsynced. Runs
 # fsstress beside it. Stops at the first error (the node was cut off).
+#
+# fsstress cleans its directory after each loop of 5000 operations (-c),
+# and the directories of this node's earlier runs (left by a kill) are
+# removed meanwhile: without, a long run filled the file system (release8:
+# 60 GiB of fsstress trees, ENOSPC after six hours).
 m=$1 tag=$2
 mkdir -p "$m/w" "$m/s/$tag" || exit 1
-/root/fsstress -d "$m/s/$tag" -n 5000 -l 0 -p 2 -s "$(od -An -N2 -tu2 /dev/urandom)" \
+for d in "$m/s/${tag%-r*}"-r*; do
+	[ "$d" = "$m/s/$tag" ] || [ ! -d "$d" ] || rm -rf "$d" 2>/dev/null &
+done
+/root/fsstress -d "$m/s/$tag" -n 5000 -l 0 -c -p 2 -s "$(od -An -N2 -tu2 /dev/urandom)" \
 	>"/root/fsstress-$tag.log" 2>&1 &
 i=0
 while :; do
