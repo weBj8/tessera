@@ -3192,9 +3192,14 @@ impl Fs {
     /// intent group) fails [`FsError::NeedCommit`]. `None`: nothing to
     /// commit.
     pub fn sync_begin(&mut self) -> Result<Option<CommitIo>, FsError> {
+        let lsn = self.jnl.as_ref().map_or(0, Journal::next_seq);
         let Some(ios) = self.commit_build()? else {
             return Ok(None);
         };
+        // The pieces it logs are home only after its I/O (§8.6).
+        if let Some(j) = self.jnl.as_mut() {
+            j.hold(lsn);
+        }
         let id = self.commit_next;
         self.commit_next += 1;
         self.commit_open = Some(id);
@@ -3216,6 +3221,9 @@ impl Fs {
         self.commit_open = None;
         self.cache.unpin();
         if ok {
+            if let Some(j) = self.jnl.as_mut() {
+                j.release();
+            }
             let freed = self.alloc.release_committing();
             self.forget_freed(freed);
         } else {
@@ -3270,11 +3278,21 @@ impl Fs {
         Ok(Some((id, loc, alt)))
     }
 
-    /// A replay of this node's journal would write file data it logged
-    /// (§8.6): a revoke of a range token checkpoints first, so that
-    /// another node's later writes are never reverted by it.
+    /// Pieces the write cache logged are home but their retirement is
+    /// not logged yet (§8.6): a replay would write them again. A revoke
+    /// of a range token commits first (after its pages' writeback, which
+    /// waits for their pieces), so another node's later writes are never
+    /// reverted by it.
     pub fn data_in_log(&self) -> bool {
-        self.jnl.as_ref().is_some_and(Journal::data_in_tail)
+        self.jnl.as_ref().is_some_and(Journal::retired_unlogged)
+    }
+
+    /// Whether piece `id` may be written home (§8.6): `Some(true)` its
+    /// group is durable, `Some(false)` not yet (staged, or its commit's
+    /// I/O runs on), `None` unknown (retired, or lost to a failed mount:
+    /// [`Fs::is_failed`]).
+    pub fn piece_durable(&self, id: u64) -> Option<bool> {
+        self.jnl.as_ref().and_then(|j| j.piece_durable(id))
     }
 
     /// The piece `id` the write cache logged is written home, on every
@@ -3331,7 +3349,10 @@ impl Fs {
         if !self.alloc.down.is_empty() || !self.miss.pending.is_empty() {
             self.miss_commit()?;
         }
-        let staged = self.jnl.as_ref().is_some_and(Journal::has_staged);
+        let staged = self
+            .jnl
+            .as_ref()
+            .is_some_and(|j| j.has_staged() || j.retired_unlogged());
         if self.cache.dirty_bytes() == 0 && !staged {
             return Ok(None);
         }

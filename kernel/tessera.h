@@ -265,10 +265,12 @@ struct tess_sb {
 	bool read_first;		/* readReplicaPolicy=first (§12) */
 	/* The write cache (§8.6): an fsync logs at most this many bytes of a
 	 * block in the journal (0: off); pieces logged and not home yet,
-	 * pieces retired (counted), and the drains waiting for them. */
+	 * pieces retired and commits (counted), and the home writes and
+	 * drains waiting for them. */
 	u32 write_cache;
 	atomic_t data_pending;
 	atomic_t data_retires;
+	atomic_t data_commits;		/* commits that may have made pieces durable */
 	wait_queue_head_t data_wq;
 	bool meta_trace;		/* trace_meta applied to this mount */
 	/* Token requests to the server in flight (a revoke of a key this
@@ -598,6 +600,13 @@ int tess_commit_wait(struct tess_sb *s);
 /* With the mount lock: wait until the write cache wrote a piece home, or
  * a second passed (TESS_NEED_DRAIN); the lock is dropped meanwhile. */
 int tess_data_drain(struct tess_sb *s);
+/* A commit is done: the write cache's home writes waiting for their
+ * group check again (§8.6). */
+static inline void tess_data_committed(struct tess_sb *s)
+{
+	atomic_inc(&s->data_commits);
+	wake_up_all(&s->data_wq);
+}
 
 /* vfs/super.c */
 int tess_fs_register(void);

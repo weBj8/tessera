@@ -1898,8 +1898,27 @@ pub unsafe extern "C" fn tess_fs_log_data(
     })
 }
 
-/// A replay of this node's journal would write file data it logged
-/// (`Fs::data_in_log`, §8.6): a range token's revoke checkpoints.
+/// Whether piece `id` (`tess_fs_log_data`) may be written home now
+/// (`Fs::piece_durable`, §8.6): 1 its group is durable, 0 not yet, -EIO
+/// the mount failed (the replay writes it).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_piece_durable(f: *mut tess_fs, id: u64) -> i32 {
+    // SAFETY: caller contract.
+    let Some(x) = unsafe { fs(f) }.and_then(|f| f.fs.as_ref()) else {
+        return -5;
+    };
+    match x.piece_durable(id) {
+        Some(true) => 1,
+        Some(false) if !x.is_failed() => 0,
+        _ => -5,
+    }
+}
+
+/// Pieces are home but their retirement is not logged yet
+/// (`Fs::data_in_log`, §8.6): a range token's revoke commits.
 ///
 /// # Safety
 /// `f` must be live.

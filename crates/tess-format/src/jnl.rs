@@ -297,6 +297,8 @@ pub mod kind {
     /// File data of a small synchronous write, logged before its home
     /// write (the write cache, §8.6).
     pub const DATA_IMAGE: u8 = 73;
+    /// A logged piece is home: replay skips it (§8.6).
+    pub const DATA_RETIRED: u8 = 74;
     pub const ORPHAN_ADD: u8 = 80;
     pub const ORPHAN_DEL: u8 = 81;
     pub const CHECKPOINT: u8 = 90;
@@ -434,11 +436,17 @@ pub enum LogRecord<'a> {
     /// before their home location (the write cache, §8.6): replay writes
     /// every copy.
     DataImage {
+        id: u64,
         addr: DiskAddr,
         alt: [DiskAddr; 2],
         ino: u64,
         logical: u64,
         data: &'a [u8],
+    },
+    /// The piece `id` a `DataImage` logged is written home (on every copy
+    /// not down) and flushed: a replay skips it (§8.6).
+    DataRetired {
+        id: u64,
     },
     /// Blocks `first..first + count` of `ino` (inode 0: every file) may
     /// have writes in flight to their copies (§12.4a).
@@ -757,7 +765,9 @@ impl<'a> LogRecord<'a> {
                     image: r.take(len)?,
                 }
             }
+            DATA_RETIRED => Self::DataRetired { id: r.u64()? },
             DATA_IMAGE => {
+                let id = r.u64()?;
                 let addr = r.get()?;
                 let alt = [r.get()?, r.get()?];
                 r.zeros(4)?;
@@ -766,6 +776,7 @@ impl<'a> LogRecord<'a> {
                 let len = r.u32()? as usize;
                 r.zeros(4)?;
                 Self::DataImage {
+                    id,
                     addr,
                     alt,
                     ino,
@@ -830,6 +841,7 @@ impl<'a> LogRecord<'a> {
             Self::BlockImage { .. } => BLOCK_IMAGE,
             Self::BlockImageCopies { .. } => BLOCK_IMAGE_COPIES,
             Self::DataImage { .. } => DATA_IMAGE,
+            Self::DataRetired { .. } => DATA_RETIRED,
             Self::WriteIntent { .. } => WRITE_INTENT,
             Self::OrphanAdd { .. } => ORPHAN_ADD,
             Self::OrphanDel { .. } => ORPHAN_DEL,
@@ -859,7 +871,8 @@ impl<'a> LogRecord<'a> {
             Self::QuotaDelta { .. } => 24,
             Self::BlockImage { image, .. } => 24 + image.len(),
             Self::BlockImageCopies { image, .. } => 48 + image.len(),
-            Self::DataImage { data, .. } => 64 + data.len(),
+            Self::DataImage { data, .. } => 72 + data.len(),
+            Self::DataRetired { .. } => 8,
             Self::WriteIntent { .. } => 24,
             Self::OrphanAdd { .. } | Self::OrphanDel { .. } => 16,
             Self::Checkpoint { .. } => 16,
@@ -1081,13 +1094,16 @@ impl<'a> LogRecord<'a> {
                 w.u32(u32::try_from(image.len()).map_err(|_| FormatError::OutOfRange)?)?;
                 w.bytes(image)?;
             }
+            Self::DataRetired { id } => w.u64(*id)?,
             Self::DataImage {
+                id,
                 addr,
                 alt,
                 ino,
                 logical,
                 data,
             } => {
+                w.u64(*id)?;
                 w.put(addr)?;
                 w.put(&alt[0])?;
                 w.put(&alt[1])?;

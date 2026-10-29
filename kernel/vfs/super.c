@@ -85,6 +85,7 @@ static void tess_sync_work(struct work_struct *w)
 		WRITE_ONCE(s->committing, false);
 		tess_unlock(s);
 		wake_up_all(&s->commit_wq);
+		tess_data_committed(s);
 	}
 	if (err && !READ_ONCE(s->expelled) && !tess_fs_failed(s->fs))
 		pr_err_ratelimited("tessera: periodic sync failed: %d\n", err);

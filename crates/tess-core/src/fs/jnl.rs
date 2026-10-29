@@ -15,11 +15,13 @@
 //! of file blocks with copies that its data writes may have in flight.
 //!
 //! The write cache (§8.6) logs the data of small synchronous writes in a
-//! group as `DataImage` records; the embedder writes them home after the
-//! group is durable. Until a group's pieces are home (retired), every page
-//! names that group's first LSN as `tail_lsn` and the writer does not
-//! overwrite its pages: replay applies the data of every complete group
-//! from there, and the block images of the newest group only.
+//! group as `DataImage` records; the embedder writes them home once the
+//! group is durable and retires them, and the next group logs a
+//! `DataRetired` record for each. Until a group's pieces are all home,
+//! every page names that group's first LSN as `tail_lsn` and the writer
+//! does not overwrite its pages: replay writes the pieces of every
+//! complete group from there that no complete group retired, and the
+//! block images of the newest group only.
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
@@ -71,12 +73,13 @@ pub struct Journal {
     /// Groups with logged pieces not home yet, oldest first.
     open: VecDeque<OpenGroup>,
     /// Pieces retired since the last group: it flushes every disk first,
-    /// so that their home writes are durable before its tail moves past
-    /// them.
-    retired: bool,
-    /// The newest group on disk names logged data in its tail: a replay
-    /// would write it home again.
-    tail_data: bool,
+    /// so that their home writes are durable, then logs their retirement
+    /// (a replay skips them) and its tail moves past those groups all of
+    /// whose pieces are home.
+    retired: Vec<u64>,
+    /// Groups of a commit whose I/O runs on (`Fs::sync_begin`): their
+    /// pieces are not durable until it ends.
+    undurable: u64,
     /// The files whose logged data a replaying scan writes home, by the
     /// location written (copies missed on a down disk are theirs).
     pub replay_owners: BTreeMap<Loc, u64>,
@@ -103,6 +106,8 @@ struct OpenGroup {
     first_page: u64,
     ids: BTreeSet<u64>,
     bytes: usize,
+    /// Its commit's I/O is done (`Journal::hold`, `Journal::release`).
+    durable: bool,
 }
 
 /// Blocks per write intent (§12.4a): 16 MiB of 64 KiB blocks. Random
@@ -146,17 +151,50 @@ impl Journal {
             found: Vec::new(),
             staged: Vec::new(),
             open: VecDeque::new(),
-            retired: false,
-            tail_data: false,
+            retired: Vec::new(),
+            undurable: 0,
             replay_owners: BTreeMap::new(),
         }
     }
 
-    /// A replay of the journal as it is on disk would write logged file
-    /// data (§8.6): before another node may write that data's range, a
-    /// checkpoint moves the tail past it.
-    pub fn data_in_tail(&self) -> bool {
-        self.tail_data || !self.open.is_empty() || !self.staged.is_empty()
+    /// Pieces are retired and their retirement is not logged yet (§8.6):
+    /// until a group logs it, a replay would write them home again over
+    /// what another node may write there next.
+    pub fn retired_unlogged(&self) -> bool {
+        !self.retired.is_empty()
+    }
+
+    /// Where piece `id` is: `Some(true)` logged by a group that is
+    /// durable (the embedder may write it home), `Some(false)` staged or
+    /// in a group whose I/O runs on, `None` retired or unknown.
+    pub fn piece_durable(&self, id: u64) -> Option<bool> {
+        if self.staged.iter().any(|p| p.id == id) {
+            return Some(false);
+        }
+        self.open
+            .iter()
+            .find(|g| g.ids.contains(&id))
+            .map(|g| g.durable)
+    }
+
+    /// The group the last commit built has its I/O run by the embedder
+    /// (`Fs::sync_begin`): its pieces wait for [`Journal::release`].
+    pub fn hold(&mut self, committed_lsn: u64) {
+        if let Some(g) = self.open.back_mut()
+            && g.lsn == committed_lsn
+        {
+            g.durable = false;
+            self.undurable = committed_lsn;
+        }
+    }
+
+    /// That commit's I/O is done.
+    pub fn release(&mut self) {
+        if core::mem::take(&mut self.undurable) != 0 {
+            for g in self.open.iter_mut() {
+                g.durable = true;
+            }
+        }
     }
 
     /// Log `p` in the next group (§8.6).
@@ -181,7 +219,7 @@ impl Journal {
     pub fn retire(&mut self, id: u64) {
         for g in self.open.iter_mut() {
             if g.ids.remove(&id) {
-                self.retired = true;
+                self.retired.push(id);
                 break;
             }
         }
@@ -214,9 +252,8 @@ impl Journal {
     pub fn intent_group(&mut self, geo: &Geometry) -> Result<Vec<IoReq>, FsError> {
         let out = self.commit(geo, core::iter::empty())?;
         // No images: replaying it applies nothing (an earlier group's home
-        // writes were queued before this group's pages), unless logged
-        // data is not home yet.
-        self.checkpointed = self.open.is_empty();
+        // writes were queued before this group's pages).
+        self.checkpointed = true;
         Ok(out)
     }
 
@@ -239,13 +276,11 @@ impl Journal {
     /// this journal applies nothing. Needed before other nodes may change
     /// the metadata this node logged (metadata token given up, §8.4):
     /// replaying an older group would revert their changes. Returns no I/O
-    /// if the journal is already checkpointed.
-    /// Logged data must be home first ([`FsError::NeedDrain`]).
+    /// if the journal is already checkpointed. Logged file data not home
+    /// stays in the replay (§8.6): nobody else writes its blocks before it
+    /// is home and its retirement logged.
     pub fn checkpoint(&mut self, geo: &Geometry) -> Result<Vec<IoReq>, FsError> {
-        if !self.open.is_empty() || !self.staged.is_empty() {
-            return Err(FsError::NeedDrain);
-        }
-        if self.checkpointed && !self.tail_data {
+        if self.checkpointed && self.retired.is_empty() && self.staged.is_empty() {
             return Ok(Vec::new());
         }
         let out = self.commit(geo, core::iter::empty())?;
@@ -307,8 +342,8 @@ impl Journal {
         self.load(geo, cache)?;
         self.staged.clear();
         self.open.clear();
-        self.retired = false;
-        self.tail_data = false;
+        self.retired.clear();
+        self.undurable = 0;
         self.replay_owners.clear();
         let n = self.n_pages();
         let mut hdrs: Vec<Option<LogPageHeader>> = Vec::new();
@@ -368,16 +403,14 @@ impl Journal {
                     self.found.push((0, 0, 0));
                 }
             }
-            self.tail_data = recs
-                .iter()
-                .any(|r| r.lsn >= nh.tail_lsn && r.kind == tess_format::jnl::kind::DATA_IMAGE);
+            // Images past the tail (only the newest group's are replayed:
+            // counting older ones too errs on the side of a checkpoint).
             self.checkpointed = !recs.iter().any(|r| {
                 r.lsn >= nh.tail_lsn
                     && matches!(
                         r.kind,
                         tess_format::jnl::kind::BLOCK_IMAGE
                             | tess_format::jnl::kind::BLOCK_IMAGE_COPIES
-                            | tess_format::jnl::kind::DATA_IMAGE
                     )
             });
             if replay {
@@ -443,23 +476,22 @@ impl Journal {
     }
 
     /// I/O re-applying what the journal holds from `tail`: the logged data
-    /// of every complete group (§8.6), then the block images of the newest
-    /// group if it is complete (the home writes of the groups before it
-    /// were flushed before it was written; a block an older image names
-    /// may hold something else since). Also the file each data write
-    /// belongs to.
+    /// of every complete group (§8.6) that no complete group retired, then
+    /// the block images of the newest group if it is complete (the home
+    /// writes of the groups before it were flushed before it was written;
+    /// a block an older image names may hold something else since). Also
+    /// the file each data write belongs to.
     #[allow(clippy::type_complexity)]
     fn replay(
         geo: &Geometry,
         recs: &[Rec],
         tail: u64,
     ) -> Result<(Vec<IoReq>, BTreeMap<Loc, u64>), FsError> {
-        let mut out = Vec::new();
-        let mut owners = BTreeMap::new();
+        // Pieces logged by complete groups and not retired, in order.
+        let mut pieces: Vec<(u64, IoReq, Loc, u64)> = Vec::new();
         let mut images: Vec<IoReq> = Vec::new();
-        // (start lsn, data, owners, images) of the group being read.
-        #[allow(clippy::type_complexity)]
-        let mut group: Option<(u64, Vec<IoReq>, Vec<(Loc, u64)>, Vec<IoReq>)> = None;
+        // The group being read: its pieces, retirements and images.
+        let mut group: Option<(Vec<(u64, IoReq, Loc, u64)>, Vec<u64>, Vec<IoReq>)> = None;
         let mut count = 0u32;
         let loc_of =
             |a: DiskAddr| -> Result<Loc, FsError> { Ok(Loc::new(a.disk, geo.byte_off(a)?)) };
@@ -475,11 +507,11 @@ impl Journal {
         for r in recs.iter().filter(|r| r.lsn >= tail) {
             match (LogRecord::decode(r.kind, &r.body)?, group.as_mut()) {
                 (LogRecord::TxBegin, _) => {
-                    group = Some((r.lsn, Vec::new(), Vec::new(), Vec::new()));
+                    group = Some((Vec::new(), Vec::new(), Vec::new()));
                     count = 1;
                 }
                 (LogRecord::BlockImage { addr, image, .. }, Some(g)) => {
-                    g.3.push(IoReq::Write {
+                    g.2.push(IoReq::Write {
                         loc: loc_of(addr)?,
                         data: image.to_vec(),
                         alt: Alts::NONE,
@@ -492,7 +524,7 @@ impl Journal {
                     },
                     Some(g),
                 ) => {
-                    g.3.push(IoReq::Write {
+                    g.2.push(IoReq::Write {
                         loc: loc_of(addr)?,
                         data: image.to_vec(),
                         alt: alts_of(&alt)?,
@@ -501,6 +533,7 @@ impl Journal {
                 }
                 (
                     LogRecord::DataImage {
+                        id,
                         addr,
                         alt,
                         ino,
@@ -510,21 +543,25 @@ impl Journal {
                     Some(g),
                 ) => {
                     let loc = loc_of(addr)?;
-                    g.1.push(IoReq::Write {
+                    let w = IoReq::Write {
                         loc,
                         data: data.to_vec(),
                         alt: alts_of(&alt)?,
-                    });
-                    g.2.push((loc, ino));
+                    };
+                    g.0.push((id, w, loc, ino));
+                    count += 1;
+                }
+                (LogRecord::DataRetired { id }, Some(g)) => {
+                    g.1.push(id);
                     count += 1;
                 }
                 (LogRecord::WriteIntent { .. }, Some(_)) => count += 1,
                 (LogRecord::TxEnd { n_records }, Some(_)) => {
-                    if let Some((_, data, own, imgs)) = group.take()
+                    if let Some((logged, retired, imgs)) = group.take()
                         && n_records == count
                     {
-                        out.extend(data);
-                        owners.extend(own);
+                        pieces.extend(logged);
+                        pieces.retain(|(id, ..)| !retired.contains(id));
                         // A later complete group replaces them.
                         images = imgs;
                     }
@@ -537,6 +574,12 @@ impl Journal {
         // The newest group torn: no images (its own never completed).
         if group.is_some() {
             images.clear();
+        }
+        let mut out = Vec::new();
+        let mut owners = BTreeMap::new();
+        for (_, w, loc, ino) in pieces {
+            out.push(w);
+            owners.insert(loc, ino);
         }
         out.extend(images);
         if !out.is_empty() {
@@ -580,6 +623,11 @@ impl Journal {
                 lsn += 1;
             }
         }
+        // Pieces home since the last group: a replay skips them (§8.6).
+        for id in &self.retired {
+            b.record(&LogRecord::DataRetired { id: *id }, lsn, &mut body)?;
+            lsn += 1;
+        }
         // Logged file data (§8.6): home once the group is durable.
         for p in &self.staged {
             let mut alt = [DiskAddr::NULL; 2];
@@ -587,6 +635,7 @@ impl Journal {
                 *s = geo.addr_of(l.disk, l.off)?;
             }
             let r = LogRecord::DataImage {
+                id: p.id,
                 addr: geo.addr_of(p.loc.disk, p.loc.off)?,
                 alt,
                 ino: p.ino,
@@ -647,10 +696,9 @@ impl Journal {
                 first_page,
                 bytes: pieces.iter().map(|p| p.data.len()).sum(),
                 ids,
+                durable: true,
             });
         }
-        // Its pages name the oldest open group's start as their tail.
-        self.tail_data = !self.open.is_empty();
         let mut out = Vec::new();
         // The data its pointers and `written` marks name, the previous
         // group's units home and the logged pieces written home since the
@@ -658,7 +706,8 @@ impl Journal {
         // data flush covers every disk; without one (no images, nothing
         // retired) the previous home disks are flushed.
         let prev = core::mem::take(&mut self.home_disks);
-        if !home.is_empty() || core::mem::take(&mut self.retired) {
+        let retired = !core::mem::take(&mut self.retired).is_empty();
+        if !home.is_empty() || retired {
             out.push(IoReq::FlushData);
         } else {
             out.extend(prev.into_iter().map(|disk| IoReq::Flush { disk }));

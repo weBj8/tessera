@@ -4530,70 +4530,6 @@ fn logged_data_is_replayed_after_a_crash() {
     assert!(r.problems.is_empty(), "{:?}", r.problems);
 }
 
-/// A piece retired (written home) leaves the replay once the next group
-/// is written: newer data written home after it is not reverted by a
-/// crash. Until then, a checkpoint waits (`NeedDrain`), and pieces past a
-/// quarter of the journal are not logged.
-#[test]
-fn retired_pieces_leave_the_replay() {
-    let mut d = Disks::new(&[64 * MB]);
-    let id = d.mkfs(1);
-    let mut fs = d.mount(id, 0);
-    let bs = fs.block_size() as usize;
-    let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG).unwrap();
-    write_file(&mut fs, &mut d, f, &vec![1u8; 2 * bs]);
-    sync(&mut fs, &mut d);
-    let (pid, loc, _) = drive(&mut fs, &mut d, |x| x.log_data(f, 0, &[5u8; 4096]))
-        .unwrap()
-        .unwrap();
-    sync(&mut fs, &mut d);
-    assert_eq!(fs.checkpoint().err(), Some(FsError::NeedDrain));
-    // Home, then newer data written over it the usual way.
-    d.exec(IoReq::Write {
-        loc,
-        data: vec![5u8; 4096],
-        alt: tess_core::fs::cache::Alts::NONE,
-    });
-    fs.data_retired(pid);
-    d.exec(IoReq::Write {
-        loc,
-        data: vec![6u8; 4096],
-        alt: tess_core::fs::cache::Alts::NONE,
-    });
-    // The next group (here the checkpoint) moves the tail past it, after
-    // flushing every disk (the home writes durable first).
-    fs.checkpoint().unwrap();
-    let mut ios = Vec::new();
-    while let Some(io) = fs.pop_io() {
-        ios.push(io);
-    }
-    assert!(
-        matches!(ios.first(), Some(IoReq::FlushData)),
-        "{:?}",
-        ios.first()
-    );
-    for io in ios {
-        assert!(d.exec(io).is_none());
-    }
-    let _crash = d.mount(id, 0);
-    assert_eq!(disk_bytes(&d, loc, 4096), vec![6u8; 4096]);
-    // A quarter of the journal (2 MiB here) at most is logged and not home.
-    let mut fs = d.mount(id, 0);
-    let mut n = 0;
-    while drive(&mut fs, &mut d, |x| {
-        x.log_data(f, (n % 2) * bs as u64, &[3u8; 4096])
-    })
-    .unwrap()
-    .is_some()
-    {
-        n += 1;
-        if n % 64 == 0 {
-            sync(&mut fs, &mut d);
-        }
-    }
-    assert_eq!(n, 2 * MB / 4 / 4096);
-}
-
 /// Groups written after one whose logged data is not home never overwrite
 /// its pages: once the journal comes round to them, a commit waits
 /// (`NeedDrain`) until the piece is home, then goes on.
@@ -4637,11 +4573,84 @@ fn the_journal_keeps_the_pages_of_data_not_home() {
     assert!(r.problems.is_empty(), "{:?}", r.problems);
 }
 
-/// Retired pieces stay in the tail of the journal on disk until the next
-/// group: `data_in_log` says a checkpoint is needed before another node
-/// may write their range, and the checkpoint writes one.
+/// A piece retired (written home) is logged as such by the next group: a
+/// crash then does not write it again over newer data, while a piece of
+/// the same group not home yet is still replayed. A checkpoint does not
+/// wait for pieces; at most a quarter of the journal is logged and not
+/// home.
 #[test]
-fn a_checkpoint_moves_the_tail_past_retired_pieces() {
+fn retired_pieces_leave_the_replay() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let bs = fs.block_size() as usize;
+    let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG).unwrap();
+    write_file(&mut fs, &mut d, f, &vec![1u8; 2 * bs]);
+    sync(&mut fs, &mut d);
+    let (a, la, _) = drive(&mut fs, &mut d, |x| x.log_data(f, 0, &[5u8; 4096]))
+        .unwrap()
+        .unwrap();
+    let (_, lb, _) = drive(&mut fs, &mut d, |x| x.log_data(f, bs as u64, &[6u8; 4096]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(fs.piece_durable(a), Some(false));
+    sync(&mut fs, &mut d);
+    assert_eq!(fs.piece_durable(a), Some(true));
+    // Not waiting for the pieces.
+    drive(&mut fs, &mut d, |x| x.checkpoint()).unwrap();
+    // a home, then newer data written over it the usual way.
+    d.exec(IoReq::Write {
+        loc: la,
+        data: vec![5u8; 4096],
+        alt: tess_core::fs::cache::Alts::NONE,
+    });
+    fs.data_retired(a);
+    assert_eq!(fs.piece_durable(a), None);
+    assert!(fs.data_in_log());
+    d.exec(IoReq::Write {
+        loc: la,
+        data: vec![9u8; 4096],
+        alt: tess_core::fs::cache::Alts::NONE,
+    });
+    // The next group flushes every disk, then logs the retirement.
+    fs.sync().unwrap();
+    let mut ios = Vec::new();
+    while let Some(io) = fs.pop_io() {
+        ios.push(io);
+    }
+    assert!(
+        matches!(ios.first(), Some(IoReq::FlushData)),
+        "{:?}",
+        ios.first()
+    );
+    for io in ios {
+        assert!(d.exec(io).is_none());
+    }
+    assert!(!fs.data_in_log());
+    let _crash = d.mount(id, 0);
+    assert_eq!(disk_bytes(&d, la, 4096), vec![9u8; 4096]);
+    assert_eq!(disk_bytes(&d, lb, 4096), vec![6u8; 4096]);
+    // A quarter of the journal (2 MiB here) at most is logged and not home.
+    let mut fs = d.mount(id, 0);
+    let mut n = 0;
+    while drive(&mut fs, &mut d, |x| {
+        x.log_data(f, (n % 2) * bs as u64, &[3u8; 4096])
+    })
+    .unwrap()
+    .is_some()
+    {
+        n += 1;
+        if n % 64 == 0 {
+            sync(&mut fs, &mut d);
+        }
+    }
+    assert_eq!(n, 2 * MB / 4 / 4096);
+}
+
+/// Pieces of a commit whose I/O runs without the mount lock (the periodic
+/// commit) may go home only once it ended.
+#[test]
+fn pieces_of_a_running_commit_wait_for_it() {
     let mut d = Disks::new(&[64 * MB]);
     let id = d.mkfs(1);
     let mut fs = d.mount(id, 0);
@@ -4649,28 +4658,14 @@ fn a_checkpoint_moves_the_tail_past_retired_pieces() {
     let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG).unwrap();
     write_file(&mut fs, &mut d, f, &vec![1u8; bs]);
     sync(&mut fs, &mut d);
-    drive(&mut fs, &mut d, |x| x.checkpoint()).unwrap();
-    assert!(!fs.data_in_log());
-    let (pid, loc, _) = drive(&mut fs, &mut d, |x| x.log_data(f, 0, &[8u8; 4096]))
+    let (a, _, _) = drive(&mut fs, &mut d, |x| x.log_data(f, 0, &[5u8; 4096]))
         .unwrap()
         .unwrap();
-    assert!(fs.data_in_log());
-    sync(&mut fs, &mut d);
-    d.exec(IoReq::Write {
-        loc,
-        data: vec![8u8; 4096],
-        alt: tess_core::fs::cache::Alts::NONE,
-    });
-    fs.data_retired(pid);
-    assert!(fs.data_in_log());
-    drive(&mut fs, &mut d, |x| x.checkpoint()).unwrap();
-    assert!(!fs.data_in_log());
-    // Another node's write lands; a crash of ours replays nothing over it.
-    d.exec(IoReq::Write {
-        loc,
-        data: vec![9u8; 4096],
-        alt: tess_core::fs::cache::Alts::NONE,
-    });
-    let _crash = d.mount(id, 0);
-    assert_eq!(disk_bytes(&d, loc, 4096), vec![9u8; 4096]);
+    let mut c = fs.sync_begin().unwrap().expect("staged");
+    assert_eq!(fs.piece_durable(a), Some(false));
+    while let Some(r) = c.pop_io() {
+        assert!(d.exec(r).is_none());
+    }
+    fs.sync_end(&c, true);
+    assert_eq!(fs.piece_durable(a), Some(true));
 }

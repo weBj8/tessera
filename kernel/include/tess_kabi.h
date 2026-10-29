@@ -1341,8 +1341,18 @@ int32_t tess_fs_log_data(struct tess_fs *f,
                          uint64_t *id);
 
 /**
- * A replay of this node's journal would write file data it logged
- * (`Fs::data_in_log`, §8.6): a range token's revoke checkpoints.
+ * Whether piece `id` (`tess_fs_log_data`) may be written home now
+ * (`Fs::piece_durable`, §8.6): 1 its group is durable, 0 not yet, -EIO
+ * the mount failed (the replay writes it).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_piece_durable(struct tess_fs *f, uint64_t id);
+
+/**
+ * Pieces are home but their retirement is not logged yet
+ * (`Fs::data_in_log`, §8.6): a range token's revoke commits.
  *
  * # Safety
  * `f` must be live.
