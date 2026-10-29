@@ -149,20 +149,29 @@ pub struct StatFs {
     pub free_files: u64,
 }
 
-/// Metadata blocks kept back from `avail` (§10.6 `reservedPercent` is not
-/// implemented; this only keeps a full file system able to delete files).
-const META_RESERVE_BLOCKS: u64 = 16;
-
-/// Data blocks a writer can fill out of `free`: each needs its share of an
-/// indirect block (a level-1 block maps `ptrs_per_ind` of them; higher
-/// levels are rounded into the reserve).
 /// Most segments (and inode regions) in one allocation report.
 const ALLOC_REPORT_MAX: usize = 4096;
 
+/// Data blocks one file can be given out of `free` (`f_bavail`): the
+/// allocator keeps [`super::alloc::RESERVE_BLOCKS`] for operations that
+/// free space (§10.6), and every data block needs its share of the
+/// indirect blocks above it (a level-1 block maps `ptrs_per_ind` of them,
+/// a level-2 block that many level-1 blocks, ...).
 fn avail_blocks(free: u64, bs: usize) -> u64 {
     let per = tess_format::inode::ptrs_per_ind(bs) as u64;
-    let n = free.saturating_sub(META_RESERVE_BLOCKS);
-    n.saturating_sub(n.div_ceil(per + 1))
+    let n = free.saturating_sub(super::alloc::RESERVE_BLOCKS);
+    let data = n.saturating_sub(n.div_ceil(per + 1));
+    let mut upper = 0;
+    let mut span = per;
+    while let Some(s) = span.checked_mul(per) {
+        let k = data.div_ceil(s);
+        upper += k;
+        if k <= 1 {
+            break;
+        }
+        span = s;
+    }
+    data.saturating_sub(upper)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

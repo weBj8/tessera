@@ -1262,9 +1262,18 @@ fn trim_frees_in_bounded_steps() {
 }
 
 /// statfs' available blocks can all be filled with file data (the
-/// indirect blocks they need come out of the difference to free).
+/// indirect blocks they need come out of the difference to free, the
+/// reserve kept for freeing space too; xfstests generic/103), in calls
+/// of the kernel's size (64 blocks), block by block and in bigger ones;
+/// then the reserve stops the next.
 #[test]
 fn avail_blocks_fit_in_one_file() {
+    for step in [64, 1, 200] {
+        avail_blocks_fill(step);
+    }
+}
+
+fn avail_blocks_fill(step: u64) {
     let mut d = Disks::new(&[256 * MB]);
     let id = d.mkfs(1);
     let mut fs = d.mount(id, 0);
@@ -1273,10 +1282,14 @@ fn avail_blocks_fit_in_one_file() {
     assert!(avail > 1000 && avail < fs.statfs().unwrap().free_blocks);
     let mut b = 0;
     while b < avail {
-        let n = (avail - b).min(200);
+        let n = (avail - b).min(step);
         drive(&mut fs, &mut d, |x| x.alloc_range(f, b, n)).unwrap();
         b += n;
     }
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.alloc_range(f, b, 100)).err(),
+        Some(FsError::NoSpace)
+    );
     drive(&mut fs, &mut d, |x| x.sync()).unwrap();
 }
 

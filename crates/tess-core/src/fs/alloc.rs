@@ -487,7 +487,10 @@ impl Ctx<'_> {
     /// filled by writes can still delete and truncate (a snapshot's
     /// copy-on-write of the indirect blocks they change needs blocks).
     pub fn alloc_for(&mut self, u: Use) -> Result<DiskAddr, FsError> {
-        if !self.alloc.freeing && self.alloc.free_estimate() <= RESERVE_BLOCKS {
+        // The blocks this transaction took so far are not in the count yet
+        // (it changes when the transaction is applied).
+        let free = self.alloc.free_estimate().saturating_sub(self.tx.allocated);
+        if !self.alloc.freeing && free <= RESERVE_BLOCKS {
             return Err(FsError::NoSpace);
         }
         let nr = self.alloc.regions.len();
