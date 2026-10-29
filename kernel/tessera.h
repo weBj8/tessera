@@ -192,6 +192,11 @@ struct tess_disk {
 	u32 n;
 	u64 data_start;
 	struct tess_member m[TESS_MAX_MIRRORS];
+	/* Writes completed on the disk, and how many of them a completed
+	 * flush covers: fsync and commit groups flush what is ahead (§8.2
+	 * rule 2; a write is durable only once a flush issued after it
+	 * completes). */
+	atomic64_t written, flushed;
 };
 
 /* Prefetch reads in flight per node (prefetchThreads, §11.5). */
@@ -550,6 +555,8 @@ static inline void tess_loc_shift(struct tess_loc *l, u64 delta)
 int tess_disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf, size_t len,
 		 bool write);
 int tess_disk_flush(struct tess_sb *s, u32 disk);
+/* Flush every disk with writes that no completed flush covers yet. */
+int tess_disks_flush(struct tess_sb *s);
 /* Data writes in flight, for write intents (§12.4a). */
 static inline u32 tess_wr_begin(struct tess_sb *s)
 {

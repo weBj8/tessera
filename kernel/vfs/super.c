@@ -149,6 +149,10 @@ static int tess_sync_fs(struct super_block *sb, int wait)
 	struct tess_sb *s = TESS_SB(sb);
 	int err;
 
+	/* Data the VFS wrote back for syncfs is durable (§8.2). */
+	err = tess_disks_flush(s);
+	if (err)
+		return err;
 	tess_lock(s);
 	err = tess_sync_locked(s);
 	tess_unlock(s);

@@ -232,6 +232,11 @@
 #define TESS_IO_COPY 5
 
 /**
+ * Flush every disk with writes no flush covers yet ([`IoReq::FlushData`]).
+ */
+#define TESS_IO_FLUSH_DATA 6
+
+/**
  * `chattr` flags in `tess_attr.flags` / `tess_setattr.flags`.
  */
 #define TESS_IFL_IMMUTABLE (1 << 2)

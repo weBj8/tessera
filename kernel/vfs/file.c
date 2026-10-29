@@ -1270,6 +1270,11 @@ int tess_fsync(struct file *file, loff_t start, loff_t end,
 	err = file_write_and_wait_range(file, start, end);
 	if (err)
 		return err;
+	/* The data written is durable, whatever the commit carries (a pure
+	 * overwrite changes no pointer, §8.2). */
+	err = tess_disks_flush(s);
+	if (err)
+		return err;
 	err = sync_inode_metadata(inode, 1);
 	if (err)
 		return err;

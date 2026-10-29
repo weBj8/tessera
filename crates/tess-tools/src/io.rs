@@ -133,6 +133,12 @@ impl DiskSet<'_> {
                 self.disk(disk)?.file.sync_data()?;
                 Ok(None)
             }
+            IoReq::FlushData => {
+                for d in self.disks {
+                    d.file.sync_data()?;
+                }
+                Ok(None)
+            }
         }
     }
 

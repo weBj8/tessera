@@ -461,7 +461,7 @@ Writes that follow each other to adjacent places on one disk, and on the disk of
 ### 8.2 Rules
 
 1. **Write-ahead.** A dirty metadata unit reaches its home location only after the group containing it is durable.
-2. **Ordered data.** New data blocks are written before the commit that publishes their pointers; a block written as a whole is mapped `UNWRITTEN` until its write completes, so a crash leaves zeros, never old data.
+2. **Ordered data.** New data blocks are written, and flushed, before the commit that publishes their pointers: a group carrying block images starts by flushing every disk with writes no flush covers yet (the node counts completed writes and the writes each completed flush covers, per disk); a block written as a whole is mapped `UNWRITTEN` until its write completes, so a crash leaves zeros, never old data.
 3. **Free after commit.** A freed block or inode is not reused before the commit that freed it is durable.
 4. **Token coverage.** A node logs a change to an object only while it holds the object's token in `XW` (§9). So everything in a failed node's journal is covered by tokens nobody else gets until the journal is replayed.
 5. **Checkpoint before giving up.** Before a node gives up `XW` on a metadata token, it commits and writes a checkpoint group: once another node changes those blocks, replaying an older group of this node would undo that change.
@@ -675,7 +675,7 @@ writeback (writepages):
 ```
 
 - A block written only in part maps a new block zeroed first; bytes past EOF are zeroed in the bounce buffer, never in the folio.
-- `fsync` writes back the file's dirty range, waits, and commits the journal.
+- `fsync` writes back the file's dirty range, waits, flushes every disk with writes no flush covers yet (the data of a pure overwrite is on disks no commit writes), and commits the journal. `syncfs` flushes the same way.
 - Size and mtime reach the inode through `write_inode` while the node holds `Range` in `XW`.
 
 ### 11.5 Prefetch

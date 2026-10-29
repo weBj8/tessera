@@ -95,7 +95,7 @@ impl Disks {
                 }
                 None
             }
-            IoReq::Flush { .. } => None,
+            IoReq::Flush { .. } | IoReq::FlushData => None,
         }
     }
 
@@ -4411,5 +4411,40 @@ fn commit_writes_with_copies_merge_and_report_every_owner() {
             scope.contains(o),
             "owner {o} not listed: {scope:?} of {owners:?}"
         );
+    }
+}
+
+/// A commit group with block images first makes the data the embedder
+/// wrote durable on every disk (`FlushData`, ordered data §8.2): its
+/// pointers and `written` marks never reach the journal before the data
+/// they name. An empty group (a checkpoint) has nothing to order.
+#[test]
+fn commit_groups_flush_data_first() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG).unwrap();
+    write_file(&mut fs, &mut d, f, &[5u8; 1000]);
+    fs.sync().unwrap();
+    let mut ios = Vec::new();
+    while let Some(io) = fs.pop_io() {
+        ios.push(io);
+    }
+    assert!(
+        matches!(ios.first(), Some(IoReq::FlushData)),
+        "{:?}",
+        ios.first()
+    );
+    assert_eq!(
+        ios.iter().filter(|r| matches!(r, IoReq::FlushData)).count(),
+        1
+    );
+    for io in ios {
+        assert!(d.exec(io).is_none());
+    }
+    drive(&mut fs, &mut d, |x| x.checkpoint()).unwrap();
+    while let Some(io) = fs.pop_io() {
+        assert!(!matches!(io, IoReq::FlushData));
+        assert!(d.exec(io).is_none());
     }
 }

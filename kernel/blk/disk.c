@@ -355,8 +355,12 @@ static int disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf,
 			return -ENODEV;
 		return member_rw(&d->m[sel], off, buf, len, write);
 	}
-	if (write)
-		return disk_write(s, d, off, buf, len);
+	if (write) {
+		err = disk_write(s, d, off, buf, len);
+		if (!err)
+			atomic64_inc(&d->written);
+		return err;
+	}
 	for (i = 0; i < n; i++) {
 		struct tess_member *m = &d->m[i];
 
@@ -938,7 +942,43 @@ static int zero_unaligned(struct tess_sb *s, const struct tess_io *io,
 	return e;
 }
 
+static int disk_flush(struct tess_sb *s, u32 disk);
+
+/* Make the writes completed on `disk` durable (and count them flushed). */
 int tess_disk_flush(struct tess_sb *s, u32 disk)
+{
+	struct tess_disk *d = get_disk(s, tess_split_disk(disk, &(int){ 0 }));
+	s64 w, f;
+	int err;
+
+	if (!d)
+		return -ENODEV;
+	/* What completed before the flush is issued is what it covers. */
+	w = atomic64_read(&d->written);
+	err = disk_flush(s, disk);
+	if (err)
+		return err;
+	f = atomic64_read(&d->flushed);
+	while (f < w && !atomic64_try_cmpxchg(&d->flushed, &f, w))
+		;
+	return 0;
+}
+
+int tess_disks_flush(struct tess_sb *s)
+{
+	u32 i, n = smp_load_acquire(&s->n_disks);
+	int err = 0;
+
+	for (i = 1; !err && i <= n; i++) {
+		struct tess_disk *d = get_disk(s, i);
+
+		if (d && atomic64_read(&d->written) > atomic64_read(&d->flushed))
+			err = tess_disk_flush(s, i);
+	}
+	return err;
+}
+
+static int disk_flush(struct tess_sb *s, u32 disk)
 {
 	struct tess_disk *d = get_disk(s, tess_split_disk(disk, &(int){ 0 }));
 	bool done = false, up = false, rec = false, live = false;
@@ -1049,6 +1089,9 @@ int tess_commit_run(struct tess_sb *s, struct tess_commit *c)
 		case TESS_IO_FLUSH:
 			e = tess_disk_flush(s, io.disk);
 			break;
+		case TESS_IO_FLUSH_DATA:
+			e = tess_disks_flush(s);
+			break;
 		default:
 			e = -EINVAL;
 		}
@@ -1121,6 +1164,9 @@ int tess_drain(struct tess_sb *s)
 		}
 		case TESS_IO_FLUSH:
 			e = tess_disk_flush(s, io.disk);
+			break;
+		case TESS_IO_FLUSH_DATA:
+			e = tess_disks_flush(s);
 			break;
 		case TESS_IO_COPY: {
 			/* Copy-on-write of a block shared with a snapshot. */

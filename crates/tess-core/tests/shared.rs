@@ -179,7 +179,7 @@ impl Cluster {
                 }
                 None
             }
-            IoReq::Flush { .. } => None,
+            IoReq::Flush { .. } | IoReq::FlushData => None,
         }
     }
 

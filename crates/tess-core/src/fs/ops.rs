@@ -52,6 +52,10 @@ pub enum IoReq {
     },
     /// Make previous writes to `disk` durable.
     Flush { disk: u32 },
+    /// Make every write the embedder completed so far durable, on every
+    /// disk: file data it wrote outside this queue too (ordered data,
+    /// §8.2). A commit group with block images starts with it.
+    FlushData,
 }
 
 /// Metadata blocks of one inode a repair step does at most (§18.2).

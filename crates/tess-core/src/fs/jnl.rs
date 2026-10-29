@@ -461,6 +461,11 @@ impl Journal {
         self.seq = lsn + 1;
         self.checkpointed = false;
         let mut out = Vec::new();
+        // The data its pointers and `written` marks name is durable
+        // before the group is (§8.2 rule 2).
+        if !home.is_empty() {
+            out.push(IoReq::FlushData);
+        }
         for (i, data) in b.pages {
             let (loc, alt) = self.page_locs(geo, i)?;
             out.push(IoReq::Write { loc, data, alt });

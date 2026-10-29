@@ -79,6 +79,8 @@ pub const TESS_IO_WRITE: u32 = 2;
 pub const TESS_IO_ZERO: u32 = 3;
 pub const TESS_IO_FLUSH: u32 = 4;
 pub const TESS_IO_COPY: u32 = 5;
+/// Flush every disk with writes no flush covers yet ([`IoReq::FlushData`]).
+pub const TESS_IO_FLUSH_DATA: u32 = 6;
 
 /// Metadata cache size per mount.
 const CACHE_BYTES: usize = 64 << 20;
@@ -1274,6 +1276,7 @@ fn to_io(r: IoReq, held: &mut Vec<u8>) -> tess_io {
             io.kind = TESS_IO_FLUSH;
             io.disk = disk;
         }
+        IoReq::FlushData => io.kind = TESS_IO_FLUSH_DATA,
         IoReq::Copy {
             from,
             from_alt,
