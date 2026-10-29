@@ -4669,3 +4669,38 @@ fn pieces_of_a_running_commit_wait_for_it() {
     fs.sync_end(&c, true);
     assert_eq!(fs.piece_durable(a), Some(true));
 }
+
+/// A descriptor copy that cannot be read (its disk failing, not yet down)
+/// is missing, not an I/O error: the quorum of the others is read (§7.2;
+/// here by a move of the descriptor, which reads it again first).
+#[test]
+fn an_unreadable_descriptor_copy_is_missing() {
+    let mut d = Disks::new(&[64 * MB, 64 * MB, 64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let mut r = Err(FsError::Need);
+    let mut failed = 0;
+    for _ in 0..100 {
+        r = fs.move_descriptor().map(|_| ());
+        while let Some(io) = fs.pop_io() {
+            match io {
+                IoReq::Read { loc, len, .. } if loc.disk == 2 => {
+                    assert!(fs.read_failed(loc, u64::from(len)));
+                    failed += 1;
+                }
+                io => {
+                    if let Some((loc, data)) = d.exec(io) {
+                        fs.fill(loc, data);
+                    }
+                }
+            }
+        }
+        if !matches!(r, Err(FsError::Need)) {
+            break;
+        }
+    }
+    r.unwrap();
+    assert!(failed >= 2, "both slots of disk 2 read: {failed}");
+    // Anything else failing is an I/O error.
+    assert!(!fs.read_failed(Loc::new(2, 10 * MB), 4096));
+}

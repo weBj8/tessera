@@ -485,6 +485,25 @@ impl Fs {
         }
     }
 
+    /// The read of `loc` failed on every copy. A descriptor copy (§7.2) is
+    /// then just missing, as on a down disk: the read is taken as done
+    /// (an empty slot, which counts for no generation) and `true` is
+    /// returned; the quorum of the others decides. Anything else: `false`,
+    /// an I/O error ([`Fs::io_error`]).
+    pub fn read_failed(&mut self, loc: Loc, len: u64) -> bool {
+        let desc_slot = self.disks.iter().any(|d| {
+            d.index == loc.disk
+                && d.data_start != 0
+                && (loc.off == d.data_start || loc.off == d.data_start + DESC_SLOT_B)
+        });
+        if !desc_slot || len != DESC_BLOCK_SIZE as u64 || self.merged.contains_key(&loc) {
+            return false;
+        }
+        let loc = self.redirect.remove(&loc).unwrap_or(loc);
+        self.cache.fill(loc, alloc::vec![0; DESC_BLOCK_SIZE]);
+        true
+    }
+
     /// An I/O failed: refuse further changes. Changes not yet
     /// committed are dropped, so reads see what the disks hold; with
     /// `errors=remount-ro` reads go on.

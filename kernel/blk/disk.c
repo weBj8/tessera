@@ -1227,6 +1227,11 @@ int tess_drain(struct tess_sb *s)
 				compare_copies(s, &io, buf);
 			if (!e)
 				tess_fs_fill(s->fs, io.disk, io.off, buf, io.len);
+			/* A descriptor copy unreadable: missing, the quorum of
+			 * the others decides (§7.2). */
+			else if (e != -ENOMEM &&
+				 tess_fs_read_failed(s->fs, io.disk, io.off, io.len))
+				e = 0;
 			tess_buf_free(buf, io.len);
 			break;
 		}

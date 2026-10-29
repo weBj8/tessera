@@ -1379,6 +1379,25 @@ pub unsafe extern "C" fn tess_fs_sync_end(f: *mut tess_fs, c: *mut tess_commit, 
     }
 }
 
+/// A `TESS_IO_READ` failed on every copy: whether that is fine
+/// (`Fs::read_failed`: a descriptor copy is missing, quorum decides) or an
+/// I/O error.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_read_failed(
+    f: *mut tess_fs,
+    disk: u32,
+    off: u64,
+    len: u64,
+) -> bool {
+    // SAFETY: caller contract.
+    unsafe { fs(f) }
+        .and_then(|f| f.fs.as_mut())
+        .is_some_and(|x| x.read_failed(Loc::new(disk, off), len))
+}
+
 /// Result of a `TESS_IO_READ`.
 ///
 /// # Safety

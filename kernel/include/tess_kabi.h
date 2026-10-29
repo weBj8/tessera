@@ -1142,6 +1142,16 @@ bool tess_commit_pop_io(struct tess_commit *c, struct tess_io *out);
 void tess_fs_sync_end(struct tess_fs *f, struct tess_commit *c, bool ok);
 
 /**
+ * A `TESS_IO_READ` failed on every copy: whether that is fine
+ * (`Fs::read_failed`: a descriptor copy is missing, quorum decides) or an
+ * I/O error.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+bool tess_fs_read_failed(struct tess_fs *f, uint32_t disk, uint64_t off, uint64_t len);
+
+/**
  * Result of a `TESS_IO_READ`.
  *
  * # Safety
