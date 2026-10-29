@@ -300,7 +300,14 @@ pub struct MountPrepare {
     /// Read the first copy that is up, not a local one first
     /// (`readReplicaPolicy`).
     pub read_first: bool,
+    /// Largest piece of a block a synchronous write logs in the journal
+    /// before its home write (the write cache, §8.6; GPFS
+    /// `--write-cache-threshold`), bytes; 0: off.
+    pub write_cache: u32,
 }
+
+/// Largest write-cache threshold (GPFS: 64 KiB, in steps of 4 KiB).
+pub const MAX_WRITE_CACHE: u32 = 64 * 1024;
 
 /// Longest policy text.
 pub const MAX_POLICY: usize = 64 * 1024;
@@ -319,6 +326,8 @@ impl MountPrepare {
             && self.token_server != 0
             && self.slot_nodes.len() <= usize::from(u16::MAX)
             && self.policy.0.len() <= MAX_POLICY
+            && self.write_cache <= MAX_WRITE_CACHE
+            && self.write_cache.is_multiple_of(4096)
             && disks_ok(&self.disks);
         if ok { Ok(()) } else { Err(WireError::Invalid) }
     }
@@ -455,6 +464,7 @@ impl Mkfs {
             data_copies: 0,
             meta_copies: 0,
             read_first: false,
+            write_cache: 0,
         }
     }
 }

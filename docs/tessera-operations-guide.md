@@ -223,6 +223,8 @@ tess file set-copies /mnt/fs5/big 1 # one file (mmchattr -r)
 tess file copies /mnt/fs5/big
 tess fs restripe fs5 --replicate    # every block gets its file's count again (mmrestripefs -r)
 tess fs set-read-replica fs5 first  # read the first copy (default: a copy on a local disk first)
+tess fs set-write-cache fs5 64K     # log synchronous writes of up to 64 KiB of a block in the journal
+                                    # first (GPFS HAWC; 0: off, the default)
 ```
 
 Disks that stop and come back (GPFS `mmchdisk stop` / `start`):
@@ -588,6 +590,7 @@ Every `tess` command and the IBM Storage Scale command it stands for:
 | `mmchattr -r`, `mmlsattr` | `tess file set-copies`, `copies` |
 | `mmchattr -P` | `tess file migrate` |
 | `mmchconfig readReplicaPolicy` | `tess fs set-read-replica` |
+| `mmchfs --write-cache-threshold` | `tess fs set-write-cache` |
 | `mmrestripefs --check-conflicting-replicas` | `tess fs scrub [--repair [--exclude NSD]]` |
 | `mmfsck` (offline) | `tess fs fsck [--repair]`, `tess-tools fsck` |
 | `mmlspool` | `tess pool list` |

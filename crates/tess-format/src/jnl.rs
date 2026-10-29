@@ -294,6 +294,9 @@ pub mod kind {
     pub const BLOCK_IMAGE_COPIES: u8 = 71;
     /// Blocks of a file with copies that writes may have in flight (§12.4a).
     pub const WRITE_INTENT: u8 = 72;
+    /// File data of a small synchronous write, logged before its home
+    /// write (the write cache, §8.6).
+    pub const DATA_IMAGE: u8 = 73;
     pub const ORPHAN_ADD: u8 = 80;
     pub const ORPHAN_DEL: u8 = 81;
     pub const CHECKPOINT: u8 = 90;
@@ -425,6 +428,17 @@ pub enum LogRecord<'a> {
         alt: [DiskAddr; 2],
         block_type: u16,
         image: &'a [u8],
+    },
+    /// Bytes of block `logical` of file `ino` at `addr` and its other
+    /// copies `alt` (`DiskAddr::NULL`: none), written to the journal
+    /// before their home location (the write cache, §8.6): replay writes
+    /// every copy.
+    DataImage {
+        addr: DiskAddr,
+        alt: [DiskAddr; 2],
+        ino: u64,
+        logical: u64,
+        data: &'a [u8],
     },
     /// Blocks `first..first + count` of `ino` (inode 0: every file) may
     /// have writes in flight to their copies (§12.4a).
@@ -743,6 +757,22 @@ impl<'a> LogRecord<'a> {
                     image: r.take(len)?,
                 }
             }
+            DATA_IMAGE => {
+                let addr = r.get()?;
+                let alt = [r.get()?, r.get()?];
+                r.zeros(4)?;
+                let ino = r.u64()?;
+                let logical = r.u64()?;
+                let len = r.u32()? as usize;
+                r.zeros(4)?;
+                Self::DataImage {
+                    addr,
+                    alt,
+                    ino,
+                    logical,
+                    data: r.take(len)?,
+                }
+            }
             WRITE_INTENT => {
                 let ino = r.u64()?;
                 let first = r.u64()?;
@@ -799,6 +829,7 @@ impl<'a> LogRecord<'a> {
             Self::QuotaDelta { .. } => QUOTA_DELTA,
             Self::BlockImage { .. } => BLOCK_IMAGE,
             Self::BlockImageCopies { .. } => BLOCK_IMAGE_COPIES,
+            Self::DataImage { .. } => DATA_IMAGE,
             Self::WriteIntent { .. } => WRITE_INTENT,
             Self::OrphanAdd { .. } => ORPHAN_ADD,
             Self::OrphanDel { .. } => ORPHAN_DEL,
@@ -828,6 +859,7 @@ impl<'a> LogRecord<'a> {
             Self::QuotaDelta { .. } => 24,
             Self::BlockImage { image, .. } => 24 + image.len(),
             Self::BlockImageCopies { image, .. } => 48 + image.len(),
+            Self::DataImage { data, .. } => 64 + data.len(),
             Self::WriteIntent { .. } => 24,
             Self::OrphanAdd { .. } | Self::OrphanDel { .. } => 16,
             Self::Checkpoint { .. } => 16,
@@ -1048,6 +1080,23 @@ impl<'a> LogRecord<'a> {
                 w.zeros(2)?;
                 w.u32(u32::try_from(image.len()).map_err(|_| FormatError::OutOfRange)?)?;
                 w.bytes(image)?;
+            }
+            Self::DataImage {
+                addr,
+                alt,
+                ino,
+                logical,
+                data,
+            } => {
+                w.put(addr)?;
+                w.put(&alt[0])?;
+                w.put(&alt[1])?;
+                w.zeros(4)?;
+                w.u64(*ino)?;
+                w.u64(*logical)?;
+                w.u32(u32::try_from(data.len()).map_err(|_| FormatError::OutOfRange)?)?;
+                w.zeros(4)?;
+                w.bytes(data)?;
             }
             Self::WriteIntent { ino, first, count } => {
                 w.u64(*ino)?;

@@ -296,7 +296,11 @@ impl Fs {
 
     /// The images a replay writes with a copy on a down disk (§12.4):
     /// recorded on the replayed slot's list.
-    pub(super) fn miss_replay(&mut self, ios: &[super::IoReq]) {
+    pub(super) fn miss_replay(
+        &mut self,
+        ios: &[super::IoReq],
+        data_owners: &BTreeMap<super::cache::Loc, u64>,
+    ) {
         if self.alloc.down.is_empty() {
             return;
         }
@@ -305,7 +309,12 @@ impl Fs {
                 for l in core::iter::once(loc).chain(alt.iter()) {
                     let d = super::split_disk(l.disk).0;
                     if self.alloc.down.contains(&d) {
-                        let o = unit_owner(data, 0);
+                        // Logged file data (§8.6) is its file's; a block
+                        // image names its owner.
+                        let o = data_owners
+                            .get(loc)
+                            .copied()
+                            .unwrap_or_else(|| unit_owner(data, 0));
                         self.miss.pending.insert((d, o));
                     }
                 }

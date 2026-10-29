@@ -198,6 +198,12 @@
 #define TESS_NEED_COMMIT 5
 
 /**
+ * Data the write cache logged must be written home first (§8.6): wait
+ * for a piece to be retired ([`tess_fs_data_retired`]), then retry.
+ */
+#define TESS_NEED_DRAIN 6
+
+/**
  * Disk states (`MountDisk.state`).
  * `tess_fs_map` modes: look up only; allocate a hole (zeroed); allocate
  * for a write of the whole block (unwritten until `tess_fs_written`).
@@ -1306,6 +1312,50 @@ int32_t tess_fs_setattr(struct tess_fs *f,
                         const struct tess_setattr *s,
                         struct tess_ts now,
                         struct tess_attr *out);
+
+/**
+ * The write cache threshold (§8.6, `tess fs set-write-cache`): the most
+ * bytes of a block an fsync logs instead of writing them home; 0: off.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint32_t tess_fs_write_cache(struct tess_fs *f);
+
+/**
+ * Log `len` bytes at `data`, of file `ino` at byte `pos` inside one
+ * block (whole subblocks), in the next commit group (`Fs::log_data`,
+ * §8.6). `*id` 0: not logged (write it the usual way). Else the data is
+ * durable once the next `tess_fs_sync` returns; the caller writes it to
+ * `*loc` (every copy) after that, then calls `tess_fs_data_retired`.
+ *
+ * # Safety
+ * `f` must be live; `data` readable for `len` bytes; outputs writable.
+ */
+int32_t tess_fs_log_data(struct tess_fs *f,
+                         uint64_t ino,
+                         uint64_t pos,
+                         const uint8_t *data,
+                         size_t len,
+                         struct tess_loc *loc,
+                         uint64_t *id);
+
+/**
+ * A replay of this node's journal would write file data it logged
+ * (`Fs::data_in_log`, §8.6): a range token's revoke checkpoints.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+bool tess_fs_data_in_log(struct tess_fs *f);
+
+/**
+ * The piece `id` `tess_fs_log_data` logged is written home (§8.6).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+void tess_fs_data_retired(struct tess_fs *f, uint64_t id);
 
 /**
  * Map logical block `logical` of a regular file. Returns 0 with

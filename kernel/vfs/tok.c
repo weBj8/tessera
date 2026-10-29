@@ -544,6 +544,14 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 			iput(inode);
 		}
 		tess_lock(s);
+		/* The write cache's pieces are home now (their writeback
+		 * ended), but a replay of our journal would still write them:
+		 * the next holder's writes must not be reverted (§8.6). */
+		if (!err && held == TESS_MODE_XW && tess_fs_data_in_log(s->fs)) {
+			err = TESS_RUN(s, tess_fs_sync(s->fs));
+			if (!err)
+				err = TESS_RUN(s, tess_fs_checkpoint(s->fs));
+		}
 	}
 	if (err)
 		/* The token is given up anyway: holding it would block the

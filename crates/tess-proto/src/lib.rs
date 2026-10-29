@@ -41,8 +41,9 @@ pub const PROTO_VERSION: u8 = 1;
 /// Feature level of this build (§18.4): the newest wire messages and
 /// on-disk features it can use. A cluster runs at its *committed* level,
 /// raised by `tess upgrade commit` once every node supports it; a build
-/// whose level is below the committed one cannot join.
-pub const FEATURE_LEVEL: u32 = 1;
+/// whose level is below the committed one cannot join. Level 2: the
+/// write cache (journal records of file data, §8.6).
+pub const FEATURE_LEVEL: u32 = 2;
 /// Oldest committed level this build can run in (mixed-version window:
 /// N and N+1).
 pub const MIN_FEATURE_LEVEL: u32 = 1;

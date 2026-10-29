@@ -19,6 +19,7 @@
 #include <linux/highmem.h>
 #include <linux/mm.h>
 #include <linux/pagemap.h>
+#include <linux/folio_batch.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/writeback.h>
@@ -1260,14 +1261,249 @@ static int tess_mmap_prepare(struct vm_area_desc *desc)
 	return err;
 }
 
+/*
+ * The write cache (§8.6, GPFS's highly available write cache): a piece of
+ * a block an fsync logs in the journal instead of writing it home. Its
+ * folio is taken for writeback (clean, so not written again meanwhile;
+ * not dropped, so never read back from home before the piece is there)
+ * and stays so until tess_piece_home has written it home, after the
+ * commit that logged it.
+ */
+struct tess_piece {
+	struct work_struct work;
+	struct tess_sb *s;
+	struct folio *folio;
+	struct tess_loc loc;
+	void *buf;
+	size_t len;
+	u64 id;
+	u32 ep;
+	int err;		/* the commit failed: not durable, not written */
+};
+
+/* Pieces one fsync logs at most. */
+#define TESS_WC_MAX 64
+/* Dirty folios one fsync looks at for pieces. */
+#define TESS_WC_SCAN (4 * TESS_WC_MAX)
+
+static void tess_piece_home(struct work_struct *w)
+{
+	struct tess_piece *p = container_of(w, struct tess_piece, work);
+	struct tess_sb *s = p->s;
+	struct folio *folio = p->folio;
+	int err = p->err;
+
+	if (!err)
+		err = tess_loc_rw(s, &p->loc, p->buf, p->len, true);
+	tess_wr_end(s, p->ep);
+	tess_lock(s);
+	if (err) {
+		/* Not home: the mount fails, the journal keeps it for the
+		 * replay. */
+		tess_fs_io_error(s->fs);
+		tess_check_errors(s);
+	} else {
+		tess_fs_data_retired(s->fs, p->id);
+	}
+	tess_unlock(s);
+	atomic_dec(&s->data_pending);
+	atomic_inc(&s->data_retires);
+	wake_up_all(&s->data_wq);
+	if (err)
+		mapping_set_error(folio->mapping, err);
+	tess_buf_put(s, p->buf);
+	kfree(p);
+	/* Last: the inode, and the mount, may go once it ends. */
+	folio_end_writeback(folio);
+}
+
+/*
+ * Log one dirty folio, locked (§8.6): taken for writeback and logged, or
+ * written home here as writeback would (a hole, a new block, the cache
+ * full). Returns the piece, NULL if written or not taken.
+ */
+static struct tess_piece *tess_wc_take(struct inode *inode,
+				       struct folio *folio, int *errp)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	loff_t pos = folio_pos(folio), size = i_size_read(inode);
+	size_t len = folio_size(folio);
+	struct tess_piece *p;
+	void *buf;
+	int err;
+
+	if (folio->mapping != inode->i_mapping || folio_test_writeback(folio) ||
+	    !folio_clear_dirty_for_io(folio)) {
+		folio_unlock(folio);
+		return NULL;
+	}
+	folio_start_writeback(folio);
+	folio_unlock(folio);
+	p = kzalloc(sizeof(*p), GFP_NOFS);
+	buf = tess_buf_get(s);
+	if (!p || !buf) {
+		kfree(p);
+		goto write;
+	}
+	memcpy_from_folio(buf, folio, 0, len);
+	/* Bytes past EOF go out as zeroes, as in write_batch. */
+	if (pos + len > size)
+		memset(buf + max_t(loff_t, size - pos, 0), 0,
+		       len - max_t(loff_t, size - pos, 0));
+	err = tess_meta_begin(s, TESS_MODE_XW);
+	if (!err) {
+		err = TESS_RUN(s, tess_fs_log_data(s->fs, inode->i_ino, pos,
+						    buf, len, &p->loc, &p->id));
+		if (!err && p->id) {
+			p->ep = tess_wr_begin(s);
+			atomic_inc(&s->data_pending);
+		}
+		tess_meta_end(s);
+	}
+	if (err || !p->id) {
+		kfree(p);
+		goto write;
+	}
+	INIT_WORK(&p->work, tess_piece_home);
+	p->s = s;
+	p->folio = folio;
+	p->buf = buf;		/* back to the pool once home */
+	p->len = len;
+	return p;
+write:
+	/* As writeback would: write_batch ends the folio's writeback. */
+	if (buf) {
+		err = write_batch(inode, &folio, 1, buf);
+		tess_buf_put(s, buf);
+	} else {
+		err = tess_write_folio(inode, folio);
+		if (err)
+			mapping_set_error(inode->i_mapping, err);
+		folio_end_writeback(folio);
+	}
+	if (err && !*errp)
+		*errp = err;
+	return NULL;
+}
+
+/*
+ * The dirty folios of [start, end] in blocks with at most `wc` dirty
+ * bytes, not whole blocks, become pieces (§8.6). Returns how many, in
+ * `pv`; folios it wrote home instead are done.
+ */
+static int tess_wc_log(struct inode *inode, loff_t start, loff_t end, u32 wc,
+		       struct tess_piece **pv, int *errp)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	pgoff_t index = start >> PAGE_SHIFT, last = end >> PAGE_SHIFT;
+	u64 bs = s->block_size;
+	struct folio_batch fbatch;
+	struct folio **fv;
+	int nf = 0, np = 0, i, j;
+
+	fv = kmalloc_array(TESS_WC_SCAN, sizeof(*fv), GFP_NOFS);
+	if (!fv)
+		return 0;
+	folio_batch_init(&fbatch);
+	while (nf < TESS_WC_SCAN &&
+	       filemap_get_folios_tag(inode->i_mapping, &index, last,
+				      PAGECACHE_TAG_DIRTY, &fbatch)) {
+		for (i = 0; i < folio_batch_count(&fbatch); i++) {
+			if (nf == TESS_WC_SCAN)
+				break;
+			folio_get(fbatch.folios[i]);
+			fv[nf++] = fbatch.folios[i];
+		}
+		folio_batch_release(&fbatch);
+	}
+	/* Runs of folios of one block: their dirty bytes. */
+	for (i = 0; i < nf; i = j) {
+		u64 b = folio_pos(fv[i]) / bs, dirty = 0;
+
+		for (j = i; j < nf && folio_pos(fv[j]) / bs == b; j++)
+			dirty += folio_size(fv[j]);
+		if (dirty > wc || dirty >= bs || np + (j - i) > TESS_WC_MAX)
+			continue;
+		for (; i < j; i++) {
+			struct tess_piece *p;
+
+			folio_lock(fv[i]);
+			p = tess_wc_take(inode, fv[i], errp);
+			if (p)
+				pv[np++] = p;
+		}
+	}
+	for (i = 0; i < nf; i++)
+		folio_put(fv[i]);
+	kfree(fv);
+	return np;
+}
+
+/*
+ * file_write_and_wait_range without waiting for the pieces' folios
+ * (their writeback ends when they are home, after the fsync).
+ */
+static int tess_write_and_wait_but(struct file *file, loff_t start, loff_t end,
+				   struct tess_piece **pv, int np)
+{
+	struct address_space *mapping = file->f_mapping;
+	pgoff_t index = start >> PAGE_SHIFT, last = end >> PAGE_SHIFT;
+	struct folio_batch fbatch;
+	int err, err2, i, k;
+
+	err = filemap_fdatawrite_range(mapping, start, end);
+	folio_batch_init(&fbatch);
+	while (filemap_get_folios_tag(mapping, &index, last,
+				      PAGECACHE_TAG_WRITEBACK, &fbatch)) {
+		for (i = 0; i < folio_batch_count(&fbatch); i++) {
+			struct folio *f = fbatch.folios[i];
+
+			for (k = 0; k < np && pv[k]->folio != f; k++)
+				;
+			if (k == np)
+				folio_wait_writeback(f);
+		}
+		folio_batch_release(&fbatch);
+		cond_resched();
+	}
+	err2 = file_check_and_advance_wb_err(file);
+	return err ? err : err2;
+}
+
 int tess_fsync(struct file *file, loff_t start, loff_t end,
 		      int datasync)
 {
 	struct inode *inode = file_inode(file);
 	struct tess_sb *s = TESS_SB(inode->i_sb);
-	int err;
+	u32 wc = READ_ONCE(s->write_cache);
+	struct tess_piece *pv[TESS_WC_MAX];
+	int err = 0, np = 0, i;
 
-	err = file_write_and_wait_range(file, start, end);
+	/* Small pieces first: logged, then durable with their commit, and
+	 * written home after the fsync returns (§8.6). */
+	if (wc) {
+		np = tess_wc_log(inode, start, end, wc, pv, &err);
+		if (np) {
+			int e = sync_inode_metadata(inode, 1);
+
+			if (!e) {
+				tess_lock(s);
+				e = TESS_RUN(s, tess_fs_sync(s->fs));
+				tess_unlock(s);
+			}
+			for (i = 0; i < np; i++) {
+				if (e && !pv[i]->err)
+					pv[i]->err = e;
+				queue_work(tm.wb_wq, &pv[i]->work);
+			}
+			if (e && !err)
+				err = e;
+		}
+		if (err)
+			return err;
+	}
+	err = np ? tess_write_and_wait_but(file, start, end, pv, np) :
+		   file_write_and_wait_range(file, start, end);
 	if (err)
 		return err;
 	/* The data written is durable, whatever the commit carries (a pure

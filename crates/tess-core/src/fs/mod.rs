@@ -110,6 +110,10 @@ pub enum FsError {
     /// ([`Fs::sync_end`]), then retry. Nothing else may write the journal
     /// meanwhile.
     NeedCommit,
+    /// File data logged by the write cache (§8.6) holds journal space a
+    /// commit needs, or must be home before a checkpoint: wait until the
+    /// embedder writes some of it home ([`Fs::data_retired`]), then retry.
+    NeedDrain,
     /// Across filesets (`EXDEV`, §16.2).
     Xdev,
     /// In use: a fileset's junction (`EBUSY`).

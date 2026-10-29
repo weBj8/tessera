@@ -1139,6 +1139,20 @@ int tess_commit_wait(struct tess_sb *s)
 	return 0;
 }
 
+int tess_data_drain(struct tess_sb *s)
+{
+	int seen = atomic_read(&s->data_retires);
+
+	tess_unlock(s);
+	/* The pieces are written home by workers that need nothing held
+	 * here but the mount lock (tess_piece_home). */
+	wait_event_timeout(s->data_wq,
+			   atomic_read(&s->data_retires) != seen ||
+			   !atomic_read(&s->data_pending), HZ);
+	tess_lock(s);
+	return 0;
+}
+
 /*
  * A commit's I/O in order (journal pages, a flush, the units home, a
  * flush), without the mount lock. After a failure the rest is not run.

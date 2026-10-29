@@ -48,6 +48,7 @@ Tessera follows GPFS where both have a feature. This table maps the concepts; ea
 | Token manager | Token server, one per file system | §9 |
 | Byte-range tokens, metanode | Whole-file range token, inode record tokens | §9.2 |
 | Recovery log per node, log recovery | Journal per log slot, replay by the token server node | §8, §15 |
+| Highly available write cache (HAWC), `--write-cache-threshold` | Write cache in the journal, `tess fs set-write-cache` | §8.6 |
 | Disk leases, expel | Disk leases, expel | §14.4 |
 | File system manager (configuration changes, restripe, `mmdeldisk`) | Barrier token holder and parallel jobs run by every mounting node | §5, §18 |
 | `mmrestripefs -b -r -R`, `mmdeldisk`, `mmadddisk` | `tess fs restripe [--replicate]`, `tess fs remove-disk`, `tess fs add-disk` | §18 |
@@ -473,17 +474,28 @@ Writes that follow each other to adjacent places on one disk, and on the disk of
 - On `fsync`, `fdatasync`, `syncfs`, unmount, and `O_SYNC` writes.
 - After every namespace change on `dirsync` and `sync` mounts and in `chattr +S` directories.
 - When a token it holds in `XW` is revoked (rule 5).
+- On `fsync` with pieces to log (§8.6), first the pieces' group.
 - When the dirty metadata exceeds a quarter of the journal (rule 6).
 
 ### 8.4 Replay
 
-At mount, a node reads its slot's whole journal, finds the newest valid page (highest `(wrap, seq)`), walks back to that group's first page and, if the journal table marks the slot `dirty`, writes the images of the group's complete records home on every copy, then flushes. Only the newest group can be unapplied (step 4 of §8.1 completes, and is flushed, before the next group is written). Replay is idempotent.
+At mount, a node reads its slot's whole journal, finds the newest valid page (highest `(wrap, seq)`) and walks back to the first page of the group its `tail_lsn` names: that group, or an older one whose logged file data is not home yet (§8.6). If the journal table marks the slot `dirty`, it writes home, on every copy, the logged data of every complete group from there in order, then the block images of the newest group if it is complete, then flushes. Only the newest group's images can be unapplied (step 4 of §8.1 completes, and is flushed, before the next group is written; a block an older image names may hold something else since). Replay is idempotent.
 
 Replay of another node's journal (recovery, §15.1) is the same procedure run by the recovering node on a private handle for that slot, followed by a checkpoint.
 
 ### 8.5 Journal table
 
 A node marks its slot `dirty` in the journal table (under the `FsGlobal(2)` token) before its first change, and `clean` at a clean unmount. A mount of a `dirty` slot replays it; the offline fsck refuses to run while any slot other than its own is `dirty`.
+
+### 8.6 Write cache
+
+GPFS's highly available write cache (HAWC) makes small synchronous writes durable in the recovery log and writes them home behind the application. Tessera does the same with its journal, per file system: `tess fs set-write-cache FS SIZE` (GPFS `mmchfs --write-cache-threshold`), 0 (off, the default) to 64 KiB in steps of 4 KiB. It needs feature level 2 (§18.4): older builds cannot replay the records.
+
+- **What is logged.** On `fsync` (also `O_SYNC`, `O_DSYNC` writes), the dirty pages of each block with at most SIZE dirty bytes, and not all of the block, become *pieces*, at most 64 per call: each is taken for writeback, the block is mapped as for a write, and the bytes go into the next commit group as a `DataImage` record with the block's home location on every copy and its file. A hole, a block allocated or copied on write by that map (a snapshot shares it, §16.1), or logged data already holding a quarter of the journal: the page is written home as usual instead.
+- **Durable.** The fsync commits the group (the pieces with whatever metadata is dirty) and returns once the journal is flushed. The rest of the range is written and waited for as usual.
+- **Home.** After the commit, workers write each piece home on every copy that is not down (copies it misses are marked stale like any data write's, §12.7; the block's write intent stays open, §12.4a) and *retire* it. The page stays under writeback until then: it is neither written again nor dropped, so no read finds the old home contents.
+- **Tail.** Every page names as `tail_lsn` the oldest group with a piece not retired, and the writer never overwrites that group's pages: a commit that needs them waits until pieces are home (`NeedDrain`). The first group written after a retirement flushes every disk with unflushed writes first, so the piece is durable at home before the tail moves past it. A checkpoint (rule 5 of §8.2) waits until every piece is home, so another node never sees this node's log write data over its own.
+- **Ordering.** A truncate or delete waits for the pages' writeback, so a piece is home before its block can be freed; a token revoke writes the file back and checkpoints, so a piece is home before another node may write the range.
 
 ---
 
@@ -1083,6 +1095,7 @@ One CLI, `tess`, talking to the local `tesserad` (root only). Every command corr
 | `fs restripe [--replicate]`, `fs migrate` | `mmrestripefs -b`, `-r`, `-p` | restripe |
 | `fs set-copies [--meta]`, `file set-copies`, `file copies` | `mmchfs -r/-m` + `mmrestripefs -R`, `mmchattr -r`, `mmlsattr` | replication |
 | `fs set-read-replica` | `mmchconfig readReplicaPolicy` | read copy |
+| `fs set-write-cache` | `mmchfs --write-cache-threshold` | small synchronous writes logged first (§8.6) |
 | `fs scrub [--repair [--exclude NSD,…]]` | `mmrestripefs --check-conflicting-replicas`, `diskReadExclusionList` + `mmrestripefile -c` | replica compare and repair |
 | `fs fsck [--repair]` | `mmfsck` (offline) | consistency check |
 | `pool list`, `file pool`, `file migrate` | `mmlspool`, `mmlsattr`, `mmchattr -P` | pools |

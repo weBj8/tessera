@@ -15,7 +15,9 @@
 # (harness `up`). Results: $LOGS/bench/results.txt (one "CASE TEST VALUE
 # UNIT" per line) and results.md (a table). BENCH_SIZE (2G) is the size of
 # the sequential files, BENCH_TIME (30) the seconds of each random test,
-# BENCH_FILES (5000) the files of each metadata test.
+# BENCH_FILES (5000) the files of each metadata test. The tessera cases
+# run with the write cache (§8.6) at BENCH_WRITE_CACHE (64K; 0: off), as
+# CephFS's BlueStore defers small writes through its own log by default.
 # Every run first caps each VM's disks, link and CPUs (tests/vm/limits.sh;
 # BENCH_LIMITS=0 skips it), so that a VM is one node with its own
 # hardware instead of the whole host, and three nodes have three times as
@@ -31,6 +33,7 @@ CEPH_VMS=(ceph-1 ceph-2 ceph-3)
 SIZE=${BENCH_SIZE:-2G}
 SECS=${BENCH_TIME:-30}
 FILES=${BENCH_FILES:-5000}
+WRITE_CACHE=${BENCH_WRITE_CACHE:-64K}
 M=/mnt/bench
 
 log() { echo "== $*" >&2; }
@@ -159,7 +162,8 @@ case_tess1() {
 	log "tess1: tessera on $v's data disk"
 	fresh_disk "$v"
 	vm "$v" "tess nsd create d1 --device $(data_disk "$v") --force >/dev/null
-		tess fs create fsb --nsd d1 --slots 3 >/dev/null && tess fs mount fsb $M >/dev/null"
+		tess fs create fsb --nsd d1 --slots 3 >/dev/null && tess fs set-write-cache fsb $WRITE_CACHE >/dev/null &&
+		tess fs mount fsb $M >/dev/null"
 	single_node tess1
 	vm "$v" "umount $M"
 }
@@ -249,7 +253,8 @@ tess_multi() {
 		vm "${VMS[i]}" "tess nsd create d$((i + 1)) --device $(data_disk "${VMS[i]}") --fg $((i + 1)) --force >/dev/null"
 	done
 	sleep 2
-	vm "${VMS[0]}" "tess fs create fsb --nsd d1 --nsd d2 --nsd d3 --slots 3 --copies $copies --meta-copies $copies >/dev/null"
+	vm "${VMS[0]}" "tess fs create fsb --nsd d1 --nsd d2 --nsd d3 --slots 3 --copies $copies --meta-copies $copies >/dev/null &&
+		tess fs set-write-cache fsb $WRITE_CACHE >/dev/null"
 	sleep 2
 	for i in "${VMS[@]}"; do
 		vm "$i" "tess fs mount fsb $M >/dev/null"

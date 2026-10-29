@@ -13,8 +13,15 @@
 //!
 //! Every group also lists the node's open write intents (§12.4a): ranges
 //! of file blocks with copies that its data writes may have in flight.
+//!
+//! The write cache (§8.6) logs the data of small synchronous writes in a
+//! group as `DataImage` records; the embedder writes them home after the
+//! group is durable. Until a group's pieces are home (retired), every page
+//! names that group's first LSN as `tail_lsn` and the writer does not
+//! overwrite its pages: replay applies the data of every complete group
+//! from there, and the block images of the newest group only.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
 use tess_format::addr::{BlockPtr, DiskAddr};
@@ -59,6 +66,43 @@ pub struct Journal {
     /// Write intents of the newest group found by a replaying scan:
     /// `(ino, first block, count)`.
     pub found: Vec<(u64, u64, u32)>,
+    /// Pieces of file data the next group logs (the write cache, §8.6).
+    staged: Vec<Piece>,
+    /// Groups with logged pieces not home yet, oldest first.
+    open: VecDeque<OpenGroup>,
+    /// Pieces retired since the last group: it flushes every disk first,
+    /// so that their home writes are durable before its tail moves past
+    /// them.
+    retired: bool,
+    /// The newest group on disk names logged data in its tail: a replay
+    /// would write it home again.
+    tail_data: bool,
+    /// The files whose logged data a replaying scan writes home, by the
+    /// location written (copies missed on a down disk are theirs).
+    pub replay_owners: BTreeMap<Loc, u64>,
+}
+
+/// File data of a small synchronous write, logged by a commit group
+/// before the embedder writes it home (the write cache, §8.6).
+#[derive(Debug, Clone)]
+pub struct Piece {
+    pub id: u64,
+    pub loc: Loc,
+    pub alt: Alts,
+    pub ino: u64,
+    pub logical: u64,
+    pub data: Vec<u8>,
+}
+
+/// A commit group whose logged pieces are not all home.
+#[derive(Debug, Clone)]
+struct OpenGroup {
+    /// LSN of its `TxBegin`: the tail every page names until it closes.
+    lsn: u64,
+    /// Its first page: the writer stops short of it.
+    first_page: u64,
+    ids: BTreeSet<u64>,
+    bytes: usize,
 }
 
 /// Blocks per write intent (§12.4a): 16 MiB of 64 KiB blocks. Random
@@ -100,6 +144,49 @@ impl Journal {
             intents_new: false,
             epoch: 1,
             found: Vec::new(),
+            staged: Vec::new(),
+            open: VecDeque::new(),
+            retired: false,
+            tail_data: false,
+            replay_owners: BTreeMap::new(),
+        }
+    }
+
+    /// A replay of the journal as it is on disk would write logged file
+    /// data (§8.6): before another node may write that data's range, a
+    /// checkpoint moves the tail past it.
+    pub fn data_in_tail(&self) -> bool {
+        self.tail_data || !self.open.is_empty() || !self.staged.is_empty()
+    }
+
+    /// Log `p` in the next group (§8.6).
+    pub fn stage(&mut self, p: Piece) {
+        self.staged.push(p);
+    }
+
+    /// Bytes of file data staged or logged and not home yet.
+    pub fn data_bytes(&self) -> usize {
+        self.staged.iter().map(|p| p.data.len()).sum::<usize>()
+            + self.open.iter().map(|g| g.bytes).sum::<usize>()
+    }
+
+    /// Pieces staged for the next group.
+    pub fn has_staged(&self) -> bool {
+        !self.staged.is_empty()
+    }
+
+    /// Piece `id` is written home (on every copy that is not down): the
+    /// groups whose pieces are all home close, and the next group's tail
+    /// moves past them.
+    pub fn retire(&mut self, id: u64) {
+        for g in self.open.iter_mut() {
+            if g.ids.remove(&id) {
+                self.retired = true;
+                break;
+            }
+        }
+        while self.open.front().is_some_and(|g| g.ids.is_empty()) {
+            self.open.pop_front();
         }
     }
 
@@ -127,8 +214,9 @@ impl Journal {
     pub fn intent_group(&mut self, geo: &Geometry) -> Result<Vec<IoReq>, FsError> {
         let out = self.commit(geo, core::iter::empty())?;
         // No images: replaying it applies nothing (an earlier group's home
-        // writes were queued before this group's pages).
-        self.checkpointed = true;
+        // writes were queued before this group's pages), unless logged
+        // data is not home yet.
+        self.checkpointed = self.open.is_empty();
         Ok(out)
     }
 
@@ -152,8 +240,12 @@ impl Journal {
     /// the metadata this node logged (metadata token given up, §8.4):
     /// replaying an older group would revert their changes. Returns no I/O
     /// if the journal is already checkpointed.
+    /// Logged data must be home first ([`FsError::NeedDrain`]).
     pub fn checkpoint(&mut self, geo: &Geometry) -> Result<Vec<IoReq>, FsError> {
-        if self.checkpointed {
+        if !self.open.is_empty() || !self.staged.is_empty() {
+            return Err(FsError::NeedDrain);
+        }
+        if self.checkpointed && !self.tail_data {
             return Ok(Vec::new());
         }
         let out = self.commit(geo, core::iter::empty())?;
@@ -213,6 +305,11 @@ impl Journal {
         replay: bool,
     ) -> Result<Vec<IoReq>, FsError> {
         self.load(geo, cache)?;
+        self.staged.clear();
+        self.open.clear();
+        self.retired = false;
+        self.tail_data = false;
+        self.replay_owners.clear();
         let n = self.n_pages();
         let mut hdrs: Vec<Option<LogPageHeader>> = Vec::new();
         for i in 0..n {
@@ -271,16 +368,20 @@ impl Journal {
                     self.found.push((0, 0, 0));
                 }
             }
+            self.tail_data = recs
+                .iter()
+                .any(|r| r.lsn >= nh.tail_lsn && r.kind == tess_format::jnl::kind::DATA_IMAGE);
             self.checkpointed = !recs.iter().any(|r| {
                 r.lsn >= nh.tail_lsn
                     && matches!(
                         r.kind,
                         tess_format::jnl::kind::BLOCK_IMAGE
                             | tess_format::jnl::kind::BLOCK_IMAGE_COPIES
+                            | tess_format::jnl::kind::DATA_IMAGE
                     )
             });
             if replay {
-                out = Self::replay(geo, &recs, nh.tail_lsn)?;
+                (out, self.replay_owners) = Self::replay(geo, &recs, nh.tail_lsn)?;
                 // Versions written by the replay count as seen (§7.3).
                 for r in &out {
                     if let IoReq::Write { loc, data, .. } = r
@@ -341,20 +442,45 @@ impl Journal {
         }
     }
 
-    /// I/O re-applying complete groups at or after `tail`.
-    fn replay(geo: &Geometry, recs: &[Rec], tail: u64) -> Result<Vec<IoReq>, FsError> {
+    /// I/O re-applying what the journal holds from `tail`: the logged data
+    /// of every complete group (§8.6), then the block images of the newest
+    /// group if it is complete (the home writes of the groups before it
+    /// were flushed before it was written; a block an older image names
+    /// may hold something else since). Also the file each data write
+    /// belongs to.
+    #[allow(clippy::type_complexity)]
+    fn replay(
+        geo: &Geometry,
+        recs: &[Rec],
+        tail: u64,
+    ) -> Result<(Vec<IoReq>, BTreeMap<Loc, u64>), FsError> {
         let mut out = Vec::new();
-        let mut group: Option<Vec<IoReq>> = None;
+        let mut owners = BTreeMap::new();
+        let mut images: Vec<IoReq> = Vec::new();
+        // (start lsn, data, owners, images) of the group being read.
+        #[allow(clippy::type_complexity)]
+        let mut group: Option<(u64, Vec<IoReq>, Vec<(Loc, u64)>, Vec<IoReq>)> = None;
         let mut count = 0u32;
+        let loc_of =
+            |a: DiskAddr| -> Result<Loc, FsError> { Ok(Loc::new(a.disk, geo.byte_off(a)?)) };
+        let alts_of = |alt: &[DiskAddr; 2]| -> Result<Alts, FsError> {
+            let mut a = Alts::NONE;
+            for (s, x) in a.0.iter_mut().zip(alt.iter()) {
+                if !x.is_null() {
+                    *s = loc_of(*x)?;
+                }
+            }
+            Ok(a)
+        };
         for r in recs.iter().filter(|r| r.lsn >= tail) {
             match (LogRecord::decode(r.kind, &r.body)?, group.as_mut()) {
                 (LogRecord::TxBegin, _) => {
-                    group = Some(Vec::new());
+                    group = Some((r.lsn, Vec::new(), Vec::new(), Vec::new()));
                     count = 1;
                 }
                 (LogRecord::BlockImage { addr, image, .. }, Some(g)) => {
-                    g.push(IoReq::Write {
-                        loc: Loc::new(addr.disk, geo.byte_off(addr)?),
+                    g.3.push(IoReq::Write {
+                        loc: loc_of(addr)?,
                         data: image.to_vec(),
                         alt: Alts::NONE,
                     });
@@ -366,35 +492,57 @@ impl Journal {
                     },
                     Some(g),
                 ) => {
-                    let mut a = Alts::NONE;
-                    for (s, x) in a.0.iter_mut().zip(alt.iter()) {
-                        if !x.is_null() {
-                            *s = Loc::new(x.disk, geo.byte_off(*x)?);
-                        }
-                    }
-                    g.push(IoReq::Write {
-                        loc: Loc::new(addr.disk, geo.byte_off(addr)?),
+                    g.3.push(IoReq::Write {
+                        loc: loc_of(addr)?,
                         data: image.to_vec(),
-                        alt: a,
+                        alt: alts_of(&alt)?,
                     });
+                    count += 1;
+                }
+                (
+                    LogRecord::DataImage {
+                        addr,
+                        alt,
+                        ino,
+                        data,
+                        ..
+                    },
+                    Some(g),
+                ) => {
+                    let loc = loc_of(addr)?;
+                    g.1.push(IoReq::Write {
+                        loc,
+                        data: data.to_vec(),
+                        alt: alts_of(&alt)?,
+                    });
+                    g.2.push((loc, ino));
                     count += 1;
                 }
                 (LogRecord::WriteIntent { .. }, Some(_)) => count += 1,
                 (LogRecord::TxEnd { n_records }, Some(_)) => {
-                    if n_records == count {
-                        out.extend(group.take().unwrap_or_default());
+                    if let Some((_, data, own, imgs)) = group.take()
+                        && n_records == count
+                    {
+                        out.extend(data);
+                        owners.extend(own);
+                        // A later complete group replaces them.
+                        images = imgs;
                     }
-                    group = None;
                 }
                 // Records outside a group, or kinds this version does not
                 // write: the group cannot be trusted.
                 _ => return Err(FsError::Corrupt),
             }
         }
+        // The newest group torn: no images (its own never completed).
+        if group.is_some() {
+            images.clear();
+        }
+        out.extend(images);
         if !out.is_empty() {
             push_flushes(&mut out);
         }
-        Ok(out)
+        Ok((out, owners))
     }
 
     /// Write one commit group holding every dirty unit, then checkpoint the
@@ -405,6 +553,7 @@ impl Journal {
         dirty: impl Iterator<Item = Dirty<'a>>,
     ) -> Result<Vec<IoReq>, FsError> {
         let tail = self.seq;
+        let first_page = self.head;
         let mut b = Pages::new(tail, self)?;
         let mut lsn = tail;
         let mut home = Vec::new();
@@ -431,7 +580,22 @@ impl Journal {
                 lsn += 1;
             }
         }
-        self.intents_new = false;
+        // Logged file data (§8.6): home once the group is durable.
+        for p in &self.staged {
+            let mut alt = [DiskAddr::NULL; 2];
+            for (s, l) in alt.iter_mut().zip(p.alt.iter()) {
+                *s = geo.addr_of(l.disk, l.off)?;
+            }
+            let r = LogRecord::DataImage {
+                addr: geo.addr_of(p.loc.disk, p.loc.off)?,
+                alt,
+                ino: p.ino,
+                logical: p.logical,
+                data: &p.data,
+            };
+            b.record(&r, lsn, &mut body)?;
+            lsn += 1;
+        }
         for u in dirty {
             let addr = geo.addr_of(u.loc.disk, u.loc.off)?;
             if u.alt.is_none() {
@@ -469,13 +633,32 @@ impl Journal {
         self.wrap = b.wrap;
         self.seq = lsn + 1;
         self.checkpointed = false;
+        self.intents_new = false;
+        if !self.staged.is_empty() {
+            let pieces = core::mem::take(&mut self.staged);
+            // Inserted one by one: collecting sorts with a stack buffer
+            // past the kernel's frame limit.
+            let mut ids = BTreeSet::new();
+            for p in &pieces {
+                ids.insert(p.id);
+            }
+            self.open.push_back(OpenGroup {
+                lsn: tail,
+                first_page,
+                bytes: pieces.iter().map(|p| p.data.len()).sum(),
+                ids,
+            });
+        }
+        // Its pages name the oldest open group's start as their tail.
+        self.tail_data = !self.open.is_empty();
         let mut out = Vec::new();
-        // The data its pointers and `written` marks name, and the previous
-        // group's units home, are durable before the group is (§8.2): the
-        // data flush covers every disk; without one (no images) the
-        // previous home disks are flushed.
+        // The data its pointers and `written` marks name, the previous
+        // group's units home and the logged pieces written home since the
+        // last group are durable before the group is (§8.2, §8.6): the
+        // data flush covers every disk; without one (no images, nothing
+        // retired) the previous home disks are flushed.
         let prev = core::mem::take(&mut self.home_disks);
-        if !home.is_empty() {
+        if !home.is_empty() || core::mem::take(&mut self.retired) {
             out.push(IoReq::FlushData);
         } else {
             out.extend(prev.into_iter().map(|disk| IoReq::Flush { disk }));
@@ -517,6 +700,11 @@ impl Journal {
 /// current one is `pages.last()` (positioned at `pos`).
 struct Pages {
     tail: u64,
+    /// The `tail_lsn` its pages name: the oldest group with logged data
+    /// not home (§8.6), else this one.
+    log_tail: u64,
+    /// Pages it may use: those up to the oldest such group's first page.
+    limit: u64,
     page_lsn: Option<u64>,
     pages: Vec<(u64, Vec<u8>)>,
     pos: (usize, u16),
@@ -528,8 +716,15 @@ struct Pages {
 
 impl Pages {
     fn new(tail: u64, j: &Journal) -> Result<Self, FsError> {
+        let n = j.n_pages();
+        let (log_tail, limit) = match j.open.front() {
+            Some(g) => (g.lsn, (g.first_page + n - j.head) % n),
+            None => (tail, n - 1),
+        };
         let mut p = Self {
             tail,
+            log_tail,
+            limit,
             page_lsn: None,
             pages: Vec::new(),
             pos: (0, 0),
@@ -556,8 +751,13 @@ impl Pages {
         self.pages.push((self.head, buf));
         self.head += 1;
         self.pos = (0, 0);
-        if self.pages.len() as u64 >= self.n_pages {
-            return Err(FsError::NoSpace);
+        if self.pages.len() as u64 > self.limit {
+            // Logged data not home holds the pages it needs: wait for it.
+            return Err(if self.limit < self.n_pages - 1 {
+                FsError::NeedDrain
+            } else {
+                FsError::NoSpace
+            });
         }
         Ok(())
     }
@@ -571,7 +771,7 @@ impl Pages {
     /// Seal the current page with `flags`; with `more`, open the next.
     fn seal(&mut self, flags: u16, more: bool) -> Result<(), FsError> {
         let seq = self.page_lsn.take().unwrap_or(self.tail);
-        let (slot, wrap, tail) = (self.slot, self.wrap, self.tail);
+        let (slot, wrap, tail) = (self.slot, self.wrap, self.log_tail);
         self.writer()?.finish(slot, seq, wrap, flags, tail)?;
         if more { self.open() } else { Ok(()) }
     }

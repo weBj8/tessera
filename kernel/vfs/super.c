@@ -465,6 +465,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	spin_lock_init(&s->bufs_lock);
 	INIT_DELAYED_WORK(&s->sync_work, tess_sync_work);
 	init_waitqueue_head(&s->commit_wq);
+	init_waitqueue_head(&s->data_wq);
 	INIT_DELAYED_WORK(&s->alloc_work, tess_alloc_work);
 	s->wr_epoch = 1;	/* the core's first write epoch */
 	INIT_DELAYED_WORK(&s->withdraw_work, tess_withdraw_work);
@@ -506,6 +507,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 							  &root));
 		s->block_size = tess_fs_block_size(s->fs);
 		WRITE_ONCE(s->read_first, tess_fs_read_first(s->fs));
+		WRITE_ONCE(s->write_cache, tess_fs_write_cache(s->fs));
 		tess_meta_end(s);
 	}
 	if (err) {

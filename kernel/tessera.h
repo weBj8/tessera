@@ -263,6 +263,13 @@ struct tess_sb {
 	struct delayed_work withdraw_work;
 	bool errors_shutdown;		/* errors=shutdown */
 	bool read_first;		/* readReplicaPolicy=first (§12) */
+	/* The write cache (§8.6): an fsync logs at most this many bytes of a
+	 * block in the journal (0: off); pieces logged and not home yet,
+	 * pieces retired (counted), and the drains waiting for them. */
+	u32 write_cache;
+	atomic_t data_pending;
+	atomic_t data_retires;
+	wait_queue_head_t data_wq;
 	bool meta_trace;		/* trace_meta applied to this mount */
 	/* Token requests to the server in flight (a revoke of a key this
 	 * node does not hold says whether it may still get it). */
@@ -399,6 +406,15 @@ void tess_lock_report(struct tess_sb *s, const char *why);
 		if (__r == TESS_NEED_COMMIT) {				\
 			__e = ++__n > TESS_MAX_RETRIES ? -EIO		\
 							: tess_commit_wait(s); \
+			if (__e) {					\
+				__r = __e;				\
+				break;					\
+			}						\
+			continue;					\
+		}							\
+		if (__r == TESS_NEED_DRAIN) {				\
+			__e = ++__n > TESS_MAX_RETRIES ? -EIO		\
+							: tess_data_drain(s); \
 			if (__e) {					\
 				__r = __e;				\
 				break;					\
@@ -579,6 +595,9 @@ int tess_commit_run(struct tess_sb *s, struct tess_commit *c);
 /* With the mount lock: wait until the periodic commit's I/O ended
  * (TESS_NEED_COMMIT); the lock is dropped meanwhile. */
 int tess_commit_wait(struct tess_sb *s);
+/* With the mount lock: wait until the write cache wrote a piece home, or
+ * a second passed (TESS_NEED_DRAIN); the lock is dropped meanwhile. */
+int tess_data_drain(struct tess_sb *s);
 
 /* vfs/super.c */
 int tess_fs_register(void);

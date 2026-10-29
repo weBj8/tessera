@@ -4,8 +4,11 @@
 #   chaosw.sh MNT TAG
 # Writes files and syncs them, and appends "NAME SIZE" to /root/acked only
 # once the file is durable: written with fsync, or (every fifth) written
-# to a temporary name, fsynced, renamed and its directory fsynced. Runs
-# fsstress beside it. Stops at the first error (the node was cut off).
+# to a temporary name, fsynced, renamed and its directory fsynced, or
+# (every third) written as zeroes with fsync and then overwritten in
+# synchronous 4 KiB writes (O_SYNC: the write cache's pieces, §8.6, when
+# it is on). Runs fsstress beside it. Stops at the first error (the node
+# was cut off).
 #
 # fsstress cleans its directory after each loop of 5000 operations (-c),
 # and the directories of this node's earlier runs (left by a kill) are
@@ -31,6 +34,9 @@ while :; do
 	if [ $((i % 5)) = 0 ]; then
 		yes "$tag.$i" | head -c $n | dd of="$f.tmp" conv=fsync status=none &&
 			mv "$f.tmp" "$f" && xfs_io -c fsync "$m/w" || break
+	elif [ $((i % 3)) = 0 ]; then
+		head -c $n /dev/zero | dd of="$f" conv=fsync status=none &&
+			yes "$tag.$i" | head -c $n | dd of="$f" bs=4096 iflag=fullblock oflag=sync conv=notrunc status=none || break
 	else
 		yes "$tag.$i" | head -c $n | dd of="$f" conv=fsync status=none || break
 	fi

@@ -352,6 +352,12 @@ enum FsCmd {
         #[arg(value_parser = ["local", "first"])]
         policy: String,
     },
+    /// The write cache (GPFS `mmchfs --write-cache-threshold`, §8.6): a
+    /// synchronous write (fsync, O_SYNC) of at most SIZE bytes of a block
+    /// is logged in the journal and written home after it returns. 0
+    /// turns it off; at most 64K, in steps of 4K. Needs feature level 2.
+    /// Takes effect at once.
+    SetWriteCache { name: String, size: String },
     /// Check a file system unmounted on every node (§18.5); exit status 1
     /// if problems remain.
     Fsck {
@@ -817,6 +823,34 @@ fn run(cli: Cli) -> Res {
             })?;
             println!("{name} reads the {policy} copy, epoch {}", c.cluster.epoch);
         }
+        Cmd::Fs(FsCmd::SetWriteCache { name, size }) => {
+            let bytes = parse_size(&size)?;
+            let max = u64::from(tess_proto::ctl::MAX_WRITE_CACHE);
+            if bytes > max || !bytes.is_multiple_of(4096) {
+                return Err(format!(
+                    "the write cache threshold is 0 to {}K in steps of 4K",
+                    max / 1024
+                )
+                .into());
+            }
+            let (_, c) = api.update(|c| {
+                if bytes > 0 && c.cluster.level < 2 {
+                    return Err("the write cache needs feature level 2: tess upgrade commit".into());
+                }
+                let f = c
+                    .filesystems
+                    .iter_mut()
+                    .find(|f| f.name == name)
+                    .ok_or("no such file system")?;
+                f.write_cache = bytes as u32;
+                Ok(())
+            })?;
+            println!(
+                "{name} logs synchronous writes of at most {} KiB per block, epoch {}",
+                bytes / 1024,
+                c.cluster.epoch
+            );
+        }
         Cmd::Fs(FsCmd::SetCopies {
             name,
             copies,
@@ -967,6 +1001,7 @@ fn run(cli: Cli) -> Res {
             };
             let f = FsConfig {
                 read_replica: tesserad::config::ReadReplica::Local,
+                write_cache: 0,
                 name: name.clone(),
                 id: hex(&random_id()?),
                 log_slots: slots,

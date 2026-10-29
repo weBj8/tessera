@@ -417,6 +417,12 @@ pub struct FsConfig {
     /// is one, `first` the first copy that is up.
     #[serde(default, skip_serializing_if = "ReadReplica::is_local")]
     pub read_replica: ReadReplica,
+    /// Largest piece of a block a synchronous write logs in the journal
+    /// before writing it home (the write cache, GPFS
+    /// `--write-cache-threshold`, §8.6), bytes: 0 (off, default) to 64 KiB
+    /// in steps of 4 KiB. Needs feature level 2.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub write_cache: u32,
 }
 
 /// Which copy of a block is read (`FsConfig::read_replica`).
@@ -435,6 +441,10 @@ impl ReadReplica {
 }
 
 fn is_zero_u8(n: &u8) -> bool {
+    *n == 0
+}
+
+fn is_zero_u32(n: &u32) -> bool {
     *n == 0
 }
 
@@ -597,7 +607,8 @@ impl ClusterConfig {
                 name: name.to_owned(),
                 id: hex(&id),
                 epoch: 1,
-                level: 1,
+                // Every node of a new cluster runs this build.
+                level: tess_proto::FEATURE_LEVEL,
             },
             nodes: Vec::new(),
             nsds: Vec::new(),
@@ -1073,6 +1084,7 @@ impl ClusterConfig {
             data_copies: f.data_copies,
             meta_copies: f.meta_copies,
             read_first: f.read_replica == ReadReplica::First,
+            write_cache: f.write_cache,
         };
         p.check()
             .map_err(|_| invalid(format!("file system {} is not mountable", f.name)))?;
@@ -1300,6 +1312,7 @@ mod tests {
         }
         let mut mf = FsConfig {
             read_replica: ReadReplica::Local,
+            write_cache: 0,
             name: "mir".into(),
             id: hex(&[4; 16]),
             log_slots: 3,
@@ -1313,6 +1326,7 @@ mod tests {
         // Pools: dataOnly disks outside system, a policy naming known pools.
         let pf = FsConfig {
             read_replica: ReadReplica::Local,
+            write_cache: 0,
             name: "pooled".into(),
             id: hex(&[5; 16]),
             log_slots: 3,

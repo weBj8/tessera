@@ -54,6 +54,9 @@ pub const TESS_NEED_DISK: i32 = 4;
 /// The periodic commit's I/O is running without the mount lock
 /// ([`tess_fs_sync_begin`]): wait until it ended, then retry.
 pub const TESS_NEED_COMMIT: i32 = 5;
+/// Data the write cache logged must be written home first (§8.6): wait
+/// for a piece to be retired ([`tess_fs_data_retired`]), then retry.
+pub const TESS_NEED_DRAIN: i32 = 6;
 /// Disk states (`MountDisk.state`).
 /// `tess_fs_map` modes: look up only; allocate a hole (zeroed); allocate
 /// for a write of the whole block (unwritten until `tess_fs_written`).
@@ -315,6 +318,7 @@ fn errno(e: FsError) -> i32 {
         FsError::NeedTok => TESS_NEED_TOK,
         FsError::NeedDisk => TESS_NEED_DISK,
         FsError::NeedCommit => TESS_NEED_COMMIT,
+        FsError::NeedDrain => TESS_NEED_DRAIN,
         FsError::NoData => -61,
         FsError::Quota => -122,
         FsError::Xdev => -18,
@@ -501,6 +505,7 @@ pub unsafe extern "C" fn tess_fs_prepare_changed(
     f.prep.data_copies = p.data_copies;
     f.prep.meta_copies = p.meta_copies;
     f.prep.read_first = p.read_first;
+    f.prep.write_cache = p.write_cache;
     push_down(f);
     if p.policy == f.prep.policy {
         return grown;
@@ -898,7 +903,11 @@ pub unsafe extern "C" fn tess_fs_add_disk(f: *mut tess_fs, now: tess_ts) -> i32 
         #[cfg(target_os = "none")]
         if !matches!(
             e,
-            FsError::Need | FsError::NeedTok | FsError::NeedDisk | FsError::NeedCommit
+            FsError::Need
+                | FsError::NeedTok
+                | FsError::NeedDisk
+                | FsError::NeedCommit
+                | FsError::NeedDrain
         ) {
             let why = f.fs.as_mut().map_or("", |x| x.take_why());
             crate::kernel::klog(&alloc::format!(
@@ -1826,6 +1835,92 @@ pub unsafe extern "C" fn tess_fs_setattr(
         f.fs().and_then(|x| x.setattr(ino, sa, ts(now))),
         |a| unsafe { put(out, cattr(&a)) },
     )
+}
+
+/// The write cache threshold (§8.6, `tess fs set-write-cache`): the most
+/// bytes of a block an fsync logs instead of writing them home; 0: off.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_write_cache(f: *mut tess_fs) -> u32 {
+    // SAFETY: caller contract.
+    unsafe { fs(f) }.map_or(0, |f| f.prep.write_cache)
+}
+
+/// Log `len` bytes at `data`, of file `ino` at byte `pos` inside one
+/// block (whole subblocks), in the next commit group (`Fs::log_data`,
+/// §8.6). `*id` 0: not logged (write it the usual way). Else the data is
+/// durable once the next `tess_fs_sync` returns; the caller writes it to
+/// `*loc` (every copy) after that, then calls `tess_fs_data_retired`.
+///
+/// # Safety
+/// `f` must be live; `data` readable for `len` bytes; outputs writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_log_data(
+    f: *mut tess_fs,
+    ino: u64,
+    pos: u64,
+    data: *const u8,
+    len: usize,
+    loc: *mut tess_loc,
+    id: *mut u64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    if data.is_null() || split_view(ino).1.is_some() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: `data` is readable for `len` bytes.
+    let bytes = unsafe { core::slice::from_raw_parts(data, len) };
+    let r = f.fs().and_then(|x| {
+        let bs = x.block_size();
+        x.log_data(ino, pos, bytes).map(|m| (m, bs))
+    });
+    result(r, |(m, bs)| {
+        let (n, l, a) = m.unwrap_or((0, Loc::new(0, 0), tess_core::fs::cache::Alts::NONE));
+        // SAFETY: caller contract.
+        unsafe {
+            put(id, n);
+            put(
+                loc,
+                tess_loc {
+                    disk: l.disk,
+                    off: l.off,
+                    alt: copies(&a),
+                    ino,
+                    logical: pos / bs,
+                },
+            );
+        }
+    })
+}
+
+/// A replay of this node's journal would write file data it logged
+/// (`Fs::data_in_log`, §8.6): a range token's revoke checkpoints.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_data_in_log(f: *mut tess_fs) -> bool {
+    // SAFETY: caller contract.
+    unsafe { fs(f) }
+        .and_then(|f| f.fs.as_ref())
+        .is_some_and(Fs::data_in_log)
+}
+
+/// The piece `id` `tess_fs_log_data` logged is written home (§8.6).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_data_retired(f: *mut tess_fs, id: u64) {
+    // SAFETY: caller contract.
+    if let Some(x) = unsafe { fs(f) }.and_then(|f| f.fs.as_mut()) {
+        x.data_retired(id);
+    }
 }
 
 /// Map logical block `logical` of a regular file. Returns 0 with

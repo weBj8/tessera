@@ -1013,6 +1013,9 @@ chaos() {
 	# Block copies: two of data and metadata over three failure groups
 	# (§12, GPFS -m 2 -r 2).
 	vm "$BUILD_VM" "tess fs create fs3 --nsd d1 --nsd d2 --nsd d3 --copies 2 --meta-copies 2 --slots ${#VMS[@]} && tess fs list"
+	# The write cache (§8.6): the workload's small synchronous writes are
+	# logged in the journal, home after the fsync returns.
+	vm "$BUILD_VM" "tess fs set-write-cache fs3 64K"
 	sleep 2
 	local src=${VMS[-1]}
 	vm "$src" "test -x /root/xfstests/ltp/fsstress"
@@ -1653,9 +1656,12 @@ pools() {
 upgrade() {
 	local m=/mnt/fs3 v w n=0 i
 	fs3_up ${#VMS[@]}
+	# This build's feature level (§18.4): every node runs it.
+	local level
+	level=$(sed -n 's/^pub const FEATURE_LEVEL: u32 = \([0-9]*\);/\1/p' "$ROOT/crates/tess-proto/src/lib.rs")
 	vm "${VMS[0]}" "tess upgrade status" | tee "$LOGS/upgrade.status"
 	for i in $(seq ${#VMS[@]}); do
-		grep -Eq "^ +$i +[^ ]+ +[0-9.]+ +1\$" "$LOGS/upgrade.status"
+		grep -Eq "^ +$i +[^ ]+ +[0-9.]+ +$level\$" "$LOGS/upgrade.status"
 	done
 	for v in "${VMS[@]}"; do
 		# The writer runs on the next node.
@@ -1675,7 +1681,7 @@ upgrade() {
 	done
 	check >/dev/null
 	vm "${VMS[1]}" "tess upgrade commit" | tee "$LOGS/upgrade.commit"
-	grep -q 'committed feature level 1' "$LOGS/upgrade.commit"
+	grep -q "committed feature level $level" "$LOGS/upgrade.commit"
 	for v in "${VMS[@]}"; do
 		[ "$(vm "$v" "cat $m/rolling-*.log | wc -l")" = $((400 * ${#VMS[@]})) ]
 		vm "$v" "umount $m"

@@ -17,7 +17,7 @@ use super::bmap::Create;
 use super::cache::{Alts, Cache, Loc, Tx};
 use super::dir::check_name;
 use super::geo::{Disk, Geometry, Use, sysino};
-use super::jnl::Journal;
+use super::jnl::{Journal, Piece};
 use super::{Ctx, FsError, ftype_of};
 use tess_proto::msg::AllocReport;
 use tess_proto::types::{Mode, TokenKey};
@@ -271,6 +271,8 @@ pub struct Fs {
     /// ([`Fs::sync_begin`]), and the id of the next one.
     commit_open: Option<u64>,
     commit_next: u64,
+    /// Id of the next piece the write cache logs (§8.6).
+    piece_next: u64,
     /// Inside `sync`, folding quota changes (its transaction must not
     /// commit first).
     folding: bool,
@@ -387,6 +389,7 @@ impl Fs {
             commit_bytes: 0,
             commit_open: None,
             commit_next: 1,
+            piece_next: 1,
             folding: false,
             probing: false,
             default_copies: 0,
@@ -1213,10 +1216,12 @@ impl Fs {
             None => Journal::new(slot, blocks, geo),
         };
         let r = j.scan(geo, &mut self.cache, entry.state == SlotState::Dirty);
+        let owners = core::mem::take(&mut j.replay_owners);
         self.jnl = Some(j);
         let replay = r?;
-        // Images replayed with a copy on a down disk miss it (§12.4).
-        self.miss_replay(&replay);
+        // Images and logged data replayed with a copy on a down disk miss
+        // it (§12.4).
+        self.miss_replay(&replay, &owners);
         if !replay.is_empty() {
             self.queue.extend(replay);
             // Home locations changed under the cache.
@@ -3218,6 +3223,69 @@ impl Fs {
         }
     }
 
+    /// Log `data`, bytes of file `ino` at `pos` inside one block (whole
+    /// subblocks), in the next commit group instead of writing it home now
+    /// (the write cache, GPFS's highly available write cache, §8.6): the
+    /// write is durable once that group is ([`Fs::sync`]), and the
+    /// embedder writes it home after, then calls [`Fs::data_retired`]
+    /// with the id returned. `None`: not logged, write it the usual way
+    /// (a hole, a block new or copied on write here, or logged data
+    /// already holding a quarter of the journal). Returns the piece's id
+    /// and its home location with every copy.
+    pub fn log_data(
+        &mut self,
+        ino: u64,
+        pos: u64,
+        data: &[u8],
+    ) -> Result<Option<(u64, Loc, Alts)>, FsError> {
+        self.ready()?;
+        let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+        let (bs, sub) = (geo.block_size() as u64, geo.sub_size());
+        let (logical, off, len) = (pos / bs, pos % bs, data.len() as u64);
+        if len == 0 || off + len > bs || !off.is_multiple_of(sub) || !len.is_multiple_of(sub) {
+            return Err(FsError::Inval);
+        }
+        let j = self.jnl.as_ref().ok_or(FsError::Stale)?;
+        if j.data_bytes() as u64 + len > j.bytes() / 4 {
+            return Ok(None);
+        }
+        let Some((loc, alt, false)) = self.map_copies(ino, logical, Create::Data)? else {
+            return Ok(None);
+        };
+        let (loc, alt) = (Loc::new(loc.disk, loc.off + off), alt.shifted(off));
+        let id = self.piece_next;
+        self.piece_next += 1;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(data.len())
+            .map_err(|_| FsError::NoSpace)?;
+        buf.extend_from_slice(data);
+        self.jnl.as_mut().ok_or(FsError::Stale)?.stage(Piece {
+            id,
+            loc,
+            alt,
+            ino,
+            logical,
+            data: buf,
+        });
+        Ok(Some((id, loc, alt)))
+    }
+
+    /// A replay of this node's journal would write file data it logged
+    /// (§8.6): a revoke of a range token checkpoints first, so that
+    /// another node's later writes are never reverted by it.
+    pub fn data_in_log(&self) -> bool {
+        self.jnl.as_ref().is_some_and(Journal::data_in_tail)
+    }
+
+    /// The piece `id` the write cache logged is written home, on every
+    /// copy that is not down (§8.6): its group's pages are free once its
+    /// other pieces are home too.
+    pub fn data_retired(&mut self, id: u64) {
+        if let Some(j) = self.jnl.as_mut() {
+            j.retire(id);
+        }
+    }
+
     /// `Err(NeedCommit)` while a commit's I/O runs: the journal is the
     /// embedder's until it ends.
     fn no_open_commit(&self) -> Result<(), FsError> {
@@ -3263,7 +3331,8 @@ impl Fs {
         if !self.alloc.down.is_empty() || !self.miss.pending.is_empty() {
             self.miss_commit()?;
         }
-        if self.cache.dirty_bytes() == 0 {
+        let staged = self.jnl.as_ref().is_some_and(Journal::has_staged);
+        if self.cache.dirty_bytes() == 0 && !staged {
             return Ok(None);
         }
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
@@ -3376,7 +3445,11 @@ impl Fs {
         let r = self.reload_steps();
         if !matches!(
             r,
-            Err(FsError::Need | FsError::NeedTok | FsError::NeedDisk | FsError::NeedCommit)
+            Err(FsError::Need
+                | FsError::NeedTok
+                | FsError::NeedDisk
+                | FsError::NeedCommit
+                | FsError::NeedDrain)
         ) {
             self.reload_started = false;
         }
