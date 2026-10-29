@@ -120,7 +120,7 @@ impl Ctx<'_> {
         let tail = tail_ptr_count(self.geo.inode_size, d.xattr_len) as u64;
         span(self.per_ind() as u64, MAX_LEVELS)
             .and_then(|s| s.checked_mul(tail))
-            .map_or(u64::MAX, |b| b)
+            .unwrap_or(u64::MAX)
             .min(i64::MAX as u64 / bs)
     }
 
