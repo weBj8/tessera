@@ -144,6 +144,9 @@ fs() {
 		done
 		# An MDS failed with its file system respawns and may never join
 		# again (it did, right after a boot): start it afresh, standby.
+		# Its unit allows 3 starts in 30 min (a bench runs ceph1, ceph3
+		# and ceph3c2 in a row, each respawning it too): reset the count.
+		systemctl reset-failed ceph-mds@ceph-1
 		systemctl restart ceph-mds@ceph-1
 		up=
 		for i in \$(seq 60); do ceph mds stat | grep -q up:standby && up=1 && break; sleep 2; done
