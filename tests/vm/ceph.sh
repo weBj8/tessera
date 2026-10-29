@@ -135,7 +135,9 @@ osd() {
 				vm "$v" "systemctl stop ceph-osd@$o; true"
 				[ "$o" = "$id" ] || vm ceph-1 "ceph osd down $o; ceph osd purge $o --yes-i-really-mean-it" >/dev/null 2>&1 || true
 			done
-			vm "$v" "systemctl stop ceph-osd@$id; ceph-volume lvm zap --destroy $(data_disk "$v") >/dev/null 2>&1; blkdiscard -f $(data_disk "$v") 2>/dev/null; true"
+			# The unit allows 3 starts in 30 min (a bench makes the
+			# OSDs again for each case): reset the count.
+			vm "$v" "systemctl stop ceph-osd@$id; systemctl reset-failed ceph-osd@$id; ceph-volume lvm zap --destroy $(data_disk "$v") >/dev/null 2>&1; blkdiscard -f $(data_disk "$v") 2>/dev/null; true"
 			if vm ceph-1 "ceph osd ls" | grep -qx "$id"; then
 				vm ceph-1 "ceph osd down $id >/dev/null 2>&1; ceph osd destroy $id --yes-i-really-mean-it >/dev/null"
 				vm "$v" "ceph-volume lvm create --bluestore --osd-id $id --data $(data_disk "$v") >/dev/null"
