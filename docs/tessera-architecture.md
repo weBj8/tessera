@@ -450,8 +450,8 @@ A commit (`Fs::sync`):
 
 1. Marks copies that missed writes since the last commit stale, records on this slot's missed-update list the owners of those and of every dirty unit with a copy on a down disk (§12.4), and folds pending quota changes into this node's ledgers (§16.3), so they go into the same group as the operations that caused them.
 2. Stamps every changed metadata block with the next version and computes its CRC (§7.3).
-3. Writes one commit group with an image of every dirty unit to the journal, then flushes the journal's disks.
-4. Writes every dirty unit to its home location, on every copy, then flushes those disks.
+3. Flushes every disk with writes no flush covers yet (file data the group's pointers name, and the previous group's units home), then writes one commit group with an image of every dirty unit to the journal, then flushes the journal's disks.
+4. Writes every dirty unit to its home location, on every copy, without a flush: the group is durable and replay restores them; the next group (a checkpoint, a write-intent group) flushes those disks before its pages.
 5. Releases blocks freed by this commit for reuse.
 
 The periodic commit (§8.3) builds the group under the mount lock and runs steps 3–5 without it, so writers, writeback and lookups go on while its I/O is in flight (GPFS's log and its buffer flushes don't stop the file system either). Until that I/O is done, the committed units stay in the cache however full it is (a read of their home location would find the older contents), the blocks the commit frees stay unallocated, and anything else that writes the journal — another commit, a checkpoint, a write-intent group (§12.4a) — waits for it (`NeedCommit`): groups reach the journal one after the other. Operations that change metadata meanwhile go into the next group.
@@ -477,7 +477,7 @@ Writes that follow each other to adjacent places on one disk, and on the disk of
 
 ### 8.4 Replay
 
-At mount, a node reads its slot's whole journal, finds the newest valid page (highest `(wrap, seq)`), walks back to that group's first page and, if the journal table marks the slot `dirty`, writes the images of the group's complete records home on every copy, then flushes. Only the newest group can be unapplied (step 4 of §8.1 completes before the next group starts). Replay is idempotent.
+At mount, a node reads its slot's whole journal, finds the newest valid page (highest `(wrap, seq)`), walks back to that group's first page and, if the journal table marks the slot `dirty`, writes the images of the group's complete records home on every copy, then flushes. Only the newest group can be unapplied (step 4 of §8.1 completes, and is flushed, before the next group is written). Replay is idempotent.
 
 Replay of another node's journal (recovery, §15.1) is the same procedure run by the recovering node on a private handle for that slot, followed by a checkpoint.
 

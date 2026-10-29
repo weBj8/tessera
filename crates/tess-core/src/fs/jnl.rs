@@ -43,6 +43,10 @@ pub struct Journal {
     /// The newest group on disk is an empty checkpoint group: replay of
     /// this journal is a no-op.
     checkpointed: bool,
+    /// Disks (every copy's) the newest group wrote its units home to,
+    /// not flushed yet: the next group flushes them first (§8.1; replay
+    /// applies the newest group only).
+    home_disks: Vec<u32>,
     /// Open write intents (§12.4a): `(ino, range)` to the epoch they were
     /// last used in.
     intents: BTreeMap<(u64, u64), u32>,
@@ -87,6 +91,7 @@ impl Journal {
             seq: 1,
             wrap: 0,
             checkpointed: false,
+            home_disks: Vec::new(),
             intents: BTreeMap::new(),
             intents_new: false,
             epoch: 1,
@@ -461,18 +466,25 @@ impl Journal {
         self.seq = lsn + 1;
         self.checkpointed = false;
         let mut out = Vec::new();
-        // The data its pointers and `written` marks name is durable
-        // before the group is (§8.2 rule 2).
+        // The data its pointers and `written` marks name, and the previous
+        // group's units home, are durable before the group is (§8.2): the
+        // data flush covers every disk; without one (no images) the
+        // previous home disks are flushed.
+        let prev = core::mem::take(&mut self.home_disks);
         if !home.is_empty() {
             out.push(IoReq::FlushData);
+        } else {
+            out.extend(prev.into_iter().map(|disk| IoReq::Flush { disk }));
         }
         for (i, data) in b.pages {
             let (loc, alt) = self.page_locs(geo, i)?;
             out.push(IoReq::Write { loc, data, alt });
         }
         push_flushes(&mut out);
+        // Home without a flush: the group is durable, replay restores
+        // them; the next group flushes them first.
+        self.home_disks = written_disks(&home);
         out.append(&mut home);
-        push_flushes(&mut out);
         Ok(out)
     }
 
@@ -603,12 +615,17 @@ fn push_flushes(out: &mut Vec<IoReq>) {
         .iter()
         .rposition(|r| matches!(r, IoReq::Flush { .. }))
         .map_or(0, |i| i + 1);
-    let disks: Vec<u32> = out
-        .get(since..)
-        .unwrap_or(&[])
+    let disks = written_disks(out.get(since..).unwrap_or(&[]));
+    for d in disks {
+        out.push(IoReq::Flush { disk: d });
+    }
+}
+
+/// The disks `ios` write to, every copy's (§12), each once.
+fn written_disks(ios: &[IoReq]) -> Vec<u32> {
+    let disks: Vec<u32> = ios
         .iter()
         .flat_map(|r| {
-            // Every copy's disk (§12).
             let (loc, alt) = match r {
                 IoReq::Write { loc, alt, .. } | IoReq::Zero { loc, alt, .. } => (Some(*loc), *alt),
                 _ => (None, Alts::NONE),
@@ -619,7 +636,5 @@ fn push_flushes(out: &mut Vec<IoReq>) {
                 .map(|l| l.disk)
         })
         .collect();
-    for d in dedup(disks) {
-        out.push(IoReq::Flush { disk: d });
-    }
+    dedup(disks)
 }

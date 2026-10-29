@@ -4417,7 +4417,9 @@ fn commit_writes_with_copies_merge_and_report_every_owner() {
 /// A commit group with block images first makes the data the embedder
 /// wrote durable on every disk (`FlushData`, ordered data §8.2): its
 /// pointers and `written` marks never reach the journal before the data
-/// they name. An empty group (a checkpoint) has nothing to order.
+/// they name. Its units go home without a flush (the group is durable,
+/// replay restores them): the next group, here an empty checkpoint, first
+/// flushes the disks they went to.
 #[test]
 fn commit_groups_flush_data_first() {
     let mut d = Disks::new(&[64 * MB]);
@@ -4439,12 +4441,35 @@ fn commit_groups_flush_data_first() {
         ios.iter().filter(|r| matches!(r, IoReq::FlushData)).count(),
         1
     );
+    // Journal pages, their flush, then the units home and nothing after.
+    let after = ios
+        .iter()
+        .rposition(|r| matches!(r, IoReq::Flush { .. }))
+        .unwrap()
+        + 1;
+    let home: Vec<u32> = ios[after..]
+        .iter()
+        .map(|r| match r {
+            IoReq::Write { loc, .. } => loc.disk,
+            r => panic!("after the journal flush: {r:?}"),
+        })
+        .collect();
+    assert!(!home.is_empty());
     for io in ios {
         assert!(d.exec(io).is_none());
     }
-    drive(&mut fs, &mut d, |x| x.checkpoint()).unwrap();
+    fs.checkpoint().unwrap();
+    let mut ios = Vec::new();
     while let Some(io) = fs.pop_io() {
-        assert!(!matches!(io, IoReq::FlushData));
+        ios.push(io);
+    }
+    assert!(!ios.iter().any(|r| matches!(r, IoReq::FlushData)));
+    assert!(
+        matches!(ios.first(), Some(IoReq::Flush { disk }) if home.contains(disk)),
+        "{:?}",
+        ios.first()
+    );
+    for io in ios {
         assert!(d.exec(io).is_none());
     }
 }
