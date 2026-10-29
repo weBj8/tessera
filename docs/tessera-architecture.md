@@ -374,7 +374,7 @@ System files are ordinary inodes to the allocator and the journal: block-mapped,
 
 - The inode file (inode 1) holds 1 KiB inode records; inode `i` is at byte `i × 1024`. Its block 0 is named by the descriptor, and its own record maps the rest. It grows 64 blocks (4,096 inodes) at a time when an inode beyond the mapped part is first used.
 - Records are cached, locked and journaled per 2 KiB subblock (two records), so `inode_size` divides the subblock size.
-- The inode allocation map (inode 13) has 2 bits per inode (`free`, `used`, `used-flagged`, `reserved`) in regions of 65,536 inodes. `used-flagged` marks orphans (§10.4), so they are found without reading inodes.
+- The inode allocation map (inode 13) has 2 bits per inode (`free`, `used`, `used-flagged`, `reserved`) in regions of 65,536 inodes. `used-flagged` marks orphans (§10.4) and files with a collapse or insert range in progress (§10.5), so they are found without reading inodes; it is set while either holds.
 - Inode numbers are reused; the generation increases on each reuse, so NFS handles `(ino, generation)` stay unique.
 
 ```rust
@@ -595,7 +595,7 @@ Per file system the server keeps, per key, its holders with their modes and gran
 ### 10.5 Preallocation and `fallocate`
 
 - `fallocate` mode 0 allocates whole blocks flagged `UNWRITTEN`: reads see zeros, fiemap reports them unwritten, and the first write clears the flag in the transaction that maps the write.
-- `PUNCH_HOLE` frees; `ZERO_RANGE` frees and preallocates. `COLLAPSE_RANGE` and `INSERT_RANGE` (whole blocks) move block pointers, not data, in steps of 64 blocks; each step records its progress in the inode, so a crash leaves the shift either not started or finishable by the next mount.
+- `PUNCH_HOLE` frees; `ZERO_RANGE` frees and preallocates. `COLLAPSE_RANGE` and `INSERT_RANGE` (whole blocks) move block pointers, not data, in steps of 64 blocks; each step records its progress in the inode, so a crash leaves the shift either not started or finishable by the next mount. An insert that would move a block (one preallocated past EOF) beyond the largest addressable block fails `EFBIG` before it starts.
 - `SEEK_DATA`, `SEEK_HOLE` and fiemap walk the block map a subtree at a time.
 
 ### 10.6 ENOSPC

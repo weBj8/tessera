@@ -113,6 +113,17 @@ impl Ctx<'_> {
         ptrs_per_ind(self.geo.block_size())
     }
 
+    /// Logical blocks the block map of `d` can address: every tail pointer
+    /// over `MAX_LEVELS` levels, at most `i64::MAX` bytes (§7.5).
+    pub(crate) fn max_blocks(&self, d: &inode::DiskInode) -> u64 {
+        let bs = self.geo.block_size() as u64;
+        let tail = tail_ptr_count(self.geo.inode_size, d.xattr_len) as u64;
+        span(self.per_ind() as u64, MAX_LEVELS)
+            .and_then(|s| s.checked_mul(tail))
+            .map_or(u64::MAX, |b| b)
+            .min(i64::MAX as u64 / bs)
+    }
+
     fn ind_expect(&self, ino: u64, gen_: u32, level: u8, first: u64) -> tess_format::block::Expect {
         self.expect(BlockType::Ind, ino, gen_, ind_logical(first, level))
     }

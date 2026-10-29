@@ -2031,6 +2031,80 @@ fn max_file_size_is_the_block_map_limit() {
     sync(&mut fs, &mut d);
 }
 
+/// An insert range that would push a block past the block map's limit
+/// (one preallocated past EOF at the last block, xfstests generic/485)
+/// fails `TooBig` before it records anything: the file stays as it was
+/// and can be removed.
+#[test]
+fn insert_range_past_the_block_map_limit_fails_cleanly() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG).unwrap();
+    let bs = fs.block_size();
+    let last = fs.max_file_size() / bs - 1;
+    drive(&mut fs, &mut d, |x| x.alloc_range(f, 0, 2)).unwrap();
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            f,
+            SetAttr {
+                size: Some(2 * bs),
+                ..SetAttr::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    drive(&mut fs, &mut d, |x| x.alloc_range(f, last, 1)).unwrap();
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.shift_begin(f, false, 0, 2)).err(),
+        Some(FsError::TooBig)
+    );
+    // Nothing recorded, nothing moved.
+    assert!(drive(&mut fs, &mut d, |x| x.shift_step(f, 16)).unwrap());
+    let e = drive(&mut fs, &mut d, |x| x.extents(f, 0, 16)).unwrap();
+    let blocks: Vec<(u64, u64, bool)> = e.iter().map(|x| (x.0, x.2, x.3)).collect();
+    assert_eq!(blocks, vec![(0, 2, true), (last, 1, true)]);
+    drive(&mut fs, &mut d, |x| x.unlink(ROOT, b"f", false, now())).unwrap();
+    drive(&mut fs, &mut d, |x| x.free_inode(f)).unwrap();
+    sync(&mut fs, &mut d);
+}
+
+/// An orphan (unlinked, still open) can be shifted, and stays an orphan
+/// after; a file with a shift recorded can be unlinked: both set the
+/// same inode map flag, which must not clash or be cleared by the other.
+#[test]
+fn shift_and_orphan_share_the_inode_map_flag() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let bs = fs.block_size() as usize;
+    let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG).unwrap();
+    write_file(&mut fs, &mut d, f, &vec![7u8; 4 * bs]);
+    drive(&mut fs, &mut d, |x| x.unlink(ROOT, b"f", false, now())).unwrap();
+    drive(&mut fs, &mut d, |x| x.shift_begin(f, false, 1, 2)).unwrap();
+    while !drive(&mut fs, &mut d, |x| x.shift_step(f, 1)).unwrap() {}
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.orphans(0, 16)).unwrap(),
+        vec![f]
+    );
+    drive(&mut fs, &mut d, |x| x.free_inode(f)).unwrap();
+    // Unlinked between the record and its end (as a crash leaves it).
+    let g = create(&mut fs, &mut d, ROOT, "g", mode::S_IFREG).unwrap();
+    write_file(&mut fs, &mut d, g, &vec![9u8; 4 * bs]);
+    drive(&mut fs, &mut d, |x| x.shift_begin(g, true, 1, 2)).unwrap();
+    drive(&mut fs, &mut d, |x| x.unlink(ROOT, b"g", false, now())).unwrap();
+    while !drive(&mut fs, &mut d, |x| x.shift_step(g, 1)).unwrap() {}
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.orphans(0, 16)).unwrap(),
+        vec![g]
+    );
+    drive(&mut fs, &mut d, |x| x.free_inode(g)).unwrap();
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.problems.is_empty(), "{:?}", r.problems);
+    sync(&mut fs, &mut d);
+}
+
 /// `errors=remount-ro`: after an I/O error, operations that change
 /// nothing still work, every change fails with `ReadOnly`; with the
 /// shutdown behaviour everything fails.

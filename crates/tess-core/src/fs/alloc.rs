@@ -974,7 +974,7 @@ impl Ctx<'_> {
     }
 
     /// Mark `ino` an orphan (no links, still allocated) or not: the
-    /// `ORPHAN` inode flag and `UsedFlagged` in its inode map, in the
+    /// `ORPHAN` inode flag and the flag in its inode map, in the
     /// caller's transaction (§10.3, I.10). Orphans are freed by the last
     /// node using them, or found again by [`super::ops::Fs::orphans`] after
     /// a crash.
@@ -986,14 +986,27 @@ impl Ctx<'_> {
             d.flags &= !tess_format::inode::iflags::ORPHAN;
         }
         self.put_inode(ino, &d)?;
-        self.set_ino_state(
-            ino,
-            if on {
-                InoState::UsedFlagged
-            } else {
-                InoState::Used
-            },
-        )
+        self.sync_ino_flag(ino)
+    }
+
+    /// Set `ino` `UsedFlagged` in its inode map while it is an orphan or
+    /// has a shift recorded (§10.5), else `Used`: either is found again
+    /// after a crash, and one ending must not clear the other's flag.
+    pub(crate) fn sync_ino_flag(&mut self, ino: u64) -> Result<(), FsError> {
+        let d = self.inode(ino)?;
+        let want = if d.flags & tess_format::inode::iflags::ORPHAN != 0
+            || d.shift.op != tess_format::inode::shift_op::NONE
+        {
+            InoState::UsedFlagged
+        } else {
+            InoState::Used
+        };
+        let r = self.geo.ino_region(ino)?;
+        let (a, exp) = self.ino_map(r)?;
+        if InoMapRef::new(self.block(&a, &exp)?)?.state(ino) == Some(want) {
+            return Ok(());
+        }
+        self.set_ino_state(ino, want)
     }
 
     /// Set the state of `ino` in its inode map (fsck repair).

@@ -2870,6 +2870,15 @@ impl Fs {
             if past.checked_mul(bs).is_none_or(|b| b >= d.size) {
                 return Err(FsError::Inval);
             }
+            // An insert moves every block from `first` by `n`: one past
+            // what the block map addresses (preallocated past EOF) would
+            // fail half way.
+            if !collapse {
+                let lo = c.max_blocks(&d).checked_sub(n).ok_or(FsError::TooBig)?;
+                if c.next_mapped(ino, lo.max(first))?.is_some() {
+                    return Err(FsError::TooBig);
+                }
+            }
             d.shift = tess_format::inode::Shift {
                 op: if collapse {
                     shift_op::COLLAPSE_FREE
@@ -2881,7 +2890,7 @@ impl Fs {
                 bound: if collapse { first } else { u64::MAX },
             };
             c.put_inode(ino, &d)?;
-            c.set_ino_state(ino, tess_format::inomap::InoState::UsedFlagged)
+            c.sync_ino_flag(ino)
         })
     }
 
@@ -2957,9 +2966,7 @@ impl Fs {
                     };
                     d.shift = tess_format::inode::Shift::default();
                     c.put_inode(ino, &d)?;
-                    if d.flags & inode::iflags::ORPHAN == 0 {
-                        c.set_ino_state(ino, tess_format::inomap::InoState::Used)?;
-                    }
+                    c.sync_ino_flag(ino)?;
                     Ok(true)
                 }
                 _ => Err(FsError::Corrupt),
