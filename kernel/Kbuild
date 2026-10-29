@@ -42,11 +42,6 @@ quiet_cmd_ld_rust = LD [R]  $@
 		$(CONFIG_SHELL) $(src)/scripts/check-frames.sh $(OBJDUMP) $@ $(TESS_MAX_FRAME) || \
 		{ rm -f $@; false; }
 
-# objtool reports "unexpected end of section" for alloc's
-# handle_alloc_error: it ends in a call to a noreturn Rust function that
-# objtool's built-in noreturn list (written for the in-tree `kernel` crate)
-# does not name. The warning is benign; allocation failure reaches
-# tess_rust_panic.
 $(obj)/tess_rust.o: $(obj)/libtess_kabi.a FORCE
 	$(call if_changed,ld_rust)
 

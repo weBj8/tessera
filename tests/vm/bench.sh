@@ -243,9 +243,34 @@ tess_multi() {
 		vm "$i" "tess fs mount fsb $M >/dev/null"
 	done
 	multi_node "$case"
+	[ "$copies" -lt 2 ] || copies_jobs "$case"
 	for i in "${VMS[@]}"; do
 		vm "$i" "umount $M"
 	done
+}
+
+# copies_jobs CASE: the background work of block copies (§12.7). scrub:
+# every copy of $SIZE of data read and compared (`tess fs scrub`, MiB of
+# data per second). repair: d3 stopped while $SIZE is written, then
+# started: the repair job rewrites the copies it missed (MiB of copies
+# rewritten per second, from the job's blocks moved, of 64 KiB, the one
+# block size, and its time).
+copies_jobs() {
+	local c=$1 out mib secs
+	vm "${VMS[0]}" "rm -rf $M/*; mkdir -p $M/jobs"
+	fio_run "${VMS[0]}" jobs --filename=$M/jobs/data --rw=write --bs=1M --size="$SIZE" --end_fsync=1 >/dev/null
+	log "$c: scrub of $SIZE, two copies compared"
+	out=$(vm "${VMS[0]}" "s=\$(date +%s.%N); tess fs scrub fsb; echo secs \$(echo \"\$(date +%s.%N) - \$s\" | bc)")
+	mib=$(awk '/^scrubbed / { v = $2; u = $3; sub(/:$/, "", u); m = (u == "GiB") ? 1024 : (u == "MiB") ? 1 : (u == "KiB") ? 1 / 1024 : 1 / 1048576; print v * m }' <<<"$out")
+	secs=$(awk '/^secs / { print $2 }' <<<"$out")
+	result "$c" scrub "$(echo "$mib / $secs" | bc -l | xargs printf '%.0f')" MiB/s
+	log "$c: repair: d3 stopped while $SIZE is written, then started"
+	vm "${VMS[0]}" "tess nsd stop d3 >/dev/null"
+	fio_run "${VMS[0]}" jobs --filename=$M/jobs/new --rw=write --bs=1M --size="$SIZE" --end_fsync=1 >/dev/null
+	out=$(vm "${VMS[0]}" "tess nsd start d3")
+	mib=$(awk '/blocks moved/ { for (i = 1; i <= NF; i++) if ($(i + 1) == "blocks") n = $i } END { print n * 64 / 1024 }' <<<"$out")
+	secs=$(awk '/^repaired d3 / { print $(NF - 1) }' <<<"$out")
+	result "$c" repair "$(echo "$mib / $secs" | bc -l | xargs printf '%.0f')" MiB/s
 }
 
 # CephFS on the ceph VMs (tests/vm/ceph.sh create first): ceph1, one OSD

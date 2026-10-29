@@ -120,7 +120,16 @@ impl Ctx<'_> {
             })?;
         }
         let before = set.clone();
-        set.retain(|e| self.missed_current(e));
+        // Plain loops, not `retain`: its monomorphized names are too long
+        // for objtool in the module build.
+        let stale: Vec<MissedEntry> = set
+            .iter()
+            .filter(|e| !self.missed_current(e))
+            .copied()
+            .collect();
+        for e in &stale {
+            set.remove(e);
+        }
         let jino = sysino::JOURNAL_BASE + u64::from(slot);
         let mut add: BTreeSet<(u32, u64)> = new.clone();
         // This node's journal (its log pages and this list) misses the
@@ -160,7 +169,10 @@ impl Ctx<'_> {
                 break;
             };
             let rgen = self.geo.disk(disk).map_or(0, |d| rgens(d.rgen).0);
-            set.retain(|e| e.disk != disk);
+            let on: Vec<MissedEntry> = set.iter().filter(|e| e.disk == disk).copied().collect();
+            for e in &on {
+                set.remove(e);
+            }
             set.insert(MissedEntry { disk, rgen, ino: 0 });
         }
         if set == before {

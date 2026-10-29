@@ -9,10 +9,9 @@ unsafe extern "C" {
     fn tess_kmalloc(size: usize, align: usize) -> *mut u8;
     /// Free what `tess_kmalloc(size, _)` returned.
     fn tess_kfree(p: *mut u8, size: usize);
-    /// Never returns (`BUG()`); declared as returning so that objtool,
-    /// which does not know this symbol is noreturn, sees a terminated
-    /// function on the Rust side.
-    fn tess_rust_panic(msg: *const u8, len: usize);
+    /// Never returns (the task parks for good, §15.6). objtool sees that
+    /// too (it ends in a loop), so nothing may follow a call to it.
+    fn tess_rust_panic(msg: *const u8, len: usize) -> !;
     fn tess_rust_log(msg: *const u8, len: usize);
 }
 
@@ -49,10 +48,18 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
         None => (b"?".as_ptr(), 1),
     };
     // SAFETY: `p` points to `n` bytes of a static string.
-    unsafe { tess_rust_panic(p, n) };
-    loop {
-        core::hint::spin_loop();
-    }
+    unsafe { tess_rust_panic(p, n) }
+}
+
+/// An allocation that cannot fail failed: the same as a panic. The default
+/// handler ends in a call objtool does not know never returns ("unexpected
+/// end of section" in `handle_alloc_error`); this one ends in
+/// `tess_rust_panic`, which objtool sees never returns.
+#[alloc_error_handler]
+fn alloc_failed(_: Layout) -> ! {
+    let m = b"allocation failure";
+    // SAFETY: `m` is a static string of that length.
+    unsafe { tess_rust_panic(m.as_ptr(), m.len()) }
 }
 
 /// Panic on purpose (the module's `inject_panic` test hook, §15.6).

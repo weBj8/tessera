@@ -2563,9 +2563,8 @@ extern void tess_kfree(uint8_t *p, size_t size);
 
 #if defined(TESS_KERNEL)
 /**
- * Never returns (`BUG()`); declared as returning so that objtool,
- * which does not know this symbol is noreturn, sees a terminated
- * function on the Rust side.
+ * Never returns (the task parks for good, §15.6). objtool sees that
+ * too (it ends in a loop), so nothing may follow a call to it.
  */
 extern void tess_rust_panic(const uint8_t *msg, size_t len);
 #endif

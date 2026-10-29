@@ -275,8 +275,10 @@ kbuild() {
 	rm -f "$tgz"
 	ssh "$HOST" incus file push -q /tmp/tessera-src.tgz "$BUILD_VM/root/tessera-src.tgz"
 	vm "$BUILD_VM" "set -e; rm -rf $SRC.k; mkdir -p $SRC.k; tar -C $SRC.k -xzf /root/tessera-src.tgz
-		cd $SRC.k && rm -f kernel/tessera.ko && { make -s -C kernel 2>&1 | grep -v 'objtool.*\(handle_alloc_error\|symbol name too long\)' || true; }
-		test -f kernel/tessera.ko"
+		cd $SRC.k && rm -f kernel/tessera.ko && make -s -C kernel 2>&1 | tee /root/kbuild.log
+		test -f kernel/tessera.ko
+		# The module builds without objtool warnings (release item W1).
+		! grep -q 'objtool' /root/kbuild.log"
 }
 
 down() {

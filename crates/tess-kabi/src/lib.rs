@@ -13,6 +13,9 @@
 //! `cbindgen` generates `kernel/include/tess_kabi.h` from this file.
 
 #![cfg_attr(target_os = "none", no_std)]
+// Our own allocation-failure handler (kernel.rs): objtool has to see it
+// end, which it does not with the default one.
+#![cfg_attr(target_os = "none", feature(alloc_error_handler))]
 
 extern crate alloc;
 
