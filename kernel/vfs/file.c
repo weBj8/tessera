@@ -1541,7 +1541,16 @@ int tess_fsync(struct file *file, loff_t start, loff_t end,
 	err = tess_disks_flush(s);
 	if (err)
 		return err;
-	err = sync_inode_metadata(inode, 1);
+	if (np) {
+		/* Size and times into the commit below, without waiting for
+		 * the inode's pages (sync_inode_metadata would wait for the
+		 * pieces, whose home writes wait for that commit). */
+		struct writeback_control wbc = { .sync_mode = WB_SYNC_NONE };
+
+		err = tess_write_inode(inode, &wbc);
+	} else {
+		err = sync_inode_metadata(inode, 1);
+	}
 	if (err)
 		return err;
 	tess_lock(s);
