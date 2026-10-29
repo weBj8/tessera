@@ -13,6 +13,11 @@
 # 60 GiB of fsstress trees, ENOSPC after six hours).
 m=$1 tag=$2
 mkdir -p "$m/w" "$m/s/$tag" || exit 1
+# A power cut may have torn the last line of /root/acked: end it, so the
+# next one starts a line of its own (the check skips the torn one).
+if [ -s /root/acked ] && [ "$(tail -c 1 /root/acked | od -An -c | tr -d ' ')" != '\n' ]; then
+	echo >>/root/acked
+fi
 for d in "$m/s/${tag%-r*}"-r*; do
 	[ "$d" = "$m/s/$tag" ] || [ ! -d "$d" ] || rm -rf "$d" 2>/dev/null &
 done

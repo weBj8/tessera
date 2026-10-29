@@ -917,7 +917,11 @@ chaos_check() {
 			from=$(tail -n 4 "$LOGS/chaos.mark.$v" | head -n 1)
 			[ "$(wc -l <"$LOGS/chaos.mark.$v")" -ge 4 ] || from=0
 		fi
-		tail -n +"$((from + 1))" "$LOGS/chaos.acked.$v" >>"$LOGS/chaos.acked"
+		# A power cut can tear the line being appended (a local file
+		# of the VM, not tessera): a line that is not "NAME SIZE" was
+		# never acknowledged.
+		tail -n +"$((from + 1))" "$LOGS/chaos.acked.$v" |
+			grep -E '^[^ ]+ [0-9]+$' >>"$LOGS/chaos.acked" || true
 	done
 	q=${VMS[0]}
 	ssh "$HOST" "incus file push -q /dev/stdin $q/root/acked.all" <"$LOGS/chaos.acked"
