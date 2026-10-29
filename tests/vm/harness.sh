@@ -1363,6 +1363,15 @@ xfstests() {
 # every block. A disk stops while all nodes write; reads use the other
 # copies; it comes back and its copies are repaired; then another stops
 # and everything reads from the repaired one. Files change their copies.
+# Descriptor moves off a down disk the nodes have logged (§7.2).
+desc_moves() {
+	local v n=0
+	for v in "${VMS[@]}"; do
+		n=$((n + $(vm "$v" "dmesg | grep -c 'moved off a down disk' || true")))
+	done
+	echo "$n"
+}
+
 copies() {
 	local m=/mnt/fs5 v sum
 	up
@@ -1443,7 +1452,13 @@ copies() {
 	log "add x9 while mounted, restripe, replicate"
 	vm "${VMS[0]}" "tess nsd create x9 --device $(scratch_disk "${VMS[0]}") --fg 4 --force"
 	vm "${VMS[0]}" "tess fs add-disk fs5 x9 && tess fs restripe fs5 && tess fs restripe fs5 --replicate" | tee "$LOGS/copies.lost"
-	log "c1's device fails (offline): I/O errors declare it down, everyone reads the other copies; back, repaired"
+	# A fourth disk in a failure group of its own: when c1 goes down, its
+	# descriptor copy has somewhere to go (§7.2; release item F3).
+	vm "${VMS[1]}" "tess nsd create x8 --device $(scratch_disk "${VMS[1]}") --fg 5 --force"
+	vm "${VMS[1]}" "tess fs add-disk fs5 x8" | tee -a "$LOGS/copies.lost"
+	local moves0 moves
+	moves0=$(desc_moves)
+	log "c1's device fails (offline): I/O errors declare it down, everyone reads the other copies, the descriptor moves off it; back, repaired"
 	local dev
 	dev=$(vm "${VMS[1]}" "basename \$(readlink -f $(data_disk "${VMS[1]}"))")
 	vm "${VMS[1]}" "echo offline > /sys/block/$dev/device/state"
@@ -1456,6 +1471,12 @@ copies() {
 	done
 	vm "${VMS[0]}" "tess nsd list" | tee "$LOGS/copies.ioerr"
 	grep -q '^c1 .*down' "$LOGS/copies.ioerr"
+	for _ in $(seq 30); do
+		moves=$(desc_moves)
+		[ "$moves" -gt "$moves0" ] && break
+		sleep 1
+	done
+	[ "$moves" -gt "$moves0" ] || { log "FAIL: the descriptor did not move off c1, down"; return 1; }
 	for v in "${VMS[@]}"; do
 		[ "$(vm "$v" "echo 3 >/proc/sys/vm/drop_caches; ls $m/d | wc -l; cat $m/d/f* | sha256sum")" = "$(printf '40\n%s' "$sum")" ] ||
 			{ log "FAIL: $v reads other data with c1 failing"; return 1; }
@@ -1463,6 +1484,9 @@ copies() {
 	vm "${VMS[1]}" "echo running > /sys/block/$dev/device/state"
 	vm "${VMS[1]}" "tess nsd start c1" | tee -a "$LOGS/copies.ioerr"
 	grep -q 'repaired c1 in fs5' "$LOGS/copies.ioerr"
+	# Disk numbers map to VMs below (the corrupted copy): x8 goes again.
+	vm "${VMS[2]}" "tess fs remove-disk fs5 x8" | tee -a "$LOGS/copies.lost"
+	grep -q 'removed x8 from fs5' "$LOGS/copies.lost"
 	log "a disk lost for good: x9 wiped and removed with --force"
 	vm "${VMS[0]}" "dd if=/dev/urandom of=$m/one bs=64K count=32 status=none && tess file set-copies $m/one 1 && sync -f $m"
 	vm "${VMS[1]}" "tess nsd stop x9"
