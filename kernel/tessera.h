@@ -53,6 +53,7 @@ struct tess_module {
 	struct workqueue_struct *svc_wq;	/* NSD serving, revokes */
 	struct workqueue_struct *ra_wq;		/* prefetch reads (§11.5) */
 	struct workqueue_struct *wb_wq;		/* parallel writeback */
+	struct workqueue_struct *copy_wq;	/* a write's other copies */
 	struct rw_semaphore served_sem;	/* served, n_served */
 	struct file **served;		/* disks served to peers */
 	u32 n_served;

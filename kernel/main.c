@@ -413,8 +413,19 @@ static int __init tessera_init(void)
 		err = -ENOMEM;
 		goto free_wq;
 	}
+	/* The copies of one write after the first, written at once (§12):
+	 * waited for by writeback and by the mount lock's holder. */
+	tm.copy_wq = alloc_workqueue("tessera_copy", WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
+	if (!tm.copy_wq) {
+		destroy_workqueue(tm.wb_wq);
+		destroy_workqueue(tm.ra_wq);
+		destroy_workqueue(tm.svc_wq);
+		err = -ENOMEM;
+		goto free_wq;
+	}
 	err = tess_genl_init();
 	if (err) {
+		destroy_workqueue(tm.copy_wq);
 		destroy_workqueue(tm.wb_wq);
 		destroy_workqueue(tm.ra_wq);
 		destroy_workqueue(tm.svc_wq);
@@ -429,6 +440,7 @@ static int __init tessera_init(void)
 
 genl_exit:
 	tess_genl_exit();
+	destroy_workqueue(tm.copy_wq);
 	destroy_workqueue(tm.wb_wq);
 	destroy_workqueue(tm.ra_wq);
 	destroy_workqueue(tm.svc_wq);
@@ -456,6 +468,7 @@ static void __exit tessera_exit(void)
 	drain_workqueue(tm.svc_wq);
 	destroy_workqueue(tm.svc_wq);
 	destroy_workqueue(tm.ra_wq);
+	destroy_workqueue(tm.copy_wq);
 	destroy_workqueue(tm.wb_wq);
 	tess_served_close();
 	/* Connection release works drain queued Goodbyes, then free sockets. */

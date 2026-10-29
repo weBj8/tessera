@@ -496,6 +496,151 @@ static void report_disk_failing(struct tess_sb *s, u32 disk)
 		tess_report_failing(d->m[i].nsd_id);
 }
 
+/* The write of one copy of a block: see copies_io. */
+struct copy_write {
+	struct work_struct work;
+	struct tess_sb *s;
+	const struct tess_copy *c;
+	int i;
+	int (*fn)(struct tess_sb *s, u32 disk, u64 off, void *arg);
+	void *arg;
+	/* Out: 0 done on an up disk, 1 done or missed on a disk not up,
+	 * else the error of an up disk that would not take it. */
+	int res;
+	bool missed;
+	struct completion done;
+};
+
+static void copy_write_one(struct copy_write *w)
+{
+	struct tess_sb *s = w->s;
+	const struct tess_copy *c = w->c;
+	int i = w->i, err;
+	u32 st = disk_state(s, c->disk);
+
+	w->missed = false;
+	w->res = 1;
+	if (st == TESS_DISK_DOWN) {
+		w->missed = true;
+		return;
+	}
+	err = w->fn(s, c->disk, c->off, w->arg);
+	if (err && st == TESS_DISK_RECOVERING) {
+		unsigned long until = jiffies + msecs_to_jiffies(5000);
+
+		/*
+		 * A copy being repaired takes every write like one that
+		 * is up: metadata has no stale bit, so one it misses
+		 * would stay behind once the disk is up (chaos: its
+		 * server had just come back). Retried a few seconds (a
+		 * long wait under the mount lock would hold up revokes
+		 * past their deadline); one that still fails is
+		 * reported failing: declared down again, its repair is
+		 * run again.
+		 */
+		while (err && time_before(jiffies, until) &&
+		       !READ_ONCE(s->expelled)) {
+			msleep(100);
+			st = disk_state(s, c->disk);
+			if (st != TESS_DISK_RECOVERING && st != TESS_DISK_UP)
+				break;
+			err = w->fn(s, c->disk, c->off, w->arg);
+		}
+		if (err) {
+			pr_warn_ratelimited("tessera: copy %d of a block (disk %u at %llu) being repaired missed a write: %d\n",
+					    i, c->disk, c->off, err);
+			report_disk_failing(s, c->disk);
+			w->missed = true;
+		}
+		return;
+	}
+	if (st == TESS_DISK_RECOVERING)
+		return;
+	if (err) {
+		unsigned int waited = 0;
+
+		/* Until it takes the write or its disk goes down. */
+		while (err && waited < TESS_MEMBER_RETRY_MS &&
+		       !READ_ONCE(s->expelled)) {
+			msleep(100);
+			waited += 100;
+			st = disk_state(s, c->disk);
+			if (st != TESS_DISK_UP)
+				break;
+			err = w->fn(s, c->disk, c->off, w->arg);
+		}
+		if (err && st == TESS_DISK_UP) {
+			w->res = err;
+			return;
+		}
+		if (err) {
+			pr_warn_ratelimited("tessera: copy %d of a block (disk %u at %llu) missed a write, its disk is down\n",
+					    i, c->disk, c->off);
+			w->missed = true;
+			return;
+		}
+	}
+	w->res = 0;
+}
+
+static void copy_write_fn(struct work_struct *work)
+{
+	struct copy_write *w = container_of(work, struct copy_write, work);
+
+	copy_write_one(w);
+	complete(&w->done);
+}
+
+/*
+ * The write of every copy in `c` (see copies_io), all at once: the first
+ * here, the others on tm.copy_wq (one after the other, a write took the
+ * sum of its copies' latencies; with two copies most of a small random
+ * write's time).
+ */
+static int copies_write(struct tess_sb *s, const struct tess_copy *c,
+			int (*fn)(struct tess_sb *s, u32 disk, u64 off, void *arg),
+			void *arg, u32 *missed)
+{
+	struct copy_write w[3];
+	int i, first = -1, err = -EIO;
+	bool done = false, failed = false;
+
+	for (i = 0; i < 3; i++) {
+		w[i] = (struct copy_write){ .s = s, .c = &c[i], .i = i,
+					    .fn = fn, .arg = arg };
+		if (!c[i].disk)
+			continue;
+		if (first < 0) {
+			first = i;
+			continue;
+		}
+		init_completion(&w[i].done);
+		INIT_WORK_ONSTACK(&w[i].work, copy_write_fn);
+		queue_work(tm.copy_wq, &w[i].work);
+	}
+	if (first >= 0)
+		copy_write_one(&w[first]);
+	for (i = 0; i < 3; i++) {
+		if (!c[i].disk)
+			continue;
+		if (i != first) {
+			wait_for_completion(&w[i].done);
+			destroy_work_on_stack(&w[i].work);
+		}
+		if (w[i].missed && missed)
+			*missed |= BIT(i);
+		if (w[i].res == 0)
+			done = true;
+		else if (w[i].res < 0 && !failed) {
+			failed = true;
+			err = w[i].res;
+		}
+	}
+	if (failed)
+		return err;
+	return done ? 0 : -EIO;
+}
+
 /*
  * I/O on every copy of a block (§12): `disk`/`off` and `alt`. A read
  * goes to the first copy on a disk that is up and answers. A write goes
@@ -504,7 +649,8 @@ static void report_disk_failing(struct tess_sb *s, u32 disk)
  * has it. A copy on an up disk that fails a write is retried until it
  * takes it or its disk is declared down (its errors were reported:
  * tesserad stops it), then it is missed; after TESS_MEMBER_RETRY_MS the
- * write fails. `fn` does one copy. `*missed` (if given) gets bit i for
+ * write fails. The copies of a write are written at once (copies_write).
+ * `fn` does one copy. `*missed` (if given) gets bit i for
  * each copy a write missed (skipped, failed on a recovering disk, or its
  * disk went down) or a read failed on: the caller has it marked stale or
  * rewritten (§12.7).
@@ -516,7 +662,6 @@ static int copies_io(struct tess_sb *s, u32 disk, u64 off,
 {
 	struct tess_copy c[1 + 2] = { { .disk = disk, .off = off } };
 	int i, err, first_err = -EIO;
-	bool done = false;
 
 	if (missed)
 		*missed = 0;
@@ -576,14 +721,9 @@ static int copies_io(struct tess_sb *s, u32 disk, u64 off,
 		}
 		return first_err;
 	}
-	for (i = 0; i < 3; i++) {
-		u32 st;
-
-		if (!c[i].disk)
-			continue;
-		st = disk_state(s, c[i].disk);
-		if (!write) {
-			if (st != TESS_DISK_UP)
+	if (!write) {
+		for (i = 0; i < 3; i++) {
+			if (!c[i].disk || disk_state(s, c[i].disk) != TESS_DISK_UP)
 				continue;
 			err = fn(s, c[i].disk, c[i].off, arg);
 			if (!err)
@@ -593,72 +733,10 @@ static int copies_io(struct tess_sb *s, u32 disk, u64 off,
 			if (missed && err == -EIO)
 				*missed |= BIT(i);
 			first_err = err;
-			continue;
 		}
-		if (st == TESS_DISK_DOWN) {
-			if (missed)
-				*missed |= BIT(i);
-			continue;
-		}
-		err = fn(s, c[i].disk, c[i].off, arg);
-		if (err && st == TESS_DISK_RECOVERING) {
-			unsigned long until = jiffies + msecs_to_jiffies(5000);
-
-			/*
-			 * A copy being repaired takes every write like one that
-			 * is up: metadata has no stale bit, so one it misses
-			 * would stay behind once the disk is up (chaos: its
-			 * server had just come back). Retried a few seconds (a
-			 * long wait under the mount lock would hold up revokes
-			 * past their deadline); one that still fails is
-			 * reported failing: declared down again, its repair is
-			 * run again.
-			 */
-			while (err && time_before(jiffies, until) &&
-			       !READ_ONCE(s->expelled)) {
-				msleep(100);
-				st = disk_state(s, c[i].disk);
-				if (st != TESS_DISK_RECOVERING && st != TESS_DISK_UP)
-					break;
-				err = fn(s, c[i].disk, c[i].off, arg);
-			}
-			if (err) {
-				pr_warn_ratelimited("tessera: copy %d of a block (disk %u at %llu) being repaired missed a write: %d\n",
-						    i, c[i].disk, c[i].off, err);
-				report_disk_failing(s, c[i].disk);
-				if (missed)
-					*missed |= BIT(i);
-			}
-			continue;
-		}
-		if (st == TESS_DISK_RECOVERING)
-			continue;
-		if (err) {
-			unsigned int waited = 0;
-
-			/* Until it takes the write or its disk goes down. */
-			while (err && waited < TESS_MEMBER_RETRY_MS &&
-			       !READ_ONCE(s->expelled)) {
-				msleep(100);
-				waited += 100;
-				st = disk_state(s, c[i].disk);
-				if (st != TESS_DISK_UP)
-					break;
-				err = fn(s, c[i].disk, c[i].off, arg);
-			}
-			if (err && st == TESS_DISK_UP)
-				return err;
-			if (err) {
-				pr_warn_ratelimited("tessera: copy %d of a block (disk %u at %llu) missed a write, its disk is down\n",
-						    i, c[i].disk, c[i].off);
-				if (missed)
-					*missed |= BIT(i);
-				continue;
-			}
-		}
-		done = true;
+		return first_err;
 	}
-	return done ? 0 : first_err;
+	return copies_write(s, c, fn, arg, missed);
 }
 
 /* The copy `i` of `disk`/`off`/`alt` (0: the first). */
