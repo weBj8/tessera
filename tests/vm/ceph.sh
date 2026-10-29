@@ -8,7 +8,8 @@
 # BlueStore OSD per VM on its data disk, the kernel CephFS client.
 #
 #   tests/vm/ceph.sh create        VMs, packages, monitor, manager, MDS
-#   tests/vm/ceph.sh osd VM...     an OSD on each VM's data disk
+#   tests/vm/ceph.sh osd [--fresh] VM...  an OSD on each VM's data disk
+#                                  (--fresh: made again on a discarded disk)
 #   tests/vm/ceph.sh fs NAME OSD.. a file system on those OSDs only
 #                                  (pools of one copy), the others removed
 #   tests/vm/ceph.sh mount NAME VM...  mounted on /mnt/bench
@@ -118,9 +119,21 @@ EOF
 }
 
 osd() {
-	local v
+	local v id fresh=0
+	[ "${1:-}" = --fresh ] && { fresh=1; shift; }
 	for v in "$@"; do
 		log "OSD on $v"
+		# --fresh: the OSD made again on a discarded disk, as a benchmark
+		# case's disks start (bench.sh): what an earlier run left there
+		# changes the speed of small writes on these zvols.
+		if [ "$fresh" = 1 ]; then
+			id=$(vm "$v" "ceph-volume lvm list --format json 2>/dev/null" | python3 -c 'import json, sys; print(next(iter(json.load(sys.stdin)), ""))')
+			if [ -n "$id" ]; then
+				vm "$v" "systemctl stop ceph-osd@$id; ceph-volume lvm zap --destroy $(data_disk "$v") >/dev/null 2>&1"
+				vm ceph-1 "ceph osd purge $id --yes-i-really-mean-it >/dev/null 2>&1"
+			fi
+			vm "$v" "blkdiscard -f $(data_disk "$v") 2>/dev/null"
+		fi
 		vm "$v" "set -e
 			ceph-volume lvm list 2>/dev/null | grep -q 'osd id' && exit 0
 			wipefs -qa $(data_disk "$v")

@@ -11,7 +11,7 @@
 #   tests/vm/vault.sh start bench 'tests/vm/bench.sh'   # on the host, in tmux
 #
 # Cases: xfs tess1 tess3 tess3c2 ceph1 ceph3 ceph3c2 (c2: two copies of
-# every block, GPFS -m 2 -r 2 against Ceph pools of size 2). Every case wipes the data disks and the cluster
+# every block, GPFS -m 2 -r 2 against Ceph pools of size 2). Every case discards the data disks (fresh_disk; Ceph: OSDs made again) and wipes the cluster
 # (harness `up`). Results: $LOGS/bench/results.txt (one "CASE TEST VALUE
 # UNIT" per line) and results.md (a table). BENCH_SIZE (2G) is the size of
 # the sequential files, BENCH_TIME (30) the seconds of each random test,
@@ -52,6 +52,15 @@ data_disk() {
 
 result() {
 	echo "$1 $2 $3 $4" | tee -a "$OUT/results.txt" >&2
+}
+
+# fresh_disk VM: discard VM's data disk, as every case's disks start:
+# what an earlier run left on a zvol changes the speed of small writes
+# (a 4 KiB write into a 16 KiB record holding data reads the rest from the
+# pool's disks first; tessera-1's held incompressible data and did a
+# third of the others' random writes).
+fresh_disk() {
+	vm "$1" "blkdiscard -f $(data_disk "$1") 2>/dev/null"
 }
 
 drop_caches() {
@@ -136,7 +145,8 @@ case_xfs() {
 	"$ROOT/tests/vm/harness.sh" up >/dev/null
 	relimit
 	log "xfs: mkfs.xfs on $v's data disk"
-	vm "$v" "umount $M 2>/dev/null; wipefs -qa $d; mkfs.xfs -qf $d && mkdir -p $M && mount $d $M"
+	fresh_disk "$v"
+	vm "$v" "umount $M 2>/dev/null; mkfs.xfs -qf $d && mkdir -p $M && mount $d $M"
 	single_node xfs
 	vm "$v" "umount $M; wipefs -qa $d"
 }
@@ -147,6 +157,7 @@ case_tess1() {
 	relimit
 	"$ROOT/tests/vm/harness.sh" check >/dev/null
 	log "tess1: tessera on $v's data disk"
+	fresh_disk "$v"
 	vm "$v" "tess nsd create d1 --device $(data_disk "$v") --force >/dev/null
 		tess fs create fsb --nsd d1 --slots 3 >/dev/null && tess fs mount fsb $M >/dev/null"
 	single_node tess1
@@ -234,6 +245,7 @@ tess_multi() {
 	"$ROOT/tests/vm/harness.sh" check >/dev/null
 	log "$case: tessera striped over three data disks, $copies cop(ies), mounted on every VM"
 	for i in "${!VMS[@]}"; do
+		fresh_disk "${VMS[i]}"
 		vm "${VMS[i]}" "tess nsd create d$((i + 1)) --device $(data_disk "${VMS[i]}") --fg $((i + 1)) --force >/dev/null"
 	done
 	sleep 2
@@ -281,7 +293,7 @@ copies_jobs() {
 # without mirrors), mounted on every VM. The MDS runs on ceph-1.
 case_ceph1() {
 	local VMS=("${CEPH_VMS[@]}")
-	"$ROOT/tests/vm/ceph.sh" osd ceph-1 >/dev/null
+	"$ROOT/tests/vm/ceph.sh" osd --fresh ceph-1 >/dev/null
 	log "ceph1: CephFS on ceph-1's OSD, mounted on ceph-1"
 	"$ROOT/tests/vm/ceph.sh" fs cfs1 0 >/dev/null
 	"$ROOT/tests/vm/ceph.sh" mount cfs1 ceph-1
@@ -296,7 +308,7 @@ case_ceph3c2() { ceph_multi ceph3c2 2; }
 
 ceph_multi() {
 	local VMS=("${CEPH_VMS[@]}") case=$1 size=$2
-	"$ROOT/tests/vm/ceph.sh" osd "${VMS[@]}" >/dev/null
+	"$ROOT/tests/vm/ceph.sh" osd --fresh "${VMS[@]}" >/dev/null
 	log "$case: CephFS over three OSDs, pools of size $size, mounted on every VM"
 	CEPH_SIZE=$size "$ROOT/tests/vm/ceph.sh" fs cfs3 0 1 2 >/dev/null
 	"$ROOT/tests/vm/ceph.sh" mount cfs3 "${VMS[@]}"
