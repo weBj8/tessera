@@ -39,8 +39,8 @@ use tess_format::inode::{self, DiskInode};
 
 pub use names::{MAX_LINKS, MAX_SYMLINK, NewLink, Renamed, rename_flags};
 pub use ops::{
-    Attr, DirEntryOut, Fs, IoReq, MountDisk, MoveItem, MoveSel, NewDisk, NewInode, SetAttr, StatFs,
-    barrier_key, move_how,
+    Attr, CommitIo, DirEntryOut, Fs, IoReq, MountDisk, MoveItem, MoveSel, NewDisk, NewInode,
+    SetAttr, StatFs, barrier_key, move_how,
 };
 
 use alloc::AllocState;
@@ -105,6 +105,11 @@ pub enum FsError {
     /// The file system has a disk this mount cannot reach yet (added
     /// while mounted, §18.2): open it ([`Fs::disk_joined`]), then retry.
     NeedDisk,
+    /// A commit's I/O is still running without the mount lock
+    /// ([`Fs::sync_begin`]): wait until the embedder ends it
+    /// ([`Fs::sync_end`]), then retry. Nothing else may write the journal
+    /// meanwhile.
+    NeedCommit,
     /// Across filesets (`EXDEV`, §16.2).
     Xdev,
     /// In use: a fileset's junction (`EBUSY`).

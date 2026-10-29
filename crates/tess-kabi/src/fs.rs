@@ -51,6 +51,9 @@ pub const TESS_NEED_TOK: i32 = 3;
 /// A disk added while mounted must be opened first (`tess_fs_n_disks`
 /// grew; then `tess_fs_disk_join`), then retry.
 pub const TESS_NEED_DISK: i32 = 4;
+/// The periodic commit's I/O is running without the mount lock
+/// ([`tess_fs_sync_begin`]): wait until it ended, then retry.
+pub const TESS_NEED_COMMIT: i32 = 5;
 /// Disk states (`MountDisk.state`).
 /// `tess_fs_map` modes: look up only; allocate a hole (zeroed); allocate
 /// for a write of the whole block (unwritten until `tess_fs_written`).
@@ -309,6 +312,7 @@ fn errno(e: FsError) -> i32 {
         FsError::Need => TESS_NEED_IO,
         FsError::NeedTok => TESS_NEED_TOK,
         FsError::NeedDisk => TESS_NEED_DISK,
+        FsError::NeedCommit => TESS_NEED_COMMIT,
         FsError::NoData => -61,
         FsError::Quota => -122,
         FsError::Xdev => -18,
@@ -890,7 +894,10 @@ pub unsafe extern "C" fn tess_fs_add_disk(f: *mut tess_fs, now: tess_ts) -> i32 
     };
     if let Err(e) = r {
         #[cfg(target_os = "none")]
-        if !matches!(e, FsError::Need | FsError::NeedTok | FsError::NeedDisk) {
+        if !matches!(
+            e,
+            FsError::Need | FsError::NeedTok | FsError::NeedDisk | FsError::NeedCommit
+        ) {
             let why = f.fs.as_mut().map_or("", |x| x.take_why());
             crate::kernel::klog(&alloc::format!(
                 "tessera: add disk {index}: {e:?} {why} (mount disks {}, desc set {:?})",
@@ -1227,6 +1234,13 @@ pub unsafe extern "C" fn tess_fs_pop_io(f: *mut tess_fs, out: *mut tess_io) -> b
     let Some(r) = next else {
         return false;
     };
+    *out = to_io(r, &mut f.held);
+    true
+}
+
+/// `r` as the C side sees it; a write's bytes are kept in `held` until
+/// the next one.
+fn to_io(r: IoReq, held: &mut Vec<u8>) -> tess_io {
     let mut io = tess_io {
         kind: 0,
         disk: 0,
@@ -1248,8 +1262,8 @@ pub unsafe extern "C" fn tess_fs_pop_io(f: *mut tess_fs, out: *mut tess_io) -> b
             io.kind = TESS_IO_WRITE;
             (io.disk, io.off, io.len) = (loc.disk, loc.off, data.len() as u64);
             io.alt = copies(&alt);
-            f.held = data;
-            io.data = f.held.as_ptr();
+            *held = data;
+            io.data = held.as_ptr();
         }
         IoReq::Zero { loc, len, alt } => {
             io.kind = TESS_IO_ZERO;
@@ -1275,8 +1289,78 @@ pub unsafe extern "C" fn tess_fs_pop_io(f: *mut tess_fs, out: *mut tess_io) -> b
             io.src_alt = copies(&from_alt);
         }
     }
-    *out = io;
+    io
+}
+
+/// The I/O of a commit run without the mount lock
+/// ([`tess_fs_sync_begin`]). Opaque.
+#[allow(non_camel_case_types)]
+pub struct tess_commit {
+    c: tess_core::fs::CommitIo,
+    held: Vec<u8>,
+}
+
+/// Commit every dirty metadata unit, the I/O to be run by the caller
+/// without the mount lock (§9.5): `*out` is the commit (NULL: nothing to
+/// commit). Until [`tess_fs_sync_end`] other operations go on, and any
+/// that writes the journal returns [`TESS_NEED_COMMIT`].
+///
+/// # Safety
+/// `f` must be live; `out` writable. Called with the mount lock held.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_sync_begin(f: *mut tess_fs, out: *mut *mut tess_commit) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(f), Some(out)) = (unsafe { fs(f) }, unsafe { out.as_mut() }) else {
+        return TESS_EINVAL;
+    };
+    *out = core::ptr::null_mut();
+    result(f.fs().and_then(|x| x.sync_begin()), |c| {
+        if let Some(c) = c {
+            *out = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(tess_commit {
+                c,
+                held: Vec::new(),
+            }));
+        }
+    })
+}
+
+/// The next I/O of commit `c`, in order (journal pages, a flush, the
+/// units home, a flush); false when there is none. A write's data stays
+/// valid until the next call.
+///
+/// # Safety
+/// `c` must come from [`tess_fs_sync_begin`] and not be ended; `out`
+/// writable. Needs no mount lock (`c` is the caller's alone).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_commit_pop_io(c: *mut tess_commit, out: *mut tess_io) -> bool {
+    // SAFETY: caller contract.
+    let (Some(c), Some(out)) = (unsafe { c.as_mut() }, unsafe { out.as_mut() }) else {
+        return false;
+    };
+    let Some(r) = c.c.pop_io() else {
+        return false;
+    };
+    *out = to_io(r, &mut c.held);
     true
+}
+
+/// End commit `c`: its I/O is durable (`ok`), or failed (the file system
+/// then accepts no changes, as after a failed sync). Frees `c`.
+///
+/// # Safety
+/// `f` must be live, `c` from [`tess_fs_sync_begin`] on it, not ended.
+/// Called with the mount lock held.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_sync_end(f: *mut tess_fs, c: *mut tess_commit, ok: bool) {
+    if c.is_null() {
+        return;
+    }
+    // SAFETY: `c` came from Box::into_raw in tess_fs_sync_begin.
+    let c = unsafe { alloc::boxed::Box::from_raw(c) };
+    // SAFETY: caller contract.
+    if let Some(x) = unsafe { fs(f) }.and_then(|f| f.fs.as_mut()) {
+        x.sync_end(&c.c, ok);
+    }
 }
 
 /// Result of a `TESS_IO_READ`.

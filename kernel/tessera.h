@@ -233,6 +233,10 @@ struct tess_sb {
 	char *name;			/* file system name (mount source) */
 	u64 block_size;
 	struct delayed_work sync_work;
+	/* The periodic commit's I/O runs without the mount lock (§9.5):
+	 * calls that write the journal meanwhile wait on commit_wq. */
+	bool committing;
+	wait_queue_head_t commit_wq;
 	/* Reports to the allocation manager (§10.7), and their buffers. */
 	struct delayed_work alloc_work;
 	void *alloc_rep, *alloc_sum;
@@ -380,6 +384,15 @@ void tess_lock_report(struct tess_sb *s, const char *why);
 		if (__r == TESS_NEED_DISK) {				\
 			__e = ++__n > TESS_MAX_RETRIES ? -EIO		\
 							: tess_disks_grow(s); \
+			if (__e) {					\
+				__r = __e;				\
+				break;					\
+			}						\
+			continue;					\
+		}							\
+		if (__r == TESS_NEED_COMMIT) {				\
+			__e = ++__n > TESS_MAX_RETRIES ? -EIO		\
+							: tess_commit_wait(s); \
 			if (__e) {					\
 				__r = __e;				\
 				break;					\
@@ -552,6 +565,12 @@ static inline void tess_wr_end(struct tess_sb *s, u32 epoch)
 int tess_scrub(struct tess_sb *s, const struct tess_scrub_req *req,
 	       struct tess_scrub_stats *st);
 int tess_drain(struct tess_sb *s);	/* caller holds s->lock */
+/* Run a commit's I/O without the mount lock (it takes it only to report
+ * copies a write missed); 0 when it is durable. */
+int tess_commit_run(struct tess_sb *s, struct tess_commit *c);
+/* With the mount lock: wait until the periodic commit's I/O ended
+ * (TESS_NEED_COMMIT); the lock is dropped meanwhile. */
+int tess_commit_wait(struct tess_sb *s);
 
 /* vfs/super.c */
 int tess_fs_register(void);

@@ -2105,6 +2105,90 @@ fn shift_and_orphan_share_the_inode_map_flag() {
     sync(&mut fs, &mut d);
 }
 
+/// A commit whose I/O runs without the mount lock (`sync_begin`, the
+/// periodic commit): operations go on meanwhile and stay for the next
+/// commit; anything else writing the journal waits (`NeedCommit`); the
+/// committed units stay cached and blocks it frees are not reused until
+/// `sync_end`; a crash before the I/O ran loses only that commit.
+#[test]
+fn a_commit_runs_its_io_while_operations_go_on() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    // A cache smaller than what the commit writes: pinned units stay.
+    let mut fs = d.mount_cache(id, 0, 16 * MB as usize);
+    let bs = fs.block_size() as usize;
+    let a = create(&mut fs, &mut d, ROOT, "a", mode::S_IFREG).unwrap();
+    write_file(&mut fs, &mut d, a, &vec![1u8; 8 * bs]);
+    sync(&mut fs, &mut d);
+    let freed = drive(&mut fs, &mut d, |x| x.extents(a, 0, 16)).unwrap();
+    // Free a's blocks and create b, then start committing that.
+    drive(&mut fs, &mut d, |x| x.unlink(ROOT, b"a", false, now())).unwrap();
+    drive(&mut fs, &mut d, |x| x.free_inode(a)).unwrap();
+    let b = create(&mut fs, &mut d, ROOT, "b", mode::S_IFREG).unwrap();
+    let mut c = fs.sync_begin().unwrap().expect("dirty");
+    assert!(fs.sync_begin().is_err_and(|e| e == FsError::NeedCommit));
+    assert_eq!(fs.sync().err(), Some(FsError::NeedCommit));
+    assert_eq!(fs.checkpoint().err(), Some(FsError::NeedCommit));
+    // Operations go on: c reads b from the cache (its home write has not
+    // run), and allocates none of the blocks a freed.
+    let c2 = create(&mut fs, &mut d, ROOT, "c", mode::S_IFREG).unwrap();
+    write_file(&mut fs, &mut d, c2, &vec![3u8; 8 * bs]);
+    let used = drive(&mut fs, &mut d, |x| x.extents(c2, 0, 16)).unwrap();
+    let overlap = |p: &(u64, Loc, u64, bool), q: &(u64, Loc, u64, bool)| {
+        p.1.disk == q.1.disk
+            && p.1.off < q.1.off + q.2 * bs as u64
+            && q.1.off < p.1.off + p.2 * bs as u64
+    };
+    assert!(
+        !used.iter().any(|u| freed.iter().any(|f| overlap(u, f))),
+        "reused {freed:?} in {used:?}"
+    );
+    assert!(
+        drive(&mut fs, &mut d, |x| x.lookup(ROOT, b"b"))
+            .unwrap()
+            .is_some()
+    );
+    // Crash now: the commit never ran; a is still there, b and c not.
+    let snapshot = d.data.clone();
+    {
+        let mut fs2 = d.mount(id, 0);
+        assert!(
+            drive(&mut fs2, &mut d, |x| x.lookup(ROOT, b"a"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            drive(&mut fs2, &mut d, |x| x.lookup(ROOT, b"b"))
+                .unwrap()
+                .is_none()
+        );
+    }
+    d.data = snapshot;
+    // The commit's I/O runs, then the next commit holds c.
+    while let Some(r) = c.pop_io() {
+        assert!(d.exec(r).is_none());
+    }
+    fs.sync_end(&c, true);
+    sync(&mut fs, &mut d);
+    let e = drive(&mut fs, &mut d, |x| x.extents(c2, 0, 16)).unwrap();
+    let mut fs3 = d.mount(id, 0);
+    for (n, want) in [(&b"a"[..], None), (b"b", Some(b)), (b"c", Some(c2))] {
+        assert_eq!(
+            drive(&mut fs3, &mut d, |x| x.lookup(ROOT, n))
+                .unwrap()
+                .map(|x| x.ino),
+            want
+        );
+    }
+    assert_eq!(read_file(&mut fs3, &mut d, c2), vec![3u8; 8 * bs]);
+    assert_eq!(
+        drive(&mut fs3, &mut d, |x| x.extents(c2, 0, 16)).unwrap(),
+        e
+    );
+    let r = drive(&mut fs3, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.problems.is_empty(), "{:?}", r.problems);
+}
+
 /// `errors=remount-ro`: after an I/O error, operations that change
 /// nothing still work, every change fails with `ReadOnly`; with the
 /// shutdown behaviour everything fails.

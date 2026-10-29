@@ -51,6 +51,9 @@ pub struct AllocState {
     pub ino_hint: BTreeMap<u32, u64>,
     /// `(disk, block)` freed since the last durable journal commit.
     quarantine: BTreeSet<(u32, u64)>,
+    /// Blocks freed by a commit whose I/O runs on
+    /// ([`super::ops::Fs::sync_begin`]): reusable once it is durable.
+    committing: BTreeSet<(u32, u64)>,
     /// Free blocks, from the mount-time scan plus committed changes.
     pub free_blocks: u64,
     /// The operation running frees space (unlink, truncate, punch): it
@@ -375,7 +378,20 @@ impl AllocState {
     /// Returns them.
     /// Freed blocks waiting for the next commit.
     pub fn n_quarantined(&self) -> u64 {
-        self.quarantine.len() as u64
+        (self.quarantine.len() + self.committing.len()) as u64
+    }
+
+    /// The quarantine goes with a commit whose I/O runs on: blocks freed
+    /// from now on wait for the next one.
+    pub fn quarantine_committing(&mut self) {
+        let q = core::mem::take(&mut self.quarantine);
+        self.committing.extend(q);
+    }
+
+    /// That commit is durable: its freed blocks are reusable. Returns them.
+    pub fn release_committing(&mut self) -> BTreeSet<(u32, u64)> {
+        self.free_blocks += self.committing.len() as u64;
+        core::mem::take(&mut self.committing)
     }
 
     pub fn release_quarantine(&mut self) -> BTreeSet<(u32, u64)> {
@@ -646,7 +662,7 @@ impl Ctx<'_> {
                 let loc = self.unit(&a)?;
                 self.lock(self.block_key(&exp), tess_proto::types::Mode::Ro, loc)?;
                 self.verify(loc, &exp)?;
-                let quarantine = &self.alloc.quarantine;
+                let (quarantine, committing) = (&self.alloc.quarantine, &self.alloc.committing);
                 let bs = self.geo.block_size();
                 let raw = self.tx.read(self.cache, loc, bs)?;
                 let pl = raw
@@ -661,6 +677,7 @@ impl Ctx<'_> {
                     seg.block_bits(*b as u32)
                         .is_some_and(|bits| bits.iter().all(|x| *x == 0))
                         && !quarantine.contains(&(disk, seg_first + b))
+                        && !committing.contains(&(disk, seg_first + b))
                 });
                 if let Some(b) = found {
                     let s = self.geo.subs_per_block();

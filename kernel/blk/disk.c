@@ -1007,6 +1007,52 @@ int tess_disk_flush(struct tess_sb *s, u32 disk)
 	return done || (!up && rec) ? 0 : first_err;
 }
 
+int tess_commit_wait(struct tess_sb *s)
+{
+	tess_unlock(s);
+	wait_event(s->commit_wq, !READ_ONCE(s->committing));
+	tess_lock(s);
+	return 0;
+}
+
+/*
+ * A commit's I/O in order (journal pages, a flush, the units home, a
+ * flush), without the mount lock. After a failure the rest is not run.
+ */
+int tess_commit_run(struct tess_sb *s, struct tess_commit *c)
+{
+	struct tess_io io;
+	int e = 0;
+
+	while (!e && tess_commit_pop_io(c, &io)) {
+		switch (io.kind) {
+		case TESS_IO_WRITE: {
+			struct rw_arg a = { .buf = (void *)io.data, .len = io.len,
+					    .write = true };
+			u32 missed;
+
+			e = copies_io(s, io.disk, io.off, io.alt, true, rw_one,
+				      &a, &missed);
+			if (!e && missed) {
+				tess_lock(s);
+				report_missed(s, io.disk, io.off, io.alt, missed);
+				tess_unlock(s);
+			}
+			break;
+		}
+		case TESS_IO_FLUSH:
+			e = tess_disk_flush(s, io.disk);
+			break;
+		default:
+			e = -EINVAL;
+		}
+		if (e)
+			pr_err("tessera: commit I/O %u on disk %u at %llu failed: %d\n",
+			       io.kind, io.disk, io.off, e);
+	}
+	return e ? -EIO : 0;
+}
+
 /* Execute queued I/O in order. After a failure the rest is discarded. */
 int tess_drain(struct tess_sb *s)
 {

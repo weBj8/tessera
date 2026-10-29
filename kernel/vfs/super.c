@@ -54,6 +54,9 @@ static void tess_sync_work(struct work_struct *w)
 					 sync_work);
 	int err;
 
+	struct tess_commit *c = NULL;
+	int ioerr;
+
 	tess_lock(s);
 	/* The previous epoch's data writes are done: its write intents
 	 * close (§12.4a) and leave with this sync's group. */
@@ -63,8 +66,26 @@ static void tess_sync_work(struct work_struct *w)
 		if (e)
 			s->wr_epoch = e;
 	}
-	err = tess_sync_locked(s);
+	/* The commit's I/O runs without the mount lock: writers, writeback
+	 * and lookups go on meanwhile (the core keeps the committed units
+	 * cached and its freed blocks unused until it ends, §9.5). */
+	err = TESS_RUN(s, tess_fs_sync_begin(s->fs, &c));
+	if (c)
+		WRITE_ONCE(s->committing, true);
 	tess_unlock(s);
+	if (c) {
+		ioerr = tess_commit_run(s, c);
+		tess_lock(s);
+		tess_fs_sync_end(s->fs, c, !ioerr);
+		if (ioerr) {
+			tess_fs_io_error(s->fs);
+			tess_check_errors(s);
+			err = ioerr;
+		}
+		WRITE_ONCE(s->committing, false);
+		tess_unlock(s);
+		wake_up_all(&s->commit_wq);
+	}
 	if (err && !READ_ONCE(s->expelled) && !tess_fs_failed(s->fs))
 		pr_err_ratelimited("tessera: periodic sync failed: %d\n", err);
 	if (READ_ONCE(s->mounted))
@@ -439,6 +460,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	mutex_init(&s->lock);
 	spin_lock_init(&s->bufs_lock);
 	INIT_DELAYED_WORK(&s->sync_work, tess_sync_work);
+	init_waitqueue_head(&s->commit_wq);
 	INIT_DELAYED_WORK(&s->alloc_work, tess_alloc_work);
 	s->wr_epoch = 1;	/* the core's first write epoch */
 	INIT_DELAYED_WORK(&s->withdraw_work, tess_withdraw_work);

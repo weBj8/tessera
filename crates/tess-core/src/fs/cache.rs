@@ -191,6 +191,10 @@ pub struct Cache {
     seen: BTreeMap<Loc, (tess_format::block::Peek, u64)>,
     /// Clean units in load order, for eviction.
     fifo: VecDeque<Loc>,
+    /// Units of a commit whose home writes are still running
+    /// ([`super::ops::Fs::sync_begin`]): clean, but kept like dirty ones
+    /// (evicted or dropped, they would be read back older from home).
+    pinned: BTreeSet<Loc>,
     bytes: usize,
     dirty_bytes: usize,
     cap: usize,
@@ -218,6 +222,7 @@ impl Cache {
             seen: BTreeMap::new(),
             wanted: BTreeMap::new(),
             fifo: VecDeque::new(),
+            pinned: BTreeSet::new(),
             bytes: 0,
             dirty_bytes: 0,
             cap,
@@ -314,7 +319,7 @@ impl Cache {
         };
         if locs
             .iter()
-            .any(|l| self.units.get(l).is_some_and(|u| u.dirty))
+            .any(|l| self.pinned.contains(l) || self.units.get(l).is_some_and(|u| u.dirty))
         {
             return Err(FsError::Inval);
         }
@@ -352,6 +357,9 @@ impl Cache {
             }
             for f in self.fifo.iter_mut().filter(|f| **f == k) {
                 *f = moved(k);
+            }
+            if self.pinned.remove(&k) {
+                self.pinned.insert(moved(k));
             }
         }
         let alts: Vec<Loc> = self.alts.range(old..end).map(|(k, _)| *k).collect();
@@ -432,6 +440,7 @@ impl Cache {
                 return;
             };
             if self.units.get(&loc).is_some_and(|u| !u.dirty)
+                && !self.pinned.contains(&loc)
                 && let Some(u) = self.units.remove(&loc)
             {
                 self.bytes -= u.data.len();
@@ -631,9 +640,32 @@ impl Cache {
         self.evict();
     }
 
+    /// [`Cache::mark_all_clean`] for a commit whose home writes run on:
+    /// the units are pinned until [`Cache::unpin`].
+    pub fn mark_all_clean_pinned(&mut self) {
+        for (l, u) in self.units.iter_mut() {
+            if u.dirty {
+                u.dirty = false;
+                self.pinned.insert(*l);
+            }
+        }
+        self.dirty_bytes = 0;
+    }
+
+    /// The pinned units are home: evictable again.
+    pub fn unpin(&mut self) {
+        for l in core::mem::take(&mut self.pinned) {
+            if self.units.get(&l).is_some_and(|u| !u.dirty) {
+                self.fifo.push_back(l);
+            }
+        }
+        self.evict();
+    }
+
     /// Drop a clean unit (e.g. journal pages after the mount scan).
     pub fn forget(&mut self, loc: Loc) {
         if self.units.get(&loc).is_some_and(|u| !u.dirty)
+            && !self.pinned.contains(&loc)
             && let Some(u) = self.units.remove(&loc)
         {
             self.bytes -= u.data.len();
@@ -738,16 +770,19 @@ impl Cache {
         self.dirty_bytes = 0;
         self.fifo.clear();
         self.wanted.clear();
+        self.pinned.clear();
     }
 
     pub fn drop_clean(&mut self) {
         self.ifile.clear();
         let mut bytes = 0;
-        self.units.retain(|_, u| {
-            if u.dirty {
+        let pinned = &self.pinned;
+        self.units.retain(|l, u| {
+            let keep = u.dirty || pinned.contains(l);
+            if keep {
                 bytes += u.data.len();
             }
-            u.dirty
+            keep
         });
         self.bytes = bytes;
         self.fifo.clear();

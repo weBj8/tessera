@@ -254,6 +254,10 @@ pub struct Fs {
     /// Journal commits and the bytes of metadata they logged (§21.1).
     pub commits: u64,
     pub commit_bytes: u64,
+    /// The commit whose I/O the embedder runs without the mount lock
+    /// ([`Fs::sync_begin`]), and the id of the next one.
+    commit_open: Option<u64>,
+    commit_next: u64,
     /// Inside `sync`, folding quota changes (its transaction must not
     /// commit first).
     folding: bool,
@@ -368,6 +372,8 @@ impl Fs {
             desc_dropped: false,
             commits: 0,
             commit_bytes: 0,
+            commit_open: None,
+            commit_next: 1,
             folding: false,
             probing: false,
             default_copies: 0,
@@ -424,40 +430,10 @@ impl Fs {
             IoReq::Copy { to, .. } => self.io_owner.remove(to),
             _ => None,
         };
-        // Writes with other copies go alone.
-        let IoReq::Write {
-            loc,
-            mut data,
-            alt: Alts::NONE,
-        } = first
-        else {
-            if let IoReq::Read { len, .. } = &first {
-                self.queued_reads = self.queued_reads.saturating_sub(u64::from(*len));
-            }
-            return Some(first);
-        };
-        while let Some(IoReq::Write {
-            loc: l,
-            data: d,
-            alt: Alts::NONE,
-        }) = self.queue.front()
-        {
-            if l.disk != loc.disk
-                || loc.off + data.len() as u64 != l.off
-                || (data.len() + d.len()) as u64 > MERGE_MAX
-                || data.try_reserve(d.len()).is_err()
-            {
-                break;
-            }
-            if let Some(IoReq::Write { data: d, .. }) = self.queue.pop_front() {
-                data.extend_from_slice(&d);
-            }
+        if let IoReq::Read { len, .. } = &first {
+            self.queued_reads = self.queued_reads.saturating_sub(u64::from(*len));
         }
-        Some(IoReq::Write {
-            loc,
-            data,
-            alt: Alts::NONE,
-        })
+        Some(merge_writes(first, &mut self.queue))
     }
 
     /// Bytes read for an [`IoReq::Read`].
@@ -2599,6 +2575,10 @@ impl Fs {
             j.note_write(ino, b);
         }
         if j.intents_pending() {
+            // The group goes after the open commit's.
+            if self.commit_open.is_some() {
+                return Err(FsError::NeedCommit);
+            }
             let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
             let ios = j.intent_group(geo)?;
             self.intent.groups += 1;
@@ -3175,6 +3155,82 @@ impl Fs {
 
     /// Commit all dirty metadata through the journal and write it home.
     pub fn sync(&mut self) -> Result<(), FsError> {
+        if let Some(ios) = self.commit_build()? {
+            self.queue.extend(ios);
+            self.cache.mark_all_clean();
+            let freed = self.alloc.release_quarantine();
+            self.forget_freed(freed);
+        }
+        Ok(())
+    }
+
+    /// [`Fs::sync`] with the commit's I/O handed to the embedder, which
+    /// runs it without the mount lock (the periodic commit: operations go
+    /// on meanwhile, §9.5) and then calls [`Fs::sync_end`]. Until then
+    /// the committed units stay cached (no read can find their old home
+    /// contents), the blocks the commit frees stay unallocated, and
+    /// whatever else writes the journal (a commit, a checkpoint, a write
+    /// intent group) fails [`FsError::NeedCommit`]. `None`: nothing to
+    /// commit.
+    pub fn sync_begin(&mut self) -> Result<Option<CommitIo>, FsError> {
+        let Some(ios) = self.commit_build()? else {
+            return Ok(None);
+        };
+        let id = self.commit_next;
+        self.commit_next += 1;
+        self.commit_open = Some(id);
+        self.cache.mark_all_clean_pinned();
+        self.alloc.quarantine_committing();
+        Ok(Some(CommitIo {
+            id,
+            ios: ios.into(),
+        }))
+    }
+
+    /// The I/O of commit `c` ([`Fs::sync_begin`]) is done: durable when
+    /// `ok`, else failed (an I/O error: no further changes, as after a
+    /// failed [`Fs::sync`]).
+    pub fn sync_end(&mut self, c: &CommitIo, ok: bool) {
+        if self.commit_open != Some(c.id) {
+            return;
+        }
+        self.commit_open = None;
+        self.cache.unpin();
+        if ok {
+            let freed = self.alloc.release_committing();
+            self.forget_freed(freed);
+        } else {
+            self.failed = true;
+        }
+    }
+
+    /// `Err(NeedCommit)` while a commit's I/O runs: the journal is the
+    /// embedder's until it ends.
+    fn no_open_commit(&self) -> Result<(), FsError> {
+        match self.commit_open {
+            Some(_) => Err(FsError::NeedCommit),
+            None => Ok(()),
+        }
+    }
+
+    /// Freed blocks are reusable: cached units inside them go (a block may
+    /// come back with another unit layout).
+    fn forget_freed(&mut self, freed: alloc::collections::BTreeSet<(u32, u64)>) {
+        let Some(geo) = self.geo.as_ref() else {
+            return;
+        };
+        let bs = geo.block_size() as u64;
+        for (disk, block) in freed {
+            if let Ok(off) = geo.byte_off(geo.block_addr(disk, block)) {
+                self.cache.forget_range(disk, off, bs);
+            }
+        }
+    }
+
+    /// The I/O of a commit of every dirty unit (`None`: nothing dirty);
+    /// the caller marks the units clean and releases the quarantine.
+    fn commit_build(&mut self) -> Result<Option<Vec<IoReq>>, FsError> {
+        self.no_open_commit()?;
         if self.failed {
             return Err(FsError::Io);
         }
@@ -3194,24 +3250,16 @@ impl Fs {
             self.miss_commit()?;
         }
         if self.cache.dirty_bytes() == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
         let j = self.jnl.as_mut().ok_or(FsError::Stale)?;
         let dirty = self.cache.dirty_bytes() as u64;
         self.cache.seal_dirty();
         let ios = j.commit(geo, self.cache.dirty())?;
-        self.queue.extend(ios);
-        self.cache.mark_all_clean();
         self.commits += 1;
         self.commit_bytes += dirty;
-        let bs = geo.block_size() as u64;
-        for (disk, block) in self.alloc.release_quarantine() {
-            if let Ok(off) = geo.byte_off(geo.block_addr(disk, block)) {
-                self.cache.forget_range(disk, off, bs);
-            }
-        }
-        Ok(())
+        Ok(Some(ios))
     }
 
     /// Check metadata tokens (shared mounts): every operation then needs
@@ -3312,7 +3360,10 @@ impl Fs {
             self.reload_started = true;
         }
         let r = self.reload_steps();
-        if !matches!(r, Err(FsError::Need | FsError::NeedTok | FsError::NeedDisk)) {
+        if !matches!(
+            r,
+            Err(FsError::Need | FsError::NeedTok | FsError::NeedDisk | FsError::NeedCommit)
+        ) {
             self.reload_started = false;
         }
         r
@@ -3480,6 +3531,7 @@ impl Fs {
     /// required before giving up the metadata token, since other nodes
     /// may then change what the newest commit group logged.
     pub fn checkpoint(&mut self) -> Result<(), FsError> {
+        self.no_open_commit()?;
         if self.failed {
             return Err(FsError::Io);
         }
@@ -3797,6 +3849,58 @@ impl Fs {
 
 /// Largest read `queue_reads` merges adjacent units into.
 const MERGE_MAX: u64 = 256 * 1024;
+
+/// `first` and the writes after it in `queue` that follow it on its disk,
+/// as one write of up to [`MERGE_MAX`] bytes; writes with other copies,
+/// and everything else, go alone. The order of the queue is kept.
+fn merge_writes(first: IoReq, queue: &mut VecDeque<IoReq>) -> IoReq {
+    let IoReq::Write {
+        loc,
+        mut data,
+        alt: Alts::NONE,
+    } = first
+    else {
+        return first;
+    };
+    while let Some(IoReq::Write {
+        loc: l,
+        data: d,
+        alt: Alts::NONE,
+    }) = queue.front()
+    {
+        if l.disk != loc.disk
+            || loc.off + data.len() as u64 != l.off
+            || (data.len() + d.len()) as u64 > MERGE_MAX
+            || data.try_reserve(d.len()).is_err()
+        {
+            break;
+        }
+        if let Some(IoReq::Write { data: d, .. }) = queue.pop_front() {
+            data.extend_from_slice(&d);
+        }
+    }
+    IoReq::Write {
+        loc,
+        data,
+        alt: Alts::NONE,
+    }
+}
+
+/// The I/O of a commit run without the mount lock ([`Fs::sync_begin`]):
+/// journal pages, a flush, the units home, a flush, in this order.
+#[derive(Debug)]
+pub struct CommitIo {
+    id: u64,
+    ios: VecDeque<IoReq>,
+}
+
+impl CommitIo {
+    /// The next I/O, adjacent writes merged as [`Fs::pop_io`] does.
+    pub fn pop_io(&mut self) -> Option<IoReq> {
+        let first = self.ios.pop_front()?;
+        Some(merge_writes(first, &mut self.ios))
+    }
+}
 
 /// Inode file blocks mapped at once when it grows (4096 inodes, 4 MiB):
 /// growing changes the inode file's record and indirect blocks, which

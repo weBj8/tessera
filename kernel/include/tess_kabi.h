@@ -192,6 +192,12 @@
 #define TESS_NEED_DISK 4
 
 /**
+ * The periodic commit's I/O is running without the mount lock
+ * ([`tess_fs_sync_begin`]): wait until it ended, then retry.
+ */
+#define TESS_NEED_COMMIT 5
+
+/**
  * Disk states (`MountDisk.state`).
  * `tess_fs_map` modes: look up only; allocate a hole (zeroed); allocate
  * for a write of the whole block (unwritten until `tess_fs_written`).
@@ -401,6 +407,12 @@
  * Bytes of a POSIX lock conflict ([`tess_node_plock`]).
  */
 #define TESS_PLOCK_CONFLICT_LEN 32
+
+/**
+ * The I/O of a commit run without the mount lock
+ * ([`tess_fs_sync_begin`]). Opaque.
+ */
+struct tess_commit;
 
 /**
  * Opaque mounted file system.
@@ -1073,6 +1085,38 @@ int32_t tess_fs_disk_nsd(struct tess_fs *f, uint32_t index, uint32_t member, uin
  * `f` must be live; `out` writable.
  */
 bool tess_fs_pop_io(struct tess_fs *f, struct tess_io *out);
+
+/**
+ * Commit every dirty metadata unit, the I/O to be run by the caller
+ * without the mount lock (§9.5): `*out` is the commit (NULL: nothing to
+ * commit). Until [`tess_fs_sync_end`] other operations go on, and any
+ * that writes the journal returns [`TESS_NEED_COMMIT`].
+ *
+ * # Safety
+ * `f` must be live; `out` writable. Called with the mount lock held.
+ */
+int32_t tess_fs_sync_begin(struct tess_fs *f, struct tess_commit **out);
+
+/**
+ * The next I/O of commit `c`, in order (journal pages, a flush, the
+ * units home, a flush); false when there is none. A write's data stays
+ * valid until the next call.
+ *
+ * # Safety
+ * `c` must come from [`tess_fs_sync_begin`] and not be ended; `out`
+ * writable. Needs no mount lock (`c` is the caller's alone).
+ */
+bool tess_commit_pop_io(struct tess_commit *c, struct tess_io *out);
+
+/**
+ * End commit `c`: its I/O is durable (`ok`), or failed (the file system
+ * then accepts no changes, as after a failed sync). Frees `c`.
+ *
+ * # Safety
+ * `f` must be live, `c` from [`tess_fs_sync_begin`] on it, not ended.
+ * Called with the mount lock held.
+ */
+void tess_fs_sync_end(struct tess_fs *f, struct tess_commit *c, bool ok);
 
 /**
  * Result of a `TESS_IO_READ`.
