@@ -1368,7 +1368,7 @@ int32_t tess_fs_alloc_range(struct tess_fs *f, uint64_t ino, uint64_t first, uin
  * # Safety
  * `f` must be live.
  */
-void tess_fs_missed_copy(struct tess_fs *f, uint32_t disk, uint64_t off);
+void tess_fs_missed_copy(struct tess_fs *f, uint32_t disk, uint64_t off, uint64_t len);
 
 /**
  * A data write to block `logical` of `ino` missed its copy at

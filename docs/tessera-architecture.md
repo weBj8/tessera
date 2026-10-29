@@ -456,7 +456,7 @@ A commit (`Fs::sync`):
 
 The periodic commit (§8.3) builds the group under the mount lock and runs steps 3–5 without it, so writers, writeback and lookups go on while its I/O is in flight (GPFS's log and its buffer flushes don't stop the file system either). Until that I/O is done, the committed units stay in the cache however full it is (a read of their home location would find the older contents), the blocks the commit frees stay unallocated, and anything else that writes the journal — another commit, a checkpoint, a write-intent group (§12.4a) — waits for it (`NeedCommit`): groups reach the journal one after the other. Operations that change metadata meanwhile go into the next group.
 
-Writes that follow each other to adjacent places on one disk go out as one I/O of up to 256 KiB, in order.
+Writes that follow each other to adjacent places on one disk, and on the disk of each of their copies, go out as one I/O of up to 256 KiB, in order. A copy such a write misses (§12.7) puts the owners of every unit it held on the missed-update list.
 
 ### 8.2 Rules
 

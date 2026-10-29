@@ -4344,3 +4344,72 @@ fn fsck_finishes_with_a_block_map_larger_than_cache() {
     assert!(r.blocks >= 1200, "{} blocks", r.blocks);
     assert!(d.read_bytes < 300 * MB, "{} MiB read", d.read_bytes / MB);
 }
+
+/// With metadata copies a commit's units that follow each other on every
+/// copy go out as one write (each was its own synchronous I/O on every
+/// copy); a copy such a write misses puts the owners of what it held on
+/// the missed-update list (§12.4).
+#[test]
+fn commit_writes_with_copies_merge_and_report_every_owner() {
+    let mut d = Disks::new(&[64 * MB, 64 * MB]);
+    let id = d.mkfs_meta(1, &[0, 0], 0, 1, 2);
+    let mut fs = d.mount(id, 0);
+    let bs = fs.block_size() as usize;
+    for dir in ["a", "b", "c"] {
+        let x = create(&mut fs, &mut d, ROOT, dir, mode::S_IFDIR | 0o755).unwrap();
+        for i in 0..6 {
+            create(&mut fs, &mut d, x, &format!("f{i}"), mode::S_IFREG).unwrap();
+        }
+    }
+    fs.sync().unwrap();
+    // The files owning the blocks a write holds (each block's header;
+    // system files are always repaired whole).
+    let owners_of = |loc: Loc, data: &[u8]| {
+        let mut owners = std::collections::BTreeSet::new();
+        let mut o = (bs - (loc.off as usize % bs)) % bs;
+        while o < data.len() {
+            if let Some(p) = tess_format::block::peek(&data[o..])
+                && p.owner_ino >= tess_core::fs::geo::sysino::FIRST_USER
+            {
+                owners.insert(p.owner_ino);
+            }
+            o += bs;
+        }
+        owners
+    };
+    let mut longest = 0;
+    let mut owned: Option<(
+        usize,
+        tess_core::fs::cache::Alts,
+        std::collections::BTreeSet<u64>,
+    )> = None;
+    while let Some(io) = fs.pop_io() {
+        if let IoReq::Write { loc, data, alt } = &io
+            && !alt.is_none()
+        {
+            longest = longest.max(data.len());
+            let owners = owners_of(*loc, data);
+            if owned.is_none() && !owners.is_empty() {
+                owned = Some((data.len(), *alt, owners));
+            }
+        }
+        assert!(d.exec(io).is_none());
+    }
+    assert!(longest > bs, "writes with copies not merged: {longest}");
+    let (len, alt, owners) = owned.expect("a write of a file's block");
+    // Its copy on the other disk missed it.
+    let miss = *alt.iter().next().unwrap();
+    fs.missed_copy(miss, len as u64);
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    assert!(!drive(&mut fs, &mut d, |x| x.load_repair_scope(miss.disk)).unwrap());
+    let scope = drive(&mut fs, &mut d, |x| {
+        x.repair_inodes_from(miss.disk, 0, 1000)
+    })
+    .unwrap();
+    for o in &owners {
+        assert!(
+            scope.contains(o),
+            "owner {o} not listed: {scope:?} of {owners:?}"
+        );
+    }
+}

@@ -705,14 +705,28 @@ impl Cache {
         true
     }
 
-    /// The cached unit one of whose copies is at `at` (its data and block
-    /// type), to name the owner of a metadata write that missed `at`.
-    pub fn unit_with_copy(&self, at: Loc) -> Option<(&[u8], u16)> {
-        if let Some(u) = self.units.get(&at) {
-            return Some((&u.data, u.kind));
+    /// The cached units (their data and block type) starting in
+    /// `[at, at + len)`, themselves or one of their copies: what one write
+    /// of that range held, to name the owners of a metadata write that
+    /// missed a copy there.
+    pub fn units_with_copy_in(&self, at: Loc, len: u64) -> Vec<(&[u8], u16)> {
+        let end = Loc::new(at.disk, at.off + len);
+        let mut out: Vec<(&[u8], u16)> = self
+            .units
+            .range(at..end)
+            .map(|(_, u)| (u.data.as_slice(), u.kind))
+            .collect();
+        if out.is_empty() {
+            let inside = |l: &Loc| l.disk == at.disk && l.off >= at.off && l.off < end.off;
+            out = self
+                .alts
+                .iter()
+                .filter(|(_, a)| a.iter().any(inside))
+                .filter_map(|(loc, _)| self.units.get(loc))
+                .map(|u| (u.data.as_slice(), u.kind))
+                .collect();
         }
-        let (loc, _) = self.alts.iter().find(|(_, a)| a.iter().any(|l| *l == at))?;
-        self.units.get(loc).map(|u| (u.data.as_slice(), u.kind))
+        out
     }
 
     /// The unit at `loc` (`len` bytes) passed its check after copies
@@ -1059,6 +1073,29 @@ mod tests {
         assert_eq!(c.dirty().count(), 1);
         c.mark_all_clean();
         assert_eq!(c.dirty_bytes(), 0);
+    }
+
+    #[test]
+    fn units_with_copy_in_a_range() {
+        let mut c = Cache::new(1 << 20);
+        let a = Loc::new(1, 0);
+        let b = Loc::new(1, 16);
+        c.fill(a, vec![1; 16]);
+        c.fill(b, vec![2; 16]);
+        c.fill(Loc::new(1, 32), vec![3; 16]);
+        c.set_alts(a, Alts([Loc::new(2, 64), Loc::NONE]));
+        c.set_alts(b, Alts([Loc::new(2, 80), Loc::NONE]));
+        let got = |c: &Cache, at: Loc, len: u64| -> Vec<u8> {
+            c.units_with_copy_in(at, len)
+                .iter()
+                .map(|(d, _)| d[0])
+                .collect()
+        };
+        // One write of both units, through either copy.
+        assert_eq!(got(&c, a, 32), vec![1, 2]);
+        assert_eq!(got(&c, Loc::new(2, 64), 32), vec![1, 2]);
+        assert_eq!(got(&c, Loc::new(2, 80), 16), vec![2]);
+        assert!(got(&c, Loc::new(2, 96), 16).is_empty());
     }
 
     #[test]

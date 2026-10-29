@@ -696,7 +696,7 @@ static void heal(struct tess_sb *s, const struct tess_io *io, void *buf,
 }
 
 /* Report the copies a queued zero or copy write missed (under s->lock). */
-static void report_missed(struct tess_sb *s, u32 disk, u64 off,
+static void report_missed(struct tess_sb *s, u32 disk, u64 off, u64 len,
 			  const struct tess_copy *alt, u32 missed)
 {
 	int i;
@@ -708,7 +708,7 @@ static void report_missed(struct tess_sb *s, u32 disk, u64 off,
 		if (!(missed & BIT(i)))
 			continue;
 		copy_at(disk, off, alt, i, &d, &o);
-		tess_fs_missed_copy(s->fs, d, o);
+		tess_fs_missed_copy(s->fs, d, o, len);
 	}
 }
 
@@ -1041,7 +1041,7 @@ int tess_commit_run(struct tess_sb *s, struct tess_commit *c)
 				      &a, &missed);
 			if (!e && missed) {
 				tess_lock(s);
-				report_missed(s, io.disk, io.off, io.alt, missed);
+				report_missed(s, io.disk, io.off, io.len, io.alt, missed);
 				tess_unlock(s);
 			}
 			break;
@@ -1103,7 +1103,7 @@ int tess_drain(struct tess_sb *s)
 			e = copies_io(s, io.disk, io.off, io.alt, true, rw_one,
 				      &a, &missed);
 			if (!e && missed)
-				report_missed(s, io.disk, io.off, io.alt, missed);
+				report_missed(s, io.disk, io.off, io.len, io.alt, missed);
 			break;
 		}
 		case TESS_IO_ZERO: {
@@ -1116,7 +1116,7 @@ int tess_drain(struct tess_sb *s)
 					      zero_one, &io.len, &missed);
 			}
 			if (!e && missed)
-				report_missed(s, io.disk, io.off, io.alt, missed);
+				report_missed(s, io.disk, io.off, io.len, io.alt, missed);
 			break;
 		}
 		case TESS_IO_FLUSH:
@@ -1153,7 +1153,7 @@ int tess_drain(struct tess_sb *s)
 					}
 				}
 				if (!e && missed)
-					report_missed(s, io.disk, io.off,
+					report_missed(s, io.disk, io.off, io.len,
 						      io.alt, missed);
 			}
 			kvfree(buf);

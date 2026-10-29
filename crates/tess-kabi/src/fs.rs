@@ -2043,10 +2043,10 @@ fn move_sel(kind: u32, arg: u32) -> Option<tess_core::fs::MoveSel> {
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_missed_copy(f: *mut tess_fs, disk: u32, off: u64) {
+pub unsafe extern "C" fn tess_fs_missed_copy(f: *mut tess_fs, disk: u32, off: u64, len: u64) {
     // SAFETY: caller contract.
     if let Some(x) = unsafe { fs(f) }.and_then(|f| f.fs.as_mut()) {
-        x.missed_copy(Loc::new(disk, off));
+        x.missed_copy(Loc::new(disk, off), len);
     }
 }
 

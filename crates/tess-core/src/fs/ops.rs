@@ -1591,11 +1591,12 @@ impl Fs {
     /// last (`pop_io`) missed it (its disk is down): marked stale before
     /// the next commit (§12.7). A data write the embedder makes itself
     /// (page writeback, direct I/O) reports with [`Fs::missed_data`].
-    pub fn missed_copy(&mut self, at: Loc) {
+    pub fn missed_copy(&mut self, at: Loc, len: u64) {
         match self.cur_owner {
             Some((ino, l)) => self.missed.push((ino, l, at)),
-            // Metadata (§12.4): no stale bit, no known owner.
-            None => self.miss_unknown(at),
+            // Metadata (§12.4): no stale bit, no known owner; a write may
+            // hold several units (merged).
+            None => self.miss_unknown(at, len),
         }
     }
 
@@ -3859,26 +3860,27 @@ impl Fs {
 /// Largest read `queue_reads` merges adjacent units into.
 const MERGE_MAX: u64 = 256 * 1024;
 
-/// `first` and the writes after it in `queue` that follow it on its disk,
-/// as one write of up to [`MERGE_MAX`] bytes; writes with other copies,
-/// and everything else, go alone. The order of the queue is kept.
+/// `first` and the writes after it in `queue` that follow it on its disk
+/// and on the disk of each of its copies, as one write of up to
+/// [`MERGE_MAX`] bytes (a commit's units of one block and of adjacent
+/// blocks: with metadata copies, each was a synchronous I/O of its own on
+/// every copy). Everything else goes alone; the order of the queue is
+/// kept. A copy such a write misses is reported for its whole length
+/// ([`Fs::missed_copy`]).
 fn merge_writes(first: IoReq, queue: &mut VecDeque<IoReq>) -> IoReq {
-    let IoReq::Write {
-        loc,
-        mut data,
-        alt: Alts::NONE,
-    } = first
-    else {
+    let IoReq::Write { loc, mut data, alt } = first else {
         return first;
     };
     while let Some(IoReq::Write {
         loc: l,
         data: d,
-        alt: Alts::NONE,
+        alt: a,
     }) = queue.front()
     {
+        let at = data.len() as u64;
         if l.disk != loc.disk
-            || loc.off + data.len() as u64 != l.off
+            || loc.off + at != l.off
+            || *a != alt.shifted(at)
             || (data.len() + d.len()) as u64 > MERGE_MAX
             || data.try_reserve(d.len()).is_err()
         {
@@ -3888,11 +3890,7 @@ fn merge_writes(first: IoReq, queue: &mut VecDeque<IoReq>) -> IoReq {
             data.extend_from_slice(&d);
         }
     }
-    IoReq::Write {
-        loc,
-        data,
-        alt: Alts::NONE,
-    }
+    IoReq::Write { loc, data, alt }
 }
 
 /// The I/O of a commit run without the mount lock ([`Fs::sync_begin`]):

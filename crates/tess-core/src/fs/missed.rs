@@ -220,14 +220,21 @@ impl Fs {
     /// A copy at `at` of a unit with no known owner missed a write (a
     /// metadata write failed on a disk being repaired): its next repair
     /// visits every inode.
-    pub(super) fn miss_unknown(&mut self, at: Loc) {
-        // The unit written is still cached (written by a commit of this
-        // node): its owner. Every inode only if it is gone.
-        let owner = self
+    pub(super) fn miss_unknown(&mut self, at: Loc, len: u64) {
+        // The units written are still cached (written by a commit of this
+        // node): their owners. Every inode only if none is.
+        let owners: Vec<u64> = self
             .cache
-            .unit_with_copy(at)
-            .map_or(0, |(data, kind)| unit_owner(data, kind));
-        self.miss_at(at, owner);
+            .units_with_copy_in(at, len)
+            .into_iter()
+            .map(|(data, kind)| unit_owner(data, kind))
+            .collect();
+        if owners.is_empty() {
+            self.miss_at(at, 0);
+        }
+        for o in owners {
+            self.miss_at(at, o);
+        }
     }
 
     /// Copy `at` of a block of `ino` missed a write.
