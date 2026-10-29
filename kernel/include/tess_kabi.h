@@ -281,6 +281,12 @@
 #define TESS_SET_FLAGS 256
 
 /**
+ * Size and times only grow (inode writeback of part of a file's bytes,
+ * §9.2).
+ */
+#define TESS_SET_GROW 512
+
+/**
  * Inode numbers of snapshot files (§16.1): `snapshot id << 48 | ino`.
  * An id names one snapshot forever (slots are reused), so a cached
  * inode of a deleted snapshot goes stale.
@@ -468,6 +474,12 @@ struct tess_action {
   uint32_t serve_op;
   uint32_t nsd;
   uint64_t off;
+  /**
+   * The bytes `[range_start, range_end)` of a range key granted
+   * (`TESS_ACT_TOK_DONE`) or to give up (`TESS_ACT_REVOKE`), §9.2.
+   */
+  uint64_t range_start;
+  uint64_t range_end;
 };
 
 struct tess_ts {
@@ -1867,6 +1879,45 @@ int32_t tess_fs_unmount(struct tess_fs *f, struct tess_ts now);
 int32_t tess_fs_tok_pin(struct tess_fs *f, uint32_t key_type, uint64_t ino, uint32_t want);
 
 /**
+ * [`tess_fs_tok_pin`] of the bytes `[start, end)` of file `ino`'s range
+ * token (§9.2): a revoke of bytes overlapping them waits for
+ * [`tess_fs_tok_unpin_range`].
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_tok_pin_range(struct tess_fs *f,
+                              uint64_t ino,
+                              uint32_t want,
+                              uint64_t start,
+                              uint64_t end);
+
+/**
+ * Release a pin taken by [`tess_fs_tok_pin_range`].
+ *
+ * # Safety
+ * `f` must be live.
+ */
+void tess_fs_tok_unpin_range(struct tess_fs *f,
+                             uint64_t ino,
+                             uint32_t m,
+                             uint64_t start,
+                             uint64_t end);
+
+/**
+ * Whether this node holds the bytes `[start, end)` of file `ino` in a
+ * mode covering `want` (§9.2).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+bool tess_fs_tok_holds_range(struct tess_fs *f,
+                             uint64_t ino,
+                             uint32_t want,
+                             uint64_t start,
+                             uint64_t end);
+
+/**
  * Release a pin taken by [`tess_fs_tok_pin`].
  *
  * # Safety
@@ -2034,6 +2085,25 @@ void tess_fs_tok_granted(struct tess_fs *f,
                          uint64_t now_ms);
 
 /**
+ * [`tess_fs_tok_granted`] of the bytes `[start, end)` of file `ino`'s
+ * range token (§9.2). Returns whether it adds bytes the node did not
+ * hold, their span in `*new_start`, `*new_end`: pages cached there may be
+ * older than another node's writes.
+ *
+ * # Safety
+ * `f` must be live; outputs writable.
+ */
+bool tess_fs_tok_granted_range(struct tess_fs *f,
+                               uint64_t ino,
+                               uint32_t got,
+                               uint64_t start,
+                               uint64_t end,
+                               uint64_t seq,
+                               uint64_t now_ms,
+                               uint64_t *new_start,
+                               uint64_t *new_end);
+
+/**
  * A token granted along with another (`tess_node_tok_extras`): cached
  * like any grant, without the post-grant grace.
  *
@@ -2076,6 +2146,37 @@ int32_t tess_fs_tok_begin_revoke(struct tess_fs *f,
                                  uint64_t ino,
                                  bool force,
                                  uint64_t now_ms);
+
+/**
+ * [`tess_fs_tok_begin_revoke`] of the bytes `[start, end)` of file
+ * `ino`'s range token (§9.2): only pins overlapping them hold it up.
+ * Returns the strongest mode held over them, or -1 (wait).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_tok_begin_revoke_range(struct tess_fs *f,
+                                       uint64_t ino,
+                                       uint64_t start,
+                                       uint64_t end,
+                                       bool force,
+                                       uint64_t now_ms);
+
+/**
+ * [`tess_fs_tok_end_revoke`] of the bytes `[start, end)` of file `ino`'s
+ * range token: they are given up down to `kept`, the rest is kept.
+ *
+ * # Safety
+ * `f` must be live; `seq` writable.
+ */
+void tess_fs_tok_end_revoke_range(struct tess_fs *f,
+                                  uint64_t ino,
+                                  uint64_t start,
+                                  uint64_t end,
+                                  uint32_t kept,
+                                  bool idle,
+                                  uint64_t ticket,
+                                  uint64_t *seq);
 
 /**
  * Log the tokens that hold up revokes on this mount (pinned, revoking,
@@ -2719,7 +2820,10 @@ int32_t tess_node_nsd_call(struct tess_node *n,
 
 /**
  * Start acquiring a token (`TESS_KEY_*`, `TESS_MODE_*`) of file system
- * `fs_id` from `server`. Completes with `TESS_ACT_TOK_DONE` for `cookie`.
+ * `fs_id` from `server`; of a range key, the bytes `[req_start,
+ * req_end)` at least and `[des_start, des_end)` where nobody else holds
+ * them (§9.2; ignored for other keys). Completes with
+ * `TESS_ACT_TOK_DONE` for `cookie`, with the bytes granted.
  *
  * # Safety
  * `n` must be live; `fs_id` readable for 16 bytes.
@@ -2730,7 +2834,11 @@ int32_t tess_node_tok_acquire(struct tess_node *n,
                               const uint8_t *fs_id,
                               uint32_t key_type,
                               uint64_t key_ino,
-                              uint32_t want);
+                              uint32_t want,
+                              uint64_t req_start,
+                              uint64_t req_end,
+                              uint64_t des_start,
+                              uint64_t des_end);
 
 /**
  * [`tess_node_tok_acquire`] that also asks for `n_extra` more keys

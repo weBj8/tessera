@@ -89,9 +89,12 @@ pub enum Out {
         status: TessErr,
         mode: Mode,
         seq: u64,
+        /// The bytes granted (range keys, §9.2); `FULL` for others.
+        range: Range64,
     },
     /// A holder must give up `key` of file system `fs_id` down to
-    /// `want_mode`; answer with [`Services::tok_revoke_reply`].
+    /// `want_mode` (a range key: the bytes `range`); answer with
+    /// [`Services::tok_revoke_reply`].
     Revoke {
         from: NodeId,
         xid: u64,
@@ -99,6 +102,7 @@ pub enum Out {
         key: TokenKey,
         want_mode: Mode,
         ticket: u64,
+        range: Range64,
     },
     /// Node `node` failed while holding tokens of file system `fs_id`
     /// served here: replay its journal, then call [`Services::recovered`].
@@ -742,6 +746,7 @@ impl Services {
                 key: v.key,
                 want_mode: v.want_mode,
                 ticket: v.ticket,
+                range: v.range,
             }),
             (Body::NsdRead(m), _) => {
                 self.serve(&r, ServeOp::Read, m.nsd_id, m.sector, m.nsect, Vec::new())
@@ -984,9 +989,34 @@ impl Services {
         mode: Mode,
         extras: Vec<(TokenKey, Mode)>,
     ) {
+        self.tok_acquire_range(
+            cookie,
+            server,
+            fs_id,
+            key,
+            mode,
+            (Range64::FULL, Range64::FULL),
+            extras,
+        );
+    }
+
+    /// [`Services::tok_acquire_with`] of the bytes `(required, desired)`
+    /// of a range key (§9.2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn tok_acquire_range(
+        &mut self,
+        cookie: u64,
+        server: NodeId,
+        fs_id: [u8; 16],
+        key: TokenKey,
+        mode: Mode,
+        (required, desired): (Range64, Range64),
+        extras: Vec<(TokenKey, Mode)>,
+    ) {
         let local = self.node.local().unwrap_or(0);
-        let mut op =
-            Acquire::new(key, mode, server, local, self.epochs(), cookie).with_extras(extras);
+        let mut op = Acquire::new(key, mode, server, local, self.epochs(), cookie)
+            .with_range(required, desired)
+            .with_extras(extras);
         let step = op.start();
         self.acquires.insert(cookie, AcqState { op, fs_id });
         self.run(cookie, step);
@@ -996,13 +1026,14 @@ impl Services {
         let mut step = step;
         loop {
             match step {
-                Step::Granted { mode, seq } => {
+                Step::Granted { mode, seq, range } => {
                     self.finish_acquire(cookie);
                     self.out.push_back(Out::TokDone {
                         cookie,
                         status: TessErr::Ok,
                         mode,
                         seq,
+                        range,
                     });
                     return;
                 }
@@ -1013,6 +1044,7 @@ impl Services {
                         status: e,
                         mode: Mode::Nl,
                         seq: 0,
+                        range: Range64::FULL,
                     });
                     return;
                 }

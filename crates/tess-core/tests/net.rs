@@ -585,6 +585,7 @@ mod svc {
                         status: TessErr::Ok,
                         mode,
                         seq,
+                        ..
                     },
                 ] => {
                     self.toks[i].granted(KEY, *mode, *seq);

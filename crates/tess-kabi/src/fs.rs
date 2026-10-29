@@ -17,6 +17,7 @@ use tess_core::fs::{Attr, Fs, FsError, IoReq, MountDisk, NewInode, NewLink, SetA
 use tess_format::inode::Ts;
 use tess_format::label::NsdLabel;
 use tess_proto::ctl::{Mkfs, MountPrepare};
+use tess_proto::types::{Mode, Range64, TokenKey};
 use tess_proto::wire::Wire;
 
 use crate::{TESS_EINVAL, key, mode, mode_c, node, slice, tess_node};
@@ -258,6 +259,9 @@ pub const TESS_SET_CTIME: u32 = 64;
 pub const TESS_SET_TRUNC: u32 = 128;
 /// Set the `chattr` flags (`tess_setattr.flags`).
 pub const TESS_SET_FLAGS: u32 = 256;
+/// Size and times only grow (inode writeback of part of a file's bytes,
+/// §9.2).
+pub const TESS_SET_GROW: u32 = 512;
 
 #[repr(C)]
 #[allow(non_camel_case_types)]
@@ -1828,6 +1832,7 @@ pub unsafe extern "C" fn tess_fs_setattr(
         mtime: on(TESS_SET_MTIME).then(|| ts(s.mtime)),
         ctime: on(TESS_SET_CTIME).then(|| ts(s.ctime)),
         truncate: on(TESS_SET_TRUNC),
+        grow: on(TESS_SET_GROW),
         flags: on(TESS_SET_FLAGS).then_some(s.flags),
     };
     // SAFETY: caller contract.
@@ -3291,6 +3296,80 @@ pub unsafe extern "C" fn tess_fs_tok_pin(
     }
 }
 
+/// [`tess_fs_tok_pin`] of the bytes `[start, end)` of file `ino`'s range
+/// token (§9.2): a revoke of bytes overlapping them waits for
+/// [`tess_fs_tok_unpin_range`].
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_pin_range(
+    f: *mut tess_fs,
+    ino: u64,
+    want: u32,
+    start: u64,
+    end: u64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(f), Some(m)) = (unsafe { fs(f) }, mode(want)) else {
+        return TESS_EINVAL;
+    };
+    if start >= end {
+        return TESS_EINVAL;
+    }
+    match f
+        .tok
+        .pin_range(&TokenKey::Range { ino }, m, Range64 { start, end })
+    {
+        Pin::Pinned => TESS_TOK_PINNED,
+        Pin::Acquire => TESS_TOK_ACQUIRE,
+        Pin::Revoking => TESS_TOK_REVOKING,
+    }
+}
+
+/// Release a pin taken by [`tess_fs_tok_pin_range`].
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_unpin_range(
+    f: *mut tess_fs,
+    ino: u64,
+    m: u32,
+    start: u64,
+    end: u64,
+) {
+    // SAFETY: caller contract.
+    if let (Some(f), Some(m)) = (unsafe { fs(f) }, mode(m)) {
+        f.tok
+            .unpin_range(&TokenKey::Range { ino }, m, Range64 { start, end });
+    }
+}
+
+/// Whether this node holds the bytes `[start, end)` of file `ino` in a
+/// mode covering `want` (§9.2).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_holds_range(
+    f: *mut tess_fs,
+    ino: u64,
+    want: u32,
+    start: u64,
+    end: u64,
+) -> bool {
+    // SAFETY: caller contract.
+    let (Some(f), Some(m)) = (unsafe { fs(f) }, mode(want)) else {
+        return false;
+    };
+    tess_core::tok::covers_range(
+        &f.tok.ranges(&TokenKey::Range { ino }),
+        Range64 { start, end },
+        m,
+    )
+}
+
 /// Release a pin taken by [`tess_fs_tok_pin`].
 ///
 /// # Safety
@@ -3608,6 +3687,49 @@ pub unsafe extern "C" fn tess_fs_tok_granted(
     }
 }
 
+/// [`tess_fs_tok_granted`] of the bytes `[start, end)` of file `ino`'s
+/// range token (§9.2). Returns whether it adds bytes the node did not
+/// hold, their span in `*new_start`, `*new_end`: pages cached there may be
+/// older than another node's writes.
+///
+/// # Safety
+/// `f` must be live; outputs writable.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tess_fs_tok_granted_range(
+    f: *mut tess_fs,
+    ino: u64,
+    got: u32,
+    start: u64,
+    end: u64,
+    seq: u64,
+    now_ms: u64,
+    new_start: *mut u64,
+    new_end: *mut u64,
+) -> bool {
+    // SAFETY: caller contract.
+    let (Some(f), Some(m)) = (unsafe { fs(f) }, mode(got)) else {
+        return false;
+    };
+    match f.tok.granted_range_at(
+        TokenKey::Range { ino },
+        m,
+        Range64 { start, end },
+        seq,
+        now_ms,
+    ) {
+        Some(r) => {
+            // SAFETY: caller contract.
+            unsafe {
+                put(new_start, r.start);
+                put(new_end, r.end);
+            }
+            true
+        }
+        None => false,
+    }
+}
+
 /// A token granted along with another (`tess_node_tok_extras`): cached
 /// like any grant, without the post-grant grace.
 ///
@@ -3700,6 +3822,66 @@ pub unsafe extern "C" fn tess_fs_tok_begin_revoke(
         Revoke::Wait => -1,
         Revoke::Proceed { held } => mode_c(held) as i32,
     }
+}
+
+/// [`tess_fs_tok_begin_revoke`] of the bytes `[start, end)` of file
+/// `ino`'s range token (§9.2): only pins overlapping them hold it up.
+/// Returns the strongest mode held over them, or -1 (wait).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_begin_revoke_range(
+    f: *mut tess_fs,
+    ino: u64,
+    start: u64,
+    end: u64,
+    force: bool,
+    now_ms: u64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    match f.tok.begin_revoke_range_at(
+        &TokenKey::Range { ino },
+        Range64 { start, end },
+        force,
+        now_ms,
+    ) {
+        Revoke::Wait => -1,
+        Revoke::Proceed { held } => mode_c(held) as i32,
+    }
+}
+
+/// [`tess_fs_tok_end_revoke`] of the bytes `[start, end)` of file `ino`'s
+/// range token: they are given up down to `kept`, the rest is kept.
+///
+/// # Safety
+/// `f` must be live; `seq` writable.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tess_fs_tok_end_revoke_range(
+    f: *mut tess_fs,
+    ino: u64,
+    start: u64,
+    end: u64,
+    kept: u32,
+    idle: bool,
+    ticket: u64,
+    seq: *mut u64,
+) {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else { return };
+    let Some(m) = mode(kept) else { return };
+    let k = TokenKey::Range { ino };
+    let mut r = f.tok.end_revoke_range(ticket, k, m, Range64 { start, end });
+    if idle && r.seq == 0 && m == Mode::Nl {
+        r.seq = tess_core::tok::NOTHING_HELD;
+    }
+    f.tok.answered(k, ticket);
+    // SAFETY: caller contract.
+    unsafe { put(seq, r.seq) };
 }
 
 /// Log the tokens that hold up revokes on this mount (pinned, revoking,

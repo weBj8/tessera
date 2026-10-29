@@ -76,6 +76,8 @@ void tess_call_done(const struct tess_action *a)
 		c->status = a->status;
 		c->mode = a->mode;
 		c->seq = a->seq;
+		c->range.start = a->range_start;
+		c->range.end = a->range_end;
 		c->size = a->size;
 		if (!c->status && c->buf) {
 			if (a->len == c->buf_len ||
@@ -158,16 +160,20 @@ int tess_nsd_call(u32 server, const u8 nsd_id[16], u32 op, u64 off, void *buf,
 }
 
 int tess_tok_acquire_once(u32 server, const u8 fs_id[16], u32 key_type,
-			  u64 key_ino, u32 mode, u32 *got, u64 *seq)
+			  u64 key_ino, u32 mode, const struct tess_brange *want,
+			  u32 *got, u64 *seq, struct tess_brange *granted)
 {
+	struct tess_brange req = want ? *want : TESS_BRANGE_FULL;
 	struct tess_call c;
 	int err;
 
 	call_init(&c, NULL, 0);
 	mutex_lock(&tm.lock);
 	call_add(&c);
+	/* Required: `want`; desired: from its start on (§9.2). */
 	err = tess_node_tok_acquire(tm.node, c.cookie, server, fs_id, key_type,
-				    key_ino, mode);
+				    key_ino, mode, req.start, req.end, req.start,
+				    U64_MAX);
 	if (err)
 		list_del_init(&c.list);
 	else
@@ -178,6 +184,8 @@ int tess_tok_acquire_once(u32 server, const u8 fs_id[16], u32 key_type,
 	if (!err) {
 		*got = c.mode;
 		*seq = c.seq;
+		if (granted)
+			*granted = c.range;
 	}
 	return err;
 }
@@ -216,7 +224,8 @@ int tess_tok_acquire_with_once(u32 server, const u8 fs_id[16], u32 key_type,
 }
 
 int tess_tok_acquire(u32 server, const u8 fs_id[16], u32 key_type,
-		     u64 key_ino, u32 mode, u32 *got, u64 *seq)
+		     u64 key_ino, u32 mode, const struct tess_brange *want,
+		     u32 *got, u64 *seq, struct tess_brange *granted)
 {
 	/* Short waits first: a writer revoking the key is done in ms. */
 	unsigned int waited = 0, step = 1;
@@ -224,7 +233,7 @@ int tess_tok_acquire(u32 server, const u8 fs_id[16], u32 key_type,
 
 	for (;;) {
 		err = tess_tok_acquire_once(server, fs_id, key_type, key_ino,
-					    mode, got, seq);
+					    mode, want, got, seq, granted);
 		if (!err)
 			return 0;
 		/* A server that failed or timed out answers again once
@@ -553,6 +562,8 @@ void tess_queue_revoke(const struct tess_action *a)
 	r->req.key_ino = a->key_ino;
 	r->req.mode = a->mode;
 	r->req.ticket = a->ticket;
+	r->req.rstart = a->range_start;
+	r->req.rend = a->range_end;
 	queue_work(tm.svc_wq, &r->work);
 }
 

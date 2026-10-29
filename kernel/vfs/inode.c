@@ -27,9 +27,11 @@ static struct tess_ts tts(struct timespec64 t)
 
 /*
  * Install attributes read from the core. While `size_valid` is set the
- * node holds the file's range token and the in-memory size and mtime are
- * authoritative (buffered writes may not have reached the core yet), and
- * so is a ctime newer than the core's (writes change it too).
+ * node holds bytes of the file's range token in XW and its in-memory size
+ * and mtime may be ahead of the core's (buffered writes not published
+ * yet): the larger size and later times are kept, as other nodes holding
+ * other bytes may have made it longer meanwhile (§9.2); so is a ctime
+ * newer than the core's (writes change it too).
  */
 void tess_inode_set_attr(struct inode *inode, const struct tess_attr *a)
 {
@@ -64,7 +66,12 @@ void tess_inode_set_attr(struct inode *inode, const struct tess_attr *a)
 		inode_set_ctime_to_ts(inode, ct);
 	} else {
 		struct timespec64 old = inode_get_ctime(inode);
+		struct timespec64 mt = ts64(a->mtime), om = inode_get_mtime(inode);
 
+		if (a->size > i_size_read(inode))
+			i_size_write(inode, a->size);
+		if (timespec64_compare(&mt, &om) > 0)
+			inode_set_mtime_to_ts(inode, mt);
 		if (timespec64_compare(&ct, &old) > 0)
 			inode_set_ctime_to_ts(inode, ct);
 	}
@@ -625,7 +632,7 @@ static int tess_setattr(struct mnt_idmap *idmap, struct dentry *d,
 			return err;
 		/* Write back dirty data first so it cannot land past the new end. */
 		err = filemap_write_and_wait(inode->i_mapping);
-		if (!err && !READ_ONCE(TESS_I(inode)->size_valid))
+		if (!err && !READ_ONCE(TESS_I(inode)->size_fresh))
 			err = tess_refresh(inode);
 		if (err)
 			goto out;
@@ -771,8 +778,11 @@ static int tess_getattr(struct mnt_idmap *idmap, const struct path *path,
 static int tess_write_inode_live(struct tess_sb *s, struct inode *inode,
 				 struct writeback_control *wbc)
 {
+	/* Only growing: other nodes may hold other bytes of the file
+	 * (§9.2) and have made it longer, or changed it later. */
 	struct tess_setattr sa = {
-		.valid = TESS_SET_SIZE | TESS_SET_MTIME | TESS_SET_CTIME,
+		.valid = TESS_SET_SIZE | TESS_SET_MTIME | TESS_SET_CTIME |
+			 TESS_SET_GROW,
 		.size = i_size_read(inode),
 		.mtime = tts(inode_get_mtime(inode)),
 		.ctime = tts(inode_get_ctime(inode)),
@@ -780,7 +790,8 @@ static int tess_write_inode_live(struct tess_sb *s, struct inode *inode,
 	struct tess_attr a;
 	int err;
 
-	/* Only the range token's XW holder may publish size and mtime. */
+	/* Only a node holding bytes of the file in XW may publish size and
+	 * mtime. */
 	if (!S_ISREG(inode->i_mode) || !inode->i_nlink ||
 	    !READ_ONCE(TESS_I(inode)->size_valid))
 		return 0;

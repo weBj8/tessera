@@ -14,8 +14,9 @@
  * ago and not pinned yet is left alone briefly as well.
  *
  * A file's range token (TESS_KEY_RANGE) covers its data and its in-memory
- * size and mtime: RO to read, XW to write. It is pinned for the duration
- * of a VFS operation, taken before the mount lock.
+ * size and mtime: RO to read, XW to write, over byte ranges (§9.2). The
+ * bytes a VFS operation uses are pinned for its duration, taken before
+ * the mount lock.
  *
  * A revoke makes the covered state durable (data writeback, journal
  * commit and checkpoint) and drops what the remaining mode may not cache
@@ -54,12 +55,14 @@ static inline void tok_inflight_end(struct tess_sb *s)
 
 /* A request; tok_inflight is held by the caller until it is installed. */
 int tess_tok_acquire_counted(struct tess_sb *s, u32 key_type, u64 ino,
-			     u32 mode, u32 *got, u64 *seq)
+			     u32 mode, const struct tess_brange *want, u32 *got,
+			     u64 *seq, struct tess_brange *granted)
 {
 	u64 t0 = ktime_get_ns();
 	int err;
 
-	err = tess_tok_acquire(0, s->fs_id, key_type, ino, mode, got, seq);
+	err = tess_tok_acquire(0, s->fs_id, key_type, ino, mode, want, got, seq,
+			       granted);
 	/*
 	 * Given up after the recovery wait (TESS_RECOVERY_RETRY_MS): an I/O
 	 * error to the caller, not the transport's code (mkdir returned
@@ -88,8 +91,8 @@ static int tok_acquire_x(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
 	if (!x || !x->n) {
 		if (x)
 			x->n = 0;
-		return tess_tok_acquire_counted(s, key_type, ino, mode, got,
-						seq);
+		return tess_tok_acquire_counted(s, key_type, ino, mode, NULL,
+						got, seq, NULL);
 	}
 	t0 = ktime_get_ns();
 	err = tess_tok_acquire_with_once(0, s->fs_id, key_type, ino, mode, x,
@@ -98,9 +101,70 @@ static int tok_acquire_x(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
 	atomic64_add(ktime_get_ns() - t0, &s->cnt.tok_acquire_ns);
 	if (err == -EAGAIN || err == -EBUSY || err == TESS_ERECOVERING ||
 	    err == -ETIMEDOUT || err == -ENOTCONN || err == -ECONNRESET)
-		err = tess_tok_acquire_counted(s, key_type, ino, mode, got,
-					       seq);
+		err = tess_tok_acquire_counted(s, key_type, ino, mode, NULL,
+					       got, seq, NULL);
 	return err;
+}
+
+/*
+ * Install a grant of the bytes `r` of file `ino`'s range token (§9.2);
+ * mount locked. `*added` gets the span of bytes newly held (end 0: none).
+ */
+static void range_install(struct tess_sb *s, u64 ino, u32 got,
+			  struct tess_brange r, u64 seq, struct tess_brange *added)
+{
+	added->start = 0;
+	added->end = 0;
+	if (!tess_fs_tok_granted_range(s->fs, ino, got, r.start, r.end, seq,
+				       tess_now_ms(), &added->start, &added->end))
+		added->end = 0;
+}
+
+static int test_ino(struct inode *inode, void *data);
+
+/*
+ * Bytes of file `ino` newly held (range_install): pages cached there are
+ * dropped, as they may be older than another node's writes (readahead
+ * past the bytes held reads pages it does not cover), and the size is
+ * read again. Mount unlocked: invalidation waits for folio locks, which
+ * writeback holds while it waits for the mount lock. A folio locked for
+ * a read issued before the grant is waited for and dropped.
+ */
+static void range_added(struct tess_sb *s, u64 ino, const struct tess_brange *a)
+{
+	struct inode *inode;
+	bool isnew;
+
+	if (!a->end)
+		return;
+	/* Not waiting for an inode being set up or freed (nothing cached
+	 * worth keeping; an unlink's own eviction may be what holds it). */
+	inode = ilookup5_nowait(s->sb, ino, test_ino, &ino, &isnew);
+	if (!inode)
+		return;
+	if (!IS_ERR(inode) && !isnew) {
+		loff_t lo = min_t(u64, a->start, LLONG_MAX);
+		loff_t hi = min_t(u64, a->end, LLONG_MAX) - 1;
+
+		WRITE_ONCE(TESS_I(inode)->size_fresh, false);
+		if (lo <= hi &&
+		    invalidate_inode_pages2_range(inode->i_mapping, lo >> PAGE_SHIFT,
+						  hi >> PAGE_SHIFT))
+			pr_warn_ratelimited("tessera: inode %llu: cached pages of bytes newly held not dropped\n",
+					    ino);
+	}
+	if (!IS_ERR(inode))
+		iput(inode);
+}
+
+void tess_range_granted(struct tess_sb *s, u64 ino, u32 got, u64 seq)
+{
+	struct tess_brange added;
+
+	tess_lock(s);
+	range_install(s, ino, got, TESS_BRANGE_FULL, seq, &added);
+	tess_unlock(s);
+	range_added(s, ino, &added);
 }
 
 /* Install the extras granted with an acquire; mount locked. */
@@ -143,6 +207,15 @@ int tess_tok_get_with(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
 		tok_install_extras(s, x);
 		if (x)
 			x->n = 0;	/* asked once */
+		if (!err && key_type == TESS_KEY_RANGE) {
+			struct tess_brange added = { 0, 0 };
+
+			range_install(s, ino, got, TESS_BRANGE_FULL, seq, &added);
+			tok_inflight_end(s);
+			tess_unlock(s);
+			range_added(s, ino, &added);
+			continue;
+		}
 		if (!err)
 			tess_fs_tok_granted(s->fs, key_type, ino, got, seq,
 				    tess_now_ms());
@@ -155,6 +228,11 @@ int tess_tok_get_with(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
 
 int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 {
+	if (key_type == TESS_KEY_RANGE) {
+		struct tess_brange added;
+
+		return tess_range_tok_get(s, ino, mode, 0, U64_MAX, &added);
+	}
 	for (;;) {
 		if (READ_ONCE(s->expelled))
 			return -EIO;
@@ -175,8 +253,8 @@ int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 		}
 		/* Server 0: the file system's current token server. */
 		tok_inflight_begin(s);
-		err = tess_tok_acquire_counted(s, key_type, ino, mode, &got,
-					       &seq);
+		err = tess_tok_acquire_counted(s, key_type, ino, mode, NULL,
+					       &got, &seq, NULL);
 		if (err) {
 			tok_inflight_end(s);
 			return err;
@@ -187,6 +265,64 @@ int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 		tok_inflight_end(s);
 		tess_unlock(s);
 	}
+}
+
+int tess_range_tok_get(struct tess_sb *s, u64 ino, u32 mode, u64 start,
+		       u64 end, struct tess_brange *added)
+{
+	struct tess_brange want = { start, end }, got_r, gained;
+
+	added->start = 0;
+	added->end = 0;
+	for (;;) {
+		u32 got;
+		u64 seq;
+		int r, err;
+
+		if (READ_ONCE(s->expelled))
+			return -EIO;
+		tess_lock(s);
+		r = tess_fs_tok_pin_range(s->fs, ino, mode, start, end);
+		tess_unlock(s);
+		if (r == TESS_TOK_PINNED)
+			return 0;
+		if (r < 0)
+			return r;
+		if (r == TESS_TOK_REVOKING) {
+			msleep(1);
+			continue;
+		}
+		tok_inflight_begin(s);
+		err = tess_tok_acquire_counted(s, TESS_KEY_RANGE, ino, mode, &want,
+					       &got, &seq, &got_r);
+		if (err) {
+			tok_inflight_end(s);
+			return err;
+		}
+		tess_lock(s);
+		gained.end = 0;
+		range_install(s, ino, got, got_r, seq, &gained);
+		tok_inflight_end(s);
+		tess_unlock(s);
+		range_added(s, ino, &gained);
+		/* The span of all bytes newly held. */
+		if (gained.end) {
+			if (added->end == 0) {
+				*added = gained;
+			} else {
+				added->start = min(added->start, gained.start);
+				added->end = max(added->end, gained.end);
+			}
+		}
+	}
+}
+
+void tess_range_tok_put(struct tess_sb *s, u64 ino, u32 mode, u64 start,
+			u64 end)
+{
+	tess_lock(s);
+	tess_fs_tok_unpin_range(s->fs, ino, mode, start, end);
+	tess_unlock(s);
 }
 
 void tess_tok_put(struct tess_sb *s, u32 key_type, u64 ino)
@@ -439,11 +575,14 @@ static u32 kept_mode(u32 held, u32 want)
 }
 
 /*
- * Wait until the token may be revoked and mark it revoking; returns the
- * held mode with the mount locked.
+ * Wait until the token (a range key: the bytes the request names, §9.2)
+ * may be revoked and mark it revoking; returns the mode held (over those
+ * bytes) with the mount locked.
  */
-static u32 begin_revoke(struct tess_sb *s, u32 key_type, u64 ino)
+static u32 begin_revoke(struct tess_sb *s, const struct tess_revoke_req *q)
 {
+	u32 key_type = q->key_type;
+	u64 ino = q->key_ino;
 	unsigned long start = jiffies;
 	bool reported = false;
 
@@ -465,8 +604,13 @@ static u32 begin_revoke(struct tess_sb *s, u32 key_type, u64 ino)
 			}
 			msleep(1);
 		}
-		r = tess_fs_tok_begin_revoke(s->fs, key_type, ino, force,
-					      tess_now_ms());
+		if (key_type == TESS_KEY_RANGE)
+			r = tess_fs_tok_begin_revoke_range(s->fs, ino, q->rstart,
+							   q->rend, force,
+							   tess_now_ms());
+		else
+			r = tess_fs_tok_begin_revoke(s->fs, key_type, ino, force,
+						      tess_now_ms());
 		if (r >= 0)
 			return r;
 		/*
@@ -498,7 +642,7 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 		return;
 	}
 	atomic64_inc(&s->cnt.tok_revokes);
-	held = begin_revoke(s, q->key_type, q->key_ino);
+	held = begin_revoke(s, q);
 	keep = kept_mode(held, q->mode);
 
 	if (tess_key_is_meta(q->key_type)) {
@@ -526,23 +670,33 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 		struct inode *inode;
 		u64 ino = q->key_ino;
 
+		/* The bytes given up (§9.2), as page cache offsets. */
+		loff_t lo = min_t(u64, q->rstart, LLONG_MAX);
+		loff_t hi = min_t(u64, q->rend, LLONG_MAX) - 1;
+
 		/* Writeback needs the mount lock and the metadata token. */
 		tess_unlock(s);
 		inode = ilookup5(s->sb, ino, test_ino, &ino);
-		if (inode) {
+		if (inode && lo <= hi) {
 			if (held == TESS_MODE_XW) {
-				err = filemap_write_and_wait(inode->i_mapping);
+				err = filemap_write_and_wait_range(inode->i_mapping,
+								   lo, hi);
+				/* Size and times published (only growing:
+				 * other nodes may hold other bytes). */
 				if (!err)
 					err = sync_inode_metadata(inode, 1);
 				/* Others may change the size from now on. */
 				WRITE_ONCE(TESS_I(inode)->size_valid, false);
 			}
-			if (keep == TESS_MODE_NL)
-				WRITE_ONCE(TESS_I(inode)->size_fresh, false);
+			/* Another node changes these bytes, maybe the size. */
+			WRITE_ONCE(TESS_I(inode)->size_fresh, false);
 			if (!err && keep == TESS_MODE_NL)
-				err = invalidate_inode_pages2(inode->i_mapping);
-			iput(inode);
+				err = invalidate_inode_pages2_range(inode->i_mapping,
+								    lo >> PAGE_SHIFT,
+								    hi >> PAGE_SHIFT);
 		}
+		if (inode)
+			iput(inode);
 		tess_lock(s);
 		/* The write cache's pieces of the file are home now (their
 		 * writeback ended): their retirement is logged before another
@@ -559,8 +713,14 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 		       q->key_ino, err);
 	/* Nothing held and nothing asked for: a grant it never got (its
 	 * request timed out) is forgotten by the server. */
-	tess_fs_tok_end_revoke(s->fs, q->key_type, q->key_ino, keep,
-			       !atomic_read(&s->tok_inflight), q->ticket, seq);
+	if (q->key_type == TESS_KEY_RANGE)
+		tess_fs_tok_end_revoke_range(s->fs, q->key_ino, q->rstart, q->rend,
+					     keep, !atomic_read(&s->tok_inflight),
+					     q->ticket, seq);
+	else
+		tess_fs_tok_end_revoke(s->fs, q->key_type, q->key_ino, keep,
+				       !atomic_read(&s->tok_inflight),
+				       q->ticket, seq);
 	tess_unlock(s);
 	if (forget)
 		tess_forget_acls(s, q->key_type, q->key_ino);

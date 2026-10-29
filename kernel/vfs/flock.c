@@ -61,7 +61,12 @@ int tess_pin_held(struct tess_sb *s, u32 kt, u64 ino, u32 mode, bool wait)
 			return r;
 		if (r != TESS_TOK_REVOKING) {
 			err = tess_tok_acquire_once(0, s->fs_id, kt, ino,
-						    mode, &got, &seq);
+						    mode, NULL, &got, &seq,
+						    NULL);
+			if (!err && kt == TESS_KEY_RANGE) {
+				tess_range_granted(s, ino, got, seq);
+				continue;
+			}
 			if (!err) {
 				tess_lock(s);
 				tess_fs_tok_granted(s->fs, kt, ino, got, seq, 0);

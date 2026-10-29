@@ -190,11 +190,15 @@ pub unsafe extern "C" fn tess_node_nsd_call(
 }
 
 /// Start acquiring a token (`TESS_KEY_*`, `TESS_MODE_*`) of file system
-/// `fs_id` from `server`. Completes with `TESS_ACT_TOK_DONE` for `cookie`.
+/// `fs_id` from `server`; of a range key, the bytes `[req_start,
+/// req_end)` at least and `[des_start, des_end)` where nobody else holds
+/// them (§9.2; ignored for other keys). Completes with
+/// `TESS_ACT_TOK_DONE` for `cookie`, with the bytes granted.
 ///
 /// # Safety
 /// `n` must be live; `fs_id` readable for 16 bytes.
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn tess_node_tok_acquire(
     n: *mut tess_node,
     cookie: u64,
@@ -203,6 +207,10 @@ pub unsafe extern "C" fn tess_node_tok_acquire(
     key_type: u32,
     key_ino: u64,
     want: u32,
+    req_start: u64,
+    req_end: u64,
+    des_start: u64,
+    des_end: u64,
 ) -> i32 {
     // SAFETY: caller contract.
     let (Some(n), Some(fs)) = (unsafe { node(n) }, unsafe { id16(fs_id) }) else {
@@ -220,7 +228,24 @@ pub unsafe extern "C" fn tess_node_tok_acquire(
             None => return TESS_EINVAL,
         }
     };
-    n.svc.tok_acquire(cookie, server, fs, k, m);
+    let ranges = if k.is_range() {
+        let r = Range64 {
+            start: req_start,
+            end: req_end,
+        };
+        let d = Range64 {
+            start: des_start,
+            end: des_end,
+        };
+        if r.start >= r.end || d.start > d.end {
+            return TESS_EINVAL;
+        }
+        (r, d)
+    } else {
+        (Range64::FULL, Range64::FULL)
+    };
+    n.svc
+        .tok_acquire_range(cookie, server, fs, k, m, ranges, alloc::vec::Vec::new());
     0
 }
 

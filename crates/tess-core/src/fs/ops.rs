@@ -126,6 +126,10 @@ pub struct SetAttr {
     /// the recorded size: blocks past a size read a moment ago may belong
     /// to a write that extends the file right now.
     pub truncate: bool,
+    /// `size`, `mtime` and `ctime` only grow (inode writeback of a node
+    /// holding part of the file's bytes, §9.2: another node may have made
+    /// the file longer, or changed it later).
+    pub grow: bool,
     /// New `iflags::USER` bits (`chattr`); other bits are kept.
     pub flags: Option<u32>,
 }
@@ -2409,6 +2413,21 @@ impl Fs {
     fn setattr_in(&mut self, ino: u64, s: SetAttr, now: Ts) -> Result<Attr, FsError> {
         self.run(|c| {
             let mut d = c.inode(ino)?;
+            let mut s = s;
+            if s.grow {
+                s.size = s.size.map(|x| x.max(d.size));
+                let later = |t: Option<Ts>, old: Ts| {
+                    t.map(|t| {
+                        if (t.sec, t.nsec) > (old.sec, old.nsec) {
+                            t
+                        } else {
+                            old
+                        }
+                    })
+                };
+                s.mtime = later(s.mtime, d.mtime);
+                s.ctime = later(s.ctime, d.ctime);
+            }
             if let Some(size) = s.size {
                 if d.is_dir() {
                     return Err(FsError::IsDir);

@@ -77,6 +77,12 @@ struct tess_module {
 void tess_report_failing(const u8 *nsd_id);
 
 /* A caller waiting for an NSD or token call (net/call.c). */
+/* Bytes [start, end) of a file's range token (§9.2). */
+struct tess_brange {
+	u64 start, end;
+};
+#define TESS_BRANGE_FULL ((struct tess_brange){ 0, U64_MAX })
+
 struct tess_call {
 	struct list_head list;		/* tm.calls, under tm.lock */
 	u64 cookie;
@@ -84,6 +90,7 @@ struct tess_call {
 	int status;
 	u32 mode;
 	u64 seq;
+	struct tess_brange range;	/* bytes granted (range keys) */
 	u64 size;
 	void *buf;			/* read destination */
 	size_t buf_len;
@@ -99,6 +106,8 @@ struct tess_revoke_req {
 	u64 key_ino;
 	u32 mode;			/* mode the holder may keep */
 	u64 ticket;
+	/* The bytes [rstart, rend) of a range key given up (§9.2). */
+	u64 rstart, rend;
 };
 
 extern struct tess_module tm;
@@ -153,10 +162,14 @@ void tess_buf_free(void *p, size_t size);
 int tess_tok_acquire_with_once(u32 server, const u8 fs_id[16], u32 key_type,
 			       u64 key_ino, u32 mode, struct tess_tok_extra *x,
 			       u32 *got, u64 *seq);
+/* `want`: the bytes required and desired of a range key (NULL: all);
+ * `*granted` (may be NULL) gets the bytes granted. */
 int tess_tok_acquire_once(u32 server, const u8 fs_id[16], u32 key_type,
-			  u64 key_ino, u32 mode, u32 *got, u64 *seq);
+			  u64 key_ino, u32 mode, const struct tess_brange *want,
+			  u32 *got, u64 *seq, struct tess_brange *granted);
 int tess_tok_acquire(u32 server, const u8 fs_id[16], u32 key_type,
-		     u64 key_ino, u32 mode, u32 *got, u64 *seq);
+		     u64 key_ino, u32 mode, const struct tess_brange *want,
+		     u32 *got, u64 *seq, struct tess_brange *granted);
 /* Send an allocation report (§10.7) of `fs_id`; the summary goes to
  * buf[..cap], its length in *len. */
 int tess_alloc_report_call(const u8 fs_id[16], const void *rep, size_t rep_len,
@@ -475,7 +488,19 @@ int tess_tok_get_with(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
 void tess_tok_put(struct tess_sb *s, u32 key_type, u64 ino);
 /* tess_tok_acquire from the current token server, counted (§21.1). */
 int tess_tok_acquire_counted(struct tess_sb *s, u32 key_type, u64 ino,
-			     u32 mode, u32 *got, u64 *seq);
+			     u32 mode, const struct tess_brange *want, u32 *got,
+			     u64 *seq, struct tess_brange *granted);
+/* Pin the bytes [start, end) of file `ino`'s range token in `mode`,
+ * acquiring them (and as far on as nobody else holds, §9.2) if needed.
+ * `*added`: the span of bytes newly held (end 0: none), whose cached
+ * pages may be older than another node's writes. */
+int tess_range_tok_get(struct tess_sb *s, u64 ino, u32 mode, u64 start,
+		       u64 end, struct tess_brange *added);
+void tess_range_tok_put(struct tess_sb *s, u64 ino, u32 mode, u64 start,
+			u64 end);
+/* A grant of all of file `ino`'s range token acquired by hand: installed,
+ * cached pages of bytes newly held dropped. Mount unlocked. */
+void tess_range_granted(struct tess_sb *s, u64 ino, u32 got, u64 seq);
 /* Release a Flock/Open pin taken in `mode` by tess_pin_held(). */
 void tess_tok_put_mode(struct tess_sb *s, u32 key_type, u64 ino, u32 mode);
 /* Pin a Flock/Open token; a holder that keeps it fails it without wait. */

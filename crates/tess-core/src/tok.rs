@@ -56,14 +56,196 @@ fn supported(mode: Mode) -> bool {
     matches!(mode, Mode::Ro | Mode::Xw)
 }
 
+// ---- byte ranges (§9.2) ---------------------------------------------------
+
+/// Whether two ranges (`[start, end)`) share a byte.
+pub fn overlaps(a: Range64, b: Range64) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+/// The modes held over parts of a range key's byte space, by range:
+/// sorted, disjoint, adjacent ones of one mode merged.
+pub type Segs = Vec<(Range64, Mode)>;
+
+fn normalize(segs: &mut Segs) {
+    segs.retain(|(r, m)| r.start < r.end && *m != Mode::Nl);
+    segs.sort_unstable_by_key(|(r, _)| r.start);
+    let mut out: Segs = Vec::with_capacity(segs.len());
+    for (r, m) in segs.drain(..) {
+        match out.last_mut() {
+            Some((l, lm)) if *lm == m && l.end == r.start => l.end = r.end,
+            _ => out.push((r, m)),
+        }
+    }
+    *segs = out;
+}
+
+/// `segs` with `r` granted in `mode`: parts of it held in `Xw` stay so
+/// when `mode` is `Ro` (a grant never lowers a held mode).
+pub fn grant_range(segs: &mut Segs, r: Range64, mode: Mode) {
+    let mut out: Segs = Vec::with_capacity(segs.len() + 2);
+    let mut kept_xw: Vec<Range64> = Vec::new();
+    for &(s, m) in segs.iter() {
+        if !overlaps(s, r) {
+            out.push((s, m));
+            continue;
+        }
+        if s.start < r.start {
+            out.push((
+                Range64 {
+                    start: s.start,
+                    end: r.start,
+                },
+                m,
+            ));
+        }
+        if r.end < s.end {
+            out.push((
+                Range64 {
+                    start: r.end,
+                    end: s.end,
+                },
+                m,
+            ));
+        }
+        if mode == Mode::Ro && m == Mode::Xw {
+            kept_xw.push(Range64 {
+                start: s.start.max(r.start),
+                end: s.end.min(r.end),
+            });
+        }
+    }
+    kept_xw.sort_unstable_by_key(|k| k.start);
+    let mut at = r.start;
+    for k in &kept_xw {
+        if at < k.start {
+            out.push((
+                Range64 {
+                    start: at,
+                    end: k.start,
+                },
+                mode,
+            ));
+        }
+        out.push((*k, Mode::Xw));
+        at = at.max(k.end);
+    }
+    if at < r.end {
+        out.push((
+            Range64 {
+                start: at,
+                end: r.end,
+            },
+            mode,
+        ));
+    }
+    *segs = out;
+    normalize(segs);
+}
+
+/// `segs` after giving up `r` down to `kept` (`Nl`: dropped, `Ro`: held
+/// `Xw` lowered to `Ro`); nothing is added.
+pub fn lower_range(segs: &mut Segs, r: Range64, kept: Mode) {
+    let mut out: Segs = Vec::with_capacity(segs.len() + 2);
+    for &(s, m) in segs.iter() {
+        if !overlaps(s, r) {
+            out.push((s, m));
+            continue;
+        }
+        if s.start < r.start {
+            out.push((
+                Range64 {
+                    start: s.start,
+                    end: r.start,
+                },
+                m,
+            ));
+        }
+        if r.end < s.end {
+            out.push((
+                Range64 {
+                    start: r.end,
+                    end: s.end,
+                },
+                m,
+            ));
+        }
+        let lowered = if kept == Mode::Ro && m != Mode::Nl {
+            Mode::Ro
+        } else {
+            Mode::Nl
+        };
+        out.push((
+            Range64 {
+                start: s.start.max(r.start),
+                end: s.end.min(r.end),
+            },
+            lowered,
+        ));
+    }
+    *segs = out;
+    normalize(segs);
+}
+
+/// Whether `segs` hold all of `r` in modes covering `want`.
+pub fn covers_range(segs: &Segs, r: Range64, want: Mode) -> bool {
+    let mut at = r.start;
+    for (s, m) in segs {
+        if s.end <= at {
+            continue;
+        }
+        if s.start > at || !covers(*m, want) {
+            return false;
+        }
+        at = s.end;
+        if at >= r.end {
+            return true;
+        }
+    }
+    at >= r.end
+}
+
+/// The span of the bytes of `r` that `segs` do not hold (`None`: all
+/// held).
+pub fn new_span(segs: &Segs, r: Range64) -> Option<Range64> {
+    let mut lo = None;
+    let mut hi = r.start;
+    let mut at = r.start;
+    let mut gap = |s: u64, e: u64| {
+        if s < e {
+            lo.get_or_insert(s);
+            hi = e;
+        }
+    };
+    for (s, _) in segs.iter().filter(|(s, _)| overlaps(*s, r)) {
+        gap(at, s.start.max(r.start));
+        at = at.max(s.end);
+    }
+    gap(at, r.end);
+    lo.map(|start| Range64 { start, end: hi })
+}
+
+/// The strongest mode `segs` hold over any part of `r`.
+pub fn mode_in(segs: &Segs, r: Range64) -> Mode {
+    segs.iter()
+        .filter(|(s, _)| overlaps(*s, r))
+        .map(|(_, m)| *m)
+        .max()
+        .unwrap_or(Mode::Nl)
+}
+
 // ---- server -------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Holder {
     node: NodeId,
     mode: Mode,
-    /// Grant sequence number this holder got.
+    /// Grant sequence number this holder got (every range of a node's
+    /// holding of a key has its latest).
     seq: u64,
+    /// The bytes held (range keys, §9.2); [`Range64::FULL`] for others. A
+    /// node holds a range key as several entries, one per range and mode.
+    range: Range64,
 }
 
 #[derive(Debug, Default)]
@@ -83,6 +265,35 @@ struct KeyState {
 struct Waiter {
     node: NodeId,
     budget: u32,
+    /// The bytes it revokes (range keys): requests for others go on.
+    range: Range64,
+}
+
+impl KeyState {
+    /// `node`'s holding of a range key, as ranges.
+    fn segs_of(&self, node: NodeId) -> Segs {
+        let mut s: Segs = self
+            .holders
+            .iter()
+            .filter(|h| h.node == node)
+            .map(|h| (h.range, h.mode))
+            .collect();
+        normalize(&mut s);
+        s
+    }
+
+    /// Replace `node`'s holding of a range key with `segs` at `seq`.
+    fn set_segs(&mut self, node: NodeId, segs: &Segs, seq: u64) {
+        self.holders.retain(|h| h.node != node);
+        for (r, m) in segs {
+            self.holders.push(Holder {
+                node,
+                mode: *m,
+                seq,
+                range: *r,
+            });
+        }
+    }
 }
 
 /// `TokRevokeReply::seq` of a holder that has nothing of the key and no
@@ -188,11 +399,24 @@ impl TokServer {
         for t in tokens.iter().filter(|t| supported(t.mode)) {
             let st = keys.entry(t.key).or_default();
             *last = (*last).max(t.seq);
+            if t.key.is_range() {
+                // One report entry per mode held: their ranges add up.
+                for r in &t.ranges {
+                    st.holders.push(Holder {
+                        node,
+                        mode: t.mode,
+                        seq: t.seq,
+                        range: *r,
+                    });
+                }
+                continue;
+            }
             st.holders.retain(|h| h.node != node);
             st.holders.push(Holder {
                 node,
                 mode: t.mode,
                 seq: t.seq,
+                range: Range64::FULL,
             });
         }
         true
@@ -237,10 +461,13 @@ impl TokServer {
             .map(|keys| {
                 keys.iter()
                     .filter_map(|(k, st)| {
+                        // The strongest mode of any range held.
                         st.holders
                             .iter()
-                            .find(|h| h.node == node)
-                            .map(|h| (*k, h.mode))
+                            .filter(|h| h.node == node)
+                            .map(|h| h.mode)
+                            .max()
+                            .map(|m| (*k, m))
                     })
                     .collect()
             })
@@ -284,7 +511,47 @@ impl TokServer {
             // the seq alone left a holder whose upgrade timed out with a
             // grant it never had, and every request for the key was
             // answered Busy for good, wi12.)
-            for rep in a.revoke_replies.iter().filter(|x| x.key == r.key) {
+            // A range key's holder gave up the requester's desired range
+            // (what it was asked to revoke) down to the mode it kept. The
+            // reply does not name its node: it is the holder asked (one
+            // holding desired bytes in a conflicting mode) whose grant it
+            // names, or the only one asked (the rule above).
+            if r.key.is_range() {
+                let mut asked: Vec<(NodeId, u64)> = Vec::new();
+                for h in &st.holders {
+                    if h.node != from
+                        && !rec.contains(&h.node)
+                        && overlaps(h.range, r.desired)
+                        && !compatible(h.mode, r.mode)
+                        && !asked.iter().any(|(n, _)| *n == h.node)
+                    {
+                        asked.push((h.node, h.seq));
+                    }
+                }
+                for rep in a.revoke_replies.iter().filter(|x| x.key == r.key) {
+                    let node = match asked.iter().find(|(_, s)| *s == rep.seq) {
+                        Some((n, _)) => Some(*n),
+                        None => match asked.as_slice() {
+                            [(n, s)] if *s <= rep.ticket => Some(*n),
+                            _ => None,
+                        },
+                    };
+                    let Some(n) = node else { continue };
+                    let mut segs = st.segs_of(n);
+                    let mut seq = st.holders.iter().find(|h| h.node == n).map_or(0, |h| h.seq);
+                    if rep.seq != NOTHING_HELD && rep.seq != 0 && rep.kept_mode != Mode::Nl {
+                        seq = rep.seq;
+                    }
+                    lower_range(&mut segs, r.desired, rep.kept_mode);
+                    st.set_segs(n, &segs, seq);
+                    asked.retain(|(x, _)| *x != n);
+                }
+            }
+            for rep in a
+                .revoke_replies
+                .iter()
+                .filter(|x| x.key == r.key && !r.key.is_range())
+            {
                 if let Some(i) = st.holders.iter().position(|h| {
                     h.node != from
                         && !rec.contains(&h.node)
@@ -307,12 +574,18 @@ impl TokServer {
                 });
                 continue;
             }
-            let conflicting: Vec<NodeId> = st
-                .holders
-                .iter()
-                .filter(|h| h.node != from && !compatible(h.mode, r.mode))
-                .map(|h| h.node)
-                .collect();
+            // Other nodes holding bytes the request requires (every holder
+            // of other keys) in a conflicting mode.
+            let mut conflicting: Vec<NodeId> = Vec::new();
+            for h in &st.holders {
+                if h.node != from
+                    && overlaps(h.range, r.required)
+                    && !compatible(h.mode, r.mode)
+                    && !conflicting.contains(&h.node)
+                {
+                    conflicting.push(h.node);
+                }
+            }
             let rec = self.recovering.get(&fs);
             let held_by_failed = |n: &NodeId| rec.is_some_and(|s| s.contains(n));
             // The failed node's new instance waits as well until its
@@ -326,13 +599,17 @@ impl TokServer {
             }
             // A writer is revoking this key: others wait their turn (a
             // holder asking again for what it holds is not taking a turn).
-            let holds = st
-                .holders
-                .iter()
-                .any(|h| h.node == from && covers(h.mode, r.mode));
+            let holds = if r.key.is_range() {
+                covers_range(&st.segs_of(from), r.required, r.mode)
+            } else {
+                st.holders
+                    .iter()
+                    .any(|h| h.node == from && covers(h.mode, r.mode))
+            };
             if let Some(w) = st.waiter.as_mut()
                 && w.node != from
                 && !holds
+                && overlaps(w.range, r.required)
             {
                 if w.budget > 0 {
                     w.budget -= 1;
@@ -351,6 +628,37 @@ impl TokServer {
                 let last = self.seqs.entry(fs).or_default();
                 *last += 1;
                 let seq = *last;
+                if r.key.is_range() {
+                    // The required bytes, and as much of the desired range
+                    // around them as no other node holds in a conflicting
+                    // mode (GPFS: required and desired ranges).
+                    let (mut lo, mut hi) = (
+                        r.desired.start.min(r.required.start),
+                        r.desired.end.max(r.required.end),
+                    );
+                    for h in &st.holders {
+                        if h.node == from || compatible(h.mode, r.mode) {
+                            continue;
+                        }
+                        if h.range.end <= r.required.start {
+                            lo = lo.max(h.range.end);
+                        } else if h.range.start >= r.required.end {
+                            hi = hi.min(h.range.start);
+                        }
+                    }
+                    let range = Range64 { start: lo, end: hi };
+                    let mut segs = st.segs_of(from);
+                    grant_range(&mut segs, range, r.mode);
+                    st.set_segs(from, &segs, seq);
+                    results.push(TokResult::Granted {
+                        key: r.key,
+                        mode: r.mode,
+                        range,
+                        seq,
+                        data: None,
+                    });
+                    continue;
+                }
                 let mode = match st.holders.iter().find(|h| h.node == from) {
                     Some(h) if covers(h.mode, r.mode) => h.mode,
                     _ => r.mode,
@@ -360,6 +668,7 @@ impl TokServer {
                     node: from,
                     mode,
                     seq,
+                    range: Range64::FULL,
                 });
                 results.push(TokResult::Granted {
                     key: r.key,
@@ -384,6 +693,7 @@ impl TokServer {
                     st.waiter = Some(Waiter {
                         node: from,
                         budget: WAITER_BUDGET,
+                        range: r.desired,
                     });
                 }
                 results.push(TokResult::Busy {
@@ -404,9 +714,18 @@ impl TokServer {
         let Some(keys) = self.fss.get_mut(&fs) else {
             return;
         };
-        for (k, m, _) in &r.keys {
+        for (k, m, range) in &r.keys {
             if let Some(st) = keys.get_mut(k) {
-                if *m == Mode::Nl {
+                if k.is_range() {
+                    let mut segs = st.segs_of(from);
+                    let seq = st
+                        .holders
+                        .iter()
+                        .find(|h| h.node == from)
+                        .map_or(0, |h| h.seq);
+                    lower_range(&mut segs, *range, *m);
+                    st.set_segs(from, &segs, seq);
+                } else if *m == Mode::Nl {
                     st.holders.retain(|h| h.node != from);
                 } else if let Some(h) = st.holders.iter_mut().find(|h| h.node == from) {
                     h.mode = *m;
@@ -537,8 +856,9 @@ impl TokServer {
 
 // ---- client -------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Held {
+    /// For a range key, the strongest mode of `segs`.
     mode: Mode,
     seq: u64,
     /// Local users that must finish before a revoke proceeds (§9.4).
@@ -558,6 +878,29 @@ struct Held {
     hold_until_ms: u64,
     /// Revoked to a lower mode once (contended).
     revoked: bool,
+    /// Range keys (§9.2): the bytes held, the pins by range, and the
+    /// range a revoke in progress gives up (pins elsewhere go on).
+    segs: Segs,
+    rpins: Vec<(Range64, Mode)>,
+    revoking_range: Range64,
+}
+
+impl Held {
+    fn new() -> Self {
+        Self {
+            mode: Mode::Nl,
+            seq: 0,
+            pins: 0,
+            xpins: 0,
+            revoking: false,
+            fresh: false,
+            hold_until_ms: 0,
+            revoked: false,
+            segs: Vec::new(),
+            rpins: Vec::new(),
+            revoking_range: Range64 { start: 0, end: 0 },
+        }
+    }
 }
 
 /// How long a contended token is kept after it is granted (ms): a batch
@@ -652,6 +995,9 @@ impl TokClient {
     }
 
     pub fn pin(&mut self, key: &TokenKey, mode: Mode) -> Pin {
+        if key.is_range() {
+            return self.pin_range(key, mode, Range64::FULL);
+        }
         match self.toks.get_mut(key) {
             Some(h) if h.revoking => Pin::Revoking,
             Some(h) if covers(h.mode, mode) => {
@@ -670,6 +1016,14 @@ impl TokClient {
     }
 
     pub fn unpin(&mut self, key: &TokenKey) {
+        if key.is_range() {
+            let mode = self
+                .toks
+                .get(key)
+                .and_then(|h| h.rpins.iter().find(|(r, _)| *r == Range64::FULL))
+                .map_or(Mode::Ro, |p| p.1);
+            return self.unpin_range(key, mode, Range64::FULL);
+        }
         if let Some(h) = self.toks.get_mut(key) {
             h.pins = h.pins.saturating_sub(1);
         }
@@ -677,12 +1031,57 @@ impl TokClient {
 
     /// Release a pin taken in `mode`.
     pub fn unpin_mode(&mut self, key: &TokenKey, mode: Mode) {
+        if key.is_range() {
+            return self.unpin_range(key, mode, Range64::FULL);
+        }
         if let Some(h) = self.toks.get_mut(key) {
             h.pins = h.pins.saturating_sub(1);
             if mode == Mode::Xw {
                 h.xpins = h.xpins.saturating_sub(1);
             }
         }
+    }
+
+    /// Pin the bytes `r` of range key `key` in `mode` (§9.2): a revoke of
+    /// bytes overlapping them waits until [`TokClient::unpin_range`].
+    pub fn pin_range(&mut self, key: &TokenKey, mode: Mode, r: Range64) -> Pin {
+        let Some(h) = self.toks.get_mut(key) else {
+            return Pin::Acquire;
+        };
+        if h.revoking && overlaps(h.revoking_range, r) {
+            return Pin::Revoking;
+        }
+        if !covers_range(&h.segs, r, mode) {
+            return Pin::Acquire;
+        }
+        h.rpins.push((r, mode));
+        h.pins += 1;
+        if mode == Mode::Xw {
+            h.xpins += 1;
+        }
+        if h.fresh {
+            h.fresh = false;
+            self.fresh.remove(key);
+        }
+        Pin::Pinned
+    }
+
+    /// Release a pin [`TokClient::pin_range`] took.
+    pub fn unpin_range(&mut self, key: &TokenKey, mode: Mode, r: Range64) {
+        if let Some(h) = self.toks.get_mut(key)
+            && let Some(i) = h.rpins.iter().position(|p| *p == (r, mode))
+        {
+            h.rpins.swap_remove(i);
+            h.pins = h.pins.saturating_sub(1);
+            if mode == Mode::Xw {
+                h.xpins = h.xpins.saturating_sub(1);
+            }
+        }
+    }
+
+    /// The bytes of range key `key` held, and in which modes.
+    pub fn ranges(&self, key: &TokenKey) -> Segs {
+        self.toks.get(key).map_or_else(Vec::new, |h| h.segs.clone())
     }
 
     /// Pins of `key` that need `Xw`.
@@ -722,27 +1121,40 @@ impl TokClient {
     /// [`TokClient::granted`] at `now_ms` (non-zero): a token this node had
     /// to give up before (or lower) is kept [`HOLD_MS`] before a revoke.
     pub fn granted_at(&mut self, key: TokenKey, mode: Mode, seq: u64, now_ms: u64) {
+        self.granted_range_at(key, mode, Range64::FULL, seq, now_ms);
+    }
+
+    /// [`TokClient::granted_at`] of the bytes `range` of a range key (all
+    /// of a key of another kind): parts held in `Xw` stay so. Returns the
+    /// span of the bytes it adds to what was held (range keys): pages
+    /// cached there may be older than another node's writes.
+    pub fn granted_range_at(
+        &mut self,
+        key: TokenKey,
+        mode: Mode,
+        range: Range64,
+        seq: u64,
+        now_ms: u64,
+    ) -> Option<Range64> {
+        let mut added = None;
         let contended = held_on_contention(&key)
             && (self.given_up.contains_key(&key) || self.toks.get(&key).is_some_and(|h| h.revoked));
         if let Some(g) = self.given_up.get(&key).copied() {
             if seq <= g {
                 // A reply older than a grant already given up.
-                return;
+                return None;
             }
             self.given_up.remove(&key);
         }
-        let e = self.toks.entry(key).or_insert(Held {
-            mode: Mode::Nl,
-            seq: 0,
-            pins: 0,
-            xpins: 0,
-            revoking: false,
-            fresh: false,
-            hold_until_ms: 0,
-            revoked: false,
-        });
+        let e = self.toks.entry(key).or_insert_with(Held::new);
         if seq >= e.seq {
-            e.mode = mode;
+            if key.is_range() {
+                added = new_span(&e.segs, range);
+                grant_range(&mut e.segs, range, mode);
+                e.mode = mode_in(&e.segs, Range64::FULL);
+            } else {
+                e.mode = mode;
+            }
             e.seq = seq;
             e.fresh = true;
             self.fresh.insert(key);
@@ -750,6 +1162,7 @@ impl TokClient {
                 e.hold_until_ms = now_ms + HOLD_MS;
             }
         }
+        added
     }
 
     /// A token granted unasked, along with another (prefetch): installed
@@ -790,6 +1203,37 @@ impl TokClient {
     /// [`TokClient::begin_revoke`] at `now_ms`: waits while a contended
     /// token is held (unless `force`).
     pub fn begin_revoke_at(&mut self, key: &TokenKey, force: bool, now_ms: u64) -> Revoke {
+        self.begin_revoke_range_at(key, Range64::FULL, force, now_ms)
+    }
+
+    /// [`TokClient::begin_revoke_at`] of the bytes `r` of a range key
+    /// (§9.2): only pins overlapping them hold it up; `held` is the
+    /// strongest mode held over them.
+    pub fn begin_revoke_range_at(
+        &mut self,
+        key: &TokenKey,
+        r: Range64,
+        force: bool,
+        now_ms: u64,
+    ) -> Revoke {
+        if key.is_range() {
+            return match self.toks.get_mut(key) {
+                None => Revoke::Proceed { held: Mode::Nl },
+                Some(h)
+                    if h.rpins.iter().any(|(p, _)| overlaps(*p, r))
+                        || (!force && (h.fresh || (now_ms != 0 && h.hold_until_ms > now_ms))) =>
+                {
+                    Revoke::Wait
+                }
+                Some(h) => {
+                    h.revoking = true;
+                    h.revoking_range = r;
+                    Revoke::Proceed {
+                        held: mode_in(&h.segs, r),
+                    }
+                }
+            };
+        }
         match self.toks.get_mut(key) {
             None => Revoke::Proceed { held: Mode::Nl },
             Some(h)
@@ -881,6 +1325,51 @@ impl TokClient {
 
     /// Finish a revoke keeping `kept`; returns the reply for the server.
     pub fn end_revoke(&mut self, ticket: u64, key: TokenKey, kept: Mode) -> TokRevokeReply {
+        self.end_revoke_range(ticket, key, kept, Range64::FULL)
+    }
+
+    /// [`TokClient::end_revoke`] of the bytes `r` of a range key: they are
+    /// given up down to `kept`, the rest of the holding stays; the reply
+    /// lists the ranges still held.
+    pub fn end_revoke_range(
+        &mut self,
+        ticket: u64,
+        key: TokenKey,
+        kept: Mode,
+        r: Range64,
+    ) -> TokRevokeReply {
+        if key.is_range() {
+            let (seq, left) = match self.toks.get_mut(&key) {
+                Some(h) => {
+                    h.revoking = false;
+                    h.revoking_range = Range64 { start: 0, end: 0 };
+                    let before = h.mode;
+                    lower_range(&mut h.segs, r, kept);
+                    h.mode = mode_in(&h.segs, Range64::FULL);
+                    if h.mode != before {
+                        h.revoked = true;
+                    }
+                    h.hold_until_ms = 0;
+                    let s = h.seq;
+                    let left: Vec<Range64> = h.segs.iter().map(|(x, _)| *x).collect();
+                    if h.segs.is_empty() && h.pins == 0 {
+                        self.toks.remove(&key);
+                        self.fresh.remove(&key);
+                        self.give_up(key, s);
+                    }
+                    (s, left)
+                }
+                None => (0, Vec::new()),
+            };
+            return TokRevokeReply {
+                ticket,
+                key,
+                kept_mode: kept,
+                kept: left,
+                seq,
+                data: None,
+            };
+        }
         let seq = match self.toks.get_mut(&key) {
             Some(h) => {
                 h.revoking = false;
@@ -936,16 +1425,36 @@ impl TokClient {
     }
 
     pub fn report(&self) -> Vec<tess_proto::msg::HeldToken> {
-        self.toks
-            .iter()
-            .filter(|(_, h)| h.mode != Mode::Nl)
-            .map(|(k, h)| tess_proto::msg::HeldToken {
-                key: *k,
-                mode: h.mode,
-                ranges: vec![Range64::FULL],
-                seq: h.seq,
-            })
-            .collect()
+        let mut out = Vec::new();
+        for (k, h) in self.toks.iter().filter(|(_, h)| h.mode != Mode::Nl) {
+            if !k.is_range() {
+                out.push(tess_proto::msg::HeldToken {
+                    key: *k,
+                    mode: h.mode,
+                    ranges: vec![Range64::FULL],
+                    seq: h.seq,
+                });
+                continue;
+            }
+            // One entry per mode held, with its ranges.
+            for m in [Mode::Ro, Mode::Xw] {
+                let ranges: Vec<Range64> = h
+                    .segs
+                    .iter()
+                    .filter(|(_, x)| *x == m)
+                    .map(|(r, _)| *r)
+                    .collect();
+                if !ranges.is_empty() {
+                    out.push(tess_proto::msg::HeldToken {
+                        key: *k,
+                        mode: m,
+                        ranges,
+                        seq: h.seq,
+                    });
+                }
+            }
+        }
+        out
     }
 
     pub fn take_all(&mut self) -> TokRelinquish {
@@ -974,6 +1483,8 @@ pub enum Step {
     Granted {
         mode: Mode,
         seq: u64,
+        /// The bytes granted (range keys); [`Range64::FULL`] for others.
+        range: Range64,
     },
     Failed(TessErr),
 }
@@ -991,6 +1502,11 @@ enum Phase {
 pub struct Acquire {
     key: TokenKey,
     mode: Mode,
+    /// The bytes needed and wanted (range keys, §9.2): holders in a
+    /// conflicting mode give up `desired`, the grant covers `required`
+    /// and as much of `desired` as nobody else holds.
+    required: Range64,
+    desired: Range64,
     server: NodeId,
     local: NodeId,
     epochs: Epochs,
@@ -1023,6 +1539,8 @@ impl Acquire {
         Self {
             key,
             mode,
+            required: Range64::FULL,
+            desired: Range64::FULL,
             server,
             local,
             epochs,
@@ -1035,6 +1553,18 @@ impl Acquire {
             extras: Vec::new(),
             granted_extra: Vec::new(),
         }
+    }
+
+    /// A range key's bytes: `required` at least, `desired` (containing
+    /// it) if nobody else holds it in a conflicting mode.
+    #[must_use]
+    pub fn with_range(mut self, required: Range64, desired: Range64) -> Self {
+        self.required = required;
+        self.desired = Range64 {
+            start: desired.start.min(required.start),
+            end: desired.end.max(required.end),
+        };
+        self
     }
 
     /// Ask for `extras` in the first request too (see [`Acquire::extras`]).
@@ -1059,8 +1589,8 @@ impl Acquire {
         let mut keys = vec![TokReq {
             key: self.key,
             mode: self.mode,
-            required: Range64::FULL,
-            desired: Range64::FULL,
+            required: self.required,
+            desired: self.desired,
         }];
         // The first request only: a retry after revokes is about `key`.
         keys.extend(
@@ -1128,9 +1658,9 @@ impl Acquire {
             }
         }
         match mine {
-            Some(TokResult::Granted { mode, seq, .. }) if covers(mode, self.mode) => {
-                Step::Granted { mode, seq }
-            }
+            Some(TokResult::Granted {
+                mode, seq, range, ..
+            }) if covers(mode, self.mode) => Step::Granted { mode, seq, range },
             Some(TokResult::Busy {
                 holders,
                 revoke_ticket,
@@ -1153,7 +1683,9 @@ impl Acquire {
                                 ticket: revoke_ticket,
                                 key: self.key,
                                 want_mode: want,
-                                range: Range64::FULL,
+                                // A range key's holders give up the bytes
+                                // wanted (§9.2); `FULL` for other keys.
+                                range: self.desired,
                                 requester: self.local,
                                 deadline_ms: REVOKE_DEADLINE_MS,
                             }),
@@ -1242,7 +1774,7 @@ mod tests {
         let mut step = op.start();
         loop {
             match step {
-                Step::Granted { mode, seq } => {
+                Step::Granted { mode, seq, .. } => {
                     clients.entry(node).or_default().granted(META, mode, seq);
                     return mode;
                 }
@@ -1267,6 +1799,235 @@ mod tests {
                     step = next.unwrap();
                 }
             }
+        }
+    }
+
+    const FILE: TokenKey = TokenKey::Range { ino: 100 };
+    const MB: u64 = 1 << 20;
+
+    fn rg(start: u64, end: u64) -> Range64 {
+        Range64 { start, end }
+    }
+
+    /// [`acquire`] of bytes of [`FILE`]; returns the bytes granted.
+    fn acquire_range(
+        ts: &mut TokServer,
+        clients: &mut BTreeMap<NodeId, TokClient>,
+        node: NodeId,
+        mode: Mode,
+        required: Range64,
+        desired: Range64,
+    ) -> Range64 {
+        let mut op = Acquire::new(FILE, mode, 1, node, Epochs { mem: 1, role: 0 }, 7)
+            .with_range(required, desired);
+        let mut step = op.start();
+        loop {
+            match step {
+                Step::Granted { mode, seq, range } => {
+                    clients
+                        .entry(node)
+                        .or_default()
+                        .granted_range_at(FILE, mode, range, seq, 0);
+                    return range;
+                }
+                Step::Failed(e) => panic!("{e:?}"),
+                Step::Send(rpcs) => {
+                    let mut next = None;
+                    for (i, r) in rpcs.into_iter().enumerate() {
+                        let rep = match r.body {
+                            Body::TokAcquire(a) => Body::TokAcquireReply(ts.acquire(FS, node, &a)),
+                            Body::TokRevoke(rv) => {
+                                let c = clients.entry(r.dst).or_default();
+                                assert!(matches!(
+                                    c.begin_revoke_range_at(&rv.key, rv.range, true, 0),
+                                    Revoke::Proceed { .. }
+                                ));
+                                Body::TokRevokeReply(c.end_revoke_range(
+                                    rv.ticket,
+                                    rv.key,
+                                    rv.want_mode,
+                                    rv.range,
+                                ))
+                            }
+                            other => panic!("{other:?}"),
+                        };
+                        next = op.reply(i, TessErr::Ok, Some(rep)).or(next);
+                    }
+                    step = next.unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn range_sets() {
+        let mut s: Segs = Vec::new();
+        grant_range(&mut s, rg(0, 100), Mode::Ro);
+        grant_range(&mut s, rg(40, 60), Mode::Xw);
+        assert_eq!(
+            s,
+            vec![
+                (rg(0, 40), Mode::Ro),
+                (rg(40, 60), Mode::Xw),
+                (rg(60, 100), Mode::Ro)
+            ]
+        );
+        // Ro over held Xw keeps it Xw.
+        grant_range(&mut s, rg(30, 70), Mode::Ro);
+        assert_eq!(mode_in(&s, rg(45, 46)), Mode::Xw);
+        assert!(covers_range(&s, rg(0, 100), Mode::Ro));
+        assert!(!covers_range(&s, rg(0, 101), Mode::Ro));
+        assert!(covers_range(&s, rg(40, 60), Mode::Xw));
+        assert!(!covers_range(&s, rg(39, 60), Mode::Xw));
+        lower_range(&mut s, rg(50, 200), Mode::Ro);
+        assert_eq!(
+            s,
+            vec![
+                (rg(0, 40), Mode::Ro),
+                (rg(40, 50), Mode::Xw),
+                (rg(50, 100), Mode::Ro)
+            ]
+        );
+        lower_range(&mut s, rg(10, 45), Mode::Nl);
+        assert_eq!(
+            s,
+            vec![
+                (rg(0, 10), Mode::Ro),
+                (rg(45, 50), Mode::Xw),
+                (rg(50, 100), Mode::Ro)
+            ]
+        );
+        // Nothing is added by a lowering.
+        lower_range(&mut s, rg(200, 300), Mode::Ro);
+        assert_eq!(s.len(), 3);
+        // The span of what a grant adds.
+        assert_eq!(new_span(&s, rg(0, 10)), None);
+        assert_eq!(new_span(&s, rg(5, 20)), Some(rg(10, 20)));
+        assert_eq!(new_span(&s, rg(5, 200)), Some(rg(10, 200)));
+        assert_eq!(new_span(&Vec::new(), rg(7, 9)), Some(rg(7, 9)));
+    }
+
+    /// Writers of one file's disjoint ranges hold their own bytes (GPFS
+    /// byte-range tokens, §9.2): the first gets the whole file, a second
+    /// takes what it wants from where it writes on, the first keeps the
+    /// rest; readers share, and conflict only where they overlap.
+    #[test]
+    fn byte_ranges_split_between_writers() {
+        let mut ts = TokServer::new();
+        let mut c = BTreeMap::new();
+        let full = Range64::FULL;
+        let all = |s: u64| rg(s, u64::MAX);
+        assert_eq!(
+            acquire_range(&mut ts, &mut c, 1, Mode::Xw, rg(0, MB), all(0)),
+            full
+        );
+        assert_eq!(
+            acquire_range(
+                &mut ts,
+                &mut c,
+                2,
+                Mode::Xw,
+                rg(64 * MB, 65 * MB),
+                all(64 * MB)
+            ),
+            all(64 * MB)
+        );
+        assert_eq!(c[&1].ranges(&FILE), vec![(rg(0, 64 * MB), Mode::Xw)]);
+        assert_eq!(
+            acquire_range(
+                &mut ts,
+                &mut c,
+                3,
+                Mode::Xw,
+                rg(128 * MB, 129 * MB),
+                all(128 * MB)
+            ),
+            all(128 * MB)
+        );
+        assert_eq!(c[&1].ranges(&FILE), vec![(rg(0, 64 * MB), Mode::Xw)]);
+        assert_eq!(c[&2].ranges(&FILE), vec![(rg(64 * MB, 128 * MB), Mode::Xw)]);
+        agree(&ts, &c, &[1, 2, 3]);
+        // Each writes on in its own range without asking again.
+        assert_eq!(
+            c.get_mut(&1)
+                .unwrap()
+                .pin_range(&FILE, Mode::Xw, rg(MB, 2 * MB)),
+            Pin::Pinned
+        );
+        assert_eq!(
+            c.get_mut(&2)
+                .unwrap()
+                .pin_range(&FILE, Mode::Xw, rg(100 * MB, 101 * MB)),
+            Pin::Pinned
+        );
+        assert_eq!(
+            c.get_mut(&3)
+                .unwrap()
+                .pin_range(&FILE, Mode::Xw, rg(64 * MB, 65 * MB)),
+            Pin::Acquire
+        );
+        // A pinned range holds up a revoke of it, not of others.
+        let c2 = c.get_mut(&2).unwrap();
+        assert_eq!(
+            c2.begin_revoke_range_at(&FILE, rg(100 * MB, 110 * MB), true, 0),
+            Revoke::Wait
+        );
+        assert!(matches!(
+            c2.begin_revoke_range_at(&FILE, rg(64 * MB, 65 * MB), true, 0),
+            Revoke::Proceed { held: Mode::Xw }
+        ));
+        let rep = c2.end_revoke_range(0, FILE, Mode::Ro, rg(64 * MB, 65 * MB));
+        // Lowered to Ro where asked, Xw kept on the rest.
+        assert_eq!(rep.kept, vec![rg(64 * MB, 65 * MB), rg(65 * MB, 128 * MB)]);
+        assert_eq!(c2.ranges(&FILE)[0], (rg(64 * MB, 65 * MB), Mode::Ro));
+        c2.unpin_range(&FILE, Mode::Xw, rg(100 * MB, 101 * MB));
+        // A reader of part of node 1's range: node 1 is lowered there.
+        let g = acquire_range(
+            &mut ts,
+            &mut c,
+            3,
+            Mode::Ro,
+            rg(10 * MB, 11 * MB),
+            rg(10 * MB, 20 * MB),
+        );
+        assert_eq!(g, rg(10 * MB, 20 * MB));
+        // The writer keeps Ro there (a reader asked).
+        assert_eq!(
+            c[&1].ranges(&FILE),
+            vec![
+                (rg(0, 10 * MB), Mode::Xw),
+                (rg(10 * MB, 20 * MB), Mode::Ro),
+                (rg(20 * MB, 64 * MB), Mode::Xw)
+            ]
+        );
+        // Readers share.
+        let g = acquire_range(
+            &mut ts,
+            &mut c,
+            1,
+            Mode::Ro,
+            rg(12 * MB, 13 * MB),
+            rg(12 * MB, 14 * MB),
+        );
+        assert_eq!(g, rg(12 * MB, 14 * MB));
+        let mut h = ts.holders(&FS, &FILE);
+        h.sort();
+        assert!(h.contains(&(3, Mode::Ro)) && h.contains(&(1, Mode::Ro)));
+        // The server's table and the clients agree (node 2 was lowered
+        // by hand above).
+        agree(&ts, &c, &[1, 3]);
+    }
+
+    fn agree(ts: &TokServer, c: &BTreeMap<NodeId, TokClient>, nodes: &[NodeId]) {
+        for &n in nodes {
+            let mut want: Segs = ts.fss[&FS][&FILE]
+                .holders
+                .iter()
+                .filter(|h| h.node == n)
+                .map(|h| (h.range, h.mode))
+                .collect();
+            normalize(&mut want);
+            assert_eq!(c[&n].ranges(&FILE), want, "node {n}");
         }
     }
 

@@ -161,6 +161,10 @@ pub struct tess_action {
     pub serve_op: u32,
     pub nsd: u32,
     pub off: u64,
+    /// The bytes `[range_start, range_end)` of a range key granted
+    /// (`TESS_ACT_TOK_DONE`) or to give up (`TESS_ACT_REVOKE`), §9.2.
+    pub range_start: u64,
+    pub range_end: u64,
 }
 
 pub(crate) fn errno(e: TessErr) -> i32 {
@@ -583,6 +587,8 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
         serve_op: 0,
         nsd: 0,
         off: 0,
+        range_start: 0,
+        range_end: u64::MAX,
     };
     let mut data = false;
     match a {
@@ -628,12 +634,15 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
             status,
             mode,
             seq,
+            range,
         } => {
             r.kind = TESS_ACT_TOK_DONE;
             r.cookie = cookie;
             r.status = errno(status);
             r.mode = mode_c(mode);
             r.seq = seq;
+            r.range_start = range.start;
+            r.range_end = range.end;
         }
         Out::Revoke {
             from,
@@ -642,6 +651,7 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
             key,
             want_mode,
             ticket,
+            range,
         } => match key_c(&key) {
             Some((t, ino)) => {
                 r.kind = TESS_ACT_REVOKE;
@@ -652,6 +662,8 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
                 r.key_ino = ino;
                 r.mode = mode_c(want_mode);
                 r.ticket = ticket;
+                r.range_start = range.start;
+                r.range_end = range.end;
             }
             None => {
                 // Keys this node never acquires: nothing to give up.

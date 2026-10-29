@@ -8,9 +8,11 @@
  * without the mount lock held. Readahead reads blocks in parallel on a
  * prefetch workqueue (§11.5).
  *
- * Reads hold the file's range token in RO and writes in XW for the whole
- * system call (§9.2, whole-file ranges in this build). Cached folios are
- * valid while the token is held; a revoke writes them back and drops them.
+ * Reads hold the bytes they read of the file's range token in RO and
+ * writes those they write in XW for the whole system call (§9.2, byte
+ * ranges rounded to blocks). Cached folios of bytes held are valid; a
+ * revoke writes back and drops those of the bytes it takes, and a grant
+ * drops those of bytes newly held.
  */
 #include <linux/fiemap.h>
 #include <linux/fs.h>
@@ -822,27 +824,27 @@ out:
 }
 
 /*
- * Take the file's range token. Without it held in XW before, the size may
- * have been changed by another node: refresh it from the core.
+ * Take the bytes [start, end) of the file's range token (§9.2; rounded
+ * out to whole blocks: a block is written back whole). Bytes newly held
+ * may have been written by another node, and the size changed: it is read
+ * again then (range_added clears size_fresh), and when the token was
+ * revoked meanwhile. Once per change, not per call (a read of every
+ * read(2) was a third of the CPU time of small random reads).
  */
-static int range_get(struct inode *inode, u32 mode)
+static int range_get_bytes(struct inode *inode, u32 mode, u64 start, u64 end)
 {
 	/* Snapshot data never changes: no token. */
 	if (tess_is_snap_ino(inode->i_ino))
 		return mode == TESS_MODE_RO ? 0 : -EROFS;
 	struct tess_sb *s = TESS_SB(inode->i_sb);
+	struct tess_brange added;
 	int err;
 
-	err = tess_tok_get(s, TESS_KEY_RANGE, inode->i_ino, mode);
+	err = tess_range_tok_get(s, inode->i_ino, mode, start, end, &added);
 	if (err)
 		return err;
-	/*
-	 * The size is read once per grant of the token: while it is held
-	 * nobody else changes it (a read of every read(2) was a third of
-	 * the CPU time of small random reads).
-	 */
-	if (!READ_ONCE(TESS_I(inode)->size_valid) &&
-	    (mode == TESS_MODE_XW || !READ_ONCE(TESS_I(inode)->size_fresh))) {
+	if (!READ_ONCE(TESS_I(inode)->size_fresh) ||
+	    (mode == TESS_MODE_XW && !READ_ONCE(TESS_I(inode)->size_valid))) {
 		err = tess_refresh(inode);
 		if (!err)
 			WRITE_ONCE(TESS_I(inode)->size_fresh, true);
@@ -850,8 +852,32 @@ static int range_get(struct inode *inode, u32 mode)
 			WRITE_ONCE(TESS_I(inode)->size_valid, true);
 	}
 	if (err)
-		tess_tok_put(s, TESS_KEY_RANGE, inode->i_ino);
+		tess_range_tok_put(s, inode->i_ino, mode, start, end);
 	return err;
+}
+
+/* The whole file's range token. */
+static int range_get(struct inode *inode, u32 mode)
+{
+	return range_get_bytes(inode, mode, 0, U64_MAX);
+}
+
+/* The bytes of [pos, pos + len) rounded out to the file's blocks. */
+static void range_of(struct inode *inode, loff_t pos, size_t len, u64 *start,
+		     u64 *end)
+{
+	u64 bs = TESS_SB(inode->i_sb)->block_size;
+	u64 last = (u64)pos + max_t(size_t, len, 1);
+
+	*start = round_down((u64)pos, bs);
+	*end = last > U64_MAX - bs ? U64_MAX : round_up(last, bs);
+}
+
+static void range_put_bytes(struct inode *inode, u32 mode, u64 start, u64 end)
+{
+	if (!tess_is_snap_ino(inode->i_ino))
+		tess_range_tok_put(TESS_SB(inode->i_sb), inode->i_ino, mode,
+				   start, end);
 }
 
 /* Alignment of direct I/O offsets, lengths and buffers. */
@@ -1082,9 +1108,12 @@ static int tess_fadvise(struct file *file, loff_t off, loff_t len, int advice)
 static ssize_t tess_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
+	u64 start, end;
 	ssize_t ret;
 
-	ret = range_get(inode, TESS_MODE_RO);
+	/* The bytes read (§9.2): others may write elsewhere meanwhile. */
+	range_of(inode, iocb->ki_pos, iov_iter_count(to), &start, &end);
+	ret = range_get_bytes(inode, TESS_MODE_RO, start, end);
 	if (ret)
 		return ret;
 	if (iocb->ki_flags & IOCB_DIRECT) {
@@ -1096,11 +1125,12 @@ static ssize_t tess_read_iter(struct kiocb *iocb, struct iov_iter *to)
 		loff_t pos = iocb->ki_pos;
 
 		ret = generic_file_read_iter(iocb, to);
-		/* Under the range token: what is read ahead is covered. */
+		/* Read ahead past the bytes held: dropped before they are
+		 * used (range_added). */
 		if (ret > 0)
 			tess_pattern_read(iocb->ki_filp, pos, ret);
 	}
-	tess_tok_put(TESS_SB(inode->i_sb), TESS_KEY_RANGE, inode->i_ino);
+	range_put_bytes(inode, TESS_MODE_RO, start, end);
 	return ret;
 }
 
@@ -1165,9 +1195,14 @@ static ssize_t tess_write_space(struct inode *inode, loff_t pos, size_t len)
 static ssize_t tess_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
+	u64 start = 0, end = U64_MAX;
 	ssize_t ret;
 
-	ret = range_get(inode, TESS_MODE_XW);
+	/* The bytes written (§9.2); an append, from wherever the end is
+	 * by then: all of them. */
+	if (!(iocb->ki_flags & IOCB_APPEND))
+		range_of(inode, iocb->ki_pos, iov_iter_count(from), &start, &end);
+	ret = range_get_bytes(inode, TESS_MODE_XW, start, end);
 	if (ret)
 		return ret;
 	inode_lock(inode);
@@ -1175,7 +1210,7 @@ static ssize_t tess_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	/* Nothing to write (generic_perform_write would say EFAULT). */
 	if (ret <= 0) {
 		inode_unlock(inode);
-		tess_tok_put(TESS_SB(inode->i_sb), TESS_KEY_RANGE, inode->i_ino);
+		range_put_bytes(inode, TESS_MODE_XW, start, end);
 		return ret;
 	}
 	ret = file_remove_privs(iocb->ki_filp);
@@ -1196,7 +1231,7 @@ static ssize_t tess_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	inode_unlock(inode);
 	if (ret > 0)
 		ret = generic_write_sync(iocb, ret);
-	tess_tok_put(TESS_SB(inode->i_sb), TESS_KEY_RANGE, inode->i_ino);
+	range_put_bytes(inode, TESS_MODE_XW, start, end);
 	return ret;
 }
 

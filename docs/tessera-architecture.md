@@ -46,7 +46,7 @@ Tessera follows GPFS where both have a feature. This table maps the concepts; ea
 | Replication `-m -M -r -R`, `mmchfs`, `mmchattr -r` | `--meta-copies`, `--max-meta-copies`, `--copies`, `--max-copies`, `tess fs set-copies`, `tess file set-copies` | §12 |
 | Missed updates, `mmchdisk stop/start` | Stale copies, missed-update log, `tess nsd stop/start` | §12.4 |
 | Token manager | Token server, one per file system | §9 |
-| Byte-range tokens, metanode | Whole-file range token, inode record tokens | §9.2 |
+| Byte-range tokens, metanode | Byte-range tokens on a file's range key, inode record tokens | §9.2 |
 | Recovery log per node, log recovery | Journal per log slot, replay by the token server node | §8, §15 |
 | Highly available write cache (HAWC), `--write-cache-threshold` | Write cache in the journal, `tess fs set-write-cache` | §8.6 |
 | Disk leases, expel | Disk leases, expel | §14.4 |
@@ -121,7 +121,7 @@ These GPFS features are left out. Tessera doesn't offer them, rather than offeri
 - **RDMA, multiple data networks, IPv6.** One TCP/IPv4 data network.
 - **Shared LUNs** seen by several nodes, several NSD servers per disk, SCSI-3 persistent reservations and NVMe reservations. Each NSD is attached to one node; fencing is by disk leases and by NSD servers refusing non-members (§14.5).
 - **Tiebreaker disks.** Quorum is a Raft majority of quorum nodes only.
-- **Byte-range tokens, metanodes, data shipping, MPI-IO hints.** A file has one range token; writers on several nodes take turns (§9.2).
+- **Metanodes, data shipping, MPI-IO hints.** Several nodes write one file at once through byte-range tokens (§9.2); its inode (size, times) is changed by whichever writes it back, only growing.
 - **Separate token manager nodes, token partitions, allocation manager and quota manager nodes.** Each file system has one token server; nodes allocate from regions and draw quota shares under tokens.
 - **Subblocks and fragments for data**, per-pool block sizes, inline file data: data blocks are whole 64 KiB blocks.
 - **Independent filesets**, fileset snapshots, fileset links.
@@ -510,7 +510,7 @@ GPFS's token manager grants tokens to nodes; a node holding a token caches the o
 |---|---|---|
 | `InodeRec{unit}` | one inode record subblock (two inodes): attributes, tail pointers, inline data | `RO` read, `XW` change |
 | `InodeObj{ino}` | every metadata block owned by the inode: directory blocks, indirect blocks, extended attribute block | `RO` read, `XW` change or free |
-| `Range{ino}` | the file's data in the page cache, its size and mtime | `RO` read, `XW` write |
+| `Range{ino}` | bytes of the file's data in the page cache (byte ranges, §9.2), and its size and mtime | `RO` read, `XW` write |
 | `Open{ino}` | the file is open on the node (pinned while open) | `RO` open, `XW` free an orphan (§10.4) |
 | `Flock{ino}` | a `flock` lock (pinned while held) | `RO` shared, `XW` exclusive |
 | `AllocRegion{pool, region}` | the allocation map segments of one region on every disk of the pool | `XW` to allocate |
@@ -524,7 +524,12 @@ System files that never change after creation except under the barrier (disk, po
 
 ### 9.2 Modes
 
-Every key is used in `NL` (none), `RO` (read, cache clean copies; compatible with `RO`) or `XW` (exclusive). GPFS's inode token modes (`rs`, `ws`, `rx`, `xw`) and byte-range tokens let several nodes write one file at once; Tessera has one whole-file range token, so writers on several nodes take turns, each keeping the token for a batch of operations (§9.5).
+Every key is used in `NL` (none), `RO` (read, cache clean copies; compatible with `RO`) or `XW` (exclusive). GPFS's inode token modes (`rs`, `ws`, `rx`, `xw`) are not used.
+
+**Byte ranges** (as GPFS's byte-range tokens). A file's `Range` key is held over byte ranges, each in its own mode, so nodes writing different parts of one file work at once. A request names a *required* range (the bytes of the call, rounded out to whole blocks) and a *desired* one (from there to the end of the address space). Holders of required or desired bytes in a conflicting mode are revoked over the desired range, and each gives up what it does not pin there; the grant is the required range and as much of the desired one as nobody else then holds in a conflicting mode. So the first writer gets the whole file, the next takes everything from where it writes on, and each then writes on without asking again. Reads and writes pin their bytes only; an append, a truncate, `fallocate`, seeks for data and holes, block maps, moves, and memory mappings pin the whole file. A revoke of bytes writes back and drops only their pages.
+
+- **Pages.** Read-ahead may cache pages past the bytes held; when a grant adds bytes to a node's holding, cached pages there are dropped (they may be older than another node's writes) and the size is read again.
+- **Size and times.** Each node writing keeps its own in-memory size and times and publishes them by inode writeback, which only grows them; attributes read while writing keep the larger size and later times. A truncate holds the whole file, so every other holder has written back first.
 
 ### 9.3 Protocol
 
@@ -1273,7 +1278,7 @@ A release passes every step, the xfstests quick group, chaos three runs in a row
 - **FUSE**: the client must own the page cache to honour tokens (§1.4).
 - **Logical journal records with per-block log sequence numbers per node**: physical images per commit group are simpler and idempotent; a node checkpoints before giving up a token, so only its newest group is ever replayed.
 - **Per-block "recent writers" trailers and token-with-data hand-off**: needed only with logical records; physical commits plus checkpoints make them unnecessary.
-- **Byte-range tokens, metanodes and data shipping**: they serve many nodes writing one file at once, which the target deployment rarely does; the whole-file range token with hold windows keeps the protocol simple.
+- **Metanodes and data shipping**: GPFS's metanode collects size and time updates of a file many nodes write; Tessera's writers publish them only growing, so no node is needed for it. Data shipping (one node does the I/O of many) is not needed with every node attached to every disk through its NSD server.
 - **A separate allocation manager and quota manager**: region tokens and quota shares under tokens give the same freedom from conflicts without another role to fail over.
 - **SCSI persistent reservations**: no shared LUNs in the target deployment; NSD servers fence remote access and leases fence local disks.
 - **gRPC and TLS for the admin network**: one cluster key with MACs covers authentication; encryption is not offered.
