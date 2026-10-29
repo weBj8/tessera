@@ -1,0 +1,9 @@
+# The Rust toolchain Tessera builds with, everywhere: the module's no_std
+# crates are built with -Zbuild-std from this toolchain's rust-src, and the
+# release tarball vendors that standard library's dependencies, so another
+# rustc version fails to build it (dist/package.sh records it in
+# RUST-TOOLCHAIN). Change it on purpose, with the vendored crates.
+[toolchain]
+channel = "1.99.0"
+profile = "minimal"
+components = ["rust-src", "rustfmt", "clippy"]

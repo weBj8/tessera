@@ -37,7 +37,10 @@ the module is a kernel `BUG()`.
 
 ## Building
 
-User space, any Rust stable:
+The toolchain is pinned in `rust-toolchain.toml` (rustup installs it with
+`rust-src`, `rustfmt` and `clippy`): the module builds its standard library
+from that version's `rust-src`, and the release tarball vendors its
+dependencies. User space:
 
 ```sh
 cargo build --release -p tess-cli -p tesserad -p tess-tools
