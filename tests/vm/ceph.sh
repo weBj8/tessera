@@ -142,6 +142,12 @@ fs() {
 		for p in \$(ceph osd pool ls | grep -v '^\\.mgr\$'); do
 			ceph osd pool rm \$p \$p --yes-i-really-really-mean-it
 		done
+		# An MDS failed with its file system respawns and may never join
+		# again (it did, right after a boot): start it afresh, standby.
+		systemctl restart ceph-mds@ceph-1
+		up=
+		for i in \$(seq 60); do ceph mds stat | grep -q up:standby && up=1 && break; sleep 2; done
+		[ -n \"\$up\" ] || { echo '== the MDS on ceph-1 did not come up standby' >&2; ceph -s >&2; exit 1; }
 		ceph osd crush rm $name-root 2>/dev/null || true
 		ceph osd crush add-bucket $name-root root
 		$(for o in "${osds[@]}"; do
@@ -156,7 +162,9 @@ fs() {
 			ceph osd pool set \$p min_size 1
 		done
 		ceph fs new $name $name-meta $name-data
-		for i in \$(seq 60); do ceph fs status $name 2>/dev/null | grep -q active && break; sleep 2; done
+		up=
+		for i in \$(seq 60); do ceph mds stat | grep -q up:active && up=1 && break; sleep 2; done
+		[ -n \"\$up\" ] || { echo '== no MDS took $name up' >&2; ceph -s >&2; exit 1; }
 		for i in \$(seq 120); do ceph pg stat | grep -qE 'unknown|creating|peering|activating' || break; sleep 2; done
 		ceph -s"
 }
