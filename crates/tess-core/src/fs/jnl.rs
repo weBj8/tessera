@@ -61,8 +61,12 @@ pub struct Journal {
     pub found: Vec<(u64, u64, u32)>,
 }
 
-/// Blocks per write intent (§12.4a): 4 MiB of 64 KiB blocks.
-pub const INTENT_BLOCKS: u64 = 64;
+/// Blocks per write intent (§12.4a): 16 MiB of 64 KiB blocks. Random
+/// writes over a large file keep an intent of this size used every epoch
+/// (with 4 MiB ones, a sixth of them closed and were opened again every
+/// epoch, a log page and two flushes each on two copies); a recovery
+/// makes at most this much of a file agree per intent.
+pub const INTENT_BLOCKS: u64 = 256;
 /// Intents a group lists one by one; past that it lists inode 0.
 pub const MAX_INTENTS: usize = 1024;
 
