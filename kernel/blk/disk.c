@@ -174,7 +174,12 @@ static int nsd_rw(struct tess_sb *s, struct tess_member *m, u64 off,
 
 /*
  * Synchronous I/O on sector-aligned ranges of kernel memory (linear or
- * vmalloc), split into bios of at most BIO_MAX_VECS pages.
+ * vmalloc), split into bios of at most BIO_MAX_VECS pages. Writes are
+ * flagged as direct I/O's are (REQ_SYNC | REQ_IDLE): the caller waits for
+ * each, and REQ_SYNC alone counts as background writeback, which the
+ * block layer's writeback throttling (wbt) holds to a few in flight
+ * (NSD servers' writes waited in wbt_wait: two-copy writes at a third of
+ * the disks' rate).
  */
 int tess_bdev_rw(struct block_device *bdev, u64 off, void *buf, size_t len,
 		 bool write)
@@ -189,7 +194,8 @@ int tess_bdev_rw(struct block_device *bdev, u64 off, void *buf, size_t len,
 		int err;
 
 		bio = bio_alloc(bdev, BIO_MAX_VECS,
-				write ? REQ_OP_WRITE | REQ_SYNC : REQ_OP_READ,
+				write ? REQ_OP_WRITE | REQ_SYNC | REQ_IDLE
+				      : REQ_OP_READ,
 				GFP_NOIO);
 		bio->bi_iter.bi_sector = off >> SECTOR_SHIFT;
 		while (done < len) {
