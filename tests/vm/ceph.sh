@@ -119,20 +119,28 @@ EOF
 }
 
 osd() {
-	local v id fresh=0
+	local v id o fresh=0
 	[ "${1:-}" = --fresh ] && { fresh=1; shift; }
 	for v in "$@"; do
 		log "OSD on $v"
 		# --fresh: the OSD made again on a discarded disk, as a benchmark
 		# case's disks start (bench.sh): what an earlier run left there
-		# changes the speed of small writes on these zvols.
+		# changes the speed of small writes on these zvols. It keeps its
+		# id (osd.N on ceph-(N+1), as `create` made them and the cases
+		# name them): destroyed, not purged, and made with --osd-id.
 		if [ "$fresh" = 1 ]; then
-			id=$(vm "$v" "ceph-volume lvm list --format json 2>/dev/null" | python3 -c 'import json, sys; print(next(iter(json.load(sys.stdin)), ""))')
-			if [ -n "$id" ]; then
-				vm "$v" "systemctl stop ceph-osd@$id; ceph-volume lvm zap --destroy $(data_disk "$v") >/dev/null 2>&1"
-				vm ceph-1 "ceph osd purge $id --yes-i-really-mean-it >/dev/null 2>&1"
+			id=$((${v##*-} - 1))
+			# Whatever OSD the disk holds goes (another id: purged).
+			for o in $(vm "$v" "ceph-volume lvm list --format json 2>/dev/null" | python3 -c 'import json, sys; print(" ".join(json.load(sys.stdin)))'); do
+				vm "$v" "systemctl stop ceph-osd@$o; true"
+				[ "$o" = "$id" ] || vm ceph-1 "ceph osd down $o; ceph osd purge $o --yes-i-really-mean-it" >/dev/null 2>&1 || true
+			done
+			vm "$v" "systemctl stop ceph-osd@$id; ceph-volume lvm zap --destroy $(data_disk "$v") >/dev/null 2>&1; blkdiscard -f $(data_disk "$v") 2>/dev/null; true"
+			if vm ceph-1 "ceph osd ls" | grep -qx "$id"; then
+				vm ceph-1 "ceph osd down $id >/dev/null 2>&1; ceph osd destroy $id --yes-i-really-mean-it >/dev/null"
+				vm "$v" "ceph-volume lvm create --bluestore --osd-id $id --data $(data_disk "$v") >/dev/null"
+				continue
 			fi
-			vm "$v" "blkdiscard -f $(data_disk "$v") 2>/dev/null"
 		fi
 		vm "$v" "set -e
 			ceph-volume lvm list 2>/dev/null | grep -q 'osd id' && exit 0
