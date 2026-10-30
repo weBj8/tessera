@@ -471,6 +471,47 @@ impl Sim {
         }
         Ok(())
     }
+
+    /// Liveness: no new operations start, the running ones release their
+    /// pins; every message is then handled and every acquire ends (a
+    /// revoke waiting for another of its key, or for pins, must not wait
+    /// forever).
+    fn drain(&mut self) -> Result<(), String> {
+        let key = self.key;
+        for _ in 0..200_000 {
+            for n in self.nodes.values_mut() {
+                for th in n.threads.iter_mut() {
+                    if let Th::Holding { mode, r, .. } = *th {
+                        if key.is_range() {
+                            n.c.unpin_range(&key, mode, r);
+                        } else {
+                            n.c.unpin_mode(&key, mode);
+                        }
+                        *th = Th::Idle;
+                    }
+                }
+            }
+            if self.evs.is_empty() {
+                break;
+            }
+            let i = self.rng.below(self.evs.len());
+            let ev = self.evs.swap_remove(i);
+            self.deliver(ev);
+            self.check()?;
+        }
+        let stuck: Vec<String> = self
+            .nodes
+            .iter()
+            .flat_map(|(id, n)| n.ops.keys().map(move |op| format!("n{id} op{op}")))
+            .collect();
+        if !self.evs.is_empty() || !stuck.is_empty() {
+            return Err(format!(
+                "no progress: {} messages left, acquires {stuck:?}",
+                self.evs.len()
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn explore(key: TokenKey, ext: bool, fail: bool, seeds: u64) {
@@ -478,7 +519,7 @@ fn explore(key: TokenKey, ext: bool, fail: bool, seeds: u64) {
         let mut sim = Sim::new(key, seed, 3, 3);
         sim.ext = ext;
         sim.fail = fail;
-        if let Err(e) = sim.run(3000) {
+        if let Err(e) = sim.run(3000).and_then(|()| sim.drain()) {
             let tail: Vec<&String> = sim.log.iter().rev().take(150).collect();
             let mut s = String::new();
             for l in tail.into_iter().rev() {
