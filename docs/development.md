@@ -298,9 +298,12 @@ tests/vm/bench.sh tess1                                   # one case
 ```
 
 Results: `target/vm-logs/bench/results.txt` (one `CASE TEST VALUE UNIT`
-per line) and `results.md` (a table with tessera/XFS ratios).
-`BENCH_SIZE` (2G), `BENCH_TIME` (30 s) and `BENCH_FILES` (5000) size the
-tests. The disks are virtual disks on one host: compare cases with each
+per line, every run) and `results.md` (a table of each test's median,
+with tessera/XFS and tessera/CephFS ratios, and every test's lowest and
+highest run). Every case runs `BENCH_REPEAT` (3) times: one run on these
+VMs can be half or twice another, as every disk is a zvol of one ZFS
+pool. `BENCH_SIZE` (2G), `BENCH_TIME` (30 s) and `BENCH_FILES` (5000)
+size the tests. The disks are virtual disks on one host: compare cases with each
 other, not with hardware.
 
 Run the harness from a copy (`cp tests/vm/harness.sh tests/vm/run-x.sh`)

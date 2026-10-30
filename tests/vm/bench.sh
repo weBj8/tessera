@@ -18,6 +18,9 @@
 # BENCH_FILES (5000) the files of each metadata test. The tessera cases
 # run with the write cache (§8.6) at BENCH_WRITE_CACHE (64K; 0: off), as
 # CephFS's BlueStore defers small writes through its own log by default.
+# BENCH_REPEAT (3) runs of every case: the table shows each test's median
+# (results.txt has every run), as one run on these VMs can be half or
+# twice another (the host's ZFS pool behind every disk).
 # Every run first caps each VM's disks, link and CPUs (tests/vm/limits.sh;
 # BENCH_LIMITS=0 skips it), so that a VM is one node with its own
 # hardware instead of the whole host, and three nodes have three times as
@@ -34,6 +37,7 @@ SIZE=${BENCH_SIZE:-2G}
 SECS=${BENCH_TIME:-30}
 FILES=${BENCH_FILES:-5000}
 WRITE_CACHE=${BENCH_WRITE_CACHE:-64K}
+REPEAT=${BENCH_REPEAT:-3}
 M=/mnt/bench
 
 log() { echo "== $*" >&2; }
@@ -329,13 +333,15 @@ relimit() {
 
 table() {
 	python3 - "$OUT/results.txt" <<'PY'
-import sys
-rows, cases = {}, []
+import statistics, sys
+runs, cases = {}, []
 for line in open(sys.argv[1]):
     c, t, v, u = line.split()
     if c not in cases:
         cases.append(c)
-    rows.setdefault((t, u), {})[c] = float(v)
+    runs.setdefault((t, u), {}).setdefault(c, []).append(float(v))
+# The median of a case's runs (BENCH_REPEAT).
+rows = {k: {c: statistics.median(v) for c, v in r.items()} for k, r in runs.items()}
 # tess1/xfs: one node against XFS on the same (capped) disk. tess3/tess1:
 # three nodes against one; 3.00 is linear scaling (each node has its own
 # capped disk, link and CPUs, see limits.sh).
@@ -347,6 +353,12 @@ for (t, u), r in rows.items():
     cells = [f"{r[c]:.0f}" if c in r else "" for c in cases]
     cells += [f"{r[a] / r[b]:.2f}" if r.get(b) and a in r else "" for a, b in ratios]
     print(f"| {t} | {u} | " + " | ".join(cells) + " |")
+n = max(len(v) for r in runs.values() for v in r.values())
+print(f"\nMedians of up to {n} runs; every run, lowest-highest:\n")
+print("| test | " + " | ".join(cases) + " |")
+print("|---|" + "---|" * len(cases))
+for (t, u), r in runs.items():
+    print(f"| {t} | " + " | ".join(f"{min(r[c]):.0f}-{max(r[c]):.0f}" if c in r else "" for c in cases) + " |")
 PY
 }
 
@@ -372,7 +384,10 @@ for c in "${@:-xfs tess1 tess3}"; do
 			*) "$ROOT/tests/vm/limits.sh" apply >/dev/null ;;
 			esac
 		fi
-		"case_$k"
+		for ((i = 1; i <= REPEAT; i++)); do
+			log "$k: run $i/$REPEAT"
+			"case_$k"
+		done
 	done
 done
 {
