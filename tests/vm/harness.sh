@@ -1113,6 +1113,22 @@ chaos() {
 			vm "$victim" "pkill -f '$CHAOS_PROCS'; sleep 1
 				for i in 1 2 3 4 5; do grep -q ' $m tessera ' /proc/mounts || break; umount -l $m; sleep 1; done; true"
 		fi
+		# The victim's disk was declared down within seconds (its other
+		# copies stay up, §12.6): no survivor may keep retrying a write
+		# to it until the 30 s limit, holding its mount lock meanwhile
+		# (revokes then miss their deadline and expel it, c17).
+		case $act in
+		powercut | partition | pause)
+			for v in "${VMS[@]}"; do
+				[ "$v" = "$victim" ] && continue
+				if vm "$v" "dmesg | sed -n '/chaos round $r: $act $victim/,\$p' | grep 'tessera: disk $k: a copy did not take a write'"; then
+					log "FAIL: $v kept writing d$k after it was declared down"
+					logs
+					return 1
+				fi
+			done
+			;;
+		esac
 		# Other nodes the round expelled meanwhile (a revoke not answered
 		# in time): logged, mounted again with their workload, as an
 		# operator would. Their disks are repaired below.
