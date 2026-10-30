@@ -437,7 +437,8 @@ struct DiskInode {               // 1 KiB record: fixed part + tail
 - Records are fragments `kind, flags (CONT, LAST), tx, lsn, body` padded to 8 bytes; a record may span pages but never a commit group.
 - **Commit groups** are physical: `TxBegin`, one `BlockImage` per changed metadata unit (a block, or one inode subblock), `TxEnd{n}`. A group is valid only if its `TxEnd` is present and counts its records. An image names the unit's other copies.
 - Every group also lists the node's open **write intents** (§12.4a): `WriteIntent{ino, first, count}` records, ranges of file blocks with copies that writes of this node may have in flight.
-- A group without images is a **checkpoint**: replaying a journal whose newest group is a checkpoint applies nothing (§8.2). Only the newest group's intents count.
+- A **lazy** group (§8.6) starts with `ImagesFrom{lsn}`, the `TxBegin` of the oldest group whose images a replay applies with its own.
+- A full group without images is a **checkpoint**: replaying a journal whose newest group is a checkpoint applies no images (§8.2). Only the newest group's intents count.
 
 ---
 
@@ -479,7 +480,7 @@ Writes that follow each other to adjacent places on one disk, and on the disk of
 
 ### 8.4 Replay
 
-At mount, a node reads its slot's whole journal, finds the newest valid page (highest `(wrap, seq)`) and walks back to the first page of the group its `tail_lsn` names: that group, or an older one whose logged file data is not home yet (§8.6). If the journal table marks the slot `dirty`, it writes home, on every copy, the logged data of every complete group from there in order, then the block images of the newest group if it is complete, then flushes. Only the newest group's images can be unapplied (step 4 of §8.1 completes, and is flushed, before the next group is written; a block an older image names may hold something else since). Replay is idempotent.
+At mount, a node reads its slot's whole journal, finds the newest valid page (highest `(wrap, seq)`) and walks back to the first page of the group its `tail_lsn` names: that group, or an older one whose logged file data is not home yet (§8.6). If the journal table marks the slot `dirty`, it writes home, on every copy, the logged data of every complete group from there in order, then the block images of the newest complete group, and — if that group is lazy (§8.6) — of every complete group from the one it names on, in order; then it flushes. Only those groups' images can be unapplied (step 4 of §8.1 completes, and is flushed, before the next full group is written; a block an older image names may hold something else since). Replay is idempotent.
 
 Replay of another node's journal (recovery, §15.1) is the same procedure run by the recovering node on a private handle for that slot, followed by a checkpoint.
 
@@ -496,7 +497,8 @@ GPFS's highly available write cache (HAWC) makes small synchronous writes durabl
 - **Home.** Each piece's home write is queued as soon as it is logged and waits until a group holding it is durable (the fsync's commit, the periodic one, any other), so it never depends on the fsync that logged it getting on. It writes every copy that is not down (copies it misses are marked stale like any data write's, §12.7; the block's write intent stays open, §12.4a) and *retires* the piece. The page stays under writeback until then: it is neither written again nor dropped, so no read finds the old home contents.
 - **Retirement.** The first group written after a piece is retired flushes every disk with unflushed writes, then logs a `DataRetired` record for it. Replay writes, from the tail, the pieces of every complete group that no complete group retired, then the newest group's block images.
 - **Tail.** Every page names as `tail_lsn` the oldest group with a piece not retired, and the writer never overwrites that group's pages: a commit that needs them waits until pieces are home (`NeedDrain`). A checkpoint (rule 5 of §8.2) does not wait: the pieces it leaves in the replay are home before anyone else may write their blocks.
-- **Ordering.** A truncate or delete waits for the pages' writeback, so a piece is home before its block can be freed. A revoke of a file's range token writes the file back (waiting for its pieces to be home) and, if a retirement is not logged yet, commits, so a replay of this node's journal never writes a piece over another node's later write.
+- **Ordering.** A truncate or delete waits for the pages' writeback, so a piece is home before its block can be freed. A revoke of a file's range token writes the file back (waiting for its pieces to be home) and, if a retirement is not logged yet, checkpoints (a full group logs it), so a replay of this node's journal never writes a piece over another node's later write.
+- **Lazy groups.** With the write cache on, a commit for `fsync` (and `O_SYNC`, `dirsync`) is *lazy*: it does not flush the units the groups before it wrote home, nor the pieces retired since — only disks with file data writes no flush covers yet (ordered data, §8.2) — and its first record, `ImagesFrom`, names the oldest group since the last *full* one, whose images a replay applies with its own, in order. A random 4 KiB `fsync` on two copies then costs the file data flush and the journal flush, not a third flush for the previous group's inode and allocation units. The node counts, per disk, file data writes apart from the units it writes home and the pieces, and `fsync`/`syncfs` flush only for those. A group is full (step 3 of §8.1; it logs the retirements) when it is the periodic commit, a checkpoint, the first after a mount, when it or the previous group frees blocks (a replay must not write an image over a block reused since), after writes the node queued outside a commit (heals, resyncs, descriptors: they are counted like the units), or when the lazy groups would hold more than a quarter of the journal. Every page's `tail_lsn` names the oldest group the replay needs, so the writer keeps the lazy groups' pages like those of pieces not home.
 
 ---
 
@@ -693,7 +695,7 @@ writeback (writepages):
 ```
 
 - A block written only in part maps a new block zeroed first; bytes past EOF are zeroed in the bounce buffer, never in the folio.
-- `fsync` writes back the file's dirty range, waits, flushes every disk with writes no flush covers yet (the data of a pure overwrite is on disks no commit writes), and commits the journal. `syncfs` flushes the same way.
+- `fsync` writes back the file's dirty range, waits, flushes every disk with file data writes no flush covers yet (the data of a pure overwrite is on disks no commit writes; not the units commits wrote home, nor the write cache's pieces, which the journal holds, §8.6), and commits the journal. `syncfs` flushes the same way.
 - Size and mtime reach the inode through `write_inode` while the node holds `Range` in `XW`.
 
 ### 11.5 Prefetch
@@ -1276,7 +1278,7 @@ A release passes every step, the xfstests quick group, chaos three runs in a row
 - **Mirror groups** (a disk made of 2–3 NSDs with identical contents, resynchronised chunk by chunk): replaced by GPFS block copies, which replicate per block and per file, place copies by failure group and repair only what missed updates.
 - **A metadata server**: one node on every metadata path is a bottleneck and a failure point; GPFS shows shared-disk metadata with tokens works.
 - **FUSE**: the client must own the page cache to honour tokens (§1.4).
-- **Logical journal records with per-block log sequence numbers per node**: physical images per commit group are simpler and idempotent; a node checkpoints before giving up a token, so only its newest group is ever replayed.
+- **Logical journal records with per-block log sequence numbers per node**: physical images per commit group are simpler and idempotent; a node checkpoints before giving up a token, so only its own groups since the last full one are ever replayed.
 - **Per-block "recent writers" trailers and token-with-data hand-off**: needed only with logical records; physical commits plus checkpoints make them unnecessary.
 - **Metanodes and data shipping**: GPFS's metanode collects size and time updates of a file many nodes write; Tessera's writers publish them only growing, so no node is needed for it. Data shipping (one node does the I/O of many) is not needed with every node attached to every disk through its NSD server.
 - **A separate allocation manager and quota manager**: region tokens and quota shares under tokens give the same freedom from conflicts without another role to fail over.

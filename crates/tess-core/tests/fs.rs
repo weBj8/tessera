@@ -95,7 +95,7 @@ impl Disks {
                 }
                 None
             }
-            IoReq::Flush { .. } | IoReq::FlushData => None,
+            IoReq::Flush { .. } | IoReq::FlushData | IoReq::FlushFiles => None,
         }
     }
 
@@ -4414,6 +4414,130 @@ fn commit_writes_with_copies_merge_and_report_every_owner() {
     }
 }
 
+/// The I/O a commit queued.
+fn take_ios(fs: &mut Fs) -> Vec<IoReq> {
+    let mut ios = Vec::new();
+    while let Some(io) = fs.pop_io() {
+        ios.push(io);
+    }
+    ios
+}
+
+/// Run a commit's I/O up to its journal flush, not its home writes (lost
+/// in the disk cache by a power cut).
+fn run_journal_only(d: &mut Disks, ios: Vec<IoReq>) {
+    let after = ios
+        .iter()
+        .rposition(|r| matches!(r, IoReq::Flush { .. }))
+        .unwrap()
+        + 1;
+    for io in ios.into_iter().take(after) {
+        assert!(d.exec(io).is_none());
+    }
+}
+
+/// Lazy commits (with the write cache, §8.6): a group flushes only the
+/// file data (`FlushFiles`), its units go home unflushed and stay in the
+/// replay until a full group, which flushes every disk first. A crash
+/// replays the images of every group since the last full one, in order;
+/// a group freeing blocks is full, and so is the next.
+#[test]
+fn lazy_groups_replay_every_image_since_the_last_full_one() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    fs.set_lazy_home(true);
+    let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG).unwrap();
+    write_file(&mut fs, &mut d, f, &[5u8; 1000]);
+    // The first group after the mount is full.
+    fs.sync().unwrap();
+    let ios = take_ios(&mut fs);
+    assert!(matches!(ios.first(), Some(IoReq::FlushData)), "{ios:?}");
+    for io in ios {
+        assert!(d.exec(io).is_none());
+    }
+    // The first changes after a mount fill much of this small journal:
+    // a checkpoint, then lazy groups.
+    create(&mut fs, &mut d, ROOT, "w", mode::S_IFREG).unwrap();
+    sync(&mut fs, &mut d);
+    fs.checkpoint().unwrap();
+    d.pump(&mut fs);
+    // Two lazy groups whose home writes are lost.
+    for name in ["a", "b"] {
+        create(&mut fs, &mut d, ROOT, name, mode::S_IFREG).unwrap();
+        fs.sync().unwrap();
+        let ios = take_ios(&mut fs);
+        assert!(matches!(ios.first(), Some(IoReq::FlushFiles)), "{ios:?}");
+        assert!(!ios.iter().any(|r| matches!(r, IoReq::FlushData)));
+        run_journal_only(&mut d, ios);
+    }
+    let mut fs2 = d.mount(id, 0);
+    for name in [&b"f"[..], b"a", b"b"] {
+        assert!(
+            drive(&mut fs2, &mut d, |x| x.lookup(ROOT, name))
+                .unwrap()
+                .is_some(),
+            "{}",
+            String::from_utf8_lossy(name)
+        );
+    }
+    let r = drive(&mut fs2, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.problems.is_empty(), "{:?}", r.problems);
+    drop(fs2);
+
+    // A checkpoint is full: the lazy groups' home disks flushed first.
+    let mut fs = d.mount(id, 0);
+    fs.set_lazy_home(true);
+    sync(&mut fs, &mut d);
+    create(&mut fs, &mut d, ROOT, "c", mode::S_IFREG).unwrap();
+    sync(&mut fs, &mut d);
+    fs.checkpoint().unwrap();
+    let ios = take_ios(&mut fs);
+    assert!(matches!(ios.first(), Some(IoReq::Flush { .. })), "{ios:?}");
+    for io in ios {
+        assert!(d.exec(io).is_none());
+    }
+    // Freeing blocks: full, and the group after it too.
+    let g = create(&mut fs, &mut d, ROOT, "g", mode::S_IFREG).unwrap();
+    let bs = fs.block_size() as usize;
+    write_file(&mut fs, &mut d, g, &vec![6u8; 4 * bs]);
+    sync(&mut fs, &mut d);
+    drive(&mut fs, &mut d, |x| x.unlink(ROOT, b"g", false, now())).unwrap();
+    // The last close: its blocks freed.
+    drive(&mut fs, &mut d, |x| x.free_inode(g)).unwrap();
+    for name in ["h", "i"] {
+        fs.sync().unwrap();
+        let ios = take_ios(&mut fs);
+        assert!(
+            matches!(ios.first(), Some(IoReq::FlushData)),
+            "{name}: {ios:?}"
+        );
+        for io in ios {
+            assert!(d.exec(io).is_none());
+        }
+        create(&mut fs, &mut d, ROOT, name, mode::S_IFREG).unwrap();
+    }
+    fs.sync().unwrap();
+    let ios = take_ios(&mut fs);
+    assert!(matches!(ios.first(), Some(IoReq::FlushFiles)), "{ios:?}");
+    run_journal_only(&mut d, ios);
+    let mut fs2 = d.mount(id, 0);
+    for name in [&b"a"[..], b"c", b"h", b"i"] {
+        assert!(
+            drive(&mut fs2, &mut d, |x| x.lookup(ROOT, name))
+                .unwrap()
+                .is_some()
+        );
+    }
+    assert!(
+        drive(&mut fs2, &mut d, |x| x.lookup(ROOT, b"g"))
+            .unwrap()
+            .is_none()
+    );
+    let r = drive(&mut fs2, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.problems.is_empty(), "{:?}", r.problems);
+}
+
 /// A commit group with block images first makes the data the embedder
 /// wrote durable on every disk (`FlushData`, ordered data §8.2): its
 /// pointers and `written` marks never reach the journal before the data
@@ -4485,9 +4609,15 @@ fn disk_bytes(d: &Disks, loc: Loc, len: usize) -> Vec<u8> {
 /// newest group's block images are applied.
 #[test]
 fn logged_data_is_replayed_after_a_crash() {
+    logged_data_replay(false);
+    logged_data_replay(true);
+}
+
+fn logged_data_replay(lazy: bool) {
     let mut d = Disks::new(&[64 * MB, 64 * MB]);
     let id = d.mkfs_meta(1, &[0, 0], 0, 2, 2);
     let mut fs = d.mount(id, 0);
+    fs.set_lazy_home(lazy);
     let bs = fs.block_size() as usize;
     let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG).unwrap();
     write_file(&mut fs, &mut d, f, &vec![1u8; 4 * bs]);
@@ -4535,9 +4665,15 @@ fn logged_data_is_replayed_after_a_crash() {
 /// (`NeedDrain`) until the piece is home, then goes on.
 #[test]
 fn the_journal_keeps_the_pages_of_data_not_home() {
+    journal_keeps_pages(false);
+    journal_keeps_pages(true);
+}
+
+fn journal_keeps_pages(lazy: bool) {
     let mut d = Disks::new(&[64 * MB]);
     let id = d.mkfs(1);
     let mut fs = d.mount(id, 0);
+    fs.set_lazy_home(lazy);
     let bs = fs.block_size() as usize;
     let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG).unwrap();
     write_file(&mut fs, &mut d, f, &vec![1u8; bs]);
@@ -4580,9 +4716,15 @@ fn the_journal_keeps_the_pages_of_data_not_home() {
 /// home.
 #[test]
 fn retired_pieces_leave_the_replay() {
+    retired_pieces(false);
+    retired_pieces(true);
+}
+
+fn retired_pieces(lazy: bool) {
     let mut d = Disks::new(&[64 * MB]);
     let id = d.mkfs(1);
     let mut fs = d.mount(id, 0);
+    fs.set_lazy_home(lazy);
     let bs = fs.block_size() as usize;
     let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG).unwrap();
     write_file(&mut fs, &mut d, f, &vec![1u8; 2 * bs]);
@@ -4612,8 +4754,14 @@ fn retired_pieces_leave_the_replay() {
         data: vec![9u8; 4096],
         alt: tess_core::fs::cache::Alts::NONE,
     });
-    // The next group flushes every disk, then logs the retirement.
+    // The next group flushes every disk, then logs the retirement; a
+    // lazy one does not (§8.6), a checkpoint (a full group) does.
     fs.sync().unwrap();
+    if lazy {
+        assert!(fs.pop_io().is_none());
+        assert!(fs.data_in_log());
+        fs.checkpoint().unwrap();
+    }
     let mut ios = Vec::new();
     while let Some(io) = fs.pop_io() {
         ios.push(io);

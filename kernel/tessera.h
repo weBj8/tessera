@@ -211,6 +211,10 @@ struct tess_disk {
 	 * rule 2; a write is durable only once a flush issued after it
 	 * completes). */
 	atomic64_t written, flushed;
+	/* The same for file data writes only: not the units the core wrote
+	 * home, nor the write cache's pieces (both in the journal, §8.6).
+	 * fsync and lazy commit groups flush what is ahead of these. */
+	atomic64_t fwritten, fflushed;
 	/* Bytes written since the last background flush was queued; once
 	 * TESS_FLUSH_AHEAD are, one is (`flushing` while it runs), so a
 	 * disk's volatile cache never holds much that an fsync or a commit
@@ -595,6 +599,9 @@ int tess_disks_grow(struct tess_sb *s);
 void tess_disks_close(struct tess_sb *s);
 int tess_loc_rw(struct tess_sb *s, const struct tess_loc *l, void *buf,
 		size_t len, bool write);
+/* A write cache piece written home (§8.6). */
+int tess_loc_write_piece(struct tess_sb *s, const struct tess_loc *l,
+			 void *buf, size_t len);
 
 /* The same copies `delta` bytes further on (inside their block). */
 static inline void tess_loc_shift(struct tess_loc *l, u64 delta)
@@ -609,9 +616,15 @@ static inline void tess_loc_shift(struct tess_loc *l, u64 delta)
 
 int tess_disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf, size_t len,
 		 bool write);
+/* What a write is, for the flushes that must cover it (§8.6). */
+enum tess_wcls { TESS_W_FILE, TESS_W_META, TESS_W_PIECE };
+int tess_disk_rw_cls(struct tess_sb *s, u32 disk, u64 off, void *buf,
+		     size_t len, bool write, enum tess_wcls cls);
 int tess_disk_flush(struct tess_sb *s, u32 disk);
 /* Flush every disk with writes that no completed flush covers yet. */
 int tess_disks_flush(struct tess_sb *s);
+/* The same for file data writes only (TESS_W_FILE). */
+int tess_disks_flush_files(struct tess_sb *s);
 /* Data writes in flight, for write intents (§12.4a). */
 static inline u32 tess_wr_begin(struct tess_sb *s)
 {

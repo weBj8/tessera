@@ -621,6 +621,7 @@ fn sample_records() -> Vec<(u8, Vec<u8>)> {
             data: &[0x5a; 4096],
         },
         LogRecord::DataRetired { id: 9 },
+        LogRecord::ImagesFrom { lsn: 77 },
         LogRecord::WriteIntent {
             ino: 90,
             first: 128,
@@ -652,7 +653,7 @@ fn sample_records() -> Vec<(u8, Vec<u8>)> {
 
 #[test]
 fn journal_records_roundtrip() {
-    assert_eq!(sample_records().len(), 26);
+    assert_eq!(sample_records().len(), 27);
 }
 
 /// Write records into pages with fragmentation, parse back, reassemble.

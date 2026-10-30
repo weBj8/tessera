@@ -243,6 +243,12 @@
 #define TESS_IO_FLUSH_DATA 6
 
 /**
+ * Flush every disk with file data writes no flush covers yet, not the
+ * units written home nor the write cache's pieces ([`IoReq::FlushFiles`]).
+ */
+#define TESS_IO_FLUSH_FILES 7
+
+/**
  * `chattr` flags in `tess_attr.flags` / `tess_setattr.flags`.
  */
 #define TESS_IFL_IMMUTABLE (1 << 2)

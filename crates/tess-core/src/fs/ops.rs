@@ -56,6 +56,11 @@ pub enum IoReq {
     /// disk: file data it wrote outside this queue too (ordered data,
     /// §8.2). A commit group with block images starts with it.
     FlushData,
+    /// Make the file data the embedder wrote outside this queue durable,
+    /// on every disk: not the units it wrote home for this queue, nor the
+    /// pieces of the write cache (both are in the journal). A lazy commit
+    /// group with block images starts with it (§8.6).
+    FlushFiles,
 }
 
 /// Metadata blocks of one inode a repair step does at most (§18.2).
@@ -208,6 +213,13 @@ pub struct Fs {
     pub(super) cache: Cache,
     pub(super) alloc: AllocState,
     jnl: Option<Journal>,
+    /// Lazy commits (§8.6): [`Fs::set_lazy_home`].
+    lazy_home: bool,
+    /// Writes queued outside a commit (heals, symlink data, resyncs,
+    /// descriptors): the embedder may count them with the units a commit
+    /// writes home, which a lazy group does not flush, so the next group
+    /// is full (§8.6).
+    foreign: bool,
     queue: VecDeque<IoReq>,
     /// Bytes of the reads in `queue` (`reads_backlog_full` asked for a
     /// sum over the queue on every call: an eighth of fsck's time).
@@ -364,6 +376,8 @@ impl Fs {
             cache: Cache::new(cache_bytes),
             alloc: AllocState::default(),
             jnl: None,
+            lazy_home: false,
+            foreign: false,
             queue: VecDeque::new(),
             queued_reads: 0,
             io_owner: alloc::collections::BTreeMap::new(),
@@ -422,6 +436,7 @@ impl Fs {
     /// Queue writes of the embedder's after those already queued (labels
     /// of an added disk).
     pub fn queue_io(&mut self, ios: impl IntoIterator<Item = IoReq>) {
+        self.foreign = true;
         self.queue.extend(ios);
     }
 
@@ -1238,6 +1253,7 @@ impl Fs {
             Some(j) => j,
             None => Journal::new(slot, blocks, geo),
         };
+        j.set_lazy(self.lazy_home);
         let r = j.scan(geo, &mut self.cache, entry.state == SlotState::Dirty);
         let owners = core::mem::take(&mut j.replay_owners);
         self.jnl = Some(j);
@@ -1297,6 +1313,7 @@ impl Fs {
     fn queue_heals(&mut self) {
         for (loc, data) in core::mem::take(&mut self.cache.heal) {
             self.heals += 1;
+            self.foreign = true;
             self.queue.push_back(IoReq::Write {
                 loc,
                 data,
@@ -1480,6 +1497,7 @@ impl Fs {
                     });
                 }
                 for (loc, alt, data) in eff.data {
+                    self.foreign = true;
                     self.queue.push_back(IoReq::Write { loc, data, alt });
                 }
                 self.alloc.quarantine(&eff.freed);
@@ -2751,6 +2769,7 @@ impl Fs {
         }
         self.intent.found = found.len() as u64;
         self.intent.resyncs = r.len() as u64;
+        self.foreign |= !r.is_empty();
         self.queue.extend(r);
         for &(ino, _, _) in &found {
             for d in &down {
@@ -3212,7 +3231,7 @@ impl Fs {
 
     /// Commit all dirty metadata through the journal and write it home.
     pub fn sync(&mut self) -> Result<(), FsError> {
-        if let Some(ios) = self.commit_build()? {
+        if let Some(ios) = self.commit_build(false)? {
             self.queue.extend(ios);
             self.cache.mark_all_clean();
             let freed = self.alloc.release_quarantine();
@@ -3231,7 +3250,7 @@ impl Fs {
     /// commit.
     pub fn sync_begin(&mut self) -> Result<Option<CommitIo>, FsError> {
         let lsn = self.jnl.as_ref().map_or(0, Journal::next_seq);
-        let Some(ios) = self.commit_build()? else {
+        let Some(ios) = self.commit_build(true)? else {
             return Ok(None);
         };
         // The pieces it logs are home only after its I/O (§8.6).
@@ -3366,8 +3385,10 @@ impl Fs {
     }
 
     /// The I/O of a commit of every dirty unit (`None`: nothing dirty);
-    /// the caller marks the units clean and releases the quarantine.
-    fn commit_build(&mut self) -> Result<Option<Vec<IoReq>>, FsError> {
+    /// the caller marks the units clean and releases the quarantine. A
+    /// `full` group flushes every disk first and logs the retirements
+    /// (the periodic commit), else it may be lazy (§8.6).
+    fn commit_build(&mut self, full: bool) -> Result<Option<Vec<IoReq>>, FsError> {
         self.no_open_commit()?;
         if self.failed {
             return Err(FsError::Io);
@@ -3387,10 +3408,11 @@ impl Fs {
         if !self.alloc.down.is_empty() || !self.miss.pending.is_empty() {
             self.miss_commit()?;
         }
+        // Retirements alone: logged by a full group (a lazy one would not).
         let staged = self
             .jnl
             .as_ref()
-            .is_some_and(|j| j.has_staged() || j.retired_unlogged());
+            .is_some_and(|j| j.has_staged() || (j.retired_unlogged() && (full || !self.lazy_home)));
         if self.cache.dirty_bytes() == 0 && !staged {
             return Ok(None);
         }
@@ -3398,7 +3420,10 @@ impl Fs {
         let j = self.jnl.as_mut().ok_or(FsError::Stale)?;
         let dirty = self.cache.dirty_bytes() as u64;
         self.cache.seal_dirty();
-        let ios = j.commit(geo, self.cache.dirty())?;
+        let frees = self.alloc.n_quarantined() > 0;
+        let full = full || self.foreign;
+        let (ios, _) = j.commit_as(geo, self.cache.dirty(), full, frees)?;
+        self.foreign = false;
         self.commits += 1;
         self.commit_bytes += dirty;
         Ok(Some(ios))
@@ -3411,6 +3436,15 @@ impl Fs {
     /// device paths by the admin).
     pub fn set_any_member(&mut self, on: bool) {
         self.any_member = on;
+    }
+
+    /// Commits may leave their units' home writes unflushed until the
+    /// next full group (with the write cache, §8.6).
+    pub fn set_lazy_home(&mut self, on: bool) {
+        self.lazy_home = on;
+        if let Some(j) = self.jnl.as_mut() {
+            j.set_lazy(on);
+        }
     }
 
     pub fn set_locking(&mut self, on: bool) {
@@ -3971,6 +4005,7 @@ impl Fs {
                     .forget_range(*i, d.data_start, DESC_SLOT_B + DESC_BLOCK_SIZE as u64);
             }
         }
+        self.foreign = true;
         self.queue.extend(ios);
         self.desc_active = active;
         self.desc = Some(Box::new(desc));

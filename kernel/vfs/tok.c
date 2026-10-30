@@ -704,6 +704,9 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 		 * writes them over its data (§8.6). */
 		if (!err && tess_fs_data_in_log(s->fs))
 			err = TESS_RUN(s, tess_fs_sync(s->fs));
+		/* A lazy commit does not log them (§8.6): a full group. */
+		if (!err && tess_fs_data_in_log(s->fs))
+			err = TESS_RUN(s, tess_fs_checkpoint(s->fs));
 	}
 	if (err)
 		/* The token is given up anyway: holding it would block the

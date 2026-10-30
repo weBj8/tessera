@@ -305,16 +305,17 @@ static void reopen_member(struct tess_sb *s, struct tess_disk *d, u32 i)
  * number with a member selector (labels) addresses one member only.
  */
 static int disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf,
-		   size_t len, bool write);
+		   size_t len, bool write, enum tess_wcls cls);
 static int disk_write(struct tess_sb *s, struct tess_disk *d, u64 off,
 		      void *buf, size_t len);
 
-/* Counted I/O on a logical disk (§21.1); see disk_rw. */
-int tess_disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf, size_t len,
-		 bool write)
+/* Counted I/O on a logical disk (§21.1); see disk_rw. A write is of
+ * class `cls` (what flushes must cover it). */
+int tess_disk_rw_cls(struct tess_sb *s, u32 disk, u64 off, void *buf,
+		     size_t len, bool write, enum tess_wcls cls)
 {
 	u64 t0 = ktime_get_ns();
-	int err = disk_rw(s, disk, off, buf, len, write);
+	int err = disk_rw(s, disk, off, buf, len, write, cls);
 
 	atomic64_add(ktime_get_ns() - t0, &s->cnt.io_ns);
 	if (err) {
@@ -327,6 +328,12 @@ int tess_disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf, size_t len,
 		atomic64_add(len, &s->cnt.read_bytes);
 	}
 	return err;
+}
+
+int tess_disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf, size_t len,
+		 bool write)
+{
+	return tess_disk_rw_cls(s, disk, off, buf, len, write, TESS_W_FILE);
 }
 
 static void disk_flush_work(struct work_struct *w)
@@ -347,8 +354,11 @@ static void disk_flush_init(struct tess_sb *s, struct tess_disk *d)
 
 /* A write of `len` bytes completed on `d`: count it, and queue a
  * background flush every TESS_FLUSH_AHEAD bytes. */
-static void disk_written(struct tess_disk *d, size_t len)
+static void disk_written(struct tess_disk *d, size_t len, enum tess_wcls cls)
 {
+	/* File data first: a flush that sees `written` counted sees it. */
+	if (cls == TESS_W_FILE)
+		atomic64_inc(&d->fwritten);
 	atomic64_inc(&d->written);
 	if (atomic64_add_return(len, &d->ahead) >= TESS_FLUSH_AHEAD &&
 	    !test_and_set_bit(0, &d->flushing)) {
@@ -358,7 +368,7 @@ static void disk_written(struct tess_disk *d, size_t len)
 }
 
 static int disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf,
-		   size_t len, bool write)
+		   size_t len, bool write, enum tess_wcls cls)
 {
 	struct tess_disk *d;
 	int sel, err, first_err = -EIO;
@@ -386,7 +396,7 @@ static int disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf,
 	if (write) {
 		err = disk_write(s, d, off, buf, len);
 		if (!err)
-			disk_written(d, len);
+			disk_written(d, len, cls);
 		return err;
 	}
 	for (i = 0; i < n; i++) {
@@ -826,13 +836,15 @@ struct rw_arg {
 	void *buf;
 	size_t len;
 	bool write;
+	enum tess_wcls cls;	/* of a write; TESS_W_FILE (0) by default */
 };
 
 static int rw_one(struct tess_sb *s, u32 disk, u64 off, void *arg)
 {
 	struct rw_arg *a = arg;
 
-	return tess_disk_rw(s, disk, off, a->buf, a->len, a->write);
+	return tess_disk_rw_cls(s, disk, off, a->buf, a->len, a->write,
+				a->cls);
 }
 
 /*
@@ -939,10 +951,11 @@ static void compare_copies(struct tess_sb *s, const struct tess_io *io,
  * a run of `len / block size` blocks that follow each other in the file
  * and on every copy's disk (writeback merges them into one I/O).
  */
-int tess_loc_rw(struct tess_sb *s, const struct tess_loc *l, void *buf,
-		size_t len, bool write)
+static int loc_rw(struct tess_sb *s, const struct tess_loc *l, void *buf,
+		  size_t len, bool write, enum tess_wcls cls)
 {
-	struct rw_arg a = { .buf = buf, .len = len, .write = write };
+	struct rw_arg a = { .buf = buf, .len = len, .write = write,
+			    .cls = cls };
 	u64 bs = s->block_size, b, nb = max_t(u64, 1, len / bs);
 	u32 missed = 0;
 	int err, i;
@@ -968,6 +981,18 @@ int tess_loc_rw(struct tess_sb *s, const struct tess_loc *l, void *buf,
 	}
 	tess_unlock(s);
 	return err;
+}
+
+int tess_loc_rw(struct tess_sb *s, const struct tess_loc *l, void *buf,
+		size_t len, bool write)
+{
+	return loc_rw(s, l, buf, len, write, TESS_W_FILE);
+}
+
+int tess_loc_write_piece(struct tess_sb *s, const struct tess_loc *l,
+			 void *buf, size_t len)
+{
+	return loc_rw(s, l, buf, len, true, TESS_W_PIECE);
 }
 
 static int disk_zero(struct tess_sb *s, u32 disk, u64 off, u64 len);
@@ -1054,18 +1079,22 @@ static int disk_flush(struct tess_sb *s, u32 disk);
 int tess_disk_flush(struct tess_sb *s, u32 disk)
 {
 	struct tess_disk *d = get_disk(s, tess_split_disk(disk, &(int){ 0 }));
-	s64 w, f;
+	s64 w, fw, f;
 	int err;
 
 	if (!d)
 		return -ENODEV;
 	/* What completed before the flush is issued is what it covers. */
+	fw = atomic64_read(&d->fwritten);
 	w = atomic64_read(&d->written);
 	err = disk_flush(s, disk);
 	if (err)
 		return err;
 	f = atomic64_read(&d->flushed);
 	while (f < w && !atomic64_try_cmpxchg(&d->flushed, &f, w))
+		;
+	f = atomic64_read(&d->fflushed);
+	while (f < fw && !atomic64_try_cmpxchg(&d->fflushed, &f, fw))
 		;
 	return 0;
 }
@@ -1079,6 +1108,20 @@ int tess_disks_flush(struct tess_sb *s)
 		struct tess_disk *d = get_disk(s, i);
 
 		if (d && atomic64_read(&d->written) > atomic64_read(&d->flushed))
+			err = tess_disk_flush(s, i);
+	}
+	return err;
+}
+
+int tess_disks_flush_files(struct tess_sb *s)
+{
+	u32 i, n = smp_load_acquire(&s->n_disks);
+	int err = 0;
+
+	for (i = 1; !err && i <= n; i++) {
+		struct tess_disk *d = get_disk(s, i);
+
+		if (d && atomic64_read(&d->fwritten) > atomic64_read(&d->fflushed))
 			err = tess_disk_flush(s, i);
 	}
 	return err;
@@ -1194,7 +1237,7 @@ int tess_commit_run(struct tess_sb *s, struct tess_commit *c)
 		switch (io.kind) {
 		case TESS_IO_WRITE: {
 			struct rw_arg a = { .buf = (void *)io.data, .len = io.len,
-					    .write = true };
+					    .write = true, .cls = TESS_W_META };
 			u32 missed;
 
 			e = copies_io(s, io.disk, io.off, io.alt, true, rw_one,
@@ -1211,6 +1254,9 @@ int tess_commit_run(struct tess_sb *s, struct tess_commit *c)
 			break;
 		case TESS_IO_FLUSH_DATA:
 			e = tess_disks_flush(s);
+			break;
+		case TESS_IO_FLUSH_FILES:
+			e = tess_disks_flush_files(s);
 			break;
 		default:
 			e = -EINVAL;
@@ -1265,7 +1311,7 @@ int tess_drain(struct tess_sb *s)
 		}
 		case TESS_IO_WRITE: {
 			struct rw_arg a = { .buf = (void *)io.data, .len = io.len,
-					    .write = true };
+					    .write = true, .cls = TESS_W_META };
 			u32 missed;
 
 			e = copies_io(s, io.disk, io.off, io.alt, true, rw_one,
@@ -1292,6 +1338,9 @@ int tess_drain(struct tess_sb *s)
 			break;
 		case TESS_IO_FLUSH_DATA:
 			e = tess_disks_flush(s);
+			break;
+		case TESS_IO_FLUSH_FILES:
+			e = tess_disks_flush_files(s);
 			break;
 		case TESS_IO_COPY: {
 			/* Copy-on-write of a block shared with a snapshot. */

@@ -299,6 +299,9 @@ pub mod kind {
     pub const DATA_IMAGE: u8 = 73;
     /// A logged piece is home: replay skips it (§8.6).
     pub const DATA_RETIRED: u8 = 74;
+    /// A lazy group: a replay applies the images of every group from
+    /// the one named on (§8.6).
+    pub const IMAGES_FROM: u8 = 75;
     pub const ORPHAN_ADD: u8 = 80;
     pub const ORPHAN_DEL: u8 = 81;
     pub const CHECKPOINT: u8 = 90;
@@ -447,6 +450,13 @@ pub enum LogRecord<'a> {
     /// not down) and flushed: a replay skips it (§8.6).
     DataRetired {
         id: u64,
+    },
+    /// The group's units are home but not flushed before the next full
+    /// group, nor are those of the groups since the one starting at `lsn`
+    /// (its `TxBegin`): a replay applies the images of every complete
+    /// group from that one on, in order (§8.6). First after `TxBegin`.
+    ImagesFrom {
+        lsn: u64,
     },
     /// Blocks `first..first + count` of `ino` (inode 0: every file) may
     /// have writes in flight to their copies (§12.4a).
@@ -766,6 +776,7 @@ impl<'a> LogRecord<'a> {
                 }
             }
             DATA_RETIRED => Self::DataRetired { id: r.u64()? },
+            IMAGES_FROM => Self::ImagesFrom { lsn: r.u64()? },
             DATA_IMAGE => {
                 let id = r.u64()?;
                 let addr = r.get()?;
@@ -842,6 +853,7 @@ impl<'a> LogRecord<'a> {
             Self::BlockImageCopies { .. } => BLOCK_IMAGE_COPIES,
             Self::DataImage { .. } => DATA_IMAGE,
             Self::DataRetired { .. } => DATA_RETIRED,
+            Self::ImagesFrom { .. } => IMAGES_FROM,
             Self::WriteIntent { .. } => WRITE_INTENT,
             Self::OrphanAdd { .. } => ORPHAN_ADD,
             Self::OrphanDel { .. } => ORPHAN_DEL,
@@ -872,7 +884,7 @@ impl<'a> LogRecord<'a> {
             Self::BlockImage { image, .. } => 24 + image.len(),
             Self::BlockImageCopies { image, .. } => 48 + image.len(),
             Self::DataImage { data, .. } => 72 + data.len(),
-            Self::DataRetired { .. } => 8,
+            Self::DataRetired { .. } | Self::ImagesFrom { .. } => 8,
             Self::WriteIntent { .. } => 24,
             Self::OrphanAdd { .. } | Self::OrphanDel { .. } => 16,
             Self::Checkpoint { .. } => 16,
@@ -1095,6 +1107,7 @@ impl<'a> LogRecord<'a> {
                 w.bytes(image)?;
             }
             Self::DataRetired { id } => w.u64(*id)?,
+            Self::ImagesFrom { lsn } => w.u64(*lsn)?,
             Self::DataImage {
                 id,
                 addr,

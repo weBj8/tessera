@@ -1344,7 +1344,7 @@ static void tess_piece_home(struct work_struct *w)
 	if (r < 0)
 		err = r;	/* the mount failed: the replay writes it */
 	else
-		err = tess_loc_rw(s, &p->loc, p->buf, p->len, true);
+		err = tess_loc_write_piece(s, &p->loc, p->buf, p->len);
 	tess_wr_end(s, p->ep);
 	tess_lock(s);
 	if (err && r > 0) {
@@ -1572,8 +1572,9 @@ int tess_fsync(struct file *file, loff_t start, loff_t end,
 	if (err)
 		return err;
 	/* The data written is durable, whatever the commit carries (a pure
-	 * overwrite changes no pointer, §8.2). */
-	err = tess_disks_flush(s);
+	 * overwrite changes no pointer, §8.2); not the pieces, nor the units
+	 * written home, which the journal holds (§8.6). */
+	err = tess_disks_flush_files(s);
 	if (err)
 		return err;
 	if (np) {

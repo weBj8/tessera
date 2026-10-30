@@ -85,6 +85,9 @@ pub const TESS_IO_FLUSH: u32 = 4;
 pub const TESS_IO_COPY: u32 = 5;
 /// Flush every disk with writes no flush covers yet ([`IoReq::FlushData`]).
 pub const TESS_IO_FLUSH_DATA: u32 = 6;
+/// Flush every disk with file data writes no flush covers yet, not the
+/// units written home nor the write cache's pieces ([`IoReq::FlushFiles`]).
+pub const TESS_IO_FLUSH_FILES: u32 = 7;
 
 /// Metadata cache size per mount.
 const CACHE_BYTES: usize = 64 << 20;
@@ -551,7 +554,10 @@ fn push_down(f: &mut tess_fs) {
         }
     }
     let (n, m) = (f.prep.data_copies, f.prep.meta_copies);
+    // With the write cache, commits are lazy too (§8.6).
+    let lazy = f.prep.write_cache > 0 && !f.recovery;
     if let Some(x) = f.fs.as_mut() {
+        x.set_lazy_home(lazy);
         x.set_down_disks(down);
         x.set_recovering_disks(rec);
         x.set_default_copies(n);
@@ -1290,6 +1296,7 @@ fn to_io(r: IoReq, held: &mut Vec<u8>) -> tess_io {
             io.disk = disk;
         }
         IoReq::FlushData => io.kind = TESS_IO_FLUSH_DATA,
+        IoReq::FlushFiles => io.kind = TESS_IO_FLUSH_FILES,
         IoReq::Copy {
             from,
             from_alt,
