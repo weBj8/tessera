@@ -570,7 +570,7 @@ On `TokRevoke` a holder:
 4. Drops what the new mode does not let it keep: cached metadata units read under the key; for `Range`, the file's page cache (unmapping mmaps).
 5. Replies with the mode it keeps.
 
-Revokes run on their own workqueue so they are never stuck behind application I/O. A pinned `Flock` or `Open` token is kept: the reply says so and the requester gets `Busy`.
+Revokes run on their own workqueue so they are never stuck behind application I/O. Revokes of one key (several requesters asking at once) are handled one after the other, each starting from the mode the one before left: handled at once, all would start from the same mode, and one keeping `RO` that ends after one giving the key up would have the cache trust `RO` with nothing held, missing the next writer's changes. A pinned `Flock` or `Open` token is kept: the reply says so and the requester gets `Busy`.
 
 ### 9.5 Pins, order and batching
 

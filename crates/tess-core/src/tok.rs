@@ -1265,7 +1265,12 @@ impl TokClient {
     }
 
     /// [`TokClient::begin_revoke`] at `now_ms`: waits while a contended
-    /// token is held (unless `force`).
+    /// token is held (unless `force`), and while another revoke of the
+    /// key is being handled: revokes of one key run one after the other,
+    /// each from what the one before left. (Two handled at once both see
+    /// the mode held at the start: one asking for `RO` would end after
+    /// one asking for `NL` and have the cache trust `RO` again with
+    /// nothing held, missing the next writer's changes.)
     pub fn begin_revoke_at(&mut self, key: &TokenKey, force: bool, now_ms: u64) -> Revoke {
         self.begin_revoke_range_at(key, Range64::FULL, force, now_ms)
     }
@@ -1284,7 +1289,8 @@ impl TokClient {
             return match self.toks.get_mut(key) {
                 None => Revoke::Proceed { held: Mode::Nl },
                 Some(h)
-                    if h.rpins.iter().any(|(p, _)| overlaps(*p, r))
+                    if h.revoking
+                        || h.rpins.iter().any(|(p, _)| overlaps(*p, r))
                         || (!force && (h.fresh || (now_ms != 0 && h.hold_until_ms > now_ms))) =>
                 {
                     Revoke::Wait
@@ -1301,7 +1307,8 @@ impl TokClient {
         match self.toks.get_mut(key) {
             None => Revoke::Proceed { held: Mode::Nl },
             Some(h)
-                if h.pins > 0
+                if h.revoking
+                    || h.pins > 0
                     || (!force && (h.fresh || (now_ms != 0 && h.hold_until_ms > now_ms))) =>
             {
                 Revoke::Wait
@@ -2651,6 +2658,53 @@ mod tests {
         assert_eq!(c.mode(&k), Mode::Nl);
         c.granted(k, Mode::Ro, 63);
         assert_eq!(c.mode(&k), Mode::Ro);
+    }
+
+    /// Revokes of one key run one after the other: the second starts from
+    /// what the first left (c16: a revoke keeping `Ro` and one taking all
+    /// were handled at once from `Xw`; the `Ro` one ended last and the
+    /// cache trusted `Ro` with nothing held, then dirtied a directory
+    /// block another node had changed since: an acknowledged name lost).
+    #[test]
+    fn revokes_of_one_key_take_turns() {
+        let k = TokenKey::InodeObj { ino: 80 };
+        let r = TokenKey::Range { ino: 80 };
+        let mut c = TokClient::new();
+        c.granted(k, Mode::Xw, 5);
+        c.granted(r, Mode::Xw, 6);
+        assert!(matches!(
+            c.begin_revoke(&k, true),
+            Revoke::Proceed { held: Mode::Xw }
+        ));
+        assert!(matches!(c.begin_revoke(&k, true), Revoke::Wait));
+        let a = Range64 {
+            start: 0,
+            end: 4096,
+        };
+        let b = Range64 {
+            start: 8192,
+            end: 12288,
+        };
+        assert!(matches!(
+            c.begin_revoke_range_at(&r, a, true, 0),
+            Revoke::Proceed { held: Mode::Xw }
+        ));
+        assert!(matches!(
+            c.begin_revoke_range_at(&r, b, true, 0),
+            Revoke::Wait
+        ));
+        let rep = c.end_revoke_idle(7, k, Mode::Nl, false);
+        assert_eq!(rep.seq, 5);
+        // The second sees the key gone: it keeps nothing.
+        assert!(matches!(
+            c.begin_revoke(&k, true),
+            Revoke::Proceed { held: Mode::Nl }
+        ));
+        c.end_revoke_range(8, r, Mode::Nl, a);
+        assert!(matches!(
+            c.begin_revoke_range_at(&r, b, true, 0),
+            Revoke::Proceed { held: Mode::Xw }
+        ));
     }
 
     /// A key given up again and again (a busy directory) after more

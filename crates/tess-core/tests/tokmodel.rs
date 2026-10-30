@@ -83,6 +83,10 @@ enum Ev {
 
 struct NodeSt {
     c: TokClient,
+    /// The mode the mount's cache trusts for a whole-key token: set from
+    /// the grant installed and, at the end of a revoke, to the mode kept
+    /// (as `tess_fs_tok_end_revoke` calls `Fs::tok_changed`).
+    fs: Mode,
     inflight: u32,
     threads: Vec<Th>,
     ops: BTreeMap<u64, (usize, Acquire)>,
@@ -110,6 +114,7 @@ impl Sim {
                 n,
                 NodeSt {
                     c: TokClient::new(),
+                    fs: Mode::Nl,
                     inflight: 0,
                     threads: vec![Th::Idle; n_threads],
                     ops: BTreeMap::new(),
@@ -326,14 +331,22 @@ impl Sim {
                             "n{to} revoking for op{op} t{} held {held:?} keep {keep:?}",
                             rv.ticket
                         ));
-                        self.evs.push(Ev::RevokeEnd {
+                        let end = Ev::RevokeEnd {
                             to,
                             from,
                             op,
                             idx,
                             rv,
                             keep,
-                        });
+                        };
+                        // A metadata key not held: the kernel has nothing
+                        // to write and ends the revoke under the mount
+                        // lock it began it under (tess_handle_revoke).
+                        if held == Mode::Nl && !self.key.is_range() {
+                            self.deliver(end);
+                        } else {
+                            self.evs.push(end);
+                        }
                     }
                 }
             }
@@ -356,6 +369,7 @@ impl Sim {
                     n.c.answered(rv.key, rv.ticket);
                     r
                 } else {
+                    n.fs = keep;
                     n.c.end_revoke_idle(rv.ticket, rv.key, keep, idle)
                 };
                 self.log.push(format!(
@@ -392,6 +406,9 @@ impl Sim {
                 let key = self.key;
                 let n = self.nodes.get_mut(&node).unwrap();
                 n.c.granted_range_at(key, mode, range, seq, 0);
+                if !key.is_range() {
+                    n.fs = n.c.mode(&key);
+                }
                 n.inflight -= 1;
                 n.threads[th] = Th::Idle;
                 self.log.push(format!(
@@ -411,7 +428,13 @@ impl Sim {
                 let segs = if self.key.is_range() {
                     s.c.ranges(&self.key)
                 } else {
-                    vec![(Range64::FULL, s.c.mode(&self.key))]
+                    // What the cache trusts counts too: a mode it trusts
+                    // beyond the token held is a token it does not have.
+                    let m = s.c.mode(&self.key);
+                    vec![(
+                        Range64::FULL,
+                        if (s.fs as u8) > (m as u8) { s.fs } else { m },
+                    )]
                 };
                 (*n, segs)
             })
