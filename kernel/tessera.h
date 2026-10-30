@@ -339,6 +339,10 @@ struct tess_inode {
 	atomic_t opens;
 	/* chattr flags (TESS_IFL_*) as last read from the core. */
 	u32 iflags;
+	/* Folios under writeback as write cache pieces, by index (§8.6):
+	 * durable in the journal, so an fsync does not wait for their home
+	 * writes. Empty when the inode goes (their writeback pins it). */
+	struct xarray pieces;
 };
 
 /*

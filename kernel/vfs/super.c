@@ -699,6 +699,7 @@ static void tess_inode_init_once(void *p)
 	struct tess_inode *ti = p;
 
 	inode_init_once(&ti->vfs);
+	xa_init(&ti->pieces);
 }
 
 int tess_fs_register(void)
