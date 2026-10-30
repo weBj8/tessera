@@ -310,9 +310,12 @@ tests/vm/bench.sh tess1                                   # one case
 Results: `target/vm-logs/bench/results.txt` (one `CASE TEST VALUE UNIT`
 per line, every run) and `results.md` (a table of each test's median,
 with tessera/XFS and tessera/CephFS ratios, and every test's lowest and
-highest run). Every case runs `BENCH_REPEAT` (3) times: one run on these
-VMs can be half or twice another, as every disk is a zvol of one ZFS
-pool. `BENCH_SIZE` (2G), `BENCH_TIME` (30 s) and `BENCH_FILES` (5000)
+highest run). The cases run in `BENCH_REPEAT` (3) rounds of every case,
+not one case's runs back to back: one run on these VMs can be half or
+twice another, as every disk is a zvol of one ZFS pool shared with other
+VMs, and a slow stretch of the pool then hits every case alike.
+`release-check.sh`'s bench stage runs the tessera and CephFS cases in one
+bench, the ceph VMs up beside the tessera ones. `BENCH_SIZE` (2G), `BENCH_TIME` (30 s) and `BENCH_FILES` (5000)
 size the tests. The disks are virtual disks on one host: compare cases with each
 other, not with hardware.
 

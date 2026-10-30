@@ -18,9 +18,12 @@
 # BENCH_FILES (5000) the files of each metadata test. The tessera cases
 # run with the write cache (§8.6) at BENCH_WRITE_CACHE (64K; 0: off), as
 # CephFS's BlueStore defers small writes through its own log by default.
-# BENCH_REPEAT (3) runs of every case: the table shows each test's median
-# (results.txt has every run), as one run on these VMs can be half or
-# twice another (the host's ZFS pool behind every disk).
+# BENCH_REPEAT (3) rounds, each running every case once: the table shows
+# each test's median (results.txt has every run), as one run on these VMs
+# can be half or twice another (the host's ZFS pool behind every disk,
+# shared with other VMs). Rounds, not a case's runs back to back, so that
+# a slow stretch of the pool hits every case alike (release11 measured
+# tess3 seq-write at 0.56x ceph3 run after run; the next session, 1.32x).
 # Every run first caps each VM's disks, link and CPUs (tests/vm/limits.sh;
 # BENCH_LIMITS=0 skips it), so that a VM is one node with its own
 # hardware instead of the whole host, and three nodes have three times as
@@ -364,28 +367,27 @@ PY
 
 mkdir -p "$OUT"
 # Each VM its own disk, link and CPUs (limits.sh); BENCH_LIMITS=0: none.
-# Results of earlier runs are kept with BENCH_APPEND=1 (the Ceph cases run
-# on their own VMs, with the tessera VMs stopped).
+# Results of earlier runs are kept with BENCH_APPEND=1.
 [ "${BENCH_APPEND:-0}" = 1 ] || : >"$OUT/results.txt"
 if [ "${BENCH_LIMITS:-1}" != 0 ]; then
-	case " $* " in
-	*" ceph"*) LIMIT_VMS="${CEPH_VMS[*]}" "$ROOT/tests/vm/limits.sh" apply | tee "$OUT/limits.txt" >&2 ;;
-	*) "$ROOT/tests/vm/limits.sh" apply | tee "$OUT/limits.txt" >&2 ;;
-	esac
+	: >"$OUT/limits.txt"
+	case " ${*:-xfs} " in *" xfs"* | *" tess"*) "$ROOT/tests/vm/limits.sh" apply >>"$OUT/limits.txt" ;; esac
+	case " $* " in *" ceph"*) LIMIT_VMS="${CEPH_VMS[*]}" "$ROOT/tests/vm/limits.sh" apply >>"$OUT/limits.txt" ;; esac
+	cat "$OUT/limits.txt" >&2
 else
 	echo "no limits" >"$OUT/limits.txt"
 fi
-for c in "${@:-xfs tess1 tess3}"; do
-	for k in $c; do
-		# A VM restart (harness up, a stuck module) drops its disk caps.
-		if [ "${BENCH_LIMITS:-1}" != 0 ]; then
-			case $k in
-			ceph*) LIMIT_VMS="${CEPH_VMS[*]}" "$ROOT/tests/vm/limits.sh" apply >/dev/null ;;
-			*) "$ROOT/tests/vm/limits.sh" apply >/dev/null ;;
-			esac
-		fi
-		for ((i = 1; i <= REPEAT; i++)); do
-			log "$k: run $i/$REPEAT"
+for ((i = 1; i <= REPEAT; i++)); do
+	for c in "${@:-xfs tess1 tess3}"; do
+		for k in $c; do
+			# A VM restart (harness up, a stuck module) drops its disk caps.
+			if [ "${BENCH_LIMITS:-1}" != 0 ]; then
+				case $k in
+				ceph*) LIMIT_VMS="${CEPH_VMS[*]}" "$ROOT/tests/vm/limits.sh" apply >/dev/null ;;
+				*) "$ROOT/tests/vm/limits.sh" apply >/dev/null ;;
+				esac
+			fi
+			log "$k: round $i/$REPEAT"
 			"case_$k"
 		done
 	done
