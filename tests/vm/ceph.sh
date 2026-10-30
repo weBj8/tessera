@@ -8,6 +8,7 @@
 # BlueStore OSD per VM on its data disk, the kernel CephFS client.
 #
 #   tests/vm/ceph.sh create        VMs, packages, monitor, manager, MDS
+#   tests/vm/ceph.sh reset         the cluster made again on the same VMs
 #   tests/vm/ceph.sh osd [--fresh] VM...  an OSD on each VM's data disk
 #                                  (--fresh: made again on a discarded disk)
 #   tests/vm/ceph.sh fs NAME OSD.. a file system on those OSDs only
@@ -140,7 +141,10 @@ osd() {
 			# OSDs again for each case): reset the count.
 			vm "$v" "systemctl stop ceph-osd@$id; systemctl reset-failed ceph-osd@$id; ceph-volume lvm zap --destroy $(data_disk "$v") >/dev/null 2>&1; blkdiscard -f $(data_disk "$v") 2>/dev/null; true"
 			if vm ceph-1 "ceph osd ls" | grep -qx "$id"; then
-				vm ceph-1 "ceph osd down $id >/dev/null 2>&1; ceph osd destroy $id --yes-i-really-mean-it >/dev/null"
+				# Out before destroyed: a destroyed OSD still down and
+				# in trips the Squid monitor's check_health assert
+				# (num_down_in_osds <= num_in_osds), at every start.
+				vm ceph-1 "ceph osd down $id >/dev/null 2>&1; ceph osd out $id >/dev/null 2>&1; ceph osd destroy $id --yes-i-really-mean-it >/dev/null"
 				vm "$v" "ceph-volume lvm create --bluestore --osd-id $id --data $(data_disk "$v") >/dev/null"
 				continue
 			fi
@@ -221,13 +225,32 @@ destroy() {
 	done
 }
 
+# reset: the cluster made again on the same VMs (a monitor that will not
+# start any more), its OSDs and file systems gone.
+reset() {
+	local v
+	for v in "${VMS[@]}"; do
+		log "clearing $v"
+		vm "$v" "umount -l $M 2>/dev/null
+			systemctl stop ceph.target 'ceph-*' 2>/dev/null
+			systemctl reset-failed 'ceph-*' 2>/dev/null
+			for u in \$(systemctl list-units --all --plain --no-legend 'ceph-volume@*' | cut -d' ' -f1); do systemctl disable \$u; done
+			ceph-volume lvm zap --destroy $(data_disk "$v") >/dev/null 2>&1
+			blkdiscard -f $(data_disk "$v") 2>/dev/null
+			rm -rf /etc/ceph/ceph.conf /etc/ceph/*.keyring /var/lib/ceph/{mon,mgr,mds,osd,bootstrap-osd}/*
+			true"
+	done
+	create
+}
+
 case ${1:-status} in
 create) create ;;
+reset) reset ;;
 osd) shift; osd "$@" ;;
 fs) shift; fs "$@" ;;
 mount) shift; mnt "$@" ;;
 umount) shift; umnt "$@" ;;
 status) status ;;
 destroy) destroy ;;
-*) echo "usage: ceph.sh create|osd|fs|mount|umount|status|destroy" >&2; exit 2 ;;
+*) echo "usage: ceph.sh create|reset|osd|fs|mount|umount|status|destroy" >&2; exit 2 ;;
 esac
