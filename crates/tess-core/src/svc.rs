@@ -624,9 +624,31 @@ impl Services {
         bulk: &[u8],
         p: Pending,
     ) -> Result<u64, TessErr> {
+        self.call_ext(dst, body, fs_id, &[], bulk, p)
+    }
+
+    /// [`Services::call`] of a `TokAcquire` naming the nodes its revoke
+    /// replies come from (`EXT_REPLIERS`; none if empty).
+    fn call_ext(
+        &mut self,
+        dst: NodeId,
+        body: &Body,
+        fs_id: Option<&[u8; 16]>,
+        repliers: &[NodeId],
+        bulk: &[u8],
+        p: Pending,
+    ) -> Result<u64, TessErr> {
         let (op, _) = body.op_kind().ok_or(TessErr::Proto)?;
         let (svc, code) = op.code();
-        let b = encode(body, fs_id)?;
+        let mut b = encode(body, fs_id)?;
+        if !repliers.is_empty() {
+            catalog::push_ext(
+                &mut b,
+                catalog::EXT_REPLIERS,
+                &catalog::repliers_value(repliers),
+            )
+            .map_err(|_| TessErr::Proto)?;
+        }
         let xid = self.node.call(dst, svc, code, &b, bulk)?;
         self.calls.insert(xid, p);
         Ok(xid)
@@ -658,9 +680,13 @@ impl Services {
         let decoded = Op::from_code(r.service, r.op).and_then(|op| {
             let (body, rest) = Body::decode_for(op, Kind::Request, TessErr::Ok, &r.body)?;
             let exts: Vec<Ext<'_>> = catalog::parse_exts(rest)?;
-            Ok((body, catalog::ext_fs_id(&exts)))
+            Ok((
+                body,
+                catalog::ext_fs_id(&exts),
+                catalog::ext_repliers(&exts),
+            ))
         });
-        let Ok((body, fs_id)) = decoded else {
+        let Ok((body, fs_id, repliers)) = decoded else {
             self.reply_err(&r, TessErr::Proto);
             return;
         };
@@ -716,7 +742,7 @@ impl Services {
                 self.reply(r.from, r.xid, &Body::AllocReportReply(sum), &[]);
             }
             (Body::TokAcquire(a), Some(fs)) => {
-                let g = self.ts.acquire(fs, r.from, &a);
+                let g = self.ts.acquire_from(fs, r.from, &a, repliers.as_deref());
                 self.reply(r.from, r.xid, &Body::TokAcquireReply(g), &[]);
             }
             (Body::TokWithdraw(_), Some(fs)) => {
@@ -1056,7 +1082,8 @@ impl Services {
                     for (idx, rpc) in rpcs.into_iter().enumerate() {
                         let op = rpc.body.op_kind().map_or(Op::TokAcquire, |(o, _)| o);
                         let p = Pending::Acquire { cookie, idx, op };
-                        match self.call(rpc.dst, &rpc.body, Some(&fs_id), &[], p) {
+                        match self.call_ext(rpc.dst, &rpc.body, Some(&fs_id), &rpc.repliers, &[], p)
+                        {
                             Ok(xid) => {
                                 if op == Op::TokRevoke {
                                     self.revokes.insert(xid, (rpc.dst, self.now_ns));

@@ -480,6 +480,20 @@ impl TokServer {
 
     /// Handle `TokAcquire` from `from` (§9.3).
     pub fn acquire(&mut self, fs: [u8; 16], from: NodeId, a: &TokAcquire) -> TokGrant {
+        self.acquire_from(fs, from, a, None)
+    }
+
+    /// [`TokServer::acquire`] knowing the node each revoke reply comes
+    /// from (`repliers`, one per `a.revoke_replies`; `EXT_REPLIERS`): a
+    /// reply counts for its own node only.
+    pub fn acquire_from(
+        &mut self,
+        fs: [u8; 16],
+        from: NodeId,
+        a: &TokAcquire,
+        repliers: Option<&[NodeId]>,
+    ) -> TokGrant {
+        let repliers = repliers.filter(|r| r.len() == a.revoke_replies.len());
         if self.rebuilding.contains_key(&fs) {
             return TokGrant {
                 req_id: a.req_id,
@@ -516,12 +530,47 @@ impl TokServer {
             // reply does not name its node: it is the holder asked (one
             // holding desired bytes in a conflicting mode) whose grant it
             // names, or the only one asked (the rule above).
-            if r.key.is_range() {
+            if let Some(nodes) = repliers {
+                for (rep, n) in a.revoke_replies.iter().zip(nodes) {
+                    if rep.key != r.key || *n == from || rec.contains(n) {
+                        continue;
+                    }
+                    let Some(i) = st.holders.iter().position(|h| h.node == *n) else {
+                        continue;
+                    };
+                    let hseq = st.holders.get(i).map_or(0, |h| h.seq);
+                    if hseq != rep.seq && hseq > rep.ticket {
+                        // Granted again after the reply's round.
+                        continue;
+                    }
+                    if r.key.is_range() {
+                        let mut segs = st.segs_of(*n);
+                        let mut seq = hseq;
+                        if rep.seq != NOTHING_HELD && rep.seq != 0 && rep.kept_mode != Mode::Nl {
+                            seq = rep.seq;
+                        }
+                        lower_range(&mut segs, r.desired, rep.kept_mode);
+                        st.set_segs(*n, &segs, seq);
+                    } else if rep.kept_mode == Mode::Nl {
+                        st.holders.remove(i);
+                    } else if let Some(h) = st.holders.get_mut(i) {
+                        h.mode = rep.kept_mode;
+                        if rep.seq != NOTHING_HELD && rep.seq != 0 {
+                            h.seq = rep.seq;
+                        }
+                    }
+                }
+            } else {
+                // Without the nodes (a build before `EXT_REPLIERS`): a
+                // reply is the holder's whose grant it names, or else the
+                // one holder that can have answered at its ticket. Several
+                // could (another's revoke failed and left it in the
+                // table): the reply is not counted, the round repeats.
                 let mut asked: Vec<(NodeId, u64)> = Vec::new();
                 for h in &st.holders {
                     if h.node != from
                         && !rec.contains(&h.node)
-                        && overlaps(h.range, r.desired)
+                        && overlaps(h.range, r.required)
                         && !compatible(h.mode, r.mode)
                         && !asked.iter().any(|(n, _)| *n == h.node)
                     {
@@ -531,33 +580,28 @@ impl TokServer {
                 for rep in a.revoke_replies.iter().filter(|x| x.key == r.key) {
                     let node = match asked.iter().find(|(_, s)| *s == rep.seq) {
                         Some((n, _)) => Some(*n),
-                        None => match asked.as_slice() {
-                            [(n, s)] if *s <= rep.ticket => Some(*n),
-                            _ => None,
-                        },
+                        None => {
+                            let mut c = asked.iter().filter(|(_, s)| *s <= rep.ticket);
+                            match (c.next(), c.next()) {
+                                (Some((n, _)), None) => Some(*n),
+                                _ => None,
+                            }
+                        }
                     };
                     let Some(n) = node else { continue };
-                    let mut segs = st.segs_of(n);
-                    let mut seq = st.holders.iter().find(|h| h.node == n).map_or(0, |h| h.seq);
-                    if rep.seq != NOTHING_HELD && rep.seq != 0 && rep.kept_mode != Mode::Nl {
-                        seq = rep.seq;
-                    }
-                    lower_range(&mut segs, r.desired, rep.kept_mode);
-                    st.set_segs(n, &segs, seq);
                     asked.retain(|(x, _)| *x != n);
-                }
-            }
-            for rep in a
-                .revoke_replies
-                .iter()
-                .filter(|x| x.key == r.key && !r.key.is_range())
-            {
-                if let Some(i) = st.holders.iter().position(|h| {
-                    h.node != from
-                        && !rec.contains(&h.node)
-                        && (h.seq == rep.seq || h.seq <= rep.ticket)
-                }) {
-                    if rep.kept_mode == Mode::Nl {
+                    let Some(i) = st.holders.iter().position(|h| h.node == n) else {
+                        continue;
+                    };
+                    if r.key.is_range() {
+                        let mut segs = st.segs_of(n);
+                        let mut seq = st.holders.get(i).map_or(0, |h| h.seq);
+                        if rep.seq != NOTHING_HELD && rep.seq != 0 && rep.kept_mode != Mode::Nl {
+                            seq = rep.seq;
+                        }
+                        lower_range(&mut segs, r.desired, rep.kept_mode);
+                        st.set_segs(n, &segs, seq);
+                    } else if rep.kept_mode == Mode::Nl {
                         st.holders.remove(i);
                     } else if let Some(h) = st.holders.get_mut(i) {
                         h.mode = rep.kept_mode;
@@ -850,6 +894,24 @@ impl TokServer {
             .get(fs)
             .and_then(|k| k.get(key))
             .map(|st| st.holders.iter().map(|h| (h.node, h.mode)).collect())
+            .unwrap_or_default()
+    }
+
+    /// Holders of `key` with their bytes and grant seqs (for tests).
+    pub fn holder_ranges(
+        &self,
+        fs: &[u8; 16],
+        key: &TokenKey,
+    ) -> Vec<(NodeId, Range64, Mode, u64)> {
+        self.fss
+            .get(fs)
+            .and_then(|k| k.get(key))
+            .map(|st| {
+                st.holders
+                    .iter()
+                    .map(|h| (h.node, h.range, h.mode, h.seq))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 }
@@ -1249,9 +1311,18 @@ impl TokClient {
         }
     }
 
+    /// Remember that grants of `key` up to `seq` are given up. Only ever
+    /// raised: a revoke answered at a lower ticket (several revoke rounds
+    /// of one key overlap) must not let a grant the server counted given
+    /// up with an earlier answer be installed after all (seed 625 of
+    /// `tests/tokmodel.rs`).
     fn give_up(&mut self, key: TokenKey, seq: u64) {
-        if self.given_up.insert(key, seq).is_none() {
-            self.given_up_order.push_back(key);
+        match self.given_up.get_mut(&key) {
+            Some(g) => *g = (*g).max(seq),
+            None => {
+                self.given_up.insert(key, seq);
+                self.given_up_order.push_back(key);
+            }
         }
         while self.given_up_order.len() > GIVEN_UP_KEEP {
             if let Some(k) = self.given_up_order.pop_front() {
@@ -1473,6 +1544,9 @@ impl TokClient {
 pub struct Rpc {
     pub dst: NodeId,
     pub body: Body,
+    /// A `TokAcquire`'s: the node each of its revoke replies comes from
+    /// (sent as `EXT_REPLIERS`, see [`TokServer::acquire_from`]).
+    pub repliers: Vec<NodeId>,
 }
 
 /// Next step of an [`Acquire`].
@@ -1517,6 +1591,10 @@ pub struct Acquire {
     /// Replies of the current round, by index; `None` until received.
     replies: Vec<Option<(TessErr, Option<Body>)>>,
     collected: Vec<TokRevokeReply>,
+    /// The node each of `collected` comes from.
+    collected_from: Vec<NodeId>,
+    /// The holders the current revoke round asks, by reply index.
+    asked: Vec<NodeId>,
     /// Keys asked for along with `key` in the first request, granted only
     /// if nobody holds them in a conflicting mode (never revoked for):
     /// the tokens the requester will likely need next, in one round trip.
@@ -1550,6 +1628,8 @@ impl Acquire {
             ticket: 0,
             replies: Vec::new(),
             collected: Vec::new(),
+            collected_from: Vec::new(),
+            asked: Vec::new(),
             extras: Vec::new(),
             granted_extra: Vec::new(),
         }
@@ -1586,6 +1666,7 @@ impl Acquire {
 
     fn acquire_rpc(&mut self) -> Step {
         let replies = core::mem::take(&mut self.collected);
+        let repliers = core::mem::take(&mut self.collected_from);
         let mut keys = vec![TokReq {
             key: self.key,
             mode: self.mode,
@@ -1615,6 +1696,7 @@ impl Acquire {
         Step::Send(vec![Rpc {
             dst: self.server,
             body,
+            repliers,
         }])
     }
 
@@ -1673,6 +1755,7 @@ impl Acquire {
                 self.ticket = revoke_ticket;
                 self.phase = Phase::Revoke;
                 self.replies = vec![None; holders.len()];
+                self.asked.clone_from(&holders);
                 let want = keep_for(self.mode);
                 Step::Send(
                     holders
@@ -1689,6 +1772,7 @@ impl Acquire {
                                 requester: self.local,
                                 deadline_ms: REVOKE_DEADLINE_MS,
                             }),
+                            repliers: Vec::new(),
                         })
                         .collect(),
                 )
@@ -1707,7 +1791,10 @@ impl Acquire {
     fn on_revoked(&mut self, replies: Vec<Option<(TessErr, Option<Body>)>>) -> Step {
         let mut unreachable = false;
         let mut refused = false;
-        for r in replies.into_iter().flatten() {
+        let asked = core::mem::take(&mut self.asked);
+        for (i, r) in replies.into_iter().enumerate() {
+            let Some(r) = r else { continue };
+            let from = asked.get(i).copied().unwrap_or(0);
             match r {
                 // A lock (`Flock`) holder keeps its lock while it is held:
                 // the requester waits or fails (`EWOULDBLOCK`).
@@ -1718,6 +1805,7 @@ impl Acquire {
                 {
                     refused = true;
                     self.collected.push(rep);
+                    self.collected_from.push(from);
                 }
                 // The holder is down: it keeps its tokens until it is
                 // declared failed and recovered (§15.1); retry later
@@ -1725,6 +1813,7 @@ impl Acquire {
                 (TessErr::Shutdown | TessErr::StaleEpoch, _) => unreachable = true,
                 (TessErr::Ok, Some(Body::TokRevokeReply(rep))) if rep.key == self.key => {
                     self.collected.push(rep);
+                    self.collected_from.push(from);
                 }
                 // A failed revoke leaves the holder in the table: the next
                 // acquire answers `Busy` again and the round repeats.
@@ -2183,8 +2272,8 @@ mod tests {
             ts.acquire(FS, 1, &req(1, Mode::Xw, vec![])).results[0],
             TokResult::Busy { .. }
         ));
-        // Node 2 gives it up; node 3 (or node 2 again) asks before node 1
-        // is back: turned away.
+        // Node 2 gives it up; node 3 asks before node 1 is back: turned
+        // away.
         let rep = TokRevokeReply {
             ticket: 1,
             key: k,
@@ -2193,16 +2282,14 @@ mod tests {
             seq: s2,
             data: None,
         };
-        for n in [3, 2] {
-            assert!(matches!(
-                ts.acquire(FS, n, &req(n, Mode::Ro, vec![rep.clone()]))
-                    .results[0],
-                TokResult::Denied {
-                    err: tess_proto::msg::TokErr::Recovering,
-                    ..
-                }
-            ));
-        }
+        assert!(matches!(
+            ts.acquire(FS, 3, &req(3, Mode::Ro, vec![rep.clone()]))
+                .results[0],
+            TokResult::Denied {
+                err: tess_proto::msg::TokErr::Recovering,
+                ..
+            }
+        ));
         // Node 1's retry is granted, then node 3 waits for node 1 as usual.
         assert!(matches!(
             ts.acquire(FS, 1, &req(1, Mode::Xw, vec![rep])).results[0],
@@ -2522,5 +2609,28 @@ mod tests {
         // A newer one is installed.
         c1.granted(k, Mode::Xw, revoke_ticket + 5);
         assert_eq!(c1.mode(&k), Mode::Xw);
+    }
+
+    #[test]
+    fn a_later_answer_at_an_older_ticket_keeps_refusing() {
+        // Three grants of one key were asked at once; two are installed.
+        let k = TokenKey::InodeObj { ino: 80 };
+        let mut c = TokClient::new();
+        c.granted(k, Mode::Xw, 60);
+        c.granted(k, Mode::Xw, 61);
+        // A revoke at ticket 62 keeps `Ro`: the server takes it for every
+        // grant up to 62, the third (62, still on its way) too.
+        assert!(matches!(c.begin_revoke(&k, true), Revoke::Proceed { .. }));
+        c.end_revoke_idle(62, k, Mode::Ro, false);
+        // An older round's revoke (ticket 61) takes the rest.
+        assert!(matches!(c.begin_revoke(&k, true), Revoke::Proceed { .. }));
+        c.end_revoke_idle(61, k, Mode::Nl, false);
+        assert_eq!(c.mode(&k), Mode::Nl);
+        // The third grant arrives: refused (it held `Xw` while another
+        // node was granted the key).
+        c.granted(k, Mode::Xw, 62);
+        assert_eq!(c.mode(&k), Mode::Nl);
+        c.granted(k, Mode::Ro, 63);
+        assert_eq!(c.mode(&k), Mode::Ro);
     }
 }

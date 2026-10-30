@@ -32,14 +32,42 @@ pub struct Ext<'a> {
 /// token (`TOK`, `TOKREV`) requests, whose keys are per file system.
 pub const EXT_FS_ID: u16 = EXT_CRITICAL | 1;
 
+/// Nodes the revoke replies of a `TokAcquire` come from (§9.3): one
+/// little-endian `u32` per entry of `revoke_replies`, in order. Not
+/// critical: a server that does not know it matches replies to holders by
+/// their grant seq and ticket alone. A reply that names no grant of its
+/// holder (it held nothing) could be taken for another holder's then, one
+/// whose own revoke failed, which kept its token while the server counted
+/// it given up.
+pub const EXT_REPLIERS: u16 = 2;
+
 /// Extension types this build understands.
-pub const KNOWN_EXTS: &[u16] = &[EXT_FS_ID];
+pub const KNOWN_EXTS: &[u16] = &[EXT_FS_ID, EXT_REPLIERS];
 
 /// The `fs_id` carried by [`EXT_FS_ID`], if present and well-formed.
 pub fn ext_fs_id(exts: &[Ext<'_>]) -> Option<[u8; 16]> {
     exts.iter()
         .find(|e| e.ty == EXT_FS_ID)
         .and_then(|e| <[u8; 16]>::try_from(e.value).ok())
+}
+
+/// The nodes carried by [`EXT_REPLIERS`], if present and well-formed.
+pub fn ext_repliers(exts: &[Ext<'_>]) -> Option<Vec<u32>> {
+    let e = exts.iter().find(|e| e.ty == EXT_REPLIERS)?;
+    if e.value.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    out.try_reserve(e.value.len() / 4).ok()?;
+    for c in e.value.as_chunks::<4>().0 {
+        out.push(u32::from_le_bytes(*c));
+    }
+    Some(out)
+}
+
+/// The value of an [`EXT_REPLIERS`] extension naming `nodes`.
+pub fn repliers_value(nodes: &[u32]) -> Vec<u8> {
+    nodes.iter().flat_map(|n| n.to_le_bytes()).collect()
 }
 
 /// Parse an extension area; returns known extensions only.
