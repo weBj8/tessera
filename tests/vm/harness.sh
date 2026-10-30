@@ -1287,7 +1287,7 @@ scratch_disk() {
 	sd=$(printf %s "$v" | sed 's/-/--/g')
 	if ! ssh "$HOST" incus config device show "$v" | grep -q "^$v-scratch:"; then
 		log "adding a scratch disk to $v" >&2
-		ssh "$HOST" "incus storage volume create default $v-scratch --type=block size=40GiB && incus config device add $v $v-scratch disk pool=default source=$v-scratch" >&2
+		ssh "$HOST" "incus storage volume create default $v-scratch --type=block size=40GiB zfs.blocksize=4KiB && incus config device add $v $v-scratch disk pool=default source=$v-scratch" >&2
 		sleep 3
 	fi
 	printf '/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_incus_%s--scratch\n' "$sd"

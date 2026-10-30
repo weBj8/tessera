@@ -148,7 +148,10 @@ it builds on the first VM, installs on all of them, forms a cluster with
 
 Each VM needs a data disk (`/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_incus_<vm>--data`);
 the steps that need a second disk add one (`<vm>--scratch`, 40 GiB) to the
-VM.
+VM. On a ZFS storage pool the disks are zvols with 4 KiB blocks
+(`tests/vm/limits.sh disks` recreates them so, for the Ceph VMs too with
+`LIMIT_VMS`): with larger blocks every random 4 KiB write reads its block
+from the host's disks first, which an SSD does not.
 
 | Step | What it does |
 | --- | --- |

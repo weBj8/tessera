@@ -44,7 +44,8 @@ create() {
 			log "creating $v"
 			incus init "${CEPH_IMAGE:-mirror-images:ubuntu/24.04/cloud}" "$v" --vm -c limits.cpu=4 -c limits.memory=4GiB \
 				-c security.secureboot=false -n tessera-br -d root,size=20GiB
-			incus storage volume create default "$v-data" size=40GiB --type=block
+			# 4 KiB blocks, like the tessera VMs' (tests/vm/limits.sh disks).
+			incus storage volume create default "$v-data" size=40GiB --type=block zfs.blocksize=4KiB
 			incus storage volume attach default "$v-data" "$v"
 			incus start "$v"
 		fi
