@@ -2138,8 +2138,8 @@ fn a_commit_runs_its_io_while_operations_go_on() {
     drive(&mut fs, &mut d, |x| x.unlink(ROOT, b"a", false, now())).unwrap();
     drive(&mut fs, &mut d, |x| x.free_inode(a)).unwrap();
     let b = create(&mut fs, &mut d, ROOT, "b", mode::S_IFREG).unwrap();
-    let mut c = fs.sync_begin().unwrap().expect("dirty");
-    assert!(fs.sync_begin().is_err_and(|e| e == FsError::NeedCommit));
+    let mut c = fs.sync_begin(true).unwrap().expect("dirty");
+    assert!(fs.sync_begin(true).is_err_and(|e| e == FsError::NeedCommit));
     assert_eq!(fs.sync().err(), Some(FsError::NeedCommit));
     assert_eq!(fs.checkpoint().err(), Some(FsError::NeedCommit));
     // Operations go on: c reads b from the cache (its home write has not
@@ -4436,6 +4436,52 @@ fn run_journal_only(d: &mut Disks, ios: Vec<IoReq>) {
     }
 }
 
+/// A commit run without the mount lock (`sync_begin`) for an fsync may be
+/// lazy (§8.6); the periodic one (`full`) is full: it flushes every disk
+/// first. Either way its pieces are durable once it ends.
+#[test]
+fn an_unlocked_commit_is_lazy_unless_full() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    fs.set_lazy_home(true);
+    let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG).unwrap();
+    write_file(&mut fs, &mut d, f, &[5u8; 1000]);
+    sync(&mut fs, &mut d);
+    // Past the first groups after the mount (see the lazy groups test).
+    create(&mut fs, &mut d, ROOT, "w", mode::S_IFREG).unwrap();
+    sync(&mut fs, &mut d);
+    fs.checkpoint().unwrap();
+    d.pump(&mut fs);
+    for (name, full) in [("a", false), ("b", true), ("c", false)] {
+        create(&mut fs, &mut d, ROOT, name, mode::S_IFREG).unwrap();
+        let (p, _, _) = drive(&mut fs, &mut d, |x| x.log_data(f, 0, &[7u8; 4096]))
+            .unwrap()
+            .unwrap();
+        let mut c = fs.sync_begin(full).unwrap().expect("dirty");
+        let ios: Vec<IoReq> = core::iter::from_fn(|| c.pop_io()).collect();
+        if full {
+            assert!(
+                matches!(ios.first(), Some(IoReq::FlushData)),
+                "{name}: {ios:?}"
+            );
+        } else {
+            assert!(
+                matches!(ios.first(), Some(IoReq::FlushFiles)),
+                "{name}: {ios:?}"
+            );
+            assert!(!ios.iter().any(|r| matches!(r, IoReq::FlushData)));
+        }
+        for io in ios {
+            assert!(d.exec(io).is_none());
+        }
+        fs.sync_end(&c, true);
+        assert_eq!(fs.piece_durable(p), Some(true), "{name}");
+        // Written home by the embedder: retired.
+        fs.data_retired(p);
+    }
+}
+
 /// A journal and allocation maps larger than the metadata cache mount
 /// and replay: journal pages and map counts are read in rounds of at most
 /// half the cache and kept apart, so reading the last ones does not evict
@@ -4846,7 +4892,7 @@ fn pieces_of_a_running_commit_wait_for_it() {
     let (a, _, _) = drive(&mut fs, &mut d, |x| x.log_data(f, 0, &[5u8; 4096]))
         .unwrap()
         .unwrap();
-    let mut c = fs.sync_begin().unwrap().expect("staged");
+    let mut c = fs.sync_begin(true).unwrap().expect("staged");
     assert_eq!(fs.piece_durable(a), Some(false));
     while let Some(r) = c.pop_io() {
         assert!(d.exec(r).is_none());

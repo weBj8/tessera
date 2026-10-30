@@ -647,6 +647,7 @@ int tess_drain(struct tess_sb *s);	/* caller holds s->lock */
 /* Run a commit's I/O without the mount lock (it takes it only to report
  * copies a write missed); 0 when it is durable. */
 int tess_commit_run(struct tess_sb *s, struct tess_commit *c);
+int tess_commit_unlocked(struct tess_sb *s, bool full);
 /* With the mount lock: wait until the periodic commit's I/O ended
  * (TESS_NEED_COMMIT); the lock is dropped meanwhile. */
 int tess_commit_wait(struct tess_sb *s);

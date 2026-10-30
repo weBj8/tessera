@@ -3241,16 +3241,18 @@ impl Fs {
     }
 
     /// [`Fs::sync`] with the commit's I/O handed to the embedder, which
-    /// runs it without the mount lock (the periodic commit: operations go
-    /// on meanwhile, §9.5) and then calls [`Fs::sync_end`]. Until then
+    /// runs it without the mount lock (operations go on meanwhile, §9.5)
+    /// and then calls [`Fs::sync_end`]. A `full` group (the periodic
+    /// commit) flushes every disk first and logs the retirements, else
+    /// it may be lazy (an fsync's, §8.6). Until then
     /// the committed units stay cached (no read can find their old home
     /// contents), the blocks the commit frees stay unallocated, and
     /// whatever else writes the journal (a commit, a checkpoint, a write
     /// intent group) fails [`FsError::NeedCommit`]. `None`: nothing to
     /// commit.
-    pub fn sync_begin(&mut self) -> Result<Option<CommitIo>, FsError> {
+    pub fn sync_begin(&mut self, full: bool) -> Result<Option<CommitIo>, FsError> {
         let lsn = self.jnl.as_ref().map_or(0, Journal::next_seq);
-        let Some(ios) = self.commit_build(true)? else {
+        let Some(ios) = self.commit_build(full)? else {
             return Ok(None);
         };
         // The pieces it logs are home only after its I/O (§8.6).

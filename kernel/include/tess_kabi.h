@@ -1118,13 +1118,16 @@ bool tess_fs_pop_io(struct tess_fs *f, struct tess_io *out);
 /**
  * Commit every dirty metadata unit, the I/O to be run by the caller
  * without the mount lock (§9.5): `*out` is the commit (NULL: nothing to
- * commit). Until [`tess_fs_sync_end`] other operations go on, and any
+ * commit). `full`: the periodic commit's group (flushes every disk first,
+ * logs the retirements), else an fsync's, which may be lazy (§8.6). Until [`tess_fs_sync_end`] other operations go on, and any
  * that writes the journal returns [`TESS_NEED_COMMIT`].
  *
  * # Safety
  * `f` must be live; `out` writable. Called with the mount lock held.
  */
-int32_t tess_fs_sync_begin(struct tess_fs *f, struct tess_commit **out);
+int32_t tess_fs_sync_begin(struct tess_fs *f,
+                           bool full,
+                           struct tess_commit **out);
 
 /**
  * The next I/O of commit `c`, in order (journal pages, a flush, the

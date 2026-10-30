@@ -48,14 +48,43 @@ static int tess_sync_locked(struct tess_sb *s)
 	return TESS_RUN(s, tess_fs_sync(s->fs));
 }
 
+/*
+ * Commit every dirty unit, its I/O run without the mount lock: writers,
+ * writeback, lookups and the pieces' home writes go on meanwhile (the
+ * core keeps the committed units cached and its freed blocks unused
+ * until it ends, §9.5). Called with the mount lock held, returns with it
+ * held (dropped meanwhile). `full`: the periodic commit's group, else an
+ * fsync's, which may be lazy (§8.6).
+ */
+int tess_commit_unlocked(struct tess_sb *s, bool full)
+{
+	struct tess_commit *c = NULL;
+	int err, ioerr;
+
+	err = TESS_RUN(s, tess_fs_sync_begin(s->fs, full, &c));
+	if (!c)
+		return err;
+	WRITE_ONCE(s->committing, true);
+	tess_unlock(s);
+	ioerr = tess_commit_run(s, c);
+	tess_lock(s);
+	tess_fs_sync_end(s->fs, c, !ioerr);
+	if (ioerr) {
+		tess_fs_io_error(s->fs);
+		tess_check_errors(s);
+		err = ioerr;
+	}
+	WRITE_ONCE(s->committing, false);
+	wake_up_all(&s->commit_wq);
+	tess_data_committed(s);
+	return err;
+}
+
 static void tess_sync_work(struct work_struct *w)
 {
 	struct tess_sb *s = container_of(to_delayed_work(w), struct tess_sb,
 					 sync_work);
 	int err;
-
-	struct tess_commit *c = NULL;
-	int ioerr;
 
 	tess_lock(s);
 	/* The previous epoch's data writes are done: its write intents
@@ -66,27 +95,8 @@ static void tess_sync_work(struct work_struct *w)
 		if (e)
 			s->wr_epoch = e;
 	}
-	/* The commit's I/O runs without the mount lock: writers, writeback
-	 * and lookups go on meanwhile (the core keeps the committed units
-	 * cached and its freed blocks unused until it ends, §9.5). */
-	err = TESS_RUN(s, tess_fs_sync_begin(s->fs, &c));
-	if (c)
-		WRITE_ONCE(s->committing, true);
+	err = tess_commit_unlocked(s, true);
 	tess_unlock(s);
-	if (c) {
-		ioerr = tess_commit_run(s, c);
-		tess_lock(s);
-		tess_fs_sync_end(s->fs, c, !ioerr);
-		if (ioerr) {
-			tess_fs_io_error(s->fs);
-			tess_check_errors(s);
-			err = ioerr;
-		}
-		WRITE_ONCE(s->committing, false);
-		tess_unlock(s);
-		wake_up_all(&s->commit_wq);
-		tess_data_committed(s);
-	}
 	if (err && !READ_ONCE(s->expelled) && !tess_fs_failed(s->fs))
 		pr_err_ratelimited("tessera: periodic sync failed: %d\n", err);
 	if (READ_ONCE(s->mounted))

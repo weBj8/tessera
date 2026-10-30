@@ -456,7 +456,7 @@ A commit (`Fs::sync`):
 4. Writes every dirty unit to its home location, on every copy, without a flush: the group is durable and replay restores them; the next group (a checkpoint, a write-intent group) flushes those disks before its pages.
 5. Releases blocks freed by this commit for reuse.
 
-The periodic commit (§8.3) builds the group under the mount lock and runs steps 3–5 without it, so writers, writeback and lookups go on while its I/O is in flight (GPFS's log and its buffer flushes don't stop the file system either). Until that I/O is done, the committed units stay in the cache however full it is (a read of their home location would find the older contents), the blocks the commit frees stay unallocated, and anything else that writes the journal — another commit, a checkpoint, a write-intent group (§12.4a) — waits for it (`NeedCommit`): groups reach the journal one after the other. Operations that change metadata meanwhile go into the next group.
+The periodic commit (§8.3) and an `fsync`'s commit build the group under the mount lock and run steps 3–5 without it, so writers, writeback and lookups go on while its I/O is in flight (GPFS's log and its buffer flushes don't stop the file system either). Until that I/O is done, the committed units stay in the cache however full it is (a read of their home location would find the older contents), the blocks the commit frees stay unallocated, and anything else that writes the journal — another commit, a checkpoint, a write-intent group (§12.4a) — waits for it (`NeedCommit`): groups reach the journal one after the other. Operations that change metadata meanwhile go into the next group.
 
 Writes that follow each other to adjacent places on one disk, and on the disk of each of their copies, go out as one I/O of up to 256 KiB, in order. A copy such a write misses (§12.7) puts the owners of every unit it held on the missed-update list.
 
@@ -734,7 +734,7 @@ A fault holds `Range` in `RO` while it reads the folio; `page_mkwrite` holds it 
 
 - Per mount: the metadata cache (64 MiB by default), a pool of block-sized buffers, a 5-second commit work, a withdraw work.
 - Per node: the service workqueue (revokes, NSD serving, recovery), the writeback workqueue, the prefetch workqueue, the transport workqueue.
-- Lock order: module lock (`tm.lock`) and mount lock are never held while sleeping on the network or the disk except the mount lock around metadata I/O (not around the periodic commit's, §8.1); tokens are acquired, and the periodic commit waited for, with the mount lock dropped.
+- Lock order: module lock (`tm.lock`) and mount lock are never held while sleeping on the network or the disk except the mount lock around metadata I/O (not around a commit's, §8.1); tokens are acquired, and the periodic commit waited for, with the mount lock dropped.
 
 ---
 

@@ -1561,12 +1561,12 @@ int tess_fsync(struct file *file, loff_t start, loff_t end,
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 	u32 wc = READ_ONCE(s->write_cache);
 	bool pieces;
-	int err = 0, np = 0;
+	int err = 0;
 
 	/* Small pieces first: logged, durable with the commit below (or an
 	 * earlier one), written home behind the fsync (§8.6). */
 	if (wc)
-		np = tess_wc_log(inode, start, end, wc, &err);
+		tess_wc_log(inode, start, end, wc, &err);
 	if (err)
 		return err;
 	pieces = !xa_empty(&TESS_I(inode)->pieces);
@@ -1592,12 +1592,11 @@ int tess_fsync(struct file *file, loff_t start, loff_t end,
 	}
 	if (err)
 		return err;
+	/* The commit's I/O without the mount lock: the pieces' home writes,
+	 * other writers and the other fsyncs' operations go on meanwhile. */
 	tess_lock(s);
-	err = TESS_RUN(s, tess_fs_sync(s->fs));
+	err = tess_commit_unlocked(s, false);
 	tess_unlock(s);
-	/* The pieces' home writes wait for it. */
-	if (np)
-		tess_data_committed(s);
 	return err;
 }
 

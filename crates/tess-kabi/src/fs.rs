@@ -1325,19 +1325,24 @@ pub struct tess_commit {
 
 /// Commit every dirty metadata unit, the I/O to be run by the caller
 /// without the mount lock (§9.5): `*out` is the commit (NULL: nothing to
-/// commit). Until [`tess_fs_sync_end`] other operations go on, and any
+/// commit). `full`: the periodic commit's group (flushes every disk first,
+/// logs the retirements), else an fsync's, which may be lazy (§8.6). Until [`tess_fs_sync_end`] other operations go on, and any
 /// that writes the journal returns [`TESS_NEED_COMMIT`].
 ///
 /// # Safety
 /// `f` must be live; `out` writable. Called with the mount lock held.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_sync_begin(f: *mut tess_fs, out: *mut *mut tess_commit) -> i32 {
+pub unsafe extern "C" fn tess_fs_sync_begin(
+    f: *mut tess_fs,
+    full: bool,
+    out: *mut *mut tess_commit,
+) -> i32 {
     // SAFETY: caller contract.
     let (Some(f), Some(out)) = (unsafe { fs(f) }, unsafe { out.as_mut() }) else {
         return TESS_EINVAL;
     };
     *out = core::ptr::null_mut();
-    result(f.fs().and_then(|x| x.sync_begin()), |c| {
+    result(f.fs().and_then(|x| x.sync_begin(full)), |c| {
         if let Some(c) = c {
             *out = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(tess_commit {
                 c,
