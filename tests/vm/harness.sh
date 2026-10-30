@@ -979,7 +979,8 @@ chaos_evidence() {
 # every acknowledged file must be intact; at the end fsck must be clean.
 # CHAOS_ROUNDS (default 6) rounds; CHAOS_ACTIONS (default
 # "powercut partition daemonkill") are used in turn, on the VMs in turn
-# (CHAOS_VICTIM: always that one).
+# (CHAOS_VICTIM: always that one). CHAOS_WRITE_CACHE (default 64K, 0:
+# off) is the write cache's size.
 chaos() {
 	local m=/mnt/fs3 rounds=${CHAOS_ROUNDS:-6} r v i victim act k t
 	local actions=(${CHAOS_ACTIONS:-powercut partition daemonkill})
@@ -1015,7 +1016,7 @@ chaos() {
 	vm "$BUILD_VM" "tess fs create fs3 --nsd d1 --nsd d2 --nsd d3 --copies 2 --meta-copies 2 --slots ${#VMS[@]} && tess fs list"
 	# The write cache (§8.6): the workload's small synchronous writes are
 	# logged in the journal, home after the fsync returns.
-	vm "$BUILD_VM" "tess fs set-write-cache fs3 64K"
+	vm "$BUILD_VM" "tess fs set-write-cache fs3 ${CHAOS_WRITE_CACHE:-64K}"
 	sleep 2
 	local src=${VMS[-1]}
 	vm "$src" "test -x /root/xfstests/ltp/fsstress"
