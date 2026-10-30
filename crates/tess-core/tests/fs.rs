@@ -4436,6 +4436,43 @@ fn run_journal_only(d: &mut Disks, ios: Vec<IoReq>) {
     }
 }
 
+/// A journal and allocation maps larger than the metadata cache mount
+/// and replay: journal pages and map counts are read in rounds of at most
+/// half the cache and kept apart, so reading the last ones does not evict
+/// the first (a mount used to read them again and again, never ending).
+/// The free count is the same as a mount with a large cache counts.
+#[test]
+fn a_journal_larger_than_the_cache_is_replayed() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG).unwrap();
+    write_file(&mut fs, &mut d, f, &[5u8; 1000]);
+    sync(&mut fs, &mut d);
+    create(&mut fs, &mut d, ROOT, "g", mode::S_IFREG).unwrap();
+    fs.sync().unwrap();
+    // A crash: the group is in the journal, its units not home.
+    run_journal_only(&mut d, take_ios(&mut fs));
+    drop(fs);
+    // `Disks::mkfs` makes 2 MiB journals; the maps are 4 MiB.
+    let mut fs = d.mount_cache(id, 0, MB as usize);
+    for name in [&b"f"[..], b"g"] {
+        assert!(
+            drive(&mut fs, &mut d, |x| x.lookup(ROOT, name))
+                .unwrap()
+                .is_some()
+        );
+    }
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.problems.is_empty(), "{:?}", r.problems);
+    let small = fs.statfs().unwrap();
+    sync(&mut fs, &mut d);
+    drop(fs);
+    let big = d.mount(id, 0).statfs().unwrap();
+    assert_eq!(small.free_blocks, big.free_blocks);
+    assert_eq!(small.free_files, big.free_files);
+}
+
 /// Lazy commits (with the write cache, §8.6): a group flushes only the
 /// file data (`FlushFiles`), its units go home unflushed and stay in the
 /// replay until a full group, which flushes every disk first. A crash

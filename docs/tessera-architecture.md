@@ -480,7 +480,7 @@ Writes that follow each other to adjacent places on one disk, and on the disk of
 
 ### 8.4 Replay
 
-At mount, a node reads its slot's whole journal, finds the newest valid page (highest `(wrap, seq)`) and walks back to the first page of the group its `tail_lsn` names: that group, or an older one whose logged file data is not home yet (§8.6). If the journal table marks the slot `dirty`, it writes home, on every copy, the logged data of every complete group from there in order, then the block images of the newest complete group, and — if that group is lazy (§8.6) — of every complete group from the one it names on, in order; then it flushes. Only those groups' images can be unapplied (step 4 of §8.1 completes, and is flushed, before the next full group is written; a block an older image names may hold something else since). Replay is idempotent.
+At mount, a node reads its slot's whole journal, finds the newest valid page (highest `(wrap, seq)`) and walks back to the first page of the group its `tail_lsn` names: that group, or an older one whose logged file data is not home yet (§8.6). If the journal table marks the slot `dirty`, it writes home, on every copy, the logged data of every complete group from there in order, then the block images of the newest complete group, and — if that group is lazy (§8.6) — of every complete group from the one it names on, in order; then it flushes. Only those groups' images can be unapplied (step 4 of §8.1 completes, and is flushed, before the next full group is written; a block an older image names may hold something else since). Replay is idempotent. The pages are read in rounds of at most half of the metadata cache and kept apart from it, so a journal larger than the cache is read once.
 
 Replay of another node's journal (recovery, §15.1) is the same procedure run by the recovering node on a private handle for that slot, followed by a checkpoint.
 
@@ -637,6 +637,7 @@ As in GPFS, the token server of a file system is also its allocation manager: it
   - the reserve: below `RESERVE_BLOCKS` free, only operations that free space may allocate.
 - **Regions.** `alloc_for` first tries regions that the manager counts as having free blocks. It skips regions that the manager counts as full unless this node holds them in `XW` (its cached maps are exact). Only if nothing else has room does it read the skipped regions. On a full file system, an allocation therefore no longer reads, and pins the token of, every region.
 - The record is a statistic. Allocation itself is still decided by the bitmaps under the region token, so a stale count can cost a wasted read or an early `ENOSPC` near full, never a double allocation.
+- **Counting the maps** (at mount, and again when the disks that take blocks change or the manager asks for a seed) reads every segment and inode map. Maps larger than the metadata cache are counted in rounds: each asks for at most half of the cache and keeps the counts it has, which the operations applied meanwhile update with the counts they leave, so blocks read never evict those still to count.
 
 ---
 

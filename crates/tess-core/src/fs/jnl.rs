@@ -68,6 +68,9 @@ pub struct Journal {
     /// Write intents of the newest group found by a replaying scan:
     /// `(ino, first block, count)`.
     pub found: Vec<(u64, u64, u32)>,
+    /// Pages a scan read so far, by index, taken out of the cache: a
+    /// journal larger than the cache is read in rounds (§8.4).
+    loaded: BTreeMap<u64, Vec<u8>>,
     /// Pieces of file data the next group logs (the write cache, §8.6).
     staged: Vec<Piece>,
     /// Groups with logged pieces not home yet, oldest first.
@@ -162,6 +165,7 @@ impl Journal {
             intents_new: false,
             epoch: 1,
             found: Vec::new(),
+            loaded: BTreeMap::new(),
             staged: Vec::new(),
             open: VecDeque::new(),
             retired: Vec::new(),
@@ -323,10 +327,6 @@ impl Journal {
         self.n_pages() * LOG_PAGE_SIZE as u64
     }
 
-    fn page_loc(&self, geo: &Geometry, i: u64) -> Result<Loc, FsError> {
-        Ok(self.page_locs(geo, i)?.0)
-    }
-
     /// Page `i`'s location and its other copies.
     fn page_locs(&self, geo: &Geometry, i: u64) -> Result<(Loc, Alts), FsError> {
         let b = self
@@ -338,30 +338,72 @@ impl Journal {
         Ok((Loc::new(l.disk, l.off + at), alt.shifted(at)))
     }
 
-    /// Queue reads of every page. Returns `Need` until all are cached.
-    fn load(&self, geo: &Geometry, cache: &mut Cache) -> Result<(), FsError> {
+    /// Read every page into `loaded`. Returns `Need` until all are there.
+    /// Pages read are taken out of the cache at once, and a round asks for
+    /// at most half of the cache: pages read never evict those still
+    /// wanted (a journal larger than the cache).
+    fn load(&mut self, geo: &Geometry, cache: &mut Cache) -> Result<(), FsError> {
+        let budget = (cache.cap() / 2).max(LOG_PAGE_SIZE);
+        let mut asked = 0;
         let mut need = false;
         for i in 0..self.n_pages() {
+            if self.loaded.contains_key(&i) {
+                continue;
+            }
             let (loc, alt) = self.page_locs(geo, i)?;
-            if !cache.contains(loc) {
+            if let Some(page) = cache.take(loc) {
+                if page.len() != LOG_PAGE_SIZE {
+                    return Err(FsError::Corrupt);
+                }
+                self.loaded.insert(i, page);
+                continue;
+            }
+            need = true;
+            if asked + LOG_PAGE_SIZE <= budget {
                 cache.set_alts(loc, alt);
                 cache.want(loc, LOG_PAGE_SIZE)?;
-                need = true;
+                asked += LOG_PAGE_SIZE;
             }
         }
         if need { Err(FsError::Need) } else { Ok(()) }
     }
 
+    /// Page `i` as loaded by a scan.
+    fn page(&self, i: u64) -> Result<&[u8], FsError> {
+        self.loaded
+            .get(&i)
+            .map(Vec::as_slice)
+            .ok_or(FsError::Corrupt)
+    }
+
     /// Scan the journal: position the writer after the newest page and
     /// return the I/O replaying every complete group not yet known to be
-    /// applied (only if `replay`). Journal pages are dropped from the cache.
+    /// applied (only if `replay`). Journal pages are not left in the cache.
     pub fn scan(
         &mut self,
         geo: &Geometry,
         cache: &mut Cache,
         replay: bool,
     ) -> Result<Vec<IoReq>, FsError> {
-        self.load(geo, cache)?;
+        match self.load(geo, cache) {
+            Err(FsError::Need) => return Err(FsError::Need),
+            Err(e) => {
+                self.loaded.clear();
+                return Err(e);
+            }
+            Ok(()) => {}
+        }
+        let r = self.scan_loaded(geo, cache, replay);
+        self.loaded.clear();
+        r
+    }
+
+    fn scan_loaded(
+        &mut self,
+        geo: &Geometry,
+        cache: &mut Cache,
+        replay: bool,
+    ) -> Result<Vec<IoReq>, FsError> {
         self.staged.clear();
         self.open.clear();
         self.retired.clear();
@@ -373,9 +415,7 @@ impl Journal {
         let n = self.n_pages();
         let mut hdrs: Vec<Option<LogPageHeader>> = Vec::new();
         for i in 0..n {
-            let loc = self.page_loc(geo, i)?;
-            let page = cache.get(loc, LOG_PAGE_SIZE)?;
-            hdrs.push(parse_page(page, self.slot).ok().map(|(h, _)| h));
+            hdrs.push(parse_page(self.page(i)?, self.slot).ok().map(|(h, _)| h));
         }
         let newest = hdrs
             .iter()
@@ -400,7 +440,7 @@ impl Journal {
                     _ => break,
                 }
             }
-            let recs = self.reassemble(geo, cache, first, ni)?;
+            let recs = self.reassemble(first, ni)?;
             let last_lsn = recs.iter().map(|r| r.lsn).max().unwrap_or(nh.seq);
             // The newest group's write intents (§12.4a).
             self.found.clear();
@@ -456,26 +496,16 @@ impl Journal {
             self.wrap = if self.head == 0 { nh.wrap + 1 } else { nh.wrap };
             self.seq = last_lsn.max(nh.seq) + 1;
         }
-        for i in 0..n {
-            cache.forget(self.page_loc(geo, i)?);
-        }
         Ok(out)
     }
 
-    fn reassemble(
-        &self,
-        geo: &Geometry,
-        cache: &mut Cache,
-        first: u64,
-        last: u64,
-    ) -> Result<Vec<Rec>, FsError> {
+    fn reassemble(&self, first: u64, last: u64) -> Result<Vec<Rec>, FsError> {
         let n = self.n_pages();
         let mut recs = Vec::new();
         let mut partial: Option<Rec> = None;
         let mut i = first;
         loop {
-            let page = cache.get(self.page_loc(geo, i)?, LOG_PAGE_SIZE)?;
-            let (_, frags) = parse_page(page, self.slot)?;
+            let (_, frags) = parse_page(self.page(i)?, self.slot)?;
             for f in frags {
                 let f = f?;
                 let mut r = match partial.take() {

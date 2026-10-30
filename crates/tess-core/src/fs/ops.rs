@@ -1477,7 +1477,7 @@ impl Fs {
         match r {
             Ok(_) => {
                 let eff = tx.apply(&mut self.cache);
-                self.alloc.mgr.applied(&eff);
+                self.alloc.applied(&eff);
                 for (loc, ino, l) in &eff.owners {
                     self.io_owner.insert(*loc, (*ino, *l));
                 }

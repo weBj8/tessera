@@ -663,6 +663,21 @@ impl Cache {
     }
 
     /// Drop a clean unit (e.g. journal pages after the mount scan).
+    /// Remove the clean unit at `loc` and return its bytes (a reader that
+    /// keeps them itself: they are not evicted under it).
+    pub fn take(&mut self, loc: Loc) -> Option<Vec<u8>> {
+        if !self.units.get(&loc).is_some_and(|u| !u.dirty) || self.pinned.contains(&loc) {
+            return None;
+        }
+        let u = self.units.remove(&loc)?;
+        self.bytes -= u.data.len();
+        self.untag(loc);
+        if !self.alts.is_empty() {
+            self.alts.remove(&loc);
+        }
+        Some(u.data)
+    }
+
     pub fn forget(&mut self, loc: Loc) {
         if self.units.get(&loc).is_some_and(|u| !u.dirty)
             && !self.pinned.contains(&loc)

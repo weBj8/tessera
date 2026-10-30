@@ -29,6 +29,14 @@ pub struct Counted {
     pub inos: Vec<(u32, u32)>,
 }
 
+/// A count of the maps in progress ([`Ctx::count_free`]): what it counted
+/// so far, kept up to date by the operations applied meanwhile.
+#[derive(Debug, Default)]
+pub struct Partial {
+    segs: BTreeMap<(u32, u32), u32>,
+    inos: BTreeMap<u32, u32>,
+}
+
 /// Saved allocation cursors.
 pub struct Cursor {
     next_region: usize,
@@ -82,6 +90,9 @@ pub struct AllocState {
     /// Cluster-wide counts of the allocation manager (§10.7). Boxed: `Fs`
     /// is built on the kernel stack.
     pub mgr: alloc::boxed::Box<MgrState>,
+    /// The count of the maps in progress: maps larger than the cache are
+    /// counted over several rounds (§10.7).
+    counting: Option<alloc::boxed::Box<Partial>>,
 }
 
 /// A report sent and not answered yet.
@@ -357,6 +368,24 @@ impl AllocState {
         self.next_disk = c.next_disk;
         self.hint = c.hint;
         self.ino_hint = c.ino_hint;
+    }
+
+    /// An operation was applied: the segments and inode regions it changed
+    /// count as it left them in a count in progress.
+    pub fn applied(&mut self, eff: &super::cache::Effects) {
+        if let Some(p) = self.counting.as_mut() {
+            for (k, v) in &eff.seg_free {
+                if p.segs.contains_key(k) {
+                    p.segs.insert(*k, *v);
+                }
+            }
+            for (k, v) in &eff.ino_used {
+                if p.inos.contains_key(k) {
+                    p.inos.insert(*k, *v);
+                }
+            }
+        }
+        self.mgr.applied(eff);
     }
 
     pub fn quarantine(&mut self, freed: &[(u32, u64)]) {
@@ -871,8 +900,14 @@ impl Ctx<'_> {
     /// disks that take new blocks (`Ready`), and used inodes in every
     /// inode region. Returns the free blocks and the counts per segment
     /// and inode region, a seed for the allocation manager (§10.7; slots
-    /// past a region's last segment count 0).
+    /// past a region's last segment count 0). Maps larger than the cache
+    /// take several rounds (`Need`): each keeps what it counted (updated
+    /// by the operations applied meanwhile, [`AllocState::applied`]) and
+    /// asks for at most half of the cache, so blocks read never evict
+    /// those still to count.
     pub fn count_free(&mut self) -> Result<Counted, FsError> {
+        let mut p = self.alloc.counting.take().unwrap_or_default();
+        let budget = self.cache.cap() / 2;
         let mut c = Counted::default();
         let disks: Vec<_> = self
             .geo
@@ -898,12 +933,19 @@ impl Ctx<'_> {
                         });
                         continue;
                     }
-                    // Queue all segment reads before failing.
-                    match self.segment(r, d.index, k).and_then(|(a, exp)| {
-                        let pl = self.block(&a, &exp)?;
-                        Ok(SegmentRef::new(pl)?.count_free().0)
-                    }) {
+                    let counted = p.segs.get(&(d.index, seg)).copied();
+                    // Queue segment reads (up to the budget) before failing.
+                    let n = match counted {
+                        Some(n) => Ok(n),
+                        None if self.cache.wanted_bytes() >= budget => Err(FsError::Need),
+                        None => self.segment(r, d.index, k).and_then(|(a, exp)| {
+                            let pl = self.block(&a, &exp)?;
+                            Ok(SegmentRef::new(pl)?.count_free().0)
+                        }),
+                    };
+                    match n {
                         Ok(n) => {
+                            p.segs.insert((d.index, seg), n);
                             c.free += u64::from(n);
                             c.segs.push(tess_proto::msg::AllocSeg {
                                 disk: d.index,
@@ -918,16 +960,25 @@ impl Ctx<'_> {
             }
         }
         for r in 0..self.geo.n_ino_regions {
-            match self.ino_map(r).and_then(|(a, exp)| {
-                let pl = self.block(&a, &exp)?;
-                Ok(InoMapRef::open(pl)?.n_used())
-            }) {
-                Ok(n) => c.inos.push((r, n)),
+            let n = match p.inos.get(&r).copied() {
+                Some(n) => Ok(n),
+                None if self.cache.wanted_bytes() >= budget => Err(FsError::Need),
+                None => self.ino_map(r).and_then(|(a, exp)| {
+                    let pl = self.block(&a, &exp)?;
+                    Ok(InoMapRef::open(pl)?.n_used())
+                }),
+            };
+            match n {
+                Ok(n) => {
+                    p.inos.insert(r, n);
+                    c.inos.push((r, n));
+                }
                 Err(FsError::Need) => need = true,
                 Err(e) => return Err(e),
             }
         }
         if need {
+            self.alloc.counting = Some(p);
             return Err(FsError::Need);
         }
         Ok(c)
