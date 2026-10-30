@@ -407,7 +407,7 @@ static int disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf,
 		reopen_member(s, d, i);
 		if (!READ_ONCE(m->opened))
 			continue;
-		err = member_rw_s(n > 1 ? s : NULL, m, off, buf, len, false);
+		err = member_rw_s(s, m, off, buf, len, false);
 		if (!err)
 			return 0;
 		pr_warn_ratelimited("tessera: disk %u member %u: read at %llu failed: %d\n",
@@ -450,7 +450,7 @@ static int disk_write(struct tess_sb *s, struct tess_disk *d, u64 off,
 				err = -ENXIO;
 				continue;
 			}
-			err = member_rw_s(n > 1 ? s : NULL, m, off, buf, len,
+			err = member_rw_s(s, m, off, buf, len,
 					  true);
 			if (!err) {
 				pending &= ~BIT(i);
