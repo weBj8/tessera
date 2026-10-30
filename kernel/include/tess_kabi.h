@@ -882,6 +882,24 @@ void tess_node_shutdown(struct tess_node *n);
 int32_t tess_node_status(const struct tess_node *n, uint8_t *buf, size_t cap);
 
 /**
+ * Debugging aid: trace the token server's decisions on the keys of inode
+ * `ino` (0: off); the lines come out of [`tess_node_take_trace`].
+ *
+ * # Safety
+ * `n` must be live.
+ */
+void tess_node_set_trace_ino(struct tess_node *n, uint64_t ino);
+
+/**
+ * The next traced line (see [`tess_node_set_trace_ino`]) into `buf`
+ * (cut at `cap` bytes); returns its length, 0 when none.
+ *
+ * # Safety
+ * `n` must be live; `buf` writable for `cap` bytes.
+ */
+size_t tess_node_take_trace(struct tess_node *n, uint8_t *buf, size_t cap);
+
+/**
  * Pop the next action into `out`; returns false when none is pending.
  *
  * # Safety

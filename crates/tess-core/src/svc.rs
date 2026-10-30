@@ -10,6 +10,7 @@
 //! with the matching method. Token server requests are answered here.
 
 use alloc::collections::{BTreeMap, VecDeque};
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use tess_format::crc::crc32c;
@@ -209,6 +210,10 @@ pub struct Services {
     withdrawn: alloc::collections::BTreeSet<[u8; 16]>,
     /// Allocation records of the file systems served here (§10.7).
     allocs: BTreeMap<[u8; 16], AllocMgr>,
+    /// Debugging aid: token server decisions on the keys of this inode
+    /// (0: none) are traced ([`Services::take_trace`]).
+    pub trace_ino: u64,
+    trace: VecDeque<String>,
 }
 
 /// A revoke not answered this long reports its holder unresponsive.
@@ -254,7 +259,20 @@ impl Services {
             now_ns: 0,
             withdrawn: alloc::collections::BTreeSet::new(),
             allocs: BTreeMap::new(),
+            trace_ino: 0,
+            trace: VecDeque::new(),
         }
+    }
+
+    /// A traced line ([`Services::trace_ino`]), oldest first.
+    pub fn take_trace(&mut self) -> Option<String> {
+        self.trace.pop_front()
+    }
+
+    fn traced(&self, k: &TokenKey) -> bool {
+        self.trace_ino != 0
+            && matches!(k, TokenKey::InodeObj { ino } | TokenKey::Inode { ino }
+                | TokenKey::Range { ino } if *ino == self.trace_ino)
     }
 
     /// Holders that did not answer a revoke within its deadline lately
@@ -743,6 +761,22 @@ impl Services {
             }
             (Body::TokAcquire(a), Some(fs)) => {
                 let g = self.ts.acquire_from(fs, r.from, &a, repliers.as_deref());
+                if self.trace.len() < 4096 && a.keys.iter().any(|k| self.traced(&k.key)) {
+                    let line = alloc::format!(
+                        "srv acq from {} req {} keys {:?} replies {:?} by {:?} -> {:?} holders {:?}",
+                        r.from,
+                        a.req_id,
+                        a.keys.iter().map(|k| (k.key, k.mode)).collect::<Vec<_>>(),
+                        a.revoke_replies
+                            .iter()
+                            .map(|x| (x.key, x.ticket, x.seq, x.kept_mode))
+                            .collect::<Vec<_>>(),
+                        repliers,
+                        g.results,
+                        a.keys.first().map(|k| self.ts.holder_ranges(&fs, &k.key))
+                    );
+                    self.trace.push_back(line);
+                }
                 self.reply(r.from, r.xid, &Body::TokAcquireReply(g), &[]);
             }
             (Body::TokWithdraw(_), Some(fs)) => {

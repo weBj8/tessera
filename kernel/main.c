@@ -170,13 +170,46 @@ static const struct kernel_param_ops inject_panic_ops = {
 module_param_cb(inject_panic, &inject_panic_ops, NULL, S_IWUSR);
 MODULE_PARM_DESC(inject_panic, "write tessera-panic to make the module hit an internal error (testing)");
 
+/*
+ * Debugging aid (module parameter trace_tok_ino): the token server's
+ * decisions on the keys of this inode go to the trace buffer.
+ */
+static ulong trace_tok_ino;
+module_param(trace_tok_ino, ulong, S_IRUGO | S_IWUSR);
+MODULE_PARM_DESC(trace_tok_ino, "trace token server decisions on one inode (debugging)");
+
 /* ---- action pump --------------------------------------------------------- */
+
+/*
+ * trace_printk() copies a string argument whole (strlen, not the
+ * precision) and drops events past its buffer: each line goes out in
+ * NUL-terminated pieces, continuations marked "tessera tok+".
+ */
+#define TOK_TRACE_PIECE 384
+
+static void tok_trace(void)
+{
+	static u8 line[4096];
+	static char piece[TOK_TRACE_PIECE + 1];
+	size_t n, off, k;
+
+	tess_node_set_trace_ino(tm.node, READ_ONCE(trace_tok_ino));
+	while ((n = tess_node_take_trace(tm.node, line, sizeof(line)))) {
+		for (off = 0; off < n; off += k) {
+			k = min_t(size_t, n - off, TOK_TRACE_PIECE);
+			memcpy(piece, line + off, k);
+			piece[k] = 0;
+			trace_printk("tessera tok%s %s\n", off ? "+" : "", piece);
+		}
+	}
+}
 
 void tess_run_actions(void)
 {
 	struct tess_action a;
 
 	lockdep_assert_held(&tm.lock);
+	tok_trace();
 	while (tess_node_pop_action(tm.node, &a)) {
 		switch (a.kind) {
 		case TESS_ACT_CONNECT:

@@ -955,7 +955,7 @@ chaos_evidence() {
 			# Kept in each VM (large); the directory block writes here.
 			for v in "${VMS[@]}"; do
 				vm "$v" "echo 0 >/sys/kernel/tracing/tracing_on; cat /sys/kernel/tracing/trace >/root/chaos.trace
-					grep -E 'meta [2356] t4 |chaos round' /root/chaos.trace | tail -n 40000" >"$LOGS/chaos.trace.$v" 2>&1 || true
+					grep -E 'meta [23456] t4 |tessera tok |chaos round' /root/chaos.trace | tail -n 40000" >"$LOGS/chaos.trace.$v" 2>&1 || true
 			done
 		fi
 		for v in "${VMS[@]}"; do
@@ -993,6 +993,9 @@ chaos() {
 		local opts=""
 		[ -n "${CHAOS_CHECK:-}" ] && opts="$opts check_copies=1"
 		[ -n "${CHAOS_TRACE:-}" ] && opts="$opts trace_meta=1"
+		# CHAOS_TRACE_TOK=INO: the token server's decisions on the
+		# keys of inode INO go to the trace buffer too.
+		[ -n "${CHAOS_TRACE_TOK:-}" ] && opts="$opts trace_tok_ino=$CHAOS_TRACE_TOK"
 		if [ -n "$opts" ]; then
 			vm "$v" "echo 'options tessera$opts' >/etc/modprobe.d/tessera-check.conf"
 		else

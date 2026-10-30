@@ -248,6 +248,13 @@ and `CHAOS_VICTIM` (default: each VM in turn) select what it does; the file
 system has two block copies of data and metadata over three failure groups.
 `CHAOS_CHECK=1` makes every metadata read compare the copies of directory
 blocks and log those that differ (module parameter `check_copies`).
+`CHAOS_TRACE=1` traces every metadata block read, written, dirtied or
+replayed with its version, and each metadata token change (module parameter
+`trace_meta`, to the ftrace buffer, kept as `/root/chaos.trace` in each VM);
+`CHAOS_TRACE_TOK=INO` adds the token server's decisions on inode `INO`'s
+keys: requester, revoke replies, result and holders after (`trace_tok_ino`).
+Merged across nodes, they show which grant let a node change a block from an
+older version than another node wrote.
 
 ```sh
 tests/vm/vault.sh start chaos 'CHAOS_ROUNDS=12 tests/vm/harness.sh chaos'

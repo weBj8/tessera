@@ -553,6 +553,46 @@ pub unsafe extern "C" fn tess_node_status(n: *const tess_node, buf: *mut u8, cap
     v.len() as i32
 }
 
+/// Debugging aid: trace the token server's decisions on the keys of inode
+/// `ino` (0: off); the lines come out of [`tess_node_take_trace`].
+///
+/// # Safety
+/// `n` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_set_trace_ino(n: *mut tess_node, ino: u64) {
+    // SAFETY: caller contract.
+    if let Some(n) = unsafe { node(n) } {
+        n.svc.trace_ino = ino;
+    }
+}
+
+/// The next traced line (see [`tess_node_set_trace_ino`]) into `buf`
+/// (cut at `cap` bytes); returns its length, 0 when none.
+///
+/// # Safety
+/// `n` must be live; `buf` writable for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_take_trace(
+    n: *mut tess_node,
+    buf: *mut u8,
+    cap: usize,
+) -> usize {
+    // SAFETY: caller contract.
+    let Some(n) = (unsafe { node(n) }) else {
+        return 0;
+    };
+    let Some(l) = n.svc.take_trace() else {
+        return 0;
+    };
+    let len = l.len().min(cap);
+    if buf.is_null() {
+        return 0;
+    }
+    // SAFETY: `buf` is writable for `cap >= len` bytes, `l` is fresh.
+    unsafe { core::ptr::copy_nonoverlapping(l.as_ptr(), buf, len) };
+    len
+}
+
 /// Pop the next action into `out`; returns false when none is pending.
 ///
 /// # Safety
