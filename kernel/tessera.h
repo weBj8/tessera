@@ -211,7 +211,18 @@ struct tess_disk {
 	 * rule 2; a write is durable only once a flush issued after it
 	 * completes). */
 	atomic64_t written, flushed;
+	/* Bytes written since the last background flush was queued; once
+	 * TESS_FLUSH_AHEAD are, one is (`flushing` while it runs), so a
+	 * disk's volatile cache never holds much that an fsync or a commit
+	 * then waits for (§8.2 rule 2). */
+	atomic64_t ahead;
+	unsigned long flushing;
+	struct work_struct flush_work;
+	struct tess_sb *sb;
 };
+
+/* Bytes written to a disk between two background flushes. */
+#define TESS_FLUSH_AHEAD (64ULL << 20)
 
 /* Prefetch reads in flight per node (prefetchThreads, §11.5). */
 #define TESS_PREFETCH_THREADS 64

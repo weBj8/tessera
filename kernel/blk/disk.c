@@ -329,6 +329,34 @@ int tess_disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf, size_t len,
 	return err;
 }
 
+static void disk_flush_work(struct work_struct *w)
+{
+	struct tess_disk *d = container_of(w, struct tess_disk, flush_work);
+
+	/* A failure is left to the fsync or commit that needs the flush:
+	 * `flushed` moves only when it succeeds. */
+	tess_disk_flush(d->sb, d->index);
+	clear_bit(0, &d->flushing);
+}
+
+static void disk_flush_init(struct tess_sb *s, struct tess_disk *d)
+{
+	d->sb = s;
+	INIT_WORK(&d->flush_work, disk_flush_work);
+}
+
+/* A write of `len` bytes completed on `d`: count it, and queue a
+ * background flush every TESS_FLUSH_AHEAD bytes. */
+static void disk_written(struct tess_disk *d, size_t len)
+{
+	atomic64_inc(&d->written);
+	if (atomic64_add_return(len, &d->ahead) >= TESS_FLUSH_AHEAD &&
+	    !test_and_set_bit(0, &d->flushing)) {
+		atomic64_set(&d->ahead, 0);
+		queue_work(tm.wq, &d->flush_work);
+	}
+}
+
 static int disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf,
 		   size_t len, bool write)
 {
@@ -358,7 +386,7 @@ static int disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf,
 	if (write) {
 		err = disk_write(s, d, off, buf, len);
 		if (!err)
-			atomic64_inc(&d->written);
+			disk_written(d, len);
 		return err;
 	}
 	for (i = 0; i < n; i++) {
@@ -1451,6 +1479,7 @@ int tess_disks_grow(struct tess_sb *s)
 		struct tess_disk *d = &s->disks[i];
 
 		memset(d, 0, sizeof(*d));
+		disk_flush_init(s, d);
 		d->index = i + 1;
 		d->n = min_t(u32, tess_fs_n_members(s->fs, d->index),
 			     TESS_MAX_MIRRORS);
@@ -1518,6 +1547,8 @@ int tess_disks_open(struct tess_sb *s)
 		mutex_init(&s->open_lock);
 		s->open_lock_init = true;
 	}
+	for (i = 0; i < s->disks_cap; i++)
+		disk_flush_init(s, &s->disks[i]);
 	for (i = 0; i < s->n_disks && !err; i++) {
 		struct tess_disk *d = &s->disks[i];
 		bool any = false, all_down = true;
@@ -1568,6 +1599,8 @@ void tess_disks_close(struct tess_sb *s)
 {
 	u32 i, j;
 
+	for (i = 0; s->disks && i < s->n_disks; i++)
+		cancel_work_sync(&s->disks[i].flush_work);
 	for (i = 0; s->disks && i < s->n_disks; i++)
 		for (j = 0; j < s->disks[i].n; j++)
 			if (s->disks[i].m[j].bdev_file)
