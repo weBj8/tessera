@@ -255,6 +255,9 @@ struct tess_sb {
 	 * for it shows the holder's stack (tess_lock_report). */
 	pid_t lock_pid;
 	unsigned long lock_at;
+	/* The running operations' token sets (struct tess_tokset), under
+	 * `lock`: a revoke kept waiting for pins shows their holders. */
+	struct list_head toksets;
 	struct tess_fs *fs;
 	struct super_block *sb;
 	u32 n_disks;
@@ -551,6 +554,8 @@ struct tess_tokset;
 int tess_tok_need(struct tess_sb *s, struct tess_tokset **ts);
 /* Unpin and free an operation's tokens; called with the mount locked. */
 void tess_tokset_done(struct tess_sb *s, struct tess_tokset *ts);
+/* Log the operations pinning a key and their stacks; mount locked. */
+void tess_pins_report(struct tess_sb *s, u32 key_type, u64 ino);
 
 /* vfs/flock.c */
 int tess_flock(struct file *file, int cmd, struct file_lock *fl);

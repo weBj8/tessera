@@ -481,6 +481,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	s->wr_epoch = 1;	/* the core's first write epoch */
 	INIT_DELAYED_WORK(&s->withdraw_work, tess_withdraw_work);
 	INIT_LIST_HEAD(&s->list);
+	INIT_LIST_HEAD(&s->toksets);
 	init_waitqueue_head(&s->refs_wq);
 	s->sb = sb;
 	s->name = kstrdup(fc->source, GFP_KERNEL);

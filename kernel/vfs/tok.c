@@ -27,6 +27,7 @@
 #include <linux/namei.h>
 #include <linux/pagemap.h>
 #include <linux/writeback.h>
+#include <linux/sched/debug.h>
 
 #include "../tessera.h"
 
@@ -358,6 +359,9 @@ struct tess_tokent {
 };
 
 struct tess_tokset {
+	struct list_head link;		/* in tess_sb.toksets */
+	struct task_struct *task;	/* the operation's */
+	unsigned long since;		/* jiffies, its first key */
 	int n;
 	struct tess_tokent e[TESS_TOKSET_MAX];
 };
@@ -445,6 +449,11 @@ int tess_tok_need(struct tess_sb *s, struct tess_tokset **tsp)
 		return -EIO;
 	if (!ts) {
 		ts = kzalloc(sizeof(*ts), GFP_NOFS);
+		if (ts) {
+			ts->task = current;
+			ts->since = jiffies;
+			list_add(&ts->link, &s->toksets);
+		}
 		*tsp = ts;
 	}
 	for (i = 0; ts && i < ts->n; i++) {
@@ -491,7 +500,28 @@ void tess_tokset_done(struct tess_sb *s, struct tess_tokset *ts)
 		if (ts->e[i].pinned)
 			tess_fs_tok_unpin(s->fs, ts->e[i].key_type,
 					  ts->e[i].ino);
+	list_del(&ts->link);
 	kfree(ts);
+}
+
+void tess_pins_report(struct tess_sb *s, u32 key_type, u64 ino)
+{
+	struct tess_tokset *ts;
+	int i;
+
+	list_for_each_entry(ts, &s->toksets, link) {
+		for (i = 0; i < ts->n; i++)
+			if (ts->e[i].pinned && !tokent_cmp(&ts->e[i], key_type, ino))
+				break;
+		if (i == ts->n)
+			continue;
+		/* The task is in its operation: it unlinks the set (under
+		 * the mount lock, held here) before it can exit. */
+		pr_warn("tessera: key %u/%llu pinned by pid %d (%s) for %u ms, %d keys:\n",
+			key_type, ino, task_pid_nr(ts->task), ts->task->comm,
+			jiffies_to_msecs(jiffies - ts->since), ts->n);
+		sched_show_task(ts->task);
+	}
 }
 
 /* Start a metadata operation: lock the mount (tokens come on demand). */
@@ -621,6 +651,7 @@ static u32 begin_revoke(struct tess_sb *s, const struct tess_revoke_req *q)
 			pr_warn("tessera: revoke of key %u/%llu waits 20 s for its users\n",
 				key_type, ino);
 			tess_fs_tok_dump(s->fs);
+			tess_pins_report(s, key_type, ino);
 			reported = true;
 		}
 		tess_unlock(s);
