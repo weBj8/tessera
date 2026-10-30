@@ -1019,8 +1019,10 @@ pub struct TokClient {
     /// counted, and it went on with cached blocks others changed (lost
     /// updates). Only the last [`GIVEN_UP_KEEP`] are kept: the window is
     /// a thread's wakeup.
-    given_up: BTreeMap<TokenKey, u64>,
-    given_up_order: alloc::collections::VecDeque<TokenKey>,
+    given_up: BTreeMap<TokenKey, (u64, u64)>,
+    /// `given_up` by stamp of the last give-up (the oldest first).
+    given_up_order: BTreeMap<u64, TokenKey>,
+    given_up_stamp: u64,
     /// The report being sent in pages ([`TokClient::report_page`]).
     report_snap: Vec<tess_proto::msg::HeldToken>,
 }
@@ -1201,12 +1203,12 @@ impl TokClient {
         let mut added = None;
         let contended = held_on_contention(&key)
             && (self.given_up.contains_key(&key) || self.toks.get(&key).is_some_and(|h| h.revoked));
-        if let Some(g) = self.given_up.get(&key).copied() {
+        if let Some(&(g, _)) = self.given_up.get(&key) {
             if seq <= g {
                 // A reply older than a grant already given up.
                 return None;
             }
-            self.given_up.remove(&key);
+            self.forget_given_up(&key);
         }
         let e = self.toks.entry(key).or_insert_with(Held::new);
         if seq >= e.seq {
@@ -1316,18 +1318,35 @@ impl TokClient {
     /// of one key overlap) must not let a grant the server counted given
     /// up with an earlier answer be installed after all (seed 625 of
     /// `tests/tokmodel.rs`).
+    ///
+    /// The least recently given up are forgotten first, each by its own
+    /// stamp: a key given up, granted again and given up again must not
+    /// be forgotten for its first give-up (a busy directory's late grants
+    /// were installed once 16384 give-ups had gone by, c12).
     fn give_up(&mut self, key: TokenKey, seq: u64) {
-        match self.given_up.get_mut(&key) {
-            Some(g) => *g = (*g).max(seq),
-            None => {
-                self.given_up.insert(key, seq);
-                self.given_up_order.push_back(key);
+        self.given_up_stamp += 1;
+        let stamp = self.given_up_stamp;
+        let seq = match self.given_up.get(&key) {
+            Some(&(g, old)) => {
+                self.given_up_order.remove(&old);
+                g.max(seq)
             }
+            None => seq,
+        };
+        self.given_up.insert(key, (seq, stamp));
+        self.given_up_order.insert(stamp, key);
+        while self.given_up.len() > GIVEN_UP_KEEP {
+            let Some((_, k)) = self.given_up_order.pop_first() else {
+                break;
+            };
+            self.given_up.remove(&k);
         }
-        while self.given_up_order.len() > GIVEN_UP_KEEP {
-            if let Some(k) = self.given_up_order.pop_front() {
-                self.given_up.remove(&k);
-            }
+    }
+
+    /// Forget that grants of `key` were given up (a newer one is held).
+    fn forget_given_up(&mut self, key: &TokenKey) {
+        if let Some((_, stamp)) = self.given_up.remove(key) {
+            self.given_up_order.remove(&stamp);
         }
     }
 
@@ -1388,7 +1407,7 @@ impl TokClient {
         if ticket == 0 || ticket == NOTHING_HELD {
             return;
         }
-        let g = self.given_up.get(&key).copied().unwrap_or(0);
+        let g = self.given_up.get(&key).map_or(0, |e| e.0);
         if ticket > g {
             self.give_up(key, ticket);
         }
@@ -2632,5 +2651,39 @@ mod tests {
         assert_eq!(c.mode(&k), Mode::Nl);
         c.granted(k, Mode::Ro, 63);
         assert_eq!(c.mode(&k), Mode::Ro);
+    }
+
+    /// A key given up again and again (a busy directory) after more
+    /// than `GIVEN_UP_KEEP` give-ups still refuses its late grants: its
+    /// old places in the eviction order must not evict its live entry
+    /// (c12: a late grant of `/w` installed, two nodes wrote its block
+    /// from different versions, acknowledged names were lost).
+    #[test]
+    fn a_busy_key_keeps_refusing_late_grants() {
+        let k = TokenKey::InodeObj { ino: 80 };
+        let mut c = TokClient::new();
+        let mut seq = 1;
+        for _ in 0..GIVEN_UP_KEEP + 8 {
+            c.granted(k, Mode::Ro, seq);
+            assert_eq!(c.mode(&k), Mode::Ro);
+            assert!(matches!(c.begin_revoke(&k, true), Revoke::Proceed { .. }));
+            // The round's ticket takes a grant still on its way.
+            c.end_revoke_idle(seq + 1, k, Mode::Nl, false);
+            c.granted(k, Mode::Xw, seq + 1);
+            assert_eq!(c.mode(&k), Mode::Nl, "late grant {} installed", seq + 1);
+            seq += 2;
+        }
+        let last = seq - 1;
+        // Many other keys given up once: the oldest are forgotten, the
+        // busy key's last give-up is not.
+        for ino in 1000..1000 + GIVEN_UP_KEEP as u64 - 1 {
+            let o = TokenKey::InodeObj { ino };
+            c.granted(o, Mode::Ro, seq);
+            assert!(matches!(c.begin_revoke(&o, true), Revoke::Proceed { .. }));
+            c.end_revoke_idle(seq, o, Mode::Nl, false);
+            seq += 1;
+        }
+        c.granted(k, Mode::Xw, last);
+        assert_eq!(c.mode(&k), Mode::Nl);
     }
 }
