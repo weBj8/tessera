@@ -566,7 +566,7 @@ On `TokRevoke` a holder:
 
 1. Waits until the operations using the key on this node finish (they pin it).
 2. For metadata keys given up from `XW`: commits its journal and writes a checkpoint (§8.2 rule 5).
-3. For `Range`: writes back the file's dirty pages and its size and mtime.
+3. For `Range`: writes back the file's dirty pages in the bytes given up, and its size and mtime, at once: not by inode writeback, which waits for a writeback of the file already under way (the holder's other bytes, maybe hundreds of MiB).
 4. Drops what the new mode does not let it keep: cached metadata units read under the key; for `Range`, the file's page cache (unmapping mmaps).
 5. Replies with the mode it keeps.
 

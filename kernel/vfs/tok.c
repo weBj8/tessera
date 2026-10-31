@@ -713,9 +713,18 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 				err = filemap_write_and_wait_range(inode->i_mapping,
 								   lo, hi);
 				/* Size and times published (only growing:
-				 * other nodes may hold other bytes). */
-				if (!err)
-					err = sync_inode_metadata(inode, 1);
+				 * other nodes may hold other bytes), at
+				 * once: sync_inode_metadata would wait for
+				 * a writeback of the inode under way, all of
+				 * the file's other ranges, which the bytes
+				 * given up do not need. */
+				if (!err) {
+					struct writeback_control wbc = {
+						.sync_mode = WB_SYNC_ALL,
+					};
+
+					err = tess_write_inode(inode, &wbc);
+				}
 				/* Others may change the size from now on. */
 				WRITE_ONCE(TESS_I(inode)->size_valid, false);
 			}
