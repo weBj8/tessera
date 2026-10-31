@@ -1539,18 +1539,24 @@ impl Fs {
     pub fn lookup(&mut self, dir: u64, name: &[u8]) -> Result<Option<Attr>, FsError> {
         self.ready()?;
         check_name(name)?;
-        self.run(|c| match c.dir_lookup(dir, name)? {
-            Some((ino, _)) => {
-                let d = c.inode(ino).map_err(|e| {
-                    if e == FsError::Stale {
-                        FsError::Corrupt
-                    } else {
-                        e
-                    }
-                })?;
-                Ok(Some(attr(ino, &d, c.geo)))
+        self.run(|c| lookup_in(c, dir, name))
+    }
+
+    /// [`Fs::lookup`] of a name about to be created (an `O_CREAT` open,
+    /// `mkdir`, `mknod`, a link or a rename's target): the directory's
+    /// keys are taken in `XW` at once. Read in `RO` first, the create
+    /// asked for `XW` next: two revokes per handoff of a directory nodes
+    /// create in together, the second while the others' `RO` stood in
+    /// the way.
+    pub fn lookup_to_create(&mut self, dir: u64, name: &[u8]) -> Result<Option<Attr>, FsError> {
+        self.ready()?;
+        check_name(name)?;
+        self.run(|c| {
+            c.need(TokenKey::InodeObj { ino: dir }, Mode::Xw)?;
+            if let Some(k) = c.rec_key(dir) {
+                c.need(k, Mode::Xw)?;
             }
-            None => Ok(None),
+            lookup_in(c, dir, name)
         })
     }
 
@@ -4163,6 +4169,22 @@ pub(super) fn init_record(c: &mut Ctx<'_>, ino: u64) -> Result<u32, FsError> {
         // Never used, or garbage in a slot that was never initialized.
         _ => 1,
     })
+}
+
+fn lookup_in(c: &mut Ctx<'_>, dir: u64, name: &[u8]) -> Result<Option<Attr>, FsError> {
+    match c.dir_lookup(dir, name)? {
+        Some((ino, _)) => {
+            let d = c.inode(ino).map_err(|e| {
+                if e == FsError::Stale {
+                    FsError::Corrupt
+                } else {
+                    e
+                }
+            })?;
+            Ok(Some(attr(ino, &d, c.geo)))
+        }
+        None => Ok(None),
+    }
 }
 
 /// Create `name` in `dir` (the body of [`Fs::create`], shared with a

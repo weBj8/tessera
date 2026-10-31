@@ -1569,6 +1569,34 @@ pub unsafe extern "C" fn tess_fs_getattr(f: *mut tess_fs, ino: u64, out: *mut te
     })
 }
 
+/// [`tess_fs_lookup`] / [`tess_fs_lookup_create`]: `create` takes the
+/// directory's keys in `XW` first (live directories; a snapshot's are
+/// never changed).
+fn lookup_one(f: &mut tess_fs, dir: u64, name: &[u8], create: bool, out: *mut tess_attr) -> i32 {
+    let view = split_view(dir).1;
+    match viewed(f, dir, |x, d| {
+        if create && view.is_none() {
+            x.lookup_to_create(d, name)
+        } else {
+            x.lookup(d, name)
+        }
+    })
+    .map(|o| {
+        o.map(|mut a| {
+            a.ino = join_view(a.ino, view);
+            a
+        })
+    }) {
+        Ok(Some(a)) => {
+            // SAFETY: caller contract.
+            unsafe { put(out, cattr(&a)) };
+            0
+        }
+        Ok(None) => errno(FsError::NoEnt),
+        Err(e) => errno(e),
+    }
+}
+
 /// `-ENOENT` if `name` does not exist.
 ///
 /// # Safety
@@ -1585,21 +1613,26 @@ pub unsafe extern "C" fn tess_fs_lookup(
     let (Some(f), name) = (unsafe { fs(f) }, unsafe { slice(name, len) }) else {
         return TESS_EINVAL;
     };
-    let view = split_view(dir).1;
-    match viewed(f, dir, |x, d| x.lookup(d, name)).map(|o| {
-        o.map(|mut a| {
-            a.ino = join_view(a.ino, view);
-            a
-        })
-    }) {
-        Ok(Some(a)) => {
-            // SAFETY: caller contract.
-            unsafe { put(out, cattr(&a)) };
-            0
-        }
-        Ok(None) => errno(FsError::NoEnt),
-        Err(e) => errno(e),
-    }
+    lookup_one(f, dir, name, false, out)
+}
+
+/// [`tess_fs_lookup`] of a name about to be created (`Fs::lookup_to_create`).
+///
+/// # Safety
+/// `f` must be live; `name` readable for `len`; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_lookup_create(
+    f: *mut tess_fs,
+    dir: u64,
+    name: *const u8,
+    len: usize,
+    out: *mut tess_attr,
+) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(f), name) = (unsafe { fs(f) }, unsafe { slice(name, len) }) else {
+        return TESS_EINVAL;
+    };
+    lookup_one(f, dir, name, true, out)
 }
 
 /// # Safety

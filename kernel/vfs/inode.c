@@ -8,6 +8,7 @@
 #include <linux/fs.h>
 #include <linux/fileattr.h>
 #include <linux/pagemap.h>
+#include <linux/namei.h>
 #include <linux/slab.h>
 #include <linux/writeback.h>
 
@@ -215,8 +216,17 @@ static struct dentry *tess_lookup(struct inode *dir, struct dentry *d,
 	if (err)
 		return ERR_PTR(err);
 	gen = atomic_long_read(&s->meta_gen);
-	err = TESS_RUN(s, tess_fs_lookup(s->fs, dir->i_ino, d->d_name.name,
-					 d->d_name.len, &a));
+	/* A name about to be created: the directory in XW at once, not RO
+	 * now and XW for the create (two revokes per handoff of a directory
+	 * nodes create in together). */
+	if (flags & (LOOKUP_CREATE | LOOKUP_EXCL | LOOKUP_RENAME_TARGET))
+		err = TESS_RUN(s, tess_fs_lookup_create(s->fs, dir->i_ino,
+							d->d_name.name,
+							d->d_name.len, &a));
+	else
+		err = TESS_RUN(s, tess_fs_lookup(s->fs, dir->i_ino,
+						 d->d_name.name,
+						 d->d_name.len, &a));
 	tess_meta_end(s);
 	if (!err)
 		inode = tess_iget(dir->i_sb, &a);
