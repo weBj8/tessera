@@ -269,10 +269,18 @@ impl Services {
         self.trace.pop_front()
     }
 
+    /// The keys of the traced inode, its record's too (two records a
+    /// unit, the default geometry: the server does not know the file
+    /// system's).
     fn traced(&self, k: &TokenKey) -> bool {
         self.trace_ino != 0
-            && matches!(k, TokenKey::InodeObj { ino } | TokenKey::Inode { ino }
-                | TokenKey::Range { ino } if *ino == self.trace_ino)
+            && match *k {
+                TokenKey::InodeObj { ino } | TokenKey::Inode { ino } | TokenKey::Range { ino } => {
+                    ino == self.trace_ino
+                }
+                TokenKey::InodeRec { unit } => unit == self.trace_ino / 2,
+                _ => false,
+            }
     }
 
     /// Holders that did not answer a revoke within its deadline lately
