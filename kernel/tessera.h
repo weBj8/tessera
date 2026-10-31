@@ -283,6 +283,10 @@ struct tess_sb {
 	struct list_head list;		/* tm.mounts */
 	atomic_t refs;			/* revoke handlers using it */
 	wait_queue_head_t refs_wq;
+	/* Token events (a pin dropped, a revoke ended), counted; waiters for
+	 * a revoking token or for pins to go sleep on `tok_wq` (tok_wait). */
+	atomic_long_t tok_ev;
+	wait_queue_head_t tok_wq;
 	/* Bumped whenever the metadata token is lost: cached dentries and
 	 * attributes from before are revalidated (d_time holds the value). */
 	atomic_long_t meta_gen;
@@ -408,6 +412,8 @@ void tess_lock(struct tess_sb *s);
 bool tess_trylock(struct tess_sb *s);
 void tess_unlock(struct tess_sb *s);
 void tess_lock_report(struct tess_sb *s, const char *why);
+void tess_lock_reporting(struct tess_sb *s, const char *why,
+			 unsigned long report_at);
 
 /*
  * Run a tess_fs_* call until it no longer needs I/O, executing the queued

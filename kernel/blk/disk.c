@@ -15,6 +15,7 @@
 #include <linux/blkdev.h>
 #include <linux/delay.h>
 #include <linux/mm.h>
+#include <linux/pid_namespace.h>
 #include <linux/sched/debug.h>
 #include <linux/sched/mm.h>
 #include <linux/slab.h>
@@ -52,6 +53,43 @@ void tess_unlock(struct tess_sb *s)
 	mutex_unlock(&s->lock);
 }
 
+struct lock_wait {
+	struct timer_list t;
+	struct tess_sb *s;
+	const char *why;
+};
+
+static void lock_wait_report(struct timer_list *t)
+{
+	struct lock_wait *w = timer_container_of(w, t, t);
+
+	tess_lock_report(w->s, w->why);
+}
+
+/*
+ * tess_lock, saying who holds the lock (tess_lock_report) if it is still
+ * waited for at `report_at` (jiffies). It queues on the mutex: polling it
+ * with tess_trylock lost to busy operations for 100s of ms (each revoke of
+ * a shared directory waited 30 ms on average for the lock it polled).
+ */
+void tess_lock_reporting(struct tess_sb *s, const char *why,
+			 unsigned long report_at)
+{
+	struct lock_wait w = { .s = s, .why = why };
+
+	if (tess_trylock(s))
+		return;
+	if (time_after_eq(jiffies, report_at)) {
+		tess_lock(s);
+		return;
+	}
+	timer_setup_on_stack(&w.t, lock_wait_report, 0);
+	mod_timer(&w.t, report_at);
+	tess_lock(s);
+	timer_delete_sync(&w.t);
+	timer_destroy_on_stack(&w.t);
+}
+
 /*
  * The mount lock has kept `why` waiting long: log who holds it, for how
  * long, and its stack (a revoke not answered in time gets this node
@@ -71,7 +109,7 @@ void tess_lock_report(struct tess_sb *s, const char *why)
 	pr_warn("tessera: %s waits for the mount lock of %16phN, held by pid %d for %u ms:\n",
 		why, s->fs_id, pid, jiffies_to_msecs(jiffies - at));
 	rcu_read_lock();
-	t = pid_task(find_vpid(pid), PIDTYPE_PID);
+	t = pid_task(find_pid_ns(pid, &init_pid_ns), PIDTYPE_PID);
 	if (t)
 		get_task_struct(t);
 	rcu_read_unlock();

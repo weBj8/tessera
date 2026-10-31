@@ -483,6 +483,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	INIT_LIST_HEAD(&s->list);
 	INIT_LIST_HEAD(&s->toksets);
 	init_waitqueue_head(&s->refs_wq);
+	init_waitqueue_head(&s->tok_wq);
 	s->sb = sb;
 	s->name = kstrdup(fc->source, GFP_KERNEL);
 	if (!s->name) {

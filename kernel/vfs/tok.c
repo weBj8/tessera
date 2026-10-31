@@ -31,6 +31,26 @@
 
 #include "../tessera.h"
 
+/* A token event: a pin dropped, or a revoke ended (under the mount lock). */
+static void tok_event(struct tess_sb *s)
+{
+	atomic_long_inc(&s->tok_ev);
+	/* Pairs with the waiter's barrier in prepare_to_wait. */
+	if (wq_has_sleeper(&s->tok_wq))
+		wake_up_all(&s->tok_wq);
+}
+
+/*
+ * Wait (the mount lock dropped) for a token event after `ev`, read under
+ * the lock, or 1 ms at most: a contended token held a moment after its
+ * grant (HOLD_MS) frees without one.
+ */
+static void tok_wait(struct tess_sb *s, long ev)
+{
+	wait_event_timeout(s->tok_wq, atomic_long_read(&s->tok_ev) != ev,
+			   msecs_to_jiffies(1));
+}
+
 /* A just-granted token is left alone this long so its requester can use it
  * once (anti-livelock), then revoked regardless. */
 #define TESS_REVOKE_GRACE_MS 100
@@ -189,17 +209,19 @@ int tess_tok_get_with(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
 			return -EIO;
 		u32 got;
 		u64 seq;
+		long ev;
 		int r, err;
 
 		tess_lock(s);
 		r = tess_fs_tok_pin(s->fs, key_type, ino, mode);
+		ev = atomic_long_read(&s->tok_ev);
 		tess_unlock(s);
 		if (r == TESS_TOK_PINNED)
 			return 0;
 		if (r < 0)
 			return r;
 		if (r == TESS_TOK_REVOKING) {
-			msleep(1);
+			tok_wait(s, ev);
 			continue;
 		}
 		tok_inflight_begin(s);
@@ -239,17 +261,19 @@ int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 			return -EIO;
 		u32 got;
 		u64 seq;
+		long ev;
 		int r, err;
 
 		tess_lock(s);
 		r = tess_fs_tok_pin(s->fs, key_type, ino, mode);
+		ev = atomic_long_read(&s->tok_ev);
 		tess_unlock(s);
 		if (r == TESS_TOK_PINNED)
 			return 0;
 		if (r < 0)
 			return r;
 		if (r == TESS_TOK_REVOKING) {
-			msleep(1);
+			tok_wait(s, ev);
 			continue;
 		}
 		/* Server 0: the file system's current token server. */
@@ -278,19 +302,21 @@ int tess_range_tok_get(struct tess_sb *s, u64 ino, u32 mode, u64 start,
 	for (;;) {
 		u32 got;
 		u64 seq;
+		long ev;
 		int r, err;
 
 		if (READ_ONCE(s->expelled))
 			return -EIO;
 		tess_lock(s);
 		r = tess_fs_tok_pin_range(s->fs, ino, mode, start, end);
+		ev = atomic_long_read(&s->tok_ev);
 		tess_unlock(s);
 		if (r == TESS_TOK_PINNED)
 			return 0;
 		if (r < 0)
 			return r;
 		if (r == TESS_TOK_REVOKING) {
-			msleep(1);
+			tok_wait(s, ev);
 			continue;
 		}
 		tok_inflight_begin(s);
@@ -323,6 +349,7 @@ void tess_range_tok_put(struct tess_sb *s, u64 ino, u32 mode, u64 start,
 {
 	tess_lock(s);
 	tess_fs_tok_unpin_range(s->fs, ino, mode, start, end);
+	tok_event(s);
 	tess_unlock(s);
 }
 
@@ -330,6 +357,7 @@ void tess_tok_put(struct tess_sb *s, u32 key_type, u64 ino)
 {
 	tess_lock(s);
 	tess_fs_tok_unpin(s->fs, key_type, ino);
+	tok_event(s);
 	tess_unlock(s);
 }
 
@@ -337,6 +365,7 @@ void tess_tok_put_mode(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 {
 	tess_lock(s);
 	tess_fs_tok_unpin_mode(s->fs, key_type, ino, mode);
+	tok_event(s);
 	tess_unlock(s);
 }
 
@@ -426,8 +455,10 @@ static int tok_pin(struct tess_sb *s, const struct tess_tokent *e)
 		if (r < 0)
 			return r;
 		if (r == TESS_TOK_REVOKING) {
+			long ev = atomic_long_read(&s->tok_ev);
+
 			tess_unlock(s);
-			msleep(1);
+			tok_wait(s, ev);
 			tess_lock(s);
 			continue;
 		}
@@ -500,6 +531,7 @@ void tess_tokset_done(struct tess_sb *s, struct tess_tokset *ts)
 		if (ts->e[i].pinned)
 			tess_fs_tok_unpin(s->fs, ts->e[i].key_type,
 					  ts->e[i].ino);
+	tok_event(s);
 	list_del(&ts->link);
 	kfree(ts);
 }
@@ -615,24 +647,23 @@ static u32 begin_revoke(struct tess_sb *s, const struct tess_revoke_req *q)
 	u64 ino = q->key_ino;
 	unsigned long start = jiffies;
 	bool reported = false;
+	char why[48];
 
 	for (;;) {
 		bool force = time_after(jiffies, start +
 					msecs_to_jiffies(TESS_REVOKE_GRACE_MS));
+		long ev;
 		int r;
 
 		/* Kept waiting for the mount lock: say by whom, while there
 		 * is still time before the revoke deadline (45 s). */
-		while (!tess_trylock(s)) {
-			if (!reported && time_after(jiffies, start + 20 * HZ)) {
-				char why[48];
-
-				snprintf(why, sizeof(why), "revoke of key %u/%llu",
-					 key_type, ino);
-				tess_lock_report(s, why);
-				reported = true;
-			}
-			msleep(1);
+		if (reported) {
+			tess_lock(s);
+		} else {
+			snprintf(why, sizeof(why), "revoke of key %u/%llu",
+				 key_type, ino);
+			tess_lock_reporting(s, why, start + 20 * HZ);
+			reported = time_after_eq(jiffies, start + 20 * HZ);
 		}
 		if (key_type == TESS_KEY_RANGE)
 			r = tess_fs_tok_begin_revoke_range(s->fs, ino, q->rstart,
@@ -654,8 +685,9 @@ static u32 begin_revoke(struct tess_sb *s, const struct tess_revoke_req *q)
 			tess_pins_report(s, key_type, ino);
 			reported = true;
 		}
+		ev = atomic_long_read(&s->tok_ev);
 		tess_unlock(s);
-		msleep(1);
+		tok_wait(s, ev);
 	}
 }
 
@@ -764,6 +796,8 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 		tess_fs_tok_end_revoke(s->fs, q->key_type, q->key_ino, keep,
 				       !atomic_read(&s->tok_inflight),
 				       q->ticket, seq);
+	/* Operations waiting for the token go on (to ask for it again). */
+	tok_event(s);
 	tess_unlock(s);
 	if (forget)
 		tess_forget_acls(s, q->key_type, q->key_ino);
