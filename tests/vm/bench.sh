@@ -201,10 +201,13 @@ p_randread() {
 p_meta_private() { meta "$1" "$M/meta.$2"; }
 # One directory for all: a fifth of the files each (they contend).
 p_meta_shared() { meta "$1" "$M/shared" $((FILES / 5)) "n$2."; }
-# Disjoint 64 MiB ranges of one shared file, 1 MiB writes, fsync.
+# Disjoint 64 MiB ranges of one shared file, 1 MiB writes, fsync. The
+# file is made first, sparse and of its full size: fio lays out a file it
+# finds missing or short with O_EXCL, and the nodes racing to make it
+# then failed with EEXIST (a run of 0 MiB/s, on any file system).
 p_sharedfile() {
 	fio_run "$1" shared --filename=$M/shared.dat --rw=write --bs=1M --size=64M \
-		--offset=$(($2 * 64))M --end_fsync=1 --allow_file_create=1
+		--offset=$(($2 * 64))M --end_fsync=1
 }
 
 sum() { awk -v k="$1" '{s += $k} END {printf "%.0f", s}'; }
@@ -238,6 +241,7 @@ multi_node() {
 	result $c create-shared-dir "$(sum 1 <<<"$r")" ops/s
 	result $c unlink-shared-dir "$(sum 3 <<<"$r")" ops/s
 	log "$c: every node writes its own range of one shared file"
+	vm "${VMS[0]}" "truncate -s $((${#VMS[@]} * 64))M $M/shared.dat && sync"
 	r=$(parallel p_sharedfile | sum 1)
 	result $c shared-file-write "$r" MiB/s
 }
