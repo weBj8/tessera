@@ -641,16 +641,18 @@ impl TokServer {
                 });
                 continue;
             }
-            // A writer is revoking this key: others wait their turn, its
-            // holders too. A node asks only for what it does not hold, so
-            // a holder asking again has given the key up and its reply is
-            // on its way through the writer's retry: granted again now
-            // (the server's own node, its holder, asks before the reply is
-            // back), the reply is older than its grant and the writer
-            // revokes again, round after round (creates in one directory
-            // on three nodes: the writer waited 240 ms over three rounds).
+            // A writer is revoking this key: others wait their turn (a
+            // holder asking again for what it holds is not taking a turn).
+            let holds = if r.key.is_range() {
+                covers_range(&st.segs_of(from), r.required, r.mode)
+            } else {
+                st.holders
+                    .iter()
+                    .any(|h| h.node == from && covers(h.mode, r.mode))
+            };
             if let Some(w) = st.waiter.as_mut()
                 && w.node != from
+                && !holds
                 && overlaps(w.range, r.required)
             {
                 if w.budget > 0 {
@@ -2185,17 +2187,15 @@ mod tests {
         let TokResult::Granted { seq, .. } = g.results[0] else {
             panic!()
         };
-        // Node 2 (a reader: no turn kept for it) is told to revoke node
-        // 1, but node 1 re-acquires first.
-        let mut b = a.clone();
-        b.keys[0].mode = Mode::Ro;
-        let g2 = ts.acquire(FS, 2, &b);
+        // Node 2 is told to revoke node 1, but node 1 re-acquires first.
+        let g2 = ts.acquire(FS, 2, &a);
         assert!(matches!(g2.results[0], TokResult::Busy { .. }));
         let g1 = ts.acquire(FS, 1, &a);
         let TokResult::Granted { seq: seq1, .. } = g1.results[0] else {
             panic!()
         };
         assert!(seq1 > seq);
+        let mut b = a.clone();
         b.revoke_replies = vec![TokRevokeReply {
             ticket: 1,
             key: META,
@@ -2323,60 +2323,6 @@ mod tests {
         ));
         assert!(matches!(
             ts.acquire(FS, 3, &req(3, Mode::Ro, vec![])).results[0],
-            TokResult::Busy { .. }
-        ));
-    }
-
-    /// A holder that gave the key up to a revoking writer and asks again
-    /// before the writer's retry (which carries its reply) waits its turn:
-    /// granted at once, its reply would be older than its grant and the
-    /// writer would have to revoke again.
-    #[test]
-    fn a_holder_asking_again_waits_for_the_revoking_writer() {
-        let k = TokenKey::InodeObj { ino: 1 };
-        let req = |node: u32, replies: Vec<TokRevokeReply>| TokAcquire {
-            req_id: u64::from(node),
-            epochs: Epochs::default(),
-            flags: 0,
-            keys: vec![TokReq {
-                key: k,
-                mode: Mode::Xw,
-                required: Range64::FULL,
-                desired: Range64::FULL,
-            }],
-            revoke_replies: replies,
-        };
-        let mut ts = TokServer::new();
-        let TokResult::Granted { seq: s1, .. } = ts.acquire(FS, 1, &req(1, vec![])).results[0]
-        else {
-            panic!()
-        };
-        let TokResult::Busy { revoke_ticket, .. } = ts.acquire(FS, 2, &req(2, vec![])).results[0]
-        else {
-            panic!()
-        };
-        // Node 1 gives it up and asks again before node 2 is back.
-        assert!(matches!(
-            ts.acquire(FS, 1, &req(1, vec![])).results[0],
-            TokResult::Denied {
-                err: tess_proto::msg::TokErr::Recovering,
-                ..
-            }
-        ));
-        let rep = TokRevokeReply {
-            ticket: revoke_ticket,
-            key: k,
-            kept_mode: Mode::Nl,
-            kept: Vec::new(),
-            seq: s1,
-            data: None,
-        };
-        assert!(matches!(
-            ts.acquire(FS, 2, &req(2, vec![rep])).results[0],
-            TokResult::Granted { .. }
-        ));
-        assert!(matches!(
-            ts.acquire(FS, 1, &req(1, vec![])).results[0],
             TokResult::Busy { .. }
         ));
     }
