@@ -108,7 +108,17 @@ struct tess_revoke_req {
 	u64 ticket;
 	/* The bytes [rstart, rend) of a range key given up (§9.2). */
 	u64 rstart, rend;
+	/* What the revoke is doing (a string literal; NULL: queued) and the
+	 * worker doing it: logged, with its stack, when the revoke is not
+	 * answered 20 s after it came in (the deadline is 45 s, §9.4). */
+	const char *phase;
+	struct task_struct *task;
 };
+
+static inline void tess_revoke_at(struct tess_revoke_req *q, const char *phase)
+{
+	WRITE_ONCE(q->phase, phase);
+}
 
 extern struct tess_module tm;
 
@@ -600,7 +610,7 @@ void tess_mount_unregister(struct tess_sb *s);
 struct tess_sb *tess_mount_get(const u8 fs_id[16]);
 struct tess_sb *tess_mount_get_by_name(const char *name, size_t len);
 void tess_mount_put(struct tess_sb *s);
-void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
+void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 			u32 *kept, u64 *seq);
 extern const struct dentry_operations tess_dops;
 extern const struct export_operations tess_export_ops;

@@ -12,6 +12,7 @@
  */
 #include <linux/blkdev.h>
 #include <linux/delay.h>
+#include <linux/sched/debug.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 
@@ -508,8 +509,39 @@ void tess_served_close(void)
 
 struct tess_revoke {
 	struct work_struct work;
+	/* Says where the revoke is if it takes 20 s (deadline: 45 s). */
+	struct timer_list watch;
 	struct tess_revoke_req req;
 };
+
+#define TESS_REVOKE_WATCH (20 * HZ)
+
+/*
+ * A revoke not answered 20 s after it came in: log what it is doing and
+ * the stack of its worker, while there is still time before its token
+ * server has this node declared failed (release13: a node missed the
+ * deadline and nothing said why).
+ */
+static void revoke_watch(struct timer_list *t)
+{
+	struct tess_revoke *r = timer_container_of(r, t, watch);
+	struct tess_revoke_req *q = &r->req;
+	const char *phase = READ_ONCE(q->phase);
+	struct task_struct *task = READ_ONCE(q->task);
+
+	pr_warn("tessera: revoke of key %u/%llu for node %u not answered after 20 s: %s\n",
+		q->key_type, q->key_ino, q->from,
+		phase ?: "queued, no worker has taken it");
+	/* The worker stays until the timer is deleted (synchronously). */
+	if (task)
+		sched_show_task(task);
+}
+
+static void revoke_free(struct tess_revoke *r)
+{
+	timer_delete_sync(&r->watch);
+	kfree(r);
+}
 
 static void tess_revoke_work(struct work_struct *w)
 {
@@ -519,6 +551,8 @@ static void tess_revoke_work(struct work_struct *w)
 	u32 kept = TESS_MODE_NL;
 	u64 seq = 0;
 
+	WRITE_ONCE(q->task, current);
+	tess_revoke_at(q, "finding the mount");
 	s = tess_mount_get(q->fs_id);
 	if (s && READ_ONCE(s->withdrawn)) {
 		/* Withdrawn (§15.5): it holds nothing, but until its token
@@ -526,6 +560,7 @@ static void tess_revoke_work(struct work_struct *w)
 		bool refuse = tess_withdrawn_unacked(s);
 
 		tess_mount_put(s);
+		tess_revoke_at(q, "answering (node lock)");
 		mutex_lock(&tm.lock);
 		if (refuse)
 			tess_node_tok_revoke_refuse(tm.node, q->from, q->xid);
@@ -535,19 +570,20 @@ static void tess_revoke_work(struct work_struct *w)
 						   q->key_ino, TESS_MODE_NL, 0);
 		tess_run_actions();
 		mutex_unlock(&tm.lock);
-		kfree(r);
+		revoke_free(r);
 		return;
 	}
 	if (s) {
 		tess_handle_revoke(s, q, &kept, &seq);
 		tess_mount_put(s);
 	}
+	tess_revoke_at(q, "answering (node lock)");
 	mutex_lock(&tm.lock);
 	tess_node_tok_revoke_reply(tm.node, q->from, q->xid, q->ticket,
 				   q->key_type, q->key_ino, kept, seq);
 	tess_run_actions();
 	mutex_unlock(&tm.lock);
-	kfree(r);
+	revoke_free(r);
 }
 
 void tess_queue_revoke(const struct tess_action *a)
@@ -564,6 +600,8 @@ void tess_queue_revoke(const struct tess_action *a)
 	r->req.ticket = a->ticket;
 	r->req.rstart = a->range_start;
 	r->req.rend = a->range_end;
+	timer_setup(&r->watch, revoke_watch, 0);
+	mod_timer(&r->watch, jiffies + TESS_REVOKE_WATCH);
 	queue_work(tm.svc_wq, &r->work);
 }
 

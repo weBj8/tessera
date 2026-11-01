@@ -691,7 +691,7 @@ static u32 begin_revoke(struct tess_sb *s, const struct tess_revoke_req *q)
 	}
 }
 
-void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
+void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 			u32 *kept, u64 *seq)
 {
 	u32 held, keep;
@@ -699,12 +699,14 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 	int err = 0;
 
 	if (q->key_type == TESS_KEY_FLOCK || q->key_type == TESS_KEY_OPEN) {
+		tess_revoke_at(q, "flock or open token");
 		tess_lock(s);
 		tess_flock_revoke(s, q, kept, seq);
 		tess_unlock(s);
 		return;
 	}
 	atomic64_inc(&s->cnt.tok_revokes);
+	tess_revoke_at(q, "waiting for the mount lock or the token's users");
 	held = begin_revoke(s, q);
 	keep = kept_mode(held, q->mode);
 
@@ -717,7 +719,9 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 		 * holder commits and checkpoints (§18.2). */
 		if (held == TESS_MODE_XW ||
 		    (q->key_type == TESS_KEY_META && held != TESS_MODE_NL)) {
+			tess_revoke_at(q, "committing the journal");
 			err = TESS_RUN(s, tess_fs_sync(s->fs));
+			tess_revoke_at(q, "checkpointing");
 			if (!err)
 				err = TESS_RUN(s, tess_fs_checkpoint(s->fs));
 		}
@@ -739,6 +743,7 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 
 		/* Writeback needs the mount lock and the metadata token. */
 		tess_unlock(s);
+		tess_revoke_at(q, "writing back the bytes given up");
 		inode = ilookup5(s->sb, ino, test_ino, &ino);
 		if (inode && lo <= hi) {
 			if (held == TESS_MODE_XW) {
@@ -755,6 +760,7 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 						.sync_mode = WB_SYNC_ALL,
 					};
 
+					tess_revoke_at(q, "writing the inode");
 					err = tess_write_inode(inode, &wbc);
 				}
 				/* Others may change the size from now on. */
@@ -762,6 +768,7 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 			}
 			/* Another node changes these bytes, maybe the size. */
 			WRITE_ONCE(TESS_I(inode)->size_fresh, false);
+			tess_revoke_at(q, "dropping the cached pages");
 			if (!err && keep == TESS_MODE_NL)
 				err = invalidate_inode_pages2_range(inode->i_mapping,
 								    lo >> PAGE_SHIFT,
@@ -769,6 +776,7 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 		}
 		if (inode)
 			iput(inode);
+		tess_revoke_at(q, "committing the write cache's retirement");
 		tess_lock(s);
 		/* The write cache's pieces of the file are home now (their
 		 * writeback ended): their retirement is logged before another
@@ -777,8 +785,10 @@ void tess_handle_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 		if (!err && tess_fs_data_in_log(s->fs))
 			err = TESS_RUN(s, tess_fs_sync(s->fs));
 		/* A lazy commit does not log them (§8.6): a full group. */
-		if (!err && tess_fs_data_in_log(s->fs))
+		if (!err && tess_fs_data_in_log(s->fs)) {
+			tess_revoke_at(q, "checkpointing the write cache");
 			err = TESS_RUN(s, tess_fs_checkpoint(s->fs));
+		}
 	}
 	if (err)
 		/* The token is given up anyway: holding it would block the
