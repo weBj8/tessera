@@ -904,19 +904,21 @@ chaos_start() {
 # chaos_check [full]: the files the nodes acknowledged are intact (read on
 # the first node). After a round, those acknowledged in the last three
 # rounds (losses hit what was written just before; checking everything
-# every round made rounds ever longer); with `full`, all of them.
+# every round made rounds ever longer); with `full`, all of them (but
+# those chaos_retire removed).
 chaos_check() {
-	local v q n from
+	local v q n from froms=()
 	: >"$LOGS/chaos.acked"
 	for v in "${VMS[@]}"; do
 		vm "$v" "cat /root/acked 2>/dev/null; true" >"$LOGS/chaos.acked.$v"
 		n=$(wc -l <"$LOGS/chaos.acked.$v")
-		from=0
+		from=$(cat "$LOGS/chaos.retired.$v" 2>/dev/null || echo 0)
 		if [ "${1:-}" != full ]; then
 			echo "$n" >>"$LOGS/chaos.mark.$v"
 			from=$(tail -n 4 "$LOGS/chaos.mark.$v" | head -n 1)
 			[ "$(wc -l <"$LOGS/chaos.mark.$v")" -ge 4 ] || from=0
 		fi
+		froms+=("$from")
 		# A power cut can tear the line being appended (a local file
 		# of the VM, not tessera): a line that is not "NAME SIZE" was
 		# never acknowledged.
@@ -925,9 +927,35 @@ chaos_check() {
 	done
 	q=${VMS[0]}
 	ssh "$HOST" "incus file push -q /dev/stdin $q/root/acked.all" <"$LOGS/chaos.acked"
-	vm "$q" "/root/chaosck.sh /mnt/fs3 /root/acked.all" | tee -a "$LOGS/chaos.check" && return 0
+	if vm "$q" "/root/chaosck.sh /mnt/fs3 /root/acked.all" | tee -a "$LOGS/chaos.check"; then
+		[ -z "${CHAOS_HOURS:-}" ] || [ "${1:-}" = full ] || chaos_retire "${froms[@]}"
+		return 0
+	fi
 	chaos_evidence
 	return 1
+}
+
+# chaos_retire FROM...: (CHAOS_HOURS) the files before each node's window
+# of this check (FROM: its first line checked) go: every one was checked
+# in the rounds after it was written, and a day of them (some 30 GiB, two
+# copies) would fill the file system. The full check at the end starts
+# after them (chaos.retired.VM). Their unlinks are workload too.
+chaos_retire() {
+	local v old to
+	: >"$LOGS/chaos.retire"
+	for v in "${VMS[@]}"; do
+		to=$1
+		shift
+		old=$(cat "$LOGS/chaos.retired.$v" 2>/dev/null || echo 0)
+		[ "$to" -gt "$old" ] || continue
+		sed -n "$((old + 1)),${to}p" "$LOGS/chaos.acked.$v" |
+			grep -E '^[^ ]+ [0-9]+$' | cut -d ' ' -f 1 >>"$LOGS/chaos.retire" || true
+		echo "$to" >"$LOGS/chaos.retired.$v"
+	done
+	[ -s "$LOGS/chaos.retire" ] || return 0
+	ssh "$HOST" "incus file push -q /dev/stdin ${VMS[0]}/root/retire" <"$LOGS/chaos.retire"
+	vm "${VMS[0]}" "cd /mnt/fs3/w && xargs rm -f </root/retire; echo \"retired \$(wc -l </root/retire) checked files, \$(df -h --output=used,size /mnt/fs3 | tail -n 1) used\"" ||
+		log "retiring checked files failed (they stay)"
 }
 
 # After lost files: keep what tells why. The workload stops, every node
@@ -980,9 +1008,16 @@ chaos_evidence() {
 # CHAOS_ROUNDS (default 6) rounds; CHAOS_ACTIONS (default
 # "powercut partition daemonkill") are used in turn, on the VMs in turn
 # (CHAOS_VICTIM: always that one). CHAOS_WRITE_CACHE (default 64K, 0:
-# off) is the write cache's size.
+# off) is the write cache's size. CHAOS_HOURS=H (the soak; may be a
+# fraction): rounds go on until H hours passed, and checked files are
+# removed (chaos_retire) so a day of them does not fill the file system.
 chaos() {
 	local m=/mnt/fs3 rounds=${CHAOS_ROUNDS:-6} r v i victim act k t
+	local soak_start=$SECONDS soak_end=0 of="/${CHAOS_ROUNDS:-6}"
+	if [ -n "${CHAOS_HOURS:-}" ]; then
+		soak_end=$((SECONDS + $(awk -v h="$CHAOS_HOURS" 'BEGIN {print int(h * 3600)}')))
+		of=" of ${CHAOS_HOURS} h"
+	fi
 	local actions=(${CHAOS_ACTIONS:-powercut partition daemonkill})
 	# CHAOS_CHECK=1: every metadata read compares all copies and logs
 	# differing ones (module parameter check_copies, also after reboots).
@@ -1029,16 +1064,20 @@ chaos() {
 		ssh "$HOST" "incus file push -q --mode 0755 /dev/stdin $v/root/chaosw.sh" <"$ROOT/tests/vm/chaosw.sh"
 		ssh "$HOST" "incus file push -q --mode 0755 /dev/stdin $v/root/chaosck.sh" <"$ROOT/tests/vm/chaosck.sh"
 		vm "$v" "rm -f /root/acked"
-		rm -f "$LOGS/chaos.mark.$v"
+		rm -f "$LOGS/chaos.mark.$v" "$LOGS/chaos.retired.$v"
 		chaos_start "$v" 0
 	done
 	: >"$LOGS/chaos.check"
-	for ((r = 1; r <= rounds; r++)); do
+	for ((r = 1; soak_end ? SECONDS < soak_end : r <= rounds; r++)); do
 		sleep "${CHAOS_RUN:-20}"
 		victim=${CHAOS_VICTIM:-${VMS[$(((r - 1) % ${#VMS[@]}))]}}
 		act=${actions[$(((r - 1) % ${#actions[@]}))]}
 		k=$(($(printf '%s\n' "${VMS[@]}" | grep -nx "$victim" | cut -d: -f1)))
-		log "round $r/$rounds: $act $victim"
+		if [ "$soak_end" != 0 ]; then
+			log "round $r ($(((SECONDS - soak_start) / 60)) min$of): $act $victim"
+		else
+			log "round $r$of: $act $victim"
+		fi
 		for v in "${VMS[@]}"; do
 			vm "$v" "echo 'tessera: chaos round $r: $act $victim' >/dev/kmsg; echo 'chaos round $r: $act $victim' >/sys/kernel/tracing/trace_marker" 2>/dev/null || true
 		done
@@ -1202,7 +1241,7 @@ chaos() {
 	vm "${VMS[0]}" "tess fs fsck fs3" | tee "$LOGS/chaos.fsck"
 	grep -q ' 0 problems' "$LOGS/chaos.fsck"
 	logs
-	log "PASS: chaos, $rounds rounds, $(tail -n 1 "$LOGS/chaos.check")"
+	log "PASS: chaos, $((r - 1)) rounds${CHAOS_HOURS:+ in $CHAOS_HOURS h}, $(tail -n 1 "$LOGS/chaos.check")"
 }
 
 # Node failure (§15): the last VM, the token server of fs3 and a client

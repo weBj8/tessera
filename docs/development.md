@@ -259,9 +259,18 @@ keys: requester, revoke replies, result and holders after (`trace_tok_ino`).
 Merged across nodes, they show which grant let a node change a block from an
 older version than another node wrote.
 
+The 24-hour soak (a release gate) is the chaos step bound by time rather
+than rounds: `CHAOS_HOURS=H` (a fraction works too) starts rounds until `H`
+hours passed. A day of acknowledged files would fill the file system, so
+in this mode, after a round's check passed, the files written before that
+check's window go (each was checked in the three rounds after it was
+written; their unlinks are part of the workload), and the final check
+after the clean remount covers the rest.
+
 ```sh
 tests/vm/vault.sh start chaos 'CHAOS_ROUNDS=12 tests/vm/harness.sh chaos'
 tests/vm/vault.sh start chaosc 'CHAOS_LAYOUT=copies tests/vm/harness.sh chaos'
+tests/vm/vault.sh start --stall 90 --max 1680 soak 'CHAOS_HOURS=24 tests/vm/harness.sh chaos'
 tests/vm/vault.sh wait chaos      # until it ends: steps, FAIL lines, exit 0/1/2/3/4
 tests/vm/vault.sh status          # tmux sessions, last lines of each log
 tests/vm/vault.sh log chaos 60    # /root/tessera-ci/chaos.log; ends with "== EXIT n"
