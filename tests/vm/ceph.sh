@@ -163,6 +163,8 @@ fs() {
 	local name=$1
 	shift
 	local osds=("$@") rule=r-$name o
+	# A client still mounting a file system removed here would hang.
+	umnt "${VMS[@]}"
 	vm ceph-1 "set -e
 		for f in \$(ceph fs ls -f json | python3 -c 'import json,sys; print(\" \".join(f[\"name\"] for f in json.load(sys.stdin)))'); do
 			ceph fs fail \$f >/dev/null; ceph fs rm \$f --yes-i-really-mean-it
@@ -170,6 +172,7 @@ fs() {
 		for p in \$(ceph osd pool ls | grep -v '^\\.mgr\$'); do
 			ceph osd pool rm \$p \$p --yes-i-really-really-mean-it
 		done
+		ceph osd pool set .mgr crush_rule replicated_rule
 		# An MDS failed with its file system respawns and may never join
 		# again (it did, right after a boot): start it afresh, standby.
 		# Its unit allows 3 starts in 30 min (a bench runs ceph1, ceph3
@@ -196,21 +199,44 @@ fs() {
 		up=
 		for i in \$(seq 60); do ceph mds stat | grep -q up:active && up=1 && break; sleep 2; done
 		[ -n \"\$up\" ] || { echo '== no MDS took $name up' >&2; ceph -s >&2; exit 1; }
-		for i in \$(seq 120); do ceph pg stat | grep -qE 'unknown|creating|peering|activating' || break; sleep 2; done
+		# The manager's pool (one PG, one copy) follows onto these OSDs:
+		# under the default root no OSD is left. Its PG was on an OSD a
+		# --fresh made again, so its data is gone and it would stay stale
+		# for good (and the manager's ops on it slow): made again, empty.
+		ceph osd pool set .mgr crush_rule $rule
+		sleep 5
+		for pg in \$(ceph pg ls-by-pool .mgr | awk 'NR > 1 && /stale|peering|unknown/ {print \$1}'); do
+			ceph osd force-create-pg \$pg --yes-i-really-mean-it
+		done
+		for i in \$(seq 120); do
+			{ ceph pg ls-by-pool .mgr; ceph pg ls-by-pool $name-meta; ceph pg ls-by-pool $name-data; } |
+				grep -qE 'unknown|creating|peering|activating|stale' || break
+			sleep 2
+		done
 		ceph -s"
 }
 
+# mount NAME VM...: a mount of another file system there first goes
+# (release12: one left by a killed run, of a file system since removed,
+# hung the mkdir for good); a mount that does not come up fails.
 mnt() {
 	local name=$1 v
 	shift
 	for v in "$@"; do
-		vm "$v" "mkdir -p $M; grep -q ' $M ceph' /proc/mounts || mount -t ceph admin@.$name=/ $M"
+		grep -q "\.$name=/ $M ceph" <<<"$(vm "$v" "cat /proc/mounts")" && continue
+		umnt "$v"
+		vm "$v" "mkdir -p $M && timeout 120 mount -t ceph admin@.$name=/ $M"
 	done
 }
 
+# umount VM...: also a mount whose file system is gone (forced: its
+# requests can never be answered; else detached).
 umnt() {
 	local v
-	for v in "$@"; do vm "$v" "umount $M 2>/dev/null; true"; done
+	for v in "$@"; do
+		vm "$v" "grep -q ' $M ceph' /proc/mounts || exit 0
+			timeout 60 umount -f $M 2>/dev/null || umount -l $M"
+	done
 }
 
 status() {
