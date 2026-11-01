@@ -1237,18 +1237,6 @@ int32_t tess_fs_lookup(struct tess_fs *f,
                        struct tess_attr *out);
 
 /**
- * [`tess_fs_lookup`] of a name about to be created (`Fs::lookup_to_create`).
- *
- * # Safety
- * `f` must be live; `name` readable for `len`; `out` writable.
- */
-int32_t tess_fs_lookup_create(struct tess_fs *f,
-                              uint64_t dir,
-                              const uint8_t *name,
-                              size_t len,
-                              struct tess_attr *out);
-
-/**
  * # Safety
  * `f` must be live; `name` readable for `len`; `out` writable.
  */
