@@ -325,7 +325,7 @@ fn failing_loop(watch: Watch, socket: std::path::PathBuf) {
             Err(_) => continue,
         };
         if !m.unresponsive.is_empty() {
-            expel_unresponsive(&client, &m.unresponsive, &mut expelled);
+            expel_unresponsive(&client, &m.unresponsive, m.epoch, &mut expelled);
         }
         if m.failing.is_empty() {
             continue;
@@ -409,36 +409,21 @@ fn declare_self_failed(client: &crate::api::Client, id: u32) -> bool {
 /// Token holders that did not answer a revoke within the deadline
 /// (`TokTimeoutReport`, §9.4): declared failed, so the module
 /// expels them, their journals are recovered and their tokens freed; a
-/// node that is alive rejoins as a new incarnation.
+/// node that is alive rejoins as a new incarnation. `epoch`: the
+/// membership the module reported them in.
 fn expel_unresponsive(
     client: &crate::api::Client,
     nodes: &[u32],
+    epoch: u64,
     done: &mut std::collections::BTreeMap<u32, (u32, Instant)>,
 ) {
     // Once per incarnation: the module reports a holder for a minute
     // after its miss, while it has rejoined as a new incarnation already
     // (it was expelled every two seconds until the report expired).
     let r = client.update(|c| {
-        let mut n = Vec::new();
-        for id in nodes {
-            let Some(x) = c.nodes.iter().find(|x| x.id == *id) else {
-                continue;
-            };
-            // Not again within a minute: the module reports a holder for
-            // that long, while it rejoins as a new incarnation.
-            let recent = done
-                .get(id)
-                .is_some_and(|(_, t)| t.elapsed() < Duration::from_secs(90));
-            if x.down || recent {
-                continue;
-            }
-            n.push((*id, x.incarnation));
-        }
+        let n = mark_unresponsive_down(c, nodes, epoch, done);
         if n.is_empty() {
             return Err("nothing to do".into());
-        }
-        for (id, _) in &n {
-            c.mark_down(*id);
         }
         Ok(n)
     });
@@ -453,6 +438,44 @@ fn expel_unresponsive(
             c.cluster.epoch
         );
     }
+}
+
+/// [`expel_unresponsive`]'s change of `c`: mark the reported nodes down
+/// that are still up and were not expelled lately; those, with the
+/// incarnation that failed.
+fn mark_unresponsive_down(
+    c: &mut ClusterConfig,
+    nodes: &[u32],
+    epoch: u64,
+    done: &std::collections::BTreeMap<u32, (u32, Instant)>,
+) -> Vec<(u32, u32)> {
+    // Only in the membership of the report: a later one may have
+    // answered it (the holder was declared failed and rejoined). An
+    // update retried after a conflict sees that later one: in release13
+    // the first try declared node 2 failed but did not learn so, node 2
+    // rejoined, and the retry expelled the new incarnation too.
+    if c.cluster.epoch != epoch {
+        return Vec::new();
+    }
+    let mut n = Vec::new();
+    for id in nodes {
+        let Some(x) = c.nodes.iter().find(|x| x.id == *id) else {
+            continue;
+        };
+        // Not again within a minute: the module reports a holder for
+        // that long, while it rejoins as a new incarnation.
+        let recent = done
+            .get(id)
+            .is_some_and(|(_, t)| t.elapsed() < Duration::from_secs(90));
+        if x.down || recent {
+            continue;
+        }
+        n.push((*id, x.incarnation));
+    }
+    for (id, _) in &n {
+        c.mark_down(*id);
+    }
+    n
 }
 
 /// Job worker (§18.2): while a job runs on a file system mounted here,
@@ -1504,4 +1527,56 @@ fn parse_cfg(b: &[u8]) -> io::Result<Option<ClusterConfig>> {
     ClusterConfig::parse(&String::from_utf8_lossy(b))
         .map(Some)
         .map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn three() -> ClusterConfig {
+        let mut c = ClusterConfig::new("t", [0xab; 16]);
+        for i in 1..=3u8 {
+            c.add_node(
+                None,
+                &format!("tessera-{i}"),
+                crate::config::parse_endpoint(&format!("10.88.0.1{i}")).unwrap(),
+                true,
+            )
+            .unwrap();
+        }
+        c
+    }
+
+    /// A holder reported for a missed revoke is declared failed once:
+    /// not by a retry that sees it rejoined as a new incarnation (in
+    /// release13 node 2 was expelled at epoch 9, rejoined at 10, and the
+    /// update retried after a conflict expelled it again at 11).
+    #[test]
+    fn a_rejoined_holder_is_not_expelled_for_its_old_miss() {
+        let mut c = three();
+        let at = c.cluster.epoch;
+        let done = BTreeMap::new();
+        // Declared failed in the membership of the report.
+        assert_eq!(
+            mark_unresponsive_down(&mut c, &[2], at, &done),
+            vec![(2, 0)]
+        );
+        c.cluster.epoch += 1;
+        // It rejoins as incarnation 1: the retry of the same report
+        // (still of epoch `at`) leaves it alone.
+        let n = c.nodes.iter_mut().find(|n| n.id == 2).unwrap();
+        n.down = false;
+        n.incarnation += 1;
+        c.cluster.epoch += 1;
+        assert!(mark_unresponsive_down(&mut c, &[2], at, &done).is_empty());
+        assert!(!c.nodes.iter().find(|n| n.id == 2).unwrap().down);
+        // A miss reported in the new membership counts.
+        let now = c.cluster.epoch;
+        assert_eq!(
+            mark_unresponsive_down(&mut c, &[2], now, &done),
+            vec![(2, 1)]
+        );
+    }
 }
