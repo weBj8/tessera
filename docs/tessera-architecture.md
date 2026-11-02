@@ -46,7 +46,8 @@ Tessera follows GPFS where both have a feature. This table maps the concepts; ea
 | Replication `-m -M -r -R`, `mmchfs`, `mmchattr -r` | `--meta-copies`, `--max-meta-copies`, `--copies`, `--max-copies`, `tess fs set-copies`, `tess file set-copies` | §12 |
 | Missed updates, `mmchdisk stop/start` | Stale copies, missed-update log, `tess nsd stop/start` | §12.4 |
 | Token manager | Token server, one per file system | §9 |
-| Byte-range tokens, metanode | Byte-range tokens on a file's range key, inode record tokens | §9.2 |
+| Byte-range tokens | Byte-range tokens on a file's range key, inode record tokens | §9.2 |
+| Metanode (directory operations) | A directory's metanode: namespace operations shipped to the node holding its token | §9.8 |
 | Recovery log per node, log recovery | Journal per log slot, replay by the token server node | §8, §15 |
 | Highly available write cache (HAWC), `--write-cache-threshold` | Write cache in the journal, `tess fs set-write-cache` | §8.6 |
 | Disk leases, expel | Disk leases, expel | §14.4 |
@@ -121,7 +122,7 @@ These GPFS features are left out. Tessera doesn't offer them, rather than offeri
 - **RDMA, multiple data networks, IPv6.** One TCP/IPv4 data network.
 - **Shared LUNs** seen by several nodes, several NSD servers per disk, SCSI-3 persistent reservations and NVMe reservations. Each NSD is attached to one node; fencing is by disk leases and by NSD servers refusing non-members (§14.5).
 - **Tiebreaker disks.** Quorum is a Raft majority of quorum nodes only.
-- **Metanodes, data shipping, MPI-IO hints.** Several nodes write one file at once through byte-range tokens (§9.2); its inode (size, times) is changed by whichever writes it back, only growing.
+- **File metanodes, data shipping, MPI-IO hints.** Several nodes write one file at once through byte-range tokens (§9.2); its inode (size, times) is changed by whichever writes it back, only growing. Directories do have metanodes (§9.8).
 - **Separate token manager nodes, token partitions, allocation manager and quota manager nodes.** Each file system has one token server; nodes allocate from regions and draw quota shares under tokens.
 - **Subblocks and fragments for data**, per-pool block sizes, inline file data: data blocks are whole 64 KiB blocks.
 - **Independent filesets**, fileset snapshots, fileset links.
@@ -590,6 +591,18 @@ Revokes run on their own workqueue so they are never stuck behind application I/
 
 Per file system the server keeps, per key, its holders with their modes and grant sequence numbers, the waiting writer, and per node the file system's POSIX lock table (§11.9). The state is soft: a new token server rebuilds it from the nodes' reports (§15.2). Unmount gives every token back in batches of up to 1,024 keys.
 
+### 9.8 Directory metanodes
+
+A directory several nodes change at once would otherwise hand its `InodeObj` token (every directory block) from node to node, each handoff a commit, a checkpoint and a re-read; with two copies that is tens of milliseconds per handoff, and creates in a directory three nodes share ran at 0.4 times CephFS's rate. As in GPFS, the node holding a directory's token is its **metanode**, and other nodes ship their namespace operations in it there instead of taking the token.
+
+- **Who ships.** A lookup, create, mkdir, mknod, symlink, link, unlink, rmdir or rename within one directory that does not find the directory's token held here asks the token server with the `SHIP` flag. If exactly one other node holds the key, the server answers `NotMetanode` naming it, revokes nothing and does not make the requester the key's waiting writer; with two or more holders, or none, the acquire goes on as any other. A rename between two directories, and every operation on a snapshot, runs locally.
+- **The operation** (`DirOp`, service DIR, §13.4) carries the directory, names, mode, umask, owner, link target or inode, and the time; the metanode runs it with the same code as its own operations, on its own workqueue (not the revoke one: an operation may wait for tokens whose revoke must run), taking whatever other tokens it needs (the new inode's record, the victim's `Range` and `Open`). The reply carries the attributes of the inode, the directory and a rename's victim, so the requester instantiates its dentry and inode without reading them. A file left without links is freed by the metanode unless a node has it open (its `Open` token pinned), in which case the last close frees it as for any orphan (§10.4).
+- **Dentries** made from a reply are marked shipped; they are looked up again (shipped as well) each time they are used, since no token covers them here.
+- **Durability.** A shipped operation is in the metanode's journal, committed with its next commit. The requester remembers the nodes it shipped to since its last fsync; an fsync, a `syncfs` or an operation in a `DIRSYNC` directory sends each a `COMMIT` and waits for it (one at a time per node). A metanode that fails before committing loses those operations as it loses its own.
+- **Going back.** A node that is no longer the metanode answers `NOT_METANODE`, and the requester asks the token server again; after three failed attempts the operation runs locally. A metanode that has not used the directory itself in the last second says so (`IDLE`), and the requester's next operation takes the token (revoking it) instead of shipping: a node working alone in a directory gets it back.
+- **Failures.** An operation whose metanode fails or is cut off before answering is sent again to the directory's next holder (after the failed node's journal is replayed, §15.2), or run locally; if the first node did it before failing, the retry meets its effect (`EEXIST`, `ENOENT`), as an NFS request retried does. A metanode that fails after answering and before committing loses the operation, as it loses its own. For each operation shipped and not committed yet the requester remembers what it left (this name now names that inode, or no longer names it; up to 1,024 per metanode). When a `COMMIT` gets no answer for 10 seconds, the requester looks those names up itself under the directory tokens: taking them makes a live metanode commit and checkpoint (its revoke), or waits until a failed one is expelled and its journal replayed, so what it finds is on disk. The fsync succeeds if every outcome is there and fails with `EIO` (once, logging the name) if one was lost or more were shipped than remembered. A requester that fails loses nothing it was told had been committed.
+- **Feature level 3.** Nodes ship only once the cluster's committed feature level is 3 (`tess upgrade commit`, §18.4), when every node serves DIR; until then the `SHIP` flag is not sent.
+
 ---
 
 ## 10. Space Allocation
@@ -882,6 +895,7 @@ Peers ping every `ping_ms` (default 1 s) while idle, redial a lost peer every `p
 | TOK (2) | `TokAcquire`, `TokRelinquish`, `TokReport`, `Plock`, `TokWithdraw`, `AllocReport` (§10.7) |
 | TOKREV (3) | `TokRevoke`, `TokRevokeBusy` (§9.3) |
 | NSD (6) | `NsdRead`, `NsdWrite`, `NsdFlush`, `NsdInfo` |
+| DIR (10) | `DirOp` (a namespace operation shipped to a directory's metanode, or a commit of those shipped so far, §9.8) |
 
 ### 13.5 NSD server
 
@@ -1285,7 +1299,7 @@ A release passes every step, the xfstests quick group, chaos three runs in a row
 - **FUSE**: the client must own the page cache to honour tokens (§1.4).
 - **Logical journal records with per-block log sequence numbers per node**: physical images per commit group are simpler and idempotent; a node checkpoints before giving up a token, so only its own groups since the last full one are ever replayed.
 - **Per-block "recent writers" trailers and token-with-data hand-off**: needed only with logical records; physical commits plus checkpoints make them unnecessary.
-- **Metanodes and data shipping**: GPFS's metanode collects size and time updates of a file many nodes write; Tessera's writers publish them only growing, so no node is needed for it. Data shipping (one node does the I/O of many) is not needed with every node attached to every disk through its NSD server.
+- **File metanodes and data shipping**: GPFS's metanode collects size and time updates of a file many nodes write; Tessera's writers publish them only growing, so no node is needed for it. Data shipping (one node does the I/O of many) is not needed with every node attached to every disk through its NSD server. Directories have metanodes (§9.8): there the token handoff itself was the cost.
 - **A separate allocation manager and quota manager**: region tokens and quota shares under tokens give the same freedom from conflicts without another role to fail over.
 - **SCSI persistent reservations**: no shared LUNs in the target deployment; NSD servers fence remote access and leases fence local disks.
 - **gRPC and TLS for the admin network**: one cluster key with MACs covers authentication; encryption is not offered.

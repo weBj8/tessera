@@ -301,6 +301,60 @@ fn message_invariants() {
     let mut w0 = w;
     w0.nsect = 0;
     assert_eq!(inv(&Body::NsdWrite(w0)), Err(WireError::Invalid));
+    // A shipped namespace operation (§9.8): known op, flags, plain names.
+    let dirop = |op: u8, flags: u32, name: &[u8]| {
+        Body::DirOp(Box::new(DirOp {
+            op,
+            flags,
+            dir: 7,
+            name: Bytes(name.to_vec()),
+            name2: Bytes(Vec::new()),
+            target: Bytes(Vec::new()),
+            ino: 0,
+            mode: 0o100644,
+            umask: 0o022,
+            uid: 1,
+            gid: 2,
+            rdev: 0,
+            now: tess_format::inode::Ts { sec: 3, nsec: 4 },
+        }))
+    };
+    let ok = dirop(dir_op::CREATE, dir_flags::OPEN, b"f");
+    assert_eq!(inv(&ok), Ok(ok.clone()));
+    for bad in [
+        dirop(0, 0, b"f"),
+        dirop(dir_op::MAX + 1, 0, b"f"),
+        dirop(dir_op::CREATE, 1 << 1, b"f"),
+        dirop(dir_op::CREATE, 0, b"a/b"),
+        dirop(dir_op::CREATE, 0, b"a\0b"),
+        dirop(dir_op::CREATE, 0, &[b'x'; 256]),
+    ] {
+        assert_eq!(inv(&bad), Err(WireError::Invalid), "{bad:?}");
+    }
+    let attr = |ino| DirAttr {
+        ino,
+        generation: 1,
+        mode: 0o100644,
+        nlink: 1,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        size: 5,
+        blocks: 8,
+        atime: tess_format::inode::Ts::default(),
+        mtime: tess_format::inode::Ts::default(),
+        ctime: tess_format::inode::Ts::default(),
+        btime: tess_format::inode::Ts::default(),
+        flags: 0,
+    };
+    let rep = Body::DirOpReply(Box::new(DirOpReply {
+        err: 0,
+        flags: dir_reply_flags::CREATED | dir_reply_flags::IDLE,
+        attr: attr(10),
+        dir: attr(7),
+        other: attr(0),
+    }));
+    assert_eq!(inv(&rep), Ok(rep.clone()));
 }
 
 #[test]
@@ -322,7 +376,7 @@ fn op_table_is_consistent() {
         assert!(seen.insert((svc, code)), "duplicate code for {op:?}");
         assert_eq!(Op::from_code(svc, code).unwrap(), *op);
     }
-    assert_eq!(Op::ALL.len(), 15);
+    assert_eq!(Op::ALL.len(), 16);
     assert!(!Op::Goodbye.has_reply() && Op::TokAcquire.has_reply());
     assert_eq!(Op::from_code(Svc::Tok, 2), Err(WireError::UnknownOp)); // TokGrant is the reply of 1
 }

@@ -304,6 +304,10 @@ pub struct MountPrepare {
     /// before its home write (the write cache, §8.6; GPFS
     /// `--write-cache-threshold`), bytes; 0: off.
     pub write_cache: u32,
+    /// Ship namespace operations to a directory's metanode (§9.8): the
+    /// cluster's committed feature level is 3 or more, so every node
+    /// serves them.
+    pub dir_ship: bool,
 }
 
 /// Largest write-cache threshold (GPFS: 64 KiB, in steps of 4 KiB).
@@ -465,6 +469,7 @@ impl Mkfs {
             meta_copies: 0,
             read_first: false,
             write_cache: 0,
+            dir_ship: false,
         }
     }
 }

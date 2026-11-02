@@ -513,6 +513,7 @@ pub unsafe extern "C" fn tess_fs_prepare_changed(
     f.prep.meta_copies = p.meta_copies;
     f.prep.read_first = p.read_first;
     f.prep.write_cache = p.write_cache;
+    f.prep.dir_ship = p.dir_ship;
     push_down(f);
     if p.policy == f.prep.policy {
         return grown;
@@ -1882,6 +1883,17 @@ pub unsafe extern "C" fn tess_fs_setattr(
 pub unsafe extern "C" fn tess_fs_write_cache(f: *mut tess_fs) -> u32 {
     // SAFETY: caller contract.
     unsafe { fs(f) }.map_or(0, |f| f.prep.write_cache)
+}
+
+/// Whether namespace operations ship to a directory's metanode (§9.8):
+/// the cluster's committed feature level is 3 or more.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_dir_ship(f: *mut tess_fs) -> bool {
+    // SAFETY: caller contract.
+    unsafe { fs(f) }.is_some_and(|f| f.prep.dir_ship)
 }
 
 /// Log `len` bytes at `data`, of file `ino` at byte `pos` inside one

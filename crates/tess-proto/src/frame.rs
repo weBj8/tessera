@@ -58,6 +58,8 @@ pub enum Svc {
     // 4, 5, 7, 8 and 9 were services never used (metanode, allocation
     // manager, shipping, recovery, locks); their codes stay unassigned.
     Nsd = 6,
+    /// Namespace operations shipped to a directory's metanode (§9.8).
+    Dir = 10,
 }
 
 impl Svc {
@@ -67,6 +69,7 @@ impl Svc {
             2 => Self::Tok,
             3 => Self::TokRev,
             6 => Self::Nsd,
+            10 => Self::Dir,
             _ => return Err(WireError::UnknownOp),
         })
     }

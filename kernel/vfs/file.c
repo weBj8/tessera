@@ -1597,7 +1597,9 @@ int tess_fsync(struct file *file, loff_t start, loff_t end,
 	tess_lock(s);
 	err = tess_commit_unlocked(s, false);
 	tess_unlock(s);
-	return err;
+	/* Namespace operations this node shipped to metanodes (§9.8): the
+	 * file's name may be one. */
+	return err ? err : tess_dir_commit(s);
 }
 
 /*

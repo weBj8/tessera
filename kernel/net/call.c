@@ -262,6 +262,90 @@ int tess_tok_acquire(u32 server, const u8 fs_id[16], u32 key_type,
 	}
 }
 
+static int tok_acquire_ship_once(const u8 fs_id[16], u64 dir, u32 mode,
+				 u32 *got, u64 *seq)
+{
+	struct tess_call c;
+	int err;
+
+	call_init(&c, NULL, 0);
+	c.timeout = TESS_ACQUIRE_TIMEOUT;
+	mutex_lock(&tm.lock);
+	call_add(&c);
+	err = tess_node_tok_acquire_ship(tm.node, c.cookie, 0, fs_id, dir, mode);
+	if (err)
+		list_del_init(&c.list);
+	else
+		tess_run_actions();
+	mutex_unlock(&tm.lock);
+	if (!err)
+		err = call_wait(&c);
+	if (!err || err == TESS_ESHIP) {
+		*got = c.mode;
+		*seq = c.seq;
+	}
+	return err;
+}
+
+/*
+ * InodeObj{dir} for an operation that may ship to the directory's
+ * metanode (§9.8): 0 (granted), TESS_ESHIP with the metanode in *seq, or
+ * an error. Transient failures are retried as by tess_tok_acquire.
+ */
+int tess_tok_acquire_ship(const u8 fs_id[16], u64 dir, u32 mode, u32 *got,
+			  u64 *seq)
+{
+	unsigned int waited = 0, step = 1;
+	int err;
+
+	for (;;) {
+		err = tok_acquire_ship_once(fs_id, dir, mode, got, seq);
+		if (!err || err == TESS_ESHIP)
+			return err;
+		if (err != -EAGAIN && err != -EBUSY && err != TESS_ERECOVERING &&
+		    err != -ETIMEDOUT && err != -ENOTCONN && err != -ECONNRESET)
+			return err;
+		if (waited >= TESS_RECOVERY_RETRY_MS ||
+		    (err == -EBUSY && waited >= TESS_RETRY_MS))
+			return err;
+		msleep(step);
+		waited += step;
+		step = min(step * 2, TESS_RETRY_STEP_MS);
+	}
+}
+
+/* Encoded DirOpReply: three attribute sets and a little more. */
+#define TESS_DIR_REPLY_MAX 512
+
+/*
+ * Ship namespace operation `op` to `node`, the directory's metanode, and
+ * wait for its answer (§9.8). 0 with the answer in `r`, or the call's
+ * error (-ETIMEDOUT, -EAGAIN for a peer down, ...).
+ */
+int tess_dir_call(u32 node, const u8 fs_id[16], const struct tess_dirop *op,
+		  struct tess_dir_reply *r)
+{
+	u8 buf[TESS_DIR_REPLY_MAX];
+	struct tess_call c;
+	int err;
+
+	call_init(&c, buf, sizeof(buf));
+	c.var_len = true;
+	mutex_lock(&tm.lock);
+	call_add(&c);
+	err = tess_node_dir_call(tm.node, c.cookie, node, fs_id, op);
+	if (err)
+		list_del_init(&c.list);
+	else
+		tess_run_actions();
+	mutex_unlock(&tm.lock);
+	if (!err)
+		err = call_wait(&c);
+	if (!err)
+		err = tess_dir_reply_decode(buf, c.size, r);
+	return err;
+}
+
 /*
  * One POSIX lock request to the lock home of `fs_id` (§11.9). 0, -EBUSY
  * (a set conflicts) or an error; `conflict` and `found` describe the

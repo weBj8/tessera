@@ -19,6 +19,7 @@
 
 extern crate alloc;
 
+pub mod dir;
 pub mod fs;
 #[cfg(target_os = "none")]
 mod kernel;
@@ -88,6 +89,11 @@ pub const TESS_ACT_RECOVER: u32 = 9;
 /// system `fs_id`: answer `(from, xid)` with [`fs::tess_fs_tok_report`]
 /// or [`fs::tess_node_tok_report_none`].
 pub const TESS_ACT_REPORT: u32 = 10;
+/// Node `from` ships namespace operation `data[..len]` (decode with
+/// [`dir::tess_dirop_decode`]) in file system `fs_id` to this node, the
+/// directory's metanode (§9.8); answer with [`dir::tess_node_dir_reply`]
+/// to `(from, xid)`.
+pub const TESS_ACT_DIROP: u32 = 11;
 
 /// Token key types (`key_type`, with the 64-bit id `ino`).
 /// Whole-file-system metadata token (unused by the VFS since per-unit
@@ -134,6 +140,9 @@ pub const TESS_EAGAIN: i32 = -11;
 pub const TESS_EBUSY: i32 = -16;
 /// A token holder failed and its journal is being recovered: retry.
 pub const TESS_ERECOVERING: i32 = -115;
+/// A token acquire for a directory operation: ship it to the metanode in
+/// `seq` instead (§9.8). EREMOTE.
+pub const TESS_ESHIP: i32 = -66;
 
 /// One unit of work for the C side. `data` stays valid until the next call
 /// on the same node.
@@ -174,6 +183,7 @@ pub(crate) fn errno(e: TessErr) -> i32 {
         TessErr::Recovering => TESS_ERECOVERING,
         TessErr::Shutdown | TessErr::StaleEpoch => TESS_EAGAIN,
         TessErr::NotServed => -19,
+        TessErr::NotMetanode => TESS_ESHIP,
         _ => TESS_EIO,
     }
 }
@@ -738,6 +748,22 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
             n.held = d;
             data = true;
         }
+        Out::DirServe {
+            from,
+            xid,
+            fs_id,
+            op,
+        } => match op.to_vec() {
+            Ok(b) => {
+                r.kind = TESS_ACT_DIROP;
+                r.from = from;
+                r.xid = xid;
+                r.fs_id = fs_id;
+                n.held = b;
+                data = true;
+            }
+            Err(_) => n.svc.dir_reply_err(from, xid, TessErr::NoMem),
+        },
         Out::Report {
             from,
             xid,

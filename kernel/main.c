@@ -248,6 +248,9 @@ void tess_run_actions(void)
 		case TESS_ACT_REPORT:
 			tess_queue_report(&a);
 			break;
+		case TESS_ACT_DIROP:
+			tess_queue_dirop(&a);
+			break;
 		}
 	}
 	/* The listener follows this node's data endpoint in the view: it
@@ -337,6 +340,7 @@ static void tess_prep_work_fn(struct work_struct *w)
 		tess_fs_prepare_changed(s->fs, pw->blob, pw->len);
 		WRITE_ONCE(s->read_first, tess_fs_read_first(s->fs));
 		WRITE_ONCE(s->write_cache, tess_fs_write_cache(s->fs));
+		WRITE_ONCE(s->dir_ship, tess_fs_dir_ship(s->fs));
 		/* A disk of the descriptor set went down (§7.2): move it. */
 		if (!move && !READ_ONCE(s->expelled) &&
 		    tess_fs_desc_wants_move(s->fs)) {
@@ -432,10 +436,19 @@ static int __init tessera_init(void)
 		err = -ENOMEM;
 		goto free_wq;
 	}
+	/* Shipped namespace operations (§9.8) wait for tokens: their
+	 * revokes run on svc_wq. */
+	tm.dir_wq = alloc_workqueue("tessera_dir", WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
+	if (!tm.dir_wq) {
+		destroy_workqueue(tm.svc_wq);
+		err = -ENOMEM;
+		goto free_wq;
+	}
 	/* Prefetch reads: up to prefetchThreads in flight (§11.5). */
 	tm.ra_wq = alloc_workqueue("tessera_ra", WQ_UNBOUND, TESS_PREFETCH_THREADS);
 	if (!tm.ra_wq) {
-		destroy_workqueue(tm.svc_wq);
+		destroy_workqueue(tm.dir_wq);
+	destroy_workqueue(tm.svc_wq);
 		err = -ENOMEM;
 		goto free_wq;
 	}
@@ -443,7 +456,8 @@ static int __init tessera_init(void)
 	tm.wb_wq = alloc_workqueue("tessera_wb", WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
 	if (!tm.wb_wq) {
 		destroy_workqueue(tm.ra_wq);
-		destroy_workqueue(tm.svc_wq);
+		destroy_workqueue(tm.dir_wq);
+	destroy_workqueue(tm.svc_wq);
 		err = -ENOMEM;
 		goto free_wq;
 	}
@@ -453,7 +467,8 @@ static int __init tessera_init(void)
 	if (!tm.copy_wq) {
 		destroy_workqueue(tm.wb_wq);
 		destroy_workqueue(tm.ra_wq);
-		destroy_workqueue(tm.svc_wq);
+		destroy_workqueue(tm.dir_wq);
+	destroy_workqueue(tm.svc_wq);
 		err = -ENOMEM;
 		goto free_wq;
 	}
@@ -462,7 +477,8 @@ static int __init tessera_init(void)
 		destroy_workqueue(tm.copy_wq);
 		destroy_workqueue(tm.wb_wq);
 		destroy_workqueue(tm.ra_wq);
-		destroy_workqueue(tm.svc_wq);
+		destroy_workqueue(tm.dir_wq);
+	destroy_workqueue(tm.svc_wq);
 		goto free_wq;
 	}
 	err = tess_fs_register();
@@ -477,6 +493,7 @@ genl_exit:
 	destroy_workqueue(tm.copy_wq);
 	destroy_workqueue(tm.wb_wq);
 	destroy_workqueue(tm.ra_wq);
+	destroy_workqueue(tm.dir_wq);
 	destroy_workqueue(tm.svc_wq);
 free_wq:
 	destroy_workqueue(tm.wq);
@@ -499,6 +516,8 @@ static void __exit tessera_exit(void)
 	tess_tcp_close_all();
 	mutex_unlock(&tm.lock);
 	/* Requests still queued answer to a node that is shutting down. */
+	drain_workqueue(tm.dir_wq);
+	destroy_workqueue(tm.dir_wq);
 	drain_workqueue(tm.svc_wq);
 	destroy_workqueue(tm.svc_wq);
 	destroy_workqueue(tm.ra_wq);

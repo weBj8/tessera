@@ -441,6 +441,42 @@ static int tok_fetch(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 	return err;
 }
 
+/*
+ * Acquire InodeObj{dir} in `mode` for an operation in directory `dir`,
+ * unless a single other node holds it in a conflicting mode: then 1 with
+ * that node, the directory's metanode, in *node (§9.8). 0 when held here
+ * (granted or already). Mount unlocked.
+ */
+int tess_tok_get_or_ship(struct tess_sb *s, u64 dir, u32 mode, u32 *node)
+{
+	u32 got = 0;
+	u64 seq = 0;
+	int err;
+
+	tess_lock(s);
+	if (tess_fs_tok_mode(s->fs, TESS_KEY_INOOBJ, dir) >= mode) {
+		tess_unlock(s);
+		return 0;
+	}
+	tok_inflight_begin(s);
+	tess_unlock(s);
+	if (READ_ONCE(s->expelled))
+		err = -EIO;
+	else
+		err = tess_tok_acquire_ship(s->fs_id, dir, mode, &got, &seq);
+	tess_lock(s);
+	if (!err)
+		tess_fs_tok_granted(s->fs, TESS_KEY_INOOBJ, dir, got, seq,
+				    tess_now_ms());
+	tok_inflight_end(s);
+	tess_unlock(s);
+	if (err == TESS_ESHIP) {
+		*node = (u32)seq;
+		return 1;
+	}
+	return err;
+}
+
 /* Pin a token in `mode`, acquiring it first if needed; mount locked. */
 static int tok_pin(struct tess_sb *s, const struct tess_tokent *e)
 {
@@ -829,6 +865,7 @@ static int tess_d_revalidate(struct inode *dir, const struct qstr *name,
 	struct tess_attr a;
 	unsigned long gen;
 	bool valid;
+	u32 node;
 	int err;
 
 	if (tess_is_snapdir(dir, d))
@@ -839,6 +876,33 @@ static int tess_d_revalidate(struct inode *dir, const struct qstr *name,
 		return -ECHILD;
 	if (tess_is_snapdir_ino(dir->i_ino))
 		return tess_snapdir_revalidate(dir, name, d);
+	/* The directory's metanode looks the name up (§9.8). */
+	node = tess_dir_gate(s, dir, TESS_MODE_RO);
+	if (node) {
+		struct tess_dirop *op = tess_dirop_new(dir, TESS_DIROP_LOOKUP,
+						       name);
+		struct tess_dir_reply r;
+
+		if (!op)
+			return -ENOMEM;
+		err = tess_dir_ship(s, node, op, &r);
+		kfree(op);
+		if (err > 0) {
+			inode = d_inode(d);
+			if (r.err == -ENOENT)
+				return !inode;
+			if (r.err)
+				return r.err;
+			if (!inode || inode->i_ino != r.attr.ino ||
+			    inode->i_generation != r.attr.generation)
+				return 0;
+			tess_inode_set_attr(inode, &r.attr);
+			WRITE_ONCE(d->d_time, TESS_DENTRY_SHIPPED);
+			return 1;
+		}
+		if (err < 0)
+			return err;
+	}
 	err = tess_meta_begin(s, TESS_MODE_RO);
 	if (err)
 		return err;

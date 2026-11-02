@@ -729,10 +729,15 @@ impl TokServer {
                 // never wait: they are not revoked for).
                 // Not for locks their users hold (flock, open): a holder
                 // keeps those, and others' non-blocking tries must not wait.
+                // Nor for a requester that ships its operation to the
+                // single holder instead (§9.8).
+                let ships =
+                    a.flags & tess_proto::msg::acq_flags::SHIP != 0 && conflicting.len() == 1;
                 if idx == 0
                     && r.mode == Mode::Xw
                     && st.waiter.is_none()
                     && !r.key.is_held_by_users()
+                    && !ships
                 {
                     st.waiter = Some(Waiter {
                         node: from,
@@ -1586,6 +1591,10 @@ pub enum Step {
         /// The bytes granted (range keys); [`Range64::FULL`] for others.
         range: Range64,
     },
+    /// One other node holds the key in a conflicting mode and the acquire
+    /// may ship its operation there ([`Acquire::with_ship`]): nothing was
+    /// revoked, the operation goes to that node (§9.8).
+    Ship(NodeId),
     Failed(TessErr),
 }
 
@@ -1629,6 +1638,8 @@ pub struct Acquire {
     /// install them (the server counts them held), whatever the result
     /// of `key`.
     pub granted_extra: Vec<(TokenKey, Mode, u64)>,
+    /// Stop at a first `Busy` naming one other holder ([`Step::Ship`]).
+    ship: bool,
 }
 
 impl Acquire {
@@ -1658,7 +1669,17 @@ impl Acquire {
             asked: Vec::new(),
             extras: Vec::new(),
             granted_extra: Vec::new(),
+            ship: false,
         }
+    }
+
+    /// A directory's key for an operation that may run on the directory's
+    /// metanode instead (§9.8): a first `Busy` naming one other node ends
+    /// the acquire with [`Step::Ship`] instead of revoking.
+    #[must_use]
+    pub fn with_ship(mut self) -> Self {
+        self.ship = true;
+        self
     }
 
     /// A range key's bytes: `required` at least, `desired` (containing
@@ -1710,10 +1731,16 @@ impl Acquire {
                     desired: Range64::FULL,
                 }),
         );
+        // Only the first request may end in a ship (`step`).
+        let flags = if self.ship && self.rounds == 0 {
+            tess_proto::msg::acq_flags::SHIP
+        } else {
+            0
+        };
         let body = Body::TokAcquire(TokAcquire {
             req_id: self.req_id,
             epochs: self.epochs,
-            flags: 0,
+            flags,
             keys,
             revoke_replies: replies,
         });
@@ -1769,6 +1796,13 @@ impl Acquire {
             Some(TokResult::Granted {
                 mode, seq, range, ..
             }) if covers(mode, self.mode) => Step::Granted { mode, seq, range },
+            Some(TokResult::Busy { holders, .. })
+                if self.ship
+                    && self.rounds == 0
+                    && matches!(holders.as_slice(), [h] if *h != self.local) =>
+            {
+                Step::Ship(holders.first().copied().unwrap_or_default())
+            }
             Some(TokResult::Busy {
                 holders,
                 revoke_ticket,
@@ -1894,6 +1928,7 @@ mod tests {
                     return mode;
                 }
                 Step::Failed(e) => panic!("{e:?}"),
+                Step::Ship(h) => panic!("shipped to {h}"),
                 Step::Send(rpcs) => {
                     let mut next = None;
                     for (i, r) in rpcs.into_iter().enumerate() {
@@ -1946,6 +1981,7 @@ mod tests {
                     return range;
                 }
                 Step::Failed(e) => panic!("{e:?}"),
+                Step::Ship(h) => panic!("shipped to {h}"),
                 Step::Send(rpcs) => {
                     let mut next = None;
                     for (i, r) in rpcs.into_iter().enumerate() {
@@ -2325,6 +2361,54 @@ mod tests {
             ts.acquire(FS, 3, &req(3, Mode::Ro, vec![])).results[0],
             TokResult::Busy { .. }
         ));
+    }
+
+    /// A directory operation that may ship (§9.8): one other node holding
+    /// the key ends the acquire at its first `Busy`, revoking nothing, and
+    /// the server does not make the requester the key's waiting writer.
+    /// With two holders the acquire revokes as any other.
+    #[test]
+    fn a_ship_acquire_stops_at_a_single_holder() {
+        let k = TokenKey::InodeObj { ino: 9 };
+        let req = |node: u32, mode| TokAcquire {
+            req_id: u64::from(node),
+            epochs: Epochs::default(),
+            flags: 0,
+            keys: vec![TokReq {
+                key: k,
+                mode,
+                required: Range64::FULL,
+                desired: Range64::FULL,
+            }],
+            revoke_replies: Vec::new(),
+        };
+        let ship = |ts: &mut TokServer| {
+            let mut op = Acquire::new(k, Mode::Xw, 1, 1, Epochs { mem: 1, role: 0 }, 7).with_ship();
+            let Step::Send(rpcs) = op.start() else {
+                panic!()
+            };
+            let Body::TokAcquire(a) = &rpcs[0].body else {
+                panic!()
+            };
+            assert_ne!(a.flags & tess_proto::msg::acq_flags::SHIP, 0);
+            let rep = ts.acquire(FS, 1, a);
+            op.reply(0, TessErr::Ok, Some(Body::TokAcquireReply(rep)))
+                .unwrap()
+        };
+        let mut ts = TokServer::new();
+        ts.acquire(FS, 2, &req(2, Mode::Ro));
+        assert!(matches!(ship(&mut ts), Step::Ship(2)));
+        // No waiting writer: another reader is not turned away.
+        assert!(matches!(
+            ts.acquire(FS, 3, &req(3, Mode::Ro)).results[0],
+            TokResult::Granted { .. }
+        ));
+        // Two holders: revoked as usual.
+        let Step::Send(rpcs) = ship(&mut ts) else {
+            panic!()
+        };
+        assert_eq!(rpcs.len(), 2);
+        assert!(rpcs.iter().all(|r| matches!(r.body, Body::TokRevoke(_))));
     }
 
     /// A writer that never comes back keeps others out for a while only.

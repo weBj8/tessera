@@ -13,6 +13,7 @@ use arbitrary::Arbitrary;
 
 use crate::types::*;
 use crate::wire::{Bytes, WireError};
+use tess_format::inode::Ts;
 
 macro_rules! msgs {
     ($($(#[$m:meta])* pub struct $n:ident { $($(#[$fm:meta])* pub $f:ident : $t:ty),* $(,)? })*) => {$(
@@ -58,7 +59,11 @@ pub mod acq_flags {
     pub const TRY: u32 = 1 << 0;
     pub const PREFETCH: u32 = 1 << 1;
     pub const WITH_DATA: u32 = 1 << 2;
-    pub const ALL: u32 = TRY | PREFETCH | WITH_DATA;
+    /// The requester may ship its operation to the holder instead (§9.8):
+    /// a `Busy` naming a single other holder does not make it the key's
+    /// waiting writer.
+    pub const SHIP: u32 = 1 << 3;
+    pub const ALL: u32 = TRY | PREFETCH | WITH_DATA | SHIP;
 }
 
 msgs! {
@@ -295,6 +300,103 @@ impl TokRevokeReply {
     pub fn check(&self) -> Result<(), WireError> {
         at_most(&self.kept, 1024)?;
         check_key(&self.key, self.kept_mode, &self.kept)
+    }
+}
+
+// ---- B.8 DIR (directory metanode, §9.8) ----------------------------------
+/// `DirOp.op`: the namespace operation a node ships to the metanode of a
+/// directory.
+pub mod dir_op {
+    /// Look up `name`.
+    pub const LOOKUP: u8 = 1;
+    /// Create `name` (file, directory, special file per `mode`); with
+    /// [`super::dir_flags::OPEN`] an existing regular file is returned
+    /// instead (`open(O_CREAT)` without `O_EXCL`).
+    pub const CREATE: u8 = 2;
+    /// Symbolic link `name` to `target`.
+    pub const SYMLINK: u8 = 3;
+    /// Hard link `name` to inode `ino`.
+    pub const LINK: u8 = 4;
+    pub const UNLINK: u8 = 5;
+    pub const RMDIR: u8 = 6;
+    /// Rename `name` to `name2`, both in `dir`; `flags` carries the
+    /// `RENAME_*` bits shifted by 8.
+    pub const RENAME: u8 = 7;
+    /// Make the operations shipped so far durable (fsync on the
+    /// requester).
+    pub const COMMIT: u8 = 8;
+    pub const MAX: u8 = COMMIT;
+}
+
+/// `DirOp.flags`.
+pub mod dir_flags {
+    /// `CREATE`: return an existing regular file `name` instead of `EEXIST`.
+    pub const OPEN: u32 = 1 << 0;
+    /// `RENAME`: the Linux `RENAME_*` flags, shifted by this.
+    pub const RENAME_SHIFT: u32 = 8;
+    pub const ALL: u32 = OPEN | (0xff << RENAME_SHIFT);
+}
+
+/// `DirOpReply.flags`.
+pub mod dir_reply_flags {
+    /// The metanode has no other use for the directory: the requester takes
+    /// its tokens next time instead of shipping.
+    pub const IDLE: u32 = 1 << 0;
+    /// `CREATE` with `OPEN`: the file was created (not found).
+    pub const CREATED: u32 = 1 << 1;
+    /// `other` holds an inode's attributes (a rename's replaced or
+    /// exchanged inode).
+    pub const OTHER: u32 = 1 << 2;
+    /// This node is not the directory's metanode (it holds none of its
+    /// tokens, or has the file system unmounted): ask the token server
+    /// again. Nothing was done.
+    pub const NOT_METANODE: u32 = 1 << 3;
+    /// The inode an `UNLINK`/`RMDIR` (`attr`) or a replacing `RENAME`
+    /// (`other`) left without links was freed by the metanode.
+    pub const FREED: u32 = 1 << 4;
+}
+
+/// Longest symbolic link target shipped.
+pub const MAX_LINK_TARGET: usize = 4096;
+
+msgs! {
+    /// Attributes of an inode (as the kernel module's `tess_attr`).
+    pub struct DirAttr {
+        pub ino: u64, pub generation: u32, pub mode: u32, pub nlink: u32,
+        pub uid: u32, pub gid: u32, pub rdev: u64, pub size: u64, pub blocks: u64,
+        pub atime: Ts, pub mtime: Ts, pub ctime: Ts, pub btime: Ts, pub flags: u32,
+    }
+    /// A namespace operation in directory `dir` the requester ships to
+    /// the directory's metanode (§9.8): the node holding its tokens runs
+    /// it as its own, with the requester's ids, umask and time.
+    #[wire(check)]
+    pub struct DirOp {
+        pub op: u8, pub flags: u32, pub dir: u64,
+        pub name: Bytes, pub name2: Bytes, pub target: Bytes,
+        pub ino: u64, pub mode: u32, pub umask: u32, pub uid: u32, pub gid: u32,
+        pub rdev: u64, pub now: Ts,
+    }
+    /// `err`: 0 or the errno of the operation (positive). `attr`: the inode
+    /// looked up, created, linked, removed (its link count after) or
+    /// renamed; `dir`: the directory after the operation.
+    pub struct DirOpReply {
+        pub err: u32, pub flags: u32, pub attr: DirAttr, pub dir: DirAttr, pub other: DirAttr,
+    }
+}
+
+impl DirOp {
+    pub fn check(&self) -> Result<(), WireError> {
+        let name_ok = |b: &Bytes| b.0.len() <= 255 && !b.0.contains(&0) && !b.0.contains(&b'/');
+        if self.op == 0
+            || self.op > dir_op::MAX
+            || self.flags & !dir_flags::ALL != 0
+            || !name_ok(&self.name)
+            || !name_ok(&self.name2)
+            || self.target.0.len() > MAX_LINK_TARGET
+        {
+            return Err(WireError::Invalid);
+        }
+        Ok(())
     }
 }
 

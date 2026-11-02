@@ -51,6 +51,9 @@ struct tess_module {
 	struct list_head calls;		/* struct tess_call, under lock */
 	atomic64_t next_cookie;
 	struct workqueue_struct *svc_wq;	/* NSD serving, revokes */
+	/* Namespace operations shipped here (§9.8): not on svc_wq, whose
+	 * revokes they may wait for. */
+	struct workqueue_struct *dir_wq;
 	struct workqueue_struct *ra_wq;		/* prefetch reads (§11.5) */
 	struct workqueue_struct *wb_wq;		/* parallel writeback */
 	struct workqueue_struct *copy_wq;	/* a write's other copies */
@@ -146,6 +149,7 @@ void tess_expel(void);
 void tess_call_done(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_serve(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_revoke(const struct tess_action *a);	/* under tm.lock */
+void tess_queue_dirop(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_recover(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_report(const struct tess_action *a);	/* under tm.lock */
 /* One NSD call without retries (-EAGAIN: transient). `buf` holds write
@@ -178,6 +182,10 @@ int tess_tok_acquire_with_once(u32 server, const u8 fs_id[16], u32 key_type,
 int tess_tok_acquire_once(u32 server, const u8 fs_id[16], u32 key_type,
 			  u64 key_ino, u32 mode, const struct tess_brange *want,
 			  u32 *got, u64 *seq, struct tess_brange *granted);
+int tess_tok_acquire_ship(const u8 fs_id[16], u64 dir, u32 mode, u32 *got,
+			  u64 *seq);
+int tess_dir_call(u32 node, const u8 fs_id[16], const struct tess_dirop *op,
+		  struct tess_dir_reply *r);
 int tess_tok_acquire(u32 server, const u8 fs_id[16], u32 key_type,
 		     u64 key_ino, u32 mode, const struct tess_brange *want,
 		     u32 *got, u64 *seq, struct tess_brange *granted);
@@ -314,6 +322,9 @@ struct tess_sb {
 	 * pieces retired and commits (counted), and the home writes and
 	 * drains waiting for them. */
 	u32 write_cache;
+	/* Namespace operations ship to a directory's metanode (§9.8): the
+	 * committed feature level is 3 or more. */
+	bool dir_ship;
 	atomic_t data_pending;
 	atomic_t data_retires;
 	atomic_t data_commits;		/* commits that may have made pieces durable */
@@ -330,6 +341,8 @@ struct tess_sb {
 	 */
 	u32 wr_epoch;
 	atomic_t wr_inflight[2];
+	/* Directory metanodes (§9.8), vfs/dir.c. */
+	struct tess_dirs *dirs;
 	/* Counters (§21.1, METRICS). */
 	struct tess_mount_counters cnt;
 	/* Block-sized bounce buffers kept for reuse (tess_buf_get). */
@@ -353,6 +366,8 @@ struct tess_inode {
 	 * change the size meanwhile). Cleared when the token goes.
 	 */
 	bool size_fresh;
+	/* The metanode that unlinked it freed it (§9.8): evict leaves it. */
+	bool freed;
 	/* Open files of this inode on this node (each pins Open{ino} RO). */
 	atomic_t opens;
 	/* chattr flags (TESS_IFL_*) as last read from the core. */
@@ -520,6 +535,7 @@ static inline u64 tess_now_ms(void)
 	return div_u64(ktime_get_ns(), NSEC_PER_MSEC) + 1;
 }
 
+int tess_tok_get_or_ship(struct tess_sb *s, u64 dir, u32 mode, u32 *node);
 int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode);
 struct tess_tok_extra;
 int tess_tok_get_with(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
@@ -695,6 +711,53 @@ extern const struct inode_operations tess_special_iops;
 extern const struct inode_operations tess_symlink_iops;
 extern const struct file_operations tess_dir_fops;
 struct inode *tess_iget(struct super_block *sb, const struct tess_attr *a);
+void tess_iupdate(struct super_block *sb, const struct tess_attr *a,
+		  bool freed);
+
+/* Namespace operations on inode numbers (vfs/inode.c), for the VFS and a
+ * directory's metanode (§9.8). */
+struct tess_ns_renamed {
+	struct tess_attr va, odir, ndir, moved, victim;
+};
+int tess_ns_create(struct tess_sb *s, u64 dir, const struct qstr *name,
+		   umode_t mode, u32 uid, u32 gid, u32 rdev, struct tess_ts now,
+		   unsigned long *gen, struct tess_attr *a,
+		   struct tess_attr *pa);
+int tess_ns_symlink(struct tess_sb *s, u64 dir, const struct qstr *name,
+		    const char *target, size_t tlen, u32 uid, u32 gid,
+		    struct tess_ts now, unsigned long *gen,
+		    struct tess_attr *a, struct tess_attr *pa);
+int tess_ns_link(struct tess_sb *s, u64 ino, u64 dir, const struct qstr *name,
+		 struct tess_ts now, unsigned long *gen, struct tess_attr *a,
+		 struct tess_attr *pa);
+int tess_ns_remove(struct tess_sb *s, u64 dir, const struct qstr *name,
+		   u64 ino, bool reg, bool rmdir, bool check,
+		   struct tess_ts now, struct tess_attr *a,
+		   struct tess_attr *pa);
+int tess_ns_rename(struct tess_sb *s, u64 odir, const struct qstr *oname,
+		   u64 ndir, const struct qstr *nname, unsigned int flags,
+		   u64 moved, u64 victim, bool victim_reg, bool check,
+		   struct tess_ts now, struct tess_ns_renamed *r);
+int tess_free_orphan(struct tess_sb *s, u64 ino, u32 gen);
+int tess_dirsync(struct inode *dir, int err);
+int tess_atomic_open(struct inode *dir, struct dentry *d, struct file *file,
+		     unsigned int flags, umode_t mode);
+
+/*
+ * vfs/dir.c: directory metanodes (§9.8). A namespace operation in a
+ * directory another node holds the tokens of runs there: tess_dir_gate
+ * says where (0: here), tess_dir_ship sends it.
+ */
+int tess_dirs_init(struct tess_sb *s);
+void tess_dirs_free(struct tess_sb *s);
+u32 tess_dir_gate(struct tess_sb *s, struct inode *dir, u32 mode);
+int tess_dir_ship(struct tess_sb *s, u32 node, struct tess_dirop *op,
+		  struct tess_dir_reply *r);
+struct tess_dirop *tess_dirop_new(struct inode *dir, u32 op,
+				  const struct qstr *name);
+int tess_dir_commit(struct tess_sb *s);
+/* d_time of a dentry got from a metanode: always looked up again. */
+#define TESS_DENTRY_SHIPPED ((unsigned long)-1)
 void tess_inode_set_attr(struct inode *inode, const struct tess_attr *a);
 int tess_write_inode(struct inode *inode, struct writeback_control *wbc);
 void tess_evict_inode(struct inode *inode);

@@ -9,6 +9,7 @@
 //! `cookie` or the request's `(from, xid)`, which the embedder answers
 //! with the matching method. Token server requests are answered here.
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -18,8 +19,8 @@ use tess_proto::catalog::{self, Body, EXT_FS_ID, Ext, Op};
 use tess_proto::ctl::ServeNsds;
 use tess_proto::frame::Kind;
 use tess_proto::msg::{
-    Empty, NsdFlush, NsdInfo, NsdInfoReply, NsdRead, NsdReadReply, NsdWrite, NsdWriteReply, Plock,
-    PlockReply, PlockReq, TokRelinquish, plock,
+    DirOp, DirOpReply, Empty, NsdFlush, NsdInfo, NsdInfoReply, NsdRead, NsdReadReply, NsdWrite,
+    NsdWriteReply, Plock, PlockReply, PlockReq, TokRelinquish, plock,
 };
 use tess_proto::types::{DataLoc, Epochs, IoClass, Mode, NodeId, Range64, TessErr, TokenKey};
 
@@ -122,6 +123,15 @@ pub enum Out {
         fs_id: [u8; 16],
         /// Tokens already reported (the page to answer starts there).
         cursor: u64,
+    },
+    /// Node `from` ships a namespace operation in directory `op.dir` of
+    /// file system `fs_id` to this node, the directory's metanode (§9.8);
+    /// answer with [`Services::dir_reply`].
+    DirServe {
+        from: NodeId,
+        xid: u64,
+        fs_id: [u8; 16],
+        op: Box<DirOp>,
     },
     /// Execute an NSD request on served disk `nsd` (index into the list
     /// of [`Services::set_nsds`]); answer with [`Services::serve_reply`].
@@ -593,6 +603,35 @@ impl Services {
         }
     }
 
+    /// Ship namespace operation `op` of file system `fs_id` to `server`,
+    /// the directory's metanode (§9.8). Finishes with [`Out::NsdDone`] for
+    /// `cookie`, `data` the encoded [`DirOpReply`].
+    pub fn dir_call(&mut self, cookie: u64, server: NodeId, fs_id: [u8; 16], op: DirOp) {
+        let p = Pending::Nsd {
+            cookie,
+            op: Op::DirOp,
+        };
+        if let Err(e) = self.call(server, &Body::DirOp(Box::new(op)), Some(&fs_id), &[], p) {
+            self.out.push_back(Out::NsdDone {
+                cookie,
+                status: e,
+                data: Vec::new(),
+                size: 0,
+            });
+        }
+    }
+
+    /// Answer an [`Out::DirServe`].
+    pub fn dir_reply(&mut self, to: NodeId, xid: u64, reply: DirOpReply) {
+        self.reply(to, xid, &Body::DirOpReply(Box::new(reply)), &[]);
+    }
+
+    /// Fail an [`Out::DirServe`] with `err`.
+    pub fn dir_reply_err(&mut self, to: NodeId, xid: u64, err: TessErr) {
+        let (svc, code) = Op::DirOp.code();
+        self.node.reply(to, xid, svc, code, err, &[], &[]);
+    }
+
     /// Whether `node`'s tokens of `fs_id` are in recovery.
     pub fn is_recovering(&self, fs_id: &[u8; 16], node: NodeId) -> bool {
         self.ts.is_recovering(fs_id, node)
@@ -837,6 +876,12 @@ impl Services {
                 want_mode: v.want_mode,
                 ticket: v.ticket,
                 range: v.range,
+            }),
+            (Body::DirOp(op), Some(fs_id)) => self.out.push_back(Out::DirServe {
+                from: r.from,
+                xid: r.xid,
+                fs_id,
+                op,
             }),
             (Body::NsdRead(m), _) => {
                 self.serve(&r, ServeOp::Read, m.nsd_id, m.sector, m.nsect, Vec::new())
@@ -1112,6 +1157,25 @@ impl Services {
         self.run(cookie, step);
     }
 
+    /// [`Services::tok_acquire`] of a directory's key for an operation
+    /// that ships to the key's single conflicting holder instead of
+    /// revoking it (§9.8): finishes with status `NotMetanode` and that
+    /// holder in `seq`.
+    pub fn tok_acquire_ship(
+        &mut self,
+        cookie: u64,
+        server: NodeId,
+        fs_id: [u8; 16],
+        key: TokenKey,
+        mode: Mode,
+    ) {
+        let local = self.node.local().unwrap_or(0);
+        let mut op = Acquire::new(key, mode, server, local, self.epochs(), cookie).with_ship();
+        let step = op.start();
+        self.acquires.insert(cookie, AcqState { op, fs_id });
+        self.run(cookie, step);
+    }
+
     fn run(&mut self, cookie: u64, step: Step) {
         let mut step = step;
         loop {
@@ -1124,6 +1188,19 @@ impl Services {
                         mode,
                         seq,
                         range,
+                    });
+                    return;
+                }
+                // Ship the operation to the holder (§9.8): `NotMetanode`,
+                // with the holder in `seq`.
+                Step::Ship(holder) => {
+                    self.finish_acquire(cookie);
+                    self.out.push_back(Out::TokDone {
+                        cookie,
+                        status: TessErr::NotMetanode,
+                        mode: Mode::Nl,
+                        seq: u64::from(holder),
+                        range: Range64::FULL,
                     });
                     return;
                 }
@@ -1361,6 +1438,14 @@ impl Services {
                             }
                         }
                         Ok(Body::NsdWriteReply(_) | Body::NsdFlushReply(_)) => {}
+                        Ok(Body::DirOpReply(m)) => {
+                            if let Out::NsdDone { data, status, .. } = &mut done {
+                                match tess_proto::wire::Wire::to_vec(&m) {
+                                    Ok(v) => *data = v,
+                                    Err(_) => *status = TessErr::Proto,
+                                }
+                            }
+                        }
                         Ok(Body::AllocReportReply(m)) => {
                             if let Out::NsdDone { data, status, .. } = &mut done {
                                 match tess_proto::wire::Wire::to_vec(&m) {

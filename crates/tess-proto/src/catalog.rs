@@ -109,6 +109,11 @@ macro_rules! has_reply {
     };
 }
 
+/// The DIR bodies are large: boxed, so a `Body` (on the stack of every
+/// frame's handling) stays small.
+pub type DirOpBody = alloc::boxed::Box<DirOp>;
+pub type DirOpReplyBody = alloc::boxed::Box<DirOpReply>;
+
 macro_rules! catalog {
     ($( $svc:ident / $op:literal : $name:ident => $req:ident $(, $rname:ident ( $rep:ident ))? ; )*) => {
         /// Every body that can appear on the wire. Reply variants are named
@@ -205,6 +210,8 @@ catalog! {
     Nsd/2: NsdWrite => NsdWrite, NsdWriteReply(NsdWriteReply);
     Nsd/3: NsdFlush => NsdFlush, NsdFlushReply(Empty);
     Nsd/4: NsdInfo => NsdInfo, NsdInfoReply(NsdInfoReply);
+
+    Dir/1: DirOp => DirOpBody, DirOpReply(DirOpReplyBody);
 }
 
 /// A fully decoded frame.

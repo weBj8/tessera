@@ -69,6 +69,14 @@
 #define TESS_ACT_REPORT 10
 
 /**
+ * Node `from` ships namespace operation `data[..len]` (decode with
+ * [`dir::tess_dirop_decode`]) in file system `fs_id` to this node, the
+ * directory's metanode (§9.8); answer with [`dir::tess_node_dir_reply`]
+ * to `(from, xid)`.
+ */
+#define TESS_ACT_DIROP 11
+
+/**
  * Token key types (`key_type`, with the 64-bit id `ino`).
  * Whole-file-system metadata token (unused by the VFS since per-unit
  * metadata tokens).
@@ -168,6 +176,82 @@
  * A token holder failed and its journal is being recovered: retry.
  */
 #define TESS_ERECOVERING -115
+
+/**
+ * A token acquire for a directory operation: ship it to the metanode in
+ * `seq` instead (§9.8). EREMOTE.
+ */
+#define TESS_ESHIP -66
+
+/**
+ * Longest name in a `tess_dirop`.
+ */
+#define TESS_DIR_NAME_MAX 255
+
+/**
+ * Longest symbolic link target in a `tess_dirop`.
+ */
+#define TESS_DIR_TARGET_MAX 4096
+
+/**
+ * Size of a name buffer of `tess_dirop` (the longest name and a NUL).
+ */
+#define TESS_DIR_NAME_BUF 256
+
+#define TESS_DIROP_LOOKUP 1
+
+#define TESS_DIROP_CREATE 2
+
+#define TESS_DIROP_SYMLINK 3
+
+#define TESS_DIROP_LINK 4
+
+#define TESS_DIROP_UNLINK 5
+
+#define TESS_DIROP_RMDIR 6
+
+#define TESS_DIROP_RENAME 7
+
+#define TESS_DIROP_COMMIT 8
+
+/**
+ * `CREATE`: an existing `name` is returned instead of `EEXIST`.
+ */
+#define TESS_DIRF_OPEN 1
+
+/**
+ * `RENAME`: the `RENAME_*` flags are shifted by this.
+ */
+#define TESS_DIRF_RENAME_SHIFT 8
+
+/**
+ * Reply: the metanode has no other use for the directory: take its
+ * tokens next time instead of shipping.
+ */
+#define TESS_DIRR_IDLE 1
+
+/**
+ * Reply to `CREATE` with `TESS_DIRF_OPEN`: the file was created.
+ */
+#define TESS_DIRR_CREATED 2
+
+/**
+ * Reply: `other` holds an inode's attributes.
+ */
+#define TESS_DIRR_OTHER 4
+
+/**
+ * Reply: this node is not the directory's metanode (it holds none of
+ * its tokens or does not have the file system mounted): ask the token
+ * server again.
+ */
+#define TESS_DIRR_NOT_METANODE 8
+
+/**
+ * Reply: the inode left without links (`attr` of an unlink, `other` of a
+ * rename) was freed by the metanode.
+ */
+#define TESS_DIRR_FREED 16
 
 /**
  * Bytes of one NSD label copy.
@@ -494,6 +578,60 @@ struct tess_ts {
 };
 
 /**
+ * A shipped namespace operation (`DirOp`): `op` one of `TESS_DIROP_*`
+ * (the values of `tess_proto::msg::dir_op`), `flags` of `DirOp.flags`.
+ */
+struct tess_dirop {
+  uint32_t op;
+  uint32_t flags;
+  uint64_t dir;
+  uint64_t ino;
+  uint32_t mode;
+  uint32_t umask;
+  uint32_t uid;
+  uint32_t gid;
+  uint64_t rdev;
+  struct tess_ts now;
+  uint32_t name_len;
+  uint32_t name2_len;
+  uint32_t target_len;
+  uint8_t name[TESS_DIR_NAME_BUF];
+  uint8_t name2[TESS_DIR_NAME_BUF];
+  uint8_t target[TESS_DIR_TARGET_MAX];
+};
+
+struct tess_attr {
+  uint64_t ino;
+  uint32_t generation;
+  uint32_t mode;
+  uint32_t nlink;
+  uint32_t uid;
+  uint32_t gid;
+  uint64_t rdev;
+  uint64_t size;
+  uint64_t blocks;
+  struct tess_ts atime;
+  struct tess_ts mtime;
+  struct tess_ts ctime;
+  struct tess_ts btime;
+  /**
+   * `TESS_IFL_*` bits (`chattr`).
+   */
+  uint32_t flags;
+};
+
+/**
+ * The answer to a `tess_dirop`: `err` 0 or a negated errno.
+ */
+struct tess_dir_reply {
+  int32_t err;
+  uint32_t flags;
+  struct tess_attr attr;
+  struct tess_attr dir;
+  struct tess_attr other;
+};
+
+/**
  * One copy of a block (§12): disk 0 for none.
  */
 struct tess_copy {
@@ -525,26 +663,6 @@ struct tess_io {
    * The other copies of the source of a `TESS_IO_COPY`.
    */
   struct tess_copy src_alt[2];
-};
-
-struct tess_attr {
-  uint64_t ino;
-  uint32_t generation;
-  uint32_t mode;
-  uint32_t nlink;
-  uint32_t uid;
-  uint32_t gid;
-  uint64_t rdev;
-  uint64_t size;
-  uint64_t blocks;
-  struct tess_ts atime;
-  struct tess_ts mtime;
-  struct tess_ts ctime;
-  struct tess_ts btime;
-  /**
-   * `TESS_IFL_*` bits (`chattr`).
-   */
-  uint32_t flags;
 };
 
 struct tess_setattr {
@@ -917,6 +1035,63 @@ bool tess_node_pop_action(struct tess_node *n, struct tess_action *out);
  * from the module's allocator).
  */
 uint8_t *tess_node_take_held(struct tess_node *n, size_t *cap);
+
+/**
+ * Ship `op` of file system `fs_id` to `server`, the directory's metanode.
+ * Completes with `TESS_ACT_NSD_DONE` for `cookie`, `data[..len]` the
+ * encoded reply ([`tess_dir_reply_decode`]).
+ *
+ * # Safety
+ * `n` must be live; `fs_id` readable for 16 bytes; `op` a valid pointer.
+ */
+int32_t tess_node_dir_call(struct tess_node *n,
+                           uint64_t cookie,
+                           uint32_t server,
+                           const uint8_t *fs_id,
+                           const struct tess_dirop *op);
+
+/**
+ * Decode the reply data of a `tess_node_dir_call` into `out`.
+ *
+ * # Safety
+ * `data` readable for `len` bytes; `out` writable.
+ */
+int32_t tess_dir_reply_decode(const uint8_t *data, size_t len, struct tess_dir_reply *out);
+
+/**
+ * Decode the `data[..len]` of a `TESS_ACT_DIROP` into `out`.
+ *
+ * # Safety
+ * `data` readable for `len` bytes; `out` writable.
+ */
+int32_t tess_dirop_decode(const uint8_t *data, size_t len, struct tess_dirop *out);
+
+/**
+ * Answer a `TESS_ACT_DIROP` from `(from, xid)`.
+ *
+ * # Safety
+ * `n` must be live; `r` a valid pointer.
+ */
+void tess_node_dir_reply(struct tess_node *n,
+                         uint32_t from,
+                         uint64_t xid,
+                         const struct tess_dir_reply *r);
+
+/**
+ * Acquire `InodeObj{dir}` in `want` for an operation in directory `dir`
+ * that ships to the directory's metanode instead of revoking it (§9.8).
+ * Completes with `TESS_ACT_TOK_DONE` for `cookie`: status `-EREMOTE`
+ * with the metanode in `seq`, or as `tess_node_tok_acquire`.
+ *
+ * # Safety
+ * `n` must be live; `fs_id` readable for 16 bytes.
+ */
+int32_t tess_node_tok_acquire_ship(struct tess_node *n,
+                                   uint64_t cookie,
+                                   uint32_t server,
+                                   const uint8_t *fs_id,
+                                   uint64_t dir,
+                                   uint32_t want);
 
 /**
  * Byte offsets of the two label copies on an NSD of `size` bytes.
@@ -1370,6 +1545,15 @@ int32_t tess_fs_setattr(struct tess_fs *f,
  * `f` must be live.
  */
 uint32_t tess_fs_write_cache(struct tess_fs *f);
+
+/**
+ * Whether namespace operations ship to a directory's metanode (§9.8):
+ * the cluster's committed feature level is 3 or more.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+bool tess_fs_dir_ship(struct tess_fs *f);
 
 /**
  * Log `len` bytes at `data`, of file `ino` at byte `pos` inside one

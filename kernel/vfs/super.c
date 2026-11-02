@@ -34,6 +34,7 @@ static struct inode *tess_alloc_inode(struct super_block *sb)
 		return NULL;
 	ti->size_valid = false;
 	ti->size_fresh = false;
+	ti->freed = false;
 	atomic_set(&ti->opens, 0);
 	return &ti->vfs;
 }
@@ -167,7 +168,8 @@ static int tess_sync_fs(struct super_block *sb, int wait)
 	tess_lock(s);
 	err = tess_sync_locked(s);
 	tess_unlock(s);
-	return err;
+	/* And the operations shipped to metanodes (§9.8). */
+	return err ? err : tess_dir_commit(s);
 }
 
 static int tess_statfs(struct dentry *d, struct kstatfs *buf)
@@ -211,6 +213,8 @@ static void tess_sb_free(struct tess_sb *s)
 	tess_bufs_free(s);
 	kvfree(s->alloc_rep);
 	kvfree(s->alloc_sum);
+	/* No operation shipped here runs: each holds a mount reference. */
+	tess_dirs_free(s);
 	kfree(s->name);
 	kfree(s);
 }
@@ -262,6 +266,9 @@ static void tess_put_super(struct super_block *sb)
 	/* Prefetch reads hold folios of evicted inodes no longer, but may
 	 * still be finishing. */
 	flush_workqueue(tm.ra_wq);
+	/* Operations shipped here (§9.8) started before `mounted` went
+	 * false end before the last commit; later ones are refused. */
+	flush_workqueue(tm.dir_wq);
 	if (READ_ONCE(s->withdrawn)) {
 		/* Another node replays (or replayed) its journal. */
 		mutex_lock(&tm.lock);
@@ -486,7 +493,8 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	init_waitqueue_head(&s->tok_wq);
 	s->sb = sb;
 	s->name = kstrdup(fc->source, GFP_KERNEL);
-	if (!s->name) {
+	if (!s->name || tess_dirs_init(s)) {
+		kfree(s->name);
 		kfree(s);
 		return -ENOMEM;
 	}
@@ -498,6 +506,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (!s->fs) {
 		pr_err("tessera: file system %s was not prepared by tesserad\n",
 		       fc->source);
+		tess_dirs_free(s);
 		kfree(s->name);
 		kfree(s);
 		return -ENODEV;
@@ -521,6 +530,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 		s->block_size = tess_fs_block_size(s->fs);
 		WRITE_ONCE(s->read_first, tess_fs_read_first(s->fs));
 		WRITE_ONCE(s->write_cache, tess_fs_write_cache(s->fs));
+		WRITE_ONCE(s->dir_ship, tess_fs_dir_ship(s->fs));
 		tess_meta_end(s);
 	}
 	if (err) {

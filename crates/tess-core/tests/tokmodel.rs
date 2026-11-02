@@ -167,6 +167,8 @@ impl Sim {
                     seq,
                 });
             }
+            // The model's acquires never ship (no `with_ship`).
+            Step::Ship(h) => panic!("n{node} op{op} shipped to n{h}"),
             Step::Failed(e) => {
                 let n = self.nodes.get_mut(&node).unwrap();
                 let (th, _) = n.ops.remove(&op).unwrap();

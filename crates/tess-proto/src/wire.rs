@@ -301,6 +301,17 @@ impl<T: Wire> Wire for Option<T> {
     }
 }
 
+/// A body kept on the heap (large catalog bodies: `Body` stays small).
+impl<T: Wire> Wire for alloc::boxed::Box<T> {
+    const MIN_SIZE: usize = T::MIN_SIZE;
+    fn encode(&self, w: &mut Enc) -> Result<(), WireError> {
+        (**self).encode(w)
+    }
+    fn decode(r: &mut Dec<'_>) -> Result<Self, WireError> {
+        Ok(alloc::boxed::Box::new(T::decode(r)?))
+    }
+}
+
 impl<T: Wire> Wire for Vec<T> {
     const MIN_SIZE: usize = 4;
     fn encode(&self, w: &mut Enc) -> Result<(), WireError> {
