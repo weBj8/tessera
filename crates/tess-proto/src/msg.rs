@@ -280,7 +280,7 @@ msgs! {
         pub kept: Vec<Range64>, pub seq: u64, pub data: Option<BlockImageRef>,
     }
     /// The holder is still working on the `TokRevoke` the requester sent
-    /// as call `xid` (§9.4): sent every 10 s until it answers, it keeps
+    /// as call `xid` (§9.3): sent every 10 s until it answers, it keeps
     /// the requester from declaring the holder unresponsive.
     pub struct TokRevokeBusy { pub xid: u64 }
 }

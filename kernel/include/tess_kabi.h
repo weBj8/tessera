@@ -2971,7 +2971,7 @@ void tess_node_tok_revoke_reply(struct tess_node *n,
 void tess_node_tok_revoke_refuse(struct tess_node *n, uint32_t from, uint64_t xid);
 
 /**
- * The revoke `xid` from `from` is still being worked on (§9.4): sent
+ * The revoke `xid` from `from` is still being worked on (§9.3): sent
  * every 10 s until it is answered.
  *
  * # Safety

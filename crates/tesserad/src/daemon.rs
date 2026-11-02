@@ -407,7 +407,7 @@ fn declare_self_failed(client: &crate::api::Client, id: u32) -> bool {
 }
 
 /// Token holders that did not answer a revoke within the deadline
-/// (`TokTimeoutReport`, §9.4): declared failed, so the module
+/// (`TokTimeoutReport`, §9.3): declared failed, so the module
 /// expels them, their journals are recovered and their tokens freed; a
 /// node that is alive rejoins as a new incarnation. `epoch`: the
 /// membership the module reported them in.

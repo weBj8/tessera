@@ -197,7 +197,7 @@ pub struct Services {
     reporting: alloc::collections::BTreeSet<([u8; 16], NodeId)>,
     /// Pages of a report received so far: the cursor of the next one.
     report_cursor: BTreeMap<([u8; 16], NodeId), u64>,
-    /// Revokes in flight (§9.4): xid → (holder, sent at, last heard of:
+    /// Revokes in flight (§9.3): xid → (holder, sent at, last heard of:
     /// sent, or its last `TokRevokeBusy`). One whose holder is silent for
     /// [`REVOKE_EXPEL_NS`], or that is not answered within
     /// [`REVOKE_BUSY_MAX_NS`], fails its acquire and reports the holder
@@ -293,7 +293,7 @@ impl Services {
     }
 
     /// Holders that did not answer a revoke within its deadline lately
-    /// (`TokTimeoutReport`, §9.4): the cluster expels them.
+    /// (`TokTimeoutReport`, §9.3): the cluster expels them.
     pub fn unresponsive(&self) -> Vec<NodeId> {
         let now = self.now_ns;
         self.unresponsive
@@ -1190,7 +1190,7 @@ impl Services {
     }
 
     /// Tell `to`, which sent this node the revoke of call `xid`, that its
-    /// mount is still working on it (§9.4). Fire and forget: the mount
+    /// mount is still working on it (§9.3). Fire and forget: the mount
     /// repeats it every 10 s until it answers.
     pub fn tok_revoke_busy(&mut self, to: NodeId, xid: u64) {
         let _ = self.call(

@@ -20,7 +20,7 @@
 
 #define TESS_CALL_TIMEOUT (60 * HZ)
 /* An acquire waits for revokes; their holders may say they are busy for up
- * to 150 s (REVOKE_BUSY_MAX_NS, §9.4): cancelling it before would start
+ * to 150 s (REVOKE_BUSY_MAX_NS, §9.3): cancelling it before would start
  * the revokes over. */
 #define TESS_ACQUIRE_TIMEOUT (170 * HZ)
 /* Transient failures (peer down, epoch change) are retried this long. */
@@ -525,7 +525,7 @@ struct tess_revoke {
 
 #define TESS_REVOKE_BUSY_EVERY (10 * HZ)
 
-/* Tell the requester the revoke is still being worked on (§9.4). */
+/* Tell the requester the revoke is still being worked on (§9.3). */
 static void revoke_busy(struct work_struct *w)
 {
 	struct tess_revoke *r = container_of(w, struct tess_revoke, busy);

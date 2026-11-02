@@ -111,7 +111,7 @@ struct tess_revoke_req {
 	u64 rstart, rend;
 	/* What the revoke is doing (a string literal; NULL: queued) and the
 	 * worker doing it: logged, with its stack, when the revoke is not
-	 * answered 20 s after it came in (the deadline is 45 s, §9.4). */
+	 * answered 20 s after it came in (the deadline is 45 s, §9.3). */
 	const char *phase;
 	struct task_struct *task;
 };

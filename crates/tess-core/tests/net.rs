@@ -736,7 +736,7 @@ mod svc {
     }
 
     /// A holder whose transport is fine but whose mount never answers a
-    /// revoke (§9.4): past the deadline the acquire fails (its
+    /// revoke (§9.3): past the deadline the acquire fails (its
     /// caller retries) and the holder is reported unresponsive, for
     /// tesserad to have it declared failed.
     #[test]
@@ -788,7 +788,7 @@ mod svc {
 
     /// A holder slowed down by its disks (release13: a checkpoint's flush
     /// waited behind a saturated pool for over 45 s) says it is busy every
-    /// 10 s (§9.4): it is not reported at the silence deadline, only once
+    /// 10 s (§9.3): it is not reported at the silence deadline, only once
     /// the revoke is 150 s old.
     #[test]
     fn a_busy_holder_is_reported_only_at_the_busy_limit() {

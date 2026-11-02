@@ -474,7 +474,7 @@ pub unsafe extern "C" fn tess_node_tok_revoke_refuse(n: *mut tess_node, from: u3
     }
 }
 
-/// The revoke `xid` from `from` is still being worked on (§9.4): sent
+/// The revoke `xid` from `from` is still being worked on (§9.3): sent
 /// every 10 s until it is answered.
 ///
 /// # Safety

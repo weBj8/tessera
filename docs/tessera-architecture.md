@@ -880,7 +880,7 @@ Peers ping every `ping_ms` (default 1 s) while idle, redial a lost peer every `p
 |---|---|
 | PING (1) | `Hello` (handshake: node id, boot id, epoch, nonce), `Ping`, `Goodbye` |
 | TOK (2) | `TokAcquire`, `TokRelinquish`, `TokReport`, `Plock`, `TokWithdraw`, `AllocReport` (§10.7) |
-| TOKREV (3) | `TokRevoke`, `TokRevokeBusy` (§9.4) |
+| TOKREV (3) | `TokRevoke`, `TokRevokeBusy` (§9.3) |
 | NSD (6) | `NsdRead`, `NsdWrite`, `NsdFlush`, `NsdInfo` |
 
 ### 13.5 NSD server
@@ -1013,7 +1013,7 @@ The other nodes carry on after the usual recovery. On the poisoned node, process
 | Disk lost for good | operator | blocks with one copy unreadable | — | `tess fs remove-disk --force` |
 | Corrupt metadata copy | block check | none (other copy read) | rewritten from a good copy | `tess fs scrub` |
 | All copies of a metadata block bad | block check | operations on that inode fail `EUCLEAN` | mount stays | `tess fs fsck --repair` |
-| Holder does not answer a revoke | revoke deadline | requester waits 45 s | holder expelled | — |
+| Holder does not answer a revoke | revoke deadline (§9.3) | requester waits 45 s of silence, at most 150 s if the holder says it is busy | holder expelled | the holder's log names what the revoke waited for |
 | Metadata write error | I/O path | mount read-only | withdraw, journal recovered by another node | fix, remount |
 | Internal error (Rust panic) | panic handler | Tessera stops on that node | node fenced and declared failed, recovered as a crash | report the bug, reboot the node |
 
