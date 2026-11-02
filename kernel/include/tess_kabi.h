@@ -2971,6 +2971,15 @@ void tess_node_tok_revoke_reply(struct tess_node *n,
 void tess_node_tok_revoke_refuse(struct tess_node *n, uint32_t from, uint64_t xid);
 
 /**
+ * The revoke `xid` from `from` is still being worked on (§9.4): sent
+ * every 10 s until it is answered.
+ *
+ * # Safety
+ * `n` must be live.
+ */
+void tess_node_tok_revoke_busy(struct tess_node *n, uint32_t from, uint64_t xid);
+
+/**
  * This node's mount of `fs_id` withdrew after an I/O error (§15.5): ask
  * the file system's token server to recover its journal and free its
  * tokens. Repeat until unmount (idempotent).

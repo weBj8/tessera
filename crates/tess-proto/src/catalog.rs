@@ -199,6 +199,7 @@ catalog! {
     Tok/10: AllocReport => AllocReport, AllocReportReply(AllocSummary);
 
     TokRev/1: TokRevoke => TokRevoke, TokRevokeReply(TokRevokeReply);
+    TokRev/2: TokRevokeBusy => TokRevokeBusy, TokRevokeBusyReply(Empty);
 
     Nsd/1: NsdRead => NsdRead, NsdReadReply(NsdReadReply);
     Nsd/2: NsdWrite => NsdWrite, NsdWriteReply(NsdWriteReply);

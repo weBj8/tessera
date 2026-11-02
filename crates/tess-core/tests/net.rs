@@ -457,6 +457,8 @@ mod svc {
         plocks: Vec<tess_core::plock::PlockTable>,
         /// Nodes whose embedder never answers a revoke (stuck mount).
         deaf: [bool; 3],
+        /// The revokes deaf nodes got: (node index, from, xid).
+        unanswered: Vec<(usize, NodeId, u64)>,
     }
 
     impl Cluster {
@@ -490,6 +492,7 @@ mod svc {
                     .map(|_| tess_core::plock::PlockTable::new())
                     .collect(),
                 deaf: [false; 3],
+                unanswered: Vec::new(),
             };
             // The token server collects everyone's (empty) reports.
             assert!(c.settle(0).is_empty());
@@ -544,6 +547,7 @@ mod svc {
                                 ..
                             } => {
                                 if self.deaf[n] {
+                                    self.unanswered.push((n, from, xid));
                                     continue;
                                 }
                                 let t = &mut self.toks[n];
@@ -780,6 +784,82 @@ mod svc {
             c.net.nodes[1].tick(now);
         }
         assert!(c.net.nodes[1].unresponsive().is_empty());
+    }
+
+    /// A holder slowed down by its disks (release13: a checkpoint's flush
+    /// waited behind a saturated pool for over 45 s) says it is busy every
+    /// 10 s (§9.4): it is not reported at the silence deadline, only once
+    /// the revoke is 150 s old.
+    #[test]
+    fn a_busy_holder_is_reported_only_at_the_busy_limit() {
+        let mut c = Cluster::new();
+        assert_eq!(c.acquire(2, Mode::Xw), Mode::Xw);
+        c.deaf[2] = true;
+        c.net.nodes[1].tok_acquire(9, 1, FS, KEY, Mode::Ro);
+        assert!(c.settle(1).is_empty());
+        let &[(2, from, xid)] = c.unanswered.as_slice() else {
+            panic!("{:?}", c.unanswered);
+        };
+        assert_eq!(from, 2);
+        let step = 1_000_000_000;
+        let mut out = Vec::new();
+        let mut secs = 0;
+        while out.is_empty() && secs < 200 {
+            c.net.advance(step);
+            secs += 1;
+            let now = c.net.now;
+            for i in 0..3 {
+                c.net.nodes[i].tick(now);
+            }
+            if secs % 10 == 0 {
+                c.net.nodes[2].tok_revoke_busy(from, xid);
+            }
+            out = c.settle(1);
+            if secs < 150 {
+                assert!(out.is_empty(), "after {secs} s: {out:?}");
+                assert!(c.net.nodes[1].unresponsive().is_empty(), "after {secs} s");
+            }
+        }
+        assert!((150..=152).contains(&secs), "reported after {secs} s");
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Out::TokDone {
+                    cookie: 9,
+                    status: TessErr::Shutdown,
+                    ..
+                }]
+            ),
+            "{out:?}"
+        );
+        assert_eq!(c.net.nodes[1].unresponsive(), vec![3]);
+    }
+
+    /// Only the holder a revoke was sent to keeps it alive: a busy notice
+    /// from another node for its xid is ignored.
+    #[test]
+    fn a_busy_notice_from_another_node_does_not_count() {
+        let mut c = Cluster::new();
+        assert_eq!(c.acquire(2, Mode::Xw), Mode::Xw);
+        c.deaf[2] = true;
+        c.net.nodes[1].tok_acquire(9, 1, FS, KEY, Mode::Ro);
+        assert!(c.settle(1).is_empty());
+        let &[(_, from, xid)] = c.unanswered.as_slice() else {
+            panic!("{:?}", c.unanswered);
+        };
+        let step = 1_000_000_000;
+        for secs in 1..=46 {
+            c.net.advance(step);
+            let now = c.net.now;
+            for i in 0..3 {
+                c.net.nodes[i].tick(now);
+            }
+            if secs % 10 == 0 {
+                c.net.nodes[0].tok_revoke_busy(from, xid);
+            }
+            let _ = c.settle(1);
+        }
+        assert_eq!(c.net.nodes[1].unresponsive(), vec![3]);
     }
 
     /// A mount that withdraws after an I/O error (§15.5) while its

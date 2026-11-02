@@ -474,6 +474,19 @@ pub unsafe extern "C" fn tess_node_tok_revoke_refuse(n: *mut tess_node, from: u3
     }
 }
 
+/// The revoke `xid` from `from` is still being worked on (§9.4): sent
+/// every 10 s until it is answered.
+///
+/// # Safety
+/// `n` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_tok_revoke_busy(n: *mut tess_node, from: u32, xid: u64) {
+    // SAFETY: caller contract.
+    if let Some(n) = unsafe { node(n) } {
+        n.svc.tok_revoke_busy(from, xid);
+    }
+}
+
 /// This node's mount of `fs_id` withdrew after an I/O error (§15.5): ask
 /// the file system's token server to recover its journal and free its
 /// tokens. Repeat until unmount (idempotent).

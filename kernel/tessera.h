@@ -95,6 +95,7 @@ struct tess_call {
 	void *buf;			/* read destination */
 	size_t buf_len;
 	bool var_len;			/* reply up to buf_len, its length in size */
+	unsigned long timeout;		/* jiffies; then cancelled, -ETIMEDOUT */
 };
 
 /* A token revoke from a peer. */

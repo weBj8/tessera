@@ -197,10 +197,12 @@ pub struct Services {
     reporting: alloc::collections::BTreeSet<([u8; 16], NodeId)>,
     /// Pages of a report received so far: the cursor of the next one.
     report_cursor: BTreeMap<([u8; 16], NodeId), u64>,
-    /// Revokes in flight (§9.4): xid → (holder, sent at). One not
-    /// answered within the deadline fails its acquire and reports the
-    /// holder unresponsive.
-    revokes: BTreeMap<u64, (NodeId, u64)>,
+    /// Revokes in flight (§9.4): xid → (holder, sent at, last heard of:
+    /// sent, or its last `TokRevokeBusy`). One whose holder is silent for
+    /// [`REVOKE_EXPEL_NS`], or that is not answered within
+    /// [`REVOKE_BUSY_MAX_NS`], fails its acquire and reports the holder
+    /// unresponsive.
+    revokes: BTreeMap<u64, (NodeId, u64, u64)>,
     /// Holders that did not answer a revoke within the deadline, and when
     /// (`TokTimeoutReport`): `tesserad` has the cluster expel them.
     unresponsive: BTreeMap<NodeId, u64>,
@@ -216,8 +218,15 @@ pub struct Services {
     trace: VecDeque<String>,
 }
 
-/// A revoke not answered this long reports its holder unresponsive.
+/// A revoke whose holder is silent this long (neither answers nor says it
+/// is busy with it) reports the holder unresponsive.
 pub const REVOKE_EXPEL_NS: u64 = 45_000_000_000;
+
+/// A revoke not answered this long reports its holder unresponsive even
+/// if it says it is busy: a holder that cannot commit and checkpoint in
+/// that time is no use to the cluster. Below the kernel's call timeout
+/// for an acquire (170 s), which would cancel the revoke and start over.
+pub const REVOKE_BUSY_MAX_NS: u64 = 150_000_000_000;
 
 /// How long a holder that missed a revoke deadline stays reported.
 const UNRESPONSIVE_KEEP_NS: u64 = 60_000_000_000;
@@ -297,16 +306,18 @@ impl Services {
     /// Revokes past their deadline: the holder did not answer. The acquire
     /// fails (its caller retries) and the holder is reported.
     fn expire_revokes(&mut self) {
-        // Past the deadline the holder gives (a holder may be slow: its
-        // journal commit waits on disks retrying for up to 30 s), before
-        // the waiter's own call timeout (60 s) cancels the acquire.
-        let deadline = REVOKE_EXPEL_NS;
+        // A holder may be slow and say so: its journal commit and
+        // checkpoint wait on disks, a flush behind gigabytes of writes in
+        // the disk's cache (release13) or retries for up to 30 s.
         let now = self.now_ns;
         let late: Vec<(u64, NodeId)> = self
             .revokes
             .iter()
-            .filter(|(_, (_, t))| now.saturating_sub(*t) >= deadline)
-            .map(|(x, (n, _))| (*x, *n))
+            .filter(|(_, (_, sent, heard))| {
+                now.saturating_sub(*heard) >= REVOKE_EXPEL_NS
+                    || now.saturating_sub(*sent) >= REVOKE_BUSY_MAX_NS
+            })
+            .map(|(x, (n, _, _))| (*x, *n))
             .collect();
         for (xid, holder) in late {
             self.revokes.remove(&xid);
@@ -807,6 +818,17 @@ impl Services {
                 self.ts.relinquish(fs, r.from, &x);
                 self.reply(r.from, r.xid, &Body::TokRelinquishReply(Empty {}), &[]);
             }
+            // The holder of a revoke sent from here is still at it: not
+            // silent (only the holder it was sent to counts).
+            (Body::TokRevokeBusy(b), _) => {
+                let now = self.now_ns;
+                if let Some((holder, _, heard)) = self.revokes.get_mut(&b.xid)
+                    && *holder == r.from
+                {
+                    *heard = now;
+                }
+                self.reply(r.from, r.xid, &Body::TokRevokeBusyReply(Empty {}), &[]);
+            }
             (Body::TokRevoke(v), Some(fs)) => self.out.push_back(Out::Revoke {
                 from: r.from,
                 xid: r.xid,
@@ -1128,7 +1150,8 @@ impl Services {
                         {
                             Ok(xid) => {
                                 if op == Op::TokRevoke {
-                                    self.revokes.insert(xid, (rpc.dst, self.now_ns));
+                                    let now = self.now_ns;
+                                    self.revokes.insert(xid, (rpc.dst, now, now));
                                 }
                             }
                             // A call that cannot be sent fails immediately.
@@ -1164,6 +1187,19 @@ impl Services {
             .remove(&cookie)
             .map(|e| e.2)
             .unwrap_or_default()
+    }
+
+    /// Tell `to`, which sent this node the revoke of call `xid`, that its
+    /// mount is still working on it (§9.4). Fire and forget: the mount
+    /// repeats it every 10 s until it answers.
+    pub fn tok_revoke_busy(&mut self, to: NodeId, xid: u64) {
+        let _ = self.call(
+            to,
+            &Body::TokRevokeBusy(tess_proto::msg::TokRevokeBusy { xid }),
+            None,
+            &[],
+            Pending::Ignore,
+        );
     }
 
     /// Refuse a revoke (`Recovering`): this node's mount of its file

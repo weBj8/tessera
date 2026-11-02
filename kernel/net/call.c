@@ -19,6 +19,10 @@
 #include "../tessera.h"
 
 #define TESS_CALL_TIMEOUT (60 * HZ)
+/* An acquire waits for revokes; their holders may say they are busy for up
+ * to 150 s (REVOKE_BUSY_MAX_NS, §9.4): cancelling it before would start
+ * the revokes over. */
+#define TESS_ACQUIRE_TIMEOUT (170 * HZ)
 /* Transient failures (peer down, epoch change) are retried this long. */
 #define TESS_RETRY_MS 30000
 /* A token held by a failed node is free once the node is declared failed
@@ -35,6 +39,7 @@ static void call_init(struct tess_call *c, void *buf, size_t len)
 	c->cookie = atomic64_inc_return(&tm.next_cookie);
 	c->buf = buf;
 	c->buf_len = len;
+	c->timeout = TESS_CALL_TIMEOUT;
 }
 
 /* Caller holds tm.lock. */
@@ -47,7 +52,7 @@ static void call_add(struct tess_call *c)
 static int call_wait(struct tess_call *c)
 {
 	atomic64_inc(&tm.rpc_calls);
-	if (!wait_for_completion_timeout(&c->done, TESS_CALL_TIMEOUT)) {
+	if (!wait_for_completion_timeout(&c->done, c->timeout)) {
 		mutex_lock(&tm.lock);
 		if (!list_empty(&c->list)) {
 			list_del_init(&c->list);
@@ -169,6 +174,7 @@ int tess_tok_acquire_once(u32 server, const u8 fs_id[16], u32 key_type,
 	int err;
 
 	call_init(&c, NULL, 0);
+	c.timeout = TESS_ACQUIRE_TIMEOUT;
 	mutex_lock(&tm.lock);
 	call_add(&c);
 	/* Required: `want`; desired: from its start on (§9.2). */
@@ -199,6 +205,7 @@ int tess_tok_acquire_with_once(u32 server, const u8 fs_id[16], u32 key_type,
 	int err;
 
 	call_init(&c, NULL, 0);
+	c.timeout = TESS_ACQUIRE_TIMEOUT;
 	mutex_lock(&tm.lock);
 	call_add(&c);
 	err = tess_node_tok_acquire_with(tm.node, c.cookie, server, fs_id,
@@ -509,37 +516,57 @@ void tess_served_close(void)
 
 struct tess_revoke {
 	struct work_struct work;
-	/* Says where the revoke is if it takes 20 s (deadline: 45 s). */
+	/* Every 10 s until answered: tell the requester (busy). */
 	struct timer_list watch;
+	struct work_struct busy;
+	unsigned int ticks;
 	struct tess_revoke_req req;
 };
 
-#define TESS_REVOKE_WATCH (20 * HZ)
+#define TESS_REVOKE_BUSY_EVERY (10 * HZ)
+
+/* Tell the requester the revoke is still being worked on (§9.4). */
+static void revoke_busy(struct work_struct *w)
+{
+	struct tess_revoke *r = container_of(w, struct tess_revoke, busy);
+
+	mutex_lock(&tm.lock);
+	tess_node_tok_revoke_busy(tm.node, r->req.from, r->req.xid);
+	tess_run_actions();
+	mutex_unlock(&tm.lock);
+}
 
 /*
- * A revoke not answered 20 s after it came in: log what it is doing and
- * the stack of its worker, while there is still time before its token
- * server has this node declared failed (release13: a node missed the
- * deadline and nothing said why).
+ * Every 10 s a revoke is not answered: the requester hears it is busy, so
+ * that a holder slowed down by its disks (a checkpoint's flush waited
+ * behind the writes of a saturated pool for over 45 s, release13) is not
+ * taken for one that stopped answering and declared failed. At 20 s it
+ * logs what it is doing and the stack of its worker.
  */
 static void revoke_watch(struct timer_list *t)
 {
 	struct tess_revoke *r = timer_container_of(r, t, watch);
 	struct tess_revoke_req *q = &r->req;
-	const char *phase = READ_ONCE(q->phase);
-	struct task_struct *task = READ_ONCE(q->task);
 
-	pr_warn("tessera: revoke of key %u/%llu for node %u not answered after 20 s: %s\n",
-		q->key_type, q->key_ino, q->from,
-		phase ?: "queued, no worker has taken it");
-	/* The worker stays until the timer is deleted (synchronously). */
-	if (task)
-		sched_show_task(task);
+	queue_work(tm.wq, &r->busy);
+	if (++r->ticks == 2) {
+		const char *phase = READ_ONCE(q->phase);
+		struct task_struct *task = READ_ONCE(q->task);
+
+		pr_warn("tessera: revoke of key %u/%llu for node %u not answered after 20 s: %s\n",
+			q->key_type, q->key_ino, q->from,
+			phase ?: "queued, no worker has taken it");
+		/* The worker stays until the timer is shut down. */
+		if (task)
+			sched_show_task(task);
+	}
+	mod_timer(&r->watch, jiffies + TESS_REVOKE_BUSY_EVERY);
 }
 
 static void revoke_free(struct tess_revoke *r)
 {
-	timer_delete_sync(&r->watch);
+	timer_shutdown_sync(&r->watch);
+	cancel_work_sync(&r->busy);
 	kfree(r);
 }
 
@@ -600,8 +627,9 @@ void tess_queue_revoke(const struct tess_action *a)
 	r->req.ticket = a->ticket;
 	r->req.rstart = a->range_start;
 	r->req.rend = a->range_end;
+	INIT_WORK(&r->busy, revoke_busy);
 	timer_setup(&r->watch, revoke_watch, 0);
-	mod_timer(&r->watch, jiffies + TESS_REVOKE_WATCH);
+	mod_timer(&r->watch, jiffies + TESS_REVOKE_BUSY_EVERY);
 	queue_work(tm.svc_wq, &r->work);
 }
 
