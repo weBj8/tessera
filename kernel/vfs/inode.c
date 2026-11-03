@@ -1293,6 +1293,8 @@ struct tess_reap {
 	u64 ino;
 	u32 gen;
 	bool reg;
+	bool blocks;	/* had blocks when evicted: worth freeing where
+			 * they were allocated (reap_send) */
 	bool here;	/* sent here by another node: not sent on */
 };
 
@@ -1328,7 +1330,10 @@ static int reap_one(struct tess_sb *s, const struct tess_reap *r)
 
 	if (!r->reg)
 		return tess_free_orphan(s, r->ino, r->gen);
-	if (!r->here && READ_ONCE(s->dir_ship)) {
+	/* An empty file has no blocks to free where they were allocated:
+	 * asking who holds it would only add a round trip per file (a
+	 * shared directory's unlinks free thousands at their syncfs). */
+	if (r->blocks && !r->here && READ_ONCE(s->dir_ship)) {
 		u32 held, node = 0;
 
 		tess_lock(s);
@@ -1457,7 +1462,7 @@ void tess_reap_work(struct work_struct *work)
  * the map block's token went back and forth every few files; once they
  * pause, the metanode no longer changes it.
  */
-void tess_reap(struct tess_sb *s, u64 ino, u32 gen, bool reg)
+void tess_reap(struct tess_sb *s, u64 ino, u32 gen, bool reg, bool blocks)
 {
 	struct tess_reap *r = kmalloc(sizeof(*r), GFP_NOFS);
 	unsigned long delay;
@@ -1465,7 +1470,8 @@ void tess_reap(struct tess_sb *s, u64 ino, u32 gen, bool reg)
 	int err;
 
 	if (!r) {
-		struct tess_reap now = { .ino = ino, .gen = gen, .reg = reg };
+		struct tess_reap now = { .ino = ino, .gen = gen, .reg = reg,
+					 .blocks = blocks };
 
 		err = reap_one(s, &now);
 		if (err < 0)
@@ -1476,6 +1482,7 @@ void tess_reap(struct tess_sb *s, u64 ino, u32 gen, bool reg)
 	r->ino = ino;
 	r->gen = gen;
 	r->reg = reg;
+	r->blocks = blocks;
 	r->here = false;
 	spin_lock(&s->reap_lock);
 	list_add_tail(&r->list, &s->reaps);
@@ -1618,7 +1625,7 @@ void tess_evict_inode(struct inode *inode)
 	    tess_is_snap_ino(inode->i_ino) || READ_ONCE(TESS_I(inode)->freed))
 		return;
 	tess_reap(s, inode->i_ino, inode->i_generation,
-		  S_ISREG(inode->i_mode));
+		  S_ISREG(inode->i_mode), inode->i_blocks != 0);
 }
 
 #define TESS_ORPHAN_BATCH 64

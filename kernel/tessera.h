@@ -786,7 +786,7 @@ int tess_ns_rename(struct tess_sb *s, u64 odir, const struct qstr *oname,
 		   u64 moved, u64 victim, bool victim_reg, bool check,
 		   struct tess_ts now, struct tess_ns_renamed *r);
 int tess_free_orphan(struct tess_sb *s, u64 ino, u32 gen);
-void tess_reap(struct tess_sb *s, u64 ino, u32 gen, bool reg);
+void tess_reap(struct tess_sb *s, u64 ino, u32 gen, bool reg, bool blocks);
 int tess_reap_here(struct tess_sb *s, u64 ino, u32 gen);
 void tess_reap_work(struct work_struct *work);
 void tess_shed(struct tess_sb *s);
