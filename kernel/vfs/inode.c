@@ -716,6 +716,27 @@ release:
 	return err;
 }
 
+/*
+ * Give up the record unit of `inode`, whose removal ships to its
+ * directory's metanode (§9.8): the metanode takes it to change the link
+ * count and finds it free, where it revoked it from here, a round trip
+ * per unlink. Only when a revoke would give it up without a commit.
+ */
+static void give_rec(struct tess_sb *s, struct inode *inode)
+{
+	u64 unit;
+
+	tess_lock(s);
+	mutex_lock(&tm.lock);
+	unit = tess_fs_tok_give_rec(s->fs, tm.node, inode->i_ino,
+				    !atomic_read(&s->tok_inflight));
+	tess_unlock(s);
+	tess_run_actions();
+	mutex_unlock(&tm.lock);
+	if (unit != U64_MAX)
+		tess_forget_acls(s, TESS_KEY_INOREC, unit);
+}
+
 static int tess_remove(struct inode *dir, struct dentry *d, bool rmdir)
 {
 	struct tess_sb *s = TESS_SB(dir->i_sb);
@@ -734,6 +755,7 @@ static int tess_remove(struct inode *dir, struct dentry *d, bool rmdir)
 		if (!op)
 			return -ENOMEM;
 		op->ino = inode->i_ino;
+		give_rec(s, inode);
 		err = ship(dir, node, op, &r);
 		if (err > 0) {
 			if (r.err)

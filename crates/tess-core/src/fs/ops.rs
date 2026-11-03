@@ -3915,6 +3915,13 @@ impl Fs {
             || self.replay_keys.get(key).is_some_and(|l| *l >= from)
     }
 
+    /// Drop `key`'s units from the cache as a revoke to `Nl` would, if that
+    /// needs no commit first ([`Fs::revoke_needs_commit`]); whether it did
+    /// (the caller then gives the token up).
+    pub fn drop_key(&mut self, key: TokenKey) -> bool {
+        !self.revoke_needs_commit(&key) && self.tok_changed(key, Mode::Nl).is_ok()
+    }
+
     /// Withdraw after an I/O error (§15.5): every cached unit goes, dirty
     /// ones too (another node replays the journal; what was not committed
     /// is lost, as in a crash), and nothing queued is written.

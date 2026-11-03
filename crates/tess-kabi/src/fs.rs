@@ -4283,12 +4283,12 @@ pub unsafe extern "C" fn tess_fs_tok_shed(
         return 0;
     };
     let tok = &mut f.tok;
-    let (go, left) = x.shed_ready(|k| tok.can_shed(k));
+    let (go, left) = x.shed_ready(|k| tok.can_shed(k, false));
     // SAFETY: caller contract.
     unsafe { put(wait, u32::try_from(left).unwrap_or(u32::MAX)) };
     let keys: Vec<_> = go
         .into_iter()
-        .filter(|k| tok.shed(k))
+        .filter(|k| tok.shed(k, false))
         .map(|k| (k, Mode::Nl, Range64::FULL))
         .collect();
     let went = u32::try_from(keys.len()).unwrap_or(u32::MAX);
@@ -4302,6 +4302,55 @@ pub unsafe extern "C" fn tess_fs_tok_shed(
             .tok_relinquish(ts, f.prep.fs_id, tess_proto::msg::TokRelinquish { keys });
     }
     went
+}
+
+/// Before its unlink ships to the directory's metanode, the node using
+/// inode `ino` gives up the inode's record unit (§9.8): the metanode
+/// takes it to change the link count and finds it free, where it revoked
+/// it from here, a round trip per unlink. Only as a revoke to `Nl` would
+/// give it up without a commit first ([`Fs::drop_key`]), unpinned, and,
+/// held `Ro`, with no request of the mount on its way (`idle`). Needs both
+/// the mount's and the node's lock. Returns the unit given up (its
+/// `TESS_KEY_INOREC` id), or `u64::MAX`.
+///
+/// # Safety
+/// `f` and `n` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_give_rec(
+    f: *mut tess_fs,
+    n: *mut tess_node,
+    ino: u64,
+    idle: bool,
+) -> u64 {
+    // SAFETY: caller contract.
+    let (Some(f), Some(n)) = (unsafe { fs(f) }, unsafe { node(n) }) else {
+        return u64::MAX;
+    };
+    let Some(x) = f.fs.as_mut() else {
+        return u64::MAX;
+    };
+    let (ino, view) = split_view(ino);
+    let Some(g) = x.geometry() else {
+        return u64::MAX;
+    };
+    let unit = g.rec_unit(ino);
+    let k = TokenKey::InodeRec { unit };
+    if view.is_some() || !f.tok.can_shed(&k, idle) || !x.drop_key(k) || !f.tok.shed(&k, idle) {
+        return u64::MAX;
+    }
+    let ts = n
+        .prepared
+        .iter()
+        .find(|p| p.fs_id == f.prep.fs_id)
+        .map_or(f.prep.token_server, |p| p.token_server);
+    n.svc.tok_relinquish(
+        ts,
+        f.prep.fs_id,
+        tess_proto::msg::TokRelinquish {
+            keys: alloc::vec![(k, Mode::Nl, Range64::FULL)],
+        },
+    );
+    unit
 }
 
 /// Token server and file system id of the mount (`fs_id` writable for 16

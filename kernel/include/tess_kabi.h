@@ -2578,6 +2578,21 @@ void tess_fs_give_back(struct tess_fs *f, uint64_t ino);
 uint32_t tess_fs_tok_shed(struct tess_fs *f, struct tess_node *n, uint32_t *wait);
 
 /**
+ * Before its unlink ships to the directory's metanode, the node using
+ * inode `ino` gives up the inode's record unit (§9.8): the metanode
+ * takes it to change the link count and finds it free, where it revoked
+ * it from here, a round trip per unlink. Only as a revoke to `Nl` would
+ * give it up without a commit first ([`Fs::drop_key`]), unpinned, and,
+ * held `Ro`, with no request of the mount on its way (`idle`). Needs both
+ * the mount's and the node's lock. Returns the unit given up (its
+ * `TESS_KEY_INOREC` id), or `u64::MAX`.
+ *
+ * # Safety
+ * `f` and `n` must be live.
+ */
+uint64_t tess_fs_tok_give_rec(struct tess_fs *f, struct tess_node *n, uint64_t ino, bool idle);
+
+/**
  * Token server and file system id of the mount (`fs_id` writable for 16
  * bytes).
  *

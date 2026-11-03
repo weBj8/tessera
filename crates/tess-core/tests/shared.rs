@@ -42,6 +42,8 @@ struct Cluster {
     /// Nodes whose tokens are held for recovery.
     failed: BTreeSet<usize>,
     revokes: u64,
+    /// Every key revoked, with the node it was revoked from, in order.
+    revoked: Vec<(usize, TokenKey)>,
     /// Revokes that committed and checkpointed first.
     revoke_commits: u64,
     /// Lazy commits on every node (the write cache, §8.6).
@@ -95,6 +97,7 @@ impl Cluster {
             lost: BTreeSet::new(),
             failed: BTreeSet::new(),
             revokes: 0,
+            revoked: Vec::new(),
             revoke_commits: 0,
             lazy: false,
             asked: Vec::new(),
@@ -205,6 +208,7 @@ impl Cluster {
     /// Give up `key` on node `j` down to `keep` (the kernel's revoke).
     fn revoke(&mut self, j: usize, key: TokenKey, keep: Mode) {
         self.revokes += 1;
+        self.revoked.push((j, key));
         let held = self.toks[&key][&j];
         // The barrier's holders always commit and checkpoint: its new
         // holder may change anything; another key in XW only when its
@@ -1660,6 +1664,56 @@ fn a_record_unit_freed_whole_goes_back_by_itself() {
     assert!(c.op(0, |f| f.getattr(a[1].1)).is_err(), "freed");
     assert!(!c.toks[&unit(a[0].1)].contains_key(&1));
     assert!(c.op(1, |f| f.getattr(b[0].1)).is_ok());
+}
+
+/// A node shipping an unlink gives up the record unit of the inode first
+/// (`Fs::drop_key`, §9.8), once that needs no commit: the metanode's
+/// unlink then revokes nothing for it. Dirty, the unit stays.
+#[test]
+fn an_unlink_shipped_with_its_record_given_up_revokes_nothing() {
+    let mut c = Cluster::new(2);
+    c.mount(0);
+    c.mount(1);
+    let geo = c.nodes[1].as_ref().unwrap().geometry().unwrap().clone();
+    let unit = |ino: u64| TokenKey::InodeRec {
+        unit: geo.rec_unit(ino),
+    };
+    // Two files of node 1 in different record units: `kept` is revoked
+    // by node 0's unlink, `given` was given up before.
+    let mut made: Vec<(String, u64)> = Vec::new();
+    for i in 0.. {
+        if made.len() == 2 {
+            break;
+        }
+        let name = format!("f{i}");
+        let ino = c.create(1, ROOT, &name, mode::S_IFREG | 0o644).unwrap();
+        if made.iter().all(|(_, i)| unit(*i) != unit(ino)) {
+            made.push((name, ino));
+        }
+    }
+    let (kept, given) = (made[0].clone(), made[1].clone());
+    assert!(
+        !c.nodes[1].as_mut().unwrap().drop_key(unit(given.1)),
+        "dirty: it waits for a commit"
+    );
+    c.op(1, |f| f.sync()).unwrap();
+    c.op(1, |f| f.checkpoint()).unwrap();
+    assert!(c.nodes[1].as_mut().unwrap().drop_key(unit(given.1)));
+    c.toks.get_mut(&unit(given.1)).unwrap().remove(&1);
+    let from = c.revoked.len();
+    for (name, _) in [&kept, &given] {
+        let a = c
+            .op(0, |f| f.unlink(ROOT, name.as_bytes(), false, now()))
+            .unwrap();
+        assert_eq!(a.nlink, 0);
+    }
+    let revoked = &c.revoked[from..];
+    assert!(revoked.contains(&(1, unit(kept.1))));
+    assert!(
+        !revoked.iter().any(|(_, k)| *k == unit(given.1)),
+        "nothing to revoke"
+    );
+    assert_eq!(c.toks[&unit(given.1)].get(&0), Some(&Mode::Xw));
 }
 
 /// A directory metanode gives back the record units of the inodes it
