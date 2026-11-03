@@ -240,7 +240,7 @@ impl Ctx<'_> {
     /// changes a neighbour record.
     pub fn rec_key(&self, ino: u64) -> Option<TokenKey> {
         Some(TokenKey::InodeRec {
-            unit: ino * self.geo.inode_size as u64 / self.geo.sub_size(),
+            unit: self.geo.rec_unit(ino),
         })
     }
 
@@ -545,6 +545,18 @@ impl Ctx<'_> {
         self.read(loc, sub)?
             .get(off..off + isz)
             .ok_or(FsError::Corrupt)
+    }
+
+    /// Take `ino`'s record unit in XW before reading a record the
+    /// operation is about to change: reading first would ask for RO, then
+    /// for XW, two token round trips (and two revokes of another holder)
+    /// where one does.
+    pub(crate) fn rec_for_change(&mut self, ino: u64) -> Result<(), FsError> {
+        if self.view.is_some() {
+            return Ok(());
+        }
+        let (loc, _) = self.inode_loc(ino)?;
+        self.lock(self.rec_key(ino), Mode::Xw, loc)
     }
 
     pub fn rec_mut(&mut self, ino: u64) -> Result<&mut [u8], FsError> {

@@ -51,6 +51,9 @@ pub const TESS_DIROP_RENAME: u32 = 7;
 pub const TESS_DIROP_COMMIT: u32 = 8;
 /// `CREATE`: an existing `name` is returned instead of `EEXIST`.
 pub const TESS_DIRF_OPEN: u32 = 1;
+/// `LOOKUP`: only the inode number (`attr.ino`); the requester checks the
+/// generation of the inode it has itself.
+pub const TESS_DIRF_NAME: u32 = 2;
 /// `RENAME`: the `RENAME_*` flags are shifted by this.
 pub const TESS_DIRF_RENAME_SHIFT: u32 = 8;
 /// Reply: the metanode has no other use for the directory: take its
@@ -65,7 +68,8 @@ pub const TESS_DIRR_OTHER: u32 = 4;
 /// server again.
 pub const TESS_DIRR_NOT_METANODE: u32 = 8;
 /// Reply: the inode left without links (`attr` of an unlink, `other` of a
-/// rename) was freed by the metanode.
+/// rename) is freed by the metanode, so the requester's eviction leaves
+/// it. No longer set: the requester frees it (§9.8).
 pub const TESS_DIRR_FREED: u32 = 16;
 
 // The values above are the wire's (literals for cbindgen).
@@ -79,6 +83,7 @@ const _: () = {
     assert!(TESS_DIROP_RENAME == dir_op::RENAME as u32);
     assert!(TESS_DIROP_COMMIT == dir_op::COMMIT as u32);
     assert!(TESS_DIRF_OPEN == dir_flags::OPEN);
+    assert!(TESS_DIRF_NAME == dir_flags::NAME);
     assert!(TESS_DIRF_RENAME_SHIFT == dir_flags::RENAME_SHIFT);
     assert!(TESS_DIRR_IDLE == dir_reply_flags::IDLE);
     assert!(TESS_DIRR_CREATED == dir_reply_flags::CREATED);

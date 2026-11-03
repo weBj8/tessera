@@ -538,7 +538,7 @@ fs3_up() {
 	done
 	sleep 2	# every tesserad pushes SET_NSDS
 	log "creating fs3 over$nsds from $BUILD_VM"
-	vm "$BUILD_VM" "tess fs create fs3$nsds --slots ${#VMS[@]} ${FS3_TS:+--token-server $FS3_TS} && tess fs list && tess nsd list"
+	vm "$BUILD_VM" "tess fs create fs3$nsds --slots ${#VMS[@]} --quota ${FS3_TS:+--token-server $FS3_TS} && tess fs list && tess nsd list"
 	sleep 2
 	for v in "${VMS[@]}"; do
 		ssh "$HOST" "incus file push -q /dev/stdin $v/root/clusterops.sh" <"$ROOT/tests/vm/clusterops.sh"
@@ -621,6 +621,30 @@ cluster() {
 	vm "${VMS[1]}" "mv $m/ns/n1/sub2 $m/ns/n2/from-n1 && mv $m/ns/n2/victim $m/ns/n1/victim-from-n2"
 	vm "${VMS[0]}" "test \"\$(cat $m/ns/n2/from-n1/moved)\" = n1 && test \"\$(readlink $m/ns/n1/sym)\" = f"
 	same tree $m/ns >"$LOGS/cluster.tree"
+
+	log "stat sees another node's last write at once (no sync): size and mtime"
+	# A: stat on the node that created the file (and holds its directory);
+	# B: stat on a third node; C: the stating node had the file cached.
+	vm "${VMS[1]}" "mkdir $m/sz && touch $m/sz/a $m/sz/c && stat -c %s $m/sz/c >/dev/null"
+	vm "${VMS[2]}" "stat -c %s $m/sz/c >/dev/null"
+	vm "${VMS[0]}" "touch -d @1000000000 $m/sz/a $m/sz/c; printf hello-world >$m/sz/a; printf 0123456789abcdef >$m/sz/c"
+	w=$(vm "${VMS[0]}" "stat -c '%s %Y' $m/sz/a $m/sz/c")
+	case $w in "11 "*$'\n'"16 "*) ;; *)
+		log "FAIL: the writer stats '$w'"
+		return 1
+		;;
+	esac
+	for v in "${VMS[1]}" "${VMS[2]}"; do
+		out=$(vm "$v" "stat -c '%s %Y' $m/sz/a $m/sz/c")
+		if [ "$out" != "$w" ]; then
+			log "FAIL: $v stats '$out' after ${VMS[0]} wrote, which stats '$w'"
+			return 1
+		fi
+	done
+	# Overwriting in place (no size change) moves mtime too.
+	vm "${VMS[2]}" "touch -d @1000000000 $m/sz/a"
+	vm "${VMS[0]}" "printf HELLO | dd of=$m/sz/a conv=notrunc status=none"
+	[ "$(vm "${VMS[1]}" "stat -c %Y $m/sz/a")" -gt 1000000000 ]
 
 	log "xattrs and ACLs set on one node are seen and enforced on the others"
 	vm "${VMS[0]}" "mkdir $m/acl && touch $m/acl/f && setfattr -n user.color -v blue $m/acl/f && setfattr -n user.big -v \$(printf %06000d 0) $m/acl/f && setfacl -m u:nobody:r $m/acl/f && setfacl -d -m u:nobody:rwx $m/acl"

@@ -314,6 +314,17 @@ impl Journal {
         Ok(out)
     }
 
+    /// LSN of the oldest group whose images a replay of this journal
+    /// applies (the newest full group), `None` when a replay applies
+    /// nothing (checkpointed) — `Some(0)` when unknown (after a scan,
+    /// before the first full group).
+    pub fn replay_from(&self) -> Option<u64> {
+        if self.checkpointed {
+            return None;
+        }
+        Some(self.images_from.map_or(0, |(lsn, _)| lsn))
+    }
+
     /// LSN seq the next record will get.
     pub fn next_seq(&self) -> u64 {
         self.seq

@@ -334,6 +334,31 @@ impl Cache {
         Ok(())
     }
 
+    /// The token covering unit `loc`, if it was read under one.
+    pub fn key_of(&self, loc: Loc) -> Option<TokenKey> {
+        self.loc_key.get(&loc).copied()
+    }
+
+    /// Whether giving up `key` must commit first: a unit it covers is
+    /// dirty or pinned (its commit's I/O runs on), a dirty unit has no
+    /// token (it may be one of them), or quota usage waits to be folded.
+    pub fn key_unsettled(&self, key: &TokenKey) -> bool {
+        if !self.qpending.is_empty() {
+            return true;
+        }
+        if self.tags.get(key).is_some_and(|locs| {
+            locs.iter()
+                .any(|l| self.pinned.contains(l) || self.units.get(l).is_some_and(|u| u.dirty))
+        }) {
+            return true;
+        }
+        self.dirty_bytes > 0
+            && self
+                .units
+                .iter()
+                .any(|(l, u)| u.dirty && !self.loc_key.contains_key(l))
+    }
+
     pub fn contains(&self, loc: Loc) -> bool {
         self.units.contains_key(&loc)
     }

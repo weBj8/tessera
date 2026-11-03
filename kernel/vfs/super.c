@@ -36,6 +36,7 @@ static struct inode *tess_alloc_inode(struct super_block *sb)
 	ti->size_fresh = false;
 	ti->freed = false;
 	atomic_set(&ti->opens, 0);
+	atomic_long_set(&ti->dgen, 0);
 	return &ti->vfs;
 }
 
@@ -79,6 +80,20 @@ int tess_commit_unlocked(struct tess_sb *s, bool full)
 	wake_up_all(&s->commit_wq);
 	tess_data_committed(s);
 	return err;
+}
+
+void tess_commit_work(struct work_struct *w)
+{
+	struct tess_sb *s = container_of(w, struct tess_sb, commit_work);
+	int err = 0;
+
+	tess_lock(s);
+	if (READ_ONCE(s->mounted) && !READ_ONCE(s->committing) &&
+	    tess_fs_commit_due(s->fs))
+		err = tess_commit_unlocked(s, false);
+	tess_unlock(s);
+	if (err && !READ_ONCE(s->expelled) && !tess_fs_failed(s->fs))
+		pr_err_ratelimited("tessera: commit failed: %d\n", err);
 }
 
 static void tess_sync_work(struct work_struct *w)
@@ -161,6 +176,9 @@ static int tess_sync_fs(struct super_block *sb, int wait)
 	struct tess_sb *s = TESS_SB(sb);
 	int err;
 
+	/* Unlinked inodes queued so far are freed (their space is back). */
+	if (wait)
+		tess_reap_flush(s);
 	/* Data the VFS wrote back for syncfs is durable (§8.2). */
 	err = tess_disks_flush_files(s);
 	if (err)
@@ -178,6 +196,9 @@ static int tess_statfs(struct dentry *d, struct kstatfs *buf)
 	struct tess_statfs st;
 	int err;
 
+	/* Inodes unlinked so far count as free (tess_reap waits for a
+	 * pause in the unlinks), as XFS's statfs flushes its inode GC. */
+	tess_reap_flush(s);
 	tess_lock(s);
 	err = tess_fs_statfs(s->fs, &st);
 	tess_unlock(s);
@@ -208,6 +229,8 @@ static void tess_sb_free(struct tess_sb *s)
 		tess_run_actions();
 		mutex_unlock(&tm.lock);
 	}
+	/* An unlock that saw the mount still up may have queued it. */
+	cancel_work_sync(&s->commit_work);
 	tess_disks_close(s);
 	tess_fs_free(s->fs);
 	tess_bufs_free(s);
@@ -215,6 +238,8 @@ static void tess_sb_free(struct tess_sb *s)
 	kvfree(s->alloc_sum);
 	/* No operation shipped here runs: each holds a mount reference. */
 	tess_dirs_free(s);
+	tess_reap_drop(s);
+	xa_destroy(&s->open_wanted);
 	kfree(s->name);
 	kfree(s);
 }
@@ -261,6 +286,7 @@ static void tess_put_super(struct super_block *sb)
 
 	WRITE_ONCE(s->mounted, false);
 	cancel_delayed_work_sync(&s->sync_work);
+	cancel_work_sync(&s->commit_work);
 	cancel_delayed_work_sync(&s->alloc_work);
 	cancel_delayed_work_sync(&s->withdraw_work);
 	/* Prefetch reads hold folios of evicted inodes no longer, but may
@@ -269,6 +295,10 @@ static void tess_put_super(struct super_block *sb)
 	/* Operations shipped here (§9.8) started before `mounted` went
 	 * false end before the last commit; later ones are refused. */
 	flush_workqueue(tm.dir_wq);
+	/* Unlinked inodes the last evictions queued are freed now. */
+	tess_reap_flush(s);
+	/* The tokens go back with the rest (tess_sb_free). */
+	cancel_work_sync(&s->shed_work);
 	if (READ_ONCE(s->withdrawn)) {
 		/* Another node replays (or replayed) its journal. */
 		mutex_lock(&tm.lock);
@@ -482,15 +512,21 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	mutex_init(&s->lock);
 	spin_lock_init(&s->bufs_lock);
 	INIT_DELAYED_WORK(&s->sync_work, tess_sync_work);
+	INIT_WORK(&s->commit_work, tess_commit_work);
 	init_waitqueue_head(&s->commit_wq);
 	init_waitqueue_head(&s->data_wq);
 	INIT_DELAYED_WORK(&s->alloc_work, tess_alloc_work);
+	spin_lock_init(&s->reap_lock);
+	INIT_LIST_HEAD(&s->reaps);
+	INIT_DELAYED_WORK(&s->reap_work, tess_reap_work);
+	INIT_WORK(&s->shed_work, tess_shed_work);
 	s->wr_epoch = 1;	/* the core's first write epoch */
 	INIT_DELAYED_WORK(&s->withdraw_work, tess_withdraw_work);
 	INIT_LIST_HEAD(&s->list);
 	INIT_LIST_HEAD(&s->toksets);
 	init_waitqueue_head(&s->refs_wq);
 	init_waitqueue_head(&s->tok_wq);
+	xa_init(&s->open_wanted);
 	s->sb = sb;
 	s->name = kstrdup(fc->source, GFP_KERNEL);
 	if (!s->name || tess_dirs_init(s)) {
@@ -700,8 +736,10 @@ static void tess_kill_sb(struct super_block *sb)
 	if (s) {
 		WRITE_ONCE(s->mounted, false);
 		cancel_delayed_work_sync(&s->sync_work);
+		cancel_work_sync(&s->commit_work);
 		cancel_delayed_work_sync(&s->alloc_work);
 		cancel_delayed_work_sync(&s->withdraw_work);
+		cancel_work_sync(&s->shed_work);
 		tess_sb_free(s);
 	}
 }

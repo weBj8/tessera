@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tess_core::fs::cache::Loc;
 use tess_core::fs::mkfs::{MkfsDisk, MkfsParams, mkfs};
-use tess_core::fs::{Fs, FsError, IoReq, MountDisk, NewInode};
+use tess_core::fs::{Fs, FsError, IoReq, MountDisk, NewInode, SetAttr};
 use tess_core::tok::{compatible, keep_for};
 use tess_format::inode::{Ts, mode};
 use tess_format::label::NsdLabel;
@@ -42,6 +42,10 @@ struct Cluster {
     /// Nodes whose tokens are held for recovery.
     failed: BTreeSet<usize>,
     revokes: u64,
+    /// Revokes that committed and checkpointed first.
+    revoke_commits: u64,
+    /// Lazy commits on every node (the write cache, §8.6).
+    lazy: bool,
     /// Every token asked for (want_tok), in order.
     asked: Vec<(TokenKey, Mode)>,
     /// Disk reads done.
@@ -91,6 +95,8 @@ impl Cluster {
             lost: BTreeSet::new(),
             failed: BTreeSet::new(),
             revokes: 0,
+            revoke_commits: 0,
+            lazy: false,
             asked: Vec::new(),
             reads: 0,
             prefetch: false,
@@ -98,6 +104,7 @@ impl Cluster {
         };
         let mut p = MkfsParams::new([0x5a; 16], b"test", [3; 16], n as u32, 1_000_000_000);
         p.journal_bytes = 2 * MB;
+        p.quota = true;
         p.repl_data = copies;
         p.max_repl_data = copies.max(2);
         p.repl_meta = copies;
@@ -200,8 +207,13 @@ impl Cluster {
         self.revokes += 1;
         let held = self.toks[&key][&j];
         // The barrier's holders always commit and checkpoint: its new
-        // holder may change anything (as the kernel does).
-        if held == Mode::Xw || key == tess_core::fs::barrier_key() {
+        // holder may change anything; another key in XW only when its
+        // units are dirty or in the replay (as the kernel does).
+        let barrier = key == tess_core::fs::barrier_key();
+        if barrier
+            || (held == Mode::Xw && self.nodes[j].as_ref().unwrap().revoke_needs_commit(&key))
+        {
+            self.revoke_commits += 1;
             // A commit may read (its missed-update list, §12.4), never
             // take a token: Need is retried, NeedTok is a bug.
             loop {
@@ -291,7 +303,7 @@ impl Cluster {
                         return Err(FsError::NeedTok);
                     }
                     if self.prefetch && matches!(k, TokenKey::InodeRec { .. }) {
-                        let extra = self.nodes[i].as_mut().unwrap().next_inode_keys(20);
+                        let extra = self.nodes[i].as_mut().unwrap().next_inode_keys(20, true);
                         for x in extra.into_iter().take(60) {
                             if self.toks.get(&x).is_none_or(|h| h.keys().all(|n| *n == i)) {
                                 self.acquire(i, x, Mode::Xw);
@@ -315,6 +327,7 @@ impl Cluster {
             64 * MB as usize,
         );
         f.set_locking(true);
+        f.set_lazy_home(self.lazy);
         self.nodes[i] = Some(f);
         self.op(i, |f| f.mount(now())).unwrap();
     }
@@ -1577,4 +1590,160 @@ fn free_space_and_inodes_are_counted_cluster_wide() {
     let (_, exact) = c.op(0, |f| f.pool_stats(0)).unwrap();
     assert_eq!(h0.free_blocks, exact, "{} before", f0.free_blocks);
     assert_eq!(st(&c, 1).free_blocks, exact);
+}
+
+/// A metadata token none of whose units are dirty or in the giver's
+/// replay goes without a commit and checkpoint (§9.3); one in the
+/// replay still commits and checkpoints, and a crash of the giver never
+/// reverts what the next holder changed in either case.
+/// A unit of inode records a node freed every record of goes back to the
+/// token server once giving it up needs no commit (its next user takes
+/// it without a revoke); one with a record in use stays (§9.8).
+#[test]
+fn a_record_unit_freed_whole_goes_back_by_itself() {
+    let mut c = Cluster::new(2);
+    c.mount(0);
+    c.mount(1);
+    let shed = |c: &mut Cluster, i: usize| -> (Vec<TokenKey>, usize) {
+        let toks = c.toks.clone();
+        let (go, wait) = c.nodes[i]
+            .as_mut()
+            .unwrap()
+            .shed_ready(|k| toks.get(k).and_then(|h| h.get(&i)) == Some(&Mode::Xw));
+        for k in &go {
+            c.toks.get_mut(k).unwrap().remove(&i);
+        }
+        (go, wait)
+    };
+    let geo = c.nodes[1].as_ref().unwrap().geometry().unwrap().clone();
+    let per = geo.sub_size() / geo.inode_size as u64;
+    let unit = |ino: u64| TokenKey::InodeRec {
+        unit: geo.rec_unit(ino),
+    };
+    // Files of node 1 until two units are whole: `a` (all freed) and `b`
+    // (one record kept).
+    let mut made = Vec::new();
+    for i in 0..4 * per {
+        let name = format!("f{i}");
+        let ino = c.create(1, ROOT, &name, mode::S_IFREG | 0o644).unwrap();
+        made.push((name, ino));
+    }
+    c.op(1, |f| f.sync()).unwrap();
+    let first = made.iter().position(|(_, i)| i % per == 0).unwrap();
+    let a: Vec<_> = made[first..first + per as usize].to_vec();
+    let b: Vec<_> = made[first + per as usize..first + 2 * per as usize].to_vec();
+    for (name, _) in a.iter().chain(&b[1..]) {
+        c.unlink(1, ROOT, name, false).unwrap();
+    }
+    // Dirty, then in the replay: it waits for a commit and checkpoint.
+    let (go, wait) = shed(&mut c, 1);
+    assert!(go.is_empty());
+    assert_eq!(wait, 1, "only the unit freed whole");
+    loop {
+        let r = c.nodes[1].as_mut().unwrap().sync();
+        c.pump(1);
+        if r != Err(FsError::Need) {
+            r.unwrap();
+            break;
+        }
+    }
+    c.nodes[1].as_mut().unwrap().checkpoint().unwrap();
+    c.pump(1);
+    let (go, wait) = shed(&mut c, 1);
+    assert_eq!((go, wait), (vec![unit(a[0].1)], 0));
+    assert!(
+        c.toks[&unit(b[0].1)].contains_key(&1),
+        "a record still used"
+    );
+    // Its next user has no holder to revoke, and finds the records free.
+    assert!(c.toks[&unit(a[0].1)].is_empty(), "nobody holds it");
+    assert!(c.op(0, |f| f.getattr(a[1].1)).is_err(), "freed");
+    assert!(!c.toks[&unit(a[0].1)].contains_key(&1));
+    assert!(c.op(1, |f| f.getattr(b[0].1)).is_ok());
+}
+
+#[test]
+fn a_clean_token_out_of_the_replay_goes_without_a_commit() {
+    clean_token_revoke(false);
+    clean_token_revoke(true);
+}
+
+fn clean_token_revoke(lazy: bool) {
+    let mut c = Cluster::new(2);
+    c.lazy = lazy;
+    c.mount(0);
+    c.mount(1);
+    let chmod = |c: &mut Cluster, i: usize, ino: u64, m: u32| {
+        let s = SetAttr {
+            mode: Some(mode::S_IFREG | m),
+            ..SetAttr::default()
+        };
+        c.op(i, |f| f.setattr(ino, s, now())).unwrap();
+        c.op(i, |f| f.sync()).unwrap();
+    };
+    // A full group (the periodic commit's): the replay starts there.
+    let full_sync = |c: &mut Cluster, i: usize| {
+        let commit = c.op(i, |f| f.sync_begin(true)).unwrap().expect("dirty");
+        let mut commit = commit;
+        while let Some(io) = commit.pop_io() {
+            assert!(c.exec(io).is_none());
+        }
+        c.nodes[i].as_mut().unwrap().sync_end(&commit, true);
+    };
+    // f1 and f2 share a record unit; `other` and `pad` another.
+    let other = c.create(0, ROOT, "other", mode::S_IFDIR | 0o755).unwrap();
+    c.create(0, ROOT, "pad", mode::S_IFREG | 0o644).unwrap();
+    let f1 = c.create(0, ROOT, "f1", mode::S_IFREG | 0o644).unwrap();
+    let f2 = c.create(0, ROOT, "f2", mode::S_IFREG | 0o644).unwrap();
+    c.op(0, |f| f.sync()).unwrap();
+    // A later full group touching neither: the unit leaves the replay.
+    c.create(0, other, "y1", mode::S_IFREG | 0o644).unwrap();
+    c.create(0, other, "y2", mode::S_IFREG | 0o644).unwrap();
+    full_sync(&mut c, 0);
+
+    let (r0, k0) = (c.revokes, c.revoke_commits);
+    assert_eq!(c.op(1, |f| f.getattr(f1)).unwrap().mode & 0o777, 0o644);
+    assert!(c.revokes > r0, "node 1 took the record from node 0");
+    assert_eq!(c.revoke_commits, k0, "a clean unit out of the replay");
+
+    // Changed and committed: in the replay, the revoke commits.
+    chmod(&mut c, 0, f2, 0o600);
+    if lazy {
+        // A lazy group after it: f2's unit stays in the replay.
+        c.create(0, other, "y3", mode::S_IFREG | 0o644).unwrap();
+        c.op(0, |f| f.sync()).unwrap();
+    }
+    let k1 = c.revoke_commits;
+    assert_eq!(c.op(1, |f| f.getattr(f2)).unwrap().mode & 0o777, 0o600);
+    assert!(c.revoke_commits > k1, "a unit in the replay commits");
+
+    // Node 1 changes both; node 0 dies and its journal is replayed.
+    chmod(&mut c, 1, f1, 0o640);
+    chmod(&mut c, 1, f2, 0o604);
+    c.crash_and_recover(0);
+    for i in [0, 1] {
+        assert_eq!(c.op(i, |f| f.getattr(f1)).unwrap().mode & 0o777, 0o640);
+        assert_eq!(c.op(i, |f| f.getattr(f2)).unwrap().mode & 0o777, 0o604);
+    }
+}
+
+#[test]
+fn a_name_lookup_leaves_the_inode_record_with_its_holder() {
+    let mut c = Cluster::new(2);
+    c.mount(0);
+    c.mount(1);
+    let geo = c.nodes[1].as_ref().unwrap().geometry().unwrap().clone();
+    let unit = |ino: u64| TokenKey::InodeRec {
+        unit: geo.rec_unit(ino),
+    };
+    let ino = c.create(1, ROOT, "f", mode::S_IFREG | 0o644).unwrap();
+    assert_eq!(c.toks[&unit(ino)].get(&1), Some(&Mode::Xw));
+    // Node 0 reads the directory (its token moves), not the record.
+    assert_eq!(c.op(0, |f| f.lookup_ino(ROOT, b"f")).unwrap(), Some(ino));
+    assert_eq!(c.op(0, |f| f.lookup_ino(ROOT, b"g")).unwrap(), None);
+    assert_eq!(c.toks[&unit(ino)].get(&1), Some(&Mode::Xw));
+    assert!(!c.toks[&unit(ino)].contains_key(&0));
+    // A full lookup reads it.
+    assert_eq!(c.op(0, |f| f.lookup(ROOT, b"f")).unwrap().unwrap().ino, ino);
+    assert!(c.toks[&unit(ino)].contains_key(&0));
 }

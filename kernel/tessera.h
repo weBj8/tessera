@@ -246,6 +246,13 @@ struct tess_disk {
 
 /* Bytes written to a disk between two background flushes. */
 #define TESS_FLUSH_AHEAD (64ULL << 20)
+/* The orphan reaper (tess_reap, §10.4) runs once unlinks pause for
+ * TESS_REAP_QUIET_MS, at the latest TESS_REAP_MAX_MS after the first one
+ * queued or once TESS_REAP_BATCH are queued; statfs, syncfs, unmount,
+ * fallocate and a write low on space run it at once. */
+#define TESS_REAP_QUIET_MS 50
+#define TESS_REAP_MAX_MS 10000
+#define TESS_REAP_BATCH 16384
 
 /* Prefetch reads in flight per node (prefetchThreads, §11.5). */
 #define TESS_PREFETCH_THREADS 64
@@ -289,6 +296,9 @@ struct tess_sb {
 	char *name;			/* file system name (mount source) */
 	u64 block_size;
 	struct delayed_work sync_work;
+	/* A commit started early, dirty metadata half way to the journal's
+	 * limit (tess_unlock, tess_commit_work). */
+	struct work_struct commit_work;
 	/* The periodic commit's I/O runs without the mount lock (§9.5):
 	 * calls that write the journal meanwhile wait on commit_wq. */
 	bool committing;
@@ -343,6 +353,24 @@ struct tess_sb {
 	atomic_t wr_inflight[2];
 	/* Directory metanodes (§9.8), vfs/dir.c. */
 	struct tess_dirs *dirs;
+	/* The last file a metanode created for this node: the Open token of
+	 * its first open here prefetches the keys of the next ones (tok.c). */
+	u64 ship_ino;
+	/* Unlinked inodes to free in the background (tess_reap, §10.4):
+	 * struct tess_reap items under reap_lock, n_reaps of them, the
+	 * first queued at reap_since; reap_work frees them in batches. */
+	spinlock_t reap_lock;
+	struct list_head reaps;
+	unsigned int n_reaps;
+	unsigned long reap_since;
+	struct delayed_work reap_work;
+	/* Gives back the tokens of inode record units freed here
+	 * (tess_shed_work, §9.8); queued after each batch of reaps. */
+	struct work_struct shed_work;
+	/* Inodes open here whose Open token another node asked for in XW
+	 * (to free it, unlinked there): their last close here looks at the
+	 * link count again (tess_file_release). Under the mount lock. */
+	struct xarray open_wanted;
 	/* Counters (§21.1, METRICS). */
 	struct tess_mount_counters cnt;
 	/* Block-sized bounce buffers kept for reuse (tess_buf_get). */
@@ -366,12 +394,18 @@ struct tess_inode {
 	 * change the size meanwhile). Cleared when the token goes.
 	 */
 	bool size_fresh;
-	/* The metanode that unlinked it freed it (§9.8): evict leaves it. */
+	/* The metanode that unlinked it frees it (§9.8): evict leaves it.
+	 * Set with tess_mark_freed(), cleared by an open (tess_file_open). */
 	bool freed;
 	/* Open files of this inode on this node (each pins Open{ino} RO). */
 	atomic_t opens;
 	/* chattr flags (TESS_IFL_*) as last read from the core. */
 	u32 iflags;
+	/* A directory's names may have changed without this node seeing
+	 * it: raised when its InodeObj token goes or, on its metanode, when
+	 * another node's change runs here (§9.8). Its dentries are valid
+	 * while their d_time is tess_dentry_gen(dir). */
+	atomic_long_t dgen;
 	/* Folios under writeback as write cache pieces, by index (§8.6):
 	 * durable in the journal, so an fsync does not wait for their home
 	 * writes. Empty when the inode goes (their writeback pins it). */
@@ -432,6 +466,15 @@ static inline struct tess_inode *TESS_I(struct inode *inode)
 static inline struct tess_sb *TESS_SB(struct super_block *sb)
 {
 	return sb->s_fs_info;
+}
+
+/* What a dentry of `dir` looked up now is valid for: the mount's
+ * meta_gen (raised by a withdraw) plus the directory's dgen. Both only
+ * grow, so the sum moves on when either does. */
+static inline unsigned long tess_dentry_gen(struct inode *dir)
+{
+	return atomic_long_read(&TESS_SB(dir->i_sb)->meta_gen) +
+	       atomic_long_read(&TESS_I(dir)->dgen);
 }
 
 void tess_lock(struct tess_sb *s);
@@ -535,6 +578,8 @@ static inline u64 tess_now_ms(void)
 	return div_u64(ktime_get_ns(), NSEC_PER_MSEC) + 1;
 }
 
+int tess_tok_open_once(struct tess_sb *s, u64 ino, u32 mode, u32 *got,
+		       u64 *seq);
 int tess_tok_get_or_ship(struct tess_sb *s, u64 dir, u32 mode, u32 *node);
 int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode);
 struct tess_tok_extra;
@@ -618,6 +663,7 @@ int tess_acl_create(struct inode *dir, umode_t *mode,
 int tess_acl_init(struct inode *inode, struct posix_acl *dflt,
 		  struct posix_acl *acl);
 void tess_forget_acls(struct tess_sb *s, u32 key_type, u64 id);
+void tess_dir_names_gone(struct tess_sb *s, u64 dir);
 /* vfs/inode.c */
 int tess_set_mode(struct inode *inode, struct iattr *ia);
 int tess_meta_begin(struct tess_sb *s, u32 mode);
@@ -686,6 +732,7 @@ int tess_drain(struct tess_sb *s);	/* caller holds s->lock */
  * copies a write missed); 0 when it is durable. */
 int tess_commit_run(struct tess_sb *s, struct tess_commit *c);
 int tess_commit_unlocked(struct tess_sb *s, bool full);
+void tess_commit_work(struct work_struct *w);
 /* With the mount lock: wait until the periodic commit's I/O ended
  * (TESS_NEED_COMMIT); the lock is dropped meanwhile. */
 int tess_commit_wait(struct tess_sb *s);
@@ -720,18 +767,16 @@ struct tess_ns_renamed {
 	struct tess_attr va, odir, ndir, moved, victim;
 };
 int tess_ns_create(struct tess_sb *s, u64 dir, const struct qstr *name,
-		   umode_t mode, u32 uid, u32 gid, u32 rdev, struct tess_ts now,
-		   unsigned long *gen, struct tess_attr *a,
-		   struct tess_attr *pa);
+		   umode_t mode, u32 uid, u32 gid, u32 rdev, u32 for_node,
+		   struct tess_ts now, struct tess_attr *a, struct tess_attr *pa);
 int tess_ns_symlink(struct tess_sb *s, u64 dir, const struct qstr *name,
 		    const char *target, size_t tlen, u32 uid, u32 gid,
-		    struct tess_ts now, unsigned long *gen,
-		    struct tess_attr *a, struct tess_attr *pa);
+		    u32 for_node, struct tess_ts now, struct tess_attr *a,
+		    struct tess_attr *pa);
 int tess_ns_link(struct tess_sb *s, u64 ino, u64 dir, const struct qstr *name,
-		 struct tess_ts now, unsigned long *gen, struct tess_attr *a,
-		 struct tess_attr *pa);
+		 struct tess_ts now, struct tess_attr *a, struct tess_attr *pa);
 int tess_ns_remove(struct tess_sb *s, u64 dir, const struct qstr *name,
-		   u64 ino, bool reg, bool rmdir, bool check,
+		   u64 ino, bool rmdir, bool check,
 		   struct tess_ts now, struct tess_attr *a,
 		   struct tess_attr *pa);
 int tess_ns_rename(struct tess_sb *s, u64 odir, const struct qstr *oname,
@@ -739,6 +784,12 @@ int tess_ns_rename(struct tess_sb *s, u64 odir, const struct qstr *oname,
 		   u64 moved, u64 victim, bool victim_reg, bool check,
 		   struct tess_ts now, struct tess_ns_renamed *r);
 int tess_free_orphan(struct tess_sb *s, u64 ino, u32 gen);
+void tess_reap(struct tess_sb *s, u64 ino, u32 gen, bool reg);
+void tess_reap_work(struct work_struct *work);
+void tess_shed_work(struct work_struct *work);
+void tess_reap_flush(struct tess_sb *s);
+void tess_reap_drop(struct tess_sb *s);
+void tess_mark_freed(struct inode *inode);
 int tess_dirsync(struct inode *dir, int err);
 int tess_atomic_open(struct inode *dir, struct dentry *d, struct file *file,
 		     unsigned int flags, umode_t mode);
@@ -756,6 +807,7 @@ int tess_dir_ship(struct tess_sb *s, u32 node, struct tess_dirop *op,
 struct tess_dirop *tess_dirop_new(struct inode *dir, u32 op,
 				  const struct qstr *name);
 int tess_dir_commit(struct tess_sb *s);
+bool tess_dir_serving(void);
 /* d_time of a dentry got from a metanode: always looked up again. */
 #define TESS_DENTRY_SHIPPED ((unsigned long)-1)
 void tess_inode_set_attr(struct inode *inode, const struct tess_attr *a);
@@ -779,6 +831,7 @@ int tess_fiemap(struct inode *inode, struct fiemap_extent_info *fi, u64 start,
 		u64 len);
 int tess_fsync(struct file *file, loff_t start, loff_t end, int datasync);
 int tess_refresh(struct inode *inode);
+int tess_refresh_sized(struct inode *inode);
 void *tess_buf_get(struct tess_sb *s);
 void tess_buf_put(struct tess_sb *s, void *buf);
 void tess_bufs_free(struct tess_sb *s);

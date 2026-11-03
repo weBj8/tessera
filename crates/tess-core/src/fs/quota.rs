@@ -48,6 +48,8 @@ const LEDGER_SHIFT: u32 = 24;
 /// Share drawn at once (§16.3).
 pub const SHARE_BYTES: u64 = 64 << 20;
 pub const SHARE_INODES: u64 = 1024;
+/// Quota file blocks freed per step of turning quotas off.
+const QUOTA_FREE_BATCH: u64 = 1024;
 /// Default grace period after a soft limit is exceeded.
 pub const GRACE_NS: u64 = 7 * 24 * 3600 * 1_000_000_000;
 
@@ -253,7 +255,7 @@ impl Ctx<'_> {
     }
 
     /// Whether this file system has quota files (formatted with them).
-    fn quota_on(&mut self) -> Result<bool, FsError> {
+    pub(crate) fn quota_on(&mut self) -> Result<bool, FsError> {
         self.quota_kind_on(kind::USER)
     }
 
@@ -492,6 +494,61 @@ fn limit_pos(id: u32) -> (u64, usize) {
 }
 
 impl Fs {
+    /// Whether this file system keeps quotas (it has its quota files,
+    /// §16.3).
+    pub fn quota_enabled(&mut self) -> Result<bool, FsError> {
+        self.ready()?;
+        self.run(|c| c.quota_on())
+    }
+
+    /// One step of turning quotas on or off (`tess-tools quota`, §16.3),
+    /// on an offline mount with every other log slot clean; returns
+    /// whether it is done (call again until it is). On makes the empty
+    /// quota files: their ledgers then say nothing is used, and an fsck
+    /// with repair recounts them from the inodes. Off frees the quota
+    /// files' blocks, a bounded batch per step, then their records.
+    pub fn quota_switch_step(&mut self, on: bool, now: Ts) -> Result<bool, FsError> {
+        self.ready()?;
+        let r = self.freeing(|f| {
+            f.run(|c| {
+                for k in kind::ALL {
+                    let ino = quota_ino(k);
+                    let have = c.quota_kind_on(k)?;
+                    if on {
+                        if !have {
+                            let d = super::mkfs::sys_inode(tess_format::inode::mode::S_IFREG, now);
+                            c.put_inode(ino, &d)?;
+                        }
+                        continue;
+                    }
+                    if !have {
+                        continue;
+                    }
+                    let mut left = QUOTA_FREE_BATCH;
+                    c.free_range_budget(ino, 0, u64::MAX, &mut left)?;
+                    if left == 0 {
+                        return Ok(false);
+                    }
+                    // A system inode stays allocated in the inode map: only
+                    // its record goes.
+                    let mut d = c.inode(ino)?;
+                    d.mode = 0;
+                    d.size = 0;
+                    d.levels = 0;
+                    d.flags = 0;
+                    d.xattr_len = 0;
+                    c.put_inode(ino, &d)?;
+                    let rec = c.rec_mut(ino)?;
+                    tess_format::inode::tail_mut(rec)?.fill(0);
+                    tess_format::inode::reseal_record(rec)?;
+                }
+                Ok(true)
+            })
+        })?;
+        self.sync()?;
+        Ok(r)
+    }
+
     /// Set the limits of `id` (§16.3). The granted total is recomputed
     /// from every node's ledger, so the limit holds from now on.
     pub fn set_quota(&mut self, k: u8, id: u32, l: Limits, now: Ts) -> Result<(), FsError> {
@@ -679,18 +736,44 @@ impl Fs {
         Ok(fixed)
     }
 
-    /// Usage per id as recorded in the ledgers (offline check).
-    pub(crate) fn recorded_usage(
+    /// Logical blocks of every slot's ledgers of `k` (offline check).
+    pub(crate) fn ledger_blocks(&mut self, k: u8) -> Result<Vec<u64>, FsError> {
+        let slots = u64::from(self.geometry().ok_or(FsError::Stale)?.log_slots);
+        self.run(|c| {
+            let mut v = Vec::new();
+            for s in 0..slots {
+                let from = (s + 1) << LEDGER_SHIFT;
+                v.extend(c.qblocks(k, from, from + (1 << LEDGER_SHIFT))?);
+            }
+            Ok(v)
+        })
+    }
+
+    /// What the records of ledger block `lb` of `k` charged: `(id, bytes,
+    /// inodes)` of each record that charged anything (offline check).
+    pub(crate) fn ledger_block_usage(
         &mut self,
         k: u8,
-    ) -> Result<alloc::collections::BTreeMap<u32, (u64, u64)>, FsError> {
-        let mut m = alloc::collections::BTreeMap::new();
-        for e in self.report_quota(k)? {
-            if e.used_bytes != 0 || e.used_inodes != 0 {
-                m.insert(e.id, (e.used_bytes, e.used_inodes));
+        lb: u64,
+    ) -> Result<Vec<(u32, u64, u64)>, FsError> {
+        self.run(|c| {
+            let m = c
+                .bmap(quota_ino(k), lb, Create::No)?
+                .ok_or(FsError::Corrupt)?;
+            let exp = c.qexpect(k, lb);
+            let b = c.block(&m.ptr, &exp)?;
+            let base = (lb & ((1 << LEDGER_SHIFT) - 1)) * PER_BLOCK;
+            let mut v = Vec::new();
+            for (i, r) in (0u64..).zip(b.as_chunks::<REC>().0) {
+                let l = Ledger::decode(r);
+                if (l.used_bytes, l.used_inodes) != (0, 0)
+                    && let Ok(id) = u32::try_from(base + i)
+                {
+                    v.push((id, l.used_bytes, l.used_inodes));
+                }
             }
-        }
-        Ok(m)
+            Ok(v)
+        })
     }
 }
 

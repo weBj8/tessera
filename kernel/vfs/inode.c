@@ -186,7 +186,7 @@ void tess_iupdate(struct super_block *sb, const struct tess_attr *a,
 	if (inode) {
 		tess_inode_set_attr(inode, a);
 		if (freed)
-			TESS_I(inode)->freed = true;
+			tess_mark_freed(inode);
 		iput(inode);
 	}
 }
@@ -318,7 +318,7 @@ static struct dentry *tess_lookup(struct inode *dir, struct dentry *d,
 	err = tess_meta_begin(s, TESS_MODE_RO);
 	if (err)
 		return ERR_PTR(err);
-	gen = atomic_long_read(&s->meta_gen);
+	gen = tess_dentry_gen(dir);
 	err = TESS_RUN(s, tess_fs_lookup(s->fs, dir->i_ino, d->d_name.name,
 					 d->d_name.len, &a));
 	tess_meta_end(s);
@@ -351,23 +351,22 @@ int tess_dirsync(struct inode *dir, int err)
 
 /*
  * Namespace operations on inode numbers: the VFS's below and those a
- * directory's metanode runs for other nodes (§9.8, vfs/dir.c). `gen`
- * (may be NULL): the dentry generation the result is valid for; `pa`:
- * the directory after the operation.
+ * directory's metanode runs for other nodes (§9.8, vfs/dir.c). `pa`:
+ * the directory after the operation. A caller making a dentry reads
+ * tess_dentry_gen(dir) before (a change it misses then only makes the
+ * dentry be looked up again).
  */
 int tess_ns_create(struct tess_sb *s, u64 dir, const struct qstr *name,
-		   umode_t mode, u32 uid, u32 gid, u32 rdev, struct tess_ts now,
-		   unsigned long *gen, struct tess_attr *a,
-		   struct tess_attr *pa)
+		   umode_t mode, u32 uid, u32 gid, u32 rdev, u32 for_node,
+		   struct tess_ts now, struct tess_attr *a, struct tess_attr *pa)
 {
 	int err = tess_meta_begin(s, TESS_MODE_XW);
 
 	if (err)
 		return err;
-	if (gen)
-		*gen = atomic_long_read(&s->meta_gen);
 	err = TESS_RUN(s, tess_fs_create(s->fs, dir, name->name, name->len,
-					 mode, uid, gid, rdev, now, a));
+					 mode, uid, gid, rdev, for_node, now,
+					 a));
 	if (!err)
 		err = TESS_RUN(s, tess_fs_getattr(s->fs, dir, pa));
 	tess_meta_end(s);
@@ -376,17 +375,16 @@ int tess_ns_create(struct tess_sb *s, u64 dir, const struct qstr *name,
 
 int tess_ns_symlink(struct tess_sb *s, u64 dir, const struct qstr *name,
 		    const char *target, size_t tlen, u32 uid, u32 gid,
-		    struct tess_ts now, unsigned long *gen,
-		    struct tess_attr *a, struct tess_attr *pa)
+		    u32 for_node, struct tess_ts now, struct tess_attr *a,
+		    struct tess_attr *pa)
 {
 	int err = tess_meta_begin(s, TESS_MODE_XW);
 
 	if (err)
 		return err;
-	if (gen)
-		*gen = atomic_long_read(&s->meta_gen);
 	err = TESS_RUN(s, tess_fs_symlink(s->fs, dir, name->name, name->len,
-					  target, tlen, uid, gid, now, a));
+					  target, tlen, uid, gid, for_node, now,
+					  a));
 	if (!err)
 		err = TESS_RUN(s, tess_fs_getattr(s->fs, dir, pa));
 	tess_meta_end(s);
@@ -395,15 +393,12 @@ int tess_ns_symlink(struct tess_sb *s, u64 dir, const struct qstr *name,
 
 /* Link inode `ino` as `name` in `dir`; *a: the inode after. */
 int tess_ns_link(struct tess_sb *s, u64 ino, u64 dir, const struct qstr *name,
-		 struct tess_ts now, unsigned long *gen, struct tess_attr *a,
-		 struct tess_attr *pa)
+		 struct tess_ts now, struct tess_attr *a, struct tess_attr *pa)
 {
 	int err = tess_meta_begin(s, TESS_MODE_XW);
 
 	if (err)
 		return err;
-	if (gen)
-		*gen = atomic_long_read(&s->meta_gen);
 	err = TESS_RUN(s, tess_fs_link(s->fs, ino, dir, name->name, name->len,
 				       now, a));
 	if (!err)
@@ -435,32 +430,14 @@ static int tess_ns_check(struct tess_sb *s, u64 dir, const struct qstr *name,
  * unless `name` still names `ino` (a metanode runs what another node saw).
  */
 int tess_ns_remove(struct tess_sb *s, u64 dir, const struct qstr *name,
-		   u64 ino, bool reg, bool rmdir, bool check,
+		   u64 ino, bool rmdir, bool check,
 		   struct tess_ts now, struct tess_attr *a,
 		   struct tess_attr *pa)
 {
 	int err;
 
-	/*
-	 * Other nodes write back and drop the file's data first. The file's
-	 * other tokens an unlink needs (its blocks, and the open token its
-	 * freeing takes) come in the same round trip where nobody holds them.
-	 */
-	if (reg) {
-		struct tess_tok_extra *x = kmalloc(sizeof(*x), GFP_NOFS);
-
-		if (x) {
-			x->n = 2;
-			x->type[0] = TESS_KEY_INOOBJ;
-			x->type[1] = TESS_KEY_OPEN;
-			x->ino[0] = x->ino[1] = ino;
-			x->mode[0] = x->mode[1] = TESS_MODE_XW;
-		}
-		err = tess_tok_get_with(s, TESS_KEY_RANGE, ino, TESS_MODE_XW, x);
-		kfree(x);
-		if (err)
-			return err;
-	}
+	/* The file's data is left alone: freeing it, once no node has it
+	 * open, takes its range token (tess_reap). */
 	err = tess_meta_begin(s, TESS_MODE_XW);
 	if (!err) {
 		if (check)
@@ -473,8 +450,6 @@ int tess_ns_remove(struct tess_sb *s, u64 dir, const struct qstr *name,
 			err = TESS_RUN(s, tess_fs_getattr(s->fs, dir, pa));
 		tess_meta_end(s);
 	}
-	if (reg)
-		tess_tok_put(s, TESS_KEY_RANGE, ino);
 	return err;
 }
 
@@ -574,10 +549,11 @@ static int tess_new(struct mnt_idmap *idmap, struct inode *dir,
 	err = tess_acl_create(dir, &mode, &dflt, &acl);
 	if (err)
 		return err;
+	gen = tess_dentry_gen(dir);
 	err = tess_ns_create(s, dir->i_ino, &d->d_name, mode,
 			     from_kuid(&init_user_ns, uid),
 			     from_kgid(&init_user_ns, gid), new_encode_dev(rdev),
-			     tess_now(), &gen, &a, &pa);
+			     0, tess_now(), &a, &pa);
 	if (err)
 		goto release;
 	tess_inode_set_attr(dir, &pa);
@@ -647,8 +623,10 @@ int tess_atomic_open(struct inode *dir, struct dentry *d, struct file *file,
 	res = shipped_dentry(dir, d, &r);
 	if (IS_ERR(res))
 		return PTR_ERR(res);
-	if (r.flags & TESS_DIRR_CREATED || (flags & O_EXCL))
+	if (r.flags & TESS_DIRR_CREATED || (flags & O_EXCL)) {
 		file->f_mode |= FMODE_CREATED;
+		WRITE_ONCE(s->ship_ino, r.attr.ino);
+	}
 	return finish_no_open(file, res);
 here:
 	if (d_in_lookup(d)) {
@@ -761,15 +739,14 @@ static int tess_remove(struct inode *dir, struct dentry *d, bool rmdir)
 			set_nlink(inode, r.attr.nlink);
 			inode_set_ctime_to_ts(inode, ts64(r.attr.ctime));
 			if (r.flags & TESS_DIRR_FREED)
-				TESS_I(inode)->freed = true;
+				tess_mark_freed(inode);
 			return 0;
 		}
 		if (err < 0)
 			return err;
 	}
-	err = tess_ns_remove(s, dir->i_ino, &d->d_name, inode->i_ino,
-			     S_ISREG(inode->i_mode), rmdir, false, tess_now(),
-			     &a, &pa);
+	err = tess_ns_remove(s, dir->i_ino, &d->d_name, inode->i_ino, rmdir,
+			     false, tess_now(), &a, &pa);
 	if (err)
 		return err;
 	tess_inode_set_attr(dir, &pa);
@@ -827,7 +804,7 @@ static int ship_rename(struct inode *dir, struct dentry *od,
 			set_nlink(victim, r.other.nlink);
 			inode_set_ctime_to_ts(victim, ts64(r.other.ctime));
 			if (r.flags & TESS_DIRR_FREED)
-				TESS_I(victim)->freed = true;
+				tess_mark_freed(victim);
 		}
 	}
 	/* The VFS moves the dentries: both looked up again on use. */
@@ -911,8 +888,9 @@ static int tess_link(struct dentry *old, struct inode *dir, struct dentry *d)
 		if (err < 0)
 			return err;
 	}
+	gen = tess_dentry_gen(dir);
 	err = tess_ns_link(s, inode->i_ino, dir->i_ino, &d->d_name, tess_now(),
-			   &gen, &a, &pa);
+			   &a, &pa);
 	if (err)
 		return err;
 	tess_inode_set_attr(dir, &pa);
@@ -955,12 +933,13 @@ static int tess_symlink(struct mnt_idmap *idmap, struct inode *dir,
 		if (err < 0)
 			return err;
 	}
+	gen = tess_dentry_gen(dir);
 	err = tess_ns_symlink(s, dir->i_ino, &d->d_name, target, strlen(target),
 			      from_kuid(&init_user_ns,
 					mapped_fsuid(idmap, i_user_ns(dir))),
 			      from_kgid(&init_user_ns,
 					mapped_fsgid(idmap, i_user_ns(dir))),
-			      tess_now(), &gen, &a, &pa);
+			      0, tess_now(), &a, &pa);
 	if (err)
 		return err;
 	tess_inode_set_attr(dir, &pa);
@@ -1157,7 +1136,8 @@ static int tess_getattr(struct mnt_idmap *idmap, const struct path *path,
 	struct inode *inode = d_inode(path->dentry);
 	int err;
 
-	/* Another node may have changed it; skip only if asked to. */
+	/* Another node may have changed it, or be writing it (its size and
+	 * times, §9.2); skip only if asked to. */
 	if (!(flags & AT_STATX_DONT_SYNC)) {
 		/* Blocks are allocated at writeback: write dirty pages first
 		 * so st_blocks counts them (as delalloc reservations would). */
@@ -1167,7 +1147,11 @@ static int tess_getattr(struct mnt_idmap *idmap, const struct path *path,
 			if (err)
 				return err;
 		}
-		err = tess_refresh(inode);
+		if (mask & (STATX_SIZE | STATX_BLOCKS | STATX_MTIME |
+			    STATX_CTIME))
+			err = tess_refresh_sized(inode);
+		else
+			err = tess_refresh(inode);
 		if (err)
 			return err;
 	}
@@ -1254,7 +1238,7 @@ int tess_free_orphan(struct tess_sb *s, u64 ino, u32 gen)
 	if (err)
 		goto unpin;
 	/* Free it only if this is still the unlinked inode. */
-	err = TESS_RUN(s, tess_fs_getattr(s->fs, ino, &a));
+	err = TESS_RUN(s, tess_fs_getattr_for_change(s->fs, ino, &a));
 	if (!err && (!gen || a.generation == gen) && !a.nlink) {
 		if (S_ISREG(a.mode))
 			err = tess_trim(s, ino, 0);
@@ -1271,21 +1255,219 @@ unpin:
 	return err;
 }
 
+/*
+ * Unlinked inodes no node has open are freed in the background, as
+ * CephFS's purge queue and XFS's inode GC do: an unlink (or the last
+ * close of an unlinked file) returns once the name is gone and the inode
+ * is an orphan (§10.3), which is durable; freeing its blocks and record
+ * takes the file's range, inode-object and open tokens and runs here.
+ * syncfs and unmount wait for it; a crash leaves orphans that the next
+ * mount (or recovery) frees.
+ */
+struct tess_reap {
+	struct list_head list;
+	u64 ino;
+	u32 gen;
+	bool reg;
+};
+
+static int reap_one(struct tess_sb *s, const struct tess_reap *r)
+{
+	struct tess_tok_extra *x;
+	int err;
+
+	if (!r->reg)
+		return tess_free_orphan(s, r->ino, r->gen);
+	/* Other nodes write back and drop the file's data first. The
+	 * tokens freeing takes (its blocks, its open token) come in the
+	 * same round trip where nobody holds them. */
+	x = kmalloc(sizeof(*x), GFP_NOFS);
+	if (x) {
+		x->n = 2;
+		x->type[0] = TESS_KEY_INOOBJ;
+		x->type[1] = TESS_KEY_OPEN;
+		x->ino[0] = x->ino[1] = r->ino;
+		x->mode[0] = x->mode[1] = TESS_MODE_XW;
+	}
+	err = tess_tok_get_with(s, TESS_KEY_RANGE, r->ino, TESS_MODE_XW, x);
+	kfree(x);
+	if (err)
+		return err;
+	err = tess_free_orphan(s, r->ino, r->gen);
+	tess_tok_put(s, TESS_KEY_RANGE, r->ino);
+	return err;
+}
+
+void tess_reap_work(struct work_struct *work)
+{
+	struct tess_sb *s = container_of(to_delayed_work(work), struct tess_sb,
+					 reap_work);
+	struct tess_reap *r, *n;
+	LIST_HEAD(todo);
+	int err;
+
+	for (;;) {
+		spin_lock(&s->reap_lock);
+		list_splice_init(&s->reaps, &todo);
+		s->n_reaps = 0;
+		spin_unlock(&s->reap_lock);
+		if (list_empty(&todo))
+			return;
+		list_for_each_entry_safe(r, n, &todo, list) {
+			list_del(&r->list);
+			/* Expelled or withdrawn: another node's recovery, or
+			 * the next mount, frees the orphan. */
+			if (!READ_ONCE(s->expelled) &&
+			    !READ_ONCE(s->withdrawn)) {
+				err = reap_one(s, r);
+				if (err < 0)
+					pr_err("tessera: freeing inode %llu failed: %d\n",
+					       r->ino, err);
+			}
+			kfree(r);
+			cond_resched();
+		}
+		if (READ_ONCE(s->mounted))
+			queue_work(system_unbound_wq, &s->shed_work);
+	}
+}
+
+/*
+ * Free unlinked inode `ino` (generation `gen`; `reg`: a regular file)
+ * in the background, unless an open somewhere keeps it. The reaper waits
+ * for a pause in this node's unlinks (TESS_REAP_*): a free changes the
+ * inode's map block, which a metanode unlinking this node's files (§9.8)
+ * changes too, to mark each an orphan. Freed while the unlinks went on,
+ * the map block's token went back and forth every few files; once they
+ * pause, the metanode no longer changes it.
+ */
+void tess_reap(struct tess_sb *s, u64 ino, u32 gen, bool reg)
+{
+	struct tess_reap *r = kmalloc(sizeof(*r), GFP_NOFS);
+	unsigned long delay;
+	long left;
+	int err;
+
+	if (!r) {
+		struct tess_reap now = { .ino = ino, .gen = gen, .reg = reg };
+
+		err = reap_one(s, &now);
+		if (err < 0)
+			pr_err("tessera: freeing inode %llu failed: %d\n", ino,
+			       err);
+		return;
+	}
+	r->ino = ino;
+	r->gen = gen;
+	r->reg = reg;
+	spin_lock(&s->reap_lock);
+	list_add_tail(&r->list, &s->reaps);
+	if (!s->n_reaps++)
+		s->reap_since = jiffies;
+	left = (long)(s->reap_since + msecs_to_jiffies(TESS_REAP_MAX_MS) -
+		      jiffies);
+	delay = s->n_reaps >= TESS_REAP_BATCH || left <= 0 ? 0 :
+		min_t(unsigned long, left,
+		      msecs_to_jiffies(TESS_REAP_QUIET_MS));
+	spin_unlock(&s->reap_lock);
+	mod_delayed_work(system_unbound_wq, &s->reap_work, delay);
+}
+
+/* Free the inodes queued so far now (syncfs, unmount, low space). */
+void tess_reap_flush(struct tess_sb *s)
+{
+	flush_delayed_work(&s->reap_work);
+}
+
+/* Shed what can go now; mount locked, returned unlocked (the actions
+ * the relinquish leaves run without it). */
+static u32 shed_now(struct tess_sb *s, u32 *wait)
+{
+	u32 went;
+
+	mutex_lock(&tm.lock);
+	went = tess_fs_tok_shed(s->fs, tm.node, wait);
+	tess_unlock(s);
+	tess_run_actions();
+	mutex_unlock(&tm.lock);
+	return went;
+}
+
+/*
+ * Give back the tokens of the inode record units every record of which
+ * this node freed (§9.8): kept, the next node to make inodes there (the
+ * metanode making this node's files) revoked them one at a time; given
+ * back, its first request takes a run of them (prefetch takes free keys
+ * only). Units a replay of this journal could still write wait for one
+ * commit and checkpoint for them all (a revoke pays one each), as a
+ * revoke's would.
+ */
+void tess_shed_work(struct work_struct *work)
+{
+	struct tess_sb *s = container_of(work, struct tess_sb, shed_work);
+	u32 wait = 0;
+	int err;
+
+	tess_lock(s);
+	if (!READ_ONCE(s->mounted) || READ_ONCE(s->expelled) ||
+	    READ_ONCE(s->withdrawn)) {
+		tess_unlock(s);
+		return;
+	}
+	shed_now(s, &wait);
+	if (!wait)
+		return;
+	tess_lock(s);
+	err = tess_commit_unlocked(s, true);
+	if (!err)
+		err = TESS_RUN(s, tess_fs_checkpoint(s->fs));
+	if (err) {
+		tess_unlock(s);
+		return;
+	}
+	shed_now(s, &wait);
+}
+
+/* Forget the queue (a withdrawn or failed mount): orphans stay orphans. */
+void tess_reap_drop(struct tess_sb *s)
+{
+	struct tess_reap *r, *n;
+
+	cancel_delayed_work_sync(&s->reap_work);
+	list_for_each_entry_safe(r, n, &s->reaps, list) {
+		list_del(&r->list);
+		kfree(r);
+	}
+}
+
+/*
+ * The metanode frees `inode` (it unlinked its last name): its eviction
+ * here leaves it, unless it is open here (an open racing with the
+ * unlink). Paired with tess_file_open(): either the open sees `freed`
+ * and clears it, or this sees the open.
+ */
+void tess_mark_freed(struct inode *inode)
+{
+	struct tess_inode *ti = TESS_I(inode);
+
+	WRITE_ONCE(ti->freed, true);
+	smp_mb();
+	if (atomic_read(&ti->opens))
+		WRITE_ONCE(ti->freed, false);
+}
+
 void tess_evict_inode(struct inode *inode)
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
-	int err;
 
 	truncate_inode_pages_final(&inode->i_data);
 	clear_inode(inode);
-	/* `freed`: the metanode that unlinked it freed it (§9.8). */
+	/* `freed`: the metanode that unlinked it frees it (§9.8). */
 	if (inode->i_nlink || !s || READ_ONCE(s->expelled) ||
-	    tess_is_snap_ino(inode->i_ino) || TESS_I(inode)->freed)
+	    tess_is_snap_ino(inode->i_ino) || READ_ONCE(TESS_I(inode)->freed))
 		return;
-	err = tess_free_orphan(s, inode->i_ino, inode->i_generation);
-	if (err < 0)
-		pr_err("tessera: freeing inode %llu failed: %d\n",
-		       (u64)inode->i_ino, err);
+	tess_reap(s, inode->i_ino, inode->i_generation,
+		  S_ISREG(inode->i_mode));
 }
 
 #define TESS_ORPHAN_BATCH 64

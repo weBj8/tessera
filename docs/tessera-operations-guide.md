@@ -349,7 +349,12 @@ The whole file system: `tess fs migrate fs4 --to slow` runs as a job
 
 ## 8. Quotas, filesets
 
-Quotas are on for every file system:
+Quotas are off unless the file system is made with `tess fs create --quota`
+(as GPFS defaults to `mmcrfs -Q no`): each create, allocation and free
+charges per-user, -group and -fileset ledgers otherwise. To switch an existing
+file system, unmount it on every node and run
+`tess-tools quota on|off --fs-id ID DISK...` (on recounts usage from the
+inodes). With quotas on:
 
 ```sh
 tess quota set fs1 --user 1000 --bytes 100G --soft-bytes 90G --inodes 1000000

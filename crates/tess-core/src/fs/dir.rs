@@ -209,10 +209,19 @@ impl Ctx<'_> {
         Ok(ino)
     }
 
+    /// Whether bucket `b` alone fills more than half its block.
+    #[inline(never)]
+    fn over_half(&mut self, dir: u64, d: &DiskInode, b: &Bucket) -> Result<bool, FsError> {
+        let exp = self.dir_expect(dir, d, b.lb);
+        let pl = self.block(&b.addr, &exp)?;
+        Ok(DirBlockRef::new(pl)?.used_bytes() > pl.len() / 2)
+    }
+
     /// After a removal: while the bucket of `hash` and its buddy (same
     /// depth) together fill at most half a block, fold them into the lower
     /// one and free the upper one, so a directory that shrinks gives its
     /// blocks back (§7.8). Not while a snapshot may share the blocks.
+    #[inline(never)]
     fn dir_merge(&mut self, dir: u64, hash: u64) -> Result<(), FsError> {
         if self.geo.snap_cow != 0 {
             return Ok(());
@@ -221,6 +230,11 @@ impl Ctx<'_> {
             let d = self.dir_inode(dir)?;
             let b = self.bucket(dir, &d, hash)?;
             if b.depth == 0 {
+                return Ok(());
+            }
+            // Most removes leave the bucket more than half full: then
+            // there is nothing to merge, and no need to read its buddy.
+            if self.over_half(dir, &d, &b)? {
                 return Ok(());
             }
             let half = 1u64 << (b.depth - 1);
@@ -243,11 +257,11 @@ impl Ctx<'_> {
             if ll != b.depth || ul != b.depth {
                 return Ok(());
             }
-            let upl = upl.to_vec();
-            let src = DirBlockRef::new(&upl)?;
-            if lused + src.used_bytes() > cap / 2 {
+            if lused + DirBlockRef::new(upl)?.used_bytes() > cap / 2 {
                 return Ok(());
             }
+            let upl = upl.to_vec();
+            let src = DirBlockRef::new(&upl)?;
             let depth = b.depth - 1;
             self.block_mut_hdr(&lm.ptr, &lexp, |hdr, pl| {
                 let mut blk = DirBlock::new(pl)?;

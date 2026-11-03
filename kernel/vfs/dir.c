@@ -9,8 +9,11 @@
  * token server with the SHIP flag when the token is not held here) and
  * remembers the metanode; tess_dir_ship sends the operation, going back to
  * the token server when the node is no longer the metanode, and running
- * it here when that keeps failing. A metanode with no other use of the
- * directory says so (IDLE): the next operation takes the token instead.
+ * it here when that keeps failing. A metanode that has not changed the
+ * directory lately, nor run a change of another node than the requester,
+ * says so (IDLE): the next operation takes the token instead, unless it
+ * is a lookup of a node that shipped a change lately (its next change
+ * takes it).
  * Operations shipped and not committed yet are committed by the next
  * fsync or syncfs of this node (tess_dir_commit).
  *
@@ -26,7 +29,8 @@
 
 #include "../tessera.h"
 
-/* A metanode that used a directory itself this recently is not idle. */
+/* A metanode that changed a directory, or ran a change of a node other
+ * than the requester, this recently is not idle. */
 #define TESS_DIR_BUSY (1 * HZ)
 /* Entries kept before unused ones are dropped, and how long unused. */
 #define TESS_DIRS_KEEP 4096
@@ -46,7 +50,12 @@ struct tess_dirm {
 	u32 node;		/* its metanode (0: none known) */
 	bool take;		/* the metanode is idle: take the token */
 	unsigned long local;	/* jiffies of the last operation run here */
+	unsigned long shipped;	/* jiffies of the last change shipped from here */
 	unsigned long used;	/* jiffies of the last use of the entry */
+	/* As its metanode: the last two distinct nodes whose changes ran
+	 * here, most recent first, and when (jiffies). */
+	u32 by[2];
+	unsigned long at[2];
 };
 
 /* What an operation shipped and not committed yet left in a directory:
@@ -149,6 +158,9 @@ static struct tess_dirm *dirm_get(struct tess_dirs *ds, u64 dir)
 	m = kzalloc(sizeof(*m), GFP_KERNEL);
 	if (!m)
 		return NULL;
+	/* Just seen: as a metanode, this node is not idle for a while
+	 * (serve), nor told so before its own first operation here. */
+	m->local = jiffies;
 	if (xa_err(xa_store(&ds->dirs, dir, m, GFP_KERNEL))) {
 		kfree(m);
 		return NULL;
@@ -159,15 +171,22 @@ out:
 	return m;
 }
 
-/* An operation in `dir` runs here: not idle for its metanode role. */
-static void dir_ran_here(struct tess_dirs *ds, u64 dir)
+/* An operation in `dir` needing `mode` runs here. One changing it (XW)
+ * keeps this node busy as its metanode; lookups do not: a node holding a
+ * directory in XW that it only reads lets the next requester take it.
+ * `xw` says this node holds the directory's token in XW: a take of it
+ * is done. */
+static void dir_ran_here(struct tess_dirs *ds, u64 dir, u32 mode, bool xw)
 {
 	struct tess_dirm *m;
 
 	mutex_lock(&ds->lock);
 	m = dirm_get(ds, dir);
 	if (m) {
-		m->local = jiffies;
+		if (mode == TESS_MODE_XW)
+			m->local = jiffies;
+		if (xw)
+			m->take = false;
 		m->node = 0;
 	}
 	mutex_unlock(&ds->lock);
@@ -179,31 +198,39 @@ static u32 dir_route(struct tess_sb *s, u64 dir, u32 mode)
 {
 	struct tess_dirs *ds = s->dirs;
 	struct tess_dirm *m;
-	u32 node = 0;
-	bool held, take = false;
+	u32 node = 0, cur;
+	bool take = false;
 	int r;
 
 	if (!ds || !READ_ONCE(s->dir_ship) || tess_is_snap_ino(dir) ||
 	    tess_is_snapdir_ino(dir) || READ_ONCE(s->expelled))
 		return 0;
 	tess_lock(s);
-	held = tess_fs_tok_mode(s->fs, TESS_KEY_INOOBJ, dir) >= mode;
+	cur = tess_fs_tok_mode(s->fs, TESS_KEY_INOOBJ, dir);
 	tess_unlock(s);
-	if (!held) {
+	if (cur < mode) {
 		mutex_lock(&ds->lock);
 		m = dirm_get(ds, dir);
-		if (m && m->take) {
-			m->take = false;
+		if (m && m->take &&
+		    (mode == TESS_MODE_XW ||
+		     time_after(jiffies, m->shipped + TESS_DIR_BUSY))) {
+			/* A node changing the directory takes an idle
+			 * metanode's token with its next change: a lookup
+			 * taking it in RO would only take XW from the node
+			 * running its shipped changes. The take stands
+			 * until the token is here in XW: one open(O_CREAT)
+			 * asks here three times (create, its lookup, the
+			 * create again) before its first token request. */
 			take = true;
 		} else if (m) {
 			node = m->node;
 		}
 		mutex_unlock(&ds->lock);
 	}
-	if (held || take) {
+	if (cur >= mode || take) {
 		/* Here; an idle metanode's token is taken by the operation
 		 * (no SHIP flag: it is revoked). */
-		dir_ran_here(ds, dir);
+		dir_ran_here(ds, dir, mode, cur == TESS_MODE_XW);
 		return 0;
 	}
 	if (node)
@@ -211,7 +238,7 @@ static u32 dir_route(struct tess_sb *s, u64 dir, u32 mode)
 	r = tess_tok_get_or_ship(s, dir, mode, &node);
 	if (r != 1) {
 		/* Granted, or an error the operation meets again here. */
-		dir_ran_here(ds, dir);
+		dir_ran_here(ds, dir, mode, !r && mode == TESS_MODE_XW);
 		return 0;
 	}
 	mutex_lock(&ds->lock);
@@ -324,6 +351,19 @@ static void dir_answered(struct tess_sb *s, const struct tess_dirop *op,
 	m = dirm_get(ds, op->dir);
 	if (m && m->node == node && (r->flags & TESS_DIRR_IDLE))
 		m->take = true;
+	if (m && dir_changed(op, r))
+		m->shipped = jiffies;
+	if (!r->err && op->op == TESS_DIROP_CREATE && S_ISDIR(r->attr.mode)) {
+		/* A directory the metanode made for this node: this node
+		 * takes its token with its first change in it, as if it had
+		 * made it itself (its creator is its likely user, §9.8). */
+		struct tess_dirm *n = dirm_get(ds, r->attr.ino);
+
+		if (n) {
+			n->node = node;
+			n->take = true;
+		}
+	}
 	if (!r->err && dir_changed(op, r)) {
 		p = xa_load(&ds->pend, node);
 		if (!p) {
@@ -569,12 +609,43 @@ static int serve_lookup(struct tess_sb *s, u64 dir, const struct qstr *name,
 	return err;
 }
 
-/* The directory's VFS inode here (its SGID bit and default ACL). */
-static struct inode *serve_dir_inode(struct tess_sb *s, u64 dir)
+/* The inode number alone (TESS_DIRF_NAME): the inode's record and its
+ * token stay with the node changing it. */
+static int serve_lookup_ino(struct tess_sb *s, u64 dir,
+			    const struct qstr *name, struct tess_attr *a)
 {
-	struct tess_attr a;
 	int err = tess_meta_begin(s, TESS_MODE_RO);
 
+	if (err)
+		return err;
+	memset(a, 0, sizeof(*a));
+	err = TESS_RUN(s, tess_fs_lookup_ino(s->fs, dir, name->name,
+					     name->len, &a->ino));
+	tess_meta_end(s);
+	return err;
+}
+
+static int dir_test_ino(struct inode *inode, void *data)
+{
+	return inode->i_ino == *(u64 *)data;
+}
+
+/*
+ * The directory's VFS inode here (its SGID bit and default ACL): the one
+ * cached, as a create of this node's own would use it, else read.
+ */
+static struct inode *serve_dir_inode(struct tess_sb *s, u64 dir)
+{
+	struct inode *inode = ilookup5(s->sb, dir, dir_test_ino, &dir);
+	struct tess_attr a;
+	int err;
+
+	if (inode) {
+		if (!READ_ONCE(TESS_I(inode)->freed) && !is_bad_inode(inode))
+			return inode;
+		iput(inode);
+	}
+	err = tess_meta_begin(s, TESS_MODE_RO);
 	if (err)
 		return ERR_PTR(err);
 	err = TESS_RUN(s, tess_fs_getattr(s->fs, dir, &a));
@@ -589,7 +660,8 @@ static struct inode *serve_dir_inode(struct tess_sb *s, u64 dir)
  * SGID bit and default ACL apply, the requester's umask where it has
  * none (with POSIX ACLs the VFS leaves the umask to the file system).
  */
-static int serve_create(struct tess_sb *s, const struct tess_dirop *op,
+static int serve_create(struct tess_sb *s, u32 from,
+			const struct tess_dirop *op,
 			const struct qstr *name, struct tess_dir_reply *r)
 {
 	struct posix_acl *dflt = NULL, *acl = NULL;
@@ -598,11 +670,8 @@ static int serve_create(struct tess_sb *s, const struct tess_dirop *op,
 	struct inode *dir, *inode;
 	int err;
 
-	if (op->flags & TESS_DIRF_OPEN) {
-		err = serve_lookup(s, op->dir, name, &r->attr);
-		if (err != -ENOENT)
-			return err;
-	}
+	/* An open (O_CREAT) of a name taken is told by the create (EEXIST)
+	 * and looked up then: no lookup first for the usual new name. */
 	dir = serve_dir_inode(s, op->dir);
 	if (IS_ERR(dir))
 		return PTR_ERR(dir);
@@ -628,7 +697,7 @@ static int serve_create(struct tess_sb *s, const struct tess_dirop *op,
 		}
 	}
 	err = tess_ns_create(s, op->dir, name, mode, op->uid, gid, op->rdev,
-			     op->now, NULL, &r->attr, &r->dir);
+			     from, op->now, &r->attr, &r->dir);
 	if (err == -EEXIST && (op->flags & TESS_DIRF_OPEN)) {
 		/* Created meanwhile: open it. */
 		err = serve_lookup(s, op->dir, name, &r->attr);
@@ -655,20 +724,25 @@ out:
 	return err;
 }
 
-/* Free inode `a`, left without links by an operation run here, unless a
- * node (this one too) has it open; TESS_DIRR_FREED if done. */
-static u32 serve_free(struct tess_sb *s, const struct tess_attr *a)
+/* Inode `a`, left without links by an operation run here for another
+ * node, is freed by that node, as by its own unlink: its eviction there
+ * reaps it (tess_reap), from its inode regions and with the file's range,
+ * inode-object and open tokens it holds (§9.8). Here a copy cached is
+ * left alone at eviction, unless it is open here (an open racing with the
+ * unlink): the requester's reap then finds the open token held and leaves
+ * it, and the last close here frees it. TESS_DIRR_FREED (the metanode
+ * freed it) is no longer set: a requester without it frees the inode. */
+static void serve_free(struct tess_sb *s, const struct tess_attr *a)
 {
 	bool open;
 
 	if (a->nlink)
-		return 0;
+		return;
 	tess_lock(s);
 	open = tess_fs_tok_pins(s->fs, TESS_KEY_OPEN, a->ino) > 0;
 	tess_unlock(s);
-	if (open || tess_free_orphan(s, a->ino, a->generation) <= 0)
-		return 0;	/* freed at its last close, or at mount */
-	return TESS_DIRR_FREED;
+	if (!open)
+		tess_iupdate(s->sb, a, true);
 }
 
 static int serve_remove(struct tess_sb *s, const struct tess_dirop *op,
@@ -682,11 +756,11 @@ static int serve_remove(struct tess_sb *s, const struct tess_dirop *op,
 		return err;
 	if (a.ino != op->ino)
 		return -ESTALE;	/* the requester looks it up again */
-	err = tess_ns_remove(s, op->dir, name, op->ino, S_ISREG(a.mode),
+	err = tess_ns_remove(s, op->dir, name, op->ino,
 			     op->op == TESS_DIROP_RMDIR, true, op->now,
 			     &r->attr, &r->dir);
 	if (!err)
-		r->flags |= serve_free(s, &r->attr);
+		serve_free(s, &r->attr);
 	return err;
 }
 
@@ -721,7 +795,8 @@ static int serve_rename(struct tess_sb *s, const struct tess_dirop *op,
 		r->dir = rn->odir;
 		if (err == TESS_RENAME_REPLACED) {
 			r->other = rn->va;
-			r->flags |= TESS_DIRR_OTHER | serve_free(s, &rn->va);
+			r->flags |= TESS_DIRR_OTHER;
+			serve_free(s, &rn->va);
 		} else if (v.ino && (flags & RENAME_EXCHANGE)) {
 			r->other = rn->victim;
 			r->flags |= TESS_DIRR_OTHER;
@@ -733,7 +808,7 @@ static int serve_rename(struct tess_sb *s, const struct tess_dirop *op,
 }
 
 /* Run `op` for another node; this node holds InodeObj{op->dir}. */
-static int serve_op(struct tess_sb *s, const struct tess_dirop *op,
+static int serve_op(struct tess_sb *s, u32 from, const struct tess_dirop *op,
 		    struct tess_dir_reply *r)
 {
 	struct qstr name = dir_name(op->name, op->name_len);
@@ -741,15 +816,17 @@ static int serve_op(struct tess_sb *s, const struct tess_dirop *op,
 
 	switch (op->op) {
 	case TESS_DIROP_LOOKUP:
+		if (op->flags & TESS_DIRF_NAME)
+			return serve_lookup_ino(s, op->dir, &name, &r->attr);
 		return serve_lookup(s, op->dir, &name, &r->attr);
 	case TESS_DIROP_CREATE:
-		return serve_create(s, op, &name, r);
+		return serve_create(s, from, op, &name, r);
 	case TESS_DIROP_SYMLINK:
 		return tess_ns_symlink(s, op->dir, &name, (const char *)op->target,
-				       op->target_len, op->uid, op->gid,
-				       op->now, NULL, &r->attr, &r->dir);
+				       op->target_len, op->uid, op->gid, from,
+				       op->now, &r->attr, &r->dir);
 	case TESS_DIROP_LINK:
-		return tess_ns_link(s, op->ino, op->dir, &name, op->now, NULL,
+		return tess_ns_link(s, op->ino, op->dir, &name, op->now,
 				    &r->attr, &r->dir);
 	case TESS_DIROP_UNLINK:
 	case TESS_DIROP_RMDIR:
@@ -768,10 +845,46 @@ static void serve_changed(struct tess_sb *s, const struct tess_dir_reply *r)
 	tess_iupdate(s->sb, &r->attr, r->flags & TESS_DIRR_FREED);
 	if (r->flags & TESS_DIRR_OTHER)
 		tess_iupdate(s->sb, &r->other, r->flags & TESS_DIRR_FREED);
-	atomic_long_inc(&s->meta_gen);
+	tess_dir_names_gone(s, r->dir.ino);
 }
 
-static void serve(struct tess_sb *s, const struct tess_dirop *op,
+/* Whether a node other than `from` had a change run here lately. */
+static bool others_busy(const struct tess_dirm *m, u32 from)
+{
+	int i;
+
+	for (i = 0; i < 2; i++)
+		if (m->by[i] && m->by[i] != from &&
+		    time_before(jiffies, m->at[i] + TESS_DIR_BUSY))
+			return true;
+	return false;
+}
+
+/* A change of `from` ran here: the last two distinct nodes stay. */
+static void served_change(struct tess_dirs *ds, u64 dir, u32 from)
+{
+	struct tess_dirm *m;
+
+	mutex_lock(&ds->lock);
+	m = dirm_get(ds, dir);
+	if (m) {
+		if (m->by[0] != from) {
+			m->by[1] = m->by[0];
+			m->at[1] = m->at[0];
+			m->by[0] = from;
+		}
+		m->at[0] = jiffies;
+	}
+	mutex_unlock(&ds->lock);
+}
+
+/*
+ * Run `op` of node `from`. The metanode is idle for it (the requester
+ * takes the token next) when nobody else changes the directory: moving
+ * the metanode while another node ships changes here would only make
+ * that node ship to the new one, and cost the revokes of the move.
+ */
+static void serve(struct tess_sb *s, u32 from, const struct tess_dirop *op,
 		  struct tess_dir_reply *r)
 {
 	struct tess_dirm *m;
@@ -792,14 +905,30 @@ static void serve(struct tess_sb *s, const struct tess_dirop *op,
 		return;
 	}
 	mutex_lock(&s->dirs->lock);
-	m = xa_load(&s->dirs->dirs, op->dir);
-	idle = !m || time_after(jiffies, m->local + TESS_DIR_BUSY);
+	/* A directory this node only now learns of is not idle yet: its
+	 * operations here may be about to start (a new directory, or a
+	 * node's first change shipped in before its own first create). */
+	m = dirm_get(s->dirs, op->dir);
+	idle = m && time_after(jiffies, m->local + TESS_DIR_BUSY) &&
+	       !others_busy(m, from);
 	mutex_unlock(&s->dirs->lock);
-	r->err = serve_op(s, op, r);
+	r->err = serve_op(s, from, op, r);
 	if (idle)
 		r->flags |= TESS_DIRR_IDLE;
-	if (!r->err && dir_changed(op, r))
+	if (!r->err && dir_changed(op, r)) {
+		served_change(s->dirs, op->dir, from);
 		serve_changed(s, r);
+	}
+}
+
+static void tess_dirop_work(struct work_struct *work);
+
+/* Whether this task runs an operation shipped here by another node. */
+bool tess_dir_serving(void)
+{
+	struct work_struct *w = current_work();
+
+	return w && w->func == tess_dirop_work;
 }
 
 static void tess_dirop_work(struct work_struct *work)
@@ -820,7 +949,7 @@ static void tess_dirop_work(struct work_struct *work)
 		else
 			r.flags = TESS_DIRR_NOT_METANODE;
 	} else {
-		serve(s, &w->op, &r);
+		serve(s, w->from, &w->op, &r);
 	}
 	if (s)
 		tess_mount_put(s);

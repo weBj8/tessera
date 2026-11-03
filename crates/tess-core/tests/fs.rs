@@ -7,7 +7,7 @@
 
 //! Single-node file system tests over in-memory disks.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tess_core::fs::cache::Loc;
 use tess_core::fs::mkfs::{MkfsDisk, MkfsParams, mkfs};
@@ -174,6 +174,7 @@ impl Disks {
         p.repl_meta = meta;
         p.max_repl_meta = 3;
         p.journal_bytes = 2 * MB;
+        p.quota = true;
         let n_pools = pools.iter().copied().max().unwrap_or(0) + 1;
         p.pools = (0..n_pools)
             .map(|i| tess_core::fs::mkfs::PoolSpec {
@@ -420,11 +421,21 @@ fn create_write_read_unlink_remount() {
         .ino;
     assert_eq!(big_ino, f2);
     assert_eq!(read_file(&mut fs, &mut d, f2), big);
-    // Inode numbers are reused with a new generation.
+    // A new inode takes a record unit with no inode in use (f1's still
+    // has `sub`), the first from the start of the region after a mount;
+    // freed, it is reused with a new generation.
     let f3 = create(&mut fs, &mut d, ROOT, "again", mode::S_IFREG).unwrap();
-    assert_eq!(f3, f1);
+    assert!(f3 > f1);
+    drive(&mut fs, &mut d, |f| f.unlink(ROOT, b"again", false, now())).unwrap();
+    drive(&mut fs, &mut d, |f| f.free_inode(f3)).unwrap();
+    sync(&mut fs, &mut d);
+    drive(&mut fs, &mut d, |f| f.unmount(now())).unwrap();
+    d.pump(&mut fs);
+    let mut fs = d.mount(id, 0);
+    let f4 = create(&mut fs, &mut d, ROOT, "again", mode::S_IFREG).unwrap();
+    assert_eq!(f4, f3);
     assert_eq!(
-        drive(&mut fs, &mut d, |f| f.getattr(f3))
+        drive(&mut fs, &mut d, |f| f.getattr(f4))
             .unwrap()
             .generation,
         2
@@ -753,7 +764,11 @@ fn rename_link_symlink() {
     assert_eq!(nl(&mut fs, &mut d, b), 2);
 
     // Symlinks: inline and in a block.
-    let own = NewLink { uid: 7, gid: 8 };
+    let own = NewLink {
+        uid: 7,
+        gid: 8,
+        for_slot: None,
+    };
     let short = drive(&mut fs, &mut d, |x| {
         x.symlink(a, b"s", b"../b/g", own, now())
     })
@@ -2495,8 +2510,9 @@ fn fsck_finishes_with_many_quota_owners() {
                 rounds += 1;
                 assert!(
                     rounds < 5000,
-                    "fsck does not finish ({} MiB read)",
-                    d.read_bytes / MB
+                    "fsck does not finish ({} MiB read) {:?}",
+                    d.read_bytes / MB,
+                    fs.fsck_progress()
                 );
                 d.pump(&mut fs);
             }
@@ -3808,6 +3824,7 @@ fn desc_only_disk_gives_a_third_failure_group() {
     p.repl_meta = 2;
     p.max_repl_meta = 3;
     p.journal_bytes = 2 * MB;
+    p.quota = true;
     let disks: Vec<MkfsDisk> = d
         .labels
         .iter()
@@ -4304,7 +4321,7 @@ fn scrub_compares_a_symlink_target_only() {
     let mut fs = d.mount(id, 0);
     let target = vec![b'x'; 2000];
     let ino = drive(&mut fs, &mut d, |x| {
-        x.symlink(ROOT, b"l", &target, NewLink { uid: 0, gid: 0 }, now())
+        x.symlink(ROOT, b"l", &target, NewLink::default(), now())
     })
     .unwrap()
     .ino;
@@ -4934,4 +4951,114 @@ fn an_unreadable_descriptor_copy_is_missing() {
     assert!(failed >= 2, "both slots of disk 2 read: {failed}");
     // Anything else failing is an I/O error.
     assert!(!fs.read_failed(Loc::new(2, 10 * MB), 4096));
+}
+
+/// Quotas are off unless asked for (GPFS `-Q no`), and an offline switch
+/// turns them on (usage counted from the inodes) or off (quota files
+/// freed); the file system stays clean either way (§16.3).
+#[test]
+fn quotas_switch_on_and_off_offline() {
+    use tess_core::fs::quota::{Limits, kind};
+    let p = MkfsParams::new([0x5a; 16], b"test", [3; 16], 2, 1_000_000_000);
+    assert!(!p.quota);
+    let mut d = Disks::new(&[64 * MB, 64 * MB]);
+    let id = d.mkfs(2);
+    let mut fs = d.mount(id, 0);
+    let dir = create(&mut fs, &mut d, ROOT, "dir", mode::S_IFDIR | 0o755).unwrap();
+    let f = create(&mut fs, &mut d, dir, "f", mode::S_IFREG | 0o644).unwrap();
+    write_file(&mut fs, &mut d, f, &vec![7u8; 300_000]);
+    sync(&mut fs, &mut d);
+    let used = drive(&mut fs, &mut d, |x| x.get_quota(kind::USER, 0)).unwrap();
+    assert!(drive(&mut fs, &mut d, Fs::quota_enabled).unwrap());
+
+    // Off: the quota files go, nothing charges, limits can't be set.
+    while !drive(&mut fs, &mut d, |x| x.quota_switch_step(false, now())).unwrap() {}
+    assert!(!drive(&mut fs, &mut d, Fs::quota_enabled).unwrap());
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.set_quota(
+            kind::USER,
+            0,
+            Limits::default(),
+            now()
+        )),
+        Err(FsError::Inval)
+    );
+    let g = create(&mut fs, &mut d, dir, "g", mode::S_IFREG | 0o644).unwrap();
+    write_file(&mut fs, &mut d, g, &vec![9u8; 200_000]);
+    sync(&mut fs, &mut d);
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    let mut fs = d.mount(id, 0);
+    assert!(!drive(&mut fs, &mut d, Fs::quota_enabled).unwrap());
+
+    // On again: the check counts what was made while they were off.
+    while !drive(&mut fs, &mut d, |x| x.quota_switch_step(true, now())).unwrap() {}
+    assert!(drive(&mut fs, &mut d, Fs::quota_enabled).unwrap());
+    drive(&mut fs, &mut d, |x| x.fsck(true)).unwrap();
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+    let now_used = drive(&mut fs, &mut d, |x| x.get_quota(kind::USER, 0)).unwrap();
+    assert_eq!(now_used.used_inodes, used.used_inodes + 1);
+    assert!(now_used.used_bytes >= used.used_bytes + 200_000);
+}
+
+/// A directory metanode creating for other nodes (§9.8) takes each
+/// node's inodes from that node's inode regions, in record units of that
+/// node's files only: unlinking and freeing them changes that node's
+/// inode maps, and the `InodeRec` token of one node's file never covers
+/// another node's file, so nodes do not take those tokens from each
+/// other.
+#[test]
+fn inodes_made_for_other_nodes_keep_to_their_own_regions_and_units() {
+    use tess_format::inomap::INOS_PER_REGION;
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(3);
+    let md: Vec<MountDisk> = d
+        .labels
+        .iter()
+        .map(|l| MountDisk {
+            index: 1,
+            nsd_id: l.nsd_id,
+            data_start: l.data_start,
+        })
+        .collect();
+    // Node position 0 of 3: this node's regions are 0, 3, 6...
+    let mut fs = Fs::new(id, 0, 0, 3, md, 64 * MB as usize);
+    drive(&mut fs, &mut d, |f| f.mount(now())).unwrap();
+    let geo = fs.geometry().unwrap();
+    let per_unit = (geo.sub_size() / geo.inode_size as u64).max(1);
+    assert!(per_unit > 1, "the test needs units of several inodes");
+    let mut owner: BTreeMap<u64, u16> = BTreeMap::new();
+    for i in 0..60u16 {
+        let slot = i % 3;
+        let n = NewInode {
+            mode: mode::S_IFREG | 0o644,
+            for_slot: (slot != 0).then_some(slot),
+            ..NewInode::default()
+        };
+        let name = format!("f{i}");
+        let a = drive(&mut fs, &mut d, |x| {
+            x.create(ROOT, name.as_bytes(), n, now())
+        })
+        .unwrap();
+        let region = a.ino / u64::from(INOS_PER_REGION);
+        assert_eq!(
+            region % 3,
+            u64::from(slot),
+            "inode {} of slot {slot}",
+            a.ino
+        );
+        let prev = owner.insert(a.ino / per_unit, slot);
+        assert!(
+            prev.is_none_or(|p| p == slot),
+            "inode {} of slot {slot} shares its record unit with slot {prev:?}",
+            a.ino
+        );
+    }
+    // Each node's units are filled before it gets another.
+    for slot in 0..3 {
+        let units = owner.values().filter(|n| **n == slot).count() as u64;
+        assert_eq!(units, 20u64.div_ceil(per_unit));
+    }
 }

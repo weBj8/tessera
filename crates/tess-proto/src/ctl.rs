@@ -432,6 +432,8 @@ pub struct Mkfs {
     /// Use at most this many bytes of each disk's data area (0: all of
     /// it). Small file systems for tests (`tess fs create --size`).
     pub max_disk_bytes: u64,
+    /// Make the quota files (`tess fs create --quota`, §16.3).
+    pub quota: bool,
 }
 
 impl Mkfs {

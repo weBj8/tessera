@@ -1559,6 +1559,30 @@ impl TokClient {
         out
     }
 
+    /// Whether `key` may be given back of this node's own accord
+    /// ([`TokClient::shed`]): held in `Xw` (no upgrade can be on its way),
+    /// unpinned, no revoke of it under way, not a range key.
+    pub fn can_shed(&self, key: &TokenKey) -> bool {
+        !key.is_range()
+            && self
+                .toks
+                .get(key)
+                .is_some_and(|h| h.mode == Mode::Xw && h.pins == 0 && !h.revoking)
+    }
+
+    /// Give `key` back of this node's own accord (a unit of inode records
+    /// all freed here, §9.8); the caller relinquishes it to the server.
+    /// Its grant is remembered as given up, as after a revoke to `Nl`.
+    pub fn shed(&mut self, key: &TokenKey) -> bool {
+        if !self.can_shed(key) {
+            return false;
+        }
+        let seq = self.toks.remove(key).map_or(0, |h| h.seq);
+        self.fresh.remove(key);
+        self.give_up(*key, seq);
+        true
+    }
+
     pub fn take_all(&mut self) -> TokRelinquish {
         let keys = core::mem::take(&mut self.toks)
             .into_keys()

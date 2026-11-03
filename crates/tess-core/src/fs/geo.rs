@@ -172,6 +172,11 @@ impl Geometry {
         1 << (self.block_shift - self.sub_shift)
     }
 
+    /// Inode record unit (`TokenKey::InodeRec`) holding inode `ino`'s record.
+    pub fn rec_unit(&self, ino: u64) -> u64 {
+        ino * self.inode_size as u64 / self.sub_size()
+    }
+
     pub fn inodes_per_block(&self) -> u64 {
         (self.block_size() / self.inode_size) as u64
     }

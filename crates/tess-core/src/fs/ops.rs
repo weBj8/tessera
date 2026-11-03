@@ -146,6 +146,11 @@ pub struct NewInode {
     pub uid: u32,
     pub gid: u32,
     pub rdev: u64,
+    /// Log slot of the node the file is made for: `None` for this one,
+    /// else the node a directory metanode runs the create for (§9.8). The
+    /// inode comes from that node's inode regions, in a record unit of its
+    /// files only.
+    pub for_slot: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -220,6 +225,21 @@ pub struct Fs {
     /// writes home, which a lazy group does not flush, so the next group
     /// is full (§8.6).
     foreign: bool,
+    /// Metadata tokens whose units this node's journal imaged, with the
+    /// LSN of the last group that did; `replay_untagged`, the last group
+    /// imaging a unit read under no token. A token none of whose units a
+    /// replay applies (none imaged since [`Journal::replay_from`]) and
+    /// none dirty is given up without a commit and checkpoint
+    /// ([`Fs::revoke_needs_commit`]).
+    replay_keys: alloc::collections::BTreeMap<TokenKey, u64>,
+    replay_untagged: Option<u64>,
+    /// Inode record units every record of which this node freed: their
+    /// tokens go back to the token server once nothing needs a commit to
+    /// give them up ([`Fs::shed_ready`], §9.8). Kept, the next node to
+    /// make an inode there (the metanode making this node's files) had
+    /// to revoke them one at a time; given back, its first request takes
+    /// a run of them at once (prefetch takes free keys only).
+    shed: alloc::collections::BTreeSet<TokenKey>,
     queue: VecDeque<IoReq>,
     /// Bytes of the reads in `queue` (`reads_backlog_full` asked for a
     /// sum over the queue on every call: an eighth of fsck's time).
@@ -295,6 +315,10 @@ pub struct Fs {
     /// Inside a probe (`next_inode_keys`) between the retries of another
     /// operation: no commit, no reload.
     probing: bool,
+    /// Log slot of the node the last create made its inode for
+    /// ([`NewInode::for_slot`]): the token prefetch while it waits
+    /// (`next_inode_keys`) guesses that node's next inodes.
+    pub(super) ino_slot: Option<u16>,
     /// Copies of new files' data blocks set by the embedder (0: none) and
     /// the descriptor's default (§12.1).
     default_copies: u8,
@@ -351,6 +375,10 @@ pub(super) fn attr(ino: u64, d: &DiskInode, geo: &Geometry) -> Attr {
     }
 }
 
+/// Units remembered by [`Fs::free_inode`] for [`Fs::shed_ready`] at most
+/// (a 16-byte key each).
+const SHED_MAX: usize = 65536;
+
 impl Fs {
     /// Prepare to mount file system `fs_id` from `disks` (every disk of the
     /// file system, any order) as log slot `slot`. `node_pos`/`n_nodes`
@@ -378,6 +406,9 @@ impl Fs {
             jnl: None,
             lazy_home: false,
             foreign: false,
+            replay_keys: alloc::collections::BTreeMap::new(),
+            replay_untagged: None,
+            shed: alloc::collections::BTreeSet::new(),
             queue: VecDeque::new(),
             queued_reads: 0,
             io_owner: alloc::collections::BTreeMap::new(),
@@ -410,6 +441,7 @@ impl Fs {
             piece_next: 1,
             folding: false,
             probing: false,
+            ino_slot: None,
             default_copies: 0,
             desc_repl_data: 1,
             meta_copies: 0,
@@ -1536,6 +1568,18 @@ impl Fs {
         })
     }
 
+    /// [`Fs::getattr`] of an inode the caller is about to change (the
+    /// reaper's check before [`Fs::free_inode`]): its record unit is taken
+    /// in XW at once, not in RO then XW.
+    pub fn getattr_for_change(&mut self, ino: u64) -> Result<Attr, FsError> {
+        self.ready()?;
+        self.run(|c| {
+            c.rec_for_change(ino)?;
+            let d = c.inode(ino)?;
+            Ok(attr(ino, &d, c.geo))
+        })
+    }
+
     pub fn lookup(&mut self, dir: u64, name: &[u8]) -> Result<Option<Attr>, FsError> {
         self.ready()?;
         check_name(name)?;
@@ -1554,6 +1598,14 @@ impl Fs {
         })
     }
 
+    /// The inode number `name` in `dir` links to, read from the directory
+    /// alone (no token on the inode's record).
+    pub fn lookup_ino(&mut self, dir: u64, name: &[u8]) -> Result<Option<u64>, FsError> {
+        self.ready()?;
+        check_name(name)?;
+        self.run(|c| Ok(c.dir_lookup(dir, name)?.map(|(ino, _)| ino)))
+    }
+
     /// Create a file, directory or special file `name` in `dir`.
     pub fn create(&mut self, dir: u64, name: &[u8], n: NewInode, now: Ts) -> Result<Attr, FsError> {
         self.ready()?;
@@ -1562,6 +1614,7 @@ impl Fs {
             return Err(FsError::Inval);
         }
         let (pool, copies) = self.place(name, &n, now);
+        self.ino_slot = n.for_slot;
         self.run(|c| {
             let a = create_in(c, dir, name, n, now, pool)?;
             // A placement rule's REPLICATE(n), up to the maximum.
@@ -1736,7 +1789,7 @@ impl Fs {
         }
         self.run(|c| {
             let fileset = c.dir_inode(dir)?.fileset;
-            let ino = c.alloc_ino()?;
+            let ino = c.alloc_ino(None)?;
             let generation = init_record(c, ino)?;
             let d = DiskInode {
                 fileset,
@@ -1775,7 +1828,7 @@ impl Fs {
     }
 
     /// Run `op`, which frees space, allowed to use the reserve (§10.6).
-    fn freeing<R>(
+    pub(super) fn freeing<R>(
         &mut self,
         op: impl FnOnce(&mut Self) -> Result<R, FsError>,
     ) -> Result<R, FsError> {
@@ -1789,6 +1842,7 @@ impl Fs {
         self.run(|c| {
             c.dir_inode(dir)?;
             let (ino, ft) = c.dir_lookup(dir, name)?.ok_or(FsError::NoEnt)?;
+            c.rec_for_change(ino)?;
             let mut d = c.inode(ino)?;
             // A fileset root goes with `tess fileset delete` (§16.2).
             if d.flags & inode::iflags::FSET_ROOT != 0 {
@@ -2411,11 +2465,21 @@ impl Fs {
     /// Release an inode with no links: free its blocks and the inode.
     pub fn free_inode(&mut self, ino: u64) -> Result<(), FsError> {
         self.ready()?;
-        self.freeing(|f| f.free_inode_in(ino))
+        let unit = self.freeing(|f| f.free_inode_in(ino))?;
+        if let Some(k) = unit
+            && self.locks.enabled
+            && self.shed.len() < SHED_MAX
+        {
+            self.shed.insert(k);
+        }
+        Ok(())
     }
 
-    fn free_inode_in(&mut self, ino: u64) -> Result<(), FsError> {
+    /// Free `ino`; returns the key of its record unit if every record of
+    /// it is free now.
+    fn free_inode_in(&mut self, ino: u64) -> Result<Option<TokenKey>, FsError> {
         self.run(|c| {
+            c.rec_for_change(ino)?;
             let d = c.inode(ino)?;
             if d.nlink != 0 {
                 return Err(FsError::Inval);
@@ -2435,8 +2499,49 @@ impl Fs {
             let rec = c.rec_mut(ino)?;
             inode::tail_mut(rec)?.fill(0);
             inode::reseal_record(rec)?;
-            c.free_ino(ino)
+            c.free_ino(ino)?;
+            // The unit is cached and held in XW now: its other records
+            // cost no I/O nor token. One that does not read clean counts
+            // as used (its unit is kept).
+            let per = (c.geo.sub_size() / c.geo.inode_size as u64).max(1);
+            let first = ino - ino % per;
+            for n in (first..first + per).filter(|n| *n != ino) {
+                let used = match inode::read_record(c.rec(n)?, n) {
+                    Ok(None) => false,
+                    Ok(Some(d)) => !d.is_free(),
+                    Err(_) => true,
+                };
+                if used {
+                    return Ok(None);
+                }
+            }
+            Ok(c.rec_key(ino))
         })
+    }
+
+    /// The units of [`Fs::free_inode`] whose tokens can go back now,
+    /// dropped from the cache and forgotten as held here (as a revoke to
+    /// `Nl` would): each is clean and in no replay of this journal
+    /// ([`Fs::revoke_needs_commit`]), and `can_go` (held in XW, unpinned,
+    /// no revoke under way). Returns them and how many others wait for a
+    /// commit and checkpoint; those not held, or in use again, are
+    /// forgotten.
+    pub fn shed_ready(&mut self, can_go: impl Fn(&TokenKey) -> bool) -> (Vec<TokenKey>, usize) {
+        let mut go = Vec::new();
+        let mut wait = alloc::collections::BTreeSet::new();
+        for k in core::mem::take(&mut self.shed) {
+            if !can_go(&k) {
+                continue;
+            }
+            if self.revoke_needs_commit(&k) {
+                wait.insert(k);
+            } else if self.tok_changed(k, Mode::Nl).is_ok() {
+                go.push(k);
+            }
+        }
+        let n = wait.len();
+        self.shed = wait;
+        (go, n)
     }
 
     pub fn setattr(&mut self, ino: u64, s: SetAttr, now: Ts) -> Result<Attr, FsError> {
@@ -2552,17 +2657,22 @@ impl Fs {
     }
 
     /// Token keys of the inodes this node's next creates will likely use
-    /// (`n` inodes looked at): record unit, open, object and range, for
-    /// token prefetch; nothing on a read-
-    /// only, failed or unshared mount, or without the maps cached.
-    pub fn next_inode_keys(&mut self, n: usize) -> Vec<TokenKey> {
+    /// (`n` inodes looked at): record unit, and with `files` the open,
+    /// object and range keys of each, for token prefetch. A directory's
+    /// metanode creating files for other nodes (§9.8) leaves `files`
+    /// out: the node that asked uses the file, and would take those keys
+    /// back from it; the record units are that node's (the last create's
+    /// slot), the ones the next create for it takes. Nothing on a read-only, failed or unshared mount, or
+    /// without the maps cached.
+    pub fn next_inode_keys(&mut self, n: usize, files: bool) -> Vec<TokenKey> {
         if !self.locks.enabled || self.failed || self.is_read_only() || self.stage != Stage::Ready {
             return Vec::new();
         }
         // The inode maps are read under their tokens, held already.
         self.probing = true;
+        let slot = self.ino_slot;
         let r = self.run(|c| {
-            let inos = c.next_inodes(n);
+            let inos = c.next_inodes(n, slot);
             let mut keys: Vec<TokenKey> = Vec::new();
             let mut unit = None;
             for ino in inos {
@@ -2575,9 +2685,11 @@ impl Fs {
                     unit = Some(k);
                     keys.push(k);
                 }
-                keys.push(TokenKey::Open { ino });
-                keys.push(TokenKey::InodeObj { ino });
-                keys.push(TokenKey::Range { ino });
+                if files {
+                    keys.push(TokenKey::Open { ino });
+                    keys.push(TokenKey::InodeObj { ino });
+                    keys.push(TokenKey::Range { ino });
+                }
             }
             Ok(keys)
         });
@@ -3225,6 +3337,20 @@ impl Fs {
         self.cache.dirty_bytes() as u64 * 4 > j.bytes()
     }
 
+    /// Dirty metadata is half way to [`Fs::needs_sync`] and no commit
+    /// runs: the embedder starts one whose I/O runs without the mount
+    /// lock ([`Fs::sync_begin`]), so that the operations seldom reach the
+    /// threshold where they commit themselves, their I/O under the lock.
+    pub fn commit_due(&self) -> bool {
+        let Some(j) = self.jnl.as_ref() else {
+            return false;
+        };
+        self.commit_open.is_none()
+            && !self.failed
+            && !self.is_read_only()
+            && self.cache.dirty_bytes() as u64 * 8 > j.bytes()
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.cache.dirty_bytes() > 0 || !self.cache.qpending.is_empty()
     }
@@ -3424,7 +3550,20 @@ impl Fs {
         self.cache.seal_dirty();
         let frees = self.alloc.n_quarantined() > 0;
         let full = full || self.foreign;
-        let (ios, _) = j.commit_as(geo, self.cache.dirty(), full, frees)?;
+        let tail = j.next_seq();
+        for d in self.cache.dirty() {
+            match self.cache.key_of(d.loc) {
+                Some(k) => {
+                    self.replay_keys.insert(k, tail);
+                }
+                None => self.replay_untagged = Some(tail),
+            }
+        }
+        let (ios, lazy) = j.commit_as(geo, self.cache.dirty(), full, frees)?;
+        if !lazy {
+            // The groups before this one leave the replay.
+            self.replay_keys.retain(|_, lsn| *lsn >= tail);
+        }
         self.foreign = false;
         self.commits += 1;
         self.commit_bytes += dirty;
@@ -3725,7 +3864,36 @@ impl Fs {
         let j = self.jnl.as_mut().ok_or(FsError::Stale)?;
         let ios = j.checkpoint(geo)?;
         self.queue.extend(ios);
+        self.replay_keys.clear();
+        self.replay_untagged = None;
         Ok(())
+    }
+
+    /// Whether giving up metadata token `key` (held in XW) must first
+    /// commit and checkpoint (§9.3): a unit it covers is dirty or its
+    /// commit still runs, or a replay of this journal may apply an image
+    /// of one (written before the next holder changes it, the replay
+    /// would revert that). Else the token goes at once: whatever this
+    /// node changed under it is durable home (the full group a replay
+    /// starts from flushed every disk first).
+    pub fn revoke_needs_commit(&self, key: &TokenKey) -> bool {
+        let Some(j) = self.jnl.as_ref() else {
+            return true;
+        };
+        if self.failed
+            || self.commit_open.is_some()
+            || self.cache.key_unsettled(key)
+            || !self.alloc.down.is_empty()
+            || !self.miss.pending.is_empty()
+        {
+            return true;
+        }
+        let Some(from) = j.replay_from() else {
+            return false;
+        };
+        from == 0
+            || self.replay_untagged.is_some_and(|l| l >= from)
+            || self.replay_keys.get(key).is_some_and(|l| *l >= from)
     }
 
     /// Withdraw after an I/O error (§15.5): every cached unit goes, dirty
@@ -4156,6 +4324,7 @@ pub(super) fn init_record(c: &mut Ctx<'_>, ino: u64) -> Result<u32, FsError> {
         c.tx.create(loc, c.geo.sub_size() as usize, BlockType::Inode as u16);
         return Ok(1);
     }
+    c.rec_for_change(ino)?;
     prefetch_recs(c, ino)?;
     let rec = c.rec(ino)?;
     Ok(match inode::read_record(rec, ino) {
@@ -4180,12 +4349,13 @@ pub(super) fn create_in(
         uid,
         gid,
         rdev,
+        for_slot,
     } = n;
     let mut pd = c.dir_inode(dir)?;
     if c.dir_lookup(dir, name)?.is_some() {
         return Err(FsError::Exist);
     }
-    let ino = c.alloc_ino()?;
+    let ino = c.alloc_ino(for_slot)?;
     let generation = init_record(c, ino)?;
     let is_dir = mode_ & mode::S_IFMT == mode::S_IFDIR;
     let d = DiskInode {

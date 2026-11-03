@@ -84,6 +84,23 @@ enum Cmd {
         #[arg(long)]
         repair: bool,
     },
+    /// Turn quotas on or off on an unmounted file system (§16.3). On
+    /// makes the quota files and counts the usage from the inodes; off
+    /// frees them.
+    Quota {
+        /// `on` or `off`.
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+        /// File system id (32 hex digits).
+        #[arg(long)]
+        fs_id: String,
+        /// Disks in index order.
+        #[arg(required = true)]
+        disks: Vec<PathBuf>,
+        /// Log slot used for the offline mount.
+        #[arg(long, default_value_t = 0)]
+        slot: u16,
+    },
 }
 
 type Res = Result<(), Box<dyn std::error::Error>>;
@@ -282,6 +299,36 @@ fn run(cli: Cli) -> Res {
             if !r.clean() && !repair {
                 std::process::exit(1);
             }
+        }
+        Cmd::Quota {
+            state,
+            fs_id,
+            disks,
+            slot,
+        } => {
+            let on = state == "on";
+            let fs_id = parse_hex16(&fs_id)?;
+            let nsds = open_fs_disks(fs_id, &disks)?;
+            let set = DiskSet { disks: &nsds.0 };
+            let mut fs = Fs::new(fs_id, slot, 0, 1, nsds.1, 256 << 20);
+            fs.set_any_member(true);
+            set.drive(&mut fs, |f| f.mount(now()))?;
+            let dirty = set.drive(&mut fs, Fs::dirty_slots)?;
+            if !dirty.is_empty() {
+                return Err(
+                    format!("log slots {dirty:?} are in use: unmount everywhere first").into(),
+                );
+            }
+            let t = now();
+            while !set.drive(&mut fs, |f| f.quota_switch_step(on, t))? {}
+            if on {
+                // The new ledgers say nothing is used: the check recounts
+                // them from the inodes.
+                let r = set.drive(&mut fs, |f| f.fsck(true))?;
+                println!("quota usage of {} inodes counted", r.inodes);
+            }
+            set.drive(&mut fs, |f| f.unmount(now()))?;
+            println!("quotas {state}");
         }
         Cmd::Dump { fs_id, disks, slot } => {
             let fs_id = parse_hex16(&fs_id)?;

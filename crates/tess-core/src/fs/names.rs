@@ -35,6 +35,8 @@ pub(crate) const SYMLINK_IO_ALIGN: usize = 4096;
 pub struct NewLink {
     pub uid: u32,
     pub gid: u32,
+    /// The node it is made for, as [`crate::fs::NewInode::for_slot`].
+    pub for_slot: Option<u16>,
 }
 
 /// Result of [`Fs::rename`].
@@ -244,6 +246,7 @@ impl Fs {
                     uid: whiteout_owner(&src).0,
                     gid: whiteout_owner(&src).1,
                     rdev: 0,
+                    for_slot: None,
                 };
                 super::ops::create_in(c, sdir, sname, n, now, 0)?;
             }
@@ -307,12 +310,13 @@ impl Fs {
         if target.len() > MAX_SYMLINK {
             return Err(FsError::NameTooLong);
         }
+        self.ino_slot = o.for_slot;
         self.run(|c| {
             let fileset = c.dir_inode(dir)?.fileset;
             if c.dir_lookup(dir, name)?.is_some() {
                 return Err(FsError::Exist);
             }
-            let ino = c.alloc_ino()?;
+            let ino = c.alloc_ino(o.for_slot)?;
             let generation = super::ops::init_record(c, ino)?;
             let inline = target.len() <= inode::inline_capacity(c.geo.inode_size, 0);
             let d = DiskInode {

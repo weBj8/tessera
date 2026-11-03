@@ -332,9 +332,14 @@ pub mod dir_op {
 pub mod dir_flags {
     /// `CREATE`: return an existing regular file `name` instead of `EEXIST`.
     pub const OPEN: u32 = 1 << 0;
+    /// `LOOKUP`: only the inode number `name` links to (`attr.ino`, the
+    /// rest zero). A requester revalidating a name it has the inode of
+    /// checks the generation itself: the metanode reading the inode's
+    /// record would take its record token from the node changing it.
+    pub const NAME: u32 = 1 << 1;
     /// `RENAME`: the Linux `RENAME_*` flags, shifted by this.
     pub const RENAME_SHIFT: u32 = 8;
-    pub const ALL: u32 = OPEN | (0xff << RENAME_SHIFT);
+    pub const ALL: u32 = OPEN | NAME | (0xff << RENAME_SHIFT);
 }
 
 /// `DirOpReply.flags`.

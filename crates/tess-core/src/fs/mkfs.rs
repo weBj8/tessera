@@ -60,6 +60,10 @@ pub struct MkfsParams {
     pub pools: Vec<PoolSpec>,
     /// Pool new files go to (§17).
     pub default_pool: u16,
+    /// Keep quotas (§16.3): make the quota files. Off by default, as in
+    /// GPFS (`mmcrfs -Q no`): every create and allocation charges three
+    /// ledgers otherwise. `tess-tools quota on` turns them on later.
+    pub quota: bool,
 }
 
 /// A storage pool to create.
@@ -105,6 +109,7 @@ impl MkfsParams {
                 name: b"system".to_vec(),
             }],
             default_pool: 0,
+            quota: false,
         }
     }
 }
@@ -414,7 +419,7 @@ impl Builder {
     }
 }
 
-fn sys_inode(mode_: u32, now: Ts) -> DiskInode {
+pub(crate) fn sys_inode(mode_: u32, now: Ts) -> DiskInode {
     DiskInode {
         mode: mode_,
         nlink: 1,
@@ -636,7 +641,7 @@ fn build(
         snaptab,
         root,
     };
-    sys_files(&mut b, now, &t, &ifile, &inomap, &amaps, &journals)?;
+    sys_files(&mut b, now, p.quota, &t, &ifile, &inomap, &amaps, &journals)?;
 
     // Metadata blocks.
     sys_blocks(&mut b, p, disks, &t, &inomap, &sys)?;
@@ -717,6 +722,7 @@ fn build(
 fn sys_files(
     b: &mut Builder,
     now: Ts,
+    quota: bool,
     t: &SysBlocks,
     ifile: &[Option<BlockPtr>],
     inomap: &[Option<BlockPtr>],
@@ -740,14 +746,19 @@ fn sys_files(
         b.file(ino, sys_inode(reg, now), &[Some(a)])?;
     }
     // Shadow inode files of the snapshot slots and the quota files start
-    // empty (§16.1, §16.3).
-    let empty = (0..u64::from(super::geo::MAX_SNAPS))
-        .map(|s| sysino::SNAP_BASE + s)
-        .chain([
+    // empty (§16.1, §16.3). Without quotas their records stay free.
+    let quota: &[u64] = if quota {
+        &[
             sysino::QUOTA_USER,
             sysino::QUOTA_GROUP,
             sysino::QUOTA_FILESET,
-        ]);
+        ]
+    } else {
+        &[]
+    };
+    let empty = (0..u64::from(super::geo::MAX_SNAPS))
+        .map(|s| sysino::SNAP_BASE + s)
+        .chain(quota.iter().copied());
     for ino in empty {
         b.file(ino, sys_inode(reg, now), &[])?;
     }

@@ -295,24 +295,29 @@ impl<'a> DirBlockRef<'a> {
         Ok(lo)
     }
 
-    /// Bytes still available for entries (after compaction).
-    /// Bytes the entries and their slots take (what a merge must fit).
-    pub fn used_bytes(&self) -> usize {
-        let used: usize = self
-            .iter()
-            .filter_map(Result::ok)
-            .map(|e| entry_size(e.name.len()) + 2)
-            .sum();
-        PHDR + used
+    /// Bytes of the entries (not their slots), from each slot's name
+    /// length only: no entry is decoded (a remove's merge check and a
+    /// full block's insert did, for every entry).
+    fn entry_bytes(&self) -> usize {
+        (0..self.count())
+            .filter_map(|i| {
+                let off = usize::from(rd16(self.p, PHDR + 2 * i).ok()?);
+                let nl = usize::from(*self.p.get(off + EHDR - 1)?);
+                Some(entry_size(nl))
+            })
+            .sum()
     }
 
+    /// Bytes the entries and their slots take (what a merge must fit).
+    pub fn used_bytes(&self) -> usize {
+        PHDR + 2 * self.count() + self.entry_bytes()
+    }
+
+    /// Bytes still available for entries (after compaction).
     pub fn free_bytes(&self) -> usize {
-        let used: usize = self
-            .iter()
-            .filter_map(Result::ok)
-            .map(|e| entry_size(e.name.len()))
-            .sum();
-        self.p.len().saturating_sub(PHDR + 2 * self.count() + used)
+        self.p
+            .len()
+            .saturating_sub(PHDR + 2 * self.count() + self.entry_bytes())
     }
 }
 

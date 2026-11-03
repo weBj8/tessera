@@ -220,6 +220,12 @@
 #define TESS_DIRF_OPEN 1
 
 /**
+ * `LOOKUP`: only the inode number (`attr.ino`); the requester checks the
+ * generation of the inode it has itself.
+ */
+#define TESS_DIRF_NAME 2
+
+/**
  * `RENAME`: the `RENAME_*` flags are shifted by this.
  */
 #define TESS_DIRF_RENAME_SHIFT 8
@@ -249,7 +255,8 @@
 
 /**
  * Reply: the inode left without links (`attr` of an unlink, `other` of a
- * rename) was freed by the metanode.
+ * rename) is freed by the metanode, so the requester's eviction leaves
+ * it. No longer set: the requester frees it (§9.8).
  */
 #define TESS_DIRR_FREED 16
 
@@ -1400,6 +1407,15 @@ uint64_t tess_fs_max_file_size(struct tess_fs *f);
 int32_t tess_fs_getattr(struct tess_fs *f, uint64_t ino, struct tess_attr *out);
 
 /**
+ * [`tess_fs_getattr`] of an inode about to be changed (not a snapshot's):
+ * its record unit is taken in XW at once.
+ *
+ * # Safety
+ * `f` must be live; `out` writable.
+ */
+int32_t tess_fs_getattr_for_change(struct tess_fs *f, uint64_t ino, struct tess_attr *out);
+
+/**
  * `-ENOENT` if `name` does not exist.
  *
  * # Safety
@@ -1412,6 +1428,24 @@ int32_t tess_fs_lookup(struct tess_fs *f,
                        struct tess_attr *out);
 
 /**
+ * [`tess_fs_lookup`] of the inode number alone (into `*out`), from the
+ * directory's blocks: no token on the inode's record. `-ENOENT` if `name`
+ * does not exist.
+ *
+ * # Safety
+ * `f` must be live; `name` readable for `len`; `out` writable.
+ */
+int32_t tess_fs_lookup_ino(struct tess_fs *f,
+                           uint64_t dir,
+                           const uint8_t *name,
+                           size_t len,
+                           uint64_t *out);
+
+/**
+ * Create `name` in `dir`. `for_node`: 0, or the node a directory
+ * metanode creates it for (§9.8): its inode comes from that node's
+ * inode regions, in a record unit of that node's files.
+ *
  * # Safety
  * `f` must be live; `name` readable for `len`; `out` writable.
  */
@@ -1423,6 +1457,7 @@ int32_t tess_fs_create(struct tess_fs *f,
                        uint32_t uid,
                        uint32_t gid,
                        uint64_t rdev,
+                       uint32_t for_node,
                        struct tess_ts now,
                        struct tess_attr *out);
 
@@ -1489,7 +1524,8 @@ int32_t tess_fs_link(struct tess_fs *f,
                      struct tess_attr *out);
 
 /**
- * Create a symbolic link `name` in `dir` to `target`.
+ * Create a symbolic link `name` in `dir` to `target`; `for_node` as
+ * for [`tess_fs_create`].
  *
  * # Safety
  * `f` must be live; `name`/`target` readable for their lengths; `out`
@@ -1503,6 +1539,7 @@ int32_t tess_fs_symlink(struct tess_fs *f,
                         size_t tlen,
                         uint32_t uid,
                         uint32_t gid,
+                        uint32_t for_node,
                         struct tess_ts now,
                         struct tess_attr *out);
 
@@ -2182,6 +2219,16 @@ void tess_fs_set_errors(struct tess_fs *f, uint8_t shutdown);
 uint8_t tess_fs_failed(struct tess_fs *f);
 
 /**
+ * Whether to start a commit now, its I/O without the mount lock
+ * ([`tess_fs_sync_begin`]): dirty metadata is half way to the threshold
+ * where operations commit themselves (under the lock).
+ *
+ * # Safety
+ * `f` must be live. Called with the mount lock held.
+ */
+bool tess_fs_commit_due(struct tess_fs *f);
+
+/**
  * The token the last operation needs ([`TESS_NEED_TOK`]); false if none.
  *
  * # Safety
@@ -2340,9 +2387,9 @@ void tess_fs_tok_granted_extra(struct tess_fs *f,
 /**
  * The keys creates of new inodes in this node's inode regions will
  * likely ask for next (`n` at most): for the free inodes after the last
- * one allocated, their record units and their open, object and range
- * tokens, in XW, skipping those cached.
- * Returns how many.
+ * one allocated, their record units and, with `files`, their open,
+ * object and range tokens, in XW, skipping those cached (see
+ * `Fs::next_inode_keys`). Returns how many.
  *
  * # Safety
  * `f` live; the three arrays writable for `n` elements.
@@ -2351,7 +2398,27 @@ uint32_t tess_fs_tok_prefetch(struct tess_fs *f,
                               uint32_t *key_type,
                               uint64_t *key_ino,
                               uint32_t *mode_out,
-                              uint32_t n);
+                              uint32_t n,
+                              bool files);
+
+/**
+ * The keys a node uses on the files a directory's metanode creates for
+ * it (§9.8), guessed for `ino` and the inodes after it: the metanode
+ * takes them in order from this node's inode regions, so the next
+ * shipped creates likely return `ino + 1`, `ino + 2`, ... Their open,
+ * object and range keys in XW (at most `n`), skipping those held here;
+ * extras are granted only where free, so a wrong guess costs nothing.
+ * Returns how many.
+ *
+ * # Safety
+ * `f` live; the three arrays writable for `n` elements.
+ */
+uint32_t tess_fs_tok_prefetch_shipped(struct tess_fs *f,
+                                      uint64_t ino,
+                                      uint32_t *key_type,
+                                      uint64_t *key_ino,
+                                      uint32_t *mode_out,
+                                      uint32_t n);
 
 /**
  * Start a revoke. Returns -1 to wait and retry (local users pin the
@@ -2423,6 +2490,16 @@ void tess_fs_tok_end_revoke(struct tess_fs *f,
                             uint64_t *seq);
 
 /**
+ * Whether giving up metadata token `key_type`/`ino`, held in XW, must
+ * first commit and checkpoint (`Fs::revoke_needs_commit`, §9.3): true
+ * unless no unit it covers is dirty and none is in this node's replay.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+bool tess_fs_revoke_needs_commit(struct tess_fs *f, uint32_t key_type, uint64_t ino);
+
+/**
  * Make replay of this node's journal a no-op (after a sync), before the
  * metadata token is given up.
  *
@@ -2478,6 +2555,17 @@ int32_t tess_fs_invalidate(struct tess_fs *f);
  * `f` and `n` must be live.
  */
 void tess_fs_tok_release_all(struct tess_fs *f, struct tess_node *n);
+
+/**
+ * Give back the tokens of inode record units this node freed every
+ * record of, those that need no commit first (`Fs::shed_ready`, §9.8).
+ * Needs both the mount's and the node's lock. Returns how many went;
+ * `wait` gets how many more go after a commit and checkpoint.
+ *
+ * # Safety
+ * `f` and `n` must be live; `wait` writable.
+ */
+uint32_t tess_fs_tok_shed(struct tess_fs *f, struct tess_node *n, uint32_t *wait);
 
 /**
  * Token server and file system id of the mount (`fs_id` writable for 16
@@ -2620,6 +2708,15 @@ int32_t tess_fs_setxattr(struct tess_fs *f,
                          bool has_value,
                          uint32_t flags,
                          struct tess_ts now);
+
+/**
+ * Mode (`TESS_MODE_*`) this node holds the record unit of inode `ino`
+ * in: whether reading the inode here takes the token from another node.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint32_t tess_fs_rec_mode(struct tess_fs *f, uint64_t ino);
 
 /**
  * Inodes whose records share record unit `unit` (the `TESS_KEY_INOREC`

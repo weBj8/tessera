@@ -856,6 +856,32 @@ static int range_get_bytes(struct inode *inode, u32 mode, u64 start, u64 end)
 	return err;
 }
 
+/*
+ * Attributes for stat (§9.2): the whole file's range token in RO first, so
+ * that a node holding bytes of it in XW writes them back and publishes its
+ * size and times (its revoke) before they are read. Held already (this
+ * node read, wrote or created the file and nobody wrote since), it costs
+ * nothing; otherwise a token request, and each writer's revoke.
+ */
+int tess_refresh_sized(struct inode *inode)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	struct tess_brange added;
+	int err;
+
+	if (!S_ISREG(inode->i_mode) || tess_is_snap_ino(inode->i_ino))
+		return tess_refresh(inode);
+	err = tess_range_tok_get(s, inode->i_ino, TESS_MODE_RO, 0, U64_MAX,
+				 &added);
+	if (err)
+		return err;
+	err = tess_refresh(inode);
+	if (!err)
+		WRITE_ONCE(TESS_I(inode)->size_fresh, true);
+	tess_range_tok_put(s, inode->i_ino, TESS_MODE_RO, 0, U64_MAX);
+	return err;
+}
+
 /* The whole file's range token. */
 static int range_get(struct inode *inode, u32 mode)
 {
@@ -1160,6 +1186,10 @@ static ssize_t tess_write_space(struct inode *inode, loff_t pos, size_t len)
 	    (u64)atomic64_read(&s->free_est) < low) {
 		struct tess_statfs st;
 
+		/* Low on space: the inodes unlinked so far are freed first
+		 * (tess_reap waits for a pause in the unlinks). */
+		if ((u64)atomic64_read(&s->free_est) < low)
+			tess_reap_flush(s);
 		tess_lock(s);
 		err = tess_fs_statfs(s->fs, &st);
 		tess_unlock(s);
@@ -1794,8 +1824,10 @@ static long tess_fallocate(struct file *file, int mode, loff_t off,
 		/*
 		 * More than the free space plus what the file already has:
 		 * ENOSPC now instead of after allocating (and then freeing)
-		 * everything that is free.
+		 * everything that is free. Inodes unlinked so far are
+		 * freed first (tess_reap waits for a pause in the unlinks).
 		 */
+		tess_reap_flush(s);
 		tess_lock(s);
 		err = tess_fs_statfs(s->fs, &st);
 		tess_unlock(s);
@@ -2000,6 +2032,11 @@ static int tess_file_open(struct inode *inode, struct file *file)
 	}
 	file->private_data = tf;
 	atomic_inc(&TESS_I(inode)->opens);
+	/* Open while its unlink ran elsewhere: its last close here frees
+	 * it, not the metanode (tess_mark_freed). */
+	smp_mb__after_atomic();
+	if (READ_ONCE(TESS_I(inode)->freed))
+		WRITE_ONCE(TESS_I(inode)->freed, false);
 	return 0;
 }
 
@@ -2007,16 +2044,25 @@ static int tess_file_open(struct inode *inode, struct file *file)
  * The last close on this node of a file unlinked elsewhere: drop the
  * stale link count, so the dentry goes (tess_dops.d_delete) and
  * evict_inode frees the file unless another node still has it open.
+ * Unlinked elsewhere, a node tried to free it, asking for its Open token
+ * in XW while it was open here (tess_flock_revoke noted it): only then is
+ * the link count read again, not at every close (each read would take
+ * the inode record back from the node that created the file, §9.8).
  */
 static int tess_file_release(struct inode *inode, struct file *file)
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
+	bool wanted = false;
 
+	/* Asked for while pinned, it was noted before the answer; asked for
+	 * after the last unpin, the asking node frees it itself. */
 	tess_tok_put(s, TESS_KEY_OPEN, inode->i_ino);
+	if (atomic_dec_and_test(&TESS_I(inode)->opens))
+		wanted = xa_erase(&s->open_wanted, inode->i_ino) != NULL;
 	kfree(file->private_data);
 	file->private_data = NULL;
-	if (atomic_dec_and_test(&TESS_I(inode)->opens) && inode->i_nlink &&
-	    !READ_ONCE(s->expelled) && tess_refresh(inode) == -ESTALE)
+	if (wanted && inode->i_nlink && !READ_ONCE(s->expelled) &&
+	    tess_refresh(inode) == -ESTALE)
 		clear_nlink(inode);
 	return 0;
 }

@@ -244,6 +244,11 @@ enum FsCmd {
         /// small test file systems.
         #[arg(long, value_parser = parse_size)]
         size: Option<u64>,
+        /// Keep quotas (§16.3, GPFS `-Q yes`). Off by default: every
+        /// create and allocation charges per-user, -group and -fileset
+        /// ledgers otherwise. `tess-tools quota on` turns them on later.
+        #[arg(long)]
+        quota: bool,
         /// Copies of each data block of new files (1 to 3, GPFS `-r`),
         /// each on a disk of another failure group (§12).
         #[arg(long, default_value_t = 1)]
@@ -950,6 +955,7 @@ fn run(cli: Cli) -> Res {
             token_server,
             force,
             size,
+            quota,
             copies,
             max_copies,
             meta_copies,
@@ -1061,6 +1067,7 @@ fn run(cli: Cli) -> Res {
                     .pool_id(f.default_pool.as_deref().unwrap_or("system"))
                     .ok_or("unknown default pool")?,
                 max_disk_bytes: size.unwrap_or(0),
+                quota,
             };
             Module::open()?.mkfs(&req)?;
             api.update(|c| Ok(c.add_fs(f.clone())?))?;

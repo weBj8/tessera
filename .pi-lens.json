@@ -6,5 +6,12 @@
     "no-stdlib-name-as-id": {
       "ignorePaths": ["kernel/**"]
     }
-  }
+  },
+  "lsp": {
+    "disabledServers": ["cpp"]
+  },
+  "dispatch": {
+    "disabledRunners": ["cpp-check"]
+  },
+  "ignore": ["**/*.c", "**/*.h", "**/*.cc", "**/*.cpp", "**/*.hpp"]
 }

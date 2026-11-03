@@ -43,6 +43,7 @@ pub struct Cursor {
     next_disk: usize,
     hint: BTreeMap<(u32, u32), u64>,
     ino_hint: BTreeMap<u32, u64>,
+    ino_unit: BTreeMap<u32, u64>,
 }
 
 #[derive(Debug, Default)]
@@ -57,6 +58,16 @@ pub struct AllocState {
     hint: BTreeMap<(u32, u32), u64>,
     /// Next inode to try per inode region (the search wraps around).
     pub ino_hint: BTreeMap<u32, u64>,
+    /// Per node the inodes are for (by its position, see
+    /// [`region_order`]): the next inode of the record unit last given to
+    /// it. A unit holds the records of one node's files only, so no
+    /// node's stat or unlink takes the record token from a node working
+    /// on another file of the unit.
+    pub ino_unit: BTreeMap<u32, u64>,
+    /// This node's position among the `n_nodes` configured nodes (its
+    /// log slot).
+    pub node_pos: u32,
+    pub n_nodes: u32,
     /// `(disk, block)` freed since the last durable journal commit.
     quarantine: BTreeSet<(u32, u64)>,
     /// Blocks freed by a commit whose I/O runs on
@@ -335,19 +346,14 @@ pub struct SegWait {
 }
 
 impl AllocState {
-    /// Region preference for `node` among `n_nodes`: regions `r` with
-    /// `r % n_nodes == node_pos` first, then the others.
+    /// Region preference for `node` among `n_nodes` (see
+    /// [`region_order`]).
     pub fn new(n_regions: u32, n_ino_regions: u32, node_pos: u32, n_nodes: u32) -> Self {
-        let order = |n: u32| {
-            let n_nodes = n_nodes.max(1);
-            let (mut own, mut other): (Vec<u32>, Vec<u32>) =
-                (0..n).partition(|r| r % n_nodes == node_pos % n_nodes);
-            own.append(&mut other);
-            own
-        };
         Self {
-            regions: order(n_regions),
-            ino_regions: order(n_ino_regions),
+            regions: region_order(n_regions, node_pos, n_nodes),
+            ino_regions: region_order(n_ino_regions, node_pos, n_nodes),
+            node_pos,
+            n_nodes,
             ..Self::default()
         }
     }
@@ -360,6 +366,7 @@ impl AllocState {
             next_disk: self.next_disk,
             hint: self.hint.clone(),
             ino_hint: self.ino_hint.clone(),
+            ino_unit: self.ino_unit.clone(),
         }
     }
 
@@ -368,6 +375,7 @@ impl AllocState {
         self.next_disk = c.next_disk;
         self.hint = c.hint;
         self.ino_hint = c.ino_hint;
+        self.ino_unit = c.ino_unit;
     }
 
     /// An operation was applied: the segments and inode regions it changed
@@ -767,79 +775,119 @@ impl Ctx<'_> {
         ))
     }
 
-    /// The inodes `alloc_ino` would hand out next (`n` at most), from the
-    /// cached inode maps only: the record unit keys of a create's likely
-    /// future, for token prefetch. Empty when nothing is cached.
-    pub fn next_inodes(&mut self, n: usize) -> Vec<u64> {
+    /// The inodes `alloc_ino(for_slot)` would hand out next (`n` at
+    /// most), from the cached inode maps only: the record unit keys of a
+    /// create's likely future, for token prefetch. Empty when nothing is
+    /// cached.
+    pub fn next_inodes(&mut self, n: usize, for_slot: Option<u16>) -> Vec<u64> {
         let mut out = Vec::new();
-        let per_unit = (self.geo.sub_size() / self.geo.inode_size as u64).max(1);
-        let first_user = sysino::FIRST_USER.div_ceil(per_unit) * per_unit;
-        for i in 0..self.alloc.ino_regions.len() {
-            let Some(&r) = self.alloc.ino_regions.get(i) else {
-                break;
-            };
+        let per_unit = self.ino_per_unit();
+        let pos = for_slot.map_or(self.alloc.node_pos, u32::from);
+        let regions = if pos == self.alloc.node_pos {
+            self.alloc.ino_regions.clone()
+        } else {
+            region_order(self.geo.n_ino_regions, pos, self.alloc.n_nodes)
+        };
+        for r in regions {
             let Ok((a, exp)) = self.ino_map(r) else { break };
-            let base = (u64::from(r) * u64::from(INOS_PER_REGION)).max(first_user);
-            let hint = self
-                .alloc
-                .ino_hint
-                .get(&r)
-                .copied()
-                .unwrap_or(base)
-                .max(base);
             // Only what is cached: this is a guess, it must not read.
             let Ok(loc) = self.loc(a.addr[0]) else { break };
             if !self.cache.contains(loc) {
                 break;
             }
+            let (_, hint) = self.ino_cursor(r);
+            let rest = self.alloc.ino_unit.get(&pos).copied();
             let Ok(pl) = self.block(&a, &exp) else { break };
             let Ok(map) = InoMapRef::open(pl) else { break };
+            if let Some(ino) = rest
+                && !ino.is_multiple_of(per_unit)
+                && map.state(ino) == Some(InoState::Free)
+            {
+                out.push(ino);
+            }
             let mut from = hint;
             while out.len() < n {
-                match map.find_free(from) {
-                    Some(ino) => {
-                        out.push(ino);
-                        from = ino + 1;
+                match free_unit(&map, from, per_unit) {
+                    Some(u) => {
+                        out.extend((u..u + per_unit).take(n - out.len()));
+                        from = u + per_unit;
                     }
                     None => break,
                 }
             }
-            if out.len() >= n || !out.is_empty() {
+            if !out.is_empty() {
                 break;
             }
         }
         out
     }
 
-    /// Allocate an inode number.
-    pub fn alloc_ino(&mut self) -> Result<u64, FsError> {
-        for i in 0..self.alloc.ino_regions.len() {
-            let r = *self.alloc.ino_regions.get(i).ok_or(FsError::Corrupt)?;
-            let (a, exp) = self.ino_map(r)?;
-            // User inodes never share a record unit with system inodes:
-            // every node reads those, so a shared unit would bounce
-            // between nodes on every change of the user inode.
-            let per_unit = (self.geo.sub_size() / self.geo.inode_size as u64).max(1);
-            let first_user = sysino::FIRST_USER.div_ceil(per_unit) * per_unit;
-            let base = (u64::from(r) * u64::from(INOS_PER_REGION)).max(first_user);
-            // Start after the last inode this node took here (the map is
-            // filled in order); wrap around for inodes freed meanwhile.
-            let hint = self
-                .alloc
-                .ino_hint
-                .get(&r)
-                .copied()
-                .unwrap_or(base)
-                .max(base);
-            let map = InoMapRef::open(self.block(&a, &exp)?)?;
-            // A full region is skipped without scanning it.
-            if map.n_used() >= map.n_inodes() {
-                continue;
-            }
-            let found = map
-                .find_free(hint)
-                .or_else(|| map.find_free(base).filter(|i| *i < hint));
-            if let Some(ino) = found {
+    /// Inode records per record unit (the unit of `InodeRec` tokens).
+    fn ino_per_unit(&self) -> u64 {
+        (self.geo.sub_size() / self.geo.inode_size as u64).max(1)
+    }
+
+    /// First user inode of region `r` and where its search starts.
+    fn ino_cursor(&self, r: u32) -> (u64, u64) {
+        let per_unit = self.ino_per_unit();
+        // User inodes never share a record unit with system inodes:
+        // every node reads those, so a shared unit would bounce between
+        // nodes on every change of the user inode.
+        let first_user = sysino::FIRST_USER.div_ceil(per_unit) * per_unit;
+        let base = (u64::from(r) * u64::from(INOS_PER_REGION)).max(first_user);
+        // Start after the last unit taken here (the map is filled in
+        // order); wrap around for inodes freed meanwhile.
+        let hint = self
+            .alloc
+            .ino_hint
+            .get(&r)
+            .copied()
+            .unwrap_or(base)
+            .max(base);
+        (base, hint)
+    }
+
+    /// Allocate an inode number for the node in log slot `for_slot`
+    /// (`None`: this node; else the node a directory metanode creates it
+    /// for, §9.8), from that node's inode regions first, as it would
+    /// itself: unlinking and freeing its files then change its own
+    /// regions' maps, not the metanode's. It goes in the record unit last
+    /// given to that node while that has room, else in a unit no inode is
+    /// used in; only a map without such a unit gives any free inode.
+    pub fn alloc_ino(&mut self, for_slot: Option<u16>) -> Result<u64, FsError> {
+        let per_unit = self.ino_per_unit();
+        let pos = for_slot.map_or(self.alloc.node_pos, u32::from);
+        let regions = if pos == self.alloc.node_pos {
+            self.alloc.ino_regions.clone()
+        } else {
+            region_order(self.geo.n_ino_regions, pos, self.alloc.n_nodes)
+        };
+        let rest = self
+            .alloc
+            .ino_unit
+            .get(&pos)
+            .copied()
+            .filter(|i| !i.is_multiple_of(per_unit));
+        for whole in [true, false] {
+            for &r in &regions {
+                let (a, exp) = self.ino_map(r)?;
+                let (base, hint) = self.ino_cursor(r);
+                let map = InoMapRef::open(self.block(&a, &exp)?)?;
+                // A full region is skipped without scanning it.
+                if map.n_used() >= map.n_inodes() {
+                    continue;
+                }
+                let found = if whole {
+                    rest.filter(|i| map.state(*i) == Some(InoState::Free))
+                        .or_else(|| {
+                            free_unit(&map, hint, per_unit)
+                                .or_else(|| free_unit(&map, base, per_unit).filter(|i| *i < hint))
+                        })
+                } else {
+                    map.find_free(hint)
+                        .or_else(|| map.find_free(base).filter(|i| *i < hint))
+                };
+                let Some(ino) = found else { continue };
                 let used = self.block_mut(&a, &exp, |pl| {
                     let mut m = InoMap::new(pl)?;
                     m.set(ino, InoState::Used)?;
@@ -848,7 +896,11 @@ impl Ctx<'_> {
                 let x = self.tx.x();
                 x.ino_used.push((r, used));
                 x.ino_delta += 1;
-                self.alloc.ino_hint.insert(r, ino + 1);
+                let next_unit = (ino / per_unit + 1) * per_unit;
+                if next_unit > hint {
+                    self.alloc.ino_hint.insert(r, next_unit);
+                }
+                self.alloc.ino_unit.insert(pos, ino + 1);
                 return Ok(ino);
             }
         }
@@ -1074,7 +1126,9 @@ impl Ctx<'_> {
         };
         let r = self.geo.ino_region(ino)?;
         let (a, exp) = self.ino_map(r)?;
-        if InoMapRef::new(self.block(&a, &exp)?)?.state(ino) == Some(want) {
+        // Header checked only (InoMapRef::open): a full check counts
+        // every state of the region, too much for every unlink.
+        if InoMapRef::open(self.block(&a, &exp)?)?.state(ino) == Some(want) {
             return Ok(());
         }
         self.set_ino_state(ino, want)
@@ -1085,5 +1139,29 @@ impl Ctx<'_> {
         let r = self.geo.ino_region(ino)?;
         let (a, exp) = self.ino_map(r)?;
         self.block_mut(&a, &exp, |pl| Ok(InoMap::new(pl)?.set(ino, st)?))
+    }
+}
+
+/// Region preference of the node at position `node_pos` among `n_nodes`:
+/// regions `r` with `r % n_nodes == node_pos` first, then the others.
+pub fn region_order(n: u32, node_pos: u32, n_nodes: u32) -> Vec<u32> {
+    let n_nodes = n_nodes.max(1);
+    let (mut own, mut other): (Vec<u32>, Vec<u32>) =
+        (0..n).partition(|r| r % n_nodes == node_pos % n_nodes);
+    own.append(&mut other);
+    own
+}
+
+/// First inode at or after `from` starting a record unit (`per_unit`
+/// inodes, aligned) whose inodes are all free.
+fn free_unit(map: &InoMapRef<'_>, from: u64, per_unit: u64) -> Option<u64> {
+    let mut from = from;
+    loop {
+        let i = map.find_free(from)?;
+        let u = i / per_unit * per_unit;
+        if u == i && (u..u + per_unit).all(|j| map.state(j) == Some(InoState::Free)) {
+            return Some(u);
+        }
+        from = u + per_unit;
     }
 }

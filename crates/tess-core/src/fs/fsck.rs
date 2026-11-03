@@ -91,8 +91,14 @@ pub struct Memo {
     used: BTreeMap<(u32, u32), Vec<u64>>,
     /// The step the last round stopped in (progress reports).
     step: u8,
+    /// Whether the file system keeps quotas (§16.3), read once: later
+    /// reads evict the quota file's record.
+    quota_on: Option<bool>,
     /// Recorded quota usage per kind, as read.
     quota: [Option<BTreeMap<u32, (u64, u64)>>; 3],
+    /// Ledger blocks per kind and what each charged, read a block at a
+    /// time: every ledger of many owners does not fit in the cache.
+    ledgers: [LedgerRead; 3],
     /// The outcome of steps 1 to 3 (inodes, namespace, link counts) once
     /// every read they need was done: later rounds (the block maps take
     /// many) start at step 4 instead of redoing them (most of fsck's time
@@ -102,6 +108,13 @@ pub struct Memo {
     /// maps): the quota recount after it reads ledgers over several
     /// rounds, each of which rebuilt every reference.
     after4: Option<(Report, Vec<Fix>)>,
+}
+
+/// The ledgers of one quota kind, as read so far by a check.
+#[derive(Debug, Default)]
+struct LedgerRead {
+    blocks: Option<Vec<u64>>,
+    usage: BTreeMap<u64, Vec<(u32, u64, u64)>>,
 }
 
 /// Collects misses: a check reads a lot, so instead of failing at the
@@ -336,6 +349,10 @@ impl Fs {
             // them.
             let mut owners: Vec<u64> = inos.keys().copied().collect();
             owners.extend(sys_files(&geo));
+            // Without quotas (§16.3) the quota files' records are free.
+            if !self.fsck_quota_on(memo)? {
+                owners.retain(|i| !QUOTA_FILES.contains(i));
+            }
             'owners: for &ino in &owners {
                 if memo.refs.contains_key(&ino) {
                     continue;
@@ -456,8 +473,15 @@ impl Fs {
             memo.after4 = Some((r.clone(), fixes.clone()));
         }
         // 5. Quota usage (§16.3 `tess quota check`): recount per owner.
-        let [bad_users, bad_groups, bad_fsets] =
-            self.check_quota_usage(&inos, &geo, &mut r, &mut memo.quota)?;
+        let quota = self.fsck_quota_on(memo)?;
+        let [bad_users, bad_groups, bad_fsets] = self.check_quota_usage(
+            quota,
+            &inos,
+            &geo,
+            &mut r,
+            &mut memo.quota,
+            &mut memo.ledgers,
+        )?;
         // 6. Repairs, each its own transaction.
         if repair {
             r.repaired += self.apply_fixes(fixes, &geo)?;
@@ -558,6 +582,13 @@ impl Fs {
     }
 }
 
+/// The quota files, present only with quotas on (§16.3).
+const QUOTA_FILES: [u64; 3] = [
+    sysino::QUOTA_USER,
+    sysino::QUOTA_GROUP,
+    sysino::QUOTA_FILESET,
+];
+
 /// System files whose blocks are referenced through their block maps.
 fn sys_files(geo: &super::geo::Geometry) -> Vec<u64> {
     let mut v = alloc::vec![
@@ -566,12 +597,10 @@ fn sys_files(geo: &super::geo::Geometry) -> Vec<u64> {
         sysino::POOLTAB,
         sysino::JNLTAB,
         sysino::FSETTAB,
-        sysino::QUOTA_USER,
-        sysino::QUOTA_GROUP,
-        sysino::QUOTA_FILESET,
         sysino::SNAPTAB,
         sysino::INO_ALLOC,
     ];
+    v.extend(QUOTA_FILES);
     v.extend((0..u64::from(super::geo::MAX_SNAPS)).map(|s| sysino::SNAP_BASE + s));
     v.extend(geo.pool_ids().map(|p| sysino::ALLOC_MAP + u64::from(p)));
     v.extend((0..u64::from(geo.log_slots)).map(|s| sysino::JOURNAL_BASE + s));
@@ -636,18 +665,70 @@ impl Fs {
 }
 
 impl Fs {
+    /// Usage per id of quota kind `k` as its ledgers record it, summed
+    /// over every slot: `Need` until every ledger block was read, each
+    /// kept in `lr` once read.
+    fn recorded_usage(
+        &mut self,
+        k: u8,
+        lr: &mut LedgerRead,
+    ) -> Result<BTreeMap<u32, (u64, u64)>, FsError> {
+        let blocks = match &lr.blocks {
+            Some(b) => b.clone(),
+            None => lr.blocks.insert(self.ledger_blocks(k)?).clone(),
+        };
+        let mut need = Need(false);
+        for lb in blocks {
+            if lr.usage.contains_key(&lb) {
+                continue;
+            }
+            if need.0 && self.reads_backlog_full() {
+                break;
+            }
+            if let Some(v) = need.take(self.ledger_block_usage(k, lb))? {
+                lr.usage.insert(lb, v);
+            }
+        }
+        need.check()?;
+        let mut m: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+        for &(id, b, i) in lr.usage.values().flatten() {
+            let e = m.entry(id).or_default();
+            e.0 = e.0.wrapping_add(b);
+            e.1 = e.1.wrapping_add(i);
+        }
+        // Changes of this mount not folded into its ledger yet.
+        for (&(_, id), d) in self.cache.qpending.range((k, 0)..=(k, u32::MAX)) {
+            let e = m.entry(id).or_default();
+            e.0 = e.0.wrapping_add_signed(d.bytes);
+            e.1 = e.1.wrapping_add_signed(d.inodes);
+        }
+        m.retain(|_, u| *u != (0, 0));
+        Ok(m)
+    }
+
+    /// Whether the file system keeps quotas, as first read by this check.
+    fn fsck_quota_on(&mut self, memo: &mut Memo) -> Result<bool, FsError> {
+        if let Some(q) = memo.quota_on {
+            return Ok(q);
+        }
+        let q = self.run(|c| c.quota_on())?;
+        memo.quota_on = Some(q);
+        Ok(q)
+    }
+
     /// Step 5 of the check: recount quota usage per user, group and
     /// fileset and compare it with the ledgers; which kinds differ. Out of
     /// line: keeps `fsck_pass` small.
     #[inline(never)]
     fn check_quota_usage(
         &mut self,
+        quota: bool,
         inos: &BTreeMap<u64, Ino>,
         geo: &super::geo::Geometry,
         r: &mut Report,
         seen: &mut [Option<BTreeMap<u32, (u64, u64)>>; 3],
+        ledgers: &mut [LedgerRead; 3],
     ) -> Result<[bool; 3], FsError> {
-        let quota = self.run(|c| Ok(c.inode(sysino::QUOTA_USER).is_ok()))?;
         let mut maps: [BTreeMap<u32, (u64, u64)>; 3] = Default::default();
         let sub = geo.sub_size();
         for (&ino, i) in inos {
@@ -664,10 +745,15 @@ impl Fs {
         if !quota {
             return Ok(bad);
         }
-        for (((k, want), b), seen) in (0u8..).zip(maps.iter()).zip(bad.iter_mut()).zip(seen) {
+        for ((((k, want), b), seen), lr) in (0u8..)
+            .zip(maps.iter())
+            .zip(bad.iter_mut())
+            .zip(seen)
+            .zip(ledgers.iter_mut())
+        {
             let have = match seen {
                 Some(h) => h.clone(),
-                None => seen.insert(self.recorded_usage(k)?).clone(),
+                None => seen.insert(self.recorded_usage(k, lr)?).clone(),
             };
             if have != *want {
                 let n = want

@@ -407,7 +407,9 @@ static int tokent_cmp(const struct tess_tokent *e, u32 key_type, u64 ino)
 /*
  * Acquire a token from the token server; mount locked, dropped meanwhile.
  * An inode record unit comes with those of the next free inodes of this
- * node's regions (creates ask for one per new inode, a round trip each).
+ * node's regions (creates ask for one per new inode, a round trip each),
+ * and the keys of those files, except on a metanode running another
+ * node's operation (§9.8): that node uses the file.
  */
 static int tok_fetch(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 {
@@ -420,7 +422,8 @@ static int tok_fetch(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 		x = kmalloc(sizeof(*x), GFP_NOFS);
 		if (x)
 			x->n = tess_fs_tok_prefetch(s->fs, x->type, x->ino,
-						    x->mode, TESS_TOK_PREFETCH);
+						    x->mode, TESS_TOK_PREFETCH,
+						    !tess_dir_serving());
 	}
 	tok_inflight_begin(s);
 	tess_unlock(s);
@@ -438,6 +441,40 @@ static int tok_fetch(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 		tess_fs_tok_granted(s->fs, key_type, ino, got, seq,
 				    tess_now_ms());
 	tok_inflight_end(s);
+	return err;
+}
+
+/*
+ * One request for file `ino`'s Open token (tess_pin_held; mount unlocked,
+ * the caller installs the grant). The first open of a file its metanode
+ * just made for this node (§9.8) asks with it for the keys of that file
+ * and of the next ones (tess_fs_tok_prefetch_shipped), installed here:
+ * the next shipped creates, their stat and unlink find them held, as
+ * after a create here.
+ */
+int tess_tok_open_once(struct tess_sb *s, u64 ino, u32 mode, u32 *got,
+		       u64 *seq)
+{
+	struct tess_tok_extra *x = NULL;
+	int err;
+
+	if (ino == READ_ONCE(s->ship_ino))
+		x = kmalloc(sizeof(*x), GFP_NOFS);
+	if (!x)
+		return tess_tok_acquire_once(0, s->fs_id, TESS_KEY_OPEN, ino,
+					     mode, NULL, got, seq, NULL);
+	tess_lock(s);
+	x->n = tess_fs_tok_prefetch_shipped(s->fs, ino, x->type, x->ino,
+					    x->mode, TESS_TOK_PREFETCH);
+	tok_inflight_begin(s);
+	tess_unlock(s);
+	err = tess_tok_acquire_with_once(0, s->fs_id, TESS_KEY_OPEN, ino, mode,
+					 x, got, seq);
+	tess_lock(s);
+	tok_install_extras(s, x);
+	tok_inflight_end(s);
+	tess_unlock(s);
+	kfree(x);
 	return err;
 }
 
@@ -752,8 +789,14 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 		 * never reverts their changes. Ending the revoke drops the
 		 * units of the key from the cache. */
 		/* The barrier's next holder may change anything: every
-		 * holder commits and checkpoints (§18.2). */
-		if (held == TESS_MODE_XW ||
+		 * holder commits and checkpoints (§18.2). Another key only
+		 * when its units are dirty or in our journal's replay: a
+		 * clean one (a file's record the metanode made, read by
+		 * the node using the file) goes at once. */
+		if ((held == TESS_MODE_XW &&
+		     (q->key_type == TESS_KEY_META ||
+		      tess_fs_revoke_needs_commit(s->fs, q->key_type,
+						  q->key_ino))) ||
 		    (q->key_type == TESS_KEY_META && held != TESS_MODE_NL)) {
 			tess_revoke_at(q, "committing the journal");
 			err = TESS_RUN(s, tess_fs_sync(s->fs));
@@ -761,14 +804,20 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 			if (!err)
 				err = TESS_RUN(s, tess_fs_checkpoint(s->fs));
 		}
-		/* Cached names, attributes and ACLs are checked again. */
+		/* Cached ACLs are dropped, and names looked up again when
+		 * directory blocks went (InodeObj): a name and the inode it
+		 * names change only with them. Not for an inode record:
+		 * attributes are read again under it (tess_refresh), and a
+		 * directory's metanode changes its record with every
+		 * operation (§9.8), so each loss would look every name up
+		 * again and take the record back. */
 		if (keep == TESS_MODE_NL && held != TESS_MODE_NL &&
 		    (q->key_type == TESS_KEY_INOOBJ ||
-		     q->key_type == TESS_KEY_INOREC)) {
-			atomic_long_inc(&s->meta_gen);
-			/* After unlocking: a last iput evicts, which locks. */
+		     q->key_type == TESS_KEY_INOREC))
+			/* After unlocking (a last iput evicts, which locks)
+			 * and before answering: nobody changes the blocks
+			 * until then. */
 			forget = true;
-		}
 	} else {
 		struct inode *inode;
 		u64 ino = q->key_ino;
@@ -790,8 +839,13 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 				 * once: sync_inode_metadata would wait for
 				 * a writeback of the inode under way, all of
 				 * the file's other ranges, which the bytes
-				 * given up do not need. */
-				if (!err) {
+				 * given up do not need. A clean inode, not
+				 * being written back, has nothing to publish:
+				 * writing it would take its record back from
+				 * the node that has it (a directory's
+				 * metanode that made the file, §9.8). */
+				if (!err && (inode_state_read_once(inode) &
+					     (I_DIRTY_ALL | I_SYNC))) {
 					struct writeback_control wbc = {
 						.sync_mode = WB_SYNC_ALL,
 					};
@@ -845,6 +899,8 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 	/* Operations waiting for the token go on (to ask for it again). */
 	tok_event(s);
 	tess_unlock(s);
+	if (forget && q->key_type == TESS_KEY_INOOBJ)
+		tess_dir_names_gone(s, q->key_ino);
 	if (forget)
 		tess_forget_acls(s, q->key_type, q->key_ino);
 	*kept = keep;
@@ -852,10 +908,24 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 
 /* ---- dentries --------------------------------------------------------- */
 
+/* The names of directory `dir` may have changed (its dentries are looked
+ * up again): no-op unless its inode is cached, as are those of its
+ * dentries. */
+void tess_dir_names_gone(struct tess_sb *s, u64 dir)
+{
+	struct inode *inode = ilookup5(s->sb, dir, test_ino, &dir);
+
+	if (inode) {
+		atomic_long_inc(&TESS_I(inode)->dgen);
+		iput(inode);
+	}
+}
+
 /*
- * A dentry stays valid until this node loses a token on directory blocks
- * or inode records (`meta_gen` moves on); then the name is looked up again
- * under fresh tokens.
+ * A dentry stays valid until this node loses the token on its directory's
+ * blocks (InodeObj{dir}) or, as the directory's metanode, runs another
+ * node's change there (§9.8): the directory's dgen moves on, and the name
+ * is looked up again under fresh tokens. Other directories' dentries stay.
  */
 static int tess_d_revalidate(struct inode *dir, const struct qstr *name,
 			     struct dentry *d, unsigned int flags)
@@ -870,21 +940,36 @@ static int tess_d_revalidate(struct inode *dir, const struct qstr *name,
 
 	if (tess_is_snapdir(dir, d))
 		return 1;
-	if (READ_ONCE(d->d_time) == (unsigned long)atomic_long_read(&s->meta_gen))
+	if (READ_ONCE(d->d_time) == tess_dentry_gen(dir))
 		return 1;
 	if (flags & LOOKUP_RCU)
 		return -ECHILD;
 	if (tess_is_snapdir_ino(dir->i_ino))
 		return tess_snapdir_revalidate(dir, name, d);
-	/* The directory's metanode looks the name up (§9.8). */
+	/* The directory's metanode looks the name up (§9.8). When this
+	 * node holds the token on the inode's record, the inode number
+	 * alone: its generation is checked here, under that token, as the
+	 * metanode reading the record would take it from this node (the
+	 * one that made a directory through the metanode and now fills it,
+	 * for every create while the dentry is revalidated through the
+	 * metanode). Otherwise the metanode reads the record (it often
+	 * holds it: it made the file) and this node takes no token. */
 	node = tess_dir_gate(s, dir, TESS_MODE_RO);
 	if (node) {
 		struct tess_dirop *op = tess_dirop_new(dir, TESS_DIROP_LOOKUP,
 						       name);
 		struct tess_dir_reply r;
+		bool by_ino;
 
 		if (!op)
 			return -ENOMEM;
+		inode = d_inode(d);
+		tess_lock(s);
+		by_ino = !inode ||
+			 tess_fs_rec_mode(s->fs, inode->i_ino) >= TESS_MODE_RO;
+		tess_unlock(s);
+		if (by_ino)
+			op->flags = TESS_DIRF_NAME;
 		err = tess_dir_ship(s, node, op, &r);
 		kfree(op);
 		if (err > 0) {
@@ -893,10 +978,19 @@ static int tess_d_revalidate(struct inode *dir, const struct qstr *name,
 				return !inode;
 			if (r.err)
 				return r.err;
-			if (!inode || inode->i_ino != r.attr.ino ||
-			    inode->i_generation != r.attr.generation)
+			if (!inode || inode->i_ino != r.attr.ino)
 				return 0;
-			tess_inode_set_attr(inode, &r.attr);
+			if (!by_ino) {
+				if (inode->i_generation != r.attr.generation)
+					return 0;
+				tess_inode_set_attr(inode, &r.attr);
+			} else {
+				err = tess_refresh(inode);
+				if (err == -ENOENT || err == -ESTALE)
+					return 0;
+				if (err)
+					return err;
+			}
 			WRITE_ONCE(d->d_time, TESS_DENTRY_SHIPPED);
 			return 1;
 		}
@@ -906,7 +1000,7 @@ static int tess_d_revalidate(struct inode *dir, const struct qstr *name,
 	err = tess_meta_begin(s, TESS_MODE_RO);
 	if (err)
 		return err;
-	gen = atomic_long_read(&s->meta_gen);
+	gen = tess_dentry_gen(dir);
 	err = TESS_RUN(s, tess_fs_lookup(s->fs, dir->i_ino, name->name,
 					 name->len, &a));
 	tess_meta_end(s);

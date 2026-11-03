@@ -319,12 +319,16 @@ fn message_invariants() {
             now: tess_format::inode::Ts { sec: 3, nsec: 4 },
         }))
     };
-    let ok = dirop(dir_op::CREATE, dir_flags::OPEN, b"f");
-    assert_eq!(inv(&ok), Ok(ok.clone()));
+    for ok in [
+        dirop(dir_op::CREATE, dir_flags::OPEN, b"f"),
+        dirop(dir_op::LOOKUP, dir_flags::NAME, b"f"),
+    ] {
+        assert_eq!(inv(&ok), Ok(ok.clone()));
+    }
     for bad in [
         dirop(0, 0, b"f"),
         dirop(dir_op::MAX + 1, 0, b"f"),
-        dirop(dir_op::CREATE, 1 << 1, b"f"),
+        dirop(dir_op::CREATE, 1 << 2, b"f"),
         dirop(dir_op::CREATE, 0, b"a/b"),
         dirop(dir_op::CREATE, 0, b"a\0b"),
         dirop(dir_op::CREATE, 0, &[b'x'; 256]),

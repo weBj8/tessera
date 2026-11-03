@@ -60,9 +60,11 @@ int tess_pin_held(struct tess_sb *s, u32 kt, u64 ino, u32 mode, bool wait)
 		if (r < 0)
 			return r;
 		if (r != TESS_TOK_REVOKING) {
-			err = tess_tok_acquire_once(0, s->fs_id, kt, ino,
-						    mode, NULL, &got, &seq,
-						    NULL);
+			err = kt == TESS_KEY_OPEN ?
+				tess_tok_open_once(s, ino, mode, &got, &seq) :
+				tess_tok_acquire_once(0, s->fs_id, kt, ino,
+						      mode, NULL, &got, &seq,
+						      NULL);
 			if (!err && kt == TESS_KEY_RANGE) {
 				tess_range_granted(s, ino, got, seq);
 				continue;
@@ -142,6 +144,13 @@ void tess_flock_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 	u32 held = tess_fs_tok_mode(s->fs, kt, q->key_ino);
 
 	if (tess_fs_tok_pins(s->fs, kt, q->key_ino)) {
+		/* Open here and asked for in XW: unlinked elsewhere, it is
+		 * freed at its last close here (tess_file_release). */
+		if (kt == TESS_KEY_OPEN && q->mode == TESS_MODE_XW &&
+		    xa_err(xa_store(&s->open_wanted, q->key_ino, xa_mk_value(1),
+				    GFP_KERNEL)))
+			pr_warn_ratelimited("tessera: no memory to note that inode %llu was unlinked elsewhere; it is freed at the next mount\n",
+					    q->key_ino);
 		/*
 		 * Shared users may stay when the requester wants RO too. A
 		 * token held in XW but pinned only in RO (an earlier

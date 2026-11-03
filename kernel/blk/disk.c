@@ -48,6 +48,12 @@ bool tess_trylock(struct tess_sb *s)
 
 void tess_unlock(struct tess_sb *s)
 {
+	/* Dirty metadata piles up: commit it in the background, its I/O
+	 * without this lock (tess_commit_work), before an operation has to
+	 * commit it under the lock. */
+	if (s->fs && !READ_ONCE(s->committing) && READ_ONCE(s->mounted) &&
+	    tess_fs_commit_due(s->fs))
+		queue_work(tm.wq, &s->commit_work);
 	WRITE_ONCE(s->lock_pid, 0);
 	memalloc_nofs_restore(s->nofs);
 	mutex_unlock(&s->lock);

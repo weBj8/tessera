@@ -1014,6 +1014,7 @@ pub unsafe extern "C" fn tess_fs_mkfs(f: *mut tess_fs) -> i32 {
         .map(|n| tess_core::fs::mkfs::PoolSpec { name: n.0.clone() })
         .collect();
     p.default_pool = r.default_pool;
+    p.quota = r.quota;
     match mkfs(&p, &disks) {
         Ok(ios) => {
             job.ios = ios.into();
@@ -1570,6 +1571,27 @@ pub unsafe extern "C" fn tess_fs_getattr(f: *mut tess_fs, ino: u64, out: *mut te
     })
 }
 
+/// [`tess_fs_getattr`] of an inode about to be changed (not a snapshot's):
+/// its record unit is taken in XW at once.
+///
+/// # Safety
+/// `f` must be live; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_getattr_for_change(
+    f: *mut tess_fs,
+    ino: u64,
+    out: *mut tess_attr,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    result(f.fs().and_then(|x| x.getattr_for_change(ino)), |a| {
+        // SAFETY: caller contract.
+        unsafe { put(out, cattr(&a)) }
+    })
+}
+
 /// `-ENOENT` if `name` does not exist.
 ///
 /// # Safety
@@ -1603,6 +1625,49 @@ pub unsafe extern "C" fn tess_fs_lookup(
     }
 }
 
+/// [`tess_fs_lookup`] of the inode number alone (into `*out`), from the
+/// directory's blocks: no token on the inode's record. `-ENOENT` if `name`
+/// does not exist.
+///
+/// # Safety
+/// `f` must be live; `name` readable for `len`; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_lookup_ino(
+    f: *mut tess_fs,
+    dir: u64,
+    name: *const u8,
+    len: usize,
+    out: *mut u64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(f), name) = (unsafe { fs(f) }, unsafe { slice(name, len) }) else {
+        return TESS_EINVAL;
+    };
+    let view = split_view(dir).1;
+    match viewed(f, dir, |x, d| x.lookup_ino(d, name)) {
+        Ok(Some(ino)) => {
+            // SAFETY: caller contract.
+            unsafe { put(out, join_view(ino, view)) };
+            0
+        }
+        Ok(None) => errno(FsError::NoEnt),
+        Err(e) => errno(e),
+    }
+}
+
+/// Log slot of node `node` (0: none, this node's files).
+fn slot_of(f: &tess_fs, node: u32) -> Option<u16> {
+    if node == 0 {
+        return None;
+    }
+    let i = f.prep.slot_nodes.iter().position(|x| *x == node)?;
+    u16::try_from(i).ok()
+}
+
+/// Create `name` in `dir`. `for_node`: 0, or the node a directory
+/// metanode creates it for (§9.8): its inode comes from that node's
+/// inode regions, in a record unit of that node's files.
+///
 /// # Safety
 /// `f` must be live; `name` readable for `len`; `out` writable.
 #[unsafe(no_mangle)]
@@ -1615,6 +1680,7 @@ pub unsafe extern "C" fn tess_fs_create(
     uid: u32,
     gid: u32,
     rdev: u64,
+    for_node: u32,
     now: tess_ts,
     out: *mut tess_attr,
 ) -> i32 {
@@ -1622,11 +1688,13 @@ pub unsafe extern "C" fn tess_fs_create(
     let (Some(f), name) = (unsafe { fs(f) }, unsafe { slice(name, len) }) else {
         return TESS_EINVAL;
     };
+    let for_slot = slot_of(f, for_node);
     let n = NewInode {
         mode,
         uid,
         gid,
         rdev,
+        for_slot,
     };
     // SAFETY: caller contract.
     result(
@@ -1658,6 +1726,7 @@ pub unsafe extern "C" fn tess_fs_create_tmp(
         uid,
         gid,
         rdev: 0,
+        for_slot: None,
     };
     // SAFETY: caller contract.
     result(
@@ -1762,7 +1831,8 @@ pub unsafe extern "C" fn tess_fs_link(
     )
 }
 
-/// Create a symbolic link `name` in `dir` to `target`.
+/// Create a symbolic link `name` in `dir` to `target`; `for_node` as
+/// for [`tess_fs_create`].
 ///
 /// # Safety
 /// `f` must be live; `name`/`target` readable for their lengths; `out`
@@ -1777,6 +1847,7 @@ pub unsafe extern "C" fn tess_fs_symlink(
     tlen: usize,
     uid: u32,
     gid: u32,
+    for_node: u32,
     now: tess_ts,
     out: *mut tess_attr,
 ) -> i32 {
@@ -1786,7 +1857,11 @@ pub unsafe extern "C" fn tess_fs_symlink(
     }) else {
         return TESS_EINVAL;
     };
-    let o = NewLink { uid, gid };
+    let o = NewLink {
+        uid,
+        gid,
+        for_slot: slot_of(f, for_node),
+    };
     // SAFETY: caller contract.
     result(
         f.fs()
@@ -3483,6 +3558,20 @@ pub unsafe extern "C" fn tess_fs_failed(f: *mut tess_fs) -> u8 {
     }
 }
 
+/// Whether to start a commit now, its I/O without the mount lock
+/// ([`tess_fs_sync_begin`]): dirty metadata is half way to the threshold
+/// where operations commit themselves (under the lock).
+///
+/// # Safety
+/// `f` must be live. Called with the mount lock held.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_commit_due(f: *mut tess_fs) -> bool {
+    // SAFETY: caller contract.
+    unsafe { fs(f) }
+        .and_then(|f| f.fs.as_ref())
+        .is_some_and(|x| x.commit_due())
+}
+
 /// The token the last operation needs ([`TESS_NEED_TOK`]); false if none.
 ///
 /// # Safety
@@ -3800,9 +3889,9 @@ pub unsafe extern "C" fn tess_fs_tok_granted_extra(
 
 /// The keys creates of new inodes in this node's inode regions will
 /// likely ask for next (`n` at most): for the free inodes after the last
-/// one allocated, their record units and their open, object and range
-/// tokens, in XW, skipping those cached.
-/// Returns how many.
+/// one allocated, their record units and, with `files`, their open,
+/// object and range tokens, in XW, skipping those cached (see
+/// `Fs::next_inode_keys`). Returns how many.
 ///
 /// # Safety
 /// `f` live; the three arrays writable for `n` elements.
@@ -3813,6 +3902,7 @@ pub unsafe extern "C" fn tess_fs_tok_prefetch(
     key_ino: *mut u64,
     mode_out: *mut u32,
     n: u32,
+    files: bool,
 ) -> u32 {
     // SAFETY: caller contract.
     let Some(f) = (unsafe { fs(f) }) else {
@@ -3821,7 +3911,12 @@ pub unsafe extern "C" fn tess_fs_tok_prefetch(
     let Some(x) = f.fs.as_mut() else { return 0 };
     let mut c = 0usize;
     // Up to four keys per inode (record unit, open, object, range).
-    for k in x.next_inode_keys((n as usize).div_ceil(3)) {
+    let inodes = if files {
+        (n as usize).div_ceil(3)
+    } else {
+        n as usize
+    };
+    for k in x.next_inode_keys(inodes, files) {
         if c == n as usize {
             break;
         }
@@ -3838,6 +3933,57 @@ pub unsafe extern "C" fn tess_fs_tok_prefetch(
             *mode_out.add(c) = crate::TESS_MODE_XW;
         }
         c += 1;
+    }
+    c as u32
+}
+
+/// The keys a node uses on the files a directory's metanode creates for
+/// it (§9.8), guessed for `ino` and the inodes after it: the metanode
+/// takes them in order from this node's inode regions, so the next
+/// shipped creates likely return `ino + 1`, `ino + 2`, ... Their open,
+/// object and range keys in XW (at most `n`), skipping those held here;
+/// extras are granted only where free, so a wrong guess costs nothing.
+/// Returns how many.
+///
+/// # Safety
+/// `f` live; the three arrays writable for `n` elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_prefetch_shipped(
+    f: *mut tess_fs,
+    ino: u64,
+    key_type: *mut u32,
+    key_ino: *mut u64,
+    mode_out: *mut u32,
+    n: u32,
+) -> u32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return 0;
+    };
+    let mut c = 0usize;
+    'inodes: for i in ino..ino.saturating_add(u64::from(n)) {
+        for k in [
+            TokenKey::Open { ino: i },
+            TokenKey::InodeObj { ino: i },
+            TokenKey::Range { ino: i },
+        ] {
+            if c == n as usize {
+                break 'inodes;
+            }
+            if f.tok.mode(&k) != tess_proto::types::Mode::Nl {
+                continue;
+            }
+            let Some((t, x)) = crate::key_c(&k) else {
+                continue;
+            };
+            // SAFETY: c < n.
+            unsafe {
+                *key_type.add(c) = t;
+                *key_ino.add(c) = x;
+                *mode_out.add(c) = crate::TESS_MODE_XW;
+            }
+            c += 1;
+        }
     }
     c as u32
 }
@@ -3981,6 +4127,28 @@ pub unsafe extern "C" fn tess_fs_tok_end_revoke(
     }
 }
 
+/// Whether giving up metadata token `key_type`/`ino`, held in XW, must
+/// first commit and checkpoint (`Fs::revoke_needs_commit`, §9.3): true
+/// unless no unit it covers is dirty and none is in this node's replay.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_revoke_needs_commit(
+    f: *mut tess_fs,
+    key_type: u32,
+    ino: u64,
+) -> bool {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return true;
+    };
+    match (key(key_type, ino), f.fs.as_ref()) {
+        (Some(k), Some(x)) => x.revoke_needs_commit(&k),
+        _ => true,
+    }
+}
+
 /// Make replay of this node's journal a no-op (after a sync), before the
 /// metadata token is given up.
 ///
@@ -4078,6 +4246,48 @@ pub unsafe extern "C" fn tess_fs_tok_release_all(f: *mut tess_fs, n: *mut tess_n
         .find(|p| p.fs_id == f.prep.fs_id)
         .map_or(f.prep.token_server, |p| p.token_server);
     n.svc.tok_relinquish(ts, f.prep.fs_id, r);
+}
+
+/// Give back the tokens of inode record units this node freed every
+/// record of, those that need no commit first (`Fs::shed_ready`, §9.8).
+/// Needs both the mount's and the node's lock. Returns how many went;
+/// `wait` gets how many more go after a commit and checkpoint.
+///
+/// # Safety
+/// `f` and `n` must be live; `wait` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_shed(
+    f: *mut tess_fs,
+    n: *mut tess_node,
+    wait: *mut u32,
+) -> u32 {
+    // SAFETY: caller contract.
+    let (Some(f), Some(n)) = (unsafe { fs(f) }, unsafe { node(n) }) else {
+        return 0;
+    };
+    let Some(x) = f.fs.as_mut() else {
+        return 0;
+    };
+    let tok = &mut f.tok;
+    let (go, left) = x.shed_ready(|k| tok.can_shed(k));
+    // SAFETY: caller contract.
+    unsafe { put(wait, u32::try_from(left).unwrap_or(u32::MAX)) };
+    let keys: Vec<_> = go
+        .into_iter()
+        .filter(|k| tok.shed(k))
+        .map(|k| (k, Mode::Nl, Range64::FULL))
+        .collect();
+    let went = u32::try_from(keys.len()).unwrap_or(u32::MAX);
+    if !keys.is_empty() {
+        let ts = n
+            .prepared
+            .iter()
+            .find(|p| p.fs_id == f.prep.fs_id)
+            .map_or(f.prep.token_server, |p| p.token_server);
+        n.svc
+            .tok_relinquish(ts, f.prep.fs_id, tess_proto::msg::TokRelinquish { keys });
+    }
+    went
 }
 
 /// Token server and file system id of the mount (`fs_id` writable for 16
@@ -4409,6 +4619,25 @@ pub unsafe extern "C" fn tess_fs_setxattr(
         // Too large for the attribute block.
         Err(FsError::NoSpace) => -7,
         Err(e) => errno(e),
+    }
+}
+
+/// Mode (`TESS_MODE_*`) this node holds the record unit of inode `ino`
+/// in: whether reading the inode here takes the token from another node.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_rec_mode(f: *mut tess_fs, ino: u64) -> u32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return 0;
+    };
+    match f.fs.as_ref().and_then(|x| x.geometry()) {
+        Some(g) => mode_c(f.tok.mode(&TokenKey::InodeRec {
+            unit: g.rec_unit(split_view(ino).0),
+        })),
+        None => 0,
     }
 }
 
