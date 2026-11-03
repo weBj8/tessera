@@ -1398,13 +1398,13 @@ static u32 shed_now(struct tess_sb *s, u32 *wait)
  * this node freed (§9.8): kept, the next node to make inodes there (the
  * metanode making this node's files) revoked them one at a time; given
  * back, its first request takes a run of them (prefetch takes free keys
- * only). Units a replay of this journal could still write wait for one
+ * only). A metanode likewise gives back the units of the inodes it
+ * unlinked for the nodes that free them (serve_free), at their COMMIT. Units a replay of this journal could still write wait for one
  * commit and checkpoint for them all (a revoke pays one each), as a
  * revoke's would.
  */
-void tess_shed_work(struct work_struct *work)
+void tess_shed(struct tess_sb *s)
 {
-	struct tess_sb *s = container_of(work, struct tess_sb, shed_work);
 	u32 wait = 0;
 	int err;
 
@@ -1426,6 +1426,11 @@ void tess_shed_work(struct work_struct *work)
 		return;
 	}
 	shed_now(s, &wait);
+}
+
+void tess_shed_work(struct work_struct *work)
+{
+	tess_shed(container_of(work, struct tess_sb, shed_work));
 }
 
 /* Forget the queue (a withdrawn or failed mount): orphans stay orphans. */

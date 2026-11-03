@@ -4248,6 +4248,20 @@ pub unsafe extern "C" fn tess_fs_tok_release_all(f: *mut tess_fs, n: *mut tess_n
     n.svc.tok_relinquish(ts, f.prep.fs_id, r);
 }
 
+/// A directory metanode unlinked inode `ino` for the node that frees it:
+/// its record unit's token goes back with the next shed
+/// (`Fs::give_back`, §9.8). Needs the mount's lock.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_give_back(f: *mut tess_fs, ino: u64) {
+    // SAFETY: caller contract.
+    if let Some(x) = unsafe { fs(f) }.and_then(|f| f.fs.as_mut()) {
+        x.give_back(ino);
+    }
+}
+
 /// Give back the tokens of inode record units this node freed every
 /// record of, those that need no commit first (`Fs::shed_ready`, §9.8).
 /// Needs both the mount's and the node's lock. Returns how many went;

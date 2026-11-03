@@ -176,18 +176,24 @@ static int tess_sync_fs(struct super_block *sb, int wait)
 	struct tess_sb *s = TESS_SB(sb);
 	int err;
 
-	/* Unlinked inodes queued so far are freed (their space is back). */
-	if (wait)
-		tess_reap_flush(s);
 	/* Data the VFS wrote back for syncfs is durable (§8.2). */
 	err = tess_disks_flush_files(s);
 	if (err)
 		return err;
+	/* And the operations shipped to metanodes (§9.8): first, so the
+	 * record units of the inodes they unlinked for this node are back
+	 * at the token server (tess_shed) when the reap below frees them. */
+	err = tess_dir_commit(s);
+	if (err)
+		return err;
+	/* Unlinked inodes queued so far are freed (their space is back),
+	 * and that is durable with this node's operations. */
+	if (wait)
+		tess_reap_flush(s);
 	tess_lock(s);
 	err = tess_sync_locked(s);
 	tess_unlock(s);
-	/* And the operations shipped to metanodes (§9.8). */
-	return err ? err : tess_dir_commit(s);
+	return err;
 }
 
 static int tess_statfs(struct dentry *d, struct kstatfs *buf)

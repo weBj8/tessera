@@ -11,9 +11,11 @@
  * the token server when the node is no longer the metanode, and running
  * it here when that keeps failing. A metanode that has not changed the
  * directory lately, nor run a change of another node than the requester,
- * says so (IDLE): the next operation takes the token instead, unless it
- * is a lookup of a node that shipped a change lately (its next change
- * takes it).
+ * says so (IDLE); once it has said so for a second of the requester's
+ * shipping, the requester's next change takes the token instead,
+ * and so does its next lookup, unless it shipped a change lately. An IDLE
+ * answer to a lookup lets only lookups take the token (in RO): it says
+ * nothing about who changes the directory next.
  * Operations shipped and not committed yet are committed by the next
  * fsync or syncfs of this node (tess_dir_commit).
  *
@@ -49,9 +51,14 @@
 struct tess_dirm {
 	u32 node;		/* its metanode (0: none known) */
 	bool take;		/* the metanode is idle: take the token */
+	bool take_ro;		/* it was idle for a lookup: take it in RO */
 	unsigned long local;	/* jiffies of the last operation run here */
 	unsigned long shipped;	/* jiffies of the last change shipped from here */
 	unsigned long used;	/* jiffies of the last use of the entry */
+	/* As a requester: the metanode has answered IDLE to every operation
+	 * since idle_from, the last at idle_last (jiffies). */
+	bool idling;
+	unsigned long idle_from, idle_last;
 	/* As its metanode: the last two distinct nodes whose changes ran
 	 * here, most recent first, and when (jiffies). */
 	u32 by[2];
@@ -174,9 +181,9 @@ out:
 /* An operation in `dir` needing `mode` runs here. One changing it (XW)
  * keeps this node busy as its metanode; lookups do not: a node holding a
  * directory in XW that it only reads lets the next requester take it.
- * `xw` says this node holds the directory's token in XW: a take of it
- * is done. */
-static void dir_ran_here(struct tess_dirs *ds, u64 dir, u32 mode, bool xw)
+ * `held` is the mode this node holds the directory's token in now: a
+ * take of it in that mode is done. */
+static void dir_ran_here(struct tess_dirs *ds, u64 dir, u32 mode, u32 held)
 {
 	struct tess_dirm *m;
 
@@ -185,8 +192,10 @@ static void dir_ran_here(struct tess_dirs *ds, u64 dir, u32 mode, bool xw)
 	if (m) {
 		if (mode == TESS_MODE_XW)
 			m->local = jiffies;
-		if (xw)
+		if (held == TESS_MODE_XW)
 			m->take = false;
+		if (held >= TESS_MODE_RO)
+			m->take_ro = false;
 		m->node = 0;
 	}
 	mutex_unlock(&ds->lock);
@@ -222,6 +231,15 @@ static u32 dir_route(struct tess_sb *s, u64 dir, u32 mode)
 			 * asks here three times (create, its lookup, the
 			 * create again) before its first token request. */
 			take = true;
+		} else if (m && m->take_ro && mode == TESS_MODE_RO &&
+			   time_after(jiffies, m->shipped + TESS_DIR_BUSY)) {
+			/* Idle for a lookup: lookups take it in RO, which
+			 * other readers share. A change does not: once the
+			 * readers of a shared directory all held it in RO,
+			 * each one's first change took it in XW from the
+			 * others, and they handed it round instead of
+			 * shipping to the first one to have it. */
+			take = true;
 		} else if (m) {
 			node = m->node;
 		}
@@ -230,7 +248,7 @@ static u32 dir_route(struct tess_sb *s, u64 dir, u32 mode)
 	if (cur >= mode || take) {
 		/* Here; an idle metanode's token is taken by the operation
 		 * (no SHIP flag: it is revoked). */
-		dir_ran_here(ds, dir, mode, cur == TESS_MODE_XW);
+		dir_ran_here(ds, dir, mode, cur);
 		return 0;
 	}
 	if (node)
@@ -238,7 +256,7 @@ static u32 dir_route(struct tess_sb *s, u64 dir, u32 mode)
 	r = tess_tok_get_or_ship(s, dir, mode, &node);
 	if (r != 1) {
 		/* Granted, or an error the operation meets again here. */
-		dir_ran_here(ds, dir, mode, !r && mode == TESS_MODE_XW);
+		dir_ran_here(ds, dir, mode, r ? TESS_MODE_NL : mode);
 		return 0;
 	}
 	mutex_lock(&ds->lock);
@@ -349,8 +367,27 @@ static void dir_answered(struct tess_sb *s, const struct tess_dirop *op,
 
 	mutex_lock(&ds->lock);
 	m = dirm_get(ds, op->dir);
-	if (m && m->node == node && (r->flags & TESS_DIRR_IDLE))
-		m->take = true;
+	if (m && m->node == node && !(r->flags & TESS_DIRR_IDLE)) {
+		m->idling = false;
+	} else if (m && m->node == node) {
+		/* Taken when the metanode has been idle for a whole busy
+		 * period of this node's shipping, not at its first IDLE:
+		 * at the start of a phase all nodes run at once, the first
+		 * to ship finds the metanode idle only because its own
+		 * operations and the other nodes' have not started yet. */
+		if (!m->idling ||
+		    time_after(jiffies, m->idle_last + TESS_DIR_BUSY)) {
+			m->idling = true;
+			m->idle_from = jiffies;
+		}
+		m->idle_last = jiffies;
+		if (time_after_eq(jiffies, m->idle_from + TESS_DIR_BUSY)) {
+			if (op->op == TESS_DIROP_LOOKUP)
+				m->take_ro = true;
+			else
+				m->take = true;
+		}
+	}
 	if (m && dir_changed(op, r))
 		m->shipped = jiffies;
 	if (!r->err && op->op == TESS_DIROP_CREATE && S_ISDIR(r->attr.mode)) {
@@ -731,7 +768,12 @@ out:
  * left alone at eviction, unless it is open here (an open racing with the
  * unlink): the requester's reap then finds the open token held and leaves
  * it, and the last close here frees it. TESS_DIRR_FREED (the metanode
- * freed it) is no longer set: a requester without it frees the inode. */
+ * freed it) is no longer set: a requester without it frees the inode.
+ * The inode's record unit, held here in XW since the unlink, goes back to
+ * the token server at the requester's COMMIT (tess_shed, after one commit
+ * and checkpoint for all), before that node's syncfs reaps: kept, its
+ * reap revoked the units from here one at a time, a commit and checkpoint
+ * each (500 of them, 0.5 s, per 1,000 files). */
 static void serve_free(struct tess_sb *s, const struct tess_attr *a)
 {
 	bool open;
@@ -740,6 +782,8 @@ static void serve_free(struct tess_sb *s, const struct tess_attr *a)
 		return;
 	tess_lock(s);
 	open = tess_fs_tok_pins(s->fs, TESS_KEY_OPEN, a->ino) > 0;
+	if (!open)
+		tess_fs_give_back(s->fs, a->ino);
 	tess_unlock(s);
 	if (!open)
 		tess_iupdate(s->sb, a, true);
@@ -895,6 +939,8 @@ static void serve(struct tess_sb *s, u32 from, const struct tess_dirop *op,
 		tess_lock(s);
 		r->err = tess_commit_unlocked(s, false);
 		tess_unlock(s);
+		if (!r->err)
+			tess_shed(s);
 		return;
 	}
 	tess_lock(s);

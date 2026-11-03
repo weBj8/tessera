@@ -249,8 +249,10 @@ struct tess_disk {
 /* The orphan reaper (tess_reap, §10.4) runs once unlinks pause for
  * TESS_REAP_QUIET_MS, at the latest TESS_REAP_MAX_MS after the first one
  * queued or once TESS_REAP_BATCH are queued; statfs, syncfs, unmount,
- * fallocate and a write low on space run it at once. */
-#define TESS_REAP_QUIET_MS 50
+ * fallocate and a write low on space run it at once. The pause is the
+ * metanode's busy window (TESS_DIR_BUSY): shorter, a shipped unlink
+ * waiting out a token's hold window (up to 100 ms) looked like one. */
+#define TESS_REAP_QUIET_MS 1000
 #define TESS_REAP_MAX_MS 10000
 #define TESS_REAP_BATCH 16384
 
@@ -786,6 +788,7 @@ int tess_ns_rename(struct tess_sb *s, u64 odir, const struct qstr *oname,
 int tess_free_orphan(struct tess_sb *s, u64 ino, u32 gen);
 void tess_reap(struct tess_sb *s, u64 ino, u32 gen, bool reg);
 void tess_reap_work(struct work_struct *work);
+void tess_shed(struct tess_sb *s);
 void tess_shed_work(struct work_struct *work);
 void tess_reap_flush(struct tess_sb *s);
 void tess_reap_drop(struct tess_sb *s);

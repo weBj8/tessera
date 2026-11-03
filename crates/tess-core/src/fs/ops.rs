@@ -233,8 +233,9 @@ pub struct Fs {
     /// ([`Fs::revoke_needs_commit`]).
     replay_keys: alloc::collections::BTreeMap<TokenKey, u64>,
     replay_untagged: Option<u64>,
-    /// Inode record units every record of which this node freed: their
-    /// tokens go back to the token server once nothing needs a commit to
+    /// Inode record units every record of which this node freed, or whose
+    /// inode a metanode unlinked for the node that frees it
+    /// ([`Fs::give_back`]): their tokens go back to the token server once nothing needs a commit to
     /// give them up ([`Fs::shed_ready`], §9.8). Kept, the next node to
     /// make an inode there (the metanode making this node's files) had
     /// to revoke them one at a time; given back, its first request takes
@@ -2473,6 +2474,23 @@ impl Fs {
             self.shed.insert(k);
         }
         Ok(())
+    }
+
+    /// A directory metanode unlinked `ino` (`nlink` 0) for another node,
+    /// which frees it (§9.8): give its record unit back with those
+    /// [`Fs::free_inode`] freed whole ([`Fs::shed_ready`]). Kept, that
+    /// node's reaper revoked the units from here one at a time, each a
+    /// commit and checkpoint; given back after one for them all, its
+    /// requests find them free.
+    pub fn give_back(&mut self, ino: u64) {
+        let Some(geo) = self.geo.as_ref() else {
+            return;
+        };
+        if self.locks.enabled && self.shed.len() < SHED_MAX {
+            self.shed.insert(TokenKey::InodeRec {
+                unit: geo.rec_unit(ino),
+            });
+        }
     }
 
     /// Free `ino`; returns the key of its record unit if every record of

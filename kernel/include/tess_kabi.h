@@ -2557,6 +2557,16 @@ int32_t tess_fs_invalidate(struct tess_fs *f);
 void tess_fs_tok_release_all(struct tess_fs *f, struct tess_node *n);
 
 /**
+ * A directory metanode unlinked inode `ino` for the node that frees it:
+ * its record unit's token goes back with the next shed
+ * (`Fs::give_back`, §9.8). Needs the mount's lock.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+void tess_fs_give_back(struct tess_fs *f, uint64_t ino);
+
+/**
  * Give back the tokens of inode record units this node freed every
  * record of, those that need no commit first (`Fs::shed_ready`, §9.8).
  * Needs both the mount's and the node's lock. Returns how many went;

@@ -1662,6 +1662,75 @@ fn a_record_unit_freed_whole_goes_back_by_itself() {
     assert!(c.op(1, |f| f.getattr(b[0].1)).is_ok());
 }
 
+/// A directory metanode gives back the record units of the inodes it
+/// unlinked for the node that frees them (§9.8): after one commit and
+/// checkpoint for them all, that node's frees revoke nothing.
+#[test]
+fn units_unlinked_for_another_node_go_back_before_its_reap() {
+    let mut c = Cluster::new(2);
+    c.mount(0);
+    c.mount(1);
+    let geo = c.nodes[1].as_ref().unwrap().geometry().unwrap().clone();
+    let unit = |ino: u64| TokenKey::InodeRec {
+        unit: geo.rec_unit(ino),
+    };
+    let mut made = Vec::new();
+    for i in 0..8 {
+        let name = format!("f{i}");
+        made.push((
+            name.clone(),
+            c.create(1, ROOT, &name, mode::S_IFREG | 0o644).unwrap(),
+        ));
+    }
+    c.op(1, |f| f.sync()).unwrap();
+    // Node 0 unlinks them as node 1's metanode: the inodes are orphans
+    // node 1 frees.
+    let mut orphans = Vec::new();
+    for (name, _) in &made {
+        let a = c
+            .op(0, |f| f.unlink(ROOT, name.as_bytes(), false, now()))
+            .unwrap();
+        assert_eq!(a.nlink, 0);
+        c.nodes[0].as_mut().unwrap().give_back(a.ino);
+        orphans.push(a.ino);
+    }
+    let units: BTreeSet<_> = orphans.iter().map(|i| unit(*i)).collect();
+    let shed = |c: &mut Cluster| {
+        let toks = c.toks.clone();
+        let (go, wait) = c.nodes[0]
+            .as_mut()
+            .unwrap()
+            .shed_ready(|k| toks.get(k).and_then(|h| h.get(&0)) == Some(&Mode::Xw));
+        for k in &go {
+            c.toks.get_mut(k).unwrap().remove(&0);
+        }
+        (go, wait)
+    };
+    // Changed by the unlinks: they wait for a commit and checkpoint.
+    let (go, wait) = shed(&mut c);
+    assert!(go.is_empty());
+    assert_eq!(wait, units.len());
+    c.op(0, |f| f.sync()).unwrap();
+    c.op(0, |f| f.checkpoint()).unwrap();
+    let (go, wait) = shed(&mut c);
+    assert_eq!(
+        (go.into_iter().collect::<BTreeSet<_>>(), wait),
+        (units.clone(), 0)
+    );
+    for k in &units {
+        assert!(c.toks[k].is_empty(), "nobody holds {k:?}");
+    }
+    let before = c.revokes;
+    for ino in &orphans {
+        c.op(1, |f| f.free_inode(*ino)).unwrap();
+    }
+    // Only the inode map's token, where node 0 marked the orphans.
+    assert_eq!(c.revokes - before, 1);
+    for (_, ino) in &made {
+        assert!(c.op(0, |f| f.getattr(*ino)).is_err(), "freed");
+    }
+}
+
 #[test]
 fn a_clean_token_out_of_the_replay_goes_without_a_commit() {
     clean_token_revoke(false);
