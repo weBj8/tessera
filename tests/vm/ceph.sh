@@ -21,7 +21,9 @@ set -euo pipefail
 
 HOST=${TESS_HOST:-root@10.4.0.5}
 if [ "$HOST" != local ]; then
-	exec ssh -o BatchMode=yes "$HOST" "TESS_HOST=local bash -s -- $*" <"$0"
+	# The script runs again on the host: its settings go along (CEPH_SIZE
+	# lost here made bench.sh's ceph3c2 pools one copy, not two).
+	exec ssh -o BatchMode=yes "$HOST" "TESS_HOST=local CEPH_SIZE=${CEPH_SIZE:-1} CEPH_MIRROR=${CEPH_MIRROR:-} bash -s -- $*" <"$0"
 fi
 
 VMS=(ceph-1 ceph-2 ceph-3)
