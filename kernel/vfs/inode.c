@@ -408,19 +408,21 @@ int tess_ns_link(struct tess_sb *s, u64 ino, u64 dir, const struct qstr *name,
 }
 
 /* Whether `name` in `dir` still names inode `ino` (0: no inode); in a
- * metadata session. */
+ * metadata session. The name alone is looked up: reading the inode would
+ * take its record unit's token from the node holding it, only for the
+ * change to take it again in XW (§9.8). */
 static int tess_ns_check(struct tess_sb *s, u64 dir, const struct qstr *name,
 			 u64 ino)
 {
-	struct tess_attr a;
-	int err = TESS_RUN(s, tess_fs_lookup(s->fs, dir, name->name, name->len,
-					     &a));
+	u64 found = 0;
+	int err = TESS_RUN(s, tess_fs_lookup_ino(s->fs, dir, name->name,
+						 name->len, &found));
 
 	if (err == -ENOENT)
 		return ino ? -ESTALE : 0;
 	if (err)
 		return err;
-	return a.ino == ino ? 0 : -ESTALE;
+	return found == ino ? 0 : -ESTALE;
 }
 
 /*
@@ -1298,6 +1300,56 @@ static int reap_one(struct tess_sb *s, const struct tess_reap *r)
 	return err;
 }
 
+/* Ask for the record units of the orphans in `todo` this node does not
+ * hold XW, up to 1 + TESS_TOK_EXTRA_MAX per round trip: the first as
+ * the token asked for, the rest as extras, granted where nobody holds
+ * them. Orphans unlinked for this node by a metanode have their units
+ * back at the token server (tess_shed at the COMMIT before the reap),
+ * and freeing them one by one would fetch each unit in its own round
+ * trip (§10.4). A unit not granted here is fetched by the free itself. */
+static void reap_fetch_units(struct tess_sb *s, struct list_head *todo)
+{
+	struct tess_tok_extra *x;
+	struct tess_reap *r;
+	u64 first = 0, last = 0;
+	bool have = false;
+
+	x = kmalloc(sizeof(*x), GFP_NOFS);
+	if (!x)
+		return;
+	x->n = 0;
+	list_for_each_entry(r, todo, list) {
+		u64 unit = 0;
+		u32 held;
+
+		tess_lock(s);
+		held = tess_fs_rec_key(s->fs, r->ino, &unit);
+		tess_unlock(s);
+		if (held >= TESS_MODE_XW || (have && unit == last))
+			continue;
+		last = unit;
+		if (!have) {
+			first = unit;
+			have = true;
+			continue;
+		}
+		x->type[x->n] = TESS_KEY_INOREC;
+		x->ino[x->n] = unit;
+		x->mode[x->n] = TESS_MODE_XW;
+		if (++x->n < TESS_TOK_EXTRA_MAX)
+			continue;
+		if (!tess_tok_get_with(s, TESS_KEY_INOREC, first, TESS_MODE_XW,
+				       x))
+			tess_tok_put(s, TESS_KEY_INOREC, first);
+		x->n = 0;
+		have = false;
+	}
+	if (have && !tess_tok_get_with(s, TESS_KEY_INOREC, first,
+				       TESS_MODE_XW, x))
+		tess_tok_put(s, TESS_KEY_INOREC, first);
+	kfree(x);
+}
+
 void tess_reap_work(struct work_struct *work)
 {
 	struct tess_sb *s = container_of(to_delayed_work(work), struct tess_sb,
@@ -1313,6 +1365,8 @@ void tess_reap_work(struct work_struct *work)
 		spin_unlock(&s->reap_lock);
 		if (list_empty(&todo))
 			return;
+		if (!READ_ONCE(s->expelled) && !READ_ONCE(s->withdrawn))
+			reap_fetch_units(s, &todo);
 		list_for_each_entry_safe(r, n, &todo, list) {
 			list_del(&r->list);
 			/* Expelled or withdrawn: another node's recovery, or

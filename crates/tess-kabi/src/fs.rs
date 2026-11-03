@@ -4637,22 +4637,24 @@ pub unsafe extern "C" fn tess_fs_setxattr(
 }
 
 /// Mode (`TESS_MODE_*`) this node holds the record unit of inode `ino`
-/// in: whether reading the inode here takes the token from another node.
+/// in (whether reading the inode here takes the token from another node),
+/// and that unit's `TESS_KEY_INOREC` id into `unit`.
 ///
 /// # Safety
-/// `f` must be live.
+/// `f` must be live; `unit` writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_rec_mode(f: *mut tess_fs, ino: u64) -> u32 {
+pub unsafe extern "C" fn tess_fs_rec_key(f: *mut tess_fs, ino: u64, unit: *mut u64) -> u32 {
     // SAFETY: caller contract.
     let Some(f) = (unsafe { fs(f) }) else {
         return 0;
     };
-    match f.fs.as_ref().and_then(|x| x.geometry()) {
-        Some(g) => mode_c(f.tok.mode(&TokenKey::InodeRec {
-            unit: g.rec_unit(split_view(ino).0),
-        })),
-        None => 0,
-    }
+    let Some(g) = f.fs.as_ref().and_then(|x| x.geometry()) else {
+        return 0;
+    };
+    let u = g.rec_unit(split_view(ino).0);
+    // SAFETY: caller contract.
+    unsafe { put(unit, u) };
+    mode_c(f.tok.mode(&TokenKey::InodeRec { unit: u }))
 }
 
 /// Inodes whose records share record unit `unit` (the `TESS_KEY_INOREC`

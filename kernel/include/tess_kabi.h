@@ -2721,12 +2721,13 @@ int32_t tess_fs_setxattr(struct tess_fs *f,
 
 /**
  * Mode (`TESS_MODE_*`) this node holds the record unit of inode `ino`
- * in: whether reading the inode here takes the token from another node.
+ * in (whether reading the inode here takes the token from another node),
+ * and that unit's `TESS_KEY_INOREC` id into `unit`.
  *
  * # Safety
- * `f` must be live.
+ * `f` must be live; `unit` writable.
  */
-uint32_t tess_fs_rec_mode(struct tess_fs *f, uint64_t ino);
+uint32_t tess_fs_rec_key(struct tess_fs *f, uint64_t ino, uint64_t *unit);
 
 /**
  * Inodes whose records share record unit `unit` (the `TESS_KEY_INOREC`

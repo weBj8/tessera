@@ -959,6 +959,7 @@ static int tess_d_revalidate(struct inode *dir, const struct qstr *name,
 		struct tess_dirop *op = tess_dirop_new(dir, TESS_DIROP_LOOKUP,
 						       name);
 		struct tess_dir_reply r;
+		u64 unit;
 		bool by_ino;
 
 		if (!op)
@@ -966,7 +967,8 @@ static int tess_d_revalidate(struct inode *dir, const struct qstr *name,
 		inode = d_inode(d);
 		tess_lock(s);
 		by_ino = !inode ||
-			 tess_fs_rec_mode(s->fs, inode->i_ino) >= TESS_MODE_RO;
+			 tess_fs_rec_key(s->fs, inode->i_ino, &unit) >=
+				 TESS_MODE_RO;
 		tess_unlock(s);
 		if (by_ino)
 			op->flags = TESS_DIRF_NAME;

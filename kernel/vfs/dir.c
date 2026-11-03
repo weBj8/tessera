@@ -830,14 +830,10 @@ static void serve_free(struct tess_sb *s, const struct tess_attr *a)
 static int serve_remove(struct tess_sb *s, const struct tess_dirop *op,
 			const struct qstr *name, struct tess_dir_reply *r)
 {
-	struct tess_attr a;
 	int err;
 
-	err = serve_lookup(s, op->dir, name, &a);
-	if (err)
-		return err;
-	if (a.ino != op->ino)
-		return -ESTALE;	/* the requester looks it up again */
+	/* tess_ns_remove checks the name still names op->ino (-ESTALE:
+	 * the requester looks it up again). */
 	err = tess_ns_remove(s, op->dir, name, op->ino,
 			     op->op == TESS_DIROP_RMDIR, true, op->now,
 			     &r->attr, &r->dir);
