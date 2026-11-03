@@ -314,6 +314,7 @@ file. Each case wipes the data disks and the cluster.
 tests/vm/harness.sh deploy && tests/vm/bench.sh           # here
 tests/vm/vault.sh start --after-all bench 'tests/vm/harness.sh deploy && tests/vm/bench.sh'
 tests/vm/bench.sh tess1                                   # one case
+BENCH_TESTS=meta-shared tests/vm/bench.sh tess3 tess3c2   # a few rows
 ```
 
 Results: `target/vm-logs/bench/results.txt` (one `CASE TEST VALUE UNIT`
@@ -324,8 +325,9 @@ not one case's runs back to back: one run on these VMs can be half or
 twice another, as every disk is a zvol of one ZFS pool shared with other
 VMs, and a slow stretch of the pool then hits every case alike.
 `release-check.sh`'s bench stage runs the tessera and CephFS cases in one
-bench, the ceph VMs up beside the tessera ones. `BENCH_SIZE` (2G), `BENCH_TIME` (30 s) and `BENCH_FILES` (5000)
-size the tests. The disks are virtual disks on one host: compare cases with each
+bench, the ceph VMs up beside the tessera ones. ceph-N shares tessera-N's host CPUs, so before each case the bench waits (up to 10 minutes) until the VMs of the other cluster use under half a host CPU each: just booted, the ceph VMs spend 3-4 host CPUs each for about 3 minutes while their guests look idle, and the tessera case run then lost half of every row. `BENCH_SIZE` (2G), `BENCH_TIME` (30 s) and `BENCH_FILES` (5000)
+size the tests; `BENCH_TESTS` (`seq,rand,meta,meta-shared,shared-file`)
+picks the groups of tests to run. The disks are virtual disks on one host: compare cases with each
 other, not with hardware.
 
 Run the harness from a copy (`cp tests/vm/harness.sh tests/vm/run-x.sh`)

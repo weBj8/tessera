@@ -18,7 +18,7 @@ instead of the whole host:
 |---|---|
 | Disk (cgroup `io.max` on its zvols) | 400 MiB/s read, 150 MiB/s write, 20 000 read IOPS, 10 000 write IOPS |
 | Network (incus NIC limit) | 10 Gbit/s each way; round trip 0.14 ms |
-| CPU | 4 vCPUs pinned to 4 dedicated physical cores per VM |
+| CPU | 4 vCPUs pinned to 4 physical cores per VM; ceph-N shares tessera-N's cores (the cluster not being measured is idle: the bench waits for it) |
 
 Reads above 400 MiB/s per node are not possible: those cases are at the
 disk cap.
@@ -99,6 +99,49 @@ the key; with it, the contended rows fell to about half. `7626a51` (the
 | unlink, shared dir | ops/s | 1 531 | 6 275 | 3 385 | 1.85 |
 | shared-file write | MiB/s | 98 | 172 | 159 | 1.08 |
 
+### Directory metanodes (short runs, 2026-11-02)
+
+With directory metanodes (§9.8: a namespace operation in a directory
+another node holds runs on that node), measured with
+`BENCH_TESTS=meta-shared BENCH_REPEAT=2`: three nodes, 1000 files each in
+one shared directory, two rounds, medians of two. These are short runs,
+less settled than the tables above. Baseline `4e113c0` (the build before
+metanodes) and the metanode build ran one after the other on the same
+VMs; CephFS ran in an earlier session the same day, alongside an earlier
+metanode build (create 4 286 / 2 776, unlink 3 103 / 2 230).
+
+| Test | Unit | `4e113c0` tess3 | metanodes tess3 | ceph3 | `4e113c0` tess3c2 | metanodes tess3c2 | ceph3c2 |
+|---|---|---|---|---|---|---|---|
+| create, shared dir | ops/s | 2 819 | 5 026 | 6 244 | 3 276 | 3 316 | 6 202 |
+| stat (cold), shared dir | ops/s | 32 974 | 31 236 | 8 769 | 53 034 | 16 992 | 8 656 |
+| unlink, shared dir | ops/s | 5 300 | 3 370 | 3 632 | 5 762 | 1 798 | 3 718 |
+
+Spreads (min–max of the two rounds): metanodes tess3 create 5 014–5 038,
+stat 24 790–37 681, unlink 3 130–3 611; tess3c2 create 3 039–3 593, stat
+16 422–17 562, unlink 1 354–2 242; `4e113c0` tess3c2 stat 41 951–64 117.
+
+- **Creates** are 1.8× the baseline with one copy and level with two:
+  0.80× and 0.53× CephFS. Each create on a node that is not the
+  metanode is a round trip to it, one at a time per process.
+- **Unlinks** fell to 0.64× (one copy) and 0.31× (two copies) of the
+  baseline, 0.93× and 0.48× CephFS. A shipped unlink costs two round
+  trips (the name a node got from a metanode is looked up again before
+  use) and, on the metanode, the file's tokens from the node that made
+  it.
+- **Cold stats** stay 2–3.6× CephFS but with two copies fell to a third
+  of the baseline.
+
+Three defects of the first metanode build, found with kprobe timelines
+of shipped calls, served operations and revokes, are fixed in these
+numbers: a last close re-read the inode record the metanode held
+(a revoke and journal commit per file); losing an inode record
+invalidated every dentry, so nodes took the directory back from the
+metanode; and the metanode prefetched the open, object and range tokens
+of files it created for other nodes, which those nodes then revoked. A
+range revoke of a clean inode also no longer publishes its size, which
+took the record back from the metanode on every unlink (revokes there
+went from 18 ms to 2.5 ms on average).
+
 ## Reading the results
 
 Where tessera is ahead of CephFS:
@@ -110,15 +153,16 @@ Where tessera is ahead of CephFS:
   journal and writes them home later.
 - **Metadata.** Creates are 1.1–1.9× and unlinks 1.1–2.0× CephFS, cold
   stats 15–23×: a node caches attributes and works under its own tokens,
-  while CephFS asks its single MDS. Unlinks in one shared directory are
-  1.85×.
+  while CephFS asks its single MDS.
 - **Sequential I/O** is level (0.91–1.06×): both are at the disk caps.
 
 Where tessera is behind (accepted for 1.0):
 
-- **Creates in a directory three nodes share: 0.83× CephFS.** The
-  directory's tokens move between the nodes for every batch of creates
-  (§9.5); CephFS's one MDS serialises them without a handoff.
+- **A directory three nodes share: creates 0.80× CephFS, unlinks
+  0.93×; with two copies 0.53× and 0.48×** (short runs above). Other
+  nodes' operations ship to the directory's metanode (§9.8), a round trip
+  each and two for an unlink; CephFS's MDS answers creates before it
+  journals them.
 - **Sequential write on one node: 0.91× CephFS**, inside the run-to-run
   spread (75–146 against 81–100 MiB/s).
 - **Single-node creates and unlinks are 0.16–0.19× XFS** (CephFS

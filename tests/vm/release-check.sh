@@ -160,7 +160,7 @@ bench_run() {
 		# One bench of both, round after round (bench.sh), so that the
 		# host's pool treats them alike: the ceph VMs up beside the
 		# tessera ones (ceph-N pinned to tessera-N's CPUs, limits.sh;
-		# the cluster not being measured is idle).
+		# the cluster not being measured is idle: bench.sh waits for it).
 		for v in ceph-1 ceph-2 ceph-3; do host "incus start $v" 2>/dev/null || true; done
 		cases="$cases ceph1 ceph3 ceph3c2"
 	fi

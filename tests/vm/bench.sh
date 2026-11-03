@@ -18,6 +18,9 @@
 # BENCH_FILES (5000) the files of each metadata test. The tessera cases
 # run with the write cache (§8.6) at BENCH_WRITE_CACHE (64K; 0: off), as
 # CephFS's BlueStore defers small writes through its own log by default.
+# BENCH_TESTS (all) runs only the listed groups of tests (comma-separated:
+# seq rand meta meta-shared shared-file; meta-shared and shared-file are
+# three-node only), for a short run of a few rows.
 # BENCH_REPEAT (3) rounds, each running every case once: the table shows
 # each test's median (results.txt has every run), as one run on these VMs
 # can be half or twice another (the host's ZFS pool behind every disk,
@@ -41,9 +44,13 @@ SECS=${BENCH_TIME:-30}
 FILES=${BENCH_FILES:-5000}
 WRITE_CACHE=${BENCH_WRITE_CACHE:-64K}
 REPEAT=${BENCH_REPEAT:-3}
+TESTS=${BENCH_TESTS:-seq,rand,meta,meta-shared,shared-file}
 M=/mnt/bench
 
 log() { echo "== $*" >&2; }
+
+# want GROUP: GROUP is one of BENCH_TESTS.
+want() { case ",$TESTS," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
 
 vm() {
 	local n=$1
@@ -54,6 +61,40 @@ vm() {
 	else
 		ssh -o BatchMode=yes "$HOST" incus exec "$n" -- bash -c "$(printf '%q' "$*")"
 	fi
+}
+
+# quiet VM...: wait (up to 10 minutes) until each running VM uses under
+# half a host CPU over 5 s. The VMs not being measured share the measured
+# ones' CPUs (ceph-N is pinned to tessera-N's, limits.sh): just booted, the
+# ceph VMs spend 3-4 host CPUs each for about 3 minutes (their guests near
+# idle), which halved every tessera row of the round run then.
+QUIET_PY='
+import json, subprocess, sys, time
+def use(v):
+    try:
+        o = subprocess.run(["incus", "query", f"/1.0/instances/{v}/state"], capture_output=True, text=True, check=True).stdout
+    except subprocess.CalledProcessError:
+        return None
+    s = json.loads(o)
+    return s["cpu"]["usage"] if s.get("status") == "Running" else None
+end = time.time() + 600
+while True:
+    a = {v: use(v) for v in sys.argv[1:]}
+    time.sleep(5)
+    busy = {v: (use(v) - u) / 5e9 for v, u in a.items() if u is not None}
+    busy = {v: b for v, b in busy.items() if b >= 0.5}
+    if not busy or time.time() > end:
+        print(" ".join(f"{v}={b:.1f}" for v, b in busy.items()) or "quiet")
+        break
+'
+quiet() {
+	local r
+	if [ "$HOST" = local ]; then
+		r=$(python3 -c "$QUIET_PY" "$@")
+	else
+		r=$(ssh -o BatchMode=yes "$HOST" python3 -c "$(printf '%q' "$QUIET_PY")" "$@")
+	fi
+	[ "$r" = quiet ] || log "VMs still busy (host CPUs): $r"
 }
 
 data_disk() {
@@ -124,29 +165,37 @@ meta() {
 # Single-node tests on VM, file system mounted on $M. Case name $1.
 single_node() {
 	local c=$1 v=${VMS[0]} r
-	log "$c: sequential write, $SIZE in 1 MiB writes, fsync at the end"
-	r=$(fio_run "$v" seqwrite --filename=$M/seq --rw=write --bs=1M --size="$SIZE" --end_fsync=1)
-	result "$c" seq-write "${r% *}" MiB/s
-	drop_caches "$v"
-	log "$c: sequential read, cold cache"
-	r=$(fio_run "$v" seqread --filename=$M/seq --rw=read --bs=1M --size="$SIZE")
-	result "$c" seq-read "${r% *}" MiB/s
-	drop_caches "$v"
-	log "$c: random 4 KiB reads, 4 threads, cold cache, ${SECS} s"
-	r=$(fio_run "$v" randread --filename=$M/seq --rw=randread --bs=4k --size="$SIZE" \
-		--numjobs=4 --time_based --runtime="$SECS" --group_reporting)
-	result "$c" rand-read-4k "${r#* }" IOPS
-	log "$c: random 4 KiB writes, fsync every 32, ${SECS} s"
-	r=$(fio_run "$v" randwrite --filename=$M/seq --rw=randwrite --bs=4k --size="$SIZE" \
-		--fsync=32 --time_based --runtime="$SECS")
-	result "$c" rand-write-4k "${r#* }" IOPS
+	if want seq || want rand; then
+		log "$c: sequential write, $SIZE in 1 MiB writes, fsync at the end"
+		r=$(fio_run "$v" seqwrite --filename=$M/seq --rw=write --bs=1M --size="$SIZE" --end_fsync=1)
+		! want seq || result "$c" seq-write "${r% *}" MiB/s
+	fi
+	if want seq; then
+		drop_caches "$v"
+		log "$c: sequential read, cold cache"
+		r=$(fio_run "$v" seqread --filename=$M/seq --rw=read --bs=1M --size="$SIZE")
+		result "$c" seq-read "${r% *}" MiB/s
+	fi
+	if want rand; then
+		drop_caches "$v"
+		log "$c: random 4 KiB reads, 4 threads, cold cache, ${SECS} s"
+		r=$(fio_run "$v" randread --filename=$M/seq --rw=randread --bs=4k --size="$SIZE" \
+			--numjobs=4 --time_based --runtime="$SECS" --group_reporting)
+		result "$c" rand-read-4k "${r#* }" IOPS
+		log "$c: random 4 KiB writes, fsync every 32, ${SECS} s"
+		r=$(fio_run "$v" randwrite --filename=$M/seq --rw=randwrite --bs=4k --size="$SIZE" \
+			--fsync=32 --time_based --runtime="$SECS")
+		result "$c" rand-write-4k "${r#* }" IOPS
+	fi
 	vm "$v" "rm -f $M/seq"
-	log "$c: metadata, $FILES files in one directory"
-	r=$(meta "$v" "$M/meta")
-	read -r cr st ul <<<"$r"
-	result "$c" create "$cr" ops/s
-	result "$c" stat-cold "$st" ops/s
-	result "$c" unlink "$ul" ops/s
+	if want meta; then
+		log "$c: metadata, $FILES files in one directory"
+		r=$(meta "$v" "$M/meta")
+		read -r cr st ul <<<"$r"
+		result "$c" create "$cr" ops/s
+		result "$c" stat-cold "$st" ops/s
+		result "$c" unlink "$ul" ops/s
+	fi
 }
 
 case_xfs() {
@@ -215,35 +264,48 @@ sum() { awk -v k="$1" '{s += $k} END {printf "%.0f", s}'; }
 # The three-node tests, the file system mounted on $M on every VM. Case $1.
 multi_node() {
 	local c=$1 r
-	log "$c: sequential write, $SIZE per node at once"
-	r=$(parallel p_seqwrite | sum 1)
-	result $c seq-write "$r" MiB/s
-	drop_caches "${VMS[@]}"
-	log "$c: sequential read, each node its own file, cold cache"
-	r=$(parallel p_seqread | sum 1)
-	result $c seq-read "$r" MiB/s
-	drop_caches "${VMS[@]}"
-	log "$c: random 4 KiB reads, 4 threads per node, cold cache"
-	r=$(parallel p_randread | sum 2)
-	result $c rand-read-4k "$r" IOPS
-	log "$c: random 4 KiB writes, fsync every 32, each node its own file"
-	r=$(parallel p_randwrite | sum 2)
-	result $c rand-write-4k "$r" IOPS
+	if want seq || want rand; then
+		log "$c: sequential write, $SIZE per node at once"
+		r=$(parallel p_seqwrite | sum 1)
+		! want seq || result $c seq-write "$r" MiB/s
+	fi
+	if want seq; then
+		drop_caches "${VMS[@]}"
+		log "$c: sequential read, each node its own file, cold cache"
+		r=$(parallel p_seqread | sum 1)
+		result $c seq-read "$r" MiB/s
+	fi
+	if want rand; then
+		drop_caches "${VMS[@]}"
+		log "$c: random 4 KiB reads, 4 threads per node, cold cache"
+		r=$(parallel p_randread | sum 2)
+		result $c rand-read-4k "$r" IOPS
+		log "$c: random 4 KiB writes, fsync every 32, each node its own file"
+		r=$(parallel p_randwrite | sum 2)
+		result $c rand-write-4k "$r" IOPS
+	fi
 	vm "${VMS[0]}" "rm -f $M/seq.*"
-	log "$c: metadata, each node in its own directory"
-	r=$(parallel p_meta_private)
-	result $c create "$(sum 1 <<<"$r")" ops/s
-	result $c stat-cold "$(sum 2 <<<"$r")" ops/s
-	result $c unlink "$(sum 3 <<<"$r")" ops/s
-	log "$c: metadata, every node in one shared directory"
-	vm "${VMS[0]}" "mkdir -p $M/shared"
-	r=$(parallel p_meta_shared)
-	result $c create-shared-dir "$(sum 1 <<<"$r")" ops/s
-	result $c unlink-shared-dir "$(sum 3 <<<"$r")" ops/s
-	log "$c: every node writes its own range of one shared file"
-	vm "${VMS[0]}" "truncate -s $((${#VMS[@]} * 64))M $M/shared.dat && sync"
-	r=$(parallel p_sharedfile | sum 1)
-	result $c shared-file-write "$r" MiB/s
+	if want meta; then
+		log "$c: metadata, each node in its own directory"
+		r=$(parallel p_meta_private)
+		result $c create "$(sum 1 <<<"$r")" ops/s
+		result $c stat-cold "$(sum 2 <<<"$r")" ops/s
+		result $c unlink "$(sum 3 <<<"$r")" ops/s
+	fi
+	if want meta-shared; then
+		log "$c: metadata, every node in one shared directory"
+		vm "${VMS[0]}" "mkdir -p $M/shared"
+		r=$(parallel p_meta_shared)
+		result $c create-shared-dir "$(sum 1 <<<"$r")" ops/s
+		result $c stat-cold-shared-dir "$(sum 2 <<<"$r")" ops/s
+		result $c unlink-shared-dir "$(sum 3 <<<"$r")" ops/s
+	fi
+	if want shared-file; then
+		log "$c: every node writes its own range of one shared file"
+		vm "${VMS[0]}" "truncate -s $((${#VMS[@]} * 64))M $M/shared.dat && sync"
+		r=$(parallel p_sharedfile | sum 1)
+		result $c shared-file-write "$r" MiB/s
+	fi
 }
 
 case_tess3() { tess_multi tess3 1; }
@@ -271,7 +333,7 @@ tess_multi() {
 		vm "$i" "tess fs mount fsb $M >/dev/null"
 	done
 	multi_node "$case"
-	[ "$copies" -lt 2 ] || copies_jobs "$case"
+	[ "$copies" -lt 2 ] || ! want seq || copies_jobs "$case"
 	for i in "${VMS[@]}"; do
 		vm "$i" "umount $M"
 	done
@@ -391,6 +453,10 @@ for ((i = 1; i <= REPEAT; i++)); do
 				*) "$ROOT/tests/vm/limits.sh" apply >/dev/null ;;
 				esac
 			fi
+			case $k in
+			ceph*) quiet "${VMS[@]}" ;;
+			*) quiet "${CEPH_VMS[@]}" ;;
+			esac
 			log "$k: round $i/$REPEAT"
 			"case_$k"
 		done
