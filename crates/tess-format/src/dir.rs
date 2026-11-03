@@ -451,32 +451,56 @@ impl<'a> DirBlock<'a> {
     }
 
     /// Rewrite the heap without holes, in place and without a scratch
-    /// buffer (kernel stacks are small). Entries are moved toward the end of
-    /// the block in order of decreasing offset, so every move goes to an
-    /// address at or above its source and never overwrites an unmoved entry.
+    /// buffer (kernel stacks are small). The slots are sorted by offset,
+    /// largest first, and the entries moved toward the end of the block in
+    /// that order, so every move goes to an address at or above its source
+    /// and never overwrites an unmoved entry; then the slots are sorted
+    /// back into key order. O(n log n): a scan of every slot for each entry
+    /// made compacting a full 64 KiB block cost about a million slot reads.
     pub fn compact(&mut self) -> Result<(), FormatError> {
         let n = self.as_ref().count();
+        let end = PHDR + 2 * n;
+        let off_of = |s: &[u8; 2]| usize::from(u16::from_le_bytes(*s));
+        {
+            let (slots, _) = self
+                .p
+                .get_mut(PHDR..end)
+                .ok_or(FormatError::Truncated)?
+                .as_chunks_mut::<2>();
+            slots.sort_unstable_by_key(|s| core::cmp::Reverse(off_of(s)));
+        }
         let mut heap = self.p.len() & !7;
-        let mut bound = usize::MAX; // offsets >= bound are already placed
-        for _ in 0..n {
-            // Slot with the largest offset below `bound`.
-            let mut best: Option<(usize, usize)> = None;
-            for i in 0..n {
-                let off = usize::from(rd16(self.p, PHDR + 2 * i)?);
-                if off < bound && best.is_none_or(|(_, o)| off > o) {
-                    best = Some((i, off));
-                }
-            }
-            let (i, off) = best.ok_or(FormatError::Inconsistent)?;
+        for i in 0..n {
+            let off = usize::from(rd16(self.p, PHDR + 2 * i)?);
             let nl = usize::from(*self.p.get(off + 23).ok_or(FormatError::Truncated)?);
             let esz = entry_size(nl);
             heap = heap.checked_sub(esz).ok_or(FormatError::Inconsistent)?;
-            if heap < off || off + esz > self.p.len() {
+            if heap < off || heap < end || off + esz > self.p.len() {
                 return Err(FormatError::Inconsistent);
             }
             self.p.copy_within(off..off + esz, heap);
             wr16(self.p, PHDR + 2 * i, heap as u16)?;
-            bound = off;
+        }
+        {
+            let (head, rest) = self.p.split_at_mut(end);
+            let (slots, _) = head
+                .get_mut(PHDR..)
+                .ok_or(FormatError::Truncated)?
+                .as_chunks_mut::<2>();
+            // Every entry now lies in `rest`, checked by the moves above.
+            let order = |s: &[u8; 2]| {
+                let o = off_of(s).saturating_sub(end);
+                let h = rest
+                    .get(o + 8..o + 16)
+                    .and_then(|b| <[u8; 8]>::try_from(b).ok())
+                    .map_or(0, u64::from_le_bytes);
+                let c = rest
+                    .get(o + 20..o + 22)
+                    .and_then(|b| <[u8; 2]>::try_from(b).ok())
+                    .map_or(0, u16::from_le_bytes);
+                (key(h), c)
+            };
+            slots.sort_unstable_by_key(order);
         }
         wr16(self.p, 2, heap as u16)
     }
@@ -501,25 +525,34 @@ impl<'a> DirBlock<'a> {
         if depth >= MAX_DEPTH {
             return Err(FormatError::OutOfRange);
         }
-        let mut moved = 0;
-        let mut i = 0;
-        while i < self.as_ref().count() {
-            let e = self.as_ref().entry(i)?;
-            if split_bit(e.hash, depth) {
-                let mut name = [0u8; MAX_NAME];
-                let nl = e.name.len();
-                name.get_mut(..nl)
-                    .ok_or(FormatError::Truncated)?
-                    .copy_from_slice(e.name);
-                let (ino, igen, hash, coll, ft) = (e.ino, e.igen, e.hash, e.coll, e.ftype);
-                let name = name.get(..nl).ok_or(FormatError::Truncated)?;
-                dst.insert_raw(ino, igen, hash, coll, ft, name)?;
-                self.remove(hash, name)?;
-                moved += 1;
-            } else {
-                i += 1;
+        // One pass: an entry that moves is appended to `dst` (in key
+        // order, so at the end of its slots), one that stays has its slot
+        // moved down over those that left. (Removing each moved entry by
+        // name searched and shifted the slots once per entry.)
+        let n = self.as_ref().count();
+        let mut kept = 0;
+        for i in 0..n {
+            let moves = {
+                let e = self.as_ref().entry(i)?;
+                if split_bit(e.hash, depth) {
+                    dst.insert_raw(e.ino, e.igen, e.hash, e.coll, e.ftype, e.name)?;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !moves {
+                if kept != i {
+                    let s = rd16(self.p, PHDR + 2 * i)?;
+                    wr16(self.p, PHDR + 2 * kept, s)?;
+                }
+                kept += 1;
             }
         }
-        Ok(moved)
+        for i in kept..n {
+            wr16(self.p, PHDR + 2 * i, 0)?;
+        }
+        wr16(self.p, 0, kept as u16)?;
+        Ok(n - kept)
     }
 }

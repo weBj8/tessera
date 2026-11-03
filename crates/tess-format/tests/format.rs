@@ -394,6 +394,67 @@ proptest! {
     }
 }
 
+proptest! {
+    /// Compaction (sorting slots by offset, moving, sorting back) and the
+    /// one-pass split keep every entry, its `coll` and the slot order:
+    /// both blocks pass the full check against a model, and a block full
+    /// of holes compacts to exactly its entries.
+    #[test]
+    fn dir_compact_and_split_model(
+        ops in proptest::collection::vec((0u8..4, 0u16..2000), 1..1500),
+        depth in 0u8..8,
+    ) {
+        let salt = [7u8; 16];
+        let len = 65536 - 88;
+        let mut buf = vec![0u8; len];
+        let mut model = std::collections::BTreeMap::new();
+        {
+            let mut blk = DirBlock::init(&mut buf).unwrap();
+            for (op, k) in ops {
+                let name = format!("a-somewhat-longer-file-name-{k}");
+                let h = dir::name_hash(&salt, name.as_bytes());
+                match op {
+                    0 | 1 => match blk.insert(u64::from(k) + 7, 3, h, dir::ftype::REG, name.as_bytes()) {
+                        Ok(c) => { prop_assert!(model.insert(name, (u64::from(k) + 7, h, c)).is_none()); }
+                        Err(FormatError::Exists) => prop_assert!(model.contains_key(&name)),
+                        Err(FormatError::NoSpace) => prop_assert!(!model.contains_key(&name)),
+                        Err(e) => prop_assert!(false, "{e:?}"),
+                    },
+                    2 => match blk.remove(h, name.as_bytes()) {
+                        Ok((ino, _)) => prop_assert_eq!(model.remove(&name).map(|m| m.0), Some(ino)),
+                        Err(FormatError::NotFound) => prop_assert!(!model.contains_key(&name)),
+                        Err(e) => prop_assert!(false, "{e:?}"),
+                    },
+                    _ => {
+                        blk.compact().unwrap();
+                        let free = blk.as_ref().free_bytes();
+                        let r = blk.as_ref();
+                        prop_assert_eq!(r.used_bytes() + free, len);
+                    }
+                }
+            }
+        }
+        DirBlockRef::check(&buf).unwrap();
+        let mut other = vec![0u8; len];
+        {
+            let mut a = DirBlock::new(&mut buf).unwrap();
+            let mut b = DirBlock::init(&mut other).unwrap();
+            let moved = a.split_into(&mut b, depth).unwrap();
+            prop_assert_eq!(moved, model.values().filter(|m| dir::split_bit(m.1, depth)).count());
+            a.compact().unwrap();
+        }
+        DirBlockRef::check(&buf).unwrap();
+        DirBlockRef::check(&other).unwrap();
+        let (va, vb) = (DirBlockRef::new(&buf).unwrap(), DirBlockRef::new(&other).unwrap());
+        prop_assert_eq!(va.count() + vb.count(), model.len());
+        for (name, (ino, h, c)) in &model {
+            let v = if dir::split_bit(*h, depth) { &vb } else { &va };
+            let e = v.entry(v.find(*h, name.as_bytes()).unwrap().unwrap()).unwrap();
+            prop_assert_eq!((e.ino, e.coll), (*ino, *c));
+        }
+    }
+}
+
 fn buf_view(b: &DirBlock<'_>) -> Vec<u8> {
     // Re-validate through a copy of the payload.
     let r = b.as_ref();

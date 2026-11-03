@@ -142,6 +142,8 @@ pub struct QDelta {
 
 /// Spare unit buffers kept by a [`Cache`].
 const SPARE_BUFS: usize = 32;
+/// Smaller buffers are not worth keeping.
+const SPARE_MIN: usize = 512;
 
 pub struct Cache {
     /// Inode file block → disk address, as mapped while this node held
@@ -521,17 +523,45 @@ impl Cache {
         self.dirty_bytes += len;
     }
 
-    /// Keep a dropped unit's buffer for [`Cache::copy_of`].
+    /// Keep a dropped unit's buffer for [`Cache::copy_of`]. When the
+    /// spares are full the smallest one gives way to a larger buffer: a
+    /// fresh block-sized buffer is a large page allocation, zeroed.
     fn recycle(&mut self, v: Vec<u8>) {
-        if self.spare.len() < SPARE_BUFS && v.capacity() >= 4096 {
+        if v.capacity() < SPARE_MIN {
+            return;
+        }
+        if self.spare.len() < SPARE_BUFS {
             self.spare.push(v);
+            return;
+        }
+        let small = self
+            .spare
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, b)| b.capacity())
+            .map(|(i, b)| (i, b.capacity()));
+        if let Some((i, cap)) = small
+            && cap < v.capacity()
+            && let Some(slot) = self.spare.get_mut(i)
+        {
+            *slot = v;
         }
     }
 
     /// A copy of the cached unit at `loc` (`len` bytes), in a reused
-    /// buffer when there is one.
+    /// buffer when there is one that fits: the smallest of at least `len`
+    /// bytes and at most twice that. (A small unit taking a block-sized
+    /// spare would keep it in the cache while its own small buffer, too
+    /// small to keep, is dropped: every block-sized copy would then be a
+    /// fresh allocation.)
     pub fn copy_of(&mut self, loc: Loc, len: usize) -> Result<Vec<u8>, FsError> {
-        let i = self.spare.iter().rposition(|v| v.capacity() >= len);
+        let i = self
+            .spare
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.capacity() >= len && v.capacity() / 2 <= len)
+            .min_by_key(|(_, v)| v.capacity())
+            .map(|(i, _)| i);
         let mut v = match i {
             Some(i) => self.spare.swap_remove(i),
             None => Vec::new(),
@@ -1048,6 +1078,17 @@ impl Tx {
 
     pub fn is_empty(&self) -> bool {
         self.w.is_empty() && self.zero.is_empty() && self.data.is_empty() && self.freed.is_empty()
+    }
+
+    /// Drop an aborted transaction: its unit copies go back to the
+    /// cache's spare buffers. An operation run again after a token or a
+    /// read it needed copies the same units again, and a fresh 64 KiB
+    /// buffer is an allocation per unit.
+    #[inline(never)]
+    pub fn discard(&mut self, cache: &mut Cache) {
+        for (_, (data, _)) in core::mem::take(&mut self.w) {
+            cache.recycle(data);
+        }
     }
 
     /// Merge into the cache; returns the side effects to apply.

@@ -1497,7 +1497,7 @@ impl Fs {
         if r.is_ok() && !c.alloc.seg_wait.tried.is_empty() {
             c.alloc.seg_wait.tried.clear();
         }
-        let tx = c.tx;
+        let mut tx = c.tx;
         // Bad copies found and read past are rewritten with the good one
         // (§12.3), whatever became of the operation.
         if !self.cache.heal.is_empty() {
@@ -1537,6 +1537,7 @@ impl Fs {
                 self.alloc.allocated(eff.allocated);
             }
             Err(e) => {
+                tx.discard(&mut self.cache);
                 self.alloc.restore(saved);
                 for k in core::mem::take(&mut self.alloc.segs_added) {
                     self.alloc.segs.remove(&k);
