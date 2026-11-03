@@ -964,6 +964,11 @@ struct Held {
     /// operations per handoff, not one (a handoff costs a commit and a
     /// checkpoint).
     hold_until_ms: u64,
+    /// Pinned since a revoke last found the token held ([`HOLD_IDLE_MS`]).
+    used: bool,
+    /// When a revoke waiting on the hold last saw the token used (ms;
+    /// the grant at first).
+    used_ms: u64,
     /// Revoked to a lower mode once (contended).
     revoked: bool,
     /// Range keys (§9.2): the bytes held, the pins by range, and the
@@ -983,6 +988,8 @@ impl Held {
             revoking: false,
             fresh: false,
             hold_until_ms: 0,
+            used: false,
+            used_ms: 0,
             revoked: false,
             segs: Vec::new(),
             rpins: Vec::new(),
@@ -994,6 +1001,12 @@ impl Held {
 /// How long a contended token is kept after it is granted (ms): a batch
 /// of operations per handoff. The kernel forces a revoke after 100 ms.
 pub const HOLD_MS: u64 = 50;
+
+/// A held contended token not used for this long (ms) goes at once: the
+/// hold is for a batch of the holder's operations, and it has stopped
+/// (a node that took a directory's record for one lookup kept every
+/// other node's create in it waiting the whole [`HOLD_MS`]).
+pub const HOLD_IDLE_MS: u64 = 5;
 
 /// Keys kept [`HOLD_MS`] when contended: those of user files and
 /// directories (a shared directory, a shared file) and inode records. Not
@@ -1080,6 +1093,7 @@ impl TokClient {
     pub fn touch(&mut self, key: &TokenKey) {
         if let Some(h) = self.toks.get_mut(key) {
             h.fresh = false;
+            h.used = true;
             self.fresh.remove(key);
         }
     }
@@ -1092,6 +1106,7 @@ impl TokClient {
             Some(h) if h.revoking => Pin::Revoking,
             Some(h) if covers(h.mode, mode) => {
                 h.pins += 1;
+                h.used = true;
                 if mode == Mode::Xw {
                     h.xpins += 1;
                 }
@@ -1146,6 +1161,7 @@ impl TokClient {
         }
         h.rpins.push((r, mode));
         h.pins += 1;
+        h.used = true;
         if mode == Mode::Xw {
             h.xpins += 1;
         }
@@ -1250,6 +1266,8 @@ impl TokClient {
             self.fresh.insert(key);
             if contended && now_ms != 0 {
                 e.hold_until_ms = now_ms + HOLD_MS;
+                e.used = false;
+                e.used_ms = now_ms;
             }
         }
         added
@@ -1281,6 +1299,7 @@ impl TokClient {
             self.fresh.remove(&k);
             if let Some(h) = self.toks.get_mut(&k) {
                 h.fresh = false;
+                h.used = true;
             }
         }
     }
@@ -1311,13 +1330,25 @@ impl TokClient {
         force: bool,
         now_ms: u64,
     ) -> Revoke {
+        // Kept while held and in use: a revoke seeing the token pinned
+        // since it last looked starts its idle time again.
+        let holding = match self.toks.get_mut(key) {
+            Some(h) if now_ms != 0 && h.hold_until_ms > now_ms => {
+                if h.used {
+                    h.used = false;
+                    h.used_ms = now_ms;
+                }
+                now_ms.saturating_sub(h.used_ms) < HOLD_IDLE_MS
+            }
+            _ => false,
+        };
         if key.is_range() {
             return match self.toks.get_mut(key) {
                 None => Revoke::Proceed { held: Mode::Nl },
                 Some(h)
                     if h.revoking
                         || h.rpins.iter().any(|(p, _)| overlaps(*p, r))
-                        || (!force && (h.fresh || (now_ms != 0 && h.hold_until_ms > now_ms))) =>
+                        || (!force && (h.fresh || holding)) =>
                 {
                     Revoke::Wait
                 }
@@ -1332,13 +1363,7 @@ impl TokClient {
         }
         match self.toks.get_mut(key) {
             None => Revoke::Proceed { held: Mode::Nl },
-            Some(h)
-                if h.revoking
-                    || h.pins > 0
-                    || (!force && (h.fresh || (now_ms != 0 && h.hold_until_ms > now_ms))) =>
-            {
-                Revoke::Wait
-            }
+            Some(h) if h.revoking || h.pins > 0 || (!force && (h.fresh || holding)) => Revoke::Wait,
             Some(h) => {
                 h.revoking = true;
                 Revoke::Proceed { held: h.mode }
@@ -2460,6 +2485,22 @@ mod tests {
         assert_eq!(c.begin_revoke_at(&k, false, 3010), Revoke::Wait);
         assert_eq!(
             c.begin_revoke_at(&k, false, 3000 + HOLD_MS),
+            Revoke::Proceed { held: Mode::Xw }
+        );
+        c.end_revoke(3, k, Mode::Nl);
+        // Held only while used: one not pinned for HOLD_IDLE_MS goes.
+        c.granted_at(k, Mode::Xw, 6, 6000);
+        c.used(|_| true);
+        assert_eq!(c.begin_revoke_at(&k, false, 6001), Revoke::Wait);
+        assert_eq!(c.pin(&k, Mode::Xw), Pin::Pinned);
+        c.unpin(&k);
+        assert_eq!(c.begin_revoke_at(&k, false, 6004), Revoke::Wait);
+        assert_eq!(
+            c.begin_revoke_at(&k, false, 6004 + HOLD_IDLE_MS - 1),
+            Revoke::Wait
+        );
+        assert_eq!(
+            c.begin_revoke_at(&k, false, 6004 + HOLD_IDLE_MS),
             Revoke::Proceed { held: Mode::Xw }
         );
         // A system file's tokens are never held.
