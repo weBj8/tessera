@@ -12,10 +12,13 @@
  * it here when that keeps failing. A metanode that has not changed the
  * directory lately, nor run a change of another node than the requester,
  * says so (IDLE); once it has said so for a second of the requester's
- * shipping, the requester's next change takes the token instead,
- * and so does its next lookup, unless it shipped a change lately. An IDLE
- * answer to a lookup lets only lookups take the token (in RO): it says
- * nothing about who changes the directory next.
+ * changes, the requester's next change takes the token instead. A lookup
+ * is answered IDLE when nobody changed the directory for TESS_DIR_QUIET,
+ * and the requester's next lookup takes the token in RO (unless it shipped
+ * a change itself that recently): readers share RO, so a directory nobody
+ * changes is read where it is used, not through the metanode for every
+ * path walk. Its metanode stays known: the readers' next change ships
+ * there, and the metanode takes XW back from them.
  * Operations shipped and not committed yet are committed by the next
  * fsync or syncfs of this node (tess_dir_commit).
  *
@@ -34,6 +37,10 @@
 /* A metanode that changed a directory, or ran a change of a node other
  * than the requester, this recently is not idle. */
 #define TESS_DIR_BUSY (1 * HZ)
+/* A directory nobody changed this long is idle for lookups: a reader
+ * taking RO costs the next change one revoke round, at most every
+ * TESS_DIR_QUIET, while a lookup shipped costs a round trip each. */
+#define TESS_DIR_QUIET (HZ / 10)
 /* Entries kept before unused ones are dropped, and how long unused. */
 #define TESS_DIRS_KEEP 4096
 #define TESS_DIRS_UNUSED (60 * HZ)
@@ -52,6 +59,12 @@ struct tess_dirm {
 	u32 node;		/* its metanode (0: none known) */
 	bool take;		/* the metanode is idle: take the token */
 	bool take_ro;		/* it was idle for a lookup: take it in RO */
+	/* As a requester: the metanode made this directory for this node;
+	 * its first answer here says whether to take the token (IDLE). */
+	bool made;
+	/* As its metanode: the node this directory was made for, while
+	 * nobody else changed it (0: none). */
+	u32 made_for;
 	unsigned long local;	/* jiffies of the last operation run here */
 	unsigned long shipped;	/* jiffies of the last change shipped from here */
 	unsigned long used;	/* jiffies of the last use of the entry */
@@ -182,7 +195,9 @@ out:
  * keeps this node busy as its metanode; lookups do not: a node holding a
  * directory in XW that it only reads lets the next requester take it.
  * `held` is the mode this node holds the directory's token in now: a
- * take of it in that mode is done. */
+ * take of it in that mode is done. Holding it in XW, this node is the
+ * metanode; holding it in RO, a reader, it still ships its changes to
+ * the metanode it knows. */
 static void dir_ran_here(struct tess_dirs *ds, u64 dir, u32 mode, u32 held)
 {
 	struct tess_dirm *m;
@@ -192,11 +207,15 @@ static void dir_ran_here(struct tess_dirs *ds, u64 dir, u32 mode, u32 held)
 	if (m) {
 		if (mode == TESS_MODE_XW)
 			m->local = jiffies;
-		if (held == TESS_MODE_XW)
+		/* Used here: no longer only its maker's (serve). */
+		m->made_for = 0;
+		if (held == TESS_MODE_XW) {
 			m->take = false;
+			m->node = 0;
+			m->made = false;
+		}
 		if (held >= TESS_MODE_RO)
 			m->take_ro = false;
-		m->node = 0;
 	}
 	mutex_unlock(&ds->lock);
 }
@@ -232,7 +251,7 @@ static u32 dir_route(struct tess_sb *s, u64 dir, u32 mode)
 			 * create again) before its first token request. */
 			take = true;
 		} else if (m && m->take_ro && mode == TESS_MODE_RO &&
-			   time_after(jiffies, m->shipped + TESS_DIR_BUSY)) {
+			   time_after(jiffies, m->shipped + TESS_DIR_QUIET)) {
 			/* Idle for a lookup: lookups take it in RO, which
 			 * other readers share. A change does not: once the
 			 * readers of a shared directory all held it in RO,
@@ -253,6 +272,12 @@ static u32 dir_route(struct tess_sb *s, u64 dir, u32 mode)
 	}
 	if (node)
 		return node;
+	/* Not known: ask. A single other holder gets the operation shipped
+	 * (it is the metanode then, in XW to run it); several readers in RO
+	 * are revoked and this node is the metanode, which the others then
+	 * find alone in XW and ship to. (Taking XW here without asking,
+	 * every reader of a directory none of them knew a metanode of took
+	 * it from the others in turn.) */
 	r = tess_tok_get_or_ship(s, dir, mode, &node);
 	if (r != 1) {
 		/* Granted, or an error the operation meets again here. */
@@ -261,8 +286,10 @@ static u32 dir_route(struct tess_sb *s, u64 dir, u32 mode)
 	}
 	mutex_lock(&ds->lock);
 	m = dirm_get(ds, dir);
-	if (m)
+	if (m && m->node != node) {
 		m->node = node;
+		m->made = false;
+	}
 	mutex_unlock(&ds->lock);
 	return node;
 }
@@ -367,7 +394,22 @@ static void dir_answered(struct tess_sb *s, const struct tess_dirop *op,
 
 	mutex_lock(&ds->lock);
 	m = dirm_get(ds, op->dir);
-	if (m && m->node == node && !(r->flags & TESS_DIRR_IDLE)) {
+	if (m && m->node == node && m->made) {
+		/* The first answer in a directory the metanode made for this
+		 * node: IDLE when nobody else changed it since, and this node
+		 * takes it with its next operation, as if it had made it
+		 * itself (its maker is its likely user). Not IDLE: others
+		 * use it already, and taking it would move it under them. */
+		m->made = false;
+		if (r->flags & TESS_DIRR_IDLE)
+			m->take = true;
+	} else if (m && m->node == node && op->op == TESS_DIROP_LOOKUP) {
+		/* Nobody changed the directory lately: lookups take it in
+		 * RO from now on. Lookups say nothing about the changes'
+		 * idle period below. */
+		if (r->flags & TESS_DIRR_IDLE)
+			m->take_ro = true;
+	} else if (m && m->node == node && !(r->flags & TESS_DIRR_IDLE)) {
 		m->idling = false;
 	} else if (m && m->node == node) {
 		/* Taken when the metanode has been idle for a whole busy
@@ -381,24 +423,20 @@ static void dir_answered(struct tess_sb *s, const struct tess_dirop *op,
 			m->idle_from = jiffies;
 		}
 		m->idle_last = jiffies;
-		if (time_after_eq(jiffies, m->idle_from + TESS_DIR_BUSY)) {
-			if (op->op == TESS_DIROP_LOOKUP)
-				m->take_ro = true;
-			else
-				m->take = true;
-		}
+		if (time_after_eq(jiffies, m->idle_from + TESS_DIR_BUSY))
+			m->take = true;
 	}
 	if (m && dir_changed(op, r))
 		m->shipped = jiffies;
 	if (!r->err && op->op == TESS_DIROP_CREATE && S_ISDIR(r->attr.mode)) {
-		/* A directory the metanode made for this node: this node
-		 * takes its token with its first change in it, as if it had
-		 * made it itself (its creator is its likely user, §9.8). */
+		/* A directory the metanode made for this node: the metanode
+		 * says with its first answer in it whether this node takes
+		 * it (§9.8). */
 		struct tess_dirm *n = dirm_get(ds, r->attr.ino);
 
 		if (n) {
 			n->node = node;
-			n->take = true;
+			n->made = true;
 		}
 	}
 	if (!r->err && dir_changed(op, r)) {
@@ -953,10 +991,22 @@ static void serve(struct tess_sb *s, u32 from, const struct tess_dirop *op,
 	mutex_lock(&s->dirs->lock);
 	/* A directory this node only now learns of is not idle yet: its
 	 * operations here may be about to start (a new directory, or a
-	 * node's first change shipped in before its own first create). */
+	 * node's first change shipped in before its own first create).
+	 * For a lookup, idle is unchanged by anyone for TESS_DIR_QUIET.
+	 * A directory made here for `from` that nobody else used since is
+	 * idle for it at once: its maker takes it (dir_answered). */
 	m = dirm_get(s->dirs, op->dir);
-	idle = m && time_after(jiffies, m->local + TESS_DIR_BUSY) &&
-	       !others_busy(m, from);
+	if (m && m->made_for && m->made_for != from)
+		m->made_for = 0;
+	if (m && m->made_for)
+		idle = true;
+	else if (op->op == TESS_DIROP_LOOKUP)
+		idle = m && time_after(jiffies, m->local + TESS_DIR_QUIET) &&
+		       (!m->by[0] ||
+			time_after(jiffies, m->at[0] + TESS_DIR_QUIET));
+	else
+		idle = m && time_after(jiffies, m->local + TESS_DIR_BUSY) &&
+		       !others_busy(m, from);
 	mutex_unlock(&s->dirs->lock);
 	r->err = serve_op(s, from, op, r);
 	if (idle)
@@ -964,6 +1014,14 @@ static void serve(struct tess_sb *s, u32 from, const struct tess_dirop *op,
 	if (!r->err && dir_changed(op, r)) {
 		served_change(s->dirs, op->dir, from);
 		serve_changed(s, r);
+	}
+	if (!r->err && op->op == TESS_DIROP_CREATE && S_ISDIR(r->attr.mode)) {
+		/* Made for `from`: idle for it until another node uses it. */
+		mutex_lock(&s->dirs->lock);
+		m = dirm_get(s->dirs, r->attr.ino);
+		if (m)
+			m->made_for = from;
+		mutex_unlock(&s->dirs->lock);
 	}
 }
 
