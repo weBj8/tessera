@@ -1293,7 +1293,33 @@ struct tess_reap {
 	u64 ino;
 	u32 gen;
 	bool reg;
+	bool here;	/* sent here by another node: not sent on */
 };
+
+/*
+ * Have `node`, which holds the file's InodeObj token (it wrote the file,
+ * so its blocks are mostly in its allocation regions), free orphan
+ * `r->ino` (DirOp REAP, §10.4): true when it did (or found it freed or
+ * open). Freed here, the allocation-map tokens of the regions came here
+ * one at a time while that node allocated from them (GPFS routes a
+ * deallocation to the node using the region likewise, FAST '02 §3.5).
+ */
+static bool reap_send(struct tess_sb *s, u32 node, const struct tess_reap *r)
+{
+	struct tess_dirop *op = kzalloc(sizeof(*op), GFP_NOFS);
+	struct tess_dir_reply rep;
+	int err;
+
+	if (!op)
+		return false;
+	op->op = TESS_DIROP_REAP;
+	op->ino = r->ino;
+	op->mode = r->gen;
+	op->now = tess_now();
+	err = tess_dir_call(node, s->fs_id, op, &rep);
+	kfree(op);
+	return !err && !rep.err && !(rep.flags & TESS_DIRR_NOT_METANODE);
+}
 
 static int reap_one(struct tess_sb *s, const struct tess_reap *r)
 {
@@ -1302,6 +1328,20 @@ static int reap_one(struct tess_sb *s, const struct tess_reap *r)
 
 	if (!r->reg)
 		return tess_free_orphan(s, r->ino, r->gen);
+	if (!r->here && READ_ONCE(s->dir_ship)) {
+		u32 held, node = 0;
+
+		tess_lock(s);
+		held = tess_fs_tok_mode(s->fs, TESS_KEY_INOOBJ, r->ino);
+		tess_unlock(s);
+		/* Held by one other node (get_or_ship never names this
+		 * one): that node frees it; held by several, or by
+		 * nobody: taken here, freed here. */
+		if (held < TESS_MODE_XW &&
+		    tess_tok_get_or_ship(s, r->ino, TESS_MODE_XW, &node) == 1 &&
+		    node && reap_send(s, node, r))
+			return 0;
+	}
 	/* Other nodes write back and drop the file's data first. The
 	 * tokens freeing takes (its blocks, its open token) come in the
 	 * same round trip where nobody holds them. */
@@ -1436,6 +1476,7 @@ void tess_reap(struct tess_sb *s, u64 ino, u32 gen, bool reg)
 	r->ino = ino;
 	r->gen = gen;
 	r->reg = reg;
+	r->here = false;
 	spin_lock(&s->reap_lock);
 	list_add_tail(&r->list, &s->reaps);
 	if (!s->n_reaps++)
@@ -1447,6 +1488,35 @@ void tess_reap(struct tess_sb *s, u64 ino, u32 gen, bool reg)
 		      msecs_to_jiffies(TESS_REAP_QUIET_MS));
 	spin_unlock(&s->reap_lock);
 	mod_delayed_work(system_unbound_wq, &s->reap_work, delay);
+}
+
+/*
+ * Free orphan `ino` of generation `gen` (0: any), a regular file another
+ * node sent here (DirOp REAP): 0 freed or left (open, gone), or an error.
+ * Runs on the DIR workqueue; the sender's reaper waits for it, so its
+ * syncfs still finds the file freed.
+ */
+int tess_reap_here(struct tess_sb *s, u64 ino, u32 gen)
+{
+	struct tess_reap r = { .ino = ino, .gen = gen, .reg = true,
+			       .here = true };
+	int err;
+
+	/* Open here: noted, as a revoke of its Open token in XW would be
+	 * (tess_flock_revoke), so its last close here frees it. Checked and
+	 * noted under the mount lock, which tess_file_release unpins under
+	 * before it looks for the note. */
+	tess_lock(s);
+	err = tess_fs_tok_pins(s->fs, TESS_KEY_OPEN, ino) > 0;
+	if (err && xa_err(xa_store(&s->open_wanted, ino, xa_mk_value(1),
+				   GFP_NOFS)))
+		pr_warn_ratelimited("tessera: no memory to note that inode %llu was unlinked elsewhere; it is freed at the next mount\n",
+				    ino);
+	tess_unlock(s);
+	if (err)
+		return 0;
+	err = reap_one(s, &r);
+	return err < 0 ? err : 0;
 }
 
 /* Free the inodes queued so far now (syncfs, unmount, low space). */

@@ -977,6 +977,10 @@ static void serve(struct tess_sb *s, u32 from, const struct tess_dirop *op,
 			tess_shed(s);
 		return;
 	}
+	if (op->op == TESS_DIROP_REAP) {
+		r->err = tess_reap_here(s, op->ino, op->mode);
+		return;
+	}
 	tess_lock(s);
 	held = tess_fs_tok_mode(s->fs, TESS_KEY_INOOBJ, op->dir);
 	tess_unlock(s);

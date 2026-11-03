@@ -215,6 +215,12 @@
 #define TESS_DIROP_COMMIT 8
 
 /**
+ * Free orphan `ino` (generation in `mode`) on the node holding its
+ * inode-object token; `dir` and the names are unused (§10.4).
+ */
+#define TESS_DIROP_REAP 9
+
+/**
  * `CREATE`: an existing `name` is returned instead of `EEXIST`.
  */
 #define TESS_DIRF_OPEN 1

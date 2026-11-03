@@ -49,6 +49,9 @@ pub const TESS_DIROP_UNLINK: u32 = 5;
 pub const TESS_DIROP_RMDIR: u32 = 6;
 pub const TESS_DIROP_RENAME: u32 = 7;
 pub const TESS_DIROP_COMMIT: u32 = 8;
+/// Free orphan `ino` (generation in `mode`) on the node holding its
+/// inode-object token; `dir` and the names are unused (§10.4).
+pub const TESS_DIROP_REAP: u32 = 9;
 /// `CREATE`: an existing `name` is returned instead of `EEXIST`.
 pub const TESS_DIRF_OPEN: u32 = 1;
 /// `LOOKUP`: only the inode number (`attr.ino`); the requester checks the
@@ -82,6 +85,7 @@ const _: () = {
     assert!(TESS_DIROP_RMDIR == dir_op::RMDIR as u32);
     assert!(TESS_DIROP_RENAME == dir_op::RENAME as u32);
     assert!(TESS_DIROP_COMMIT == dir_op::COMMIT as u32);
+    assert!(TESS_DIROP_REAP == dir_op::REAP as u32);
     assert!(TESS_DIRF_OPEN == dir_flags::OPEN);
     assert!(TESS_DIRF_NAME == dir_flags::NAME);
     assert!(TESS_DIRF_RENAME_SHIFT == dir_flags::RENAME_SHIFT);

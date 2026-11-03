@@ -322,6 +322,7 @@ fn message_invariants() {
     for ok in [
         dirop(dir_op::CREATE, dir_flags::OPEN, b"f"),
         dirop(dir_op::LOOKUP, dir_flags::NAME, b"f"),
+        dirop(dir_op::REAP, 0, b""),
     ] {
         assert_eq!(inv(&ok), Ok(ok.clone()));
     }

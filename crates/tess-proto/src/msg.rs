@@ -325,7 +325,13 @@ pub mod dir_op {
     /// Make the operations shipped so far durable (fsync on the
     /// requester).
     pub const COMMIT: u8 = 8;
-    pub const MAX: u8 = COMMIT;
+    /// Free orphan `ino` of generation `mode` (0: any) where its blocks
+    /// are: a node that would free a file whose inode-object token
+    /// another node holds sends it there (§10.4). `dir` and the names are
+    /// unused. The receiver frees it (or, with the file open there, leaves it
+    /// to its last close) and answers once done.
+    pub const REAP: u8 = 9;
+    pub const MAX: u8 = REAP;
 }
 
 /// `DirOp.flags`.
