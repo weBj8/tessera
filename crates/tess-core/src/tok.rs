@@ -267,6 +267,9 @@ struct Waiter {
     budget: u32,
     /// The bytes it revokes (range keys): requests for others go on.
     range: Range64,
+    /// Its requests answered `Busy` in this turn: a holder asking again
+    /// (it gave the key up) is granted in the first round only.
+    rounds: u32,
 }
 
 impl KeyState {
@@ -641,8 +644,14 @@ impl TokServer {
                 });
                 continue;
             }
-            // A writer is revoking this key: others wait their turn (a
-            // holder asking again for what it holds is not taking a turn).
+            // A writer is revoking this key: others wait their turn. A
+            // holder asking again for what it holds has given it up to the
+            // writer: granted in the writer's first round (a retry sleep
+            // of every old holder cost more than the writer's second
+            // round), not after it. Granted every time, a reader that
+            // re-asks within a millisecond held the key again whenever
+            // the writer came back: a node growing the inode file
+            // revoked another node's reads of it 4,000 times in 4 s.
             let holds = if r.key.is_range() {
                 covers_range(&st.segs_of(from), r.required, r.mode)
             } else {
@@ -652,7 +661,7 @@ impl TokServer {
             };
             if let Some(w) = st.waiter.as_mut()
                 && w.node != from
-                && !holds
+                && !(holds && w.rounds <= 1)
                 && overlaps(w.range, r.required)
             {
                 if w.budget > 0 {
@@ -733,7 +742,11 @@ impl TokServer {
                 // single holder instead (§9.8).
                 let ships =
                     a.flags & tess_proto::msg::acq_flags::SHIP != 0 && conflicting.len() == 1;
-                if idx == 0
+                if let Some(w) = st.waiter.as_mut()
+                    && w.node == from
+                {
+                    w.rounds = w.rounds.saturating_add(1);
+                } else if idx == 0
                     && r.mode == Mode::Xw
                     && st.waiter.is_none()
                     && !r.key.is_held_by_users()
@@ -743,6 +756,7 @@ impl TokServer {
                         node: from,
                         budget: WAITER_BUDGET,
                         range: r.desired,
+                        rounds: 1,
                     });
                 }
                 results.push(TokResult::Busy {
@@ -2272,6 +2286,73 @@ mod tests {
         assert!(matches!(
             ts.acquire(FS, 2, &b).results[0],
             TokResult::Granted { .. }
+        ));
+    }
+
+    /// A reader that gave the key up to a writer and asks again is granted
+    /// in the writer's first round only: after that it waits its turn, or
+    /// a reader re-asking at once holds the key whenever the writer comes
+    /// back (one acquire of the inode file's object token took 4,000
+    /// revoke rounds of another node's reads).
+    #[test]
+    fn a_holder_asking_again_waits_after_the_writers_first_round() {
+        let mut ts = TokServer::new();
+        let req = |mode, replies: Vec<TokRevokeReply>| TokAcquire {
+            req_id: 1,
+            epochs: Epochs { mem: 1, role: 0 },
+            flags: 0,
+            keys: vec![TokReq {
+                key: META,
+                mode,
+                required: Range64::FULL,
+                desired: Range64::FULL,
+            }],
+            revoke_replies: replies,
+        };
+        let reply = |seq| TokRevokeReply {
+            ticket: 1,
+            key: META,
+            kept_mode: Mode::Nl,
+            kept: Vec::new(),
+            seq,
+            data: None,
+        };
+        let TokResult::Granted { seq, .. } = ts.acquire(FS, 1, &req(Mode::Ro, vec![])).results[0]
+        else {
+            panic!()
+        };
+        // Round 1 of node 2's turn: node 1, which gave it up, asks again
+        // and is granted.
+        assert!(matches!(
+            ts.acquire(FS, 2, &req(Mode::Xw, vec![])).results[0],
+            TokResult::Busy { .. }
+        ));
+        let TokResult::Granted { seq: seq1, .. } =
+            ts.acquire(FS, 1, &req(Mode::Ro, vec![])).results[0]
+        else {
+            panic!()
+        };
+        // Round 2: its reply is older than that grant; node 1 asking again
+        // now waits.
+        assert!(matches!(
+            ts.acquire(FS, 2, &req(Mode::Xw, vec![reply(seq)])).results[0],
+            TokResult::Busy { .. }
+        ));
+        assert!(matches!(
+            ts.acquire(FS, 1, &req(Mode::Ro, vec![])).results[0],
+            TokResult::Denied {
+                err: tess_proto::msg::TokErr::Recovering,
+                ..
+            }
+        ));
+        assert!(matches!(
+            ts.acquire(FS, 2, &req(Mode::Xw, vec![reply(seq1)])).results[0],
+            TokResult::Granted { .. }
+        ));
+        // The turn is over: node 1 is answered again (Busy: node 2 holds).
+        assert!(matches!(
+            ts.acquire(FS, 1, &req(Mode::Ro, vec![])).results[0],
+            TokResult::Busy { .. }
         ));
     }
 
