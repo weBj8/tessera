@@ -108,12 +108,25 @@ impl Client {
 
     /// Read-modify-write: run `f` on the current configuration and commit
     /// the result; on a concurrent change, read again and rerun `f`.
+    ///
+    /// A proposal answered "retry" (its leader was deposed, a forward timed
+    /// out) may still have been committed: the resent request then meets
+    /// its own change as a conflict. If the configuration read next is the
+    /// one proposed, that change went in and is not made again — rerunning
+    /// a non-idempotent `f` (add an NSD, a node, a file system) on it would
+    /// fail as a duplicate.
     pub fn update<T>(
         &self,
         mut f: impl FnMut(&mut ClusterConfig) -> Res<T>,
     ) -> Res<(T, ClusterConfig)> {
+        let mut sent: Option<(T, ClusterConfig)> = None;
         for _ in 0..100 {
             let base = self.require()?;
+            if let Some((v, next)) = sent.take()
+                && same_but_epoch(&base, &next)
+            {
+                return Ok((v, base));
+            }
             let mut next = base.clone();
             let v = f(&mut next)?;
             let req = Request::Update {
@@ -125,7 +138,7 @@ impl Client {
                     next.cluster.epoch = epoch;
                     return Ok((v, next));
                 }
-                Response::Conflict => continue,
+                Response::Conflict => sent = Some((v, next)),
                 r => return Err(format!("unexpected reply {r:?}").into()),
             }
         }
@@ -153,5 +166,98 @@ impl Client {
             Response::Error(e) => Err(text(&e).into()),
             r => Err(format!("unexpected reply {r:?}").into()),
         }
+    }
+}
+
+/// `a` and `b` are the same configuration but for the epoch (which a commit
+/// sets itself).
+fn same_but_epoch(a: &ClusterConfig, b: &ClusterConfig) -> bool {
+    let mut b = b.clone();
+    b.cluster.epoch = a.cluster.epoch;
+    *a == b
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+    use super::*;
+    use crate::config::{NsdConfig, NsdState};
+    use crate::proto::write_frame;
+    use std::os::unix::net::UnixListener;
+
+    /// An NSD added through a leader that was deposed after committing it:
+    /// the answer is "retry", the resent request conflicts with its own
+    /// change, and the NSD is there once — not refused as a duplicate (a
+    /// benchmark's `tess nsd create` failed so).
+    #[test]
+    fn a_committed_change_answered_retry_is_not_made_twice() {
+        let dir = std::env::temp_dir().join(format!("tess-api-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("api.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        let mut c = ClusterConfig::new("t", [0xab; 16]);
+        c.add_node(
+            None,
+            "n1",
+            crate::config::parse_endpoint("10.0.0.1").unwrap(),
+            true,
+        )
+        .unwrap();
+        let d = NsdConfig {
+            full_repair: false,
+            state: NsdState::Up,
+            name: "d1".into(),
+            id: "00112233445566778899aabbccddeeff".into(),
+            server: "n1".into(),
+            device: "/dev/vdb".into(),
+            fg: 1,
+        };
+        let srv = std::thread::spawn({
+            let c = c.clone();
+            move || {
+                // The committed state once the first proposal went in.
+                let mut after: Option<ClusterConfig> = None;
+                let mut updates = 0;
+                for s in l.incoming() {
+                    let mut s = s.unwrap();
+                    let cur = after.clone().unwrap_or_else(|| c.clone());
+                    let resp = match read_frame::<Request>(&mut s).unwrap() {
+                        Request::Get => {
+                            Response::Config(Bytes(cur.to_toml().unwrap().into_bytes()))
+                        }
+                        Request::Update { base_epoch, config } => {
+                            updates += 1;
+                            if base_epoch != cur.cluster.epoch {
+                                Response::Conflict
+                            } else {
+                                let mut n =
+                                    ClusterConfig::parse(&String::from_utf8_lossy(&config.0))
+                                        .unwrap();
+                                n.cluster.epoch = base_epoch + 1;
+                                after = Some(n);
+                                Response::Retry(Bytes(b"leadership changed".to_vec()))
+                            }
+                        }
+                        r => panic!("unexpected {r:?}"),
+                    };
+                    write_frame(&mut s, &resp).unwrap();
+                    if updates == 2
+                        && matches!(resp, Response::Config(_))
+                        && let Some(a) = after
+                    {
+                        return a;
+                    }
+                }
+                unreachable!()
+            }
+        });
+        let (_, got) = Client::new(&sock)
+            .update(|c| Ok(c.add_nsd(d.clone())?))
+            .unwrap();
+        let committed = srv.join().unwrap();
+        assert_eq!(got, committed);
+        assert_eq!(got.nsds.iter().filter(|n| n.name == "d1").count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
