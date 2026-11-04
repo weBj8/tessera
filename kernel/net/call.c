@@ -355,6 +355,44 @@ int tess_dir_call(u32 node, const u8 fs_id[16], const struct tess_dirop *op,
 	return err;
 }
 
+/* An FMAP reply: the answer and up to TESS_FILE_MAP_MAX locations of
+ * about 40 bytes each. */
+#define TESS_FMAP_REPLY_MAX (TESS_DIR_REPLY_MAX + 40 * TESS_FILE_MAP_MAX)
+
+/*
+ * Ask `node`, a file's metanode, to map blocks for a writeback of this
+ * node (FMAP, §9.9). The number of locations decoded into loc[..max] and
+ * unwritten[..max] with the answer in `r`, or the call's error.
+ */
+int tess_dir_call_locs(u32 node, const u8 fs_id[16],
+		       const struct tess_dirop *op, struct tess_dir_reply *r,
+		       struct tess_loc *loc, bool *unwritten, u32 max)
+{
+	u8 *buf = kmalloc(TESS_FMAP_REPLY_MAX, GFP_NOFS);
+	struct tess_call c;
+	int err;
+
+	if (!buf)
+		return -ENOMEM;
+	call_init(&c, buf, TESS_FMAP_REPLY_MAX);
+	c.var_len = true;
+	mutex_lock(&tm.lock);
+	call_add(&c);
+	err = tess_node_dir_call(tm.node, c.cookie, node, fs_id, op);
+	if (err)
+		list_del_init(&c.list);
+	else
+		tess_run_actions();
+	mutex_unlock(&tm.lock);
+	if (!err)
+		err = call_wait(&c);
+	if (!err)
+		err = tess_dir_reply_decode_locs(buf, c.size, r, loc, unwritten,
+						 max);
+	kfree(buf);
+	return err;
+}
+
 /*
  * One POSIX lock request to the lock home of `fs_id` (§11.9). 0, -EBUSY
  * (a set conflicts) or an error; `conflict` and `found` describe the

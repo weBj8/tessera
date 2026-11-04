@@ -339,8 +339,31 @@ pub mod dir_op {
     /// `attr`, or an error when it no longer holds the token in XW (the
     /// requester then revokes as before).
     pub const ATTR: u8 = 10;
-    pub const MAX: u8 = ATTR;
+    /// Map logical blocks `ino..ino + mode` of file `dir` whole, as for a
+    /// writeback of whole blocks (§9.9): a node writing a file whose
+    /// inode-object token another node holds (the file's metanode) asks
+    /// it to map the blocks instead of taking the token, which would
+    /// hand the block map back and forth between the writers of one
+    /// file. At most [`MAX_FILE_MAP`] blocks. The receiver allocates,
+    /// makes new blocks durable (commits) and answers each block's
+    /// location as a [`FileLoc`] in the reply's bulk; the requester
+    /// journals the write intents of blocks with copies it overwrites
+    /// in place itself, then writes the data.
+    pub const FMAP: u8 = 11;
+    /// Blocks `ino..ino + mode` of file `dir`, mapped by an `FMAP`
+    /// unwritten, are written: clear the flag, durably (commits).
+    pub const FWRITTEN: u8 = 12;
+    /// Publish the size (`rdev`), mtime (`now`) and ctime (`target`: 8
+    /// bytes of seconds and 4 of nanoseconds, little-endian) of file
+    /// `dir`, only growing, as the writer's inode writeback would (§9.2);
+    /// with [`super::dir_flags::SYNC`], durably. `attr` answers the
+    /// inode after.
+    pub const FSIZE: u8 = 13;
+    pub const MAX: u8 = FSIZE;
 }
+
+/// Most blocks one `FMAP` maps (the kernel's writeback group).
+pub const MAX_FILE_MAP: u32 = 256;
 
 /// `DirOp.flags`.
 pub mod dir_flags {
@@ -353,7 +376,9 @@ pub mod dir_flags {
     pub const NAME: u32 = 1 << 1;
     /// `RENAME`: the Linux `RENAME_*` flags, shifted by this.
     pub const RENAME_SHIFT: u32 = 8;
-    pub const ALL: u32 = OPEN | NAME | (0xff << RENAME_SHIFT);
+    /// `FSIZE`: commit before answering (an fsync on the requester).
+    pub const SYNC: u32 = 1 << 2;
+    pub const ALL: u32 = OPEN | NAME | SYNC | (0xff << RENAME_SHIFT);
 }
 
 /// `DirOpReply.flags`.
@@ -395,6 +420,13 @@ msgs! {
         pub ino: u64, pub mode: u32, pub umask: u32, pub uid: u32, pub gid: u32,
         pub rdev: u64, pub now: Ts,
     }
+    /// One block an `FMAP` mapped, in its reply's bulk (a `Vec<FileLoc>`):
+    /// its location and its other copies' (`disk` 0: none), and whether
+    /// it is unwritten (`FWRITTEN` once written).
+    pub struct FileLoc {
+        pub disk: u32, pub off: u64, pub alt0_disk: u32, pub alt0_off: u64,
+        pub alt1_disk: u32, pub alt1_off: u64, pub unwritten: bool,
+    }
     /// `err`: 0 or the errno of the operation (positive). `attr`: the inode
     /// looked up, created, linked, removed (its link count after) or
     /// renamed; `dir`: the directory after the operation.
@@ -412,6 +444,8 @@ impl DirOp {
             || !name_ok(&self.name)
             || !name_ok(&self.name2)
             || self.target.0.len() > MAX_LINK_TARGET
+            || (matches!(self.op, dir_op::FMAP | dir_op::FWRITTEN)
+                && (self.mode == 0 || self.mode > MAX_FILE_MAP))
         {
             return Err(WireError::Invalid);
         }

@@ -45,8 +45,10 @@ pub const PROTO_VERSION: u8 = 1;
 /// write cache (journal records of file data, §8.6). Level 3: namespace
 /// operations shipped to a directory's metanode (DIR service, §9.8).
 /// Level 4: a `stat` asks a file's writer for its size and times (DIR
-/// `ATTR`, §9.2).
-pub const FEATURE_LEVEL: u32 = 4;
+/// `ATTR`, §9.2). Level 5: a node writing a file another node holds the
+/// block map of asks that node to map its blocks and publish its size (DIR
+/// `FMAP`/`FWRITTEN`/`FSIZE`, §9.9).
+pub const FEATURE_LEVEL: u32 = 5;
 /// Oldest committed level this build can run in (mixed-version window:
 /// N and N+1).
 pub const MIN_FEATURE_LEVEL: u32 = 1;

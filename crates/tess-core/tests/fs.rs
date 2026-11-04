@@ -2704,6 +2704,44 @@ fn whole_block_ranges_map_and_complete_together() {
     assert!(r.clean(), "{:?}", r.problems);
 }
 
+/// A file's metanode maps blocks for another node's writes (§9.9)
+/// without opening write intents in its own journal: the writer opens
+/// them in its journal (`note_write_intents`) for the blocks with copies
+/// it overwrites in place; unwritten blocks need none.
+#[test]
+fn blocks_mapped_for_another_node_leave_the_intents_to_it() {
+    let mut d = Disks::new(&[96 * MB, 96 * MB]);
+    let id = d.mkfs_copies(1, &[], 0, 2);
+    let mut fs = d.mount(id, 0);
+    let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG | 0o644).unwrap();
+    // Blocks 0..4 written before: overwrites in place from now on.
+    drive(&mut fs, &mut d, |x| x.map_whole_range(f, 0, 4)).unwrap();
+    drive(&mut fs, &mut d, |x| x.written_range(f, 0, 4)).unwrap();
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    let before = fs.intent_stats().0;
+    let v = drive(&mut fs, &mut d, |x| x.map_whole_range_for_other(f, 0, 8)).unwrap();
+    assert_eq!(v.len(), 8);
+    for (i, (_, a, u)) in v.iter().enumerate() {
+        assert_eq!(*u, i >= 4, "block {i}");
+        assert_ne!(a.0[0], Loc::NONE, "block {i} has its second copy");
+    }
+    assert_eq!(
+        fs.intent_stats().0,
+        before,
+        "no intent opened for the other node"
+    );
+    // The writer's side: blocks 0..4 overwrite copies in place.
+    drive(&mut fs, &mut d, |x| x.note_write_intents(f, &[0, 1, 2, 3])).unwrap();
+    assert!(
+        fs.intent_stats().0 > before,
+        "the writer's intents are open"
+    );
+    drive(&mut fs, &mut d, |x| x.note_write_intents(f, &[])).unwrap();
+    drive(&mut fs, &mut d, |x| x.written_range(f, 4, 4)).unwrap();
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+}
+
 /// Data blocks with two copies (§12): on disks of different failure
 /// groups; written to both; read from the other when one disk is down;
 /// a disk down while written is repaired from the other copy; restripe

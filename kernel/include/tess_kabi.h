@@ -226,6 +226,27 @@
 #define TESS_DIROP_ATTR 10
 
 /**
+ * Map whole blocks `ino..ino + mode` of file `dir` at its metanode
+ * (`tess_proto::msg::dir_op::FMAP`); the reply carries their locations.
+ */
+#define TESS_DIROP_FMAP 11
+
+/**
+ * Blocks an `FMAP` mapped unwritten are written (`dir_op::FWRITTEN`).
+ */
+#define TESS_DIROP_FWRITTEN 12
+
+/**
+ * Publish a file's size and times at its metanode (`dir_op::FSIZE`).
+ */
+#define TESS_DIROP_FSIZE 13
+
+/**
+ * Most blocks one `FMAP` maps.
+ */
+#define TESS_FILE_MAP_MAX 256
+
+/**
  * `CREATE`: an existing `name` is returned instead of `EEXIST`.
  */
 #define TESS_DIRF_OPEN 1
@@ -235,6 +256,11 @@
  * generation of the inode it has itself.
  */
 #define TESS_DIRF_NAME 2
+
+/**
+ * `FSIZE`: commit before answering.
+ */
+#define TESS_DIRF_SYNC 4
 
 /**
  * `RENAME`: the `RENAME_*` flags are shifted by this.
@@ -658,6 +684,21 @@ struct tess_copy {
 };
 
 /**
+ * Where a block of file data is: its first copy and the others.
+ */
+struct tess_loc {
+  uint32_t disk;
+  uint64_t off;
+  struct tess_copy alt[2];
+  /**
+   * The file block (`ino` 0: none): a copy a write misses is reported
+   * for it (`tess_fs_missed_data`).
+   */
+  uint64_t ino;
+  uint64_t logical;
+};
+
+/**
  * One I/O request. `data` (writes) stays valid until the next call on the
  * same handle.
  */
@@ -699,21 +740,6 @@ struct tess_setattr {
    * With `TESS_SET_FLAGS`: every `TESS_IFL_*` bit.
    */
   uint32_t flags;
-};
-
-/**
- * Where a block of file data is: its first copy and the others.
- */
-struct tess_loc {
-  uint32_t disk;
-  uint64_t off;
-  struct tess_copy alt[2];
-  /**
-   * The file block (`ino` 0: none): a copy a write misses is reported
-   * for it (`tess_fs_missed_data`).
-   */
-  uint64_t ino;
-  uint64_t logical;
 };
 
 /**
@@ -1077,6 +1103,23 @@ int32_t tess_node_dir_call(struct tess_node *n,
 int32_t tess_dir_reply_decode(const uint8_t *data, size_t len, struct tess_dir_reply *out);
 
 /**
+ * Decode the reply data of an `FMAP` sent by `tess_node_dir_call`: the
+ * reply into `out` and, when it succeeded, up to `max` block locations
+ * into `loc` and whether each is unwritten into `unwritten`. The number
+ * of locations, or `TESS_EIO` for a malformed reply.
+ *
+ * # Safety
+ * `data` readable for `len` bytes; `out` writable; `loc` and
+ * `unwritten` writable for `max` entries.
+ */
+int32_t tess_dir_reply_decode_locs(const uint8_t *data,
+                                   size_t len,
+                                   struct tess_dir_reply *out,
+                                   struct tess_loc *loc,
+                                   bool *unwritten,
+                                   uint32_t max);
+
+/**
  * Decode the `data[..len]` of a `TESS_ACT_DIROP` into `out`.
  *
  * # Safety
@@ -1094,6 +1137,22 @@ void tess_node_dir_reply(struct tess_node *n,
                          uint32_t from,
                          uint64_t xid,
                          const struct tess_dir_reply *r);
+
+/**
+ * Answer an `FMAP` from `(from, xid)`: `r`, and when it succeeded the
+ * `cnt` block locations `loc` and their unwritten flags `unwritten`.
+ *
+ * # Safety
+ * `n` must be live; `r` a valid pointer; `loc` and `unwritten`
+ * readable for `cnt` entries.
+ */
+void tess_node_dir_reply_locs(struct tess_node *n,
+                              uint32_t from,
+                              uint64_t xid,
+                              const struct tess_dir_reply *r,
+                              const struct tess_loc *loc,
+                              const bool *unwritten,
+                              uint32_t cnt);
 
 /**
  * Acquire key `key_type`/`ino` in `want` (all of it for a range key)
@@ -1618,6 +1677,16 @@ bool tess_fs_dir_ship(struct tess_fs *f);
 bool tess_fs_attr_probe(struct tess_fs *f);
 
 /**
+ * Whether a node writing a file another node holds the inode-object
+ * token of asks it to map the blocks (`FMAP`, §9.9) instead of taking
+ * the token (cluster feature level 5).
+ *
+ * # Safety
+ * `f` must be live or null.
+ */
+bool tess_fs_file_ship(struct tess_fs *f);
+
+/**
  * Log `len` bytes at `data`, of file `ino` at byte `pos` inside one
  * block (whole subblocks), in the next commit group (`Fs::log_data`,
  * §8.6). `*id` 0: not logged (write it the usual way). Else the data is
@@ -1693,6 +1762,38 @@ int32_t tess_fs_map_range(struct tess_fs *f,
                           uint32_t n,
                           struct tess_loc *loc,
                           bool *unwritten);
+
+/**
+ * `tess_fs_map_range` for another node's writeback (§9.9): the file's
+ * metanode maps the blocks an `FMAP` asks for without journaling their
+ * write intents, which the writer journals itself
+ * (`tess_fs_note_write_intents`). `loc[i].ino` and `.logical` are set.
+ *
+ * # Safety
+ * As `tess_fs_map_range`.
+ */
+int32_t tess_fs_map_range_for_other(struct tess_fs *f,
+                                    uint64_t ino,
+                                    uint64_t first,
+                                    uint32_t n,
+                                    struct tess_loc *loc,
+                                    bool *unwritten);
+
+/**
+ * Journal the write intents of logical blocks `first..first + n` of
+ * `ino` that another node (the file's metanode) mapped by an `FMAP`, as
+ * `tess_fs_map_range` would have: those not `unwritten` with another
+ * copy (`loc[i].alt[0].disk` nonzero), overwritten in place.
+ *
+ * # Safety
+ * `f` must be live; `loc` and `unwritten` readable for `n` entries.
+ */
+int32_t tess_fs_note_write_intents(struct tess_fs *f,
+                                   uint64_t ino,
+                                   uint64_t first,
+                                   uint32_t n,
+                                   const struct tess_loc *loc,
+                                   const bool *unwritten);
 
 /**
  * The writes of blocks mapped by `tess_fs_map_range` are done

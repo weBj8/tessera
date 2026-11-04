@@ -2949,6 +2949,41 @@ impl Fs {
         first: u64,
         n: u32,
     ) -> Result<Vec<(Loc, Alts, bool)>, FsError> {
+        self.map_whole_range_as(ino, first, n, true)
+    }
+
+    /// [`Fs::map_whole_range_copies`] for the writes of another node (the
+    /// file's metanode maps for a writer that shipped it, §9.9): the
+    /// writer, not this node, journals the intents of the blocks with
+    /// copies it overwrites in place ([`Fs::note_write_intents`]), since
+    /// only its own journal is closed after its writes.
+    pub fn map_whole_range_for_other(
+        &mut self,
+        ino: u64,
+        first: u64,
+        n: u32,
+    ) -> Result<Vec<(Loc, Alts, bool)>, FsError> {
+        self.map_whole_range_as(ino, first, n, false)
+    }
+
+    /// Journal this node's write intents for `blocks` of `ino` (blocks
+    /// mapped for it by the file's metanode, [`Fs::map_whole_range_for_other`])
+    /// before their writes go out.
+    pub fn note_write_intents(&mut self, ino: u64, blocks: &[u64]) -> Result<(), FsError> {
+        self.ready()?;
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        self.note_intents(ino, blocks.iter().copied())
+    }
+
+    fn map_whole_range_as(
+        &mut self,
+        ino: u64,
+        first: u64,
+        n: u32,
+        intents: bool,
+    ) -> Result<Vec<(Loc, Alts, bool)>, FsError> {
         self.ready()?;
         let out = self.run(|c| {
             let d = c.inode(ino)?;
@@ -2970,7 +3005,7 @@ impl Fs {
             .filter(|((_, a, unwritten), _)| !a.is_none() && !*unwritten)
             .map(|(_, b)| b)
             .collect();
-        if !over.is_empty() {
+        if intents && !over.is_empty() {
             self.note_intents(ino, over.into_iter())?;
         }
         Ok(out)

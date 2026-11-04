@@ -187,6 +187,15 @@ int tess_tok_acquire_ship(const u8 fs_id[16], u32 key_type, u64 ino,
 			  struct tess_brange *granted);
 int tess_dir_call(u32 node, const u8 fs_id[16], const struct tess_dirop *op,
 		  struct tess_dir_reply *r);
+/* FWRITTEN or FSIZE to a file's metanode (§9.9); 0 if it did it. */
+struct tess_sb;
+int tess_file_call(struct tess_sb *s, u32 node, u32 opc, u64 ino, u64 first,
+		   u32 n, u64 size, struct tess_ts mtime, struct tess_ts ctime,
+		   bool sync, struct tess_attr *a);
+/* An FMAP to `node`: the number of locations in loc[..max], or an error. */
+int tess_dir_call_locs(u32 node, const u8 fs_id[16],
+		       const struct tess_dirop *op, struct tess_dir_reply *r,
+		       struct tess_loc *loc, bool *unwritten, u32 max);
 int tess_tok_acquire(u32 server, const u8 fs_id[16], u32 key_type,
 		     u64 key_ino, u32 mode, const struct tess_brange *want,
 		     u32 *got, u64 *seq, struct tess_brange *granted);
@@ -341,6 +350,10 @@ struct tess_sb {
 	/* A stat asks a file's XW holder for its size and times (DIR ATTR,
 	 * §9.2): the committed feature level is 4 or more. */
 	bool attr_probe;
+	/* A writer of a file another node holds the block map of asks it to
+	 * map its blocks and publish its size (FMAP/FWRITTEN/FSIZE, §9.9):
+	 * the committed feature level is 5 or more. */
+	bool file_ship;
 	atomic_t data_pending;
 	atomic_t data_retires;
 	atomic_t data_commits;		/* commits that may have made pieces durable */
@@ -403,6 +416,10 @@ struct tess_inode {
 	/* The metanode that unlinked it frees it (§9.8): evict leaves it.
 	 * Set with tess_mark_freed(), cleared by an open (tess_file_open). */
 	bool freed;
+	/* The node that mapped this file's last writeback group for it
+	 * (FMAP, §9.9; 0: none): its inode writeback publishes the size
+	 * there (FSIZE) instead of taking the inode record token. */
+	u32 fmeta;
 	/* Open files of this inode on this node (each pins Open{ino} RO). */
 	atomic_t opens;
 	/* chattr flags (TESS_IFL_*) as last read from the core. */

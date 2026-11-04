@@ -312,6 +312,11 @@ pub struct MountPrepare {
     /// its size and times (DIR `ATTR`, §9.2): the committed feature level
     /// is 4 or more, so every node answers.
     pub attr_probe: bool,
+    /// A node writing a file another node holds the inode-object token of
+    /// asks that node (the file's metanode) to map its blocks and publish
+    /// its size (DIR `FMAP`/`FWRITTEN`/`FSIZE`, §9.9): the committed
+    /// feature level is 5 or more, so every node serves them.
+    pub file_ship: bool,
 }
 
 /// Largest write-cache threshold (GPFS: 64 KiB, in steps of 4 KiB).
@@ -477,6 +482,7 @@ impl Mkfs {
             write_cache: 0,
             dir_ship: false,
             attr_probe: false,
+            file_ship: false,
         }
     }
 }

@@ -515,6 +515,7 @@ pub unsafe extern "C" fn tess_fs_prepare_changed(
     f.prep.write_cache = p.write_cache;
     f.prep.dir_ship = p.dir_ship;
     f.prep.attr_probe = p.attr_probe;
+    f.prep.file_ship = p.file_ship;
     push_down(f);
     if p.policy == f.prep.policy {
         return grown;
@@ -1984,6 +1985,18 @@ pub unsafe extern "C" fn tess_fs_attr_probe(f: *mut tess_fs) -> bool {
     unsafe { fs(f) }.is_some_and(|f| f.prep.attr_probe)
 }
 
+/// Whether a node writing a file another node holds the inode-object
+/// token of asks it to map the blocks (`FMAP`, §9.9) instead of taking
+/// the token (cluster feature level 5).
+///
+/// # Safety
+/// `f` must be live or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_file_ship(f: *mut tess_fs) -> bool {
+    // SAFETY: caller contract.
+    unsafe { fs(f) }.is_some_and(|f| f.prep.file_ship)
+}
+
 /// Log `len` bytes at `data`, of file `ino` at byte `pos` inside one
 /// block (whole subblocks), in the next commit group (`Fs::log_data`,
 /// §8.6). `*id` 0: not logged (write it the usual way). Else the data is
@@ -2170,6 +2183,93 @@ pub unsafe extern "C" fn tess_fs_map_range(
                 }
             }
         },
+    )
+}
+
+/// `tess_fs_map_range` for another node's writeback (§9.9): the file's
+/// metanode maps the blocks an `FMAP` asks for without journaling their
+/// write intents, which the writer journals itself
+/// (`tess_fs_note_write_intents`). `loc[i].ino` and `.logical` are set.
+///
+/// # Safety
+/// As `tess_fs_map_range`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_map_range_for_other(
+    f: *mut tess_fs,
+    ino: u64,
+    first: u64,
+    n: u32,
+    loc: *mut tess_loc,
+    unwritten: *mut bool,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    if n == 0 || n as usize > TESS_MAP_RANGE_MAX || split_view(ino).1.is_some() {
+        return TESS_EINVAL;
+    }
+    result(
+        f.fs()
+            .and_then(|x| x.map_whole_range_for_other(ino, first, n)),
+        |v| {
+            for (i, (l, a, u)) in v.iter().enumerate() {
+                // SAFETY: caller contract (n entries, v has n).
+                unsafe {
+                    put(
+                        loc.add(i),
+                        tess_loc {
+                            disk: l.disk,
+                            off: l.off,
+                            alt: copies(a),
+                            ino,
+                            logical: first + i as u64,
+                        },
+                    );
+                    put(unwritten.add(i), *u);
+                }
+            }
+        },
+    )
+}
+
+/// Journal the write intents of logical blocks `first..first + n` of
+/// `ino` that another node (the file's metanode) mapped by an `FMAP`, as
+/// `tess_fs_map_range` would have: those not `unwritten` with another
+/// copy (`loc[i].alt[0].disk` nonzero), overwritten in place.
+///
+/// # Safety
+/// `f` must be live; `loc` and `unwritten` readable for `n` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_note_write_intents(
+    f: *mut tess_fs,
+    ino: u64,
+    first: u64,
+    n: u32,
+    loc: *const tess_loc,
+    unwritten: *const bool,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    if n as usize > TESS_MAP_RANGE_MAX || (n > 0 && (loc.is_null() || unwritten.is_null())) {
+        return TESS_EINVAL;
+    }
+    let mut blocks = alloc::vec::Vec::new();
+    if blocks.try_reserve_exact(n as usize).is_err() {
+        return -12; // ENOMEM
+    }
+    for i in 0..n as usize {
+        // SAFETY: i < n, caller contract.
+        let (l, u) = unsafe { (&*loc.add(i), *unwritten.add(i)) };
+        if !u && l.alt[0].disk != 0 {
+            blocks.push(first + i as u64);
+        }
+    }
+    result(
+        f.fs().and_then(|x| x.note_write_intents(ino, &blocks)),
+        |()| {},
     )
 }
 

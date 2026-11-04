@@ -1,12 +1,15 @@
 //! Directory metanodes (§9.8): namespace operations a node ships to the
 //! node holding a directory's tokens, as C structs.
 
+use alloc::vec::Vec;
 use tess_format::inode::Ts;
-use tess_proto::msg::{DirAttr, DirOp, DirOpReply, dir_flags, dir_op, dir_reply_flags};
+use tess_proto::msg::{
+    DirAttr, DirOp, DirOpReply, FileLoc, MAX_FILE_MAP, dir_flags, dir_op, dir_reply_flags,
+};
 use tess_proto::types::Mode;
-use tess_proto::wire::{Bytes, Wire};
+use tess_proto::wire::{Bytes, Dec, Wire};
 
-use crate::fs::{tess_attr, tess_ts};
+use crate::fs::{tess_attr, tess_copy, tess_loc, tess_ts};
 use crate::{TESS_EINVAL, id16, node, slice, tess_node};
 
 /// Longest name in a `tess_dirop`.
@@ -54,11 +57,22 @@ pub const TESS_DIROP_COMMIT: u32 = 8;
 pub const TESS_DIROP_REAP: u32 = 9;
 /// The in-memory size and times of a file from its XW range holder (§9.2).
 pub const TESS_DIROP_ATTR: u32 = 10;
+/// Map whole blocks `ino..ino + mode` of file `dir` at its metanode
+/// (`tess_proto::msg::dir_op::FMAP`); the reply carries their locations.
+pub const TESS_DIROP_FMAP: u32 = 11;
+/// Blocks an `FMAP` mapped unwritten are written (`dir_op::FWRITTEN`).
+pub const TESS_DIROP_FWRITTEN: u32 = 12;
+/// Publish a file's size and times at its metanode (`dir_op::FSIZE`).
+pub const TESS_DIROP_FSIZE: u32 = 13;
+/// Most blocks one `FMAP` maps.
+pub const TESS_FILE_MAP_MAX: u32 = 256;
 /// `CREATE`: an existing `name` is returned instead of `EEXIST`.
 pub const TESS_DIRF_OPEN: u32 = 1;
 /// `LOOKUP`: only the inode number (`attr.ino`); the requester checks the
 /// generation of the inode it has itself.
 pub const TESS_DIRF_NAME: u32 = 2;
+/// `FSIZE`: commit before answering.
+pub const TESS_DIRF_SYNC: u32 = 4;
 /// `RENAME`: the `RENAME_*` flags are shifted by this.
 pub const TESS_DIRF_RENAME_SHIFT: u32 = 8;
 /// Reply: the metanode has no other use for the directory: take its
@@ -91,6 +105,12 @@ const _: () = {
     assert!(TESS_DIROP_ATTR == dir_op::ATTR as u32);
     assert!(TESS_DIRF_OPEN == dir_flags::OPEN);
     assert!(TESS_DIRF_NAME == dir_flags::NAME);
+    assert!(TESS_DIROP_FMAP == dir_op::FMAP as u32);
+    assert!(TESS_DIROP_FWRITTEN == dir_op::FWRITTEN as u32);
+    assert!(TESS_DIROP_FSIZE == dir_op::FSIZE as u32);
+    assert!(TESS_FILE_MAP_MAX == MAX_FILE_MAP);
+    assert!(TESS_FILE_MAP_MAX as usize == crate::fs::TESS_MAP_RANGE_MAX);
+    assert!(TESS_DIRF_SYNC == dir_flags::SYNC);
     assert!(TESS_DIRF_RENAME_SHIFT == dir_flags::RENAME_SHIFT);
     assert!(TESS_DIRR_IDLE == dir_reply_flags::IDLE);
     assert!(TESS_DIRR_CREATED == dir_reply_flags::CREATED);
@@ -245,6 +265,16 @@ pub unsafe extern "C" fn tess_dir_reply_decode(
     let Ok(r) = DirOpReply::from_slice(unsafe { slice(data, len) }) else {
         return crate::TESS_EIO;
     };
+    // SAFETY: caller contract.
+    unsafe { put_reply(&r, out) };
+    0
+}
+
+/// Fill `out` from `r`.
+///
+/// # Safety
+/// `out` writable.
+unsafe fn put_reply(r: &DirOpReply, out: *mut tess_dir_reply) {
     let err = match i32::try_from(r.err) {
         Ok(e) if e < 4096 => -e,
         _ => crate::TESS_EIO,
@@ -259,7 +289,67 @@ pub unsafe extern "C" fn tess_dir_reply_decode(
             other: cattr(&r.other),
         };
     }
-    0
+}
+
+/// Decode the reply data of an `FMAP` sent by `tess_node_dir_call`: the
+/// reply into `out` and, when it succeeded, up to `max` block locations
+/// into `loc` and whether each is unwritten into `unwritten`. The number
+/// of locations, or `TESS_EIO` for a malformed reply.
+///
+/// # Safety
+/// `data` readable for `len` bytes; `out` writable; `loc` and
+/// `unwritten` writable for `max` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_dir_reply_decode_locs(
+    data: *const u8,
+    len: usize,
+    out: *mut tess_dir_reply,
+    loc: *mut tess_loc,
+    unwritten: *mut bool,
+    max: u32,
+) -> i32 {
+    if out.is_null() || loc.is_null() || unwritten.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract.
+    let mut d = Dec::new(unsafe { slice(data, len) });
+    let Ok(r) = DirOpReply::decode(&mut d) else {
+        return crate::TESS_EIO;
+    };
+    // SAFETY: caller contract.
+    unsafe { put_reply(&r, out) };
+    if r.err != 0 {
+        return 0;
+    }
+    let Ok(v) = Vec::<FileLoc>::decode(&mut d) else {
+        return crate::TESS_EIO;
+    };
+    if d.end().is_err() || v.len() > max as usize {
+        return crate::TESS_EIO;
+    }
+    for (i, l) in v.iter().enumerate() {
+        // SAFETY: i < v.len() <= max, caller contract.
+        unsafe {
+            *loc.add(i) = tess_loc {
+                disk: l.disk,
+                off: l.off,
+                alt: [
+                    tess_copy {
+                        disk: l.alt0_disk,
+                        off: l.alt0_off,
+                    },
+                    tess_copy {
+                        disk: l.alt1_disk,
+                        off: l.alt1_off,
+                    },
+                ],
+                ino: 0,
+                logical: 0,
+            };
+            *unwritten.add(i) = l.unwritten;
+        }
+    }
+    v.len() as i32
 }
 
 /// Decode the `data[..len]` of a `TESS_ACT_DIROP` into `out`.
@@ -332,6 +422,67 @@ pub unsafe extern "C" fn tess_node_dir_reply(
         other: wattr(&r.other),
     };
     n.svc.dir_reply(from, xid, reply);
+}
+
+/// Answer an `FMAP` from `(from, xid)`: `r`, and when it succeeded the
+/// `cnt` block locations `loc` and their unwritten flags `unwritten`.
+///
+/// # Safety
+/// `n` must be live; `r` a valid pointer; `loc` and `unwritten`
+/// readable for `cnt` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_dir_reply_locs(
+    n: *mut tess_node,
+    from: u32,
+    xid: u64,
+    r: *const tess_dir_reply,
+    loc: *const tess_loc,
+    unwritten: *const bool,
+    cnt: u32,
+) {
+    // SAFETY: caller contract.
+    let Some(n) = (unsafe { node(n) }) else {
+        return;
+    };
+    if r.is_null() || (cnt > 0 && (loc.is_null() || unwritten.is_null())) || cnt > MAX_FILE_MAP {
+        return;
+    }
+    // SAFETY: caller contract.
+    let r = unsafe { &*r };
+    let reply = DirOpReply {
+        err: r.err.unsigned_abs(),
+        flags: r.flags,
+        attr: wattr(&r.attr),
+        dir: wattr(&r.dir),
+        other: wattr(&r.other),
+    };
+    let mut v = Vec::new();
+    if r.err == 0 {
+        if v.try_reserve_exact(cnt as usize).is_err() {
+            n.svc
+                .dir_reply_err(from, xid, tess_proto::types::TessErr::NoMem);
+            return;
+        }
+        for i in 0..cnt as usize {
+            // SAFETY: i < cnt, caller contract.
+            let (l, u) = unsafe { (&*loc.add(i), *unwritten.add(i)) };
+            v.push(FileLoc {
+                disk: l.disk,
+                off: l.off,
+                alt0_disk: l.alt[0].disk,
+                alt0_off: l.alt[0].off,
+                alt1_disk: l.alt[1].disk,
+                alt1_off: l.alt[1].off,
+                unwritten: u,
+            });
+        }
+    }
+    match Wire::to_vec(&v) {
+        Ok(bulk) => n.svc.dir_reply_bulk(from, xid, reply, &bulk),
+        Err(_) => n
+            .svc
+            .dir_reply_err(from, xid, tess_proto::types::TessErr::NoMem),
+    }
 }
 
 /// Acquire key `key_type`/`ino` in `want` (all of it for a range key)

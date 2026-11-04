@@ -324,13 +324,44 @@ fn message_invariants() {
         dirop(dir_op::LOOKUP, dir_flags::NAME, b"f"),
         dirop(dir_op::REAP, 0, b""),
         dirop(dir_op::ATTR, 0, b""),
+        dirop(dir_op::FSIZE, dir_flags::SYNC, b""),
     ] {
         assert_eq!(inv(&ok), Ok(ok.clone()));
     }
+    // A file's metanode maps 1..=MAX_FILE_MAP blocks at once (§9.9).
+    let fmap = |op: u8, n: u32| {
+        let Body::DirOp(mut d) = dirop(op, 0, b"") else {
+            panic!()
+        };
+        d.mode = n;
+        Body::DirOp(d)
+    };
+    for op in [dir_op::FMAP, dir_op::FWRITTEN] {
+        for n in [1, MAX_FILE_MAP] {
+            let ok = fmap(op, n);
+            assert_eq!(inv(&ok), Ok(ok.clone()));
+        }
+        for n in [0, MAX_FILE_MAP + 1] {
+            assert_eq!(inv(&fmap(op, n)), Err(WireError::Invalid));
+        }
+    }
+    let locs = vec![FileLoc {
+        disk: 1,
+        off: 4096,
+        alt0_disk: 2,
+        alt0_off: 8192,
+        alt1_disk: 0,
+        alt1_off: 0,
+        unwritten: true,
+    }];
+    assert_eq!(
+        Vec::<FileLoc>::from_slice(&locs.to_vec().unwrap()),
+        Ok(locs)
+    );
     for bad in [
         dirop(0, 0, b"f"),
         dirop(dir_op::MAX + 1, 0, b"f"),
-        dirop(dir_op::CREATE, 1 << 2, b"f"),
+        dirop(dir_op::CREATE, 1 << 3, b"f"),
         dirop(dir_op::CREATE, 0, b"a/b"),
         dirop(dir_op::CREATE, 0, b"a\0b"),
         dirop(dir_op::CREATE, 0, &[b'x'; 256]),

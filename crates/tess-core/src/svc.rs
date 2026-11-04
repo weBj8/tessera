@@ -626,6 +626,13 @@ impl Services {
         self.reply(to, xid, &Body::DirOpReply(Box::new(reply)), &[]);
     }
 
+    /// Answer an [`Out::DirServe`] with `bulk` after the reply (an `FMAP`'s
+    /// block locations); the requester's [`Out::NsdDone`] data is the
+    /// encoded reply followed by `bulk`.
+    pub fn dir_reply_bulk(&mut self, to: NodeId, xid: u64, reply: DirOpReply, bulk: &[u8]) {
+        self.reply(to, xid, &Body::DirOpReply(Box::new(reply)), bulk);
+    }
+
     /// Fail an [`Out::DirServe`] with `err`.
     pub fn dir_reply_err(&mut self, to: NodeId, xid: u64, err: TessErr) {
         let (svc, code) = Op::DirOp.code();
@@ -1442,7 +1449,10 @@ impl Services {
                         Ok(Body::DirOpReply(m)) => {
                             if let Out::NsdDone { data, status, .. } = &mut done {
                                 match tess_proto::wire::Wire::to_vec(&m) {
-                                    Ok(v) => *data = v,
+                                    Ok(mut v) => {
+                                        v.extend_from_slice(&bulk);
+                                        *data = v
+                                    }
                                     Err(_) => *status = TessErr::Proto,
                                 }
                             }

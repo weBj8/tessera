@@ -32,6 +32,7 @@
 #include <linux/slab.h>
 #include <linux/xarray.h>
 
+#include <linux/unaligned.h>
 #include "../tessera.h"
 
 /* A metanode that changed a directory, or ran a change of a node other
@@ -1076,12 +1077,163 @@ bool tess_dir_serving(void)
 	return w && w->func == tess_dirop_work;
 }
 
+/*
+ * Send an FWRITTEN (blocks first..first + n) or FSIZE (size, mtime, ctime;
+ * durable if `sync`) of file `ino` to its metanode `node` (§9.9). 0 when
+ * the metanode did it, with the inode's attributes in `a` for an FSIZE;
+ * otherwise the caller does it here.
+ */
+int tess_file_call(struct tess_sb *s, u32 node, u32 opc, u64 ino, u64 first,
+		   u32 n, u64 size, struct tess_ts mtime, struct tess_ts ctime,
+		   bool sync, struct tess_attr *a)
+{
+	struct tess_dir_reply r;
+	struct tess_dirop *op = kzalloc(sizeof(*op), GFP_NOFS);
+	int err;
+
+	if (!op)
+		return -ENOMEM;
+	op->op = opc;
+	op->dir = ino;
+	op->ino = first;
+	op->mode = n;
+	op->rdev = size;
+	op->now = mtime;
+	if (opc == TESS_DIROP_FSIZE) {
+		put_unaligned_le64(ctime.sec, op->target);
+		put_unaligned_le32(ctime.nsec, op->target + 8);
+		op->target_len = 12;
+		if (sync)
+			op->flags = TESS_DIRF_SYNC;
+	}
+	err = tess_dir_call(node, s->fs_id, op, &r);
+	kfree(op);
+	if (err)
+		return err;
+	if (r.flags & TESS_DIRR_NOT_METANODE)
+		return -EAGAIN;
+	if (r.err)
+		return r.err;
+	if (a)
+		*a = r.attr;
+	return 0;
+}
+
+static bool file_op(u32 op)
+{
+	return op == TESS_DIROP_FMAP || op == TESS_DIROP_FWRITTEN ||
+	       op == TESS_DIROP_FSIZE;
+}
+
+/*
+ * An FMAP, FWRITTEN or FSIZE of another node writing file op->dir, whose
+ * block map and inode record this node holds as its metanode (§9.9): map
+ * its blocks (the new ones committed before the answer, as the writer
+ * writes them at once), clear their unwritten flags, or publish its size
+ * and times as its own inode writeback would. Not holding the file's
+ * inode-object token in XW, NOT_METANODE: the writer takes it. The
+ * blocks mapped go in loc[..*cnt].
+ */
+static void serve_file(struct tess_sb *s, const struct tess_dirop *op,
+		       struct tess_dir_reply *r, struct tess_loc *loc,
+		       bool *unwritten, u32 *cnt)
+{
+	bool commit = false;
+	u32 held, i;
+	int err;
+
+	tess_lock(s);
+	held = tess_fs_tok_mode(s->fs, TESS_KEY_INOOBJ, op->dir);
+	tess_unlock(s);
+	if (held != TESS_MODE_XW) {
+		r->flags = TESS_DIRR_NOT_METANODE;
+		return;
+	}
+	err = tess_meta_begin(s, TESS_MODE_XW);
+	if (err) {
+		r->err = err;
+		return;
+	}
+	if (op->op == TESS_DIROP_FMAP) {
+		err = TESS_RUN(s, tess_fs_map_range_for_other(s->fs, op->dir,
+							      op->ino, op->mode,
+							      loc, unwritten));
+		for (i = 0; !err && i < op->mode; i++)
+			commit |= unwritten[i];
+		if (!err)
+			*cnt = op->mode;
+	} else if (op->op == TESS_DIROP_FWRITTEN) {
+		err = TESS_RUN(s, tess_fs_written_range(s->fs, op->dir, op->ino,
+							op->mode));
+	} else {
+		struct tess_setattr sa = {
+			.valid = TESS_SET_SIZE | TESS_SET_MTIME |
+				 TESS_SET_CTIME | TESS_SET_GROW,
+			.size = op->rdev,
+			.mtime = op->now,
+			.ctime = op->now,
+		};
+
+		if (op->target_len == 12) {
+			sa.ctime.sec = get_unaligned_le64(op->target);
+			sa.ctime.nsec = get_unaligned_le32(op->target + 8);
+		}
+		err = TESS_RUN(s, tess_fs_setattr(s->fs, op->dir, &sa,
+						  tess_now(), &r->attr));
+		commit = op->flags & TESS_DIRF_SYNC;
+	}
+	tess_meta_end(s);
+	if (!err && commit) {
+		tess_lock(s);
+		err = tess_commit_unlocked(s, false);
+		tess_unlock(s);
+	}
+	r->err = err;
+}
+
+/* serve_file for a work item; answers it (with the locations of an
+ * FMAP). */
+static void dirop_file(struct tess_sb *s, struct tess_dir_work *w)
+{
+	struct tess_dir_reply r = {};
+	struct tess_loc *loc = NULL;
+	bool *unw = NULL;
+	u32 cnt = 0;
+
+	if (w->op.op == TESS_DIROP_FMAP) {
+		loc = kcalloc(TESS_FILE_MAP_MAX, sizeof(*loc), GFP_NOFS);
+		unw = kcalloc(TESS_FILE_MAP_MAX, sizeof(*unw), GFP_NOFS);
+		if (!loc || !unw)
+			r.err = -ENOMEM;
+	}
+	if (!r.err)
+		serve_file(s, &w->op, &r, loc, unw, &cnt);
+	mutex_lock(&tm.lock);
+	if (cnt && !r.err && !r.flags)
+		tess_node_dir_reply_locs(tm.node, w->from, w->xid, &r, loc,
+					 unw, cnt);
+	else
+		tess_node_dir_reply(tm.node, w->from, w->xid, &r);
+	tess_run_actions();
+	mutex_unlock(&tm.lock);
+	kfree(loc);
+	kfree(unw);
+}
+
 static void tess_dirop_work(struct work_struct *work)
 {
 	struct tess_dir_work *w = container_of(work, struct tess_dir_work,
 					       work);
 	struct tess_dir_reply r = {};
 	struct tess_sb *s = tess_mount_get(w->fs_id);
+
+	if (s && READ_ONCE(s->mounted) && !READ_ONCE(s->expelled) &&
+	    !READ_ONCE(s->withdrawn) && file_op(w->op.op)) {
+		dirop_file(s, w);
+		tess_mount_put(s);
+		kfree(w);
+		return;
+	}
 
 	if (!s || !READ_ONCE(s->mounted)) {
 		/* Unmounted (or unmounting, whose last commit takes what

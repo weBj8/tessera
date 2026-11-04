@@ -1211,6 +1211,7 @@ static int tess_write_inode_live(struct tess_sb *s, struct inode *inode,
 		.mtime = tts(inode_get_mtime(inode)),
 		.ctime = tts(inode_get_ctime(inode)),
 	};
+	u32 meta = READ_ONCE(TESS_I(inode)->fmeta);
 	struct tess_attr a;
 	int err;
 
@@ -1219,6 +1220,18 @@ static int tess_write_inode_live(struct tess_sb *s, struct inode *inode,
 	if (!S_ISREG(inode->i_mode) || !inode->i_nlink ||
 	    !READ_ONCE(TESS_I(inode)->size_valid))
 		return 0;
+	/* Its metanode mapped its blocks (§9.9): it publishes them there,
+	 * the inode record staying with it. */
+	if (meta && READ_ONCE(s->file_ship)) {
+		if (!tess_file_call(s, meta, TESS_DIROP_FSIZE, inode->i_ino, 0,
+				    0, sa.size, sa.mtime, sa.ctime,
+				    wbc->sync_mode == WB_SYNC_ALL, &a)) {
+			inode->i_blocks = a.blocks;
+			return 0;
+		}
+		/* Not (reachable as) its metanode any more: here from now. */
+		cmpxchg(&TESS_I(inode)->fmeta, meta, 0);
+	}
 	err = tess_meta_begin(s, TESS_MODE_XW);
 	if (err)
 		return err;

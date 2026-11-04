@@ -35,6 +35,7 @@ static struct inode *tess_alloc_inode(struct super_block *sb)
 	ti->size_valid = false;
 	ti->size_fresh = false;
 	ti->freed = false;
+	ti->fmeta = 0;
 	atomic_set(&ti->opens, 0);
 	atomic_long_set(&ti->dgen, 0);
 	return &ti->vfs;
@@ -574,6 +575,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 		WRITE_ONCE(s->write_cache, tess_fs_write_cache(s->fs));
 		WRITE_ONCE(s->dir_ship, tess_fs_dir_ship(s->fs));
 		WRITE_ONCE(s->attr_probe, tess_fs_attr_probe(s->fs));
+		WRITE_ONCE(s->file_ship, tess_fs_file_ship(s->fs));
 		tess_meta_end(s);
 	}
 	if (err) {

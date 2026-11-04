@@ -28,6 +28,11 @@
 
 #include "../tessera.h"
 
+static struct tess_ts tess_tts(struct timespec64 t)
+{
+	return (struct tess_ts){ .sec = t.tv_sec, .nsec = t.tv_nsec };
+}
+
 /*
  * Disk location of file offset `pos` (every copy of its block, §12);
  * l->disk == 0 for a hole. `how`: TESS_MAP_READ, TESS_MAP_WRITE (a hole
@@ -428,6 +433,7 @@ struct tess_wb_group {
 	u64 first;			/* logical block of works[0] */
 	int n;
 	u32 ep;				/* write epoch counted in (§12.4a) */
+	u32 meta;			/* mapped by this metanode (FMAP), 0: here */
 	struct tess_wb_work *works[TESS_WB_GROUP];
 	bool unwritten[TESS_WB_GROUP];
 };
@@ -451,6 +457,7 @@ static void wb_group_done(struct tess_wb_group *g, struct inode *inode)
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 	int i, j, err = 0, lo = 0, k;
+	bool flushed = false;
 
 	tess_wr_end(s, g->ep);
 	for (i = 0; i < g->n; i++)
@@ -463,6 +470,23 @@ static void wb_group_done(struct tess_wb_group *g, struct inode *inode)
 		if (on && (i == 0 || !(g->unwritten[i - 1] && !g->works[i - 1]->err)))
 			lo = i;
 		if (!on && i > 0 && g->unwritten[i - 1] && !g->works[i - 1]->err) {
+			/* Mapped by the metanode (§9.9): its commit flushes
+			 * only its own writes, so the data written here goes
+			 * to the disks before it marks the blocks written. */
+			if (g->meta && !flushed) {
+				k = tess_disks_flush_files(s);
+				if (k) {
+					err = k;
+					continue;
+				}
+				flushed = true;
+			}
+			if (g->meta &&
+			    !tess_file_call(s, g->meta, TESS_DIROP_FWRITTEN,
+					    inode->i_ino, g->first + lo, i - lo,
+					    0, (struct tess_ts){},
+					    (struct tess_ts){}, false, NULL))
+				continue;
 			k = tess_meta_begin(s, TESS_MODE_XW);
 			if (!k) {
 				k = TESS_RUN(s, tess_fs_written_range(s->fs, inode->i_ino,
@@ -609,6 +633,62 @@ static bool loc_follows(const struct tess_loc *a, const struct tess_loc *b,
 	return true;
 }
 
+/*
+ * Have the file's metanode map group `g` (FMAP, §9.9): another node holds
+ * its inode-object token, which taking would hand the block map back and
+ * forth between the writers of the file. 1 with the locations in `loc`,
+ * the write intents journaled here and the write epoch begun; 0 to map
+ * here (the token is held here now, or the metanode would not); or an
+ * error.
+ */
+static int wb_group_ship(struct tess_sb *s, struct inode *inode,
+			 struct tess_wb_group *g, struct tess_loc *loc)
+{
+	struct tess_dir_reply r;
+	struct tess_dirop *op;
+	u32 node = 0;
+	int i, n, err;
+
+	if (!READ_ONCE(s->file_ship))
+		return 0;
+	err = tess_tok_get_or_ship(s, inode->i_ino, TESS_MODE_XW, &node);
+	if (err <= 0) {
+		WRITE_ONCE(TESS_I(inode)->fmeta, 0);
+		return err;
+	}
+	op = kzalloc(sizeof(*op), GFP_NOFS);
+	if (!op)
+		return 0;
+	op->op = TESS_DIROP_FMAP;
+	op->dir = inode->i_ino;
+	op->ino = g->first;
+	op->mode = g->n;
+	op->now = tess_now();
+	n = tess_dir_call_locs(node, s->fs_id, op, &r, loc, g->unwritten,
+			       g->n);
+	kfree(op);
+	if (n != g->n || r.err || (r.flags & TESS_DIRR_NOT_METANODE))
+		return 0;
+	for (i = 0; i < n; i++) {
+		loc[i].ino = inode->i_ino;
+		loc[i].logical = g->first + i;
+	}
+	err = tess_meta_begin(s, TESS_MODE_XW);
+	if (err)
+		return err;
+	err = TESS_RUN(s, tess_fs_note_write_intents(s->fs, inode->i_ino,
+						     g->first, g->n, loc,
+						     g->unwritten));
+	if (!err)
+		g->ep = tess_wr_begin(s);
+	tess_meta_end(s);
+	if (err)
+		return err;
+	g->meta = node;
+	WRITE_ONCE(TESS_I(inode)->fmeta, node);
+	return 1;
+}
+
 /* Map a group in one transaction and queue its blocks' writes. */
 static void wb_group_submit(struct inode *inode, struct tess_wb_group *g)
 {
@@ -621,14 +701,20 @@ static void wb_group_submit(struct inode *inode, struct tess_wb_group *g)
 		return;
 	}
 	loc = kmalloc_array(TESS_WB_GROUP, sizeof(*loc), GFP_NOFS);
-	err = loc ? tess_meta_begin(s, TESS_MODE_XW) : -ENOMEM;
-	if (!err) {
+	err = loc ? wb_group_ship(s, inode, g, loc) : -ENOMEM;
+	if (err == 1) {
+		err = 0;
+	} else if (!err) {
+		err = tess_meta_begin(s, TESS_MODE_XW);
+		if (err)
+			goto mapped;
 		err = TESS_RUN(s, tess_fs_map_range(s->fs, inode->i_ino, g->first,
 						    g->n, loc, g->unwritten));
 		if (!err)
 			g->ep = tess_wr_begin(s);
 		tess_meta_end(s);
 	}
+mapped:
 	if (err) {
 		kfree(loc);
 		/* Each block on its own (maps it, or reports the error). */
@@ -1658,6 +1744,7 @@ int tess_fsync(struct file *file, loff_t start, loff_t end,
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 	u32 wc = READ_ONCE(s->write_cache);
 	bool pieces;
+	u32 meta;
 	int err = 0;
 
 	/* Small pieces first: logged, durable with the commit below (or an
@@ -1677,6 +1764,29 @@ int tess_fsync(struct file *file, loff_t start, loff_t end,
 	err = tess_disks_flush_files(s);
 	if (err)
 		return err;
+	/* Its metanode mapped its blocks (§9.9): size and times go there,
+	 * durably with the unwritten flags it cleared. Not its metanode any
+	 * more, it committed them giving the token up; failing, it may have
+	 * lost them. */
+	meta = READ_ONCE(TESS_I(inode)->fmeta);
+	if (meta && READ_ONCE(s->file_ship) && S_ISREG(inode->i_mode) &&
+	    inode->i_nlink && READ_ONCE(TESS_I(inode)->size_valid)) {
+		struct tess_attr a;
+
+		err = tess_file_call(s, meta, TESS_DIROP_FSIZE, inode->i_ino,
+				     0, 0, i_size_read(inode),
+				     tess_tts(inode_get_mtime(inode)),
+				     tess_tts(inode_get_ctime(inode)), true, &a);
+		if (!err) {
+			inode->i_blocks = a.blocks;
+		} else {
+			/* Size and times go here from now on (the inode
+			 * writeback below takes the record token). */
+			cmpxchg(&TESS_I(inode)->fmeta, meta, 0);
+			if (err != -EAGAIN)
+				return -EIO;
+		}
+	}
 	if (pieces) {
 		/* Size and times into the commit below, without waiting for
 		 * the inode's pages (sync_inode_metadata would wait for the
