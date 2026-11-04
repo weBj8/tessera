@@ -344,6 +344,61 @@ int tess_range_tok_get(struct tess_sb *s, u64 ino, u32 mode, u64 start,
 	}
 }
 
+/*
+ * tess_range_tok_get of all of file `ino` in RO for a stat, unless a
+ * single other node holds part of it in XW: then 1 with that node, the
+ * file's writer, in *node and nothing pinned, so the stat asks the
+ * writer for the size and times it has in memory (§9.2) instead of
+ * revoking it, which writes its data back first. 0 when pinned (put it
+ * with tess_range_tok_put). Mount unlocked.
+ */
+int tess_range_tok_get_or_ship(struct tess_sb *s, u64 ino, u32 *node)
+{
+	for (;;) {
+		struct tess_brange got_r = TESS_BRANGE_FULL, gained;
+		u32 got = 0;
+		u64 seq = 0;
+		long ev;
+		int r, err;
+
+		if (READ_ONCE(s->expelled))
+			return -EIO;
+		tess_lock(s);
+		r = tess_fs_tok_pin_range(s->fs, ino, TESS_MODE_RO, 0, U64_MAX);
+		ev = atomic_long_read(&s->tok_ev);
+		tess_unlock(s);
+		if (r == TESS_TOK_PINNED)
+			return 0;
+		if (r < 0)
+			return r;
+		if (r == TESS_TOK_REVOKING) {
+			tok_wait(s, ev);
+			continue;
+		}
+		tok_inflight_begin(s);
+		err = tess_tok_acquire_ship(s->fs_id, TESS_KEY_RANGE, ino,
+					    TESS_MODE_RO, &got, &seq, &got_r);
+		if (err) {
+			tok_inflight_end(s);
+			if (err == TESS_ESHIP) {
+				*node = (u32)seq;
+				return 1;
+			}
+			if (err == TESS_ERECOVERING || err == -EAGAIN ||
+			    err == -ETIMEDOUT || err == -ENOTCONN ||
+			    err == -ECONNRESET)
+				err = -EIO;
+			return err;
+		}
+		tess_lock(s);
+		gained.end = 0;
+		range_install(s, ino, got, got_r, seq, &gained);
+		tok_inflight_end(s);
+		tess_unlock(s);
+		range_added(s, ino, &gained);
+	}
+}
+
 void tess_range_tok_put(struct tess_sb *s, u64 ino, u32 mode, u64 start,
 			u64 end)
 {
@@ -500,7 +555,8 @@ int tess_tok_get_or_ship(struct tess_sb *s, u64 dir, u32 mode, u32 *node)
 	if (READ_ONCE(s->expelled))
 		err = -EIO;
 	else
-		err = tess_tok_acquire_ship(s->fs_id, dir, mode, &got, &seq);
+		err = tess_tok_acquire_ship(s->fs_id, TESS_KEY_INOOBJ, dir, mode,
+					    &got, &seq, NULL);
 	tess_lock(s);
 	if (!err)
 		tess_fs_tok_granted(s->fs, TESS_KEY_INOOBJ, dir, got, seq,

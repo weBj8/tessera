@@ -863,6 +863,56 @@ static int range_get_bytes(struct inode *inode, u32 mode, u64 start, u64 end)
  * node read, wrote or created the file and nobody wrote since), it costs
  * nothing; otherwise a token request, and each writer's revoke.
  */
+/*
+ * Ask `node`, the one holding the file's range token in XW, for its size,
+ * blocks and times (§9.2): it answers from memory, no write-back, no
+ * revoke. They are as of a moment within the call, as a revoke's would
+ * be; read on top of the core's (refresh), a larger size or a later time
+ * of the writer's wins. 0: done; else the token as before.
+ */
+static int refresh_asked(struct tess_sb *s, struct inode *inode, u32 node)
+{
+	struct tess_dirop *op = kzalloc(sizeof(*op), GFP_NOFS);
+	struct tess_dir_reply *rep = kzalloc(sizeof(*rep), GFP_NOFS);
+	struct timespec64 t, old;
+	int err = -ENOMEM;
+
+	if (!op || !rep)
+		goto out;
+	op->op = TESS_DIROP_ATTR;
+	op->ino = inode->i_ino;
+	op->mode = inode->i_generation;
+	op->now = tess_now();
+	err = tess_dir_call(node, s->fs_id, op, rep);
+	if (!err)
+		err = rep->err;
+	if (err)
+		goto out;
+	err = tess_refresh(inode);
+	if (err)
+		goto out;
+	tess_lock(s);
+	if (rep->attr.size > i_size_read(inode))
+		i_size_write(inode, rep->attr.size);
+	if (rep->attr.blocks > inode->i_blocks)
+		inode->i_blocks = rep->attr.blocks;
+	t = (struct timespec64){ .tv_sec = rep->attr.mtime.sec,
+				 .tv_nsec = rep->attr.mtime.nsec };
+	old = inode_get_mtime(inode);
+	if (timespec64_compare(&t, &old) > 0)
+		inode_set_mtime_to_ts(inode, t);
+	t = (struct timespec64){ .tv_sec = rep->attr.ctime.sec,
+				 .tv_nsec = rep->attr.ctime.nsec };
+	old = inode_get_ctime(inode);
+	if (timespec64_compare(&t, &old) > 0)
+		inode_set_ctime_to_ts(inode, t);
+	tess_unlock(s);
+out:
+	kfree(op);
+	kfree(rep);
+	return err;
+}
+
 int tess_refresh_sized(struct inode *inode)
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
@@ -871,10 +921,22 @@ int tess_refresh_sized(struct inode *inode)
 
 	if (!S_ISREG(inode->i_mode) || tess_is_snap_ino(inode->i_ino))
 		return tess_refresh(inode);
+	if (READ_ONCE(s->attr_probe)) {
+		u32 node = 0;
+
+		err = tess_range_tok_get_or_ship(s, inode->i_ino, &node);
+		if (err < 0)
+			return err;
+		if (err == 1 && !refresh_asked(s, inode, node))
+			return 0;
+		if (err == 0)
+			goto held;
+	}
 	err = tess_range_tok_get(s, inode->i_ino, TESS_MODE_RO, 0, U64_MAX,
 				 &added);
 	if (err)
 		return err;
+held:
 	err = tess_refresh(inode);
 	if (!err)
 		WRITE_ONCE(TESS_I(inode)->size_fresh, true);

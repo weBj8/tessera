@@ -1086,6 +1086,7 @@ impl ClusterConfig {
             read_first: f.read_replica == ReadReplica::First,
             write_cache: f.write_cache,
             dir_ship: self.cluster.level >= 3,
+            attr_probe: self.cluster.level >= 4,
         };
         p.check()
             .map_err(|_| invalid(format!("file system {} is not mountable", f.name)))?;

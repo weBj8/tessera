@@ -331,7 +331,15 @@ pub mod dir_op {
     /// unused. The receiver frees it (or, with the file open there, leaves it
     /// to its last close) and answers once done.
     pub const REAP: u8 = 9;
-    pub const MAX: u8 = REAP;
+    /// The size, times and blocks of file `ino` of generation `mode`
+    /// (0: any) as the node holding its range token in XW has them in
+    /// memory (§9.2): a `stat` sent here by the token server's `Busy`
+    /// instead of revoking the writer, which would write its data back
+    /// first. `dir` and the names are unused. The receiver answers
+    /// `attr`, or an error when it no longer holds the token in XW (the
+    /// requester then revokes as before).
+    pub const ATTR: u8 = 10;
+    pub const MAX: u8 = ATTR;
 }
 
 /// `DirOp.flags`.

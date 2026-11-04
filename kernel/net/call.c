@@ -262,8 +262,9 @@ int tess_tok_acquire(u32 server, const u8 fs_id[16], u32 key_type,
 	}
 }
 
-static int tok_acquire_ship_once(const u8 fs_id[16], u64 dir, u32 mode,
-				 u32 *got, u64 *seq)
+static int tok_acquire_ship_once(const u8 fs_id[16], u32 key_type, u64 ino,
+				 u32 mode, u32 *got, u64 *seq,
+				 struct tess_brange *granted)
 {
 	struct tess_call c;
 	int err;
@@ -272,7 +273,8 @@ static int tok_acquire_ship_once(const u8 fs_id[16], u64 dir, u32 mode,
 	c.timeout = TESS_ACQUIRE_TIMEOUT;
 	mutex_lock(&tm.lock);
 	call_add(&c);
-	err = tess_node_tok_acquire_ship(tm.node, c.cookie, 0, fs_id, dir, mode);
+	err = tess_node_tok_acquire_ship(tm.node, c.cookie, 0, fs_id, key_type,
+					 ino, mode);
 	if (err)
 		list_del_init(&c.list);
 	else
@@ -283,23 +285,30 @@ static int tok_acquire_ship_once(const u8 fs_id[16], u64 dir, u32 mode,
 	if (!err || err == TESS_ESHIP) {
 		*got = c.mode;
 		*seq = c.seq;
+		if (granted)
+			*granted = c.range;
 	}
 	return err;
 }
 
 /*
- * InodeObj{dir} for an operation that may ship to the directory's
- * metanode (§9.8): 0 (granted), TESS_ESHIP with the metanode in *seq, or
- * an error. Transient failures are retried as by tess_tok_acquire.
+ * Key key_type/ino for an operation that may ship to the key's single
+ * conflicting holder: a directory's InodeObj to its metanode (§9.8), a
+ * file's whole Range in RO for a stat to its writer (§9.2). 0 (granted,
+ * the bytes in *granted if not NULL), TESS_ESHIP with the holder in
+ * *seq, or an error. Transient failures are retried as by
+ * tess_tok_acquire.
  */
-int tess_tok_acquire_ship(const u8 fs_id[16], u64 dir, u32 mode, u32 *got,
-			  u64 *seq)
+int tess_tok_acquire_ship(const u8 fs_id[16], u32 key_type, u64 ino,
+			  u32 mode, u32 *got, u64 *seq,
+			  struct tess_brange *granted)
 {
 	unsigned int waited = 0, step = 1;
 	int err;
 
 	for (;;) {
-		err = tok_acquire_ship_once(fs_id, dir, mode, got, seq);
+		err = tok_acquire_ship_once(fs_id, key_type, ino, mode, got, seq,
+					    granted);
 		if (!err || err == TESS_ESHIP)
 			return err;
 		if (err != -EAGAIN && err != -EBUSY && err != TESS_ERECOVERING &&

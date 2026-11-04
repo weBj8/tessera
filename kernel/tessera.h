@@ -182,8 +182,9 @@ int tess_tok_acquire_with_once(u32 server, const u8 fs_id[16], u32 key_type,
 int tess_tok_acquire_once(u32 server, const u8 fs_id[16], u32 key_type,
 			  u64 key_ino, u32 mode, const struct tess_brange *want,
 			  u32 *got, u64 *seq, struct tess_brange *granted);
-int tess_tok_acquire_ship(const u8 fs_id[16], u64 dir, u32 mode, u32 *got,
-			  u64 *seq);
+int tess_tok_acquire_ship(const u8 fs_id[16], u32 key_type, u64 ino,
+			  u32 mode, u32 *got, u64 *seq,
+			  struct tess_brange *granted);
 int tess_dir_call(u32 node, const u8 fs_id[16], const struct tess_dirop *op,
 		  struct tess_dir_reply *r);
 int tess_tok_acquire(u32 server, const u8 fs_id[16], u32 key_type,
@@ -337,6 +338,9 @@ struct tess_sb {
 	/* Namespace operations ship to a directory's metanode (§9.8): the
 	 * committed feature level is 3 or more. */
 	bool dir_ship;
+	/* A stat asks a file's XW holder for its size and times (DIR ATTR,
+	 * §9.2): the committed feature level is 4 or more. */
+	bool attr_probe;
 	atomic_t data_pending;
 	atomic_t data_retires;
 	atomic_t data_commits;		/* commits that may have made pieces durable */
@@ -598,6 +602,7 @@ int tess_tok_acquire_counted(struct tess_sb *s, u32 key_type, u64 ino,
  * pages may be older than another node's writes. */
 int tess_range_tok_get(struct tess_sb *s, u64 ino, u32 mode, u64 start,
 		       u64 end, struct tess_brange *added);
+int tess_range_tok_get_or_ship(struct tess_sb *s, u64 ino, u32 *node);
 void tess_range_tok_put(struct tess_sb *s, u64 ino, u32 mode, u64 start,
 			u64 end);
 /* A grant of all of file `ino`'s range token acquired by hand: installed,

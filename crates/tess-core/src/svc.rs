@@ -1157,10 +1157,11 @@ impl Services {
         self.run(cookie, step);
     }
 
-    /// [`Services::tok_acquire`] of a directory's key for an operation
-    /// that ships to the key's single conflicting holder instead of
-    /// revoking it (§9.8): finishes with status `NotMetanode` and that
-    /// holder in `seq`.
+    /// [`Services::tok_acquire`] of a key for an operation that ships to
+    /// the key's single conflicting holder instead of revoking it (a
+    /// directory's for a namespace operation, §9.8; a file's range for a
+    /// `stat`, §9.2): finishes with status `NotMetanode` and that holder
+    /// in `seq`.
     pub fn tok_acquire_ship(
         &mut self,
         cookie: u64,

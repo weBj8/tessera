@@ -44,7 +44,9 @@ pub const PROTO_VERSION: u8 = 1;
 /// whose level is below the committed one cannot join. Level 2: the
 /// write cache (journal records of file data, §8.6). Level 3: namespace
 /// operations shipped to a directory's metanode (DIR service, §9.8).
-pub const FEATURE_LEVEL: u32 = 3;
+/// Level 4: a `stat` asks a file's writer for its size and times (DIR
+/// `ATTR`, §9.2).
+pub const FEATURE_LEVEL: u32 = 4;
 /// Oldest committed level this build can run in (mixed-version window:
 /// N and N+1).
 pub const MIN_FEATURE_LEVEL: u32 = 1;

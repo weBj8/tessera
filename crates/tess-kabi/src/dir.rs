@@ -3,7 +3,7 @@
 
 use tess_format::inode::Ts;
 use tess_proto::msg::{DirAttr, DirOp, DirOpReply, dir_flags, dir_op, dir_reply_flags};
-use tess_proto::types::{Mode, TokenKey};
+use tess_proto::types::Mode;
 use tess_proto::wire::{Bytes, Wire};
 
 use crate::fs::{tess_attr, tess_ts};
@@ -52,6 +52,8 @@ pub const TESS_DIROP_COMMIT: u32 = 8;
 /// Free orphan `ino` (generation in `mode`) on the node holding its
 /// inode-object token; `dir` and the names are unused (§10.4).
 pub const TESS_DIROP_REAP: u32 = 9;
+/// The in-memory size and times of a file from its XW range holder (§9.2).
+pub const TESS_DIROP_ATTR: u32 = 10;
 /// `CREATE`: an existing `name` is returned instead of `EEXIST`.
 pub const TESS_DIRF_OPEN: u32 = 1;
 /// `LOOKUP`: only the inode number (`attr.ino`); the requester checks the
@@ -86,6 +88,7 @@ const _: () = {
     assert!(TESS_DIROP_RENAME == dir_op::RENAME as u32);
     assert!(TESS_DIROP_COMMIT == dir_op::COMMIT as u32);
     assert!(TESS_DIROP_REAP == dir_op::REAP as u32);
+    assert!(TESS_DIROP_ATTR == dir_op::ATTR as u32);
     assert!(TESS_DIRF_OPEN == dir_flags::OPEN);
     assert!(TESS_DIRF_NAME == dir_flags::NAME);
     assert!(TESS_DIRF_RENAME_SHIFT == dir_flags::RENAME_SHIFT);
@@ -331,10 +334,13 @@ pub unsafe extern "C" fn tess_node_dir_reply(
     n.svc.dir_reply(from, xid, reply);
 }
 
-/// Acquire `InodeObj{dir}` in `want` for an operation in directory `dir`
-/// that ships to the directory's metanode instead of revoking it (§9.8).
-/// Completes with `TESS_ACT_TOK_DONE` for `cookie`: status `-EREMOTE`
-/// with the metanode in `seq`, or as `tess_node_tok_acquire`.
+/// Acquire key `key_type`/`ino` in `want` (all of it for a range key)
+/// for an operation that ships to the key's single conflicting holder
+/// instead of revoking it: a directory's `InodeObj` for a namespace
+/// operation to its metanode (§9.8), a file's `Range` in RO for a
+/// `stat` asked of its writer (§9.2). Completes with `TESS_ACT_TOK_DONE`
+/// for `cookie`: status `-EREMOTE` with the holder in `seq`, or as
+/// `tess_node_tok_acquire`.
 ///
 /// # Safety
 /// `n` must be live; `fs_id` readable for 16 bytes.
@@ -344,11 +350,15 @@ pub unsafe extern "C" fn tess_node_tok_acquire_ship(
     cookie: u64,
     server: u32,
     fs_id: *const u8,
-    dir: u64,
+    key_type: u32,
+    ino: u64,
     want: u32,
 ) -> i32 {
     // SAFETY: caller contract.
     let (Some(n), Some(fs)) = (unsafe { node(n) }, unsafe { id16(fs_id) }) else {
+        return TESS_EINVAL;
+    };
+    let Some(key) = crate::key(key_type, ino) else {
         return TESS_EINVAL;
     };
     let Some(m) = crate::mode(want) else {
@@ -365,7 +375,6 @@ pub unsafe extern "C" fn tess_node_tok_acquire_ship(
             None => return TESS_EINVAL,
         }
     };
-    n.svc
-        .tok_acquire_ship(cookie, server, fs, TokenKey::InodeObj { ino: dir }, m);
+    n.svc.tok_acquire_ship(cookie, server, fs, key, m);
     0
 }

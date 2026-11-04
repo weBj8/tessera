@@ -573,6 +573,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 		WRITE_ONCE(s->read_first, tess_fs_read_first(s->fs));
 		WRITE_ONCE(s->write_cache, tess_fs_write_cache(s->fs));
 		WRITE_ONCE(s->dir_ship, tess_fs_dir_ship(s->fs));
+		WRITE_ONCE(s->attr_probe, tess_fs_attr_probe(s->fs));
 		tess_meta_end(s);
 	}
 	if (err) {

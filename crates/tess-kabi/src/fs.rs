@@ -514,6 +514,7 @@ pub unsafe extern "C" fn tess_fs_prepare_changed(
     f.prep.read_first = p.read_first;
     f.prep.write_cache = p.write_cache;
     f.prep.dir_ship = p.dir_ship;
+    f.prep.attr_probe = p.attr_probe;
     push_down(f);
     if p.policy == f.prep.policy {
         return grown;
@@ -1969,6 +1970,18 @@ pub unsafe extern "C" fn tess_fs_write_cache(f: *mut tess_fs) -> u32 {
 pub unsafe extern "C" fn tess_fs_dir_ship(f: *mut tess_fs) -> bool {
     // SAFETY: caller contract.
     unsafe { fs(f) }.is_some_and(|f| f.prep.dir_ship)
+}
+
+/// Whether a `stat` of a file another node writes asks that node for
+/// its size and times (DIR `ATTR`, §9.2): the cluster's committed
+/// feature level is 4 or more.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_attr_probe(f: *mut tess_fs) -> bool {
+    // SAFETY: caller contract.
+    unsafe { fs(f) }.is_some_and(|f| f.prep.attr_probe)
 }
 
 /// Log `len` bytes at `data`, of file `ino` at byte `pos` inside one

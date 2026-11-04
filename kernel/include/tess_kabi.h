@@ -221,6 +221,11 @@
 #define TESS_DIROP_REAP 9
 
 /**
+ * The in-memory size and times of a file from its XW range holder (§9.2).
+ */
+#define TESS_DIROP_ATTR 10
+
+/**
  * `CREATE`: an existing `name` is returned instead of `EEXIST`.
  */
 #define TESS_DIRF_OPEN 1
@@ -1091,10 +1096,13 @@ void tess_node_dir_reply(struct tess_node *n,
                          const struct tess_dir_reply *r);
 
 /**
- * Acquire `InodeObj{dir}` in `want` for an operation in directory `dir`
- * that ships to the directory's metanode instead of revoking it (§9.8).
- * Completes with `TESS_ACT_TOK_DONE` for `cookie`: status `-EREMOTE`
- * with the metanode in `seq`, or as `tess_node_tok_acquire`.
+ * Acquire key `key_type`/`ino` in `want` (all of it for a range key)
+ * for an operation that ships to the key's single conflicting holder
+ * instead of revoking it: a directory's `InodeObj` for a namespace
+ * operation to its metanode (§9.8), a file's `Range` in RO for a
+ * `stat` asked of its writer (§9.2). Completes with `TESS_ACT_TOK_DONE`
+ * for `cookie`: status `-EREMOTE` with the holder in `seq`, or as
+ * `tess_node_tok_acquire`.
  *
  * # Safety
  * `n` must be live; `fs_id` readable for 16 bytes.
@@ -1103,7 +1111,8 @@ int32_t tess_node_tok_acquire_ship(struct tess_node *n,
                                    uint64_t cookie,
                                    uint32_t server,
                                    const uint8_t *fs_id,
-                                   uint64_t dir,
+                                   uint32_t key_type,
+                                   uint64_t ino,
                                    uint32_t want);
 
 /**
@@ -1597,6 +1606,16 @@ uint32_t tess_fs_write_cache(struct tess_fs *f);
  * `f` must be live.
  */
 bool tess_fs_dir_ship(struct tess_fs *f);
+
+/**
+ * Whether a `stat` of a file another node writes asks that node for
+ * its size and times (DIR `ATTR`, §9.2): the cluster's committed
+ * feature level is 4 or more.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+bool tess_fs_attr_probe(struct tess_fs *f);
 
 /**
  * Log `len` bytes at `data`, of file `ino` at byte `pos` inside one

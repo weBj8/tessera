@@ -341,6 +341,7 @@ static void tess_prep_work_fn(struct work_struct *w)
 		WRITE_ONCE(s->read_first, tess_fs_read_first(s->fs));
 		WRITE_ONCE(s->write_cache, tess_fs_write_cache(s->fs));
 		WRITE_ONCE(s->dir_ship, tess_fs_dir_ship(s->fs));
+		WRITE_ONCE(s->attr_probe, tess_fs_attr_probe(s->fs));
 		/* A disk of the descriptor set went down (§7.2): move it. */
 		if (!move && !READ_ONCE(s->expelled) &&
 		    tess_fs_desc_wants_move(s->fs)) {

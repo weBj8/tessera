@@ -308,6 +308,10 @@ pub struct MountPrepare {
     /// cluster's committed feature level is 3 or more, so every node
     /// serves them.
     pub dir_ship: bool,
+    /// A `stat` of a file written on one other node asks that node for
+    /// its size and times (DIR `ATTR`, §9.2): the committed feature level
+    /// is 4 or more, so every node answers.
+    pub attr_probe: bool,
 }
 
 /// Largest write-cache threshold (GPFS: 64 KiB, in steps of 4 KiB).
@@ -472,6 +476,7 @@ impl Mkfs {
             read_first: false,
             write_cache: 0,
             dir_ship: false,
+            attr_probe: false,
         }
     }
 }

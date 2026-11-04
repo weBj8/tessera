@@ -2655,6 +2655,54 @@ mod tests {
         assert!(rpcs.iter().all(|r| matches!(r.body, Body::TokRevoke(_))));
     }
 
+    /// A `stat` (§9.2) ships its whole-file `Ro` range request to a
+    /// file's single writer, which answers the size and times from memory
+    /// instead of being revoked; with writers on two nodes (disjoint
+    /// bytes of a shared file) it revokes both as any other request.
+    #[test]
+    fn a_stat_ships_to_a_single_range_writer() {
+        let k = TokenKey::Range { ino: 5 };
+        let write = |node: u32, start: u64, end: u64| TokAcquire {
+            req_id: u64::from(node),
+            epochs: Epochs::default(),
+            flags: 0,
+            keys: vec![TokReq {
+                key: k,
+                mode: Mode::Xw,
+                required: Range64 { start, end },
+                desired: Range64 { start, end },
+            }],
+            revoke_replies: Vec::new(),
+        };
+        let stat = |ts: &mut TokServer| {
+            let mut op = Acquire::new(k, Mode::Ro, 1, 1, Epochs { mem: 1, role: 0 }, 7).with_ship();
+            let Step::Send(rpcs) = op.start() else {
+                panic!()
+            };
+            let Body::TokAcquire(a) = &rpcs[0].body else {
+                panic!()
+            };
+            assert_eq!(a.keys[0].required, Range64::FULL);
+            let rep = ts.acquire(FS, 1, a);
+            op.reply(0, TessErr::Ok, Some(Body::TokAcquireReply(rep)))
+                .unwrap()
+        };
+        let mut ts = TokServer::new();
+        ts.acquire(FS, 2, &write(2, 0, 1 << 26));
+        assert!(matches!(stat(&mut ts), Step::Ship(2)));
+        // The writer keeps its bytes: it was not revoked.
+        assert!(matches!(
+            ts.acquire(FS, 2, &write(2, 0, 1 << 26)).results[0],
+            TokResult::Granted { .. }
+        ));
+        ts.acquire(FS, 3, &write(3, 1 << 26, 2 << 26));
+        let Step::Send(rpcs) = stat(&mut ts) else {
+            panic!()
+        };
+        assert_eq!(rpcs.len(), 2);
+        assert!(rpcs.iter().all(|r| matches!(r.body, Body::TokRevoke(_))));
+    }
+
     /// A writer that never comes back keeps others out for a while only.
     #[test]
     fn a_waiter_gives_way_after_its_budget() {

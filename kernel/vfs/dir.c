@@ -962,6 +962,43 @@ static void served_change(struct tess_dirs *ds, u64 dir, u32 from)
  * the metanode while another node ships changes here would only make
  * that node ship to the new one, and cost the revokes of the move.
  */
+/*
+ * A stat's attribute probe (§9.2): file `ino`'s size, blocks and times as
+ * this node, holding its range token in XW, has them in memory (buffered
+ * writes not yet written back included). Not held in XW (`size_valid`
+ * clear), not cached or another generation: an error, and the asker
+ * takes its token as before (revoking this node's XW).
+ */
+static int serve_attr(struct tess_sb *s, u64 ino, u32 gen,
+		      struct tess_attr *a)
+{
+	struct inode *inode = ilookup5(s->sb, ino, dir_test_ino, &ino);
+	struct tess_inode *ti;
+	int err = -ENOENT;
+
+	if (!inode)
+		return -ENOENT;
+	ti = TESS_I(inode);
+	tess_lock(s);
+	if (S_ISREG(inode->i_mode) && !is_bad_inode(inode) &&
+	    !READ_ONCE(ti->freed) && READ_ONCE(ti->size_valid) &&
+	    (!gen || inode->i_generation == gen)) {
+		struct timespec64 m = inode_get_mtime(inode);
+		struct timespec64 c = inode_get_ctime(inode);
+
+		a->ino = ino;
+		a->generation = inode->i_generation;
+		a->size = i_size_read(inode);
+		a->blocks = inode->i_blocks;
+		a->mtime = (struct tess_ts){ .sec = m.tv_sec, .nsec = m.tv_nsec };
+		a->ctime = (struct tess_ts){ .sec = c.tv_sec, .nsec = c.tv_nsec };
+		err = 0;
+	}
+	tess_unlock(s);
+	iput(inode);
+	return err;
+}
+
 static void serve(struct tess_sb *s, u32 from, const struct tess_dirop *op,
 		  struct tess_dir_reply *r)
 {
@@ -979,6 +1016,10 @@ static void serve(struct tess_sb *s, u32 from, const struct tess_dirop *op,
 	}
 	if (op->op == TESS_DIROP_REAP) {
 		r->err = tess_reap_here(s, op->ino, op->mode);
+		return;
+	}
+	if (op->op == TESS_DIROP_ATTR) {
+		r->err = serve_attr(s, op->ino, op->mode, &r->attr);
 		return;
 	}
 	tess_lock(s);
