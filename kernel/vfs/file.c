@@ -364,7 +364,12 @@ static int write_batch(struct inode *inode, struct folio **f, int n, void *buf)
  * that covers part of a block maps and writes alone (write_batch). Up to
  * TESS_WB_PAR batches are in flight. One map and one written transaction
  * per block, each taking the mount lock, left the workers waiting on it
- * (most of a sequential write's CPU time).
+ * (most of a sequential write's CPU time). A group is 256 blocks (16 MiB
+ * of 64 KiB blocks, one write intent's span): mapping and marking written
+ * take the file's block map and inode record tokens in XW, so nodes
+ * writing their own parts of one shared file hand those tokens to each
+ * other per group (each handoff waits out the holder's 50 ms hold and its
+ * commit); groups of 32 made that a third of a 3-node shared-file write.
  */
 #define TESS_WB_GROUP TESS_MAP_RANGE_MAX
 /* More than a group: the open group's blocks are counted, not queued. */

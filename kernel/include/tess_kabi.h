@@ -415,7 +415,7 @@
 /**
  * Most blocks of one `tess_fs_map_range`.
  */
-#define TESS_MAP_RANGE_MAX 32
+#define TESS_MAP_RANGE_MAX 256
 
 /**
  * `JobStep.kind` values, also the move kinds of [`tess_fs_move_alloc`].

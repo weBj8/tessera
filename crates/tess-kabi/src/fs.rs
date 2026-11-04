@@ -2174,7 +2174,7 @@ pub unsafe extern "C" fn tess_fs_map_range(
 }
 
 /// Most blocks of one `tess_fs_map_range`.
-pub const TESS_MAP_RANGE_MAX: usize = 32;
+pub const TESS_MAP_RANGE_MAX: usize = 256;
 
 /// The writes of blocks mapped by `tess_fs_map_range` are done
 /// (`Fs::written_range`).
