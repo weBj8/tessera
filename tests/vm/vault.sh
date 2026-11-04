@@ -27,7 +27,7 @@
 # line), 2 stopped by the watchdog, 3 died, 4 still running at MIN.
 set -eu
 HOST=${TESS_HOST_SSH:-root@10.4.0.5}
-DIR=${VAULT_DIR:-/root/tessera-ci}
+DIR=${VAULT_DIR:-/root/tessera/ci}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 
 # sync_tree NAME: the tree to $DIR/NAME (its target/ kept).

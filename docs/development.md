@@ -240,7 +240,7 @@ device mapper) report "not run" by themselves.
 
 Long runs belong on the VM host, in tmux, so they outlive this machine and
 the agent or terminal that started them. `tests/vm/vault.sh` copies the
-tree to `/root/tessera-ci` on the host and runs the command there with
+tree to `/root/tessera/ci` on the host and runs the command there with
 `TESS_HOST=local` (the harness's `ssh`/`scp` to the host become local):
 
 The chaos step (`harness.sh chaos`) cuts power, the network or the daemon
@@ -273,7 +273,7 @@ tests/vm/vault.sh start chaosc 'CHAOS_LAYOUT=copies tests/vm/harness.sh chaos'
 tests/vm/vault.sh start --stall 90 --max 1680 soak 'CHAOS_HOURS=24 tests/vm/harness.sh chaos'
 tests/vm/vault.sh wait chaos      # until it ends: steps, FAIL lines, exit 0/1/2/3/4
 tests/vm/vault.sh status          # tmux sessions, last lines of each log
-tests/vm/vault.sh log chaos 60    # /root/tessera-ci/chaos.log; ends with "== EXIT n"
+tests/vm/vault.sh log chaos 60    # /root/tessera/ci/chaos.log; ends with "== EXIT n"
 tests/vm/vault.sh attach chaos    # watch live, Ctrl-b d to detach
 tests/vm/vault.sh stop chaos
 ```
@@ -283,7 +283,7 @@ stops it when none of its logs (the session log and `target/vm-logs`)
 changed for `--stall` minutes (default 30) or it ran `--max` minutes
 (720), e.g. `vault.sh start --stall 60 --max 1440 soak '...'`. Before it
 stops the command it saves what explains the hang to
-`/root/tessera-ci/NAME.stall`: the command's process tree (the step and
+`/root/tessera/ci/NAME.stall`: the command's process tree (the step and
 the VM command it was in), each VM's state, the tessera kernel log, the
 stacks of tasks inside tessera, tesserad's log and the cluster's view. The
 log then ends with `== EXIT 124`.
@@ -294,7 +294,7 @@ steps, `FAIL` lines and the watchdog's evidence. Exit status: 0 passed,
 1 failed, 2 stopped by the watchdog, 3 died, 4 still running or the host
 unreachable. Wait with it rather than polling `status` in a loop.
 
-Each session runs in its own copy, `/root/tessera-ci/NAME`, so edits here
+Each session runs in its own copy, `/root/tessera/ci/NAME`, so edits here
 and later starts never touch a test running there. The header check runs
 here before the copy (the host has no cbindgen). Sessions share the VMs:
 `start --after-all NAME CMD` waits until every other session has ended.

@@ -22,7 +22,7 @@
 # $DIR/NAME.stalled holds the reason ("== EXIT 124" in the log).
 set -u
 pgid=$1 name=$2
-DIR=${VAULT_DIR:-/root/tessera-ci}
+DIR=${VAULT_DIR:-/root/tessera/ci}
 STALL_MIN=${STALL_MIN:-30}
 MAX_MIN=${MAX_MIN:-720}
 VMS=${WATCH_VMS:-tessera-1 tessera-2 tessera-3}
