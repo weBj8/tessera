@@ -140,13 +140,21 @@ osd() {
 				[ "$o" = "$id" ] || vm ceph-1 "ceph osd down $o; ceph osd purge $o --yes-i-really-mean-it" >/dev/null 2>&1 || true
 			done
 			# The unit allows 3 starts in 30 min (a bench makes the
-			# OSDs again for each case): reset the count.
-			vm "$v" "systemctl stop ceph-osd@$id; systemctl reset-failed ceph-osd@$id; ceph-volume lvm zap --destroy $(data_disk "$v") >/dev/null 2>&1; blkdiscard -f $(data_disk "$v") 2>/dev/null; true"
+			# OSDs again for each case): reset the count. Each `lvm
+			# create` enables a ceph-volume@lvm-ID-FSID unit that runs at
+			# boot, and zap leaves it: disable those of the zapped OSD, or
+			# they pile up (150 after a few benches) and all run at the
+			# next boot, out of memory, which kills ceph-mgr.
+			vm "$v" "systemctl stop ceph-osd@$id; systemctl reset-failed ceph-osd@$id; ceph-volume lvm zap --destroy $(data_disk "$v") >/dev/null 2>&1; blkdiscard -f $(data_disk "$v") 2>/dev/null
+				systemctl disable -q \$(cd /etc/systemd/system/multi-user.target.wants && ls -d ceph-volume@lvm-* 2>/dev/null) 2>/dev/null; true"
 			if vm ceph-1 "ceph osd ls" | grep -qx "$id"; then
 				# Out before destroyed: a destroyed OSD still down and
 				# in trips the Squid monitor's check_health assert
 				# (num_down_in_osds <= num_in_osds), at every start.
-				vm ceph-1 "ceph osd down $id >/dev/null 2>&1; ceph osd out $id >/dev/null 2>&1; ceph osd destroy $id --yes-i-really-mean-it >/dev/null"
+				# `osd destroy` goes through ceph-mgr and waits for one
+				# for ever: start it if it failed, and bound the wait.
+				vm ceph-1 "systemctl is-active -q ceph-mgr@ceph-1 || { systemctl reset-failed ceph-mgr@ceph-1; systemctl start ceph-mgr@ceph-1; }"
+				vm ceph-1 "ceph osd down $id >/dev/null 2>&1; ceph osd out $id >/dev/null 2>&1; timeout 300 ceph osd destroy $id --yes-i-really-mean-it >/dev/null"
 				vm "$v" "ceph-volume lvm create --bluestore --osd-id $id --data $(data_disk "$v") >/dev/null"
 				continue
 			fi
