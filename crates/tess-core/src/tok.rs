@@ -1002,10 +1002,12 @@ impl Held {
 /// of operations per handoff. The kernel forces a revoke after 100 ms.
 pub const HOLD_MS: u64 = 50;
 
-/// A held contended token not used for this long (ms) goes at once: the
-/// hold is for a batch of the holder's operations, and it has stopped
-/// (a node that took a directory's record for one lookup kept every
-/// other node's create in it waiting the whole [`HOLD_MS`]).
+/// A held contended inode record unit not used for this long (ms) goes at
+/// once: a node that took a shared directory's record for one lookup kept
+/// every other node's create in it waiting the whole [`HOLD_MS`]. Only
+/// record units: a file's range or object token sits unpinned between a
+/// writer's 1 MiB writes for longer than this, and releasing it there
+/// handed a shared file's ranges back and forth mid-batch.
 pub const HOLD_IDLE_MS: u64 = 5;
 
 /// Keys kept [`HOLD_MS`] when contended: those of user files and
@@ -1330,15 +1332,21 @@ impl TokClient {
         force: bool,
         now_ms: u64,
     ) -> Revoke {
-        // Kept while held and in use: a revoke seeing the token pinned
-        // since it last looked starts its idle time again.
+        // Kept the whole hold, except an inode record unit, which is kept
+        // only while in use: a revoke seeing it pinned since it last looked
+        // starts its idle time again ([`HOLD_IDLE_MS`]).
+        let idle_goes = matches!(key, TokenKey::InodeRec { .. });
         let holding = match self.toks.get_mut(key) {
             Some(h) if now_ms != 0 && h.hold_until_ms > now_ms => {
-                if h.used {
-                    h.used = false;
-                    h.used_ms = now_ms;
+                if !idle_goes {
+                    true
+                } else {
+                    if h.used {
+                        h.used = false;
+                        h.used_ms = now_ms;
+                    }
+                    now_ms.saturating_sub(h.used_ms) < HOLD_IDLE_MS
                 }
-                now_ms.saturating_sub(h.used_ms) < HOLD_IDLE_MS
             }
             _ => false,
         };
@@ -2488,19 +2496,36 @@ mod tests {
             Revoke::Proceed { held: Mode::Xw }
         );
         c.end_revoke(3, k, Mode::Nl);
-        // Held only while used: one not pinned for HOLD_IDLE_MS goes.
+        // A file's token is held the whole HOLD_MS even when not pinned.
         c.granted_at(k, Mode::Xw, 6, 6000);
         c.used(|_| true);
         assert_eq!(c.begin_revoke_at(&k, false, 6001), Revoke::Wait);
-        assert_eq!(c.pin(&k, Mode::Xw), Pin::Pinned);
-        c.unpin(&k);
-        assert_eq!(c.begin_revoke_at(&k, false, 6004), Revoke::Wait);
         assert_eq!(
-            c.begin_revoke_at(&k, false, 6004 + HOLD_IDLE_MS - 1),
+            c.begin_revoke_at(&k, false, 6001 + HOLD_IDLE_MS + 1),
             Revoke::Wait
         );
         assert_eq!(
-            c.begin_revoke_at(&k, false, 6004 + HOLD_IDLE_MS),
+            c.begin_revoke_at(&k, false, 6000 + HOLD_MS),
+            Revoke::Proceed { held: Mode::Xw }
+        );
+        c.end_revoke(6, k, Mode::Nl);
+        // An inode record unit is held only while used: one not pinned for
+        // HOLD_IDLE_MS goes.
+        let rec = TokenKey::InodeRec { unit: 70 };
+        c.granted_at(rec, Mode::Xw, 7, 7000);
+        c.end_revoke(7, rec, Mode::Nl);
+        c.granted_at(rec, Mode::Xw, 8, 8000);
+        c.used(|_| true);
+        assert_eq!(c.begin_revoke_at(&rec, false, 8001), Revoke::Wait);
+        assert_eq!(c.pin(&rec, Mode::Xw), Pin::Pinned);
+        c.unpin(&rec);
+        assert_eq!(c.begin_revoke_at(&rec, false, 8004), Revoke::Wait);
+        assert_eq!(
+            c.begin_revoke_at(&rec, false, 8004 + HOLD_IDLE_MS - 1),
+            Revoke::Wait
+        );
+        assert_eq!(
+            c.begin_revoke_at(&rec, false, 8004 + HOLD_IDLE_MS),
             Revoke::Proceed { held: Mode::Xw }
         );
         // A system file's tokens are never held.
