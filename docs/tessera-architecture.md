@@ -769,6 +769,7 @@ A fault holds `Range` in `RO` while it reads the folio; `page_mkwrite` holds it 
 - Per mount: the metadata cache (64 MiB by default), a pool of block-sized buffers, a 5-second commit work, a withdraw work.
 - Per node: the service workqueue (revokes, NSD serving, recovery), the writeback workqueue, the prefetch workqueue, the transport workqueue.
 - Lock order: module lock (`tm.lock`) and mount lock are never held while sleeping on the network or the disk except the mount lock around metadata I/O (not around a commit's, §8.1); tokens are acquired, and the periodic commit waited for, with the mount lock dropped.
+- `tm.lock` is held only to hand a reply over, not to copy it: a completed call takes the reply's buffer from the core and the waiting thread copies its data out after it wakes. A read reply copied under `tm.lock` held up every other node's replies and requests behind one 1 MiB `memcpy`; three readers on three nodes read 0.90× CephFS that way, and at parity after.
 
 ---
 

@@ -101,6 +101,10 @@ struct tess_call {
 	void *buf;			/* read destination */
 	size_t buf_len;
 	bool var_len;			/* reply up to buf_len, its length in size */
+	/* The reply's buffer, taken from the core in tess_call_done and
+	 * copied to buf by the waiter, outside tm.lock. */
+	u8 *held;
+	size_t held_cap, held_len;
 	unsigned long timeout;		/* jiffies; then cancelled, -ETIMEDOUT */
 };
 

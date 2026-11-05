@@ -64,6 +64,13 @@ static int call_wait(struct tess_call *c)
 		mutex_unlock(&tm.lock);
 		wait_for_completion(&c->done);
 	}
+	if (c->held) {
+		/* The copy of a read reply is made here, not under tm.lock,
+		 * where it would hold up every other reply and request. */
+		memcpy(c->buf, c->held, c->held_len);
+		tess_kfree(c->held, c->held_cap);
+		c->held = NULL;
+	}
 	if (c->status)
 		atomic64_inc(&tm.rpc_errors);
 	return c->status;
@@ -88,7 +95,20 @@ void tess_call_done(const struct tess_action *a)
 		if (!c->status && c->buf) {
 			if (a->len == c->buf_len ||
 			    (c->var_len && a->len <= c->buf_len)) {
-				memcpy(c->buf, a->data, a->len);
+				size_t cap = 0;
+				u8 *p = a->len ?
+					tess_node_take_held(tm.node, &cap) :
+					NULL;
+
+				if (p && p == a->data) {
+					c->held = p;
+					c->held_cap = cap;
+					c->held_len = a->len;
+				} else {
+					if (p)
+						tess_kfree(p, cap);
+					memcpy(c->buf, a->data, a->len);
+				}
 				if (c->var_len)
 					c->size = a->len;
 			} else {
