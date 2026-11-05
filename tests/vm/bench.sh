@@ -114,11 +114,24 @@ fresh_disk() {
 	vm "$1" "blkdiscard -f $(data_disk "$1") 2>/dev/null"
 }
 
+# drop_caches VM...: a cold cache on each VM, then on the host: `zpool sync`
+# waits until the pool has written (compressed, zstd-6) what the VMs just
+# synced. Without it a read test ran while the host still compressed the
+# write test's 6 GiB: its ZFS write threads took the CPUs of the VMs
+# reading for up to 15 s, and tess3 seq-read swung 608-1074 MiB/s with the
+# zvols far under their read cap (ts.sh, 4 rounds: the round whose read
+# found the host's z_wr_iss threads idle read 1074, those that met them at
+# 40 host CPUs 608 and 763). Every case, tessera or CephFS, waits alike.
 drop_caches() {
 	local v
 	for v in "$@"; do
 		vm "$v" "sync; echo 3 >/proc/sys/vm/drop_caches"
 	done
+	if [ "$HOST" = local ]; then
+		zpool sync
+	else
+		ssh -o BatchMode=yes "$HOST" zpool sync
+	fi
 }
 
 # fio_run VM NAME ARGS...: one fio job on VM; prints "MiB/s IOPS".
