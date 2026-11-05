@@ -261,27 +261,38 @@ p_sharedfile() {
 
 sum() { awk -v k="$1" '{s += $k} END {printf "%.0f", s}'; }
 
+# psum K FN: run FN on every VM at once, log each node's column K (an
+# uneven split is what tells a slow node from a slow file system), print
+# the sum.
+psum() {
+	local k=$1 out
+	shift
+	out=$(parallel "$@")
+	log "  per node: $(echo "$out" | awk -v k="$k" '{printf "%s ", $k}')"
+	echo "$out" | sum "$k"
+}
+
 # The three-node tests, the file system mounted on $M on every VM. Case $1.
 multi_node() {
 	local c=$1 r
 	if want seq || want rand; then
 		log "$c: sequential write, $SIZE per node at once"
-		r=$(parallel p_seqwrite | sum 1)
+		r=$(psum 1 p_seqwrite)
 		! want seq || result $c seq-write "$r" MiB/s
 	fi
 	if want seq; then
 		drop_caches "${VMS[@]}"
 		log "$c: sequential read, each node its own file, cold cache"
-		r=$(parallel p_seqread | sum 1)
+		r=$(psum 1 p_seqread)
 		result $c seq-read "$r" MiB/s
 	fi
 	if want rand; then
 		drop_caches "${VMS[@]}"
 		log "$c: random 4 KiB reads, 4 threads per node, cold cache"
-		r=$(parallel p_randread | sum 2)
+		r=$(psum 2 p_randread)
 		result $c rand-read-4k "$r" IOPS
 		log "$c: random 4 KiB writes, fsync every 32, each node its own file"
-		r=$(parallel p_randwrite | sum 2)
+		r=$(psum 2 p_randwrite)
 		result $c rand-write-4k "$r" IOPS
 	fi
 	vm "${VMS[0]}" "rm -f $M/seq.*"
@@ -303,7 +314,7 @@ multi_node() {
 	if want shared-file; then
 		log "$c: every node writes its own range of one shared file"
 		vm "${VMS[0]}" "truncate -s $((${#VMS[@]} * 64))M $M/shared.dat && sync"
-		r=$(parallel p_sharedfile | sum 1)
+		r=$(psum 1 p_sharedfile)
 		result $c shared-file-write "$r" MiB/s
 	fi
 }
