@@ -272,6 +272,16 @@ psum() {
 	echo "$out" | sum "$k"
 }
 
+# pmeta FN: run the metadata FN on every VM at once, log each node's
+# "creates/s stats/s unlinks/s", print the outputs (a shared-directory
+# round 3-8x below the others needs to say which node stalled).
+pmeta() {
+	local out
+	out=$(parallel "$@")
+	log "  per node: $(echo "$out" | paste -sd '|' | sed 's/|/ | /g')"
+	echo "$out"
+}
+
 # The three-node tests, the file system mounted on $M on every VM. Case $1.
 multi_node() {
 	local c=$1 r
@@ -298,7 +308,7 @@ multi_node() {
 	vm "${VMS[0]}" "rm -f $M/seq.*"
 	if want meta; then
 		log "$c: metadata, each node in its own directory"
-		r=$(parallel p_meta_private)
+		r=$(pmeta p_meta_private)
 		result $c create "$(sum 1 <<<"$r")" ops/s
 		result $c stat-cold "$(sum 2 <<<"$r")" ops/s
 		result $c unlink "$(sum 3 <<<"$r")" ops/s
@@ -306,7 +316,7 @@ multi_node() {
 	if want meta-shared; then
 		log "$c: metadata, every node in one shared directory"
 		vm "${VMS[0]}" "mkdir -p $M/shared"
-		r=$(parallel p_meta_shared)
+		r=$(pmeta p_meta_shared)
 		result $c create-shared-dir "$(sum 1 <<<"$r")" ops/s
 		result $c stat-cold-shared-dir "$(sum 2 <<<"$r")" ops/s
 		result $c unlink-shared-dir "$(sum 3 <<<"$r")" ops/s
