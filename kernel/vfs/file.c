@@ -434,6 +434,8 @@ struct tess_wb_group {
 	int n;
 	u32 ep;				/* write epoch counted in (§12.4a) */
 	u32 meta;			/* mapped by this metanode (FMAP), 0: here */
+	struct inode *inode;		/* wb_group_work's */
+	struct work_struct work;	/* wb_group_work */
 	struct tess_wb_work *works[TESS_WB_GROUP];
 	bool unwritten[TESS_WB_GROUP];
 };
@@ -690,7 +692,7 @@ static int wb_group_ship(struct tess_sb *s, struct inode *inode,
 }
 
 /* Map a group in one transaction and queue its blocks' writes. */
-static void wb_group_submit(struct inode *inode, struct tess_wb_group *g)
+static void wb_group_map(struct inode *inode, struct tess_wb_group *g)
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 	struct tess_loc *loc;
@@ -744,6 +746,33 @@ mapped:
 	for (i = 0; i < g->n; i++)
 		if (g->works[i]->run)
 			queue_work(tm.wb_wq, &g->works[i]->work);
+}
+
+static void wb_group_work(struct work_struct *w)
+{
+	struct tess_wb_group *g = container_of(w, struct tess_wb_group, work);
+
+	wb_group_map(g->inode, g);
+}
+
+/*
+ * Submit a group. With file metanodes (§9.9) its mapping may be an FMAP
+ * to another node, answered after the metanode's commit: the groups of
+ * one writeback go out from workers, their FMAPs at once, so that the
+ * metanode commits them together (one commit for the groups that came
+ * in during the one before) instead of one commit each, in turn. The
+ * groups' blocks are counted in flight (wb_work), so writepages waits
+ * for them, and the inode stays.
+ */
+static void wb_group_submit(struct inode *inode, struct tess_wb_group *g)
+{
+	if (g && g->n && READ_ONCE(TESS_SB(inode->i_sb)->file_ship)) {
+		g->inode = inode;
+		INIT_WORK(&g->work, wb_group_work);
+		queue_work(tm.wb_wq, &g->work);
+		return;
+	}
+	wb_group_map(inode, g);
 }
 
 /* Wait until at most `left` batches of `wb` are in flight. */
