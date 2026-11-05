@@ -74,6 +74,9 @@ struct tess_module {
 	spinlock_t failing_lock;
 	u8 failing[TESS_FAILING_MAX][16];
 	unsigned long failing_at[TESS_FAILING_MAX];	/* jiffies */
+	/* Bumped (release) after every MOUNT_PREPARE is installed: member
+	 * states cached under an older value are looked up again. */
+	atomic_t prep_gen;
 };
 
 /* Report NSD `nsd_id` failing (a device error on it). */
@@ -223,6 +226,8 @@ struct tess_member {
 	bool local;			/* has a device path on this node */
 	bool opened;			/* label verified, usable */
 	u32 state0;			/* state when the handle was made */
+	/* (prep_gen << 32) | state, cached by member_state(); 0 = none. */
+	u64 st_cache;
 };
 
 /* Disks a mount has room for (added while mounted: tess_disks_grow). */

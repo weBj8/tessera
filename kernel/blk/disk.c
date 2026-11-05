@@ -136,17 +136,33 @@ static struct tess_disk *get_disk(struct tess_sb *s, u32 disk)
 	return &s->disks[disk - 1];
 }
 
-/* Current state of a member (follows MOUNT_PREPARE after the mount). */
+/*
+ * Current state of a member (follows MOUNT_PREPARE after the mount).
+ * Asked for every block I/O: taking tm.lock each time made readers of
+ * all disks queue behind the receive path, which holds tm.lock while it
+ * hands read data to the core. The state only changes when a
+ * MOUNT_PREPARE is installed, which bumps tm.prep_gen afterwards, so a
+ * state looked up under the current generation stays good without the
+ * lock. The generation is read before the lookup: a newer install
+ * either shows in the lookup or bumps the generation past the cache.
+ */
 static u32 member_state(struct tess_sb *s, struct tess_member *m)
 {
+	u32 gen = (u32)atomic_read_acquire(&tm.prep_gen) + 1;
+	u64 c = READ_ONCE(m->st_cache);
 	u32 st;
 
+	if (c >> 32 == gen)
+		return (u32)c;
 	mutex_lock(&tm.lock);
 	st = tess_node_nsd_state(tm.node, s->fs_id, m->nsd_id);
 	mutex_unlock(&tm.lock);
 	/* A disk not in the configuration yet (being added) and a handle
 	 * not prepared (mkfs) keep their own state. */
-	return st == TESS_STATE_UNKNOWN ? m->state0 : st;
+	if (st == TESS_STATE_UNKNOWN)
+		return m->state0;
+	WRITE_ONCE(m->st_cache, (u64)gen << 32 | st);
+	return st;
 }
 
 /* Transient failures of a disk's server are retried this long, unless

@@ -82,6 +82,8 @@ static int tess_mount_prepare(struct sk_buff *skb, struct genl_info *info)
 			      tess_node_nsd_down(tm.node, tm.failing[i]);
 	spin_unlock(&tm.failing_lock);
 	err = tess_node_mount_prepare(tm.node, nla_data(a), nla_len(a));
+	if (!err)
+		atomic_inc_return_release(&tm.prep_gen);
 	/*
 	 * Errors an NSD had before it was declared down led to that; once
 	 * it is started again (recovering, §12.7) they are history, not a
