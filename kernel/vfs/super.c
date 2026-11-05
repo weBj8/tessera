@@ -606,11 +606,15 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (err)
 		return err;
 	/* Readahead window (§11.5): up to prefetchMax, here 2 × the stripe
-	 * width (all disks × block size), at least 4 blocks, at most
-	 * 256 MiB; super_setup_bdi leaves it at 0. Each block is one disk
-	 * read, blocks are read in parallel (tess_readahead). */
-	sb->s_bdi->ra_pages = clamp_t(u64, 2 * s->n_disks * s->block_size,
-				      4 * s->block_size, SZ_256M) / PAGE_SIZE;
+	 * width (all disks × block size), at least 16 MiB and 4 blocks, at
+	 * most 256 MiB; super_setup_bdi leaves it at 0. Each block is one
+	 * disk read, blocks are read in parallel (tess_readahead). The
+	 * 16 MiB floor: with 2 × stripe alone (384 KiB on three disks of
+	 * 64 KiB blocks) a node reading its own file kept too few reads in
+	 * flight, 916 MiB/s on three nodes against 1036 with 16 MiB. */
+	sb->s_bdi->ra_pages = min_t(u64, max3(2ULL * s->n_disks * s->block_size,
+					    4ULL * s->block_size, (u64)SZ_16M),
+				    SZ_256M) / PAGE_SIZE;
 	sb->s_bdi->io_pages = sb->s_bdi->ra_pages;
 	inode = tess_iget(sb, &root);
 	if (IS_ERR(inode))

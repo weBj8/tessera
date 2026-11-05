@@ -739,7 +739,7 @@ Per open file, the last 8 reads are classified (GPFS's pattern detection):
 
 | Pattern | Detection | Prefetch |
 |---|---|---|
-| Sequential forward | each read follows the previous one, 3 times | the kernel's readahead with a window of 2 × stripe width (at least 4 blocks, at most 256 MiB) |
+| Sequential forward | each read follows the previous one, 3 times | the kernel's readahead with a window of 2 × stripe width (at least 16 MiB and 4 blocks, at most 256 MiB) |
 | Sequential backward | each read precedes the previous one, 3 times | the same window before the read |
 | Strided | a constant stride, 3 times | the next 16 records |
 | Random | none of the above | none |
