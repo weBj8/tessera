@@ -386,7 +386,9 @@ case_ceph1() {
 	log "ceph1: CephFS on ceph-1's OSD, mounted on ceph-1"
 	"$ROOT/tests/vm/ceph.sh" fs cfs1 0 >/dev/null
 	"$ROOT/tests/vm/ceph.sh" mount cfs1 ceph-1
+	"$ROOT/tests/vm/ceph.sh" unlag start
 	single_node ceph1
+	"$ROOT/tests/vm/ceph.sh" unlag stop
 	"$ROOT/tests/vm/ceph.sh" umount ceph-1
 }
 
@@ -401,7 +403,9 @@ ceph_multi() {
 	log "$case: CephFS over three OSDs, pools of size $size, mounted on every VM"
 	CEPH_SIZE=$size "$ROOT/tests/vm/ceph.sh" fs cfs3 0 1 2 >/dev/null
 	"$ROOT/tests/vm/ceph.sh" mount cfs3 "${VMS[@]}"
+	"$ROOT/tests/vm/ceph.sh" unlag start
 	multi_node "$case"
+	"$ROOT/tests/vm/ceph.sh" unlag stop
 	"$ROOT/tests/vm/ceph.sh" umount "${VMS[@]}"
 }
 

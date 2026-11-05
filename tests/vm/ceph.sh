@@ -226,6 +226,36 @@ fs() {
 		ceph -s"
 }
 
+# unlag start|stop: while a case runs, a PG laggy at two looks 15 s apart
+# is re-peered. Release gate14: under host load one PG of cfs3-data went
+# active+clean+laggy and stayed so; 16 writes to it were blocked 40 min
+# (the bench's watchdog ended the run) until `ceph pg repeer` freed them
+# at once. Laggy for a moment is normal and left alone. The loop ends
+# with the stop file gone or after 3 h, so a killed bench leaves none.
+unlag() {
+	case $1 in
+	start)
+		vm ceph-1 "touch /run/tess-unlag; nohup bash -c '
+			end=\$((\$(date +%s) + 10800)); prev=
+			while [ -e /run/tess-unlag ] && [ \$(date +%s) -lt \$end ]; do
+				now=\$(ceph pg dump pgs_brief 2>/dev/null | awk \"/laggy/ {print \\\$1}\")
+				for pg in \$now; do
+					if grep -qx \"\$pg\" <<<\"\$prev\"; then
+						echo \"\$(date +%T) repeer \$pg\" >>/var/log/tess-unlag.log
+						ceph pg repeer \$pg
+					fi
+				done
+				prev=\$now
+				sleep 15
+			done' >/dev/null 2>&1 &"
+		;;
+	stop)
+		vm ceph-1 "rm -f /run/tess-unlag; cat /var/log/tess-unlag.log 2>/dev/null; rm -f /var/log/tess-unlag.log" |
+			sed 's/^/== ceph: /' >&2
+		;;
+	esac
+}
+
 # mount NAME VM...: a mount of another file system there first goes
 # (release12: one left by a killed run, of a file system since removed,
 # hung the mkdir for good); a mount that does not come up fails.
@@ -286,7 +316,8 @@ osd) shift; osd "$@" ;;
 fs) shift; fs "$@" ;;
 mount) shift; mnt "$@" ;;
 umount) shift; umnt "$@" ;;
+unlag) shift; unlag "$@" ;;
 status) status ;;
 destroy) destroy ;;
-*) echo "usage: ceph.sh create|reset|osd|fs|mount|umount|status|destroy" >&2; exit 2 ;;
+*) echo "usage: ceph.sh create|reset|osd|fs|mount|umount|unlag|status|destroy" >&2; exit 2 ;;
 esac
