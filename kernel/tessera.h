@@ -696,6 +696,7 @@ int tess_acl_create(struct inode *dir, umode_t *mode,
 int tess_acl_init(struct inode *inode, struct posix_acl *dflt,
 		  struct posix_acl *acl);
 void tess_forget_acls(struct tess_sb *s, u32 key_type, u64 id);
+struct inode *tess_icached(struct tess_sb *s, u64 ino);
 void tess_dir_names_gone(struct tess_sb *s, u64 dir);
 /* vfs/inode.c */
 int tess_set_mode(struct inode *inode, struct iattr *ia);

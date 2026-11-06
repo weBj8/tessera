@@ -273,11 +273,6 @@ int tess_acl_init(struct inode *inode, struct posix_acl *dflt,
 	return err;
 }
 
-static int test_ino(struct inode *inode, void *data)
-{
-	return inode->i_ino == *(u64 *)data;
-}
-
 /* The token covering `key_type`/`id` was lost: drop cached ACLs. */
 void tess_forget_acls(struct tess_sb *s, u32 key_type, u64 id)
 {
@@ -288,7 +283,9 @@ void tess_forget_acls(struct tess_sb *s, u32 key_type, u64 id)
 	else if (key_type != TESS_KEY_INOOBJ)
 		return;
 	for (ino = first; ino < first + n; ino++) {
-		struct inode *inode = ilookup5(s->sb, ino, test_ino, &ino);
+		/* Not waiting for an inode being freed: its ACLs go with it,
+		 * and its eviction may wait for a revoke calling here. */
+		struct inode *inode = tess_icached(s, ino);
 
 		if (inode) {
 			forget_all_cached_acls(inode);

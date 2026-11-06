@@ -973,7 +973,9 @@ static void served_change(struct tess_dirs *ds, u64 dir, u32 from)
 static int serve_attr(struct tess_sb *s, u64 ino, u32 gen,
 		      struct tess_attr *a)
 {
-	struct inode *inode = ilookup5(s->sb, ino, dir_test_ino, &ino);
+	/* An inode being freed answers -ENOENT at once: its eviction may wait
+	 * for a writeback that waits for this node (an FMAP). */
+	struct inode *inode = tess_icached(s, ino);
 	struct tess_inode *ti;
 	int err = -ENOENT;
 

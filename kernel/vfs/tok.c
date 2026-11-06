@@ -144,6 +144,30 @@ static void range_install(struct tess_sb *s, u64 ino, u32 got,
 static int test_ino(struct inode *inode, void *data);
 
 /*
+ * Inode `ino` with a reference if cached and neither being set up nor freed,
+ * else NULL; never waits for one. ilookup5 and ilookup5_nowait both wait for an
+ * inode being freed, and a revoke must not: the eviction waits for the
+ * inode's writeback, which may need the very token being revoked (a file
+ * metanode's FMAP, §9.9; seen in a soak as a cluster-wide hang). Inodes are
+ * freed after an RCU grace period (.free_inode), so igrab under RCU is safe.
+ */
+struct inode *tess_icached(struct tess_sb *s, u64 ino)
+{
+	struct inode *inode;
+
+	rcu_read_lock();
+	inode = find_inode_rcu(s->sb, ino, test_ino, &ino);
+	if (inode)
+		inode = igrab(inode);
+	rcu_read_unlock();
+	if (inode && (inode_state_read_once(inode) & I_NEW)) {
+		iput(inode);
+		inode = NULL;
+	}
+	return inode;
+}
+
+/*
  * Bytes of file `ino` newly held (range_install): pages cached there are
  * dropped, as they may be older than another node's writes (readahead
  * past the bytes held reads pages it does not cover), and the size is
@@ -154,28 +178,24 @@ static int test_ino(struct inode *inode, void *data);
 static void range_added(struct tess_sb *s, u64 ino, const struct tess_brange *a)
 {
 	struct inode *inode;
-	bool isnew;
+	loff_t lo, hi;
 
 	if (!a->end)
 		return;
 	/* Not waiting for an inode being set up or freed (nothing cached
 	 * worth keeping; an unlink's own eviction may be what holds it). */
-	inode = ilookup5_nowait(s->sb, ino, test_ino, &ino, &isnew);
+	inode = tess_icached(s, ino);
 	if (!inode)
 		return;
-	if (!IS_ERR(inode) && !isnew) {
-		loff_t lo = min_t(u64, a->start, LLONG_MAX);
-		loff_t hi = min_t(u64, a->end, LLONG_MAX) - 1;
-
-		WRITE_ONCE(TESS_I(inode)->size_fresh, false);
-		if (lo <= hi &&
-		    invalidate_inode_pages2_range(inode->i_mapping, lo >> PAGE_SHIFT,
-						  hi >> PAGE_SHIFT))
-			pr_warn_ratelimited("tessera: inode %llu: cached pages of bytes newly held not dropped\n",
-					    ino);
-	}
-	if (!IS_ERR(inode))
-		iput(inode);
+	lo = min_t(u64, a->start, LLONG_MAX);
+	hi = min_t(u64, a->end, LLONG_MAX) - 1;
+	WRITE_ONCE(TESS_I(inode)->size_fresh, false);
+	if (lo <= hi &&
+	    invalidate_inode_pages2_range(inode->i_mapping, lo >> PAGE_SHIFT,
+					  hi >> PAGE_SHIFT))
+		pr_warn_ratelimited("tessera: inode %llu: cached pages of bytes newly held not dropped\n",
+				    ino);
+	iput(inode);
 }
 
 void tess_range_granted(struct tess_sb *s, u64 ino, u32 got, u64 seq)
@@ -969,7 +989,7 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
  * dentries. */
 void tess_dir_names_gone(struct tess_sb *s, u64 dir)
 {
-	struct inode *inode = ilookup5(s->sb, dir, test_ino, &dir);
+	struct inode *inode = tess_icached(s, dir);
 
 	if (inode) {
 		atomic_long_inc(&TESS_I(inode)->dgen);
