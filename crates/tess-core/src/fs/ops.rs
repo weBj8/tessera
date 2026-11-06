@@ -2548,11 +2548,17 @@ impl Fs {
     pub fn shed_ready(&mut self, can_go: impl Fn(&TokenKey) -> bool) -> (Vec<TokenKey>, usize) {
         let mut go = Vec::new();
         let mut wait = alloc::collections::BTreeSet::new();
+        // What holds for every key is asked once: it walks the whole cache,
+        // and asked per key (up to SHED_MAX of them, under the node's lock
+        // that also receives every message) it held the node off the wire
+        // long enough for its peers to count it down (24 h soak, round 5).
+        // Dropping clean units (`tok_changed` to `Nl`) leaves it as it was.
+        let all = self.all_need_commit();
         for k in core::mem::take(&mut self.shed) {
             if !can_go(&k) {
                 continue;
             }
-            if self.revoke_needs_commit(&k) {
+            if all || self.failed || self.key_needs_commit(&k) {
                 wait.insert(k);
             } else if self.tok_changed(k, Mode::Nl).is_ok() {
                 go.push(k);
@@ -3931,18 +3937,30 @@ impl Fs {
     /// node changed under it is durable home (the full group a replay
     /// starts from flushed every disk first).
     pub fn revoke_needs_commit(&self, key: &TokenKey) -> bool {
-        let Some(j) = self.jnl.as_ref() else {
-            return true;
-        };
-        if self.failed
+        self.all_need_commit() || self.key_needs_commit(key)
+    }
+
+    /// The part of [`Fs::revoke_needs_commit`] that holds for every key
+    /// alike (it walks the whole cache once): no journal, a failed or open
+    /// commit, unfolded quota, a dirty unit without a token, frees waiting
+    /// on a down disk, or missed copies to note.
+    fn all_need_commit(&self) -> bool {
+        self.jnl.is_none()
+            || self.failed
             || self.commit_open.is_some()
-            || self.cache.key_unsettled(key)
+            || self.cache.any_unsettled()
             || !self.alloc.down.is_empty()
             || !self.miss.pending.is_empty()
-        {
+    }
+
+    /// The part of [`Fs::revoke_needs_commit`] about `key`: a unit it
+    /// covers is dirty or pinned, or a replay of this journal may apply an
+    /// image under it.
+    fn key_needs_commit(&self, key: &TokenKey) -> bool {
+        if self.cache.key_busy(key) {
             return true;
         }
-        let Some(from) = j.replay_from() else {
+        let Some(from) = self.jnl.as_ref().and_then(|j| j.replay_from()) else {
             return false;
         };
         from == 0

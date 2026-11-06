@@ -345,20 +345,28 @@ impl Cache {
     /// dirty or pinned (its commit's I/O runs on), a dirty unit has no
     /// token (it may be one of them), or quota usage waits to be folded.
     pub fn key_unsettled(&self, key: &TokenKey) -> bool {
-        if !self.qpending.is_empty() {
-            return true;
-        }
-        if self.tags.get(key).is_some_and(|locs| {
+        self.any_unsettled() || self.key_busy(key)
+    }
+
+    /// The part of [`Cache::key_unsettled`] no key changes: quota usage
+    /// waits to be folded, or a dirty unit has no token. The latter walks
+    /// every unit; one asking about many keys asks this once.
+    pub fn any_unsettled(&self) -> bool {
+        !self.qpending.is_empty()
+            || self.dirty_bytes > 0
+                && self
+                    .units
+                    .iter()
+                    .any(|(l, u)| u.dirty && !self.loc_key.contains_key(l))
+    }
+
+    /// The part of [`Cache::key_unsettled`] about `key` itself: a unit it
+    /// covers is dirty or pinned.
+    pub fn key_busy(&self, key: &TokenKey) -> bool {
+        self.tags.get(key).is_some_and(|locs| {
             locs.iter()
                 .any(|l| self.pinned.contains(l) || self.units.get(l).is_some_and(|u| u.dirty))
-        }) {
-            return true;
-        }
-        self.dirty_bytes > 0
-            && self
-                .units
-                .iter()
-                .any(|(l, u)| u.dirty && !self.loc_key.contains_key(l))
+        })
     }
 
     pub fn contains(&self, loc: Loc) -> bool {
