@@ -122,9 +122,34 @@ EOF
 	status
 }
 
+# daemons_up: the VMs booted and the monitor and manager running, the
+# monitor answering. The ceph VMs are started for a bench
+# (release-check.sh) and at that boot ceph-mon can exit at once, cleanly
+# (status 0, nothing in its log: release15's bench, every OSD then
+# timed out on RADOS), and a cleanly exited unit is not restarted.
+daemons_up() {
+	local v i
+	for v in "${VMS[@]}"; do
+		until vm "$v" "systemctl is-system-running --wait >/dev/null 2>&1; test -n \"\$(hostname -I)\"" 2>/dev/null; do
+			sleep 3
+		done
+	done
+	for i in 1 2 3; do
+		vm ceph-1 "for u in ceph-mon@ceph-1 ceph-mgr@ceph-1; do
+				systemctl is-active -q \$u || { systemctl reset-failed \$u; systemctl start \$u; }
+			done
+			timeout 60 ceph -s >/dev/null 2>&1" && return 0
+		log "the monitor on ceph-1 does not answer (try $i)"
+		vm ceph-1 "systemctl restart ceph-mon@ceph-1" || true
+	done
+	log "FAIL: no Ceph monitor"
+	return 1
+}
+
 osd() {
 	local v id o fresh=0
 	[ "${1:-}" = --fresh ] && { fresh=1; shift; }
+	daemons_up || return 1
 	for v in "$@"; do
 		log "OSD on $v"
 		# --fresh: the OSD made again on a discarded disk, as a benchmark
