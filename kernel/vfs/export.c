@@ -64,11 +64,15 @@ static struct inode *tess_export_iget(struct super_block *sb, u64 ino, u32 gen)
 	/* Gone (generation 0: any incarnation, from a handle without one). */
 	if (gen && a.generation != gen)
 		return ERR_PTR(-ESTALE);
-	/* Unlinked: still valid while open here (an orphan, §10.3). */
+	/* Unlinked: still valid while open here (an orphan, §10.3). Being
+	 * in the inode cache is not enough: a handle opened a moment before
+	 * the unlink leaves the inode cached with no file open, and it must
+	 * now be stale like on every other node. */
 	if (!a.nlink) {
 		struct inode *inode = ilookup(sb, ino);
 
 		if (inode && inode->i_generation == a.generation &&
+		    atomic_read(&TESS_I(inode)->opens) > 0 &&
 		    !(inode_state_read_once(inode) & (I_FREEING | I_WILL_FREE)))
 			return inode;
 		iput(inode);
