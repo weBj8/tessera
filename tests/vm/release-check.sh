@@ -6,7 +6,7 @@
 #
 #   tests/vm/release-check.sh [STAGE...]
 #   tests/vm/release-check.sh --prepare      (here, then:)
-#   tests/vm/vault.sh start --stall 60 --max 2880 release 'tests/vm/release-check.sh package harness chaos xfstests bench'
+#   tests/vm/vault.sh start --stall 60 --max 2880 release 'tests/vm/release-check.sh package harness chaos pjdfstest bench'
 #
 # --prepare runs the local stage and makes the source tarball (the release
 # packages' source, HEAD only) into dist/prebuilt, which a copy of the tree
@@ -19,8 +19,8 @@
 #   harness   single cluster stress failover panic copies pools upgrade
 #   chaos     CHAOS_RUNS (3) chaos runs of CHAOS_ROUNDS (6) rounds, each on
 #             freshly restarted VMs, every one clean
-#   xfstests  the generic quick group, XFSTESTS_BATCHES (33) batches of 20,
-#             three VMs at once
+#   pjdfstest the pjdfstest POSIX compliance suite (238 test files, ~8800
+#             assertions) on a mounted cluster file system, then offline fsck
 #   bench     tests/vm/bench.sh: XFS, one and three nodes, three nodes with
 #             two copies, and CephFS the same way on the ceph VMs (made by
 #             tests/vm/ceph.sh create; BENCH_CEPH=0 skips Ceph), in rounds
@@ -37,7 +37,7 @@ H=$ROOT/tests/vm/harness.sh
 OUT=$ROOT/target/vm-logs/release
 CHAOS_RUNS=${CHAOS_RUNS:-3}
 CHAOS_ROUNDS=${CHAOS_ROUNDS:-6}
-STAGES=${*:-local package harness chaos xfstests bench}
+STAGES=${*:-local package harness chaos pjdfstest bench}
 mkdir -p "$OUT"
 REPORT=$OUT/report.md
 ver=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -n 1)
@@ -73,7 +73,7 @@ stage() {
 	echo "== stage $name: $(date '+%T')"
 	"$@" >"$OUT/$name.log" 2>&1
 	rc=$?
-	notes=$(grep -aE '^== (PASS|FAIL)|^######## |FAIL:|LOST|Failures:|Passed all|problems' "$OUT/$name.log" |
+	notes=$(grep -aE '^== (PASS|FAIL)|^######## |FAIL:|LOST|Failures:|Passed all|All tests successful|Files=[0-9]+, Tests=[0-9]+|problems' "$OUT/$name.log" |
 		grep -avE 'PASS: 3 nodes, membership' | tail -n 6 | sed 's/|/\\|/g' | tr '\n' ';' | sed 's/;$//; s/;/<br>/g')
 	if [ $rc = 0 ]; then
 		echo "| $name | PASS | $(((SECONDS - t0) / 60)) min | $notes |" >>"$REPORT"
@@ -137,6 +137,20 @@ chaos_runs() {
 	return $rc
 }
 
+pjdfstest_run() {
+	local rc=0
+	"$H" restart || return 1
+	if timeout 3600 "$H" pjdfstest; then
+		echo "######## pjdfstest PASS"
+	else
+		echo "######## pjdfstest FAIL"
+		"$H" evidence "$OUT/evidence-pjdfstest"
+		rc=1
+	fi
+	cp -r "$ROOT/target/vm-logs/pjdfstest" "$OUT/pjdfstest" 2>/dev/null || true
+	return $rc
+}
+
 xfstests_all() {
 	local b rc=0 n=${XFSTESTS_BATCHES:-33}
 	"$H" restart || return 1
@@ -180,6 +194,7 @@ for s in $STAGES; do
 	package) stage package sh -c "'$H' restart && '$H' package" ;;
 	harness) stage harness harness_steps ;;
 	chaos) stage chaos chaos_runs ;;
+	pjdfstest) stage pjdfstest pjdfstest_run ;;
 	xfstests) stage xfstests xfstests_all ;;
 	bench) stage bench bench_run ;;
 	*)

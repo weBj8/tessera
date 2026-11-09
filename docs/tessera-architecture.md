@@ -19,7 +19,7 @@ Tessera is a cluster file system for Linux that does a subset of what IBM Storag
   - `stat()` sees the size and modification time of the last completed `write()` anywhere (§9.2);
   - `rename()`, `link()`, `unlink()` and `O_EXCL` creates are atomic cluster-wide;
   - `flock()` and `fcntl()` locks are cluster-wide;
-  - the xfstests `generic` quick group passes.
+  - the pjdfstest POSIX compliance suite passes.
 - **Shared disks, no metadata server.** Every node reads and writes every disk, directly or through the disk's NSD server. Metadata is changed by the node that needs the change, under distributed tokens; there is no metadata server on the data path.
 - **Data striped over all disks of a pool**, so one file reaches the bandwidth of every disk.
 - **Replication over failure groups**: one to three copies of every data and metadata block, each on a disk of a different failure group. Losing a failure group, for a while or for good, loses nothing and needs no downtime.
@@ -1306,9 +1306,10 @@ There is no simulator for the kernel side. `tests/vm/harness.sh` drives three in
 | `pools` | placement and migration, add and remove disks while mounted and written, restripe |
 | `upgrade` | rolling restart of every node under load |
 | `chaos` | rounds of power cuts, partitions, daemon kills and VM pauses under load; every fsync-confirmed file checked after each round and after a clean remount; fsck |
+| `pjdfstest` | the pjdfstest POSIX compliance suite (238 test files, ~8 800 assertions) |
 | `xfstests` | the `generic` quick group |
 
-A release passes every step, the xfstests quick group, chaos three runs in a row and a 24-hour chaos soak. `tests/vm/bench.sh` runs the benchmarks of §22.3.
+A release passes every step, the pjdfstest POSIX compliance suite, chaos three runs in a row and a 24-hour chaos soak. `tests/vm/bench.sh` runs the benchmarks of §22.3.
 
 ---
 

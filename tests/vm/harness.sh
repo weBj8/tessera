@@ -6,7 +6,7 @@
 # on every VM, creates the cluster configuration with `tess`, loads the
 # module, starts tesserad and checks that every node sees all peers up.
 #
-# Usage: tests/vm/harness.sh {deploy|package|restart|up|check|single|cluster|stress|failover|copies|pools|upgrade|chaos|xfstests|down|logs|all}
+# Usage: tests/vm/harness.sh {deploy|package|restart|up|check|single|cluster|stress|failover|copies|pools|upgrade|chaos|pjdfstest|xfstests|down|logs|all}
 #
 #   up/check  step 1: cluster formation: config store (Raft) on every
 #             node, full TCP mesh
@@ -23,6 +23,7 @@
 #   upgrade   rolling restart of every node under load, then upgrade commit
 #   stress    fsx and fsstress on every node at once (xfstests' ltp tools)
 #   pools     storage pools, placement and migration rules (M5)
+#   pjdfstest pjdfstest POSIX compliance suite on the cluster file system
 #   xfstests  xfstests: XFSTESTS_BATCH=N runs quick-group batches N.. on all VMs at once
 #   failover  node failure: one VM is frozen holding the metadata token;
 #             the others recover its journal and continue; it rejoins
@@ -1442,6 +1443,52 @@ xfstests() {
 	log "PASS: xfstests"
 }
 
+# pjdfstest: POSIX compliance suite (https://github.com/pjd/pjdfstest,
+# 238 test files, ~8800 assertions: open, link, unlink, rename, chmod,
+# chown, truncate, utimensat, mkdir, rmdir, symlink, mkfifo, mknod,
+# posix_fallocate), run as root by prove(1) on a mounted tessera file
+# system over all VMs. PJDFSTEST_ARGS selects a subset (e.g.
+# "rename unlink/00.t"). Reports: $LOGS/pjdfstest/.
+pjdfstest() {
+	local v=$BUILD_VM q m=/mnt/fs3 out=$LOGS/pjdfstest
+	local args=${PJDFSTEST_ARGS:-/root/pjdfstest/tests}
+	fs3_up ${#VMS[@]}
+	rm -rf "$out" && mkdir -p "$out"
+	log "building pjdfstest on $v"
+	vm "$v" "test -d /root/pjdfstest || git clone -q https://github.com/pjd/pjdfstest.git /root/pjdfstest
+		pacman -S --needed --noconfirm autoconf automake make gcc perl >/dev/null 2>&1
+		cd /root/pjdfstest && { test -x pjdfstest || { autoreconf -ifs >/dev/null 2>&1 && ./configure >/dev/null && make pjdfstest >/dev/null; }; }
+		test -x /root/pjdfstest/pjdfstest"
+	log "running pjdfstest on $v: $args"
+	vm "$v" "rm -rf $m/pjd && mkdir -p $m/pjd && cd $m/pjd
+		set -- $args
+		t=()
+		for a; do
+			case \$a in
+			/*) t+=(\"\$a\") ;;
+			tests/*) t+=(\"/root/pjdfstest/\$a\") ;;
+			*) t+=(\"/root/pjdfstest/tests/\$a\") ;;
+			esac
+		done
+		PATH=/usr/bin/core_perl:\$PATH prove -rv \"\${t[@]}\" >/root/pjdfstest.out 2>&1 || true
+		tail -n 6 /root/pjdfstest.out" >"$out/summary"
+	vm "$v" "cat /root/pjdfstest.out" >"$out/report"
+	sed "s/^/[$v] /" "$out/summary" >&2
+	if ! grep -q '^All tests successful\.' "$out/summary" ||
+		! grep -q '^Result: PASS$' "$out/summary" ||
+		grep -E '^not ok ' "$out/report" | grep -qv '# TODO'; then
+		log "FAIL: pjdfstest on $v (see $out/report)"
+		return 1
+	fi
+	for q in "${VMS[@]}"; do
+		vm "$q" "umount $m"
+	done
+	vm "$v" "tess fs fsck fs3" | tee "$out/fsck"
+	grep -q ' 0 problems' "$out/fsck"
+	logs
+	log "PASS: pjdfstest"
+}
+
 # Storage pools and policy (§10.1, §17, M5 exit criterion): fs4 has a
 # `system` pool (metadata) on the first VM's data disk, a `fast` pool on
 # the second's and a `slow` pool on the third's. A placement rule puts
@@ -1936,6 +1983,7 @@ stress) stress ;;
 upgrade) upgrade ;;
 pools) pools ;;
 copies) copies ;;
+pjdfstest) pjdfstest ;;
 xfstests) xfstests ;;
 down) down ;;
 logs) logs ;;
@@ -1947,7 +1995,7 @@ all)
 	done
 	;;
 *)
-	echo "usage: $0 {deploy|package|restart|up|check|single|cluster|stress|failover|panic|copies|pools|upgrade|chaos|xfstests|down|logs|all}" >&2
+	echo "usage: $0 {deploy|package|restart|up|check|single|cluster|stress|failover|panic|copies|pools|upgrade|chaos|pjdfstest|xfstests|down|logs|all}" >&2
 	exit 2
 	;;
 esac

@@ -12,7 +12,7 @@ is no metadata server. Blocks are replicated over failure groups.
 | --- | --- |
 | [docs/tessera-operations-guide.md](docs/tessera-operations-guide.md) | Operations guide: installing, the cluster and its nodes, disks, file systems, replication, pools and policy, quotas, filesets, snapshots, maintenance, failures, upgrades |
 | [docs/configuration.md](docs/configuration.md) | The cluster configuration document, every parameter, `tesserad`'s options, ports and files |
-| [docs/development.md](docs/development.md) | Building, testing (unit tests, VM harness, xfstests), conventions and pitfalls for contributors |
+| [docs/development.md](docs/development.md) | Building, testing (unit tests, VM harness, pjdfstest, xfstests), conventions and pitfalls for contributors |
 | [docs/benchmarks.md](docs/benchmarks.md) | Benchmark results: tessera against XFS and CephFS on the test VMs, and what limits them |
 | [docs/tessera-architecture.md](docs/tessera-architecture.md) | The design, section by section against IBM Storage Scale; section numbers (§) in code, help texts and these documents refer to it |
 
@@ -21,7 +21,7 @@ is no metadata server. Blocks are replicated over failure groups.
 Version 0.1.0, on the way to 1.0: a working, stable subset of IBM Storage
 Scale for clusters of virtual machines, at or above CephFS on the benchmarks.
 Tested on a three-node cluster of VMs (`tests/vm/harness.sh all`, chaos
-rounds, the xfstests `generic` quick group):
+rounds, the pjdfstest POSIX compliance suite):
 
 - one POSIX file system mounted on every node at once, coherent across
   nodes: data, sizes and times, namespace operations (rename, hard links,

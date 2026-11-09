@@ -166,6 +166,7 @@ from the host's disks first, which an SSD does not.
 | `copies` | Block copies: a disk stopped while written and repaired, another lost, copy counts changed (data and metadata), a disk failing with I/O errors, a disk removed with `--force`, the replica compare finds and repairs a corrupted copy |
 | `pools` | Placement and migration rules, migration under concurrent appends, add-disk, restripe, remove-disk while mounted |
 | `upgrade` | Rolling restart of every node under load, `tess upgrade commit` |
+| `pjdfstest` | The pjdfstest POSIX compliance suite on the cluster file system (below) |
 | `xfstests` | xfstests on the first VM (below) |
 | `down`, `logs` | Unmount and unload everywhere; collect `dmesg` and `tesserad` logs |
 | `all` | `deploy` through `upgrade`, each in its own shell (see below) |
@@ -197,7 +198,7 @@ writes one report, `target/vm-logs/release/report.md`:
 | `package` | The release packages (`dist/package.sh`, `dist/arch/PKGBUILD`) built and installed on every VM, the module by DKMS |
 | `harness` | single, cluster, stress, failover, panic, copies, pools, upgrade |
 | `chaos` | `CHAOS_RUNS` (3) chaos runs of `CHAOS_ROUNDS` (6) rounds, each on freshly restarted VMs |
-| `xfstests` | The generic quick group, all batches, three VMs at once |
+| `pjdfstest` | The pjdfstest POSIX compliance suite (238 test files, ~8 800 assertions), then offline `fsck` |
 | `bench` | `tests/vm/bench.sh` (XFS, one and three nodes); the table goes in the report |
 
 The packages hold the committed tree (HEAD), so commit first. The stages
@@ -210,6 +211,26 @@ tests/vm/vault.sh start --stall 60 --max 2880 release 'tests/vm/release-check.sh
 tests/vm/vault.sh wait release 2880
 tests/vm/release-check.sh local package harness    # some stages only
 ```
+
+## pjdfstest
+
+`tests/vm/harness.sh pjdfstest` runs the
+[pjdfstest](https://github.com/pjd/pjdfstest) POSIX compliance suite on the
+cluster file system (`fs3` mounted across every VM). It clones and builds
+pjdfstest in `/root/pjdfstest` on the first VM, runs `prove -rv` as root across
+all 238 test files (8 798 assertions covering `open`, `link`, `unlink`,
+`rename`, `chmod`, `chown`, `truncate`, `utimensat`, `mkdir`, `rmdir`,
+`symlink`, `mkfifo`, `mknod` and `posix_fallocate`), and then unmounts and runs
+`tess fs fsck fs3`.
+
+```sh
+tests/vm/harness.sh deploy
+tests/vm/harness.sh pjdfstest
+PJDFSTEST_ARGS="rename unlink/00.t" tests/vm/harness.sh pjdfstest
+```
+
+Output: `/root/pjdfstest.out` on the first VM and `target/vm-logs/pjdfstest/`
+(`summary`, `report` and `fsck`).
 
 ## xfstests
 
