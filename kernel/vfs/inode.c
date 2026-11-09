@@ -11,6 +11,7 @@
 #include <linux/pagemap.h>
 #include <linux/slab.h>
 #include <linux/writeback.h>
+#include <linux/version.h>
 
 #include <linux/posix_acl.h>
 
@@ -575,8 +576,13 @@ release:
 	return err;
 }
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+static int tess_create(struct mnt_idmap *idmap, struct inode *dir,
+		       struct dentry *d, umode_t mode)
+#else
 static int tess_create(struct mnt_idmap *idmap, struct inode *dir,
 		       struct dentry *d, umode_t mode, bool excl)
+#endif
 {
 	return tess_new(idmap, dir, d, (mode & ~S_IFMT) | S_IFREG, 0);
 }
@@ -639,8 +645,8 @@ here:
 			d = res;
 	}
 	if (d_really_is_negative(d)) {
-		err = tess_create(file_mnt_idmap(file), dir, d, mode,
-				  flags & O_EXCL);
+		err = tess_new(file_mnt_idmap(file), dir, d,
+			       (mode & ~S_IFMT) | S_IFREG, 0);
 		if (err) {
 			dput(res);
 			return err;
