@@ -4574,6 +4574,25 @@ fn a_journal_larger_than_the_cache_is_replayed() {
     assert_eq!(small.free_files, big.free_files);
 }
 
+#[test]
+fn pool_and_disk_counts_larger_than_cache_finish() {
+    let mut d = Disks::new(&[64 * MB, 64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let expected_pool = drive(&mut fs, &mut d, |f| f.pool_stats(0)).unwrap();
+    let expected_disk = drive(&mut fs, &mut d, |f| f.disk_used(1)).unwrap();
+    drive(&mut fs, &mut d, |f| f.unmount(now())).unwrap();
+    drop(fs);
+    let mut fs = d.mount_cache(id, 0, MB as usize);
+    assert_eq!(
+        drive(&mut fs, &mut d, |f| f.pool_stats(0)).unwrap(),
+        expected_pool
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |f| f.disk_used(1)).unwrap(),
+        expected_disk
+    );
+}
 /// Lazy commits (with the write cache, §8.6): a group flushes only the
 /// file data (`FlushFiles`), its units go home unflushed and stay in the
 /// replay until a full group, which flushes every disk first. A crash

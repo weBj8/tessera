@@ -2394,7 +2394,7 @@ impl Fs {
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
         let d = *geo.disk(index)?;
         let reserve = super::mkfs::DESC_AREA.div_ceil(geo.block_size() as u64);
-        let free = self.run(|c| c.count_free_disk(index))?;
+        let free = self.run(|c| c.count_free_disks(&[index]))?;
         Ok(d.n_blocks.saturating_sub(free).saturating_sub(reserve))
     }
 
@@ -2419,18 +2419,7 @@ impl Fs {
             .map(|d| d.n_blocks)
             .sum();
         let locking = core::mem::replace(&mut self.locks.enabled, false);
-        let r = self.run(|c| {
-            let mut free = 0;
-            let mut need = false;
-            for d in &disks {
-                match c.count_free_disk(*d) {
-                    Ok(n) => free += n,
-                    Err(FsError::Need) => need = true,
-                    Err(e) => return Err(e),
-                }
-            }
-            if need { Err(FsError::Need) } else { Ok(free) }
-        });
+        let r = self.run(|c| c.count_free_disks(&disks));
         self.locks.enabled = locking;
         if !matches!(r, Err(FsError::Need)) {
             self.cache.drop_clean();

@@ -104,6 +104,8 @@ pub struct AllocState {
     /// The count of the maps in progress: maps larger than the cache are
     /// counted over several rounds (§10.7).
     counting: Option<alloc::boxed::Box<Partial>>,
+    /// A separate, resumable per-disk or per-pool statistics scan.
+    stats_counting: Option<(Vec<u32>, alloc::boxed::Box<Partial>)>,
 }
 
 /// A report sent and not answered yet.
@@ -381,7 +383,11 @@ impl AllocState {
     /// An operation was applied: the segments and inode regions it changed
     /// count as it left them in a count in progress.
     pub fn applied(&mut self, eff: &super::cache::Effects) {
-        if let Some(p) = self.counting.as_mut() {
+        for p in self
+            .counting
+            .iter_mut()
+            .chain(self.stats_counting.iter_mut().map(|(_, partial)| partial))
+        {
             for (k, v) in &eff.seg_free {
                 if p.segs.contains_key(k) {
                     p.segs.insert(*k, *v);
@@ -921,28 +927,48 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// Count free blocks of one disk.
-    pub fn count_free_disk(&mut self, disk: u32) -> Result<u64, FsError> {
-        let d = *self.geo.disk(disk)?;
+    /// Count free blocks of the specified disks in bounded, resumable rounds.
+    /// Statistics are approximate when other nodes change the maps concurrently.
+    pub fn count_free_disks(&mut self, disks: &[u32]) -> Result<u64, FsError> {
+        let mut p = match self.alloc.stats_counting.take() {
+            Some((keys, p)) if keys == disks => p,
+            _ => Default::default(),
+        };
+        let budget = self.cache.cap() / 2;
         let mut free = 0;
         let mut need = false;
         let cap = self.geo.seg_capacity();
-        for r in 0..self.geo.n_regions {
-            let (first, end) = self.geo.region_blocks(&d, r);
-            let mut k = 0;
-            while first + k * cap < end {
-                match self.segment(r, d.index, k).and_then(|(a, exp)| {
-                    let pl = self.block(&a, &exp)?;
-                    Ok(u64::from(SegmentRef::new(pl)?.count_free().0))
-                }) {
-                    Ok(n) => free += n,
-                    Err(FsError::Need) => need = true,
-                    Err(e) => return Err(e),
+        for &disk in disks {
+            let d = *self.geo.disk(disk)?;
+            let spr = self.geo.segs_per_region(&d);
+            for r in 0..self.geo.n_regions {
+                let (first, end) = self.geo.region_blocks(&d, r);
+                let mut k = 0;
+                while first + k * cap < end {
+                    let seg =
+                        u32::try_from(u64::from(r) * spr + k).map_err(|_| FsError::Corrupt)?;
+                    let n = match p.segs.get(&(disk, seg)).copied() {
+                        Some(n) => Ok(n),
+                        None if self.cache.wanted_bytes() >= budget => Err(FsError::Need),
+                        None => self.segment(r, disk, k).and_then(|(a, exp)| {
+                            let pl = self.block(&a, &exp)?;
+                            Ok(SegmentRef::new(pl)?.count_free().0)
+                        }),
+                    };
+                    match n {
+                        Ok(n) => {
+                            p.segs.insert((disk, seg), n);
+                            free += u64::from(n);
+                        }
+                        Err(FsError::Need) => need = true,
+                        Err(e) => return Err(e),
+                    }
+                    k += 1;
                 }
-                k += 1;
             }
         }
         if need {
+            self.alloc.stats_counting = Some((disks.to_vec(), p));
             return Err(FsError::Need);
         }
         Ok(free)
