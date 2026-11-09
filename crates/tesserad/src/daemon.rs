@@ -766,6 +766,29 @@ impl Daemon {
     fn adopt(&mut self, id: Identity, st: Restored) -> io::Result<()> {
         self.cluster_id = parse_hex16(&id.cluster_id).map_err(io::Error::other)?;
         self.cfg = parse_cfg(&st.snapshot.data.0)?;
+        // A snapshot is written only at compaction. Until the first one, the
+        // committed configuration still lives in the log, so `cfg` is empty
+        // here. Restore peer and local addresses from the same entries Raft uses for
+        // membership, or a full-cluster restart cannot hold an election.
+        // These addresses are for transport only; configuration is applied
+        // below when the entries are committed.
+        for e in &st.entries {
+            let EntryKind::Command(b) = &e.kind else {
+                continue;
+            };
+            let Ok(ConfigCmd::Cas { config, .. }) = ConfigCmd::from_slice(&b.0) else {
+                continue;
+            };
+            let Ok(c) = ClusterConfig::parse(&String::from_utf8_lossy(&config.0)) else {
+                continue;
+            };
+            for n in c.nodes {
+                if n.id == id.node_id {
+                    self.my_ip = n.data.ip().octets();
+                }
+                self.addrs.insert(n.id, n.admin());
+            }
+        }
         // Entries after the snapshot were applied before a restart; the
         // state machine restarts from the snapshot and Raft delivers them
         // again once it learns the commit index (applying is
@@ -847,7 +870,9 @@ impl Daemon {
         if env.cluster_id != self.cluster_id || env.to != self.me() {
             return Ok(());
         }
-        self.addrs.insert(env.from, from_addr);
+        if env.from_ip != [0; 4] {
+            self.addrs.insert(env.from, from_addr);
+        }
         self.heard.insert(env.from, Instant::now());
         match env.body {
             PeerBody::Raft(m) => {

@@ -177,6 +177,22 @@ fn bootstrap_join_failover_restart() {
         })
     });
 
+    // With no compacted config snapshot yet, a full-cluster restart must
+    // still recover the peer addresses needed to hold an election.
+    for n in nodes.iter_mut() {
+        n.kill();
+    }
+    for n in nodes.iter_mut() {
+        n.start();
+    }
+    wait_for("election after all nodes restart", || {
+        nodes.iter().all(|n| {
+            n.client()
+                .status()
+                .is_ok_and(|s| s.leader != 0 && s.epoch == 5)
+        })
+    });
+
     // Kill the leader: the others elect a new one and keep committing.
     let leader = nodes[0].client().status().unwrap().leader as usize;
     assert!((1..=3).contains(&leader));
