@@ -1138,6 +1138,56 @@ fn readers_never_wait_for_a_commit() {
     assert_eq!(extents(&mut fs, &mut d), k + 1);
 }
 
+/// With deferred commits, mapping data blocks to write waits for a commit
+/// at half the threshold of the other operations: writeback
+/// of a large file, dirtying maps for as long as a commit's data flush
+/// takes, leaves the rest to them (a create waited 12 s behind it).
+#[test]
+fn writeback_leaves_journal_room_for_other_operations() {
+    let mut d = Disks::new(&[512 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    fs.set_defer_commit(true);
+    let f = create(&mut fs, &mut d, ROOT, "sparse", mode::S_IFREG).unwrap();
+    sync(&mut fs, &mut d);
+    let per = fs.block_size() / 8;
+    let mut k = 0u64;
+    // Writeback maps until it is refused, also while a commit's I/O runs.
+    let mut fill = |fs: &mut Fs, d: &mut Disks| loop {
+        let b = 100 + k * per;
+        k += 1;
+        match drive(fs, d, |x| x.map_whole_range(f, b, 1)) {
+            Ok(m) => assert_eq!(m.len(), 1),
+            Err(FsError::NeedCommit) => break,
+            Err(e) => panic!("{e:?}"),
+        }
+        assert!(k < 1000, "never refused");
+    };
+    fill(&mut fs, &mut d);
+    assert!(fs.bulk_needs_sync() && !fs.needs_sync());
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.map(f, 7, true)).err(),
+        Some(FsError::NeedCommit)
+    );
+    // The others go on: names, and the writes' completion.
+    drive(&mut fs, &mut d, |x| x.written_range(f, 100, 1)).unwrap();
+    create(&mut fs, &mut d, ROOT, "a", mode::S_IFREG).unwrap();
+    create(&mut fs, &mut d, ROOT, "dir", mode::S_IFDIR).unwrap();
+    // The same while the commit of all that runs.
+    let mut c = fs.sync_begin(false).unwrap().expect("dirty");
+    fill(&mut fs, &mut d);
+    assert!(!fs.needs_sync());
+    create(&mut fs, &mut d, ROOT, "b", mode::S_IFREG).unwrap();
+    while let Some(r) = c.pop_io() {
+        assert!(d.exec(r).is_none());
+    }
+    fs.sync_end(&c, true);
+    sync(&mut fs, &mut d);
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.problems.is_empty(), "{:?}", r.problems);
+    assert_eq!(names(&mut fs, &mut d, ROOT).len(), 4);
+}
+
 /// An access time update alone keeps ctime (relatime/strictatime reads);
 /// any other attribute change sets it.
 #[test]

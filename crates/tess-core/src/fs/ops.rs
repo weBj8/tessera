@@ -222,6 +222,9 @@ pub struct Fs {
     lazy_home: bool,
     /// Operations never commit themselves: [`Fs::set_defer_commit`].
     defer_commit: bool,
+    /// The running operation maps data blocks for writing: it waits for
+    /// a commit earlier than the others ([`Fs::bulk_needs_sync`]).
+    bulk: bool,
     /// Writes queued outside a commit (heals, symlink data, resyncs,
     /// descriptors): the embedder may count them with the units a commit
     /// writes home, which a lazy group does not flush, so the next group
@@ -409,6 +412,7 @@ impl Fs {
             jnl: None,
             lazy_home: false,
             defer_commit: false,
+            bulk: false,
             foreign: false,
             replay_keys: alloc::collections::BTreeMap::new(),
             replay_untagged: None,
@@ -1438,7 +1442,14 @@ impl Fs {
         // could never be written. Deferred ([`Fs::set_defer_commit`]):
         // only an operation that changes something has to wait for it,
         // below, once it is known to.
-        let pressed = !read_only && !self.folding && !self.probing && self.needs_sync();
+        let pressed = !read_only
+            && !self.folding
+            && !self.probing
+            && if self.bulk && self.defer_commit {
+                self.bulk_needs_sync()
+            } else {
+                self.needs_sync()
+            };
         if pressed && !self.defer_commit {
             self.sync()?;
         }
@@ -2747,6 +2758,7 @@ impl Fs {
             return Err(FsError::Inval);
         }
         self.ready()?;
+        self.bulk = how != Create::No;
         let r = self.run(|c| {
             let d = c.inode(ino)?;
             if d.mode & mode::S_IFMT != mode::S_IFREG {
@@ -2766,7 +2778,9 @@ impl Fs {
                 }
                 None => Ok(None),
             }
-        })?;
+        });
+        self.bulk = false;
+        let r = r?;
         // A write to a block with copies: its intent first (§12.4a). A
         // whole block written into unwritten space needs none.
         if how != Create::No
@@ -2995,6 +3009,7 @@ impl Fs {
         intents: bool,
     ) -> Result<Vec<(Loc, Alts, bool)>, FsError> {
         self.ready()?;
+        self.bulk = true;
         let out = self.run(|c| {
             let d = c.inode(ino)?;
             if d.mode & mode::S_IFMT != mode::S_IFREG {
@@ -3007,7 +3022,9 @@ impl Fs {
                 out.push((l, a, m.unwritten));
             }
             Ok(out)
-        })?;
+        });
+        self.bulk = false;
+        let out = out?;
         // Blocks with copies overwritten in place need their intent.
         let over: Vec<u64> = out
             .iter()
@@ -3399,6 +3416,22 @@ impl Fs {
             return false;
         };
         self.cache.dirty_bytes() as u64 * 4 > j.bytes()
+    }
+
+    /// [`Fs::needs_sync`] for the mapping of data blocks to write, with
+    /// deferred commits: at half that threshold. Writeback
+    /// of a large file dirties block maps and allocation maps for as long
+    /// as it runs, a commit's I/O for as long as its data flush takes
+    /// (tens of seconds on a slow disk after 10 GiB): writeback then used
+    /// up the whole threshold, and a create or mkdir waited for the
+    /// commit behind it (12 s). The other half is theirs: writeback,
+    /// which made the wait, takes it (its blocks already mapped go on
+    /// being written meanwhile).
+    pub fn bulk_needs_sync(&self) -> bool {
+        let Some(j) = self.jnl.as_ref() else {
+            return false;
+        };
+        self.cache.dirty_bytes() as u64 * 8 > j.bytes()
     }
 
     /// Dirty metadata is half way to [`Fs::needs_sync`] and no commit
