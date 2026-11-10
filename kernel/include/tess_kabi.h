@@ -2326,6 +2326,18 @@ uint32_t tess_fs_tok_mode(struct tess_fs *f, uint32_t key_type, uint64_t ino);
 void tess_fs_set_locking(struct tess_fs *f, bool on);
 
 /**
+ * Operations that would change metadata past the commit threshold return
+ * [`TESS_NEED_COMMIT`] instead of committing themselves (their I/O under
+ * the mount lock): the caller commits with [`tess_fs_sync_begin`], its
+ * I/O without the lock, and calls again. Operations that change nothing
+ * never wait for a commit.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+void tess_fs_set_defer_commit(struct tess_fs *f, bool on);
+
+/**
  * `errors=` mount option: `shutdown` true fails every operation
  * after an I/O error; false (the default, `remount-ro`) keeps serving
  * those that change nothing.
@@ -2633,6 +2645,17 @@ bool tess_fs_revoke_needs_commit(struct tess_fs *f, uint32_t key_type, uint64_t 
  * `f` must be live.
  */
 int32_t tess_fs_checkpoint(struct tess_fs *f);
+
+/**
+ * [`tess_fs_checkpoint`] for giving up metadata token `key_type`/`ino`
+ * alone (`Fs::checkpoint_key`): units of other keys may be dirty. `*done`
+ * is false when the key is not settled (commit first, then
+ * [`tess_fs_checkpoint`]).
+ *
+ * # Safety
+ * `f` must be live; `done` writable.
+ */
+int32_t tess_fs_checkpoint_key(struct tess_fs *f, uint32_t key_type, uint64_t ino, bool *done);
 
 /**
  * The node was expelled (§15.5): the mount fails every further

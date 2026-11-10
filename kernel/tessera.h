@@ -323,6 +323,9 @@ struct tess_sb {
 	/* The periodic commit's I/O runs without the mount lock (§9.5):
 	 * calls that write the journal meanwhile wait on commit_wq. */
 	bool committing;
+	/* tess_commit_wait is starting a commit (under `lock`): a call of
+	 * that commit asked to wait for one never starts another. */
+	bool commit_starting;
 	wait_queue_head_t commit_wq;
 	/* Reports to the allocation manager (§10.7), and their buffers. */
 	struct delayed_work alloc_work;

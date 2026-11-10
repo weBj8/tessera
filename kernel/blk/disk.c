@@ -1262,8 +1262,28 @@ static int disk_flush(struct tess_sb *s, u32 disk)
 	return done || (!up && rec) ? 0 : first_err;
 }
 
+/*
+ * An operation must wait for a commit (TESS_NEED_COMMIT): for the one
+ * whose I/O runs, or, when none does, for one started here, its I/O
+ * without the mount lock as well. The operations used to commit under
+ * the lock then (the core's sync, drained by TESS_RUN): after a 10 GiB
+ * write a commit's data flush took 15 s, and every stat, lookup and
+ * readdir of the mount waited for the lock with it.
+ */
 int tess_commit_wait(struct tess_sb *s)
 {
+	if (!READ_ONCE(s->committing) && !s->commit_starting) {
+		/* Its I/O runs without the lock, which holds the caller's
+		 * NOFS scope (tess_lock): a scope of its own. */
+		unsigned int nofs = memalloc_nofs_save();
+		int err;
+
+		s->commit_starting = true;
+		err = tess_commit_unlocked(s, false);
+		s->commit_starting = false;
+		memalloc_nofs_restore(nofs);
+		return err < 0 ? err : 0;
+	}
 	tess_unlock(s);
 	wait_event(s->commit_wq, !READ_ONCE(s->committing));
 	tess_lock(s);

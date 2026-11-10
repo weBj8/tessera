@@ -874,11 +874,37 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 		      tess_fs_revoke_needs_commit(s->fs, q->key_type,
 						  q->key_ino))) ||
 		    (q->key_type == TESS_KEY_META && held != TESS_MODE_NL)) {
+			bool done = false;
+
 			tess_revoke_at(q, "committing the journal");
-			err = TESS_RUN(s, tess_fs_sync(s->fs));
-			tess_revoke_at(q, "checkpointing");
-			if (!err)
-				err = TESS_RUN(s, tess_fs_checkpoint(s->fs));
+			/*
+			 * The commit's I/O without the mount lock (the token
+			 * is marked revoking: nobody uses its units): its
+			 * data flush took seconds under the lock after a
+			 * large write, once per token another node asked
+			 * for, and every operation of the mount waited. What
+			 * others dirtied meanwhile stays for the next commit:
+			 * the checkpoint is for this key (its units are
+			 * clean now), as GPFS flushes what a token covers
+			 * when it is revoked, not the node's whole cache.
+			 * The barrier, or a key not settled so (a dirty unit
+			 * without a token, §9.3): everything is committed
+			 * here, as before.
+			 */
+			err = tess_commit_unlocked(s, false);
+			if (!err && q->key_type != TESS_KEY_META) {
+				tess_revoke_at(q, "checkpointing");
+				err = TESS_RUN(s, tess_fs_checkpoint_key(s->fs,
+									 q->key_type,
+									 q->key_ino,
+									 &done));
+			}
+			if (!err && !done) {
+				err = TESS_RUN(s, tess_fs_sync(s->fs));
+				tess_revoke_at(q, "checkpointing");
+				if (!err)
+					err = TESS_RUN(s, tess_fs_checkpoint(s->fs));
+			}
 		}
 		/* Cached ACLs are dropped, and names looked up again when
 		 * directory blocks went (InodeObj): a name and the inode it

@@ -114,6 +114,7 @@ pub struct tess_fs {
     recovery: bool,
     /// Check metadata tokens (applied when the core handle is created).
     locking: bool,
+    defer_commit: bool,
     /// `errors=shutdown` instead of the default `errors=remount-ro`.
     errors_shutdown: bool,
     /// Report of the last [`tess_fs_fsck`].
@@ -707,6 +708,7 @@ pub unsafe extern "C" fn tess_fs_open(
         held: Vec::new(),
         recovery: false,
         locking: false,
+        defer_commit: false,
         errors_shutdown: false,
         report: None,
         reply: Vec::new(),
@@ -784,6 +786,7 @@ pub unsafe extern "C" fn tess_fs_open_recovery(
         held: Vec::new(),
         recovery: true,
         locking: false,
+        defer_commit: false,
         errors_shutdown: false,
         report: None,
         reply: Vec::new(),
@@ -822,6 +825,7 @@ pub unsafe extern "C" fn tess_fs_open_mkfs(blob: *const u8, len: usize) -> *mut 
         held: Vec::new(),
         recovery: false,
         locking: false,
+        defer_commit: false,
         errors_shutdown: false,
         report: None,
         reply: Vec::new(),
@@ -856,6 +860,7 @@ pub unsafe extern "C" fn tess_fs_open_add_disk(blob: *const u8, len: usize) -> *
         held: Vec::new(),
         recovery: false,
         locking: false,
+        defer_commit: false,
         errors_shutdown: false,
         report: None,
         reply: Vec::new(),
@@ -1524,6 +1529,7 @@ fn open_core(f: &mut tess_fs, disks: Vec<MountDisk>) {
     });
     if let Some(x) = f.fs.as_mut() {
         x.set_locking(f.locking);
+        x.set_defer_commit(f.defer_commit);
         x.set_ro_on_error(!f.errors_shutdown);
         // tesserad validated the rules; a policy that fails to parse
         // here places nothing.
@@ -3685,6 +3691,24 @@ pub unsafe extern "C" fn tess_fs_commit_due(f: *mut tess_fs) -> bool {
         .is_some_and(|x| x.commit_due())
 }
 
+/// Operations that would change metadata past the commit threshold return
+/// [`TESS_NEED_COMMIT`] instead of committing themselves (their I/O under
+/// the mount lock): the caller commits with [`tess_fs_sync_begin`], its
+/// I/O without the lock, and calls again. Operations that change nothing
+/// never wait for a commit.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_set_defer_commit(f: *mut tess_fs, on: bool) {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else { return };
+    f.defer_commit = on;
+    if let Some(x) = f.fs.as_mut() {
+        x.set_defer_commit(on);
+    }
+}
+
 /// The token the last operation needs ([`TESS_NEED_TOK`]); false if none.
 ///
 /// # Safety
@@ -4274,6 +4298,33 @@ pub unsafe extern "C" fn tess_fs_checkpoint(f: *mut tess_fs) -> i32 {
         return TESS_EINVAL;
     };
     result(f.fs().and_then(Fs::checkpoint), |_| ())
+}
+
+/// [`tess_fs_checkpoint`] for giving up metadata token `key_type`/`ino`
+/// alone (`Fs::checkpoint_key`): units of other keys may be dirty. `*done`
+/// is false when the key is not settled (commit first, then
+/// [`tess_fs_checkpoint`]).
+///
+/// # Safety
+/// `f` must be live; `done` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_checkpoint_key(
+    f: *mut tess_fs,
+    key_type: u32,
+    ino: u64,
+    done: *mut bool,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    let Some(k) = key(key_type, ino) else {
+        return TESS_EINVAL;
+    };
+    result(f.fs().and_then(|x| x.checkpoint_key(&k)), |v| {
+        // SAFETY: caller contract.
+        unsafe { *done = v }
+    })
 }
 
 /// The node was expelled (§15.5): the mount fails every further

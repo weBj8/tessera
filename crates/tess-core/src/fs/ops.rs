@@ -220,6 +220,8 @@ pub struct Fs {
     jnl: Option<Journal>,
     /// Lazy commits (§8.6): [`Fs::set_lazy_home`].
     lazy_home: bool,
+    /// Operations never commit themselves: [`Fs::set_defer_commit`].
+    defer_commit: bool,
     /// Writes queued outside a commit (heals, symlink data, resyncs,
     /// descriptors): the embedder may count them with the units a commit
     /// writes home, which a lazy group does not flush, so the next group
@@ -406,6 +408,7 @@ impl Fs {
             alloc: AllocState::default(),
             jnl: None,
             lazy_home: false,
+            defer_commit: false,
             foreign: false,
             replay_keys: alloc::collections::BTreeMap::new(),
             replay_untagged: None,
@@ -1432,8 +1435,11 @@ impl Fs {
         }
         // Commit before the dirty metadata could outgrow the journal: a
         // commit group holds all of it, and one too big for the journal
-        // could never be written.
-        if !read_only && !self.folding && !self.probing && self.needs_sync() {
+        // could never be written. Deferred ([`Fs::set_defer_commit`]):
+        // only an operation that changes something has to wait for it,
+        // below, once it is known to.
+        let pressed = !read_only && !self.folding && !self.probing && self.needs_sync();
+        if pressed && !self.defer_commit {
             self.sync()?;
         }
         // Every operation of a shared mount holds the barrier token: its
@@ -1506,6 +1512,15 @@ impl Fs {
         // Read-only after an I/O error: what would change something fails.
         if read_only && r.is_ok() && !tx.is_empty() {
             r = Err(FsError::ReadOnly);
+        }
+        // Its changes would grow dirty metadata past the commit threshold:
+        // undone, and run again after a commit, which the embedder runs
+        // (or waits for) without the mount lock. An operation that
+        // changed nothing is done: a getattr or a lookup never waits for
+        // a commit's I/O (its data flush took 20 s after a 10 GiB
+        // write, and every stat on the mount with it).
+        if pressed && self.defer_commit && r.is_ok() && !tx.is_empty() {
+            r = Err(FsError::NeedCommit);
         }
         match r {
             Ok(_) => {
@@ -3570,8 +3585,14 @@ impl Fs {
         if self.failed {
             return Err(FsError::Io);
         }
-        // Copies that missed writes are stale in this commit (§12.7).
-        self.mark_missed()?;
+        // Copies that missed writes are stale in this commit (§12.7): in
+        // it, whatever is dirty already (deferred, it would wait for
+        // this very commit).
+        let folding = self.folding;
+        self.folding = folding || self.defer_commit;
+        let r = self.mark_missed();
+        self.folding = folding;
+        r?;
         // Quota usage kept aside goes into the ledgers first, in this
         // commit (with the operations that changed it).
         if !self.cache.qpending.is_empty() {
@@ -3635,6 +3656,15 @@ impl Fs {
         if let Some(j) = self.jnl.as_mut() {
             j.set_lazy(on);
         }
+    }
+
+    /// An operation that would change metadata while [`Fs::needs_sync`]
+    /// fails [`FsError::NeedCommit`] instead of committing itself: the
+    /// embedder commits with [`Fs::sync_begin`], its I/O without the
+    /// mount lock, and runs the operation again. Operations that change
+    /// nothing go on meanwhile.
+    pub fn set_defer_commit(&mut self, on: bool) {
+        self.defer_commit = on;
     }
 
     pub fn set_locking(&mut self, on: bool) {
@@ -3916,6 +3946,34 @@ impl Fs {
         self.replay_keys.clear();
         self.replay_untagged = None;
         Ok(())
+    }
+
+    /// [`Fs::checkpoint`] for giving up metadata token `key` alone
+    /// (§9.3), whatever else is dirty: the units `key` covers are clean
+    /// and committed, so once replaying this journal applies nothing its
+    /// next holder may change them; units of other keys dirtied meanwhile
+    /// stay dirty for the next commit (they are in no group yet: the
+    /// empty group loses nothing of them). `false`: not settled (a unit
+    /// of `key` is dirty or its commit runs, or what
+    /// [`Fs::revoke_needs_commit`] names for every key): commit first.
+    /// A revoke then never commits under the mount lock for what other
+    /// operations dirtied while its commit's I/O ran without it (each
+    /// such commit flushed the data disks, seconds after a large write).
+    pub fn checkpoint_key(&mut self, key: &TokenKey) -> Result<bool, FsError> {
+        self.no_open_commit()?;
+        if self.failed {
+            return Err(FsError::Io);
+        }
+        if self.all_need_commit() || self.cache.key_busy(key) {
+            return Ok(false);
+        }
+        let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+        let j = self.jnl.as_mut().ok_or(FsError::Stale)?;
+        let ios = j.checkpoint(geo)?;
+        self.queue.extend(ios);
+        self.replay_keys.clear();
+        self.replay_untagged = None;
+        Ok(true)
     }
 
     /// Whether giving up metadata token `key` (held in XW) must first

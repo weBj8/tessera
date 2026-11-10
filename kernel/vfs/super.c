@@ -46,11 +46,6 @@ static void tess_free_inode(struct inode *inode)
 	kmem_cache_free(tess_inode_cachep, TESS_I(inode));
 }
 
-static int tess_sync_locked(struct tess_sb *s)
-{
-	return TESS_RUN(s, tess_fs_sync(s->fs));
-}
-
 /*
  * Commit every dirty unit, its I/O run without the mount lock: writers,
  * writeback, lookups and the pieces' home writes go on meanwhile (the
@@ -191,8 +186,11 @@ static int tess_sync_fs(struct super_block *sb, int wait)
 	 * and that is durable with this node's operations. */
 	if (wait)
 		tess_reap_flush(s);
+	/* The commit's I/O without the mount lock: its data flush is as
+	 * long as the data written since the last one (seconds after a
+	 * large write to a slow disk), and lookups go on meanwhile. */
 	tess_lock(s);
-	err = tess_sync_locked(s);
+	err = tess_commit_unlocked(s, false);
 	tess_unlock(s);
 	return err;
 }
@@ -622,6 +620,10 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_root = d_make_root(inode);
 	if (!sb->s_root)
 		return -ENOMEM;
+	/* From here an operation never commits under the mount lock
+	 * (tess_commit_wait), and one that changes nothing never waits
+	 * for a commit. */
+	tess_fs_set_defer_commit(s->fs, true);
 	s->mounted = true;
 	/* Members opened from now on are checked against the file system
 	 * only (the core has verified the labels). */

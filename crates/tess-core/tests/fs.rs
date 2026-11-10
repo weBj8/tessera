@@ -1069,6 +1069,75 @@ fn dirty_metadata_never_outgrows_the_journal() {
     drive(&mut fs, &mut d, |x| x.sync()).unwrap();
 }
 
+/// With deferred commits (the kernel's mounts) an operation never commits
+/// itself, its I/O under the mount lock: past the threshold one that
+/// changes metadata fails `NeedCommit`, undone, until the embedder has
+/// committed; one that changes nothing (getattr, lookup, readdir) goes on,
+/// also while a commit's I/O runs. A 10 GiB write's commit spent 20 s in
+/// its data flush, and every stat of the mount waited for it.
+#[test]
+fn readers_never_wait_for_a_commit() {
+    let mut d = Disks::new(&[512 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    fs.set_defer_commit(true);
+    let f = create(&mut fs, &mut d, ROOT, "sparse", mode::S_IFREG).unwrap();
+    let per = fs.block_size() / 8;
+    let mut k = 0u64;
+    // Dirty metadata up to the threshold: the next change is refused,
+    // nothing committed (no I/O queued), nothing of it left behind.
+    loop {
+        match drive(&mut fs, &mut d, |x| x.map(f, 100 + k * per, true)) {
+            Ok(m) => assert!(m.is_some()),
+            Err(FsError::NeedCommit) => break,
+            Err(e) => panic!("{e:?}"),
+        }
+        k += 1;
+        assert!(k < 200, "never reached the threshold");
+    }
+    assert!(fs.needs_sync());
+    assert!(fs.pop_io().is_none());
+    let extents =
+        |fs: &mut Fs, d: &mut Disks| drive(fs, d, |x| x.extents(f, 0, 1000)).unwrap().len() as u64;
+    assert_eq!(extents(&mut fs, &mut d), k);
+    assert_eq!(
+        create(&mut fs, &mut d, ROOT, "b", mode::S_IFREG).err(),
+        Some(FsError::NeedCommit)
+    );
+    // Readers go on, before the commit and while its I/O runs.
+    let readers = |fs: &mut Fs, d: &mut Disks| {
+        assert_eq!(drive(fs, d, |x| x.getattr(f)).unwrap().ino, f);
+        assert!(
+            drive(fs, d, |x| x.lookup(ROOT, b"sparse"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(drive(fs, d, |x| x.lookup(ROOT, b"b")).unwrap().is_none());
+        assert_eq!(names(fs, d, ROOT).len(), 1);
+        assert_eq!(extents(fs, d), k);
+    };
+    readers(&mut fs, &mut d);
+    let mut c = fs.sync_begin(false).unwrap().expect("dirty");
+    readers(&mut fs, &mut d);
+    while let Some(r) = c.pop_io() {
+        assert!(d.exec(r).is_none());
+    }
+    fs.sync_end(&c, true);
+    // Committed: the refused changes run.
+    assert!(!fs.needs_sync());
+    drive(&mut fs, &mut d, |x| x.map(f, 100 + k * per, true))
+        .unwrap()
+        .unwrap();
+    create(&mut fs, &mut d, ROOT, "b", mode::S_IFREG).unwrap();
+    sync(&mut fs, &mut d);
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.problems.is_empty(), "{:?}", r.problems);
+    drop(fs);
+    let mut fs = d.mount(id, 0);
+    assert_eq!(names(&mut fs, &mut d, ROOT).len(), 2);
+    assert_eq!(extents(&mut fs, &mut d), k + 1);
+}
+
 /// An access time update alone keeps ctime (relatime/strictatime reads);
 /// any other attribute change sets it.
 #[test]

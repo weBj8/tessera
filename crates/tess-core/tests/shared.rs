@@ -46,6 +46,9 @@ struct Cluster {
     revoked: Vec<(usize, TokenKey)>,
     /// Revokes that committed and checkpointed first.
     revoke_commits: u64,
+    /// Revokes whose checkpoint was for their key alone, other units
+    /// left dirty (`Fs::checkpoint_key`).
+    keyed_checkpoints: u64,
     /// Lazy commits on every node (the write cache, §8.6).
     lazy: bool,
     /// Every token asked for (want_tok), in order.
@@ -99,6 +102,7 @@ impl Cluster {
             revokes: 0,
             revoked: Vec::new(),
             revoke_commits: 0,
+            keyed_checkpoints: 0,
             lazy: false,
             asked: Vec::new(),
             reads: 0,
@@ -218,9 +222,25 @@ impl Cluster {
             || (held == Mode::Xw && self.nodes[j].as_ref().unwrap().revoke_needs_commit(&key))
         {
             self.revoke_commits += 1;
+            // As the kernel: the commit's I/O ran without the mount lock
+            // and other operations dirtied their units meanwhile, so the
+            // checkpoint is for this key alone when its units are clean
+            // (here: whatever else is dirty stays dirty).
+            let keyed = !barrier
+                && self.nodes[j]
+                    .as_mut()
+                    .unwrap()
+                    .checkpoint_key(&key)
+                    .unwrap();
+            if keyed {
+                self.keyed_checkpoints += 1;
+            }
             // A commit may read (its missed-update list, §12.4), never
             // take a token: Need is retried, NeedTok is a bug.
             loop {
+                if keyed {
+                    break;
+                }
                 let r = self.nodes[j].as_mut().unwrap().sync();
                 self.pump(j);
                 match r {
@@ -234,7 +254,9 @@ impl Cluster {
                     }
                 }
             }
-            self.nodes[j].as_mut().unwrap().checkpoint().unwrap();
+            if !keyed {
+                self.nodes[j].as_mut().unwrap().checkpoint().unwrap();
+            }
             self.pump(j);
         }
         self.nodes[j]
@@ -618,6 +640,8 @@ fn random_namespace_ops_with_crashes_match_a_model() {
                 }
             }
         }
+        // Tokens went with other units of their holder dirty.
+        assert!(c.keyed_checkpoints > 0, "seed {seed}");
         // Clean unmount everywhere, remount, same namespace.
         for i in 0..3 {
             c.op(i, |f| f.unmount(now())).unwrap();
