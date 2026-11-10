@@ -2326,18 +2326,6 @@ uint32_t tess_fs_tok_mode(struct tess_fs *f, uint32_t key_type, uint64_t ino);
 void tess_fs_set_locking(struct tess_fs *f, bool on);
 
 /**
- * Operations that would change metadata past the commit threshold return
- * [`TESS_NEED_COMMIT`] instead of committing themselves (their I/O under
- * the mount lock): the caller commits with [`tess_fs_sync_begin`], its
- * I/O without the lock, and calls again. Operations that change nothing
- * never wait for a commit.
- *
- * # Safety
- * `f` must be live.
- */
-void tess_fs_set_defer_commit(struct tess_fs *f, bool on);
-
-/**
  * `errors=` mount option: `shutdown` true fails every operation
  * after an I/O error; false (the default, `remount-ro`) keeps serving
  * those that change nothing.
@@ -2365,6 +2353,18 @@ uint8_t tess_fs_failed(struct tess_fs *f);
  * `f` must be live. Called with the mount lock held.
  */
 bool tess_fs_commit_due(struct tess_fs *f);
+
+/**
+ * Operations that would change metadata past the commit threshold return
+ * [`TESS_NEED_COMMIT`] instead of committing themselves (their I/O under
+ * the mount lock): the caller commits with [`tess_fs_sync_begin`], its
+ * I/O without the lock, and calls again. Operations that change nothing
+ * never wait for a commit.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+void tess_fs_set_defer_commit(struct tess_fs *f, bool on);
 
 /**
  * The token the last operation needs ([`TESS_NEED_TOK`]); false if none.
