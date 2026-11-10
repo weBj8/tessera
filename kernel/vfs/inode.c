@@ -345,7 +345,7 @@ int tess_dirsync(struct inode *dir, int err)
 	if (err || !IS_DIRSYNC(dir))
 		return err;
 	tess_lock(s);
-	err = TESS_RUN(s, tess_fs_sync(s->fs));
+	err = tess_commit_unlocked(s, false);
 	tess_unlock(s);
 	return err;
 }
@@ -1160,6 +1160,19 @@ int tess_set_mode(struct inode *inode, struct iattr *ia)
 	return err;
 }
 
+/*
+ * stat does not write this file's dirty pages for st_blocks: more of it
+ * is cached than one writeback group maps (whose mapping is the one that
+ * waits for a commit first, tess_fs_map_range).
+ */
+static bool tess_stat_estimates(struct inode *inode)
+{
+	u64 bs = TESS_SB(inode->i_sb)->block_size;
+
+	return (u64)inode->i_mapping->nrpages << PAGE_SHIFT >
+	       (u64)TESS_MAP_RANGE_MAX * bs;
+}
+
 static int tess_getattr(struct mnt_idmap *idmap, const struct path *path,
 			struct kstat *stat, u32 mask, unsigned int flags)
 {
@@ -1170,8 +1183,13 @@ static int tess_getattr(struct mnt_idmap *idmap, const struct path *path,
 	 * times, §9.2); skip only if asked to. */
 	if (!(flags & AT_STATX_DONT_SYNC)) {
 		/* Blocks are allocated at writeback: write dirty pages first
-		 * so st_blocks counts them (as delalloc reservations would). */
+		 * so st_blocks counts them (as delalloc reservations would).
+		 * Not those of a large file: its writeback takes as long as
+		 * the disks do, and an ls -l waited for all of it (and for
+		 * the commit its mapping waits for); its blocks are estimated
+		 * below instead. */
 		if (S_ISREG(inode->i_mode) && (mask & STATX_BLOCKS) &&
+		    !tess_stat_estimates(inode) &&
 		    mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY)) {
 			err = filemap_write_and_wait(inode->i_mapping);
 			if (err)
@@ -1186,6 +1204,19 @@ static int tess_getattr(struct mnt_idmap *idmap, const struct path *path,
 			return err;
 	}
 	generic_fillattr(idmap, mask, inode, stat);
+	/* A large file with pages not written back yet: they will take at
+	 * most the cached bytes, and the file at most its size. */
+	if (S_ISREG(inode->i_mode) && tess_stat_estimates(inode) &&
+	    (mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) ||
+	     mapping_tagged(inode->i_mapping, PAGECACHE_TAG_WRITEBACK))) {
+		u64 bs = TESS_SB(inode->i_sb)->block_size;
+		u64 cached = (u64)inode->i_mapping->nrpages << PAGE_SHIFT;
+		u64 est = min(roundup((u64)i_size_read(inode), bs) >> 9,
+			      stat->blocks + (roundup(cached, bs) >> 9));
+
+		if (est > stat->blocks)
+			stat->blocks = est;
+	}
 	/* chattr flags (statx attributes). */
 	{
 		u32 fl = TESS_I(inode)->iflags;
@@ -1243,8 +1274,10 @@ static int tess_write_inode_live(struct tess_sb *s, struct inode *inode,
 		return err;
 	err = TESS_RUN(s, tess_fs_setattr(s->fs, inode->i_ino, &sa, tess_now(),
 					  &a));
+	/* The commit's I/O without the mount lock (a flush of the data
+	 * disks under it held every other operation for its seconds). */
 	if (!err && wbc->sync_mode == WB_SYNC_ALL)
-		err = TESS_RUN(s, tess_fs_sync(s->fs));
+		err = tess_commit_unlocked(s, false);
 	tess_meta_end(s);
 	if (!err)
 		inode->i_blocks = a.blocks;

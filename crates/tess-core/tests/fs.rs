@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use tess_core::fs::cache::Loc;
 use tess_core::fs::mkfs::{MkfsDisk, MkfsParams, mkfs};
 use tess_core::fs::{
-    Fs, FsError, IoReq, MountDisk, NewInode, NewLink, Renamed, SetAttr, rename_flags,
+    BULK_MAP_BLOCKS, Fs, FsError, IoReq, MountDisk, NewInode, NewLink, Renamed, SetAttr,
+    rename_flags,
 };
 use tess_format::inode::{Ts, mode};
 use tess_format::label::NsdLabel;
@@ -1082,7 +1083,8 @@ fn readers_never_wait_for_a_commit() {
     let mut fs = d.mount(id, 0);
     fs.set_defer_commit(true);
     let f = create(&mut fs, &mut d, ROOT, "sparse", mode::S_IFREG).unwrap();
-    let per = fs.block_size() / 8;
+    let n = BULK_MAP_BLOCKS;
+    let per = (fs.block_size() / 8).max(u64::from(n));
     let mut k = 0u64;
     // Dirty metadata up to the threshold: the next change is refused,
     // nothing committed (no I/O queued), nothing of it left behind.
@@ -1150,14 +1152,15 @@ fn writeback_leaves_journal_room_for_other_operations() {
     fs.set_defer_commit(true);
     let f = create(&mut fs, &mut d, ROOT, "sparse", mode::S_IFREG).unwrap();
     sync(&mut fs, &mut d);
-    let per = fs.block_size() / 8;
+    let n = BULK_MAP_BLOCKS;
+    let per = (fs.block_size() / 8).max(u64::from(n));
     let mut k = 0u64;
     // Writeback maps until it is refused, also while a commit's I/O runs.
     let mut fill = |fs: &mut Fs, d: &mut Disks| loop {
         let b = 100 + k * per;
         k += 1;
-        match drive(fs, d, |x| x.map_whole_range(f, b, 1)) {
-            Ok(m) => assert_eq!(m.len(), 1),
+        match drive(fs, d, |x| x.map_whole_range(f, b, n)) {
+            Ok(m) => assert_eq!(m.len(), n as usize),
             Err(FsError::NeedCommit) => break,
             Err(e) => panic!("{e:?}"),
         }
@@ -1165,11 +1168,10 @@ fn writeback_leaves_journal_room_for_other_operations() {
     };
     fill(&mut fs, &mut d);
     assert!(fs.bulk_needs_sync() && !fs.needs_sync());
-    assert_eq!(
-        drive(&mut fs, &mut d, |x| x.map(f, 7, true)).err(),
-        Some(FsError::NeedCommit)
-    );
-    // The others go on: names, and the writes' completion.
+    // The others go on: a small file's blocks (a stat of it writes them),
+    // names, and the writes' completion.
+    drive(&mut fs, &mut d, |x| x.map(f, 7, true)).unwrap();
+    drive(&mut fs, &mut d, |x| x.map_whole_range(f, 8, n - 1)).unwrap();
     drive(&mut fs, &mut d, |x| x.written_range(f, 100, 1)).unwrap();
     create(&mut fs, &mut d, ROOT, "a", mode::S_IFREG).unwrap();
     create(&mut fs, &mut d, ROOT, "dir", mode::S_IFDIR).unwrap();

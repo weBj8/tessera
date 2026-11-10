@@ -39,8 +39,8 @@ use tess_format::inode::{self, DiskInode};
 
 pub use names::{MAX_LINKS, MAX_SYMLINK, NewLink, Renamed, rename_flags};
 pub use ops::{
-    Attr, CommitIo, DirEntryOut, Fs, IoReq, MountDisk, MoveItem, MoveSel, NewDisk, NewInode,
-    SetAttr, StatFs, barrier_key, move_how,
+    Attr, BULK_MAP_BLOCKS, CommitIo, DirEntryOut, Fs, IoReq, MountDisk, MoveItem, MoveSel, NewDisk,
+    NewInode, SetAttr, StatFs, barrier_key, move_how,
 };
 
 use alloc::AllocState;

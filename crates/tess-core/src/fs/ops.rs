@@ -66,6 +66,11 @@ pub enum IoReq {
 /// Metadata blocks of one inode a repair step does at most (§18.2).
 pub const REPAIR_WINDOW: u32 = 64;
 
+/// Blocks of one whole-range mapping from which it counts as writeback of
+/// a large file ([`Fs::bulk_needs_sync`]); also the most an embedder maps
+/// in one call.
+pub const BULK_MAP_BLOCKS: u32 = 256;
+
 /// Write intent state of a mount or recovery handle (§12.4a).
 #[derive(Debug, Default)]
 struct IntentState {
@@ -2758,7 +2763,6 @@ impl Fs {
             return Err(FsError::Inval);
         }
         self.ready()?;
-        self.bulk = how != Create::No;
         let r = self.run(|c| {
             let d = c.inode(ino)?;
             if d.mode & mode::S_IFMT != mode::S_IFREG {
@@ -2778,9 +2782,7 @@ impl Fs {
                 }
                 None => Ok(None),
             }
-        });
-        self.bulk = false;
-        let r = r?;
+        })?;
         // A write to a block with copies: its intent first (§12.4a). A
         // whole block written into unwritten space needs none.
         if how != Create::No
@@ -3009,7 +3011,10 @@ impl Fs {
         intents: bool,
     ) -> Result<Vec<(Loc, Alts, bool)>, FsError> {
         self.ready()?;
-        self.bulk = true;
+        // A full range is one of many of a large file's writeback: the
+        // producer that fills the journal. A shorter one is a small file,
+        // or a file's tail, and waits no sooner than anything else.
+        self.bulk = n >= BULK_MAP_BLOCKS;
         let out = self.run(|c| {
             let d = c.inode(ino)?;
             if d.mode & mode::S_IFMT != mode::S_IFREG {
