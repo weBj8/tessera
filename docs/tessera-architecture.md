@@ -1,6 +1,6 @@
 # Tessera Architecture
 
-**Status:** Draft, 1.0
+**Status:** 1.0
 
 **Scope:** Goals, relation to IBM Storage Scale (GPFS), node roles, storage model (NSDs, failure groups, pools), on-disk format, journaling, distributed tokens, allocation, data path, replication and repair, kernel transport and NSD protocol, cluster configuration and membership, disk leases and fencing, failure handling and recovery, snapshots, filesets, quotas, extended attributes and ACLs, storage pools and policy, administration and parallel jobs, encoding and versioning, security, observability, resource limits, scale and performance targets, testing
 
@@ -457,7 +457,7 @@ A commit (`Fs::sync`):
 4. Writes every dirty unit to its home location, on every copy, without a flush: the group is durable and replay restores them; the next group (a checkpoint, a write-intent group) flushes those disks before its pages.
 5. Releases blocks freed by this commit for reuse.
 
-The periodic commit (§8.3) and an `fsync`'s commit build the group under the mount lock and run steps 3–5 without it, so writers, writeback and lookups go on while its I/O is in flight (GPFS's log and its buffer flushes don't stop the file system either). Until that I/O is done, the committed units stay in the cache however full it is (a read of their home location would find the older contents), the blocks the commit frees stay unallocated, and anything else that writes the journal — another commit, a checkpoint, a write-intent group (§12.4a) — waits for it (`NeedCommit`): groups reach the journal one after the other. Operations that change metadata meanwhile go into the next group.
+Every commit of a mounted file system (periodic commit, `fsync`, `syncfs`, `dirsync`, threshold commit, and metadata token revoke) builds the group under the mount lock and runs steps 3–5 without it, so readers (`getattr`, `lookup`, `readdir`), writers and writeback go on while its I/O is in flight (GPFS's log and its buffer flushes don't stop the file system either). Until that I/O is done, the committed units stay in the cache however full it is (a read of their home location would find the older contents), the blocks the commit frees stay unallocated, and anything else that writes the journal — another commit, a checkpoint, a write-intent group (§12.4a) — waits for it (`NeedCommit`): groups reach the journal one after the other. Operations that change metadata meanwhile go into the next group.
 
 Writes that follow each other to adjacent places on one disk, and on the disk of each of their copies, go out as one I/O of up to 256 KiB, in order. A copy such a write misses (§12.7) puts the owners of every unit it held on the missed-update list.
 
@@ -467,8 +467,8 @@ Writes that follow each other to adjacent places on one disk, and on the disk of
 2. **Ordered data.** New data blocks are written, and flushed, before the commit that publishes their pointers: a group carrying block images starts by flushing every disk with writes no flush covers yet (the node counts completed writes and the writes each completed flush covers, per disk); a block written as a whole is mapped `UNWRITTEN` until its write completes, so a crash leaves zeros, never old data. Besides, a node flushes a disk in the background after every 64 MiB written to it, so a disk's volatile write cache never holds much that the next fsync or commit has to wait for (one flush at the end of a long stream waited for the whole stream to leave the cache).
 3. **Free after commit.** A freed block or inode is not reused before the commit that freed it is durable.
 4. **Token coverage.** A node logs a change to an object only while it holds the object's token in `XW` (§9). So everything in a failed node's journal is covered by tokens nobody else gets until the journal is replayed.
-5. **Checkpoint before giving up.** Before a node gives up `XW` on a metadata token, it commits and writes a checkpoint group: once another node changes those blocks, replaying an older group of this node would undo that change. Not when no unit the token covers is dirty (or being committed) and no group a replay applies imaged one (`Fs::revoke_needs_commit`): the node remembers, per token, the last group that imaged a unit it covers, and the groups before the full one a replay starts from (§8.6) are home and flushed; such a token goes at once. A directory's metanode holds the inode records of the files it made for other nodes (§9.8) and gives them up as those nodes stat and unlink their files: each give-up was a commit, a checkpoint and a flush of every disk, while the metanode was busy with its own operations (remote `stat` ran at a quarter of its rate when the metanode's unlinks overlapped it). The barrier (`FsGlobal`) always commits and checkpoints (§18.2).
-6. **Bounded groups.** A group must fit in the journal; a node commits before an operation once its dirty metadata exceeds a quarter of the journal, and one operation never dirties more than three quarters (large truncates and moves work in bounded steps). So that operations seldom get there (that commit runs its I/O under the mount lock), a node starts a commit in the background once dirty metadata exceeds an eighth of the journal and no commit runs; its I/O runs without the mount lock, as the periodic commit's (§9.5).
+5. **Checkpoint before giving up.** Before a node gives up `XW` on a metadata token, it commits without the mount lock and writes a checkpoint group for that key alone (`Fs::checkpoint_key`): once the units the token covers are clean and committed, units of other keys dirtied during the commit's I/O stay dirty for the next commit instead of forcing a full commit under the mount lock. Not when no unit the token covers is dirty (or being committed) and no group a replay applies imaged one (`Fs::revoke_needs_commit`): the node remembers, per token, the last group that imaged a unit it covers, and the groups before the full one a replay starts from (§8.6) are home and flushed; such a token goes at once. A directory's metanode holds the inode records of the files it made for other nodes (§9.8) and gives them up as those nodes stat and unlink their files: each give-up was a commit, a checkpoint and a flush of every disk, while the metanode was busy with its own operations (remote `stat` ran at a quarter of its rate when the metanode's unlinks overlapped it). The barrier (`FsGlobal`) and any key not settled by the unlocked commit commit everything and write a full checkpoint (§18.2).
+6. **Bounded groups.** A group must fit in the journal; one operation never dirties more than three quarters of it (large truncates and moves work in bounded steps). Operations that read without changing metadata (`getattr`, `lookup`, `readdir`) never commit and never wait for a commit. A mutating operation that would leave dirty metadata past a quarter of the journal fails `NeedCommit` (undone), runs or waits for a commit without the mount lock, and retries; mapping data blocks for bulk writeback (a full 256-block writeback range) waits at half that threshold (an eighth of the journal) so writeback throttles itself and leaves headroom for interactive operations while the commit's data flush runs. A node also starts a commit in the background once dirty metadata exceeds an eighth of the journal and no commit runs.
 
 ### 8.3 When a node commits
 
@@ -477,7 +477,7 @@ Writes that follow each other to adjacent places on one disk, and on the disk of
 - After every namespace change on `dirsync` and `sync` mounts and in `chattr +S` directories.
 - When a token it holds in `XW` is revoked (rule 5).
 - On `fsync` with pieces to log (§8.6), first the pieces' group.
-- When the dirty metadata exceeds an eighth of the journal, in the background, and a quarter, before the next operation (rule 6).
+- When dirty metadata exceeds an eighth of the journal, in the background, or before a mutating operation past a quarter (an eighth for bulk writeback mapping, rule 6).
 
 ### 8.4 Replay
 
@@ -672,7 +672,7 @@ As in GPFS, the token server of a file system is also its allocation manager: it
   - the reserve: below `RESERVE_BLOCKS` free, only operations that free space may allocate.
 - **Regions.** `alloc_for` first tries regions that the manager counts as having free blocks. It skips regions that the manager counts as full unless this node holds them in `XW` (its cached maps are exact). Only if nothing else has room does it read the skipped regions. On a full file system, an allocation therefore no longer reads, and pins the token of, every region.
 - The record is a statistic. Allocation itself is still decided by the bitmaps under the region token, so a stale count can cost a wasted read or an early `ENOSPC` near full, never a double allocation.
-- **Counting the maps** (at mount, and again when the disks that take blocks change or the manager asks for a seed) reads every segment and inode map. Maps larger than the metadata cache are counted in rounds: each asks for at most half of the cache and keeps the counts it has, which the operations applied meanwhile update with the counts they leave, so blocks read never evict those still to count.
+- **Counting the maps** (at mount, when the disks that take blocks change or the manager asks for a seed, and per-disk/per-pool usage scans for `tess pool list --mount`) reads every segment and inode map. Maps larger than the metadata cache are counted in rounds: each asks for at most half of the cache and keeps the counts it has, which the operations applied meanwhile update with the counts they leave, so blocks read never evict those still to count.
 
 ---
 
@@ -694,7 +694,7 @@ Rust calls back into C only through queued actions: I/O requests the C side exec
 ### 11.2 VFS
 
 - `mount -t tessera NAME DIR` (or `tess fs mount NAME DIR`) after `tesserad` sent the file system's mount details (§14.6).
-- Inode operations: `lookup`, `create`, `mkdir`, `mknod`, `symlink`, `link`, `unlink`, `rmdir`, `rename` (with `RENAME_NOREPLACE`, `RENAME_EXCHANGE`, `RENAME_WHITEOUT`; one transaction), `setattr`, `getattr` (size and times under the file's range token in `RO`, §9.2; `AT_STATX_DONT_SYNC` skips the tokens), `tmpfile`, `fiemap`, `get_link`, extended attributes, ACLs, `fileattr_get/set` (`chattr` flags).
+- Inode operations: `lookup`, `create`, `mkdir`, `mknod`, `symlink`, `link`, `unlink`, `rmdir`, `rename` (with `RENAME_NOREPLACE`, `RENAME_EXCHANGE`, `RENAME_WHITEOUT`; one transaction), `setattr`, `getattr` (size and times under the file's range token in `RO`, §9.2; `AT_STATX_DONT_SYNC` skips the tokens; asking for blocks writes back dirty pages for files with up to 256 blocks cached and estimates `st_blocks` from cached bytes for larger files), `tmpfile`, `fiemap`, `get_link`, extended attributes, ACLs, `fileattr_get/set` (`chattr` flags).
 - Every core call runs under one mutex per mount with `memalloc_nofs_save`; metadata I/O runs under it; data I/O outside it.
 - Dentries are valid while the node has not lost the token of their directory since they were looked up: a generation counter per directory inode, raised when its `InodeObj` token, which covers its blocks, goes, and on a directory's metanode when it runs another node's change there (§9.8); a withdraw raises a per-mount one under all of them. Other directories' dentries stay valid, so losing a file's or another directory's token does not make a node look its paths up again. Losing an inode record does not raise it: a name and the inode it names change only with directory blocks, attributes are read again under the record's token, and a directory's metanode (§9.8) changes the directory's record with every operation.
 - In-core inodes are keyed by `(ino, generation)`, so a number reused by another node is a new inode.
@@ -723,11 +723,11 @@ write(fd, off, len)
   ├─ write_begin: read the block only for a partial write of an existing block
   └─ copy in, mark dirty, update size and mtime in the inode
 writeback (writepages):
-  ├─ gather the dirty folios of each block; runs of whole blocks form groups of up to 32
-  ├─ map the group in one transaction (new whole blocks UNWRITTEN)
-  ├─ write the blocks on the writeback workqueue, every copy, up to 64 in flight; blocks that
+  ├─ gather the dirty folios of each block; runs of whole blocks form groups of up to 256 (16 MiB)
+  ├─ map the group in one transaction (new whole blocks UNWRITTEN; via FMAP if another node is the file's metanode, §9.9)
+  ├─ write the blocks on the writeback workqueue, every copy, up to 512 in flight; blocks that
   │  follow each other on every copy's disk go out as one write of up to 16 blocks (1 MiB)
-  └─ the last write of the group marks it written in one transaction, then ends the folios' writeback
+  └─ the last write of the group marks it written (FWRITTEN if shipped), then ends the folios' writeback
 ```
 
 - A block written only in part maps a new block zeroed first; bytes past EOF are zeroed in the bounce buffer, never in the folio.
@@ -1111,7 +1111,7 @@ RULE 'list' LIST 'big' WHERE KB_ALLOCATED > 1048576
 ```
 
 - Rule kinds: `SET POOL` (placement, optionally `REPLICATE(n)`), `MIGRATE` (with `THRESHOLD`, `WEIGHT`, `TO POOL`), `DELETE`, `LIST`.
-- Attributes: `NAME`, `FILE_SIZE`, `KB_ALLOCATED`, `USER_ID`, `GROUP_ID`, `MODE`, `ACCESS_TIME`, `MODIFICATION_TIME`, `CHANGE_TIME`, `CREATION_TIME`, `POOL_NAME`, `NLINK`; functions `LIKE`, `DAYS`, `HOURS`, `CURRENT_TIMESTAMP`, size units; SQL null semantics on 64-bit integers and strings.
+- Attributes: `NAME`, `PATH_NAME`, `FILE_SIZE`, `KB_ALLOCATED`, `USER_ID`, `GROUP_ID`, `MODE`, `ACCESS_TIME`, `MODIFICATION_TIME`, `CHANGE_TIME`, `CREATION_TIME`, `POOL_NAME`, `FILESET_NAME`, `NLINK`; functions `LIKE`, `DAYS`, `HOURS`, `LENGTH`, `LOWER`, `UPPER`, `CURRENT_TIMESTAMP`, size units; SQL null semantics on 64-bit integers and strings.
 - Rules are text in the file system's configuration entry (`tess policy set|show`), validated when set (bounded: 64 KiB, 256 rules, 256 nodes and 32 levels per rule, no loops; pools must exist) and sent to every module with `MOUNT_PREPARE`; mounts use a new policy at once.
 
 ### 17.2 Placement
@@ -1122,7 +1122,7 @@ At creation of a regular file the kernel evaluates `SET POOL` rules in order wit
 
 - `tess file migrate PATH --pool P` and `MIGRATE` rules move a file's blocks: up to 16 at a time are allocated in the target pool, copied, flushed, then switched in the block map and the old blocks freed, under the file's range token in `XW`. Unwritten blocks move without a copy.
 - `tess policy run FS DIR` walks the mounted tree: `LIST` prints, `DELETE` unlinks, `MIGRATE` sorts candidates by `WEIGHT` and honours `THRESHOLD` against the source pool's fill level.
-- `tess fs migrate FS --pool P` moves every file of a file system as a job.
+- `tess fs migrate FS --to P` moves every file of a file system as a job.
 
 ---
 
@@ -1285,7 +1285,7 @@ On the benchmark setup of `docs/benchmarks.md` (per-VM caps on disk, network and
 ### 23.1 Unit and format tests
 
 - `tess-format` and `tess-proto`: encode/decode round trips and layout tests for every on-disk and wire structure.
-- `tess-core`: the file system logic runs against in-memory disks (`tests/fs.rs`), several mounts of one file system with tokens and crashes (`tests/shared.rs`), and the transport, token and recovery state machines over a simulated network that drops, partitions and freezes nodes (`tests/net.rs`). `tess-raft` runs over a simulated lossy, partitioning, crashing network.
+- `tess-core`: the file system logic runs against in-memory disks (`tests/fs.rs`), several mounts of one file system with tokens and crashes (`tests/shared.rs`), and the transport, token and recovery state machines over a simulated network that drops, partitions and freezes nodes (`tests/net.rs`), and the token protocol model (`tests/tokmodel.rs`). `tess-raft` runs over a simulated lossy, partitioning, crashing network.
 - Every bug found on the VMs gets a unit test that fails without the fix where the core can reproduce it.
 
 ### 23.2 Fuzzing and static checks
@@ -1302,6 +1302,7 @@ There is no simulator for the kernel side. `tests/vm/harness.sh` drives three in
 | `cluster` | three nodes on one file system: data and namespace coherence under concurrent operations, mmap, locks, xattrs, ACLs, quotas, NFS handles, deleted-but-open files, filesets, snapshots, fsck |
 | `stress` | fsx and fsstress on every node at once, remount, fsck |
 | `failover` | a node cut off while it holds tokens and writes: failure detection, lease, replay, rejoin |
+| `panic` | injects a Rust panic on one node: the node stops Tessera, is declared failed, survivors recover it and the host keeps running |
 | `copies` | block copies: a disk stopped while written and repaired, the other copy lost, copy counts changed, I/O errors, a disk lost and removed, replica compare and repair |
 | `pools` | placement and migration, add and remove disks while mounted and written, restripe |
 | `upgrade` | rolling restart of every node under load |
@@ -1320,7 +1321,7 @@ A release passes every step, the pjdfstest POSIX compliance suite, chaos three r
 - **FUSE**: the client must own the page cache to honour tokens (§1.4).
 - **Logical journal records with per-block log sequence numbers per node**: physical images per commit group are simpler and idempotent; a node checkpoints before giving up a token, so only its own groups since the last full one are ever replayed.
 - **Per-block "recent writers" trailers and token-with-data hand-off**: needed only with logical records; physical commits plus checkpoints make them unnecessary.
-- **File metanodes and data shipping**: GPFS's metanode collects size and time updates of a file many nodes write; Tessera's writers publish them only growing, so no node is needed for it. Data shipping (one node does the I/O of many) is not needed with every node attached to every disk through its NSD server. Directories have metanodes (§9.8): there the token handoff itself was the cost.
+- **Data shipping**: GPFS data shipping has one node do the disk I/O of many; Tessera doesn't need it because every node reaches every disk through its NSD server. Directories and files do have metanodes (§9.8, §9.9) for metadata updates without handing tokens back and forth.
 - **A separate allocation manager and quota manager**: region tokens and quota shares under tokens give the same freedom from conflicts without another role to fail over.
 - **SCSI persistent reservations**: no shared LUNs in the target deployment; NSD servers fence remote access and leases fence local disks.
 - **gRPC and TLS for the admin network**: one cluster key with MACs covers authentication; encryption is not offered.

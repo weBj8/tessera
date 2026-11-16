@@ -58,7 +58,7 @@ target spec (`scripts/target.json` in the kernel build tree) with
 `RUSTC_BOOTSTRAP=1 -Zbuild-std=core,alloc`, copying the kernel's Rust codegen
 flags by hand, then links it with `--gc-sections` into `tess_rust.o`,
 keeping only what the exported `tess_*` functions need. The development VMs
-run Arch Linux with kernel 7.2 and Rust 1.99.
+run Arch Linux with kernel 7.2/7.3 and Rust 1.99.
 
 The link step runs `kernel/scripts/check-frames.sh`: it fails when any Rust
 function's stack frame exceeds `CONFIG_FRAME_WARN` (2048 bytes). See
@@ -108,6 +108,7 @@ module or a network.
 | `tess-core/tests/net.rs` | Transport and membership state machines, authentication, replay, reconnects |
 | `tess-core/tests/fs.rs` | The file system on in-memory disks: every operation, crashes and journal replay, truncate and allocation edge cases, fsck, quotas, pools, jobs, snapshots |
 | `tess-core/tests/shared.rs` | Several nodes sharing one file system through a simulated token server: coherence of cached metadata, quotas across nodes, snapshots seen by other nodes, and a randomized namespace test with crashes checked against a model |
+| `tess-core/tests/tokmodel.rs` | Token protocol randomized model test: concurrent acquires, late grants, overlapping revokes, failing revokes and range keys |
 
 `tess-core`'s in-memory disks (`Disks`) run the same code the module runs,
 including `FsError::Need` retries after cache misses and token waits, so most
@@ -163,13 +164,15 @@ from the host's disks first, which an SSD does not.
 | `cluster` | One file system over every VM's disk, mounted everywhere: coherence of data and namespace under concurrent operations, mmap, flock, xattrs and ACLs, quotas, NFS handles, deleted-but-open files, filesets, snapshots, fsck |
 | `stress` | fsx and fsstress on every node at once, cross-node listing, remount, fsck |
 | `failover` | Cuts a node off the network while it writes: lease expiry, failure detection, journal replay by a survivor, rejoin |
+| `panic` | Injects a Rust panic on one node (`inject_panic`): the node stops Tessera, is declared failed, survivors recover it and the host keeps running |
 | `copies` | Block copies: a disk stopped while written and repaired, another lost, copy counts changed (data and metadata), a disk failing with I/O errors, a disk removed with `--force`, the replica compare finds and repairs a corrupted copy |
 | `pools` | Placement and migration rules, migration under concurrent appends, add-disk, restripe, remove-disk while mounted |
 | `upgrade` | Rolling restart of every node under load, `tess upgrade commit` |
+| `chaos` | Power cuts, network partitions, daemon kills and VM pauses under load; checks every fsync-confirmed file after each round, after a clean remount, and with `fsck` |
 | `pjdfstest` | The pjdfstest POSIX compliance suite on the cluster file system (below) |
 | `xfstests` | xfstests on the first VM (below) |
 | `down`, `logs` | Unmount and unload everywhere; collect `dmesg` and `tesserad` logs |
-| `all` | `deploy` through `upgrade`, each in its own shell (see below) |
+| `all` | `deploy` through `chaos`, each in its own shell (see below) |
 
 A full `all` run takes 25 to 40 minutes. Run a single step while working on
 something: `tests/vm/harness.sh deploy && tests/vm/harness.sh cluster`.
@@ -199,7 +202,7 @@ writes one report, `target/vm-logs/release/report.md`:
 | `harness` | single, cluster, stress, failover, panic, copies, pools, upgrade |
 | `chaos` | `CHAOS_RUNS` (3) chaos runs of `CHAOS_ROUNDS` (6) rounds, each on freshly restarted VMs |
 | `pjdfstest` | The pjdfstest POSIX compliance suite (238 test files, ~8 800 assertions), then offline `fsck` |
-| `bench` | `tests/vm/bench.sh` (XFS, one and three nodes); the table goes in the report |
+| `bench` | `tests/vm/bench.sh` (XFS and CephFS, one and three nodes, one and two copies); the table goes in the report |
 
 The packages hold the committed tree (HEAD), so commit first. The stages
 after `package` test the installed packages. A failed stage is recorded
@@ -412,6 +415,6 @@ it runs.
 
 ## Commits
 
-Small commits with what changed and why in the message; cite the gap ID
-when one is fixed or narrowed. `master` is the only branch; push after each
+Small commits using Conventional Commits (`type(scope): summary`) with what
+changed and why in the body. `master` is the only branch; push after each
 milestone.

@@ -97,6 +97,10 @@ peer_timeout_ms = 5000
 | `default_pool` | `--default-pool` | Pool for new files without a placement rule (default `system`) |
 | `policy` | `tess policy set` | Policy rules (§17), checked when set, picked up at once by every mounted node |
 | `removed` | `tess fs remove-disk` | 1-based indices of removed disks; they keep their place in `disks` and hold nothing |
+| `data_copies`, `max_copies` | `--copies`, `--max-copies`, `tess fs set-copies` | Default and maximum data copies per block (0 = create-time default / 3) |
+| `meta_copies`, `max_meta_copies` | `--meta-copies`, `--max-meta-copies`, `tess fs set-copies --meta` | Default and maximum metadata copies per block (0 = create-time default / 3) |
+| `read_replica` | `tess fs set-read-replica` | Which copy to read: `local` (default, omitted) or `first` |
+| `write_cache` | `tess fs set-write-cache` | Journal write-cache threshold in bytes (§8.6): `0` (off, omitted) to `65536` in 4 KiB steps |
 
 Fixed at format time in this build: 64 KiB blocks with 2 KiB subblocks,
 1 KiB inodes, 16 MiB journals per slot (`--journal-mib`).
@@ -224,3 +228,5 @@ removed (`tess node remove`) and added again.
 | `tessera_metadata_cache_bytes`, `tessera_metadata_dirty_bytes` | `fs` | Metadata cached, and changed but not committed |
 | `tessera_journal_commits_total`, `tessera_journal_bytes_total` | `fs` | Journal commits and bytes logged |
 | `tessera_fs_size_bytes`, `tessera_fs_free_bytes` | `fs` | Size and free space |
+| `tessera_nsd_up` | `nsd` | NSD availability from the configuration (`1` up, `0.5` recovering, `0` down) |
+| `tessera_job_chunks_done`, `tessera_job_chunks_total`, `tessera_job_failed` | `fs`, `job` | Progress and failure state (`1` failed) of admin jobs |

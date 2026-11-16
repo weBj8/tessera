@@ -146,7 +146,7 @@ tess node list          # id, name, address, up/down, incarnation, version
 tess node status        # this node's module: membership epoch and peer connections
 ```
 
-`tess node remove NAME` takes a node out of the configuration (unmount
+`tess node remove ID` takes a node out of the configuration (unmount
 everything on it first).
 
 ## 4. Disks (NSDs)
