@@ -558,8 +558,8 @@ fn push_down(f: &mut tess_fs) {
         }
     }
     let (n, m) = (f.prep.data_copies, f.prep.meta_copies);
-    // With the write cache, commits are lazy too (§8.6).
-    let lazy = f.prep.write_cache > 0 && !f.recovery;
+    // Mounted file systems use lazy commit groups (§8.6).
+    let lazy = !f.recovery;
     if let Some(x) = f.fs.as_mut() {
         x.set_lazy_home(lazy);
         x.set_down_disks(down);
@@ -2007,7 +2007,8 @@ pub unsafe extern "C" fn tess_fs_file_ship(f: *mut tess_fs) -> bool {
 /// block (whole subblocks), in the next commit group (`Fs::log_data`,
 /// §8.6). `*id` 0: not logged (write it the usual way). Else the data is
 /// durable once the next `tess_fs_sync` returns; the caller writes it to
-/// `*loc` (every copy) after that, then calls `tess_fs_data_retired`.
+/// `*loc` (every copy; the whole block zero-padded around `data` when
+/// `*new_block` is true) after that, then calls `tess_fs_data_retired`.
 ///
 /// # Safety
 /// `f` must be live; `data` readable for `len` bytes; outputs writable.
@@ -2020,6 +2021,7 @@ pub unsafe extern "C" fn tess_fs_log_data(
     len: usize,
     loc: *mut tess_loc,
     id: *mut u64,
+    new_block: *mut bool,
 ) -> i32 {
     // SAFETY: caller contract.
     let Some(f) = (unsafe { fs(f) }) else {
@@ -2035,10 +2037,12 @@ pub unsafe extern "C" fn tess_fs_log_data(
         x.log_data(ino, pos, bytes).map(|m| (m, bs))
     });
     result(r, |(m, bs)| {
-        let (n, l, a) = m.unwrap_or((0, Loc::new(0, 0), tess_core::fs::cache::Alts::NONE));
+        let (n, l, a, nb) =
+            m.unwrap_or((0, Loc::new(0, 0), tess_core::fs::cache::Alts::NONE, false));
         // SAFETY: caller contract.
         unsafe {
             put(id, n);
+            put(new_block, nb);
             put(
                 loc,
                 tess_loc {

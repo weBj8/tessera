@@ -74,6 +74,52 @@ static int tess_map(struct inode *inode, loff_t pos, bool create,
 			    l, &fresh, ep);
 }
 
+/*
+ * Write-cache piece (§8.6): see tess_piece_home. Declared early so read
+ * and write paths can wait for a hole-allocating piece in the same block.
+ */
+struct tess_piece {
+	struct work_struct work;
+	struct tess_sb *s;
+	struct folio *folio;
+	struct tess_loc loc;
+	void *buf;
+	size_t len;
+	u64 id;
+	u32 ep;
+	bool new_block;
+};
+
+static bool block_has_new_piece(struct inode *inode, u64 blk)
+{
+	struct xarray *pieces = &TESS_I(inode)->pieces;
+	u64 bs = TESS_SB(inode->i_sb)->block_size;
+	unsigned long idx = (blk * bs) >> PAGE_SHIFT;
+	unsigned long max = ((blk + 1) * bs - 1) >> PAGE_SHIFT;
+	struct tess_piece *p;
+	bool found = false;
+
+	if (likely(xa_empty(pieces)))
+		return false;
+	xa_lock(pieces);
+	xa_for_each_range(pieces, idx, p, idx, max) {
+		if (READ_ONCE(p->new_block)) {
+			found = true;
+			break;
+		}
+	}
+	xa_unlock(pieces);
+	return found;
+}
+
+static void tess_piece_wait_block(struct inode *inode, u64 blk)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+
+	if (unlikely(block_has_new_piece(inode, blk)))
+		wait_event(s->data_wq, !block_has_new_piece(inode, blk));
+}
+
 static int tess_read_page(struct inode *inode, struct folio *folio)
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
@@ -95,6 +141,7 @@ static int tess_read_page(struct inode *inode, struct folio *folio)
 		folio_zero_range(folio, 0, len);
 		return 0;
 	}
+	tess_piece_wait_block(inode, pos / s->block_size);
 	p = kmap_local_folio(folio, 0);
 	err = tess_loc_rw(s, &l, p, len, false);
 	if (!err && pos + len > size)
@@ -121,8 +168,10 @@ static void read_batch(struct inode *inode, struct folio **f, int n,
 
 	for (i = 0; i < n; i++)
 		len += folio_size(f[i]);
-	if (l->disk)
+	if (l->disk) {
+		tess_piece_wait_block(inode, pos / s->block_size);
 		err = tess_loc_rw(s, l, buf, len, false);
+	}
 	for (i = 0; i < n; i++) {
 		size_t fl = folio_size(f[i]);
 
@@ -282,6 +331,8 @@ static int tess_write_folio(struct inode *inode, struct folio *folio)
 	 * writeback, so zeroing them here could wipe a write that is
 	 * extending the file right now. Every read zeroes past EOF.
 	 */
+	tess_piece_wait_block(inode, pos / s->block_size);
+	atomic64_inc(&TESS_I(inode)->fdata_seq);
 	p = kmap_local_folio(folio, 0);
 	err = tess_loc_rw(s, &l, p, len, true);
 	kunmap_local(p);
@@ -338,11 +389,19 @@ static int write_batch(struct inode *inode, struct folio **f, int n, void *buf)
 	err = tess_map_how(inode, pos, whole ? TESS_MAP_WHOLE : TESS_MAP_WRITE,
 			   &l, &unwritten, &ep);
 	if (!err) {
-		err = tess_loc_rw(s, &l, buf, len, true);
+		tess_piece_wait_block(inode, pos / bs);
+		if (whole && unwritten) {
+			err = tess_loc_write_unwritten(s, &l, buf, len);
+		} else {
+			atomic64_inc(&TESS_I(inode)->fdata_seq);
+			err = tess_loc_rw(s, &l, buf, len, true);
+		}
 		tess_wr_end(s, ep);
 	}
 	if (!err && whole && unwritten) {
-		err = tess_meta_begin(s, TESS_MODE_XW);
+		err = tess_loc_flush_unwritten(s, &l);
+		if (!err)
+			err = tess_meta_begin(s, TESS_MODE_XW);
 		if (!err) {
 			err = TESS_RUN(s, tess_fs_written(s->fs, inode->i_ino,
 							  pos / bs));
@@ -386,6 +445,8 @@ static int write_batch(struct inode *inode, struct folio **f, int n, void *buf)
  * disk's speed.
  */
 #define TESS_WB_RUN 16
+/* Maximum unwritten writeback blocks queued on s->ioends (256 MiB). */
+#define TESS_IOEND_MAX (16 * TESS_WB_GROUP)
 
 /*
  * One writeback pass: its blocks in flight. Allocated, with a reference
@@ -436,6 +497,7 @@ struct tess_wb_group {
 	u32 meta;			/* mapped by this metanode (FMAP), 0: here */
 	struct inode *inode;		/* wb_group_work's */
 	struct work_struct work;	/* wb_group_work */
+	struct list_head ioend;		/* s->ioends */
 	struct tess_wb_work *works[TESS_WB_GROUP];
 	bool unwritten[TESS_WB_GROUP];
 };
@@ -455,18 +517,19 @@ static void wb_done(struct tess_wb *wb, int err)
 }
 
 /* The last block of a group is written: mark it written, end writeback. */
-static void wb_group_done(struct tess_wb_group *g, struct inode *inode)
+static void wb_group_done(struct tess_wb_group *g, struct inode *inode,
+			  int flush_err)
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
-	int i, j, err = 0, lo = 0, k;
+	int i, j, err = flush_err, lo = 0, k;
 	bool flushed = false;
 
 	tess_wr_end(s, g->ep);
 	for (i = 0; i < g->n; i++)
 		if (g->works[i]->err)
 			err = g->works[i]->err;
-	/* Runs of unwritten blocks whose writes all went through. */
-	for (i = 0; i <= g->n; i++) {
+	/* Runs of unwritten blocks whose writes and flush went through. */
+	for (i = 0; !flush_err && i <= g->n; i++) {
 		bool on = i < g->n && g->unwritten[i] && !g->works[i]->err;
 
 		if (on && (i == 0 || !(g->unwritten[i - 1] && !g->works[i - 1]->err)))
@@ -509,9 +572,69 @@ static void wb_group_done(struct tess_wb_group *g, struct inode *inode)
 			folio_end_writeback(ww->f[j]);
 		}
 		kfree(ww);
-		wb_done(wb, err);
+		if (wb)
+			wb_done(wb, err);
 	}
 	kfree(g);
+}
+
+static void wb_group_finish(struct tess_wb_group *g, struct inode *inode)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	bool has_err = false, has_unw = false;
+	int i;
+
+	for (i = 0; i < g->n; i++) {
+		if (g->works[i]->err)
+			has_err = true;
+		if (g->unwritten[i])
+			has_unw = true;
+	}
+	if (has_err || g->meta || !has_unw) {
+		wb_group_done(g, inode, 0);
+		return;
+	}
+	/*
+	 * Release writepages throttling now so the next group streams on;
+	 * ioend_work flushes the unwritten data disks before marking the
+	 * blocks written and ending the folios' writeback (§8.2, §11.4).
+	 */
+	for (i = 0; i < g->n; i++) {
+		wb_done(g->works[i]->wb, 0);
+		g->works[i]->wb = NULL;
+	}
+	g->inode = inode;
+	atomic_add(g->n, &s->ioend_blocks);
+	spin_lock(&s->ioend_lock);
+	list_add_tail(&g->ioend, &s->ioends);
+	spin_unlock(&s->ioend_lock);
+	queue_work(tm.wq, &s->ioend_work);
+}
+
+void tess_ioend_work(struct work_struct *w)
+{
+	struct tess_sb *s = container_of(w, struct tess_sb, ioend_work);
+
+	for (;;) {
+		LIST_HEAD(batch);
+		struct tess_wb_group *g, *tmp;
+		int err;
+
+		spin_lock(&s->ioend_lock);
+		list_splice_init(&s->ioends, &batch);
+		spin_unlock(&s->ioend_lock);
+		if (list_empty(&batch))
+			break;
+		err = tess_disks_flush_unwritten(s);
+		list_for_each_entry_safe(g, tmp, &batch, ioend) {
+			int n = g->n;
+
+			list_del_init(&g->ioend);
+			wb_group_done(g, g->inode, err);
+			atomic_sub(n, &s->ioend_blocks);
+		}
+		wake_up_all(&s->ioend_wq);
+	}
 }
 
 static void tess_wb_work_fn(struct work_struct *w)
@@ -540,16 +663,26 @@ static void tess_wb_work_fn(struct work_struct *w)
 		if (!rbuf) {
 			err = -ENOMEM;
 		} else {
+			bool all_unw = true;
+
 			for (j = 0; j < k; j++) {
 				struct tess_wb_work *x = g->works[ww->idx + j];
 
+				if (!g->unwritten[ww->idx + j])
+					all_unw = false;
+				tess_piece_wait_block(inode, g->first + ww->idx + j);
 				for (i = 0; i < x->n; i++) {
 					memcpy_from_folio(rbuf + len, x->f[i], 0,
 							  folio_size(x->f[i]));
 					len += folio_size(x->f[i]);
 				}
 			}
-			err = tess_loc_rw(s, &ww->loc, rbuf, len, true);
+			if (all_unw && !g->meta) {
+				err = tess_loc_write_unwritten(s, &ww->loc, rbuf, len);
+			} else {
+				atomic64_inc(&TESS_I(inode)->fdata_seq);
+				err = tess_loc_rw(s, &ww->loc, rbuf, len, true);
+			}
 		}
 		if (rbuf && rbuf != buf)
 			kvfree(rbuf);
@@ -565,7 +698,7 @@ static void tess_wb_work_fn(struct work_struct *w)
 				queue_work(tm.wb_wq, &x->work);
 			}
 		if (atomic_sub_and_test(k, &g->left))
-			wb_group_done(g, inode);
+			wb_group_finish(g, inode);
 		return;
 	}
 	if (buf) {
@@ -805,6 +938,9 @@ static void wb_batch(struct inode *inode, struct tess_wb *wb,
 		*gp = g = NULL;
 	}
 	wb_wait(wb, TESS_WB_PAR - 1);
+	if (atomic_read(&s->ioend_blocks) >= TESS_IOEND_MAX)
+		wait_event(s->ioend_wq,
+			   atomic_read(&s->ioend_blocks) < TESS_IOEND_MAX);
 	if (pos % bs || len != bs) {
 		wb_submit(inode, wb, f, n, buf);
 		return;
@@ -1135,11 +1271,14 @@ static ssize_t tess_dio(struct kiocb *iocb, struct iov_iter *it, bool write)
 		if (err)
 			break;
 		if (write) {
+			tess_piece_wait_block(inode, pos / bs);
 			c = copy_from_iter(buf, n, it);
-			if (c == n)
+			if (c == n) {
+				atomic64_inc(&TESS_I(inode)->fdata_seq);
 				err = tess_loc_rw(s, &l, buf, n, true);
-			else
+			} else {
 				err = -EFAULT;
+			}
 			tess_wr_end(s, ep);
 			if (err)
 				break;
@@ -1150,6 +1289,7 @@ static ssize_t tess_dio(struct kiocb *iocb, struct iov_iter *it, bool write)
 		} else {
 			/* The end of a read cut at EOF may not be sector
 			 * aligned: read whole sectors, copy what is asked. */
+			tess_piece_wait_block(inode, pos / bs);
 			err = tess_loc_rw(s, &l, buf,
 					  round_up(n, TESS_DIO_ALIGN), false);
 			if (!err && copy_to_iter(buf, n, it) != n)
@@ -1518,16 +1658,7 @@ static int tess_mmap_prepare(struct vm_area_desc *desc)
  * piece is logged and waits for that group itself: it never depends on
  * the fsync that logged it getting on (which may wait for tokens).
  */
-struct tess_piece {
-	struct work_struct work;
-	struct tess_sb *s;
-	struct folio *folio;
-	struct tess_loc loc;
-	void *buf;
-	size_t len;
-	u64 id;
-	u32 ep;
-};
+/* struct tess_piece is declared near the top of this file. */
 
 /* Pieces one fsync logs at most. */
 #define TESS_WC_MAX 64
@@ -1570,12 +1701,12 @@ static void tess_piece_home(struct work_struct *w)
 	tess_unlock(s);
 	atomic_dec(&s->data_pending);
 	atomic_inc(&s->data_retires);
+	xa_erase(&TESS_I(folio->mapping->host)->pieces, folio->index);
 	wake_up_all(&s->data_wq);
 	if (err)
 		mapping_set_error(folio->mapping, err);
 	tess_buf_put(s, p->buf);
 	kfree(p);
-	xa_erase(&TESS_I(folio->mapping->host)->pieces, folio->index);
 	/* Last: the inode, and the mount, may go once it ends. */
 	folio_end_writeback(folio);
 }
@@ -1587,12 +1718,14 @@ static void tess_piece_home(struct work_struct *w)
  * instead (*id stays 0). Mount locked.
  */
 static int tess_wc_log_once(struct tess_sb *s, u64 ino, loff_t pos, void *buf,
-			    size_t len, struct tess_loc *loc, u64 *id)
+			    size_t len, struct tess_loc *loc, u64 *id,
+			    bool *new_block)
 {
 	int r, e, n = 0;
 
 	for (;;) {
-		r = tess_fs_log_data(s->fs, ino, pos, buf, len, loc, id);
+		r = tess_fs_log_data(s->fs, ino, pos, buf, len, loc, id,
+				     new_block);
 		e = tess_drain(s);
 		if (e)
 			return e;
@@ -1624,11 +1757,13 @@ static bool tess_wc_take(struct inode *inode, struct folio *folio, int *errp)
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 	struct xarray *pieces = &TESS_I(inode)->pieces;
+	u64 bs = s->block_size;
 	loff_t pos = folio_pos(folio), size = i_size_read(inode);
-	size_t len = folio_size(folio);
+	size_t len = folio_size(folio), off = pos % bs;
 	struct tess_piece *p;
+	bool new_blk = false;
 	void *buf;
-	int err;
+	int err, i;
 
 	if (folio->mapping != inode->i_mapping || folio_test_writeback(folio) ||
 	    !folio_clear_dirty_for_io(folio)) {
@@ -1637,20 +1772,26 @@ static bool tess_wc_take(struct inode *inode, struct folio *folio, int *errp)
 	}
 	folio_start_writeback(folio);
 	folio_unlock(folio);
+	tess_piece_wait_block(inode, pos / bs);
 	p = kzalloc(sizeof(*p), GFP_NOFS);
 	buf = tess_buf_get(s);
-	if (!p || !buf ||
-	    xa_err(xa_store(pieces, folio->index, folio, GFP_NOFS))) {
+	if (!p || !buf) {
 		kfree(p);
 		goto write;
 	}
-	memcpy_from_folio(buf, folio, 0, len);
+	p->folio = folio;
+	if (xa_err(xa_store(pieces, folio->index, p, GFP_NOFS))) {
+		kfree(p);
+		goto write;
+	}
+	memcpy_from_folio(buf + off, folio, 0, len);
 	/* Bytes past EOF go out as zeroes, as in write_batch. */
 	if (pos + len > size)
-		memset(buf + max_t(loff_t, size - pos, 0), 0,
+		memset(buf + off + max_t(loff_t, size - pos, 0), 0,
 		       len - max_t(loff_t, size - pos, 0));
 	tess_lock(s);
-	err = tess_wc_log_once(s, inode->i_ino, pos, buf, len, &p->loc, &p->id);
+	err = tess_wc_log_once(s, inode->i_ino, pos, buf + off, len, &p->loc,
+			       &p->id, &new_blk);
 	if (!err && p->id) {
 		p->ep = tess_wr_begin(s);
 		atomic_inc(&s->data_pending);
@@ -1661,10 +1802,27 @@ static bool tess_wc_take(struct inode *inode, struct folio *folio, int *errp)
 		kfree(p);
 		goto write;
 	}
+	if (new_blk) {
+		/* Newly allocated block: write the whole zero-padded block. */
+		if (off)
+			memset(buf, 0, off);
+		if (off + len < bs)
+			memset(buf + off + len, 0, bs - (off + len));
+		p->loc.off -= off;
+		for (i = 0; i < 2; i++)
+			if (p->loc.alt[i].disk)
+				p->loc.alt[i].off -= off;
+		p->len = bs;
+		xa_lock(pieces);
+		WRITE_ONCE(p->new_block, true);
+		xa_unlock(pieces);
+	} else {
+		if (off)
+			memmove(buf, buf + off, len);
+		p->len = len;
+	}
 	p->s = s;
-	p->folio = folio;
 	p->buf = buf;		/* back to the pool once home */
-	p->len = len;
 	INIT_WORK(&p->work, tess_piece_home);
 	queue_work(tm.wb_wq, &p->work);
 	return true;
@@ -1755,8 +1913,14 @@ static int tess_write_and_wait_but(struct file *file, loff_t start, loff_t end)
 				      PAGECACHE_TAG_WRITEBACK, &fbatch)) {
 		for (i = 0; i < folio_batch_count(&fbatch); i++) {
 			struct folio *f = fbatch.folios[i];
+			struct tess_piece *p;
+			bool is_piece;
 
-			if (xa_load(pieces, f->index) != f)
+			xa_lock(pieces);
+			p = xa_load(pieces, f->index);
+			is_piece = p && p->folio == f;
+			xa_unlock(pieces);
+			if (!is_piece)
 				folio_wait_writeback(f);
 		}
 		folio_batch_release(&fbatch);
@@ -1767,12 +1931,14 @@ static int tess_write_and_wait_but(struct file *file, loff_t start, loff_t end)
 }
 
 int tess_fsync(struct file *file, loff_t start, loff_t end,
-		      int datasync)
+	       int datasync)
 {
 	struct inode *inode = file_inode(file);
+	struct tess_inode *ti = TESS_I(inode);
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 	u32 wc = READ_ONCE(s->write_cache);
-	bool pieces;
+	bool pieces, need_flush, flushed_files = false;
+	s64 fseq, prev;
 	u32 meta;
 	int err = 0;
 
@@ -1782,26 +1948,28 @@ int tess_fsync(struct file *file, loff_t start, loff_t end,
 		tess_wc_log(inode, start, end, wc, &err);
 	if (err)
 		return err;
-	pieces = !xa_empty(&TESS_I(inode)->pieces);
+	pieces = !xa_empty(&ti->pieces);
 	err = pieces ? tess_write_and_wait_but(file, start, end) :
 		       file_write_and_wait_range(file, start, end);
 	if (err)
 		return err;
-	/* The data written is durable, whatever the commit carries (a pure
-	 * overwrite changes no pointer, §8.2); not the pieces, nor the units
-	 * written home, which the journal holds (§8.6). */
-	err = tess_disks_flush_files(s);
-	if (err)
-		return err;
+	fseq = atomic64_read(&ti->fdata_seq);
+	need_flush = fseq > atomic64_read(&ti->fdata_flushed);
 	/* Its metanode mapped its blocks (§9.9): size and times go there,
 	 * durably with the unwritten flags it cleared. Not its metanode any
 	 * more, it committed them giving the token up; failing, it may have
 	 * lost them. */
-	meta = READ_ONCE(TESS_I(inode)->fmeta);
+	meta = READ_ONCE(ti->fmeta);
 	if (meta && READ_ONCE(s->file_ship) && S_ISREG(inode->i_mode) &&
-	    inode->i_nlink && READ_ONCE(TESS_I(inode)->size_valid)) {
+	    inode->i_nlink && READ_ONCE(ti->size_valid)) {
 		struct tess_attr a;
 
+		if (need_flush) {
+			err = tess_disks_flush_files(s);
+			if (err)
+				return err;
+			need_flush = false;
+		}
 		err = tess_file_call(s, meta, TESS_DIROP_FSIZE, inode->i_ino,
 				     0, 0, i_size_read(inode),
 				     tess_tts(inode_get_mtime(inode)),
@@ -1811,7 +1979,7 @@ int tess_fsync(struct file *file, loff_t start, loff_t end,
 		} else {
 			/* Size and times go here from now on (the inode
 			 * writeback below takes the record token). */
-			cmpxchg(&TESS_I(inode)->fmeta, meta, 0);
+			cmpxchg(&ti->fmeta, meta, 0);
 			if (err != -EAGAIN)
 				return -EIO;
 		}
@@ -1828,11 +1996,21 @@ int tess_fsync(struct file *file, loff_t start, loff_t end,
 	}
 	if (err)
 		return err;
-	/* The commit's I/O without the mount lock: the pieces' home writes,
-	 * other writers and the other fsyncs' operations go on meanwhile. */
+	/* The commit's I/O without the mount lock: its leading FlushFiles /
+	 * FlushData covers non-piece file data written above without a
+	 * duplicate flush before the commit; only when the commit did not
+	 * flush file data (nothing dirty, or pieces only) do we flush here. */
 	tess_lock(s);
-	err = tess_commit_unlocked(s, false);
+	err = tess_commit_unlocked_flushed(s, false, &flushed_files);
 	tess_unlock(s);
+	if (!err && need_flush && !flushed_files)
+		err = tess_disks_flush_files(s);
+	if (!err) {
+		prev = atomic64_read(&ti->fdata_flushed);
+		while (prev < fseq &&
+		       !atomic64_try_cmpxchg(&ti->fdata_flushed, &prev, fseq))
+			;
+	}
 	/* Namespace operations this node shipped to metanodes (§9.8): the
 	 * file's name may be one. */
 	return err ? err : tess_dir_commit(s);

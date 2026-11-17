@@ -598,6 +598,9 @@ static int tok_pin(struct tess_sb *s, const struct tess_tokent *e)
 
 		if (READ_ONCE(s->expelled))
 			return -EIO;
+		if (READ_ONCE(s->withdrawn) &&
+		    (e->mode == TESS_MODE_XW || s->errors_shutdown))
+			return s->errors_shutdown ? -EIO : -EROFS;
 		r = tess_fs_tok_pin(s->fs, e->key_type, e->ino, e->mode);
 		if (r == TESS_TOK_PINNED)
 			return 0;
@@ -710,6 +713,9 @@ int tess_meta_begin(struct tess_sb *s, u32 mode)
 {
 	if (READ_ONCE(s->expelled))
 		return -EIO;
+	if (READ_ONCE(s->withdrawn) &&
+	    (mode == TESS_MODE_XW || s->errors_shutdown))
+		return s->errors_shutdown ? -EIO : -EROFS;
 	tess_lock(s);
 	return 0;
 }
@@ -741,7 +747,7 @@ struct tess_sb *tess_mount_get(const u8 fs_id[16])
 
 	mutex_lock(&tm.mounts_lock);
 	list_for_each_entry(s, &tm.mounts, list) {
-		if (!memcmp(s->fs_id, fs_id, 16)) {
+		if (!READ_ONCE(s->expelled) && !memcmp(s->fs_id, fs_id, 16)) {
 			atomic_inc(&s->refs);
 			found = s;
 			break;
@@ -758,7 +764,8 @@ struct tess_sb *tess_mount_get_by_name(const char *name, size_t len)
 
 	mutex_lock(&tm.mounts_lock);
 	list_for_each_entry(s, &tm.mounts, list) {
-		if (tess_fs_name_is(s->fs, (const u8 *)name, len)) {
+		if (!READ_ONCE(s->expelled) && !READ_ONCE(s->withdrawn) &&
+		    tess_fs_name_is(s->fs, (const u8 *)name, len)) {
 			atomic_inc(&s->refs);
 			found = s;
 			break;

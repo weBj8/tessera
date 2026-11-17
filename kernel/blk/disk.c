@@ -410,6 +410,7 @@ static void disk_flush_init(struct tess_sb *s, struct tess_disk *d)
 {
 	d->sb = s;
 	INIT_WORK(&d->flush_work, disk_flush_work);
+	mutex_init(&d->flush_lock);
 }
 
 /* A write of `len` bytes completed on `d`: count it, and queue a
@@ -417,9 +418,13 @@ static void disk_flush_init(struct tess_sb *s, struct tess_disk *d)
 static void disk_written(struct tess_disk *d, size_t len, enum tess_wcls cls)
 {
 	/* File data first: a flush that sees `written` counted sees it. */
-	if (cls == TESS_W_FILE)
-		atomic64_inc(&d->fwritten);
-	atomic64_inc(&d->written);
+	if (cls == TESS_W_UNWRITTEN) {
+		atomic64_inc(&d->uwritten);
+	} else {
+		if (cls == TESS_W_FILE)
+			atomic64_inc(&d->fwritten);
+		atomic64_inc(&d->written);
+	}
 	if (atomic64_add_return(len, &d->ahead) >= TESS_FLUSH_AHEAD &&
 	    !test_and_set_bit(0, &d->flushing)) {
 		atomic64_set(&d->ahead, 0);
@@ -1055,6 +1060,12 @@ int tess_loc_write_piece(struct tess_sb *s, const struct tess_loc *l,
 	return loc_rw(s, l, buf, len, true, TESS_W_PIECE);
 }
 
+int tess_loc_write_unwritten(struct tess_sb *s, const struct tess_loc *l,
+			     void *buf, size_t len)
+{
+	return loc_rw(s, l, buf, len, true, TESS_W_UNWRITTEN);
+}
+
 static int disk_zero(struct tess_sb *s, u32 disk, u64 off, u64 len);
 
 static int zero_one(struct tess_sb *s, u32 disk, u64 off, void *arg)
@@ -1136,27 +1147,60 @@ static int zero_unaligned(struct tess_sb *s, const struct tess_io *io,
 static int disk_flush(struct tess_sb *s, u32 disk);
 
 /* Make the writes completed on `disk` durable (and count them flushed). */
-int tess_disk_flush(struct tess_sb *s, u32 disk)
+static int tess_disk_flush_to(struct tess_sb *s, u32 disk, s64 tw, s64 tfw,
+			      s64 tuw, bool force)
 {
 	struct tess_disk *d = get_disk(s, tess_split_disk(disk, &(int){ 0 }));
-	s64 w, fw, f;
+	s64 gen0, w, fw, uw, f;
 	int err;
 
 	if (!d)
 		return -ENODEV;
+	gen0 = atomic64_read(&d->flush_gen);
+	mutex_lock(&d->flush_lock);
+	/*
+	 * Coalesce concurrent flushes (§8.2): if a flush that snapshotted
+	 * at least `(tw, tfw, tuw)` already finished, our writes are durable;
+	 * for an explicit `force` flush with unchanged counters, two full
+	 * generations mean a flush started strictly after we entered.
+	 */
+	if (force ? atomic64_read(&d->flush_gen) >= gen0 + 2 :
+		    (atomic64_read(&d->flushed) >= tw &&
+		     atomic64_read(&d->fflushed) >= tfw &&
+		     atomic64_read(&d->uflushed) >= tuw)) {
+		mutex_unlock(&d->flush_lock);
+		return 0;
+	}
 	/* What completed before the flush is issued is what it covers. */
+	uw = atomic64_read(&d->uwritten);
 	fw = atomic64_read(&d->fwritten);
 	w = atomic64_read(&d->written);
 	err = disk_flush(s, disk);
-	if (err)
-		return err;
-	f = atomic64_read(&d->flushed);
-	while (f < w && !atomic64_try_cmpxchg(&d->flushed, &f, w))
-		;
-	f = atomic64_read(&d->fflushed);
-	while (f < fw && !atomic64_try_cmpxchg(&d->fflushed, &f, fw))
-		;
-	return 0;
+	if (!err) {
+		f = atomic64_read(&d->flushed);
+		while (f < w && !atomic64_try_cmpxchg(&d->flushed, &f, w))
+			;
+		f = atomic64_read(&d->fflushed);
+		while (f < fw && !atomic64_try_cmpxchg(&d->fflushed, &f, fw))
+			;
+		f = atomic64_read(&d->uflushed);
+		while (f < uw && !atomic64_try_cmpxchg(&d->uflushed, &f, uw))
+			;
+		atomic64_inc(&d->flush_gen);
+	}
+	mutex_unlock(&d->flush_lock);
+	return err;
+}
+
+int tess_disk_flush(struct tess_sb *s, u32 disk)
+{
+	struct tess_disk *d = get_disk(s, tess_split_disk(disk, &(int){ 0 }));
+
+	if (!d)
+		return -ENODEV;
+	return tess_disk_flush_to(s, disk, atomic64_read(&d->written),
+				  atomic64_read(&d->fwritten),
+				  atomic64_read(&d->uwritten), true);
 }
 
 int tess_disks_flush(struct tess_sb *s)
@@ -1166,9 +1210,13 @@ int tess_disks_flush(struct tess_sb *s)
 
 	for (i = 1; !err && i <= n; i++) {
 		struct tess_disk *d = get_disk(s, i);
+		s64 w;
 
-		if (d && atomic64_read(&d->written) > atomic64_read(&d->flushed))
-			err = tess_disk_flush(s, i);
+		if (!d)
+			continue;
+		w = atomic64_read(&d->written);
+		if (w > atomic64_read(&d->flushed))
+			err = tess_disk_flush_to(s, i, w, 0, 0, false);
 	}
 	return err;
 }
@@ -1180,9 +1228,52 @@ int tess_disks_flush_files(struct tess_sb *s)
 
 	for (i = 1; !err && i <= n; i++) {
 		struct tess_disk *d = get_disk(s, i);
+		s64 fw;
 
-		if (d && atomic64_read(&d->fwritten) > atomic64_read(&d->fflushed))
-			err = tess_disk_flush(s, i);
+		if (!d)
+			continue;
+		fw = atomic64_read(&d->fwritten);
+		if (fw > atomic64_read(&d->fflushed))
+			err = tess_disk_flush_to(s, i, 0, fw, 0, false);
+	}
+	return err;
+}
+
+int tess_disks_flush_unwritten(struct tess_sb *s)
+{
+	u32 i, n = smp_load_acquire(&s->n_disks);
+	int err = 0;
+
+	for (i = 1; !err && i <= n; i++) {
+		struct tess_disk *d = get_disk(s, i);
+		s64 uw;
+
+		if (!d)
+			continue;
+		uw = atomic64_read(&d->uwritten);
+		if (uw > atomic64_read(&d->uflushed))
+			err = tess_disk_flush_to(s, i, 0, 0, uw, false);
+	}
+	return err;
+}
+
+int tess_loc_flush_unwritten(struct tess_sb *s, const struct tess_loc *l)
+{
+	int i, err = 0;
+
+	for (i = 0; !err && i < 3; i++) {
+		u32 disk = i == 0 ? l->disk : l->alt[i - 1].disk;
+		struct tess_disk *d;
+		s64 uw;
+
+		if (!disk)
+			continue;
+		d = get_disk(s, disk);
+		if (!d)
+			continue;
+		uw = atomic64_read(&d->uwritten);
+		if (uw > atomic64_read(&d->uflushed))
+			err = tess_disk_flush_to(s, disk, 0, 0, uw, false);
 	}
 	return err;
 }
@@ -1308,11 +1399,14 @@ int tess_data_drain(struct tess_sb *s)
  * A commit's I/O in order (journal pages, a flush, the units home, a
  * flush), without the mount lock. After a failure the rest is not run.
  */
-int tess_commit_run(struct tess_sb *s, struct tess_commit *c)
+int tess_commit_run_flushed(struct tess_sb *s, struct tess_commit *c,
+			    bool *flushed_files)
 {
 	struct tess_io io;
 	int e = 0;
 
+	if (flushed_files)
+		*flushed_files = false;
 	while (!e && tess_commit_pop_io(c, &io)) {
 		switch (io.kind) {
 		case TESS_IO_WRITE: {
@@ -1334,9 +1428,13 @@ int tess_commit_run(struct tess_sb *s, struct tess_commit *c)
 			break;
 		case TESS_IO_FLUSH_DATA:
 			e = tess_disks_flush(s);
+			if (!e && flushed_files)
+				*flushed_files = true;
 			break;
 		case TESS_IO_FLUSH_FILES:
 			e = tess_disks_flush_files(s);
+			if (!e && flushed_files)
+				*flushed_files = true;
 			break;
 		default:
 			e = -EINVAL;
@@ -1346,6 +1444,11 @@ int tess_commit_run(struct tess_sb *s, struct tess_commit *c)
 			       io.kind, io.disk, io.off, e);
 	}
 	return e ? -EIO : 0;
+}
+
+int tess_commit_run(struct tess_sb *s, struct tess_commit *c)
+{
+	return tess_commit_run_flushed(s, c, NULL);
 }
 
 /* Execute queued I/O in order. After a failure the rest is discarded. */

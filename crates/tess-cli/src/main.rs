@@ -1007,7 +1007,7 @@ fn run(cli: Cli) -> Res {
             };
             let f = FsConfig {
                 read_replica: tesserad::config::ReadReplica::Local,
-                write_cache: 0,
+                write_cache: if c.cluster.level >= 2 { 65536 } else { 0 },
                 name: name.clone(),
                 id: hex(&random_id()?),
                 log_slots: slots,

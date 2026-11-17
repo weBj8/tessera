@@ -99,7 +99,15 @@ pub struct Journal {
     freed: bool,
     /// A lazy group did not fit: the next one flushes every disk.
     force_full: bool,
+    /// Unretired pieces allocated into holes (`id -> (ino, logical)`):
+    /// retiring one forces the next group full so its retirement is logged
+    /// before any later write to the rest of the block can omit it.
+    new_blocks: BTreeMap<u64, (u64, u64)>,
 }
+
+/// High bit of `LogRecord::DataImage::logical`: the piece allocated a new
+/// block, so replay zeroes the rest of the block around it (§8.6).
+pub const PIECE_NEW_BLOCK: u64 = 1 << 63;
 
 /// File data of a small synchronous write, logged by a commit group
 /// before the embedder writes it home (the write cache, §8.6).
@@ -111,6 +119,7 @@ pub struct Piece {
     pub ino: u64,
     pub logical: u64,
     pub data: Vec<u8>,
+    pub new_block: bool,
 }
 
 /// A commit group whose logged pieces are not all home.
@@ -175,6 +184,7 @@ impl Journal {
             images_from: None,
             freed: false,
             force_full: false,
+            new_blocks: BTreeMap::new(),
         }
     }
 
@@ -225,7 +235,17 @@ impl Journal {
 
     /// Log `p` in the next group (§8.6).
     pub fn stage(&mut self, p: Piece) {
+        if p.new_block {
+            self.new_blocks.insert(p.id, (p.ino, p.logical));
+        }
         self.staged.push(p);
+    }
+
+    /// Whether `(ino, logical)` has an unretired hole-allocating piece.
+    pub fn has_new_block(&self, ino: u64, logical: u64) -> bool {
+        self.new_blocks
+            .values()
+            .any(|&(i, b)| i == ino && b == logical)
     }
 
     /// Bytes of file data staged or logged and not home yet.
@@ -244,6 +264,9 @@ impl Journal {
     /// retirement, and its tail moves past the groups all of whose pieces
     /// are home.
     pub fn retire(&mut self, id: u64) {
+        if self.new_blocks.remove(&id).is_some() {
+            self.force_full = true;
+        }
         for g in self.open.iter_mut() {
             if g.ids.remove(&id) {
                 self.retired.push(id);
@@ -423,6 +446,7 @@ impl Journal {
         self.images_from = None;
         self.freed = false;
         self.force_full = false;
+        self.new_blocks.clear();
         let n = self.n_pages();
         let mut hdrs: Vec<Option<LogPageHeader>> = Vec::new();
         for i in 0..n {
@@ -618,16 +642,51 @@ impl Journal {
                         addr,
                         alt,
                         ino,
+                        logical,
                         data,
-                        ..
                     },
                     Some(g),
                 ) => {
-                    let loc = loc_of(addr)?;
-                    let w = IoReq::Write {
-                        loc,
-                        data: data.to_vec(),
-                        alt: alts_of(&alt)?,
+                    let (loc, w) = if logical & PIECE_NEW_BLOCK != 0 {
+                        let bs = geo.block_size();
+                        let off = (geo.byte_off(addr)? % bs as u64) as usize;
+                        let end = off.checked_add(data.len()).ok_or(FsError::Corrupt)?;
+                        if end > bs {
+                            return Err(FsError::Corrupt);
+                        }
+                        let base = Loc::new(addr.disk, geo.byte_off(addr)? - off as u64);
+                        let mut balt = Alts::NONE;
+                        for (s, x) in balt.0.iter_mut().zip(alt.iter()) {
+                            if !x.is_null() {
+                                let xoff = geo.byte_off(*x)?;
+                                if (xoff % bs as u64) as usize != off {
+                                    return Err(FsError::Corrupt);
+                                }
+                                *s = Loc::new(x.disk, xoff - off as u64);
+                            }
+                        }
+                        let mut full = alloc::vec![0u8; bs];
+                        full.get_mut(off..end)
+                            .ok_or(FsError::Corrupt)?
+                            .copy_from_slice(data);
+                        (
+                            base,
+                            IoReq::Write {
+                                loc: base,
+                                data: full,
+                                alt: balt,
+                            },
+                        )
+                    } else {
+                        let loc = loc_of(addr)?;
+                        (
+                            loc,
+                            IoReq::Write {
+                                loc,
+                                data: data.to_vec(),
+                                alt: alts_of(&alt)?,
+                            },
+                        )
                     };
                     g.0.push((id, w, loc, ino));
                     count += 1;
@@ -792,7 +851,11 @@ impl Journal {
                 addr: geo.addr_of(p.loc.disk, p.loc.off)?,
                 alt,
                 ino: p.ino,
-                logical: p.logical,
+                logical: if p.new_block {
+                    p.logical | PIECE_NEW_BLOCK
+                } else {
+                    p.logical
+                },
                 data: &p.data,
             };
             b.record(&r, lsn, &mut body)?;

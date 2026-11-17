@@ -4631,7 +4631,7 @@ fn an_unlocked_commit_is_lazy_unless_full() {
     d.pump(&mut fs);
     for (name, full) in [("a", false), ("b", true), ("c", false)] {
         create(&mut fs, &mut d, ROOT, name, mode::S_IFREG).unwrap();
-        let (p, _, _) = drive(&mut fs, &mut d, |x| x.log_data(f, 0, &[7u8; 4096]))
+        let (p, _, _, _) = drive(&mut fs, &mut d, |x| x.log_data(f, 0, &[7u8; 4096]))
             .unwrap()
             .unwrap();
         let mut c = fs.sync_begin(full).unwrap().expect("dirty");
@@ -4900,41 +4900,116 @@ fn logged_data_replay(lazy: bool) {
     let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG).unwrap();
     write_file(&mut fs, &mut d, f, &vec![1u8; 4 * bs]);
     sync(&mut fs, &mut d);
-    // Hole and new blocks are not logged.
+    // Preallocated unwritten blocks are not logged; holes are (new_block).
+    drive(&mut fs, &mut d, |x| x.alloc_range(f, 6, 1)).unwrap();
     assert_eq!(
         drive(&mut fs, &mut d, |x| x.log_data(
             f,
-            8 * bs as u64,
+            6 * bs as u64,
             &[2u8; 4096]
         ))
         .unwrap(),
         None
     );
-    let (_, loc, alt) = drive(&mut fs, &mut d, |x| {
+    let (hid, hloc, halt, hnew) = drive(&mut fs, &mut d, |x| {
+        x.log_data(f, 8 * bs as u64 + 4096, &[2u8; 4096])
+    })
+    .unwrap()
+    .expect("hole logged");
+    assert!(hnew);
+    // While unretired, a second piece in the same new block falls back.
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.log_data(
+            f,
+            8 * bs as u64 + 8192,
+            &[3u8; 4096]
+        ))
+        .unwrap(),
+        None
+    );
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            f,
+            tess_core::fs::SetAttr {
+                size: Some(9 * bs as u64),
+                ..Default::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    let (_, loc, alt, ow_new) = drive(&mut fs, &mut d, |x| {
         x.log_data(f, bs as u64 + 4096, &[7u8; 4096])
     })
     .unwrap()
     .expect("logged");
+    assert!(!ow_new);
     assert_eq!(alt.iter().count(), 1);
     sync(&mut fs, &mut d);
-    // A later group with metadata only, the piece still not home.
+    // A later group with metadata only, the pieces still not home.
     create(&mut fs, &mut d, ROOT, "g", mode::S_IFREG).unwrap();
     sync(&mut fs, &mut d);
     assert_eq!(disk_bytes(&d, loc, 4096), vec![1u8; 4096]);
-    // Crash: both groups replayed, the data onto both copies.
+    // Crash: both groups replayed, the overwrite and the zero-padded hole block onto both copies.
     let mut fs2 = d.mount(id, 0);
     for l in std::iter::once(&loc).chain(alt.iter()) {
         assert_eq!(disk_bytes(&d, *l, 4096), vec![7u8; 4096]);
     }
-    let mut want = vec![1u8; 4 * bs];
+    for l in std::iter::once(&hloc).chain(halt.iter()) {
+        let base = tess_core::fs::cache::Loc::new(l.disk, l.off - 4096);
+        let mut hwant = vec![0u8; bs];
+        hwant[4096..8192].fill(2);
+        assert_eq!(disk_bytes(&d, base, bs), hwant);
+    }
+    let mut want = vec![0u8; 9 * bs];
+    want[..4 * bs].fill(1);
     want[bs + 4096..bs + 8192].fill(7);
+    want[8 * bs + 4096..8 * bs + 8192].fill(2);
     assert_eq!(read_file(&mut fs2, &mut d, f), want);
     assert!(
         drive(&mut fs2, &mut d, |x| x.lookup(ROOT, b"g"))
             .unwrap()
             .is_some()
     );
-    let r = drive(&mut fs2, &mut d, |x| x.fsck(false)).unwrap();
+    // Retiring a hole-allocating piece forces the next group full so a later
+    // write into the rest of that block is never zeroed out on replay.
+    fs2.set_lazy_home(lazy);
+    let (hid2, hloc2, halt2, hnew2) = drive(&mut fs2, &mut d, |x| {
+        x.log_data(f, 7 * bs as u64, &[6u8; 4096])
+    })
+    .unwrap()
+    .expect("hole 7 logged");
+    assert!(hnew2);
+    let _ = hid;
+    sync(&mut fs2, &mut d);
+    let mut full_blk = vec![0u8; bs];
+    full_blk[..4096].fill(6);
+    d.exec(IoReq::Write {
+        loc: hloc2,
+        data: full_blk,
+        alt: halt2,
+    });
+    fs2.data_retired(hid2);
+    // Later direct write to [4096..8192) of block 7, then a lazy commit:
+    for l in std::iter::once(&hloc2).chain(halt2.iter()) {
+        let second = tess_core::fs::cache::Loc::new(l.disk, l.off + 4096);
+        d.exec(IoReq::Write {
+            loc: second,
+            data: vec![9u8; 4096],
+            alt: tess_core::fs::cache::Alts::NONE,
+        });
+    }
+    create(&mut fs2, &mut d, ROOT, "h", mode::S_IFREG).unwrap();
+    let mut c = fs2.sync_begin(false).unwrap().expect("dirty");
+    while let Some(io) = c.pop_io() {
+        assert!(d.exec(io).is_none());
+    }
+    fs2.sync_end(&c, true);
+    let mut fs3 = d.mount(id, 0);
+    want[7 * bs..7 * bs + 4096].fill(6);
+    want[7 * bs + 4096..7 * bs + 8192].fill(9);
+    assert_eq!(read_file(&mut fs3, &mut d, f), want);
+    let r = drive(&mut fs3, &mut d, |x| x.fsck(false)).unwrap();
     assert!(r.problems.is_empty(), "{:?}", r.problems);
 }
 
@@ -4956,7 +5031,7 @@ fn journal_keeps_pages(lazy: bool) {
     let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG).unwrap();
     write_file(&mut fs, &mut d, f, &vec![1u8; bs]);
     sync(&mut fs, &mut d);
-    let (pid, _, _) = drive(&mut fs, &mut d, |x| x.log_data(f, 0, &[4u8; 4096]))
+    let (pid, _, _, _) = drive(&mut fs, &mut d, |x| x.log_data(f, 0, &[4u8; 4096]))
         .unwrap()
         .unwrap();
     sync(&mut fs, &mut d);
@@ -5007,10 +5082,10 @@ fn retired_pieces(lazy: bool) {
     let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG).unwrap();
     write_file(&mut fs, &mut d, f, &vec![1u8; 2 * bs]);
     sync(&mut fs, &mut d);
-    let (a, la, _) = drive(&mut fs, &mut d, |x| x.log_data(f, 0, &[5u8; 4096]))
+    let (a, la, _, _) = drive(&mut fs, &mut d, |x| x.log_data(f, 0, &[5u8; 4096]))
         .unwrap()
         .unwrap();
-    let (_, lb, _) = drive(&mut fs, &mut d, |x| x.log_data(f, bs as u64, &[6u8; 4096]))
+    let (_, lb, _, _) = drive(&mut fs, &mut d, |x| x.log_data(f, bs as u64, &[6u8; 4096]))
         .unwrap()
         .unwrap();
     assert_eq!(fs.piece_durable(a), Some(false));
@@ -5084,7 +5159,7 @@ fn pieces_of_a_running_commit_wait_for_it() {
     let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG).unwrap();
     write_file(&mut fs, &mut d, f, &vec![1u8; bs]);
     sync(&mut fs, &mut d);
-    let (a, _, _) = drive(&mut fs, &mut d, |x| x.log_data(f, 0, &[5u8; 4096]))
+    let (a, _, _, _) = drive(&mut fs, &mut d, |x| x.log_data(f, 0, &[5u8; 4096]))
         .unwrap()
         .unwrap();
     let mut c = fs.sync_begin(true).unwrap().expect("staged");

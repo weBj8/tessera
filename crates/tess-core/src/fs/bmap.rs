@@ -45,6 +45,9 @@ pub enum Create {
     Whole,
     /// Allocate a block the caller writes as a whole metadata unit.
     Meta,
+    /// Allocate a data block without zeroing or marking unwritten: the
+    /// caller writes the whole block from a logged write-cache piece (§8.6).
+    Piece,
     /// Preallocate (`fallocate`): allocate a data block flagged
     /// unwritten, without zeroing it. Reads see zeroes until the first
     /// write ([`Create::Data`]) zeroes it and clears the flag.
@@ -383,7 +386,10 @@ impl Ctx<'_> {
             self.cow_path(
                 ino,
                 logical,
-                matches!(create, Create::Data | Create::Meta | Create::Whole),
+                matches!(
+                    create,
+                    Create::Data | Create::Meta | Create::Whole | Create::Piece
+                ),
             )?;
         }
         let per = self.per_ind();
@@ -446,7 +452,7 @@ impl Ctx<'_> {
             // Written now: copies on down disks miss it and go stale
             // (§12.7), in the same transaction, so readers and the repair
             // know before the write is made.
-            if matches!(create, Create::Data | Create::Whole)
+            if matches!(create, Create::Data | Create::Whole | Create::Piece)
                 && ino >= super::geo::sysino::FIRST_USER
             {
                 let miss = self.copies_on_down(&ptr) & !ptr.flags & ptr_flags::STALE_MASK;
@@ -514,7 +520,7 @@ impl Ctx<'_> {
         match create {
             Create::Data => self.zero_data(ino, logical, &p)?,
             Create::Unwritten | Create::Whole => p.flags |= ptr_flags::UNWRITTEN,
-            Create::Meta | Create::No | Create::Place(_) => {}
+            Create::Meta | Create::Piece | Create::No | Create::Place(_) => {}
         }
         self.set_ptr(ino, d.generation, at, &p)?;
         self.add_nsub(ino, true)?;

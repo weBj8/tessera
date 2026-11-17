@@ -100,7 +100,7 @@ peer_timeout_ms = 5000
 | `data_copies`, `max_copies` | `--copies`, `--max-copies`, `tess fs set-copies` | Default and maximum data copies per block (0 = create-time default / 3) |
 | `meta_copies`, `max_meta_copies` | `--meta-copies`, `--max-meta-copies`, `tess fs set-copies --meta` | Default and maximum metadata copies per block (0 = create-time default / 3) |
 | `read_replica` | `tess fs set-read-replica` | Which copy to read: `local` (default, omitted) or `first` |
-| `write_cache` | `tess fs set-write-cache` | Journal write-cache threshold in bytes (§8.6): `0` (off, omitted) to `65536` in 4 KiB steps |
+| `write_cache` | `tess fs set-write-cache` | Journal write-cache threshold in bytes (§8.6): `0` (off, omitted) to `65536` (`64K` by default at creation) in 4 KiB steps |
 
 Fixed at format time in this build: 64 KiB blocks with 2 KiB subblocks,
 1 KiB inodes, 16 MiB journals per slot (`--journal-mib`).

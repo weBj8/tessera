@@ -3524,15 +3524,16 @@ impl Fs {
     /// write is durable once that group is ([`Fs::sync`]), and the
     /// embedder writes it home after, then calls [`Fs::data_retired`]
     /// with the id returned. `None`: not logged, write it the usual way
-    /// (a hole, a block new or copied on write here, or logged data
-    /// already holding a quarter of the journal). Returns the piece's id
-    /// and its home location with every copy.
+    /// (an unwritten block, a block shared with a snapshot, or logged data
+    /// already holding a quarter of the journal). Holes allocate a fresh
+    /// block (`new_block` true: the home write zeroes the rest of the block).
+    /// Returns `(id, loc, alt, new_block)`.
     pub fn log_data(
         &mut self,
         ino: u64,
         pos: u64,
         data: &[u8],
-    ) -> Result<Option<(u64, Loc, Alts)>, FsError> {
+    ) -> Result<Option<(u64, Loc, Alts, bool)>, FsError> {
         self.ready()?;
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
         let (bs, sub) = (geo.block_size() as u64, geo.sub_size());
@@ -3541,12 +3542,34 @@ impl Fs {
             return Err(FsError::Inval);
         }
         let j = self.jnl.as_ref().ok_or(FsError::Stale)?;
-        if j.data_bytes() as u64 + len > j.bytes() / 4 {
+        if j.data_bytes() as u64 + len > j.bytes() / 4 || j.has_new_block(ino, logical) {
             return Ok(None);
         }
-        let Some((loc, alt, false)) = self.map_copies(ino, logical, Create::Data)? else {
+        let mapped = self.run(|c| {
+            let d = c.inode(ino)?;
+            if d.mode & mode::S_IFMT != mode::S_IFREG {
+                return Err(FsError::Inval);
+            }
+            match c.bmap(ino, logical, Create::No)? {
+                Some(m) if m.unwritten || c.shared(ino, &m.ptr) => Ok(None),
+                Some(_) => {
+                    let m = c.bmap(ino, logical, Create::Data)?.ok_or(FsError::Io)?;
+                    let (l, a) = c.locs(&m.ptr)?;
+                    Ok(Some((l, a, false)))
+                }
+                None => {
+                    let m = c.bmap(ino, logical, Create::Piece)?.ok_or(FsError::Io)?;
+                    let (l, a) = c.locs(&m.ptr)?;
+                    Ok(Some((l, a, true)))
+                }
+            }
+        })?;
+        let Some((loc, alt, new_block)) = mapped else {
             return Ok(None);
         };
+        if !new_block && !alt.is_none() {
+            self.note_intents(ino, core::iter::once(logical))?;
+        }
         let (loc, alt) = (Loc::new(loc.disk, loc.off + off), alt.shifted(off));
         let id = self.piece_next;
         self.piece_next += 1;
@@ -3561,8 +3584,9 @@ impl Fs {
             ino,
             logical,
             data: buf,
+            new_block,
         });
-        Ok(Some((id, loc, alt)))
+        Ok(Some((id, loc, alt, new_block)))
     }
 
     /// Pieces the write cache logged are home but their retirement is

@@ -344,7 +344,7 @@ static void tess_prep_work_fn(struct work_struct *w)
 		WRITE_ONCE(s->attr_probe, tess_fs_attr_probe(s->fs));
 		WRITE_ONCE(s->file_ship, tess_fs_file_ship(s->fs));
 		/* A disk of the descriptor set went down (§7.2): move it. */
-		if (!move && !READ_ONCE(s->expelled) &&
+		if (!move && !READ_ONCE(s->expelled) && !READ_ONCE(s->withdrawn) &&
 		    tess_fs_desc_wants_move(s->fs)) {
 			atomic_inc(&s->refs);
 			move = s;
@@ -455,7 +455,8 @@ static int __init tessera_init(void)
 		goto free_wq;
 	}
 	/* Writeback batches: in the reclaim path, never waiting on tm.wq. */
-	tm.wb_wq = alloc_workqueue("tessera_wb", WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
+	tm.wb_wq = alloc_workqueue("tessera_wb", WQ_MEM_RECLAIM | WQ_UNBOUND,
+				   TESS_WB_THREADS);
 	if (!tm.wb_wq) {
 		destroy_workqueue(tm.ra_wq);
 		destroy_workqueue(tm.dir_wq);

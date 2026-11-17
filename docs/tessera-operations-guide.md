@@ -165,6 +165,12 @@ goes into the configuration. `--force` overwrites an
 existing label. Use stable device paths (`/dev/disk/by-id/…`): the path is
 stored in the configuration.
 
+When an NSD is backed by an OpenZFS zvol on Linux, cap `zfs_arc_max` (for
+example to half of RAM in `/etc/modprobe.d/zfs.conf`, especially on hosts
+without swap): OpenZFS leaves `zfs_arc_max=0` at `RAM − 1 GiB` and allocates
+ARC scatter pages outside the Linux page cache, which sustained remote NSD
+writes can fill faster than asynchronous ARC eviction reclaims them.
+
 ## 5. File systems
 
 ```sh

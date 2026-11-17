@@ -5,6 +5,7 @@
  * disks, replays the journal if needed and reads the root directory.
  */
 #include <linux/backing-dev.h>
+#include <linux/delay.h>
 #include <linux/fs_context.h>
 #include <linux/fs_parser.h>
 #include <linux/seq_file.h>
@@ -38,6 +39,8 @@ static struct inode *tess_alloc_inode(struct super_block *sb)
 	ti->fmeta = 0;
 	atomic_set(&ti->opens, 0);
 	atomic_long_set(&ti->dgen, 0);
+	atomic64_set(&ti->fdata_seq, 0);
+	atomic64_set(&ti->fdata_flushed, 0);
 	return &ti->vfs;
 }
 
@@ -54,17 +57,20 @@ static void tess_free_inode(struct inode *inode)
  * held (dropped meanwhile). `full`: the periodic commit's group, else an
  * fsync's, which may be lazy (§8.6).
  */
-int tess_commit_unlocked(struct tess_sb *s, bool full)
+int tess_commit_unlocked_flushed(struct tess_sb *s, bool full,
+				 bool *flushed_files)
 {
 	struct tess_commit *c = NULL;
 	int err, ioerr;
 
+	if (flushed_files)
+		*flushed_files = false;
 	err = TESS_RUN(s, tess_fs_sync_begin(s->fs, full, &c));
 	if (!c)
 		return err;
 	WRITE_ONCE(s->committing, true);
 	tess_unlock(s);
-	ioerr = tess_commit_run(s, c);
+	ioerr = tess_commit_run_flushed(s, c, flushed_files);
 	tess_lock(s);
 	tess_fs_sync_end(s->fs, c, !ioerr);
 	if (ioerr) {
@@ -76,6 +82,11 @@ int tess_commit_unlocked(struct tess_sb *s, bool full)
 	wake_up_all(&s->commit_wq);
 	tess_data_committed(s);
 	return err;
+}
+
+int tess_commit_unlocked(struct tess_sb *s, bool full)
+{
+	return tess_commit_unlocked_flushed(s, full, NULL);
 }
 
 void tess_commit_work(struct work_struct *w)
@@ -172,6 +183,8 @@ static int tess_sync_fs(struct super_block *sb, int wait)
 	struct tess_sb *s = TESS_SB(sb);
 	int err;
 
+	if (READ_ONCE(s->expelled) || READ_ONCE(s->withdrawn))
+		return -EIO;
 	/* Data the VFS wrote back for syncfs is durable (§8.2). */
 	err = tess_disks_flush_files(s);
 	if (err)
@@ -289,9 +302,11 @@ static void tess_put_super(struct super_block *sb)
 	struct tess_sb *s = TESS_SB(sb);
 	int err;
 
+	flush_work(&s->ioend_work);
 	WRITE_ONCE(s->mounted, false);
 	cancel_delayed_work_sync(&s->sync_work);
 	cancel_work_sync(&s->commit_work);
+	cancel_work_sync(&s->ioend_work);
 	cancel_delayed_work_sync(&s->alloc_work);
 	cancel_delayed_work_sync(&s->withdraw_work);
 	/* Prefetch reads hold folios of evicted inodes no longer, but may
@@ -306,9 +321,11 @@ static void tess_put_super(struct super_block *sb)
 	cancel_work_sync(&s->shed_work);
 	if (READ_ONCE(s->withdrawn)) {
 		/* Another node replays (or replayed) its journal. */
-		mutex_lock(&tm.lock);
-		tess_node_withdraw_acked(tm.node, s->fs_id, true);
-		mutex_unlock(&tm.lock);
+		if (!READ_ONCE(s->retired)) {
+			mutex_lock(&tm.lock);
+			tess_node_withdraw_acked(tm.node, s->fs_id, true);
+			mutex_unlock(&tm.lock);
+		}
 		pr_info("tessera: withdrawn file system %16phN unmounted\n",
 			s->fs_id);
 		tess_sb_free(s);
@@ -422,6 +439,8 @@ static void tess_withdraw_work(struct work_struct *w)
 					 withdraw_work);
 	bool acked;
 
+	if (READ_ONCE(s->retired))
+		return;
 	mutex_lock(&tm.lock);
 	acked = tess_node_withdraw_acked(tm.node, s->fs_id, false);
 	if (!acked) {
@@ -504,6 +523,49 @@ static const struct super_operations tess_sops = {
 	.show_options = tess_show_options,
 };
 
+/*
+ * Detach any lingering withdrawn mount of `fs_id` (left behind by a lazy
+ * unmount while open files remain) and wait for the token server to
+ * acknowledge its withdraw before a fresh mount registers (§15.5).
+ */
+static int tess_retire_withdrawn(const u8 fs_id[16])
+{
+	struct tess_sb *old;
+	bool found = false, expelled = false;
+
+	mutex_lock(&tm.mounts_lock);
+	list_for_each_entry(old, &tm.mounts, list) {
+		if (!memcmp(old->fs_id, fs_id, 16) &&
+		    READ_ONCE(old->withdrawn)) {
+			WRITE_ONCE(old->retired, true);
+			expelled = READ_ONCE(old->expelled);
+			list_del_init(&old->list);
+			found = true;
+			break;
+		}
+	}
+	mutex_unlock(&tm.mounts_lock);
+	if (!found || expelled)
+		return 0;
+	for (;;) {
+		bool acked;
+
+		mutex_lock(&tm.lock);
+		acked = tess_node_withdraw_acked(tm.node, fs_id, false);
+		if (!acked) {
+			tess_node_tok_withdraw(tm.node, fs_id);
+			tess_run_actions();
+		} else {
+			tess_node_withdraw_acked(tm.node, fs_id, true);
+		}
+		mutex_unlock(&tm.lock);
+		if (acked)
+			return 0;
+		if (msleep_interruptible(200))
+			return -ERESTARTSYS;
+	}
+}
+
 static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 {
 	struct tess_sb *s;
@@ -520,6 +582,11 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	INIT_WORK(&s->commit_work, tess_commit_work);
 	init_waitqueue_head(&s->commit_wq);
 	init_waitqueue_head(&s->data_wq);
+	spin_lock_init(&s->ioend_lock);
+	INIT_LIST_HEAD(&s->ioends);
+	INIT_WORK(&s->ioend_work, tess_ioend_work);
+	atomic_set(&s->ioend_blocks, 0);
+	init_waitqueue_head(&s->ioend_wq);
 	INIT_DELAYED_WORK(&s->alloc_work, tess_alloc_work);
 	spin_lock_init(&s->reap_lock);
 	INIT_LIST_HEAD(&s->reaps);
@@ -553,6 +620,11 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 		return -ENODEV;
 	}
 	s->token_server = tess_fs_ids(s->fs, s->fs_id);
+	err = tess_retire_withdrawn(s->fs_id);
+	if (err) {
+		tess_sb_free(s);
+		return err;
+	}
 	/* Registered before taking any token so revokes can find it. */
 	tess_mount_register(s);
 	/* Every metadata unit is read and changed under its token. */
@@ -643,7 +715,7 @@ static int tess_test_super(struct super_block *sb, struct fs_context *fc)
 	struct tess_sb *s = TESS_SB(sb);
 
 	/* Never a mount that failed for good: a new mount starts afresh. */
-	return s && s->name && !READ_ONCE(s->expelled) &&
+	return s && s->name && !READ_ONCE(s->expelled) && !READ_ONCE(s->withdrawn) &&
 	       !strcmp(s->name, fc->source);
 }
 
@@ -752,6 +824,7 @@ static void tess_kill_sb(struct super_block *sb)
 		WRITE_ONCE(s->mounted, false);
 		cancel_delayed_work_sync(&s->sync_work);
 		cancel_work_sync(&s->commit_work);
+		cancel_work_sync(&s->ioend_work);
 		cancel_delayed_work_sync(&s->alloc_work);
 		cancel_delayed_work_sync(&s->withdraw_work);
 		cancel_work_sync(&s->shed_work);

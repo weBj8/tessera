@@ -253,6 +253,11 @@ struct tess_disk {
 	 * home, nor the write cache's pieces (both in the journal, §8.6).
 	 * fsync and lazy commit groups flush what is ahead of these. */
 	atomic64_t fwritten, fflushed;
+	/* Whole-block writes into UNWRITTEN extents: flushed in the background
+	 * before clearing UNWRITTEN, never blocking unrelated commits/fsyncs. */
+	atomic64_t uwritten, uflushed;
+	atomic64_t flush_gen;
+	struct mutex flush_lock;
 	/* Bytes written since the last background flush was queued; once
 	 * TESS_FLUSH_AHEAD are, one is (`flushing` while it runs), so a
 	 * disk's volatile cache never holds much that an fsync or a commit
@@ -277,6 +282,8 @@ struct tess_disk {
 
 /* Prefetch reads in flight per node (prefetchThreads, §11.5). */
 #define TESS_PREFETCH_THREADS 64
+/* Writeback workers in flight per node (§11.4). */
+#define TESS_WB_THREADS 64
 
 /* Counters of one mount (§21.1); updated with atomic64 ops. */
 struct tess_mount_counters {
@@ -348,6 +355,8 @@ struct tess_sb {
 	/* Withdrawn after a metadata I/O error (§15.5): tokens forgotten,
 	 * the token server has another node replay this node's journal. */
 	bool withdrawn;
+	/* Detached by a newer mount while lazy-unmounted. */
+	bool retired;
 	struct delayed_work withdraw_work;
 	bool errors_shutdown;		/* errors=shutdown */
 	bool read_first;		/* readReplicaPolicy=first (§12) */
@@ -370,6 +379,13 @@ struct tess_sb {
 	atomic_t data_retires;
 	atomic_t data_commits;		/* commits that may have made pieces durable */
 	wait_queue_head_t data_wq;
+	/* Completed UNWRITTEN writeback groups waiting for a data flush
+	 * before clearing UNWRITTEN (§8.2, §11.4). */
+	spinlock_t ioend_lock;
+	struct list_head ioends;
+	struct work_struct ioend_work;
+	atomic_t ioend_blocks;
+	wait_queue_head_t ioend_wq;
 	bool meta_trace;		/* trace_meta applied to this mount */
 	/* Token requests to the server in flight (a revoke of a key this
 	 * node does not hold says whether it may still get it). */
@@ -445,6 +461,9 @@ struct tess_inode {
 	 * durable in the journal, so an fsync does not wait for their home
 	 * writes. Empty when the inode goes (their writeback pins it). */
 	struct xarray pieces;
+	/* Non-piece file data writes completed on this inode, and how many a
+	 * completed fsync flush covers (§11.4). */
+	atomic64_t fdata_seq, fdata_flushed;
 };
 
 /*
@@ -727,6 +746,10 @@ int tess_loc_rw(struct tess_sb *s, const struct tess_loc *l, void *buf,
 /* A write cache piece written home (§8.6). */
 int tess_loc_write_piece(struct tess_sb *s, const struct tess_loc *l,
 			 void *buf, size_t len);
+/* A whole-block write into an UNWRITTEN extent (§8.2, §11.4). */
+int tess_loc_write_unwritten(struct tess_sb *s, const struct tess_loc *l,
+			     void *buf, size_t len);
+int tess_loc_flush_unwritten(struct tess_sb *s, const struct tess_loc *l);
 
 /* The same copies `delta` bytes further on (inside their block). */
 static inline void tess_loc_shift(struct tess_loc *l, u64 delta)
@@ -742,7 +765,7 @@ static inline void tess_loc_shift(struct tess_loc *l, u64 delta)
 int tess_disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf, size_t len,
 		 bool write);
 /* What a write is, for the flushes that must cover it (§8.6). */
-enum tess_wcls { TESS_W_FILE, TESS_W_META, TESS_W_PIECE };
+enum tess_wcls { TESS_W_FILE, TESS_W_META, TESS_W_PIECE, TESS_W_UNWRITTEN };
 int tess_disk_rw_cls(struct tess_sb *s, u32 disk, u64 off, void *buf,
 		     size_t len, bool write, enum tess_wcls cls);
 int tess_disk_flush(struct tess_sb *s, u32 disk);
@@ -750,6 +773,8 @@ int tess_disk_flush(struct tess_sb *s, u32 disk);
 int tess_disks_flush(struct tess_sb *s);
 /* The same for file data writes only (TESS_W_FILE). */
 int tess_disks_flush_files(struct tess_sb *s);
+/* The same for UNWRITTEN whole-block writes (TESS_W_UNWRITTEN). */
+int tess_disks_flush_unwritten(struct tess_sb *s);
 /* Data writes in flight, for write intents (§12.4a). */
 static inline u32 tess_wr_begin(struct tess_sb *s)
 {
@@ -768,7 +793,11 @@ int tess_drain(struct tess_sb *s);	/* caller holds s->lock */
 /* Run a commit's I/O without the mount lock (it takes it only to report
  * copies a write missed); 0 when it is durable. */
 int tess_commit_run(struct tess_sb *s, struct tess_commit *c);
+int tess_commit_run_flushed(struct tess_sb *s, struct tess_commit *c,
+			    bool *flushed_files);
 int tess_commit_unlocked(struct tess_sb *s, bool full);
+int tess_commit_unlocked_flushed(struct tess_sb *s, bool full,
+				 bool *flushed_files);
 void tess_commit_work(struct work_struct *w);
 /* With the mount lock: wait until the periodic commit's I/O ended
  * (TESS_NEED_COMMIT); the lock is dropped meanwhile. */
@@ -787,6 +816,7 @@ static inline void tess_data_committed(struct tess_sb *s)
 /* vfs/super.c */
 int tess_fs_register(void);
 void tess_fs_unregister(void);
+void tess_ioend_work(struct work_struct *w);
 
 /* vfs/inode.c */
 extern const struct inode_operations tess_dir_iops;
