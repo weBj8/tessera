@@ -37,9 +37,9 @@ int tess_xattr_get(struct inode *inode, const char *name, void *buf,
 	err = tess_meta_begin(s, TESS_MODE_RO);
 	if (err)
 		return err;
-	err = TESS_RUN(s, tess_fs_getxattr(s->fs, inode->i_ino, name,
-					   strlen(name), size ? buf : NULL,
-					   size, &len));
+	err = TESS_RUN_RD(s, tess_fs_getxattr(s->fs, inode->i_ino, name,
+					      strlen(name), size ? buf : NULL,
+					      size, &len));
 	tess_meta_end(s);
 	return err ? err : len;
 }

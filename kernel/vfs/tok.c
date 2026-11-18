@@ -1112,8 +1112,8 @@ static int tess_d_revalidate(struct inode *dir, const struct qstr *name,
 	if (err)
 		return err;
 	gen = tess_dentry_gen(dir);
-	err = TESS_RUN(s, tess_fs_lookup(s->fs, dir->i_ino, name->name,
-					 name->len, &a));
+	err = TESS_RUN_RD(s, tess_fs_lookup(s->fs, dir->i_ino, name->name,
+					    name->len, &a));
 	tess_meta_end(s);
 	inode = d_inode(d);
 	if (err == -ENOENT)

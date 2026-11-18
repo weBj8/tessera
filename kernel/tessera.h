@@ -548,14 +548,32 @@ void tess_lock_reporting(struct tess_sb *s, const char *why,
  * queues and retry while it needs reads, and acquire the metadata tokens
  * it needs (tess_tok_need drops the mount lock while it waits). The tokens
  * an operation needed stay pinned until it ends (struct tess_tokset).
+ *
+ * TESS_RUN_RD also reads the metadata a round needs without the mount
+ * lock (tess_drain_reads, §8.1), so other operations of the mount go on
+ * meanwhile: for operations that may see the mount change between their
+ * rounds, as they do while a token is acquired (lookups, attributes,
+ * readdir, and namespace changes the VFS serializes itself). A round
+ * whose read was overtaken by a change reads under the lock next time.
  */
 #define TESS_MAX_TOK_ROUNDS 1000
-#define TESS_RUN(s, call) ({						\
+#define TESS_RUN(s, call) TESS_RUN_HOW(s, call, false)
+#define TESS_RUN_RD(s, call) TESS_RUN_HOW(s, call, true)
+#define TESS_RUN_HOW(s, call, rd) ({					\
 	struct tess_tokset *__ts = NULL;				\
 	int __r, __e, __n = 0, __t = 0;					\
+	bool __locked = !(rd);						\
 	for (;;) {							\
 		__r = (call);						\
-		__e = tess_drain(s);					\
+		if (__r == TESS_NEED_IO && !__locked) {			\
+			__e = tess_drain_reads(s);			\
+			__locked = __e > 0;				\
+			if (__e > 0)					\
+				__e = 0;				\
+		} else {						\
+			__e = tess_drain(s);				\
+			__locked = !(rd);				\
+		}							\
 		if (__e) {						\
 			__r = __e;					\
 			break;						\
@@ -790,6 +808,8 @@ static inline void tess_wr_end(struct tess_sb *s, u32 epoch)
 int tess_scrub(struct tess_sb *s, const struct tess_scrub_req *req,
 	       struct tess_scrub_stats *st);
 int tess_drain(struct tess_sb *s);	/* caller holds s->lock */
+/* tess_drain, its leading reads without s->lock: 1 if one was stale. */
+int tess_drain_reads(struct tess_sb *s);
 /* Run a commit's I/O without the mount lock (it takes it only to report
  * copies a write missed); 0 when it is durable. */
 int tess_commit_run(struct tess_sb *s, struct tess_commit *c);

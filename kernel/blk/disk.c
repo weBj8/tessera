@@ -1576,6 +1576,136 @@ int tess_drain(struct tess_sb *s)
 	return err;
 }
 
+/* Reads taken off the queue at once by tess_drain_reads (at most 4 MiB:
+ * a read merges units up to 256 KiB). */
+#define TESS_RD_BATCH 16
+#define TESS_RD_ROUNDS 64
+
+struct tess_rd {
+	struct tess_io io;
+	u64 id;
+	void *buf;
+	int err;
+	u32 bad;
+};
+
+/*
+ * One batch of tess_drain_reads: up to TESS_RD_BATCH reads from the head
+ * of the queue, read without the mount lock, ended under it. Returns how
+ * many it took (0: the next I/O is not a read), *stale set if one was
+ * dropped, or -EIO.
+ */
+static int drain_read_batch(struct tess_sb *s, struct tess_rd *r, int *stale)
+{
+	unsigned int nofs;
+	int i, n = 0, err = 0;
+
+	while (n < TESS_RD_BATCH &&
+	       tess_fs_read_begin(s->fs, &r[n].io, &r[n].id))
+		n++;
+	if (!n)
+		return 0;
+	tess_unlock(s);
+	/* Reclaim must not re-enter the file system here either: the caller
+	 * may hold VFS locks a writeback of ours would wait for. */
+	nofs = memalloc_nofs_save();
+	for (i = 0; i < n; i++) {
+		struct rw_arg a = { .len = r[i].io.len };
+
+		r[i].bad = 0;
+		r[i].buf = tess_buf_alloc(r[i].io.len, GFP_NOIO);
+		if (!r[i].buf) {
+			r[i].err = -ENOMEM;
+			continue;
+		}
+		a.buf = r[i].buf;
+		r[i].err = copies_io(s, r[i].io.disk, r[i].io.off, r[i].io.alt,
+				     false, rw_one, &a, &r[i].bad);
+	}
+	memalloc_nofs_restore(nofs);
+	tess_lock(s);
+	for (i = 0; i < n; i++) {
+		struct tess_io *io = &r[i].io;
+		int e = r[i].err;
+
+		if (e == -ENOMEM) {
+			tess_fs_read_drop(s->fs, r[i].id);
+		} else {
+			switch (tess_fs_read_end(s->fs, r[i].id,
+						 e ? NULL : r[i].buf,
+						 e ? 0 : io->len)) {
+			case TESS_READ_STALE:
+				*stale = 1;
+				e = 0;
+				break;
+			case TESS_READ_INSTALLED:
+				/* Read, or a descriptor copy missing (§7.2:
+				 * the quorum of the others decides). */
+				if (!e && r[i].bad)
+					heal(s, io, r[i].buf, r[i].bad);
+				if (!e && READ_ONCE(check_copies))
+					compare_copies(s, io, r[i].buf);
+				e = 0;
+				break;
+			}
+		}
+		if (r[i].buf)
+			tess_buf_free(r[i].buf, io->len);
+		if (e && !err) {
+			pr_err("tessera: I/O %u on disk %u at %llu failed: %d\n",
+			       io->kind, io->disk, io->off, e);
+			tess_fs_io_error(s->fs);
+			tess_check_errors(s);
+			err = -EIO;
+		}
+	}
+	return err ? err : n;
+}
+
+/*
+ * tess_drain for an operation that needs metadata read (TESS_RUN_RD,
+ * §8.1): the reads at the head of the queue run without the mount lock.
+ * A cold lookup, stat or create used to read its blocks one after the
+ * other under the lock, and every other operation of the mount waited
+ * for those reads. Back under the lock, each read is installed unless a
+ * unit it read changed meanwhile (Fs::read_end: written here, dropped
+ * with its token, freed or moved); the operation then reads it again.
+ * Bad copies are rewritten (heal) only from a read that was installed:
+ * nothing was written to the block since it was read. The rest of the
+ * queue runs as tess_drain. Returns 1 when a read was stale, so the
+ * caller's next round reads under the lock and always gets on.
+ */
+int tess_drain_reads(struct tess_sb *s)
+{
+	struct tess_rd *r;
+	int b, k = 0, err, stale = 0;
+
+	lockdep_assert_held(&s->lock);
+	if (!READ_ONCE(s->mounted))
+		return tess_drain(s);
+	r = kmalloc_array(TESS_RD_BATCH, sizeof(*r), GFP_NOIO | __GFP_NOWARN);
+	if (!r)
+		return tess_drain(s);
+	meta_trace(s);
+	/* Bounded: reads other operations left queued are taken too. */
+	for (b = 0; b < TESS_RD_ROUNDS; b++) {
+		k = drain_read_batch(s, r, &stale);
+		if (k <= 0)
+			break;
+	}
+	kfree(r);
+	if (k < 0) {
+		struct tess_io io;
+
+		/* As tess_drain after a failure: the rest is discarded. */
+		while (tess_fs_pop_io(s->fs, &io))
+			;
+		return k;
+	}
+	err = tess_drain(s);
+	return err ? err : stale;
+}
+
 /* Read both label copies of member `i` of `d` and check them. */
 static int member_check_label(struct tess_sb *s, struct tess_disk *d, u32 i,
 			      u64 size)

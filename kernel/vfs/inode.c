@@ -202,7 +202,7 @@ int tess_refresh(struct inode *inode)
 	err = tess_meta_begin(s, TESS_MODE_RO);
 	if (err)
 		return err;
-	err = TESS_RUN(s, tess_fs_getattr(s->fs, inode->i_ino, &a));
+	err = TESS_RUN_RD(s, tess_fs_getattr(s->fs, inode->i_ino, &a));
 	tess_meta_end(s);
 	if (!err && a.generation != inode->i_generation)
 		err = -ESTALE;
@@ -320,8 +320,8 @@ static struct dentry *tess_lookup(struct inode *dir, struct dentry *d,
 	if (err)
 		return ERR_PTR(err);
 	gen = tess_dentry_gen(dir);
-	err = TESS_RUN(s, tess_fs_lookup(s->fs, dir->i_ino, d->d_name.name,
-					 d->d_name.len, &a));
+	err = TESS_RUN_RD(s, tess_fs_lookup(s->fs, dir->i_ino, d->d_name.name,
+					    d->d_name.len, &a));
 	tess_meta_end(s);
 	if (!err)
 		inode = tess_iget(dir->i_sb, &a);
@@ -365,9 +365,9 @@ int tess_ns_create(struct tess_sb *s, u64 dir, const struct qstr *name,
 
 	if (err)
 		return err;
-	err = TESS_RUN(s, tess_fs_create(s->fs, dir, name->name, name->len,
-					 mode, uid, gid, rdev, for_node, now,
-					 a));
+	err = TESS_RUN_RD(s, tess_fs_create(s->fs, dir, name->name, name->len,
+					    mode, uid, gid, rdev, for_node, now,
+					    a));
 	if (!err)
 		err = TESS_RUN(s, tess_fs_getattr(s->fs, dir, pa));
 	tess_meta_end(s);
@@ -383,9 +383,9 @@ int tess_ns_symlink(struct tess_sb *s, u64 dir, const struct qstr *name,
 
 	if (err)
 		return err;
-	err = TESS_RUN(s, tess_fs_symlink(s->fs, dir, name->name, name->len,
-					  target, tlen, uid, gid, for_node, now,
-					  a));
+	err = TESS_RUN_RD(s, tess_fs_symlink(s->fs, dir, name->name,
+					     name->len, target, tlen, uid, gid,
+					     for_node, now, a));
 	if (!err)
 		err = TESS_RUN(s, tess_fs_getattr(s->fs, dir, pa));
 	tess_meta_end(s);
@@ -400,8 +400,8 @@ int tess_ns_link(struct tess_sb *s, u64 ino, u64 dir, const struct qstr *name,
 
 	if (err)
 		return err;
-	err = TESS_RUN(s, tess_fs_link(s->fs, ino, dir, name->name, name->len,
-				       now, a));
+	err = TESS_RUN_RD(s, tess_fs_link(s->fs, ino, dir, name->name,
+					  name->len, now, a));
 	if (!err)
 		err = TESS_RUN(s, tess_fs_getattr(s->fs, dir, pa));
 	tess_meta_end(s);
@@ -445,10 +445,16 @@ int tess_ns_remove(struct tess_sb *s, u64 dir, const struct qstr *name,
 	if (!err) {
 		if (check)
 			err = tess_ns_check(s, dir, name, ino);
-		if (!err)
+		/* A metanode's check and change stay in one lock hold. */
+		if (!err && check)
 			err = TESS_RUN(s, tess_fs_unlink(s->fs, dir, name->name,
 							 name->len, rmdir, now,
 							 a));
+		else if (!err)
+			err = TESS_RUN_RD(s, tess_fs_unlink(s->fs, dir,
+							    name->name,
+							    name->len, rmdir,
+							    now, a));
 		if (!err)
 			err = TESS_RUN(s, tess_fs_getattr(s->fs, dir, pa));
 		tess_meta_end(s);
@@ -484,11 +490,18 @@ int tess_ns_rename(struct tess_sb *s, u64 odir, const struct qstr *oname,
 		if (!err)
 			err = tess_ns_check(s, ndir, nname, victim);
 	}
-	if (!err) {
+	/* A metanode's checks and change stay in one lock hold. */
+	if (!err && check) {
 		ret = TESS_RUN(s, tess_fs_rename(s->fs, odir, oname->name,
 						 oname->len, ndir, nname->name,
 						 nname->len, flags, now,
 						 &r->va));
+		err = ret < 0 ? ret : 0;
+	} else if (!err) {
+		ret = TESS_RUN_RD(s, tess_fs_rename(s->fs, odir, oname->name,
+						    oname->len, ndir,
+						    nname->name, nname->len,
+						    flags, now, &r->va));
 		err = ret < 0 ? ret : 0;
 	}
 	if (!err)
@@ -996,8 +1009,8 @@ static const char *tess_get_link(struct dentry *d, struct inode *inode,
 		return ERR_PTR(-ENOMEM);
 	n = tess_meta_begin(s, TESS_MODE_RO);
 	if (!n) {
-		n = TESS_RUN(s, tess_fs_readlink(s->fs, inode->i_ino, buf,
-						 PATH_MAX - 1, &len));
+		n = TESS_RUN_RD(s, tess_fs_readlink(s->fs, inode->i_ino, buf,
+						    PATH_MAX - 1, &len));
 		tess_meta_end(s);
 	}
 	if (n < 0) {
@@ -1771,8 +1784,9 @@ static int tess_readdir(struct file *file, struct dir_context *ctx)
 		err = tess_meta_begin(s, TESS_MODE_RO);
 		if (err)
 			break;
-		err = TESS_RUN(s, tess_fs_readdir(s->fs, dir->i_ino, ctx->pos, e,
-						  TESS_READDIR_BATCH, &n));
+		err = TESS_RUN_RD(s, tess_fs_readdir(s->fs, dir->i_ino, ctx->pos,
+						     e, TESS_READDIR_BATCH,
+						     &n));
 		tess_meta_end(s);
 		if (err)
 			break;

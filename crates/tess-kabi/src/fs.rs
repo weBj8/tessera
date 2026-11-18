@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 
 use tess_core::fs::cache::Loc;
 use tess_core::fs::mkfs::{MkfsDisk as CoreMkfsDisk, MkfsParams, mkfs};
-use tess_core::fs::{Attr, Fs, FsError, IoReq, MountDisk, NewInode, NewLink, SetAttr};
+use tess_core::fs::{Attr, Fs, FsError, IoReq, MountDisk, NewInode, NewLink, ReadEnd, SetAttr};
 use tess_format::inode::Ts;
 use tess_format::label::NsdLabel;
 use tess_proto::ctl::{Mkfs, MountPrepare};
@@ -88,6 +88,13 @@ pub const TESS_IO_FLUSH_DATA: u32 = 6;
 /// Flush every disk with file data writes no flush covers yet, not the
 /// units written home nor the write cache's pieces ([`IoReq::FlushFiles`]).
 pub const TESS_IO_FLUSH_FILES: u32 = 7;
+
+/// [`tess_fs_read_end`]: the read was installed in the cache.
+pub const TESS_READ_INSTALLED: i32 = 0;
+/// [`tess_fs_read_end`]: a unit it read changed while it ran; dropped.
+pub const TESS_READ_STALE: i32 = 1;
+/// [`tess_fs_read_end`]: it failed and that is an I/O error.
+pub const TESS_READ_FAILED: i32 = 2;
 
 /// Metadata cache size per mount.
 const CACHE_BYTES: usize = 64 << 20;
@@ -1444,6 +1451,75 @@ pub unsafe extern "C" fn tess_fs_fill(
         }
         v.extend_from_slice(b);
         x.fill(Loc::new(disk, off), v);
+    }
+}
+
+/// Take the read at the head of the queue to run without the mount lock
+/// (`Fs::read_begin`, §8.1): false when the next I/O is not a read. Its
+/// result goes to [`tess_fs_read_end`] with `*id`, under the mount lock.
+///
+/// # Safety
+/// `f` must be live; `out` and `id` writable. Called with the mount lock
+/// held.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_read_begin(
+    f: *mut tess_fs,
+    out: *mut tess_io,
+    id: *mut u64,
+) -> bool {
+    // SAFETY: caller contract.
+    let (Some(f), Some(out), Some(id)) = (unsafe { fs(f) }, unsafe { out.as_mut() }, unsafe {
+        id.as_mut()
+    }) else {
+        return false;
+    };
+    let Some((i, r)) = f.fs.as_mut().and_then(Fs::read_begin) else {
+        return false;
+    };
+    *id = i;
+    *out = to_io(r, &mut f.held);
+    true
+}
+
+/// The read `id` of [`tess_fs_read_begin`] ended: `data` (`len` bytes)
+/// was read, or it failed on every copy (`data` null). Returns
+/// [`TESS_READ_INSTALLED`] (only then may its bytes rewrite a bad copy),
+/// [`TESS_READ_STALE`] or [`TESS_READ_FAILED`] (the caller reports an I/O
+/// error).
+///
+/// # Safety
+/// `f` must be live; `data` null or readable for `len` bytes. Called with
+/// the mount lock held.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_read_end(
+    f: *mut tess_fs,
+    id: u64,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(x) = unsafe { fs(f) }.and_then(|f| f.fs.as_mut()) else {
+        return TESS_READ_STALE;
+    };
+    // SAFETY: caller contract.
+    let b = (!data.is_null()).then(|| unsafe { slice(data, len) });
+    match x.read_end(id, b) {
+        ReadEnd::Installed => TESS_READ_INSTALLED,
+        ReadEnd::Stale => TESS_READ_STALE,
+        ReadEnd::Failed => TESS_READ_FAILED,
+    }
+}
+
+/// The read `id` of [`tess_fs_read_begin`] was not run (no memory for
+/// its buffer): forgotten, nothing installed.
+///
+/// # Safety
+/// `f` must be live. Called with the mount lock held.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_read_drop(f: *mut tess_fs, id: u64) {
+    // SAFETY: caller contract.
+    if let Some(x) = unsafe { fs(f) }.and_then(|f| f.fs.as_mut()) {
+        x.read_drop(id);
     }
 }
 

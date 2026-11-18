@@ -17,6 +17,19 @@ use tess_proto::types::TokenKey;
 
 use super::FsError;
 
+/// Units being read without the mount lock (§8.1, [`Cache::rd_begin`]).
+#[derive(Debug, Default)]
+struct RdState {
+    /// How many reads of each unit are running, and when it last changed
+    /// while they ran (`seq` time). A read that ends after a change of
+    /// its unit is not installed: what it read may be older.
+    units: BTreeMap<Loc, (u32, u64)>,
+    /// Clock: every read start and every change counts one.
+    seq: u64,
+    /// When every running read last became stale (the cache dropped).
+    all: u64,
+}
+
 /// Absolute location of a unit: disk index and byte offset on the NSD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Loc {
@@ -180,6 +193,9 @@ pub struct Cache {
     pub heal: Vec<(Loc, Vec<u8>)>,
     /// Reads requested by failed operations: loc → length.
     wanted: BTreeMap<Loc, u32>,
+    /// Reads running without the mount lock ([`Cache::rd_begin`]).
+    /// Boxed: the cache is part of `Fs`, built on the kernel stack.
+    rd: alloc::boxed::Box<RdState>,
     /// Version clock of metadata blocks (`BlockHeader::lsn`, §7.9): the
     /// highest version read or written here. A commit stamps every block
     /// it changes with one more, so versions only grow, across nodes too
@@ -223,6 +239,7 @@ impl Cache {
             events: Vec::new(),
             seen: BTreeMap::new(),
             wanted: BTreeMap::new(),
+            rd: alloc::boxed::Box::default(),
             fifo: VecDeque::new(),
             pinned: BTreeSet::new(),
             bytes: 0,
@@ -327,6 +344,9 @@ impl Cache {
         }
         let locs = self.tags.remove(key).unwrap_or_default();
         for l in locs {
+            // Tagged before it is read: it may be read right now, and
+            // another node may change it once the key is gone.
+            self.rd_changed(l);
             self.loc_key.remove(&l);
             if let Some(u) = self.units.remove(&l) {
                 self.bytes -= u.data.len();
@@ -378,6 +398,8 @@ impl Cache {
     /// unit inside it moves there, with its state and token.
     pub fn rekey(&mut self, old: Loc, new: Loc, len: u64) {
         let end = Loc::new(old.disk, old.off + len);
+        self.rd_changed_range(old, len);
+        self.rd_changed_range(new, len);
         let moved = |l: Loc| Loc::new(new.disk, new.off + (l.off - old.off));
         let keys: Vec<Loc> = self.units.range(old..end).map(|(k, _)| *k).collect();
         for k in keys {
@@ -442,6 +464,66 @@ impl Cache {
         core::mem::take(&mut self.wanted)
     }
 
+    /// Reads of units `locs` start without the mount lock (§8.1): until
+    /// [`Cache::rd_end`], a change of one of them (written here, dropped
+    /// with its token, freed, moved, or the cache dropped) makes what was
+    /// read of it stale. Returns the read's start time.
+    pub fn rd_begin(&mut self, locs: &[Loc]) -> u64 {
+        self.rd.seq += 1;
+        for l in locs {
+            self.rd.units.entry(*l).or_insert((0, 0)).0 += 1;
+        }
+        self.rd.seq
+    }
+
+    /// A read of `loc` begun at `start` ended: whether what it read is
+    /// still current (nothing changed `loc` since it began).
+    pub fn rd_end(&mut self, loc: Loc, start: u64) -> bool {
+        let Some(e) = self.rd.units.get_mut(&loc) else {
+            return false;
+        };
+        let current = e.1 < start && self.rd.all < start;
+        e.0 -= 1;
+        if e.0 == 0 {
+            self.rd.units.remove(&loc);
+        }
+        current
+    }
+
+    /// Units being read without the mount lock.
+    pub fn rd_running(&self) -> usize {
+        self.rd.units.len()
+    }
+
+    fn rd_changed(&mut self, loc: Loc) {
+        if let Some(e) = self.rd.units.get_mut(&loc) {
+            self.rd.seq += 1;
+            e.1 = self.rd.seq;
+        }
+    }
+
+    fn rd_changed_range(&mut self, at: Loc, len: u64) {
+        if self.rd.units.is_empty() {
+            return;
+        }
+        self.rd.seq += 1;
+        let t = self.rd.seq;
+        for (_, e) in self
+            .rd
+            .units
+            .range_mut(at..Loc::new(at.disk, at.off.saturating_add(len)))
+        {
+            e.1 = t;
+        }
+    }
+
+    fn rd_changed_all(&mut self) {
+        if !self.rd.units.is_empty() {
+            self.rd.seq += 1;
+            self.rd.all = self.rd.seq;
+        }
+    }
+
     /// Install bytes read from disk. Ignored if the unit is already cached
     /// (a dirty copy is newer than the disk).
     pub fn fill(&mut self, loc: Loc, data: Vec<u8>) {
@@ -490,6 +572,7 @@ impl Cache {
 
     /// Store a modified unit as dirty.
     fn put_dirty(&mut self, loc: Loc, data: Vec<u8>, kind: u16, unsealed: bool) {
+        self.rd_changed(loc);
         let len = data.len();
         let was = self.units.get(&loc).is_some_and(|u| u.dirty && u.unsealed);
         if self.trace && !self.units.get(&loc).is_some_and(|u| u.dirty) {
@@ -729,6 +812,7 @@ impl Cache {
     /// Remove the clean unit at `loc` and return its bytes (a reader that
     /// keeps them itself: they are not evicted under it).
     pub fn take(&mut self, loc: Loc) -> Option<Vec<u8>> {
+        self.rd_changed(loc);
         if !self.units.get(&loc).is_some_and(|u| !u.dirty) || self.pinned.contains(&loc) {
             return None;
         }
@@ -742,6 +826,7 @@ impl Cache {
     }
 
     pub fn forget(&mut self, loc: Loc) {
+        self.rd_changed(loc);
         if self.units.get(&loc).is_some_and(|u| !u.dirty)
             && !self.pinned.contains(&loc)
             && let Some(u) = self.units.remove(&loc)
@@ -839,6 +924,7 @@ impl Cache {
     }
 
     pub fn forget_range(&mut self, disk: u32, off: u64, len: u64) {
+        self.rd_changed_range(Loc::new(disk, off), len);
         let keys: Vec<Loc> = self
             .units
             .range(Loc::new(disk, off)..Loc::new(disk, off + len))
@@ -854,6 +940,7 @@ impl Cache {
     /// Forget everything, dirty units too (forced shutdown: they are lost,
     /// journal replay restores the last commit).
     pub fn drop_all(&mut self) {
+        self.rd_changed_all();
         self.ifile.clear();
         self.qpending.clear();
         self.units.clear();
@@ -866,6 +953,7 @@ impl Cache {
     }
 
     pub fn drop_clean(&mut self) {
+        self.rd_changed_all();
         self.ifile.clear();
         let mut bytes = 0;
         let pinned = &self.pinned;
@@ -1198,5 +1286,69 @@ mod tests {
         }
         assert!(c.contains(Loc::new(1, 0)));
         assert!(!c.contains(Loc::new(1, 16)));
+    }
+
+    /// A read run without the mount lock is current only if nothing
+    /// changed its unit while it ran (§8.1).
+    #[test]
+    fn a_read_overtaken_by_a_change_is_stale() {
+        let x = Loc::new(1, 0);
+        let y = Loc::new(1, 16);
+
+        // Nothing happened: current. Another unit changing doesn't count.
+        let mut c = Cache::new(1 << 20);
+        let t = c.rd_begin(&[x]);
+        let mut tx = Tx::default();
+        tx.create(y, 16, 2);
+        tx.apply(&mut c);
+        assert!(c.rd_end(x, t));
+        assert_eq!(c.rd_running(), 0);
+
+        // Written here, committed and evicted while the read ran: what it
+        // read is older than what the disk will hold.
+        let mut c = Cache::new(16);
+        let t = c.rd_begin(&[x]);
+        let mut tx = Tx::default();
+        tx.create(x, 16, 2);
+        tx.apply(&mut c);
+        c.mark_all_clean();
+        c.fill(y, vec![0; 16]);
+        assert!(!c.contains(x), "evicted");
+        assert!(!c.rd_end(x, t));
+
+        // Its token lost (tagged before the read): another node may
+        // change it.
+        let mut c = Cache::new(1 << 20);
+        let key = TokenKey::InodeObj { ino: 9 };
+        c.tag(x, key);
+        let t = c.rd_begin(&[x]);
+        c.drop_key(&key).unwrap();
+        assert!(!c.rd_end(x, t));
+
+        // Freed (a range), moved, or the whole cache dropped.
+        let mut c = Cache::new(1 << 20);
+        let t = c.rd_begin(&[x, y]);
+        c.forget_range(1, 8, 16);
+        assert!(c.rd_end(x, t), "not in the range");
+        assert!(!c.rd_end(y, t), "in the range");
+        let t = c.rd_begin(&[x]);
+        c.forget_range(1, 8, 16);
+        assert!(c.rd_end(x, t));
+        let t = c.rd_begin(&[x]);
+        c.rekey(Loc::new(1, 0), Loc::new(2, 0), 16);
+        assert!(!c.rd_end(x, t));
+        let t = c.rd_begin(&[x]);
+        c.drop_clean();
+        assert!(!c.rd_end(x, t));
+
+        // Two reads of one unit: only the one begun before the change is
+        // stale.
+        let mut c = Cache::new(1 << 20);
+        let t1 = c.rd_begin(&[x]);
+        c.forget(x);
+        let t2 = c.rd_begin(&[x]);
+        assert!(c.rd_end(x, t2));
+        assert!(!c.rd_end(x, t1));
+        assert_eq!(c.rd_running(), 0);
     }
 }

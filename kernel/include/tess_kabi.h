@@ -377,6 +377,21 @@
 #define TESS_IO_FLUSH_FILES 7
 
 /**
+ * [`tess_fs_read_end`]: the read was installed in the cache.
+ */
+#define TESS_READ_INSTALLED 0
+
+/**
+ * [`tess_fs_read_end`]: a unit it read changed while it ran; dropped.
+ */
+#define TESS_READ_STALE 1
+
+/**
+ * [`tess_fs_read_end`]: it failed and that is an I/O error.
+ */
+#define TESS_READ_FAILED 2
+
+/**
  * `chattr` flags in `tess_attr.flags` / `tess_setattr.flags`.
  */
 #define TESS_IFL_IMMUTABLE (1 << 2)
@@ -1441,6 +1456,39 @@ bool tess_fs_read_failed(struct tess_fs *f, uint32_t disk, uint64_t off, uint64_
  * `f` must be live; `data` readable for `len` bytes.
  */
 void tess_fs_fill(struct tess_fs *f, uint32_t disk, uint64_t off, const uint8_t *data, size_t len);
+
+/**
+ * Take the read at the head of the queue to run without the mount lock
+ * (`Fs::read_begin`, §8.1): false when the next I/O is not a read. Its
+ * result goes to [`tess_fs_read_end`] with `*id`, under the mount lock.
+ *
+ * # Safety
+ * `f` must be live; `out` and `id` writable. Called with the mount lock
+ * held.
+ */
+bool tess_fs_read_begin(struct tess_fs *f, struct tess_io *out, uint64_t *id);
+
+/**
+ * The read `id` of [`tess_fs_read_begin`] ended: `data` (`len` bytes)
+ * was read, or it failed on every copy (`data` null). Returns
+ * [`TESS_READ_INSTALLED`] (only then may its bytes rewrite a bad copy),
+ * [`TESS_READ_STALE`] or [`TESS_READ_FAILED`] (the caller reports an I/O
+ * error).
+ *
+ * # Safety
+ * `f` must be live; `data` null or readable for `len` bytes. Called with
+ * the mount lock held.
+ */
+int32_t tess_fs_read_end(struct tess_fs *f, uint64_t id, const uint8_t *data, size_t len);
+
+/**
+ * The read `id` of [`tess_fs_read_begin`] was not run (no memory for
+ * its buffer): forgotten, nothing installed.
+ *
+ * # Safety
+ * `f` must be live. Called with the mount lock held.
+ */
+void tess_fs_read_drop(struct tess_fs *f, uint64_t id);
 
 /**
  * An I/O request failed; the file system refuses further changes.

@@ -680,7 +680,8 @@ static int serve_lookup(struct tess_sb *s, u64 dir, const struct qstr *name,
 
 	if (err)
 		return err;
-	err = TESS_RUN(s, tess_fs_lookup(s->fs, dir, name->name, name->len, a));
+	err = TESS_RUN_RD(s, tess_fs_lookup(s->fs, dir, name->name, name->len,
+					    a));
 	tess_meta_end(s);
 	return err;
 }
@@ -695,8 +696,8 @@ static int serve_lookup_ino(struct tess_sb *s, u64 dir,
 	if (err)
 		return err;
 	memset(a, 0, sizeof(*a));
-	err = TESS_RUN(s, tess_fs_lookup_ino(s->fs, dir, name->name,
-					     name->len, &a->ino));
+	err = TESS_RUN_RD(s, tess_fs_lookup_ino(s->fs, dir, name->name,
+						name->len, &a->ino));
 	tess_meta_end(s);
 	return err;
 }

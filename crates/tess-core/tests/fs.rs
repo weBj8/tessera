@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use tess_core::fs::cache::Loc;
 use tess_core::fs::mkfs::{MkfsDisk, MkfsParams, mkfs};
 use tess_core::fs::{
-    BULK_MAP_BLOCKS, Fs, FsError, IoReq, MountDisk, NewInode, NewLink, Renamed, SetAttr,
+    BULK_MAP_BLOCKS, Fs, FsError, IoReq, MountDisk, NewInode, NewLink, ReadEnd, Renamed, SetAttr,
     rename_flags,
 };
 use tess_format::inode::{Ts, mode};
@@ -345,6 +345,124 @@ fn names(fs: &mut Fs, d: &mut Disks, dir: u64) -> BTreeSet<String> {
 fn sync(fs: &mut Fs, d: &mut Disks) {
     fs.sync().unwrap();
     d.pump(fs);
+}
+
+/// [`drive`] as the module runs an operation's reads without the mount
+/// lock (§8.1): every read at the head of the queue is taken first
+/// (`read_begin`), `between` runs (other operations meanwhile), then the
+/// reads end (`read_end`). Returns what the reads ended as, in order.
+fn drive_unlocked<R>(
+    fs: &mut Fs,
+    d: &mut Disks,
+    mut f: impl FnMut(&mut Fs) -> Result<R, FsError>,
+    mut between: impl FnMut(&mut Fs, &mut Disks),
+) -> (Result<R, FsError>, Vec<ReadEnd>) {
+    let mut ends = Vec::new();
+    for _ in 0..1000 {
+        let r = f(fs);
+        let mut running = Vec::new();
+        while let Some((id, req)) = fs.read_begin() {
+            let IoReq::Read { loc, len, alt } = req else {
+                panic!("read_begin gave a write");
+            };
+            running.push((id, d.read_any(loc, alt, len as usize)));
+        }
+        if !running.is_empty() {
+            between(fs, d);
+        }
+        for (id, data) in running {
+            ends.push(fs.read_end(id, Some(&data)));
+        }
+        d.pump(fs);
+        match r {
+            Err(FsError::Need) => continue,
+            r => return (r, ends),
+        }
+    }
+    panic!("operation never completed");
+}
+
+#[test]
+fn reads_without_the_mount_lock() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let mut want = BTreeSet::new();
+    for i in 0..600 {
+        let n = format!("f{i:04}");
+        create(&mut fs, &mut d, ROOT, &n, mode::S_IFREG | 0o644).unwrap();
+        want.insert(n);
+        if fs.needs_sync() {
+            sync(&mut fs, &mut d);
+        }
+    }
+    let f = create(&mut fs, &mut d, ROOT, "data", mode::S_IFREG | 0o644).unwrap();
+    let big: Vec<u8> = (0..3_000_000).map(|i| (i * 13 % 251) as u8).collect();
+    write_file(&mut fs, &mut d, f, &big);
+    sync(&mut fs, &mut d);
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    d.pump(&mut fs);
+
+    // A cold cache, every read taken off the queue and ended later
+    // (merged reads of neighbouring units included): same answers.
+    let mut fs = d.mount(id, 0);
+    let mut got = BTreeSet::new();
+    let mut pos = 0;
+    loop {
+        let (r, ends) = drive_unlocked(&mut fs, &mut d, |x| x.readdir(ROOT, pos, 50), |_, _| {});
+        let (v, end) = r.unwrap();
+        assert!(ends.iter().all(|e| *e == ReadEnd::Installed), "{ends:?}");
+        for e in &v {
+            got.insert(String::from_utf8(e.name.clone()).unwrap());
+            pos = e.next;
+        }
+        if end {
+            break;
+        }
+    }
+    want.insert("data".into());
+    assert_eq!(got, want);
+    let (a, _) = drive_unlocked(&mut fs, &mut d, |x| x.lookup(ROOT, b"f0599"), |_, _| {});
+    assert!(a.unwrap().is_some());
+    let (a, _) = drive_unlocked(&mut fs, &mut d, |x| x.getattr(f), |_, _| {});
+    assert_eq!(a.unwrap().size, big.len() as u64);
+    assert_eq!(read_file(&mut fs, &mut d, f), big);
+
+    // A file changed by another operation while its record is being
+    // read: the read is dropped, the operation reads it again and sees
+    // the change, not the older record it had read.
+    let g = drive(&mut fs, &mut d, |x| x.lookup(ROOT, b"f0007"))
+        .unwrap()
+        .unwrap()
+        .ino;
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    d.pump(&mut fs);
+    let mut fs = d.mount(id, 0);
+    // The inode file's map cached (a record far from g's), so g's record
+    // unit is the read the getattr below takes.
+    drive(&mut fs, &mut d, |x| x.getattr(f)).unwrap();
+    let mut changed = false;
+    let (a, ends) = drive_unlocked(
+        &mut fs,
+        &mut d,
+        |x| x.getattr(g),
+        |x, d| {
+            if !changed {
+                changed = true;
+                let s = SetAttr {
+                    mode: Some(mode::S_IFREG | 0o600),
+                    ..SetAttr::default()
+                };
+                drive(x, d, |y| y.setattr(g, s, now())).unwrap();
+                sync(x, d);
+            }
+        },
+    );
+    assert!(changed);
+    assert!(ends.contains(&ReadEnd::Stale), "{ends:?}");
+    assert_eq!(a.unwrap().mode, mode::S_IFREG | 0o600);
+    assert_eq!(fs.read_end(12345, None), ReadEnd::Stale, "unknown id");
+    fs.read_drop(12345);
 }
 
 #[test]

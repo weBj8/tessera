@@ -27,6 +27,39 @@ pub use super::dir::DirEntryOut;
 /// Offset of descriptor slot B within the 1 MiB descriptor area (§7.2).
 pub const DESC_SLOT_B: u64 = 512 * 1024;
 
+/// How queued reads fill the cache.
+#[derive(Debug, Default)]
+struct ReadQueue {
+    /// Reads merged by `queue_reads`: start and the lengths of the units
+    /// they cover, split again by `fill`.
+    merged: alloc::collections::BTreeMap<Loc, Vec<u32>>,
+    /// Reads of one copy of a unit (`Cache::retry_copy`): copy → unit.
+    redirect: alloc::collections::BTreeMap<Loc, Loc>,
+    /// Reads running without the mount lock ([`Fs::read_begin`]), by id.
+    reading: alloc::collections::BTreeMap<u64, Reading>,
+    /// The last id given.
+    next: u64,
+}
+
+/// A read taken by [`Fs::read_begin`]: the unit it fills (`unit`, the
+/// first of `parts` units next to each other), where it reads (`read`: a
+/// copy of `unit` when one copy alone is read), and its start time.
+#[derive(Debug)]
+struct Reading {
+    unit: Loc,
+    read: Loc,
+    parts: Vec<u32>,
+    start: u64,
+}
+
+/// How a read run without the mount lock ended ([`Fs::read_end`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadEnd {
+    Installed,
+    Stale,
+    Failed,
+}
+
 /// I/O requested by the core. Execute strictly in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IoReq {
@@ -277,11 +310,9 @@ pub struct Fs {
     /// Other slots' list blocks were dropped from the cache for the
     /// repair scope being loaded (kept across its `Need` retries).
     pub(super) miss_forgot: bool,
-    /// Reads merged by `queue_reads`: start and the lengths of the units
-    /// they cover, split again by `fill`.
-    merged: alloc::collections::BTreeMap<Loc, Vec<u32>>,
-    /// Reads of one copy of a unit (`Cache::retry_copy`): copy → unit.
-    redirect: alloc::collections::BTreeMap<Loc, Loc>,
+    /// How queued reads fill the cache. Boxed: `Fs` is built on the
+    /// kernel stack.
+    rq: alloc::boxed::Box<ReadQueue>,
     /// Results of a check in progress, kept across its `Need` retries.
     /// Boxed: `Fs` is built on the kernel stack.
     pub(super) fsck_memo: Option<alloc::boxed::Box<super::fsck::Memo>>,
@@ -433,8 +464,7 @@ impl Fs {
             free_counted: None,
             heals: 0,
             intent: alloc::boxed::Box::default(),
-            merged: alloc::collections::BTreeMap::new(),
-            redirect: alloc::collections::BTreeMap::new(),
+            rq: alloc::boxed::Box::default(),
             fsck_memo: None,
             any_member: false,
             failed: false,
@@ -530,8 +560,8 @@ impl Fs {
     }
 
     pub fn fill(&mut self, loc: Loc, data: Vec<u8>) {
-        let loc = self.redirect.remove(&loc).unwrap_or(loc);
-        let Some(parts) = self.merged.remove(&loc) else {
+        let loc = self.rq.redirect.remove(&loc).unwrap_or(loc);
+        let Some(parts) = self.rq.merged.remove(&loc) else {
             self.cache.fill(loc, data);
             return;
         };
@@ -551,17 +581,120 @@ impl Fs {
     /// returned; the quorum of the others decides. Anything else: `false`,
     /// an I/O error ([`Fs::io_error`]).
     pub fn read_failed(&mut self, loc: Loc, len: u64) -> bool {
-        let desc_slot = self.disks.iter().any(|d| {
-            d.index == loc.disk
-                && d.data_start != 0
-                && (loc.off == d.data_start || loc.off == d.data_start + DESC_SLOT_B)
-        });
-        if !desc_slot || len != DESC_BLOCK_SIZE as u64 || self.merged.contains_key(&loc) {
+        if !self.is_desc_slot(loc, len) || self.rq.merged.contains_key(&loc) {
             return false;
         }
-        let loc = self.redirect.remove(&loc).unwrap_or(loc);
+        let loc = self.rq.redirect.remove(&loc).unwrap_or(loc);
         self.cache.fill(loc, alloc::vec![0; DESC_BLOCK_SIZE]);
         true
+    }
+
+    fn is_desc_slot(&self, loc: Loc, len: u64) -> bool {
+        len == DESC_BLOCK_SIZE as u64
+            && self.disks.iter().any(|d| {
+                d.index == loc.disk
+                    && d.data_start != 0
+                    && (loc.off == d.data_start || loc.off == d.data_start + DESC_SLOT_B)
+            })
+    }
+
+    /// Take the read at the head of the queue to run without the mount
+    /// lock (§8.1): its id, then [`Fs::read_end`] with what it read. None
+    /// when the next I/O is not a read (the queue keeps its order).
+    ///
+    /// The read carries how to split it into units, so reads queued by
+    /// other operations meanwhile don't mix with it, and it is installed
+    /// only if none of its units changed while it ran ([`Cache::rd_begin`]):
+    /// a unit written here and then written home and evicted, or dropped
+    /// with its token and changed by another node, would otherwise come
+    /// back older than it is.
+    pub fn read_begin(&mut self) -> Option<(u64, IoReq)> {
+        if !matches!(self.queue.front(), Some(IoReq::Read { .. })) {
+            return None;
+        }
+        let req = self.queue.pop_front()?;
+        let IoReq::Read { loc, len, alt } = req else {
+            return None;
+        };
+        self.queued_reads = self.queued_reads.saturating_sub(u64::from(len));
+        let unit = self.rq.redirect.remove(&loc).unwrap_or(loc);
+        let parts = self
+            .rq
+            .merged
+            .remove(&unit)
+            .unwrap_or_else(|| alloc::vec![len]);
+        let mut locs = Vec::with_capacity(parts.len());
+        let mut at = 0u64;
+        for p in &parts {
+            locs.push(Loc::new(unit.disk, unit.off + at));
+            at += u64::from(*p);
+        }
+        let start = self.cache.rd_begin(&locs);
+        self.rq.next += 1;
+        let id = self.rq.next;
+        self.rq.reading.insert(
+            id,
+            Reading {
+                unit,
+                read: loc,
+                parts,
+                start,
+            },
+        );
+        Some((id, IoReq::Read { loc, len, alt }))
+    }
+
+    /// The read `id` ([`Fs::read_begin`]) was not run (no memory for its
+    /// buffer): forgotten, nothing installed.
+    pub fn read_drop(&mut self, id: u64) {
+        let Some(r) = self.rq.reading.remove(&id) else {
+            return;
+        };
+        let mut at = 0u64;
+        for p in &r.parts {
+            self.cache
+                .rd_end(Loc::new(r.unit.disk, r.unit.off + at), r.start);
+            at += u64::from(*p);
+        }
+    }
+
+    /// The read `id` ([`Fs::read_begin`]) ended with `data` (`None`: it
+    /// failed on every copy). Returns whether it was installed whole
+    /// (`Installed`; only then may its bytes rewrite a bad copy), dropped
+    /// because a unit changed meanwhile (`Stale`: the operation reads it
+    /// again), or failed (`Failed`: an I/O error, except a descriptor copy,
+    /// which is just missing as in [`Fs::read_failed`]).
+    pub fn read_end(&mut self, id: u64, data: Option<&[u8]>) -> ReadEnd {
+        let Some(r) = self.rq.reading.remove(&id) else {
+            return ReadEnd::Stale;
+        };
+        let mut all = true;
+        let mut at = 0u64;
+        for p in &r.parts {
+            let l = Loc::new(r.unit.disk, r.unit.off + at);
+            let current = self.cache.rd_end(l, r.start);
+            all &= current;
+            if current && let Some(d) = data {
+                let b = usize::try_from(at)
+                    .ok()
+                    .and_then(|a| d.get(a..a.checked_add(*p as usize)?));
+                match b {
+                    Some(b) => self.cache.fill(l, b.to_vec()),
+                    None => all = false,
+                }
+            }
+            at += u64::from(*p);
+        }
+        match data {
+            Some(_) if all => ReadEnd::Installed,
+            Some(_) => ReadEnd::Stale,
+            None if !all => ReadEnd::Stale,
+            None if r.parts.len() == 1 && self.is_desc_slot(r.read, at) => {
+                self.cache.fill(r.unit, alloc::vec![0; DESC_BLOCK_SIZE]);
+                ReadEnd::Installed
+            }
+            None => ReadEnd::Failed,
+        }
     }
 
     /// An I/O failed: refuse further changes. Changes not yet
@@ -623,9 +756,9 @@ impl Fs {
             // One copy alone: after another failed its check.
             if let Some(c) = self.cache.retry_source(loc) {
                 if c != loc {
-                    self.redirect.insert(c, loc);
+                    self.rq.redirect.insert(c, loc);
                 }
-                self.merged.remove(&c);
+                self.rq.merged.remove(&c);
                 self.queued_reads += u64::from(len);
                 self.queue.push_back(IoReq::Read {
                     loc: c,
@@ -658,9 +791,9 @@ impl Fs {
     fn push_read(&mut self, (loc, alt, total, parts): (Loc, Alts, u64, Vec<u32>)) {
         let len = u32::try_from(total).unwrap_or(u32::MAX);
         if parts.len() > 1 {
-            self.merged.insert(loc, parts);
+            self.rq.merged.insert(loc, parts);
         } else {
-            self.merged.remove(&loc);
+            self.rq.merged.remove(&loc);
         }
         self.queued_reads += u64::from(len);
         self.queue.push_back(IoReq::Read { loc, len, alt });
