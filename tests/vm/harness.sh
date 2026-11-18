@@ -556,6 +556,31 @@ vfsx_build() {
 	vm "$1" "gcc -O2 -Wall -o /root/vfsx /root/vfsx.c"
 }
 
+# dio_check MOUNT: O_DIRECT data on the file system mounted at MOUNT on
+# every VM (§11.6): written by one node with mixed sizes and 16 in flight
+# (whole new blocks, partial blocks, runs next to each other on disk),
+# verified by another with O_DIRECT reads, read alike buffered and direct
+# by a third, rewritten in place at random and verified again; a read
+# across an EOF that is not a whole sector returns exactly the file.
+dio_check() {
+	local m=$1 a=${VMS[0]} b=${VMS[1]} c=${VMS[-1]}
+	local job="--name=dio --filename=$m/dio.chk --direct=1 --ioengine=libaio --iodepth=16 --size=192M --verify=crc32c --verify_fatal=1"
+	log "O_DIRECT: written on $a (4 KiB-2 MiB, 16 in flight), verified on $b"
+	vm "$a" "fio $job --rw=write --bsrange=4k-2m --do_verify=0 --randseed=7 >/root/dio-w.log 2>&1 || { tail -20 /root/dio-w.log; exit 1; }"
+	vm "$b" "fio $job --rw=write --bsrange=4k-2m --verify_only --randseed=7 >/root/dio-v.log 2>&1 || { tail -20 /root/dio-v.log; exit 1; }"
+	log "O_DIRECT and buffered reads of it agree on $c"
+	[ "$(vm "$c" "echo 3 >/proc/sys/vm/drop_caches; sha256sum <$m/dio.chk")" = \
+		"$(vm "$c" "dd if=$m/dio.chk iflag=direct bs=1M status=none | sha256sum")" ]
+	log "O_DIRECT random rewrites in place on $b, verified on $a"
+	vm "$b" "fio $job --rw=randwrite --bsrange=4k-256k --do_verify=0 --randseed=9 >/root/dio-w2.log 2>&1 || { tail -20 /root/dio-w2.log; exit 1; }"
+	vm "$a" "fio $job --rw=randwrite --bsrange=4k-256k --verify_only --randseed=9 >/root/dio-v2.log 2>&1 || { tail -20 /root/dio-v2.log; exit 1; }"
+	log "O_DIRECT read across an EOF inside a sector"
+	vm "$a" "head -c 1000001 /dev/urandom >$m/dio.tail && sync -f $m"
+	[ "$(vm "$b" "dd if=$m/dio.tail iflag=direct bs=1M status=none | sha256sum")" = \
+		"$(vm "$a" "sha256sum <$m/dio.tail")" ]
+	vm "$a" "rm -f $m/dio.chk $m/dio.tail"
+}
+
 cluster() {
 	local v i=1 m=/mnt/fs3 sha want t
 	fs3_up ${#VMS[@]}
@@ -873,6 +898,7 @@ sys.exit(1)' $m/outside $m/proj/outside && rm $m/outside"
 	[ "$(same ls $m/shared | wc -l)" -eq $((want / 2)) ]
 	[ "$(same tree $m/ns)" = "$(cat "$LOGS/cluster.tree")" ]
 	same cat $m/log >/dev/null
+	dio_check $m
 	for v in "${VMS[@]}"; do
 		vm "$v" "df $m; umount $m"
 	done
@@ -1638,6 +1664,7 @@ copies() {
 			{ log "FAIL: $v reads other data after losing x9"; return 1; }
 		vm "$v" "cat $m/one >/dev/null"
 	done
+	dio_check $m
 	log "replica compare: the copies agree; a copy corrupted behind tessera's back is found and repaired"
 	vm "${VMS[0]}" "sync -f $m && tess fs scrub fs5" | tee "$LOGS/copies.scrub"
 	grep -q ' 0.0 B unreadable, 0.0 B differing' "$LOGS/copies.scrub"
