@@ -19,8 +19,14 @@
 # run with the write cache (§8.6) at BENCH_WRITE_CACHE (64K; 0: off), as
 # CephFS's BlueStore defers small writes through its own log by default.
 # BENCH_TESTS (all) runs only the listed groups of tests (comma-separated:
-# seq rand meta meta-shared shared-file; meta-shared and shared-file are
-# three-node only), for a short run of a few rows.
+# seq rand dio meta meta-shared shared-file jobs; meta-shared and
+# shared-file are three-node only, jobs tessera three-node only), for a
+# short run of a few rows. seq also gives the kernel CPU time per GiB of
+# the one-node sequential write and read (system, irq and softirq time of
+# the VM: what the file system spends besides the copy into user memory).
+# dio: O_DIRECT, 16 I/Os in flight (libaio), 1 MiB sequential and 4 KiB
+# random. jobs: the background block copy jobs (§12.7): replicate (one
+# copy of every block of $SIZE added, tess3), scrub and repair (tess3c2).
 # BENCH_REPEAT (3) rounds, each running every case once: the table shows
 # each test's median (results.txt has every run), as one run on these VMs
 # can be half or twice another (the host's ZFS pool behind every disk,
@@ -44,7 +50,7 @@ SECS=${BENCH_TIME:-30}
 FILES=${BENCH_FILES:-5000}
 WRITE_CACHE=${BENCH_WRITE_CACHE:-64K}
 REPEAT=${BENCH_REPEAT:-3}
-TESTS=${BENCH_TESTS:-seq,rand,meta,meta-shared,shared-file}
+TESTS=${BENCH_TESTS:-seq,rand,dio,meta,meta-shared,shared-file,jobs}
 M=/mnt/bench
 
 log() { echo "== $*" >&2; }
@@ -147,6 +153,60 @@ io = sum(x["read"]["iops"] + x["write"]["iops"] for x in j)
 print(f"{bw:.1f} {io:.0f}")'
 }
 
+# cpu_ms VM: kernel CPU time of VM so far (system + irq + softirq, all
+# CPUs), in ms.
+cpu_ms() {
+	vm "$1" "awk '/^cpu / { print (\$4 + \$7 + \$8) * 10 }' /proc/stat"
+}
+
+# per_gib MS0 MS1: kernel ms per GiB of $SIZE between two cpu_ms readings.
+per_gib() {
+	awk -v a="$1" -v b="$2" -v s="$SIZE" 'BEGIN {
+		n = s + 0; u = substr(s, length(s));
+		g = (u == "G") ? n : (u == "M") ? n / 1024 : (u == "T") ? n * 1024 : n / 2^30;
+		printf "%.0f", (b - a) / g }'
+}
+
+# dio_tests CASE RUN: O_DIRECT rows of CASE, RUN FN NAME ARGS running a
+# fio job (one VM, or every VM at once and summed).
+dio_tests() {
+	local c=$1 run=$2 r
+	log "$c: O_DIRECT sequential write, 1 MiB, 16 in flight"
+	r=$($run dwrite --rw=write --bs=1M)
+	result "$c" dio-write "${r% *}" MiB/s
+	drop_caches "${VMS[@]}"
+	log "$c: O_DIRECT sequential read, 1 MiB, 16 in flight"
+	r=$($run dread --rw=read --bs=1M)
+	result "$c" dio-read "${r% *}" MiB/s
+	log "$c: O_DIRECT random 4 KiB reads, 16 in flight, ${SECS} s"
+	r=$($run drandread --rw=randread --bs=4k --time_based --runtime="$SECS")
+	result "$c" dio-randread-4k "${r#* }" IOPS
+	log "$c: O_DIRECT random 4 KiB writes, 16 in flight, ${SECS} s"
+	r=$($run drandwrite --rw=randwrite --bs=4k --time_based --runtime="$SECS")
+	result "$c" dio-randwrite-4k "${r#* }" IOPS
+}
+
+DIO_ARGS="--direct=1 --ioengine=libaio --iodepth=16 --size=$SIZE"
+# One VM: dio_one NAME ARGS (the file $M/dio).
+dio_one() {
+	local name=$1
+	shift
+	fio_run "${VMS[0]}" "$name" --filename=$M/dio $DIO_ARGS "$@"
+}
+# Every VM at once, each its own file: p_dio VM I NAME ARGS.
+p_dio() {
+	local v=$1 i=$2 name=$3
+	shift 3
+	fio_run "$v" "$name" --filename=$M/dio.$i $DIO_ARGS "$@"
+}
+dio_all() {
+	local name=$1 out
+	shift
+	out=$(parallel_args p_dio "$name" "$@")
+	log "  per node: $(echo "$out" | awk '{printf "%s/%s ", $1, $2}')"
+	echo "$out" | awk '{ b += $1; i += $2 } END { printf "%.1f %.0f\n", b, i }'
+}
+
 # meta VM DIR [N [PREFIX]]: create, stat (cold cache) and unlink N
 # (FILES) files PREFIX* in DIR; prints "creates/s stats/s unlinks/s".
 META_PY='
@@ -178,16 +238,23 @@ meta() {
 # Single-node tests on VM, file system mounted on $M. Case name $1.
 single_node() {
 	local c=$1 v=${VMS[0]} r
+	local t0 t1
 	if want seq || want rand; then
 		log "$c: sequential write, $SIZE in 1 MiB writes, fsync at the end"
+		t0=$(cpu_ms "$v")
 		r=$(fio_run "$v" seqwrite --filename=$M/seq --rw=write --bs=1M --size="$SIZE" --end_fsync=1)
+		t1=$(cpu_ms "$v")
 		! want seq || result "$c" seq-write "${r% *}" MiB/s
+		! want seq || result "$c" seq-write-cpu "$(per_gib "$t0" "$t1")" ms/GiB
 	fi
 	if want seq; then
 		drop_caches "$v"
 		log "$c: sequential read, cold cache"
+		t0=$(cpu_ms "$v")
 		r=$(fio_run "$v" seqread --filename=$M/seq --rw=read --bs=1M --size="$SIZE")
+		t1=$(cpu_ms "$v")
 		result "$c" seq-read "${r% *}" MiB/s
+		result "$c" seq-read-cpu "$(per_gib "$t0" "$t1")" ms/GiB
 	fi
 	if want rand; then
 		drop_caches "$v"
@@ -201,6 +268,10 @@ single_node() {
 		result "$c" rand-write-4k "${r#* }" IOPS
 	fi
 	vm "$v" "rm -f $M/seq"
+	if want dio; then
+		dio_tests "$c" dio_one
+		vm "$v" "rm -f $M/dio"
+	fi
 	if want meta; then
 		log "$c: metadata, $FILES files in one directory"
 		r=$(meta "$v" "$M/meta")
@@ -244,6 +315,19 @@ parallel() {
 	tmp=$(mktemp -d)
 	for i in "${!VMS[@]}"; do
 		"$@" "${VMS[i]}" "$i" >"$tmp/$i" &
+	done
+	wait
+	cat "$tmp"/*
+	rm -rf "$tmp"
+}
+
+# parallel_args FN ARGS...: as parallel, FN VM I ARGS.
+parallel_args() {
+	local fn=$1 tmp i
+	shift
+	tmp=$(mktemp -d)
+	for i in "${!VMS[@]}"; do
+		"$fn" "${VMS[i]}" "$i" "$@" >"$tmp/$i" &
 	done
 	wait
 	cat "$tmp"/*
@@ -319,6 +403,10 @@ multi_node() {
 		result $c rand-write-4k "$r" IOPS
 	fi
 	vm "${VMS[0]}" "rm -f $M/seq.*"
+	if want dio; then
+		dio_tests "$c" dio_all
+		vm "${VMS[0]}" "rm -f $M/dio.*"
+	fi
 	if want meta; then
 		log "$c: metadata, each node in its own directory"
 		r=$(pmeta p_meta_private)
@@ -367,10 +455,37 @@ tess_multi() {
 		vm "$i" "tess fs mount fsb $M >/dev/null"
 	done
 	multi_node "$case"
-	[ "$copies" -lt 2 ] || ! want seq || copies_jobs "$case"
+	if want jobs; then
+		if [ "$copies" -lt 2 ]; then
+			replicate_job "$case"
+		else
+			copies_jobs "$case"
+		fi
+	fi
 	for i in "${VMS[@]}"; do
 		vm "$i" "umount $M"
 	done
+}
+
+# job_mib OUT: MiB per second of a job's output (`job N: ..., B blocks
+# moved` lines of 64 KiB blocks, then "secs S").
+job_mib() {
+	awk '/blocks moved/ { for (i = 1; i <= NF; i++) if ($(i + 1) == "blocks") n = $i }
+		/^secs / { s = $2 } END { printf "%.0f", n * 64 / 1024 / s }' <<<"$1"
+}
+
+# replicate_job CASE: one copy of every block of $SIZE of data added (the
+# file system made with one copy of each, up to three): `tess fs
+# set-copies 2` runs a replicate job (GPFS mmrestripefs -R), MiB of copies
+# written per second.
+replicate_job() {
+	local c=$1 out
+	vm "${VMS[0]}" "rm -rf $M/*; mkdir -p $M/jobs"
+	fio_run "${VMS[0]}" jobs --filename=$M/jobs/data --rw=write --bs=1M --size="$SIZE" --end_fsync=1 >/dev/null
+	log "$c: replicate: a second copy of every block of $SIZE"
+	out=$(vm "${VMS[0]}" "s=\$(date +%s.%N); tess fs set-copies fsb 2; echo secs \$(echo \"\$(date +%s.%N) - \$s\" | bc)")
+	result "$c" replicate "$(job_mib "$out")" MiB/s
+	vm "${VMS[0]}" "tess fs set-copies fsb 1 >/dev/null; rm -rf $M/jobs"
 }
 
 # copies_jobs CASE: the background work of block copies (§12.7). scrub:
