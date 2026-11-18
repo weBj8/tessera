@@ -421,5 +421,5 @@ it runs.
 ## Commits
 
 Small commits using Conventional Commits (`type(scope): summary`) with what
-changed and why in the body. `master` is the only branch; push after each
-milestone.
+changed and why in the body. History on `master` is linear: a branch lands
+by rebasing onto `master` (no merge commits); push after each milestone.
