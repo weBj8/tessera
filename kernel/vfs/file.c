@@ -21,9 +21,11 @@
 #include <linux/highmem.h>
 #include <linux/mm.h>
 #include <linux/pagemap.h>
+#include <linux/sched/mm.h>
 #include <linux/folio_batch.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/vmalloc.h>
 #include <linux/writeback.h>
 
 #include "../tessera.h"
@@ -154,6 +156,48 @@ static int tess_read_page(struct inode *inode, struct folio *folio)
 #define TESS_BATCH 32
 
 /*
+ * The bytes of folios f[0..n) (`len`, contiguous in the file) as one
+ * kernel range, for I/O straight to and from the page cache (§11.4): a
+ * folio's own address when it is the only one, else its pages mapped
+ * (*np of them, for folios_unmap). NULL when they can't be mapped; the
+ * caller copies through a buffer then.
+ */
+static void *folios_map(struct folio *const *f, int n, size_t len, u32 *np)
+{
+	struct page **pages;
+	unsigned int nofs;
+	u32 i, j, k = 0;
+	void *va;
+
+	*np = 0;
+	if (n == 1 && !folio_test_highmem(f[0]))
+		return folio_address(f[0]);
+	if (len & ~PAGE_MASK)
+		return NULL;
+	pages = kmalloc_array(len >> PAGE_SHIFT, sizeof(*pages),
+			      GFP_NOFS | __GFP_NOWARN);
+	if (!pages)
+		return NULL;
+	for (i = 0; i < n; i++)
+		for (j = 0; j < folio_nr_pages(f[i]) && k < len >> PAGE_SHIFT; j++)
+			pages[k++] = folio_page(f[i], j);
+	/* Writeback and reads hold folios: reclaim must not come back. */
+	nofs = memalloc_nofs_save();
+	va = k == len >> PAGE_SHIFT ? vm_map_ram(pages, k, NUMA_NO_NODE) : NULL;
+	memalloc_nofs_restore(nofs);
+	kfree(pages);
+	if (va)
+		*np = k;
+	return va;
+}
+
+static void folios_unmap(void *va, u32 np)
+{
+	if (np)
+		vm_unmap_ram(va, np);
+}
+
+/*
  * Read `n` folios that are contiguous in the file and lie in one file
  * system block with one disk read through `buf`, then end the
  * reads. The block was mapped once by the caller (`l->disk` 0: a hole).
@@ -164,21 +208,27 @@ static void read_batch(struct inode *inode, struct folio **f, int n,
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 	loff_t size = i_size_read(inode), pos = folio_pos(f[0]);
 	size_t len = 0, done = 0;
+	void *va = NULL;
+	u32 np = 0;
 	int i, err = 0;
 
 	for (i = 0; i < n; i++)
 		len += folio_size(f[i]);
 	if (l->disk) {
 		tess_piece_wait_block(inode, pos / s->block_size);
-		err = tess_loc_rw(s, l, buf, len, false);
+		/* Straight into the folios (locked, not uptodate: nobody
+		 * else writes them), not through `buf`. */
+		va = folios_map(f, n, len, &np);
+		err = tess_loc_rw(s, l, va ?: buf, len, false);
+		folios_unmap(va, np);
 	}
 	for (i = 0; i < n; i++) {
 		size_t fl = folio_size(f[i]);
 
 		if (!err) {
-			if (l->disk)
+			if (l->disk && !va)
 				memcpy_to_folio(f[i], 0, buf + done, fl);
-			else
+			else if (!l->disk)
 				folio_zero_range(f[i], 0, fl);
 			if (pos + done + fl > size)
 				folio_zero_segment(f[i],
@@ -354,28 +404,13 @@ static int write_batch(struct inode *inode, struct folio **f, int n, void *buf)
 	u64 bs = s->block_size;
 	bool whole, unwritten = false;
 	struct tess_loc l;
-	size_t len = 0;
-	u32 ep;
+	size_t len = 0, at;
+	void *va = NULL, *data;
+	u32 ep, np = 0;
 	int i, err;
 
-	for (i = 0; i < n; i++) {
-		size_t fl = folio_size(f[i]);
-
-		memcpy_from_folio(buf + len, f[i], 0, fl);
-		/*
-		 * Bytes past EOF go out as zeroes: zeroed in the copy, never
-		 * in the folio. It is not locked during writeback, and a write
-		 * extending the file may have put its data there already
-		 * (and moves i_size after this read of it; the folio is
-		 * dirty again then and goes out once more).
-		 */
-		if (pos + len + fl > size) {
-			size_t z = max_t(loff_t, size - pos - len, 0);
-
-			memset(buf + len + z, 0, fl - z);
-		}
-		len += fl;
-	}
+	for (i = 0; i < n; i++)
+		len += folio_size(f[i]);
 	/*
 	 * Whole blocks only. A batch that ends at EOF inside the block must
 	 * not leave it unwritten: the file may grow meanwhile, and another
@@ -390,12 +425,42 @@ static int write_batch(struct inode *inode, struct folio **f, int n, void *buf)
 			   &l, &unwritten, &ep);
 	if (!err) {
 		tess_piece_wait_block(inode, pos / bs);
+		/*
+		 * Straight from the folios when every copy is on a local disk
+		 * and nothing is past EOF (§11.4): a folio changed while it is
+		 * written is dirty again and goes out once more. An NSD write
+		 * takes its CRC before it copies the bytes, so they must not
+		 * change: those go through `buf`.
+		 */
+		if (pos + len <= size && tess_loc_local(s, &l))
+			va = folios_map(f, n, len, &np);
+		for (i = 0, at = 0; !va && i < n; i++) {
+			size_t fl = folio_size(f[i]);
+
+			memcpy_from_folio(buf + at, f[i], 0, fl);
+			/*
+			 * Bytes past EOF go out as zeroes: zeroed in the copy,
+			 * never in the folio. It is not locked during
+			 * writeback, and a write extending the file may have
+			 * put its data there already (and moves i_size after
+			 * this read of it; the folio is dirty again then and
+			 * goes out once more).
+			 */
+			if (pos + at + fl > size) {
+				size_t z = max_t(loff_t, size - pos - at, 0);
+
+				memset(buf + at + z, 0, fl - z);
+			}
+			at += fl;
+		}
+		data = va ?: buf;
 		if (whole && unwritten) {
-			err = tess_loc_write_unwritten(s, &l, buf, len);
+			err = tess_loc_write_unwritten(s, &l, data, len);
 		} else {
 			atomic64_inc(&TESS_I(inode)->fdata_seq);
-			err = tess_loc_rw(s, &l, buf, len, true);
+			err = tess_loc_rw(s, &l, data, len, true);
 		}
+		folios_unmap(va, np);
 		tess_wr_end(s, ep);
 	}
 	if (!err && whole && unwritten) {
@@ -637,6 +702,29 @@ void tess_ioend_work(struct work_struct *w)
 	}
 }
 
+/*
+ * The folios of blocks idx..idx+k-1 of group `g`, written as one run,
+ * mapped as one range (folios_map); NULL if they can't be.
+ */
+static void *run_map(struct tess_wb_group *g, int idx, int k, u64 bs, u32 *np)
+{
+	struct folio **f;
+	int i, j, n = 0;
+	void *va;
+
+	if (k == 1)
+		return folios_map(g->works[idx]->f, g->works[idx]->n, bs, np);
+	f = kmalloc_array(k * TESS_BATCH, sizeof(*f), GFP_NOFS | __GFP_NOWARN);
+	if (!f)
+		return NULL;
+	for (j = 0; j < k; j++)
+		for (i = 0; i < g->works[idx + j]->n; i++)
+			f[n++] = g->works[idx + j]->f[i];
+	va = folios_map(f, n, k * bs, np);
+	kfree(f);
+	return va;
+}
+
 static void tess_wb_work_fn(struct work_struct *w)
 {
 	struct tess_wb_work *ww = container_of(w, struct tess_wb_work, work);
@@ -652,15 +740,24 @@ static void tess_wb_work_fn(struct work_struct *w)
 		size_t len = 0;
 		void *rbuf = buf;
 
-		/* A run of blocks: one buffer, one write. */
-		if (k > 1) {
+		void *va = NULL;
+		u32 np = 0;
+
+		/*
+		 * A run of blocks, one write: straight from its folios when
+		 * every copy is local (as write_batch), else through one
+		 * buffer.
+		 */
+		if (tess_loc_local(s, &ww->loc))
+			va = run_map(g, ww->idx, k, s->block_size, &np);
+		if (!va && k > 1) {
 			rbuf = kvmalloc(k * s->block_size, GFP_NOFS);
 			if (!rbuf) {
 				k = 1;	/* each block of the run alone, below */
 				rbuf = buf;
 			}
 		}
-		if (!rbuf) {
+		if (!va && !rbuf) {
 			err = -ENOMEM;
 		} else {
 			bool all_unw = true;
@@ -672,18 +769,22 @@ static void tess_wb_work_fn(struct work_struct *w)
 					all_unw = false;
 				tess_piece_wait_block(inode, g->first + ww->idx + j);
 				for (i = 0; i < x->n; i++) {
-					memcpy_from_folio(rbuf + len, x->f[i], 0,
-							  folio_size(x->f[i]));
+					if (!va)
+						memcpy_from_folio(rbuf + len, x->f[i], 0,
+								  folio_size(x->f[i]));
 					len += folio_size(x->f[i]);
 				}
 			}
 			if (all_unw && !g->meta) {
-				err = tess_loc_write_unwritten(s, &ww->loc, rbuf, len);
+				err = tess_loc_write_unwritten(s, &ww->loc,
+							       va ?: rbuf, len);
 			} else {
 				atomic64_inc(&TESS_I(inode)->fdata_seq);
-				err = tess_loc_rw(s, &ww->loc, rbuf, len, true);
+				err = tess_loc_rw(s, &ww->loc, va ?: rbuf, len,
+						  true);
 			}
 		}
+		folios_unmap(va, np);
 		if (rbuf && rbuf != buf)
 			kvfree(rbuf);
 		tess_buf_put(s, buf);
@@ -1226,12 +1327,148 @@ static void range_put_bytes(struct inode *inode, u32 mode, u64 start, u64 end)
 
 /* Alignment of direct I/O offsets, lengths and buffers. */
 #define TESS_DIO_ALIGN 512
+/* Bytes of user memory a direct I/O maps and has in flight at once. */
+#define TESS_DIO_CHUNK (4 << 20)
+#define TESS_DIO_PAGES (TESS_DIO_CHUNK / PAGE_SIZE + 1)
+/* The block pieces of a chunk, at most (it is cut to TESS_DIO_RW - 1
+ * blocks, so a chunk not starting on a block boundary fits too). */
+#define TESS_DIO_RW 66
+
+/* A chunk of a direct I/O: its pages, mapped, and its I/Os; the new
+ * blocks it writes whole, unwritten until written (§11.6). */
+struct tess_dio_chunk {
+	struct page *pages[TESS_DIO_PAGES];
+	u32 ep[TESS_DIO_RW];
+	struct tess_rw rw[TESS_DIO_RW];
+	struct tess_loc uw[TESS_DIO_RW];
+	u32 n_uw;
+};
 
 /*
- * Direct I/O (O_DIRECT): bypasses the page cache, one file system block at
- * a time through a bounce buffer. Cached pages of the range are written
- * back first (and dropped after a write), so buffered and direct I/O stay
- * coherent. Called with the range token and the inode lock held.
+ * Up to TESS_DIO_CHUNK bytes of a direct I/O straight between the user's
+ * pages and the disks (GPFS: direct I/O bypasses the pagepool): the
+ * pages are pinned and mapped in one kernel range, each block piece is
+ * mapped, and the pieces go at once (tess_rw_many), pieces next to each
+ * other on disk as one I/O. `max` bytes at most; returns the bytes done,
+ * 0 when the user memory can't be taken this way (the caller copies).
+ */
+static ssize_t dio_chunk(struct inode *inode, struct iov_iter *it, loff_t pos,
+			 size_t max, bool write, struct tess_dio_chunk *c)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	u64 bs = s->block_size;
+	struct page **pages = c->pages;
+	size_t off0 = 0, at = 0;
+	ssize_t got;
+	bool pin = iov_iter_extract_will_pin(it);
+	u32 np, nr = 0, ne = 0, i;
+	void *va;
+	int err = 0;
+
+	c->n_uw = 0;
+	max = min_t(size_t, max, min_t(u64, TESS_DIO_CHUNK, (TESS_DIO_RW - 1) * bs));
+	got = iov_iter_extract_pages(it, &pages, max, TESS_DIO_PAGES, 0, &off0);
+	if (got <= 0)
+		return got;
+	np = DIV_ROUND_UP(off0 + got, PAGE_SIZE);
+	va = NULL;
+	if (!(got & (TESS_DIO_ALIGN - 1))) {
+		/* The range token is held: reclaim must not come back. */
+		unsigned int nofs = memalloc_nofs_save();
+
+		va = vm_map_ram(pages, np, NUMA_NO_NODE);
+		memalloc_nofs_restore(nofs);
+	}
+	if (!va) {
+		/* Not mappable (or a piece not in whole sectors): put the
+		 * memory back and let the caller copy. */
+		iov_iter_revert(it, got);
+		got = 0;
+		goto unpin;
+	}
+	while (at < (size_t)got) {
+		u64 in = (pos + at) % bs, n = min_t(u64, bs - in, got - at);
+		struct tess_rw *prev = nr ? &c->rw[nr - 1] : NULL;
+		bool whole = write && in == 0 && n == bs, unwritten = false;
+		enum tess_wcls cls = TESS_W_FILE;
+		struct tess_loc l;
+
+		/* A whole block is not zeroed first: a new one stays
+		 * unwritten until its data is on disk. */
+		err = tess_map_how(inode, pos + at,
+				   whole ? TESS_MAP_WHOLE :
+				   write ? TESS_MAP_WRITE : TESS_MAP_READ,
+				   &l, &unwritten, write ? &c->ep[ne] : NULL);
+		if (err)
+			break;
+		if (write)
+			ne++;
+		if (whole && unwritten) {
+			cls = TESS_W_UNWRITTEN;
+			c->uw[c->n_uw] = l;
+			c->uw[c->n_uw++].logical = (pos + at) / bs;
+		}
+		if (!l.disk) {
+			/* A hole read reads zeroes. */
+			memset(va + off0 + at, 0, n);
+			at += n;
+			continue;
+		}
+		tess_piece_wait_block(inode, (pos + at) / bs);
+		if (prev && prev->buf + prev->len == va + off0 + at &&
+		    prev->cls == cls && prev->l.disk == l.disk &&
+		    prev->l.off + prev->len == l.off &&
+		    !prev->l.alt[0].disk && !l.alt[0].disk) {
+			prev->len += n;
+		} else {
+			c->rw[nr++] = (struct tess_rw){
+				.l = l, .buf = va + off0 + at, .len = n,
+				.write = write, .cls = cls };
+		}
+		at += n;
+	}
+	if (write && nr)
+		atomic64_inc(&TESS_I(inode)->fdata_seq);
+	if (!err)
+		err = tess_rw_many(s, c->rw, nr);
+	for (i = 0; i < ne; i++)
+		tess_wr_end(s, c->ep[i]);
+	/* New blocks written whole: durable, then marked written. */
+	for (i = 0; !err && i < c->n_uw; i++)
+		err = tess_loc_flush_unwritten(s, &c->uw[i]);
+	if (!err && c->n_uw) {
+		err = tess_meta_begin(s, TESS_MODE_XW);
+		if (!err) {
+			for (i = 0; !err && i < c->n_uw; i++)
+				err = TESS_RUN(s, tess_fs_written(s->fs,
+								  inode->i_ino,
+								  c->uw[i].logical));
+			tess_meta_end(s);
+		}
+	}
+	vm_unmap_ram(va, np);
+	if (err) {
+		iov_iter_revert(it, got);
+		got = err;
+	}
+unpin:
+	if (pin) {
+		if (!write && got > 0)
+			unpin_user_pages_dirty_lock(pages, np, true);
+		else
+			unpin_user_pages(pages, np);
+	}
+	return got;
+}
+
+/*
+ * Direct I/O (O_DIRECT): bypasses the page cache. Whole sectors go
+ * straight between the user's memory and the disks, several blocks at
+ * once (dio_chunk); what can't (a read cut at EOF inside a sector, user
+ * memory that can't be mapped) goes one block at a time through a bounce
+ * buffer. Cached pages of the range are written back first (and dropped
+ * after a write), so buffered and direct I/O stay coherent. Called with
+ * the range token and the inode lock held.
  */
 static ssize_t tess_dio(struct kiocb *iocb, struct iov_iter *it, bool write)
 {
@@ -1240,9 +1477,10 @@ static ssize_t tess_dio(struct kiocb *iocb, struct iov_iter *it, bool write)
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 	u64 bs = s->block_size;
 	loff_t pos = iocb->ki_pos, start = pos, size, end;
-	size_t count = iov_iter_count(it), done = 0;
-	void *buf;
-	int err;
+	size_t count = iov_iter_count(it), done = 0, whole;
+	struct tess_dio_chunk *c = NULL;
+	void *buf = NULL;
+	int err = 0;
 
 	if ((pos | count | iov_iter_alignment(it)) & (TESS_DIO_ALIGN - 1))
 		return -EINVAL;
@@ -1258,22 +1496,41 @@ static ssize_t tess_dio(struct kiocb *iocb, struct iov_iter *it, bool write)
 	err = filemap_write_and_wait_range(mapping, pos, end - 1);
 	if (err)
 		return err;
-	buf = kvmalloc(bs, GFP_KERNEL);
-	if (!buf)
-		return -ENOMEM;
-	while (done < count) {
+	/* Whole sectors: all of it but a read's end cut at EOF. */
+	whole = round_down(count, TESS_DIO_ALIGN);
+	if (whole)
+		c = kvmalloc(sizeof(*c), GFP_KERNEL);
+	while (c && done < whole) {
+		ssize_t r = dio_chunk(inode, it, pos, whole - done, write, c);
+
+		if (r <= 0) {
+			err = r;
+			break;
+		}
+		pos += r;
+		done += r;
+	}
+	kvfree(c);
+	while (!err && done < count) {
 		u64 in = pos % bs, n = min_t(u64, bs - in, count - done);
 		struct tess_loc l;
-		size_t c;
+		size_t cp;
 		u32 ep;
 
+		if (!buf) {
+			buf = kvmalloc(bs, GFP_KERNEL);
+			if (!buf) {
+				err = -ENOMEM;
+				break;
+			}
+		}
 		err = tess_map(inode, pos, write, &l, write ? &ep : NULL);
 		if (err)
 			break;
 		if (write) {
 			tess_piece_wait_block(inode, pos / bs);
-			c = copy_from_iter(buf, n, it);
-			if (c == n) {
+			cp = copy_from_iter(buf, n, it);
+			if (cp == n) {
 				atomic64_inc(&TESS_I(inode)->fdata_seq);
 				err = tess_loc_rw(s, &l, buf, n, true);
 			} else {
@@ -1283,8 +1540,8 @@ static ssize_t tess_dio(struct kiocb *iocb, struct iov_iter *it, bool write)
 			if (err)
 				break;
 		} else if (!l.disk) {
-			c = iov_iter_zero(n, it);
-			if (c != n)
+			cp = iov_iter_zero(n, it);
+			if (cp != n)
 				err = -EFAULT;
 		} else {
 			/* The end of a read cut at EOF may not be sector
@@ -2456,16 +2713,11 @@ static int tess_file_release(struct inode *inode, struct file *file)
 #define TESS_MIGRATE_BATCH 64
 #define TESS_MOVE_MERGE 16
 
-/* A batch of a file's move: its items, one buffer block per item, and
- * the runs of items copied with one read and one write each. */
+/* A batch of a file's move: the reads, then the writes, of its runs of
+ * items (one I/O each); one buffer block per item. */
 struct tess_move_batch {
-	struct tess_sb *s;
-	const struct tess_migrate *v;
-	u8 *buf;
-	u64 bs;
-	u32 n_run;
-	u8 run_first[TESS_MIGRATE_BATCH];
-	u8 run_len[TESS_MIGRATE_BATCH];
+	struct tess_rw rd[TESS_MIGRATE_BATCH];
+	struct tess_rw wr[TESS_MIGRATE_BATCH];
 };
 
 /* Item `b` continues the run ending at item `a` (one read, one write). */
@@ -2477,69 +2729,64 @@ static bool move_follows(const struct tess_migrate *a,
 	       a->to_off + bs == b->to_off;
 }
 
-/* Copy run `r` of the batch: read where its first item says (a repair
- * reads another copy of the block), write it to the new copy. */
-static int move_run(void *arg, int r)
-{
-	struct tess_move_batch *b = arg;
-	const struct tess_migrate *it = &b->v[b->run_first[r]];
-	size_t len = b->run_len[r] * b->bs;
-	void *p = b->buf + b->run_first[r] * b->bs;
-	int err;
-
-	tess_job_throttle(len);
-	err = tess_disk_rw(b->s, it->from_disk, it->from_off, p, len, false);
-	if (!err)
-		err = tess_disk_rw(b->s, it->to_disk, it->to_off, p, len, true);
-	return err;
-}
-
 /*
  * Copy the `n` items of `v` (TESS_MIGRATE_BATCH at most) and make the
  * copies durable. GPFS restripes with many block copies in flight per
  * node; one block read and written at a time, a repair ran at 28 MiB/s
  * on disks that take 150. Items next to each other on both sides go as
- * one I/O, and the runs are copied at once (jobio_wq).
+ * one I/O; the batch's reads go at once (from where each item says: a
+ * repair reads another copy of the block), then its writes.
  */
 static int move_copy(struct tess_sb *s, struct inode *inode,
 		     const struct tess_migrate *v, u32 n, u8 *buf)
 {
 	struct tess_move_batch *b;
-	u32 i, j, disks[TESS_MIGRATE_BATCH], nd = 0;
+	u64 bs = s->block_size;
+	u32 i, j, nr = 0, disks[TESS_MIGRATE_BATCH], nd = 0;
+	size_t bytes = 0;
 	int err;
 
-	b = kzalloc(sizeof(*b), GFP_KERNEL);
+	b = kvzalloc(sizeof(*b), GFP_KERNEL);
 	if (!b)
 		return -ENOMEM;
-	*b = (struct tess_move_batch){ .s = s, .v = v, .buf = buf,
-				       .bs = s->block_size };
 	for (i = 0; i < n; i++) {
+		struct tess_rw *r = nr ? &b->rd[nr - 1] : NULL;
+
 		/* No good copy left (a lost disk removed): a hole. */
 		if (v[i].how == TESS_MOVE_LOST) {
 			pr_warn("tessera: inode %llu block %llu: no good copy left, lost (now a hole)\n",
 				(u64)inode->i_ino, v[i].logical);
 			continue;
 		}
-		if (b->n_run && i > 0 &&
-		    b->run_first[b->n_run - 1] + b->run_len[b->n_run - 1] == i &&
-		    b->run_len[b->n_run - 1] < TESS_MOVE_MERGE &&
-		    move_follows(&v[i - 1], &v[i], b->bs)) {
-			b->run_len[b->n_run - 1]++;
+		if (r && r->buf + r->len == buf + i * bs &&
+		    r->len < TESS_MOVE_MERGE * bs &&
+		    move_follows(&v[i - 1], &v[i], bs)) {
+			r->len += bs;
+			b->wr[nr - 1].len += bs;
 		} else {
-			b->run_first[b->n_run] = i;
-			b->run_len[b->n_run] = 1;
-			b->n_run++;
+			b->rd[nr] = (struct tess_rw){
+				.l = { .disk = v[i].from_disk, .off = v[i].from_off },
+				.buf = buf + i * bs, .len = bs };
+			b->wr[nr] = (struct tess_rw){
+				.l = { .disk = v[i].to_disk, .off = v[i].to_off },
+				.buf = buf + i * bs, .len = bs, .write = true,
+				.cls = TESS_W_FILE };
+			nr++;
 		}
+		bytes += bs;
 		for (j = 0; j < nd && disks[j] != v[i].to_disk; j++)
 			;
 		if (j == nd)
 			disks[nd++] = v[i].to_disk;
 	}
-	err = tess_parallel(tm.jobio_wq, b->n_run, move_run, b);
+	tess_job_throttle(bytes);
+	err = tess_rw_many(s, b->rd, nr);
+	if (!err)
+		err = tess_rw_many(s, b->wr, nr);
 	/* The copies are durable before anything points at them. */
 	for (j = 0; !err && j < nd; j++)
 		err = tess_disk_flush(s, disks[j]);
-	kfree(b);
+	kvfree(b);
 	return err;
 }
 

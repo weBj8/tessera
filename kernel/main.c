@@ -504,6 +504,18 @@ static void tess_tick(struct work_struct *w)
 		queue_delayed_work(tm.wq, &tm.tick, msecs_to_jiffies(TESS_TICK_MS));
 }
 
+
+/* The serving queues (any of them may be NULL). */
+static void svc_wqs_destroy(void)
+{
+	if (tm.nsd_large_wq)
+		destroy_workqueue(tm.nsd_large_wq);
+	if (tm.nsd_small_wq)
+		destroy_workqueue(tm.nsd_small_wq);
+	if (tm.svc_wq)
+		destroy_workqueue(tm.svc_wq);
+}
+
 static int __init tessera_init(void)
 {
 	tess_pool_init();
@@ -535,7 +547,16 @@ static int __init tessera_init(void)
 	 * which must keep delivering replies. */
 	tm.svc_wq = alloc_workqueue("tessera_svc",
 				    WQ_MEM_RECLAIM | WQ_UNBOUND | WQ_HIGHPRI, 0);
-	if (!tm.svc_wq) {
+	/* NSD reads and writes served, apart from revokes (GPFS
+	 * nsdMultiQueue): small ones with more threads than large ones. */
+	tm.nsd_small_wq = alloc_workqueue("tessera_nsd_s",
+					  WQ_MEM_RECLAIM | WQ_UNBOUND | WQ_HIGHPRI,
+					  TESS_NSD_SMALL_THREADS);
+	tm.nsd_large_wq = alloc_workqueue("tessera_nsd_l",
+					  WQ_MEM_RECLAIM | WQ_UNBOUND,
+					  TESS_NSD_LARGE_THREADS);
+	if (!tm.svc_wq || !tm.nsd_small_wq || !tm.nsd_large_wq) {
+		svc_wqs_destroy();
 		err = -ENOMEM;
 		goto free_wq;
 	}
@@ -543,7 +564,7 @@ static int __init tessera_init(void)
 	 * revokes run on svc_wq. */
 	tm.dir_wq = alloc_workqueue("tessera_dir", WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
 	if (!tm.dir_wq) {
-		destroy_workqueue(tm.svc_wq);
+		svc_wqs_destroy();
 		err = -ENOMEM;
 		goto free_wq;
 	}
@@ -551,7 +572,7 @@ static int __init tessera_init(void)
 	tm.ra_wq = alloc_workqueue("tessera_ra", WQ_UNBOUND, TESS_PREFETCH_THREADS);
 	if (!tm.ra_wq) {
 		destroy_workqueue(tm.dir_wq);
-	destroy_workqueue(tm.svc_wq);
+	svc_wqs_destroy();
 		err = -ENOMEM;
 		goto free_wq;
 	}
@@ -561,7 +582,7 @@ static int __init tessera_init(void)
 	if (!tm.wb_wq) {
 		destroy_workqueue(tm.ra_wq);
 		destroy_workqueue(tm.dir_wq);
-	destroy_workqueue(tm.svc_wq);
+	svc_wqs_destroy();
 		err = -ENOMEM;
 		goto free_wq;
 	}
@@ -572,35 +593,29 @@ static int __init tessera_init(void)
 		destroy_workqueue(tm.wb_wq);
 		destroy_workqueue(tm.ra_wq);
 		destroy_workqueue(tm.dir_wq);
-	destroy_workqueue(tm.svc_wq);
+	svc_wqs_destroy();
 		err = -ENOMEM;
 		goto free_wq;
 	}
 	/* Block copy jobs: their own queues (§18.2), off the reclaim path. */
 	tm.job_wq = alloc_workqueue("tessera_job", WQ_UNBOUND, 0);
-	tm.jobio_wq = alloc_workqueue("tessera_jobio", WQ_UNBOUND, 0);
-	if (!tm.job_wq || !tm.jobio_wq) {
-		if (tm.job_wq)
-			destroy_workqueue(tm.job_wq);
-		if (tm.jobio_wq)
-			destroy_workqueue(tm.jobio_wq);
+	if (!tm.job_wq) {
 		destroy_workqueue(tm.copy_wq);
 		destroy_workqueue(tm.wb_wq);
 		destroy_workqueue(tm.ra_wq);
 		destroy_workqueue(tm.dir_wq);
-	destroy_workqueue(tm.svc_wq);
+	svc_wqs_destroy();
 		err = -ENOMEM;
 		goto free_wq;
 	}
 	err = tess_genl_init();
 	if (err) {
-		destroy_workqueue(tm.jobio_wq);
 		destroy_workqueue(tm.job_wq);
 		destroy_workqueue(tm.copy_wq);
 		destroy_workqueue(tm.wb_wq);
 		destroy_workqueue(tm.ra_wq);
 		destroy_workqueue(tm.dir_wq);
-	destroy_workqueue(tm.svc_wq);
+	svc_wqs_destroy();
 		goto free_wq;
 	}
 	err = tess_fs_register();
@@ -612,13 +627,12 @@ static int __init tessera_init(void)
 
 genl_exit:
 	tess_genl_exit();
-	destroy_workqueue(tm.jobio_wq);
 	destroy_workqueue(tm.job_wq);
 	destroy_workqueue(tm.copy_wq);
 	destroy_workqueue(tm.wb_wq);
 	destroy_workqueue(tm.ra_wq);
 	destroy_workqueue(tm.dir_wq);
-	destroy_workqueue(tm.svc_wq);
+	svc_wqs_destroy();
 free_wq:
 	destroy_workqueue(tm.wq);
 free_node:
@@ -642,10 +656,11 @@ static void __exit tessera_exit(void)
 	/* Requests still queued answer to a node that is shutting down. */
 	drain_workqueue(tm.dir_wq);
 	destroy_workqueue(tm.dir_wq);
+	drain_workqueue(tm.nsd_small_wq);
+	drain_workqueue(tm.nsd_large_wq);
 	drain_workqueue(tm.svc_wq);
-	destroy_workqueue(tm.svc_wq);
+	svc_wqs_destroy();
 	destroy_workqueue(tm.ra_wq);
-	destroy_workqueue(tm.jobio_wq);
 	destroy_workqueue(tm.job_wq);
 	destroy_workqueue(tm.copy_wq);
 	destroy_workqueue(tm.wb_wq);

@@ -585,6 +585,25 @@ static bool disk_is_local(struct tess_sb *s, u32 disk)
 	return false;
 }
 
+/*
+ * Whether every copy of `l` is on a disk of this node that is up: its
+ * writes go to local devices only, none through an NSD call (whose CRC
+ * is taken before the bytes are copied into the frame: they must not
+ * change in between, §11.4).
+ */
+bool tess_loc_local(struct tess_sb *s, const struct tess_loc *l)
+{
+	int i;
+
+	for (i = 0; i < 3; i++) {
+		u32 disk = i ? l->alt[i - 1].disk : l->disk;
+
+		if (disk && !disk_is_local(s, disk))
+			return false;
+	}
+	return l->disk != 0;
+}
+
 /* Report every member of logical disk `disk` failing (tesserad declares
  * the NSDs down where their data stays readable). */
 static void report_disk_failing(struct tess_sb *s, u32 disk)
@@ -1064,6 +1083,239 @@ int tess_loc_write_unwritten(struct tess_sb *s, const struct tess_loc *l,
 			     void *buf, size_t len)
 {
 	return loc_rw(s, l, buf, len, true, TESS_W_UNWRITTEN);
+}
+
+/* ---- several data I/Os in flight (§11.4) -------------------------------- */
+
+/*
+ * One piece of a tess_rw_many I/O on one member: a chain of bios on a
+ * local device, or one NSD call (at most TESS_NSD_MAX) to its server.
+ */
+struct tess_rwpiece {
+	struct tess_rwbatch *b;
+	struct tess_rw *rw;
+	struct tess_member *m;
+	struct tess_disk *d;
+	u64 off;
+	u8 *p;
+	size_t len;
+	bool remote, started;
+	int err;
+	struct tess_call call;
+};
+
+struct tess_rwbatch {
+	atomic_t bios;			/* local bios in flight */
+	struct completion done;		/* when `bios` drops to 0 */
+};
+
+static void rw_bio_end(struct bio *bio)
+{
+	struct tess_rwpiece *pc = bio->bi_private;
+	struct tess_rwbatch *b = pc->b;
+
+	if (bio->bi_status)
+		WRITE_ONCE(pc->err, blk_status_to_errno(bio->bi_status));
+	bio_put(bio);
+	if (atomic_dec_and_test(&b->bios))
+		complete(&b->done);
+}
+
+/* Submit the bios of local piece `pc`; they end in rw_bio_end. */
+static void rw_submit_local(struct tess_rwpiece *pc)
+{
+	struct block_device *bdev = file_bdev(pc->m->bdev_file);
+	u8 *p = pc->p;
+	u64 off = pc->off;
+	size_t len = pc->len;
+
+	while (len) {
+		struct bio *bio = bio_alloc(bdev, BIO_MAX_VECS,
+					    pc->rw->write ?
+						    REQ_OP_WRITE | REQ_SYNC | REQ_IDLE :
+						    REQ_OP_READ,
+					    GFP_NOIO);
+		size_t done = 0;
+
+		bio->bi_iter.bi_sector = off >> SECTOR_SHIFT;
+		bio->bi_private = pc;
+		bio->bi_end_io = rw_bio_end;
+		while (done < len) {
+			void *v = p + done;
+			size_t n = min_t(size_t, len - done,
+					 PAGE_SIZE - offset_in_page(v));
+			struct page *pg = is_vmalloc_addr(v) ? vmalloc_to_page(v)
+							     : virt_to_page(v);
+
+			if (bio_add_page(bio, pg, n, offset_in_page(v)) != n)
+				break;
+			done += n;
+		}
+		atomic_inc(&pc->b->bios);
+		submit_bio(bio);
+		p += done;
+		off += done;
+		len -= done;
+	}
+}
+
+/*
+ * The member of logical disk `disk` an I/O goes to without waiting: one
+ * up and opened (TESS_MAX_MIRRORS is 1). NULL: the I/O takes the slow
+ * path (tess_loc_rw), which waits, retries and fails over.
+ */
+static struct tess_member *rw_member(struct tess_sb *s, u32 disk,
+				     struct tess_disk **dp)
+{
+	struct tess_disk *d = get_disk(s, disk);
+	struct tess_member *m;
+
+	if (!d || smp_load_acquire(&d->n) != 1)
+		return NULL;
+	m = &d->m[0];
+	if (!READ_ONCE(m->opened) || member_state(s, m) != TESS_DISK_UP)
+		return NULL;
+	*dp = d;
+	return m;
+}
+
+/*
+ * The copies an I/O of `rw` goes to, as copies_io picks them: a read
+ * one copy (on a disk of this node first, unless the file system reads
+ * the first copy), a write every copy, all of them up. Returns how many
+ * (0: the slow path).
+ */
+static int rw_targets(struct tess_sb *s, const struct tess_rw *rw,
+		      struct tess_member **m, struct tess_disk **d, u64 *off)
+{
+	struct tess_copy c[3] = { { .disk = rw->l.disk, .off = rw->l.off },
+				  rw->l.alt[0], rw->l.alt[1] };
+	int i, pass, n = 0;
+
+	if (rw->write) {
+		for (i = 0; i < 3; i++) {
+			if (!c[i].disk)
+				continue;
+			m[n] = rw_member(s, c[i].disk, &d[n]);
+			if (!m[n])
+				return 0;
+			off[n++] = c[i].off;
+		}
+		return n;
+	}
+	for (pass = READ_ONCE(s->read_first) ? 1 : 0; pass < 2; pass++) {
+		for (i = 0; i < 3; i++) {
+			if (!c[i].disk ||
+			    (!pass && !disk_is_local(s, c[i].disk)))
+				continue;
+			m[0] = rw_member(s, c[i].disk, &d[0]);
+			if (m[0]) {
+				off[0] = c[i].off;
+				return 1;
+			}
+		}
+	}
+	return 0;
+}
+
+int tess_rw_many(struct tess_sb *s, struct tess_rw *v, int n)
+{
+	struct tess_rwbatch b;
+	struct tess_rwpiece *pc;
+	int i, j, k, np = 0, cap = 0, err = 0;
+	bool fast = false;
+	u64 t0 = ktime_get_ns();
+
+	if (n <= 0)
+		return 0;
+	for (i = 0; i < n; i++)
+		cap += 3 * DIV_ROUND_UP(v[i].len, TESS_NSD_MAX);
+	pc = kvcalloc(cap, sizeof(*pc), GFP_NOIO);
+	if (!pc || READ_ONCE(s->expelled) || tess_lease_wait() ||
+	    READ_ONCE(s->expelled)) {
+		/* The slow path one at a time decides what fails. */
+		kvfree(pc);
+		goto slow;
+	}
+	fast = true;
+	atomic_set(&b.bios, 1);
+	init_completion(&b.done);
+	/* Pieces: each copy an I/O goes to, NSD calls cut at TESS_NSD_MAX. */
+	for (i = 0; i < n; i++) {
+		struct tess_member *m[3];
+		struct tess_disk *d[3];
+		u64 off[3];
+		int nt = rw_targets(s, &v[i], m, d, off);
+
+		v[i].err = nt ? 0 : -EAGAIN;
+		for (j = 0; j < nt; j++) {
+			size_t at = 0;
+
+			do {
+				size_t len = v[i].len - at;
+
+				if (!m[j]->bdev_file)
+					len = min_t(size_t, len, TESS_NSD_MAX);
+				pc[np++] = (struct tess_rwpiece){
+					.b = &b, .rw = &v[i], .m = m[j], .d = d[j],
+					.off = off[j] + at, .p = (u8 *)v[i].buf + at,
+					.len = len, .remote = !m[j]->bdev_file };
+				at += len;
+			} while (at < v[i].len);
+		}
+	}
+	/* Remote calls first (they wait on the network), then local bios. */
+	for (k = 0; k < np; k++) {
+		if (!pc[k].remote)
+			continue;
+		pc[k].err = tess_nsd_call_start(&pc[k].call, pc[k].m->server,
+						pc[k].m->nsd_id,
+						pc[k].rw->write ? TESS_SERVE_WRITE :
+								  TESS_SERVE_READ,
+						pc[k].off, pc[k].p, pc[k].len);
+		pc[k].started = !pc[k].err;
+	}
+	for (k = 0; k < np; k++)
+		if (!pc[k].remote)
+			rw_submit_local(&pc[k]);
+	for (k = 0; k < np; k++)
+		if (pc[k].started)
+			pc[k].err = tess_nsd_call_finish(&pc[k].call);
+	if (!atomic_dec_and_test(&b.bios))
+		wait_for_completion(&b.done);
+	for (k = 0; k < np; k++) {
+		struct tess_rw *rw = pc[k].rw;
+
+		if (READ_ONCE(pc[k].err)) {
+			if (!rw->err)
+				rw->err = -EAGAIN;
+			continue;
+		}
+		if (rw->write)
+			disk_written(pc[k].d, pc[k].len, rw->cls);
+		atomic64_inc(rw->write ? &s->cnt.write_ops : &s->cnt.read_ops);
+		atomic64_add(pc[k].len, rw->write ? &s->cnt.write_bytes :
+						    &s->cnt.read_bytes);
+	}
+	atomic64_add(ktime_get_ns() - t0, &s->cnt.io_ns);
+	kvfree(pc);
+slow:
+	/*
+	 * What could not go straight to an up copy, or failed there: the
+	 * slow path, which waits for a server coming back, retries, reads
+	 * another copy, reports a failing disk and the copies a write
+	 * missed. Writes are whole: done again on every copy.
+	 */
+	for (i = 0; i < n; i++) {
+		if (fast && v[i].err != -EAGAIN)
+			goto next;
+		v[i].err = loc_rw(s, &v[i].l, v[i].buf, v[i].len, v[i].write,
+				  v[i].cls);
+next:
+		if (v[i].err && !err)
+			err = v[i].err;
+	}
+	return err;
 }
 
 static int disk_zero(struct tess_sb *s, u32 disk, u64 off, u64 len);

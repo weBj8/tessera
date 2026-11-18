@@ -50,18 +50,17 @@ struct tess_module {
 	bool stopping;
 	struct list_head calls;		/* struct tess_call, under lock */
 	atomic64_t next_cookie;
-	struct workqueue_struct *svc_wq;	/* NSD serving, revokes */
+	struct workqueue_struct *svc_wq;	/* revokes, NSD flush and info */
+	/* NSD reads and writes served (§13.5): small and large apart. */
+	struct workqueue_struct *nsd_small_wq;
+	struct workqueue_struct *nsd_large_wq;
 	/* Namespace operations shipped here (§9.8): not on svc_wq, whose
 	 * revokes they may wait for. */
 	struct workqueue_struct *dir_wq;
 	struct workqueue_struct *ra_wq;		/* prefetch reads (§11.5) */
 	struct workqueue_struct *wb_wq;		/* parallel writeback */
 	struct workqueue_struct *copy_wq;	/* a write's other copies */
-	/* Block copy jobs (§18.2): files moved at once (job_wq), and the
-	 * I/O of each file's batch at once (jobio_wq): apart, so a mover
-	 * waiting for its I/O never holds a slot that I/O needs. */
-	struct workqueue_struct *job_wq;
-	struct workqueue_struct *jobio_wq;
+	struct workqueue_struct *job_wq;	/* files a job moves at once */
 	struct rw_semaphore served_sem;	/* served, n_served */
 	struct file **served;		/* disks served to peers */
 	u32 n_served;
@@ -166,6 +165,9 @@ void tess_queue_recover(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_report(const struct tess_action *a);	/* under tm.lock */
 /* One NSD call without retries (-EAGAIN: transient). `buf` holds write
  * data or receives read data (`len` bytes). */
+int tess_nsd_call_start(struct tess_call *c, u32 server, const u8 nsd_id[16],
+			u32 op, u64 off, void *buf, size_t len);
+int tess_nsd_call_finish(struct tess_call *c);
 int tess_nsd_call_once(u32 server, const u8 nsd_id[16], u32 op, u64 off,
 		       void *buf, size_t len, u64 *size);
 int tess_nsd_call(u32 server, const u8 nsd_id[16], u32 op, u64 off, void *buf,
@@ -289,6 +291,9 @@ struct tess_disk {
 #define TESS_PREFETCH_THREADS 64
 /* Writeback workers in flight per node (§11.4). */
 #define TESS_WB_THREADS 64
+/* NSD requests served at once (§13.5): small (up to 64 KiB) and large. */
+#define TESS_NSD_SMALL_THREADS 64
+#define TESS_NSD_LARGE_THREADS 32
 
 /* Counters of one mount (§21.1); updated with atomic64 ops. */
 struct tess_mount_counters {
@@ -773,6 +778,7 @@ int tess_loc_write_piece(struct tess_sb *s, const struct tess_loc *l,
 int tess_loc_write_unwritten(struct tess_sb *s, const struct tess_loc *l,
 			     void *buf, size_t len);
 int tess_loc_flush_unwritten(struct tess_sb *s, const struct tess_loc *l);
+bool tess_loc_local(struct tess_sb *s, const struct tess_loc *l);
 
 /* The same copies `delta` bytes further on (inside their block). */
 static inline void tess_loc_shift(struct tess_loc *l, u64 delta)
@@ -813,6 +819,18 @@ static inline void tess_wr_end(struct tess_sb *s, u32 epoch)
 int tess_scrub(struct tess_sb *s, const struct tess_scrub_req *req,
 	       struct tess_scrub_stats *st);
 int tess_drain(struct tess_sb *s);	/* caller holds s->lock */
+/* One data I/O of tess_rw_many: `len` bytes at every copy of `l`
+ * (writes) or one of them (reads), as tess_loc_rw. */
+struct tess_rw {
+	struct tess_loc l;
+	void *buf;		/* kernel memory, linear or vmalloc */
+	size_t len;
+	bool write;
+	enum tess_wcls cls;
+	int err;		/* out */
+};
+/* The I/Os of `v` at once (§11.4): the first error, else 0. */
+int tess_rw_many(struct tess_sb *s, struct tess_rw *v, int n);
 /* fn(arg, i) for i in [0, n) at once on `wq` (i = 0 here), all waited
  * for: the first error, else 0. One after the other without memory. */
 int tess_parallel(struct workqueue_struct *wq, int n,

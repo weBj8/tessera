@@ -738,6 +738,10 @@ writeback (writepages):
 - `fsync` writes back the file's dirty range, waits for non-piece pages, commits the journal (whose leading flush covers any published file data writes if the file wrote non-piece data, without a second flush before the commit), and flushes directly only when the commit had no dirty metadata to write. When all of the file's dirty bytes were logged as write-cache pieces, `fsync` needs no file-data flush at all. `syncfs` flushes file data and commits the same way.
 - Size and mtime reach the inode through `write_inode` while the node holds `Range` in `XW`.
 
+**Straight to and from the page cache.** Readahead reads a block straight into its folios, mapped as one kernel range (one folio of a whole block is its own range), not into a buffer copied after: the folios are locked and not uptodate, nobody else writes them. Writeback writes straight from the folios when every copy of the block is on a disk of this node and nothing in the batch is past EOF: a folio changed while it is written is dirty again and goes out once more, as in other Linux file systems. A write with a copy on another node's disk still goes through a buffer: the NSD call takes its CRC before it copies the bytes into the frame (§13.2), and they must not change in between.
+
+**Several I/Os in flight.** Data I/O that has many blocks at hand (direct I/O, block copy jobs, §18.2) submits them together (`tess_rw_many`): the bios of every local piece and the NSD calls of every remote one (each at most 1 MiB, §13.5) are started before any is waited for, so one thread keeps the disks and servers of all of them busy. A piece that can't go straight to an up copy, or fails there, is done again by the one-at-a-time path, which waits for a server coming back, retries, reads another copy, reports a failing disk and the copies a write missed.
+
 ### 11.5 Prefetch
 
 Per open file, the last 8 reads are classified (GPFS's pattern detection):
@@ -754,7 +758,7 @@ Prefetch reads run on a per-node workqueue (64 in flight), so one application th
 
 ### 11.6 Direct I/O
 
-`O_DIRECT` reads and writes take the same range token, flush and invalidate overlapping cached pages first, and go block by block through a bounce buffer; whole blocks of a new allocation are written `UNWRITTEN` and marked written after the I/O. Unaligned direct I/O falls back to buffered I/O.
+`O_DIRECT` reads and writes take the same range token and flush and invalidate overlapping cached pages first. As in GPFS, whose direct I/O bypasses the pagepool, the data goes straight between the application's memory and the disks: up to 4 MiB of it at a time, the user pages are pinned and mapped into one kernel range, each block piece is mapped, and the pieces go at once (§11.4, several I/Os in flight), pieces next to each other on disk as one I/O. Whole blocks of a new allocation are written `UNWRITTEN`, flushed and marked written after the I/O, never zeroed first. What can't go that way (a read whose end at EOF is not a whole sector, memory that can't be mapped) goes one block at a time through a bounce buffer. Unaligned direct I/O falls back to buffered I/O.
 
 ### 11.7 mmap
 
@@ -772,7 +776,7 @@ A fault holds `Range` in `RO` while it reads the folio; `page_mkwrite` holds it 
 ### 11.10 Memory and threads
 
 - Per mount: the metadata cache (64 MiB by default), a pool of block-sized buffers, a 5-second commit work, a withdraw work.
-- Per node: the service workqueue (revokes, NSD serving, recovery), the writeback workqueue, the prefetch workqueue, the transport workqueue.
+- Per node: the service workqueue (revokes, recovery, NSD flushes), the NSD small and large request queues (§13.5), the writeback workqueue, the prefetch workqueue, the block copy job workqueue (§18.2), the transport workqueue.
 - Lock order: module lock (`tm.lock`) and mount lock are never held while sleeping on the network or the disk except the mount lock around metadata I/O (not around a commit's, §8.1, nor around the reads of lookups, attributes and namespace changes, §9.5); tokens are acquired, and the periodic commit waited for, with the mount lock dropped.
 - `tm.lock` is held only to hand a reply over, not to copy it: a completed call takes the reply's buffer from the core and the waiting thread copies its data out after it wakes. A read reply copied under `tm.lock` held up every other node's replies and requests behind one 1 MiB `memcpy`; three readers on three nodes read 0.90× CephFS that way, and at parity after.
 
@@ -922,7 +926,8 @@ Peers ping every `ping_ms` (default 1 s) while idle, redial a lost peer every `p
 
 ### 13.5 NSD server
 
-- A node serves the NSDs the configuration attaches to it (`SET_NSDS` from `tesserad`). Requests are executed with bios against the local device on the service workqueue; data travels in the frame's bulk part with a CRC32C.
+- A node serves the NSDs the configuration attaches to it (`SET_NSDS` from `tesserad`). Requests are executed with bios against the local device; data travels in the frame's bulk part with a CRC32C.
+- **Queues.** As GPFS's `nsdMultiQueue`, reads and writes are served on their own queues, apart from token revokes (which stay on the service workqueue with flushes and size queries): requests of up to 64 KiB on a small queue (64 at once), larger ones on a large queue (32 at once), so a 4 KiB metadata or random read never waits behind 1 MiB streams, and a revoke never waits behind either. A write's bytes are handed from the transport to the request, not copied: a 1 MiB copy under the module lock held up every other reply and request of the node.
 - Requests are at most 1 MiB; clients split larger I/O.
 - **Fencing.** The server refuses requests from nodes that are not members of its current view, and requests with an older epoch (§14.5).
 - Transient errors of a remote disk (its server restarting, reconnecting, changing epoch) are retried for up to 30 seconds, unless the disk is declared down meanwhile or the requesting mount is expelled.

@@ -120,6 +120,34 @@ void tess_call_done(const struct tess_action *a)
 	}
 }
 
+/*
+ * An NSD call started and waited for apart, so one thread has several
+ * in flight (tess_rw_many): `c` stays valid until tess_nsd_call_finish.
+ */
+int tess_nsd_call_start(struct tess_call *c, u32 server, const u8 nsd_id[16],
+			u32 op, u64 off, void *buf, size_t len)
+{
+	bool read = op == TESS_SERVE_READ;
+	int err;
+
+	call_init(c, read ? buf : NULL, read ? len : 0);
+	mutex_lock(&tm.lock);
+	call_add(c);
+	err = tess_node_nsd_call(tm.node, c->cookie, server, nsd_id, op, off,
+				 read ? NULL : buf, len);
+	if (err)
+		list_del_init(&c->list);
+	else
+		tess_run_actions();
+	mutex_unlock(&tm.lock);
+	return err;
+}
+
+int tess_nsd_call_finish(struct tess_call *c)
+{
+	return call_wait(c);
+}
+
 int tess_nsd_call_once(u32 server, const u8 nsd_id[16], u32 op, u64 off,
 		       void *buf, size_t len, u64 *size)
 {
@@ -451,8 +479,8 @@ struct tess_serve {
 	u32 nsd;
 	u64 off;
 	u64 size;
-	void *data;
-	size_t len;
+	void *data;		/* a write's bytes, taken from the core */
+	size_t len, cap;
 };
 
 static void tess_serve_work(struct work_struct *w)
@@ -524,18 +552,37 @@ reply:
 		tess_buf_free(buf, buf_len);
 	else
 		kvfree(buf);
-	tess_buf_free(r->data, r->len);
+	if (r->data)
+		tess_kfree(r->data, r->cap);
 	kfree(r);
 }
 
+/* NSD requests of at most this many bytes go to the small queue. */
+#define TESS_NSD_SMALL (64 << 10)
+
+/*
+ * Serve an NSD request from a peer (§13.5). A write's bytes are taken
+ * from the core, not copied: a 1 MiB copy under tm.lock held up every
+ * other reply and request of the node. Reads and writes go to the NSD
+ * queues, apart from revokes (svc_wq), small ones apart from large ones
+ * (GPFS nsdMultiQueue: a 4 KiB read never waits behind 1 MiB streams).
+ */
 void tess_queue_serve(const struct tess_action *a)
 {
 	struct tess_serve *r = kzalloc(sizeof(*r), GFP_NOFS);
+	struct workqueue_struct *wq = tm.svc_wq;
 
 	lockdep_assert_held(&tm.lock);
 	if (r && a->len) {
-		r->data = tess_buf_alloc(a->len, GFP_NOFS);
-		if (!r->data) {
+		size_t cap = 0;
+		u8 *p = tess_node_take_held(tm.node, &cap);
+
+		if (p && p == a->data) {
+			r->data = p;
+			r->cap = cap;
+		} else {
+			if (p)
+				tess_kfree(p, cap);
 			kfree(r);
 			r = NULL;
 		}
@@ -553,11 +600,11 @@ void tess_queue_serve(const struct tess_action *a)
 	r->nsd = a->nsd;
 	r->off = a->off;
 	r->size = a->size;
-	if (a->len) {
-		memcpy(r->data, a->data, a->len);
-		r->len = a->len;
-	}
-	queue_work(tm.svc_wq, &r->work);
+	r->len = a->len;
+	if (r->op == TESS_SERVE_READ || r->op == TESS_SERVE_WRITE)
+		wq = max_t(u64, r->size, r->len) <= TESS_NSD_SMALL ?
+			     tm.nsd_small_wq : tm.nsd_large_wq;
+	queue_work(wq, &r->work);
 }
 
 /* Whether served disk `i` (opened as `f`) carries its NSD's label: 0 if so. */
