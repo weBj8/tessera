@@ -57,6 +57,11 @@ struct tess_module {
 	struct workqueue_struct *ra_wq;		/* prefetch reads (§11.5) */
 	struct workqueue_struct *wb_wq;		/* parallel writeback */
 	struct workqueue_struct *copy_wq;	/* a write's other copies */
+	/* Block copy jobs (§18.2): files moved at once (job_wq), and the
+	 * I/O of each file's batch at once (jobio_wq): apart, so a mover
+	 * waiting for its I/O never holds a slot that I/O needs. */
+	struct workqueue_struct *job_wq;
+	struct workqueue_struct *jobio_wq;
 	struct rw_semaphore served_sem;	/* served, n_served */
 	struct file **served;		/* disks served to peers */
 	u32 n_served;
@@ -808,6 +813,14 @@ static inline void tess_wr_end(struct tess_sb *s, u32 epoch)
 int tess_scrub(struct tess_sb *s, const struct tess_scrub_req *req,
 	       struct tess_scrub_stats *st);
 int tess_drain(struct tess_sb *s);	/* caller holds s->lock */
+/* fn(arg, i) for i in [0, n) at once on `wq` (i = 0 here), all waited
+ * for: the first error, else 0. One after the other without memory. */
+int tess_parallel(struct workqueue_struct *wq, int n,
+		  int (*fn)(void *arg, int i), void *arg);
+/* Block copy jobs (§18.2, module parameters): files moved at once per
+ * node, and the node's cap on their I/O in MiB/s (0: none). */
+extern unsigned int tess_job_workers;
+void tess_job_throttle(size_t bytes);
 /* tess_drain, its leading reads without s->lock: 1 if one was stale. */
 int tess_drain_reads(struct tess_sb *s);
 /* Run a commit's I/O without the mount lock (it takes it only to report

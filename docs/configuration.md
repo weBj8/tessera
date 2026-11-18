@@ -140,6 +140,17 @@ fstab with a `mount.tessera` helper:
 | `dirsync`, `sync` | Namespace changes (create, unlink, rename, link, symlink, mkdir) are committed to the journal before they return; `sync` also makes every write synchronous |
 | `ro`, `noatime`, … | The generic VFS options |
 
+## Module parameters
+
+Node settings of `tessera.ko`, in `/etc/modprobe.d/tessera.conf`
+(`options tessera job_workers=8`) or changed at run time in
+`/sys/module/tessera/parameters/`:
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `job_workers` | 4 | Files this node moves at once in a block copy job (repair, replication, restripe, disk emptying, migration; §18.2, GPFS `pitWorkerThreadsPerNode`). 1 to 64 |
+| `job_mibps` | 0 | Cap on this node's block copy job I/O in MiB/s (GPFS QoS, the maintenance class); 0 for none |
+
 ## `tesserad`
 
 Started as root by systemd (`tesserad.service`) or OpenRC (`tesserad`)

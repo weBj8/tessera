@@ -5,11 +5,13 @@
  * Rust core asks for.
  */
 #include <linux/bug.h>
+#include <linux/delay.h>
 #include <linux/ktime.h>
 #include <linux/log2.h>
 #include <linux/module.h>
 #include <linux/random.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
 
 #include "tessera.h"
 
@@ -177,6 +179,105 @@ MODULE_PARM_DESC(inject_panic, "write tessera-panic to make the module hit an in
 static ulong trace_tok_ino;
 module_param(trace_tok_ino, ulong, S_IRUGO | S_IWUSR);
 MODULE_PARM_DESC(trace_tok_ino, "trace token server decisions on one inode (debugging)");
+
+/* ---- parallel work and block copy jobs (§18.2) ------------------------- */
+
+/*
+ * Files a node moves at once in a block copy job (repair, replicate,
+ * restripe, migrate; GPFS pitWorkerThreadsPerNode), and the node's cap on
+ * their I/O (GPFS QoS, the maintenance class), MiB/s, 0 for none. Node
+ * settings, as GPFS's are per node; changed at run time through
+ * /sys/module/tessera/parameters.
+ */
+unsigned int tess_job_workers = 4;
+module_param_named(job_workers, tess_job_workers, uint, S_IRUGO | S_IWUSR);
+MODULE_PARM_DESC(job_workers, "files a block copy job moves at once on this node (1-64)");
+static unsigned int job_mibps;
+module_param(job_mibps, uint, S_IRUGO | S_IWUSR);
+MODULE_PARM_DESC(job_mibps, "cap on this node's block copy job I/O, MiB/s (0: none)");
+
+static DEFINE_SPINLOCK(job_tb_lock);
+static u64 job_tb_next;		/* ktime_get_ns when the cap has room again */
+
+/*
+ * Wait until a job's I/O of `bytes` fits under job_mibps: each I/O
+ * reserves its time at the cap, after the ones before it.
+ */
+void tess_job_throttle(size_t bytes)
+{
+	unsigned int r = READ_ONCE(job_mibps);
+	u64 now, at, cost;
+
+	if (!r)
+		return;
+	cost = div64_u64((u64)bytes * NSEC_PER_SEC, (u64)r << 20);
+	spin_lock(&job_tb_lock);
+	now = ktime_get_ns();
+	if (job_tb_next < now)
+		job_tb_next = now;
+	at = job_tb_next;
+	job_tb_next += cost;
+	spin_unlock(&job_tb_lock);
+	if (at > now)
+		fsleep(div_u64(at - now, NSEC_PER_USEC));
+}
+
+struct tess_pwork {
+	struct work_struct work;
+	int (*fn)(void *arg, int i);
+	void *arg;
+	int i;
+	int res;
+	atomic_t *left;
+	struct completion *done;
+};
+
+static void tess_pwork_fn(struct work_struct *w)
+{
+	struct tess_pwork *p = container_of(w, struct tess_pwork, work);
+
+	p->res = p->fn(p->arg, p->i);
+	if (atomic_dec_and_test(p->left))
+		complete(p->done);
+}
+
+int tess_parallel(struct workqueue_struct *wq, int n,
+		  int (*fn)(void *arg, int i), void *arg)
+{
+	DECLARE_COMPLETION_ONSTACK(done);
+	struct tess_pwork *p;
+	atomic_t left;
+	int i, err = 0, first;
+
+	if (n <= 0)
+		return 0;
+	p = n > 1 ? kcalloc(n - 1, sizeof(*p), GFP_KERNEL | __GFP_NOWARN) : NULL;
+	if (!p) {
+		for (i = 0; i < n; i++) {
+			int e = fn(arg, i);
+
+			if (e && !err)
+				err = e;
+		}
+		return err;
+	}
+	atomic_set(&left, n - 1);
+	for (i = 1; i < n; i++) {
+		struct tess_pwork *q = &p[i - 1];
+
+		*q = (struct tess_pwork){ .fn = fn, .arg = arg, .i = i,
+					  .left = &left, .done = &done };
+		INIT_WORK(&q->work, tess_pwork_fn);
+		queue_work(wq, &q->work);
+	}
+	first = fn(arg, 0);
+	wait_for_completion(&done);
+	err = first;
+	for (i = 1; i < n && !err; i++)
+		err = p[i - 1].res;
+	kfree(p);
+	return err;
+}
 
 /* ---- action pump --------------------------------------------------------- */
 
@@ -475,8 +576,26 @@ static int __init tessera_init(void)
 		err = -ENOMEM;
 		goto free_wq;
 	}
+	/* Block copy jobs: their own queues (§18.2), off the reclaim path. */
+	tm.job_wq = alloc_workqueue("tessera_job", WQ_UNBOUND, 0);
+	tm.jobio_wq = alloc_workqueue("tessera_jobio", WQ_UNBOUND, 0);
+	if (!tm.job_wq || !tm.jobio_wq) {
+		if (tm.job_wq)
+			destroy_workqueue(tm.job_wq);
+		if (tm.jobio_wq)
+			destroy_workqueue(tm.jobio_wq);
+		destroy_workqueue(tm.copy_wq);
+		destroy_workqueue(tm.wb_wq);
+		destroy_workqueue(tm.ra_wq);
+		destroy_workqueue(tm.dir_wq);
+	destroy_workqueue(tm.svc_wq);
+		err = -ENOMEM;
+		goto free_wq;
+	}
 	err = tess_genl_init();
 	if (err) {
+		destroy_workqueue(tm.jobio_wq);
+		destroy_workqueue(tm.job_wq);
 		destroy_workqueue(tm.copy_wq);
 		destroy_workqueue(tm.wb_wq);
 		destroy_workqueue(tm.ra_wq);
@@ -493,6 +612,8 @@ static int __init tessera_init(void)
 
 genl_exit:
 	tess_genl_exit();
+	destroy_workqueue(tm.jobio_wq);
+	destroy_workqueue(tm.job_wq);
 	destroy_workqueue(tm.copy_wq);
 	destroy_workqueue(tm.wb_wq);
 	destroy_workqueue(tm.ra_wq);
@@ -524,6 +645,8 @@ static void __exit tessera_exit(void)
 	drain_workqueue(tm.svc_wq);
 	destroy_workqueue(tm.svc_wq);
 	destroy_workqueue(tm.ra_wq);
+	destroy_workqueue(tm.jobio_wq);
+	destroy_workqueue(tm.job_wq);
 	destroy_workqueue(tm.copy_wq);
 	destroy_workqueue(tm.wb_wq);
 	tess_served_close();

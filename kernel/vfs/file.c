@@ -2451,7 +2451,97 @@ static int tess_file_release(struct inode *inode, struct file *file)
 	return 0;
 }
 
-#define TESS_MIGRATE_BATCH 16
+/* Blocks a file's move maps at once (4 MiB of 64 KiB blocks), and the
+ * most one copy I/O of them carries (1 MiB). */
+#define TESS_MIGRATE_BATCH 64
+#define TESS_MOVE_MERGE 16
+
+/* A batch of a file's move: its items, one buffer block per item, and
+ * the runs of items copied with one read and one write each. */
+struct tess_move_batch {
+	struct tess_sb *s;
+	const struct tess_migrate *v;
+	u8 *buf;
+	u64 bs;
+	u32 n_run;
+	u8 run_first[TESS_MIGRATE_BATCH];
+	u8 run_len[TESS_MIGRATE_BATCH];
+};
+
+/* Item `b` continues the run ending at item `a` (one read, one write). */
+static bool move_follows(const struct tess_migrate *a,
+			 const struct tess_migrate *b, u64 bs)
+{
+	return b->how != TESS_MOVE_LOST && a->from_disk == b->from_disk &&
+	       a->from_off + bs == b->from_off && a->to_disk == b->to_disk &&
+	       a->to_off + bs == b->to_off;
+}
+
+/* Copy run `r` of the batch: read where its first item says (a repair
+ * reads another copy of the block), write it to the new copy. */
+static int move_run(void *arg, int r)
+{
+	struct tess_move_batch *b = arg;
+	const struct tess_migrate *it = &b->v[b->run_first[r]];
+	size_t len = b->run_len[r] * b->bs;
+	void *p = b->buf + b->run_first[r] * b->bs;
+	int err;
+
+	tess_job_throttle(len);
+	err = tess_disk_rw(b->s, it->from_disk, it->from_off, p, len, false);
+	if (!err)
+		err = tess_disk_rw(b->s, it->to_disk, it->to_off, p, len, true);
+	return err;
+}
+
+/*
+ * Copy the `n` items of `v` (TESS_MIGRATE_BATCH at most) and make the
+ * copies durable. GPFS restripes with many block copies in flight per
+ * node; one block read and written at a time, a repair ran at 28 MiB/s
+ * on disks that take 150. Items next to each other on both sides go as
+ * one I/O, and the runs are copied at once (jobio_wq).
+ */
+static int move_copy(struct tess_sb *s, struct inode *inode,
+		     const struct tess_migrate *v, u32 n, u8 *buf)
+{
+	struct tess_move_batch *b;
+	u32 i, j, disks[TESS_MIGRATE_BATCH], nd = 0;
+	int err;
+
+	b = kzalloc(sizeof(*b), GFP_KERNEL);
+	if (!b)
+		return -ENOMEM;
+	*b = (struct tess_move_batch){ .s = s, .v = v, .buf = buf,
+				       .bs = s->block_size };
+	for (i = 0; i < n; i++) {
+		/* No good copy left (a lost disk removed): a hole. */
+		if (v[i].how == TESS_MOVE_LOST) {
+			pr_warn("tessera: inode %llu block %llu: no good copy left, lost (now a hole)\n",
+				(u64)inode->i_ino, v[i].logical);
+			continue;
+		}
+		if (b->n_run && i > 0 &&
+		    b->run_first[b->n_run - 1] + b->run_len[b->n_run - 1] == i &&
+		    b->run_len[b->n_run - 1] < TESS_MOVE_MERGE &&
+		    move_follows(&v[i - 1], &v[i], b->bs)) {
+			b->run_len[b->n_run - 1]++;
+		} else {
+			b->run_first[b->n_run] = i;
+			b->run_len[b->n_run] = 1;
+			b->n_run++;
+		}
+		for (j = 0; j < nd && disks[j] != v[i].to_disk; j++)
+			;
+		if (j == nd)
+			disks[nd++] = v[i].to_disk;
+	}
+	err = tess_parallel(tm.jobio_wq, b->n_run, move_run, b);
+	/* The copies are durable before anything points at them. */
+	for (j = 0; !err && j < nd; j++)
+		err = tess_disk_flush(s, disks[j]);
+	kfree(b);
+	return err;
+}
 
 /*
  * Move a regular file's data blocks (§17.3, §18.2): `kind`/`arg` as a
@@ -2466,13 +2556,13 @@ int tess_move(struct inode *inode, u32 kind, u32 arg, u64 *moved)
 	u64 bs = s->block_size, first = 0, next;
 	void *buf;
 	bool more = true;
-	u32 n, i;
+	u32 n;
 	int err;
 
 	if (!S_ISREG(inode->i_mode))
 		return -EINVAL;
 	v = kcalloc(TESS_MIGRATE_BATCH, sizeof(*v), GFP_KERNEL);
-	buf = kvmalloc(bs, GFP_KERNEL);
+	buf = kvmalloc(TESS_MIGRATE_BATCH * bs, GFP_KERNEL);
 	if (!v || !buf) {
 		err = -ENOMEM;
 		goto free;
@@ -2494,26 +2584,7 @@ int tess_move(struct inode *inode, u32 kind, u32 arg, u64 *moved)
 		tess_meta_end(s);
 		if (err)
 			break;
-		for (i = 0; !err && i < n; i++) {
-			/* No good copy left (a lost disk removed): a hole. */
-			if (v[i].how == TESS_MOVE_LOST) {
-				pr_warn("tessera: inode %llu block %llu: no good copy left, lost (now a hole)\n",
-					(u64)inode->i_ino, v[i].logical);
-				continue;
-			}
-			/* A copy is read from where its item says: a repair
-			 * reads another copy of the block. */
-			err = tess_disk_rw(s, v[i].from_disk, v[i].from_off,
-					   buf, bs, false);
-			if (!err)
-				err = tess_disk_rw(s, v[i].to_disk,
-						   v[i].to_off, buf, bs, true);
-		}
-		/* The copies are durable before anything points at them. */
-		for (i = 0; !err && i < n; i++)
-			if (v[i].how != TESS_MOVE_LOST &&
-			    (!i || v[i].to_disk != v[i - 1].to_disk))
-				err = tess_disk_flush(s, v[i].to_disk);
+		err = move_copy(s, inode, v, n, buf);
 		if (err)
 			break;
 		err = tess_meta_begin(s, TESS_MODE_XW);
@@ -2551,6 +2622,37 @@ int tess_migrate(struct inode *inode, u32 pool, u64 *moved)
 }
 
 #define TESS_JOB_BATCH 64
+#define TESS_JOB_WORKERS_MAX 64
+
+/* Files of a job chunk moved at once (tess_job_workers of them). */
+struct tess_job_files {
+	struct inode *inode[TESS_JOB_WORKERS_MAX];
+	u64 moved[TESS_JOB_WORKERS_MAX];
+	u32 n, kind, arg;
+};
+
+static int job_move_one(void *arg, int i)
+{
+	struct tess_job_files *f = arg;
+	int err = tess_move(f->inode[i], f->kind, f->arg, &f->moved[i]);
+
+	return err == -ESTALE ? 0 : err;
+}
+
+/* Move the files gathered in `f` at once; drop them. */
+static int job_move_files(struct tess_job_files *f, u64 *moved)
+{
+	int err = tess_parallel(tm.job_wq, f->n, job_move_one, f);
+	u32 i;
+
+	for (i = 0; i < f->n; i++) {
+		*moved += f->moved[i];
+		f->moved[i] = 0;
+		iput(f->inode[i]);
+	}
+	f->n = 0;
+	return err;
+}
 
 /*
  * One chunk of a parallel admin job (§18.2): move the data of every
@@ -2560,12 +2662,20 @@ int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 		 u64 *inodes, u64 *moved)
 {
 	u64 *v = kmalloc_array(TESS_JOB_BATCH, sizeof(*v), GFP_KERNEL);
+	struct tess_job_files *files = kzalloc(sizeof(*files), GFP_KERNEL);
+	u32 workers = clamp_t(u32, READ_ONCE(tess_job_workers), 1,
+			      TESS_JOB_WORKERS_MAX);
 	u64 from = q->from_ino;
 	u32 n, i;
 	int err = 0;
 
-	if (!v)
+	if (!v || !files) {
+		kfree(v);
+		kfree(files);
 		return -ENOMEM;
+	}
+	files->kind = q->kind;
+	files->arg = q->arg;
 	if (q->kind == TESS_JOB_REPAIR || q->kind == TESS_JOB_REPLICATE_META ||
 	    q->kind == TESS_JOB_EMPTY_DISK) {
 		/*
@@ -2629,6 +2739,7 @@ int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 		}
 		if (q->kind == TESS_JOB_REPLICATE_META) {
 			kfree(v);
+			kfree(files);
 			return err;
 		}
 	}
@@ -2672,16 +2783,25 @@ int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 				err = PTR_ERR(inode);
 				break;
 			}
-			err = tess_move(inode, q->kind, q->arg, moved);
-			iput(inode);
-			if (err == -ESTALE)
-				err = 0;
+			/* Moved `workers` at once (GPFS restripes with
+			 * pitWorkerThreadsPerNode threads per node). */
+			files->inode[files->n++] = inode;
+			if (files->n == workers)
+				err = job_move_files(files, moved);
 			cond_resched();
 		}
 		if (!err && (n < TESS_JOB_BATCH || (n && v[n - 1] >= q->to_ino)))
 			break;
 	}
+	if (!err) {
+		err = job_move_files(files, moved);
+	} else {
+		/* Failed: the files gathered are not moved. */
+		for (i = 0; i < files->n; i++)
+			iput(files->inode[i]);
+	}
 	kfree(v);
+	kfree(files);
 	return err;
 }
 
