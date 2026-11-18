@@ -132,3 +132,56 @@ one ZFS pool behind per-VM caps; on separate machines remote reads and
 writes would cost more. Run it yourself: `tests/vm/ceph.sh create` once,
 then `tests/vm/bench.sh xfs tess1 tess3 tess3c2 ceph1 ceph3 ceph3c2` (see
 [development.md](development.md)).
+
+## Several I/Os in flight (2026-11-18)
+
+Build `fb80466` against `1484f2a`: several I/Os in flight per request,
+direct I/O and page cache I/O straight from the user's or the cache's pages
+(§11.4, §11.6), NSD requests on their own queues (§13.5) and block copy
+jobs copying a file's blocks in parallel batches (§18.2). Same host, one
+session each, three rounds (`BENCH_CEPH=0 BENCH_TESTS=seq,dio,jobs
+tests/vm/bench.sh tess1 tess3 tess3c2`). Medians, each run's range in
+brackets; the ratio is after/before, and before/after for CPU time, where
+less is better. `dio` is O_DIRECT through fio's libaio, 16 I/Os in flight:
+1 MiB sequential, and 4 KiB random for 30 s.
+
+| Case | Test | Unit | Before | After | Ratio |
+|---|---|---|---|---|---|
+| tess1 | seq-write | MiB/s | 88 [80-107] | 78 [74-145] | 0.89 |
+| tess1 | seq-write-cpu | ms/GiB | 1 640 [1 510-1 890] | 985 [885-1 155] | 1.66 |
+| tess1 | seq-read | MiB/s | 400 [385-400] | 399 [390-400] | 1.00 |
+| tess1 | seq-read-cpu | ms/GiB | 1 890 [1 640-1 935] | 1 150 [1 110-1 245] | 1.64 |
+| tess1 | dio-write | MiB/s | 75 [68-75] | 72 [68-89] | 0.96 |
+| tess1 | dio-read | MiB/s | 260 [256-323] | 390 [383-390] | 1.50 |
+| tess1 | dio-randread-4k | IOPS | 9 295 [8 698-10 171] | 9 202 [9 066-9 624] | 0.99 |
+| tess1 | dio-randwrite-4k | IOPS | 8 121 [8 081-8 429] | 8 258 [7 767-8 295] | 1.02 |
+| tess3 | seq-write | MiB/s | 81 [79-91] | 101 [81-122] | 1.25 |
+| tess3 | seq-read | MiB/s | 1 058 [947-1 080] | 1 080 [1 073-1 110] | 1.02 |
+| tess3 | dio-write | MiB/s | 53 [47-59] | 53 [49-54] | 1.01 |
+| tess3 | dio-read | MiB/s | 337 [317-344] | 982 [980-1 027] | 2.91 |
+| tess3 | dio-randread-4k | IOPS | 9 135 [8 397-10 094] | 9 726 [9 714-9 932] | 1.06 |
+| tess3 | dio-randwrite-4k | IOPS | 8 495 [8 343-8 595] | 8 511 [8 308-8 832] | 1.00 |
+| tess3 | replicate | MiB/s | 21 [20-21] | 34 [32-37] | 1.62 |
+| tess3c2 | seq-write | MiB/s | 44 [42-46] | 42 [41-47] | 0.95 |
+| tess3c2 | seq-read | MiB/s | 1 124 [875-1 125] | 1 140 [1 140-1 149] | 1.01 |
+| tess3c2 | dio-write | MiB/s | 22 [21-22] | 29 [28-32] | 1.36 |
+| tess3c2 | dio-read | MiB/s | 402 [401-420] | 1 055 [1 034-1 070] | 2.62 |
+| tess3c2 | dio-randread-4k | IOPS | 12 301 [11 213-12 314] | 13 143 [12 882-13 433] | 1.07 |
+| tess3c2 | dio-randwrite-4k | IOPS | 5 236 [4 956-5 684] | 6 073 [5 693-6 280] | 1.16 |
+| tess3c2 | scrub | MiB/s | 118 [118-125] | 124 [119-125] | 1.05 |
+| tess3c2 | repair | MiB/s | 24 [23-27] | 30 [29-30] | 1.25 |
+
+- **O_DIRECT reads** reach the 400 MiB/s disk cap on one node (1.50×) and
+  2.6-2.9× on three: a request's blocks are read at once rather than one
+  after another through a bounce buffer.
+- **Kernel CPU per GiB** is 40% lower for buffered writes and reads: the
+  page cache's folios go to the disk without a copy. The disk cap hides it
+  in MiB/s on one node.
+- **Block copy jobs**: replicating is 1.62× and repair 1.25×, as each node
+  copies four files at once and a file's blocks in batches.
+- **Writes with two copies** gain where waiting dominated: O_DIRECT
+  sequential 1.36×, random 4 KiB 1.16×.
+- One-copy sequential and O_DIRECT writes and the random 4 KiB rows are at
+  parity: the host's shared ZFS pool limits them, below the per-VM caps.
+  `tess1` seq-write's lower median is inside its spread (one run was
+  145 MiB/s).
