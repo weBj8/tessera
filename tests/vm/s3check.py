@@ -452,7 +452,7 @@ def main():
         versioning(w, r, cs, ARGS.create + "-v")
         policy(w, r, B, P)
         if ARGS.lifecycle:
-            lifecycle(w, r, ARGS.create + "-lc")
+            lifecycle(w, r, cs, ARGS.create + "-lc")
 
     print(f"s3check: {N} checks passed", flush=True)
 
@@ -565,9 +565,11 @@ def policy(w, r, B, P):
     w.delete_objects(Bucket=B, Delete={"Objects": [{"Key": P + "pub/x"}, {"Key": P + "pub/secret"}]})
 
 
-def lifecycle(w, r, lb):
+def lifecycle(w, r, cs, lb):
     w.create_bucket(Bucket=lb)
+    eventually("lifecycle bucket on every node", lambda: all(lb in [b["Name"] for b in c.list_buckets()["Buckets"]] for c in cs))
     w.put_bucket_versioning(Bucket=lb, VersioningConfiguration={"Status": "Enabled"})
+    eventually("its versioning on every node", lambda: all(c.get_bucket_versioning(Bucket=lb).get("Status") == "Enabled" for c in cs))
     w.put_object(Bucket=lb, Key="tmp/a", Body=b"1")
     w.put_object(Bucket=lb, Key="tmp/a", Body=b"2")
     w.put_object(Bucket=lb, Key="keep/b", Body=b"1")
@@ -579,6 +581,7 @@ def lifecycle(w, r, lb):
     w.put_bucket_lifecycle_configuration(Bucket=lb, LifecycleConfiguration=rules)
     got = w.get_bucket_lifecycle_configuration(Bucket=lb)["Rules"]
     check("lifecycle stored", got[0]["ID"] == "tmp" and got[0]["Expiration"]["Days"] == 1, str(got))
+    eventually("lifecycle on every node", lambda: all(code_of(lambda: c.get_bucket_lifecycle_configuration(Bucket=lb)) is None for c in cs))
     t = time.time() + ARGS.lifecycle
     while time.time() < t:
         vs = r.list_object_versions(Bucket=lb, Prefix="tmp/").get("Versions", [])
