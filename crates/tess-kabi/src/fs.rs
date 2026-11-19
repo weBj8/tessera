@@ -375,10 +375,11 @@ fn cts(t: Ts) -> tess_ts {
     }
 }
 
-/// Inode numbers of snapshot files (§16.1): `snapshot id << 48 | ino`.
-/// An id names one snapshot forever (slots are reused), so a cached
-/// inode of a deleted snapshot goes stale.
-pub const TESS_SNAP_SHIFT: u32 = 48;
+/// Inode numbers of snapshot files (§16.1): `snapshot id << 40 | ino`
+/// (ids below 2^22, user inodes below 2^40). An id names one snapshot
+/// forever (slots are reused), so a cached inode of a deleted snapshot
+/// goes stale.
+pub const TESS_SNAP_SHIFT: u32 = 40;
 
 fn split_view(ino: u64) -> (u64, Option<u64>) {
     match ino >> TESS_SNAP_SHIFT {
@@ -5677,6 +5678,7 @@ pub unsafe extern "C" fn tess_fileset_parse(
     name: *mut u8,
     name_len: *mut usize,
     op: *mut u32,
+    independent: *mut u8,
 ) -> i32 {
     // SAFETY: caller contract.
     let Ok(r) = tess_proto::ctl::FilesetReq::from_slice(unsafe { slice(blob, len) }) else {
@@ -5693,6 +5695,7 @@ pub unsafe extern "C" fn tess_fileset_parse(
         core::ptr::copy_nonoverlapping(r.name.0.as_ptr(), name, r.name.0.len());
         put(name_len, r.name.0.len());
         put(op, u32::from(r.op));
+        put(independent, u8::from(r.independent));
     }
     0
 }
@@ -5710,6 +5713,7 @@ pub unsafe extern "C" fn tess_fs_fileset(
     ino: u64,
     name: *const u8,
     name_len: usize,
+    independent: u8,
     now: tess_ts,
     out: *mut u8,
     cap: usize,
@@ -5729,7 +5733,7 @@ pub unsafe extern "C" fn tess_fs_fileset(
                 .find(|e| e.name == name && e.root_ino == ino)
             {
                 Some(e) => alloc::vec![e.id],
-                None => alloc::vec![x.fileset_create(name, ino, ts(now))?],
+                None => alloc::vec![x.fileset_create_in(name, ino, independent != 0, ts(now))?],
             },
             TESS_FSET_DELETE => {
                 if x.filesets()?.iter().any(|e| e.name == name) {
@@ -5755,6 +5759,7 @@ pub unsafe extern "C" fn tess_fs_fileset(
                 created_ns: e.created_ns,
                 used_bytes: q.used_bytes,
                 used_inodes: q.used_inodes,
+                independent: e.independent,
             });
         }
         Ok(tess_proto::ctl::FilesetReply { filesets: v })
@@ -5797,13 +5802,16 @@ pub unsafe extern "C" fn tess_snap_parse(
     name: *mut u8,
     name_len: *mut usize,
     op: *mut u32,
+    fset: *mut u8,
+    fset_len: *mut usize,
+    ext: *mut u8,
 ) -> i32 {
     // SAFETY: caller contract.
     let Ok(r) = tess_proto::ctl::SnapReq::from_slice(unsafe { slice(blob, len) }) else {
         return TESS_EINVAL;
     };
     let p = &r.path.0;
-    if p.len() >= cap || path.is_null() || name.is_null() {
+    if p.len() >= cap || path.is_null() || name.is_null() || fset.is_null() {
         return TESS_EINVAL;
     }
     // SAFETY: caller contract; `p.len() < cap`, names are at most 64.
@@ -5813,31 +5821,106 @@ pub unsafe extern "C" fn tess_snap_parse(
         core::ptr::copy_nonoverlapping(r.name.0.as_ptr(), name, r.name.0.len());
         put(name_len, r.name.0.len());
         put(op, u32::from(r.op));
+        core::ptr::copy_nonoverlapping(r.fileset.0.as_ptr(), fset, r.fileset.0.len());
+        put(fset_len, r.fileset.0.len());
+        put(ext, u8::from(r.ext));
     }
     0
 }
 
-/// Create snapshot `name` (barrier token in `XW`); `*id` its id.
+/// The inode space of fileset `name` (§16.2): 0 for none (the whole file
+/// system), `NoEnt` for no such fileset.
+fn space_named(x: &mut Fs, name: &[u8]) -> Result<u32, tess_core::fs::FsError> {
+    if name.is_empty() {
+        return Ok(0);
+    }
+    x.filesets()?
+        .iter()
+        .find(|e| e.name == name)
+        .map(|e| e.id)
+        .ok_or(tess_core::fs::FsError::NoEnt)
+}
+
+/// The root directory of inode space `space`: the root directory, or the
+/// independent fileset's.
+fn space_root(x: &mut Fs, space: u32) -> Result<u64, tess_core::fs::FsError> {
+    if space == 0 {
+        return Ok(tess_core::fs::geo::sysino::ROOT);
+    }
+    x.filesets()?
+        .iter()
+        .find(|e| e.id == space && e.independent)
+        .map(|e| e.root_ino)
+        .ok_or(tess_core::fs::FsError::NoEnt)
+}
+
+/// Create snapshot `name` (barrier token in `XW`) of the whole file
+/// system or of independent fileset `fset` (`fset_len` 0: none); `ext`:
+/// feature level 7 allows fileset snapshots, more than 16 and ids from
+/// 2^15 on (§18.4). `*id` its id.
 ///
 /// # Safety
-/// `f` live; `name` readable for `len`; `id` writable.
+/// `f` live; `name` readable for `len`, `fset` for `fset_len`; `id`
+/// writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_snapshot_create(
     f: *mut tess_fs,
     name: *const u8,
     len: usize,
+    fset: *const u8,
+    fset_len: usize,
+    ext: u8,
     now: tess_ts,
     id: *mut u64,
 ) -> i32 {
     // SAFETY: caller contract.
-    let (Some(f), name) = (unsafe { fs(f) }, unsafe { slice(name, len) }) else {
+    let (Some(f), name, fset) = (unsafe { fs(f) }, unsafe { slice(name, len) }, unsafe {
+        slice(fset, fset_len)
+    }) else {
         return TESS_EINVAL;
     };
     // SAFETY: caller contract.
     result(
-        f.fs().and_then(|x| x.snapshot_create(name, ts(now))),
+        f.fs().and_then(|x| {
+            let space = space_named(x, fset)?;
+            x.snapshot_create_in(name, space, ext != 0, ts(now))
+        }),
         |i| unsafe { put(id, i) },
     )
+}
+
+/// Whether directory `dir` holds a `.snapshots` (§16.1): the root
+/// directory (space 0) and the root of an independent fileset (its
+/// space, `*space`); `-ENOENT` for any other.
+///
+/// # Safety
+/// `f` live; `space` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_snapdir_space(f: *mut tess_fs, dir: u64, space: *mut u32) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    if dir == tess_core::fs::geo::sysino::ROOT {
+        // SAFETY: caller contract.
+        unsafe { put(space, 0) };
+        return 0;
+    }
+    let r = f.fs().and_then(|x| {
+        Ok(x.filesets()?
+            .iter()
+            .find(|e| e.root_ino == dir && e.independent)
+            .map(|e| e.id))
+    });
+    match r {
+        Ok(Some(s)) => {
+            // SAFETY: caller contract.
+            unsafe { put(space, s) };
+            0
+        }
+        Ok(None) => -2,
+        Err(e) => errno(e),
+    }
 }
 
 /// One step of deleting snapshot `name`; `*done` once it is gone.
@@ -5862,14 +5945,15 @@ pub unsafe extern "C" fn tess_fs_snapshot_delete_step(
     )
 }
 
-/// Inode number of the root of snapshot `name` (`.snapshots/NAME`), or
-/// `-ENOENT`.
+/// Inode number of the root of snapshot `name` of inode space `space`
+/// (`.snapshots/NAME` in the space's root directory), or `-ENOENT`.
 ///
 /// # Safety
 /// `f` live; `name` readable for `len`; `ino` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_snapshot_root(
     f: *mut tess_fs,
+    space: u32,
     name: *const u8,
     len: usize,
     ino: *mut u64,
@@ -5884,27 +5968,35 @@ pub unsafe extern "C" fn tess_fs_snapshot_root(
     let id = f.fs.as_ref().and_then(Fs::geometry).and_then(|g| {
         g.snaps
             .iter()
-            .find(|s| s.name == name && s.state == tess_format::systab::snap_state::VALID)
+            .find(|s| {
+                s.name == name
+                    && s.space == space
+                    && s.state == tess_format::systab::snap_state::VALID
+            })
             .map(|s| s.id)
     });
-    match id {
+    let Some(id) = id else {
+        return -2;
+    };
+    match f.fs().and_then(|x| space_root(x, space)) {
         // SAFETY: caller contract.
-        Some(id) => unsafe {
-            put(ino, join_view(tess_core::fs::geo::sysino::ROOT, Some(id)));
+        Ok(root) => unsafe {
+            put(ino, join_view(root, Some(id)));
             0
         },
-        None => -2,
+        Err(e) => errno(e),
     }
 }
 
-/// The `i`-th valid snapshot: its name (64 bytes) and root inode number;
-/// `-ENOENT` past the last.
+/// The `i`-th valid snapshot of inode space `space`: its name (64
+/// bytes) and root inode number; `-ENOENT` past the last.
 ///
 /// # Safety
 /// `f` live; `name` writable for 64 bytes; `len`, `ino` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_snapshot_at(
     f: *mut tess_fs,
+    space: u32,
     i: u32,
     name: *mut u8,
     len: *mut usize,
@@ -5923,19 +6015,24 @@ pub unsafe extern "C" fn tess_fs_snapshot_at(
     let Some(s) = g
         .snaps
         .iter()
-        .filter(|s| s.state == tess_format::systab::snap_state::VALID)
+        .filter(|s| s.state == tess_format::systab::snap_state::VALID && s.space == space)
         .nth(i as usize)
+        .cloned()
     else {
         return -2;
     };
     if name.is_null() || s.name.len() > 64 {
         return TESS_EINVAL;
     }
+    let root = match f.fs().and_then(|x| space_root(x, space)) {
+        Ok(r) => r,
+        Err(e) => return errno(e),
+    };
     // SAFETY: caller contract.
     unsafe {
         core::ptr::copy_nonoverlapping(s.name.as_ptr(), name, s.name.len());
         put(len, s.name.len());
-        put(ino, join_view(tess_core::fs::geo::sysino::ROOT, Some(s.id)));
+        put(ino, join_view(root, Some(s.id)));
     }
     0
 }
@@ -5955,8 +6052,8 @@ pub unsafe extern "C" fn tess_fs_snapshot_list(
     let Some(f) = (unsafe { fs(f) }) else {
         return TESS_EINVAL;
     };
-    match f.fs().and_then(|x| x.snapshots()) {
-        Ok(v) => {
+    match f.fs().and_then(|x| Ok((x.snapshots()?, x.filesets()?))) {
+        Ok((v, sets)) => {
             let rep = tess_proto::ctl::SnapReply {
                 snaps: v
                     .into_iter()
@@ -5966,6 +6063,12 @@ pub unsafe extern "C" fn tess_fs_snapshot_list(
                         created_ns: s.created_ns,
                         deleting: s.deleting,
                         dead_blocks: s.dead_blocks,
+                        fileset: tess_proto::wire::Bytes(
+                            sets.iter()
+                                .find(|e| s.space != 0 && e.id == s.space)
+                                .map(|e| e.name.clone())
+                                .unwrap_or_default(),
+                        ),
                     })
                     .collect(),
             };

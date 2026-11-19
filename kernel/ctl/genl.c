@@ -244,6 +244,7 @@ static int tess_fileset_cmd(struct sk_buff *skb, struct genl_info *info)
 	struct tess_sb *s;
 	size_t name_len;
 	u32 op, n = 0;
+	u8 independent = 0;
 	u8 *out;
 	int err;
 
@@ -256,7 +257,8 @@ static int tess_fileset_cmd(struct sk_buff *skb, struct genl_info *info)
 		goto free;
 	}
 	err = tess_fileset_parse(nla_data(a), nla_len(a), path_s,
-				 TESS_MAX_POOL_PATH + 1, name, &name_len, &op);
+				 TESS_MAX_POOL_PATH + 1, name, &name_len, &op,
+				 &independent);
 	if (!err)
 		err = kern_path(path_s, LOOKUP_FOLLOW, &path);
 	if (err)
@@ -275,8 +277,8 @@ static int tess_fileset_cmd(struct sk_buff *skb, struct genl_info *info)
 	if (err)
 		goto put;
 	err = TESS_RUN(s, tess_fs_fileset(s->fs, op, inode->i_ino, (u8 *)name,
-					  name_len, tess_now(), out,
-					  TESS_STATUS_MAX, &n));
+					  name_len, independent, tess_now(),
+					  out, TESS_STATUS_MAX, &n));
 	tess_meta_end(s);
 	/* Cached attributes (the fileset of the root) are checked again. */
 	if (!err && op != TESS_FSET_LIST && op != TESS_FSET_OF)
@@ -295,10 +297,11 @@ free:
 static int tess_snapshot_cmd(struct sk_buff *skb, struct genl_info *info)
 {
 	struct nlattr *a = info->attrs[TESS_A_BLOB];
-	char *path_s, name[64];
+	char *path_s, name[64], fset[64];
 	struct path path;
 	struct inode *inode;
-	size_t name_len;
+	size_t name_len, fset_len = 0;
+	u8 ext = 0;
 	u32 op, n = 0;
 	u8 *out;
 	int err;
@@ -312,7 +315,8 @@ static int tess_snapshot_cmd(struct sk_buff *skb, struct genl_info *info)
 		goto free;
 	}
 	err = tess_snap_parse(nla_data(a), nla_len(a), path_s,
-			      TESS_MAX_POOL_PATH + 1, name, &name_len, &op);
+			      TESS_MAX_POOL_PATH + 1, name, &name_len, &op,
+			      fset, &fset_len, &ext);
 	if (!err)
 		err = kern_path(path_s, LOOKUP_FOLLOW, &path);
 	if (err)
@@ -323,7 +327,8 @@ static int tess_snapshot_cmd(struct sk_buff *skb, struct genl_info *info)
 		goto put;
 	}
 	err = tess_snapshot_op(TESS_SB(inode->i_sb), op, (u8 *)name, name_len,
-			       out, TESS_STATUS_MAX, &n);
+			       (u8 *)fset, fset_len, ext, out,
+			       TESS_STATUS_MAX, &n);
 	if (!err)
 		err = reply_blob(info, TESS_CMD_SNAPSHOT, out, n);
 put:

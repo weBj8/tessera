@@ -805,6 +805,49 @@ sys.exit(1)' $m/outside $m/proj/outside && rm $m/outside"
 	done
 	vm "${VMS[0]}" "rm -rf $m/snapd"
 
+	log "fileset snapshots: an independent fileset as it was under its root's .snapshots, the rest written in place (§16.1)"
+	local fsha
+	vm "${VMS[0]}" "mkdir $m/ind && tess fileset create ind $m/ind --independent"
+	vm "${VMS[1]}" "mkdir $m/ind/sub && dd if=/dev/urandom of=$m/ind/sub/f bs=1M count=4 status=none && echo keep >$m/ind/gone && echo outside >$m/plain && sync"
+	fsha=$(vm "${VMS[1]}" "sha256sum <$m/ind/sub/f")
+	vm "${VMS[2]}" "tess snapshot create $m fs1 --fileset ind"
+	vm "${VMS[0]}" "dd if=/dev/urandom of=$m/ind/sub/f bs=1M count=1 conv=notrunc status=none && rm $m/ind/gone && echo new >$m/ind/new && echo changed >$m/plain && sync"
+	for v in "${VMS[@]}"; do
+		vm "$v" "ls $m/ind/.snapshots | grep -qx fs1"
+		vm "$v" "! ls $m/.snapshots | grep -qx fs1"
+		[ "$(vm "$v" "sha256sum <$m/ind/.snapshots/fs1/sub/f")" = "$fsha" ]
+		[ "$(vm "$v" "cat $m/ind/.snapshots/fs1/gone")" = keep ]
+		vm "$v" "! test -e $m/ind/.snapshots/fs1/new"
+		if vm "$v" "echo x >>$m/ind/.snapshots/fs1/sub/f" 2>/dev/null; then
+			log "FAIL: wrote into a fileset snapshot on $v"
+			return 1
+		fi
+	done
+	vm "${VMS[0]}" "tess snapshot list $m" | tee -a "$LOGS/cluster.snapshots"
+	grep -q ' fs1 .* ind ' "$LOGS/cluster.snapshots"
+	vm "${VMS[1]}" "rm -rf $m/ind/sub $m/ind/new"
+	if vm "${VMS[1]}" "tess fileset delete $m ind" 2>/dev/null; then
+		log "FAIL: deleted an independent fileset with a snapshot"
+		return 1
+	fi
+	vm "${VMS[2]}" "tess snapshot delete $m fs1"
+	vm "${VMS[1]}" "tess fileset delete $m ind && rmdir $m/ind && rm $m/plain"
+
+	log "more than 16 snapshots at once (§16.1)"
+	local i
+	for i in $(seq 1 20); do
+		vm "${VMS[$((i % ${#VMS[@]}))]}" "echo v$i >$m/many && sync && tess snapshot create $m m$i >/dev/null"
+	done
+	[ "$(vm "${VMS[1]}" "ls $m/.snapshots | wc -l")" = 20 ]
+	for i in 1 16 17 20; do
+		[ "$(vm "${VMS[2]}" "cat $m/.snapshots/m$i/many")" = "v$i" ]
+	done
+	for i in $(seq 1 20); do
+		vm "${VMS[0]}" "tess snapshot delete $m m$i >/dev/null"
+	done
+	[ -z "$(vm "${VMS[1]}" "ls $m/.snapshots")" ]
+	vm "${VMS[0]}" "rm $m/many"
+
 	log "shared writable mappings stay coherent across nodes"
 	vm "${VMS[0]}" "truncate -s 1M $m/mapped"
 	vm "${VMS[0]}" "/root/mmapw $m/mapped 100 stored-by-n1 6 200 12" >"$LOGS/mmap.out" &

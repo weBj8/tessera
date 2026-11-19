@@ -168,7 +168,9 @@ pub(crate) struct Ctx<'a> {
     /// newest snapshot. Deferred so that it never nests in a block map
     /// walk (kernel stack).
     pub snap_recs: Vec<(u64, Vec<u8>)>,
-    pub snap_dead: Vec<(DiskAddr, u64)>,
+    /// Blocks shared with a snapshot this operation dropped: `(block,
+    /// birth, copy target, space)` (§16.1).
+    pub snap_dead: Vec<(DiskAddr, u64, u64, u32)>,
     pub tx: Tx,
     /// This operation changed an inode file pointer: what it maps is not
     /// committed, so it does not go into the cache's inode file map.
@@ -185,7 +187,7 @@ pub(crate) struct Ctx<'a> {
 /// mappings; their contents have their own keys.
 fn mutable_ino(ino: u64) -> bool {
     ino >= sysino::FIRST_USER
-        || (sysino::SNAP_BASE..sysino::SNAP_BASE + u64::from(geo::MAX_SNAPS)).contains(&ino)
+        || (sysino::SNAP_BASE..sysino::SNAP_BASE + u64::from(geo::SHADOW_FILES)).contains(&ino)
         || matches!(
             ino,
             sysino::ROOT
@@ -564,7 +566,7 @@ impl Ctx<'_> {
             return Err(FsError::Perm);
         }
         // The newest snapshot keeps the record as it was (§16.1).
-        if snap::snapped(ino) && self.geo.snap_cow != 0 {
+        if snap::snapped(ino) && self.geo.snap_any() {
             self.cow_record(ino)?;
         }
         let (loc, off) = self.inode_loc(ino)?;

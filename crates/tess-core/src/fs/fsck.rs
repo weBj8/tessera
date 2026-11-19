@@ -601,7 +601,7 @@ fn sys_files(geo: &super::geo::Geometry) -> Vec<u64> {
         sysino::INO_ALLOC,
     ];
     v.extend(QUOTA_FILES);
-    v.extend((0..u64::from(super::geo::MAX_SNAPS)).map(|s| sysino::SNAP_BASE + s));
+    v.extend((0..u64::from(super::geo::SHADOW_FILES)).map(|s| sysino::SNAP_BASE + s));
     v.extend(geo.pool_ids().map(|p| sysino::ALLOC_MAP + u64::from(p)));
     v.extend((0..u64::from(geo.log_slots)).map(|s| sysino::JOURNAL_BASE + s));
     v

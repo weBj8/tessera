@@ -1559,6 +1559,65 @@ fn full_repair_reads_each_inode_region_once() {
     assert_eq!(c.names(0, a).len(), n / 2 + k);
 }
 
+/// Fileset snapshots across nodes (§16.1, §16.2): node 0 makes an
+/// independent fileset and, after node 1 wrote a file in it and one in the
+/// root fileset, a snapshot of it. Node 1 then maps a new block for the
+/// fileset's file (it knows the fileset's space: both were made under the
+/// barrier) and writes the root fileset's in place; every node reads the
+/// old block in the snapshot.
+#[test]
+fn fileset_snapshots_across_nodes() {
+    let mut c = Cluster::new(3);
+    let da = c.create(0, ROOT, "A", mode::S_IFDIR | 0o755).unwrap();
+    let fa = c
+        .op(0, |f| f.fileset_create_in(b"fa", da, true, now()))
+        .unwrap();
+    let a = c.create(1, da, "a", mode::S_IFREG | 0o644).unwrap();
+    let r = c.create(1, ROOT, "r", mode::S_IFREG | 0o644).unwrap();
+    // Becomes a dependent fileset of fa's space after the snapshot.
+    let dd = c.create(1, da, "D", mode::S_IFDIR | 0o755).unwrap();
+    let write = |c: &mut Cluster, node: usize, ino: u64, v: u8| {
+        let (loc, _) = c.op(node, |f| f.map(ino, 0, true)).unwrap().unwrap();
+        c.exec(IoReq::Write {
+            loc,
+            data: vec![v; 65536],
+            alt: tess_core::fs::cache::Alts::NONE,
+        });
+        loc
+    };
+    let la = write(&mut c, 1, a, 1);
+    let lr = write(&mut c, 1, r, 1);
+    c.op(1, |f| f.sync()).unwrap();
+    let sa = c
+        .op(0, |f| f.snapshot_create_in(b"sa", fa, true, now()))
+        .unwrap();
+    assert_ne!(write(&mut c, 1, a, 2), la, "a's block is shared with sa");
+    assert_eq!(write(&mut c, 1, r, 2), lr, "r is not in sa");
+    // A dependent fileset made in fa now (under the barrier): node 1
+    // knows its space at once, and copies D's block before adding a name.
+    c.op(0, |f| f.fileset_create_in(b"fd", dd, false, now()))
+        .unwrap();
+    c.create(1, dd, "late", mode::S_IFREG | 0o644).unwrap();
+    c.op(1, |f| f.sync()).unwrap();
+    for i in 0..3 {
+        c.nodes[i].as_mut().unwrap().set_view(Some(sa));
+        assert_eq!(c.lookup(i, da, "a"), Some(a), "node {i}");
+        let (l, _) = c.op(i, |f| f.map(a, 0, false)).unwrap().unwrap();
+        assert_eq!(l, la, "node {i}");
+        assert!(
+            c.lookup(i, dd, "late").is_none(),
+            "node {i} sees a later name in sa"
+        );
+        c.nodes[i].as_mut().unwrap().set_view(None);
+        assert!(c.lookup(i, dd, "late").is_some(), "node {i}");
+    }
+    while !c.op(2, |f| f.snapshot_delete_step(b"sa")).unwrap() {}
+    for i in 0..3 {
+        c.op(i, |f| f.refresh()).unwrap();
+        assert!(c.nodes[i].as_ref().unwrap().snapshot_id(b"sa").is_none());
+    }
+}
+
 /// A repair step commits this node's metadata only when the inode it
 /// copies has units dirty here (§12.7): node 0, writing a file of its
 /// own meanwhile, repairs node 1's directory without a commit, and

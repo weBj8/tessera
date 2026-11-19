@@ -244,7 +244,7 @@ impl Ctx<'_> {
             return Err(FsError::NoSpace);
         }
         // A block a snapshot shares is never rewritten in place (§16.1).
-        let shared = self.shared(ino, &d.xattr_blk);
+        let shared = self.shared(ino, &d.xattr_blk)?;
         if shared && let Some(a) = old_blk {
             self.free_owned_block(ino, a, old_birth)?;
             d.xattr_blk = BlockPtr::NULL;

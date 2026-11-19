@@ -212,7 +212,7 @@ impl Ctx<'_> {
     /// are copied to new blocks and the shared ones released to the newest
     /// snapshot. Nothing to do without a snapshot.
     pub(crate) fn cow_path(&mut self, ino: u64, logical: u64, leaf: bool) -> Result<(), FsError> {
-        if self.geo.snap_cow == 0 || !super::snap::snapped(ino) {
+        if !self.geo.snap_any() || !super::snap::snapped(ino) {
             return Ok(());
         }
         let per = self.per_ind();
@@ -235,7 +235,7 @@ impl Ctx<'_> {
                 return Ok(());
             }
             let level = d.levels - (depth as u8 - 1);
-            if self.shared(ino, &ptr) {
+            if self.shared(ino, &ptr)? {
                 ptr = self.cow_ind(ino, d.generation, at, &ptr, level, first)?;
             }
             let slot = *path.get(depth).ok_or(FsError::Corrupt)?;
@@ -253,7 +253,7 @@ impl Ctx<'_> {
             first += slot as u64 * s(level - 1)?;
             ptr = child;
         }
-        if leaf && self.shared(ino, &ptr) {
+        if leaf && self.shared(ino, &ptr)? {
             self.cow_leaf(ino, &d, at, &ptr, logical)?;
         }
         Ok(())
@@ -705,7 +705,7 @@ impl Ctx<'_> {
                 break;
             }
             let r = (from, to);
-            if self.shared(ino, &p) {
+            if self.shared(ino, &p)? {
                 if first >= from && first.saturating_add(top_span) <= to {
                     // Wholly freed: the snapshot keeps it as it is.
                     let n = self.release_tree(ino, d.generation, &p, d.levels, first)?;
@@ -766,7 +766,7 @@ impl Ctx<'_> {
                 continue;
             }
             let mut c = *c;
-            if level > 1 && self.shared(ino, &c) {
+            if level > 1 && self.shared(ino, &c)? {
                 if cf >= r.0 && cf.saturating_add(child_span) <= r.1 {
                     let n = self.release_tree(ino, gen_, &c, level - 1, cf)?;
                     *budget = budget.saturating_sub(n);

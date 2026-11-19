@@ -47,13 +47,29 @@ pub const MAX_LOG_SLOTS: u32 = (sysino::ALLOC_MAP - sysino::JOURNAL_BASE) as u32
 pub const MAX_POOLS: u16 = 16;
 
 /// Snapshots per file system (shadow inode files 16..32).
-pub const MAX_SNAPS: u16 = 16;
+pub const MAX_SNAPS: u16 = 256;
+/// Shadow inode files (inodes `SNAP_BASE..`): snapshot slot `s` lives in
+/// file `s % SHADOW_FILES` (§16.1).
+pub const SHADOW_FILES: u16 = 16;
+/// Snapshot ids stay below this: kernel inode numbers of snapshot files
+/// are `id << 40 | ino` (§16.1).
+pub const MAX_SNAP_ID: u64 = 1 << 22;
+/// Before feature level 7 (§18.4): 16 slots, ids below 2^15.
+pub const LEGACY_SNAPS: u16 = 16;
+pub const LEGACY_SNAP_ID: u64 = 1 << 15;
+/// User inode numbers stay below this: a shadow file's records of slot
+/// `s` take `2^32` blocks (§16.1), and inodes above it would be taken for
+/// snapshot files.
+pub const MAX_INODES: u64 = 1 << 36;
 
 /// A snapshot as the core uses it (§16.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snap {
     pub id: u64,
     pub slot: u16,
+    /// 0: the whole file system; else the independent fileset whose inode
+    /// space it covers (§16.1).
+    pub space: u32,
     /// `snap_state` (valid or being deleted).
     pub state: u8,
     pub created_ns: u64,
@@ -155,11 +171,44 @@ pub struct Geometry {
     /// are shared with it: copied on write, kept when dropped. Inode
     /// records not copied since it go to its shadow file first.
     pub snap_cow: u64,
+    /// Copy targets of the inode spaces with fileset snapshots (§16.1):
+    /// `(space, id)` by space, the newer of the space's newest valid
+    /// snapshot and `snap_cow`. Every other inode copies into `snap_cow`.
+    pub snap_cow_spaces: Vec<(u32, u64)>,
+    /// The inode space of every fileset outside space 0 (§16.2):
+    /// `(fileset, space)` by fileset.
+    pub fset_spaces: Vec<(u32, u32)>,
     /// Snapshots by increasing id.
     pub snaps: Vec<Snap>,
 }
 
 impl Geometry {
+    /// Whether a snapshot is the copy target of some inode (§16.1).
+    pub fn snap_any(&self) -> bool {
+        self.snap_cow != 0 || !self.snap_cow_spaces.is_empty()
+    }
+
+    /// The inode space of fileset `f` (§16.2).
+    pub fn space_of_fileset(&self, f: u32) -> u32 {
+        self.fset_spaces
+            .binary_search_by_key(&f, |(x, _)| *x)
+            .ok()
+            .and_then(|i| self.fset_spaces.get(i))
+            .map_or(0, |(_, s)| *s)
+    }
+
+    /// The copy target of an inode of space `space` (§16.1).
+    pub fn cow_of_space(&self, space: u32) -> u64 {
+        if space == 0 {
+            return self.snap_cow;
+        }
+        self.snap_cow_spaces
+            .binary_search_by_key(&space, |(x, _)| *x)
+            .ok()
+            .and_then(|i| self.snap_cow_spaces.get(i))
+            .map_or(self.snap_cow, |(_, id)| *id)
+    }
+
     pub fn block_size(&self) -> usize {
         1 << self.block_shift
     }
@@ -427,6 +476,8 @@ mod tests {
             pools: Vec::new(),
             snap_epoch: 0,
             snap_cow: 0,
+            snap_cow_spaces: Vec::new(),
+            fset_spaces: Vec::new(),
             snaps: Vec::new(),
         }
     }

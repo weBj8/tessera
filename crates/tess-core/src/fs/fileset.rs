@@ -13,12 +13,14 @@ use alloc::vec::Vec;
 
 use tess_format::block::BlockType;
 use tess_format::inode::{Ts, iflags};
-use tess_format::systab::{FilesetEntry, decode_table, encode_table, records_per_block};
+use tess_format::systab::{
+    FilesetEntry, decode_table, encode_table, fset_flags, records_per_block,
+};
 use tess_proto::types::{Mode, TokenKey};
 
 use super::bmap::Create;
 use super::geo::sysino;
-use super::ops::Fs;
+use super::ops::{Fs, barrier_key};
 use super::{Ctx, FsError};
 
 /// Longest fileset name.
@@ -29,6 +31,8 @@ pub const MAX_FSET_NAME: usize = 64;
 pub struct Fileset {
     pub id: u32,
     pub name: Vec<u8>,
+    /// An independent fileset: the root of an inode space (§16.2).
+    pub independent: bool,
     pub root_ino: u64,
     pub parent: u32,
     pub created_ns: u64,
@@ -83,6 +87,22 @@ impl Fs {
     /// Create fileset `name` rooted at the empty directory `root` (§16.2):
     /// files created below it belong to it.
     pub fn fileset_create(&mut self, name: &[u8], root: u64, now: Ts) -> Result<u32, FsError> {
+        self.fileset_create_in(name, root, false, now)
+    }
+
+    /// [`Fs::fileset_create`], `independent` (feature level 7, §18.4): the
+    /// fileset and those made inside it are an inode space of their own,
+    /// which fileset snapshots cover (§16.1). A fileset outside space 0
+    /// changes the spaces every node copies on write by: made under the
+    /// barrier, so every node reads the table again before its next
+    /// operation.
+    pub fn fileset_create_in(
+        &mut self,
+        name: &[u8],
+        root: u64,
+        independent: bool,
+        now: Ts,
+    ) -> Result<u32, FsError> {
         self.ready()?;
         if name.is_empty()
             || name.len() > MAX_FSET_NAME
@@ -91,7 +111,12 @@ impl Fs {
         {
             return Err(FsError::Inval);
         }
-        self.run(|c| {
+        // Builds before feature level 7 must not read an independent one.
+        if independent {
+            self.run(|c| c.need(barrier_key(), Mode::Xw))?;
+            self.need_snap_spaces()?;
+        }
+        let (id, v) = self.run(|c| {
             let mut v = c.filesets()?;
             if v.iter().any(|e| name_of(e) == name) {
                 return Err(FsError::Exist);
@@ -105,21 +130,39 @@ impl Fs {
                 return Err(FsError::NotEmpty);
             }
             let parent = d.fileset;
+            if independent || c.geo.space_of_fileset(parent) != 0 {
+                c.need(barrier_key(), Mode::Xw)?;
+            }
             d.fileset = id;
             d.flags |= iflags::FSET_ROOT;
             d.ctime = now;
             c.put_inode(root, &d)?;
             v.push(FilesetEntry {
                 id,
-                flags: 0,
+                flags: if independent {
+                    fset_flags::INDEPENDENT
+                } else {
+                    0
+                },
                 root_ino: root,
                 parent,
                 created_ns: now.sec.max(0) as u64 * 1_000_000_000 + u64::from(now.nsec),
                 name: super::mkfs::fset_name(name),
             });
             c.put_filesets(&v)?;
-            Ok(id)
-        })
+            Ok((id, v))
+        })?;
+        // This node's spaces now; the others read the table again with
+        // the barrier. (From the table written: reading it again here
+        // could need I/O, and the call would be made again.)
+        self.set_fileset_spaces(&v);
+        Ok(id)
+    }
+
+    fn set_fileset_spaces(&mut self, v: &[FilesetEntry]) {
+        if let Some(g) = self.geo_mut() {
+            g.fset_spaces = super::snap::fileset_spaces(v);
+        }
     }
 
     /// Every fileset.
@@ -131,6 +174,7 @@ impl Fs {
                 .map(|e| Fileset {
                     id: e.id,
                     name: name_of(e),
+                    independent: e.flags & fset_flags::INDEPENDENT != 0,
                     root_ino: e.root_ino,
                     parent: e.parent,
                     created_ns: e.created_ns,
@@ -141,16 +185,23 @@ impl Fs {
 
     /// Delete fileset `name`, whose root directory must be empty: its root
     /// becomes an ordinary directory of the parent fileset (then removable
-    /// with `rmdir`).
+    /// with `rmdir`). An independent one with snapshots can't be (§16.2);
+    /// one outside space 0 goes under the barrier, as it was made.
     pub fn fileset_delete(&mut self, name: &[u8]) -> Result<(), FsError> {
         self.ready()?;
-        self.run(|c| {
+        let v = self.run(|c| {
             let mut v = c.filesets()?;
             let i = v
                 .iter()
                 .position(|e| name_of(e) == name && e.id != 0)
                 .ok_or(FsError::NoEnt)?;
             let e = v.remove(i);
+            if c.geo.space_of_fileset(e.id) != 0 {
+                c.need(barrier_key(), Mode::Xw)?;
+            }
+            if c.geo.snaps.iter().any(|s| s.space == e.id) {
+                return Err(FsError::Busy);
+            }
             if !c.dir_is_empty(e.root_ino)? {
                 return Err(FsError::NotEmpty);
             }
@@ -158,8 +209,11 @@ impl Fs {
             d.fileset = e.parent;
             d.flags &= !iflags::FSET_ROOT;
             c.put_inode(e.root_ino, &d)?;
-            c.put_filesets(&v)
-        })
+            c.put_filesets(&v)?;
+            Ok(v)
+        })?;
+        self.set_fileset_spaces(&v);
+        Ok(())
     }
 
     /// Fileset of inode `ino`.

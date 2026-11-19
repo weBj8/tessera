@@ -1,50 +1,72 @@
 //! Snapshots (§16.1): read-only, copy-on-write images of the whole file
-//! system.
+//! system (global snapshots) or of one independent fileset's inode space
+//! (fileset snapshots, §16.2).
 //!
 //! - Every block pointer carries the *birth* epoch of its block: the id of
-//!   the newest snapshot taken before it was allocated. A user inode's
-//!   block born before the newest valid snapshot (`Geometry::snap_cow`)
-//!   is shared with it: it is never changed in place (a write goes to a
-//!   new block, after copying the old content) and never freed while the
-//!   snapshot exists (it goes to the snapshot's *dead list*).
-//! - Before the first change of a user inode's record after the newest
-//!   snapshot, the record is copied into that snapshot's *shadow inode
-//!   file* (system inode `SNAP_BASE + slot`, records at the inode file's
-//!   positions). A slot that was free is recorded as a free marker.
-//! - Reading snapshot `s` resolves inode `i` through the shadow files of
+//!   the newest snapshot taken before it was allocated. An inode's *copy
+//!   target* is the newest valid snapshot covering its space: the newest
+//!   global one or the newest of its space, whichever is newer
+//!   (`Geometry::cow_of_space`). A user inode's block born before its copy
+//!   target is shared with it: it is never changed in place (a write goes
+//!   to a new block, after copying the old content) and never freed while
+//!   the snapshot exists (it goes to the target's *dead list*, with its
+//!   space).
+//! - Before the first change of a user inode's record after its copy
+//!   target, the record is copied into the target's shadow records (at the
+//!   inode file's positions). A slot that was free is recorded as a free
+//!   marker.
+//! - Snapshot slot `s` lives in shadow inode file `SNAP_BASE + s % 16` from
+//!   logical block `(s / 16) << 33`: its records, then its dead list from
+//!   `DEAD_LB` on. A slot below 16 counts its dead list in its file's size
+//!   (as before there were more slots), the others in their dead list's
+//!   first entry.
+//! - Reading snapshot `s` resolves inode `i` through the shadow records of
 //!   `s` and every newer snapshot, then the live record (ditto
-//!   resolution); the trees it points to are immutable.
-//! - Deleting snapshot `x` (nearest older snapshot `p`): records of `x`
-//!   that `p` lacks move to `p` (`p`'s view fell through to them); dead
-//!   list entries born before `p` move to `p`'s dead list, the others are
-//!   freed; then `x`'s shadow file is emptied. Each step is one
-//!   transaction, so a deletion resumes after a crash.
+//!   resolution); the trees it points to are immutable. A fileset snapshot
+//!   shows its space only: a directory of another space is empty, any other
+//!   inode of another space stale.
+//! - Deleting snapshot `x`: each record of `x` moves to the nearest older
+//!   snapshot covering the record's space (a free marker: the nearest older
+//!   snapshot) unless that one has one; each dead list entry born before
+//!   the nearest older snapshot covering its space moves to that one's dead
+//!   list, the others are freed; then `x`'s blocks are freed. Each step is
+//!   one transaction, so a deletion resumes after a crash.
 //!
 //! Creating and deleting snapshots needs the barrier token in `Xw`: every
 //! other node has committed, checkpointed and dropped its cache, and
-//! re-reads the snapshot table before its next operation.
+//! re-reads the snapshot and fileset tables before its next operation.
 //!
-//! Shadow files are covered by `InodeObj{shadow ino}`; the snapshot table
-//! (inode 11) changes only under the barrier.
+//! A shadow file is covered by `InodeObj{shadow ino}` (the snapshots of one
+//! file share it); the snapshot table (inode 11) changes only under the
+//! barrier.
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use tess_format::addr::DiskAddr;
+use tess_format::addr::{BlockPtr, DiskAddr};
 use tess_format::block::BlockType;
-use tess_format::inode::{self, DiskInode, Ts};
-use tess_format::systab::{SnapshotEntry, decode_table, encode_table, snap_state};
+use tess_format::inode::{self, DiskInode, Ts, mode};
+use tess_format::systab::{
+    FilesetEntry, SnapshotEntry, decode_table, encode_table, fset_flags, snap_state,
+};
 use tess_proto::types::{Mode, TokenKey};
 
 use super::bmap::Create;
 use super::cache::Loc;
-use super::geo::{MAX_SNAPS, Snap, sysino};
+use super::geo::{
+    LEGACY_SNAP_ID, LEGACY_SNAPS, MAX_SNAP_ID, MAX_SNAPS, SHADOW_FILES, Snap, sysino,
+};
 use super::ops::{Fs, barrier_key};
 use super::{Ctx, FsError};
 
-/// First logical block of a shadow file's dead list (§16.1); records
-/// occupy the blocks below it.
+/// First logical block of a slot's dead list, from the slot's first block
+/// (§16.1); its records occupy the blocks below it.
 const DEAD_LB: u64 = 1 << 32;
-/// Bytes per dead list entry: disk (u32), pad, sub (u64), birth (u64).
+/// Logical blocks of one slot in its shadow file: records, then the dead
+/// list.
+const SLOT_SPAN: u64 = 1 << 33;
+/// Bytes per dead list entry: disk (u32), space (u32), sub (u64), birth
+/// (u64).
 const DEAD_ENT: usize = 24;
 /// Dead list entries handled per deletion step.
 const DEAD_BATCH: u64 = 256;
@@ -60,21 +82,45 @@ const FREE_MARK: u64 = u64::MAX;
 pub struct SnapInfo {
     pub id: u64,
     pub slot: u16,
+    /// 0: global; else the independent fileset it covers.
+    pub space: u32,
     pub name: Vec<u8>,
     pub created_ns: u64,
     pub deleting: bool,
-    /// Records copied into its shadow file, and blocks only it holds.
+    /// Blocks only it holds.
     pub dead_blocks: u64,
 }
 
+/// The shadow inode file holding snapshot slot `slot`.
 pub fn shadow_ino(slot: u16) -> u64 {
-    sysino::SNAP_BASE + u64::from(slot)
+    sysino::SNAP_BASE + u64::from(slot % SHADOW_FILES)
+}
+
+/// First logical block of slot `slot` in its shadow file.
+fn slot_base(slot: u16) -> u64 {
+    u64::from(slot / SHADOW_FILES) * SLOT_SPAN
 }
 
 fn shadow_key(slot: u16) -> TokenKey {
     TokenKey::InodeObj {
         ino: shadow_ino(slot),
     }
+}
+
+/// Index of dead list entry `i` of slot `slot`: past the count entry of a
+/// slot from 16 on.
+fn entry_index(slot: u16, i: u64) -> u64 {
+    if slot < SHADOW_FILES { i } else { i + 1 }
+}
+
+/// Whether snapshot `s` covers inode space `space`.
+fn covers(s: &Snap, space: u32) -> bool {
+    s.space == 0 || s.space == space
+}
+
+/// The nearest snapshot older than `v[i]` covering inode space `space`.
+fn older_covering(v: &[Snap], i: usize, space: u32) -> Option<Snap> {
+    v.get(..i)?.iter().rev().find(|s| covers(s, space)).cloned()
 }
 
 fn name_of(n: &[u8; 64]) -> Vec<u8> {
@@ -93,29 +139,110 @@ pub(crate) fn snapped(ino: u64) -> bool {
     ino >= sysino::FIRST_USER || ino == sysino::ROOT
 }
 
+/// The inode in record `rec`: `None` for a free slot or a free marker.
+fn rec_inode(rec: &[u8], ino: u64) -> Result<Option<DiskInode>, FsError> {
+    Ok(inode::read_record(rec, ino)?.filter(|d| d.snap_link != FREE_MARK))
+}
+
+/// The inode space of every fileset outside space 0 (§16.2): an
+/// independent fileset is its own, a dependent one its parent's. A parent
+/// is older than its children, so has a lower id.
+pub(crate) fn fileset_spaces(v: &[FilesetEntry]) -> Vec<(u32, u32)> {
+    let by_id: BTreeMap<u32, (u32, u32)> = v.iter().map(|e| (e.id, (e.flags, e.parent))).collect();
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for (id, (flags, parent)) in by_id {
+        let space = if flags & fset_flags::INDEPENDENT != 0 {
+            id
+        } else {
+            out.binary_search_by_key(&parent, |(f, _)| *f)
+                .ok()
+                .and_then(|i| out.get(i))
+                .map_or(0, |(_, s)| *s)
+        };
+        if space != 0 {
+            out.push((id, space));
+        }
+    }
+    out
+}
+
+/// The copy targets (§16.1): the newest valid global snapshot, and per
+/// space with valid fileset snapshots the newer of its newest and that.
+fn cow_targets(v: &[Snap]) -> (u64, Vec<(u32, u64)>) {
+    let valid = || v.iter().filter(|s| s.state == snap_state::VALID);
+    let global = valid()
+        .filter(|s| s.space == 0)
+        .map(|s| s.id)
+        .max()
+        .unwrap_or(0);
+    let mut spaces: BTreeMap<u32, u64> = BTreeMap::new();
+    for s in valid().filter(|s| s.space != 0) {
+        let e = spaces.entry(s.space).or_insert(0);
+        *e = (*e).max(s.id);
+    }
+    (
+        global,
+        spaces
+            .into_iter()
+            .map(|(s, id)| (s, id.max(global)))
+            .collect(),
+    )
+}
+
 impl Ctx<'_> {
+    /// The inode space of `ino` (§16.2): from its record as this operation
+    /// found it (a freed inode's too), else as it is now (an inode this
+    /// operation allocates); 0 without spaces.
+    pub(crate) fn space_of(&mut self, ino: u64) -> Result<u32, FsError> {
+        if self.geo.fset_spaces.is_empty() {
+            return Ok(0);
+        }
+        if let Some((_, rec)) = self.snap_recs.iter().find(|(i, _)| *i == ino)
+            && let Some(d) = rec_inode(rec, ino)?
+        {
+            return Ok(self.geo.space_of_fileset(d.fileset));
+        }
+        match self.inode(ino) {
+            Ok(d) => Ok(self.geo.space_of_fileset(d.fileset)),
+            Err(FsError::Stale) => Ok(0),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The copy target of `ino` (§16.1): 0 if no snapshot covers it.
+    pub(crate) fn cow_of(&mut self, ino: u64) -> Result<u64, FsError> {
+        if self.geo.snap_cow_spaces.is_empty() {
+            return Ok(self.geo.snap_cow);
+        }
+        let s = self.space_of(ino)?;
+        Ok(self.geo.cow_of_space(s))
+    }
+
     /// Whether block pointer `p` of inode `ino` is shared with a snapshot.
-    pub(crate) fn shared(&self, ino: u64, p: &tess_format::addr::BlockPtr) -> bool {
-        snapped(ino) && !p.is_hole() && p.birth < self.geo.snap_cow
+    pub(crate) fn shared(&mut self, ino: u64, p: &BlockPtr) -> Result<bool, FsError> {
+        if !snapped(ino) || p.is_hole() || !self.geo.snap_any() {
+            return Ok(false);
+        }
+        Ok(p.birth < self.cow_of(ino)?)
     }
 
     /// Give up block `a` (born `birth`) of inode `ino`: freed, unless a
-    /// snapshot shares it (then the newest one keeps it on its dead list).
+    /// snapshot shares it (then its copy target keeps it on its dead list).
     pub(crate) fn release(&mut self, ino: u64, a: DiskAddr, birth: u64) -> Result<(), FsError> {
-        if snapped(ino) && birth < self.geo.snap_cow {
-            // Appended at the end of the operation (snap_flush).
-            self.snap_dead.push((a, birth));
-            return Ok(());
+        if snapped(ino) && self.geo.snap_any() {
+            let t = self.cow_of(ino)?;
+            if birth < t {
+                let space = self.space_of(ino)?;
+                // Appended at the end of the operation (snap_flush).
+                self.snap_dead.push((a, birth, t, space));
+                return Ok(());
+            }
         }
         self.free_block(a)
     }
 
     /// [`Ctx::release`] of every copy of block `p`.
-    pub(crate) fn release_ptr(
-        &mut self,
-        ino: u64,
-        p: &tess_format::addr::BlockPtr,
-    ) -> Result<(), FsError> {
+    pub(crate) fn release_ptr(&mut self, ino: u64, p: &BlockPtr) -> Result<(), FsError> {
         for (_, a) in p.replicas() {
             self.release(ino, *a, p.birth)?;
         }
@@ -128,10 +255,23 @@ impl Ctx<'_> {
         if self.snap_recs.is_empty() && self.snap_dead.is_empty() {
             return Ok(());
         }
-        let id = self.geo.snap_cow;
-        let slot = self.snap_slot(id)?;
         let recs = core::mem::take(&mut self.snap_recs);
         for (ino, rec) in &recs {
+            // The record's space; of an inode this operation allocated,
+            // the space it has now.
+            let space = if self.geo.fset_spaces.is_empty() {
+                0
+            } else if let Some(d) = rec_inode(rec, *ino)? {
+                self.geo.space_of_fileset(d.fileset)
+            } else {
+                let now = self.live_rec(*ino)?.to_vec();
+                rec_inode(&now, *ino)?.map_or(0, |d| self.geo.space_of_fileset(d.fileset))
+            };
+            let target = self.geo.cow_of_space(space);
+            if target == 0 {
+                continue;
+            }
+            let slot = self.snap_slot(target)?;
             if self.shadow_has(slot, *ino)? {
                 continue;
             }
@@ -141,7 +281,7 @@ impl Ctx<'_> {
                 .geo
                 .snaps
                 .iter()
-                .filter(|s| s.id > id)
+                .filter(|s| s.id > target)
                 .map(|s| s.slot)
                 .collect();
             let mut src: Option<Vec<u8>> = None;
@@ -155,8 +295,9 @@ impl Ctx<'_> {
         }
         self.snap_recs = recs;
         let dead = core::mem::take(&mut self.snap_dead);
-        for (a, birth) in &dead {
-            self.dead_append(slot, *a, *birth)?;
+        for (a, birth, target, space) in &dead {
+            let slot = self.snap_slot(*target)?;
+            self.dead_append(slot, *a, *birth, *space)?;
         }
         self.snap_dead = dead;
         Ok(())
@@ -171,8 +312,8 @@ impl Ctx<'_> {
             .ok_or(FsError::Corrupt)
     }
 
-    /// Location of the record of `ino` in shadow file `slot` (unit and
-    /// offset), allocating its block with `create`. `None`: not mapped.
+    /// Location of the record of `ino` in slot `slot` (unit and offset),
+    /// allocating its block with `create`. `None`: not mapped.
     fn shadow_loc(
         &mut self,
         slot: u16,
@@ -181,7 +322,10 @@ impl Ctx<'_> {
     ) -> Result<Option<(Loc, usize)>, FsError> {
         let sh = shadow_ino(slot);
         let ipb = self.geo.inodes_per_block();
-        let lb = ino / ipb;
+        if ino / ipb >= DEAD_LB {
+            return Err(FsError::Corrupt);
+        }
+        let lb = slot_base(slot) + ino / ipb;
         let m = match self.bmap(sh, lb, if create { Create::Meta } else { Create::No })? {
             Some(m) => m,
             None => return Ok(None),
@@ -202,7 +346,7 @@ impl Ctx<'_> {
         )))
     }
 
-    /// The record of `ino` in shadow file `slot`, if one was copied.
+    /// The record of `ino` in slot `slot`, if one was copied.
     pub(crate) fn shadow_get(&mut self, slot: u16, ino: u64) -> Result<Option<&[u8]>, FsError> {
         let Some((loc, off)) = self.shadow_loc(slot, ino, false)? else {
             return Ok(None);
@@ -240,9 +384,9 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// The record `ino` has in the view of snapshot `id`: the first copy
-    /// in the shadow files of it and the newer snapshots, `None` for the
-    /// live record.
+    /// The slot of the record `ino` has in the view of snapshot `id`: the
+    /// first copy in the shadow records of it and the newer snapshots,
+    /// `None` for the live record.
     fn view_rec_slot(&mut self, id: u64, ino: u64) -> Result<Option<u16>, FsError> {
         let chain: Vec<u16> = self
             .geo
@@ -259,24 +403,58 @@ impl Ctx<'_> {
         Ok(None)
     }
 
-    /// Record of `ino` as snapshot slot `view` sees it.
-    pub(crate) fn view_rec(&mut self, view: u16, ino: u64) -> Result<&[u8], FsError> {
-        let id = self
-            .geo
+    /// The snapshot of slot `view`: its id and space.
+    fn view_snap(&self, view: u16) -> Result<(u64, u32), FsError> {
+        self.geo
             .snaps
             .iter()
             .find(|s| s.slot == view)
-            .map(|s| s.id)
-            .ok_or(FsError::Stale)?;
-        match self.view_rec_slot(id, ino)? {
-            Some(slot) => self.shadow_get(slot, ino)?.ok_or(FsError::Corrupt),
+            .map(|s| (s.id, s.space))
+            .ok_or(FsError::Stale)
+    }
+
+    /// Record of `ino` as snapshot slot `view` sees it. A fileset
+    /// snapshot shows its space only (§16.1): an inode of another space
+    /// is stale, but a directory (an independent fileset made inside),
+    /// which shows empty ([`Ctx::view_hides`]).
+    pub(crate) fn view_rec(&mut self, view: u16, ino: u64) -> Result<&[u8], FsError> {
+        let (id, space) = self.view_snap(view)?;
+        let slot = self.view_rec_slot(id, ino)?;
+        if space != 0 {
+            let rec = match slot {
+                Some(s) => self.shadow_get(s, ino)?.ok_or(FsError::Corrupt)?.to_vec(),
+                None => self.live_rec(ino)?.to_vec(),
+            };
+            if let Some(d) = rec_inode(&rec, ino)?
+                && self.geo.space_of_fileset(d.fileset) != space
+                && d.mode & mode::S_IFMT != mode::S_IFDIR
+            {
+                return Err(FsError::Stale);
+            }
+        }
+        match slot {
+            Some(s) => self.shadow_get(s, ino)?.ok_or(FsError::Corrupt),
             None => self.live_rec(ino),
         }
     }
 
-    /// Before the first change of user inode `ino` after the newest
-    /// snapshot: keep its record as it is now, copied into that
-    /// snapshot's shadow file at the end of the operation (§16.1).
+    /// Whether directory `dir` shows empty in the snapshot being viewed:
+    /// it belongs to another space than the fileset snapshot's (§16.1).
+    pub(crate) fn view_hides(&mut self, dir: u64) -> Result<bool, FsError> {
+        let Some(v) = self.view else {
+            return Ok(false);
+        };
+        let (_, space) = self.view_snap(v)?;
+        if space == 0 {
+            return Ok(false);
+        }
+        let d = self.inode(dir)?;
+        Ok(self.geo.space_of_fileset(d.fileset) != space)
+    }
+
+    /// Before the first change of user inode `ino` after its copy target:
+    /// keep its record as it is now, copied into that snapshot's shadow
+    /// records at the end of the operation (§16.1).
     pub(crate) fn cow_record(&mut self, ino: u64) -> Result<(), FsError> {
         if self.snap_recs.iter().any(|(i, _)| *i == ino) {
             return Ok(());
@@ -295,7 +473,7 @@ impl Ctx<'_> {
         let bs = self.geo.block_size() as u64;
         let per = bs / DEAD_ENT as u64;
         let sh = shadow_ino(slot);
-        let lb = DEAD_LB + i / per;
+        let lb = slot_base(slot) + DEAD_LB + i / per;
         let m = match self.bmap(sh, lb, if create { Create::Meta } else { Create::No })? {
             Some(m) => m,
             None => return Ok(None),
@@ -315,9 +493,10 @@ impl Ctx<'_> {
         )))
     }
 
-    /// Entries of a dead list never straddle units: the unit size is a
-    /// multiple of the entry size? It is not (2 KiB / 24), so an entry is
-    /// split across units when needed; read and write it in two parts.
+    /// Read (`put` `None`) or write entry `i` of slot `slot`'s dead list
+    /// area. The unit size is not a multiple of the entry size (2 KiB /
+    /// 24), so an entry may straddle two units: read and written in two
+    /// parts then.
     fn dead_rw(
         &mut self,
         slot: u16,
@@ -359,25 +538,59 @@ impl Ctx<'_> {
         Ok(out)
     }
 
-    /// Append block `a` (born `birth`) to the dead list of snapshot slot
-    /// `slot`; its length is the shadow inode's `size`.
-    fn dead_append(&mut self, slot: u16, a: DiskAddr, birth: u64) -> Result<(), FsError> {
-        let sh = shadow_ino(slot);
-        let n = self.inode(sh)?.size;
-        let mut e = [0u8; DEAD_ENT];
-        e[0..4].copy_from_slice(&a.disk.to_le_bytes());
-        e[8..16].copy_from_slice(&a.sub.to_le_bytes());
-        e[16..24].copy_from_slice(&birth.to_le_bytes());
-        self.dead_rw(slot, n, Some(e))?;
-        // Mapping the entry may have changed the shadow inode (levels,
-        // nsub): read it again.
-        let mut d = self.inode(sh)?;
-        d.size = n + 1;
-        self.put_inode(sh, &d)
+    /// Entries on slot `slot`'s dead list.
+    fn dead_len(&mut self, slot: u16) -> Result<u64, FsError> {
+        if slot < SHADOW_FILES {
+            return Ok(self.inode(shadow_ino(slot))?.size);
+        }
+        if self.dead_unit(slot, 0, false)?.is_none() {
+            return Ok(0);
+        }
+        let e = self.dead_rw(slot, 0, None)?;
+        let n = e
+            .get(0..8)
+            .and_then(|x| x.try_into().ok())
+            .map(u64::from_le_bytes);
+        n.ok_or(FsError::Corrupt)
     }
 
-    fn dead_get(&mut self, slot: u16, i: u64) -> Result<(DiskAddr, u64), FsError> {
-        let e = self.dead_rw(slot, i, None)?;
+    fn set_dead_len(&mut self, slot: u16, n: u64) -> Result<(), FsError> {
+        if slot < SHADOW_FILES {
+            let sh = shadow_ino(slot);
+            let mut d = self.inode(sh)?;
+            d.size = n;
+            return self.put_inode(sh, &d);
+        }
+        let mut e = [0u8; DEAD_ENT];
+        e[0..8].copy_from_slice(&n.to_le_bytes());
+        self.dead_rw(slot, 0, Some(e))?;
+        Ok(())
+    }
+
+    /// Append block `a` (born `birth`, of inode space `space`) to the dead
+    /// list of slot `slot`.
+    fn dead_append(
+        &mut self,
+        slot: u16,
+        a: DiskAddr,
+        birth: u64,
+        space: u32,
+    ) -> Result<(), FsError> {
+        let n = self.dead_len(slot)?;
+        let mut e = [0u8; DEAD_ENT];
+        e[0..4].copy_from_slice(&a.disk.to_le_bytes());
+        e[4..8].copy_from_slice(&space.to_le_bytes());
+        e[8..16].copy_from_slice(&a.sub.to_le_bytes());
+        e[16..24].copy_from_slice(&birth.to_le_bytes());
+        self.dead_rw(slot, entry_index(slot, n), Some(e))?;
+        // Mapping the entry may have changed the shadow inode (levels,
+        // nsub): the count is written after it.
+        self.set_dead_len(slot, n + 1)
+    }
+
+    /// Dead list entry `i` of slot `slot`: block, birth, space.
+    fn dead_get(&mut self, slot: u16, i: u64) -> Result<(DiskAddr, u64, u32), FsError> {
+        let e = self.dead_rw(slot, entry_index(slot, i), None)?;
         let u32_at = |o: usize| {
             e.get(o..o + 4)
                 .and_then(|x| x.try_into().ok())
@@ -388,17 +601,25 @@ impl Ctx<'_> {
                 .and_then(|x| x.try_into().ok())
                 .map(u64::from_le_bytes)
         };
-        let (disk, sub, birth) = (
+        let (disk, space, sub, birth) = (
             u32_at(0).ok_or(FsError::Corrupt)?,
+            u32_at(4).ok_or(FsError::Corrupt)?,
             u64_at(8).ok_or(FsError::Corrupt)?,
             u64_at(16).ok_or(FsError::Corrupt)?,
         );
-        Ok((DiskAddr::new(disk, sub), birth))
+        Ok((DiskAddr::new(disk, sub), birth, space))
     }
 
-    fn snaptab(
-        &mut self,
-    ) -> Result<(tess_format::addr::BlockPtr, tess_format::block::Expect), FsError> {
+    /// Whether slot `slot` holds no block of its shadow file.
+    fn slot_unmapped(&mut self, slot: u16) -> Result<bool, FsError> {
+        let base = slot_base(slot);
+        Ok(match self.next_mapped(shadow_ino(slot), base)? {
+            Some((lb, ..)) => lb >= base + SLOT_SPAN,
+            None => true,
+        })
+    }
+
+    fn snaptab(&mut self) -> Result<(BlockPtr, tess_format::block::Expect), FsError> {
         let a = self
             .bmap(sysino::SNAPTAB, 0, Create::No)?
             .ok_or(FsError::Inval)?
@@ -418,7 +639,7 @@ impl Ctx<'_> {
         let (a, exp) = self.snaptab()?;
         let mut epoch = 0;
         // By id (a map, not a slice sort: kernel stack frames).
-        let mut m: alloc::collections::BTreeMap<u64, Snap> = alloc::collections::BTreeMap::new();
+        let mut m: BTreeMap<u64, Snap> = BTreeMap::new();
         decode_table::<SnapshotEntry>(self.block(&a, &exp)?, &mut |_, e| {
             if e.state == snap_state::META {
                 epoch = e.created_ns;
@@ -428,6 +649,7 @@ impl Ctx<'_> {
                     Snap {
                         id: e.id,
                         slot: e.slot,
+                        space: e.space,
                         state: e.state,
                         created_ns: e.created_ns,
                         name: name_of(&e.name),
@@ -446,6 +668,7 @@ impl Ctx<'_> {
             id: 0,
             state: snap_state::META,
             slot: 0,
+            space: 0,
             created_ns: epoch,
             name: [0; 64],
         });
@@ -458,6 +681,7 @@ impl Ctx<'_> {
                 id: s.id,
                 state: s.state,
                 slot: s.slot,
+                space: s.space,
                 created_ns: s.created_ns,
                 name,
             });
@@ -469,20 +693,11 @@ impl Ctx<'_> {
     }
 }
 
-/// The newest snapshot new changes copy into: the newest valid one.
-fn cow_target(v: &[Snap]) -> u64 {
-    v.iter()
-        .filter(|s| s.state == snap_state::VALID)
-        .map(|s| s.id)
-        .max()
-        .unwrap_or(0)
-}
-
 impl Fs {
     /// Blocks on the dead list of snapshot slot `slot` (fsck).
     pub(crate) fn dead_blocks(&mut self, slot: u16) -> Result<Vec<DiskAddr>, FsError> {
         self.run(|c| {
-            let n = c.inode(shadow_ino(slot))?.size;
+            let n = c.dead_len(slot)?;
             let mut v = Vec::new();
             for j in 0..n {
                 v.push(c.dead_get(slot, j)?.0);
@@ -491,22 +706,39 @@ impl Fs {
         })
     }
 
-    /// Read the snapshot table into the geometry (mount, barrier regrant).
+    /// This node's view of the snapshots: the epoch, the table and the
+    /// copy targets they make.
+    fn set_snaps(&mut self, epoch: u64, v: Vec<Snap>) {
+        if let Some(g) = self.geo_mut() {
+            let (global, spaces) = cow_targets(&v);
+            g.snap_epoch = epoch;
+            g.snap_cow = global;
+            g.snap_cow_spaces = spaces;
+            g.snaps = v;
+        }
+    }
+
+    /// Read the snapshot and fileset tables into the geometry (mount,
+    /// barrier regrant, a change of either here).
     pub(crate) fn load_snaps(&mut self) -> Result<(), FsError> {
-        let (epoch, v, a) = self.run(|c| {
+        let (epoch, v, a, spaces) = self.run(|c| {
             let (e, v) = c.read_snaps()?;
             let a = match c.inode(sysino::SNAPTAB) {
                 Ok(_) => Some(c.snaptab()?.0.addr[0]),
                 Err(_) => None,
             };
-            Ok((e, v, a))
+            let spaces = match c.inode(sysino::FSETTAB) {
+                Ok(_) => fileset_spaces(&c.filesets()?),
+                Err(FsError::Stale) => Vec::new(),
+                Err(e) => return Err(e),
+            };
+            Ok((e, v, a, spaces))
         })?;
         self.snaptab_addr = a;
         if let Some(g) = self.geo_mut() {
-            g.snap_epoch = epoch;
-            g.snap_cow = cow_target(&v);
-            g.snaps = v;
+            g.fset_spaces = spaces;
         }
+        self.set_snaps(epoch, v);
         Ok(())
     }
 
@@ -516,10 +748,11 @@ impl Fs {
         let snaps = self.geometry().ok_or(FsError::Stale)?.snaps.clone();
         let mut out = Vec::new();
         for s in snaps {
-            let dead = self.run(|c| Ok(c.inode(shadow_ino(s.slot))?.size))?;
+            let dead = self.run(|c| c.dead_len(s.slot))?;
             out.push(SnapInfo {
                 id: s.id,
                 slot: s.slot,
+                space: s.space,
                 name: s.name,
                 created_ns: s.created_ns,
                 deleting: s.state == snap_state::DELETING,
@@ -546,41 +779,89 @@ impl Fs {
             .map(|s| s.id)
     }
 
-    /// Create snapshot `name` of the whole file system (§16.1). Needs the
-    /// barrier token in `Xw`; every node commits first. Returns its id.
+    /// Create snapshot `name` of the whole file system (§16.1), within
+    /// the limits of builds before feature level 7. Returns its id.
     pub fn snapshot_create(&mut self, name: &[u8], now: Ts) -> Result<u64, FsError> {
+        self.snapshot_create_in(name, 0, false, now)
+    }
+
+    /// Create snapshot `name` of the whole file system (`space` 0) or of
+    /// independent fileset `space` (§16.1). `ext`: the cluster runs at
+    /// feature level 7 (§18.4), so fileset snapshots, more than 16
+    /// snapshots and ids from 2^15 on are allowed. Needs the barrier token
+    /// in `Xw`; every node commits first. Returns its id.
+    pub fn snapshot_create_in(
+        &mut self,
+        name: &[u8],
+        space: u32,
+        ext: bool,
+        now: Ts,
+    ) -> Result<u64, FsError> {
         self.ready()?;
         if name.is_empty()
             || name.len() > MAX_SNAP_NAME
             || name.contains(&0)
             || name.contains(&b'/')
+            || (space != 0 && !ext)
         {
             return Err(FsError::Inval);
         }
         // Earlier changes of this node belong to the snapshot.
         self.sync()?;
+        // 1. Its slot and id.
+        let (slot, id) = self.run(|c| {
+            c.need(barrier_key(), Mode::Xw)?;
+            let (epoch, v) = c.read_snaps()?;
+            if v.iter().any(|s| s.name == name) {
+                return Err(FsError::Exist);
+            }
+            if space != 0
+                && !c
+                    .filesets()?
+                    .iter()
+                    .any(|e| e.id == space && e.flags & fset_flags::INDEPENDENT != 0)
+            {
+                return Err(FsError::Inval);
+            }
+            // A free slot in the shadow file holding the fewest
+            // snapshots: the copy targets of different spaces seldom share
+            // a file's token.
+            let limit = if ext { MAX_SNAPS } else { LEGACY_SNAPS };
+            let held = |f: u16| v.iter().filter(|s| s.slot % SHADOW_FILES == f).count();
+            let slot = (0..limit)
+                .filter(|i| v.iter().all(|s| s.slot != *i))
+                .min_by_key(|i| (held(i % SHADOW_FILES), *i))
+                .ok_or(FsError::NoSpace)?;
+            // A slot left by a deletion is empty.
+            if c.dead_len(slot)? != 0 || !c.slot_unmapped(slot)? {
+                return Err(FsError::Busy);
+            }
+            let id = epoch + 1;
+            // Ids name snapshot inodes in the kernel (id << 40).
+            if id >= if ext { MAX_SNAP_ID } else { LEGACY_SNAP_ID } {
+                return Err(FsError::NoSpace);
+            }
+            Ok((slot, id))
+        })?;
+        // 2. What builds before feature level 7 would misread: the
+        // descriptor says so first.
+        if space != 0 || slot >= LEGACY_SNAPS || id >= LEGACY_SNAP_ID {
+            self.need_snap_spaces()?;
+        }
+        // 3. The entry.
         let (epoch, v) = self.run(|c| {
             c.need(barrier_key(), Mode::Xw)?;
             let (epoch, mut v) = c.read_snaps()?;
             if v.iter().any(|s| s.name == name) {
                 return Err(FsError::Exist);
             }
-            let slot = (0..MAX_SNAPS)
-                .find(|i| v.iter().all(|s| s.slot != *i))
-                .ok_or(FsError::NoSpace)?;
-            // A slot left by a deletion is empty.
-            let sh = c.inode(shadow_ino(slot))?;
-            if sh.size != 0 || sh.nsub != 0 {
+            if epoch + 1 != id || v.iter().any(|s| s.slot == slot) {
                 return Err(FsError::Busy);
-            }
-            let id = epoch + 1;
-            // Ids name snapshot inodes in the kernel (id << 48).
-            if id >= 1 << 15 {
-                return Err(FsError::NoSpace);
             }
             v.push(Snap {
                 id,
                 slot,
+                space,
                 state: snap_state::VALID,
                 created_ns: now_ns(now),
                 name: name.to_vec(),
@@ -589,11 +870,7 @@ impl Fs {
             Ok((id, v))
         })?;
         self.sync()?;
-        if let Some(g) = self.geo_mut() {
-            g.snap_epoch = epoch;
-            g.snap_cow = cow_target(&v);
-            g.snaps = v;
-        }
+        self.set_snaps(epoch, v);
         Ok(epoch)
     }
 
@@ -620,15 +897,24 @@ impl Fs {
             }
             let older = i.checked_sub(1).and_then(|j| v.get(j)).cloned();
             let sh = shadow_ino(x.slot);
+            let base = slot_base(x.slot);
             let ipb = c.geo.inodes_per_block();
-            // 1. Records the older snapshot's view needs.
-            if let Some((lb, _, _)) = c.next_mapped(sh, 0)?.filter(|(lb, _, _)| *lb < DEAD_LB) {
+            // 1. Records the older snapshots' views need: each to the
+            // nearest older one covering its space.
+            if let Some((lb, _, _)) = c
+                .next_mapped(sh, base)?
+                .filter(|(lb, _, _)| *lb < base + DEAD_LB)
+            {
                 for k in 0..ipb {
-                    let ino = lb * ipb + k;
+                    let ino = (lb - base) * ipb + k;
                     let Some(r) = c.shadow_get(x.slot, ino)?.map(<[u8]>::to_vec) else {
                         continue;
                     };
-                    if let Some(p) = &older
+                    let p = match rec_inode(&r, ino)? {
+                        Some(d) => older_covering(&v, i, c.geo.space_of_fileset(d.fileset)),
+                        None => older.clone(),
+                    };
+                    if let Some(p) = p
                         && !c.shadow_has(p.slot, ino)?
                     {
                         c.shadow_put(p.slot, ino, &r)?;
@@ -638,24 +924,22 @@ impl Fs {
                 return Ok((false, epoch, v));
             }
             // 2. The dead list, from the end.
-            let mut d = c.inode(sh)?;
-            if d.size > 0 {
-                let n = d.size.min(DEAD_BATCH);
-                for j in (d.size - n..d.size).rev() {
-                    let (a, birth) = c.dead_get(x.slot, j)?;
-                    match &older {
-                        Some(p) if birth < p.id => c.dead_append(p.slot, a, birth)?,
+            let len = c.dead_len(x.slot)?;
+            if len > 0 {
+                let n = len.min(DEAD_BATCH);
+                for j in (len - n..len).rev() {
+                    let (a, birth, space) = c.dead_get(x.slot, j)?;
+                    match older_covering(&v, i, space) {
+                        Some(p) if birth < p.id => c.dead_append(p.slot, a, birth, space)?,
                         _ => c.free_block(a)?,
                     }
                 }
-                d = c.inode(sh)?;
-                d.size -= n;
-                c.put_inode(sh, &d)?;
+                c.set_dead_len(x.slot, len - n)?;
                 return Ok((false, epoch, v));
             }
-            // 3. The shadow file's own blocks, then the entry.
-            if d.nsub != 0 {
-                c.free_range(sh, 0, u64::MAX)?;
+            // 3. The slot's own blocks, then the entry.
+            if !c.slot_unmapped(x.slot)? {
+                c.free_range(sh, base, base + SLOT_SPAN)?;
                 return Ok((false, epoch, v));
             }
             v.remove(i);
@@ -664,11 +948,7 @@ impl Fs {
         });
         let (done, epoch, v) = r?;
         self.sync()?;
-        if let Some(g) = self.geo_mut() {
-            g.snap_epoch = epoch;
-            g.snap_cow = cow_target(&v);
-            g.snaps = v;
-        }
+        self.set_snaps(epoch, v);
         Ok(done)
     }
 }

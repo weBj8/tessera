@@ -387,6 +387,18 @@ tess fileset delete /mnt/fs1 proj             # its root must be empty; stays as
 Renames and hard links across fileset boundaries fail with `EXDEV`, as
 across file systems.
 
+An independent fileset (GPFS `mmcrfileset --inode-space new`) can have
+snapshots of its own (§9): it and the dependent filesets made inside it are
+one inode space. It needs feature level 7 (`tess upgrade commit`):
+
+```sh
+tess fileset create home /mnt/fs1/home --independent
+tess fileset create alice /mnt/fs1/home/alice   # dependent: in home's snapshots
+```
+
+Its inode limit is its fileset quota. It can't be deleted while it has
+snapshots.
+
 ## 8a. Locks
 
 `flock(2)` and POSIX `fcntl` byte-range locks (`F_SETLK`, `F_SETLKW`,
@@ -532,9 +544,20 @@ tess snapshot list /mnt/fs1
 tess snapshot delete /mnt/fs1 nightly        # frees blocks only it held
 ```
 
-A snapshot covers the whole file system (at most 16). Creating one waits
-for every node to commit its changes. Blocks a snapshot holds are not
-charged to quotas.
+A snapshot covers the whole file system, or with `--fileset` one
+independent fileset (§8, feature level 7):
+
+```sh
+tess snapshot create /mnt/fs1 home-daily --fileset home
+ls /mnt/fs1/home/.snapshots/home-daily/      # the fileset as it was
+tess snapshot list /mnt/fs1                  # the FILESET column: - for the whole file system
+```
+
+A fileset snapshot keeps only that fileset's files: changes elsewhere cost
+it nothing, and an independent fileset made inside shows empty in it.
+Snapshot names are unique in the file system. At most 256 snapshots exist
+at once (16 before feature level 7). Creating one waits for every node to
+commit its changes. Blocks a snapshot holds are not charged to quotas.
 
 ## 10. Disks of a mounted file system, jobs
 

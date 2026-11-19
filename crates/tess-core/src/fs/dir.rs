@@ -83,7 +83,7 @@ impl Ctx<'_> {
     /// (§16.1): for changing it.
     fn bucket_mut(&mut self, dir: u64, d: &DiskInode, hash: u64) -> Result<Bucket, FsError> {
         let b = self.bucket(dir, d, hash)?;
-        if self.geo.snap_cow == 0 {
+        if !self.geo.snap_any() {
             return Ok(b);
         }
         self.cow_path(dir, b.lb, true)?;
@@ -106,6 +106,10 @@ impl Ctx<'_> {
     }
 
     pub fn dir_lookup(&mut self, dir: u64, name: &[u8]) -> Result<Option<(u64, u8)>, FsError> {
+        // A fileset snapshot shows another space's directory empty (§16.1).
+        if self.view_hides(dir)? {
+            return Ok(None);
+        }
         let d = self.dir_inode(dir)?;
         let h = name_hash(&self.geo.hash_salt, name);
         let b = self.bucket(dir, &d, h)?;
@@ -223,7 +227,7 @@ impl Ctx<'_> {
     /// blocks back (§7.8). Not while a snapshot may share the blocks.
     #[inline(never)]
     fn dir_merge(&mut self, dir: u64, hash: u64) -> Result<(), FsError> {
-        if self.geo.snap_cow != 0 {
+        if self.geo.snap_any() {
             return Ok(());
         }
         loop {
@@ -282,6 +286,10 @@ impl Ctx<'_> {
         pos: u64,
         max: usize,
     ) -> Result<(Vec<DirEntryOut>, bool), FsError> {
+        // A fileset snapshot shows another space's directory empty (§16.1).
+        if self.view_hides(dir)? {
+            return Ok((Vec::new(), true));
+        }
         let d = self.dir_inode(dir)?;
         let (mut k, mut coll) = cookie_pos(pos).unwrap_or((0, 0));
         let mut out = Vec::new();

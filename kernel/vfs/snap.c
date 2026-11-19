@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Snapshots in the namespace (§16.1): `<mount>/.snapshots/<name>/...` is
- * the file system as it was when snapshot <name> was taken, read-only.
+ * the file system as it was when global snapshot <name> was taken, and
+ * `<fileset root>/.snapshots/<name>/...` the independent fileset as it was
+ * when its fileset snapshot <name> was taken; read-only.
  *
- * `.snapshots` is a synthetic directory (inode TESS_SNAPDIR_INO) found by
- * name in the root directory and not listed there. Its entries are the
- * snapshots' root directories. Inodes below carry the snapshot id in
- * their inode number (`id << 48 | ino`, see tess-kabi): the core
- * resolves them through that snapshot.
+ * `.snapshots` is a synthetic directory found by name in the root
+ * directory (inode space 0) and in the root of each independent fileset
+ * (its space), and not listed there; its inode number is TESS_SNAPDIR_INO
+ * minus the space. Its entries are the space's snapshots' root
+ * directories. Inodes below carry the snapshot id in their inode number
+ * (`id << 40 | ino`, see tess-kabi): the core resolves them through that
+ * snapshot.
  */
 #include <linux/fs.h>
 #include <linux/namei.h>
@@ -17,17 +21,51 @@
 
 #define TESS_SNAPDIR_NAME ".snapshots"
 
-/* Inode number of `.snapshots`: outside every user and snapshot range. */
+/* Inode number of the root directory's `.snapshots`; an independent
+ * fileset's is this minus its fileset id. Above every user and snapshot
+ * inode (ids below 2^22: below 2^62). */
 #define TESS_SNAPDIR_INO (~0ULL >> 1)
-
-bool tess_is_snap_ino(u64 ino)
-{
-	return ino >> TESS_SNAP_SHIFT || ino == TESS_SNAPDIR_INO;
-}
+#define TESS_SNAPDIR_SPACES (1ULL << 32)
 
 bool tess_is_snapdir_ino(u64 ino)
 {
-	return ino == TESS_SNAPDIR_INO;
+	return ino <= TESS_SNAPDIR_INO &&
+	       ino > TESS_SNAPDIR_INO - TESS_SNAPDIR_SPACES;
+}
+
+bool tess_is_snap_ino(u64 ino)
+{
+	return ino >> TESS_SNAP_SHIFT || tess_is_snapdir_ino(ino);
+}
+
+/* The inode space of `.snapshots` directory `dir`. */
+static u32 snapdir_space(struct inode *dir)
+{
+	return (u32)(TESS_SNAPDIR_INO - dir->i_ino);
+}
+
+/*
+ * The inode space whose `.snapshots` live directory `dir` holds: 0 for
+ * the root directory, the fileset's for the root of an independent
+ * fileset; -ENOENT for another directory.
+ */
+static int dir_snap_space(struct inode *dir, u32 *space)
+{
+	struct tess_sb *s = TESS_SB(dir->i_sb);
+	int err;
+
+	if (dir->i_ino == TESS_ROOT_INO) {
+		*space = 0;
+		return 0;
+	}
+	if (tess_is_snap_ino(dir->i_ino))
+		return -ENOENT;
+	err = tess_meta_begin(s, TESS_MODE_RO);
+	if (err)
+		return err;
+	err = TESS_RUN(s, tess_fs_snapdir_space(s->fs, dir->i_ino, space));
+	tess_meta_end(s);
+	return err;
 }
 
 static struct dentry *snapdir_lookup(struct inode *dir, struct dentry *d,
@@ -42,8 +80,9 @@ static struct dentry *snapdir_lookup(struct inode *dir, struct dentry *d,
 	err = tess_meta_begin(s, TESS_MODE_RO);
 	if (err)
 		return ERR_PTR(err);
-	err = TESS_RUN(s, tess_fs_snapshot_root(s->fs, d->d_name.name,
-						d->d_name.len, &ino));
+	err = TESS_RUN(s, tess_fs_snapshot_root(s->fs, snapdir_space(dir),
+						d->d_name.name, d->d_name.len,
+						&ino));
 	if (!err)
 		err = TESS_RUN(s, tess_fs_getattr(s->fs, ino, &a));
 	tess_meta_end(s);
@@ -61,6 +100,7 @@ static struct dentry *snapdir_lookup(struct inode *dir, struct dentry *d,
 static int snapdir_readdir(struct file *file, struct dir_context *ctx)
 {
 	struct tess_sb *s = TESS_SB(file_inode(file)->i_sb);
+	u32 space = snapdir_space(file_inode(file));
 	char name[64];
 	size_t len;
 	u64 ino;
@@ -72,8 +112,9 @@ static int snapdir_readdir(struct file *file, struct dir_context *ctx)
 		err = tess_meta_begin(s, TESS_MODE_RO);
 		if (err)
 			return err;
-		err = TESS_RUN(s, tess_fs_snapshot_at(s->fs, ctx->pos - 2,
-						      (u8 *)name, &len, &ino));
+		err = TESS_RUN(s, tess_fs_snapshot_at(s->fs, space,
+						      ctx->pos - 2, (u8 *)name,
+						      &len, &ino));
 		tess_meta_end(s);
 		if (err)
 			return err == -ENOENT ? 0 : err;
@@ -93,10 +134,10 @@ static const struct file_operations snapdir_fops = {
 	.iterate_shared = snapdir_readdir,
 };
 
-/* The `.snapshots` directory of `sb`. */
-static struct inode *tess_snapdir_inode(struct super_block *sb)
+/* The `.snapshots` directory of inode space `space` of `sb`. */
+static struct inode *tess_snapdir_inode(struct super_block *sb, u32 space)
 {
-	struct inode *inode = iget_locked(sb, TESS_SNAPDIR_INO);
+	struct inode *inode = iget_locked(sb, TESS_SNAPDIR_INO - space);
 
 	if (!inode)
 		return ERR_PTR(-ENOMEM);
@@ -111,12 +152,15 @@ static struct inode *tess_snapdir_inode(struct super_block *sb)
 	return inode;
 }
 
-/* Whether `d` in `dir` is `.snapshots` of the live root directory. */
+/* Whether `d` in `dir` is `.snapshots` of the live root directory or of
+ * the root of an independent fileset. */
 bool tess_is_snapdir(struct inode *dir, struct dentry *d)
 {
-	return dir->i_ino == TESS_ROOT_INO &&
-	       d->d_name.len == sizeof(TESS_SNAPDIR_NAME) - 1 &&
-	       !memcmp(d->d_name.name, TESS_SNAPDIR_NAME, d->d_name.len);
+	u32 space;
+
+	return d->d_name.len == sizeof(TESS_SNAPDIR_NAME) - 1 &&
+	       !memcmp(d->d_name.name, TESS_SNAPDIR_NAME, d->d_name.len) &&
+	       !dir_snap_space(dir, &space);
 }
 
 /* An entry of `.snapshots`: valid while the snapshot exists. */
@@ -131,8 +175,8 @@ int tess_snapdir_revalidate(struct inode *dir, const struct qstr *name,
 	err = tess_meta_begin(s, TESS_MODE_RO);
 	if (err)
 		return err;
-	err = TESS_RUN(s, tess_fs_snapshot_root(s->fs, name->name, name->len,
-						&ino));
+	err = TESS_RUN(s, tess_fs_snapshot_root(s->fs, snapdir_space(dir),
+						name->name, name->len, &ino));
 	tess_meta_end(s);
 	if (err == -ENOENT)
 		return !inode;
@@ -145,8 +189,13 @@ int tess_snapdir_revalidate(struct inode *dir, const struct qstr *name,
 struct dentry *tess_snapdir_lookup(struct inode *dir, struct dentry *d)
 {
 	struct inode *inode;
+	u32 space;
+	int err;
 
-	inode = tess_snapdir_inode(dir->i_sb);
+	err = dir_snap_space(dir, &space);
+	if (err)
+		return ERR_PTR(err);
+	inode = tess_snapdir_inode(dir->i_sb, space);
 	if (IS_ERR(inode))
 		return ERR_CAST(inode);
 	return d_splice_alias(inode, d);
@@ -158,7 +207,8 @@ struct dentry *tess_snapdir_lookup(struct inode *dir, struct dentry *d)
  * token in XW: every node commits and re-reads the snapshot table.
  */
 int tess_snapshot_op(struct tess_sb *s, u32 op, const u8 *name, size_t len,
-		     u8 *out, size_t cap, u32 *n)
+		     const u8 *fset, size_t fset_len, bool ext, u8 *out,
+		     size_t cap, u32 *n)
 {
 	bool done = false;
 	u64 id;
@@ -176,12 +226,17 @@ int tess_snapshot_op(struct tess_sb *s, u32 op, const u8 *name, size_t len,
 		if (err)
 			return err;
 		err = TESS_RUN(s, tess_fs_snapshot_create(s->fs, name, len,
+							  fset, fset_len, ext,
 							  tess_now(), &id));
 		tess_meta_end(s);
 		if (err)
 			return err;
-		pr_info("tessera: snapshot %.*s created (id %llu)\n", (int)len,
-			name, id);
+		if (fset_len)
+			pr_info("tessera: snapshot %.*s of fileset %.*s created (id %llu)\n",
+				(int)len, name, (int)fset_len, fset, id);
+		else
+			pr_info("tessera: snapshot %.*s created (id %llu)\n",
+				(int)len, name, id);
 		break;
 	case TESS_SNAP_DELETE:
 		while (!done) {

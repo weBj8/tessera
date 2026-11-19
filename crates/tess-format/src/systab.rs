@@ -195,6 +195,15 @@ impl Fixed for JournalSlot {
     }
 }
 
+/// `FilesetEntry.flags` (§16.2).
+pub mod fset_flags {
+    /// An independent fileset: with the dependent filesets made inside it,
+    /// an inode space that fileset snapshots cover (§16.1).
+    pub const INDEPENDENT: u32 = 1;
+    /// Every flag this build knows.
+    pub const KNOWN: u32 = INDEPENDENT;
+}
+
 /// One fileset (§7.4): a directory subtree with its
 /// own id, usage and limits (§16.2). Fileset 0 is the root directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,7 +241,7 @@ impl Fixed for FilesetEntry {
         let created_ns = r.u64()?;
         let name = r.array()?;
         r.zeros(32)?;
-        if root_ino == 0 || flags != 0 {
+        if root_ino == 0 || flags & !fset_flags::KNOWN != 0 {
             return Err(FormatError::OutOfRange);
         }
         Ok(Self {
@@ -255,14 +264,16 @@ pub mod snap_state {
     pub const DELETING: u8 = 2;
 }
 
-/// One snapshot (§7.4, §16.1): read-only image of the
-/// whole file system at `created_ns`. Its shadow inode file is system
-/// inode `SNAP_BASE + slot`.
+/// One snapshot (§7.4, §16.1): read-only image at `created_ns` of the
+/// whole file system (`space` 0) or of independent fileset `space`'s
+/// inode space. Its records and dead list are in shadow inode file
+/// `SNAP_BASE + slot % 16`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SnapshotEntry {
     pub id: u64,
     pub state: u8,
     pub slot: u16,
+    pub space: u32,
     pub created_ns: u64,
     pub name: [u8; 64],
 }
@@ -275,7 +286,7 @@ impl Fixed for SnapshotEntry {
         w.u8(self.state)?;
         w.zeros(1)?;
         w.u16(self.slot)?;
-        w.zeros(4)?;
+        w.u32(self.space)?;
         w.u64(self.created_ns)?;
         w.bytes(&self.name)?;
         w.zeros(40)
@@ -286,7 +297,7 @@ impl Fixed for SnapshotEntry {
         let state = r.u8()?;
         r.zeros(1)?;
         let slot = r.u16()?;
-        r.zeros(4)?;
+        let space = r.u32()?;
         let created_ns = r.u64()?;
         let name = r.array()?;
         r.zeros(40)?;
@@ -297,6 +308,7 @@ impl Fixed for SnapshotEntry {
             id,
             state,
             slot,
+            space,
             created_ns,
             name,
         })

@@ -815,6 +815,11 @@ impl Fs {
         self.view = id;
     }
 
+    /// The descriptor's `incompat` feature bits (§19.2).
+    pub fn incompat(&self) -> u64 {
+        self.desc.as_ref().map_or(0, |d| d.incompat)
+    }
+
     /// The snapshot table is (re)read at mount once the journal is
     /// replayed.
     fn recover_snaps_pending(&self) -> bool {
@@ -1025,6 +1030,8 @@ impl Fs {
             pools: Vec::new(),
             snap_epoch: 0,
             snap_cow: 0,
+            snap_cow_spaces: Vec::new(),
+            fset_spaces: Vec::new(),
             snaps: Vec::new(),
         });
         self.desc_repl_data = desc.def_repl_data.max(1);
@@ -3741,7 +3748,7 @@ impl Fs {
                 return Err(FsError::Inval);
             }
             match c.bmap(ino, logical, Create::No)? {
-                Some(m) if m.unwritten || c.shared(ino, &m.ptr) => Ok(None),
+                Some(m) if m.unwritten || c.shared(ino, &m.ptr)? => Ok(None),
                 Some(_) => {
                     let m = c.bmap(ino, logical, Create::Data)?.ok_or(FsError::Io)?;
                     let (l, a) = c.locs(&m.ptr)?;
@@ -4564,6 +4571,28 @@ impl Fs {
         self.desc_active = active;
         self.desc = Some(Box::new(desc));
         Ok(())
+    }
+
+    /// Set the descriptor's `SNAP_SPACES` incompat bit (§18.4) unless it
+    /// is: before anything builds without it would misread (independent
+    /// filesets, fileset snapshots, slots past 16, ids from 2^15 on). The
+    /// caller holds the barrier.
+    pub(super) fn need_snap_spaces(&mut self) -> Result<(), FsError> {
+        let bit = tess_format::desc::features::INCOMPAT_SNAP_SPACES;
+        if self.desc.as_ref().is_some_and(|d| d.incompat & bit != 0) {
+            return Ok(());
+        }
+        self.reread_descriptor()?;
+        if self.desc.as_ref().is_some_and(|d| d.incompat & bit != 0) {
+            return Ok(());
+        }
+        if let Some(d) = self.desc.as_mut() {
+            d.incompat |= bit;
+        }
+        let n = self.geo.as_ref().map_or(0, |g| g.disks.len() as u32);
+        self.sync()?;
+        self.checkpoint()?;
+        self.write_descriptor(n, false)
     }
 
     pub fn unmount(&mut self, now: Ts) -> Result<(), FsError> {

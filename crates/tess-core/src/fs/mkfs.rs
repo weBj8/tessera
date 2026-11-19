@@ -538,6 +538,8 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
             .collect(),
         snap_epoch: 0,
         snap_cow: 0,
+        snap_cow_spaces: Vec::new(),
+        fset_spaces: Vec::new(),
         snaps: Vec::new(),
     };
     build(p, disks, geo, &meta_disks, n_pools, bs)
@@ -598,7 +600,7 @@ fn build(
         sysino::SNAPTAB,
         sysino::INO_ALLOC,
     ];
-    sys.extend((0..u64::from(super::geo::MAX_SNAPS)).map(|s| sysino::SNAP_BASE + s));
+    sys.extend((0..u64::from(super::geo::SHADOW_FILES)).map(|s| sysino::SNAP_BASE + s));
     sys.extend((0..n_pools as u64).map(|i| sysino::ALLOC_MAP + i));
     sys.extend((0..u64::from(p.log_slots)).map(|s| sysino::JOURNAL_BASE + s));
     let ifile_len = sys.iter().map(|i| i / ipb).max().unwrap_or(0) + 1;
@@ -756,7 +758,7 @@ fn sys_files(
     } else {
         &[]
     };
-    let empty = (0..u64::from(super::geo::MAX_SNAPS))
+    let empty = (0..u64::from(super::geo::SHADOW_FILES))
         .map(|s| sysino::SNAP_BASE + s)
         .chain(quota.iter().copied());
     for ino in empty {
@@ -871,6 +873,7 @@ fn sys_blocks(
         id: 0,
         state: tess_format::systab::snap_state::META,
         slot: 0,
+        space: 0,
         created_ns: 0,
         name: [0; 64],
     };

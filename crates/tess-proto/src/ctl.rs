@@ -700,6 +700,8 @@ pub struct FilesetReq {
     pub path: Bytes,
     pub op: u8,
     pub name: Bytes,
+    /// `CREATE`: an independent fileset (feature level 7, §16.2).
+    pub independent: bool,
 }
 
 impl FilesetReq {
@@ -728,6 +730,8 @@ pub struct FilesetInfo {
     pub created_ns: u64,
     pub used_bytes: u64,
     pub used_inodes: u64,
+    /// The root of an inode space (§16.2).
+    pub independent: bool,
 }
 
 /// Reply to `FILESET`.
@@ -753,6 +757,12 @@ pub struct SnapReq {
     pub path: Bytes,
     pub op: u8,
     pub name: Bytes,
+    /// `CREATE`: the independent fileset it covers (empty: the whole file
+    /// system, §16.1).
+    pub fileset: Bytes,
+    /// `CREATE`: the cluster runs at feature level 7 (§18.4): fileset
+    /// snapshots, more than 16 snapshots and ids from 2^15 on.
+    pub ext: bool,
 }
 
 impl SnapReq {
@@ -764,6 +774,8 @@ impl SnapReq {
             || self.op > snap_op::LIST
             || self.name.0.len() > 64
             || self.name.0.contains(&0)
+            || self.fileset.0.len() > 64
+            || self.fileset.0.contains(&0)
         {
             return Err(WireError::Invalid);
         }
@@ -780,6 +792,8 @@ pub struct SnapInfo {
     pub deleting: bool,
     /// Blocks only this snapshot holds (its dead list).
     pub dead_blocks: u64,
+    /// The independent fileset it covers (empty: the whole file system).
+    pub fileset: Bytes,
 }
 
 /// Reply to `SNAPSHOT`.

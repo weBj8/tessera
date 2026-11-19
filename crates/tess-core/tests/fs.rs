@@ -2076,6 +2076,281 @@ fn filesets_scope_usage_and_names() {
 /// file data overwritten, appended, truncated and deleted, names created,
 /// renamed and removed afterwards — while the live file system moves on;
 /// deleting snapshots frees exactly what only they held.
+/// More than 16 snapshots (§16.1, feature level 7): the slots past 16
+/// share the 16 shadow files, each slot its own records and dead list.
+/// Before level 7 the 17th is refused; past it the descriptor says so.
+/// Every snapshot reads as it was; deleted in an order of their own, the
+/// others still do, and at the end only live data is left.
+#[test]
+fn snapshots_past_16_slots() {
+    use tess_format::desc::features::INCOMPAT_SNAP_SPACES;
+    let mut d = Disks::new(&[256 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let bs = fs.block_size() as usize;
+    let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG | 0o644).unwrap();
+    write_file(&mut fs, &mut d, f, &vec![0xaa; 2 * bs]);
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    let free0 = fs.statfs().unwrap().free_blocks;
+    let n = 40u8;
+    for i in 0..n {
+        write_block(&mut fs, &mut d, f, 0, &vec![i; bs]);
+        let name = format!("s{i}");
+        let r = drive(&mut fs, &mut d, |x| {
+            if i < 16 {
+                x.snapshot_create(name.as_bytes(), now())
+            } else {
+                x.snapshot_create_in(name.as_bytes(), 0, true, now())
+            }
+        });
+        assert!(r.is_ok(), "s{i}: {r:?}");
+        if i == 15 {
+            assert_eq!(fs.incompat() & INCOMPAT_SNAP_SPACES, 0);
+            // Within the limits of builds before level 7: no 17th.
+            assert_eq!(
+                drive(&mut fs, &mut d, |x| x.snapshot_create(b"one-more", now())),
+                Err(FsError::NoSpace)
+            );
+        }
+    }
+    assert_ne!(fs.incompat() & INCOMPAT_SNAP_SPACES, 0);
+    write_block(&mut fs, &mut d, f, 0, &vec![0xff; bs]);
+    let check = |fs: &mut Fs, d: &mut Disks, gone: &BTreeSet<u8>| {
+        for i in (0..n).filter(|i| !gone.contains(i)) {
+            let sid = fs.snapshot_id(format!("s{i}").as_bytes()).unwrap();
+            fs.set_view(Some(sid));
+            let got = read_blocks(fs, d, f, 2);
+            fs.set_view(None);
+            assert_eq!(got[..bs], vec![i; bs][..], "s{i} block 0");
+            assert_eq!(got[bs..], vec![0xaa; bs][..], "s{i} block 1");
+        }
+    };
+    let mut gone = BTreeSet::new();
+    check(&mut fs, &mut d, &gone);
+    let slots: BTreeSet<u16> = drive(&mut fs, &mut d, |x| x.snapshots())
+        .unwrap()
+        .iter()
+        .map(|s| s.slot)
+        .collect();
+    assert_eq!(slots.len(), usize::from(n));
+    assert!(slots.iter().any(|s| *s >= 16));
+    // Every third first, then the rest from the newest.
+    let order: Vec<u8> = (0..n)
+        .step_by(3)
+        .chain((0..n).rev().filter(|i| i % 3 != 0))
+        .collect();
+    for (k, i) in order.iter().enumerate() {
+        let name = format!("s{i}");
+        while !drive(&mut fs, &mut d, |x| x.snapshot_delete_step(name.as_bytes())).unwrap() {}
+        gone.insert(*i);
+        if k % 7 == 0 {
+            check(&mut fs, &mut d, &gone);
+            let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+            assert!(r.clean(), "after deleting s{i}: {:?}", r.problems);
+        }
+    }
+    assert_eq!(read_blocks(&mut fs, &mut d, f, 1), vec![0xff; bs]);
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+    let used = free0.saturating_sub(fs.statfs().unwrap().free_blocks);
+    assert!(used < 8, "{used} blocks still used");
+}
+
+/// Fileset snapshots (§16.1, §16.2): a snapshot of independent fileset
+/// `fa` keeps `fa`'s files only; files of another space (`fb`, the root)
+/// are written in place. With a global snapshot after it, a block of `fa`
+/// goes to the newer of the two; deleting the global one hands it to
+/// `fa`'s snapshot, frees the others', and `fa`'s snapshot reads the same.
+#[test]
+fn fileset_snapshots_cover_their_space() {
+    let mut d = Disks::new(&[256 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let bs = fs.block_size() as usize;
+    let da = create(&mut fs, &mut d, ROOT, "A", mode::S_IFDIR | 0o755).unwrap();
+    let db = create(&mut fs, &mut d, ROOT, "B", mode::S_IFDIR | 0o755).unwrap();
+    // Not before feature level 7.
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.snapshot_create_in(
+            b"no",
+            1,
+            false,
+            now()
+        )),
+        Err(FsError::Inval)
+    );
+    let fa = drive(&mut fs, &mut d, |x| {
+        x.fileset_create_in(b"fa", da, true, now())
+    })
+    .unwrap();
+    let fb = drive(&mut fs, &mut d, |x| {
+        x.fileset_create_in(b"fb", db, true, now())
+    })
+    .unwrap();
+    let a = create(&mut fs, &mut d, da, "a", mode::S_IFREG | 0o644).unwrap();
+    let b = create(&mut fs, &mut d, db, "b", mode::S_IFREG | 0o644).unwrap();
+    let r = create(&mut fs, &mut d, ROOT, "r", mode::S_IFREG | 0o644).unwrap();
+    for ino in [a, b, r] {
+        write_file(&mut fs, &mut d, ino, &vec![1u8; 4 * bs]);
+    }
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    let free0 = fs.statfs().unwrap().free_blocks;
+    // Only of an independent fileset.
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.snapshot_create_in(
+            b"sx",
+            9,
+            true,
+            now()
+        )),
+        Err(FsError::Inval)
+    );
+    let sa = drive(&mut fs, &mut d, |x| {
+        x.snapshot_create_in(b"sa", fa, true, now())
+    })
+    .unwrap();
+    for ino in [a, b, r] {
+        write_block(&mut fs, &mut d, ino, 0, &vec![2u8; bs]);
+    }
+    let dead = |fs: &mut Fs, d: &mut Disks, name: &[u8]| {
+        drive(fs, d, |x| x.snapshots())
+            .unwrap()
+            .into_iter()
+            .find(|s| s.name == name)
+            .unwrap()
+            .dead_blocks
+    };
+    // a's old block 0 only: b's and r's were written in place.
+    assert_eq!(dead(&mut fs, &mut d, b"sa"), 1);
+    let read_in = |fs: &mut Fs, d: &mut Disks, sid: u64, ino: u64| {
+        fs.set_view(Some(sid));
+        let r =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_blocks(fs, d, ino, 4)));
+        fs.set_view(None);
+        r.unwrap()
+    };
+    let mut want_a = vec![1u8; 4 * bs];
+    assert_eq!(read_in(&mut fs, &mut d, sa, a), want_a);
+    // Another space is not in it: a file stale, a directory empty.
+    fs.set_view(Some(sa));
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.getattr(b)),
+        Err(FsError::Stale)
+    );
+    assert!(
+        drive(&mut fs, &mut d, |x| x.lookup(db, b"b"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        drive(&mut fs, &mut d, |x| x.lookup(da, b"a"))
+            .unwrap()
+            .is_some()
+    );
+    fs.set_view(None);
+    // A global snapshot: newer, the copy target of every space.
+    let g1 = drive(&mut fs, &mut d, |x| {
+        x.snapshot_create_in(b"g1", 0, true, now())
+    })
+    .unwrap();
+    for ino in [a, b, r] {
+        write_block(&mut fs, &mut d, ino, 1, &vec![3u8; bs]);
+    }
+    assert_eq!(dead(&mut fs, &mut d, b"sa"), 1);
+    assert_eq!(dead(&mut fs, &mut d, b"g1"), 3);
+    want_a[..bs].fill(1);
+    assert_eq!(read_in(&mut fs, &mut d, sa, a), want_a);
+    let mut g1_want = vec![1u8; 4 * bs];
+    g1_want[..bs].fill(2);
+    for ino in [a, b, r] {
+        assert_eq!(read_in(&mut fs, &mut d, g1, ino), g1_want, "g1 of {ino}");
+    }
+    let r0 = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r0.clean(), "{:?}", r0.problems);
+    // Deleting g1: a's block 1 goes to sa (born before it), b's and r's
+    // are freed (no older snapshot covers their spaces).
+    while !drive(&mut fs, &mut d, |x| x.snapshot_delete_step(b"g1")).unwrap() {}
+    assert_eq!(dead(&mut fs, &mut d, b"sa"), 2);
+    assert_eq!(read_in(&mut fs, &mut d, sa, a), want_a);
+    let r1 = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r1.clean(), "{:?}", r1.problems);
+    // fa can't be deleted while it has snapshots (and is not empty).
+    drive(&mut fs, &mut d, |x| x.unlink(da, b"a", false, now())).unwrap();
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.fileset_delete(b"fa")),
+        Err(FsError::Busy)
+    );
+    while !drive(&mut fs, &mut d, |x| x.snapshot_delete_step(b"sa")).unwrap() {}
+    drive(&mut fs, &mut d, |x| x.free_inode(a)).unwrap();
+    drive(&mut fs, &mut d, |x| x.fileset_delete(b"fa")).unwrap();
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    let r2 = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r2.clean(), "{:?}", r2.problems);
+    // a's 4 blocks and its inode are gone too; nothing snapshots held is left.
+    let freed = fs.statfs().unwrap().free_blocks.saturating_sub(free0);
+    assert!(freed >= 4, "{freed} blocks freed");
+    let _ = fb;
+}
+
+/// A fileset snapshot shows its own space (§16.1): a dependent fileset
+/// made inside is in it; an independent fileset made inside is an empty
+/// directory there, and its files are not reached.
+#[test]
+fn fileset_snapshot_of_nested_filesets() {
+    let mut d = Disks::new(&[128 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let da = create(&mut fs, &mut d, ROOT, "A", mode::S_IFDIR | 0o755).unwrap();
+    let fa = drive(&mut fs, &mut d, |x| {
+        x.fileset_create_in(b"fa", da, true, now())
+    })
+    .unwrap();
+    let dd = create(&mut fs, &mut d, da, "dep", mode::S_IFDIR | 0o755).unwrap();
+    let dn = create(&mut fs, &mut d, da, "ind", mode::S_IFDIR | 0o755).unwrap();
+    drive(&mut fs, &mut d, |x| {
+        x.fileset_create_in(b"fd", dd, false, now())
+    })
+    .unwrap();
+    drive(&mut fs, &mut d, |x| {
+        x.fileset_create_in(b"fn", dn, true, now())
+    })
+    .unwrap();
+    let x1 = create(&mut fs, &mut d, dd, "x1", mode::S_IFREG | 0o644).unwrap();
+    let x2 = create(&mut fs, &mut d, dn, "x2", mode::S_IFREG | 0o644).unwrap();
+    write_file(&mut fs, &mut d, x1, b"in fd");
+    write_file(&mut fs, &mut d, x2, b"in fn");
+    let sa = drive(&mut fs, &mut d, |x| {
+        x.snapshot_create_in(b"sa", fa, true, now())
+    })
+    .unwrap();
+    write_file(&mut fs, &mut d, x1, b"changed");
+    fs.set_view(Some(sa));
+    let l1 = drive(&mut fs, &mut d, |x| x.lookup(dd, b"x1"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(read_file(&mut fs, &mut d, l1.ino), b"in fd");
+    assert!(
+        drive(&mut fs, &mut d, |x| x.lookup(da, b"ind"))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        drive(&mut fs, &mut d, |x| x.lookup(dn, b"x2"))
+            .unwrap()
+            .is_none()
+    );
+    let (names, done) = drive(&mut fs, &mut d, |x| x.readdir(dn, 0, 100)).unwrap();
+    assert!(names.is_empty() && done, "{names:?}");
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.getattr(x2)),
+        Err(FsError::Stale)
+    );
+    fs.set_view(None);
+    let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+}
+
 #[test]
 fn snapshots_keep_old_state() {
     let mut d = Disks::new(&[128 * MB]);

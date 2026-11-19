@@ -83,10 +83,14 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum SnapCmd {
-    /// Snapshot the whole file system mounted at `mount`.
+    /// Snapshot the whole file system mounted at `mount`, or with
+    /// `--fileset` one independent fileset of it (read under its root's
+    /// `.snapshots`; feature level 7).
     Create {
         mount: PathBuf,
         name: String,
+        #[arg(long)]
+        fileset: Option<String>,
     },
     /// Delete a snapshot; blocks only it holds are freed.
     Delete {
@@ -100,8 +104,15 @@ enum SnapCmd {
 
 #[derive(Subcommand)]
 enum FilesetCmd {
-    /// Make the empty directory `dir` the root of a new fileset.
-    Create { name: String, dir: PathBuf },
+    /// Make the empty directory `dir` the root of a new fileset;
+    /// `--independent`: of a new inode space, which fileset snapshots
+    /// cover (feature level 7).
+    Create {
+        name: String,
+        dir: PathBuf,
+        #[arg(long)]
+        independent: bool,
+    },
     /// Delete a fileset of the file system mounted at `mount`; its root
     /// must be empty (it stays as an ordinary directory).
     Delete { mount: PathBuf, name: String },
@@ -1410,31 +1421,46 @@ fn run(cli: Cli) -> Res {
         Cmd::Job(JobCmdCli::Wait { id }) => job_wait(&api, id)?,
         Cmd::Snapshot(c) => {
             use tess_proto::ctl::snap_op;
-            let (mount, op, name) = match c {
-                SnapCmd::Create { mount, name } => (mount, snap_op::CREATE, name),
-                SnapCmd::Delete { mount, name } => (mount, snap_op::DELETE, name),
-                SnapCmd::List { mount } => (mount, snap_op::LIST, String::new()),
+            let (mount, op, name, fileset) = match c {
+                SnapCmd::Create {
+                    mount,
+                    name,
+                    fileset,
+                } => (mount, snap_op::CREATE, name, fileset.unwrap_or_default()),
+                SnapCmd::Delete { mount, name } => (mount, snap_op::DELETE, name, String::new()),
+                SnapCmd::List { mount } => (mount, snap_op::LIST, String::new(), String::new()),
             };
+            // Feature level 7: fileset snapshots, more than 16, ids from
+            // 2^15 on (§18.4).
+            let ext = op == snap_op::CREATE && level7(&api, !fileset.is_empty(), "--fileset")?;
             let abs = std::fs::canonicalize(&mount)?;
             let r = Module::open()?.snapshot(&tess_proto::ctl::SnapReq {
                 path: tess_proto::wire::Bytes(abs.as_os_str().as_encoded_bytes().to_vec()),
                 op,
                 name: tess_proto::wire::Bytes(name.clone().into_bytes()),
+                fileset: tess_proto::wire::Bytes(fileset.clone().into_bytes()),
+                ext,
             })?;
             match op {
-                snap_op::CREATE => println!("created snapshot {name}"),
+                snap_op::CREATE if fileset.is_empty() => println!("created snapshot {name}"),
+                snap_op::CREATE => println!("created snapshot {name} of fileset {fileset}"),
                 snap_op::DELETE => println!("deleted snapshot {name}"),
                 _ => {}
             }
             println!(
-                "{:>4}  {:<20} {:<10} {:>12}",
-                "ID", "NAME", "STATE", "OWN BLOCKS"
+                "{:>4}  {:<20} {:<16} {:<10} {:>12}",
+                "ID", "NAME", "FILESET", "STATE", "OWN BLOCKS"
             );
             for s in r.snaps {
                 println!(
-                    "{:>4}  {:<20} {:<10} {:>12}",
+                    "{:>4}  {:<20} {:<16} {:<10} {:>12}",
                     s.id,
                     String::from_utf8_lossy(&s.name.0),
+                    if s.fileset.0.is_empty() {
+                        "-".into()
+                    } else {
+                        String::from_utf8_lossy(&s.fileset.0)
+                    },
                     if s.deleting { "deleting" } else { "valid" },
                     s.dead_blocks
                 );
@@ -1442,18 +1468,26 @@ fn run(cli: Cli) -> Res {
         }
         Cmd::Fileset(c) => {
             use tess_proto::ctl::fileset_op;
-            let (path, op, name) = match c {
-                FilesetCmd::Create { name, dir } => (dir, fileset_op::CREATE, name),
-                FilesetCmd::Delete { mount, name } => (mount, fileset_op::DELETE, name),
-                FilesetCmd::List { mount } => (mount, fileset_op::LIST, String::new()),
-                FilesetCmd::Of { path } => (path, fileset_op::OF, String::new()),
+            let (path, op, name, independent) = match c {
+                FilesetCmd::Create {
+                    name,
+                    dir,
+                    independent,
+                } => (dir, fileset_op::CREATE, name, independent),
+                FilesetCmd::Delete { mount, name } => (mount, fileset_op::DELETE, name, false),
+                FilesetCmd::List { mount } => (mount, fileset_op::LIST, String::new(), false),
+                FilesetCmd::Of { path } => (path, fileset_op::OF, String::new(), false),
             };
+            if independent {
+                level7(&api, true, "--independent")?;
+            }
             let abs = std::fs::canonicalize(&path)?;
             if op == fileset_op::DELETE {
                 let l = Module::open()?.fileset(&tess_proto::ctl::FilesetReq {
                     path: tess_proto::wire::Bytes(abs.as_os_str().as_encoded_bytes().to_vec()),
                     op: fileset_op::LIST,
                     name: tess_proto::wire::Bytes::default(),
+                    independent: false,
                 })?;
                 if !l.filesets.iter().any(|f| f.name.0 == name.as_bytes()) {
                     return Err(format!("no fileset {name}").into());
@@ -1463,19 +1497,25 @@ fn run(cli: Cli) -> Res {
                 path: tess_proto::wire::Bytes(abs.as_os_str().as_encoded_bytes().to_vec()),
                 op,
                 name: tess_proto::wire::Bytes(name.clone().into_bytes()),
+                independent,
             })?;
             if op == fileset_op::DELETE {
                 println!("deleted fileset {name}");
             } else {
                 println!(
-                    "{:>4}  {:<16} {:>6} {:>12} {:>10} {:>10}",
-                    "ID", "NAME", "PARENT", "ROOT INODE", "BYTES", "INODES"
+                    "{:>4}  {:<16} {:<11} {:>6} {:>12} {:>10} {:>10}",
+                    "ID", "NAME", "SPACE", "PARENT", "ROOT INODE", "BYTES", "INODES"
                 );
                 for f in r.filesets {
                     println!(
-                        "{:>4}  {:<16} {:>6} {:>12} {:>10} {:>10}",
+                        "{:>4}  {:<16} {:<11} {:>6} {:>12} {:>10} {:>10}",
                         f.id,
                         String::from_utf8_lossy(&f.name.0),
+                        if f.independent {
+                            "independent"
+                        } else {
+                            "dependent"
+                        },
                         f.parent,
                         f.root_ino,
                         human(f.used_bytes),
@@ -1799,6 +1839,24 @@ fn job_kind_name(k: u8) -> &'static str {
         tess_proto::ctl::job_kind::REPLICATE_META => "replicate-meta",
         _ => "?",
     }
+}
+
+/// Whether the cluster's committed feature level is 7 (§18.4): fileset
+/// snapshots, independent filesets, more than 16 snapshots. `needed`: the
+/// request uses `what`, refused below it.
+fn level7(
+    api: &tesserad::api::Client,
+    needed: bool,
+    what: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let level = api.require()?.cluster.level;
+    if needed && level < 7 {
+        return Err(format!(
+            "{what} needs feature level 7, the cluster runs at {level} (tess upgrade commit)"
+        )
+        .into());
+    }
+    Ok(level >= 7)
 }
 
 fn job_submit(

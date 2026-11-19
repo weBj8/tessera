@@ -39,7 +39,10 @@ impl FsState {
 pub mod features {
     /// incompat: compact block pointers (maxReplicas 1 or 2). Not yet supported.
     pub const INCOMPAT_COMPACT_PTR: u64 = 1 << 0;
-    pub const INCOMPAT_SUPPORTED: u64 = 0;
+    /// incompat: independent filesets and fileset snapshots, snapshot slots
+    /// past 16, snapshot ids from 2^15 on (§16.1, §16.2, §18.4).
+    pub const INCOMPAT_SNAP_SPACES: u64 = 1 << 1;
+    pub const INCOMPAT_SUPPORTED: u64 = INCOMPAT_SNAP_SPACES;
     pub const RO_COMPAT_SUPPORTED: u64 = 0;
 }
 
@@ -149,6 +152,10 @@ impl FsDescriptor {
                 .contains(&self.sys_sub_shift)
             || self.n_regions_meta == 0
             || self.n_ino_regions == 0
+            // Inode numbers stay below 2^36: a snapshot slot's records take
+            // 2^32 blocks, and snapshot inodes are numbered from 2^40 on
+            // (§16.1).
+            || u64::from(self.n_ino_regions) * u64::from(crate::inomap::INOS_PER_REGION) > 1 << 36
         {
             return Err(FormatError::OutOfRange);
         }

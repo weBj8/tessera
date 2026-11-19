@@ -132,7 +132,7 @@ These GPFS features are left out. Tessera doesn't offer them, rather than offeri
 - **File metanodes, data shipping, MPI-IO hints.** Several nodes write one file at once through byte-range tokens (§9.2); its inode (size, times) is changed by whichever writes it back, only growing. Directories do have metanodes (§9.8).
 - **Separate token manager nodes, token partitions, allocation manager and quota manager nodes.** Each file system has one token server; nodes allocate from regions and draw quota shares under tokens.
 - **Subblocks and fragments for data**, per-pool block sizes, inline file data: data blocks are whole 64 KiB blocks.
-- **Independent filesets**, fileset snapshots, fileset links.
+- **Fileset links** (`mmlinkfileset`, `mmunlinkfileset`): a fileset's root stays where it was made. An independent fileset has no inode number range or inode limit of its own (§16.2).
 - **More than 16 pools**, adding pools after creation, external pools, HSM, AFM, cloud tiering.
 - **Encryption, compression, deduplication, erasure coding.**
 - **Online fsck.** `tess fs fsck` runs with the file system unmounted everywhere.
@@ -365,7 +365,7 @@ and ends with a 32-byte trailer. Rules:
 | 8, 9, 10 | user, group and fileset quota files (free records without quotas, §16.3) |
 | 11 | snapshot table |
 | 13 | inode allocation map |
-| 16–31 | shadow inode files of snapshot slots 0–15 |
+| 16–31 | shadow inode files: snapshot slot `s` in file `16 + s mod 16` (§16.1) |
 | 32–63 | journals of log slots 0–31 |
 | 64–79 | allocation map of pool 0–15 |
 | 80 | first user inode |
@@ -376,8 +376,8 @@ System files are ordinary inodes to the allocator and the journal: block-mapped,
 - **Journals** (inodes 32–63): the log (§7.9), then the slot's missed-update list in four more blocks (§12.4).
 - **Pool table** (128-byte entries): id, name, block and subblock size, number of allocation regions, flags.
 - **Journal table** (48-byte entries): slot, state (`free`, `clean`, `dirty`), node, size, last mount time, version clock at the last clean unmount.
-- **Fileset table** (128-byte entries): id, root inode, parent fileset, name.
-- **Snapshot table**: an epoch record, then one entry per snapshot: id, slot, state (`valid`, `deleting`), creation time, name.
+- **Fileset table** (128-byte entries): id, flags (`independent`), root inode, parent fileset, name.
+- **Snapshot table**: an epoch record, then one entry per snapshot (at most 256): id, slot, scope (0 for the whole file system, else an independent fileset), state (`valid`, `deleting`), creation time, name.
 - **Quota files**: 64-byte limit records by id, and per-log-slot ledger records (§16.3).
 
 ### 7.5 Inode file and inodes
@@ -1073,13 +1073,15 @@ The other nodes carry on after the usual recovery. On the poisoned node, process
 
 ### 16.1 Snapshots
 
-GPFS global snapshots: read-only, copy-on-write, of the whole file system, created instantly.
+GPFS global and fileset snapshots: read-only, copy-on-write, created instantly. A global snapshot holds the whole file system, a fileset snapshot the inode space of one independent fileset (§16.2).
 
-- `tess snapshot create|delete|list MOUNT [NAME]`; a snapshot is read under `MOUNT/.snapshots/NAME`.
-- **Creation** takes the barrier in `XW` (every node commits and pauses), writes the snapshot entry with the next id in a free slot (16 slots), and releases it.
-- **Copy on write.** Every block pointer carries the snapshot epoch it was allocated in (`birth`). A block of a user inode born before the newest valid snapshot is shared: a write maps a new block (data copied first, directory and indirect blocks copied in the transaction), and a block the file drops goes to the newest snapshot's dead list instead of being freed. The first change of such an inode after the snapshot copies its record into the snapshot's shadow inode file (inodes 16–31).
-- **Reading** a snapshot resolves an inode through the shadow files of that snapshot and the newer ones, then the live inode (GPFS *ditto* resolution); every tree reached from there is immutable. Kernel inode numbers of snapshot files are `id << 48 | ino`; they take no range or open tokens.
-- **Deletion** runs in resumable steps: records the next older snapshot still needs move to it, dead blocks born before it move to its dead list, the rest are freed, then its shadow file is emptied.
+- `tess snapshot create MOUNT NAME [--fileset F]`, `delete MOUNT NAME`, `list MOUNT` (GPFS `mmcrsnapshot [-j]`). Names are unique in the file system. A global snapshot is read under `MOUNT/.snapshots/NAME`, a fileset snapshot under `ROOT/.snapshots/NAME`, `ROOT` being the fileset's root directory; `.snapshots` is found by name and not listed.
+- **Scope.** A snapshot entry names its space: 0 for the whole file system, else an independent fileset. An inode's space is its fileset's (§16.2).
+- **Creation** takes the barrier in `XW` (every node commits and pauses, then reads the snapshot and fileset tables again), writes the snapshot entry with the next id in a free slot, and releases it. At most 256 snapshots exist at once; ids stay below 2^22 over the file system's life.
+- **Copy on write.** Every block pointer carries the snapshot epoch it was allocated in (`birth`). An inode's **copy target** is the newest valid snapshot covering its space: the newest global one or the newest of its space, whichever is newer (without fileset snapshots, the newest snapshot). A block of a user inode born before its copy target is shared: a write maps a new block (data copied first, directory and indirect blocks copied in the transaction), and a block the file drops goes to the copy target's dead list, with its space, instead of being freed. The first change of such an inode after its copy target copies its record into the target's shadow records.
+- **Shadow files.** Slots 0–255 live in the 16 shadow inode files (inodes 16–31): slot `s` in file `16 + s mod 16` from logical block `(s / 16) · 2^33`, its records at their inode file positions, its dead list 2^32 blocks further. A slot below 16 counts its dead list in its file's size, the others in their dead list's first entry. A snapshot's records and dead list are covered by its file's `InodeObj`; a new snapshot takes a free slot in the file holding the fewest snapshots, so the copy targets of different spaces seldom share a file's token.
+- **Reading** a snapshot resolves an inode through the shadow records of that snapshot and every newer one, then the live inode (GPFS *ditto* resolution): a record is copied only into a snapshot covering the inode's space at the time, an inode keeps its fileset for life, and freeing it is a change, so the first copy found is the inode as the snapshot saw it. Every tree reached from there is immutable. A fileset snapshot shows only its space: a directory of another space reached from it (the root of an independent fileset made inside) is empty, as in GPFS. Kernel inode numbers of snapshot files are `id << 40 | ino` (user inodes stay below 2^40); they take no range or open tokens.
+- **Deletion** runs in resumable steps: each record the snapshot holds moves to the nearest older snapshot covering the record's space if that one lacks it (the record of a free inode, to the nearest older snapshot); each dead block born before the nearest older snapshot covering its space moves to that one's dead list, the others are freed; then its records and dead list are freed.
 - Quotas count live data only; blocks held only by snapshots are not charged.
 
 ### 16.2 Filesets
@@ -1089,6 +1091,7 @@ GPFS dependent filesets: subtrees of one inode space, used to scope quotas.
 - `tess fileset create NAME DIR` makes an empty directory (not the root) a fileset root; files, directories and symlinks inherit the fileset of the directory they are created in.
 - The fileset table (inode 7, up to about 500 filesets) is covered by `FsGlobal{3}`.
 - `rename` and `link` across filesets fail with `EXDEV`; a fileset root can't be removed or replaced until `tess fileset delete` (root empty) turns it back into an ordinary directory.
+- **Independent filesets** (GPFS `mmcrfileset --inode-space new`): `tess fileset create NAME DIR --independent`. An independent fileset and the dependent filesets made inside it, down to the next independent ones, are one inode space: the scope of a fileset snapshot (§16.1). Unlike GPFS, a space has no inode number range of its own: inodes come from the shared inode regions, and an inode's space follows from its fileset, which it keeps for life. Its inode limit is its fileset quota (§16.3). A fileset is independent from its creation on; one with snapshots can't be deleted.
 
 ### 16.3 Quotas
 
@@ -1164,8 +1167,8 @@ One CLI, `tess`, talking to the local `tesserad` (root only). Every command corr
 | `fs fsck [--repair]` | `mmfsck` (offline) | consistency check |
 | `pool list`, `file pool`, `file migrate` | `mmlspool`, `mmlsattr`, `mmchattr -P` | pools |
 | `policy set`, `show`, `run` | `mmchpolicy`, `mmlspolicy`, `mmapplypolicy` | policy |
-| `fileset create`, `delete`, `list`, `of` | `mmcrfileset`, `mmdelfileset`, `mmlsfileset` | filesets |
-| `snapshot create`, `delete`, `list` | `mmcrsnapshot`, `mmdelsnapshot`, `mmlssnapshot` | snapshots |
+| `fileset create`, `delete`, `list`, `of` | `mmcrfileset` (`--inode-space new`), `mmdelfileset`, `mmlsfileset` | filesets, independent ones (§16.2) |
+| `snapshot create`, `delete`, `list` | `mmcrsnapshot` (`-j`), `mmdelsnapshot`, `mmlssnapshot` | global and fileset snapshots (§16.1) |
 | `quota set`, `report` | `mmsetquota`, `mmrepquota` | quotas |
 | `job list`, `wait`, `cancel` | (`mmrestripefs` progress) | jobs |
 | `upgrade status`, `commit` | `mmchconfig release=LATEST` | rolling upgrade |
@@ -1193,6 +1196,8 @@ One CLI, `tess`, talking to the local `tesserad` (root only). Every command corr
 ### 18.4 Rolling upgrade
 
 Each build has a feature level and a minimum level it can run at. `tesserad` reports its version and level at start; `cluster.level` is the committed level, raised by `tess upgrade commit` only when every node reported a build that supports it; a daemon whose build can't run at the committed level stays out of the view. Nodes are upgraded one at a time: unmount, stop the daemon, unload the module, install, load, rejoin, mount.
+
+**Feature level 7**: independent filesets, fileset snapshots, more than 16 snapshots and snapshot ids from 2^15 on (§16.1, §16.2). Until it is committed they are refused; the first one sets the descriptor's `incompat` bit `SNAP_SPACES` (§19.2), so a build without them does not mount the file system.
 
 ### 18.5 fsck
 
