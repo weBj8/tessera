@@ -71,6 +71,10 @@ pub enum AccountCmd {
         /// account can't create buckets).
         #[arg(long)]
         new_buckets_path: Option<String>,
+        /// The anonymous account: unsigned requests run as it, and reach
+        /// only buckets whose policy allows "*" (no keys; at most one).
+        #[arg(long)]
+        anonymous: bool,
     },
     /// Accounts, with their access key ids.
     List,
@@ -208,6 +212,7 @@ pub fn run(api: &Client, cmd: S3Cmd) -> Res {
             gid,
             groups,
             new_buckets_path,
+            anonymous,
         }) => {
             let key = s3::generate_key()?;
             let k = key.clone();
@@ -221,16 +226,26 @@ pub fn run(api: &Client, cmd: S3Cmd) -> Res {
                     gid,
                     groups: groups.clone(),
                     new_buckets_path: new_buckets_path.clone().unwrap_or_default(),
-                    keys: vec![k.clone()],
+                    keys: if anonymous {
+                        Vec::new()
+                    } else {
+                        vec![k.clone()]
+                    },
+                    anonymous,
                 };
                 c.s3.accounts.push(a.clone());
                 Ok(a)
             })?;
             println!(
-                "created S3 account {} (uid {}, gid {})",
-                a.name, a.uid, a.gid
+                "created {}S3 account {} (uid {}, gid {})",
+                if anonymous { "the anonymous " } else { "" },
+                a.name,
+                a.uid,
+                a.gid
             );
-            print_keys(&[&key]);
+            if !anonymous {
+                print_keys(&[&key]);
+            }
         }
         S3Cmd::Account(AccountCmd::List) => {
             let c = api.require()?;
@@ -240,7 +255,11 @@ pub fn run(api: &Client, cmd: S3Cmd) -> Res {
             );
             for a in &c.s3.accounts {
                 let groups: Vec<String> = a.groups.iter().map(u32::to_string).collect();
-                let keys: Vec<&str> = a.keys.iter().map(|k| k.access.as_str()).collect();
+                let keys: Vec<&str> = if a.anonymous {
+                    vec!["(anonymous)"]
+                } else {
+                    a.keys.iter().map(|k| k.access.as_str()).collect()
+                };
                 println!(
                     "{:<20} {:>7} {:>7} {:<16} {:<24} {}",
                     a.name,
@@ -348,6 +367,7 @@ pub fn run(api: &Client, cmd: S3Cmd) -> Res {
                     account: account.clone(),
                     path: path.clone(),
                     created: false,
+                    ..Default::default()
                 });
                 Ok(())
             })?;

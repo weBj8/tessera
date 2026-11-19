@@ -20,8 +20,10 @@ use tess_s3::xml::{self, HEADER, NS, elem, escape};
 use tokio::sync::mpsc;
 
 use crate::body::{self, ChannelBody};
+use crate::config_ops as cfg;
 use crate::fsops::{self, Bucket, NewFile, Stat, s3err};
 use crate::server::{Ctx, Res, as_user, blocking, long_response, response, xml_response};
+use crate::versions::{self, Mode};
 
 /// Largest object of one PUT, and largest part.
 const MAX_PUT: u64 = 5 << 30;
@@ -29,7 +31,7 @@ const MAX_PUT: u64 = 5 << 30;
 const MIN_PART: u64 = 5 << 20;
 const MAX_PARTS: u32 = 10_000;
 /// Directory of multipart uploads in a bucket.
-const UPLOADS: [&str; 2] = [key::RESERVED, "uploads"];
+pub(crate) const UPLOADS: [&str; 2] = [key::RESERVED, "uploads"];
 /// ETag of empty content (directory objects).
 const EMPTY_ETAG: &str = "d41d8cd98f00b204e9800998ecf8427e";
 
@@ -55,16 +57,21 @@ pub async fn dispatch(mut c: Ctx) -> Result<Res, S3Error> {
                 ),
             ))
         }
-        Op::GetBucketVersioning => {
-            c.bucket_path()?;
-            Ok(xml_response(
-                200,
-                format!("{HEADER}<VersioningConfiguration xmlns=\"{NS}\"/>"),
-            ))
-        }
+        Op::GetBucketVersioning => cfg::get_versioning(&c).await,
+        Op::PutBucketVersioning => cfg::put_versioning(&mut c).await,
+        Op::PutBucketPolicy => cfg::put_policy(&mut c).await,
+        Op::GetBucketPolicy => cfg::get_policy(&c).await,
+        Op::DeleteBucketPolicy => cfg::delete_policy(&c).await,
+        Op::GetBucketPolicyStatus => cfg::policy_status(&c).await,
+        Op::PutBucketLifecycle => cfg::put_lifecycle(&mut c).await,
+        Op::GetBucketLifecycle => cfg::get_lifecycle(&c).await,
+        Op::DeleteBucketLifecycle => cfg::delete_lifecycle(&c).await,
+        Op::PutObjectTagging => cfg::put_tagging(&mut c).await,
+        Op::GetObjectTagging => cfg::get_tagging(&c).await,
+        Op::DeleteObjectTagging => cfg::delete_tagging(&c).await,
         Op::ListObjects => list_objects(&c, false).await,
         Op::ListObjectsV2 => list_objects(&c, true).await,
-        Op::ListObjectVersions => list_versions(&c).await,
+        Op::ListObjectVersions => crate::vlist::list_versions(&c).await,
         Op::ListMultipartUploads => list_uploads(&c).await,
         Op::DeleteObjects => delete_objects(&mut c).await,
         Op::PutObject => put_object(&mut c).await,
@@ -81,7 +88,7 @@ pub async fn dispatch(mut c: Ctx) -> Result<Res, S3Error> {
     }
 }
 
-fn quoted(etag: &str) -> String {
+pub(crate) fn quoted(etag: &str) -> String {
     format!("\"{etag}\"")
 }
 
@@ -89,7 +96,7 @@ fn unquote(s: &str) -> &str {
     s.trim().trim_matches('"')
 }
 
-fn iso(ns: i64) -> String {
+pub(crate) fn iso(ns: i64) -> String {
     time::iso8601(
         ns.div_euclid(1_000_000_000),
         ns.rem_euclid(1_000_000_000) as u32,
@@ -100,7 +107,7 @@ fn http_date(ns: i64) -> String {
     time::http_date(ns.div_euclid(1_000_000_000))
 }
 
-fn owner_xml(c: &Ctx) -> String {
+pub(crate) fn owner_xml(c: &Ctx) -> String {
     format!(
         "<Owner><ID>{0}</ID><DisplayName>{0}</DisplayName></Owner>",
         escape(&c.account.name)
@@ -118,6 +125,9 @@ fn open_bucket(path: &str, any_fs: bool) -> Result<Bucket, S3Error> {
 // ---------------------------------------------------------------- buckets
 
 async fn list_buckets(c: &Ctx) -> Result<Res, S3Error> {
+    if c.anon {
+        return Err(S3Error::access_denied());
+    }
     let prefix = c.q("prefix").unwrap_or("").to_owned();
     let after = match c.q("continuation-token") {
         Some(t) => String::from_utf8(
@@ -200,7 +210,7 @@ async fn head_bucket(c: &Ctx) -> Result<Res, S3Error> {
 
 /// Change the configuration through the local `tesserad` and use the
 /// result at once.
-async fn update_config(
+pub(crate) async fn update_config(
     c: &Ctx,
     f: impl FnMut(&mut tesserad::config::ClusterConfig) -> Result<(), Box<dyn std::error::Error>>
     + Send
@@ -220,6 +230,9 @@ async fn update_config(
 }
 
 async fn create_bucket(c: &mut Ctx) -> Result<Res, S3Error> {
+    if c.anon {
+        return Err(S3Error::access_denied());
+    }
     let name = c.bucket_name().to_owned();
     if !tesserad::s3::valid_bucket_name(&name) {
         return Err(S3Error::invalid_bucket_name());
@@ -271,6 +284,7 @@ async fn create_bucket(c: &mut Ctx) -> Result<Res, S3Error> {
             account: acct.clone(),
             path: p.clone(),
             created: true,
+            ..Default::default()
         });
         Ok(())
     })
@@ -351,6 +365,7 @@ fn list_tree(b: &Bucket, cache: &fsops::DirCache, p: Params<'_>) -> Result<Liste
         bucket: b,
         cache,
         error: None,
+        versions: false,
     };
     let l = list::list(&mut tree, p);
     if let Some(e) = tree.error {
@@ -518,83 +533,6 @@ async fn list_objects(c: &Ctx, v2: bool) -> Result<Res, S3Error> {
         ));
     }
     x.push_str("</ListBucketResult>");
-    Ok(xml_response(200, x))
-}
-
-/// ListObjectVersions of a bucket that is never versioned: every object
-/// is its only version, `null`.
-async fn list_versions(c: &Ctx) -> Result<Res, S3Error> {
-    let path = c.bucket_path()?;
-    let max = match c.q("max-keys") {
-        None => 1000,
-        Some(m) => m
-            .parse::<i64>()
-            .map_err(|_| S3Error::invalid_argument("max-keys must be a number"))?
-            .clamp(0, 1000) as usize,
-    };
-    let prefix = c.q("prefix").unwrap_or("").to_owned();
-    let delimiter = c.q("delimiter").unwrap_or("").to_owned();
-    let key_marker = c.q("key-marker").unwrap_or("").to_owned();
-    let url = c.q("encoding-type") == Some("url");
-    let (any, cache) = (c.st.any_fs, c.st.cache.clone());
-    let (pf, dl, mk) = (prefix.clone(), delimiter.clone(), key_marker.clone());
-    let l = as_user(&c.ident, move || {
-        let b = open_bucket(&path, any)?;
-        list_tree(
-            &b,
-            &cache,
-            Params {
-                prefix: &pf,
-                delimiter: &dl,
-                marker: &mk,
-                max,
-            },
-        )
-    })
-    .await?;
-    let enc = |s: &str| {
-        if url {
-            tess_s3::uri::encode(s, false)
-        } else {
-            s.to_owned()
-        }
-    };
-    let mut x = format!(
-        "{HEADER}<ListVersionsResult xmlns=\"{NS}\">{}{}{}<VersionIdMarker>{}</VersionIdMarker>{}<IsTruncated>{}</IsTruncated>",
-        elem("Name", c.bucket_name()),
-        elem("Prefix", &enc(&prefix)),
-        elem("KeyMarker", &enc(&key_marker)),
-        escape(c.q("version-id-marker").unwrap_or("")),
-        elem("MaxKeys", &max.to_string()),
-        l.truncated
-    );
-    if !delimiter.is_empty() {
-        x.push_str(&elem("Delimiter", &enc(&delimiter)));
-    }
-    if url {
-        x.push_str("<EncodingType>url</EncodingType>");
-    }
-    if let Some(n) = &l.next {
-        x.push_str(&elem("NextKeyMarker", &enc(n)));
-        x.push_str("<NextVersionIdMarker>null</NextVersionIdMarker>");
-    }
-    for (k, size, mtime, etag) in &l.contents {
-        x.push_str(&format!(
-            "<Version>{}<VersionId>null</VersionId><IsLatest>true</IsLatest>{}{}{}<StorageClass>STANDARD</StorageClass>{}</Version>",
-            elem("Key", &enc(k)),
-            elem("LastModified", &iso(*mtime)),
-            elem("ETag", &quoted(etag)),
-            elem("Size", &size.to_string()),
-            owner_xml(c)
-        ));
-    }
-    for p in &l.prefixes {
-        x.push_str(&format!(
-            "<CommonPrefixes>{}</CommonPrefixes>",
-            elem("Prefix", &enc(p))
-        ));
-    }
-    x.push_str("</ListVersionsResult>");
     Ok(xml_response(200, x))
 }
 
@@ -766,6 +704,72 @@ fn finish_file(
     Ok(rec)
 }
 
+/// Write the record (a new version id where versioning is enabled), make
+/// the file durable and publish it as the current version of
+/// `parents/name` (§18a.11).
+#[allow(clippy::too_many_arguments)]
+fn finish_object(
+    b: &Bucket,
+    nf: NewFile,
+    mut rec: Record,
+    parents: &[&str],
+    name: &str,
+    mode: Mode,
+    noreplace: bool,
+) -> Result<Record, S3Error> {
+    let st = fsops::stat(&nf.file).map_err(|e| s3err(e, S3Error::internal))?;
+    rec.size = st.size;
+    rec.mtime_ns = st.mtime_ns;
+    // Chosen beforehand when the answer had to name it first.
+    rec.version = match mode {
+        Mode::Enabled if !rec.version.is_empty() => rec.version,
+        Mode::Enabled => versions::new_vid(),
+        _ => String::new(),
+    };
+    fsops::set_record(&nf.file, &rec).map_err(|e| s3err(e, S3Error::internal))?;
+    rustix::fs::fsync(&nf.file).map_err(|e| s3err(e, S3Error::internal))?;
+    versions::publish(b, nf, &rec, parents, name, mode, noreplace)?;
+    Ok(rec)
+}
+
+/// The id of a version about to be written (empty: `null`).
+fn new_version(mode: Mode) -> String {
+    if mode == Mode::Enabled {
+        versions::new_vid()
+    } else {
+        String::new()
+    }
+}
+
+/// Name the version a long answer will write in its headers.
+fn with_version(mut r: Res, mode: Mode, vid: &str) -> Res {
+    if mode != Mode::Off {
+        let v = if vid.is_empty() { "null" } else { vid };
+        if let Ok(h) = hyper::header::HeaderValue::from_str(v) {
+            r.headers_mut().insert("x-amz-version-id", h);
+        }
+    }
+    r
+}
+
+/// `x-amz-version-id` of a versioned bucket's object.
+fn version_header(mode: Mode, rec: Option<&Record>, h: &mut Vec<(&'static str, String)>) {
+    if mode != Mode::Off {
+        h.push((
+            "x-amz-version-id",
+            rec.map_or("null", versions::vid_of).to_owned(),
+        ));
+    }
+}
+
+/// The tags of `x-amz-tagging`, if given.
+fn header_tags(c: &Ctx) -> Result<tess_s3::tagging::Tags, S3Error> {
+    match c.h("x-amz-tagging") {
+        Some(t) => tess_s3::tagging::from_header(t),
+        None => Ok(Vec::new()),
+    }
+}
+
 async fn put_object(c: &mut Ctx) -> Result<Res, S3Error> {
     let path = c.bucket_path()?;
     let k = c.key().to_owned();
@@ -828,16 +832,25 @@ async fn put_object(c: &mut Ctx) -> Result<Res, S3Error> {
         return Err(S3Error::missing_content_length());
     }
     let (algo, value) = wanted_checksum(c)?;
+    let tags = header_tags(c)?;
+    let (mode, any, p2, d2) = (c.mode(), c.st.any_fs, path.clone(), dir.clone());
     let r = receive(c, path, dir, algo).await?;
     let sum = check_digests(c, &r, value)?;
     let rec = Record {
         etag: tess_s3::hex(&r.md5),
         headers,
         checksum: sum.clone(),
+        tags,
         ..Record::default()
     };
-    let rec = as_user(&c.ident, move || finish_file(r.file, rec, &name, noreplace)).await?;
+    let rec = as_user(&c.ident, move || {
+        let b = open_bucket(&p2, any)?;
+        let segs: Vec<&str> = d2.iter().map(String::as_str).collect();
+        finish_object(&b, r.file, rec, &segs, &name, mode, noreplace)
+    })
+    .await?;
     let mut h = vec![("etag", quoted(&rec.etag))];
+    version_header(mode, Some(&rec), &mut h);
     if let Some(s) = &sum {
         h.push((s.algo.header(), s.value.clone()));
     }
@@ -850,10 +863,14 @@ struct Opened {
     st: Stat,
     rec: Option<Record>,
     etag: String,
+    /// The version is a delete marker, or the key's latest version is one
+    /// (its id): GET answers 405 or 404 with `x-amz-delete-marker`.
+    marker: Option<String>,
 }
 
-/// Open object `k` of the bucket at `path` (blocking, as the account).
-fn open_object(path: &str, any: bool, k: &str) -> Result<Opened, S3Error> {
+/// Open object `k` (its version `vid`) of the bucket at `path`
+/// (blocking, as the account).
+fn open_object(path: &str, any: bool, k: &str, vid: Option<&str>) -> Result<Opened, S3Error> {
     let parsed = key::parse(k).map_err(|e| {
         if e.code == "KeyTooLongError" {
             e
@@ -877,23 +894,72 @@ fn open_object(path: &str, any: bool, k: &str) -> Result<Opened, S3Error> {
             st,
             etag: rec.etag.clone(),
             rec: Some(rec),
+            marker: None,
         });
     }
-    let fd = b.open(&rel, OFlags::RDONLY).map_err(|e| match e {
-        Errno::NOTDIR | Errno::LOOP | Errno::XDEV => S3Error::no_such_key(),
-        e => s3err(e, enoent_key),
-    })?;
-    let st = fsops::stat(&fd).map_err(|e| s3err(e, enoent_key))?;
-    if !st.regular {
-        return Err(S3Error::no_such_key());
+    let name = parsed.name().unwrap_or_default();
+    let parents = parsed.parents();
+    let current = match b.open(&rel, OFlags::RDONLY) {
+        Ok(fd) => Some(fd),
+        Err(Errno::NOENT) => None,
+        Err(Errno::NOTDIR | Errno::LOOP | Errno::XDEV) => return Err(S3Error::no_such_key()),
+        Err(e) => return Err(s3err(e, enoent_key)),
+    };
+    let mut fd = None;
+    if let Some(cur) = current {
+        let st = fsops::stat(&cur).map_err(|e| s3err(e, enoent_key))?;
+        if !st.regular {
+            return Err(S3Error::no_such_key());
+        }
+        let rec = fsops::record_of(&cur);
+        if vid.is_none_or(|v| rec.as_ref().map_or("null", versions::vid_of) == v) {
+            fd = Some((cur, rec));
+        }
     }
-    let rec = fsops::record_of(&fd);
+    let (fd, rec) = match (fd, vid) {
+        (Some(x), _) => x,
+        (None, Some(v)) => {
+            let (fd, rec) = versions::open_older(&b, parents, name, v)?;
+            (fd, Some(rec))
+        }
+        (None, None) => {
+            // Deleted with a marker: 404, saying so.
+            return match versions::latest_marker(&b, parents, name) {
+                Some(m) => Ok(Opened {
+                    file: None,
+                    st: fsops::Stat {
+                        size: 0,
+                        mtime_ns: 0,
+                        ino: 0,
+                        dir: false,
+                        regular: true,
+                    },
+                    rec: None,
+                    etag: String::new(),
+                    marker: Some(m),
+                }),
+                None => Err(S3Error::no_such_key()),
+            };
+        }
+    };
+    let st = fsops::stat(&fd).map_err(|e| s3err(e, enoent_key))?;
+    if rec.as_ref().is_some_and(|r| r.delete_marker) {
+        let vid = rec.as_ref().map_or("null", versions::vid_of).to_owned();
+        return Ok(Opened {
+            file: None,
+            st,
+            rec,
+            etag: String::new(),
+            marker: Some(vid),
+        });
+    }
     let etag = fsops::etag(rec.as_ref(), &st);
     Ok(Opened {
         file: Some(File::from(fd)),
         st,
         rec,
         etag,
+        marker: None,
     })
 }
 
@@ -914,6 +980,10 @@ fn object_headers(c: &Ctx, o: &Opened, whole: bool) -> Vec<(&'static str, String
     }
     if !typed {
         h.push(("content-type", "binary/octet-stream".into()));
+    }
+    version_header(c.mode(), rec, &mut h);
+    if let Some(r) = rec.filter(|r| !r.tags.is_empty()) {
+        h.push(("x-amz-tagging-count", r.tags.len().to_string()));
     }
     for (q, name) in [
         ("response-content-type", "content-type"),
@@ -944,7 +1014,36 @@ async fn get_object(c: &Ctx, head: bool) -> Result<Res, S3Error> {
     let path = c.bucket_path()?;
     let k = c.key().to_owned();
     let any = c.st.any_fs;
-    let o = as_user(&c.ident, move || open_object(&path, any, &k)).await?;
+    let vid = c.vid().map(str::to_owned);
+    let o = as_user(&c.ident, move || {
+        open_object(&path, any, &k, vid.as_deref())
+    })
+    .await?;
+    if let Some(m) = &o.marker {
+        // A delete marker: asked for by id, 405; the latest, 404.
+        let h = [
+            ("x-amz-delete-marker", "true".to_owned()),
+            ("x-amz-version-id", m.clone()),
+        ];
+        let e = if c.vid().is_some() {
+            S3Error::method_not_allowed()
+        } else {
+            S3Error::no_such_key()
+        };
+        let mut r = if head {
+            response(e.status, &h, body::empty())
+        } else {
+            response(
+                e.status,
+                &h,
+                body::full(e.to_xml(&format!("/{}/{}", c.bucket_name(), c.key()), &c.rid)),
+            )
+        };
+        if !head && let Ok(v) = hyper::header::HeaderValue::from_str("application/xml") {
+            r.headers_mut().insert("content-type", v);
+        }
+        return Ok(r);
+    }
     let conds = Conditions {
         if_match: c.h("if-match"),
         if_none_match: c.h("if-none-match"),
@@ -1091,7 +1190,7 @@ fn leak_name(k: &str) -> &'static str {
 
 /// Delete object `k`: its file (or directory object's mark), then the
 /// directories it leaves empty.
-fn delete_key(b: &Bucket, k: &str) -> Result<(), S3Error> {
+pub(crate) fn delete_key(b: &Bucket, k: &str) -> Result<(), S3Error> {
     let parsed = match key::parse(k) {
         Ok(p) => p,
         Err(e) if e.code == "KeyTooLongError" => return Err(e),
@@ -1138,16 +1237,52 @@ fn delete_key(b: &Bucket, k: &str) -> Result<(), S3Error> {
     Ok(())
 }
 
+/// Delete key `k` (version `vid`) in a bucket with versioning `mode`.
+fn delete_versioned(
+    b: &Bucket,
+    k: &str,
+    mode: Mode,
+    vid: Option<&str>,
+) -> Result<versions::Deleted, S3Error> {
+    if mode == Mode::Off && vid.is_none_or(|v| v == "null") {
+        delete_key(b, k)?;
+        return Ok(versions::Deleted::default());
+    }
+    let parsed = match key::parse(k) {
+        Ok(p) if !p.dir => p,
+        Ok(_) => {
+            delete_key(b, k)?;
+            return Ok(versions::Deleted::default());
+        }
+        Err(e) if e.code == "KeyTooLongError" => return Err(e),
+        Err(_) => return Ok(versions::Deleted::default()),
+    };
+    versions::delete(
+        b,
+        parsed.parents(),
+        parsed.name().unwrap_or_default(),
+        mode,
+        vid,
+    )
+}
+
 async fn delete_object(c: &Ctx) -> Result<Res, S3Error> {
     let path = c.bucket_path()?;
     let k = c.key().to_owned();
-    let any = c.st.any_fs;
-    as_user(&c.ident, move || {
+    let (any, mode, vid) = (c.st.any_fs, c.mode(), c.vid().map(str::to_owned));
+    let d = as_user(&c.ident, move || {
         let b = open_bucket(&path, any)?;
-        delete_key(&b, &k)
+        delete_versioned(&b, &k, mode, vid.as_deref())
     })
     .await?;
-    Ok(response(204, &[], body::empty()))
+    let mut h = Vec::new();
+    if let Some(v) = d.vid {
+        h.push(("x-amz-version-id", v));
+    }
+    if d.marker {
+        h.push(("x-amz-delete-marker", "true".to_owned()));
+    }
+    Ok(response(204, &h, body::empty()))
 }
 
 async fn delete_objects(c: &mut Ctx) -> Result<Res, S3Error> {
@@ -1160,20 +1295,36 @@ async fn delete_objects(c: &mut Ctx) -> Result<Res, S3Error> {
     let quiet = root
         .text_of("Quiet")
         .is_some_and(|q| q.eq_ignore_ascii_case("true"));
-    let keys: Vec<String> = root
+    let keys: Vec<(String, Option<String>)> = root
         .children_named("Object")
-        .filter_map(|o| o.child("Key").map(|k| k.text.clone()))
+        .filter_map(|o| {
+            o.child("Key")
+                .map(|k| (k.text.clone(), o.text_of("VersionId").map(str::to_owned)))
+        })
         .collect();
     if keys.is_empty() || keys.len() > 1000 {
         return Err(S3Error::malformed_xml());
     }
-    let any = c.st.any_fs;
+    // Each key is authorized as a DeleteObject of its own.
+    let allowed: Vec<Result<(), S3Error>> = keys
+        .iter()
+        .map(|(k, v)| {
+            let action = if v.is_some() {
+                "s3:DeleteObjectVersion"
+            } else {
+                "s3:DeleteObject"
+            };
+            c.authorized(c.bucket_name(), action, Some(k)).map(|_| ())
+        })
+        .collect();
+    let (any, mode) = (c.st.any_fs, c.mode());
     let results = as_user(&c.ident, move || {
         let b = open_bucket(&path, any)?;
         Ok(keys
             .into_iter()
-            .map(|k| {
-                let r = delete_key(&b, &k);
+            .zip(allowed)
+            .map(|((k, v), ok)| {
+                let r = ok.and_then(|()| delete_versioned(&b, &k, mode, v.as_deref()));
                 (k, r)
             })
             .collect::<Vec<_>>())
@@ -1182,8 +1333,20 @@ async fn delete_objects(c: &mut Ctx) -> Result<Res, S3Error> {
     let mut x = format!("{HEADER}<DeleteResult xmlns=\"{NS}\">");
     for (k, r) in results {
         match r {
-            Ok(()) if !quiet => x.push_str(&format!("<Deleted>{}</Deleted>", elem("Key", &k))),
-            Ok(()) => {}
+            Ok(d) if !quiet => {
+                x.push_str("<Deleted>");
+                x.push_str(&elem("Key", &k));
+                if let Some(v) = &d.vid {
+                    if d.marker {
+                        x.push_str("<DeleteMarker>true</DeleteMarker>");
+                        x.push_str(&elem("DeleteMarkerVersionId", v));
+                    } else {
+                        x.push_str(&elem("VersionId", v));
+                    }
+                }
+                x.push_str("</Deleted>");
+            }
+            Ok(_) => {}
             Err(e) => x.push_str(&format!(
                 "<Error>{}{}{}</Error>",
                 elem("Key", &k),
@@ -1235,11 +1398,32 @@ fn copy_hashing(
 /// Source of a copy: its bucket's path, the opened object and its
 /// checked conditions.
 async fn open_copy_source(c: &Ctx) -> Result<(String, String, Opened), S3Error> {
-    let (sb, sk) = tess_s3::req::copy_source(c.h("x-amz-copy-source").unwrap_or(""))?;
-    let spath = c.owned_path(&sb)?;
+    let (sb, sk, vid) = tess_s3::req::copy_source(c.h("x-amz-copy-source").unwrap_or(""))?;
+    let action = if vid.is_some() {
+        "s3:GetObjectVersion"
+    } else {
+        "s3:GetObject"
+    };
+    let spath = c.authorized(&sb, action, Some(&sk))?;
     let any = c.st.any_fs;
     let k = sk.clone();
-    let o = as_user(&c.ident, move || open_object(&spath, any, &k)).await?;
+    let o = as_user(&c.ident, move || {
+        open_object(&spath, any, &k, vid.as_deref())
+    })
+    .await?;
+    if o.marker.is_some() {
+        return Err(
+            if c.h("x-amz-copy-source")
+                .is_some_and(|s| s.contains("versionId="))
+            {
+                S3Error::invalid_request(
+                    "The source of a copy request may not specifically refer to a delete marker by version id.",
+                )
+            } else {
+                S3Error::no_such_key()
+            },
+        );
+    }
     let conds = Conditions {
         if_match: c.h("x-amz-copy-source-if-match"),
         if_none_match: c.h("x-amz-copy-source-if-none-match"),
@@ -1258,6 +1442,8 @@ async fn open_copy_source(c: &Ctx) -> Result<(String, String, Opened), S3Error> 
 
 async fn copy_object(c: &Ctx) -> Result<Res, S3Error> {
     let path = c.bucket_path()?;
+    let mode = c.mode();
+    let vid = new_version(mode);
     let k = c.key().to_owned();
     let parsed = key::parse(&k)?;
     if parsed.dir {
@@ -1288,6 +1474,15 @@ async fn copy_object(c: &Ctx) -> Result<Res, S3Error> {
             .map(|r| r.headers.clone())
             .unwrap_or_default()
     };
+    let tags = match c.h("x-amz-tagging-directive") {
+        None | Some("COPY") => src.rec.as_ref().map(|r| r.tags.clone()).unwrap_or_default(),
+        Some("REPLACE") => header_tags(c)?,
+        Some(_) => {
+            return Err(S3Error::invalid_argument(
+                "x-amz-tagging-directive must be COPY or REPLACE",
+            ));
+        }
+    };
     let algo = match c.h("x-amz-checksum-algorithm") {
         Some(n) => Some(
             Algo::from_name(n)
@@ -1307,40 +1502,47 @@ async fn copy_object(c: &Ctx) -> Result<Res, S3Error> {
             "objects over 5 GiB are copied with UploadPartCopy",
         ));
     }
-    Ok(long_response(
-        c.rid.clone(),
-        format!("/{}/{k}", c.bucket_name()),
-        move || {
-            crate::ident::as_user(&ident, move || {
-                let b = open_bucket(&path, any)?;
-                let segs: Vec<&str> = dir.iter().map(String::as_str).collect();
-                let d = b.make_dir(&segs).map_err(|e| s3err(e, enoent_key))?;
-                let mut nf = fsops::create_tmp(d).map_err(|e| s3err(e, enoent_key))?;
-                let (md5, sum) = copy_hashing(&sfile, 0, size, &mut nf.file, algo)?;
-                let checksum = sum.map(|s| Checksum {
-                    algo: algo.unwrap_or(Algo::Crc32),
-                    value: tess_s3::b64::encode(&s),
-                    full: true,
-                });
-                let rec = Record {
-                    etag: tess_s3::hex(&md5),
-                    headers,
-                    checksum: checksum.clone(),
-                    ..Record::default()
-                };
-                let rec = finish_file(nf, rec, &name, false)?;
-                let mut x = format!(
-                    "<CopyObjectResult xmlns=\"{NS}\">{}{}",
-                    elem("LastModified", &iso(rec.mtime_ns)),
-                    elem("ETag", &quoted(&rec.etag))
-                );
-                if let Some(s) = checksum {
-                    x.push_str(&elem(s.algo.xml(), &s.value));
-                }
-                x.push_str("</CopyObjectResult>");
-                Ok(x)
-            })?
-        },
+    let vh = vid.clone();
+    Ok(with_version(
+        long_response(
+            c.rid.clone(),
+            format!("/{}/{k}", c.bucket_name()),
+            move || {
+                crate::ident::as_user(&ident, move || {
+                    let b = open_bucket(&path, any)?;
+                    let segs: Vec<&str> = dir.iter().map(String::as_str).collect();
+                    let d = b.make_dir(&segs).map_err(|e| s3err(e, enoent_key))?;
+                    let mut nf = fsops::create_tmp(d).map_err(|e| s3err(e, enoent_key))?;
+                    let (md5, sum) = copy_hashing(&sfile, 0, size, &mut nf.file, algo)?;
+                    let checksum = sum.map(|s| Checksum {
+                        algo: algo.unwrap_or(Algo::Crc32),
+                        value: tess_s3::b64::encode(&s),
+                        full: true,
+                    });
+                    let rec = Record {
+                        etag: tess_s3::hex(&md5),
+                        headers,
+                        checksum: checksum.clone(),
+                        tags,
+                        version: vid,
+                        ..Record::default()
+                    };
+                    let rec = finish_object(&b, nf, rec, &segs, &name, mode, false)?;
+                    let mut x = format!(
+                        "<CopyObjectResult xmlns=\"{NS}\">{}{}",
+                        elem("LastModified", &iso(rec.mtime_ns)),
+                        elem("ETag", &quoted(&rec.etag))
+                    );
+                    if let Some(s) = checksum {
+                        x.push_str(&elem(s.algo.xml(), &s.value));
+                    }
+                    x.push_str("</CopyObjectResult>");
+                    Ok(x)
+                })?
+            },
+        ),
+        mode,
+        &vh,
     ))
 }
 
@@ -1348,12 +1550,13 @@ async fn copy_object(c: &Ctx) -> Result<Res, S3Error> {
 
 /// What CreateMultipartUpload recorded.
 #[derive(Debug, Clone, Default)]
-struct UploadInfo {
-    key: String,
-    initiated: i64,
+pub(crate) struct UploadInfo {
+    pub(crate) key: String,
+    pub(crate) initiated: i64,
     algo: Option<Algo>,
     full: bool,
     headers: Vec<(String, String)>,
+    tags: tess_s3::tagging::Tags,
 }
 
 impl UploadInfo {
@@ -1373,6 +1576,9 @@ impl UploadInfo {
         for (k, v) in &self.headers {
             s.push_str(&format!("{k}: {v}\n"));
         }
+        for (k, v) in &self.tags {
+            s.push_str(&format!("tag: {}\n", tess_s3::tagging::encode(k, v)));
+        }
         s
     }
 
@@ -1380,6 +1586,7 @@ impl UploadInfo {
         let mut u = Self::default();
         let rec = Record::parse(t.as_bytes());
         u.headers = rec.headers;
+        u.tags = rec.tags;
         for line in t.lines() {
             let Some((k, v)) = line.split_once(": ") else {
                 continue;
@@ -1396,15 +1603,15 @@ impl UploadInfo {
     }
 }
 
-fn upload_segs(id: &str) -> Vec<&str> {
+pub(crate) fn upload_segs(id: &str) -> Vec<&str> {
     vec![UPLOADS[0], UPLOADS[1], id]
 }
 
-fn valid_upload_id(id: &str) -> bool {
+pub(crate) fn valid_upload_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-fn read_info(b: &Bucket, id: &str) -> Result<UploadInfo, S3Error> {
+pub(crate) fn read_info(b: &Bucket, id: &str) -> Result<UploadInfo, S3Error> {
     if !valid_upload_id(id) {
         return Err(S3Error::no_such_upload());
     }
@@ -1455,6 +1662,7 @@ async fn create_upload(c: &Ctx) -> Result<Res, S3Error> {
         algo,
         full,
         headers: meta::from_request(&c.headers)?,
+        tags: header_tags(c)?,
     };
     let id = fsops::random_hex(16);
     let any = c.st.any_fs;
@@ -1799,6 +2007,8 @@ fn done_record(b: &Bucket, id: &str, k: &str) -> Option<Record> {
 
 async fn complete_upload(c: &mut Ctx) -> Result<Res, S3Error> {
     let path = c.bucket_path()?;
+    let mode = c.mode();
+    let vid = new_version(mode);
     let (id, info) = match the_upload(c, &path).await {
         Ok(x) => x,
         Err(e) if e.code == "NoSuchUpload" => {
@@ -1904,10 +2114,9 @@ async fn complete_upload(c: &mut Ctx) -> Result<Res, S3Error> {
     let name = parsed.name().unwrap_or_default().to_owned();
     let (ident, any) = (c.ident.clone(), c.st.any_fs);
     let (bucket, k) = (c.bucket_name().to_owned(), c.key().to_owned());
-    Ok(long_response(
-        c.rid.clone(),
-        format!("/{bucket}/{k}"),
-        move || {
+    let vh = vid.clone();
+    Ok(with_version(
+        long_response(c.rid.clone(), format!("/{bucket}/{k}"), move || {
             crate::ident::as_user(&ident, move || {
                 let b = open_bucket(&path, any)?;
                 let segs: Vec<&str> = dir.iter().map(String::as_str).collect();
@@ -1979,14 +2188,18 @@ async fn complete_upload(c: &mut Ctx) -> Result<Res, S3Error> {
                     headers: info.headers.clone(),
                     checksum: sum.clone(),
                     parts: part_sizes,
+                    tags: info.tags.clone(),
+                    version: vid,
                     ..Record::default()
                 };
-                let rec = finish_file(nf, rec, &name, false)?;
+                let rec = finish_object(&b, nf, rec, &segs, &name, mode, false)?;
                 remember_done(&b, &id, &k, &rec);
                 let _ = fsops::remove_tree(&b, &upload_segs(&id));
                 Ok(complete_result(&bucket, &k, &etag, sum.as_ref()))
             })?
-        },
+        }),
+        mode,
+        &vh,
     ))
 }
 

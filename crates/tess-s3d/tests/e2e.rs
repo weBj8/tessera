@@ -62,6 +62,8 @@ path = "{}"
         metrics_port: 0,
         api_socket: dir.join("no-tesserad.sock"),
         any_fs: true,
+        lifecycle_interval: Duration::from_secs(3600),
+        lifecycle_day: 86_400,
     };
     let b = bound.clone();
     std::thread::spawn(move || {

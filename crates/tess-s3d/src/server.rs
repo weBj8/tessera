@@ -62,6 +62,10 @@ pub struct Ctx {
     pub payload: Payload,
     pub body: Option<Incoming>,
     pub rid: String,
+    /// The request is unsigned: `account` is the anonymous account.
+    pub anon: bool,
+    /// The client's address (the proxy's, behind one).
+    pub peer: Option<std::net::IpAddr>,
 }
 
 impl Ctx {
@@ -87,17 +91,124 @@ impl Ctx {
         self.route.key.as_deref().unwrap_or_default()
     }
 
-    /// The bucket's directory, if the account owns the bucket.
-    pub fn bucket_path(&self) -> Result<String, S3Error> {
-        self.owned_path(self.bucket_name())
+    /// The version id asked for, if any.
+    pub fn vid(&self) -> Option<&str> {
+        self.q("versionId")
     }
 
-    pub fn owned_path(&self, name: &str) -> Result<String, S3Error> {
-        let b = self.conf.bucket(name).ok_or_else(S3Error::no_such_bucket)?;
-        if b.account != self.account.name {
-            return Err(S3Error::access_denied());
+    /// The bucket's versioning.
+    pub fn mode(&self) -> crate::versions::Mode {
+        crate::versions::Mode::of(
+            self.conf
+                .bucket(self.bucket_name())
+                .map_or("", |b| b.versioning.as_str()),
+        )
+    }
+
+    /// The bucket's directory, if the request may do its operation there
+    /// (§18a.9).
+    pub fn bucket_path(&self) -> Result<String, S3Error> {
+        let key = self.route.key.clone();
+        self.authorized(self.bucket_name(), self.action(), key.as_deref())
+    }
+
+    /// The S3 action of the request, as bucket policies name it.
+    pub fn action(&self) -> &'static str {
+        use tess_s3::req::Op::*;
+        let v = self.vid().is_some();
+        match self.route.op {
+            ListBuckets | HeadBucket | ListObjects | ListObjectsV2 => "s3:ListBucket",
+            CreateBucket => "s3:CreateBucket",
+            DeleteBucket => "s3:DeleteBucket",
+            GetBucketLocation => "s3:GetBucketLocation",
+            GetBucketVersioning => "s3:GetBucketVersioning",
+            PutBucketVersioning => "s3:PutBucketVersioning",
+            ListObjectVersions => "s3:ListBucketVersions",
+            ListMultipartUploads => "s3:ListBucketMultipartUploads",
+            DeleteObjects => "s3:DeleteObject",
+            PutObject
+            | CopyObject
+            | CreateMultipartUpload
+            | UploadPart
+            | UploadPartCopy
+            | CompleteMultipartUpload => "s3:PutObject",
+            GetObject | HeadObject if v => "s3:GetObjectVersion",
+            GetObject | HeadObject => "s3:GetObject",
+            DeleteObject if v => "s3:DeleteObjectVersion",
+            DeleteObject => "s3:DeleteObject",
+            AbortMultipartUpload => "s3:AbortMultipartUpload",
+            ListParts => "s3:ListMultipartUploadParts",
+            PutBucketPolicy => "s3:PutBucketPolicy",
+            GetBucketPolicy => "s3:GetBucketPolicy",
+            DeleteBucketPolicy => "s3:DeleteBucketPolicy",
+            GetBucketPolicyStatus => "s3:GetBucketPolicyStatus",
+            PutBucketLifecycle | DeleteBucketLifecycle => "s3:PutLifecycleConfiguration",
+            GetBucketLifecycle => "s3:GetLifecycleConfiguration",
+            PutObjectTagging if v => "s3:PutObjectVersionTagging",
+            PutObjectTagging => "s3:PutObjectTagging",
+            GetObjectTagging if v => "s3:GetObjectVersionTagging",
+            GetObjectTagging => "s3:GetObjectTagging",
+            DeleteObjectTagging if v => "s3:DeleteObjectVersionTagging",
+            DeleteObjectTagging => "s3:DeleteObjectTagging",
         }
-        Ok(b.path.clone())
+    }
+
+    /// The directory of bucket `name` if the requester may do `action` on
+    /// it (`key`: on that object): its owner unless a policy denies it,
+    /// another account (or the anonymous one) if a policy allows it.
+    pub fn authorized(
+        &self,
+        name: &str,
+        action: &str,
+        key: Option<&str>,
+    ) -> Result<String, S3Error> {
+        let b = self.conf.bucket(name).ok_or_else(S3Error::no_such_bucket)?;
+        let owner = !self.anon && b.account == self.account.name;
+        if b.policy.is_empty() {
+            return if owner {
+                Ok(b.path.clone())
+            } else {
+                Err(S3Error::access_denied())
+            };
+        }
+        // The owner keeps managing the policy whatever it says.
+        if owner && action.ends_with("BucketPolicy") {
+            return Ok(b.path.clone());
+        }
+        let Ok(policy) = tess_s3::policy::parse(&b.policy, name) else {
+            return if owner {
+                Ok(b.path.clone())
+            } else {
+                Err(S3Error::access_denied())
+            };
+        };
+        let resource = match key {
+            Some(k) => format!("arn:aws:s3:::{name}/{k}"),
+            None => format!("arn:aws:s3:::{name}"),
+        };
+        let mut keys: Vec<(&str, &str)> = Vec::new();
+        for (ck, q) in [
+            ("s3:prefix", "prefix"),
+            ("s3:delimiter", "delimiter"),
+            ("s3:max-keys", "max-keys"),
+        ] {
+            if let Some(v) = self.q(q) {
+                keys.push((ck, v));
+            }
+        }
+        let d = policy.evaluate(&tess_s3::policy::Request {
+            account: (!self.anon).then_some(self.account.name.as_str()),
+            action,
+            resource: &resource,
+            keys: &keys,
+            source_ip: self.peer,
+        });
+        match d {
+            tess_s3::policy::Decision::Deny => Err(S3Error::access_denied()),
+            tess_s3::policy::Decision::Allow => Ok(b.path.clone()),
+            tess_s3::policy::Decision::None if owner => Ok(b.path.clone()),
+            tess_s3::policy::Decision::None => Err(S3Error::access_denied()),
+        }
     }
 
     /// A reader of the request body, decoded and checked.
@@ -332,7 +443,7 @@ fn authenticate(
     raw_query: &str,
     headers: &[(String, String)],
     query: &[(String, String)],
-) -> Result<(S3Account, Payload), S3Error> {
+) -> Result<(S3Account, Payload, bool), S3Error> {
     let get = |n: &str| {
         headers
             .iter()
@@ -388,7 +499,7 @@ fn authenticate(
                 })?),
                 None => Payload::Unsigned,
             };
-        return Ok((account.clone(), payload));
+        return Ok((account.clone(), payload, false));
     }
     let (auth, payload) = if let Some(a) = get("authorization") {
         let auth = sigv4::parse_header(a, get("x-amz-date"))?;
@@ -409,7 +520,13 @@ fn authenticate(
             .unwrap_or(sigv4::UNSIGNED);
         (auth, p.to_owned())
     } else {
-        return Err(S3Error::access_denied().with_message("anonymous requests are not accepted"));
+        // Unsigned: the anonymous account's, if there is one (§18a.9).
+        return match conf.s3.accounts.iter().find(|a| a.anonymous) {
+            Some(a) => Ok((a.clone(), Payload::Unsigned, true)),
+            None => {
+                Err(S3Error::access_denied().with_message("anonymous requests are not accepted"))
+            }
+        };
     };
     let (account, secret) = conf
         .key(&auth.scope.access_key)
@@ -441,17 +558,21 @@ fn authenticate(
                 .ok_or_else(|| S3Error::invalid_argument("x-amz-content-sha256 is malformed"))?,
         ),
     };
-    Ok((account.clone(), payload))
+    Ok((account.clone(), payload, false))
 }
 
 /// Answer one request.
-pub async fn handle(st: Arc<State>, req: hyper::Request<Incoming>) -> Result<Res, Infallible> {
+pub async fn handle(
+    st: Arc<State>,
+    req: hyper::Request<Incoming>,
+    peer: Option<std::net::IpAddr>,
+) -> Result<Res, Infallible> {
     let start = Instant::now();
     st.metrics.in_flight.fetch_add(1, Ordering::Relaxed);
     let rid = fsops::random_hex(8).to_uppercase();
     let head = req.method() == hyper::Method::HEAD;
     let resource = req.uri().path().to_owned();
-    let (op, mut res) = match process(st.clone(), req, &rid).await {
+    let (op, mut res) = match process(st.clone(), req, &rid, peer).await {
         Ok(x) => x,
         Err((op, e)) => (op, error_response(&e, &resource, &rid, head)),
     };
@@ -472,6 +593,7 @@ async fn process(
     st: Arc<State>,
     req: hyper::Request<Incoming>,
     rid: &str,
+    peer: Option<std::net::IpAddr>,
 ) -> Result<(&'static str, Res), Fail> {
     let (parts, body) = req.into_parts();
     let unknown = |e: S3Error| ("Unknown", e);
@@ -511,7 +633,7 @@ async fn process(
     .map_err(unknown)?;
     let op = route.op.name();
     let vb = route.bucket.as_deref().filter(|_| route.vhost);
-    let (account, payload) =
+    let (account, payload, anon) =
         authenticate(&conf, vb, &method, path, raw_query, &headers, &query).map_err(|e| (op, e))?;
     let ident = Ident {
         uid: account.uid,
@@ -530,6 +652,8 @@ async fn process(
         payload,
         body: Some(body),
         rid: rid.to_owned(),
+        anon,
+        peer,
     };
     crate::ops::dispatch(ctx)
         .await

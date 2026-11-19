@@ -37,6 +37,12 @@ struct Args {
     /// Serve buckets on any file system, not only Tessera (testing).
     #[arg(long, hide = true)]
     any_fs: bool,
+    /// Seconds between applications of lifecycle rules.
+    #[arg(long, default_value_t = 3600)]
+    lifecycle_interval: u64,
+    /// Seconds in a lifecycle rule's day (shorter for tests).
+    #[arg(long, default_value_t = 86_400)]
+    lifecycle_day: i64,
 }
 
 fn hostname() -> String {
@@ -56,6 +62,8 @@ fn main() {
         metrics_port: a.metrics_port,
         api_socket: a.api_socket,
         any_fs: a.any_fs,
+        lifecycle_interval: std::time::Duration::from_secs(a.lifecycle_interval.max(1)),
+        lifecycle_day: a.lifecycle_day.max(1),
     };
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()

@@ -12,6 +12,10 @@ also cover what one node sees of another's writes. Optional:
   --other AK:SK      a second account, which must be refused the bucket
   --create NAME      CreateBucket/DeleteBucket NAME (needs tesserad)
   --insecure         don't check TLS certificates (a test proxy)
+  --anonymous        an anonymous account exists (§18a.9)
+  --lifecycle SECS   the gateway's lifecycle day and interval are at most
+                     SECS/4 (tess-s3d --lifecycle-day, --lifecycle-interval):
+                     expiration is checked within SECS
 
 Prints one line per check and "s3check: N checks passed"; exits 1 at the
 first failure.
@@ -20,6 +24,7 @@ first failure.
 import argparse
 import hashlib
 import io
+import json
 import os
 import random
 import sys
@@ -96,6 +101,9 @@ def main():
     p.add_argument("--create")
     p.add_argument("--insecure", action="store_true")
     p.add_argument("--prefix", default="s3check/")
+    p.add_argument("--anonymous", action="store_true")
+    p.add_argument("--other-name", default="bob")
+    p.add_argument("--lifecycle", type=int)
     ARGS = p.parse_args()
     if ARGS.insecure:
         import urllib3
@@ -439,7 +447,153 @@ def main():
         eventually("bucket gone on every node", lambda: all(nb not in [b["Name"] for b in c.list_buckets()["Buckets"]] for c in cs))
         check("bad bucket name", code_of(lambda: w.create_bucket(Bucket="Bad_Name")) == "InvalidBucketName")
 
+    if ARGS.create:
+        tagging(w, r, B, P)
+        versioning(w, r, cs, ARGS.create + "-v")
+        policy(w, r, B, P)
+        if ARGS.lifecycle:
+            lifecycle(w, r, ARGS.create + "-lc")
+
     print(f"s3check: {N} checks passed", flush=True)
+
+
+def tagging(w, r, B, P):
+    w.put_object(Bucket=B, Key=P + "tagged", Body=b"t", Tagging="a=1&b=two%20words")
+    t = r.get_object_tagging(Bucket=B, Key=P + "tagged")["TagSet"]
+    check("tags from x-amz-tagging", sorted((x["Key"], x["Value"]) for x in t) == [("a", "1"), ("b", "two words")], str(t))
+    check("tagging count", r.head_object(Bucket=B, Key=P + "tagged").get("TagCount") in (None, 2))
+    g = r.get_object(Bucket=B, Key=P + "tagged")
+    check("tagging count on get", g.get("TagCount") == 2, str(g.get("TagCount")))
+    etag = g["ETag"]
+    w.put_object_tagging(Bucket=B, Key=P + "tagged", Tagging={"TagSet": [{"Key": "k", "Value": "v"}]})
+    t = r.get_object_tagging(Bucket=B, Key=P + "tagged")["TagSet"]
+    check("put tagging", t == [{"Key": "k", "Value": "v"}], str(t))
+    check("tags leave the etag", r.head_object(Bucket=B, Key=P + "tagged")["ETag"] == etag)
+    w.copy_object(Bucket=B, Key=P + "tagged2", CopySource={"Bucket": B, "Key": P + "tagged"})
+    check("copy keeps tags", r.get_object_tagging(Bucket=B, Key=P + "tagged2")["TagSet"] == t)
+    w.delete_object_tagging(Bucket=B, Key=P + "tagged")
+    check("delete tagging", r.get_object_tagging(Bucket=B, Key=P + "tagged")["TagSet"] == [])
+    check(
+        "too many tags",
+        code_of(lambda: w.put_object_tagging(Bucket=B, Key=P + "tagged", Tagging={"TagSet": [{"Key": f"k{i}", "Value": "v"} for i in range(11)]}))
+        == "InvalidTag",
+    )
+    w.delete_objects(Bucket=B, Delete={"Objects": [{"Key": P + "tagged"}, {"Key": P + "tagged2"}]})
+
+
+def versioning(w, r, cs, vb):
+    w.create_bucket(Bucket=vb)
+    eventually("versioned bucket on every node", lambda: all(vb in [b["Name"] for b in c.list_buckets()["Buckets"]] for c in cs))
+    w.put_object(Bucket=vb, Key="k", Body=b"null version")
+    w.put_bucket_versioning(Bucket=vb, VersioningConfiguration={"Status": "Enabled"})
+    eventually("versioning on every node", lambda: all(c.get_bucket_versioning(Bucket=vb).get("Status") == "Enabled" for c in cs))
+    v1 = w.put_object(Bucket=vb, Key="k", Body=b"one")["VersionId"]
+    v2 = r.put_object(Bucket=vb, Key="k", Body=b"two")["VersionId"]
+    check("version ids", v1 != v2 and v1 != "null" and len(v1) == 24, f"{v1} {v2}")
+    check("latest", r.get_object(Bucket=vb, Key="k")["Body"].read() == b"two")
+    check("older by id", r.get_object(Bucket=vb, Key="k", VersionId=v1)["Body"].read() == b"one")
+    check("null version kept", r.get_object(Bucket=vb, Key="k", VersionId="null")["Body"].read() == b"null version")
+    lv = r.list_object_versions(Bucket=vb, Prefix="k")
+    ids = [v["VersionId"] for v in lv["Versions"]]
+    check("list versions newest first", ids == [v2, v1, "null"], str(ids))
+    check("one latest", [v["IsLatest"] for v in lv["Versions"]] == [True, False, False])
+    d = w.delete_object(Bucket=vb, Key="k")
+    check("delete makes a marker", d.get("DeleteMarker") is True and d.get("VersionId"), str(d))
+    check("deleted key gone", code_of(lambda: r.get_object(Bucket=vb, Key="k")) == "NoSuchKey")
+    check("versions survive the delete", r.get_object(Bucket=vb, Key="k", VersionId=v2)["Body"].read() == b"two")
+    lv = r.list_object_versions(Bucket=vb, Prefix="k")
+    check("marker listed as latest", lv["DeleteMarkers"][0]["IsLatest"] and len(lv["Versions"]) == 3, str(lv.get("DeleteMarkers")))
+    check("plain list hides it", "Contents" not in r.list_objects_v2(Bucket=vb, Prefix="k"))
+    w.delete_object(Bucket=vb, Key="k", VersionId=d["VersionId"])
+    check("removing the marker brings the newest back", r.get_object(Bucket=vb, Key="k")["Body"].read() == b"two")
+    w.delete_object(Bucket=vb, Key="k", VersionId=v2)
+    check("deleting the current version promotes the next", r.get_object(Bucket=vb, Key="k")["Body"].read() == b"one")
+    c = w.copy_object(Bucket=vb, Key="k2", CopySource={"Bucket": vb, "Key": "k", "VersionId": "null"})
+    check("copy of a version", r.get_object(Bucket=vb, Key="k2")["Body"].read() == b"null version" and c.get("VersionId"))
+    w.put_bucket_versioning(Bucket=vb, VersioningConfiguration={"Status": "Suspended"})
+    eventually("suspended on every node", lambda: all(c.get_bucket_versioning(Bucket=vb).get("Status") == "Suspended" for c in cs))
+    n = w.put_object(Bucket=vb, Key="k", Body=b"suspended")
+    check("suspended writes the null version", n.get("VersionId") == "null", str(n.get("VersionId")))
+    ids = [v["VersionId"] for v in r.list_object_versions(Bucket=vb, Prefix="k")["Versions"] if v["Key"] == "k"]
+    check("one null version", ids.count("null") == 1 and v1 in ids, str(ids))
+    # Empty it, versions and markers, and remove it.
+    for v in r.list_object_versions(Bucket=vb).get("Versions", []) + r.list_object_versions(Bucket=vb).get("DeleteMarkers", []):
+        w.delete_object(Bucket=vb, Key=v["Key"], VersionId=v["VersionId"])
+    lv = r.list_object_versions(Bucket=vb)
+    check("all versions deleted", not lv.get("Versions") and not lv.get("DeleteMarkers"), str(lv))
+    w.delete_bucket(Bucket=vb)
+
+
+def policy(w, r, B, P):
+    if not ARGS.other:
+        return
+    ak, sk = ARGS.other.split(":", 1)
+    o = client(ARGS.endpoints[-1], access=ak, secret=sk)
+    w.put_object(Bucket=B, Key=P + "pub/x", Body=b"public")
+    w.put_object(Bucket=B, Key=P + "pub/secret", Body=b"no")
+    doc = json.dumps({"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Principal": "*", "Action": ["s3:GetObject"], "Resource": f"arn:aws:s3:::{B}/{P}pub/*"},
+        {"Effect": "Allow", "Principal": {"AWS": [ARGS.other_name]}, "Action": "s3:ListBucket", "Resource": f"arn:aws:s3:::{B}"},
+        {"Effect": "Deny", "Principal": "*", "Action": "s3:GetObject", "Resource": f"arn:aws:s3:::{B}/{P}pub/secret"},
+    ]})
+    w.put_bucket_policy(Bucket=B, Policy=doc)
+    check("get policy", json.loads(w.get_bucket_policy(Bucket=B)["Policy"]) == json.loads(doc))
+    check("policy status", w.get_bucket_policy_status(Bucket=B)["PolicyStatus"]["IsPublic"] is True)
+    eventually("policy on every node", lambda: code_of(lambda: o.get_object(Bucket=B, Key=P + "pub/x")) is None)
+    check("allowed to the other account", o.get_object(Bucket=B, Key=P + "pub/x")["Body"].read() == b"public")
+    check("deny wins", code_of(lambda: o.get_object(Bucket=B, Key=P + "pub/secret")) == "AccessDenied")
+    check("deny binds the owner too", code_of(lambda: w.get_object(Bucket=B, Key=P + "pub/secret")) == "AccessDenied")
+    check("not allowed: put", code_of(lambda: o.put_object(Bucket=B, Key=P + "pub/y", Body=b"x")) == "AccessDenied")
+    check("allowed: list", "Contents" in o.list_objects_v2(Bucket=B, Prefix=P + "pub/"))
+    check(
+        "malformed policy refused",
+        code_of(lambda: w.put_bucket_policy(Bucket=B, Policy='{"Statement":[{"Effect":"Allow","Principal":"*","Action":"ec2:*","Resource":"*"}]}'))
+        == "MalformedPolicy",
+    )
+    if ARGS.anonymous:
+        url = ARGS.endpoints[-1].rstrip("/") + f"/{B}/{P}pub/x"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        check("anonymous read allowed by the policy", opener.open(url).read() == b"public")
+        try:
+            opener.open(ARGS.endpoints[-1].rstrip("/") + f"/{B}/{P}obj.bin")
+            check("anonymous read elsewhere refused", False)
+        except urllib.error.HTTPError as e:
+            check("anonymous read elsewhere refused", e.code == 403, str(e.code))
+    w.delete_bucket_policy(Bucket=B)
+    eventually("policy gone on every node", lambda: code_of(lambda: o.get_object(Bucket=B, Key=P + "pub/x")) == "AccessDenied")
+    check("no policy", code_of(lambda: w.get_bucket_policy(Bucket=B)) == "NoSuchBucketPolicy")
+    w.delete_objects(Bucket=B, Delete={"Objects": [{"Key": P + "pub/x"}, {"Key": P + "pub/secret"}]})
+
+
+def lifecycle(w, r, lb):
+    w.create_bucket(Bucket=lb)
+    w.put_bucket_versioning(Bucket=lb, VersioningConfiguration={"Status": "Enabled"})
+    w.put_object(Bucket=lb, Key="tmp/a", Body=b"1")
+    w.put_object(Bucket=lb, Key="tmp/a", Body=b"2")
+    w.put_object(Bucket=lb, Key="keep/b", Body=b"1")
+    up = w.create_multipart_upload(Bucket=lb, Key="tmp/upload")["UploadId"]
+    rules = {"Rules": [
+        {"ID": "tmp", "Filter": {"Prefix": "tmp/"}, "Status": "Enabled", "Expiration": {"Days": 1},
+         "NoncurrentVersionExpiration": {"NoncurrentDays": 1}, "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1}},
+    ]}
+    w.put_bucket_lifecycle_configuration(Bucket=lb, LifecycleConfiguration=rules)
+    got = w.get_bucket_lifecycle_configuration(Bucket=lb)["Rules"]
+    check("lifecycle stored", got[0]["ID"] == "tmp" and got[0]["Expiration"]["Days"] == 1, str(got))
+    t = time.time() + ARGS.lifecycle
+    while time.time() < t:
+        vs = r.list_object_versions(Bucket=lb, Prefix="tmp/").get("Versions", [])
+        ups = r.list_multipart_uploads(Bucket=lb).get("Uploads", [])
+        if code_of(lambda: r.head_object(Bucket=lb, Key="tmp/a")) == "404" and not vs and not ups:
+            break
+        time.sleep(2)
+    check("expired by the rule", code_of(lambda: r.head_object(Bucket=lb, Key="tmp/a")) == "404")
+    check("older versions expired", not r.list_object_versions(Bucket=lb, Prefix="tmp/").get("Versions"))
+    check("incomplete upload aborted", not r.list_multipart_uploads(Bucket=lb).get("Uploads"), up)
+    check("other prefix kept", r.get_object(Bucket=lb, Key="keep/b")["Body"].read() == b"1")
+    w.delete_bucket_lifecycle(Bucket=lb)
+    for v in r.list_object_versions(Bucket=lb).get("Versions", []) + r.list_object_versions(Bucket=lb).get("DeleteMarkers", []):
+        w.delete_object(Bucket=lb, Key=v["Key"], VersionId=v["VersionId"])
+    w.delete_bucket(Bucket=lb)
 
 
 if __name__ == "__main__":

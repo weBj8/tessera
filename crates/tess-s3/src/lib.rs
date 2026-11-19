@@ -10,11 +10,14 @@ pub mod chunked;
 pub mod cond;
 pub mod error;
 pub mod key;
+pub mod lifecycle;
 pub mod list;
 pub mod meta;
+pub mod policy;
 pub mod req;
 pub mod sigv2;
 pub mod sigv4;
+pub mod tagging;
 pub mod time;
 pub mod uri;
 pub mod xml;
@@ -50,6 +53,17 @@ pub fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
     }
     Some(out)
 }
+
+/// A version id (§18a.11): `null` or 24 lowercase hex digits.
+pub fn valid_version_id(v: &str) -> bool {
+    v == "null"
+        || (v.len() == 24
+            && v.bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))
+}
+
+/// Directory of a directory's older versions, one subdirectory per name.
+pub const VERSIONS_DIR: &str = ".tess-s3.versions";
 
 /// Constant-time equality of two byte strings.
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {

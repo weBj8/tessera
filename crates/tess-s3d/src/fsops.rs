@@ -248,6 +248,25 @@ pub fn create_tmp(dir: OwnedFd) -> Result<NewFile, Errno> {
 }
 
 impl NewFile {
+    /// Link the file under a temporary name of its directory and return
+    /// the name (the caller renames it into place, or removes it).
+    pub fn link_tmp(mut self) -> Result<String, Errno> {
+        match self.named.take() {
+            Some(t) => Ok(t),
+            None => {
+                let t = tmp_name();
+                fs::linkat(
+                    fs::CWD,
+                    format!("/proc/self/fd/{}", self.file.as_raw_fd()),
+                    &self.dir,
+                    &t,
+                    AtFlags::SYMLINK_FOLLOW,
+                )?;
+                Ok(t)
+            }
+        }
+    }
+
     /// Give the file the name `name` in its directory, atomically
     /// replacing what was there (`noreplace`: failing with `EEXIST`).
     pub fn publish(mut self, name: &str, noreplace: bool) -> Result<(), Errno> {
@@ -419,6 +438,9 @@ pub struct Tree<'a> {
     /// The first error met (permissions), reported instead of a listing
     /// with holes.
     pub error: Option<Errno>,
+    /// Also list the names that have older versions only (deleted keys,
+    /// ListObjectVersions).
+    pub versions: bool,
 }
 
 impl list::Tree for Tree<'_> {
@@ -439,13 +461,44 @@ impl list::Tree for Tree<'_> {
                 return None;
             }
         };
-        match self.cache.entries(&fd) {
-            Ok(v) => Some(v),
+        let v = match self.cache.entries(&fd) {
+            Ok(v) => v,
             Err(e) => {
                 self.error.get_or_insert(e);
-                None
+                return None;
             }
+        };
+        if !self.versions {
+            return Some(v);
         }
+        // Not cached: a change in the versions directory leaves the
+        // directory's own times as they were.
+        let mut all: Vec<Entry> = (*v).clone();
+        let vpath = if path.is_empty() {
+            tess_s3::VERSIONS_DIR.to_owned()
+        } else {
+            format!("{path}/{}", tess_s3::VERSIONS_DIR)
+        };
+        if let Ok(vd) = self.bucket.open(&vpath, OFlags::RDONLY | OFlags::DIRECTORY)
+            && let Ok(dir) = fs::Dir::read_from(&vd)
+        {
+            for e in dir.flatten() {
+                let Ok(n) = e.file_name().to_str() else {
+                    continue;
+                };
+                if n == "." || n == ".." {
+                    continue;
+                }
+                if !all.iter().any(|x| x.name == n && !x.dir) {
+                    all.push(Entry {
+                        name: n.to_owned(),
+                        dir: false,
+                    });
+                }
+            }
+            list::sort(&mut all);
+        }
+        Some(Arc::new(all))
     }
 
     fn is_dir_object(&mut self, dir: &str) -> bool {

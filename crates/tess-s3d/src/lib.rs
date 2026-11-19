@@ -4,11 +4,15 @@
 
 pub mod body;
 pub mod conf;
+pub mod config_ops;
 pub mod fsops;
 pub mod ident;
+pub mod lc;
 pub mod metrics;
 pub mod ops;
 pub mod server;
+pub mod versions;
+pub mod vlist;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -38,12 +42,16 @@ pub struct Options {
     pub api_socket: PathBuf,
     /// Serve buckets on any file system (tests).
     pub any_fs: bool,
+    /// How often lifecycle rules are applied, and the length of their day
+    /// (shorter in tests).
+    pub lifecycle_interval: Duration,
+    pub lifecycle_day: i64,
 }
 
 /// Accept connections on `l` until the task is aborted.
 async fn serve(l: TcpListener, st: Arc<State>) {
     loop {
-        let (sock, _) = match l.accept().await {
+        let (sock, peer) = match l.accept().await {
             Ok(x) => x,
             Err(e) => {
                 eprintln!("tess-s3d: accept: {e}");
@@ -54,7 +62,8 @@ async fn serve(l: TcpListener, st: Arc<State>) {
         let _ = sock.set_nodelay(true);
         let st = st.clone();
         tokio::spawn(async move {
-            let svc = service_fn(move |req| server::handle(st.clone(), req));
+            let ip = Some(peer.ip().to_canonical());
+            let svc = service_fn(move |req| server::handle(st.clone(), req, ip));
             let _ = http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(Duration::from_secs(60))
@@ -114,6 +123,7 @@ pub async fn run(o: Options, bound: Bound) -> std::io::Result<()> {
         any_fs: o.any_fs,
         api_socket: o.api_socket.clone(),
     });
+    tokio::spawn(lc::run(st.clone(), o.lifecycle_interval, o.lifecycle_day));
     if o.metrics_port != 0 {
         let l = TcpListener::bind((o.metrics_addr, o.metrics_port)).await?;
         tokio::spawn(serve_metrics(l, st.metrics.clone()));

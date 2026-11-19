@@ -58,7 +58,7 @@ impl Default for S3Config {
 
 /// An S3 account (GPFS `mms3 account`): requests signed with one of its
 /// keys run as its uid, gid and supplementary gids (§18a.7).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct S3Account {
     pub name: String,
@@ -70,8 +70,12 @@ pub struct S3Account {
     /// create buckets.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub new_buckets_path: String,
-    #[serde(rename = "key")]
+    #[serde(default, rename = "key", skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<S3Key>,
+    /// The anonymous account (§18a.9): unsigned requests run as it; it has
+    /// no keys. At most one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub anonymous: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,7 +86,7 @@ pub struct S3Key {
 }
 
 /// A bucket: a directory of a mounted file system, owned by an account.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct S3Bucket {
     pub name: String,
@@ -92,7 +96,20 @@ pub struct S3Bucket {
     /// S3 made the directory (CreateBucket): DeleteBucket removes it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub created: bool,
+    /// Bucket policy, JSON (§18a.9; checked by tess-s3d when set).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub policy: String,
+    /// Versioning (§18a.11): empty (never enabled), `Enabled`, `Suspended`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub versioning: String,
+    /// Lifecycle configuration, XML (§18a.12; checked by tess-s3d).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lifecycle: String,
 }
+
+/// Largest bucket policy (S3: 20 KiB) and lifecycle configuration.
+pub const MAX_POLICY: usize = 20 << 10;
+pub const MAX_LIFECYCLE: usize = 256 << 10;
 
 fn invalid(s: impl Into<String>) -> ConfigError {
     ConfigError::Invalid(s.into())
@@ -176,7 +193,17 @@ impl S3Config {
                     a.name
                 )));
             }
-            if a.keys.is_empty() || a.keys.len() > MAX_KEYS {
+            if a.anonymous {
+                if !a.keys.is_empty() {
+                    return Err(invalid(format!(
+                        "s3 account {}: the anonymous account has no keys",
+                        a.name
+                    )));
+                }
+                if self.accounts.iter().filter(|x| x.anonymous).count() > 1 {
+                    return Err(invalid("s3: at most one anonymous account"));
+                }
+            } else if a.keys.is_empty() || a.keys.len() > MAX_KEYS {
                 return Err(invalid(format!(
                     "s3 account {}: 1 to {MAX_KEYS} keys",
                     a.name
@@ -203,6 +230,18 @@ impl S3Config {
                 return Err(invalid(format!(
                     "s3 bucket {}: no account {}",
                     b.name, b.account
+                )));
+            }
+            if b.policy.len() > MAX_POLICY || b.lifecycle.len() > MAX_LIFECYCLE {
+                return Err(invalid(format!(
+                    "s3 bucket {}: policy or lifecycle configuration too large",
+                    b.name
+                )));
+            }
+            if !matches!(b.versioning.as_str(), "" | "Enabled" | "Suspended") {
+                return Err(invalid(format!(
+                    "s3 bucket {}: versioning is Enabled or Suspended",
+                    b.name
                 )));
             }
             if !valid_path(&b.path) || b.path == "/" {
@@ -353,6 +392,7 @@ mod tests {
             groups: vec![],
             new_buckets_path: "/mnt/fs1/s3".into(),
             keys: vec![generate_key().unwrap()],
+            ..Default::default()
         }
     }
 
@@ -408,6 +448,7 @@ mod tests {
                 account: "alice".into(),
                 path: "/mnt/fs1/photos".into(),
                 created: false,
+                ..Default::default()
             }],
             ..S3Config::default()
         };
@@ -431,6 +472,7 @@ mod tests {
             account: "bob".into(),
             path: "/mnt/fs1/photos/x".into(),
             created: false,
+            ..Default::default()
         });
         assert!(d.validate(&nodes, S3_LEVEL).is_err(), "nested buckets");
         c.buckets[0].account = "carol".into();

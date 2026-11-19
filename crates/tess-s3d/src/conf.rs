@@ -15,12 +15,20 @@ pub struct Conf {
     pub s3: S3Config,
     /// This node is an S3 node.
     pub serving: bool,
+    /// This node applies the lifecycle rules: the first S3 node not
+    /// declared failed (§18a.12).
+    pub lifecycle_node: bool,
     pub epoch: u64,
 }
 
 impl Conf {
     pub fn from_cluster(c: &ClusterConfig, node: &str) -> Self {
+        let first_up =
+            c.s3.nodes
+                .iter()
+                .find(|n| c.nodes.iter().any(|x| x.name == n.as_str() && !x.down));
         Self {
+            lifecycle_node: first_up.is_some_and(|n| n == node),
             serving: c.s3.nodes.iter().any(|n| n == node),
             s3: c.s3.clone(),
             epoch: c.cluster.epoch,

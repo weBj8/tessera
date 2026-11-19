@@ -64,6 +64,14 @@ pub struct Record {
     /// The part sizes of a multipart object, for reads of one part
     /// (`partNumber`); empty for other objects.
     pub parts: Vec<u64>,
+    /// The version id (§18a.11); empty: `null`.
+    pub version: String,
+    /// A delete marker (an empty file in a versions directory).
+    pub delete_marker: bool,
+    /// When the version stopped being current (ns; 0: it is current).
+    pub noncurrent_ns: i64,
+    /// Tags (§18a.10).
+    pub tags: crate::tagging::Tags,
 }
 
 /// Longest part list kept (bytes of its encoding); an object with more
@@ -122,6 +130,18 @@ impl Record {
         if self.dir {
             s.push_str("dir: 1\n");
         }
+        if !self.version.is_empty() {
+            s.push_str(&format!("version: {}\n", self.version));
+        }
+        if self.delete_marker {
+            s.push_str("delete-marker: 1\n");
+        }
+        if self.noncurrent_ns != 0 {
+            s.push_str(&format!("noncurrent: {}\n", self.noncurrent_ns));
+        }
+        for (k, v) in &self.tags {
+            s.push_str(&format!("tag: {}\n", crate::tagging::encode(k, v)));
+        }
         if !self.parts.is_empty() {
             let p = encode_parts(&self.parts);
             if p.len() <= MAX_PARTS_TEXT {
@@ -157,6 +177,14 @@ impl Record {
                 "mtime" => r.mtime_ns = v.parse().unwrap_or(0),
                 "dir" => r.dir = v == "1",
                 "parts" => r.parts = parse_parts(v),
+                "version" => r.version = v.to_owned(),
+                "delete-marker" => r.delete_marker = v == "1",
+                "noncurrent" => r.noncurrent_ns = v.parse().unwrap_or(0),
+                "tag" => {
+                    if let Some(t) = crate::tagging::decode(v) {
+                        r.tags.push(t);
+                    }
+                }
                 "checksum" => {
                     let mut p = v.split(' ');
                     if let (Some(a), Some(val)) = (p.next().and_then(Algo::from_name), p.next()) {
@@ -251,6 +279,10 @@ mod tests {
             }),
             dir: false,
             parts: vec![5 << 20, 5 << 20, 5 << 20, 17, 5 << 20, 3],
+            version: "0123456789abcdef01234567".into(),
+            delete_marker: false,
+            noncurrent_ns: 17,
+            tags: vec![("a b".into(), "c=d".into())],
         };
         assert_eq!(encode_parts(&r.parts), "5242880*3,17,5242880,3");
         assert_eq!(Record::parse(r.encode().as_bytes()), r);
