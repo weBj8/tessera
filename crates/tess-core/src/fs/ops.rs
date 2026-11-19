@@ -4310,6 +4310,12 @@ impl Fs {
     pub fn add_disk(&mut self, new_disk: &NewDisk, now: Ts) -> Result<(), FsError> {
         use tess_format::desc::{DiskStatus, DiskUsage};
         self.ready()?;
+        // The disk table as it is now: another node may have added a disk
+        // since this mount last held the barrier (it reads the table again
+        // when it gets the barrier back). The embedder opened that disk
+        // first (§18.3); with the old table the mount's disks and the
+        // table differed and the add failed.
+        self.run(|_| Ok(()))?;
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
         let bs = geo.block_size() as u64;
         let index = geo.disks.len() as u32 + 1;

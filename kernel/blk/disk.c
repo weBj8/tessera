@@ -2005,9 +2005,27 @@ static int open_member(struct tess_sb *s, struct tess_disk *d, u32 i,
 	if (n < 0)
 		return n;
 	if (n == 0) {
-		/* Remote: the NSD protocol to the disk's server (§13.5). */
-		err = tess_nsd_call_once(m->server, m->nsd_id, TESS_SERVE_INFO,
-					 0, NULL, 0, &size);
+		/*
+		 * Remote: the NSD protocol to the disk's server (§13.5),
+		 * transient errors retried as for I/O. A server serves a new
+		 * NSD once its configuration names it: a disk another node
+		 * just added was asked for a moment too early and its open
+		 * failed (-EAGAIN), and with it the add-disk that opened it.
+		 */
+		unsigned long until = jiffies +
+				      msecs_to_jiffies(TESS_MEMBER_RETRY_MS);
+
+		for (;;) {
+			err = tess_nsd_call_once(m->server, m->nsd_id,
+						 TESS_SERVE_INFO, 0, NULL, 0,
+						 &size);
+			if (!err || !nsd_transient(err) ||
+			    time_after(jiffies, until) ||
+			    READ_ONCE(s->expelled) ||
+			    member_state(s, m) == TESS_DISK_DOWN)
+				break;
+			msleep(100);
+		}
 		if (err) {
 			pr_err("tessera: disk %u member %u: server %u: %d\n",
 			       d->index, i, m->server, err);

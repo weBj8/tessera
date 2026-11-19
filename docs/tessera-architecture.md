@@ -938,7 +938,7 @@ Peers ping every `ping_ms` (default 1 s) while idle, redial a lost peer every `p
 - **Queues.** As GPFS's `nsdMultiQueue`, reads and writes are served on their own queues, apart from token revokes (which stay on the service workqueue with flushes and size queries): requests of up to 64 KiB on a small queue (64 at once), larger ones on a large queue (32 at once), so a 4 KiB metadata or random read never waits behind 1 MiB streams, and a revoke never waits behind either. A write's bytes are handed from the transport to the request, not copied: a 1 MiB copy under the module lock held up every other reply and request of the node.
 - Requests are at most 1 MiB; clients split larger I/O.
 - **Fencing.** The server refuses requests from nodes that are not members of its current view, and requests with an older epoch (§14.5).
-- Transient errors of a remote disk (its server restarting, reconnecting, changing epoch) are retried for up to 30 seconds, unless the disk is declared down meanwhile or the requesting mount is expelled.
+- Transient errors of a remote disk (its server restarting, reconnecting, changing epoch, or not serving a new NSD yet when it is opened) are retried for up to 30 seconds, unless the disk is declared down meanwhile or the requesting mount is expelled.
 
 ---
 
@@ -1186,7 +1186,7 @@ One CLI, `tess`, talking to the local `tesserad` (root only). Every command corr
 
 ### 18.3 Disks while mounted
 
-- **Add** (`mmadddisk`): on a node that mounts the file system, the disk is opened, its allocation map segments are built and it is appended to the disk table, all under the barrier; the descriptor's next generation names it. Other nodes reload the disk table when they get the barrier back and open the disk (waiting up to 60 s for the configuration that names it). New files use it at once; `tess fs restripe` spreads existing ones.
+- **Add** (`mmadddisk`): on a node that mounts the file system, the disk is opened, its allocation map segments are built and it is appended to the disk table, all under the barrier; the descriptor's next generation names it. Other nodes reload the disk table when they get the barrier back and open the disk (waiting up to 60 s for the configuration that names it). A node that adds a disk first opens the disks other nodes added that it has not opened yet, waiting up to 60 s for its configuration to name them as well, so the new disk is the next one of its mount: one added a moment before elsewhere was otherwise taken for the new disk, whose fresh label then failed the check of a disk of the file system. New files use it at once; `tess fs restripe` spreads existing ones.
 - **Remove** (`mmdeldisk`): the disk goes `emptying` under the barrier and leaves the descriptor set; a job moves its metadata copies, then its data copies, to other disks of other failure groups; then it is `removed` and its NSD freed. A disk holding metadata can be removed only while no snapshot exists.
 - **Remove a dead disk** (`--force`, §12.9).
 

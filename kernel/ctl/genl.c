@@ -5,6 +5,7 @@
  * Wire-encoded body from tess-proto::ctl; the C side never parses it.
  * Commands need CAP_SYS_ADMIN in the initial user namespace.
  */
+#include <linux/delay.h>
 #include <linux/ktime.h>
 #include <linux/namei.h>
 #include <linux/slab.h>
@@ -634,10 +635,35 @@ put:
  */
 static int tess_add_disk_mounted(struct tess_sb *s, const void *blob, size_t len)
 {
+	unsigned int waited = 0;
 	int err;
 
 	tess_lock(s);
-	err = tess_fs_add_begin(s->fs, blob, len);
+	for (;;) {
+		/*
+		 * Disks other nodes added that this mount has not opened (it
+		 * opens one when an operation needs it): opened and joined
+		 * first, so the new disk is the next one (tess_disks_grow
+		 * checks it as the disk being added). Opened under the add,
+		 * one was taken for the new disk, whose fresh label then
+		 * failed the check of a disk of the file system (copies step:
+		 * x8 added on one node seconds after x9 on another).
+		 */
+		err = 0;
+		if (tess_fs_n_disks(s->fs) > s->n_disks)
+			err = tess_disks_grow(s);
+		if (!err)
+			err = tess_fs_add_begin(s->fs, blob, len);
+		/* The request names a disk this mount's configuration does
+		 * not yet (another node added it a moment ago): wait for it,
+		 * as other nodes wait for a disk the table names (§18.3). */
+		if (err != -EXDEV || waited >= 60000 || READ_ONCE(s->expelled))
+			break;
+		tess_unlock(s);
+		msleep(100);
+		waited += 100;
+		tess_lock(s);
+	}
 	if (!err) {
 		s->adding = true;
 		err = tess_disks_grow(s);

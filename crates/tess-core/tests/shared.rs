@@ -80,11 +80,13 @@ impl Cluster {
     }
 
     fn build(n: usize, fs_disks: usize, copies: u8) -> Self {
-        let sizes: &[u64] = if fs_disks > 2 {
-            &[96 * MB, 96 * MB, 96 * MB]
-        } else {
-            &[96 * MB, 96 * MB]
-        };
+        Self::build_disks(n, if fs_disks > 2 { 3 } else { 2 }, fs_disks, copies)
+    }
+
+    /// [`Cluster::build`] with `n_disks` disks, the file system on the
+    /// first `fs_disks` (the others to add).
+    fn build_disks(n: usize, n_disks: usize, fs_disks: usize, copies: u8) -> Self {
+        let sizes = &[96 * MB, 96 * MB, 96 * MB][..n_disks];
         let labels: Vec<NsdLabel> = sizes
             .iter()
             .enumerate()
@@ -1274,6 +1276,44 @@ fn add_disk_after_the_barrier_moved() {
     let b = c.create(1, ROOT, "b", mode::S_IFREG | 0o644).unwrap();
     for blk in 0..16 {
         c.op(1, |f| f.map(b, blk, true)).unwrap();
+    }
+    let r = c.op(0, |f| f.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+}
+
+/// Two disks added from two nodes one after the other (§18.3, the copies
+/// step's x9 then x8): node 0, which has not held the barrier since node
+/// 1 added its disk, opens and joins that disk first (as the kernel does
+/// before an add), then adds its own as the next one. Its disk table, as
+/// of before node 1's add, is read again first: with it, the mount's disks
+/// and the table differed and the add failed (EINVAL).
+#[test]
+fn add_disk_right_after_another_node_added_one() {
+    let mut c = Cluster::build_disks(2, 3, 1, 1);
+    let a = c.create(0, ROOT, "a", mode::S_IFREG | 0o644).unwrap();
+    c.op(0, |f| f.map(a, 0, true)).unwrap();
+    let new = |l: tess_format::label::NsdLabel, fg: u32| tess_core::fs::NewDisk {
+        nsd_id: l.nsd_id,
+        data_start: l.data_start,
+        data_end: l.data_end,
+        fg,
+        pool: 0,
+        usage: tess_format::desc::DiskUsage::DataAndMetadata,
+    };
+    let (l1, l2) = (c.labels[1], c.labels[2]);
+    c.op(1, |f| f.add_disk(&new(l1, 2), now())).unwrap();
+    c.fs_disks = 2;
+    let md = c.mdisks()[1];
+    c.nodes[0].as_mut().unwrap().disk_joined(md);
+    c.op(0, |f| f.add_disk(&new(l2, 3), now())).unwrap();
+    c.fs_disks = 3;
+    let b = c.create(1, ROOT, "b", mode::S_IFREG | 0o644).unwrap();
+    for blk in 0..16 {
+        c.op(1, |f| f.map(b, blk, true)).unwrap();
+        c.op(0, |f| f.map(a, blk, true)).unwrap();
+    }
+    for n in 0..2 {
+        assert_eq!(c.nodes[n].as_ref().unwrap().n_mount_disks(), 3, "node {n}");
     }
     let r = c.op(0, |f| f.fsck(false)).unwrap();
     assert!(r.clean(), "{:?}", r.problems);
