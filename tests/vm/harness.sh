@@ -2031,7 +2031,9 @@ wait_code() {
 # The S3 gateway (§18a): every VM an S3 node over fs3. The boto3 checks
 # (tests/vm/s3check.py) written through one node and read, listed and
 # completed through the others, files and objects both ways, a second
-# account refused, a bucket made and removed through S3; again through
+# account refused, a bucket made and removed through S3, versions,
+# tags, bucket policies with the anonymous account, lifecycle rules
+# (days of 10 seconds); again through
 # a TLS proxy, so boto3 sends aws-chunked bodies with trailing checksums;
 # objects owned by the account; a node removed from the S3 nodes stops
 # serving, a node without the file system answers 503; a multipart
@@ -2045,7 +2047,8 @@ s3_step() {
 		for f in s3check.py s3fail.py tlsproxy.py; do
 			ssh "$HOST" "incus file push -q /dev/stdin $v/root/$f" <"$ROOT/tests/vm/$f"
 		done
-		vm "$v" "systemctl restart tess-s3d"
+		# Lifecycle days of 10 s, applied every 5 s (§18a.12).
+		vm "$v" "echo 'TESS_S3D_OPTS=\"--lifecycle-interval 5 --lifecycle-day 10\"' >/etc/default/tess-s3d; systemctl restart tess-s3d"
 		eps="$eps http://$(vm_ip "$v"):6001"
 	done
 	ip0=$(vm_ip "${VMS[0]}")
@@ -2060,6 +2063,7 @@ s3_step() {
 	keys=$(vm "$BUILD_VM" "tess s3 account create bob --uid 4322 --gid 4322")
 	ak2=$(sed -n 's/^access key: //p' <<<"$keys")
 	sk2=$(sed -n 's/^secret key: //p' <<<"$keys")
+	vm "$BUILD_VM" "tess s3 account create anon --uid 4323 --gid 4323 --anonymous"
 	vm "$BUILD_VM" "tess s3 bucket create bkt1 --account alice --path $m/s3/bkt1"
 	vm "$BUILD_VM" "tess s3 show; tess s3 account list; tess s3 bucket list" >"$LOGS/s3.config"
 	# Every gateway serves and knows the account and the bucket.
@@ -2067,7 +2071,7 @@ s3_step() {
 		wait_code "${VMS[0]}" "--aws-sigv4 aws:amz:us-east-1:s3 --user $ak:$sk $e/bkt1?max-keys=1" 200
 	done
 	log "S3: boto3 checks, written through ${VMS[0]}, read through the others"
-	s3_py "${VMS[0]}" "s3check.py --access $ak --secret $sk --bucket bkt1 --posix $m/s3/bkt1 --other $ak2:$sk2 --create s3new $eps" >"$LOGS/s3.check" 2>&1 ||
+	s3_py "${VMS[0]}" "s3check.py --access $ak --secret $sk --bucket bkt1 --posix $m/s3/bkt1 --other $ak2:$sk2 --create s3new --anonymous --lifecycle 120 $eps" >"$LOGS/s3.check" 2>&1 ||
 		{ tail -n 30 "$LOGS/s3.check"; log "FAIL: s3check, see $LOGS/s3.check"; return 1; }
 	tail -n 1 "$LOGS/s3.check"
 	log "S3: through a TLS proxy on $last (aws-chunked bodies with checksum trailers)"

@@ -426,7 +426,8 @@ tess s3 account update alice --add-key      # a second key while clients move to
 tess s3 account update alice --remove-key AKOLD...
 ```
 
-An account uses only its own buckets. With `--new-buckets-path`, its
+An account uses its own buckets, and others' where their bucket policy
+lets it. With `--new-buckets-path`, its
 CreateBucket makes `PATH/NAME` (owned by the account) and its DeleteBucket
 of an empty bucket removes that directory; `tess s3 bucket delete` only
 forgets a bucket, its directory and files stay. Buckets of the same file
@@ -479,11 +480,43 @@ What to expect:
   prefixes rather than one directory.
 - Multipart uploads in progress are under `BUCKET/.tess-s3/uploads/` and
   stay until completed or aborted; parts can go through any S3 node.
-- Versioning, tagging, bucket policies, lifecycle and server-side
-  encryption are not offered (`501 NotImplemented`).
+- ACLs (other than `private`), object lock, CORS, browser POST uploads,
+  GetObjectAttributes and server-side encryption are not offered (`501
+  NotImplemented`), as in GPFS CES S3.
 - An S3 node that does not have a bucket's file system mounted answers
   `503` for it: during a node's upgrade, its proxy check keeps passing, so
   take the node out of the proxy (or `tess s3 node remove` it) first.
+
+Bucket policies (S3's JSON, set by the bucket's owner with
+PutBucketPolicy, e.g. `aws s3api put-bucket-policy`) let other accounts,
+or everybody (`"Principal": "*"`), into a bucket; an explicit `Deny` wins
+over everything, the owner included. A policy is a layer over the file
+permissions, not a way around them: another account's requests still run
+as its uid and gids, so give them the file permissions too (for example a
+group). Unsigned requests are refused unless there is an anonymous
+account, whose uid and gids they run as, and only where a policy allows
+`*`:
+
+```sh
+tess s3 account create anon --uid 65534 --gid 65534 --anonymous
+aws s3api put-bucket-policy --bucket data --policy '{"Statement":[{"Effect":"Allow",
+  "Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::data/public/*"}]}'
+```
+
+Versioning (`aws s3api put-bucket-versioning --bucket data
+--versioning-configuration Status=Enabled`) keeps a key's older versions
+and delete markers in a hidden directory next to it,
+`.tess-s3.versions/NAME/`; POSIX sees the current versions only. Older
+versions take space and count in quotas until deleted (by version id, or
+by a lifecycle rule). Tags (`x-amz-tagging`, PutObjectTagging) are kept
+with the object.
+
+Lifecycle rules (PutBucketLifecycleConfiguration) expire objects, older
+versions and lone delete markers, and abort multipart uploads left
+incomplete, by prefix, tags and size. The first S3 node not declared
+failed applies them every hour (`--lifecycle-interval`); a node that is
+down hands the work to the next. Transitions to other storage classes
+are not offered.
 
 `tess-s3d` logs to the journal (`journalctl -u tess-s3d`; OpenRC:
 `/var/log/tess-s3d.log`) and serves its counters on `:9274/metrics`

@@ -156,8 +156,12 @@ path = "/mnt/fs1/projects/data"
 | `account.name`, `uid`, `gid`, `groups` | `tess s3 account create`, `update` | The account and the identity its requests run as; uid 0 is refused |
 | `account.new_buckets_path` | `--new-buckets-path` | Where the account's CreateBucket makes directories; empty: it can't create buckets |
 | `account.key` | `create`, `update --add-key`, `--remove-key` | One or two access keys (20-character id, 40-character secret) |
+| `account.anonymous` | `create --anonymous` | The anonymous account (no keys; at most one): unsigned requests run as it, where a policy allows `*` |
 | `bucket.name`, `account`, `path` | `tess s3 bucket create`, CreateBucket | The bucket, its owner and its directory (absolute; buckets don't nest) |
 | `bucket.created` | CreateBucket | S3 made the directory: DeleteBucket removes it |
+| `bucket.policy` | PutBucketPolicy | The bucket policy, JSON (at most 20 KiB) |
+| `bucket.versioning` | PutBucketVersioning | `Enabled` or `Suspended`; absent: never versioned |
+| `bucket.lifecycle` | PutBucketLifecycleConfiguration | The lifecycle rules, XML |
 
 The secret keys are why `/etc/tessera/cluster.toml` and the Raft files are
 root's only.
@@ -252,7 +256,9 @@ node an S3 node. Options, in `TESS_S3D_OPTS` of `/etc/default/tess-s3d`
 | `--port` | `s3.port` | Port, instead of the configuration's |
 | `--metrics-port` | 9274 | Prometheus endpoint, `0` turns it off |
 | `--metrics-addr` | `0.0.0.0` | Address of the metrics endpoint |
-| `--api-socket` | `/run/tessera/tesserad.sock` | `tesserad`'s socket, for CreateBucket and DeleteBucket |
+| `--api-socket` | `/run/tessera/tesserad.sock` | `tesserad`'s socket, for bucket creation, deletion and settings |
+| `--lifecycle-interval` | 3600 | Seconds between applications of lifecycle rules (on the first S3 node not declared failed) |
+| `--lifecycle-day` | 86400 | Seconds in a lifecycle rule's day; shorter only for tests |
 
 ## Files on a node
 
