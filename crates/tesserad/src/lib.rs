@@ -10,4 +10,5 @@ pub mod genl;
 pub mod key;
 pub mod metrics;
 pub mod proto;
+pub mod s3;
 pub mod store;

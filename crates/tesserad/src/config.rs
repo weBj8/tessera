@@ -38,6 +38,9 @@ pub struct ClusterConfig {
     /// progress is no configuration change.
     #[serde(default, rename = "job", skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<Job>,
+    /// The S3 gateway (§18a): nodes, settings, accounts and buckets.
+    #[serde(default, skip_serializing_if = "crate::s3::S3Config::is_unset")]
+    pub s3: crate::s3::S3Config,
 }
 
 /// A parallel admin job (§18.2, C.8): a whole file system's inodes in
@@ -615,6 +618,7 @@ impl ClusterConfig {
             filesystems: Vec::new(),
             params: Params::default(),
             jobs: Vec::new(),
+            s3: crate::s3::S3Config::default(),
         }
     }
 
@@ -634,14 +638,25 @@ impl ClusterConfig {
     }
 
     /// Write atomically (temp file + rename) so a daemon never reads a
-    /// partial file.
+    /// partial file; root's only, as it holds S3 secret keys (§20.4).
     pub fn store(&self, path: &Path) -> Result<(), ConfigError> {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let text = self.to_toml()?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, text)?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        // An existing file keeps its mode through open: set it.
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.write_all(text.as_bytes())?;
+        drop(f);
         std::fs::rename(&tmp, path)?;
         Ok(())
     }
@@ -825,6 +840,7 @@ impl ClusterConfig {
                 }
             }
         }
+        self.s3.validate(&names, self.cluster.level)?;
         Ok(())
     }
 

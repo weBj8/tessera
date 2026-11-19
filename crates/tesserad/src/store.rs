@@ -91,7 +91,11 @@ fn parse_log(b: &[u8]) -> Vec<Entry> {
 
 impl Store {
     pub fn open(dir: &Path) -> io::Result<Self> {
-        fs::create_dir_all(dir.join("raft"))?;
+        use std::os::unix::fs::PermissionsExt;
+        let raft = dir.join("raft");
+        fs::create_dir_all(&raft)?;
+        // Root's only: the configuration holds S3 secret keys (§20.4).
+        fs::set_permissions(&raft, fs::Permissions::from_mode(0o700))?;
         Ok(Self {
             dir: dir.to_owned(),
             log: Vec::new(),

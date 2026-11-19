@@ -1,0 +1,18 @@
+[package]
+name = "tess-s3"
+description = "The S3 protocol of tess-s3d (§18a): requests, Signature Version 4, aws-chunked bodies, checksums, keys, listing, XML; no I/O"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tess-format = { path = "../tess-format" }
+sha2 = "=0.11.1"
+sha1 = "=0.11.0"
+md-5 = "=0.11.0"
+hmac = "=0.13.0"
+crc32fast = "=1.5.5"
+crc64fast-nvme = "=1.2.1"
