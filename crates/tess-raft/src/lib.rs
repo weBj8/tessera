@@ -10,7 +10,14 @@
 //! 3. then apply `committed` entries (and an installed snapshot first).
 //!
 //! Persist before sending is what makes votes and acknowledgements safe
-//! across crashes.
+//! across crashes. A leader's or candidate's requests may go out before
+//! step 1 ([`Ready::may_send_first`]): the embedder handles a `Ready`
+//! completely before it steps the next message, so the replies they draw
+//! are counted only once the sender's own writes are durable.
+//!
+//! A tick that waited while the embedder was writing is fed as
+//! [`Raft::tick_late`]: it ages the leader's lease but fires no timeout,
+//! or a slow disk turns every election into the next one.
 //!
 //! Features: pre-vote (a partitioned node rejoining does not disrupt a
 //! healthy leader), check-quorum (a leader that cannot reach a majority
@@ -148,6 +155,20 @@ pub struct Ready {
 impl Ready {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Whether `msgs` may go out before the writes are persisted: they are
+    /// all requests of a leader or candidate (`Append`, `InstallSnapshot`,
+    /// `Vote`), which promise nothing about this node's disk. The replies
+    /// they draw are stepped only after this `Ready` was handled, so the
+    /// sender's own log and vote are durable before they count.
+    pub fn may_send_first(&self) -> bool {
+        self.msgs.iter().all(|(_, m)| {
+            matches!(
+                m,
+                Msg::Append { .. } | Msg::InstallSnapshot { .. } | Msg::Vote { .. }
+            )
+        })
     }
 }
 
@@ -403,6 +424,20 @@ impl Raft {
         }
         if self.elapsed >= self.timeout && self.is_voter(self.id) {
             self.campaign(true);
+        }
+    }
+
+    /// Advance the clock by one tick that passed while the embedder could
+    /// not listen (the tick waited behind a slow write). It ages the
+    /// leader's contact with its followers, so [`Self::leader_lease`] and
+    /// [`Self::can_read`] stay bounded in real time, but fires no timeout:
+    /// no node gives up an election, or a leader its term, over replies it
+    /// has not read yet.
+    pub fn tick_late(&mut self) {
+        if self.role == Role::Leader {
+            for p in self.progress.values_mut() {
+                p.silent = p.silent.saturating_add(1);
+            }
         }
     }
 

@@ -39,6 +39,8 @@ use crate::store::{Identity, Store};
 
 /// Compact the Raft log after this many applied entries.
 const COMPACT_EVERY: u64 = 1000;
+/// A Raft write this slow is logged (an election timeout is 10–20 ticks).
+const SLOW_WRITE: Duration = Duration::from_millis(500);
 /// Forwarded requests unanswered this long are failed with `Retry`.
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -62,7 +64,8 @@ pub struct Opts {
 }
 
 pub enum Ev {
-    Tick,
+    /// A clock tick, stamped when it was due.
+    Tick(Instant),
     Peer(Box<Envelope>),
     Api(Request, Sender<Response>),
     /// The module was expelled for this incarnation: rejoin.
@@ -690,7 +693,7 @@ pub fn run(o: Opts) -> io::Result<()> {
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(tick);
-            if tx.send(Ev::Tick).is_err() {
+            if tx.send(Ev::Tick(Instant::now())).is_err() {
                 return;
             }
         }
@@ -815,9 +818,16 @@ impl Daemon {
                 }
                 self.maybe_rejoin()?;
             }
-            Ev::Tick => {
+            Ev::Tick(due) => {
                 if let Some(r) = self.raft.as_mut() {
-                    r.tick();
+                    // A tick that waited behind a slow write is late: the
+                    // time spent writing does not run down an election or
+                    // a leader's term (§14.1).
+                    if due.elapsed() > self.o.tick {
+                        r.tick_late();
+                    } else {
+                        r.tick();
+                    }
                 }
                 self.check_key();
                 self.liveness()?;
@@ -1190,7 +1200,15 @@ impl Daemon {
         Ok(())
     }
 
-    fn process(&mut self, rd: Ready) -> io::Result<()> {
+    fn process(&mut self, mut rd: Ready) -> io::Result<()> {
+        // Requests of a leader or candidate need not wait for the write: a
+        // new leader announces itself while its first entry is written.
+        if rd.may_send_first() {
+            for (to, m) in std::mem::take(&mut rd.msgs) {
+                self.send(to, PeerBody::Raft(m));
+            }
+        }
+        let t = Instant::now();
         if let Some(hs) = rd.hard_state {
             self.store.save_hard_state(&hs)?;
         }
@@ -1200,6 +1218,10 @@ impl Daemon {
             self.config_changed();
         }
         self.store.append(rd.truncate_from, &rd.entries)?;
+        let took = t.elapsed();
+        if took >= SLOW_WRITE {
+            eprintln!("tesserad: config store write took {} ms", took.as_millis());
+        }
         for (to, m) in rd.msgs {
             self.send(to, PeerBody::Raft(m));
         }
