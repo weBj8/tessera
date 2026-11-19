@@ -46,6 +46,30 @@ fn now_ns() -> i64 {
         .map_or(0, |d| d.as_nanos() as i64)
 }
 
+/// The attribute of a key's versions directory that holds the last
+/// noncurrent time given there.
+const LAST: &str = "user.s3.last";
+
+/// The time a version stops being current, which orders a key's versions:
+/// the clock, but later than any given before, also by a node whose clock
+/// is ahead of this one's.
+fn noncurrent_now(vd: &OwnedFd) -> i64 {
+    let path = format!("/proc/self/fd/{}", vd.as_raw_fd());
+    let mut buf = [0u8; 24];
+    let last = fs::getxattr(path.as_str(), LAST, &mut buf[..])
+        .ok()
+        .and_then(|n| std::str::from_utf8(buf.get(..n)?).ok()?.parse::<i64>().ok())
+        .unwrap_or(0);
+    let t = now_ns().max(last.saturating_add(1));
+    let _ = fs::setxattr(
+        path.as_str(),
+        LAST,
+        t.to_string().as_bytes(),
+        fs::XattrFlags::empty(),
+    );
+    t
+}
+
 /// The id a record names (`null` when it has none).
 pub fn vid_of(r: &Record) -> &str {
     if r.version.is_empty() {
@@ -159,7 +183,7 @@ fn retire(
     let vid = vid_of(rec).to_owned();
     fs::renameat(dir, from, &vd, vid.as_str()).map_err(|e| s3err(e, S3Error::internal))?;
     let mut r = rec.clone();
-    r.noncurrent_ns = now_ns();
+    r.noncurrent_ns = noncurrent_now(&vd);
     let path = format!("/proc/self/fd/{}/{vid}", vd.as_raw_fd());
     fs::lsetxattr(
         path,
@@ -261,7 +285,7 @@ fn make_marker(b: &Bucket, parents: &[&str], name: &str, vid: &str) -> Result<()
             vid.to_owned()
         },
         delete_marker: true,
-        noncurrent_ns: now_ns(),
+        noncurrent_ns: noncurrent_now(&vd),
         ..Record::default()
     };
     fsops::set_record(&fd, &r).map_err(|e| s3err(e, S3Error::internal))

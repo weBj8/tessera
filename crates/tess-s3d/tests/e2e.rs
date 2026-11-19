@@ -48,9 +48,17 @@ secret = "{SK}"
 name = "bkt"
 account = "alice"
 path = "{}"
+
+[[s3.bucket]]
+name = "vbkt"
+account = "alice"
+path = "{}"
+versioning = "Enabled"
 "#,
-        dir.join("bucket").display()
+        dir.join("bucket").display(),
+        dir.join("vbucket").display()
     );
+    std::fs::create_dir_all(dir.join("vbucket")).unwrap();
     std::fs::write(dir.join("cluster.toml"), cfg).unwrap();
     let bound: tess_s3d::Bound = Arc::new(Mutex::new(None));
     let o = tess_s3d::Options {
@@ -326,5 +334,29 @@ fn objects_listing_multipart_and_auth() {
     assert_eq!(r.status, 404);
     let r = call(a, SK, "GET", "/bkt/../etc/passwd", "", &[], b"");
     assert_eq!(r.status, 404, "keys can't leave the bucket");
+
+    // A key's versions keep the order they stopped being current in,
+    // whatever the clocks: v1 was retired by a node an hour ahead.
+    let r = call(a, SK, "PUT", "/vbkt/k", "", &[], b"one");
+    let v1 = r.h("x-amz-version-id").unwrap().to_owned();
+    assert_eq!(call(a, SK, "PUT", "/vbkt/k", "", &[], b"two").status, 200);
+    let vd = dir.join("vbucket/.tess-s3.versions/k");
+    let p = vd.join(&v1);
+    let mut buf = vec![0u8; 16 << 10];
+    let n = rustix::fs::getxattr(&p, "user.s3", &mut buf[..]).unwrap();
+    let mut rec = tess_s3::meta::Record::parse(&buf[..n]);
+    rec.noncurrent_ns += 3_600_000_000_000;
+    let flags = rustix::fs::XattrFlags::empty();
+    rustix::fs::setxattr(&p, "user.s3", rec.encode().as_bytes(), flags).unwrap();
+    let last = rec.noncurrent_ns.to_string();
+    rustix::fs::setxattr(&vd, "user.s3.last", last.as_bytes(), flags).unwrap();
+    let r = call(a, SK, "DELETE", "/vbkt/k", "", &[], b"");
+    assert_eq!(r.h("x-amz-delete-marker"), Some("true"));
+    let r = call(a, SK, "GET", "/vbkt", "versions", &[], b"");
+    let x = String::from_utf8_lossy(&r.body).into_owned();
+    let first = x.find("<DeleteMarker>").unwrap();
+    assert!(first < x.find("<Version>").unwrap(), "{x}");
+    let marker = &x[first..first + x[first..].find("</DeleteMarker>").unwrap()];
+    assert!(marker.contains("<IsLatest>true</IsLatest>"), "{x}");
     let _ = std::fs::remove_dir_all(&dir);
 }
