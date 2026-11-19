@@ -81,12 +81,6 @@ pub async fn delete_policy(c: &Ctx) -> Result<Res, S3Error> {
 pub async fn policy_status(c: &Ctx) -> Result<Res, S3Error> {
     c.bucket_path()?;
     let b = bucket(c)?;
-    if b.policy.is_empty() {
-        return Err(no_such(
-            "NoSuchBucketPolicy",
-            "The bucket policy does not exist",
-        ));
-    }
     let public = tess_s3::policy::parse(&b.policy, &b.name).is_ok_and(|p| p.is_public());
     Ok(xml_response(
         200,
@@ -124,18 +118,18 @@ pub async fn put_versioning(c: &mut Ctx) -> Result<Res, S3Error> {
         Some(s @ ("Enabled" | "Suspended")) => s.to_owned(),
         _ => return Err(S3Error::malformed_xml()),
     };
-    // Never enabled, a bucket stays unversioned when "suspended".
-    let was = bucket(c)?.versioning.clone();
-    if !(was.is_empty() && status == "Suspended") {
-        set_bucket(c, move |b| b.versioning = status.clone()).await?;
-    }
+    set_bucket(c, move |b| b.versioning = status.clone()).await?;
     Ok(response(200, &[], body::empty()))
 }
 
 pub async fn put_lifecycle(c: &mut Ctx) -> Result<Res, S3Error> {
     c.bucket_path()?;
     let doc = c.read_all(tesserad::s3::MAX_LIFECYCLE).await?;
-    let rules = tess_s3::lifecycle::parse(&doc)?;
+    let mut rules = tess_s3::lifecycle::parse(&doc)?;
+    // A rule without an ID is given one, as S3 does.
+    for r in rules.iter_mut().filter(|r| r.id.is_empty()) {
+        r.id = fsops::random_hex(10);
+    }
     let text = tess_s3::lifecycle::to_xml(&rules);
     set_bucket(c, move |b| b.lifecycle = text.clone()).await?;
     Ok(response(200, &[], body::empty()))

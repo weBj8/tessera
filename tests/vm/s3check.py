@@ -513,7 +513,7 @@ def versioning(w, r, cs, vb):
     w.put_bucket_versioning(Bucket=vb, VersioningConfiguration={"Status": "Suspended"})
     eventually("suspended on every node", lambda: all(c.get_bucket_versioning(Bucket=vb).get("Status") == "Suspended" for c in cs))
     n = w.put_object(Bucket=vb, Key="k", Body=b"suspended")
-    check("suspended writes the null version", n.get("VersionId") == "null", str(n.get("VersionId")))
+    check("suspended writes the null version, unnamed", "VersionId" not in n, str(n.get("VersionId")))
     ids = [v["VersionId"] for v in r.list_object_versions(Bucket=vb, Prefix="k")["Versions"] if v["Key"] == "k"]
     check("one null version", ids.count("null") == 1 and v1 in ids, str(ids))
     # Empty it, versions and markers, and remove it.

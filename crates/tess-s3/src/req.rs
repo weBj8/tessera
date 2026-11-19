@@ -171,6 +171,9 @@ pub fn route(
         ("PUT", Some(_), None) if has("lifecycle") => Op::PutBucketLifecycle,
         ("DELETE", Some(_), None) if has("lifecycle") => Op::DeleteBucketLifecycle,
         ("PUT", Some(_), None) if has("versioning") => Op::PutBucketVersioning,
+        (_, Some(_), None) if has("tagging") => {
+            return Err(S3Error::not_implemented().with_message("bucket tags are not offered"));
+        }
         ("GET", Some(_), Some(_)) if has("tagging") => Op::GetObjectTagging,
         ("PUT", Some(_), Some(_)) if has("tagging") => Op::PutObjectTagging,
         ("DELETE", Some(_), Some(_)) if has("tagging") => Op::DeleteObjectTagging,

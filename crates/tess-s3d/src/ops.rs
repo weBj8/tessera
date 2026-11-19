@@ -741,13 +741,14 @@ fn new_version(mode: Mode) -> String {
     }
 }
 
-/// Name the version a long answer will write in its headers.
+/// Name the version a long answer will write in its headers: a write
+/// names its version where versioning is enabled only (S3 names no `null`
+/// version it writes).
 fn with_version(mut r: Res, mode: Mode, vid: &str) -> Res {
-    if mode != Mode::Off {
-        let v = if vid.is_empty() { "null" } else { vid };
-        if let Ok(h) = hyper::header::HeaderValue::from_str(v) {
-            r.headers_mut().insert("x-amz-version-id", h);
-        }
+    if mode == Mode::Enabled
+        && let Ok(h) = hyper::header::HeaderValue::from_str(vid)
+    {
+        r.headers_mut().insert("x-amz-version-id", h);
     }
     r
 }
@@ -758,6 +759,38 @@ fn version_header(mode: Mode, rec: Option<&Record>, h: &mut Vec<(&'static str, S
         h.push((
             "x-amz-version-id",
             rec.map_or("null", versions::vid_of).to_owned(),
+        ));
+    }
+}
+
+/// `x-amz-expiration` of a current object under an expiration rule
+/// (§18a.12): the earliest date a rule gives it, and that rule.
+fn expiration_header(
+    c: &Ctx,
+    size: u64,
+    tags: &tess_s3::tagging::Tags,
+    mtime_ns: i64,
+    h: &mut Vec<(&'static str, String)>,
+) {
+    let Some(b) = c.conf.bucket(c.bucket_name()) else {
+        return;
+    };
+    if b.lifecycle.is_empty() {
+        return;
+    }
+    let Ok(rules) = tess_s3::lifecycle::parse(b.lifecycle.as_bytes()) else {
+        return;
+    };
+    let mtime = mtime_ns.div_euclid(1_000_000_000);
+    let first = rules
+        .iter()
+        .filter(|r| r.matches(c.key(), size, tags))
+        .filter_map(|r| r.expiry(mtime).map(|t| (t, &r.id)))
+        .min_by_key(|(t, _)| *t);
+    if let Some((t, id)) = first {
+        h.push((
+            "x-amz-expiration",
+            format!("expiry-date=\"{}\", rule-id=\"{id}\"", time::http_date(t)),
         ));
     }
 }
@@ -850,7 +883,10 @@ async fn put_object(c: &mut Ctx) -> Result<Res, S3Error> {
     })
     .await?;
     let mut h = vec![("etag", quoted(&rec.etag))];
-    version_header(mode, Some(&rec), &mut h);
+    if mode == Mode::Enabled {
+        h.push(("x-amz-version-id", rec.version.clone()));
+    }
+    expiration_header(c, rec.size, &rec.tags, rec.mtime_ns, &mut h);
     if let Some(s) = &sum {
         h.push((s.algo.header(), s.value.clone()));
     }
@@ -982,6 +1018,10 @@ fn object_headers(c: &Ctx, o: &Opened, whole: bool) -> Vec<(&'static str, String
         h.push(("content-type", "binary/octet-stream".into()));
     }
     version_header(c.mode(), rec, &mut h);
+    if c.vid().is_none() {
+        let tags = rec.map(|r| r.tags.clone()).unwrap_or_default();
+        expiration_header(c, o.st.size, &tags, o.st.mtime_ns, &mut h);
+    }
     if let Some(r) = rec.filter(|r| !r.tags.is_empty()) {
         h.push(("x-amz-tagging-count", r.tags.len().to_string()));
     }

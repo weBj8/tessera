@@ -201,7 +201,9 @@ fn conditions(v: &Value) -> Result<Vec<Cond>, S3Error> {
         };
         for (key, vals) in keys {
             let ip_op = matches!(op, CondOp::IpAddress | CondOp::NotIpAddress);
-            if !CONDITION_KEYS.contains(&key.as_str()) || ip_op != (key == "aws:SourceIp") {
+            let known = CONDITION_KEYS.contains(&key.as_str())
+                || key.to_ascii_lowercase().starts_with("s3:x-amz-");
+            if !known || ip_op != (key == "aws:SourceIp") {
                 return Err(malformed(format!(
                     "condition key {key} is not offered with this operator"
                 )));
@@ -307,6 +309,9 @@ pub fn parse(text: &str, bucket: &str) -> Result<Policy, S3Error> {
             (None, Some(p)) => (principals(p)?, true),
             _ => return Err(malformed("a statement has Principal or NotPrincipal")),
         };
+        if not_principal && effect == Effect::Allow {
+            return Err(malformed("NotPrincipal can only be used with Deny"));
+        }
         let (actions, not_action) = match (m.get("Action"), m.get("NotAction")) {
             (Some(a), None) => (strings(a, "actions")?, false),
             (None, Some(a)) => (strings(a, "actions")?, true),
@@ -387,7 +392,12 @@ impl Statement {
                     .any(|n| in_cidr(ip, n));
                 return (c.op == CondOp::IpAddress) == any;
             }
-            let Some(v) = r.keys.iter().find(|(k, _)| *k == c.key).map(|(_, v)| *v) else {
+            let Some(v) = r
+                .keys
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&c.key))
+                .map(|(_, v)| *v)
+            else {
                 // A key the request lacks: only the negated forms hold.
                 return matches!(c.op, CondOp::StringNotEquals | CondOp::StringNotLike);
             };
@@ -510,6 +520,20 @@ mod tests {
         r.source_ip = "192.168.0.1".parse().ok();
         assert_eq!(p.evaluate(&r), Decision::None);
         assert!(!p.is_public());
+        // Request headers are condition keys too.
+        let p = parse(
+            r#"{"Statement":{"Effect":"Deny","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/*",
+               "Condition":{"StringNotEquals":{"s3:x-amz-metadata-directive":"COPY"}}}}"#,
+            "b",
+        )
+        .unwrap();
+        let mut r = req(Some("x"), "s3:PutObject", "arn:aws:s3:::b/k");
+        let keys = [("s3:x-amz-metadata-directive", "REPLACE")];
+        r.keys = &keys;
+        assert_eq!(p.evaluate(&r), Decision::Deny);
+        let keys = [("s3:x-amz-metadata-directive", "COPY")];
+        r.keys = &keys;
+        assert_eq!(p.evaluate(&r), Decision::None);
         for bad in [
             "not json",
             r#"{"Statement":[]}"#,
@@ -518,6 +542,7 @@ mod tests {
             r#"{"Statement":{"Effect":"Allow","Principal":"*","Action":"s3:*","Resource":"arn:aws:s3:::other/*"}}"#,
             r#"{"Statement":{"Effect":"Allow","Principal":"*","Action":"s3:*","Resource":"arn:aws:s3:::b","Condition":{"DateGreaterThan":{"aws:CurrentTime":"2020"}}}}"#,
             r#"{"Statement":{"Effect":"Allow","Principal":{"Service":"x"},"Action":"s3:*","Resource":"arn:aws:s3:::b"}}"#,
+            r#"{"Statement":{"Effect":"Allow","NotPrincipal":{"AWS":"x"},"Action":"s3:*","Resource":"arn:aws:s3:::b"}}"#,
         ] {
             assert_eq!(
                 parse(bad, "b").unwrap_err().code,

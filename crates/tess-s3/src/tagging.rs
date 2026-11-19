@@ -38,11 +38,17 @@ pub fn check(tags: &Tags) -> Result<(), S3Error> {
     Ok(())
 }
 
+/// A tag set sorted by key, as it is kept and answered.
+pub fn sorted(mut tags: Tags) -> Tags {
+    tags.sort();
+    tags
+}
+
 /// Tags from `x-amz-tagging` (`k1=v1&k2=v2`, URL-encoded).
 pub fn from_header(h: &str) -> Result<Tags, S3Error> {
     let tags = crate::uri::parse_query(h).ok_or_else(|| bad("malformed x-amz-tagging"))?;
     check(&tags)?;
-    Ok(tags)
+    Ok(sorted(tags))
 }
 
 /// Tags from a `Tagging` document.
@@ -63,7 +69,7 @@ pub fn from_xml(doc: &[u8]) -> Result<Tags, S3Error> {
         tags.push((k, v));
     }
     check(&tags)?;
-    Ok(tags)
+    Ok(sorted(tags))
 }
 
 /// The `Tagging` document of a tag set.
@@ -101,7 +107,7 @@ mod tests {
 
     #[test]
     fn tags() {
-        let t = from_header("a=1&b%20c=d%26e&empty=").unwrap();
+        let t = from_header("empty=&a=1&b%20c=d%26e").unwrap();
         assert_eq!(
             t,
             vec![

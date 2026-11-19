@@ -150,15 +150,20 @@ fn noncurrent(
                 s.noncurrent += 1;
             }
         }
-        // A delete marker that is all that is left of a key.
+        // A delete marker that is all that is left of a key: removed by
+        // `ExpiredObjectDeleteMarker`, or by `Days` once older than them.
         let older = versions::older(b, refs, &name);
         if !current
             && older.len() == 1
             && let Some(m) = older.first()
             && m.rec.delete_marker
-            && rules
-                .iter()
-                .any(|r| r.expired_delete_marker && r.matches(&key, 0, &Vec::new()))
+            && rules.iter().any(|r| {
+                r.matches(&key, 0, &Vec::new())
+                    && (r.expired_delete_marker
+                        || r.expire_days.is_some_and(|d| {
+                            m.rec.noncurrent_ns / 1_000_000_000 + i64::from(d) * day <= t
+                        }))
+            })
             && versions::delete(b, refs, &name, mode, Some(&m.vid)).is_ok()
         {
             s.markers += 1;

@@ -31,6 +31,9 @@ pub struct Rule {
     pub newer_noncurrent: Option<u32>,
     /// `AbortIncompleteMultipartUpload`.
     pub abort_days: Option<u32>,
+    /// The rule gave its prefix outside a `Filter` (the older form), and
+    /// is answered so.
+    pub legacy_prefix: bool,
 }
 
 fn malformed(msg: &str) -> S3Error {
@@ -71,15 +74,7 @@ fn filter(e: &Element) -> Result<Filter, S3Error> {
     }
     f.size_gt = num(parts, "ObjectSizeGreaterThan")?;
     f.size_lt = num(parts, "ObjectSizeLessThan")?;
-    if e.child("And").is_none()
-        && usize::from(!f.prefix.is_empty())
-            + f.tags.len()
-            + usize::from(f.size_gt.is_some())
-            + usize::from(f.size_lt.is_some())
-            > 1
-    {
-        return Err(malformed("a Filter with several conditions needs And"));
-    }
+    // Several conditions without And are taken as And (as RGW does).
     crate::tagging::check(&f.tags)?;
     Ok(f)
 }
@@ -108,10 +103,13 @@ pub fn parse(doc: &[u8]) -> Result<Vec<Rule>, S3Error> {
         };
         rule.filter = match (r.child("Filter"), r.child("Prefix")) {
             (Some(f), None) => filter(f)?,
-            (None, Some(p)) => Filter {
-                prefix: p.text.clone(),
-                ..Filter::default()
-            },
+            (None, Some(p)) => {
+                rule.legacy_prefix = true;
+                Filter {
+                    prefix: p.text.clone(),
+                    ..Filter::default()
+                }
+            }
             (None, None) => Filter::default(),
             (Some(_), Some(_)) => return Err(malformed("Filter and Prefix can't both be given")),
         };
@@ -226,7 +224,9 @@ pub fn to_xml(rules: &[Rule]) -> String {
         if let Some(l) = f.size_lt {
             inner.push_str(&elem("ObjectSizeLessThan", &l.to_string()));
         }
-        if n > 1 {
+        if r.legacy_prefix {
+            x.push_str(&elem("Prefix", &f.prefix));
+        } else if n > 1 {
             x.push_str(&format!("<Filter><And>{inner}</And></Filter>"));
         } else {
             x.push_str(&format!("<Filter>{inner}</Filter>"));
@@ -279,6 +279,16 @@ impl Rule {
             && f.size_lt.is_none_or(|l| size < l)
     }
 
+    /// When a current object modified at `mtime` expires, as S3 tells it
+    /// (`x-amz-expiration`): midnight UTC after its days, or the date.
+    pub fn expiry(&self, mtime: i64) -> Option<i64> {
+        if let Some(d) = self.expire_days {
+            let t = mtime + i64::from(d) * 86_400;
+            return Some((t + 86_399).div_euclid(86_400) * 86_400);
+        }
+        self.expire_date
+    }
+
     /// Whether a current object modified at `mtime` has expired at `now`,
     /// with `day` seconds to a day.
     pub fn expired(&self, mtime: i64, now: i64, day: i64) -> bool {
@@ -315,12 +325,22 @@ mod tests {
         assert!(!r[2].matches("x", 1, &vec![]), "disabled");
         assert!(r[0].expired(0, 30, 1));
         assert!(!r[0].expired(0, 29, 1));
+        // Told as midnight UTC after the days.
+        assert_eq!(r[0].expiry(86_400 + 1), Some(32 * 86_400));
+        assert_eq!(r[0].expiry(86_400), Some(31 * 86_400));
+        assert_eq!(r[1].expiry(5), Some(1_893_456_000));
+        // The older form, a Prefix outside a Filter, is answered so.
+        assert!(r[2].legacy_prefix);
+        assert!(to_xml(&r).contains("<Rule><Prefix></Prefix><Status>Disabled"));
+        // Several conditions without And count as And.
+        let loose = parse(b"<LifecycleConfiguration><Rule><Filter><Prefix>a/</Prefix><Tag><Key>k</Key><Value>v</Value></Tag></Filter><Status>Enabled</Status><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>").unwrap();
+        assert!(loose[0].matches("a/x", 1, &tags));
+        assert!(!loose[0].matches("a/x", 1, &vec![]));
         for bad in [
             &b"<LifecycleConfiguration></LifecycleConfiguration>"[..],
             b"<LifecycleConfiguration><Rule><Status>On</Status><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>",
             b"<LifecycleConfiguration><Rule><Status>Enabled</Status></Rule></LifecycleConfiguration>",
             b"<LifecycleConfiguration><Rule><Status>Enabled</Status><Expiration><Days>0</Days></Expiration></Rule></LifecycleConfiguration>",
-            b"<LifecycleConfiguration><Rule><Filter><Prefix>a</Prefix><Tag><Key>k</Key><Value>v</Value></Tag></Filter><Status>Enabled</Status><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>",
         ] {
             assert!(parse(bad).is_err(), "{}", String::from_utf8_lossy(bad));
         }

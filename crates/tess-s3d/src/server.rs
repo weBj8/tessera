@@ -186,7 +186,13 @@ impl Ctx {
             Some(k) => format!("arn:aws:s3:::{name}/{k}"),
             None => format!("arn:aws:s3:::{name}"),
         };
-        let mut keys: Vec<(&str, &str)> = Vec::new();
+        let hkeys: Vec<(String, &str)> = self
+            .headers
+            .iter()
+            .filter(|(k, _)| k.starts_with("x-amz-"))
+            .map(|(k, v)| (format!("s3:{k}"), v.as_str()))
+            .collect();
+        let mut keys: Vec<(&str, &str)> = hkeys.iter().map(|(k, v)| (k.as_str(), *v)).collect();
         for (ck, q) in [
             ("s3:prefix", "prefix"),
             ("s3:delimiter", "delimiter"),
