@@ -2050,8 +2050,9 @@ s3_step() {
 	sk2=$(sed -n 's/^secret key: //p' <<<"$keys")
 	vm "$BUILD_VM" "tess s3 bucket create bkt1 --account alice --path $m/s3/bkt1"
 	vm "$BUILD_VM" "tess s3 show; tess s3 account list; tess s3 bucket list" >"$LOGS/s3.config"
+	# Every gateway serves and knows the account and the bucket.
 	for e in $eps; do
-		wait_code "${VMS[0]}" "$e/" 403
+		wait_code "${VMS[0]}" "--aws-sigv4 aws:amz:us-east-1:s3 --user $ak:$sk $e/bkt1?max-keys=1" 200
 	done
 	log "S3: boto3 checks, written through ${VMS[0]}, read through the others"
 	s3_py "${VMS[0]}" "s3check.py --access $ak --secret $sk --bucket bkt1 --posix $m/s3/bkt1 --other $ak2:$sk2 --create s3new $eps" >"$LOGS/s3.check" 2>&1 ||

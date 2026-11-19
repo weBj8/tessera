@@ -23,6 +23,7 @@ import io
 import os
 import random
 import sys
+import time
 import urllib.parse
 import urllib.request
 
@@ -70,6 +71,17 @@ def code_of(f):
 
 def md5(b):
     return hashlib.md5(b).hexdigest()
+
+
+def eventually(name, f, secs=15):
+    # Configuration changes reach the other S3 nodes within about a
+    # second (§18a.1).
+    t = time.time() + secs
+    while not f():
+        if time.time() > t:
+            check(name, False, "not within %d s" % secs)
+        time.sleep(0.2)
+    check(name, True)
 
 
 def main():
@@ -175,6 +187,13 @@ def main():
         and [x["Prefix"] for x in d["CommonPrefixes"]] == [P + "l/a/", P + "l/b/"],
         str(d),
     )
+    # A listing cached on one node sees a key written through another.
+    w.put_object(Bucket=B, Key=P + "l/a/zz", Body=b"1")
+    got = [o["Key"] for o in r.list_objects_v2(Bucket=B, Prefix=P + "l/a/")["Contents"]]
+    check("a cached listing sees a new key", P + "l/a/zz" in got, str(got))
+    w.delete_object(Bucket=B, Key=P + "l/a/zz")
+    got = [o["Key"] for o in r.list_objects_v2(Bucket=B, Prefix=P + "l/a/")["Contents"]]
+    check("a cached listing loses a deleted key", P + "l/a/zz" not in got, str(got))
     pages = []
     kw = {}
     while True:
@@ -373,14 +392,16 @@ def main():
     if ARGS.create:
         nb = ARGS.create
         w.create_bucket(Bucket=nb)
-        check("create bucket", nb in [b["Name"] for b in r.list_buckets()["Buckets"]])
+        check("create bucket", nb in [b["Name"] for b in w.list_buckets()["Buckets"]])
+        eventually("new bucket on every node", lambda: all(nb in [b["Name"] for b in c.list_buckets()["Buckets"]] for c in cs))
         check("create again", code_of(lambda: w.create_bucket(Bucket=nb)) in ("BucketAlreadyOwnedByYou", "BucketAlreadyExists"))
         w.put_object(Bucket=nb, Key="k", Body=b"v")
         check("new bucket works", r.get_object(Bucket=nb, Key="k")["Body"].read() == b"v")
         check("delete non-empty bucket refused", code_of(lambda: w.delete_bucket(Bucket=nb)) == "BucketNotEmpty")
         w.delete_object(Bucket=nb, Key="k")
         w.delete_bucket(Bucket=nb)
-        check("delete bucket", nb not in [b["Name"] for b in r.list_buckets()["Buckets"]])
+        check("delete bucket", nb not in [b["Name"] for b in w.list_buckets()["Buckets"]])
+        eventually("bucket gone on every node", lambda: all(nb not in [b["Name"] for b in c.list_buckets()["Buckets"]] for c in cs))
         check("bad bucket name", code_of(lambda: w.create_bucket(Bucket="Bad_Name")) == "InvalidBucketName")
 
     print(f"s3check: {N} checks passed", flush=True)
