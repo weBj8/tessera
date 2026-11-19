@@ -64,6 +64,7 @@ pub async fn dispatch(mut c: Ctx) -> Result<Res, S3Error> {
         }
         Op::ListObjects => list_objects(&c, false).await,
         Op::ListObjectsV2 => list_objects(&c, true).await,
+        Op::ListObjectVersions => list_versions(&c).await,
         Op::ListMultipartUploads => list_uploads(&c).await,
         Op::DeleteObjects => delete_objects(&mut c).await,
         Op::PutObject => put_object(&mut c).await,
@@ -475,6 +476,83 @@ async fn list_objects(c: &Ctx, v2: bool) -> Result<Res, S3Error> {
         ));
     }
     x.push_str("</ListBucketResult>");
+    Ok(xml_response(200, x))
+}
+
+/// ListObjectVersions of a bucket that is never versioned: every object
+/// is its only version, `null`.
+async fn list_versions(c: &Ctx) -> Result<Res, S3Error> {
+    let path = c.bucket_path()?;
+    let max = match c.q("max-keys") {
+        None => 1000,
+        Some(m) => m
+            .parse::<i64>()
+            .map_err(|_| S3Error::invalid_argument("max-keys must be a number"))?
+            .clamp(0, 1000) as usize,
+    };
+    let prefix = c.q("prefix").unwrap_or("").to_owned();
+    let delimiter = c.q("delimiter").unwrap_or("").to_owned();
+    let key_marker = c.q("key-marker").unwrap_or("").to_owned();
+    let url = c.q("encoding-type") == Some("url");
+    let (any, cache) = (c.st.any_fs, c.st.cache.clone());
+    let (pf, dl, mk) = (prefix.clone(), delimiter.clone(), key_marker.clone());
+    let l = as_user(&c.ident, move || {
+        let b = open_bucket(&path, any)?;
+        list_tree(
+            &b,
+            &cache,
+            Params {
+                prefix: &pf,
+                delimiter: &dl,
+                marker: &mk,
+                max,
+            },
+        )
+    })
+    .await?;
+    let enc = |s: &str| {
+        if url {
+            tess_s3::uri::encode(s, false)
+        } else {
+            s.to_owned()
+        }
+    };
+    let mut x = format!(
+        "{HEADER}<ListVersionsResult xmlns=\"{NS}\">{}{}{}<VersionIdMarker>{}</VersionIdMarker>{}<IsTruncated>{}</IsTruncated>",
+        elem("Name", c.bucket_name()),
+        elem("Prefix", &enc(&prefix)),
+        elem("KeyMarker", &enc(&key_marker)),
+        escape(c.q("version-id-marker").unwrap_or("")),
+        elem("MaxKeys", &max.to_string()),
+        l.truncated
+    );
+    if !delimiter.is_empty() {
+        x.push_str(&elem("Delimiter", &enc(&delimiter)));
+    }
+    if url {
+        x.push_str("<EncodingType>url</EncodingType>");
+    }
+    if let Some(n) = &l.next {
+        x.push_str(&elem("NextKeyMarker", &enc(n)));
+        x.push_str("<NextVersionIdMarker>null</NextVersionIdMarker>");
+    }
+    for (k, size, mtime, etag) in &l.contents {
+        x.push_str(&format!(
+            "<Version>{}<VersionId>null</VersionId><IsLatest>true</IsLatest>{}{}{}<StorageClass>STANDARD</StorageClass>{}</Version>",
+            elem("Key", &enc(k)),
+            elem("LastModified", &iso(*mtime)),
+            elem("ETag", &quoted(etag)),
+            elem("Size", &size.to_string()),
+            owner_xml(c)
+        ));
+    }
+    for p in &l.prefixes {
+        x.push_str(&format!(
+            "<CommonPrefixes>{}</CommonPrefixes>",
+            elem("Prefix", &enc(p))
+        ));
+    }
+    x.push_str("</ListVersionsResult>");
     Ok(xml_response(200, x))
 }
 

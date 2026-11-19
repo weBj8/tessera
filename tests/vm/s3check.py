@@ -212,6 +212,18 @@ def main():
             break
         marker = x.get("NextMarker") or x["Contents"][-1]["Key"]
     check("v1 pages", pages == sorted(keys), str(pages))
+    # Never versioned: every object is its version null.
+    v = r.list_object_versions(Bucket=B, Prefix=P + "l/")
+    check(
+        "list object versions",
+        [o["Key"] for o in v["Versions"]] == sorted(keys) and all(o["VersionId"] == "null" for o in v["Versions"]),
+        str(v.get("Versions")),
+    )
+    check("version null", r.get_object(Bucket=B, Key=P + "l/c", VersionId="null")["Body"].read() == b"1")
+    check(
+        "other versions refused",
+        code_of(lambda: r.get_object(Bucket=B, Key=P + "l/c", VersionId="3HL4kqtJlcpXroDTDmJ")) == "InvalidArgument",
+    )
     x = r.list_objects_v2(Bucket=B, Prefix=P + "l/", StartAfter=P + "l/a0")
     check("start-after", [o["Key"] for o in x["Contents"]] == [k for k in sorted(keys) if k > P + "l/a0"])
     pg = r.get_paginator("list_objects_v2")

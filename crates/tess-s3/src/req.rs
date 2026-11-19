@@ -15,6 +15,7 @@ pub enum Op {
     ListObjects,
     ListObjectsV2,
     ListMultipartUploads,
+    ListObjectVersions,
     DeleteObjects,
     PutObject,
     CopyObject,
@@ -42,6 +43,7 @@ impl Op {
             Self::ListObjects => "ListObjects",
             Self::ListObjectsV2 => "ListObjectsV2",
             Self::ListMultipartUploads => "ListMultipartUploads",
+            Self::ListObjectVersions => "ListObjectVersions",
             Self::DeleteObjects => "DeleteObjects",
             Self::PutObject => "PutObject",
             Self::CopyObject => "CopyObject",
@@ -87,7 +89,6 @@ const UNSUPPORTED: &[&str] = &[
     "select",
     "tagging",
     "torrent",
-    "versions",
     "website",
 ];
 
@@ -153,6 +154,8 @@ pub fn route(
                 Op::GetBucketVersioning
             } else if has("uploads") {
                 Op::ListMultipartUploads
+            } else if has("versions") {
+                Op::ListObjectVersions
             } else if query.iter().any(|(k, v)| k == "list-type" && v == "2") {
                 Op::ListObjectsV2
             } else {
@@ -191,6 +194,10 @@ pub fn route(
         ("POST", Some(_), Some(_)) if has("uploadId") => Op::CompleteMultipartUpload,
         _ => return Err(S3Error::method_not_allowed()),
     };
+    // Buckets are never versioned: every object is version `null`.
+    if query.iter().any(|(k, v)| k == "versionId" && v != "null") {
+        return Err(S3Error::invalid_argument("Invalid version id specified"));
+    }
     Ok(Route {
         bucket,
         vhost: is_vhost,
@@ -265,6 +272,15 @@ mod tests {
         assert_eq!(x.op, Op::DeleteObjects);
         let x = r("GET", "10.0.0.1", "/b", "versioning", false).unwrap();
         assert_eq!(x.op, Op::GetBucketVersioning);
+        let x = r("GET", "10.0.0.1", "/b", "versions&prefix=a", false).unwrap();
+        assert_eq!(x.op, Op::ListObjectVersions);
+        assert!(r("GET", "10.0.0.1", "/b/k", "versionId=null", false).is_ok());
+        assert_eq!(
+            r("GET", "10.0.0.1", "/b/k", "versionId=3HL4kq", false)
+                .unwrap_err()
+                .code,
+            "InvalidArgument"
+        );
         assert_eq!(
             r("GET", "10.0.0.1", "/b/k", "tagging", false)
                 .unwrap_err()
