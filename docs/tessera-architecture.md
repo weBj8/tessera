@@ -1214,7 +1214,7 @@ GPFS serves S3 from its CES protocol nodes with NooBaa in its NSFS mode: an obje
 
 - **Account** (`tess s3 account create`, GPFS `mms3 account create`): a name, a uid, a gid, supplementary gids, the directory buckets created through S3 go to (`new_buckets_path`; none: the account cannot create buckets), and one or two access keys (an access key id and a secret key, two while one replaces the other).
 - **Bucket**: a name (S3 rules: 3 to 63 lowercase letters, digits, hyphens and dots; unique in the cluster), the account that owns it, the absolute path of its directory, and whether S3 made that directory. `tess s3 bucket create --path` gives an existing directory to an account (GPFS `mms3 bucket create --filesystemPath`). S3 CreateBucket makes `<new_buckets_path>/<name>` as the account and adds the bucket. DeleteBucket needs the bucket empty, removes its directory only if S3 made it (NooBaa's `should_create_underlying_storage`), and removes the bucket from the configuration either way.
-- **Access**: a request is authenticated to an account (§20.4), which may use only the buckets it owns. Inside the bucket the file system decides, as for any process of the account's uid and gids (§18a.7): a bucket directory an administrator shares through group permissions is shared through S3 too.
+- **Access**: a request is authenticated to an account (§20.4). The bucket's owner may do anything to it a bucket policy does not deny; another account, or the anonymous account, what its policy allows (§18a.9). Inside the bucket the file system decides too, as for any process of the requester's uid and gids (§18a.7): a policy is a layer over the file system's permissions, not a way around them.
 - A bucket whose directory is not on a mounted Tessera file system (its `statfs` type is not Tessera's) is answered `503 ServiceUnavailable`, so an unmounted file system's mount point on the root disk is never written.
 
 ### 18a.3 Objects
@@ -1248,7 +1248,7 @@ GPFS serves S3 from its CES protocol nodes with NooBaa in its NSFS mode: an obje
 - HTTP/1.1, path-style (`/bucket/key`) and virtual-hosted-style (`bucket.<domain>` for a domain in `s3.domains`) requests.
 - Authentication: AWS Signature Version 4, in the `Authorization` header or in the query (presigned URLs, valid for at most 7 days), with the payload signed (`x-amz-content-sha256`), unsigned, or sent in signed or unsigned `aws-chunked` chunks with checksums in trailers. The request's time must be within 15 minutes of the node's clock. Signature Version 2 is accepted too, in the header and in presigned URLs, as older clients and boto3's default presigned URLs sign with it.
 - Checksums: `Content-MD5`, and `x-amz-checksum-crc32`, `-crc32c`, `-crc64nvme`, `-sha1` or `-sha256` in a header or a trailer, checked before the object is published, stored with it and returned with `x-amz-checksum-mode: ENABLED`.
-- Operations: ListBuckets (in pages), CreateBucket (one's own bucket again: success, as S3 in `us-east-1`), HeadBucket, DeleteBucket, GetBucketLocation, GetBucketVersioning and ListObjectVersions (never versioned: every object is its only version, `null`; another version id is refused); PutObject, GetObject, HeadObject, DeleteObject, DeleteObjects, CopyObject, ListObjects, ListObjectsV2; CreateMultipartUpload, UploadPart, UploadPartCopy, CompleteMultipartUpload, AbortMultipartUpload, ListParts, ListMultipartUploads. Other operations (versioning, tagging, bucket policies, ACLs other than `private`, lifecycle, object lock, encryption, notifications) answer `501 NotImplemented`.
+- Operations, those of GPFS CES S3 (NooBaa's NSFS) and a few more: ListBuckets (in pages), CreateBucket (one's own bucket again: success, as S3 in `us-east-1`), HeadBucket, DeleteBucket, GetBucketLocation; Put/Get/DeleteBucketPolicy and GetBucketPolicyStatus (§18a.9); Put/GetBucketVersioning and ListObjectVersions (§18a.11); Put/Get/DeleteBucketLifecycleConfiguration (§18a.12); PutObject, GetObject, HeadObject, DeleteObject, DeleteObjects, CopyObject, ListObjects, ListObjectsV2; Put/Get/DeleteObjectTagging (§18a.10); CreateMultipartUpload, UploadPart, UploadPartCopy, CompleteMultipartUpload, AbortMultipartUpload, ListParts, ListMultipartUploads. What GPFS does not offer answers `501 NotImplemented`: ACLs other than `private`, object lock, CORS, browser POST uploads, GetObjectAttributes, encryption, notifications, transitions to other storage classes.
 - Errors are S3's XML error documents with S3's codes and statuses.
 
 ### 18a.7 Identity per request
@@ -1260,6 +1260,31 @@ GPFS serves S3 from its CES protocol nodes with NooBaa in its NSFS mode: an obje
 - An S3 node fails: its requests in flight fail and are retried by clients elsewhere; its unnamed files are orphans, freed by the next mount's scan (§10.4); completed parts of multipart uploads stay and the upload can be completed through another node. Requests on the other nodes that need tokens the failed node held wait for its recovery (§15), as any application does.
 - `tesserad` stops on an S3 node: `tess-s3d` serves with the configuration it has as long as the node's mount lasts (§14.4); bucket creation and deletion fail until the daemon is back.
 - A file system is unmounted on an S3 node: that node answers `503` for its buckets.
+
+### 18a.9 Bucket policies and anonymous access
+
+- A bucket may have a policy (PutBucketPolicy, at most 20 KiB of JSON, kept in the configuration with the bucket), as in GPFS CES S3: statements with `Effect` `Allow` or `Deny`, `Principal` `*` (every account, the anonymous one too) or account names, `Action` (`s3:GetObject`, wildcards), `Resource` (`arn:aws:s3:::bucket` and `arn:aws:s3:::bucket/key-pattern`, wildcards) and the conditions `StringEquals`, `StringNotEquals`, `StringLike`, `StringNotLike` on `s3:prefix`, `s3:delimiter` and `s3:max-keys`, `IpAddress`, `NotIpAddress` on `aws:SourceIp`. A policy using anything else is refused (`MalformedPolicy`) rather than half-understood.
+- An explicit `Deny` wins. The owner may do what no statement denies it; another account, what a statement allows it. A policy changes who may ask, not what the file system lets them do: the request still runs as the requester's uid and gids, so a bucket shared with another account needs file permissions that let that account in (NooBaa's rule).
+- One account may be the anonymous account (`tess s3 account create --anonymous`, no keys): an unsigned request runs as its uid and gids, and reaches only buckets whose policy allows `*`. Without one, unsigned requests are refused. GetBucketPolicyStatus says whether a policy allows `*` anything.
+
+### 18a.10 Tags
+
+An object's tags (at most 10; keys of 1 to 128 characters, values of up to 256) are lines of its attribute record: set with PutObjectTagging, `x-amz-tagging` on a PUT, a CreateMultipartUpload or a CopyObject (`x-amz-tagging-directive`), read with GetObjectTagging and counted in GetObject's `x-amz-tagging-count`. Changing them changes the record only: ETag and content stay.
+
+### 18a.11 Versioning
+
+As NooBaa's NSFS: a bucket's versioning (PutBucketVersioning: `Enabled` or `Suspended`, kept in the configuration) keeps the current version of a key at its path, a plain file as before, and its older versions and delete markers in a hidden directory next to it, `.tess-s3.versions/<name>/`, one file per version.
+
+- A version id is 24 hex digits: the inverted time of the write and random bits, so ids sort newest first. The current version's id is in its record; a version written while versioning was suspended, or before it was enabled, has the id `null`.
+- A PUT to an enabled bucket writes the new file as any PUT does and exchanges it with the current one (`RENAME_EXCHANGE`), then moves the old current version, now under the temporary name, into the versions directory: of two PUTs racing on different nodes, each keeps the version it displaced, and none is lost. With versioning suspended, the new version is `null` and replaces a `null` version, current or not.
+- DELETE without a version id moves the current version into the versions directory and adds a delete marker there (enabled; suspended: the marker is `null` and the current `null` version goes); the key's path then no longer exists and GET answers `404` with `x-amz-delete-marker`. DELETE of a version id removes that version; if it was the current one, the newest older version that is not a delete marker becomes current again.
+- GET, HEAD, CopyObject's source, tagging and DeleteObjects take `versionId`; ListObjectVersions lists each key's current version, then its older versions and delete markers newest first.
+- What POSIX sees is the current versions; older ones are files in hidden directories, counted in the file system's space and quotas like any.
+
+### 18a.12 Lifecycle
+
+- A bucket's lifecycle configuration (PutBucketLifecycleConfiguration, at most 1,000 rules, kept in the configuration) holds rules with a filter (prefix, tags, object size, or `And` of them) and actions: `Expiration` (`Days`, `Date` or `ExpiredObjectDeleteMarker`), `NoncurrentVersionExpiration` (`NoncurrentDays`, `NewerNoncurrentVersions`) and `AbortIncompleteMultipartUpload` (`DaysAfterInitiation`). Transitions are not offered.
+- One `tess-s3d` applies them: that of the first S3 node not declared failed, every hour (`--lifecycle-interval`), walking each bucket with a configuration as its owner and doing what a DELETE (or an AbortMultipartUpload) would. An object's age counts from its modification time, an older version's from when it stopped being current, an upload's from its creation; a day is 86,400 seconds (`--lifecycle-day` shortens it for tests, as RGW's `rgw_lc_debug_interval`).
 
 ---
 
@@ -1301,10 +1326,10 @@ The admin socket `/run/tessera/tesserad.sock` is root only; `tess` runs on clust
 
 ### 20.4 S3 access
 
-- Requests are signed with AWS Signature Version 4 or 2 (§18a.6) by an account's secret key; signatures are compared in constant time. An unknown access key answers `InvalidAccessKeyId`, a wrong signature `SignatureDoesNotMatch`, a request more than 15 minutes from the node's clock `RequestTimeTooSkewed`. Anonymous requests are refused.
+- Requests are signed with AWS Signature Version 4 or 2 (§18a.6) by an account's secret key; signatures are compared in constant time. An unknown access key answers `InvalidAccessKeyId`, a wrong signature `SignatureDoesNotMatch`, a request more than 15 minutes from the node's clock `RequestTimeTooSkewed`. Unsigned requests are those of the anonymous account, if there is one (§18a.9).
 - Secret keys are in the configuration document, so the Raft files (§14.1) and `/etc/tessera/cluster.toml` are root's only. `tess s3 account create` prints a new account's keys once; `tess s3 account list` shows the access key ids only.
 - `tess-s3d` speaks plain HTTP. TLS is terminated in front of it (haproxy or nginx on the S3 node, or the load balancer), with `tess-s3d` bound to an address only the proxy reaches (§24).
-- An account reaches only the buckets it owns, and inside them only what its uid and gids may (§18a.7); uid 0 accounts are refused.
+- An account reaches the buckets it owns and what bucket policies allow it (§18a.9), and inside them only what its uid and gids may (§18a.7); uid 0 accounts are refused. Unsigned requests are refused unless an anonymous account exists, and then reach only what policies allow `*`.
 
 ### 20.5 Not offered
 
