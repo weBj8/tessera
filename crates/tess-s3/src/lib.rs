@@ -13,6 +13,7 @@ pub mod key;
 pub mod list;
 pub mod meta;
 pub mod req;
+pub mod sigv2;
 pub mod sigv4;
 pub mod time;
 pub mod uri;

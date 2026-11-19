@@ -94,6 +94,8 @@ const UNSUPPORTED: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {
     pub bucket: Option<String>,
+    /// The bucket came from the host name (virtual-hosted style).
+    pub vhost: bool,
     pub key: Option<String>,
     pub op: Op,
 }
@@ -123,6 +125,7 @@ pub fn route(
             .filter(|b| !b.is_empty())
             .map(str::to_owned)
     });
+    let is_vhost = vhost.is_some();
     let (bucket, key) = match vhost {
         Some(b) => (Some(b), Some(path.to_owned()).filter(|k| !k.is_empty())),
         None => match path.split_once('/') {
@@ -188,7 +191,12 @@ pub fn route(
         ("POST", Some(_), Some(_)) if has("uploadId") => Op::CompleteMultipartUpload,
         _ => return Err(S3Error::method_not_allowed()),
     };
-    Ok(Route { bucket, key, op })
+    Ok(Route {
+        bucket,
+        vhost: is_vhost,
+        key,
+        op,
+    })
 }
 
 /// `x-amz-copy-source`: `bucket/key` or `/bucket/key`, percent-encoded,

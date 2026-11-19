@@ -148,7 +148,21 @@ pub fn from_request(headers: &[(String, String)]) -> Result<Vec<(String, String)
                 "header {k} has a line break"
             )));
         }
-        out.push((k, v.clone()));
+        // `aws-chunked` describes the request's body, not the object.
+        let v = if k == "content-encoding" {
+            let rest: Vec<&str> = v
+                .split(',')
+                .map(str::trim)
+                .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("aws-chunked"))
+                .collect();
+            if rest.is_empty() {
+                continue;
+            }
+            rest.join(", ")
+        } else {
+            v.clone()
+        };
+        out.push((k, v));
     }
     if user > MAX_USER_META {
         return Err(S3Error::metadata_too_large());
@@ -197,6 +211,13 @@ mod tests {
                 ("content-type".to_string(), "a/b".to_string()),
                 ("x-amz-meta-k".to_string(), "v".to_string())
             ]
+        );
+        let ce =
+            |v: &str| from_request(&[("Content-Encoding".to_string(), v.to_string())]).unwrap();
+        assert_eq!(ce("aws-chunked"), vec![]);
+        assert_eq!(
+            ce("aws-chunked, gzip"),
+            vec![("content-encoding".to_string(), "gzip".to_string())]
         );
         let big = vec![("x-amz-meta-a".to_string(), "x".repeat(2048))];
         assert_eq!(from_request(&big).unwrap_err().code, "MetadataTooLarge");

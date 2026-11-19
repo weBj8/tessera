@@ -1219,7 +1219,7 @@ GPFS serves S3 from its CES protocol nodes with NooBaa in its NSFS mode: an obje
 
 ### 18a.3 Objects
 
-- **Key and path.** A key's segments between `/` are directories under the bucket's directory and its last segment is a file. Keys are UTF-8 and at most 1,024 bytes; a segment is 1 to 255 bytes, not `.` or `..`, without NUL. A key ending in `/` is a directory object: an empty object kept as a directory marked by its attribute record. Names beginning `.tess-s3` belong to the gateway and can't be used, listed or reached.
+- **Key and path.** A key's segments between `/` are directories under the bucket's directory and its last segment is a file. Keys are UTF-8 and at most 1,024 bytes; a segment is 1 to 255 bytes, not `.` or `..`, without NUL. A key ending in `/` is a directory object: an empty object kept as a directory marked by its attribute record. Names beginning `.tess-s3` belong to the gateway and can't be used, listed or reached. As in NooBaa's NSFS, a key can't be an object and a directory of another key at once: with `a` stored, `a/b` is refused (`InvalidRequest`), and the other way round.
 - **Resolution.** Paths are opened from the bucket's directory with `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)`: a symbolic link may point inside the bucket, never out of it.
 - **Attributes.** Size and last-modified time are the inode's. The ETag, the headers stored with an object (`Content-Type`, `Content-Encoding`, `Content-Disposition`, `Content-Language`, `Cache-Control`, `Expires`), its `x-amz-meta-*` metadata (2 KiB at most) and its checksum are one text record, the extended attribute `user.s3`, one header per line. A file without the record (written through POSIX) is an object with no metadata.
 - **ETag.** The MD5 of the content (of a multipart upload: the MD5 of its parts' MD5s and `-N`), computed while the data arrives and stored with the size and modification time it belongs to. A file changed through POSIX since then (another size or time) has the ETag `<mtime in ns, hex>-<inode, hex>`, so an ETag never describes content the file no longer has.
@@ -1245,7 +1245,7 @@ GPFS serves S3 from its CES protocol nodes with NooBaa in its NSFS mode: an obje
 ### 18a.6 Requests
 
 - HTTP/1.1, path-style (`/bucket/key`) and virtual-hosted-style (`bucket.<domain>` for a domain in `s3.domains`) requests.
-- Authentication: AWS Signature Version 4, in the `Authorization` header or in the query (presigned URLs, valid for at most 7 days), with the payload signed (`x-amz-content-sha256`), unsigned, or sent in signed or unsigned `aws-chunked` chunks with checksums in trailers. The request's time must be within 15 minutes of the node's clock. Signature Version 2 is not offered.
+- Authentication: AWS Signature Version 4, in the `Authorization` header or in the query (presigned URLs, valid for at most 7 days), with the payload signed (`x-amz-content-sha256`), unsigned, or sent in signed or unsigned `aws-chunked` chunks with checksums in trailers. The request's time must be within 15 minutes of the node's clock. Signature Version 2 is accepted too, in the header and in presigned URLs, as older clients and boto3's default presigned URLs sign with it.
 - Checksums: `Content-MD5`, and `x-amz-checksum-crc32`, `-crc32c`, `-crc64nvme`, `-sha1` or `-sha256` in a header or a trailer, checked before the object is published, stored with it and returned with `x-amz-checksum-mode: ENABLED`.
 - Operations: ListBuckets, CreateBucket, HeadBucket, DeleteBucket, GetBucketLocation, GetBucketVersioning (never versioned); PutObject, GetObject, HeadObject, DeleteObject, DeleteObjects, CopyObject, ListObjects, ListObjectsV2; CreateMultipartUpload, UploadPart, UploadPartCopy, CompleteMultipartUpload, AbortMultipartUpload, ListParts, ListMultipartUploads. Other operations (versioning, tagging, bucket policies, ACLs other than `private`, lifecycle, object lock, encryption, notifications) answer `501 NotImplemented`.
 - Errors are S3's XML error documents with S3's codes and statuses.
@@ -1300,7 +1300,7 @@ The admin socket `/run/tessera/tesserad.sock` is root only; `tess` runs on clust
 
 ### 20.4 S3 access
 
-- Requests are signed with AWS Signature Version 4 (§18a.6) by an account's secret key; signatures are compared in constant time. An unknown access key answers `InvalidAccessKeyId`, a wrong signature `SignatureDoesNotMatch`, a request more than 15 minutes from the node's clock `RequestTimeTooSkewed`. Anonymous requests are refused.
+- Requests are signed with AWS Signature Version 4 or 2 (§18a.6) by an account's secret key; signatures are compared in constant time. An unknown access key answers `InvalidAccessKeyId`, a wrong signature `SignatureDoesNotMatch`, a request more than 15 minutes from the node's clock `RequestTimeTooSkewed`. Anonymous requests are refused.
 - Secret keys are in the configuration document, so the Raft files (§14.1) and `/etc/tessera/cluster.toml` are root's only. `tess s3 account create` prints a new account's keys once; `tess s3 account list` shows the access key ids only.
 - `tess-s3d` speaks plain HTTP. TLS is terminated in front of it (haproxy or nginx on the S3 node, or the load balancer), with `tess-s3d` bound to an address only the proxy reaches (§24).
 - An account reaches only the buckets it owns, and inside them only what its uid and gids may (§18a.7); uid 0 accounts are refused.
@@ -1383,7 +1383,7 @@ On the benchmark setup of `docs/benchmarks.md` (per-VM caps on disk, network and
 ### 23.1 Unit and format tests
 
 - `tess-format` and `tess-proto`: encode/decode round trips and layout tests for every on-disk and wire structure.
-- `tess-s3`: request parsing, Signature Version 4 (AWS's published examples), aws-chunked decoding, checksums, key validation and the listing walk against in-memory trees; `tess-s3d` against a directory of the build machine's file system.
+- `tess-s3`: request parsing, Signature Versions 4 and 2 (AWS's published examples), aws-chunked decoding, checksums, key validation and the listing walk against in-memory trees; `tess-s3d` against a directory of the build machine's file system.
 - `tess-core`: the file system logic runs against in-memory disks (`tests/fs.rs`), several mounts of one file system with tokens and crashes (`tests/shared.rs`), and the transport, token and recovery state machines over a simulated network that drops, partitions and freezes nodes (`tests/net.rs`), and the token protocol model (`tests/tokmodel.rs`). `tess-raft` runs over a simulated lossy, partitioning, crashing network.
 - Every bug found on the VMs gets a unit test that fails without the fix where the core can reproduce it.
 
