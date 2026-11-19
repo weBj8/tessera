@@ -2272,17 +2272,7 @@ impl Fs {
             // The next inode to repair.
             let next = match scope {
                 Some(s) => s.range(cur..to).next().copied(),
-                None => self.run(|c| {
-                    let first_r = u32::try_from(cur / per).unwrap_or(u32::MAX);
-                    for r in first_r..n_regions {
-                        for (ino, _) in c.ino_states(r)? {
-                            if ino >= cur {
-                                return Ok((ino < to).then_some(ino));
-                            }
-                        }
-                    }
-                    Ok(None)
-                })?,
+                None => self.repair_next_allocated(cur, to, per, n_regions)?,
             };
             let Some(ino) = next else {
                 return Ok((copies, None));
@@ -2299,6 +2289,17 @@ impl Fs {
                 Some((i, b)) if i == ino => b,
                 _ => 0,
             };
+            // Its blocks' copies are read from disk: this node commits
+            // first if it has a unit of the inode dirty or pinned
+            // ([`Fs::repair_needs_sync`]; another node committed its units
+            // when it gave up the token). A
+            // commit of everything before every inode made each step of
+            // a repair under load wait for one, a third of a repair that
+            // took an hour (chaos).
+            if ino < sysino::FIRST_USER || self.repair_needs_sync(ino) {
+                self.miss.repair_syncs += 1;
+                self.sync()?;
+            }
             let (n, next) = self.run(|c| {
                 if ino < sysino::FIRST_USER {
                     c.need(barrier_key(), Mode::Xw)?;
@@ -2331,6 +2332,51 @@ impl Fs {
         Ok((copies, None))
     }
 
+    /// A repair step of user inode `ino` has to commit this node's
+    /// metadata first ([`Fs::repair_pass`]): a commit's I/O under way, a
+    /// unit of the inode dirty or pinned, or a dirty unit no token covers
+    /// (which could be one). Quota changes waiting to be folded are not.
+    fn repair_needs_sync(&self, ino: u64) -> bool {
+        self.commit_open.is_some()
+            || self.cache.any_dirty_untagged()
+            || self.cache.key_busy(&TokenKey::InodeObj { ino })
+    }
+
+    /// The next allocated inode from `cur`, below `to`, for a repair that
+    /// visits every inode (§18.2): each inode region's allocated inodes
+    /// are read once and kept. (Read per inode, each read needed the
+    /// region's token, which the node creating files there holds in `XW`:
+    /// a revoke and its commit per inode.) Inodes allocated since are
+    /// written to every copy, the disk being repaired too, and need no
+    /// repair; one freed since is stale when visited and skipped.
+    fn repair_next_allocated(
+        &mut self,
+        cur: u64,
+        to: u64,
+        per: u64,
+        n_regions: u32,
+    ) -> Result<Option<u64>, FsError> {
+        let mut r = u32::try_from(cur / per).unwrap_or(u32::MAX);
+        while r < n_regions {
+            if !matches!(&self.miss.repair_region, Some((cr, _)) if *cr == r) {
+                let inos = self.run(|c| {
+                    Ok(c.ino_states(r)?
+                        .into_iter()
+                        .map(|(i, _)| i)
+                        .collect::<Vec<u64>>())
+                })?;
+                self.miss.repair_region = Some((r, inos));
+            }
+            if let Some((_, inos)) = &self.miss.repair_region
+                && let Some(&ino) = inos.iter().find(|&&i| i >= cur)
+            {
+                return Ok((ino < to).then_some(ino));
+            }
+            r += 1;
+        }
+        Ok(None)
+    }
+
     fn meta_pass(
         &mut self,
         fix: super::bmap::MetaFix,
@@ -2339,9 +2385,14 @@ impl Fs {
         max: usize,
     ) -> Result<(u64, Option<u64>), FsError> {
         self.ready()?;
+        let per_inode = matches!(fix, super::bmap::MetaFix::Repair(d) if d != 0);
         // Nothing of this node's is dirty: its cached units' copies are
-        // all on disk before blocks get new copies.
-        self.sync()?;
+        // all on disk before blocks get new copies. A repair of user
+        // inodes commits per inode, only when that inode needs it
+        // ([`Fs::repair_pass`]).
+        if !(per_inode && self.locks.enabled) {
+            self.sync()?;
+        }
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
         let per = u64::from(tess_format::inomap::INOS_PER_REGION);
         let n_regions = geo.n_ino_regions;
@@ -2362,7 +2413,6 @@ impl Fs {
         // which the kernel holds for it; an inode token wanted under it
         // waited for a node that needs the barrier to give it up, and the
         // job failed with EIO, release5.)
-        let per_inode = matches!(fix, super::bmap::MetaFix::Repair(d) if d != 0);
         // Each inode in its own transaction: a token it needs restarts only
         // that inode's work (one transaction for a step of 16 restarted
         // from the first inode at each new token, held the mount lock
@@ -2417,7 +2467,14 @@ impl Fs {
                 self.refresh_journal_blocks()?;
             }
         }
-        self.sync()?;
+        // A repair step of user inodes leaves what it changed (pointers
+        // to added copies) to the next commit, which goes after the
+        // flushes queued above. A commit here made every step of a repair
+        // under load wait for one, and retried while the load dirtied
+        // more, the step could fail.
+        if !(per_inode && self.locks.enabled) || from < sysino::FIRST_USER {
+            self.sync()?;
+        }
         if r.0 > 0 && matches!(fix, super::bmap::MetaFix::MoveOff(_)) {
             self.checkpoint()?;
         }

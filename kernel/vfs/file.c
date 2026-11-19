@@ -2872,27 +2872,45 @@ int tess_migrate(struct inode *inode, u32 pool, u64 *moved)
 #define TESS_JOB_BATCH 64
 #define TESS_JOB_WORKERS_MAX 64
 
-/* Files of a job chunk moved at once (tess_job_workers of them). */
+/*
+ * Files of a job chunk gathered (TESS_JOB_BATCH at most) and moved by
+ * tess_job_workers workers, each taking the next one as soon as it is done
+ * with one (§18.2). Moved in turns of `workers` files, a turn waited for
+ * its slowest file, its writer's revoke and commit, and the other workers
+ * idled meanwhile.
+ */
 struct tess_job_files {
-	struct inode *inode[TESS_JOB_WORKERS_MAX];
-	u64 moved[TESS_JOB_WORKERS_MAX];
+	struct inode *inode[TESS_JOB_BATCH];
+	u64 moved[TESS_JOB_BATCH];
+	atomic_t next;
 	u32 n, kind, arg;
 };
 
-static int job_move_one(void *arg, int i)
+static int job_move_worker(void *arg, int w)
 {
 	struct tess_job_files *f = arg;
-	int err = tess_move(f->inode[i], f->kind, f->arg, &f->moved[i]);
+	int err = 0;
 
-	return err == -ESTALE ? 0 : err;
+	for (;;) {
+		int i = atomic_inc_return(&f->next) - 1;
+		int e;
+
+		if (i >= (int)f->n)
+			return err;
+		e = tess_move(f->inode[i], f->kind, f->arg, &f->moved[i]);
+		if (e && e != -ESTALE && !err)
+			err = e;
+	}
 }
 
-/* Move the files gathered in `f` at once; drop them. */
-static int job_move_files(struct tess_job_files *f, u64 *moved)
+/* Move the files gathered in `f` with `workers` workers; drop them. */
+static int job_move_files(struct tess_job_files *f, u32 workers, u64 *moved)
 {
-	int err = tess_parallel(tm.job_wq, f->n, job_move_one, f);
+	int err;
 	u32 i;
 
+	atomic_set(&f->next, 0);
+	err = tess_parallel(tm.job_wq, min(workers, f->n), job_move_worker, f);
 	for (i = 0; i < f->n; i++) {
 		*moved += f->moved[i];
 		f->moved[i] = 0;
@@ -2900,6 +2918,67 @@ static int job_move_files(struct tess_job_files *f, u64 *moved)
 	}
 	f->n = 0;
 	return err;
+}
+
+/* Inodes of a repair's scope whose tokens are fetched ahead of its steps
+ * (§18.2). */
+#define TESS_REPAIR_AHEAD 16
+
+struct tess_job_ahead {
+	struct tess_sb *s;
+	u64 ino[TESS_REPAIR_AHEAD];
+};
+
+/*
+ * Fetch the object and record tokens of an inode a repair visits next:
+ * its step finds them held, unless a revoke took them back meanwhile and
+ * the step fetches them again. Taken and released at once (one pin at a
+ * time, so pins form no cycle); a failure is the step's to see.
+ */
+static int job_ahead_one(void *arg, int i)
+{
+	struct tess_job_ahead *a = arg;
+	struct tess_sb *s = a->s;
+	u64 ino = a->ino[i], unit = 0;
+	u32 held;
+
+	if (!tess_tok_get(s, TESS_KEY_INOOBJ, ino, TESS_MODE_RO))
+		tess_tok_put(s, TESS_KEY_INOOBJ, ino);
+	tess_lock(s);
+	held = tess_fs_rec_key(s->fs, ino, &unit);
+	tess_unlock(s);
+	if (held < TESS_MODE_RO &&
+	    !tess_tok_get(s, TESS_KEY_INOREC, unit, TESS_MODE_RO))
+		tess_tok_put(s, TESS_KEY_INOREC, unit);
+	return 0;
+}
+
+/*
+ * Fetch ahead the tokens of the scope's next inodes from `from` (below
+ * `to`), all at once: a step costs a token round trip, and its holder's
+ * commit when another node was writing the inode (about 20 ms under
+ * load), one after another; fetched together, the holders' commits
+ * overlap. Returns where the next fetch starts (U64_MAX: none left).
+ */
+static u64 job_fetch_ahead(struct tess_sb *s, struct tess_job_ahead *a,
+			   u32 disk, u64 from, u64 to)
+{
+	u32 n = 0, k;
+	int err;
+
+	if (tess_meta_begin(s, TESS_MODE_RO))
+		return U64_MAX;
+	err = TESS_RUN(s, tess_fs_repair_inodes_from(s->fs, disk, from, a->ino,
+						     TESS_REPAIR_AHEAD, &n));
+	tess_meta_end(s);
+	if (err || !n)
+		return U64_MAX;
+	for (k = 0; k < n && a->ino[k] < to; k++)
+		;
+	if (!k)
+		return U64_MAX;
+	tess_parallel(tm.job_wq, k, job_ahead_one, a);
+	return a->ino[k - 1] + 1;
 }
 
 /*
@@ -2962,13 +3041,25 @@ int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 		 */
 		bool repair = q->kind == TESS_JOB_REPAIR;
 		u32 step = repair ? 1 : 16;
+		struct tess_job_ahead *ahead = NULL;
+		u64 ahead_to = 0;	/* the next fetch ahead starts there */
 
+		if (repair) {
+			ahead = kmalloc(sizeof(*ahead), GFP_KERNEL);
+			if (ahead)
+				ahead->s = s;
+		}
 		while (!err && more) {
 			if (fatal_signal_pending(current)) {
 				err = -EINTR;
 				break;
 			}
 			unsigned long until = jiffies + (repair ? 0 : 10 * HZ);
+
+			if (ahead && ahead_to != U64_MAX && at >= ahead_to)
+				ahead_to = job_fetch_ahead(s, ahead, disk & ~TESS_META_OFF,
+							   max(at, ahead_to),
+							   q->to_ino);
 
 			err = tess_meta_begin(s, TESS_MODE_XW);
 			if (err)
@@ -2985,6 +3076,7 @@ int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 			tess_meta_end(s);
 			cond_resched();
 		}
+		kfree(ahead);
 		if (q->kind == TESS_JOB_REPLICATE_META) {
 			kfree(v);
 			kfree(files);
@@ -3031,18 +3123,19 @@ int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 				err = PTR_ERR(inode);
 				break;
 			}
-			/* Moved `workers` at once (GPFS restripes with
-			 * pitWorkerThreadsPerNode threads per node). */
+			/* Gathered, then moved by `workers` workers (GPFS
+			 * restripes with pitWorkerThreadsPerNode threads per
+			 * node). */
 			files->inode[files->n++] = inode;
-			if (files->n == workers)
-				err = job_move_files(files, moved);
+			if (files->n == TESS_JOB_BATCH)
+				err = job_move_files(files, workers, moved);
 			cond_resched();
 		}
 		if (!err && (n < TESS_JOB_BATCH || (n && v[n - 1] >= q->to_ino)))
 			break;
 	}
 	if (!err) {
-		err = job_move_files(files, moved);
+		err = job_move_files(files, workers, moved);
 	} else {
 		/* Failed: the files gathered are not moved. */
 		for (i = 0; i < files->n; i++)

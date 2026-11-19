@@ -39,10 +39,15 @@ pub struct MissState {
     pub repair_cursor: Option<(u64, u64)>,
     /// A repair step's progress: `(its from, next inode)`.
     pub repair_resume: Option<(u64, u64)>,
+    /// A repair that visits every inode: the allocated inodes of one
+    /// inode region, read once (§18.2), until the next scope is loaded.
+    pub repair_region: Option<(u32, Vec<u64>)>,
     /// Repair windows run, and the most metadata blocks one of them took
     /// (statistics, tests).
     pub repair_windows: u64,
     pub repair_widest: u32,
+    /// Repair steps that committed this node's metadata first (tests).
+    pub repair_syncs: u64,
 }
 
 /// Started and completed repair generations of a disk.
@@ -216,6 +221,11 @@ impl Fs {
         (self.miss.repair_windows, self.miss.repair_widest)
     }
 
+    /// Repair steps that committed this node's metadata first (tests).
+    pub fn repair_syncs(&self) -> u64 {
+        self.miss.repair_syncs
+    }
+
     /// Misses not written to this slot's list yet (tests).
     pub fn pending_misses(&self) -> usize {
         self.miss.pending.len()
@@ -377,6 +387,7 @@ impl Fs {
         self.miss_forgot = false;
         let full = s.is_none();
         self.miss.scope = Some((disk, sgen, s));
+        self.miss.repair_region = None;
         Ok(full)
     }
 
@@ -454,6 +465,7 @@ impl Fs {
         self.change_disk_entry(index, |e| e.repair_gen = v)?;
         if done {
             self.miss.scope = None;
+            self.miss.repair_region = None;
         }
         Ok(())
     }

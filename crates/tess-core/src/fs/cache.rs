@@ -372,12 +372,16 @@ impl Cache {
     /// waits to be folded, or a dirty unit has no token. The latter walks
     /// every unit; one asking about many keys asks this once.
     pub fn any_unsettled(&self) -> bool {
-        !self.qpending.is_empty()
-            || self.dirty_bytes > 0
-                && self
-                    .units
-                    .iter()
-                    .any(|(l, u)| u.dirty && !self.loc_key.contains_key(l))
+        !self.qpending.is_empty() || self.any_dirty_untagged()
+    }
+
+    /// A dirty unit no token covers.
+    pub fn any_dirty_untagged(&self) -> bool {
+        self.dirty_bytes > 0
+            && self
+                .units
+                .iter()
+                .any(|(l, u)| u.dirty && !self.loc_key.contains_key(l))
     }
 
     /// The part of [`Cache::key_unsettled`] about `key` itself: a unit it

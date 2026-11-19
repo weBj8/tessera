@@ -1428,6 +1428,195 @@ fn write_intents_make_copies_agree_after_a_crash() {
     assert!(scope.contains(&f), "{f} not in {scope:?}");
 }
 
+/// Every copy of every block of `ino` holds the same bytes.
+fn assert_copies_agree(c: &mut Cluster, ino: u64) {
+    let geo = c.nodes[0].as_ref().unwrap().geometry().unwrap().clone();
+    let bs = c.nodes[0].as_ref().unwrap().block_size() as usize;
+    for p in c.op(0, |x| x.debug_block_copies(ino)).unwrap() {
+        let copies: Vec<&[u8]> = p
+            .replicas()
+            .map(|(_, at)| {
+                let off = geo.byte_off(*at).unwrap() as usize;
+                &c.disks[at.disk as usize - 1][off..off + bs]
+            })
+            .collect();
+        assert!(
+            copies.len() == 2 && copies[0] == copies[1],
+            "copies of {p:?} of {ino} differ"
+        );
+    }
+}
+
+/// A repair that visits every inode (no scope: a list overflowed, §12.4)
+/// reads each inode region's allocated inodes once (§18.2): node 1 keeps
+/// creating files in its region, taking the region's token back, and node
+/// 0's steps neither ask for it again at every inode nor visit the files
+/// made meanwhile (written to every copy, they need no repair; read per
+/// step, the repair visited each new file and never ended). The copies
+/// agree after it.
+#[test]
+fn full_repair_reads_each_inode_region_once() {
+    let mut c = Cluster::with_copies(2, 2);
+    let n = 300;
+    let a = c.create(1, ROOT, "a", mode::S_IFDIR | 0o755).unwrap();
+    for i in 0..n {
+        c.create(1, a, &format!("f{i}"), mode::S_IFREG | 0o644)
+            .unwrap();
+    }
+    c.op(1, |x| x.sync()).unwrap();
+    let down = c.op(1, |x| x.debug_block_copies(a)).unwrap()[0]
+        .replicas()
+        .next()
+        .unwrap()
+        .1
+        .disk;
+    for i in 0..2 {
+        c.nodes[i]
+            .as_mut()
+            .unwrap()
+            .set_down_disks([down].into_iter().collect());
+    }
+    for i in (0..n).step_by(2) {
+        c.unlink(1, a, &format!("f{i}"), false).unwrap();
+    }
+    c.op(1, |x| x.sync()).unwrap();
+    for i in 0..2 {
+        let f = c.nodes[i].as_mut().unwrap();
+        f.set_down_disks([down].into_iter().collect());
+        f.set_recovering_disks([down].into_iter().collect());
+    }
+    c.op(0, |x| x.repair_gen(down, false)).unwrap();
+    // No scope loaded: every inode is visited.
+    let asked0 = c.asked.len();
+    let mut from = Some(0);
+    let mut k = 0;
+    while let Some(f) = from {
+        from = c.op(0, |x| x.repair_meta(down, f, u64::MAX, 1)).unwrap().1;
+        c.create(1, a, &format!("new{k}"), mode::S_IFREG | 0o644)
+            .unwrap();
+        k += 1;
+        assert!(k < 20_000, "the repair chases the files made meanwhile");
+    }
+    assert!(k > n / 2, "{k} steps");
+    let region_asks = c.asked[asked0..]
+        .iter()
+        .filter(|(key, m)| matches!(key, TokenKey::InoRegion { .. }) && *m == Mode::Ro)
+        .count();
+    assert!(
+        region_asks * 20 < k,
+        "inode regions asked for {region_asks} times in {k} steps"
+    );
+    for i in 0..2 {
+        let f = c.nodes[i].as_mut().unwrap();
+        f.set_down_disks(Default::default());
+        f.set_recovering_disks(Default::default());
+    }
+    c.op(0, |x| x.repair_gen(down, true)).unwrap();
+    for i in 0..2 {
+        c.op(i, |x| x.sync()).unwrap();
+    }
+    assert_copies_agree(&mut c, a);
+    assert_eq!(c.names(0, a).len(), n / 2 + k);
+}
+
+/// A repair step commits this node's metadata only when the inode it
+/// copies has units dirty here (§12.7): node 0, writing a file of its
+/// own meanwhile, repairs node 1's directory without a commit, and
+/// commits before it repairs a directory it changed itself. (A commit
+/// before every inode made a repair under load take an hour, chaos.)
+/// The copies of both directories agree after it.
+#[test]
+fn repair_commits_only_for_the_inode_it_copies() {
+    let mut c = Cluster::with_copies(2, 2);
+    let u = c.create(0, ROOT, "u", mode::S_IFDIR | 0o755).unwrap();
+    // A directory of each node and a disk both have a block copy on,
+    // changed without that disk (new blocks would avoid a down disk and
+    // miss nothing).
+    let n = 300;
+    let dir_of = |c: &mut Cluster, node: usize| -> (u64, Vec<u32>) {
+        let d = c
+            .create(node, ROOT, &format!("d{node}"), mode::S_IFDIR | 0o755)
+            .unwrap();
+        for i in 0..n {
+            c.create(node, d, &format!("f{i}"), mode::S_IFREG | 0o644)
+                .unwrap();
+        }
+        let ptrs = c.op(node, |x| x.debug_block_copies(d)).unwrap();
+        let disks = ptrs
+            .iter()
+            .flat_map(|p| p.replicas().map(|(_, a)| a.disk).collect::<Vec<_>>())
+            .collect();
+        (d, disks)
+    };
+    let (a, on_a) = dir_of(&mut c, 1);
+    let (b, on_b) = dir_of(&mut c, 0);
+    let down = *on_a
+        .iter()
+        .find(|x| on_b.contains(x))
+        .expect("the directories share a disk");
+    for i in 0..2 {
+        c.op(i, |x| x.sync()).unwrap();
+    }
+    for i in 0..2 {
+        c.nodes[i]
+            .as_mut()
+            .unwrap()
+            .set_down_disks([down].into_iter().collect());
+    }
+    for i in (0..n).step_by(2) {
+        c.unlink(1, a, &format!("f{i}"), false).unwrap();
+        c.unlink(0, b, &format!("f{i}"), false).unwrap();
+    }
+    for i in 0..2 {
+        c.op(i, |x| x.sync()).unwrap();
+    }
+    for i in 0..2 {
+        let f = c.nodes[i].as_mut().unwrap();
+        f.set_down_disks([down].into_iter().collect());
+        f.set_recovering_disks([down].into_iter().collect());
+    }
+    c.op(0, |x| x.repair_gen(down, false)).unwrap();
+    assert!(!c.op(0, |x| x.load_repair_scope(down)).unwrap());
+    let scope = c.op(0, |x| x.repair_inodes_from(down, 0, 1000)).unwrap();
+    assert!(scope.contains(&a) && scope.contains(&b), "{scope:?}");
+    // Node 0 writes elsewhere (every copy is written: no miss).
+    c.create(0, u, "u0", mode::S_IFREG | 0o644).unwrap();
+    let dirty = |c: &Cluster| c.nodes[0].as_ref().unwrap().is_dirty();
+    assert!(dirty(&c));
+    let syncs = |c: &Cluster| c.nodes[0].as_ref().unwrap().repair_syncs();
+    let s0 = syncs(&c);
+    c.op(0, |x| x.repair_meta(down, a, a + 1, 1)).unwrap();
+    assert!(dirty(&c), "node 0 committed for node 1's directory");
+    assert_eq!(syncs(&c), s0);
+    // A directory node 0 changed since its last commit: committed first.
+    c.create(0, b, "new", mode::S_IFREG | 0o644).unwrap();
+    c.op(0, |x| x.repair_meta(down, b, b + 1, 1)).unwrap();
+    assert_eq!(syncs(&c), s0 + 1);
+    assert!(
+        !dirty(&c),
+        "node 0 repaired its own dirty directory uncommitted"
+    );
+    let mut from = Some(0);
+    while let Some(f) = from {
+        from = c.op(0, |x| x.repair_meta(down, f, u64::MAX, 1)).unwrap().1;
+    }
+    for i in 0..2 {
+        let f = c.nodes[i].as_mut().unwrap();
+        f.set_down_disks(Default::default());
+        f.set_recovering_disks(Default::default());
+    }
+    c.op(0, |x| x.repair_gen(down, true)).unwrap();
+    for i in 0..2 {
+        c.op(i, |x| x.sync()).unwrap();
+    }
+    for d in [a, b] {
+        assert_copies_agree(&mut c, d);
+    }
+    assert_eq!(c.names(0, a).len(), n / 2);
+    assert_eq!(c.names(0, b).len(), n / 2 + 1);
+    assert!(c.names(0, u).contains("u0"));
+}
+
 /// A repair of an inode with many metadata blocks (the inode file, a big
 /// directory) goes in windows of `REPAIR_WINDOW` blocks, one step each
 /// (§18.2: a step that repaired the whole inode file held the mount past
