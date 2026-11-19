@@ -1996,11 +1996,15 @@ panic_step() {
 	log "PASS: an internal error stopped Tessera on $last only; the cluster recovered it"
 }
 
-# Run a test script with boto3 on VM $1 (uv from the distribution).
+# Run a test script with boto3 on VM $1: through uv where the VM has it,
+# else in a virtualenv (the VMs' package databases go stale, so uv isn't
+# installed from them: a database refresh alone would be a partial
+# upgrade).
 s3_py() {
 	local v=$1
 	shift
-	vm "$v" "cd /root && env -u http_proxy -u https_proxy NO_PROXY='*' $S3ENV uv run -q --with 'boto3[crt]' $*"
+	vm "$v" "cd /root && if command -v uv >/dev/null; then py=\"uv run -q --with boto3[crt]\"; else py=/root/.s3venv/bin/python; fi
+		env -u http_proxy -u https_proxy NO_PROXY='*' $S3ENV \$py $*"
 }
 
 # HTTP status of a GET of $2 from VM $1 (000: no connection).
@@ -2029,7 +2033,8 @@ s3_step() {
 	local v m=/mnt/fs3 keys ak sk ak2 sk2 eps="" e f ip0 ip1 ip2 last=${VMS[-1]}
 	fs3_up ${#VMS[@]}
 	for v in "${VMS[@]}"; do
-		vm "$v" "command -v uv >/dev/null || pacman -S --needed --noconfirm uv >/dev/null"
+		vm "$v" "command -v uv >/dev/null || [ -x /root/.s3venv/bin/python ] ||
+			{ python3 -m venv /root/.s3venv && /root/.s3venv/bin/pip install -q 'boto3[crt]'; }"
 		for f in s3check.py s3fail.py tlsproxy.py; do
 			ssh "$HOST" "incus file push -q /dev/stdin $v/root/$f" <"$ROOT/tests/vm/$f"
 		done
