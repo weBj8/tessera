@@ -1,0 +1,20 @@
+[Unit]
+Description=Tessera S3 gateway (serves S3 on the nodes the configuration names S3 nodes)
+Documentation=https://forgejo.wolf109909.top/webj8/tessera/src/branch/master/docs/tessera-operations-guide.md
+After=tesserad.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Options (tess-s3d --help), e.g. serving only to a local TLS proxy:
+#   TESS_S3D_OPTS=--addr 127.0.0.1
+EnvironmentFile=-/etc/default/tess-s3d
+# Runs as root: each request's file operations take its account's uid
+# and gids (§18a.7).
+ExecStart=/usr/local/bin/tess-s3d $TESS_S3D_OPTS
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -19,6 +19,8 @@ changes, then the code.
 | `tesserad` | core, format, proto, raft, cli | The daemon (library + binary): `daemon` (event loop, Raft, module pushes, jobs), `store` (durable Raft state), `config` (the configuration document and its checks), `genl` (generic netlink to the module), `metrics`, `key`, `api`/`proto` (the `tess` socket and the admin protocol). |
 | `tess-cli` | core, format, proto, tesserad | `tess`. Talks to the local `tesserad`; mount-local commands talk to the module through genetlink or ioctls on the mount. |
 | `tess-tools` | core, format | Offline tools over block devices or image files (`label`, `mkfs`, `dump`, `fsck`). Run the same `tess-core` code as the module, with user-space I/O. |
+| `tess-s3` | format | The S3 protocol without I/O (§18a): routing, Signature Versions 4 and 2, `aws-chunked` bodies, checksums, keys, the `user.s3` attribute record, listing in S3 order over a directory tree, XML, conditions and ranges. |
+| `tess-s3d` | s3, tesserad | The S3 gateway: HTTP (hyper over tokio), the configuration it follows, file operations as the request's account (`ident`, per-thread uid and gids), the operations (`ops`). |
 
 `kernel/` is the module's C code: `main.c` (module init, global state),
 `net/` (kernel TCP sockets, RPC calls), `ctl/genl.c` (genetlink commands from
@@ -109,6 +111,8 @@ module or a network.
 | `tess-core/tests/fs.rs` | The file system on in-memory disks: every operation, crashes and journal replay, truncate and allocation edge cases, fsck, quotas, pools, jobs, snapshots |
 | `tess-core/tests/shared.rs` | Several nodes sharing one file system through a simulated token server: coherence of cached metadata, quotas across nodes, snapshots seen by other nodes, and a randomized namespace test with crashes checked against a model |
 | `tess-core/tests/tokmodel.rs` | Token protocol randomized model test: concurrent acquires, late grants, overlapping revokes, failing revokes and range keys |
+| `tess-s3` (unit tests) | Signature Versions 4 and 2 against AWS's published examples (presigned URLs and signed chunks included), the listing walk against S3's semantics on random trees, XML, checksums against the CRC catalogue's check values |
+| `tess-s3d/tests/e2e.rs` | The gateway against a temporary directory: objects as files, listing, multipart, pruning, authentication, keys that try to leave the bucket |
 
 `tess-core`'s in-memory disks (`Disks`) run the same code the module runs,
 including `FsError::Need` retries after cache misses and token waits, so most
@@ -118,6 +122,20 @@ a test that fails without it.
 For mutation testing (breaking the code on purpose to see a test catch it),
 copy the file to `/tmp` and back. `git checkout FILE` would also drop every
 uncommitted change to it.
+
+The S3 checks also run against a gateway on this machine, which serves a
+scratch directory as any user (`--any-fs`; identities are switched only when
+it runs as root):
+
+```sh
+cargo build -p tess-s3d
+target/debug/tess-s3d --config /tmp/s3/cluster.toml --node local --any-fs &
+uv run --with 'boto3[crt]' tests/vm/s3check.py --access AK --secret SK --bucket bkt1 \
+    --posix /tmp/s3/bkt1 http://127.0.0.1:6001
+```
+
+with a `cluster.toml` at feature level 6 naming the node `local` an S3 node
+and an account whose uid is yours (`tess-s3d/tests/e2e.rs` writes one).
 
 ## Fuzzing
 
@@ -168,6 +186,7 @@ from the host's disks first, which an SSD does not.
 | `copies` | Block copies: a disk stopped while written and repaired, another lost, copy counts changed (data and metadata), a disk failing with I/O errors, a disk removed with `--force`, the replica compare finds and repairs a corrupted copy |
 | `pools` | Placement and migration rules, migration under concurrent appends, add-disk, restripe, remove-disk while mounted |
 | `upgrade` | Rolling restart of every node under load, `tess upgrade commit` |
+| `s3` | Every VM an S3 node over fs3: `tests/vm/s3check.py` (boto3, run with uv) through every node and through a TLS proxy (`tests/vm/tlsproxy.py`: boto3 then sends `aws-chunked` bodies), POSIX and S3 both ways, a second account refused, objects owned by the account, node removal, an unmounted node's 503, a multipart upload finished elsewhere after a gateway is killed (`tests/vm/s3fail.py`) |
 | `chaos` | Power cuts, network partitions, daemon kills and VM pauses under load; checks every fsync-confirmed file after each round, after a clean remount, and with `fsck` |
 | `pjdfstest` | The pjdfstest POSIX compliance suite on the cluster file system (below) |
 | `xfstests` | xfstests on the first VM (below) |

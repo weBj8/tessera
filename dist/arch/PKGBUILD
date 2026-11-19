@@ -17,25 +17,29 @@ options=(!lto !debug)
 
 build() {
 	cd "tessera-$pkgver"
-	cargo build --release --offline --locked -p tess-cli -p tesserad -p tess-tools
+	cargo build --release --offline --locked -p tess-cli -p tesserad -p tess-tools -p tess-s3d
 }
 
 check() {
 	cd "tessera-$pkgver"
-	cargo test --release --offline --locked -p tess-format -p tess-proto --quiet
+	cargo test --release --offline --locked -p tess-format -p tess-proto -p tess-s3 --quiet
 }
 
 package_tessera() {
-	pkgdesc="Tessera cluster file system: daemon, administration commands, systemd unit"
+	pkgdesc="Tessera cluster file system: daemon, administration commands, S3 gateway, systemd units"
 	depends=(glibc gcc-libs tessera-dkms)
-	backup=(etc/default/tesserad)
+	backup=(etc/default/tesserad etc/default/tess-s3d)
 	cd "tessera-$pkgver"
 	install -Dm755 target/release/tess "$pkgdir/usr/bin/tess"
 	install -Dm755 target/release/tesserad "$pkgdir/usr/bin/tesserad"
 	install -Dm755 target/release/tess-tools "$pkgdir/usr/bin/tess-tools"
+	install -Dm755 target/release/tess-s3d "$pkgdir/usr/bin/tess-s3d"
 	sed 's|/usr/local/bin/tesserad|/usr/bin/tesserad|' dist/tesserad.service |
 		install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/system/tesserad.service"
+	sed 's|/usr/local/bin/tess-s3d|/usr/bin/tess-s3d|' dist/tess-s3d.service |
+		install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/system/tess-s3d.service"
 	install -Dm644 dist/tesserad.default "$pkgdir/etc/default/tesserad"
+	install -Dm644 dist/tess-s3d.default "$pkgdir/etc/default/tess-s3d"
 	install -Dm644 dist/tessera.modules-load "$pkgdir/usr/lib/modules-load.d/tessera.conf"
 	install -d "$pkgdir/usr/share/doc/tessera"
 	install -m644 README.md REVISION docs/*.md "$pkgdir/usr/share/doc/tessera/"

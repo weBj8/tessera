@@ -164,10 +164,11 @@ deploy() {
 	log "building on $BUILD_VM"
 	ssh "$HOST" incus file push -q /tmp/tessera-src.tgz "$BUILD_VM/root/tessera-src.tgz"
 	vm "$BUILD_VM" "set -e; rm -rf $SRC; mkdir -p $SRC; tar -C $SRC -xzf /root/tessera-src.tgz
-		cd $SRC && cargo build --release --quiet -p tess-cli -p tesserad -p tess-tools
+		cd $SRC && cargo build --release --quiet -p tess-cli -p tesserad -p tess-tools -p tess-s3d
 		make -s -C kernel
 		mkdir -p /root/dist && cp kernel/tessera.ko target/release/tess target/release/tesserad \
-			target/release/tess-tools dist/tesserad.service dist/tesserad.openrc dist/install.sh /root/dist/
+			target/release/tess-tools target/release/tess-s3d dist/tesserad.service dist/tesserad.openrc \
+			dist/tess-s3d.service dist/tess-s3d.openrc dist/install.sh /root/dist/
 		tar -C /root/dist -czf /root/dist.tgz ."
 	ssh "$HOST" "incus file pull -q $BUILD_VM/root/dist.tgz /tmp/tessera-dist.tgz"
 	for v in "${VMS[@]}"; do
@@ -291,6 +292,7 @@ down() {
 	for v in "${VMS[@]}"; do
 		timeout 120 ssh -o BatchMode=yes "$HOST" incus exec "$v" -- bash -c "$(printf '%q' "
 			pkill -KILL -f '$CHAOS_PROCS|[f]sx'
+			systemctl stop tess-s3d tlsproxy 2>/dev/null
 			for m in \$(awk '\$3 == \"tessera\" {print \$2}' /proc/mounts); do timeout 60 umount \$m; done; true")" || true
 	done
 	for v in "${VMS[@]}"; do
@@ -1994,6 +1996,106 @@ panic_step() {
 	log "PASS: an internal error stopped Tessera on $last only; the cluster recovered it"
 }
 
+# Run a test script with boto3 on VM $1 (uv from the distribution).
+s3_py() {
+	local v=$1
+	shift
+	vm "$v" "cd /root && env -u http_proxy -u https_proxy NO_PROXY='*' $S3ENV uv run -q --with 'boto3[crt]' $*"
+}
+
+# HTTP status of a GET of $2 from VM $1 (000: no connection).
+http_code() {
+	vm "$1" "curl -s --noproxy '*' -o /dev/null -m 5 -w '%{http_code}' $2 || true"
+}
+
+# Wait until GET $2 from VM $1 answers $3 (30 s).
+wait_code() {
+	local t=$((SECONDS + 30)) c
+	while c=$(http_code "$1" "$2"); [ "$c" != "$3" ]; do
+		[ $SECONDS -lt $t ] || { log "FAIL: $2 answers $c, not $3"; return 1; }
+		sleep 1
+	done
+}
+
+# The S3 gateway (§18a): every VM an S3 node over fs3. The boto3 checks
+# (tests/vm/s3check.py) written through one node and read, listed and
+# completed through the others, files and objects both ways, a second
+# account refused, a bucket made and removed through S3; again through
+# a TLS proxy, so boto3 sends aws-chunked bodies with trailing checksums;
+# objects owned by the account; a node removed from the S3 nodes stops
+# serving, a node without the file system answers 503; a multipart
+# upload goes on through another node after one's tess-s3d is killed.
+s3_step() {
+	local v m=/mnt/fs3 keys ak sk ak2 sk2 eps="" e f ip0 ip1 ip2 last=${VMS[-1]}
+	fs3_up ${#VMS[@]}
+	for v in "${VMS[@]}"; do
+		vm "$v" "command -v uv >/dev/null || pacman -S --needed --noconfirm uv >/dev/null"
+		for f in s3check.py s3fail.py tlsproxy.py; do
+			ssh "$HOST" "incus file push -q /dev/stdin $v/root/$f" <"$ROOT/tests/vm/$f"
+		done
+		vm "$v" "systemctl restart tess-s3d"
+		eps="$eps http://$(vm_ip "$v"):6001"
+	done
+	ip0=$(vm_ip "${VMS[0]}")
+	ip1=$(vm_ip "${VMS[1]}")
+	ip2=$(vm_ip "$last")
+	log "S3: every node an S3 node; accounts alice (uid 4321) and bob (uid 4322)"
+	vm "$BUILD_VM" "tess s3 node add ${VMS[*]}"
+	vm "${VMS[0]}" "mkdir -p $m/s3/bkt1 $m/s3/new && chown 4321:4321 $m/s3/bkt1 $m/s3/new"
+	keys=$(vm "$BUILD_VM" "tess s3 account create alice --uid 4321 --gid 4321 --new-buckets-path $m/s3/new")
+	ak=$(sed -n 's/^access key: //p' <<<"$keys")
+	sk=$(sed -n 's/^secret key: //p' <<<"$keys")
+	keys=$(vm "$BUILD_VM" "tess s3 account create bob --uid 4322 --gid 4322")
+	ak2=$(sed -n 's/^access key: //p' <<<"$keys")
+	sk2=$(sed -n 's/^secret key: //p' <<<"$keys")
+	vm "$BUILD_VM" "tess s3 bucket create bkt1 --account alice --path $m/s3/bkt1"
+	vm "$BUILD_VM" "tess s3 show; tess s3 account list; tess s3 bucket list" >"$LOGS/s3.config"
+	for e in $eps; do
+		wait_code "${VMS[0]}" "$e/" 403
+	done
+	log "S3: boto3 checks, written through ${VMS[0]}, read through the others"
+	s3_py "${VMS[0]}" "s3check.py --access $ak --secret $sk --bucket bkt1 --posix $m/s3/bkt1 --other $ak2:$sk2 --create s3new $eps" >"$LOGS/s3.check" 2>&1 ||
+		{ tail -n 30 "$LOGS/s3.check"; log "FAIL: s3check, see $LOGS/s3.check"; return 1; }
+	tail -n 1 "$LOGS/s3.check"
+	log "S3: through a TLS proxy on $last (aws-chunked bodies with checksum trailers)"
+	vm "$last" "openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost -keyout /root/s3key.pem -out /root/s3cert.pem 2>/dev/null
+		systemctl stop tlsproxy 2>/dev/null; systemctl reset-failed tlsproxy 2>/dev/null
+		systemd-run -q --unit=tlsproxy python3 /root/tlsproxy.py 6443 127.0.0.1:6001 /root/s3cert.pem /root/s3key.pem"
+	sleep 1
+	s3_py "$last" "s3check.py --insecure --prefix tls/ --access $ak --secret $sk --bucket bkt1 --posix $m/s3/bkt1 https://localhost:6443 http://$ip0:6001" >"$LOGS/s3.tls" 2>&1 ||
+		{ tail -n 30 "$LOGS/s3.tls"; log "FAIL: s3check through TLS, see $LOGS/s3.tls"; return 1; }
+	tail -n 1 "$LOGS/s3.tls"
+	vm "$last" "systemctl stop tlsproxy"
+	log "S3: objects belong to the account's uid and gid, on every node"
+	vm "${VMS[0]}" "curl -sf --noproxy '*' --aws-sigv4 aws:amz:us-east-1:s3 --user $ak:$sk -T /etc/hostname http://$ip0:6001/bkt1/owned/by/alice"
+	[ "$(vm "$last" "stat -c %u:%g $m/s3/bkt1/owned/by/alice $m/s3/bkt1/owned" | sort -u)" = 4321:4321 ]
+	log "S3: a node removed from the S3 nodes stops serving; added back, serves again"
+	vm "$BUILD_VM" "tess s3 node remove ${VMS[1]}"
+	wait_code "${VMS[0]}" "http://$ip1:6001/" 000
+	vm "$BUILD_VM" "tess s3 node add ${VMS[1]}"
+	wait_code "${VMS[0]}" "http://$ip1:6001/" 403
+	log "S3: a node without the file system mounted answers 503"
+	vm "$last" "umount $m"
+	[ "$(vm "${VMS[0]}" "curl -s --noproxy '*' -o /dev/null -w '%{http_code}' --aws-sigv4 aws:amz:us-east-1:s3 --user $ak:$sk http://$ip2:6001/bkt1/owned/by/alice")" = 503 ]
+	vm "$last" "tess fs mount fs3 $m"
+	log "S3: a multipart upload through ${VMS[0]}; ${VMS[1]}'s tess-s3d killed during a part; finished through $last"
+	S3ENV="S3_ACCESS=$ak S3_SECRET=$sk S3_BUCKET=bkt1"
+	s3_py "${VMS[0]}" "s3fail.py start http://$ip0:6001 /root/s3fail.json"
+	s3_py "${VMS[0]}" "s3fail.py part http://$ip1:6001 /root/s3fail.json" &
+	sleep 1.5
+	vm "${VMS[1]}" "systemctl kill -s KILL tess-s3d"
+	wait
+	s3_py "${VMS[0]}" "s3fail.py finish http://$ip2:6001 /root/s3fail.json"
+	S3ENV=
+	# Restarted by its unit; nothing of the killed requests is visible.
+	wait_code "${VMS[0]}" "http://$ip1:6001/" 403
+	[ -z "$(vm "${VMS[1]}" "find $m/s3 -name '.tess-s3.tmp*'")" ]
+	vm "${VMS[0]}" "curl -s --noproxy '*' localhost:9274/metrics" >"$LOGS/s3.metrics"
+	grep -q '^tessera_s3_requests_total{op="PutObject",status="200"} [1-9]' "$LOGS/s3.metrics"
+	log "PASS: S3 gateway on ${#VMS[@]} nodes: boto3 checks through every node and through TLS, POSIX both ways, accounts, node changes, a killed gateway"
+}
+S3ENV=
+
 mkdir -p "$LOGS"
 case ${1:-all} in
 deploy) deploy ;;
@@ -2013,6 +2115,7 @@ stress) stress ;;
 upgrade) upgrade ;;
 pools) pools ;;
 copies) copies ;;
+s3) s3_step ;;
 pjdfstest) pjdfstest ;;
 xfstests) xfstests ;;
 down) down ;;
@@ -2020,12 +2123,12 @@ logs) logs ;;
 all)
 	# Each step in its own shell: `set -e` is off inside functions run as
 	# part of an && list, so a failed check would not stop it.
-	for step in deploy up check single cluster stress failover panic copies pools upgrade chaos; do
+	for step in deploy up check single cluster stress failover panic copies pools upgrade s3 chaos; do
 		"$0" "$step" || { log "FAIL: step $step"; exit 1; }
 	done
 	;;
 *)
-	echo "usage: $0 {deploy|package|restart|up|check|single|cluster|stress|failover|panic|copies|pools|upgrade|chaos|pjdfstest|xfstests|down|logs|all}" >&2
+	echo "usage: $0 {deploy|package|restart|up|check|single|cluster|stress|failover|panic|copies|pools|upgrade|s3|chaos|pjdfstest|xfstests|down|logs|all}" >&2
 	exit 2
 	;;
 esac

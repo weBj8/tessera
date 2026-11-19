@@ -10,7 +10,7 @@ is no metadata server. Blocks are replicated over failure groups.
 
 | Document | For |
 | --- | --- |
-| [docs/tessera-operations-guide.md](docs/tessera-operations-guide.md) | Operations guide: installing, the cluster and its nodes, disks, file systems, replication, pools and policy, quotas, filesets, snapshots, maintenance, failures, upgrades |
+| [docs/tessera-operations-guide.md](docs/tessera-operations-guide.md) | Operations guide: installing, the cluster and its nodes, disks, file systems, replication, pools and policy, quotas, filesets, S3, snapshots, maintenance, failures, upgrades |
 | [docs/configuration.md](docs/configuration.md) | The cluster configuration document, every parameter, `tesserad`'s options, ports and files |
 | [docs/development.md](docs/development.md) | Building, testing (unit tests, VM harness, pjdfstest, xfstests), conventions and pitfalls for contributors |
 | [docs/benchmarks.md](docs/benchmarks.md) | Benchmark results: tessera against XFS and CephFS on the test VMs, and what limits them |
@@ -40,6 +40,8 @@ rounds, the pjdfstest POSIX compliance suite):
   migration rules; adding, removing and restriping disks while mounted, as
   parallel jobs;
 - user, group and fileset quotas; dependent filesets; global snapshots;
+- an S3 gateway on chosen nodes (as GPFS CES S3): buckets are directories,
+  objects are files, accounts are user IDs;
 - offline `fsck`, Prometheus metrics, rolling upgrades with feature levels.
 
 What 1.0 leaves out of GPFS (RDMA, shared LUNs, encryption, independent
@@ -58,6 +60,8 @@ filesets, …) is listed in the architecture's non-goals (§2).
 | `crates/tesserad` | The node daemon: configuration store, membership, failure detection, jobs, metrics, module control over generic netlink |
 | `crates/tess-cli` | `tess`, the administration CLI |
 | `crates/tess-tools` | `tess-tools`: offline disk tools (labels, `mkfs`, `dump`, `fsck`) in user space |
+| `crates/tess-s3` | The S3 protocol (requests, signatures, listing order, XML) without I/O |
+| `crates/tess-s3d` | `tess-s3d`, the S3 gateway |
 | `kernel/` | `tessera.ko`: C glue for the VFS, block layer, TCP and generic netlink, linked with `tess-kabi` |
 | `dist/` | Packaging: `package.sh` (release source tarball), `arch/PKGBUILD` (packages, module by DKMS), the systemd unit and OpenRC service; `install.sh` for development builds |
 | `tests/vm/` | VM cluster harness and its helpers, xfstests support |
@@ -69,8 +73,9 @@ filesets, …) is listed in the architecture's non-goals (§2).
 | --- | --- |
 | `tessera.ko` | The file system: `mount -t tessera NAME DIR` (after `tess fs prepare NAME`) or `tess fs mount NAME DIR` |
 | `tesserad` | The per-node daemon (systemd or OpenRC service `tesserad`). Runs this node's member of the configuration store, serves `tess` on `/run/tessera/tesserad.sock`, keeps the module's view of the cluster up to date, serves metrics on port 9273 |
-| `tess` | `cluster` (`create`, `key`, `join-key`, `show`, `status`, `set`), `node` (`add`, `remove`, `list`, `status`), `nsd` (`create`, `list`, `stop`, `start`), `fs` (`create`, `delete`, `list`, `mount`, `prepare`, `add-disk`, `remove-disk`, `set-copies`, `set-read-replica`, `set-write-cache`, `restripe`, `migrate`, `scrub`, `fsck`), `quota`, `pool`, `file` (`pool`, `migrate`, `copies`, `set-copies`), `policy`, `fileset`, `snapshot`, `job`, `upgrade`, `metrics` |
+| `tess` | `cluster` (`create`, `key`, `join-key`, `show`, `status`, `set`), `node` (`add`, `remove`, `list`, `status`), `nsd` (`create`, `list`, `stop`, `start`), `fs` (`create`, `delete`, `list`, `mount`, `prepare`, `add-disk`, `remove-disk`, `set-copies`, `set-read-replica`, `set-write-cache`, `restripe`, `migrate`, `scrub`, `fsck`), `quota`, `pool`, `file` (`pool`, `migrate`, `copies`, `set-copies`), `policy`, `fileset`, `snapshot`, `job`, `upgrade`, `metrics`, `s3` (`node`, `set`, `show`, `account`, `bucket`) |
 | `tess-tools` | `label`, `show-label`, `mkfs`, `dump`, `fsck`, `quota`: work on disks or images directly, without the module |
+| `tess-s3d` | The S3 gateway (service `tess-s3d`): serves buckets that are directories and objects that are files of the mounted file systems on the nodes named S3 nodes, as GPFS CES S3 does |
 
 ## Build
 
@@ -98,8 +103,9 @@ pacman -U tessera-*.pkg.tar.zst && systemctl enable --now tesserad
 ```
 
 For development builds, including OpenRC nodes, run from a directory with
-`tessera.ko`, `tess`, `tesserad`, `tess-tools`, `tesserad.service`,
-`tesserad.openrc` and `install.sh`:
+`tessera.ko`, `tess`, `tesserad`, `tess-tools`, `tess-s3d`, their
+services (`tesserad.service`, `tess-s3d.service`, `tesserad.openrc`,
+`tess-s3d.openrc`) and `install.sh`:
 
 ```sh
 ./install.sh

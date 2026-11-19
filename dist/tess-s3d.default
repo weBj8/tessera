@@ -1,0 +1,4 @@
+# Options for tess-s3d (tess-s3d --help), read by tess-s3d.service.
+# For example serving only to a TLS proxy on this node:
+#   TESS_S3D_OPTS=--addr 127.0.0.1
+TESS_S3D_OPTS=

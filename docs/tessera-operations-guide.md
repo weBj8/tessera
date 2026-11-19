@@ -64,8 +64,9 @@ method or the other on a node, not both.
 
 Without packages (development builds), build the programs and the module
 ([development.md](development.md)), put
-`tessera.ko`, `tess`, `tesserad`, `tess-tools`, `dist/tesserad.service`,
-`dist/tesserad.openrc` and `dist/install.sh` in one directory on every node,
+`tessera.ko`, `tess`, `tesserad`, `tess-tools`, `tess-s3d`,
+`dist/tesserad.service`, `dist/tess-s3d.service`, `dist/tesserad.openrc`,
+`dist/tess-s3d.openrc` and `dist/install.sh` in one directory on every node,
 and run as root:
 
 ```sh
@@ -395,6 +396,100 @@ file system's token server node; `F_GETLK` reports a holder on another node
 with its pid negated. A node that fails loses its locks once its journal is
 recovered. Waiters retry every 20 ms rather than queueing.
 
+## 9a. S3
+
+Nodes named S3 nodes serve S3 (§18a), as GPFS CES protocol nodes do with
+S3 enabled: a bucket is a directory of a mounted Tessera file system, an
+object is a file in it, and an account is a user and group ID. Files
+written through POSIX are objects, and objects are files; the file system
+checks every S3 request against the account's uid and gids.
+
+The cluster must run at feature level 6 (`tess upgrade status`; a cluster
+created with this build does). Enable `tess-s3d` on the nodes that will
+serve S3 (it idles on nodes that are not S3 nodes), then name them:
+
+```sh
+systemctl enable --now tess-s3d            # on each S3 node (OpenRC: rc-update add tess-s3d default)
+tess s3 node add node1 node2 node3         # GPFS mmchnode --ces-enable
+tess s3 set --port 6001 --domain s3.example.com   # optional: virtual-hosted-style requests
+```
+
+Accounts and buckets (GPFS `mms3 account`, `mms3 bucket`):
+
+```sh
+tess s3 account create alice --uid 1000 --gid 1000 --new-buckets-path /mnt/fs1/s3
+# prints the access key and secret key, once
+mkdir /mnt/fs1/projects/data && chown 1000:1000 /mnt/fs1/projects/data
+tess s3 bucket create data --account alice --path /mnt/fs1/projects/data
+tess s3 account list; tess s3 bucket list
+tess s3 account update alice --add-key      # a second key while clients move to it
+tess s3 account update alice --remove-key AKOLD...
+```
+
+An account uses only its own buckets. With `--new-buckets-path`, its
+CreateBucket makes `PATH/NAME` (owned by the account) and its DeleteBucket
+of an empty bucket removes that directory; `tess s3 bucket delete` only
+forgets a bucket, its directory and files stay. Buckets of the same file
+system can't nest. Files and directories the gateway makes are owned by the
+account, with modes 0644 and 0755.
+
+Clients use path-style or virtual-hosted-style requests and Signature
+Version 4 (or 2):
+
+```sh
+export AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=…
+aws --endpoint-url https://s3.example.com s3 cp big.iso s3://data/isos/
+```
+
+`tess-s3d` speaks plain HTTP. Put a TLS proxy in front, which can also
+spread clients over the S3 nodes; it must pass requests through unchanged
+(the `Host` header and bodies are signed). An example with haproxy, which
+counts a node up while it answers anonymous requests with 403:
+
+```
+frontend s3
+    bind :443 ssl crt /etc/haproxy/s3.pem
+    mode http
+    timeout client 10m
+    default_backend tess_s3
+backend tess_s3
+    mode http
+    balance roundrobin
+    timeout server 10m
+    option httpchk GET /
+    http-check expect status 403
+    server node1 10.0.0.1:6001 check
+    server node2 10.0.0.2:6001 check
+    server node3 10.0.0.3:6001 check
+```
+
+Bind `tess-s3d` where only the proxy reaches it
+(`TESS_S3D_OPTS=--addr 127.0.0.1` in `/etc/default/tess-s3d` with a proxy on
+each node). With nginx, set `proxy_set_header Host $host`,
+`client_max_body_size 0` and `proxy_request_buffering off`.
+
+What to expect:
+
+- A key can't be both an object and a directory of other keys: with `a`
+  stored, `a/b` is refused, and the other way round. Keys are at most
+  1,024 bytes, 255 between slashes.
+- An object appears complete or not at all on every node; a successful PUT
+  is on disk.
+- Listing reads and sorts whole directories: spread millions of keys over
+  prefixes rather than one directory.
+- Multipart uploads in progress are under `BUCKET/.tess-s3/uploads/` and
+  stay until completed or aborted; parts can go through any S3 node.
+- Versioning, tagging, bucket policies, lifecycle and server-side
+  encryption are not offered (`501 NotImplemented`).
+- An S3 node that does not have a bucket's file system mounted answers
+  `503` for it: during a node's upgrade, its proxy check keeps passing, so
+  take the node out of the proxy (or `tess s3 node remove` it) first.
+
+`tess-s3d` logs to the journal (`journalctl -u tess-s3d`; OpenRC:
+`/var/log/tess-s3d.log`) and serves its counters on `:9274/metrics`
+(requests and their time by operation and status, bytes in and out,
+requests in flight).
+
 ## 9. Snapshots
 
 ```sh
@@ -611,6 +706,9 @@ Every `tess` command and the IBM Storage Scale command it stands for:
 | `mmsetquota`, `mmrepquota` | `tess quota set`, `report` |
 | `mmchconfig release=LATEST` | `tess upgrade status`, `commit` |
 | `mmperfmon query` | `tess metrics`, `:9273/metrics` |
+| `mmchnode --ces-enable`, `mmces service enable S3` | `tess s3 node add`, `remove`; `tess s3 set` |
+| `mms3 account create`, `list`, `update`, `delete` | `tess s3 account create`, `list`, `update`, `delete` |
+| `mms3 bucket create`, `list`, `delete` | `tess s3 bucket create`, `list`, `delete` |
 
 ### 16.2 Recovery procedures
 

@@ -120,6 +120,48 @@ A node failure stops the survivors' operations that need the failed node's
 tokens for about `failure_ms` plus journal replay. Lower values detect
 failures sooner but risk expelling a node that is only slow.
 
+### `[s3]`, `[[s3.account]]`, `[[s3.bucket]]`
+
+The S3 gateway (§18a; feature level 6), changed with `tess s3`:
+
+```toml
+[s3]
+nodes = ["node1", "node2", "node3"]
+port = 6001
+domains = ["s3.example.com"]
+
+[[s3.account]]
+name = "alice"
+uid = 1000
+gid = 1000
+groups = [1001]
+new_buckets_path = "/mnt/fs1/s3"
+
+[[s3.account.key]]
+access = "Q2W7…"
+secret = "…"
+
+[[s3.bucket]]
+name = "data"
+account = "alice"
+path = "/mnt/fs1/projects/data"
+```
+
+| Key | Set by | Meaning |
+| --- | --- | --- |
+| `s3.nodes` | `tess s3 node add`, `remove` | Nodes whose `tess-s3d` serves S3 |
+| `s3.port` | `tess s3 set --port` | HTTP port of `tess-s3d` (default 6001) |
+| `s3.domains` | `tess s3 set --domain` | Domains of virtual-hosted-style requests (`bucket.DOMAIN`) |
+| `s3.region` | `tess s3 set --region` | Region reported to clients (default `us-east-1`); signatures of any region are accepted |
+| `account.name`, `uid`, `gid`, `groups` | `tess s3 account create`, `update` | The account and the identity its requests run as; uid 0 is refused |
+| `account.new_buckets_path` | `--new-buckets-path` | Where the account's CreateBucket makes directories; empty: it can't create buckets |
+| `account.key` | `create`, `update --add-key`, `--remove-key` | One or two access keys (20-character id, 40-character secret) |
+| `bucket.name`, `account`, `path` | `tess s3 bucket create`, CreateBucket | The bucket, its owner and its directory (absolute; buckets don't nest) |
+| `bucket.created` | CreateBucket | S3 made the directory: DeleteBucket removes it |
+
+The secret keys are why `/etc/tessera/cluster.toml` and the Raft files are
+root's only.
+
 ### `[[job]]`
 
 Admin jobs (`tess fs restripe|migrate|remove-disk`) live in the
@@ -195,6 +237,23 @@ unchanged. After editing, restart with `systemctl restart tesserad` or
 preserves `/var/lib/tessera` and leaves the kernel module loaded. The daemon
 creates its socket's parent directory and removes any stale socket at startup.
 
+## `tess-s3d`
+
+The S3 gateway (`tess-s3d.service`, OpenRC `tess-s3d`), started as root on
+every node that may serve S3; it serves while the configuration names its
+node an S3 node. Options, in `TESS_S3D_OPTS` of `/etc/default/tess-s3d`
+(systemd) or `/etc/conf.d/tess-s3d` (OpenRC):
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--config` | `/etc/tessera/cluster.toml` | The node's copy of the configuration, read again when it changes |
+| `--node` | the host name | This node's name in the configuration |
+| `--addr` | `0.0.0.0` | Address to serve S3 on (`127.0.0.1` behind a TLS proxy on the node) |
+| `--port` | `s3.port` | Port, instead of the configuration's |
+| `--metrics-port` | 9274 | Prometheus endpoint, `0` turns it off |
+| `--metrics-addr` | `0.0.0.0` | Address of the metrics endpoint |
+| `--api-socket` | `/run/tessera/tesserad.sock` | `tesserad`'s socket, for CreateBucket and DeleteBucket |
+
 ## Files on a node
 
 | Path | What |
@@ -210,6 +269,8 @@ creates its socket's parent directory and removes any stale socket at startup.
 | `/etc/default/tesserad` | Optional systemd daemon options (`TESSERAD_OPTS`) |
 | `/etc/conf.d/tesserad` | Optional OpenRC daemon options (`TESSERAD_OPTS`, shell syntax) |
 | `/var/log/tesserad.log`, `/var/log/tesserad.err` | OpenRC daemon stdout and stderr (root-only; arrange rotation with host tools); systemd uses `journalctl -u tesserad` |
+| `/etc/systemd/system/tess-s3d.service`, `/etc/init.d/tess-s3d` | The S3 gateway's service (`install.sh`) |
+| `/etc/default/tess-s3d`, `/etc/conf.d/tess-s3d` | Optional gateway options (`TESS_S3D_OPTS`) |
 
 Deleting `/var/lib/tessera` makes the node forget the cluster: it has to be
 removed (`tess node remove`) and added again.
@@ -221,6 +282,8 @@ removed (`tess node remove`) and added again.
 | 1191 | TCP | modules | Kernel transport: tokens, NSD I/O, recovery. Authenticated with the cluster key, not encrypted |
 | 1192 | TCP | daemons | Configuration store (Raft) and forwarded `tess` requests. Authenticated with the cluster key, not encrypted |
 | 9273 | HTTP | scraper → daemon | `/metrics`, Prometheus text format; a bearer token with `--metrics-token-file`, no TLS |
+| 6001 | HTTP | S3 clients (or their TLS proxy) → `tess-s3d` | S3, signed with the accounts' keys; TLS by a proxy in front (§20.4) |
+| 9274 | HTTP | scraper → `tess-s3d` | `/metrics` of the S3 gateway |
 
 ## Metrics
 
@@ -241,3 +304,11 @@ removed (`tess node remove`) and added again.
 | `tessera_fs_size_bytes`, `tessera_fs_free_bytes` | `fs` | Size and free space |
 | `tessera_nsd_up` | `nsd` | NSD availability from the configuration (`1` up, `0.5` recovering, `0` down) |
 | `tessera_job_chunks_done`, `tessera_job_chunks_total`, `tessera_job_failed` | `fs`, `job` | Progress and failure state (`1` failed) of admin jobs |
+
+`tess-s3d` serves its own series on `:9274/metrics`:
+
+| Series | Labels | Meaning |
+| --- | --- | --- |
+| `tessera_s3_requests_total`, `tessera_s3_request_seconds_total` | `op` (S3 operation), `status` (HTTP status) | Requests answered and the time they took |
+| `tessera_s3_received_bytes_total`, `tessera_s3_sent_bytes_total` | | Request bodies received, object data sent |
+| `tessera_s3_requests_in_flight` | | Requests being answered |

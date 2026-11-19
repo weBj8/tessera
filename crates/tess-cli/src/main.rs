@@ -6,6 +6,8 @@
 //! generic netlink; `nsd create` labels a local disk; `fs create` formats
 //! through the local module.
 
+mod s3;
+
 use std::net::SocketAddrV4;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -74,6 +76,9 @@ enum Cmd {
     /// `MOUNT/.snapshots/NAME`.
     #[command(subcommand)]
     Snapshot(SnapCmd),
+    /// The S3 gateway: nodes, settings, accounts, buckets (§18a).
+    #[command(subcommand)]
+    S3(s3::S3Cmd),
 }
 
 #[derive(Subcommand)]
@@ -636,6 +641,7 @@ type Res = Result<(), Box<dyn std::error::Error>>;
 fn run(cli: Cli) -> Res {
     let api = Client::new(&cli.socket);
     match cli.cmd {
+        Cmd::S3(c) => s3::run(&api, c)?,
         Cmd::Cluster(ClusterCmd::Create {
             name,
             data,

@@ -7,7 +7,7 @@
 #   dist/package.sh [OUTDIR]     -> OUTDIR/tessera-VERSION.tar.gz (target/dist)
 #
 # dist/arch/PKGBUILD builds the packages from it (makepkg): `tessera`
-# (tess, tesserad, tess-tools, the systemd unit) and `tessera-dkms` (the
+# (tess, tesserad, tess-tools, tess-s3d, the systemd units) and `tessera-dkms` (the
 # module, built by DKMS for every installed kernel).
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
