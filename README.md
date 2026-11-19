@@ -39,13 +39,14 @@ rounds, the pjdfstest POSIX compliance suite):
   replica compare (`tess fs scrub`); storage pools with placement and
   migration rules; adding, removing and restriping disks while mounted, as
   parallel jobs;
-- user, group and fileset quotas; dependent filesets; global snapshots;
+- user, group and fileset quotas; dependent and independent filesets;
+  global and fileset snapshots, up to 256 at once;
 - an S3 gateway on chosen nodes (as GPFS CES S3): buckets are directories,
   objects are files, accounts are user IDs;
 - offline `fsck`, Prometheus metrics, rolling upgrades with feature levels.
 
-What 1.0 leaves out of GPFS (RDMA, shared LUNs, encryption, independent
-filesets, …) is listed in the architecture's non-goals (§2).
+What 1.0 leaves out of GPFS (RDMA, shared LUNs, encryption, fileset
+links, …) is listed in the architecture's non-goals (§2).
 
 ## Layout
 
