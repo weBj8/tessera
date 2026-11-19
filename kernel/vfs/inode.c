@@ -723,6 +723,7 @@ static int tess_tmpfile(struct mnt_idmap *idmap, struct inode *dir,
 	}
 	err = tess_acl_init(inode, dflt, acl);
 	dflt = acl = NULL;
+	WRITE_ONCE(TESS_I(inode)->tmpfile, true);
 	/* d_tmpfile drops the link the VFS expects a new inode to have. */
 	set_nlink(inode, 1);
 	d_tmpfile(file, inode);
@@ -923,6 +924,7 @@ static int tess_link(struct dentry *old, struct inode *dir, struct dentry *d)
 			if (r.err)
 				return r.err;
 			tess_inode_set_attr(inode, &r.attr);
+			WRITE_ONCE(TESS_I(inode)->tmpfile, false);
 			ihold(inode);
 			set_dentry_gen(d, TESS_DENTRY_SHIPPED);
 			d_instantiate(d, inode);
@@ -938,6 +940,7 @@ static int tess_link(struct dentry *old, struct inode *dir, struct dentry *d)
 		return err;
 	tess_inode_set_attr(dir, &pa);
 	tess_inode_set_attr(inode, &a);
+	WRITE_ONCE(TESS_I(inode)->tmpfile, false);
 	ihold(inode);
 	set_dentry_gen(d, gen);
 	d_instantiate(d, inode);
@@ -1266,8 +1269,11 @@ static int tess_write_inode_live(struct tess_sb *s, struct inode *inode,
 	int err;
 
 	/* Only a node holding bytes of the file in XW may publish size and
-	 * mtime. */
-	if (!S_ISREG(inode->i_mode) || !inode->i_nlink ||
+	 * mtime; an unlinked file has nobody to see them, but an O_TMPFILE
+	 * file not named yet may be linked after this (its fsync wrote them:
+	 * skipped, they were lost, and the inode left clean). */
+	if (!S_ISREG(inode->i_mode) ||
+	    (!inode->i_nlink && !READ_ONCE(TESS_I(inode)->tmpfile)) ||
 	    !READ_ONCE(TESS_I(inode)->size_valid))
 		return 0;
 	/* Its metanode mapped its blocks (§9.9): it publishes them there,

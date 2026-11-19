@@ -2218,7 +2218,8 @@ int tess_fsync(struct file *file, loff_t start, loff_t end,
 	 * lost them. */
 	meta = READ_ONCE(ti->fmeta);
 	if (meta && READ_ONCE(s->file_ship) && S_ISREG(inode->i_mode) &&
-	    inode->i_nlink && READ_ONCE(ti->size_valid)) {
+	    (inode->i_nlink || READ_ONCE(ti->tmpfile)) &&
+	    READ_ONCE(ti->size_valid)) {
 		struct tess_attr a;
 
 		if (need_flush) {

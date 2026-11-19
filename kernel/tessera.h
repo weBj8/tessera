@@ -454,6 +454,10 @@ struct tess_inode {
 	/* The metanode that unlinked it frees it (§9.8): evict leaves it.
 	 * Set with tess_mark_freed(), cleared by an open (tess_file_open). */
 	bool freed;
+	/* An O_TMPFILE file linkat(2) has not named yet: link count 0, but
+	 * its size and times are published as a named file's are, since a
+	 * link may name it after its fsync (and an fsync must keep them). */
+	bool tmpfile;
 	/* The node that mapped this file's last writeback group for it
 	 * (FMAP, §9.9; 0: none): its inode writeback publishes the size
 	 * there (FSIZE) instead of taking the inode record token. */

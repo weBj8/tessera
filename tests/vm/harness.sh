@@ -901,6 +901,13 @@ sys.exit(1)' $m/outside $m/proj/outside && rm $m/outside"
 	[ "$(same tree $m/ns)" = "$(cat "$LOGS/cluster.tree")" ]
 	same cat $m/log >/dev/null
 	dio_check $m
+	log "O_TMPFILE files written, stat-ed, fsynced and linked on ${VMS[0]} are whole on ${VMS[1]}"
+	for v in "${VMS[0]}" "${VMS[1]}"; do
+		ssh "$HOST" "incus file push -q /dev/stdin $v/root/tmpfile.py" <"$ROOT/tests/vm/tmpfile.py"
+	done
+	vm "${VMS[0]}" "python3 /root/tmpfile.py write $m/tmpf"
+	vm "${VMS[1]}" "python3 /root/tmpfile.py check $m/tmpf"
+	vm "${VMS[0]}" "rm -rf $m/tmpf"
 	for v in "${VMS[@]}"; do
 		vm "$v" "df $m; umount $m"
 	done
