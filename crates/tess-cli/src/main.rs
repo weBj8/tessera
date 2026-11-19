@@ -1807,14 +1807,29 @@ fn job_submit(
     kind: u8,
     arg: u32,
 ) -> Result<u64, Box<dyn std::error::Error>> {
-    match api.job(tesserad::proto::JobCmd::Submit {
+    let before = api.require()?.jobs.iter().map(|j| j.id).max().unwrap_or(0);
+    let r = match api.job(tesserad::proto::JobCmd::Submit {
         fs: tess_proto::wire::Bytes(fs.as_bytes().to_vec()),
         kind,
         arg,
-    })? {
-        tesserad::proto::Response::JobOk { id } => Ok(id),
-        r => Err(format!("unexpected reply {r:?}").into()),
+    }) {
+        Ok(tesserad::proto::Response::JobOk { id }) => return Ok(id),
+        Ok(r) => Err(format!("unexpected reply {r:?}").into()),
+        Err(e) => Err(e),
+    };
+    // A submission answered "retry" may have gone in: its resend then met
+    // its own job running and was refused (copies step: "a job is already
+    // running", the job ran). A job of this kind on this file system made
+    // since is this one.
+    if let Ok(c) = api.require()
+        && let Some(j) = c
+            .jobs
+            .iter()
+            .find(|j| j.id > before && j.fs == fs && j.kind == kind && j.arg == arg)
+    {
+        return Ok(j.id);
     }
+    r
 }
 
 /// Wait for job `id` to end, printing progress; an error unless done.
