@@ -45,6 +45,7 @@ errors! {
     invalid_digest "InvalidDigest" 400 "The Content-MD5 or checksum you specified is not valid.";
     invalid_part "InvalidPart" 400 "One or more of the specified parts could not be found.";
     invalid_part_order "InvalidPartOrder" 400 "The list of parts was not in ascending order.";
+    invalid_part_number "InvalidPartNumber" 416 "The requested partnumber is not satisfiable";
     invalid_range "InvalidRange" 416 "The requested range is not satisfiable";
     key_too_long "KeyTooLongError" 400 "Your key is too long";
     malformed_xml "MalformedXML" 400 "The XML you provided was not well-formed or did not validate against our published schema.";

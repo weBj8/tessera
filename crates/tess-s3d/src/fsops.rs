@@ -423,10 +423,17 @@ pub struct Tree<'a> {
 
 impl list::Tree for Tree<'_> {
     fn entries(&mut self, dir: &str) -> Option<Arc<Vec<Entry>>> {
+        // A directory of keys has no empty segment (a prefix like `/` or
+        // `a//` names none).
+        if dir.starts_with('/') || dir.contains("//") {
+            return None;
+        }
         let path = dir.trim_end_matches('/');
         let fd = match self.bucket.open(path, OFlags::RDONLY | OFlags::DIRECTORY) {
             Ok(fd) => fd,
-            Err(Errno::NOENT | Errno::NOTDIR) => return None,
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::XDEV | Errno::LOOP | Errno::NAMETOOLONG) => {
+                return None;
+            }
             Err(e) => {
                 self.error.get_or_insert(e);
                 return None;
@@ -442,6 +449,9 @@ impl list::Tree for Tree<'_> {
     }
 
     fn is_dir_object(&mut self, dir: &str) -> bool {
+        if dir.starts_with('/') || dir.contains("//") {
+            return false;
+        }
         let path = dir.trim_end_matches('/');
         self.bucket
             .open(path, OFlags::RDONLY | OFlags::DIRECTORY)

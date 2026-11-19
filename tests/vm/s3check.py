@@ -308,6 +308,19 @@ def main():
     g = w.get_object(Bucket=B, Key=P + "mp")
     check("multipart data and metadata", g["Body"].read() == whole and g["Metadata"] == {"m": "p"})
     check("upload gone", code_of(lambda: r.list_parts(Bucket=B, Key=P + "mp", UploadId=uid)) == "NoSuchUpload")
+    again = r.complete_multipart_upload(
+        Bucket=B,
+        Key=P + "mp",
+        UploadId=uid,
+        MultipartUpload={"Parts": [{"PartNumber": i + 1, "ETag": e} for i, e in enumerate(etags)]},
+    )
+    check("a retried complete gets the same answer", again["ETag"] == done["ETag"], again["ETag"])
+    g = r.get_object(Bucket=B, Key=P + "mp", PartNumber=2)
+    check(
+        "read one part",
+        g["Body"].read() == parts_data[1] and g["PartsCount"] == 3,
+        str(g.get("ContentRange")),
+    )
     up2 = w.create_multipart_upload(Bucket=B, Key=P + "aborted")["UploadId"]
     w.upload_part(Bucket=B, Key=P + "aborted", UploadId=up2, PartNumber=1, Body=b"x")
     r.abort_multipart_upload(Bucket=B, Key=P + "aborted", UploadId=up2)
@@ -406,7 +419,17 @@ def main():
         w.create_bucket(Bucket=nb)
         check("create bucket", nb in [b["Name"] for b in w.list_buckets()["Buckets"]])
         eventually("new bucket on every node", lambda: all(nb in [b["Name"] for b in c.list_buckets()["Buckets"]] for c in cs))
-        check("create again", code_of(lambda: w.create_bucket(Bucket=nb)) in ("BucketAlreadyOwnedByYou", "BucketAlreadyExists"))
+        # us-east-1: creating one's own bucket again succeeds.
+        check("create again", code_of(lambda: w.create_bucket(Bucket=nb)) in (None, "BucketAlreadyOwnedByYou"))
+        names = []
+        kw = {}
+        while True:
+            x = w.list_buckets(MaxBuckets=1, **kw)
+            names += [b["Name"] for b in x["Buckets"]]
+            if "ContinuationToken" not in x:
+                break
+            kw = {"ContinuationToken": x["ContinuationToken"]}
+        check("list buckets in pages", names == sorted(b["Name"] for b in w.list_buckets()["Buckets"]), str(names))
         w.put_object(Bucket=nb, Key="k", Body=b"v")
         check("new bucket works", r.get_object(Bucket=nb, Key="k")["Body"].read() == b"v")
         check("delete non-empty bucket refused", code_of(lambda: w.delete_bucket(Bucket=nb)) == "BucketNotEmpty")

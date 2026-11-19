@@ -118,14 +118,39 @@ fn open_bucket(path: &str, any_fs: bool) -> Result<Bucket, S3Error> {
 // ---------------------------------------------------------------- buckets
 
 async fn list_buckets(c: &Ctx) -> Result<Res, S3Error> {
-    let mine: Vec<(String, String)> = c
+    let prefix = c.q("prefix").unwrap_or("").to_owned();
+    let after = match c.q("continuation-token") {
+        Some(t) => String::from_utf8(
+            tess_s3::b64::decode(t)
+                .ok_or_else(|| S3Error::invalid_argument("the continuation token is not valid"))?,
+        )
+        .map_err(|_| S3Error::invalid_argument("the continuation token is not valid"))?,
+        None => String::new(),
+    };
+    let max = match c.q("max-buckets") {
+        None => usize::MAX,
+        Some(m) => m
+            .parse::<usize>()
+            .ok()
+            .filter(|m| (1..=10_000).contains(m))
+            .ok_or_else(|| S3Error::invalid_argument("max-buckets must be 1 to 10000"))?,
+    };
+    let mut mine: Vec<(String, String)> = c
         .conf
         .s3
         .buckets
         .iter()
-        .filter(|b| b.account == c.account.name)
+        .filter(|b| b.account == c.account.name && b.name.starts_with(&prefix) && b.name > after)
         .map(|b| (b.name.clone(), b.path.clone()))
         .collect();
+    mine.sort();
+    let token = (mine.len() > max)
+        .then(|| {
+            mine.get(max - 1)
+                .map(|(n, _)| tess_s3::b64::encode(n.as_bytes()))
+        })
+        .flatten();
+    mine.truncate(max);
     let dated = blocking(move || {
         Ok(mine
             .into_iter()
@@ -151,7 +176,14 @@ async fn list_buckets(c: &Ctx) -> Result<Res, S3Error> {
             iso(t)
         ));
     }
-    x.push_str("</Buckets></ListAllMyBucketsResult>");
+    x.push_str("</Buckets>");
+    if let Some(t) = token {
+        x.push_str(&elem("ContinuationToken", &t));
+    }
+    if !prefix.is_empty() {
+        x.push_str(&elem("Prefix", &prefix));
+    }
+    x.push_str("</ListAllMyBucketsResult>");
     Ok(xml_response(200, x))
 }
 
@@ -195,6 +227,14 @@ async fn create_bucket(c: &mut Ctx) -> Result<Res, S3Error> {
     // The location constraint (if any) is not checked: one region.
     let _ = c.read_all(64 << 10).await?;
     if let Some(b) = c.conf.bucket(&name) {
+        // As S3 in us-east-1: creating one's own bucket again succeeds.
+        if b.account == c.account.name && c.conf.s3.region() == tesserad::s3::DEFAULT_REGION {
+            return Ok(response(
+                200,
+                &[("location", format!("/{name}"))],
+                body::empty(),
+            ));
+        }
         return Err(if b.account == c.account.name {
             S3Error::bucket_owned()
         } else {
@@ -421,7 +461,9 @@ async fn list_objects(c: &Ctx, v2: bool) -> Result<Res, S3Error> {
     let mut x = format!(
         "{HEADER}<ListBucketResult xmlns=\"{NS}\">{}{}{}<IsTruncated>{}</IsTruncated>",
         elem("Name", c.bucket_name()),
-        elem("Prefix", &enc(&prefix)),
+        // ListObjects (V1) answers the prefix as given: clients decode it
+        // only in V2 answers.
+        elem("Prefix", &if v2 { enc(&prefix) } else { prefix.clone() }),
         elem("MaxKeys", &max.to_string()),
         l.truncated
     );
@@ -689,7 +731,8 @@ fn check_digests(
             .map(|(_, v)| v.clone())
     });
     if let Some(v) = given {
-        let want = checksum::parse(*a, &v).ok_or_else(S3Error::invalid_digest)?;
+        // A malformed value can't match: S3 answers BadDigest.
+        let want = checksum::parse(*a, &v).ok_or_else(S3Error::bad_digest)?;
         if want != *got {
             return Err(S3Error::bad_digest().with_message(format!(
                 "The {} you specified did not match the calculated checksum.",
@@ -916,12 +959,51 @@ async fn get_object(c: &Ctx, head: bool) -> Result<Res, S3Error> {
         }
         return Err(e);
     }
-    if c.q("partNumber").is_some_and(|p| p != "1") {
-        return Err(S3Error::invalid_range().with_message("only part 1 of an object can be read"));
-    }
     let size = o.st.size;
-    let range = cond::range(c.h("range"), size)?;
+    // One part of a multipart object (`partNumber`): its byte range, from
+    // the part sizes kept with the object while its content is the one
+    // they describe.
+    let parts: &[u64] = o
+        .rec
+        .as_ref()
+        .filter(|r| r.size == size && r.mtime_ns == o.st.mtime_ns)
+        .map(|r| r.parts.as_slice())
+        .unwrap_or_default();
+    let mut part_range = None;
+    if let Some(p) = c.q("partNumber") {
+        let n = p
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=MAX_PARTS as usize).contains(n))
+            .ok_or_else(|| {
+                S3Error::invalid_argument(
+                    "Part number must be an integer between 1 and 10000, inclusive",
+                )
+            })?;
+        if c.h("range").is_some() {
+            return Err(S3Error::invalid_request(
+                "Cannot specify both Range header and partNumber query parameter",
+            ));
+        }
+        if parts.is_empty() {
+            if n != 1 {
+                return Err(S3Error::invalid_part_number());
+            }
+        } else {
+            let first: u64 = parts.iter().take(n - 1).sum();
+            let len = *parts.get(n - 1).ok_or_else(S3Error::invalid_part_number)?;
+            part_range = Some((first, len, parts.len()));
+        }
+    }
+    let range = match part_range {
+        Some((first, len, _)) if len > 0 => Some((first, first + len - 1)),
+        Some(_) => None,
+        None => cond::range(c.h("range"), size)?,
+    };
     let mut h = object_headers(c, &o, range.is_none());
+    if let Some((_, _, count)) = part_range {
+        h.push(("x-amz-mp-parts-count", count.to_string()));
+    }
     for (k, v) in o.rec.iter().flat_map(|r| r.user_meta()) {
         // User metadata names are dynamic.
         h.push((leak_name(k), v.clone()));
@@ -1468,16 +1550,28 @@ async fn upload_part_copy(c: &Ctx) -> Result<Res, S3Error> {
     let size = src.st.size;
     let (first, len) = match c.h("x-amz-copy-source-range") {
         None => (0, size),
-        Some(r) => match cond::range(Some(r), size) {
-            Ok(Some((a, b))) if r.trim().starts_with("bytes=") && !r.contains("=-") => {
-                (a, b - a + 1)
+        Some(r) => {
+            // A part's range must lie within the source.
+            let whole = r
+                .trim()
+                .strip_prefix("bytes=")
+                .and_then(|s| s.split_once('-'))
+                .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)))
+                .filter(|(a, b)| a <= b);
+            match whole {
+                Some((a, b)) if b < size => (a, b - a + 1),
+                Some(_) => {
+                    return Err(S3Error::invalid_range().with_message(format!(
+                        "Range specified is not valid for source object of size: {size}"
+                    )));
+                }
+                None => {
+                    return Err(S3Error::invalid_argument(
+                        "x-amz-copy-source-range must be bytes=first-last",
+                    ));
+                }
             }
-            _ => {
-                return Err(S3Error::invalid_argument(format!(
-                    "Range specified is not valid for source object of size: {size}"
-                )));
-            }
-        },
+        }
     };
     if len > MAX_PUT {
         return Err(S3Error::entity_too_large());
@@ -1622,9 +1716,110 @@ type AskedPart = (u32, String, Vec<(Algo, String)>);
 /// A part to concatenate: number, size, MD5, raw checksum.
 type ChosenPart = (u32, u64, [u8; 16], Option<Vec<u8>>);
 
+/// Where completed uploads are remembered for a day, so a retried
+/// CompleteMultipartUpload (its client lost the first answer) gets the
+/// same answer.
+const DONE: [&str; 2] = [key::RESERVED, "done"];
+const DONE_KEEP_SECS: i64 = 24 * 3600;
+
+fn complete_result(bucket: &str, k: &str, etag: &str, sum: Option<&Checksum>) -> String {
+    let mut x = format!(
+        "<CompleteMultipartUploadResult xmlns=\"{NS}\">{}{}{}{}",
+        elem("Location", &format!("/{bucket}/{k}")),
+        elem("Bucket", bucket),
+        elem("Key", k),
+        elem("ETag", &quoted(etag))
+    );
+    if let Some(s) = sum {
+        x.push_str(&elem(s.algo.xml(), &s.value));
+        x.push_str(&elem("ChecksumType", s.kind()));
+    }
+    x.push_str("</CompleteMultipartUploadResult>");
+    x
+}
+
+/// Remember that upload `id` completed as `key` with `etag`; forget
+/// uploads completed more than a day ago.
+fn remember_done(b: &Bucket, id: &str, k: &str, etag: &str) {
+    let Ok(d) = b.make_dir(&DONE) else { return };
+    if let Ok(mut nf) = fsops::create_tmp(d)
+        && nf
+            .file
+            .write_all(format!("key: {k}\netag: {etag}\n").as_bytes())
+            .is_ok()
+    {
+        let _ = nf.publish(id, false);
+    }
+    let Ok(d) = b.open(&fsops::join(&DONE), OFlags::RDONLY | OFlags::DIRECTORY) else {
+        return;
+    };
+    let now = crate::server::now();
+    let Ok(dir) = rustix::fs::Dir::read_from(&d) else {
+        return;
+    };
+    for e in dir.take(10_000).flatten() {
+        let Ok(name) = e.file_name().to_str() else {
+            continue;
+        };
+        if valid_upload_id(name)
+            && fsops::stat_at(&d, name)
+                .is_ok_and(|st| now - st.mtime_ns / 1_000_000_000 > DONE_KEEP_SECS)
+        {
+            let _ = rustix::fs::unlinkat(&d, name, AtFlags::empty());
+        }
+    }
+}
+
+/// The ETag upload `id` completed with, if it completed as `k`.
+fn done_etag(b: &Bucket, id: &str, k: &str) -> Option<String> {
+    if !valid_upload_id(id) {
+        return None;
+    }
+    let mut p = DONE.to_vec();
+    p.push(id);
+    let fd = b.open(&fsops::join(&p), OFlags::RDONLY).ok()?;
+    let mut s = String::new();
+    File::from(fd).read_to_string(&mut s).ok()?;
+    let mut key_ok = false;
+    let mut etag = None;
+    for line in s.lines() {
+        match line.split_once(": ") {
+            Some(("key", v)) => key_ok = v == k,
+            Some(("etag", v)) => etag = Some(v.to_owned()),
+            _ => {}
+        }
+    }
+    etag.filter(|_| key_ok)
+}
+
 async fn complete_upload(c: &mut Ctx) -> Result<Res, S3Error> {
     let path = c.bucket_path()?;
-    let (id, info) = the_upload(c, &path).await?;
+    let (id, info) = match the_upload(c, &path).await {
+        Ok(x) => x,
+        Err(e) if e.code == "NoSuchUpload" => {
+            let (p, any, i, k) = (
+                path.clone(),
+                c.st.any_fs,
+                c.q("uploadId").unwrap_or("").to_owned(),
+                c.key().to_owned(),
+            );
+            let etag = as_user(&c.ident, move || {
+                let b = open_bucket(&p, any)?;
+                Ok(done_etag(&b, &i, &k))
+            })
+            .await?;
+            let Some(etag) = etag else { return Err(e) };
+            let _ = c.read_all(xml::MAX_DOC).await?;
+            return Ok(xml_response(
+                200,
+                format!(
+                    "{HEADER}{}",
+                    complete_result(c.bucket_name(), c.key(), &etag, None)
+                ),
+            ));
+        }
+        Err(e) => return Err(e),
+    };
     let doc = c.read_all(xml::MAX_DOC).await?;
     let root = xml::parse(&doc)?;
     if root.name != "CompleteMultipartUpload" {
@@ -1676,6 +1871,15 @@ async fn complete_upload(c: &mut Ctx) -> Result<Res, S3Error> {
                 );
             }
         }
+        // An upload with a composite checksum lists every part's.
+        if let Some(a) = info.algo.filter(|_| !info.full)
+            && !sums.iter().any(|(x, _)| *x == a)
+        {
+            return Err(S3Error::bad_digest().with_message(format!(
+                "part {n} is listed without its {} checksum",
+                a.name()
+            )));
+        }
         if idx != last && p.st.size < MIN_PART {
             return Err(S3Error::entity_too_small());
         }
@@ -1689,6 +1893,16 @@ async fn complete_upload(c: &mut Ctx) -> Result<Res, S3Error> {
         chosen.push((*n, p.st.size, md5, raw));
     }
     let full_value = info.algo.and_then(|a| c.h(a.header()).map(str::to_owned));
+    // A composite checksum given with the request must be the parts'.
+    if let (Some(a), false, Some(v)) = (info.algo, info.full, &full_value) {
+        let raws: Option<Vec<Vec<u8>>> = chosen.iter().map(|p| p.3.clone()).collect();
+        let want = raws.map(|r| checksum::composite(a, &r)).unwrap_or_default();
+        let base = want.rsplit_once('-').map_or(want.as_str(), |(b, _)| b);
+        if v != &want && v != base {
+            return Err(S3Error::bad_digest());
+        }
+    }
+    let part_sizes: Vec<u64> = chosen.iter().map(|p| p.1).collect();
     let parsed = key::parse(&info.key)?;
     let dir: Vec<String> = parsed.parents().iter().map(|s| (*s).to_owned()).collect();
     let name = parsed.name().unwrap_or_default().to_owned();
@@ -1742,7 +1956,7 @@ async fn complete_upload(c: &mut Ctx) -> Result<Res, S3Error> {
                     (Some(a), Some(h)) => {
                         let got = h.finish();
                         if let Some(v) = &full_value {
-                            let want = checksum::parse(a, v).ok_or_else(S3Error::invalid_digest)?;
+                            let want = checksum::parse(a, v).ok_or_else(S3Error::bad_digest)?;
                             if want != got {
                                 return Err(S3Error::bad_digest());
                             }
@@ -1768,23 +1982,13 @@ async fn complete_upload(c: &mut Ctx) -> Result<Res, S3Error> {
                     etag: etag.clone(),
                     headers: info.headers.clone(),
                     checksum: sum.clone(),
+                    parts: part_sizes,
                     ..Record::default()
                 };
                 finish_file(nf, rec, &name, false)?;
+                remember_done(&b, &id, &k, &etag);
                 let _ = fsops::remove_tree(&b, &upload_segs(&id));
-                let mut x = format!(
-                    "<CompleteMultipartUploadResult xmlns=\"{NS}\">{}{}{}{}",
-                    elem("Location", &format!("/{bucket}/{k}")),
-                    elem("Bucket", &bucket),
-                    elem("Key", &k),
-                    elem("ETag", &quoted(&etag))
-                );
-                if let Some(s) = sum {
-                    x.push_str(&elem(s.algo.xml(), &s.value));
-                    x.push_str(&elem("ChecksumType", s.kind()));
-                }
-                x.push_str("</CompleteMultipartUploadResult>");
-                Ok(x)
+                Ok(complete_result(&bucket, &k, &etag, sum.as_ref()))
             })?
         },
     ))

@@ -61,6 +61,52 @@ pub struct Record {
     pub checksum: Option<Checksum>,
     /// A directory object (§18a.3).
     pub dir: bool,
+    /// The part sizes of a multipart object, for reads of one part
+    /// (`partNumber`); empty for other objects.
+    pub parts: Vec<u64>,
+}
+
+/// Longest part list kept (bytes of its encoding); an object with more
+/// varied part sizes keeps none, and reads of one part are refused.
+const MAX_PARTS_TEXT: usize = 16 << 10;
+
+/// Part sizes as `size*count,size*count`.
+fn encode_parts(parts: &[u64]) -> String {
+    let mut s = String::new();
+    let mut i = 0;
+    while let Some(&p) = parts.get(i) {
+        let n = parts
+            .get(i..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|x| **x == p)
+            .count();
+        if !s.is_empty() {
+            s.push(',');
+        }
+        if n > 1 {
+            s.push_str(&format!("{p}*{n}"));
+        } else {
+            s.push_str(&p.to_string());
+        }
+        i += n;
+    }
+    s
+}
+
+fn parse_parts(s: &str) -> Vec<u64> {
+    let mut v = Vec::new();
+    for item in s.split(',') {
+        let (size, n) = item.split_once('*').unwrap_or((item, "1"));
+        let (Ok(size), Ok(n)) = (size.parse::<u64>(), n.parse::<usize>()) else {
+            return Vec::new();
+        };
+        if v.len() + n > 10_000 {
+            return Vec::new();
+        }
+        v.extend(std::iter::repeat_n(size, n));
+    }
+    v
 }
 
 fn clean(v: &str) -> bool {
@@ -75,6 +121,12 @@ impl Record {
         );
         if self.dir {
             s.push_str("dir: 1\n");
+        }
+        if !self.parts.is_empty() {
+            let p = encode_parts(&self.parts);
+            if p.len() <= MAX_PARTS_TEXT {
+                s.push_str(&format!("parts: {p}\n"));
+            }
         }
         for (k, v) in &self.headers {
             if clean(k) && clean(v) {
@@ -104,6 +156,7 @@ impl Record {
                 "size" => r.size = v.parse().unwrap_or(0),
                 "mtime" => r.mtime_ns = v.parse().unwrap_or(0),
                 "dir" => r.dir = v == "1",
+                "parts" => r.parts = parse_parts(v),
                 "checksum" => {
                     let mut p = v.split(' ');
                     if let (Some(a), Some(val)) = (p.next().and_then(Algo::from_name), p.next()) {
@@ -197,7 +250,9 @@ mod tests {
                 full: true,
             }),
             dir: false,
+            parts: vec![5 << 20, 5 << 20, 5 << 20, 17, 5 << 20, 3],
         };
+        assert_eq!(encode_parts(&r.parts), "5242880*3,17,5242880,3");
         assert_eq!(Record::parse(r.encode().as_bytes()), r);
         assert_eq!(Record::parse(b"garbage\netag: x\n").etag, "x");
         let h = vec![
