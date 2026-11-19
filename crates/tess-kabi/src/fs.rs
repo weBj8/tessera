@@ -143,6 +143,9 @@ struct AddJob {
     /// Labels of the new disk's members.
     labels: Vec<Option<NsdLabel>>,
     started: bool,
+    /// The mount's disks before the add, back if it fails (empty: an add
+    /// to an unmounted file system, whose handle goes with it).
+    prev: Vec<tess_proto::ctl::MountDisk>,
 }
 
 struct MkfsJob {
@@ -622,6 +625,7 @@ pub unsafe extern "C" fn tess_fs_add_begin(f: *mut tess_fs, blob: *const u8, len
         return TESS_EINVAL;
     }
     let n = req.prepare.n_disks();
+    let prev = f.prep.disks.clone();
     // EXDEV: the mount's disks differ from the request's (it was made
     // from another configuration than the one mounted).
     if n != f.prep.n_disks() + 1 || !extend_disks(f, &req.prepare.clone()) {
@@ -632,6 +636,7 @@ pub unsafe extern "C" fn tess_fs_add_begin(f: *mut tess_fs, blob: *const u8, len
         req,
         labels: alloc::vec![None; members],
         started: false,
+        prev,
     });
     0
 }
@@ -643,8 +648,25 @@ pub unsafe extern "C" fn tess_fs_add_begin(f: *mut tess_fs, blob: *const u8, len
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_add_end(f: *mut tess_fs) {
     // SAFETY: caller contract.
-    if let Some(f) = unsafe { fs(f) } {
-        f.add = None;
+    let Some(f) = (unsafe { fs(f) }) else {
+        return;
+    };
+    let Some(job) = f.add.take() else {
+        return;
+    };
+    // Failed before the disk joined the file system (the core keeps its
+    // old geometry then): the mount's disks are those before the add. Kept
+    // with the new disk, they differed from the configuration from then
+    // on, and every later add here failed (EXDEV), also of the disk
+    // another node added at that index.
+    let joined =
+        f.fs.as_ref()
+            .is_some_and(|x| x.n_mount_disks() >= f.prep.n_disks() as usize);
+    if !joined && !job.prev.is_empty() {
+        let n = job.prev.last().map_or(0, |d| d.index) as usize;
+        f.prep.disks = job.prev;
+        f.data_start.truncate(n);
+        f.data_end.truncate(n);
     }
 }
 
@@ -872,10 +894,12 @@ pub unsafe extern "C" fn tess_fs_open_add_disk(blob: *const u8, len: usize) -> *
         report: None,
         reply: Vec::new(),
         recover_files: alloc::collections::BTreeSet::new(),
+        // A handle of its own, freed if the add fails: nothing to restore.
         add: Some(AddJob {
             req,
             labels: alloc::vec![None; members],
             started: false,
+            prev: Vec::new(),
         }),
     }))
 }

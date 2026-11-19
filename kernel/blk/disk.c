@@ -2227,6 +2227,33 @@ int tess_disks_open(struct tess_sb *s)
 	return err;
 }
 
+/*
+ * Close the disks past the first `n`: an add that failed after opening
+ * its disk (§18.3). The mount has the disks it had again, so the next
+ * add, or the disk another node adds at that index, is the next one.
+ * Mount lock held; only the add used the disk (its writes waited).
+ */
+void tess_disks_shrink(struct tess_sb *s, u32 n)
+{
+	u32 i, j, old = s->n_disks;
+
+	if (n >= old)
+		return;
+	smp_store_release(&s->n_disks, n);
+	for (i = n; i < old; i++) {
+		struct tess_disk *d = &s->disks[i];
+
+		cancel_work_sync(&d->flush_work);
+		for (j = 0; j < d->n; j++) {
+			if (d->m[j].bdev_file) {
+				bdev_fput(d->m[j].bdev_file);
+				d->m[j].bdev_file = NULL;
+			}
+			WRITE_ONCE(d->m[j].opened, false);
+		}
+	}
+}
+
 void tess_disks_close(struct tess_sb *s)
 {
 	u32 i, j;

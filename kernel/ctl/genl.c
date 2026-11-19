@@ -674,6 +674,10 @@ static int tess_add_disk_mounted(struct tess_sb *s, const void *blob, size_t len
 		err = TESS_RUN(s, tess_fs_sync(s->fs));
 	s->adding = false;
 	tess_fs_add_end(s->fs);
+	/* Failed: the mount's disks are those before the add again (the
+	 * core restored them, tess_fs_add_end too). */
+	if (err)
+		tess_disks_shrink(s, tess_fs_n_disks(s->fs));
 	tess_unlock(s);
 	if (!err)
 		pr_info("tessera: added disk %u to mounted %16phN\n", s->n_disks,
