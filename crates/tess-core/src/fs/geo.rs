@@ -137,6 +137,18 @@ pub struct Pool {
     pub name: [u8; 32],
 }
 
+/// Inode spaces (§16.2) and their copy targets (§16.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Spaces {
+    /// Copy targets of the inode spaces with fileset snapshots: `(space,
+    /// id)` by space, the newer of the space's newest valid snapshot and
+    /// `snap_cow`. Every other inode copies into `snap_cow`.
+    pub cow: Vec<(u32, u64)>,
+    /// The inode space of every fileset outside space 0: `(fileset,
+    /// space)` by fileset.
+    pub filesets: Vec<(u32, u32)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Geometry {
     pub fs_id: [u8; 16],
@@ -171,13 +183,10 @@ pub struct Geometry {
     /// are shared with it: copied on write, kept when dropped. Inode
     /// records not copied since it go to its shadow file first.
     pub snap_cow: u64,
-    /// Copy targets of the inode spaces with fileset snapshots (§16.1):
-    /// `(space, id)` by space, the newer of the space's newest valid
-    /// snapshot and `snap_cow`. Every other inode copies into `snap_cow`.
-    pub snap_cow_spaces: Vec<(u32, u64)>,
-    /// The inode space of every fileset outside space 0 (§16.2):
-    /// `(fileset, space)` by fileset.
-    pub fset_spaces: Vec<(u32, u32)>,
+    /// Inode spaces and their copy targets; `None` without filesets
+    /// outside space 0 or fileset snapshots (boxed: the geometry is built
+    /// in kernel stack frames).
+    pub spaces: Option<alloc::boxed::Box<Spaces>>,
     /// Snapshots by increasing id.
     pub snaps: Vec<Snap>,
 }
@@ -185,28 +194,55 @@ pub struct Geometry {
 impl Geometry {
     /// Whether a snapshot is the copy target of some inode (§16.1).
     pub fn snap_any(&self) -> bool {
-        self.snap_cow != 0 || !self.snap_cow_spaces.is_empty()
+        self.snap_cow != 0 || self.cow_spaces()
+    }
+
+    /// Whether some fileset is outside space 0 (§16.2).
+    pub fn fileset_spaces(&self) -> bool {
+        self.spaces.as_ref().is_some_and(|s| !s.filesets.is_empty())
+    }
+
+    /// Whether some space has fileset snapshots (§16.1).
+    pub fn cow_spaces(&self) -> bool {
+        self.spaces.as_ref().is_some_and(|s| !s.cow.is_empty())
     }
 
     /// The inode space of fileset `f` (§16.2).
     pub fn space_of_fileset(&self, f: u32) -> u32 {
-        self.fset_spaces
+        let Some(s) = &self.spaces else {
+            return 0;
+        };
+        s.filesets
             .binary_search_by_key(&f, |(x, _)| *x)
             .ok()
-            .and_then(|i| self.fset_spaces.get(i))
-            .map_or(0, |(_, s)| *s)
+            .and_then(|i| s.filesets.get(i))
+            .map_or(0, |(_, sp)| *sp)
     }
 
     /// The copy target of an inode of space `space` (§16.1).
     pub fn cow_of_space(&self, space: u32) -> u64 {
-        if space == 0 {
+        let Some(s) = self.spaces.as_ref().filter(|_| space != 0) else {
             return self.snap_cow;
-        }
-        self.snap_cow_spaces
+        };
+        s.cow
             .binary_search_by_key(&space, |(x, _)| *x)
             .ok()
-            .and_then(|i| self.snap_cow_spaces.get(i))
+            .and_then(|i| s.cow.get(i))
             .map_or(self.snap_cow, |(_, id)| *id)
+    }
+
+    /// Set the copy targets of the spaces (`cow`) or the spaces of the
+    /// filesets (`filesets`), whichever is given.
+    pub fn set_spaces(&mut self, cow: Option<Vec<(u32, u64)>>, filesets: Option<Vec<(u32, u32)>>) {
+        let mut s = self.spaces.take().map(|b| *b).unwrap_or_default();
+        if let Some(c) = cow {
+            s.cow = c;
+        }
+        if let Some(f) = filesets {
+            s.filesets = f;
+        }
+        self.spaces =
+            (!s.cow.is_empty() || !s.filesets.is_empty()).then(|| alloc::boxed::Box::new(s));
     }
 
     pub fn block_size(&self) -> usize {
@@ -476,8 +512,7 @@ mod tests {
             pools: Vec::new(),
             snap_epoch: 0,
             snap_cow: 0,
-            snap_cow_spaces: Vec::new(),
-            fset_spaces: Vec::new(),
+            spaces: None,
             snaps: Vec::new(),
         }
     }

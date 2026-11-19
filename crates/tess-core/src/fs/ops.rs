@@ -1030,8 +1030,7 @@ impl Fs {
             pools: Vec::new(),
             snap_epoch: 0,
             snap_cow: 0,
-            snap_cow_spaces: Vec::new(),
-            fset_spaces: Vec::new(),
+            spaces: None,
             snaps: Vec::new(),
         });
         self.desc_repl_data = desc.def_repl_data.max(1);

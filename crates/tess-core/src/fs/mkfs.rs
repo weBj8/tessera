@@ -538,8 +538,7 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
             .collect(),
         snap_epoch: 0,
         snap_cow: 0,
-        snap_cow_spaces: Vec::new(),
-        fset_spaces: Vec::new(),
+        spaces: None,
         snaps: Vec::new(),
     };
     build(p, disks, geo, &meta_disks, n_pools, bs)

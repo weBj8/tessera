@@ -148,7 +148,12 @@ fn rec_inode(rec: &[u8], ino: u64) -> Result<Option<DiskInode>, FsError> {
 /// independent fileset is its own, a dependent one its parent's. A parent
 /// is older than its children, so has a lower id.
 pub(crate) fn fileset_spaces(v: &[FilesetEntry]) -> Vec<(u32, u32)> {
-    let by_id: BTreeMap<u32, (u32, u32)> = v.iter().map(|e| (e.id, (e.flags, e.parent))).collect();
+    // Inserted one by one: collecting into a map sorts with a 4 KiB
+    // buffer on the stack (kernel frames).
+    let mut by_id: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    for e in v {
+        by_id.insert(e.id, (e.flags, e.parent));
+    }
     let mut out: Vec<(u32, u32)> = Vec::new();
     for (id, (flags, parent)) in by_id {
         let space = if flags & fset_flags::INDEPENDENT != 0 {
@@ -194,7 +199,7 @@ impl Ctx<'_> {
     /// found it (a freed inode's too), else as it is now (an inode this
     /// operation allocates); 0 without spaces.
     pub(crate) fn space_of(&mut self, ino: u64) -> Result<u32, FsError> {
-        if self.geo.fset_spaces.is_empty() {
+        if !self.geo.fileset_spaces() {
             return Ok(0);
         }
         if let Some((_, rec)) = self.snap_recs.iter().find(|(i, _)| *i == ino)
@@ -211,7 +216,7 @@ impl Ctx<'_> {
 
     /// The copy target of `ino` (§16.1): 0 if no snapshot covers it.
     pub(crate) fn cow_of(&mut self, ino: u64) -> Result<u64, FsError> {
-        if self.geo.snap_cow_spaces.is_empty() {
+        if !self.geo.cow_spaces() {
             return Ok(self.geo.snap_cow);
         }
         let s = self.space_of(ino)?;
@@ -259,7 +264,7 @@ impl Ctx<'_> {
         for (ino, rec) in &recs {
             // The record's space; of an inode this operation allocated,
             // the space it has now.
-            let space = if self.geo.fset_spaces.is_empty() {
+            let space = if !self.geo.fileset_spaces() {
                 0
             } else if let Some(d) = rec_inode(rec, *ino)? {
                 self.geo.space_of_fileset(d.fileset)
@@ -713,7 +718,7 @@ impl Fs {
             let (global, spaces) = cow_targets(&v);
             g.snap_epoch = epoch;
             g.snap_cow = global;
-            g.snap_cow_spaces = spaces;
+            g.set_spaces(Some(spaces), None);
             g.snaps = v;
         }
     }
@@ -736,7 +741,7 @@ impl Fs {
         })?;
         self.snaptab_addr = a;
         if let Some(g) = self.geo_mut() {
-            g.fset_spaces = spaces;
+            g.set_spaces(None, Some(spaces));
         }
         self.set_snaps(epoch, v);
         Ok(())

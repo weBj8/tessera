@@ -161,7 +161,7 @@ impl Fs {
 
     fn set_fileset_spaces(&mut self, v: &[FilesetEntry]) {
         if let Some(g) = self.geo_mut() {
-            g.fset_spaces = super::snap::fileset_spaces(v);
+            g.set_spaces(None, Some(super::snap::fileset_spaces(v)));
         }
     }
 
