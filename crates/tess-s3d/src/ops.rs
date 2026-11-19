@@ -782,7 +782,14 @@ async fn put_object(c: &mut Ctx) -> Result<Res, S3Error> {
     };
     let headers = meta::from_request(&c.headers)?;
     if parsed.dir {
-        let body = c.read_all(0).await?;
+        // Read some of it, for the error to say what is wrong.
+        let body = c.read_all(64 << 10).await.map_err(|e| {
+            if e.message.contains("too large") {
+                S3Error::invalid_request("a key ending in / names a directory and can't hold data")
+            } else {
+                e
+            }
+        })?;
         if !body.is_empty() {
             return Err(S3Error::invalid_request(
                 "a key ending in / names a directory and can't hold data",
@@ -1738,14 +1745,19 @@ fn complete_result(bucket: &str, k: &str, etag: &str, sum: Option<&Checksum>) ->
     x
 }
 
-/// Remember that upload `id` completed as `key` with `etag`; forget
-/// uploads completed more than a day ago.
-fn remember_done(b: &Bucket, id: &str, k: &str, etag: &str) {
+/// Remember that upload `id` completed as `key` with the ETag and
+/// checksum of `rec`; forget uploads completed more than a day ago.
+fn remember_done(b: &Bucket, id: &str, k: &str, rec: &Record) {
     let Ok(d) = b.make_dir(&DONE) else { return };
+    let done = Record {
+        etag: rec.etag.clone(),
+        checksum: rec.checksum.clone(),
+        ..Record::default()
+    };
     if let Ok(mut nf) = fsops::create_tmp(d)
         && nf
             .file
-            .write_all(format!("key: {k}\netag: {etag}\n").as_bytes())
+            .write_all(format!("key: {k}\n{}", done.encode()).as_bytes())
             .is_ok()
     {
         let _ = nf.publish(id, false);
@@ -1770,8 +1782,9 @@ fn remember_done(b: &Bucket, id: &str, k: &str, etag: &str) {
     }
 }
 
-/// The ETag upload `id` completed with, if it completed as `k`.
-fn done_etag(b: &Bucket, id: &str, k: &str) -> Option<String> {
+/// The ETag and checksum upload `id` completed with, if it completed as
+/// `k`.
+fn done_record(b: &Bucket, id: &str, k: &str) -> Option<Record> {
     if !valid_upload_id(id) {
         return None;
     }
@@ -1780,16 +1793,8 @@ fn done_etag(b: &Bucket, id: &str, k: &str) -> Option<String> {
     let fd = b.open(&fsops::join(&p), OFlags::RDONLY).ok()?;
     let mut s = String::new();
     File::from(fd).read_to_string(&mut s).ok()?;
-    let mut key_ok = false;
-    let mut etag = None;
-    for line in s.lines() {
-        match line.split_once(": ") {
-            Some(("key", v)) => key_ok = v == k,
-            Some(("etag", v)) => etag = Some(v.to_owned()),
-            _ => {}
-        }
-    }
-    etag.filter(|_| key_ok)
+    let key_ok = s.lines().any(|l| l.strip_prefix("key: ") == Some(k));
+    Some(Record::parse(s.as_bytes())).filter(|r| key_ok && !r.etag.is_empty())
 }
 
 async fn complete_upload(c: &mut Ctx) -> Result<Res, S3Error> {
@@ -1803,18 +1808,18 @@ async fn complete_upload(c: &mut Ctx) -> Result<Res, S3Error> {
                 c.q("uploadId").unwrap_or("").to_owned(),
                 c.key().to_owned(),
             );
-            let etag = as_user(&c.ident, move || {
+            let done = as_user(&c.ident, move || {
                 let b = open_bucket(&p, any)?;
-                Ok(done_etag(&b, &i, &k))
+                Ok(done_record(&b, &i, &k))
             })
             .await?;
-            let Some(etag) = etag else { return Err(e) };
+            let Some(done) = done else { return Err(e) };
             let _ = c.read_all(xml::MAX_DOC).await?;
             return Ok(xml_response(
                 200,
                 format!(
                     "{HEADER}{}",
-                    complete_result(c.bucket_name(), c.key(), &etag, None)
+                    complete_result(c.bucket_name(), c.key(), &done.etag, done.checksum.as_ref())
                 ),
             ));
         }
@@ -1870,15 +1875,6 @@ async fn complete_upload(c: &mut Ctx) -> Result<Res, S3Error> {
                     S3Error::invalid_part().with_message("a part's checksum does not match")
                 );
             }
-        }
-        // An upload with a composite checksum lists every part's.
-        if let Some(a) = info.algo.filter(|_| !info.full)
-            && !sums.iter().any(|(x, _)| *x == a)
-        {
-            return Err(S3Error::bad_digest().with_message(format!(
-                "part {n} is listed without its {} checksum",
-                a.name()
-            )));
         }
         if idx != last && p.st.size < MIN_PART {
             return Err(S3Error::entity_too_small());
@@ -1985,8 +1981,8 @@ async fn complete_upload(c: &mut Ctx) -> Result<Res, S3Error> {
                     parts: part_sizes,
                     ..Record::default()
                 };
-                finish_file(nf, rec, &name, false)?;
-                remember_done(&b, &id, &k, &etag);
+                let rec = finish_file(nf, rec, &name, false)?;
+                remember_done(&b, &id, &k, &rec);
                 let _ = fsops::remove_tree(&b, &upload_segs(&id));
                 Ok(complete_result(&bucket, &k, &etag, sum.as_ref()))
             })?

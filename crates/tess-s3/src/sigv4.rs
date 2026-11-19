@@ -156,10 +156,11 @@ pub fn parse_query(q: &[(String, String)]) -> Result<Auth, S3Error> {
     let expires: i64 = need("X-Amz-Expires")?
         .parse()
         .map_err(|_| S3Error::auth_malformed("X-Amz-Expires is not a number"))?;
-    if !(1..=MAX_EXPIRES).contains(&expires) {
-        return Err(S3Error::auth_malformed(
-            "X-Amz-Expires must be between 1 and 604800 seconds",
-        ));
+    // 0 is a URL valid no longer than its own second; outside 0 to 7 days
+    // the URL is refused as an expired one is.
+    if !(0..=MAX_EXPIRES).contains(&expires) {
+        return Err(S3Error::access_denied()
+            .with_message("X-Amz-Expires must be between 0 and 604800 seconds"));
     }
     finish(
         need("X-Amz-Credential")?,
