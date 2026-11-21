@@ -528,6 +528,9 @@ pub unsafe extern "C" fn tess_fs_prepare_changed(
     f.prep.dir_ship = p.dir_ship;
     f.prep.attr_probe = p.attr_probe;
     f.prep.file_ship = p.file_ship;
+    // Slot owners: a node given a slot since (§14.1) is recovered, and
+    // its files' inodes are made, as the owner of that slot.
+    f.prep.slot_nodes = p.slot_nodes.clone();
     push_down(f);
     if p.policy == f.prep.policy {
         return grown;
@@ -4837,6 +4840,63 @@ pub unsafe extern "C" fn tess_fsck_parse(
         put(repair, r.repair);
     }
     0
+}
+
+/// Name and slot count of a Wire-encoded `AddSlots` request.
+///
+/// # Safety
+/// `blob` readable for `len`; outputs writable (`name` for `cap`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_add_slots_parse(
+    blob: *const u8,
+    len: usize,
+    name: *mut u8,
+    cap: usize,
+    name_len: *mut usize,
+    target: *mut u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Ok(r) = tess_proto::ctl::AddSlots::from_slice(unsafe { slice(blob, len) }) else {
+        return TESS_EINVAL;
+    };
+    let n = &r.fs_name.0;
+    if n.len() > cap || name.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract.
+    unsafe {
+        core::ptr::copy_nonoverlapping(n.as_ptr(), name, n.len());
+        put(name_len, n.len());
+        put(target, r.target);
+    }
+    0
+}
+
+/// Grow the file system to `target` log slots (§18.3), through its mount
+/// or a handle of its own (after [`tess_fs_mount`]); the count on disk
+/// goes to `*n`. Retry while it returns `TESS_NEED_*`.
+///
+/// # Safety
+/// `f` must be live; `n` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_add_slots(
+    f: *mut tess_fs,
+    target: u32,
+    now: tess_ts,
+    n: *mut u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    match f.fs().and_then(|x| x.add_slots(target, ts(now))) {
+        Ok(c) => {
+            // SAFETY: caller contract.
+            unsafe { put(n, c) };
+            0
+        }
+        Err(e) => errno(e),
+    }
 }
 
 /// Value of extended attribute `name` of `ino` into `buf`; its length goes

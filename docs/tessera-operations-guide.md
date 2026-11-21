@@ -25,7 +25,7 @@ system.
 | Failure group | NSDs that can fail together; by default the id of the node the disk is on (§6.2). |
 | Disk (of a file system) | One NSD. Replication is per block: 1 to 3 copies on disks of different failure groups (§12). |
 | Pool | A set of disks of a file system. `system` holds all metadata; other pools hold data only (§10.1). |
-| Log slot | One metadata journal per mounting node. A file system needs at least as many slots as nodes that mount it. |
+| Log slot | One metadata journal per mounting node. A file system needs as many slots as nodes that mount it; `tess fs add-slots` adds more later. |
 | Token server | The node that grants the file system's tokens (distributed locks, §9). Another node takes over if it fails. |
 
 ## 2. Installing
@@ -203,8 +203,23 @@ umount /mnt/fs1
 `tess fs prepare` hands the module what it needs to mount `fs1` (disks,
 servers, slot) without mounting; a `mount.tessera` helper that runs it
 makes `mount -t tessera` and fstab entries work
-(`tests/vm/xfstests/mount.tessera` is one). A node mounts with the slot of
-its position in node-id order.
+(`tests/vm/xfstests/mount.tessera` is one).
+
+A node keeps the log slot it first mounted with. At feature level 8 a
+node takes the lowest free slot when it first prepares a mount; below it
+(older clusters), slot `i` belongs to the `i`-th node in id order, and
+`tess node add`/`remove` refuse a change that would move a slot. When
+every slot is taken, a new node is refused with a hint; add one from a
+node that mounts the file system (the others may stay mounted and keep
+working; they pause a moment):
+
+```sh
+tess fs add-slots fs1            # one more (at most 32 in all)
+tess fs add-slots fs1 2          # two more
+```
+
+A node added to the cluster without a slot of a file system still joins
+the cluster: it just cannot mount that file system until it gets one.
 
 `tess fs delete fs1` removes an unmounted file system from the
 configuration; its disks keep their data until formatted again.

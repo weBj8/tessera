@@ -33,6 +33,7 @@ pub enum Cmd {
     DiskState = 16,
     Fileset = 17,
     Snapshot = 18,
+    AddSlots = 19,
 }
 impl neli::consts::genl::Cmd for Cmd {}
 
@@ -62,6 +63,7 @@ const _: () = assert!(
         && genl::CMD_DISK_STATE == 16
         && genl::CMD_FILESET == 17
         && genl::CMD_SNAPSHOT == 18
+        && genl::CMD_ADD_SLOTS == 19
 );
 const _: () = assert!(genl::ATTR_BLOB == 1);
 
@@ -276,6 +278,18 @@ impl Module {
     pub fn add_disk(&self, r: &tess_proto::ctl::AddDisk) -> Result<(), Err> {
         self.call(Cmd::AddDisk, Some(r.to_vec()?))?;
         Ok(())
+    }
+
+    /// Grow a file system's log slots (§18.3); returns the count on disk.
+    pub fn add_slots(&self, r: &tess_proto::ctl::AddSlots) -> Result<u32, Err> {
+        let blob = self
+            .call(Cmd::AddSlots, Some(r.to_vec()?))?
+            .ok_or("ADD_SLOTS reply without payload")?;
+        let b: [u8; 4] = blob
+            .get(..4)
+            .and_then(|b| b.try_into().ok())
+            .ok_or("ADD_SLOTS reply too short")?;
+        Ok(u32::from_le_bytes(b))
     }
 
     /// Storage pool of a file, pool space, or migration (§17.3).

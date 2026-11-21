@@ -16,7 +16,7 @@
 #   local     cargo fmt --check, clippy -D warnings, the workspace tests,
 #             the generated header up to date
 #   package   release packages built and installed on every VM (DKMS)
-#   harness   single cluster stress failover panic copies pools upgrade
+#   harness   single cluster stress failover slots panic copies pools upgrade
 #   chaos     CHAOS_RUNS (3) chaos runs of CHAOS_ROUNDS (6) rounds, each on
 #             freshly restarted VMs, every one clean
 #   pjdfstest the pjdfstest POSIX compliance suite (238 test files, ~8800
@@ -106,7 +106,7 @@ local_checks() {
 harness_steps() {
 	local s rc=0
 	"$H" restart || return 1
-	for s in single cluster stress failover panic copies pools upgrade; do
+	for s in single cluster stress failover slots panic copies pools upgrade; do
 		echo "######## $s"
 		if timeout 3600 "$H" "$s"; then
 			echo "######## $s PASS"

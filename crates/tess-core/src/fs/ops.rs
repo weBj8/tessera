@@ -1083,6 +1083,9 @@ impl Fs {
             g.ifile_root = desc.inode_file_root;
             g.max_repl_meta = desc.max_repl_meta.max(1);
             g.max_repl_data = desc.max_repl_data.max(1);
+            // Slots added while mounted (§18.3): quota usage, repair and
+            // fsck cover them from now on.
+            g.log_slots = g.log_slots.max(desc.log_slots);
         }
         self.desc_repl_meta = desc.def_repl_meta.max(1);
         self.desc_repl_data = desc.def_repl_data.max(1);
@@ -4592,6 +4595,144 @@ impl Fs {
         self.sync()?;
         self.checkpoint()?;
         self.write_descriptor(n, false)
+    }
+
+    /// Grow the file system to `target` log slots (§18.3), mounted (other
+    /// nodes may have it mounted too) or alone. Each new slot gets its
+    /// journal, sized as slot 0's (the log zeroed, then an empty
+    /// missed-update list), and an entry in the journal table, all under
+    /// the barrier; the descriptor's next generation names the count last.
+    /// A journal mapped by an add that stopped part way is kept and
+    /// completed. Returns the count, which is never lowered.
+    pub fn add_slots(&mut self, target: u32, now: Ts) -> Result<u32, FsError> {
+        self.ready()?;
+        // The geometry as it is now: another node may have added slots
+        // since this mount last held the barrier (the count comes with
+        // the descriptor it reads when it gets the barrier back).
+        self.run(|_| Ok(()))?;
+        let have = self.geo.as_ref().ok_or(FsError::Stale)?.log_slots;
+        if target <= have {
+            return Ok(have);
+        }
+        if target > super::geo::MAX_LOG_SLOTS {
+            self.why = "at most 32 log slots";
+            return Err(FsError::Inval);
+        }
+        let size = self.run(|c| Ok(Self::slot_entry(c, 0)?.size))?;
+        let bs = self.geo.as_ref().ok_or(FsError::Stale)?.block_size() as u64;
+        let log = size / bs;
+        for s in have..target {
+            self.add_slot_journal(s as u16, log, size, now)?;
+        }
+        self.sync()?;
+        self.checkpoint()?;
+        // The descriptor as it is on disk (read once: each read drops the
+        // cached one), then its next generation with the count.
+        self.reread_descriptor()?;
+        let n = self.geo.as_ref().map_or(0, |g| g.disks.len() as u32);
+        if self.desc.as_ref().ok_or(FsError::Stale)?.log_slots < target {
+            if let Some(d) = self.desc.as_mut() {
+                d.log_slots = target;
+            }
+            self.write_descriptor(n, false)?;
+        }
+        if let Some(g) = self.geo.as_mut() {
+            g.log_slots = g.log_slots.max(target);
+        }
+        Ok(target)
+    }
+
+    /// The journal of new slot `slot` (inode `JOURNAL_BASE + slot`): `log`
+    /// blocks of log, then the missed-update list, then its journal table
+    /// entry. Each step is skipped where an earlier add did it.
+    #[inline(never)]
+    fn add_slot_journal(&mut self, slot: u16, log: u64, size: u64, now: Ts) -> Result<(), FsError> {
+        use super::geo::MISSED_BLOCKS;
+        use super::mkfs::sys_inode;
+        let ino = sysino::JOURNAL_BASE + u64::from(slot);
+        let total = log + MISSED_BLOCKS;
+        self.run(|c| {
+            c.need(barrier_key(), Mode::Xw)?;
+            match c.inode(ino) {
+                Ok(_) => Ok(()),
+                Err(FsError::Stale) => {
+                    // The inode file block may not exist yet (large
+                    // inodes: journals past the ones mkfs made).
+                    let lb = ino / c.geo.inodes_per_block();
+                    if lb > 0 && c.bmap(sysino::INODE_FILE, lb, Create::No)?.is_none() {
+                        init_record(c, ino)?;
+                    }
+                    c.put_inode(ino, &sys_inode(mode::S_IFREG, now))
+                }
+                Err(e) => Err(e),
+            }
+        })?;
+        // A batch of blocks per transaction: the dirty metadata stays
+        // within the journal.
+        const BATCH: u64 = 32;
+        let mut from = 0;
+        while from < total {
+            let to = (from + BATCH).min(total);
+            self.run(|c| {
+                c.need(barrier_key(), Mode::Xw)?;
+                for l in from..to {
+                    if c.bmap(ino, l, Create::No)?.is_some() {
+                        continue;
+                    }
+                    if l < log {
+                        // A system file's block is metadata; zeroed before
+                        // it is used, as at mkfs.
+                        c.bmap(ino, l, Create::Data)?;
+                        continue;
+                    }
+                    let m = c.bmap(ino, l, Create::Meta)?.ok_or(FsError::Corrupt)?;
+                    let g = c.inode(ino)?.generation;
+                    let exp = c.expect(BlockType::Mul, ino, g, l);
+                    c.new_block(&m.ptr, &exp, 0, |pl| {
+                        Ok(encode_table::<tess_format::systab::MissedEntry>(
+                            pl,
+                            [].iter(),
+                        )?)
+                    })?;
+                }
+                Ok(())
+            })?;
+            if self.needs_sync() {
+                self.sync()?;
+            }
+            from = to;
+        }
+        self.run(|c| {
+            c.need(barrier_key(), Mode::Xw)?;
+            let mut d = c.inode(ino)?;
+            let len = total * c.geo.block_size() as u64;
+            if d.size < len {
+                d.size = len;
+                c.put_inode(ino, &d)?;
+            }
+            let (a, exp) = Self::jnltab(c)?;
+            c.block_mut(&a, &exp, |pl| {
+                let mut v: Vec<JournalSlot> = Vec::new();
+                decode_table::<JournalSlot>(pl, &mut |_, e| {
+                    v.push(e);
+                    Ok(())
+                })?;
+                if v.iter().any(|e| e.slot == slot) {
+                    return Ok(());
+                }
+                v.push(JournalSlot {
+                    slot,
+                    state: SlotState::Clean,
+                    node_id: 0,
+                    journal_ino: ino,
+                    size,
+                    last_mount_ns: 0,
+                    last_clean_lsn: 0,
+                });
+                encode_table(pl, v.iter())?;
+                Ok(())
+            })
+        })
     }
 
     pub fn unmount(&mut self, now: Ts) -> Result<(), FsError> {

@@ -38,7 +38,7 @@ rounds, the pjdfstest POSIX compliance suite):
   failure group skipped and repaired by a job when it returns, and a
   replica compare (`tess fs scrub`); storage pools with placement and
   migration rules; adding, removing and restriping disks while mounted, as
-  parallel jobs;
+  parallel jobs; log slots added while mounted for nodes that join later;
 - user, group and fileset quotas; dependent and independent filesets;
   global and fileset snapshots, up to 256 at once;
 - an S3 gateway on chosen nodes (as GPFS CES S3): buckets are directories,
@@ -74,7 +74,7 @@ links, …) is listed in the architecture's non-goals (§2).
 | --- | --- |
 | `tessera.ko` | The file system: `mount -t tessera NAME DIR` (after `tess fs prepare NAME`) or `tess fs mount NAME DIR` |
 | `tesserad` | The per-node daemon (systemd or OpenRC service `tesserad`). Runs this node's member of the configuration store, serves `tess` on `/run/tessera/tesserad.sock`, keeps the module's view of the cluster up to date, serves metrics on port 9273 |
-| `tess` | `cluster` (`create`, `key`, `join-key`, `show`, `status`, `set`), `node` (`add`, `remove`, `list`, `status`), `nsd` (`create`, `list`, `stop`, `start`), `fs` (`create`, `delete`, `list`, `mount`, `prepare`, `add-disk`, `remove-disk`, `set-copies`, `set-read-replica`, `set-write-cache`, `restripe`, `migrate`, `scrub`, `fsck`), `quota`, `pool`, `file` (`pool`, `migrate`, `copies`, `set-copies`), `policy`, `fileset`, `snapshot`, `job`, `upgrade`, `metrics`, `s3` (`node`, `set`, `show`, `account`, `bucket`) |
+| `tess` | `cluster` (`create`, `key`, `join-key`, `show`, `status`, `set`), `node` (`add`, `remove`, `list`, `status`), `nsd` (`create`, `list`, `stop`, `start`), `fs` (`create`, `delete`, `list`, `mount`, `prepare`, `add-disk`, `remove-disk`, `add-slots`, `set-copies`, `set-read-replica`, `set-write-cache`, `restripe`, `migrate`, `scrub`, `fsck`), `quota`, `pool`, `file` (`pool`, `migrate`, `copies`, `set-copies`), `policy`, `fileset`, `snapshot`, `job`, `upgrade`, `metrics`, `s3` (`node`, `set`, `show`, `account`, `bucket`) |
 | `tess-tools` | `label`, `show-label`, `mkfs`, `dump`, `fsck`, `quota`: work on disks or images directly, without the module |
 | `tess-s3d` | The S3 gateway (service `tess-s3d`): serves buckets that are directories and objects that are files of the mounted file systems on the nodes named S3 nodes, as GPFS CES S3 does |
 

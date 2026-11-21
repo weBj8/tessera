@@ -2182,3 +2182,51 @@ fn a_name_lookup_leaves_the_inode_record_with_its_holder() {
     assert_eq!(c.op(0, |f| f.lookup(ROOT, b"f")).unwrap().unwrap().ino, ino);
     assert!(c.toks[&unit(ino)].contains_key(&0));
 }
+
+/// Log slots added while another node has the file system mounted
+/// (§18.3): that node takes the new count when it gets the barrier back
+/// (its quota usage covers the new slot's ledger), a third node mounts
+/// with the new slot, and what it made survives its crash.
+#[test]
+fn log_slots_added_while_mounted_elsewhere() {
+    use tess_core::fs::quota::kind;
+    let mut c = Cluster::new(2);
+    let mk = |c: &mut Cluster, i: usize, name: &str| {
+        let n = NewInode {
+            mode: mode::S_IFREG | 0o644,
+            uid: 1000,
+            gid: 100,
+            ..NewInode::default()
+        };
+        c.op(i, |f| f.create(ROOT, name.as_bytes(), n, now()))
+            .map(|a| a.ino)
+    };
+    mk(&mut c, 0, "a").unwrap();
+    mk(&mut c, 1, "b").unwrap();
+    // A third node: no slot for it yet.
+    c.nodes.push(None);
+    let mut f = Fs::new(c.fs_id, 2, 2, 3, c.mdisks(), 64 * MB as usize);
+    f.set_locking(true);
+    c.nodes[2] = Some(f);
+    assert!(c.op(2, |f| f.mount(now())).is_err());
+    c.nodes[2] = None;
+    assert_eq!(c.op(0, |f| f.add_slots(3, now())), Ok(3));
+    // Node 1's next operation takes the barrier back, and the count.
+    mk(&mut c, 1, "b2").unwrap();
+    assert_eq!(
+        c.nodes[1].as_ref().unwrap().geometry().unwrap().log_slots,
+        3
+    );
+    c.mount(2);
+    for j in 0..4 {
+        mk(&mut c, 2, &format!("c{j}")).unwrap();
+    }
+    assert!(c.names(1, ROOT).contains("c3"));
+    let q = c.op(1, |f| f.get_quota(kind::USER, 1000)).unwrap();
+    assert_eq!(q.used_inodes, 7);
+    // Node 2 dies: its slot is replayed, its files stay.
+    c.crash_and_recover(2);
+    assert!(c.names(0, ROOT).contains("c3"));
+    let q = c.op(0, |f| f.get_quota(kind::USER, 1000)).unwrap();
+    assert_eq!(q.used_inodes, 7);
+}

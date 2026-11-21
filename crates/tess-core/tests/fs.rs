@@ -1839,6 +1839,87 @@ fn add_disk_to_a_file_system() {
     let _ = bs;
 }
 
+/// Log slots added to a mounted file system (§18.3): a node with the new
+/// slot mounts, logs, and its journal is replayed when it dies; the count
+/// survives a remount, is never lowered and stops at 32; fsck is clean.
+#[test]
+fn log_slots_added_while_mounted() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(2);
+    let mut a = d.mount(id, 0);
+    create(&mut a, &mut d, ROOT, "a1", mode::S_IFREG).unwrap();
+    // No slot 2 yet.
+    let mut c = Fs::new(id, 2, 2, 3, r_disks(&d), 16 * MB as usize);
+    assert!(drive(&mut c, &mut d, |x| x.mount(now())).is_err());
+    drop(c);
+    assert_eq!(drive(&mut a, &mut d, |x| x.add_slots(3, now())), Ok(3));
+    assert_eq!(a.geometry().unwrap().log_slots, 3);
+    // Already there, or fewer: nothing changes.
+    assert_eq!(drive(&mut a, &mut d, |x| x.add_slots(2, now())), Ok(3));
+    assert_eq!(
+        drive(&mut a, &mut d, |x| x.add_slots(33, now())),
+        Err(FsError::Inval)
+    );
+    sync(&mut a, &mut d);
+    a.checkpoint().unwrap();
+    d.pump(&mut a);
+    a.invalidate().unwrap();
+
+    // The node of slot 2 sees a1, commits c1 home, and dies with c2 only
+    // in its journal.
+    let mut c = d.mount(id, 2);
+    assert!(names(&mut c, &mut d, ROOT).contains("a1"));
+    create(&mut c, &mut d, ROOT, "c1", mode::S_IFREG).unwrap();
+    sync(&mut c, &mut d);
+    create(&mut c, &mut d, ROOT, "c2", mode::S_IFREG).unwrap();
+    c.sync().unwrap();
+    let mut ios = Vec::new();
+    while let Some(r) = c.pop_io() {
+        ios.push(r);
+    }
+    let flush = ios
+        .iter()
+        .position(|r| matches!(r, IoReq::Flush { .. }))
+        .unwrap();
+    for r in ios.into_iter().take(flush + 1) {
+        d.exec(r);
+    }
+    drop(c);
+    let mut r = Fs::recovery(id, 2, r_disks(&d), 16 * MB as usize);
+    drive(&mut r, &mut d, |f| f.mount(now())).unwrap();
+    let want: BTreeSet<String> = ["a1", "c1", "c2"].map(String::from).into();
+    assert_eq!(names(&mut a, &mut d, ROOT), want);
+    drive(&mut a, &mut d, |x| x.unmount(now())).unwrap();
+    drop(a);
+
+    // A fresh mount reads three slots from the descriptor.
+    let mut a = d.mount(id, 0);
+    assert_eq!(a.geometry().unwrap().log_slots, 3);
+    let r = drive(&mut a, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+}
+
+/// Slots up to the last one (31) in one add, the last of them used.
+#[test]
+fn log_slots_added_up_to_the_limit() {
+    let mut d = Disks::new(&[512 * MB]);
+    let id = d.mkfs(2);
+    let mut a = d.mount(id, 0);
+    create(&mut a, &mut d, ROOT, "a1", mode::S_IFREG).unwrap();
+    assert_eq!(drive(&mut a, &mut d, |x| x.add_slots(32, now())), Ok(32));
+    drive(&mut a, &mut d, |x| x.unmount(now())).unwrap();
+    drop(a);
+    let mut z = d.mount(id, 31);
+    create(&mut z, &mut d, ROOT, "z1", mode::S_IFREG).unwrap();
+    drive(&mut z, &mut d, |x| x.unmount(now())).unwrap();
+    drop(z);
+    let mut a = d.mount(id, 0);
+    let want: BTreeSet<String> = ["a1", "z1"].map(String::from).into();
+    assert_eq!(names(&mut a, &mut d, ROOT), want);
+    let r = drive(&mut a, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+}
+
 /// Emptying a data disk moves its blocks to the other disks of its pool;
 /// an empty disk can be removed; restripe spreads a file over the pool's
 /// disks (§18.2).

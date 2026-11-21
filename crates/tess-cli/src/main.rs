@@ -305,6 +305,16 @@ enum FsCmd {
     /// the disk), or with the file system unmounted on every node. New
     /// files use it at once; `tess fs restripe` spreads existing ones.
     AddDisk { name: String, disk: String },
+    /// Add log slots, one per node that will mount (§18.3; GPFS adds
+    /// recovery logs as nodes mount). Run it on a node that mounts the
+    /// file system (the other nodes may have it mounted too), or with the
+    /// file system unmounted on every node. Needs feature level 8.
+    AddSlots {
+        name: String,
+        /// How many to add.
+        #[arg(default_value_t = 1)]
+        count: u32,
+    },
     /// List file systems.
     List,
     /// Mount a file system on this node.
@@ -1038,6 +1048,7 @@ fn run(cli: Cli) -> Res {
                 max_copies,
                 meta_copies,
                 max_meta_copies,
+                slots: Vec::new(),
             };
             // Validate before touching any disk. The local module reaches
             // remote disks through their servers, which must already
@@ -1706,9 +1717,51 @@ fn run(cli: Cli) -> Res {
                 );
             }
         }
-        Cmd::Fs(FsCmd::Prepare { name }) => prepare(&api.require()?, &name)?,
+        Cmd::Fs(FsCmd::Prepare { name }) => prepare(&api, &name)?,
+        Cmd::Fs(FsCmd::AddSlots { name, count }) => {
+            need_level(&api, 8, "adding log slots")?;
+            let c = api.require()?;
+            let f = c
+                .filesystems
+                .iter()
+                .find(|f| f.name == name)
+                .ok_or("no such file system")?;
+            let target = f.log_slots.saturating_add(count);
+            if count == 0 || target > tesserad::config::MAX_LOG_SLOTS {
+                return Err(format!(
+                    "{name} has {} log slots; it can have 1 to {} more",
+                    f.log_slots,
+                    tesserad::config::MAX_LOG_SLOTS - f.log_slots
+                )
+                .into());
+            }
+            // Unmounted here, the module opens it alone with this node's
+            // own slot.
+            let here = fs_mounted_here(&name)?;
+            if !here {
+                prepare(&api, &name)?;
+            }
+            let n = Module::open()?
+                .add_slots(&tess_proto::ctl::AddSlots {
+                    fs_name: tess_proto::wire::Bytes(name.clone().into_bytes()),
+                    target,
+                })
+                .map_err(|e| -> Box<dyn std::error::Error> {
+                    if !here && tesserad::genl::refused(e.as_ref()) == Some(-16) {
+                        format!(
+                            "{name} is mounted on other nodes: run add-slots on one of them, \
+                             or unmount it everywhere ({e})"
+                        )
+                        .into()
+                    } else {
+                        e
+                    }
+                })?;
+            let (_, c) = api.update(|c| Ok(c.set_log_slots(&name, n)?))?;
+            println!("{name} has {n} log slots, epoch {}", c.cluster.epoch);
+        }
         Cmd::Fs(FsCmd::Mount { name, dir }) => {
-            prepare(&api.require()?, &name)?;
+            prepare(&api, &name)?;
             if mounted_here(&name, &dir) {
                 if std::fs::metadata(&dir).is_ok() {
                     println!("{name} is mounted on {} already", dir.display());
@@ -1783,20 +1836,56 @@ fn run(cli: Cli) -> Res {
     Ok(())
 }
 
-/// Push the mount request of file system `name` for this node. tesserad
-/// keeps it current too; pushing it here makes a mount independent of the
-/// daemon's polling interval.
-fn prepare(c: &ClusterConfig, name: &str) -> Result<(), Box<dyn std::error::Error>> {
+/// Push the mount request of file system `name` for this node, giving
+/// the node a log slot first if it has none (§14.1). tesserad keeps it
+/// current too; pushing it here makes a mount independent of the daemon's
+/// polling interval.
+fn prepare(api: &tesserad::api::Client, name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let mut c = api.require()?;
+    let me = c
+        .node_by_name(&hostname()?)
+        .ok_or("this host is not a cluster node")?
+        .id;
     let f = c
         .filesystems
         .iter()
         .find(|f| f.name == name)
         .ok_or_else(|| format!("no file system {name}"))?;
-    let me = c
-        .node_by_name(&hostname()?)
-        .ok_or("this host is not a cluster node")?
-        .id;
+    if c.slot_of(f, me).is_none() {
+        c = api.update(|c| Ok(c.assign_slot(name, me)?))?.1;
+    }
+    let f = c
+        .filesystems
+        .iter()
+        .find(|f| f.name == name)
+        .ok_or_else(|| format!("no file system {name}"))?;
     Module::open()?.mount_prepare(&c.mount_prepare(f, me)?)?;
+    Ok(())
+}
+
+/// Whether file system `name` is mounted on this node.
+fn fs_mounted_here(name: &str) -> Result<bool, Box<dyn std::error::Error>> {
+    Ok(std::fs::read_to_string("/proc/mounts")?.lines().any(|l| {
+        let mut w = l.split_whitespace();
+        let (src, _, ty) = (w.next(), w.next(), w.next());
+        ty == Some("tessera") && src == Some(name)
+    }))
+}
+
+/// Refuse what the cluster's committed feature level does not have yet
+/// (§18.4).
+fn need_level(
+    api: &tesserad::api::Client,
+    level: u32,
+    what: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let have = api.require()?.cluster.level;
+    if have < level {
+        return Err(format!(
+            "{what} needs feature level {level}, the cluster runs at {have} (tess upgrade commit)"
+        )
+        .into());
+    }
     Ok(())
 }
 

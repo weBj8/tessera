@@ -619,6 +619,11 @@ fn push_module(
         // only advances once everything of this configuration is in.
         module.set_nsds(&cfg.served_nsds(me)?)?;
         for f in &cfg.filesystems {
+            // A node without a slot of it (a node added after it was
+            // made, §14.1) joins the cluster all the same.
+            if cfg.slot_of(f, me).is_none() {
+                continue;
+            }
             module.mount_prepare(&cfg.mount_prepare(f, me)?)?;
         }
         let mut view = cfg.membership(me)?;

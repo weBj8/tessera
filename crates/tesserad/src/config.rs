@@ -376,8 +376,13 @@ pub struct FsConfig {
     pub name: String,
     /// 32 hex digits.
     pub id: String,
-    /// Log slots; node `i` (in node id order) mounts with slot `i`.
+    /// Log slots (§8); `slots` says whose each one is.
     pub log_slots: u32,
+    /// Owner of each log slot: a node id, 0 if free (§14.1). Recorded
+    /// from feature level 8, when the owners first change; empty, slot
+    /// `i` is the `i`-th node in id order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<u32>,
     /// Node running the token server of this file system (§9.7).
     pub token_server: String,
     /// Disks in index order: one NSD name each (replication is per block,
@@ -599,6 +604,10 @@ impl From<std::io::Error> for ConfigError {
     }
 }
 
+/// Most log slots of a file system: their journals are inodes 32–63
+/// (§7.4).
+pub const MAX_LOG_SLOTS: u32 = 32;
+
 fn invalid(s: impl Into<String>) -> ConfigError {
     ConfigError::Invalid(s.into())
 }
@@ -742,6 +751,45 @@ impl ClusterConfig {
                     f.name, f.token_server
                 )));
             }
+            if !f.slots.is_empty() {
+                if self.cluster.level < 8 {
+                    return Err(invalid(format!(
+                        "file system {}: log slot owners need feature level 8",
+                        f.name
+                    )));
+                }
+                if f.slots.len() != f.log_slots as usize {
+                    return Err(invalid(format!(
+                        "file system {}: {} slot owners for {} log slots",
+                        f.name,
+                        f.slots.len(),
+                        f.log_slots
+                    )));
+                }
+                let mut owners = BTreeSet::new();
+                if let Some(n) = f.slots.iter().find(|n| **n != 0 && !owners.insert(**n)) {
+                    return Err(invalid(format!(
+                        "file system {}: node {n} owns two log slots",
+                        f.name
+                    )));
+                }
+            }
+            if f.log_slots > MAX_LOG_SLOTS {
+                return Err(invalid(format!(
+                    "file system {}: at most {MAX_LOG_SLOTS} log slots",
+                    f.name
+                )));
+            }
+            // It serves the file system's tokens once it has a mount
+            // request for it, which only a slot owner gets.
+            if let Some(ts) = self.nodes.iter().find(|n| n.name == f.token_server)
+                && self.slot_of(f, ts.id).is_none()
+            {
+                return Err(invalid(format!(
+                    "file system {}: its token server {} has no log slot",
+                    f.name, f.token_server
+                )));
+            }
             let pools = f.pool_names();
             if pools.len() > tess_proto::ctl::MAX_POOLS
                 || pools.iter().enumerate().any(|(i, p)| {
@@ -867,6 +915,7 @@ impl ClusterConfig {
                 .ok_or_else(|| invalid("no free node id"))?,
         };
         let mut next = self.clone();
+        next.pin_slots();
         next.nodes.push(NodeConfig {
             id,
             name: name.to_owned(),
@@ -879,6 +928,7 @@ impl ClusterConfig {
             level: 0,
         });
         next.nodes.sort_by_key(|n| n.id);
+        self.slots_kept(&next)?;
         next.cluster.epoch += 1;
         next.validate()?;
         *self = next;
@@ -1032,9 +1082,9 @@ impl ClusterConfig {
         })
     }
 
-    /// The mount request of file system `f` for node `local` (§14.6): the
-    /// log slot is the node's position in node id order, and only disks
-    /// attached to `local` get a device path.
+    /// The mount request of file system `f` for node `local` (§14.6): its
+    /// log slot is the one it owns (§14.1), and only disks attached to
+    /// `local` get a device path.
     pub fn mount_prepare(&self, f: &FsConfig, local: u32) -> Result<MountPrepare, ConfigError> {
         let pos = self
             .nodes
@@ -1042,12 +1092,12 @@ impl ClusterConfig {
             .position(|n| n.id == local)
             .ok_or_else(|| invalid(format!("node {local} is not a member")))?;
         let me = &self.nodes.get(pos).ok_or_else(|| invalid("no node"))?.name;
-        if pos as u32 >= f.log_slots {
-            return Err(invalid(format!(
-                "file system {} has {} log slots, node {local} needs slot {pos}",
+        let slot = self.slot_of(f, local).ok_or_else(|| {
+            invalid(format!(
+                "file system {} has {} log slots, none for node {local}",
                 f.name, f.log_slots
-            )));
-        }
+            ))
+        })?;
         let mut disks = Vec::new();
         for (i, name) in f.nsds().into_iter().enumerate() {
             if f.is_removed(i + 1) {
@@ -1086,16 +1136,11 @@ impl ClusterConfig {
             fs_id: parse_hex16(&f.id)?,
             local,
             token_server: self.node_id(&f.token_server)?,
-            slot: pos as u16,
+            slot,
             node_pos: pos as u32,
             n_nodes: self.nodes.len() as u32,
             disks,
-            slot_nodes: self
-                .nodes
-                .iter()
-                .take(f.log_slots as usize)
-                .map(|n| n.id)
-                .collect(),
+            slot_nodes: self.slot_owners(f),
             policy: Bytes(f.policy.clone().into_bytes()),
             data_copies: f.data_copies,
             meta_copies: f.meta_copies,
@@ -1117,12 +1162,137 @@ impl ClusterConfig {
         {
             return Err(invalid(format!("node {id} still serves NSDs or tokens")));
         }
-        let before = self.nodes.len();
-        self.nodes.retain(|n| n.id != id);
-        if self.nodes.len() == before {
+        let mut next = self.clone();
+        // A removed node keeps its slots: its journal may still need
+        // replaying (§14.1).
+        next.pin_slots();
+        let before = next.nodes.len();
+        next.nodes.retain(|n| n.id != id);
+        if next.nodes.len() == before {
             return Err(invalid(format!("no node {id}")));
         }
-        self.cluster.epoch += 1;
+        self.slots_kept(&next)?;
+        next.cluster.epoch += 1;
+        *self = next;
+        Ok(())
+    }
+
+    /// Owner of each log slot of `f` (a node id, 0: free; §14.1): as
+    /// recorded, or slot `i` for the `i`-th node in id order.
+    pub fn slot_owners(&self, f: &FsConfig) -> Vec<u32> {
+        if !f.slots.is_empty() {
+            return f.slots.clone();
+        }
+        self.nodes
+            .iter()
+            .take(f.log_slots as usize)
+            .map(|n| n.id)
+            .collect()
+    }
+
+    /// The log slot of node `node` in `f`, if it has one.
+    pub fn slot_of(&self, f: &FsConfig, node: u32) -> Option<u16> {
+        if node == 0 {
+            return None;
+        }
+        let p = self.slot_owners(f).iter().position(|n| *n == node)?;
+        u16::try_from(p).ok()
+    }
+
+    /// At feature level 8, record the slot owners of every file system as
+    /// they are now, so that no change to the node list moves them.
+    fn pin_slots(&mut self) {
+        if self.cluster.level < 8 {
+            return;
+        }
+        let owners: Vec<Vec<u32>> = self
+            .filesystems
+            .iter()
+            .map(|f| self.slot_owners(f))
+            .collect();
+        for (f, mut o) in self.filesystems.iter_mut().zip(owners) {
+            if f.slots.is_empty() {
+                o.resize(f.log_slots as usize, 0);
+                f.slots = o;
+            }
+        }
+    }
+
+    /// Below feature level 8 a node's slot is its position in id order: a
+    /// change of the node list that would give a slot to another node
+    /// (its journal, maybe not yet replayed) is refused.
+    fn slots_kept(&self, next: &ClusterConfig) -> Result<(), ConfigError> {
+        for (f, g) in self.filesystems.iter().zip(&next.filesystems) {
+            let (a, b) = (self.slot_owners(f), next.slot_owners(g));
+            if a.iter().zip(&b).any(|(x, y)| x != y) {
+                return Err(invalid(format!(
+                    "this would move the log slots of file system {}: commit feature level 8 first (tess upgrade commit)",
+                    f.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Give node `node` a log slot of file system `fs` (§14.1): the one it
+    /// has, or the lowest free one (feature level 8). Returns the slot.
+    pub fn assign_slot(&mut self, fs: &str, node: u32) -> Result<u16, ConfigError> {
+        let f = self
+            .filesystems
+            .iter()
+            .find(|f| f.name == fs)
+            .ok_or_else(|| invalid(format!("no file system {fs}")))?;
+        if let Some(s) = self.slot_of(f, node) {
+            return Ok(s);
+        }
+        if self.cluster.level < 8 {
+            return Err(invalid(format!(
+                "file system {fs} has {} log slots, none for node {node}: commit feature level 8 (tess upgrade commit), then tess fs add-slots {fs}",
+                f.log_slots
+            )));
+        }
+        let mut next = self.clone();
+        next.pin_slots();
+        let f = next
+            .filesystems
+            .iter_mut()
+            .find(|f| f.name == fs)
+            .ok_or_else(|| invalid(format!("no file system {fs}")))?;
+        let Some(s) = f.slots.iter().position(|n| *n == 0) else {
+            return Err(invalid(format!(
+                "file system {fs} has no free log slot for node {node}: run \"tess fs add-slots {fs}\" on a node that mounts it"
+            )));
+        };
+        if let Some(x) = f.slots.get_mut(s) {
+            *x = node;
+        }
+        next.cluster.epoch += 1;
+        next.validate()?;
+        *self = next;
+        u16::try_from(s).map_err(|_| invalid("slot out of range"))
+    }
+
+    /// File system `fs` has `n` log slots on disk (`tess fs add-slots`,
+    /// §18.3): the configuration follows, the new ones free. Never fewer.
+    pub fn set_log_slots(&mut self, fs: &str, n: u32) -> Result<(), ConfigError> {
+        if self.cluster.level < 8 {
+            return Err(invalid("adding log slots needs feature level 8"));
+        }
+        let mut next = self.clone();
+        next.pin_slots();
+        let f = next
+            .filesystems
+            .iter_mut()
+            .find(|f| f.name == fs)
+            .ok_or_else(|| invalid(format!("no file system {fs}")))?;
+        if n <= f.log_slots {
+            return Ok(());
+        }
+        f.log_slots = n;
+        f.slots.resize(n as usize, 0);
+        next.cluster.epoch += 1;
+        next.validate()?;
+        *self = next;
         Ok(())
     }
 
@@ -1229,6 +1399,83 @@ mod tests {
         n.incarnation += 1;
         let (_, _, _, _, from, _) = c.job_claim(3, &fs).unwrap();
         assert_eq!(from, 0, "node 3 takes the chunk node 2 lost");
+    }
+
+    /// Log slot owners (§14.1). Below feature level 8 a node's slot is
+    /// its position, and a node list change that would move one is
+    /// refused. At level 8 the owners are recorded when they first change:
+    /// a removed node keeps its slot and moves nobody's, a node takes the
+    /// lowest free slot, added slots are free.
+    #[test]
+    fn log_slot_owners() {
+        let mut c = three();
+        c.add_nsd(NsdConfig {
+            full_repair: false,
+            name: "d1".into(),
+            id: hex(&[1; 16]),
+            server: "tessera-1".into(),
+            device: "/dev/sdb".into(),
+            fg: 1,
+            state: NsdState::Up,
+        })
+        .unwrap();
+        c.add_fs(FsConfig {
+            name: "fs".into(),
+            id: hex(&[2; 16]),
+            log_slots: 2,
+            token_server: "tessera-1".into(),
+            disks: vec!["d1".into()],
+            ..FsConfig::default()
+        })
+        .unwrap();
+        let f = c.filesystems[0].clone();
+        assert_eq!(c.slot_owners(&f), [1, 2]);
+        assert_eq!(c.mount_prepare(&f, 2).unwrap().slot, 1);
+        // Node 3 has none (its daemon skips the file system).
+        assert_eq!(c.slot_of(&f, 3), None);
+        assert!(c.mount_prepare(&f, 3).is_err());
+
+        let mut old = c.clone();
+        old.cluster.level = 7;
+        assert!(old.assign_slot("fs", 3).is_err());
+        assert!(old.set_log_slots("fs", 3).is_err());
+        let e = old.remove_node(2).unwrap_err().to_string();
+        assert!(e.contains("move the log slots"), "{e}");
+        old.remove_node(3).unwrap();
+        let mut bad = old.clone();
+        bad.filesystems[0].slots = vec![1, 2];
+        assert!(bad.validate().is_err(), "recorded owners below level 8");
+
+        let e = c.assign_slot("fs", 3).unwrap_err().to_string();
+        assert!(e.contains("tess fs add-slots fs"), "{e}");
+        c.set_log_slots("fs", 3).unwrap();
+        assert_eq!(c.filesystems[0].slots, [1, 2, 0]);
+        assert_eq!(c.assign_slot("fs", 3).unwrap(), 2);
+        assert_eq!(c.assign_slot("fs", 3).unwrap(), 2);
+        let p = c.mount_prepare(&c.filesystems[0], 3).unwrap();
+        assert_eq!((p.slot, p.slot_nodes), (2, vec![1, 2, 3]));
+        c.remove_node(2).unwrap();
+        assert_eq!(c.filesystems[0].slots, [1, 2, 3]);
+        assert_eq!(c.mount_prepare(&c.filesystems[0], 3).unwrap().slot, 2);
+        // A new node gets no slot of a full file system.
+        c.add_node(
+            None,
+            "tessera-4",
+            parse_endpoint("10.88.0.14").unwrap(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(c.filesystems[0].slots, [1, 2, 3]);
+        // Never fewer; owners distinct; the token server owns one.
+        c.set_log_slots("fs", 2).unwrap();
+        assert_eq!(c.filesystems[0].log_slots, 3);
+        assert!(c.set_log_slots("fs", MAX_LOG_SLOTS + 1).is_err());
+        for slots in [vec![1, 3, 3], vec![0, 0, 3], vec![1, 3]] {
+            let mut bad = c.clone();
+            bad.filesystems[0].slots = slots;
+            assert!(bad.validate().is_err());
+        }
+        assert_eq!(ClusterConfig::parse(&c.to_toml().unwrap()).unwrap(), c);
     }
 
     #[test]
@@ -1359,6 +1606,7 @@ mod tests {
             max_copies: 0,
             meta_copies: 0,
             max_meta_copies: 0,
+            slots: Vec::new(),
         };
         for n in ["p1", "p2"] {
             c.add_nsd(NsdConfig {

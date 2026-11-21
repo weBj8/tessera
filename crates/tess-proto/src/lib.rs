@@ -50,8 +50,10 @@ pub const PROTO_VERSION: u8 = 1;
 /// `FMAP`/`FWRITTEN`/`FSIZE`, §9.9). Level 6: the S3 gateway's `[s3]`
 /// section in the configuration document (§18a). Level 7: independent
 /// filesets and fileset snapshots, more than 16 snapshots, snapshot ids
-/// from 2^15 on (§16.1, §16.2, descriptor bit `SNAP_SPACES`).
-pub const FEATURE_LEVEL: u32 = 7;
+/// from 2^15 on (§16.1, §16.2, descriptor bit `SNAP_SPACES`). Level 8:
+/// log slot owners recorded in the configuration, log slots added while
+/// mounted (`ADD_SLOTS`, §14.1, §18.3).
+pub const FEATURE_LEVEL: u32 = 8;
 /// Oldest committed level this build can run in (mixed-version window:
 /// N and N+1).
 pub const MIN_FEATURE_LEVEL: u32 = 1;

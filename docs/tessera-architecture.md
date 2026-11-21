@@ -441,7 +441,7 @@ struct DiskInode {               // 1 KiB record: fixed part + tail
 
 ### 7.9 Journals
 
-- Each mounting node owns a log slot (its position in node-id order) and writes its metadata changes to that slot's journal, a system file of 16 MiB of log by default (`--journal-mib`) in `system`, with metadata copies like any metadata. Four blocks after the log hold the slot's missed-update list (§12.4).
+- Each mounting node owns a log slot (the one the configuration assigns it, §14.1) and writes its metadata changes to that slot's journal, a system file of 16 MiB of log by default (`--journal-mib`) in `system`, with metadata copies like any metadata. Four blocks after the log hold the slot's missed-update list (§12.4).
 - The journal is a circular log of 4 KiB pages. A page header has `magic`, `slot`, `used`, `seq` (first LSN in the page), `wrap` (times the log wrapped), `flags` (`COMMIT` on the last page of a group), `tail_lsn` (first LSN of the page's group) and a CRC32C over the page.
 - Records are fragments `kind, flags (CONT, LAST), tx, lsn, body` padded to 8 bytes; a record may span pages but never a commit group.
 - **Commit groups** are physical: `TxBegin`, one `BlockImage` per changed metadata unit (a block, or one inode subblock), `TxEnd{n}`. A group is valid only if its `TxEnd` is present and counts its records. An image names the unit's other copies.
@@ -948,11 +948,12 @@ Peers ping every `ping_ms` (default 1 s) while idle, redial a lost peer every `p
 
 GPFS keeps its configuration in the CCR on the quorum nodes. Tessera keeps it in a Raft group (`tess-raft`, driven by `tesserad`) over the quorum nodes:
 
-- The state is one document: cluster id, name and key fingerprint, nodes (name, id, data address, quorum flag, down flag, incarnation), NSDs (name, id, server, device, failure group, availability), file systems (name, id, log slots, token server, disks, pools, default pool, policy, removed disks, copy counts, read replica policy), parameters, jobs, the S3 gateway's nodes, accounts and buckets (§18a), and the epoch.
+- The state is one document: cluster id, name and key fingerprint, nodes (name, id, data address, quorum flag, down flag, incarnation), NSDs (name, id, server, device, failure group, availability), file systems (name, id, log slots and their owners, token server, disks, pools, default pool, policy, removed disks, copy counts, read replica policy), parameters, jobs, the S3 gateway's nodes, accounts and buckets (§18a), and the epoch.
 - A change is a compare-and-set on the epoch: `tess` reads the document, changes it and sends it with the epoch it read; the leader commits it only if the epoch still matches, then raises the epoch. Concurrent commands never lose updates.
 - Reads go to the leader, which answers when it can prove it is still the leader.
 - Raft log, hard state and snapshots are files under `/var/lib/tessera/raft` (a directory only root can open: the document holds S3 secret keys), each write fsynced before dependent messages go out: a vote or an acknowledgement waits for its write. The requests of a leader or candidate (append, vote) go out first, so a new leader announces itself while its first entry is written; its own vote and entries are durable before it reads the replies. Daemons talk over the admin port (data address, port 1192), authenticated by the cluster key.
 - Raft timeouts count only time the daemon could listen. A tick that waited behind a slow write ages the leader's contact with its followers (its lease, §14.4) but fires no timeout: no node gives up an election, a follower its leader, or a leader its term over messages it has not read yet. A write slower than an election timeout then costs at most an election, not a run of elections that never ends in a leader.
+- **Log slot owners.** A file system's journal slots (§8) belong to nodes. A node takes the lowest free slot the first time it prepares a mount of the file system (GPFS assigns a recovery log to each node that mounts), and keeps it; removing a node never moves another node's slot. A file system without free slots refuses a node that has none until `tess fs add-slots` adds some (§18.3). A configuration without recorded owners (made before feature level 8) gives slot `i` to the `i`-th node in id order, which is what the owners are recorded as when they first change; a node without a slot gets no `MOUNT_PREPARE` for that file system but joins the cluster.
 - `tess` talks to the local daemon on `/run/tessera/tesserad.sock`; followers forward to the leader.
 - Each daemon writes the committed document to `/etc/tessera/cluster.toml` (read-only copy, mode 0600).
 
@@ -990,9 +991,9 @@ A generic netlink family `tessera` (only `CAP_SYS_ADMIN`). Each command carries 
 |---|---|
 | `SET_MEMBERSHIP` | the view: epoch, members with addresses and incarnations, cluster key, transport parameters |
 | `SET_NSDS` | the NSDs this node serves |
-| `MOUNT_PREPARE` | per file system: id, log slot, token server, disks with NSD ids, servers, device paths and availability, slot owners, policy, copy counts, read policy |
+| `MOUNT_PREPARE` | per file system: id, log slot, token server, disks with NSD ids, servers, device paths and availability, slot owners, policy, copy counts, read policy; only for file systems that assign this node a slot |
 | `SET_LEASE`, `EXPEL` | lease; expel |
-| `MKFS`, `ADD_DISK`, `DISK_STATE`, `JOB_STEP`, `FSCK`, `SCRUB`, `POOL`, `QUOTA` | administration through a mount or a private handle |
+| `MKFS`, `ADD_DISK`, `ADD_SLOTS`, `DISK_STATE`, `JOB_STEP`, `FSCK`, `SCRUB`, `POOL`, `QUOTA` | administration through a mount or a private handle |
 | `STATS_GET`, `METRICS` | status and counters (including failing NSDs and unresponsive holders) |
 
 `tesserad` pushes `SET_NSDS` and `MOUNT_PREPARE` before each new view, re-pushes whenever the module's epoch differs from the configuration's (module reload), and polls the module every second.
@@ -1161,6 +1162,7 @@ One CLI, `tess`, talking to the local `tesserad` (root only). Every command corr
 | `nsd create`, `list`, `stop`, `start` | `mmcrnsd`, `mmlsnsd`, `mmchdisk stop/start`, `mmlsdisk` | NSDs |
 | `fs create`, `list`, `delete`, `mount`, `prepare` | `mmcrfs`, `mmlsfs`, `mmdelfs`, `mmmount` | file systems |
 | `fs add-disk`, `remove-disk [--force]` | `mmadddisk`, `mmdeldisk [-p]` | disks while mounted |
+| `fs add-slots` | recovery logs added as nodes mount | log slots while mounted (§18.3) |
 | `fs restripe [--replicate]`, `fs migrate` | `mmrestripefs -b`, `-r`, `-p` | restripe |
 | `fs set-copies [--meta]`, `file set-copies`, `file copies` | `mmchfs -r/-m` + `mmrestripefs -R`, `mmchattr -r`, `mmlsattr` | replication |
 | `fs set-read-replica` | `mmchconfig readReplicaPolicy` | read copy |
@@ -1194,10 +1196,13 @@ One CLI, `tess`, talking to the local `tesserad` (root only). Every command corr
 - **Add** (`mmadddisk`): on a node that mounts the file system, the disk is opened, its allocation map segments are built and it is appended to the disk table, all under the barrier; the descriptor's next generation names it. Other nodes reload the disk table when they get the barrier back and open the disk (waiting up to 60 s for the configuration that names it). A node that adds a disk first opens the disks other nodes added that it has not opened yet, waiting up to 60 s for its configuration to name them as well, so the new disk is the next one of its mount: one added a moment before elsewhere was otherwise taken for the new disk, whose fresh label then failed the check of a disk of the file system. An add that fails before its disk is in the disk table leaves the mount's disks as they were (its disk closed): kept, they differed from the configuration from then on, and every later add on that node failed. New files use it at once; `tess fs restripe` spreads existing ones.
 - **Remove** (`mmdeldisk`): the disk goes `emptying` under the barrier and leaves the descriptor set; a job moves its metadata copies, then its data copies, to other disks of other failure groups; then it is `removed` and its NSD freed. A disk holding metadata can be removed only while no snapshot exists.
 - **Remove a dead disk** (`--force`, §12.9).
+- **Add log slots** (`tess fs add-slots FS [N]`; GPFS adds recovery logs as nodes mount): on a node that mounts the file system, or with it unmounted everywhere, under the barrier. Each new slot gets its journal, sized as slot 0's: the log blocks zeroed, then the missed-update list (§12.4), in metadata blocks with metadata copies, and its entry in the journal table; the descriptor's next generation names the new count last. Other nodes take the count when they get the barrier back and read the descriptor, so quota usage, repair and fsck cover the new slots. An add stopped part way is taken up by the next one (a journal already mapped stays); the configuration's count follows the descriptor's. At most 32 slots (inodes 32–63).
 
 ### 18.4 Rolling upgrade
 
 Each build has a feature level and a minimum level it can run at. `tesserad` reports its version and level at start; `cluster.level` is the committed level, raised by `tess upgrade commit` only when every node reported a build that supports it; a daemon whose build can't run at the committed level stays out of the view. Nodes are upgraded one at a time: unmount, stop the daemon, unload the module, install, load, rejoin, mount.
+
+**Feature level 8**: log slot owners recorded in the configuration and slots added while mounted (§14.1, §18.3). Below it, a node's slot is its position in node-id order, so removing a node is refused when it would move another node's slot.
 
 **Feature level 7**: independent filesets, fileset snapshots, more than 16 snapshots and snapshot ids from 2^15 on (§16.1, §16.2). Until it is committed they are refused; the first one sets the descriptor's `incompat` bit `SNAP_SPACES` (§19.2), so a build without them does not mount the file system.
 

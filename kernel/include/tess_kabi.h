@@ -2891,6 +2891,29 @@ int32_t tess_fsck_parse(const uint8_t *blob,
                         bool *repair);
 
 /**
+ * Name and slot count of a Wire-encoded `AddSlots` request.
+ *
+ * # Safety
+ * `blob` readable for `len`; outputs writable (`name` for `cap`).
+ */
+int32_t tess_add_slots_parse(const uint8_t *blob,
+                             size_t len,
+                             uint8_t *name,
+                             size_t cap,
+                             size_t *name_len,
+                             uint32_t *target);
+
+/**
+ * Grow the file system to `target` log slots (§18.3), through its mount
+ * or a handle of its own (after [`tess_fs_mount`]); the count on disk
+ * goes to `*n`. Retry while it returns `TESS_NEED_*`.
+ *
+ * # Safety
+ * `f` must be live; `n` writable.
+ */
+int32_t tess_fs_add_slots(struct tess_fs *f, uint32_t target, struct tess_ts now, uint32_t *n);
+
+/**
  * Value of extended attribute `name` of `ino` into `buf`; its length goes
  * to `*len` (also when `buf` is NULL or too small: then -ERANGE, or 0 for
  * a NULL `buf`, which asks for the size).

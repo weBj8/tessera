@@ -49,6 +49,9 @@ pub mod genl {
     pub const CMD_DISK_STATE: u8 = 16;
     pub const CMD_FILESET: u8 = 17;
     pub const CMD_SNAPSHOT: u8 = 18;
+    /// `ADD_SLOTS`: blob = [`super::AddSlots`], reply blob = the count
+    /// (u32, little endian).
+    pub const CMD_ADD_SLOTS: u8 = 19;
     /// The single attribute carrying a Wire-encoded body.
     pub const ATTR_BLOB: u16 = 1;
 }
@@ -617,6 +620,16 @@ pub struct DiskStateDone {
 pub struct Fsck {
     pub fs_name: Bytes,
     pub repair: bool,
+}
+
+/// Grow file system `fs_name` to `target` log slots (`ADD_SLOTS`,
+/// §18.3): through its mount on this node, or alone while it is
+/// unmounted on every node.
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct AddSlots {
+    pub fs_name: Bytes,
+    pub target: u32,
 }
 
 /// Most problem lines carried by an [`FsckReport`].

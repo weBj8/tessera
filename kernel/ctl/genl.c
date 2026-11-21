@@ -37,6 +37,7 @@ enum {
 	TESS_CMD_DISK_STATE,
 	TESS_CMD_FILESET,
 	TESS_CMD_SNAPSHOT,
+	TESS_CMD_ADD_SLOTS,
 };
 
 enum {
@@ -751,6 +752,82 @@ free:
 	return err;
 }
 
+/*
+ * Grow a file system's log slots (§18.3): through its mount here (other
+ * nodes may have it mounted too: the core works under the barrier), or,
+ * unmounted here, alone like fsck, refused while any other slot is in
+ * use. The reply is the count on disk.
+ */
+static int tess_add_slots_cmd(struct sk_buff *skb, struct genl_info *info)
+{
+	struct nlattr *a = info->attrs[TESS_A_BLOB];
+	char name[TESS_MAX_FS_NAME];
+	struct tess_sb *s;
+	size_t name_len;
+	u32 target = 0, n = 0, dirty = 0;
+	__le32 out;
+	int err;
+
+	if (!a)
+		return -EINVAL;
+	err = tess_add_slots_parse(nla_data(a), nla_len(a), name, sizeof(name),
+				   &name_len, &target);
+	if (err)
+		return err;
+	s = tess_mount_get_by_name(name, name_len);
+	if (s) {
+		tess_lock(s);
+		err = TESS_RUN(s, tess_fs_add_slots(s->fs, target, tess_now(), &n));
+		if (!err)
+			err = TESS_RUN(s, tess_fs_sync(s->fs));
+		tess_unlock(s);
+		if (!err)
+			pr_info("tessera: %16phN has %u log slots\n", s->fs_id, n);
+		tess_mount_put(s);
+		goto reply;
+	}
+	s = kzalloc(sizeof(*s), GFP_KERNEL);
+	if (!s)
+		return -ENOMEM;
+	mutex_init(&s->lock);
+	mutex_init(&s->open_lock);
+	s->open_lock_init = true;
+	INIT_LIST_HEAD(&s->list);
+	mutex_lock(&tm.lock);
+	s->fs = tess_fs_open(tm.node, name, name_len);
+	mutex_unlock(&tm.lock);
+	if (!s->fs) {
+		kfree(s);
+		return -ENOENT;
+	}
+	s->token_server = tess_fs_ids(s->fs, s->fs_id);
+	err = tess_disks_open(s);
+	if (err)
+		goto free;
+	tess_lock(s);
+	err = TESS_RUN(s, tess_fs_mount(s->fs, tess_now()));
+	if (!err)
+		err = TESS_RUN(s, tess_fs_dirty_slots(s->fs, &dirty));
+	if (!err && dirty)
+		err = -EBUSY;
+	if (!err)
+		err = TESS_RUN(s, tess_fs_add_slots(s->fs, target, tess_now(), &n));
+	/* Leave our slot clean whatever happened. */
+	TESS_RUN(s, tess_fs_unmount(s->fs, tess_now()));
+	tess_unlock(s);
+	if (!err)
+		pr_info("tessera: %16phN has %u log slots\n", s->fs_id, n);
+free:
+	tess_disks_close(s);
+	tess_fs_free(s->fs);
+	kfree(s);
+reply:
+	if (err)
+		return err;
+	out = cpu_to_le32(n);
+	return reply_blob(info, TESS_CMD_ADD_SLOTS, (const u8 *)&out, sizeof(out));
+}
+
 /* Format a file system through this node's disk access paths. */
 static int tess_mkfs(struct sk_buff *skb, struct genl_info *info)
 {
@@ -987,6 +1064,11 @@ static const struct genl_small_ops tess_ops[] = {
 	{
 		.cmd = TESS_CMD_SNAPSHOT,
 		.doit = tess_snapshot_cmd,
+		.flags = GENL_ADMIN_PERM,
+	},
+	{
+		.cmd = TESS_CMD_ADD_SLOTS,
+		.doit = tess_add_slots_cmd,
 		.flags = GENL_ADMIN_PERM,
 	},
 };

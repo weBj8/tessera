@@ -6,7 +6,7 @@
 # on every VM, creates the cluster configuration with `tess`, loads the
 # module, starts tesserad and checks that every node sees all peers up.
 #
-# Usage: tests/vm/harness.sh {deploy|package|restart|up|check|single|cluster|stress|failover|copies|pools|upgrade|chaos|pjdfstest|xfstests|down|logs|all}
+# Usage: tests/vm/harness.sh {deploy|package|restart|up|check|single|cluster|stress|failover|slots|copies|pools|upgrade|chaos|pjdfstest|xfstests|down|logs|all}
 #
 #   up/check  step 1: cluster formation: config store (Raft) on every
 #             node, full TCP mesh
@@ -27,6 +27,8 @@
 #   xfstests  xfstests: XFSTESTS_BATCH=N runs quick-group batches N.. on all VMs at once
 #   failover  node failure: one VM is frozen holding the metadata token;
 #             the others recover its journal and continue; it rejoins
+#   slots     a log slot added while mounted for a node without one; it
+#             mounts with it, fails, is recovered and rejoins
 #   chaos     power cuts, partitions and daemon kills under load on a
 #             two copies of every block (CHAOS_ROUNDS, CHAOS_ACTIONS)
 #
@@ -1434,6 +1436,79 @@ failover() {
 	log "PASS: node failure recovered in $((t1 - t0)) s, $acked synced files kept, node rejoined"
 }
 
+# Log slots added while mounted (§14.1, §18.3): fs3 is made with a slot
+# fewer than the nodes. The last node joins the cluster all the same (its
+# daemon skips fs3) and is refused a mount with a hint; a slot is added
+# while the others write, it mounts with it, its synced files survive its
+# failure (another node replays its new slot), it rejoins, fsck is clean.
+slots() {
+	local m=/mnt/fs3 last=${VMS[-1]} n=${#VMS[@]} v i=1 nsds="" acked deadline
+	up
+	check >/dev/null
+	vm "$BUILD_VM" "tess cluster set --lease-ms 5000 --failure-ms 8000 --ping-ms 500 --peer-timeout-ms 3000"
+	for v in "${VMS[@]:0:$((n - 1))}"; do
+		vm "$v" "tess nsd create d$i --device $(data_disk "$v") --fg $i --force"
+		nsds="$nsds --nsd d$i"
+		i=$((i + 1))
+	done
+	sleep 2
+	log "creating fs3 with $((n - 1)) log slots for $n nodes"
+	vm "$BUILD_VM" "tess fs create fs3$nsds --slots $((n - 1)) --quota && tess fs list"
+	sleep 2
+	for v in "${VMS[@]:0:$((n - 1))}"; do
+		vm "$v" "tess fs mount fs3 $m"
+	done
+	log "$last is in the cluster without a slot of fs3"
+	check >/dev/null
+	if vm "$last" "tess fs mount fs3 $m" >"$LOGS/slots.refused" 2>&1; then
+		log "FAIL: $last mounted fs3 without a log slot"
+		return 1
+	fi
+	cat "$LOGS/slots.refused"
+	grep -q 'no free log slot.*tess fs add-slots fs3' "$LOGS/slots.refused"
+	log "the others write while ${VMS[0]} adds a slot"
+	for v in "${VMS[@]:0:$((n - 1))}"; do
+		vm "$v" "rm -f /root/slots.done; mkdir -p $m/$v; nohup sh -c 'for i in \$(seq 300); do echo \$i >$m/$v/f\$i && sync -f $m/$v/f\$i || exit 1; done; touch /root/slots.done' >/dev/null 2>&1 &"
+	done
+	sleep 2
+	vm "${VMS[0]}" "tess fs add-slots fs3 && tess fs list" | tee "$LOGS/slots.add"
+	grep -q "fs3 has $n log slots" "$LOGS/slots.add"
+	log "$last mounts with the new slot and writes"
+	vm "$last" "rm -f /root/acked; tess fs mount fs3 $m && mkdir -p $m/$last
+		for i in \$(seq 100); do echo \$i >$m/$last/g\$i && sync -f $m/$last/g\$i && echo g\$i >>/root/acked || exit 1; done"
+	deadline=$((SECONDS + 300))
+	for v in "${VMS[@]:0:$((n - 1))}"; do
+		until vm "$v" "test -e /root/slots.done"; do
+			[ $SECONDS -lt $deadline ] || { log "FAIL: the writer on $v did not finish"; return 1; }
+			sleep 2
+		done
+	done
+	for v in "${VMS[@]}"; do
+		[ "$(samecmd "ls $m/$v | wc -l")" = "$([ "$v" = "$last" ] && echo 100 || echo 300)" ]
+	done
+	log "cutting $last off the network: another node replays its slot"
+	net_cut "$last" down
+	vm "${VMS[0]}" "echo survivor >$m/survivor && sync -f $m/survivor"
+	vm "$last" "cat /root/acked" >"$LOGS/slots.acked"
+	acked=$(wc -l <"$LOGS/slots.acked")
+	[ "$acked" = 100 ]
+	vm "${VMS[0]}" "cd $m/$last && for i in \$(seq 100); do test \"\$(cat g\$i)\" = \$i || { echo lost g\$i; exit 1; }; done"
+	net_cut "$last" up
+	deadline=$((SECONDS + 90))
+	until vm "${VMS[0]}" "tess node list" | grep "$last" | grep -q ' up  *1 '; do
+		[ $SECONDS -lt $deadline ] || { log "FAIL: $last did not rejoin"; return 1; }
+		sleep 1
+	done
+	vm "$last" "umount -l $m; sleep 1; tess fs mount fs3 $m && test \"\$(cat $m/survivor)\" = survivor"
+	for v in "${VMS[@]}"; do
+		vm "$v" "umount $m"
+	done
+	vm "$BUILD_VM" "tess fs fsck fs3" | tee "$LOGS/slots.fsck"
+	grep -q ' 0 problems, 0 repaired, 0 orphans' "$LOGS/slots.fsck"
+	logs
+	log "PASS: log slot added while mounted, a node mounted with it, its slot recovered, fsck clean"
+}
+
 # Path of VM $1's second test disk (40 GiB), added to the VM if missing.
 scratch_disk() {
 	local v=$1 sd
@@ -2177,6 +2252,7 @@ check_header) check_header ;;
 single) single ;;
 cluster) cluster ;;
 failover) failover ;;
+slots) slots ;;
 panic) panic_step ;;
 chaos) chaos ;;
 stress) stress ;;
@@ -2191,12 +2267,12 @@ logs) logs ;;
 all)
 	# Each step in its own shell: `set -e` is off inside functions run as
 	# part of an && list, so a failed check would not stop it.
-	for step in deploy up check single cluster stress failover panic copies pools upgrade s3 chaos; do
+	for step in deploy up check single cluster stress failover slots panic copies pools upgrade s3 chaos; do
 		"$0" "$step" || { log "FAIL: step $step"; exit 1; }
 	done
 	;;
 *)
-	echo "usage: $0 {deploy|package|restart|up|check|single|cluster|stress|failover|panic|copies|pools|upgrade|s3|chaos|pjdfstest|xfstests|down|logs|all}" >&2
+	echo "usage: $0 {deploy|package|restart|up|check|single|cluster|stress|failover|slots|panic|copies|pools|upgrade|s3|chaos|pjdfstest|xfstests|down|logs|all}" >&2
 	exit 2
 	;;
 esac
