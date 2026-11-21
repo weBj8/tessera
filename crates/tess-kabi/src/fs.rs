@@ -5719,7 +5719,6 @@ pub unsafe extern "C" fn tess_fs_fileset(
     cap: usize,
     n: *mut u32,
 ) -> i32 {
-    use tess_core::fs::quota::kind;
     // SAFETY: caller contract.
     let (Some(f), name) = (unsafe { fs(f) }, unsafe { slice(name, name_len) }) else {
         return TESS_EINVAL;
@@ -5750,16 +5749,18 @@ pub unsafe extern "C" fn tess_fs_fileset(
         for e in all.iter().filter(|e| ids.contains(&e.id)) {
             // Errors propagate: a missing token (TESS_NEED_TOK) is
             // acquired by TESS_RUN and the call repeated.
-            let q = x.get_quota(kind::FILESET, e.id)?;
+            // No usage without quotas (§16.2).
+            let used = x.fileset_usage(e.id)?;
             v.push(tess_proto::ctl::FilesetInfo {
                 id: e.id,
                 name: tess_proto::wire::Bytes(e.name.clone()),
                 root_ino: e.root_ino,
                 parent: e.parent,
                 created_ns: e.created_ns,
-                used_bytes: q.used_bytes,
-                used_inodes: q.used_inodes,
+                used_bytes: used.map_or(0, |u| u.0),
+                used_inodes: used.map_or(0, |u| u.1),
                 independent: e.independent,
+                counted: used.is_some(),
             });
         }
         Ok(tess_proto::ctl::FilesetReply { filesets: v })

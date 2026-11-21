@@ -395,6 +395,14 @@ single() {
 	vm "$v" "tess fs mount fs1 $mnt && df -h $mnt && grep $mnt /proc/mounts"
 	fsops "$v" write $mnt
 	fsops "$v" verify $mnt
+	# fs1 has no quotas: filesets work and show no usage; quota commands
+	# say quotas are off (§16.2, §16.3).
+	log "filesets without quotas"
+	vm "$v" "set -e; mkdir $mnt/fset && tess fileset create fset $mnt/fset
+		tess fileset list $mnt | grep -Eq '^ +[0-9]+ +fset +dependent .* - +-\$'
+		tess fileset of $mnt/fset | grep -q ' fset '
+		tess fileset delete $mnt fset && rmdir $mnt/fset
+		tess quota report fs1 2>&1 | grep -q 'quotas are off on fs1'"
 	log "preallocation reads zeroes, fiemap reports it unwritten"
 	vfsx_build "$v"
 	vm "$v" "set -e; fallocate -l 8M $mnt/pre && cmp -n 8388608 $mnt/pre /dev/zero

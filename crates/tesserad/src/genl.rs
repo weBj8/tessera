@@ -85,6 +85,27 @@ pub fn is_poisoned(e: &(dyn std::error::Error + 'static)) -> bool {
     e.downcast_ref::<Poisoned>().is_some()
 }
 
+/// The module refused a request with `errno` (negative, as the kernel
+/// returns it); shown as netlink reported it.
+#[derive(Debug)]
+pub struct Refused {
+    pub errno: i32,
+    text: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The errno the module refused a request with, if `e` is that.
+pub fn refused(e: &(dyn std::error::Error + 'static)) -> Option<i32> {
+    e.downcast_ref::<Refused>().map(|r| r.errno)
+}
+
 pub struct Module {
     sock: NlRouter,
     family: u16,
@@ -129,7 +150,16 @@ impl Module {
                 Err(neli::err::RouterError::Nlmsgerr(e)) if *e.error() == -131 => {
                     return Err(Box::new(Poisoned));
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    let errno = match &e {
+                        neli::err::RouterError::Nlmsgerr(m) => *m.error(),
+                        _ => return Err(e.into()),
+                    };
+                    return Err(Box::new(Refused {
+                        errno,
+                        text: e.to_string(),
+                    }));
+                }
             };
             if let Some(p) = r.get_payload()
                 && let Some(a) = p.attrs().get_attr_handle().get_attribute(Attr::Blob)

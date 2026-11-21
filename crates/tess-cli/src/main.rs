@@ -1274,13 +1274,26 @@ fn run(cli: Cli) -> Res {
                     Default::default(),
                 ),
             };
-            let r = Module::open()?.quota(&tess_proto::ctl::Quota {
-                fs_name: tess_proto::wire::Bytes(fs.into_bytes()),
-                op,
-                kind,
-                id,
-                limits,
-            })?;
+            let r = Module::open()?
+                .quota(&tess_proto::ctl::Quota {
+                    fs_name: tess_proto::wire::Bytes(fs.clone().into_bytes()),
+                    op,
+                    kind,
+                    id,
+                    limits,
+                })
+                .map_err(|e| -> Box<dyn std::error::Error> {
+                    // EINVAL: the file system has no quotas (§16.3).
+                    if tesserad::genl::refused(e.as_ref()) == Some(-22) {
+                        format!(
+                            "quotas are off on {fs}: it was made without --quota \
+                             (tess-tools quota on, unmounted on every node, turns them on)"
+                        )
+                        .into()
+                    } else {
+                        e
+                    }
+                })?;
             println!(
                 "{:>8} {:>14} {:>14} {:>14} {:>10} {:>10} {:>10}",
                 match kind {
@@ -1507,6 +1520,12 @@ fn run(cli: Cli) -> Res {
                     "ID", "NAME", "SPACE", "PARENT", "ROOT INODE", "BYTES", "INODES"
                 );
                 for f in r.filesets {
+                    // Not counted without quotas (§16.2).
+                    let (bytes, inodes) = if f.counted {
+                        (human(f.used_bytes), f.used_inodes.to_string())
+                    } else {
+                        ("-".to_string(), "-".to_string())
+                    };
                     println!(
                         "{:>4}  {:<16} {:<11} {:>6} {:>12} {:>10} {:>10}",
                         f.id,
@@ -1518,8 +1537,8 @@ fn run(cli: Cli) -> Res {
                         },
                         f.parent,
                         f.root_ino,
-                        human(f.used_bytes),
-                        f.used_inodes
+                        bytes,
+                        inodes
                     );
                 }
             }
@@ -1638,7 +1657,7 @@ fn run(cli: Cli) -> Res {
                     let (src, _, ty) = (w.next(), w.next(), w.next());
                     ty == Some("tessera") && src == Some(name.as_str())
                 });
-                if !mounted_here && e.to_string().contains("-16") {
+                if !mounted_here && tesserad::genl::refused(e.as_ref()) == Some(-16) {
                     return Err(format!(
                         "{name} is mounted on other nodes: run add-disk on one of them, \
                          or unmount it everywhere ({e})"

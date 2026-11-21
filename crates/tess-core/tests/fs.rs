@@ -5599,6 +5599,46 @@ fn an_unreadable_descriptor_copy_is_missing() {
     assert!(!fs.read_failed(Loc::new(2, 10 * MB), 4096));
 }
 
+/// Without quotas filesets work the same, and their usage is not counted:
+/// `fileset_usage` says so rather than failing, which is what a fileset
+/// listing reports (§16.2, §16.3).
+#[test]
+fn fileset_usage_without_quotas() {
+    use tess_core::fs::quota::kind;
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let dir = create(&mut fs, &mut d, ROOT, "proj", mode::S_IFDIR | 0o755).unwrap();
+    let fid = drive(&mut fs, &mut d, |x| x.fileset_create(b"proj", dir, now())).unwrap();
+    let f = create(&mut fs, &mut d, dir, "f", mode::S_IFREG | 0o644).unwrap();
+    // With quotas: the root and f.
+    let used = drive(&mut fs, &mut d, |x| x.fileset_usage(fid)).unwrap();
+    assert_eq!(used.map(|u| u.1), Some(2));
+
+    while !drive(&mut fs, &mut d, |x| x.quota_switch_step(false, now())).unwrap() {}
+    for id in [0, fid] {
+        assert_eq!(drive(&mut fs, &mut d, |x| x.fileset_usage(id)), Ok(None));
+    }
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.get_quota(kind::FILESET, fid)).map(|_| ()),
+        Err(FsError::Inval)
+    );
+    let other = create(&mut fs, &mut d, ROOT, "other", mode::S_IFDIR | 0o755).unwrap();
+    let fid2 = drive(&mut fs, &mut d, |x| {
+        x.fileset_create(b"other", other, now())
+    })
+    .unwrap();
+    assert_eq!(drive(&mut fs, &mut d, |x| x.fileset_usage(fid2)), Ok(None));
+    assert_eq!(drive(&mut fs, &mut d, |x| x.fileset_of(f)).unwrap(), fid);
+    let names: Vec<Vec<u8>> = drive(&mut fs, &mut d, |x| x.filesets())
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert!(names.contains(&b"proj".to_vec()) && names.contains(&b"other".to_vec()));
+    drive(&mut fs, &mut d, |x| x.fileset_delete(b"other")).unwrap();
+}
+
 /// Quotas are off unless asked for (GPFS `-Q no`), and an offline switch
 /// turns them on (usage counted from the inodes) or off (quota files
 /// freed); the file system stays clean either way (§16.3).

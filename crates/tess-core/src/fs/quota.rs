@@ -600,6 +600,20 @@ impl Fs {
         })
     }
 
+    /// Bytes and inodes charged to fileset `id` (§16.2), `None` when the
+    /// file system has no quotas: nothing is counted then (§16.3), and a
+    /// fileset listing shows no usage rather than failing.
+    pub fn fileset_usage(&mut self, id: u32) -> Result<Option<(u64, u64)>, FsError> {
+        self.ready()?;
+        self.run(|c| {
+            if !c.quota_kind_on(kind::FILESET)? {
+                return Ok(None);
+            }
+            let (bytes, inodes, _, _) = c.usage(kind::FILESET, id)?;
+            Ok(Some((bytes, inodes)))
+        })
+    }
+
     /// Every id of `k` with usage or limits (§18.1 `tess quota report`).
     /// A missing block does not stop the walk: every read it can see is
     /// queued before it fails with `Need` (one read per retry made a

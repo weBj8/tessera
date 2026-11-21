@@ -732,6 +732,9 @@ pub struct FilesetInfo {
     pub used_inodes: u64,
     /// The root of an inode space (§16.2).
     pub independent: bool,
+    /// Usage is counted: the file system has quotas (§16.3). Without,
+    /// `used_bytes` and `used_inodes` are 0.
+    pub counted: bool,
 }
 
 /// Reply to `FILESET`.
