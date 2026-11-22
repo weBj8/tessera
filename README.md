@@ -18,7 +18,7 @@ is no metadata server. Blocks are replicated over failure groups.
 
 ## Status
 
-Version 1.0 (`v1.0.6`, crate version `0.1.0`): a working, stable subset of IBM Storage
+Version 1.0 (`v1.0.7`, crate version `0.1.0`): a working, stable subset of IBM Storage
 Scale for clusters of virtual machines, at or above CephFS on the benchmarks.
 Tested on a three-node cluster of VMs (`tests/vm/harness.sh all`, chaos
 rounds, the pjdfstest POSIX compliance suite):
