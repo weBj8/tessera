@@ -331,6 +331,14 @@ the VM command it was in), each VM's state, the tessera kernel log, the
 stacks of tasks inside tessera, tesserad's log and the cluster's view. The
 log then ends with `== EXIT 124`.
 
+The VM host also runs production work, so the watchdog stops a session
+first and takes its evidence after when a NUMA node of the host is down
+to `--mem-min` MB (default 2048) free or in file cache. Each VM's memory
+is bound to the NUMA node of its pinned CPUs (`tests/vm/limits.sh`: one
+VM on node 0, two on node 1), and the host's ZFS ARC does not give way to
+one node: with two VMs on node 0, a package check ran it out of memory
+and the OOM killer took incusd.
+
 `vault.sh wait NAME [MIN]` returns when the session ends, also when it
 died without an `EXIT` line, or after `MIN` minutes (900), and prints its
 steps, `FAIL` lines and the watchdog's evidence. Exit status: 0 passed,

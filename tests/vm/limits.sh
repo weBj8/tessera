@@ -56,8 +56,11 @@ RIOPS=${LIMIT_RIOPS:-20000}
 WIOPS=${LIMIT_WIOPS:-10000}
 NET=${LIMIT_NET:-10Gbit}
 # Four physical cores each, no hyperthread shared between VMs: node 0's
-# CPUs are the even ones, cpu N and N+28 are siblings.
-read -r -a CPUS <<<"${LIMIT_CPUS:-0,2,4,6 1,3,5,7 8,10,12,14}"
+# CPUs are the even ones, cpu N and N+28 are siblings. Incus binds a
+# pinned VM's memory to its CPUs' NUMA node, and the host's ZFS ARC fills
+# both nodes: one VM on node 0 and two on node 1, which has more to give
+# (two on node 0 ran it out of memory, 2026-11-21, killing incusd).
+read -r -a CPUS <<<"${LIMIT_CPUS:-0,2,4,6 1,3,5,7 9,11,13,15}"
 CG=/sys/fs/cgroup/system.slice/incus.service
 BLOCK=${LIMIT_BLOCK:-4KiB}
 

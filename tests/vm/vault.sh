@@ -4,7 +4,7 @@
 # running when this machine or the agent driving it goes away. The tree is
 # copied to $VAULT_DIR on the host; edits here do not touch a running test.
 #
-#   tests/vm/vault.sh start [--after-all] [--stall MIN] [--max MIN] NAME 'CMD'
+#   tests/vm/vault.sh start [--after-all] [--stall MIN] [--max MIN] [--mem-min MB] NAME 'CMD'
 #   tests/vm/vault.sh wait NAME [MIN]   until NAME ends (at most MIN, 900): summary
 #   tests/vm/vault.sh status            sessions and the last lines of each log
 #   tests/vm/vault.sh log NAME [N]      the last N (40) lines of NAME's log
@@ -19,9 +19,11 @@
 # the other (`start` waits for running ones with --after-all).
 #
 # Nothing waits forever: tests/vm/watchdog.sh runs next to the command and
-# stops it when its logs show no progress for --stall minutes (30) or it
-# has run --max minutes (720), saving what explains the hang to
-# $VAULT_DIR/NAME.stall ("== EXIT 124"). `wait` returns when the session
+# stops it when its logs show no progress for --stall minutes (30), it
+# has run --max minutes (720), or a NUMA node of the host is down to
+# --mem-min MB (2048) free or in file cache (the host runs production
+# work), saving what explains it to $VAULT_DIR/NAME.stall ("== EXIT
+# 124"). `wait` returns when the session
 # ends, also when it died without an EXIT line, and fails after MIN
 # minutes; its exit status: 0 passed, 1 failed (an EXIT status or a FAIL
 # line), 2 stopped by the watchdog, 3 died, 4 still running at MIN.
@@ -41,13 +43,14 @@ sync_tree() {
 
 case ${1:-status} in
 start)
-	after='' stall=30 max=720
+	after='' stall=30 max=720 memmin=2048
 	shift
 	while :; do
 		case $1 in
 		--after-all) after=1 ;;
 		--stall) stall=$2; shift ;;
 		--max) max=$2; shift ;;
+		--mem-min) memmin=$2; shift ;;
 		*) break ;;
 		esac
 		shift
@@ -81,17 +84,18 @@ cd $DIR/$name || exit 1
 	TESS_HOST=local TESS_SKIP_HEADER_CHECK=1 setsid sh ../$name.cmd </dev/null &
 	pid=\$!
 	echo \$pid >../$name.pgid
-	STALL_MIN=$stall MAX_MIN=$max VAULT_DIR=$DIR bash tests/vm/watchdog.sh \$pid $name &
+	STALL_MIN=$stall MAX_MIN=$max MEM_MIN_MB=$memmin VAULT_DIR=$DIR bash tests/vm/watchdog.sh \$pid $name &
 	wd=\$!
 	wait \$pid
 	st=\$?
-	kill \$wd 2>/dev/null
+	# Stopped by the watchdog: it may still be taking the evidence.
+	if [ -e ../$name.stalled ]; then wait \$wd; else kill \$wd 2>/dev/null; fi
 	[ -e ../$name.stalled ] && st=124
 	echo "== EXIT \$st  \$(date)"
 } 2>&1 | tee ../$name.log
 RUN
 	ssh "$HOST" "tmux new-session -d -s tess-$name 'sh $DIR/$name.run'"
-	echo "started tess-$name on $HOST; log: $DIR/$name.log (watchdog: stall $stall min, max $max min)"
+	echo "started tess-$name on $HOST; log: $DIR/$name.log (watchdog: stall $stall min, max $max min, memory $memmin MB)"
 	;;
 wait)
 	name=$2
