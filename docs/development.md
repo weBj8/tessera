@@ -56,7 +56,12 @@ make -C kernel            # KDIR=... for another kernel tree
 ```
 
 `kernel/Kbuild` builds `tess-kabi` as a static library for the kernel's own
-target spec (`scripts/target.json` in the kernel build tree) with
+target spec (`scripts/target.json` in the kernel build tree; header
+packages of kernels built without Rust, such as liquorix, lack it, and the
+build then makes `kernel/target.json` with the kernel's own
+`scripts/generate_rust_target.rs` from its configuration, for the version
+of the rustc that builds `tess-kabi`; `TESS_GEN_TARGET=1` makes it even
+when the kernel ships one) with
 `RUSTC_BOOTSTRAP=1 -Zbuild-std=core,alloc`, copying the kernel's Rust codegen
 flags by hand, then links it with `--gc-sections` into `tess_rust.o`,
 keeping only what the exported `tess_*` functions need. The development VMs

@@ -13,6 +13,8 @@
 /kernel/Module.symvers
 /kernel/modules.order
 /kernel/libtess_kabi.a
+/kernel/target.json
+/kernel/generate_rust_target
 tests/vm/run-*.sh
 /compile_commands.json
 /dist/prebuilt/

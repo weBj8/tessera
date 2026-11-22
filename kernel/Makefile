@@ -6,6 +6,6 @@ all:
 
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
-	rm -rf rust-target
+	rm -rf rust-target target.json generate_rust_target
 
 .PHONY: all clean

@@ -22,10 +22,41 @@ TESS_RUSTFLAGS := -Cpanic=abort -Cforce-unwind-tables=n -Crelocation-model=stati
 
 TESS_CARGO_TARGET := $(abspath $(obj))/rust-target
 
-$(obj)/libtess_kabi.a: FORCE
+# The kernel's Rust target spec, scripts/target.json. Header packages of
+# kernels built without Rust (liquorix) lack it: it is made here as the
+# kernel makes it, by the kernel's own generator from the kernel's
+# configuration, with the version of the rustc that builds tess-kabi (the
+# spec's format follows it). TESS_GEN_TARGET=1 makes it even when the
+# kernel has one (a check of this rule).
+TESS_KTARGET := $(objtree)/scripts/target.json
+TESS_GEN_RS := $(firstword $(wildcard $(objtree)/scripts/generate_rust_target.rs \
+	$(srctree)/scripts/generate_rust_target.rs))
+ifeq ($(if $(TESS_GEN_TARGET),,$(wildcard $(TESS_KTARGET))),)
+TESS_TARGET := $(abspath $(obj))/target.json
+TESS_TARGET_DEP := $(obj)/target.json
+else
+TESS_TARGET := $(TESS_KTARGET)
+TESS_TARGET_DEP :=
+endif
+
+quiet_cmd_rust_target = GEN     $@
+      cmd_rust_target = \
+	test -n "$(TESS_GEN_RS)" || { echo "tessera: $(objtree) has neither scripts/target.json nor scripts/generate_rust_target.rs" >&2; false; } && \
+	cd $(src)/.. && \
+	rustc --edition 2021 -O -o $(abspath $(obj))/generate_rust_target $(TESS_GEN_RS) && \
+	v=$$(rustc --version | sed -E 's/^rustc ([0-9]+)\.([0-9]+)\.([0-9]+).*/\1 \2 \3/' | \
+		awk '{ print $$1 * 100000 + $$2 * 100 + $$3 }') && \
+	{ grep -v '^CONFIG_RUSTC_VERSION=' $(objtree)/include/config/auto.conf; \
+	  echo "CONFIG_RUSTC_VERSION=$$v"; } | $(abspath $(obj))/generate_rust_target >$(abspath $@).tmp && \
+	mv $(abspath $@).tmp $(abspath $@)
+
+$(obj)/target.json: $(objtree)/include/config/auto.conf FORCE
+	$(call if_changed,rust_target)
+
+$(obj)/libtess_kabi.a: $(TESS_TARGET_DEP) FORCE
 	$(Q)cd $(src)/.. && RUSTC_BOOTSTRAP=1 RUSTFLAGS="$(TESS_RUSTFLAGS)" \
 		cargo build --release --quiet -p tess-kabi \
-		-Zbuild-std=core,alloc -Zjson-target-spec --target $(objtree)/scripts/target.json \
+		-Zbuild-std=core,alloc -Zjson-target-spec --target $(TESS_TARGET) \
 		--target-dir $(TESS_CARGO_TARGET)
 	$(Q)cp $(TESS_CARGO_TARGET)/target/release/libtess_kabi.a $@
 
@@ -45,4 +76,4 @@ quiet_cmd_ld_rust = LD [R]  $@
 $(obj)/tess_rust.o: $(obj)/libtess_kabi.a FORCE
 	$(call if_changed,ld_rust)
 
-targets += libtess_kabi.a tess_rust.o
+targets += libtess_kabi.a tess_rust.o target.json
