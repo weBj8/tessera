@@ -194,6 +194,7 @@ Node settings of `tessera.ko`, in `/etc/modprobe.d/tessera.conf`
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
+| `tcp_conns` | 4 | TCP connections per peer pair when both nodes support pooling (§13.1, GPFS `maxTcpConnsPerNodeConn`): one control connection plus auxiliary NSD data connections. 1 to 16 |
 | `job_workers` | 4 | Files this node moves at once in a block copy job (repair, replication, restripe, disk emptying, migration; §18.2, GPFS `pitWorkerThreadsPerNode`). 1 to 64 |
 | `job_mibps` | 0 | Cap on this node's block copy job I/O in MiB/s (GPFS QoS, the maintenance class); 0 for none |
 

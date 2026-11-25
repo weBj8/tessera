@@ -25,7 +25,9 @@ use tess_proto::msg::{
 use tess_proto::types::{DataLoc, Epochs, IoClass, Mode, NodeId, Range64, TessErr, TokenKey};
 
 use crate::allocmgr::AllocMgr;
-use crate::net::{Action, Event, Node, Request};
+use crate::net::{
+    Action, ConnId, DirectDecision, Event, Node, Request, RxBulkKind, RxBulkState, RxDirect,
+};
 use crate::plock::PlockTable;
 use crate::tok::{Acquire, Step, TokServer};
 
@@ -473,6 +475,180 @@ impl Services {
         &mut self.node
     }
 
+    /// Receive bytes on `conn`, pausing at the start of any direct-bulk
+    /// `NsdReadReply` or `NsdWrite` payload so the embedder reads `bulk`
+    /// straight from the socket into its destination buffer (§13.2).
+    pub fn recv_step(
+        &mut self,
+        conn: ConnId,
+        data: &[u8],
+        now_ns: u64,
+    ) -> (usize, Option<RxDirect>) {
+        let epoch = self.node.epoch();
+        let calls = &self.calls;
+        self.node.recv_step(conn, data, now_ns, |peer, hdr, body| {
+            let tail_len = tess_proto::frame::trailer_len(hdr.flags) as u32;
+            match (hdr.kind, hdr.service, hdr.op) {
+                // Client receiving `NsdReadReply` (Nsd/1, Ok).
+                (Kind::Reply, tess_proto::frame::Svc::Nsd, 1) if hdr.status == TessErr::Ok => {
+                    let (decoded, rest) =
+                        match Body::decode_for(Op::NsdRead, Kind::Reply, TessErr::Ok, body) {
+                            Ok(x) => x,
+                            Err(e) => return DirectDecision::ProtoError(e),
+                        };
+                    if let Err(e) = catalog::parse_exts(rest) {
+                        return DirectDecision::ProtoError(e);
+                    }
+                    let Body::NsdReadReply(m) = decoded else {
+                        return DirectDecision::ProtoError(tess_proto::wire::WireError::UnknownOp);
+                    };
+                    if m.len != hdr.bulk_len {
+                        return DirectDecision::ProtoError(tess_proto::wire::WireError::Invalid);
+                    }
+                    let cookie = match calls.get(&hdr.xid) {
+                        Some(Pending::Nsd {
+                            cookie,
+                            op: Op::NsdRead,
+                        }) => *cookie,
+                        _ => 0,
+                    };
+                    DirectDecision::Direct(
+                        RxDirect {
+                            kind: RxBulkKind::Call { cookie },
+                            bulk_len: hdr.bulk_len,
+                            tail_len,
+                        },
+                        RxBulkState::ReadReply {
+                            xid: hdr.xid,
+                            peer,
+                            expected_crc: m.crc32c,
+                        },
+                    )
+                }
+                // Server receiving `NsdWrite` (Nsd/2) in the current or newer epoch.
+                (Kind::Request, tess_proto::frame::Svc::Nsd, 2) if hdr.mem_epoch >= epoch => {
+                    let parsed = Body::decode_for(Op::NsdWrite, Kind::Request, TessErr::Ok, body)
+                        .and_then(|(b, rest)| {
+                            catalog::parse_exts(rest)?;
+                            Ok(b)
+                        });
+                    match parsed {
+                        Ok(Body::NsdWrite(m)) => {
+                            let valid_proto = u64::from(m.nsect) * SECTOR
+                                == u64::from(hdr.bulk_len)
+                                && m.data == DataLoc::Tcp;
+                            let kind = if valid_proto {
+                                RxBulkKind::Serve
+                            } else {
+                                RxBulkKind::Call { cookie: 0 }
+                            };
+                            DirectDecision::Direct(
+                                RxDirect {
+                                    kind,
+                                    bulk_len: hdr.bulk_len,
+                                    tail_len,
+                                },
+                                RxBulkState::WriteReq {
+                                    from: peer,
+                                    xid: hdr.xid,
+                                    nsd_id: m.nsd_id,
+                                    sector: m.sector,
+                                    nsect: m.nsect,
+                                    expected_crc: m.data_crc,
+                                    valid_proto,
+                                },
+                            )
+                        }
+                        _ => DirectDecision::Direct(
+                            RxDirect {
+                                kind: RxBulkKind::Call { cookie: 0 },
+                                bulk_len: hdr.bulk_len,
+                                tail_len,
+                            },
+                            RxBulkState::WriteReq {
+                                from: peer,
+                                xid: hdr.xid,
+                                nsd_id: [0; 16],
+                                sector: 0,
+                                nsect: 0,
+                                expected_crc: 0,
+                                valid_proto: false,
+                            },
+                        ),
+                    }
+                }
+                _ => DirectDecision::NotDirect,
+            }
+        })
+    }
+
+    /// Complete a direct bulk receive started by [`Services::recv_step`].
+    pub fn finish_bulk(&mut self, conn: ConnId, crc: u32, has_buf: bool, tail: &[u8], now_ns: u64) {
+        let Some((hdr, state)) = self.node.finish_bulk(conn, crc, has_buf, tail, now_ns) else {
+            return;
+        };
+        match state {
+            RxBulkState::ReadReply {
+                xid,
+                peer,
+                expected_crc,
+            } => {
+                if !self.node.complete_call(xid, peer) {
+                    self.calls.remove(&xid);
+                    return;
+                }
+                let Some(Pending::Nsd { cookie, .. }) = self.calls.remove(&xid) else {
+                    return;
+                };
+                let status = if has_buf && crc == expected_crc {
+                    TessErr::Ok
+                } else {
+                    TessErr::Corrupt
+                };
+                self.out.push_back(Out::NsdDone {
+                    cookie,
+                    status,
+                    data: Vec::new(),
+                    size: u64::from(hdr.bulk_len),
+                });
+            }
+            RxBulkState::WriteReq {
+                from,
+                xid,
+                nsd_id,
+                sector,
+                nsect,
+                expected_crc,
+                valid_proto,
+            } => {
+                let (svc, code) = Op::NsdWrite.code();
+                if hdr.mem_epoch < self.node.epoch() {
+                    self.node
+                        .reply(from, xid, svc, code, TessErr::StaleEpoch, &[], &[]);
+                } else if !valid_proto {
+                    self.node
+                        .reply(from, xid, svc, code, TessErr::Proto, &[], &[]);
+                } else if !has_buf {
+                    self.node
+                        .reply(from, xid, svc, code, TessErr::NoMem, &[], &[]);
+                } else if crc != expected_crc {
+                    self.node
+                        .reply(from, xid, svc, code, TessErr::Corrupt, &[], &[]);
+                } else {
+                    let req = Request {
+                        from,
+                        xid,
+                        service: svc,
+                        op: code,
+                        body: Vec::new(),
+                        bulk: Vec::new(),
+                    };
+                    self.serve(&req, ServeOp::Write, nsd_id, sector, nsect, Vec::new());
+                }
+            }
+        }
+    }
+
     /// Install a membership view (§14.3). Nodes that left it failed (or
     /// were removed): their tokens go into recovery.
     pub fn set_membership(
@@ -900,7 +1076,8 @@ impl Services {
                 } else if crc32c(&r.bulk) != m.data_crc {
                     self.reply_err(&r, TessErr::Corrupt);
                 } else {
-                    let data = r.bulk.clone();
+                    let mut r = r;
+                    let data = core::mem::take(&mut r.bulk);
                     self.serve(&r, ServeOp::Write, m.nsd_id, m.sector, m.nsect, data);
                 }
             }
@@ -1009,6 +1186,48 @@ impl Services {
         self.reply(from, xid, &body, bulk);
     }
 
+    /// Zero-copy scatter-gather reply to an [`Out::Serve`] read when `from`
+    /// is a remote peer (`data` stays in the caller's pooled buffer); falls
+    /// back to [`Services::serve_reply_crc`] for loopback, errors and
+    /// non-read replies.
+    #[allow(clippy::too_many_arguments)]
+    pub fn serve_reply_split(
+        &mut self,
+        from: NodeId,
+        xid: u64,
+        op: ServeOp,
+        status: TessErr,
+        data: &[u8],
+        size: u64,
+        crc: u32,
+    ) {
+        if status != TessErr::Ok
+            || op != ServeOp::Read
+            || data.is_empty()
+            || self.node.local() == Some(from)
+        {
+            let crc_opt = (op == ServeOp::Read).then_some(crc);
+            self.serve_reply_crc(from, xid, op, status, data, size, crc_opt);
+            return;
+        }
+        let Ok(len) = u32::try_from(data.len()) else {
+            let (svc, code) = Op::NsdRead.code();
+            self.node
+                .reply(from, xid, svc, code, TessErr::Proto, &[], &[]);
+            return;
+        };
+        let body = Body::NsdReadReply(NsdReadReply { len, crc32c: crc });
+        let (svc, code) = Op::NsdRead.code();
+        match body.encode() {
+            Ok(b) => self
+                .node
+                .reply_split(from, xid, svc, code, &b, len, Some(crc), 0),
+            Err(_) => self
+                .node
+                .reply(from, xid, svc, code, TessErr::Proto, &[], &[]),
+        }
+    }
+
     /// Answer an [`Out::Revoke`] with an encoded `TokRevokeReply`.
     pub fn tok_revoke_reply(&mut self, from: NodeId, xid: u64, reply: &[u8]) {
         let (svc, code) = Op::TokRevoke.code();
@@ -1061,6 +1280,65 @@ impl Services {
             data_crc: crc32c(data),
         });
         self.nsd_call(cookie, server, body, data);
+    }
+
+    /// Zero-copy scatter-gather variant of [`Services::nsd_write`] with
+    /// `data_crc` already computed outside the module lock; `data` stays in
+    /// the caller's buffer (`bulk_cookie = cookie`) when `server` is remote.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nsd_write_split(
+        &mut self,
+        cookie: u64,
+        server: NodeId,
+        nsd_id: [u8; 16],
+        off: u64,
+        data: &[u8],
+        data_crc: u32,
+    ) {
+        let body = Body::NsdWrite(NsdWrite {
+            nsd_id,
+            sector: off / SECTOR,
+            nsect: (data.len() as u64 / SECTOR) as u32,
+            flags: 0,
+            class: IoClass::Meta,
+            data: DataLoc::Tcp,
+            data_crc,
+        });
+        if data.is_empty() || self.node.local() == Some(server) {
+            self.nsd_call(cookie, server, body, data);
+            return;
+        }
+        let Ok(bulk_len) = u32::try_from(data.len()) else {
+            self.out.push_back(Out::NsdDone {
+                cookie,
+                status: TessErr::Proto,
+                data: Vec::new(),
+                size: 0,
+            });
+            return;
+        };
+        let (svc, code) = Op::NsdWrite.code();
+        let res = encode(&body, None).and_then(|b| {
+            self.node
+                .call_split(server, svc, code, &b, bulk_len, Some(data_crc), cookie)
+        });
+        match res {
+            Ok(xid) => {
+                self.calls.insert(
+                    xid,
+                    Pending::Nsd {
+                        cookie,
+                        op: Op::NsdWrite,
+                    },
+                );
+            }
+            Err(e) => self.out.push_back(Out::NsdDone {
+                cookie,
+                status: e,
+                data: Vec::new(),
+                size: 0,
+            }),
+        }
     }
 
     /// Send `r` to the allocation manager of `fs_id` (its token server,

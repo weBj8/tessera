@@ -42,6 +42,7 @@ static struct inode *tess_alloc_inode(struct super_block *sb)
 	atomic_long_set(&ti->dgen, 0);
 	atomic64_set(&ti->fdata_seq, 0);
 	atomic64_set(&ti->fdata_flushed, 0);
+	INIT_LIST_HEAD(&ti->uw_dios);
 	return &ti->vfs;
 }
 

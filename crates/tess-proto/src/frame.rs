@@ -22,6 +22,10 @@ pub const MAGIC: u16 = 0x5453;
 pub const HEADER_SIZE: usize = 64;
 /// Offset of `crc32c` inside the header.
 const CRC_OFF: usize = 52;
+/// Maximum `HEADER_SIZE + body_len` encoded by [`build_split`].
+pub const SPLIT_HEAD_MAX: usize = 128;
+/// Maximum trailer length after `bulk` (`4` CRC32C + `16` MAC).
+pub const SPLIT_TAIL_MAX: usize = 20;
 
 /// Frame kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -246,18 +250,23 @@ impl RpcHeader {
 
     /// Bytes on a TCP stream after the header.
     pub fn tail_len(&self) -> usize {
-        let csum = if self.flags & flags::BULK_CSUM != 0 {
-            4
-        } else {
-            0
-        };
-        let mac = if self.flags & flags::MAC != 0 {
-            crate::auth::MAC_LEN
-        } else {
-            0
-        };
-        self.body_len as usize + self.bulk_len as usize + csum + mac
+        self.body_len as usize + self.bulk_len as usize + trailer_len(self.flags)
     }
+}
+
+/// Trailer bytes after `bulk` on a TCP stream (`BULK_CSUM` + `MAC`).
+pub fn trailer_len(hdr_flags: u32) -> usize {
+    let csum = if hdr_flags & flags::BULK_CSUM != 0 {
+        4
+    } else {
+        0
+    };
+    let mac = if hdr_flags & flags::MAC != 0 {
+        crate::auth::MAC_LEN
+    } else {
+        0
+    };
+    csum + mac
 }
 
 fn header_crc(h: &[u8; HEADER_SIZE]) -> u32 {
@@ -335,6 +344,118 @@ pub fn parse(buf: &[u8]) -> Result<Parsed<'_>, WireError> {
             mac,
         },
         used: total,
+    })
+}
+
+/// Verified frame header and body at the start of a stream buffer, before
+/// `bulk` is read (§13.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedHead<'a> {
+    pub header: RpcHeader,
+    pub body: &'a [u8],
+    /// Header and body bytes (`HEADER_SIZE + body_len`), covered by any MAC.
+    pub covered: &'a [u8],
+    pub head_len: usize,
+}
+
+/// Parse and verify the 64-byte header and `body` at the front of `buf`
+/// without requiring `bulk` or the trailer to be buffered yet.
+///
+/// Rejects a malformed header as soon as 64 bytes are present, and verifies
+/// the header+body CRC32C once `HEADER_SIZE + body_len` bytes are present.
+/// Returns `Ok(None)` when more bytes are needed to reach the end of `body`.
+pub fn parse_head(buf: &[u8]) -> Result<Option<ParsedHead<'_>>, WireError> {
+    let Some(hb) = buf.get(..HEADER_SIZE) else {
+        return Ok(None);
+    };
+    let mut h = [0u8; HEADER_SIZE];
+    h.copy_from_slice(hb);
+    let header = RpcHeader::decode(&h)?;
+    let head_len = HEADER_SIZE + header.body_len as usize;
+    let Some(covered) = buf.get(..head_len) else {
+        return Ok(None);
+    };
+    let body = covered.get(HEADER_SIZE..).ok_or(WireError::Truncated)?;
+    if crc32c_update(crc32c_skip(&h, CRC_OFF), body) != header_crc(&h) {
+        return Err(WireError::BadCrc);
+    }
+    Ok(Some(ParsedHead {
+        header,
+        body,
+        covered,
+        head_len,
+    }))
+}
+
+/// Encoded header+body and trailer of a frame whose bulk payload remains in
+/// an external buffer for scatter-gather send (§13.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitFrame {
+    pub head: [u8; SPLIT_HEAD_MAX],
+    pub head_len: usize,
+    pub bulk_len: u32,
+    pub tail: [u8; SPLIT_TAIL_MAX],
+    pub tail_len: usize,
+}
+
+/// Encode header+body and trailer without copying `bulk`. The wire stream
+/// `head[..head_len] || bulk || tail[..tail_len]` is byte-for-byte identical
+/// to [`build`] / [`build_sealed`].
+pub fn build_split(
+    mut header: RpcHeader,
+    body: &[u8],
+    bulk_len: u32,
+    bulk_crc32c: Option<u32>,
+    session: Option<&mut crate::auth::Session>,
+) -> Result<SplitFrame, WireError> {
+    if session.is_some() {
+        header.flags |= flags::MAC;
+    } else {
+        header.flags &= !flags::MAC;
+    }
+    header.body_len = u32::try_from(body.len()).map_err(|_| WireError::TooLarge)?;
+    header.bulk_len = bulk_len;
+    if bulk_len == 0 {
+        header.flags &= !(flags::HAS_BULK | flags::BULK_CSUM);
+    } else {
+        header.flags |= flags::HAS_BULK;
+    }
+    header.check()?;
+    let head_len = HEADER_SIZE + body.len();
+    if head_len > SPLIT_HEAD_MAX {
+        return Err(WireError::TooLarge);
+    }
+    let h = header.encode(body);
+    let mut head = [0u8; SPLIT_HEAD_MAX];
+    if let Some(d) = head.get_mut(..HEADER_SIZE) {
+        d.copy_from_slice(&h);
+    }
+    if let Some(d) = head.get_mut(HEADER_SIZE..head_len) {
+        d.copy_from_slice(body);
+    }
+    let mut tail = [0u8; SPLIT_TAIL_MAX];
+    let mut tail_len = 0usize;
+    if header.flags & flags::BULK_CSUM != 0 {
+        let crc = bulk_crc32c.ok_or(WireError::Invalid)?;
+        if let Some(d) = tail.get_mut(..4) {
+            d.copy_from_slice(&crc.to_le_bytes());
+        }
+        tail_len += 4;
+    }
+    if let Some(s) = session {
+        let covered = head.get(..head_len).ok_or(WireError::Truncated)?;
+        let m = s.seal(covered);
+        if let Some(d) = tail.get_mut(tail_len..tail_len + crate::auth::MAC_LEN) {
+            d.copy_from_slice(&m);
+        }
+        tail_len += crate::auth::MAC_LEN;
+    }
+    Ok(SplitFrame {
+        head,
+        head_len,
+        bulk_len,
+        tail,
+        tail_len,
     })
 }
 

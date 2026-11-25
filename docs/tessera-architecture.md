@@ -766,7 +766,7 @@ Prefetch reads run on a per-node workqueue (64 in flight), so one application th
 
 ### 11.6 Direct I/O
 
-`O_DIRECT` reads and writes take the same range token and flush and invalidate overlapping cached pages first. As in GPFS, whose direct I/O bypasses the pagepool, the data goes straight between the application's memory and the disks: up to 4 MiB of it at a time, the user pages are pinned and mapped into one kernel range, each block piece is mapped, and the pieces go at once (§11.4, several I/Os in flight), pieces next to each other on disk as one I/O. Whole blocks of a new allocation are written `UNWRITTEN`, flushed and marked written after the I/O, never zeroed first. What can't go that way (a read whose end at EOF is not a whole sector, memory that can't be mapped) goes one block at a time through a bounce buffer. Unaligned direct I/O falls back to buffered I/O.
+`O_DIRECT` reads and writes take the same range token and flush and invalidate overlapping cached pages first. As in GPFS, whose direct I/O bypasses the pagepool, the data goes straight between the application's memory and the disks: the user pages are pinned and mapped into one kernel range (up to 64 MiB for an asynchronous request, 4 MiB per chunk for a synchronous one), each block piece is mapped, and the pieces go at once (§11.4, several I/Os in flight), pieces next to each other on disk as one I/O. Asynchronous `kiocb` requests (`libaio`, `io_uring`) submit their local bios and remote NSD calls without waiting and return `-EIOCBQUEUED` at once; when the last piece finishes, a completion workqueue retries any transient failure, flushes and marks `UNWRITTEN` blocks written, updates `i_size`, honours `DSYNC`/`SYNC`, unmaps and unpins the user pages, releases the range token pin and calls `ki_complete`. Whole blocks of a new allocation are written `UNWRITTEN`, flushed and marked written after the I/O, never zeroed first; overlapping writes wait for in-flight `UNWRITTEN` direct I/O on the same blocks, and `truncate`, `fallocate`, block migration and replica compare wait for all in-flight direct I/O (`inode_dio_wait`) under the exclusive inode lock. What can't go straight from user pages (a read whose end at EOF is not a whole sector, `O_APPEND`, or memory that can't be mapped) goes through the synchronous bounce-buffer path.
 
 ### 11.7 mmap
 
@@ -784,9 +784,9 @@ A fault holds `Range` in `RO` while it reads the folio; `page_mkwrite` holds it 
 ### 11.10 Memory and threads
 
 - Per mount: the metadata cache (64 MiB by default), a pool of block-sized buffers, a 5-second commit work, a withdraw work.
-- Per node: the service workqueue (revokes, recovery, NSD flushes), the NSD small and large request queues (§13.5), the writeback workqueue, the prefetch workqueue, the block copy job workqueue (§18.2), the transport workqueue.
+- Per node: the service workqueue (revokes, recovery, NSD flushes), the NSD small and large request queues (§13.5), the direct I/O completion workqueue (§11.6), the writeback workqueue, the prefetch workqueue, the block copy job workqueue (§18.2), the transport workqueue, and power-of-two buffer pools up to 1 MiB.
 - Lock order: module lock (`tm.lock`) and mount lock are never held while sleeping on the network or the disk except the mount lock around metadata I/O (not around a commit's, §8.1, nor around the reads of lookups, attributes and namespace changes, §9.5); tokens are acquired, and the periodic commit waited for, with the mount lock dropped.
-- `tm.lock` is held only to hand a reply over, not to copy it: a completed call takes the reply's buffer from the core and the waiting thread copies its data out after it wakes. A read reply copied under `tm.lock` held up every other node's replies and requests behind one 1 MiB `memcpy`; three readers on three nodes read 0.90× CephFS that way, and at parity after.
+- `tm.lock` never copies or checksums bulk payloads: outgoing NSD bulk buffers are queued alongside their encoded header and trailer and sent by scatter-gather `sendmsg`, and incoming NSD read replies and write requests stream directly from the socket into the caller's target buffer or a pooled serve buffer with CRC32C verified outside `tm.lock` (§13.2).
 
 ---
 
@@ -889,7 +889,7 @@ A difference in data means a disk fault or a bug, since copies that missed write
 
 ### 13.1 Network
 
-One TCP/IPv4 data network: every node has one data address (`--data ip:port`, default port 1191) in the configuration. One connection per pair of nodes, opened by the node with the smaller id. Socket callbacks only queue work; receiving, sending, connecting and closing run on the transport workqueue, and every call into the Rust core happens under the module mutex.
+One TCP/IPv4 data network: every node has one data address (`--data ip:port`, default port 1191) in the configuration. For each pair of nodes, the node with the smaller id opens up to `tcp_conns` TCP connections (module parameter, 4 by default, 1–16; GPFS `maxTcpConnsPerNodeConn`) when both peers advertise connection-pool support in `Hello`, falling back to one connection with older peers: the primary connection carries control and metadata RPCs (`PING`, `TOK`, `TOKREV`, `DIR`) so pings and token revokes never wait behind bulk transfers, and the auxiliary connections carry `NSD` requests and replies in round-robin across NIC queues and CPU cores. Socket callbacks only queue work; receiving, sending, connecting and closing run on the transport workqueue, and every call into the Rust core happens under the module mutex.
 
 ### 13.2 RPC framing
 
@@ -916,7 +916,7 @@ All kernel-to-kernel messages share one framing, a 64-byte header followed by th
 - With the cluster key (§20), every frame after the handshake carries a 16-byte MAC over a per-direction sequence number, header and body.
 - A request with an older epoch than the receiver's is answered `StaleEpoch` (the sender refreshes); a peer in a newer epoch tells the receiver its view is behind (§12.3).
 - Calls to a peer that is down fail with `Shutdown` and are retried by the caller; calls time out after 60 seconds.
-- Frame and block buffers come from per-size pools; a received frame is handled in place in the receive buffer (256 KiB); send queues are bounded (256 MiB per connection; a peer that stops reading is disconnected).
+- Frame and block buffers come from per-size pools (up to 1 MiB). Small frames are parsed in place in the receive buffer; outgoing frames with bulk payloads send their header+body, the caller's or server's bulk buffer and the frame trailer by scatter-gather `sendmsg` without assembling a contiguous copy, and incoming NSD bulk payloads stream directly from the socket into the waiting call's destination buffer (`NsdReadReply`) or a pooled serve buffer (`NsdWrite`) with CRC32C computed outside `tm.lock`. Send queues are bounded (256 MiB per connection; a peer that stops reading is disconnected).
 
 ### 13.3 Liveness of peers
 
@@ -935,7 +935,7 @@ Peers ping every `ping_ms` (default 1 s) while idle, redial a lost peer every `p
 ### 13.5 NSD server
 
 - A node serves the NSDs the configuration attaches to it (`SET_NSDS` from `tesserad`). Requests are executed with bios against the local device; data travels in the frame's bulk part with a CRC32C.
-- **Queues.** As GPFS's `nsdMultiQueue`, reads and writes are served on their own queues, apart from token revokes (which stay on the service workqueue with flushes and size queries): requests of up to 64 KiB on a small queue (64 at once), larger ones on a large queue (32 at once), so a 4 KiB metadata or random read never waits behind 1 MiB streams, and a revoke never waits behind either. A write's bytes are handed from the transport to the request, not copied: a 1 MiB copy under the module lock held up every other reply and request of the node.
+- **Queues.** As GPFS's `nsdMultiQueue`, reads and writes are served on their own queues, apart from token revokes (which stay on the service workqueue with flushes and size queries): requests of up to 64 KiB on a small queue (64 at once), larger ones on a large queue (32 at once), so a 4 KiB metadata or random read never waits behind 1 MiB streams, and a revoke never waits behind either. Neither write requests nor read replies copy bulk bytes under the module lock: a write's pooled buffer goes straight from socket receive to the serve request, and a read's pooled buffer goes straight from the block read into the connection's scatter-gather send queue, with CRC32C computed outside the module lock on both sides.
 - Requests are at most 1 MiB; clients split larger I/O.
 - **Fencing.** The server refuses requests from nodes that are not members of its current view, and requests with an older epoch (§14.5).
 - Transient errors of a remote disk (its server restarting, reconnecting, changing epoch, or not serving a new NSD yet when it is opened) are retried for up to 30 seconds, unless the disk is declared down meanwhile or the requesting mount is expelled.

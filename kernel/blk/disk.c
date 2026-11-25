@@ -1088,37 +1088,47 @@ int tess_loc_write_unwritten(struct tess_sb *s, const struct tess_loc *l,
 /* ---- several data I/Os in flight (§11.4) -------------------------------- */
 
 /*
- * One piece of a tess_rw_many I/O on one member: a chain of bios on a
- * local device, or one NSD call (at most TESS_NSD_MAX) to its server.
+ * One piece of a tess_rw_many / tess_rw_submit I/O on one member: a chain
+ * of bios on a local device, or one NSD call (at most TESS_NSD_MAX) to its
+ * server.
  */
 struct tess_rwpiece {
-	struct tess_rwbatch *b;
+	struct tess_rw_async *a;
 	struct tess_rw *rw;
 	struct tess_member *m;
 	struct tess_disk *d;
 	u64 off;
 	u8 *p;
 	size_t len;
-	bool remote, started;
+	bool remote;
 	int err;
 	struct tess_call call;
 };
 
-struct tess_rwbatch {
-	atomic_t bios;			/* local bios in flight */
-	struct completion done;		/* when `bios` drops to 0 */
-};
+static void rw_piece_put(struct tess_rw_async *a)
+{
+	if (atomic_dec_and_test(&a->pending))
+		a->end(a);
+}
 
 static void rw_bio_end(struct bio *bio)
 {
 	struct tess_rwpiece *pc = bio->bi_private;
-	struct tess_rwbatch *b = pc->b;
+	struct tess_rw_async *a = pc->a;
 
 	if (bio->bi_status)
 		WRITE_ONCE(pc->err, blk_status_to_errno(bio->bi_status));
 	bio_put(bio);
-	if (atomic_dec_and_test(&b->bios))
-		complete(&b->done);
+	rw_piece_put(a);
+}
+
+static void rw_call_end(struct tess_call *c)
+{
+	struct tess_rwpiece *pc = c->priv;
+
+	if (c->status)
+		WRITE_ONCE(pc->err, c->status);
+	rw_piece_put(pc->a);
 }
 
 /* Submit the bios of local piece `pc`; they end in rw_bio_end. */
@@ -1151,7 +1161,7 @@ static void rw_submit_local(struct tess_rwpiece *pc)
 				break;
 			done += n;
 		}
-		atomic_inc(&pc->b->bios);
+		atomic_inc(&pc->a->pending);
 		submit_bio(bio);
 		p += done;
 		off += done;
@@ -1218,28 +1228,33 @@ static int rw_targets(struct tess_sb *s, const struct tess_rw *rw,
 	return 0;
 }
 
-int tess_rw_many(struct tess_sb *s, struct tess_rw *v, int n)
+void tess_rw_submit(struct tess_sb *s, struct tess_rw *v, int n,
+		    struct tess_rw_async *a,
+		    void (*end)(struct tess_rw_async *a))
 {
-	struct tess_rwbatch b;
 	struct tess_rwpiece *pc;
-	int i, j, k, np = 0, cap = 0, err = 0;
-	bool fast = false;
-	u64 t0 = ktime_get_ns();
+	int i, j, k, np = 0, cap = 0;
 
-	if (n <= 0)
-		return 0;
+	*a = (struct tess_rw_async){
+		.s = s, .v = v, .n = n, .t0 = ktime_get_ns(), .end = end,
+	};
+	atomic_set(&a->pending, 1);
+	if (n <= 0) {
+		rw_piece_put(a);
+		return;
+	}
 	for (i = 0; i < n; i++)
 		cap += 3 * DIV_ROUND_UP(v[i].len, TESS_NSD_MAX);
 	pc = kvcalloc(cap, sizeof(*pc), GFP_NOIO);
 	if (!pc || READ_ONCE(s->expelled) || tess_lease_wait() ||
 	    READ_ONCE(s->expelled)) {
-		/* The slow path one at a time decides what fails. */
+		/* tess_rw_complete runs the slow path one at a time. */
 		kvfree(pc);
-		goto slow;
+		rw_piece_put(a);
+		return;
 	}
-	fast = true;
-	atomic_set(&b.bios, 1);
-	init_completion(&b.done);
+	a->pc = pc;
+	a->fast = true;
 	/* Pieces: each copy an I/O goes to, NSD calls cut at TESS_NSD_MAX. */
 	for (i = 0; i < n; i++) {
 		struct tess_member *m[3];
@@ -1257,57 +1272,77 @@ int tess_rw_many(struct tess_sb *s, struct tess_rw *v, int n)
 				if (!m[j]->bdev_file)
 					len = min_t(size_t, len, TESS_NSD_MAX);
 				pc[np++] = (struct tess_rwpiece){
-					.b = &b, .rw = &v[i], .m = m[j], .d = d[j],
-					.off = off[j] + at, .p = (u8 *)v[i].buf + at,
-					.len = len, .remote = !m[j]->bdev_file };
+					.a = a, .rw = &v[i], .m = m[j],
+					.d = d[j], .off = off[j] + at,
+					.p = (u8 *)v[i].buf + at, .len = len,
+					.remote = !m[j]->bdev_file };
 				at += len;
 			} while (at < v[i].len);
 		}
 	}
+	a->np = np;
 	/* Remote calls first (they wait on the network), then local bios. */
 	for (k = 0; k < np; k++) {
+		int err;
+
 		if (!pc[k].remote)
 			continue;
-		pc[k].err = tess_nsd_call_start(&pc[k].call, pc[k].m->server,
-						pc[k].m->nsd_id,
-						pc[k].rw->write ? TESS_SERVE_WRITE :
-								  TESS_SERVE_READ,
-						pc[k].off, pc[k].p, pc[k].len);
-		pc[k].started = !pc[k].err;
+		atomic_inc(&a->pending);
+		err = tess_nsd_call_async(&pc[k].call, pc[k].m->server,
+					  pc[k].m->nsd_id,
+					  pc[k].rw->write ? TESS_SERVE_WRITE :
+							    TESS_SERVE_READ,
+					  pc[k].off, pc[k].p, pc[k].len,
+					  rw_call_end, &pc[k]);
+		if (err) {
+			WRITE_ONCE(pc[k].err, err);
+			atomic_dec(&a->pending);
+		}
 	}
 	for (k = 0; k < np; k++)
 		if (!pc[k].remote)
 			rw_submit_local(&pc[k]);
-	for (k = 0; k < np; k++)
-		if (pc[k].started)
-			pc[k].err = tess_nsd_call_finish(&pc[k].call);
-	if (!atomic_dec_and_test(&b.bios))
-		wait_for_completion(&b.done);
-	for (k = 0; k < np; k++) {
-		struct tess_rw *rw = pc[k].rw;
+	rw_piece_put(a);
+}
 
-		if (READ_ONCE(pc[k].err)) {
-			if (!rw->err)
-				rw->err = -EAGAIN;
-			continue;
+int tess_rw_complete(struct tess_rw_async *a)
+{
+	struct tess_sb *s = a->s;
+	struct tess_rw *v = a->v;
+	struct tess_rwpiece *pc = a->pc;
+	int i, k, err = 0;
+
+	if (a->n <= 0)
+		return 0;
+	if (a->fast) {
+		for (k = 0; k < a->np; k++) {
+			struct tess_rw *rw = pc[k].rw;
+
+			if (READ_ONCE(pc[k].err)) {
+				if (!rw->err)
+					rw->err = -EAGAIN;
+				continue;
+			}
+			if (rw->write)
+				disk_written(pc[k].d, pc[k].len, rw->cls);
+			atomic64_inc(rw->write ? &s->cnt.write_ops :
+						 &s->cnt.read_ops);
+			atomic64_add(pc[k].len,
+				     rw->write ? &s->cnt.write_bytes :
+						 &s->cnt.read_bytes);
 		}
-		if (rw->write)
-			disk_written(pc[k].d, pc[k].len, rw->cls);
-		atomic64_inc(rw->write ? &s->cnt.write_ops : &s->cnt.read_ops);
-		atomic64_add(pc[k].len, rw->write ? &s->cnt.write_bytes :
-						    &s->cnt.read_bytes);
+		atomic64_add(ktime_get_ns() - a->t0, &s->cnt.io_ns);
+		kvfree(pc);
+		a->pc = NULL;
 	}
-	atomic64_add(ktime_get_ns() - t0, &s->cnt.io_ns);
-	kvfree(pc);
-slow:
 	/*
 	 * What could not go straight to an up copy, or failed there: the
 	 * slow path, which waits for a server coming back, retries, reads
 	 * another copy, reports a failing disk and the copies a write
 	 * missed. Writes are whole: done again on every copy.
 	 */
-	for (i = 0; i < n; i++) {
-		if (fast && v[i].err != -EAGAIN)
+	for (i = 0; i < a->n; i++) {
+		if (a->fast && v[i].err != -EAGAIN)
 			goto next;
 		v[i].err = loc_rw(s, &v[i].l, v[i].buf, v[i].len, v[i].write,
 				  v[i].cls);
@@ -1316,6 +1351,30 @@ next:
 			err = v[i].err;
 	}
 	return err;
+}
+
+struct rw_sync {
+	struct tess_rw_async a;
+	struct completion done;
+};
+
+static void rw_sync_end(struct tess_rw_async *a)
+{
+	struct rw_sync *w = container_of(a, struct rw_sync, a);
+
+	complete(&w->done);
+}
+
+int tess_rw_many(struct tess_sb *s, struct tess_rw *v, int n)
+{
+	struct rw_sync w;
+
+	if (n <= 0)
+		return 0;
+	init_completion(&w.done);
+	tess_rw_submit(s, v, n, &w.a, rw_sync_end);
+	wait_for_completion(&w.done);
+	return tess_rw_complete(&w.a);
 }
 
 static int disk_zero(struct tess_sb *s, u32 disk, u64 off, u64 len);

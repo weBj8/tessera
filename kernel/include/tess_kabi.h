@@ -77,6 +77,28 @@
 #define TESS_ACT_DIROP 11
 
 /**
+ * Scatter-gather send on `conn`: `data[..len]` (header+body), external
+ * bulk of `size` bytes (`cookie == 0`: the serve buffer, else the write
+ * call `cookie`), then `tail[..tail_len]` (§13.2).
+ */
+#define TESS_ACT_SEND_SPLIT 12
+
+/**
+ * Direct socket-read kinds ([`tess_rx_direct::kind`]).
+ */
+#define TESS_RX_NONE 0
+
+/**
+ * Read `bulk_len` bytes straight into the buffer of call `cookie` (`0`: discard).
+ */
+#define TESS_RX_CALL 1
+
+/**
+ * Read `bulk_len` bytes straight into a pooled serve buffer (`NsdWrite`).
+ */
+#define TESS_RX_SERVE 2
+
+/**
  * Token key types (`key_type`, with the 64-bit id `ino`).
  * Whole-file-system metadata token (unused by the VFS since per-unit
  * metadata tokens).
@@ -597,6 +619,16 @@ struct tess_metrics;
 struct tess_node;
 
 /**
+ * Direct socket-read descriptor filled by [`tess_node_recv_step`].
+ */
+struct tess_rx_direct {
+  uint32_t kind;
+  uint32_t tail_len;
+  uint64_t cookie;
+  size_t bulk_len;
+};
+
+/**
  * One unit of work for the C side. `data` stays valid until the next call
  * on the same node.
  */
@@ -630,6 +662,11 @@ struct tess_action {
    */
   uint64_t range_start;
   uint64_t range_end;
+  /**
+   * Frame trailer of `TESS_ACT_SEND_SPLIT` (`tail[..tail_len]`).
+   */
+  uint8_t tail[20];
+  uint32_t tail_len;
 };
 
 struct tess_ts {
@@ -1031,6 +1068,14 @@ void tess_node_connected(struct tess_node *n, uint64_t conn, uint64_t now_ns);
 void tess_node_closed(struct tess_node *n, uint64_t conn, uint64_t now_ns);
 
 /**
+ * Set the target TCP connection pool size per peer (`1..=16`, §13.1).
+ *
+ * # Safety
+ * `n` must be live.
+ */
+void tess_node_set_conns(struct tess_node *n, uint32_t conns);
+
+/**
  * Bytes received on `conn`.
  *
  * # Safety
@@ -1041,6 +1086,39 @@ void tess_node_recv(struct tess_node *n,
                     const uint8_t *data,
                     size_t len,
                     uint64_t now_ns);
+
+/**
+ * Feed received bytes on `conn`, pausing when a direct-bulk `NsdReadReply`
+ * or `NsdWrite` header+body is verified: returns the number of bytes
+ * consumed from `data[..len]` and sets `*out` (`out->kind != TESS_RX_NONE`
+ * when the caller must read `bulk_len + tail_len` bytes straight from the
+ * socket and call [`tess_node_recv_finish_bulk`]).
+ *
+ * # Safety
+ * `n` must be live; `data` readable for `len` bytes; `out` writable.
+ */
+size_t tess_node_recv_step(struct tess_node *n,
+                           uint64_t conn,
+                           const uint8_t *data,
+                           size_t len,
+                           uint64_t now_ns,
+                           struct tess_rx_direct *out);
+
+/**
+ * Complete a direct bulk receive started by [`tess_node_recv_step`]: `crc`
+ * is the CRC32C computed outside `tm.lock` (`has_buf != 0` when the target
+ * buffer existed), and `tail[..tail_len]` holds the trailer bytes.
+ *
+ * # Safety
+ * `n` must be live; `tail` readable for `tail_len` bytes.
+ */
+void tess_node_recv_finish_bulk(struct tess_node *n,
+                                uint64_t conn,
+                                uint32_t crc,
+                                uint8_t has_buf,
+                                const uint8_t *tail,
+                                size_t tail_len,
+                                uint64_t now_ns);
 
 /**
  * Send `Goodbye` to all peers and close every connection.
@@ -3397,8 +3475,9 @@ uint32_t tess_crc_castagnoli(const uint8_t *p, size_t len);
 
 /**
  * Start an NSD call (`TESS_SERVE_*` kinds) to `server` for disk `nsd_id`
- * at byte `off`; writes send `data[..len]`, reads fetch `len` bytes.
- * Completes with `TESS_ACT_NSD_DONE` for `cookie`.
+ * at byte `off`; writes send `data[..len]` with precomputed `crc`
+ * (scatter-gather when remote), reads fetch `len` bytes. Completes with
+ * `TESS_ACT_NSD_DONE` for `cookie`.
  *
  * # Safety
  * `n` must be live; `nsd_id` readable for 16 bytes; `data` for `len`.
@@ -3410,7 +3489,8 @@ int32_t tess_node_nsd_call(struct tess_node *n,
                            uint32_t op,
                            uint64_t off,
                            const uint8_t *data,
-                           size_t len);
+                           size_t len,
+                           uint32_t crc);
 
 /**
  * Start acquiring a token (`TESS_KEY_*`, `TESS_MODE_*`) of file system

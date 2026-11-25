@@ -17,6 +17,7 @@
 //! [`Node::reply`]. Calls to a peer that goes down fail with
 //! `TessErr::Shutdown`.
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
@@ -42,11 +43,70 @@ pub const PEER_TIMEOUT_NS: u64 = 5_000_000_000;
 pub const HELLO_TIMEOUT_NS: u64 = 2_000_000_000;
 /// `Hello.features` bit: frames are authenticated (§20.2).
 pub const FEAT_AUTH: u64 = 1;
+/// `Hello.features` bit: peer supports multiple TCP connections (§13.1).
+pub const FEAT_POOL: u64 = 1 << 1;
+/// `Hello.features` bit: auxiliary data lane of an already-bound peer.
+pub const FEAT_AUX: u64 = 1 << 2;
+/// Upper bound on TCP connections per peer pair (`tcp_conns`, §13.1).
+pub const MAX_CONNS_PER_PEER: usize = 16;
 /// `Ping` service op of `Hello`/`HelloReply`.
 const HELLO_OP: u16 = 1;
 /// `Goodbye.reason` values.
 pub const BYE_SHUTDOWN: u32 = 1;
 pub const BYE_NOT_MEMBER: u32 = 2;
+
+/// Scatter-gather outgoing frame: `frame.head[..head_len]`, external bulk of
+/// `frame.bulk_len` bytes identified by `bulk_cookie`, then `frame.tail[..tail_len]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitSend {
+    pub conn: ConnId,
+    pub frame: frame::SplitFrame,
+    pub bulk_cookie: u64,
+}
+
+/// Destination of an incoming bulk payload read straight from the socket (§13.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RxBulkKind {
+    /// Read into the destination buffer of call `cookie` (`0`: discard).
+    Call { cookie: u64 },
+    /// Read into a pooled serve buffer (`NsdWrite`).
+    Serve,
+}
+
+/// Direct socket-read descriptor returned by [`Node::recv_step`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RxDirect {
+    pub kind: RxBulkKind,
+    pub bulk_len: u32,
+    pub tail_len: u32,
+}
+
+/// Service-level state saved across a direct bulk receive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RxBulkState {
+    ReadReply {
+        xid: u64,
+        peer: NodeId,
+        expected_crc: u32,
+    },
+    WriteReq {
+        from: NodeId,
+        xid: u64,
+        nsd_id: [u8; 16],
+        sector: u64,
+        nsect: u32,
+        expected_crc: u32,
+        valid_proto: bool,
+    },
+}
+
+/// Service decision on a verified header+body with `bulk_len > 0`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectDecision {
+    NotDirect,
+    ProtoError(WireError),
+    Direct(RxDirect, RxBulkState),
+}
 
 /// Work for the embedder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +120,8 @@ pub enum Action {
     },
     /// Queue bytes on the connection, in order.
     Send { conn: ConnId, bytes: Vec<u8> },
+    /// Queue a scatter-gather frame whose bulk payload stays in an external buffer.
+    SendSplit(Box<SplitSend>),
     /// Close the connection; no `on_closed` callback is needed.
     Close { conn: ConnId },
     /// Something worth logging.
@@ -115,11 +177,23 @@ pub enum Event {
 }
 
 #[derive(Debug)]
+struct RxBulk {
+    header: RpcHeader,
+    head_len: usize,
+    covered: [u8; frame::SPLIT_HEAD_MAX],
+    state: RxBulkState,
+}
+
+#[derive(Debug)]
 struct Conn {
     /// Peer this connection is bound to (always set for dialled ones).
     peer: Option<NodeId>,
     outgoing: bool,
+    aux: bool,
+    peer_pool: bool,
+    confirmed: bool,
     rx: Vec<u8>,
+    rx_bulk: Option<Box<RxBulk>>,
     opened_ns: u64,
     /// Authenticated transport: this side's handshake nonce, then the
     /// session (every later frame carries its MAC).
@@ -130,11 +204,15 @@ struct Conn {
 }
 
 impl Conn {
-    fn new(peer: Option<NodeId>, outgoing: bool, now_ns: u64) -> Self {
+    fn new(peer: Option<NodeId>, outgoing: bool, aux: bool, now_ns: u64) -> Self {
         Self {
             peer,
             outgoing,
+            aux,
+            peer_pool: false,
+            confirmed: false,
             rx: Vec::new(),
+            rx_bulk: None,
             opened_ns: now_ns,
             nonce: [0; NONCE_LEN],
             session: None,
@@ -147,6 +225,11 @@ impl Conn {
 struct Peer {
     member: Member,
     conn: Option<ConnId>,
+    aux_conns: Vec<ConnId>,
+    aux_dialing: Vec<ConnId>,
+    pool_ok: bool,
+    rr: usize,
+    next_aux_ns: u64,
     state: PeerState,
     proto: u8,
     boot_id: [u8; 16],
@@ -165,14 +248,17 @@ pub struct Node {
     /// Newest membership epoch an authenticated peer frame named: newer
     /// than ours means this node's view (disk states) is behind.
     seen_epoch: u64,
+    conns_per_peer: usize,
     peers: BTreeMap<NodeId, Peer>,
     conns: BTreeMap<ConnId, Conn>,
     next_conn: ConnId,
     next_xid: u64,
     now_ns: u64,
     actions: VecDeque<Action>,
-    /// Outstanding calls: xid → destination.
-    calls: BTreeMap<u64, NodeId>,
+    /// Outstanding calls: xid → (destination, connection; 0 for local).
+    calls: BTreeMap<u64, (NodeId, ConnId)>,
+    /// Connection on which an unanswered peer request `(from, xid)` arrived.
+    req_conns: BTreeMap<(NodeId, u64), ConnId>,
     /// Accepted connections whose `Hello` was answered but whose dialer
     /// has not proved the cluster key yet: its boot id and protocol.
     pending_hello: BTreeMap<ConnId, ([u8; 16], u8)>,
@@ -184,6 +270,7 @@ impl Node {
             boot_id,
             view: None,
             seen_epoch: 0,
+            conns_per_peer: 1,
             peers: BTreeMap::new(),
             conns: BTreeMap::new(),
             next_conn: 1,
@@ -191,8 +278,29 @@ impl Node {
             now_ns: 0,
             actions: VecDeque::new(),
             calls: BTreeMap::new(),
+            req_conns: BTreeMap::new(),
             pending_hello: BTreeMap::new(),
         }
+    }
+
+    /// Target TCP connections per peer pair (`1..=MAX_CONNS_PER_PEER`, §13.1).
+    pub fn set_conns_per_peer(&mut self, n: usize) {
+        let want = n.clamp(1, MAX_CONNS_PER_PEER);
+        if self.conns_per_peer == want {
+            return;
+        }
+        self.conns_per_peer = want;
+        let Some(local) = self.local() else { return };
+        let nodes: Vec<NodeId> = self.peers.keys().copied().collect();
+        for peer in nodes {
+            if peer > local {
+                self.sync_aux(peer);
+            }
+        }
+    }
+
+    pub fn conns_per_peer(&self) -> usize {
+        self.conns_per_peer
     }
 
     pub fn local(&self) -> Option<NodeId> {
@@ -274,12 +382,16 @@ impl Node {
             .collect();
         for n in gone {
             if let Some(p) = self.peers.remove(&n) {
+                for c in p.aux_dialing.into_iter().chain(p.aux_conns) {
+                    self.close(c);
+                }
                 if let Some(c) = p.conn {
                     self.goodbye_and_close(c, BYE_NOT_MEMBER);
                 }
                 if p.state == PeerState::Up {
                     self.event(Event::PeerDown { node: n });
                 }
+                self.fail_peer_calls(n);
             }
         }
         for mem in m.members.iter().filter(|x| x.node != local) {
@@ -287,7 +399,14 @@ impl Node {
                 Some(p) if p.member.tcp != mem.tcp => {
                     // Endpoint moved: reconnect.
                     p.member = mem.clone();
-                    if let Some(c) = p.conn.take() {
+                    let old_conns: Vec<ConnId> = p
+                        .conn
+                        .take()
+                        .into_iter()
+                        .chain(core::mem::take(&mut p.aux_conns))
+                        .chain(core::mem::take(&mut p.aux_dialing))
+                        .collect();
+                    for c in old_conns {
                         self.close(c);
                     }
                     self.mark_down(mem.node);
@@ -299,6 +418,11 @@ impl Node {
                         Peer {
                             member: mem.clone(),
                             conn: None,
+                            aux_conns: Vec::new(),
+                            aux_dialing: Vec::new(),
+                            pool_ok: false,
+                            rr: 0,
+                            next_aux_ns: 0,
                             state: PeerState::Down,
                             proto: 0,
                             boot_id: [0; 16],
@@ -363,8 +487,15 @@ impl Node {
                     Some(c) => self.drop_conn(c),
                     None => self.mark_down(n),
                 },
-                PeerState::Down if n > local && now_ns >= p.next_dial_ns => self.dial(n),
-                PeerState::Up if now_ns.saturating_sub(p.last_ping_ns) >= ping => self.ping(n),
+                PeerState::Down if n > local && now_ns >= p.next_dial_ns => self.dial(n, false),
+                PeerState::Up => {
+                    if now_ns.saturating_sub(p.last_ping_ns) >= ping {
+                        self.ping(n);
+                    }
+                    if n > local {
+                        self.sync_aux(n);
+                    }
+                }
                 _ => {}
             }
         }
@@ -374,26 +505,27 @@ impl Node {
     pub fn on_accepted(&mut self, now_ns: u64) -> ConnId {
         self.now_ns = now_ns;
         let id = self.alloc_conn();
-        self.conns.insert(id, Conn::new(None, false, now_ns));
+        self.conns.insert(id, Conn::new(None, false, false, now_ns));
         id
     }
 
     /// An outgoing connection is established: start the handshake.
     pub fn on_connected(&mut self, conn: ConnId, now_ns: u64) {
         self.now_ns = now_ns;
-        let Some(peer) = self.conns.get(&conn).and_then(|c| c.peer) else {
+        let Some((peer, aux)) = self.conns.get(&conn).and_then(|c| Some((c.peer?, c.aux))) else {
             return;
         };
         let Some(local) = self.local() else { return };
+        let base_feat = FEAT_POOL | if aux { FEAT_AUX } else { 0 };
         let (features, noise) = match self.key() {
             Some(_) => {
                 let na = self.nonce(conn);
                 if let Some(c) = self.conns.get_mut(&conn) {
                     c.nonce = na;
                 }
-                (FEAT_AUTH, na.to_vec())
+                (base_feat | FEAT_AUTH, na.to_vec())
             }
-            None => (0, Vec::new()),
+            None => (base_feat, Vec::new()),
         };
         let hello = Body::Hello(Hello {
             node: local,
@@ -412,6 +544,335 @@ impl Node {
         self.forget_conn(conn);
     }
 
+    /// Bytes received on `conn`, pausing as soon as a direct-bulk frame's
+    /// header+body is verified (`try_direct` returns [`DirectDecision::Direct`]):
+    /// returns `(bytes_consumed_from_data, Some(RxDirect))` so the embedder
+    /// reads the bulk payload straight from the socket into its destination
+    /// buffer and finishes with [`Node::finish_bulk`].
+    pub fn recv_step<F>(
+        &mut self,
+        conn: ConnId,
+        data: &[u8],
+        now_ns: u64,
+        mut try_direct: F,
+    ) -> (usize, Option<RxDirect>)
+    where
+        F: FnMut(NodeId, &RpcHeader, &[u8]) -> DirectDecision,
+    {
+        self.now_ns = now_ns;
+        let Some(c) = self.conns.get(&conn) else {
+            return (data.len(), None);
+        };
+        if c.rx_bulk.is_some() {
+            self.proto_error(conn, WireError::Invalid);
+            return (data.len(), None);
+        }
+        if let Some(n) = c.peer
+            && self.peer_has_conn(n, conn)
+            && let Some(p) = self.peers.get_mut(&n)
+        {
+            p.last_recv_ns = now_ns;
+        }
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let rx_empty = match self.conns.get(&conn) {
+                Some(c) => c.rx.is_empty(),
+                None => return (data.len(), None),
+            };
+            if rx_empty {
+                let slice = data.get(pos..).unwrap_or_default();
+                let parsed_head = match frame::parse_head(slice) {
+                    Ok(Some(ph)) => ph,
+                    Ok(None) => {
+                        if let Some(c) = self.conns.get_mut(&conn) {
+                            if c.rx.try_reserve(slice.len()).is_err() {
+                                self.proto_error(conn, WireError::NoMem);
+                                return (data.len(), None);
+                            }
+                            c.rx.extend_from_slice(slice);
+                        }
+                        return (data.len(), None);
+                    }
+                    Err(e) => {
+                        self.proto_error(conn, e);
+                        return (data.len(), None);
+                    }
+                };
+                if let Some(peer) =
+                    self.can_direct_bulk(conn, &parsed_head.header, parsed_head.head_len)
+                {
+                    match try_direct(peer, &parsed_head.header, parsed_head.body) {
+                        DirectDecision::NotDirect => {}
+                        DirectDecision::ProtoError(e) => {
+                            self.proto_error(conn, e);
+                            return (data.len(), None);
+                        }
+                        DirectDecision::Direct(dir, state) => {
+                            let mut covered = [0u8; frame::SPLIT_HEAD_MAX];
+                            if let Some(dst) = covered.get_mut(..parsed_head.head_len) {
+                                dst.copy_from_slice(parsed_head.covered);
+                            }
+                            if let Some(c) = self.conns.get_mut(&conn) {
+                                c.rx_bulk = Some(Box::new(RxBulk {
+                                    header: parsed_head.header,
+                                    head_len: parsed_head.head_len,
+                                    covered,
+                                    state,
+                                }));
+                            }
+                            return (pos + parsed_head.head_len, Some(dir));
+                        }
+                    }
+                }
+                let total = frame::HEADER_SIZE + parsed_head.header.tail_len();
+                if slice.len() >= total {
+                    let frame_slice = slice.get(..total).unwrap_or_default();
+                    let parsed = frame::parse(frame_slice);
+                    if !self.handle_frame(conn, parsed) {
+                        return (data.len(), None);
+                    }
+                    pos += total;
+                    if !self.conns.contains_key(&conn) {
+                        return (data.len(), None);
+                    }
+                    continue;
+                }
+                if let Some(c) = self.conns.get_mut(&conn) {
+                    if c.rx.try_reserve(slice.len()).is_err() {
+                        self.proto_error(conn, WireError::NoMem);
+                        return (data.len(), None);
+                    }
+                    c.rx.extend_from_slice(slice);
+                }
+                return (data.len(), None);
+            }
+
+            // Buffered partial frame in `c.rx`: top up first to 64B header,
+            // then to `64 + body_len` before touching any bulk bytes.
+            let cur_len = match self.conns.get(&conn) {
+                Some(c) => c.rx.len(),
+                None => return (data.len(), None),
+            };
+            if cur_len < frame::HEADER_SIZE {
+                let take = (frame::HEADER_SIZE - cur_len).min(data.len() - pos);
+                let chunk = data.get(pos..pos + take).unwrap_or_default();
+                if let Some(c) = self.conns.get_mut(&conn) {
+                    if c.rx.try_reserve(chunk.len()).is_err() {
+                        self.proto_error(conn, WireError::NoMem);
+                        return (data.len(), None);
+                    }
+                    c.rx.extend_from_slice(chunk);
+                }
+                pos += take;
+                if cur_len + take < frame::HEADER_SIZE {
+                    return (pos, None);
+                }
+            }
+            let header = {
+                let Some(hb) = self
+                    .conns
+                    .get(&conn)
+                    .and_then(|c| c.rx.get(..frame::HEADER_SIZE))
+                else {
+                    return (pos, None);
+                };
+                let mut h = [0u8; frame::HEADER_SIZE];
+                h.copy_from_slice(hb);
+                match RpcHeader::decode(&h) {
+                    Ok(hdr) => hdr,
+                    Err(e) => {
+                        self.proto_error(conn, e);
+                        return (data.len(), None);
+                    }
+                }
+            };
+            let head_len = frame::HEADER_SIZE + header.body_len as usize;
+            let cur_len = self.conns.get(&conn).map_or(0, |c| c.rx.len());
+            if cur_len < head_len {
+                let take = (head_len - cur_len).min(data.len() - pos);
+                let chunk = data.get(pos..pos + take).unwrap_or_default();
+                if let Some(c) = self.conns.get_mut(&conn) {
+                    if c.rx.try_reserve(chunk.len()).is_err() {
+                        self.proto_error(conn, WireError::NoMem);
+                        return (data.len(), None);
+                    }
+                    c.rx.extend_from_slice(chunk);
+                }
+                pos += take;
+                if cur_len + take < head_len {
+                    return (pos, None);
+                }
+            }
+            if cur_len <= head_len
+                && let Some(peer) = self.can_direct_bulk(conn, &header, head_len)
+            {
+                let rx_copy = self
+                    .conns
+                    .get_mut(&conn)
+                    .map(|c| core::mem::take(&mut c.rx))
+                    .unwrap_or_default();
+                let parsed_head = match frame::parse_head(&rx_copy) {
+                    Ok(Some(ph)) => ph,
+                    Ok(None) => {
+                        if let Some(c) = self.conns.get_mut(&conn) {
+                            c.rx = rx_copy;
+                        }
+                        return (pos, None);
+                    }
+                    Err(e) => {
+                        self.proto_error(conn, e);
+                        return (data.len(), None);
+                    }
+                };
+                match try_direct(peer, &parsed_head.header, parsed_head.body) {
+                    DirectDecision::NotDirect => {
+                        if let Some(c) = self.conns.get_mut(&conn) {
+                            c.rx = rx_copy;
+                        }
+                    }
+                    DirectDecision::ProtoError(e) => {
+                        self.proto_error(conn, e);
+                        return (data.len(), None);
+                    }
+                    DirectDecision::Direct(dir, state) => {
+                        let mut covered = [0u8; frame::SPLIT_HEAD_MAX];
+                        if let Some(dst) = covered.get_mut(..parsed_head.head_len) {
+                            dst.copy_from_slice(parsed_head.covered);
+                        }
+                        if let Some(c) = self.conns.get_mut(&conn) {
+                            c.rx_bulk = Some(Box::new(RxBulk {
+                                header: parsed_head.header,
+                                head_len: parsed_head.head_len,
+                                covered,
+                                state,
+                            }));
+                        }
+                        return (pos, Some(dir));
+                    }
+                }
+            }
+
+            let total = frame::HEADER_SIZE + header.tail_len();
+            let cur_len = self.conns.get(&conn).map_or(0, |c| c.rx.len());
+            if cur_len < total {
+                let take = (total - cur_len).min(data.len() - pos);
+                let chunk = data.get(pos..pos + take).unwrap_or_default();
+                if let Some(c) = self.conns.get_mut(&conn) {
+                    if c.rx.try_reserve(chunk.len()).is_err() {
+                        self.proto_error(conn, WireError::NoMem);
+                        return (data.len(), None);
+                    }
+                    c.rx.extend_from_slice(chunk);
+                }
+                pos += take;
+                if cur_len + take < total {
+                    return (pos, None);
+                }
+            }
+            let rx = match self.conns.get_mut(&conn) {
+                Some(c) => core::mem::take(&mut c.rx),
+                None => return (data.len(), None),
+            };
+            let parsed = frame::parse(&rx);
+            if !self.handle_frame(conn, parsed) {
+                return (data.len(), None);
+            }
+            if !self.conns.contains_key(&conn) {
+                return (data.len(), None);
+            }
+        }
+        (pos, None)
+    }
+
+    /// Finish a direct bulk receive started by [`Node::recv_step`]: verifies
+    /// any `BULK_CSUM` and session MAC in `tail` and returns the saved state.
+    pub fn finish_bulk(
+        &mut self,
+        conn: ConnId,
+        crc: u32,
+        has_buf: bool,
+        tail: &[u8],
+        now_ns: u64,
+    ) -> Option<(RpcHeader, RxBulkState)> {
+        self.now_ns = now_ns;
+        let rb = self.conns.get_mut(&conn)?.rx_bulk.take()?;
+        if let Some(n) = self.conn_peer(conn)
+            && self.peer_has_conn(n, conn)
+            && let Some(p) = self.peers.get_mut(&n)
+        {
+            p.last_recv_ns = now_ns;
+        }
+        let want_tail = frame::trailer_len(rb.header.flags);
+        if tail.len() != want_tail {
+            self.proto_error(conn, WireError::Truncated);
+            return None;
+        }
+        let mut at = 0usize;
+        if rb.header.flags & frame::flags::BULK_CSUM != 0 {
+            let Some(cs) = tail.get(..4) else {
+                self.proto_error(conn, WireError::Truncated);
+                return None;
+            };
+            let mut a = [0u8; 4];
+            a.copy_from_slice(cs);
+            if has_buf && crc != u32::from_le_bytes(a) {
+                self.proto_error(conn, WireError::BadCrc);
+                return None;
+            }
+            at = 4;
+        }
+        if self.key().is_none() {
+            if rb.header.flags & frame::flags::MAC != 0 {
+                self.proto_error(conn, WireError::BadCrc);
+                return None;
+            }
+        } else {
+            let ok = rb.header.flags & frame::flags::MAC != 0
+                && tail.get(at..want_tail).is_some_and(|mac| {
+                    let covered = rb.covered.get(..rb.head_len).unwrap_or_default();
+                    self.open_mac(conn, covered, mac)
+                });
+            if !ok {
+                self.proto_error(conn, WireError::BadCrc);
+                return None;
+            }
+        }
+        if self.conn_peer(conn).is_some() && rb.header.mem_epoch > self.seen_epoch {
+            self.seen_epoch = rb.header.mem_epoch;
+        }
+        let confirm_peer = match self.conns.get_mut(&conn) {
+            Some(c) if c.outgoing && !c.aux && !c.confirmed => {
+                c.confirmed = true;
+                c.peer
+            }
+            _ => None,
+        };
+        if let Some(peer) = confirm_peer {
+            self.sync_aux(peer);
+        }
+        if rb.header.kind == Kind::Request
+            && let Some(peer) = self.conn_peer(conn)
+        {
+            self.req_conns.insert((peer, rb.header.xid), conn);
+        }
+        Some((rb.header, rb.state))
+    }
+
+    fn can_direct_bulk(&self, conn: ConnId, h: &RpcHeader, head_len: usize) -> Option<NodeId> {
+        if h.bulk_len == 0 || head_len > frame::SPLIT_HEAD_MAX {
+            return None;
+        }
+        let c = self.conns.get(&conn)?;
+        if self.key().is_some() && (c.session.is_none() || (!c.outgoing && !c.authed)) {
+            return None;
+        }
+        let peer = c.peer.filter(|_| self.conn_is_up(conn))?;
+        if h.src != peer || Some(h.dst) != self.local() {
+            return None;
+        }
+        Some(peer)
+    }
+
     /// Bytes received on `conn`.
     pub fn on_recv(&mut self, conn: ConnId, data: &[u8], now_ns: u64) {
         self.now_ns = now_ns;
@@ -423,8 +884,8 @@ impl Node {
         let mut data = data;
         if c.rx.is_empty() {
             if let Some(n) = c.peer
+                && self.peer_has_conn(n, conn)
                 && let Some(p) = self.peers.get_mut(&n)
-                && p.conn == Some(conn)
             {
                 p.last_recv_ns = now_ns;
             }
@@ -460,8 +921,8 @@ impl Node {
         }
         c.rx.extend_from_slice(data);
         if let Some(n) = c.peer
+            && self.peer_has_conn(n, conn)
             && let Some(p) = self.peers.get_mut(&n)
-            && p.conn == Some(conn)
         {
             p.last_recv_ns = now_ns;
         }
@@ -500,12 +961,23 @@ impl Node {
             self.proto_error(conn, WireError::BadCrc);
             return false;
         }
-        // A peer of an authenticated, bound connection in a newer view.
         if let Ok(Parsed::Frame { frame, .. }) = &parsed
             && self.conn_peer(conn).is_some()
-            && frame.header.mem_epoch > self.seen_epoch
         {
-            self.seen_epoch = frame.header.mem_epoch;
+            if frame.header.mem_epoch > self.seen_epoch {
+                self.seen_epoch = frame.header.mem_epoch;
+            }
+            let is_up = self.conn_is_up(conn);
+            let confirm_peer = match self.conns.get_mut(&conn) {
+                Some(c) if c.outgoing && !c.aux && !c.confirmed && is_up => {
+                    c.confirmed = true;
+                    c.peer
+                }
+                _ => None,
+            };
+            if let Some(peer) = confirm_peer {
+                self.sync_aux(peer);
+            }
         }
         match parsed {
             Ok(Parsed::Need(_)) => true,
@@ -557,7 +1029,7 @@ impl Node {
         let xid = self.next_xid;
         self.next_xid += 1;
         if dst == local {
-            self.calls.insert(xid, dst);
+            self.calls.insert(xid, (dst, 0));
             self.actions.push_back(Action::Request(Request {
                 from: local,
                 xid,
@@ -568,25 +1040,65 @@ impl Node {
             }));
             return Ok(xid);
         }
-        let conn = self
-            .peers
-            .get(&dst)
-            .filter(|p| p.state == PeerState::Up)
-            .and_then(|p| p.conn)
-            .ok_or(TessErr::Shutdown)?;
+        let conn = self.pick_conn(dst, service).ok_or(TessErr::Shutdown)?;
         let mut h = RpcHeader::new(Kind::Request, service, op, xid, local, dst);
         h.mem_epoch = self.epoch();
         let bytes = self
             .build_raw(conn, h, body, bulk)
             .map_err(|_| TessErr::Proto)?;
-        self.calls.insert(xid, dst);
+        self.calls.insert(xid, (dst, conn));
         self.actions.push_back(Action::Send { conn, bytes });
+        Ok(xid)
+    }
+
+    /// Scatter-gather variant of [`Node::call`] for requests carrying an
+    /// external bulk buffer (`bulk_len > 0`, identified by `bulk_cookie`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_split(
+        &mut self,
+        dst: NodeId,
+        service: Svc,
+        op: u16,
+        body: &[u8],
+        bulk_len: u32,
+        bulk_crc: Option<u32>,
+        bulk_cookie: u64,
+    ) -> Result<u64, TessErr> {
+        let local = self.local().ok_or(TessErr::Shutdown)?;
+        if dst == local {
+            return Err(TessErr::Proto);
+        }
+        let conn = self.pick_conn(dst, service).ok_or(TessErr::Shutdown)?;
+        let xid = self.next_xid;
+        self.next_xid += 1;
+        let mut h = RpcHeader::new(Kind::Request, service, op, xid, local, dst);
+        h.mem_epoch = self.epoch();
+        let frame = self
+            .build_split_raw(conn, h, body, bulk_len, bulk_crc)
+            .map_err(|_| TessErr::Proto)?;
+        self.calls.insert(xid, (dst, conn));
+        self.actions
+            .push_back(Action::SendSplit(Box::new(SplitSend {
+                conn,
+                frame,
+                bulk_cookie,
+            })));
         Ok(xid)
     }
 
     /// Forget a call whose caller gave up; a late reply is dropped.
     pub fn cancel(&mut self, xid: u64) {
         self.calls.remove(&xid);
+    }
+
+    /// Remove `xid` from outstanding calls when a direct bulk reply completes.
+    pub(crate) fn complete_call(&mut self, xid: u64, peer: NodeId) -> bool {
+        if self.calls.get(&xid).map(|(n, _)| *n) == Some(peer) {
+            self.calls.remove(&xid);
+            true
+        } else {
+            false
+        }
     }
 
     /// Answer a [`Request`]. With a non-`Ok` status the body is replaced by
@@ -604,6 +1116,7 @@ impl Node {
         bulk: &[u8],
     ) {
         let Some(local) = self.local() else { return };
+        let req_conn = self.req_conns.remove(&(to, xid));
         let err_body;
         let (body, bulk) = if status == TessErr::Ok {
             (body, bulk)
@@ -630,11 +1143,9 @@ impl Node {
             }
             return;
         }
-        let Some(conn) = self
-            .peers
-            .get(&to)
-            .filter(|p| p.state == PeerState::Up)
-            .and_then(|p| p.conn)
+        let Some(conn) = req_conn
+            .filter(|&c| self.peer_has_conn(to, c) && self.conn_is_up(c))
+            .or_else(|| self.pick_conn(to, service))
         else {
             return;
         };
@@ -643,6 +1154,46 @@ impl Node {
         h.mem_epoch = self.epoch();
         match self.build_raw(conn, h, body, bulk) {
             Ok(bytes) => self.actions.push_back(Action::Send { conn, bytes }),
+            Err(e) => self.proto_error(conn, e),
+        }
+    }
+
+    /// Scatter-gather variant of [`Node::reply`] for `Ok` replies carrying an
+    /// external bulk buffer (`bulk_len > 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn reply_split(
+        &mut self,
+        to: NodeId,
+        xid: u64,
+        service: Svc,
+        op: u16,
+        body: &[u8],
+        bulk_len: u32,
+        bulk_crc: Option<u32>,
+        bulk_cookie: u64,
+    ) {
+        let Some(local) = self.local() else { return };
+        let req_conn = self.req_conns.remove(&(to, xid));
+        if to == local {
+            return;
+        }
+        let Some(conn) = req_conn
+            .filter(|&c| self.peer_has_conn(to, c) && self.conn_is_up(c))
+            .or_else(|| self.pick_conn(to, service))
+        else {
+            return;
+        };
+        let mut h = RpcHeader::new(Kind::Reply, service, op, xid, local, to);
+        h.status = TessErr::Ok;
+        h.mem_epoch = self.epoch();
+        match self.build_split_raw(conn, h, body, bulk_len, bulk_crc) {
+            Ok(frame) => self
+                .actions
+                .push_back(Action::SendSplit(Box::new(SplitSend {
+                    conn,
+                    frame,
+                    bulk_cookie,
+                }))),
             Err(e) => self.proto_error(conn, e),
         }
     }
@@ -716,15 +1267,18 @@ impl Node {
             Kind::Request if h.mem_epoch < self.epoch() => {
                 self.reply_err(conn, h, TessErr::StaleEpoch)
             }
-            Kind::Request => self.actions.push_back(Action::Request(Request {
-                from: peer,
-                xid: h.xid,
-                service: h.service,
-                op: h.op,
-                body: body.to_vec(),
-                bulk: bulk.to_vec(),
-            })),
-            Kind::Reply if self.calls.get(&h.xid) == Some(&peer) => {
+            Kind::Request => {
+                self.req_conns.insert((peer, h.xid), conn);
+                self.actions.push_back(Action::Request(Request {
+                    from: peer,
+                    xid: h.xid,
+                    service: h.service,
+                    op: h.op,
+                    body: body.to_vec(),
+                    bulk: bulk.to_vec(),
+                }));
+            }
+            Kind::Reply if self.calls.get(&h.xid).map(|(n, _)| *n) == Some(peer) => {
                 self.calls.remove(&h.xid);
                 self.actions.push_back(Action::Reply {
                     xid: h.xid,
@@ -745,13 +1299,21 @@ impl Node {
             return;
         };
         let outgoing = self.conns.get(&conn).is_some_and(|c| c.outgoing);
+        let aux = m.features & FEAT_AUX != 0;
+        let peer_pool = m.features & FEAT_POOL != 0;
         let ok_member = m.node < local && self.peers.contains_key(&m.node) && h.src == m.node;
+        let aux_ok = !aux
+            || self.peers.get(&m.node).is_some_and(|p| {
+                p.state == PeerState::Up
+                    && p.boot_id == m.boot_id
+                    && 1 + p.aux_conns.len() < MAX_CONNS_PER_PEER
+            });
         let key = self.key();
         // With a cluster key the dialer must ask for authentication and
         // send its nonce.
         let na: Option<[u8; NONCE_LEN]> = m.noise_msg.0.as_slice().try_into().ok();
         let auth_ok = key.is_none() || (m.features & FEAT_AUTH != 0 && na.is_some());
-        if outgoing || !ok_member || !auth_ok {
+        if outgoing || !ok_member || !aux_ok || !auth_ok {
             self.event(Event::Refused { conn, node: m.node });
             self.reply_err(conn, h, TessErr::Fenced);
             self.drop_conn(conn);
@@ -762,16 +1324,19 @@ impl Node {
             self.drop_conn(conn);
             return;
         }
+        let reply_pool = if peer_pool { FEAT_POOL } else { 0 } | if aux { FEAT_AUX } else { 0 };
         let (Some(k), Some(na)) = (key, na) else {
             // No authentication: bind at once.
             if let Some(c) = self.conns.get_mut(&conn) {
                 c.peer = Some(m.node);
+                c.aux = aux;
+                c.peer_pool = peer_pool;
             }
             let r = Body::HelloReply(HelloReply {
                 node: local,
                 boot_id: self.boot_id,
                 proto: PROTO_VERSION,
-                features: 0,
+                features: reply_pool,
                 noise_msg: Bytes::default(),
             });
             self.reply_ping(conn, h, &r);
@@ -788,12 +1353,14 @@ impl Node {
             node: local,
             boot_id: self.boot_id,
             proto: PROTO_VERSION,
-            features: FEAT_AUTH,
+            features: FEAT_AUTH | reply_pool,
             noise_msg: Bytes(noise),
         });
         self.reply_ping(conn, h, &r);
         if let Some(c) = self.conns.get_mut(&conn) {
             c.peer = Some(m.node);
+            c.aux = aux;
+            c.peer_pool = peer_pool;
             c.nonce = nb;
             c.session = Some(Session::derive(&k, m.node, local, &na, &nb, local));
         }
@@ -801,14 +1368,18 @@ impl Node {
     }
 
     fn on_hello_reply(&mut self, conn: ConnId, m: HelloReply) {
-        let Some(n) = self.conn_peer(conn) else {
+        let Some((n, outgoing, aux)) = self
+            .conns
+            .get(&conn)
+            .and_then(|c| Some((c.peer?, c.outgoing, c.aux)))
+        else {
             return;
         };
-        let outgoing = self.conns.get(&conn).is_some_and(|c| c.outgoing);
         if !outgoing || m.node != n || m.proto != PROTO_VERSION {
             self.proto_error(conn, WireError::Invalid);
             return;
         }
+        let has_key = self.key().is_some();
         if let (Some(k), Some(local)) = (self.key(), self.local()) {
             let na = self.conns.get(&conn).map(|c| c.nonce).unwrap_or_default();
             let noise = m.noise_msg.0.as_slice();
@@ -830,10 +1401,40 @@ impl Node {
                 return;
             }
         }
+        if aux {
+            let bound_ok = self.peers.get_mut(&n).is_some_and(|p| {
+                if p.state != PeerState::Up || p.boot_id != m.boot_id {
+                    return false;
+                }
+                p.aux_dialing.retain(|&c| c != conn);
+                if !p.aux_conns.contains(&conn) {
+                    p.aux_conns.push(conn);
+                }
+                true
+            });
+            if !bound_ok {
+                self.drop_conn(conn);
+                return;
+            }
+            if has_key {
+                let now = self.now_ns;
+                self.request(conn, n, &Body::Ping(Ping { t_send_ns: now }));
+            }
+            return;
+        }
+        if let Some(p) = self.peers.get_mut(&n) {
+            p.pool_ok = m.features & FEAT_POOL != 0;
+        }
+        if let Some(c) = self.conns.get_mut(&conn) {
+            c.confirmed = !has_key;
+        }
         self.mark_up(n, conn, m.boot_id, m.proto);
-        // The first sealed frame proves the key to the acceptor.
-        if self.key().is_some() {
+        // The first sealed frame proves the key to the acceptor; once its
+        // reply returns, `confirmed` opens any auxiliary lanes.
+        if has_key {
             self.ping(n);
+        } else {
+            self.sync_aux(n);
         }
     }
 
@@ -857,22 +1458,41 @@ impl Node {
     fn mark_down(&mut self, n: NodeId) {
         let now = self.now_ns;
         let retry = self.ping_ns();
-        if let Some(p) = self.peers.get_mut(&n) {
-            let was_up = p.state == PeerState::Up;
-            p.conn = None;
-            p.state = PeerState::Down;
-            p.proto = 0;
-            p.rtt_ns = 0;
-            p.next_dial_ns = now + retry;
-            if was_up {
-                self.event(Event::PeerDown { node: n });
+        let (was_up, aux_to_close): (bool, Vec<ConnId>) = match self.peers.get_mut(&n) {
+            Some(p) => {
+                let was_up = p.state == PeerState::Up;
+                p.conn = None;
+                p.pool_ok = false;
+                p.rr = 0;
+                p.next_aux_ns = 0;
+                p.state = PeerState::Down;
+                p.proto = 0;
+                p.rtt_ns = 0;
+                p.next_dial_ns = now + retry;
+                let aux = core::mem::take(&mut p.aux_conns)
+                    .into_iter()
+                    .chain(core::mem::take(&mut p.aux_dialing))
+                    .collect();
+                (was_up, aux)
             }
+            None => (false, Vec::new()),
+        };
+        if was_up {
+            self.event(Event::PeerDown { node: n });
         }
+        for c in aux_to_close {
+            self.close(c);
+        }
+        self.req_conns.retain(|&(from, _), _| from != n);
+        self.fail_peer_calls(n);
+    }
+
+    fn fail_peer_calls(&mut self, n: NodeId) {
         // Calls to the peer can no longer be answered.
         let failed: Vec<u64> = self
             .calls
             .iter()
-            .filter(|(_, d)| **d == n)
+            .filter(|(_, (d, _))| *d == n)
             .map(|(x, _)| *x)
             .collect();
         for xid in failed {
@@ -886,20 +1506,109 @@ impl Node {
         }
     }
 
-    fn dial(&mut self, n: NodeId) {
+    fn fail_conn_calls(&mut self, conn: ConnId) {
+        self.req_conns.retain(|_, &mut c| c != conn);
+        let failed: Vec<u64> = self
+            .calls
+            .iter()
+            .filter(|(_, (_, c))| *c == conn)
+            .map(|(x, _)| *x)
+            .collect();
+        for xid in failed {
+            self.calls.remove(&xid);
+            self.actions.push_back(Action::Reply {
+                xid,
+                status: TessErr::Shutdown,
+                body: Vec::new(),
+                bulk: Vec::new(),
+            });
+        }
+    }
+
+    fn dial(&mut self, n: NodeId, aux: bool) {
         let id = self.alloc_conn();
         let Some(p) = self.peers.get_mut(&n) else {
             return;
         };
-        p.conn = Some(id);
-        p.state = PeerState::Connecting;
+        if aux {
+            p.aux_dialing.push(id);
+        } else {
+            p.conn = Some(id);
+            p.state = PeerState::Connecting;
+        }
         let ep = p.member.tcp;
-        self.conns.insert(id, Conn::new(Some(n), true, self.now_ns));
+        self.conns
+            .insert(id, Conn::new(Some(n), true, aux, self.now_ns));
         self.actions.push_back(Action::Connect {
             conn: id,
             ipv4: ep.ipv4,
             port: ep.port,
         });
+    }
+
+    /// Open or trim auxiliary data lanes on an `Up` peer we dialled (`n > local`).
+    fn sync_aux(&mut self, n: NodeId) {
+        let want_aux = self.conns_per_peer.saturating_sub(1);
+        let (state_ok, confirmed, cur_up, cur_dial, backoff_ok) = match self.peers.get(&n) {
+            Some(p) => {
+                let conf = p
+                    .conn
+                    .and_then(|c| self.conns.get(&c))
+                    .is_some_and(|c| c.confirmed);
+                (
+                    p.state == PeerState::Up && p.pool_ok,
+                    conf,
+                    p.aux_conns.len(),
+                    p.aux_dialing.len(),
+                    self.now_ns >= p.next_aux_ns,
+                )
+            }
+            None => return,
+        };
+        if !state_ok {
+            return;
+        }
+        // Trim excess lanes if `conns_per_peer` was lowered at run time.
+        if cur_up + cur_dial > want_aux {
+            let mut drop_list = Vec::new();
+            if let Some(p) = self.peers.get_mut(&n) {
+                while p.aux_conns.len() + p.aux_dialing.len() > want_aux {
+                    if let Some(c) = p.aux_dialing.pop() {
+                        drop_list.push(c);
+                    } else if let Some(c) = p.aux_conns.pop() {
+                        drop_list.push(c);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            for c in drop_list {
+                self.close(c);
+                self.fail_conn_calls(c);
+            }
+            return;
+        }
+        if !confirmed || !backoff_ok {
+            return;
+        }
+        for _ in (cur_up + cur_dial)..want_aux {
+            self.dial(n, true);
+        }
+    }
+
+    fn pick_conn(&mut self, dst: NodeId, service: Svc) -> Option<ConnId> {
+        let p = self
+            .peers
+            .get_mut(&dst)
+            .filter(|p| p.state == PeerState::Up)?;
+        if service == Svc::Nsd && !p.aux_conns.is_empty() {
+            let idx = p.rr % p.aux_conns.len();
+            p.rr = p.rr.wrapping_add(1);
+            if let Some(&c) = p.aux_conns.get(idx) {
+                return Some(c);
+            }
+        }
+        p.conn
     }
 
     fn ping(&mut self, n: NodeId) {
@@ -996,23 +1705,26 @@ impl Node {
         }
     }
 
-    /// Authenticate a received frame (§20.2). With a cluster key, every
-    /// frame of a connection carries the MAC of its session, except the
-    /// `Hello` exchange that sets the session up. The first sealed frame
-    /// from a dialer proves it knows the key: only then is the connection
-    /// bound to its peer.
-    fn check_mac(&mut self, conn: ConnId, f: &frame::Frame<'_>) -> bool {
-        if self.key().is_none() {
-            return f.mac.is_none();
-        }
+    fn build_split_raw(
+        &mut self,
+        conn: ConnId,
+        h: RpcHeader,
+        body: &[u8],
+        bulk_len: u32,
+        bulk_crc: Option<u32>,
+    ) -> Result<frame::SplitFrame, WireError> {
+        let s = self.conns.get_mut(&conn).and_then(|c| c.session.as_mut());
+        frame::build_split(h, body, bulk_len, bulk_crc, s)
+    }
+
+    fn open_mac(&mut self, conn: ConnId, covered: &[u8], mac: &[u8]) -> bool {
         let Some(c) = self.conns.get_mut(&conn) else {
             return false;
         };
         let Some(s) = c.session.as_mut() else {
-            // Only the handshake travels unsealed.
-            return f.mac.is_none() && f.header.service == Svc::Ping && f.header.op == HELLO_OP;
+            return false;
         };
-        let ok = f.mac.is_some_and(|m| s.open(f.covered, m));
+        let ok = s.open(covered, mac);
         if ok && !c.outgoing && !c.authed {
             c.authed = true;
             if let Some(n) = c.peer {
@@ -1022,18 +1734,68 @@ impl Node {
         ok
     }
 
+    /// Authenticate a received frame (§20.2). With a cluster key, every
+    /// frame of a connection carries the MAC of its session, except the
+    /// `Hello` exchange that sets the session up. The first sealed frame
+    /// from a dialer proves it knows the key: only then is the connection
+    /// bound to its peer.
+    fn check_mac(&mut self, conn: ConnId, f: &frame::Frame<'_>) -> bool {
+        if self.key().is_none() {
+            return f.mac.is_none();
+        }
+        if self.conns.get(&conn).is_some_and(|c| c.session.is_none()) {
+            // Only the handshake travels unsealed.
+            return f.mac.is_none() && f.header.service == Svc::Ping && f.header.op == HELLO_OP;
+        }
+        f.mac.is_some_and(|m| self.open_mac(conn, f.covered, m))
+    }
+
     /// Bind an accepted, authenticated connection to its peer.
     fn bind_accepted(&mut self, conn: ConnId, n: NodeId) {
-        // A new connection from a peer replaces its previous one.
-        if let Some(old) = self.peers.get(&n).and_then(|p| p.conn)
-            && old != conn
-        {
-            self.close(old);
-        }
+        let (aux, peer_pool) = self
+            .conns
+            .get(&conn)
+            .map_or((false, false), |c| (c.aux, c.peer_pool));
         let (boot_id, proto) = self
             .pending_hello
             .remove(&conn)
             .unwrap_or(([0; 16], PROTO_VERSION));
+        if aux {
+            let added = self.peers.get_mut(&n).is_some_and(|p| {
+                if p.state != PeerState::Up
+                    || p.boot_id != boot_id
+                    || 1 + p.aux_conns.len() >= MAX_CONNS_PER_PEER
+                {
+                    return false;
+                }
+                if !p.aux_conns.contains(&conn) {
+                    p.aux_conns.push(conn);
+                }
+                true
+            });
+            if !added {
+                self.drop_conn(conn);
+            }
+            return;
+        }
+        // A new primary connection from a peer replaces its previous pool.
+        let old_conns: Vec<ConnId> = match self.peers.get_mut(&n) {
+            Some(p) => {
+                p.pool_ok = peer_pool;
+                p.conn
+                    .take()
+                    .into_iter()
+                    .chain(core::mem::take(&mut p.aux_conns))
+                    .chain(core::mem::take(&mut p.aux_dialing))
+                    .filter(|&c| c != conn)
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        for old in old_conns {
+            self.close(old);
+            self.fail_conn_calls(old);
+        }
         self.mark_up(n, conn, boot_id, proto);
     }
 
@@ -1078,10 +1840,27 @@ impl Node {
         let Some(c) = self.conns.remove(&conn) else {
             return;
         };
-        if let Some(n) = c.peer
-            && self.peers.get(&n).is_some_and(|p| p.conn == Some(conn))
-        {
+        let Some(n) = c.peer else {
+            return;
+        };
+        if self.peers.get(&n).is_some_and(|p| p.conn == Some(conn)) {
             self.mark_down(n);
+            return;
+        }
+        let now = self.now_ns;
+        let retry = self.ping_ns();
+        let was_aux = self.peers.get_mut(&n).is_some_and(|p| {
+            let had_up = p.aux_conns.contains(&conn);
+            let had_dial = p.aux_dialing.contains(&conn);
+            p.aux_conns.retain(|&x| x != conn);
+            p.aux_dialing.retain(|&x| x != conn);
+            if had_up || had_dial {
+                p.next_aux_ns = now + retry;
+            }
+            had_up || had_dial
+        });
+        if was_aux {
+            self.fail_conn_calls(conn);
         }
     }
 
@@ -1089,10 +1868,18 @@ impl Node {
         self.conns.get(&conn).and_then(|c| c.peer)
     }
 
+    fn peer_has_conn(&self, n: NodeId, conn: ConnId) -> bool {
+        self.peers
+            .get(&n)
+            .is_some_and(|p| p.conn == Some(conn) || p.aux_conns.contains(&conn))
+    }
+
     fn conn_is_up(&self, conn: ConnId) -> bool {
-        self.conn_peer(conn)
-            .and_then(|n| self.peers.get(&n))
-            .is_some_and(|p| p.conn == Some(conn) && p.state == PeerState::Up)
+        self.conn_peer(conn).and_then(|n| {
+            self.peers.get(&n).map(|p| {
+                p.state == PeerState::Up && (p.conn == Some(conn) || p.aux_conns.contains(&conn))
+            })
+        }) == Some(true)
     }
 
     fn alloc_conn(&mut self) -> ConnId {

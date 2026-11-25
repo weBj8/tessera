@@ -23,10 +23,10 @@ struct tess_module tm;
  * Large buffers (frames, block payloads) are kept for reuse instead of
  * freed: every new page is zeroed (init_on_alloc), which was a tenth of
  * the CPU time of serving reads, under the module lock. Power-of-two
- * classes from 8 KiB to 256 KiB, TESS_POOL_KEEP of each at most.
+ * classes from 8 KiB to 1 MiB (TESS_NSD_MAX), TESS_POOL_KEEP of each at most.
  */
 #define TESS_POOL_MIN_SHIFT 13
-#define TESS_POOL_MAX_SHIFT 18
+#define TESS_POOL_MAX_SHIFT 20
 #define TESS_POOL_KEEP 32
 
 static struct {
@@ -195,6 +195,9 @@ MODULE_PARM_DESC(job_workers, "files a block copy job moves at once on this node
 static unsigned int job_mibps;
 module_param(job_mibps, uint, S_IRUGO | S_IWUSR);
 MODULE_PARM_DESC(job_mibps, "cap on this node's block copy job I/O, MiB/s (0: none)");
+static unsigned int tcp_conns = 4;
+module_param(tcp_conns, uint, S_IRUGO | S_IWUSR);
+MODULE_PARM_DESC(tcp_conns, "TCP connections per peer pair (1-16)");
 
 static DEFINE_SPINLOCK(job_tb_lock);
 static u64 job_tb_next;		/* ktime_get_ns when the cap has room again */
@@ -310,6 +313,8 @@ void tess_run_actions(void)
 	struct tess_action a;
 
 	lockdep_assert_held(&tm.lock);
+	tess_node_set_conns(tm.node, clamp_t(unsigned int, READ_ONCE(tcp_conns),
+					     1, 16));
 	tok_trace();
 	while (tess_node_pop_action(tm.node, &a)) {
 		switch (a.kind) {
@@ -325,6 +330,29 @@ void tess_run_actions(void)
 
 			if (!p || tess_tcp_send(a.conn, p, a.len, cap))
 				pr_warn("tessera: send on conn %llu failed\n", a.conn);
+		}
+			break;
+		case TESS_ACT_SEND_SPLIT:
+		{
+			const void *bulk = NULL;
+			size_t bcap = 0;
+			struct tess_call *wc = NULL;
+
+			if (!a.cookie) {
+				bulk = tm.serve_tx_buf;
+				bcap = tm.serve_tx_cap;
+				tm.serve_tx_buf = NULL;
+				tm.serve_tx_cap = 0;
+			} else if (tm.write_tx_call &&
+				   tm.write_tx_call->cookie == a.cookie) {
+				wc = tm.write_tx_call;
+				bulk = wc->wbuf;
+			}
+			if (!bulk || tess_tcp_send_split(a.conn, a.data, a.len,
+							 bulk, a.size, bcap, wc,
+							 a.tail, a.tail_len))
+				pr_warn("tessera: split send on conn %llu failed\n",
+					a.conn);
 		}
 			break;
 		case TESS_ACT_CLOSE:
@@ -572,7 +600,17 @@ static int __init tessera_init(void)
 	tm.ra_wq = alloc_workqueue("tessera_ra", WQ_UNBOUND, TESS_PREFETCH_THREADS);
 	if (!tm.ra_wq) {
 		destroy_workqueue(tm.dir_wq);
-	svc_wqs_destroy();
+		svc_wqs_destroy();
+		err = -ENOMEM;
+		goto free_wq;
+	}
+	/* Asynchronous O_DIRECT completion (§11.6). */
+	tm.dio_wq = alloc_workqueue("tessera_dio",
+				    WQ_MEM_RECLAIM | WQ_UNBOUND | WQ_HIGHPRI, 0);
+	if (!tm.dio_wq) {
+		destroy_workqueue(tm.ra_wq);
+		destroy_workqueue(tm.dir_wq);
+		svc_wqs_destroy();
 		err = -ENOMEM;
 		goto free_wq;
 	}
@@ -580,9 +618,10 @@ static int __init tessera_init(void)
 	tm.wb_wq = alloc_workqueue("tessera_wb", WQ_MEM_RECLAIM | WQ_UNBOUND,
 				   TESS_WB_THREADS);
 	if (!tm.wb_wq) {
+		destroy_workqueue(tm.dio_wq);
 		destroy_workqueue(tm.ra_wq);
 		destroy_workqueue(tm.dir_wq);
-	svc_wqs_destroy();
+		svc_wqs_destroy();
 		err = -ENOMEM;
 		goto free_wq;
 	}
@@ -591,9 +630,10 @@ static int __init tessera_init(void)
 	tm.copy_wq = alloc_workqueue("tessera_copy", WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
 	if (!tm.copy_wq) {
 		destroy_workqueue(tm.wb_wq);
+		destroy_workqueue(tm.dio_wq);
 		destroy_workqueue(tm.ra_wq);
 		destroy_workqueue(tm.dir_wq);
-	svc_wqs_destroy();
+		svc_wqs_destroy();
 		err = -ENOMEM;
 		goto free_wq;
 	}
@@ -602,9 +642,10 @@ static int __init tessera_init(void)
 	if (!tm.job_wq) {
 		destroy_workqueue(tm.copy_wq);
 		destroy_workqueue(tm.wb_wq);
+		destroy_workqueue(tm.dio_wq);
 		destroy_workqueue(tm.ra_wq);
 		destroy_workqueue(tm.dir_wq);
-	svc_wqs_destroy();
+		svc_wqs_destroy();
 		err = -ENOMEM;
 		goto free_wq;
 	}
@@ -613,9 +654,10 @@ static int __init tessera_init(void)
 		destroy_workqueue(tm.job_wq);
 		destroy_workqueue(tm.copy_wq);
 		destroy_workqueue(tm.wb_wq);
+		destroy_workqueue(tm.dio_wq);
 		destroy_workqueue(tm.ra_wq);
 		destroy_workqueue(tm.dir_wq);
-	svc_wqs_destroy();
+		svc_wqs_destroy();
 		goto free_wq;
 	}
 	err = tess_fs_register();
@@ -630,6 +672,7 @@ genl_exit:
 	destroy_workqueue(tm.job_wq);
 	destroy_workqueue(tm.copy_wq);
 	destroy_workqueue(tm.wb_wq);
+	destroy_workqueue(tm.dio_wq);
 	destroy_workqueue(tm.ra_wq);
 	destroy_workqueue(tm.dir_wq);
 	svc_wqs_destroy();
@@ -660,6 +703,7 @@ static void __exit tessera_exit(void)
 	drain_workqueue(tm.nsd_large_wq);
 	drain_workqueue(tm.svc_wq);
 	svc_wqs_destroy();
+	destroy_workqueue(tm.dio_wq);
 	destroy_workqueue(tm.ra_wq);
 	destroy_workqueue(tm.job_wq);
 	destroy_workqueue(tm.copy_wq);

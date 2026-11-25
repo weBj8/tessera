@@ -40,10 +40,11 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use tess_core::net::{Action, Event, Node};
+use tess_core::net::{Action, Event, Node, RxBulkKind};
 use tess_core::svc::{Out, ServeOp, Services};
 use tess_core::tok::{TOK_FSETTAB, TOK_JNLTAB, TOK_META};
 use tess_proto::ctl::Membership;
+use tess_proto::frame::{SPLIT_HEAD_MAX, SPLIT_TAIL_MAX};
 use tess_proto::types::TessErr;
 use tess_proto::types::{Mode, TokenKey};
 use tess_proto::wire::Wire;
@@ -56,6 +57,8 @@ pub struct tess_node {
     prepared: Vec<tess_proto::ctl::MountPrepare>,
     /// Bytes referenced by the last returned action.
     held: Vec<u8>,
+    /// Header+body bytes referenced by the last `TESS_ACT_SEND_SPLIT`.
+    split_head: [u8; SPLIT_HEAD_MAX],
 }
 
 /// No action pending.
@@ -94,6 +97,27 @@ pub const TESS_ACT_REPORT: u32 = 10;
 /// directory's metanode (§9.8); answer with [`dir::tess_node_dir_reply`]
 /// to `(from, xid)`.
 pub const TESS_ACT_DIROP: u32 = 11;
+/// Scatter-gather send on `conn`: `data[..len]` (header+body), external
+/// bulk of `size` bytes (`cookie == 0`: the serve buffer, else the write
+/// call `cookie`), then `tail[..tail_len]` (§13.2).
+pub const TESS_ACT_SEND_SPLIT: u32 = 12;
+
+/// Direct socket-read kinds ([`tess_rx_direct::kind`]).
+pub const TESS_RX_NONE: u32 = 0;
+/// Read `bulk_len` bytes straight into the buffer of call `cookie` (`0`: discard).
+pub const TESS_RX_CALL: u32 = 1;
+/// Read `bulk_len` bytes straight into a pooled serve buffer (`NsdWrite`).
+pub const TESS_RX_SERVE: u32 = 2;
+
+/// Direct socket-read descriptor filled by [`tess_node_recv_step`].
+#[repr(C)]
+#[allow(non_camel_case_types)]
+pub struct tess_rx_direct {
+    pub kind: u32,
+    pub tail_len: u32,
+    pub cookie: u64,
+    pub bulk_len: usize,
+}
 
 /// Token key types (`key_type`, with the 64-bit id `ino`).
 /// Whole-file-system metadata token (unused by the VFS since per-unit
@@ -174,7 +198,12 @@ pub struct tess_action {
     /// (`TESS_ACT_TOK_DONE`) or to give up (`TESS_ACT_REVOKE`), §9.2.
     pub range_start: u64,
     pub range_end: u64,
+    /// Frame trailer of `TESS_ACT_SEND_SPLIT` (`tail[..tail_len]`).
+    pub tail: [u8; 20],
+    pub tail_len: u32,
 }
+
+const _: () = assert!(SPLIT_TAIL_MAX == 20);
 
 pub(crate) fn errno(e: TessErr) -> i32 {
     match e {
@@ -294,6 +323,7 @@ pub unsafe extern "C" fn tess_node_new(boot_id: *const u8) -> *mut tess_node {
         svc: Services::new(Node::new(id)),
         prepared: Vec::new(),
         held: Vec::new(),
+        split_head: [0; SPLIT_HEAD_MAX],
     }))
 }
 
@@ -507,6 +537,18 @@ pub unsafe extern "C" fn tess_node_closed(n: *mut tess_node, conn: u64, now_ns: 
     }
 }
 
+/// Set the target TCP connection pool size per peer (`1..=16`, §13.1).
+///
+/// # Safety
+/// `n` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_set_conns(n: *mut tess_node, conns: u32) {
+    // SAFETY: caller contract.
+    if let Some(n) = unsafe { node(n) } {
+        n.svc.node_mut().set_conns_per_peer(conns as usize);
+    }
+}
+
 /// Bytes received on `conn`.
 ///
 /// # Safety
@@ -525,6 +567,79 @@ pub unsafe extern "C" fn tess_node_recv(
         n.svc
             .node_mut()
             .on_recv(conn, unsafe { slice(data, len) }, now_ns);
+    }
+}
+
+/// Feed received bytes on `conn`, pausing when a direct-bulk `NsdReadReply`
+/// or `NsdWrite` header+body is verified: returns the number of bytes
+/// consumed from `data[..len]` and sets `*out` (`out->kind != TESS_RX_NONE`
+/// when the caller must read `bulk_len + tail_len` bytes straight from the
+/// socket and call [`tess_node_recv_finish_bulk`]).
+///
+/// # Safety
+/// `n` must be live; `data` readable for `len` bytes; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_recv_step(
+    n: *mut tess_node,
+    conn: u64,
+    data: *const u8,
+    len: usize,
+    now_ns: u64,
+    out: *mut tess_rx_direct,
+) -> usize {
+    // SAFETY: caller contract.
+    let (Some(n), Some(out)) = (unsafe { node(n) }, unsafe { out.as_mut() }) else {
+        return len;
+    };
+    *out = tess_rx_direct {
+        kind: TESS_RX_NONE,
+        tail_len: 0,
+        cookie: 0,
+        bulk_len: 0,
+    };
+    // SAFETY: caller contract.
+    let (used, dir) = n.svc.recv_step(conn, unsafe { slice(data, len) }, now_ns);
+    if let Some(d) = dir {
+        let (kind, cookie) = match d.kind {
+            RxBulkKind::Call { cookie } => (TESS_RX_CALL, cookie),
+            RxBulkKind::Serve => (TESS_RX_SERVE, 0),
+        };
+        *out = tess_rx_direct {
+            kind,
+            tail_len: d.tail_len,
+            cookie,
+            bulk_len: d.bulk_len as usize,
+        };
+    }
+    used
+}
+
+/// Complete a direct bulk receive started by [`tess_node_recv_step`]: `crc`
+/// is the CRC32C computed outside `tm.lock` (`has_buf != 0` when the target
+/// buffer existed), and `tail[..tail_len]` holds the trailer bytes.
+///
+/// # Safety
+/// `n` must be live; `tail` readable for `tail_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_recv_finish_bulk(
+    n: *mut tess_node,
+    conn: u64,
+    crc: u32,
+    has_buf: u8,
+    tail: *const u8,
+    tail_len: usize,
+    now_ns: u64,
+) {
+    // SAFETY: caller contract.
+    if let Some(n) = unsafe { node(n) } {
+        // SAFETY: caller contract.
+        n.svc.finish_bulk(
+            conn,
+            crc,
+            has_buf != 0,
+            unsafe { slice(tail, tail_len) },
+            now_ns,
+        );
     }
 }
 
@@ -639,6 +754,8 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
         off: 0,
         range_start: 0,
         range_end: u64::MAX,
+        tail: [0; SPLIT_TAIL_MAX],
+        tail_len: 0,
     };
     let mut data = false;
     match a {
@@ -653,6 +770,17 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
             r.conn = conn;
             n.held = bytes;
             data = true;
+        }
+        Out::Net(Action::SendSplit(s)) => {
+            r.kind = TESS_ACT_SEND_SPLIT;
+            r.conn = s.conn;
+            r.cookie = s.bulk_cookie;
+            r.size = u64::from(s.frame.bulk_len);
+            n.split_head = s.frame.head;
+            r.data = n.split_head.as_ptr();
+            r.len = s.frame.head_len;
+            r.tail = s.frame.tail;
+            r.tail_len = s.frame.tail_len as u32;
         }
         Out::Net(Action::Close { conn }) => {
             r.kind = TESS_ACT_CLOSE;

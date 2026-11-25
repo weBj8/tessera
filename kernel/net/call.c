@@ -35,11 +35,40 @@ static void call_init(struct tess_call *c, void *buf, size_t len)
 {
 	memset(c, 0, sizeof(*c));
 	INIT_LIST_HEAD(&c->list);
+	atomic_set(&c->refs, 1);
 	init_completion(&c->done);
 	c->cookie = atomic64_inc_return(&tm.next_cookie);
 	c->buf = buf;
 	c->buf_len = len;
 	c->timeout = TESS_CALL_TIMEOUT;
+}
+
+void tess_call_put(struct tess_call *c)
+{
+	if (!atomic_dec_and_test(&c->refs))
+		return;
+	if (c->end)
+		c->end(c);
+	else
+		complete(&c->done);
+}
+
+struct tess_call *tess_call_rx_get(u64 cookie, size_t len)
+{
+	struct tess_call *c;
+
+	lockdep_assert_held(&tm.lock);
+	if (!cookie)
+		return NULL;
+	list_for_each_entry(c, &tm.calls, list) {
+		if (c->cookie != cookie)
+			continue;
+		if (!c->buf || c->buf_len != len)
+			return NULL;
+		atomic_inc(&c->refs);
+		return c;
+	}
+	return NULL;
 }
 
 /* Caller holds tm.lock. */
@@ -56,10 +85,12 @@ static int call_wait(struct tess_call *c)
 		mutex_lock(&tm.lock);
 		if (!list_empty(&c->list)) {
 			list_del_init(&c->list);
+			c->status = -ETIMEDOUT;
 			tess_node_cancel(tm.node, c->cookie);
-			mutex_unlock(&tm.lock);
-			atomic64_inc(&tm.rpc_errors);
-			return -ETIMEDOUT;
+			tess_tcp_cancel_call(c);
+			tess_call_put(c);
+		} else {
+			tess_tcp_cancel_call(c);
 		}
 		mutex_unlock(&tm.lock);
 		wait_for_completion(&c->done);
@@ -93,21 +124,23 @@ void tess_call_done(const struct tess_action *a)
 		c->range.end = a->range_end;
 		c->size = a->size;
 		if (!c->status && c->buf) {
-			if (a->len == c->buf_len ||
-			    (c->var_len && a->len <= c->buf_len)) {
+			if (!a->len && !c->var_len && a->size == c->buf_len) {
+				/* Direct socket RX already filled c->buf. */
+			} else if (a->len == c->buf_len ||
+				   (c->var_len && a->len <= c->buf_len)) {
 				size_t cap = 0;
 				u8 *p = a->len ?
 					tess_node_take_held(tm.node, &cap) :
 					NULL;
 
-				if (p && p == a->data) {
+				if (!c->end && p && p == a->data) {
 					c->held = p;
 					c->held_cap = cap;
 					c->held_len = a->len;
 				} else {
+					memcpy(c->buf, a->data, a->len);
 					if (p)
 						tess_kfree(p, cap);
-					memcpy(c->buf, a->data, a->len);
 				}
 				if (c->var_len)
 					c->size = a->len;
@@ -115,32 +148,54 @@ void tess_call_done(const struct tess_action *a)
 				c->status = -EIO;
 			}
 		}
-		complete(&c->done);
+		if (c->end) {
+			atomic64_inc(&tm.rpc_calls);
+			if (c->status)
+				atomic64_inc(&tm.rpc_errors);
+		}
+		tess_call_put(c);
 		return;
 	}
 }
 
 /*
- * An NSD call started and waited for apart, so one thread has several
- * in flight (tess_rw_many): `c` stays valid until tess_nsd_call_finish.
+ * Start an NSD call: if `end` is set, `end(c)` runs asynchronously once the
+ * call (and any zero-copy socket borrow) finishes; else wait with
+ * tess_nsd_call_finish(c). Write CRC32C is computed outside tm.lock.
  */
-int tess_nsd_call_start(struct tess_call *c, u32 server, const u8 nsd_id[16],
-			u32 op, u64 off, void *buf, size_t len)
+int tess_nsd_call_async(struct tess_call *c, u32 server, const u8 nsd_id[16],
+			u32 op, u64 off, void *buf, size_t len,
+			void (*end)(struct tess_call *c), void *priv)
 {
 	bool read = op == TESS_SERVE_READ;
+	bool write = op == TESS_SERVE_WRITE;
+	u32 crc = write && len ? tess_crc_castagnoli(buf, len) : 0;
 	int err;
 
 	call_init(c, read ? buf : NULL, read ? len : 0);
+	c->end = end;
+	c->priv = priv;
+	c->wbuf = write ? buf : NULL;
+	c->wbuf_len = write ? len : 0;
 	mutex_lock(&tm.lock);
 	call_add(c);
+	tm.write_tx_call = write ? c : NULL;
 	err = tess_node_nsd_call(tm.node, c->cookie, server, nsd_id, op, off,
-				 read ? NULL : buf, len);
+				 read ? NULL : buf, len, crc);
 	if (err)
 		list_del_init(&c->list);
 	else
 		tess_run_actions();
+	tm.write_tx_call = NULL;
 	mutex_unlock(&tm.lock);
 	return err;
+}
+
+int tess_nsd_call_start(struct tess_call *c, u32 server, const u8 nsd_id[16],
+			u32 op, u64 off, void *buf, size_t len)
+{
+	return tess_nsd_call_async(c, server, nsd_id, op, off, buf, len, NULL,
+				   NULL);
 }
 
 int tess_nsd_call_finish(struct tess_call *c)
@@ -152,20 +207,10 @@ int tess_nsd_call_once(u32 server, const u8 nsd_id[16], u32 op, u64 off,
 		       void *buf, size_t len, u64 *size)
 {
 	struct tess_call c;
-	bool read = op == TESS_SERVE_READ;
-	size_t recv = read ? len : 0;
 	int err;
 
-	call_init(&c, recv ? buf : NULL, recv);
-	mutex_lock(&tm.lock);
-	call_add(&c);
-	err = tess_node_nsd_call(tm.node, c.cookie, server, nsd_id, op, off,
-				 read ? NULL : buf, len);
-	if (err)
-		list_del_init(&c.list);
-	else
-		tess_run_actions();
-	mutex_unlock(&tm.lock);
+	err = tess_nsd_call_async(&c, server, nsd_id, op, off, buf, len, NULL,
+				  NULL);
 	if (err)
 		return err;
 	err = call_wait(&c);
@@ -542,9 +587,18 @@ out:
 	up_read(&tm.served_sem);
 reply:
 	mutex_lock(&tm.lock);
+	if (!err && r->op == TESS_SERVE_READ && buf_len) {
+		tm.serve_tx_buf = buf;
+		tm.serve_tx_cap = buf_len;
+	}
 	tess_node_serve_reply(tm.node, r->from, r->xid, r->op, err, buf,
 			      err ? 0 : buf_len, size, crc);
 	tess_run_actions();
+	if (!err && r->op == TESS_SERVE_READ && buf_len) {
+		buf = tm.serve_tx_buf;
+		tm.serve_tx_buf = NULL;
+		tm.serve_tx_cap = 0;
+	}
 	mutex_unlock(&tm.lock);
 	if (buf == r->data)
 		buf = NULL;
@@ -562,18 +616,27 @@ reply:
 
 /*
  * Serve an NSD request from a peer (§13.5). A write's bytes are taken
- * from the core, not copied: a 1 MiB copy under tm.lock held up every
- * other reply and request of the node. Reads and writes go to the NSD
- * queues, apart from revokes (svc_wq), small ones apart from large ones
- * (GPFS nsdMultiQueue: a 4 KiB read never waits behind 1 MiB streams).
+ * from the core or direct socket receive, not copied: a 1 MiB copy under
+ * tm.lock held up every other reply and request of the node. Reads and
+ * writes go to the NSD queues, apart from revokes (svc_wq), small ones
+ * apart from large ones (GPFS nsdMultiQueue: a 4 KiB read never waits
+ * behind 1 MiB streams).
  */
 void tess_queue_serve(const struct tess_action *a)
 {
 	struct tess_serve *r = kzalloc(sizeof(*r), GFP_NOFS);
 	struct workqueue_struct *wq = tm.svc_wq;
+	size_t wlen = a->len;
 
 	lockdep_assert_held(&tm.lock);
-	if (r && a->len) {
+	if (r && a->serve_op == TESS_SERVE_WRITE && a->size && !a->len &&
+	    tm.rx_serve_buf) {
+		r->data = tm.rx_serve_buf;
+		r->cap = tm.rx_serve_cap;
+		wlen = a->size;
+		tm.rx_serve_buf = NULL;
+		tm.rx_serve_cap = 0;
+	} else if (r && a->len) {
 		size_t cap = 0;
 		u8 *p = tess_node_take_held(tm.node, &cap);
 
@@ -600,7 +663,7 @@ void tess_queue_serve(const struct tess_action *a)
 	r->nsd = a->nsd;
 	r->off = a->off;
 	r->size = a->size;
-	r->len = a->len;
+	r->len = wlen;
 	if (r->op == TESS_SERVE_READ || r->op == TESS_SERVE_WRITE)
 		wq = max_t(u64, r->size, r->len) <= TESS_NSD_SMALL ?
 			     tm.nsd_small_wq : tm.nsd_large_wq;

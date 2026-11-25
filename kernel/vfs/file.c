@@ -1327,12 +1327,328 @@ static void range_put_bytes(struct inode *inode, u32 mode, u64 start, u64 end)
 
 /* Alignment of direct I/O offsets, lengths and buffers. */
 #define TESS_DIO_ALIGN 512
-/* Bytes of user memory a direct I/O maps and has in flight at once. */
+/* Bytes of user memory a synchronous direct I/O maps at once. */
 #define TESS_DIO_CHUNK (4 << 20)
+/* Maximum bytes an asynchronous direct I/O maps and submits in one shot. */
+#define TESS_DIO_ASYNC_MAX (64 << 20)
 #define TESS_DIO_PAGES (TESS_DIO_CHUNK / PAGE_SIZE + 1)
 /* The block pieces of a chunk, at most (it is cut to TESS_DIO_RW - 1
  * blocks, so a chunk not starting on a block boundary fits too). */
 #define TESS_DIO_RW 66
+
+/* Block range [b_lo, b_hi] of an in-flight UNWRITTEN async direct write. */
+struct tess_uw_range {
+	struct list_head list;
+	u64 b_lo, b_hi;
+};
+
+static void tess_uw_wait(struct inode *inode, loff_t pos, size_t len)
+{
+	struct tess_inode *ti = TESS_I(inode);
+	u64 bs = TESS_SB(inode->i_sb)->block_size;
+	u64 lo, hi;
+	struct tess_uw_range *u;
+	bool hit = false;
+
+	if (!len || list_empty_careful(&ti->uw_dios))
+		return;
+	lo = (u64)pos / bs;
+	hi = ((u64)pos + len - 1) / bs;
+	spin_lock(&inode->i_lock);
+	list_for_each_entry(u, &ti->uw_dios, list) {
+		if (u->b_lo <= hi && lo <= u->b_hi) {
+			hit = true;
+			break;
+		}
+	}
+	spin_unlock(&inode->i_lock);
+	if (hit)
+		inode_dio_wait(inode);
+}
+
+/* Asynchronous O_DIRECT request (§11.6): dynamically sized to the I/O. */
+struct tess_dio_req {
+	struct work_struct work;
+	struct tess_rw_async io;
+	struct kiocb *iocb;
+	struct inode *inode;
+	void *va;
+	size_t bytes;
+	loff_t start_pos;
+	u64 tok_start, tok_end;
+	u32 tok_mode;
+	u32 np, nr, ne, n_uw;
+	bool write, pin;
+	struct tess_uw_range uw_rng;
+	struct page **pages;
+	u32 *ep;
+	struct tess_rw *rw;
+	struct tess_loc *uw;
+};
+
+static struct tess_dio_req *tess_dio_alloc(size_t len, u64 bs, u32 *np_cap,
+					   u32 *nr_cap)
+{
+	u32 np = (len >> PAGE_SHIFT) + 2;
+	u32 nr = DIV_ROUND_UP(len, bs) + 2;
+	size_t off_pages = ALIGN(sizeof(struct tess_dio_req), sizeof(void *));
+	size_t off_ep = ALIGN(off_pages + (size_t)np * sizeof(struct page *),
+			      __alignof__(u32));
+	size_t off_rw = ALIGN(off_ep + (size_t)nr * sizeof(u32),
+			      __alignof__(struct tess_rw));
+	size_t off_uw = ALIGN(off_rw + (size_t)nr * sizeof(struct tess_rw),
+			      __alignof__(struct tess_loc));
+	size_t total = off_uw + (size_t)nr * sizeof(struct tess_loc);
+	struct tess_dio_req *d = kvzalloc(total, GFP_KERNEL);
+	u8 *base = (u8 *)d;
+
+	if (!d)
+		return NULL;
+	d->pages = (struct page **)(base + off_pages);
+	d->ep = (u32 *)(base + off_ep);
+	d->rw = (struct tess_rw *)(base + off_rw);
+	d->uw = (struct tess_loc *)(base + off_uw);
+	*np_cap = np;
+	*nr_cap = nr;
+	return d;
+}
+
+static void tess_dio_rw_end(struct tess_rw_async *io)
+{
+	struct tess_dio_req *dio = container_of(io, struct tess_dio_req, io);
+
+	queue_work(tm.dio_wq, &dio->work);
+}
+
+static void tess_dio_complete_work(struct work_struct *w)
+{
+	struct tess_dio_req *dio = container_of(w, struct tess_dio_req, work);
+	struct inode *inode = dio->inode;
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	struct kiocb *iocb = dio->iocb;
+	ssize_t res;
+	int err = 0;
+	u32 i;
+
+	if (dio->nr)
+		err = tess_rw_complete(&dio->io);
+	for (i = 0; i < dio->ne; i++)
+		tess_wr_end(s, dio->ep[i]);
+	for (i = 0; !err && i < dio->n_uw; i++)
+		err = tess_loc_flush_unwritten(s, &dio->uw[i]);
+	if (!err && dio->n_uw) {
+		err = tess_meta_begin(s, TESS_MODE_XW);
+		if (!err) {
+			for (i = 0; !err && i < dio->n_uw; i++)
+				err = TESS_RUN(s, tess_fs_written(s->fs,
+								  inode->i_ino,
+								  dio->uw[i].logical));
+			tess_meta_end(s);
+		}
+	}
+	if (!list_empty(&dio->uw_rng.list)) {
+		spin_lock(&inode->i_lock);
+		list_del_init(&dio->uw_rng.list);
+		spin_unlock(&inode->i_lock);
+	}
+	vm_unmap_ram(dio->va, dio->np);
+	if (dio->pin) {
+		if (!dio->write && !err)
+			unpin_user_pages_dirty_lock(dio->pages, dio->np, true);
+		else
+			unpin_user_pages(dio->pages, dio->np);
+	}
+	res = err ? err : (ssize_t)dio->bytes;
+	if (dio->write && res > 0) {
+		loff_t end_pos = dio->start_pos + res;
+
+		if (inode->i_mapping->nrpages)
+			invalidate_inode_pages2_range(inode->i_mapping,
+						      dio->start_pos >> PAGE_SHIFT,
+						      (end_pos - 1) >> PAGE_SHIFT);
+		spin_lock(&inode->i_lock);
+		if (end_pos > i_size_read(inode))
+			i_size_write(inode, end_pos);
+		spin_unlock(&inode->i_lock);
+		mark_inode_dirty(inode);
+	}
+	inode_dio_end(inode);
+	if (dio->write && res > 0)
+		res = generic_write_sync(iocb, res);
+	range_put_bytes(inode, dio->tok_mode, dio->tok_start, dio->tok_end);
+	kvfree(dio);
+	iocb->ki_complete(iocb, res);
+}
+
+/*
+ * Submit an asynchronous O_DIRECT kiocb without blocking on data I/O (§11.6):
+ * sets `*done = true` when handled (returning `-EIOCBQUEUED` with ownership
+ * of the range token pin transferred to `tess_dio_complete_work`, or a
+ * synchronous 0/error where the caller still drops the range pin); sets
+ * `*done = false` when the request needs the synchronous `tess_dio` fallback.
+ */
+static ssize_t tess_dio_async(struct kiocb *iocb, struct iov_iter *it,
+			      bool write, u64 tok_start, u64 tok_end,
+			      bool *done)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+	struct address_space *mapping = inode->i_mapping;
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	u64 bs = s->block_size;
+	loff_t pos = iocb->ki_pos, size;
+	size_t count = iov_iter_count(it), off0 = 0, at = 0;
+	struct tess_dio_req *dio;
+	struct page **pages;
+	u32 np_cap, nr_cap, np, nr = 0, ne = 0, i;
+	unsigned int nofs;
+	ssize_t got;
+	bool pin;
+	void *va;
+	int err = 0;
+
+	*done = false;
+	if (is_sync_kiocb(iocb) || (write && (iocb->ki_flags & IOCB_APPEND)))
+		return 0;
+	if ((pos | count | iov_iter_alignment(it)) & (TESS_DIO_ALIGN - 1)) {
+		*done = true;
+		return -EINVAL;
+	}
+	if (!count) {
+		*done = true;
+		return 0;
+	}
+	size = i_size_read(inode);
+	if (!write) {
+		if (pos >= size) {
+			*done = true;
+			return 0;
+		}
+		count = min_t(u64, count, size - pos);
+	}
+	if ((count & (TESS_DIO_ALIGN - 1)) || count > TESS_DIO_ASYNC_MAX)
+		return 0;
+	err = filemap_write_and_wait_range(mapping, pos, pos + count - 1);
+	if (err) {
+		*done = true;
+		return err;
+	}
+	if (write && mapping->nrpages)
+		invalidate_inode_pages2_range(mapping, pos >> PAGE_SHIFT,
+					      (pos + count - 1) >> PAGE_SHIFT);
+	if (write)
+		tess_uw_wait(inode, pos, count);
+
+	dio = tess_dio_alloc(count, bs, &np_cap, &nr_cap);
+	if (!dio)
+		return 0;
+	pages = dio->pages;
+	pin = iov_iter_extract_will_pin(it);
+	got = iov_iter_extract_pages(it, &pages, count, np_cap, 0, &off0);
+	if (got != (ssize_t)count) {
+		if (got > 0) {
+			iov_iter_revert(it, got);
+			if (pin)
+				unpin_user_pages(dio->pages,
+						 DIV_ROUND_UP(off0 + got,
+							      PAGE_SIZE));
+		}
+		kvfree(dio);
+		return 0;
+	}
+	np = DIV_ROUND_UP(off0 + count, PAGE_SIZE);
+	nofs = memalloc_nofs_save();
+	va = vm_map_ram(dio->pages, np, NUMA_NO_NODE);
+	memalloc_nofs_restore(nofs);
+	if (!va) {
+		iov_iter_revert(it, count);
+		if (pin)
+			unpin_user_pages(dio->pages, np);
+		kvfree(dio);
+		return 0;
+	}
+
+	while (at < count) {
+		u64 in = (pos + at) % bs, n = min_t(u64, bs - in, count - at);
+		struct tess_rw *prev = nr ? &dio->rw[nr - 1] : NULL;
+		bool whole = write && in == 0 && n == bs, unwritten = false;
+		enum tess_wcls cls = TESS_W_FILE;
+		struct tess_loc l;
+
+		err = tess_map_how(inode, pos + at,
+				   whole ? TESS_MAP_WHOLE :
+				   write ? TESS_MAP_WRITE : TESS_MAP_READ,
+				   &l, &unwritten, write ? &dio->ep[ne] : NULL);
+		if (err)
+			break;
+		if (write)
+			ne++;
+		if (whole && unwritten) {
+			cls = TESS_W_UNWRITTEN;
+			dio->uw[dio->n_uw] = l;
+			dio->uw[dio->n_uw++].logical = (pos + at) / bs;
+		}
+		if (!l.disk) {
+			memset(va + off0 + at, 0, n);
+			at += n;
+			continue;
+		}
+		tess_piece_wait_block(inode, (pos + at) / bs);
+		if (prev && prev->buf + prev->len == va + off0 + at &&
+		    prev->cls == cls && prev->l.disk == l.disk &&
+		    prev->l.off + prev->len == l.off &&
+		    !prev->l.alt[0].disk && !l.alt[0].disk) {
+			prev->len += n;
+		} else {
+			dio->rw[nr++] = (struct tess_rw){
+				.l = l, .buf = va + off0 + at, .len = n,
+				.write = write, .cls = cls };
+		}
+		at += n;
+	}
+	if (err) {
+		for (i = 0; i < ne; i++)
+			tess_wr_end(s, dio->ep[i]);
+		vm_unmap_ram(va, np);
+		iov_iter_revert(it, count);
+		if (pin)
+			unpin_user_pages(dio->pages, np);
+		kvfree(dio);
+		*done = true;
+		return err;
+	}
+
+	if (write && nr)
+		atomic64_inc(&TESS_I(inode)->fdata_seq);
+	INIT_WORK(&dio->work, tess_dio_complete_work);
+	INIT_LIST_HEAD(&dio->uw_rng.list);
+	dio->iocb = iocb;
+	dio->inode = inode;
+	dio->va = va;
+	dio->bytes = count;
+	dio->start_pos = pos;
+	dio->tok_start = tok_start;
+	dio->tok_end = tok_end;
+	dio->tok_mode = write ? TESS_MODE_XW : TESS_MODE_RO;
+	dio->np = np;
+	dio->nr = nr;
+	dio->ne = ne;
+	dio->write = write;
+	dio->pin = pin;
+	if (dio->n_uw) {
+		dio->uw_rng.b_lo = (u64)pos / bs;
+		dio->uw_rng.b_hi = ((u64)pos + count - 1) / bs;
+		spin_lock(&inode->i_lock);
+		list_add_tail(&dio->uw_rng.list, &TESS_I(inode)->uw_dios);
+		spin_unlock(&inode->i_lock);
+	}
+	inode_dio_begin(inode);
+	iocb->ki_pos = pos + count;
+	if (!write)
+		file_accessed(iocb->ki_filp);
+	*done = true;
+	tess_rw_submit(s, dio->rw, nr, &dio->io, tess_dio_rw_end);
+	return -EIOCBQUEUED;
+}
 
 /* A chunk of a direct I/O: its pages, mapped, and its I/Os; the new
  * blocks it writes whole, unwritten until written (§11.6). */
@@ -1496,6 +1812,8 @@ static ssize_t tess_dio(struct kiocb *iocb, struct iov_iter *it, bool write)
 	err = filemap_write_and_wait_range(mapping, pos, end - 1);
 	if (err)
 		return err;
+	if (write)
+		tess_uw_wait(inode, pos, count);
 	/* Whole sectors: all of it but a read's end cut at EOF. */
 	whole = round_down(count, TESS_DIO_ALIGN);
 	if (whole)
@@ -1722,10 +2040,20 @@ static ssize_t tess_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	if (ret)
 		return ret;
 	if (iocb->ki_flags & IOCB_DIRECT) {
+		bool done = false;
+
 		inode_lock_shared(inode);
-		ret = tess_dio(iocb, to, false);
-		inode_unlock_shared(inode);
-		file_accessed(iocb->ki_filp);
+		ret = tess_dio_async(iocb, to, false, start, end, &done);
+		if (!done) {
+			ret = tess_dio(iocb, to, false);
+			inode_unlock_shared(inode);
+			file_accessed(iocb->ki_filp);
+		} else {
+			inode_unlock_shared(inode);
+			if (ret == -EIOCBQUEUED)
+				return ret;
+			file_accessed(iocb->ki_filp);
+		}
 	} else {
 		loff_t pos = iocb->ki_pos;
 
@@ -1834,9 +2162,22 @@ static ssize_t tess_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		else
 			iov_iter_truncate(from, room);
 	}
+	if (!ret && (iocb->ki_flags & IOCB_DIRECT)) {
+		bool done = false;
+
+		ret = tess_dio_async(iocb, from, true, start, end, &done);
+		if (!done)
+			ret = tess_dio(iocb, from, true);
+		inode_unlock(inode);
+		if (ret == -EIOCBQUEUED)
+			return ret;
+		if (ret > 0)
+			ret = generic_write_sync(iocb, ret);
+		range_put_bytes(inode, TESS_MODE_XW, start, end);
+		return ret;
+	}
 	if (!ret)
-		ret = iocb->ki_flags & IOCB_DIRECT ? tess_dio(iocb, from, true)
-						   : generic_perform_write(iocb, from);
+		ret = generic_perform_write(iocb, from);
 	inode_unlock(inode);
 	if (ret > 0)
 		ret = generic_write_sync(iocb, ret);
@@ -2432,6 +2773,7 @@ static long tess_fallocate(struct file *file, int mode, loff_t off,
 	if (err)
 		return err;
 	inode_lock(inode);
+	inode_dio_wait(inode);
 	err = file_modified(file);
 	if (err)
 		goto out;
@@ -2819,6 +3161,7 @@ int tess_move(struct inode *inode, u32 kind, u32 arg, u64 *moved)
 	if (err)
 		goto free;
 	inode_lock(inode);
+	inode_dio_wait(inode);
 	filemap_invalidate_lock(inode->i_mapping);
 	err = filemap_write_and_wait(inode->i_mapping);
 	while (!err && more) {
@@ -3417,6 +3760,7 @@ int tess_scrub(struct tess_sb *s, const struct tess_scrub_req *req,
 			}
 			/* No writes here either while its copies are read. */
 			inode_lock(inode);
+			inode_dio_wait(inode);
 			filemap_invalidate_lock(inode->i_mapping);
 			err = filemap_write_and_wait(inode->i_mapping);
 			while (!err && at != U64_MAX) {

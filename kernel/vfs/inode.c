@@ -1071,6 +1071,7 @@ static int tess_setattr(struct mnt_idmap *idmap, struct dentry *d,
 		err = tess_tok_get(s, TESS_KEY_RANGE, inode->i_ino, TESS_MODE_XW);
 		if (err)
 			return err;
+		inode_dio_wait(inode);
 		/* Write back dirty data first so it cannot land past the new end. */
 		err = filemap_write_and_wait(inode->i_mapping);
 		if (!err && !READ_ONCE(TESS_I(inode)->size_fresh))

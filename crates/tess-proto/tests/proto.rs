@@ -487,3 +487,57 @@ fn golden() {
         }
     }
 }
+
+#[test]
+fn split_frame_matches_contiguous_wire_bytes() {
+    use tess_proto::auth::Session;
+    let bulk = vec![0xa5u8; 8192];
+    let crc = tess_format::crc::crc32c(&bulk);
+    let body = NsdReadReply {
+        len: bulk.len() as u32,
+        crc32c: crc,
+    }
+    .to_vec()
+    .unwrap();
+
+    for with_csum in [false, true] {
+        let mut h = header(Kind::Reply, Op::NsdRead);
+        if with_csum {
+            h.flags |= flags::BULK_CSUM;
+        }
+        let full = frame::build(h, &body, &bulk).unwrap();
+        let sp = frame::build_split(h, &body, bulk.len() as u32, Some(crc), None).unwrap();
+        let mut joined = Vec::new();
+        joined.extend_from_slice(&sp.head[..sp.head_len]);
+        joined.extend_from_slice(&bulk);
+        joined.extend_from_slice(&sp.tail[..sp.tail_len]);
+        assert_eq!(joined, full, "unsealed csum={with_csum}");
+
+        let mut s1 = Session::derive(&[7; 32], 1, 2, &[3; 16], &[4; 16], 1);
+        let mut s2 = Session::derive(&[7; 32], 1, 2, &[3; 16], &[4; 16], 1);
+        let full_s = frame::build_sealed(h, &body, &bulk, &mut s1).unwrap();
+        let sp_s =
+            frame::build_split(h, &body, bulk.len() as u32, Some(crc), Some(&mut s2)).unwrap();
+        let mut joined_s = Vec::new();
+        joined_s.extend_from_slice(&sp_s.head[..sp_s.head_len]);
+        joined_s.extend_from_slice(&bulk);
+        joined_s.extend_from_slice(&sp_s.tail[..sp_s.tail_len]);
+        assert_eq!(joined_s, full_s, "sealed csum={with_csum}");
+
+        // Incremental parse_head checks header+body before bulk arrives.
+        for cut in 0..sp_s.head_len {
+            assert_eq!(frame::parse_head(&joined_s[..cut]).unwrap(), None);
+        }
+        let ph = frame::parse_head(&joined_s[..sp_s.head_len])
+            .unwrap()
+            .unwrap();
+        assert_eq!(ph.head_len, sp_s.head_len);
+        assert_eq!(ph.body, &body[..]);
+        let mut bad = sp_s.head;
+        bad[sp_s.head_len - 1] ^= 1;
+        assert_eq!(
+            frame::parse_head(&bad[..sp_s.head_len]),
+            Err(WireError::BadCrc)
+        );
+    }
+}

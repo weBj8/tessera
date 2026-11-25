@@ -137,6 +137,9 @@ impl Net {
                     self.wire.push_back((j, c, bytes));
                 }
             }
+            Action::SendSplit(s) => {
+                panic!("unexpected SendSplit in non-split Net harness: {s:?}");
+            }
             Action::Close { conn } => {
                 if let Some((j, c)) = self.links.remove(&(i, conn)) {
                     self.links.remove(&(j, c));
@@ -1316,5 +1319,241 @@ mod svc {
         ));
         let s = c.alloc_report(2, &[(0, 3)], false);
         assert_eq!(s.disks[0].regions, vec![3, 20]);
+    }
+
+    #[test]
+    fn multi_connection_pool_and_lane_failover() {
+        for auth_key in [[0u8; 32], [0x42u8; 32]] {
+            let mut net = Net::new(3, 256);
+            net.keys = vec![auth_key; 3];
+            for n in &mut net.nodes {
+                n.node_mut().set_conns_per_peer(4);
+                n.set_nsds(ServeNsds {
+                    nsds: vec![ServedNsd {
+                        nsd_id: [0xaa; 16],
+                        dev: Bytes(b"/dev/vda".as_slice().to_vec()),
+                    }],
+                });
+            }
+            net.install(3, 1);
+            assert!(net.all_up());
+            // 3 pairs * 4 connections/pair * 2 ends = 24 link ends.
+            assert_eq!(net.links.len(), 24, "key={auth_key:?}");
+
+            // Issue 6 NSD reads from node 1 to node 2 and verify they round-robin
+            // across the 3 auxiliary data lanes while control uses primary.
+            let mut used_conns = std::collections::BTreeSet::new();
+            for k in 0..6u64 {
+                net.nodes[0].nsd_read(100 + k, 2, [0xaa; 16], k * 4096, 4096);
+                while let Some(o) = net.nodes[0].pop() {
+                    if let Out::Net(Action::Send { conn, bytes }) = o {
+                        used_conns.insert(conn);
+                        let (j, c) = net.links[&(0, conn)];
+                        net.wire.push_back((j, c, bytes));
+                    }
+                }
+            }
+            assert_eq!(used_conns.len(), 3, "NSD spreads across 3 aux lanes");
+            net.pump();
+            let serves = std::mem::take(&mut net.outs[1]);
+            assert_eq!(serves.len(), 6);
+
+            // Drop one auxiliary lane while 1 call is in flight on it: peer stays Up
+            // and only that lane's call fails with Shutdown, then tick redials it.
+            let dead_lane = *used_conns.iter().next().unwrap();
+            let (j, peer_lane) = net.links.remove(&(0, dead_lane)).unwrap();
+            net.links.remove(&(j, peer_lane));
+            net.nodes[0].node_mut().on_closed(dead_lane, net.now);
+            net.nodes[j].node_mut().on_closed(peer_lane, net.now);
+            net.pump();
+            assert!(net.all_up(), "peer stays Up when one aux lane drops");
+            assert!(
+                !net.events
+                    .iter()
+                    .any(|(_, e)| matches!(e, Event::PeerDown { .. }))
+            );
+            let failed_nsd = net.outs[0]
+                .iter()
+                .filter(|o| {
+                    matches!(
+                        o,
+                        Out::NsdDone {
+                            status: TessErr::Shutdown,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            assert_eq!(failed_nsd, 2);
+            net.advance(2 * PING_INTERVAL_NS);
+            assert_eq!(net.links.len(), 24, "dropped aux lane redialled");
+        }
+    }
+
+    #[test]
+    fn split_tx_and_direct_rx_streaming_and_cancel() {
+        use tess_core::net::RxBulkKind;
+        use tess_format::crc::crc32c;
+
+        for auth_key in [[0u8; 32], [0x77u8; 32]] {
+            for chunk_sz in [1usize, 13, 73, 4096] {
+                let mut net = Net::new(2, 4096);
+                net.keys = vec![auth_key; 2];
+                net.nodes[1].set_nsds(ServeNsds {
+                    nsds: vec![ServedNsd {
+                        nsd_id: [0xbb; 16],
+                        dev: Bytes(b"/dev/vdb".as_slice().to_vec()),
+                    }],
+                });
+                net.install(2, 1);
+                assert!(net.all_up());
+
+                // 1) Split NsdWrite -> Direct Serve RX on server.
+                let wdata: Vec<u8> = (0..8192usize).map(|i| (i * 31 + 7) as u8).collect();
+                let wcrc = crc32c(&wdata);
+                net.nodes[0].nsd_write_split(501, 2, [0xbb; 16], 4096, &wdata, wcrc);
+                let mut wire_bytes = Vec::new();
+                let mut dst_conn = 0;
+                while let Some(o) = net.nodes[0].pop() {
+                    if let Out::Net(Action::SendSplit(s)) = o {
+                        assert_eq!(s.bulk_cookie, 501);
+                        dst_conn = net.links[&(0, s.conn)].1;
+                        wire_bytes.extend_from_slice(&s.frame.head[..s.frame.head_len]);
+                        wire_bytes.extend_from_slice(&wdata);
+                        wire_bytes.extend_from_slice(&s.frame.tail[..s.frame.tail_len]);
+                    }
+                }
+                assert!(!wire_bytes.is_empty());
+
+                // Feed `wire_bytes` in `chunk_sz` slices through `recv_step` + `finish_bulk`.
+                let feed_direct = |svc: &mut Services,
+                                   conn: ConnId,
+                                   stream: &[u8],
+                                   corrupt: bool,
+                                   now: u64|
+                 -> Vec<u8> {
+                    let mut at = 0usize;
+                    let mut captured = Vec::new();
+                    while at < stream.len() {
+                        let end = (at + chunk_sz).min(stream.len());
+                        let (used, dir) = svc.recv_step(conn, &stream[at..end], now);
+                        at += used;
+                        if let Some(d) = dir {
+                            let blen = d.bulk_len as usize;
+                            let tlen = d.tail_len as usize;
+                            captured = stream[at..at + blen].to_vec();
+                            if corrupt {
+                                captured[0] ^= 0xff;
+                            }
+                            let has_buf = !matches!(d.kind, RxBulkKind::Call { cookie: 0 });
+                            let crc = if has_buf { crc32c(&captured) } else { 0 };
+                            let tail = &stream[at + blen..at + blen + tlen];
+                            at += blen + tlen;
+                            svc.finish_bulk(conn, crc, has_buf, tail, now);
+                        }
+                    }
+                    captured
+                };
+
+                let got_w = feed_direct(&mut net.nodes[1], dst_conn, &wire_bytes, false, net.now);
+                assert_eq!(got_w, wdata);
+                let Some(Out::Serve {
+                    from: 1,
+                    xid,
+                    op: tess_core::svc::ServeOp::Write,
+                    len: 8192,
+                    data,
+                    ..
+                }) = net.nodes[1].pop()
+                else {
+                    panic!("expected direct Serve");
+                };
+                assert!(data.is_empty());
+                net.nodes[1].serve_reply_split(
+                    1,
+                    xid,
+                    tess_core::svc::ServeOp::Write,
+                    TessErr::Ok,
+                    &wdata,
+                    0,
+                    0,
+                );
+                net.pump();
+                assert!(matches!(
+                    net.outs[0].pop(),
+                    Some(Out::NsdDone {
+                        cookie: 501,
+                        status: TessErr::Ok,
+                        ..
+                    })
+                ));
+
+                // 2) Two pipelined NsdRead replies: first cancelled (discarded),
+                // second active (delivered), then a third with corrupted payload CRC.
+                net.nodes[0].nsd_read(601, 2, [0xbb; 16], 0, 4096);
+                net.nodes[0].nsd_read(602, 2, [0xbb; 16], 4096, 4096);
+                net.nodes[0].nsd_read(603, 2, [0xbb; 16], 8192, 4096);
+                net.pump();
+                net.nodes[0].cancel(601);
+
+                let serves = std::mem::take(&mut net.outs[1]);
+                assert_eq!(serves.len(), 3);
+                let rdata: Vec<u8> = (0..4096usize).map(|i| (i ^ 0x5c) as u8).collect();
+                let rcrc = crc32c(&rdata);
+                let mut reply_stream = Vec::new();
+                let mut cli_conn = 0;
+                for sv in serves {
+                    let Out::Serve { from, xid, op, .. } = sv else {
+                        panic!()
+                    };
+                    net.nodes[1].serve_reply_split(from, xid, op, TessErr::Ok, &rdata, 0, rcrc);
+                    while let Some(o) = net.nodes[1].pop() {
+                        if let Out::Net(Action::SendSplit(s)) = o {
+                            cli_conn = net.links[&(1, s.conn)].1;
+                            reply_stream.extend_from_slice(&s.frame.head[..s.frame.head_len]);
+                            reply_stream.extend_from_slice(&rdata);
+                            reply_stream.extend_from_slice(&s.frame.tail[..s.frame.tail_len]);
+                        }
+                    }
+                }
+                let one_len = reply_stream.len() / 3;
+                // First two frames back-to-back in one stream (601 cancelled, 602 delivered).
+                let got_r = feed_direct(
+                    &mut net.nodes[0],
+                    cli_conn,
+                    &reply_stream[..2 * one_len],
+                    false,
+                    net.now,
+                );
+                assert_eq!(got_r, rdata);
+                assert_eq!(
+                    net.nodes[0].pop(),
+                    Some(Out::NsdDone {
+                        cookie: 602,
+                        status: TessErr::Ok,
+                        data: Vec::new(),
+                        size: 4096,
+                    })
+                );
+                // Third frame with corrupted bulk CRC -> TessErr::Corrupt, connection stays alive!
+                feed_direct(
+                    &mut net.nodes[0],
+                    cli_conn,
+                    &reply_stream[2 * one_len..],
+                    true,
+                    net.now,
+                );
+                assert_eq!(
+                    net.nodes[0].pop(),
+                    Some(Out::NsdDone {
+                        cookie: 603,
+                        status: TessErr::Corrupt,
+                        data: Vec::new(),
+                        size: 4096,
+                    })
+                );
+                assert!(net.all_up());
+            }
+        }
     }
 }

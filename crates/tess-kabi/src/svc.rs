@@ -118,7 +118,6 @@ pub unsafe extern "C" fn tess_node_serve_reply(
     let Some(n) = (unsafe { node(n) }) else {
         return;
     };
-    let read = serve_op == crate::TESS_SERVE_READ;
     let op = match serve_op {
         crate::TESS_SERVE_READ => tess_core::svc::ServeOp::Read,
         crate::TESS_SERVE_WRITE => tess_core::svc::ServeOp::Write,
@@ -131,15 +130,8 @@ pub unsafe extern "C" fn tess_node_serve_reply(
         TessErr::Io
     };
     // SAFETY: caller contract.
-    n.svc.serve_reply_crc(
-        from,
-        xid,
-        op,
-        st,
-        unsafe { slice(data, len) },
-        size,
-        read.then_some(crc),
-    );
+    n.svc
+        .serve_reply_split(from, xid, op, st, unsafe { slice(data, len) }, size, crc);
 }
 
 /// CRC32C (Castagnoli) of `p[..len]`, as the wire and on-disk formats use.
@@ -153,12 +145,14 @@ pub unsafe extern "C" fn tess_crc_castagnoli(p: *const u8, len: usize) -> u32 {
 }
 
 /// Start an NSD call (`TESS_SERVE_*` kinds) to `server` for disk `nsd_id`
-/// at byte `off`; writes send `data[..len]`, reads fetch `len` bytes.
-/// Completes with `TESS_ACT_NSD_DONE` for `cookie`.
+/// at byte `off`; writes send `data[..len]` with precomputed `crc`
+/// (scatter-gather when remote), reads fetch `len` bytes. Completes with
+/// `TESS_ACT_NSD_DONE` for `cookie`.
 ///
 /// # Safety
 /// `n` must be live; `nsd_id` readable for 16 bytes; `data` for `len`.
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn tess_node_nsd_call(
     n: *mut tess_node,
     cookie: u64,
@@ -168,6 +162,7 @@ pub unsafe extern "C" fn tess_node_nsd_call(
     off: u64,
     data: *const u8,
     len: usize,
+    crc: u32,
 ) -> i32 {
     // SAFETY: caller contract.
     let (Some(n), Some(id)) = (unsafe { node(n) }, unsafe { id16(nsd_id) }) else {
@@ -178,10 +173,11 @@ pub unsafe extern "C" fn tess_node_nsd_call(
     };
     match op {
         crate::TESS_SERVE_READ => n.svc.nsd_read(cookie, server, id, off, l32),
-        // SAFETY: caller contract.
-        crate::TESS_SERVE_WRITE => n
-            .svc
-            .nsd_write(cookie, server, id, off, unsafe { slice(data, len) }),
+        crate::TESS_SERVE_WRITE => {
+            // SAFETY: caller contract.
+            let d = unsafe { slice(data, len) };
+            n.svc.nsd_write_split(cookie, server, id, off, d, crc);
+        }
         crate::TESS_SERVE_FLUSH => n.svc.nsd_flush(cookie, server, id),
         crate::TESS_SERVE_INFO => n.svc.nsd_info(cookie, server, id),
         _ => return TESS_EINVAL,

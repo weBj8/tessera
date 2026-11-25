@@ -58,9 +58,16 @@ struct tess_module {
 	 * revokes they may wait for. */
 	struct workqueue_struct *dir_wq;
 	struct workqueue_struct *ra_wq;		/* prefetch reads (§11.5) */
+	struct workqueue_struct *dio_wq;	/* async O_DIRECT completion (§11.6) */
 	struct workqueue_struct *wb_wq;		/* parallel writeback */
 	struct workqueue_struct *copy_wq;	/* a write's other copies */
 	struct workqueue_struct *job_wq;	/* files a job moves at once */
+	/* Zero-copy bulk buffers handed across tess_run_actions() under lock. */
+	void *serve_tx_buf;
+	size_t serve_tx_cap;
+	struct tess_call *write_tx_call;
+	void *rx_serve_buf;
+	size_t rx_serve_cap;
 	struct rw_semaphore served_sem;	/* served, n_served */
 	struct file **served;		/* disks served to peers */
 	u32 n_served;
@@ -96,7 +103,10 @@ struct tess_brange {
 struct tess_call {
 	struct list_head list;		/* tm.calls, under tm.lock */
 	u64 cookie;
+	atomic_t refs;			/* 1 (tm.calls) + borrowed TX/RX */
 	struct completion done;
+	void (*end)(struct tess_call *c);
+	void *priv;
 	int status;
 	u32 mode;
 	u64 seq;
@@ -104,6 +114,8 @@ struct tess_call {
 	u64 size;
 	void *buf;			/* read destination */
 	size_t buf_len;
+	const void *wbuf;		/* zero-copy write source */
+	size_t wbuf_len;
 	bool var_len;			/* reply up to buf_len, its length in size */
 	/* The reply's buffer, taken from the core in tess_call_done and
 	 * copied to buf by the waiter, outside tm.lock. */
@@ -147,6 +159,14 @@ void tess_tcp_stop_listen(void);	/* caller holds tm.lock */
 int tess_tcp_connect(u64 id, const u8 ipv4[4], u16 port);
 /* Queues `data` (len bytes) and owns it: freed with tess_kfree(data, cap). */
 int tess_tcp_send(u64 id, u8 *data, size_t len, size_t cap);
+/* Scatter-gather send: head[..head_len], bulk[..bulk_len], tail[..tail_len].
+ * If `wcall` is set, `bulk` is borrowed from it (refs incremented); else
+ * `bulk` is owned and freed with tess_buf_free(bulk, bulk_cap). */
+int tess_tcp_send_split(u64 id, const u8 *head, size_t head_len,
+			const void *bulk, size_t bulk_len, size_t bulk_cap,
+			struct tess_call *wcall, const u8 *tail,
+			size_t tail_len);
+void tess_tcp_cancel_call(struct tess_call *c);	/* caller holds tm.lock */
 void tess_tcp_close(u64 id);
 void tess_tcp_close_all(void);	/* caller holds tm.lock */
 
@@ -157,6 +177,8 @@ void tess_set_lease(u32 valid_ms);
 void tess_expel(void);
 
 /* net/call.c */
+void tess_call_put(struct tess_call *c);
+struct tess_call *tess_call_rx_get(u64 cookie, size_t len); /* under tm.lock */
 void tess_call_done(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_serve(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_revoke(const struct tess_action *a);	/* under tm.lock */
@@ -165,6 +187,9 @@ void tess_queue_recover(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_report(const struct tess_action *a);	/* under tm.lock */
 /* One NSD call without retries (-EAGAIN: transient). `buf` holds write
  * data or receives read data (`len` bytes). */
+int tess_nsd_call_async(struct tess_call *c, u32 server, const u8 nsd_id[16],
+			u32 op, u64 off, void *buf, size_t len,
+			void (*end)(struct tess_call *c), void *priv);
 int tess_nsd_call_start(struct tess_call *c, u32 server, const u8 nsd_id[16],
 			u32 op, u64 off, void *buf, size_t len);
 int tess_nsd_call_finish(struct tess_call *c);
@@ -478,6 +503,8 @@ struct tess_inode {
 	/* Non-piece file data writes completed on this inode, and how many a
 	 * completed fsync flush covers (§11.4). */
 	atomic64_t fdata_seq, fdata_flushed;
+	/* In-flight UNWRITTEN async O_DIRECT block ranges, under vfs.i_lock. */
+	struct list_head uw_dios;
 };
 
 /*
@@ -835,6 +862,26 @@ struct tess_rw {
 	enum tess_wcls cls;
 	int err;		/* out */
 };
+struct tess_rwpiece;
+struct tess_rw_async {
+	struct tess_sb *s;
+	struct tess_rw *v;
+	int n;
+	struct tess_rwpiece *pc;
+	int np;
+	u64 t0;
+	bool fast;
+	atomic_t pending;
+	void (*end)(struct tess_rw_async *a);
+};
+
+/* Submit `v[0..n)` asynchronously (`end(a)` runs when every local bio and
+ * remote NSD call has finished); tess_rw_complete() finishes accounting and
+ * retries any piece that needed the slow path (process context). */
+void tess_rw_submit(struct tess_sb *s, struct tess_rw *v, int n,
+		    struct tess_rw_async *a,
+		    void (*end)(struct tess_rw_async *a));
+int tess_rw_complete(struct tess_rw_async *a);
 /* The I/Os of `v` at once (§11.4): the first error, else 0. */
 int tess_rw_many(struct tess_sb *s, struct tess_rw *v, int n);
 /* fn(arg, i) for i in [0, n) at once on `wq` (i = 0 here), all waited
