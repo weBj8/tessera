@@ -978,9 +978,10 @@ static int tess_set_max_inodes_cmd(struct sk_buff *skb, struct genl_info *info)
 	char name[TESS_MAX_FS_NAME];
 	struct tess_sb *s;
 	size_t name_len;
-	u32 target = 0, n = 0, dirty = 0;
+	u32 target = 0, cursor = 0, n = 0, dirty = 0;
+	u8 done = 0;
 	__le32 out;
-	int err;
+	int err = 0;
 
 	if (!a)
 		return -EINVAL;
@@ -990,11 +991,22 @@ static int tess_set_max_inodes_cmd(struct sk_buff *skb, struct genl_info *info)
 		return err;
 	s = tess_mount_get_by_name(name, name_len);
 	if (s) {
-		tess_lock(s);
-		err = TESS_RUN(s, tess_fs_set_max_inodes(s->fs, target, &n));
-		if (!err)
-			err = TESS_RUN(s, tess_fs_sync(s->fs));
-		tess_unlock(s);
+		while (!done) {
+			if (signal_pending(current)) {
+				err = -EINTR;
+				break;
+			}
+			tess_lock(s);
+			err = TESS_RUN(s, tess_fs_set_max_inodes(s->fs, target,
+								 &cursor, &n,
+								 &done));
+			if (!err && done)
+				err = TESS_RUN(s, tess_fs_sync(s->fs));
+			tess_unlock(s);
+			if (err)
+				break;
+			cond_resched();
+		}
 		if (!err)
 			pr_info("tessera: %16phN has %u inode regions\n",
 				s->fs_id, n);
@@ -1025,8 +1037,15 @@ static int tess_set_max_inodes_cmd(struct sk_buff *skb, struct genl_info *info)
 		err = TESS_RUN(s, tess_fs_dirty_slots(s->fs, &dirty));
 	if (!err && dirty)
 		err = -EBUSY;
-	if (!err)
-		err = TESS_RUN(s, tess_fs_set_max_inodes(s->fs, target, &n));
+	while (!err && !done) {
+		if (signal_pending(current)) {
+			err = -EINTR;
+			break;
+		}
+		err = TESS_RUN(s, tess_fs_set_max_inodes(s->fs, target,
+							 &cursor, &n, &done));
+		cond_resched();
+	}
 	TESS_RUN(s, tess_fs_unmount(s->fs, tess_now()));
 	tess_unlock(s);
 	if (!err)

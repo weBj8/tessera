@@ -6398,6 +6398,7 @@ fn default_ino_regions_and_set_max_inodes() {
     assert_eq!(fs.statfs().unwrap().files, 80 * u64::from(INOS_PER_REGION));
 
     // `node_pos = 25` among `n_nodes = 32` stripes directly into newly added region 25.
+    let mut hi_inos = Vec::new();
     for k in 0..4u32 {
         let a = drive(&mut fs, &mut d, |x| {
             x.create(
@@ -6416,7 +6417,40 @@ fn default_ino_regions_and_set_max_inodes() {
             "allocated in newly added region 25: ino={}",
             a.ino
         );
+        hi_inos.push(a.ino);
     }
+
+    // Multi-window `orphans`, `shifts`, and `iscan_step` across 80 regions (5 × 16-region windows).
+    drive(&mut fs, &mut d, |x| x.unlink(ROOT, b"hi_0", false, now())).unwrap();
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.orphans(0, 16)).unwrap(),
+        vec![hi_inos[0]]
+    );
+    assert!(
+        drive(&mut fs, &mut d, |x| x.shifts(0, 16))
+            .unwrap()
+            .is_empty()
+    );
+    let mut scanned = Vec::new();
+    let mut cur = 0u64;
+    loop {
+        let (rows, next, done) = drive(&mut fs, &mut d, |x| x.iscan_step(cur, 16, 0)).unwrap();
+        scanned.extend(rows.iter().map(|r| r.ino));
+        if done {
+            break;
+        }
+        assert!(next > cur);
+        cur = next;
+    }
+    for &ino in &hi_inos[1..] {
+        assert!(scanned.contains(&ino), "iscan missed {ino}: {scanned:?}");
+    }
+    drive(&mut fs, &mut d, |x| x.free_inode(hi_inos[0])).unwrap();
+    assert!(
+        drive(&mut fs, &mut d, |x| x.orphans(0, 16))
+            .unwrap()
+            .is_empty()
+    );
 
     // Remount and verify persistence + fsck.
     drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();

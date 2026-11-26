@@ -193,6 +193,100 @@ impl<'a> InoMapRef<'a> {
         }
         None
     }
+
+    /// Visit every non-free `(ino, state)` in `[from, first + n)`, 32 inodes
+    /// per 64-bit word, returning immediately when `n_used() == 0`.
+    pub fn for_each_used(&self, from: u64, mut f: impl FnMut(u64, InoState)) {
+        if self.n_used() == 0 {
+            return;
+        }
+        let s = self.states();
+        let (words, rest) = s.as_chunks::<8>();
+        for (wi, w) in words.iter().enumerate() {
+            let v = u64::from_le_bytes(*w);
+            if v == 0 {
+                continue;
+            }
+            let base_i = (wi as u32) * 32;
+            for sub in 0..32u32 {
+                let i = base_i + sub;
+                if i >= self.n {
+                    return;
+                }
+                let bits = ((v >> (sub * 2)) & 3) as u8;
+                if bits != 0 {
+                    let ino = self.first + u64::from(i);
+                    if ino >= from {
+                        f(ino, InoState::from_bits(bits));
+                    }
+                }
+            }
+        }
+        let base_i = (words.len() as u32) * 32;
+        for (bi, &b) in rest.iter().enumerate() {
+            if b == 0 {
+                continue;
+            }
+            for sub in 0..4u32 {
+                let i = base_i + (bi as u32) * 4 + sub;
+                if i >= self.n {
+                    return;
+                }
+                let bits = (b >> (sub * 2)) & 3;
+                if bits != 0 {
+                    let ino = self.first + u64::from(i);
+                    if ino >= from {
+                        f(ino, InoState::from_bits(bits));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Visit every `UsedFlagged` inode (`0b10`) at or after `from`, 32 inodes
+    /// per 64-bit word, returning immediately when `n_used() == 0`.
+    pub fn for_each_flagged(&self, from: u64, mut f: impl FnMut(u64)) {
+        const LOW: u64 = 0x5555_5555_5555_5555;
+        if self.n_used() == 0 {
+            return;
+        }
+        let s = self.states();
+        let (words, rest) = s.as_chunks::<8>();
+        for (wi, w) in words.iter().enumerate() {
+            let v = u64::from_le_bytes(*w);
+            let mut mask = (v >> 1) & !v & LOW;
+            if mask == 0 {
+                continue;
+            }
+            let base_i = (wi as u32) * 32;
+            while mask != 0 {
+                let sub = mask.trailing_zeros() / 2;
+                mask &= mask - 1;
+                let i = base_i + sub;
+                if i < self.n {
+                    let ino = self.first + u64::from(i);
+                    if ino >= from {
+                        f(ino);
+                    }
+                }
+            }
+        }
+        let base_i = (words.len() as u32) * 32;
+        for (bi, &b) in rest.iter().enumerate() {
+            if ((b >> 1) & !b & 0x55) == 0 {
+                continue;
+            }
+            for sub in 0..4u32 {
+                let i = base_i + (bi as u32) * 4 + sub;
+                if i < self.n && ((b >> (sub * 2)) & 3) == InoState::UsedFlagged as u8 {
+                    let ino = self.first + u64::from(i);
+                    if ino >= from {
+                        f(ino);
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl<'a> InoMap<'a> {
@@ -266,7 +360,7 @@ impl<'a> InoMap<'a> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
 
     #[test]
@@ -289,5 +383,58 @@ mod tests {
         // Corrupt the counter.
         buf[20] = 7;
         assert!(InoMapRef::new(&buf).is_err());
+    }
+
+    #[test]
+    fn for_each_used_and_flagged() {
+        let mut buf = [0u8; 4096];
+        let mut m = InoMap::init(&mut buf, 2, 131072, 135).unwrap();
+        let mut cnt = 0usize;
+        m.as_ref().for_each_used(0, |_, _| cnt += 1);
+        assert_eq!(cnt, 0);
+
+        // Cross word boundaries (0, 31, 32, 63, 64) and tail bytes (128, 134).
+        let picks = [
+            (131072, InoState::Used),
+            (131072 + 31, InoState::UsedFlagged),
+            (131072 + 32, InoState::Reserved),
+            (131072 + 63, InoState::Used),
+            (131072 + 64, InoState::UsedFlagged),
+            (131072 + 128, InoState::UsedFlagged),
+            (131072 + 134, InoState::Used),
+        ];
+        for (ino, st) in picks {
+            m.set(ino, st).unwrap();
+        }
+        let r = InoMapRef::new(&buf).unwrap();
+        let mut used = [(0u64, InoState::Free); 16];
+        let mut n = 0usize;
+        r.for_each_used(0, |ino, st| {
+            used[n] = (ino, st);
+            n += 1;
+        });
+        assert_eq!(&used[..n], &picks);
+
+        n = 0;
+        r.for_each_used(131072 + 63, |ino, st| {
+            used[n] = (ino, st);
+            n += 1;
+        });
+        assert_eq!(&used[..n], &picks[3..]);
+
+        let mut flagged = [0u64; 8];
+        n = 0;
+        r.for_each_flagged(0, |ino| {
+            flagged[n] = ino;
+            n += 1;
+        });
+        assert_eq!(&flagged[..n], &[131072 + 31, 131072 + 64, 131072 + 128]);
+
+        n = 0;
+        r.for_each_flagged(131072 + 64, |ino| {
+            flagged[n] = ino;
+            n += 1;
+        });
+        assert_eq!(&flagged[..n], &[131072 + 64, 131072 + 128]);
     }
 }

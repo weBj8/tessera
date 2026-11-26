@@ -3329,10 +3329,19 @@ pub unsafe extern "C" fn tess_fs_pool_stats(
 ///
 /// # Safety
 /// `f` must be live; `out` writable for `max` entries, `n` writable.
+/// Bounded 16-region window of [`Fs::orphans`]: writes up to `max` orphan
+/// inode numbers at or after `from` into `out`, their count into `*n`, the
+/// resume cursor into `*next`, and `1` into `*done` when the end of the inode
+/// maps is reached.
+///
+/// # Safety
+/// `f` must be live; `out` writable for `max` entries, `next`, `done`, `n` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_orphans(
     f: *mut tess_fs,
     from: u64,
+    next: *mut u64,
+    done: *mut u8,
     out: *mut u64,
     max: u32,
     n: *mut u32,
@@ -3344,14 +3353,21 @@ pub unsafe extern "C" fn tess_fs_orphans(
     if out.is_null() {
         return TESS_EINVAL;
     }
-    result(f.fs().and_then(|x| x.orphans(from, max as usize)), |v| {
-        for (i, ino) in v.iter().enumerate() {
-            // SAFETY: caller contract: `i < max`.
-            unsafe { out.add(i).write(*ino) };
-        }
-        // SAFETY: caller contract.
-        unsafe { put(n, v.len() as u32) };
-    })
+    result(
+        f.fs().and_then(|x| x.orphans_step(from, max as usize)),
+        |(v, nxt, fin)| {
+            for (i, ino) in v.iter().enumerate() {
+                // SAFETY: caller contract: `i < max`.
+                unsafe { out.add(i).write(*ino) };
+            }
+            // SAFETY: caller contract.
+            unsafe {
+                put(next, nxt);
+                put(done, u8::from(fin));
+                put(n, v.len() as u32);
+            };
+        },
+    )
 }
 
 /// Free at most `budget` blocks of a regular file at or past logical
@@ -3437,14 +3453,18 @@ pub unsafe extern "C" fn tess_fs_shift_step(
     )
 }
 
-/// Up to `max` files with a shift left unfinished (`Fs::shifts`).
+/// Bounded 16-region window of [`Fs::shifts`]: writes up to `max` unfinished
+/// shift inodes into `out`, count into `*n`, resume cursor into `*next`, and
+/// `1` into `*done` when finished.
 ///
 /// # Safety
-/// `f` must be live; `out` writable for `max`; `n` writable.
+/// `f` must be live; `out` writable for `max`; `next`, `done`, `n` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_shifts(
     f: *mut tess_fs,
     from: u64,
+    next: *mut u64,
+    done: *mut u8,
     out: *mut u64,
     max: u32,
     n: *mut u32,
@@ -3456,14 +3476,21 @@ pub unsafe extern "C" fn tess_fs_shifts(
     if out.is_null() {
         return TESS_EINVAL;
     }
-    result(f.fs().and_then(|x| x.shifts(from, max as usize)), |v| {
-        for (i, ino) in v.iter().enumerate() {
-            // SAFETY: caller contract: `i < max`.
-            unsafe { out.add(i).write(*ino) };
-        }
-        // SAFETY: caller contract.
-        unsafe { put(n, v.len() as u32) };
-    })
+    result(
+        f.fs().and_then(|x| x.shifts_step(from, max as usize)),
+        |(v, nxt, fin)| {
+            for (i, ino) in v.iter().enumerate() {
+                // SAFETY: caller contract: `i < max`.
+                unsafe { out.add(i).write(*ino) };
+            }
+            // SAFETY: caller contract.
+            unsafe {
+                put(next, nxt);
+                put(done, u8::from(fin));
+                put(n, v.len() as u32);
+            };
+        },
+    )
 }
 
 /// The first mapped block (`data`) or hole at or after logical block
@@ -5148,27 +5175,42 @@ pub unsafe extern "C" fn tess_set_max_inodes_parse(
     0
 }
 
-/// Raise the file system to at least `target_regions` inode allocation map
-/// regions (§18.3, GPFS `mmchfs --inode-limit`), through its mount or a
-/// handle of its own (after [`tess_fs_mount`]); the resulting `n_ino_regions`
-/// goes to `*n`. Retry while it returns `TESS_NEED_*`.
+/// Bounded step of raising the file system to at least `target_regions` inode
+/// allocation map regions (§18.3, GPFS `mmchfs --inode-limit`). `*cursor`
+/// starts at 0 and advances across calls; `*done` is set to 1 once finished
+/// and `*n` receives the resulting `n_ino_regions`. Retry each step while it
+/// returns `TESS_NEED_*`.
 ///
 /// # Safety
-/// `f` must be live; `n` writable.
+/// `f` must be live; `cursor`, `n` and `done` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_set_max_inodes(
     f: *mut tess_fs,
     target_regions: u32,
+    cursor: *mut u32,
     n: *mut u32,
+    done: *mut u8,
 ) -> i32 {
     // SAFETY: caller contract.
     let Some(f) = (unsafe { fs(f) }) else {
         return TESS_EINVAL;
     };
-    match f.fs().and_then(|x| x.set_max_inodes(target_regions)) {
-        Ok(c) => {
+    if cursor.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract.
+    let mut cur = unsafe { *cursor };
+    match f
+        .fs()
+        .and_then(|x| x.set_max_inodes_step(target_regions, &mut cur))
+    {
+        Ok((c, fin)) => {
             // SAFETY: caller contract.
-            unsafe { put(n, c) };
+            unsafe {
+                put(cursor, cur);
+                put(n, c);
+                put(done, u8::from(fin));
+            }
             0
         }
         Err(e) => errno(e),

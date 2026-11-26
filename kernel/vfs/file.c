@@ -2748,7 +2748,8 @@ static int tess_shift_range(struct inode *inode, int mode, loff_t off,
  */
 void tess_finish_shifts(struct tess_sb *s)
 {
-	u64 v[16], from = 0;
+	u64 v[16], from = 0, next = 0;
+	u8 done = 0;
 	u32 n, i;
 	int err;
 
@@ -2756,10 +2757,10 @@ void tess_finish_shifts(struct tess_sb *s)
 		err = tess_meta_begin(s, TESS_MODE_RO);
 		if (err)
 			break;
-		err = TESS_RUN(s, tess_fs_shifts(s->fs, from, v, ARRAY_SIZE(v), &n));
+		err = TESS_RUN(s, tess_fs_shifts(s->fs, from, &next, &done, v,
+						 ARRAY_SIZE(v), &n));
 		tess_meta_end(s);
 		for (i = 0; !err && i < n; i++) {
-			from = v[i] + 1;
 			err = tess_pin_held(s, TESS_KEY_RANGE, v[i], TESS_MODE_XW,
 					    true);
 			if (err)
@@ -2770,7 +2771,8 @@ void tess_finish_shifts(struct tess_sb *s)
 				pr_info("tessera: finished the collapse/insert range of inode %llu\n",
 					v[i]);
 		}
-	} while (!err && n == ARRAY_SIZE(v));
+		from = next;
+	} while (!err && !done);
 	if (err)
 		pr_warn("tessera: finishing collapse/insert ranges: %d\n", err);
 }

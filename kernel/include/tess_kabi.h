@@ -2313,8 +2313,21 @@ int32_t tess_fs_pool_stats(struct tess_fs *f, uint32_t pool, uint64_t *blocks, u
  *
  * # Safety
  * `f` must be live; `out` writable for `max` entries, `n` writable.
+ * Bounded 16-region window of [`Fs::orphans`]: writes up to `max` orphan
+ * inode numbers at or after `from` into `out`, their count into `*n`, the
+ * resume cursor into `*next`, and `1` into `*done` when the end of the inode
+ * maps is reached.
+ *
+ * # Safety
+ * `f` must be live; `out` writable for `max` entries, `next`, `done`, `n` writable.
  */
-int32_t tess_fs_orphans(struct tess_fs *f, uint64_t from, uint64_t *out, uint32_t max, uint32_t *n);
+int32_t tess_fs_orphans(struct tess_fs *f,
+                        uint64_t from,
+                        uint64_t *next,
+                        uint8_t *done,
+                        uint64_t *out,
+                        uint32_t max,
+                        uint32_t *n);
 
 /**
  * Free at most `budget` blocks of a regular file at or past logical
@@ -2357,12 +2370,20 @@ int32_t tess_fs_shift_begin(struct tess_fs *f,
 int32_t tess_fs_shift_step(struct tess_fs *f, uint64_t ino, uint32_t budget, bool *done);
 
 /**
- * Up to `max` files with a shift left unfinished (`Fs::shifts`).
+ * Bounded 16-region window of [`Fs::shifts`]: writes up to `max` unfinished
+ * shift inodes into `out`, count into `*n`, resume cursor into `*next`, and
+ * `1` into `*done` when finished.
  *
  * # Safety
- * `f` must be live; `out` writable for `max`; `n` writable.
+ * `f` must be live; `out` writable for `max`; `next`, `done`, `n` writable.
  */
-int32_t tess_fs_shifts(struct tess_fs *f, uint64_t from, uint64_t *out, uint32_t max, uint32_t *n);
+int32_t tess_fs_shifts(struct tess_fs *f,
+                       uint64_t from,
+                       uint64_t *next,
+                       uint8_t *done,
+                       uint64_t *out,
+                       uint32_t max,
+                       uint32_t *n);
 
 /**
  * The first mapped block (`data`) or hole at or after logical block
@@ -3123,15 +3144,20 @@ int32_t tess_set_max_inodes_parse(const uint8_t *blob,
                                   uint32_t *target_regions);
 
 /**
- * Raise the file system to at least `target_regions` inode allocation map
- * regions (§18.3, GPFS `mmchfs --inode-limit`), through its mount or a
- * handle of its own (after [`tess_fs_mount`]); the resulting `n_ino_regions`
- * goes to `*n`. Retry while it returns `TESS_NEED_*`.
+ * Bounded step of raising the file system to at least `target_regions` inode
+ * allocation map regions (§18.3, GPFS `mmchfs --inode-limit`). `*cursor`
+ * starts at 0 and advances across calls; `*done` is set to 1 once finished
+ * and `*n` receives the resulting `n_ino_regions`. Retry each step while it
+ * returns `TESS_NEED_*`.
  *
  * # Safety
- * `f` must be live; `n` writable.
+ * `f` must be live; `cursor`, `n` and `done` writable.
  */
-int32_t tess_fs_set_max_inodes(struct tess_fs *f, uint32_t target_regions, uint32_t *n);
+int32_t tess_fs_set_max_inodes(struct tess_fs *f,
+                               uint32_t target_regions,
+                               uint32_t *cursor,
+                               uint32_t *n,
+                               uint8_t *done);
 
 /**
  * Value of extended attribute `name` of `ino` into `buf`; its length goes

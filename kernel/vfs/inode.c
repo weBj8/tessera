@@ -1759,7 +1759,8 @@ static bool tess_inode_open_here(struct tess_sb *s, u64 ino)
 void tess_reclaim_orphans(struct tess_sb *s)
 {
 	u64 *v = kmalloc_array(TESS_ORPHAN_BATCH, sizeof(*v), GFP_KERNEL);
-	u64 from = 0, freed = 0;
+	u64 from = 0, next = 0, freed = 0;
+	u8 done = 0;
 	u32 n, i;
 	int err;
 
@@ -1769,7 +1770,7 @@ void tess_reclaim_orphans(struct tess_sb *s)
 		err = tess_meta_begin(s, TESS_MODE_RO);
 		if (err)
 			break;
-		err = TESS_RUN(s, tess_fs_orphans(s->fs, from, v,
+		err = TESS_RUN(s, tess_fs_orphans(s->fs, from, &next, &done, v,
 						  TESS_ORPHAN_BATCH, &n));
 		tess_meta_end(s);
 		for (i = 0; !err && i < n; i++) {
@@ -1782,9 +1783,8 @@ void tess_reclaim_orphans(struct tess_sb *s)
 				err = 0;
 			}
 		}
-		if (n)
-			from = v[n - 1] + 1;
-	} while (!err && n == TESS_ORPHAN_BATCH);
+		from = next;
+	} while (!err && !done);
 	kfree(v);
 	if (err)
 		pr_warn("tessera: orphan reclaim: %d\n", err);

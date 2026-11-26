@@ -2323,15 +2323,22 @@ impl Fs {
         let per = u64::from(tess_format::inomap::INOS_PER_REGION);
         let first_r = u32::try_from(from / per).unwrap_or(u32::MAX);
         let n_reg = self.geo.as_ref().ok_or(FsError::Stale)?.n_ino_regions;
+        if first_r >= n_reg {
+            return Ok((Vec::new(), u64::from(n_reg) * per, true));
+        }
+        // Bound each `TESS_RUN` call to at most 16 regions (1 MiB in cache,
+        // <= 16 `InoRegion` tokens pinned) so large `n_ino_regions` never
+        // thrash the metadata cache or exceed `TESS_MAX_TOK_ROUNDS`.
+        let end_r = first_r.saturating_add(16).min(n_reg);
         let sub_kb = (self.geo.as_ref().ok_or(FsError::Stale)?.sub_size() / 1024).max(1);
         let (pmins, loss) = (self.heat_period_mins, self.heat_loss_pct);
         self.run(|c| {
             let fsets = c.filesets()?;
             let mut out = Vec::new();
             let mut visited = 0usize;
-            for r in first_r..n_reg {
-                for (ino, _) in c.ino_states(r)? {
-                    if ino < from || ino < super::geo::sysino::FIRST_USER {
+            for r in first_r..end_r {
+                for ino in c.ino_used_from(r, from)? {
+                    if ino < super::geo::sysino::FIRST_USER {
                         continue;
                     }
                     let d = c.inode(ino)?;
@@ -2380,7 +2387,7 @@ impl Fs {
                     }
                 }
             }
-            Ok((out, u64::from(n_reg) * per, true))
+            Ok((out, u64::from(end_r) * per, end_r >= n_reg))
         })
     }
 
@@ -2999,26 +3006,47 @@ impl Fs {
     /// Up to `max` orphans (inodes with no links still allocated: freed
     /// by the last node using them, or left by a crash) with numbers at
     /// or after `from`, from the inode maps (§10.3, I.10).
-    pub fn orphans(&mut self, from: u64, max: usize) -> Result<Vec<u64>, FsError> {
+    pub fn orphans(&mut self, mut from: u64, max: usize) -> Result<Vec<u64>, FsError> {
+        let mut out = Vec::new();
+        while out.len() < max {
+            let (batch, next, done) = self.orphans_step(from, max - out.len())?;
+            out.extend(batch);
+            if done {
+                break;
+            }
+            from = next;
+        }
+        Ok(out)
+    }
+
+    /// Bounded 16-region window of [`Self::orphans`]: returns `(found, next_ino, done)`.
+    pub fn orphans_step(
+        &mut self,
+        from: u64,
+        max: usize,
+    ) -> Result<(Vec<u64>, u64, bool), FsError> {
         self.ready()?;
+        let per = u64::from(tess_format::inomap::INOS_PER_REGION);
+        let first_r = u32::try_from(from / per).unwrap_or(u32::MAX);
         let n = self.geo.as_ref().ok_or(FsError::Stale)?.n_ino_regions;
+        if first_r >= n || max == 0 {
+            return Ok((Vec::new(), u64::from(n) * per, true));
+        }
+        let end_r = first_r.saturating_add(16).min(n);
         self.run(|c| {
             let mut out = Vec::new();
-            for r in 0..n {
-                for (ino, st) in c.ino_states(r)? {
-                    if st != tess_format::inomap::InoState::UsedFlagged || ino < from {
-                        continue;
-                    }
+            for r in first_r..end_r {
+                for ino in c.ino_flagged_from(r, from)? {
                     let d = c.inode(ino)?;
                     if d.nlink == 0 && d.flags & inode::iflags::ORPHAN != 0 {
                         out.push(ino);
                         if out.len() == max {
-                            return Ok(out);
+                            return Ok((out, ino + 1, false));
                         }
                     }
                 }
             }
-            Ok(out)
+            Ok((out, u64::from(end_r) * per, end_r >= n))
         })
     }
 
@@ -3786,25 +3814,42 @@ impl Fs {
 
     /// Up to `max` files with a shift left unfinished by a crash, from
     /// `from` (§10.5): flagged in the inode maps like orphans.
-    pub fn shifts(&mut self, from: u64, max: usize) -> Result<Vec<u64>, FsError> {
+    pub fn shifts(&mut self, mut from: u64, max: usize) -> Result<Vec<u64>, FsError> {
+        let mut out = Vec::new();
+        while out.len() < max {
+            let (batch, next, done) = self.shifts_step(from, max - out.len())?;
+            out.extend(batch);
+            if done {
+                break;
+            }
+            from = next;
+        }
+        Ok(out)
+    }
+
+    /// Bounded 16-region window of [`Self::shifts`]: returns `(found, next_ino, done)`.
+    pub fn shifts_step(&mut self, from: u64, max: usize) -> Result<(Vec<u64>, u64, bool), FsError> {
         self.ready()?;
+        let per = u64::from(tess_format::inomap::INOS_PER_REGION);
+        let first_r = u32::try_from(from / per).unwrap_or(u32::MAX);
         let n = self.geo.as_ref().ok_or(FsError::Stale)?.n_ino_regions;
+        if first_r >= n || max == 0 {
+            return Ok((Vec::new(), u64::from(n) * per, true));
+        }
+        let end_r = first_r.saturating_add(16).min(n);
         self.run(|c| {
             let mut out = Vec::new();
-            for r in 0..n {
-                for (ino, st) in c.ino_states(r)? {
-                    if st != tess_format::inomap::InoState::UsedFlagged || ino < from {
-                        continue;
-                    }
+            for r in first_r..end_r {
+                for ino in c.ino_flagged_from(r, from)? {
                     if c.inode(ino)?.shift.op != tess_format::inode::shift_op::NONE {
                         out.push(ino);
                         if out.len() == max {
-                            return Ok(out);
+                            return Ok((out, ino + 1, false));
                         }
                     }
                 }
             }
-            Ok(out)
+            Ok((out, u64::from(end_r) * per, end_r >= n))
         })
     }
 
@@ -5040,31 +5085,48 @@ impl Fs {
 
     /// Raise the file system to at least `target_regions` inode allocation map
     /// regions (§18.3, GPFS `mmchfs --inode-limit`), mounted (other nodes may
-    /// have it mounted too) or alone. New zero-used `InoAlloc` blocks on
-    /// `INO_ALLOC` are allocated and initialized in bounded batches under the
-    /// barrier, then published in the next descriptor generation. Returns the
-    /// resulting `n_ino_regions` (monotonic).
+    /// have it mounted too) or alone. Returns the resulting `n_ino_regions`.
     pub fn set_max_inodes(&mut self, target_regions: u32) -> Result<u32, FsError> {
+        let mut cursor = 0;
+        loop {
+            let (n, done) = self.set_max_inodes_step(target_regions, &mut cursor)?;
+            if done {
+                return Ok(n);
+            }
+        }
+    }
+
+    /// Bounded step of [`Self::set_max_inodes`]: maps at most 8 new `InoAlloc`
+    /// blocks per call so each kernel `TESS_RUN` pins a small bounded set of
+    /// tokens and yields the mount lock between batches, then commits and
+    /// publishes the descriptor once `*cursor >= target_regions`.
+    pub fn set_max_inodes_step(
+        &mut self,
+        target_regions: u32,
+        cursor: &mut u32,
+    ) -> Result<(u32, bool), FsError> {
         self.ready()?;
         self.run(|_| Ok(()))?;
         let have = self.geo.as_ref().ok_or(FsError::Stale)?.n_ino_regions;
         if target_regions <= have {
-            return Ok(have);
+            return Ok((have, true));
         }
         if target_regions > super::mkfs::MAX_INO_REGIONS {
             self.why = "at most 1048576 inode regions";
             return Err(FsError::Inval);
         }
-        // Keep each transaction well under the smallest (2 MiB = 32-block) journal.
-        const BATCH: u32 = 8;
-        let mut from = have;
-        while from < target_regions {
+        let from = (*cursor).max(have);
+        if from < target_regions {
+            // Keep each transaction well under the smallest (2 MiB) journal
+            // and `TESS_MAX_TOK_ROUNDS`.
+            const BATCH: u32 = 8;
             let to = from.saturating_add(BATCH).min(target_regions);
             self.add_ino_map_batch(from, to)?;
             if self.needs_sync() {
                 self.sync()?;
             }
-            from = to;
+            *cursor = to;
+            return Ok((have, false));
         }
         self.sync()?;
         self.checkpoint()?;
@@ -5089,7 +5151,7 @@ impl Fs {
         for r in have..final_regions {
             self.alloc.mgr.seed_inos.push((r, 0));
         }
-        Ok(final_regions)
+        Ok((final_regions, true))
     }
 
     #[inline(never)]

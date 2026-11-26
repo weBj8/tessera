@@ -1513,19 +1513,36 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// Inodes of inode region `r` and their states (fsck).
+    /// Inodes of inode region `r` and their states (fsck, repair).
     pub(crate) fn ino_states(&mut self, r: u32) -> Result<Vec<(u64, InoState)>, FsError> {
         let (a, exp) = self.ino_map(r)?;
         let m = InoMapRef::new(self.block(&a, &exp)?)?;
-        let first = m.first_ino();
         let mut out = Vec::new();
-        for i in 0..u64::from(m.n_inodes()) {
-            if let Some(st) = m.state(first + i)
-                && st != InoState::Free
-            {
-                out.push((first + i, st));
+        m.for_each_used(0, |ino, st| out.push((ino, st)));
+        Ok(out)
+    }
+
+    /// Non-free inodes of region `r` at or after `from` (header checked only:
+    /// fast scan for `ISCAN`).
+    pub(crate) fn ino_used_from(&mut self, r: u32, from: u64) -> Result<Vec<u64>, FsError> {
+        let (a, exp) = self.ino_map(r)?;
+        let m = InoMapRef::open(self.block(&a, &exp)?)?;
+        let mut out = Vec::new();
+        m.for_each_used(from, |ino, st| {
+            if st != InoState::Reserved {
+                out.push(ino);
             }
-        }
+        });
+        Ok(out)
+    }
+
+    /// `UsedFlagged` inodes of region `r` at or after `from` (orphans and
+    /// unfinished shifts, §10.3, §10.5).
+    pub(crate) fn ino_flagged_from(&mut self, r: u32, from: u64) -> Result<Vec<u64>, FsError> {
+        let (a, exp) = self.ino_map(r)?;
+        let m = InoMapRef::open(self.block(&a, &exp)?)?;
+        let mut out = Vec::new();
+        m.for_each_flagged(from, |ino| out.push(ino));
         Ok(out)
     }
 
