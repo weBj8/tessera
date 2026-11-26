@@ -384,7 +384,7 @@ System files are ordinary inodes to the allocator and the journal: block-mapped,
 
 - The inode file (inode 1) holds 1 KiB inode records; inode `i` is at byte `i × 1024`. Its block 0 is named by the descriptor, and its own record maps the rest. When an inode in an unmapped block is allocated, its block is mapped and up to 63 following unmapped blocks in the same inode region (up to 4,096 inodes total) are speculatively preallocated while `system` has metadata space above its low-space threshold; speculative preallocation stops cleanly before touching the metadata reserve or leaving uncommitted indirect blocks if space runs out.
 - Records are cached, locked and journaled per 2 KiB subblock (two records), so `inode_size` divides the subblock size.
-- The inode allocation map (inode 13) has 2 bits per inode (`free`, `used`, `used-flagged`, `reserved`) in regions of 65,536 inodes. `used-flagged` marks orphans (§10.4) and files with a collapse or insert range in progress (§10.5), so they are found without reading inodes; it is set while either holds.
+- The inode allocation map (inode 13) has 2 bits per inode (`free`, `used`, `used-flagged`, `reserved`) in regions of 65,536 inodes (`n_ino_regions` in the descriptor, up to $2^{20}$ regions / $2^{36}$ inodes). At creation, `n_ino_regions` defaults to one region per 4 GiB of capacity (one inode per 64 KiB, at least 16 regions = 1,048,576 inodes, capped at 1/128 of effective metadata space and 4,096 regions unless `--max-inodes` names a larger limit), and can be raised online (`SET_MAX_INODES`, §18.3). `used-flagged` marks orphans (§10.4) and files with a collapse or insert range in progress (§10.5), so they are found without reading inodes; it is set while either holds.
 - Inode numbers are reused; the generation increases on each reuse, so NFS handles `(ino, generation)` stay unique.
 
 ```rust
@@ -995,7 +995,7 @@ A generic netlink family `tessera` (only `CAP_SYS_ADMIN`). Each command carries 
 | `SET_NSDS` | the NSDs this node serves |
 | `MOUNT_PREPARE` | per file system: id, log slot, token server, disks with NSD ids, servers, device paths and availability, slot owners, policy, copy counts, read policy, file heat settings; only for file systems that assign this node a slot |
 | `SET_LEASE`, `EXPEL` | lease; expel |
-| `MKFS`, `ADD_DISK`, `ADD_SLOTS`, `DISK_STATE`, `JOB_STEP`, `FSCK`, `SCRUB`, `POOL`, `ISCAN`, `QUOTA` | administration through a mount or a private handle |
+| `MKFS`, `ADD_DISK`, `ADD_SLOTS`, `SET_MAX_INODES`, `DISK_STATE`, `JOB_STEP`, `FSCK`, `SCRUB`, `POOL`, `ISCAN`, `QUOTA` | administration through a mount or a private handle |
 | `STATS_GET`, `METRICS` | status and counters (including failing NSDs and unresponsive holders) |
 
 `tesserad` pushes `SET_NSDS` and `MOUNT_PREPARE` before each new view, re-pushes whenever the module's epoch differs from the configuration's (module reload), and polls the module every second.
@@ -1174,9 +1174,10 @@ One CLI, `tess`, talking to the local `tesserad` (root only). Every command corr
 | `cluster create`, `key`, `join-key`, `show`, `status`, `set` | `mmcrcluster`, `mmlscluster`, `mmchconfig` | cluster, key, parameters |
 | `node add`, `remove`, `list`, `status` | `mmaddnode`, `mmdelnode`, `mmgetstate` | nodes |
 | `nsd create`, `list`, `stop`, `start` | `mmcrnsd`, `mmlsnsd`, `mmchdisk stop/start`, `mmlsdisk` | NSDs |
-| `fs create`, `list`, `delete`, `mount`, `prepare` | `mmcrfs`, `mmlsfs`, `mmdelfs`, `mmmount` | file systems |
+| `fs create`, `list`, `delete`, `mount`, `prepare` | `mmcrfs` (`-F`), `mmlsfs`, `mmdelfs`, `mmmount` | file systems |
 | `fs add-disk`, `remove-disk [--force]` | `mmadddisk`, `mmdeldisk [-p]` | disks while mounted |
 | `fs add-slots` | recovery logs added as nodes mount | log slots while mounted (§18.3) |
+| `fs set-max-inodes` | `mmchfs --inode-limit` | raise maximum inodes while mounted (§18.3) |
 | `fs restripe [--replicate]`, `fs migrate` | `mmrestripefs -b`, `-r`, `-p` | restripe |
 | `fs set-copies [--meta]`, `file set-copies`, `file copies` | `mmchfs -r/-m` + `mmrestripefs -R`, `mmchattr -r`, `mmlsattr` | replication |
 | `fs set-read-replica` | `mmchconfig readReplicaPolicy` | read copy |
@@ -1211,6 +1212,7 @@ One CLI, `tess`, talking to the local `tesserad` (root only). Every command corr
 - **Remove** (`mmdeldisk`): the disk goes `emptying` under the barrier and leaves the descriptor set; a job moves its metadata copies, then its data copies, to other disks of other failure groups; then it is `removed` and its NSD freed. A disk holding metadata can be removed only while no snapshot exists.
 - **Remove a dead disk** (`--force`, §12.9).
 - **Add log slots** (`tess fs add-slots FS [N]`; GPFS adds recovery logs as nodes mount): on a node that mounts the file system, or with it unmounted everywhere, under the barrier. Each new slot gets its journal, sized as slot 0's: the log blocks zeroed, then the missed-update list (§12.4), in metadata blocks with metadata copies, and its entry in the journal table; the descriptor's next generation names the new count last. Other nodes take the count when they get the barrier back and read the descriptor, so quota usage, repair and fsck cover the new slots. An add stopped part way is taken up by the next one (a journal already mapped stays); the configuration's count follows the descriptor's. At most 32 slots (inodes 32–63).
+- **Raise maximum inodes** (`tess fs set-max-inodes FS MAX`, GPFS `mmchfs --inode-limit`): on a node that mounts the file system, or with it unmounted everywhere, under the barrier. New zero-used `InoAlloc` region blocks `have..target` (65,536 inodes per 64 KiB block, `repl_meta` copies) are mapped and initialized on `INO_ALLOC` in bounded journal-sized batches, skipping any already mapped by an interrupted run; `INO_ALLOC`'s size is updated, the journal synced and checkpointed, and the next descriptor generation publishes the raised `n_ino_regions` (monotonic, up to $2^{20}$ regions). Other mounted nodes take the new `n_ino_regions` when they get the barrier back and refresh the descriptor, expanding their striped inode region lists and `statfs` counts immediately, while the allocation manager resizes its inode region array and seeds the new regions.
 
 ### 18.4 Rolling upgrade
 

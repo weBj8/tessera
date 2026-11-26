@@ -36,6 +36,43 @@ use super::{FsError, IoReq, copies_ptr, full_ptr};
 /// Size of the descriptor area at the start of every data area.
 pub const DESC_AREA: u64 = 1 << 20;
 
+/// Minimum, automatic-default ceiling and format maximum of inode allocation
+/// map regions (`16` = 1,048,576 inodes; `1,024` = 67,108,864 inodes;
+/// `1,048,576` = 2^36 inodes, §7.5).
+pub const MIN_INO_REGIONS: u32 = 16;
+pub const AUTO_MAX_INO_REGIONS: u32 = 1024;
+pub const MAX_INO_REGIONS: u32 = 1 << 20;
+
+/// Automatic `n_ino_regions` when `Mkfs` leaves it 0 (§7.5): one inode per
+/// 64 KiB of usable file system capacity (one 65,536-inode region per 4 GiB),
+/// at least [`MIN_INO_REGIONS`], at most 1/128 of effective metadata blocks
+/// and [`AUTO_MAX_INO_REGIONS`].
+pub fn default_ino_regions(disks: &[MkfsDisk], block_shift: u8, repl_meta: u8) -> u32 {
+    let bs = 1u64 << block_shift;
+    let mut total_bytes = 0u64;
+    let mut meta_blocks = 0u64;
+    for d in disks {
+        let bytes = d.label.data_end.saturating_sub(d.label.data_start);
+        if d.usage != DiskUsage::DescOnly {
+            total_bytes = total_bytes.saturating_add(bytes);
+        }
+        if d.pool == 0
+            && matches!(
+                d.usage,
+                DiskUsage::MetadataOnly | DiskUsage::DataAndMetadata
+            )
+        {
+            meta_blocks = meta_blocks.saturating_add(bytes / bs);
+        }
+    }
+    let eff_meta = meta_blocks / u64::from(repl_meta.max(1));
+    let meta_cap =
+        (eff_meta / 128).clamp(u64::from(MIN_INO_REGIONS), u64::from(AUTO_MAX_INO_REGIONS));
+    let by_size = (total_bytes / (64 * 1024 * u64::from(INOS_PER_REGION)))
+        .clamp(u64::from(MIN_INO_REGIONS), u64::from(AUTO_MAX_INO_REGIONS));
+    by_size.min(meta_cap) as u32
+}
+
 #[derive(Debug, Clone)]
 pub struct MkfsParams {
     pub fs_id: [u8; 16],
@@ -497,6 +534,9 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
         .map(|(i, _)| i as u32 + 1)
         .collect();
     if meta_disks.is_empty() {
+        return Err(FsError::Inval);
+    }
+    if p.n_ino_regions == 0 || p.n_ino_regions > MAX_INO_REGIONS {
         return Err(FsError::Inval);
     }
     if !sub_size.is_multiple_of(u64::from(p.inode_size)) {

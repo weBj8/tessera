@@ -1064,6 +1064,11 @@ pub unsafe extern "C" fn tess_fs_mkfs(f: *mut tess_fs) -> i32 {
     p.max_repl_meta = r.max_meta_copies.max(p.repl_meta);
     p.repl_data = r.data_copies.max(1);
     p.max_repl_data = r.max_data_copies.max(p.repl_data);
+    p.n_ino_regions = if r.n_ino_regions == 0 {
+        tess_core::fs::mkfs::default_ino_regions(&disks, p.block_shift, p.repl_meta)
+    } else {
+        r.n_ino_regions
+    };
     p.pools = r
         .pools
         .iter()
@@ -5104,6 +5109,63 @@ pub unsafe extern "C" fn tess_fs_add_slots(
         return TESS_EINVAL;
     };
     match f.fs().and_then(|x| x.add_slots(target, ts(now))) {
+        Ok(c) => {
+            // SAFETY: caller contract.
+            unsafe { put(n, c) };
+            0
+        }
+        Err(e) => errno(e),
+    }
+}
+
+/// Name and target region count of a Wire-encoded `SetMaxInodes` request.
+///
+/// # Safety
+/// `blob` readable for `len`; outputs writable (`name` for `cap`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_set_max_inodes_parse(
+    blob: *const u8,
+    len: usize,
+    name: *mut u8,
+    cap: usize,
+    name_len: *mut usize,
+    target_regions: *mut u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Ok(r) = tess_proto::ctl::SetMaxInodes::from_slice(unsafe { slice(blob, len) }) else {
+        return TESS_EINVAL;
+    };
+    let n = &r.fs_name.0;
+    if n.len() > cap || name.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract.
+    unsafe {
+        core::ptr::copy_nonoverlapping(n.as_ptr(), name, n.len());
+        put(name_len, n.len());
+        put(target_regions, r.target_regions);
+    }
+    0
+}
+
+/// Raise the file system to at least `target_regions` inode allocation map
+/// regions (§18.3, GPFS `mmchfs --inode-limit`), through its mount or a
+/// handle of its own (after [`tess_fs_mount`]); the resulting `n_ino_regions`
+/// goes to `*n`. Retry while it returns `TESS_NEED_*`.
+///
+/// # Safety
+/// `f` must be live; `n` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_set_max_inodes(
+    f: *mut tess_fs,
+    target_regions: u32,
+    n: *mut u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    match f.fs().and_then(|x| x.set_max_inodes(target_regions)) {
         Ok(c) => {
             // SAFETY: caller contract.
             unsafe { put(n, c) };

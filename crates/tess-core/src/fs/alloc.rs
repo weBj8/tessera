@@ -471,6 +471,14 @@ impl AllocState {
         }
     }
 
+    /// Expand this node's striped inode region order when `n_ino_regions`
+    /// grows online (§18.3).
+    pub fn grow_ino_regions(&mut self, n_ino_regions: u32) {
+        if n_ino_regions as usize > self.ino_regions.len() {
+            self.ino_regions = region_order(n_ino_regions, self.node_pos, self.n_nodes);
+        }
+    }
+
     /// Allocation cursors, restored when an operation is retried so a
     /// retry allocates the same blocks.
     pub fn cursor(&self) -> Cursor {

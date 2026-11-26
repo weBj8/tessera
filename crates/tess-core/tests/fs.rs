@@ -6326,3 +6326,102 @@ fn inode_segment_manager_and_single_block_ifile_growth_when_pool0_full() {
     let rep2 = drive(&mut fs2, &mut d2, |x| x.fsck(false)).unwrap();
     assert!(rep2.problems.is_empty(), "{:?}", rep2.problems);
 }
+
+#[test]
+fn default_ino_regions_and_set_max_inodes() {
+    use tess_core::fs::mkfs::default_ino_regions;
+    use tess_format::desc::DiskUsage;
+    use tess_format::inomap::INOS_PER_REGION;
+
+    // 1. Automatic capacity scaling (`default_ino_regions`).
+    let mk_disk = |bytes: u64, pool: u16, usage: DiskUsage| {
+        let l = NsdLabel::new([0x31; 16], [1; 16], bytes + 4 * MB, 4096, 1).unwrap();
+        MkfsDisk {
+            label: l,
+            fg: 1,
+            pool,
+            usage,
+        }
+    };
+    // <= 64 GiB stays at 16 regions (1,048,576 inodes).
+    assert_eq!(
+        default_ino_regions(&[mk_disk(512 * MB, 0, DiskUsage::DataAndMetadata)], 16, 1),
+        16
+    );
+    // 128 GiB with plenty of metadata space -> 32 regions (2,097,152 inodes).
+    assert_eq!(
+        default_ino_regions(
+            &[mk_disk(128 * 1024 * MB, 0, DiskUsage::DataAndMetadata)],
+            16,
+            1
+        ),
+        32
+    );
+    // 512 GiB metadataOnly + 4 TiB dataOnly -> capped at 1,024 regions (64M inodes).
+    assert_eq!(
+        default_ino_regions(
+            &[
+                mk_disk(512 * 1024 * MB, 0, DiskUsage::MetadataOnly),
+                mk_disk(4 * 1024 * 1024 * MB, 1, DiskUsage::DataOnly),
+            ],
+            16,
+            1
+        ),
+        1024
+    );
+
+    // 2. Online `set_max_inodes` across multiple batches + indirect blocks (`16 -> 80`).
+    let mut d = Disks::new(&[96 * MB]);
+    let id = d.mkfs(1);
+    let md: Vec<MountDisk> = d
+        .labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| MountDisk {
+            index: i as u32 + 1,
+            nsd_id: l.nsd_id,
+            data_start: l.data_start,
+        })
+        .collect();
+    let mut fs = Fs::new(id, 0, 25, 32, md, 64 * MB as usize);
+    drive(&mut fs, &mut d, |f| f.mount(now())).unwrap();
+    assert_eq!(fs.statfs().unwrap().files, 16 * u64::from(INOS_PER_REGION));
+
+    // Monotonic: asking for fewer than 16 keeps 16.
+    assert_eq!(drive(&mut fs, &mut d, |x| x.set_max_inodes(8)).unwrap(), 16);
+
+    // Grow from 16 to 80 regions (> 16 tail pointers -> indirect block on INO_ALLOC).
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.set_max_inodes(80)).unwrap(),
+        80
+    );
+    assert_eq!(fs.statfs().unwrap().files, 80 * u64::from(INOS_PER_REGION));
+
+    // `node_pos = 25` among `n_nodes = 32` stripes directly into newly added region 25.
+    for k in 0..4u32 {
+        let a = drive(&mut fs, &mut d, |x| {
+            x.create(
+                ROOT,
+                format!("hi_{k}").as_bytes(),
+                NewInode {
+                    mode: mode::S_IFREG | 0o644,
+                    ..NewInode::default()
+                },
+                now(),
+            )
+        })
+        .unwrap();
+        assert!(
+            a.ino >= 25 * u64::from(INOS_PER_REGION) && a.ino < 26 * u64::from(INOS_PER_REGION),
+            "allocated in newly added region 25: ino={}",
+            a.ino
+        );
+    }
+
+    // Remount and verify persistence + fsck.
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    let mut fs2 = d.mount(id, 0);
+    assert_eq!(fs2.statfs().unwrap().files, 80 * u64::from(INOS_PER_REGION));
+    let rep = drive(&mut fs2, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.problems.is_empty(), "{:?}", rep.problems);
+}

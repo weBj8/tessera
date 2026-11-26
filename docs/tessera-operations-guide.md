@@ -183,6 +183,13 @@ tess fs list
   name); replicate with `--copies` / `--meta-copies` (section 6).
 - `--slots N`: log slots; at least the number of nodes that will mount it
   (default 8). `--journal-mib` sets the journal size per slot (default 16).
+- `--max-inodes COUNT`: maximum inodes (GPFS `mmcrfs -F`, e.g. `64M`,
+  rounded up to multiples of 65,536; only 64 KiB of bitmap per 65,536
+  inodes is allocated up front, while inode records themselves are
+  allocated on demand). By default, scaled at one inode per 64 KiB of
+  capacity (at least 1,048,576; up to 268,435,456 automatically). Raise an
+  existing file system's limit online with `tess fs set-max-inodes fs1 64M`
+  (GPFS `mmchfs --inode-limit`).
 - `--token-server NODE`: where the token server runs (default the lowest
   node id).
 - Pools: see section 7.
@@ -770,7 +777,8 @@ Every `tess` command and the IBM Storage Scale command it stands for:
 | `mmaddnode`, `mmdelnode`, `mmgetstate` | `tess node add`, `remove`, `list`, `status` |
 | `mmcrnsd`, `mmlsnsd`, `mmlsdisk` | `tess nsd create`, `list` |
 | `mmchdisk stop`, `mmchdisk start` | `tess nsd stop`, `tess nsd start` |
-| `mmcrfs`, `mmlsfs`, `mmdelfs`, `mmmount` | `tess fs create`, `list`, `delete`, `mount` |
+| `mmcrfs`, `mmlsfs`, `mmdelfs`, `mmmount` | `tess fs create [--max-inodes]`, `list`, `delete`, `mount` |
+| `mmchfs --inode-limit` | `tess fs set-max-inodes` |
 | `mmadddisk`, `mmdeldisk [-p]` | `tess fs add-disk`, `remove-disk [--force]` |
 | `mmrestripefs -b`, `-r`, `-p` | `tess fs restripe`, `restripe --replicate`, `migrate` |
 | `mmchfs -r`/`-m` + `mmrestripefs -R` | `tess fs set-copies N [--meta]` |

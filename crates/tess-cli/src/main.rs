@@ -262,6 +262,11 @@ enum FsCmd {
         /// Journal size per log slot in MiB.
         #[arg(long, default_value_t = 16)]
         journal_mib: u64,
+        /// Maximum inodes (suffixes K, M, G; GPFS `-F`, rounded up to
+        /// multiples of 65,536). Default: one per 64 KiB of capacity
+        /// (1M to 64M).
+        #[arg(long, value_parser = parse_size)]
+        max_inodes: Option<u64>,
         /// Node running the token server (default: the lowest node id).
         #[arg(long)]
         token_server: Option<String>,
@@ -327,6 +332,14 @@ enum FsCmd {
         /// How many to add.
         #[arg(default_value_t = 1)]
         count: u32,
+    },
+    /// Raise the maximum number of inodes while mounted or unmounted (§18.3,
+    /// GPFS `mmchfs --inode-limit`). Rounded up to multiples of 65,536
+    /// (suffixes K, M, G).
+    SetMaxInodes {
+        name: String,
+        #[arg(value_parser = parse_size)]
+        max_inodes: u64,
     },
     /// List file systems.
     List,
@@ -1031,6 +1044,7 @@ fn run(cli: Cli) -> Res {
             fast_tier,
             slots,
             journal_mib,
+            max_inodes,
             token_server,
             force,
             size,
@@ -1040,6 +1054,17 @@ fn run(cli: Cli) -> Res {
             meta_copies,
             max_meta_copies,
         }) => {
+            let target_ino_regions = match max_inodes {
+                Some(cnt) => {
+                    if cnt == 0 || cnt > (1u64 << 36) {
+                        return Err("--max-inodes must be between 1 and 64G (2^36)".into());
+                    }
+                    u32::try_from(cnt.div_ceil(65_536))
+                        .map_err(|_| "--max-inodes out of range")?
+                        .max(16)
+                }
+                None => 0,
+            };
             let c = api.require()?;
             if !(1..=3).contains(&copies) || !(copies..=3).contains(&max_copies) {
                 return Err("--copies and --max-copies: 1 to 3, copies at most the maximum".into());
@@ -1155,9 +1180,18 @@ fn run(cli: Cli) -> Res {
                     .transpose()?,
                 max_disk_bytes: size.unwrap_or(0),
                 quota,
+                n_ino_regions: target_ino_regions.min(256),
             };
             Module::open()?.mkfs(&req)?;
-            api.update(|c| Ok(c.add_fs(f.clone())?))?;
+            let (_, c) = api.update(|c| Ok(c.add_fs(f.clone())?))?;
+            if target_ino_regions > 256 {
+                wait_epoch(&api, c.cluster.epoch)?;
+                prepare(&api, &name)?;
+                Module::open()?.set_max_inodes(&tess_proto::ctl::SetMaxInodes {
+                    fs_name: tess_proto::wire::Bytes(name.clone().into_bytes()),
+                    target_regions: target_ino_regions,
+                })?;
+            }
             println!(
                 "created file system {name} id {} on {} disks",
                 f.id,
@@ -1885,6 +1919,41 @@ fn run(cli: Cli) -> Res {
                 })?;
             let (_, c) = api.update(|c| Ok(c.set_log_slots(&name, n)?))?;
             println!("{name} has {n} log slots, epoch {}", c.cluster.epoch);
+        }
+        Cmd::Fs(FsCmd::SetMaxInodes { name, max_inodes }) => {
+            if max_inodes == 0 || max_inodes > (1u64 << 36) {
+                return Err("max_inodes must be between 1 and 64G (2^36)".into());
+            }
+            let target_regions = u32::try_from(max_inodes.div_ceil(65_536))
+                .map_err(|_| "max_inodes out of range")?
+                .max(16);
+            let c = api.require()?;
+            c.filesystems
+                .iter()
+                .find(|f| f.name == name)
+                .ok_or("no such file system")?;
+            let here = fs_mounted_here(&name)?;
+            if !here {
+                prepare(&api, &name)?;
+            }
+            let regions = Module::open()?
+                .set_max_inodes(&tess_proto::ctl::SetMaxInodes {
+                    fs_name: tess_proto::wire::Bytes(name.clone().into_bytes()),
+                    target_regions,
+                })
+                .map_err(|e| -> Box<dyn std::error::Error> {
+                    if !here && tesserad::genl::refused(e.as_ref()) == Some(-16) {
+                        format!(
+                            "{name} is mounted on other nodes: run set-max-inodes on one of them, \
+                             or unmount it everywhere ({e})"
+                        )
+                        .into()
+                    } else {
+                        e
+                    }
+                })?;
+            let total = u64::from(regions) * 65_536;
+            println!("{name} max inodes: {total} ({regions} regions)");
         }
         Cmd::Fs(FsCmd::Mount { name, dir }) => {
             prepare(&api, &name)?;

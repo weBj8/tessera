@@ -2473,3 +2473,112 @@ fn low_space_region_reclamation_protects_pool0_meta_reserve() {
         }
     }
 }
+
+#[test]
+fn set_max_inodes_while_mounted_across_nodes() {
+    use tess_format::inomap::INOS_PER_REGION;
+
+    let mut c = Cluster::new(3);
+    c.alloc_mgr = Some(tess_core::allocmgr::AllocMgr::new());
+    for i in 0..3 {
+        c.alloc_sync_node(i, true);
+    }
+    for i in 0..3 {
+        c.alloc_sync_node(i, false);
+    }
+
+    for i in 0..3 {
+        assert_eq!(
+            c.nodes[i].as_ref().unwrap().statfs().unwrap().files,
+            16 * u64::from(INOS_PER_REGION)
+        );
+    }
+
+    // Node 0 grows max inodes from 16 regions (1M) to 48 regions (3M) while
+    // nodes 1 and 2 remain mounted and active.
+    let n = c.op(0, |f| f.set_max_inodes(48)).unwrap();
+    assert_eq!(n, 48);
+    assert_eq!(
+        c.nodes[0].as_ref().unwrap().statfs().unwrap().files,
+        48 * u64::from(INOS_PER_REGION)
+    );
+
+    // Nodes 1 and 2 perform operations (acquiring the barrier back ->
+    // reload_geometry -> refresh_descriptor) and immediately see 48 regions.
+    for i in 1..3 {
+        c.create(i, ROOT, &format!("n{i}_after"), mode::S_IFREG | 0o644)
+            .unwrap();
+        assert_eq!(
+            c.nodes[i].as_ref().unwrap().statfs().unwrap().files,
+            48 * u64::from(INOS_PER_REGION)
+        );
+    }
+
+    // Remount slot 2 at `node_pos = 20` (`n_nodes = 32`) while nodes 0 and 1
+    // stay mounted: slot 2 allocates directly in newly added region 20, and
+    // nodes 0 and 1 read that high inode coherently.
+    c.op(2, |f| f.unmount(now())).unwrap();
+    for h in c.toks.values_mut() {
+        h.remove(&2);
+    }
+    let mut hi_node = Fs::new(c.fs_id, 2, 20, 32, c.mdisks(), 64 * MB as usize);
+    hi_node.set_locking(true);
+    c.nodes[2] = Some(hi_node);
+    c.op(2, |f| f.mount(now())).unwrap();
+    let hi_ino = c
+        .create(2, ROOT, "n2_high_reg20", mode::S_IFREG | 0o644)
+        .unwrap();
+    assert!(
+        (20 * u64::from(INOS_PER_REGION)..21 * u64::from(INOS_PER_REGION)).contains(&hi_ino),
+        "allocated in expanded region 20: ino={hi_ino}"
+    );
+    assert_eq!(c.lookup(0, ROOT, "n2_high_reg20"), Some(hi_ino));
+    assert_eq!(c.op(1, |f| f.getattr(hi_ino)).unwrap().ino, hi_ino);
+
+    // Sync AllocMgr across all 3 nodes (verifying automatic seeding of regions 16..48).
+    for i in 0..3 {
+        c.op(i, |f| f.sync()).unwrap();
+        c.alloc_sync_node(i, true);
+    }
+    for i in 0..3 {
+        c.alloc_sync_node(i, false);
+    }
+    let st1 = c.nodes[1].as_ref().unwrap().statfs().unwrap();
+    let st2 = c.nodes[2].as_ref().unwrap().statfs().unwrap();
+    assert_eq!(st1.files, 48 * u64::from(INOS_PER_REGION));
+    assert_eq!(st1.free_files, st2.free_files);
+
+    for i in 0..3 {
+        c.op(i, |f| f.unmount(now())).unwrap();
+    }
+    let mut chk = Fs::new(c.fs_id, 0, 0, 1, c.mdisks(), 64 * MB as usize);
+    loop {
+        let r = chk.mount(now());
+        while let Some(io) = chk.pop_io() {
+            if let Some((loc, d)) = c.exec(io) {
+                chk.fill(loc, d);
+            }
+        }
+        match r {
+            Err(FsError::Need) => continue,
+            Ok(()) => break,
+            Err(e) => panic!("mount for fsck failed: {e:?}"),
+        }
+    }
+    loop {
+        let r = chk.fsck(false);
+        while let Some(io) = chk.pop_io() {
+            if let Some((loc, d)) = c.exec(io) {
+                chk.fill(loc, d);
+            }
+        }
+        match r {
+            Err(FsError::Need) => continue,
+            Ok(rep) => {
+                assert!(rep.problems.is_empty(), "{:?}", rep.problems);
+                break;
+            }
+            Err(e) => panic!("fsck failed: {e:?}"),
+        }
+    }
+}

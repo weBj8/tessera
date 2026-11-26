@@ -39,6 +39,7 @@ enum {
 	TESS_CMD_SNAPSHOT,
 	TESS_CMD_ADD_SLOTS,
 	TESS_CMD_ISCAN,
+	TESS_CMD_SET_MAX_INODES,
 };
 
 enum {
@@ -966,6 +967,82 @@ reply:
 	return reply_blob(info, TESS_CMD_ADD_SLOTS, (const u8 *)&out, sizeof(out));
 }
 
+/*
+ * Raise a file system's maximum inodes (n_ino_regions, §18.3, GPFS
+ * mmchfs --inode-limit), through its mount on this node or alone while it is
+ * unmounted everywhere.
+ */
+static int tess_set_max_inodes_cmd(struct sk_buff *skb, struct genl_info *info)
+{
+	struct nlattr *a = info->attrs[TESS_A_BLOB];
+	char name[TESS_MAX_FS_NAME];
+	struct tess_sb *s;
+	size_t name_len;
+	u32 target = 0, n = 0, dirty = 0;
+	__le32 out;
+	int err;
+
+	if (!a)
+		return -EINVAL;
+	err = tess_set_max_inodes_parse(nla_data(a), nla_len(a), name,
+					sizeof(name), &name_len, &target);
+	if (err)
+		return err;
+	s = tess_mount_get_by_name(name, name_len);
+	if (s) {
+		tess_lock(s);
+		err = TESS_RUN(s, tess_fs_set_max_inodes(s->fs, target, &n));
+		if (!err)
+			err = TESS_RUN(s, tess_fs_sync(s->fs));
+		tess_unlock(s);
+		if (!err)
+			pr_info("tessera: %16phN has %u inode regions\n",
+				s->fs_id, n);
+		tess_mount_put(s);
+		goto reply;
+	}
+	s = kzalloc(sizeof(*s), GFP_KERNEL);
+	if (!s)
+		return -ENOMEM;
+	mutex_init(&s->lock);
+	mutex_init(&s->open_lock);
+	s->open_lock_init = true;
+	INIT_LIST_HEAD(&s->list);
+	mutex_lock(&tm.lock);
+	s->fs = tess_fs_open(tm.node, name, name_len);
+	mutex_unlock(&tm.lock);
+	if (!s->fs) {
+		kfree(s);
+		return -ENOENT;
+	}
+	s->token_server = tess_fs_ids(s->fs, s->fs_id);
+	err = tess_disks_open(s);
+	if (err)
+		goto free;
+	tess_lock(s);
+	err = TESS_RUN(s, tess_fs_mount(s->fs, tess_now()));
+	if (!err)
+		err = TESS_RUN(s, tess_fs_dirty_slots(s->fs, &dirty));
+	if (!err && dirty)
+		err = -EBUSY;
+	if (!err)
+		err = TESS_RUN(s, tess_fs_set_max_inodes(s->fs, target, &n));
+	TESS_RUN(s, tess_fs_unmount(s->fs, tess_now()));
+	tess_unlock(s);
+	if (!err)
+		pr_info("tessera: %16phN has %u inode regions\n", s->fs_id, n);
+free:
+	tess_disks_close(s);
+	tess_fs_free(s->fs);
+	kfree(s);
+reply:
+	if (err)
+		return err;
+	out = cpu_to_le32(n);
+	return reply_blob(info, TESS_CMD_SET_MAX_INODES, (const u8 *)&out,
+			  sizeof(out));
+}
+
 /* Format a file system through this node's disk access paths. */
 static int tess_mkfs(struct sk_buff *skb, struct genl_info *info)
 {
@@ -1212,6 +1289,11 @@ static const struct genl_small_ops tess_ops[] = {
 	{
 		.cmd = TESS_CMD_ISCAN,
 		.doit = tess_iscan_cmd,
+		.flags = GENL_ADMIN_PERM,
+	},
+	{
+		.cmd = TESS_CMD_SET_MAX_INODES,
+		.doit = tess_set_max_inodes_cmd,
 		.flags = GENL_ADMIN_PERM,
 	},
 };

@@ -35,6 +35,7 @@ pub enum Cmd {
     Snapshot = 18,
     AddSlots = 19,
     Iscan = 20,
+    SetMaxInodes = 21,
 }
 impl neli::consts::genl::Cmd for Cmd {}
 
@@ -291,6 +292,19 @@ impl Module {
             .get(..4)
             .and_then(|b| b.try_into().ok())
             .ok_or("ADD_SLOTS reply too short")?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    /// Raise a file system's inode region count (§18.3, GPFS
+    /// `mmchfs --inode-limit`); returns the `n_ino_regions` on disk.
+    pub fn set_max_inodes(&self, r: &tess_proto::ctl::SetMaxInodes) -> Result<u32, Err> {
+        let blob = self
+            .call(Cmd::SetMaxInodes, Some(r.to_vec()?))?
+            .ok_or("SET_MAX_INODES reply without payload")?;
+        let b: [u8; 4] = blob
+            .get(..4)
+            .and_then(|b| b.try_into().ok())
+            .ok_or("SET_MAX_INODES reply too short")?;
         Ok(u32::from_le_bytes(b))
     }
 

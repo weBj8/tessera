@@ -54,6 +54,9 @@ pub mod genl {
     pub const CMD_ADD_SLOTS: u8 = 19;
     /// `ISCAN`: blob = [`super::IscanReq`], reply blob = [`super::IscanReply`].
     pub const CMD_ISCAN: u8 = 20;
+    /// `SET_MAX_INODES`: blob = [`super::SetMaxInodes`], reply blob = the
+    /// resulting `n_ino_regions` (`u32`, little endian).
+    pub const CMD_SET_MAX_INODES: u8 = 21;
     /// The single attribute carrying a Wire-encoded body.
     pub const ATTR_BLOB: u16 = 1;
 }
@@ -461,6 +464,8 @@ pub struct Mkfs {
     pub max_disk_bytes: u64,
     /// Make the quota files (`tess fs create --quota`, §16.3).
     pub quota: bool,
+    /// Initial inode alloc map regions (`0`: sized from capacity, §7.5).
+    pub n_ino_regions: u32,
 }
 
 impl Mkfs {
@@ -468,6 +473,7 @@ impl Mkfs {
         self.prepare().check()?;
         if self.log_slots == 0
             || self.journal_bytes == 0
+            || self.n_ino_regions > (1 << 20)
             || self.pools.is_empty()
             || self.pools.len() > MAX_POOLS
             || usize::from(self.default_pool) >= self.pools.len()
@@ -651,6 +657,15 @@ pub struct Fsck {
 pub struct AddSlots {
     pub fs_name: Bytes,
     pub target: u32,
+}
+
+/// Raise file system `fs_name` to at least `target_regions` inode allocation
+/// map regions (`SET_MAX_INODES`, §18.3, GPFS `mmchfs --inode-limit`).
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct SetMaxInodes {
+    pub fs_name: Bytes,
+    pub target_regions: u32,
 }
 
 /// Most problem lines carried by an [`FsckReport`].

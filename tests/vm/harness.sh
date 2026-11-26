@@ -2076,6 +2076,10 @@ tess policy set fstier /tmp/tpol"
 	[ "$(vm "${VMS[1]}" "tess file pool $mt/warm_fast.dat" | awk '{print $3}')" = fast ]
 	[ "$(vm "${VMS[1]}" "tess file pool $mt/hot_slow.dat" | awk '{print $3}')" = fast ]
 
+	log "Online inode limit expansion (GPFS mmchfs --inode-limit)"
+	vm "${VMS[0]}" "tess fs set-max-inodes fstier 4M"
+	vm "${VMS[2]}" "touch $mt/after_ino_grow && [ \"\$(df --output=itotal $mt | tail -n1 | tr -d ' ')\" = 4194304 ]"
+
 	for v in "${VMS[@]}"; do
 		vm "$v" "umount $mt"
 	done

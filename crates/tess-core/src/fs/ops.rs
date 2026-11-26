@@ -1091,13 +1091,22 @@ impl Fs {
         }
         self.desc_active = Self::active_slots(&replicas, &desc);
         self.cache.ifile_root = None;
+        let mut grown_inos = None;
         if let Some(g) = self.geo.as_mut() {
             g.ifile_root = desc.inode_file_root;
             g.max_repl_meta = desc.max_repl_meta.max(1);
             g.max_repl_data = desc.max_repl_data.max(1);
-            // Slots added while mounted (§18.3): quota usage, repair and
-            // fsck cover them from now on.
+            // Slots and inode regions added while mounted (§18.3): quota
+            // usage, allocation, statfs, repair and fsck cover them from
+            // now on.
             g.log_slots = g.log_slots.max(desc.log_slots);
+            if desc.n_ino_regions > g.n_ino_regions {
+                g.n_ino_regions = desc.n_ino_regions;
+                grown_inos = Some(g.n_ino_regions);
+            }
+        }
+        if let Some(ni) = grown_inos {
+            self.alloc.grow_ino_regions(ni);
         }
         self.desc_repl_meta = desc.def_repl_meta.max(1);
         self.desc_repl_data = desc.def_repl_data.max(1);
@@ -5027,6 +5036,92 @@ impl Fs {
             g.log_slots = g.log_slots.max(target);
         }
         Ok(target)
+    }
+
+    /// Raise the file system to at least `target_regions` inode allocation map
+    /// regions (§18.3, GPFS `mmchfs --inode-limit`), mounted (other nodes may
+    /// have it mounted too) or alone. New zero-used `InoAlloc` blocks on
+    /// `INO_ALLOC` are allocated and initialized in bounded batches under the
+    /// barrier, then published in the next descriptor generation. Returns the
+    /// resulting `n_ino_regions` (monotonic).
+    pub fn set_max_inodes(&mut self, target_regions: u32) -> Result<u32, FsError> {
+        self.ready()?;
+        self.run(|_| Ok(()))?;
+        let have = self.geo.as_ref().ok_or(FsError::Stale)?.n_ino_regions;
+        if target_regions <= have {
+            return Ok(have);
+        }
+        if target_regions > super::mkfs::MAX_INO_REGIONS {
+            self.why = "at most 1048576 inode regions";
+            return Err(FsError::Inval);
+        }
+        // Keep each transaction well under the smallest (2 MiB = 32-block) journal.
+        const BATCH: u32 = 8;
+        let mut from = have;
+        while from < target_regions {
+            let to = from.saturating_add(BATCH).min(target_regions);
+            self.add_ino_map_batch(from, to)?;
+            if self.needs_sync() {
+                self.sync()?;
+            }
+            from = to;
+        }
+        self.sync()?;
+        self.checkpoint()?;
+        self.reread_descriptor()?;
+        let n = self.geo.as_ref().map_or(0, |g| g.disks.len() as u32);
+        let final_regions = self
+            .desc
+            .as_ref()
+            .ok_or(FsError::Stale)?
+            .n_ino_regions
+            .max(target_regions);
+        if self.desc.as_ref().ok_or(FsError::Stale)?.n_ino_regions < final_regions {
+            if let Some(d) = self.desc.as_mut() {
+                d.n_ino_regions = final_regions;
+            }
+            self.write_descriptor(n, false)?;
+        }
+        if let Some(g) = self.geo.as_mut() {
+            g.n_ino_regions = g.n_ino_regions.max(final_regions);
+        }
+        self.alloc.grow_ino_regions(final_regions);
+        for r in have..final_regions {
+            self.alloc.mgr.seed_inos.push((r, 0));
+        }
+        Ok(final_regions)
+    }
+
+    #[inline(never)]
+    fn add_ino_map_batch(&mut self, from: u32, to: u32) -> Result<(), FsError> {
+        use tess_format::inomap::{INOS_PER_REGION, InoMap};
+        self.run(|c| {
+            c.need(barrier_key(), Mode::Xw)?;
+            let g = c.inode(sysino::INO_ALLOC)?.generation;
+            for r in from..to {
+                if c.bmap(sysino::INO_ALLOC, u64::from(r), Create::No)?
+                    .is_some()
+                {
+                    continue;
+                }
+                let m = c
+                    .bmap(sysino::INO_ALLOC, u64::from(r), Create::Meta)?
+                    .ok_or(FsError::Corrupt)?;
+                let exp = c.expect(BlockType::InoAlloc, sysino::INO_ALLOC, g, u64::from(r));
+                let first = u64::from(r) * u64::from(INOS_PER_REGION);
+                c.new_block(&m.ptr, &exp, 0, |pl| {
+                    InoMap::init(pl, r, first, INOS_PER_REGION)?;
+                    Ok(())
+                })?;
+            }
+            let mut d = c.inode(sysino::INO_ALLOC)?;
+            let len = u64::from(to) * c.geo.block_size() as u64;
+            if d.size < len {
+                d.size = len;
+                c.put_inode(sysino::INO_ALLOC, &d)?;
+            }
+            Ok(())
+        })
     }
 
     /// The journal of new slot `slot` (inode `JOURNAL_BASE + slot`): `log`

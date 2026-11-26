@@ -18,8 +18,8 @@ is no metadata server. Blocks are replicated over failure groups.
 
 ## Status
 
-Version 1.0 (`v1.0.7`, crate version `0.1.0`): a working, stable subset of IBM Storage
-Scale for clusters of virtual machines, at or above CephFS on the benchmarks.
+Version 1.1 (`v1.1.0`, crate version `1.1.0`): a working, stable subset of IBM Storage
+Scale for Linux hosts and clusters, at or above CephFS on the benchmarks.
 Tested on a three-node cluster of VMs (`tests/vm/harness.sh all`, chaos
 rounds, the pjdfstest POSIX compliance suite):
 
@@ -27,18 +27,22 @@ rounds, the pjdfstest POSIX compliance suite):
   nodes: data, sizes and times, namespace operations (rename, hard links,
   symlinks, `O_EXCL`), shared writable `mmap`, cluster-wide `flock`/`fcntl`
   locks, xattrs and POSIX ACLs, NFS export, `fallocate`, `SEEK_DATA`/`SEEK_HOLE`,
-  `fiemap`, `O_DIRECT`, `O_TMPFILE`;
+  `fiemap`, async `O_DIRECT`, `O_TMPFILE`;
 - per-node metadata journals and node failure recovery: a failed node is
   fenced by its disk lease, a survivor replays its journal and the others
   carry on, and the node rejoins;
 - the cluster configuration replicated by Raft in `tesserad` on the quorum
-  nodes, an authenticated kernel transport (shared cluster key);
-- replication as in GPFS: one to three copies of each data and metadata
-  block on disks of different failure groups (per file for data), a lost
-  failure group skipped and repaired by a job when it returns, and a
-  replica compare (`tess fs scrub`); storage pools with placement and
-  migration rules; adding, removing and restriping disks while mounted, as
-  parallel jobs; log slots added while mounted for nodes that join later;
+  nodes, an authenticated multi-lane kernel transport (shared cluster key,
+  zero-copy NSD bulk framing);
+- replication and hybrid tiering as in GPFS: one to three copies of each data
+  and metadata block on disks of different failure groups (per file for data),
+  a lost failure group skipped and repaired by a job when it returns, and a
+  replica compare (`tess fs scrub`); storage pools with occupancy `LIMIT`
+  spill, per-file `FAST_TIER_RANGE` offset tiering, uncached-read `FILE_HEAT`
+  tracking, `GROUP POOL` bidirectional repacking and `tesserad` automatic
+  watermark migration; adding, removing and restriping disks while mounted, as
+  parallel jobs; log slots and maximum inodes (`tess fs set-max-inodes`)
+  expanded while mounted;
 - user, group and fileset quotas; dependent and independent filesets;
   global and fileset snapshots, up to 256 at once;
 - an S3 gateway on chosen nodes (as GPFS CES S3): buckets are directories,
