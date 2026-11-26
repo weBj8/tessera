@@ -52,8 +52,10 @@ pub const PROTO_VERSION: u8 = 1;
 /// filesets and fileset snapshots, more than 16 snapshots, snapshot ids
 /// from 2^15 on (§16.1, §16.2, descriptor bit `SNAP_SPACES`). Level 8:
 /// log slot owners recorded in the configuration, log slots added while
-/// mounted (`ADD_SLOTS`, §14.1, §18.3).
-pub const FEATURE_LEVEL: u32 = 8;
+/// mounted (`ADD_SLOTS`, §14.1, §18.3). Level 9: fast-tier pool
+/// (`--fast-tier`), per-file `FAST_TIER_RANGE`, and `FILE_HEAT` tracking
+/// (§6.3, §17.2, §17.4, descriptor bit `TIERING`).
+pub const FEATURE_LEVEL: u32 = 9;
 /// Oldest committed level this build can run in (mixed-version window:
 /// N and N+1).
 pub const MIN_FEATURE_LEVEL: u32 = 1;

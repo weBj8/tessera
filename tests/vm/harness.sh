@@ -1942,6 +1942,145 @@ pools() {
 	for v in "${VMS[@]}"; do
 		vm "$v" "umount $m"
 	done
+
+	log "hybrid tiering (M1-M5): LIMIT spill, meta reserve, FAST_TIER_RANGE, ISCAN, auto-policy, FILE_HEAT + GROUP POOL"
+	local mt=/mnt/tier sha_s1 sha_s2
+	up
+	check >/dev/null
+	for i in 0 1 2; do
+		v=${VMS[$i]}
+		vm "$v" "tess nsd create t$i --device $(data_disk "$v") --force"
+	done
+	sleep 2
+	vm "$BUILD_VM" "tess cluster set --auto-policy-secs 0 --file-heat-period-mins 1 --file-heat-loss-pct 20"
+	vm "$BUILD_VM" "tess fs create fstier --nsd t0 --nsd t1@fast:dataOnly --nsd t2@slow:dataOnly --pool fast --pool slow --default-pool slow --fast-tier fast --size 512M --slots ${#VMS[@]} --force"
+	for v in "${VMS[@]}"; do
+		vm "$v" "tess fs mount fstier $mt"
+	done
+	vm "$BUILD_VM" "tess pool list fstier --mount $mt" | tee "$LOGS/tier.pools"
+	grep -Eq 'fast +\(fast-tier\)' "$LOGS/tier.pools"
+	vm "${VMS[0]}" "mkdir -p $mt/hot && tess fileset create hotset $mt/hot"
+
+	log "M1: SET POOL LIMIT spill + FOR FILESET + system pool metadata reserve"
+	vm "$BUILD_VM" "cat >/tmp/tpol <<'POL'
+RULE 'hot_fs' SET POOL 'fast' LIMIT(35) FOR FILESET('hotset')
+RULE 'spill' SET POOL 'slow'
+POL
+tess policy set fstier /tmp/tpol"
+	sleep 2
+	vm "${VMS[0]}" "dd if=/dev/urandom of=$mt/outside.bin bs=1M count=4 status=none && sync"
+	[ "$(vm "${VMS[1]}" "tess file pool $mt/outside.bin" | awk '{print $3}')" = slow ]
+	vm "${VMS[0]}" "dd if=/dev/urandom of=$mt/hot/h1.bin bs=1M count=220 status=none && sync -f $mt"
+	[ "$(vm "${VMS[2]}" "tess file pool $mt/hot/h1.bin" | awk '{print $3}')" = fast ]
+	sleep 2
+	vm "${VMS[1]}" "dd if=/dev/urandom of=$mt/hot/h2.bin bs=1M count=8 status=none && sync"
+	[ "$(vm "${VMS[0]}" "tess file pool $mt/hot/h2.bin" | awk '{print $3}')" = slow ]
+
+	# Fill system pool data until ENOSPC; verify metadata reserve still lets new files & dirs succeed on slow!
+	vm "$BUILD_VM" "printf '%s\n' \"RULE 'sys' SET POOL 'system'\" >/tmp/tpol && tess policy set fstier /tmp/tpol"
+	sleep 2
+	vm "${VMS[0]}" "dd if=/dev/zero of=$mt/sysfill bs=1M count=500 status=none 2>/dev/null || true; sync -f $mt"
+	vm "$BUILD_VM" "printf '%s\n' \"RULE 'slow' SET POOL 'slow'\" >/tmp/tpol && tess policy set fstier /tmp/tpol"
+	sleep 2
+	vm "${VMS[2]}" "mkdir -p $mt/after_full && for i in \$(seq 25); do dd if=/dev/urandom of=$mt/after_full/f\$i bs=64K count=2 status=none; done && sync -f $mt"
+	[ "$(vm "${VMS[1]}" "ls $mt/after_full | wc -l")" = 25 ]
+	vm "${VMS[0]}" "rm -rf $mt/sysfill $mt/outside.bin $mt/hot/h1.bin $mt/hot/h2.bin $mt/after_full && sleep 3 && sync -f $mt"
+
+	log "M2: FAST_TIER_RANGE split, full-fast-pool overflow without ENOSPC, and set-fast-range"
+	vm "$BUILD_VM" "printf '%s\n' \"RULE 'strm' SET POOL 'slow' FAST_TIER_RANGE(512 KiB) WHERE NAME LIKE '%.strm'\" >/tmp/tpol && tess policy set fstier /tmp/tpol"
+	sleep 2
+	vm "${VMS[0]}" "dd if=/dev/urandom of=$mt/s1.strm bs=64K count=24 status=none && sync -f $mt"
+	sha_s1=$(vm "${VMS[0]}" "sha256sum <$mt/s1.strm")
+	vm "${VMS[1]}" "tess file pool $mt/s1.strm" | tee "$LOGS/tier.s1"
+	grep -q 'fast-range 512.0 KiB' "$LOGS/tier.s1"
+	# Logical block 0 on disk 2 (fast), logical block 16 on disk 3 (slow).
+	[ "$(vm "${VMS[1]}" "filefrag -v -b65536 $mt/s1.strm | awk '/^[[:space:]]*[0-9]+:/ {gsub(/\\.\\.|:/, \" \"); if (\$2 <= 0 && 0 <= \$3) {print int(\$4 / 4294967296); exit}}'")" = 2 ]
+	[ "$(vm "${VMS[1]}" "filefrag -v -b65536 $mt/s1.strm | awk '/^[[:space:]]*[0-9]+:/ {gsub(/\\.\\.|:/, \" \"); if (\$2 <= 16 && 16 <= \$3) {print int(\$4 / 4294967296); exit}}'")" = 3 ]
+
+	# Exhaust fast pool, then write s2.strm: spills cleanly to slow with ill-placed instead of ENOSPC!
+	vm "$BUILD_VM" "printf '%s\n' \"RULE 'fillfast' SET POOL 'fast'\" >/tmp/tpol && tess policy set fstier /tmp/tpol"
+	sleep 2
+	vm "${VMS[1]}" "dd if=/dev/zero of=$mt/fastfill bs=1M count=520 status=none 2>/dev/null || true; sync -f $mt"
+	vm "$BUILD_VM" "printf '%s\n' \"RULE 'strm' SET POOL 'slow' FAST_TIER_RANGE(512 KiB) WHERE NAME LIKE '%.strm'\" >/tmp/tpol && tess policy set fstier /tmp/tpol"
+	sleep 2
+	vm "${VMS[2]}" "dd if=/dev/urandom of=$mt/s2.strm bs=64K count=24 status=none && sync -f $mt"
+	sha_s2=$(vm "${VMS[2]}" "sha256sum <$mt/s2.strm")
+	vm "${VMS[0]}" "tess file pool $mt/s2.strm" | tee "$LOGS/tier.s2_spilled"
+	grep -q 'ill-placed' "$LOGS/tier.s2_spilled"
+	vm "${VMS[1]}" "rm -f $mt/fastfill && sleep 3 && sync -f $mt"
+	vm "${VMS[0]}" "tess file set-fast-range $mt/s2.strm 1M" | tee "$LOGS/tier.s2_retier"
+	! vm "${VMS[1]}" "tess file pool $mt/s2.strm" | grep -q 'ill-placed'
+	[ "$(vm "${VMS[0]}" "echo 3 >/proc/sys/vm/drop_caches; sha256sum <$mt/s1.strm")" = "$sha_s1" ]
+	[ "$(vm "${VMS[1]}" "echo 3 >/proc/sys/vm/drop_caches; sha256sum <$mt/s2.strm")" = "$sha_s2" ]
+	vm "${VMS[0]}" "rm -f $mt/s1.strm $mt/s2.strm && sleep 3 && sync -f $mt"
+
+	log "M3 & M4: THRESHOLD short-circuit, parallel ISCAN migration, and tesserad automatic watermark tiering"
+	vm "$BUILD_VM" "cat >/tmp/tpol <<'POL'
+RULE 'put_fast' SET POOL 'fast' LIMIT(95)
+RULE 'put_slow' SET POOL 'slow'
+RULE 'demote' MIGRATE FROM POOL 'fast' THRESHOLD(90, 20) TO POOL 'slow' WEIGHT(FILE_SIZE)
+POL
+tess policy set fstier /tmp/tpol"
+	sleep 2
+	vm "${VMS[0]}" "for i in \$(seq 8); do dd if=/dev/urandom of=$mt/m\$i.bin bs=1M count=20 status=none; done && sync -f $mt"
+	# 160 MiB / 512 MiB (~31%) < 90%: THRESHOLD short-circuits without migrating anything!
+	[ -z "$(vm "${VMS[1]}" "tess policy run fstier $mt --workers 4")" ]
+	[ "$(vm "${VMS[2]}" "tess file pool $mt/m1.bin" | awk '{print $3}')" = fast ]
+
+	# Enable tesserad auto-policy (every 4s) and lower THRESHOLD to (25, 10) WITHOUT calling tess policy run!
+	vm "$BUILD_VM" "cat >/tmp/tpol <<'POL'
+RULE 'put_fast' SET POOL 'fast' LIMIT(95)
+RULE 'put_slow' SET POOL 'slow'
+RULE 'demote' MIGRATE FROM POOL 'fast' THRESHOLD(25, 10) TO POOL 'slow' WEIGHT(FILE_SIZE)
+POL
+tess policy set fstier /tmp/tpol && tess cluster set --auto-policy-secs 4"
+	local auto_ok=0
+	for _ in $(seq 15); do
+		sleep 2
+		if [ "$(vm "${VMS[0]}" "tess file pool $mt/m1.bin" | awk '{print $3}')" = slow ]; then
+			auto_ok=1
+			break
+		fi
+	done
+	[ "$auto_ok" = 1 ] || { log "FAIL: tesserad auto-policy did not demote files on fast pool"; return 1; }
+	vm "$BUILD_VM" "tess cluster set --auto-policy-secs 0"
+	vm "${VMS[0]}" "rm -f $mt/m*.bin && sleep 3 && sync -f $mt"
+
+	log "M5: FILE_HEAT uncached-read tracking + GROUP POOL bidirectional repack"
+	vm "$BUILD_VM" "printf '%s\n' \"RULE 'f' SET POOL 'fast' WHERE NAME LIKE '%_fast.dat'\" \"RULE 's' SET POOL 'slow'\" >/tmp/tpol && tess policy set fstier /tmp/tpol"
+	sleep 2
+	vm "${VMS[0]}" "dd if=/dev/urandom of=$mt/cold_fast.dat bs=1M count=180 status=none && dd if=/dev/urandom of=$mt/warm_fast.dat bs=1M count=180 status=none && dd if=/dev/urandom of=$mt/hot_slow.dat bs=1M count=180 status=none && sync -f $mt"
+	for v in "${VMS[@]}"; do
+		vm "$v" "echo 3 >/proc/sys/vm/drop_caches"
+	done
+	# Uncached read of warm_fast on VMS[0] (1 heat bump); cached re-read on VMS[0] must NOT bump again!
+	vm "${VMS[0]}" "cat $mt/warm_fast.dat >/dev/null && cat $mt/warm_fast.dat >/dev/null && sync -f $mt"
+	# Uncached reads of hot_slow on BOTH VMS[0] and VMS[1] (2 heat bumps -> hotter than warm_fast!).
+	vm "${VMS[0]}" "cat $mt/hot_slow.dat >/dev/null && sync -f $mt"
+	vm "${VMS[1]}" "cat $mt/hot_slow.dat >/dev/null && sync -f $mt"
+	vm "${VMS[2]}" "tess file pool $mt/cold_fast.dat; tess file pool $mt/warm_fast.dat; tess file pool $mt/hot_slow.dat" | tee "$LOGS/tier.heat"
+	! grep 'cold_fast.dat' "$LOGS/tier.heat" | grep -q 'heat'
+	grep 'warm_fast.dat' "$LOGS/tier.heat" | grep -q 'heat'
+	grep 'hot_slow.dat' "$LOGS/tier.heat" | grep -q 'heat'
+
+	# GROUP POOL with fast LIMIT(75) (~384 MiB -> fits 2 x 180 MiB = 360 MiB, not 3 x 180 MiB = 540 MiB):
+	# cold_fast.dat MUST demote to slow FIRST, and hot_slow.dat MUST promote to fast!
+	vm "$BUILD_VM" "cat >/tmp/tpol <<'POL'
+RULE 'grp' GROUP POOL 'tiers' IS 'fast' LIMIT(75) THEN 'slow'
+RULE 'repack' MIGRATE FROM POOL 'tiers' TO POOL 'tiers' WEIGHT(FILE_HEAT) WHERE NAME LIKE '%.dat'
+POL
+tess policy set fstier /tmp/tpol"
+	sleep 2
+	vm "${VMS[0]}" "tess policy run fstier $mt --workers 4" | tee "$LOGS/tier.repack"
+	[ "$(vm "${VMS[1]}" "tess file pool $mt/cold_fast.dat" | awk '{print $3}')" = slow ]
+	[ "$(vm "${VMS[1]}" "tess file pool $mt/warm_fast.dat" | awk '{print $3}')" = fast ]
+	[ "$(vm "${VMS[1]}" "tess file pool $mt/hot_slow.dat" | awk '{print $3}')" = fast ]
+
+	for v in "${VMS[@]}"; do
+		vm "$v" "umount $mt"
+	done
+	vm "${VMS[0]}" "tess fs fsck fstier" | tee "$LOGS/tier.fsck"
+	grep -q ' 0 problems, 0 repaired, 0 orphans' "$LOGS/tier.fsck"
 	log "PASS: storage pools, placement and migration, restripe, disk removal"
 }
 

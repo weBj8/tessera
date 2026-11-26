@@ -36,16 +36,32 @@ pub struct PolicyError {
     pub msg: &'static str,
 }
 
+/// One member of a `GROUP POOL` definition (§17.1, §17.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupMember {
+    pub pool: String,
+    pub limit: u8,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     SetPool(String),
+    GroupPool {
+        group: String,
+        members: Vec<GroupMember>,
+    },
     Migrate {
         from: Option<String>,
         to: String,
+        /// Maximum target pool occupancy percentage (default 99).
+        limit: Option<u8>,
         /// Start when the source pool is at least `hi` % full, stop at
         /// `lo` %.
         threshold: Option<(u8, u8)>,
         weight: Option<Expr>,
+    },
+    Exclude {
+        from: Option<String>,
     },
     Delete {
         from: Option<String>,
@@ -61,6 +77,80 @@ pub struct Rule {
     /// `SET POOL 'p' REPLICATE(n)`: copies of each data block of the
     /// files the rule places (GPFS; at most the file system's maximum).
     pub replicate: Option<u8>,
+    /// `SET POOL 'p' LIMIT(pct)`: skip this rule when `p` is at or above `pct`%.
+    pub limit: Option<u8>,
+    /// `FAST_TIER_RANGE(bytes)` on `SET POOL` or `MIGRATE` (§17.2).
+    pub fast_tier_range: Option<u64>,
+    /// `FOR FILESET('f1', ...)`: restrict the rule to named filesets.
+    pub filesets: Vec<String>,
+}
+
+/// Placement chosen by a `SET POOL` rule (§17.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placement<'a> {
+    pub pool: &'a str,
+    pub replicate: Option<u8>,
+    pub fast_tier_range: Option<u64>,
+}
+
+/// 1.0 in 16.16 fixed-point `FILE_HEAT` units (§17.4).
+pub const HEAT_ONE: u32 = 1 << 16;
+
+/// Decay `heat` from `heat_period` to `cur_period` with `loss_pct`% loss per
+/// period using bounded binary exponentiation in Q32 integer arithmetic.
+pub fn decay_heat(heat: u32, heat_period: u32, cur_period: u32, loss_pct: u8) -> u32 {
+    if heat == 0 || loss_pct == 0 || cur_period <= heat_period {
+        return heat;
+    }
+    if loss_pct >= 100 {
+        return 0;
+    }
+    let mut exp = cur_period - heat_period;
+    let mut base: u64 = (((100 - u64::from(loss_pct)) << 32) + 50) / 100;
+    let mut factor: u64 = 1u64 << 32;
+    while exp > 0 {
+        if exp & 1 != 0 {
+            factor = ((u128::from(factor) * u128::from(base)) >> 32) as u64;
+        }
+        exp >>= 1;
+        if exp > 0 {
+            base = ((u128::from(base) * u128::from(base)) >> 32) as u64;
+        }
+    }
+    (((u128::from(heat) * u128::from(factor)) + (1u128 << 31)) >> 32) as u32
+}
+
+/// Effective `FILE_HEAT` at `now_sec` (§17.4).
+pub fn effective_heat(
+    heat: u32,
+    heat_period: u32,
+    now_sec: i64,
+    period_mins: u32,
+    loss_pct: u8,
+) -> u32 {
+    if heat == 0 || period_mins == 0 || now_sec <= 0 {
+        return heat;
+    }
+    let period_secs = u64::from(period_mins).saturating_mul(60).max(1);
+    let cur = u32::try_from((now_sec as u64) / period_secs).unwrap_or(u32::MAX);
+    decay_heat(heat, heat_period, cur, loss_pct)
+}
+
+/// Decay `heat` to `now_sec` and add one uncached access (`HEAT_ONE`).
+pub fn bump_heat(
+    heat: u32,
+    heat_period: u32,
+    now_sec: i64,
+    period_mins: u32,
+    loss_pct: u8,
+) -> Option<(u32, u32)> {
+    if period_mins == 0 || now_sec < 0 {
+        return None;
+    }
+    let period_secs = u64::from(period_mins).saturating_mul(60).max(1);
+    let cur = u32::try_from((now_sec as u64) / period_secs).unwrap_or(u32::MAX);
+    let decayed = decay_heat(heat, heat_period, cur, loss_pct);
+    Some((decayed.saturating_add(HEAT_ONE), cur))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -84,6 +174,7 @@ pub enum Attr {
     PoolName,
     FilesetName,
     Nlink,
+    FileHeat,
     CurrentTimestamp,
 }
 
@@ -141,6 +232,7 @@ pub struct Attrs<'a> {
     pub pool: Option<&'a [u8]>,
     pub fileset: Option<&'a [u8]>,
     pub nlink: Option<u32>,
+    pub file_heat: Option<u64>,
     pub now: i64,
 }
 
@@ -185,6 +277,30 @@ impl Expr {
             _ => 0,
         }
     }
+
+    /// Whether this expression references `NAME` or `PATH_NAME`.
+    pub fn uses_name_or_path(&self) -> bool {
+        match self {
+            Expr::Attr(Attr::Name | Attr::PathName) => true,
+            Expr::Int(_) | Expr::Str(_) | Expr::Attr(_) => false,
+            Expr::Call(_, e) | Expr::Not(e) | Expr::Neg(e) => e.uses_name_or_path(),
+            Expr::Bin(_, l, r) | Expr::Like(l, r, _) | Expr::And(l, r) | Expr::Or(l, r) => {
+                l.uses_name_or_path() || r.uses_name_or_path()
+            }
+        }
+    }
+
+    /// Whether this expression references `FILESET_NAME`.
+    pub fn uses_fileset(&self) -> bool {
+        match self {
+            Expr::Attr(Attr::FilesetName) => true,
+            Expr::Int(_) | Expr::Str(_) | Expr::Attr(_) => false,
+            Expr::Call(_, e) | Expr::Not(e) | Expr::Neg(e) => e.uses_fileset(),
+            Expr::Bin(_, l, r) | Expr::Like(l, r, _) | Expr::And(l, r) | Expr::Or(l, r) => {
+                l.uses_fileset() || r.uses_fileset()
+            }
+        }
+    }
 }
 
 fn opt_int<T: Into<i64>>(v: Option<T>) -> Val {
@@ -217,6 +333,7 @@ fn attr(x: Attr, a: &Attrs<'_>) -> Val {
         Attr::PoolName => opt_str(a.pool),
         Attr::FilesetName => opt_str(a.fileset),
         Attr::Nlink => opt_int(a.nlink),
+        Attr::FileHeat => opt_u64(a.file_heat),
         Attr::CurrentTimestamp => Val::Int(a.now),
     }
 }
@@ -288,21 +405,54 @@ fn like(s: &[u8], p: &[u8]) -> bool {
         .is_some_and(|rest| rest.iter().all(|c| *c == b'%'))
 }
 
+impl Rule {
+    /// Whether `a` satisfies both `FOR FILESET(...)` and `WHERE ...`.
+    pub fn matches_attr(&self, a: &Attrs<'_>) -> bool {
+        if !self.filesets.is_empty() {
+            let Some(fs) = a.fileset else {
+                return false;
+            };
+            if !self.filesets.iter().any(|w| w.as_bytes() == fs) {
+                return false;
+            }
+        }
+        self.cond.as_ref().is_none_or(|c| c.truth(a))
+    }
+}
+
 impl Policy {
-    /// The pool of the first matching `SET POOL` rule.
+    /// The pool of the first matching `SET POOL` rule (ignoring pool occupancy).
     pub fn place(&self, a: &Attrs<'_>) -> Option<&str> {
         self.placement(a).map(|(p, _)| p)
     }
 
     /// The pool and copies (`REPLICATE`) of the first matching `SET POOL`
-    /// rule.
+    /// rule (ignoring pool occupancy).
     pub fn placement(&self, a: &Attrs<'_>) -> Option<(&str, Option<u8>)> {
-        self.rules.iter().find_map(|r| match &r.action {
-            Action::SetPool(p) if r.cond.as_ref().is_none_or(|c| c.truth(a)) => {
-                Some((p.as_str(), r.replicate))
+        self.placement_with(a, |_, _| true)
+            .map(|p| (p.pool, p.replicate))
+    }
+
+    /// Evaluate `SET POOL` rules in order, calling `can_place(pool, limit)` to
+    /// skip pools at or above their `LIMIT` or without ready space (§17.2).
+    pub fn placement_with(
+        &self,
+        a: &Attrs<'_>,
+        mut can_place: impl FnMut(&str, Option<u8>) -> bool,
+    ) -> Option<Placement<'_>> {
+        for r in &self.rules {
+            if let Action::SetPool(p) = &r.action
+                && r.matches_attr(a)
+                && can_place(p.as_str(), r.limit)
+            {
+                return Some(Placement {
+                    pool: p.as_str(),
+                    replicate: r.replicate,
+                    fast_tier_range: r.fast_tier_range,
+                });
             }
-            _ => None,
-        })
+        }
+        None
     }
 
     /// Whether the policy has placement rules.
@@ -310,6 +460,86 @@ impl Policy {
         self.rules
             .iter()
             .any(|r| matches!(r.action, Action::SetPool(_)))
+    }
+
+    /// Whether any `SET POOL` rule filters by `FOR FILESET` or `FILESET_NAME`.
+    pub fn places_with_fileset(&self) -> bool {
+        self.rules.iter().any(|r| {
+            matches!(r.action, Action::SetPool(_))
+                && (!r.filesets.is_empty() || r.cond.as_ref().is_some_and(Expr::uses_fileset))
+        })
+    }
+
+    /// Members of group pool `name`, if defined by a `GROUP POOL` rule.
+    pub fn group_of(&self, name: &str) -> Option<&[GroupMember]> {
+        self.rules.iter().find_map(|r| match &r.action {
+            Action::GroupPool { group, members } if group == name => Some(members.as_slice()),
+            _ => None,
+        })
+    }
+
+    /// Whether running non-placement rules needs directory paths (`LIST`,
+    /// `DELETE`, or any rule referencing `NAME` or `PATH_NAME`).
+    pub fn scan_needs_paths(&self) -> bool {
+        self.rules.iter().any(|r| match &r.action {
+            Action::SetPool(_) | Action::GroupPool { .. } => false,
+            Action::List(_) | Action::Delete { .. } => true,
+            Action::Migrate { weight, .. } => {
+                r.cond.as_ref().is_some_and(Expr::uses_name_or_path)
+                    || weight.as_ref().is_some_and(Expr::uses_name_or_path)
+            }
+            Action::Exclude { .. } => r.cond.as_ref().is_some_and(Expr::uses_name_or_path),
+        })
+    }
+
+    /// Check that every pool or group pool named in `rules` is known (`known`
+    /// returns true for real pools of the file system), and no group pool
+    /// shadows a real pool or is empty. Returns the first unknown pool name.
+    pub fn unknown_pool(&self, mut is_real_pool: impl FnMut(&str) -> bool) -> Option<&str> {
+        for r in &self.rules {
+            if let Action::GroupPool { group, members } = &r.action {
+                if is_real_pool(group) {
+                    return Some(group.as_str());
+                }
+                for m in members {
+                    if !is_real_pool(&m.pool) {
+                        return Some(m.pool.as_str());
+                    }
+                }
+            }
+        }
+        let is_pool_or_group = |name: &str, me: &Self, real: &mut dyn FnMut(&str) -> bool| {
+            real(name) || me.group_of(name).is_some()
+        };
+        for r in &self.rules {
+            match &r.action {
+                Action::SetPool(p) => {
+                    if !is_real_pool(p) {
+                        return Some(p.as_str());
+                    }
+                }
+                Action::GroupPool { .. } => {}
+                Action::Migrate { from, to, .. } => {
+                    if let Some(f) = from
+                        && !is_pool_or_group(f, self, &mut is_real_pool)
+                    {
+                        return Some(f.as_str());
+                    }
+                    if !is_pool_or_group(to, self, &mut is_real_pool) {
+                        return Some(to.as_str());
+                    }
+                }
+                Action::Exclude { from } | Action::Delete { from } => {
+                    if let Some(f) = from
+                        && !is_pool_or_group(f, self, &mut is_real_pool)
+                    {
+                        return Some(f.as_str());
+                    }
+                }
+                Action::List(_) => {}
+            }
+        }
+        None
     }
 }
 
@@ -507,72 +737,142 @@ impl Parser {
         self.word("RULE")?;
         let name = self.string()?;
         let mut replicate = None;
+        let mut limit = None;
+        let mut fast_tier_range = None;
+        let mut filesets = Vec::new();
         let action = if self.eat_word("SET") {
             self.word("POOL")?;
             let p = self.string()?;
-            if self.eat_word("REPLICATE") {
-                self.sym("(")?;
-                replicate = Some(match self.next() {
-                    Some(Tok::Int(i)) if (1..=3).contains(&i) => i as u8,
-                    _ => {
-                        self.pos -= 1;
-                        return self.fail("REPLICATE takes 1, 2 or 3");
-                    }
-                });
-                self.sym(")")?;
+            loop {
+                if self.eat_word("LIMIT") && limit.is_none() {
+                    self.sym("(")?;
+                    limit = Some(self.percent()?);
+                    self.sym(")")?;
+                } else if self.eat_word("REPLICATE") && replicate.is_none() {
+                    replicate = Some(self.replicate_arg()?);
+                } else if self.eat_word("FAST_TIER_RANGE") && fast_tier_range.is_none() {
+                    fast_tier_range = Some(self.size_arg()?);
+                } else if self.eat_word("FOR") && filesets.is_empty() {
+                    filesets = self.for_filesets()?;
+                } else {
+                    break;
+                }
             }
             Action::SetPool(p)
-        } else if self.eat_word("MIGRATE") {
-            let from = if self.eat_word("FROM") {
-                self.word("POOL")?;
-                Some(self.string()?)
-            } else {
-                None
-            };
-            let threshold = if self.eat_word("THRESHOLD") {
-                self.sym("(")?;
-                let hi = self.percent()?;
-                self.sym(",")?;
-                let lo = self.percent()?;
-                self.sym(")")?;
-                if lo > hi {
-                    return self.fail("THRESHOLD low above high");
-                }
-                Some((hi, lo))
-            } else {
-                None
-            };
-            self.word("TO")?;
+        } else if self.eat_word("GROUP") {
             self.word("POOL")?;
-            let to = self.string()?;
-            let weight = if self.eat_word("WEIGHT") {
-                self.sym("(")?;
-                let w = self.expr()?;
-                self.sym(")")?;
-                Some(w)
-            } else {
-                None
+            let group = self.string()?;
+            if group.is_empty() {
+                return self.fail("empty group pool name");
+            }
+            self.word("IS")?;
+            let mut members = Vec::new();
+            loop {
+                let pool = self.string()?;
+                let mlim = if self.eat_word("LIMIT") {
+                    self.sym("(")?;
+                    let l = self.percent()?;
+                    self.sym(")")?;
+                    l
+                } else {
+                    99
+                };
+                if members.iter().any(|m: &GroupMember| m.pool == pool) {
+                    return self.fail("duplicate pool in GROUP POOL");
+                }
+                members.push(GroupMember { pool, limit: mlim });
+                if !self.eat_word("THEN") {
+                    break;
+                }
+            }
+            Action::GroupPool { group, members }
+        } else if self.eat_word("MIGRATE") {
+            let mut from = None;
+            let mut to = None;
+            let mut mlimit = None;
+            let mut threshold = None;
+            let mut weight = None;
+            loop {
+                if self.eat_word("FROM") && from.is_none() {
+                    self.word("POOL")?;
+                    from = Some(self.string()?);
+                } else if self.eat_word("THRESHOLD") && threshold.is_none() {
+                    self.sym("(")?;
+                    let hi = self.percent()?;
+                    self.sym(",")?;
+                    let lo = self.percent()?;
+                    self.sym(")")?;
+                    if lo > hi {
+                        return self.fail("THRESHOLD low above high");
+                    }
+                    threshold = Some((hi, lo));
+                } else if self.eat_word("TO") && to.is_none() {
+                    self.word("POOL")?;
+                    to = Some(self.string()?);
+                } else if self.eat_word("LIMIT") && mlimit.is_none() {
+                    self.sym("(")?;
+                    mlimit = Some(self.percent()?);
+                    self.sym(")")?;
+                } else if self.eat_word("WEIGHT") && weight.is_none() {
+                    self.sym("(")?;
+                    weight = Some(self.expr()?);
+                    self.sym(")")?;
+                } else if self.eat_word("REPLICATE") && replicate.is_none() {
+                    replicate = Some(self.replicate_arg()?);
+                } else if self.eat_word("FAST_TIER_RANGE") && fast_tier_range.is_none() {
+                    fast_tier_range = Some(self.size_arg()?);
+                } else if self.eat_word("FOR") && filesets.is_empty() {
+                    filesets = self.for_filesets()?;
+                } else {
+                    break;
+                }
+            }
+            let Some(to) = to else {
+                return self.fail("TO");
             };
             Action::Migrate {
                 from,
                 to,
+                limit: mlimit,
                 threshold,
                 weight,
             }
+        } else if self.eat_word("EXCLUDE") {
+            let mut from = None;
+            loop {
+                if self.eat_word("FROM") && from.is_none() {
+                    self.word("POOL")?;
+                    from = Some(self.string()?);
+                } else if self.eat_word("FOR") && filesets.is_empty() {
+                    filesets = self.for_filesets()?;
+                } else {
+                    break;
+                }
+            }
+            Action::Exclude { from }
         } else if self.eat_word("DELETE") {
-            let from = if self.eat_word("FROM") {
-                self.word("POOL")?;
-                Some(self.string()?)
-            } else {
-                None
-            };
+            let mut from = None;
+            loop {
+                if self.eat_word("FROM") && from.is_none() {
+                    self.word("POOL")?;
+                    from = Some(self.string()?);
+                } else if self.eat_word("FOR") && filesets.is_empty() {
+                    filesets = self.for_filesets()?;
+                } else {
+                    break;
+                }
+            }
             Action::Delete { from }
         } else if self.eat_word("LIST") {
-            Action::List(self.string()?)
+            let list = self.string()?;
+            if self.eat_word("FOR") {
+                filesets = self.for_filesets()?;
+            }
+            Action::List(list)
         } else {
-            return self.fail("expected SET POOL, MIGRATE, DELETE or LIST");
+            return self.fail("expected SET POOL, GROUP POOL, MIGRATE, EXCLUDE, DELETE or LIST");
         };
-        let cond = if self.eat_word("WHERE") {
+        let cond = if !matches!(action, Action::GroupPool { .. }) && self.eat_word("WHERE") {
             Some(self.expr()?)
         } else {
             None
@@ -583,7 +883,47 @@ impl Parser {
             action,
             cond,
             replicate,
+            limit,
+            fast_tier_range,
+            filesets,
         })
+    }
+
+    fn replicate_arg(&mut self) -> R<u8> {
+        self.sym("(")?;
+        let n = match self.next() {
+            Some(Tok::Int(i)) if (1..=3).contains(&i) => i as u8,
+            _ => {
+                self.pos -= 1;
+                return self.fail("REPLICATE takes 1, 2 or 3");
+            }
+        };
+        self.sym(")")?;
+        Ok(n)
+    }
+
+    fn size_arg(&mut self) -> R<u64> {
+        self.sym("(")?;
+        let e = self.primary()?;
+        self.sym(")")?;
+        match e {
+            Expr::Int(i) if i >= 0 => Ok(i as u64),
+            _ => self.fail("FAST_TIER_RANGE takes a non-negative byte size"),
+        }
+    }
+
+    fn for_filesets(&mut self) -> R<Vec<String>> {
+        self.word("FILESET")?;
+        self.sym("(")?;
+        let mut out = Vec::new();
+        loop {
+            out.push(self.string()?);
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        self.sym(")")?;
+        Ok(out)
     }
 
     fn percent(&mut self) -> R<u8> {
@@ -760,6 +1100,7 @@ impl Parser {
                         "POOL_NAME" => Attr::PoolName,
                         "FILESET_NAME" => Attr::FilesetName,
                         "NLINK" => Attr::Nlink,
+                        "FILE_HEAT" => Attr::FileHeat,
                         "CURRENT_TIMESTAMP" => Attr::CurrentTimestamp,
                         _ => {
                             self.pos -= 1;
@@ -800,6 +1141,16 @@ pub fn parse(text: &[u8]) -> Result<Policy, PolicyError> {
             return p.fail("too many rules");
         }
         let r = p.rule()?;
+        if let Action::GroupPool { group, .. } = &r.action
+            && rules
+                .iter()
+                .any(|x| matches!(&x.action, Action::GroupPool { group: g, .. } if g == group))
+        {
+            return Err(PolicyError {
+                at: p.at(),
+                msg: "duplicate group pool name",
+            });
+        }
         if rules.iter().any(|x| x.name == r.name) {
             return Err(PolicyError {
                 at: p.at(),
@@ -852,6 +1203,7 @@ mod tests {
             to,
             threshold,
             weight,
+            ..
         } = &p.rules[2].action
         else {
             panic!()
@@ -914,5 +1266,83 @@ mod tests {
         assert!(parse(deep.as_bytes()).is_err());
         let wide = alloc::format!("RULE 'a' LIST 'x' WHERE 1{}", " + 1".repeat(300));
         assert_eq!(parse(wide.as_bytes()).unwrap_err().msg, "rule too complex");
+    }
+
+    #[test]
+    fn limit_fallthrough_group_pool_and_file_heat() {
+        let pol = parse(
+            b"
+            RULE 'hot' SET POOL 'fast' LIMIT(80) FAST_TIER_RANGE(64 MiB) FOR FILESET('work')
+            RULE 'spill' SET POOL 'slow' FAST_TIER_RANGE(16 MiB)
+            RULE 'pin' EXCLUDE WHERE NAME LIKE '%.pin'
+            RULE 'grp' GROUP POOL 'tiers' IS 'fast' LIMIT(75) THEN 'slow' LIMIT(95)
+            RULE 'repack' MIGRATE FROM POOL 'tiers' TO POOL 'tiers' WEIGHT(FILE_HEAT)
+            ",
+        )
+        .unwrap();
+        let mut a = file("run.bin", 1000);
+        a.fileset = Some(b"work");
+        // Below limit: lands in 'fast' with 64 MiB fast range.
+        let p1 = pol.placement_with(&a, |pool, lim| match (pool, lim) {
+            ("fast", Some(l)) => 70 < l,
+            _ => true,
+        });
+        assert_eq!(
+            p1,
+            Some(Placement {
+                pool: "fast",
+                replicate: None,
+                fast_tier_range: Some(64 << 20),
+            })
+        );
+        // At or above limit (80%): falls through to 'spill' ('slow').
+        let p2 = pol.placement_with(&a, |pool, lim| match (pool, lim) {
+            ("fast", Some(l)) => 80 < l,
+            _ => true,
+        });
+        assert_eq!(
+            p2,
+            Some(Placement {
+                pool: "slow",
+                replicate: None,
+                fast_tier_range: Some(16 << 20),
+            })
+        );
+        // Different fileset skips 'hot' as well.
+        a.fileset = Some(b"other");
+        let p3 = pol.placement_with(&a, |_, _| true);
+        assert_eq!(p3.unwrap().pool, "slow");
+
+        // Group pool lookup & pool validation.
+        let grp = pol.group_of("tiers").unwrap();
+        assert_eq!(grp.len(), 2);
+        assert_eq!((grp[0].pool.as_str(), grp[0].limit), ("fast", 75));
+        assert_eq!((grp[1].pool.as_str(), grp[1].limit), ("slow", 95));
+        assert_eq!(
+            pol.unknown_pool(|p| matches!(p, "system" | "fast" | "slow")),
+            None
+        );
+        assert_eq!(
+            pol.unknown_pool(|p| matches!(p, "system" | "fast")),
+            Some("slow")
+        );
+        // `EXCLUDE WHERE NAME LIKE ...` uses NAME -> scan_needs_paths is true;
+        // without it, pure FILE_HEAT repack needs no directory walk.
+        assert!(pol.scan_needs_paths());
+        let pure_repack = parse(
+            b"RULE 'grp' GROUP POOL 'tiers' IS 'fast' LIMIT(75) THEN 'slow'
+              RULE 'repack' MIGRATE FROM POOL 'tiers' TO POOL 'tiers' WEIGHT(FILE_HEAT) WHERE FILE_SIZE > 1 MiB",
+        )
+        .unwrap();
+        assert!(!pure_repack.scan_needs_paths());
+
+        // FILE_HEAT bump and exponential decay.
+        let (h0, per0) = bump_heat(0, 0, 3600, 60, 10).unwrap();
+        assert_eq!((h0, per0), (HEAT_ONE, 1));
+        // After 1 period at 10% loss: 65536 * 0.9 = 58982.
+        let h1 = effective_heat(h0, per0, 7200, 60, 10);
+        assert!((58981..=58983).contains(&h1), "h1={h1}");
+        // After many periods, decays cleanly to 0 without overflow.
+        assert_eq!(decay_heat(h0, 1, 100_000, 10), 0);
     }
 }

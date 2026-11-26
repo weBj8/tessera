@@ -5829,3 +5829,500 @@ fn inodes_made_for_other_nodes_keep_to_their_own_regions_and_units() {
         assert_eq!(units, 20u64.div_ceil(per_unit));
     }
 }
+
+#[test]
+fn hybrid_pool_limit_meta_reserve_and_fileset_placement() {
+    use tess_core::fs::bmap::Create;
+    let mut d = Disks::new(&[32 * MB, 32 * MB, 128 * MB]);
+    let id = d.mkfs_pools(1, &[0, 1, 2], 2);
+    let mut fs = d.mount(id, 0);
+    let bs = fs.block_size() as usize;
+
+    let work_dir = create(&mut fs, &mut d, ROOT, "work", mode::S_IFDIR | 0o755).unwrap();
+    drive(&mut fs, &mut d, |x| {
+        x.fileset_create(b"work", work_dir, now())
+    })
+    .unwrap();
+
+    let pol = tess_core::policy::parse(
+        b"
+        RULE 'hot' SET POOL 'pool1' LIMIT(50) FOR FILESET('work')
+        RULE 'spill' SET POOL 'pool2'
+        ",
+    )
+    .unwrap();
+    fs.set_policy(pol);
+
+    // Outside 'work' fileset -> falls through 'hot' to 'pool2'.
+    let root_f = create(&mut fs, &mut d, ROOT, "outside.dat", mode::S_IFREG | 0o644).unwrap();
+    assert_eq!(drive(&mut fs, &mut d, |x| x.pool_of(root_f)).unwrap(), 2);
+
+    // Inside 'work' while pool1 is empty -> lands in 'pool1'.
+    let f1 = create(&mut fs, &mut d, work_dir, "f1.dat", mode::S_IFREG | 0o644).unwrap();
+    assert_eq!(drive(&mut fs, &mut d, |x| x.pool_of(f1)).unwrap(), 1);
+
+    // Fill >50% of pool1 (32 MiB = 512 blocks, write 300 blocks = ~59%).
+    for b in 0..300u64 {
+        let (l, alt, _) = drive(&mut fs, &mut d, |x| x.map_copies(f1, b, Create::Whole))
+            .unwrap()
+            .unwrap();
+        d.exec(IoReq::Write {
+            loc: l,
+            data: vec![0x11; bs],
+            alt,
+        });
+        drive(&mut fs, &mut d, |x| x.written(f1, b)).unwrap();
+    }
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    assert!(fs.pool_occupancy_pct(1).unwrap() >= 50);
+
+    // Next file in 'work' spills automatically to 'pool2' because pool1 >= LIMIT(50).
+    let f2 = create(&mut fs, &mut d, work_dir, "f2.dat", mode::S_IFREG | 0o644).unwrap();
+    assert_eq!(drive(&mut fs, &mut d, |x| x.pool_of(f2)).unwrap(), 2);
+
+    // Force a file into pool 0 ('system', dataAndMetadata) and write until NoSpace:
+    // pool 0's metadata reserve keeps metadata allocations working for pool2!
+    let sys_pol = tess_core::policy::parse(b"RULE 'sys' SET POOL 'system'").unwrap();
+    fs.set_policy(sys_pol);
+    let sf = create(&mut fs, &mut d, ROOT, "sysfill", mode::S_IFREG | 0o644).unwrap();
+    assert_eq!(drive(&mut fs, &mut d, |x| x.pool_of(sf)).unwrap(), 0);
+    let mut sb = 0u64;
+    loop {
+        match drive(&mut fs, &mut d, |x| x.map_copies(sf, sb, Create::Whole)) {
+            Ok(Some((l, alt, _))) => {
+                d.exec(IoReq::Write {
+                    loc: l,
+                    data: vec![0x22; bs],
+                    alt,
+                });
+                drive(&mut fs, &mut d, |x| x.written(sf, sb)).unwrap();
+                sb += 1;
+            }
+            Err(FsError::NoSpace) => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(sb > 100);
+    assert!(fs.take_data_nospace());
+    assert!(!fs.take_data_nospace());
+
+    // Even with pool 0 data full, creating files and allocating indirect blocks in pool2 succeeds!
+    let slow_pol = tess_core::policy::parse(b"RULE 'slow' SET POOL 'pool2'").unwrap();
+    fs.set_policy(slow_pol);
+    let ok_f = create(
+        &mut fs,
+        &mut d,
+        work_dir,
+        "after_sys_full.dat",
+        mode::S_IFREG | 0o644,
+    )
+    .unwrap();
+    for b in 0..8u64 {
+        let (loc, _) = drive(&mut fs, &mut d, |x| x.map(ok_f, b * 2000, true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(tess_core::fs::split_disk(loc.disk).0, 3);
+    }
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.problems.is_empty(), "{:?}", rep.problems);
+}
+
+#[test]
+fn fast_tier_range_overflow_iscan_and_file_heat() {
+    use tess_core::fs::bmap::Create;
+    let mut d = Disks::new(&[64 * MB, 24 * MB, 128 * MB]);
+    let mut p = MkfsParams::new([0x6b; 16], b"tiered", [4; 16], 1, 1_000_000_000);
+    p.pools = vec![
+        tess_core::fs::mkfs::PoolSpec {
+            name: b"system".to_vec(),
+        },
+        tess_core::fs::mkfs::PoolSpec {
+            name: b"fast".to_vec(),
+        },
+        tess_core::fs::mkfs::PoolSpec {
+            name: b"slow".to_vec(),
+        },
+    ];
+    p.default_pool = 2;
+    p.fast_tier_pool = Some(1);
+    let disks: Vec<MkfsDisk> = d
+        .labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let mut md = MkfsDisk::new(*l, i as u32 + 1);
+            md.pool = i as u16;
+            if i != 0 {
+                md.usage = tess_format::desc::DiskUsage::DataOnly;
+            }
+            md
+        })
+        .collect();
+    for r in mkfs(&p, &disks).unwrap() {
+        assert!(d.exec(r).is_none());
+    }
+    let mut fs = d.mount(p.fs_id, 0);
+    assert!(fs.has_tiering());
+    let bs = fs.block_size() as usize;
+
+    let pol = tess_core::policy::parse(
+        b"RULE 'stream' SET POOL 'slow' FAST_TIER_RANGE(512 KiB) WHERE NAME LIKE '%.bin'",
+    )
+    .unwrap();
+    fs.set_policy(pol);
+
+    // 512 KiB / 64 KiB = 8 blocks in fast (disk 2), blocks >= 8 in slow (disk 3).
+    let s1 = create(&mut fs, &mut d, ROOT, "s1.bin", mode::S_IFREG | 0o644).unwrap();
+    let (pool, _, fb, ill, _) = drive(&mut fs, &mut d, |x| x.file_tier_info(s1, 3600)).unwrap();
+    assert_eq!((pool, fb, ill), (2, 8, false));
+    for b in 0..16u64 {
+        let (loc, _) = drive(&mut fs, &mut d, |x| x.map(s1, b, true))
+            .unwrap()
+            .unwrap();
+        let disk = tess_core::fs::split_disk(loc.disk).0;
+        assert_eq!(disk, if b < 8 { 2 } else { 3 }, "block {b} on disk {disk}");
+        d.exec(IoReq::Write {
+            loc,
+            data: vec![b as u8 + 10; bs],
+            alt: tess_core::fs::cache::Alts::NONE,
+        });
+    }
+
+    // Fill the remaining blocks of fast (pool 1) completely.
+    let fill_pol = tess_core::policy::parse(b"RULE 'f' SET POOL 'fast'").unwrap();
+    fs.set_policy(fill_pol);
+    let filler = create(&mut fs, &mut d, ROOT, "filler", mode::S_IFREG | 0o644).unwrap();
+    let mut fb_idx = 0u64;
+    while let Ok(Some((l, alt, _))) = drive(&mut fs, &mut d, |x| {
+        x.map_copies(filler, fb_idx, Create::Whole)
+    }) {
+        d.exec(IoReq::Write {
+            loc: l,
+            data: vec![0x55; bs],
+            alt,
+        });
+        drive(&mut fs, &mut d, |x| x.written(filler, fb_idx)).unwrap();
+        fb_idx += 1;
+    }
+    drive(&mut fs, &mut d, |x| {
+        x.sync()?;
+        x.checkpoint()
+    })
+    .unwrap();
+
+    // Reinstall stream rule: fast is full, so blocks 0..8 of s2.bin spill seamlessly
+    // to slow (disk 3) with ILL_PLACED set instead of failing with NoSpace!
+    let pol = tess_core::policy::parse(
+        b"RULE 'stream' SET POOL 'slow' FAST_TIER_RANGE(512 KiB) WHERE NAME LIKE '%.bin'",
+    )
+    .unwrap();
+    fs.set_policy(pol);
+    let s2 = create(&mut fs, &mut d, ROOT, "s2.bin", mode::S_IFREG | 0o644).unwrap();
+    for b in 0..12u64 {
+        let (loc, _) = drive(&mut fs, &mut d, |x| x.map(s2, b, true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(tess_core::fs::split_disk(loc.disk).0, 3);
+        d.exec(IoReq::Write {
+            loc,
+            data: vec![b as u8 + 50; bs],
+            alt: tess_core::fs::cache::Alts::NONE,
+        });
+    }
+    let (_, _, _, ill_before, _) = drive(&mut fs, &mut d, |x| x.file_tier_info(s2, 3600)).unwrap();
+    assert!(
+        ill_before,
+        "s2 should be marked ILL_PLACED after fast-tier spill"
+    );
+
+    // Free the filler file on fast, then migrate s2 -> blocks 0..8 move to fast (disk 2),
+    // blocks 8..12 remain on slow (disk 3), and ILL_PLACED clears!
+    drive(&mut fs, &mut d, |x| x.unlink(ROOT, b"filler", false, now())).unwrap();
+    drive(&mut fs, &mut d, |x| x.free_inode(filler)).unwrap();
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+
+    let mut cur = Some(0u64);
+    while let Some(f) = cur {
+        let (moved, next) = drive(&mut fs, &mut d, |x| x.migrate_alloc(s2, f, 16, 2)).unwrap();
+        for m in &moved {
+            let data = d.read(m.from, bs);
+            d.exec(IoReq::Write {
+                loc: m.to,
+                data,
+                alt: tess_core::fs::cache::Alts::NONE,
+            });
+        }
+        drive(&mut fs, &mut d, |x| x.migrate_switch(s2, 2, &moved)).unwrap();
+        cur = next;
+    }
+    let (_, _, _, ill_after, _) = drive(&mut fs, &mut d, |x| x.file_tier_info(s2, 3600)).unwrap();
+    assert!(
+        !ill_after,
+        "ILL_PLACED cleared once blocks 0..8 moved to fast"
+    );
+    for b in 0..12u64 {
+        let (loc, _) = drive(&mut fs, &mut d, |x| x.map(s2, b, false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tess_core::fs::split_disk(loc.disk).0,
+            if b < 8 { 2 } else { 3 }
+        );
+        assert_eq!(d.read(loc, bs), vec![b as u8 + 50; bs]);
+    }
+
+    // FILE_HEAT bump and ISCAN verification.
+    fs.set_file_heat(60, 10);
+    let t1 = Ts { sec: 3600, nsec: 0 };
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            s2,
+            SetAttr {
+                atime: Some(t1),
+                bump_heat: true,
+                ..SetAttr::default()
+            },
+            t1,
+        )
+    })
+    .unwrap();
+    let mut scanned = Vec::new();
+    let mut from_ino = 0u64;
+    loop {
+        let (batch, next_ino, done) =
+            drive(&mut fs, &mut d, |x| x.iscan_step(from_ino, 16, 7200)).unwrap();
+        scanned.extend(batch);
+        if done {
+            break;
+        }
+        from_ino = next_ino;
+    }
+    assert_eq!(scanned.len(), 2);
+    let e2 = scanned.iter().find(|e| e.ino == s2).unwrap();
+    assert_eq!(e2.pool, 2);
+    assert_eq!(e2.fast_blocks, 8);
+    assert!(!e2.ill_placed);
+    assert_eq!(e2.fileset.0, b"root");
+    assert!(
+        (58981..=58983).contains(&e2.heat),
+        "decayed heat={}",
+        e2.heat
+    );
+
+    drive(&mut fs, &mut d, |x| x.check_generation(s2, e2.generation)).unwrap();
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x
+            .check_generation(s2, e2.generation + 1))
+        .unwrap_err(),
+        FsError::Stale
+    );
+
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.problems.is_empty(), "{:?}", rep.problems);
+}
+
+#[test]
+fn inode_segment_manager_and_single_block_ifile_growth_when_pool0_full() {
+    use tess_core::fs::bmap::Create;
+    use tess_format::inomap::INOS_PER_REGION;
+
+    // 3 log slots, pool 0 ('system', 32 MiB) + pool 1 ('pool1', 128 MiB, default).
+    let mut d = Disks::new(&[32 * MB, 128 * MB]);
+    let mut p = MkfsParams::new([0x7c; 16], b"ismtest", [5; 16], 3, 1_000_000_000);
+    p.journal_bytes = 2 * MB;
+    p.pools = vec![
+        tess_core::fs::mkfs::PoolSpec {
+            name: b"system".to_vec(),
+        },
+        tess_core::fs::mkfs::PoolSpec {
+            name: b"pool1".to_vec(),
+        },
+    ];
+    p.default_pool = 1;
+    let mdisks = vec![
+        MkfsDisk::new(d.labels[0], 1),
+        MkfsDisk {
+            pool: 1,
+            usage: tess_format::desc::DiskUsage::DataOnly,
+            ..MkfsDisk::new(d.labels[1], 2)
+        },
+    ];
+    for r in mkfs(&p, &mdisks).unwrap() {
+        assert!(d.exec(r).is_none());
+    }
+    let to_mount = |dk: &Disks| -> Vec<MountDisk> {
+        dk.labels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| MountDisk {
+                index: i as u32 + 1,
+                nsd_id: l.nsd_id,
+                data_start: l.data_start,
+            })
+            .collect()
+    };
+    let mut fs = Fs::new(p.fs_id, 0, 0, 3, to_mount(&d), 64 * MB as usize);
+    drive(&mut fs, &mut d, |x| x.mount(now())).unwrap();
+    let bs = fs.block_size() as usize;
+
+    // Slot 0 creates 1 file first -> grows INODE_FILE in region 0 by 64 blocks (4,096 inodes).
+    let seed_f = create(&mut fs, &mut d, ROOT, "seed", mode::S_IFREG | 0o644).unwrap();
+    assert!(seed_f < u64::from(INOS_PER_REGION));
+
+    // Fill pool 0 data all the way to NoSpace (leaving only pool0_meta_reserve = 64..128 blocks,
+    // which is smaller than RESERVE_BLOCKS + IFILE_GROW = 128 blocks!).
+    let sys_pol = tess_core::policy::parse(b"RULE 'sys' SET POOL 'system'").unwrap();
+    fs.set_policy(sys_pol);
+    let sf = create(&mut fs, &mut d, ROOT, "sysfill", mode::S_IFREG | 0o644).unwrap();
+    let mut sb = 0u64;
+    loop {
+        match drive(&mut fs, &mut d, |x| x.map_copies(sf, sb, Create::Whole)) {
+            Ok(Some((l, alt, _))) => {
+                d.exec(IoReq::Write {
+                    loc: l,
+                    data: vec![0x33; bs],
+                    alt,
+                });
+                drive(&mut fs, &mut d, |x| x.written(sf, sb)).unwrap();
+                sb += 1;
+            }
+            Err(FsError::NoSpace) => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+
+    // Switch placement to pool 1.
+    let slow_pol = tess_core::policy::parse(b"RULE 'p1' SET POOL 'pool1'").unwrap();
+    fs.set_policy(slow_pol);
+
+    // 1. Inode Segment Manager reuse: creating for slot 1 and slot 2 (whose own regions 1 and 2
+    // have NO mapped INODE_FILE blocks) reuses free preallocated inodes in region 0's mapped
+    // INODE_FILE blocks with ZERO new metadata blocks!
+    let free_before = fs.statfs().unwrap().free_blocks;
+    for slot in [1u16, 2u16] {
+        let a = drive(&mut fs, &mut d, |x| {
+            x.create(
+                ROOT,
+                format!("slot_{slot}_reused").as_bytes(),
+                NewInode {
+                    mode: mode::S_IFREG | 0o644,
+                    for_slot: Some(slot),
+                    ..NewInode::default()
+                },
+                now(),
+            )
+        })
+        .unwrap();
+        assert!(
+            a.ino < u64::from(INOS_PER_REGION),
+            "reused mapped segment in region 0, got ino={}",
+            a.ino
+        );
+    }
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    assert_eq!(
+        fs.statfs().unwrap().free_blocks,
+        free_before,
+        "reusing mapped INODE_FILE blocks and existing dir block allocated 0 physical blocks"
+    );
+
+    // 2. Now test a fresh small FS where NO user INODE_FILE block is mapped yet when pool 0
+    // is filled to NoSpace (because sysfill's inode itself was created before filling, and
+    // we fill all remaining 63 slots of that single mapped INODE_FILE block, forcing slot 2
+    // to grow INODE_FILE in region 2 with < 64 metadata blocks left above RESERVE_BLOCKS!).
+    let mut d2 = Disks::new(&[24 * MB, 64 * MB]);
+    let mdisks2 = vec![
+        MkfsDisk::new(d2.labels[0], 1),
+        MkfsDisk {
+            pool: 1,
+            usage: tess_format::desc::DiskUsage::DataOnly,
+            ..MkfsDisk::new(d2.labels[1], 2)
+        },
+    ];
+    for r in mkfs(&p, &mdisks2).unwrap() {
+        assert!(d2.exec(r).is_none());
+    }
+    let mut fs2 = Fs::new(p.fs_id, 0, 0, 3, to_mount(&d2), 64 * MB as usize);
+    drive(&mut fs2, &mut d2, |x| x.mount(now())).unwrap();
+    fs2.set_policy(tess_core::policy::parse(b"RULE 'sys' SET POOL 'system'").unwrap());
+    let sf2 = create(&mut fs2, &mut d2, ROOT, "sysfill2", mode::S_IFREG | 0o644).unwrap();
+    let mut sb2 = 0u64;
+    while let Ok(Some((l, alt, _))) =
+        drive(&mut fs2, &mut d2, |x| x.map_copies(sf2, sb2, Create::Whole))
+    {
+        d2.exec(IoReq::Write {
+            loc: l,
+            data: vec![0x44; bs],
+            alt,
+        });
+        drive(&mut fs2, &mut d2, |x| x.written(sf2, sb2)).unwrap();
+        sb2 += 1;
+    }
+    // On this 24 MiB pool 0, `sf2` already grew INODE_FILE by 1 block (`lb = 1`, inodes 64..128),
+    // leaving 47 free user slots (`81..128`) and exactly 64 metadata blocks on disk 1!
+    // Exhaust all 47 remaining mapped slots so 0 free mapped inodes remain anywhere:
+    fs2.set_policy(tess_core::policy::parse(b"RULE 'p1' SET POOL 'pool1'").unwrap());
+    for i in 0..47u32 {
+        create(
+            &mut fs2,
+            &mut d2,
+            ROOT,
+            &format!("f{i}"),
+            mode::S_IFREG | 0o644,
+        )
+        .unwrap();
+    }
+    drive(&mut fs2, &mut d2, |x| x.sync()).unwrap();
+
+    // Now EVERY mapped INODE_FILE block is 100% full AND disk 1 has only 64 free blocks
+    // (whereas 64-block IFILE_GROW + indirect + dir block would need 66 blocks > 64)!
+    // Creating `after_full` and files for slot 2 MUST grow INODE_FILE in region 2 by 1 block!
+    let after_dir = drive(&mut fs2, &mut d2, |x| {
+        x.create(
+            ROOT,
+            b"after_full",
+            NewInode {
+                mode: mode::S_IFDIR | 0o755,
+                for_slot: Some(2),
+                ..NewInode::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    assert!(
+        after_dir.ino >= 2 * u64::from(INOS_PER_REGION),
+        "allocated from slot 2's region 2 via 1-block ifile growth: ino={}",
+        after_dir.ino
+    );
+    for k in 0..10u32 {
+        let f = drive(&mut fs2, &mut d2, |x| {
+            x.create(
+                after_dir.ino,
+                format!("item_{k}").as_bytes(),
+                NewInode {
+                    mode: mode::S_IFREG | 0o644,
+                    for_slot: Some(2),
+                    ..NewInode::default()
+                },
+                now(),
+            )
+        })
+        .unwrap();
+        let (loc, _) = drive(&mut fs2, &mut d2, |x| x.map(f.ino, 0, true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(tess_core::fs::split_disk(loc.disk).0, 2);
+    }
+
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    let rep1 = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep1.problems.is_empty(), "{:?}", rep1.problems);
+
+    drive(&mut fs2, &mut d2, |x| x.sync()).unwrap();
+    let rep2 = drive(&mut fs2, &mut d2, |x| x.fsck(false)).unwrap();
+    assert!(rep2.problems.is_empty(), "{:?}", rep2.problems);
+}

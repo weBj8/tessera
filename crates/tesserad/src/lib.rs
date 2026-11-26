@@ -9,6 +9,7 @@ pub mod disk;
 pub mod genl;
 pub mod key;
 pub mod metrics;
+pub mod policy_run;
 pub mod proto;
 pub mod s3;
 pub mod store;

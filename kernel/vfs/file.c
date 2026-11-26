@@ -146,6 +146,8 @@ static int tess_read_page(struct inode *inode, struct folio *folio)
 	tess_piece_wait_block(inode, pos / s->block_size);
 	p = kmap_local_folio(folio, 0);
 	err = tess_loc_rw(s, &l, p, len, false);
+	if (!err)
+		atomic_set(&TESS_I(inode)->uncached_read, 1);
 	if (!err && pos + len > size)
 		memset(p + (size - pos), 0, pos + len - size);
 	kunmap_local(p);
@@ -221,6 +223,8 @@ static void read_batch(struct inode *inode, struct folio **f, int n,
 		va = folios_map(f, n, len, &np);
 		err = tess_loc_rw(s, l, va ?: buf, len, false);
 		folios_unmap(va, np);
+		if (!err)
+			atomic_set(&TESS_I(inode)->uncached_read, 1);
 	}
 	for (i = 0; i < n; i++) {
 		size_t fl = folio_size(f[i]);
@@ -2028,6 +2032,30 @@ static int tess_fadvise(struct file *file, loff_t off, loff_t len, int advice)
 	return 0;
 }
 
+static void tess_maybe_bump_heat(struct inode *inode)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	struct tess_inode *ti = TESS_I(inode);
+	struct tess_setattr sa = { .valid = TESS_SET_HEAT };
+	unsigned long now_j, prev;
+	struct tess_attr a;
+
+	if (!READ_ONCE(s->heat_on) || sb_rdonly(inode->i_sb) ||
+	    tess_is_snap_ino(inode->i_ino) || !atomic_read(&ti->uncached_read))
+		return;
+	now_j = jiffies;
+	prev = READ_ONCE(ti->heat_at);
+	if (prev && !time_after_eq(now_j, prev + TESS_HEAT_INTERVAL))
+		return;
+	if (!atomic_xchg(&ti->uncached_read, 0))
+		return;
+	WRITE_ONCE(ti->heat_at, now_j ? now_j : 1);
+	if (tess_meta_begin(s, TESS_MODE_XW))
+		return;
+	TESS_RUN(s, tess_fs_setattr(s->fs, inode->i_ino, &sa, tess_now(), &a));
+	tess_meta_end(s);
+}
+
 static ssize_t tess_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
@@ -2047,11 +2075,15 @@ static ssize_t tess_read_iter(struct kiocb *iocb, struct iov_iter *to)
 		if (!done) {
 			ret = tess_dio(iocb, to, false);
 			inode_unlock_shared(inode);
+			if (ret > 0)
+				atomic_set(&TESS_I(inode)->uncached_read, 1);
 			file_accessed(iocb->ki_filp);
 		} else {
 			inode_unlock_shared(inode);
 			if (ret == -EIOCBQUEUED)
 				return ret;
+			if (ret > 0)
+				atomic_set(&TESS_I(inode)->uncached_read, 1);
 			file_accessed(iocb->ki_filp);
 		}
 	} else {
@@ -2064,6 +2096,8 @@ static ssize_t tess_read_iter(struct kiocb *iocb, struct iov_iter *to)
 			tess_pattern_read(iocb->ki_filp, pos, ret);
 	}
 	range_put_bytes(inode, TESS_MODE_RO, start, end);
+	if (ret > 0 && !(iocb->ki_flags & IOCB_NOWAIT))
+		tess_maybe_bump_heat(inode);
 	return ret;
 }
 

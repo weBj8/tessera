@@ -1251,13 +1251,13 @@ mod svc {
 
     impl Cluster {
         /// An allocation report from node `i` to the manager on node 1.
-        fn alloc_report(
+        fn alloc_report_ext(
             &mut self,
             i: usize,
             segs: &[(u32, u32)],
             seed: bool,
-        ) -> tess_proto::msg::AllocSummary {
-            use tess_proto::msg::{AllocDisk, AllocReport, AllocSeg, AllocSummary};
+        ) -> (tess_proto::msg::AllocSummary, Vec<(u16, u32)>) {
+            use tess_proto::msg::{AllocDisk, AllocReport, AllocSeg};
             let r = AllocReport {
                 n_regions: 2,
                 n_ino_regions: 1,
@@ -1290,7 +1290,16 @@ mod svc {
             else {
                 panic!("{out:?}");
             };
-            AllocSummary::from_slice(data).unwrap()
+            tess_proto::catalog::decode_alloc_summary(data).unwrap()
+        }
+
+        fn alloc_report(
+            &mut self,
+            i: usize,
+            segs: &[(u32, u32)],
+            seed: bool,
+        ) -> tess_proto::msg::AllocSummary {
+            self.alloc_report_ext(i, segs, seed).0
         }
     }
 
@@ -1317,8 +1326,13 @@ mod svc {
                 ..
             }]
         ));
-        let s = c.alloc_report(2, &[(0, 3)], false);
+        let (s, held_for_2) = c.alloc_report_ext(2, &[(0, 3)], false);
         assert_eq!(s.disks[0].regions, vec![3, 20]);
+        assert!(held_for_2.is_empty());
+        // Node 2 (index 1) sees Node 3's XW region in EXT_ALLOC_HELD.
+        let (s2, held_for_1) = c.alloc_report_ext(1, &[], false);
+        assert_eq!(s2.disks[0].regions, vec![3, 20]);
+        assert_eq!(held_for_1, vec![(0, 0)]);
     }
 
     #[test]

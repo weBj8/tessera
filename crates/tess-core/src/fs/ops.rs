@@ -175,6 +175,8 @@ pub struct SetAttr {
     pub grow: bool,
     /// New `iflags::USER` bits (`chattr`); other bits are kept.
     pub flags: Option<u32>,
+    /// Record one uncached read in `FILE_HEAT` (§17.4).
+    pub bump_heat: bool,
 }
 
 /// Owner and type of a new inode.
@@ -334,8 +336,9 @@ pub struct Fs {
     /// Recovery handle (§8.4): replay another node's log slot, nothing
     /// else.
     recover: bool,
-    /// Placement rules (§17.2), from the configuration.
-    policy: crate::policy::Policy,
+    /// Placement rules (§17.2), from the configuration. Boxed: `Fs` is
+    /// built on the kernel stack.
+    policy: alloc::boxed::Box<crate::policy::Policy>,
     /// Descriptor slot (0 = A, 1 = B) holding the committed descriptor on
     /// each disk read (by disk index), as read or last written.
     desc_active: Vec<(u32, Option<usize>)>,
@@ -384,6 +387,12 @@ pub struct Fs {
     /// (§16.1), set around read calls on snapshot inodes
     /// ([`Fs::set_view`]); resolved to its slot when the operation runs.
     view: Option<u64>,
+    /// Whether the cluster's committed feature level allows `INCOMPAT_TIERING`.
+    tiering_allowed: bool,
+    /// `FILE_HEAT` tracking period in minutes (§17.4; 0: off).
+    heat_period_mins: u32,
+    /// Percentage of `FILE_HEAT` lost per unaccessed period (1..=99).
+    heat_loss_pct: u8,
 }
 
 /// A disk to add to an unmounted file system (`tess fs add-disk`).
@@ -474,7 +483,7 @@ impl Fs {
             shut: false,
             locks: super::Locks::default(),
             recover: false,
-            policy: crate::policy::Policy::default(),
+            policy: alloc::boxed::Box::default(),
             desc_active: Vec::new(),
             desc_dropped: false,
             commits: 0,
@@ -494,6 +503,9 @@ impl Fs {
             reload_started: false,
             view: None,
             snaptab_addr: None,
+            tiering_allowed: true,
+            heat_period_mins: 0,
+            heat_loss_pct: 10,
         }
     }
 
@@ -1654,22 +1666,37 @@ impl Fs {
             repair_win: None,
             repair_next: None,
         };
-        let mut r = c
+        let r = c
             .resolve_segs()
             .and_then(|()| f(&mut c))
             .and_then(|v| c.snap_flush().map(|()| v));
         if r.is_ok() && !c.alloc.seg_wait.tried.is_empty() {
             c.alloc.seg_wait.tried.clear();
         }
-        let mut tx = c.tx;
+        let tx = c.tx;
+        match self.finish_run(tx, saved, read_only, pressed, r.as_ref().err().copied())? {
+            None => r,
+            Some(e) => Err(e),
+        }
+    }
+
+    #[inline(never)]
+    fn finish_run(
+        &mut self,
+        mut tx: Tx,
+        saved: super::alloc::Cursor,
+        read_only: bool,
+        pressed: bool,
+        mut err: Option<FsError>,
+    ) -> Result<Option<FsError>, FsError> {
         // Bad copies found and read past are rewritten with the good one
         // (§12.3), whatever became of the operation.
         if !self.cache.heal.is_empty() {
             self.queue_heals();
         }
         // Read-only after an I/O error: what would change something fails.
-        if read_only && r.is_ok() && !tx.is_empty() {
-            r = Err(FsError::ReadOnly);
+        if read_only && err.is_none() && !tx.is_empty() {
+            err = Some(FsError::ReadOnly);
         }
         // Its changes would grow dirty metadata past the commit threshold:
         // undone, and run again after a commit, which the embedder runs
@@ -1677,11 +1704,11 @@ impl Fs {
         // changed nothing is done: a getattr or a lookup never waits for
         // a commit's I/O (its data flush took 20 s after a 10 GiB
         // write, and every stat on the mount with it).
-        if pressed && self.defer_commit && r.is_ok() && !tx.is_empty() {
-            r = Err(FsError::NeedCommit);
+        if pressed && self.defer_commit && err.is_none() && !tx.is_empty() {
+            err = Some(FsError::NeedCommit);
         }
-        match r {
-            Ok(_) => {
+        match err {
+            None => {
                 let eff = tx.apply(&mut self.cache);
                 self.alloc.applied(&eff);
                 for (loc, ino, l) in &eff.owners {
@@ -1708,8 +1735,9 @@ impl Fs {
                 }
                 self.alloc.quarantine(&eff.freed);
                 self.alloc.allocated(eff.allocated);
+                self.alloc.allocated_on(&eff.allocated_disks);
             }
-            Err(e) => {
+            Some(e) => {
                 tx.discard(&mut self.cache);
                 self.alloc.restore(saved);
                 for k in core::mem::take(&mut self.alloc.segs_added) {
@@ -1719,12 +1747,12 @@ impl Fs {
                 // makes their freeing durable: commit, then run again.
                 if e == FsError::NoSpace && self.alloc.n_quarantined() > 0 && !read_only {
                     self.sync()?;
-                    r = Err(FsError::Need);
+                    err = Some(FsError::Need);
                 }
             }
         }
         self.queue_reads();
-        r
+        Ok(err)
     }
 
     pub(super) fn ready(&self) -> Result<(), FsError> {
@@ -1788,14 +1816,27 @@ impl Fs {
         if n.mode & mode::S_IFMT == 0 {
             return Err(FsError::Inval);
         }
-        let (pool, copies) = self.place(name, &n, now);
+        let fset_name =
+            if n.mode & mode::S_IFMT == mode::S_IFREG && self.policy.places_with_fileset() {
+                Some(self.run(|c| {
+                    let fid = c.dir_inode(dir)?.fileset;
+                    c.fileset_name(fid)
+                })?)
+            } else {
+                None
+            };
+        let (pool, copies, fast_blocks) = self.place(name, fset_name.as_deref(), &n, now);
         self.ino_slot = n.for_slot;
         self.run(|c| {
             let a = create_in(c, dir, name, n, now, pool)?;
-            // A placement rule's REPLICATE(n), up to the maximum.
-            if let Some(k) = copies {
+            if copies.is_some() || fast_blocks > 0 {
                 let mut d = c.inode(a.ino)?;
-                d.repl_data = k.clamp(1, c.geo.max_repl_data.max(1));
+                if let Some(k) = copies {
+                    d.repl_data = k.clamp(1, c.geo.max_repl_data.max(1));
+                }
+                if fast_blocks > 0 {
+                    d.fast_tier_blocks = fast_blocks;
+                }
                 c.put_inode(a.ino, &d)?;
             }
             Ok(a)
@@ -1806,7 +1847,100 @@ impl Fs {
     /// naming a pool this file system does not have are skipped at
     /// create.
     pub fn set_policy(&mut self, p: crate::policy::Policy) {
-        self.policy = p;
+        *self.policy = p;
+    }
+
+    /// Whether the cluster's committed feature level allows `INCOMPAT_TIERING` (§18.4).
+    pub fn set_tiering_allowed(&mut self, on: bool) {
+        self.tiering_allowed = on;
+    }
+
+    /// Configure `FILE_HEAT` tracking (`fileHeatPeriodMinutes`, `fileHeatLossPercent`, §17.4).
+    pub fn set_file_heat(&mut self, period_mins: u32, loss_pct: u8) {
+        self.heat_period_mins = period_mins;
+        self.heat_loss_pct = if loss_pct == 0 { 10 } else { loss_pct.min(99) };
+    }
+
+    /// `FILE_HEAT` tracking period in minutes (`0`: off).
+    pub fn file_heat_period_mins(&self) -> u32 {
+        self.heat_period_mins
+    }
+
+    /// Whether `INCOMPAT_TIERING` is active on this file system's descriptor.
+    pub fn has_tiering(&self) -> bool {
+        let bit = tess_format::desc::features::INCOMPAT_TIERING;
+        self.desc.as_ref().is_some_and(|d| d.incompat & bit != 0)
+    }
+
+    /// Whether `MOUNT_PREPARE` enabled `FILE_HEAT` or `FAST_TIER_RANGE` on a
+    /// file system whose descriptor does not yet carry `INCOMPAT_TIERING`.
+    pub fn wants_tiering(&self) -> bool {
+        self.tiering_allowed
+            && !self.has_tiering()
+            && !self.is_read_only()
+            && (self.heat_period_mins > 0
+                || self
+                    .policy
+                    .rules
+                    .iter()
+                    .any(|r| r.fast_tier_range.is_some_and(|b| b > 0)))
+    }
+
+    /// Set `INCOMPAT_TIERING` on the descriptor under the barrier (§18.4).
+    pub fn enable_tiering(&mut self) -> Result<(), FsError> {
+        self.ready()?;
+        if !self.tiering_allowed {
+            return Err(FsError::Inval);
+        }
+        if self.has_tiering() {
+            return Ok(());
+        }
+        self.run(|c| c.need(barrier_key(), Mode::Xw))?;
+        self.need_incompat(tess_format::desc::features::INCOMPAT_TIERING)
+    }
+
+    /// Consume and clear whether a non-freeing data allocation hit `NoSpace` (§17.3).
+    pub fn take_data_nospace(&mut self) -> bool {
+        core::mem::take(&mut self.alloc.data_nospace)
+    }
+
+    /// Estimated data occupancy percentage (`0..=100`) of `pool`, or `None` if
+    /// `pool` has no ready online disk taking data (§17.2).
+    pub fn pool_occupancy_pct(&self, pool: u16) -> Option<u8> {
+        let geo = self.geo.as_ref()?;
+        let down = &self.alloc.down;
+        let hdr = super::mkfs::DESC_AREA.div_ceil(geo.block_size() as u64);
+        let mut has_disk = false;
+        let mut total: u64 = 0;
+        let mut free: u64 = 0;
+        for d in &geo.disks {
+            if d.takes(Use::Data(pool)) && !down.contains(&d.index) {
+                has_disk = true;
+                total = total.saturating_add(d.n_blocks.saturating_sub(hdr));
+                free = free.saturating_add(self.alloc.disk_free_estimate(d.index));
+            }
+        }
+        if !has_disk {
+            return None;
+        }
+        if pool == 0 {
+            let meta_rsv = geo.pool0_meta_reserve();
+            let meta_free: u64 = geo
+                .disks
+                .iter()
+                .filter(|d| d.takes(Use::Meta) && !down.contains(&d.index))
+                .map(|d| self.alloc.disk_free_estimate(d.index))
+                .sum();
+            if meta_free <= meta_rsv {
+                return Some(100);
+            }
+            free = free.min(meta_free - meta_rsv);
+        }
+        if free == 0 || total == 0 {
+            return Some(100);
+        }
+        let used = total.saturating_sub(free);
+        Some(((used.saturating_mul(100)) / total).min(100) as u8)
     }
 
     /// Copies of new data blocks of `ino` (§12.1, `tess file set-copies`,
@@ -1924,16 +2058,23 @@ impl Fs {
 
     /// Pool and copies of a new regular file `name`: the first matching
     /// `SET POOL` rule (its `REPLICATE`), else the default pool (§17.2).
-    fn place(&self, name: &[u8], n: &NewInode, now: Ts) -> (u16, Option<u8>) {
+    fn place(
+        &self,
+        name: &[u8],
+        fileset: Option<&[u8]>,
+        n: &NewInode,
+        now: Ts,
+    ) -> (u16, Option<u8>, u32) {
         let Some(geo) = self.geo.as_ref() else {
-            return (0, None);
+            return (0, None, 0);
         };
         let dflt = geo.default_pool();
         if n.mode & mode::S_IFMT != mode::S_IFREG || !self.policy.places() {
-            return (dflt, None);
+            return (dflt, None, 0);
         }
         let a = crate::policy::Attrs {
             name: Some(name),
+            fileset: fileset.or(Some(b"root")),
             uid: Some(n.uid),
             gid: Some(n.gid),
             mode: Some(n.mode),
@@ -1947,9 +2088,32 @@ impl Fs {
             now: now.sec,
             ..crate::policy::Attrs::default()
         };
-        match self.policy.placement(&a) {
-            Some((p, k)) => (geo.pool_by_name(p.as_bytes()).unwrap_or(dflt), k),
-            None => (dflt, None),
+        let bs = geo.block_size() as u64;
+        let can_tier = self.has_tiering() && geo.fast_tier_pool().is_some();
+        let chosen = self.policy.placement_with(&a, |pool_name, limit| {
+            let Some(pid) = geo.pool_by_name(pool_name.as_bytes()) else {
+                return false;
+            };
+            let Some(occ) = self.pool_occupancy_pct(pid) else {
+                return false;
+            };
+            match limit {
+                Some(lim) => occ < lim,
+                None => true,
+            }
+        });
+        match chosen {
+            Some(pl) => {
+                let pid = geo.pool_by_name(pl.pool.as_bytes()).unwrap_or(dflt);
+                let fb = match pl.fast_tier_range {
+                    Some(bytes) if can_tier && bytes > 0 => {
+                        u32::try_from(bytes.div_ceil(bs)).unwrap_or(u32::MAX)
+                    }
+                    _ => 0,
+                };
+                (pid, pl.replicate, fb)
+            }
+            None => (dflt, None, 0),
         }
     }
 
@@ -1964,8 +2128,7 @@ impl Fs {
         }
         self.run(|c| {
             let fileset = c.dir_inode(dir)?.fileset;
-            let ino = c.alloc_ino(None)?;
-            let generation = init_record(c, ino)?;
+            let (ino, generation) = alloc_and_init_inode(c, None)?;
             let d = DiskInode {
                 fileset,
                 mode: n.mode,
@@ -2014,52 +2177,202 @@ impl Fs {
     }
 
     fn unlink_in(&mut self, dir: u64, name: &[u8], rmdir: bool, now: Ts) -> Result<Attr, FsError> {
-        self.run(|c| {
-            c.dir_inode(dir)?;
-            let (ino, ft) = c.dir_lookup(dir, name)?.ok_or(FsError::NoEnt)?;
-            c.rec_for_change(ino)?;
-            let mut d = c.inode(ino)?;
-            // A fileset root goes with `tess fileset delete` (§16.2).
-            if d.flags & inode::iflags::FSET_ROOT != 0 {
-                return Err(FsError::Busy);
-            }
-            match (rmdir, d.is_dir()) {
-                (true, false) => return Err(FsError::NotDir),
-                (false, true) => return Err(FsError::IsDir),
-                (true, true) if !c.dir_is_empty(ino)? => return Err(FsError::NotEmpty),
-                _ => {}
-            }
-            if ft != ftype_of(d.mode) && ft != ftype::UNKNOWN {
-                return Err(FsError::Corrupt);
-            }
-            c.dir_remove(dir, name)?;
-            d.nlink = if d.is_dir() {
-                0
-            } else {
-                d.nlink.saturating_sub(1)
-            };
-            d.ctime = now;
-            c.put_inode(ino, &d)?;
-            if d.nlink == 0 {
-                c.set_orphan(ino, true)?;
-                d = c.inode(ino)?;
-            }
-            let mut p = c.inode(dir)?;
-            if d.is_dir() {
-                p.nlink = p.nlink.saturating_sub(1);
-            }
-            p.mtime = now;
-            p.ctime = now;
-            p.change_count += 1;
-            c.put_inode(dir, &p)?;
-            Ok(attr(ino, &d, c.geo))
-        })
+        self.run(|c| Self::do_unlink(c, dir, name, rmdir, now))
+    }
+
+    #[inline(never)]
+    fn do_unlink(
+        c: &mut Ctx<'_>,
+        dir: u64,
+        name: &[u8],
+        rmdir: bool,
+        now: Ts,
+    ) -> Result<Attr, FsError> {
+        c.dir_inode(dir)?;
+        let (ino, ft) = c.dir_lookup(dir, name)?.ok_or(FsError::NoEnt)?;
+        c.rec_for_change(ino)?;
+        let mut d = c.inode(ino)?;
+        // A fileset root goes with `tess fileset delete` (§16.2).
+        if d.flags & inode::iflags::FSET_ROOT != 0 {
+            return Err(FsError::Busy);
+        }
+        let is_dir = d.is_dir();
+        match (rmdir, is_dir) {
+            (true, false) => return Err(FsError::NotDir),
+            (false, true) => return Err(FsError::IsDir),
+            (true, true) if !c.dir_is_empty(ino)? => return Err(FsError::NotEmpty),
+            _ => {}
+        }
+        if ft != ftype_of(d.mode) && ft != ftype::UNKNOWN {
+            return Err(FsError::Corrupt);
+        }
+        c.dir_remove(dir, name)?;
+        d.nlink = if is_dir { 0 } else { d.nlink.saturating_sub(1) };
+        d.ctime = now;
+        c.put_inode(ino, &d)?;
+        if d.nlink == 0 {
+            c.set_orphan(ino, true)?;
+            d = c.inode(ino)?;
+        }
+        let out = attr(ino, &d, c.geo);
+        let mut p = c.inode(dir)?;
+        if is_dir {
+            p.nlink = p.nlink.saturating_sub(1);
+        }
+        p.mtime = now;
+        p.ctime = now;
+        p.change_count += 1;
+        c.put_inode(dir, &p)?;
+        Ok(out)
     }
 
     /// Storage pool of a regular file (where its new data blocks go).
     pub fn pool_of(&mut self, ino: u64) -> Result<u16, FsError> {
         self.ready()?;
         self.run(|c| Ok(c.inode(ino)?.pool))
+    }
+
+    /// Storage pool, data copies, `fast_tier_blocks`, `ILL_PLACED` flag, and
+    /// decayed `FILE_HEAT` of `ino` (§17.2, §17.4).
+    pub fn file_tier_info(
+        &mut self,
+        ino: u64,
+        now_sec: i64,
+    ) -> Result<(u16, u8, u32, bool, u32), FsError> {
+        self.ready()?;
+        let (pmins, loss) = (self.heat_period_mins, self.heat_loss_pct);
+        self.run(|c| {
+            let d = c.inode(ino)?;
+            let copies = if d.mode & mode::S_IFMT == mode::S_IFREG {
+                c.data_copies(&d)
+            } else {
+                1
+            };
+            let ill = d.flags & inode::iflags::ILL_PLACED != 0;
+            let heat = crate::policy::effective_heat(d.heat, d.heat_period, now_sec, pmins, loss);
+            Ok((d.pool, copies, d.fast_tier_blocks, ill, heat))
+        })
+    }
+
+    /// Set `fast_tier_blocks` on regular file `ino` (`tess file set-fast-range`,
+    /// §17.2). Caller then runs `tess_migrate` to move blocks to their tiers.
+    pub fn set_fast_range(&mut self, ino: u64, fast_blocks: u32) -> Result<(), FsError> {
+        self.ready()?;
+        if fast_blocks > 0 {
+            if self
+                .geo
+                .as_ref()
+                .and_then(Geometry::fast_tier_pool)
+                .is_none()
+            {
+                return Err(FsError::Inval);
+            }
+            self.enable_tiering()?;
+        }
+        self.run(|c| {
+            let mut d = c.inode(ino)?;
+            if d.mode & mode::S_IFMT != mode::S_IFREG {
+                return Err(FsError::Inval);
+            }
+            if d.fast_tier_blocks != fast_blocks {
+                d.fast_tier_blocks = fast_blocks;
+                c.put_inode(ino, &d)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Verify that `ino` is an allocated regular file with `generation` (`ESTALE`
+    /// otherwise; `MIGRATE_INO`, §17.3).
+    pub fn check_generation(&mut self, ino: u64, generation: u32) -> Result<Attr, FsError> {
+        self.ready()?;
+        self.run(|c| {
+            let d = c.inode(ino)?;
+            if d.nlink == 0
+                || d.flags & inode::iflags::ORPHAN != 0
+                || d.generation != generation
+                || d.mode & mode::S_IFMT != mode::S_IFREG
+            {
+                return Err(FsError::Stale);
+            }
+            Ok(attr(ino, &d, c.geo))
+        })
+    }
+
+    /// Scan at most `max` (capped at 16 so `tess_tokset` stays small) allocated
+    /// inodes from `from_ino`, returning live linked regular files (`ISCAN`, §17.3).
+    #[inline(never)]
+    pub fn iscan_step(
+        &mut self,
+        from_ino: u64,
+        max: usize,
+        now_sec: i64,
+    ) -> Result<(Vec<tess_proto::ctl::IscanEntry>, u64, bool), FsError> {
+        self.ready()?;
+        let max = max.clamp(1, 16);
+        let from = from_ino.max(super::geo::sysino::FIRST_USER);
+        let per = u64::from(tess_format::inomap::INOS_PER_REGION);
+        let first_r = u32::try_from(from / per).unwrap_or(u32::MAX);
+        let n_reg = self.geo.as_ref().ok_or(FsError::Stale)?.n_ino_regions;
+        let sub_kb = (self.geo.as_ref().ok_or(FsError::Stale)?.sub_size() / 1024).max(1);
+        let (pmins, loss) = (self.heat_period_mins, self.heat_loss_pct);
+        self.run(|c| {
+            let fsets = c.filesets()?;
+            let mut out = Vec::new();
+            let mut visited = 0usize;
+            for r in first_r..n_reg {
+                for (ino, _) in c.ino_states(r)? {
+                    if ino < from || ino < super::geo::sysino::FIRST_USER {
+                        continue;
+                    }
+                    let d = c.inode(ino)?;
+                    visited += 1;
+                    if d.mode & mode::S_IFMT == mode::S_IFREG
+                        && d.nlink > 0
+                        && d.flags & inode::iflags::ORPHAN == 0
+                    {
+                        let fname = if d.fileset == 0 {
+                            b"root".to_vec()
+                        } else {
+                            fsets.iter().find(|e| e.id == d.fileset).map_or_else(
+                                || b"root".to_vec(),
+                                |e| e.name.iter().copied().take_while(|b| *b != 0).collect(),
+                            )
+                        };
+                        let heat = u64::from(crate::policy::effective_heat(
+                            d.heat,
+                            d.heat_period,
+                            now_sec,
+                            pmins,
+                            loss,
+                        ));
+                        out.push(tess_proto::ctl::IscanEntry {
+                            ino,
+                            generation: d.generation,
+                            mode: d.mode,
+                            nlink: d.nlink,
+                            uid: d.uid,
+                            gid: d.gid,
+                            size: d.size,
+                            kb_allocated: d.nsub.saturating_mul(sub_kb),
+                            atime: d.atime.sec,
+                            mtime: d.mtime.sec,
+                            ctime: d.ctime.sec,
+                            btime: d.btime.sec,
+                            pool: d.pool,
+                            fileset: tess_proto::wire::Bytes(fname),
+                            fast_blocks: d.fast_tier_blocks,
+                            ill_placed: d.flags & inode::iflags::ILL_PLACED != 0,
+                            heat,
+                        });
+                    }
+                    if visited >= max {
+                        return Ok((out, ino + 1, false));
+                    }
+                }
+            }
+            Ok((out, u64::from(n_reg) * per, true))
+        })
     }
 
     /// Pool migration (§17.3, `tess file migrate`): [`Fs::move_alloc`]
@@ -2147,7 +2460,7 @@ impl Fs {
                     }
                     return Ok((out, Some(l)));
                 }
-                c.move_copies(ino, l, &p, sel, want, &mut out)?;
+                c.move_copies(ino, l, &p, sel, want, d.fast_tier_blocks, &mut out)?;
             }
         })
     }
@@ -2212,8 +2525,25 @@ impl Fs {
             }
             if let MoveSel::Pool(pool) = sel {
                 let mut d = c.inode(ino)?;
+                let mut dirty = false;
                 if d.pool != pool {
                     d.pool = pool;
+                    dirty = true;
+                }
+                if d.flags & inode::iflags::ILL_PLACED != 0 {
+                    let still_spilled = if d.fast_tier_blocks > 0
+                        && let Some(ft) = c.geo.fast_tier_pool()
+                    {
+                        c.has_block_outside_pool(ino, u64::from(d.fast_tier_blocks), ft)?
+                    } else {
+                        false
+                    };
+                    if !still_spilled {
+                        d.flags &= !inode::iflags::ILL_PLACED;
+                        dirty = true;
+                    }
+                }
+                if dirty {
                     c.put_inode(ino, &d)?;
                 }
             }
@@ -2797,6 +3127,9 @@ impl Fs {
     }
 
     fn setattr_in(&mut self, ino: u64, s: SetAttr, now: Ts) -> Result<Attr, FsError> {
+        let has_tiering = self.has_tiering();
+        let heat_period_mins = self.heat_period_mins;
+        let heat_loss_pct = self.heat_loss_pct;
         self.run(|c| {
             let mut d = c.inode(ino)?;
             let mut s = s;
@@ -2867,9 +3200,24 @@ impl Fs {
                 }
                 d.flags = (d.flags & !USER) | fl;
             }
-            // An access time update alone (atime) is no change of the
+            if s.bump_heat
+                && has_tiering
+                && heat_period_mins > 0
+                && d.mode & mode::S_IFMT == mode::S_IFREG
+                && let Some((h, per)) = crate::policy::bump_heat(
+                    d.heat,
+                    d.heat_period,
+                    now.sec,
+                    heat_period_mins,
+                    heat_loss_pct,
+                )
+            {
+                d.heat = h;
+                d.heat_period = per;
+            }
+            // An access time or heat update alone is no change of the
             // inode: ctime stays.
-            let atime_only = s.atime.is_some()
+            let atime_only = (s.atime.is_some() || s.bump_heat)
                 && s.mode.is_none()
                 && s.uid.is_none()
                 && s.gid.is_none()
@@ -4023,7 +4371,8 @@ impl Fs {
                 | FsError::NeedTok
                 | FsError::NeedDisk
                 | FsError::NeedCommit
-                | FsError::NeedDrain)
+                | FsError::NeedDrain
+                | FsError::NeedAlloc)
         ) {
             self.reload_started = false;
         }
@@ -4088,6 +4437,10 @@ impl Fs {
     /// the allocation manager's seed (§10.7).
     fn counted(&mut self, c: super::alloc::Counted) {
         self.alloc.free_blocks = c.free;
+        self.alloc.disk_free.clear();
+        for s in &c.segs {
+            *self.alloc.disk_free.entry(s.disk).or_insert(0) += u64::from(s.free);
+        }
         let m = &mut self.alloc.mgr;
         m.used_local = c.inos.iter().map(|(_, n)| i64::from(*n)).sum();
         m.seed_segs = c.segs;
@@ -4110,6 +4463,13 @@ impl Fs {
             }
             self.counted(r?);
         }
+        self.alloc_report_quick()
+    }
+
+    /// [`Fs::alloc_report`] without recounting maps from disk (for low-space
+    /// `NeedAlloc`, `syncfs`, and region revokes, §10.7).
+    pub fn alloc_report_quick(&mut self) -> Result<(u64, AllocReport), FsError> {
+        self.ready()?;
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
         let disks = geo
             .disks
@@ -4141,10 +4501,33 @@ impl Fs {
         self.alloc.mgr.due(ALLOC_REPORT_MAX)
     }
 
+    /// Whether background `alloc_work` should run immediately to report a
+    /// batch of local changes (§10.7).
+    pub fn alloc_urgent(&self) -> bool {
+        self.alloc.mgr.urgent()
+    }
+
+    /// Whether this node has unreported segment or inode changes for `key`
+    /// that must be reported before `XW` on `key` is given up (§10.7).
+    pub fn alloc_has_region_changes(&self, key: &TokenKey) -> bool {
+        self.geo
+            .as_ref()
+            .is_some_and(|g| self.alloc.mgr.has_region_changes(key, g))
+    }
+
     /// The manager's answer to report `id` (`None`: not delivered).
     pub fn alloc_summary(&mut self, id: u64, sum: Option<tess_proto::msg::AllocSummary>) {
+        self.alloc_summary_ext(id, sum.map(|s| (s, Vec::new())));
+    }
+
+    /// [`Fs::alloc_summary`] with the peer `XW` region list from `EXT_ALLOC_HELD`.
+    pub fn alloc_summary_ext(
+        &mut self,
+        id: u64,
+        sum: Option<(tess_proto::msg::AllocSummary, Vec<(u16, u32)>)>,
+    ) {
         let taking: Vec<u32> = self.taking_disks().iter().map(|(d, _)| *d).collect();
-        self.alloc.mgr.done(id, sum, &taking);
+        self.alloc.mgr.done_ext(id, sum, &taking);
     }
 
     /// The disks that take new blocks, as the free space counts them.
@@ -4381,6 +4764,7 @@ impl Fs {
                     data_start: new_disk.data_start,
                 });
                 self.alloc.free_blocks += n_blocks - reserve;
+                *self.alloc.disk_free.entry(index).or_insert(0) += n_blocks - reserve;
                 Ok(())
             }
             Err(e) => {
@@ -4580,7 +4964,10 @@ impl Fs {
     /// filesets, fileset snapshots, slots past 16, ids from 2^15 on). The
     /// caller holds the barrier.
     pub(super) fn need_snap_spaces(&mut self) -> Result<(), FsError> {
-        let bit = tess_format::desc::features::INCOMPAT_SNAP_SPACES;
+        self.need_incompat(tess_format::desc::features::INCOMPAT_SNAP_SPACES)
+    }
+
+    pub(super) fn need_incompat(&mut self, bit: u64) -> Result<(), FsError> {
         if self.desc.as_ref().is_some_and(|d| d.incompat & bit != 0) {
             return Ok(());
         }
@@ -4807,7 +5194,7 @@ impl CommitIo {
 /// growing changes the inode file's record and indirect blocks, which
 /// every node reads, so it takes the inode file's object token from every
 /// other node.
-const IFILE_GROW: u64 = 64;
+pub(super) const IFILE_GROW: u64 = 64;
 
 /// Creates read the record unit of each new inode: when it is not cached,
 /// read with it the following units of its inode file block whose tokens
@@ -4850,25 +5237,49 @@ fn prefetch_recs(c: &mut Ctx<'_>, ino: u64) -> Result<(), FsError> {
     Ok(())
 }
 
+#[inline(never)]
+fn grow_inode_file(c: &mut Ctx<'_>, lb: u64, last: u64) -> Result<u64, FsError> {
+    c.bmap(sysino::INODE_FILE, lb, Create::Data)?;
+    if c.pool0_meta_low() {
+        return Ok(lb + 1);
+    }
+    let spec_sp = c.savepoint();
+    let mut end = lb + 1;
+    for b in (lb + 1)..last {
+        if c.pool0_meta_low() {
+            break;
+        }
+        if c.bmap(sysino::INODE_FILE, b, Create::No)?.is_some() {
+            break;
+        }
+        match c.bmap(sysino::INODE_FILE, b, Create::Data) {
+            Ok(_) => end = b + 1,
+            Err(FsError::NoSpace) => {
+                // Speculative preallocation hit physical exhaustion (stale
+                // summary or no manager): roll back all speculative blocks so
+                // the remaining metadata reserve stays free for directory and
+                // indirect blocks.
+                c.rollback(spec_sp);
+                return Ok(lb + 1);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(end)
+}
+
 /// Prepare the record of a newly allocated inode; returns its generation.
 pub(super) fn init_record(c: &mut Ctx<'_>, ino: u64) -> Result<u32, FsError> {
     let ipb = c.geo.inodes_per_block();
     let lb = ino / ipb;
     if lb > 0 && c.bmap(sysino::INODE_FILE, lb, Create::No)?.is_none() {
-        // New inode file blocks: zero them, then build the record without
-        // reading stale bytes. Neighbours up to the next mapped block (or
-        // the end of the inode region) are mapped too.
+        // New inode file blocks: zero the required block `lb`, speculatively
+        // preallocate neighbours while metadata space in `system` permits
+        // (§7.5), then build the record without reading stale bytes.
         let region_end = (ino / u64::from(tess_format::inomap::INOS_PER_REGION) + 1)
             * u64::from(tess_format::inomap::INOS_PER_REGION);
         let last = (lb + IFILE_GROW).min(region_end.div_ceil(ipb));
-        let mut end = lb;
-        for b in lb..last {
-            if b > lb && c.bmap(sysino::INODE_FILE, b, Create::No)?.is_some() {
-                break;
-            }
-            c.bmap(sysino::INODE_FILE, b, Create::Data)?;
-            end = b + 1;
-        }
+        let end = grow_inode_file(c, lb, last)?;
         let mut f = c.inode(sysino::INODE_FILE)?;
         f.size = f.size.max(end * c.geo.block_size() as u64);
         c.put_inode(sysino::INODE_FILE, &f)?;
@@ -4885,6 +5296,39 @@ pub(super) fn init_record(c: &mut Ctx<'_>, ino: u64) -> Result<u32, FsError> {
         // Never used, or garbage in a slot that was never initialized.
         _ => 1,
     })
+}
+
+/// Allocate an inode and prepare its record, falling back to the inode
+/// segment manager (`alloc_ino_in_mapped`) if expanding `INODE_FILE` for an
+/// unmapped inode runs out of metadata blocks (§10.1).
+#[inline(never)]
+fn alloc_and_init_inode(c: &mut Ctx<'_>, for_slot: Option<u16>) -> Result<(u64, u32), FsError> {
+    if c.pool0_meta_low() {
+        c.alloc.mgr.ifile_checked_lb = None;
+    }
+    let sp = c.savepoint();
+    let ino = c.alloc_ino(for_slot)?;
+    let lb = ino / c.geo.inodes_per_block();
+    if lb > 0
+        && c.locks.enabled
+        && c.alloc.mgr.view.is_some()
+        && !c.pool0_meta_low()
+        && c.bmap(sysino::INODE_FILE, lb, Create::No)?.is_none()
+        && c.alloc.mgr.ifile_checked_lb != Some(lb)
+    {
+        c.alloc.mgr.ifile_checked_lb = Some(lb);
+        return Err(FsError::NeedAlloc);
+    }
+    match init_record(c, ino) {
+        Ok(gen_) => Ok((ino, gen_)),
+        Err(FsError::NoSpace) => {
+            c.rollback(sp);
+            let mapped = c.alloc_ino_in_mapped(for_slot)?.ok_or(FsError::NoSpace)?;
+            let gen_ = init_record(c, mapped)?;
+            Ok((mapped, gen_))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Create `name` in `dir` (the body of [`Fs::create`], shared with a
@@ -4908,8 +5352,7 @@ pub(super) fn create_in(
     if c.dir_lookup(dir, name)?.is_some() {
         return Err(FsError::Exist);
     }
-    let ino = c.alloc_ino(for_slot)?;
-    let generation = init_record(c, ino)?;
+    let (ino, generation) = alloc_and_init_inode(c, for_slot)?;
     let is_dir = mode_ & mode::S_IFMT == mode::S_IFDIR;
     let d = DiskInode {
         mode: mode_,
@@ -5026,17 +5469,34 @@ enum Target {
 impl MoveSel {
     /// Where copy `slot` of block `l` of `ino`, now on `disk`, should go;
     /// `None`: stays. Only the first copy is restriped.
+    #[allow(clippy::too_many_arguments)]
     fn target(
         self,
         geo: &Geometry,
+        down: &alloc::collections::BTreeSet<u32>,
         ino: u64,
         l: u64,
         slot: usize,
         disk: u32,
+        fast_blocks: u32,
     ) -> Result<Option<Target>, FsError> {
         let here = geo.disk(disk)?;
         Ok(match self {
-            Self::Pool(p) => (here.pool != p).then_some(Target::Any(Use::Data(p))),
+            Self::Pool(p) => {
+                let want = if fast_blocks > 0
+                    && l < u64::from(fast_blocks)
+                    && let Some(ft) = geo.fast_tier_pool()
+                    && geo
+                        .disks
+                        .iter()
+                        .any(|x| x.takes(Use::Data(ft)) && !down.contains(&x.index))
+                {
+                    ft
+                } else {
+                    p
+                };
+                (here.pool != want).then_some(Target::Any(Use::Data(want)))
+            }
             Self::OffDisk(d) => (disk == d).then_some(Target::Any(Use::Data(here.pool))),
             Self::Stripe if slot == 0 => {
                 let u = Use::Data(here.pool);
@@ -5063,6 +5523,31 @@ impl Ctx<'_> {
     /// The copies block `l` of `ino` (pointer `p`) needs for `sel`, into
     /// `out`: moves of copies, added copies (up to `want`), rewrites of
     /// copies a down disk missed. Unwritten blocks change at once.
+    fn has_block_outside_pool(
+        &mut self,
+        ino: u64,
+        limit_logical: u64,
+        pool: u16,
+    ) -> Result<bool, FsError> {
+        let mut b = 0u64;
+        while b < limit_logical {
+            let Some((l, p)) = self.next_mapped_ptr(ino, b)? else {
+                break;
+            };
+            if l >= limit_logical {
+                break;
+            }
+            for (_, a) in p.replicas() {
+                if self.geo.disk(a.disk)?.pool != pool {
+                    return Ok(true);
+                }
+            }
+            b = l + 1;
+        }
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn move_copies(
         &mut self,
         ino: u64,
@@ -5070,6 +5555,7 @@ impl Ctx<'_> {
         p: &tess_format::addr::BlockPtr,
         sel: MoveSel,
         want: u8,
+        fast_blocks: u32,
         out: &mut Vec<MoveItem>,
     ) -> Result<(), FsError> {
         let uw = p.flags & tess_format::addr::ptr_flags::UNWRITTEN != 0;
@@ -5131,7 +5617,7 @@ impl Ctx<'_> {
             return Ok(());
         }
         for (i, a) in &copies {
-            let Some(t) = sel.target(self.geo, ino, l, *i, a.disk)? else {
+            let Some(t) = sel.target(self.geo, &down, ino, l, *i, a.disk, fast_blocks)? else {
                 continue;
             };
             // Not into a failure group another copy is in.
@@ -5145,7 +5631,26 @@ impl Ctx<'_> {
                 // stripe's disk is in another copy's, the block stays.
                 Target::Disk(_, disk) if fgs.contains(&self.geo.disk(disk)?.fg) => continue,
                 Target::Disk(u, disk) => self.alloc_on(u, disk)?,
-                Target::Any(u) => self.alloc_avoiding(u, &fgs, false)?,
+                Target::Any(u) => match (sel, u) {
+                    (MoveSel::Pool(p_main), Use::Data(want_p)) if want_p != p_main => {
+                        match self.alloc_avoiding(u, &fgs, false) {
+                            Ok(addr) => addr,
+                            Err(FsError::NoSpace) => {
+                                let mut d2 = self.inode(ino)?;
+                                if d2.flags & inode::iflags::ILL_PLACED == 0 {
+                                    d2.flags |= inode::iflags::ILL_PLACED;
+                                    self.put_inode(ino, &d2)?;
+                                }
+                                if self.geo.disk(a.disk)?.pool == p_main {
+                                    continue;
+                                }
+                                self.alloc_avoiding(Use::Data(p_main), &fgs, false)?
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    _ => self.alloc_avoiding(u, &fgs, false)?,
+                },
             };
             if uw {
                 if let Some(s) = np.addr.get_mut(*i) {

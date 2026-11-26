@@ -410,6 +410,14 @@ impl Geometry {
             .map_or(0, |p| p.id)
     }
 
+    /// The fast-tier pool for per-file offset tiering (§6.3, §17.2), if any.
+    pub fn fast_tier_pool(&self) -> Option<u16> {
+        self.pools
+            .iter()
+            .find(|p| p.flags & tess_format::systab::pool_flags::FAST_TIER != 0)
+            .map(|p| p.id)
+    }
+
     /// Inode alloc region holding `ino`.
     pub fn ino_region(&self, ino: u64) -> Result<u32, FsError> {
         let r = ino / u64::from(INOS_PER_REGION);
@@ -421,6 +429,26 @@ impl Geometry {
 
     pub fn max_ino(&self) -> u64 {
         u64::from(self.n_ino_regions) * u64::from(INOS_PER_REGION)
+    }
+
+    /// Metadata reserve on pool 0 (`system`, §10.6): `1/64` of usable metadata
+    /// blocks, clamped to `RESERVE_BLOCKS..=4096` (and at most half of tiny
+    /// test disks) so file data on `dataAndMetadata` disks never starves
+    /// metadata allocations.
+    pub fn pool0_meta_reserve(&self) -> u64 {
+        let hdr = super::mkfs::DESC_AREA.div_ceil(self.block_size() as u64);
+        let total: u64 = self
+            .disks
+            .iter()
+            .filter(|d| d.takes(Use::Meta))
+            .map(|d| d.n_blocks.saturating_sub(hdr))
+            .sum();
+        if total == 0 {
+            return 0;
+        }
+        (total / 64)
+            .clamp(super::alloc::RESERVE_BLOCKS, 4096)
+            .min(total / 2)
     }
 }
 

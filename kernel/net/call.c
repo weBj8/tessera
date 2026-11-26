@@ -773,6 +773,44 @@ void tess_served_close(void)
 	up_write(&tm.served_sem);
 }
 
+/*
+ * Device number of a local NSD already opened in `tm.served` (0 if not found).
+ * Kernel workqueue threads inherit initramfs as `current->fs->root` after
+ * `switch_root`, so path lookup of `/dev/disk/by-id/...` returns `-ENOENT` in
+ * background recovery and online disk-change workers even though `tesserad`
+ * already opened the device here via `tess_served_reopen`.
+ */
+dev_t tess_served_dev(const char *want)
+{
+	dev_t dev = 0;
+	char *p;
+	u32 i;
+
+	p = kmalloc(PATH_MAX, GFP_NOFS);
+	if (!p)
+		return 0;
+	down_read(&tm.served_sem);
+	for (i = 0; i < tm.n_served; i++) {
+		int len;
+
+		if (!tm.served[i])
+			continue;
+		mutex_lock(&tm.lock);
+		len = tess_node_nsd_path(tm.node, i, p, PATH_MAX - 1);
+		mutex_unlock(&tm.lock);
+		if (len <= 0)
+			continue;
+		p[len] = 0;
+		if (strcmp(p, want) == 0) {
+			dev = file_bdev(tm.served[i])->bd_dev;
+			break;
+		}
+	}
+	up_read(&tm.served_sem);
+	kfree(p);
+	return dev;
+}
+
 /* ---- token revokes from peers (§9.4) ----------------------------------- */
 
 struct tess_revoke {

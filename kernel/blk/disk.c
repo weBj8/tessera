@@ -54,6 +54,9 @@ void tess_unlock(struct tess_sb *s)
 	if (s->fs && !READ_ONCE(s->committing) && READ_ONCE(s->mounted) &&
 	    tess_fs_commit_due(s->fs))
 		queue_work(tm.wq, &s->commit_work);
+	if (s->fs && !READ_ONCE(s->alloc_running) && READ_ONCE(s->mounted) &&
+	    tess_fs_alloc_urgent(s->fs))
+		mod_delayed_work(tm.wq, &s->alloc_work, 0);
 	WRITE_ONCE(s->lock_pid, 0);
 	memalloc_nofs_restore(s->nofs);
 	mutex_unlock(&s->lock);
@@ -2098,6 +2101,14 @@ static int open_member(struct tess_sb *s, struct tess_disk *d, u32 i,
 		bf = bdev_file_open_by_path(path,
 					    BLK_OPEN_READ | BLK_OPEN_WRITE,
 					    &tm, NULL);
+		if (IS_ERR(bf) && PTR_ERR(bf) == -ENOENT) {
+			dev_t dev = tess_served_dev(path);
+
+			if (dev)
+				bf = bdev_file_open_by_dev(dev,
+					BLK_OPEN_READ | BLK_OPEN_WRITE,
+					&tm, NULL);
+		}
 		if (IS_ERR(bf)) {
 			pr_err("tessera: cannot open %s: %ld\n", path,
 			       PTR_ERR(bf));

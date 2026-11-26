@@ -82,6 +82,15 @@ pub enum JobCmd {
         version: Bytes,
         level: u32,
     } = 6,
+    /// Active read-write mounts on `node` (§17.3).
+    Mounts {
+        node: u32,
+        mounted: Vec<Bytes>,
+    } = 7,
+    /// Wake watermark policy runner for `fs` after a data-pool `NoSpace` (§17.3).
+    PolicyWake {
+        fs: Bytes,
+    } = 8,
 }
 
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]

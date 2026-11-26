@@ -1004,6 +1004,7 @@ pub struct Effects {
     pub data: Vec<(Loc, Alts, Vec<u8>)>,
     pub freed: Vec<(u32, u64)>,
     pub allocated: u64,
+    pub allocated_disks: Vec<u32>,
     pub owners: Vec<(Loc, u64, u64)>,
     pub short: Vec<u64>,
     /// Free full blocks of the alloc map segments changed `((disk, seg),
@@ -1015,7 +1016,7 @@ pub struct Effects {
 }
 
 /// Changes made by one operation, merged into the cache on success.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Tx {
     w: BTreeMap<Loc, (Vec<u8>, u16)>,
     /// Metadata blocks of `w` whose CRC is computed in [`Tx::apply`].
@@ -1042,7 +1043,7 @@ pub struct Tx {
 }
 
 /// The rarely used parts of a [`Tx`].
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct TxExtra {
     /// Metadata blocks moved by this transaction (`old`, `new`, length):
     /// their units are read from `old` until [`Tx::apply`] moves them in
@@ -1067,6 +1068,7 @@ pub struct TxExtra {
     pub seg_free: Vec<((u32, u32), u32)>,
     pub ino_used: Vec<(u32, u32)>,
     pub ino_delta: i64,
+    pub allocated_disks: Vec<u32>,
 }
 
 impl Tx {
@@ -1078,6 +1080,13 @@ impl Tx {
     /// Block 0 of the inode file as this transaction left it.
     pub fn ifile_root(&self) -> Option<tess_format::addr::BlockPtr> {
         self.x.as_ref().and_then(|x| x.ifile_root)
+    }
+
+    /// Count blocks allocated by this transaction on disks matching `f`.
+    pub fn allocated_on_disks(&self, mut f: impl FnMut(u32) -> bool) -> u64 {
+        self.x.as_ref().map_or(0, |x| {
+            x.allocated_disks.iter().filter(|&&d| f(d)).count() as u64
+        })
     }
 
     /// Where the unit at `loc` is read from: a block this transaction
@@ -1191,6 +1200,19 @@ impl Tx {
         }
     }
 
+    /// Restore this transaction to `saved`, recycling any unit buffers
+    /// allocated after `saved` was taken.
+    #[inline(never)]
+    pub fn rollback_to(&mut self, saved: Self, cache: &mut Cache) {
+        let old_w = core::mem::take(&mut self.w);
+        *self = saved;
+        for (loc, (data, _)) in old_w {
+            if !self.w.contains_key(&loc) {
+                cache.recycle(data);
+            }
+        }
+    }
+
     /// Merge into the cache; returns the side effects to apply.
     pub fn apply(self, cache: &mut Cache) -> Effects {
         let x = self.x.map(|b| *b).unwrap_or_default();
@@ -1227,6 +1249,7 @@ impl Tx {
             ino_delta: x.ino_delta,
             freed: self.freed,
             allocated: self.allocated,
+            allocated_disks: x.allocated_disks,
         }
     }
 }

@@ -472,6 +472,7 @@ static void tess_prep_work_fn(struct work_struct *w)
 		WRITE_ONCE(s->dir_ship, tess_fs_dir_ship(s->fs));
 		WRITE_ONCE(s->attr_probe, tess_fs_attr_probe(s->fs));
 		WRITE_ONCE(s->file_ship, tess_fs_file_ship(s->fs));
+		WRITE_ONCE(s->heat_on, tess_fs_heat_enabled(s->fs) != 0);
 		/* A disk of the descriptor set went down (§7.2): move it. */
 		if (!move && !READ_ONCE(s->expelled) && !READ_ONCE(s->withdrawn) &&
 		    tess_fs_desc_wants_move(s->fs)) {
@@ -499,6 +500,41 @@ static void tess_prep_work_fn(struct work_struct *w)
 			pr_info("tessera: descriptor of %16phN moved off a down disk\n",
 				move->fs_id);
 		tess_mount_put(move);
+	}
+	for (;;) {
+		struct tess_sb *tier = NULL;
+		int err;
+
+		mutex_lock(&tm.mounts_lock);
+		list_for_each_entry(s, &tm.mounts, list) {
+			tess_lock(s);
+			WRITE_ONCE(s->heat_on,
+				   tess_fs_heat_enabled(s->fs) != 0);
+			if (!tier && !READ_ONCE(s->expelled) &&
+			    !READ_ONCE(s->withdrawn) &&
+			    tess_fs_wants_tiering(s->fs)) {
+				atomic_inc(&s->refs);
+				tier = s;
+			}
+			tess_unlock(s);
+		}
+		mutex_unlock(&tm.mounts_lock);
+		if (!tier)
+			break;
+		err = tess_meta_begin(tier, TESS_MODE_XW);
+		if (!err) {
+			err = TESS_RUN(tier, tess_fs_enable_tiering(tier->fs));
+			WRITE_ONCE(tier->heat_on,
+				   tess_fs_heat_enabled(tier->fs) != 0);
+			tess_meta_end(tier);
+		}
+		if (err) {
+			pr_warn("tessera: enabling tiering on %16phN: %d\n",
+				tier->fs_id, err);
+			tess_mount_put(tier);
+			break;
+		}
+		tess_mount_put(tier);
 	}
 }
 

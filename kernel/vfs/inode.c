@@ -103,6 +103,16 @@ static int tess_update_time(struct inode *inode, enum fs_update_time type,
 	if (err <= 0)
 		return err;
 	sa.atime = tts(inode_get_atime(inode));
+	if (S_ISREG(inode->i_mode) && READ_ONCE(s->heat_on)) {
+		struct tess_inode *ti = TESS_I(inode);
+		unsigned long now_j = jiffies, prev = READ_ONCE(ti->heat_at);
+
+		if ((!prev || time_after_eq(now_j, prev + TESS_HEAT_INTERVAL)) &&
+		    atomic_xchg(&ti->uncached_read, 0)) {
+			WRITE_ONCE(ti->heat_at, now_j ? now_j : 1);
+			sa.valid |= TESS_SET_HEAT;
+		}
+	}
 	err = tess_meta_begin(s, TESS_MODE_XW);
 	if (err)
 		return err;
@@ -1392,7 +1402,15 @@ static bool reap_send(struct tess_sb *s, u32 node, const struct tess_reap *r)
 	op->now = tess_now();
 	err = tess_dir_call(node, s->fs_id, op, &rep);
 	kfree(op);
-	return !err && !rep.err && !(rep.flags & TESS_DIRR_NOT_METANODE);
+	if (!err && !rep.err && !(rep.flags & TESS_DIRR_NOT_METANODE)) {
+		if (node < 256) {
+			spin_lock(&s->reap_lock);
+			__set_bit(node, s->reap_nodes);
+			spin_unlock(&s->reap_lock);
+		}
+		return true;
+	}
+	return false;
 }
 
 static int reap_one(struct tess_sb *s, const struct tess_reap *r)
@@ -1602,6 +1620,27 @@ int tess_reap_here(struct tess_sb *s, u64 ino, u32 gen)
 void tess_reap_flush(struct tess_sb *s)
 {
 	flush_delayed_work(&s->reap_work);
+}
+
+/* Commit remote nodes that reaped files for this mount so their freed blocks
+ * leave quarantine and reach the allocation manager before syncfs returns. */
+int tess_reap_commit(struct tess_sb *s)
+{
+	DECLARE_BITMAP(nodes, 256);
+	unsigned int node;
+
+	spin_lock(&s->reap_lock);
+	bitmap_copy(nodes, s->reap_nodes, 256);
+	bitmap_zero(s->reap_nodes, 256);
+	spin_unlock(&s->reap_lock);
+	for_each_set_bit(node, nodes, 256) {
+		int e = tess_dir_commit_node(s, node);
+
+		if (e && e != -EAGAIN && e != -ETIMEDOUT && e != -ENOTCONN &&
+		    e != -ECONNRESET && e != -EBUSY && e != TESS_ERECOVERING)
+			return e;
+	}
+	return 0;
 }
 
 /* Shed what can go now; mount locked, returned unlocked (the actions

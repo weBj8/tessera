@@ -923,6 +923,26 @@ impl TokServer {
             .unwrap_or_default()
     }
 
+    /// `(pool, region)` pairs of `AllocRegion` tokens in `fs` currently held
+    /// in `XW` by any node other than `except` (§10.7).
+    pub fn other_xw_alloc_regions(&self, fs: &[u8; 16], except: NodeId) -> Vec<(u16, u32)> {
+        let Some(keys) = self.fss.get(fs) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (k, st) in keys {
+            if let TokenKey::AllocRegion { pool, region } = *k
+                && st
+                    .holders
+                    .iter()
+                    .any(|h| h.node != except && h.mode == Mode::Xw)
+            {
+                out.push((pool, region));
+            }
+        }
+        out
+    }
+
     /// Holders of `key` with their bytes and grant seqs (for tests).
     pub fn holder_ranges(
         &self,

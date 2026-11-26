@@ -244,6 +244,7 @@ int tess_alloc_report_call(const u8 fs_id[16], const void *rep, size_t rep_len,
 			   void *buf, size_t cap, size_t *len);
 int tess_served_reopen(void);
 void tess_served_close(void);
+dev_t tess_served_dev(const char *want);
 
 /* ctl/genl.c */
 int tess_genl_init(void);
@@ -370,8 +371,10 @@ struct tess_sb {
 	bool commit_starting;
 	wait_queue_head_t commit_wq;
 	/* Reports to the allocation manager (§10.7), and their buffers. */
+	struct mutex alloc_lock;
 	struct delayed_work alloc_work;
 	void *alloc_rep, *alloc_sum;
+	bool alloc_running;
 	bool mounted;
 	u8 fs_id[16];
 	u32 token_server;
@@ -410,6 +413,7 @@ struct tess_sb {
 	 * map its blocks and publish its size (FMAP/FWRITTEN/FSIZE, §9.9):
 	 * the committed feature level is 5 or more. */
 	bool file_ship;
+	bool heat_on;			/* FILE_HEAT tracking active (§17.4) */
 	atomic_t data_pending;
 	atomic_t data_retires;
 	atomic_t data_commits;		/* commits that may have made pieces durable */
@@ -445,6 +449,7 @@ struct tess_sb {
 	struct list_head reaps;
 	unsigned int n_reaps;
 	unsigned long reap_since;
+	DECLARE_BITMAP(reap_nodes, 256);
 	struct delayed_work reap_work;
 	/* Gives back the tokens of inode record units freed here
 	 * (tess_shed_work, §9.8); queued after each batch of reaps. */
@@ -505,7 +510,13 @@ struct tess_inode {
 	atomic64_t fdata_seq, fdata_flushed;
 	/* In-flight UNWRITTEN async O_DIRECT block ranges, under vfs.i_lock. */
 	struct list_head uw_dios;
+	/* Uncached disk read seen since last FILE_HEAT bump (§17.4). */
+	atomic_t uncached_read;
+	unsigned long heat_at;
 };
+
+/* Minimum interval between FILE_HEAT updates per inode per node (§17.4). */
+#define TESS_HEAT_INTERVAL (60 * HZ)
 
 /*
  * Access pattern of one open regular file (§11.5): the last accesses
@@ -640,6 +651,15 @@ void tess_lock_reporting(struct tess_sb *s, const char *why,
 		if (__r == TESS_NEED_DRAIN) {				\
 			__e = ++__n > TESS_MAX_RETRIES ? -EIO		\
 							: tess_data_drain(s); \
+			if (__e) {					\
+				__r = __e;				\
+				break;					\
+			}						\
+			continue;					\
+		}							\
+		if (__r == TESS_NEED_ALLOC) {				\
+			__e = ++__n > TESS_MAX_RETRIES ? -EIO		\
+							: tess_alloc_sync_locked(s); \
 			if (__e) {					\
 				__r = __e;				\
 				break;					\
@@ -921,6 +941,8 @@ static inline void tess_data_committed(struct tess_sb *s)
 int tess_fs_register(void);
 void tess_fs_unregister(void);
 void tess_ioend_work(struct work_struct *w);
+void tess_alloc_sync(struct tess_sb *s, bool recount);
+int tess_alloc_sync_locked(struct tess_sb *s);
 
 /* vfs/inode.c */
 extern const struct inode_operations tess_dir_iops;
@@ -961,6 +983,7 @@ void tess_reap_work(struct work_struct *work);
 void tess_shed(struct tess_sb *s);
 void tess_shed_work(struct work_struct *work);
 void tess_reap_flush(struct tess_sb *s);
+int tess_reap_commit(struct tess_sb *s);
 void tess_reap_drop(struct tess_sb *s);
 void tess_mark_freed(struct inode *inode);
 int tess_dirsync(struct inode *dir, int err);
@@ -980,6 +1003,7 @@ int tess_dir_ship(struct tess_sb *s, u32 node, struct tess_dirop *op,
 struct tess_dirop *tess_dirop_new(struct inode *dir, u32 op,
 				  const struct qstr *name);
 int tess_dir_commit(struct tess_sb *s);
+int tess_dir_commit_node(struct tess_sb *s, u32 node);
 bool tess_dir_serving(void);
 /* d_time of a dentry got from a metanode: always looked up again. */
 #define TESS_DENTRY_SHIPPED ((unsigned long)-1)

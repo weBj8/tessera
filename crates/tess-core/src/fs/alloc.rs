@@ -75,6 +75,10 @@ pub struct AllocState {
     committing: BTreeSet<(u32, u64)>,
     /// Free blocks, from the mount-time scan plus committed changes.
     pub free_blocks: u64,
+    /// Per-disk local free block count (mount count plus committed changes).
+    pub disk_free: BTreeMap<u32, u64>,
+    /// Set when a non-freeing data allocation hits `FsError::NoSpace` (§17.3).
+    pub data_nospace: bool,
     /// The operation running frees space (unlink, truncate, punch): it
     /// may use the reserve (§10.6).
     pub freeing: bool,
@@ -116,6 +120,7 @@ pub struct Inflight {
     seed: bool,
     delta_blocks: i64,
     delta_inodes: i64,
+    disk_deltas: BTreeMap<u32, i64>,
 }
 
 /// The manager's last summary.
@@ -127,6 +132,22 @@ pub struct MgrView {
     pub base_free: Option<u64>,
     /// Used inodes, if every count is known.
     pub used_inodes: Option<u64>,
+    /// `(pool, region)` pairs of `AllocRegion` tokens currently held in `XW`
+    /// by nodes other than this one (§10.7).
+    pub peer_xw: BTreeSet<(u16, u32)>,
+}
+
+/// Per-pool state for GPFS-style low-space region reclamation (§10.7).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReclaimPhase {
+    #[default]
+    Idle,
+    /// Sent `NeedAlloc` to refresh `MgrView` and `peer_xw`.
+    RecallPeers,
+    /// Downgraded peers' `XW` regions to `RO`; fetching their reported counts.
+    FetchAfterRecall,
+    /// Synchronized with peers when free blocks stood at `free_at`.
+    Synced { free_at: u64 },
 }
 
 /// This node's side of the allocation manager (§10.7): what it changed
@@ -141,6 +162,8 @@ pub struct MgrState {
     pub inos: BTreeMap<u32, u32>,
     /// Blocks freed minus blocks allocated since the last report.
     pub delta_blocks: i64,
+    /// Per-disk blocks freed minus allocated since the last report.
+    pub disk_deltas: BTreeMap<u32, i64>,
     /// Inodes allocated minus inodes freed since the last report.
     pub delta_inodes: i64,
     pub inflight: BTreeMap<u64, Inflight>,
@@ -153,6 +176,11 @@ pub struct MgrState {
     /// ... and there is none: count the maps again.
     pub recount: bool,
     pub view: Option<MgrView>,
+    /// Low-space region reclamation state per pool (§10.7).
+    pub reclaim: BTreeMap<u16, ReclaimPhase>,
+    /// Unmapped `INODE_FILE` block whose growth already triggered a summary
+    /// refresh (`NeedAlloc`, §10.1).
+    pub ifile_checked_lb: Option<u64>,
     /// Used inodes as this node counts them (mount count and its own
     /// changes): `statfs` until the manager knows them.
     pub used_local: i64,
@@ -169,6 +197,12 @@ impl MgrState {
         }
         let freed = eff.freed.len() as i64;
         self.delta_blocks += freed - eff.allocated as i64;
+        for &(d, _) in &eff.freed {
+            *self.disk_deltas.entry(d).or_insert(0) += 1;
+        }
+        for &d in &eff.allocated_disks {
+            *self.disk_deltas.entry(d).or_insert(0) -= 1;
+        }
         self.delta_inodes += eff.ino_delta;
         self.used_local += eff.ino_delta;
     }
@@ -212,6 +246,7 @@ impl MgrState {
                 }
                 f.delta_blocks = core::mem::take(&mut self.delta_blocks);
                 f.delta_inodes = core::mem::take(&mut self.delta_inodes);
+                f.disk_deltas = core::mem::take(&mut self.disk_deltas);
                 let segs = f
                     .segs
                     .iter()
@@ -233,8 +268,18 @@ impl MgrState {
     /// delivered: its entries are sent again unless newer ones are).
     /// `taking` are the disks that take new blocks.
     pub fn done(&mut self, id: u64, sum: Option<tess_proto::msg::AllocSummary>, taking: &[u32]) {
+        self.done_ext(id, sum.map(|s| (s, Vec::new())), taking);
+    }
+
+    /// [`MgrState::done`] with the peer `XW` region list from `EXT_ALLOC_HELD`.
+    pub fn done_ext(
+        &mut self,
+        id: u64,
+        sum: Option<(tess_proto::msg::AllocSummary, Vec<(u16, u32)>)>,
+        taking: &[u32],
+    ) {
         let f = self.inflight.remove(&id);
-        let Some(sum) = sum else {
+        let Some((sum, peer_xw)) = sum else {
             if let Some(f) = f {
                 if f.seed {
                     for ((disk, seg), free) in f.segs {
@@ -251,11 +296,27 @@ impl MgrState {
                     }
                     self.delta_blocks += f.delta_blocks;
                     self.delta_inodes += f.delta_inodes;
+                    for (d, v) in f.disk_deltas {
+                        *self.disk_deltas.entry(d).or_insert(0) += v;
+                    }
+                }
+            }
+            for ph in self.reclaim.values_mut() {
+                if matches!(
+                    ph,
+                    ReclaimPhase::RecallPeers | ReclaimPhase::FetchAfterRecall
+                ) {
+                    *ph = ReclaimPhase::Synced { free_at: 0 };
                 }
             }
             return;
         };
         let mut v = MgrView::default();
+        // Inserted one by one: collecting into `BTreeSet` pulls in `driftsort`
+        // (4 KiB stack frame, over the 2 KiB kernel limit).
+        for pr in peer_xw {
+            v.peer_xw.insert(pr);
+        }
         for d in sum.disks {
             v.regions.insert(d.disk, d.regions);
         }
@@ -273,6 +334,11 @@ impl MgrState {
             v.used_inodes = Some(sum.used_inodes);
         }
         self.view = Some(v);
+        for ph in self.reclaim.values_mut() {
+            if *ph == ReclaimPhase::FetchAfterRecall {
+                *ph = ReclaimPhase::Synced { free_at: u64::MAX };
+            }
+        }
         self.want_seed = sum.want_seed;
         if !sum.want_seed {
             self.seed_segs = Vec::new();
@@ -285,6 +351,35 @@ impl MgrState {
             // Asked again after the seed was sent: what it lacks was lost
             // since (a failed node's regions). Count again.
             self.recount = true;
+        }
+    }
+
+    /// Whether background `alloc_work` should wake early to publish a batch
+    /// of local allocations or frees (§10.7).
+    pub fn urgent(&self) -> bool {
+        self.segs.len() > 64
+            || self.inos.len() > 16
+            || self.disk_deltas.values().any(|d| d.unsigned_abs() >= 32)
+    }
+
+    /// Whether `self` holds unreported changes for `key` (`AllocRegion` or
+    /// `InoRegion`), to be flushed before `XW` on `key` is given up (§10.7).
+    pub fn has_region_changes(
+        &self,
+        key: &tess_proto::types::TokenKey,
+        geo: &super::geo::Geometry,
+    ) -> bool {
+        match *key {
+            tess_proto::types::TokenKey::AllocRegion { pool, region } => {
+                self.segs.keys().any(|&(disk, seg)| {
+                    geo.disk(disk).is_ok_and(|d| {
+                        d.pool == pool
+                            && u64::from(seg) / geo.segs_per_region(d).max(1) == u64::from(region)
+                    })
+                })
+            }
+            tess_proto::types::TokenKey::InoRegion { region } => self.inos.contains_key(&region),
+            _ => false,
         }
     }
 
@@ -308,6 +403,22 @@ impl MgrState {
     pub fn free_blocks(&self) -> Option<u64> {
         let base = self.view.as_ref()?.base_free?;
         Some((base as i64).saturating_add(self.deltas().0).max(0) as u64)
+    }
+
+    /// Free blocks on `disk` from the manager's summary plus local deltas.
+    pub fn disk_free(&self, disk: u32) -> Option<u64> {
+        let r = self.view.as_ref()?.regions.get(&disk)?;
+        if r.contains(&u64::MAX) {
+            return None;
+        }
+        let base: u64 = r.iter().copied().sum();
+        let inflight: i64 = self
+            .inflight
+            .values()
+            .filter_map(|f| f.disk_deltas.get(&disk))
+            .sum();
+        let delta = inflight + self.disk_deltas.get(&disk).copied().unwrap_or(0);
+        Some((base as i64).saturating_add(delta).max(0) as u64)
     }
 
     /// Used inodes of the file system (the manager's, else this node's
@@ -411,14 +522,28 @@ impl AllocState {
         self.free_blocks = self.free_blocks.saturating_sub(n);
     }
 
+    /// Account per-disk blocks allocated by a committed transaction.
+    pub fn allocated_on(&mut self, disks: &[u32]) {
+        for &d in disks {
+            if let Some(f) = self.disk_free.get_mut(&d) {
+                *f = f.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Free blocks on `disk`: the manager's count when known, else local.
+    pub fn disk_free_estimate(&self, disk: u32) -> u64 {
+        self.mgr
+            .disk_free(disk)
+            .unwrap_or_else(|| self.disk_free.get(&disk).copied().unwrap_or(0))
+    }
+
     /// Free blocks for the reserve (§10.6): the cluster-wide count when the
     /// allocation manager knows it (§10.7), else this node's.
     pub fn free_estimate(&self) -> u64 {
         self.mgr.free_blocks().unwrap_or(self.free_blocks)
     }
 
-    /// The journal holding the frees is durable: blocks become reusable.
-    /// Returns them.
     /// Freed blocks waiting for the next commit.
     pub fn n_quarantined(&self) -> u64 {
         (self.quarantine.len() + self.committing.len()) as u64
@@ -434,11 +559,17 @@ impl AllocState {
     /// That commit is durable: its freed blocks are reusable. Returns them.
     pub fn release_committing(&mut self) -> BTreeSet<(u32, u64)> {
         self.free_blocks += self.committing.len() as u64;
+        for &(d, _) in &self.committing {
+            *self.disk_free.entry(d).or_insert(0) += 1;
+        }
         core::mem::take(&mut self.committing)
     }
 
     pub fn release_quarantine(&mut self) -> BTreeSet<(u32, u64)> {
         self.free_blocks += self.quarantine.len() as u64;
+        for &(d, _) in &self.quarantine {
+            *self.disk_free.entry(d).or_insert(0) += 1;
+        }
         core::mem::take(&mut self.quarantine)
     }
 }
@@ -529,12 +660,158 @@ impl Ctx<'_> {
     /// are kept for operations that free space (§10.6): a file system
     /// filled by writes can still delete and truncate (a snapshot's
     /// copy-on-write of the indirect blocks they change needs blocks).
+    /// Metadata reserve on pool 0 (`system`, §10.6): see
+    /// [`super::geo::Geometry::pool0_meta_reserve`].
+    pub fn pool0_meta_reserve(&self) -> u64 {
+        self.geo.pool0_meta_reserve()
+    }
+
+    /// Estimated free blocks on pool 0 disks that take metadata, minus blocks
+    /// allocated on those disks by this transaction so far.
+    pub fn pool0_meta_free_estimate(&self) -> u64 {
+        let down = &self.alloc.down;
+        let base: u64 = self
+            .geo
+            .disks
+            .iter()
+            .filter(|d| d.takes(Use::Meta) && !down.contains(&d.index))
+            .map(|d| self.alloc.disk_free_estimate(d.index))
+            .sum();
+        let taken = self.tx.allocated_on_disks(|d| {
+            self.geo
+                .disk(d)
+                .is_ok_and(|x| x.takes(Use::Meta) && !down.contains(&x.index))
+        });
+        base.saturating_sub(taken)
+    }
+
+    /// Whether metadata space in `system` is low enough that inode allocation
+    /// should reuse already-mapped inode segments and avoid speculative
+    /// `INODE_FILE` preallocation (§7.5, §10.1).
+    pub fn pool0_meta_low(&self) -> bool {
+        let grow = super::ops::IFILE_GROW * u64::from(self.geo.repl_meta.max(1));
+        let free = self.alloc.free_estimate().saturating_sub(self.tx.allocated);
+        free <= RESERVE_BLOCKS.saturating_add(grow)
+            || self.pool0_meta_free_estimate() <= self.pool0_meta_reserve().saturating_add(grow)
+    }
+
+    /// GPFS-style low-space region reclamation (§10.7): refresh the allocation
+    /// manager summary (`NeedAlloc`) and downgrade peers' `XW` `AllocRegion`
+    /// tokens matching `pool_filter` (`None` = all pools) to `RO` (`NeedTok`),
+    /// forcing peers to commit and report exact bitmap counts before crossing
+    /// `hard_mark`.
+    #[inline(never)]
+    fn reclaim_pool(
+        &mut self,
+        slot_key: u16,
+        pool_filter: Option<u16>,
+        cur_free: u64,
+        low_mark: u64,
+        hard_mark: u64,
+    ) -> Result<(), FsError> {
+        if self.alloc.freeing || !self.locks.enabled || self.alloc.mgr.view.is_none() {
+            return Ok(());
+        }
+        if cur_free > low_mark {
+            if cur_free > low_mark.saturating_add(64) {
+                self.alloc.mgr.reclaim.remove(&slot_key);
+            }
+            return Ok(());
+        }
+        let phase = self
+            .alloc
+            .mgr
+            .reclaim
+            .get(&slot_key)
+            .copied()
+            .unwrap_or_default();
+        match phase {
+            ReclaimPhase::Idle => {
+                self.alloc
+                    .mgr
+                    .reclaim
+                    .insert(slot_key, ReclaimPhase::RecallPeers);
+                Err(FsError::NeedAlloc)
+            }
+            ReclaimPhase::RecallPeers => {
+                let peer_regions: Vec<(u16, u32)> = self
+                    .alloc
+                    .mgr
+                    .view
+                    .as_ref()
+                    .map(|v| {
+                        v.peer_xw
+                            .iter()
+                            .copied()
+                            .filter(|&(p, _)| pool_filter.is_none_or(|want| p == want))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if peer_regions.is_empty() {
+                    self.alloc
+                        .mgr
+                        .reclaim
+                        .insert(slot_key, ReclaimPhase::Synced { free_at: cur_free });
+                    return Ok(());
+                }
+                for (pool, r) in peer_regions {
+                    let key = tess_proto::types::TokenKey::AllocRegion { pool, region: r };
+                    self.need(key, tess_proto::types::Mode::Ro)?;
+                }
+                self.alloc
+                    .mgr
+                    .reclaim
+                    .insert(slot_key, ReclaimPhase::FetchAfterRecall);
+                Err(FsError::NeedAlloc)
+            }
+            ReclaimPhase::FetchAfterRecall => Err(FsError::NeedAlloc),
+            ReclaimPhase::Synced { free_at } => {
+                let recorded = if free_at == u64::MAX || cur_free > free_at {
+                    self.alloc
+                        .mgr
+                        .reclaim
+                        .insert(slot_key, ReclaimPhase::Synced { free_at: cur_free });
+                    cur_free
+                } else {
+                    free_at
+                };
+                if cur_free <= hard_mark && recorded > hard_mark {
+                    self.alloc
+                        .mgr
+                        .reclaim
+                        .insert(slot_key, ReclaimPhase::RecallPeers);
+                    return Err(FsError::NeedAlloc);
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub fn alloc_for(&mut self, u: Use) -> Result<DiskAddr, FsError> {
         // The blocks this transaction took so far are not in the count yet
         // (it changes when the transaction is applied).
-        let free = self.alloc.free_estimate().saturating_sub(self.tx.allocated);
-        if !self.alloc.freeing && free <= RESERVE_BLOCKS {
-            return Err(FsError::NoSpace);
+        let peers = u64::from(self.alloc.n_nodes.saturating_sub(1));
+        if !self.alloc.freeing {
+            let free0 = self.alloc.free_estimate().saturating_sub(self.tx.allocated);
+            let low = RESERVE_BLOCKS.saturating_add(peers * 64);
+            self.reclaim_pool(u16::MAX, None, free0, low, RESERVE_BLOCKS)?;
+            let free = self.alloc.free_estimate().saturating_sub(self.tx.allocated);
+            if free <= RESERVE_BLOCKS {
+                if matches!(u, Use::Data(_)) {
+                    self.alloc.data_nospace = true;
+                }
+                return Err(FsError::NoSpace);
+            }
+        }
+        if u == Use::Data(0) && !self.alloc.freeing {
+            let rsv = self.pool0_meta_reserve();
+            let margin = (peers * 128).min(rsv.saturating_mul(2));
+            let mfree0 = self.pool0_meta_free_estimate();
+            self.reclaim_pool(0, Some(0), mfree0, rsv.saturating_add(margin), rsv)?;
+            if self.pool0_meta_free_estimate() <= rsv {
+                self.alloc.data_nospace = true;
+                return Err(FsError::NoSpace);
+            }
         }
         let nr = self.alloc.regions.len();
         let down = &self.alloc.down;
@@ -571,6 +848,9 @@ impl Ctx<'_> {
                     }
                 }
             }
+        }
+        if matches!(u, Use::Data(_)) && !self.alloc.freeing {
+            self.alloc.data_nospace = true;
         }
         Err(FsError::NoSpace)
     }
@@ -735,6 +1015,7 @@ impl Ctx<'_> {
                     self.seg_changed(&d, r, k, ff);
                     self.alloc.hint.insert((r, disk), seg_first + b + 1);
                     self.tx.allocated += 1;
+                    self.tx.x().allocated_disks.push(disk);
                     return Ok(Some(seg_first + b));
                 }
                 k += 1;
@@ -853,14 +1134,145 @@ impl Ctx<'_> {
         (base, hint)
     }
 
+    fn claim_ino(
+        &mut self,
+        r: u32,
+        a: &BlockPtr,
+        exp: &tess_format::block::Expect,
+        ino: u64,
+        pos: u32,
+        hint: u64,
+    ) -> Result<u64, FsError> {
+        let per_unit = self.ino_per_unit();
+        let used = self.block_mut(a, exp, |pl| {
+            let mut m = InoMap::new(pl)?;
+            m.set(ino, InoState::Used)?;
+            Ok(m.as_ref().n_used())
+        })?;
+        let x = self.tx.x();
+        x.ino_used.push((r, used));
+        x.ino_delta += 1;
+        let next_unit = (ino / per_unit + 1) * per_unit;
+        if next_unit > hint {
+            self.alloc.ino_hint.insert(r, next_unit);
+        }
+        self.alloc.ino_unit.insert(pos, ino + 1);
+        Ok(ino)
+    }
+
+    /// Inode segment manager (`--inode-segment-mgr`, §10.1): find and claim a
+    /// free inode inside blocks of `INODE_FILE` that are already mapped on
+    /// disk, avoiding any new physical metadata block allocation. Searches
+    /// whole free record units first (keeping per-node `InodeRec` isolation),
+    /// then any free inode in mapped blocks.
+    #[inline(never)]
+    pub(super) fn alloc_ino_in_mapped(
+        &mut self,
+        for_slot: Option<u16>,
+    ) -> Result<Option<u64>, FsError> {
+        let ipb = self.geo.inodes_per_block();
+        let per_unit = self.ino_per_unit();
+        let pos = for_slot.map_or(self.alloc.node_pos, u32::from);
+        let regions = if pos == self.alloc.node_pos {
+            self.alloc.ino_regions.clone()
+        } else {
+            region_order(self.geo.n_ino_regions, pos, self.alloc.n_nodes)
+        };
+        if let Some(rest_ino) = self
+            .alloc
+            .ino_unit
+            .get(&pos)
+            .copied()
+            .filter(|i| !i.is_multiple_of(per_unit))
+        {
+            let lb = rest_ino / ipb;
+            if let Ok(r) = self.geo.ino_region(rest_ino)
+                && (lb == 0 || self.bmap(sysino::INODE_FILE, lb, Create::No)?.is_some())
+            {
+                let (a, exp) = self.ino_map(r)?;
+                let (_, hint) = self.ino_cursor(r);
+                let map = InoMapRef::open(self.block(&a, &exp)?)?;
+                if map.state(rest_ino) == Some(InoState::Free) {
+                    return self.claim_ino(r, &a, &exp, rest_ino, pos, hint).map(Some);
+                }
+            }
+        }
+        for whole in [true, false] {
+            for &r in &regions {
+                let (base, hint) = self.ino_cursor(r);
+                let reg_end = (u64::from(r) + 1) * u64::from(INOS_PER_REGION);
+                if base >= reg_end {
+                    continue;
+                }
+                let lb_base = base / ipb;
+                let lb_end = reg_end.div_ceil(ipb);
+                // Skip regions with no mapped INODE_FILE blocks without taking InoRegion{r}.
+                let has_mapped = if lb_base == 0 {
+                    true
+                } else {
+                    self.next_mapped(sysino::INODE_FILE, lb_base)?
+                        .is_some_and(|(l, ..)| l < lb_end)
+                };
+                if !has_mapped {
+                    continue;
+                }
+                let (a, exp) = self.ino_map(r)?;
+                let full = {
+                    let map = InoMapRef::open(self.block(&a, &exp)?)?;
+                    map.n_used() >= map.n_inodes()
+                };
+                if full {
+                    continue;
+                }
+                for (span_lo, span_hi) in [(hint.max(base), reg_end), (base, hint.min(reg_end))] {
+                    if span_lo >= span_hi {
+                        continue;
+                    }
+                    let mut lb = span_lo / ipb;
+                    let span_lb_end = span_hi.div_ceil(ipb);
+                    while lb < span_lb_end {
+                        if lb > 0 {
+                            match self.next_mapped(sysino::INODE_FILE, lb)? {
+                                Some((m, ..)) if m < span_lb_end => lb = m,
+                                _ => break,
+                            }
+                        }
+                        let blk_lo = (lb * ipb).max(span_lo);
+                        let blk_hi = ((lb + 1) * ipb).min(span_hi);
+                        let found = {
+                            let map = InoMapRef::open(self.block(&a, &exp)?)?;
+                            if whole {
+                                free_unit_in(&map, blk_lo, blk_hi, per_unit)
+                            } else {
+                                map.find_free(blk_lo).filter(|&i| i < blk_hi)
+                            }
+                        };
+                        if let Some(ino) = found {
+                            return self.claim_ino(r, &a, &exp, ino, pos, hint).map(Some);
+                        }
+                        lb += 1;
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Allocate an inode number for the node in log slot `for_slot`
     /// (`None`: this node; else the node a directory metanode creates it
     /// for, §9.8), from that node's inode regions first, as it would
     /// itself: unlinking and freeing its files then change its own
     /// regions' maps, not the metanode's. It goes in the record unit last
     /// given to that node while that has room, else in a unit no inode is
-    /// used in; only a map without such a unit gives any free inode.
+    /// used in; only a map without such a unit gives any free inode. When
+    /// metadata space in `system` is low (§10.1), already-mapped blocks of
+    /// `INODE_FILE` are searched first before expanding `INODE_FILE`.
     pub fn alloc_ino(&mut self, for_slot: Option<u16>) -> Result<u64, FsError> {
+        if self.pool0_meta_low()
+            && let Some(ino) = self.alloc_ino_in_mapped(for_slot)?
+        {
+            return Ok(ino);
+        }
         let per_unit = self.ino_per_unit();
         let pos = for_slot.map_or(self.alloc.node_pos, u32::from);
         let regions = if pos == self.alloc.node_pos {
@@ -894,20 +1306,7 @@ impl Ctx<'_> {
                         .or_else(|| map.find_free(base).filter(|i| *i < hint))
                 };
                 let Some(ino) = found else { continue };
-                let used = self.block_mut(&a, &exp, |pl| {
-                    let mut m = InoMap::new(pl)?;
-                    m.set(ino, InoState::Used)?;
-                    Ok(m.as_ref().n_used())
-                })?;
-                let x = self.tx.x();
-                x.ino_used.push((r, used));
-                x.ino_delta += 1;
-                let next_unit = (ino / per_unit + 1) * per_unit;
-                if next_unit > hint {
-                    self.alloc.ino_hint.insert(r, next_unit);
-                }
-                self.alloc.ino_unit.insert(pos, ino + 1);
-                return Ok(ino);
+                return self.claim_ino(r, &a, &exp, ino, pos, hint);
             }
         }
         Err(FsError::NoSpace)
@@ -1181,13 +1580,25 @@ pub fn region_order(n: u32, node_pos: u32, n_nodes: u32) -> Vec<u32> {
 /// First inode at or after `from` starting a record unit (`per_unit`
 /// inodes, aligned) whose inodes are all free.
 fn free_unit(map: &InoMapRef<'_>, from: u64, per_unit: u64) -> Option<u64> {
-    let mut from = from;
-    loop {
-        let i = map.find_free(from)?;
+    free_unit_in(map, from, u64::MAX, per_unit)
+}
+
+/// [`free_unit`] bounded to `[from, end)`.
+fn free_unit_in(map: &InoMapRef<'_>, from: u64, end: u64, per_unit: u64) -> Option<u64> {
+    let mut cur = from.div_ceil(per_unit) * per_unit;
+    while cur.saturating_add(per_unit) <= end {
+        let i = map.find_free(cur)?;
+        if i >= end {
+            return None;
+        }
         let u = i / per_unit * per_unit;
-        if u == i && (u..u + per_unit).all(|j| map.state(j) == Some(InoState::Free)) {
+        if u == i
+            && u.saturating_add(per_unit) <= end
+            && (u..u + per_unit).all(|j| map.state(j) == Some(InoState::Free))
+        {
             return Some(u);
         }
-        from = u + per_unit;
+        cur = (u + per_unit).max(cur + per_unit);
     }
+    None
 }

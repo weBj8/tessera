@@ -65,6 +65,17 @@ impl Ctx<'_> {
         Ok(v)
     }
 
+    /// Name of fileset `id` (`"root"` for 0).
+    pub(crate) fn fileset_name(&mut self, id: u32) -> Result<Vec<u8>, FsError> {
+        if id == 0 {
+            return Ok(b"root".to_vec());
+        }
+        let v = self.filesets()?;
+        Ok(v.iter()
+            .find(|e| e.id == id)
+            .map_or_else(|| b"root".to_vec(), name_of))
+    }
+
     fn put_filesets(&mut self, v: &[FilesetEntry]) -> Result<(), FsError> {
         let (a, exp) = self.fsettab()?;
         self.need(

@@ -106,6 +106,12 @@ pub struct DiskInode {
     /// 0 = pointers in inode, 1..=4 indirect levels.
     pub levels: u8,
     pub fileset: u32,
+    /// Blocks `0..fast_tier_blocks` allocate in the fast-tier pool (§6.3, §17.2).
+    pub fast_tier_blocks: u32,
+    /// Access temperature in 16.16 fixed point (§17.4).
+    pub heat: u32,
+    /// Tracking period index when `heat` was last updated (§17.4).
+    pub heat_period: u32,
     pub parent_hint: u64,
     pub snap_link: u64,
     pub xattr_blk: BlockPtr,
@@ -213,9 +219,14 @@ impl DiskInode {
         w.u32(self.gid)?;
         w.u64(self.size)?;
         w.u64(self.nsub)?;
-        for t in [&self.atime, &self.mtime, &self.ctime, &self.btime] {
-            w.put(t)?;
-        }
+        w.i64(self.atime.sec)?;
+        w.u32(self.atime.nsec)?;
+        w.u32(self.heat)?;
+        w.i64(self.mtime.sec)?;
+        w.u32(self.mtime.nsec)?;
+        w.u32(self.heat_period)?;
+        w.put(&self.ctime)?;
+        w.put(&self.btime)?;
         w.u32(self.generation)?;
         w.u32(self.flags)?;
         w.u16(self.pool)?;
@@ -224,7 +235,7 @@ impl DiskInode {
         w.u8(self.levels)?;
         w.zeros(3)?;
         w.u32(self.fileset)?;
-        w.zeros(4)?;
+        w.u32(self.fast_tier_blocks)?;
         w.u64(self.parent_hint)?;
         w.u64(self.snap_link)?;
         w.put(&self.xattr_blk)?;
@@ -261,8 +272,26 @@ impl DiskInode {
         d.gid = r.u32()?;
         d.size = r.u64()?;
         d.nsub = r.u64()?;
-        d.atime = r.get()?;
-        d.mtime = r.get()?;
+        let atime_sec = r.i64()?;
+        let atime_nsec = r.u32()?;
+        if atime_nsec >= 1_000_000_000 {
+            return Err(FormatError::OutOfRange);
+        }
+        d.atime = Ts {
+            sec: atime_sec,
+            nsec: atime_nsec,
+        };
+        d.heat = r.u32()?;
+        let mtime_sec = r.i64()?;
+        let mtime_nsec = r.u32()?;
+        if mtime_nsec >= 1_000_000_000 {
+            return Err(FormatError::OutOfRange);
+        }
+        d.mtime = Ts {
+            sec: mtime_sec,
+            nsec: mtime_nsec,
+        };
+        d.heat_period = r.u32()?;
         d.ctime = r.get()?;
         d.btime = r.get()?;
         d.generation = r.u32()?;
@@ -273,7 +302,7 @@ impl DiskInode {
         d.levels = r.u8()?;
         r.zeros(3)?;
         d.fileset = r.u32()?;
-        r.zeros(4)?;
+        d.fast_tier_blocks = r.u32()?;
         d.parent_hint = r.u64()?;
         d.snap_link = r.u64()?;
         d.xattr_blk = r.get()?;

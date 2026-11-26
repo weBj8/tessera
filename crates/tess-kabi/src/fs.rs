@@ -58,6 +58,10 @@ pub const TESS_NEED_COMMIT: i32 = 5;
 /// Data the write cache logged must be written home first (§8.6): wait
 /// for a piece to be retired ([`tess_fs_data_retired`]), then retry.
 pub const TESS_NEED_DRAIN: i32 = 6;
+/// Pool space is low and the allocation manager summary should be refreshed
+/// before reclaiming regions or returning `ENOSPC` (§10.7): send an
+/// `AllocReport` and retry.
+pub const TESS_NEED_ALLOC: i32 = 7;
 /// Disk states (`MountDisk.state`).
 /// `tess_fs_map` modes: look up only; allocate a hole (zeroed); allocate
 /// for a write of the whole block (unwritten until `tess_fs_written`).
@@ -276,6 +280,8 @@ pub const TESS_SET_FLAGS: u32 = 256;
 /// Size and times only grow (inode writeback of part of a file's bytes,
 /// §9.2).
 pub const TESS_SET_GROW: u32 = 512;
+/// Record one uncached read in `FILE_HEAT` (§17.4).
+pub const TESS_SET_HEAT: u32 = 1024;
 
 #[repr(C)]
 #[allow(non_camel_case_types)]
@@ -337,6 +343,7 @@ fn errno(e: FsError) -> i32 {
         FsError::NeedDisk => TESS_NEED_DISK,
         FsError::NeedCommit => TESS_NEED_COMMIT,
         FsError::NeedDrain => TESS_NEED_DRAIN,
+        FsError::NeedAlloc => TESS_NEED_ALLOC,
         FsError::NoData => -61,
         FsError::Quota => -122,
         FsError::Xdev => -18,
@@ -528,6 +535,13 @@ pub unsafe extern "C" fn tess_fs_prepare_changed(
     f.prep.dir_ship = p.dir_ship;
     f.prep.attr_probe = p.attr_probe;
     f.prep.file_ship = p.file_ship;
+    f.prep.tiering = p.tiering;
+    f.prep.file_heat_period_mins = p.file_heat_period_mins;
+    f.prep.file_heat_loss_pct = p.file_heat_loss_pct;
+    if let Some(x) = f.fs.as_mut() {
+        x.set_tiering_allowed(p.tiering);
+        x.set_file_heat(p.file_heat_period_mins, p.file_heat_loss_pct);
+    }
     // Slot owners: a node given a slot since (§14.1) is recovered, and
     // its files' inodes are made, as the owner of that slot.
     f.prep.slot_nodes = p.slot_nodes.clone();
@@ -1056,6 +1070,7 @@ pub unsafe extern "C" fn tess_fs_mkfs(f: *mut tess_fs) -> i32 {
         .map(|n| tess_core::fs::mkfs::PoolSpec { name: n.0.clone() })
         .collect();
     p.default_pool = r.default_pool;
+    p.fast_tier_pool = r.fast_tier_pool;
     p.quota = r.quota;
     match mkfs(&p, &disks) {
         Ok(ios) => {
@@ -1637,9 +1652,16 @@ fn open_core(f: &mut tess_fs, disks: Vec<MountDisk>) {
         x.set_ro_on_error(!f.errors_shutdown);
         // tesserad validated the rules; a policy that fails to parse
         // here places nothing.
-        x.set_policy(tess_core::policy::parse(&p.policy.0).unwrap_or_default());
+        install_prep_policy(x, &p.policy.0);
+        x.set_tiering_allowed(p.tiering);
+        x.set_file_heat(p.file_heat_period_mins, p.file_heat_loss_pct);
         x.set_recover_files(core::mem::take(&mut f.recover_files));
     }
+}
+
+#[inline(never)]
+fn install_prep_policy(x: &mut Fs, src: &[u8]) {
+    x.set_policy(tess_core::policy::parse(src).unwrap_or_default());
 }
 
 /// File system block size (valid after mount).
@@ -2053,6 +2075,7 @@ pub unsafe extern "C" fn tess_fs_setattr(
         truncate: on(TESS_SET_TRUNC),
         grow: on(TESS_SET_GROW),
         flags: on(TESS_SET_FLAGS).then_some(s.flags),
+        bump_heat: on(TESS_SET_HEAT),
     };
     // SAFETY: caller contract.
     result(
@@ -3153,6 +3176,122 @@ pub unsafe extern "C" fn tess_fs_pool_of(f: *mut tess_fs, ino: u64, pool: *mut u
     })
 }
 
+/// Whether `FILE_HEAT` tracking is active on this mount (§17.4).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_heat_enabled(f: *mut tess_fs) -> u8 {
+    // SAFETY: caller contract.
+    u8::from(
+        unsafe { fs(f) }
+            .and_then(|f| f.fs.as_ref())
+            .is_some_and(|x| x.has_tiering() && x.file_heat_period_mins() > 0),
+    )
+}
+
+/// Whether `MOUNT_PREPARE` enabled tiering features on a rw mount whose
+/// descriptor does not yet carry `INCOMPAT_TIERING`.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_wants_tiering(f: *mut tess_fs) -> u8 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return 0;
+    };
+    u8::from(!f.recovery && f.mkfs.is_none() && f.fs.as_ref().is_some_and(Fs::wants_tiering))
+}
+
+/// Enable `INCOMPAT_TIERING` on the mounted file system under the barrier.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_enable_tiering(f: *mut tess_fs) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    result(f.fs().and_then(Fs::enable_tiering), |()| {})
+}
+
+/// Pool, data copies, `fast_tier_blocks`, `ILL_PLACED` flag, and decayed
+/// `FILE_HEAT` of `ino` (§17.2, §17.4).
+///
+/// # Safety
+/// `f` must be live; output pointers writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_file_tier_info(
+    f: *mut tess_fs,
+    ino: u64,
+    now_sec: i64,
+    pool: *mut u32,
+    copies: *mut u32,
+    fast_blocks: *mut u32,
+    ill_placed: *mut u8,
+    heat: *mut u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    result(
+        f.fs().and_then(|x| x.file_tier_info(ino, now_sec)),
+        // SAFETY: caller contract.
+        |(p, c, fb, ill, h)| unsafe {
+            put(pool, u32::from(p));
+            put(copies, u32::from(c));
+            put(fast_blocks, fb);
+            put(ill_placed, u8::from(ill));
+            put(heat, h);
+        },
+    )
+}
+
+/// Set `fast_tier_blocks` on regular file `ino` (§17.2).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_set_fast_range(
+    f: *mut tess_fs,
+    ino: u64,
+    fast_blocks: u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    result(
+        f.fs().and_then(|x| x.set_fast_range(ino, fast_blocks)),
+        |()| {},
+    )
+}
+
+/// Verify `(ino, generation)` is a live regular file and return its `tess_attr`.
+///
+/// # Safety
+/// `f` must be live; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_check_generation(
+    f: *mut tess_fs,
+    ino: u64,
+    generation: u32,
+    out: *mut tess_attr,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    result(
+        f.fs().and_then(|x| x.check_generation(ino, generation)),
+        // SAFETY: caller contract.
+        |a| unsafe { put(out, cattr(&a)) },
+    )
+}
+
 /// Blocks and free blocks of pool `pool` (block size units).
 ///
 /// # Safety
@@ -3515,9 +3654,47 @@ pub unsafe extern "C" fn tess_fs_alloc_report(
     v.len() as i32
 }
 
+/// [`tess_fs_alloc_report`] without recounting maps from disk (for low-space
+/// `TESS_NEED_ALLOC`, `syncfs`, and region revokes, §10.7).
+///
+/// # Safety
+/// `f` must be live; `out` writable for `cap` bytes; `id` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_alloc_report_quick(
+    f: *mut tess_fs,
+    out: *mut u8,
+    cap: usize,
+    id: *mut u64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    let x = match f.fs() {
+        Ok(x) => x,
+        Err(e) => return errno(e),
+    };
+    let (rid, rep) = match x.alloc_report_quick() {
+        Ok(v) => v,
+        Err(e) => return errno(e),
+    };
+    let v = match tess_proto::wire::Wire::to_vec(&rep) {
+        Ok(v) if v.len() <= cap && !out.is_null() && i32::try_from(v.len()).is_ok() => v,
+        _ => {
+            x.alloc_summary(rid, None);
+            return TESS_EINVAL;
+        }
+    };
+    // SAFETY: `out` is writable for `cap >= v.len()` bytes.
+    unsafe { core::ptr::copy_nonoverlapping(v.as_ptr(), out, v.len()) };
+    // SAFETY: caller contract.
+    unsafe { put(id, rid) };
+    v.len() as i32
+}
+
 /// The allocation manager's answer to report `id`: the Wire-encoded
-/// [`tess_proto::msg::AllocSummary`] in `data[..len]`, or `data` null
-/// (the report was not delivered).
+/// [`tess_proto::msg::AllocSummary`] (and optional TLV extensions) in
+/// `data[..len]`, or `data` null (the report was not delivered).
 ///
 /// # Safety
 /// `f` must be live; `data` null or readable for `len` bytes.
@@ -3541,9 +3718,9 @@ pub unsafe extern "C" fn tess_fs_alloc_summary(
     } else {
         // SAFETY: caller contract.
         let b = unsafe { core::slice::from_raw_parts(data, len) };
-        <tess_proto::msg::AllocSummary as tess_proto::wire::Wire>::from_slice(b).ok()
+        tess_proto::catalog::decode_alloc_summary(b).ok()
     };
-    x.alloc_summary(id, sum);
+    x.alloc_summary_ext(id, sum);
     0
 }
 
@@ -3559,6 +3736,43 @@ pub unsafe extern "C" fn tess_fs_alloc_report_due(f: *mut tess_fs) -> u8 {
         unsafe { fs(f) }
             .and_then(|f| f.fs().ok())
             .is_some_and(|x| x.alloc_report_due()),
+    )
+}
+
+/// Whether background `alloc_work` should wake early to publish a batch of
+/// local allocations or frees (§10.7).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_alloc_urgent(f: *mut tess_fs) -> u8 {
+    // SAFETY: caller contract.
+    u8::from(
+        unsafe { fs(f) }
+            .and_then(|f| f.fs().ok())
+            .is_some_and(|x| x.alloc_urgent()),
+    )
+}
+
+/// Whether `f` holds unreported segment or inode changes for `(key_type, ino)`
+/// that must be flushed before `XW` on that region token is given up (§10.7).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_alloc_region_dirty(
+    f: *mut tess_fs,
+    key_type: u32,
+    ino: u64,
+) -> u8 {
+    let Some(k) = key(key_type, ino) else {
+        return 0;
+    };
+    // SAFETY: caller contract.
+    let f = unsafe { fs(f) };
+    u8::from(
+        f.and_then(|f| f.fs().ok())
+            .is_some_and(|x| x.alloc_has_region_changes(&k)),
     )
 }
 
@@ -5252,6 +5466,10 @@ pub const TESS_STATE_UNKNOWN: u32 = 255;
 pub struct tess_pool_req {
     pub op: u32,
     pub pool: u32,
+    pub ino: u64,
+    pub generation: u32,
+    pub fast_blocks: u32,
+    pub set_fast: u8,
 }
 
 /// `PoolReq.op`: the file's pool.
@@ -5262,6 +5480,10 @@ pub const TESS_POOL_MIGRATE: u32 = 1;
 pub const TESS_POOL_STAT: u32 = 2;
 /// `PoolReq.op`: `pool` copies of each data block.
 pub const TESS_POOL_COPIES: u32 = 3;
+/// `PoolReq.op`: set `fast_blocks` and move blocks to their tiers.
+pub const TESS_POOL_FAST_RANGE: u32 = 4;
+/// `PoolReq.op`: move `(ino, generation)` to `pool` (and optional `fast_blocks`).
+pub const TESS_POOL_MIGRATE_INO: u32 = 5;
 /// Longest path of a `POOL` request.
 pub const TESS_MAX_POOL_PATH: usize = 4096;
 const _: () = assert!(
@@ -5269,6 +5491,8 @@ const _: () = assert!(
         && TESS_POOL_MIGRATE == tess_proto::ctl::pool_op::MIGRATE as u32
         && TESS_POOL_STAT == tess_proto::ctl::pool_op::STAT as u32
         && TESS_POOL_COPIES == tess_proto::ctl::pool_op::COPIES as u32
+        && TESS_POOL_FAST_RANGE == tess_proto::ctl::pool_op::FAST_RANGE as u32
+        && TESS_POOL_MIGRATE_INO == tess_proto::ctl::pool_op::MIGRATE_INO as u32
         && TESS_MAX_POOL_PATH == tess_proto::ctl::MAX_POOL_PATH
 );
 
@@ -5300,6 +5524,10 @@ pub unsafe extern "C" fn tess_pool_parse(
         q.write(tess_pool_req {
             op: u32::from(r.op),
             pool: u32::from(r.pool),
+            ino: r.ino,
+            generation: r.generation,
+            fast_blocks: r.fast_blocks,
+            set_fast: u8::from(r.set_fast),
         });
     }
     0
@@ -5317,6 +5545,9 @@ pub unsafe extern "C" fn tess_pool_reply(
     free: u64,
     moved: u64,
     copies: u32,
+    fast_blocks: u32,
+    ill_placed: u8,
+    heat: u32,
     out: *mut u8,
     cap: usize,
 ) -> i32 {
@@ -5327,6 +5558,145 @@ pub unsafe extern "C" fn tess_pool_reply(
         free,
         moved,
         copies: copies as u8,
+        fast_blocks,
+        ill_placed: ill_placed != 0,
+        heat,
+    };
+    let Ok(b) = r.to_vec() else {
+        return TESS_EINVAL;
+    };
+    if b.len() > cap || out.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract.
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), out, b.len()) };
+    b.len() as i32
+}
+
+/// An `ISCAN` batch reply being built (§17.3).
+#[allow(non_camel_case_types)]
+pub struct tess_iscan {
+    entries: Vec<tess_proto::ctl::IscanEntry>,
+    next_ino: u64,
+    max: usize,
+    done: bool,
+}
+
+/// Decode an `ISCAN` request: NUL-terminated path into `path`, cursor into
+/// `*from_ino` and `*max`.
+///
+/// # Safety
+/// `blob` readable for `len`; `path` writable for `cap`; `from_ino` and `max` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_iscan_parse(
+    blob: *const u8,
+    len: usize,
+    path: *mut u8,
+    cap: usize,
+    from_ino: *mut u64,
+    max: *mut u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Ok(r) = tess_proto::ctl::IscanReq::from_slice(unsafe { slice(blob, len) }) else {
+        return TESS_EINVAL;
+    };
+    let p = &r.path.0;
+    if p.len() >= cap || path.is_null() || from_ino.is_null() || max.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract; `p.len() < cap`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(p.as_ptr(), path, p.len());
+        path.add(p.len()).write(0);
+        from_ino.write(r.from_ino);
+        max.write(r.max);
+    }
+    0
+}
+
+/// Start an `ISCAN` batch builder capped at 256 entries so the encoded
+/// Netlink attribute always fits inside `TESS_STATUS_MAX` (64 KiB).
+#[unsafe(no_mangle)]
+pub extern "C" fn tess_iscan_new(from_ino: u64, max: u32) -> *mut tess_iscan {
+    let cap = (max as usize).clamp(1, 256);
+    Box::into_raw(Box::new(tess_iscan {
+        entries: Vec::with_capacity(cap.min(64)),
+        next_ino: from_ino,
+        max: cap,
+        done: false,
+    }))
+}
+
+/// Whether `it` has reached the end of the inode file or collected `max` entries.
+///
+/// # Safety
+/// `it` from [`tess_iscan_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_iscan_full(it: *const tess_iscan) -> u8 {
+    // SAFETY: caller contract.
+    let Some(it) = (unsafe { it.as_ref() }) else {
+        return 1;
+    };
+    u8::from(it.done || it.entries.len() >= it.max)
+}
+
+/// Advance `it` by one bounded step (at most 16 inodes).
+///
+/// # Safety
+/// `f` must be live; `it` from [`tess_iscan_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_iscan_step(
+    f: *mut tess_fs,
+    it: *mut tess_iscan,
+    now_sec: i64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(f), Some(it)) = (unsafe { fs(f) }, unsafe { it.as_mut() }) else {
+        return TESS_EINVAL;
+    };
+    let rem = it.max.saturating_sub(it.entries.len());
+    if it.done || rem == 0 {
+        return 0;
+    }
+    let next = it.next_ino;
+    result(
+        f.fs()
+            .and_then(|x| x.iscan_step(next, rem.min(16), now_sec)),
+        |(batch, next_ino, done)| {
+            it.entries.extend(batch);
+            it.next_ino = next_ino;
+            it.done = done;
+        },
+    )
+}
+
+/// Free an `ISCAN` builder without encoding a reply.
+///
+/// # Safety
+/// `it` from [`tess_iscan_new`] or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_iscan_free(it: *mut tess_iscan) {
+    if !it.is_null() {
+        // SAFETY: caller contract.
+        drop(unsafe { Box::from_raw(it) });
+    }
+}
+
+/// Encode an `ISCAN` reply into `out` and free `it`; returns the byte length.
+///
+/// # Safety
+/// `it` from [`tess_iscan_new`] (consumed); `out` writable for `cap`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_iscan_finish(it: *mut tess_iscan, out: *mut u8, cap: usize) -> i32 {
+    if it.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract.
+    let it = unsafe { Box::from_raw(it) };
+    let r = tess_proto::ctl::IscanReply {
+        entries: it.entries,
+        next_ino: it.next_ino,
+        done: it.done,
     };
     let Ok(b) = r.to_vec() else {
         return TESS_EINVAL;
@@ -5474,6 +5844,7 @@ pub extern "C" fn tess_metrics_new(
             mounts: Vec::new(),
             failing: Vec::new(),
             unresponsive: Vec::new(),
+            nospace_fs: Vec::new(),
         },
     }))
 }
@@ -5531,6 +5902,9 @@ pub unsafe extern "C" fn tess_metrics_add(
     let Some(x) = f.fs.as_mut() else { return };
     let (cache, dirty) = x.cache_bytes();
     let st = x.statfs().unwrap_or_default();
+    if x.take_data_nospace() && m.m.nospace_fs.len() < 64 {
+        m.m.nospace_fs.push(name.clone());
+    }
     m.m.mounts.push(tess_proto::ctl::MountMetrics {
         fs_name: name,
         read_ops: c.read_ops,

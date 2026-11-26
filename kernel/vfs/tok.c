@@ -913,6 +913,19 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 					err = TESS_RUN(s, tess_fs_checkpoint(s->fs));
 			}
 		}
+		/* Report committed segment/inode counts of an allocation
+		 * region before giving up XW (§10.7): once XW is gone, the
+		 * allocation manager ignores late reports of the region. */
+		if (!err && held == TESS_MODE_XW && keep != TESS_MODE_XW &&
+		    (q->key_type == TESS_KEY_ALLOC ||
+		     q->key_type == TESS_KEY_INOALLOC) &&
+		    tess_fs_alloc_region_dirty(s->fs, q->key_type,
+					       q->key_ino)) {
+			tess_revoke_at(q, "reporting region counts");
+			tess_unlock(s);
+			tess_alloc_sync(s, false);
+			tess_lock(s);
+		}
 		/* Cached ACLs are dropped, and names looked up again when
 		 * directory blocks went (InodeObj): a name and the inode it
 		 * names change only with them. Not for an inode record:

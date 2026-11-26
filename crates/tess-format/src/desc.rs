@@ -42,7 +42,10 @@ pub mod features {
     /// incompat: independent filesets and fileset snapshots, snapshot slots
     /// past 16, snapshot ids from 2^15 on (§16.1, §16.2, §18.4).
     pub const INCOMPAT_SNAP_SPACES: u64 = 1 << 1;
-    pub const INCOMPAT_SUPPORTED: u64 = INCOMPAT_SNAP_SPACES;
+    /// incompat: fast-tier pool, per-file `fast_tier_blocks`, and `FILE_HEAT`
+    /// fields in `DiskInode` (§6.3, §17.2, §17.4, §18.4).
+    pub const INCOMPAT_TIERING: u64 = 1 << 2;
+    pub const INCOMPAT_SUPPORTED: u64 = INCOMPAT_SNAP_SPACES | INCOMPAT_TIERING;
     pub const RO_COMPAT_SUPPORTED: u64 = 0;
 }
 

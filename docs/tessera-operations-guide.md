@@ -320,23 +320,29 @@ holds the metadata; the others hold data:
 
 ```sh
 tess fs create fs4 --nsd m1 --nsd n1@fast:dataOnly --nsd h1@slow:dataOnly --nsd h2@slow:dataOnly \
-    --pool fast --pool slow --default-pool slow --slots 4
+    --pool fast --pool slow --default-pool slow --fast-tier fast --slots 4
 tess pool list fs4 --mount /mnt/fs4     # disks, size and free space per pool
 ```
 
 A disk spec is `nsd@pool:usage`, with usage `dataAndMetadata`
 (default; `system` only), `metadataOnly`, `descOnly` (`system` only: a
 descriptor copy and nothing else, §7.2) or `dataOnly`. New files go to
-`--default-pool` unless a placement rule says otherwise.
+`--default-pool` unless a placement rule says otherwise; `--fast-tier`
+designates one pool as the fast tier for per-file offset tiering
+(`FAST_TIER_RANGE`, feature level 9).
 
 Rules are SQL-like text (§17), stored in the configuration and picked up by
 every mounted node at once:
 
 ```sh
 cat >rules <<'EOF'
-RULE 'ckpt' SET POOL 'fast' WHERE NAME LIKE '%.chk'
+RULE 'ckpt' SET POOL 'fast' LIMIT(90) WHERE NAME LIKE '%.chk'
 RULE 'db' SET POOL 'fast' REPLICATE(3) WHERE NAME LIKE '%.db'
-RULE 'cool' MIGRATE FROM POOL 'fast' THRESHOLD(85, 70) TO POOL 'slow'
+RULE 'stream' SET POOL 'slow' FAST_TIER_RANGE(64 MiB) WHERE NAME LIKE '%.bin'
+RULE 'pin' EXCLUDE WHERE NAME LIKE '%.pin'
+RULE 'tiers' GROUP POOL 'gpool' IS 'fast' LIMIT(80) THEN 'slow' LIMIT(99)
+RULE 'repack' MIGRATE FROM POOL 'gpool' TO POOL 'gpool' WEIGHT(FILE_HEAT)
+RULE 'cool' MIGRATE FROM POOL 'fast' THRESHOLD(85, 70) TO POOL 'slow' LIMIT(95)
     WEIGHT(CURRENT_TIMESTAMP - ACCESS_TIME) WHERE FILE_SIZE > 1 MiB
 RULE 'purge' DELETE FROM POOL 'slow' WHERE NAME LIKE '%.tmp' AND DAYS(CURRENT_TIMESTAMP - ACCESS_TIME) > 30
 RULE 'changed' LIST 'backup' WHERE MODIFICATION_TIME > CURRENT_TIMESTAMP - 86400
@@ -345,25 +351,29 @@ tess policy set fs4 rules          # validated first; `-` reads stdin
 tess policy show fs4
 tess policy run fs4 /mnt/fs4 --dry-run   # what MIGRATE, DELETE and LIST rules would do
 tess policy run fs4 /mnt/fs4
+tess cluster set --auto-policy-secs 60 --file-heat-period-mins 60 --file-heat-loss-pct 10
 ```
 
-Placement rules (`SET POOL`, with `REPLICATE(n)` for the copies of each
-block, at most the file system's maximum) apply when a file is created. `MIGRATE`,
-`DELETE` and `LIST` rules apply only when `tess policy run` walks the tree
-(one node, single-threaded:). Attributes: `NAME`, `PATH_NAME`,
-`FILE_SIZE`, `KB_ALLOCATED`, `USER_ID`, `GROUP_ID`, `MODE`, `NLINK`,
-`ACCESS_TIME`, `MODIFICATION_TIME`, `CHANGE_TIME`, `CREATION_TIME`,
-`POOL_NAME`, `FILESET_NAME`; functions `DAYS`, `HOURS`, `LENGTH`, `LOWER`,
-`UPPER`; times are seconds since the epoch, and numbers take `KiB`…`TiB`
-suffixes. At create only the name, owner, mode and times are known; other
-attributes are null there, and a comparison with null is false.
-`crates/tess-core/src/policy.rs` has the grammar.
+Placement rules (`SET POOL`, with `LIMIT(pct)` to spill when full,
+`REPLICATE(n)` for data copies, `FAST_TIER_RANGE(size)` for offset tiering,
+and `FOR FILESET(...)`) apply when a file is created. `MIGRATE`, `EXCLUDE`,
+`DELETE` and `LIST` rules apply when `tess policy run` scans the inodes in
+batches (`ISCAN`, moving files in parallel across worker threads) or when
+`tesserad` runs an automatic watermark pass (`auto_policy_secs`). Attributes:
+`NAME`, `PATH_NAME`, `FILE_SIZE`, `KB_ALLOCATED`, `USER_ID`, `GROUP_ID`,
+`MODE`, `NLINK`, `ACCESS_TIME`, `MODIFICATION_TIME`, `CHANGE_TIME`,
+`CREATION_TIME`, `POOL_NAME`, `FILESET_NAME`, `FILE_HEAT`; functions `DAYS`,
+`HOURS`, `LENGTH`, `LOWER`, `UPPER`; times are seconds since the epoch, and
+numbers take `KiB`…`TiB` suffixes. At create the name, fileset name, owner,
+mode and times are known; other attributes are null there, and a comparison
+with null is false. `crates/tess-core/src/policy.rs` has the grammar.
 
 One file:
 
 ```sh
 tess file pool /mnt/fs4/run/a.chk
-tess file migrate /mnt/fs4/run/a.chk --pool slow    # online; writers on other nodes wait per batch
+tess file migrate /mnt/fs4/run/a.chk --pool slow          # online; writers on other nodes wait per batch
+tess file set-fast-range /mnt/fs4/run/stream.bin 64M      # blocks below 64 MiB on fast tier, rest on file's pool
 ```
 
 The whole file system: `tess fs migrate fs4 --to slow` runs as a job

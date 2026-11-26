@@ -52,6 +52,8 @@ pub mod genl {
     /// `ADD_SLOTS`: blob = [`super::AddSlots`], reply blob = the count
     /// (u32, little endian).
     pub const CMD_ADD_SLOTS: u8 = 19;
+    /// `ISCAN`: blob = [`super::IscanReq`], reply blob = [`super::IscanReply`].
+    pub const CMD_ISCAN: u8 = 20;
     /// The single attribute carrying a Wire-encoded body.
     pub const ATTR_BLOB: u16 = 1;
 }
@@ -226,6 +228,9 @@ pub struct Metrics {
     /// the last minute (`TokTimeoutReport`, §9.3): tesserad has the
     /// cluster declare them failed.
     pub unresponsive: Vec<u32>,
+    /// Mounted file systems that hit `NoSpace` on a data pool since the
+    /// last poll (§17.3): tesserad wakes the watermark policy runner.
+    pub nospace_fs: Vec<Bytes>,
 }
 
 /// Upper bound on disks of one file system in a mount request.
@@ -320,6 +325,13 @@ pub struct MountPrepare {
     /// its size (DIR `FMAP`/`FWRITTEN`/`FSIZE`, §9.9): the committed
     /// feature level is 5 or more, so every node serves them.
     pub file_ship: bool,
+    /// Allow setting `INCOMPAT_TIERING` (`FAST_TIER_RANGE` and `FILE_HEAT`,
+    /// committed feature level 9 or more, §18.4).
+    pub tiering: bool,
+    /// `FILE_HEAT` tracking period in minutes (§17.4; 0: off).
+    pub file_heat_period_mins: u32,
+    /// Percentage of `FILE_HEAT` lost per unaccessed period (1..=99).
+    pub file_heat_loss_pct: u8,
 }
 
 /// Largest write-cache threshold (GPFS: 64 KiB, in steps of 4 KiB).
@@ -344,6 +356,7 @@ impl MountPrepare {
             && self.policy.0.len() <= MAX_POLICY
             && self.write_cache <= MAX_WRITE_CACHE
             && self.write_cache.is_multiple_of(4096)
+            && self.file_heat_loss_pct < 100
             && disks_ok(&self.disks);
         if ok { Ok(()) } else { Err(WireError::Invalid) }
     }
@@ -441,6 +454,8 @@ pub struct Mkfs {
     pub pools: Vec<Bytes>,
     /// Pool new files go to without a placement rule.
     pub default_pool: u16,
+    /// Optional fast-tier pool for per-file offset tiering (§6.3, §17.2).
+    pub fast_tier_pool: Option<u16>,
     /// Use at most this many bytes of each disk's data area (0: all of
     /// it). Small file systems for tests (`tess fs create --size`).
     pub max_disk_bytes: u64,
@@ -456,6 +471,9 @@ impl Mkfs {
             || self.pools.is_empty()
             || self.pools.len() > MAX_POOLS
             || usize::from(self.default_pool) >= self.pools.len()
+            || self
+                .fast_tier_pool
+                .is_some_and(|p| usize::from(p) >= self.pools.len())
             || self
                 .disks
                 .iter()
@@ -486,6 +504,9 @@ impl Mkfs {
             dir_ship: false,
             attr_probe: false,
             file_ship: false,
+            tiering: self.fast_tier_pool.is_some(),
+            file_heat_period_mins: 0,
+            file_heat_loss_pct: 0,
         }
     }
 }
@@ -831,6 +852,12 @@ pub mod pool_op {
     /// set-copies`, GPFS `mmchattr -r`): new blocks get them, existing
     /// ones are copied (or their extra copies freed) at once.
     pub const COPIES: u8 = 3;
+    /// Set the file's `fast_tier_blocks` range (`tess file set-fast-range`)
+    /// and move blocks that belong in another pool (§17.2, §17.3).
+    pub const FAST_RANGE: u8 = 4;
+    /// Move `(ino, generation)` on the file system at `path` to `pool`
+    /// (and optionally update `fast_tier_blocks`), checking generation.
+    pub const MIGRATE_INO: u8 = 5;
 }
 
 /// Longest path in a [`PoolReq`].
@@ -845,12 +872,20 @@ pub struct PoolReq {
     pub path: Bytes,
     pub op: u8,
     pub pool: u16,
+    pub ino: u64,
+    pub generation: u32,
+    pub fast_blocks: u32,
+    pub set_fast: bool,
 }
 
 impl PoolReq {
     pub fn check(&self) -> Result<(), WireError> {
         let p = &self.path.0;
-        if p.is_empty() || p.len() > MAX_POOL_PATH || p.contains(&0) || self.op > pool_op::COPIES {
+        if p.is_empty()
+            || p.len() > MAX_POOL_PATH
+            || p.contains(&0)
+            || self.op > pool_op::MIGRATE_INO
+        {
             return Err(WireError::Invalid);
         }
         Ok(())
@@ -869,6 +904,72 @@ pub struct PoolReply {
     pub moved: u64,
     /// Copies of the file's data blocks (§12.1).
     pub copies: u8,
+    /// Blocks `0..fast_blocks` placed in the fast-tier pool (§17.2).
+    pub fast_blocks: u32,
+    /// Some blocks spilled outside their target tier (§17.2).
+    pub ill_placed: bool,
+    /// Decayed 16.16 fixed-point `FILE_HEAT` (§17.4).
+    pub heat: u32,
+}
+
+/// Maximum entries returned in one `ISCAN` batch.
+pub const MAX_ISCAN_BATCH: u32 = 512;
+
+/// Sequential batch scan of allocated regular inodes (`ISCAN`, §17.3).
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+#[wire(check)]
+pub struct IscanReq {
+    pub path: Bytes,
+    pub from_ino: u64,
+    pub max: u32,
+}
+
+impl IscanReq {
+    pub fn check(&self) -> Result<(), WireError> {
+        let p = &self.path.0;
+        if p.is_empty()
+            || p.len() > MAX_POOL_PATH
+            || p.contains(&0)
+            || self.max == 0
+            || self.max > MAX_ISCAN_BATCH
+        {
+            return Err(WireError::Invalid);
+        }
+        Ok(())
+    }
+}
+
+/// Attributes of one allocated regular file returned by `ISCAN`.
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct IscanEntry {
+    pub ino: u64,
+    pub generation: u32,
+    pub mode: u32,
+    pub nlink: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: u64,
+    pub kb_allocated: u64,
+    pub atime: i64,
+    pub mtime: i64,
+    pub ctime: i64,
+    pub btime: i64,
+    pub pool: u16,
+    pub fileset: Bytes,
+    pub fast_blocks: u32,
+    pub ill_placed: bool,
+    pub heat: u64,
+}
+
+/// Reply to `ISCAN`.
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct IscanReply {
+    pub entries: Vec<IscanEntry>,
+    pub next_ino: u64,
+    pub done: bool,
 }
 
 /// Upper bound on NSDs served by one node.

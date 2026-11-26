@@ -354,6 +354,7 @@ mod tests {
             rpc_errors: 1,
             failing: Vec::new(),
             unresponsive: Vec::new(),
+            nospace_fs: Vec::new(),
             mounts: vec![MountMetrics {
                 fs_name: Bytes(b"fs\"3".to_vec()),
                 read_ops: 4,
@@ -452,6 +453,7 @@ mod tests {
             rpc_errors: 0,
             failing: Vec::new(),
             unresponsive: Vec::new(),
+            nospace_fs: Vec::new(),
             mounts: Vec::new(),
         };
         let t = render(&m, Some(&c));

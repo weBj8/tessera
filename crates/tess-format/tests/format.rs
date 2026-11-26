@@ -302,6 +302,9 @@ fn inode_record_roundtrip() {
             nsec: 5,
         },
         generation: 7,
+        fast_tier_blocks: 32,
+        heat: 0x0002_8000,
+        heat_period: 1234,
         repl_data: 1,
         repl_meta: 2,
         ..DiskInode::default()

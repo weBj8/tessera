@@ -303,6 +303,118 @@ fn mounted_fs() -> Vec<String> {
     v
 }
 
+/// `(fs_name, mount_dir)` pairs of tessera file systems mounted read-write here.
+fn mounted_rw_paths() -> Vec<(String, std::path::PathBuf)> {
+    let mut out: Vec<(String, std::path::PathBuf)> = std::fs::read_to_string("/proc/mounts")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let (src, dir, ty, opts) = (w.next()?, w.next()?, w.next()?, w.next()?);
+            if ty == "tessera" && opts.split(',').any(|o| o == "rw") {
+                Some((
+                    src.to_owned(),
+                    std::path::PathBuf::from(dir.replace("\\040", " ")),
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.dedup_by(|a, b| a.0 == b.0);
+    out
+}
+
+/// Automatic watermark policy loop (§17.3): runs on the lowest-id active node
+/// mounting each file system read-write, checking `THRESHOLD(hi, lo)` watermarks
+/// every `params.auto_policy_secs` seconds (and waking early on `NoSpace`).
+fn auto_policy_loop(w: Watch, _socket: std::path::PathBuf) {
+    let mut last_run: std::collections::BTreeMap<String, Instant> =
+        std::collections::BTreeMap::new();
+    let mut last_wake: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    loop {
+        let (me, cfg) = {
+            let g = match w.0.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let g = match w.1.wait_timeout(g, Duration::from_secs(1)) {
+                Ok((g, _)) => g,
+                Err(p) => p.into_inner().0,
+            };
+            (g.me, g.cfg.clone())
+        };
+        let Some(cfg) = cfg else { continue };
+        if me == 0 || cfg.params.auto_policy_secs == 0 {
+            continue;
+        }
+        let interval = Duration::from_secs(cfg.params.auto_policy_secs);
+        for (fs_name, mount_dir) in mounted_rw_paths() {
+            let Some(f) = cfg.filesystems.iter().find(|f| f.name == fs_name) else {
+                continue;
+            };
+            if f.policy.trim().is_empty() {
+                continue;
+            }
+            if cfg
+                .jobs
+                .iter()
+                .any(|j| j.fs == fs_name && j.state == crate::config::JobState::Running)
+            {
+                continue;
+            }
+            // Single-instance coordinator: lowest-id online node mounting `fs_name` rw.
+            let mounted_coord = cfg
+                .nodes
+                .iter()
+                .filter(|n| !n.down && n.mounted.contains(&fs_name))
+                .map(|n| n.id)
+                .min();
+            let coord =
+                mounted_coord.or_else(|| cfg.nodes.iter().filter(|n| !n.down).map(|n| n.id).min());
+            if coord != Some(me) {
+                continue;
+            }
+            let woke = f.policy_wake > last_wake.get(&fs_name).copied().unwrap_or(0);
+            let since = last_run.get(&fs_name).map(Instant::elapsed);
+            let due = if woke {
+                since.is_none_or(|d| d >= Duration::from_secs(3))
+            } else {
+                since.is_none_or(|d| d >= interval)
+            };
+            if !due {
+                continue;
+            }
+            last_run.insert(fs_name.clone(), Instant::now());
+            last_wake.insert(fs_name.clone(), f.policy_wake);
+            let Ok(canon) = std::fs::canonicalize(&mount_dir) else {
+                continue;
+            };
+            match crate::policy_run::run_policy(&crate::policy_run::RunOptions {
+                fs: f,
+                mount_root: &canon,
+                dir: &canon,
+                dry_run: false,
+                threshold_only: true,
+                workers: 4,
+                verbose: false,
+            }) {
+                Ok(sum) if sum.migrated_files > 0 => {
+                    eprintln!(
+                        "tesserad: auto-policy on {}: migrated {} files ({} blocks)",
+                        fs_name, sum.migrated_files, sum.migrated_blocks
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("tesserad: auto-policy on {fs_name}: {e}");
+                }
+            }
+        }
+    }
+}
+
 /// Disk failures (§6.4, GPFS: a disk with I/O errors is stopped): the
 /// module reports NSDs whose I/O failed with a device error; each one that
 /// is still up in the configuration is declared down, so every node stops
@@ -312,6 +424,8 @@ fn failing_loop(watch: Watch, socket: std::path::PathBuf) {
     let client = crate::api::Client::new(socket).retry_for(Duration::from_secs(5));
     let mut expelled = std::collections::BTreeMap::new();
     let mut declared = false;
+    let mut nospace_sent: std::collections::BTreeMap<Vec<u8>, Instant> =
+        std::collections::BTreeMap::new();
     loop {
         std::thread::sleep(Duration::from_secs(1));
         let m = match crate::genl::Module::open().and_then(|m| m.metrics()) {
@@ -329,6 +443,18 @@ fn failing_loop(watch: Watch, socket: std::path::PathBuf) {
         };
         if !m.unresponsive.is_empty() {
             expel_unresponsive(&client, &m.unresponsive, m.epoch, &mut expelled);
+        }
+        for fs_bytes in &m.nospace_fs {
+            let throttle = nospace_sent
+                .get(&fs_bytes.0)
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(10));
+            if !throttle {
+                nospace_sent.insert(fs_bytes.0.clone(), Instant::now());
+                let _ = client.job(JobCmd::PolicyWake {
+                    fs: fs_bytes.clone(),
+                });
+                watch.1.notify_all();
+            }
         }
         if m.failing.is_empty() {
             continue;
@@ -488,6 +614,7 @@ fn mark_unresponsive_down(
 fn job_loop(w: Watch, socket: std::path::PathBuf) {
     let client = crate::api::Client::new(socket).retry_for(Duration::from_secs(5));
     let mut released = false;
+    let mut last_mounted: Option<Vec<String>> = None;
     let mut idle = Duration::from_millis(0);
     loop {
         std::thread::sleep(idle);
@@ -518,6 +645,22 @@ fn job_loop(w: Watch, socket: std::path::PathBuf) {
                 released = true;
             }
             continue;
+        }
+        let cur_mounts = mounted_fs();
+        if last_mounted.as_ref() != Some(&cur_mounts) {
+            let m_bytes = cur_mounts
+                .iter()
+                .map(|s| Bytes(s.as_bytes().to_vec()))
+                .collect();
+            if client
+                .job(JobCmd::Mounts {
+                    node: me,
+                    mounted: m_bytes,
+                })
+                .is_ok()
+            {
+                last_mounted = Some(cur_mounts);
+            }
         }
         if !running {
             continue;
@@ -676,6 +819,8 @@ pub fn run(o: Opts) -> io::Result<()> {
         std::thread::spawn(move || job_loop(w, sock));
         let (w, sock) = (watch.clone(), o.socket.clone());
         std::thread::spawn(move || failing_loop(w, sock));
+        let (w, sock) = (watch.clone(), o.socket.clone());
+        std::thread::spawn(move || auto_policy_loop(w, sock));
         if o.metrics_port != 0 {
             let addr = std::net::SocketAddr::from((o.metrics_addr, o.metrics_port));
             let access = o.metrics_access.clone();
@@ -1347,6 +1492,19 @@ impl Daemon {
                 if let Some(n) = c.nodes.iter_mut().find(|n| n.id == node) {
                     n.version = s(&version);
                     n.level = level;
+                }
+                Response::JobOk { id: 0 }
+            }
+            JobCmd::Mounts { node, mounted } => {
+                if let Some(n) = c.nodes.iter_mut().find(|n| n.id == node) {
+                    n.mounted = mounted.iter().map(s).collect();
+                }
+                Response::JobOk { id: 0 }
+            }
+            JobCmd::PolicyWake { fs } => {
+                let fname = s(&fs);
+                if let Some(f) = c.filesystems.iter_mut().find(|f| f.name == fname) {
+                    f.policy_wake = f.policy_wake.wrapping_add(1);
                 }
                 Response::JobOk { id: 0 }
             }

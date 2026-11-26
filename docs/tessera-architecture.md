@@ -241,7 +241,7 @@ The label is 512 bytes, written at byte 4096 and at 64 KiB before the end of the
 
 - Pool 0, `system`, holds all metadata; its disks have usage `dataAndMetadata` (default), `metadataOnly`, or `descOnly` (holds only a descriptor copy, to give the descriptor a third failure group, §7.2). Further pools (`fast`, `slow`, …) hold file data only; their disks are `dataOnly`.
 - A file system has up to 16 pools, declared at creation; one of them is the default pool for new files.
-- A file's data lives in one pool, chosen at creation by placement rules (§17) and moved by migration rules or `tess file migrate`. Its metadata (inode, indirect blocks, directory blocks, extended attribute block) is always in `system`.
+- One data pool may be designated the *fast tier pool* (`--fast-tier`, GPFS `fastTierPool=yes`; feature level 9, §18.4). A file's data lives in one pool (`inode.pool`), chosen at creation by placement rules (§17) and moved by migration rules or `tess file migrate`, except when the file carries a `fast_tier_blocks` range (`FAST_TIER_RANGE`): logical blocks below that bound go to the fast tier pool and blocks from it on go to `inode.pool` (spilling to `inode.pool` with `ILL_PLACED` set if the fast tier pool is full). Metadata (inode, indirect blocks, directory blocks, extended attribute block) is always in `system`.
 - Every pool uses the file system's block size, 64 KiB.
 
 ### 6.4 Disk states
@@ -382,7 +382,7 @@ System files are ordinary inodes to the allocator and the journal: block-mapped,
 
 ### 7.5 Inode file and inodes
 
-- The inode file (inode 1) holds 1 KiB inode records; inode `i` is at byte `i × 1024`. Its block 0 is named by the descriptor, and its own record maps the rest. It grows 64 blocks (4,096 inodes) at a time when an inode beyond the mapped part is first used.
+- The inode file (inode 1) holds 1 KiB inode records; inode `i` is at byte `i × 1024`. Its block 0 is named by the descriptor, and its own record maps the rest. When an inode in an unmapped block is allocated, its block is mapped and up to 63 following unmapped blocks in the same inode region (up to 4,096 inodes total) are speculatively preallocated while `system` has metadata space above its low-space threshold; speculative preallocation stops cleanly before touching the metadata reserve or leaving uncommitted indirect blocks if space runs out.
 - Records are cached, locked and journaled per 2 KiB subblock (two records), so `inode_size` divides the subblock size.
 - The inode allocation map (inode 13) has 2 bits per inode (`free`, `used`, `used-flagged`, `reserved`) in regions of 65,536 inodes. `used-flagged` marks orphans (§10.4) and files with a collapse or insert range in progress (§10.5), so they are found without reading inodes; it is set while either holds.
 - Inode numbers are reused; the generation increases on each reuse, so NFS handles `(ino, generation)` stay unique.
@@ -393,14 +393,15 @@ struct DiskInode {               // 1 KiB record: fixed part + tail
     mode: u32, nlink: u32, uid: u32, gid: u32,
     size: u64,
     nsub: u64,                   // allocated subblocks (st_blocks)
-    atime: Ts, mtime: Ts, ctime: Ts, btime: Ts,
+    atime: Ts, mtime: Ts, ctime: Ts, btime: Ts, // atime/mtime padding holds heat & heat_period (§17.4)
     generation: u32,
     flags: u32,                  // INLINE_DATA (symlinks), IMMUTABLE, APPEND, NODUMP, NOATIME,
-                                 // SYNC, ORPHAN, FSET_ROOT, ILL_REPLICATED, …
+                                 // SYNC, ORPHAN, FSET_ROOT, ILL_REPLICATED, ILL_PLACED, …
     pool: u16,                   // data pool
     repl_data: u8,               // data copies of this file
     levels: u8,                  // 0: block pointers in the tail; 1..4 indirect levels
     fileset: u32,
+    fast_tier_blocks: u32,       // blocks 0..fast_tier_blocks use the fast tier pool (§6.3, §17.2)
     parent_hint: u64,            // first parent (NFS get_parent, policy)
     xattr_blk: BlockPtr,         // extended attribute block, null if none
     rdev: u64,
@@ -637,7 +638,7 @@ Nodes writing different byte ranges of one file hold its `Range` token in `XW` o
 
 - A node allocates blocks only from regions whose `AllocRegion` token it holds in `XW`. It starts from a region derived from its node id and moves on when one is full, so nodes allocate from different regions and rarely conflict.
 - Owning a region means the node caches its segments, changes them in memory, journals them in its own commits and writes them home with its commits.
-- Inodes are allocated the same way from `InoRegion` blocks of the inode allocation map, searching from the last unit taken there; a full region is skipped by its header count. An inode a directory metanode creates for another node (§9.8) comes from that node's regions, in its order (regions `r` with `r % nodes` equal to the node's position first), as if the node had made it itself. Inodes go by record unit (the two inodes of an `InodeRec` subblock, §9.1): each node the inodes are for gets the rest of the unit it was last given, else a unit with no inode in use. One unit thus holds one node's files only: a node stat-ing or unlinking its file never takes the record token from a node working on the other file of the unit. Only a region without a wholly free unit gives any free inode, so a freed inode whose unit-mate is still used is reused once the fresh units run out (from the start of the region after a mount).
+- Inodes are allocated the same way from `InoRegion` blocks of the inode allocation map, searching from the last unit taken there; a full region is skipped by its header count. An inode a directory metanode creates for another node (§9.8) comes from that node's regions, in its order (regions `r` with `r % nodes` equal to the node's position first), as if the node had made it itself. Inodes go by record unit (the two inodes of an `InodeRec` subblock, §9.1): each node the inodes are for gets the rest of the unit it was last given, else a unit with no inode in use. One unit thus holds one node's files only: a node stat-ing or unlinking its file never takes the record token from a node working on the other file of the unit. Only a region without a wholly free unit gives any free inode, so a freed inode whose unit-mate is still used is reused once the fresh units run out (from the start of the region after a mount). When metadata space in `system` is low, or when growing the inode file fails with `ENOSPC`, the allocator acts as an inode segment manager (GPFS `--inode-segment-mgr`): before taking an unmapped inode that would allocate new inode-file blocks, it walks already-mapped blocks of the inode file across regions (whole free record units first, then any free inode), reusing preallocated inode segments without new physical metadata blocks.
 - Each node counts free space from the maps at mount, and again when the disks that take new blocks change (a disk added, emptied or removed), and keeps it up to date with its own allocations and frees. This count only seeds the allocation manager (§10.7) and stands in until the manager knows every region. It is not counted again on every return of the barrier token: a repair takes the barrier every few seconds, and recounting read every allocation map block each time.
 
 ### 10.2 Placement
@@ -655,7 +656,7 @@ Nodes writing different byte ranges of one file hold its `Range` token in `XW` o
 
 - The last unlink of a file (or `rename` over its last name, or an `O_TMPFILE` file) sets `ORPHAN` on the inode and `used-flagged` in the inode map in the same transaction. The inode map is the orphan list. An `O_TMPFILE` file publishes its size and times like a named file until `linkat` names it (an unlinked file's are not published): its `fsync` may come before the link, and a file written, `stat`ed and fsynced unnamed then linked was found empty on the other nodes.
 - Every open file pins `Open{ino}` in `RO` on its node. The node that drops the last reference queues the inode for freeing; a background worker takes the file's `Range`, `InodeObj` and `Open` in `XW` (one round trip) and, if it gets `Open` without waiting, frees the file in bounded steps. The unlink (or last close) returns once the name is gone and the inode is an orphan, which is durable as any operation: freeing the blocks of an unlinked file is not on its path, as in CephFS's purge queue or XFS's inode garbage collection. The worker runs once this node's unlinks pause (1 s, the metanode's busy window, §9.8), at the latest 10 s after the first one queued or at 16,384 queued: freeing changes the inode's map block in its region, which a directory metanode unlinking this node's files (§9.8) changes too to mark each an orphan. Freed one by one as they came, or in batches every second while the unlinks went on, that block's `InoAlloc` token went back and forth every dozen files (about 400 handoffs, each a commit and a flush with two copies, per 5,000 shipped unlinks, which took 8–11 s instead of 2); once this node's unlinks pause, the metanode no longer changes it. A pause of 50 ms was too short: a shipped unlink now and then waits out a token's hold window (up to 100 ms), the reaper ran in that wait and took the block back from the metanode, whose next unlink waited for it in turn, making more such pauses. When the metanode moved to another node at the unlink phase, the other two nodes' 1,000 unlinks each took 2.6–3.1 s instead of 0.8 s, with 70–330 `InoAlloc` acquisitions of 2–5 ms per node. `statfs`, `syncfs` and unmount run the queue first, and so do `fallocate` and a write when space is low, so the space an unlink gave back counts there (XFS's `statfs` flushes its inode GC likewise); a crash leaves orphans, which the next mount frees. If another node still has it open, that node frees it at its last close: the `XW` request reached it while the file was open there, and it noted that, so its last close reads the link count again. A last close nobody asked that of reads nothing (with directory metanodes, §9.8, the new file's inode record is on the metanode, and reading it at every close made the metanode commit and checkpoint for each file another node created).
-- **Freed where it was written.** A node about to free a regular file whose `InodeObj` one other node holds (typically the node that wrote it, whose allocation regions hold its blocks) sends the free to that node instead (`DirOp` `REAP`, §9.8; feature level 3). That node frees it from its own reaper code, with the tokens and allocation-map regions it mostly holds already, and answers once done, so the sender's `syncfs` still finds the space freed. Freed by the deleting node, the frees took the writer's allocation-map tokens one region at a time while the writer allocated from them: three 2 GiB files removed from one node cut the other nodes' creates that followed by 40% (GPFS likewise sends a deallocation to the node using the region, FAST '02 §3.5). A node that cannot be reached, is not mounted, or does not know `REAP` makes the sender free the file itself; a node with the file open leaves it to its last close. A file whose `InodeObj` nobody or several nodes hold is freed where it was unlinked, and so is a file that had no blocks when its node let go of it: there is nothing to free in anyone's regions, and asking who holds it would add a token-server round trip per file (a shared directory's thousands of empty files, freed at its `syncfs`). A block count that was stale then only means freeing it locally, as before `REAP`.
+- **Freed where it was written.** A node about to free a regular file whose `InodeObj` one other node holds (typically the node that wrote it, whose allocation regions hold its blocks) sends the free to that node instead (`DirOp` `REAP`, §9.8; feature level 3). That node frees it from its own reaper code, with the tokens and allocation-map regions it mostly holds already, and answers once done; on `syncfs`, the sender also sends `COMMIT` to every node that reaped files for it so those nodes commit their journals (releasing the freed blocks from quarantine) and report the freed space to the allocation manager before `syncfs` returns. Freed by the deleting node, the frees took the writer's allocation-map tokens one region at a time while the writer allocated from them: three 2 GiB files removed from one node cut the other nodes' creates that followed by 40% (GPFS likewise sends a deallocation to the node using the region, FAST '02 §3.5). A node that cannot be reached, is not mounted, or does not know `REAP` makes the sender free the file itself; a node with the file open leaves it to its last close. A file whose `InodeObj` nobody or several nodes hold is freed where it was unlinked, and so is a file that had no blocks when its node let go of it: there is nothing to free in anyone's regions, and asking who holds it would add a token-server round trip per file (a shared directory's thousands of empty files, freed at its `syncfs`). A block count that was stale then only means freeing it locally, as before `REAP`.
 - Each mount scans the inode maps for orphans nobody has open and frees them; this also finishes frees interrupted by a crash. Offline fsck counts orphans and frees them with `--repair`.
 
 ### 10.5 Preallocation and `fallocate`
@@ -667,18 +668,19 @@ Nodes writing different byte ranges of one file hold its `Range` token in `XW` o
 ### 10.6 ENOSPC
 
 - Data blocks are allocated at writeback. While the file system has more free space than the node has RAM, a buffered write only dirties pages; below that, a write first reserves the blocks it fills (allocating them `UNWRITTEN`), so it gets `ENOSPC` itself instead of failing at writeback.
-- Metadata always has room for the operations that free space (unlink, rmdir, truncate, punch, freeing an orphan): the allocator keeps the last 64 free blocks a node counts for them. They need blocks on a full file system when a snapshot makes them copy a directory, inode or indirect block before changing it.
+- Metadata always has room for the operations that free space (unlink, rmdir, truncate, punch, freeing an orphan): the allocator keeps the last 64 free blocks a node counts for them. They need blocks on a full file system when a snapshot makes them copy a directory, inode or indirect block before changing it. On pool 0 (`system`), data allocations (`Use::Data(0)`) also leave a metadata reserve (`1/64` of pool 0's blocks, clamped to `256..=4096` blocks when pool 0 is large enough, and at least 64 blocks) so `dataAndMetadata` disks filled by file data never starve metadata allocations for any pool.
 
 ### 10.7 Allocation manager
 
 As in GPFS, the token server of a file system is also its allocation manager: it keeps an approximate, cluster-wide record of free blocks and used inodes. `statfs`, the `ENOSPC` reserve (§10.6) and the choice of regions use that record, not a node's own count.
 
-- **Reports.** Every 5 s each node sends `AllocReport` (Tok/10). It carries the free full blocks of each alloc map segment it changed and the used inodes of each inode region it changed, as of the transactions it applied. It also carries the segments of a region it found without a block it could take; those counts include blocks freed and not committed yet. A report holds at most 4,096 of each; the rest follows at once.
-- **Who may set a value.** A count is taken only while its sender holds the region's token (`AllocRegion` or `InoRegion`) in a mode other than `NL`. Nobody else can change the region then, so a late report from a node that has lost the region cannot overwrite the count of its next holder.
+- **Reports.** Every 5 s (and eagerly when unreported disk deltas grow large, on `syncfs`, on `COMMIT`, and before giving up `XW` on an `AllocRegion` or `InoRegion` revoke) each node sends `AllocReport` (Tok/10). It carries the free full blocks of each alloc map segment it changed and the used inodes of each inode region it changed, as of the transactions it applied. It also carries the segments of a region it found without a block it could take; those counts include blocks freed and not committed yet. A report holds at most 4,096 of each; the rest follows at once.
+- **Who may set a value.** A count is taken only while its sender holds the region's token (`AllocRegion` or `InoRegion`) in a mode other than `NL`. Nobody else can change the region then, so a late report from a node that has lost the region cannot overwrite the count of its next holder; reporting during a revoke while `XW` is still held ensures the manager records a region's final committed count before the token moves.
 - **Seeds.** What the manager does not know is unknown: everything on a new manager after a view change, and the regions that a failed or withdrawn node held in `XW`, whose last changes come back through journal replay and are never reported. The summary then asks the reporter for a *seed*. The reporter sends the per-segment and per-inode-region counts it read from the maps at mount, without tokens. If it was already asked once and sent them, it counts the maps again. A seed fills only unknown values. If a seeder stays silent for 60 s, the next reporter is asked.
-- **Summary.** The reply (`AllocSummary`) gives, for each of the reporter's disks, the free blocks per region, plus the used inodes and whether every count is known. A node adds its own changes not yet counted (reports unanswered, changes since its last report). Once every count is known, that gives:
+- **Summary and region reclamation.** The reply (`AllocSummary`, plus `EXT_ALLOC_HELD` listing `(pool, region)` pairs currently held in `XW` by other nodes) gives, for each of the reporter's disks, the free blocks per region, plus the used inodes and whether every count is known. A node adds its own changes not yet counted (reports unanswered, changes since its last report). Once every count is known, that gives:
   - `statfs` `f_bfree`/`f_bavail` and `f_ffree`;
-  - the reserve: below `RESERVE_BLOCKS` free, only operations that free space may allocate.
+  - the reserves: below `RESERVE_BLOCKS` free, only operations that free space may allocate, and below pool 0's metadata reserve, `Use::Data(0)` allocations stop.
+  When a pool enters low space (approaching `RESERVE_BLOCKS`, pool 0's metadata reserve, or `ENOSPC`), the allocating node refreshes its summary (`NeedAlloc`) and recalls peers' `XW` `AllocRegion` tokens of that pool to `RO` (GPFS region reclamation): each peer commits its journal and reports its exact bitmap counts before downgrading, eliminating asynchronous reporting lag near full pools.
 - **Regions.** `alloc_for` first tries regions that the manager counts as having free blocks. It skips regions that the manager counts as full unless this node holds them in `XW` (its cached maps are exact). Only if nothing else has room does it read the skipped regions. On a full file system, an allocation therefore no longer reads, and pins the token of, every region.
 - The record is a statistic. Allocation itself is still decided by the bitmaps under the region token, so a stale count can cost a wasted read or an early `ENOSPC` near full, never a double allocation.
 - **Counting the maps** (at mount, when the disks that take blocks change or the manager asks for a seed, and per-disk/per-pool usage scans for `tess pool list --mount`) reads every segment and inode map. Maps larger than the metadata cache are counted in rounds: each asks for at most half of the cache and keeps the counts it has, which the operations applied meanwhile update with the counts they leave, so blocks read never evict those still to count.
@@ -948,7 +950,7 @@ Peers ping every `ping_ms` (default 1 s) while idle, redial a lost peer every `p
 
 GPFS keeps its configuration in the CCR on the quorum nodes. Tessera keeps it in a Raft group (`tess-raft`, driven by `tesserad`) over the quorum nodes:
 
-- The state is one document: cluster id, name and key fingerprint, nodes (name, id, data address, quorum flag, down flag, incarnation), NSDs (name, id, server, device, failure group, availability), file systems (name, id, log slots and their owners, token server, disks, pools, default pool, policy, removed disks, copy counts, read replica policy), parameters, jobs, the S3 gateway's nodes, accounts and buckets (§18a), and the epoch.
+- The state is one document: cluster id, name and key fingerprint, nodes (name, id, data address, quorum flag, down flag, incarnation), NSDs (name, id, server, device, failure group, availability), file systems (name, id, log slots and their owners, token server, disks, pools, default pool, fast tier pool, policy, removed disks, copy counts, read replica policy), parameters (leases, timeouts, automatic policy interval, file heat period and loss), jobs, the S3 gateway's nodes, accounts and buckets (§18a), and the epoch.
 - A change is a compare-and-set on the epoch: `tess` reads the document, changes it and sends it with the epoch it read; the leader commits it only if the epoch still matches, then raises the epoch. Concurrent commands never lose updates.
 - Reads go to the leader, which answers when it can prove it is still the leader.
 - Raft log, hard state and snapshots are files under `/var/lib/tessera/raft` (a directory only root can open: the document holds S3 secret keys), each write fsynced before dependent messages go out: a vote or an acknowledgement waits for its write. The requests of a leader or candidate (append, vote) go out first, so a new leader announces itself while its first entry is written; its own vote and entries are durable before it reads the replies. Daemons talk over the admin port (data address, port 1192), authenticated by the cluster key.
@@ -991,9 +993,9 @@ A generic netlink family `tessera` (only `CAP_SYS_ADMIN`). Each command carries 
 |---|---|
 | `SET_MEMBERSHIP` | the view: epoch, members with addresses and incarnations, cluster key, transport parameters |
 | `SET_NSDS` | the NSDs this node serves |
-| `MOUNT_PREPARE` | per file system: id, log slot, token server, disks with NSD ids, servers, device paths and availability, slot owners, policy, copy counts, read policy; only for file systems that assign this node a slot |
+| `MOUNT_PREPARE` | per file system: id, log slot, token server, disks with NSD ids, servers, device paths and availability, slot owners, policy, copy counts, read policy, file heat settings; only for file systems that assign this node a slot |
 | `SET_LEASE`, `EXPEL` | lease; expel |
-| `MKFS`, `ADD_DISK`, `ADD_SLOTS`, `DISK_STATE`, `JOB_STEP`, `FSCK`, `SCRUB`, `POOL`, `QUOTA` | administration through a mount or a private handle |
+| `MKFS`, `ADD_DISK`, `ADD_SLOTS`, `DISK_STATE`, `JOB_STEP`, `FSCK`, `SCRUB`, `POOL`, `ISCAN`, `QUOTA` | administration through a mount or a private handle |
 | `STATS_GET`, `METRICS` | status and counters (including failing NSDs and unresponsive holders) |
 
 `tesserad` pushes `SET_NSDS` and `MOUNT_PREPARE` before each new view, re-pushes whenever the module's epoch differs from the configuration's (module reload), and polls the module every second.
@@ -1125,28 +1127,40 @@ GPFS's ILM policy language, with the rule kinds and attributes listed here.
 ### 17.1 Rules
 
 ```
-RULE 'ckpt' SET POOL 'fast' REPLICATE(2) WHERE NAME LIKE '%.chk'
+RULE 'ckpt' SET POOL 'fast' LIMIT(90) REPLICATE(2) WHERE NAME LIKE '%.chk'
+RULE 'large' SET POOL 'slow' FAST_TIER_RANGE(64 MiB) FOR FILESET('work') WHERE NAME LIKE '%.bin'
 RULE 'default' SET POOL 'slow'
-RULE 'age-out' MIGRATE FROM POOL 'fast' THRESHOLD(85, 70) TO POOL 'slow'
+RULE 'keep' EXCLUDE WHERE NAME LIKE '%.pin'
+RULE 'tiers' GROUP POOL 'gpool' IS 'fast' LIMIT(80) THEN 'slow' LIMIT(99)
+RULE 'repack' MIGRATE FROM POOL 'gpool' TO POOL 'gpool' WEIGHT(FILE_HEAT)
+RULE 'age-out' MIGRATE FROM POOL 'fast' THRESHOLD(85, 70) TO POOL 'slow' LIMIT(95)
     WEIGHT(CURRENT_TIMESTAMP - ACCESS_TIME) WHERE FILE_SIZE > 1048576
 RULE 'purge' DELETE FROM POOL 'slow' WHERE DAYS(CURRENT_TIMESTAMP - ACCESS_TIME) > 30
 RULE 'list' LIST 'big' WHERE KB_ALLOCATED > 1048576
 ```
 
-- Rule kinds: `SET POOL` (placement, optionally `REPLICATE(n)`), `MIGRATE` (with `THRESHOLD`, `WEIGHT`, `TO POOL`), `DELETE`, `LIST`.
-- Attributes: `NAME`, `PATH_NAME`, `FILE_SIZE`, `KB_ALLOCATED`, `USER_ID`, `GROUP_ID`, `MODE`, `ACCESS_TIME`, `MODIFICATION_TIME`, `CHANGE_TIME`, `CREATION_TIME`, `POOL_NAME`, `FILESET_NAME`, `NLINK`; functions `LIKE`, `DAYS`, `HOURS`, `LENGTH`, `LOWER`, `UPPER`, `CURRENT_TIMESTAMP`, size units; SQL null semantics on 64-bit integers and strings.
-- Rules are text in the file system's configuration entry (`tess policy set|show`), validated when set (bounded: 64 KiB, 256 rules, 256 nodes and 32 levels per rule, no loops; pools must exist) and sent to every module with `MOUNT_PREPARE`; mounts use a new policy at once.
+- Rule kinds: `SET POOL` (placement, optionally `LIMIT(pct)`, `REPLICATE(n)`, `FAST_TIER_RANGE(bytes)`, `FOR FILESET(...)`), `GROUP POOL` (`IS 'p1' [LIMIT(pct)] THEN 'p2' [LIMIT(pct)] ...`), `MIGRATE` (with `FROM POOL`, `THRESHOLD(hi, lo)`, `WEIGHT`, `TO POOL`, `LIMIT(pct)`, `FAST_TIER_RANGE(bytes)`, `FOR FILESET(...)`), `EXCLUDE` (`FROM POOL`, `FOR FILESET(...)`), `DELETE` (`FROM POOL`, `FOR FILESET(...)`), `LIST`.
+- Attributes: `NAME`, `PATH_NAME`, `FILE_SIZE`, `KB_ALLOCATED`, `USER_ID`, `GROUP_ID`, `MODE`, `ACCESS_TIME`, `MODIFICATION_TIME`, `CHANGE_TIME`, `CREATION_TIME`, `POOL_NAME`, `FILESET_NAME`, `NLINK`, `FILE_HEAT`; functions `LIKE`, `DAYS`, `HOURS`, `LENGTH`, `LOWER`, `UPPER`, `CURRENT_TIMESTAMP`, size units; SQL null semantics on 64-bit integers and strings.
+- Rules are text in the file system's configuration entry (`tess policy set|show`), validated when set (bounded: 64 KiB, 256 rules, 256 nodes and 32 levels per rule, no loops; pools and group pools must exist) and sent to every module with `MOUNT_PREPARE`; mounts use a new policy at once.
 
-### 17.2 Placement
+### 17.2 Placement and data tiering
 
-At creation of a regular file the kernel evaluates `SET POOL` rules in order with what is known then (name, uid, gid, mode, times); the first match sets the file's pool (and copies). Without a match the file goes to the file system's default pool.
+- At creation of a regular file the kernel evaluates `SET POOL` rules in order with what is known then (name, fileset name, uid, gid, mode, times). A rule with `LIMIT(pct)` is skipped when the target pool's occupancy (from the allocation manager's summary plus local uncommitted deltas, or the local count before the summary is complete) is at least `pct`%, or when the pool has no ready space, falling through to the next rule. The first match sets the file's pool, copies (`REPLICATE`), and fast-tier range (`FAST_TIER_RANGE`, rounded up to whole blocks). Without a match the file goes to the file system's default pool.
+- **Offset-based data tiering** (`FAST_TIER_RANGE`, `tess file set-fast-range PATH SIZE`; GPFS `fastTierPool` / `gpfs.DataTiering`, feature level 9): when the file system has a fast tier pool (`--fast-tier`) and a file has `fast_tier_blocks > 0`, logical blocks `0..fast_tier_blocks` allocate in the fast tier pool and blocks `>= fast_tier_blocks` allocate in `inode.pool`. If the fast tier pool runs out of space, blocks below `fast_tier_blocks` spill to `inode.pool` and set `ILL_PLACED` on the inode rather than failing with `ENOSPC`.
 
-### 17.3 Migration and scans
+### 17.3 Migration, scans and automatic tiering
 
-- `tess file migrate PATH --pool P` and `MIGRATE` rules move a file's blocks: up to 16 at a time are allocated in the target pool, copied, flushed, then switched in the block map and the old blocks freed, under the file's range token in `XW`. Unwritten blocks move without a copy.
-- `tess policy run FS DIR` walks the mounted tree: `LIST` prints, `DELETE` unlinks, `MIGRATE` sorts candidates by `WEIGHT` and honours `THRESHOLD` against the source pool's fill level.
+- `tess file migrate PATH --pool P`, `tess file set-fast-range PATH SIZE`, and `MIGRATE` rules move a file's blocks: up to 16 at a time are allocated in the block's target pool (the fast tier pool below `fast_tier_blocks`, `P` from `fast_tier_blocks` on), copied, flushed, then switched in the block map and the old blocks freed, under the file's range token in `XW`, clearing `ILL_PLACED`. Unwritten blocks move without a copy.
+- `tess policy run FS [DIR]`: checks pool occupancies (`POOL` `STAT`) up front and returns at once when every active rule is gated by `THRESHOLD(hi, lo)` and its source pool is below `hi`%. Otherwise it scans allocated regular inodes sequentially in batches (`ISCAN`, up to 512 inodes per call, reading `btime`, `fileset`, `pool`, `fast_tier_blocks` and `FILE_HEAT` straight from the inode file), walking the directory tree only when a rule references `NAME` or `PATH_NAME` or runs `LIST` or `DELETE`. `EXCLUDE` rules skip matching files from later `MIGRATE`, `DELETE` and `LIST` rules. `MIGRATE` sorts candidates by `WEIGHT`, skips targets at or above `LIMIT` (99% by default), stops when the source pool reaches `lo`%, and moves files in parallel across worker threads by `(ino, generation)` (`POOL` `MIGRATE_INO`, re-checking generation before moving).
+- **Group pool repack** (`GROUP POOL`): a `MIGRATE` rule whose `TO POOL` names a group pool orders matching files across its source pool(s) by `WEIGHT` descending and assigns the highest-weight files to each member pool in `IS ... THEN ...` order up to that member's `LIMIT`. Demotions out of preferred pools run before promotions into them so preferred pools never overflow during repack; files already in their assigned pool stay in place without I/O.
+- **Automatic watermark pass** (`params.auto_policy_secs`, default 60 s, 0 disables; GPFS `lowDiskSpace` / `noDiskSpace`): on the lowest-id active node that mounts a file system read-write, `tesserad` checks pool occupancies periodically and when the module reports an out-of-space data pool, running at most one policy pass at a time (and none while a cluster job runs on the file system) whenever a pool reaches a rule's `THRESHOLD` high mark.
 - `tess fs migrate FS --to P` moves every file of a file system as a job.
 
+### 17.4 File heat
+
+- `FILE_HEAT` (GPFS `fileHeatPeriodMinutes`, `fileHeatLossPercent`, feature level 9) tracks per-file access temperature as a 16.16 fixed-point exponential moving average stored in `DiskInode` (`heat` and `heat_period`).
+- When `params.file_heat_period_mins > 0`, a user read of a regular file that misses the page cache (or an `O_DIRECT` read) decays `heat` by `(100 - file_heat_loss_pct)%` for each tracking period elapsed since `heat_period`, adds `1.0` (`65536`), and writes `(heat, cur_period)` alongside the access-time update (at most once per 60 s per inode). Page-cache hits do not count.
+- Policy evaluation (`ISCAN`) decays `heat` lazily to the current tracking period in integer arithmetic without writing cold inodes.
 ---
 
 ## 18. Administration
@@ -1169,7 +1183,7 @@ One CLI, `tess`, talking to the local `tesserad` (root only). Every command corr
 | `fs set-write-cache` | `mmchfs --write-cache-threshold` | small synchronous writes logged first (§8.6) |
 | `fs scrub [--repair [--exclude NSD,…]]` | `mmrestripefs --check-conflicting-replicas`, `diskReadExclusionList` + `mmrestripefile -c` | replica compare and repair |
 | `fs fsck [--repair]` | `mmfsck` (offline) | consistency check |
-| `pool list`, `file pool`, `file migrate` | `mmlspool`, `mmlsattr`, `mmchattr -P` | pools |
+| `pool list`, `file pool`, `file migrate`, `file set-fast-range` | `mmlspool`, `mmlsattr`, `mmchattr -P`, data tiering | pools and per-file fast tier range |
 | `policy set`, `show`, `run` | `mmchpolicy`, `mmlspolicy`, `mmapplypolicy` | policy |
 | `fileset create`, `delete`, `list`, `of` | `mmcrfileset` (`--inode-space new`), `mmdelfileset`, `mmlsfileset` | filesets, independent ones (§16.2) |
 | `snapshot create`, `delete`, `list` | `mmcrsnapshot` (`-j`), `mmdelsnapshot`, `mmlssnapshot` | global and fileset snapshots (§16.1) |
@@ -1201,6 +1215,8 @@ One CLI, `tess`, talking to the local `tesserad` (root only). Every command corr
 ### 18.4 Rolling upgrade
 
 Each build has a feature level and a minimum level it can run at. `tesserad` reports its version and level at start; `cluster.level` is the committed level, raised by `tess upgrade commit` only when every node reported a build that supports it; a daemon whose build can't run at the committed level stays out of the view. Nodes are upgraded one at a time: unmount, stop the daemon, unload the module, install, load, rejoin, mount.
+
+**Feature level 9**: fast tier pool (`--fast-tier`), per-file offset tiering (`FAST_TIER_RANGE`, `fast_tier_blocks`) and `FILE_HEAT` tracking in `DiskInode` (§6.3, §17.2, §17.4). Until it is committed they are refused; the first use sets the descriptor's `incompat` bit `TIERING` (§19.2), so a build without them does not mount the file system.
 
 **Feature level 8**: log slot owners recorded in the configuration and slots added while mounted (§14.1, §18.3). Below it, a node's slot is its position in node-id order, so removing a node is refused when it would move another node's slot.
 

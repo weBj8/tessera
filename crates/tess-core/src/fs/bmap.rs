@@ -314,9 +314,8 @@ impl Ctx<'_> {
             })?;
             np.addr = a.addr;
         } else {
-            let pool = self.data_pool(d);
-            let n = self.data_copies(d);
-            let q = self.alloc_ptr(super::geo::Use::Data(pool), n)?;
+            let d_val = *d;
+            let (q, n) = self.alloc_file_data(ino, &d_val, logical)?;
             if q.replicas().count() < usize::from(n) {
                 self.tx.x().short.push(ino);
             }
@@ -508,9 +507,7 @@ impl Ctx<'_> {
                 self.alloc_meta_ptr()?
             }
             _ => {
-                let pool = self.data_pool(&d);
-                let n = self.data_copies(&d);
-                let p = self.alloc_ptr(super::geo::Use::Data(pool), n)?;
+                let (p, n) = self.alloc_file_data(ino, &d, logical)?;
                 if p.replicas().count() < usize::from(n) {
                     self.tx.x().short.push(ino);
                 }
@@ -641,6 +638,55 @@ impl Ctx<'_> {
             p
         } else {
             self.geo.default_pool()
+        }
+    }
+
+    /// `(preferred_pool, fallback_pool)` for data block `logical` of `d`
+    /// (§6.3, §17.2): blocks `< fast_tier_blocks` prefer the fast-tier pool
+    /// and spill to `data_pool(d)` when full.
+    pub(crate) fn target_data_pool(
+        &self,
+        d: &tess_format::inode::DiskInode,
+        logical: u64,
+    ) -> (u16, u16) {
+        let main = self.data_pool(d);
+        if d.fast_tier_blocks > 0
+            && logical < u64::from(d.fast_tier_blocks)
+            && let Some(ft) = self.geo.fast_tier_pool()
+            && self
+                .geo
+                .disks
+                .iter()
+                .any(|x| x.takes(super::geo::Use::Data(ft)) && !self.alloc.down.contains(&x.index))
+        {
+            return (ft, main);
+        }
+        (main, main)
+    }
+
+    /// Allocate a data block for `logical` of `ino`, spilling from the
+    /// fast-tier pool to `d.pool` with `ILL_PLACED` set if the fast tier is
+    /// out of space (§17.2).
+    fn alloc_file_data(
+        &mut self,
+        ino: u64,
+        d: &tess_format::inode::DiskInode,
+        logical: u64,
+    ) -> Result<(BlockPtr, u8), FsError> {
+        let (pref, fallback) = self.target_data_pool(d, logical);
+        let n = self.data_copies(d);
+        match self.alloc_ptr(super::geo::Use::Data(pref), n) {
+            Ok(p) => Ok((p, n)),
+            Err(FsError::NoSpace) if pref != fallback => {
+                let p = self.alloc_ptr(super::geo::Use::Data(fallback), n)?;
+                let mut d2 = self.inode(ino)?;
+                if d2.flags & inode::iflags::ILL_PLACED == 0 {
+                    d2.flags |= inode::iflags::ILL_PLACED;
+                    self.put_inode(ino, &d2)?;
+                }
+                Ok((p, n))
+            }
+            Err(e) => Err(e),
         }
     }
 

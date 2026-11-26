@@ -296,6 +296,12 @@ pub struct Params {
     /// Kernel transport: a peer silent this long is treated as down and
     /// calls to it fail (§13.3).
     pub peer_timeout_ms: u64,
+    /// Automatic watermark policy check interval in seconds (§17.3; 0: off).
+    pub auto_policy_secs: u64,
+    /// `FILE_HEAT` tracking period in minutes (§17.4; 0: off).
+    pub file_heat_period_mins: u32,
+    /// Percentage of `FILE_HEAT` lost per unaccessed period (1..=99, §17.4).
+    pub file_heat_loss_pct: u8,
 }
 
 impl Default for Params {
@@ -305,6 +311,9 @@ impl Default for Params {
             failure_ms: 25_000,
             ping_ms: 1_000,
             peer_timeout_ms: 5_000,
+            auto_policy_secs: 60,
+            file_heat_period_mins: 0,
+            file_heat_loss_pct: 10,
         }
     }
 }
@@ -397,6 +406,12 @@ pub struct FsConfig {
     /// Pool new files go to without a placement rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_pool: Option<String>,
+    /// Optional fast-tier pool for per-file offset tiering (`--fast-tier`, §6.3, §17.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_tier_pool: Option<String>,
+    /// Monotonic counter bumped when any node hits data-pool `NoSpace` (§17.3).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub policy_wake: u64,
     /// Policy rules (§17), validated when set.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub policy: String,
@@ -453,6 +468,10 @@ fn is_zero_u8(n: &u8) -> bool {
 }
 
 fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
+}
+
+fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 
@@ -566,6 +585,9 @@ pub struct NodeConfig {
     pub version: String,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub level: u32,
+    /// File systems currently mounted read-write on this node (§17.3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounted: Vec<String>,
 }
 
 impl NodeConfig {
@@ -688,6 +710,15 @@ impl ClusterConfig {
             return Err(invalid(
                 "params: need 100 <= ping_ms <= 60000 and 2 * ping_ms <= peer_timeout_ms <= 600000",
             ));
+        }
+        if p.file_heat_loss_pct >= 100 || (p.file_heat_period_mins > 0 && p.file_heat_loss_pct == 0)
+        {
+            return Err(invalid(
+                "params: need 1 <= file_heat_loss_pct <= 99 when file_heat_period_mins > 0",
+            ));
+        }
+        if p.file_heat_period_mins > 0 && self.cluster.level < 9 {
+            return Err(invalid("FILE_HEAT needs feature level 9"));
         }
         let mut ids = BTreeSet::new();
         let mut names = BTreeSet::new();
@@ -844,31 +875,51 @@ impl ClusterConfig {
                     f.name
                 )));
             }
-            if let Err(e) = tess_core::policy::parse(f.policy.as_bytes()) {
-                return Err(invalid(format!(
-                    "file system {}: policy at byte {}: {}",
-                    f.name, e.at, e.msg
-                )));
+            if let Some(ft) = f.fast_tier_pool.as_deref() {
+                if self.cluster.level < 9 {
+                    return Err(invalid(format!(
+                        "file system {}: fast-tier pool needs feature level 9",
+                        f.name
+                    )));
+                }
+                if !f
+                    .specs()
+                    .iter()
+                    .any(|s| s.pool == ft && matches!(s.usage, 1 | 2))
+                {
+                    return Err(invalid(format!(
+                        "file system {}: fast-tier pool {ft} needs a disk holding data",
+                        f.name
+                    )));
+                }
             }
-            if let Ok(p) = tess_core::policy::parse(f.policy.as_bytes()) {
-                for r in &p.rules {
-                    let named: Vec<&str> = match &r.action {
-                        tess_core::policy::Action::SetPool(x) => vec![x.as_str()],
-                        tess_core::policy::Action::Migrate { from, to, .. } => from
-                            .iter()
-                            .map(String::as_str)
-                            .chain([to.as_str()])
-                            .collect(),
-                        tess_core::policy::Action::Delete { from } => {
-                            from.iter().map(String::as_str).collect()
-                        }
-                        tess_core::policy::Action::List(_) => Vec::new(),
-                    };
-                    if let Some(x) = named.iter().find(|x| f.pool_id(x).is_none()) {
+            match tess_core::policy::parse(f.policy.as_bytes()) {
+                Err(e) => {
+                    return Err(invalid(format!(
+                        "file system {}: policy at byte {}: {}",
+                        f.name, e.at, e.msg
+                    )));
+                }
+                Ok(p) => {
+                    if let Some(x) = p.unknown_pool(|name| f.pool_id(name).is_some()) {
                         return Err(invalid(format!(
-                            "file system {}: rule {} names unknown pool {x}",
-                            f.name, r.name
+                            "file system {}: policy names unknown pool {x}",
+                            f.name
                         )));
+                    }
+                    if p.rules.iter().any(|r| r.fast_tier_range.is_some()) {
+                        if self.cluster.level < 9 {
+                            return Err(invalid(format!(
+                                "file system {}: FAST_TIER_RANGE needs feature level 9",
+                                f.name
+                            )));
+                        }
+                        if f.fast_tier_pool.is_none() {
+                            return Err(invalid(format!(
+                                "file system {}: FAST_TIER_RANGE needs a fast-tier pool (--fast-tier)",
+                                f.name
+                            )));
+                        }
                     }
                 }
             }
@@ -926,6 +977,7 @@ impl ClusterConfig {
             admin_port: None,
             version: String::new(),
             level: 0,
+            mounted: Vec::new(),
         });
         next.nodes.sort_by_key(|n| n.id);
         self.slots_kept(&next)?;
@@ -1013,6 +1065,7 @@ impl ClusterConfig {
         };
         if let Some(n) = self.nodes.iter_mut().find(|n| n.id == id) {
             n.down = true;
+            n.mounted.clear();
         }
         // Its disks are unreachable: the other copies carry on (§6.4),
         // where every block keeps one (§12.6). The others stay up and
@@ -1149,6 +1202,17 @@ impl ClusterConfig {
             dir_ship: self.cluster.level >= 3,
             attr_probe: self.cluster.level >= 4,
             file_ship: self.cluster.level >= 5,
+            tiering: self.cluster.level >= 9,
+            file_heat_period_mins: if self.cluster.level >= 9 {
+                self.params.file_heat_period_mins
+            } else {
+                0
+            },
+            file_heat_loss_pct: if self.params.file_heat_loss_pct == 0 {
+                10
+            } else {
+                self.params.file_heat_loss_pct
+            },
         };
         p.check()
             .map_err(|_| invalid(format!("file system {} is not mountable", f.name)))?;
@@ -1607,6 +1671,7 @@ mod tests {
             meta_copies: 0,
             max_meta_copies: 0,
             slots: Vec::new(),
+            ..FsConfig::default()
         };
         for n in ["p1", "p2"] {
             c.add_nsd(NsdConfig {
@@ -1704,5 +1769,73 @@ mod tests {
         // An NSD no file system uses: always.
         c.filesystems.clear();
         assert!(c.may_go_down("c3"));
+    }
+
+    #[test]
+    fn tiering_and_group_pool_validation() {
+        let mut c = three();
+        for (i, (n, srv)) in [
+            ("t0", "tessera-1"),
+            ("t1", "tessera-2"),
+            ("t2", "tessera-3"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            c.add_nsd(NsdConfig {
+                full_repair: false,
+                name: (*n).into(),
+                id: hex(&[(i as u8) + 20; 16]),
+                server: (*srv).into(),
+                device: format!("/dev/{n}"),
+                fg: i as u32 + 1,
+                state: NsdState::Up,
+            })
+            .unwrap();
+        }
+        let mut tf = FsConfig {
+            name: "tierfs".into(),
+            id: hex(&[0x77; 16]),
+            log_slots: 3,
+            token_server: "tessera-1".into(),
+            disks: vec![
+                "t0".into(),
+                "t1@fast:dataOnly".into(),
+                "t2@slow:dataOnly".into(),
+            ],
+            pools: vec!["fast".into(), "slow".into()],
+            default_pool: Some("slow".into()),
+            fast_tier_pool: Some("fast".into()),
+            policy: "
+                RULE 'g' GROUP POOL 'tiers' IS 'fast' LIMIT(80) THEN 'slow'
+                RULE 'p' SET POOL 'slow' FAST_TIER_RANGE(1 MiB)
+                RULE 'm' MIGRATE FROM POOL 'tiers' THRESHOLD(80, 60) TO POOL 'tiers' WEIGHT(FILE_HEAT)
+            "
+            .into(),
+            ..FsConfig::default()
+        };
+        c.params.auto_policy_secs = 15;
+        c.params.file_heat_period_mins = 10;
+        c.params.file_heat_loss_pct = 20;
+        c.add_fs(tf.clone()).unwrap();
+        let round = ClusterConfig::parse(&c.to_toml().unwrap()).unwrap();
+        assert_eq!(round, c);
+        let prep = c.mount_prepare(&c.filesystems[0], 1).unwrap();
+        assert!(prep.tiering);
+        assert_eq!(prep.file_heat_period_mins, 10);
+        assert_eq!(prep.file_heat_loss_pct, 20);
+
+        // Below feature level 9, fast_tier_pool and FILE_HEAT are rejected.
+        let mut old = c.clone();
+        old.cluster.level = 8;
+        assert!(old.validate().is_err());
+
+        // FAST_TIER_RANGE without fast_tier_pool is rejected.
+        tf.name = "nofast".into();
+        tf.id = hex(&[0x78; 16]);
+        tf.fast_tier_pool = None;
+        let mut bad = c.clone();
+        bad.filesystems.clear();
+        assert!(bad.add_fs(tf).is_err());
     }
 }

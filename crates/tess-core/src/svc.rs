@@ -914,11 +914,31 @@ impl Services {
     }
 
     fn reply(&mut self, r_from: NodeId, xid: u64, body: &Body, bulk: &[u8]) {
+        self.reply_ext(r_from, xid, body, &[], bulk);
+    }
+
+    fn reply_ext(
+        &mut self,
+        r_from: NodeId,
+        xid: u64,
+        body: &Body,
+        exts: &[(u16, &[u8])],
+        bulk: &[u8],
+    ) {
         let Some((op, _)) = body.op_kind() else {
             return;
         };
         let (svc, code) = op.code();
-        match body.encode() {
+        let encoded = body.encode().and_then(|mut b| {
+            for &(ty, val) in exts {
+                catalog::push_ext(&mut b, ty, val)?;
+            }
+            if b.len() > tess_proto::MAX_BODY {
+                return Err(tess_proto::wire::WireError::TooLarge);
+            }
+            Ok(b)
+        });
+        match encoded {
             Ok(b) => self
                 .node
                 .reply(r_from, xid, svc, code, TessErr::Ok, &b, bulk),
@@ -998,7 +1018,19 @@ impl Services {
                     },
                     now,
                 );
-                self.reply(r.from, r.xid, &Body::AllocReportReply(sum), &[]);
+                let held = self.ts.other_xw_alloc_regions(&fs, from);
+                if held.is_empty() {
+                    self.reply(r.from, r.xid, &Body::AllocReportReply(sum), &[]);
+                } else {
+                    let ext = catalog::alloc_held_value(&held);
+                    self.reply_ext(
+                        r.from,
+                        r.xid,
+                        &Body::AllocReportReply(sum),
+                        &[(catalog::EXT_ALLOC_HELD, &ext)],
+                        &[],
+                    );
+                }
             }
             (Body::TokAcquire(a), Some(fs)) => {
                 let g = self.ts.acquire_from(fs, r.from, &a, repliers.as_deref());
@@ -1705,7 +1737,9 @@ impl Services {
                     size: 0,
                 };
                 if status == TessErr::Ok {
-                    match Body::decode_for(op, Kind::Reply, status, body).map(|(b, _)| b) {
+                    let parsed = Body::decode_for(op, Kind::Reply, status, body)
+                        .and_then(|(b, rest)| catalog::parse_exts(rest).map(|_| b));
+                    match parsed {
                         Ok(Body::NsdReadReply(m)) => {
                             if bulk.len() != m.len as usize || crc32c(&bulk) != m.crc32c {
                                 done = Out::NsdDone {
@@ -1735,12 +1769,9 @@ impl Services {
                                 }
                             }
                         }
-                        Ok(Body::AllocReportReply(m)) => {
-                            if let Out::NsdDone { data, status, .. } = &mut done {
-                                match tess_proto::wire::Wire::to_vec(&m) {
-                                    Ok(v) => *data = v,
-                                    Err(_) => *status = TessErr::Proto,
-                                }
+                        Ok(Body::AllocReportReply(_)) => {
+                            if let Out::NsdDone { data, .. } = &mut done {
+                                *data = body.to_vec();
                             }
                         }
                         _ => {

@@ -354,6 +354,13 @@
 #define TESS_NEED_DRAIN 6
 
 /**
+ * Pool space is low and the allocation manager summary should be refreshed
+ * before reclaiming regions or returning `ENOSPC` (§10.7): send an
+ * `AllocReport` and retry.
+ */
+#define TESS_NEED_ALLOC 7
+
+/**
  * Disk states (`MountDisk.state`).
  * `tess_fs_map` modes: look up only; allocate a hole (zeroed); allocate
  * for a write of the whole block (unwritten until `tess_fs_written`).
@@ -456,6 +463,11 @@
  * §9.2).
  */
 #define TESS_SET_GROW 512
+
+/**
+ * Record one uncached read in `FILE_HEAT` (§17.4).
+ */
+#define TESS_SET_HEAT 1024
 
 /**
  * Inode numbers of snapshot files (§16.1): `snapshot id << 40 | ino`
@@ -563,6 +575,16 @@
 #define TESS_POOL_COPIES 3
 
 /**
+ * `PoolReq.op`: set `fast_blocks` and move blocks to their tiers.
+ */
+#define TESS_POOL_FAST_RANGE 4
+
+/**
+ * `PoolReq.op`: move `(ino, generation)` to `pool` (and optional `fast_blocks`).
+ */
+#define TESS_POOL_MIGRATE_INO 5
+
+/**
  * Longest path of a `POOL` request.
  */
 #define TESS_MAX_POOL_PATH 4096
@@ -607,6 +629,11 @@ struct tess_commit;
  * Opaque mounted file system.
  */
 struct tess_fs;
+
+/**
+ * An `ISCAN` batch reply being built (§17.3).
+ */
+struct tess_iscan;
 
 /**
  * A `METRICS` reply being built.
@@ -894,6 +921,10 @@ struct tess_statfs {
 struct tess_pool_req {
   uint32_t op;
   uint32_t pool;
+  uint64_t ino;
+  uint32_t generation;
+  uint32_t fast_blocks;
+  uint8_t set_fast;
 };
 
 /**
@@ -2209,6 +2240,66 @@ int32_t tess_fs_set_disk_status(struct tess_fs *f, uint32_t index, uint32_t stat
 int32_t tess_fs_pool_of(struct tess_fs *f, uint64_t ino, uint32_t *pool);
 
 /**
+ * Whether `FILE_HEAT` tracking is active on this mount (§17.4).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint8_t tess_fs_heat_enabled(struct tess_fs *f);
+
+/**
+ * Whether `MOUNT_PREPARE` enabled tiering features on a rw mount whose
+ * descriptor does not yet carry `INCOMPAT_TIERING`.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint8_t tess_fs_wants_tiering(struct tess_fs *f);
+
+/**
+ * Enable `INCOMPAT_TIERING` on the mounted file system under the barrier.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_enable_tiering(struct tess_fs *f);
+
+/**
+ * Pool, data copies, `fast_tier_blocks`, `ILL_PLACED` flag, and decayed
+ * `FILE_HEAT` of `ino` (§17.2, §17.4).
+ *
+ * # Safety
+ * `f` must be live; output pointers writable.
+ */
+int32_t tess_fs_file_tier_info(struct tess_fs *f,
+                               uint64_t ino,
+                               int64_t now_sec,
+                               uint32_t *pool,
+                               uint32_t *copies,
+                               uint32_t *fast_blocks,
+                               uint8_t *ill_placed,
+                               uint32_t *heat);
+
+/**
+ * Set `fast_tier_blocks` on regular file `ino` (§17.2).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_set_fast_range(struct tess_fs *f, uint64_t ino, uint32_t fast_blocks);
+
+/**
+ * Verify `(ino, generation)` is a live regular file and return its `tess_attr`.
+ *
+ * # Safety
+ * `f` must be live; `out` writable.
+ */
+int32_t tess_fs_check_generation(struct tess_fs *f,
+                                 uint64_t ino,
+                                 uint32_t generation,
+                                 struct tess_attr *out);
+
+/**
  * Blocks and free blocks of pool `pool` (block size units).
  *
  * # Safety
@@ -2340,9 +2431,18 @@ int32_t tess_fs_statfs(struct tess_fs *f, struct tess_statfs *out);
 int32_t tess_fs_alloc_report(struct tess_fs *f, uint8_t *out, size_t cap, uint64_t *id);
 
 /**
+ * [`tess_fs_alloc_report`] without recounting maps from disk (for low-space
+ * `TESS_NEED_ALLOC`, `syncfs`, and region revokes, §10.7).
+ *
+ * # Safety
+ * `f` must be live; `out` writable for `cap` bytes; `id` writable.
+ */
+int32_t tess_fs_alloc_report_quick(struct tess_fs *f, uint8_t *out, size_t cap, uint64_t *id);
+
+/**
  * The allocation manager's answer to report `id`: the Wire-encoded
- * [`tess_proto::msg::AllocSummary`] in `data[..len]`, or `data` null
- * (the report was not delivered).
+ * [`tess_proto::msg::AllocSummary`] (and optional TLV extensions) in
+ * `data[..len]`, or `data` null (the report was not delivered).
  *
  * # Safety
  * `f` must be live; `data` null or readable for `len` bytes.
@@ -2357,6 +2457,24 @@ int32_t tess_fs_alloc_summary(struct tess_fs *f, uint64_t id, const uint8_t *dat
  * `f` must be live.
  */
 uint8_t tess_fs_alloc_report_due(struct tess_fs *f);
+
+/**
+ * Whether background `alloc_work` should wake early to publish a batch of
+ * local allocations or frees (§10.7).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint8_t tess_fs_alloc_urgent(struct tess_fs *f);
+
+/**
+ * Whether `f` holds unreported segment or inode changes for `(key_type, ino)`
+ * that must be flushed before `XW` on that region token is given up (§10.7).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint8_t tess_fs_alloc_region_dirty(struct tess_fs *f, uint32_t key_type, uint64_t ino);
 
 /**
  * Whether enough metadata is dirty that it should be committed now.
@@ -3138,8 +3256,63 @@ int32_t tess_pool_reply(uint32_t pool,
                         uint64_t free,
                         uint64_t moved,
                         uint32_t copies,
+                        uint32_t fast_blocks,
+                        uint8_t ill_placed,
+                        uint32_t heat,
                         uint8_t *out,
                         size_t cap);
+
+/**
+ * Decode an `ISCAN` request: NUL-terminated path into `path`, cursor into
+ * `*from_ino` and `*max`.
+ *
+ * # Safety
+ * `blob` readable for `len`; `path` writable for `cap`; `from_ino` and `max` writable.
+ */
+int32_t tess_iscan_parse(const uint8_t *blob,
+                         size_t len,
+                         uint8_t *path,
+                         size_t cap,
+                         uint64_t *from_ino,
+                         uint32_t *max);
+
+/**
+ * Start an `ISCAN` batch builder capped at 256 entries so the encoded
+ * Netlink attribute always fits inside `TESS_STATUS_MAX` (64 KiB).
+ */
+struct tess_iscan *tess_iscan_new(uint64_t from_ino, uint32_t max);
+
+/**
+ * Whether `it` has reached the end of the inode file or collected `max` entries.
+ *
+ * # Safety
+ * `it` from [`tess_iscan_new`].
+ */
+uint8_t tess_iscan_full(const struct tess_iscan *it);
+
+/**
+ * Advance `it` by one bounded step (at most 16 inodes).
+ *
+ * # Safety
+ * `f` must be live; `it` from [`tess_iscan_new`].
+ */
+int32_t tess_fs_iscan_step(struct tess_fs *f, struct tess_iscan *it, int64_t now_sec);
+
+/**
+ * Free an `ISCAN` builder without encoding a reply.
+ *
+ * # Safety
+ * `it` from [`tess_iscan_new`] or null.
+ */
+void tess_iscan_free(struct tess_iscan *it);
+
+/**
+ * Encode an `ISCAN` reply into `out` and free `it`; returns the byte length.
+ *
+ * # Safety
+ * `it` from [`tess_iscan_new`] (consumed); `out` writable for `cap`.
+ */
+int32_t tess_iscan_finish(struct tess_iscan *it, uint8_t *out, size_t cap);
 
 /**
  * Decode a `Scrub` request: the file system name goes to `name` (`cap`

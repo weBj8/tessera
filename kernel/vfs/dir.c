@@ -535,7 +535,7 @@ int tess_dir_ship(struct tess_sb *s, u32 node, struct tess_dirop *op,
 
 /* Make what `node` ran for this node durable (DirOp COMMIT): 0, or a
  * transient error if the node did not answer. */
-static int dir_commit_node(struct tess_sb *s, u32 node)
+int tess_dir_commit_node(struct tess_sb *s, u32 node)
 {
 	struct tess_dirop *op = tess_dirop_new(NULL, TESS_DIROP_COMMIT, NULL);
 	struct tess_dir_reply r;
@@ -628,7 +628,7 @@ int tess_dir_commit(struct tess_sb *s)
 		mutex_unlock(&ds->lock);
 		if (!p)
 			break;
-		e = dir_commit_node(s, node);
+		e = tess_dir_commit_node(s, node);
 		lost = false;
 		if (e && dir_transient(e))
 			e = dir_verify(s, p, &lost);
@@ -1014,8 +1014,10 @@ static void serve(struct tess_sb *s, u32 from, const struct tess_dirop *op,
 		tess_lock(s);
 		r->err = tess_commit_unlocked(s, false);
 		tess_unlock(s);
-		if (!r->err)
+		if (!r->err) {
 			tess_shed(s);
+			tess_alloc_sync(s, false);
+		}
 		return;
 	}
 	if (op->op == TESS_DIROP_REAP) {

@@ -60,6 +60,8 @@ pub struct MkfsParams {
     pub pools: Vec<PoolSpec>,
     /// Pool new files go to (§17).
     pub default_pool: u16,
+    /// Optional fast-tier pool (§6.3, §17.2).
+    pub fast_tier_pool: Option<u16>,
     /// Keep quotas (§16.3): make the quota files. Off by default, as in
     /// GPFS (`mmcrfs -Q no`): every create and allocation charges three
     /// ledgers otherwise. `tess-tools quota on` turns them on later.
@@ -109,6 +111,7 @@ impl MkfsParams {
                 name: b"system".to_vec(),
             }],
             default_pool: 0,
+            fast_tier_pool: None,
             quota: false,
         }
     }
@@ -473,6 +476,11 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
             d.pool == p.default_pool
                 && matches!(d.usage, DiskUsage::DataOnly | DiskUsage::DataAndMetadata)
         })
+        || p.fast_tier_pool.is_some_and(|ft| {
+            !disks.iter().any(|d| {
+                d.pool == ft && matches!(d.usage, DiskUsage::DataOnly | DiskUsage::DataAndMetadata)
+            })
+        })
     {
         return Err(FsError::Inval);
     }
@@ -532,7 +540,7 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
             .enumerate()
             .map(|(i, x)| super::geo::Pool {
                 id: i as u16,
-                flags: pool_flags_of(i as u16, p.default_pool),
+                flags: pool_flags_of(i as u16, p.default_pool, p.fast_tier_pool),
                 name: pool_name(&x.name),
             })
             .collect(),
@@ -937,7 +945,11 @@ fn descriptor(
         format_version: FORMAT_VERSION,
         compat: 0,
         ro_compat: 0,
-        incompat: 0,
+        incompat: if p.fast_tier_pool.is_some() {
+            tess_format::desc::features::INCOMPAT_TIERING
+        } else {
+            0
+        },
         created_at_ns: p.now_ns,
         hash_salt: p.hash_salt,
         inode_size: p.inode_size,
@@ -978,7 +990,7 @@ fn descriptor(
     Ok(dblock)
 }
 
-fn pool_flags_of(id: u16, default_pool: u16) -> u16 {
+fn pool_flags_of(id: u16, default_pool: u16, fast_tier_pool: Option<u16>) -> u16 {
     let mut f = if id == 0 {
         pool_flags::SYSTEM | pool_flags::DATA
     } else {
@@ -986,6 +998,9 @@ fn pool_flags_of(id: u16, default_pool: u16) -> u16 {
     };
     if id == default_pool {
         f |= pool_flags::DEFAULT_PLACEMENT;
+    }
+    if fast_tier_pool == Some(id) {
+        f |= pool_flags::FAST_TIER;
     }
     f
 }

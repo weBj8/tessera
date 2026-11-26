@@ -38,6 +38,7 @@ enum {
 	TESS_CMD_FILESET,
 	TESS_CMD_SNAPSHOT,
 	TESS_CMD_ADD_SLOTS,
+	TESS_CMD_ISCAN,
 };
 
 enum {
@@ -541,15 +542,14 @@ out:
 static int tess_pool_cmd(struct sk_buff *skb, struct genl_info *info)
 {
 	struct nlattr *a = info->attrs[TESS_A_BLOB];
+	struct inode *inode, *target = NULL;
 	struct tess_pool_req q;
 	struct sk_buff *msg;
 	struct path path;
-	struct inode *inode;
 	struct tess_sb *s;
-	u8 out[64];
-	u32 pool = 0;
+	u8 out[96], ill_placed = 0;
+	u32 pool = 0, copies = 1, fast_blocks = 0, heat = 0;
 	u64 blocks = 0, free_b = 0, moved = 0;
-	u32 copies = 1;
 	char *name;
 	void *hdr;
 	int err, n;
@@ -572,12 +572,69 @@ static int tess_pool_cmd(struct sk_buff *skb, struct genl_info *info)
 		goto put;
 	}
 	s = TESS_SB(inode->i_sb);
-	if (q.op == TESS_POOL_MIGRATE) {
+	if (q.op == TESS_POOL_MIGRATE_INO) {
+		struct tess_attr ga;
+
+		err = tess_meta_begin(s, TESS_MODE_RO);
+		if (!err) {
+			err = TESS_RUN(s, tess_fs_check_generation(s->fs, q.ino,
+								   q.generation,
+								   &ga));
+			tess_meta_end(s);
+		}
+		if (err)
+			goto put;
+		target = tess_iget(s->sb, &ga);
+		if (IS_ERR(target)) {
+			err = PTR_ERR(target);
+			target = NULL;
+			goto put;
+		}
+		inode = target;
+		if (q.set_fast) {
+			err = tess_meta_begin(s, TESS_MODE_XW);
+			if (!err) {
+				err = TESS_RUN(s, tess_fs_set_fast_range(s->fs,
+									 inode->i_ino,
+									 q.fast_blocks));
+				tess_meta_end(s);
+			}
+			if (err)
+				goto put;
+		}
 		err = tess_migrate(inode, q.pool, &moved);
 		if (err)
 			goto put;
-	}
-	if (q.op == TESS_POOL_COPIES) {
+	} else if (q.op == TESS_POOL_MIGRATE) {
+		err = tess_migrate(inode, q.pool, &moved);
+		if (err)
+			goto put;
+	} else if (q.op == TESS_POOL_FAST_RANGE) {
+		if (!S_ISREG(inode->i_mode)) {
+			err = -EINVAL;
+			goto put;
+		}
+		err = tess_meta_begin(s, TESS_MODE_XW);
+		if (!err) {
+			err = TESS_RUN(s, tess_fs_set_fast_range(s->fs,
+								 inode->i_ino,
+								 q.fast_blocks));
+			tess_meta_end(s);
+		}
+		if (!err) {
+			err = tess_meta_begin(s, TESS_MODE_RO);
+			if (!err) {
+				err = TESS_RUN(s, tess_fs_pool_of(s->fs,
+								  inode->i_ino,
+								  &pool));
+				tess_meta_end(s);
+			}
+		}
+		if (!err)
+			err = tess_migrate(inode, pool, &moved);
+		if (err)
+			goto put;
+	} else if (q.op == TESS_POOL_COPIES) {
 		/* New blocks get them; the existing ones are copied now. */
 		err = tess_meta_begin(s, TESS_MODE_XW);
 		if (!err) {
@@ -596,10 +653,10 @@ static int tess_pool_cmd(struct sk_buff *skb, struct genl_info *info)
 	if (q.op == TESS_POOL_STAT)
 		pool = q.pool;
 	else
-		err = TESS_RUN(s, tess_fs_pool_of(s->fs, inode->i_ino, &pool));
-	if (!err && q.op != TESS_POOL_STAT && S_ISREG(inode->i_mode))
-		err = TESS_RUN(s, tess_fs_copies_of(s->fs, inode->i_ino,
-						    &copies));
+		err = TESS_RUN(s, tess_fs_file_tier_info(s->fs, inode->i_ino,
+							 tess_now().sec, &pool,
+							 &copies, &fast_blocks,
+							 &ill_placed, &heat));
 	if (!err)
 		err = TESS_RUN(s, tess_fs_pool_stats(s->fs, pool, &blocks,
 						     &free_b));
@@ -607,7 +664,7 @@ static int tess_pool_cmd(struct sk_buff *skb, struct genl_info *info)
 	if (err)
 		goto put;
 	n = tess_pool_reply(pool, s->block_size, blocks, free_b, moved, copies,
-			    out, sizeof(out));
+			    fast_blocks, ill_placed, heat, out, sizeof(out));
 	if (n < 0) {
 		err = n;
 		goto put;
@@ -624,6 +681,87 @@ static int tess_pool_cmd(struct sk_buff *skb, struct genl_info *info)
 	genlmsg_end(msg, hdr);
 	err = genlmsg_reply(msg, info);
 put:
+	iput(target);
+	path_put(&path);
+	return err;
+}
+
+/*
+ * Sequential batch scan of allocated regular inodes (`ISCAN`, §17.3).
+ */
+static int tess_iscan_cmd(struct sk_buff *skb, struct genl_info *info)
+{
+	struct nlattr *a = info->attrs[TESS_A_BLOB];
+	struct tess_iscan *it = NULL;
+	struct sk_buff *msg;
+	struct path path;
+	struct inode *inode;
+	struct tess_sb *s;
+	u64 from_ino = 0;
+	u32 max = 0;
+	char *name;
+	void *hdr, *buf = NULL;
+	int err, n;
+
+	if (!a)
+		return -EINVAL;
+	name = kmalloc(TESS_MAX_POOL_PATH + 1, GFP_KERNEL);
+	if (!name)
+		return -ENOMEM;
+	err = tess_iscan_parse(nla_data(a), nla_len(a), name,
+			       TESS_MAX_POOL_PATH + 1, &from_ino, &max);
+	if (!err)
+		err = kern_path(name, LOOKUP_FOLLOW, &path);
+	kfree(name);
+	if (err)
+		return err;
+	inode = d_inode(path.dentry);
+	if (inode->i_sb->s_type != &tess_fs_type) {
+		err = -EXDEV;
+		goto put;
+	}
+	s = TESS_SB(inode->i_sb);
+	buf = kvmalloc(TESS_STATUS_MAX, GFP_KERNEL);
+	if (!buf) {
+		err = -ENOMEM;
+		goto put;
+	}
+	it = tess_iscan_new(from_ino, max);
+	while (!tess_iscan_full(it)) {
+		if (fatal_signal_pending(current)) {
+			err = -EINTR;
+			goto put;
+		}
+		err = tess_meta_begin(s, TESS_MODE_RO);
+		if (err)
+			goto put;
+		err = TESS_RUN(s, tess_fs_iscan_step(s->fs, it,
+						     tess_now().sec));
+		tess_meta_end(s);
+		if (err)
+			goto put;
+		cond_resched();
+	}
+	n = tess_iscan_finish(it, buf, TESS_STATUS_MAX);
+	it = NULL;
+	if (n < 0) {
+		err = n;
+		goto put;
+	}
+	err = -ENOMEM;
+	msg = genlmsg_new(nla_total_size(n), GFP_KERNEL);
+	if (!msg)
+		goto put;
+	hdr = genlmsg_put_reply(msg, info, &tess_family, 0, TESS_CMD_ISCAN);
+	if (!hdr || nla_put(msg, TESS_A_BLOB, n, buf)) {
+		nlmsg_free(msg);
+		goto put;
+	}
+	genlmsg_end(msg, hdr);
+	err = genlmsg_reply(msg, info);
+put:
+	tess_iscan_free(it);
+	kvfree(buf);
 	path_put(&path);
 	return err;
 }
@@ -1069,6 +1207,11 @@ static const struct genl_small_ops tess_ops[] = {
 	{
 		.cmd = TESS_CMD_ADD_SLOTS,
 		.doit = tess_add_slots_cmd,
+		.flags = GENL_ADMIN_PERM,
+	},
+	{
+		.cmd = TESS_CMD_ISCAN,
+		.doit = tess_iscan_cmd,
 		.flags = GENL_ADMIN_PERM,
 	},
 };

@@ -41,8 +41,14 @@ pub const EXT_FS_ID: u16 = EXT_CRITICAL | 1;
 /// it given up.
 pub const EXT_REPLIERS: u16 = 2;
 
+/// `(pool, region)` pairs of `AllocRegion` tokens currently held in `XW` by
+/// nodes other than the reporter on an `AllocReportReply` (§10.7): 8 bytes
+/// per entry (`pool: u16`, `0u16`, `region: u32`, little-endian). Non-critical:
+/// older clients ignore it.
+pub const EXT_ALLOC_HELD: u16 = 3;
+
 /// Extension types this build understands.
-pub const KNOWN_EXTS: &[u16] = &[EXT_FS_ID, EXT_REPLIERS];
+pub const KNOWN_EXTS: &[u16] = &[EXT_FS_ID, EXT_REPLIERS, EXT_ALLOC_HELD];
 
 /// The `fs_id` carried by [`EXT_FS_ID`], if present and well-formed.
 pub fn ext_fs_id(exts: &[Ext<'_>]) -> Option<[u8; 16]> {
@@ -68,6 +74,46 @@ pub fn ext_repliers(exts: &[Ext<'_>]) -> Option<Vec<u32>> {
 /// The value of an [`EXT_REPLIERS`] extension naming `nodes`.
 pub fn repliers_value(nodes: &[u32]) -> Vec<u8> {
     nodes.iter().flat_map(|n| n.to_le_bytes()).collect()
+}
+
+/// `(pool, region)` pairs carried by [`EXT_ALLOC_HELD`], if present and well-formed.
+pub fn ext_alloc_held(exts: &[Ext<'_>]) -> Option<Vec<(u16, u32)>> {
+    let e = exts.iter().find(|e| e.ty == EXT_ALLOC_HELD)?;
+    if e.value.len() % 8 != 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    out.try_reserve(e.value.len() / 8).ok()?;
+    for c in e.value.as_chunks::<8>().0 {
+        let pool = u16::from_le_bytes([c[0], c[1]]);
+        let pad = u16::from_le_bytes([c[2], c[3]]);
+        let region = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+        if pad != 0 {
+            return None;
+        }
+        out.push((pool, region));
+    }
+    Some(out)
+}
+
+/// The value of an [`EXT_ALLOC_HELD`] extension naming `(pool, region)` pairs.
+pub fn alloc_held_value(regions: &[(u16, u32)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(regions.len() * 8);
+    for &(pool, region) in regions {
+        out.extend_from_slice(&pool.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&region.to_le_bytes());
+    }
+    out
+}
+
+/// Decode an `AllocReportReply` payload (`AllocSummary` followed by optional
+/// TLV extensions such as [`EXT_ALLOC_HELD`]).
+pub fn decode_alloc_summary(b: &[u8]) -> Result<(AllocSummary, Vec<(u16, u32)>), WireError> {
+    let mut r = Dec::new(b);
+    let sum = AllocSummary::decode(&mut r)?;
+    let exts = parse_exts(r.rest())?;
+    Ok((sum, ext_alloc_held(&exts).unwrap_or_default()))
 }
 
 /// Parse an extension area; returns known extensions only.

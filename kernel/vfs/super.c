@@ -43,6 +43,8 @@ static struct inode *tess_alloc_inode(struct super_block *sb)
 	atomic64_set(&ti->fdata_seq, 0);
 	atomic64_set(&ti->fdata_flushed, 0);
 	INIT_LIST_HEAD(&ti->uw_dios);
+	atomic_set(&ti->uncached_read, 0);
+	ti->heat_at = 0;
 	return &ti->vfs;
 }
 
@@ -138,18 +140,23 @@ static void tess_sync_work(struct work_struct *w)
  * Report this node's allocation changes to the allocation manager (the
  * token server, §10.7) and take its cluster-wide counts: statfs, the
  * ENOSPC reserve and the regions worth reading come from them. Not under
- * the mount lock while the call waits.
+ * the mount lock while the call waits. With `recount` false, never scans
+ * maps from disk (for low-space TESS_NEED_ALLOC, syncfs, and region revokes).
  */
-static void tess_alloc_work(struct work_struct *w)
+void tess_alloc_sync(struct tess_sb *s, bool recount)
 {
-	struct tess_sb *s = container_of(to_delayed_work(w), struct tess_sb,
-					 alloc_work);
+	unsigned int nofs;
 	int i;
 
+	if (READ_ONCE(s->expelled) || READ_ONCE(s->withdrawn))
+		return;
+	nofs = memalloc_nofs_save();
+	mutex_lock(&s->alloc_lock);
+	WRITE_ONCE(s->alloc_running, true);
 	if (!s->alloc_rep)
-		s->alloc_rep = kvmalloc(TESS_ALLOC_REP_MAX, GFP_KERNEL);
+		s->alloc_rep = kvmalloc(TESS_ALLOC_REP_MAX, GFP_NOFS);
 	if (!s->alloc_sum)
-		s->alloc_sum = kvmalloc(TESS_ALLOC_SUM_MAX, GFP_KERNEL);
+		s->alloc_sum = kvmalloc(TESS_ALLOC_SUM_MAX, GFP_NOFS);
 	for (i = 0; s->alloc_rep && s->alloc_sum && i < TESS_ALLOC_ROUNDS; i++) {
 		size_t len = 0;
 		bool again;
@@ -160,8 +167,14 @@ static void tess_alloc_work(struct work_struct *w)
 		    READ_ONCE(s->withdrawn))
 			break;
 		tess_lock(s);
-		n = TESS_RUN(s, tess_fs_alloc_report(s->fs, s->alloc_rep,
-						     TESS_ALLOC_REP_MAX, &id));
+		if (recount)
+			n = TESS_RUN(s, tess_fs_alloc_report(s->fs,
+							     s->alloc_rep,
+							     TESS_ALLOC_REP_MAX,
+							     &id));
+		else
+			n = tess_fs_alloc_report_quick(s->fs, s->alloc_rep,
+						       TESS_ALLOC_REP_MAX, &id);
 		tess_unlock(s);
 		if (n <= 0)
 			break;
@@ -171,13 +184,35 @@ static void tess_alloc_work(struct work_struct *w)
 		tess_lock(s);
 		tess_fs_alloc_summary(s->fs, id, err ? NULL : s->alloc_sum,
 				      len);
-		again = tess_fs_alloc_report_due(s->fs);
+		again = recount && tess_fs_alloc_report_due(s->fs);
 		tess_unlock(s);
 		if (err || !again)
 			break;
 	}
+	WRITE_ONCE(s->alloc_running, false);
+	mutex_unlock(&s->alloc_lock);
+	memalloc_nofs_restore(nofs);
+}
+
+/* TESS_NEED_ALLOC handler: mount locked on entry and exit. */
+int tess_alloc_sync_locked(struct tess_sb *s)
+{
+	if (READ_ONCE(s->expelled))
+		return -EIO;
+	tess_unlock(s);
+	tess_alloc_sync(s, false);
+	tess_lock(s);
+	return READ_ONCE(s->expelled) ? -EIO : 0;
+}
+
+static void tess_alloc_work(struct work_struct *w)
+{
+	struct tess_sb *s = container_of(to_delayed_work(w), struct tess_sb,
+					 alloc_work);
+
+	tess_alloc_sync(s, true);
 	if (READ_ONCE(s->mounted))
-		queue_delayed_work(tm.wq, &s->alloc_work, TESS_SYNC_INTERVAL);
+		mod_delayed_work(tm.wq, &s->alloc_work, TESS_SYNC_INTERVAL);
 }
 
 static int tess_sync_fs(struct super_block *sb, int wait)
@@ -198,15 +233,22 @@ static int tess_sync_fs(struct super_block *sb, int wait)
 	if (err)
 		return err;
 	/* Unlinked inodes queued so far are freed (their space is back),
-	 * and that is durable with this node's operations. */
-	if (wait)
+	 * remote writer nodes commit their reaps (§10.4), and that is
+	 * durable and reported to the allocation manager. */
+	if (wait) {
 		tess_reap_flush(s);
+		err = tess_reap_commit(s);
+		if (err)
+			return err;
+	}
 	/* The commit's I/O without the mount lock: its data flush is as
 	 * long as the data written since the last one (seconds after a
 	 * large write to a slow disk), and lookups go on meanwhile. */
 	tess_lock(s);
 	err = tess_commit_unlocked(s, false);
 	tess_unlock(s);
+	if (!err && wait)
+		tess_alloc_sync(s, false);
 	return err;
 }
 
@@ -589,6 +631,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	INIT_WORK(&s->ioend_work, tess_ioend_work);
 	atomic_set(&s->ioend_blocks, 0);
 	init_waitqueue_head(&s->ioend_wq);
+	mutex_init(&s->alloc_lock);
 	INIT_DELAYED_WORK(&s->alloc_work, tess_alloc_work);
 	spin_lock_init(&s->reap_lock);
 	INIT_LIST_HEAD(&s->reaps);
@@ -639,6 +682,8 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 		err = tess_meta_begin(s, TESS_MODE_XW);
 	if (!err) {
 		err = TESS_RUN(s, tess_fs_mount(s->fs, tess_now()));
+		if (!err && tess_fs_wants_tiering(s->fs))
+			err = TESS_RUN(s, tess_fs_enable_tiering(s->fs));
 		if (!err)
 			err = TESS_RUN(s, tess_fs_getattr(s->fs, TESS_ROOT_INO,
 							  &root));
@@ -648,6 +693,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 		WRITE_ONCE(s->dir_ship, tess_fs_dir_ship(s->fs));
 		WRITE_ONCE(s->attr_probe, tess_fs_attr_probe(s->fs));
 		WRITE_ONCE(s->file_ship, tess_fs_file_ship(s->fs));
+		WRITE_ONCE(s->heat_on, tess_fs_heat_enabled(s->fs) != 0);
 		tess_meta_end(s);
 	}
 	if (err) {

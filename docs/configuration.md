@@ -95,6 +95,7 @@ peer_timeout_ms = 5000
 | `disks` | `--nsd` (repeated), `tess fs add-disk` | Disks in index order. A disk is one NSD name (replication is per block, §12), optionally followed by `@pool` and `:dataOnly`, `:metadataOnly`, `:dataAndMetadata` (default) or `:descOnly` (a descriptor copy only) |
 | `pools` | `--pool` (repeated) | Pools after `system`, in id order; at most 15 |
 | `default_pool` | `--default-pool` | Pool for new files without a placement rule (default `system`) |
+| `fast_tier_pool` | `--fast-tier` | Fast tier pool for per-file offset tiering (`FAST_TIER_RANGE`, §6.3, §17.2; feature level 9) |
 | `policy` | `tess policy set` | Policy rules (§17), checked when set, picked up at once by every mounted node |
 | `removed` | `tess fs remove-disk` | 1-based indices of removed disks; they keep their place in `disks` and hold nothing |
 | `data_copies`, `max_copies` | `--copies`, `--max-copies`, `tess fs set-copies` | Default and maximum data copies per block (0 = create-time default / 3) |
@@ -115,6 +116,9 @@ Set with `tess cluster set`:
 | `failure_ms` | `--failure-ms` | 25000 | Silence after which the leader declares a node failed (§14.3). At least `lease_ms + 1000`; it must cover the lease plus the longest I/O |
 | `ping_ms` | `--ping-ms` | 1000 | Kernel transport: ping interval of idle peers and reconnect interval (§13.3). 100 to 60000 |
 | `peer_timeout_ms` | `--peer-timeout-ms` | 5000 | Kernel transport: a peer silent this long is treated as down and calls to it fail, so nobody waits on a frozen node. At least `2 × ping_ms` |
+| `auto_policy_secs` | `--auto-policy-secs` | 60 | Watermark check interval for automatic policy migration (§17.3); `0` turns automatic runs off |
+| `file_heat_period_mins` | `--file-heat-period-mins` | 0 | `FILE_HEAT` tracking period in minutes (§17.4, feature level 9); `0` disables tracking |
+| `file_heat_loss_pct` | `--file-heat-loss-pct` | 10 | Percentage of `FILE_HEAT` an unaccessed file loses per tracking period (1 to 99) |
 
 A node failure stops the survivors' operations that need the failed node's
 tokens for about `failure_ms` plus journal replay. Lower values detect

@@ -60,6 +60,8 @@ struct Cluster {
     prefetch: bool,
     /// Disks of the file system (the others are spare NSDs to add).
     fs_disks: usize,
+    /// Optional simulated allocation manager (§10.7).
+    alloc_mgr: Option<tess_core::allocmgr::AllocMgr>,
 }
 
 impl Cluster {
@@ -110,6 +112,7 @@ impl Cluster {
             reads: 0,
             prefetch: false,
             fs_disks,
+            alloc_mgr: None,
         };
         let mut p = MkfsParams::new([0x5a; 16], b"test", [3; 16], n as u32, 1_000_000_000);
         p.journal_bytes = 2 * MB;
@@ -261,6 +264,20 @@ impl Cluster {
             }
             self.pump(j);
         }
+        if self.alloc_mgr.is_some()
+            && held == Mode::Xw
+            && keep != Mode::Xw
+            && matches!(
+                key,
+                TokenKey::AllocRegion { .. } | TokenKey::InoRegion { .. }
+            )
+            && self.nodes[j]
+                .as_ref()
+                .unwrap()
+                .alloc_has_region_changes(&key)
+        {
+            self.alloc_sync_node(j, false);
+        }
         self.nodes[j]
             .as_mut()
             .unwrap()
@@ -304,6 +321,54 @@ impl Cluster {
         true
     }
 
+    fn alloc_sync_node(&mut self, i: usize, allow_recount: bool) {
+        for _ in 0..8 {
+            let (id, rep) = loop {
+                let r = if allow_recount {
+                    self.nodes[i].as_mut().unwrap().alloc_report()
+                } else {
+                    self.nodes[i].as_mut().unwrap().alloc_report_quick()
+                };
+                self.pump(i);
+                match r {
+                    Ok(v) => break v,
+                    Err(FsError::Need) => continue,
+                    Err(e) => panic!("alloc_report on node {i}: {e:?}"),
+                }
+            };
+            let toks = &self.toks;
+            let sum = self.alloc_mgr.as_mut().unwrap().report(
+                i as u32 + 1,
+                &rep,
+                |k| {
+                    toks.get(k)
+                        .and_then(|h| h.get(&i))
+                        .is_some_and(|m| *m != Mode::Nl)
+                },
+                1_000_000_000,
+            );
+            let peer_xw: Vec<(u16, u32)> = self
+                .toks
+                .iter()
+                .filter_map(|(k, h)| match *k {
+                    TokenKey::AllocRegion { pool, region }
+                        if h.iter().any(|(&n, &m)| n != i && m == Mode::Xw) =>
+                    {
+                        Some((pool, region))
+                    }
+                    _ => None,
+                })
+                .collect();
+            self.nodes[i]
+                .as_mut()
+                .unwrap()
+                .alloc_summary_ext(id, Some((sum, peer_xw)));
+            if !allow_recount || !self.nodes[i].as_ref().unwrap().alloc_report_due() {
+                break;
+            }
+        }
+    }
+
     /// Run an operation on node `i` until it needs nothing more.
     fn op<R>(
         &mut self,
@@ -315,6 +380,9 @@ impl Cluster {
             self.pump(i);
             match r {
                 Err(FsError::Need) => {}
+                Err(FsError::NeedAlloc) => {
+                    self.alloc_sync_node(i, false);
+                }
                 // A disk added while mounted: open it (the kernel's
                 // tess_disks_grow).
                 Err(FsError::NeedDisk) => {
@@ -2229,4 +2297,179 @@ fn log_slots_added_while_mounted_elsewhere() {
     assert!(c.names(0, ROOT).contains("c3"));
     let q = c.op(0, |f| f.get_quota(kind::USER, 1000)).unwrap();
     assert_eq!(q.used_inodes, 7);
+}
+
+// Multi-node reproduction of pool 0 low-space region reclamation + Inode
+// Segment Manager (§10.1, §10.6, §10.7):
+// 1. Node 1 allocates 64+ metadata blocks (growing INODE_FILE in region 1)
+//    and does NOT send a periodic `AllocReport`.
+// 2. Node 0 fills pool 0 (`system`, `dataAndMetadata`) with file data to
+//    `NoSpace`: low-space region reclamation (`NeedAlloc` + `EXT_ALLOC_HELD`
+//    + recalling Node 1's `XW` `AllocRegion` to `RO`) forces Node 1 to commit
+//    and report its exact counts BEFORE Node 0 crosses `pool0_meta_reserve`.
+// 3. Node 2 (`for_slot` / node 2) then creates directories and files whose
+//    data goes to `slow` (`pool 1`), succeeding cleanly with 0 fsck issues.
+#[test]
+fn low_space_region_reclamation_protects_pool0_meta_reserve() {
+    use tess_core::fs::bmap::Create;
+
+    let sizes = &[48 * MB, 96 * MB];
+    let labels: Vec<NsdLabel> = sizes
+        .iter()
+        .enumerate()
+        .map(|(i, s)| NsdLabel::new([i as u8 + 0x21; 16], [9; 16], *s, 4096, 1).unwrap())
+        .collect();
+    let mut c = Cluster {
+        disks: sizes.iter().map(|s| vec![0; *s as usize]).collect(),
+        labels,
+        fs_id: [0; 16],
+        nodes: Vec::new(),
+        toks: BTreeMap::new(),
+        recover_down: None,
+        lost: BTreeSet::new(),
+        failed: BTreeSet::new(),
+        revokes: 0,
+        revoked: Vec::new(),
+        revoke_commits: 0,
+        keyed_checkpoints: 0,
+        lazy: false,
+        asked: Vec::new(),
+        reads: 0,
+        prefetch: false,
+        fs_disks: 2,
+        alloc_mgr: Some(tess_core::allocmgr::AllocMgr::new()),
+    };
+    let mut p = MkfsParams::new([0x8d; 16], b"tier3", [7; 16], 3, 1_000_000_000);
+    p.journal_bytes = 2 * MB;
+    p.pools = vec![
+        tess_core::fs::mkfs::PoolSpec {
+            name: b"system".to_vec(),
+        },
+        tess_core::fs::mkfs::PoolSpec {
+            name: b"slow".to_vec(),
+        },
+    ];
+    p.default_pool = 1;
+    let md = vec![
+        MkfsDisk::new(c.labels[0], 1),
+        MkfsDisk {
+            pool: 1,
+            usage: tess_format::desc::DiskUsage::DataOnly,
+            ..MkfsDisk::new(c.labels[1], 2)
+        },
+    ];
+    for r in mkfs(&p, &md).unwrap() {
+        c.exec(r);
+    }
+    c.fs_id = p.fs_id;
+    for _ in 0..3 {
+        c.nodes.push(None);
+    }
+    for i in 0..3 {
+        c.mount(i);
+    }
+    // Initial mount-time AllocReport seed across all 3 nodes (as tess_alloc_work at mount).
+    for i in 0..3 {
+        c.alloc_sync_node(i, true);
+    }
+    for i in 0..3 {
+        c.alloc_sync_node(i, false);
+    }
+
+    let meta_rsv = c.nodes[0]
+        .as_ref()
+        .unwrap()
+        .geometry()
+        .unwrap()
+        .pool0_meta_reserve();
+    let bs = c.nodes[0].as_ref().unwrap().block_size() as usize;
+
+    // Step 1: Node 1 creates a file in its own region -> allocates 64+ metadata blocks
+    // on pool 0, WITHOUT calling `alloc_sync_node(1, ...)`!
+    let n1_file = c.create(1, ROOT, "n1_hot", mode::S_IFREG | 0o644).unwrap();
+    assert!((65536..131072).contains(&n1_file));
+
+    // Step 2: Node 0 sets policy to 'system' and writes `sysfill` until NoSpace.
+    let sys_pol = tess_core::policy::parse(b"RULE 'sys' SET POOL 'system'").unwrap();
+    c.nodes[0].as_mut().unwrap().set_policy(sys_pol);
+    let sysfill = c.create(0, ROOT, "sysfill", mode::S_IFREG | 0o644).unwrap();
+    let mut blk = 0u64;
+    loop {
+        match c.op(0, |f| f.map_copies(sysfill, blk, Create::Whole)) {
+            Ok(Some((loc, alt, _))) => {
+                c.exec(IoReq::Write {
+                    loc,
+                    data: vec![0xaa; bs],
+                    alt,
+                });
+                c.op(0, |f| f.written(sysfill, blk)).unwrap();
+                blk += 1;
+            }
+            Err(FsError::NoSpace) => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    c.op(0, |f| f.sync()).unwrap();
+    c.alloc_sync_node(0, false);
+
+    // Verify exact disk free blocks on pool 0 (disk 1) >= meta_rsv: zero overshoot!
+    let (_, pool0_free) = c.op(0, |f| f.pool_stats(0)).unwrap();
+    assert!(
+        pool0_free >= meta_rsv,
+        "pool 0 free blocks ({pool0_free}) dipped below metadata reserve ({meta_rsv})!"
+    );
+
+    // Step 3: Node 2 switches policy to 'slow' and creates a directory + 25 files with data!
+    let slow_pol = tess_core::policy::parse(b"RULE 'slow' SET POOL 'slow'").unwrap();
+    c.nodes[2].as_mut().unwrap().set_policy(slow_pol);
+    let dir2 = c
+        .create(2, ROOT, "after_full", mode::S_IFDIR | 0o755)
+        .unwrap();
+    for k in 0..25u32 {
+        let f = c
+            .create(2, dir2, &format!("f{k}"), mode::S_IFREG | 0o644)
+            .unwrap();
+        for b in 0..2u64 {
+            let (loc, _) = c.op(2, |fs| fs.map(f, b, true)).unwrap().unwrap();
+            assert_eq!(tess_core::fs::split_disk(loc.disk).0, 2);
+            c.exec(IoReq::Write {
+                loc,
+                data: vec![k as u8; bs],
+                alt: tess_core::fs::cache::Alts::NONE,
+            });
+        }
+    }
+    for i in 0..3 {
+        c.op(i, |f| f.unmount(now())).unwrap();
+    }
+    let mut chk = Fs::new(c.fs_id, 0, 0, 1, c.mdisks(), 64 * MB as usize);
+    loop {
+        let r = chk.mount(now());
+        while let Some(io) = chk.pop_io() {
+            if let Some((loc, d)) = c.exec(io) {
+                chk.fill(loc, d);
+            }
+        }
+        match r {
+            Err(FsError::Need) => continue,
+            Ok(()) => break,
+            Err(e) => panic!("mount for fsck failed: {e:?}"),
+        }
+    }
+    loop {
+        let r = chk.fsck(false);
+        while let Some(io) = chk.pop_io() {
+            if let Some((loc, d)) = c.exec(io) {
+                chk.fill(loc, d);
+            }
+        }
+        match r {
+            Err(FsError::Need) => continue,
+            Ok(rep) => {
+                assert!(rep.problems.is_empty(), "{:?}", rep.problems);
+                break;
+            }
+            Err(e) => panic!("fsck failed: {e:?}"),
+        }
+    }
 }

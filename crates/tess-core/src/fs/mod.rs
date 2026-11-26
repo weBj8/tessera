@@ -114,6 +114,10 @@ pub enum FsError {
     /// commit needs, or must be home before a checkpoint: wait until the
     /// embedder writes some of it home ([`Fs::data_retired`]), then retry.
     NeedDrain,
+    /// Pool space is low and the allocation manager summary (and peer `XW`
+    /// region list) should be refreshed before reclaiming regions or
+    /// returning `NoSpace` (§10.7): send an `AllocReport` and retry.
+    NeedAlloc,
     /// Across filesets (`EXDEV`, §16.2).
     Xdev,
     /// In use: a fileset's junction (`EBUSY`).
@@ -198,7 +202,42 @@ fn mutable_ino(ino: u64) -> bool {
         )
 }
 
+/// Saved transaction and allocator state inside [`Ctx`], allowing a
+/// speculative sub-operation (such as inode-file preallocation) to roll back
+/// cleanly on `NoSpace` without leaving partial indirect blocks.
+pub(crate) struct Savepoint {
+    tx: Tx,
+    cursor: alloc::Cursor,
+    segs_len: usize,
+    ifile_changed: bool,
+    data_nospace: bool,
+}
+
 impl Ctx<'_> {
+    #[inline(never)]
+    pub(crate) fn savepoint(&self) -> Savepoint {
+        Savepoint {
+            tx: self.tx.clone(),
+            cursor: self.alloc.cursor(),
+            segs_len: self.alloc.segs_added.len(),
+            ifile_changed: self.ifile_changed,
+            data_nospace: self.alloc.data_nospace,
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn rollback(&mut self, sp: Savepoint) {
+        self.tx.rollback_to(sp.tx, self.cache);
+        self.alloc.restore(sp.cursor);
+        while self.alloc.segs_added.len() > sp.segs_len {
+            if let Some(k) = self.alloc.segs_added.pop() {
+                self.alloc.segs.remove(&k);
+            }
+        }
+        self.ifile_changed = sp.ifile_changed;
+        self.alloc.data_nospace = sp.data_nospace;
+    }
+
     /// Require `key` in `mode` (or stronger) for this operation; tag `loc`
     /// with it so losing the key drops the unit.
     pub fn lock(&mut self, key: Option<TokenKey>, mode: Mode, loc: Loc) -> Result<(), FsError> {

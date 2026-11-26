@@ -34,6 +34,7 @@ pub enum Cmd {
     Fileset = 17,
     Snapshot = 18,
     AddSlots = 19,
+    Iscan = 20,
 }
 impl neli::consts::genl::Cmd for Cmd {}
 
@@ -64,6 +65,7 @@ const _: () = assert!(
         && genl::CMD_FILESET == 17
         && genl::CMD_SNAPSHOT == 18
         && genl::CMD_ADD_SLOTS == 19
+        && genl::CMD_ISCAN == 20
 );
 const _: () = assert!(genl::ATTR_BLOB == 1);
 
@@ -298,6 +300,14 @@ impl Module {
             .call(Cmd::Pool, Some(r.to_vec()?))?
             .ok_or("POOL reply without payload")?;
         Ok(tess_proto::ctl::PoolReply::from_slice(&blob)?)
+    }
+
+    /// Sequential batch scan of allocated regular inodes (§17.3).
+    pub fn iscan(&self, r: &tess_proto::ctl::IscanReq) -> Result<tess_proto::ctl::IscanReply, Err> {
+        let blob = self
+            .call(Cmd::Iscan, Some(r.to_vec()?))?
+            .ok_or("ISCAN reply without payload")?;
+        Ok(tess_proto::ctl::IscanReply::from_slice(&blob)?)
     }
 
     /// Quota limits and usage (§16.3) of a file system mounted here.

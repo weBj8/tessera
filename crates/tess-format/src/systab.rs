@@ -51,7 +51,8 @@ pub mod pool_flags {
     pub const SYSTEM: u16 = 1;
     pub const DATA: u16 = 2;
     pub const DEFAULT_PLACEMENT: u16 = 4;
-    pub const ALL: u16 = 7;
+    pub const FAST_TIER: u16 = 8;
+    pub const ALL: u16 = 15;
 }
 
 /// Pool table entry (I.2). 128 bytes.
