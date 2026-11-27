@@ -4521,6 +4521,7 @@ pub unsafe extern "C" fn tess_fs_tok_granted(
         f.tok.granted_at(k, m, seq, now_ms);
         if key_is_meta(key_type)
             && let Some(x) = f.fs.as_mut()
+            && !x.is_tok_revoking(&k)
         {
             let _ = x.tok_changed(k, f.tok.mode(&k));
         }
@@ -4589,6 +4590,7 @@ pub unsafe extern "C" fn tess_fs_tok_granted_extra(
         f.tok.granted_extra(k, m, seq);
         if key_is_meta(key_type)
             && let Some(x) = f.fs.as_mut()
+            && !x.is_tok_revoking(&k)
         {
             let _ = x.tok_changed(k, f.tok.mode(&k));
         }
@@ -4717,7 +4719,15 @@ pub unsafe extern "C" fn tess_fs_tok_begin_revoke(
     };
     match f.tok.begin_revoke_at(&k, force, now_ms) {
         Revoke::Wait => -1,
-        Revoke::Proceed { held } => mode_c(held) as i32,
+        Revoke::Proceed { held } => {
+            if key_is_meta(key_type)
+                && held != Mode::Nl
+                && let Some(x) = f.fs.as_mut()
+            {
+                x.tok_revoking(k);
+            }
+            mode_c(held) as i32
+        }
     }
 }
 
@@ -4822,7 +4832,7 @@ pub unsafe extern "C" fn tess_fs_tok_end_revoke(
     if let (Some(k), Some(m)) = (key(key_type, ino), mode(kept)) {
         if key_is_meta(key_type)
             && let Some(x) = f.fs.as_mut()
-            && x.tok_changed(k, m).is_err()
+            && x.tok_end_revoke(k, m).is_err()
         {
             // Dirty units under a token given up (the sync failed): the
             // cache can no longer be trusted.

@@ -1542,12 +1542,7 @@ impl Fs {
     /// Whether this mount may run a transaction now: unshared, or holding
     /// the barrier token.
     pub(super) fn holds_barrier(&self) -> bool {
-        !self.locks.enabled
-            || self
-                .locks
-                .held
-                .get(&barrier_key())
-                .is_some_and(|h| crate::tok::covers(*h, Mode::Ro))
+        !self.locks.enabled || self.locks.covers_at(&barrier_key(), Mode::Ro, self.folding)
     }
 
     /// [`Fs::run`] for work that must not commit first (it runs inside
@@ -1633,14 +1628,10 @@ impl Fs {
         // Every operation of a shared mount holds the barrier token: its
         // holder in XW (snapshot, disk add/remove) has every other node
         // quiesced, synced and its cache dropped (§16.1, §18.2).
+        self.locks.folding = self.folding;
         if self.locks.enabled && self.stage == Stage::Ready {
             let k = barrier_key();
-            if !self
-                .locks
-                .held
-                .get(&k)
-                .is_some_and(|h| crate::tok::covers(*h, Mode::Ro))
-            {
+            if !self.locks.covers(&k, Mode::Ro) {
                 self.locks.want = Some((k, Mode::Ro));
                 return Err(FsError::NeedTok);
             }
@@ -4681,7 +4672,7 @@ impl Fs {
         // it, whatever is dirty already (deferred, it would wait for
         // this very commit).
         let folding = self.folding;
-        self.folding = folding || self.defer_commit;
+        self.folding = true;
         let r = self.mark_missed();
         self.folding = folding;
         r?;
@@ -4768,6 +4759,23 @@ impl Fs {
         self.locks.want.take()
     }
 
+    /// Mark metadata token `key` as revoking so operations stop on `NeedTok`
+    /// while the embedder drops the mount lock to commit or report counts.
+    pub fn tok_revoking(&mut self, key: TokenKey) {
+        self.locks.revoking.insert(key);
+    }
+
+    /// Whether metadata token `key` is currently marked revoking.
+    pub fn is_tok_revoking(&self, key: &TokenKey) -> bool {
+        self.locks.revoking.contains(key)
+    }
+
+    /// Finish revoking metadata token `key` down to `mode`.
+    pub fn tok_end_revoke(&mut self, key: TokenKey, mode: Mode) -> Result<(), FsError> {
+        self.locks.revoking.remove(&key);
+        self.tok_changed(key, mode)
+    }
+
     /// Mode in which this node now holds metadata token `key`. Going to
     /// `Nl` drops the units it covers; that fails with `Inval` while they
     /// are dirty (sync first).
@@ -4801,6 +4809,7 @@ impl Fs {
             }
             self.cache.drop_key(&key)?;
             self.locks.held.remove(&key);
+            self.locks.revoking.remove(&key);
         } else {
             // Granted anew: the geometry read at mount (or before the
             // barrier was lost) may be out of date.
@@ -5051,6 +5060,7 @@ impl Fs {
     /// Forget every metadata token (expel, unmount).
     pub fn toks_lost(&mut self) {
         self.locks.held.clear();
+        self.locks.revoking.clear();
         self.locks.want = None;
     }
 
@@ -5158,6 +5168,7 @@ impl Fs {
         self.queue.clear();
         self.queued_reads = 0;
         self.locks.held.clear();
+        self.locks.revoking.clear();
         self.locks.want = None;
     }
 

@@ -2740,3 +2740,151 @@ fn inline_and_subblock_fragments_across_nodes() {
         }
     }
 }
+
+#[test]
+fn revoking_meta_token_blocks_concurrent_dirtying_until_end_revoke() {
+    use tess_core::fs::NewInode;
+    use tess_core::fs::bmap::Create;
+
+    let mut c = Cluster::new(2);
+    c.mount(0);
+    c.mount(1);
+    c.op(0, |f| f.enable_subblocks()).unwrap();
+
+    // Node 0 creates two 64 KiB block-mapped small files and compacts the first
+    // inline, dirtying both AllocRegion bitmaps and pending quota ledgers.
+    let f0 = c.create(0, ROOT, "f0", mode::S_IFREG | 0o644).unwrap();
+    let f1 = c.create(0, ROOT, "f1", mode::S_IFREG | 0o644).unwrap();
+    c.op(0, |f| {
+        f.setattr(
+            f0,
+            tess_core::fs::SetAttr {
+                size: Some(5),
+                truncate: true,
+                ..Default::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    c.op(0, |f| f.map_copies_bytes(f0, 0, 65536, Create::Data))
+        .unwrap();
+    c.op(0, |f| {
+        f.setattr(
+            f1,
+            tess_core::fs::SetAttr {
+                size: Some(7),
+                truncate: true,
+                ..Default::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    c.op(0, |f| f.map_copies_bytes(f1, 0, 65536, Create::Data))
+        .unwrap();
+    assert!(
+        c.op(0, |f| f.compact_inline(f0, b"hello", 5, now()))
+            .unwrap()
+    );
+
+    // Begin revoking ROOT's InodeObj and every AllocRegion held on node 0.
+    let n_regions = c.nodes[0].as_ref().unwrap().geometry().unwrap().n_regions;
+    let dir_key = TokenKey::InodeObj { ino: ROOT };
+    {
+        let fs0 = c.nodes[0].as_mut().unwrap();
+        fs0.tok_changed(TokenKey::InodeObj { ino: f1 }, Mode::Xw)
+            .unwrap();
+        fs0.tok_revoking(dir_key);
+        for pool in [0u16, 1u16] {
+            for r in 0..n_regions {
+                fs0.tok_revoking(TokenKey::AllocRegion { pool, region: r });
+            }
+        }
+    }
+
+    // Commit and checkpoint as `tess_handle_revoke` does (folding pending quota).
+    c.nodes[0].as_mut().unwrap().sync().unwrap();
+    while let Some(io) = c.nodes[0].as_mut().unwrap().pop_io() {
+        let _ = c.exec(io);
+    }
+    assert!(
+        c.nodes[0]
+            .as_mut()
+            .unwrap()
+            .checkpoint_key(&dir_key)
+            .unwrap()
+    );
+    while let Some(io) = c.nodes[0].as_mut().unwrap().pop_io() {
+        let _ = c.exec(io);
+    }
+
+    // Simulate concurrent workers acquiring `s->lock` while `tess_commit_unlocked`
+    // or `tess_alloc_sync` dropped it before `tok_end_revoke`: both namespace
+    // mutation and `compact_inline` (freeing blocks in `AllocRegion`) must stop
+    // with `NeedTok` rather than dirtying the revoking keys' units.
+    {
+        let fs0 = c.nodes[0].as_mut().unwrap();
+        assert_eq!(
+            fs0.create(
+                ROOT,
+                b"race",
+                NewInode {
+                    mode: mode::S_IFREG | 0o644,
+                    uid: 0,
+                    gid: 0,
+                    rdev: 0,
+                    for_slot: None,
+                },
+                now(),
+            )
+            .err(),
+            Some(FsError::NeedTok)
+        );
+        assert_eq!(fs0.want_tok(), Some((dir_key, Mode::Ro)));
+
+        assert_eq!(
+            fs0.compact_inline(f1, b"world!!", 7, now()).err(),
+            Some(FsError::NeedTok)
+        );
+        let wanted = fs0.want_tok();
+        assert!(
+            matches!(wanted, Some((TokenKey::AllocRegion { .. }, _))),
+            "unexpected want_tok: {wanted:?}"
+        );
+
+        // Ending the revokes to `Nl` drops clean units cleanly without `Inval` or `failed`.
+        fs0.tok_end_revoke(dir_key, Mode::Nl).unwrap();
+        for pool in [0u16, 1u16] {
+            for r in 0..n_regions {
+                fs0.tok_end_revoke(TokenKey::AllocRegion { pool, region: r }, Mode::Nl)
+                    .unwrap();
+            }
+        }
+        assert!(!fs0.is_failed());
+        assert!(!fs0.is_read_only());
+    }
+    if let Some(h) = c.toks.get_mut(&dir_key) {
+        h.remove(&0);
+    }
+    for pool in [0u16, 1u16] {
+        for r in 0..n_regions {
+            if let Some(h) = c.toks.get_mut(&TokenKey::AllocRegion { pool, region: r }) {
+                h.remove(&0);
+            }
+        }
+    }
+
+    // Subsequent cluster operations and `compact_inline` re-acquire tokens and succeed.
+    assert!(
+        c.op(0, |f| f.compact_inline(f1, b"world!!", 7, now()))
+            .unwrap()
+    );
+    let mut buf = [0u8; 16];
+    assert_eq!(c.op(1, |f| f.read_inline(f1, &mut buf)).unwrap(), Some(7));
+    assert_eq!(&buf[..7], b"world!!");
+
+    for i in 0..2 {
+        c.op(i, |f| f.unmount(now())).unwrap();
+    }
+}

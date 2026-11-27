@@ -1677,20 +1677,26 @@ static int disk_flush(struct tess_sb *s, u32 disk)
  */
 int tess_commit_wait(struct tess_sb *s)
 {
-	if (!READ_ONCE(s->committing) && !s->commit_starting) {
+	if (!READ_ONCE(s->committing) && !READ_ONCE(s->commit_starter)) {
 		/* Its I/O runs without the lock, which holds the caller's
 		 * NOFS scope (tess_lock): a scope of its own. */
 		unsigned int nofs = memalloc_nofs_save();
 		int err;
 
-		s->commit_starting = true;
+		WRITE_ONCE(s->commit_starter, current);
 		err = tess_commit_unlocked(s, false);
-		s->commit_starting = false;
+		WRITE_ONCE(s->commit_starter, NULL);
+		wake_up_all(&s->commit_wq);
 		memalloc_nofs_restore(nofs);
 		return err < 0 ? err : 0;
 	}
 	tess_unlock(s);
-	wait_event(s->commit_wq, !READ_ONCE(s->committing));
+	if (READ_ONCE(s->commit_starter) == current)
+		wait_event(s->commit_wq, !READ_ONCE(s->committing));
+	else
+		wait_event(s->commit_wq,
+			   !READ_ONCE(s->committing) &&
+			   !READ_ONCE(s->commit_starter));
 	tess_lock(s);
 	return 0;
 }

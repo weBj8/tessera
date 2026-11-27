@@ -923,7 +923,7 @@ impl Ctx<'_> {
             pool: d.pool,
             region: r,
         };
-        !self.locks.enabled || self.locks.held.get(&key) != Some(&tess_proto::types::Mode::Xw)
+        !self.locks.enabled || !self.locks.covers(&key, tess_proto::types::Mode::Xw)
     }
 
     /// A block for `u` with `n` copies (§12): the first striped as

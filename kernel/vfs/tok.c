@@ -1010,14 +1010,16 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 		       q->key_ino, err);
 	/* Nothing held and nothing asked for: a grant it never got (its
 	 * request timed out) is forgotten by the server. */
-	if (q->key_type == TESS_KEY_RANGE)
+	if (q->key_type == TESS_KEY_RANGE) {
 		tess_fs_tok_end_revoke_range(s->fs, q->key_ino, q->rstart, q->rend,
 					     keep, !atomic_read(&s->tok_inflight),
 					     q->ticket, seq);
-	else
+	} else {
 		tess_fs_tok_end_revoke(s->fs, q->key_type, q->key_ino, keep,
 				       !atomic_read(&s->tok_inflight),
 				       q->ticket, seq);
+		tess_check_errors(s);
+	}
 	/* Operations waiting for the token go on (to ask for it again). */
 	tok_event(s);
 	tess_unlock(s);

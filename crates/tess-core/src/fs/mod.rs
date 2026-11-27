@@ -27,7 +27,7 @@ pub mod quota;
 pub mod snap;
 pub mod xattr;
 
-use ::alloc::collections::BTreeMap;
+use ::alloc::collections::{BTreeMap, BTreeSet};
 use ::alloc::vec::Vec;
 
 use tess_proto::types::{Mode, TokenKey};
@@ -152,8 +152,28 @@ impl core::fmt::Display for FsError {
 pub(crate) struct Locks {
     pub enabled: bool,
     pub held: BTreeMap<TokenKey, Mode>,
+    /// Metadata keys being revoked: normal operations stop with `NeedTok`
+    /// instead of touching their units while the mount lock is dropped.
+    pub revoking: BTreeSet<TokenKey>,
+    /// Internal commit folding (`mark_missed`, `fold_quota`, `miss_commit`)
+    /// runs before a revoking key is given up and still uses `held`.
+    pub folding: bool,
     /// The key the last operation stopped on.
     pub want: Option<(TokenKey, Mode)>,
+}
+
+impl Locks {
+    pub fn covers(&self, key: &TokenKey, mode: Mode) -> bool {
+        self.covers_at(key, mode, self.folding)
+    }
+
+    pub fn covers_at(&self, key: &TokenKey, mode: Mode, folding: bool) -> bool {
+        (folding || !self.revoking.contains(key))
+            && self
+                .held
+                .get(key)
+                .is_some_and(|h| crate::tok::covers(*h, mode))
+    }
 }
 
 /// Per-operation context: geometry, cache and the transaction being built.
@@ -250,11 +270,7 @@ impl Ctx<'_> {
         if !self.locks.enabled {
             return Ok(());
         }
-        let ok = self
-            .locks
-            .held
-            .get(&key)
-            .is_some_and(|h| crate::tok::covers(*h, mode));
+        let ok = self.locks.covers(&key, mode);
         if !ok {
             self.locks.want = Some((key, mode));
             return Err(FsError::NeedTok);
@@ -268,12 +284,7 @@ impl Ctx<'_> {
         if !self.locks.enabled {
             return Ok(());
         }
-        if self
-            .locks
-            .held
-            .get(&key)
-            .is_some_and(|h| crate::tok::covers(*h, mode))
-        {
+        if self.locks.covers(&key, mode) {
             return Ok(());
         }
         self.locks.want = Some((key, mode));
