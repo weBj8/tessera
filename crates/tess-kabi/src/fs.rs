@@ -2773,9 +2773,11 @@ pub unsafe extern "C" fn tess_fs_repair_inodes_from(
     f: *mut tess_fs,
     disk: u32,
     from: u64,
+    to: u64,
     out: *mut u64,
     max: u32,
     n: *mut u32,
+    next: *mut u64,
 ) -> i32 {
     // SAFETY: caller contract.
     let Some(f) = (unsafe { fs(f) }) else {
@@ -2786,14 +2788,17 @@ pub unsafe extern "C" fn tess_fs_repair_inodes_from(
     }
     result(
         f.fs()
-            .and_then(|x| x.repair_inodes_from(disk, from, max as usize)),
-        |v| {
+            .and_then(|x| x.repair_inodes_window(disk, from, to, max as usize)),
+        |(v, nx)| {
             for (i, ino) in v.iter().enumerate() {
                 // SAFETY: caller contract: `i < max`.
                 unsafe { out.add(i).write(*ino) };
             }
             // SAFETY: caller contract.
-            unsafe { put(n, v.len() as u32) };
+            unsafe {
+                put(n, v.len() as u32);
+                put(next, nx.unwrap_or(u64::MAX));
+            }
         },
     )
 }
@@ -2925,17 +2930,21 @@ pub unsafe extern "C" fn tess_fs_move_switch(
     result(f.fs().and_then(|x| x.move_switch(ino, sel, &v)), |_| ())
 }
 
-/// Allocated user inodes from `from`, at most `max`, into `out`.
+/// Allocated user inodes in `from..to`, at most `max`, into `out`
+/// (windowed to at most 16 inode regions per call). `*next` is where the
+/// next call starts, `u64::MAX` when `to` or the end of the map is reached.
 ///
 /// # Safety
-/// `f` must be live; `out` writable for `max` entries; `n` writable.
+/// `f` must be live; `out` writable for `max` entries; `n`, `next` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_inodes_from(
     f: *mut tess_fs,
     from: u64,
+    to: u64,
     out: *mut u64,
     max: u32,
     n: *mut u32,
+    next: *mut u64,
 ) -> i32 {
     // SAFETY: caller contract.
     let Some(f) = (unsafe { fs(f) }) else {
@@ -2945,14 +2954,18 @@ pub unsafe extern "C" fn tess_fs_inodes_from(
         return TESS_EINVAL;
     }
     result(
-        f.fs().and_then(|x| x.inodes_from(from, max as usize)),
-        |v| {
+        f.fs()
+            .and_then(|x| x.inodes_from_window(from, to, max as usize)),
+        |(v, nx)| {
             for (i, ino) in v.iter().enumerate() {
                 // SAFETY: caller contract: `i < max`.
                 unsafe { out.add(i).write(*ino) };
             }
             // SAFETY: caller contract.
-            unsafe { put(n, v.len() as u32) };
+            unsafe {
+                put(n, v.len() as u32);
+                put(next, nx.unwrap_or(u64::MAX));
+            }
         },
     )
 }
@@ -2965,9 +2978,11 @@ pub unsafe extern "C" fn tess_fs_inodes_from(
 pub unsafe extern "C" fn tess_fs_inodes_any_from(
     f: *mut tess_fs,
     from: u64,
+    to: u64,
     out: *mut u64,
     max: u32,
     n: *mut u32,
+    next: *mut u64,
 ) -> i32 {
     // SAFETY: caller contract.
     let Some(f) = (unsafe { fs(f) }) else {
@@ -2977,14 +2992,17 @@ pub unsafe extern "C" fn tess_fs_inodes_any_from(
         return TESS_EINVAL;
     }
     result(
-        f.fs().and_then(|x| x.inodes_any_from(from, max as usize)),
-        |v| {
+        f.fs().and_then(|x| x.inodes_window(from, to, max as usize)),
+        |(v, nx)| {
             for (i, ino) in v.iter().enumerate() {
                 // SAFETY: caller contract: `i < max`.
                 unsafe { out.add(i).write(*ino) };
             }
             // SAFETY: caller contract.
-            unsafe { put(n, v.len() as u32) };
+            unsafe {
+                put(n, v.len() as u32);
+                put(next, nx.unwrap_or(u64::MAX));
+            }
         },
     )
 }

@@ -3106,6 +3106,66 @@ impl Fs {
         Ok(r)
     }
 
+    /// Allocated user inodes in `from..to` (at most `max`), windowed so
+    /// one `TESS_RUN` call never exceeds half the cache or 16 inode
+    /// regions (§18.2). `next` is `None` once `to` or the end of the inode
+    /// map is reached.
+    pub fn inodes_from_window(
+        &mut self,
+        from: u64,
+        to: u64,
+        max: usize,
+    ) -> Result<(Vec<u64>, Option<u64>), FsError> {
+        self.inodes_window(from.max(super::geo::sysino::FIRST_USER), to, max)
+    }
+
+    /// [`Fs::inodes_from_window`] including system inodes (`1..`).
+    pub fn inodes_window(
+        &mut self,
+        from: u64,
+        to: u64,
+        max: usize,
+    ) -> Result<(Vec<u64>, Option<u64>), FsError> {
+        self.ready()?;
+        if max == 0 || from >= to {
+            return Ok((Vec::new(), None));
+        }
+        let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+        let per = u64::from(tess_format::inomap::INOS_PER_REGION);
+        let n_reg = geo.n_ino_regions;
+        let limit = to.min(u64::from(n_reg) * per);
+        if from >= limit {
+            return Ok((Vec::new(), None));
+        }
+        let first_r = u32::try_from(from / per).unwrap_or(u32::MAX);
+        let stop_r = u32::try_from((limit - 1) / per)
+            .unwrap_or(u32::MAX - 1)
+            .saturating_add(1)
+            .min(n_reg);
+        let max_r = ((self.cache.cap() / 2) >> geo.block_shift).clamp(1, 16) as u32;
+        let end_r = first_r.saturating_add(max_r).min(stop_r);
+        self.run(|c| {
+            let mut out = Vec::new();
+            for r in first_r..end_r {
+                for (ino, _) in c.ino_states(r)? {
+                    if ino < from || ino == 0 {
+                        continue;
+                    }
+                    if ino >= limit {
+                        return Ok((out, None));
+                    }
+                    out.push(ino);
+                    if out.len() == max {
+                        let next = ino.checked_add(1).filter(|&nx| nx < limit);
+                        return Ok((out, next));
+                    }
+                }
+            }
+            let next = (end_r < stop_r).then_some(u64::from(end_r) * per);
+            Ok((out, next))
+        })
+    }
+
     /// Allocated inodes from `from`, at most `max`: the work list of a
     /// job chunk (§18.2).
     pub fn inodes_from(&mut self, from: u64, max: usize) -> Result<Vec<u64>, FsError> {

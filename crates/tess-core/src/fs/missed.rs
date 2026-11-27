@@ -434,6 +434,37 @@ impl Fs {
         self.geometry()?.disk(disk).ok().map(|d| rgens(d.rgen).0)
     }
 
+    /// Allocated inodes in `from..to` a repair of `disk` visits (at most
+    /// `max`), windowed like [`Fs::inodes_from_window`] when no missed
+    /// scope is loaded (§12.7).
+    pub fn repair_inodes_window(
+        &mut self,
+        disk: u32,
+        from: u64,
+        to: u64,
+        max: usize,
+    ) -> Result<(Vec<u64>, Option<u64>), FsError> {
+        match self.repair_scope(disk) {
+            Some(set) => {
+                let from = from.max(sysino::FIRST_USER);
+                if max == 0 || from >= to {
+                    return Ok((Vec::new(), None));
+                }
+                let mut it = set.range(from..to);
+                let out: Vec<u64> = it.by_ref().take(max).copied().collect();
+                let next = if it.next().is_some() {
+                    out.last()
+                        .and_then(|i| i.checked_add(1))
+                        .filter(|&nx| nx < to)
+                } else {
+                    None
+                };
+                Ok((out, next))
+            }
+            None => self.inodes_from_window(from, to, max),
+        }
+    }
+
     /// Allocated inodes from `from` a repair of `disk` visits, at most
     /// `max` (the data part of a repair job, §12.7).
     pub fn repair_inodes_from(

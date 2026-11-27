@@ -2142,9 +2142,11 @@ int32_t tess_fs_load_repair_scope(struct tess_fs *f, uint32_t disk, bool *full);
 int32_t tess_fs_repair_inodes_from(struct tess_fs *f,
                                    uint32_t disk,
                                    uint64_t from,
+                                   uint64_t to,
                                    uint64_t *out,
                                    uint32_t max,
-                                   uint32_t *n);
+                                   uint32_t *n,
+                                   uint64_t *next);
 
 /**
  * Copies of each new data block of `ino` (`Fs::set_copies`).
@@ -2196,16 +2198,20 @@ int32_t tess_fs_move_switch(struct tess_fs *f,
                             uint32_t n);
 
 /**
- * Allocated user inodes from `from`, at most `max`, into `out`.
+ * Allocated user inodes in `from..to`, at most `max`, into `out`
+ * (windowed to at most 16 inode regions per call). `*next` is where the
+ * next call starts, `u64::MAX` when `to` or the end of the map is reached.
  *
  * # Safety
- * `f` must be live; `out` writable for `max` entries; `n` writable.
+ * `f` must be live; `out` writable for `max` entries; `n`, `next` writable.
  */
 int32_t tess_fs_inodes_from(struct tess_fs *f,
                             uint64_t from,
+                            uint64_t to,
                             uint64_t *out,
                             uint32_t max,
-                            uint32_t *n);
+                            uint32_t *n,
+                            uint64_t *next);
 
 /**
  * [`tess_fs_inodes_from`] with the system files (inode 1 up).
@@ -2215,9 +2221,11 @@ int32_t tess_fs_inodes_from(struct tess_fs *f,
  */
 int32_t tess_fs_inodes_any_from(struct tess_fs *f,
                                 uint64_t from,
+                                uint64_t to,
                                 uint64_t *out,
                                 uint32_t max,
-                                uint32_t *n);
+                                uint32_t *n,
+                                uint64_t *next);
 
 /**
  * Blocks of `ino` to compare across their copies (§18.5): with `meta`

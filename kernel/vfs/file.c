@@ -3617,22 +3617,21 @@ static int job_ahead_one(void *arg, int i)
 static u64 job_fetch_ahead(struct tess_sb *s, struct tess_job_ahead *a,
 			   u32 disk, u64 from, u64 to)
 {
-	u32 n = 0, k;
+	u64 next = U64_MAX;
+	u32 n = 0;
 	int err;
 
-	if (tess_meta_begin(s, TESS_MODE_RO))
+	if (from >= to || tess_meta_begin(s, TESS_MODE_RO))
 		return U64_MAX;
-	err = TESS_RUN(s, tess_fs_repair_inodes_from(s->fs, disk, from, a->ino,
-						     TESS_REPAIR_AHEAD, &n));
+	err = TESS_RUN(s, tess_fs_repair_inodes_from(s->fs, disk, from, to,
+						     a->ino, TESS_REPAIR_AHEAD,
+						     &n, &next));
 	tess_meta_end(s);
-	if (err || !n)
+	if (err)
 		return U64_MAX;
-	for (k = 0; k < n && a->ino[k] < to; k++)
-		;
-	if (!k)
-		return U64_MAX;
-	tess_parallel(tm.job_wq, k, job_ahead_one, a);
-	return a->ino[k - 1] + 1;
+	if (n)
+		tess_parallel(tm.job_wq, n, job_ahead_one, a);
+	return next;
 }
 
 /*
@@ -3737,17 +3736,26 @@ int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 			return err;
 		}
 	}
-	while (!err && from < q->to_ino) {
+	while (!err && from != U64_MAX && from < q->to_ino) {
+		u64 next = U64_MAX;
+
+		if (fatal_signal_pending(current)) {
+			err = -EINTR;
+			break;
+		}
 		err = tess_meta_begin(s, TESS_MODE_RO);
 		if (err)
 			break;
 		if (q->kind == TESS_JOB_REPAIR && !(q->arg & TESS_REPAIR_ALL))
 			err = TESS_RUN(s, tess_fs_repair_inodes_from(s->fs,
-					q->arg & ~TESS_REPAIR_ALL, from, v,
-					TESS_JOB_BATCH, &n));
+					q->arg & ~TESS_REPAIR_ALL, from,
+					q->to_ino, v, TESS_JOB_BATCH, &n,
+					&next));
 		else
-			err = TESS_RUN(s, tess_fs_inodes_from(s->fs, from, v,
-							      TESS_JOB_BATCH, &n));
+			err = TESS_RUN(s, tess_fs_inodes_from(s->fs, from,
+							      q->to_ino, v,
+							      TESS_JOB_BATCH,
+							      &n, &next));
 		tess_meta_end(s);
 		for (i = 0; !err && i < n && v[i] < q->to_ino; i++) {
 			struct tess_attr a;
@@ -3757,7 +3765,6 @@ int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 				err = -EINTR;
 				break;
 			}
-			from = v[i] + 1;
 			err = tess_meta_begin(s, TESS_MODE_RO);
 			if (err)
 				break;
@@ -3785,8 +3792,9 @@ int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 				err = job_move_files(files, workers, moved);
 			cond_resched();
 		}
-		if (!err && (n < TESS_JOB_BATCH || (n && v[n - 1] >= q->to_ino)))
-			break;
+		if (!err)
+			from = next;
+		cond_resched();
 	}
 	if (!err) {
 		err = job_move_files(files, workers, moved);
@@ -3992,14 +4000,21 @@ int tess_scrub(struct tess_sb *s, const struct tess_scrub_req *req,
 		err = -ENOMEM;
 		goto out;
 	}
-	for (;;) {
+	while (from != U64_MAX) {
+		u64 scan_next = U64_MAX;
+
+		if (fatal_signal_pending(current)) {
+			err = -EINTR;
+			break;
+		}
 		err = tess_meta_begin(s, TESS_MODE_RO);
 		if (err)
 			break;
-		err = TESS_RUN(s, tess_fs_inodes_any_from(s->fs, from, inos,
-							  TESS_JOB_BATCH, &k));
+		err = TESS_RUN(s, tess_fs_inodes_any_from(s->fs, from, U64_MAX,
+							  inos, TESS_JOB_BATCH,
+							  &k, &scan_next));
 		tess_meta_end(s);
-		if (err || !k)
+		if (err)
 			break;
 		/*
 		 * Metadata of the batch, under the barrier, a window of
@@ -4096,9 +4111,8 @@ int tess_scrub(struct tess_sb *s, const struct tess_scrub_req *req,
 		}
 		if (err)
 			break;
-		from = inos[k - 1] + 1;
-		if (k < TESS_JOB_BATCH)
-			break;
+		from = scan_next;
+		cond_resched();
 	}
 out:
 	kvfree(buf);

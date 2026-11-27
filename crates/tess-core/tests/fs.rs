@@ -6956,3 +6956,65 @@ fn online_restripe_compacts_legacy_blocks_to_inline_and_tail_subblocks() {
     let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(rep.clean(), "{:?}", rep.problems);
 }
+
+/// Windowed inode scans (`inodes_window`, `inodes_from_window`,
+/// `repair_inodes_window`) finish when the inode maps exceed the metadata
+/// cache and stop at `to` without scanning trailing empty regions.
+#[test]
+fn inodes_window_finishes_with_more_inomaps_than_cache_and_bounds_to() {
+    let mut d = Disks::new(&[128 * MB]);
+    let id = [0x5a; 16];
+    let mut p = MkfsParams::new(id, b"test", [3; 16], 1, 1_000_000_000);
+    p.journal_bytes = 2 * MB;
+    p.n_ino_regions = 64;
+    let md: Vec<MkfsDisk> = d
+        .labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| MkfsDisk::new(*l, i as u32 + 1))
+        .collect();
+    for r in mkfs(&p, &md).unwrap() {
+        assert!(d.exec(r).is_none());
+    }
+    let mut fs = d.mount(id, 0);
+    let a = create(&mut fs, &mut d, ROOT, "a", mode::S_IFREG | 0o644).unwrap();
+    let b = create(&mut fs, &mut d, ROOT, "b", mode::S_IFREG | 0o644).unwrap();
+    drive(&mut fs, &mut d, |f| f.unmount(now())).unwrap();
+    drop(fs);
+
+    // 64 regions = 4 MiB of INOMAP blocks, four times the 1 MiB cache below.
+    let mut fs = d.mount_cache(id, 0, MB as usize);
+
+    // Bounded job chunk [FIRST_USER, FIRST_USER + 16_384) stops in one window.
+    let first_user = tess_core::fs::geo::sysino::FIRST_USER;
+    let (chunk, next) = drive(&mut fs, &mut d, |f| {
+        f.inodes_from_window(first_user, first_user + 16_384, 4096)
+    })
+    .unwrap();
+    assert_eq!(next, None);
+    let mut want_user = vec![a, b];
+    want_user.sort_unstable();
+    let mut got_chunk: Vec<u64> = chunk
+        .iter()
+        .copied()
+        .filter(|&i| i == a || i == b)
+        .collect();
+    got_chunk.sort_unstable();
+    assert_eq!(got_chunk, want_user);
+
+    // Full-filesystem scan across all 64 regions finishes in 8-region windows.
+    let mut all = Vec::new();
+    let mut cur = Some(1u64);
+    let mut windows = 0usize;
+    while let Some(from) = cur {
+        let (v, nx) = drive(&mut fs, &mut d, |f| f.inodes_window(from, u64::MAX, 4096)).unwrap();
+        all.extend(v);
+        cur = nx;
+        windows += 1;
+        assert!(windows <= 16, "too many windows");
+    }
+    assert!(windows >= 8, "expected multiple windows, got {windows}");
+    assert!(all.contains(&1));
+    assert!(all.contains(&a));
+    assert!(all.contains(&b));
+}
