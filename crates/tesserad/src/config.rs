@@ -569,6 +569,11 @@ pub struct NodeConfig {
     /// Quorum node: a voting member of the config store (§14.1, §14.2).
     #[serde(default)]
     pub quorum: bool,
+    /// Manager node (`--manager`, GPFS `mmchnode --manager`, §9.7, §14.1):
+    /// eligible for file system manager (FSM) failover and for serving a
+    /// subset of the 64 token partitions at feature level 10+.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub manager: bool,
     /// Declared failed by the config store leader (§14.3): not part of
     /// the membership pushed to the modules until it rejoins.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -738,6 +743,12 @@ impl ClusterConfig {
             }
             if n.data.port() == 0 || n.data.ip().is_unspecified() || !addrs.insert(n.data) {
                 return Err(invalid(format!("bad or duplicate data address {}", n.data)));
+            }
+            if n.manager && self.cluster.level < 10 {
+                return Err(invalid(format!(
+                    "node {} ({}): manager role needs feature level 10",
+                    n.id, n.name
+                )));
             }
         }
         let mut nsd_names = BTreeSet::new();
@@ -951,6 +962,54 @@ impl ClusterConfig {
         self.nodes.iter().find(|n| n.name == name)
     }
 
+    pub fn resolve_node(&self, name_or_id: &str) -> Option<&NodeConfig> {
+        self.node_by_name(name_or_id).or_else(|| {
+            let id: u32 = name_or_id.parse().ok()?;
+            self.nodes.iter().find(|n| n.id == id)
+        })
+    }
+
+    /// Candidate manager node ids for file system `f` (§9.7): online `manager`
+    /// nodes that own a log slot of `f`, falling back to online `quorum` slot
+    /// owners if none, then the lowest-id online slot owner.
+    pub fn candidate_managers_for(&self, f: &FsConfig) -> Vec<u32> {
+        let eligible = |n: &&NodeConfig| !n.down && self.slot_of(f, n.id).is_some();
+        let mut out: Vec<u32> = self
+            .nodes
+            .iter()
+            .filter(eligible)
+            .filter(|n| n.manager)
+            .map(|n| n.id)
+            .collect();
+        if out.is_empty() {
+            out = self
+                .nodes
+                .iter()
+                .filter(eligible)
+                .filter(|n| n.quorum)
+                .map(|n| n.id)
+                .collect();
+        }
+        if out.is_empty()
+            && let Some(id) = self.nodes.iter().filter(eligible).map(|n| n.id).min()
+        {
+            out.push(id);
+        }
+        out.sort_unstable();
+        out.dedup();
+        out.truncate(tess_proto::ctl::MAX_MEMBERS);
+        out
+    }
+
+    /// Sorted active token manager pool for file system `f` (§9.7): empty
+    /// below feature level 10 (single-server legacy mode).
+    pub fn active_managers_for(&self, f: &FsConfig) -> Vec<u32> {
+        if self.cluster.level < 10 {
+            return Vec::new();
+        }
+        self.candidate_managers_for(f)
+    }
+
     /// Add a node; the id defaults to the smallest unused one.
     pub fn add_node(
         &mut self,
@@ -958,6 +1017,18 @@ impl ClusterConfig {
         name: &str,
         data: SocketAddrV4,
         quorum: bool,
+    ) -> Result<u32, ConfigError> {
+        self.add_node_with_roles(id, name, data, quorum, false)
+    }
+
+    /// [`ClusterConfig::add_node`] with explicit `quorum` and `manager` roles.
+    pub fn add_node_with_roles(
+        &mut self,
+        id: Option<u32>,
+        name: &str,
+        data: SocketAddrV4,
+        quorum: bool,
+        manager: bool,
     ) -> Result<u32, ConfigError> {
         let id = match id {
             Some(i) => i,
@@ -972,6 +1043,7 @@ impl ClusterConfig {
             name: name.to_owned(),
             data,
             quorum,
+            manager,
             down: false,
             incarnation: 0,
             admin_port: None,
@@ -985,6 +1057,72 @@ impl ClusterConfig {
         next.validate()?;
         *self = next;
         Ok(id)
+    }
+
+    /// Set or clear the `manager` role of a node online (GPFS `mmchnode
+    /// --manager` / `--nomanager`, §14.1).
+    pub fn set_node_manager(&mut self, node: &str, manager: bool) -> Result<u32, ConfigError> {
+        if self.cluster.level < 10 {
+            return Err(invalid(
+                "manager node role needs feature level 10 (tess upgrade commit)",
+            ));
+        }
+        let mut next = self.clone();
+        let target_id = next
+            .resolve_node(node)
+            .map(|n| n.id)
+            .ok_or_else(|| invalid(format!("no node {node}")))?;
+        if let Some(n) = next.nodes.iter_mut().find(|n| n.id == target_id) {
+            if n.manager == manager {
+                return Ok(target_id);
+            }
+            n.manager = manager;
+        }
+        next.cluster.epoch += 1;
+        next.validate()?;
+        *self = next;
+        Ok(target_id)
+    }
+
+    /// Move the file system manager (FSM) role of `fs` to `node` online
+    /// (GPFS `mmchmgr`, §9.7, §15.2).
+    pub fn set_fs_manager(&mut self, fs: &str, node: &str) -> Result<String, ConfigError> {
+        if self.cluster.level < 10 {
+            return Err(invalid(
+                "moving the file system manager needs feature level 10 (tess upgrade commit)",
+            ));
+        }
+        let target = self
+            .resolve_node(node)
+            .ok_or_else(|| invalid(format!("no node {node}")))?
+            .clone();
+        if target.down {
+            return Err(invalid(format!(
+                "node {} ({}) is down",
+                target.id, target.name
+            )));
+        }
+        let mut next = self.clone();
+        let has_slot = next
+            .filesystems
+            .iter()
+            .find(|f| f.name == fs)
+            .ok_or_else(|| invalid(format!("no file system {fs}")))
+            .map(|f| next.slot_of(f, target.id).is_some())?;
+        if !has_slot {
+            next.assign_slot(fs, target.id)?;
+            next.cluster.epoch -= 1;
+        }
+        let f = next
+            .filesystems
+            .iter_mut()
+            .find(|f| f.name == fs)
+            .ok_or_else(|| invalid(format!("no file system {fs}")))?;
+        f.token_server = target.name.clone();
+        next.cluster.epoch += 1;
+        next.validate()?;
+        *self = next;
+        Ok(target.name)
     }
 
     /// Record a labelled NSD.
@@ -1085,19 +1223,47 @@ impl ClusterConfig {
         }
         // Writes it was making are in its journal's write intents: its
         // recovery lists them for the down NSDs' repairs (§12.4a).
-        let heir = self
-            .nodes
+        // Sticky FSM failover (§15.2, GPFS): each file system whose FSM was on
+        // `name` moves to the lowest-id node in its active manager pool (or
+        // lowest-id online slot owner below level 10), and stays there when
+        // `name` later rejoins unless moved with `tess fs set-manager`.
+        let fs_indices: Vec<usize> = self
+            .filesystems
             .iter()
-            .filter(|n| !n.down)
-            .min_by_key(|n| n.id)
-            .map(|n| n.name.clone());
-        if let Some(heir) = heir {
-            for f in self
-                .filesystems
-                .iter_mut()
-                .filter(|f| f.token_server == name)
+            .enumerate()
+            .filter(|(_, f)| f.token_server == name)
+            .map(|(i, _)| i)
+            .collect();
+        for idx in fs_indices {
+            let heir_id = if let Some(f) = self.filesystems.get(idx) {
+                if self.cluster.level >= 10 {
+                    self.candidate_managers_for(f).into_iter().next()
+                } else {
+                    self.nodes
+                        .iter()
+                        .filter(|n| !n.down && self.slot_of(f, n.id).is_some())
+                        .min_by_key(|n| n.id)
+                        .map(|n| n.id)
+                }
+                .or_else(|| {
+                    self.nodes
+                        .iter()
+                        .filter(|n| !n.down)
+                        .min_by_key(|n| n.id)
+                        .map(|n| n.id)
+                })
+            } else {
+                None
+            };
+            if let Some(hid) = heir_id
+                && let Some(heir_name) = self
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == hid)
+                    .map(|n| n.name.clone())
+                && let Some(f) = self.filesystems.get_mut(idx)
             {
-                f.token_server = heir.clone();
+                f.token_server = heir_name;
             }
         }
     }
@@ -1213,6 +1379,7 @@ impl ClusterConfig {
             } else {
                 self.params.file_heat_loss_pct
             },
+            token_managers: self.active_managers_for(f),
         };
         p.check()
             .map_err(|_| invalid(format!("file system {} is not mountable", f.name)))?;
@@ -1837,5 +2004,125 @@ mod tests {
         let mut bad = c.clone();
         bad.filesystems.clear();
         assert!(bad.add_fs(tf).is_err());
+    }
+
+    #[test]
+    fn manager_pool_sticky_failover_and_set_manager() {
+        let mut c = ClusterConfig::new("t", [0xcd; 16]);
+        // Node 1: quorum only; Node 2 & Node 3: manager nodes; Node 4: client only.
+        c.add_node_with_roles(
+            Some(1),
+            "n1",
+            parse_endpoint("10.88.0.11").unwrap(),
+            true,
+            false,
+        )
+        .unwrap();
+        c.add_node_with_roles(
+            Some(2),
+            "n2",
+            parse_endpoint("10.88.0.12").unwrap(),
+            true,
+            true,
+        )
+        .unwrap();
+        c.add_node_with_roles(
+            Some(3),
+            "n3",
+            parse_endpoint("10.88.0.13").unwrap(),
+            false,
+            true,
+        )
+        .unwrap();
+        c.add_node_with_roles(
+            Some(4),
+            "n4",
+            parse_endpoint("10.88.0.14").unwrap(),
+            false,
+            false,
+        )
+        .unwrap();
+        c.add_nsd(NsdConfig {
+            full_repair: false,
+            name: "d1".into(),
+            id: hex(&[0x11; 16]),
+            server: "n1".into(),
+            device: "/dev/sdb".into(),
+            fg: 1,
+            state: NsdState::Up,
+        })
+        .unwrap();
+        c.add_fs(FsConfig {
+            name: "fs0".into(),
+            id: hex(&[0x22; 16]),
+            log_slots: 4,
+            token_server: "n2".into(),
+            disks: vec!["d1".into()],
+            ..FsConfig::default()
+        })
+        .unwrap();
+
+        // Active managers at level 10 are the explicit manager nodes [2, 3].
+        let p = c.mount_prepare(&c.filesystems[0], 1).unwrap();
+        assert_eq!(p.token_server, 2);
+        assert_eq!(p.token_managers, vec![2, 3]);
+
+        // FSM on n2 fails -> fails over to n3 (the remaining manager node, NOT n1!).
+        c.mark_down(2);
+        assert_eq!(c.filesystems[0].token_server, "n3");
+        assert_eq!(
+            c.mount_prepare(&c.filesystems[0], 1)
+                .unwrap()
+                .token_managers,
+            vec![3]
+        );
+
+        // n2 rejoins -> sticky failover keeps FSM on n3, while n2 rejoins token_managers [2, 3].
+        if let Some(n2) = c.nodes.iter_mut().find(|n| n.id == 2) {
+            n2.down = false;
+            n2.incarnation += 1;
+        }
+        assert_eq!(c.filesystems[0].token_server, "n3");
+        assert_eq!(
+            c.mount_prepare(&c.filesystems[0], 1)
+                .unwrap()
+                .token_managers,
+            vec![2, 3]
+        );
+
+        // Online set-manager moves FSM to n2 (by id or name), and set_node_manager toggles n1.
+        assert_eq!(c.set_fs_manager("fs0", "2").unwrap(), "n2");
+        assert_eq!(c.filesystems[0].token_server, "n2");
+        assert_eq!(c.set_node_manager("n1", true).unwrap(), 1);
+        assert_eq!(
+            c.mount_prepare(&c.filesystems[0], 1)
+                .unwrap()
+                .token_managers,
+            vec![1, 2, 3]
+        );
+        assert_eq!(c.set_node_manager("1", false).unwrap(), 1);
+        assert_eq!(c.set_node_manager("2", false).unwrap(), 2);
+        assert_eq!(c.set_node_manager("3", false).unwrap(), 3);
+        // With zero explicit manager nodes, falls back to online quorum nodes [1, 2].
+        assert_eq!(
+            c.mount_prepare(&c.filesystems[0], 1)
+                .unwrap()
+                .token_managers,
+            vec![1, 2]
+        );
+
+        // Below feature level 10, token_managers is empty and manager=true is rejected.
+        let mut legacy = c.clone();
+        legacy.cluster.level = 9;
+        assert!(legacy.validate().is_ok());
+        assert!(
+            legacy
+                .mount_prepare(&legacy.filesystems[0], 1)
+                .unwrap()
+                .token_managers
+                .is_empty()
+        );
+        assert!(legacy.set_node_manager("n1", true).is_err());
+        assert!(legacy.set_fs_manager("fs0", "n1").is_err());
     }
 }

@@ -518,14 +518,9 @@ pub unsafe extern "C" fn tess_node_tok_acquire_ship(
     if m == Mode::Nl {
         return TESS_EINVAL;
     }
-    let server = if server != 0 {
-        server
-    } else {
-        match n.prepared.iter().find(|p| p.fs_id == fs) {
-            Some(p) => p.token_server,
-            None => return TESS_EINVAL,
-        }
-    };
+    if server == 0 && !n.prepared.iter().any(|p| p.fs_id == fs) {
+        return TESS_EINVAL;
+    }
     n.svc.tok_acquire_ship(cookie, server, fs, key, m);
     0
 }

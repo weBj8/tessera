@@ -68,6 +68,7 @@ peer_timeout_ms = 5000
 | `name` | `tess node add NAME` | Host name: `tesserad` finds its own entry by it (or by `--node`) |
 | `data` | `--data ip[:port]` | Data network endpoint, IPv4, default port 1191: kernel transport and NSD traffic. The module listens only on this address |
 | `quorum` | `--quorum` | A voting member of the configuration store. Use 3 or 5 quorum nodes |
+| `manager` | `--manager`, `tess node set --manager/--no-manager` | Candidate for file system manager failover and distributed token manager partitions (§9.7, feature level 10; independent of `quorum`, enabled on the initial node of `tess cluster create`) |
 | `down` | the store's leader | Declared failed (§14.3); left out of the membership until it rejoins |
 | `incarnation` | the store's leader | Bumped every time the node rejoins after `down` |
 | `admin_port` | (tests) | `tesserad` admin port when it isn't 1192; the admin address is the data address with this port |
@@ -91,7 +92,7 @@ peer_timeout_ms = 5000
 | `name` | `tess fs create NAME` | File system name; `mount -t tessera NAME DIR` |
 | `id` | `tess fs create` | 128-bit id, in every disk's descriptor |
 | `log_slots` | `--slots` (default 8) | Number of metadata journals; at least the number of nodes that mount |
-| `token_server` | `--token-server` (default the lowest node id) | Node running the token server; another node takes over if it fails (§9.7) |
+| `token_server` | `--token-server` / `--manager` (default the lowest manager/node id), `tess fs set-manager` | Node running the file system manager (recovery, allocation, global keys); fails over stickily to the lowest-id online manager if it fails (§9.7, §15.2) |
 | `disks` | `--nsd` (repeated), `tess fs add-disk` | Disks in index order. A disk is one NSD name (replication is per block, §12), optionally followed by `@pool` and `:dataOnly`, `:metadataOnly`, `:dataAndMetadata` (default) or `:descOnly` (a descriptor copy only) |
 | `pools` | `--pool` (repeated) | Pools after `system`, in id order; at most 15 |
 | `default_pool` | `--default-pool` | Pool for new files without a placement rule (default `system`) |

@@ -18,7 +18,7 @@ is no metadata server. Blocks are replicated over failure groups.
 
 ## Status
 
-Version 1.1 (`v1.1.0`, crate version `1.1.0`): a working, stable subset of IBM Storage
+Version 1.2 (`v1.2.0`, crate version `1.2.0`): a working, stable subset of IBM Storage
 Scale for Linux hosts and clusters, at or above CephFS on the benchmarks.
 Tested on a three-node cluster of VMs (`tests/vm/harness.sh all`, chaos
 rounds, the pjdfstest POSIX compliance suite):
@@ -28,6 +28,10 @@ rounds, the pjdfstest POSIX compliance suite):
   symlinks, `O_EXCL`), shared writable `mmap`, cluster-wide `flock`/`fcntl`
   locks, xattrs and POSIX ACLs, NFS export, `fallocate`, `SEEK_DATA`/`SEEK_HOLE`,
   `fiemap`, async `O_DIRECT`, `O_TMPFILE`;
+- GPFS-aligned distributed token management and file system manager (FSM)
+  separation: 64 HRW-sharded token partitions spread across `--manager` nodes
+  with incremental live rebalancing (`tess node set --manager/--no-manager`) and
+  online FSM migration (`tess fs set-manager`);
 - per-node metadata journals and node failure recovery: a failed node is
   fenced by its disk lease, a survivor replays its journal and the others
   carry on, and the node rejoins;

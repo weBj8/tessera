@@ -337,7 +337,7 @@ up() {
 	for v in "${VMS[@]:1}"; do
 		i=$((i + 1))
 		vm "$v" "tess cluster join-key $key"
-		vm "$BUILD_VM" "tess node add $v --id $i --quorum --data $(vm_ip "$v")"
+		vm "$BUILD_VM" "tess node add $v --id $i --quorum --manager --data $(vm_ip "$v")"
 	done
 	vm "$BUILD_VM" "tess cluster show" >"$LOGS/cluster.toml"
 }
@@ -749,6 +749,30 @@ cluster() {
 	[ $((SECONDS - t)) -ge 2 ]
 	wait
 	vm "${VMS[1]}" "python3 /root/plock.py test $m/lockp 0 0" | grep -qx free
+
+	log "distributed token shards and live set-manager / node set --manager"
+	local psum=0 pcnt
+	for v in "${VMS[@]}"; do
+		pcnt=$(vm "$v" "tess node status" | sed -n 's/.*parts=\([0-9]*\)\/64.*/\1/p')
+		[ -n "$pcnt" ] && [ "$pcnt" -gt 0 ]
+		psum=$((psum + pcnt))
+	done
+	[ "$psum" -eq 64 ]
+	vm "${VMS[0]}" "tess fs set-manager fs3 ${VMS[1]}"
+	sleep 2
+	vm "${VMS[1]}" "tess node status" | grep -q 'fsm=yes'
+	vm "${VMS[0]}" "tess node status" | grep -q 'fsm=no'
+	vm "${VMS[2]}" "echo moved >$m/mgr-moved && sync -f $m/mgr-moved"
+	[ "$(same cat $m/mgr-moved)" = moved ]
+	vm "${VMS[0]}" "tess node set ${VMS[2]} --no-manager"
+	sleep 2
+	[ -z "$(vm "${VMS[2]}" "tess node status" | sed -n 's/.*parts=\([0-9]*\)\/64.*/\1/p')" ]
+	vm "${VMS[1]}" "echo rebalanced >$m/mgr-reb && sync -f $m/mgr-reb"
+	[ "$(same cat $m/mgr-reb)" = rebalanced ]
+	vm "${VMS[0]}" "tess node set ${VMS[2]} --manager && tess fs set-manager fs3 ${VMS[0]}"
+	sleep 2
+	vm "${VMS[0]}" "tess node status" | grep -q 'fsm=yes'
+	vm "${VMS[0]}" "rm -f $m/mgr-moved $m/mgr-reb"
 
 	log "a user quota holds across nodes"
 	vm "${VMS[0]}" "mkdir -m 777 $m/q && tess quota set fs3 --user 4242 --bytes 8M --inodes 30"

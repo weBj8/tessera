@@ -11,7 +11,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use tess_proto::msg::{Plock, plock};
-use tess_proto::types::NodeId;
+use tess_proto::types::{NodeId, PartMask};
 
 fn overlap(a: &Plock, b: &Plock) -> bool {
     a.start <= b.end && b.start <= a.end
@@ -114,8 +114,16 @@ impl PlockTable {
 
     /// Every lock `node` holds.
     pub fn of_node(&self, node: NodeId) -> Vec<Plock> {
+        self.of_node_mask(node, PartMask::ALL)
+    }
+
+    /// Locks `node` holds on inodes covered by `mask` (§9.7, §15.2).
+    pub fn of_node_mask(&self, node: NodeId, mask: PartMask) -> Vec<Plock> {
         let mut out = Vec::new();
-        for v in self.files.values() {
+        for (&ino, v) in &self.files {
+            if !mask.contains_ino(ino) {
+                continue;
+            }
             for (n, l) in v {
                 if *n == node {
                     out.push(l.clone());
@@ -123,6 +131,23 @@ impl PlockTable {
             }
         }
         out
+    }
+
+    /// Drop locks on inodes covered by `mask` (partitions moved to another
+    /// token manager, §9.7).
+    pub fn drop_mask(&mut self, mask: PartMask) {
+        if mask.parts == 0 {
+            return;
+        }
+        let mut drop_inos = Vec::new();
+        for &ino in self.files.keys() {
+            if mask.contains_ino(ino) {
+                drop_inos.push(ino);
+            }
+        }
+        for ino in drop_inos {
+            self.files.remove(&ino);
+        }
     }
 
     /// Locks on inode `ino`, for tests and status.

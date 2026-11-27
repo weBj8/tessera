@@ -413,9 +413,90 @@ fn op_table_is_consistent() {
         assert!(seen.insert((svc, code)), "duplicate code for {op:?}");
         assert_eq!(Op::from_code(svc, code).unwrap(), *op);
     }
-    assert_eq!(Op::ALL.len(), 16);
+    assert_eq!(Op::ALL.len(), 18);
     assert!(!Op::Goodbye.has_reply() && Op::TokAcquire.has_reply());
     assert_eq!(Op::from_code(Svc::Tok, 2), Err(WireError::UnknownOp)); // TokGrant is the reply of 1
+}
+
+#[test]
+fn token_partitions_hrw_and_part_mask() {
+    let fs_id = [0x3c; 16];
+    // Every file's inode record unit (2 inodes/unit) shares the exact partition
+    // of its inode/dir/range/lock keys, and 32 consecutive inodes stay co-located.
+    for stripe in [0u64, 1, 2, 7, 63, 1024, (1 << 20) + 13] {
+        let base = stripe * 32;
+        let p0 = ino_partition(base);
+        assert!(p0 < N_TOKEN_PARTS);
+        for off in 0..32u64 {
+            let ino = base + off;
+            assert_eq!(ino_partition(ino), p0);
+            assert_eq!(key_partition(&TokenKey::Inode { ino }), Some(p0));
+            assert_eq!(key_partition(&TokenKey::InodeObj { ino }), Some(p0));
+            assert_eq!(key_partition(&TokenKey::Range { ino }), Some(p0));
+            assert_eq!(key_partition(&TokenKey::Flock { ino }), Some(p0));
+            assert_eq!(key_partition(&TokenKey::Open { ino }), Some(p0));
+            assert_eq!(
+                key_partition(&TokenKey::DirBlock {
+                    dir: ino,
+                    bucket: 3
+                }),
+                Some(p0)
+            );
+            assert_eq!(
+                key_partition(&TokenKey::InodeRec { unit: ino / 2 }),
+                Some(p0)
+            );
+        }
+    }
+    // File-system-wide keys belong to the FSM, not a partition.
+    for k in [
+        TokenKey::FsGlobal { what: 0 },
+        TokenKey::AllocRegion { pool: 0, region: 5 },
+        TokenKey::InoRegion { region: 2 },
+        TokenKey::Quota { kind: 0, id: 1000 },
+    ] {
+        assert_eq!(key_partition(&k), None);
+        assert_eq!(route_key(&fs_id, 2, &[1, 2, 3], &k), 2);
+    }
+
+    // Disjoint full cover across 3 managers, minimal movement when adding a 4th.
+    let mgr3 = [1u32, 2, 3];
+    let mut union = 0u64;
+    for &n in &mgr3 {
+        let m = node_part_mask(&fs_id, 2, &mgr3, n);
+        assert_eq!(m.fsm, n == 2);
+        assert_eq!(union & m.parts, 0, "overlapping partitions on node {n}");
+        assert!(m.parts != 0, "node {n} got zero partitions");
+        union |= m.parts;
+    }
+    assert_eq!(union, u64::MAX);
+
+    let mgr4 = [1u32, 2, 3, 4];
+    for part in 0..N_TOKEN_PARTS {
+        let o3 = partition_owner(&fs_id, part, &mgr3);
+        let o4 = partition_owner(&fs_id, part, &mgr4);
+        if o4 != 4 {
+            assert_eq!(o4, o3, "HRW moved partition {part} between old managers");
+        }
+    }
+
+    // EXT_PART_MASK TLV round-trip.
+    let want = PartMask {
+        parts: 0xf00d_cafe_1234_5678,
+        fsm: true,
+    };
+    let want_seq = 7u64 << 40;
+    let mut body = TokReport {
+        partition: 0,
+        cursor: 7,
+    }
+    .to_vec()
+    .unwrap();
+    let val = catalog::part_mask_value(want, want_seq);
+    catalog::push_ext(&mut body, catalog::EXT_PART_MASK, &val).unwrap();
+    let (_, rest) = Body::decode_for(Op::TokReport, Kind::Request, TessErr::Ok, &body).unwrap();
+    let exts = catalog::parse_exts(rest).unwrap();
+    assert_eq!(catalog::ext_part_mask(&exts), Some((want, want_seq)));
 }
 
 fn arb_body(seed: &[u8]) -> Option<Body> {

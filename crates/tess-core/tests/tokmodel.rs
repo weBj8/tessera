@@ -554,3 +554,467 @@ fn no_two_nodes_hold_conflicting_modes_of_a_byte() {
 fn replies_without_their_nodes_are_matched_safely() {
     explore(DIR, false, false, 3000);
 }
+
+/// Multi-shard token protocol with live HRW partition rebalancing (§9.7, §15.2):
+/// 3 client/server nodes contend on whole and byte-range keys spread across
+/// partitions while the active manager pool changes online (`update_parts` +
+/// scoped `report_for` + epoch-anchored grant seqs). Checks at every step that
+/// no two nodes ever hold conflicting modes on any key or byte.
+#[test]
+fn sharded_rebalance_keeps_mutual_exclusion() {
+    use tess_proto::types::{PartMask, node_part_mask, route_key};
+
+    const KEYS: [TokenKey; 3] = [
+        TokenKey::InodeObj { ino: 80 },
+        TokenKey::Range { ino: 80 },
+        TokenKey::Range { ino: 512 },
+    ];
+    const POOLS: [&[NodeId]; 5] = [&[1, 2, 3], &[1, 2], &[2, 3], &[1, 3], &[2]];
+
+    #[derive(Clone, Copy)]
+    enum STh {
+        Idle,
+        Acquiring,
+        Holding {
+            key: TokenKey,
+            mode: Mode,
+            r: Range64,
+            left: u32,
+        },
+    }
+
+    enum SEv {
+        ToServer {
+            srv: NodeId,
+            from: NodeId,
+            op: u64,
+            a: TokAcquire,
+            repliers: Vec<NodeId>,
+        },
+        AcqReply {
+            node: NodeId,
+            op: u64,
+            status: TessErr,
+            g: Option<TokGrant>,
+        },
+        Revoke {
+            to: NodeId,
+            from: NodeId,
+            op: u64,
+            idx: usize,
+            rv: TokRevoke,
+        },
+        RevokeEnd {
+            to: NodeId,
+            from: NodeId,
+            op: u64,
+            idx: usize,
+            rv: TokRevoke,
+            keep: Mode,
+        },
+        RevokeReply {
+            node: NodeId,
+            op: u64,
+            idx: usize,
+            rep: TokRevokeReply,
+        },
+        Install {
+            node: NodeId,
+            th: usize,
+            key: TokenKey,
+            mode: Mode,
+            range: Range64,
+            seq: u64,
+        },
+    }
+
+    for seed in 1..400u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut epoch = 1u64;
+        let mut pool_idx = 0usize;
+        let mut fsm: NodeId = 1;
+        let members = [1u32, 2, 3];
+        let mut servers: BTreeMap<NodeId, TokServer> =
+            (1..=3).map(|n| (n, TokServer::new())).collect();
+        let mut clients: BTreeMap<NodeId, TokClient> =
+            (1..=3).map(|n| (n, TokClient::new())).collect();
+        let mut fs_mode: BTreeMap<NodeId, Mode> = (1..=3).map(|n| (n, Mode::Nl)).collect();
+        let mut inflight: BTreeMap<NodeId, u32> = (1..=3).map(|n| (n, 0)).collect();
+        let mut threads: BTreeMap<NodeId, Vec<STh>> =
+            (1..=3).map(|n| (n, vec![STh::Idle; 3])).collect();
+        let mut ops: BTreeMap<NodeId, BTreeMap<u64, (usize, TokenKey, Acquire)>> =
+            (1..=3).map(|n| (n, BTreeMap::new())).collect();
+        let mut evs: Vec<SEv> = Vec::new();
+        let mut next_op = 1u64;
+
+        let rebalance = |servers: &mut BTreeMap<NodeId, TokServer>,
+                         clients: &mut BTreeMap<NodeId, TokClient>,
+                         fsm: NodeId,
+                         mgrs: &[NodeId],
+                         epoch: u64| {
+            for s in 1..=3u32 {
+                let mask: PartMask = node_part_mask(&FS, fsm, mgrs, s);
+                let gained = servers
+                    .get_mut(&s)
+                    .unwrap()
+                    .update_parts(FS, mask, epoch, &members);
+                if !gained.is_empty() {
+                    let min_seq = tess_core::tok::epoch_seq_floor(epoch);
+                    for c_id in 1..=3u32 {
+                        let mut cur = 0u64;
+                        loop {
+                            let (page, next) = clients
+                                .get_mut(&c_id)
+                                .unwrap()
+                                .report_page_for(s, gained, min_seq, cur);
+                            match next {
+                                Some(nc) => {
+                                    servers.get_mut(&s).unwrap().report_part(FS, c_id, &page);
+                                    cur = nc;
+                                }
+                                None => {
+                                    servers.get_mut(&s).unwrap().report(FS, c_id, &page);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        rebalance(&mut servers, &mut clients, fsm, POOLS[pool_idx], epoch);
+
+        let push_step = |node: NodeId,
+                         op: u64,
+                         step: Step,
+                         ops: &mut BTreeMap<NodeId, BTreeMap<u64, (usize, TokenKey, Acquire)>>,
+                         inflight: &mut BTreeMap<NodeId, u32>,
+                         threads: &mut BTreeMap<NodeId, Vec<STh>>,
+                         evs: &mut Vec<SEv>| {
+            match step {
+                Step::Send(rpcs) => {
+                    for (idx, r) in rpcs.into_iter().enumerate() {
+                        match r.body {
+                            Body::TokAcquire(a) => evs.push(SEv::ToServer {
+                                srv: r.dst,
+                                from: node,
+                                op,
+                                a,
+                                repliers: r.repliers,
+                            }),
+                            Body::TokRevoke(rv) => evs.push(SEv::Revoke {
+                                to: r.dst,
+                                from: node,
+                                op,
+                                idx,
+                                rv,
+                            }),
+                            other => panic!("{other:?}"),
+                        }
+                    }
+                }
+                Step::Granted { mode, seq, range } => {
+                    let (th, key, _) = ops.get_mut(&node).unwrap().remove(&op).unwrap();
+                    evs.push(SEv::Install {
+                        node,
+                        th,
+                        key,
+                        mode,
+                        range,
+                        seq,
+                    });
+                }
+                Step::Ship(h) => panic!("unexpected ship {h}"),
+                Step::Failed(_) => {
+                    let (th, _, _) = ops.get_mut(&node).unwrap().remove(&op).unwrap();
+                    *inflight.get_mut(&node).unwrap() -= 1;
+                    threads.get_mut(&node).unwrap()[th] = STh::Idle;
+                }
+            }
+        };
+
+        for step_no in 0..2500usize {
+            if step_no > 0 && step_no % 250 == 0 {
+                epoch += 1;
+                pool_idx = rng.below(POOLS.len());
+                fsm = (1 + rng.below(3)) as u32;
+                rebalance(&mut servers, &mut clients, fsm, POOLS[pool_idx], epoch);
+            }
+
+            if !evs.is_empty() && rng.below(3) != 0 {
+                let ev = evs.swap_remove(rng.below(evs.len()));
+                match ev {
+                    SEv::ToServer {
+                        srv,
+                        from,
+                        op,
+                        a,
+                        repliers,
+                    } => {
+                        let g = servers.get_mut(&srv).unwrap().acquire_from(
+                            FS,
+                            from,
+                            &a,
+                            Some(repliers.as_slice()),
+                        );
+                        evs.push(SEv::AcqReply {
+                            node: from,
+                            op,
+                            status: TessErr::Ok,
+                            g: Some(g),
+                        });
+                    }
+                    SEv::AcqReply {
+                        node,
+                        op,
+                        status,
+                        g,
+                    } => {
+                        let next = ops
+                            .get_mut(&node)
+                            .unwrap()
+                            .get_mut(&op)
+                            .and_then(|(_, _, a)| a.reply(0, status, g.map(Body::TokAcquireReply)));
+                        if let Some(s) = next {
+                            push_step(node, op, s, &mut ops, &mut inflight, &mut threads, &mut evs);
+                        }
+                    }
+                    SEv::Revoke {
+                        to,
+                        from,
+                        op,
+                        idx,
+                        rv,
+                    } => {
+                        let force = rng.below(4) == 0;
+                        let c = clients.get_mut(&to).unwrap();
+                        match c.begin_revoke_range_at(&rv.key, rv.range, force, 0) {
+                            Revoke::Wait => evs.push(SEv::Revoke {
+                                to,
+                                from,
+                                op,
+                                idx,
+                                rv,
+                            }),
+                            Revoke::Proceed { held } => {
+                                let keep = if (held as u8) < (rv.want_mode as u8) {
+                                    held
+                                } else {
+                                    rv.want_mode
+                                };
+                                if held == Mode::Nl && !rv.key.is_range() {
+                                    let idle = inflight[&to] == 0;
+                                    *fs_mode.get_mut(&to).unwrap() = keep;
+                                    let rep = clients
+                                        .get_mut(&to)
+                                        .unwrap()
+                                        .end_revoke_idle(rv.ticket, rv.key, keep, idle);
+                                    evs.push(SEv::RevokeReply {
+                                        node: from,
+                                        op,
+                                        idx,
+                                        rep,
+                                    });
+                                } else {
+                                    evs.push(SEv::RevokeEnd {
+                                        to,
+                                        from,
+                                        op,
+                                        idx,
+                                        rv,
+                                        keep,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    SEv::RevokeEnd {
+                        to,
+                        from,
+                        op,
+                        idx,
+                        rv,
+                        keep,
+                    } => {
+                        let idle = inflight[&to] == 0;
+                        let c = clients.get_mut(&to).unwrap();
+                        let rep = if rv.key.is_range() {
+                            let mut r = c.end_revoke_range(rv.ticket, rv.key, keep, rv.range);
+                            if idle && r.seq == 0 && keep == Mode::Nl {
+                                r.seq = NOTHING_HELD;
+                            }
+                            c.answered(rv.key, rv.ticket);
+                            r
+                        } else {
+                            *fs_mode.get_mut(&to).unwrap() = keep;
+                            c.end_revoke_idle(rv.ticket, rv.key, keep, idle)
+                        };
+                        evs.push(SEv::RevokeReply {
+                            node: from,
+                            op,
+                            idx,
+                            rep,
+                        });
+                    }
+                    SEv::RevokeReply { node, op, idx, rep } => {
+                        let next =
+                            ops.get_mut(&node)
+                                .unwrap()
+                                .get_mut(&op)
+                                .and_then(|(_, _, a)| {
+                                    a.reply(idx, TessErr::Ok, Some(Body::TokRevokeReply(rep)))
+                                });
+                        if let Some(s) = next {
+                            push_step(node, op, s, &mut ops, &mut inflight, &mut threads, &mut evs);
+                        }
+                    }
+                    SEv::Install {
+                        node,
+                        th,
+                        key,
+                        mode,
+                        range,
+                        seq,
+                    } => {
+                        let c = clients.get_mut(&node).unwrap();
+                        c.granted_range_at(key, mode, range, seq, 0);
+                        if !key.is_range() {
+                            *fs_mode.get_mut(&node).unwrap() = c.mode(&key);
+                        }
+                        *inflight.get_mut(&node).unwrap() -= 1;
+                        threads.get_mut(&node).unwrap()[th] = STh::Idle;
+                    }
+                }
+            } else {
+                let node = (1 + rng.below(3)) as u32;
+                let th = rng.below(3);
+                let cur = threads[&node][th];
+                match cur {
+                    STh::Acquiring => {}
+                    STh::Holding { key, mode, r, left } => {
+                        if left <= 1 {
+                            let c = clients.get_mut(&node).unwrap();
+                            if key.is_range() {
+                                c.unpin_range(&key, mode, r);
+                            } else {
+                                c.unpin_mode(&key, mode);
+                            }
+                            threads.get_mut(&node).unwrap()[th] = STh::Idle;
+                        } else {
+                            threads.get_mut(&node).unwrap()[th] = STh::Holding {
+                                key,
+                                mode,
+                                r,
+                                left: left - 1,
+                            };
+                        }
+                    }
+                    STh::Idle => {
+                        let key = KEYS[rng.below(KEYS.len())];
+                        let mode = if rng.below(2) == 0 {
+                            Mode::Ro
+                        } else {
+                            Mode::Xw
+                        };
+                        let want = if key.is_range() {
+                            let start = rng.below(4) as u64 * 4096;
+                            let end = match rng.below(3) {
+                                0 => u64::MAX,
+                                n => start + n as u64 * 4096,
+                            };
+                            Range64 { start, end }
+                        } else {
+                            Range64::FULL
+                        };
+                        let left = 1 + rng.below(4) as u32;
+                        let c = clients.get_mut(&node).unwrap();
+                        let pin = if key.is_range() {
+                            c.pin_range(&key, mode, want)
+                        } else {
+                            c.pin(&key, mode)
+                        };
+                        match pin {
+                            Pin::Pinned => {
+                                threads.get_mut(&node).unwrap()[th] = STh::Holding {
+                                    key,
+                                    mode,
+                                    r: want,
+                                    left,
+                                };
+                            }
+                            Pin::Revoking => {}
+                            Pin::Acquire => {
+                                *inflight.get_mut(&node).unwrap() += 1;
+                                threads.get_mut(&node).unwrap()[th] = STh::Acquiring;
+                                let op = next_op;
+                                next_op += 1;
+                                let srv = route_key(&FS, fsm, POOLS[pool_idx], &key);
+                                let mut a = Acquire::new(
+                                    key,
+                                    mode,
+                                    srv,
+                                    node,
+                                    Epochs {
+                                        mem: epoch,
+                                        role: 0,
+                                    },
+                                    op,
+                                );
+                                if key.is_range() {
+                                    a = a.with_range(
+                                        want,
+                                        Range64 {
+                                            start: want.start,
+                                            end: u64::MAX,
+                                        },
+                                    );
+                                }
+                                let s = a.start();
+                                ops.get_mut(&node).unwrap().insert(op, (th, key, a));
+                                push_step(
+                                    node,
+                                    op,
+                                    s,
+                                    &mut ops,
+                                    &mut inflight,
+                                    &mut threads,
+                                    &mut evs,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Safety invariant: no two nodes hold conflicting modes on any key/byte.
+            for key in KEYS {
+                let held: Vec<(NodeId, Vec<(Range64, Mode)>)> = (1..=3u32)
+                    .map(|n| {
+                        let c = &clients[&n];
+                        let segs = if key.is_range() {
+                            c.ranges(&key)
+                        } else {
+                            let m = c.mode(&key);
+                            let fm = fs_mode[&n];
+                            vec![(Range64::FULL, if (fm as u8) > (m as u8) { fm } else { m })]
+                        };
+                        (n, segs)
+                    })
+                    .collect();
+                for (i, (a, sa)) in held.iter().enumerate() {
+                    for (b, sb) in &held[i + 1..] {
+                        for (ra, ma) in sa {
+                            for (rb, mb) in sb {
+                                assert!(
+                                    !overlaps(*ra, *rb) || compatible(*ma, *mb),
+                                    "seed {seed} step {step_no} key {key:?}: n{a} {ra:?} {ma:?} vs n{b} {rb:?} {mb:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

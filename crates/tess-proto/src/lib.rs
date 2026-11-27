@@ -54,8 +54,12 @@ pub const PROTO_VERSION: u8 = 1;
 /// log slot owners recorded in the configuration, log slots added while
 /// mounted (`ADD_SLOTS`, §14.1, §18.3). Level 9: fast-tier pool
 /// (`--fast-tier`), per-file `FAST_TIER_RANGE`, and `FILE_HEAT` tracking
-/// (§6.3, §17.2, §17.4, descriptor bit `TIERING`).
-pub const FEATURE_LEVEL: u32 = 9;
+/// (§6.3, §17.2, §17.4, descriptor bit `TIERING`). Level 10: manager node
+/// role (`--manager`), online file system manager migration (`set-manager`),
+/// 64 HRW-sharded token partitions, epoch-anchored grant sequence numbers,
+/// `EXT_PART_MASK` incremental token reports, and FSM-coordinated multi-shard
+/// recovery (`TokRecovered`, `TokFreezeWithdraw`, §9.7, §15.1, §15.2, §15.5).
+pub const FEATURE_LEVEL: u32 = 10;
 /// Oldest committed level this build can run in (mixed-version window:
 /// N and N+1).
 pub const MIN_FEATURE_LEVEL: u32 = 1;

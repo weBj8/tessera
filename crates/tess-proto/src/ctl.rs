@@ -181,6 +181,10 @@ pub struct TsStatus {
     pub pending: Vec<NodeId>,
     pub blind: Vec<NodeId>,
     pub recovering: Vec<NodeId>,
+    /// Bitmask of the 64 virtual token partitions served on this node (§9.7).
+    pub partitions: u64,
+    /// Whether this node serves the file system manager role of `fs_id`.
+    pub fsm: bool,
 }
 
 /// Counters of one mount (`METRICS`, §21.1). Monotonic unless noted.
@@ -335,6 +339,9 @@ pub struct MountPrepare {
     pub file_heat_period_mins: u32,
     /// Percentage of `FILE_HEAT` lost per unaccessed period (1..=99).
     pub file_heat_loss_pct: u8,
+    /// Sorted online `manager` nodes serving the 64 token partitions of
+    /// this file system (§9.7); empty means `[self.token_server]`.
+    pub token_managers: Vec<NodeId>,
 }
 
 /// Largest write-cache threshold (GPFS: 64 KiB, in steps of 4 KiB).
@@ -360,6 +367,12 @@ impl MountPrepare {
             && self.write_cache <= MAX_WRITE_CACHE
             && self.write_cache.is_multiple_of(4096)
             && self.file_heat_loss_pct < 100
+            && self.token_managers.len() <= MAX_MEMBERS
+            && self.token_managers.iter().all(|m| *m != 0)
+            && self
+                .token_managers
+                .windows(2)
+                .all(|w| matches!(w, [a, b] if a < b))
             && disks_ok(&self.disks);
         if ok { Ok(()) } else { Err(WireError::Invalid) }
     }
@@ -513,6 +526,7 @@ impl Mkfs {
             tiering: self.fast_tier_pool.is_some(),
             file_heat_period_mins: 0,
             file_heat_loss_pct: 0,
+            token_managers: Vec::new(),
         }
     }
 }

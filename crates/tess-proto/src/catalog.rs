@@ -47,8 +47,13 @@ pub const EXT_REPLIERS: u16 = 2;
 /// older clients ignore it.
 pub const EXT_ALLOC_HELD: u16 = 3;
 
+/// Partition mask requested by a `TokReport` (§9.7, §15.2): 9 bytes
+/// (`parts: u64` little-endian + `fsm: u8` `0|1`). Non-critical: an older
+/// client ignores it and reports all tokens, which the receiver filters.
+pub const EXT_PART_MASK: u16 = 4;
+
 /// Extension types this build understands.
-pub const KNOWN_EXTS: &[u16] = &[EXT_FS_ID, EXT_REPLIERS, EXT_ALLOC_HELD];
+pub const KNOWN_EXTS: &[u16] = &[EXT_FS_ID, EXT_REPLIERS, EXT_ALLOC_HELD, EXT_PART_MASK];
 
 /// The `fs_id` carried by [`EXT_FS_ID`], if present and well-formed.
 pub fn ext_fs_id(exts: &[Ext<'_>]) -> Option<[u8; 16]> {
@@ -105,6 +110,56 @@ pub fn alloc_held_value(regions: &[(u16, u32)]) -> Vec<u8> {
         out.extend_from_slice(&region.to_le_bytes());
     }
     out
+}
+
+/// `([PartMask], min_seq)` carried by [`EXT_PART_MASK`], if present and valid.
+pub fn ext_part_mask(exts: &[Ext<'_>]) -> Option<(crate::types::PartMask, u64)> {
+    let e = exts.iter().find(|e| e.ty == EXT_PART_MASK)?;
+    if e.value.len() != 9 && e.value.len() != 17 {
+        return None;
+    }
+    let parts = u64::from_le_bytes(e.value.get(..8)?.try_into().ok()?);
+    let fsm_byte = *e.value.get(8)?;
+    if fsm_byte > 1 {
+        return None;
+    }
+    let min_seq = if e.value.len() == 17 {
+        u64::from_le_bytes(e.value.get(9..17)?.try_into().ok()?)
+    } else {
+        0
+    };
+    Some((
+        crate::types::PartMask {
+            parts,
+            fsm: fsm_byte != 0,
+        },
+        min_seq,
+    ))
+}
+
+/// Encode `(mask, min_seq)` as the 17-byte value of [`EXT_PART_MASK`].
+pub fn part_mask_value(mask: crate::types::PartMask, min_seq: u64) -> [u8; 17] {
+    let p = mask.parts.to_le_bytes();
+    let s = min_seq.to_le_bytes();
+    [
+        p[0],
+        p[1],
+        p[2],
+        p[3],
+        p[4],
+        p[5],
+        p[6],
+        p[7],
+        u8::from(mask.fsm),
+        s[0],
+        s[1],
+        s[2],
+        s[3],
+        s[4],
+        s[5],
+        s[6],
+        s[7],
+    ]
 }
 
 /// Decode an `AllocReportReply` payload (`AllocSummary` followed by optional
@@ -248,6 +303,8 @@ catalog! {
     Tok/8: Plock => PlockReq, PlockReply(PlockReply);
     Tok/9: TokWithdraw => TokWithdraw, TokWithdrawReply(Empty);
     Tok/10: AllocReport => AllocReport, AllocReportReply(AllocSummary);
+    Tok/11: TokRecovered => TokRecovered, TokRecoveredReply(Empty);
+    Tok/12: TokFreezeWithdraw => TokFreezeWithdraw, TokFreezeWithdrawReply(TokFreezeReply);
 
     TokRev/1: TokRevoke => TokRevoke, TokRevokeReply(TokRevokeReply);
     TokRev/2: TokRevokeBusy => TokRevokeBusy, TokRevokeBusyReply(Empty);

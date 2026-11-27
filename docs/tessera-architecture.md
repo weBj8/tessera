@@ -45,13 +45,13 @@ Tessera follows GPFS where both have a feature. This table maps the concepts; ea
 | File system descriptor quorum | Descriptor quorum over failure groups | §7.2 |
 | Replication `-m -M -r -R`, `mmchfs`, `mmchattr -r` | `--meta-copies`, `--max-meta-copies`, `--copies`, `--max-copies`, `tess fs set-copies`, `tess file set-copies` | §12 |
 | Missed updates, `mmchdisk stop/start` | Stale copies, missed-update log, `tess nsd stop/start` | §12.4 |
-| Token manager | Token server, one per file system | §9 |
+| Token manager | Token manager nodes (`--manager`), 64 hash partitions per file system | §9, §9.7 |
 | Byte-range tokens | Byte-range tokens on a file's range key, inode record tokens | §9.2 |
 | Metanode (directory operations) | A directory's metanode: namespace operations shipped to the node holding its token | §9.8 |
-| Recovery log per node, log recovery | Journal per log slot, replay by the token server node | §8, §15 |
+| Recovery log per node, log recovery | Journal per log slot, replay by the file system manager | §8, §15 |
 | Highly available write cache (HAWC), `--write-cache-threshold` | Write cache in the journal, `tess fs set-write-cache` | §8.6 |
 | Disk leases, expel | Disk leases, expel | §14.4 |
-| File system manager (configuration changes, restripe, `mmdeldisk`) | Barrier token holder and parallel jobs run by every mounting node | §5, §18 |
+| File system manager (`mmchmgr`, configuration changes, restripe, `mmdeldisk`) | File system manager (`tess fs set-manager`, recovery, allocation, global keys), barrier token and parallel jobs | §5, §9.7, §18 |
 | `mmrestripefs -b -r -R`, `mmdeldisk`, `mmadddisk` | `tess fs restripe [--replicate]`, `tess fs remove-disk`, `tess fs add-disk` | §18 |
 | `mmrestripefs --check-conflicting-replicas` | `tess fs scrub` | §12.8 |
 | `mmfsck` (offline) | `tess fs fsck` | §18.5 |
@@ -130,7 +130,7 @@ These GPFS features are left out. Tessera doesn't offer them, rather than offeri
 - **Shared LUNs** seen by several nodes, several NSD servers per disk, SCSI-3 persistent reservations and NVMe reservations. Each NSD is attached to one node; fencing is by disk leases and by NSD servers refusing non-members (§14.5).
 - **Tiebreaker disks.** Quorum is a Raft majority of quorum nodes only.
 - **File metanodes, data shipping, MPI-IO hints.** Several nodes write one file at once through byte-range tokens (§9.2); its inode (size, times) is changed by whichever writes it back, only growing. Directories do have metanodes (§9.8).
-- **Separate token manager nodes, token partitions, allocation manager and quota manager nodes.** Each file system has one token server; nodes allocate from regions and draw quota shares under tokens.
+- **Separate allocation manager and quota manager nodes.** Each file system's manager serves allocation and quota keys; nodes allocate from regions and draw quota shares under tokens.
 - **Subblocks and fragments for data**, per-pool block sizes, inline file data: data blocks are whole 64 KiB blocks.
 - **Fileset links** (`mmlinkfileset`, `mmunlinkfileset`): a fileset's root stays where it was made. An independent fileset has no inode number range or inode limit of its own (§16.2).
 - **More than 16 pools**, adding pools after creation, external pools, HSM, AFM, cloud tiering.
@@ -514,7 +514,7 @@ GPFS's highly available write cache (HAWC) makes small synchronous writes durabl
 
 ## 9. Distributed Locking
 
-GPFS's token manager grants tokens to nodes; a node holding a token caches the object and grants local locks without messages. Tessera works the same way, with one token server per file system and coarser keys (§2).
+GPFS's token manager grants tokens to nodes; a node holding a token caches the object and grants local locks without messages. Tessera works the same way: each file system has one **file system manager (FSM)** for file-system-wide keys, allocation and journal recovery, and **64 token partitions** distributed across the cluster's online `manager` nodes (§9.7).
 
 ### 9.1 Keys
 
@@ -545,7 +545,7 @@ Every key is used in `NL` (none), `RO` (read, cache clean copies; compatible wit
 
 ### 9.3 Protocol
 
-All token messages use the kernel RPC framing (§13.2). The token server is selected by the file system id in a critical extension of each request.
+All token messages use the kernel RPC framing (§13.2). Each request carries the file system id in a critical extension and is routed to the node serving that key's partition (or the file system manager for file-system-wide keys, §9.7).
 
 ```
 Requester R            Token server              Holders H1..Hk
@@ -561,7 +561,7 @@ Requester R            Token server              Holders H1..Hk
 ```
 
 - The requester fans out the revokes, so the server's work is constant per acquire.
-- Every grant has a sequence number from one counter per file system. The server applies a revoke reply only if it names the holder's current grant; else it answers `Busy` again.
+- Every grant has a sequence number from a counter per file system on its server, anchored at `(epoch << 40)` whenever the view or role map advances (feature level 10, §18.4) so sequence numbers grow strictly even when a partition moves to another manager while a key has no holders. The server applies a revoke reply only if it names the holder's current grant; else it answers `Busy` again.
 - A holder answers a revoke at the round's ticket, the last grant seq when the round began, with the mode it keeps (`NOTHING_HELD` if it holds nothing and has no request in flight). It then refuses every grant of the key up to that ticket still on its way (its request timed out, or the reply is late), so the server applies the answer to the holder's entry if that entry is the grant it names or any grant up to the ticket. Without the ticket rule, a holder whose upgrade timed out was left in the table with a mode it never had, and every request for the key was answered `Busy` for good.
 - The requester names the node each revoke reply came from (the non-critical `REPLIERS` extension), and the server applies a reply to that node's entry only. A reply from a holder that held nothing names no grant, so matching by seq and ticket alone could take it for another holder's whose own revoke failed (a node being expelled refuses revokes): that holder was dropped from the table while it kept its `XW`, and another node was granted the key too (the likely cause of the directory entries lost in chaos run c10). A request without the extension (a node not yet upgraded) is still matched by seq and ticket, a reply going to the one holder it can be, or to none.
 - A client remembers the sequence numbers of grants it gave up, the highest per key, and ignores a late grant reply that is not newer; installing it would make the node use cached blocks that others have changed since. Rounds of one key overlap, so a revoke can be answered at a ticket older than one answered before; lowering the remembered seq then let a grant the server counted given up be installed after all. The client remembers the last 16384 keys given up, the least recently given up forgotten first: a busy key (a shared directory, given up every few milliseconds) must stay remembered by its latest give-up, not drop out for its first one.
@@ -589,7 +589,7 @@ Revokes run on their own workqueue so they are never stuck behind application I/
 - **Metadata reads without the mount lock.** An operation that needs metadata blocks not in the cache fails with `Need` and queues their reads; lookups, `getattr`, `readdir`, `readlink`, `getxattr` and the namespace changes the VFS serializes itself (create, symlink, link, unlink, rename) run those reads with the mount lock dropped, as they drop it to acquire a token, so other operations of the mount go on while the disks answer (they used to wait for every cold lookup's reads one after the other). Each read carries the units it fills (`Fs::read_begin`); back under the lock it is installed only if none of them changed while it ran (`Fs::read_end`): written by this node, dropped with its token (another node may have changed it since), freed, moved, or the cache dropped. A read overtaken that way is dropped, and the operation's next round reads under the lock, so it always gets on. A bad copy is rewritten from what a read found (§12.3) only when that read was installed. A directory's metanode serving another node's unlink or rename keeps its check of the name and the change in one hold of the lock; commits, revokes, mounts and jobs read under it as before.
 - The keys an operation acquired stay pinned until it ends, so a revoke waits for it. Pins are taken in key order; a key that sorts before one already pinned makes the operation release the later ones and take them again in order, so pins never form a cycle between nodes.
 - **Hold window.** A token that comes back to a node that recently gave it up is kept for 50 ms before a revoke proceeds (forced after 100 ms), so nodes working in one shared directory do a batch of operations per hand-off instead of one. The hold lasts only while the batch does: a held token nobody on the node has pinned for 5 ms (`HOLD_IDLE_MS`, measured from when the waiting revoke last saw it in use) goes at once. Without that, a node that took a shared directory's record unit for one lookup kept every other node's create in that directory waiting the whole 50 ms (several such stalls at the start of each shared-directory phase; with the idle rule the median stall total per 1,000 creates fell from 75 ms to 12 ms and the rate rose by a quarter). A file's range and object tokens keep the whole 50 ms: a writer leaves them unpinned between its 1 MiB writes for longer than 5 ms, and with the idle rule on them a shared file's ranges went back and forth mid-batch (two-copy shared-file write fell from 1.1–1.4× CephFS to 0.71×). Only keys of user files and directories and inode record units are held.
-- **Prefetch.** An acquire may carry up to 63 extra keys that the server grants only if nobody holds them in a conflicting mode, never revoking for them. A request for an inode record unit carries the record units, `Open`, `InodeObj` and `Range` keys of this node's next free inodes, so a create needs no round trip of its own; an unlink's `Range` acquire carries the file's `InodeObj` and `Open`.
+- **Prefetch.** An acquire may carry up to 63 extra keys routed to the same token server shard, which the server grants only if nobody holds them in a conflicting mode, never revoking for them. A request for an inode record unit carries the record units, `Open`, `InodeObj` and `Range` keys of this node's next free inodes (which share its 32-inode stripe, §9.7), so a create needs no round trip of its own; an unlink's `Range` acquire carries the file's `InodeObj` and `Open`.
 - **Lookups read.** A lookup takes the directory's keys in `RO`, also for a name about to be created. Taking `XW` at once (to save the create's upgrade) halved creates and unlinks in a directory three nodes share: the nodes' lookups no longer ran side by side, and each handoff revoked a writer, which commits first.
 - **Waits.** An operation finding its token being revoked sleeps until a token event on the mount (a pin dropped, a revoke ended) or 1 ms; a revoke waiting for pins sleeps the same way, and queues for the mount lock instead of polling it (polled, it lost to busy operations for hundreds of milliseconds).
 - Tokens stay cached after `close()` until revoked or until the file system is unmounted.
@@ -598,9 +598,12 @@ Revokes run on their own workqueue so they are never stuck behind application I/
 
 `FsGlobal{1}` is held `RO` by every operation. A node that changes the file system as a whole (adds or removes a disk, changes a disk's status, writes the descriptor, takes or deletes a snapshot, repairs or re-replicates metadata) takes it in `XW`: every other node commits, checkpoints and stops until the change is done; when they get it back they re-read the disk, pool and snapshot tables and the descriptor. A holder keeps it for at most about 10 seconds at a time, well within the revoke deadline; long work is split into steps (§18.2). In GPFS the file system manager serialises such changes.
 
-### 9.7 Token server state
+### 9.7 File system manager and token partitions
 
-Per file system the server keeps, per key, its holders with their modes and grant sequence numbers, the waiting writer, and per node the file system's POSIX lock table (§11.9). The state is soft: a new token server rebuilds it from the nodes' reports (§15.2). Unmount gives every token back in batches of up to 1,024 keys.
+- **Manager pool.** Nodes carry an optional `manager` flag (`tess node add/set --manager`, GPFS `mmchnode --manager`; independent of `--quorum`, enabled on the initial node created by `tess cluster create`). For each file system, the active token manager pool is the sorted list of online `manager` nodes; if none is online, it falls back to online `quorum` nodes, then to the lowest-id online node.
+- **File system manager (FSM).** Each file system names one `token_server` as its FSM (`tess fs set-manager`, GPFS `mmchmgr`). When the FSM's node fails, the lowest-id node in the active manager pool takes over and keeps the role (sticky failover, as in GPFS, without automatic failback when the old node returns). The FSM serves `FsGlobal`, `AllocRegion`, `InoRegion` and `Quota` keys, hosts `AllocMgr` (§10.7), and is the sole node that replays failed or withdrawn nodes' journals (§15.1, §15.5).
+- **Token partitions.** At feature level 10 (§18.4), inode, directory, byte-range, open, flock and xattr keys, together with POSIX byte-range locks (`Plock`, §11.9), are split into 64 virtual partitions (`0..64`). An inode key maps to `stripe = ino >> 5` (`unit >> 4` for `InodeRec{unit}`, matching two 1 KiB inodes per 2 KiB subblock), hashed into `0..64`: every key and POSIX lock of one file lands on the same partition, and 32 consecutive inodes stay together for prefetch batches. Partition `p` of file system `fs_id` is assigned to the node in the active manager pool maximizing a deterministic SplitMix64 Rendezvous (HRW) score over `(fs_id, p, node)`, so adding or losing one of `k` managers moves only `~1/k` of the partitions.
+- **Soft state.** Each shard keeps, per key in its partitions, the holders with their modes and grant sequence numbers, the waiting writer, and the POSIX lock table for inodes in its partitions. State is rebuilt per partition mask from member reports (§15.2). Unmount groups relinquished keys by their current shard in batches of up to 1,024 keys.
 
 ### 9.8 Directory metanodes
 
@@ -950,7 +953,7 @@ Peers ping every `ping_ms` (default 1 s) while idle, redial a lost peer every `p
 
 GPFS keeps its configuration in the CCR on the quorum nodes. Tessera keeps it in a Raft group (`tess-raft`, driven by `tesserad`) over the quorum nodes:
 
-- The state is one document: cluster id, name and key fingerprint, nodes (name, id, data address, quorum flag, down flag, incarnation), NSDs (name, id, server, device, failure group, availability), file systems (name, id, log slots and their owners, token server, disks, pools, default pool, fast tier pool, policy, removed disks, copy counts, read replica policy), parameters (leases, timeouts, automatic policy interval, file heat period and loss), jobs, the S3 gateway's nodes, accounts and buckets (§18a), and the epoch.
+- The state is one document: cluster id, name and key fingerprint, nodes (name, id, data address, quorum flag, manager flag, down flag, incarnation), NSDs (name, id, server, device, failure group, availability), file systems (name, id, log slots and their owners, file system manager, disks, pools, default pool, fast tier pool, policy, removed disks, copy counts, read replica policy), parameters (leases, timeouts, automatic policy interval, file heat period and loss), jobs, the S3 gateway's nodes, accounts and buckets (§18a), and the epoch.
 - A change is a compare-and-set on the epoch: `tess` reads the document, changes it and sends it with the epoch it read; the leader commits it only if the epoch still matches, then raises the epoch. Concurrent commands never lose updates.
 - Reads go to the leader, which answers when it can prove it is still the leader.
 - Raft log, hard state and snapshots are files under `/var/lib/tessera/raft` (a directory only root can open: the document holds S3 secret keys), each write fsynced before dependent messages go out: a vote or an acknowledgement waits for its write. The requests of a leader or candidate (append, vote) go out first, so a new leader announces itself while its first entry is written; its own vote and entries are durable before it reads the replies. Daemons talk over the admin port (data address, port 1192), authenticated by the cluster key.
@@ -993,7 +996,7 @@ A generic netlink family `tessera` (only `CAP_SYS_ADMIN`). Each command carries 
 |---|---|
 | `SET_MEMBERSHIP` | the view: epoch, members with addresses and incarnations, cluster key, transport parameters |
 | `SET_NSDS` | the NSDs this node serves |
-| `MOUNT_PREPARE` | per file system: id, log slot, token server, disks with NSD ids, servers, device paths and availability, slot owners, policy, copy counts, read policy, file heat settings; only for file systems that assign this node a slot |
+| `MOUNT_PREPARE` | per file system: id, log slot, file system manager, active token managers, disks with NSD ids, servers, device paths and availability, slot owners, policy, copy counts, read policy, file heat settings; only for file systems that assign this node a slot |
 | `SET_LEASE`, `EXPEL` | lease; expel |
 | `MKFS`, `ADD_DISK`, `ADD_SLOTS`, `SET_MAX_INODES`, `DISK_STATE`, `JOB_STEP`, `FSCK`, `SCRUB`, `POOL`, `ISCAN`, `QUOTA` | administration through a mount or a private handle |
 | `STATS_GET`, `METRICS` | status and counters (including failing NSDs and unresponsive holders) |
@@ -1006,24 +1009,24 @@ A generic netlink family `tessera` (only `CAP_SYS_ADMIN`). Each command carries 
 
 ### 15.1 A failed node
 
-When a view drops a node, or a node comes back with a new incarnation or boot id, the token server of every file system in which it holds tokens:
+When a view drops a node, or a node comes back with a new incarnation or boot id, every token shard (and the file system manager) of every file system in which it holds tokens:
 
-1. Puts the node into recovery for that file system: acquires that conflict with its tokens, and acquires from the node itself, get `Recovering`; the requesters retry for up to 3 minutes. Tokens other nodes already hold keep working.
-2. Waits for the lease rule (§14.4); a node that rebooted can't write any more and needs no wait.
-3. Opens a recovery handle on the node's log slot, replays its journal (§8.4), records on the slot's missed-update list the owners of images that skipped a down disk (§12.4), resolves its write intents (§12.4a), and writes a checkpoint.
-4. Drops the node's tokens and POSIX locks; frees orphans whose last opener was that node.
+1. Puts the node into recovery for its served partitions: acquires that conflict with its tokens, and acquires from the node itself, get `Recovering`; the requesters retry for up to 3 minutes. Tokens other nodes already hold keep working.
+2. The **file system manager (FSM)** alone waits for the lease rule (§14.4; a node that rebooted can't write any more and needs no wait), opens a recovery handle on the node's log slot, replays its journal (§8.4), records on the slot's missed-update list the owners of images that skipped a down disk (§12.4), resolves its write intents (§12.4a), and writes a checkpoint.
+3. Once replay finishes, the FSM drops the node's FSM-scoped tokens, sends `TokRecovered` to every active token manager of the file system (retrying until acknowledged in the current epoch) so every shard drops the node's tokens and POSIX locks, and frees orphans whose last opener was that node.
 
-A failed replay is retried; while it keeps failing, the tokens stay held. A node never recovers its own slot: a node that comes back as a new incarnation drops the roles and the recoveries it had queued before; the cluster's current view decides who recovers whom.
+A failed replay is retried; while it keeps failing, the tokens stay held on every shard. A node never recovers its own slot: a node that comes back as a new incarnation drops the roles and the recoveries it had queued before; the cluster's current view decides who recovers whom.
 
-### 15.2 Token server failure
+### 15.2 Manager failure and role changes
 
-When the leader declares the token server's node failed, the same configuration change names a new token server (the up node with the lowest id). Every node learns it from `MOUNT_PREPARE` before the new view. The new server:
+When a `manager` node fails, joins, or changes role (`tess node set --manager|--no-manager`), or when the FSM fails or is moved (`tess fs set-manager`), `tesserad` pushes the updated FSM and active manager list in `MOUNT_PREPARE` before the new view:
 
-1. Asks every member for the tokens and POSIX locks it holds (`TokReport`), retrying until each answered. A report comes in pages of at most 8192 tokens (a node can hold more than one message carries): the member answers from a snapshot taken for the first page, each reply names the cursor of the next, and the server asks again until the last page.
-2. Recovers every node whose tokens nobody can report: the failed server, and log slot owners outside the view.
-3. Refuses every request with `Recovering` until both are done. A member declared failed while its report is pending is recovered instead of waited for.
+1. Partitions whose HRW owner did not change keep their tables and continue serving without pause.
+2. A node that gained a subset of partitions (or the FSM key space) marks only those newly gained buckets as rebuilding and asks every member for the tokens and POSIX locks it holds in them (`TokReport`, scoped by `EXT_PART_MASK` at feature level 10), retrying in pages of at most 8,192 tokens until each answered.
+3. If the FSM moved (failover goes to the lowest-id node in the active manager pool, sticky without automatic failback), the new FSM recovers every blind node whose tokens nobody can report (failed nodes and log slot owners outside the view) and broadcasts `TokRecovered` to all active token managers.
+4. Requests to rebuilding buckets are answered `Recovering` until both their reports and any blind node recoveries finish. A member declared failed while its report is pending is moved to blind recovery instead of waited for.
 
-Clients address token requests to "the current server", so they follow the role; a node that is no longer the server answers `StaleEpoch`.
+Clients route each request by `(fs_id, key)` to its current owner; a node that no longer owns a partition or FSM role answers `StaleEpoch`, and the client refreshes and retries.
 
 ### 15.3 Partitions and pauses
 
@@ -1039,7 +1042,7 @@ A mount of a `dirty` log slot replays it (§8.4). The first node to mount after 
 A metadata I/O error makes the mount *withdraw* while the node stays a member (GPFS: a file system panic on one node):
 
 - With `errors=remount-ro` (default) the mount turns read-only and keeps serving reads once recovered; with `errors=shutdown` everything fails.
-- The mount drops its cached metadata (dirty too) and queued I/O, forgets its tokens without giving them back, and sends `TokWithdraw` to the token server every second until answered. The server recovers the node's journal for that file system as for a failed node (§15.1); until the withdraw is taken the node refuses revokes, since it must not say it holds nothing while the server may still believe its claims.
+- The mount drops its cached metadata (dirty too) and queued I/O, forgets its tokens without giving them back, and sends `TokWithdraw` to the file system manager every second until answered. At feature level 10, the FSM first freezes the node's held tokens into recovery across all active token managers (`TokFreezeWithdraw`) before acknowledging `TokWithdraw`, then replays the node's journal (§15.1) and broadcasts `TokRecovered` to release them; until the withdraw is acknowledged the node refuses revokes, since it must not say it holds nothing while any shard may still believe its claims.
 - Then the mount drops its clean page cache; reads take tokens again. Unmount skips the journal (it was replayed). A new mount on the node while a withdrawn superblock stays referenced after a lazy unmount waits for the withdraw to be acknowledged, unregisters the withdrawn mount, and opens a fresh superblock.
 
 ### 15.6 Internal errors
@@ -1217,6 +1220,8 @@ One CLI, `tess`, talking to the local `tesserad` (root only). Every command corr
 ### 18.4 Rolling upgrade
 
 Each build has a feature level and a minimum level it can run at. `tesserad` reports its version and level at start; `cluster.level` is the committed level, raised by `tess upgrade commit` only when every node reported a build that supports it; a daemon whose build can't run at the committed level stays out of the view. Nodes are upgraded one at a time: unmount, stop the daemon, unload the module, install, load, rejoin, mount.
+
+**Feature level 10**: manager node role (`--manager`), online file system manager migration (`tess fs set-manager`), 64 HRW-sharded token partitions across active manager nodes (§9.7), epoch-anchored grant sequence numbers, partition-scoped `TokReport` (`EXT_PART_MASK`), and FSM-coordinated multi-shard recovery and withdraw (`TokRecovered`, `TokFreezeWithdraw`, §15.1, §15.2, §15.5). Below it, `token_managers` contains only the single `token_server`.
 
 **Feature level 9**: fast tier pool (`--fast-tier`), per-file offset tiering (`FAST_TIER_RANGE`, `fast_tier_blocks`) and `FILE_HEAT` tracking in `DiskInode` (§6.3, §17.2, §17.4). Until it is committed they are refused; the first use sets the descriptor's `incompat` bit `TIERING` (§19.2), so a build without them does not mount the file system.
 
@@ -1502,7 +1507,7 @@ A release passes every step, the pjdfstest POSIX compliance suite, chaos three r
 | Repair after a disk was down | Missed-update lists per log slot in the journal file, written in the commits that miss; repair visits the listed inodes only | §12.4, §12.7 |
 | Copy versions | Lamport version per metadata block in its header | §7.3 |
 | Descriptor copies | As GPFS: 5 with five failure groups, else 3 with three disks, else one per disk; a `descOnly` disk as third failure group | §7.2 |
-| Token server | One per file system, moved to the lowest up node on failure, rebuilt from reports | §9, §15.2 |
+| Token management | File system manager per file system (sticky failover, `tess fs set-manager`) + 64 HRW token partitions across `--manager` nodes, rebuilt per partition from reports | §9.7, §15.2 |
 | Recovery of a withdrawn mount | Like a failed node, without expelling it | §15.5 |
 | Journal | Physical commit groups, checkpoint before giving up a token | §8 |
 | Data block size | 64 KiB everywhere | §7.6 |

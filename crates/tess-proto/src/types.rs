@@ -10,6 +10,182 @@ use crate::wire::WireError;
 pub type NodeId = u32;
 pub type Ino = u64;
 
+/// Number of virtual token partitions per file system (§9.7).
+pub const N_TOKEN_PARTS: u16 = 64;
+
+/// Subset of a file system's token space: a bitmask over the 64 virtual
+/// partitions (`parts`) plus the FSM-pinned key space (`fsm`, §9.7).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct PartMask {
+    pub parts: u64,
+    pub fsm: bool,
+}
+
+impl PartMask {
+    pub const NONE: Self = Self {
+        parts: 0,
+        fsm: false,
+    };
+    pub const ALL: Self = Self {
+        parts: u64::MAX,
+        fsm: true,
+    };
+
+    pub const fn is_empty(self) -> bool {
+        self.parts == 0 && !self.fsm
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self {
+            parts: self.parts | other.parts,
+            fsm: self.fsm || other.fsm,
+        }
+    }
+
+    pub const fn diff(self, other: Self) -> Self {
+        Self {
+            parts: self.parts & !other.parts,
+            fsm: self.fsm && !other.fsm,
+        }
+    }
+
+    pub const fn inter(self, other: Self) -> Self {
+        Self {
+            parts: self.parts & other.parts,
+            fsm: self.fsm && other.fsm,
+        }
+    }
+
+    pub const fn contains_part(self, part: u16) -> bool {
+        part < N_TOKEN_PARTS && (self.parts & (1u64 << part)) != 0
+    }
+
+    pub fn contains_ino(self, ino: u64) -> bool {
+        self.contains_part(ino_partition(ino))
+    }
+
+    pub fn contains_key(self, key: &TokenKey) -> bool {
+        match key_partition(key) {
+            None => self.fsm,
+            Some(p) => self.contains_part(p),
+        }
+    }
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Virtual token partition (`0..64`) of inode `ino`, hashed by 32-inode
+/// stripe (`ino >> 5`) so every key of one file and 32 consecutive inodes
+/// land on the same partition (§9.7).
+pub fn ino_partition(ino: u64) -> u16 {
+    (splitmix64(ino >> 5) as u16) & 63
+}
+
+/// Virtual token partition (`0..64`) of `key`, or `None` for keys pinned to
+/// the file system manager (`FsGlobal`, `AllocRegion`, `InoRegion`, `Quota`,
+/// §9.7).
+pub fn key_partition(key: &TokenKey) -> Option<u16> {
+    match *key {
+        TokenKey::FsGlobal { .. }
+        | TokenKey::AllocRegion { .. }
+        | TokenKey::InoRegion { .. }
+        | TokenKey::Quota { .. } => None,
+        // Two 1 KiB inodes per 2 KiB `InodeRec` unit: `unit >> 4 == ino >> 5`.
+        TokenKey::InodeRec { unit } => Some((splitmix64(unit >> 4) as u16) & 63),
+        TokenKey::Inode { ino }
+        | TokenKey::Metanode { ino }
+        | TokenKey::Range { ino }
+        | TokenKey::Xattr { ino }
+        | TokenKey::Flock { ino }
+        | TokenKey::InodeObj { ino }
+        | TokenKey::Open { ino } => Some(ino_partition(ino)),
+        TokenKey::DirBlock { dir, .. } | TokenKey::DirName { dir, .. } => Some(ino_partition(dir)),
+    }
+}
+
+/// Deterministic Rendezvous (HRW) owner of virtual partition `part` among
+/// `managers` for file system `fs_id` (§9.7). Returns `0` if `managers` is empty.
+pub fn partition_owner(fs_id: &[u8; 16], part: u16, managers: &[NodeId]) -> NodeId {
+    if managers.is_empty() {
+        return 0;
+    }
+    if managers.len() == 1 {
+        return managers.first().copied().unwrap_or(0);
+    }
+    let (chunks, _) = fs_id.as_chunks::<8>();
+    let lo = chunks.first().copied().map_or(0, u64::from_le_bytes);
+    let hi = chunks.get(1).copied().map_or(0, u64::from_le_bytes);
+    let seed = splitmix64(lo ^ splitmix64(hi ^ u64::from(part)));
+    let mut best_node = 0;
+    let mut best_score = 0u64;
+    for &m in managers {
+        let score = splitmix64(seed ^ u64::from(m));
+        if best_node == 0 || score > best_score || (score == best_score && m < best_node) {
+            best_score = score;
+            best_node = m;
+        }
+    }
+    best_node
+}
+
+/// Target node serving `key` in `fs_id` given `fsm` and `managers` (§9.7).
+pub fn route_key(fs_id: &[u8; 16], fsm: NodeId, managers: &[NodeId], key: &TokenKey) -> NodeId {
+    match key_partition(key) {
+        None => fsm,
+        Some(p) => {
+            if managers.is_empty() {
+                fsm
+            } else {
+                let owner = partition_owner(fs_id, p, managers);
+                if owner == 0 { fsm } else { owner }
+            }
+        }
+    }
+}
+
+/// Target node serving POSIX locks (`Plock`) of `ino` in `fs_id` (§9.7).
+pub fn route_ino(fs_id: &[u8; 16], fsm: NodeId, managers: &[NodeId], ino: u64) -> NodeId {
+    if managers.is_empty() {
+        fsm
+    } else {
+        let owner = partition_owner(fs_id, ino_partition(ino), managers);
+        if owner == 0 { fsm } else { owner }
+    }
+}
+
+/// Partition mask and FSM flag owned by `node` for `(fs_id, fsm, managers)`.
+pub fn node_part_mask(
+    fs_id: &[u8; 16],
+    fsm: NodeId,
+    managers: &[NodeId],
+    node: NodeId,
+) -> PartMask {
+    if node == 0 {
+        return PartMask::NONE;
+    }
+    let mut parts = 0u64;
+    if managers.is_empty() {
+        if fsm == node {
+            parts = u64::MAX;
+        }
+    } else {
+        for p in 0..N_TOKEN_PARTS {
+            if partition_owner(fs_id, p, managers) == node {
+                parts |= 1u64 << p;
+            }
+        }
+    }
+    PartMask {
+        parts,
+        fsm: fsm == node,
+    }
+}
+
 #[cfg(feature = "arbitrary")]
 use arbitrary::Arbitrary;
 

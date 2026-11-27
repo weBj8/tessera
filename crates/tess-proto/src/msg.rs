@@ -87,10 +87,35 @@ msgs! {
         pub plocks: Vec<Plock>,
     }
     /// The sender's mount of the file system (`EXT_FS_ID`) failed a
-    /// metadata I/O and stopped all its I/O (§15.5): the token
-    /// server recovers its journal and then frees its tokens, as for a
-    /// failed node, while the node stays up.
+    /// metadata I/O and stopped all its I/O (§15.5): the file system
+    /// manager freezes its tokens across all shards, recovers its journal
+    /// and then frees its tokens, as for a failed node, while the node
+    /// stays up.
     pub struct TokWithdraw { pub reason: u32 }
+    /// Sent by the file system manager (`EXT_FS_ID`) to every active token
+    /// manager shard once `node`'s journal was replayed (§15.1).
+    pub struct TokRecovered { pub node: NodeId, pub inc: u32 }
+    /// Sent by the file system manager (`EXT_FS_ID`) to every active token
+    /// manager shard before recovering `node` (§15.1, §15.5).
+    pub struct TokFreezeWithdraw {
+        pub node: NodeId,
+        pub withdraw: bool,
+        pub min_epoch: u64,
+    }
+    /// Shard's reply to [`TokFreezeWithdraw`]: whether `node` held any token
+    /// or POSIX lock on this shard, and the files whose `Range` token `node`
+    /// held in `XW` (§12.4a).
+    #[wire(check)]
+    pub struct TokFreezeReply {
+        pub held: bool,
+        pub xw_inos: Vec<u64>,
+    }
+}
+
+impl TokFreezeReply {
+    pub fn check(&self) -> Result<(), WireError> {
+        at_most(&self.xw_inos, 65_536)
+    }
 }
 
 // ---- Allocation manager (§10.7) ----------------------------------------

@@ -215,15 +215,10 @@ pub unsafe extern "C" fn tess_node_tok_acquire(
     let (Some(k), Some(m)) = (key(key_type, key_ino), mode(want)) else {
         return TESS_EINVAL;
     };
-    // 0: the file system's current token server (the role can move).
-    let server = if server != 0 {
-        server
-    } else {
-        match n.prepared.iter().find(|p| p.fs_id == fs) {
-            Some(p) => p.token_server,
-            None => return TESS_EINVAL,
-        }
-    };
+    // 0: route automatically to the key's current shard or FSM (§9.7).
+    if server == 0 && !n.prepared.iter().any(|p| p.fs_id == fs) {
+        return TESS_EINVAL;
+    }
     let ranges = if k.is_range() {
         let r = Range64 {
             start: req_start,
@@ -295,14 +290,9 @@ pub unsafe extern "C" fn tess_node_tok_acquire_with(
             }
         }
     }
-    let server = if server != 0 {
-        server
-    } else {
-        match n.prepared.iter().find(|p| p.fs_id == fs) {
-            Some(p) => p.token_server,
-            None => return TESS_EINVAL,
-        }
-    };
+    if server == 0 && !n.prepared.iter().any(|p| p.fs_id == fs) {
+        return TESS_EINVAL;
+    }
     n.svc.tok_acquire_with(cookie, server, fs, k, m, extras);
     0
 }
@@ -373,14 +363,9 @@ pub unsafe extern "C" fn tess_node_plock(
     let (Some(n), Some(fs)) = (unsafe { node(n) }, unsafe { id16(fs_id) }) else {
         return TESS_EINVAL;
     };
-    let Some(server) = n
-        .prepared
-        .iter()
-        .find(|p| p.fs_id == fs)
-        .map(|p| p.token_server)
-    else {
+    if !n.prepared.iter().any(|p| p.fs_id == fs) {
         return TESS_EINVAL;
-    };
+    }
     let (Ok(op), Ok(kind)) = (u8::try_from(op), u8::try_from(kind)) else {
         return TESS_EINVAL;
     };
@@ -398,7 +383,7 @@ pub unsafe extern "C" fn tess_node_plock(
     if req.check().is_err() {
         return TESS_EINVAL;
     }
-    n.svc.plock(cookie, server, fs, req);
+    n.svc.plock(cookie, 0, fs, req);
     0
 }
 
@@ -495,15 +480,10 @@ pub unsafe extern "C" fn tess_node_tok_withdraw(n: *mut tess_node, fs_id: *const
     let (Some(n), Some(fs)) = (unsafe { node(n) }, unsafe { id16(fs_id) }) else {
         return TESS_EINVAL;
     };
-    let Some(server) = n
-        .prepared
-        .iter()
-        .find(|p| p.fs_id == fs)
-        .map(|p| p.token_server)
-    else {
+    if !n.prepared.iter().any(|p| p.fs_id == fs) {
         return TESS_EINVAL;
-    };
-    n.svc.tok_withdraw(server, fs);
+    }
+    n.svc.tok_withdraw(0, fs);
     0
 }
 
@@ -528,18 +508,13 @@ pub unsafe extern "C" fn tess_node_alloc_report(
     }) else {
         return TESS_EINVAL;
     };
-    let Some(server) = n
-        .prepared
-        .iter()
-        .find(|p| p.fs_id == fs)
-        .map(|p| p.token_server)
-    else {
+    if !n.prepared.iter().any(|p| p.fs_id == fs) {
         return TESS_EINVAL;
-    };
+    }
     let Ok(r) = tess_proto::msg::AllocReport::from_slice(b) else {
         return TESS_EINVAL;
     };
-    n.svc.alloc_report(Some(cookie), server, fs, r);
+    n.svc.alloc_report(Some(cookie), 0, fs, r);
     0
 }
 

@@ -339,6 +339,20 @@ pub unsafe extern "C" fn tess_node_free(n: *mut tess_node) {
     }
 }
 
+pub(crate) fn sync_roles(n: &mut tess_node, removed: &[u32]) {
+    let roles: Vec<tess_core::svc::FsRole> = n
+        .prepared
+        .iter()
+        .map(|p| tess_core::svc::FsRole {
+            fs_id: p.fs_id,
+            token_server: p.token_server,
+            managers: p.token_managers.clone(),
+            slot_nodes: p.slot_nodes.clone(),
+        })
+        .collect();
+    n.svc.update_roles(&roles, removed);
+}
+
 /// Install a Wire-encoded [`Membership`] (`SET_MEMBERSHIP`, §14.3).
 ///
 /// # Safety
@@ -366,16 +380,7 @@ pub unsafe extern "C" fn tess_node_set_membership(
                 .filter(|(b, i)| after.iter().all(|(a, j)| a != b || i != j))
                 .map(|(b, _)| *b)
                 .collect();
-            let roles: Vec<tess_core::svc::FsRole> = n
-                .prepared
-                .iter()
-                .map(|p| tess_core::svc::FsRole {
-                    fs_id: p.fs_id,
-                    token_server: p.token_server,
-                    slot_nodes: p.slot_nodes.clone(),
-                })
-                .collect();
-            n.svc.update_roles(&roles, &removed);
+            sync_roles(n, &removed);
             0
         }
         Err(TessErr::StaleEpoch) => TESS_ESTALE,

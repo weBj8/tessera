@@ -267,8 +267,9 @@ enum FsCmd {
         /// (1M to 64M).
         #[arg(long, value_parser = parse_size)]
         max_inodes: Option<u64>,
-        /// Node running the token server (default: the lowest node id).
-        #[arg(long)]
+        /// Node running the file system manager (FSM; default: lowest-id
+        /// manager node, else lowest node id; GPFS `-T` / manager).
+        #[arg(long, visible_alias = "manager")]
         token_server: Option<String>,
         /// Format NSDs whose label still names a file system that is no
         /// longer configured (after `tess fs delete`).
@@ -423,6 +424,13 @@ enum FsCmd {
         #[arg(long)]
         repair: bool,
     },
+    /// Move the file system manager (FSM) role online (GPFS `mmchmgr`,
+    /// feature level 10).
+    SetManager {
+        name: String,
+        /// Target node name or id.
+        node: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -525,6 +533,21 @@ enum NodeCmd {
         /// Make it a quorum node (a config store voter).
         #[arg(long)]
         quorum: bool,
+        /// Make it a manager node (eligible for FSM failover and token
+        /// partition serving, GPFS `--manager`, feature level 10).
+        #[arg(long)]
+        manager: bool,
+    },
+    /// Change node roles online (GPFS `mmchnode`, feature level 10).
+    Set {
+        /// Node name or id.
+        node: String,
+        /// Enable the manager role.
+        #[arg(long, conflicts_with = "no_manager")]
+        manager: bool,
+        /// Disable the manager role.
+        #[arg(long)]
+        no_manager: bool,
     },
     /// Remove a node from the cluster.
     Remove { id: u32 },
@@ -718,7 +741,8 @@ fn run(cli: Cli) -> Res {
                 tesserad::key::install(&cli.state_dir, &tesserad::key::generate()?)?;
             }
             let mut c = ClusterConfig::new(&name, random_id()?);
-            c.add_node(Some(id), &hostname()?, data, true)?;
+            let is_mgr = c.cluster.level >= 10;
+            c.add_node_with_roles(Some(id), &hostname()?, data, true, is_mgr)?;
             let epoch = api.bootstrap(&c)?;
             println!("created cluster {name} id {}, epoch {epoch}", c.cluster.id);
         }
@@ -803,9 +827,27 @@ fn run(cli: Cli) -> Res {
             data,
             id,
             quorum,
+            manager,
         }) => {
-            let (id, c) = api.update(|c| Ok(c.add_node(id, &name, data, quorum)?))?;
+            let (id, c) =
+                api.update(|c| Ok(c.add_node_with_roles(id, &name, data, quorum, manager)?))?;
             println!("added node {id} {name} {data}, epoch {}", c.cluster.epoch);
+        }
+        Cmd::Node(NodeCmd::Set {
+            node,
+            manager,
+            no_manager,
+        }) => {
+            if !manager && !no_manager {
+                return Err("give --manager or --no-manager".into());
+            }
+            let want = manager && !no_manager;
+            let (id, c) = api.update(|c| Ok(c.set_node_manager(&node, want)?))?;
+            println!(
+                "node {id} manager={}, epoch {}",
+                if want { "yes" } else { "no" },
+                c.cluster.epoch
+            );
         }
         Cmd::Node(NodeCmd::Remove { id }) => {
             let (_, c) = api.update(|c| Ok(c.remove_node(id)?))?;
@@ -814,18 +856,19 @@ fn run(cli: Cli) -> Res {
         Cmd::Node(NodeCmd::List) => {
             let c = api.require()?;
             println!(
-                "{:>4}  {:<20} {:<6} {:<5} {:>4}  DATA",
-                "ID", "NAME", "QUORUM", "STATE", "INC"
+                "{:>4}  {:<20} {:<6} {:<5} {:>4}  {:<21} MANAGER",
+                "ID", "NAME", "QUORUM", "STATE", "INC", "DATA"
             );
             for n in &c.nodes {
                 println!(
-                    "{:>4}  {:<20} {:<6} {:<5} {:>4}  {}",
+                    "{:>4}  {:<20} {:<6} {:<5} {:>4}  {:<21} {}",
                     n.id,
                     n.name,
                     if n.quorum { "yes" } else { "" },
                     if n.down { "down" } else { "up" },
                     n.incarnation,
-                    n.data
+                    n.data,
+                    if n.manager { "yes" } else { "" }
                 );
             }
         }
@@ -1105,7 +1148,10 @@ fn run(cli: Cli) -> Res {
                 Some(t) => t,
                 None => c
                     .nodes
-                    .first()
+                    .iter()
+                    .find(|n| !n.down && n.manager)
+                    .or_else(|| c.nodes.iter().find(|n| !n.down && n.quorum))
+                    .or_else(|| c.nodes.first())
                     .map(|n| n.name.clone())
                     .ok_or("the cluster has no nodes")?,
             };
@@ -1860,19 +1906,25 @@ fn run(cli: Cli) -> Res {
             let (_, c) = api.update(|c| Ok(c.remove_fs(&name)?))?;
             println!("deleted file system {name}, epoch {}", c.cluster.epoch);
         }
+        Cmd::Fs(FsCmd::SetManager { name, node }) => {
+            let (mgr, c) = api.update(|c| Ok(c.set_fs_manager(&name, &node)?))?;
+            println!("{name} manager is {mgr}, epoch {}", c.cluster.epoch);
+        }
         Cmd::Fs(FsCmd::List) => {
             let c = api.require()?;
             println!(
-                "{:<16} {:<32} {:>5}  {:<12} DISKS",
-                "NAME", "ID", "SLOTS", "TOKENS"
+                "{:<16} {:<32} {:>5}  {:<12} {:>6}  DISKS",
+                "NAME", "ID", "SLOTS", "TOKENS", "SHARDS"
             );
             for f in &c.filesystems {
+                let shards = c.active_managers_for(f).len().max(1);
                 println!(
-                    "{:<16} {:<32} {:>5}  {:<12} {}",
+                    "{:<16} {:<32} {:>5}  {:<12} {:>6}  {}",
                     f.name,
                     f.id,
                     f.log_slots,
                     f.token_server,
+                    shards,
                     f.disks.join(",")
                 );
             }
@@ -2013,8 +2065,11 @@ fn run(cli: Cli) -> Res {
             }
             for t in &st.ts {
                 println!(
-                    "token server of {}: {}recovering {:?}",
+                    "token server of {}: fsm={} parts={}/64 (0x{:016x}) {}recovering {:?}",
                     hex(&t.fs_id),
+                    if t.fsm { "yes" } else { "no" },
+                    t.partitions.count_ones(),
+                    t.partitions,
                     if t.rebuilding {
                         format!(
                             "rebuilding (reports from {:?}, lost {:?}), ",

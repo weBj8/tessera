@@ -13,7 +13,7 @@ use tess_proto::catalog::Body;
 use tess_proto::msg::{
     TokAcquire, TokGrant, TokRelinquish, TokReq, TokResult, TokRevoke, TokRevokeReply,
 };
-use tess_proto::types::{Epochs, Mode, NodeId, Range64, TessErr, TokenKey};
+use tess_proto::types::{Epochs, Mode, NodeId, PartMask, Range64, TessErr, TokenKey};
 
 /// `FsGlobal` *barrier* key (§16.1, §18.2): every metadata operation of a
 /// shared mount holds it in `Ro` while it runs; a node that takes it in
@@ -312,45 +312,70 @@ pub const NOTHING_HELD: u64 = u64::MAX;
 /// Requests of others a [`Waiter`] turns away at most.
 const WAITER_BUDGET: u32 = 64;
 
-/// Token server state for every file system it serves (one partition per
-/// file system).
+/// Token server state for every file system (and partition subset, §9.7)
+/// served on this node.
 #[derive(Debug, Default)]
 pub struct TokServer {
     fss: BTreeMap<[u8; 16], BTreeMap<TokenKey, KeyState>>,
-    /// Last grant seq per file system: one counter for all keys, so a
-    /// key's seqs keep growing when its state is dropped (no holders
-    /// left) and made again; clients rely on that ([`TokClient::granted`]).
+    /// Subset of partitions + FSM keys served here per file system; absent
+    /// means `PartMask::ALL` (standalone unit tests).
+    served: BTreeMap<[u8; 16], PartMask>,
+    /// Last grant seq per file system: one counter for all keys served here,
+    /// anchored at `(epoch << 40)` on role updates (§9.3) so a key's seqs
+    /// keep growing across empty states and partition moves; clients rely on
+    /// that ([`TokClient::granted`]).
     seqs: BTreeMap<[u8; 16], u64>,
-    /// Failed nodes per file system whose journal is being recovered:
-    /// their tokens stay, and conflicting requests are denied with
+    /// Failed or withdrawn nodes per file system whose journal is being
+    /// recovered: their tokens stay, and conflicting requests are denied with
     /// `Recovering` until [`TokServer::recovered`] (§15.1 step 1).
     recovering: BTreeMap<[u8; 16], alloc::collections::BTreeSet<NodeId>>,
-    /// File systems whose table is being rebuilt after this node took the
-    /// token server role (§15.2): members that still have to report, and
-    /// failed nodes whose tokens are unknown. Every request is denied
-    /// with `Recovering` until both are empty.
+    /// File systems whose newly gained partitions are being rebuilt (§15.2):
+    /// `mask` names the rebuilding partitions (already-held partitions keep
+    /// serving without pause), `pending` members that still have to report,
+    /// and `blind` failed nodes whose journals are not replayed yet.
     rebuilding: BTreeMap<[u8; 16], Rebuild>,
+    /// Per-partition and FSM minimum membership epoch accepted by `acquire_from`
+    /// (`(64 partition epochs, fsm epoch)`), set when a partition is gained.
+    part_epochs: BTreeMap<[u8; 16], (Vec<u64>, u64)>,
+}
+
+/// Bit shift of the membership epoch in epoch-anchored grant sequence numbers (§9.7).
+pub const TOK_EPOCH_SHIFT: u32 = 40;
+
+/// Grant sequence floor for membership/role `epoch`: `(epoch << 40)`.
+#[inline]
+pub fn epoch_seq_floor(epoch: u64) -> u64 {
+    (epoch & 0x00ff_ffff) << TOK_EPOCH_SHIFT
 }
 
 /// State of a token table rebuild (§15.2).
 #[derive(Debug, Default, Clone)]
 pub struct Rebuild {
+    /// Partitions / FSM keys currently rebuilding.
+    pub mask: PartMask,
+    /// Grant sequence floor (`epoch << 40`) of this rebuild: clients reporting
+    /// for `mask` reject late pre-migration grants `<= min_seq`.
+    pub min_seq: u64,
     /// Members that have not reported yet.
     pub pending: alloc::collections::BTreeSet<NodeId>,
-    /// Failed nodes whose tokens nobody can report: the whole file system
-    /// waits until their journals are replayed.
+    /// Failed nodes whose tokens nobody can report: rebuilding partitions
+    /// wait until their journals are replayed.
     pub blind: alloc::collections::BTreeSet<NodeId>,
 }
 
 impl TokServer {
-    /// Start serving `fs` with a table rebuilt from the reports of
+    /// Start serving all of `fs` with a table rebuilt from the reports of
     /// `members` (§15.2). Drops any state from an earlier term.
     pub fn begin_rebuild(&mut self, fs: [u8; 16], members: impl IntoIterator<Item = NodeId>) {
         self.fss.remove(&fs);
         self.recovering.remove(&fs);
+        self.part_epochs.remove(&fs);
+        self.served.insert(fs, PartMask::ALL);
         self.rebuilding.insert(
             fs,
             Rebuild {
+                mask: PartMask::ALL,
+                min_seq: 0,
                 // Inserted one by one: `collect` into a set sorts with a
                 // stack frame too large for the kernel.
                 pending: {
@@ -365,9 +390,105 @@ impl TokServer {
         );
     }
 
-    /// Stop serving `fs` (the role moved elsewhere).
+    /// Incrementally update the partition subset served on this node for
+    /// `fs` at membership/role `epoch` (§9.7, §15.2). Unchanged partitions
+    /// keep their live tables without pause; lost partitions are dropped;
+    /// newly gained partitions enter `rebuilding` and return as `PartMask`.
+    pub fn update_parts(
+        &mut self,
+        fs: [u8; 16],
+        new_mask: PartMask,
+        epoch: u64,
+        members: &[NodeId],
+    ) -> PartMask {
+        let old_mask = self.served.get(&fs).copied().unwrap_or(PartMask::NONE);
+        if new_mask.is_empty() {
+            self.forget_fs(&fs);
+            self.served.insert(fs, PartMask::NONE);
+            return PartMask::NONE;
+        }
+        let lost = old_mask.diff(new_mask);
+        let gained = new_mask.diff(old_mask);
+        self.served.insert(fs, new_mask);
+        let floor = epoch_seq_floor(epoch);
+        if floor > 0 {
+            let last = self.seqs.entry(fs).or_default();
+            if *last < floor {
+                *last = floor;
+            }
+        }
+        if !lost.is_empty() {
+            if let Some(keys) = self.fss.get_mut(&fs) {
+                let mut drop_keys = Vec::new();
+                for k in keys.keys() {
+                    if lost.contains_key(k) {
+                        drop_keys.push(*k);
+                    }
+                }
+                for k in drop_keys {
+                    keys.remove(&k);
+                }
+            }
+            if let Some(pe) = self.part_epochs.get_mut(&fs) {
+                for p in 0..64usize {
+                    if (lost.parts >> p) & 1 != 0
+                        && let Some(slot) = pe.0.get_mut(p)
+                    {
+                        *slot = 0;
+                    }
+                }
+                if lost.fsm {
+                    pe.1 = 0;
+                }
+            }
+            if let Some(rb) = self.rebuilding.get_mut(&fs) {
+                rb.mask = rb.mask.diff(lost);
+                if rb.mask.is_empty() {
+                    self.rebuilding.remove(&fs);
+                }
+            }
+        }
+        if !gained.is_empty() {
+            if epoch > 0 {
+                let pe = self
+                    .part_epochs
+                    .entry(fs)
+                    .or_insert_with(|| (vec![0u64; 64], 0));
+                if pe.0.len() < 64 {
+                    pe.0.resize(64, 0);
+                }
+                for p in 0..64usize {
+                    if (gained.parts >> p) & 1 != 0
+                        && let Some(slot) = pe.0.get_mut(p)
+                    {
+                        *slot = epoch;
+                    }
+                }
+                if gained.fsm {
+                    pe.1 = epoch;
+                }
+            }
+            let rb = self.rebuilding.entry(fs).or_default();
+            rb.mask = rb.mask.union(gained);
+            rb.min_seq = rb.min_seq.max(floor);
+            for &m in members {
+                rb.pending.insert(m);
+            }
+            self.finish_rebuild(fs);
+        }
+        gained
+    }
+
+    /// Partition subset currently served for `fs`.
+    pub fn served_mask(&self, fs: &[u8; 16]) -> PartMask {
+        self.served.get(fs).copied().unwrap_or(PartMask::NONE)
+    }
+
+    /// Stop serving `fs` (all partitions moved elsewhere).
     pub fn forget_fs(&mut self, fs: &[u8; 16]) {
         self.fss.remove(fs);
+        self.served.remove(fs);
+        self.part_epochs.remove(fs);
         self.recovering.remove(fs);
         self.rebuilding.remove(fs);
     }
@@ -402,9 +523,13 @@ impl TokServer {
         {
             return false;
         }
+        let srv_mask = self.served.get(&fs).copied().unwrap_or(PartMask::ALL);
+        let rb_mask = self.rebuilding.get(&fs).map_or(PartMask::ALL, |rb| rb.mask);
         let keys = self.fss.entry(fs).or_default();
         let last = self.seqs.entry(fs).or_default();
-        for t in tokens.iter().filter(|t| supported(t.mode)) {
+        for t in tokens.iter().filter(|t| {
+            supported(t.mode) && srv_mask.contains_key(&t.key) && rb_mask.contains_key(&t.key)
+        }) {
             let st = keys.entry(t.key).or_default();
             *last = (*last).max(t.seq);
             if t.key.is_range() {
@@ -453,12 +578,12 @@ impl TokServer {
         }
     }
 
-    /// Whether any file system is waiting for reports.
-    pub fn reports_pending(&self) -> Vec<([u8; 16], Vec<NodeId>)> {
+    /// File systems waiting for reports, with `(mask, min_seq, pending)`.
+    pub fn reports_pending(&self) -> Vec<([u8; 16], PartMask, u64, Vec<NodeId>)> {
         self.rebuilding
             .iter()
             .filter(|(_, r)| !r.pending.is_empty())
-            .map(|(f, r)| (*f, r.pending.iter().copied().collect()))
+            .map(|(f, r)| (*f, r.mask, r.min_seq, r.pending.iter().copied().collect()))
             .collect()
     }
 
@@ -502,26 +627,46 @@ impl TokServer {
         repliers: Option<&[NodeId]>,
     ) -> TokGrant {
         let repliers = repliers.filter(|r| r.len() == a.revoke_replies.len());
-        if self.rebuilding.contains_key(&fs) {
-            return TokGrant {
-                req_id: a.req_id,
-                results: a
-                    .keys
-                    .iter()
-                    .map(|r| TokResult::Denied {
-                        key: r.key,
-                        err: tess_proto::msg::TokErr::Recovering,
-                    })
-                    .collect(),
-            };
-        }
+        let srv_mask = self.served.get(&fs).copied().unwrap_or(PartMask::ALL);
+        let rb_mask = self
+            .rebuilding
+            .get(&fs)
+            .map_or(PartMask::NONE, |rb| rb.mask);
         // A holder being recovered keeps its entries until its journal is
         // replayed, whatever its revoke replies say (a withdrawn mount
         // has forgotten its tokens, §15.5).
         let rec = self.recovering.get(&fs).cloned().unwrap_or_default();
+        let part_ep = self.part_epochs.get(&fs);
         let keys = self.fss.entry(fs).or_default();
         let mut results = Vec::new();
         for (idx, r) in a.keys.iter().enumerate() {
+            if !srv_mask.contains_key(&r.key) {
+                results.push(TokResult::Denied {
+                    key: r.key,
+                    err: tess_proto::msg::TokErr::StaleEpoch,
+                });
+                continue;
+            }
+            if let Some((pe, fe)) = part_ep {
+                let min_ep = match tess_proto::types::key_partition(&r.key) {
+                    Some(p) => pe.get(p as usize).copied().unwrap_or(0),
+                    None => *fe,
+                };
+                if min_ep != 0 && a.epochs.mem != 0 && a.epochs.mem < min_ep {
+                    results.push(TokResult::Denied {
+                        key: r.key,
+                        err: tess_proto::msg::TokErr::StaleEpoch,
+                    });
+                    continue;
+                }
+            }
+            if rb_mask.contains_key(&r.key) {
+                results.push(TokResult::Denied {
+                    key: r.key,
+                    err: tess_proto::msg::TokErr::Recovering,
+                });
+                continue;
+            }
             let st = keys.entry(r.key).or_default();
             // Apply the holders' revoke replies collected by the requester.
             // A reply counts if it names the grant the holder has, or if
@@ -846,6 +991,21 @@ impl TokServer {
         true
     }
 
+    /// Whether `node` holds any token in `fs` on this shard.
+    pub fn holds_any(&self, fs: &[u8; 16], node: NodeId) -> bool {
+        self.fss.get(fs).is_some_and(|keys| {
+            keys.values()
+                .any(|st| st.holders.iter().any(|h| h.node == node))
+        })
+    }
+
+    /// Put `node` into recovery in `fs` on this shard (§15.1, §15.5), even
+    /// if it currently holds no keys here (so a rejoined or withdrawn `node`
+    /// waits until its journal is replayed). Returns `true` if newly added.
+    pub fn freeze_recovery(&mut self, fs: [u8; 16], node: NodeId) -> bool {
+        self.recovering.entry(fs).or_default().insert(node)
+    }
+
     /// State of every file system served here (status).
     pub fn status(&self) -> Vec<tess_proto::ctl::TsStatus> {
         // One by one (collecting into a set sorts on the stack: kernel
@@ -854,6 +1014,7 @@ impl TokServer {
         for k in self
             .fss
             .keys()
+            .chain(self.served.keys())
             .chain(self.rebuilding.keys())
             .chain(self.recovering.keys())
         {
@@ -862,12 +1023,15 @@ impl TokServer {
         let mut out = Vec::new();
         for fs in fss {
             let rb = self.rebuilding.get(&fs);
+            let mask = self.served.get(&fs).copied().unwrap_or(PartMask::ALL);
             let mut st = tess_proto::ctl::TsStatus {
                 fs_id: fs,
                 rebuilding: rb.is_some(),
                 pending: Vec::new(),
                 blind: Vec::new(),
                 recovering: Vec::new(),
+                partitions: mask.parts,
+                fsm: mask.fsm,
             };
             if let Some(r) = rb {
                 for n in &r.pending {
@@ -1084,8 +1248,13 @@ pub struct TokClient {
     /// `given_up` by stamp of the last give-up (the oldest first).
     given_up_order: BTreeMap<u64, TokenKey>,
     given_up_stamp: u64,
-    /// The report being sent in pages ([`TokClient::report_page`]).
-    report_snap: Vec<tess_proto::msg::HeldToken>,
+    /// Per-requester report snapshots being sent in pages ([`TokClient::report_page_for`]).
+    report_snaps: BTreeMap<NodeId, Vec<tess_proto::msg::HeldToken>>,
+    /// Per-partition and FSM grant sequence floors (`epoch << 40`) established
+    /// when answering a new shard's `TokReport`: late pre-migration grants at or
+    /// below the floor were not in the report and are refused (§9.7, §15.2).
+    min_seq_part: Vec<u64>,
+    min_seq_fsm: u64,
 }
 
 /// Given-up grants remembered by [`TokClient`].
@@ -1265,6 +1434,12 @@ impl TokClient {
         now_ms: u64,
     ) -> Option<Range64> {
         let mut added = None;
+        let floor = self.min_seq_of(&key);
+        if floor != 0 && seq <= floor {
+            // Pre-migration grant that arrived after this node reported its
+            // holdings to the new shard/FSM.
+            return None;
+        }
         let contended = held_on_contention(&key)
             && (self.given_up.contains_key(&key) || self.toks.get(&key).is_some_and(|h| h.revoked));
         if let Some(&(g, _)) = self.given_up.get(&key) {
@@ -1458,11 +1633,74 @@ impl TokClient {
             .collect()
     }
 
+    fn min_seq_of(&self, key: &TokenKey) -> u64 {
+        match tess_proto::types::key_partition(key) {
+            Some(p) => self.min_seq_part.get(p as usize).copied().unwrap_or(0),
+            None => self.min_seq_fsm,
+        }
+    }
+
     /// A new token server rebuilds its table from this node's report:
     /// its seqs are not comparable with the old server's.
     pub fn new_server(&mut self) {
         self.given_up.clear();
         self.given_up_order.clear();
+    }
+
+    /// Scoped [`TokClient::new_server`] for only the partitions in `mask` (§15.2):
+    /// unchanged partitions keep their `given_up` history intact.
+    pub fn new_server_mask(&mut self, mask: PartMask) {
+        if mask == PartMask::ALL {
+            self.new_server();
+            return;
+        }
+        if mask.is_empty() {
+            return;
+        }
+        let mut drop_keys = Vec::new();
+        for k in self.given_up.keys() {
+            if mask.contains_key(k) {
+                drop_keys.push(*k);
+            }
+        }
+        for k in drop_keys {
+            self.forget_given_up(&k);
+        }
+    }
+
+    /// Scoped [`TokClient::new_server_mask`] recording the new shard's sequence
+    /// floor `min_seq` (`epoch << 40`): refuses any late pre-migration grant
+    /// `<= min_seq` that was not already held when this report snapshot ran.
+    pub fn new_server_mask_seq(&mut self, mask: PartMask, min_seq: u64) {
+        if min_seq == 0 {
+            self.new_server_mask(mask);
+            return;
+        }
+        if mask.is_empty() {
+            return;
+        }
+        if self.min_seq_part.len() < 64 {
+            self.min_seq_part.resize(64, 0);
+        }
+        for p in 0..64usize {
+            if (mask.parts >> p) & 1 != 0
+                && let Some(slot) = self.min_seq_part.get_mut(p)
+            {
+                *slot = (*slot).max(min_seq);
+            }
+        }
+        if mask.fsm {
+            self.min_seq_fsm = self.min_seq_fsm.max(min_seq);
+        }
+        let mut drop_keys = Vec::new();
+        for (k, &(g, _)) in &self.given_up {
+            if mask.contains_key(k) && g <= min_seq {
+                drop_keys.push(*k);
+            }
+        }
+        for k in drop_keys {
+            self.forget_given_up(&k);
+        }
     }
 
     /// Finish a revoke keeping `kept`; returns the reply for the server.
@@ -1585,24 +1823,53 @@ impl TokClient {
     /// a node can hold more tokens than one carries). The cursor of the
     /// next page, if any.
     pub fn report_page(&mut self, cursor: u64) -> (Vec<tess_proto::msg::HeldToken>, Option<u64>) {
+        self.report_page_for(0, PartMask::ALL, 0, cursor)
+    }
+
+    /// Scoped [`TokClient::report_page`] for requester `from` covering `mask`
+    /// with sequence floor `min_seq` (§9.7, §15.2): concurrent report streams
+    /// from several token manager shards keep independent snapshots.
+    pub fn report_page_for(
+        &mut self,
+        from: NodeId,
+        mask: PartMask,
+        min_seq: u64,
+        cursor: u64,
+    ) -> (Vec<tess_proto::msg::HeldToken>, Option<u64>) {
         if cursor == 0 {
-            self.new_server();
-            self.report_snap = self.report();
+            self.new_server_mask_seq(mask, min_seq);
+            let snap = self.report_for(mask);
+            self.report_snaps.insert(from, snap);
         }
-        let from = (cursor as usize).min(self.report_snap.len());
-        let to = (from + REPORT_PAGE).min(self.report_snap.len());
-        let page = self.report_snap.get(from..to).unwrap_or_default().to_vec();
-        if to < self.report_snap.len() {
-            (page, Some(to as u64))
+        let Some(snap) = self.report_snaps.get(&from) else {
+            return (Vec::new(), None);
+        };
+        let start = (cursor as usize).min(snap.len());
+        let end = (start + REPORT_PAGE).min(snap.len());
+        let page = snap.get(start..end).unwrap_or_default().to_vec();
+        if end < snap.len() {
+            (page, Some(end as u64))
         } else {
-            self.report_snap = Vec::new();
+            self.report_snaps.remove(&from);
             (page, None)
         }
     }
 
     pub fn report(&self) -> Vec<tess_proto::msg::HeldToken> {
+        self.report_for(PartMask::ALL)
+    }
+
+    /// Held tokens matching `mask` (§9.7, §15.2).
+    pub fn report_for(&self, mask: PartMask) -> Vec<tess_proto::msg::HeldToken> {
+        if mask.is_empty() {
+            return Vec::new();
+        }
         let mut out = Vec::new();
-        for (k, h) in self.toks.iter().filter(|(_, h)| h.mode != Mode::Nl) {
+        for (k, h) in self
+            .toks
+            .iter()
+            .filter(|(k, h)| h.mode != Mode::Nl && mask.contains_key(k))
+        {
             if !k.is_range() {
                 out.push(tess_proto::msg::HeldToken {
                     key: *k,

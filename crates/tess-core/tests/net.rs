@@ -475,6 +475,7 @@ mod svc {
                     &[FsRole {
                         fs_id: FS,
                         token_server: 1,
+                        managers: Vec::new(),
                         slot_nodes: vec![1, 2, 3],
                     }],
                     &[],
@@ -562,9 +563,11 @@ mod svc {
                             Out::Report {
                                 from, xid, cursor, ..
                             } => {
-                                let (held, next) = self.toks[n].report_page(cursor);
+                                let (mask, min_seq) = self.net.nodes[n].take_report_mask(from, xid);
+                                let (held, next) =
+                                    self.toks[n].report_page_for(from, mask, min_seq, cursor);
                                 let locks = if cursor == 0 {
-                                    self.plocks[n].of_node(0)
+                                    self.plocks[n].of_node_mask(0, mask)
                                 } else {
                                     Vec::new()
                                 };
@@ -922,6 +925,7 @@ mod svc {
                 &[FsRole {
                     fs_id: FS,
                     token_server: 2,
+                    managers: Vec::new(),
                     slot_nodes: vec![1, 2, 3],
                 }],
                 &[],
@@ -1075,6 +1079,7 @@ mod svc {
                 &[FsRole {
                     fs_id: FS,
                     token_server: 2,
+                    managers: Vec::new(),
                     slot_nodes: vec![1, 2, 3],
                 }],
                 &[1],
@@ -1224,6 +1229,7 @@ mod svc {
                 &[FsRole {
                     fs_id: FS,
                     token_server: 2,
+                    managers: Vec::new(),
                     slot_nodes: vec![1, 2, 3],
                 }],
                 &[1],
@@ -1333,6 +1339,341 @@ mod svc {
         let (s2, held_for_1) = c.alloc_report_ext(1, &[], false);
         assert_eq!(s2.disks[0].regions, vec![3, 20]);
         assert_eq!(held_for_1, vec![(0, 0)]);
+    }
+
+    impl Cluster {
+        fn new_sharded(token_server: NodeId, managers: Vec<NodeId>) -> Self {
+            let mut net = Net::new(3, 100);
+            net.install(3, 1);
+            assert!(net.all_up());
+            let role = FsRole {
+                fs_id: FS,
+                token_server,
+                managers,
+                slot_nodes: vec![1, 2, 3],
+            };
+            for i in 0..3 {
+                net.nodes[i].update_roles(core::slice::from_ref(&role), &[]);
+            }
+            let mut c = Self {
+                net,
+                disk: vec![0; 64 * 1024],
+                toks: (0..3).map(|_| TokClient::new()).collect(),
+                recover: Vec::new(),
+                plocks: (0..3)
+                    .map(|_| tess_core::plock::PlockTable::new())
+                    .collect(),
+                deaf: [false; 3],
+                unanswered: Vec::new(),
+            };
+            assert!(c.settle(0).is_empty());
+            c
+        }
+
+        fn acquire_auto(&mut self, i: usize, key: TokenKey, mode: Mode) -> Mode {
+            self.net.nodes[i].tok_acquire(7, 0, FS, key, mode);
+            let out = self.settle(i);
+            match out.as_slice() {
+                [
+                    Out::TokDone {
+                        cookie: 7,
+                        status: TessErr::Ok,
+                        mode,
+                        seq,
+                        ..
+                    },
+                ] => {
+                    self.toks[i].granted(key, *mode, *seq);
+                    *mode
+                }
+                o => panic!("{o:?}"),
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn plock_auto(
+            &mut self,
+            i: usize,
+            ino: u64,
+            op: u8,
+            owner: u64,
+            kind: u8,
+            start: u64,
+            end: u64,
+        ) -> TessErr {
+            use tess_proto::msg::{Plock, PlockReq, plock};
+            let lock = Plock {
+                ino,
+                owner,
+                pid: 1000 + i as u32,
+                start,
+                end,
+                kind,
+            };
+            self.net.nodes[i].plock(
+                5,
+                0,
+                FS,
+                PlockReq {
+                    op,
+                    lock: lock.clone(),
+                },
+            );
+            let out = self.settle(i);
+            let [
+                Out::NsdDone {
+                    cookie: 5, status, ..
+                },
+            ] = out.as_slice()
+            else {
+                panic!("{out:?}");
+            };
+            if *status == TessErr::Ok && op == plock::SET {
+                self.plocks[i].apply(0, &lock);
+            }
+            *status
+        }
+    }
+
+    /// Find an inode whose partition routes to `want_mgr` under `mgrs`.
+    fn ino_on_mgr(mgrs: &[NodeId], want_mgr: NodeId) -> u64 {
+        (1..100_000u64)
+            .map(|s| s * 32 + 4)
+            .find(|&ino| tess_proto::types::route_ino(&FS, 1, mgrs, ino) == want_mgr)
+            .expect("inode on target shard")
+    }
+
+    #[test]
+    fn sharded_managers_route_tokens_and_plocks() {
+        use tess_proto::msg::plock::{READ, SET, WRITE};
+        let mut c = Cluster::new_sharded(1, vec![1, 2, 3]);
+
+        // All 3 managers serve disjoint non-empty partition subsets summing to 64;
+        // only node 1 serves the FSM role.
+        let mut union = 0u64;
+        for idx in 0..3 {
+            let st = c.net.nodes[idx].status();
+            assert_eq!(st.ts.len(), 1);
+            let ts = &st.ts[0];
+            assert!(!ts.rebuilding);
+            assert!(ts.partitions != 0);
+            assert_eq!(ts.fsm, idx == 0);
+            assert_eq!(union & ts.partitions, 0);
+            union |= ts.partitions;
+        }
+        assert_eq!(union, u64::MAX);
+
+        // Acquire tokens routed to each of the 3 shards and FSM keys on node 1.
+        let ino1 = ino_on_mgr(&[1, 2, 3], 1);
+        let ino2 = ino_on_mgr(&[1, 2, 3], 2);
+        let ino3 = ino_on_mgr(&[1, 2, 3], 3);
+        for ino in [ino1, ino2, ino3] {
+            let k = TokenKey::InodeObj { ino };
+            assert_eq!(c.acquire_auto(0, k, Mode::Xw), Mode::Xw);
+            assert_eq!(c.acquire_auto(2, k, Mode::Ro), Mode::Ro);
+            assert_eq!(c.toks[0].mode(&k), Mode::Ro);
+            assert_eq!(c.acquire_auto(1, k, Mode::Xw), Mode::Xw);
+            assert_eq!(c.toks[0].mode(&k), Mode::Nl);
+            assert_eq!(c.toks[2].mode(&k), Mode::Nl);
+        }
+        assert_eq!(
+            c.acquire_auto(2, TokenKey::FsGlobal { what: 0 }, Mode::Xw),
+            Mode::Xw
+        );
+        assert!(
+            c.net.nodes[0]
+                .ts_held_by(&FS, 3)
+                .contains(&(TokenKey::FsGlobal { what: 0 }, Mode::Xw))
+        );
+
+        // POSIX byte-range locks route by inode to their shard.
+        assert_eq!(c.plock_auto(0, ino2, SET, 1, WRITE, 0, 99), TessErr::Ok);
+        assert_eq!(c.plock_auto(2, ino2, SET, 1, READ, 50, 50), TessErr::Busy);
+        assert_eq!(c.plock_auto(1, ino3, SET, 1, WRITE, 0, 99), TessErr::Ok);
+        assert_eq!(c.plock_auto(0, ino3, SET, 1, WRITE, 10, 20), TessErr::Busy);
+
+        // Bucketed relinquish with server=0 clears tokens across all 3 shards.
+        for idx in 0..3 {
+            let r = c.toks[idx].take_all();
+            c.net.nodes[idx].tok_relinquish(0, FS, r);
+            assert!(c.settle(idx).is_empty());
+        }
+        for idx in 0..3 {
+            for n in 1..=3 {
+                assert!(c.net.nodes[idx].ts_held_by(&FS, n).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn manager_failure_rebuilds_only_lost_partitions_and_recovers_via_fsm() {
+        use tess_proto::msg::plock::{SET, WRITE};
+        let mut c = Cluster::new_sharded(1, vec![1, 2, 3]);
+        // Under HRW, a partition owned by shard 2 in [1, 2, 3] is still owned
+        // by shard 2 in [1, 2].
+        let ino_stay = ino_on_mgr(&[1, 2, 3], 2);
+        let ino_move = ino_on_mgr(&[1, 2, 3], 3);
+        let k_stay = TokenKey::InodeObj { ino: ino_stay };
+        let k_xw_2 = TokenKey::Range { ino: ino_stay };
+        let k_move = TokenKey::InodeObj { ino: ino_move };
+
+        assert_eq!(c.acquire_auto(1, k_stay, Mode::Ro), Mode::Ro);
+        assert_eq!(c.acquire_auto(2, k_xw_2, Mode::Xw), Mode::Xw);
+        assert_eq!(c.acquire_auto(1, k_move, Mode::Xw), Mode::Xw);
+        assert_eq!(c.plock_auto(2, ino_stay, SET, 9, WRITE, 0, 63), TessErr::Ok);
+
+        // Shard 3 crashes; managers shrink to [1, 2], FSM remains 1.
+        c.net.nodes[2].node_mut().shutdown();
+        c.net.dead[2] = true;
+        c.settle(0);
+        let now = c.net.now;
+        let role = FsRole {
+            fs_id: FS,
+            token_server: 1,
+            managers: vec![1, 2],
+            slot_nodes: vec![1, 2, 3],
+        };
+        for i in 0..2 {
+            let mut v = view(3, 2, i as u32 + 1);
+            v.members.retain(|m| m.node != 3);
+            c.net.nodes[i].set_membership(v, now).unwrap();
+            c.net.nodes[i].update_roles(core::slice::from_ref(&role), &[3]);
+        }
+
+        // Before reports even finish, shard 2's unchanged partition is NOT
+        // rebuilding: only the partitions gained from shard 3 rebuild!
+        assert_eq!(c.acquire_auto(0, k_stay, Mode::Xw), Mode::Xw);
+        assert_eq!(c.toks[1].mode(&k_stay), Mode::Nl);
+
+        // Gained partition from shard 3 refuses with Recovering until node 3's
+        // journal is replayed; ONLY FSM node 1 emits Out::Recover for node 3,
+        // and it gathered node 3's XW Range inodes from shard 2 (§12.4a).
+        c.net.nodes[0].tok_acquire(19, 0, FS, k_move, Mode::Ro);
+        let out = c.settle(0);
+        assert!(matches!(
+            out.as_slice(),
+            [Out::TokDone {
+                cookie: 19,
+                status: TessErr::Recovering,
+                ..
+            }]
+        ));
+        assert_eq!(c.recover, vec![(0, 3)]);
+        assert!(c.net.nodes[0].recover_xw_files(&FS, 3).contains(&ino_stay));
+
+        // Node 3's tokens and plocks on shard 2 stay frozen until FSM finishes recovery.
+        assert_eq!(
+            c.plock_auto(0, ino_stay, SET, 1, WRITE, 0, 10),
+            TessErr::Busy
+        );
+
+        // FSM finishes journal replay -> broadcasts TokRecovered to shard 2.
+        c.net.nodes[0].recovered(FS, 3);
+        assert!(c.settle(0).is_empty());
+        assert_eq!(c.acquire_auto(0, k_move, Mode::Ro), Mode::Ro);
+        assert_eq!(c.toks[1].mode(&k_move), Mode::Ro);
+        assert_eq!(c.acquire_auto(0, k_xw_2, Mode::Xw), Mode::Xw);
+        assert_eq!(c.plock_auto(0, ino_stay, SET, 1, WRITE, 0, 10), TessErr::Ok);
+    }
+
+    #[test]
+    fn sharded_withdraw_freezes_all_shards_before_ack() {
+        let mut c = Cluster::new_sharded(1, vec![1, 2, 3]);
+        let ino2 = ino_on_mgr(&[1, 2, 3], 2);
+        let k_xw = TokenKey::Range { ino: ino2 };
+        // Node 3 holds a Range XW token ONLY on shard 2 (zero tokens on FSM 1).
+        assert_eq!(c.acquire_auto(2, k_xw, Mode::Xw), Mode::Xw);
+        assert!(c.net.nodes[0].ts_held_by(&FS, 3).is_empty());
+
+        // Node 3's mount withdraws and sends TokWithdraw to FSM (server=0).
+        c.toks[2] = TokClient::new();
+        c.net.nodes[2].tok_withdraw(0, FS);
+        assert!(c.settle(2).is_empty());
+        assert!(c.net.nodes[2].withdraw_acked(&FS));
+        assert_eq!(c.recover, vec![(0, 3)]);
+        assert!(c.net.nodes[0].recover_xw_files(&FS, 3).contains(&ino2));
+
+        // Shard 2 keeps node 3's token frozen in Recovering until FSM replays journal.
+        c.net.nodes[1].tok_acquire(21, 0, FS, k_xw, Mode::Xw);
+        let out = c.settle(1);
+        assert!(matches!(
+            out.as_slice(),
+            [Out::TokDone {
+                cookie: 21,
+                status: TessErr::Recovering,
+                ..
+            }]
+        ));
+
+        c.net.nodes[0].recovered(FS, 3);
+        assert!(c.settle(0).is_empty());
+        assert_eq!(c.acquire_auto(1, k_xw, Mode::Xw), Mode::Xw);
+
+        // Unmounted and holding nothing on any shard: acked without another Recover.
+        c.net.nodes[2].withdraw_forget(&FS);
+        c.net.nodes[2].tok_withdraw(0, FS);
+        assert!(c.settle(2).is_empty());
+        assert!(c.net.nodes[2].withdraw_acked(&FS));
+        assert_eq!(c.recover, vec![(0, 3)]);
+    }
+
+    #[test]
+    fn online_fsm_switch_keeps_token_shards_live() {
+        let mut c = Cluster::new_sharded(1, vec![1, 2, 3]);
+        let ino3 = ino_on_mgr(&[1, 2, 3], 3);
+        assert_eq!(
+            c.acquire_auto(0, TokenKey::InodeObj { ino: ino3 }, Mode::Xw),
+            Mode::Xw
+        );
+        assert_eq!(
+            c.acquire_auto(2, TokenKey::FsGlobal { what: 0 }, Mode::Ro),
+            Mode::Ro
+        );
+
+        // Move FSM from node 1 to node 2 while keeping managers = [1, 2, 3].
+        let now = c.net.now;
+        let role = FsRole {
+            fs_id: FS,
+            token_server: 2,
+            managers: vec![1, 2, 3],
+            slot_nodes: vec![1, 2, 3],
+        };
+        for i in 0..3 {
+            c.net.nodes[i]
+                .set_membership(view(3, 2, i as u32 + 1), now)
+                .unwrap();
+            c.net.nodes[i].update_roles(core::slice::from_ref(&role), &[]);
+        }
+        assert!(c.settle(1).is_empty());
+        assert!(!c.net.nodes[0].status().ts[0].fsm);
+        assert!(c.net.nodes[1].status().ts[0].fsm);
+        assert!(!c.net.nodes[2].status().ts[0].fsm);
+
+        // Rebuilt FSM on node 2 knows node 3's FsGlobal RO and revokes it for XW;
+        // AllocReport with server=0 reaches node 2.
+        assert_eq!(
+            c.acquire_auto(0, TokenKey::FsGlobal { what: 0 }, Mode::Xw),
+            Mode::Xw
+        );
+        assert_eq!(c.toks[2].mode(&TokenKey::FsGlobal { what: 0 }), Mode::Nl);
+        let r = tess_proto::msg::AllocReport {
+            n_regions: 1,
+            n_ino_regions: 1,
+            disks: vec![],
+            segs: vec![],
+            inos: vec![(0, 2)],
+            seed: true,
+        };
+        c.net.nodes[2].alloc_report(Some(31), 0, FS, r);
+        let out = c.settle(2);
+        assert!(matches!(
+            out.as_slice(),
+            [Out::NsdDone {
+                cookie: 31,
+                status: TessErr::Ok,
+                ..
+            }]
+        ));
     }
 
     #[test]

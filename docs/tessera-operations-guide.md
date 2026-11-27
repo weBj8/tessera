@@ -134,12 +134,17 @@ member:
 # on node2
 tess cluster join-key <KEY>
 # on any member
-tess node add node2 --data 10.0.0.2 --quorum  # --id N, default the smallest free id
+tess node add node2 --data 10.0.0.2 --quorum --manager  # --id N, default the smallest free id
+tess node set node2 --no-manager                        # change manager role online (mmchnode)
 ```
 
 The name is the node's host name: `tesserad` on that host finds itself in
 the configuration by it. A quorum node is promoted to voter once it has
-caught up; leave out `--quorum` for nodes that only mount. Check:
+caught up; `--manager` (GPFS `mmchnode --manager`, feature level 10,
+independent of `--quorum`) adds the node to the pool serving the 64
+distributed token partitions of each file system and eligible for file
+system manager failover. Leave both out for pure client nodes that only
+mount. Check:
 
 ```sh
 tess cluster status     # Raft role, term, leader and voters, e.g. voters [1, 2, 3]
@@ -190,8 +195,10 @@ tess fs list
   capacity (at least 1,048,576; up to 268,435,456 automatically). Raise an
   existing file system's limit online with `tess fs set-max-inodes fs1 64M`
   (GPFS `mmchfs --inode-limit`).
-- `--token-server NODE`: where the token server runs (default the lowest
-  node id).
+- `--token-server NODE` (alias `--manager NODE`): where the file system
+  manager runs (default the lowest manager or node id). Move it online
+  without unmounting with `tess fs set-manager fs1 node2` (GPFS `mmchmgr`);
+  failover is sticky, as in GPFS.
 - Pools: see section 7.
 - `--force` formats NSDs whose label still names a deleted file system.
 - `--size 1G` uses only the first 1 GiB of each disk (small test file systems).

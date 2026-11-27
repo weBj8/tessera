@@ -484,6 +484,9 @@ pub unsafe extern "C" fn tess_node_mount_prepare(
     };
     n.prepared.retain(|x| x.fs_name != p.fs_name);
     n.prepared.push(p);
+    if n.svc.node().local().is_some() {
+        crate::sync_roles(n, &[]);
+    }
     0
 }
 
@@ -542,8 +545,10 @@ pub unsafe extern "C" fn tess_fs_prepare_changed(
         x.set_tiering_allowed(p.tiering);
         x.set_file_heat(p.file_heat_period_mins, p.file_heat_loss_pct);
     }
-    // Slot owners: a node given a slot since (§14.1) is recovered, and
-    // its files' inodes are made, as the owner of that slot.
+    // Slot owners and manager roles (§9.7, §14.1): a node given a slot since
+    // is recovered, and its files' inodes are made, as the owner of that slot.
+    f.prep.token_server = p.token_server;
+    f.prep.token_managers = p.token_managers.clone();
     f.prep.slot_nodes = p.slot_nodes.clone();
     push_down(f);
     if p.policy == f.prep.policy {
@@ -811,17 +816,10 @@ pub unsafe extern "C" fn tess_fs_open_recovery(
     p.slot = slot as u16;
     let n_disks = p.n_disks() as usize;
     // Files whose copies its writes may have left different (§12.4a):
-    // those whose range token it held in XW in this node's table (the
-    // recovering node is their token server; nobody gets them until the
-    // recovery is done). A file it gave up had its writes finished first.
-    let mut recover_files = alloc::collections::BTreeSet::new();
-    for (k, m) in n.svc.ts_held_by(&id, failed) {
-        if let tess_proto::types::TokenKey::Range { ino } = k
-            && m == tess_proto::types::Mode::Xw
-        {
-            recover_files.insert(ino);
-        }
-    }
+    // those whose range token it held in XW across all token manager shards
+    // (nobody gets them until the recovery is done). A file it gave up had
+    // its writes finished first.
+    let recover_files = n.svc.recover_xw_files(&id, failed);
     Box::into_raw(Box::new(tess_fs {
         fs: None,
         prep: p,
@@ -4124,10 +4122,11 @@ pub unsafe extern "C" fn tess_fs_tok_report(
     let (Some(f), Some(n)) = (unsafe { fs(f) }, unsafe { node(n) }) else {
         return;
     };
-    let (page, next) = f.tok.report_page(cursor);
-    // POSIX locks with the first page.
+    let (mask, min_seq) = n.svc.take_report_mask(from, xid);
+    let (page, next) = f.tok.report_page_for(from, mask, min_seq, cursor);
+    // POSIX locks of the requested partitions with the first page.
     let plocks = if cursor == 0 {
-        f.plocks.of_node(0)
+        f.plocks.of_node_mask(0, mask)
     } else {
         Vec::new()
     };
@@ -4180,6 +4179,7 @@ pub unsafe extern "C" fn tess_fs_plock_held(
 pub unsafe extern "C" fn tess_node_tok_report_none(n: *mut tess_node, from: u32, xid: u64) {
     // SAFETY: caller contract.
     if let Some(n) = unsafe { node(n) } {
+        let _ = n.svc.take_report_mask(from, xid);
         n.svc
             .tok_report_reply(from, xid, Vec::new(), None, Vec::new());
     }
@@ -4759,12 +4759,7 @@ pub unsafe extern "C" fn tess_fs_tok_release_all(f: *mut tess_fs, n: *mut tess_n
         return;
     };
     let r = f.tok.take_all();
-    let ts = n
-        .prepared
-        .iter()
-        .find(|p| p.fs_id == f.prep.fs_id)
-        .map_or(f.prep.token_server, |p| p.token_server);
-    n.svc.tok_relinquish(ts, f.prep.fs_id, r);
+    n.svc.tok_relinquish(0, f.prep.fs_id, r);
 }
 
 /// A directory metanode unlinked inode `ino` for the node that frees it:
@@ -4812,13 +4807,8 @@ pub unsafe extern "C" fn tess_fs_tok_shed(
         .collect();
     let went = u32::try_from(keys.len()).unwrap_or(u32::MAX);
     if !keys.is_empty() {
-        let ts = n
-            .prepared
-            .iter()
-            .find(|p| p.fs_id == f.prep.fs_id)
-            .map_or(f.prep.token_server, |p| p.token_server);
         n.svc
-            .tok_relinquish(ts, f.prep.fs_id, tess_proto::msg::TokRelinquish { keys });
+            .tok_relinquish(0, f.prep.fs_id, tess_proto::msg::TokRelinquish { keys });
     }
     went
 }
@@ -4857,13 +4847,8 @@ pub unsafe extern "C" fn tess_fs_tok_give_rec(
     if view.is_some() || !f.tok.can_shed(&k, idle) || !x.drop_key(k) || !f.tok.shed(&k, idle) {
         return u64::MAX;
     }
-    let ts = n
-        .prepared
-        .iter()
-        .find(|p| p.fs_id == f.prep.fs_id)
-        .map_or(f.prep.token_server, |p| p.token_server);
     n.svc.tok_relinquish(
-        ts,
+        0,
         f.prep.fs_id,
         tess_proto::msg::TokRelinquish {
             keys: alloc::vec![(k, Mode::Nl, Range64::FULL)],
