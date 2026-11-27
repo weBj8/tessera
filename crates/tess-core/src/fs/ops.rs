@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 use tess_format::block::BlockType;
 use tess_format::desc::DiskEntry;
-use tess_format::desc::{DESC_BLOCK_SIZE, FsDescriptor, ReplicaSlots, choose_descriptor_on};
+use tess_format::desc::{DESC_BLOCK_SIZE, FsDescriptor};
 use tess_format::dir::ftype;
 use tess_format::inode::{self, DiskInode, Ts, mode};
 use tess_format::systab::{JournalSlot, SlotState, decode_table, encode_table};
@@ -258,8 +258,8 @@ pub struct Fs {
     stage: Stage,
     geo: Option<Geometry>,
     desc: Option<Box<FsDescriptor>>,
-    pub(super) cache: Cache,
-    pub(super) alloc: AllocState,
+    pub(super) cache: alloc::boxed::Box<Cache>,
+    pub(super) alloc: alloc::boxed::Box<AllocState>,
     jnl: Option<Journal>,
     /// Lazy commits (§8.6): [`Fs::set_lazy_home`].
     lazy_home: bool,
@@ -335,7 +335,8 @@ pub struct Fs {
     ro_on_error: bool,
     /// Shut down (`FS_IOC_SHUTDOWN`): everything fails.
     shut: bool,
-    locks: super::Locks,
+    /// Boxed: keeps `Fs` well below the 2048-byte kernel stack frame limit.
+    locks: alloc::boxed::Box<super::Locks>,
     /// Recovery handle (§8.4): replay another node's log slot, nothing
     /// else.
     recover: bool,
@@ -433,6 +434,30 @@ pub(super) fn attr(ino: u64, d: &DiskInode, geo: &Geometry) -> Attr {
     }
 }
 
+/// Keep `Fs` well under the 2048-byte kernel stack frame limit (`open_core`).
+const _: () = assert!(core::mem::size_of::<Fs>() <= 1280);
+
+type DescReplica = (u32, [Option<Box<FsDescriptor>>; 2]);
+
+#[inline(never)]
+fn decode_desc_box(b: &[u8], fs_id: &[u8; 16]) -> Option<Box<FsDescriptor>> {
+    let mut d = Box::new(FsDescriptor::EMPTY);
+    d.decode_block_into(b).ok()?;
+    (d.fs_id == *fs_id).then_some(d)
+}
+
+#[inline(never)]
+fn choose_boxed_descriptor(replicas: &[DescReplica]) -> Result<Box<FsDescriptor>, FsError> {
+    let refs: Vec<(u32, [Option<&FsDescriptor>; 2])> = replicas
+        .iter()
+        .map(|(d, r)| (*d, [r[0].as_deref(), r[1].as_deref()]))
+        .collect();
+    let best = tess_format::desc::choose_descriptor_refs(&refs).map_err(FsError::from)?;
+    let mut out = Box::new(FsDescriptor::EMPTY);
+    (*out).clone_from(best);
+    Ok(out)
+}
+
 /// Units remembered by [`Fs::free_inode`] for [`Fs::shed_ready`] at most
 /// (a 16-byte key each).
 const SHED_MAX: usize = 65536;
@@ -459,8 +484,8 @@ impl Fs {
             stage: Stage::Descriptor,
             geo: None,
             desc: None,
-            cache: Cache::new(cache_bytes),
-            alloc: AllocState::default(),
+            cache: alloc::boxed::Box::new(Cache::new(cache_bytes)),
+            alloc: alloc::boxed::Box::default(),
             jnl: None,
             lazy_home: false,
             defer_commit: false,
@@ -488,7 +513,7 @@ impl Fs {
             adding: None,
             ro_on_error: true,
             shut: false,
-            locks: super::Locks::default(),
+            locks: alloc::boxed::Box::default(),
             recover: false,
             policy: alloc::boxed::Box::default(),
             desc_active: Vec::new(),
@@ -950,10 +975,10 @@ impl Fs {
 
     /// Descriptor slots (A and B) of every disk that is not down (§7.2):
     /// the committed descriptor names its own set, so all are read. Out of
-    /// line and filled in place: descriptors are large for a kernel stack.
+    /// line and heap-boxed per slot: descriptors are large for a kernel stack.
     #[inline(never)]
-    fn gather_descriptors(&mut self) -> Result<Vec<(u32, ReplicaSlots)>, FsError> {
-        let mut replicas: Vec<(u32, ReplicaSlots)> = Vec::new();
+    fn gather_descriptors(&mut self) -> Result<Vec<DescReplica>, FsError> {
+        let mut replicas: Vec<DescReplica> = Vec::new();
         let mut need = false;
         // Only disks that may hold it: the committed one's set, and ready
         // disks a newer one may have moved to. Not down disks (their
@@ -970,18 +995,15 @@ impl Fs {
             if self.alloc.down.contains(&d.index) || d.data_start == 0 || !candidate {
                 continue;
             }
-            replicas.push((d.index, ReplicaSlots::default()));
+            replicas.push((d.index, [None, None]));
             let Some((_, r)) = replicas.last_mut() else {
                 break;
             };
-            for (i, off) in [0, DESC_SLOT_B].into_iter().enumerate() {
+            for (slot, off) in r.iter_mut().zip([0, DESC_SLOT_B]) {
                 let loc = Loc::new(d.index, d.data_start + off);
                 match self.cache.get(loc, DESC_BLOCK_SIZE) {
                     Ok(b) => {
-                        let slot = if i == 0 { &mut r.a } else { &mut r.b };
-                        *slot = FsDescriptor::decode_block(b)
-                            .ok()
-                            .filter(|x| x.fs_id == self.fs_id);
+                        *slot = decode_desc_box(b, &self.fs_id);
                     }
                     Err(FsError::Need) => need = true,
                     Err(e) => return Err(e),
@@ -995,16 +1017,13 @@ impl Fs {
     }
 
     /// Which slot of each disk holds `desc`.
-    fn active_slots(
-        replicas: &[(u32, ReplicaSlots)],
-        desc: &FsDescriptor,
-    ) -> Vec<(u32, Option<usize>)> {
+    fn active_slots(replicas: &[DescReplica], desc: &FsDescriptor) -> Vec<(u32, Option<usize>)> {
         replicas
             .iter()
             .map(|(i, r)| {
-                let p = [r.a.as_ref(), r.b.as_ref()]
+                let p = r
                     .iter()
-                    .position(|d| d.is_some_and(|d| *d == *desc));
+                    .position(|d| d.as_deref().is_some_and(|d| d == desc));
                 (*i, p)
             })
             .collect()
@@ -1013,7 +1032,7 @@ impl Fs {
     #[inline(never)]
     fn read_descriptor(&mut self) -> Result<(), FsError> {
         let replicas = self.gather_descriptors()?;
-        let desc = Box::new(choose_descriptor_on(&replicas).map_err(FsError::from)?);
+        let desc = choose_boxed_descriptor(&replicas)?;
         self.desc_active = Self::active_slots(&replicas, &desc);
         if desc.n_disks as usize != self.disks.len() {
             return Err(FsError::Inval);
@@ -1077,10 +1096,10 @@ impl Fs {
         }
         let replicas = self.gather_descriptors()?;
         self.desc_dropped = false;
-        let desc = choose_descriptor_on(&replicas).map_err(FsError::from)?;
+        let desc = choose_boxed_descriptor(&replicas)?;
         if desc.desc_gen >= self.desc.as_ref().map_or(0, |d| d.desc_gen) {
             self.desc_active = Self::active_slots(&replicas, &desc);
-            self.desc = Some(Box::new(desc));
+            self.desc = Some(desc);
         }
         Ok(())
     }
@@ -1091,7 +1110,7 @@ impl Fs {
     #[inline(never)]
     fn refresh_descriptor(&mut self, n: usize) -> Result<(), FsError> {
         let replicas = self.gather_descriptors()?;
-        let Ok(desc) = choose_descriptor_on(&replicas) else {
+        let Ok(desc) = choose_boxed_descriptor(&replicas) else {
             return Ok(());
         };
         let cur = self.desc.as_ref().map_or(0, |d| d.desc_gen);
@@ -1120,7 +1139,7 @@ impl Fs {
         self.desc_repl_meta = desc.def_repl_meta.max(1);
         self.desc_repl_data = desc.def_repl_data.max(1);
         self.apply_default_copies();
-        self.desc = Some(Box::new(desc));
+        self.desc = Some(desc);
         Ok(())
     }
 
@@ -1370,7 +1389,7 @@ impl Fs {
         }
         let down = core::mem::take(&mut self.alloc.down);
         let rec = core::mem::take(&mut self.alloc.recovering);
-        self.alloc = AllocState::new(
+        *self.alloc = AllocState::new(
             geo.n_regions,
             geo.n_ino_regions,
             self.node_pos,
@@ -1672,7 +1691,7 @@ impl Fs {
             view,
             snap_recs: Vec::new(),
             snap_dead: Vec::new(),
-            tx: Tx::default(),
+            tx: alloc::boxed::Box::default(),
             ifile_changed: false,
             repair_win: None,
             repair_next: None,
@@ -1686,7 +1705,7 @@ impl Fs {
         if r.is_ok() && !c.alloc.seg_wait.tried.is_empty() {
             c.alloc.seg_wait.tried.clear();
         }
-        let tx = c.tx;
+        let tx = *c.tx;
         match self.finish_run(tx, saved, read_only, pressed, r.as_ref().err().copied())? {
             None => r,
             Some(e) => Err(e),

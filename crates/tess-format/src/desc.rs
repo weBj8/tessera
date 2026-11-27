@@ -117,6 +117,43 @@ pub fn legacy_desc_set(n: u32) -> u32 {
 }
 
 impl FsDescriptor {
+    pub const EMPTY: Self = Self {
+        fs_id: [0; 16],
+        cluster_id: [0; 16],
+        name: [0; 64],
+        desc_gen: 0,
+        format_version: 0,
+        compat: 0,
+        ro_compat: 0,
+        incompat: 0,
+        created_at_ns: 0,
+        hash_salt: [0; 16],
+        inode_size: 0,
+        max_repl_data: 0,
+        max_repl_meta: 0,
+        def_repl_data: 0,
+        def_repl_meta: 0,
+        n_pools: 0,
+        sys_block_shift: 0,
+        sys_sub_shift: 0,
+        n_disks: 0,
+        n_regions_meta: 0,
+        n_ino_regions: 0,
+        inode_file_root: BlockPtr::NULL,
+        root_fileset_ino: 0,
+        journal_table: BlockPtr::NULL,
+        disk_table: BlockPtr::NULL,
+        pool_table: BlockPtr::NULL,
+        fileset_table: BlockPtr::NULL,
+        snapshot_table: BlockPtr::NULL,
+        quota_files: [0; 3],
+        policy_ino: 0,
+        log_slots: 0,
+        mount_gen: 0,
+        state: FsState::Clean,
+        desc_disks: [0; MAX_DESC_DISKS],
+    };
+
     pub fn fs_id_lo(&self) -> u64 {
         fs_id_lo(&self.fs_id)
     }
@@ -195,20 +232,28 @@ impl FsDescriptor {
     /// Decode and verify a descriptor block. `fs_id_lo` is unknown before the
     /// first read, so the header owner check uses the value inside the payload.
     pub fn decode_block(b: &[u8]) -> Result<Self, FormatError> {
+        let mut d = Self::EMPTY;
+        d.decode_block_into(b)?;
+        Ok(d)
+    }
+
+    /// Decode and verify a descriptor block in place without constructing a
+    /// full `FsDescriptor` rvalue on the caller's stack.
+    #[inline(never)]
+    pub fn decode_block_into(&mut self, b: &[u8]) -> Result<(), FormatError> {
         let b = b.get(..DESC_BLOCK_SIZE).ok_or(FormatError::Truncated)?;
         let range = block::payload_range(DESC_BLOCK_SIZE)?;
         let mut r = Reader::new(b.get(range).ok_or(FormatError::Truncated)?);
-        let d = Self::decode_payload(&mut r)?;
+        self.decode_payload_into(&mut r)?;
         let expect = Expect {
             block_type: BlockType::Desc,
-            fs_id_lo: d.fs_id_lo(),
+            fs_id_lo: self.fs_id_lo(),
             owner_ino: DESC_OWNER,
             owner_gen: 0,
             logical: 0,
         };
         block::open(b, &expect)?;
-        d.validate()?;
-        Ok(d)
+        self.validate()
     }
 
     fn encode_payload(&self, w: &mut Writer<'_>) -> Result<(), FormatError> {
@@ -255,83 +300,48 @@ impl FsDescriptor {
         Ok(())
     }
 
-    fn decode_payload(r: &mut Reader<'_>) -> Result<Self, FormatError> {
-        let fs_id = r.array()?;
-        let cluster_id = r.array()?;
-        let name = r.array()?;
-        let desc_gen = r.u64()?;
-        let format_version = r.u32()?;
+    #[inline(never)]
+    fn decode_payload_into(&mut self, r: &mut Reader<'_>) -> Result<(), FormatError> {
+        self.fs_id = r.array()?;
+        self.cluster_id = r.array()?;
+        self.name = r.array()?;
+        self.desc_gen = r.u64()?;
+        self.format_version = r.u32()?;
         r.zeros(4)?;
-        let compat = r.u64()?;
-        let ro_compat = r.u64()?;
-        let incompat = r.u64()?;
-        let created_at_ns = r.u64()?;
-        let hash_salt = r.array()?;
-        let inode_size = r.u32()?;
-        let max_repl_data = r.u8()?;
-        let max_repl_meta = r.u8()?;
-        let def_repl_data = r.u8()?;
-        let def_repl_meta = r.u8()?;
-        let n_pools = r.u16()?;
-        let sys_block_shift = r.u8()?;
-        let sys_sub_shift = r.u8()?;
-        let n_disks = r.u32()?;
-        let n_regions_meta = r.u32()?;
-        let n_ino_regions = r.u32()?;
-        let inode_file_root = r.get()?;
-        let root_fileset_ino = r.u64()?;
-        let journal_table = r.get()?;
-        let disk_table = r.get()?;
-        let pool_table = r.get()?;
-        let fileset_table = r.get()?;
-        let snapshot_table = r.get()?;
-        let quota_files = [r.u64()?, r.u64()?, r.u64()?];
-        let policy_ino = r.u64()?;
-        let log_slots = r.u32()?;
-        let state = FsState::from_u32(r.u32()?)?;
-        let mount_gen = r.u64()?;
+        self.compat = r.u64()?;
+        self.ro_compat = r.u64()?;
+        self.incompat = r.u64()?;
+        self.created_at_ns = r.u64()?;
+        self.hash_salt = r.array()?;
+        self.inode_size = r.u32()?;
+        self.max_repl_data = r.u8()?;
+        self.max_repl_meta = r.u8()?;
+        self.def_repl_data = r.u8()?;
+        self.def_repl_meta = r.u8()?;
+        self.n_pools = r.u16()?;
+        self.sys_block_shift = r.u8()?;
+        self.sys_sub_shift = r.u8()?;
+        self.n_disks = r.u32()?;
+        self.n_regions_meta = r.u32()?;
+        self.n_ino_regions = r.u32()?;
+        self.inode_file_root = r.get()?;
+        self.root_fileset_ino = r.u64()?;
+        self.journal_table = r.get()?;
+        self.disk_table = r.get()?;
+        self.pool_table = r.get()?;
+        self.fileset_table = r.get()?;
+        self.snapshot_table = r.get()?;
+        self.quota_files = [r.u64()?, r.u64()?, r.u64()?];
+        self.policy_ino = r.u64()?;
+        self.log_slots = r.u32()?;
+        self.state = FsState::from_u32(r.u32()?)?;
+        self.mount_gen = r.u64()?;
         // Zero in descriptors made before (reserved space).
-        let mut desc_disks = [0u32; MAX_DESC_DISKS];
-        for d in &mut desc_disks {
+        self.desc_disks = [0u32; MAX_DESC_DISKS];
+        for d in &mut self.desc_disks {
             *d = r.u32()?;
         }
-        r.zeros(r.remaining())?;
-        Ok(Self {
-            fs_id,
-            cluster_id,
-            name,
-            desc_gen,
-            format_version,
-            compat,
-            ro_compat,
-            incompat,
-            created_at_ns,
-            hash_salt,
-            inode_size,
-            max_repl_data,
-            max_repl_meta,
-            def_repl_data,
-            def_repl_meta,
-            n_pools,
-            sys_block_shift,
-            sys_sub_shift,
-            n_disks,
-            n_regions_meta,
-            n_ino_regions,
-            inode_file_root,
-            root_fileset_ino,
-            journal_table,
-            disk_table,
-            pool_table,
-            fileset_table,
-            snapshot_table,
-            quota_files,
-            policy_ino,
-            log_slots,
-            mount_gen,
-            desc_disks,
-            state,
-        })
+        r.zeros(r.remaining())
     }
 }
 
@@ -450,6 +460,52 @@ pub fn choose_descriptor_on(replicas: &[(u32, ReplicaSlots)]) -> Result<FsDescri
         }
     }
     Ok(best.clone())
+}
+
+/// Reference-returning [`choose_descriptor_on`] avoiding stack-copying
+/// `FsDescriptor` on constrained kernel stacks.
+pub fn choose_descriptor_refs<'a>(
+    replicas: &[(u32, [Option<&'a FsDescriptor>; 2])],
+) -> Result<&'a FsDescriptor, FormatError> {
+    let all = || replicas.iter().flat_map(|(_, r)| [r[0], r[1]]).flatten();
+    let votes = |cand: &FsDescriptor| {
+        let (set, n) = cand.desc_set();
+        let set = set.get(..n).unwrap_or(&[]);
+        let mut held = 0;
+        let mut maybe = 0;
+        for d in set {
+            match replicas.iter().find(|(i, _)| i == d) {
+                Some((_, r)) => {
+                    if [r[0], r[1]].into_iter().flatten().any(|x| x == cand) {
+                        held += 1;
+                        maybe += 1;
+                    }
+                }
+                None => maybe += 1,
+            }
+        }
+        (held, maybe, set.len())
+    };
+    let mut best: Option<&'a FsDescriptor> = None;
+    for cand in all() {
+        if best.is_some_and(|b| b.desc_gen >= cand.desc_gen) {
+            continue;
+        }
+        let (held, _, n) = votes(cand);
+        if held > n / 2 {
+            best = Some(cand);
+        }
+    }
+    let best = best.ok_or(FormatError::NoQuorum)?;
+    for cand in all() {
+        if cand.desc_gen > best.desc_gen {
+            let (_, maybe, n) = votes(cand);
+            if maybe > n / 2 {
+                return Err(FormatError::NoQuorum);
+            }
+        }
+    }
+    Ok(best)
 }
 
 /// Slot to write the next generation into: the one not holding `current_gen`

@@ -497,59 +497,16 @@ impl Ctx<'_> {
         Ok(q)
     }
 
-    /// Release the whole shared subtree at `p` (of `level`) without
-    /// changing it (the snapshot still reads it); returns the data blocks.
-    fn release_tree(
-        &mut self,
-        ino: u64,
-        gen_: u32,
-        p: &BlockPtr,
-        level: u8,
-        first: u64,
-    ) -> Result<u64, FsError> {
-        let mut n = 0;
-        if level > 0 {
-            let per = self.per_ind();
-            let child_span = span(per as u64, level - 1).ok_or(FsError::TooBig)?;
-            let exp = self.ind_expect(ino, gen_, level, first);
-            let children = ind_ptrs(self.block(p, &exp)?, per)?;
-            for (j, c) in children.iter().enumerate() {
-                if !c.is_hole() {
-                    n +=
-                        self.release_tree(ino, gen_, c, level - 1, first + j as u64 * child_span)?;
-                }
-            }
-        } else {
-            n = 1;
-        }
-        self.release_ptr(ino, p)?;
-        self.add_nsub_count(ino, p.nsub, false)?;
-        Ok(n)
-    }
-
-    /// Map `logical` of `ino` for a whole-block caller.
-    pub fn bmap(
-        &mut self,
-        ino: u64,
-        logical: u64,
-        create: Create,
-    ) -> Result<Option<Mapped>, FsError> {
-        let bs = self.geo.block_size() as u32;
-        self.bmap_bytes(ino, logical, create, bs)
-    }
-
-    /// Map `logical` of `ino` needing `need_bytes` (`1..=block_size`) inside
-    /// that block. Unless `create` is [`Create::No`], holes (and missing
-    /// indirect blocks) are allocated, using tight 2 KiB subblock fragments
-    /// (`1..=S-1`) for the tail block of a regular file when `has_subblocks`
-    /// is active (§10.2).
-    pub fn bmap_bytes(
+    /// Prepare `ino` for mapping `logical` (`promote_inline`, `cow_path`, and
+    /// target subblock count); `None` when an inline file is read without allocation.
+    #[inline(never)]
+    fn bmap_prepare(
         &mut self,
         ino: u64,
         logical: u64,
         create: Create,
         need_bytes: u32,
-    ) -> Result<Option<Mapped>, FsError> {
+    ) -> Result<Option<u16>, FsError> {
         let alloc = create != Create::No;
         let bs = self.geo.block_size() as u64;
         let s_sub = self.geo.subs_per_block() as u16;
@@ -616,6 +573,66 @@ impl Ctx<'_> {
                     (bytes.div_ceil(self.geo.sub_size()) as u16).clamp(1, s_sub)
                 }
             }
+        };
+        Ok(Some(want_nsub))
+    }
+
+    /// Release the whole shared subtree at `p` (of `level`) without
+    /// changing it (the snapshot still reads it); returns the data blocks.
+    fn release_tree(
+        &mut self,
+        ino: u64,
+        gen_: u32,
+        p: &BlockPtr,
+        level: u8,
+        first: u64,
+    ) -> Result<u64, FsError> {
+        let mut n = 0;
+        if level > 0 {
+            let per = self.per_ind();
+            let child_span = span(per as u64, level - 1).ok_or(FsError::TooBig)?;
+            let exp = self.ind_expect(ino, gen_, level, first);
+            let children = ind_ptrs(self.block(p, &exp)?, per)?;
+            for (j, c) in children.iter().enumerate() {
+                if !c.is_hole() {
+                    n +=
+                        self.release_tree(ino, gen_, c, level - 1, first + j as u64 * child_span)?;
+                }
+            }
+        } else {
+            n = 1;
+        }
+        self.release_ptr(ino, p)?;
+        self.add_nsub_count(ino, p.nsub, false)?;
+        Ok(n)
+    }
+
+    /// Map `logical` of `ino` for a whole-block caller.
+    pub fn bmap(
+        &mut self,
+        ino: u64,
+        logical: u64,
+        create: Create,
+    ) -> Result<Option<Mapped>, FsError> {
+        let bs = self.geo.block_size() as u32;
+        self.bmap_bytes(ino, logical, create, bs)
+    }
+
+    /// Map `logical` of `ino` needing `need_bytes` (`1..=block_size`) inside
+    /// that block. Unless `create` is [`Create::No`], holes (and missing
+    /// indirect blocks) are allocated, using tight 2 KiB subblock fragments
+    /// (`1..=S-1`) for the tail block of a regular file when `has_subblocks`
+    /// is active (§10.2).
+    pub fn bmap_bytes(
+        &mut self,
+        ino: u64,
+        logical: u64,
+        create: Create,
+        need_bytes: u32,
+    ) -> Result<Option<Mapped>, FsError> {
+        let alloc = create != Create::No;
+        let Some(want_nsub) = self.bmap_prepare(ino, logical, create, need_bytes)? else {
+            return Ok(None);
         };
         let per = self.per_ind();
         let (path, n, d) = loop {

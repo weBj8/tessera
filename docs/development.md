@@ -87,7 +87,8 @@ header.
 cargo fmt --check
 cargo clippy --workspace --all-targets      # no warnings, tests included
 cargo test --workspace
-tests/vm/harness.sh kbuild                  # builds the module on the first VM
+tests/vm/harness.sh check_frames            # checks Rust kernel stack frames <= 2048 B locally
+tests/vm/harness.sh kbuild                  # builds the full module on the first VM
 ```
 
 `kbuild` is the only check that compiles the module, and so the only one

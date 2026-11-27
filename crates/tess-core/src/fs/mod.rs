@@ -195,7 +195,7 @@ pub(crate) struct Ctx<'a> {
     /// Blocks shared with a snapshot this operation dropped: `(addr, nsub,
     /// birth, copy target, space)` (§16.1).
     pub snap_dead: Vec<(DiskAddr, u16, u64, u64, u32)>,
-    pub tx: Tx,
+    pub tx: ::alloc::boxed::Box<Tx>,
     /// This operation changed an inode file pointer: what it maps is not
     /// committed, so it does not go into the cache's inode file map.
     pub ifile_changed: bool,
@@ -231,7 +231,7 @@ fn mutable_ino(ino: u64) -> bool {
 /// speculative sub-operation (such as inode-file preallocation) to roll back
 /// cleanly on `NoSpace` without leaving partial indirect blocks.
 pub(crate) struct Savepoint {
-    tx: Tx,
+    tx: ::alloc::boxed::Box<cache::Tx>,
     cursor: alloc::Cursor,
     segs_len: usize,
     ifile_changed: bool,
@@ -252,7 +252,7 @@ impl Ctx<'_> {
 
     #[inline(never)]
     pub(crate) fn rollback(&mut self, sp: Savepoint) {
-        self.tx.rollback_to(sp.tx, self.cache);
+        self.tx.rollback_to(*sp.tx, self.cache);
         self.alloc.restore(sp.cursor);
         while self.alloc.segs_added.len() > sp.segs_len {
             if let Some(k) = self.alloc.segs_added.pop() {

@@ -138,6 +138,29 @@ check_header() {
 	rm -f "$tmp"
 }
 
+# Build libtess_kabi.a locally with the kernel's Rust codegen flags (no VM or
+# kernel headers needed) and verify every Rust stack frame <= 2048 bytes.
+check_frames() {
+	local rf out exports
+	rf="-Cpanic=abort -Cforce-unwind-tables=n -Crelocation-model=static \
+-Ccode-model=kernel -Cno-redzone=y -Ctarget-cpu=x86-64 \
+-Ctarget-feature=-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2 \
+-Zfunction-sections=y -Cforce-frame-pointers=y -Copt-level=2 \
+-Cdebug-assertions=n -Coverflow-checks=y -Cembed-bitcode=n -Clto=n \
+-Csymbol-mangling-version=v0 -Zcf-protection=branch -Cjump-tables=n"
+	out=$ROOT/target/frame-check
+	mkdir -p "$out"
+	(cd "$ROOT" && RUSTC_BOOTSTRAP=1 RUSTFLAGS="$rf" \
+		cargo build --release --quiet -p tess-kabi \
+		-Zbuild-std=core,alloc --target x86_64-unknown-none \
+		--target-dir "$out")
+	exports=$(grep -o ' \**tess_[a-z_]*(' "$ROOT/kernel/include/tess_kabi.h" | tr -d ' *(')
+	# shellcheck disable=SC2046
+	ld -r --gc-sections $(for s in $exports; do printf ' -u %s' "$s"; done) \
+		"$out/x86_64-unknown-none/release/libtess_kabi.a" -o "$out/tess_rust.o"
+	"$ROOT/kernel/scripts/check-frames.sh" objdump "$out/tess_rust.o" "${TESS_MAX_FRAME:-2048}"
+}
+
 deploy() {
 	# A failed chaos run may have left a VM paused (frozen): resume it.
 	local fv
@@ -2554,6 +2577,7 @@ kbuild) kbuild ;;
 up) up ;;
 check) check ;;
 check_header) check_header ;;
+check_frames) check_frames ;;
 single) single ;;
 cluster) cluster ;;
 failover) failover ;;

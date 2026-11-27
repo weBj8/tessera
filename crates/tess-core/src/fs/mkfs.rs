@@ -619,14 +619,14 @@ fn build(
     if copy_disks.len() < usize::from(p.repl_meta) {
         return Err(FsError::Inval);
     }
-    let mut b = Builder {
+    let mut b = alloc::boxed::Box::new(Builder {
         copy_disks,
         next: vec![reserve; disks.len()],
         used: disks.iter().map(|_| vec![(0, reserve)]).collect(),
         geo,
         units: BTreeMap::new(),
         inodes: BTreeMap::new(),
-    };
+    });
     let now = Ts {
         sec: (p.now_ns / 1_000_000_000) as i64,
         nsec: (p.now_ns % 1_000_000_000) as u32,
@@ -726,10 +726,22 @@ fn build(
         disktab,
         pooltab,
     };
-    let dblock = descriptor(p, disks, &b.geo, &tables)?;
+    finish_mkfs(b, p, disks, &tables, &journals, bs)
+}
+
+#[inline(never)]
+fn finish_mkfs(
+    mut b: alloc::boxed::Box<Builder>,
+    p: &MkfsParams,
+    disks: &[MkfsDisk],
+    tables: &Tables,
+    journals: &[Vec<Option<BlockPtr>>],
+    bs: u64,
+) -> Result<Vec<IoReq>, FsError> {
+    let dblock = descriptor(p, disks, &b.geo, tables)?;
 
     let mut out = Vec::new();
-    for blocks in &journals {
+    for blocks in journals {
         for p in blocks.iter().flatten() {
             for (_, a) in p.replicas() {
                 out.push(IoReq::Zero {

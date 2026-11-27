@@ -22,8 +22,8 @@ Rules that are easy to miss:
   The architecture describes the design only: no implementation status,
   "not yet" or gap IDs, and code comments cite neither.
 - Run [the checks before committing](docs/development.md#checks-before-committing).
-  `harness.sh kbuild` is the only one that compiles the module and catches
-  Rust stack frames over 2048 bytes ([Kernel pitfalls](docs/development.md#kernel-pitfalls)).
+  `harness.sh check_frames` checks Rust stack frames against 2048 bytes locally
+  without a VM; `harness.sh kbuild` compiles the full C+Rust module ([Kernel pitfalls](docs/development.md#kernel-pitfalls)).
 - After changing anything `extern "C"` in `tess-kabi`: `cargo fmt`, then
   regenerate `kernel/include/tess_kabi.h` with cbindgen
   ([Building](docs/development.md#building)). Return `u8`, not `bool`, to C.
