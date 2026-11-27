@@ -300,6 +300,29 @@ static int tess_fset_check_peers(struct tess_sb *s, u64 root_ino, u32 fset_id,
 	return err;
 }
 
+static int tess_fileset_activate(struct tess_sb *s,
+				 const struct tess_fileset_req *req)
+{
+	u8 done = 0;
+
+	while (!done) {
+		int err;
+
+		if (signal_pending(current))
+			return -EINTR;
+		err = tess_meta_begin(s, TESS_MODE_XW);
+		if (err)
+			return err;
+		err = TESS_RUN(s, tess_fs_fileset_activate_step(s->fs, req,
+								&done));
+		tess_meta_end(s);
+		if (err)
+			return err;
+		cond_resched();
+	}
+	return 0;
+}
+
 static int tess_fileset_cmd(struct sk_buff *skb, struct genl_info *info)
 {
 	struct nlattr *a = info->attrs[TESS_A_BLOB];
@@ -342,6 +365,9 @@ static int tess_fileset_cmd(struct sk_buff *skb, struct genl_info *info)
 			goto done_create;
 		}
 		s = TESS_SB(inode->i_sb);
+		err = tess_fileset_activate(s, req);
+		if (err)
+			goto done_create;
 		err = tess_meta_begin(s, TESS_MODE_XW);
 		if (!err) {
 			err = TESS_RUN(s, tess_fs_fileset(s->fs, req,
@@ -401,6 +427,9 @@ done_create:
 			if (err)
 				goto put;
 		}
+		err = tess_fileset_activate(s, req);
+		if (err)
+			goto put;
 		err = tess_meta_begin(s, TESS_MODE_XW);
 		if (err)
 			goto put;
@@ -438,6 +467,11 @@ done_create:
 		}
 		atomic_long_inc(&s->meta_gen);
 		req->op = TESS_FSET_LIST;
+	}
+	if (req->op != TESS_FSET_LIST && req->op != TESS_FSET_OF) {
+		err = tess_fileset_activate(s, req);
+		if (err)
+			goto put;
 	}
 	err = tess_meta_begin(s, (req->op == TESS_FSET_LIST ||
 				  req->op == TESS_FSET_OF) ?

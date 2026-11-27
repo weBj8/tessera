@@ -3672,6 +3672,17 @@ int32_t tess_fs_fileset_delete_step(struct tess_fs *f,
                                     uint8_t *done);
 
 /**
+ * One bounded step of activating `INCOMPAT_FILESET_LINKS` before `req`: sets
+ * `*done = 1` once active or when `req` does not need it.
+ *
+ * # Safety
+ * `f` live; `req` readable; `done` writable.
+ */
+int32_t tess_fs_fileset_activate_step(struct tess_fs *f,
+                                      const struct tess_fileset_req *req,
+                                      uint8_t *done);
+
+/**
  * Whether `ino` belongs to an unlinked (or deleting) fileset (`*unlinked = 0|1`).
  *
  * # Safety

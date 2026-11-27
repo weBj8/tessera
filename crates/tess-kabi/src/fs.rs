@@ -6706,6 +6706,52 @@ pub unsafe extern "C" fn tess_fs_fileset_delete_step(
     )
 }
 
+/// One bounded step of activating `INCOMPAT_FILESET_LINKS` before `req`: sets
+/// `*done = 1` once active or when `req` does not need it.
+///
+/// # Safety
+/// `f` live; `req` readable; `done` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_fileset_activate_step(
+    f: *mut tess_fs,
+    req: *const tess_fileset_req,
+    done: *mut u8,
+) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(f), Some(q)) = (unsafe { fs(f) }, unsafe { req.as_ref() }) else {
+        return TESS_EINVAL;
+    };
+    let Some(space) = q.space.get(..q.space_len) else {
+        return TESS_EINVAL;
+    };
+    let opts = tess_core::fs::fileset::FilesetCreateOpts {
+        independent: q.independent != 0,
+        space_name: (!space.is_empty()).then_some(space),
+        max_inodes: q.max_inodes,
+    };
+    let always = matches!(
+        q.op,
+        TESS_FSET_CREATE_UNLINKED
+            | TESS_FSET_CREATE_AT
+            | TESS_FSET_LINK
+            | TESS_FSET_UNLINK
+            | TESS_FSET_SET_MAX_INODES
+    );
+    let can_need = always || q.op == TESS_FSET_CREATE;
+    result(
+        f.fs().and_then(|x| {
+            if !can_need || !x.fileset_needs_links(always, opts) {
+                return Ok(true);
+            }
+            x.activate_fileset_links_step()
+        }),
+        |d| {
+            // SAFETY: caller contract.
+            unsafe { put(done, u8::from(d)) }
+        },
+    )
+}
+
 /// Whether `ino` belongs to an unlinked (or deleting) fileset (`*unlinked = 0|1`).
 ///
 /// # Safety

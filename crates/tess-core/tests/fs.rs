@@ -7018,3 +7018,79 @@ fn inodes_window_finishes_with_more_inomaps_than_cache_and_bounds_to() {
     assert!(all.contains(&a));
     assert!(all.contains(&b));
 }
+
+/// Activating `INCOMPAT_FILESET_LINKS` on a filesystem with pre-level-11
+/// independent filesets and more INOMAP blocks than fit in `Fs::cache` finishes
+/// in bounded steps without cache-eviction livelock and seeds exact space counts.
+#[test]
+fn activate_fileset_links_finishes_with_more_inomaps_than_cache() {
+    let mut d = Disks::new(&[128 * MB]);
+    let id = [0x5b; 16];
+    let mut p = MkfsParams::new(id, b"test", [4; 16], 1, 1_000_000_000);
+    p.journal_bytes = 2 * MB;
+    p.n_ino_regions = 64;
+    let md: Vec<MkfsDisk> = d
+        .labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| MkfsDisk::new(*l, i as u32 + 1))
+        .collect();
+    for r in mkfs(&p, &md).unwrap() {
+        assert!(d.exec(r).is_none());
+    }
+
+    // Create pre-level-11 independent filesets (`fileset_links_allowed = false`).
+    let mut fs = d.mount(id, 0);
+    fs.set_fileset_links_allowed(false);
+    let da = create(&mut fs, &mut d, ROOT, "fa_dir", mode::S_IFDIR | 0o755).unwrap();
+    let db = create(&mut fs, &mut d, ROOT, "fb_dir", mode::S_IFDIR | 0o755).unwrap();
+    let fid_a = drive(&mut fs, &mut d, |x| {
+        x.fileset_create_in(b"fa", da, true, now())
+    })
+    .unwrap();
+    let fid_b = drive(&mut fs, &mut d, |x| {
+        x.fileset_create_in(b"fb", db, true, now())
+    })
+    .unwrap();
+    assert!(!fs.has_fileset_links());
+    create(&mut fs, &mut d, da, "f1", mode::S_IFREG | 0o644).unwrap();
+    create(&mut fs, &mut d, da, "f2", mode::S_IFREG | 0o644).unwrap();
+    let sub_b = create(&mut fs, &mut d, db, "sub", mode::S_IFDIR | 0o755).unwrap();
+    create(&mut fs, &mut d, sub_b, "g1", mode::S_IFREG | 0o644).unwrap();
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    drop(fs);
+
+    // Remount at level 11+ with a 1 MiB cache (4x smaller than the 4 MiB of INOMAPs).
+    let mut fs = d.mount_cache(id, 0, MB as usize);
+    assert!(!fs.has_fileset_links());
+    let dc = create(&mut fs, &mut d, ROOT, "fc_dir", mode::S_IFDIR | 0o755).unwrap();
+    let mut steps = 0usize;
+    loop {
+        let done = drive(&mut fs, &mut d, |x| x.activate_fileset_links_step()).unwrap();
+        steps += 1;
+        if done {
+            break;
+        }
+        assert!(steps <= 32, "too many activation steps");
+    }
+    assert!(steps >= 8, "expected windowed scan steps, got {steps}");
+    assert!(fs.has_fileset_links());
+
+    let fid_c = drive(&mut fs, &mut d, |x| {
+        x.fileset_create_in(b"fc", dc, true, now())
+    })
+    .unwrap();
+    let list = drive(&mut fs, &mut d, |x| x.filesets()).unwrap();
+    let fa = list.iter().find(|e| e.id == fid_a).unwrap();
+    let fb = list.iter().find(|e| e.id == fid_b).unwrap();
+    let fc = list.iter().find(|e| e.id == fid_c).unwrap();
+    assert_eq!(fa.space_used_inodes, 3); // da + f1 + f2
+    assert_eq!(fb.space_used_inodes, 3); // db + sub + g1
+    assert_eq!(fc.space_used_inodes, 1); // dc
+
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    drop(fs);
+    let mut fs = d.mount(id, 0);
+    let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
+}

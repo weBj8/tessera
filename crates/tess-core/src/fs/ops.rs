@@ -321,6 +321,9 @@ pub struct Fs {
     /// Results of a check in progress, kept across its `Need` retries.
     /// Boxed: `Fs` is built on the kernel stack.
     pub(super) fsck_memo: Option<alloc::boxed::Box<super::fsck::Memo>>,
+    /// Progress of `activate_fileset_links_step` across bounded steps and
+    /// `Need` retries. Boxed: `Fs` is built on the kernel stack.
+    pub(super) link_scan: Option<alloc::boxed::Box<super::fileset::LinkScan>>,
     /// Offline tools: a disk may be any mirror member, not only the one
     /// the disk table names (the admin chose the device).
     any_member: bool,
@@ -507,6 +510,7 @@ impl Fs {
             intent: alloc::boxed::Box::default(),
             rq: alloc::boxed::Box::default(),
             fsck_memo: None,
+            link_scan: None,
             any_member: false,
             failed: false,
             why: "",
@@ -564,6 +568,11 @@ impl Fs {
     /// Metadata cache: bytes cached and dirty.
     pub fn cache_bytes(&self) -> (u64, u64) {
         (self.cache.bytes() as u64, self.cache.dirty_bytes() as u64)
+    }
+
+    /// Metadata cache capacity in bytes.
+    pub(super) fn cache_cap(&self) -> usize {
+        self.cache.cap()
     }
 
     /// Reads queued or asked for exceed a quarter of the cache: a caller
@@ -4933,6 +4942,7 @@ impl Fs {
             // nothing cached is trusted. The barrier's loss synced, so
             // only clean units go.
             self.cache.drop_clean();
+            self.link_scan = None;
             self.reload_started = true;
         }
         let r = self.reload_steps();

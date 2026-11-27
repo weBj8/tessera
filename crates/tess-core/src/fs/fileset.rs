@@ -13,7 +13,8 @@
 //! Block 0 of the fileset table (inode 7) holds [`FilesetEntry`] records
 //! under the `FsGlobal(TOK_FSETTAB)` token.
 
-use alloc::collections::BTreeMap;
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
 use tess_format::block::BlockType;
@@ -40,6 +41,22 @@ const FSET_DEL_BLOCKS: u64 = 512;
 const FSET_DEL_INODES: usize = 32;
 /// Maximum inode allocation map regions scanned in one step.
 const FSET_SCAN_REGIONS: u32 = 16;
+/// Maximum user inodes inspected in one step of `activate_fileset_links_step`.
+const FSET_SCAN_INODES: usize = 256;
+
+/// Progress of [`Fs::activate_fileset_links_step`] across bounded steps and
+/// `Need` / `NeedTok` retries.
+#[derive(Debug, Default)]
+pub(super) struct LinkScan {
+    next_reg: u32,
+    step_end_reg: Option<u32>,
+    step_inos_left: usize,
+    pending_inos: VecDeque<u64>,
+    counts: BTreeMap<u32, u64>,
+    spaces: Vec<(u32, u32)>,
+    scan_done: bool,
+    charged: Option<Vec<FilesetEntry>>,
+}
 
 /// Creation options for [`Fs::fileset_create_unlinked`], [`Fs::fileset_create_at`]
 /// and [`Fs::fileset_create_with`].
@@ -251,51 +268,208 @@ impl Fs {
     /// space inode ledgers first if the file system already has pre-level-11
     /// independent filesets (§16.2, §18.4).
     #[inline(never)]
-    fn activate_fileset_links(&mut self) -> Result<(), FsError> {
+    pub fn activate_fileset_links(&mut self) -> Result<(), FsError> {
+        while !self.activate_fileset_links_step()? {}
+        Ok(())
+    }
+
+    /// Whether a fileset operation with `opts` (or `always` for unlinked /
+    /// junction / `max_inodes` commands) needs `INCOMPAT_FILESET_LINKS`.
+    pub fn fileset_needs_links(&self, always: bool, opts: FilesetCreateOpts<'_>) -> bool {
+        (self.link_scan.is_some() || !self.has_fileset_links())
+            && (always
+                || opts.max_inodes != 0
+                || opts.space_name.is_some_and(|s| !s.is_empty())
+                || (self.fileset_links_allowed && opts.independent))
+    }
+
+    /// One bounded, cache-safe step of activating `INCOMPAT_FILESET_LINKS`
+    /// (§16.2, §18.4): returns `true` once active on the descriptor.
+    #[inline(never)]
+    pub fn activate_fileset_links_step(&mut self) -> Result<bool, FsError> {
+        self.ready()?;
         if !self.fileset_links_allowed {
             return Err(FsError::Inval);
         }
-        if self.has_fileset_links() {
-            return Ok(());
+        if self.has_fileset_links() && self.link_scan.is_none() {
+            return Ok(true);
         }
-        let has_legacy_indep = self.run(|c| {
-            c.need(barrier_key(), Mode::Xw)?;
-            let v = c.filesets()?;
-            Ok(v.iter().any(|e| {
-                e.id != 0
-                    && e.flags & fset_flags::INDEPENDENT != 0
-                    && e.flags & fset_flags::EXPLICIT_SPACE == 0
-            }))
-        })?;
-        let mut counts: BTreeMap<u32, u64> = BTreeMap::new();
-        if has_legacy_indep {
-            let n_reg = self.geometry().ok_or(FsError::Stale)?.n_ino_regions;
-            let mut from_r = 0u32;
-            while from_r < n_reg {
-                let end_r = from_r.saturating_add(FSET_SCAN_REGIONS).min(n_reg);
-                self.run(|c| {
-                    c.need(barrier_key(), Mode::Xw)?;
-                    for r in from_r..end_r {
-                        for (ino, _) in c.ino_states(r)? {
-                            if ino < sysino::FIRST_USER {
-                                continue;
-                            }
-                            if let Some(d) = c.raw_inode(ino)? {
-                                let sp = c.geo.space_of_fileset(d.fileset);
-                                if sp != 0 {
-                                    *counts.entry(sp).or_insert(0) += 1;
-                                }
-                            }
-                        }
-                    }
-                    Ok(())
-                })?;
-                from_r = end_r;
+        if self.link_scan.is_none() {
+            let (has_legacy_indep, spaces) = self.run(|c| {
+                c.need(barrier_key(), Mode::Xw)?;
+                let v = c.filesets()?;
+                let legacy = v.iter().any(|e| {
+                    e.id != 0
+                        && e.flags & fset_flags::INDEPENDENT != 0
+                        && e.flags & fset_flags::EXPLICIT_SPACE == 0
+                });
+                let sp = if legacy {
+                    super::snap::fileset_spaces(&v)
+                } else {
+                    Vec::new()
+                };
+                Ok((legacy, sp))
+            })?;
+            if !has_legacy_indep {
+                self.need_fileset_links()?;
+                return Ok(true);
             }
+            self.link_scan = Some(Box::new(LinkScan {
+                spaces,
+                ..LinkScan::default()
+            }));
         }
         self.run(|c| c.need(barrier_key(), Mode::Xw))?;
+        let Some(mut scan) = self.link_scan.take() else {
+            return Ok(false);
+        };
+        let step = if scan.scan_done {
+            self.finish_fileset_links(&mut scan).map(|()| true)
+        } else {
+            match self.link_scan_step(&mut scan) {
+                Ok(true) => {
+                    scan.scan_done = true;
+                    self.finish_fileset_links(&mut scan).map(|()| true)
+                }
+                other => other,
+            }
+        };
+        match step {
+            Ok(false) => {
+                self.link_scan = Some(scan);
+                Ok(false)
+            }
+            Err(e) => {
+                if matches!(
+                    e,
+                    FsError::Need
+                        | FsError::NeedTok
+                        | FsError::NeedDisk
+                        | FsError::NeedCommit
+                        | FsError::NeedDrain
+                        | FsError::NeedAlloc
+                ) {
+                    self.link_scan = Some(scan);
+                }
+                Err(e)
+            }
+            Ok(true) => Ok(true),
+        }
+    }
+
+    #[inline(never)]
+    fn link_scan_step(&mut self, scan: &mut LinkScan) -> Result<bool, FsError> {
+        let (n_reg, block_shift) = {
+            let geo = self.geometry().ok_or(FsError::Stale)?;
+            (geo.n_ino_regions, geo.block_shift)
+        };
+        if !scan.pending_inos.is_empty() {
+            let mut left = if scan.step_inos_left == 0 {
+                FSET_SCAN_INODES
+            } else {
+                scan.step_inos_left
+            };
+            let mut need = false;
+            let mut deferred = VecDeque::new();
+            while left > 0 {
+                let Some(ino) = scan.pending_inos.pop_front() else {
+                    break;
+                };
+                if need && self.reads_backlog_full() {
+                    scan.pending_inos.push_front(ino);
+                    break;
+                }
+                match self.run(|c| c.raw_inode(ino)) {
+                    Ok(Some(d)) => {
+                        left -= 1;
+                        let sp = scan
+                            .spaces
+                            .binary_search_by_key(&d.fileset, |(x, _)| *x)
+                            .ok()
+                            .and_then(|i| scan.spaces.get(i))
+                            .map_or(0, |(_, s)| *s);
+                        if sp != 0 {
+                            *scan.counts.entry(sp).or_insert(0) += 1;
+                        }
+                    }
+                    Ok(None) => {
+                        left -= 1;
+                    }
+                    Err(FsError::Need) => {
+                        need = true;
+                        deferred.push_back(ino);
+                    }
+                    Err(e) => {
+                        scan.pending_inos.push_front(ino);
+                        while let Some(prev) = deferred.pop_back() {
+                            scan.pending_inos.push_front(prev);
+                        }
+                        scan.step_inos_left = left;
+                        return Err(e);
+                    }
+                }
+            }
+            while let Some(prev) = deferred.pop_back() {
+                scan.pending_inos.push_front(prev);
+            }
+            if need {
+                scan.step_inos_left = left;
+                return Err(FsError::Need);
+            }
+            scan.step_inos_left = 0;
+            if !scan.pending_inos.is_empty() {
+                return Ok(false);
+            }
+        }
+        if scan.next_reg < n_reg {
+            let max_r =
+                ((self.cache_cap() / 2) >> block_shift).clamp(1, FSET_SCAN_REGIONS as usize) as u32;
+            let end_r = *scan
+                .step_end_reg
+                .get_or_insert_with(|| scan.next_reg.saturating_add(max_r).min(n_reg));
+            let end_r = end_r.min(n_reg);
+            let mut need = false;
+            let mut r = scan.next_reg;
+            while r < end_r {
+                if need && self.reads_backlog_full() {
+                    break;
+                }
+                match self.run(|c| c.ino_states(r)) {
+                    Ok(states) => {
+                        if !need {
+                            for (ino, st) in states {
+                                if ino >= sysino::FIRST_USER
+                                    && st != tess_format::inomap::InoState::Reserved
+                                {
+                                    scan.pending_inos.push_back(ino);
+                                }
+                            }
+                            scan.next_reg = r + 1;
+                        }
+                    }
+                    Err(FsError::Need) => {
+                        need = true;
+                    }
+                    Err(e) => return Err(e),
+                }
+                r += 1;
+            }
+            if need {
+                return Err(FsError::Need);
+            }
+            scan.step_end_reg = None;
+            if scan.next_reg < n_reg || !scan.pending_inos.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    #[inline(never)]
+    fn finish_fileset_links(&mut self, scan: &mut LinkScan) -> Result<(), FsError> {
         self.need_fileset_links()?;
-        if has_legacy_indep {
+        if scan.charged.is_none() {
+            let counts = &scan.counts;
             let v = self.run(|c| {
                 c.need(barrier_key(), Mode::Xw)?;
                 let mut v = c.filesets()?;
@@ -313,7 +487,7 @@ impl Fs {
                         e.inode_space = sp_of(e.id);
                     }
                 }
-                for (&sp, &cnt) in &counts {
+                for (&sp, &cnt) in counts {
                     if cnt > 0
                         && let Ok(delta) = i64::try_from(cnt)
                     {
@@ -323,8 +497,11 @@ impl Fs {
                 c.put_filesets(&v)?;
                 Ok(v)
             })?;
-            self.sync()?;
-            self.set_fileset_spaces(&v);
+            scan.charged = Some(v);
+        }
+        self.sync()?;
+        if let Some(v) = &scan.charged {
+            self.set_fileset_spaces(v);
         }
         Ok(())
     }
