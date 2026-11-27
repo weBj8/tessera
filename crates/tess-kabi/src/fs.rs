@@ -68,6 +68,8 @@ pub const TESS_NEED_ALLOC: i32 = 7;
 pub const TESS_MAP_READ: u32 = 0;
 pub const TESS_MAP_WRITE: u32 = 1;
 pub const TESS_MAP_WHOLE: u32 = 2;
+/// Largest inline payload stored in a regular file's 1024-byte inode record (§7.5).
+pub const TESS_INLINE_MAX: usize = 768;
 pub const TESS_DISK_UP: u32 = 0;
 pub const TESS_DISK_DOWN: u32 = 1;
 pub const TESS_DISK_RECOVERING: u32 = 2;
@@ -196,12 +198,14 @@ pub struct tess_copy {
     pub off: u64,
 }
 
-/// Where a block of file data is: its first copy and the others.
+/// Where a block or subblock fragment of file data is: its first copy and the others.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 #[allow(non_camel_case_types)]
 pub struct tess_loc {
     pub disk: u32,
+    /// Mapped byte length (`ptr.nsub * sub_size`, 0 for a hole).
+    pub len: u32,
     pub off: u64,
     pub alt: [tess_copy; 2],
     /// The file block (`ino` 0: none): a copy a write misses is reported
@@ -299,17 +303,20 @@ pub struct tess_setattr {
     pub flags: u32,
 }
 
-/// One mapped extent of a file (fiemap): `count` blocks from logical
-/// block `logical`, contiguous on disk `disk` from byte `off`.
+/// One mapped extent of a file (fiemap): `len` bytes from logical
+/// block `logical`, contiguous on disk `disk` from byte `off` (or inline in
+/// the inode record tail when `inline_data` is non-zero).
 #[repr(C)]
 #[allow(non_camel_case_types)]
 pub struct tess_extent {
     pub logical: u64,
     pub off: u64,
-    pub count: u64,
+    pub len: u64,
     pub disk: u32,
     /// Preallocated, never written (reads see zeroes).
     pub unwritten: bool,
+    /// Stored inline in the inode record tail (§7.5).
+    pub inline_data: u8,
 }
 
 #[repr(C)]
@@ -540,11 +547,13 @@ pub unsafe extern "C" fn tess_fs_prepare_changed(
     f.prep.file_ship = p.file_ship;
     f.prep.tiering = p.tiering;
     f.prep.fileset_links = p.fileset_links;
+    f.prep.subblocks = p.subblocks;
     f.prep.file_heat_period_mins = p.file_heat_period_mins;
     f.prep.file_heat_loss_pct = p.file_heat_loss_pct;
     if let Some(x) = f.fs.as_mut() {
         x.set_tiering_allowed(p.tiering);
         x.set_fileset_links_allowed(p.fileset_links);
+        x.set_subblocks_allowed(p.subblocks);
         x.set_file_heat(p.file_heat_period_mins, p.file_heat_loss_pct);
     }
     // Slot owners and manager roles (§9.7, §14.1): a node given a slot since
@@ -1660,6 +1669,7 @@ fn open_core(f: &mut tess_fs, disks: Vec<MountDisk>) {
         install_prep_policy(x, &p.policy.0);
         x.set_tiering_allowed(p.tiering);
         x.set_fileset_links_allowed(p.fileset_links);
+        x.set_subblocks_allowed(p.subblocks);
         x.set_file_heat(p.file_heat_period_mins, p.file_heat_loss_pct);
         x.set_recover_files(core::mem::take(&mut f.recover_files));
     }
@@ -2180,6 +2190,7 @@ pub unsafe extern "C" fn tess_fs_log_data(
                 loc,
                 tess_loc {
                     disk: l.disk,
+                    len: if n != 0 { bs as u32 } else { 0 },
                     off: l.off,
                     alt: copies(&a),
                     ino,
@@ -2250,6 +2261,33 @@ pub unsafe extern "C" fn tess_fs_map(
     loc: *mut tess_loc,
     fresh: *mut bool,
 ) -> i32 {
+    let mut fr = 0u8;
+    // SAFETY: caller contract.
+    let r = unsafe { tess_fs_map_bytes(f, ino, logical, 0, create, loc, &raw mut fr) };
+    if r == 0 {
+        // SAFETY: caller contract.
+        unsafe { put(fresh, fr != 0) };
+    }
+    r
+}
+
+/// Map logical block `logical` of a regular file needing `need_bytes` bytes
+/// (`0`: a full block). Returns 0 with `loc->disk == 0` for a hole (without
+/// `create`); otherwise `loc->len` holds the mapped fragment or block byte
+/// length (`ptr.nsub * sub_size`).
+///
+/// # Safety
+/// `f` must be live; outputs writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_map_bytes(
+    f: *mut tess_fs,
+    ino: u64,
+    logical: u64,
+    need_bytes: u32,
+    create: u32,
+    loc: *mut tess_loc,
+    fresh: *mut u8,
+) -> i32 {
     use tess_core::fs::bmap::Create;
     // SAFETY: caller contract.
     let Some(f) = (unsafe { fs(f) }) else {
@@ -2263,22 +2301,31 @@ pub unsafe extern "C" fn tess_fs_map(
         TESS_MAP_WHOLE => Create::Whole,
         _ => Create::Data,
     };
-    let r = viewed(f, ino, |x, i| x.map_copies(i, logical, how));
+    let r = viewed(f, ino, |x, i| {
+        let nb = if need_bytes == 0 {
+            x.block_size() as u32
+        } else {
+            need_bytes
+        };
+        x.map_copies_bytes(i, logical, nb, how)
+    });
     result(r, |m| {
-        let (l, a, n) = m.unwrap_or((Loc::new(0, 0), tess_core::fs::cache::Alts::NONE, false));
+        let (l, a, blen, n) =
+            m.unwrap_or((Loc::new(0, 0), tess_core::fs::cache::Alts::NONE, 0, false));
         // SAFETY: caller contract.
         unsafe {
             put(
                 loc,
                 tess_loc {
                     disk: l.disk,
+                    len: blen,
                     off: l.off,
                     alt: copies(&a),
                     ino,
                     logical,
                 },
             );
-            put(fresh, n);
+            put(fresh, u8::from(n));
         }
     })
 }
@@ -2307,8 +2354,11 @@ pub unsafe extern "C" fn tess_fs_map_range(
         return TESS_EINVAL;
     }
     result(
-        f.fs().and_then(|x| x.map_whole_range_copies(ino, first, n)),
-        |v| {
+        f.fs().and_then(|x| {
+            let bs = x.block_size() as u32;
+            x.map_whole_range_copies(ino, first, n).map(|v| (v, bs))
+        }),
+        |(v, bs)| {
             for (i, (l, a, u)) in v.iter().enumerate() {
                 // SAFETY: caller contract (n entries, v has n).
                 unsafe {
@@ -2316,6 +2366,7 @@ pub unsafe extern "C" fn tess_fs_map_range(
                         loc.add(i),
                         tess_loc {
                             disk: l.disk,
+                            len: bs,
                             off: l.off,
                             alt: copies(a),
                             ino,
@@ -2353,9 +2404,11 @@ pub unsafe extern "C" fn tess_fs_map_range_for_other(
         return TESS_EINVAL;
     }
     result(
-        f.fs()
-            .and_then(|x| x.map_whole_range_for_other(ino, first, n)),
-        |v| {
+        f.fs().and_then(|x| {
+            let bs = x.block_size() as u32;
+            x.map_whole_range_for_other(ino, first, n).map(|v| (v, bs))
+        }),
+        |(v, bs)| {
             for (i, (l, a, u)) in v.iter().enumerate() {
                 // SAFETY: caller contract (n entries, v has n).
                 unsafe {
@@ -2363,6 +2416,7 @@ pub unsafe extern "C" fn tess_fs_map_range_for_other(
                         loc.add(i),
                         tess_loc {
                             disk: l.disk,
+                            len: bs,
                             off: l.off,
                             alt: copies(a),
                             ino,
@@ -2474,7 +2528,8 @@ pub unsafe extern "C" fn tess_fs_alloc_range(
     )
 }
 
-/// One block of a pool migration: copy `from` to `to`, then switch.
+/// One block or fragment of a pool migration / restripe: copy `len` bytes from
+/// `from` to `to`, then switch.
 #[repr(C)]
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy)]
@@ -2484,6 +2539,7 @@ pub struct tess_migrate {
     pub to_off: u64,
     pub from_disk: u32,
     pub to_disk: u32,
+    pub len: u32,
     /// Copy slot of the block and what the switch does (`MoveItem`).
     pub slot: u8,
     pub how: u8,
@@ -2817,6 +2873,7 @@ pub unsafe extern "C" fn tess_fs_move_alloc(
                         to_off: m.to.off,
                         from_disk: m.from.disk,
                         to_disk: m.to.disk,
+                        len: m.len,
                         slot: m.slot,
                         how: m.how,
                     })
@@ -2860,6 +2917,7 @@ pub unsafe extern "C" fn tess_fs_move_switch(
             logical: m.logical,
             slot: m.slot,
             how: m.how,
+            len: m.len,
             from: Loc::new(m.from_disk, m.from_off),
             to: Loc::new(m.to_disk, m.to_off),
         });
@@ -3223,6 +3281,160 @@ pub unsafe extern "C" fn tess_fs_enable_tiering(f: *mut tess_fs) -> i32 {
     result(f.fs().and_then(Fs::enable_tiering), |()| {})
 }
 
+/// Whether `MOUNT_PREPARE` enabled subblock fragments and inline data on a rw
+/// mount whose descriptor does not yet carry `INCOMPAT_SUBBLOCKS`.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_wants_subblocks(f: *mut tess_fs) -> u8 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return 0;
+    };
+    u8::from(!f.recovery && f.mkfs.is_none() && f.fs.as_ref().is_some_and(Fs::wants_subblocks))
+}
+
+/// Enable `INCOMPAT_SUBBLOCKS` on the mounted file system under the barrier.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_enable_subblocks(f: *mut tess_fs) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    result(f.fs().and_then(Fs::enable_subblocks), |()| {})
+}
+
+/// Read inline bytes of `ino` (live or snapshot view) into `buf[..cap]`: sets
+/// `*is_inline` to `1` and `*out_len` to the bytes copied if `INLINE_DATA` is
+/// set, or `*is_inline` to `0` if `ino` is block-mapped (§7.5).
+///
+/// # Safety
+/// `f` must be live; `buf` writable for `cap` bytes (may be null if `cap == 0`);
+/// `out_len` and `is_inline` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_read_inline(
+    f: *mut tess_fs,
+    ino: u64,
+    buf: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+    is_inline: *mut u8,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    if cap > 0 && buf.is_null() {
+        return TESS_EINVAL;
+    }
+    let dst = if cap == 0 {
+        &mut [][..]
+    } else {
+        // SAFETY: `buf` is non-null and writable for `cap` bytes per caller contract.
+        unsafe { core::slice::from_raw_parts_mut(buf, cap) }
+    };
+    result(viewed(f, ino, |x, i| x.read_inline(i, dst)), |opt| {
+        // SAFETY: caller contract.
+        unsafe {
+            put(is_inline, u8::from(opt.is_some()));
+            put(out_len, opt.unwrap_or(0));
+        }
+    })
+}
+
+/// Write `data[..len]` at `off` into an `INLINE_DATA` regular file if
+/// `new_size.max(off + len)` fits in its inode record tail (§7.5). Sets
+/// `*did_inline` to `1` when written inline, or `0` when block mapping is
+/// needed instead.
+///
+/// # Safety
+/// `f` must be live; `data` readable for `len` bytes (may be null if `len == 0`);
+/// `did_inline` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_write_inline(
+    f: *mut tess_fs,
+    ino: u64,
+    off: u64,
+    data: *const u8,
+    len: usize,
+    new_size: u64,
+    mtime: tess_ts,
+    ctime: tess_ts,
+    now: tess_ts,
+    did_inline: *mut u8,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    if split_view(ino).1.is_some() {
+        return -30; // EROFS
+    }
+    if len > 0 && data.is_null() {
+        return TESS_EINVAL;
+    }
+    let src = if len == 0 {
+        &[][..]
+    } else {
+        // SAFETY: `data` is non-null and readable for `len` bytes per caller contract.
+        unsafe { core::slice::from_raw_parts(data, len) }
+    };
+    let mt = (mtime.sec != 0 || mtime.nsec != 0).then(|| ts(mtime));
+    let ct = (ctime.sec != 0 || ctime.nsec != 0).then(|| ts(ctime));
+    result(
+        f.fs()
+            .and_then(|x| x.write_inline(ino, off, src, new_size, mt, ct, ts(now))),
+        // SAFETY: caller contract.
+        |ok| unsafe { put(did_inline, u8::from(ok)) },
+    )
+}
+
+/// Compact a small block-mapped regular file into `INLINE_DATA` (`restripe` /
+/// `migrate`, §7.5, §10.2). Sets `*compacted` to `1` if compacted.
+///
+/// # Safety
+/// `f` must be live; `data` readable for `size` bytes (may be null if `size == 0`);
+/// `compacted` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_compact_inline(
+    f: *mut tess_fs,
+    ino: u64,
+    data: *const u8,
+    size: u64,
+    now: tess_ts,
+    compacted: *mut u8,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    if split_view(ino).1.is_some() {
+        return -30; // EROFS
+    }
+    let Ok(sz) = usize::try_from(size) else {
+        return TESS_EINVAL;
+    };
+    if sz > 0 && data.is_null() {
+        return TESS_EINVAL;
+    }
+    let src = if sz == 0 {
+        &[][..]
+    } else {
+        // SAFETY: `data` is non-null and readable for `sz` bytes per caller contract.
+        unsafe { core::slice::from_raw_parts(data, sz) }
+    };
+    result(
+        f.fs()
+            .and_then(|x| x.compact_inline(ino, src, size, ts(now))),
+        // SAFETY: caller contract.
+        |ok| unsafe { put(compacted, u8::from(ok)) },
+    )
+}
+
 /// Pool, data copies, `fast_tier_blocks`, `ILL_PLACED` flag, and decayed
 /// `FILE_HEAT` of `ino` (§17.2, §17.4).
 ///
@@ -3541,17 +3753,18 @@ pub unsafe extern "C" fn tess_fs_extents(
     if out.is_null() {
         return TESS_EINVAL;
     }
-    match viewed(f, ino, |x, i| x.extents(i, from, max as usize)) {
+    match viewed(f, ino, |x, i| x.extents_bytes(i, from, max as usize)) {
         Ok(v) => {
-            for (i, (l, loc, n, uw)) in v.iter().enumerate() {
+            for (i, (l, loc, len, uw, inl)) in v.iter().enumerate() {
                 // SAFETY: caller contract: `i < max`.
                 unsafe {
                     out.add(i).write(tess_extent {
                         logical: *l,
                         off: loc.off,
-                        count: *n,
+                        len: *len,
                         disk: loc.disk,
                         unwritten: *uw,
+                        inline_data: u8::from(*inl),
                     });
                 }
             }

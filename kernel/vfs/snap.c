@@ -19,8 +19,6 @@
 
 #include "../tessera.h"
 
-#define TESS_SNAPDIR_NAME ".snapshots"
-
 /* Inode number of the root directory's `.snapshots`; an independent
  * fileset's is this minus its fileset id. Above every user and snapshot
  * inode (ids below 2^22: below 2^62). */
@@ -152,15 +150,22 @@ static struct inode *tess_snapdir_inode(struct super_block *sb, u32 space)
 	return inode;
 }
 
+/* Whether `name` in `dir` is `.snapshots` of the live root directory or of
+ * the root of an independent fileset. May sleep (`dir_snap_space`). */
+bool tess_is_snapdir_name(struct inode *dir, const struct qstr *name)
+{
+	u32 space;
+
+	return dir && name->len == sizeof(TESS_SNAPDIR_NAME) - 1 &&
+	       !memcmp(name->name, TESS_SNAPDIR_NAME, name->len) &&
+	       !dir_snap_space(dir, &space);
+}
+
 /* Whether `d` in `dir` is `.snapshots` of the live root directory or of
  * the root of an independent fileset. */
 bool tess_is_snapdir(struct inode *dir, struct dentry *d)
 {
-	u32 space;
-
-	return d->d_name.len == sizeof(TESS_SNAPDIR_NAME) - 1 &&
-	       !memcmp(d->d_name.name, TESS_SNAPDIR_NAME, d->d_name.len) &&
-	       !dir_snap_space(dir, &space);
+	return tess_is_snapdir_name(dir, &d->d_name);
 }
 
 /* An entry of `.snapshots`: valid while the snapshot exists. */

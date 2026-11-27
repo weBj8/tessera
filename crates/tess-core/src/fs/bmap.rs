@@ -90,7 +90,7 @@ fn span(per: u64, level: u8) -> Option<u64> {
 
 /// References of a window of [`Ctx::block_refs_from`] and where the next
 /// starts.
-type RefsPage = (Vec<(DiskAddr, u8)>, Option<u64>);
+type RefsPage = (Vec<(DiskAddr, u16, u8)>, Option<u64>);
 
 /// A window of [`Ctx::block_refs_from`].
 struct RefsWin {
@@ -315,30 +315,186 @@ impl Ctx<'_> {
             np.addr = a.addr;
         } else {
             let d_val = *d;
-            let (q, n) = self.alloc_file_data(ino, &d_val, logical)?;
+            let (q, n) = self.alloc_file_data_sub(ino, &d_val, logical, p.nsub)?;
             if q.replicas().count() < usize::from(n) {
                 self.tx.x().short.push(ino);
             }
             // Preallocated blocks hold nothing to copy.
             if p.flags & ptr_flags::UNWRITTEN == 0 {
-                let bs = self.geo.block_size() as u64;
+                let len = u64::from(p.nsub) * self.geo.sub_size();
                 let ((from, from_alt), (to, alt)) = (self.locs(p)?, self.locs(&q)?);
                 self.tx.copy.push(super::cache::Copy {
                     from,
                     from_alt,
                     to,
                     alt,
-                    len: bs,
+                    len,
                 });
                 self.tx.x().owners.push((to, ino, logical));
             }
             np.addr = q.addr;
+            np.nsub = q.nsub;
         }
         // The new block's copies are all written fresh.
         np.flags &= !ptr_flags::STALE_MASK;
         np.birth = self.geo.snap_epoch;
         self.set_ptr(ino, d.generation, at, &np)?;
         self.release_ptr(ino, p)
+    }
+
+    /// Promote a regular file from `INLINE_DATA` to block-mapped (§7.5):
+    /// spills large inline xattrs if the tail lacks 2 pointer slots, allocates
+    /// `first_nsub` subblocks at logical block 0 with the existing inline bytes
+    /// (when `d.size > 0`), and clears `INLINE_DATA`.
+    #[inline(never)]
+    pub(crate) fn promote_inline(&mut self, ino: u64, first_nsub: u16) -> Result<(), FsError> {
+        let d = self.inode(ino)?;
+        if d.flags & inode::iflags::INLINE_DATA == 0
+            || d.mode & tess_format::inode::mode::S_IFMT != tess_format::inode::mode::S_IFREG
+        {
+            return Ok(());
+        }
+        let inline_bytes = inode::inline_data(self.rec(ino)?, &d)?.to_vec();
+        let saved_size = d.size;
+        if d.xattr_len > 0 && tail_ptr_count(self.geo.inode_size, d.xattr_len) < 2 {
+            let (_, xlist) = self.xattrs(ino)?;
+            let mut d_tmp = self.inode(ino)?;
+            let cap = inode::inline_capacity(self.geo.inode_size, d_tmp.xattr_len);
+            d_tmp.flags &= !inode::iflags::INLINE_DATA;
+            d_tmp.size = 0;
+            d_tmp.levels = 0;
+            self.put_inode(ino, &d_tmp)?;
+            {
+                let rec = self.rec_mut(ino)?;
+                let tail = inode::tail_mut(rec)?;
+                tail.get_mut(..cap).ok_or(FsError::Corrupt)?.fill(0);
+                inode::reseal_record(rec)?;
+            }
+            self.put_xattrs(ino, &xlist, d_tmp.ctime)?;
+        } else {
+            let mut d_tmp = self.inode(ino)?;
+            let cap = inode::inline_capacity(self.geo.inode_size, d_tmp.xattr_len);
+            d_tmp.flags &= !inode::iflags::INLINE_DATA;
+            d_tmp.levels = 0;
+            self.put_inode(ino, &d_tmp)?;
+            let rec = self.rec_mut(ino)?;
+            let tail = inode::tail_mut(rec)?;
+            tail.get_mut(..cap).ok_or(FsError::Corrupt)?.fill(0);
+            inode::reseal_record(rec)?;
+        }
+        let mut d2 = self.inode(ino)?;
+        d2.size = saved_size;
+        if inline_bytes.is_empty() {
+            return self.put_inode(ino, &d2);
+        }
+        let s = self.geo.subs_per_block() as u16;
+        let min_nsub = (saved_size.div_ceil(self.geo.sub_size()) as u16).clamp(1, s);
+        let nsub = first_nsub.max(min_nsub).min(s);
+        let (p, n) = self.alloc_file_data_sub(ino, &d2, 0, nsub)?;
+        if p.replicas().count() < usize::from(n) {
+            self.tx.x().short.push(ino);
+        }
+        let total = usize::from(nsub) * (self.geo.sub_size() as usize);
+        let mut buf = alloc::vec![0u8; total];
+        buf.get_mut(..inline_bytes.len())
+            .ok_or(FsError::Corrupt)?
+            .copy_from_slice(&inline_bytes);
+        let (loc, alt) = self.locs(&p)?;
+        self.tx.data.push((loc, alt, buf));
+        d2 = self.inode(ino)?;
+        d2.size = saved_size;
+        d2.nsub += u64::from(nsub);
+        self.put_inode(ino, &d2)?;
+        self.set_tail_ptr(ino, 0, &p)
+    }
+
+    /// Grow an existing subblock fragment `ptr` (`ptr.nsub < want_nsub`) at
+    /// `logical` of `ino` to `want_nsub` subblocks: in place when unshared and
+    /// trailing subblocks are free on every replica, else relocated.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn grow_data_ptr(
+        &mut self,
+        ino: u64,
+        d: &inode::DiskInode,
+        at: Parent,
+        ptr: &BlockPtr,
+        logical: u64,
+        want_nsub: u16,
+        create: Create,
+    ) -> Result<BlockPtr, FsError> {
+        let old_nsub = ptr.nsub;
+        let was_unwritten = ptr.flags & ptr_flags::UNWRITTEN != 0;
+        if create == Create::Whole || was_unwritten {
+            let (mut q, n) = self.alloc_file_data_sub(ino, d, logical, want_nsub)?;
+            if q.replicas().count() < usize::from(n) {
+                self.tx.x().short.push(ino);
+            }
+            q.flags |= ptr_flags::UNWRITTEN;
+            self.release_ptr(ino, ptr)?;
+            self.set_ptr(ino, d.generation, at, &q)?;
+            self.add_nsub_count(ino, want_nsub - old_nsub, true)?;
+            return Ok(q);
+        }
+        let sub = self.geo.sub_size();
+        let old_bytes = u64::from(old_nsub) * sub;
+        let new_bytes = u64::from(want_nsub) * sub;
+        let can_in_place = !self.shared(ino, ptr)?
+            && ptr.flags & ptr_flags::STALE_MASK == 0
+            && self.copies_on_down(ptr) == 0;
+        if can_in_place {
+            let sp = self.savepoint();
+            let mut all_ok = true;
+            for (_, a) in ptr.replicas() {
+                if !self.try_grow_sub_in_place(*a, old_nsub, want_nsub)? {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                let mut np = *ptr;
+                np.nsub = want_nsub;
+                if create != Create::Piece {
+                    let (loc, alt) = self.locs(&np)?;
+                    let zloc = super::cache::Loc::new(loc.disk, loc.off + old_bytes);
+                    self.tx
+                        .zero
+                        .push((zloc, alt.shifted(old_bytes), new_bytes - old_bytes));
+                    self.tx.x().owners.push((zloc, ino, logical));
+                }
+                self.set_ptr(ino, d.generation, at, &np)?;
+                self.add_nsub_count(ino, want_nsub - old_nsub, true)?;
+                return Ok(np);
+            }
+            self.rollback(sp);
+        }
+        let (q, n) = self.alloc_file_data_sub(ino, d, logical, want_nsub)?;
+        if q.replicas().count() < usize::from(n) {
+            self.tx.x().short.push(ino);
+        }
+        if ptr.flags & ptr_flags::UNWRITTEN == 0 {
+            let ((from, from_alt), (to, alt)) = (self.locs(ptr)?, self.locs(&q)?);
+            self.tx.copy.push(super::cache::Copy {
+                from,
+                from_alt,
+                to,
+                alt,
+                len: old_bytes,
+            });
+            self.tx.x().owners.push((to, ino, logical));
+        }
+        if create != Create::Piece {
+            let (to, alt) = self.locs(&q)?;
+            let zloc = super::cache::Loc::new(to.disk, to.off + old_bytes);
+            self.tx
+                .zero
+                .push((zloc, alt.shifted(old_bytes), new_bytes - old_bytes));
+            self.tx.x().owners.push((zloc, ino, logical));
+        }
+        self.release_ptr(ino, ptr)?;
+        self.set_ptr(ino, d.generation, at, &q)?;
+        self.add_nsub_count(ino, want_nsub - old_nsub, true)?;
+        Ok(q)
     }
 
     /// Release the whole shared subtree at `p` (of `level`) without
@@ -367,19 +523,61 @@ impl Ctx<'_> {
             n = 1;
         }
         self.release_ptr(ino, p)?;
-        self.add_nsub(ino, false)?;
+        self.add_nsub_count(ino, p.nsub, false)?;
         Ok(n)
     }
 
-    /// Map `logical` of `ino`. Unless `create` is [`Create::No`], holes
-    /// (and missing indirect blocks) are allocated.
+    /// Map `logical` of `ino` for a whole-block caller.
     pub fn bmap(
         &mut self,
         ino: u64,
         logical: u64,
         create: Create,
     ) -> Result<Option<Mapped>, FsError> {
+        let bs = self.geo.block_size() as u32;
+        self.bmap_bytes(ino, logical, create, bs)
+    }
+
+    /// Map `logical` of `ino` needing `need_bytes` (`1..=block_size`) inside
+    /// that block. Unless `create` is [`Create::No`], holes (and missing
+    /// indirect blocks) are allocated, using tight 2 KiB subblock fragments
+    /// (`1..=S-1`) for the tail block of a regular file when `has_subblocks`
+    /// is active (§10.2).
+    pub fn bmap_bytes(
+        &mut self,
+        ino: u64,
+        logical: u64,
+        create: Create,
+        need_bytes: u32,
+    ) -> Result<Option<Mapped>, FsError> {
         let alloc = create != Create::No;
+        let bs = self.geo.block_size() as u64;
+        let s_sub = self.geo.subs_per_block() as u16;
+        if ino >= super::geo::sysino::FIRST_USER {
+            let d0 = self.inode(ino)?;
+            if d0.flags & inode::iflags::INLINE_DATA != 0
+                && d0.mode & tess_format::inode::mode::S_IFMT == tess_format::inode::mode::S_IFREG
+            {
+                if !alloc {
+                    return Ok(None);
+                }
+                let want0 = if logical > 0
+                    || !self.has_subblocks
+                    || create != Create::Data
+                    || u64::from(need_bytes) >= bs
+                {
+                    s_sub
+                } else {
+                    let bytes = u64::from(need_bytes.max(1)).max(d0.size);
+                    if bytes >= bs {
+                        s_sub
+                    } else {
+                        (bytes.div_ceil(self.geo.sub_size()) as u16).clamp(1, s_sub)
+                    }
+                };
+                self.promote_inline(ino, want0)?;
+            }
+        }
         if alloc {
             // Writes go to private blocks (§16.1).
             self.cow_path(
@@ -391,6 +589,34 @@ impl Ctx<'_> {
                 ),
             )?;
         }
+        let want_nsub = if !alloc
+            || !self.has_subblocks
+            || ino < super::geo::sysino::FIRST_USER
+            || create != Create::Data
+            || u64::from(need_bytes) >= bs
+        {
+            s_sub
+        } else {
+            let d_cur = self.inode(ino)?;
+            if d_cur.mode & tess_format::inode::mode::S_IFMT != tess_format::inode::mode::S_IFREG
+                || d_cur.size > (logical + 1).saturating_mul(bs)
+                || self.next_mapped(ino, logical + 1)?.is_some()
+            {
+                s_sub
+            } else {
+                let cur_in_blk = if d_cur.size > logical.saturating_mul(bs) {
+                    (d_cur.size - logical * bs).min(bs)
+                } else {
+                    0
+                };
+                let bytes = u64::from(need_bytes.max(1)).max(cur_in_blk);
+                if bytes >= bs {
+                    s_sub
+                } else {
+                    (bytes.div_ceil(self.geo.sub_size()) as u16).clamp(1, s_sub)
+                }
+            }
+        };
         let per = self.per_ind();
         let (path, n, d) = loop {
             let d = self.inode(ino)?;
@@ -439,7 +665,7 @@ impl Ctx<'_> {
                 return Err(FsError::Corrupt);
             }
             self.set_ptr(ino, d.generation, at, &given)?;
-            self.add_nsub(ino, true)?;
+            self.add_nsub_count(ino, given.nsub, true)?;
             return Ok(Some(Mapped {
                 addr: given.addr[0],
                 ptr: given,
@@ -448,6 +674,9 @@ impl Ctx<'_> {
             }));
         }
         if !ptr.is_hole() {
+            if alloc && ptr.nsub < want_nsub {
+                ptr = self.grow_data_ptr(ino, &d, at, &ptr, logical, want_nsub, create)?;
+            }
             // Written now: copies on down disks miss it and go stale
             // (§12.7), in the same transaction, so readers and the repair
             // know before the write is made.
@@ -507,7 +736,7 @@ impl Ctx<'_> {
                 self.alloc_meta_ptr()?
             }
             _ => {
-                let (p, n) = self.alloc_file_data(ino, &d, logical)?;
+                let (p, n) = self.alloc_file_data_sub(ino, &d, logical, want_nsub)?;
                 if p.replicas().count() < usize::from(n) {
                     self.tx.x().short.push(ino);
                 }
@@ -520,7 +749,7 @@ impl Ctx<'_> {
             Create::Meta | Create::Piece | Create::No | Create::Place(_) => {}
         }
         self.set_ptr(ino, d.generation, at, &p)?;
-        self.add_nsub(ino, true)?;
+        self.add_nsub_count(ino, p.nsub, true)?;
         Ok(Some(Mapped {
             addr: p.addr[0],
             ptr: p,
@@ -620,7 +849,7 @@ impl Ctx<'_> {
         let Some(p) = self.remap(ino, from, |_| Ok(BlockPtr::NULL))? else {
             return Err(FsError::Corrupt);
         };
-        self.add_nsub(ino, false)?;
+        self.add_nsub_count(ino, p.nsub, false)?;
         self.bmap(ino, to, Create::Place(p))?;
         Ok(())
     }
@@ -664,21 +893,22 @@ impl Ctx<'_> {
         (main, main)
     }
 
-    /// Allocate a data block for `logical` of `ino`, spilling from the
-    /// fast-tier pool to `d.pool` with `ILL_PLACED` set if the fast tier is
-    /// out of space (§17.2).
-    fn alloc_file_data(
+    /// Allocate `nsub` subblocks (`1..=S`) for `logical` of `ino`, spilling
+    /// from the fast-tier pool to `d.pool` with `ILL_PLACED` set if the fast
+    /// tier is out of space (§10.2, §17.2).
+    fn alloc_file_data_sub(
         &mut self,
         ino: u64,
         d: &tess_format::inode::DiskInode,
         logical: u64,
+        nsub: u16,
     ) -> Result<(BlockPtr, u8), FsError> {
         let (pref, fallback) = self.target_data_pool(d, logical);
         let n = self.data_copies(d);
-        match self.alloc_ptr(super::geo::Use::Data(pref), n) {
+        match self.alloc_sub_ptr(super::geo::Use::Data(pref), n, nsub) {
             Ok(p) => Ok((p, n)),
             Err(FsError::NoSpace) if pref != fallback => {
-                let p = self.alloc_ptr(super::geo::Use::Data(fallback), n)?;
+                let p = self.alloc_sub_ptr(super::geo::Use::Data(fallback), n, nsub)?;
                 let mut d2 = self.inode(ino)?;
                 if d2.flags & inode::iflags::ILL_PLACED == 0 {
                     d2.flags |= inode::iflags::ILL_PLACED;
@@ -690,15 +920,28 @@ impl Ctx<'_> {
         }
     }
 
-    fn add_nsub(&mut self, ino: u64, grow: bool) -> Result<(), FsError> {
+    pub(crate) fn add_nsub_count(
+        &mut self,
+        ino: u64,
+        count: u16,
+        grow: bool,
+    ) -> Result<(), FsError> {
+        if count == 0 {
+            return Ok(());
+        }
         let mut d = self.inode(ino)?;
-        let s = u64::from(self.geo.subs_per_block());
+        let c = u64::from(count);
         d.nsub = if grow {
-            d.nsub + s
+            d.nsub + c
         } else {
-            d.nsub.checked_sub(s).ok_or(FsError::Corrupt)?
+            d.nsub.checked_sub(c).ok_or(FsError::Corrupt)?
         };
         self.put_inode(ino, &d)
+    }
+
+    fn add_nsub(&mut self, ino: u64, grow: bool) -> Result<(), FsError> {
+        let s = self.geo.subs_per_block() as u16;
+        self.add_nsub_count(ino, s, grow)
     }
 
     /// Free every block mapping logical blocks `>= from`, and indirect
@@ -788,7 +1031,7 @@ impl Ctx<'_> {
             }
             *budget -= 1;
             self.release_ptr(ino, p)?;
-            self.add_nsub(ino, false)?;
+            self.add_nsub_count(ino, p.nsub, false)?;
             return Ok(true);
         }
         let per = self.per_ind();
@@ -831,7 +1074,7 @@ impl Ctx<'_> {
             return Ok(false);
         }
         self.release_ptr(ino, p)?;
-        self.add_nsub(ino, false)?;
+        self.add_nsub_count(ino, p.nsub, false)?;
         Ok(true)
     }
 
@@ -928,15 +1171,15 @@ impl Ctx<'_> {
         Ok(None)
     }
 
-    /// Every block the block map of `ino` references, with its level
-    /// (0 = data, else indirect), in tree order (fsck). An entry with level
-    /// [`SAME_FG`] is no reference: its block has two copies in one
-    /// failure group.
-    pub(crate) fn block_refs(&mut self, ino: u64) -> Result<Vec<(DiskAddr, u8)>, FsError> {
+    /// Every block or fragment the block map of `ino` references, with its
+    /// `nsub` count and level (0 = data, else indirect), in tree order (fsck).
+    /// An entry with level [`SAME_FG`] is no reference: its block has two
+    /// copies in one failure group.
+    pub(crate) fn block_refs(&mut self, ino: u64) -> Result<Vec<(DiskAddr, u16, u8)>, FsError> {
         let d = self.inode(ino)?;
         let mut out = Vec::new();
         for (_, a) in d.xattr_blk.replicas() {
-            out.push((*a, 0));
+            out.push((*a, d.xattr_blk.nsub, 0));
         }
         if d.flags & inode::iflags::INLINE_DATA != 0 {
             return Ok(out);
@@ -980,7 +1223,7 @@ impl Ctx<'_> {
         let mut out = Vec::new();
         if from == 0 {
             for (_, a) in d.xattr_blk.replicas() {
-                out.push((*a, 0));
+                out.push((*a, d.xattr_blk.nsub, 0));
             }
         }
         if d.flags & inode::iflags::INLINE_DATA != 0 {
@@ -1029,7 +1272,7 @@ impl Ctx<'_> {
         level: u8,
         first: u64,
         w: &mut RefsWin,
-        out: &mut Vec<(DiskAddr, u8)>,
+        out: &mut Vec<(DiskAddr, u16, u8)>,
     ) -> Result<(), FsError> {
         if first >= w.from {
             self.refs_ptr(p, level, out);
@@ -1070,9 +1313,9 @@ impl Ctx<'_> {
     }
 
     /// List the copies of `p` (and a same failure group report).
-    fn refs_ptr(&self, p: &BlockPtr, level: u8, out: &mut Vec<(DiskAddr, u8)>) {
+    fn refs_ptr(&self, p: &BlockPtr, level: u8, out: &mut Vec<(DiskAddr, u16, u8)>) {
         for (_, a) in p.replicas() {
-            out.push((*a, level));
+            out.push((*a, p.nsub, level));
         }
         let mut fgs: Vec<u32> = Vec::new();
         for (_, a) in p.replicas() {
@@ -1080,7 +1323,7 @@ impl Ctx<'_> {
         }
         fgs.sort_unstable();
         if fgs.windows(2).any(|w| w.first() == w.get(1)) {
-            out.push((p.addr[0], SAME_FG));
+            out.push((p.addr[0], p.nsub, SAME_FG));
         }
     }
 
@@ -1092,11 +1335,11 @@ impl Ctx<'_> {
         p: &BlockPtr,
         level: u8,
         first: u64,
-        out: &mut Vec<(DiskAddr, u8)>,
+        out: &mut Vec<(DiskAddr, u16, u8)>,
     ) -> Result<(), FsError> {
         // Every copy is referenced (§12).
         for (_, a) in p.replicas() {
-            out.push((*a, level));
+            out.push((*a, p.nsub, level));
         }
         // Two copies in one failure group (§12.2): reported by fsck.
         let mut fgs: Vec<u32> = Vec::new();
@@ -1105,7 +1348,7 @@ impl Ctx<'_> {
         }
         fgs.sort_unstable();
         if fgs.windows(2).any(|w| w.first() == w.get(1)) {
-            out.push((p.addr[0], SAME_FG));
+            out.push((p.addr[0], p.nsub, SAME_FG));
         }
         if level == 0 {
             return Ok(());

@@ -1015,6 +1015,94 @@ sys.exit(1)' $m/outside $m/proj/outside && rm $m/outside"
 	grep -q '^tessera_membership_epoch [1-9]' "$LOGS/cluster.scrape"
 	vm "${VMS[2]}" "rm -f /etc/default/tesserad /etc/tessera/metrics.token && systemctl restart tesserad && sleep 2"
 
+	log "Issue #1 regression: RCU-walk d_revalidate on .snapshots never sleeps"
+	vm "${VMS[0]}" "tess fileset create rcufset -J $m/rcufset --independent && echo rcu-ok >$m/rcufset/f.txt && sync"
+	vm "${VMS[0]}" "tess snapshot create $m s_rcu --fileset rcufset && tess snapshot create $m s_glob"
+	for v in "${VMS[@]}"; do
+		vm "$v" "for i in \$(seq 400); do
+			stat $m/rcufset/.snapshots/s_rcu/f.txt $m/.snapshots/s_glob $m/rcufset/no_snap/.snapshots >/dev/null 2>&1 || true
+		done" &
+	done
+	vm "${VMS[1]}" "for i in \$(seq 20); do tess snapshot list $m >/dev/null; done"
+	wait
+	for v in "${VMS[@]}"; do
+		if vm "$v" "dmesg | grep -E 'Voluntary context switch within RCU|suspicious RCU usage'"; then
+			log "FAIL: RCU warning on $v"
+			return 1
+		fi
+	done
+	vm "${VMS[0]}" "tess snapshot delete $m s_rcu && tess snapshot delete $m s_glob && tess fileset unlink $m rcufset && tess fileset delete $m rcufset"
+
+	log "inline file data (<= 768 B), 2 KiB subblock packing, and online restripe compaction"
+	local sha_inl sha_tail
+	vm "${VMS[0]}" "mkdir -p $m/subtest && head -c 500 /dev/urandom >$m/subtest/inl.bin && sync"
+	sha_inl=$(vm "${VMS[0]}" "sha256sum <$m/subtest/inl.bin | awk '{print \$1}'")
+	[ "$(vm "${VMS[0]}" "stat -c %b $m/subtest/inl.bin")" = 0 ]
+	[ "$(vm "${VMS[1]}" "stat -c %b $m/subtest/inl.bin")" = 0 ]
+	[ "$(same sha $m/subtest/inl.bin)" = "$sha_inl" ]
+	# Verify FS_IOC_FIEMAP reports FIEMAP_EXTENT_DATA_INLINE (0x200) and exact 500-byte length.
+	vm "${VMS[0]}" "python3 -c '
+import fcntl, os, struct
+FS_IOC_FIEMAP = 0xC020660B
+FIEMAP_EXTENT_DATA_INLINE = 0x00000200
+buf = bytearray(32 + 56)
+struct.pack_into(\"=QQIIII\", buf, 0, 0, 1 << 20, 0, 0, 1, 0)
+fd = os.open(\"$m/subtest/inl.bin\", os.O_RDONLY)
+fcntl.ioctl(fd, FS_IOC_FIEMAP, buf)
+os.close(fd)
+_, _, mapped, _ = struct.unpack_from(\"=IIII\", buf, 16)
+log_off, phys_off, length, _, _, flags, _, _ = struct.unpack_from(\"=QQQQQIII\", buf, 32)
+assert mapped == 1 and log_off == 0 and length == 500 and (flags & FIEMAP_EXTENT_DATA_INLINE), (mapped, log_off, phys_off, length, hex(flags))
+'"
+	# Promote inline -> 1 subblock (2 KiB = 4 x 512B sectors) by growing to 1500 B on node 2.
+	vm "${VMS[1]}" "head -c 1000 /dev/urandom >>$m/subtest/inl.bin && sync"
+	sha_inl=$(vm "${VMS[1]}" "sha256sum <$m/subtest/inl.bin | awk '{print \$1}'")
+	[ "$(vm "${VMS[1]}" "stat -c %s:%b $m/subtest/inl.bin")" = "1500:4" ]
+	[ "$(same sha $m/subtest/inl.bin)" = "$sha_inl" ]
+	# Multi-block tail fragment: 70000 B = 64 KiB (128 sectors) + 6 KiB (12 sectors) = 140 sectors.
+	vm "${VMS[2]}" "head -c 70000 /dev/urandom >$m/subtest/tail70k.bin && sync"
+	sha_tail=$(vm "${VMS[2]}" "sha256sum <$m/subtest/tail70k.bin | awk '{print \$1}'")
+	[ "$(vm "${VMS[2]}" "stat -c %s:%b $m/subtest/tail70k.bin")" = "70000:140" ]
+	[ "$(same sha $m/subtest/tail70k.bin)" = "$sha_tail" ]
+	# Truncate 1500 B block-mapped file down to 512 B (still 1 subblock = 4 sectors), O_DIRECT read,
+	# then online `tess fs restripe` compacts it back into INLINE_DATA (0 sectors)!
+	vm "${VMS[0]}" "truncate -s 512 $m/subtest/inl.bin && sync"
+	[ "$(vm "${VMS[0]}" "stat -c %s:%b $m/subtest/inl.bin")" = "512:4" ]
+	[ "$(vm "${VMS[1]}" "dd if=$m/subtest/inl.bin bs=512 iflag=direct status=none | sha256sum")" = "$(vm "${VMS[0]}" "sha256sum <$m/subtest/inl.bin")" ]
+	vm "${VMS[0]}" "tess fs restripe fs3" | grep -q 'Done'
+	[ "$(vm "${VMS[0]}" "stat -c %s:%b $m/subtest/inl.bin")" = "512:0" ]
+	[ "$(vm "${VMS[2]}" "dd if=$m/subtest/inl.bin bs=512 iflag=direct status=none | sha256sum")" = "$(vm "${VMS[0]}" "sha256sum <$m/subtest/inl.bin")" ]
+	# Pack 32 x 2 KiB files on node 0 and verify 4 sectors each + cross-node integrity + mmap.
+	vm "${VMS[0]}" "python3 -c '
+import mmap, os, hashlib
+os.makedirs(\"$m/subtest/pack\", exist_ok=True)
+for i in range(32):
+    p = f\"$m/subtest/pack/f{i:02d}\"
+    data = bytes([(i * 37 + j) & 0xff for j in range(2048)])
+    with open(p, \"wb\") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    st = os.stat(p)
+    assert st.st_blocks == 4, (i, st.st_blocks)
+with open(\"$m/subtest/pack/f07\", \"r+b\") as f:
+    mm = mmap.mmap(f.fileno(), 2048)
+    assert mm[0] == (7 * 37) & 0xff
+    mm[0:4] = b\"MMAP\"
+    mm.flush()
+    mm.close()
+'"
+	vm "${VMS[1]}" "python3 -c '
+for i in range(32):
+    p = f\"$m/subtest/pack/f{i:02d}\"
+    got = open(p, \"rb\").read()
+    exp = bytearray([(i * 37 + j) & 0xff for j in range(2048)])
+    if i == 7:
+        exp[0:4] = b\"MMAP\"
+    assert got == bytes(exp), i
+'"
+	vm "${VMS[0]}" "rm -rf $m/subtest && sync"
+
 	log "umount everywhere, remount everywhere"
 	for v in "${VMS[@]}"; do
 		vm "$v" "umount $m"

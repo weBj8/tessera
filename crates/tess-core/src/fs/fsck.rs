@@ -62,8 +62,7 @@ type Steps13 = (Report, Vec<Fix>, BTreeMap<u64, Ino>);
 enum Fix {
     MapFree(u64),
     Nlink(u64, DiskInode),
-    MarkUsed(u32, u64),
-    FreeBlock(u32, u64),
+    SetSubMask(u32, u64, u32),
     FreeInode(u64, DiskInode),
 }
 
@@ -74,6 +73,8 @@ const REFS_WINDOW: u32 = 64;
 /// do not change: the check runs unmounted everywhere). Each retry used to
 /// walk everything again; with more metadata than the cache holds, the
 /// reads of one pass evicted those of the last and the check never ended.
+type BlockRef = (tess_format::addr::DiskAddr, u16, u8);
+
 #[derive(Debug, Default)]
 pub struct Memo {
     ino_states: BTreeMap<u32, Vec<(u64, InoState)>>,
@@ -84,11 +85,11 @@ pub struct Memo {
     /// the start each time, its first blocks were evicted again before
     /// its last ones came, and the check never ended).
     dir_partial: BTreeMap<u64, (u64, Vec<super::dir::DirEntryOut>)>,
-    refs: BTreeMap<u64, Vec<(tess_format::addr::DiskAddr, u8)>>,
+    refs: BTreeMap<u64, Vec<BlockRef>>,
     /// Block maps walked in part: the logical block to go on from and the
     /// references so far.
-    refs_partial: BTreeMap<u64, (u64, Vec<(tess_format::addr::DiskAddr, u8)>)>,
-    used: BTreeMap<(u32, u32), Vec<u64>>,
+    refs_partial: BTreeMap<u64, (u64, Vec<BlockRef>)>,
+    used: BTreeMap<(u32, u32), Vec<(u64, u32)>>,
     /// The step the last round stopped in (progress reports).
     step: u8,
     /// Whether the file system keeps quotas (§16.3), read once: later
@@ -338,6 +339,19 @@ impl Fs {
                 r.problems
                     .push(format!("inode {ino}: flagged (orphan or damaged)"));
             }
+            if i.d.flags & tess_format::inode::iflags::INLINE_DATA != 0 {
+                let want_nsub = if i.d.xattr_blk.is_hole() {
+                    0
+                } else {
+                    u64::from(geo.subs_per_block())
+                };
+                if i.d.nsub != want_nsub {
+                    r.problems.push(format!(
+                        "inode {ino}: inline data inode records nsub {}, expected {want_nsub}",
+                        i.d.nsub
+                    ));
+                }
+            }
         }
         Ok((r, fixes, inos))
     }
@@ -413,7 +427,7 @@ impl Fs {
                     if need.0 && self.reads_backlog_full() {
                         break;
                     }
-                    if let Some(v) = need.take(self.run(|c| c.used_blocks(reg, d.index)))? {
+                    if let Some(v) = need.take(self.run(|c| c.used_block_masks(reg, d.index)))? {
                         memo.used.insert((reg, d.index), v);
                     }
                 }
@@ -426,15 +440,16 @@ impl Fs {
             // walk above, or the check starts over and never ends.
             let mut dead = BTreeMap::new();
             self.add_dead_lists(&geo, &mut dead)?;
-            let mut marked: BTreeSet<(u32, u64)> = BTreeSet::new();
+            let mut marked: BTreeMap<(u32, u64), u32> = BTreeMap::new();
             for (&(_, disk), v) in &memo.used {
-                for &b in v {
-                    marked.insert((disk, b));
+                for &(b, mask) in v {
+                    marked.insert((disk, b), mask);
                 }
             }
-            let mut refs: BTreeMap<(u32, u64), u64> = BTreeMap::new();
+            let s_sub = geo.subs_per_block();
+            let mut refs: BTreeMap<(u32, u64), (u32, u64)> = BTreeMap::new();
             for (&ino, list) in memo.refs.iter().chain(dead.iter()) {
-                for &(a, lv) in list {
+                for &(a, nsub, lv) in list {
                     if lv == super::bmap::SAME_FG {
                         r.problems.push(format!(
                             "inode {ino}: block {}:{} has two copies in one failure group",
@@ -442,44 +457,58 @@ impl Fs {
                         ));
                         continue;
                     }
-                    let b = match geo.addr_block(a) {
-                        Ok(b) if geo.disk(a.disk).is_ok_and(|d| b < d.n_blocks) => b,
+                    let (b, sub_off) = match geo.addr_sub(a, nsub) {
+                        Ok((b, sub_off)) if geo.disk(a.disk).is_ok_and(|d| b < d.n_blocks) => {
+                            (b, sub_off)
+                        }
                         _ => {
                             r.problems.push(format!(
-                                "inode {ino}: block address {}:{} out of range",
+                                "inode {ino}: block address {}:{} (nsub {nsub}) out of range",
                                 a.disk, a.sub
                             ));
                             continue;
                         }
                     };
-                    if let Some(other) = refs.insert((a.disk, b), ino) {
+                    let m = super::alloc::subblock_mask(sub_off, nsub, s_sub);
+                    let entry = refs.entry((a.disk, b)).or_insert((0, ino));
+                    if entry.0 & m != 0 {
                         r.problems.push(format!(
-                            "block {}:{b}: referenced by inodes {other} and {ino}",
-                            a.disk
+                            "block {}:{b}: referenced by inodes {} and {ino}",
+                            a.disk, entry.1
                         ));
                     }
+                    entry.0 |= m;
                 }
             }
             // The inode file's first block (named by the descriptor) and the
             // descriptor areas.
             for (_, a) in geo.ifile_root.replicas() {
-                refs.insert((a.disk, geo.addr_block(*a)?), sysino::INODE_FILE);
+                refs.insert(
+                    (a.disk, geo.addr_block(*a)?),
+                    (u32::MAX, sysino::INODE_FILE),
+                );
             }
             let reserved = DESC_AREA.div_ceil(geo.block_size() as u64);
             r.blocks = refs.len() as u64;
-            for &(disk, b) in refs.keys() {
-                if !marked.contains(&(disk, b)) {
+            for (&(disk, b), &(want_mask, _)) in &refs {
+                let have_mask = marked.get(&(disk, b)).copied().unwrap_or(0);
+                if (want_mask & !have_mask) != 0 {
                     r.problems.push(format!(
                         "block {disk}:{b}: in use but free in the allocation map"
                     ));
-                    fixes.push(Fix::MarkUsed(disk, b));
+                    fixes.push(Fix::SetSubMask(disk, b, want_mask));
+                } else if have_mask != want_mask {
+                    r.problems.push(format!(
+                        "block {disk}:{b}: subblock mask {have_mask:#x} marked used, referenced {want_mask:#x}"
+                    ));
+                    fixes.push(Fix::SetSubMask(disk, b, want_mask));
                 }
             }
             let mut leaked_blocks = 0u64;
-            for &(disk, b) in &marked {
+            for &(disk, b) in marked.keys() {
                 if b >= reserved && !refs.contains_key(&(disk, b)) {
                     leaked_blocks += 1;
-                    fixes.push(Fix::FreeBlock(disk, b));
+                    fixes.push(Fix::SetSubMask(disk, b, 0));
                 }
             }
             if leaked_blocks > 0 {
@@ -549,13 +578,12 @@ impl Fs {
             let mut d = c.inode(ino)?;
             d.nlink = 5;
             c.put_inode(ino, &d)?;
-            let first = c
+            let (first, first_nsub, _) = c
                 .block_refs(ino)?
                 .into_iter()
-                .find(|(_, l)| *l == 0)
-                .ok_or(FsError::Inval)?
-                .0;
-            c.free_block(first)?;
+                .find(|(_, _, l)| *l == 0)
+                .ok_or(FsError::Inval)?;
+            c.free_subblocks(first, first_nsub)?;
             let mut pos = 0;
             loop {
                 let (v, end) = c.dir_read(sysino::ROOT, pos, 64)?;
@@ -677,7 +705,7 @@ impl Fs {
     fn add_dead_lists(
         &mut self,
         geo: &super::geo::Geometry,
-        lists: &mut BTreeMap<u64, Vec<(tess_format::addr::DiskAddr, u8)>>,
+        lists: &mut BTreeMap<u64, Vec<(tess_format::addr::DiskAddr, u16, u8)>>,
     ) -> Result<(), FsError> {
         for s in &geo.snaps {
             let sh = super::snap::shadow_ino(s.slot);
@@ -685,7 +713,7 @@ impl Fs {
             lists
                 .entry(sh | 1 << 63)
                 .or_default()
-                .extend(v.into_iter().map(|a| (a, 0)));
+                .extend(v.into_iter().map(|(a, nsub)| (a, nsub, 0)));
         }
         Ok(())
     }
@@ -909,14 +937,19 @@ impl Fs {
     /// Apply the repairs, each its own transaction; returns how many.
     /// Out of line: keeps `fsck_pass` small.
     #[inline(never)]
-    fn apply_fixes(&mut self, fixes: Vec<Fix>, geo: &super::geo::Geometry) -> Result<u64, FsError> {
+    fn apply_fixes(
+        &mut self,
+        fixes: Vec<Fix>,
+        _geo: &super::geo::Geometry,
+    ) -> Result<u64, FsError> {
         let mut n = 0;
         for f in fixes {
             match f {
                 Fix::MapFree(ino) => self.run(|c| c.set_ino_state(ino, InoState::Free))?,
                 Fix::Nlink(ino, d) => self.run(|c| c.put_inode(ino, &d))?,
-                Fix::MarkUsed(disk, b) => self.run(|c| c.mark_used(geo.block_addr(disk, b)))?,
-                Fix::FreeBlock(disk, b) => self.run(|c| c.free_block(geo.block_addr(disk, b)))?,
+                Fix::SetSubMask(disk, b, mask) => {
+                    self.run(|c| c.set_block_submask(disk, b, mask))?;
+                }
                 Fix::FreeInode(ino, mut d) => {
                     d.nlink = 0;
                     self.run(|c| c.put_inode(ino, &d))?;
@@ -992,8 +1025,10 @@ impl Fs {
                         copies,
                         len: if target {
                             super::names::SYMLINK_IO_ALIGN as u64
-                        } else {
+                        } else if meta {
                             bs
+                        } else {
+                            u64::from(p.nsub) * c.geo.sub_size()
                         },
                     });
                 }

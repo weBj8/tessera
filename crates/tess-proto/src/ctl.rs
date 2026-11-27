@@ -346,6 +346,11 @@ pub struct MountPrepare {
     /// per-space inode limits and resumable fileset deletion; committed
     /// feature level 11 or more, §16.2, §18.4).
     pub fileset_links: bool,
+    /// Allow setting `INCOMPAT_SUBBLOCKS` (inline regular file data in the
+    /// inode record tail, 2 KiB data subblock tail fragments, and online
+    /// `restripe`/`migrate` space compaction; committed feature level 12 or
+    /// more, §7.5, §7.6, §10.2, §10.3, §18.4).
+    pub subblocks: bool,
 }
 
 /// Largest write-cache threshold (GPFS: 64 KiB, in steps of 4 KiB).
@@ -532,6 +537,7 @@ impl Mkfs {
             file_heat_loss_pct: 0,
             token_managers: Vec::new(),
             fileset_links: false,
+            subblocks: false,
         }
     }
 }

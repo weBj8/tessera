@@ -742,8 +742,10 @@ int tess_pin_held(struct tess_sb *s, u32 kt, u64 ino, u32 mode, bool wait);
 /* A new MOUNT_PREPARE: live mounts of its file system take its policy. */
 void tess_prepare_changed(const void *blob, size_t len);
 /* Snapshots in the namespace (vfs/snap.c, §16.1). */
+#define TESS_SNAPDIR_NAME ".snapshots"
 bool tess_is_snap_ino(u64 ino);
 bool tess_is_snapdir_ino(u64 ino);
+bool tess_is_snapdir_name(struct inode *dir, const struct qstr *name);
 bool tess_is_snapdir(struct inode *dir, struct dentry *d);
 int tess_snapdir_revalidate(struct inode *dir, const struct qstr *name,
 			    struct dentry *d);
@@ -833,11 +835,16 @@ int tess_loc_write_unwritten(struct tess_sb *s, const struct tess_loc *l,
 int tess_loc_flush_unwritten(struct tess_sb *s, const struct tess_loc *l);
 bool tess_loc_local(struct tess_sb *s, const struct tess_loc *l);
 
-/* The same copies `delta` bytes further on (inside their block). */
+/* The same copies `delta` bytes further on (inside their block/fragment). */
 static inline void tess_loc_shift(struct tess_loc *l, u64 delta)
 {
 	int i;
 
+	if (delta >= l->len) {
+		*l = (struct tess_loc){};
+		return;
+	}
+	l->len -= delta;
 	l->off += delta;
 	for (i = 0; i < 2; i++)
 		if (l->alt[i].disk)

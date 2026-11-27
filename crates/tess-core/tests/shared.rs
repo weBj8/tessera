@@ -2642,3 +2642,101 @@ fn fileset_junctions_and_space_limits_across_nodes() {
         c.op(i, |f| f.unmount(now())).unwrap();
     }
 }
+
+#[test]
+fn inline_and_subblock_fragments_across_nodes() {
+    use tess_core::fs::bmap::Create;
+
+    let mut c = Cluster::new(2);
+    c.mount(0);
+    c.mount(1);
+
+    c.op(0, |f| f.enable_subblocks()).unwrap();
+
+    // Node 0 creates an inline regular file and writes 420 bytes into its inode tail.
+    let inl = c.create(0, ROOT, "inl", mode::S_IFREG | 0o644).unwrap();
+    let payload: Vec<u8> = (0..420u32).map(|i| (i * 13 + 7) as u8).collect();
+    assert!(
+        c.op(0, |f| {
+            f.write_inline(inl, 0, &payload, 420, Some(now()), Some(now()), now())
+        })
+        .unwrap()
+    );
+    assert_eq!(c.op(0, |f| f.getattr(inl)).unwrap().blocks, 0);
+
+    // Node 1 revokes the inode record token and reads the exact inline payload.
+    let mut got = vec![0u8; 768];
+    let n = c.op(1, |f| f.read_inline(inl, &mut got)).unwrap();
+    assert_eq!(n, Some(420));
+    assert_eq!(&got[..420], &payload[..]);
+    assert_eq!(c.op(1, |f| f.getattr(inl)).unwrap().blocks, 0);
+
+    // Node 1 promotes `inl` to a 1-subblock (2 KiB) fragment.
+    let (loc, _, blen, _) = c
+        .op(1, |f| f.map_copies_bytes(inl, 0, 1500, Create::Data))
+        .unwrap()
+        .unwrap();
+    assert_eq!(blen, 2048);
+    assert_eq!(c.op(1, |f| f.getattr(inl)).unwrap().blocks, 4);
+    assert_eq!(c.op(0, |f| f.read_inline(inl, &mut got)).unwrap(), None);
+    assert_eq!(c.op(0, |f| f.getattr(inl)).unwrap().blocks, 4);
+    let disk_idx = tess_core::fs::split_disk(loc.disk).0 as usize - 1;
+    assert_eq!(
+        &c.disks[disk_idx][loc.off as usize..loc.off as usize + 420],
+        &payload[..]
+    );
+    assert!(
+        c.disks[disk_idx][loc.off as usize + 420..loc.off as usize + 2048]
+            .iter()
+            .all(|&b| b == 0)
+    );
+
+    // Both nodes allocate 16 x 2 KiB subblock files each and unmount cleanly.
+    for k in 0..16 {
+        for node in 0..2 {
+            let fno = c
+                .create(node, ROOT, &format!("s_{node}_{k}"), mode::S_IFREG | 0o644)
+                .unwrap();
+            let (_, _, sub_len, _) = c
+                .op(node, |f| f.map_copies_bytes(fno, 0, 2048, Create::Data))
+                .unwrap()
+                .unwrap();
+            assert_eq!(sub_len, 2048);
+            assert_eq!(c.op(node, |f| f.getattr(fno)).unwrap().blocks, 4);
+        }
+    }
+
+    for i in 0..2 {
+        c.op(i, |f| f.unmount(now())).unwrap();
+    }
+    let mut chk = Fs::new(c.fs_id, 0, 0, 1, c.mdisks(), 64 * MB as usize);
+    loop {
+        let r = chk.mount(now());
+        while let Some(io) = chk.pop_io() {
+            if let Some((l, d)) = c.exec(io) {
+                chk.fill(l, d);
+            }
+        }
+        match r {
+            Err(FsError::Need) => continue,
+            Ok(()) => break,
+            Err(e) => panic!("mount for fsck failed: {e:?}"),
+        }
+    }
+    loop {
+        let r = chk.fsck(false);
+        while let Some(io) = chk.pop_io() {
+            if let Some((l, d)) = c.exec(io) {
+                chk.fill(l, d);
+            }
+        }
+        match r {
+            Err(FsError::Need) => continue,
+            Ok(rep) => {
+                assert!(rep.problems.is_empty(), "{:?}", rep.problems);
+                break;
+            }
+            Err(e) => panic!("fsck failed: {e:?}"),
+        }
+    }
+}

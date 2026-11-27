@@ -1063,14 +1063,23 @@ static int tess_d_revalidate(struct inode *dir, const struct qstr *name,
 	u32 node;
 	int err;
 
-	if (tess_is_snapdir(dir, d))
+	inode = d_inode_rcu(d);
+	if (inode && tess_is_snapdir_ino(inode->i_ino))
 		return 1;
-	if (READ_ONCE(d->d_time) == tess_dentry_gen(dir))
+	if (dir && !tess_is_snapdir_ino(dir->i_ino) &&
+	    (name->len != sizeof(TESS_SNAPDIR_NAME) - 1 ||
+	     memcmp(name->name, TESS_SNAPDIR_NAME,
+		    sizeof(TESS_SNAPDIR_NAME) - 1)) &&
+	    READ_ONCE(d->d_time) == tess_dentry_gen(dir))
 		return 1;
 	if (flags & LOOKUP_RCU)
 		return -ECHILD;
+	if (tess_is_snapdir_name(dir, name))
+		return d_inode(d) != NULL;
 	if (tess_is_snapdir_ino(dir->i_ino))
 		return tess_snapdir_revalidate(dir, name, d);
+	if (READ_ONCE(d->d_time) == tess_dentry_gen(dir))
+		return 1;
 	/* The directory's metanode looks the name up (§9.8). When this
 	 * node holds the token on the inode's record, the inode number
 	 * alone: its generation is checked here, under that token, as the

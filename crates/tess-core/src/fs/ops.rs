@@ -27,6 +27,9 @@ pub use super::dir::DirEntryOut;
 /// Offset of descriptor slot B within the 1 MiB descriptor area (§7.2).
 pub const DESC_SLOT_B: u64 = 512 * 1024;
 
+/// `(logical_block, loc, byte_len, unwritten, inline)` returned by [`Fs::extents_bytes`].
+pub type ByteExtent = (u64, Loc, u64, bool, bool);
+
 /// How queued reads fill the cache.
 #[derive(Debug, Default)]
 struct ReadQueue {
@@ -391,6 +394,8 @@ pub struct Fs {
     tiering_allowed: bool,
     /// Whether the cluster's committed feature level allows `INCOMPAT_FILESET_LINKS`.
     pub(super) fileset_links_allowed: bool,
+    /// Whether the cluster's committed feature level allows `INCOMPAT_SUBBLOCKS`.
+    pub(super) subblocks_allowed: bool,
     /// `FILE_HEAT` tracking period in minutes (§17.4; 0: off).
     heat_period_mins: u32,
     /// Percentage of `FILE_HEAT` lost per unaccessed period (1..=99).
@@ -507,6 +512,7 @@ impl Fs {
             snaptab_addr: None,
             tiering_allowed: true,
             fileset_links_allowed: true,
+            subblocks_allowed: true,
             heat_period_mins: 0,
             heat_loss_pct: 10,
         }
@@ -1663,6 +1669,7 @@ impl Fs {
             ),
         };
         let has_fileset_links = self.has_fileset_links();
+        let has_subblocks = self.has_subblocks();
         let saved = self.alloc.cursor();
         self.alloc.segs_added.clear();
         let mut c = Ctx {
@@ -1679,6 +1686,7 @@ impl Fs {
             repair_win: None,
             repair_next: None,
             has_fileset_links,
+            has_subblocks,
         };
         let r = c
             .resolve_segs()
@@ -1759,7 +1767,7 @@ impl Fs {
                 }
                 // Out of space while freed blocks wait for the commit that
                 // makes their freeing durable: commit, then run again.
-                if e == FsError::NoSpace && self.alloc.n_quarantined() > 0 && !read_only {
+                if e == FsError::NoSpace && self.alloc.has_quarantined() && !read_only {
                     self.sync()?;
                     err = Some(FsError::Need);
                 }
@@ -1930,6 +1938,180 @@ impl Fs {
         }
         self.run(|c| c.need(barrier_key(), Mode::Xw))?;
         self.need_incompat(tess_format::desc::features::INCOMPAT_TIERING)
+    }
+
+    /// Whether the cluster's committed feature level allows `INCOMPAT_SUBBLOCKS` (§18.4).
+    pub fn set_subblocks_allowed(&mut self, on: bool) {
+        self.subblocks_allowed = on;
+    }
+
+    /// Whether `INCOMPAT_SUBBLOCKS` is active on this file system's descriptor.
+    pub fn has_subblocks(&self) -> bool {
+        let bit = tess_format::desc::features::INCOMPAT_SUBBLOCKS;
+        self.desc.as_ref().is_some_and(|d| d.incompat & bit != 0)
+    }
+
+    /// Whether `INCOMPAT_SUBBLOCKS` should be enabled on this mounted file system.
+    pub fn wants_subblocks(&self) -> bool {
+        self.subblocks_allowed && !self.has_subblocks() && !self.is_read_only()
+    }
+
+    /// Set `INCOMPAT_SUBBLOCKS` on the descriptor under the barrier (§18.4).
+    pub fn enable_subblocks(&mut self) -> Result<(), FsError> {
+        self.ready()?;
+        if !self.subblocks_allowed {
+            return Err(FsError::Inval);
+        }
+        if self.has_subblocks() {
+            return Ok(());
+        }
+        self.run(|c| c.need(barrier_key(), Mode::Xw))?;
+        self.need_incompat(tess_format::desc::features::INCOMPAT_SUBBLOCKS)
+    }
+
+    /// Read inline bytes of an `INLINE_DATA` regular file (`None`: block-mapped).
+    pub fn read_inline(&mut self, ino: u64, out: &mut [u8]) -> Result<Option<usize>, FsError> {
+        self.ready()?;
+        self.run(|c| {
+            let d = c.inode(ino)?;
+            if d.mode & mode::S_IFMT != mode::S_IFREG {
+                return Err(FsError::Inval);
+            }
+            if d.flags & inode::iflags::INLINE_DATA == 0 {
+                return Ok(None);
+            }
+            let bytes = inode::inline_data(c.rec(ino)?, &d)?;
+            let n = bytes.len().min(out.len());
+            out.get_mut(..n)
+                .ok_or(FsError::Corrupt)?
+                .copy_from_slice(bytes.get(..n).ok_or(FsError::Corrupt)?);
+            Ok(Some(n))
+        })
+    }
+
+    /// Write `[off .. off + data.len())` into an `INLINE_DATA` regular file if
+    /// `new_size.max(off + data.len())` fits in its inline tail (`Ok(false)`:
+    /// does not fit or already block-mapped, so map and write blocks instead).
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_inline(
+        &mut self,
+        ino: u64,
+        off: u64,
+        data: &[u8],
+        new_size: u64,
+        mtime: Option<Ts>,
+        ctime: Option<Ts>,
+        now: Ts,
+    ) -> Result<bool, FsError> {
+        self.ready()?;
+        self.run(|c| {
+            if !c.has_subblocks {
+                return Ok(false);
+            }
+            let mut d = c.inode(ino)?;
+            if d.mode & mode::S_IFMT != mode::S_IFREG {
+                return Err(FsError::Inval);
+            }
+            if d.flags & inode::iflags::INLINE_DATA == 0 {
+                return Ok(false);
+            }
+            let cap = inode::inline_capacity(c.geo.inode_size, d.xattr_len);
+            let end = off.checked_add(data.len() as u64).ok_or(FsError::Inval)?;
+            let final_size = new_size.max(end);
+            if final_size > cap as u64 {
+                return Ok(false);
+            }
+            let old_size = d.size as usize;
+            d.size = final_size;
+            if let Some(t) = mtime {
+                d.mtime = t;
+            }
+            d.ctime = ctime.unwrap_or(now);
+            d.change_count += 1;
+            c.put_inode(ino, &d)?;
+            let rec = c.rec_mut(ino)?;
+            let tail = inode::tail_mut(rec)?;
+            let area = tail.get_mut(..cap).ok_or(FsError::Corrupt)?;
+            let o = off as usize;
+            let e = end as usize;
+            let fsz = final_size as usize;
+            if o > old_size {
+                area.get_mut(old_size..o).ok_or(FsError::Corrupt)?.fill(0);
+            }
+            area.get_mut(o..e)
+                .ok_or(FsError::Corrupt)?
+                .copy_from_slice(data);
+            if fsz < cap {
+                area.get_mut(fsz..cap).ok_or(FsError::Corrupt)?.fill(0);
+            }
+            inode::reseal_record(rec)?;
+            Ok(true)
+        })
+    }
+
+    /// Compact a small block-mapped regular file into `INLINE_DATA` (`restripe`
+    /// / `migrate` online space reclamation, §7.5, §10.2).
+    pub fn compact_inline(
+        &mut self,
+        ino: u64,
+        data: &[u8],
+        size: u64,
+        now: Ts,
+    ) -> Result<bool, FsError> {
+        self.ready()?;
+        self.freeing(|f| {
+            f.run(|c| {
+                if !c.has_subblocks {
+                    return Ok(false);
+                }
+                let d = c.inode(ino)?;
+                if d.mode & mode::S_IFMT != mode::S_IFREG
+                    || d.flags & inode::iflags::INLINE_DATA != 0
+                    || d.size != size
+                    || (data.len() as u64) < size
+                {
+                    return Ok(false);
+                }
+                let cap = inode::inline_capacity(c.geo.inode_size, d.xattr_len);
+                if size > cap as u64 {
+                    return Ok(false);
+                }
+                if size == 0 {
+                    if c.next_mapped(ino, 0)?.is_some() {
+                        return Ok(false);
+                    }
+                } else {
+                    if c.next_mapped(ino, 1)?.is_some() {
+                        return Ok(false);
+                    }
+                    if c.bmap(ino, 0, Create::No)?.is_some_and(|m| m.unwritten) {
+                        return Ok(false);
+                    }
+                }
+                c.truncate_blocks(ino, 0)?;
+                let mut d2 = c.inode(ino)?;
+                let cap2 = inode::inline_capacity(c.geo.inode_size, d2.xattr_len);
+                if size > cap2 as u64 {
+                    return Ok(false);
+                }
+                d2.flags |= inode::iflags::INLINE_DATA;
+                d2.levels = 0;
+                d2.size = size;
+                d2.ctime = now;
+                d2.change_count += 1;
+                c.put_inode(ino, &d2)?;
+                let rec = c.rec_mut(ino)?;
+                let tail = inode::tail_mut(rec)?;
+                let area = tail.get_mut(..cap2).ok_or(FsError::Corrupt)?;
+                area.fill(0);
+                let sz = size as usize;
+                area.get_mut(..sz)
+                    .ok_or(FsError::Corrupt)?
+                    .copy_from_slice(data.get(..sz).ok_or(FsError::Corrupt)?);
+                inode::reseal_record(rec)?;
+                Ok(true)
+            })
+        })
     }
 
     /// Consume and clear whether a non-freeing data allocation hit `NoSpace` (§17.3).
@@ -2162,6 +2344,7 @@ impl Fs {
         self.run(|c| {
             let fileset = c.dir_inode(dir)?.fileset;
             let (ino, generation) = alloc_and_init_inode(c, None)?;
+            let inline = c.has_subblocks;
             let d = DiskInode {
                 fileset,
                 mode: n.mode,
@@ -2178,9 +2361,19 @@ impl Fs {
                 repl_meta: 1,
                 parent_hint: dir,
                 pool: c.geo.default_pool(),
+                flags: if inline {
+                    inode::iflags::INLINE_DATA
+                } else {
+                    0
+                },
                 ..DiskInode::default()
             };
             c.put_inode(ino, &d)?;
+            if inline {
+                let rec = c.rec_mut(ino)?;
+                inode::tail_mut(rec)?.fill(0);
+                inode::reseal_record(rec)?;
+            }
             // Unnamed from the start: an orphan until linked.
             c.set_orphan(ino, true)?;
             let d = c.inode(ino)?;
@@ -2516,6 +2709,8 @@ impl Fs {
     ) -> Result<(), FsError> {
         self.ready()?;
         self.run(|c| {
+            let sub = c.geo.sub_size() as u32;
+            let mut orig_meta: Option<(u64, u16, u64)> = None;
             for m in moved {
                 if m.how == move_how::LOST {
                     c.free_range(ino, m.logical, m.logical + 1)?;
@@ -2535,11 +2730,30 @@ impl Fs {
                     })?;
                     continue;
                 }
+                let want_nsub = if m.len == 0 {
+                    c.geo.subs_per_block() as u16
+                } else {
+                    (m.len / sub) as u16
+                };
                 let from_a = c.geo.addr_of(m.from.disk, m.from.off)?;
                 let mut freed = None;
+                let mut nsub_shrink = 0u16;
                 let down = c.alloc.down.clone();
+                let epoch = c.geo.snap_epoch;
                 let old = c.remap(ino, m.logical, |p| {
                     let mut n = *p;
+                    let (old_nsub, old_birth) = match orig_meta {
+                        Some((lg, on, ob)) if lg == m.logical => (on, ob),
+                        _ => {
+                            orig_meta = Some((m.logical, p.nsub, p.birth));
+                            if want_nsub < p.nsub {
+                                nsub_shrink = p.nsub - want_nsub;
+                                n.nsub = want_nsub;
+                                n.birth = epoch;
+                            }
+                            (p.nsub, p.birth)
+                        }
+                    };
                     // Moved with another copy's data.
                     let stale = p.is_stale(slot)
                         || p.addr.get(slot).is_some_and(|a| down.contains(&a.disk));
@@ -2547,7 +2761,7 @@ impl Fs {
                     match m.how {
                         // A stale copy moves with a fresh copy's data.
                         move_how::REPLACE if *s == from_a || stale => {
-                            freed = Some(*s);
+                            freed = Some((*s, old_nsub, old_birth));
                             *s = to_a;
                         }
                         move_how::ADD if s.is_null() => *s = to_a,
@@ -2559,8 +2773,11 @@ impl Fs {
                 if old.is_none() {
                     return Err(FsError::Inval);
                 }
-                if let Some(a) = freed {
-                    c.free_block(a)?;
+                if nsub_shrink > 0 {
+                    c.add_nsub_count(ino, nsub_shrink, false)?;
+                }
+                if let Some((a, old_nsub, old_birth)) = freed {
+                    c.release_sub(ino, a, old_nsub, old_birth)?;
                 }
             }
             if let MoveSel::Pool(pool) = sel {
@@ -3187,6 +3404,83 @@ impl Fs {
         self.setattr_in(ino, s, now)
     }
 
+    #[inline(never)]
+    fn setattr_size_step(
+        c: &mut Ctx<'_>,
+        ino: u64,
+        d: &mut DiskInode,
+        size: u64,
+        truncate: bool,
+    ) -> Result<Option<(usize, usize)>, FsError> {
+        if d.is_dir() {
+            return Err(FsError::IsDir);
+        }
+        let bs = c.geo.block_size() as u64;
+        let mut zero_inline_from = None;
+        if d.flags & inode::iflags::INLINE_DATA != 0 && d.mode & mode::S_IFMT == mode::S_IFREG {
+            let cap = inode::inline_capacity(c.geo.inode_size, d.xattr_len);
+            if size <= cap as u64 {
+                if truncate || size < d.size {
+                    zero_inline_from = Some((size as usize, cap));
+                }
+                d.size = size;
+            } else {
+                let s_sub = c.geo.subs_per_block() as u16;
+                let want0 = if d.size == 0 {
+                    0
+                } else if !c.has_subblocks || size >= bs {
+                    s_sub
+                } else {
+                    (size.div_ceil(c.geo.sub_size()) as u16).clamp(1, s_sub)
+                };
+                c.promote_inline(ino, want0)?;
+                *d = c.inode(ino)?;
+                d.size = size;
+            }
+        } else {
+            // A truncate frees the blocks past the new end whatever
+            // the recorded size: the embedder's size reaches the
+            // record only with the inode's writeback, after its data
+            // blocks were mapped, so the record may still show a
+            // smaller size than the data written (§11.4).
+            if truncate || size < d.size {
+                c.truncate_blocks(ino, size.div_ceil(bs))?;
+                if !size.is_multiple_of(bs) {
+                    // Zeroed in place: not in a block a snapshot
+                    // shares (§16.1).
+                    c.cow_path(ino, size / bs, true)?;
+                }
+                if !size.is_multiple_of(bs)
+                    && let Some(m) = c.bmap(ino, size / bs, Create::No)?
+                    && !m.unwritten
+                {
+                    let ptr_bytes = u64::from(m.ptr.nsub) * c.geo.sub_size();
+                    let at = size % bs;
+                    if at < ptr_bytes {
+                        let p = c.write_ptr(ino, size / bs, &m.ptr)?;
+                        let (loc, alt) = c.locs(&p)?;
+                        let l = Loc::new(loc.disk, loc.off + at);
+                        c.tx.zero.push((l, alt.shifted(at), ptr_bytes - at));
+                        c.tx.x().owners.push((l, ino, size / bs));
+                    }
+                }
+                *d = c.inode(ino)?;
+                if size == 0
+                    && c.has_subblocks
+                    && d.mode & mode::S_IFMT == mode::S_IFREG
+                    && c.next_mapped(ino, 0)?.is_none()
+                {
+                    let cap = inode::inline_capacity(c.geo.inode_size, d.xattr_len);
+                    d.flags |= inode::iflags::INLINE_DATA;
+                    d.levels = 0;
+                    zero_inline_from = Some((0, cap));
+                }
+            }
+            d.size = size;
+        }
+        Ok(zero_inline_from)
+    }
+
     fn setattr_in(&mut self, ino: u64, s: SetAttr, now: Ts) -> Result<Attr, FsError> {
         let has_tiering = self.has_tiering();
         let heat_period_mins = self.heat_period_mins;
@@ -3208,36 +3502,9 @@ impl Fs {
                 s.mtime = later(s.mtime, d.mtime);
                 s.ctime = later(s.ctime, d.ctime);
             }
+            let mut zero_inline_from = None;
             if let Some(size) = s.size {
-                if d.is_dir() {
-                    return Err(FsError::IsDir);
-                }
-                // A truncate frees the blocks past the new end whatever
-                // the recorded size: the embedder's size reaches the
-                // record only with the inode's writeback, after its data
-                // blocks were mapped, so the record may still show a
-                // smaller size than the data written (§11.4).
-                if s.truncate || size < d.size {
-                    let bs = c.geo.block_size() as u64;
-                    c.truncate_blocks(ino, size.div_ceil(bs))?;
-                    if size % bs != 0 {
-                        // Zeroed in place: not in a block a snapshot
-                        // shares (§16.1).
-                        c.cow_path(ino, size / bs, true)?;
-                    }
-                    if size % bs != 0
-                        && let Some(m) = c.bmap(ino, size / bs, Create::No)?
-                    {
-                        let p = c.write_ptr(ino, size / bs, &m.ptr)?;
-                        let (loc, alt) = c.locs(&p)?;
-                        let at = size % bs;
-                        let l = Loc::new(loc.disk, loc.off + at);
-                        c.tx.zero.push((l, alt.shifted(at), bs - at));
-                        c.tx.x().owners.push((l, ino, size / bs));
-                    }
-                    d = c.inode(ino)?;
-                }
-                d.size = size;
+                zero_inline_from = Self::setattr_size_step(c, ino, &mut d, size, s.truncate)?;
             }
             if let Some(m) = s.mode {
                 d.mode = (d.mode & mode::S_IFMT) | (m & !mode::S_IFMT);
@@ -3291,6 +3558,14 @@ impl Fs {
                 d.change_count += 1;
             }
             c.put_inode(ino, &d)?;
+            if let Some((from, cap)) = zero_inline_from
+                && from < cap
+            {
+                let rec = c.rec_mut(ino)?;
+                let tail = inode::tail_mut(rec)?;
+                tail.get_mut(from..cap).ok_or(FsError::Corrupt)?.fill(0);
+                inode::reseal_record(rec)?;
+            }
             Ok(attr(ino, &d, c.geo))
         })
     }
@@ -3367,6 +3642,21 @@ impl Fs {
         logical: u64,
         how: Create,
     ) -> Result<Option<(Loc, Alts, bool)>, FsError> {
+        let bs = self.block_size() as u32;
+        Ok(self
+            .map_copies_bytes(ino, logical, bs, how)?
+            .map(|(l, a, _, f)| (l, a, f)))
+    }
+
+    /// [`Fs::map_copies`] needing `need_bytes` (`1..=block_size`) in `logical`:
+    /// returns `(loc, alts, mapped_byte_len, flag)` (§10.2, §12).
+    pub fn map_copies_bytes(
+        &mut self,
+        ino: u64,
+        logical: u64,
+        need_bytes: u32,
+        how: Create,
+    ) -> Result<Option<(Loc, Alts, u32, bool)>, FsError> {
         if !matches!(how, Create::No | Create::Data | Create::Whole) {
             return Err(FsError::Inval);
         }
@@ -3376,17 +3666,20 @@ impl Fs {
             if d.mode & mode::S_IFMT != mode::S_IFREG {
                 return Err(FsError::Inval);
             }
-            match c.bmap(ino, logical, how)? {
-                // `.2`: unwritten, so the caller calls `written` after.
+            let sub = c.geo.sub_size() as u32;
+            match c.bmap_bytes(ino, logical, how, need_bytes)? {
+                // `.3`: unwritten, so the caller calls `written` after.
                 Some(m) if how == Create::Whole => {
                     let (l, a) = c.locs(&m.ptr)?;
-                    Ok(Some((l, a, m.unwritten)))
+                    let bytes = u32::from(m.ptr.nsub) * sub;
+                    Ok(Some((l, a, bytes, m.unwritten)))
                 }
                 // Preallocated, never written: a hole to readers.
                 Some(m) if m.unwritten => Ok(None),
                 Some(m) => {
                     let (l, a) = c.locs(&m.ptr)?;
-                    Ok(Some((l, a, m.new)))
+                    let bytes = u32::from(m.ptr.nsub) * sub;
+                    Ok(Some((l, a, bytes, m.new)))
                 }
                 None => Ok(None),
             }
@@ -3394,7 +3687,7 @@ impl Fs {
         // A write to a block with copies: its intent first (§12.4a). A
         // whole block written into unwritten space needs none.
         if how != Create::No
-            && let Some((_, a, flag)) = &r
+            && let Some((_, a, _, flag)) = &r
             && !a.is_none()
             && !(how == Create::Whole && *flag)
         {
@@ -3477,7 +3770,7 @@ impl Fs {
         let copy = self.recover || !self.locks.enabled;
         let files = self.intent.recover_files.clone();
         let own = !self.recover;
-        let bs = self.geo.as_ref().ok_or(FsError::Stale)?.block_size() as u64;
+        let sub = self.geo.as_ref().ok_or(FsError::Stale)?.sub_size();
         let r = self.run(|c| {
             let mut out = Vec::new();
             if !copy {
@@ -3522,7 +3815,7 @@ impl Fs {
                             from_alt: Alts::NONE,
                             to: *to,
                             alt,
-                            len: bs,
+                            len: u64::from(m.ptr.nsub) * sub,
                         });
                     }
                 }
@@ -3718,7 +4011,10 @@ impl Fs {
         self.ready()?;
         self.run(|c| {
             let mut d = c.inode(ino)?;
-            if d.mode & mode::S_IFMT != mode::S_IFREG || n == 0 {
+            if d.mode & mode::S_IFMT != mode::S_IFREG
+                || n == 0
+                || d.flags & inode::iflags::INLINE_DATA != 0
+            {
                 return Err(FsError::Inval);
             }
             if d.shift.op != shift_op::NONE {
@@ -3893,6 +4189,21 @@ impl Fs {
             if d.mode & mode::S_IFMT != mode::S_IFREG {
                 return Err(FsError::Inval);
             }
+            if d.flags & inode::iflags::INLINE_DATA != 0 {
+                let cap = inode::inline_capacity(c.geo.inode_size, d.xattr_len) as u64;
+                let lo = off.min(d.size).min(cap) as usize;
+                let hi = end.min(d.size).min(cap) as usize;
+                if lo < hi {
+                    let mut d2 = d;
+                    d2.change_count += 1;
+                    c.put_inode(ino, &d2)?;
+                    let rec = c.rec_mut(ino)?;
+                    let tail = inode::tail_mut(rec)?;
+                    tail.get_mut(lo..hi).ok_or(FsError::Corrupt)?.fill(0);
+                    inode::reseal_record(rec)?;
+                }
+                return Ok(());
+            }
             let bs = c.geo.block_size() as u64;
             c.free_range(ino, off.div_ceil(bs), end / bs)?;
             // Partial blocks at either end (one block if both are in it).
@@ -3904,11 +4215,15 @@ impl Fs {
                 if let Some(m) = c.bmap(ino, b, Create::No)?
                     && !m.unwritten
                 {
-                    let p = c.write_ptr(ino, b, &m.ptr)?;
-                    let (loc, alt) = c.locs(&p)?;
-                    let l = Loc::new(loc.disk, loc.off + from);
-                    c.tx.zero.push((l, alt.shifted(from), to - from));
-                    c.tx.x().owners.push((l, ino, b));
+                    let ptr_bytes = u64::from(m.ptr.nsub) * c.geo.sub_size();
+                    let clamped_to = to.min(ptr_bytes);
+                    if from < clamped_to {
+                        let p = c.write_ptr(ino, b, &m.ptr)?;
+                        let (loc, alt) = c.locs(&p)?;
+                        let l = Loc::new(loc.disk, loc.off + from);
+                        c.tx.zero.push((l, alt.shifted(from), clamped_to - from));
+                        c.tx.x().owners.push((l, ino, b));
+                    }
                 }
                 Ok(())
             };
@@ -3949,6 +4264,14 @@ impl Fs {
     pub fn seek_block(&mut self, ino: u64, from: u64, data: bool) -> Result<Option<u64>, FsError> {
         self.ready()?;
         self.run(|c| {
+            let d = c.inode(ino)?;
+            if d.flags & inode::iflags::INLINE_DATA != 0 && d.mode & mode::S_IFMT == mode::S_IFREG {
+                return if data {
+                    Ok((from == 0 && d.size > 0).then_some(0))
+                } else {
+                    Ok(Some(if from == 0 && d.size > 0 { 1 } else { from }))
+                };
+            }
             if data {
                 return Ok(c.next_mapped(ino, from)?.map(|(b, ..)| b));
             }
@@ -3963,8 +4286,8 @@ impl Fs {
     }
 
     /// Mapped extents of a regular file from logical block `from`, merged
-    /// where blocks are contiguous on disk and equally (un)written:
-    /// `(logical, loc, blocks, unwritten)`, at most `max` of them (fiemap).
+    /// where whole blocks are contiguous on disk and equally (un)written:
+    /// `(logical, loc, blocks, unwritten)`, at most `max` of them.
     pub fn extents(
         &mut self,
         ino: u64,
@@ -3974,14 +4297,20 @@ impl Fs {
         self.ready()?;
         self.run(|c| {
             let bs = c.geo.block_size() as u64;
+            let s_sub = c.geo.subs_per_block() as u16;
             let mut out: Vec<(u64, Loc, u64, bool)> = Vec::new();
             let mut b = from;
-            while let Some((l, a, uw)) = c.next_mapped(ino, b)? {
-                let loc = c.loc(a)?;
+            let mut prev_full = false;
+            while let Some((l, p)) = c.next_mapped_ptr(ino, b)? {
+                let uw = p.flags & tess_format::addr::ptr_flags::UNWRITTEN != 0;
+                let loc = c.loc(p.addr[0])?;
+                let full = p.nsub == s_sub;
                 let n = out.len();
                 match out.last_mut() {
                     Some(e)
-                        if e.0 + e.2 == l
+                        if prev_full
+                            && full
+                            && e.0 + e.2 == l
                             && e.3 == uw
                             && e.1.disk == loc.disk
                             && e.1.off + e.2 * bs == loc.off =>
@@ -3990,6 +4319,56 @@ impl Fs {
                     }
                     _ if n == max => break,
                     _ => out.push((l, loc, 1, uw)),
+                }
+                prev_full = full;
+                b = l + 1;
+            }
+            Ok(out)
+        })
+    }
+
+    /// Mapped byte-granular extents of a regular file from logical block `from`
+    /// (`fiemap`, §7.5, §10.2): `(logical_block, loc, byte_len, unwritten, inline)`.
+    pub fn extents_bytes(
+        &mut self,
+        ino: u64,
+        from: u64,
+        max: usize,
+    ) -> Result<Vec<ByteExtent>, FsError> {
+        self.ready()?;
+        if max == 0 {
+            return Ok(Vec::new());
+        }
+        self.run(|c| {
+            let d = c.inode(ino)?;
+            if d.flags & inode::iflags::INLINE_DATA != 0 && d.mode & mode::S_IFMT == mode::S_IFREG {
+                if from == 0 && d.size > 0 {
+                    return Ok(alloc::vec![(0, Loc::new(0, 0), d.size, false, true)]);
+                }
+                return Ok(Vec::new());
+            }
+            let bs = c.geo.block_size() as u64;
+            let sub = c.geo.sub_size();
+            let mut out: Vec<(u64, Loc, u64, bool, bool)> = Vec::new();
+            let mut b = from;
+            while let Some((l, p)) = c.next_mapped_ptr(ino, b)? {
+                let uw = p.flags & tess_format::addr::ptr_flags::UNWRITTEN != 0;
+                let loc = c.loc(p.addr[0])?;
+                let len = u64::from(p.nsub) * sub;
+                let n = out.len();
+                match out.last_mut() {
+                    Some(e)
+                        if e.2.is_multiple_of(bs)
+                            && len == bs
+                            && e.0 + (e.2 / bs) == l
+                            && e.3 == uw
+                            && e.1.disk == loc.disk
+                            && e.1.off + e.2 == loc.off =>
+                    {
+                        e.2 += bs;
+                    }
+                    _ if n == max => break,
+                    _ => out.push((l, loc, len, uw, false)),
                 }
                 b = l + 1;
             }
@@ -4175,13 +4554,22 @@ impl Fs {
             if d.mode & mode::S_IFMT != mode::S_IFREG {
                 return Err(FsError::Inval);
             }
+            if d.flags & inode::iflags::INLINE_DATA != 0 {
+                return Ok(None);
+            }
+            let s_sub = c.geo.subs_per_block();
             match c.bmap(ino, logical, Create::No)? {
-                Some(m) if m.unwritten || c.shared(ino, &m.ptr)? => Ok(None),
+                Some(m)
+                    if m.unwritten || c.shared(ino, &m.ptr)? || u32::from(m.ptr.nsub) < s_sub =>
+                {
+                    Ok(None)
+                }
                 Some(_) => {
                     let m = c.bmap(ino, logical, Create::Data)?.ok_or(FsError::Io)?;
                     let (l, a) = c.locs(&m.ptr)?;
                     Ok(Some((l, a, false)))
                 }
+                None if c.has_subblocks => Ok(None),
                 None => {
                     let m = c.bmap(ino, logical, Create::Piece)?.ok_or(FsError::Io)?;
                     let (l, a) = c.locs(&m.ptr)?;
@@ -4305,7 +4693,7 @@ impl Fs {
         let j = self.jnl.as_mut().ok_or(FsError::Stale)?;
         let dirty = self.cache.dirty_bytes() as u64;
         self.cache.seal_dirty();
-        let frees = self.alloc.n_quarantined() > 0;
+        let frees = self.alloc.has_quarantined();
         let full = full || self.foreign;
         let tail = j.next_seq();
         for d in self.cache.dirty() {
@@ -5538,6 +5926,7 @@ pub(super) fn create_in(
     }
     let (ino, generation) = alloc_and_init_inode(c, for_slot)?;
     let is_dir = mode_ & mode::S_IFMT == mode::S_IFDIR;
+    let inline = c.has_subblocks && mode_ & mode::S_IFMT == mode::S_IFREG;
     let d = DiskInode {
         mode: mode_,
         nlink: if is_dir { 2 } else { 1 },
@@ -5555,10 +5944,21 @@ pub(super) fn create_in(
         parent_hint: dir,
         pool,
         fileset: pd.fileset,
-        flags: if is_dir { inode::iflags::DIR_HASHED } else { 0 },
+        flags: if is_dir {
+            inode::iflags::DIR_HASHED
+        } else if inline {
+            inode::iflags::INLINE_DATA
+        } else {
+            0
+        },
         ..DiskInode::default()
     };
     c.put_inode(ino, &d)?;
+    if inline {
+        let rec = c.rec_mut(ino)?;
+        inode::tail_mut(rec)?.fill(0);
+        inode::reseal_record(rec)?;
+    }
     if is_dir {
         c.dir_init(ino)?;
         pd.nlink += 1;
@@ -5579,14 +5979,15 @@ pub(super) fn create_in(
 /// done), from [`Fs::move_alloc`].
 pub type MoveBatch = (Vec<MoveItem>, Option<u64>);
 
-/// One copy to make for a move (§18.2): copy `from` to `to`, then
-/// [`Fs::move_switch`] puts `to` in copy `slot` of block `logical` as
+/// One copy to make for a move (§18.2): copy `len` bytes from `from` to `to`,
+/// then [`Fs::move_switch`] puts `to` in copy `slot` of block `logical` as
 /// `how` says ([`move_how`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MoveItem {
     pub logical: u64,
     pub slot: u8,
     pub how: u8,
+    pub len: u32,
     pub from: Loc,
     pub to: Loc,
 }
@@ -5743,6 +6144,24 @@ impl Ctx<'_> {
         out: &mut Vec<MoveItem>,
     ) -> Result<(), FsError> {
         let uw = p.flags & tess_format::addr::ptr_flags::UNWRITTEN != 0;
+        let bs = self.geo.block_size() as u64;
+        let sub = self.geo.sub_size();
+        let s_sub = self.geo.subs_per_block() as u16;
+        let mut target_nsub = p.nsub;
+        if self.has_subblocks && !uw && matches!(sel, MoveSel::Stripe | MoveSel::Pool(_)) {
+            let d = self.inode(ino)?;
+            if d.size > l.saturating_mul(bs)
+                && d.size < (l + 1).saturating_mul(bs)
+                && self.next_mapped(ino, l + 1)?.is_none()
+            {
+                let tight = ((d.size - l * bs).div_ceil(sub) as u16).clamp(1, s_sub);
+                if tight < p.nsub {
+                    target_nsub = tight;
+                }
+            }
+        }
+        let shrinking = target_nsub < p.nsub;
+        let copy_len = u32::from(target_nsub) * (sub as u32);
         let copies: Vec<(usize, tess_format::addr::DiskAddr)> =
             p.replicas().map(|(i, a)| (i, *a)).collect();
         let (skip, full) = sel.repair();
@@ -5773,6 +6192,7 @@ impl Ctx<'_> {
                         logical: l,
                         slot: *i as u8,
                         how: move_how::REWRITE,
+                        len: copy_len,
                         from: self.loc(f)?,
                         to: self.loc(*a)?,
                     });
@@ -5795,14 +6215,29 @@ impl Ctx<'_> {
                 logical: l,
                 slot: 0,
                 how: move_how::LOST,
+                len: copy_len,
                 from: at,
                 to: at,
             });
             return Ok(());
         }
         for (i, a) in &copies {
-            let Some(t) = sel.target(self.geo, &down, ino, l, *i, a.disk, fast_blocks)? else {
-                continue;
+            let t_opt = sel.target(self.geo, &down, ino, l, *i, a.disk, fast_blocks)?;
+            let t = match t_opt {
+                Some(t) => t,
+                None if shrinking => {
+                    let here_pool = self.geo.disk(a.disk)?.pool;
+                    let want_pool = match sel {
+                        MoveSel::Pool(pm) => pm,
+                        _ => here_pool,
+                    };
+                    if *i == 0 && matches!(sel, MoveSel::Stripe) {
+                        Target::Disk(Use::Data(want_pool), a.disk)
+                    } else {
+                        Target::Any(Use::Data(want_pool))
+                    }
+                }
+                None => continue,
             };
             // Not into a failure group another copy is in.
             let fgs: Vec<u32> = copies
@@ -5813,11 +6248,17 @@ impl Ctx<'_> {
             let to = match t {
                 // Never two copies in one failure group (§12.2): the
                 // stripe's disk is in another copy's, the block stays.
-                Target::Disk(_, disk) if fgs.contains(&self.geo.disk(disk)?.fg) => continue,
-                Target::Disk(u, disk) => self.alloc_on(u, disk)?,
+                Target::Disk(u, disk) if fgs.contains(&self.geo.disk(disk)?.fg) => {
+                    if shrinking {
+                        self.alloc_sub_avoiding(u, &fgs, target_nsub, false)?
+                    } else {
+                        continue;
+                    }
+                }
+                Target::Disk(u, disk) => self.alloc_sub_on_rec(u, disk, target_nsub, false)?,
                 Target::Any(u) => match (sel, u) {
                     (MoveSel::Pool(p_main), Use::Data(want_p)) if want_p != p_main => {
-                        match self.alloc_avoiding(u, &fgs, false) {
+                        match self.alloc_sub_avoiding(u, &fgs, target_nsub, false) {
                             Ok(addr) => addr,
                             Err(FsError::NoSpace) => {
                                 let mut d2 = self.inode(ino)?;
@@ -5825,22 +6266,27 @@ impl Ctx<'_> {
                                     d2.flags |= inode::iflags::ILL_PLACED;
                                     self.put_inode(ino, &d2)?;
                                 }
-                                if self.geo.disk(a.disk)?.pool == p_main {
+                                if self.geo.disk(a.disk)?.pool == p_main && !shrinking {
                                     continue;
                                 }
-                                self.alloc_avoiding(Use::Data(p_main), &fgs, false)?
+                                self.alloc_sub_avoiding(
+                                    Use::Data(p_main),
+                                    &fgs,
+                                    target_nsub,
+                                    false,
+                                )?
                             }
                             Err(e) => return Err(e),
                         }
                     }
-                    _ => self.alloc_avoiding(u, &fgs, false)?,
+                    _ => self.alloc_sub_avoiding(u, &fgs, target_nsub, false)?,
                 },
             };
             if uw {
                 if let Some(s) = np.addr.get_mut(*i) {
                     *s = to;
                 }
-                self.free_block(*a)?;
+                self.free_subblocks(*a, p.nsub)?;
                 changed = true;
             } else {
                 // A stale copy, or one on a disk that is down, moves with
@@ -5854,6 +6300,7 @@ impl Ctx<'_> {
                     logical: l,
                     slot: *i as u8,
                     how: move_how::REPLACE,
+                    len: copy_len,
                     from: self.loc(from)?,
                     to: self.loc(to)?,
                 });
@@ -5873,12 +6320,13 @@ impl Ctx<'_> {
                     .replicas()
                     .filter_map(|(_, x)| self.geo.disk(x.disk).ok().map(|d| d.fg))
                     .collect();
-                let to = match self.alloc_avoiding(Use::Data(pool), &fgs, skip != 0) {
-                    Ok(a) => a,
-                    // No other failure group has room: fewer copies.
-                    Err(FsError::NoSpace) => break,
-                    Err(e) => return Err(e),
-                };
+                let to =
+                    match self.alloc_sub_avoiding(Use::Data(pool), &fgs, target_nsub, skip != 0) {
+                        Ok(a) => a,
+                        // No other failure group has room: fewer copies.
+                        Err(FsError::NoSpace) => break,
+                        Err(e) => return Err(e),
+                    };
                 if let Some(s) = np.addr.get_mut(slot) {
                     *s = to;
                 }
@@ -5889,6 +6337,7 @@ impl Ctx<'_> {
                         logical: l,
                         slot: slot as u8,
                         how: move_how::ADD,
+                        len: copy_len,
                         from: self.loc(src(skip).ok_or(FsError::Corrupt)?)?,
                         to: self.loc(to)?,
                     });
@@ -5929,7 +6378,7 @@ impl Ctx<'_> {
                     let a = *s;
                     *s = tess_format::addr::DiskAddr::NULL;
                     np.flags &= !(1u16 << slot);
-                    self.free_block(a)?;
+                    self.release_sub(ino, a, p.nsub, p.birth)?;
                     changed = true;
                     n -= 1;
                 }
@@ -5962,6 +6411,19 @@ impl Ctx<'_> {
         fgs: &[u32],
         rec: bool,
     ) -> Result<tess_format::addr::DiskAddr, FsError> {
+        let s = self.geo.subs_per_block() as u16;
+        self.alloc_sub_avoiding(u, fgs, s, rec)
+    }
+
+    /// `nsub` contiguous subblocks for `u` on a disk of a failure group not in
+    /// `fgs` (`rec`: also on a disk being repaired).
+    pub(crate) fn alloc_sub_avoiding(
+        &mut self,
+        u: Use,
+        fgs: &[u32],
+        nsub: u16,
+        rec: bool,
+    ) -> Result<tess_format::addr::DiskAddr, FsError> {
         let cand: Vec<u32> = self
             .geo
             .disks
@@ -5970,7 +6432,7 @@ impl Ctx<'_> {
             .map(|d| d.index)
             .collect();
         for d in cand {
-            match self.alloc_on_rec(u, d, rec) {
+            match self.alloc_sub_on_rec(u, d, nsub, rec) {
                 Ok(a) => return Ok(a),
                 Err(FsError::NoSpace | FsError::Inval) => {}
                 Err(e) => return Err(e),

@@ -39,8 +39,8 @@ use tess_format::inode::{self, DiskInode};
 
 pub use names::{MAX_LINKS, MAX_SYMLINK, NewLink, Renamed, rename_flags};
 pub use ops::{
-    Attr, BULK_MAP_BLOCKS, CommitIo, DirEntryOut, Fs, IoReq, MountDisk, MoveItem, MoveSel, NewDisk,
-    NewInode, ReadEnd, SetAttr, StatFs, barrier_key, move_how,
+    Attr, BULK_MAP_BLOCKS, ByteExtent, CommitIo, DirEntryOut, Fs, IoReq, MountDisk, MoveItem,
+    MoveSel, NewDisk, NewInode, ReadEnd, SetAttr, StatFs, barrier_key, move_how,
 };
 
 use alloc::AllocState;
@@ -172,9 +172,9 @@ pub(crate) struct Ctx<'a> {
     /// newest snapshot. Deferred so that it never nests in a block map
     /// walk (kernel stack).
     pub snap_recs: Vec<(u64, Vec<u8>)>,
-    /// Blocks shared with a snapshot this operation dropped: `(block,
+    /// Blocks shared with a snapshot this operation dropped: `(addr, nsub,
     /// birth, copy target, space)` (§16.1).
-    pub snap_dead: Vec<(DiskAddr, u64, u64, u32)>,
+    pub snap_dead: Vec<(DiskAddr, u16, u64, u64, u32)>,
     pub tx: Tx,
     /// This operation changed an inode file pointer: what it maps is not
     /// committed, so it does not go into the cache's inode file map.
@@ -186,6 +186,8 @@ pub(crate) struct Ctx<'a> {
     pub repair_next: Option<u64>,
     /// Whether `INCOMPAT_FILESET_LINKS` is active on the descriptor (§16.2).
     pub has_fileset_links: bool,
+    /// Whether `INCOMPAT_SUBBLOCKS` is active on the descriptor (§7.5, §10.2).
+    pub has_subblocks: bool,
 }
 
 /// Whether the blocks owned by `ino` can change after mkfs. The other
@@ -724,11 +726,12 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// Queue zeroing of data block `logical` of `ino` (pointer `p`, every
-    /// fresh copy) before it is used.
+    /// Queue zeroing of data block or fragment `logical` of `ino` (pointer
+    /// `p`, every fresh copy) before it is used.
     pub fn zero_data(&mut self, ino: u64, logical: u64, p: &BlockPtr) -> Result<(), FsError> {
         let (loc, alt) = self.locs(p)?;
-        self.tx.zero.push((loc, alt, self.geo.block_size() as u64));
+        let len = u64::from(p.nsub) * self.geo.sub_size();
+        self.tx.zero.push((loc, alt, len));
         self.tx.x().owners.push((loc, ino, logical));
         Ok(())
     }
@@ -741,11 +744,12 @@ impl Ctx<'_> {
             return Ok(());
         };
         let p = m.ptr;
+        let len = u64::from(p.nsub) * self.geo.sub_size();
         let mut slot = None;
         for (i, a) in p.replicas() {
             if a.disk == at.disk
                 && self.geo.byte_off(*a)? <= at.off
-                && at.off < self.geo.byte_off(*a)? + self.geo.block_size() as u64
+                && at.off < self.geo.byte_off(*a)? + len
             {
                 slot = Some(i);
             }
@@ -831,15 +835,20 @@ pub(crate) fn full_ptr(geo: &Geometry, a: DiskAddr) -> BlockPtr {
     copies_ptr(geo, &[a])
 }
 
-/// A pointer to a full block with copies `a` (the first is read first).
-pub(crate) fn copies_ptr(geo: &Geometry, a: &[DiskAddr]) -> BlockPtr {
+/// A pointer to `nsub` subblocks with copies `a` (the first is read first).
+pub(crate) fn copies_sub_ptr(geo: &Geometry, a: &[DiskAddr], nsub: u16) -> BlockPtr {
     let mut p = BlockPtr::NULL;
     for (s, x) in p.addr.iter_mut().zip(a) {
         *s = *x;
     }
-    p.nsub = geo.subs_per_block() as u16;
+    p.nsub = nsub;
     p.birth = geo.snap_epoch;
     p
+}
+
+/// A pointer to a full block with copies `a` (the first is read first).
+pub(crate) fn copies_ptr(geo: &Geometry, a: &[DiskAddr]) -> BlockPtr {
+    copies_sub_ptr(geo, a, geo.subs_per_block() as u16)
 }
 
 /// File type for directory entries from a mode.

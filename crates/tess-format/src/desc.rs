@@ -48,8 +48,10 @@ pub mod features {
     /// incompat: unlinked filesets, explicit fileset inode spaces, space inode
     /// limits and ledgers, and resumable fileset deletion (§16.2, §18.4).
     pub const INCOMPAT_FILESET_LINKS: u64 = 1 << 3;
+    /// incompat: regular-file inline data and 2 KiB data subblocks (§7.5, §7.6, §18.4).
+    pub const INCOMPAT_SUBBLOCKS: u64 = 1 << 4;
     pub const INCOMPAT_SUPPORTED: u64 =
-        INCOMPAT_SNAP_SPACES | INCOMPAT_TIERING | INCOMPAT_FILESET_LINKS;
+        INCOMPAT_SNAP_SPACES | INCOMPAT_TIERING | INCOMPAT_FILESET_LINKS | INCOMPAT_SUBBLOCKS;
     pub const RO_COMPAT_SUPPORTED: u64 = 0;
 }
 

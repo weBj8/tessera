@@ -1381,6 +1381,7 @@ impl ClusterConfig {
             },
             token_managers: self.active_managers_for(f),
             fileset_links: self.cluster.level >= 11,
+            subblocks: self.cluster.level >= 12,
         };
         p.check()
             .map_err(|_| invalid(format!("file system {} is not mountable", f.name)))?;

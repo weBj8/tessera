@@ -264,25 +264,32 @@ impl Ctx<'_> {
         Ok(p.birth < self.cow_of(ino)?)
     }
 
-    /// Give up block `a` (born `birth`) of inode `ino`: freed, unless a
-    /// snapshot shares it (then its copy target keeps it on its dead list).
-    pub(crate) fn release(&mut self, ino: u64, a: DiskAddr, birth: u64) -> Result<(), FsError> {
+    /// Give up `nsub` subblocks at `a` (born `birth`) of inode `ino`: freed,
+    /// unless a snapshot shares them (then its copy target keeps them on its
+    /// dead list with their exact `nsub` count).
+    pub(crate) fn release_sub(
+        &mut self,
+        ino: u64,
+        a: DiskAddr,
+        nsub: u16,
+        birth: u64,
+    ) -> Result<(), FsError> {
         if snapped(ino) && self.geo.snap_any() {
             let t = self.cow_of(ino)?;
             if birth < t {
                 let space = self.space_of(ino)?;
                 // Appended at the end of the operation (snap_flush).
-                self.snap_dead.push((a, birth, t, space));
+                self.snap_dead.push((a, nsub, birth, t, space));
                 return Ok(());
             }
         }
-        self.free_block(a)
+        self.free_subblocks(a, nsub)
     }
 
-    /// [`Ctx::release`] of every copy of block `p`.
+    /// [`Ctx::release_sub`] of every copy of block/fragment `p`.
     pub(crate) fn release_ptr(&mut self, ino: u64, p: &BlockPtr) -> Result<(), FsError> {
         for (_, a) in p.replicas() {
-            self.release(ino, *a, p.birth)?;
+            self.release_sub(ino, *a, p.nsub, p.birth)?;
         }
         Ok(())
     }
@@ -333,9 +340,9 @@ impl Ctx<'_> {
         }
         self.snap_recs = recs;
         let dead = core::mem::take(&mut self.snap_dead);
-        for (a, birth, target, space) in &dead {
+        for (a, nsub, birth, target, space) in &dead {
             let slot = self.snap_slot(*target)?;
-            self.dead_append(slot, *a, *birth, *space)?;
+            self.dead_append(slot, *a, *nsub, *birth, *space)?;
         }
         self.snap_dead = dead;
         Ok(())
@@ -605,19 +612,29 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// Append block `a` (born `birth`, of inode space `space`) to the dead
-    /// list of slot `slot`.
+    /// Append `nsub` subblocks at `a` (born `birth`, of inode space `space`)
+    /// to the dead list of slot `slot`. `space_word` packs `(tag << 20) | space`
+    /// where `tag = 0` encodes a full block (`subs_per_block()`, 100% compatible
+    /// with pre-level-12 entries) and `1..4095` encodes `nsub` of a fragment.
     fn dead_append(
         &mut self,
         slot: u16,
         a: DiskAddr,
+        nsub: u16,
         birth: u64,
         space: u32,
     ) -> Result<(), FsError> {
         let n = self.dead_len(slot)?;
+        let s = self.geo.subs_per_block();
+        let tag = if u32::from(nsub) >= s {
+            0u32
+        } else {
+            u32::from(nsub)
+        };
+        let space_word = (tag << 20) | (space & 0x000F_FFFF);
         let mut e = [0u8; DEAD_ENT];
         e[0..4].copy_from_slice(&a.disk.to_le_bytes());
-        e[4..8].copy_from_slice(&space.to_le_bytes());
+        e[4..8].copy_from_slice(&space_word.to_le_bytes());
         e[8..16].copy_from_slice(&a.sub.to_le_bytes());
         e[16..24].copy_from_slice(&birth.to_le_bytes());
         self.dead_rw(slot, entry_index(slot, n), Some(e))?;
@@ -626,8 +643,8 @@ impl Ctx<'_> {
         self.set_dead_len(slot, n + 1)
     }
 
-    /// Dead list entry `i` of slot `slot`: block, birth, space.
-    fn dead_get(&mut self, slot: u16, i: u64) -> Result<(DiskAddr, u64, u32), FsError> {
+    /// Dead list entry `i` of slot `slot`: `(addr, nsub, birth, space)`.
+    fn dead_get(&mut self, slot: u16, i: u64) -> Result<(DiskAddr, u16, u64, u32), FsError> {
         let e = self.dead_rw(slot, entry_index(slot, i), None)?;
         let u32_at = |o: usize| {
             e.get(o..o + 4)
@@ -639,13 +656,20 @@ impl Ctx<'_> {
                 .and_then(|x| x.try_into().ok())
                 .map(u64::from_le_bytes)
         };
-        let (disk, space, sub, birth) = (
+        let (disk, space_word, sub, birth) = (
             u32_at(0).ok_or(FsError::Corrupt)?,
             u32_at(4).ok_or(FsError::Corrupt)?,
             u64_at(8).ok_or(FsError::Corrupt)?,
             u64_at(16).ok_or(FsError::Corrupt)?,
         );
-        Ok((DiskAddr::new(disk, sub), birth, space))
+        let tag = (space_word >> 20) as u16;
+        let nsub = if tag == 0 {
+            self.geo.subs_per_block() as u16
+        } else {
+            tag
+        };
+        let space = space_word & 0x000F_FFFF;
+        Ok((DiskAddr::new(disk, sub), nsub, birth, space))
     }
 
     /// Whether slot `slot` holds no block of its shadow file.
@@ -732,13 +756,14 @@ impl Ctx<'_> {
 }
 
 impl Fs {
-    /// Blocks on the dead list of snapshot slot `slot` (fsck).
-    pub(crate) fn dead_blocks(&mut self, slot: u16) -> Result<Vec<DiskAddr>, FsError> {
+    /// `(addr, nsub)` entries on the dead list of snapshot slot `slot` (fsck).
+    pub(crate) fn dead_blocks(&mut self, slot: u16) -> Result<Vec<(DiskAddr, u16)>, FsError> {
         self.run(|c| {
             let n = c.dead_len(slot)?;
             let mut v = Vec::new();
             for j in 0..n {
-                v.push(c.dead_get(slot, j)?.0);
+                let (a, nsub, _, _) = c.dead_get(slot, j)?;
+                v.push((a, nsub));
             }
             Ok(v)
         })
@@ -971,10 +996,10 @@ impl Fs {
             if len > 0 {
                 let n = len.min(DEAD_BATCH);
                 for j in (len - n..len).rev() {
-                    let (a, birth, space) = c.dead_get(x.slot, j)?;
+                    let (a, nsub, birth, space) = c.dead_get(x.slot, j)?;
                     match older_covering(&v, i, space) {
-                        Some(p) if birth < p.id => c.dead_append(p.slot, a, birth, space)?,
-                        _ => c.free_block(a)?,
+                        Some(p) if birth < p.id => c.dead_append(p.slot, a, nsub, birth, space)?,
+                        _ => c.free_subblocks(a, nsub)?,
                     }
                 }
                 c.set_dead_len(x.slot, len - n)?;

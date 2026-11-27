@@ -18,7 +18,7 @@ is no metadata server. Blocks are replicated over failure groups.
 
 ## Status
 
-Version 1.3 (`v1.3.0`, crate version `1.3.0`): a working, stable subset of IBM Storage
+Version 1.4 (`v1.4.0`, crate version `1.4.0`): a working, stable subset of IBM Storage
 Scale for Linux hosts and clusters, at or above CephFS on the benchmarks.
 Tested on a three-node cluster of VMs (`tests/vm/harness.sh all`, chaos
 rounds, the pjdfstest POSIX compliance suite):
@@ -28,6 +28,11 @@ rounds, the pjdfstest POSIX compliance suite):
   symlinks, `O_EXCL`), shared writable `mmap`, cluster-wide `flock`/`fcntl`
   locks, xattrs and POSIX ACLs, NFS export, `fallocate`, `SEEK_DATA`/`SEEK_HOLE`,
   `fiemap`, async `O_DIRECT`, `O_TMPFILE`;
+- GPFS-aligned data-in-inode and 2 KiB data subblocks (tail fragments): small
+  regular files (up to 768 B) reside directly in the 1 KiB inode record tail
+  with zero data-block I/O, larger files pack tail fragments at 2 KiB subblock
+  granularity (32 subblocks per 64 KiB block) with in-place growth, and online
+  `tess fs restripe` / `migrate` compacts pre-1.4 blocks in place;
 - GPFS-aligned distributed token management and file system manager (FSM)
   separation: 64 HRW-sharded token partitions spread across `--manager` nodes
   with incremental live rebalancing (`tess node set --manager/--no-manager`) and

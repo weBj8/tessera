@@ -335,6 +335,7 @@ pub unsafe extern "C" fn tess_dir_reply_decode_locs(
         unsafe {
             *loc.add(i) = tess_loc {
                 disk: l.disk,
+                len: 0,
                 off: l.off,
                 alt: [
                     tess_copy {

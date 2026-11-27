@@ -131,7 +131,7 @@ These GPFS features are left out. Tessera doesn't offer them, rather than offeri
 - **Tiebreaker disks.** Quorum is a Raft majority of quorum nodes only.
 - **File metanodes, data shipping, MPI-IO hints.** Several nodes write one file at once through byte-range tokens (§9.2); its inode (size, times) is changed by whichever writes it back, only growing. Directories do have metanodes (§9.8).
 - **Separate allocation manager and quota manager nodes.** Each file system's manager serves allocation and quota keys; nodes allocate from regions and draw quota shares under tokens.
-- **Subblocks and fragments for data**, per-pool block sizes, inline file data: data blocks are whole 64 KiB blocks.
+- **Per-pool block sizes.** Every pool uses 64 KiB blocks (32 subblocks of 2 KiB).
 - **More than 16 pools**, adding pools after creation, external pools, HSM, AFM, cloud tiering.
 - **Encryption, compression, deduplication, erasure coding.**
 - **Online fsck.** `tess fs fsck` runs with the file system unmounted everywhere.
@@ -295,7 +295,7 @@ struct DiskAddr {          // 12 bytes
 
 struct BlockPtr {          // 48 bytes
     addr: [DiskAddr; 3],   // copies; unused ones null
-    nsub: u16,             // subblocks used (32 for a full block)
+    nsub: u16,             // subblocks used (1..31 for a tail fragment, 32 for a full block)
     flags: u16,            // STALE bit per copy (bits 0..2), UNWRITTEN, ZERO
     birth: u64,            // snapshot epoch the block was allocated in (§16.1)
 }
@@ -394,8 +394,8 @@ struct DiskInode {               // 1 KiB record: fixed part + tail
     nsub: u64,                   // allocated subblocks (st_blocks)
     atime: Ts, mtime: Ts, ctime: Ts, btime: Ts, // atime/mtime padding holds heat & heat_period (§17.4)
     generation: u32,
-    flags: u32,                  // INLINE_DATA (symlinks), IMMUTABLE, APPEND, NODUMP, NOATIME,
-                                 // SYNC, ORPHAN, FSET_ROOT, ILL_REPLICATED, ILL_PLACED, …
+    flags: u32,                  // INLINE_DATA (regular files and symlinks), IMMUTABLE, APPEND,
+                                 // NODUMP, NOATIME, SYNC, ORPHAN, FSET_ROOT, ILL_PLACED, …
     pool: u16,                   // data pool
     repl_data: u8,               // data copies of this file
     levels: u8,                  // 0: block pointers in the tail; 1..4 indirect levels
@@ -407,18 +407,19 @@ struct DiskInode {               // 1 KiB record: fixed part + tail
     change_count: u64,           // NFS change attribute
     dir_max_depth: u8,           // directories: largest bucket depth (§7.8)
     xattr_len: u16,              // bytes of inline extended attributes at the end of the tail
-    tail: [u8; ..],              // block pointers | inline symlink target | inline xattrs
+    tail: [u8; ..],              // block pointers | inline file data or symlink target | inline xattrs
 }
 ```
 
 - The tail holds 48-byte block pointers: the file's first blocks directly, or (with `levels ≥ 1`) the roots of indirect trees. An indirect block (64 KiB, in `system`) holds 1,364 pointers.
-- A symbolic link whose target fits in the tail keeps it there; a longer one takes one block.
-- Extended attributes go inline at the end of the tail while they fit without displacing pointers in use (at least two stay), else in one extended attribute block (§16.4).
+- **Data-in-inode** (feature level 12, §18.4): a regular file whose size fits in `inode_size - 256 - xattr_len` (up to 768 bytes in a 1 KiB inode) stores its bytes directly in the tail (`INLINE_DATA`, `levels = 0`, `nsub = 0`), consuming no data blocks or data quota; growing past the tail capacity, preallocating blocks (`fallocate`), or displacing the tail with inline extended attributes promotes the bytes to logical block 0, and truncating back to zero restores `INLINE_DATA`. A symbolic link whose target fits in the tail keeps it there likewise; a longer one takes one block.
+- Extended attributes go inline at the end of the tail while they fit without displacing pointers or inline data in use (for block-mapped files at least two pointer slots stay), else in one extended attribute block (§16.4).
 
 ### 7.6 Blocks and subblocks
 
-- Block size 64 KiB in every pool; 32 subblocks of 2 KiB. Data blocks are always whole blocks; subblocks are the unit of inode records, quota accounting (`nsub`) and the journal.
-- Directory blocks, indirect blocks, extended attribute blocks and system file blocks are metadata blocks of one block each.
+- Block size 64 KiB in every pool; 32 subblocks of 2 KiB (`sub_shift = 5`). Subblocks are the unit of inode records, tail fragments, quota accounting (`nsub`) and the journal.
+- **Data subblocks and tail fragments** (feature level 12, §18.4): interior blocks of a file (`logical < last_blk`), preallocated blocks (`fallocate`), and streaming full-block writeback groups allocate whole 64 KiB blocks (`nsub = 32`). A regular file above the inline limit and below 64 KiB, or the final non-whole block at EOF of a multi-block file, allocates `ceil(tail_bytes / 2 KiB)` contiguous subblocks (`1..=31`) on each replica's disk; subsequent appends extend the subblock run in place when the trailing subblocks of every replica's physical block are free and unshared, or relocate to a larger subblock run or full block. Subblock fragments (`nsub < 32`) are never marked `UNWRITTEN`.
+- Directory blocks, indirect blocks, extended attribute blocks and system file blocks are metadata blocks of one whole block (`nsub = 32`) each.
 
 ### 7.7 Allocation maps
 
@@ -645,14 +646,14 @@ Nodes writing different byte ranges of one file hold its `Range` token in `XW` o
 
 ### 10.2 Placement
 
-- **Data.** Logical block `L` of a file goes to the `(s0 + L) mod k`-th ready disk of the file's pool, where `s0` is chosen per file at creation (round robin). Copies 2 and 3 go to disks of failure groups none of the earlier copies is in, starting after the previous copy's disk (§12.2). Down disks get nothing new.
-- **Metadata** (inode file, directories, indirect blocks, system files) follows the same rules on the `system` pool's metadata disks.
+- **Data.** Logical block `L` of a file goes to the `(s0 + L) mod k`-th ready disk of the file's pool, where `s0` is chosen per file at creation (round robin). Copies 2 and 3 go to disks of failure groups none of the earlier copies is in, starting after the previous copy's disk (§12.2). Down disks get nothing new. A subblock fragment (`1..31` subblocks) first packs best-fit into an already partially allocated block of the region on each target disk (`sub_hint`), carving from a fresh whole block only when no partially used block has a large enough contiguous free subblock run; replicas of one `BlockPtr` pick independent subblock offsets on their respective disks.
+- **Metadata** (inode file, directories, indirect blocks, system files) follows the same rules on the `system` pool's metadata disks, always in whole blocks.
 
 ### 10.3 Freeing
 
-- Truncate, unlink and hole punching free blocks in bounded steps (1,024 data blocks per transaction), so no transaction outgrows the journal.
-- A freed block is reusable only after the commit that freed it is durable; until then its cached units are dropped so no node reads a reused block through an old cache entry.
-- A block shared with a snapshot is not freed; it moves to the snapshot's dead list (§16.1).
+- Truncate, unlink and hole punching free blocks and subblock fragments in bounded steps (1,024 data blocks per transaction), so no transaction outgrows the journal.
+- Freed subblocks are tracked per `(disk, block)` as a 32-bit quarantine bitmask until the commit that freed them is durable, so unfreed or free sibling subblocks of the same 64 KiB block remain usable while freed subblocks are never reused early; cached metadata units are dropped so no node reads a reused block through an old cache entry.
+- A block or subblock fragment shared with a snapshot is not freed; it moves to the snapshot's dead list with its exact `nsub` count (§16.1).
 
 ### 10.4 Orphans
 
@@ -1222,6 +1223,8 @@ One CLI, `tess`, talking to the local `tesserad` (root only). Every command corr
 
 Each build has a feature level and a minimum level it can run at. `tesserad` reports its version and level at start; `cluster.level` is the committed level, raised by `tess upgrade commit` only when every node reported a build that supports it; a daemon whose build can't run at the committed level stays out of the view. Nodes are upgraded one at a time: unmount, stop the daemon, unload the module, install, load, rejoin, mount.
 
+**Feature level 12**: regular-file data-in-inode (`INLINE_DATA`), 2 KiB data subblock allocation and tail fragments (`1..31` subblocks), snapshot dead-list subblock counts, and online `restripe` / `migrate` compaction of small files and oversized tail blocks (§7.5, §7.6, §10.2, §16.1, §17.3, §18.2). Until it is committed new files and writes keep whole-block allocation; the first use sets the descriptor's `incompat` bit `SUBBLOCKS` (§19.2), so a build without them does not mount the file system.
+
 **Feature level 11**: unlinked fileset creation, fileset junctions (`tess fileset link`, `tess fileset unlink`, cluster busy check), explicit dependent sub-fileset space binding (`--inode-space`), per-independent-fileset inode space limits and ledgers (`--max-inodes`, `tess fileset set-max-inodes`), and resumable deletion of non-empty unlinked filesets (§16.2). Until it is committed they are refused; the first use sets the descriptor's `incompat` bit `FILESET_LINKS` (§19.2), so a build without them does not mount the file system.
 
 **Feature level 10**: manager node role (`--manager`), online file system manager migration (`tess fs set-manager`), 64 HRW-sharded token partitions across active manager nodes (§9.7), epoch-anchored grant sequence numbers, partition-scoped `TokReport` (`EXT_PART_MASK`), and FSM-coordinated multi-shard recovery and withdraw (`TokRecovered`, `TokFreezeWithdraw`, §15.1, §15.2, §15.5). Below it, `token_managers` contains only the single `token_server`.
@@ -1234,7 +1237,7 @@ Each build has a feature level and a minimum level it can run at. `tesserad` rep
 
 ### 18.5 fsck
 
-`tess fs fsck NAME [--repair]` (GPFS `mmfsck`, offline): the local module opens the file system on a private log slot, refusing while it is mounted on any node or any other slot is dirty, and checks every allocated inode against the inode maps, fileset table entries and unlinked fileset roots, every directory entry (target allocated, file type, parent of subdirectories), link counts, every block referenced by a block map against the allocation maps (double references, references to free blocks, used blocks nothing references), orphans, space inode ledgers and quota usage. `--repair` fixes link counts, inode map states, allocation bits, space inode ledgers and quota ledgers and frees unlinked inodes. Reads are batched and progress survives cache misses: a large directory is read, and a block map walked, a window at a time (at most 64 indirect blocks), so a structure larger than the check's cache is never read whole on each try. `tess-tools fsck` runs the same check on images and devices without a module.
+`tess fs fsck NAME [--repair]` (GPFS `mmfsck`, offline): the local module opens the file system on a private log slot, refusing while it is mounted on any node or any other slot is dirty, and checks every allocated inode (including `INLINE_DATA` invariants and `nsub` sums) against the inode maps, fileset table entries and unlinked fileset roots, every directory entry (target allocated, file type, parent of subdirectories), link counts, every block and subblock range referenced by a block map or snapshot dead list against the per-subblock allocation bitmaps (overlapping subblock references, references to free subblocks, used subblocks nothing references), orphans, space inode ledgers and quota usage. `--repair` fixes link counts, inode map states, per-subblock allocation bits, space inode ledgers and quota ledgers and frees unlinked inodes. Reads are batched and progress survives cache misses: a large directory is read, and a block map walked, a window at a time (at most 64 indirect blocks), so a structure larger than the check's cache is never read whole on each try. `tess-tools fsck` runs the same check on images and devices without a module.
 
 ---
 

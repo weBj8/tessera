@@ -297,12 +297,36 @@ impl Geometry {
         DiskAddr::new(disk, block << self.sub_shift)
     }
 
+    /// Address of subblock `sub_off` inside physical block `block` of `disk`.
+    pub fn sub_addr(&self, disk: u32, block: u64, sub_off: u32) -> DiskAddr {
+        DiskAddr::new(disk, (block << self.sub_shift) + u64::from(sub_off))
+    }
+
     /// Physical block number of a block-aligned address.
     pub fn addr_block(&self, a: DiskAddr) -> Result<u64, FsError> {
         if a.sub & (u64::from(self.subs_per_block()) - 1) != 0 {
             return Err(FsError::Corrupt);
         }
         Ok(a.sub >> self.sub_shift)
+    }
+
+    /// `(physical_block, sub_offset)` of `a` spanning `nsub` subblocks within
+    /// one physical block on `a.disk`.
+    pub fn addr_sub(&self, a: DiskAddr, nsub: u16) -> Result<(u64, u32), FsError> {
+        let s = self.subs_per_block();
+        if nsub == 0 || u32::from(nsub) > s {
+            return Err(FsError::Corrupt);
+        }
+        let d = self.disk(a.disk)?;
+        let block = a.sub >> self.sub_shift;
+        if block >= d.n_blocks {
+            return Err(FsError::Corrupt);
+        }
+        let sub_off = (a.sub & (u64::from(s) - 1)) as u32;
+        if sub_off.checked_add(u32::from(nsub)).is_none_or(|e| e > s) {
+            return Err(FsError::Corrupt);
+        }
+        Ok((block, sub_off))
     }
 
     /// Absolute byte offset of an address on its NSD.

@@ -62,8 +62,11 @@ pub const PROTO_VERSION: u8 = 1;
 /// Level 11: unlinked filesets, fileset junctions (`link`, `unlink`),
 /// dependent sub-fileset `--inode-space` binding, independent fileset
 /// `--max-inodes` limits and ledgers, and resumable non-empty fileset deletion
-/// (§16.2, descriptor bit `FILESET_LINKS`).
-pub const FEATURE_LEVEL: u32 = 11;
+/// (§16.2, descriptor bit `FILESET_LINKS`). Level 12: inline regular file
+/// data in the inode record tail, 2 KiB data subblock tail fragments, and
+/// online `restripe`/`migrate` space compaction (§7.5, §7.6, §10.2, §10.3,
+/// descriptor bit `SUBBLOCKS`).
+pub const FEATURE_LEVEL: u32 = 12;
 /// Oldest committed level this build can run in (mixed-version window:
 /// N and N+1).
 pub const MIN_FEATURE_LEVEL: u32 = 1;

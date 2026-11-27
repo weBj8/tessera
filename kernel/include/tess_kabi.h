@@ -376,6 +376,11 @@
 
 #define TESS_MAP_WHOLE 2
 
+/**
+ * Largest inline payload stored in a regular file's 1024-byte inode record (§7.5).
+ */
+#define TESS_INLINE_MAX 768
+
 #define TESS_DISK_UP 0
 
 #define TESS_DISK_DOWN 1
@@ -779,10 +784,14 @@ struct tess_copy {
 };
 
 /**
- * Where a block of file data is: its first copy and the others.
+ * Where a block or subblock fragment of file data is: its first copy and the others.
  */
 struct tess_loc {
   uint32_t disk;
+  /**
+   * Mapped byte length (`ptr.nsub * sub_size`, 0 for a hole).
+   */
+  uint32_t len;
   uint64_t off;
   struct tess_copy alt[2];
   /**
@@ -838,7 +847,8 @@ struct tess_setattr {
 };
 
 /**
- * One block of a pool migration: copy `from` to `to`, then switch.
+ * One block or fragment of a pool migration / restripe: copy `len` bytes from
+ * `from` to `to`, then switch.
  */
 struct tess_migrate {
   uint64_t logical;
@@ -846,6 +856,7 @@ struct tess_migrate {
   uint64_t to_off;
   uint32_t from_disk;
   uint32_t to_disk;
+  uint32_t len;
   /**
    * Copy slot of the block and what the switch does (`MoveItem`).
    */
@@ -890,18 +901,23 @@ struct tess_meta_event {
 };
 
 /**
- * One mapped extent of a file (fiemap): `count` blocks from logical
- * block `logical`, contiguous on disk `disk` from byte `off`.
+ * One mapped extent of a file (fiemap): `len` bytes from logical
+ * block `logical`, contiguous on disk `disk` from byte `off` (or inline in
+ * the inode record tail when `inline_data` is non-zero).
  */
 struct tess_extent {
   uint64_t logical;
   uint64_t off;
-  uint64_t count;
+  uint64_t len;
   uint32_t disk;
   /**
    * Preallocated, never written (reads see zeroes).
    */
   bool unwritten;
+  /**
+   * Stored inline in the inode record tail (§7.5).
+   */
+  uint8_t inline_data;
 };
 
 struct tess_dirent {
@@ -1937,6 +1953,23 @@ int32_t tess_fs_map(struct tess_fs *f,
                     bool *fresh);
 
 /**
+ * Map logical block `logical` of a regular file needing `need_bytes` bytes
+ * (`0`: a full block). Returns 0 with `loc->disk == 0` for a hole (without
+ * `create`); otherwise `loc->len` holds the mapped fragment or block byte
+ * length (`ptr.nsub * sub_size`).
+ *
+ * # Safety
+ * `f` must be live; outputs writable.
+ */
+int32_t tess_fs_map_bytes(struct tess_fs *f,
+                          uint64_t ino,
+                          uint64_t logical,
+                          uint32_t need_bytes,
+                          uint32_t create,
+                          struct tess_loc *loc,
+                          uint8_t *fresh);
+
+/**
  * Map logical blocks `first..first + n` of `ino` for whole-block writes
  * in one transaction (`Fs::map_whole_range`): each block's disk, offset
  * and whether it is unwritten (then `tess_fs_written_range` must follow
@@ -2292,6 +2325,75 @@ uint8_t tess_fs_wants_tiering(struct tess_fs *f);
  * `f` must be live.
  */
 int32_t tess_fs_enable_tiering(struct tess_fs *f);
+
+/**
+ * Whether `MOUNT_PREPARE` enabled subblock fragments and inline data on a rw
+ * mount whose descriptor does not yet carry `INCOMPAT_SUBBLOCKS`.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint8_t tess_fs_wants_subblocks(struct tess_fs *f);
+
+/**
+ * Enable `INCOMPAT_SUBBLOCKS` on the mounted file system under the barrier.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_enable_subblocks(struct tess_fs *f);
+
+/**
+ * Read inline bytes of `ino` (live or snapshot view) into `buf[..cap]`: sets
+ * `*is_inline` to `1` and `*out_len` to the bytes copied if `INLINE_DATA` is
+ * set, or `*is_inline` to `0` if `ino` is block-mapped (§7.5).
+ *
+ * # Safety
+ * `f` must be live; `buf` writable for `cap` bytes (may be null if `cap == 0`);
+ * `out_len` and `is_inline` writable.
+ */
+int32_t tess_fs_read_inline(struct tess_fs *f,
+                            uint64_t ino,
+                            uint8_t *buf,
+                            size_t cap,
+                            size_t *out_len,
+                            uint8_t *is_inline);
+
+/**
+ * Write `data[..len]` at `off` into an `INLINE_DATA` regular file if
+ * `new_size.max(off + len)` fits in its inode record tail (§7.5). Sets
+ * `*did_inline` to `1` when written inline, or `0` when block mapping is
+ * needed instead.
+ *
+ * # Safety
+ * `f` must be live; `data` readable for `len` bytes (may be null if `len == 0`);
+ * `did_inline` writable.
+ */
+int32_t tess_fs_write_inline(struct tess_fs *f,
+                             uint64_t ino,
+                             uint64_t off,
+                             const uint8_t *data,
+                             size_t len,
+                             uint64_t new_size,
+                             struct tess_ts mtime,
+                             struct tess_ts ctime,
+                             struct tess_ts now,
+                             uint8_t *did_inline);
+
+/**
+ * Compact a small block-mapped regular file into `INLINE_DATA` (`restripe` /
+ * `migrate`, §7.5, §10.2). Sets `*compacted` to `1` if compacted.
+ *
+ * # Safety
+ * `f` must be live; `data` readable for `size` bytes (may be null if `size == 0`);
+ * `compacted` writable.
+ */
+int32_t tess_fs_compact_inline(struct tess_fs *f,
+                               uint64_t ino,
+                               const uint8_t *data,
+                               uint64_t size,
+                               struct tess_ts now,
+                               uint8_t *compacted);
 
 /**
  * Pool, data copies, `fast_tier_blocks`, `ILL_PLACED` flag, and decayed

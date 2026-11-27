@@ -6619,3 +6619,340 @@ fn fileset_unlinked_lifecycle_subfilesets_and_nonempty_delete() {
     let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(rep.clean(), "{:?}", rep.problems);
 }
+
+#[test]
+fn inline_data_lifecycle_xattr_snapshots_and_demotion() {
+    use tess_core::fs::bmap::Create;
+
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(2);
+    let mut fs = d.mount(id, 0);
+    drive(&mut fs, &mut d, |x| x.enable_subblocks()).unwrap();
+
+    let f = create(&mut fs, &mut d, ROOT, "inl", mode::S_IFREG | 0o644).unwrap();
+    assert_eq!(drive(&mut fs, &mut d, |x| x.getattr(f)).unwrap().blocks, 0);
+    let mut out = vec![0u8; 768];
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.read_inline(f, &mut out)).unwrap(),
+        Some(0)
+    );
+
+    let payload: Vec<u8> = (0..500u32).map(|i| (i * 19 + 3) as u8).collect();
+    assert!(
+        drive(&mut fs, &mut d, |x| {
+            x.write_inline(f, 0, &payload, 500, Some(now()), Some(now()), now())
+        })
+        .unwrap()
+    );
+    let a = drive(&mut fs, &mut d, |x| x.getattr(f)).unwrap();
+    assert_eq!((a.size, a.blocks), (500, 0));
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.extents_bytes(f, 0, 8)).unwrap(),
+        vec![(0, Loc::new(0, 0), 500, false, true)]
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.seek_block(f, 0, true)).unwrap(),
+        Some(0)
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.seek_block(f, 0, false)).unwrap(),
+        Some(1)
+    );
+
+    // Coexist with an inline xattr, then spill a larger xattr while keeping inline data.
+    drive(&mut fs, &mut d, |x| {
+        x.setxattr(f, b"user.tag", Some(b"tiny"), 0, now())
+    })
+    .unwrap();
+    assert_eq!(drive(&mut fs, &mut d, |x| x.getattr(f)).unwrap().blocks, 0);
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.read_inline(f, &mut out)).unwrap(),
+        Some(500)
+    );
+    assert_eq!(&out[..500], &payload[..]);
+
+    drive(&mut fs, &mut d, |x| {
+        x.setxattr(f, b"user.big", Some(&[0xab; 400]), 0, now())
+    })
+    .unwrap();
+    // External xattr block = 128 sectors, file data is STILL inline!
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.getattr(f)).unwrap().blocks,
+        128
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.read_inline(f, &mut out)).unwrap(),
+        Some(500)
+    );
+
+    // Snapshot preserves inline data even after live file promotes to a 2 KiB subblock.
+    let s1 = drive(&mut fs, &mut d, |x| x.snapshot_create(b"s_inl", now())).unwrap();
+    let (loc, _, blen, _) = drive(&mut fs, &mut d, |x| {
+        x.map_copies_bytes(f, 0, 1400, Create::Data)
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(blen, 2048);
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.read_inline(f, &mut out)).unwrap(),
+        None
+    );
+    assert_eq!(&d.read(loc, 500), &payload[..]);
+    assert!(
+        d.read(Loc::new(loc.disk, loc.off + 500), 1548)
+            .iter()
+            .all(|&b| b == 0)
+    );
+
+    fs.set_view(Some(s1));
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.read_inline(f, &mut out)).unwrap(),
+        Some(500)
+    );
+    assert_eq!(&out[..500], &payload[..]);
+    fs.set_view(None);
+
+    // Truncate(0) demotes back to INLINE_DATA.
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            f,
+            SetAttr {
+                size: Some(0),
+                truncate: true,
+                ..Default::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.read_inline(f, &mut out)).unwrap(),
+        Some(0)
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.getattr(f)).unwrap().blocks,
+        128
+    );
+
+    while !drive(&mut fs, &mut d, |x| x.snapshot_delete_step(b"s_inl")).unwrap() {}
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    let mut fs = d.mount(id, 0);
+    let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
+}
+
+#[test]
+fn thirty_two_2kib_files_pack_one_block_and_grow_in_place_or_relocate() {
+    use tess_core::fs::bmap::Create;
+
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(2);
+    let mut fs = d.mount(id, 0);
+    drive(&mut fs, &mut d, |x| x.enable_subblocks()).unwrap();
+
+    let mut files = Vec::new();
+    let mut locs = Vec::new();
+    let mut phys_blocks = BTreeSet::new();
+    for i in 0..32u32 {
+        let f = create(
+            &mut fs,
+            &mut d,
+            ROOT,
+            &format!("p{i:02}"),
+            mode::S_IFREG | 0o644,
+        )
+        .unwrap();
+        let (loc, _, blen, _) = drive(&mut fs, &mut d, |x| {
+            x.map_copies_bytes(f, 0, 1500, Create::Data)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(blen, 2048);
+        let mut pat = vec![0u8; 2048];
+        pat[..1500].fill((i as u8).wrapping_mul(7).wrapping_add(1));
+        d.put(loc, &pat);
+        drive(&mut fs, &mut d, |x| {
+            x.setattr(
+                f,
+                SetAttr {
+                    size: Some(1500),
+                    grow: true,
+                    ..Default::default()
+                },
+                now(),
+            )
+        })
+        .unwrap();
+        assert_eq!(drive(&mut fs, &mut d, |x| x.getattr(f)).unwrap().blocks, 4);
+        phys_blocks.insert((loc.disk, loc.off / 65536));
+        files.push(f);
+        locs.push(loc);
+    }
+    // All 32 x 2 KiB files packed into one single 64 KiB block!
+    assert_eq!(phys_blocks.len(), 1);
+    for (i, &loc) in locs.iter().enumerate() {
+        let mut want = vec![0u8; 2048];
+        want[..1500].fill((i as u8).wrapping_mul(7).wrapping_add(1));
+        assert_eq!(d.read(loc, 2048), want);
+    }
+
+    // Free `p01` (subblock 1) and commit so quarantine releases it, then grow `p00` in place to 2 subblocks!
+    drive(&mut fs, &mut d, |x| x.unlink(ROOT, b"p01", false, now())).unwrap();
+    drive(&mut fs, &mut d, |x| x.free_inode(files[1])).unwrap();
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+
+    let (loc_grow, _, blen_grow, _) = drive(&mut fs, &mut d, |x| {
+        x.map_copies_bytes(files[0], 0, 3500, Create::Data)
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(loc_grow, locs[0], "expected in-place subblock growth");
+    assert_eq!(blen_grow, 4096);
+    assert_eq!(d.read(loc_grow, 1500), vec![1u8; 1500]);
+    assert!(
+        d.read(Loc::new(loc_grow.disk, loc_grow.off + 1500), 2596)
+            .iter()
+            .all(|&b| b == 0)
+    );
+
+    // Growing `p00` to 3 subblocks (5500 B) conflicts with `p02` at subblock 2 -> relocates cleanly!
+    let (loc_reloc, _, blen_reloc, _) = drive(&mut fs, &mut d, |x| {
+        x.map_copies_bytes(files[0], 0, 5500, Create::Data)
+    })
+    .unwrap()
+    .unwrap();
+    assert_ne!(
+        loc_reloc, locs[0],
+        "expected relocation on neighbor conflict"
+    );
+    assert_eq!(blen_reloc, 6144);
+    assert_eq!(d.read(loc_reloc, 1500), vec![1u8; 1500]);
+    // Neighbor `p02` is completely untouched!
+    let mut want2 = vec![0u8; 2048];
+    want2[..1500].fill(15u8);
+    assert_eq!(d.read(locs[2], 2048), want2);
+
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    let mut fs = d.mount(id, 0);
+    let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
+}
+
+#[test]
+fn online_restripe_compacts_legacy_blocks_to_inline_and_tail_subblocks() {
+    use tess_core::fs::MoveSel;
+    use tess_core::fs::bmap::Create;
+
+    let mut d = Disks::new(&[64 * MB, 64 * MB]);
+    let id = d.mkfs(2);
+    let mut fs = d.mount(id, 0);
+    fs.set_subblocks_allowed(false);
+
+    // Pre-v1.4.0 files: 300 B consumes 1 full 64 KiB block (128 sectors); 70000 B consumes 2 full blocks (256 sectors).
+    let small = create(&mut fs, &mut d, ROOT, "small", mode::S_IFREG | 0o644).unwrap();
+    let (sloc, _) = drive(&mut fs, &mut d, |x| x.map(small, 0, true))
+        .unwrap()
+        .unwrap();
+    let spayload: Vec<u8> = (0..300u32).map(|i| (i * 5 + 9) as u8).collect();
+    d.put(sloc, &spayload);
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            small,
+            SetAttr {
+                size: Some(300),
+                grow: true,
+                ..Default::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.getattr(small)).unwrap().blocks,
+        128
+    );
+
+    let tailf = create(&mut fs, &mut d, ROOT, "tailf", mode::S_IFREG | 0o644).unwrap();
+    let (tloc0, _) = drive(&mut fs, &mut d, |x| x.map(tailf, 0, true))
+        .unwrap()
+        .unwrap();
+    let (tloc1, _) = drive(&mut fs, &mut d, |x| x.map(tailf, 1, true))
+        .unwrap()
+        .unwrap();
+    d.put(tloc0, &vec![0x33; 65536]);
+    let t1_payload: Vec<u8> = (0..4464u32).map(|i| (i * 11 + 1) as u8).collect();
+    d.put(tloc1, &t1_payload);
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            tailf,
+            SetAttr {
+                size: Some(70000),
+                grow: true,
+                ..Default::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.getattr(tailf)).unwrap().blocks,
+        256
+    );
+
+    // Upgrade to Feature Level 12 (`INCOMPAT_SUBBLOCKS`) and run online compaction!
+    fs.set_subblocks_allowed(true);
+    drive(&mut fs, &mut d, |x| x.enable_subblocks()).unwrap();
+
+    let sread = d.read(sloc, 300);
+    assert!(
+        drive(&mut fs, &mut d, |x| x.compact_inline(
+            small,
+            &sread,
+            300,
+            now()
+        ))
+        .unwrap()
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.getattr(small)).unwrap().blocks,
+        0
+    );
+    let mut out = vec![0u8; 512];
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.read_inline(small, &mut out)).unwrap(),
+        Some(300)
+    );
+    assert_eq!(&out[..300], &spayload[..]);
+
+    let (items, next) = drive(&mut fs, &mut d, |x| {
+        x.move_alloc(tailf, 0, 16, MoveSel::Stripe)
+    })
+    .unwrap();
+    assert_eq!(next, None);
+    assert!(!items.is_empty());
+    for m in &items {
+        let bytes = d.read(m.from, m.len as usize);
+        d.put(m.to, &bytes);
+    }
+    drive(&mut fs, &mut d, |x| {
+        x.move_switch(tailf, MoveSel::Stripe, &items)
+    })
+    .unwrap();
+    // 64 KiB (128 sectors) + 6 KiB (3 subblocks = 12 sectors) = 140 sectors!
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.getattr(tailf)).unwrap().blocks,
+        140
+    );
+    let (new_tloc1, _, new_blen1, _) = drive(&mut fs, &mut d, |x| {
+        x.map_copies_bytes(tailf, 1, 0, Create::No)
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(new_blen1, 6144);
+    assert_eq!(d.read(new_tloc1, 4464), t1_payload);
+
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    let mut fs = d.mount(id, 0);
+    let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
+}

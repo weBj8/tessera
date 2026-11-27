@@ -684,6 +684,8 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 		err = TESS_RUN(s, tess_fs_mount(s->fs, tess_now()));
 		if (!err && tess_fs_wants_tiering(s->fs))
 			err = TESS_RUN(s, tess_fs_enable_tiering(s->fs));
+		if (!err && tess_fs_wants_subblocks(s->fs))
+			err = TESS_RUN(s, tess_fs_enable_subblocks(s->fs));
 		if (!err)
 			err = TESS_RUN(s, tess_fs_getattr(s->fs, TESS_ROOT_INO,
 							  &root));

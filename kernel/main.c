@@ -536,6 +536,37 @@ static void tess_prep_work_fn(struct work_struct *w)
 		}
 		tess_mount_put(tier);
 	}
+	for (;;) {
+		struct tess_sb *sub = NULL;
+		int err;
+
+		mutex_lock(&tm.mounts_lock);
+		list_for_each_entry(s, &tm.mounts, list) {
+			tess_lock(s);
+			if (!sub && !READ_ONCE(s->expelled) &&
+			    !READ_ONCE(s->withdrawn) &&
+			    tess_fs_wants_subblocks(s->fs)) {
+				atomic_inc(&s->refs);
+				sub = s;
+			}
+			tess_unlock(s);
+		}
+		mutex_unlock(&tm.mounts_lock);
+		if (!sub)
+			break;
+		err = tess_meta_begin(sub, TESS_MODE_XW);
+		if (!err) {
+			err = TESS_RUN(sub, tess_fs_enable_subblocks(sub->fs));
+			tess_meta_end(sub);
+		}
+		if (err) {
+			pr_warn("tessera: enabling subblocks on %16phN: %d\n",
+				sub->fs_id, err);
+			tess_mount_put(sub);
+			break;
+		}
+		tess_mount_put(sub);
+	}
 }
 
 /*

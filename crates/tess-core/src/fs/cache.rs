@@ -997,12 +997,23 @@ pub struct Copy {
     pub len: u64,
 }
 
+/// A subblock range freed by a transaction on `(disk, block)`: `mask` marks the
+/// freed subblocks (`u32::MAX` for a whole block), and `whole` is true when
+/// freeing those bits transitioned the physical block to completely free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FreedSpan {
+    pub disk: u32,
+    pub block: u64,
+    pub mask: u32,
+    pub whole: bool,
+}
+
 /// Side effects of a committed transaction.
 pub struct Effects {
     pub zero: Vec<(Loc, Alts, u64)>,
     pub copy: Vec<Copy>,
     pub data: Vec<(Loc, Alts, Vec<u8>)>,
-    pub freed: Vec<(u32, u64)>,
+    pub freed: Vec<FreedSpan>,
     pub allocated: u64,
     pub allocated_disks: Vec<u32>,
     pub owners: Vec<(Loc, u64, u64)>,
@@ -1031,8 +1042,8 @@ pub struct Tx {
     /// Data written outside the journal before the transaction commits
     /// (ordered data, e.g. long symlink targets), after the zeroing.
     pub data: Vec<(Loc, Alts, Vec<u8>)>,
-    /// Blocks freed by this transaction: `(disk, block)`.
-    pub freed: Vec<(u32, u64)>,
+    /// Subblock spans freed by this transaction.
+    pub freed: Vec<FreedSpan>,
     /// Blocks allocated by this transaction.
     pub allocated: u64,
     /// Quota usage changes, merged into [`Cache::qpending`] on apply.
