@@ -264,6 +264,11 @@
 #define TESS_DIROP_FSIZE 13
 
 /**
+ * Busy check (`uid == 0`) or dcache drop (`uid != 0`) for unlinking a fileset.
+ */
+#define TESS_DIROP_FSET_CHECK 14
+
+/**
  * Most blocks one `FMAP` maps.
  */
 #define TESS_FILE_MAP_MAX 256
@@ -599,6 +604,16 @@
 #define TESS_FSET_LIST 2
 
 #define TESS_FSET_OF 3
+
+#define TESS_FSET_LINK 4
+
+#define TESS_FSET_UNLINK 5
+
+#define TESS_FSET_SET_MAX_INODES 6
+
+#define TESS_FSET_CREATE_UNLINKED 7
+
+#define TESS_FSET_CREATE_AT 8
 
 /**
  * `SnapReq.op` values.
@@ -975,6 +990,20 @@ struct tess_job_req {
   uint32_t arg;
   uint64_t from_ino;
   uint64_t to_ino;
+};
+
+/**
+ * Decoded `FilesetReq` parameters (without the path).
+ */
+struct tess_fileset_req {
+  uint32_t op;
+  uint8_t independent;
+  uint8_t force;
+  uint64_t max_inodes;
+  size_t name_len;
+  size_t space_len;
+  uint8_t name[64];
+  uint8_t space[64];
 };
 
 /**
@@ -3478,7 +3507,7 @@ int32_t tess_disk_state_done(uint64_t used, uint8_t *out, size_t cap);
 
 /**
  * Decode a `FilesetReq`: the path (NUL-terminated) into `path` (`cap`
- * bytes), the name into `name` (64 bytes, `*name_len`), the op.
+ * bytes) and the remaining parameters into `req`.
  *
  * # Safety
  * `blob` readable for `len`; outputs writable.
@@ -3487,29 +3516,66 @@ int32_t tess_fileset_parse(const uint8_t *blob,
                            size_t len,
                            uint8_t *path,
                            size_t cap,
-                           uint8_t *name,
-                           size_t *name_len,
-                           uint32_t *op,
-                           uint8_t *independent);
+                           struct tess_fileset_req *req);
 
 /**
- * Run a fileset operation on mount `f` (`ino`: the inode of the path)
- * and encode the reply into `out`; `*n` its length.
+ * Run a fileset operation on mount `f` (`ino`: target directory / mount /
+ * parent directory inode; `leaf[..leaf_len]`: junction entry name for
+ * `CREATE_AT` and `LINK`) and encode the reply into `out` (`*n` bytes).
  *
  * # Safety
- * `f` live; `name` readable for `name_len`; `out` writable for `cap`;
- * `n` writable.
+ * `f` live; `req` valid; `leaf` readable for `leaf_len` when `leaf_len > 0`;
+ * `out` writable for `cap`; `n` writable.
  */
 int32_t tess_fs_fileset(struct tess_fs *f,
-                        uint32_t op,
+                        const struct tess_fileset_req *req,
                         uint64_t ino,
-                        const uint8_t *name,
-                        size_t name_len,
-                        uint8_t independent,
+                        const uint8_t *leaf,
+                        size_t leaf_len,
                         struct tess_ts now,
                         uint8_t *out,
                         size_t cap,
                         uint32_t *n);
+
+/**
+ * Resolve `(fset_id, pdir, root_ino)` of a linked fileset before `UNLINK`.
+ *
+ * # Safety
+ * `f` live; `name` readable for `name_len`; output pointers writable.
+ */
+int32_t tess_fs_fileset_unlink_target(struct tess_fs *f,
+                                      const uint8_t *name,
+                                      size_t name_len,
+                                      uint32_t *fset_id,
+                                      uint64_t *pdir,
+                                      uint64_t *root_ino);
+
+/**
+ * One bounded step of deleting fileset `name`: sets `*done = 1` once gone.
+ *
+ * # Safety
+ * `f` live; `name` readable for `name_len`; `done` writable.
+ */
+int32_t tess_fs_fileset_delete_step(struct tess_fs *f,
+                                    const uint8_t *name,
+                                    size_t name_len,
+                                    uint8_t *done);
+
+/**
+ * Whether `ino` belongs to an unlinked (or deleting) fileset (`*unlinked = 0|1`).
+ *
+ * # Safety
+ * `f` live; `unlinked` writable.
+ */
+int32_t tess_fs_is_unlinked_ino(struct tess_fs *f, uint64_t ino, uint8_t *unlinked);
+
+/**
+ * Unique non-zero peer node ids owning log slots of `f` (up to `cap`).
+ *
+ * # Safety
+ * `f` live; `out` writable for `cap` `u32`s when `cap > 0`.
+ */
+uint32_t tess_fs_peer_nodes(struct tess_fs *f, uint32_t *out, uint32_t cap);
 
 /**
  * Decode a `SnapReq` (as [`tess_fileset_parse`]).

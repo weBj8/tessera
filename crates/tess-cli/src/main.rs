@@ -104,19 +104,62 @@ enum SnapCmd {
 
 #[derive(Subcommand)]
 enum FilesetCmd {
-    /// Make the empty directory `dir` the root of a new fileset;
-    /// `--independent`: of a new inode space, which fileset snapshots
-    /// cover (feature level 7).
+    /// Create a fileset (`mmcrfileset`, §16.2): either unlinked on `--mount`,
+    /// or linked at `-J`/`--junction` (or positional `dir`).
     Create {
         name: String,
-        dir: PathBuf,
+        /// Junction path (an existing empty directory, or a new path to create
+        /// and link at once); omit when `--mount` creates an unlinked fileset.
+        #[arg(conflicts_with_all = ["mount", "junction"])]
+        dir: Option<PathBuf>,
+        /// Create an unlinked fileset on the file system mounted at `mount`
+        /// (feature level 11).
+        #[arg(long)]
+        mount: Option<PathBuf>,
+        /// Create and link at `junction` (`-J`, GPFS `mmcrfileset` + `mmlinkfileset`).
+        #[arg(short = 'J', long = "junction", conflicts_with = "mount")]
+        junction: Option<PathBuf>,
+        /// Root of a new inode space, which fileset snapshots cover (feature level 7).
         #[arg(long)]
         independent: bool,
+        /// Bind a dependent fileset to an existing independent fileset's inode
+        /// space (feature level 11, GPFS `--inode-space`).
+        #[arg(long = "inode-space", conflicts_with = "independent")]
+        inode_space: Option<String>,
+        /// Hard inode limit of an independent fileset's space (`0` = none;
+        /// suffixes K, M, G; feature level 11, GPFS `--max-inodes`).
+        #[arg(long, default_value_t = 0, value_parser = parse_size)]
+        max_inodes: u64,
     },
-    /// Delete a fileset of the file system mounted at `mount`; its root
-    /// must be empty (it stays as an ordinary directory).
+    /// Link an unlinked fileset at a new junction path (GPFS `mmlinkfileset`,
+    /// feature level 11).
+    Link {
+        name: String,
+        /// Target junction path (must not exist yet; parent must exist on the mount).
+        #[arg(short = 'J', long = "junction", conflicts_with = "dir")]
+        junction: Option<PathBuf>,
+        dir: Option<PathBuf>,
+    },
+    /// Unlink a fileset from its junction while keeping its data, quotas and
+    /// snapshots (GPFS `mmunlinkfileset`, feature level 11).
+    Unlink {
+        mount: PathBuf,
+        name: String,
+        /// Unlink even if processes hold open files or working directories in it.
+        #[arg(short = 'f', long)]
+        force: bool,
+    },
+    /// Set or clear (`0`) the hard inode limit of an independent fileset's
+    /// space (GPFS `mmchfileset --inode-limit`, feature level 11).
+    SetMaxInodes {
+        mount: PathBuf,
+        name: String,
+        #[arg(value_parser = parse_size)]
+        max_inodes: u64,
+    },
+    /// Delete a fileset of the file system mounted at `mount` (GPFS `mmdelfileset`).
     Delete { mount: PathBuf, name: String },
-    /// Filesets of the file system mounted at `mount`, with their usage.
+    /// Filesets of the file system mounted at `mount`, with their status and usage.
     List { mount: PathBuf },
     /// The fileset a file belongs to.
     Of { path: PathBuf },
@@ -1698,26 +1741,171 @@ fn run(cli: Cli) -> Res {
         }
         Cmd::Fileset(c) => {
             use tess_proto::ctl::fileset_op;
-            let (path, op, name, independent) = match c {
+            let resolve_new_junction =
+                |p: &std::path::Path| -> Result<PathBuf, Box<dyn std::error::Error>> {
+                    let leaf = p
+                        .file_name()
+                        .ok_or_else(|| format!("bad junction path {}", p.display()))?;
+                    let parent = match p.parent() {
+                        Some(par) if !par.as_os_str().is_empty() => par,
+                        _ => std::path::Path::new("."),
+                    };
+                    Ok(std::fs::canonicalize(parent)?.join(leaf))
+                };
+            let (abs, op, name, independent, force, space, max_inodes) = match c {
                 FilesetCmd::Create {
                     name,
                     dir,
+                    mount,
+                    junction,
                     independent,
-                } => (dir, fileset_op::CREATE, name, independent),
-                FilesetCmd::Delete { mount, name } => (mount, fileset_op::DELETE, name, false),
-                FilesetCmd::List { mount } => (mount, fileset_op::LIST, String::new(), false),
-                FilesetCmd::Of { path } => (path, fileset_op::OF, String::new(), false),
+                    inode_space,
+                    max_inodes,
+                } => {
+                    if !independent && max_inodes != 0 {
+                        return Err("--max-inodes requires --independent".into());
+                    }
+                    if max_inodes != 0 || inode_space.is_some() {
+                        need_level(&api, 11, "--inode-space / --max-inodes")?;
+                    }
+                    let sp = inode_space.unwrap_or_default();
+                    match (mount, junction.or(dir)) {
+                        (Some(m), None) => {
+                            need_level(&api, 11, "unlinked fileset creation (--mount)")?;
+                            (
+                                std::fs::canonicalize(&m)?,
+                                fileset_op::CREATE_UNLINKED,
+                                name,
+                                independent,
+                                false,
+                                sp,
+                                max_inodes,
+                            )
+                        }
+                        (None, Some(j)) => {
+                            if std::fs::symlink_metadata(&j).is_ok() {
+                                (
+                                    std::fs::canonicalize(&j)?,
+                                    fileset_op::CREATE,
+                                    name,
+                                    independent,
+                                    false,
+                                    sp,
+                                    max_inodes,
+                                )
+                            } else {
+                                need_level(&api, 11, "creating a new junction directory")?;
+                                (
+                                    resolve_new_junction(&j)?,
+                                    fileset_op::CREATE_AT,
+                                    name,
+                                    independent,
+                                    false,
+                                    sp,
+                                    max_inodes,
+                                )
+                            }
+                        }
+                        _ => {
+                            return Err(
+                                "give either a junction path (<DIR> / -J <PATH>) or --mount <MOUNT>"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+                FilesetCmd::Link {
+                    name,
+                    junction,
+                    dir,
+                } => {
+                    need_level(&api, 11, "tess fileset link")?;
+                    let target = junction
+                        .or(dir)
+                        .ok_or("give a junction path (<DIR> or -J <PATH>)")?;
+                    let resolved = if std::fs::symlink_metadata(&target).is_ok() {
+                        return Err(format!("{}: File exists", target.display()).into());
+                    } else {
+                        resolve_new_junction(&target)?
+                    };
+                    (
+                        resolved,
+                        fileset_op::LINK,
+                        name,
+                        false,
+                        false,
+                        String::new(),
+                        0,
+                    )
+                }
+                FilesetCmd::Unlink { mount, name, force } => {
+                    need_level(&api, 11, "tess fileset unlink")?;
+                    (
+                        std::fs::canonicalize(&mount)?,
+                        fileset_op::UNLINK,
+                        name,
+                        false,
+                        force,
+                        String::new(),
+                        0,
+                    )
+                }
+                FilesetCmd::SetMaxInodes {
+                    mount,
+                    name,
+                    max_inodes,
+                } => {
+                    need_level(&api, 11, "tess fileset set-max-inodes")?;
+                    (
+                        std::fs::canonicalize(&mount)?,
+                        fileset_op::SET_MAX_INODES,
+                        name,
+                        false,
+                        false,
+                        String::new(),
+                        max_inodes,
+                    )
+                }
+                FilesetCmd::Delete { mount, name } => (
+                    std::fs::canonicalize(&mount)?,
+                    fileset_op::DELETE,
+                    name,
+                    false,
+                    false,
+                    String::new(),
+                    0,
+                ),
+                FilesetCmd::List { mount } => (
+                    std::fs::canonicalize(&mount)?,
+                    fileset_op::LIST,
+                    String::new(),
+                    false,
+                    false,
+                    String::new(),
+                    0,
+                ),
+                FilesetCmd::Of { path } => (
+                    std::fs::canonicalize(&path)?,
+                    fileset_op::OF,
+                    String::new(),
+                    false,
+                    false,
+                    String::new(),
+                    0,
+                ),
             };
             if independent {
                 level7(&api, true, "--independent")?;
             }
-            let abs = std::fs::canonicalize(&path)?;
             if op == fileset_op::DELETE {
                 let l = Module::open()?.fileset(&tess_proto::ctl::FilesetReq {
                     path: tess_proto::wire::Bytes(abs.as_os_str().as_encoded_bytes().to_vec()),
                     op: fileset_op::LIST,
                     name: tess_proto::wire::Bytes::default(),
                     independent: false,
+                    force: false,
+                    space: tess_proto::wire::Bytes::default(),
+                    max_inodes: 0,
                 })?;
                 if !l.filesets.iter().any(|f| f.name.0 == name.as_bytes()) {
                     return Err(format!("no fileset {name}").into());
@@ -1728,32 +1916,90 @@ fn run(cli: Cli) -> Res {
                 op,
                 name: tess_proto::wire::Bytes(name.clone().into_bytes()),
                 independent,
+                force,
+                space: tess_proto::wire::Bytes(space.into_bytes()),
+                max_inodes,
             })?;
             if op == fileset_op::DELETE {
                 println!("deleted fileset {name}");
             } else {
+                let mnt_root = fs_of(&api, &abs).map(|(m, _)| m).ok();
                 println!(
-                    "{:>4}  {:<16} {:<11} {:>6} {:>12} {:>10} {:>10}",
-                    "ID", "NAME", "SPACE", "PARENT", "ROOT INODE", "BYTES", "INODES"
+                    "{:>4}  {:<16} {:<11} {:<9} {:>6} {:>12} {:>10} {:>10}  {:<24} {:>10} {:>10}",
+                    "ID",
+                    "NAME",
+                    "SPACE",
+                    "STATUS",
+                    "PARENT",
+                    "ROOT INODE",
+                    "MAX INO",
+                    "SPACE INO",
+                    "JUNCTION",
+                    "BYTES",
+                    "INODES"
                 );
                 for f in r.filesets {
+                    let status = if f.deleting {
+                        "deleting"
+                    } else if f.unlinked {
+                        "unlinked"
+                    } else {
+                        "linked"
+                    };
+                    let space_str = if f.independent {
+                        "independent".to_string()
+                    } else if f.inode_space == 0 {
+                        "dependent".to_string()
+                    } else {
+                        format!("dep({})", f.inode_space)
+                    };
+                    let parent_str = if f.id == 0 || f.unlinked {
+                        "-".to_string()
+                    } else {
+                        f.parent.to_string()
+                    };
+                    let max_ino_str = if f.independent && f.max_inodes != 0 {
+                        f.max_inodes.to_string()
+                    } else {
+                        "-".to_string()
+                    };
+                    let sp_ino_str =
+                        if f.independent && (f.space_used_inodes != 0 || f.max_inodes != 0) {
+                            f.space_used_inodes.to_string()
+                        } else {
+                            "-".to_string()
+                        };
                     // Not counted without quotas (§16.2).
                     let (bytes, inodes) = if f.counted {
                         (human(f.used_bytes), f.used_inodes.to_string())
                     } else {
                         ("-".to_string(), "-".to_string())
                     };
+                    let junc = if f.unlinked {
+                        "-".to_string()
+                    } else if f.id == 0 {
+                        mnt_root
+                            .as_ref()
+                            .map_or_else(|| "/".to_string(), |m| m.display().to_string())
+                    } else {
+                        let rel = String::from_utf8_lossy(&f.junction_path.0);
+                        match &mnt_root {
+                            Some(m) if !rel.is_empty() => format!("{}/{rel}", m.display()),
+                            _ if !rel.is_empty() => format!("/{rel}"),
+                            _ => "-".to_string(),
+                        }
+                    };
                     println!(
-                        "{:>4}  {:<16} {:<11} {:>6} {:>12} {:>10} {:>10}",
+                        "{:>4}  {:<16} {:<11} {:<9} {:>6} {:>12} {:>10} {:>10}  {:<24} {:>10} {:>10}",
                         f.id,
                         String::from_utf8_lossy(&f.name.0),
-                        if f.independent {
-                            "independent"
-                        } else {
-                            "dependent"
-                        },
-                        f.parent,
+                        space_str,
+                        status,
+                        parent_str,
                         f.root_ino,
+                        max_ino_str,
+                        sp_ino_str,
+                        junc,
                         bytes,
                         inodes
                     );

@@ -389,6 +389,8 @@ pub struct Fs {
     view: Option<u64>,
     /// Whether the cluster's committed feature level allows `INCOMPAT_TIERING`.
     tiering_allowed: bool,
+    /// Whether the cluster's committed feature level allows `INCOMPAT_FILESET_LINKS`.
+    pub(super) fileset_links_allowed: bool,
     /// `FILE_HEAT` tracking period in minutes (§17.4; 0: off).
     heat_period_mins: u32,
     /// Percentage of `FILE_HEAT` lost per unaccessed period (1..=99).
@@ -504,6 +506,7 @@ impl Fs {
             view: None,
             snaptab_addr: None,
             tiering_allowed: true,
+            fileset_links_allowed: true,
             heat_period_mins: 0,
             heat_loss_pct: 10,
         }
@@ -1659,6 +1662,7 @@ impl Fs {
                     .ok_or(FsError::Stale)?,
             ),
         };
+        let has_fileset_links = self.has_fileset_links();
         let saved = self.alloc.cursor();
         self.alloc.segs_added.clear();
         let mut c = Ctx {
@@ -1674,6 +1678,7 @@ impl Fs {
             ifile_changed: false,
             repair_win: None,
             repair_next: None,
+            has_fileset_links,
         };
         let r = c
             .resolve_segs()
@@ -1862,6 +1867,25 @@ impl Fs {
     /// Whether the cluster's committed feature level allows `INCOMPAT_TIERING` (§18.4).
     pub fn set_tiering_allowed(&mut self, on: bool) {
         self.tiering_allowed = on;
+    }
+
+    /// Whether the cluster's committed feature level allows `INCOMPAT_FILESET_LINKS` (§18.4).
+    pub fn set_fileset_links_allowed(&mut self, on: bool) {
+        self.fileset_links_allowed = on;
+    }
+
+    /// Whether `INCOMPAT_FILESET_LINKS` is active on this file system's descriptor.
+    pub fn has_fileset_links(&self) -> bool {
+        let bit = tess_format::desc::features::INCOMPAT_FILESET_LINKS;
+        self.desc.as_ref().is_some_and(|d| d.incompat & bit != 0)
+    }
+
+    /// Set `INCOMPAT_FILESET_LINKS` on the descriptor under the barrier (§18.4).
+    pub(super) fn need_fileset_links(&mut self) -> Result<(), FsError> {
+        if !self.fileset_links_allowed {
+            return Err(FsError::Inval);
+        }
+        self.need_incompat(tess_format::desc::features::INCOMPAT_FILESET_LINKS)
     }
 
     /// Configure `FILE_HEAT` tracking (`fileHeatPeriodMinutes`, `fileHeatLossPercent`, §17.4).
@@ -5459,7 +5483,10 @@ pub(super) fn init_record(c: &mut Ctx<'_>, ino: u64) -> Result<u32, FsError> {
 /// segment manager (`alloc_ino_in_mapped`) if expanding `INODE_FILE` for an
 /// unmapped inode runs out of metadata blocks (§10.1).
 #[inline(never)]
-fn alloc_and_init_inode(c: &mut Ctx<'_>, for_slot: Option<u16>) -> Result<(u64, u32), FsError> {
+pub(super) fn alloc_and_init_inode(
+    c: &mut Ctx<'_>,
+    for_slot: Option<u16>,
+) -> Result<(u64, u32), FsError> {
     if c.pool0_meta_low() {
         c.alloc.mgr.ifile_checked_lb = None;
     }

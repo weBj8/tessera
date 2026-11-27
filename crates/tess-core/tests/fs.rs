@@ -6459,3 +6459,163 @@ fn default_ino_regions_and_set_max_inodes() {
     let rep = drive(&mut fs2, &mut d, |x| x.fsck(false)).unwrap();
     assert!(rep.problems.is_empty(), "{:?}", rep.problems);
 }
+
+#[test]
+fn fileset_unlinked_lifecycle_subfilesets_and_nonempty_delete() {
+    use tess_core::fs::fileset::FilesetCreateOpts;
+
+    // Without file-system quotas (`quota_switch_step(false, ...)`), independent
+    // fileset `--max-inodes` still tracks and caps its inode space.
+    let mut d = Disks::new(&[128 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    while !drive(&mut fs, &mut d, |x| x.quota_switch_step(false, now())).unwrap() {}
+
+    // 1. Create unlinked independent fileset `indepA` with `max_inodes = 6`.
+    let fid_a = drive(&mut fs, &mut d, |x| {
+        x.fileset_create_unlinked(
+            b"indepA",
+            FilesetCreateOpts {
+                independent: true,
+                space_name: None,
+                max_inodes: 6,
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    assert_eq!(fid_a, 1);
+
+    // Create unlinked dependent sub-fileset `team1` pre-bound to `indepA`'s space.
+    let fid_t = drive(&mut fs, &mut d, |x| {
+        x.fileset_create_unlinked(
+            b"team1",
+            FilesetCreateOpts {
+                independent: false,
+                space_name: Some(b"indepA"),
+                max_inodes: 0,
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    assert_eq!(fid_t, 2);
+
+    // Offline fsck on unlinked filesets is clean (`indepA` root + `team1` root = 2 inodes in space 1).
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    let mut fs = d.mount(id, 0);
+    let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
+
+    // 2. Dependent `team1` (space `indepA`) cannot link in root space 0 (`EXDEV`).
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.fileset_link(
+            b"team1",
+            ROOT,
+            b"bad_team1",
+            now()
+        )),
+        Err(FsError::Xdev)
+    );
+
+    // Link `indepA` at `/mount_a`, create `dept`, and link `team1` at `/mount_a/dept/team1`.
+    let root_a = drive(&mut fs, &mut d, |x| {
+        x.fileset_link(b"indepA", ROOT, b"mount_a", now())
+    })
+    .unwrap()
+    .ino;
+    let dept = create(&mut fs, &mut d, root_a, "dept", mode::S_IFDIR | 0o755).unwrap();
+    let root_t = drive(&mut fs, &mut d, |x| {
+        x.fileset_link(b"team1", dept, b"team1_junc", now())
+    })
+    .unwrap()
+    .ino;
+
+    // 3. Space 1 now holds 3 inodes (`root_a`, `dept`, `root_t`); limit is 6 -> 3 more allowed.
+    let f1 = create(&mut fs, &mut d, root_t, "f1", mode::S_IFREG | 0o644).unwrap();
+    let _f2 = create(&mut fs, &mut d, root_t, "f2", mode::S_IFREG | 0o644).unwrap();
+    let _f3 = create(&mut fs, &mut d, root_a, "f3", mode::S_IFREG | 0o644).unwrap();
+    assert_eq!(
+        create(&mut fs, &mut d, root_t, "f4_over", mode::S_IFREG | 0o644),
+        Err(FsError::NoSpace)
+    );
+    // Space 0 (`ROOT`) is unaffected.
+    create(&mut fs, &mut d, ROOT, "root_ok", mode::S_IFREG | 0o644).unwrap();
+
+    // Cannot lower `max_inodes` below current allocated count (6); raising to 10 allows creates.
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.fileset_set_max_inodes(b"indepA", 4)),
+        Err(FsError::Inval)
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.fileset_set_max_inodes(b"indepA", 10)),
+        Ok(6)
+    );
+    let _f4 = create(&mut fs, &mut d, root_t, "f4_ok", mode::S_IFREG | 0o644).unwrap();
+    for b in 0..3 {
+        drive(&mut fs, &mut d, |x| x.map(f1, b, true)).unwrap();
+    }
+
+    // 4. Unlinking `indepA` while child `team1` is still linked fails with `Busy`.
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.fileset_unlink(b"indepA", now())),
+        Err(FsError::Busy)
+    );
+    drive(&mut fs, &mut d, |x| x.fileset_unlink(b"team1", now())).unwrap();
+    drive(&mut fs, &mut d, |x| x.fileset_unlink(b"indepA", now())).unwrap();
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.lookup(ROOT, b"mount_a")).unwrap(),
+        None
+    );
+    assert!(drive(&mut fs, &mut d, |x| x.is_unlinked_ino(f1)).unwrap());
+
+    // Remount & fsck while both non-empty filesets are unlinked; then relocate to `/projects/reloc_a`.
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    let mut fs = d.mount(id, 0);
+    let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
+
+    let projs = create(&mut fs, &mut d, ROOT, "projects", mode::S_IFDIR | 0o755).unwrap();
+    drive(&mut fs, &mut d, |x| {
+        x.fileset_link(b"indepA", projs, b"reloc_a", now())
+    })
+    .unwrap();
+    drive(&mut fs, &mut d, |x| {
+        x.fileset_link(b"team1", dept, b"team1_new", now())
+    })
+    .unwrap();
+    assert!(!drive(&mut fs, &mut d, |x| x.is_unlinked_ino(f1)).unwrap());
+    let list = drive(&mut fs, &mut d, |x| x.filesets()).unwrap();
+    let info_a = list.iter().find(|e| e.id == fid_a).unwrap();
+    let info_t = list.iter().find(|e| e.id == fid_t).unwrap();
+    assert_eq!(info_a.junction_path, b"projects/reloc_a");
+    assert_eq!(info_t.junction_path, b"projects/reloc_a/dept/team1_new");
+    assert_eq!(info_a.space_used_inodes, 7);
+
+    // 5. Global snapshot before unlinking & deleting non-empty filesets preserves CoW data.
+    let snap_id = drive(&mut fs, &mut d, |x| x.snapshot_create(b"s_keep", now())).unwrap();
+    drive(&mut fs, &mut d, |x| x.fileset_unlink(b"team1", now())).unwrap();
+    drive(&mut fs, &mut d, |x| x.fileset_unlink(b"indepA", now())).unwrap();
+    // Cannot delete `indepA` while dependent `team1` still shares its space.
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.fileset_delete(b"indepA")),
+        Err(FsError::Busy)
+    );
+    drive(&mut fs, &mut d, |x| x.fileset_delete(b"team1")).unwrap();
+    drive(&mut fs, &mut d, |x| x.fileset_delete(b"indepA")).unwrap();
+
+    let list_after = drive(&mut fs, &mut d, |x| x.filesets()).unwrap();
+    assert_eq!(list_after.len(), 1);
+    assert_eq!(list_after[0].id, 0);
+
+    // Snapshot `s_keep` still sees `f1` and its 3 blocks!
+    fs.set_view(Some(snap_id));
+    let snap_f1 = drive(&mut fs, &mut d, |x| x.getattr(f1)).unwrap();
+    assert_eq!(snap_f1.blocks, 3 * (fs.block_size() / 512));
+    fs.set_view(None);
+
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    let mut fs = d.mount(id, 0);
+    let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
+}

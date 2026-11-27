@@ -18,7 +18,7 @@ is no metadata server. Blocks are replicated over failure groups.
 
 ## Status
 
-Version 1.2 (`v1.2.0`, crate version `1.2.0`): a working, stable subset of IBM Storage
+Version 1.3 (`v1.3.0`, crate version `1.3.0`): a working, stable subset of IBM Storage
 Scale for Linux hosts and clusters, at or above CephFS on the benchmarks.
 Tested on a three-node cluster of VMs (`tests/vm/harness.sh all`, chaos
 rounds, the pjdfstest POSIX compliance suite):
@@ -47,14 +47,17 @@ rounds, the pjdfstest POSIX compliance suite):
   watermark migration; adding, removing and restriping disks while mounted, as
   parallel jobs; log slots and maximum inodes (`tess fs set-max-inodes`)
   expanded while mounted;
-- user, group and fileset quotas; dependent and independent filesets;
+- user, group and fileset quotas; GPFS-aligned dependent and independent
+  filesets with unlinked creation, junctions (`tess fileset link` / `unlink`),
+  nested sub-filesets (`--inode-space`), resumable non-empty unlinked deletion
+  and native per-independent-space inode caps (`--max-inodes` / `set-max-inodes`);
   global and fileset snapshots, up to 256 at once;
 - an S3 gateway on chosen nodes (as GPFS CES S3): buckets are directories,
   objects are files, accounts are user IDs;
 - offline `fsck`, Prometheus metrics, rolling upgrades with feature levels.
 
-What 1.0 leaves out of GPFS (RDMA, shared LUNs, encryption, fileset
-links, …) is listed in the architecture's non-goals (§2).
+What 1.0 leaves out of GPFS (RDMA, shared LUNs, encryption, AFM, …) is
+listed in the architecture's non-goals (§2).
 
 ## Layout
 

@@ -145,30 +145,63 @@ fn rec_inode(rec: &[u8], ino: u64) -> Result<Option<DiskInode>, FsError> {
 }
 
 /// The inode space of every fileset outside space 0 (§16.2): an
-/// independent fileset is its own, a dependent one its parent's. A parent
-/// is older than its children, so has a lower id.
+/// independent fileset is its own, an explicit-space dependent one keeps
+/// its recorded `inode_space`, and a legacy dependent one follows its
+/// `parent` chain.
 pub(crate) fn fileset_spaces(v: &[FilesetEntry]) -> Vec<(u32, u32)> {
     // Inserted one by one: collecting into a map sorts with a 4 KiB
     // buffer on the stack (kernel frames).
-    let mut by_id: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    let mut by_id: BTreeMap<u32, (u32, u32, u32)> = BTreeMap::new();
     for e in v {
-        by_id.insert(e.id, (e.flags, e.parent));
+        by_id.insert(e.id, (e.flags, e.parent, e.inode_space));
     }
+    let max_hops = by_id.len().saturating_add(1);
     let mut out: Vec<(u32, u32)> = Vec::new();
-    for (id, (flags, parent)) in by_id {
-        let space = if flags & fset_flags::INDEPENDENT != 0 {
+    for (&id, &(flags, parent, explicit)) in &by_id {
+        let space = if id == 0 {
+            0
+        } else if flags & fset_flags::INDEPENDENT != 0 {
             id
+        } else if flags & fset_flags::EXPLICIT_SPACE != 0 {
+            explicit
         } else {
-            out.binary_search_by_key(&parent, |(f, _)| *f)
-                .ok()
-                .and_then(|i| out.get(i))
-                .map_or(0, |(_, s)| *s)
+            let mut cur = parent;
+            let mut resolved = 0;
+            for _ in 0..max_hops {
+                if cur == 0 {
+                    break;
+                }
+                let Some(&(pf, pp, pexp)) = by_id.get(&cur) else {
+                    break;
+                };
+                if pf & fset_flags::INDEPENDENT != 0 {
+                    resolved = cur;
+                    break;
+                }
+                if pf & fset_flags::EXPLICIT_SPACE != 0 {
+                    resolved = pexp;
+                    break;
+                }
+                cur = pp;
+            }
+            resolved
         };
         if space != 0 {
             out.push((id, space));
         }
     }
     out
+}
+
+/// Sorted ids of unlinked filesets (`fset_flags::UNLINKED`, §16.2).
+pub(crate) fn unlinked_filesets(v: &[FilesetEntry]) -> Vec<u32> {
+    let mut s = alloc::collections::BTreeSet::new();
+    for e in v {
+        if e.id != 0 && e.flags & fset_flags::UNLINKED != 0 {
+            s.insert(e.id);
+        }
+    }
+    s.into_iter().collect()
 }
 
 /// The copy targets (§16.1): the newest valid global snapshot, and per
@@ -726,22 +759,26 @@ impl Fs {
     /// Read the snapshot and fileset tables into the geometry (mount,
     /// barrier regrant, a change of either here).
     pub(crate) fn load_snaps(&mut self) -> Result<(), FsError> {
-        let (epoch, v, a, spaces) = self.run(|c| {
+        let (epoch, v, a, spaces, unlinked) = self.run(|c| {
             let (e, v) = c.read_snaps()?;
             let a = match c.inode(sysino::SNAPTAB) {
                 Ok(_) => Some(c.snaptab()?.0.addr[0]),
                 Err(_) => None,
             };
-            let spaces = match c.inode(sysino::FSETTAB) {
-                Ok(_) => fileset_spaces(&c.filesets()?),
-                Err(FsError::Stale) => Vec::new(),
+            let (spaces, unlinked) = match c.inode(sysino::FSETTAB) {
+                Ok(_) => {
+                    let fsets = c.filesets()?;
+                    (fileset_spaces(&fsets), unlinked_filesets(&fsets))
+                }
+                Err(FsError::Stale) => (Vec::new(), Vec::new()),
                 Err(e) => return Err(e),
             };
-            Ok((e, v, a, spaces))
+            Ok((e, v, a, spaces, unlinked))
         })?;
         self.snaptab_addr = a;
         if let Some(g) = self.geo_mut() {
             g.set_spaces(None, Some(spaces));
+            g.set_unlinked_filesets(unlinked);
         }
         self.set_snaps(epoch, v);
         Ok(())
@@ -821,10 +858,11 @@ impl Fs {
                 return Err(FsError::Exist);
             }
             if space != 0
-                && !c
-                    .filesets()?
-                    .iter()
-                    .any(|e| e.id == space && e.flags & fset_flags::INDEPENDENT != 0)
+                && !c.filesets()?.iter().any(|e| {
+                    e.id == space
+                        && e.flags & fset_flags::INDEPENDENT != 0
+                        && e.flags & fset_flags::DELETING == 0
+                })
             {
                 return Err(FsError::Inval);
             }

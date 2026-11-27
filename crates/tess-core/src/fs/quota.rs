@@ -37,6 +37,8 @@ pub mod kind {
     pub const GROUP: u8 = 1;
     /// Per fileset (§16.2, §16.3): ids are fileset ids.
     pub const FILESET: u8 = 2;
+    /// Per independent fileset inode space (§16.2): stored in `sysino::FSETTAB`.
+    pub const SPACE: u8 = 3;
     pub const ALL: [u8; 3] = [USER, GROUP, FILESET];
 }
 
@@ -58,7 +60,8 @@ pub fn quota_ino(k: u8) -> u64 {
     match k {
         kind::USER => sysino::QUOTA_USER,
         kind::GROUP => sysino::QUOTA_GROUP,
-        _ => sysino::QUOTA_FILESET,
+        kind::FILESET => sysino::QUOTA_FILESET,
+        _ => sysino::FSETTAB,
     }
 }
 
@@ -319,7 +322,7 @@ impl Ctx<'_> {
     }
 
     fn limit_rec(&mut self, k: u8, id: u32) -> Result<LimitRec, FsError> {
-        let (lb, i) = limit_pos(id);
+        let (lb, i) = limit_pos(k, id);
         Ok(self
             .qrec(k, lb, i)?
             .map(|r| LimitRec::decode(&r))
@@ -327,8 +330,155 @@ impl Ctx<'_> {
     }
 
     fn put_limit_rec(&mut self, k: u8, id: u32, r: LimitRec) -> Result<(), FsError> {
-        let (lb, i) = limit_pos(id);
+        let (lb, i) = limit_pos(k, id);
         self.qrec_mut(k, lb, i, |b| r.encode(b))
+    }
+
+    /// Charge `inodes` (negative: release) to independent fileset space
+    /// `space` (§16.2). Enforced even without file-system quotas; returns
+    /// `NoSpace` (`ENOSPC`) when the space hits its `max_inodes` cap.
+    pub(crate) fn charge_space(
+        &mut self,
+        space: u32,
+        inodes: i64,
+        enforce: bool,
+    ) -> Result<(), FsError> {
+        if inodes == 0 || space == 0 || !self.has_fileset_links {
+            return Ok(());
+        }
+        let k = kind::SPACE;
+        let slot = self.slot;
+        if let Some((_, q)) = self
+            .tx
+            .qdelta
+            .iter_mut()
+            .rev()
+            .find(|(key, _)| *key == (k, space))
+        {
+            q.inodes = q.inodes.wrapping_add(inodes);
+            return Ok(());
+        }
+        let mut r = self.limit_rec(k, space)?;
+        if r.l.hard_inodes == 0 {
+            let (lb, i) = ledger_pos(slot, space);
+            if let Some(m) = self.bmap(quota_ino(k), lb, Create::No)? {
+                let exp = self.qexpect(k, lb);
+                let loc = self.unit(&m.ptr)?;
+                self.lock(self.block_key(&exp), Mode::Xw, loc)?;
+                self.block(&m.ptr, &exp)?;
+                self.tx.qdelta.push((
+                    (k, space),
+                    super::cache::QDelta {
+                        lb,
+                        addr: m.ptr,
+                        i,
+                        bytes: 0,
+                        inodes,
+                    },
+                ));
+                return Ok(());
+            }
+        }
+        let mut l = self.ledger(k, slot, space)?;
+        l.used_inodes = l.used_inodes.wrapping_add_signed(inodes);
+        if r.l.hard_inodes != 0 {
+            let gi = r.granted_inodes;
+            let mut grace = 0;
+            l.share_inodes = settle(
+                i128::from(l.share_inodes) - i128::from(inodes),
+                SHARE_INODES,
+                r.l.hard_inodes,
+                0,
+                &mut r.granted_inodes,
+                &mut grace,
+                0,
+                enforce && inodes > 0,
+            )
+            .map_err(|e| {
+                if e == FsError::Quota {
+                    FsError::NoSpace
+                } else {
+                    e
+                }
+            })?;
+            if gi != r.granted_inodes {
+                self.put_limit_rec(k, space, r)?;
+            }
+        }
+        self.put_ledger(k, slot, space, l)
+    }
+
+    /// Allocated inodes in independent space `space` across all log slots.
+    pub(crate) fn space_inodes_used(&mut self, space: u32) -> Result<u64, FsError> {
+        if space == 0 || !self.has_fileset_links {
+            return Ok(0);
+        }
+        let (_, ui, _, _) = self.usage(kind::SPACE, space)?;
+        Ok(ui)
+    }
+
+    /// Set the hard inode limit of independent space `space` under the
+    /// barrier (`0` = unlimited). Reclaims unused node shares if needed and
+    /// refuses a non-zero limit below current allocated `used_inodes`.
+    pub(crate) fn set_space_max_inodes(
+        &mut self,
+        space: u32,
+        max_inodes: u64,
+    ) -> Result<u64, FsError> {
+        let k = kind::SPACE;
+        let (_, ui, _, si) = self.usage(k, space)?;
+        if max_inodes != 0 && ui > max_inodes {
+            return Err(FsError::Inval);
+        }
+        let mut r = self.limit_rec(k, space)?;
+        if max_inodes == 0 {
+            if si != 0 {
+                for s in 0..self.geo.log_slots as u16 {
+                    let mut l = self.ledger(k, s, space)?;
+                    if l.share_inodes != 0 {
+                        l.share_inodes = 0;
+                        self.put_ledger(k, s, space, l)?;
+                    }
+                }
+            }
+            r.l.hard_inodes = 0;
+            r.granted_inodes = 0;
+        } else if ui.saturating_add(si) > max_inodes {
+            for s in 0..self.geo.log_slots as u16 {
+                let mut l = self.ledger(k, s, space)?;
+                if l.share_inodes != 0 {
+                    l.share_inodes = 0;
+                    self.put_ledger(k, s, space, l)?;
+                }
+            }
+            r.l.hard_inodes = max_inodes;
+            r.granted_inodes = ui;
+        } else {
+            r.l.hard_inodes = max_inodes;
+            r.granted_inodes = ui.saturating_add(si);
+        }
+        self.put_limit_rec(k, space, r)?;
+        Ok(ui)
+    }
+
+    /// Clear all space ledger and limit entries of deleted independent space `space`.
+    pub(crate) fn clear_space_ledger(&mut self, space: u32) -> Result<(), FsError> {
+        if space == 0 || !self.has_fileset_links {
+            return Ok(());
+        }
+        let k = kind::SPACE;
+        self.tx.qdelta.retain(|(key, _)| *key != (k, space));
+        self.cache.qpending.remove(&(k, space));
+        for s in 0..self.geo.log_slots as u16 {
+            if self.ledger(k, s, space)? != Ledger::default() {
+                self.put_ledger(k, s, space, Ledger::default())?;
+            }
+        }
+        let r = self.limit_rec(k, space)?;
+        if r.l.any() || r.granted_inodes != 0 || r.granted_bytes != 0 {
+            self.put_limit_rec(k, space, LimitRec::default())?;
+        }
+        Ok(())
     }
 
     /// Charge `bytes`/`inodes` (negative: release) to `uid` and `gid` in
@@ -486,9 +636,10 @@ fn ledger_pos(slot: u16, id: u32) -> (u64, usize) {
     )
 }
 
-fn limit_pos(id: u32) -> (u64, usize) {
+fn limit_pos(k: u8, id: u32) -> (u64, usize) {
+    let base = u64::from(k == kind::SPACE);
     (
-        u64::from(id) / PER_BLOCK,
+        base + u64::from(id) / PER_BLOCK,
         (u64::from(id) % PER_BLOCK) as usize,
     )
 }
@@ -632,12 +783,13 @@ impl Fs {
         );
         let mut need = false;
         for s in 0..=slots {
-            let from = s << LEDGER_SHIFT;
+            let from = (s << LEDGER_SHIFT) + u64::from(s == 0 && k == kind::SPACE);
+            let to = (s + 1) << LEDGER_SHIFT;
             let blocks = match self.run(|c| {
                 if !c.quota_kind_on(k)? {
                     return Err(FsError::Inval);
                 }
-                c.qblocks(k, from, from + (1 << LEDGER_SHIFT))
+                c.qblocks(k, from, to)
             }) {
                 Err(FsError::Need) => {
                     need = true;
@@ -646,7 +798,9 @@ impl Fs {
                 r => r?,
             };
             for lb in blocks {
-                let base = (lb & ((1 << LEDGER_SHIFT) - 1)) * PER_BLOCK;
+                let base = ((lb & ((1 << LEDGER_SHIFT) - 1))
+                    - u64::from(s == 0 && k == kind::SPACE))
+                    * PER_BLOCK;
                 let recs = match self.run(|c| {
                     let m = c
                         .bmap(quota_ino(k), lb, Create::No)?
@@ -798,6 +952,7 @@ pub(crate) fn quota_key(owner: u64, logical: u64) -> Option<TokenKey> {
         sysino::QUOTA_USER => kind::USER,
         sysino::QUOTA_GROUP => kind::GROUP,
         sysino::QUOTA_FILESET => kind::FILESET,
+        sysino::FSETTAB if logical >= 1 => kind::SPACE,
         _ => return None,
     };
     Some(TokenKey::Quota {

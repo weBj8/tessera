@@ -867,6 +867,56 @@ sys.exit(1)' $m/outside $m/proj/outside && rm $m/outside"
 	vm "${VMS[2]}" "tess snapshot delete $m fs1"
 	vm "${VMS[1]}" "tess fileset delete $m ind && rmdir $m/ind && rm $m/plain"
 
+	log "fileset junctions: unlinked create, sub-filesets, max-inodes, busy check, relocate and non-empty delete (§16.2)"
+	vm "${VMS[0]}" "tess fileset create jset --mount $m --independent --max-inodes 6"
+	vm "${VMS[0]}" "tess fileset create jsub --mount $m --inode-space jset"
+	vm "${VMS[1]}" "tess fileset list $m | grep -Eq ' jset +independent +unlinked '"
+	if vm "${VMS[1]}" "tess fileset link jsub -J $m/bad_jsub" 2>/dev/null; then
+		log "FAIL: linked dependent sub-fileset outside its inode space"
+		return 1
+	fi
+	vm "${VMS[1]}" "tess fileset link jset -J $m/jset_a"
+	vm "${VMS[2]}" "mkdir $m/jset_a/dept && tess fileset link jsub -J $m/jset_a/dept/jsub"
+	# Space jset has 3 inodes (jset_a, dept, jsub); 3 more hit --max-inodes 6 (ENOSPC).
+	vm "${VMS[0]}" "echo a >$m/jset_a/f1 && echo b >$m/jset_a/dept/jsub/f2 && echo c >$m/jset_a/dept/jsub/f3"
+	if vm "${VMS[2]}" "echo over >$m/jset_a/dept/jsub/f4" 2>/dev/null; then
+		log "FAIL: created past independent fileset --max-inodes"
+		return 1
+	fi
+	vm "${VMS[1]}" "tess fileset set-max-inodes $m jset 20 && echo ok >$m/jset_a/dept/jsub/f4 && sync"
+	# Parent cannot unlink while child sub-fileset is linked inside it.
+	if vm "${VMS[0]}" "tess fileset unlink $m jset" 2>/dev/null; then
+		log "FAIL: unlinked parent fileset with linked child"
+		return 1
+	fi
+	vm "${VMS[2]}" "tess fileset unlink $m jsub"
+	# Remote busy check: VMS[2] holds cwd inside jset_a while VMS[0] tries unlink.
+	vm "${VMS[2]}" "sh -c 'cd $m/jset_a && echo \$\$ >/tmp/jset.pid && sleep 30' </dev/null >/dev/null 2>&1 &"
+	sleep 1
+	if vm "${VMS[0]}" "tess fileset unlink $m jset" 2>/dev/null; then
+		log "FAIL: unlinked fileset busy on another node without --force"
+		return 1
+	fi
+	vm "${VMS[2]}" "kill \$(cat /tmp/jset.pid) 2>/dev/null || true; rm -f /tmp/jset.pid"
+	sleep 1
+	vm "${VMS[0]}" "tess fileset unlink $m jset"
+	for v in "${VMS[@]}"; do
+		vm "$v" "! test -e $m/jset_a"
+	done
+	# Relocate jset to a different directory name; every node sees its files.
+	vm "${VMS[1]}" "tess fileset link jset -J $m/jset_reloc && tess fileset link jsub -J $m/jset_reloc/dept/jsub_reloc"
+	[ "$(same cat $m/jset_reloc/f1)" = a ]
+	[ "$(same cat $m/jset_reloc/dept/jsub_reloc/f4)" = ok ]
+	# Remounting the file system automatically exposes linked junctions while keeping unlinked filesets hidden.
+	vm "${VMS[0]}" "tess fileset unlink $m jsub"
+	vm "${VMS[2]}" "umount $m && tess fs mount fs3 $m && test \"\$(cat $m/jset_reloc/f1)\" = a && ! test -e $m/jset_reloc/dept/jsub_reloc"
+	# Non-empty unlinked delete reclaims both sub-fileset and parent fileset.
+	vm "${VMS[0]}" "tess fileset unlink $m jset"
+	vm "${VMS[1]}" "tess fileset delete $m jsub && tess fileset delete $m jset"
+	for v in "${VMS[@]}"; do
+		vm "$v" "! test -e $m/jset_reloc"
+	done
+
 	log "more than 16 snapshots at once (§16.1)"
 	local i
 	for i in $(seq 1 20); do

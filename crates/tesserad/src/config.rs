@@ -1380,6 +1380,7 @@ impl ClusterConfig {
                 self.params.file_heat_loss_pct
             },
             token_managers: self.active_managers_for(f),
+            fileset_links: self.cluster.level >= 11,
         };
         p.check()
             .map_err(|_| invalid(format!("file system {} is not mountable", f.name)))?;

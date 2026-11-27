@@ -342,6 +342,10 @@ pub struct MountPrepare {
     /// Sorted online `manager` nodes serving the 64 token partitions of
     /// this file system (§9.7); empty means `[self.token_server]`.
     pub token_managers: Vec<NodeId>,
+    /// Allow setting `INCOMPAT_FILESET_LINKS` (unlinked filesets, junctions,
+    /// per-space inode limits and resumable fileset deletion; committed
+    /// feature level 11 or more, §16.2, §18.4).
+    pub fileset_links: bool,
 }
 
 /// Largest write-cache threshold (GPFS: 64 KiB, in steps of 4 KiB).
@@ -527,6 +531,7 @@ impl Mkfs {
             file_heat_period_mins: 0,
             file_heat_loss_pct: 0,
             token_managers: Vec::new(),
+            fileset_links: false,
         }
     }
 }
@@ -744,15 +749,24 @@ pub struct QuotaReply {
 
 /// `FilesetReq.op` values (§16.2).
 pub mod fileset_op {
-    /// Make the empty directory `path` the root of new fileset `name`.
+    /// Make the empty existing directory `path` the root of new fileset `name`.
     pub const CREATE: u8 = 0;
-    /// Delete fileset `name` (its root must be empty) of the file system
-    /// holding `path`.
+    /// Delete fileset `name` of the file system holding `path`.
     pub const DELETE: u8 = 1;
     /// Filesets of the file system holding `path`.
     pub const LIST: u8 = 2;
     /// The fileset of `path`.
     pub const OF: u8 = 3;
+    /// Link unlinked fileset `name` at new junction path `path` (`mmlinkfileset`).
+    pub const LINK: u8 = 4;
+    /// Unlink linked fileset `name` on mount `path` (`mmunlinkfileset`).
+    pub const UNLINK: u8 = 5;
+    /// Set or clear (`0`) `max_inodes` of independent fileset `name` on mount `path`.
+    pub const SET_MAX_INODES: u8 = 6;
+    /// Create unlinked fileset `name` on mount `path` (`mmcrfileset` without `-J`).
+    pub const CREATE_UNLINKED: u8 = 7;
+    /// Create fileset `name` and link at new junction path `path` (`mmcrfileset` + `-J`).
+    pub const CREATE_AT: u8 = 8;
 }
 
 /// A fileset request about a mounted file system (`FILESET`, §16.2).
@@ -763,8 +777,14 @@ pub struct FilesetReq {
     pub path: Bytes,
     pub op: u8,
     pub name: Bytes,
-    /// `CREATE`: an independent fileset (feature level 7, §16.2).
+    /// `CREATE*`: an independent fileset (feature level 7, §16.2).
     pub independent: bool,
+    /// `UNLINK`: detach even if busy (`mmunlinkfileset -f`).
+    pub force: bool,
+    /// `CREATE*`: explicit inode space name for a dependent fileset (`--inode-space`).
+    pub space: Bytes,
+    /// `CREATE*` / `SET_MAX_INODES`: hard inode limit of an independent space (`0` = none).
+    pub max_inodes: u64,
 }
 
 impl FilesetReq {
@@ -773,9 +793,11 @@ impl FilesetReq {
         if p.is_empty()
             || p.len() > MAX_POOL_PATH
             || p.contains(&0)
-            || self.op > fileset_op::OF
+            || self.op > fileset_op::CREATE_AT
             || self.name.0.len() > 64
             || self.name.0.contains(&0)
+            || self.space.0.len() > 64
+            || self.space.0.contains(&0)
         {
             return Err(WireError::Invalid);
         }
@@ -798,6 +820,18 @@ pub struct FilesetInfo {
     /// Usage is counted: the file system has quotas (§16.3). Without,
     /// `used_bytes` and `used_inodes` are 0.
     pub counted: bool,
+    /// Detached from the live namespace (`mmcrfileset`, `mmunlinkfileset`).
+    pub unlinked: bool,
+    /// Being deleted in resumable steps (`mmdelfileset`).
+    pub deleting: bool,
+    /// Snapshot/inode space (`0` for root space, else an independent fileset id).
+    pub inode_space: u32,
+    /// Hard inode limit of this independent space (`0` = unlimited).
+    pub max_inodes: u64,
+    /// Allocated inodes in this independent space (tracked even without quotas).
+    pub space_used_inodes: u64,
+    /// Relative path of the junction from the mount root (empty for root or unlinked).
+    pub junction_path: Bytes,
 }
 
 /// Reply to `FILESET`.

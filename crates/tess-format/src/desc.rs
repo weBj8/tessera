@@ -45,7 +45,11 @@ pub mod features {
     /// incompat: fast-tier pool, per-file `fast_tier_blocks`, and `FILE_HEAT`
     /// fields in `DiskInode` (§6.3, §17.2, §17.4, §18.4).
     pub const INCOMPAT_TIERING: u64 = 1 << 2;
-    pub const INCOMPAT_SUPPORTED: u64 = INCOMPAT_SNAP_SPACES | INCOMPAT_TIERING;
+    /// incompat: unlinked filesets, explicit fileset inode spaces, space inode
+    /// limits and ledgers, and resumable fileset deletion (§16.2, §18.4).
+    pub const INCOMPAT_FILESET_LINKS: u64 = 1 << 3;
+    pub const INCOMPAT_SUPPORTED: u64 =
+        INCOMPAT_SNAP_SPACES | INCOMPAT_TIERING | INCOMPAT_FILESET_LINKS;
     pub const RO_COMPAT_SUPPORTED: u64 = 0;
 }
 

@@ -132,7 +132,6 @@ These GPFS features are left out. Tessera doesn't offer them, rather than offeri
 - **File metanodes, data shipping, MPI-IO hints.** Several nodes write one file at once through byte-range tokens (§9.2); its inode (size, times) is changed by whichever writes it back, only growing. Directories do have metanodes (§9.8).
 - **Separate allocation manager and quota manager nodes.** Each file system's manager serves allocation and quota keys; nodes allocate from regions and draw quota shares under tokens.
 - **Subblocks and fragments for data**, per-pool block sizes, inline file data: data blocks are whole 64 KiB blocks.
-- **Fileset links** (`mmlinkfileset`, `mmunlinkfileset`): a fileset's root stays where it was made. An independent fileset has no inode number range or inode limit of its own (§16.2).
 - **More than 16 pools**, adding pools after creation, external pools, HSM, AFM, cloud tiering.
 - **Encryption, compression, deduplication, erasure coding.**
 - **Online fsck.** `tess fs fsck` runs with the file system unmounted everywhere.
@@ -376,7 +375,7 @@ System files are ordinary inodes to the allocator and the journal: block-mapped,
 - **Journals** (inodes 32–63): the log (§7.9), then the slot's missed-update list in four more blocks (§12.4).
 - **Pool table** (128-byte entries): id, name, block and subblock size, number of allocation regions, flags.
 - **Journal table** (48-byte entries): slot, state (`free`, `clean`, `dirty`), node, size, last mount time, version clock at the last clean unmount.
-- **Fileset table** (128-byte entries): id, flags (`independent`), root inode, parent fileset, name.
+- **Fileset table** (inode 7): 128-byte entries in block 0 — id, flags (`independent`, `unlinked`, `explicit_space`, `deleting`), root inode, parent fileset, inode space, creation time, name, maximum inodes, junction parent directory and deletion cursor — plus per-space inode grant records in block 1 and per-log-slot space inode ledgers in higher blocks (§16.2).
 - **Snapshot table**: an epoch record, then one entry per snapshot (at most 256): id, slot, scope (0 for the whole file system, else an independent fileset), state (`valid`, `deleting`), creation time, name.
 - **Quota files**: 64-byte limit records by id, and per-log-slot ledger records (§16.3).
 
@@ -1082,7 +1081,7 @@ The other nodes carry on after the usual recovery. On the poisoned node, process
 
 GPFS global and fileset snapshots: read-only, copy-on-write, created instantly. A global snapshot holds the whole file system, a fileset snapshot the inode space of one independent fileset (§16.2).
 
-- `tess snapshot create MOUNT NAME [--fileset F]`, `delete MOUNT NAME`, `list MOUNT` (GPFS `mmcrsnapshot [-j]`). Names are unique in the file system. A global snapshot is read under `MOUNT/.snapshots/NAME`, a fileset snapshot under `ROOT/.snapshots/NAME`, `ROOT` being the fileset's root directory; `.snapshots` is found by name and not listed.
+- `tess snapshot create MOUNT NAME [--fileset F]`, `delete MOUNT NAME`, `list MOUNT` (GPFS `mmcrsnapshot [-j]`). Names are unique in the file system. A global snapshot is read under `MOUNT/.snapshots/NAME`, a fileset snapshot under `ROOT/.snapshots/NAME` while the fileset is linked (`ROOT` being its root directory; snapshots of an unlinked independent fileset can still be created, listed and deleted by `--fileset`); `.snapshots` is found by name and not listed.
 - **Scope.** A snapshot entry names its space: 0 for the whole file system, else an independent fileset. An inode's space is its fileset's (§16.2).
 - **Creation** takes the barrier in `XW` (every node commits and pauses, then reads the snapshot and fileset tables again), writes the snapshot entry with the next id in a free slot, and releases it. At most 256 snapshots exist at once; ids stay below 2^22 over the file system's life.
 - **Copy on write.** Every block pointer carries the snapshot epoch it was allocated in (`birth`). An inode's **copy target** is the newest valid snapshot covering its space: the newest global one or the newest of its space, whichever is newer (without fileset snapshots, the newest snapshot). A block of a user inode born before its copy target is shared: a write maps a new block (data copied first, directory and indirect blocks copied in the transaction), and a block the file drops goes to the copy target's dead list, with its space, instead of being freed. The first change of such an inode after its copy target copies its record into the target's shadow records.
@@ -1093,13 +1092,15 @@ GPFS global and fileset snapshots: read-only, copy-on-write, created instantly. 
 
 ### 16.2 Filesets
 
-GPFS dependent filesets: subtrees of one inode space, used to scope quotas.
+GPFS dependent and independent filesets, junctions and per-space inode limits (`mmcrfileset`, `mmlinkfileset`, `mmunlinkfileset`, `mmchfileset`, `mmdelfileset`):
 
-- `tess fileset create NAME DIR` makes an empty directory (not the root) a fileset root; files, directories and symlinks inherit the fileset of the directory they are created in.
-- The fileset table (inode 7, up to about 500 filesets) is covered by `FsGlobal{3}`.
-- `rename` and `link` across filesets fail with `EXDEV`; a fileset root can't be removed or replaced until `tess fileset delete` (root empty) turns it back into an ordinary directory.
-- `tess fileset list` and `of` show each fileset's bytes and inodes from its fileset quota ledger. Without quotas (§16.3) nothing is counted: filesets work the same and their usage shows as `-`.
-- **Independent filesets** (GPFS `mmcrfileset --inode-space new`): `tess fileset create NAME DIR --independent`. An independent fileset and the dependent filesets made inside it, down to the next independent ones, are one inode space: the scope of a fileset snapshot (§16.1). Unlike GPFS, a space has no inode number range of its own: inodes come from the shared inode regions, and an inode's space follows from its fileset, which it keeps for life. Its inode limit is its fileset quota (§16.3). A fileset is independent from its creation on; one with snapshots can't be deleted.
+- Every fileset has a permanent `FSET_ROOT` root directory inode (`d.fileset == id`); files, directories and symlinks inherit the fileset of the directory they are created in. The fileset table (inode 7, block 0, up to about 500 filesets) is covered by `FsGlobal{3}`.
+- **Creation** (`tess fileset create`): either *unlinked* (`--mount MOUNT`, allocating a fresh root directory whose `parent_hint` names itself, detached from the live namespace) or *linked* (`-J PATH` / `DIR`, creating a new directory entry at `PATH` or adopting an empty directory). `rename`, `unlink` and `rmdir` on a fileset root fail with `EBUSY`; `rename` and `link` across filesets fail with `EXDEV`.
+- **Linking and unlinking** (feature level 11, §18.4): `tess fileset link NAME PATH` inserts an unlinked fileset's root directory at a new entry `PATH` under the barrier (`FsGlobal{1}` in `XW`). `tess fileset unlink MOUNT NAME [--force]` removes a linked fileset's entry from its parent directory while preserving all of its inodes, blocks, quotas and snapshots. Unlinking fails with `EBUSY` if any child fileset is still linked inside it, or (without `--force`) if any mounted node holds an open file or working directory in it; unlinking and linking bump `meta_gen` across nodes to revalidate cached dentries, and NFS export lookups into an unlinked fileset answer `ESTALE` until it is linked again.
+- **Sub-filesets and inode spaces.** Every fileset fixes its `inode_space` at creation: an **independent** fileset (`--independent`, GPFS `--inode-space new`) defines space `id`; a **dependent** fileset belongs to space `0` or to an independent fileset's space (from its parent at linked creation, or `--inode-space FSET` at unlinked creation). An independent fileset may be linked under any directory of any fileset; a dependent fileset may only be linked under a directory of the same `inode_space` (`EXDEV` otherwise), so an inode's space never changes over its life (§16.1).
+- **Inode space limits** (`--max-inodes N`, `tess fileset set-max-inodes MOUNT NAME N`; GPFS `--inode-limit`, feature level 11): an independent fileset has its own optional hard cap on total allocated inodes across its space (itself and its dependent sub-filesets), enforced even when file-system quotas (§16.3) are off and returning `ENOSPC` when full. Inodes still come from the shared inode regions; per-space usage and 1,024-inode shares live in block 1 and per-log-slot ledger blocks of inode 7 under `Quota{SPACE, space}`, folded at commit like quotas so concurrent creates do not contend.
+- **Deletion** (`tess fileset delete MOUNT NAME`, GPFS `mmdelfileset`): deletes an unlinked fileset (empty or non-empty) once it has no fileset snapshots and no remaining dependent sub-filesets in its space, marking it `deleting` and freeing its blocks and inodes in bounded, crash-resumable transactions (`del_cursor`) that hand blocks and records shared with older snapshots to their shadow files (§16.1). Deleting an empty linked fileset turns its root back into an ordinary directory of its parent fileset.
+- `tess fileset list` shows each fileset's link state, junction path, inode space, space inode limit/usage, and (with quotas, §16.3) fileset bytes and inodes; `tess fileset of PATH` shows the fileset of a path.
 
 ### 16.3 Quotas
 
@@ -1189,7 +1190,7 @@ One CLI, `tess`, talking to the local `tesserad` (root only). Every command corr
 | `fs fsck [--repair]` | `mmfsck` (offline) | consistency check |
 | `pool list`, `file pool`, `file migrate`, `file set-fast-range` | `mmlspool`, `mmlsattr`, `mmchattr -P`, data tiering | pools and per-file fast tier range |
 | `policy set`, `show`, `run` | `mmchpolicy`, `mmlspolicy`, `mmapplypolicy` | policy |
-| `fileset create`, `delete`, `list`, `of` | `mmcrfileset` (`--inode-space new`), `mmdelfileset`, `mmlsfileset` | filesets, independent ones (§16.2) |
+| `fileset create`, `link`, `unlink`, `set-max-inodes`, `delete`, `list`, `of` | `mmcrfileset`, `mmlinkfileset`, `mmunlinkfileset`, `mmchfileset`, `mmdelfileset`, `mmlsfileset` | filesets, junctions, sub-filesets and inode space limits (§16.2) |
 | `snapshot create`, `delete`, `list` | `mmcrsnapshot` (`-j`), `mmdelsnapshot`, `mmlssnapshot` | global and fileset snapshots (§16.1) |
 | `quota set`, `report` | `mmsetquota`, `mmrepquota` | quotas |
 | `job list`, `wait`, `cancel` | (`mmrestripefs` progress) | jobs |
@@ -1221,6 +1222,8 @@ One CLI, `tess`, talking to the local `tesserad` (root only). Every command corr
 
 Each build has a feature level and a minimum level it can run at. `tesserad` reports its version and level at start; `cluster.level` is the committed level, raised by `tess upgrade commit` only when every node reported a build that supports it; a daemon whose build can't run at the committed level stays out of the view. Nodes are upgraded one at a time: unmount, stop the daemon, unload the module, install, load, rejoin, mount.
 
+**Feature level 11**: unlinked fileset creation, fileset junctions (`tess fileset link`, `tess fileset unlink`, cluster busy check), explicit dependent sub-fileset space binding (`--inode-space`), per-independent-fileset inode space limits and ledgers (`--max-inodes`, `tess fileset set-max-inodes`), and resumable deletion of non-empty unlinked filesets (§16.2). Until it is committed they are refused; the first use sets the descriptor's `incompat` bit `FILESET_LINKS` (§19.2), so a build without them does not mount the file system.
+
 **Feature level 10**: manager node role (`--manager`), online file system manager migration (`tess fs set-manager`), 64 HRW-sharded token partitions across active manager nodes (§9.7), epoch-anchored grant sequence numbers, partition-scoped `TokReport` (`EXT_PART_MASK`), and FSM-coordinated multi-shard recovery and withdraw (`TokRecovered`, `TokFreezeWithdraw`, §15.1, §15.2, §15.5). Below it, `token_managers` contains only the single `token_server`.
 
 **Feature level 9**: fast tier pool (`--fast-tier`), per-file offset tiering (`FAST_TIER_RANGE`, `fast_tier_blocks`) and `FILE_HEAT` tracking in `DiskInode` (§6.3, §17.2, §17.4). Until it is committed they are refused; the first use sets the descriptor's `incompat` bit `TIERING` (§19.2), so a build without them does not mount the file system.
@@ -1231,7 +1234,7 @@ Each build has a feature level and a minimum level it can run at. `tesserad` rep
 
 ### 18.5 fsck
 
-`tess fs fsck NAME [--repair]` (GPFS `mmfsck`, offline): the local module opens the file system on a private log slot, refusing while it is mounted on any node or any other slot is dirty, and checks every allocated inode against the inode maps, every directory entry (target allocated, file type, parent of subdirectories), link counts, every block referenced by a block map against the allocation maps (double references, references to free blocks, used blocks nothing references), orphans and quota usage. `--repair` fixes link counts, inode map states, allocation bits and quota ledgers and frees unlinked inodes. Reads are batched and progress survives cache misses: a large directory is read, and a block map walked, a window at a time (at most 64 indirect blocks), so a structure larger than the check's cache is never read whole on each try. `tess-tools fsck` runs the same check on images and devices without a module.
+`tess fs fsck NAME [--repair]` (GPFS `mmfsck`, offline): the local module opens the file system on a private log slot, refusing while it is mounted on any node or any other slot is dirty, and checks every allocated inode against the inode maps, fileset table entries and unlinked fileset roots, every directory entry (target allocated, file type, parent of subdirectories), link counts, every block referenced by a block map against the allocation maps (double references, references to free blocks, used blocks nothing references), orphans, space inode ledgers and quota usage. `--repair` fixes link counts, inode map states, allocation bits, space inode ledgers and quota ledgers and frees unlinked inodes. Reads are batched and progress survives cache misses: a large directory is read, and a block map walked, a window at a time (at most 64 indirect blocks), so a structure larger than the check's cache is never read whole on each try. `tess-tools fsck` runs the same check on images and devices without a module.
 
 ---
 

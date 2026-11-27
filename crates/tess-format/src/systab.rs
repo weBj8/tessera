@@ -200,9 +200,17 @@ impl Fixed for JournalSlot {
 pub mod fset_flags {
     /// An independent fileset: with the dependent filesets made inside it,
     /// an inode space that fileset snapshots cover (§16.1).
-    pub const INDEPENDENT: u32 = 1;
+    pub const INDEPENDENT: u32 = 1 << 0;
+    /// Detached from the live directory tree (`mmcrfileset` without `-J`,
+    /// or after `tess fileset unlink`, §16.2).
+    pub const UNLINKED: u32 = 1 << 1;
+    /// `inode_space` holds the fileset's fixed inode space (§16.2, feature
+    /// level 11); entries without it derive their space from `parent`.
+    pub const EXPLICIT_SPACE: u32 = 1 << 2;
+    /// Being deleted in resumable steps (`tess fileset delete`, §16.2).
+    pub const DELETING: u32 = 1 << 3;
     /// Every flag this build knows.
-    pub const KNOWN: u32 = INDEPENDENT;
+    pub const KNOWN: u32 = INDEPENDENT | UNLINKED | EXPLICIT_SPACE | DELETING;
 }
 
 /// One fileset (§7.4): a directory subtree with its
@@ -211,12 +219,37 @@ pub mod fset_flags {
 pub struct FilesetEntry {
     pub id: u32,
     pub flags: u32,
-    /// Root directory of the fileset (its junction in the parent).
+    /// Root directory of the fileset (its junction in the parent while linked).
     pub root_ino: u64,
-    /// Fileset holding the junction (0 for the root fileset itself).
+    /// Fileset holding the junction (0 for the root fileset or while unlinked).
     pub parent: u32,
+    /// Fixed snapshot/inode space when `fset_flags::EXPLICIT_SPACE` is set.
+    pub inode_space: u32,
     pub created_ns: u64,
     pub name: [u8; 64],
+    /// Hard inode limit of an independent fileset's space (`0` = unlimited).
+    pub max_inodes: u64,
+    /// Parent directory inode holding the junction (`0` while unlinked or legacy).
+    pub junction_dir: u64,
+    /// Resumable inode cursor while `fset_flags::DELETING` is set.
+    pub del_cursor: u64,
+}
+
+impl Default for FilesetEntry {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            flags: 0,
+            root_ino: 0,
+            parent: 0,
+            inode_space: 0,
+            created_ns: 0,
+            name: [0; 64],
+            max_inodes: 0,
+            junction_dir: 0,
+            del_cursor: 0,
+        }
+    }
 }
 
 impl Fixed for FilesetEntry {
@@ -227,10 +260,13 @@ impl Fixed for FilesetEntry {
         w.u32(self.flags)?;
         w.u64(self.root_ino)?;
         w.u32(self.parent)?;
-        w.zeros(4)?;
+        w.u32(self.inode_space)?;
         w.u64(self.created_ns)?;
         w.bytes(&self.name)?;
-        w.zeros(32)
+        w.u64(self.max_inodes)?;
+        w.u64(self.junction_dir)?;
+        w.u64(self.del_cursor)?;
+        w.zeros(8)
     }
 
     fn decode(r: &mut Reader<'_>) -> Result<Self, FormatError> {
@@ -238,11 +274,20 @@ impl Fixed for FilesetEntry {
         let flags = r.u32()?;
         let root_ino = r.u64()?;
         let parent = r.u32()?;
-        r.zeros(4)?;
+        let inode_space = r.u32()?;
         let created_ns = r.u64()?;
         let name = r.array()?;
-        r.zeros(32)?;
-        if root_ino == 0 || flags & !fset_flags::KNOWN != 0 {
+        let max_inodes = r.u64()?;
+        let junction_dir = r.u64()?;
+        let del_cursor = r.u64()?;
+        r.zeros(8)?;
+        if root_ino == 0
+            || flags & !fset_flags::KNOWN != 0
+            || (id == 0 && flags & (fset_flags::UNLINKED | fset_flags::DELETING) != 0)
+            || (flags & fset_flags::EXPLICIT_SPACE == 0 && inode_space != 0)
+            || (flags & fset_flags::INDEPENDENT == 0 && max_inodes != 0)
+            || (flags & fset_flags::DELETING != 0 && flags & fset_flags::UNLINKED == 0)
+        {
             return Err(FormatError::OutOfRange);
         }
         Ok(Self {
@@ -250,8 +295,12 @@ impl Fixed for FilesetEntry {
             flags,
             root_ino,
             parent,
+            inode_space,
             created_ns,
             name,
+            max_inodes,
+            junction_dir,
+            del_cursor,
         })
     }
 }

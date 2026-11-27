@@ -59,7 +59,11 @@ pub const PROTO_VERSION: u8 = 1;
 /// 64 HRW-sharded token partitions, epoch-anchored grant sequence numbers,
 /// `EXT_PART_MASK` incremental token reports, and FSM-coordinated multi-shard
 /// recovery (`TokRecovered`, `TokFreezeWithdraw`, §9.7, §15.1, §15.2, §15.5).
-pub const FEATURE_LEVEL: u32 = 10;
+/// Level 11: unlinked filesets, fileset junctions (`link`, `unlink`),
+/// dependent sub-fileset `--inode-space` binding, independent fileset
+/// `--max-inodes` limits and ledgers, and resumable non-empty fileset deletion
+/// (§16.2, descriptor bit `FILESET_LINKS`).
+pub const FEATURE_LEVEL: u32 = 11;
 /// Oldest committed level this build can run in (mixed-version window:
 /// N and N+1).
 pub const MIN_FEATURE_LEVEL: u32 = 1;

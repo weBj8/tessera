@@ -50,7 +50,7 @@ pub struct Renamed {
 impl Ctx<'_> {
     /// Update a directory after a change of its entries: times, change
     /// count and link count (`+1`/`-1` for a subdirectory moved in/out).
-    fn touch_dir(&mut self, dir: u64, nlink_delta: i32, now: Ts) -> Result<(), FsError> {
+    pub(super) fn touch_dir(&mut self, dir: u64, nlink_delta: i32, now: Ts) -> Result<(), FsError> {
         let mut p = self.inode(dir)?;
         p.nlink = p
             .nlink
@@ -74,7 +74,11 @@ impl Ctx<'_> {
             if p == sysino::ROOT {
                 return Ok(());
             }
-            p = self.dir_inode(p)?.parent_hint;
+            let next = self.dir_inode(p)?.parent_hint;
+            if next == p {
+                return Ok(());
+            }
+            p = next;
         }
         Err(FsError::Corrupt)
     }

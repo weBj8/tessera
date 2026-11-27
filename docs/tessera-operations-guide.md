@@ -412,31 +412,44 @@ Limits of 0 mean none; grace periods are 7 days. Space is charged when
 a block is allocated, which for buffered writes is at writeback, so a write
 can fail with `EDQUOT` at `fsync` or `close` rather than at `write`.
 
-A fileset is a subtree with its own id, usage and limits (§16.2). It starts
-on an empty directory:
+A fileset is a subtree with its own id, usage, junction lifecycle and limits
+(§16.2, aligned with GPFS `mmcrfileset` / `mmlinkfileset` / `mmunlinkfileset`
+/ `mmdelfileset`). It can be created unlinked (`--mount`) or created and
+linked in one step (`-J` or `<DIR>`, either a new junction path or an existing
+empty directory):
 
 ```sh
-tess fileset create proj /mnt/fs1/proj
-tess fileset list /mnt/fs1                    # ids and usage
-tess fileset of /mnt/fs1/proj/some/file
+tess fileset create proj --mount /mnt/fs1                 # unlinked (detached from namespace)
+tess fileset link proj -J /mnt/fs1/projects/proj          # attach junction at /mnt/fs1/projects/proj
+tess fileset list /mnt/fs1                                # ids, space, status, junction and usage
+tess fileset of /mnt/fs1/projects/proj/some/file
 tess quota set fs1 --fileset 1 --bytes 10T --inodes 5000000
-tess fileset delete /mnt/fs1 proj             # its root must be empty; stays as a plain directory
+tess fileset unlink /mnt/fs1 proj                         # EBUSY if open/cwd or child linked (--force overrides open/cwd)
+tess fileset link proj -J /mnt/fs1/archive/proj           # relocate junction to another path
+tess fileset unlink /mnt/fs1 proj
+tess fileset delete /mnt/fs1 proj                         # reclaims all inodes & blocks of unlinked fileset
 ```
 
-Renames and hard links across fileset boundaries fail with `EXDEV`, as
-across file systems.
+Mounting the file system (`tess fs mount`) exposes every `linked` fileset at
+its junction path automatically on every node while keeping `unlinked`
+filesets hidden. Renames and hard links across fileset boundaries fail with
+`EXDEV`, as across file systems.
 
 An independent fileset (GPFS `mmcrfileset --inode-space new`) can have
-snapshots of its own (§9): it and the dependent filesets made inside it are
-one inode space. It needs feature level 7 (`tess upgrade commit`):
+snapshots of its own (§9) and an optional native inode space limit
+(`--max-inodes`, enforced with `ENOSPC` even when quotas are off). Dependent
+sub-filesets can share an independent fileset's inode space (`--inode-space`)
+and nest inside its directory tree (feature level 11, `tess upgrade commit`):
 
 ```sh
-tess fileset create home /mnt/fs1/home --independent
-tess fileset create alice /mnt/fs1/home/alice   # dependent: in home's snapshots
+tess fileset create home -J /mnt/fs1/home --independent --max-inodes 2000000
+tess fileset create alice -J /mnt/fs1/home/alice --inode-space home   # dependent sub-fileset in home's space
+tess fileset set-max-inodes /mnt/fs1 home 5000000                     # online limit update (0 = unlimited)
 ```
 
-Its inode limit is its fileset quota. It can't be deleted while it has
-snapshots.
+A parent fileset cannot be unlinked while a child sub-fileset is linked inside
+it (`EBUSY`), and an independent fileset cannot be deleted while it has
+snapshots or other filesets sharing its inode space.
 
 ## 8a. Locks
 

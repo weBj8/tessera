@@ -48,6 +48,7 @@ static struct inode *tess_export_iget(struct super_block *sb, u64 ino, u32 gen)
 {
 	struct tess_sb *s = TESS_SB(sb);
 	struct tess_attr a;
+	u8 unlinked = 0;
 	int err;
 
 	if (ino < TESS_ROOT_INO)
@@ -56,7 +57,11 @@ static struct inode *tess_export_iget(struct super_block *sb, u64 ino, u32 gen)
 	if (err)
 		return ERR_PTR(err);
 	err = TESS_RUN(s, tess_fs_getattr(s->fs, ino, &a));
+	if (!err)
+		err = TESS_RUN(s, tess_fs_is_unlinked_ino(s->fs, ino, &unlinked));
 	tess_meta_end(s);
+	if (!err && unlinked)
+		return ERR_PTR(-ESTALE);
 	if (err == -ENOENT || err == -EINVAL || err == -EUCLEAN)
 		err = -ESTALE;
 	if (err)

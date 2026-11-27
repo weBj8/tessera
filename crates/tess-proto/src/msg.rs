@@ -384,7 +384,12 @@ pub mod dir_op {
     /// with [`super::dir_flags::SYNC`], durably. `attr` answers the
     /// inode after.
     pub const FSIZE: u8 = 13;
-    pub const MAX: u8 = FSIZE;
+    /// Check whether fileset `mode` (`root_ino` in `dir`) is busy on this
+    /// mount (`uid == 0`: answer `EBUSY` if active dentries or open files
+    /// reference it; `uid != 0`: invalidate its cached junction dentry and
+    /// bump `meta_gen`, §16.2).
+    pub const FSET_CHECK: u8 = 14;
+    pub const MAX: u8 = FSET_CHECK;
 }
 
 /// Most blocks one `FMAP` maps (the kernel's writeback group).

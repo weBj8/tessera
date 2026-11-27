@@ -539,10 +539,12 @@ pub unsafe extern "C" fn tess_fs_prepare_changed(
     f.prep.attr_probe = p.attr_probe;
     f.prep.file_ship = p.file_ship;
     f.prep.tiering = p.tiering;
+    f.prep.fileset_links = p.fileset_links;
     f.prep.file_heat_period_mins = p.file_heat_period_mins;
     f.prep.file_heat_loss_pct = p.file_heat_loss_pct;
     if let Some(x) = f.fs.as_mut() {
         x.set_tiering_allowed(p.tiering);
+        x.set_fileset_links_allowed(p.fileset_links);
         x.set_file_heat(p.file_heat_period_mins, p.file_heat_loss_pct);
     }
     // Slot owners and manager roles (§9.7, §14.1): a node given a slot since
@@ -1657,6 +1659,7 @@ fn open_core(f: &mut tess_fs, disks: Vec<MountDisk>) {
         // here places nothing.
         install_prep_policy(x, &p.policy.0);
         x.set_tiering_allowed(p.tiering);
+        x.set_fileset_links_allowed(p.fileset_links);
         x.set_file_heat(p.file_heat_period_mins, p.file_heat_loss_pct);
         x.set_recover_files(core::mem::take(&mut f.recover_files));
     }
@@ -6180,15 +6183,39 @@ pub const TESS_FSET_CREATE: u32 = 0;
 pub const TESS_FSET_DELETE: u32 = 1;
 pub const TESS_FSET_LIST: u32 = 2;
 pub const TESS_FSET_OF: u32 = 3;
+pub const TESS_FSET_LINK: u32 = 4;
+pub const TESS_FSET_UNLINK: u32 = 5;
+pub const TESS_FSET_SET_MAX_INODES: u32 = 6;
+pub const TESS_FSET_CREATE_UNLINKED: u32 = 7;
+pub const TESS_FSET_CREATE_AT: u32 = 8;
 const _: () = assert!(
     TESS_FSET_CREATE == tess_proto::ctl::fileset_op::CREATE as u32
         && TESS_FSET_DELETE == tess_proto::ctl::fileset_op::DELETE as u32
         && TESS_FSET_LIST == tess_proto::ctl::fileset_op::LIST as u32
         && TESS_FSET_OF == tess_proto::ctl::fileset_op::OF as u32
+        && TESS_FSET_LINK == tess_proto::ctl::fileset_op::LINK as u32
+        && TESS_FSET_UNLINK == tess_proto::ctl::fileset_op::UNLINK as u32
+        && TESS_FSET_SET_MAX_INODES == tess_proto::ctl::fileset_op::SET_MAX_INODES as u32
+        && TESS_FSET_CREATE_UNLINKED == tess_proto::ctl::fileset_op::CREATE_UNLINKED as u32
+        && TESS_FSET_CREATE_AT == tess_proto::ctl::fileset_op::CREATE_AT as u32
 );
 
+/// Decoded `FilesetReq` parameters (without the path).
+#[repr(C)]
+#[allow(non_camel_case_types)]
+pub struct tess_fileset_req {
+    pub op: u32,
+    pub independent: u8,
+    pub force: u8,
+    pub max_inodes: u64,
+    pub name_len: usize,
+    pub space_len: usize,
+    pub name: [u8; 64],
+    pub space: [u8; 64],
+}
+
 /// Decode a `FilesetReq`: the path (NUL-terminated) into `path` (`cap`
-/// bytes), the name into `name` (64 bytes, `*name_len`), the op.
+/// bytes) and the remaining parameters into `req`.
 ///
 /// # Safety
 /// `blob` readable for `len`; outputs writable.
@@ -6198,65 +6225,139 @@ pub unsafe extern "C" fn tess_fileset_parse(
     len: usize,
     path: *mut u8,
     cap: usize,
-    name: *mut u8,
-    name_len: *mut usize,
-    op: *mut u32,
-    independent: *mut u8,
+    req: *mut tess_fileset_req,
 ) -> i32 {
     // SAFETY: caller contract.
     let Ok(r) = tess_proto::ctl::FilesetReq::from_slice(unsafe { slice(blob, len) }) else {
         return TESS_EINVAL;
     };
     let p = &r.path.0;
-    if p.len() >= cap || path.is_null() || name.is_null() {
+    if p.len() >= cap || path.is_null() || req.is_null() {
         return TESS_EINVAL;
     }
-    // SAFETY: caller contract; `p.len() < cap`, names are at most 64.
+    let mut out = tess_fileset_req {
+        op: u32::from(r.op),
+        independent: u8::from(r.independent),
+        force: u8::from(r.force),
+        max_inodes: r.max_inodes,
+        name_len: r.name.0.len(),
+        space_len: r.space.0.len(),
+        name: [0; 64],
+        space: [0; 64],
+    };
+    if let Some(dst) = out.name.get_mut(..r.name.0.len()) {
+        dst.copy_from_slice(&r.name.0);
+    }
+    if let Some(dst) = out.space.get_mut(..r.space.0.len()) {
+        dst.copy_from_slice(&r.space.0);
+    }
+    // SAFETY: caller contract; `p.len() < cap`.
     unsafe {
         core::ptr::copy_nonoverlapping(p.as_ptr(), path, p.len());
         path.add(p.len()).write(0);
-        core::ptr::copy_nonoverlapping(r.name.0.as_ptr(), name, r.name.0.len());
-        put(name_len, r.name.0.len());
-        put(op, u32::from(r.op));
-        put(independent, u8::from(r.independent));
+        req.write(out);
     }
     0
 }
 
-/// Run a fileset operation on mount `f` (`ino`: the inode of the path)
-/// and encode the reply into `out`; `*n` its length.
+/// Run a fileset operation on mount `f` (`ino`: target directory / mount /
+/// parent directory inode; `leaf[..leaf_len]`: junction entry name for
+/// `CREATE_AT` and `LINK`) and encode the reply into `out` (`*n` bytes).
 ///
 /// # Safety
-/// `f` live; `name` readable for `name_len`; `out` writable for `cap`;
-/// `n` writable.
+/// `f` live; `req` valid; `leaf` readable for `leaf_len` when `leaf_len > 0`;
+/// `out` writable for `cap`; `n` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_fileset(
     f: *mut tess_fs,
-    op: u32,
+    req: *const tess_fileset_req,
     ino: u64,
-    name: *const u8,
-    name_len: usize,
-    independent: u8,
+    leaf: *const u8,
+    leaf_len: usize,
     now: tess_ts,
     out: *mut u8,
     cap: usize,
     n: *mut u32,
 ) -> i32 {
     // SAFETY: caller contract.
-    let (Some(f), name) = (unsafe { fs(f) }, unsafe { slice(name, name_len) }) else {
+    let (Some(f), Some(q)) = (unsafe { fs(f) }, unsafe { req.as_ref() }) else {
         return TESS_EINVAL;
     };
+    let Some(name) = q.name.get(..q.name_len) else {
+        return TESS_EINVAL;
+    };
+    let Some(space) = q.space.get(..q.space_len) else {
+        return TESS_EINVAL;
+    };
+    let leaf_s = if leaf_len == 0 {
+        &[][..]
+    } else {
+        // SAFETY: caller contract.
+        unsafe { slice(leaf, leaf_len) }
+    };
+    let opts = tess_core::fs::fileset::FilesetCreateOpts {
+        independent: q.independent != 0,
+        space_name: (!space.is_empty()).then_some(space),
+        max_inodes: q.max_inodes,
+    };
     let r = f.fs().and_then(|x| {
-        let ids: Vec<u32> = match op {
-            // Retried after a missing token: the fileset may exist already.
+        let ids: Vec<u32> = match q.op {
             TESS_FSET_CREATE => match x
                 .filesets()?
                 .iter()
                 .find(|e| e.name == name && e.root_ino == ino)
             {
                 Some(e) => alloc::vec![e.id],
-                None => alloc::vec![x.fileset_create_in(name, ino, independent != 0, ts(now))?],
+                None => alloc::vec![x.fileset_create_with(name, ino, opts, ts(now))?],
             },
+            TESS_FSET_CREATE_UNLINKED => {
+                match x.filesets()?.iter().find(|e| e.name == name && e.unlinked) {
+                    Some(e) => alloc::vec![e.id],
+                    None => alloc::vec![x.fileset_create_unlinked(name, opts, ts(now))?],
+                }
+            }
+            TESS_FSET_CREATE_AT => match x
+                .filesets()?
+                .iter()
+                .find(|e| e.name == name && !e.unlinked && e.junction_dir == ino)
+            {
+                Some(e) => alloc::vec![e.id],
+                None => alloc::vec![x.fileset_create_at(name, ino, leaf_s, opts, ts(now))?.0],
+            },
+            TESS_FSET_LINK => match x
+                .filesets()?
+                .iter()
+                .find(|e| e.name == name && !e.unlinked && e.junction_dir == ino)
+            {
+                Some(e) => alloc::vec![e.id],
+                None => {
+                    x.fileset_link(name, ino, leaf_s, ts(now))?;
+                    x.filesets()?
+                        .into_iter()
+                        .filter(|e| e.name == name)
+                        .map(|e| e.id)
+                        .collect()
+                }
+            },
+            TESS_FSET_UNLINK => {
+                if let Some(e) = x.filesets()?.iter().find(|e| e.name == name) {
+                    let id = e.id;
+                    if !e.unlinked {
+                        x.fileset_unlink(name, ts(now))?;
+                    }
+                    alloc::vec![id]
+                } else {
+                    return Err(tess_core::fs::FsError::NoEnt);
+                }
+            }
+            TESS_FSET_SET_MAX_INODES => {
+                x.fileset_set_max_inodes(name, q.max_inodes)?;
+                x.filesets()?
+                    .into_iter()
+                    .filter(|e| e.name == name)
+                    .map(|e| e.id)
+                    .collect()
+            }
             TESS_FSET_DELETE => {
                 if x.filesets()?.iter().any(|e| e.name == name) {
                     x.fileset_delete(name)?;
@@ -6270,9 +6371,6 @@ pub unsafe extern "C" fn tess_fs_fileset(
         let all = x.filesets()?;
         let mut v = Vec::new();
         for e in all.iter().filter(|e| ids.contains(&e.id)) {
-            // Errors propagate: a missing token (TESS_NEED_TOK) is
-            // acquired by TESS_RUN and the call repeated.
-            // No usage without quotas (§16.2).
             let used = x.fileset_usage(e.id)?;
             v.push(tess_proto::ctl::FilesetInfo {
                 id: e.id,
@@ -6284,6 +6382,12 @@ pub unsafe extern "C" fn tess_fs_fileset(
                 used_inodes: used.map_or(0, |u| u.1),
                 independent: e.independent,
                 counted: used.is_some(),
+                unlinked: e.unlinked,
+                deleting: e.deleting,
+                inode_space: e.inode_space,
+                max_inodes: e.max_inodes,
+                space_used_inodes: e.space_used_inodes,
+                junction_path: tess_proto::wire::Bytes(e.junction_path.clone()),
             });
         }
         Ok(tess_proto::ctl::FilesetReply { filesets: v })
@@ -6301,6 +6405,123 @@ pub unsafe extern "C" fn tess_fs_fileset(
         }
         Err(e) => errno(e),
     }
+}
+
+/// Resolve `(fset_id, pdir, root_ino)` of a linked fileset before `UNLINK`.
+///
+/// # Safety
+/// `f` live; `name` readable for `name_len`; output pointers writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_fileset_unlink_target(
+    f: *mut tess_fs,
+    name: *const u8,
+    name_len: usize,
+    fset_id: *mut u32,
+    pdir: *mut u64,
+    root_ino: *mut u64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(f), name) = (unsafe { fs(f) }, unsafe { slice(name, name_len) }) else {
+        return TESS_EINVAL;
+    };
+    result(
+        f.fs().and_then(|x| x.fileset_unlink_target(name)),
+        |(id, pd, ri)| {
+            // SAFETY: caller contract.
+            unsafe {
+                put(fset_id, id);
+                put(pdir, pd);
+                put(root_ino, ri);
+            }
+        },
+    )
+}
+
+/// One bounded step of deleting fileset `name`: sets `*done = 1` once gone.
+///
+/// # Safety
+/// `f` live; `name` readable for `name_len`; `done` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_fileset_delete_step(
+    f: *mut tess_fs,
+    name: *const u8,
+    name_len: usize,
+    done: *mut u8,
+) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(f), name) = (unsafe { fs(f) }, unsafe { slice(name, name_len) }) else {
+        return TESS_EINVAL;
+    };
+    result(
+        f.fs().and_then(|x| match x.fileset_delete_step(name) {
+            Ok(d) => Ok(d),
+            Err(tess_core::fs::FsError::NoEnt) => Ok(true),
+            Err(e) => Err(e),
+        }),
+        |d| {
+            // SAFETY: caller contract.
+            unsafe { put(done, u8::from(d)) }
+        },
+    )
+}
+
+/// Whether `ino` belongs to an unlinked (or deleting) fileset (`*unlinked = 0|1`).
+///
+/// # Safety
+/// `f` live; `unlinked` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_is_unlinked_ino(
+    f: *mut tess_fs,
+    ino: u64,
+    unlinked: *mut u8,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    result(f.fs().and_then(|x| x.is_unlinked_ino(ino)), |b| {
+        // SAFETY: caller contract.
+        unsafe { put(unlinked, u8::from(b)) };
+    })
+}
+
+/// Unique non-zero peer node ids owning log slots of `f` (up to `cap`).
+///
+/// # Safety
+/// `f` live; `out` writable for `cap` `u32`s when `cap > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_peer_nodes(f: *mut tess_fs, out: *mut u32, cap: u32) -> u32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return 0;
+    };
+    if out.is_null() || cap == 0 {
+        return 0;
+    }
+    let me = f.prep.local;
+    let mut cnt = 0u32;
+    for &nid in &f.prep.slot_nodes {
+        if nid == 0 || nid == me {
+            continue;
+        }
+        let mut dup = false;
+        for i in 0..cnt {
+            // SAFETY: `i < cnt <= cap`.
+            if unsafe { *out.add(i as usize) } == nid {
+                dup = true;
+                break;
+            }
+        }
+        if !dup {
+            // SAFETY: `cnt < cap`.
+            unsafe { *out.add(cnt as usize) = nid };
+            cnt += 1;
+            if cnt == cap {
+                break;
+            }
+        }
+    }
+    cnt
 }
 
 /// `SnapReq.op` values.

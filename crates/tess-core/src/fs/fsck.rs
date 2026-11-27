@@ -94,11 +94,16 @@ pub struct Memo {
     /// Whether the file system keeps quotas (§16.3), read once: later
     /// reads evict the quota file's record.
     quota_on: Option<bool>,
+    /// Fileset table entries, read once in steps 1–3.
+    filesets: Option<Vec<tess_format::systab::FilesetEntry>>,
     /// Recorded quota usage per kind, as read.
     quota: [Option<BTreeMap<u32, (u64, u64)>>; 3],
     /// Ledger blocks per kind and what each charged, read a block at a
     /// time: every ledger of many owners does not fit in the cache.
     ledgers: [LedgerRead; 3],
+    /// Recorded space inode usage (`kind::SPACE`) when `INCOMPAT_FILESET_LINKS` is set.
+    space_quota: Option<BTreeMap<u32, (u64, u64)>>,
+    space_ledger: LedgerRead,
     /// The outcome of steps 1 to 3 (inodes, namespace, link counts) once
     /// every read they need was done: later rounds (the block maps take
     /// many) start at step 4 instead of redoing them (most of fsck's time
@@ -290,8 +295,20 @@ impl Fs {
             }
         }
         memo.step = 3;
+        let fsets = match &memo.filesets {
+            Some(v) => v.clone(),
+            None => match need.take(self.run(|c| match c.inode(sysino::FSETTAB) {
+                Ok(_) => c.filesets(),
+                Err(FsError::Stale) => Ok(Vec::new()),
+                Err(e) => Err(e),
+            }))? {
+                Some(v) => memo.filesets.insert(v).clone(),
+                None => Vec::new(),
+            },
+        };
         need.check()?;
-        count_links(&dirs, &entries, &mut inos, &mut r);
+        let unlinked_roots = check_filesets(&fsets, &inos, &mut r);
+        count_links(&dirs, &entries, &unlinked_roots, &mut inos, &mut r);
         // 3. Link counts and unreachable inodes.
         for (&ino, i) in &inos {
             let (want, have) = (i.links, i.d.nlink);
@@ -482,11 +499,21 @@ impl Fs {
             &mut memo.quota,
             &mut memo.ledgers,
         )?;
+        let bad_spaces = self.check_space_usage(
+            &inos,
+            &geo,
+            &mut r,
+            &mut memo.space_quota,
+            &mut memo.space_ledger,
+        )?;
         // 6. Repairs, each its own transaction.
         if repair {
             r.repaired += self.apply_fixes(fixes, &geo)?;
             // Recount after the repairs (freed inodes released usage).
             r.repaired += self.recount_quota(&inos, &geo, [bad_users, bad_groups, bad_fsets])?;
+            if bad_spaces {
+                r.repaired += self.recount_space_usage(&inos, &geo)?;
+            }
             self.sync()?;
         }
         Ok(r)
@@ -778,6 +805,70 @@ impl Fs {
 }
 
 impl Fs {
+    /// Check independent fileset space inode ledgers (`kind::SPACE`, §16.2).
+    #[inline(never)]
+    fn check_space_usage(
+        &mut self,
+        inos: &BTreeMap<u64, Ino>,
+        geo: &super::geo::Geometry,
+        r: &mut Report,
+        seen: &mut Option<BTreeMap<u32, (u64, u64)>>,
+        lr: &mut LedgerRead,
+    ) -> Result<bool, FsError> {
+        if !self.has_fileset_links() {
+            return Ok(false);
+        }
+        let mut want: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+        for (&ino, i) in inos {
+            if ino < sysino::FIRST_USER {
+                continue;
+            }
+            let sp = geo.space_of_fileset(i.d.fileset);
+            if sp != 0 {
+                want.entry(sp).or_default().1 += 1;
+            }
+        }
+        let have = match seen {
+            Some(h) => h.clone(),
+            None => seen
+                .insert(self.recorded_usage(super::quota::kind::SPACE, lr)?)
+                .clone(),
+        };
+        if have != want {
+            let n = want
+                .iter()
+                .filter(|(id, u)| have.get(id) != Some(u))
+                .count()
+                + have.keys().filter(|id| !want.contains_key(id)).count();
+            r.problems.push(format!(
+                "inode space usage differs from the inodes for {n} spaces"
+            ));
+            quota_details(&mut r.problems, "space", &have, &want);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    #[inline(never)]
+    fn recount_space_usage(
+        &mut self,
+        inos: &BTreeMap<u64, Ino>,
+        geo: &super::geo::Geometry,
+    ) -> Result<u64, FsError> {
+        let mut fresh: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+        for &ino in inos.keys() {
+            if ino < sysino::FIRST_USER || self.run(|c| c.raw_inode(ino))?.is_none() {
+                continue;
+            }
+            let d = self.run(|c| c.inode(ino))?;
+            let sp = geo.space_of_fileset(d.fileset);
+            if sp != 0 {
+                fresh.entry(sp).or_default().1 += 1;
+            }
+        }
+        self.rewrite_quota(super::quota::kind::SPACE, &fresh)
+    }
+
     /// Rewrite the ledgers of the quota kinds in `bad` from a recount
     /// after the repairs; returns the ids fixed. Out of line: keeps
     /// `fsck_pass` small.
@@ -931,12 +1022,84 @@ pub struct ReplicaItem {
     pub len: u64,
 }
 
+/// Check fileset table invariants and collect valid unlinked fileset root
+/// directory inodes (which act as detached subtree roots in `count_links`).
+#[inline(never)]
+fn check_filesets(
+    fsets: &[tess_format::systab::FilesetEntry],
+    inos: &BTreeMap<u64, Ino>,
+    r: &mut Report,
+) -> BTreeSet<u64> {
+    use tess_format::inode::iflags;
+    use tess_format::systab::fset_flags;
+    let mut unlinked = BTreeSet::new();
+    for e in fsets {
+        if e.id == 0 {
+            continue;
+        }
+        let raw_name = super::fileset::name_of(e);
+        let fname = String::from_utf8_lossy(&raw_name);
+        let is_unlinked = e.flags & fset_flags::UNLINKED != 0;
+        if e.flags & fset_flags::DELETING != 0 {
+            r.problems
+                .push(format!("fileset {fname:?} ({}): unfinished deletion", e.id));
+            if is_unlinked && inos.get(&e.root_ino).is_some_and(|i| i.d.is_dir()) {
+                unlinked.insert(e.root_ino);
+            }
+            continue;
+        }
+        match inos.get(&e.root_ino) {
+            None => r.problems.push(format!(
+                "fileset {fname:?} ({}): root inode {} is free",
+                e.id, e.root_ino
+            )),
+            Some(i) => {
+                if !i.d.is_dir() {
+                    r.problems.push(format!(
+                        "fileset {fname:?} ({}): root inode {} is not a directory",
+                        e.id, e.root_ino
+                    ));
+                } else {
+                    if i.d.fileset != e.id {
+                        r.problems.push(format!(
+                            "fileset {fname:?} ({}): root inode {} records fileset {}",
+                            e.id, e.root_ino, i.d.fileset
+                        ));
+                    }
+                    if i.d.flags & iflags::FSET_ROOT == 0 {
+                        r.problems.push(format!(
+                            "fileset {fname:?} ({}): root inode {} lacks FSET_ROOT",
+                            e.id, e.root_ino
+                        ));
+                    }
+                    if is_unlinked {
+                        unlinked.insert(e.root_ino);
+                        if i.d.parent_hint != e.root_ino {
+                            r.problems.push(format!(
+                                "unlinked fileset {fname:?} ({}): root {} parent_hint is {}",
+                                e.id, e.root_ino, i.d.parent_hint
+                            ));
+                        }
+                    } else if e.junction_dir != 0 && i.d.parent_hint != e.junction_dir {
+                        r.problems.push(format!(
+                            "fileset {fname:?} ({}): junction_dir {} != root parent_hint {}",
+                            e.id, e.junction_dir, i.d.parent_hint
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    unlinked
+}
+
 /// Step 2 of fsck: count the links each entry gives (out of line: the
 /// kernel's stack frame limit).
 #[inline(never)]
 fn count_links(
     dirs: &[u64],
     entries: &[(u64, super::DirEntryOut)],
+    unlinked_roots: &BTreeSet<u64>,
     inos: &mut BTreeMap<u64, Ino>,
     r: &mut Report,
 ) {
@@ -983,5 +1146,11 @@ fn count_links(
     if let Some(root) = inos.get_mut(&sysino::ROOT) {
         // The root is its own parent: `..` once more.
         root.links += 1;
+    }
+    for &uroot in unlinked_roots {
+        if let Some(u) = inos.get_mut(&uroot) {
+            // An unlinked fileset root is its own parent: `..` once more.
+            u.links += 1;
+        }
     }
 }

@@ -1005,6 +1005,7 @@ struct tess_dirop *tess_dirop_new(struct inode *dir, u32 op,
 int tess_dir_commit(struct tess_sb *s);
 int tess_dir_commit_node(struct tess_sb *s, u32 node);
 bool tess_dir_serving(void);
+int tess_fset_check_local(struct tess_sb *s, u64 root_ino, bool drop);
 /* d_time of a dentry got from a metanode: always looked up again. */
 #define TESS_DENTRY_SHIPPED ((unsigned long)-1)
 void tess_inode_set_attr(struct inode *inode, const struct tess_attr *a);

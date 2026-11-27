@@ -2582,3 +2582,63 @@ fn set_max_inodes_while_mounted_across_nodes() {
         }
     }
 }
+
+#[test]
+fn fileset_junctions_and_space_limits_across_nodes() {
+    use tess_core::fs::fileset::FilesetCreateOpts;
+
+    let mut c = Cluster::new(2);
+    c.mount(0);
+    c.mount(1);
+
+    // Node 0 creates an unlinked independent fileset with max_inodes = 5 and links it at /junc1.
+    let fid = c
+        .op(0, |f| {
+            f.fileset_create_unlinked(
+                b"shared_fset",
+                FilesetCreateOpts {
+                    independent: true,
+                    space_name: None,
+                    max_inodes: 5,
+                },
+                now(),
+            )
+        })
+        .unwrap();
+    let jroot = c
+        .op(0, |f| f.fileset_link(b"shared_fset", ROOT, b"junc1", now()))
+        .unwrap()
+        .ino;
+
+    // Node 1 sees /junc1 immediately and both nodes share the 5-inode space cap (1 root + 4 files).
+    assert_eq!(c.lookup(1, ROOT, "junc1"), Some(jroot));
+    let f0 = c.create(0, jroot, "n0_a", mode::S_IFREG | 0o644).unwrap();
+    let _f1 = c.create(1, jroot, "n1_a", mode::S_IFREG | 0o644).unwrap();
+    let _f2 = c.create(0, jroot, "n0_b", mode::S_IFREG | 0o644).unwrap();
+    let _f3 = c.create(1, jroot, "n1_b", mode::S_IFREG | 0o644).unwrap();
+    assert_eq!(
+        c.create(0, jroot, "over_0", mode::S_IFREG | 0o644),
+        Err(FsError::NoSpace)
+    );
+    assert_eq!(
+        c.create(1, jroot, "over_1", mode::S_IFREG | 0o644),
+        Err(FsError::NoSpace)
+    );
+
+    // Node 1 unlinks `shared_fset`: node 0 learns via barrier reload that `f0` is unlinked.
+    c.op(1, |f| f.fileset_unlink(b"shared_fset", now()))
+        .unwrap();
+    assert_eq!(c.lookup(0, ROOT, "junc1"), None);
+    assert!(c.op(0, |f| f.is_unlinked_ino(f0)).unwrap());
+
+    // Node 1 relocates `shared_fset` to /junc2; node 0 sees all files under /junc2.
+    c.op(1, |f| f.fileset_link(b"shared_fset", ROOT, b"junc2", now()))
+        .unwrap();
+    assert_eq!(c.lookup(0, ROOT, "junc2"), Some(jroot));
+    assert!(!c.op(0, |f| f.is_unlinked_ino(f0)).unwrap());
+    assert_eq!(c.op(0, |f| f.fileset_of(f0)).unwrap(), fid);
+
+    for i in 0..2 {
+        c.op(i, |f| f.unmount(now())).unwrap();
+    }
+}

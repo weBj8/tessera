@@ -184,6 +184,8 @@ pub(crate) struct Ctx<'a> {
     pub repair_win: Option<(u64, u32)>,
     /// Where the window ended (`None`: the inode is done).
     pub repair_next: Option<u64>,
+    /// Whether `INCOMPAT_FILESET_LINKS` is active on the descriptor (§16.2).
+    pub has_fileset_links: bool,
 }
 
 /// Whether the blocks owned by `ino` can change after mkfs. The other
@@ -196,6 +198,7 @@ fn mutable_ino(ino: u64) -> bool {
             ino,
             sysino::ROOT
                 | sysino::INODE_FILE
+                | sysino::FSETTAB
                 | sysino::QUOTA_USER
                 | sysino::QUOTA_GROUP
                 | sysino::QUOTA_FILESET
@@ -668,15 +671,42 @@ impl Ctx<'_> {
         let who = |d: &DiskInode| [d.uid, d.gid, d.fileset];
         match (old, new) {
             (None, None) => Ok(()),
-            (None, Some(n)) => self.charge(who(n), bytes(n), 1, now, true),
-            (Some(o), None) => self.charge(who(o), -bytes(o), -1, now, false),
+            (None, Some(n)) => {
+                self.charge(who(n), bytes(n), 1, now, true)?;
+                let sp = self.geo.space_of_fileset(n.fileset);
+                if sp != 0 {
+                    self.charge_space(sp, 1, true)?;
+                }
+                Ok(())
+            }
+            (Some(o), None) => {
+                self.charge(who(o), -bytes(o), -1, now, false)?;
+                let sp = self.geo.space_of_fileset(o.fileset);
+                if sp != 0 {
+                    self.charge_space(sp, -1, false)?;
+                }
+                Ok(())
+            }
             (Some(o), Some(n)) if who(o) == who(n) => {
                 let delta = bytes(n) - bytes(o);
                 self.charge(who(n), delta, 0, now, delta > 0)
             }
             (Some(o), Some(n)) => {
                 self.charge(who(o), -bytes(o), -1, now, false)?;
-                self.charge(who(n), bytes(n), 1, now, true)
+                self.charge(who(n), bytes(n), 1, now, true)?;
+                let (so, sn) = (
+                    self.geo.space_of_fileset(o.fileset),
+                    self.geo.space_of_fileset(n.fileset),
+                );
+                if so != sn {
+                    if so != 0 {
+                        self.charge_space(so, -1, false)?;
+                    }
+                    if sn != 0 {
+                        self.charge_space(sn, 1, true)?;
+                    }
+                }
+                Ok(())
             }
         }
     }

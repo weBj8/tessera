@@ -1021,6 +1021,9 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 	/* Operations waiting for the token go on (to ask for it again). */
 	tok_event(s);
 	tess_unlock(s);
+	if (q->key_type == TESS_KEY_META && keep == TESS_MODE_NL &&
+	    held != TESS_MODE_NL)
+		atomic_long_inc(&s->meta_gen);
 	if (forget && q->key_type == TESS_KEY_INOOBJ)
 		tess_dir_names_gone(s, q->key_ino);
 	if (forget)

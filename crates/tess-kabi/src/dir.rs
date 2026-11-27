@@ -64,6 +64,8 @@ pub const TESS_DIROP_FMAP: u32 = 11;
 pub const TESS_DIROP_FWRITTEN: u32 = 12;
 /// Publish a file's size and times at its metanode (`dir_op::FSIZE`).
 pub const TESS_DIROP_FSIZE: u32 = 13;
+/// Busy check (`uid == 0`) or dcache drop (`uid != 0`) for unlinking a fileset.
+pub const TESS_DIROP_FSET_CHECK: u32 = 14;
 /// Most blocks one `FMAP` maps.
 pub const TESS_FILE_MAP_MAX: u32 = 256;
 /// `CREATE`: an existing `name` is returned instead of `EEXIST`.
@@ -108,6 +110,7 @@ const _: () = {
     assert!(TESS_DIROP_FMAP == dir_op::FMAP as u32);
     assert!(TESS_DIROP_FWRITTEN == dir_op::FWRITTEN as u32);
     assert!(TESS_DIROP_FSIZE == dir_op::FSIZE as u32);
+    assert!(TESS_DIROP_FSET_CHECK == dir_op::FSET_CHECK as u32);
     assert!(TESS_FILE_MAP_MAX == MAX_FILE_MAP);
     assert!(TESS_FILE_MAP_MAX as usize == crate::fs::TESS_MAP_RANGE_MAX);
     assert!(TESS_DIRF_SYNC == dir_flags::SYNC);

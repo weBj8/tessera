@@ -1028,6 +1028,10 @@ static void serve(struct tess_sb *s, u32 from, const struct tess_dirop *op,
 		r->err = serve_attr(s, op->ino, op->mode, &r->attr);
 		return;
 	}
+	if (op->op == TESS_DIROP_FSET_CHECK) {
+		r->err = tess_fset_check_local(s, op->dir, op->uid != 0);
+		return;
+	}
 	tess_lock(s);
 	held = tess_fs_tok_mode(s->fs, TESS_KEY_INOOBJ, op->dir);
 	tess_unlock(s);
@@ -1073,6 +1077,45 @@ static void serve(struct tess_sb *s, u32 from, const struct tess_dirop *op,
 }
 
 static void tess_dirop_work(struct work_struct *work);
+
+/*
+ * Check whether the junction subtree rooted at `root_ino` is actively in use
+ * on this mount (`!drop`, returning -EBUSY if open files or referenced
+ * descendant dentries remain after shrinking unused dentries) or detach its
+ * cached junction dentry (`drop`).
+ */
+int tess_fset_check_local(struct tess_sb *s, u64 root_ino, bool drop)
+{
+	struct inode *inode = tess_icached(s, root_ino);
+	struct dentry *d;
+	int err = 0;
+
+	if (!inode) {
+		if (drop)
+			atomic_long_inc(&s->meta_gen);
+		return 0;
+	}
+	if (!drop && atomic_read(&TESS_I(inode)->opens) > 0) {
+		iput(inode);
+		return -EBUSY;
+	}
+	d = d_find_any_alias(inode);
+	if (d) {
+		shrink_dcache_parent(d);
+		if (!drop) {
+			if (d_count(d) > 1)
+				err = -EBUSY;
+		} else {
+			d_invalidate(d);
+			d_drop(d);
+		}
+		dput(d);
+	}
+	iput(inode);
+	if (drop)
+		atomic_long_inc(&s->meta_gen);
+	return err;
+}
 
 /* Whether this task runs an operation shipped here by another node. */
 bool tess_dir_serving(void)

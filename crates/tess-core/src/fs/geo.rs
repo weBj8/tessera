@@ -147,6 +147,8 @@ pub struct Spaces {
     /// The inode space of every fileset outside space 0: `(fileset,
     /// space)` by fileset.
     pub filesets: Vec<(u32, u32)>,
+    /// Sorted ids of filesets currently unlinked (`fset_flags::UNLINKED`).
+    pub unlinked: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,6 +233,15 @@ impl Geometry {
             .map_or(self.snap_cow, |(_, id)| *id)
     }
 
+    /// Whether fileset `f` is currently unlinked (§16.2).
+    pub fn is_fileset_unlinked(&self, f: u32) -> bool {
+        f != 0
+            && self
+                .spaces
+                .as_ref()
+                .is_some_and(|s| s.unlinked.binary_search(&f).is_ok())
+    }
+
     /// Set the copy targets of the spaces (`cow`) or the spaces of the
     /// filesets (`filesets`), whichever is given.
     pub fn set_spaces(&mut self, cow: Option<Vec<(u32, u64)>>, filesets: Option<Vec<(u32, u32)>>) {
@@ -241,8 +252,16 @@ impl Geometry {
         if let Some(f) = filesets {
             s.filesets = f;
         }
-        self.spaces =
-            (!s.cow.is_empty() || !s.filesets.is_empty()).then(|| alloc::boxed::Box::new(s));
+        self.spaces = (!s.cow.is_empty() || !s.filesets.is_empty() || !s.unlinked.is_empty())
+            .then(|| alloc::boxed::Box::new(s));
+    }
+
+    /// Set the sorted list of unlinked fileset ids (§16.2).
+    pub fn set_unlinked_filesets(&mut self, unlinked: Vec<u32>) {
+        let mut s = self.spaces.take().map(|b| *b).unwrap_or_default();
+        s.unlinked = unlinked;
+        self.spaces = (!s.cow.is_empty() || !s.filesets.is_empty() || !s.unlinked.is_empty())
+            .then(|| alloc::boxed::Box::new(s));
     }
 
     pub fn block_size(&self) -> usize {

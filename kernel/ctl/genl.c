@@ -9,10 +9,37 @@
 #include <linux/ktime.h>
 #include <linux/namei.h>
 #include <linux/slab.h>
+#include <linux/version.h>
 #include <net/genetlink.h>
 #include <linux/sched/signal.h>
 
 #include "../tessera.h"
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+static inline struct dentry *tess_path_create(const char *name,
+					      struct path *path)
+{
+	return start_creating_path(AT_FDCWD, name, path, LOOKUP_DIRECTORY);
+}
+
+static inline void tess_path_create_done(const struct path *path,
+					 struct dentry *dentry)
+{
+	end_creating_path(path, dentry);
+}
+#else
+static inline struct dentry *tess_path_create(const char *name,
+					      struct path *path)
+{
+	return kern_path_create(AT_FDCWD, name, path, LOOKUP_DIRECTORY);
+}
+
+static inline void tess_path_create_done(struct path *path,
+					 struct dentry *dentry)
+{
+	done_path_create(path, dentry);
+}
+#endif
 
 #define TESS_GENL_VERSION 1
 #define TESS_STATUS_MAX (64 * 1024)
@@ -238,32 +265,105 @@ static int tess_disk_state_cmd(struct sk_buff *skb, struct genl_info *info)
  * Filesets (§16.2) of a file system mounted here, named by a path in it.
  * Creating one turns the empty directory `path` into its root.
  */
+static int tess_fset_check_peers(struct tess_sb *s, u64 root_ino, u32 fset_id,
+				 bool drop)
+{
+	struct tess_dirop *op;
+	u32 peers[32];
+	u32 i, np;
+	int err = 0;
+
+	tess_lock(s);
+	np = tess_fs_peer_nodes(s->fs, peers, ARRAY_SIZE(peers));
+	tess_unlock(s);
+	if (!np)
+		return 0;
+	op = kzalloc(sizeof(*op), GFP_KERNEL);
+	if (!op)
+		return -ENOMEM;
+	op->op = TESS_DIROP_FSET_CHECK;
+	op->dir = root_ino;
+	op->mode = fset_id;
+	op->uid = drop ? 1 : 0;
+	for (i = 0; i < np; i++) {
+		struct tess_dir_reply r = {};
+		int c = tess_dir_call(peers[i], s->fs_id, op, &r);
+
+		if (c || (r.flags & TESS_DIRR_NOT_METANODE))
+			continue;
+		if (!drop && r.err) {
+			err = r.err;
+			break;
+		}
+	}
+	kfree(op);
+	return err;
+}
+
 static int tess_fileset_cmd(struct sk_buff *skb, struct genl_info *info)
 {
 	struct nlattr *a = info->attrs[TESS_A_BLOB];
-	char *path_s, name[64];
+	struct tess_fileset_req *req = NULL;
+	char *path_s = NULL;
 	struct path path;
+	struct dentry *dentry = NULL;
 	struct inode *inode;
 	struct tess_sb *s;
-	size_t name_len;
-	u32 op, n = 0;
-	u8 independent = 0;
-	u8 *out;
+	u32 n = 0;
+	u8 *out = NULL;
 	int err;
 
 	if (!a)
 		return -EINVAL;
 	path_s = kmalloc(TESS_MAX_POOL_PATH + 1, GFP_KERNEL);
 	out = kmalloc(TESS_STATUS_MAX, GFP_KERNEL);
-	if (!path_s || !out) {
+	req = kmalloc(sizeof(*req), GFP_KERNEL);
+	if (!path_s || !out || !req) {
 		err = -ENOMEM;
 		goto free;
 	}
 	err = tess_fileset_parse(nla_data(a), nla_len(a), path_s,
-				 TESS_MAX_POOL_PATH + 1, name, &name_len, &op,
-				 &independent);
-	if (!err)
-		err = kern_path(path_s, LOOKUP_FOLLOW, &path);
+				 TESS_MAX_POOL_PATH + 1, req);
+	if (err)
+		goto free;
+	if (req->op == TESS_FSET_CREATE_AT || req->op == TESS_FSET_LINK) {
+		dentry = tess_path_create(path_s, &path);
+		if (IS_ERR(dentry)) {
+			err = PTR_ERR(dentry);
+			goto free;
+		}
+		inode = d_inode(path.dentry);
+		if (inode->i_sb->s_type != &tess_fs_type) {
+			err = -EXDEV;
+			goto done_create;
+		}
+		if (tess_is_snap_ino(inode->i_ino)) {
+			err = -EROFS;
+			goto done_create;
+		}
+		s = TESS_SB(inode->i_sb);
+		err = tess_meta_begin(s, TESS_MODE_XW);
+		if (!err) {
+			err = TESS_RUN(s, tess_fs_fileset(s->fs, req,
+							  inode->i_ino,
+							  dentry->d_name.name,
+							  dentry->d_name.len,
+							  tess_now(), out,
+							  TESS_STATUS_MAX, &n));
+			tess_meta_end(s);
+		}
+		if (!err) {
+			d_drop(dentry);
+			tess_dir_names_gone(s, inode->i_ino);
+			atomic_long_inc(&s->meta_gen);
+		}
+done_create:
+		tess_path_create_done(&path, dentry);
+		if (!err)
+			err = reply_blob(info, TESS_CMD_FILESET, out, n);
+		goto free;
+	}
+	err = kern_path(path_s, LOOKUP_FOLLOW, &path);
 	if (err)
 		goto free;
 	inode = d_inode(path.dentry);
@@ -272,25 +372,91 @@ static int tess_fileset_cmd(struct sk_buff *skb, struct genl_info *info)
 		goto put;
 	}
 	s = TESS_SB(inode->i_sb);
-	if (op == TESS_FSET_CREATE && !S_ISDIR(inode->i_mode)) {
+	if ((req->op == TESS_FSET_CREATE ||
+	     req->op == TESS_FSET_CREATE_UNLINKED) &&
+	    !S_ISDIR(inode->i_mode)) {
 		err = -ENOTDIR;
 		goto put;
 	}
-	err = tess_meta_begin(s, TESS_MODE_XW);
+	if (req->op == TESS_FSET_UNLINK) {
+		u64 pdir = 0, root_ino = 0;
+		u32 fset_id = 0;
+
+		err = tess_meta_begin(s, TESS_MODE_RO);
+		if (err)
+			goto put;
+		err = TESS_RUN(s, tess_fs_fileset_unlink_target(s->fs,
+								req->name,
+								req->name_len,
+								&fset_id, &pdir,
+								&root_ino));
+		tess_meta_end(s);
+		if (err)
+			goto put;
+		if (!req->force) {
+			err = tess_fset_check_local(s, root_ino, false);
+			if (!err)
+				err = tess_fset_check_peers(s, root_ino,
+							    fset_id, false);
+			if (err)
+				goto put;
+		}
+		err = tess_meta_begin(s, TESS_MODE_XW);
+		if (err)
+			goto put;
+		err = TESS_RUN(s, tess_fs_fileset(s->fs, req, inode->i_ino,
+						  NULL, 0, tess_now(), out,
+						  TESS_STATUS_MAX, &n));
+		tess_meta_end(s);
+		if (!err) {
+			tess_fset_check_local(s, root_ino, true);
+			tess_dir_names_gone(s, pdir);
+			atomic_long_inc(&s->meta_gen);
+			tess_fset_check_peers(s, root_ino, fset_id, true);
+			err = reply_blob(info, TESS_CMD_FILESET, out, n);
+		}
+		goto put;
+	}
+	if (req->op == TESS_FSET_DELETE) {
+		u8 done = 0;
+
+		while (!done) {
+			if (signal_pending(current)) {
+				err = -EINTR;
+				goto put;
+			}
+			err = tess_meta_begin(s, TESS_MODE_XW);
+			if (err)
+				goto put;
+			err = TESS_RUN(s, tess_fs_fileset_delete_step(
+						  s->fs, req->name,
+						  req->name_len, &done));
+			tess_meta_end(s);
+			if (err)
+				goto put;
+			cond_resched();
+		}
+		atomic_long_inc(&s->meta_gen);
+		req->op = TESS_FSET_LIST;
+	}
+	err = tess_meta_begin(s, (req->op == TESS_FSET_LIST ||
+				  req->op == TESS_FSET_OF) ?
+				 TESS_MODE_RO : TESS_MODE_XW);
 	if (err)
 		goto put;
-	err = TESS_RUN(s, tess_fs_fileset(s->fs, op, inode->i_ino, (u8 *)name,
-					  name_len, independent, tess_now(),
-					  out, TESS_STATUS_MAX, &n));
+	err = TESS_RUN(s, tess_fs_fileset(s->fs, req, inode->i_ino, NULL, 0,
+					  tess_now(), out, TESS_STATUS_MAX,
+					  &n));
 	tess_meta_end(s);
 	/* Cached attributes (the fileset of the root) are checked again. */
-	if (!err && op != TESS_FSET_LIST && op != TESS_FSET_OF)
+	if (!err && req->op != TESS_FSET_LIST && req->op != TESS_FSET_OF)
 		atomic_long_inc(&s->meta_gen);
 	if (!err)
 		err = reply_blob(info, TESS_CMD_FILESET, out, n);
 put:
 	path_put(&path);
 free:
+	kfree(req);
 	kfree(out);
 	kfree(path_s);
 	return err;

@@ -911,6 +911,7 @@ fn sys_blocks(
         parent: 0,
         created_ns: p.now_ns,
         name: fset_name(b"root"),
+        ..tess_format::systab::FilesetEntry::default()
     };
     b.meta(fsettab, BlockType::FsetTab, sysino::FSETTAB, 0, 0, |pl| {
         Ok(encode_table(pl, [root_fset].iter())?)
