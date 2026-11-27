@@ -3481,16 +3481,19 @@ int tess_move(struct inode *inode, u32 kind, u32 arg, u64 *moved)
 		tess_meta_end(s);
 		if (err)
 			break;
-		err = move_copy(s, inode, v, n, buf);
-		if (err)
-			break;
-		err = tess_meta_begin(s, TESS_MODE_XW);
-		if (err)
-			break;
-		err = TESS_RUN(s, tess_fs_move_switch(s->fs, inode->i_ino,
-						      kind, arg, v, n));
-		tess_meta_end(s);
-		*moved += n;
+		if (n) {
+			err = move_copy(s, inode, v, n, buf);
+			if (err)
+				break;
+			err = tess_meta_begin(s, TESS_MODE_XW);
+			if (err)
+				break;
+			err = TESS_RUN(s, tess_fs_move_switch(s->fs,
+							      inode->i_ino,
+							      kind, arg, v, n));
+			tess_meta_end(s);
+			*moved += n;
+		}
 		first = next;
 		cond_resched();
 	}

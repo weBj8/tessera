@@ -2673,12 +2673,14 @@ impl Fs {
             let d = c.inode(ino)?;
             let want = c.data_copies(&d);
             let mut out = Vec::new();
-            let mut b = first;
-            loop {
-                let Some((l, p)) = c.next_mapped_ptr(ino, b)? else {
-                    return Ok((out, None));
-                };
-                b = l + 1;
+            // Scan in bounded windows of 2,048 logical blocks (~1 indirect
+            // block = 128 MiB) so multi-gigabyte already-striped files never
+            // hold the mount lock across hundreds of thousands of blocks.
+            let win_to = first.saturating_add(2048);
+            let (ptrs, win_next) = c.replica_ptrs(ino, false, first, win_to)?;
+            let bs = c.geo.block_size() as u64;
+            let n_ptrs = ptrs.len();
+            for (idx, (l, p)) in ptrs.into_iter().enumerate() {
                 // At most one item per copy the block has or gets.
                 let have = p.replicas().count();
                 let bound = match sel {
@@ -2693,8 +2695,23 @@ impl Fs {
                     }
                     return Ok((out, Some(l)));
                 }
-                c.move_copies(ino, l, &p, sel, want, d.fast_tier_blocks, &mut out)?;
+                let is_last_mapped = idx + 1 == n_ptrs
+                    && d.size > l.saturating_mul(bs)
+                    && d.size < (l + 1).saturating_mul(bs)
+                    && (win_next.is_none() || c.next_mapped(ino, l + 1)?.is_none());
+                c.move_copies(
+                    ino,
+                    d.size,
+                    is_last_mapped,
+                    l,
+                    &p,
+                    sel,
+                    want,
+                    d.fast_tier_blocks,
+                    &mut out,
+                )?;
             }
+            Ok((out, win_next))
         })
     }
 
@@ -6136,6 +6153,8 @@ impl Ctx<'_> {
     fn move_copies(
         &mut self,
         ino: u64,
+        file_size: u64,
+        is_last_mapped: bool,
         l: u64,
         p: &tess_format::addr::BlockPtr,
         sel: MoveSel,
@@ -6148,16 +6167,16 @@ impl Ctx<'_> {
         let sub = self.geo.sub_size();
         let s_sub = self.geo.subs_per_block() as u16;
         let mut target_nsub = p.nsub;
-        if self.has_subblocks && !uw && matches!(sel, MoveSel::Stripe | MoveSel::Pool(_)) {
-            let d = self.inode(ino)?;
-            if d.size > l.saturating_mul(bs)
-                && d.size < (l + 1).saturating_mul(bs)
-                && self.next_mapped(ino, l + 1)?.is_none()
-            {
-                let tight = ((d.size - l * bs).div_ceil(sub) as u16).clamp(1, s_sub);
-                if tight < p.nsub {
-                    target_nsub = tight;
-                }
+        if self.has_subblocks
+            && !uw
+            && is_last_mapped
+            && matches!(sel, MoveSel::Stripe | MoveSel::Pool(_))
+            && file_size > l.saturating_mul(bs)
+            && file_size < (l + 1).saturating_mul(bs)
+        {
+            let tight = ((file_size - l * bs).div_ceil(sub) as u16).clamp(1, s_sub);
+            if tight < p.nsub {
+                target_nsub = tight;
             }
         }
         let shrinking = target_nsub < p.nsub;

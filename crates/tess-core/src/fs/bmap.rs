@@ -1101,22 +1101,6 @@ impl Ctx<'_> {
         ino: u64,
         from: u64,
     ) -> Result<Option<(u64, BlockPtr)>, FsError> {
-        let Some((l, ..)) = self.next_mapped(ino, from)? else {
-            return Ok(None);
-        };
-        let p = self.bmap(ino, l, Create::No)?.ok_or(FsError::Corrupt)?.ptr;
-        Ok(Some((l, p)))
-    }
-
-    /// The first mapped logical block `>= from` of `ino` and its address,
-    /// skipping holes a subtree at a time (`SEEK_DATA`, fiemap).
-    /// The first mapped logical block at or after `from`: `(logical,
-    /// address, unwritten)`.
-    pub fn next_mapped(
-        &mut self,
-        ino: u64,
-        from: u64,
-    ) -> Result<Option<(u64, DiskAddr, bool)>, FsError> {
         let d = self.inode(ino)?;
         if d.flags & inode::iflags::INLINE_DATA != 0 {
             return Ok(None);
@@ -1124,7 +1108,8 @@ impl Ctx<'_> {
         let per = self.per_ind() as u64;
         let tail = tail_ptr_count(self.geo.inode_size, d.xattr_len);
         let top_span = span(per, d.levels).ok_or(FsError::Corrupt)?;
-        for i in 0..tail {
+        let start_i = usize::try_from(from / top_span).unwrap_or(tail);
+        for i in start_i..tail {
             let first = i as u64 * top_span;
             if first.saturating_add(top_span) <= from {
                 continue;
@@ -1141,6 +1126,18 @@ impl Ctx<'_> {
         Ok(None)
     }
 
+    /// The first mapped logical block at or after `from`: `(logical,
+    /// address, unwritten)`.
+    pub fn next_mapped(
+        &mut self,
+        ino: u64,
+        from: u64,
+    ) -> Result<Option<(u64, DiskAddr, bool)>, FsError> {
+        Ok(self
+            .next_mapped_ptr(ino, from)?
+            .map(|(l, p)| (l, p.addr[0], p.flags & ptr_flags::UNWRITTEN != 0)))
+    }
+
     fn next_in_tree(
         &mut self,
         ino: u64,
@@ -1149,22 +1146,45 @@ impl Ctx<'_> {
         level: u8,
         first: u64,
         from: u64,
-    ) -> Result<Option<(u64, DiskAddr, bool)>, FsError> {
-        let a = p.addr[0];
+    ) -> Result<Option<(u64, BlockPtr)>, FsError> {
         if level == 0 {
-            let unwritten = p.flags & ptr_flags::UNWRITTEN != 0;
-            return Ok((first >= from).then_some((first, a, unwritten)));
+            return Ok((first >= from).then_some((first, *p)));
         }
         let per = self.per_ind();
         let child_span = span(per as u64, level - 1).ok_or(FsError::Corrupt)?;
+        let start_j = if from > first {
+            usize::try_from((from - first) / child_span).unwrap_or(per)
+        } else {
+            0
+        };
+        if start_j >= per {
+            return Ok(None);
+        }
         let exp = self.ind_expect(ino, gen_, level, first);
-        let children = ind_ptrs(self.block(p, &exp)?, per)?;
-        for (j, c) in children.iter().enumerate() {
+        if level == 1 {
+            let pl = self.block(p, &exp)?;
+            for j in start_j..per {
+                let off = j * BlockPtr::SIZE;
+                let c = BlockPtr::from_bytes(
+                    pl.get(off..off + BlockPtr::SIZE).ok_or(FsError::Corrupt)?,
+                )?;
+                if !c.is_hole() {
+                    return Ok(Some((first + j as u64, c)));
+                }
+            }
+            return Ok(None);
+        }
+        for j in start_j..per {
             let cf = first + j as u64 * child_span;
-            if c.is_hole() || cf.saturating_add(child_span) <= from {
+            let off = j * BlockPtr::SIZE;
+            let c = {
+                let pl = self.block(p, &exp)?;
+                BlockPtr::from_bytes(pl.get(off..off + BlockPtr::SIZE).ok_or(FsError::Corrupt)?)?
+            };
+            if c.is_hole() {
                 continue;
             }
-            if let Some(m) = self.next_in_tree(ino, gen_, c, level - 1, cf, from)? {
+            if let Some(m) = self.next_in_tree(ino, gen_, &c, level - 1, cf, from)? {
                 return Ok(Some(m));
             }
         }
