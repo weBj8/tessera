@@ -3326,9 +3326,47 @@ impl Fs {
         Ok(d.n_blocks.saturating_sub(free).saturating_sub(reserve))
     }
 
-    /// Blocks and free blocks of pool `pool` (a statistic: alloc maps are
-    /// read without tokens).
+    /// Blocks and free blocks of pool `pool` (O(disks) from the live
+    /// allocation-manager summary or mount-counted local deltas, matching
+    /// [`Self::statfs`] without scanning allocation maps or dropping clean
+    /// metadata cache entries; falls back to [`Self::pool_stats_exact`] if a
+    /// disk in `pool` has no live count).
     pub fn pool_stats(&mut self, pool: u16) -> Result<(u64, u64), FsError> {
+        self.ready()?;
+        let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+        let mut has_disk = false;
+        let mut total = 0u64;
+        let mut free = Some(0u64);
+        for d in geo.disks.iter().filter(|d| d.pool == pool) {
+            has_disk = true;
+            total = total.saturating_add(d.n_blocks);
+            if let Some(acc) = free {
+                free = self
+                    .alloc
+                    .mgr
+                    .disk_free(d.index)
+                    .or_else(|| {
+                        self.alloc
+                            .disk_free
+                            .get(&d.index)
+                            .copied()
+                            .map(|v| v.saturating_add(self.alloc.n_quarantined_disk(d.index)))
+                    })
+                    .map(|f| acc.saturating_add(f));
+            }
+        }
+        if !has_disk {
+            return Err(FsError::Inval);
+        }
+        if let Some(free) = free {
+            return Ok((total, free));
+        }
+        self.pool_stats_exact(pool)
+    }
+
+    /// Blocks and free blocks of pool `pool` counted directly from every
+    /// allocation-map segment (a statistic: maps are read without tokens).
+    pub fn pool_stats_exact(&mut self, pool: u16) -> Result<(u64, u64), FsError> {
         self.ready()?;
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
         let disks: Vec<u32> = geo

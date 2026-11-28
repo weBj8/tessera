@@ -6,7 +6,7 @@ exclude = ["fuzz"]
 [workspace.package]
 edition = "2024"
 license = "GPL-2.0-only"
-version = "1.4.4"
+version = "1.4.5"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

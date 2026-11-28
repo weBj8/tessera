@@ -1971,9 +1971,10 @@ fn free_space_and_inodes_are_counted_cluster_wide() {
     let h0 = st(&c, 0);
     assert_eq!(h0.free_files, f0.free_files);
     // As counted from the maps.
-    let (_, exact) = c.op(0, |f| f.pool_stats(0)).unwrap();
+    let (_, exact) = c.op(0, |f| f.pool_stats_exact(0)).unwrap();
     assert_eq!(h0.free_blocks, exact, "{} before", f0.free_blocks);
     assert_eq!(st(&c, 1).free_blocks, exact);
+    assert_eq!(c.op(0, |f| f.pool_stats(0)).unwrap().1, exact);
 }
 
 /// A metadata token none of whose units are dirty or in the giver's

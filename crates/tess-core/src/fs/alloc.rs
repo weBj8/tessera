@@ -587,6 +587,16 @@ impl AllocState {
             .sum()
     }
 
+    /// Whole freed blocks on `disk` waiting for the next commit.
+    pub fn n_quarantined_disk(&self, disk: u32) -> u64 {
+        self.quarantine
+            .iter()
+            .chain(self.committing.iter())
+            .filter(|&((d, _), _)| *d == disk)
+            .map(|(_, (_, w))| u64::from(*w))
+            .sum()
+    }
+
     /// The quarantine goes with a commit whose I/O runs on: blocks freed
     /// from now on wait for the next one.
     pub fn quarantine_committing(&mut self) {

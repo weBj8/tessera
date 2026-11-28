@@ -5174,15 +5174,22 @@ fn pool_and_disk_counts_larger_than_cache_finish() {
     let mut d = Disks::new(&[64 * MB, 64 * MB]);
     let id = d.mkfs(1);
     let mut fs = d.mount(id, 0);
-    let expected_pool = drive(&mut fs, &mut d, |f| f.pool_stats(0)).unwrap();
+    let expected_pool = drive(&mut fs, &mut d, |f| f.pool_stats_exact(0)).unwrap();
     let expected_disk = drive(&mut fs, &mut d, |f| f.disk_used(1)).unwrap();
+    assert_eq!(fs.pool_stats(0).unwrap(), expected_pool);
+    assert!(
+        fs.pop_io().is_none(),
+        "pool_stats must not issue disk reads when live counters are available"
+    );
     drive(&mut fs, &mut d, |f| f.unmount(now())).unwrap();
     drop(fs);
     let mut fs = d.mount_cache(id, 0, MB as usize);
     assert_eq!(
-        drive(&mut fs, &mut d, |f| f.pool_stats(0)).unwrap(),
+        drive(&mut fs, &mut d, |f| f.pool_stats_exact(0)).unwrap(),
         expected_pool
     );
+    assert_eq!(fs.pool_stats(0).unwrap(), expected_pool);
+    assert!(fs.pop_io().is_none());
     assert_eq!(
         drive(&mut fs, &mut d, |f| f.disk_used(1)).unwrap(),
         expected_disk
