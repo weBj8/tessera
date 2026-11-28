@@ -108,7 +108,7 @@ impl ClusterConfig {
         if !self.filesystems.iter().any(|f| f.name == fs) {
             return Err(invalid(format!("no file system {fs}")));
         }
-        if kind > tess_proto::ctl::job_kind::REPLICATE_META {
+        if kind > tess_proto::ctl::job_kind::POLICY {
             return Err(invalid("unknown job kind"));
         }
         if self
@@ -148,7 +148,32 @@ impl ClusterConfig {
 
     /// Hand node `node`, which mounts `mounted`, a chunk of a running job.
     /// Chunks of nodes declared failed are handed out again first.
+    /// Choose the single active node that coordinates policy passes on
+    /// `fs_name` (§17.3): prefer `token_server` (the FSM) when active and
+    /// mounting `fs_name` read-write so metadata tokens stay local, else the
+    /// lowest-id active node mounting `fs_name` read-write.
+    pub fn policy_coordinator(&self, fs_name: &str) -> Option<u32> {
+        let f = self.filesystems.iter().find(|f| f.name == fs_name)?;
+        let fsm = self
+            .nodes
+            .iter()
+            .find(|n| n.name == f.token_server && !n.down && n.mounted.iter().any(|m| m == fs_name))
+            .map(|n| n.id);
+        fsm.or_else(|| {
+            self.nodes
+                .iter()
+                .filter(|n| !n.down && n.mounted.iter().any(|m| m == fs_name))
+                .map(|n| n.id)
+                .min()
+        })
+    }
+
     pub fn job_claim(&mut self, node: u32, mounted: &[String]) -> Option<JobChunk> {
+        if let Some(n) = self.nodes.iter_mut().find(|n| n.id == node && !n.down)
+            && n.mounted != mounted
+        {
+            n.mounted = mounted.to_vec();
+        }
         // Claims of nodes that are down or rejoined since (a new
         // incarnation): their chunks are claimed again. (A node expelled
         // during the first chunk kept the claim after it rejoined, and
@@ -159,9 +184,20 @@ impl ClusterConfig {
             .filter(|n| !n.down)
             .map(|n| (n.id, n.incarnation))
             .collect();
-        let inc = live.get(&node).copied().unwrap_or(0);
+        let &inc = live.get(&node)?;
+        let policy_coords: BTreeMap<String, Option<u32>> = self
+            .jobs
+            .iter()
+            .filter(|j| j.state == JobState::Running && j.kind == tess_proto::ctl::job_kind::POLICY)
+            .map(|j| (j.fs.clone(), self.policy_coordinator(&j.fs)))
+            .collect();
         for j in &mut self.jobs {
             if j.state != JobState::Running || !mounted.contains(&j.fs) {
+                continue;
+            }
+            if j.kind == tess_proto::ctl::job_kind::POLICY
+                && policy_coords.get(&j.fs).copied().flatten() != Some(node)
+            {
                 continue;
             }
             let (lost, kept): (Vec<Claim>, Vec<Claim>) = j
@@ -170,7 +206,19 @@ impl ClusterConfig {
                 .partition(|c| live.get(&c.node) != Some(&c.incarnation));
             j.claims = kept;
             j.retry.extend(lost.iter().map(|c| (c.from, c.to)));
-            let range = if let Some(r) = j.retry.pop() {
+            let range = if j.kind == tess_proto::ctl::job_kind::POLICY {
+                if !j.claims.is_empty() || j.chunks_done > 0 {
+                    continue;
+                }
+                if let Some(r) = j.retry.pop() {
+                    r
+                } else if j.next_ino == 0 {
+                    j.next_ino = u64::MAX;
+                    (0, u64::MAX)
+                } else {
+                    continue;
+                }
+            } else if let Some(r) = j.retry.pop() {
                 r
             } else if j.max_ino == 0 && !j.claims.is_empty() && j.chunks_done == 0 {
                 // The size is known once the first chunk is done.
@@ -298,6 +346,9 @@ pub struct Params {
     pub peer_timeout_ms: u64,
     /// Automatic watermark policy check interval in seconds (§17.3; 0: off).
     pub auto_policy_secs: u64,
+    /// Periodic full policy repack interval in seconds (§17.3; 0: off).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub auto_repack_secs: u64,
     /// `FILE_HEAT` tracking period in minutes (§17.4; 0: off).
     pub file_heat_period_mins: u32,
     /// Percentage of `FILE_HEAT` lost per unaccessed period (1..=99, §17.4).
@@ -312,6 +363,7 @@ impl Default for Params {
             ping_ms: 1_000,
             peer_timeout_ms: 5_000,
             auto_policy_secs: 60,
+            auto_repack_secs: 0,
             file_heat_period_mins: 0,
             file_heat_loss_pct: 10,
         }
@@ -2126,5 +2178,88 @@ mod tests {
         );
         assert!(legacy.set_node_manager("n1", true).is_err());
         assert!(legacy.set_fs_manager("fs0", "n1").is_err());
+    }
+
+    #[test]
+    fn policy_job_claims_on_fsm_coordinator_and_hands_over_on_failure() {
+        let mut c = ClusterConfig::new("t", [0xef; 16]);
+        for (id, ip) in [(1, "10.88.0.11"), (2, "10.88.0.12")] {
+            c.add_node_with_roles(
+                Some(id),
+                &format!("n{id}"),
+                parse_endpoint(ip).unwrap(),
+                true,
+                id == 2,
+            )
+            .unwrap();
+        }
+        c.add_nsd(NsdConfig {
+            full_repair: false,
+            name: "d1".into(),
+            id: hex(&[0x33; 16]),
+            server: "n1".into(),
+            device: "/dev/sdb".into(),
+            fg: 1,
+            state: NsdState::Up,
+        })
+        .unwrap();
+        c.add_fs(FsConfig {
+            name: "fs0".into(),
+            id: hex(&[0x44; 16]),
+            log_slots: 4,
+            token_server: "n2".into(),
+            disks: vec!["d1".into()],
+            ..FsConfig::default()
+        })
+        .unwrap();
+
+        // auto_repack_secs is omitted when 0 and round-trips when non-zero.
+        let toml0 = c.to_toml().unwrap();
+        assert!(!toml0.contains("auto_repack_secs"));
+        c.params.auto_repack_secs = 86400;
+        let toml1 = c.to_toml().unwrap();
+        assert!(toml1.contains("auto_repack_secs = 86400"));
+        assert_eq!(
+            ClusterConfig::parse(&toml1)
+                .unwrap()
+                .params
+                .auto_repack_secs,
+            86400
+        );
+
+        let mounted = vec!["fs0".to_string()];
+        for n in &mut c.nodes {
+            n.mounted = mounted.clone();
+        }
+        let jid = c
+            .job_submit("fs0", tess_proto::ctl::job_kind::POLICY, 2)
+            .unwrap();
+        // Node 1 is NOT the FSM coordinator (node 2 is): node 1 cannot claim it.
+        assert_eq!(c.job_claim(1, &mounted), None);
+        // Node 2 (FSM) claims the whole-FS pass (0, u64::MAX).
+        let ch = c.job_claim(2, &mounted).unwrap();
+        assert_eq!(
+            ch,
+            (
+                jid,
+                "fs0".to_string(),
+                tess_proto::ctl::job_kind::POLICY,
+                2,
+                0,
+                u64::MAX
+            )
+        );
+        // No second claim while in flight.
+        assert_eq!(c.job_claim(2, &mounted), None);
+
+        // Node 2 goes down mid-pass -> node 1 becomes coordinator and reclaims it!
+        c.mark_down(2);
+        let ch2 = c.job_claim(1, &mounted).unwrap();
+        assert_eq!(ch2.0, jid);
+        c.job_done(jid, 1, 0, 120, 48, 1);
+        let j = c.jobs.iter().find(|j| j.id == jid).unwrap();
+        assert_eq!(j.state, JobState::Done);
+        assert_eq!(j.inodes, 120);
+        assert_eq!(j.moved, 48);
     }
 }

@@ -314,6 +314,7 @@ static struct dentry *tess_lookup(struct inode *dir, struct dentry *d,
 	struct inode *inode = NULL;
 	unsigned long gen;
 	int err;
+	tess_fg_touch();
 
 	if (d->d_name.len > 255)
 		return ERR_PTR(-ENAMETOOLONG);
@@ -1205,6 +1206,7 @@ static int tess_getattr(struct mnt_idmap *idmap, const struct path *path,
 {
 	struct inode *inode = d_inode(path->dentry);
 	int err;
+	tess_fg_touch();
 
 	/* Another node may have changed it, or be writing it (its size and
 	 * times, §9.2); skip only if asked to. */
@@ -1801,6 +1803,7 @@ static int tess_readdir(struct file *file, struct dir_context *ctx)
 	struct tess_dirent *e;
 	u64 parent;
 	int err = 0;
+	tess_fg_touch();
 
 	if (ctx->pos == 0) {
 		if (!dir_emit_dot(file, ctx))

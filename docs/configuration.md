@@ -118,6 +118,7 @@ Set with `tess cluster set`:
 | `ping_ms` | `--ping-ms` | 1000 | Kernel transport: ping interval of idle peers and reconnect interval (§13.3). 100 to 60000 |
 | `peer_timeout_ms` | `--peer-timeout-ms` | 5000 | Kernel transport: a peer silent this long is treated as down and calls to it fail, so nobody waits on a frozen node. At least `2 × ping_ms` |
 | `auto_policy_secs` | `--auto-policy-secs` | 60 | Watermark check interval for automatic policy migration (§17.3); `0` turns automatic runs off |
+| `auto_repack_secs` | `--auto-repack-secs` | 0 | Periodic full policy repack interval in seconds on the file system's coordinator (§17.3); `0` turns scheduled repacks off |
 | `file_heat_period_mins` | `--file-heat-period-mins` | 0 | `FILE_HEAT` tracking period in minutes (§17.4, feature level 9); `0` disables tracking |
 | `file_heat_loss_pct` | `--file-heat-loss-pct` | 10 | Percentage of `FILE_HEAT` an unaccessed file loses per tracking period (1 to 99) |
 
@@ -200,8 +201,9 @@ Node settings of `tessera.ko`, in `/etc/modprobe.d/tessera.conf`
 | Parameter | Default | Meaning |
 | --- | --- | --- |
 | `tcp_conns` | 4 | TCP connections per peer pair when both nodes support pooling (§13.1, GPFS `maxTcpConnsPerNodeConn`): one control connection plus auxiliary NSD data connections. 1 to 16 |
-| `job_workers` | 4 | Files this node moves at once in a block copy job (repair, replication, restripe, disk emptying, migration; §18.2, GPFS `pitWorkerThreadsPerNode`). 1 to 64 |
+| `job_workers` | 4 | Files this node moves at once in a block copy job (repair, replication, restripe, disk emptying, migration; §18.2, GPFS `pitWorkerThreadsPerNode`), and default worker count (`1..=16`) for `tess policy run` and automatic policy passes (§17.3). 1 to 64 |
 | `job_mibps` | 0 | Cap on this node's block copy job I/O in MiB/s (GPFS QoS, the maintenance class); 0 for none |
+| `job_qos` | Y | Foreground-aware maintenance QoS (§18.2, GPFS `mmchqos --qos maintenance`): scales job I/O down to 25% of `job_mibps` (or 64 MiB/s when `job_mibps` is 0) and yields `ISCAN` batches early while foreground VFS I/O was active within the last 250 ms |
 
 ## `tesserad`
 

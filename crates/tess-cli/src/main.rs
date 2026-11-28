@@ -233,17 +233,20 @@ enum PolicyCmd {
     Set { fs: String, file: PathBuf },
     /// Print the installed rules.
     Show { fs: String },
-    /// Run the MIGRATE, DELETE and LIST rules over the files under
-    /// `dir` (a mount of `fs`) once (§17.3). `--dry-run` only prints what
-    /// would be done.
+    /// Run the policy of `fs` (§17.3): without `dir`, submits a cluster `policy`
+    /// job routed to the file system's coordinator (`token_server`); with `dir`,
+    /// runs locally over `dir` (supporting `--dry-run`, `LIST` output and subtrees).
     Run {
         fs: String,
-        dir: PathBuf,
+        dir: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
-        /// Concurrent migration worker threads (`1..=16`).
-        #[arg(long, default_value_t = 4)]
-        workers: usize,
+        /// Concurrent migration worker threads (`1..=16`; defaults to module `job_workers`).
+        #[arg(long)]
+        workers: Option<usize>,
+        /// Submit the cluster `policy` job and return without waiting (when `dir` is omitted).
+        #[arg(long)]
+        no_wait: bool,
     },
 }
 
@@ -552,6 +555,9 @@ enum ClusterCmd {
         /// Automatic watermark policy check interval in seconds (0: off, §17.3).
         #[arg(long)]
         auto_policy_secs: Option<u64>,
+        /// Periodic full policy repack interval in seconds (0: off, §17.3).
+        #[arg(long)]
+        auto_repack_secs: Option<u64>,
         /// `FILE_HEAT` tracking period in minutes (0: off, §17.4).
         #[arg(long)]
         file_heat_period_mins: Option<u32>,
@@ -824,6 +830,7 @@ fn run(cli: Cli) -> Res {
             ping_ms,
             peer_timeout_ms,
             auto_policy_secs,
+            auto_repack_secs,
             file_heat_period_mins,
             file_heat_loss_pct,
         }) => {
@@ -843,6 +850,9 @@ fn run(cli: Cli) -> Res {
                 if let Some(v) = auto_policy_secs {
                     c.params.auto_policy_secs = v;
                 }
+                if let Some(v) = auto_repack_secs {
+                    c.params.auto_repack_secs = v;
+                }
                 if let Some(v) = file_heat_period_mins {
                     c.params.file_heat_period_mins = v;
                 }
@@ -854,12 +864,13 @@ fn run(cli: Cli) -> Res {
             })?;
             let p = &c.params;
             println!(
-                "lease_ms {} failure_ms {} ping_ms {} peer_timeout_ms {} auto_policy_secs {} file_heat_period_mins {} file_heat_loss_pct {}, epoch {}",
+                "lease_ms {} failure_ms {} ping_ms {} peer_timeout_ms {} auto_policy_secs {} auto_repack_secs {} file_heat_period_mins {} file_heat_loss_pct {}, epoch {}",
                 p.lease_ms,
                 p.failure_ms,
                 p.ping_ms,
                 p.peer_timeout_ms,
                 p.auto_policy_secs,
+                p.auto_repack_secs,
                 p.file_heat_period_mins,
                 p.file_heat_loss_pct,
                 c.cluster.epoch
@@ -1477,24 +1488,65 @@ fn run(cli: Cli) -> Res {
             dir,
             dry_run,
             workers,
+            no_wait,
         }) => {
-            let (mount_root, f) = fs_of(&api, &dir)?;
-            if f.name != fs {
-                return Err(
-                    format!("{} is on file system {}, not {fs}", dir.display(), f.name).into(),
-                );
+            if let Some(dir) = dir {
+                let (mount_root, f) = fs_of(&api, &dir)?;
+                if f.name != fs {
+                    return Err(format!(
+                        "{} is on file system {}, not {fs}",
+                        dir.display(),
+                        f.name
+                    )
+                    .into());
+                }
+                if !dry_run
+                    && let Ok(st) = api.status()
+                    && let Ok(c) = api.require()
+                    && let Some(coord) = c.policy_coordinator(&fs)
+                    && st.node != 0
+                    && st.node != coord
+                {
+                    let cname = c
+                        .nodes
+                        .iter()
+                        .find(|n| n.id == coord)
+                        .map_or("coordinator", |n| n.name.as_str());
+                    eprintln!(
+                        "note: running locally on node {}; omit <dir> ('tess policy run {fs}') to dispatch to coordinator {cname}",
+                        st.node
+                    );
+                }
+                let canon_root = std::fs::canonicalize(&mount_root)?;
+                let canon_dir = std::fs::canonicalize(&dir)?;
+                tesserad::policy_run::run_policy(&tesserad::policy_run::RunOptions {
+                    fs: &f,
+                    mount_root: &canon_root,
+                    dir: &canon_dir,
+                    dry_run,
+                    threshold_only: false,
+                    workers: workers.unwrap_or_else(tesserad::policy_run::default_workers),
+                    verbose: true,
+                    cancel: None,
+                })?;
+            } else {
+                if dry_run {
+                    return Err("--dry-run requires a local mount <dir>".into());
+                }
+                let c = api.require()?;
+                if !c.filesystems.iter().any(|f| f.name == fs) {
+                    return Err("no such file system".into());
+                }
+                if c.policy_coordinator(&fs).is_none() {
+                    return Err(format!("{fs} is not mounted read-write on any active node").into());
+                }
+                let arg = u32::try_from(workers.unwrap_or(0).min(16)).unwrap_or(0);
+                let id = job_submit(&api, &fs, tess_proto::ctl::job_kind::POLICY, arg)?;
+                println!("job {id}");
+                if !no_wait {
+                    job_wait(&api, id)?;
+                }
             }
-            let canon_root = std::fs::canonicalize(&mount_root)?;
-            let canon_dir = std::fs::canonicalize(&dir)?;
-            tesserad::policy_run::run_policy(&tesserad::policy_run::RunOptions {
-                fs: &f,
-                mount_root: &canon_root,
-                dir: &canon_dir,
-                dry_run,
-                threshold_only: false,
-                workers,
-                verbose: true,
-            })?;
         }
         Cmd::Quota(q) => {
             let (fs, op, kind, id, limits) = match q {
@@ -2445,6 +2497,7 @@ fn job_kind_name(k: u8) -> &'static str {
         tess_proto::ctl::job_kind::REPLICATE => "replicate",
         tess_proto::ctl::job_kind::REPAIR => "repair",
         tess_proto::ctl::job_kind::REPLICATE_META => "replicate-meta",
+        tess_proto::ctl::job_kind::POLICY => "policy",
         _ => "?",
     }
 }

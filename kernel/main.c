@@ -6,10 +6,12 @@
  */
 #include <linux/bug.h>
 #include <linux/delay.h>
+#include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/log2.h>
 #include <linux/module.h>
 #include <linux/random.h>
+#include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 
@@ -195,6 +197,9 @@ MODULE_PARM_DESC(job_workers, "files a block copy job moves at once on this node
 static unsigned int job_mibps;
 module_param(job_mibps, uint, S_IRUGO | S_IWUSR);
 MODULE_PARM_DESC(job_mibps, "cap on this node's block copy job I/O, MiB/s (0: none)");
+static bool job_qos = true;
+module_param(job_qos, bool, S_IRUGO | S_IWUSR);
+MODULE_PARM_DESC(job_qos, "scale job I/O and scans back while foreground VFS ops are active");
 static unsigned int tcp_conns = 4;
 module_param(tcp_conns, uint, S_IRUGO | S_IWUSR);
 MODULE_PARM_DESC(tcp_conns, "TCP connections per peer pair (1-16)");
@@ -203,26 +208,49 @@ static DEFINE_SPINLOCK(job_tb_lock);
 static u64 job_tb_next;		/* ktime_get_ns when the cap has room again */
 
 /*
- * Wait until a job's I/O of `bytes` fits under job_mibps: each I/O
- * reserves its time at the cap, after the ones before it.
+ * Pace a job's completed I/O of `bytes` (started at `start_ns`) to job_mibps,
+ * called with no VFS or mount locks held so foreground operations and token
+ * revokes never wait behind the sleep. Killable so Ctrl+C / SIGTERM / SIGKILL
+ * stops a migration at the current batch boundary.
  */
-void tess_job_throttle(size_t bytes)
+/* Whether foreground VFS operations ran on this node within the last 250 ms. */
+bool tess_fg_active(void)
+{
+	return READ_ONCE(job_qos) &&
+	       time_before_eq(jiffies, READ_ONCE(tm.fg_last_jiffies) + HZ / 4);
+}
+
+int tess_job_throttle(size_t bytes, u64 start_ns)
 {
 	unsigned int r = READ_ONCE(job_mibps);
-	u64 now, at, cost;
+	u64 now, base, end, cost, wait_ns;
 
+	if (fatal_signal_pending(current))
+		return -EINTR;
+	if (!bytes)
+		return 0;
+	if (tess_fg_active())
+		r = r ? max(r / 4U, 4U) : 64U;
 	if (!r)
-		return;
+		return 0;
 	cost = div64_u64((u64)bytes * NSEC_PER_SEC, (u64)r << 20);
 	spin_lock(&job_tb_lock);
 	now = ktime_get_ns();
-	if (job_tb_next < now)
-		job_tb_next = now;
-	at = job_tb_next;
-	job_tb_next += cost;
+	base = max(job_tb_next, start_ns);
+	end = base + cost < now ? now : base + cost;
+	job_tb_next = end;
 	spin_unlock(&job_tb_lock);
-	if (at > now)
-		fsleep(div_u64(at - now, NSEC_PER_USEC));
+	if (end > now) {
+		wait_ns = end - now;
+		if (wait_ns >= TICK_NSEC) {
+			if (schedule_timeout_killable(nsecs_to_jiffies(wait_ns)) &&
+			    fatal_signal_pending(current))
+				return -EINTR;
+		} else {
+			fsleep(div_u64(wait_ns, NSEC_PER_USEC));
+		}
+	}
+	return fatal_signal_pending(current) ? -EINTR : 0;
 }
 
 struct tess_pwork {
@@ -629,6 +657,7 @@ static int __init tessera_init(void)
 	init_waitqueue_head(&tm.lease_wq);
 	INIT_DELAYED_WORK(&tm.tick, tess_tick);
 	tess_tcp_init();
+	tm.fg_last_jiffies = jiffies - HZ;
 	get_random_bytes(boot_id, sizeof(boot_id));
 	tm.node = tess_node_new(boot_id);
 	if (!tm.node)

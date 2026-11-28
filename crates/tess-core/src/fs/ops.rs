@@ -2569,7 +2569,7 @@ impl Fs {
         let sub_kb = (self.geo.as_ref().ok_or(FsError::Stale)?.sub_size() / 1024).max(1);
         let (pmins, loss) = (self.heat_period_mins, self.heat_loss_pct);
         self.run(|c| {
-            let fsets = c.filesets()?;
+            let mut fsets: Option<Vec<tess_format::systab::FilesetEntry>> = None;
             let mut out = Vec::new();
             let mut visited = 0usize;
             for r in first_r..end_r {
@@ -2586,7 +2586,11 @@ impl Fs {
                         let fname = if d.fileset == 0 {
                             b"root".to_vec()
                         } else {
-                            fsets.iter().find(|e| e.id == d.fileset).map_or_else(
+                            let fs_list = match &fsets {
+                                Some(v) => v,
+                                None => fsets.insert(c.filesets()?),
+                            };
+                            fs_list.iter().find(|e| e.id == d.fileset).map_or_else(
                                 || b"root".to_vec(),
                                 |e| e.name.iter().copied().take_while(|b| *b != 0).collect(),
                             )
@@ -2729,6 +2733,17 @@ impl Fs {
                     d.fast_tier_blocks,
                     &mut out,
                 )?;
+            }
+            if first == 0
+                && win_next.is_none()
+                && let MoveSel::Pool(pool) = sel
+                && out.is_empty()
+            {
+                let mut d2 = c.inode(ino)?;
+                if d2.pool != pool {
+                    d2.pool = pool;
+                    c.put_inode(ino, &d2)?;
+                }
             }
             Ok((out, win_next))
         })

@@ -825,9 +825,9 @@ static int tess_pool_cmd(struct sk_buff *skb, struct genl_info *info)
 		if (!err) {
 			err = tess_meta_begin(s, TESS_MODE_RO);
 			if (!err) {
-				err = TESS_RUN(s, tess_fs_pool_of(s->fs,
-								  inode->i_ino,
-								  &pool));
+				err = TESS_RUN_RD(s, tess_fs_pool_of(s->fs,
+								     inode->i_ino,
+								     &pool));
 				tess_meta_end(s);
 			}
 		}
@@ -854,13 +854,15 @@ static int tess_pool_cmd(struct sk_buff *skb, struct genl_info *info)
 	if (q.op == TESS_POOL_STAT)
 		pool = q.pool;
 	else
-		err = TESS_RUN(s, tess_fs_file_tier_info(s->fs, inode->i_ino,
-							 tess_now().sec, &pool,
-							 &copies, &fast_blocks,
-							 &ill_placed, &heat));
+		err = TESS_RUN_RD(s, tess_fs_file_tier_info(s->fs, inode->i_ino,
+							    tess_now().sec,
+							    &pool, &copies,
+							    &fast_blocks,
+							    &ill_placed,
+							    &heat));
 	if (!err)
-		err = TESS_RUN(s, tess_fs_pool_stats(s->fs, pool, &blocks,
-						     &free_b));
+		err = TESS_RUN_RD(s, tess_fs_pool_stats(s->fs, pool, &blocks,
+							&free_b));
 	tess_meta_end(s);
 	if (err)
 		goto put;
@@ -936,11 +938,15 @@ static int tess_iscan_cmd(struct sk_buff *skb, struct genl_info *info)
 		err = tess_meta_begin(s, TESS_MODE_RO);
 		if (err)
 			goto put;
-		err = TESS_RUN(s, tess_fs_iscan_step(s->fs, it,
-						     tess_now().sec));
+		err = TESS_RUN_RD(s, tess_fs_iscan_step(s->fs, it,
+							tess_now().sec));
 		tess_meta_end(s);
 		if (err)
 			goto put;
+		if (!tess_iscan_full(it) && tess_fg_active()) {
+			usleep_range(500, 1000);
+			break;
+		}
 		cond_resched();
 	}
 	n = tess_iscan_finish(it, buf, TESS_STATUS_MAX);

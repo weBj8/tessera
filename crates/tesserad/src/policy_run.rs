@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::DirEntryExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tess_core::policy::{Action, Attrs, Expr, GroupMember, Policy, Rule};
 use tess_proto::ctl::{IscanEntry, IscanReq, PoolReply, PoolReq, pool_op};
@@ -29,10 +29,12 @@ pub struct RunOptions<'a> {
     pub dry_run: bool,
     /// Only run `MIGRATE` rules gated by `THRESHOLD(hi, lo)` (background daemon).
     pub threshold_only: bool,
-    /// Concurrent migration workers (`1..=16`, default 4).
+    /// Concurrent migration workers (`1..=16`; `0` uses [`default_workers`]).
     pub workers: usize,
     /// Print GPFS-style `LIST` / `DELETE` / `MIGRATE` lines to stdout.
     pub verbose: bool,
+    /// Optional cooperative cancellation flag (`tess job cancel`).
+    pub cancel: Option<&'a AtomicBool>,
 }
 
 /// Outcome of a policy pass.
@@ -232,10 +234,25 @@ fn precheck_watermarks(
 
 /// Walk `dir` via `getdents64` (`DirEntry::ino()` + `DirEntry::file_type()`,
 /// zero per-file `stat` or `POOL GET` calls) to map `ino -> PathBuf`.
-fn walk_dir_paths(dir: &Path) -> Result<BTreeMap<u64, PathBuf>, BoxErr> {
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+fn walk_dir_paths(
+    dir: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<BTreeMap<u64, PathBuf>, BoxErr> {
     let mut map = BTreeMap::new();
     let mut stack = vec![dir.to_path_buf()];
+    let mut dirs = 0usize;
     while let Some(d) = stack.pop() {
+        if is_cancelled(cancel) {
+            break;
+        }
+        dirs += 1;
+        if dirs.is_multiple_of(64) {
+            std::thread::yield_now();
+        }
         let rd = match std::fs::read_dir(&d) {
             Ok(r) => r,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -275,11 +292,18 @@ fn walk_dir_paths(dir: &Path) -> Result<BTreeMap<u64, PathBuf>, BoxErr> {
 }
 
 /// Scan all allocated regular files via batched `ISCAN` calls.
-fn scan_inodes(m: &Module, mount_root: &Path) -> Result<Vec<IscanEntry>, BoxErr> {
+fn scan_inodes(
+    m: &Module,
+    mount_root: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<IscanEntry>, BoxErr> {
     let root_bytes = Bytes(mount_root.as_os_str().as_encoded_bytes().to_vec());
     let mut out = Vec::new();
     let mut from_ino = 0u64;
     loop {
+        if is_cancelled(cancel) {
+            break;
+        }
         let rep = m.iscan(&IscanReq {
             path: root_bytes.clone(),
             from_ino,
@@ -411,7 +435,12 @@ fn execute_migrations(
         return Ok((ops.len() as u64, 0));
     }
 
-    let n_workers = opts.workers.clamp(1, 16).min(ops.len());
+    let base_workers = if opts.workers == 0 {
+        default_workers()
+    } else {
+        opts.workers
+    };
+    let n_workers = base_workers.clamp(1, 16).min(ops.len());
     let root_bytes = Bytes(opts.mount_root.as_os_str().as_encoded_bytes().to_vec());
     let cursor = AtomicUsize::new(0);
     let moved_files = AtomicUsize::new(0);
@@ -437,6 +466,9 @@ fn execute_migrations(
                     let i = cursor.fetch_add(1, Ordering::Relaxed);
                     let Some(op) = ops.get(i) else { break };
                     let Some(c) = cands.get(op.idx) else { continue };
+                    if is_cancelled(opts.cancel) {
+                        break;
+                    }
                     if first_err.lock().map_or(true, |g| g.is_some()) {
                         break;
                     }
@@ -489,6 +521,18 @@ fn execute_migrations(
         moved_files.load(Ordering::Relaxed) as u64,
         moved_blocks.load(Ordering::Relaxed),
     ))
+}
+
+fn parse_default_workers(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .map_or(4, |n| n.clamp(1, 16))
+}
+
+/// Default policy migration worker count from `/sys/module/tessera/parameters/job_workers`
+/// (GPFS `pitWorkerThreadsPerNode`), clamped to `1..=16`, falling back to `4`.
+pub fn default_workers() -> usize {
+    let raw = std::fs::read_to_string("/sys/module/tessera/parameters/job_workers").ok();
+    parse_default_workers(raw.as_deref())
 }
 
 /// Run the policy of `opts.fs` on `opts.dir`.
@@ -544,12 +588,18 @@ pub fn run_policy(opts: &RunOptions<'_>) -> Result<RunSummary, BoxErr> {
             }));
 
     let path_map = if need_paths {
-        Some(walk_dir_paths(opts.dir)?)
+        Some(walk_dir_paths(opts.dir, opts.cancel)?)
     } else {
         None
     };
+    if is_cancelled(opts.cancel) {
+        return Ok(RunSummary::default());
+    }
 
-    let raw_entries = scan_inodes(&m, opts.mount_root)?;
+    let raw_entries = scan_inodes(&m, opts.mount_root, opts.cancel)?;
+    if is_cancelled(opts.cancel) {
+        return Ok(RunSummary::default());
+    }
     let mut cands: Vec<Candidate> = Vec::with_capacity(raw_entries.len());
     for entry in raw_entries {
         if let Some(pm) = &path_map {
@@ -643,6 +693,9 @@ pub fn run_policy(opts: &RunOptions<'_>) -> Result<RunSummary, BoxErr> {
                 }
                 let allowed = resolve_pools(opts.fs, &pol, from.as_deref())?;
                 for (i, c) in cands.iter().enumerate() {
+                    if is_cancelled(opts.cancel) {
+                        return Ok(summary);
+                    }
                     if done.contains(&i) || !allowed.contains(&c.entry.pool) || !matches_rule(c, r)
                     {
                         continue;
@@ -894,5 +947,16 @@ mod tests {
         assert_eq!(pro.len(), 1);
         assert_eq!((dem[0].idx, dem[0].to_pool_id), (0, 2));
         assert_eq!((pro[0].idx, pro[0].to_pool_id), (2, 1));
+    }
+
+    #[test]
+    fn default_workers_parsing_clamps_and_falls_back() {
+        assert_eq!(parse_default_workers(None), 4);
+        assert_eq!(parse_default_workers(Some("")), 4);
+        assert_eq!(parse_default_workers(Some("bad\n")), 4);
+        assert_eq!(parse_default_workers(Some("0\n")), 1);
+        assert_eq!(parse_default_workers(Some("1\n")), 1);
+        assert_eq!(parse_default_workers(Some("2\n")), 2);
+        assert_eq!(parse_default_workers(Some("64\n")), 16);
     }
 }

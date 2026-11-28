@@ -7094,3 +7094,71 @@ fn activate_fileset_links_finishes_with_more_inomaps_than_cache() {
     let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(rep.clean(), "{:?}", rep.problems);
 }
+
+#[test]
+fn iscan_lazy_filesets_and_empty_batch_pool_switch() {
+    let mut d = Disks::new(&[64 * MB, 64 * MB]);
+    let id = d.mkfs_pools(1, &[0, 1], 1);
+    let mut fs = d.mount(id, 0);
+
+    // 1. Root-only files: `iscan_step` resolves `"root"` without needing non-zero filesets,
+    //    and once a fileset exists it resolves both `"root"` and named filesets accurately.
+    let root_f = create(&mut fs, &mut d, ROOT, "empty.bin", mode::S_IFREG | 0o644).unwrap();
+    assert_eq!(drive(&mut fs, &mut d, |x| x.pool_of(root_f)).unwrap(), 1);
+    let (rows0, _, _) = drive(&mut fs, &mut d, |x| x.iscan_step(0, 16, 100)).unwrap();
+    let r0 = rows0.iter().find(|r| r.ino == root_f).unwrap();
+    assert_eq!(r0.fileset.0, b"root");
+
+    let fdir = create(&mut fs, &mut d, ROOT, "gp_dir", mode::S_IFDIR | 0o755).unwrap();
+    drive(&mut fs, &mut d, |x| {
+        x.fileset_create_in(b"gp_1001", fdir, true, now())
+    })
+    .unwrap();
+    let fset_f = create(&mut fs, &mut d, fdir, "archive.zip", mode::S_IFREG | 0o644).unwrap();
+    let mut all_rows = Vec::new();
+    let mut cur = 0;
+    loop {
+        let (rows, next, done) = drive(&mut fs, &mut d, |x| x.iscan_step(cur, 16, 100)).unwrap();
+        all_rows.extend(rows);
+        if done {
+            break;
+        }
+        cur = next;
+    }
+    assert_eq!(
+        all_rows.iter().find(|r| r.ino == root_f).unwrap().fileset.0,
+        b"root"
+    );
+    assert_eq!(
+        all_rows.iter().find(|r| r.ino == fset_f).unwrap().fileset.0,
+        b"gp_1001"
+    );
+
+    // 2. Empty/sparse file migrated to pool 0 updates `d.pool` on batch 0 even with `out.is_empty()`,
+    //    while migrating to a pool with no disks (`2`) still fails without corrupting `d.pool`.
+    assert!(drive(&mut fs, &mut d, |x| x.migrate_alloc(root_f, 0, 16, 2)).is_err());
+    assert_eq!(drive(&mut fs, &mut d, |x| x.pool_of(root_f)).unwrap(), 1);
+
+    let (moved, next) = drive(&mut fs, &mut d, |x| x.migrate_alloc(root_f, 0, 16, 0)).unwrap();
+    assert!(moved.is_empty());
+    assert!(next.is_none());
+    assert_eq!(drive(&mut fs, &mut d, |x| x.pool_of(root_f)).unwrap(), 0);
+
+    // 3. A sparse file whose only mapped block sits beyond window 0 (`logical >= 2048`)
+    //    must NOT flip `d.pool` during window 0 while `win_next.is_some()`.
+    drive(&mut fs, &mut d, |x| x.map(fset_f, 3000, true)).unwrap();
+    assert_eq!(drive(&mut fs, &mut d, |x| x.pool_of(fset_f)).unwrap(), 1);
+    let (m0, next0) = drive(&mut fs, &mut d, |x| x.migrate_alloc(fset_f, 0, 16, 0)).unwrap();
+    assert!(m0.is_empty());
+    let next_blk = next0.expect("second window remains");
+    assert!((2048..=3000).contains(&next_blk), "next_blk={next_blk}");
+    assert_eq!(drive(&mut fs, &mut d, |x| x.pool_of(fset_f)).unwrap(), 1);
+    let (m1, next1) = drive(&mut fs, &mut d, |x| {
+        x.migrate_alloc(fset_f, next_blk, 16, 0)
+    })
+    .unwrap();
+    assert_eq!(m1.len(), 1);
+    assert!(next1.is_none());
+    drive(&mut fs, &mut d, |x| x.migrate_switch(fset_f, 0, &m1)).unwrap();
+    assert_eq!(drive(&mut fs, &mut d, |x| x.pool_of(fset_f)).unwrap(), 0);
+}

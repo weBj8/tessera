@@ -980,7 +980,7 @@ dependencies = [
 
 [[package]]
 name = "tess-cli"
-version = "1.4.3"
+version = "1.4.4"
 dependencies = [
  "clap",
  "tess-core",
@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "tess-core"
-version = "1.4.3"
+version = "1.4.4"
 dependencies = [
  "tess-format",
  "tess-proto",
@@ -999,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "tess-format"
-version = "1.4.3"
+version = "1.4.4"
 dependencies = [
  "arbitrary",
  "proptest",
@@ -1008,7 +1008,7 @@ dependencies = [
 
 [[package]]
 name = "tess-kabi"
-version = "1.4.3"
+version = "1.4.4"
 dependencies = [
  "tess-core",
  "tess-format",
@@ -1017,7 +1017,7 @@ dependencies = [
 
 [[package]]
 name = "tess-proto"
-version = "1.4.3"
+version = "1.4.4"
 dependencies = [
  "arbitrary",
  "proptest",
@@ -1028,7 +1028,7 @@ dependencies = [
 
 [[package]]
 name = "tess-raft"
-version = "1.4.3"
+version = "1.4.4"
 dependencies = [
  "tess-proto",
  "tess-wire-derive",
@@ -1036,7 +1036,7 @@ dependencies = [
 
 [[package]]
 name = "tess-s3"
-version = "1.4.3"
+version = "1.4.4"
 dependencies = [
  "crc32fast",
  "crc64fast-nvme",
@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "tess-s3d"
-version = "1.4.3"
+version = "1.4.4"
 dependencies = [
  "bytes",
  "clap",
@@ -1067,7 +1067,7 @@ dependencies = [
 
 [[package]]
 name = "tess-tools"
-version = "1.4.3"
+version = "1.4.4"
 dependencies = [
  "clap",
  "tess-core",
@@ -1076,7 +1076,7 @@ dependencies = [
 
 [[package]]
 name = "tess-wire-derive"
-version = "1.4.3"
+version = "1.4.4"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1085,7 +1085,7 @@ dependencies = [
 
 [[package]]
 name = "tesserad"
-version = "1.4.3"
+version = "1.4.4"
 dependencies = [
  "clap",
  "neli",

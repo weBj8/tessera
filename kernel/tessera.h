@@ -88,6 +88,8 @@ struct tess_module {
 	/* Bumped (release) after every MOUNT_PREPARE is installed: member
 	 * states cached under an older value are looked up again. */
 	atomic_t prep_gen;
+	/* Jiffies of the last foreground VFS operation on this node (§18.2). */
+	unsigned long fg_last_jiffies;
 };
 
 /* Report NSD `nsd_id` failing (a device error on it). */
@@ -919,7 +921,15 @@ int tess_parallel(struct workqueue_struct *wq, int n,
 /* Block copy jobs (§18.2, module parameters): files moved at once per
  * node, and the node's cap on their I/O in MiB/s (0: none). */
 extern unsigned int tess_job_workers;
-void tess_job_throttle(size_t bytes);
+int tess_job_throttle(size_t bytes, u64 start_ns);
+bool tess_fg_active(void);
+static inline void tess_fg_touch(void)
+{
+	unsigned long j = jiffies;
+
+	if (unlikely(READ_ONCE(tm.fg_last_jiffies) != j))
+		WRITE_ONCE(tm.fg_last_jiffies, j);
+}
 /* tess_drain, its leading reads without s->lock: 1 if one was stale. */
 int tess_drain_reads(struct tess_sb *s);
 /* Run a commit's I/O without the mount lock (it takes it only to report

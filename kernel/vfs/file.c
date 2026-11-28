@@ -22,6 +22,7 @@
 #include <linux/mm.h>
 #include <linux/pagemap.h>
 #include <linux/sched/mm.h>
+#include <linux/sched/signal.h>
 #include <linux/folio_batch.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -2263,6 +2264,7 @@ static ssize_t tess_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	struct inode *inode = file_inode(iocb->ki_filp);
 	u64 start, end;
 	ssize_t ret;
+	tess_fg_touch();
 
 	/* The bytes read (§9.2): others may write elsewhere meanwhile. */
 	range_of(inode, iocb->ki_pos, iov_iter_count(to), &start, &end);
@@ -2370,6 +2372,7 @@ static ssize_t tess_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	struct inode *inode = file_inode(iocb->ki_filp);
 	u64 start = 0, end = U64_MAX;
 	ssize_t ret;
+	tess_fg_touch();
 
 	/* The bytes written (§9.2); an append, from wherever the end is
 	 * by then: all of them. */
@@ -2775,6 +2778,7 @@ int tess_fsync(struct file *file, loff_t start, loff_t end,
 	s64 fseq, prev;
 	u32 meta;
 	int err = 0;
+	tess_fg_touch();
 
 	/* Small pieces first: logged, durable with the commit below (or an
 	 * earlier one), written home behind the fsync (§8.6). */
@@ -3325,7 +3329,8 @@ static bool move_follows(const struct tess_migrate *a,
  * repair reads another copy of the block), then its writes.
  */
 static int move_copy(struct tess_sb *s, struct inode *inode,
-		     const struct tess_migrate *v, u32 n, u8 *buf)
+		     const struct tess_migrate *v, u32 n, u8 *buf,
+		     size_t *copied, u64 *start_ns)
 {
 	struct tess_move_batch *b;
 	u64 bs = s->block_size;
@@ -3333,6 +3338,8 @@ static int move_copy(struct tess_sb *s, struct inode *inode,
 	size_t bytes = 0;
 	int err;
 
+	*copied = 0;
+	*start_ns = ktime_get_ns();
 	b = kvzalloc(sizeof(*b), GFP_KERNEL);
 	if (!b)
 		return -ENOMEM;
@@ -3369,13 +3376,14 @@ static int move_copy(struct tess_sb *s, struct inode *inode,
 		if (j == nd)
 			disks[nd++] = v[i].to_disk;
 	}
-	tess_job_throttle(bytes);
 	err = tess_rw_many(s, b->rd, nr);
 	if (!err)
 		err = tess_rw_many(s, b->wr, nr);
 	/* The copies are durable before anything points at them. */
 	for (j = 0; !err && j < nd; j++)
 		err = tess_disk_flush(s, disks[j]);
+	if (!err)
+		*copied = bytes;
 	kvfree(b);
 	return err;
 }
@@ -3437,6 +3445,9 @@ static int tess_move_compact_inline(struct tess_sb *s, struct inode *inode,
  * range token in XW with its dirty pages written back, blocks are copied
  * in batches, made durable, then switched over in the block map.
  */
+/* Logical blocks scanned per move_alloc window (matches Fs::move_alloc). */
+#define TESS_MOVE_WIN 2048ULL
+
 int tess_move(struct inode *inode, u32 kind, u32 arg, u64 *moved)
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
@@ -3445,7 +3456,7 @@ int tess_move(struct inode *inode, u32 kind, u32 arg, u64 *moved)
 	void *buf;
 	bool more = true;
 	u32 n;
-	int err;
+	int err = 0;
 
 	if (!S_ISREG(inode->i_mode))
 		return -EINVAL;
@@ -3455,45 +3466,88 @@ int tess_move(struct inode *inode, u32 kind, u32 arg, u64 *moved)
 		err = -ENOMEM;
 		goto free;
 	}
-	err = range_get(inode, TESS_MODE_XW);
-	if (err)
-		goto free;
-	inode_lock(inode);
-	inode_dio_wait(inode);
-	filemap_invalidate_lock(inode->i_mapping);
-	err = filemap_write_and_wait(inode->i_mapping);
-	if (!err && (kind == TESS_JOB_RESTRIPE || kind == TESS_JOB_MIGRATE)) {
+	if ((kind == TESS_JOB_RESTRIPE || kind == TESS_JOB_MIGRATE) &&
+	    i_size_read(inode) <= TESS_INLINE_MAX) {
 		bool inline_done = false;
 
-		err = tess_move_compact_inline(s, inode, buf, moved,
-					       &inline_done);
-		if (inline_done)
-			more = false;
+		err = range_get(inode, TESS_MODE_XW);
+		if (err)
+			goto free;
+		inode_lock(inode);
+		inode_dio_wait(inode);
+		filemap_invalidate_lock(inode->i_mapping);
+		err = filemap_write_and_wait(inode->i_mapping);
+		if (!err)
+			err = tess_move_compact_inline(s, inode, buf, moved,
+						       &inline_done);
+		filemap_invalidate_unlock(inode->i_mapping);
+		inode_unlock(inode);
+		tess_tok_put(s, TESS_KEY_RANGE, inode->i_ino);
+		if (err || inline_done)
+			goto done;
 	}
 	while (!err && more) {
-		err = tess_meta_begin(s, TESS_MODE_XW);
-		if (err)
+		u64 max_blk = div64_u64(U64_MAX, bs);
+		u64 rstart, rend, start_ns = 0;
+		size_t copied = 0;
+		loff_t lo, hi;
+
+		if (fatal_signal_pending(current)) {
+			err = -EINTR;
 			break;
-		err = TESS_RUN(s, tess_fs_move_alloc(s->fs, inode->i_ino, first,
-						     kind, arg, v,
-						     TESS_MIGRATE_BATCH, &n,
-						     &next, &more));
-		tess_meta_end(s);
-		if (err)
-			break;
-		if (n) {
-			err = move_copy(s, inode, v, n, buf);
-			if (err)
-				break;
-			err = tess_meta_begin(s, TESS_MODE_XW);
-			if (err)
-				break;
-			err = TESS_RUN(s, tess_fs_move_switch(s->fs,
-							      inode->i_ino,
-							      kind, arg, v, n));
-			tess_meta_end(s);
-			*moved += n;
 		}
+		if (first > max_blk)
+			break;
+		rstart = first * bs;
+		rend = first + TESS_MOVE_WIN > max_blk ?
+			U64_MAX : (first + TESS_MOVE_WIN) * bs;
+		err = range_get_bytes(inode, TESS_MODE_XW, rstart, rend);
+		if (err)
+			break;
+		inode_lock(inode);
+		inode_dio_wait(inode);
+		filemap_invalidate_lock(inode->i_mapping);
+		lo = min_t(u64, rstart, LLONG_MAX);
+		hi = min_t(u64, rend, LLONG_MAX) - 1;
+		if (lo <= hi)
+			err = filemap_write_and_wait_range(inode->i_mapping,
+							   lo, hi);
+		if (!err) {
+			err = tess_meta_begin(s, TESS_MODE_XW);
+			if (!err) {
+				err = TESS_RUN(s, tess_fs_move_alloc(s->fs,
+								     inode->i_ino,
+								     first,
+								     kind, arg, v,
+								     TESS_MIGRATE_BATCH,
+								     &n, &next,
+								     &more));
+				tess_meta_end(s);
+			}
+		}
+		if (!err && n) {
+			err = move_copy(s, inode, v, n, buf, &copied,
+					&start_ns);
+			if (!err) {
+				err = tess_meta_begin(s, TESS_MODE_XW);
+				if (!err) {
+					err = TESS_RUN(s, tess_fs_move_switch(
+							      s->fs,
+							      inode->i_ino,
+							      kind == TESS_JOB_MIGRATE && more ?
+								      TESS_JOB_RESTRIPE : kind,
+							      arg, v, n));
+					tess_meta_end(s);
+				}
+			}
+			if (!err)
+				*moved += n;
+		}
+		filemap_invalidate_unlock(inode->i_mapping);
+		inode_unlock(inode);
+		range_put_bytes(inode, TESS_MODE_XW, rstart, rend);
+		if (!err && copied)
+			err = tess_job_throttle(copied, start_ns);
 		first = next;
 		cond_resched();
 	}
@@ -3507,11 +3561,9 @@ int tess_move(struct inode *inode, u32 kind, u32 arg, u64 *moved)
 			tess_meta_end(s);
 		}
 	}
+done:
 	if (!err)
 		err = tess_refresh(inode);
-	filemap_invalidate_unlock(inode->i_mapping);
-	inode_unlock(inode);
-	tess_tok_put(s, TESS_KEY_RANGE, inode->i_ino);
 free:
 	kvfree(buf);
 	kfree(v);

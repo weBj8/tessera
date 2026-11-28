@@ -613,6 +613,9 @@ pub mod job_kind {
     /// Give every metadata block the file system's metadata copies
     /// (`tess fs set-copies --meta`, GPFS `mmchfs -m` + `mmrestripefs -R`).
     pub const REPLICATE_META: u8 = 5;
+    /// Evaluate and execute the file system's storage policy on its
+    /// policy coordinator (`tess policy run <fs>`, §17.3, §18.2).
+    pub const POLICY: u8 = 6;
 }
 
 /// One chunk of a parallel admin job (`JOB_STEP`, §18.2): process the

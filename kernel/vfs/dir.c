@@ -297,6 +297,7 @@ static u32 dir_route(struct tess_sb *s, u64 dir, u32 mode)
 
 u32 tess_dir_gate(struct tess_sb *s, struct inode *dir, u32 mode)
 {
+	tess_fg_touch();
 	return dir_route(s, dir->i_ino, mode);
 }
 

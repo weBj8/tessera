@@ -329,8 +329,11 @@ fn mounted_rw_paths() -> Vec<(String, std::path::PathBuf)> {
 /// Automatic watermark policy loop (§17.3): runs on the lowest-id active node
 /// mounting each file system read-write, checking `THRESHOLD(hi, lo)` watermarks
 /// every `params.auto_policy_secs` seconds (and waking early on `NoSpace`).
-fn auto_policy_loop(w: Watch, _socket: std::path::PathBuf) {
+fn auto_policy_loop(w: Watch, socket: std::path::PathBuf) {
+    let client = crate::api::Client::new(socket).retry_for(Duration::from_secs(5));
     let mut last_run: std::collections::BTreeMap<String, Instant> =
+        std::collections::BTreeMap::new();
+    let mut last_repack: std::collections::BTreeMap<String, Instant> =
         std::collections::BTreeMap::new();
     let mut last_wake: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     loop {
@@ -346,10 +349,9 @@ fn auto_policy_loop(w: Watch, _socket: std::path::PathBuf) {
             (g.me, g.cfg.clone())
         };
         let Some(cfg) = cfg else { continue };
-        if me == 0 || cfg.params.auto_policy_secs == 0 {
+        if me == 0 || (cfg.params.auto_policy_secs == 0 && cfg.params.auto_repack_secs == 0) {
             continue;
         }
-        let interval = Duration::from_secs(cfg.params.auto_policy_secs);
         for (fs_name, mount_dir) in mounted_rw_paths() {
             let Some(f) = cfg.filesystems.iter().find(|f| f.name == fs_name) else {
                 continue;
@@ -364,18 +366,30 @@ fn auto_policy_loop(w: Watch, _socket: std::path::PathBuf) {
             {
                 continue;
             }
-            // Single-instance coordinator: lowest-id online node mounting `fs_name` rw.
-            let mounted_coord = cfg
-                .nodes
-                .iter()
-                .filter(|n| !n.down && n.mounted.contains(&fs_name))
-                .map(|n| n.id)
-                .min();
-            let coord =
-                mounted_coord.or_else(|| cfg.nodes.iter().filter(|n| !n.down).map(|n| n.id).min());
-            if coord != Some(me) {
+            if cfg.policy_coordinator(&fs_name) != Some(me) {
                 continue;
             }
+            if cfg.params.auto_repack_secs > 0 {
+                let repack_interval = Duration::from_secs(cfg.params.auto_repack_secs);
+                let prev = *last_repack
+                    .entry(fs_name.clone())
+                    .or_insert_with(Instant::now);
+                if prev.elapsed() >= repack_interval {
+                    last_repack.insert(fs_name.clone(), Instant::now());
+                    let _ = client.job(JobCmd::Submit {
+                        fs: Bytes(fs_name.clone().into_bytes()),
+                        kind: tess_proto::ctl::job_kind::POLICY,
+                        arg: 0,
+                    });
+                    continue;
+                }
+            } else {
+                last_repack.remove(&fs_name);
+            }
+            if cfg.params.auto_policy_secs == 0 {
+                continue;
+            }
+            let interval = Duration::from_secs(cfg.params.auto_policy_secs);
             let woke = f.policy_wake > last_wake.get(&fs_name).copied().unwrap_or(0);
             let since = last_run.get(&fs_name).map(Instant::elapsed);
             let due = if woke {
@@ -397,8 +411,9 @@ fn auto_policy_loop(w: Watch, _socket: std::path::PathBuf) {
                 dir: &canon,
                 dry_run: false,
                 threshold_only: true,
-                workers: 4,
+                workers: crate::policy_run::default_workers(),
                 verbose: false,
+                cancel: None,
             }) {
                 Ok(sum) if sum.migrated_files > 0 => {
                     eprintln!(
@@ -617,12 +632,18 @@ fn job_loop(w: Watch, socket: std::path::PathBuf) {
     let mut last_mounted: Option<Vec<String>> = None;
     let mut idle = Duration::from_millis(0);
     loop {
-        std::thread::sleep(idle);
-        idle = Duration::from_secs(1);
         let (me, running) = {
             let g = match w.0.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
+            };
+            let g = if idle.is_zero() {
+                g
+            } else {
+                match w.1.wait_timeout(g, idle) {
+                    Ok((g, _)) => g,
+                    Err(p) => p.into_inner().0,
+                }
             };
             let running = g.cfg.as_ref().is_some_and(|c| {
                 c.jobs
@@ -631,6 +652,7 @@ fn job_loop(w: Watch, socket: std::path::PathBuf) {
             });
             (g.me, running)
         };
+        idle = Duration::from_secs(1);
         if me == 0 {
             continue;
         }
@@ -659,13 +681,13 @@ fn job_loop(w: Watch, socket: std::path::PathBuf) {
                 })
                 .is_ok()
             {
-                last_mounted = Some(cur_mounts);
+                last_mounted = Some(cur_mounts.clone());
             }
         }
         if !running {
             continue;
         }
-        let mounted: Vec<Bytes> = mounted_fs()
+        let mounted: Vec<Bytes> = cur_mounts
             .into_iter()
             .map(|s| Bytes(s.into_bytes()))
             .collect();
@@ -687,15 +709,20 @@ fn job_loop(w: Watch, socket: std::path::PathBuf) {
             continue;
         }
         let fs_name = String::from_utf8_lossy(&fs.0).into_owned();
-        let r = crate::genl::Module::open().and_then(|m| {
-            m.job_step(&tess_proto::ctl::JobStep {
-                fs_name: fs,
-                kind,
-                arg,
-                from_ino: from,
-                to_ino: to,
-            })
-        });
+        let r: Result<tess_proto::ctl::JobStepDone, Box<dyn std::error::Error>> =
+            if kind == tess_proto::ctl::job_kind::POLICY {
+                run_policy_job(&w, id, &fs_name, arg as usize)
+            } else {
+                crate::genl::Module::open().and_then(|m| {
+                    m.job_step(&tess_proto::ctl::JobStep {
+                        fs_name: fs,
+                        kind,
+                        arg,
+                        from_ino: from,
+                        to_ino: to,
+                    })
+                })
+            };
         let cmd = match r {
             Ok(d) => JobCmd::Done {
                 id,
@@ -733,6 +760,75 @@ fn job_loop(w: Watch, socket: std::path::PathBuf) {
         }
         idle = Duration::from_millis(0);
     }
+}
+
+fn run_policy_job(
+    w: &Watch,
+    job_id: u64,
+    fs_name: &str,
+    workers: usize,
+) -> Result<tess_proto::ctl::JobStepDone, Box<dyn std::error::Error>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mount_dir = mounted_rw_paths()
+        .into_iter()
+        .find(|(n, _)| n == fs_name)
+        .map(|(_, d)| d)
+        .ok_or_else(|| format!("{fs_name} is not mounted read-write here"))?;
+    let canon = std::fs::canonicalize(&mount_dir)?;
+    let fs_cfg = {
+        let g = match w.0.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        g.cfg
+            .as_ref()
+            .and_then(|c| c.filesystems.iter().find(|f| f.name == fs_name))
+            .cloned()
+            .ok_or_else(|| format!("no file system {fs_name}"))?
+    };
+    let cancel = AtomicBool::new(false);
+    let finished = AtomicBool::new(false);
+    let sum = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !finished.load(Ordering::Relaxed) {
+                let g = match w.0.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                let g = match w.1.wait_timeout(g, Duration::from_millis(250)) {
+                    Ok((g, _)) => g,
+                    Err(p) => p.into_inner().0,
+                };
+                let still_running = g.cfg.as_ref().is_some_and(|c| {
+                    c.jobs
+                        .iter()
+                        .any(|j| j.id == job_id && j.state == crate::config::JobState::Running)
+                });
+                if !still_running {
+                    cancel.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        });
+        let res = crate::policy_run::run_policy(&crate::policy_run::RunOptions {
+            fs: &fs_cfg,
+            mount_root: &canon,
+            dir: &canon,
+            dry_run: false,
+            threshold_only: false,
+            workers,
+            verbose: false,
+            cancel: Some(&cancel),
+        });
+        finished.store(true, Ordering::Relaxed);
+        w.1.notify_all();
+        res
+    })?;
+    Ok(tess_proto::ctl::JobStepDone {
+        inodes: sum.scanned,
+        moved: sum.migrated_blocks,
+        max_ino: 1,
+    })
 }
 
 /// Push the view if the module's differs from the configuration.
@@ -1788,5 +1884,40 @@ mod tests {
             mark_unresponsive_down(&mut c, &[2], now, &done),
             vec![(2, 1)]
         );
+    }
+
+    #[test]
+    fn policy_coordinator_prefers_fsm_when_mounted() {
+        let mut c = three();
+        for n in &mut c.nodes {
+            n.mounted.push("fs1".to_string());
+        }
+        c.filesystems.push(crate::config::FsConfig {
+            name: "fs1".to_string(),
+            token_server: "tessera-2".to_string(),
+            ..Default::default()
+        });
+        // Node 2 is the FSM and mounts fs1: preferred over node 1.
+        assert_eq!(c.policy_coordinator("fs1"), Some(2));
+
+        // If node 2 unmounts fs1, fall back to lowest-id mounting node (1).
+        c.nodes[1].mounted.clear();
+        assert_eq!(c.policy_coordinator("fs1"), Some(1));
+
+        // Restore mount; if node 2 is down, fall back to node 1.
+        c.nodes[1].mounted.push("fs1".to_string());
+        c.nodes[1].down = true;
+        assert_eq!(c.policy_coordinator("fs1"), Some(1));
+
+        // Unknown token_server falls back cleanly to lowest-id mounting node.
+        c.nodes[1].down = false;
+        c.filesystems[0].token_server = "nonexistent".to_string();
+        assert_eq!(c.policy_coordinator("fs1"), Some(1));
+
+        // No node mounting fs1 rw: returns None.
+        for n in &mut c.nodes {
+            n.mounted.clear();
+        }
+        assert_eq!(c.policy_coordinator("fs1"), None);
     }
 }
