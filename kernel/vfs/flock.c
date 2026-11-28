@@ -87,6 +87,43 @@ int tess_pin_held(struct tess_sb *s, u32 kt, u64 ino, u32 mode, bool wait)
 	}
 }
 
+int tess_pin_open(struct tess_sb *s, u64 dir_ino, u64 ino, bool ro_data)
+{
+	u64 seq;
+	u32 got;
+	int r, err;
+
+	if (!ro_data)
+		return tess_pin_held(s, TESS_KEY_OPEN, ino, TESS_MODE_RO, true);
+	for (;;) {
+		if (READ_ONCE(s->expelled))
+			return -EIO;
+		tess_lock(s);
+		r = tess_fs_tok_pin(s->fs, TESS_KEY_OPEN, ino, TESS_MODE_RO);
+		tess_unlock(s);
+		if (r == TESS_TOK_PINNED)
+			return 0;
+		if (r < 0)
+			return r;
+		if (r != TESS_TOK_REVOKING) {
+			err = tess_tok_open_ro_once(s, dir_ino, ino, &got, &seq);
+			if (!err) {
+				tess_lock(s);
+				tess_fs_tok_granted(s->fs, TESS_KEY_OPEN, ino,
+						    got, seq, 0);
+				tess_unlock(s);
+				continue;
+			}
+			if (err != -EBUSY && err != -EAGAIN &&
+			    err != TESS_ERECOVERING && err != -ETIMEDOUT)
+				return err;
+		}
+		if (msleep_interruptible(FLOCK_RETRY_MS) ||
+		    fatal_signal_pending(current) || signal_pending(current))
+			return -ERESTARTSYS;
+	}
+}
+
 int tess_flock(struct file *file, int cmd, struct file_lock *fl)
 {
 	struct inode *inode = file_inode(file);

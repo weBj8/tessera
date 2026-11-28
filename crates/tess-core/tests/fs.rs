@@ -7312,3 +7312,240 @@ fn attr_no_xattr_flag_and_dscan_pagination_and_unlink_ahead() {
     assert!(units.len() >= 2, "expected sibling units, got {units:?}");
     assert!(fs.pop_io().is_none(), "cache probe must queue no I/O");
 }
+
+#[test]
+fn inline_dir_crud_xattr_spill_and_fsck() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    drive(&mut fs, &mut d, |x| x.enable_dir_inline()).unwrap();
+    assert!(fs.has_dir_inline());
+
+    // Newly created user directory starts inline (`blocks == 0`, `size == 0`).
+    let dir = create(&mut fs, &mut d, ROOT, "inl_dir", mode::S_IFDIR | 0o755).unwrap();
+    let da0 = drive(&mut fs, &mut d, |x| x.getattr(dir)).unwrap();
+    assert_eq!(da0.blocks, 0);
+    assert_eq!(da0.size, 0);
+
+    // Populate 12 entries (fits inside 768 B inline tail) + inline xattr.
+    let mut inos = Vec::new();
+    for i in 0..12 {
+        let name = format!("entry_{i:02}.mdl");
+        let f = create(&mut fs, &mut d, dir, &name, mode::S_IFREG | 0o644).unwrap();
+        inos.push((name, f));
+    }
+    drive(&mut fs, &mut d, |x| {
+        x.setxattr(dir, b"user.tag", Some(b"breach"), 0, now())
+    })
+    .unwrap();
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.getattr(dir)).unwrap().blocks,
+        0,
+        "12 entries + small inline xattr must stay inline"
+    );
+
+    // Record cookies while inline.
+    let (pre_entries, eof) = drive(&mut fs, &mut d, |x| x.readdir(dir, 0, 64)).unwrap();
+    assert!(eof);
+    assert_eq!(pre_entries.len(), 12);
+
+    // Remove one entry in-place while inline, then re-add it.
+    let (rm_name, _) = inos.remove(5);
+    drive(&mut fs, &mut d, |x| {
+        x.unlink(dir, rm_name.as_bytes(), false, now())
+    })
+    .unwrap();
+    assert!(
+        drive(&mut fs, &mut d, |x| x.lookup(dir, rm_name.as_bytes()))
+            .unwrap()
+            .is_none()
+    );
+    let re_f = create(&mut fs, &mut d, dir, &rm_name, mode::S_IFREG | 0o644).unwrap();
+    inos.push((rm_name, re_f));
+    let (pre_spill, _) = drive(&mut fs, &mut d, |x| x.readdir(dir, 0, 64)).unwrap();
+
+    // Insert 30 more entries to overflow the inline tail -> spills to block 0 (`128` 512B sectors).
+    for i in 12..42 {
+        let name = format!("overflow_asset_model_{i:03}.vvd");
+        let f = create(&mut fs, &mut d, dir, &name, mode::S_IFREG | 0o644).unwrap();
+        inos.push((name, f));
+    }
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.getattr(dir)).unwrap().blocks,
+        128,
+        "overflowed inline directory must spill to logical block 0"
+    );
+
+    // Every pre-spill entry keeps its exact readdir `next` cookie after spill!
+    let (post_spill, eof2) = drive(&mut fs, &mut d, |x| x.readdir(dir, 0, 128)).unwrap();
+    assert!(eof2);
+    assert_eq!(post_spill.len(), 42);
+    for pe in &pre_spill {
+        let found = post_spill
+            .iter()
+            .find(|x| x.name == pe.name)
+            .expect("missing entry after spill");
+        assert_eq!(found.ino, pe.ino);
+        assert_eq!(
+            found.next, pe.next,
+            "cookie changed across inline->block spill"
+        );
+    }
+
+    // Inline xattr survived spill intact.
+    let xv = drive(&mut fs, &mut d, |x| x.getxattr(dir, b"user.tag")).unwrap();
+    assert_eq!(xv, b"breach");
+
+    // Unmount, remount, and run fsck.
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    let mut fs = d.mount(id, 0);
+    let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
+}
+
+#[test]
+fn online_restripe_compacts_single_block_directory_inline_with_snapshot() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    fs.set_dir_inline_allowed(false);
+
+    // Pre-level-13 directory allocates one 64 KiB `Dir` block (128 sectors).
+    let dir = create(&mut fs, &mut d, ROOT, "legacy_dir", mode::S_IFDIR | 0o755).unwrap();
+    let mut names = Vec::new();
+    for i in 0..8 {
+        let nm = format!("mdl_{i}.phy");
+        let ino = create(&mut fs, &mut d, dir, &nm, mode::S_IFREG | 0o644).unwrap();
+        names.push((nm, ino));
+    }
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.getattr(dir)).unwrap().blocks,
+        128
+    );
+    let (before, _) = drive(&mut fs, &mut d, |x| x.readdir(dir, 0, 64)).unwrap();
+
+    // Snapshot before compacting!
+    let snap_id = drive(&mut fs, &mut d, |x| x.snapshot_create(b"s1", now())).unwrap();
+
+    // Upgrade to Feature Level 13 (`INCOMPAT_DIR_INLINE`) and compact online.
+    fs.set_dir_inline_allowed(true);
+    drive(&mut fs, &mut d, |x| x.enable_dir_inline()).unwrap();
+    assert!(
+        drive(&mut fs, &mut d, |x| x.compact_dir_inline(dir, now())).unwrap(),
+        "8-entry single-block directory must compact inline"
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.getattr(dir)).unwrap().blocks,
+        0
+    );
+
+    // Live cookies and lookups match 1:1.
+    let (after, _) = drive(&mut fs, &mut d, |x| x.readdir(dir, 0, 64)).unwrap();
+    assert_eq!(before, after);
+    for (nm, ino) in &names {
+        let a = drive(&mut fs, &mut d, |x| x.lookup(dir, nm.as_bytes()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.ino, *ino);
+    }
+
+    // Snapshot view still reads the pre-compaction block-mapped directory cleanly.
+    fs.set_view(Some(snap_id));
+    let (snap_entries, _) = drive(&mut fs, &mut d, |x| x.readdir(dir, 0, 64)).unwrap();
+    fs.set_view(None);
+    assert_eq!(snap_entries, before);
+
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    let mut fs = d.mount(id, 0);
+    let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
+}
+
+#[test]
+fn ro_token_piggybacking_cache_resize_and_dir_prefetch_probes() {
+    use tess_proto::types::{Mode, TokenKey};
+
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    drive(&mut fs, &mut d, |x| x.enable_dir_inline()).unwrap();
+    drive(&mut fs, &mut d, |x| x.enable_subblocks()).unwrap();
+
+    // Dynamic online metadata cache resize.
+    fs.set_cache_bytes(32 * MB as usize);
+    assert_eq!(fs.cache_cap(), 32 * MB as usize);
+
+    let dir = create(&mut fs, &mut d, ROOT, "models", mode::S_IFDIR | 0o755).unwrap();
+    let mut smalls = Vec::new();
+    for ext in ["mdl", "vvd", "vtx", "phy"] {
+        let nm = format!("scp_527.{ext}");
+        let f = create(&mut fs, &mut d, dir, &nm, mode::S_IFREG | 0o644).unwrap();
+        drive(&mut fs, &mut d, |x| {
+            x.write_inline(f, 0, &[0x55; 128], 128, None, None, now())
+        })
+        .unwrap();
+        smalls.push(f);
+    }
+    let big = create(&mut fs, &mut d, dir, "map.bsp", mode::S_IFREG | 0o644).unwrap();
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            big,
+            SetAttr {
+                size: Some(512 * 1024),
+                grow: true,
+                ..Default::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+
+    // Warm `dir` into cache, then enable locking and grant RO tokens on `dir` + children.
+    let _ = drive(&mut fs, &mut d, |x| x.readdir(dir, 0, 64)).unwrap();
+    fs.set_locking(true);
+    fs.tok_changed(tess_core::fs::barrier_key(), Mode::Ro)
+        .unwrap();
+    let geo = fs.geometry().unwrap().clone();
+    fs.tok_changed(TokenKey::InodeObj { ino: 1 }, Mode::Ro)
+        .unwrap();
+    fs.tok_changed(TokenKey::InodeObj { ino: dir }, Mode::Ro)
+        .unwrap();
+    fs.tok_changed(
+        TokenKey::InodeRec {
+            unit: geo.rec_unit(dir),
+        },
+        Mode::Ro,
+    )
+    .unwrap();
+    for &ino in smalls.iter().chain(core::iter::once(&big)) {
+        fs.tok_changed(
+            TokenKey::InodeRec {
+                unit: geo.rec_unit(ino),
+            },
+            Mode::Ro,
+        )
+        .unwrap();
+    }
+
+    // 1. `ro_open_keys` piggybacks `Range { ino }` first, then sibling `Open` + `Range`.
+    let open_extras = fs.ro_open_keys(dir, smalls[0], 16, |_| false);
+    assert_eq!(open_extras[0], TokenKey::Range { ino: smalls[0] });
+    assert!(open_extras.contains(&TokenKey::Open { ino: smalls[1] }));
+    assert!(open_extras.contains(&TokenKey::Range { ino: smalls[1] }));
+    assert!(fs.pop_io().is_none());
+
+    // 2. `ro_inorec_keys` piggybacks neighbor `InodeRec` units in the 64 KiB inode block.
+    let u0 = geo.rec_unit(smalls[0]);
+    let rec_extras = fs.ro_inorec_keys(u0, 32, |k| *k == TokenKey::InodeRec { unit: u0 });
+    assert!(!rec_extras.is_empty());
+    assert!(!rec_extras.contains(&TokenKey::InodeRec { unit: u0 }));
+    assert!(fs.pop_io().is_none());
+
+    // 3. `dir_small_siblings` returns subsequent small files and skips cached > 256 KiB `big`.
+    let sibs = fs.dir_small_siblings(dir, smalls[0], 256 * 1024, 16);
+    let mut got_sibs = sibs.clone();
+    got_sibs.sort_unstable();
+    assert_eq!(got_sibs, smalls[1..].to_vec());
+    assert!(!sibs.contains(&big));
+    assert!(fs.pop_io().is_none());
+}

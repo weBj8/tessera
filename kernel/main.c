@@ -9,6 +9,7 @@
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/log2.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/random.h>
 #include <linux/sched/signal.h>
@@ -203,6 +204,57 @@ MODULE_PARM_DESC(job_qos, "scale job I/O and scans back while foreground VFS ops
 static unsigned int tcp_conns = 4;
 module_param(tcp_conns, uint, S_IRUGO | S_IWUSR);
 MODULE_PARM_DESC(tcp_conns, "TCP connections per peer pair (1-16)");
+static unsigned int meta_cache_mb;
+
+size_t tess_meta_cache_bytes(void)
+{
+	unsigned int mb = READ_ONCE(meta_cache_mb);
+	u64 eff_mb;
+
+	if (!mb) {
+		u64 ram_mb = ((u64)totalram_pages() * PAGE_SIZE) >> 20;
+
+		eff_mb = clamp_t(u64, ram_mb / 64, 64ULL, 2048ULL);
+	} else {
+		eff_mb = clamp_t(u64, mb, 16ULL, 16384ULL);
+	}
+	return (size_t)(eff_mb << 20);
+}
+
+static int meta_cache_mb_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int mb;
+	size_t bytes;
+	int err;
+
+	err = kstrtouint(val, 0, &mb);
+	if (err)
+		return err;
+	if (mb != 0 && (mb < 16 || mb > 16384))
+		return -EINVAL;
+	WRITE_ONCE(meta_cache_mb, mb);
+	bytes = tess_meta_cache_bytes();
+	if (tm.node) {
+		struct tess_sb *s;
+
+		mutex_lock(&tm.mounts_lock);
+		list_for_each_entry(s, &tm.mounts, list) {
+			tess_lock(s);
+			tess_fs_set_cache_bytes(s->fs, bytes);
+			tess_unlock(s);
+		}
+		mutex_unlock(&tm.mounts_lock);
+	}
+	return 0;
+}
+
+static const struct kernel_param_ops meta_cache_mb_ops = {
+	.set = meta_cache_mb_set,
+	.get = param_get_uint,
+};
+module_param_cb(meta_cache_mb, &meta_cache_mb_ops, &meta_cache_mb,
+		S_IRUGO | S_IWUSR);
+MODULE_PARM_DESC(meta_cache_mb, "metadata cache per mount in MiB (0: auto 1/64 RAM clamped to 64..2048)");
 
 static DEFINE_SPINLOCK(job_tb_lock);
 static u64 job_tb_next;		/* ktime_get_ns when the cap has room again */
@@ -594,6 +646,37 @@ static void tess_prep_work_fn(struct work_struct *w)
 			break;
 		}
 		tess_mount_put(sub);
+	}
+	for (;;) {
+		struct tess_sb *di = NULL;
+		int err;
+
+		mutex_lock(&tm.mounts_lock);
+		list_for_each_entry(s, &tm.mounts, list) {
+			tess_lock(s);
+			if (!di && !READ_ONCE(s->expelled) &&
+			    !READ_ONCE(s->withdrawn) &&
+			    tess_fs_wants_dir_inline(s->fs)) {
+				atomic_inc(&s->refs);
+				di = s;
+			}
+			tess_unlock(s);
+		}
+		mutex_unlock(&tm.mounts_lock);
+		if (!di)
+			break;
+		err = tess_meta_begin(di, TESS_MODE_XW);
+		if (!err) {
+			err = TESS_RUN(di, tess_fs_enable_dir_inline(di->fs));
+			tess_meta_end(di);
+		}
+		if (err) {
+			pr_warn("tessera: enabling dir_inline on %16phN: %d\n",
+				di->fs_id, err);
+			tess_mount_put(di);
+			break;
+		}
+		tess_mount_put(di);
 	}
 }
 

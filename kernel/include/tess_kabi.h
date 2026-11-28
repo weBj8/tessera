@@ -1678,6 +1678,15 @@ void tess_fs_io_error(struct tess_fs *f);
 int32_t tess_fs_mount(struct tess_fs *f, struct tess_ts now);
 
 /**
+ * Set the metadata cache capacity (bytes) of `f`, resizing online if already
+ * mounted (§11.10).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+void tess_fs_set_cache_bytes(struct tess_fs *f, size_t bytes);
+
+/**
  * File system block size (valid after mount).
  *
  * # Safety
@@ -2368,6 +2377,23 @@ uint8_t tess_fs_wants_subblocks(struct tess_fs *f);
 int32_t tess_fs_enable_subblocks(struct tess_fs *f);
 
 /**
+ * Whether `MOUNT_PREPARE` enabled inline directories on a rw mount whose
+ * descriptor does not yet carry `INCOMPAT_DIR_INLINE` (§18.4).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint8_t tess_fs_wants_dir_inline(struct tess_fs *f);
+
+/**
+ * Enable `INCOMPAT_DIR_INLINE` on the mounted file system under the barrier.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_enable_dir_inline(struct tess_fs *f);
+
+/**
  * Read inline bytes of `ino` (live or snapshot view) into `buf[..cap]`: sets
  * `*is_inline` to `1` and `*out_len` to the bytes copied if `INLINE_DATA` is
  * set, or `*is_inline` to `0` if `ino` is block-mapped (§7.5).
@@ -2418,6 +2444,18 @@ int32_t tess_fs_compact_inline(struct tess_fs *f,
                                uint64_t size,
                                struct tess_ts now,
                                uint8_t *compacted);
+
+/**
+ * Compact a single-block (`depth = 0`) user directory into `INLINE_DATA`
+ * (`restripe`, §7.5, §7.8, §18.2). Sets `*compacted` to `1` if compacted.
+ *
+ * # Safety
+ * `f` must be live; `compacted` writable.
+ */
+int32_t tess_fs_compact_dir_inline(struct tess_fs *f,
+                                   uint64_t dir,
+                                   struct tess_ts now,
+                                   uint8_t *compacted);
 
 /**
  * Pool, data copies, `fast_tier_blocks`, `ILL_PLACED` flag, and decayed
@@ -2943,7 +2981,9 @@ void tess_fs_tok_granted_extra(struct tess_fs *f,
                                uint32_t key_type,
                                uint64_t ino,
                                uint32_t got,
-                               uint64_t seq);
+                               uint64_t seq,
+                               uint64_t *new_start,
+                               uint64_t *new_end);
 
 /**
  * The keys creates of new inodes in this node's inode regions will
@@ -2961,6 +3001,59 @@ uint32_t tess_fs_tok_prefetch(struct tess_fs *f,
                               uint32_t *mode_out,
                               uint32_t n,
                               bool files);
+
+/**
+ * Read-token piggybacking candidates (`TESS_MODE_RO`) when fetching
+ * `TESS_KEY_INOREC` (`unit`) in `RO` (§9.3). Returns how many.
+ *
+ * # Safety
+ * `f` live; the three arrays writable for `n` elements.
+ */
+uint32_t tess_fs_tok_prefetch_ro_inorec(struct tess_fs *f,
+                                        uint64_t unit,
+                                        uint32_t *key_type,
+                                        uint64_t *key_ino,
+                                        uint32_t *mode_out,
+                                        uint32_t n);
+
+/**
+ * Read-token piggybacking candidates (`TESS_MODE_RO`) when opening regular
+ * file `ino` in parent `dir` read-only (§9.3): `Range { ino }` plus sibling
+ * regular files' `Open` and `Range` keys. Returns how many.
+ *
+ * # Safety
+ * `f` live; the three arrays writable for `n` elements.
+ */
+uint32_t tess_fs_tok_prefetch_ro_open(struct tess_fs *f,
+                                      uint64_t dir,
+                                      uint64_t ino,
+                                      uint32_t *key_type,
+                                      uint64_t *key_ino,
+                                      uint32_t *mode_out,
+                                      uint32_t n);
+
+/**
+ * Representative child inode numbers in `dir` whose `InodeRec` subblock is not
+ * yet cached (`DirPrefetch`, §11.5; at most `n`). Returns how many.
+ *
+ * # Safety
+ * `f` live; `out` writable for `n` elements.
+ */
+uint32_t tess_fs_dir_uncached_inos(struct tess_fs *f, uint64_t dir, uint64_t *out, uint32_t n);
+
+/**
+ * Up to `n` sibling regular-file inode numbers after `after_ino` in `dir`'s
+ * cached entries for small-file sibling readahead (`DirPrefetch`, §11.5).
+ *
+ * # Safety
+ * `f` live; `out` writable for `n` elements.
+ */
+uint32_t tess_fs_dir_small_siblings(struct tess_fs *f,
+                                    uint64_t dir,
+                                    uint64_t after_ino,
+                                    uint64_t max_bytes,
+                                    uint64_t *out,
+                                    uint32_t n);
 
 /**
  * The keys a node uses on the files a directory's metanode creates for

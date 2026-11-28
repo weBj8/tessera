@@ -394,7 +394,7 @@ struct DiskInode {               // 1 KiB record: fixed part + tail
     nsub: u64,                   // allocated subblocks (st_blocks)
     atime: Ts, mtime: Ts, ctime: Ts, btime: Ts, // atime/mtime padding holds heat & heat_period (§17.4)
     generation: u32,
-    flags: u32,                  // INLINE_DATA (regular files and symlinks), IMMUTABLE, APPEND,
+    flags: u32,                  // INLINE_DATA (regular files, directories and symlinks), IMMUTABLE, APPEND,
                                  // NODUMP, NOATIME, SYNC, ORPHAN, FSET_ROOT, ILL_PLACED, …
     pool: u16,                   // data pool
     repl_data: u8,               // data copies of this file
@@ -407,12 +407,13 @@ struct DiskInode {               // 1 KiB record: fixed part + tail
     change_count: u64,           // NFS change attribute
     dir_max_depth: u8,           // directories: largest bucket depth (§7.8)
     xattr_len: u16,              // bytes of inline extended attributes at the end of the tail
-    tail: [u8; ..],              // block pointers | inline file data or symlink target | inline xattrs
+    tail: [u8; ..],              // block pointers | inline file data, directory entries or symlink target | inline xattrs
 }
 ```
 
 - The tail holds 48-byte block pointers: the file's first blocks directly, or (with `levels ≥ 1`) the roots of indirect trees. An indirect block (64 KiB, in `system`) holds 1,364 pointers.
 - **Data-in-inode** (feature level 12, §18.4): a regular file whose size fits in `inode_size - 256 - xattr_len` (up to 768 bytes in a 1 KiB inode) stores its bytes directly in the tail (`INLINE_DATA`, `levels = 0`, `nsub = 0`), consuming no data blocks or data quota; growing past the tail capacity, preallocating blocks (`fallocate`), or displacing the tail with inline extended attributes promotes the bytes to logical block 0, and truncating back to zero restores `INLINE_DATA`. A symbolic link whose target fits in the tail keeps it there likewise; a longer one takes one block.
+- **Directory-in-inode** (feature level 13, §7.8, §18.4): a directory whose entries fit in `inode_size - 256 - xattr_len` stores its slot array and entry heap directly in the tail (`INLINE_DATA`, `levels = 0`, `nsub = 0`, `dir_max_depth = 0`), allocating no 64 KiB directory blocks; inserting an entry or inline extended attribute that outgrows the tail spills the entries to logical block 0 (`depth = 0`), and `restripe` compacts depth-0 single-block directories that fit back into the tail.
 - Extended attributes go inline at the end of the tail while they fit without displacing pointers or inline data in use (for block-mapped files at least two pointer slots stay), else in one extended attribute block (§16.4).
 
 ### 7.6 Blocks and subblocks
@@ -439,6 +440,7 @@ struct DiskInode {               // 1 KiB record: fixed part + tail
   - Two sibling buckets that both fit in half a block are merged on delete (not while a snapshot exists).
 - A block holds a sorted slot array of entry offsets and entries packed from the end: `ino`, `hash`, `gen`, `coll`, file type, name (1–255 bytes).
 - `coll` is the smallest index unused among entries with the same 46-bit key; `(key, coll)` orders entries and gives the `readdir` cookie `((key << 16) | coll) + 3` (0–2 are start, `.` and `..`). Buckets are prefixes of the hash, so cookie order is global, stable across splits, and safe for `telldir` and NFS.
+- **Inline directories** (feature level 13, §7.5, §18.4): new directories start with `INLINE_DATA` (`size = 0`, no blocks), storing the same `DirBlock` payload layout (`count`, `heap`, sorted `slots`, 8-byte-aligned entries) inside the inode record tail up to `inode_size - 256 - xattr_len`, so `(key, coll)` cookies are identical before and after spilling to a 64 KiB `Dir` block at logical block 0 (`depth = 0`). Online `restripe` compacts existing `depth = 0` single-block directories whose entries fit in the tail back into `INLINE_DATA` and frees their metadata block.
 
 ### 7.9 Journals
 
@@ -570,6 +572,7 @@ Requester R            Token server              Holders H1..Hk
 - **Revoke deadline.** A revoke whose holder stays silent for 45 seconds, or that is not answered within 150 seconds, fails the acquire (the caller retries) and the holder is reported to `tesserad`, which has the configuration leader declare it failed (§14.3): it is expelled, its journal replayed, and it rejoins as a new incarnation. GPFS escalates unanswered revokes to the cluster manager the same way. A holder still working on a revoke says so every 10 seconds (`TokRevokeBusy`, to the requester that sent it; only that holder's notices count): a commit or checkpoint may wait on its disks well past 45 seconds (in release13 a checkpoint's flush waited behind a saturated pool), and a node that is slow is not one that stopped answering. A requester's acquire call waits 170 seconds, past that limit, before the module cancels it (other calls: 60 seconds). A node of an older build neither sends the notices nor heeds them (it answers `Proto`), and keeps the 45-second deadline. The report holds for the membership epoch it was made in: `tesserad` declares the holder failed only while the configuration is still at that epoch, so a rejoined incarnation is never expelled for its predecessor's miss. At 20 seconds the holder logs what the revoke is doing (queued, waiting for the mount lock or the token's users, committing, checkpointing, writing back, answering) and the stack of its worker; a wait for the mount lock or for pins also names the operations holding them.
 - **A revoke never waits for an inode being freed.** Its clean-up after the token is given up (a directory's dentries, cached ACLs), the page-cache invalidation of a range grant and a stat probe (`ATTR`, §9.9) find the VFS inode with an RCU lookup that skips inodes being set up or freed (`tess_icached`), not `ilookup5`, which sleeps until a freeing inode is gone. The freeing (an `rm`'s eviction) writes the file's dirty pages back, and that writeback can wait for the very token the revoke is giving up: in soak22 a node's revoke of a file's `InodeObj` waited on the inode its own `rm` was evicting, whose writeback waited for that token, and the revoke timed out every 20 seconds until repair failed. An inode being freed has nothing to clean: its pages and cached names go with it.
 - A node asking its own token server loops the request back without a socket.
+- **Read-token piggybacking.** A cold `InodeRec(RO)` fetch piggybacks in `TokAcquire.extras` unheld `InodeRec(RO)` units of entries in the active directory (plus subdirectory `InodeObj(RO)` keys) and adjacent allocated `InodeRec(RO)` units in the same 64 KiB inode-file block that map to the same token partition manager. A cold read-only `Open(RO)` fetch piggybacks that file's `Range(RO, FULL)` plus sibling regular files' `Open(RO)` and `Range(RO, FULL)` keys from the parent directory's cached entries on the same partition manager; the server grants every uncontended extra in the same reply with zero revocations.
 
 ### 9.4 Holder side of a revoke
 
@@ -769,6 +772,7 @@ Per open file, the last 8 reads are classified (GPFS's pattern detection):
 | Hinted | `posix_fadvise(WILLNEED)`, `ioctl(TESS_IOC_PREFETCH)` (up to 16 ranges) | as given, under the range token |
 
 Prefetch reads run on a per-node workqueue (64 in flight), so one application thread can keep every disk busy.
+- **Directory prefetch (`DirPrefetch`).** `readdir` (and directories experiencing two or more cold `lookup`s) schedules background prefetch of uncached child `InodeRec` units on the prefetch workqueue under `RO` tokens. When two or more small regular files (`<= 256 KiB`) in the same parent directory are read, background work on the prefetch workqueue prefetches up to 16 subsequent small regular files in that directory under `Range(RO)` (`INLINE_DATA` files straight from cached `InodeRec` with no disk I/O; block-mapped files in parallel via `tess_rw_many`) into the page cache.
 
 ### 11.6 Direct I/O
 
@@ -789,7 +793,7 @@ A fault holds `Range` in `RO` while it reads the folio; `page_mkwrite` holds it 
 
 ### 11.10 Memory and threads
 
-- Per mount: the metadata cache (64 MiB by default), a pool of block-sized buffers, a 5-second commit work, a withdraw work.
+- Per mount: the metadata cache (`meta_cache_mb` module parameter: `0` auto-sizes `clamp(totalram / 64, 64 MiB, 2048 MiB)`, dynamically adjustable at run time via sysfs; missed 2 KiB `InodeRec` reads coalesce adjacent uncached `RO`/`XW`-held units of the same 64 KiB inode-file block into a single strip read), a pool of block-sized buffers, a 5-second commit work, a withdraw work.
 - Per node: the service workqueue (revokes, recovery, NSD flushes), the NSD small and large request queues (§13.5), the direct I/O completion workqueue (§11.6), the writeback workqueue, the prefetch workqueue, the block copy job workqueue (§18.2), the transport workqueue, and power-of-two buffer pools up to 1 MiB.
 - Lock order: module lock (`tm.lock`) and mount lock are never held while sleeping on the network or the disk except the mount lock around metadata I/O (not around a commit's, §8.1, nor around the reads of lookups, attributes and namespace changes, §9.5); tokens are acquired, and the periodic commit waited for, with the mount lock dropped.
 - `tm.lock` never copies or checksums bulk payloads: outgoing NSD bulk buffers are queued alongside their encoded header and trailer and sent by scatter-gather `sendmsg`, and incoming NSD read replies and write requests stream directly from the socket into the caller's target buffer or a pooled serve buffer with CRC32C verified outside `tm.lock` (§13.2).
@@ -1225,6 +1229,7 @@ One CLI, `tess`, talking to the local `tesserad` (root only). Every command corr
 
 Each build has a feature level and a minimum level it can run at. `tesserad` reports its version and level at start; `cluster.level` is the committed level, raised by `tess upgrade commit` only when every node reported a build that supports it; a daemon whose build can't run at the committed level stays out of the view. Nodes are upgraded one at a time: unmount, stop the daemon, unload the module, install, load, rejoin, mount.
 
+**Feature level 13**: directory-in-inode (`INLINE_DATA` on directories) and online `restripe` compaction of single-block (`depth = 0`) directories that fit in the inode record tail (§7.5, §7.8, §18.2). Until it is committed new directories keep 64 KiB block allocation; the first use sets the descriptor's `incompat` bit `DIR_INLINE` (§19.2), so a build without it does not mount the file system.
 **Feature level 12**: regular-file data-in-inode (`INLINE_DATA`), 2 KiB data subblock allocation and tail fragments (`1..31` subblocks), snapshot dead-list subblock counts, and online `restripe` / `migrate` compaction of small files and oversized tail blocks (§7.5, §7.6, §10.2, §16.1, §17.3, §18.2). Until it is committed new files and writes keep whole-block allocation; the first use sets the descriptor's `incompat` bit `SUBBLOCKS` (§19.2), so a build without them does not mount the file system.
 
 **Feature level 11**: unlinked fileset creation, fileset junctions (`tess fileset link`, `tess fileset unlink`, cluster busy check), explicit dependent sub-fileset space binding (`--inode-space`), per-independent-fileset inode space limits and ledgers (`--max-inodes`, `tess fileset set-max-inodes`), and resumable deletion of non-empty unlinked filesets (§16.2). Until it is committed they are refused; the first use sets the descriptor's `incompat` bit `FILESET_LINKS` (§19.2), so a build without them does not mount the file system.

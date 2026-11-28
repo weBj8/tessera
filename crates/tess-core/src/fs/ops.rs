@@ -403,10 +403,14 @@ pub struct Fs {
     pub(super) fileset_links_allowed: bool,
     /// Whether the cluster's committed feature level allows `INCOMPAT_SUBBLOCKS`.
     pub(super) subblocks_allowed: bool,
+    /// Whether the cluster's committed feature level allows `INCOMPAT_DIR_INLINE`.
+    pub(super) dir_inline_allowed: bool,
     /// `FILE_HEAT` tracking period in minutes (§17.4; 0: off).
     heat_period_mins: u32,
     /// Percentage of `FILE_HEAT` lost per unaccessed period (1..=99).
     heat_loss_pct: u8,
+    /// Most recently read/looked-up directory inode for `RO` token piggybacking (§9.3).
+    active_ro_dir: u64,
 }
 
 /// A disk to add to an unmounted file system (`tess fs add-disk`).
@@ -430,7 +434,7 @@ pub(super) fn attr(ino: u64, d: &DiskInode, geo: &Geometry) -> Attr {
         uid: d.uid,
         gid: d.gid,
         rdev: d.rdev,
-        size: d.size,
+        size: if d.is_dir() { 0 } else { d.size },
         blocks: d.nsub * geo.sub_size() / 512,
         atime: d.atime,
         mtime: d.mtime,
@@ -546,8 +550,10 @@ impl Fs {
             tiering_allowed: true,
             fileset_links_allowed: true,
             subblocks_allowed: true,
+            dir_inline_allowed: true,
             heat_period_mins: 0,
             heat_loss_pct: 10,
+            active_ro_dir: 0,
         }
     }
 
@@ -575,8 +581,13 @@ impl Fs {
     }
 
     /// Metadata cache capacity in bytes.
-    pub(super) fn cache_cap(&self) -> usize {
+    pub fn cache_cap(&self) -> usize {
         self.cache.cap()
+    }
+
+    /// Resize the per-mount metadata cache capacity online (§11.10).
+    pub fn set_cache_bytes(&mut self, bytes: usize) {
+        self.cache.set_cap(bytes);
     }
 
     /// Reads queued or asked for exceed a quarter of the cache: a caller
@@ -1693,6 +1704,7 @@ impl Fs {
         };
         let has_fileset_links = self.has_fileset_links();
         let has_subblocks = self.has_subblocks();
+        let has_dir_inline = self.has_dir_inline();
         let saved = self.alloc.cursor();
         self.alloc.segs_added.clear();
         let mut c = Ctx {
@@ -1710,6 +1722,7 @@ impl Fs {
             repair_next: None,
             has_fileset_links,
             has_subblocks,
+            has_dir_inline,
         };
         let r = c
             .resolve_segs()
@@ -1831,6 +1844,7 @@ impl Fs {
     pub fn lookup(&mut self, dir: u64, name: &[u8]) -> Result<Option<Attr>, FsError> {
         self.ready()?;
         check_name(name)?;
+        self.active_ro_dir = dir;
         self.run(|c| match c.dir_lookup(dir, name)? {
             Some((ino, _)) => {
                 let d = c.inode(ino).map_err(|e| {
@@ -1990,6 +2004,105 @@ impl Fs {
         }
         self.run(|c| c.need(barrier_key(), Mode::Xw))?;
         self.need_incompat(tess_format::desc::features::INCOMPAT_SUBBLOCKS)
+    }
+
+    /// Whether the cluster's committed feature level allows `INCOMPAT_DIR_INLINE` (§18.4).
+    pub fn set_dir_inline_allowed(&mut self, on: bool) {
+        self.dir_inline_allowed = on;
+    }
+
+    /// Whether `INCOMPAT_DIR_INLINE` is active on this file system's descriptor.
+    pub fn has_dir_inline(&self) -> bool {
+        let bit = tess_format::desc::features::INCOMPAT_DIR_INLINE;
+        self.desc.as_ref().is_some_and(|d| d.incompat & bit != 0)
+    }
+
+    /// Whether `INCOMPAT_DIR_INLINE` should be enabled on this mounted file system.
+    pub fn wants_dir_inline(&self) -> bool {
+        self.dir_inline_allowed && !self.has_dir_inline() && !self.is_read_only()
+    }
+
+    /// Set `INCOMPAT_DIR_INLINE` on the descriptor under the barrier (§18.4).
+    pub fn enable_dir_inline(&mut self) -> Result<(), FsError> {
+        self.ready()?;
+        if !self.dir_inline_allowed {
+            return Err(FsError::Inval);
+        }
+        if self.has_dir_inline() {
+            return Ok(());
+        }
+        self.run(|c| c.need(barrier_key(), Mode::Xw))?;
+        self.need_incompat(tess_format::desc::features::INCOMPAT_DIR_INLINE)
+    }
+
+    /// Compact a single-block (`depth = 0`) user directory into `INLINE_DATA`
+    /// when its entries fit in the inode tail (`restripe`, §7.5, §7.8, §18.2).
+    #[inline(never)]
+    pub fn compact_dir_inline(&mut self, dir: u64, now: Ts) -> Result<bool, FsError> {
+        self.ready()?;
+        self.freeing(|f| {
+            f.run(|c| {
+                if !c.has_dir_inline || dir < super::geo::sysino::FIRST_USER {
+                    return Ok(false);
+                }
+                let d = c.inode(dir)?;
+                if !d.is_dir()
+                    || d.nlink == 0
+                    || d.flags & inode::iflags::INLINE_DATA != 0
+                    || d.levels != 0
+                    || d.dir_max_depth != 0
+                {
+                    return Ok(false);
+                }
+                c.need(TokenKey::InodeObj { ino: dir }, Mode::Xw)?;
+                c.rec_for_change(dir)?;
+                if c.next_mapped(dir, 1)?.is_some() {
+                    return Ok(false);
+                }
+                let cap = inode::inline_capacity(c.geo.inode_size, d.xattr_len);
+                let mut packed = alloc::vec![0u8; cap];
+                let used = match c.bmap(dir, 0, Create::No)? {
+                    None => 0usize,
+                    Some(m) => {
+                        let exp =
+                            c.expect(tess_format::block::BlockType::Dir, dir, d.generation, 0);
+                        let (level, pl) = c.block_level(&m.ptr, &exp)?;
+                        if level != 0 {
+                            return Ok(false);
+                        }
+                        let blk = tess_format::dir::DirBlockRef::new(pl)?;
+                        let Some(sz) =
+                            tess_format::dir::InlineDir::pack_from_block(&blk, &mut packed)?
+                        else {
+                            return Ok(false);
+                        };
+                        sz
+                    }
+                };
+                c.truncate_blocks(dir, 0)?;
+                let mut d2 = c.inode(dir)?;
+                let cap2 = inode::inline_capacity(c.geo.inode_size, d2.xattr_len);
+                if used > cap2 {
+                    return Err(FsError::Corrupt);
+                }
+                d2.flags |= inode::iflags::INLINE_DATA;
+                d2.levels = 0;
+                d2.dir_max_depth = 0;
+                d2.size = used as u64;
+                d2.ctime = now;
+                d2.change_count += 1;
+                c.put_inode(dir, &d2)?;
+                let rec = c.rec_mut(dir)?;
+                let tail = inode::tail_mut(rec)?;
+                let area = tail.get_mut(..cap2).ok_or(FsError::Corrupt)?;
+                area.fill(0);
+                area.get_mut(..used)
+                    .ok_or(FsError::Corrupt)?
+                    .copy_from_slice(packed.get(..used).ok_or(FsError::Corrupt)?);
+                inode::reseal_record(rec)?;
+                Ok(true)
+            })
+        })
     }
 
     /// Read inline bytes of an `INLINE_DATA` regular file (`None`: block-mapped).
@@ -3438,11 +3551,13 @@ impl Fs {
                     .mgr
                     .disk_free(d.index)
                     .or_else(|| {
-                        self.alloc
-                            .disk_free
-                            .get(&d.index)
-                            .copied()
-                            .map(|v| v.saturating_add(self.alloc.n_quarantined_disk(d.index)))
+                        (!self.locks.enabled)
+                            .then(|| {
+                                self.alloc.disk_free.get(&d.index).copied().map(|v| {
+                                    v.saturating_add(self.alloc.n_quarantined_disk(d.index))
+                                })
+                            })
+                            .flatten()
                     })
                     .map(|f| acc.saturating_add(f));
             }
@@ -3910,6 +4025,203 @@ impl Fs {
         });
         self.probing = false;
         let _ = r;
+        out
+    }
+
+    /// Read-token piggybacking candidates when fetching `TokenKey::InodeRec { unit }`
+    /// in `Mode::Ro` (§9.3): unheld `InodeRec(RO)` units of entries in the active
+    /// directory (plus subdirectory `InodeObj(RO)` keys), followed by unheld
+    /// `InodeRec(RO)` units of the same 64 KiB inode-file block so strip read
+    /// coalescing (`prefetch_recs`) merges the block into one I/O.
+    pub fn ro_inorec_keys(
+        &mut self,
+        unit: u64,
+        max: usize,
+        held_ro: impl Fn(&TokenKey) -> bool,
+    ) -> Vec<TokenKey> {
+        if !self.locks.enabled || self.failed || self.stage != Stage::Ready || max == 0 {
+            return Vec::new();
+        }
+        let Some((sub, isz, ipb)) = self
+            .geo
+            .as_ref()
+            .map(|g| (g.sub_size(), g.inode_size as u64, g.inodes_per_block()))
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let dir = self.active_ro_dir;
+        if dir != 0 {
+            self.probing = true;
+            let _ = self.run(|c| {
+                for (ino, ftype) in c.dir_cached_entries(dir, 128) {
+                    let u = c.geo.rec_unit(ino);
+                    let rk = TokenKey::InodeRec { unit: u };
+                    if u != unit && !held_ro(&rk) && !out.contains(&rk) {
+                        out.push(rk);
+                        if out.len() >= max {
+                            break;
+                        }
+                    }
+                    if ftype == tess_format::dir::ftype::DIR && out.len() * 2 < max {
+                        let ok = TokenKey::InodeObj { ino };
+                        if !held_ro(&ok) && !out.contains(&ok) {
+                            out.push(ok);
+                            if out.len() >= max {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            });
+            self.probing = false;
+        }
+        if out.len() < max {
+            let per_unit = (sub / isz).max(1);
+            let units_per_blk = (ipb / per_unit).max(1);
+            let blk_u0 = (unit / units_per_blk) * units_per_blk;
+            for u in blk_u0..blk_u0 + units_per_blk {
+                if out.len() >= max {
+                    break;
+                }
+                if u == unit || u * per_unit < sysino::FIRST_USER {
+                    continue;
+                }
+                let rk = TokenKey::InodeRec { unit: u };
+                if !held_ro(&rk) && !out.contains(&rk) {
+                    out.push(rk);
+                }
+            }
+        }
+        out
+    }
+
+    /// Read-token piggybacking candidates when opening regular file `ino` in
+    /// `dir` read-only (`Mode::Ro`, §9.3): `Range { ino }` first, then sibling
+    /// regular files' `Open` and `Range` keys from `dir`'s cached entries.
+    pub fn ro_open_keys(
+        &mut self,
+        dir: u64,
+        ino: u64,
+        max: usize,
+        held_ro: impl Fn(&TokenKey) -> bool,
+    ) -> Vec<TokenKey> {
+        if !self.locks.enabled || self.failed || self.stage != Stage::Ready || max == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let self_range = TokenKey::Range { ino };
+        if !held_ro(&self_range) {
+            out.push(self_range);
+        }
+        if dir != 0 && out.len() < max {
+            self.probing = true;
+            let _ = self.run(|c| {
+                for (sib, ftype) in c.dir_cached_entries(dir, 64) {
+                    if sib == ino || ftype != tess_format::dir::ftype::REG {
+                        continue;
+                    }
+                    for k in [TokenKey::Open { ino: sib }, TokenKey::Range { ino: sib }] {
+                        if !held_ro(&k) && !out.contains(&k) {
+                            out.push(k);
+                            if out.len() >= max {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            });
+            self.probing = false;
+        }
+        out
+    }
+
+    /// Representative inode numbers from `dir`'s cached entries (at most one per
+    /// distinct `InodeRec` unit, up to `max`) whose `InodeRec` subblock is not
+    /// yet resident in `self.cache` (`DirPrefetch`, §11.5). Pure cache probe.
+    pub fn dir_uncached_inos(&mut self, dir: u64, max: usize) -> Vec<u64> {
+        if !self.locks.enabled || self.failed || self.stage != Stage::Ready || max == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut units = Vec::new();
+        self.probing = true;
+        let _ = self.run(|c| {
+            let ipb = c.geo.inodes_per_block();
+            for (ino, _) in c.dir_cached_entries(dir, 256) {
+                let u = c.geo.rec_unit(ino);
+                if units.contains(&u) {
+                    continue;
+                }
+                let cached = (ino < ipb || c.cache.ifile.contains_key(&(ino / ipb)))
+                    && c.inode_loc(ino).is_ok_and(|(loc, _)| c.cache.contains(loc));
+                if !cached {
+                    units.push(u);
+                    out.push(ino);
+                    if out.len() >= max {
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        });
+        self.probing = false;
+        out
+    }
+
+    /// Up to `max` regular-file inode numbers after `after_ino` in `dir`'s
+    /// cached entries for small-file sibling readahead (`DirPrefetch`, §11.5).
+    /// Entries whose `InodeRec` is already cached with `size == 0` or
+    /// `size > max_bytes` are skipped without I/O.
+    pub fn dir_small_siblings(
+        &mut self,
+        dir: u64,
+        after_ino: u64,
+        max_bytes: u64,
+        max: usize,
+    ) -> Vec<u64> {
+        if !self.locks.enabled || self.failed || self.stage != Stage::Ready || max == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        self.probing = true;
+        let _ = self.run(|c| {
+            let entries = c.dir_cached_entries(dir, 256);
+            let start = entries
+                .iter()
+                .position(|(ino, _)| *ino == after_ino)
+                .map_or(0, |idx| idx + 1);
+            let ipb = c.geo.inodes_per_block();
+            let head = entries.get(..start).unwrap_or(&[]);
+            let tail = entries.get(start..).unwrap_or(&[]);
+            for &(sib, ftype) in tail.iter().chain(head.iter()) {
+                if sib == after_ino || ftype != tess_format::dir::ftype::REG {
+                    continue;
+                }
+                if (sib < ipb || c.cache.ifile.contains_key(&(sib / ipb)))
+                    && let Ok((loc, _)) = c.inode_loc(sib)
+                    && c.cache.contains(loc)
+                    && c.locks.covers(
+                        &TokenKey::InodeRec {
+                            unit: c.geo.rec_unit(sib),
+                        },
+                        Mode::Ro,
+                    )
+                    && let Ok(d) = c.inode(sib)
+                    && (d.size == 0 || d.size > max_bytes)
+                {
+                    continue;
+                }
+                out.push(sib);
+                if out.len() >= max {
+                    break;
+                }
+            }
+            Ok(())
+        });
+        self.probing = false;
         out
     }
 
@@ -4671,6 +4983,7 @@ impl Fs {
         max: usize,
     ) -> Result<(Vec<DirEntryOut>, bool), FsError> {
         self.ready()?;
+        self.active_ro_dir = dir;
         self.run(|c| c.dir_read(dir, pos, max))
     }
 
@@ -4742,7 +5055,8 @@ impl Fs {
         self.commit_open.is_none()
             && !self.failed
             && !self.is_read_only()
-            && self.cache.dirty_bytes() as u64 * 8 > j.bytes()
+            && (self.cache.dirty_bytes() as u64 * 8 > j.bytes()
+                || self.alloc.n_quarantined() >= 512)
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -6083,7 +6397,7 @@ pub(super) const IFILE_GROW: u64 = 64;
 /// read with it the following units of its inode file block whose tokens
 /// this node holds (token prefetch got those of its next inodes), in one
 /// read instead of one per unit.
-fn prefetch_recs(c: &mut Ctx<'_>, ino: u64) -> Result<(), FsError> {
+pub(super) fn prefetch_recs(c: &mut Ctx<'_>, ino: u64) -> Result<(), FsError> {
     if c.view.is_some() {
         return Ok(());
     }
@@ -6091,31 +6405,61 @@ fn prefetch_recs(c: &mut Ctx<'_>, ino: u64) -> Result<(), FsError> {
     if c.cache.contains(loc) {
         return Ok(());
     }
+    let ipb = c.geo.inodes_per_block();
     let (isz, sub) = (c.geo.inode_size as u64, c.geo.sub_size());
     let per_unit = (sub / isz).max(1);
-    let end = (ino / c.geo.inodes_per_block() + 1) * c.geo.inodes_per_block();
-    let mut next = (ino / per_unit + 1) * per_unit;
-    let mut k = 1u64;
-    while next < end && k <= 32 {
-        let Some(key) = c.rec_key(next) else { break };
-        if !c
-            .locks
-            .held
-            .get(&key)
-            .is_some_and(|m| crate::tok::covers(*m, Mode::Ro))
-            && c.locks.enabled
+    let blk_start = (ino / ipb) * ipb;
+    let units_per_blk = (ipb / per_unit).max(1);
+    let cur_u = (ino - blk_start) / per_unit;
+    let (base_loc, _) = c.inode_loc(blk_start)?;
+    let base_alt = c.cache.alts_of(base_loc);
+
+    let can_coalesce = |c: &Ctx<'_>, u: u64| -> Option<(Loc, TokenKey)> {
+        let u_ino = blk_start + u * per_unit;
+        if u_ino < sysino::FIRST_USER {
+            return None;
+        }
+        let key = c.rec_key(u_ino)?;
+        if c.locks.enabled
+            && !c
+                .locks
+                .held
+                .get(&key)
+                .is_some_and(|m| crate::tok::covers(*m, Mode::Ro))
         {
+            return None;
+        }
+        let l = Loc::new(base_loc.disk, base_loc.off + u * sub);
+        (!c.cache.contains(l)).then_some((l, key))
+    };
+
+    // Walk backward and forward from `cur_u` within the same 64 KiB inode-file
+    // block so `queue_reads` merges the contiguous uncached strip into one I/O.
+    let mut lo = cur_u;
+    while lo > 0 {
+        if can_coalesce(c, lo - 1).is_some() {
+            lo -= 1;
+        } else {
             break;
         }
-        let l = Loc::new(loc.disk, loc.off + k * sub);
-        if !c.cache.contains(l) {
-            let alt = c.cache.alts_of(loc).shifted(k * sub);
-            c.cache.set_alts(l, alt);
+    }
+    let mut hi = cur_u;
+    while hi + 1 < units_per_blk {
+        if can_coalesce(c, hi + 1).is_some() {
+            hi += 1;
+        } else {
+            break;
+        }
+    }
+    for u in lo..=hi {
+        if u == cur_u {
+            continue;
+        }
+        if let Some((l, key)) = can_coalesce(c, u) {
+            c.cache.set_alts(l, base_alt.shifted(u * sub));
             c.cache.tag(l, key);
             c.cache.want(l, sub as usize)?;
         }
-        next += per_unit;
-        k += 1;
     }
     Ok(())
 }

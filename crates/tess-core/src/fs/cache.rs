@@ -682,6 +682,11 @@ impl Cache {
         self.dirty_bytes
     }
 
+    pub fn set_cap(&mut self, cap: usize) {
+        self.cap = cap;
+        self.evict();
+    }
+
     pub fn dirty(&self) -> impl Iterator<Item = Dirty<'_>> {
         self.units
             .iter()

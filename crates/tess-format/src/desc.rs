@@ -50,8 +50,13 @@ pub mod features {
     pub const INCOMPAT_FILESET_LINKS: u64 = 1 << 3;
     /// incompat: regular-file inline data and 2 KiB data subblocks (§7.5, §7.6, §18.4).
     pub const INCOMPAT_SUBBLOCKS: u64 = 1 << 4;
-    pub const INCOMPAT_SUPPORTED: u64 =
-        INCOMPAT_SNAP_SPACES | INCOMPAT_TIERING | INCOMPAT_FILESET_LINKS | INCOMPAT_SUBBLOCKS;
+    /// incompat: inline directory entries in the inode tail (§7.5, §7.8, §18.4).
+    pub const INCOMPAT_DIR_INLINE: u64 = 1 << 5;
+    pub const INCOMPAT_SUPPORTED: u64 = INCOMPAT_SNAP_SPACES
+        | INCOMPAT_TIERING
+        | INCOMPAT_FILESET_LINKS
+        | INCOMPAT_SUBBLOCKS
+        | INCOMPAT_DIR_INLINE;
     pub const RO_COMPAT_SUPPORTED: u64 = 0;
 }
 

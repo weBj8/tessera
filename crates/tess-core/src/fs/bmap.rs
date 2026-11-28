@@ -512,27 +512,27 @@ impl Ctx<'_> {
         let s_sub = self.geo.subs_per_block() as u16;
         if ino >= super::geo::sysino::FIRST_USER {
             let d0 = self.inode(ino)?;
-            if d0.flags & inode::iflags::INLINE_DATA != 0
-                && d0.mode & tess_format::inode::mode::S_IFMT == tess_format::inode::mode::S_IFREG
-            {
+            if d0.flags & inode::iflags::INLINE_DATA != 0 {
                 if !alloc {
                     return Ok(None);
                 }
-                let want0 = if logical > 0
-                    || !self.has_subblocks
-                    || create != Create::Data
-                    || u64::from(need_bytes) >= bs
-                {
-                    s_sub
-                } else {
-                    let bytes = u64::from(need_bytes.max(1)).max(d0.size);
-                    if bytes >= bs {
+                if d0.mode & tess_format::inode::mode::S_IFMT == tess_format::inode::mode::S_IFREG {
+                    let want0 = if logical > 0
+                        || !self.has_subblocks
+                        || create != Create::Data
+                        || u64::from(need_bytes) >= bs
+                    {
                         s_sub
                     } else {
-                        (bytes.div_ceil(self.geo.sub_size()) as u16).clamp(1, s_sub)
-                    }
-                };
-                self.promote_inline(ino, want0)?;
+                        let bytes = u64::from(need_bytes.max(1)).max(d0.size);
+                        if bytes >= bs {
+                            s_sub
+                        } else {
+                            (bytes.div_ceil(self.geo.sub_size()) as u16).clamp(1, s_sub)
+                        }
+                    };
+                    self.promote_inline(ino, want0)?;
+                }
             }
         }
         if alloc {

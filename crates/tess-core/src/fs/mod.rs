@@ -208,6 +208,8 @@ pub(crate) struct Ctx<'a> {
     pub has_fileset_links: bool,
     /// Whether `INCOMPAT_SUBBLOCKS` is active on the descriptor (§7.5, §10.2).
     pub has_subblocks: bool,
+    /// Whether `INCOMPAT_DIR_INLINE` is active on the descriptor (§7.5, §7.8).
+    pub has_dir_inline: bool,
 }
 
 /// Whether the blocks owned by `ino` can change after mkfs. The other
@@ -599,6 +601,9 @@ impl Ctx<'_> {
         let (loc, off) = self.inode_loc(ino)?;
         self.lock(self.rec_key(ino), Mode::Ro, loc)?;
         let (isz, sub) = (self.geo.inode_size, self.geo.sub_size() as usize);
+        if self.locks.enabled && ino >= sysino::FIRST_USER && !self.cache.contains(loc) {
+            ops::prefetch_recs(self, ino)?;
+        }
         self.read(loc, sub)?
             .get(off..off + isz)
             .ok_or(FsError::Corrupt)

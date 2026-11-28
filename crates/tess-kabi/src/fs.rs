@@ -113,6 +113,7 @@ pub struct tess_fs {
     /// Created by the first `tess_fs_mount`, once every disk's label was
     /// verified.
     fs: Option<Fs>,
+    cache_bytes: usize,
     prep: MountPrepare,
     /// `data_start` per disk (index − 1), from its verified label.
     data_start: Vec<Option<u64>>,
@@ -765,6 +766,7 @@ pub unsafe extern "C" fn tess_fs_open(
     let n = p.n_disks() as usize;
     Box::into_raw(Box::new(tess_fs {
         fs: None,
+        cache_bytes: CACHE_BYTES,
         prep: p,
         data_start: alloc::vec![None; n],
         data_end: alloc::vec![u64::MAX; n],
@@ -836,6 +838,7 @@ pub unsafe extern "C" fn tess_fs_open_recovery(
     let recover_files = n.svc.recover_xw_files(&id, failed);
     Box::into_raw(Box::new(tess_fs {
         fs: None,
+        cache_bytes: RECOVERY_CACHE_BYTES,
         prep: p,
         data_start: alloc::vec![None; n_disks],
         data_end: alloc::vec![u64::MAX; n_disks],
@@ -870,6 +873,7 @@ pub unsafe extern "C" fn tess_fs_open_mkfs(blob: *const u8, len: usize) -> *mut 
     let members = req.disks.len();
     Box::into_raw(Box::new(tess_fs {
         fs: None,
+        cache_bytes: CACHE_BYTES,
         prep,
         data_start: alloc::vec![None; n],
         data_end: alloc::vec![u64::MAX; n],
@@ -910,6 +914,7 @@ pub unsafe extern "C" fn tess_fs_open_add_disk(blob: *const u8, len: usize) -> *
     let members = prep.members(n as u32).count();
     Box::into_raw(Box::new(tess_fs {
         fs: None,
+        cache_bytes: CACHE_BYTES,
         prep,
         data_start: alloc::vec![None; n],
         data_end: alloc::vec![u64::MAX; n],
@@ -1661,7 +1666,14 @@ fn open_core(f: &mut tess_fs, disks: Vec<MountDisk>) {
     f.fs = Some(if f.recovery {
         Fs::recovery(p.fs_id, p.slot, disks, RECOVERY_CACHE_BYTES)
     } else {
-        Fs::new(p.fs_id, p.slot, p.node_pos, p.n_nodes, disks, CACHE_BYTES)
+        Fs::new(
+            p.fs_id,
+            p.slot,
+            p.node_pos,
+            p.n_nodes,
+            disks,
+            f.cache_bytes.max(16 << 20),
+        )
     });
     if let Some(x) = f.fs.as_mut() {
         x.set_locking(f.locking);
@@ -1673,8 +1685,29 @@ fn open_core(f: &mut tess_fs, disks: Vec<MountDisk>) {
         x.set_tiering_allowed(p.tiering);
         x.set_fileset_links_allowed(p.fileset_links);
         x.set_subblocks_allowed(p.subblocks);
+        x.set_dir_inline_allowed(p.dir_inline);
         x.set_file_heat(p.file_heat_period_mins, p.file_heat_loss_pct);
         x.set_recover_files(core::mem::take(&mut f.recover_files));
+    }
+}
+
+/// Set the metadata cache capacity (bytes) of `f`, resizing online if already
+/// mounted (§11.10).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_set_cache_bytes(f: *mut tess_fs, bytes: usize) {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return;
+    };
+    let cap = bytes.max(16 << 20);
+    f.cache_bytes = cap;
+    if !f.recovery
+        && let Some(x) = f.fs.as_mut()
+    {
+        x.set_cache_bytes(cap);
     }
 }
 
@@ -3329,6 +3362,33 @@ pub unsafe extern "C" fn tess_fs_enable_subblocks(f: *mut tess_fs) -> i32 {
     result(f.fs().and_then(Fs::enable_subblocks), |()| {})
 }
 
+/// Whether `MOUNT_PREPARE` enabled inline directories on a rw mount whose
+/// descriptor does not yet carry `INCOMPAT_DIR_INLINE` (§18.4).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_wants_dir_inline(f: *mut tess_fs) -> u8 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return 0;
+    };
+    u8::from(!f.recovery && f.mkfs.is_none() && f.fs.as_ref().is_some_and(Fs::wants_dir_inline))
+}
+
+/// Enable `INCOMPAT_DIR_INLINE` on the mounted file system under the barrier.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_enable_dir_inline(f: *mut tess_fs) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    result(f.fs().and_then(Fs::enable_dir_inline), |()| {})
+}
+
 /// Read inline bytes of `ino` (live or snapshot view) into `buf[..cap]`: sets
 /// `*is_inline` to `1` and `*out_len` to the bytes copied if `INLINE_DATA` is
 /// set, or `*is_inline` to `0` if `ino` is block-mapped (§7.5).
@@ -3451,6 +3511,32 @@ pub unsafe extern "C" fn tess_fs_compact_inline(
     result(
         f.fs()
             .and_then(|x| x.compact_inline(ino, src, size, ts(now))),
+        // SAFETY: caller contract.
+        |ok| unsafe { put(compacted, u8::from(ok)) },
+    )
+}
+
+/// Compact a single-block (`depth = 0`) user directory into `INLINE_DATA`
+/// (`restripe`, §7.5, §7.8, §18.2). Sets `*compacted` to `1` if compacted.
+///
+/// # Safety
+/// `f` must be live; `compacted` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_compact_dir_inline(
+    f: *mut tess_fs,
+    dir: u64,
+    now: tess_ts,
+    compacted: *mut u8,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    if split_view(dir).1.is_some() {
+        return -30; // EROFS
+    }
+    result(
+        f.fs().and_then(|x| x.compact_dir_inline(dir, ts(now))),
         // SAFETY: caller contract.
         |ok| unsafe { put(compacted, u8::from(ok)) },
     )
@@ -4598,17 +4684,31 @@ pub unsafe extern "C" fn tess_fs_tok_granted_range(
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn tess_fs_tok_granted_extra(
     f: *mut tess_fs,
     key_type: u32,
     ino: u64,
     got: u32,
     seq: u64,
+    new_start: *mut u64,
+    new_end: *mut u64,
 ) {
+    // SAFETY: caller contract.
+    unsafe {
+        put(new_start, 0);
+        put(new_end, 0);
+    }
     // SAFETY: caller contract.
     let Some(f) = (unsafe { fs(f) }) else { return };
     if let (Some(k), Some(m)) = (key(key_type, ino), mode(got)) {
-        f.tok.granted_extra(k, m, seq);
+        if let Some(r) = f.tok.granted_extra(k, m, seq) {
+            // SAFETY: caller contract.
+            unsafe {
+                put(new_start, r.start);
+                put(new_end, r.end);
+            }
+        }
         if key_is_meta(key_type)
             && let Some(x) = f.fs.as_mut()
             && !x.is_tok_revoking(&k)
@@ -4666,6 +4766,150 @@ pub unsafe extern "C" fn tess_fs_tok_prefetch(
         c += 1;
     }
     c as u32
+}
+
+/// Read-token piggybacking candidates (`TESS_MODE_RO`) when fetching
+/// `TESS_KEY_INOREC` (`unit`) in `RO` (§9.3). Returns how many.
+///
+/// # Safety
+/// `f` live; the three arrays writable for `n` elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_prefetch_ro_inorec(
+    f: *mut tess_fs,
+    unit: u64,
+    key_type: *mut u32,
+    key_ino: *mut u64,
+    mode_out: *mut u32,
+    n: u32,
+) -> u32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return 0;
+    };
+    let (Some(x), tok) = (f.fs.as_mut(), &f.tok) else {
+        return 0;
+    };
+    let keys = x.ro_inorec_keys(unit, n as usize, |k| {
+        tess_core::tok::covers(tok.mode(k), tess_proto::types::Mode::Ro)
+    });
+    let mut c = 0usize;
+    for k in keys {
+        if c == n as usize {
+            break;
+        }
+        let Some((t, i)) = crate::key_c(&k) else {
+            continue;
+        };
+        // SAFETY: c < n.
+        unsafe {
+            *key_type.add(c) = t;
+            *key_ino.add(c) = i;
+            *mode_out.add(c) = crate::TESS_MODE_RO;
+        }
+        c += 1;
+    }
+    c as u32
+}
+
+/// Read-token piggybacking candidates (`TESS_MODE_RO`) when opening regular
+/// file `ino` in parent `dir` read-only (§9.3): `Range { ino }` plus sibling
+/// regular files' `Open` and `Range` keys. Returns how many.
+///
+/// # Safety
+/// `f` live; the three arrays writable for `n` elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_prefetch_ro_open(
+    f: *mut tess_fs,
+    dir: u64,
+    ino: u64,
+    key_type: *mut u32,
+    key_ino: *mut u64,
+    mode_out: *mut u32,
+    n: u32,
+) -> u32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return 0;
+    };
+    let (Some(x), tok) = (f.fs.as_mut(), &f.tok) else {
+        return 0;
+    };
+    let keys = x.ro_open_keys(dir, ino, n as usize, |k| {
+        tess_core::tok::covers(tok.mode(k), tess_proto::types::Mode::Ro)
+    });
+    let mut c = 0usize;
+    for k in keys {
+        if c == n as usize {
+            break;
+        }
+        let Some((t, i)) = crate::key_c(&k) else {
+            continue;
+        };
+        // SAFETY: c < n.
+        unsafe {
+            *key_type.add(c) = t;
+            *key_ino.add(c) = i;
+            *mode_out.add(c) = crate::TESS_MODE_RO;
+        }
+        c += 1;
+    }
+    c as u32
+}
+
+/// Representative child inode numbers in `dir` whose `InodeRec` subblock is not
+/// yet cached (`DirPrefetch`, §11.5; at most `n`). Returns how many.
+///
+/// # Safety
+/// `f` live; `out` writable for `n` elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_dir_uncached_inos(
+    f: *mut tess_fs,
+    dir: u64,
+    out: *mut u64,
+    n: u32,
+) -> u32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return 0;
+    };
+    let Some(x) = f.fs.as_mut() else {
+        return 0;
+    };
+    let inos = x.dir_uncached_inos(dir, n as usize);
+    for (i, &ino) in inos.iter().enumerate() {
+        // SAFETY: `inos.len() <= n`.
+        unsafe { *out.add(i) = ino };
+    }
+    inos.len() as u32
+}
+
+/// Up to `n` sibling regular-file inode numbers after `after_ino` in `dir`'s
+/// cached entries for small-file sibling readahead (`DirPrefetch`, §11.5).
+///
+/// # Safety
+/// `f` live; `out` writable for `n` elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_dir_small_siblings(
+    f: *mut tess_fs,
+    dir: u64,
+    after_ino: u64,
+    max_bytes: u64,
+    out: *mut u64,
+    n: u32,
+) -> u32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return 0;
+    };
+    let Some(x) = f.fs.as_mut() else {
+        return 0;
+    };
+    let inos = x.dir_small_siblings(dir, after_ino, max_bytes, n as usize);
+    for (i, &ino) in inos.iter().enumerate() {
+        // SAFETY: `inos.len() <= n`.
+        unsafe { *out.add(i) = ino };
+    }
+    inos.len() as u32
 }
 
 /// The keys a node uses on the files a directory's metanode creates for

@@ -336,8 +336,10 @@ static struct dentry *tess_lookup(struct inode *dir, struct dentry *d,
 	err = TESS_RUN_RD(s, tess_fs_lookup(s->fs, dir->i_ino, d->d_name.name,
 					    d->d_name.len, &a));
 	tess_meta_end(s);
-	if (!err)
+	if (!err) {
 		inode = tess_iget(dir->i_sb, &a);
+		tess_dir_prefetch_meta(dir);
+	}
 	else if (err != -ENOENT)
 		return ERR_PTR(err);
 	if (IS_ERR(inode))
@@ -1871,6 +1873,8 @@ static int tess_readdir(struct file *file, struct dir_context *ctx)
 		tess_meta_end(s);
 		if (err)
 			break;
+		if (n >= 2)
+			tess_dir_prefetch_meta(dir);
 		for (i = 0; i < n; i++) {
 			if (!dir_emit(ctx, e[i].name, e[i].name_len, e[i].ino,
 				      e[i].ftype))

@@ -212,6 +212,7 @@ struct tess_tok_extra {
 	u64 ino[TESS_TOK_EXTRA_MAX];
 	u32 mode[TESS_TOK_EXTRA_MAX];
 	u64 seq[TESS_TOK_EXTRA_MAX];
+	struct tess_brange added[TESS_TOK_EXTRA_MAX];
 };
 void *tess_buf_alloc(size_t size, gfp_t gfp);
 void tess_buf_free(void *p, size_t size);
@@ -467,6 +468,9 @@ struct tess_sb {
 	spinlock_t bufs_lock;
 	int n_bufs;
 	void *bufs[TESS_BUF_POOL];
+	/* In-flight directory metadata / small-file prefetch items on ra_wq. */
+	atomic_t ra_dir_active;
+	unsigned long pool_sync_at;
 };
 
 /* In-core inode. */
@@ -516,6 +520,10 @@ struct tess_inode {
 	/* Uncached disk read seen since last FILE_HEAT bump (§17.4). */
 	atomic_t uncached_read;
 	unsigned long heat_at;
+	/* Directory small-file sibling readahead state (§11.5). */
+	u64 sf_prev_ino;
+	u64 sf_cursor;
+	u32 sf_batches;
 };
 
 /* Minimum interval between FILE_HEAT updates per inode per node (§17.4). */
@@ -716,6 +724,8 @@ static inline u64 tess_now_ms(void)
 
 int tess_tok_open_once(struct tess_sb *s, u64 ino, u32 mode, u32 *got,
 		       u64 *seq);
+int tess_tok_open_ro_once(struct tess_sb *s, u64 dir_ino, u64 ino, u32 *got,
+			  u64 *seq);
 int tess_tok_get_or_ship(struct tess_sb *s, u64 dir, u32 mode, u32 *node);
 int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode);
 struct tess_tok_extra;
@@ -742,6 +752,7 @@ void tess_range_granted(struct tess_sb *s, u64 ino, u32 got, u64 seq);
 void tess_tok_put_mode(struct tess_sb *s, u32 key_type, u64 ino, u32 mode);
 /* Pin a Flock/Open token; a holder that keeps it fails it without wait. */
 int tess_pin_held(struct tess_sb *s, u32 kt, u64 ino, u32 mode, bool wait);
+int tess_pin_open(struct tess_sb *s, u64 dir_ino, u64 ino, bool ro_data);
 /* A new MOUNT_PREPARE: live mounts of its file system take its policy. */
 void tess_prepare_changed(const void *blob, size_t len);
 /* Snapshots in the namespace (vfs/snap.c, §16.1). */
@@ -921,6 +932,7 @@ int tess_parallel(struct workqueue_struct *wq, int n,
 /* Block copy jobs (§18.2, module parameters): files moved at once per
  * node, and the node's cap on their I/O in MiB/s (0: none). */
 extern unsigned int tess_job_workers;
+size_t tess_meta_cache_bytes(void);
 int tess_job_throttle(size_t bytes, u64 start_ns);
 bool tess_fg_active(void);
 static inline void tess_fg_touch(void)
@@ -971,6 +983,7 @@ extern const struct file_operations tess_dir_fops;
 struct inode *tess_iget(struct super_block *sb, const struct tess_attr *a);
 void tess_iupdate(struct super_block *sb, const struct tess_attr *a,
 		  bool freed);
+void tess_dir_prefetch_meta(struct inode *dir);
 
 /* Namespace operations on inode numbers (vfs/inode.c), for the VFS and a
  * directory's metanode (§9.8). */

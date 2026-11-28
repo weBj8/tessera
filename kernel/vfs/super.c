@@ -45,6 +45,9 @@ static struct inode *tess_alloc_inode(struct super_block *sb)
 	INIT_LIST_HEAD(&ti->uw_dios);
 	atomic_set(&ti->uncached_read, 0);
 	ti->heat_at = 0;
+	ti->sf_prev_ino = 0;
+	ti->sf_cursor = 0;
+	ti->sf_batches = 0;
 	return &ti->vfs;
 }
 
@@ -630,6 +633,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	INIT_LIST_HEAD(&s->ioends);
 	INIT_WORK(&s->ioend_work, tess_ioend_work);
 	atomic_set(&s->ioend_blocks, 0);
+	atomic_set(&s->ra_dir_active, 0);
 	init_waitqueue_head(&s->ioend_wq);
 	mutex_init(&s->alloc_lock);
 	INIT_DELAYED_WORK(&s->alloc_work, tess_alloc_work);
@@ -664,6 +668,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 		kfree(s);
 		return -ENODEV;
 	}
+	tess_fs_set_cache_bytes(s->fs, tess_meta_cache_bytes());
 	s->token_server = tess_fs_ids(s->fs, s->fs_id);
 	err = tess_retire_withdrawn(s->fs_id);
 	if (err) {
@@ -686,6 +691,8 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 			err = TESS_RUN(s, tess_fs_enable_tiering(s->fs));
 		if (!err && tess_fs_wants_subblocks(s->fs))
 			err = TESS_RUN(s, tess_fs_enable_subblocks(s->fs));
+		if (!err && tess_fs_wants_dir_inline(s->fs))
+			err = TESS_RUN(s, tess_fs_enable_dir_inline(s->fs));
 		if (!err)
 			err = TESS_RUN(s, tess_fs_getattr(s->fs, TESS_ROOT_INO,
 							  &root));

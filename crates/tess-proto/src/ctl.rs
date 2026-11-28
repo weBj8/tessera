@@ -353,6 +353,10 @@ pub struct MountPrepare {
     /// `restripe`/`migrate` space compaction; committed feature level 12 or
     /// more, §7.5, §7.6, §10.2, §10.3, §18.4).
     pub subblocks: bool,
+    /// Allow setting `INCOMPAT_DIR_INLINE` (inline directory entries in the
+    /// inode record tail and online `restripe` compaction of depth-0
+    /// directories; committed feature level 13 or more, §7.5, §7.8, §18.4).
+    pub dir_inline: bool,
 }
 
 /// Largest write-cache threshold (GPFS: 64 KiB, in steps of 4 KiB).
@@ -540,6 +544,7 @@ impl Mkfs {
             token_managers: Vec::new(),
             fileset_links: false,
             subblocks: false,
+            dir_inline: false,
         }
     }
 }

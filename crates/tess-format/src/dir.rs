@@ -556,3 +556,243 @@ impl<'a> DirBlock<'a> {
         Ok(n - kept)
     }
 }
+
+/// Read-only view over packed inline directory entries in an inode record tail
+/// (`INLINE_DATA` on `S_IFDIR`, §7.5, §7.8).
+///
+/// Entries are stored contiguously in `p[..d.size]` (no 8-byte padding, no slot
+/// array), sorted strictly by `(key(hash), coll)` with the same collision index
+/// assignment and readdir cookies as [`DirBlock`].
+pub struct InlineDirRef<'a> {
+    p: &'a [u8],
+}
+
+impl<'a> InlineDirRef<'a> {
+    pub fn new(p: &'a [u8]) -> Result<Self, FormatError> {
+        let v = Self { p };
+        v.validate()?;
+        Ok(v)
+    }
+
+    fn decode_at(p: &'a [u8], off: usize) -> Result<(Entry<'a>, usize), FormatError> {
+        let s = p.get(off..).ok_or(FormatError::Truncated)?;
+        if s.len() < EHDR {
+            return Err(FormatError::Inconsistent);
+        }
+        let mut r = Reader::new(s);
+        let ino = r.u64()?;
+        let hash = r.u64()?;
+        let igen = r.u32()?;
+        let coll = r.u16()?;
+        let ftype = r.u8()?;
+        let len = usize::from(r.u8()?);
+        if len == 0 || len > MAX_NAME {
+            return Err(FormatError::Inconsistent);
+        }
+        let name = r.take(len)?;
+        Ok((
+            Entry {
+                ino,
+                hash,
+                igen,
+                coll,
+                ftype,
+                name,
+            },
+            off + EHDR + len,
+        ))
+    }
+
+    pub fn validate(&self) -> Result<(), FormatError> {
+        let mut off = 0usize;
+        let mut prev: Option<(u64, u16)> = None;
+        while off < self.p.len() {
+            let (e, next) = Self::decode_at(self.p, off)?;
+            let k = (key(e.hash), e.coll);
+            if prev.is_some_and(|p| p >= k) {
+                return Err(FormatError::Inconsistent);
+            }
+            prev = Some(k);
+            off = next;
+        }
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.p.is_empty()
+    }
+
+    /// Decode the entry at `off` (`0` for the start), returning `(entry, next_off)`.
+    pub fn next_at(&self, off: usize) -> Result<Option<(Entry<'a>, usize)>, FormatError> {
+        if off >= self.p.len() {
+            return Ok(None);
+        }
+        Self::decode_at(self.p, off).map(Some)
+    }
+
+    pub fn find(&self, hash: u64, name: &[u8]) -> Result<Option<Entry<'a>>, FormatError> {
+        let target_k = key(hash);
+        let mut off = 0usize;
+        while let Some((e, next)) = self.next_at(off)? {
+            let ek = key(e.hash);
+            if ek > target_k {
+                break;
+            }
+            if ek == target_k && e.hash == hash && e.name == name {
+                return Ok(Some(e));
+            }
+            off = next;
+        }
+        Ok(None)
+    }
+
+    /// Spill all inline entries into freshly initialized `DirBlock` payload `pl`,
+    /// preserving `(hash, coll)` cookies.
+    pub fn spill_into_block(&self, pl: &mut [u8]) -> Result<(), FormatError> {
+        let mut blk = DirBlock::init(pl)?;
+        let mut off = 0usize;
+        while let Some((e, next)) = self.next_at(off)? {
+            blk.insert_raw(e.ino, e.igen, e.hash, e.coll, e.ftype, e.name)?;
+            off = next;
+        }
+        Ok(())
+    }
+}
+
+/// In-place mutator for packed inline directory entries in an inode record tail.
+pub struct InlineDir;
+
+impl InlineDir {
+    /// Insert `(ino, igen, hash, ftype, name)` into `tail[..cap]` where
+    /// `tail[..used]` holds valid packed entries. Returns `Ok(None)` when the
+    /// new entry does not fit in `cap` (caller spills to logical block 0).
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_in_place(
+        tail: &mut [u8],
+        used: usize,
+        cap: usize,
+        ino: u64,
+        igen: u32,
+        hash: u64,
+        ftype: u8,
+        name: &[u8],
+    ) -> Result<Option<(u16, usize)>, FormatError> {
+        if name.is_empty() || name.len() > MAX_NAME || cap > tail.len() || used > cap {
+            return Err(FormatError::OutOfRange);
+        }
+        let target_k = key(hash);
+        let mut coll: u16 = 0;
+        let mut ins_off: Option<usize> = None;
+        {
+            let v = InlineDirRef::new(tail.get(..used).ok_or(FormatError::Truncated)?)?;
+            let mut off = 0usize;
+            while let Some((e, next)) = v.next_at(off)? {
+                if e.hash == hash && e.name == name {
+                    return Err(FormatError::Exists);
+                }
+                let ek = key(e.hash);
+                if ins_off.is_none() {
+                    if ek < target_k {
+                        // keep scanning
+                    } else if ek == target_k && e.coll == coll {
+                        coll = coll.checked_add(1).ok_or(FormatError::NoSpace)?;
+                    } else {
+                        ins_off = Some(off);
+                    }
+                }
+                off = next;
+            }
+        }
+        let esz = EHDR + name.len();
+        if used + esz > cap {
+            return Ok(None);
+        }
+        let pos = ins_off.unwrap_or(used);
+        let area = tail.get_mut(..cap).ok_or(FormatError::Truncated)?;
+        area.copy_within(pos..used, pos + esz);
+        {
+            let dst = area.get_mut(pos..pos + esz).ok_or(FormatError::Truncated)?;
+            let mut w = Writer::new(dst);
+            w.u64(ino)?;
+            w.u64(hash)?;
+            w.u32(igen)?;
+            w.u16(coll)?;
+            w.u8(ftype)?;
+            w.u8(name.len() as u8)?;
+            w.bytes(name)?;
+        }
+        Ok(Some((coll, used + esz)))
+    }
+
+    /// Remove `(hash, name)` from `tail[..used]` (inside `tail[..cap]`),
+    /// returning `(removed_ino, removed_igen, new_used)`.
+    pub fn remove_in_place(
+        tail: &mut [u8],
+        used: usize,
+        cap: usize,
+        hash: u64,
+        name: &[u8],
+    ) -> Result<(u64, u32, usize), FormatError> {
+        if cap > tail.len() || used > cap {
+            return Err(FormatError::OutOfRange);
+        }
+        let mut found: Option<(usize, usize, u64, u32)> = None;
+        {
+            let v = InlineDirRef::new(tail.get(..used).ok_or(FormatError::Truncated)?)?;
+            let target_k = key(hash);
+            let mut off = 0usize;
+            while let Some((e, next)) = v.next_at(off)? {
+                let ek = key(e.hash);
+                if ek > target_k {
+                    break;
+                }
+                if ek == target_k && e.hash == hash && e.name == name {
+                    found = Some((off, next, e.ino, e.igen));
+                    break;
+                }
+                off = next;
+            }
+        }
+        let Some((off, next, ino, igen)) = found else {
+            return Err(FormatError::NotFound);
+        };
+        let esz = next - off;
+        let new_used = used - esz;
+        let area = tail.get_mut(..cap).ok_or(FormatError::Truncated)?;
+        area.copy_within(next..used, off);
+        area.get_mut(new_used..used)
+            .ok_or(FormatError::Truncated)?
+            .fill(0);
+        Ok((ino, igen, new_used))
+    }
+
+    /// Pack all entries of `blk` into `dst` (length = inline capacity),
+    /// preserving `(hash, coll)`. Returns `Ok(None)` when they do not fit.
+    pub fn pack_from_block(
+        blk: &DirBlockRef<'_>,
+        dst: &mut [u8],
+    ) -> Result<Option<usize>, FormatError> {
+        let n = blk.count();
+        let mut total = 0usize;
+        for i in 0..n {
+            let e = blk.entry(i)?;
+            total += EHDR + e.name.len();
+            if total > dst.len() {
+                return Ok(None);
+            }
+        }
+        dst.fill(0);
+        let mut w = Writer::new(dst.get_mut(..total).ok_or(FormatError::Truncated)?);
+        for i in 0..n {
+            let e = blk.entry(i)?;
+            w.u64(e.ino)?;
+            w.u64(e.hash)?;
+            w.u32(e.igen)?;
+            w.u16(e.coll)?;
+            w.u8(e.ftype)?;
+            w.u8(e.name.len() as u8)?;
+            w.bytes(e.name)?;
+        }
+        Ok(Some(total))
+    }
+}

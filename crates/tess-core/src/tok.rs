@@ -1473,12 +1473,13 @@ impl TokClient {
     /// A token granted unasked, along with another (prefetch): installed
     /// like [`TokClient::granted`] but without the post-grant grace (no
     /// operation of this node is waiting for it).
-    pub fn granted_extra(&mut self, key: TokenKey, mode: Mode, seq: u64) {
-        self.granted(key, mode, seq);
+    pub fn granted_extra(&mut self, key: TokenKey, mode: Mode, seq: u64) -> Option<Range64> {
+        let added = self.granted_range_at(key, mode, Range64::FULL, seq, 0);
         self.fresh.remove(&key);
         if let Some(h) = self.toks.get_mut(&key) {
             h.fresh = false;
         }
+        added
     }
 
     /// An operation that waited for tokens has used them: end the

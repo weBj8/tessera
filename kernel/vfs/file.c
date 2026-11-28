@@ -2259,6 +2259,352 @@ static void tess_maybe_bump_heat(struct inode *inode)
 	tess_meta_end(s);
 }
 
+/*
+ * Directory prefetch (DirPrefetch, §11.5):
+ * 1) tess_dir_prefetch_meta: background InodeRec strip prefetch for uncached
+ *    entries of a directory being scanned or looked up.
+ * 2) tess_small_file_ra: once >= 2 small regular files (<= 256 KiB) in the
+ *    same directory are read, prefetch up to 16 sibling small files into the
+ *    page cache in parallel via tess_rw_many.
+ */
+#define TESS_DIR_RA_MAX_ACTIVE	8
+#define TESS_DIR_PF_UNITS	32
+#define TESS_SMALL_RA_MAX	(256U * 1024U)
+#define TESS_SF_FILES		16
+#define TESS_SF_BLOCKS		32
+#define TESS_SF_PAGES_PER_BLK	TESS_BATCH
+
+struct tess_dir_pf_work {
+	struct work_struct work;
+	struct tess_sb *s;
+	u32 n;
+	u64 inos[TESS_DIR_PF_UNITS];
+};
+
+static void tess_dir_pf_work_fn(struct work_struct *wk)
+{
+	struct tess_dir_pf_work *w =
+		container_of(wk, struct tess_dir_pf_work, work);
+	struct tess_sb *s = w->s;
+	struct tess_attr a;
+	u32 i;
+
+	if (READ_ONCE(s->mounted) && !READ_ONCE(s->withdrawn) &&
+	    !READ_ONCE(s->expelled) && !tess_meta_begin(s, TESS_MODE_RO)) {
+		for (i = 0; i < w->n; i++) {
+			if (!READ_ONCE(s->mounted) || READ_ONCE(s->withdrawn) ||
+			    READ_ONCE(s->expelled))
+				break;
+			TESS_RUN_RD(s, tess_fs_getattr(s->fs, w->inos[i], &a));
+		}
+		tess_meta_end(s);
+		atomic64_inc(&s->cnt.prefetch_ios);
+	}
+	atomic_dec(&s->ra_dir_active);
+	kfree(w);
+}
+
+void tess_dir_prefetch_meta(struct inode *dir)
+{
+	struct tess_sb *s = TESS_SB(dir->i_sb);
+	struct tess_dir_pf_work *w;
+
+	if (!READ_ONCE(s->mounted) || READ_ONCE(s->withdrawn) ||
+	    READ_ONCE(s->expelled) || tess_is_snap_ino(dir->i_ino) ||
+	    atomic_read(&s->ra_dir_active) >= TESS_DIR_RA_MAX_ACTIVE)
+		return;
+	w = kmalloc(sizeof(*w), GFP_NOFS | __GFP_NOWARN);
+	if (!w)
+		return;
+	tess_lock(s);
+	w->n = tess_fs_dir_uncached_inos(s->fs, dir->i_ino, w->inos,
+					 TESS_DIR_PF_UNITS);
+	tess_unlock(s);
+	if (!w->n || atomic_inc_return(&s->ra_dir_active) >
+		     TESS_DIR_RA_MAX_ACTIVE) {
+		if (w->n)
+			atomic_dec(&s->ra_dir_active);
+		kfree(w);
+		return;
+	}
+	INIT_WORK(&w->work, tess_dir_pf_work_fn);
+	w->s = s;
+	queue_work(tm.ra_wq, &w->work);
+}
+
+struct tess_sf_ra_work {
+	struct work_struct work;
+	struct tess_sb *s;
+	u32 n;
+	u64 inos[TESS_SF_FILES];
+};
+
+struct tess_sf_item {
+	struct inode *inode;
+	struct folio *f[TESS_SF_PAGES_PER_BLK];
+	int nf;
+	loff_t pos;
+	struct tess_loc loc;
+	void *buf;
+};
+
+struct tess_sf_batch {
+	struct {
+		struct inode *inode;
+		u64 end;
+	} held[TESS_SF_FILES];
+	int nh;
+	struct tess_sf_item items[TESS_SF_BLOCKS];
+	int nb;
+	struct tess_rw rw[TESS_SF_BLOCKS];
+	u32 nr;
+};
+
+static bool sf_inode_cached(struct super_block *sb, u64 ino)
+{
+	struct inode *inode = ilookup(sb, ino);
+	struct folio *f0;
+	bool up = false;
+
+	if (!inode)
+		return false;
+	f0 = filemap_get_folio(inode->i_mapping, 0);
+	if (!IS_ERR(f0)) {
+		up = folio_test_uptodate(f0);
+		folio_put(f0);
+	}
+	iput(inode);
+	return up;
+}
+
+static void sf_queue_blocks(struct tess_sb *s, struct inode *inode, u64 size,
+			    struct tess_sf_batch *b)
+{
+	u64 bs = s->block_size, nblk = DIV_ROUND_UP_ULL(size, bs), blk;
+
+	for (blk = 0; blk < nblk && b->nb < TESS_SF_BLOCKS; blk++) {
+		pgoff_t p0 = (blk * bs) >> PAGE_SHIFT;
+		pgoff_t p1 = min_t(pgoff_t, DIV_ROUND_UP_ULL(size, PAGE_SIZE),
+				   ((blk + 1) * bs) >> PAGE_SHIFT);
+		struct tess_sf_item *it = &b->items[b->nb];
+		bool inl = false, skip = false;
+		pgoff_t p;
+		int j;
+
+		if (p0 >= p1 ||
+		    tess_map_how_bytes(inode, blk * bs, 0, TESS_MAP_READ,
+				       &it->loc, &inl, NULL) || inl)
+			break;
+		it->buf = tess_buf_get(s);
+		if (!it->buf)
+			break;
+		it->inode = inode;
+		it->pos = blk * bs;
+		it->nf = 0;
+		for (p = p0; p < p1 && it->nf < TESS_SF_PAGES_PER_BLK; p++) {
+			struct folio *fl = __filemap_get_folio(
+				inode->i_mapping, p,
+				FGP_LOCK | FGP_CREAT | FGP_NOWAIT, GFP_NOFS);
+
+			if (IS_ERR(fl)) {
+				skip = true;
+				break;
+			}
+			if (folio_test_uptodate(fl) ||
+			    folio_nr_pages(fl) != 1) {
+				folio_unlock(fl);
+				folio_put(fl);
+				skip = true;
+				break;
+			}
+			it->f[it->nf++] = fl;
+		}
+		if (skip || !it->nf) {
+			for (j = 0; j < it->nf; j++) {
+				folio_unlock(it->f[j]);
+				folio_put(it->f[j]);
+			}
+			tess_buf_put(s, it->buf);
+			continue;
+		}
+		if (it->loc.disk) {
+			size_t len = (size_t)it->nf << PAGE_SHIFT;
+			size_t io_len = min_t(size_t, len, it->loc.len);
+
+			tess_piece_wait_block(inode, blk);
+			b->rw[b->nr++] = (struct tess_rw){
+				.l = it->loc,
+				.buf = it->buf,
+				.len = io_len,
+			};
+		}
+		b->nb++;
+	}
+}
+
+static void tess_sf_ra_work_fn(struct work_struct *wk)
+{
+	struct tess_sf_ra_work *w =
+		container_of(wk, struct tess_sf_ra_work, work);
+	struct tess_sb *s = w->s;
+	struct tess_sf_batch *b;
+	int i, j, err;
+
+	if (!READ_ONCE(s->mounted) || READ_ONCE(s->withdrawn) ||
+	    READ_ONCE(s->expelled) || !down_read_trylock(&s->sb->s_umount))
+		goto out_dec;
+	b = kvzalloc(sizeof(*b), GFP_NOFS | __GFP_NOWARN);
+	if (!b)
+		goto out_umount;
+	for (i = 0; i < w->n && b->nb < TESS_SF_BLOCKS; i++) {
+		struct tess_attr a;
+		struct inode *inode;
+		u64 end;
+
+		if (!READ_ONCE(s->mounted) || READ_ONCE(s->withdrawn) ||
+		    READ_ONCE(s->expelled))
+			break;
+		if (sf_inode_cached(s->sb, w->inos[i]))
+			continue;
+		if (tess_meta_begin(s, TESS_MODE_RO))
+			break;
+		err = TESS_RUN_RD(s, tess_fs_getattr(s->fs, w->inos[i], &a));
+		tess_meta_end(s);
+		if (err || !S_ISREG(a.mode) || !a.size ||
+		    a.size > TESS_SMALL_RA_MAX)
+			continue;
+		inode = tess_iget(s->sb, &a);
+		if (IS_ERR(inode))
+			continue;
+		end = round_up(a.size, s->block_size);
+		if (range_get_bytes(inode, TESS_MODE_RO, 0, end)) {
+			iput(inode);
+			continue;
+		}
+		b->held[b->nh].inode = inode;
+		b->held[b->nh].end = end;
+		b->nh++;
+		if (a.size <= TESS_INLINE_MAX) {
+			struct folio *f0 = __filemap_get_folio(
+				inode->i_mapping, 0,
+				FGP_LOCK | FGP_CREAT | FGP_NOWAIT, GFP_NOFS);
+
+			if (!IS_ERR(f0)) {
+				if (!folio_test_uptodate(f0) &&
+				    !tess_read_page(inode, f0))
+					folio_mark_uptodate(f0);
+				folio_unlock(f0);
+				folio_put(f0);
+			}
+		} else {
+			sf_queue_blocks(s, inode, a.size, b);
+		}
+	}
+	err = b->nr ? tess_rw_many(s, b->rw, b->nr) : 0;
+	if (!err && b->nr)
+		atomic64_add(b->nr, &s->cnt.prefetch_ios);
+	for (i = 0; i < b->nb; i++) {
+		struct tess_sf_item *it = &b->items[i];
+		loff_t size = i_size_read(it->inode);
+		size_t total = (size_t)it->nf << PAGE_SHIFT;
+		size_t io_len = it->loc.disk ? min_t(size_t, total, it->loc.len) : 0;
+
+		if (!err && it->loc.disk)
+			atomic_set(&TESS_I(it->inode)->uncached_read, 1);
+		if (!err && it->loc.disk && io_len < total)
+			memset(it->buf + io_len, 0, total - io_len);
+		for (j = 0; j < it->nf; j++) {
+			loff_t fpos = it->pos + ((loff_t)j << PAGE_SHIFT);
+
+			if (!err) {
+				if (it->loc.disk)
+					memcpy_to_folio(
+						it->f[j], 0,
+						it->buf + ((size_t)j << PAGE_SHIFT),
+						PAGE_SIZE);
+				else
+					folio_zero_range(it->f[j], 0, PAGE_SIZE);
+				if (fpos + PAGE_SIZE > size)
+					folio_zero_segment(
+						it->f[j],
+						max_t(loff_t, size - fpos, 0),
+						PAGE_SIZE);
+				folio_mark_uptodate(it->f[j]);
+			}
+			folio_unlock(it->f[j]);
+			folio_put(it->f[j]);
+		}
+		tess_buf_put(s, it->buf);
+	}
+	for (i = 0; i < b->nh; i++) {
+		range_put_bytes(b->held[i].inode, TESS_MODE_RO, 0,
+				b->held[i].end);
+		iput(b->held[i].inode);
+	}
+	kvfree(b);
+out_umount:
+	up_read(&s->sb->s_umount);
+out_dec:
+	atomic_dec(&s->ra_dir_active);
+	kfree(w);
+}
+
+static void tess_small_file_ra(struct file *file)
+{
+	struct inode *inode = file_inode(file);
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	loff_t size = i_size_read(inode);
+	struct dentry *parent;
+	struct inode *dir;
+	struct tess_inode *dti;
+	struct tess_sf_ra_work *w;
+	u64 prev, cur_after;
+
+	if (size <= 0 || size > TESS_SMALL_RA_MAX ||
+	    tess_is_snap_ino(inode->i_ino) || !READ_ONCE(s->mounted) ||
+	    READ_ONCE(s->withdrawn) || READ_ONCE(s->expelled) ||
+	    atomic_read(&s->ra_dir_active) >= TESS_DIR_RA_MAX_ACTIVE)
+		return;
+	parent = dget_parent(file_dentry(file));
+	dir = d_inode(parent);
+	if (!dir || dir->i_sb != inode->i_sb) {
+		dput(parent);
+		return;
+	}
+	dti = TESS_I(dir);
+	prev = xchg(&dti->sf_prev_ino, inode->i_ino);
+	cur_after = READ_ONCE(dti->sf_cursor);
+	if (!prev || prev == inode->i_ino || READ_ONCE(dti->sf_batches) >= 16 ||
+	    (cur_after && cur_after != inode->i_ino && cur_after != prev)) {
+		dput(parent);
+		return;
+	}
+	w = kmalloc(sizeof(*w), GFP_NOFS | __GFP_NOWARN);
+	if (!w) {
+		dput(parent);
+		return;
+	}
+	tess_lock(s);
+	w->n = tess_fs_dir_small_siblings(s->fs, dir->i_ino,
+					  cur_after ?: inode->i_ino,
+					  TESS_SMALL_RA_MAX, w->inos,
+					  TESS_SF_FILES);
+	tess_unlock(s);
+	if (w->n && atomic_inc_return(&s->ra_dir_active) <=
+		    TESS_DIR_RA_MAX_ACTIVE) {
+		WRITE_ONCE(dti->sf_cursor, w->inos[w->n - 1]);
+		WRITE_ONCE(dti->sf_batches, READ_ONCE(dti->sf_batches) + 1);
+		INIT_WORK(&w->work, tess_sf_ra_work_fn);
+		w->s = s;
+		queue_work(tm.ra_wq, &w->work);
+	} else {
+		if (w->n)
+			atomic_dec(&s->ra_dir_active);
+		kfree(w);
+	}
+	dput(parent);
+}
+
 static ssize_t tess_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
@@ -2296,8 +2642,11 @@ static ssize_t tess_read_iter(struct kiocb *iocb, struct iov_iter *to)
 		ret = generic_file_read_iter(iocb, to);
 		/* Read ahead past the bytes held: dropped before they are
 		 * used (range_added). */
-		if (ret > 0)
+		if (ret > 0) {
 			tess_pattern_read(iocb->ki_filp, pos, ret);
+			if (pos == 0)
+				tess_small_file_ra(iocb->ki_filp);
+		}
 	}
 	range_put_bytes(inode, TESS_MODE_RO, start, end);
 	if (ret > 0 && !(iocb->ki_flags & IOCB_NOWAIT))
@@ -3254,9 +3603,17 @@ static int tess_file_open(struct inode *inode, struct file *file)
 		return -ENOMEM;
 	spin_lock_init(&tf->pat.lock);
 	/* Snapshot files are never freed: no Open token. */
-	err = tess_is_snap_ino(inode->i_ino) ? 0 :
-		tess_pin_held(TESS_SB(inode->i_sb), TESS_KEY_OPEN,
-			      inode->i_ino, TESS_MODE_RO, true);
+	if (tess_is_snap_ino(inode->i_ino)) {
+		err = 0;
+	} else {
+		struct dentry *parent = dget_parent(file_dentry(file));
+		u64 dir_ino = d_inode(parent) ? d_inode(parent)->i_ino : 0;
+
+		dput(parent);
+		err = tess_pin_open(TESS_SB(inode->i_sb), dir_ino,
+				    inode->i_ino,
+				    !(file->f_mode & FMODE_WRITE));
+	}
 	if (err) {
 		kfree(tf);
 		return err;
@@ -3572,7 +3929,17 @@ free:
 
 int tess_migrate(struct inode *inode, u32 pool, u64 *moved)
 {
-	return tess_move(inode, TESS_JOB_MIGRATE, pool, moved);
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	int err = tess_move(inode, TESS_JOB_MIGRATE, pool, moved);
+
+	if (!err && *moved) {
+		tess_lock(s);
+		err = tess_commit_unlocked(s, false);
+		tess_unlock(s);
+		if (!err)
+			tess_alloc_sync(s, false);
+	}
+	return err;
 }
 
 #define TESS_JOB_BATCH 64
@@ -3829,6 +4196,26 @@ int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 			if (err)
 				break;
 			(*inodes)++;
+			if (S_ISDIR(a.mode) && q->kind == TESS_JOB_RESTRIPE &&
+			    a.blocks > 0) {
+				u8 did = 0;
+
+				err = tess_meta_begin(s, TESS_MODE_XW);
+				if (!err) {
+					err = TESS_RUN(s,
+						tess_fs_compact_dir_inline(
+							s->fs, v[i], tess_now(),
+							&did));
+					tess_meta_end(s);
+				}
+				if (err == -ESTALE || err == -ENOENT)
+					err = 0;
+				else if (!err && did)
+					(*moved)++;
+				if (err)
+					break;
+				continue;
+			}
 			if (!S_ISREG(a.mode))
 				continue;
 			inode = tess_iget(s->sb, &a);

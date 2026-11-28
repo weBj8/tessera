@@ -215,7 +215,21 @@ static void tok_install_extras(struct tess_sb *s, struct tess_tok_extra *x)
 
 	for (i = 0; x && i < x->n; i++)
 		tess_fs_tok_granted_extra(s->fs, x->type[i], x->ino[i],
-					  x->mode[i], x->seq[i]);
+					  x->mode[i], x->seq[i],
+					  &x->added[i].start,
+					  &x->added[i].end);
+}
+
+/* Drop stale page-cache pages for newly-granted Range extras; mount unlocked. */
+static void tok_extras_added(struct tess_sb *s, const struct tess_tok_extra *x,
+			     u32 n)
+{
+	u32 i;
+
+	for (i = 0; x && i < n; i++) {
+		if (x->type[i] == TESS_KEY_RANGE && x->added[i].end)
+			range_added(s, x->ino[i], &x->added[i]);
+	}
 }
 
 /* Tokens of the next creates asked for with one (§9.3). */
@@ -244,28 +258,38 @@ int tess_tok_get_with(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
 			tok_wait(s, ev);
 			continue;
 		}
-		tok_inflight_begin(s);
-		err = tok_acquire_x(s, key_type, ino, mode, x, &got, &seq);
-		tess_lock(s);
-		tok_install_extras(s, x);
-		if (x)
-			x->n = 0;	/* asked once */
-		if (!err && key_type == TESS_KEY_RANGE) {
-			struct tess_brange added = { 0, 0 };
+		{
+			u32 xn = 0;
 
-			range_install(s, ino, got, TESS_BRANGE_FULL, seq, &added);
+			tok_inflight_begin(s);
+			err = tok_acquire_x(s, key_type, ino, mode, x, &got,
+					    &seq);
+			tess_lock(s);
+			tok_install_extras(s, x);
+			if (x) {
+				xn = x->n;
+				x->n = 0;	/* asked once */
+			}
+			if (!err && key_type == TESS_KEY_RANGE) {
+				struct tess_brange added = { 0, 0 };
+
+				range_install(s, ino, got, TESS_BRANGE_FULL,
+					      seq, &added);
+				tok_inflight_end(s);
+				tess_unlock(s);
+				tok_extras_added(s, x, xn);
+				range_added(s, ino, &added);
+				continue;
+			}
+			if (!err)
+				tess_fs_tok_granted(s->fs, key_type, ino, got,
+						    seq, tess_now_ms());
 			tok_inflight_end(s);
 			tess_unlock(s);
-			range_added(s, ino, &added);
-			continue;
+			tok_extras_added(s, x, xn);
+			if (err)
+				return err;
 		}
-		if (!err)
-			tess_fs_tok_granted(s->fs, key_type, ino, got, seq,
-				    tess_now_ms());
-		tok_inflight_end(s);
-		tess_unlock(s);
-		if (err)
-			return err;
 	}
 }
 
@@ -496,9 +520,14 @@ static int tok_fetch(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 	if (key_type == TESS_KEY_INOREC) {
 		x = kmalloc(sizeof(*x), GFP_NOFS);
 		if (x)
-			x->n = tess_fs_tok_prefetch(s->fs, x->type, x->ino,
-						    x->mode, TESS_TOK_PREFETCH,
-						    !tess_dir_serving());
+			x->n = mode == TESS_MODE_RO ?
+				tess_fs_tok_prefetch_ro_inorec(
+					s->fs, ino, x->type, x->ino, x->mode,
+					TESS_TOK_PREFETCH) :
+				tess_fs_tok_prefetch(
+					s->fs, x->type, x->ino, x->mode,
+					TESS_TOK_PREFETCH,
+					!tess_dir_serving());
 	}
 	tok_inflight_begin(s);
 	tess_unlock(s);
@@ -549,6 +578,38 @@ int tess_tok_open_once(struct tess_sb *s, u64 ino, u32 mode, u32 *got,
 	tok_install_extras(s, x);
 	tok_inflight_end(s);
 	tess_unlock(s);
+	kfree(x);
+	return err;
+}
+
+int tess_tok_open_ro_once(struct tess_sb *s, u64 dir_ino, u64 ino, u32 *got,
+			  u64 *seq)
+{
+	struct tess_tok_extra *x;
+	u32 xn;
+	int err;
+
+	if (ino == READ_ONCE(s->ship_ino))
+		return tess_tok_open_once(s, ino, TESS_MODE_RO, got, seq);
+	x = kmalloc(sizeof(*x), GFP_NOFS);
+	if (!x)
+		return tess_tok_acquire_once(0, s->fs_id, TESS_KEY_OPEN, ino,
+					     TESS_MODE_RO, NULL, got, seq,
+					     NULL);
+	tess_lock(s);
+	x->n = tess_fs_tok_prefetch_ro_open(s->fs, dir_ino, ino, x->type,
+					    x->ino, x->mode,
+					    TESS_TOK_PREFETCH);
+	tok_inflight_begin(s);
+	tess_unlock(s);
+	err = tess_tok_acquire_with_once(0, s->fs_id, TESS_KEY_OPEN, ino,
+					 TESS_MODE_RO, x, got, seq);
+	tess_lock(s);
+	tok_install_extras(s, x);
+	xn = x->n;
+	tok_inflight_end(s);
+	tess_unlock(s);
+	tok_extras_added(s, x, xn);
 	kfree(x);
 	return err;
 }

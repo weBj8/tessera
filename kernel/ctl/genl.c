@@ -849,6 +849,11 @@ static int tess_pool_cmd(struct sk_buff *skb, struct genl_info *info)
 		if (err)
 			goto put;
 	}
+	if (q.op == TESS_POOL_STAT || !READ_ONCE(s->pool_sync_at) ||
+	    time_after_eq(jiffies, READ_ONCE(s->pool_sync_at) + HZ / 4)) {
+		WRITE_ONCE(s->pool_sync_at, jiffies ?: 1);
+		tess_alloc_sync(s, false);
+	}
 	err = tess_meta_begin(s, TESS_MODE_RO);
 	if (err)
 		goto put;
