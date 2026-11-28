@@ -260,8 +260,13 @@ impl ClusterConfig {
             return; // handed to another node meanwhile
         }
         j.chunks_done += 1;
-        j.inodes += inodes;
-        j.moved += moved;
+        if j.kind == tess_proto::ctl::job_kind::POLICY {
+            j.inodes = inodes;
+            j.moved = moved;
+        } else {
+            j.inodes += inodes;
+            j.moved += moved;
+        }
         j.max_ino = j.max_ino.max(max_ino);
         if j.state == JobState::Running
             && j.claims.is_empty()
@@ -271,6 +276,20 @@ impl ClusterConfig {
         {
             j.state = JobState::Done;
         }
+    }
+
+    /// Live progress update for an active job claim (§17.3, §18.2).
+    pub fn job_progress(&mut self, id: u64, node: u32, from: u64, inodes: u64, moved: u64) {
+        let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) else {
+            return;
+        };
+        if j.state != JobState::Running
+            || !j.claims.iter().any(|c| c.node == node && c.from == from)
+        {
+            return;
+        }
+        j.inodes = inodes;
+        j.moved = moved;
     }
 
     /// The chunk of job `id` from `from` failed on node `node`.
@@ -2261,5 +2280,19 @@ mod tests {
         assert_eq!(j.state, JobState::Done);
         assert_eq!(j.inodes, 120);
         assert_eq!(j.moved, 48);
+
+        // Live `job_progress` updates running policy job counters and `job_done`
+        // replaces (rather than double-adding) final counts (§17.3, §18.2).
+        let jid2 = c
+            .job_submit("fs0", tess_proto::ctl::job_kind::POLICY, 4)
+            .unwrap();
+        let _ = c.job_claim(1, &mounted).unwrap();
+        c.job_progress(jid2, 2, 0, 999, 999); // wrong node -> ignored
+        c.job_progress(jid2, 1, 0, 50, 12);
+        let jp = c.jobs.iter().find(|j| j.id == jid2).unwrap();
+        assert_eq!((jp.inodes, jp.moved), (50, 12));
+        c.job_done(jid2, 1, 0, 100, 35, 1);
+        let jd = c.jobs.iter().find(|j| j.id == jid2).unwrap();
+        assert_eq!((jd.state, jd.inodes, jd.moved), (JobState::Done, 100, 35));
     }
 }

@@ -7169,3 +7169,146 @@ fn iscan_lazy_filesets_and_empty_batch_pool_switch() {
     drive(&mut fs, &mut d, |x| x.migrate_switch(fset_f, 0, &m1)).unwrap();
     assert_eq!(drive(&mut fs, &mut d, |x| x.pool_of(fset_f)).unwrap(), 0);
 }
+
+#[test]
+fn attr_no_xattr_flag_and_dscan_pagination_and_unlink_ahead() {
+    use tess_core::fs::fileset::FilesetCreateOpts;
+
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+
+    // 1. ATTR_NO_XATTR is set on a fresh inode, cleared when an xattr is added,
+    //    and restored once the last xattr is removed (§16.5).
+    let f1 = create(&mut fs, &mut d, ROOT, "plain.txt", mode::S_IFREG | 0o644).unwrap();
+    let a0 = drive(&mut fs, &mut d, |x| x.getattr(f1)).unwrap();
+    assert!(a0.no_xattr);
+
+    drive(&mut fs, &mut d, |x| {
+        x.setxattr(f1, b"user.k", Some(b"v"), 0, now())
+    })
+    .unwrap();
+    let a1 = drive(&mut fs, &mut d, |x| x.getattr(f1)).unwrap();
+    assert!(!a1.no_xattr);
+
+    drive(&mut fs, &mut d, |x| {
+        x.setxattr(f1, b"user.k", None, 0, now())
+    })
+    .unwrap();
+    let a2 = drive(&mut fs, &mut d, |x| x.getattr(f1)).unwrap();
+    assert!(a2.no_xattr);
+
+    // 2. `dscan_step` paginates across ROOT (`ino = 2`), nested directories,
+    //    and skips unlinked filesets (§17.3).
+    let sub = create(&mut fs, &mut d, ROOT, "sub", mode::S_IFDIR | 0o755).unwrap();
+    let mut sub_files = Vec::new();
+    for k in 0..20 {
+        let ino = create(
+            &mut fs,
+            &mut d,
+            sub,
+            &format!("f_{k}.dat"),
+            mode::S_IFREG | 0o644,
+        )
+        .unwrap();
+        sub_files.push(ino);
+    }
+    let unlinked_fid = drive(&mut fs, &mut d, |x| {
+        x.fileset_create_unlinked(
+            b"unlinked_set",
+            FilesetCreateOpts {
+                independent: true,
+                space_name: None,
+                max_inodes: 0,
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    let unlinked_root = drive(&mut fs, &mut d, |x| x.filesets())
+        .unwrap()
+        .into_iter()
+        .find(|e| e.id == unlinked_fid)
+        .unwrap()
+        .root_ino;
+    let hidden = create(
+        &mut fs,
+        &mut d,
+        unlinked_root,
+        "hidden.txt",
+        mode::S_IFREG | 0o644,
+    )
+    .unwrap();
+
+    let mut all = Vec::new();
+    let (mut cur_ino, mut cur_pos) = (0u64, 0u64);
+    loop {
+        let (batch, next_ino, next_pos, done) =
+            drive(&mut fs, &mut d, |x| x.dscan_step(cur_ino, cur_pos, 2)).unwrap();
+        assert!(batch.len() <= 2);
+        all.extend(batch);
+        if done {
+            break;
+        }
+        assert!((next_ino, next_pos) > (cur_ino, cur_pos));
+        cur_ino = next_ino;
+        cur_pos = next_pos;
+    }
+    assert!(all.iter().any(|e| e.dir_ino == ROOT && e.ino == sub));
+    assert!(all.iter().any(|e| e.dir_ino == ROOT && e.ino == f1));
+    for &fino in &sub_files {
+        assert!(
+            all.iter().any(|e| e.dir_ino == sub && e.ino == fino),
+            "missing child {fino} in dscan"
+        );
+    }
+    assert!(
+        !all.iter().any(|e| e.ino == hidden),
+        "unlinked fileset entry must be skipped"
+    );
+
+    // 3. `dir_unlink_units` probes cached directory blocks under token mode
+    //    without queuing I/O (§9.8).
+    // Warm `sub`'s directory blocks into `self.cache` first, then enable locking.
+    let _ = drive(&mut fs, &mut d, |x| x.readdir(sub, 0, 64)).unwrap();
+    fs.set_locking(true);
+    fs.tok_changed(tess_core::fs::barrier_key(), tess_proto::types::Mode::Ro)
+        .unwrap();
+    let geo = fs.geometry().unwrap().clone();
+    fs.tok_changed(
+        tess_proto::types::TokenKey::InodeObj { ino: sub },
+        tess_proto::types::Mode::Xw,
+    )
+    .unwrap();
+    fs.tok_changed(
+        tess_proto::types::TokenKey::InodeRec {
+            unit: geo.rec_unit(sub),
+        },
+        tess_proto::types::Mode::Ro,
+    )
+    .unwrap();
+    fs.tok_changed(
+        tess_proto::types::TokenKey::InodeObj { ino: 1 },
+        tess_proto::types::Mode::Ro,
+    )
+    .unwrap();
+    for &fino in &sub_files {
+        fs.tok_changed(
+            tess_proto::types::TokenKey::InodeRec {
+                unit: geo.rec_unit(fino),
+            },
+            tess_proto::types::Mode::Ro,
+        )
+        .unwrap();
+    }
+
+    // When victim's unit is already held XW, returns empty.
+    let held0 = fs.dir_unlink_units(sub, sub_files[0], 16, |u| u == geo.rec_unit(sub_files[0]));
+    assert!(held0.is_empty());
+
+    // When victim's unit is only RO, returns victim's unit + sibling units with 0 queued I/O.
+    let units = fs.dir_unlink_units(sub, sub_files[0], 16, |_| false);
+    assert_eq!(units[0], geo.rec_unit(sub_files[0]));
+    assert!(units.len() >= 2, "expected sibling units, got {units:?}");
+    assert!(fs.pop_io().is_none(), "cache probe must queue no I/O");
+}

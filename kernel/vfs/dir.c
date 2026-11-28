@@ -413,6 +413,8 @@ static void dir_answered(struct tess_sb *s, const struct tess_dirop *op,
 			m->take_ro = true;
 	} else if (m && m->node == node && !(r->flags & TESS_DIRR_IDLE)) {
 		m->idling = false;
+	} else if (m && m->node == node && (r->flags & TESS_DIRR_RO_IDLE)) {
+		m->take = true;
 	} else if (m && m->node == node) {
 		/* Taken when the metanode has been idle for a whole busy
 		 * period of this node's shipping, not at its first IDLE:
@@ -793,6 +795,7 @@ static int serve_create(struct tess_sb *s, u32 from,
 		}
 		err = tess_acl_init(inode, dflt, acl);
 		dflt = acl = NULL;
+		r->attr.flags &= ~TESS_IFL_NO_XATTR;
 		iput(inode);
 	}
 out:
@@ -1041,13 +1044,20 @@ static void serve(struct tess_sb *s, u32 from, const struct tess_dirop *op,
 		return;
 	}
 	mutex_lock(&s->dirs->lock);
-	/* A directory this node only now learns of is not idle yet: its
+	/* A directory an XW metanode only now learns of is not idle yet: its
 	 * operations here may be about to start (a new directory, or a
-	 * node's first change shipped in before its own first create).
-	 * For a lookup, idle is unchanged by anyone for TESS_DIR_QUIET.
-	 * A directory made here for `from` that nobody else used since is
-	 * idle for it at once: its maker takes it (dir_answered). */
-	m = dirm_get(s->dirs, op->dir);
+	 * node's first change shipped in before its own first create). A
+	 * holder only in RO with no record was a passive reader, not a fresh
+	 * writer (§9.8). For a lookup, idle is unchanged by anyone for
+	 * TESS_DIR_QUIET. A directory made here for `from` that nobody else
+	 * used since is idle for it at once: its maker takes it. */
+	{
+		bool had_m = xa_load(&s->dirs->dirs, op->dir) != NULL;
+
+		m = dirm_get(s->dirs, op->dir);
+		if (!had_m && held == TESS_MODE_RO && m)
+			m->local = jiffies - TESS_DIR_BUSY - 1;
+	}
 	if (m && m->made_for && m->made_for != from)
 		m->made_for = 0;
 	if (m && m->made_for)
@@ -1061,8 +1071,11 @@ static void serve(struct tess_sb *s, u32 from, const struct tess_dirop *op,
 		       !others_busy(m, from);
 	mutex_unlock(&s->dirs->lock);
 	r->err = serve_op(s, from, op, r);
-	if (idle)
+	if (idle) {
 		r->flags |= TESS_DIRR_IDLE;
+		if (op->op != TESS_DIROP_LOOKUP && held == TESS_MODE_RO)
+			r->flags |= TESS_DIRR_RO_IDLE;
+	}
 	if (!r->err && dir_changed(op, r)) {
 		served_change(s->dirs, op->dir, from);
 		serve_changed(s, r);

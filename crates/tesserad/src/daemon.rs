@@ -414,6 +414,7 @@ fn auto_policy_loop(w: Watch, socket: std::path::PathBuf) {
                 workers: crate::policy_run::default_workers(),
                 verbose: false,
                 cancel: None,
+                progress: None,
             }) {
                 Ok(sum) if sum.migrated_files > 0 => {
                     eprintln!(
@@ -711,7 +712,7 @@ fn job_loop(w: Watch, socket: std::path::PathBuf) {
         let fs_name = String::from_utf8_lossy(&fs.0).into_owned();
         let r: Result<tess_proto::ctl::JobStepDone, Box<dyn std::error::Error>> =
             if kind == tess_proto::ctl::job_kind::POLICY {
-                run_policy_job(&w, id, &fs_name, arg as usize)
+                run_policy_job(&w, &client, me, id, &fs_name, arg as usize)
             } else {
                 crate::genl::Module::open().and_then(|m| {
                     m.job_step(&tess_proto::ctl::JobStep {
@@ -764,6 +765,8 @@ fn job_loop(w: Watch, socket: std::path::PathBuf) {
 
 fn run_policy_job(
     w: &Watch,
+    client: &crate::api::Client,
+    me: u32,
     job_id: u64,
     fs_name: &str,
     workers: usize,
@@ -788,8 +791,11 @@ fn run_policy_job(
     };
     let cancel = AtomicBool::new(false);
     let finished = AtomicBool::new(false);
+    let progress = crate::policy_run::PolicyProgress::default();
     let sum = std::thread::scope(|scope| {
         scope.spawn(|| {
+            let mut ticks = 0u32;
+            let mut last_sent = (0u64, 0u64);
             while !finished.load(Ordering::Relaxed) {
                 let g = match w.0.lock() {
                     Ok(g) => g,
@@ -804,9 +810,24 @@ fn run_policy_job(
                         .iter()
                         .any(|j| j.id == job_id && j.state == crate::config::JobState::Running)
                 });
+                drop(g);
                 if !still_running {
                     cancel.store(true, Ordering::Relaxed);
                     break;
+                }
+                ticks = ticks.wrapping_add(1);
+                if ticks.is_multiple_of(4) && !finished.load(Ordering::Relaxed) {
+                    let cur = progress.snapshot();
+                    if cur != last_sent {
+                        last_sent = cur;
+                        let _ = client.job(JobCmd::Progress {
+                            id: job_id,
+                            node: me,
+                            from: 0,
+                            inodes: cur.0,
+                            moved: cur.1,
+                        });
+                    }
                 }
             }
         });
@@ -819,6 +840,7 @@ fn run_policy_job(
             workers,
             verbose: false,
             cancel: Some(&cancel),
+            progress: Some(&progress),
         });
         finished.store(true, Ordering::Relaxed);
         w.1.notify_all();
@@ -826,7 +848,7 @@ fn run_policy_job(
     })?;
     Ok(tess_proto::ctl::JobStepDone {
         inodes: sum.scanned,
-        moved: sum.migrated_blocks,
+        moved: sum.migrated_blocks.saturating_add(sum.deleted),
         max_ino: 1,
     })
 }
@@ -1603,6 +1625,16 @@ impl Daemon {
                     f.policy_wake = f.policy_wake.wrapping_add(1);
                 }
                 Response::JobOk { id: 0 }
+            }
+            JobCmd::Progress {
+                id,
+                node,
+                from,
+                inodes,
+                moved,
+            } => {
+                c.job_progress(id, node, from, inodes, moved);
+                Response::JobOk { id }
             }
         }
     }

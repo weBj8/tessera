@@ -325,4 +325,76 @@ impl Ctx<'_> {
     pub fn dir_is_empty(&mut self, dir: u64) -> Result<bool, FsError> {
         Ok(self.dir_read(dir, 0, 1)?.0.is_empty())
     }
+
+    /// Inode numbers of entries in `dir` whose directory blocks are already in
+    /// `self.cache` (at most `limit`), without queuing reads or requesting
+    /// tokens (§9.8).
+    pub fn dir_cached_inos(&mut self, dir: u64, limit: usize) -> Vec<u64> {
+        let mut out = Vec::new();
+        if limit == 0 || self.view.is_some() {
+            return out;
+        }
+        let ipb = self.geo.inodes_per_block();
+        let dir_unit = self.geo.rec_unit(dir);
+        if !self.locks.covers(
+            &tess_proto::types::TokenKey::InodeObj { ino: dir },
+            tess_proto::types::Mode::Ro,
+        ) || !self.locks.covers(
+            &tess_proto::types::TokenKey::InodeRec { unit: dir_unit },
+            tess_proto::types::Mode::Ro,
+        ) || (dir >= ipb
+            && (!self.cache.ifile.contains_key(&(dir / ipb))
+                || !self.locks.covers(
+                    &tess_proto::types::TokenKey::InodeObj {
+                        ino: super::geo::sysino::INODE_FILE,
+                    },
+                    tess_proto::types::Mode::Ro,
+                )))
+        {
+            return out;
+        }
+        let Ok((rloc, _)) = self.inode_loc(dir) else {
+            return out;
+        };
+        if !self.cache.contains(rloc) {
+            return out;
+        }
+        let Ok(d) = self.dir_inode(dir) else {
+            return out;
+        };
+        if d.levels != 0 {
+            return out;
+        }
+        let n_ptrs = tess_format::inode::tail_ptr_count(self.geo.inode_size, d.xattr_len);
+        for i in 0..n_ptrs {
+            let Ok(rec) = self.live_rec(dir) else { break };
+            let Ok(ptr) = tess_format::inode::tail_ptr(rec, d.xattr_len, i) else {
+                break;
+            };
+            if ptr.is_hole() {
+                continue;
+            }
+            let Ok(loc) = self.loc(ptr.addr[0]) else {
+                continue;
+            };
+            if !self.cache.contains(loc) {
+                continue;
+            }
+            let exp = self.dir_expect(dir, &d, i as u64);
+            let Ok(pl) = self.block(&ptr, &exp) else {
+                continue;
+            };
+            let Ok(blk) = DirBlockRef::new(pl) else {
+                continue;
+            };
+            for j in 0..blk.count() {
+                let Ok(e) = blk.entry(j) else { break };
+                out.push(e.ino);
+                if out.len() >= limit {
+                    return out;
+                }
+            }
+        }
+        out
+    }
 }

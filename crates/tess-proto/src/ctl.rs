@@ -57,6 +57,8 @@ pub mod genl {
     /// `SET_MAX_INODES`: blob = [`super::SetMaxInodes`], reply blob = the
     /// resulting `n_ino_regions` (`u32`, little endian).
     pub const CMD_SET_MAX_INODES: u8 = 21;
+    /// `DSCAN`: blob = [`super::DscanReq`], reply blob = [`super::DscanReply`].
+    pub const CMD_DSCAN: u8 = 22;
     /// The single attribute carrying a Wire-encoded body.
     pub const ATTR_BLOB: u16 = 1;
 }
@@ -1041,6 +1043,55 @@ pub struct IscanEntry {
 pub struct IscanReply {
     pub entries: Vec<IscanEntry>,
     pub next_ino: u64,
+    pub done: bool,
+}
+
+/// Maximum entries returned in one `DSCAN` batch.
+pub const MAX_DSCAN_BATCH: u32 = 256;
+
+/// Stateless sequential batch scan of allocated directories (`DSCAN`, §17.3).
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+#[wire(check)]
+pub struct DscanReq {
+    pub path: Bytes,
+    pub from_ino: u64,
+    pub from_pos: u64,
+    pub max: u32,
+}
+
+impl DscanReq {
+    pub fn check(&self) -> Result<(), WireError> {
+        let p = &self.path.0;
+        if p.is_empty()
+            || p.len() > MAX_POOL_PATH
+            || p.contains(&0)
+            || self.max == 0
+            || self.max > MAX_DSCAN_BATCH
+        {
+            return Err(WireError::Invalid);
+        }
+        Ok(())
+    }
+}
+
+/// One directory entry `(dir_ino -> (ino, ftype, name))` returned by `DSCAN`.
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct DscanEntry {
+    pub dir_ino: u64,
+    pub ino: u64,
+    pub ftype: u8,
+    pub name: Bytes,
+}
+
+/// Reply to `DSCAN`.
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct DscanReply {
+    pub entries: Vec<DscanEntry>,
+    pub next_ino: u64,
+    pub next_pos: u64,
     pub done: bool,
 }
 

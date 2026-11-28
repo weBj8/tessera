@@ -67,6 +67,7 @@ enum {
 	TESS_CMD_ADD_SLOTS,
 	TESS_CMD_ISCAN,
 	TESS_CMD_SET_MAX_INODES,
+	TESS_CMD_DSCAN,
 };
 
 enum {
@@ -949,6 +950,12 @@ static int tess_iscan_cmd(struct sk_buff *skb, struct genl_info *info)
 		}
 		cond_resched();
 	}
+	tess_lock(s);
+	mutex_lock(&tm.lock);
+	tess_fs_iscan_shed(s->fs, tm.node, it, !atomic_read(&s->tok_inflight));
+	tess_unlock(s);
+	tess_run_actions();
+	mutex_unlock(&tm.lock);
 	n = tess_iscan_finish(it, buf, TESS_STATUS_MAX);
 	it = NULL;
 	if (n < 0) {
@@ -967,7 +974,115 @@ static int tess_iscan_cmd(struct sk_buff *skb, struct genl_info *info)
 	genlmsg_end(msg, hdr);
 	err = genlmsg_reply(msg, info);
 put:
-	tess_iscan_free(it);
+	if (it) {
+		tess_lock(s);
+		mutex_lock(&tm.lock);
+		tess_fs_iscan_shed(s->fs, tm.node, it,
+				   !atomic_read(&s->tok_inflight));
+		tess_unlock(s);
+		tess_run_actions();
+		mutex_unlock(&tm.lock);
+		tess_iscan_free(it);
+	}
+	kvfree(buf);
+	path_put(&path);
+	return err;
+}
+
+/*
+ * Stateless sequential batch scan of allocated directories (`DSCAN`, §17.3).
+ */
+static int tess_dscan_cmd(struct sk_buff *skb, struct genl_info *info)
+{
+	struct nlattr *a = info->attrs[TESS_A_BLOB];
+	struct tess_dscan *it = NULL;
+	struct sk_buff *msg;
+	struct path path;
+	struct inode *inode;
+	struct tess_sb *s = NULL;
+	u64 from_ino = 0, from_pos = 0;
+	u32 max = 0;
+	char *name;
+	void *hdr, *buf = NULL;
+	int err, n;
+
+	if (!a)
+		return -EINVAL;
+	name = kmalloc(TESS_MAX_POOL_PATH + 1, GFP_KERNEL);
+	if (!name)
+		return -ENOMEM;
+	err = tess_dscan_parse(nla_data(a), nla_len(a), name,
+			       TESS_MAX_POOL_PATH + 1, &from_ino, &from_pos,
+			       &max);
+	if (!err)
+		err = kern_path(name, LOOKUP_FOLLOW, &path);
+	kfree(name);
+	if (err)
+		return err;
+	inode = d_inode(path.dentry);
+	if (inode->i_sb->s_type != &tess_fs_type) {
+		err = -EXDEV;
+		goto put;
+	}
+	s = TESS_SB(inode->i_sb);
+	buf = kvmalloc(TESS_STATUS_MAX, GFP_KERNEL);
+	if (!buf) {
+		err = -ENOMEM;
+		goto put;
+	}
+	it = tess_dscan_new(from_ino, from_pos, max);
+	while (!tess_dscan_full(it)) {
+		if (fatal_signal_pending(current)) {
+			err = -EINTR;
+			goto put;
+		}
+		err = tess_meta_begin(s, TESS_MODE_RO);
+		if (err)
+			goto put;
+		err = TESS_RUN_RD(s, tess_fs_dscan_step(s->fs, it));
+		tess_meta_end(s);
+		if (err)
+			goto put;
+		if (!tess_dscan_full(it) && tess_fg_active()) {
+			usleep_range(500, 1000);
+			break;
+		}
+		cond_resched();
+	}
+	tess_lock(s);
+	mutex_lock(&tm.lock);
+	tess_fs_dscan_shed(s->fs, tm.node, it, !atomic_read(&s->tok_inflight));
+	tess_unlock(s);
+	tess_run_actions();
+	mutex_unlock(&tm.lock);
+	n = tess_dscan_finish(it, buf, TESS_STATUS_MAX);
+	it = NULL;
+	if (n < 0) {
+		err = n;
+		goto put;
+	}
+	err = -ENOMEM;
+	msg = genlmsg_new(nla_total_size(n), GFP_KERNEL);
+	if (!msg)
+		goto put;
+	hdr = genlmsg_put_reply(msg, info, &tess_family, 0, TESS_CMD_DSCAN);
+	if (!hdr || nla_put(msg, TESS_A_BLOB, n, buf)) {
+		nlmsg_free(msg);
+		goto put;
+	}
+	genlmsg_end(msg, hdr);
+	err = genlmsg_reply(msg, info);
+put:
+	if (it && s) {
+		tess_lock(s);
+		mutex_lock(&tm.lock);
+		tess_fs_dscan_shed(s->fs, tm.node, it,
+				   !atomic_read(&s->tok_inflight));
+		tess_unlock(s);
+		tess_run_actions();
+		mutex_unlock(&tm.lock);
+	}
+	tess_dscan_free(it);
 	kvfree(buf);
 	path_put(&path);
 	return err;
@@ -1519,6 +1634,11 @@ static const struct genl_small_ops tess_ops[] = {
 	{
 		.cmd = TESS_CMD_SET_MAX_INODES,
 		.doit = tess_set_max_inodes_cmd,
+		.flags = GENL_ADMIN_PERM,
+	},
+	{
+		.cmd = TESS_CMD_DSCAN,
+		.doit = tess_dscan_cmd,
 		.flags = GENL_ADMIN_PERM,
 	},
 };

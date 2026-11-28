@@ -45,7 +45,9 @@ void tess_inode_set_attr(struct inode *inode, const struct tess_attr *a)
 	i_gid_write(inode, a->gid);
 	inode->i_generation = a->generation;
 	inode->i_blocks = a->blocks;
-	TESS_I(inode)->iflags = a->flags;
+	TESS_I(inode)->iflags = a->flags & ~TESS_IFL_NO_XATTR;
+	if ((a->flags & TESS_IFL_NO_XATTR) && !S_ISLNK(inode->i_mode))
+		cache_no_acl(inode);
 	/* Snapshot files keep their read-only flags (tess_iget). */
 	if (!tess_is_snap_ino(inode->i_ino)) {
 		unsigned int fl = 0;
@@ -768,6 +770,35 @@ static void give_rec(struct tess_sb *s, struct inode *inode)
 		tess_forget_acls(s, TESS_KEY_INOREC, unit);
 }
 
+#define TESS_UNLINK_AHEAD 16
+
+struct tess_unlink_ahead {
+	struct tess_sb *s;
+	u64 unit[TESS_UNLINK_AHEAD];
+};
+
+static int unlink_ahead_one(void *arg, int i)
+{
+	struct tess_unlink_ahead *a = arg;
+
+	if (!tess_tok_get(a->s, TESS_KEY_INOREC, a->unit[i], TESS_MODE_XW))
+		tess_tok_put(a->s, TESS_KEY_INOREC, a->unit[i]);
+	return 0;
+}
+
+static void prefetch_dir_unlinks(struct tess_sb *s, u64 dir, u64 victim_ino)
+{
+	struct tess_unlink_ahead a = { .s = s };
+	u32 n;
+
+	tess_lock(s);
+	n = tess_fs_dir_unlink_ahead(s->fs, dir, victim_ino, a.unit,
+				     TESS_UNLINK_AHEAD);
+	tess_unlock(s);
+	if (n > 1)
+		tess_parallel(tm.job_wq, n, unlink_ahead_one, &a);
+}
+
 static int tess_remove(struct inode *dir, struct dentry *d, bool rmdir)
 {
 	struct tess_sb *s = TESS_SB(dir->i_sb);
@@ -800,6 +831,7 @@ static int tess_remove(struct inode *dir, struct dentry *d, bool rmdir)
 		if (err < 0)
 			return err;
 	}
+	prefetch_dir_unlinks(s, dir->i_ino, inode->i_ino);
 	err = tess_ns_remove(s, dir->i_ino, &d->d_name, inode->i_ino, rmdir,
 			     false, tess_now(), &a, &pa);
 	if (err)

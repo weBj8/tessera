@@ -91,6 +91,14 @@ pub enum JobCmd {
     PolicyWake {
         fs: Bytes,
     } = 8,
+    /// Live progress update for a running job chunk (§17.3, §18.2).
+    Progress {
+        id: u64,
+        node: u32,
+        from: u64,
+        inodes: u64,
+        moved: u64,
+    } = 9,
 }
 
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]

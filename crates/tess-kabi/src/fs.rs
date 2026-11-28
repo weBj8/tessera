@@ -260,6 +260,8 @@ pub const TESS_IFL_APPEND: u32 = 1 << 3;
 pub const TESS_IFL_NODUMP: u32 = 1 << 4;
 pub const TESS_IFL_NOATIME: u32 = 1 << 13;
 pub const TESS_IFL_SYNC: u32 = 1 << 14;
+/// Transient `tess_attr.flags` bit: inode has no xattrs (`cache_no_acl`, §16.5).
+pub const TESS_IFL_NO_XATTR: u32 = 1 << 31;
 const _: () = {
     use tess_format::inode::iflags;
     assert!(TESS_IFL_IMMUTABLE == iflags::IMMUTABLE);
@@ -267,6 +269,7 @@ const _: () = {
     assert!(TESS_IFL_NODUMP == iflags::NODUMP);
     assert!(TESS_IFL_NOATIME == iflags::NOATIME);
     assert!(TESS_IFL_SYNC == iflags::SYNC);
+    assert!(TESS_IFL_NO_XATTR & iflags::ALL == 0);
 };
 
 pub const TESS_SET_MODE: u32 = 1;
@@ -439,7 +442,7 @@ fn cattr(a: &Attr) -> tess_attr {
         mtime: cts(a.mtime),
         ctime: cts(a.ctime),
         btime: cts(a.btime),
-        flags: a.flags,
+        flags: a.flags | if a.no_xattr { TESS_IFL_NO_XATTR } else { 0 },
     }
 }
 
@@ -2090,7 +2093,7 @@ pub unsafe extern "C" fn tess_fs_setattr(
         ctime: on(TESS_SET_CTIME).then(|| ts(s.ctime)),
         truncate: on(TESS_SET_TRUNC),
         grow: on(TESS_SET_GROW),
-        flags: on(TESS_SET_FLAGS).then_some(s.flags),
+        flags: on(TESS_SET_FLAGS).then_some(s.flags & !TESS_IFL_NO_XATTR),
         bump_heat: on(TESS_SET_HEAT),
     };
     // SAFETY: caller contract.
@@ -5583,6 +5586,41 @@ pub unsafe extern "C" fn tess_fs_rec_key(f: *mut tess_fs, ino: u64, unit: *mut u
     mode_c(f.tok.mode(&TokenKey::InodeRec { unit: u }))
 }
 
+/// Distinct `TESS_KEY_INOREC` unit ids (up to `cap`, starting with
+/// `victim_ino`'s unit) of entries in `dir`'s cached blocks not yet held in
+/// `XW` here (§9.8); 0 when `victim_ino`'s unit is already held in `XW`.
+///
+/// # Safety
+/// `f` must be live; `out_units` writable for `cap` elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_dir_unlink_ahead(
+    f: *mut tess_fs,
+    dir: u64,
+    victim_ino: u64,
+    out_units: *mut u64,
+    cap: u32,
+) -> u32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return 0;
+    };
+    if out_units.is_null() || cap == 0 {
+        return 0;
+    }
+    let tok = &f.tok;
+    let Some(x) = f.fs.as_mut() else {
+        return 0;
+    };
+    let units = x.dir_unlink_units(dir, victim_ino, cap as usize, |u| {
+        tok.mode(&TokenKey::InodeRec { unit: u }) >= Mode::Xw
+    });
+    for (i, &u) in units.iter().enumerate() {
+        // SAFETY: `units.len() <= cap as usize`.
+        unsafe { out_units.add(i).write(u) };
+    }
+    units.len() as u32
+}
+
 /// Inodes whose records share record unit `unit` (the `TESS_KEY_INOREC`
 /// id): `[*first, *first + *n)`.
 ///
@@ -5910,9 +5948,55 @@ pub unsafe extern "C" fn tess_pool_reply(
 #[allow(non_camel_case_types)]
 pub struct tess_iscan {
     entries: Vec<tess_proto::ctl::IscanEntry>,
+    borrowed: alloc::collections::BTreeSet<TokenKey>,
     next_ino: u64,
     max: usize,
     done: bool,
+}
+
+fn note_scan_want(f: &mut tess_fs, borrowed: &mut alloc::collections::BTreeSet<TokenKey>) {
+    let Some(x) = f.fs.as_ref() else { return };
+    let Some((k, Mode::Ro)) = x.peek_want_tok() else {
+        return;
+    };
+    let track = match k {
+        TokenKey::InodeObj { ino } => ino == 2 || ino >= 512,
+        TokenKey::InodeRec { .. } | TokenKey::InoRegion { .. } => true,
+        _ => false,
+    };
+    if track && f.tok.mode(&k) == Mode::Nl && borrowed.len() < 1024 {
+        borrowed.insert(k);
+    }
+}
+
+fn shed_scan_borrowed(
+    f: &mut tess_fs,
+    n: &mut tess_node,
+    borrowed: &mut alloc::collections::BTreeSet<TokenKey>,
+    idle: bool,
+) {
+    if borrowed.is_empty() {
+        return;
+    }
+    let Some(x) = f.fs.as_mut() else {
+        borrowed.clear();
+        return;
+    };
+    let tok = &mut f.tok;
+    let mut keys = Vec::new();
+    for k in core::mem::take(borrowed) {
+        if tok.mode(&k) == Mode::Ro
+            && tok.can_shed(&k, idle)
+            && x.tok_changed(k, Mode::Nl).is_ok()
+            && tok.shed(&k, idle)
+        {
+            keys.push((k, Mode::Nl, Range64::FULL));
+        }
+    }
+    if !keys.is_empty() {
+        n.svc
+            .tok_relinquish(0, f.prep.fs_id, tess_proto::msg::TokRelinquish { keys });
+    }
 }
 
 /// Decode an `ISCAN` request: NUL-terminated path into `path`, cursor into
@@ -5954,6 +6038,7 @@ pub extern "C" fn tess_iscan_new(from_ino: u64, max: u32) -> *mut tess_iscan {
     let cap = (max as usize).clamp(1, 256);
     Box::into_raw(Box::new(tess_iscan {
         entries: Vec::with_capacity(cap.min(64)),
+        borrowed: alloc::collections::BTreeSet::new(),
         next_ino: from_ino,
         max: cap,
         done: false,
@@ -5992,15 +6077,38 @@ pub unsafe extern "C" fn tess_fs_iscan_step(
         return 0;
     }
     let next = it.next_ino;
-    result(
-        f.fs()
-            .and_then(|x| x.iscan_step(next, rem.min(16), now_sec)),
-        |(batch, next_ino, done)| {
-            it.entries.extend(batch);
-            it.next_ino = next_ino;
-            it.done = done;
-        },
-    )
+    let r = f
+        .fs()
+        .and_then(|x| x.iscan_step(next, rem.min(16), now_sec));
+    if matches!(r, Err(FsError::NeedTok)) {
+        note_scan_want(f, &mut it.borrowed);
+    }
+    result(r, |(batch, next_ino, done)| {
+        it.entries.extend(batch);
+        it.next_ino = next_ino;
+        it.done = done;
+    })
+}
+
+/// Relinquish read-only tokens newly acquired by `it` (§17.3); needs both the
+/// mount's and the node's lock.
+///
+/// # Safety
+/// `f` and `n` must be live; `it` from [`tess_iscan_new`] or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_iscan_shed(
+    f: *mut tess_fs,
+    n: *mut tess_node,
+    it: *mut tess_iscan,
+    idle: u8,
+) {
+    // SAFETY: caller contract.
+    let (Some(f), Some(n), Some(it)) =
+        (unsafe { fs(f) }, unsafe { node(n) }, unsafe { it.as_mut() })
+    else {
+        return;
+    };
+    shed_scan_borrowed(f, n, &mut it.borrowed, idle != 0);
 }
 
 /// Free an `ISCAN` builder without encoding a reply.
@@ -6029,6 +6137,168 @@ pub unsafe extern "C" fn tess_iscan_finish(it: *mut tess_iscan, out: *mut u8, ca
     let r = tess_proto::ctl::IscanReply {
         entries: it.entries,
         next_ino: it.next_ino,
+        done: it.done,
+    };
+    let Ok(b) = r.to_vec() else {
+        return TESS_EINVAL;
+    };
+    if b.len() > cap || out.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract.
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), out, b.len()) };
+    b.len() as i32
+}
+
+/// A `DSCAN` batch reply being built (§17.3).
+#[allow(non_camel_case_types)]
+pub struct tess_dscan {
+    entries: Vec<tess_proto::ctl::DscanEntry>,
+    borrowed: alloc::collections::BTreeSet<TokenKey>,
+    next_ino: u64,
+    next_pos: u64,
+    max: usize,
+    done: bool,
+}
+
+/// Decode a `DSCAN` request: NUL-terminated path into `path`, cursor into
+/// `*from_ino`, `*from_pos` and `*max`.
+///
+/// # Safety
+/// `blob` readable for `len`; `path` writable for `cap`; cursor pointers writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_dscan_parse(
+    blob: *const u8,
+    len: usize,
+    path: *mut u8,
+    cap: usize,
+    from_ino: *mut u64,
+    from_pos: *mut u64,
+    max: *mut u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Ok(r) = tess_proto::ctl::DscanReq::from_slice(unsafe { slice(blob, len) }) else {
+        return TESS_EINVAL;
+    };
+    let p = &r.path.0;
+    if p.len() >= cap || path.is_null() || from_ino.is_null() || from_pos.is_null() || max.is_null()
+    {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract; `p.len() < cap`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(p.as_ptr(), path, p.len());
+        path.add(p.len()).write(0);
+        from_ino.write(r.from_ino);
+        from_pos.write(r.from_pos);
+        max.write(r.max);
+    }
+    0
+}
+
+/// Start a `DSCAN` batch builder capped at 128 entries so even 255-byte names
+/// fit inside `TESS_STATUS_MAX` (64 KiB).
+#[unsafe(no_mangle)]
+pub extern "C" fn tess_dscan_new(from_ino: u64, from_pos: u64, max: u32) -> *mut tess_dscan {
+    let cap = (max as usize).clamp(1, 128);
+    Box::into_raw(Box::new(tess_dscan {
+        entries: Vec::with_capacity(cap.min(64)),
+        borrowed: alloc::collections::BTreeSet::new(),
+        next_ino: from_ino,
+        next_pos: from_pos,
+        max: cap,
+        done: false,
+    }))
+}
+
+/// Whether `it` has reached the end of the directory scan or collected `max` entries.
+///
+/// # Safety
+/// `it` from [`tess_dscan_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_dscan_full(it: *const tess_dscan) -> u8 {
+    // SAFETY: caller contract.
+    let Some(it) = (unsafe { it.as_ref() }) else {
+        return 1;
+    };
+    u8::from(it.done || it.entries.len() >= it.max)
+}
+
+/// Advance `it` by one bounded step.
+///
+/// # Safety
+/// `f` must be live; `it` from [`tess_dscan_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_dscan_step(f: *mut tess_fs, it: *mut tess_dscan) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(f), Some(it)) = (unsafe { fs(f) }, unsafe { it.as_mut() }) else {
+        return TESS_EINVAL;
+    };
+    let rem = it.max.saturating_sub(it.entries.len());
+    if it.done || rem == 0 {
+        return 0;
+    }
+    let (ino, pos) = (it.next_ino, it.next_pos);
+    let r = f.fs().and_then(|x| x.dscan_step(ino, pos, rem.min(64)));
+    if matches!(r, Err(FsError::NeedTok)) {
+        note_scan_want(f, &mut it.borrowed);
+    }
+    result(r, |(batch, next_ino, next_pos, done)| {
+        it.entries.extend(batch);
+        it.next_ino = next_ino;
+        it.next_pos = next_pos;
+        it.done = done;
+    })
+}
+
+/// Relinquish read-only tokens newly acquired by `it` (§17.3); needs both the
+/// mount's and the node's lock.
+///
+/// # Safety
+/// `f` and `n` must be live; `it` from [`tess_dscan_new`] or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_dscan_shed(
+    f: *mut tess_fs,
+    n: *mut tess_node,
+    it: *mut tess_dscan,
+    idle: u8,
+) {
+    // SAFETY: caller contract.
+    let (Some(f), Some(n), Some(it)) =
+        (unsafe { fs(f) }, unsafe { node(n) }, unsafe { it.as_mut() })
+    else {
+        return;
+    };
+    shed_scan_borrowed(f, n, &mut it.borrowed, idle != 0);
+}
+
+/// Free a `DSCAN` builder without encoding a reply.
+///
+/// # Safety
+/// `it` from [`tess_dscan_new`] or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_dscan_free(it: *mut tess_dscan) {
+    if !it.is_null() {
+        // SAFETY: caller contract.
+        drop(unsafe { Box::from_raw(it) });
+    }
+}
+
+/// Encode a `DSCAN` reply into `out` and free `it`; returns the byte length.
+///
+/// # Safety
+/// `it` from [`tess_dscan_new`] (consumed); `out` writable for `cap`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_dscan_finish(it: *mut tess_dscan, out: *mut u8, cap: usize) -> i32 {
+    if it.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract.
+    let it = unsafe { Box::from_raw(it) };
+    let r = tess_proto::ctl::DscanReply {
+        entries: it.entries,
+        next_ino: it.next_ino,
+        next_pos: it.next_pos,
         done: it.done,
     };
     let Ok(b) = r.to_vec() else {

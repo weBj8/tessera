@@ -154,6 +154,9 @@ pub struct Attr {
     pub btime: Ts,
     /// `iflags::USER` bits (`chattr`).
     pub flags: u32,
+    /// `true` when `xattr_len == 0 && xattr_blk.is_hole()`, allowing the VFS
+    /// to negatively cache POSIX ACLs without reading the inode record (§16.5).
+    pub no_xattr: bool,
 }
 
 /// Attribute changes for [`Fs::setattr`]; `None` leaves a field as is.
@@ -434,6 +437,7 @@ pub(super) fn attr(ino: u64, d: &DiskInode, geo: &Geometry) -> Attr {
         ctime: d.ctime,
         btime: d.btime,
         flags: d.flags & tess_format::inode::iflags::USER,
+        no_xattr: d.xattr_len == 0 && d.xattr_blk.is_hole(),
     }
 }
 
@@ -2631,6 +2635,94 @@ impl Fs {
         })
     }
 
+    /// Scan directory entries sequentially across `ROOT` and allocated user
+    /// directories starting at `(from_ino, from_pos)` (`DSCAN`, §17.3).
+    #[inline(never)]
+    pub fn dscan_step(
+        &mut self,
+        from_ino: u64,
+        from_pos: u64,
+        max: usize,
+    ) -> Result<(Vec<tess_proto::ctl::DscanEntry>, u64, u64, bool), FsError> {
+        self.ready()?;
+        let max = max.clamp(1, 64);
+        let n_reg = self.geo.as_ref().ok_or(FsError::Stale)?.n_ino_regions;
+        if from_ino <= super::geo::sysino::ROOT {
+            let pos = if from_ino == super::geo::sysino::ROOT {
+                from_pos
+            } else {
+                0
+            };
+            return self.run(|c| {
+                let (ents, eof) = c.dir_read(super::geo::sysino::ROOT, pos, max)?;
+                let last_next = ents.last().map_or(pos, |e| e.next);
+                let out = ents
+                    .into_iter()
+                    .map(|e| tess_proto::ctl::DscanEntry {
+                        dir_ino: super::geo::sysino::ROOT,
+                        ino: e.ino,
+                        ftype: e.ftype,
+                        name: tess_proto::wire::Bytes(e.name),
+                    })
+                    .collect();
+                if !eof {
+                    Ok((out, super::geo::sysino::ROOT, last_next, false))
+                } else {
+                    Ok((out, super::geo::sysino::FIRST_USER, 0, n_reg == 0))
+                }
+            });
+        }
+        let from = from_ino.max(super::geo::sysino::FIRST_USER);
+        let per = u64::from(tess_format::inomap::INOS_PER_REGION);
+        let first_r = u32::try_from(from / per).unwrap_or(u32::MAX);
+        if first_r >= n_reg {
+            return Ok((Vec::new(), u64::from(n_reg) * per, 0, true));
+        }
+        let end_r = first_r.saturating_add(8).min(n_reg);
+        self.run(|c| {
+            let mut out = Vec::new();
+            let mut visited_inos = 0usize;
+            for r in first_r..end_r {
+                for ino in c.ino_used_from(r, from)? {
+                    if ino < super::geo::sysino::FIRST_USER {
+                        continue;
+                    }
+                    let d = c.inode(ino)?;
+                    visited_inos += 1;
+                    if d.is_dir()
+                        && d.nlink > 0
+                        && d.flags & inode::iflags::ORPHAN == 0
+                        && !c.geo.is_fileset_unlinked(d.fileset)
+                    {
+                        let pos = if ino == from_ino { from_pos } else { 0 };
+                        let rem = max.saturating_sub(out.len());
+                        if rem == 0 {
+                            return Ok((out, ino, pos, false));
+                        }
+                        let (ents, eof) = c.dir_read(ino, pos, rem)?;
+                        let last_next = ents.last().map_or(pos, |e| e.next);
+                        out.extend(ents.into_iter().map(|e| tess_proto::ctl::DscanEntry {
+                            dir_ino: ino,
+                            ino: e.ino,
+                            ftype: e.ftype,
+                            name: tess_proto::wire::Bytes(e.name),
+                        }));
+                        if !eof {
+                            return Ok((out, ino, last_next, false));
+                        }
+                        if out.len() >= max {
+                            return Ok((out, ino + 1, 0, false));
+                        }
+                    }
+                    if visited_inos >= 8 {
+                        return Ok((out, ino + 1, 0, false));
+                    }
+                }
+            }
+            Ok((out, u64::from(end_r) * per, 0, end_r >= n_reg))
+        })
+    }
+
     /// Pool migration (§17.3, `tess file migrate`): [`Fs::move_alloc`]
     /// with [`MoveSel::Pool`].
     pub fn migrate_alloc(
@@ -3772,6 +3864,53 @@ impl Fs {
         });
         self.probing = false;
         r.unwrap_or_default()
+    }
+
+    /// Distinct `InodeRec` unit ids (up to `max`, starting with `victim_ino`'s
+    /// unit) of entries in `dir`'s cached directory blocks for which `held_xw`
+    /// is false (§9.8). Pure cache probe: queues no I/O and takes no tokens.
+    pub fn dir_unlink_units(
+        &mut self,
+        dir: u64,
+        victim_ino: u64,
+        max: usize,
+        held_xw: impl Fn(u64) -> bool,
+    ) -> Vec<u64> {
+        if !self.locks.enabled
+            || self.failed
+            || self.is_read_only()
+            || self.stage != Stage::Ready
+            || max == 0
+        {
+            return Vec::new();
+        }
+        let Some(geo) = self.geo.as_ref() else {
+            return Vec::new();
+        };
+        let u0 = geo.rec_unit(victim_ino);
+        if held_xw(u0) {
+            return Vec::new();
+        }
+        let mut out = alloc::vec![u0];
+        if max == 1 {
+            return out;
+        }
+        self.probing = true;
+        let r = self.run(|c| {
+            for ino in c.dir_cached_inos(dir, 256) {
+                let u = c.geo.rec_unit(ino);
+                if !held_xw(u) && !out.contains(&u) {
+                    out.push(u);
+                    if out.len() >= max {
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        });
+        self.probing = false;
+        let _ = r;
+        out
     }
 
     /// [`Fs::map`] for a write of the whole block: no zeroing, the block
@@ -4960,6 +5099,11 @@ impl Fs {
             self.locks.held.insert(key, mode);
         }
         Ok(())
+    }
+
+    /// Peek the token the last operation stopped on without consuming it.
+    pub fn peek_want_tok(&self) -> Option<(TokenKey, Mode)> {
+        self.locks.want
     }
 
     /// Disks of the file system as this node now reaches them (a new

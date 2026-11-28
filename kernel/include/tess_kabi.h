@@ -325,6 +325,12 @@
 #define TESS_DIRR_FREED 16
 
 /**
+ * Reply: the holder only held `InodeObj` in `RO` with no recent local `XW`
+ * change and no other node shipping changes (§9.8).
+ */
+#define TESS_DIRR_RO_IDLE 32
+
+/**
  * Bytes of one NSD label copy.
  */
 #define TESS_LABEL_SIZE 512
@@ -442,6 +448,11 @@
 #define TESS_IFL_NOATIME (1 << 13)
 
 #define TESS_IFL_SYNC (1 << 14)
+
+/**
+ * Transient `tess_attr.flags` bit: inode has no xattrs (`cache_no_acl`, §16.5).
+ */
+#define TESS_IFL_NO_XATTR (1 << 31)
 
 #define TESS_SET_MODE 1
 
@@ -644,6 +655,11 @@
  * ([`tess_fs_sync_begin`]). Opaque.
  */
 struct tess_commit;
+
+/**
+ * A `DSCAN` batch reply being built (§17.3).
+ */
+struct tess_dscan;
 
 /**
  * Opaque mounted file system.
@@ -3353,6 +3369,20 @@ int32_t tess_fs_setxattr(struct tess_fs *f,
 uint32_t tess_fs_rec_key(struct tess_fs *f, uint64_t ino, uint64_t *unit);
 
 /**
+ * Distinct `TESS_KEY_INOREC` unit ids (up to `cap`, starting with
+ * `victim_ino`'s unit) of entries in `dir`'s cached blocks not yet held in
+ * `XW` here (§9.8); 0 when `victim_ino`'s unit is already held in `XW`.
+ *
+ * # Safety
+ * `f` must be live; `out_units` writable for `cap` elements.
+ */
+uint32_t tess_fs_dir_unlink_ahead(struct tess_fs *f,
+                                  uint64_t dir,
+                                  uint64_t victim_ino,
+                                  uint64_t *out_units,
+                                  uint32_t cap);
+
+/**
  * Inodes whose records share record unit `unit` (the `TESS_KEY_INOREC`
  * id): `[*first, *first + *n)`.
  *
@@ -3488,6 +3518,18 @@ uint8_t tess_iscan_full(const struct tess_iscan *it);
 int32_t tess_fs_iscan_step(struct tess_fs *f, struct tess_iscan *it, int64_t now_sec);
 
 /**
+ * Relinquish read-only tokens newly acquired by `it` (§17.3); needs both the
+ * mount's and the node's lock.
+ *
+ * # Safety
+ * `f` and `n` must be live; `it` from [`tess_iscan_new`] or null.
+ */
+void tess_fs_iscan_shed(struct tess_fs *f,
+                        struct tess_node *n,
+                        struct tess_iscan *it,
+                        uint8_t idle);
+
+/**
  * Free an `ISCAN` builder without encoding a reply.
  *
  * # Safety
@@ -3502,6 +3544,71 @@ void tess_iscan_free(struct tess_iscan *it);
  * `it` from [`tess_iscan_new`] (consumed); `out` writable for `cap`.
  */
 int32_t tess_iscan_finish(struct tess_iscan *it, uint8_t *out, size_t cap);
+
+/**
+ * Decode a `DSCAN` request: NUL-terminated path into `path`, cursor into
+ * `*from_ino`, `*from_pos` and `*max`.
+ *
+ * # Safety
+ * `blob` readable for `len`; `path` writable for `cap`; cursor pointers writable.
+ */
+int32_t tess_dscan_parse(const uint8_t *blob,
+                         size_t len,
+                         uint8_t *path,
+                         size_t cap,
+                         uint64_t *from_ino,
+                         uint64_t *from_pos,
+                         uint32_t *max);
+
+/**
+ * Start a `DSCAN` batch builder capped at 128 entries so even 255-byte names
+ * fit inside `TESS_STATUS_MAX` (64 KiB).
+ */
+struct tess_dscan *tess_dscan_new(uint64_t from_ino, uint64_t from_pos, uint32_t max);
+
+/**
+ * Whether `it` has reached the end of the directory scan or collected `max` entries.
+ *
+ * # Safety
+ * `it` from [`tess_dscan_new`].
+ */
+uint8_t tess_dscan_full(const struct tess_dscan *it);
+
+/**
+ * Advance `it` by one bounded step.
+ *
+ * # Safety
+ * `f` must be live; `it` from [`tess_dscan_new`].
+ */
+int32_t tess_fs_dscan_step(struct tess_fs *f, struct tess_dscan *it);
+
+/**
+ * Relinquish read-only tokens newly acquired by `it` (§17.3); needs both the
+ * mount's and the node's lock.
+ *
+ * # Safety
+ * `f` and `n` must be live; `it` from [`tess_dscan_new`] or null.
+ */
+void tess_fs_dscan_shed(struct tess_fs *f,
+                        struct tess_node *n,
+                        struct tess_dscan *it,
+                        uint8_t idle);
+
+/**
+ * Free a `DSCAN` builder without encoding a reply.
+ *
+ * # Safety
+ * `it` from [`tess_dscan_new`] or null.
+ */
+void tess_dscan_free(struct tess_dscan *it);
+
+/**
+ * Encode a `DSCAN` reply into `out` and free `it`; returns the byte length.
+ *
+ * # Safety
+ * `it` from [`tess_dscan_new`] (consumed); `out` writable for `cap`.
+ */
+int32_t tess_dscan_finish(struct tess_dscan *it, uint8_t *out, size_t cap);
 
 /**
  * Decode a `Scrub` request: the file system name goes to `name` (`cap`

@@ -428,6 +428,10 @@ pub mod dir_reply_flags {
     /// The inode an `UNLINK`/`RMDIR` (`attr`) or a replacing `RENAME`
     /// (`other`) left without links was freed by the metanode.
     pub const FREED: u32 = 1 << 4;
+    /// The holder only held `InodeObj` in `RO` with no recent local `XW`
+    /// change and no other node shipping changes: the requester takes the
+    /// directory on its next change without waiting out the busy window (§9.8).
+    pub const RO_IDLE: u32 = 1 << 5;
 }
 
 /// Longest symbolic link target shipped.

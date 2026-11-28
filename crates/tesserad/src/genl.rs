@@ -36,6 +36,7 @@ pub enum Cmd {
     AddSlots = 19,
     Iscan = 20,
     SetMaxInodes = 21,
+    Dscan = 22,
 }
 impl neli::consts::genl::Cmd for Cmd {}
 
@@ -67,6 +68,8 @@ const _: () = assert!(
         && genl::CMD_SNAPSHOT == 18
         && genl::CMD_ADD_SLOTS == 19
         && genl::CMD_ISCAN == 20
+        && genl::CMD_SET_MAX_INODES == 21
+        && genl::CMD_DSCAN == 22
 );
 const _: () = assert!(genl::ATTR_BLOB == 1);
 
@@ -322,6 +325,14 @@ impl Module {
             .call(Cmd::Iscan, Some(r.to_vec()?))?
             .ok_or("ISCAN reply without payload")?;
         Ok(tess_proto::ctl::IscanReply::from_slice(&blob)?)
+    }
+
+    /// Stateless sequential batch scan of allocated directories (§17.3).
+    pub fn dscan(&self, r: &tess_proto::ctl::DscanReq) -> Result<tess_proto::ctl::DscanReply, Err> {
+        let blob = self
+            .call(Cmd::Dscan, Some(r.to_vec()?))?
+            .ok_or("DSCAN reply without payload")?;
+        Ok(tess_proto::ctl::DscanReply::from_slice(&blob)?)
     }
 
     /// Quota limits and usage (§16.3) of a file system mounted here.

@@ -92,6 +92,9 @@ pub const TESS_DIRR_NOT_METANODE: u32 = 8;
 /// rename) is freed by the metanode, so the requester's eviction leaves
 /// it. No longer set: the requester frees it (§9.8).
 pub const TESS_DIRR_FREED: u32 = 16;
+/// Reply: the holder only held `InodeObj` in `RO` with no recent local `XW`
+/// change and no other node shipping changes (§9.8).
+pub const TESS_DIRR_RO_IDLE: u32 = 32;
 
 // The values above are the wire's (literals for cbindgen).
 const _: () = {
@@ -120,6 +123,7 @@ const _: () = {
     assert!(TESS_DIRR_OTHER == dir_reply_flags::OTHER);
     assert!(TESS_DIRR_NOT_METANODE == dir_reply_flags::NOT_METANODE);
     assert!(TESS_DIRR_FREED == dir_reply_flags::FREED);
+    assert!(TESS_DIRR_RO_IDLE == dir_reply_flags::RO_IDLE);
 };
 
 /// The answer to a `tess_dirop`: `err` 0 or a negated errno.

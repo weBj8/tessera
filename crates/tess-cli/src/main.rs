@@ -79,6 +79,24 @@ enum Cmd {
     /// The S3 gateway: nodes, settings, accounts, buckets (§18a).
     #[command(subcommand)]
     S3(s3::S3Cmd),
+    /// Remove files or directory trees in parallel (§18.1).
+    Rm {
+        /// Remove directories and their contents recursively.
+        #[arg(short = 'r', short_alias = 'R', long = "recursive")]
+        recursive: bool,
+        /// Ignore nonexistent files and arguments.
+        #[arg(short = 'f', long = "force")]
+        force: bool,
+        /// Worker threads (`1..=64`, default `16`).
+        #[arg(short = 'j', long = "jobs")]
+        jobs: Option<usize>,
+        /// Print each removed path.
+        #[arg(short = 'v', long = "verbose")]
+        verbose: bool,
+        /// Paths to remove.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1528,6 +1546,7 @@ fn run(cli: Cli) -> Res {
                     workers: workers.unwrap_or_else(tesserad::policy_run::default_workers),
                     verbose: true,
                     cancel: None,
+                    progress: None,
                 })?;
             } else {
                 if dry_run {
@@ -1547,6 +1566,21 @@ fn run(cli: Cli) -> Res {
                     job_wait(&api, id)?;
                 }
             }
+        }
+        Cmd::Rm {
+            recursive,
+            force,
+            jobs,
+            verbose,
+            paths,
+        } => {
+            tesserad::policy_run::parallel_remove_paths(
+                &paths,
+                recursive,
+                force,
+                jobs.unwrap_or(16),
+                verbose,
+            )?;
         }
         Cmd::Quota(q) => {
             let (fs, op, kind, id, limits) = match q {
