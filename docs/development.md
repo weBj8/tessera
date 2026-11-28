@@ -39,10 +39,10 @@ the module is a kernel `BUG()`.
 
 ## Building
 
-The toolchain is pinned in `rust-toolchain.toml` (rustup installs it with
-`rust-src`, `rustfmt` and `clippy`): the module builds its standard library
-from that version's `rust-src`, and the release tarball vendors its
-dependencies. User space:
+Builds use the host's current stable Rust toolchain (with `rust-src`, `rustfmt`
+and `clippy`): the module builds its standard library from that toolchain's
+`rust-src`, and the release tarball (`dist/package.sh`) vendors that standard
+library's dependencies and records the compiler in `RUST-TOOLCHAIN`. User space:
 
 ```sh
 cargo build --release -p tess-cli -p tesserad -p tess-tools
@@ -65,7 +65,7 @@ when the kernel ships one) with
 `RUSTC_BOOTSTRAP=1 -Zbuild-std=core,alloc`, copying the kernel's Rust codegen
 flags by hand, then links it with `--gc-sections` into `tess_rust.o`,
 keeping only what the exported `tess_*` functions need. The development VMs
-run Arch Linux with kernel 7.2/7.3 and Rust 1.99.
+run Arch Linux with kernel 7.2/7.3 and current stable Rust.
 
 The link step runs `kernel/scripts/check-frames.sh`: it fails when any Rust
 function's stack frame exceeds `CONFIG_FRAME_WARN` (2048 bytes). See
