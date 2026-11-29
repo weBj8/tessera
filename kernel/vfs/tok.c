@@ -182,6 +182,7 @@ static void range_added(struct tess_sb *s, u64 ino, const struct tess_brange *a)
 
 	if (!a->end)
 		return;
+	tess_range_gone_ino(s, ino);
 	/* Not waiting for an inode being set up or freed (nothing cached
 	 * worth keeping; an unlink's own eviction may be what holds it). */
 	inode = tess_icached(s, ino);
@@ -1009,6 +1010,8 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 		loff_t lo = min_t(u64, q->rstart, LLONG_MAX);
 		loff_t hi = min_t(u64, q->rend, LLONG_MAX) - 1;
 
+		if (keep == TESS_MODE_NL && held != TESS_MODE_NL)
+			tess_range_gone_ino(s, ino);
 		/* Writeback needs the mount lock and the metadata token. */
 		tess_unlock(s);
 		tess_revoke_at(q, "writing back the bytes given up");
@@ -1072,10 +1075,15 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 	/* Nothing held and nothing asked for: a grant it never got (its
 	 * request timed out) is forgotten by the server. */
 	if (q->key_type == TESS_KEY_RANGE) {
+		if (keep == TESS_MODE_NL && held != TESS_MODE_NL)
+			tess_range_gone_ino(s, q->key_ino);
 		tess_fs_tok_end_revoke_range(s->fs, q->key_ino, q->rstart, q->rend,
 					     keep, !atomic_read(&s->tok_inflight),
 					     q->ticket, seq);
 	} else {
+		if (q->key_type == TESS_KEY_INOREC && keep == TESS_MODE_NL &&
+		    held != TESS_MODE_NL)
+			tess_rec_gone_unit(s, q->key_ino);
 		tess_fs_tok_end_revoke(s->fs, q->key_type, q->key_ino, keep,
 				       !atomic_read(&s->tok_inflight),
 				       q->ticket, seq);

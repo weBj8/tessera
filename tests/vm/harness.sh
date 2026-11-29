@@ -835,6 +835,10 @@ sys.exit(1)' $m/outside $m/proj/outside && rm $m/outside"
 		log "FAIL: removed a fileset root"
 		return 1
 	fi
+	log "inline-dir spill under active fileset quota (stack-depth regression)"
+	vm "${VMS[1]}" "tess quota set fs3 --fileset $fid --bytes 64M --inodes 2000"
+	vm "${VMS[1]}" "for d in \$(seq 1 20); do mkdir -p $m/proj/spill_\$d && for i in \$(seq 1 60); do : >$m/proj/spill_\$d/file_with_medium_long_name_\$i; done; done"
+	[ "$(vm "${VMS[1]}" "ls $m/proj/spill_20 | wc -l")" -eq 60 ]
 	vm "${VMS[1]}" "rm -rf $m/proj/*"
 	vm "${VMS[2]}" "tess fileset delete $m proj && rmdir $m/proj"
 
@@ -1290,6 +1294,119 @@ print(f\"scandir_20k={dt:.4f}s ({dt * 1e6 / 20000:.2f} us/call)\")
 		fi
 	done
 	vm "${VMS[0]}" "rm -rf $m/dctest"
+
+	log "statCache, cached Open(RO), and dircache negative-lookup coherence + rates"
+	vm "${VMS[0]}" "mkdir -p $m/sctest/neg && printf 'hello-statcache' >$m/sctest/f && sync"
+	for i in $(seq -w 1 20); do
+		vm "${VMS[0]}" "touch $m/sctest/neg/have_$i"
+	done
+	# Warm statCache on all 3 nodes (twice so both InodeRec and Range(RO) are armed).
+	for v in "${VMS[@]}"; do
+		vm "$v" "stat $m/sctest $m/sctest/f >/dev/null && stat $m/sctest $m/sctest/f >/dev/null"
+	done
+	[ "$(samecmd stat -c %a:%u:%g:%h:%s:%b $m/sctest/f)" = "644:0:0:1:15:0" ]
+	# Cross-node chmod, chown, hardlink, unlink, grow, shrink, fallocate, restripe -> immediate coherence.
+	vm "${VMS[1]}" "chmod 640 $m/sctest/f && chown 1000:1000 $m/sctest/f && ln $m/sctest/f $m/sctest/f_hl"
+	[ "$(samecmd stat -c %a:%u:%g:%h:%s:%b $m/sctest/f)" = "640:1000:1000:2:15:0" ]
+	for v in "${VMS[@]}"; do
+		vm "$v" "stat $m/sctest/f >/dev/null"
+	done
+	vm "${VMS[2]}" "rm $m/sctest/f_hl && head -c 4096 /dev/zero >>$m/sctest/f && sync"
+	[ "$(samecmd stat -c %h:%s:%b $m/sctest/f)" = "1:4111:12" ]
+	for v in "${VMS[@]}"; do
+		vm "$v" "stat $m/sctest/f >/dev/null"
+	done
+	vm "${VMS[0]}" "truncate -s 200 $m/sctest/f && sync"
+	[ "$(samecmd stat -c %s:%b $m/sctest/f)" = "200:12" ]
+	vm "${VMS[1]}" "tess fs restripe fs3" | grep -q 'Done'
+	[ "$(samecmd stat -c %s:%b $m/sctest/f)" = "200:0" ]
+	vm "${VMS[2]}" "fallocate -l 131072 $m/sctest/f && sync"
+	[ "$(samecmd stat -c %s:%b $m/sctest/f)" = "131072:256" ]
+
+	# Cached Open(RO) pins across closes + cross-node unlink + open-while-unlinked orphan reclaim.
+	vm "${VMS[0]}" "python3 -c '
+import os
+os.makedirs(\"$m/sctest/opens\", exist_ok=True)
+for i in range(60):
+    with open(f\"$m/sctest/opens/o_{i:02d}\", \"wb\") as f:
+        f.write(f\"payload-{i}\".encode())
+'"
+	for v in "${VMS[@]}"; do
+		vm "$v" "python3 -c '
+import os
+for _ in range(3):
+    for i in range(60):
+        fd = os.open(f\"$m/sctest/opens/o_{i:02d}\", os.O_RDONLY)
+        os.close(fd)
+'"
+	done
+	vm "${VMS[1]}" "rm -rf $m/sctest/opens && sync"
+	# Open-while-unlinked: held open on VMS[0], unlinked on VMS[2], fstat sees nlink=0, freed on close.
+	vm "${VMS[0]}" "printf 'keep-alive-orphan' >$m/sctest/keep && sync"
+	vm "${VMS[2]}" "cat $m/sctest/keep >/dev/null"
+	vm "${VMS[0]}" "python3 -c '
+import os, time
+fd = os.open(\"$m/sctest/keep\", os.O_RDONLY)
+open(\"/tmp/keep.ready\", \"w\").close()
+while not os.path.exists(\"/tmp/keep.unlinked\"):
+    time.sleep(0.05)
+st = os.fstat(fd)
+assert st.st_nlink == 0, st.st_nlink
+assert os.pread(fd, 64, 0) == b\"keep-alive-orphan\"
+os.close(fd)
+'" &
+	local keep_pid=$!
+	vm "${VMS[0]}" "for _ in \$(seq 100); do [ -f /tmp/keep.ready ] && break; sleep 0.05; done"
+	vm "${VMS[2]}" "rm $m/sctest/keep && sync"
+	vm "${VMS[0]}" "touch /tmp/keep.unlinked"
+	wait "$keep_pid"
+	vm "${VMS[0]}" "rm -f /tmp/keep.ready /tmp/keep.unlinked && sync"
+
+	# Cold negative lookup short-circuit via dircache + immediate create visibility + microbenchmarks.
+	for v in "${VMS[@]}"; do
+		vm "$v" "python3 -c '
+import os
+assert len(os.listdir(\"$m/sctest/neg\")) == 20
+assert len(os.listdir(\"$m/sctest/neg\")) == 20
+for i in range(500):
+    try:
+        os.stat(f\"$m/sctest/neg/cold_miss_{i:04d}\")
+        raise AssertionError(\"unexpected file\")
+    except FileNotFoundError:
+        pass
+'"
+	done
+	vm "${VMS[0]}" "printf 'local' >$m/sctest/neg/cold_miss_0042"
+	vm "${VMS[1]}" "printf 'remote' >$m/sctest/neg/cold_miss_0099"
+	[ "$(same sha $m/sctest/neg/cold_miss_0042)" = "$(printf 'local' | sha256sum | awk '{print $1}')" ]
+	[ "$(same sha $m/sctest/neg/cold_miss_0099)" = "$(printf 'remote' | sha256sum | awk '{print $1}')" ]
+	vm "${VMS[0]}" "python3 -c '
+import os, time
+assert len(os.listdir(\"$m/sctest/neg\")) == 22
+assert len(os.listdir(\"$m/sctest/neg\")) == 22
+os.stat(\"$m/sctest/f\")
+os.stat(\"$m/sctest/f\")
+t0 = time.perf_counter()
+for _ in range(50000):
+    os.stat(\"$m/sctest/f\")
+dt_stat = time.perf_counter() - t0
+fd = os.open(\"$m/sctest/f\", os.O_RDONLY)
+os.close(fd)
+t0 = time.perf_counter()
+for _ in range(50000):
+    fd = os.open(\"$m/sctest/f\", os.O_RDONLY)
+    os.close(fd)
+dt_open = time.perf_counter() - t0
+t0 = time.perf_counter()
+for i in range(5000):
+    try:
+        os.stat(f\"$m/sctest/neg/bench_never_{i:05d}\")
+    except FileNotFoundError:
+        pass
+dt_neg = time.perf_counter() - t0
+print(f\"stat_50k={dt_stat:.4f}s ({dt_stat*1e6/50000:.2f} us) open_50k={dt_open:.4f}s ({dt_open*1e6/50000:.2f} us) cold_neg_5k={dt_neg:.4f}s ({dt_neg*1e6/5000:.2f} us)\")
+'" | tee "$LOGS/cluster.statcache"
+	vm "${VMS[0]}" "rm -rf $m/sctest && sync"
 	for v in "${VMS[@]}"; do
 		vm "$v" "df $m; umount $m"
 	done

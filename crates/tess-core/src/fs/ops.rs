@@ -1642,12 +1642,18 @@ impl Fs {
     }
 
     // Out of line: callers that run many operations (fsck) would add
-    // every instance's frame to their own (kernel frame limit).
     #[inline(never)]
-    pub(super) fn run<R>(
+    fn prepare_run(
         &mut self,
-        f: impl FnOnce(&mut Ctx<'_>) -> Result<R, FsError>,
-    ) -> Result<R, FsError> {
+    ) -> Result<
+        (
+            bool,
+            bool,
+            Option<u16>,
+            alloc::boxed::Box<super::alloc::Cursor>,
+        ),
+        FsError,
+    > {
         let read_only = self.is_read_only();
         if self.failed && !read_only {
             return Err(FsError::Io);
@@ -1702,11 +1708,23 @@ impl Fs {
                     .ok_or(FsError::Stale)?,
             ),
         };
+        let saved = alloc::boxed::Box::new(self.alloc.cursor());
+        self.alloc.segs_added.clear();
+        Ok((read_only, pressed, view, saved))
+    }
+
+    /// Non-generic transaction driver: keeps `Tx` and `alloc::Cursor` boxed and
+    /// avoids monomorphising a large frame per `Fs::run` caller on the kernel stack.
+    #[inline(never)]
+    fn run_dyn(
+        &mut self,
+        f: &mut dyn FnMut(&mut Ctx<'_>) -> Result<(), FsError>,
+    ) -> Result<(), FsError> {
+        let (read_only, pressed, view, saved) = self.prepare_run()?;
         let has_fileset_links = self.has_fileset_links();
         let has_subblocks = self.has_subblocks();
         let has_dir_inline = self.has_dir_inline();
-        let saved = self.alloc.cursor();
-        self.alloc.segs_added.clear();
+        let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
         let mut c = Ctx {
             geo,
             cache: &mut self.cache,
@@ -1727,22 +1745,38 @@ impl Fs {
         let r = c
             .resolve_segs()
             .and_then(|()| f(&mut c))
-            .and_then(|v| c.snap_flush().map(|()| v));
+            .and_then(|()| c.snap_flush());
         if r.is_ok() && !c.alloc.seg_wait.tried.is_empty() {
             c.alloc.seg_wait.tried.clear();
         }
-        let tx = *c.tx;
-        match self.finish_run(tx, saved, read_only, pressed, r.as_ref().err().copied())? {
+        let tx = c.tx;
+        match self.finish_run(tx, saved, read_only, pressed, r.err())? {
             None => r,
             Some(e) => Err(e),
         }
     }
 
+    pub(super) fn run<R>(
+        &mut self,
+        f: impl FnOnce(&mut Ctx<'_>) -> Result<R, FsError>,
+    ) -> Result<R, FsError> {
+        let mut f = Some(f);
+        let mut out = None;
+        self.run_dyn(&mut |c| {
+            let cb = f.take().ok_or(FsError::Corrupt)?;
+            out = Some(cb(c)?);
+            Ok(())
+        })?;
+        out.ok_or(FsError::Corrupt)
+    }
+
+    // `tx` and `saved` stay boxed so `run_dyn` never unboxes them onto the kernel stack.
     #[inline(never)]
+    #[allow(clippy::boxed_local)]
     fn finish_run(
         &mut self,
-        mut tx: Tx,
-        saved: super::alloc::Cursor,
+        mut tx: alloc::boxed::Box<Tx>,
+        saved: alloc::boxed::Box<super::alloc::Cursor>,
         read_only: bool,
         pressed: bool,
         mut err: Option<FsError>,
@@ -1797,7 +1831,7 @@ impl Fs {
             }
             Some(e) => {
                 tx.discard(&mut self.cache);
-                self.alloc.restore(saved);
+                self.alloc.restore(*saved);
                 for k in core::mem::take(&mut self.alloc.segs_added) {
                     self.alloc.segs.remove(&k);
                 }
@@ -1889,14 +1923,7 @@ impl Fs {
         self.run(|c| {
             let a = create_in(c, dir, name, n, now, pool)?;
             if copies.is_some() || fast_blocks > 0 {
-                let mut d = c.inode(a.ino)?;
-                if let Some(k) = copies {
-                    d.repl_data = k.clamp(1, c.geo.max_repl_data.max(1));
-                }
-                if fast_blocks > 0 {
-                    d.fast_tier_blocks = fast_blocks;
-                }
-                c.put_inode(a.ino, &d)?;
+                apply_create_placement(c, a.ino, copies, fast_blocks)?;
             }
             Ok(a)
         })
@@ -2543,17 +2570,16 @@ impl Fs {
     }
 
     #[inline(never)]
-    fn do_unlink(
+    fn unlink_check(
         c: &mut Ctx<'_>,
         dir: u64,
         name: &[u8],
         rmdir: bool,
-        now: Ts,
-    ) -> Result<Attr, FsError> {
+    ) -> Result<(u64, bool), FsError> {
         c.dir_inode(dir)?;
         let (ino, ft) = c.dir_lookup(dir, name)?.ok_or(FsError::NoEnt)?;
         c.rec_for_change(ino)?;
-        let mut d = c.inode(ino)?;
+        let d = c.inode(ino)?;
         // A fileset root goes with `tess fileset delete` (§16.2).
         if d.flags & inode::iflags::FSET_ROOT != 0 {
             return Err(FsError::Busy);
@@ -2568,15 +2594,28 @@ impl Fs {
         if ft != ftype_of(d.mode) && ft != ftype::UNKNOWN {
             return Err(FsError::Corrupt);
         }
-        c.dir_remove(dir, name)?;
-        d.nlink = if is_dir { 0 } else { d.nlink.saturating_sub(1) };
-        d.ctime = now;
-        c.put_inode(ino, &d)?;
-        if d.nlink == 0 {
-            c.set_orphan(ino, true)?;
-            d = c.inode(ino)?;
-        }
-        let out = attr(ino, &d, c.geo);
+        Ok((ino, is_dir))
+    }
+
+    #[inline(never)]
+    fn unlink_finish(
+        c: &mut Ctx<'_>,
+        dir: u64,
+        ino: u64,
+        is_dir: bool,
+        now: Ts,
+    ) -> Result<Attr, FsError> {
+        let out = {
+            let mut d = c.inode(ino)?;
+            d.nlink = if is_dir { 0 } else { d.nlink.saturating_sub(1) };
+            d.ctime = now;
+            c.put_inode(ino, &d)?;
+            if d.nlink == 0 {
+                c.set_orphan(ino, true)?;
+                d = c.inode(ino)?;
+            }
+            attr(ino, &d, c.geo)
+        };
         let mut p = c.inode(dir)?;
         if is_dir {
             p.nlink = p.nlink.saturating_sub(1);
@@ -2586,6 +2625,19 @@ impl Fs {
         p.change_count += 1;
         c.put_inode(dir, &p)?;
         Ok(out)
+    }
+
+    #[inline(never)]
+    fn do_unlink(
+        c: &mut Ctx<'_>,
+        dir: u64,
+        name: &[u8],
+        rmdir: bool,
+        now: Ts,
+    ) -> Result<Attr, FsError> {
+        let (ino, is_dir) = Self::unlink_check(c, dir, name, rmdir)?;
+        c.dir_remove(dir, name)?;
+        Self::unlink_finish(c, dir, ino, is_dir, now)
     }
 
     /// Storage pool of a regular file (where its new data blocks go).
@@ -6562,15 +6614,32 @@ pub(super) fn alloc_and_init_inode(
 }
 
 /// Create `name` in `dir` (the body of [`Fs::create`], shared with a
-/// rename that leaves a whiteout).
-pub(super) fn create_in(
+#[inline(never)]
+fn apply_create_placement(
+    c: &mut Ctx<'_>,
+    ino: u64,
+    copies: Option<u8>,
+    fast_blocks: u32,
+) -> Result<(), FsError> {
+    let mut d = c.inode(ino)?;
+    if let Some(k) = copies {
+        d.repl_data = k.clamp(1, c.geo.max_repl_data.max(1));
+    }
+    if fast_blocks > 0 {
+        d.fast_tier_blocks = fast_blocks;
+    }
+    c.put_inode(ino, &d)
+}
+
+#[inline(never)]
+fn create_init_child(
     c: &mut Ctx<'_>,
     dir: u64,
     name: &[u8],
     n: NewInode,
     now: Ts,
     pool: u16,
-) -> Result<Attr, FsError> {
+) -> Result<(u64, u32, u32), FsError> {
     let NewInode {
         mode: mode_,
         uid,
@@ -6578,7 +6647,10 @@ pub(super) fn create_in(
         rdev,
         for_slot,
     } = n;
-    let mut pd = c.dir_inode(dir)?;
+    let (fileset, mut parent_nlink) = {
+        let pd = c.dir_inode(dir)?;
+        (pd.fileset, pd.nlink)
+    };
     if c.dir_lookup(dir, name)?.is_some() {
         return Err(FsError::Exist);
     }
@@ -6601,7 +6673,7 @@ pub(super) fn create_in(
         repl_meta: 1,
         parent_hint: dir,
         pool,
-        fileset: pd.fileset,
+        fileset,
         flags: if is_dir {
             inode::iflags::DIR_HASHED
         } else if inline {
@@ -6619,18 +6691,46 @@ pub(super) fn create_in(
     }
     if is_dir {
         c.dir_init(ino)?;
-        pd.nlink += 1;
+        parent_nlink += 1;
     }
-    c.dir_insert(dir, name, ino, generation, ftype_of(mode_))?;
+    Ok((ino, generation, parent_nlink))
+}
+
+#[inline(never)]
+fn create_finish(
+    c: &mut Ctx<'_>,
+    dir: u64,
+    ino: u64,
+    parent_nlink: u32,
+    now: Ts,
+) -> Result<Attr, FsError> {
     // `dir_insert` may have changed the parent (depth, nsub).
-    let mut p2 = c.inode(dir)?;
-    p2.nlink = pd.nlink;
-    p2.mtime = now;
-    p2.ctime = now;
-    p2.change_count += 1;
-    c.put_inode(dir, &p2)?;
+    {
+        let mut p2 = c.inode(dir)?;
+        p2.nlink = parent_nlink;
+        p2.mtime = now;
+        p2.ctime = now;
+        p2.change_count += 1;
+        c.put_inode(dir, &p2)?;
+    }
     let d = c.inode(ino)?;
     Ok(attr(ino, &d, c.geo))
+}
+
+/// rename that leaves a whiteout).
+#[inline(never)]
+pub(super) fn create_in(
+    c: &mut Ctx<'_>,
+    dir: u64,
+    name: &[u8],
+    n: NewInode,
+    now: Ts,
+    pool: u16,
+) -> Result<Attr, FsError> {
+    let mode_ = n.mode;
+    let (ino, generation, parent_nlink) = create_init_child(c, dir, name, n, now, pool)?;
+    c.dir_insert(dir, name, ino, generation, ftype_of(mode_))?;
+    create_finish(c, dir, ino, parent_nlink, now)
 }
 
 /// Blocks to copy `(logical, from, to)` and where to continue (`None`:

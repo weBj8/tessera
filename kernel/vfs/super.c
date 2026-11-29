@@ -38,7 +38,16 @@ static struct inode *tess_alloc_inode(struct super_block *sb)
 	ti->freed = false;
 	ti->tmpfile = false;
 	ti->fmeta = 0;
+	spin_lock_init(&ti->open_lock);
+	INIT_HLIST_NODE(&ti->open_node);
+	ti->open_cached = false;
+	ti->open_wanted = false;
 	atomic_set(&ti->opens, 0);
+	ti->iflags = 0;
+	ti->rec_unit = 0;
+	atomic_long_set(&ti->local_attr_gen, 0);
+	ti->attr_gen = 0;
+	ti->range_ok_gen = 0;
 	atomic_long_set(&ti->dgen, 0);
 	RCU_INIT_POINTER(ti->dircache, NULL);
 	atomic_long_set(&ti->dc_gen, 0);
@@ -639,6 +648,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	INIT_WORK(&s->ioend_work, tess_ioend_work);
 	atomic_set(&s->ioend_blocks, 0);
 	atomic_set(&s->ra_dir_active, 0);
+	atomic_long_set(&s->rec_all, 1);
 	init_waitqueue_head(&s->ioend_wq);
 	mutex_init(&s->alloc_lock);
 	INIT_DELAYED_WORK(&s->alloc_work, tess_alloc_work);
@@ -653,6 +663,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	init_waitqueue_head(&s->refs_wq);
 	init_waitqueue_head(&s->tok_wq);
 	xa_init(&s->open_wanted);
+	hash_init(s->open_cached);
 	s->sb = sb;
 	s->name = kstrdup(fc->source, GFP_KERNEL);
 	if (!s->name || tess_dirs_init(s)) {

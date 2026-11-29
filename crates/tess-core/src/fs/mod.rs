@@ -665,56 +665,64 @@ impl Ctx<'_> {
         }
     }
 
+    /// Quota-relevant fields of `ino`'s current record (`nsub`, `[uid, gid, fileset]`),
+    /// kept out of [`Self::put_inode`]'s frame so `DiskInode` is not live during quota accounting.
+    #[inline(never)]
+    fn old_inode_quota(&mut self, ino: u64) -> Result<Option<(u64, [u32; 3])>, FsError> {
+        Ok(inode::read_record(self.rec(ino)?, ino)
+            .ok()
+            .flatten()
+            .filter(|o| !o.is_free())
+            .map(|o| (o.nsub, [o.uid, o.gid, o.fileset])))
+    }
+
     /// Write the record of `ino`. For user inodes, quota usage follows
     /// the change (§16.3): allocated space (`nsub`), the inode itself, and
     /// both on a change of owner.
     pub fn put_inode(&mut self, ino: u64, d: &DiskInode) -> Result<(), FsError> {
         if ino >= sysino::FIRST_USER {
-            let old = inode::read_record(self.rec(ino)?, ino)
-                .ok()
-                .flatten()
-                .filter(|o| !o.is_free());
-            self.account(old.as_ref(), d)?;
+            let old = self.old_inode_quota(ino)?;
+            self.account(old, d)?;
         }
         let rec = self.rec_mut(ino)?;
         inode::write_record(rec, ino, d)?;
         Ok(())
     }
 
-    fn account(&mut self, old: Option<&DiskInode>, new: &DiskInode) -> Result<(), FsError> {
+    #[inline(never)]
+    fn account(&mut self, old: Option<(u64, [u32; 3])>, new: &DiskInode) -> Result<(), FsError> {
         let sub = self.geo.sub_size();
-        let bytes = |d: &DiskInode| i64::try_from(d.nsub.saturating_mul(sub)).unwrap_or(i64::MAX);
+        let bytes = |nsub: u64| i64::try_from(nsub.saturating_mul(sub)).unwrap_or(i64::MAX);
         let now = new.ctime;
-        let new = (!new.is_free()).then_some(new);
-        let who = |d: &DiskInode| [d.uid, d.gid, d.fileset];
+        let new = (!new.is_free()).then_some((new.nsub, [new.uid, new.gid, new.fileset]));
         match (old, new) {
             (None, None) => Ok(()),
-            (None, Some(n)) => {
-                self.charge(who(n), bytes(n), 1, now, true)?;
-                let sp = self.geo.space_of_fileset(n.fileset);
+            (None, Some((nn, nw))) => {
+                self.charge(nw, bytes(nn), 1, now, true)?;
+                let sp = self.geo.space_of_fileset(nw[2]);
                 if sp != 0 {
                     self.charge_space(sp, 1, true)?;
                 }
                 Ok(())
             }
-            (Some(o), None) => {
-                self.charge(who(o), -bytes(o), -1, now, false)?;
-                let sp = self.geo.space_of_fileset(o.fileset);
+            (Some((on, ow)), None) => {
+                self.charge(ow, -bytes(on), -1, now, false)?;
+                let sp = self.geo.space_of_fileset(ow[2]);
                 if sp != 0 {
                     self.charge_space(sp, -1, false)?;
                 }
                 Ok(())
             }
-            (Some(o), Some(n)) if who(o) == who(n) => {
-                let delta = bytes(n) - bytes(o);
-                self.charge(who(n), delta, 0, now, delta > 0)
+            (Some((on, ow)), Some((nn, nw))) if ow == nw => {
+                let delta = bytes(nn) - bytes(on);
+                self.charge(nw, delta, 0, now, delta > 0)
             }
-            (Some(o), Some(n)) => {
-                self.charge(who(o), -bytes(o), -1, now, false)?;
-                self.charge(who(n), bytes(n), 1, now, true)?;
+            (Some((on, ow)), Some((nn, nw))) => {
+                self.charge(ow, -bytes(on), -1, now, false)?;
+                self.charge(nw, bytes(nn), 1, now, true)?;
                 let (so, sn) = (
-                    self.geo.space_of_fileset(o.fileset),
-                    self.geo.space_of_fileset(n.fileset),
+                    self.geo.space_of_fileset(ow[2]),
+                    self.geo.space_of_fileset(nw[2]),
                 );
                 if so != sn {
                     if so != 0 {

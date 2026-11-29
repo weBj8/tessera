@@ -1280,6 +1280,14 @@ impl TokClient {
             .is_some_and(|h| !h.revoking && covers(h.mode, mode))
     }
 
+    /// Whether bytes `r` of range key `key` are held in `mode` and not being
+    /// revoked right now.
+    pub fn usable_range(&self, key: &TokenKey, mode: Mode, r: Range64) -> bool {
+        self.toks.get(key).is_some_and(|h| {
+            !(h.revoking && overlaps(h.revoking_range, r)) && covers_range(&h.segs, r, mode)
+        })
+    }
+
     /// Mark the token used (clears the post-grant grace).
     pub fn touch(&mut self, key: &TokenKey) {
         if let Some(h) = self.toks.get_mut(key) {
@@ -3403,5 +3411,39 @@ mod tests {
         }
         c.granted(k, Mode::Xw, last);
         assert_eq!(c.mode(&k), Mode::Nl);
+    }
+
+    #[test]
+    fn usable_range_excludes_partial_and_revoking_spans() {
+        let k = TokenKey::Range { ino: 99 };
+        let mut c = TokClient::new();
+        assert!(!c.usable_range(&k, Mode::Ro, Range64::FULL));
+
+        let lo = Range64 {
+            start: 0,
+            end: 65536,
+        };
+        let hi = Range64 {
+            start: 65536,
+            end: u64::MAX,
+        };
+        c.granted_range_at(k, Mode::Ro, lo, 1, 0);
+        assert!(c.usable_range(&k, Mode::Ro, lo));
+        assert!(!c.usable_range(&k, Mode::Ro, Range64::FULL));
+
+        c.granted_range_at(k, Mode::Xw, Range64::FULL, 2, 0);
+        assert!(c.usable_range(&k, Mode::Ro, Range64::FULL));
+        assert!(c.usable_range(&k, Mode::Xw, Range64::FULL));
+
+        assert!(matches!(
+            c.begin_revoke_range_at(&k, hi, true, 0),
+            Revoke::Proceed { held: Mode::Xw }
+        ));
+        assert!(c.usable_range(&k, Mode::Ro, lo));
+        assert!(!c.usable_range(&k, Mode::Ro, Range64::FULL));
+
+        c.end_revoke_range(3, k, Mode::Ro, hi);
+        assert!(c.usable_range(&k, Mode::Ro, Range64::FULL));
+        assert!(!c.usable_range(&k, Mode::Xw, Range64::FULL));
     }
 }

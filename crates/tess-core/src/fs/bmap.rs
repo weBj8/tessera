@@ -68,6 +68,15 @@ pub enum MetaFix {
     MoveOff(u32),
 }
 
+/// Indirect-block path resolved from an inode without keeping `DiskInode` live.
+struct BmapPath {
+    path: [usize; 5],
+    n: usize,
+    levels: u8,
+    xattr_len: u16,
+    gen_: u32,
+}
+
 /// Where the pointer to a block lives.
 #[derive(Clone, Copy)]
 enum Parent {
@@ -342,46 +351,58 @@ impl Ctx<'_> {
         self.release_ptr(ino, p)
     }
 
-    /// Promote a regular file from `INLINE_DATA` to block-mapped (§7.5):
-    /// spills large inline xattrs if the tail lacks 2 pointer slots, allocates
-    /// `first_nsub` subblocks at logical block 0 with the existing inline bytes
-    /// (when `d.size > 0`), and clears `INLINE_DATA`.
+    /// Copy inline bytes out of a regular file and clear `INLINE_DATA` on disk
+    /// (spilling large inline xattrs if needed) without keeping `DiskInode` locals
+    /// across block allocation.
     #[inline(never)]
-    pub(crate) fn promote_inline(&mut self, ino: u64, first_nsub: u16) -> Result<(), FsError> {
-        let d = self.inode(ino)?;
-        if d.flags & inode::iflags::INLINE_DATA == 0
-            || d.mode & tess_format::inode::mode::S_IFMT != tess_format::inode::mode::S_IFREG
-        {
-            return Ok(());
-        }
-        let inline_bytes = inode::inline_data(self.rec(ino)?, &d)?.to_vec();
-        let saved_size = d.size;
-        if d.xattr_len > 0 && tail_ptr_count(self.geo.inode_size, d.xattr_len) < 2 {
-            let (_, xlist) = self.xattrs(ino)?;
-            let mut d_tmp = self.inode(ino)?;
-            let cap = inode::inline_capacity(self.geo.inode_size, d_tmp.xattr_len);
-            d_tmp.flags &= !inode::iflags::INLINE_DATA;
-            d_tmp.size = 0;
-            d_tmp.levels = 0;
-            self.put_inode(ino, &d_tmp)?;
+    fn clear_inline_file(&mut self, ino: u64) -> Result<Option<(Vec<u8>, u64)>, FsError> {
+        let (inline_bytes, saved_size, spill_xattr) = {
+            let d = self.inode(ino)?;
+            if d.flags & inode::iflags::INLINE_DATA == 0
+                || d.mode & tess_format::inode::mode::S_IFMT != tess_format::inode::mode::S_IFREG
             {
-                let rec = self.rec_mut(ino)?;
-                let tail = inode::tail_mut(rec)?;
-                tail.get_mut(..cap).ok_or(FsError::Corrupt)?.fill(0);
-                inode::reseal_record(rec)?;
+                return Ok(None);
             }
-            self.put_xattrs(ino, &xlist, d_tmp.ctime)?;
+            let inline_bytes = inode::inline_data(self.rec(ino)?, &d)?.to_vec();
+            let spill_xattr =
+                d.xattr_len > 0 && tail_ptr_count(self.geo.inode_size, d.xattr_len) < 2;
+            (inline_bytes, d.size, spill_xattr)
+        };
+        let xlist = if spill_xattr {
+            Some(self.xattrs(ino)?.1)
         } else {
+            None
+        };
+        let ctime = {
             let mut d_tmp = self.inode(ino)?;
             let cap = inode::inline_capacity(self.geo.inode_size, d_tmp.xattr_len);
             d_tmp.flags &= !inode::iflags::INLINE_DATA;
+            if spill_xattr {
+                d_tmp.size = 0;
+            }
             d_tmp.levels = 0;
             self.put_inode(ino, &d_tmp)?;
             let rec = self.rec_mut(ino)?;
             let tail = inode::tail_mut(rec)?;
             tail.get_mut(..cap).ok_or(FsError::Corrupt)?.fill(0);
             inode::reseal_record(rec)?;
+            d_tmp.ctime
+        };
+        if let Some(xlist) = xlist {
+            self.put_xattrs(ino, &xlist, ctime)?;
         }
+        Ok(Some((inline_bytes, saved_size)))
+    }
+
+    /// Promote a regular file from `INLINE_DATA` to block-mapped (§7.5):
+    /// spills large inline xattrs if the tail lacks 2 pointer slots, allocates
+    /// `first_nsub` subblocks at logical block 0 with the existing inline bytes
+    /// (when `d.size > 0`), and clears `INLINE_DATA`.
+    #[inline(never)]
+    pub(crate) fn promote_inline(&mut self, ino: u64, first_nsub: u16) -> Result<(), FsError> {
+        let Some((inline_bytes, saved_size)) = self.clear_inline_file(ino)? else {
+            return Ok(());
+        };
         let mut d2 = self.inode(ino)?;
         d2.size = saved_size;
         if inline_bytes.is_empty() {
@@ -411,30 +432,32 @@ impl Ctx<'_> {
     /// Grow an existing subblock fragment `ptr` (`ptr.nsub < want_nsub`) at
     /// `logical` of `ino` to `want_nsub` subblocks: in place when unshared and
     /// trailing subblocks are free on every replica, else relocated.
+    /// Returns `(new_ptr, added_nsub)` so the caller updates `nsub` after this
+    /// frame pops.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn grow_data_ptr(
         &mut self,
         ino: u64,
-        d: &inode::DiskInode,
         at: Parent,
         ptr: &BlockPtr,
         logical: u64,
         want_nsub: u16,
         create: Create,
-    ) -> Result<BlockPtr, FsError> {
+    ) -> Result<(BlockPtr, u16), FsError> {
+        let d = self.inode(ino)?;
         let old_nsub = ptr.nsub;
+        let delta = want_nsub - old_nsub;
         let was_unwritten = ptr.flags & ptr_flags::UNWRITTEN != 0;
         if create == Create::Whole || was_unwritten {
-            let (mut q, n) = self.alloc_file_data_sub(ino, d, logical, want_nsub)?;
+            let (mut q, n) = self.alloc_file_data_sub(ino, &d, logical, want_nsub)?;
             if q.replicas().count() < usize::from(n) {
                 self.tx.x().short.push(ino);
             }
             q.flags |= ptr_flags::UNWRITTEN;
             self.release_ptr(ino, ptr)?;
             self.set_ptr(ino, d.generation, at, &q)?;
-            self.add_nsub_count(ino, want_nsub - old_nsub, true)?;
-            return Ok(q);
+            return Ok((q, delta));
         }
         let sub = self.geo.sub_size();
         let old_bytes = u64::from(old_nsub) * sub;
@@ -463,12 +486,11 @@ impl Ctx<'_> {
                     self.tx.x().owners.push((zloc, ino, logical));
                 }
                 self.set_ptr(ino, d.generation, at, &np)?;
-                self.add_nsub_count(ino, want_nsub - old_nsub, true)?;
-                return Ok(np);
+                return Ok((np, delta));
             }
             self.rollback(sp);
         }
-        let (q, n) = self.alloc_file_data_sub(ino, d, logical, want_nsub)?;
+        let (q, n) = self.alloc_file_data_sub(ino, &d, logical, want_nsub)?;
         if q.replicas().count() < usize::from(n) {
             self.tx.x().short.push(ino);
         }
@@ -493,8 +515,7 @@ impl Ctx<'_> {
         }
         self.release_ptr(ino, ptr)?;
         self.set_ptr(ino, d.generation, at, &q)?;
-        self.add_nsub_count(ino, want_nsub - old_nsub, true)?;
-        Ok(q)
+        Ok((q, delta))
     }
 
     /// Prepare `ino` for mapping `logical` (`promote_inline`, `cow_path`, and
@@ -618,52 +639,64 @@ impl Ctx<'_> {
         self.bmap_bytes(ino, logical, create, bs)
     }
 
-    /// Map `logical` of `ino` needing `need_bytes` (`1..=block_size`) inside
-    /// that block. Unless `create` is [`Create::No`], holes (and missing
-    /// indirect blocks) are allocated, using tight 2 KiB subblock fragments
-    /// (`1..=S-1`) for the tail block of a regular file when `has_subblocks`
-    /// is active (§10.2).
-    pub fn bmap_bytes(
+    /// Compute the indirect path for `logical` of `ino`, growing `levels` when
+    /// `alloc` is true, without keeping `DiskInode` live during the tree walk.
+    #[inline(never)]
+    fn bmap_path(
         &mut self,
         ino: u64,
         logical: u64,
-        create: Create,
-        need_bytes: u32,
-    ) -> Result<Option<Mapped>, FsError> {
-        let alloc = create != Create::No;
-        let Some(want_nsub) = self.bmap_prepare(ino, logical, create, need_bytes)? else {
-            return Ok(None);
-        };
+        alloc: bool,
+    ) -> Result<Option<BmapPath>, FsError> {
         let per = self.per_ind();
-        let (path, n, d) = loop {
-            let d = self.inode(ino)?;
-            let tail = tail_ptr_count(self.geo.inode_size, d.xattr_len);
-            match ptr_path(logical, d.levels, tail, per) {
-                Some((p, n)) => break (p, n, d),
+        loop {
+            let (levels, xattr_len, gen_) = {
+                let d = self.inode(ino)?;
+                (d.levels, d.xattr_len, d.generation)
+            };
+            let tail = tail_ptr_count(self.geo.inode_size, xattr_len);
+            match ptr_path(logical, levels, tail, per) {
+                Some((path, n)) => {
+                    return Ok(Some(BmapPath {
+                        path,
+                        n,
+                        levels,
+                        xattr_len,
+                        gen_,
+                    }));
+                }
                 None if alloc => self.add_level(ino)?,
                 None => return Ok(None),
             }
-        };
-        let top = *path.first().ok_or(FsError::Corrupt)?;
-        let rec = self.rec(ino)?;
-        let mut ptr = inode::tail_ptr(rec, d.xattr_len, top)?;
-        let mut at = Parent::Tail(top);
-        let mut first = 0u64;
+        }
+    }
+
+    /// Walk indirect levels `1..bp.n` starting from tail pointer `ptr`.
+    #[inline(never)]
+    fn bmap_walk_indirect(
+        &mut self,
+        ino: u64,
+        bp: &BmapPath,
+        alloc: bool,
+        mut ptr: BlockPtr,
+        mut at: Parent,
+    ) -> Result<Option<(Parent, BlockPtr)>, FsError> {
+        let per = self.per_ind();
+        let top = *bp.path.first().ok_or(FsError::Corrupt)?;
         let s = |l: u8| span(per as u64, l).ok_or(FsError::TooBig);
-        first += top as u64 * s(d.levels)?;
-        // Walk from the top level down to level 1 (indirect blocks).
-        for depth in 1..n {
-            let level = d.levels - (depth as u8 - 1);
+        let mut first = top as u64 * s(bp.levels)?;
+        for depth in 1..bp.n {
+            let level = bp.levels - (depth as u8 - 1);
             if ptr.is_hole() {
                 if !alloc {
                     return Ok(None);
                 }
-                ptr = self.new_ind(ino, d.generation, level, first, &[])?;
-                self.set_ptr(ino, d.generation, at, &ptr)?;
+                ptr = self.new_ind(ino, bp.gen_, level, first, &[])?;
+                self.set_ptr(ino, bp.gen_, at, &ptr)?;
                 self.add_nsub(ino, true)?;
             }
-            let slot = *path.get(depth).ok_or(FsError::Corrupt)?;
-            let exp = self.ind_expect(ino, d.generation, level, first);
+            let slot = *bp.path.get(depth).ok_or(FsError::Corrupt)?;
+            let exp = self.ind_expect(ino, bp.gen_, level, first);
             let pl = self.block(&ptr, &exp)?;
             let off = slot * BlockPtr::SIZE;
             let child =
@@ -677,82 +710,132 @@ impl Ctx<'_> {
             first += slot as u64 * s(level - 1)?;
             ptr = child;
         }
-        if let Create::Place(given) = create {
-            if !ptr.is_hole() {
-                return Err(FsError::Corrupt);
-            }
-            self.set_ptr(ino, d.generation, at, &given)?;
-            self.add_nsub_count(ino, given.nsub, true)?;
-            return Ok(Some(Mapped {
-                addr: given.addr[0],
-                ptr: given,
-                new: false,
-                unwritten: given.flags & ptr_flags::UNWRITTEN != 0,
-            }));
+        Ok(Some((at, ptr)))
+    }
+
+    /// Walk `ino`'s pointer tree to the leaf slot of `logical`, allocating
+    /// missing indirect blocks when `alloc` is true.
+    #[inline(never)]
+    fn bmap_walk(
+        &mut self,
+        ino: u64,
+        logical: u64,
+        alloc: bool,
+    ) -> Result<Option<(u32, Parent, BlockPtr)>, FsError> {
+        let Some(bp) = self.bmap_path(ino, logical, alloc)? else {
+            return Ok(None);
+        };
+        let top = *bp.path.first().ok_or(FsError::Corrupt)?;
+        let ptr = inode::tail_ptr(self.rec(ino)?, bp.xattr_len, top)?;
+        let at = Parent::Tail(top);
+        if bp.n <= 1 {
+            return Ok(Some((bp.gen_, at, ptr)));
         }
-        if !ptr.is_hole() {
-            if alloc && ptr.nsub < want_nsub {
-                ptr = self.grow_data_ptr(ino, &d, at, &ptr, logical, want_nsub, create)?;
-            }
-            // Written now: copies on down disks miss it and go stale
-            // (§12.7), in the same transaction, so readers and the repair
-            // know before the write is made.
-            if matches!(create, Create::Data | Create::Whole | Create::Piece)
-                && ino >= super::geo::sysino::FIRST_USER
+        let Some((at, ptr)) = self.bmap_walk_indirect(ino, &bp, alloc, ptr, at)? else {
+            return Ok(None);
+        };
+        Ok(Some((bp.gen_, at, ptr)))
+    }
+
+    /// Handle a non-hole leaf pointer when `create != Create::No`, returning
+    /// `(mapped, added_nsub)` so `add_nsub_count` runs after this frame pops.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn bmap_existing_leaf(
+        &mut self,
+        ino: u64,
+        gen_: u32,
+        at: Parent,
+        mut ptr: BlockPtr,
+        logical: u64,
+        want_nsub: u16,
+        create: Create,
+    ) -> Result<(Mapped, u16), FsError> {
+        let mut added_nsub = 0u16;
+        if ptr.nsub < want_nsub {
+            let (q, delta) = self.grow_data_ptr(ino, at, &ptr, logical, want_nsub, create)?;
+            ptr = q;
+            added_nsub = delta;
+        }
+        // Written now: copies on down disks miss it and go stale
+        // (§12.7), in the same transaction, so readers and the repair
+        // know before the write is made.
+        if matches!(create, Create::Data | Create::Whole | Create::Piece)
+            && ino >= super::geo::sysino::FIRST_USER
+        {
+            let miss = self.copies_on_down(&ptr) & !ptr.flags & ptr_flags::STALE_MASK;
+            if miss != 0
+                && ptr
+                    .replicas()
+                    .any(|(i, _)| miss & (1 << i) == 0 && !ptr.is_stale(i))
             {
-                let miss = self.copies_on_down(&ptr) & !ptr.flags & ptr_flags::STALE_MASK;
-                if miss != 0
-                    && ptr
-                        .replicas()
-                        .any(|(i, _)| miss & (1 << i) == 0 && !ptr.is_stale(i))
-                {
-                    ptr.flags |= miss;
-                    self.set_ptr(ino, d.generation, at, &ptr)?;
-                    // On the missed-update list of the down disks (§12.4).
-                    self.tx.x().short.push(ino);
-                }
+                ptr.flags |= miss;
+                self.set_ptr(ino, gen_, at, &ptr)?;
+                // On the missed-update list of the down disks (§12.4).
+                self.tx.x().short.push(ino);
             }
-            let unwritten = ptr.flags & ptr_flags::UNWRITTEN != 0;
-            if unwritten && create == Create::Whole {
-                // Stays unwritten until the caller's write is done.
-                return Ok(Some(Mapped {
+        }
+        let unwritten = ptr.flags & ptr_flags::UNWRITTEN != 0;
+        if unwritten && create == Create::Whole {
+            // Stays unwritten until the caller's write is done.
+            return Ok((
+                Mapped {
                     addr: ptr.addr[0],
                     ptr,
                     new: false,
                     unwritten: true,
-                }));
+                },
+                added_nsub,
+            ));
+        }
+        if unwritten && matches!(create, Create::Data | Create::Meta) {
+            // First write into a preallocated block: it becomes a
+            // fresh one (zeroed, then written by the caller).
+            if create == Create::Data {
+                self.zero_data(ino, logical, &ptr)?;
             }
-            if unwritten && matches!(create, Create::Data | Create::Meta) {
-                // First write into a preallocated block: it becomes a
-                // fresh one (zeroed, then written by the caller).
-                if create == Create::Data {
-                    self.zero_data(ino, logical, &ptr)?;
-                }
-                ptr.flags &= !ptr_flags::UNWRITTEN;
-                self.set_ptr(ino, d.generation, at, &ptr)?;
-                return Ok(Some(Mapped {
+            ptr.flags &= !ptr_flags::UNWRITTEN;
+            self.set_ptr(ino, gen_, at, &ptr)?;
+            return Ok((
+                Mapped {
                     addr: ptr.addr[0],
                     ptr,
                     new: true,
                     unwritten: false,
-                }));
-            }
-            return Ok(Some(Mapped {
+                },
+                added_nsub,
+            ));
+        }
+        Ok((
+            Mapped {
                 addr: ptr.addr[0],
                 ptr,
                 new: false,
                 unwritten,
-            }));
-        }
-        if !alloc {
-            return Ok(None);
-        }
+            },
+            added_nsub,
+        ))
+    }
+
+    /// Allocate and install a new leaf block at `at` without updating `nsub`,
+    /// so [`Self::bmap_bytes`] charges quota after this frame pops.
+    #[inline(never)]
+    fn bmap_alloc_leaf(
+        &mut self,
+        ino: u64,
+        gen_: u32,
+        at: Parent,
+        logical: u64,
+        want_nsub: u16,
+        create: Create,
+    ) -> Result<BlockPtr, FsError> {
         let mut p = match create {
             // System files (the inode file, quota files) are metadata.
             _ if create == Create::Meta || ino < super::geo::sysino::FIRST_USER => {
                 self.alloc_meta_ptr()?
             }
             _ => {
+                let d = self.inode(ino)?;
                 let (p, n) = self.alloc_file_data_sub(ino, &d, logical, want_nsub)?;
                 if p.replicas().count() < usize::from(n) {
                     self.tx.x().short.push(ino);
@@ -765,7 +848,68 @@ impl Ctx<'_> {
             Create::Unwritten | Create::Whole => p.flags |= ptr_flags::UNWRITTEN,
             Create::Meta | Create::Piece | Create::No | Create::Place(_) => {}
         }
-        self.set_ptr(ino, d.generation, at, &p)?;
+        self.set_ptr(ino, gen_, at, &p)?;
+        Ok(p)
+    }
+
+    /// Map `logical` of `ino` needing `need_bytes` (`1..=block_size`) inside
+    /// that block. Unless `create` is [`Create::No`], holes (and missing
+    /// indirect blocks) are allocated, using tight 2 KiB subblock fragments
+    /// (`1..=S-1`) for the tail block of a regular file when `has_subblocks`
+    /// is active (§10.2).
+    #[inline(never)]
+    pub fn bmap_bytes(
+        &mut self,
+        ino: u64,
+        logical: u64,
+        create: Create,
+        need_bytes: u32,
+    ) -> Result<Option<Mapped>, FsError> {
+        let alloc = create != Create::No;
+        let want_nsub = if !alloc && ino < super::geo::sysino::FIRST_USER {
+            self.geo.subs_per_block() as u16
+        } else {
+            let Some(w) = self.bmap_prepare(ino, logical, create, need_bytes)? else {
+                return Ok(None);
+            };
+            w
+        };
+        let Some((gen_, at, ptr)) = self.bmap_walk(ino, logical, alloc)? else {
+            return Ok(None);
+        };
+        if let Create::Place(given) = create {
+            if !ptr.is_hole() {
+                return Err(FsError::Corrupt);
+            }
+            self.set_ptr(ino, gen_, at, &given)?;
+            self.add_nsub_count(ino, given.nsub, true)?;
+            return Ok(Some(Mapped {
+                addr: given.addr[0],
+                ptr: given,
+                new: false,
+                unwritten: given.flags & ptr_flags::UNWRITTEN != 0,
+            }));
+        }
+        if !ptr.is_hole() {
+            if !alloc {
+                return Ok(Some(Mapped {
+                    addr: ptr.addr[0],
+                    ptr,
+                    new: false,
+                    unwritten: ptr.flags & ptr_flags::UNWRITTEN != 0,
+                }));
+            }
+            let (mapped, added_nsub) =
+                self.bmap_existing_leaf(ino, gen_, at, ptr, logical, want_nsub, create)?;
+            if added_nsub != 0 {
+                self.add_nsub_count(ino, added_nsub, true)?;
+            }
+            return Ok(Some(mapped));
+        }
+        if !alloc {
+            return Ok(None);
+        }
+        let p = self.bmap_alloc_leaf(ino, gen_, at, logical, want_nsub, create)?;
         self.add_nsub_count(ino, p.nsub, true)?;
         Ok(Some(Mapped {
             addr: p.addr[0],

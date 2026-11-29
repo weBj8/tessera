@@ -118,37 +118,31 @@ impl Ctx<'_> {
         })
     }
 
-    /// Spill an `INLINE_DATA` directory's entries into logical block 0 (`depth = 0`, §7.8).
+    /// Save an `INLINE_DATA` directory's bytes and clear `INLINE_DATA` on the
+    /// inode record so [`Self::spill_inline_dir`] can allocate block 0 without
+    /// holding `DiskInode` locals on the stack across `bmap`.
     #[inline(never)]
-    fn spill_inline_dir(&mut self, dir: u64) -> Result<(), FsError> {
-        let d = self.dir_inode(dir)?;
-        if d.flags & tess_format::inode::iflags::INLINE_DATA == 0 {
-            return Ok(());
-        }
-        self.need(
-            tess_proto::types::TokenKey::InodeObj { ino: dir },
-            tess_proto::types::Mode::Xw,
-        )?;
-        let saved = tess_format::inode::inline_data(self.rec(dir)?, &d)?.to_vec();
-        if d.xattr_len > 0
-            && tess_format::inode::tail_ptr_count(self.geo.inode_size, d.xattr_len) < 2
-        {
-            let (_, xlist) = self.xattrs(dir)?;
-            let mut d_tmp = self.inode(dir)?;
-            let cap = tess_format::inode::inline_capacity(self.geo.inode_size, d_tmp.xattr_len);
-            d_tmp.flags &= !tess_format::inode::iflags::INLINE_DATA;
-            d_tmp.size = 0;
-            d_tmp.levels = 0;
-            d_tmp.dir_max_depth = 0;
-            self.put_inode(dir, &d_tmp)?;
-            {
-                let rec = self.rec_mut(dir)?;
-                let tail = tess_format::inode::tail_mut(rec)?;
-                tail.get_mut(..cap).ok_or(FsError::Corrupt)?.fill(0);
-                tess_format::inode::reseal_record(rec)?;
+    fn clear_inline_dir(&mut self, dir: u64) -> Result<Option<Vec<u8>>, FsError> {
+        let (saved, spill_xattr) = {
+            let d = self.dir_inode(dir)?;
+            if d.flags & tess_format::inode::iflags::INLINE_DATA == 0 {
+                return Ok(None);
             }
-            self.put_xattrs(dir, &xlist, d_tmp.ctime)?;
+            self.need(
+                tess_proto::types::TokenKey::InodeObj { ino: dir },
+                tess_proto::types::Mode::Xw,
+            )?;
+            let saved = tess_format::inode::inline_data(self.rec(dir)?, &d)?.to_vec();
+            let spill_xattr = d.xattr_len > 0
+                && tess_format::inode::tail_ptr_count(self.geo.inode_size, d.xattr_len) < 2;
+            (saved, spill_xattr)
+        };
+        let xlist = if spill_xattr {
+            Some(self.xattrs(dir)?.1)
         } else {
+            None
+        };
+        let ctime = {
             let mut d_tmp = self.inode(dir)?;
             let cap = tess_format::inode::inline_capacity(self.geo.inode_size, d_tmp.xattr_len);
             d_tmp.flags &= !tess_format::inode::iflags::INLINE_DATA;
@@ -160,17 +154,40 @@ impl Ctx<'_> {
             let tail = tess_format::inode::tail_mut(rec)?;
             tail.get_mut(..cap).ok_or(FsError::Corrupt)?.fill(0);
             tess_format::inode::reseal_record(rec)?;
+            d_tmp.ctime
+        };
+        if let Some(xlist) = xlist {
+            self.put_xattrs(dir, &xlist, ctime)?;
         }
+        Ok(Some(saved))
+    }
+
+    #[inline(never)]
+    fn write_spilled_dir_block(
+        &mut self,
+        dir: u64,
+        a: &tess_format::addr::BlockPtr,
+        saved: &[u8],
+    ) -> Result<(), FsError> {
+        let d2 = self.inode(dir)?;
+        let exp = self.dir_expect(dir, &d2, 0);
+        self.new_block(a, &exp, 0, |pl| {
+            InlineDirRef::new(saved)?.spill_into_block(pl)?;
+            Ok(())
+        })
+    }
+
+    /// Spill an `INLINE_DATA` directory's entries into logical block 0 (`depth = 0`, §7.8).
+    #[inline(never)]
+    fn spill_inline_dir(&mut self, dir: u64) -> Result<(), FsError> {
+        let Some(saved) = self.clear_inline_dir(dir)? else {
+            return Ok(());
+        };
         let a = self
             .bmap(dir, 0, Create::Meta)?
             .ok_or(FsError::Corrupt)?
             .ptr;
-        let d2 = self.inode(dir)?;
-        let exp = self.dir_expect(dir, &d2, 0);
-        self.new_block(&a, &exp, 0, |pl| {
-            InlineDirRef::new(&saved)?.spill_into_block(pl)?;
-            Ok(())
-        })
+        self.write_spilled_dir_block(dir, &a, &saved)
     }
 
     pub fn dir_lookup(&mut self, dir: u64, name: &[u8]) -> Result<Option<(u64, u8)>, FsError> {
@@ -203,6 +220,90 @@ impl Ctx<'_> {
         }
     }
 
+    /// Try inserting into an `INLINE_DATA` directory: `Some(true)` inserted in place,
+    /// `Some(false)` full (caller must spill), `None` already block-hashed.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_insert_inline_dir(
+        &mut self,
+        dir: u64,
+        h: u64,
+        name: &[u8],
+        ino: u64,
+        igen: u32,
+        ftype: u8,
+    ) -> Result<Option<bool>, FsError> {
+        if self.dir_inode(dir)?.flags & tess_format::inode::iflags::INLINE_DATA == 0 {
+            return Ok(None);
+        }
+        self.need(
+            tess_proto::types::TokenKey::InodeObj { ino: dir },
+            tess_proto::types::Mode::Xw,
+        )?;
+        self.rec_for_change(dir)?;
+        let mut d = self.dir_inode(dir)?;
+        let cap = tess_format::inode::inline_capacity(self.geo.inode_size, d.xattr_len);
+        let used = usize::try_from(d.size).map_err(|_| FsError::Corrupt)?;
+        let inserted = {
+            let rec = self.rec_mut(dir)?;
+            let tail = tess_format::inode::tail_mut(rec)?;
+            let res = InlineDir::insert_in_place(tail, used, cap, ino, igen, h, ftype, name)?;
+            if res.is_some() {
+                tess_format::inode::reseal_record(rec)?;
+            }
+            res
+        };
+        if let Some((_, new_used)) = inserted {
+            d.size = new_used as u64;
+            self.put_inode(dir, &d)?;
+            return Ok(Some(true));
+        }
+        Ok(Some(false))
+    }
+
+    /// One insert attempt into a hashed directory bucket: `None` inserted,
+    /// `Some((gen, bucket))` when the bucket is full and must split.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_insert_hashed_dir(
+        &mut self,
+        dir: u64,
+        h: u64,
+        name: &[u8],
+        ino: u64,
+        igen: u32,
+        ftype: u8,
+    ) -> Result<Option<(u32, Bucket)>, FsError> {
+        let b = {
+            let d = self.dir_inode(dir)?;
+            self.bucket_mut(dir, &d, h)?
+        };
+        let d = self.dir_inode(dir)?;
+        let exp = self.dir_expect(dir, &d, b.lb);
+        let r = self.block_mut(&b.addr, &exp, |pl| {
+            let mut blk = DirBlock::new(pl)?;
+            if !blk.fits(name.len()) {
+                return Ok(false);
+            }
+            match blk.insert(ino, igen, h, ftype, name) {
+                Err(FormatError::NoSpace) => {
+                    blk.compact()?;
+                    blk.insert(ino, igen, h, ftype, name)?;
+                }
+                r => {
+                    r?;
+                }
+            }
+            Ok(true)
+        })?;
+        if r {
+            Ok(None)
+        } else {
+            Ok(Some((d.generation, b)))
+        }
+    }
+
+    #[inline(never)]
     pub fn dir_insert(
         &mut self,
         dir: u64,
@@ -212,75 +313,30 @@ impl Ctx<'_> {
         ftype: u8,
     ) -> Result<(), FsError> {
         let h = name_hash(&self.geo.hash_salt, name);
-        {
-            let d = self.dir_inode(dir)?;
-            if d.flags & tess_format::inode::iflags::INLINE_DATA != 0 {
-                self.need(
-                    tess_proto::types::TokenKey::InodeObj { ino: dir },
-                    tess_proto::types::Mode::Xw,
-                )?;
-                self.rec_for_change(dir)?;
-                let mut d = self.dir_inode(dir)?;
-                let cap = tess_format::inode::inline_capacity(self.geo.inode_size, d.xattr_len);
-                let used = usize::try_from(d.size).map_err(|_| FsError::Corrupt)?;
-                let inserted = {
-                    let rec = self.rec_mut(dir)?;
-                    let tail = tess_format::inode::tail_mut(rec)?;
-                    let res =
-                        InlineDir::insert_in_place(tail, used, cap, ino, igen, h, ftype, name)?;
-                    if res.is_some() {
-                        tess_format::inode::reseal_record(rec)?;
-                    }
-                    res
-                };
-                if let Some((_, new_used)) = inserted {
-                    d.size = new_used as u64;
-                    self.put_inode(dir, &d)?;
-                    return Ok(());
-                }
-                self.spill_inline_dir(dir)?;
-            }
+        match self.try_insert_inline_dir(dir, h, name, ino, igen, ftype)? {
+            Some(true) => return Ok(()),
+            Some(false) => self.spill_inline_dir(dir)?,
+            None => {}
         }
         loop {
-            let b = {
-                let d = self.dir_inode(dir)?;
-                self.bucket_mut(dir, &d, h)?
-            };
-            let d = self.dir_inode(dir)?;
-            let exp = self.dir_expect(dir, &d, b.lb);
-            let r = self.block_mut(&b.addr, &exp, |pl| {
-                let mut blk = DirBlock::new(pl)?;
-                if !blk.fits(name.len()) {
-                    return Ok(false);
-                }
-                match blk.insert(ino, igen, h, ftype, name) {
-                    Err(FormatError::NoSpace) => {
-                        blk.compact()?;
-                        blk.insert(ino, igen, h, ftype, name)?;
-                    }
-                    r => {
-                        r?;
-                    }
-                }
-                Ok(true)
-            })?;
-            if r {
+            let Some((d_gen, b)) = self.try_insert_hashed_dir(dir, h, name, ino, igen, ftype)?
+            else {
                 return Ok(());
-            }
-            self.dir_split(dir, &d, &b)?;
+            };
+            self.dir_split(dir, d_gen, &b)?;
         }
     }
 
-    fn dir_split(&mut self, dir: u64, d: &DiskInode, b: &Bucket) -> Result<(), FsError> {
-        if b.depth >= MAX_DEPTH {
-            return Err(FsError::NoSpace);
-        }
-        let lb2 = b.lb + (1u64 << b.depth);
-        let a2 = self
-            .bmap(dir, lb2, Create::Meta)?
-            .ok_or(FsError::Corrupt)?
-            .ptr;
-        let exp = self.dir_expect(dir, d, b.lb);
+    #[inline(never)]
+    fn dir_split_finish(
+        &mut self,
+        dir: u64,
+        d_gen: u32,
+        b: &Bucket,
+        lb2: u64,
+        a2: &tess_format::addr::BlockPtr,
+    ) -> Result<(), FsError> {
+        let exp = self.expect(BlockType::Dir, dir, d_gen, b.lb);
         let mut moved = Vec::new();
         let depth = b.depth;
         self.block_mut_hdr(&b.addr, &exp, |hdr, pl| {
@@ -293,7 +349,7 @@ impl Ctx<'_> {
         // `bmap` may have changed the inode (nsub); re-read it.
         let mut d2 = self.inode(dir)?;
         let exp2 = self.dir_expect(dir, &d2, lb2);
-        self.new_block(&a2, &exp2, depth + 1, |pl| {
+        self.new_block(a2, &exp2, depth + 1, |pl| {
             pl.get_mut(..moved.len())
                 .ok_or(FsError::Corrupt)?
                 .copy_from_slice(&moved);
@@ -306,10 +362,22 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// Remove `name`; returns the inode it referenced.
-    pub fn dir_remove(&mut self, dir: u64, name: &[u8]) -> Result<u64, FsError> {
+    #[inline(never)]
+    fn dir_split(&mut self, dir: u64, d_gen: u32, b: &Bucket) -> Result<(), FsError> {
+        if b.depth >= MAX_DEPTH {
+            return Err(FsError::NoSpace);
+        }
+        let lb2 = b.lb + (1u64 << b.depth);
+        let a2 = self
+            .bmap(dir, lb2, Create::Meta)?
+            .ok_or(FsError::Corrupt)?
+            .ptr;
+        self.dir_split_finish(dir, d_gen, b, lb2, &a2)
+    }
+
+    #[inline(never)]
+    fn remove_dir_entry(&mut self, dir: u64, h: u64, name: &[u8]) -> Result<(u64, bool), FsError> {
         let d = self.dir_inode(dir)?;
-        let h = name_hash(&self.geo.hash_salt, name);
         if d.flags & tess_format::inode::iflags::INLINE_DATA != 0 {
             self.need(
                 tess_proto::types::TokenKey::InodeObj { ino: dir },
@@ -328,7 +396,7 @@ impl Ctx<'_> {
             };
             d.size = new_used as u64;
             self.put_inode(dir, &d)?;
-            return Ok(ino);
+            return Ok((ino, true));
         }
         let b = self.bucket_mut(dir, &d, h)?;
         let d = self.dir_inode(dir)?;
@@ -337,7 +405,17 @@ impl Ctx<'_> {
             let (ino, _) = DirBlock::new(pl)?.remove(h, name)?;
             Ok(ino)
         })?;
-        self.dir_merge(dir, h)?;
+        Ok((ino, false))
+    }
+
+    /// Remove `name`; returns the inode it referenced.
+    #[inline(never)]
+    pub fn dir_remove(&mut self, dir: u64, name: &[u8]) -> Result<u64, FsError> {
+        let h = name_hash(&self.geo.hash_salt, name);
+        let (ino, was_inline) = self.remove_dir_entry(dir, h, name)?;
+        if !was_inline {
+            self.dir_merge(dir, h)?;
+        }
         Ok(ino)
     }
 
@@ -349,6 +427,56 @@ impl Ctx<'_> {
         Ok(DirBlockRef::new(pl)?.used_bytes() > pl.len() / 2)
     }
 
+    /// Merge the bucket of `hash` with its buddy into the lower block, returning
+    /// the upper block number to free so `free_range` runs without the merge
+    /// locals on the stack.
+    #[inline(never)]
+    fn dir_merge_step(&mut self, dir: u64, hash: u64) -> Result<Option<u64>, FsError> {
+        let d = self.dir_inode(dir)?;
+        let b = self.bucket(dir, &d, hash)?;
+        if b.depth == 0 {
+            return Ok(None);
+        }
+        // Most removes leave the bucket more than half full: then
+        // there is nothing to merge, and no need to read its buddy.
+        if self.over_half(dir, &d, &b)? {
+            return Ok(None);
+        }
+        let half = 1u64 << (b.depth - 1);
+        let (lower, upper) = (b.lb & !half, b.lb | half);
+        let Some(lm) = self.bmap(dir, lower, Create::No)? else {
+            return Ok(None);
+        };
+        let Some(um) = self.bmap(dir, upper, Create::No)? else {
+            return Ok(None);
+        };
+        let (lexp, uexp) = (
+            self.dir_expect(dir, &d, lower),
+            self.dir_expect(dir, &d, upper),
+        );
+        // The buddy may have split further: then they cannot merge.
+        let (ll, lpl) = self.block_level(&lm.ptr, &lexp)?;
+        let lused = DirBlockRef::new(lpl)?.used_bytes();
+        let cap = lpl.len();
+        let (ul, upl) = self.block_level(&um.ptr, &uexp)?;
+        if ll != b.depth || ul != b.depth {
+            return Ok(None);
+        }
+        if lused + DirBlockRef::new(upl)?.used_bytes() > cap / 2 {
+            return Ok(None);
+        }
+        let upl = upl.to_vec();
+        let src = DirBlockRef::new(&upl)?;
+        let depth = b.depth - 1;
+        self.block_mut_hdr(&lm.ptr, &lexp, |hdr, pl| {
+            let mut blk = DirBlock::new(pl)?;
+            blk.merge_from(&src)?;
+            hdr.level = depth;
+            Ok(())
+        })?;
+        Ok(Some(upper))
+    }
+
     /// After a removal: while the bucket of `hash` and its buddy (same
     /// depth) together fill at most half a block, fold them into the lower
     /// one and free the upper one, so a directory that shrinks gives its
@@ -358,51 +486,10 @@ impl Ctx<'_> {
         if self.geo.snap_any() {
             return Ok(());
         }
-        loop {
-            let d = self.dir_inode(dir)?;
-            let b = self.bucket(dir, &d, hash)?;
-            if b.depth == 0 {
-                return Ok(());
-            }
-            // Most removes leave the bucket more than half full: then
-            // there is nothing to merge, and no need to read its buddy.
-            if self.over_half(dir, &d, &b)? {
-                return Ok(());
-            }
-            let half = 1u64 << (b.depth - 1);
-            let (lower, upper) = (b.lb & !half, b.lb | half);
-            let Some(lm) = self.bmap(dir, lower, Create::No)? else {
-                return Ok(());
-            };
-            let Some(um) = self.bmap(dir, upper, Create::No)? else {
-                return Ok(());
-            };
-            let (lexp, uexp) = (
-                self.dir_expect(dir, &d, lower),
-                self.dir_expect(dir, &d, upper),
-            );
-            // The buddy may have split further: then they cannot merge.
-            let (ll, lpl) = self.block_level(&lm.ptr, &lexp)?;
-            let lused = DirBlockRef::new(lpl)?.used_bytes();
-            let cap = lpl.len();
-            let (ul, upl) = self.block_level(&um.ptr, &uexp)?;
-            if ll != b.depth || ul != b.depth {
-                return Ok(());
-            }
-            if lused + DirBlockRef::new(upl)?.used_bytes() > cap / 2 {
-                return Ok(());
-            }
-            let upl = upl.to_vec();
-            let src = DirBlockRef::new(&upl)?;
-            let depth = b.depth - 1;
-            self.block_mut_hdr(&lm.ptr, &lexp, |hdr, pl| {
-                let mut blk = DirBlock::new(pl)?;
-                blk.merge_from(&src)?;
-                hdr.level = depth;
-                Ok(())
-            })?;
+        while let Some(upper) = self.dir_merge_step(dir, hash)? {
             self.free_range(dir, upper, upper + 1)?;
         }
+        Ok(())
     }
 
     /// Entries from position `pos` (as returned in `next`, or 0..=2 for the

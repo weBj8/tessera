@@ -5830,6 +5830,41 @@ pub unsafe extern "C" fn tess_fs_rec_key(f: *mut tess_fs, ino: u64, unit: *mut u
     mode_c(f.tok.mode(&TokenKey::InodeRec { unit: u }))
 }
 
+/// Bitmask of usable (non-revoking, `>= RO`) `statCache` tokens for live
+/// `ino` (§11.2), writing `ino`'s `InodeRec` unit id to `*unit`:
+/// - bit 0 (`1`): `InodeRec{unit}` is usable in `RO`.
+/// - bit 1 (`2`): `Range{ino}` `[0, u64::MAX)` is usable in `RO`.
+///
+/// # Safety
+/// `f` must be live; `unit` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_stat_usable(f: *mut tess_fs, ino: u64, unit: *mut u64) -> u8 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return 0;
+    };
+    let Some(g) = f.fs.as_ref().and_then(|x| x.geometry()) else {
+        return 0;
+    };
+    let (raw_ino, snap) = split_view(ino);
+    let u = g.rec_unit(raw_ino);
+    // SAFETY: caller contract.
+    unsafe { put(unit, u) };
+    if snap.is_some() {
+        return 0;
+    }
+    let mut bits = 0u8;
+    if f.tok.usable(&TokenKey::InodeRec { unit: u }, Mode::Ro) {
+        bits |= 1;
+    }
+    if f.tok
+        .usable_range(&TokenKey::Range { ino: raw_ino }, Mode::Ro, Range64::FULL)
+    {
+        bits |= 2;
+    }
+    bits
+}
+
 /// Distinct `TESS_KEY_INOREC` unit ids (up to `cap`, starting with
 /// `victim_ino`'s unit) of entries in `dir`'s cached blocks not yet held in
 /// `XW` here (§9.8); 0 when `victim_ino`'s unit is already held in `XW`.

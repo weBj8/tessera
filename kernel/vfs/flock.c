@@ -53,6 +53,8 @@ int tess_pin_held(struct tess_sb *s, u32 kt, u64 ino, u32 mode, bool wait)
 		if (READ_ONCE(s->expelled))
 			return -EIO;
 		tess_lock(s);
+		if (kt == TESS_KEY_OPEN && mode == TESS_MODE_XW)
+			tess_drop_idle_open_ino(s, ino, false);
 		r = tess_fs_tok_pin(s->fs, kt, ino, mode);
 		tess_unlock(s);
 		if (r == TESS_TOK_PINNED)
@@ -180,10 +182,12 @@ void tess_flock_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 	u32 kt = q->key_type;
 	u32 held = tess_fs_tok_mode(s->fs, kt, q->key_ino);
 
+	if (kt == TESS_KEY_OPEN && q->mode == TESS_MODE_NL)
+		tess_drop_idle_open_ino(s, q->key_ino, true);
 	if (tess_fs_tok_pins(s->fs, kt, q->key_ino)) {
 		/* Open here and asked for in XW: unlinked elsewhere, it is
 		 * freed at its last close here (tess_file_release). */
-		if (kt == TESS_KEY_OPEN && q->mode == TESS_MODE_XW &&
+		if (kt == TESS_KEY_OPEN && q->mode == TESS_MODE_NL &&
 		    xa_err(xa_store(&s->open_wanted, q->key_ino, xa_mk_value(1),
 				    GFP_KERNEL)))
 			pr_warn_ratelimited("tessera: no memory to note that inode %llu was unlinked elsewhere; it is freed at the next mount\n",

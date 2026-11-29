@@ -16,12 +16,14 @@
 #define TESSERA_H
 
 #include <linux/fs.h>
+#include <linux/hashtable.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/net.h>
 #include <linux/rcupdate.h>
 #include <linux/refcount.h>
 #include <linux/rwsem.h>
+#include <linux/stat.h>
 #include <linux/wait.h>
 #include <linux/spinlock.h>
 #include <linux/timekeeping.h>
@@ -394,6 +396,13 @@ struct tess_sb {
 	/* Bumped whenever the metadata token is lost: cached dentries and
 	 * attributes from before are revalidated (d_time holds the value). */
 	atomic_long_t meta_gen;
+	/* statCache generations (§11.2): rec_all grows when bulk InodeRec
+	 * tokens are shed; rec_bucket[unit] and range_bucket[ino] grow when
+	 * an InodeRec unit or full-file Range token leaves >= RO. */
+#define TESS_STAT_BUCKETS 256
+	atomic_long_t rec_all;
+	atomic_long_t rec_bucket[TESS_STAT_BUCKETS];
+	atomic_long_t range_bucket[TESS_STAT_BUCKETS];
 	/* The node was expelled: every operation fails with -EIO. */
 	bool expelled;
 	/* Withdrawn after a metadata I/O error (§15.5): tokens forgotten,
@@ -464,6 +473,9 @@ struct tess_sb {
 	 * (to free it, unlinked there): their last close here looks at the
 	 * link count again (tess_file_release). Under the mount lock. */
 	struct xarray open_wanted;
+	/* Inodes holding a cached Open(RO) pin on this mount, indexed by
+	 * i_ino under the mount lock so revokes find I_FREEING inodes too. */
+	DECLARE_HASHTABLE(open_cached, 8);
 	/* Counters (§21.1, METRICS). */
 	struct tess_mount_counters cnt;
 	/* Block-sized bounce buffers kept for reuse (tess_buf_get). */
@@ -485,6 +497,7 @@ struct tess_dircache_ent {
 	u16 name_off;	/* byte offset into packed names[] table */
 	u8 name_len;
 	u8 ftype;	/* DT_* */
+	u32 name_hash;	/* full_name_hash(NULL, name, name_len) */
 };
 
 struct tess_dircache {
@@ -522,10 +535,21 @@ struct tess_inode {
 	 * (FMAP, §9.9; 0: none): its inode writeback publishes the size
 	 * there (FSIZE) instead of taking the inode record token. */
 	u32 fmeta;
-	/* Open files of this inode on this node (each pins Open{ino} RO). */
+	/* Open files of this inode on this node, and one shared Open{ino} RO
+	 * pin retained across closes until unlinked or revoked (§11.2). */
+	spinlock_t open_lock;
+	struct hlist_node open_node;
+	bool open_cached;
+	bool open_wanted;
 	atomic_t opens;
 	/* chattr flags (TESS_IFL_*) as last read from the core. */
 	u32 iflags;
+	/* statCache (§11.2): InodeRec unit id and generations at which the
+	 * VFS inode's attributes and full-file Range(RO) were verified. */
+	u64 rec_unit;
+	atomic_long_t local_attr_gen;
+	unsigned long attr_gen;
+	unsigned long range_ok_gen;
 	/* A directory's names may have changed without this node seeing
 	 * it: raised when its InodeObj token goes or, on its metanode, when
 	 * another node's change runs here (§9.8). Its dentries are valid
@@ -625,6 +649,84 @@ static inline unsigned long tess_dentry_gen(struct inode *dir)
 static inline unsigned long tess_dircache_gen(struct inode *dir)
 {
 	return tess_dentry_gen(dir) + atomic_long_read(&TESS_I(dir)->dc_gen);
+}
+
+static inline unsigned long tess_rec_base_gen(struct tess_sb *s, u64 unit)
+{
+	unsigned long g = atomic_long_read(&s->meta_gen) +
+			  atomic_long_read(&s->rec_all) +
+			  atomic_long_read(&s->rec_bucket[unit & (TESS_STAT_BUCKETS - 1)]);
+
+	return g ?: 1;
+}
+
+static inline unsigned long tess_inode_attr_gen(struct inode *inode)
+{
+	struct tess_inode *ti = TESS_I(inode);
+	unsigned long g = tess_rec_base_gen(TESS_SB(inode->i_sb),
+					    READ_ONCE(ti->rec_unit)) +
+			  atomic_long_read(&ti->local_attr_gen);
+
+	return g ?: 1;
+}
+
+static inline unsigned long tess_range_gen(struct tess_sb *s, u64 ino)
+{
+	unsigned long g = atomic_long_read(&s->meta_gen) +
+			  atomic_long_read(&s->range_bucket[ino & (TESS_STAT_BUCKETS - 1)]);
+
+	return g ?: 1;
+}
+
+static inline void tess_rec_gone_unit(struct tess_sb *s, u64 unit)
+{
+	atomic_long_inc(&s->rec_bucket[unit & (TESS_STAT_BUCKETS - 1)]);
+}
+
+static inline void tess_range_gone_ino(struct tess_sb *s, u64 ino)
+{
+	atomic_long_inc(&s->range_bucket[ino & (TESS_STAT_BUCKETS - 1)]);
+}
+
+static inline void tess_statcache_invalidate(struct inode *inode)
+{
+	atomic_long_inc(&TESS_I(inode)->local_attr_gen);
+	WRITE_ONCE(TESS_I(inode)->attr_gen, 0);
+}
+
+bool tess_is_snap_ino(u64 ino);
+
+static inline bool tess_statcache_attr_valid(struct inode *inode)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	struct tess_inode *ti = TESS_I(inode);
+	unsigned long ag = READ_ONCE(ti->attr_gen);
+
+	if (!ag || tess_is_snap_ino(inode->i_ino) ||
+	    READ_ONCE(s->expelled) || READ_ONCE(s->withdrawn) ||
+	    READ_ONCE(ti->freed))
+		return false;
+	smp_rmb();
+	return ag == tess_inode_attr_gen(inode);
+}
+
+static inline bool tess_statcache_valid(struct inode *inode, u32 mask)
+{
+	if (!tess_statcache_attr_valid(inode))
+		return false;
+	if (S_ISREG(inode->i_mode) &&
+	    (mask & (STATX_SIZE | STATX_BLOCKS | STATX_MTIME | STATX_CTIME))) {
+		struct tess_sb *s = TESS_SB(inode->i_sb);
+		struct tess_inode *ti = TESS_I(inode);
+		unsigned long rg = READ_ONCE(ti->range_ok_gen);
+
+		if (!rg || !READ_ONCE(ti->size_fresh))
+			return false;
+		smp_rmb();
+		if (rg != tess_range_gen(s, inode->i_ino))
+			return false;
+	}
+	return true;
 }
 
 void tess_lock(struct tess_sb *s);
@@ -1016,6 +1118,14 @@ extern const struct inode_operations tess_special_iops;
 extern const struct inode_operations tess_symlink_iops;
 extern const struct file_operations tess_dir_fops;
 struct inode *tess_iget(struct super_block *sb, const struct tess_attr *a);
+struct inode *tess_iget_stat(struct super_block *sb, const struct tess_attr *a,
+			     u64 unit, u8 usable, unsigned long rec_base,
+			     unsigned long rgen);
+void tess_arm_statcache(struct inode *inode, u64 unit, u8 usable,
+			unsigned long rec_base, unsigned long local_gen,
+			unsigned long rgen);
+void tess_open_cache_drop(struct inode *inode);
+bool tess_drop_idle_open_ino(struct tess_sb *s, u64 ino, bool mark_wanted);
 void tess_iupdate(struct super_block *sb, const struct tess_attr *a,
 		  bool freed);
 void tess_dir_prefetch_meta(struct inode *dir);

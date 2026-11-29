@@ -800,6 +800,8 @@ static int tess_pool_cmd(struct sk_buff *skb, struct genl_info *info)
 									 inode->i_ino,
 									 q.fast_blocks));
 				tess_meta_end(s);
+				if (!err)
+					tess_statcache_invalidate(inode);
 			}
 			if (err)
 				goto put;
@@ -822,6 +824,8 @@ static int tess_pool_cmd(struct sk_buff *skb, struct genl_info *info)
 								 inode->i_ino,
 								 q.fast_blocks));
 			tess_meta_end(s);
+			if (!err)
+				tess_statcache_invalidate(inode);
 		}
 		if (!err) {
 			err = tess_meta_begin(s, TESS_MODE_RO);
@@ -843,6 +847,8 @@ static int tess_pool_cmd(struct sk_buff *skb, struct genl_info *info)
 			err = TESS_RUN(s, tess_fs_set_copies(s->fs, inode->i_ino,
 							     q.pool));
 			tess_meta_end(s);
+			if (!err)
+				tess_statcache_invalidate(inode);
 		}
 		if (!err)
 			err = tess_move(inode, TESS_JOB_REPLICATE, 0, &moved);
@@ -959,6 +965,7 @@ static int tess_iscan_cmd(struct sk_buff *skb, struct genl_info *info)
 	mutex_lock(&tm.lock);
 	tess_fs_iscan_shed(s->fs, tm.node, it, !atomic_read(&s->tok_inflight));
 	tess_unlock(s);
+	atomic_long_inc(&s->rec_all);
 	tess_run_actions();
 	mutex_unlock(&tm.lock);
 	n = tess_iscan_finish(it, buf, TESS_STATUS_MAX);
@@ -985,6 +992,7 @@ put:
 		tess_fs_iscan_shed(s->fs, tm.node, it,
 				   !atomic_read(&s->tok_inflight));
 		tess_unlock(s);
+		atomic_long_inc(&s->rec_all);
 		tess_run_actions();
 		mutex_unlock(&tm.lock);
 		tess_iscan_free(it);
@@ -1058,6 +1066,7 @@ static int tess_dscan_cmd(struct sk_buff *skb, struct genl_info *info)
 	mutex_lock(&tm.lock);
 	tess_fs_dscan_shed(s->fs, tm.node, it, !atomic_read(&s->tok_inflight));
 	tess_unlock(s);
+	atomic_long_inc(&s->rec_all);
 	tess_run_actions();
 	mutex_unlock(&tm.lock);
 	n = tess_dscan_finish(it, buf, TESS_STATUS_MAX);
@@ -1084,6 +1093,7 @@ put:
 		tess_fs_dscan_shed(s->fs, tm.node, it,
 				   !atomic_read(&s->tok_inflight));
 		tess_unlock(s);
+		atomic_long_inc(&s->rec_all);
 		tess_run_actions();
 		mutex_unlock(&tm.lock);
 	}

@@ -262,7 +262,9 @@ impl Ctx<'_> {
         self.quota_kind_on(kind::USER)
     }
 
-    /// Whether the quota file of `k` exists.
+    /// Whether the quota file of `k` exists (`#[inline(never)]` so `DiskInode`
+    /// is not kept on callers' stacks).
+    #[inline(never)]
     fn quota_kind_on(&mut self, k: u8) -> Result<bool, FsError> {
         match self.inode(quota_ino(k)) {
             Ok(_) => Ok(true),
@@ -272,6 +274,7 @@ impl Ctx<'_> {
     }
 
     /// Record `i` of quota block `logical` of `k`, `None` for a hole.
+    #[inline(never)]
     fn qrec(&mut self, k: u8, logical: u64, i: usize) -> Result<Option<[u8; REC]>, FsError> {
         let Some(m) = self.bmap(quota_ino(k), logical, Create::No)? else {
             return Ok(None);
@@ -282,30 +285,50 @@ impl Ctx<'_> {
             .and_then(|x| x.try_into().ok()))
     }
 
-    /// Change record `i` of quota block `logical` (allocated on first use).
-    fn qrec_mut(
+    /// Allocate and zero a new quota block `logical` of `k`.
+    #[inline(never)]
+    fn alloc_qblock(
         &mut self,
         k: u8,
         logical: u64,
-        i: usize,
-        f: impl FnOnce(&mut [u8]),
-    ) -> Result<(), FsError> {
+    ) -> Result<tess_format::addr::BlockPtr, FsError> {
         let ino = quota_ino(k);
         let exp = self.qexpect(k, logical);
-        let a = match self.bmap(ino, logical, Create::No)? {
-            Some(m) => m.ptr,
-            None => {
-                let m = self
-                    .bmap(ino, logical, Create::Meta)?
-                    .ok_or(FsError::Corrupt)?;
-                self.new_block(&m.ptr, &exp, 0, |_| Ok(()))?;
-                m.ptr
-            }
-        };
-        self.block_mut(&a, &exp, |pl| {
-            f(pl.get_mut(i * REC..(i + 1) * REC).ok_or(FsError::Corrupt)?);
+        let m = self
+            .bmap(ino, logical, Create::Meta)?
+            .ok_or(FsError::Corrupt)?;
+        self.new_block(&m.ptr, &exp, 0, |_| Ok(()))?;
+        Ok(m.ptr)
+    }
+
+    #[inline(never)]
+    fn write_qrec_block(
+        &mut self,
+        a: &tess_format::addr::BlockPtr,
+        k: u8,
+        logical: u64,
+        i: usize,
+        data: &[u8],
+    ) -> Result<(), FsError> {
+        let exp = self.qexpect(k, logical);
+        self.block_mut(a, &exp, |pl| {
+            let slot = pl
+                .get_mut(i * REC..i * REC + data.len())
+                .ok_or(FsError::Corrupt)?;
+            slot.copy_from_slice(data);
             Ok(())
         })
+    }
+
+    /// Write `data` into the start of record `i` of quota block `logical`
+    /// (allocated on first use).
+    #[inline(never)]
+    fn write_qrec(&mut self, k: u8, logical: u64, i: usize, data: &[u8]) -> Result<(), FsError> {
+        let a = match self.bmap(quota_ino(k), logical, Create::No)? {
+            Some(m) => m.ptr,
+            None => self.alloc_qblock(k, logical)?,
+        };
+        self.write_qrec_block(&a, k, logical, i, data)
     }
 
     fn ledger(&mut self, k: u8, slot: u16, id: u32) -> Result<Ledger, FsError> {
@@ -316,9 +339,12 @@ impl Ctx<'_> {
             .unwrap_or_default())
     }
 
+    #[inline(never)]
     fn put_ledger(&mut self, k: u8, slot: u16, id: u32, l: Ledger) -> Result<(), FsError> {
         let (lb, i) = ledger_pos(slot, id);
-        self.qrec_mut(k, lb, i, |b| l.encode(b))
+        let mut buf = [0u8; 32];
+        l.encode(&mut buf);
+        self.write_qrec(k, lb, i, &buf)
     }
 
     fn limit_rec(&mut self, k: u8, id: u32) -> Result<LimitRec, FsError> {
@@ -329,9 +355,12 @@ impl Ctx<'_> {
             .unwrap_or_default())
     }
 
+    #[inline(never)]
     fn put_limit_rec(&mut self, k: u8, id: u32, r: LimitRec) -> Result<(), FsError> {
         let (lb, i) = limit_pos(k, id);
-        self.qrec_mut(k, lb, i, |b| r.encode(b))
+        let mut buf = [0u8; REC];
+        r.encode(&mut buf);
+        self.write_qrec(k, lb, i, &buf)
     }
 
     /// Charge `inodes` (negative: release) to independent fileset space
@@ -481,9 +510,110 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// Fast path when an id has no quota limits: record a deferred delta if its
+    /// ledger block already exists, returning `true` when handled.
+    #[inline(never)]
+    fn try_push_qdelta(
+        &mut self,
+        k: u8,
+        slot: u16,
+        id: u32,
+        bytes: i64,
+        inodes: i64,
+    ) -> Result<bool, FsError> {
+        let (lb, i) = ledger_pos(slot, id);
+        let Some(m) = self.bmap(quota_ino(k), lb, Create::No)? else {
+            return Ok(false);
+        };
+        let exp = self.qexpect(k, lb);
+        let loc = self.unit(&m.ptr)?;
+        self.lock(self.block_key(&exp), Mode::Xw, loc)?;
+        // Read now (no copy): the fold usually finds it cached.
+        self.block(&m.ptr, &exp)?;
+        self.tx.qdelta.push((
+            (k, id),
+            super::cache::QDelta {
+                lb,
+                addr: m.ptr,
+                i,
+                bytes,
+                inodes,
+            },
+        ));
+        Ok(true)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn charge_one(
+        &mut self,
+        k: u8,
+        slot: u16,
+        id: u32,
+        bytes: i64,
+        inodes: i64,
+        now: Ts,
+        enforce: bool,
+    ) -> Result<(), FsError> {
+        // Charged before in this transaction without limits: add to
+        // it (a writeback group charges every block it maps, three
+        // ledger lookups each).
+        if let Some((_, q)) = self
+            .tx
+            .qdelta
+            .iter_mut()
+            .rev()
+            .find(|(key, _)| *key == (k, id))
+        {
+            q.bytes = q.bytes.wrapping_add(bytes);
+            q.inodes = q.inodes.wrapping_add(inodes);
+            return Ok(());
+        }
+        let mut r = self.limit_rec(k, id)?;
+        if !r.l.any() && self.try_push_qdelta(k, slot, id, bytes, inodes)? {
+            // No limits: only usage changes. It is kept aside and
+            // folded into the ledger record at the next commit
+            // (`Fs::sync`), which needs the block's token in XW:
+            // taken now, so the fold never waits for a token.
+            return Ok(());
+        }
+        let mut l = self.ledger(k, slot, id)?;
+        l.used_bytes = l.used_bytes.wrapping_add_signed(bytes);
+        l.used_inodes = l.used_inodes.wrapping_add_signed(inodes);
+        if r.l.any() {
+            let (gb, gi) = (r.granted_bytes, r.granted_inodes);
+            let t = now_ns(now);
+            l.share_bytes = settle(
+                i128::from(l.share_bytes) - i128::from(bytes),
+                SHARE_BYTES,
+                r.l.hard_bytes,
+                r.l.soft_bytes,
+                &mut r.granted_bytes,
+                &mut r.grace_bytes,
+                t,
+                enforce && bytes > 0,
+            )?;
+            l.share_inodes = settle(
+                i128::from(l.share_inodes) - i128::from(inodes),
+                SHARE_INODES,
+                r.l.hard_inodes,
+                r.l.soft_inodes,
+                &mut r.granted_inodes,
+                &mut r.grace_inodes,
+                t,
+                enforce && inodes > 0,
+            )?;
+            if (gb, gi) != (r.granted_bytes, r.granted_inodes) || soft_changed(&r, t) {
+                self.put_limit_rec(k, id, r)?;
+            }
+        }
+        self.put_ledger(k, slot, id, l)
+    }
+
     /// Charge `bytes`/`inodes` (negative: release) to `uid` and `gid` in
     /// this node's ledgers; with `enforce`, fail with `Quota` rather than
     /// exceed a limit.
+    #[inline(never)]
     pub(crate) fn charge(
         &mut self,
         ids: [u32; 3],
@@ -500,80 +630,7 @@ impl Ctx<'_> {
             if k == kind::FILESET && !self.quota_kind_on(k)? {
                 continue;
             }
-            // Charged before in this transaction without limits: add to
-            // it (a writeback group charges every block it maps, three
-            // ledger lookups each).
-            if let Some((_, q)) = self
-                .tx
-                .qdelta
-                .iter_mut()
-                .rev()
-                .find(|(key, _)| *key == (k, id))
-            {
-                q.bytes = q.bytes.wrapping_add(bytes);
-                q.inodes = q.inodes.wrapping_add(inodes);
-                continue;
-            }
-            let mut r = self.limit_rec(k, id)?;
-            if !r.l.any() {
-                // No limits: only usage changes. It is kept aside and
-                // folded into the ledger record at the next commit
-                // (`Fs::sync`), which needs the block's token in XW:
-                // taken now, so the fold never waits for a token.
-                let (lb, i) = ledger_pos(slot, id);
-                if let Some(m) = self.bmap(quota_ino(k), lb, Create::No)? {
-                    let exp = self.qexpect(k, lb);
-                    let loc = self.unit(&m.ptr)?;
-                    self.lock(self.block_key(&exp), Mode::Xw, loc)?;
-                    // Read now (no copy): the fold usually finds it cached.
-                    self.block(&m.ptr, &exp)?;
-                    self.tx.qdelta.push((
-                        (k, id),
-                        super::cache::QDelta {
-                            lb,
-                            addr: m.ptr,
-                            i,
-                            bytes,
-                            inodes,
-                        },
-                    ));
-                    continue;
-                }
-            }
-            let mut l = self.ledger(k, slot, id)?;
-            l.used_bytes = l.used_bytes.wrapping_add_signed(bytes);
-            l.used_inodes = l.used_inodes.wrapping_add_signed(inodes);
-            if r.l.any() {
-                let (gb, gi) = (r.granted_bytes, r.granted_inodes);
-                let t = now_ns(now);
-                l.share_bytes = settle(
-                    i128::from(l.share_bytes) - i128::from(bytes),
-                    SHARE_BYTES,
-                    r.l.hard_bytes,
-                    r.l.soft_bytes,
-                    &mut r.granted_bytes,
-                    &mut r.grace_bytes,
-                    t,
-                    enforce && bytes > 0,
-                )?;
-                l.share_inodes = settle(
-                    i128::from(l.share_inodes) - i128::from(inodes),
-                    SHARE_INODES,
-                    r.l.hard_inodes,
-                    r.l.soft_inodes,
-                    &mut r.granted_inodes,
-                    &mut r.grace_inodes,
-                    t,
-                    enforce && inodes > 0,
-                )?;
-                if (gb, gi) != (r.granted_bytes, r.granted_inodes) {
-                    self.put_limit_rec(k, id, r)?;
-                }
-                if soft_changed(&r, t) {
-                    self.put_limit_rec(k, id, r)?;
-                }
-            }
-            self.put_ledger(k, slot, id, l)?;
+            self.charge_one(k, slot, id, bytes, inodes, now, enforce)?;
         }
         Ok(())
     }

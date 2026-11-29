@@ -84,70 +84,51 @@ impl Ctx<'_> {
     }
 
     /// Replace the entry `name` of `dir` with `ino`.
-    fn dir_set(&mut self, dir: u64, name: &[u8], ino: u64, d: &DiskInode) -> Result<(), FsError> {
+    #[inline(never)]
+    fn dir_set(
+        &mut self,
+        dir: u64,
+        name: &[u8],
+        ino: u64,
+        gen_: u32,
+        mode: u32,
+    ) -> Result<(), FsError> {
         self.dir_remove(dir, name)?;
-        self.dir_insert(dir, name, ino, d.generation, ftype_of(d.mode))
+        self.dir_insert(dir, name, ino, gen_, ftype_of(mode))
     }
 
-    fn rename(
-        &mut self,
-        sdir: u64,
-        sname: &[u8],
-        ddir: u64,
-        dname: &[u8],
-        flags: u32,
-        now: Ts,
-    ) -> Result<Renamed, FsError> {
+    #[inline(never)]
+    fn check_rename_dirs(&mut self, sdir: u64, ddir: u64) -> Result<(), FsError> {
         let sd = self.dir_inode(sdir)?;
         let dd = self.dir_inode(ddir)?;
         // Names never move across filesets (§16.2).
         if sd.fileset != dd.fileset {
             return Err(FsError::Xdev);
         }
-        let (sino, sft) = self.dir_lookup(sdir, sname)?.ok_or(FsError::NoEnt)?;
-        let target = self.dir_lookup(ddir, dname)?;
-        let exchange = flags & rename_flags::EXCHANGE != 0;
-        if exchange && target.is_none() {
-            return Err(FsError::NoEnt);
-        }
-        if flags & rename_flags::NOREPLACE != 0 && target.is_some() {
-            return Err(FsError::Exist);
-        }
-        let mut s = self.inode(sino)?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn rename_source_meta(&mut self, sino: u64, sft: u8) -> Result<(u32, u32, bool), FsError> {
+        let s = self.inode(sino)?;
         if sft != ftype_of(s.mode) && sft != ftype::UNKNOWN {
             return Err(FsError::Corrupt);
         }
-        let Some((tino, _)) = target else {
-            // Plain move to a free name.
-            if s.is_dir() && sdir != ddir {
-                self.check_not_below(ddir, sino)?;
-            }
-            self.dir_remove(sdir, sname)?;
-            self.dir_insert(ddir, dname, sino, s.generation, ftype_of(s.mode))?;
-            self.moved(sino, &mut s, sdir, ddir, now)?;
-            return Ok(Renamed::default());
-        };
-        if tino == sino {
-            // Both names are links to one inode: nothing to do (POSIX).
-            return Ok(Renamed::default());
-        }
+        Ok((s.mode, s.generation, s.is_dir()))
+    }
+
+    #[inline(never)]
+    fn rename_victim_prepare(
+        &mut self,
+        s_is_dir: bool,
+        tino: u64,
+        sdir: u64,
+        ddir: u64,
+        sino: u64,
+        now: Ts,
+    ) -> Result<Attr, FsError> {
         let mut t = self.inode(tino)?;
-        if exchange {
-            if sdir != ddir {
-                if s.is_dir() {
-                    self.check_not_below(ddir, sino)?;
-                }
-                if t.is_dir() {
-                    self.check_not_below(sdir, tino)?;
-                }
-            }
-            self.dir_set(sdir, sname, tino, &t)?;
-            self.dir_set(ddir, dname, sino, &s)?;
-            self.moved(sino, &mut s, sdir, ddir, now)?;
-            self.moved(tino, &mut t, ddir, sdir, now)?;
-            return Ok(Renamed::default());
-        }
-        match (s.is_dir(), t.is_dir()) {
+        match (s_is_dir, t.is_dir()) {
             (true, false) => return Err(FsError::NotDir),
             (false, true) => return Err(FsError::IsDir),
             (true, true) if !self.dir_is_empty(tino)? => return Err(FsError::NotEmpty),
@@ -156,12 +137,13 @@ impl Ctx<'_> {
         if t.flags & iflags::FSET_ROOT != 0 {
             return Err(FsError::Busy);
         }
-        if s.is_dir() && sdir != ddir {
+        if s_is_dir && sdir != ddir {
             self.check_not_below(ddir, sino)?;
         }
         // The victim loses its name; a replaced directory loses the `..`
         // link it held on `ddir` as well.
-        t.nlink = if t.is_dir() {
+        let t_is_dir = t.is_dir();
+        t.nlink = if t_is_dir {
             0
         } else {
             t.nlink.saturating_sub(1)
@@ -172,26 +154,78 @@ impl Ctx<'_> {
             self.set_orphan(tino, true)?;
             t = self.inode(tino)?;
         }
-        if t.is_dir() {
+        if t_is_dir {
             self.touch_dir(ddir, -1, now)?;
         }
+        Ok(attr(tino, &t, self.geo))
+    }
+
+    #[inline(never)]
+    fn rename(
+        &mut self,
+        sdir: u64,
+        sname: &[u8],
+        ddir: u64,
+        dname: &[u8],
+        flags: u32,
+        now: Ts,
+    ) -> Result<Renamed, FsError> {
+        self.check_rename_dirs(sdir, ddir)?;
+        let (sino, sft) = self.dir_lookup(sdir, sname)?.ok_or(FsError::NoEnt)?;
+        let target = self.dir_lookup(ddir, dname)?;
+        let exchange = flags & rename_flags::EXCHANGE != 0;
+        if exchange && target.is_none() {
+            return Err(FsError::NoEnt);
+        }
+        if flags & rename_flags::NOREPLACE != 0 && target.is_some() {
+            return Err(FsError::Exist);
+        }
+        let (smode, sgen, s_is_dir) = self.rename_source_meta(sino, sft)?;
+        let Some((tino, _)) = target else {
+            // Plain move to a free name.
+            if s_is_dir && sdir != ddir {
+                self.check_not_below(ddir, sino)?;
+            }
+            self.dir_remove(sdir, sname)?;
+            self.dir_insert(ddir, dname, sino, sgen, ftype_of(smode))?;
+            self.moved(sino, sdir, ddir, now)?;
+            return Ok(Renamed::default());
+        };
+        if tino == sino {
+            // Both names are links to one inode: nothing to do (POSIX).
+            return Ok(Renamed::default());
+        }
+        if exchange {
+            let (tmode, tgen, t_is_dir) = {
+                let t = self.inode(tino)?;
+                (t.mode, t.generation, t.is_dir())
+            };
+            if sdir != ddir {
+                if s_is_dir {
+                    self.check_not_below(ddir, sino)?;
+                }
+                if t_is_dir {
+                    self.check_not_below(sdir, tino)?;
+                }
+            }
+            self.dir_set(sdir, sname, tino, tgen, tmode)?;
+            self.dir_set(ddir, dname, sino, sgen, smode)?;
+            self.moved(sino, sdir, ddir, now)?;
+            self.moved(tino, ddir, sdir, now)?;
+            return Ok(Renamed::default());
+        }
+        let victim = self.rename_victim_prepare(s_is_dir, tino, sdir, ddir, sino, now)?;
         self.dir_remove(sdir, sname)?;
-        self.dir_set(ddir, dname, sino, &s)?;
-        self.moved(sino, &mut s, sdir, ddir, now)?;
+        self.dir_set(ddir, dname, sino, sgen, smode)?;
+        self.moved(sino, sdir, ddir, now)?;
         Ok(Renamed {
-            victim: Some(attr(tino, &t, self.geo)),
+            victim: Some(victim),
         })
     }
 
-    /// `ino` (in `d`) left `from` for `to`: fix parent links and times.
-    fn moved(
-        &mut self,
-        ino: u64,
-        d: &mut DiskInode,
-        from: u64,
-        to: u64,
-        now: Ts,
-    ) -> Result<(), FsError> {
+    /// `ino` left `from` for `to`: fix parent links and times.
+    #[inline(never)]
+    fn moved(&mut self, ino: u64, from: u64, to: u64, now: Ts) -> Result<(), FsError> {
         let mut d2 = self.inode(ino)?;
         if d2.is_dir() && from != to {
             d2.parent_hint = to;
@@ -206,7 +240,6 @@ impl Ctx<'_> {
         d2.ctime = now;
         d2.change_count += 1;
         self.put_inode(ino, &d2)?;
-        *d = d2;
         Ok(())
     }
 }

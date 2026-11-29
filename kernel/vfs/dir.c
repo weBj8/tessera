@@ -825,6 +825,7 @@ static void serve_free(struct tess_sb *s, const struct tess_attr *a)
 	if (a->nlink)
 		return;
 	tess_lock(s);
+	tess_drop_idle_open_ino(s, a->ino, false);
 	open = tess_fs_tok_pins(s->fs, TESS_KEY_OPEN, a->ino) > 0;
 	if (!open)
 		tess_fs_give_back(s->fs, a->ino);
@@ -1220,6 +1221,12 @@ static void serve_file(struct tess_sb *s, const struct tess_dirop *op,
 		err = TESS_RUN(s, tess_fs_map_range_for_other(s->fs, op->dir,
 							      op->ino, op->mode,
 							      loc, unwritten));
+		if (!err) {
+			u64 u = 0;
+
+			tess_fs_rec_key(s->fs, op->dir, &u);
+			tess_rec_gone_unit(s, u);
+		}
 		for (i = 0; !err && i < op->mode; i++)
 			commit |= unwritten[i];
 		if (!err)
@@ -1242,6 +1249,12 @@ static void serve_file(struct tess_sb *s, const struct tess_dirop *op,
 		}
 		err = TESS_RUN(s, tess_fs_setattr(s->fs, op->dir, &sa,
 						  tess_now(), &r->attr));
+		if (!err) {
+			u64 u = 0;
+
+			tess_fs_rec_key(s->fs, op->dir, &u);
+			tess_rec_gone_unit(s, u);
+		}
 		commit = op->flags & TESS_DIRF_SYNC;
 	}
 	tess_meta_end(s);

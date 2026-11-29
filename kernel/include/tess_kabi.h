@@ -3462,6 +3462,17 @@ int32_t tess_fs_setxattr(struct tess_fs *f,
 uint32_t tess_fs_rec_key(struct tess_fs *f, uint64_t ino, uint64_t *unit);
 
 /**
+ * Bitmask of usable (non-revoking, `>= RO`) `statCache` tokens for live
+ * `ino` (§11.2), writing `ino`'s `InodeRec` unit id to `*unit`:
+ * - bit 0 (`1`): `InodeRec{unit}` is usable in `RO`.
+ * - bit 1 (`2`): `Range{ino}` `[0, u64::MAX)` is usable in `RO`.
+ *
+ * # Safety
+ * `f` must be live; `unit` writable.
+ */
+uint8_t tess_fs_tok_stat_usable(struct tess_fs *f, uint64_t ino, uint64_t *unit);
+
+/**
  * Distinct `TESS_KEY_INOREC` unit ids (up to `cap`, starting with
  * `victim_ino`'s unit) of entries in `dir`'s cached blocks not yet held in
  * `XW` here (§9.8); 0 when `victim_ino`'s unit is already held in `XW`.
