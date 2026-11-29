@@ -1384,6 +1384,9 @@ for i in range(500):
 import os, time
 assert len(os.listdir(\"$m/sctest/neg\")) == 22
 assert len(os.listdir(\"$m/sctest/neg\")) == 22
+# Warm full-file Range(RO) + cached Range(RO) pin on VMS[0].
+with open(\"$m/sctest/f\", \"rb\") as f:
+    assert len(f.read(64)) == 64
 os.stat(\"$m/sctest/f\")
 os.stat(\"$m/sctest/f\")
 t0 = time.perf_counter()
@@ -1397,6 +1400,12 @@ for _ in range(50000):
     fd = os.open(\"$m/sctest/f\", os.O_RDONLY)
     os.close(fd)
 dt_open = time.perf_counter() - t0
+fd = os.open(\"$m/sctest/f\", os.O_RDONLY)
+t0 = time.perf_counter()
+for _ in range(50000):
+    os.pread(fd, 64, 0)
+dt_read = time.perf_counter() - t0
+os.close(fd)
 t0 = time.perf_counter()
 for i in range(5000):
     try:
@@ -1404,8 +1413,14 @@ for i in range(5000):
     except FileNotFoundError:
         pass
 dt_neg = time.perf_counter() - t0
-print(f\"stat_50k={dt_stat:.4f}s ({dt_stat*1e6/50000:.2f} us) open_50k={dt_open:.4f}s ({dt_open*1e6/50000:.2f} us) cold_neg_5k={dt_neg:.4f}s ({dt_neg*1e6/5000:.2f} us)\")
+print(f\"stat_50k={dt_stat:.4f}s ({dt_stat*1e6/50000:.2f} us) open_50k={dt_open:.4f}s ({dt_open*1e6/50000:.2f} us) read_50k={dt_read:.4f}s ({dt_read*1e6/50000:.2f} us) cold_neg_5k={dt_neg:.4f}s ({dt_neg*1e6/5000:.2f} us)\")
 '" | tee "$LOGS/cluster.statcache"
+	# Cached Range(RO) pin must drop cleanly on cross-node write and local write.
+	vm "${VMS[1]}" "printf 'cross-node-range-ro-ok' >$m/sctest/f && sync"
+	[ "$(vm "${VMS[0]}" "cat $m/sctest/f")" = "cross-node-range-ro-ok" ]
+	[ "$(vm "${VMS[0]}" "cat $m/sctest/f")" = "cross-node-range-ro-ok" ]
+	vm "${VMS[0]}" "printf 'local-write-after-ro-ok' >$m/sctest/f && sync"
+	[ "$(vm "${VMS[2]}" "cat $m/sctest/f")" = "local-write-after-ro-ok" ]
 	vm "${VMS[0]}" "rm -rf $m/sctest && sync"
 	for v in "${VMS[@]}"; do
 		vm "$v" "df $m; umount $m"

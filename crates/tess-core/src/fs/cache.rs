@@ -213,6 +213,9 @@ pub struct Cache {
     /// ([`super::ops::Fs::sync_begin`]): clean, but kept like dirty ones
     /// (evicted or dropped, they would be read back older from home).
     pinned: BTreeSet<Loc>,
+    /// Locations of dirty units currently in [`Self::units`], so commits and
+    /// revoke checks scan `O(N_dirty)` instead of all cached units.
+    dirty_locs: BTreeSet<Loc>,
     bytes: usize,
     dirty_bytes: usize,
     cap: usize,
@@ -242,6 +245,7 @@ impl Cache {
             rd: alloc::boxed::Box::default(),
             fifo: VecDeque::new(),
             pinned: BTreeSet::new(),
+            dirty_locs: BTreeSet::new(),
             bytes: 0,
             dirty_bytes: 0,
             cap,
@@ -379,9 +383,9 @@ impl Cache {
     pub fn any_dirty_untagged(&self) -> bool {
         self.dirty_bytes > 0
             && self
-                .units
+                .dirty_locs
                 .iter()
-                .any(|(l, u)| u.dirty && !self.loc_key.contains_key(l))
+                .any(|l| !self.loc_key.contains_key(l))
     }
 
     /// The part of [`Cache::key_unsettled`] about `key` itself: a unit it
@@ -421,6 +425,9 @@ impl Cache {
             }
             if self.pinned.remove(&k) {
                 self.pinned.insert(moved(k));
+            }
+            if self.dirty_locs.remove(&k) {
+                self.dirty_locs.insert(moved(k));
             }
         }
         let alts: Vec<Loc> = self.alts.range(old..end).map(|(k, _)| *k).collect();
@@ -616,6 +623,7 @@ impl Cache {
         }
         self.bytes += len;
         self.dirty_bytes += len;
+        self.dirty_locs.insert(loc);
     }
 
     /// Keep a dropped unit's buffer for [`Cache::copy_of`]. When the
@@ -688,15 +696,15 @@ impl Cache {
     }
 
     pub fn dirty(&self) -> impl Iterator<Item = Dirty<'_>> {
-        self.units
-            .iter()
-            .filter(|(_, u)| u.dirty)
-            .map(|(l, u)| Dirty {
+        self.dirty_locs.iter().filter_map(|l| {
+            let u = self.units.get(l)?;
+            u.dirty.then(|| Dirty {
                 loc: *l,
                 alt: self.alts_of(*l),
                 kind: u.kind,
                 data: &u.data,
             })
+        })
     }
 
     /// Compute the CRC of every dirty metadata block changed since it was
@@ -706,8 +714,11 @@ impl Cache {
         let v = self.vclock + 1;
         let mut stamped = false;
         let mut ev = Vec::new();
-        for (l, u) in self.units.iter_mut() {
-            if u.dirty && u.unsealed {
+        for &l in &self.dirty_locs {
+            if let Some(u) = self.units.get_mut(&l)
+                && u.dirty
+                && u.unsealed
+            {
                 let p = tess_format::block::peek(&u.data);
                 // Only fails for a unit too short to be a block, which
                 // `put_header` already refused.
@@ -717,7 +728,7 @@ impl Cache {
                 let _ = tess_format::block::reseal(&mut u.data);
                 u.unsealed = false;
                 if let (true, Some(p)) = (self.trace, p) {
-                    ev.push((*l, p));
+                    ev.push((l, p));
                 }
             }
         }
@@ -785,10 +796,12 @@ impl Cache {
 
     /// After the dirty units reached their home locations.
     pub fn mark_all_clean(&mut self) {
-        for (l, u) in self.units.iter_mut() {
-            if u.dirty {
+        for l in core::mem::take(&mut self.dirty_locs) {
+            if let Some(u) = self.units.get_mut(&l)
+                && u.dirty
+            {
                 u.dirty = false;
-                self.fifo.push_back(*l);
+                self.fifo.push_back(l);
             }
         }
         self.dirty_bytes = 0;
@@ -798,10 +811,12 @@ impl Cache {
     /// [`Cache::mark_all_clean`] for a commit whose home writes run on:
     /// the units are pinned until [`Cache::unpin`].
     pub fn mark_all_clean_pinned(&mut self) {
-        for (l, u) in self.units.iter_mut() {
-            if u.dirty {
+        for l in core::mem::take(&mut self.dirty_locs) {
+            if let Some(u) = self.units.get_mut(&l)
+                && u.dirty
+            {
                 u.dirty = false;
-                self.pinned.insert(*l);
+                self.pinned.insert(l);
             }
         }
         self.dirty_bytes = 0;
@@ -959,6 +974,7 @@ impl Cache {
         self.fifo.clear();
         self.wanted.clear();
         self.pinned.clear();
+        self.dirty_locs.clear();
     }
 
     pub fn drop_clean(&mut self) {
@@ -1393,5 +1409,46 @@ mod tests {
         assert!(c.rd_end(x, t2));
         assert!(!c.rd_end(x, t1));
         assert_eq!(c.rd_running(), 0);
+    }
+
+    #[test]
+    fn dirty_index_tracks_put_rekey_and_clean() {
+        let mut c = Cache::new(1 << 20);
+        let a = Loc::new(1, 0);
+        let b = Loc::new(1, 64);
+        let b_moved = Loc::new(2, 64);
+        c.fill(a, vec![0; 16]);
+        assert_eq!(c.dirty().count(), 0);
+        assert!(!c.any_dirty_untagged());
+
+        let mut tx = Tx::default();
+        tx.create(b, 16, 2);
+        tx.apply(&mut c);
+        assert_eq!(c.dirty().map(|d| d.loc).collect::<Vec<_>>(), vec![b]);
+        assert!(c.any_dirty_untagged());
+
+        c.tag(b, TokenKey::InodeObj { ino: 7 });
+        assert!(!c.any_dirty_untagged());
+
+        c.rekey(Loc::new(1, 64), Loc::new(2, 64), 16);
+        assert_eq!(c.dirty().map(|d| d.loc).collect::<Vec<_>>(), vec![b_moved]);
+
+        c.mark_all_clean_pinned();
+        assert_eq!(c.dirty().count(), 0);
+        assert!(!c.any_dirty_untagged());
+        c.unpin();
+
+        let mut tx2 = Tx::default();
+        tx2.create(a, 16, 2);
+        tx2.apply(&mut c);
+        assert_eq!(c.dirty().count(), 1);
+        c.mark_all_clean();
+        assert_eq!(c.dirty().count(), 0);
+
+        let mut tx3 = Tx::default();
+        tx3.create(a, 16, 2);
+        tx3.apply(&mut c);
+        c.drop_all();
+        assert_eq!(c.dirty().count(), 0);
     }
 }

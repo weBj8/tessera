@@ -2623,12 +2623,67 @@ static void tess_small_file_ra(struct file *file)
 	dput(parent);
 }
 
+/*
+ * Release the read's temporary Range(RO) pin on [start, end) and, when the
+ * node already holds the whole file [0, U64_MAX) in at least RO with fresh
+ * size, retain one shared cached Range(RO) pin on the VFS inode so later
+ * buffered reads run locklessly without touching tess_lock(s) (§11.2).
+ */
+static void range_put_and_arm_ro(struct inode *inode, u64 start, u64 end)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	struct tess_inode *ti = TESS_I(inode);
+
+	if (tess_is_snap_ino(inode->i_ino))
+		return;
+	tess_lock(s);
+	tess_fs_tok_unpin_range(s->fs, inode->i_ino, TESS_MODE_RO, start, end);
+	if (!ti->range_ro_cached && !READ_ONCE(ti->range_ro_draining) &&
+	    READ_ONCE(ti->size_fresh) && !READ_ONCE(s->expelled) &&
+	    !READ_ONCE(ti->freed) && S_ISREG(inode->i_mode) &&
+	    tess_fs_tok_pin_range(s->fs, inode->i_ino, TESS_MODE_RO, 0,
+				  U64_MAX) == TESS_TOK_PINNED) {
+		ti->range_ro_cached = true;
+		hash_add(s->range_ro_cached, &ti->range_ro_node, inode->i_ino);
+		smp_wmb();
+		atomic_set(&ti->range_ro_refs, 1);
+	}
+	atomic_long_inc(&s->tok_ev);
+	wake_up(&s->tok_wq);
+	tess_unlock(s);
+}
+
 static ssize_t tess_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
 	u64 start, end;
 	ssize_t ret;
 	tess_fg_touch();
+
+	/* Lockless GPFS-style buffered read fast path (§11.2): when this node
+	 * holds a cached full-file Range(RO) pin and fresh size, serve from
+	 * the page cache under a per-inode atomic reader count without taking
+	 * the mount lock. */
+	if (!(iocb->ki_flags & IOCB_DIRECT)) {
+		bool snap = tess_is_snap_ino(inode->i_ino);
+
+		if (snap || (READ_ONCE(TESS_I(inode)->size_fresh) &&
+			     tess_range_ro_try_get(inode))) {
+			loff_t pos = iocb->ki_pos;
+
+			ret = generic_file_read_iter(iocb, to);
+			if (ret > 0) {
+				tess_pattern_read(iocb->ki_filp, pos, ret);
+				if (pos == 0)
+					tess_small_file_ra(iocb->ki_filp);
+			}
+			if (!snap)
+				tess_range_ro_put(inode);
+			if (ret > 0 && !(iocb->ki_flags & IOCB_NOWAIT))
+				tess_maybe_bump_heat(inode);
+			return ret;
+		}
+	}
 
 	/* The bytes read (§9.2): others may write elsewhere meanwhile. */
 	range_of(inode, iocb->ki_pos, iov_iter_count(to), &start, &end);
@@ -2654,6 +2709,7 @@ static ssize_t tess_read_iter(struct kiocb *iocb, struct iov_iter *to)
 				atomic_set(&TESS_I(inode)->uncached_read, 1);
 			file_accessed(iocb->ki_filp);
 		}
+		range_put_bytes(inode, TESS_MODE_RO, start, end);
 	} else {
 		loff_t pos = iocb->ki_pos;
 
@@ -2665,8 +2721,8 @@ static ssize_t tess_read_iter(struct kiocb *iocb, struct iov_iter *to)
 			if (pos == 0)
 				tess_small_file_ra(iocb->ki_filp);
 		}
+		range_put_and_arm_ro(inode, start, end);
 	}
-	range_put_bytes(inode, TESS_MODE_RO, start, end);
 	if (ret > 0 && !(iocb->ki_flags & IOCB_NOWAIT))
 		tess_maybe_bump_heat(inode);
 	return ret;

@@ -2088,6 +2088,82 @@ bool tess_drop_idle_open_ino(struct tess_sb *s, u64 ino, bool mark_wanted)
 	return dropped;
 }
 
+/*
+ * Drop one inode's cached full-file Range(RO) pin (§11.2). Called with
+ * tess_lock(s) held; if a buffered reader is currently inside read_iter,
+ * drops tess_lock(s) to wait for it to drain (avoiding deadlock with
+ * read_folio) and returns true with tess_lock(s) held again.
+ */
+static bool range_ro_drop_ti_locked(struct tess_sb *s, struct tess_inode *ti)
+{
+	u64 ino = ti->vfs.i_ino;
+	struct inode *pin;
+
+	if (!ti->range_ro_cached)
+		return false;
+	WRITE_ONCE(ti->range_ro_draining, true);
+	smp_mb();
+	ti->range_ro_cached = false;
+	hash_del(&ti->range_ro_node);
+	if (atomic_dec_and_test(&ti->range_ro_refs)) {
+		tess_fs_tok_unpin_range(s->fs, ino, TESS_MODE_RO, 0, U64_MAX);
+		WRITE_ONCE(ti->range_ro_draining, false);
+		wake_up_all(&s->ro_read_wq);
+		atomic_long_inc(&s->tok_ev);
+		wake_up(&s->tok_wq);
+		return false;
+	}
+	/* An active buffered reader holds struct file -> inode ref >= 1. */
+	pin = igrab(&ti->vfs);
+	tess_unlock(s);
+	wait_event(s->ro_read_wq, atomic_read(&ti->range_ro_refs) == 0);
+	tess_lock(s);
+	tess_fs_tok_unpin_range(s->fs, ino, TESS_MODE_RO, 0, U64_MAX);
+	WRITE_ONCE(ti->range_ro_draining, false);
+	wake_up_all(&s->ro_read_wq);
+	atomic_long_inc(&s->tok_ev);
+	wake_up(&s->tok_wq);
+	if (pin) {
+		tess_unlock(s);
+		iput(pin);
+		tess_lock(s);
+	}
+	return true;
+}
+
+void tess_range_ro_drop_inode(struct inode *inode)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	struct tess_inode *ti = TESS_I(inode);
+
+	if (!s || !READ_ONCE(ti->range_ro_cached))
+		return;
+	tess_lock(s);
+	range_ro_drop_ti_locked(s, ti);
+	tess_unlock(s);
+}
+
+bool tess_range_ro_drop_ino_locked(struct tess_sb *s, u64 ino)
+{
+	struct tess_inode *ti;
+	struct hlist_node *tmp;
+	bool dropped_lock = false;
+
+	if (!s || !s->sb || hash_empty(s->range_ro_cached))
+		return false;
+again:
+	hash_for_each_possible_safe(s->range_ro_cached, ti, tmp, range_ro_node,
+				    ino) {
+		if (ti->vfs.i_ino != ino)
+			continue;
+		if (range_ro_drop_ti_locked(s, ti)) {
+			dropped_lock = true;
+			goto again;
+		}
+	}
+	return dropped_lock;
+}
+
 void tess_evict_inode(struct inode *inode)
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
@@ -2095,8 +2171,10 @@ void tess_evict_inode(struct inode *inode)
 	truncate_inode_pages_final(&inode->i_data);
 	clear_inode(inode);
 	tess_dircache_drop(inode);
-	if (s)
+	if (s) {
+		tess_range_ro_drop_inode(inode);
 		tess_open_cache_drop(inode);
+	}
 	/* `freed`: the metanode that unlinked it frees it (§9.8). */
 	if (inode->i_nlink || !s || READ_ONCE(s->expelled) ||
 	    tess_is_snap_ino(inode->i_ino) || READ_ONCE(TESS_I(inode)->freed))

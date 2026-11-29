@@ -1233,6 +1233,9 @@ pub enum Revoke {
 #[derive(Debug, Default)]
 pub struct TokClient {
     toks: BTreeMap<TokenKey, Held>,
+    /// Number of entries in [`Self::toks`] with `mode != Mode::Nl`, kept in O(1)
+    /// so periodic metrics polling never walks every cached token under the mount lock.
+    cached_count: usize,
     /// Keys whose `fresh` is set, so [`TokClient::used`] need not walk
     /// every cached token (a node can hold hundreds of thousands).
     fresh: alloc::collections::BTreeSet<TokenKey>,
@@ -1400,7 +1403,11 @@ impl TokClient {
         if let Some(h) = self.toks.get_mut(key)
             && !covers(mode, h.mode)
         {
+            let was = h.mode != Mode::Nl;
             h.mode = mode;
+            if was && mode == Mode::Nl {
+                self.cached_count -= 1;
+            }
         }
     }
 
@@ -1411,7 +1418,7 @@ impl TokClient {
 
     /// Tokens cached (held in a mode other than `Nl`).
     pub fn cached(&self) -> usize {
-        self.toks.values().filter(|h| h.mode != Mode::Nl).count()
+        self.cached_count
     }
 
     pub fn pins(&self, key: &TokenKey) -> u32 {
@@ -1459,12 +1466,19 @@ impl TokClient {
         }
         let e = self.toks.entry(key).or_insert_with(Held::new);
         if seq >= e.seq {
+            let was = e.mode != Mode::Nl;
             if key.is_range() {
                 added = new_span(&e.segs, range);
                 grant_range(&mut e.segs, range, mode);
                 e.mode = mode_in(&e.segs, Range64::FULL);
             } else {
                 e.mode = mode;
+            }
+            let now = e.mode != Mode::Nl;
+            if !was && now {
+                self.cached_count += 1;
+            } else if was && !now {
+                self.cached_count -= 1;
             }
             e.seq = seq;
             e.fresh = true;
@@ -1771,6 +1785,9 @@ impl TokClient {
                     h.mode = mode_in(&h.segs, Range64::FULL);
                     if h.mode != before {
                         h.revoked = true;
+                        if before != Mode::Nl && h.mode == Mode::Nl {
+                            self.cached_count -= 1;
+                        }
                     }
                     h.hold_until_ms = 0;
                     let s = h.seq;
@@ -1797,8 +1814,12 @@ impl TokClient {
             Some(h) => {
                 h.revoking = false;
                 if !covers(kept, h.mode) {
+                    let was = h.mode != Mode::Nl;
                     h.mode = kept;
                     h.revoked = true;
+                    if was && kept == Mode::Nl {
+                        self.cached_count -= 1;
+                    }
                 }
                 h.hold_until_ms = 0;
                 let s = h.seq;
@@ -1929,13 +1950,22 @@ impl TokClient {
         if !self.can_shed(key, idle) {
             return false;
         }
-        let seq = self.toks.remove(key).map_or(0, |h| h.seq);
+        let seq = match self.toks.remove(key) {
+            Some(h) => {
+                if h.mode != Mode::Nl {
+                    self.cached_count -= 1;
+                }
+                h.seq
+            }
+            None => 0,
+        };
         self.fresh.remove(key);
         self.give_up(*key, seq);
         true
     }
 
     pub fn take_all(&mut self) -> TokRelinquish {
+        self.cached_count = 0;
         let keys = core::mem::take(&mut self.toks)
             .into_keys()
             .map(|k| (k, Mode::Nl, Range64::FULL))
@@ -3445,5 +3475,72 @@ mod tests {
         c.end_revoke_range(3, k, Mode::Ro, hi);
         assert!(c.usable_range(&k, Mode::Ro, Range64::FULL));
         assert!(!c.usable_range(&k, Mode::Xw, Range64::FULL));
+    }
+
+    #[test]
+    fn cached_count_matches_live_modes() {
+        let mut c = TokClient::new();
+        let check = |c: &TokClient| {
+            let expected = c.toks.values().filter(|h| h.mode != Mode::Nl).count();
+            assert_eq!(c.cached(), expected);
+        };
+        check(&c);
+
+        let k1 = TokenKey::InodeObj { ino: 10 };
+        let k2 = TokenKey::InodeRec { unit: 20 };
+        let kr = TokenKey::Range { ino: 30 };
+
+        c.granted(k1, Mode::Ro, 1);
+        c.granted(k2, Mode::Xw, 2);
+        assert_eq!(c.cached(), 2);
+        check(&c);
+
+        // Any held byte range sets `h.mode` to the strongest mode in FULL.
+        let lo = Range64 {
+            start: 0,
+            end: 65536,
+        };
+        let hi = Range64 {
+            start: 65536,
+            end: u64::MAX,
+        };
+        c.granted_range_at(kr, Mode::Ro, lo, 3, 0);
+        assert_eq!(c.cached(), 3);
+        check(&c);
+        c.granted_range_at(kr, Mode::Ro, hi, 4, 0);
+        assert_eq!(c.cached(), 3);
+        check(&c);
+
+        // Partial range revoke keeps lo in Ro (still cached); revoking lo drops to Nl.
+        assert!(matches!(
+            c.begin_revoke_range_at(&kr, hi, true, 0),
+            Revoke::Proceed { .. }
+        ));
+        c.end_revoke_range(1, kr, Mode::Nl, hi);
+        assert_eq!(c.cached(), 3);
+        check(&c);
+
+        assert!(matches!(
+            c.begin_revoke_range_at(&kr, lo, true, 0),
+            Revoke::Proceed { .. }
+        ));
+        c.end_revoke_range(2, kr, Mode::Nl, lo);
+        assert_eq!(c.cached(), 2);
+        check(&c);
+
+        // Lower pinned key to Nl, shed another, and take_all.
+        c.lower(&k1, Mode::Nl);
+        assert_eq!(c.cached(), 1);
+        check(&c);
+
+        assert!(c.shed(&k2, true));
+        assert_eq!(c.cached(), 0);
+        check(&c);
+
+        c.granted(k1, Mode::Xw, 10);
+        assert_eq!(c.cached(), 1);
+        c.take_all();
+        assert_eq!(c.cached(), 0);
+        check(&c);
     }
 }

@@ -43,6 +43,10 @@ static struct inode *tess_alloc_inode(struct super_block *sb)
 	ti->open_cached = false;
 	ti->open_wanted = false;
 	atomic_set(&ti->opens, 0);
+	INIT_HLIST_NODE(&ti->range_ro_node);
+	ti->range_ro_cached = false;
+	ti->range_ro_draining = false;
+	atomic_set(&ti->range_ro_refs, 0);
 	ti->iflags = 0;
 	ti->rec_unit = 0;
 	atomic_long_set(&ti->local_attr_gen, 0);
@@ -664,6 +668,8 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	init_waitqueue_head(&s->tok_wq);
 	xa_init(&s->open_wanted);
 	hash_init(s->open_cached);
+	hash_init(s->range_ro_cached);
+	init_waitqueue_head(&s->ro_read_wq);
 	s->sb = sb;
 	s->name = kstrdup(fc->source, GFP_KERNEL);
 	if (!s->name || tess_dirs_init(s)) {

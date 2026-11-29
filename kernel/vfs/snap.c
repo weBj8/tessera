@@ -19,23 +19,6 @@
 
 #include "../tessera.h"
 
-/* Inode number of the root directory's `.snapshots`; an independent
- * fileset's is this minus its fileset id. Above every user and snapshot
- * inode (ids below 2^22: below 2^62). */
-#define TESS_SNAPDIR_INO (~0ULL >> 1)
-#define TESS_SNAPDIR_SPACES (1ULL << 32)
-
-bool tess_is_snapdir_ino(u64 ino)
-{
-	return ino <= TESS_SNAPDIR_INO &&
-	       ino > TESS_SNAPDIR_INO - TESS_SNAPDIR_SPACES;
-}
-
-bool tess_is_snap_ino(u64 ino)
-{
-	return ino >> TESS_SNAP_SHIFT || tess_is_snapdir_ino(ino);
-}
-
 /* The inode space of `.snapshots` directory `dir`. */
 static u32 snapdir_space(struct inode *dir)
 {

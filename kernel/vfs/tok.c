@@ -353,6 +353,8 @@ int tess_range_tok_get(struct tess_sb *s, u64 ino, u32 mode, u64 start,
 		if (READ_ONCE(s->expelled))
 			return -EIO;
 		tess_lock(s);
+		if (mode == TESS_MODE_XW)
+			tess_range_ro_drop_ino_locked(s, ino);
 		r = tess_fs_tok_pin_range(s->fs, ino, mode, start, end);
 		ev = atomic_long_read(&s->tok_ev);
 		tess_unlock(s);
@@ -883,13 +885,15 @@ static u32 begin_revoke(struct tess_sb *s, const struct tess_revoke_req *q)
 			tess_lock_reporting(s, why, start + 20 * HZ);
 			reported = time_after_eq(jiffies, start + 20 * HZ);
 		}
-		if (key_type == TESS_KEY_RANGE)
+		if (key_type == TESS_KEY_RANGE) {
+			tess_range_ro_drop_ino_locked(s, ino);
 			r = tess_fs_tok_begin_revoke_range(s->fs, ino, q->rstart,
 							   q->rend, force,
 							   tess_now_ms());
-		else
+		} else {
 			r = tess_fs_tok_begin_revoke(s->fs, key_type, ino, force,
 						      tess_now_ms());
+		}
 		if (r >= 0)
 			return r;
 		/*
@@ -1124,8 +1128,10 @@ void tess_dir_names_gone(struct tess_sb *s, u64 dir)
  * node's change there (§9.8): the directory's dgen moves on, and the name
  * is looked up again under fresh tokens. Other directories' dentries stay.
  */
-static int tess_d_revalidate(struct inode *dir, const struct qstr *name,
-			     struct dentry *d, unsigned int flags)
+static noinline int tess_d_revalidate_slow(struct inode *dir,
+					   const struct qstr *name,
+					   struct dentry *d,
+					   unsigned int flags)
 {
 	struct tess_sb *s = TESS_SB(d->d_sb);
 	struct inode *inode;
@@ -1135,15 +1141,6 @@ static int tess_d_revalidate(struct inode *dir, const struct qstr *name,
 	u32 node;
 	int err;
 
-	inode = d_inode_rcu(d);
-	if (inode && tess_is_snapdir_ino(inode->i_ino))
-		return 1;
-	if (dir && !tess_is_snapdir_ino(dir->i_ino) &&
-	    (name->len != sizeof(TESS_SNAPDIR_NAME) - 1 ||
-	     memcmp(name->name, TESS_SNAPDIR_NAME,
-		    sizeof(TESS_SNAPDIR_NAME) - 1)) &&
-	    READ_ONCE(d->d_time) == tess_dentry_gen(dir))
-		return 1;
 	if (flags & LOOKUP_RCU)
 		return -ECHILD;
 	if (tess_is_snapdir_name(dir, name))
@@ -1223,6 +1220,23 @@ static int tess_d_revalidate(struct inode *dir, const struct qstr *name,
 	if (valid)
 		WRITE_ONCE(d->d_time, gen);
 	return valid;
+}
+
+static int tess_d_revalidate(struct inode *dir, const struct qstr *name,
+			     struct dentry *d, unsigned int flags)
+{
+	struct inode *inode;
+
+	if (likely(dir && READ_ONCE(d->d_time) == tess_dentry_gen(dir) &&
+		   !tess_is_snapdir_ino(dir->i_ino) &&
+		   (name->len != sizeof(TESS_SNAPDIR_NAME) - 1 ||
+		    memcmp(name->name, TESS_SNAPDIR_NAME,
+			   sizeof(TESS_SNAPDIR_NAME) - 1))))
+		return 1;
+	inode = d_inode_rcu(d);
+	if (unlikely(inode && tess_is_snapdir_ino(inode->i_ino)))
+		return 1;
+	return tess_d_revalidate_slow(dir, name, d, flags);
 }
 
 /* An unlinked inode is not kept in the dcache: its last dput evicts it. */

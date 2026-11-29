@@ -476,6 +476,10 @@ struct tess_sb {
 	/* Inodes holding a cached Open(RO) pin on this mount, indexed by
 	 * i_ino under the mount lock so revokes find I_FREEING inodes too. */
 	DECLARE_HASHTABLE(open_cached, 8);
+	/* Inodes holding a cached full-file Range(RO) [0, U64_MAX) pin for
+	 * lockless buffered reads (§11.2), indexed by i_ino under mount lock. */
+	DECLARE_HASHTABLE(range_ro_cached, 8);
+	wait_queue_head_t ro_read_wq;
 	/* Counters (§21.1, METRICS). */
 	struct tess_mount_counters cnt;
 	/* Block-sized bounce buffers kept for reuse (tess_buf_get). */
@@ -542,6 +546,13 @@ struct tess_inode {
 	bool open_cached;
 	bool open_wanted;
 	atomic_t opens;
+	/* Cached full-file Range(RO) [0, U64_MAX) pin for lockless buffered
+	 * reads (§11.2): range_ro_refs is 0 when unpinned, 1 when idle-pinned,
+	 * and 1 + N with N active readers. List/flags under mount lock. */
+	struct hlist_node range_ro_node;
+	bool range_ro_cached;
+	bool range_ro_draining;
+	atomic_t range_ro_refs;
 	/* chattr flags (TESS_IFL_*) as last read from the core. */
 	u32 iflags;
 	/* statCache (§11.2): InodeRec unit id and generations at which the
@@ -694,7 +705,43 @@ static inline void tess_statcache_invalidate(struct inode *inode)
 	WRITE_ONCE(TESS_I(inode)->attr_gen, 0);
 }
 
-bool tess_is_snap_ino(u64 ino);
+/* Inode number of the root directory's `.snapshots`; an independent
+ * fileset's is this minus its fileset id. Above every user and snapshot
+ * inode (ids below 2^22: below 2^62). Inlined for tess_d_revalidate. */
+#define TESS_SNAPDIR_INO (~0ULL >> 1)
+#define TESS_SNAPDIR_SPACES (1ULL << 32)
+
+static inline bool tess_is_snapdir_ino(u64 ino)
+{
+	return ino <= TESS_SNAPDIR_INO &&
+	       ino > TESS_SNAPDIR_INO - TESS_SNAPDIR_SPACES;
+}
+
+static inline bool tess_is_snap_ino(u64 ino)
+{
+	return (ino >> TESS_SNAP_SHIFT) || tess_is_snapdir_ino(ino);
+}
+
+static inline bool tess_range_ro_try_get(struct inode *inode)
+{
+	struct tess_inode *ti = TESS_I(inode);
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+
+	if (READ_ONCE(s->expelled) || READ_ONCE(ti->range_ro_draining))
+		return false;
+	return atomic_inc_not_zero(&ti->range_ro_refs);
+}
+
+static inline void tess_range_ro_put(struct inode *inode)
+{
+	struct tess_inode *ti = TESS_I(inode);
+
+	if (atomic_dec_and_test(&ti->range_ro_refs))
+		wake_up_all(&TESS_SB(inode->i_sb)->ro_read_wq);
+}
+
+void tess_range_ro_drop_inode(struct inode *inode);
+bool tess_range_ro_drop_ino_locked(struct tess_sb *s, u64 ino);
 
 static inline bool tess_statcache_attr_valid(struct inode *inode)
 {
@@ -892,8 +939,6 @@ int tess_pin_open(struct tess_sb *s, u64 dir_ino, u64 ino, bool ro_data);
 void tess_prepare_changed(const void *blob, size_t len);
 /* Snapshots in the namespace (vfs/snap.c, §16.1). */
 #define TESS_SNAPDIR_NAME ".snapshots"
-bool tess_is_snap_ino(u64 ino);
-bool tess_is_snapdir_ino(u64 ino);
 bool tess_is_snapdir_name(struct inode *dir, const struct qstr *name);
 bool tess_is_snapdir(struct inode *dir, struct dentry *d);
 int tess_snapdir_revalidate(struct inode *dir, const struct qstr *name,
