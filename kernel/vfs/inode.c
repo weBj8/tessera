@@ -8,6 +8,8 @@
 #include <linux/fs.h>
 #include <linux/fileattr.h>
 #include <linux/fs_struct.h>
+#include <linux/mm.h>
+#include <linux/overflow.h>
 #include <linux/pagemap.h>
 #include <linux/slab.h>
 #include <linux/writeback.h>
@@ -223,6 +225,43 @@ int tess_refresh(struct inode *inode)
 	return err;
 }
 
+static void tess_dircache_put(struct tess_dircache *dc)
+{
+	if (dc && refcount_dec_and_test(&dc->ref))
+		kvfree_rcu(dc, rcu);
+}
+
+void tess_dircache_drop(struct inode *inode)
+{
+	struct tess_dircache *dc;
+
+	dc = unrcu_pointer(xchg(&TESS_I(inode)->dircache,
+				RCU_INITIALIZER((struct tess_dircache *)NULL)));
+	tess_dircache_put(dc);
+}
+
+static inline void tess_dircache_invalidate(struct inode *dir)
+{
+	atomic_long_inc_return(&TESS_I(dir)->dc_gen);
+	tess_dircache_drop(dir);
+}
+
+static int invalidate_ino_cb(struct inode *inode, void *data)
+{
+	if (inode->i_ino == *(u64 *)data)
+		tess_dircache_invalidate(inode);
+	return 0;
+}
+
+void tess_dircache_invalidate_ino(struct tess_sb *s, u64 dir)
+{
+	if (!s || !s->sb)
+		return;
+	rcu_read_lock();
+	find_inode_rcu(s->sb, dir, invalidate_ino_cb, &dir);
+	rcu_read_unlock();
+}
+
 static void set_dentry_gen(struct dentry *d, unsigned long gen)
 {
 	WRITE_ONCE(d->d_time, gen);
@@ -238,8 +277,11 @@ static int ship(struct inode *dir, u32 node, struct tess_dirop *op,
 		struct tess_dir_reply *r)
 {
 	struct tess_sb *s = TESS_SB(dir->i_sb);
+	bool mutating = op->op != TESS_DIROP_LOOKUP;
 	int err = tess_dir_ship(s, node, op, r);
 
+	if (mutating && err != 0)
+		tess_dircache_invalidate(dir);
 	/* r->dir is filled only by an operation that changed the
 	 * directory (not a lookup, not an open that found the file). */
 	if (err > 0 && !r->err && r->dir.ino == dir->i_ino &&
@@ -383,8 +425,10 @@ int tess_ns_create(struct tess_sb *s, u64 dir, const struct qstr *name,
 	err = TESS_RUN_RD(s, tess_fs_create(s->fs, dir, name->name, name->len,
 					    mode, uid, gid, rdev, for_node, now,
 					    a));
-	if (!err)
+	if (!err) {
+		tess_dircache_invalidate_ino(s, dir);
 		err = TESS_RUN(s, tess_fs_getattr(s->fs, dir, pa));
+	}
 	tess_meta_end(s);
 	return err;
 }
@@ -401,8 +445,10 @@ int tess_ns_symlink(struct tess_sb *s, u64 dir, const struct qstr *name,
 	err = TESS_RUN_RD(s, tess_fs_symlink(s->fs, dir, name->name,
 					     name->len, target, tlen, uid, gid,
 					     for_node, now, a));
-	if (!err)
+	if (!err) {
+		tess_dircache_invalidate_ino(s, dir);
 		err = TESS_RUN(s, tess_fs_getattr(s->fs, dir, pa));
+	}
 	tess_meta_end(s);
 	return err;
 }
@@ -417,8 +463,10 @@ int tess_ns_link(struct tess_sb *s, u64 ino, u64 dir, const struct qstr *name,
 		return err;
 	err = TESS_RUN_RD(s, tess_fs_link(s->fs, ino, dir, name->name,
 					  name->len, now, a));
-	if (!err)
+	if (!err) {
+		tess_dircache_invalidate_ino(s, dir);
 		err = TESS_RUN(s, tess_fs_getattr(s->fs, dir, pa));
+	}
 	tess_meta_end(s);
 	return err;
 }
@@ -470,8 +518,12 @@ int tess_ns_remove(struct tess_sb *s, u64 dir, const struct qstr *name,
 							    name->name,
 							    name->len, rmdir,
 							    now, a));
-		if (!err)
+		if (!err) {
+			tess_dircache_invalidate_ino(s, dir);
+			if (rmdir && ino)
+				tess_dircache_invalidate_ino(s, ino);
 			err = TESS_RUN(s, tess_fs_getattr(s->fs, dir, pa));
+		}
 		tess_meta_end(s);
 	}
 	return err;
@@ -519,8 +571,12 @@ int tess_ns_rename(struct tess_sb *s, u64 odir, const struct qstr *oname,
 						    flags, now, &r->va));
 		err = ret < 0 ? ret : 0;
 	}
-	if (!err)
+	if (!err) {
+		tess_dircache_invalidate_ino(s, odir);
+		if (ndir != odir)
+			tess_dircache_invalidate_ino(s, ndir);
 		err = TESS_RUN(s, tess_fs_getattr(s->fs, odir, &r->odir));
+	}
 	if (!err && ndir != odir)
 		err = TESS_RUN(s, tess_fs_getattr(s->fs, ndir, &r->ndir));
 	if (!err)
@@ -1767,6 +1823,7 @@ void tess_evict_inode(struct inode *inode)
 
 	truncate_inode_pages_final(&inode->i_data);
 	clear_inode(inode);
+	tess_dircache_drop(inode);
 	/* `freed`: the metanode that unlinked it frees it (§9.8). */
 	if (inode->i_nlink || !s || READ_ONCE(s->expelled) ||
 	    tess_is_snap_ino(inode->i_ino) || READ_ONCE(TESS_I(inode)->freed))
@@ -1830,59 +1887,278 @@ void tess_reclaim_orphans(struct tess_sb *s)
 
 #define TESS_READDIR_BATCH 32
 
+struct tess_dc_build {
+	struct tess_dircache_ent *ents;
+	char *names;
+	u32 n_ents, cap_ents;
+	u32 names_len, cap_names;
+	u64 last_next;
+	unsigned long gen;
+	bool active;
+	bool gen_set;
+};
+
+static void dc_build_free(struct tess_dc_build *b)
+{
+	kvfree(b->ents);
+	kvfree(b->names);
+	b->ents = NULL;
+	b->names = NULL;
+	b->active = false;
+}
+
+static void dc_build_add(struct inode *dir, struct tess_dc_build *b,
+			 const struct tess_dirent *e, u32 n)
+{
+	u32 i, batch_names = 0;
+	size_t total_bytes;
+
+	if (!b->active || !n)
+		return;
+	if (b->n_ents + n > TESS_DIRCACHE_MAX_ENTS) {
+		if (b->gen_set)
+			WRITE_ONCE(TESS_I(dir)->dc_skip_gen, b->gen);
+		dc_build_free(b);
+		return;
+	}
+	for (i = 0; i < n; i++) {
+		u64 prev = i ? e[i - 1].next : b->last_next;
+
+		if (!e[i].name_len || e[i].name_len > 255 || e[i].next <= prev) {
+			dc_build_free(b);
+			return;
+		}
+		batch_names += e[i].name_len;
+	}
+	total_bytes = struct_size((struct tess_dircache *)NULL, ents,
+				  b->n_ents + n) + b->names_len + batch_names;
+	if (total_bytes > TESS_DIRCACHE_MAX_BYTES) {
+		if (b->gen_set)
+			WRITE_ONCE(TESS_I(dir)->dc_skip_gen, b->gen);
+		dc_build_free(b);
+		return;
+	}
+	if (b->n_ents + n > b->cap_ents) {
+		u32 ncap = max_t(u32, 32, b->cap_ents ? b->cap_ents * 2 : 32);
+		struct tess_dircache_ent *ne;
+
+		while (ncap < b->n_ents + n)
+			ncap *= 2;
+		if (ncap > TESS_DIRCACHE_MAX_ENTS)
+			ncap = TESS_DIRCACHE_MAX_ENTS;
+		ne = kvmalloc_array(ncap, sizeof(*ne), GFP_KERNEL);
+		if (!ne) {
+			dc_build_free(b);
+			return;
+		}
+		if (b->n_ents)
+			memcpy(ne, b->ents, b->n_ents * sizeof(*ne));
+		kvfree(b->ents);
+		b->ents = ne;
+		b->cap_ents = ncap;
+	}
+	if (b->names_len + batch_names > b->cap_names) {
+		u32 ncap = max_t(u32, 512,
+				 b->cap_names ? b->cap_names * 2 : 512);
+		char *nn;
+
+		while (ncap < b->names_len + batch_names)
+			ncap *= 2;
+		if (ncap > TESS_DIRCACHE_MAX_BYTES)
+			ncap = TESS_DIRCACHE_MAX_BYTES;
+		nn = kvmalloc(ncap, GFP_KERNEL);
+		if (!nn) {
+			dc_build_free(b);
+			return;
+		}
+		if (b->names_len)
+			memcpy(nn, b->names, b->names_len);
+		kvfree(b->names);
+		b->names = nn;
+		b->cap_names = ncap;
+	}
+	for (i = 0; i < n; i++) {
+		struct tess_dircache_ent *dst = &b->ents[b->n_ents++];
+
+		dst->next = e[i].next;
+		dst->ino = e[i].ino;
+		dst->name_off = b->names_len;
+		dst->name_len = (u8)e[i].name_len;
+		dst->ftype = e[i].ftype;
+		memcpy(b->names + b->names_len, e[i].name, e[i].name_len);
+		b->names_len += e[i].name_len;
+	}
+	b->last_next = e[n - 1].next;
+}
+
+static void dc_build_install(struct inode *dir, struct tess_dc_build *b)
+{
+	struct tess_sb *s = TESS_SB(dir->i_sb);
+	struct tess_dircache *dc, *old = NULL;
+	size_t hdr_ents, total;
+	bool ok;
+
+	if (!b->active || !b->gen_set)
+		return;
+	hdr_ents = struct_size(dc, ents, b->n_ents);
+	total = hdr_ents + b->names_len;
+	if (total > TESS_DIRCACHE_MAX_BYTES)
+		return;
+	dc = kvmalloc(total, GFP_KERNEL);
+	if (!dc)
+		return;
+	refcount_set(&dc->ref, 1);
+	dc->gen = b->gen;
+	dc->eof_pos = b->last_next;
+	dc->n_ents = b->n_ents;
+	if (b->n_ents) {
+		memcpy(dc->ents, b->ents, b->n_ents * sizeof(b->ents[0]));
+		memcpy((char *)dc + hdr_ents, b->names, b->names_len);
+	}
+	tess_lock(s);
+	ok = !READ_ONCE(s->expelled) && !READ_ONCE(s->withdrawn) &&
+	     tess_dircache_gen(dir) == b->gen &&
+	     tess_fs_tok_mode(s->fs, TESS_KEY_INOOBJ, dir->i_ino) >=
+		     TESS_MODE_RO;
+	if (ok)
+		old = unrcu_pointer(xchg(&TESS_I(dir)->dircache,
+					 RCU_INITIALIZER(dc)));
+	tess_unlock(s);
+	if (ok)
+		tess_dircache_put(old);
+	else
+		kvfree(dc);
+}
+
+static void tess_dircache_emit(const struct tess_dircache *dc,
+			       struct dir_context *ctx)
+{
+	const char *names = (const char *)&dc->ents[dc->n_ents];
+	u64 pos = ctx->pos;
+	u32 lo = 0, hi = dc->n_ents, i;
+
+	if (pos > 2) {
+		while (lo < hi) {
+			u32 mid = lo + ((hi - lo) >> 1);
+
+			if (dc->ents[mid].next <= pos)
+				lo = mid + 1;
+			else
+				hi = mid;
+		}
+	}
+	for (i = lo; i < dc->n_ents; i++) {
+		const struct tess_dircache_ent *ent = &dc->ents[i];
+
+		if (!dir_emit(ctx, names + ent->name_off, ent->name_len,
+			      ent->ino, ent->ftype))
+			return;
+		ctx->pos = ent->next;
+	}
+}
+
 static int tess_readdir(struct file *file, struct dir_context *ctx)
 {
 	struct inode *dir = file_inode(file);
 	struct tess_sb *s = TESS_SB(dir->i_sb);
+	struct tess_dc_build b = { .last_next = 2 };
 	struct tess_dirent *e;
-	u64 parent;
+	u64 fetch_pos;
+	bool emit_done = false;
 	int err = 0;
-	tess_fg_touch();
 
-	if (ctx->pos == 0) {
-		if (!dir_emit_dot(file, ctx))
-			return 0;
-		ctx->pos = 1;
-	}
-	if (ctx->pos == 1) {
-		err = tess_meta_begin(s, TESS_MODE_RO);
-		if (err)
-			return err;
-		err = TESS_RUN(s, tess_fs_parent(s->fs, dir->i_ino, &parent));
-		tess_meta_end(s);
-		if (err)
-			return err;
-		if (!dir_emit(ctx, "..", 2, parent, DT_DIR))
-			return 0;
-		ctx->pos = 2;
+	tess_fg_touch();
+	if (unlikely(READ_ONCE(s->expelled) ||
+		     (READ_ONCE(s->withdrawn) && s->errors_shutdown)))
+		return -EIO;
+	if (!dir_emit_dots(file, ctx))
+		return 0;
+	if (likely(!tess_is_snap_ino(dir->i_ino) &&
+		   !READ_ONCE(s->withdrawn))) {
+		struct tess_dircache *dc;
+		unsigned long gen;
+
+		rcu_read_lock();
+		dc = rcu_dereference(TESS_I(dir)->dircache);
+		smp_rmb();
+		gen = tess_dircache_gen(dir);
+		if (dc && dc->gen == gen) {
+			if ((u64)ctx->pos >= (u64)dc->eof_pos) {
+				rcu_read_unlock();
+				return 0;
+			}
+			if (refcount_inc_not_zero(&dc->ref)) {
+				rcu_read_unlock();
+				tess_dircache_emit(dc, ctx);
+				tess_dircache_put(dc);
+				return 0;
+			}
+		}
+		rcu_read_unlock();
+		if (ctx->pos == 2 &&
+		    READ_ONCE(TESS_I(dir)->dc_skip_gen) != gen)
+			b.active = true;
 	}
 	/* A batch per core call: each finds its place in the directory
 	 * again, which costs about as much as reading a block. */
 	e = kmalloc_array(TESS_READDIR_BATCH, sizeof(*e), GFP_KERNEL);
 	if (!e)
 		return -ENOMEM;
+	fetch_pos = ctx->pos;
 	for (;;) {
 		u32 i, n = 0;
 
 		err = tess_meta_begin(s, TESS_MODE_RO);
-		if (err)
+		if (err) {
+			dc_build_free(&b);
+			if (emit_done)
+				err = 0;
 			break;
-		err = TESS_RUN_RD(s, tess_fs_readdir(s->fs, dir->i_ino, ctx->pos,
-						     e, TESS_READDIR_BATCH,
-						     &n));
-		tess_meta_end(s);
-		if (err)
-			break;
-		if (n >= 2)
-			tess_dir_prefetch_meta(dir);
-		for (i = 0; i < n; i++) {
-			if (!dir_emit(ctx, e[i].name, e[i].name_len, e[i].ino,
-				      e[i].ftype))
-				goto out;
-			ctx->pos = e[i].next;
 		}
+		err = TESS_RUN_RD(s, tess_fs_readdir(s->fs, dir->i_ino,
+						     fetch_pos, e,
+						     TESS_READDIR_BATCH, &n));
+		if (b.active) {
+			unsigned long cur_gen = tess_dircache_gen(dir);
+
+			if (READ_ONCE(s->withdrawn) || READ_ONCE(s->expelled) ||
+			    tess_fs_tok_mode(s->fs, TESS_KEY_INOOBJ,
+					     dir->i_ino) < TESS_MODE_RO) {
+				dc_build_free(&b);
+			} else if (!b.gen_set) {
+				b.gen = cur_gen;
+				b.gen_set = true;
+			} else if (cur_gen != b.gen) {
+				dc_build_free(&b);
+			}
+		}
+		tess_meta_end(s);
+		if (err) {
+			if (err == -ENOENT && b.active)
+				dc_build_install(dir, &b);
+			if (emit_done)
+				err = 0;
+			break;
+		}
+		if (!emit_done && n >= 2)
+			tess_dir_prefetch_meta(dir);
+		if (b.active)
+			dc_build_add(dir, &b, e, n);
+		fetch_pos = e[n - 1].next;
+		if (!emit_done) {
+			for (i = 0; i < n; i++) {
+				if (!dir_emit(ctx, e[i].name, e[i].name_len,
+					      e[i].ino, e[i].ftype)) {
+					emit_done = true;
+					break;
+				}
+				ctx->pos = e[i].next;
+			}
+		}
+		if (emit_done && !b.active)
+			break;
 	}
-out:
+	dc_build_free(&b);
 	kfree(e);
 	return err == -ENOENT ? 0 : err;
 }

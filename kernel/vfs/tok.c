@@ -1104,7 +1104,8 @@ void tess_dir_names_gone(struct tess_sb *s, u64 dir)
 	struct inode *inode = tess_icached(s, dir);
 
 	if (inode) {
-		atomic_long_inc(&TESS_I(inode)->dgen);
+		atomic_long_inc_return(&TESS_I(inode)->dgen);
+		tess_dircache_drop(inode);
 		iput(inode);
 	}
 }

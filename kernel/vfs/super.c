@@ -40,6 +40,9 @@ static struct inode *tess_alloc_inode(struct super_block *sb)
 	ti->fmeta = 0;
 	atomic_set(&ti->opens, 0);
 	atomic_long_set(&ti->dgen, 0);
+	RCU_INIT_POINTER(ti->dircache, NULL);
+	atomic_long_set(&ti->dc_gen, 0);
+	ti->dc_skip_gen = ULONG_MAX;
 	atomic64_set(&ti->fdata_seq, 0);
 	atomic64_set(&ti->fdata_flushed, 0);
 	INIT_LIST_HEAD(&ti->uw_dios);
@@ -53,6 +56,7 @@ static struct inode *tess_alloc_inode(struct super_block *sb)
 
 static void tess_free_inode(struct inode *inode)
 {
+	tess_dircache_drop(inode);
 	kmem_cache_free(tess_inode_cachep, TESS_I(inode));
 }
 
@@ -543,6 +547,7 @@ void tess_check_errors(struct tess_sb *s)
 	if (READ_ONCE(s->withdrawn) || READ_ONCE(s->expelled))
 		return;
 	WRITE_ONCE(s->withdrawn, true);
+	atomic_long_inc(&s->meta_gen);
 	tess_fs_withdraw(s->fs);
 	pr_crit("tessera: file system %16phN withdraws after an I/O error\n",
 		s->fs_id);

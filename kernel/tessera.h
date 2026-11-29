@@ -19,6 +19,8 @@
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/net.h>
+#include <linux/rcupdate.h>
+#include <linux/refcount.h>
 #include <linux/rwsem.h>
 #include <linux/wait.h>
 #include <linux/spinlock.h>
@@ -473,6 +475,27 @@ struct tess_sb {
 	unsigned long pool_sync_at;
 };
 
+/* Decoded directory entry cache (§11.2): bounded per VFS directory inode. */
+#define TESS_DIRCACHE_MAX_ENTS	2048
+#define TESS_DIRCACHE_MAX_BYTES	(64U * 1024U)
+
+struct tess_dircache_ent {
+	u64 next;	/* cookie after this entry */
+	u64 ino;
+	u16 name_off;	/* byte offset into packed names[] table */
+	u8 name_len;
+	u8 ftype;	/* DT_* */
+};
+
+struct tess_dircache {
+	struct rcu_head rcu;
+	refcount_t ref;
+	unsigned long gen;	/* valid iff gen == tess_dircache_gen(dir) */
+	loff_t eof_pos;		/* terminal ctx->pos at EOF */
+	u32 n_ents;
+	struct tess_dircache_ent ents[];	/* followed by packed char names[] */
+};
+
 /* In-core inode. */
 struct tess_inode {
 	struct inode vfs;
@@ -508,6 +531,11 @@ struct tess_inode {
 	 * another node's change runs here (§9.8). Its dentries are valid
 	 * while their d_time is tess_dentry_gen(dir). */
 	atomic_long_t dgen;
+	/* Decoded directory entry stream (§11.2): valid while its gen
+	 * equals tess_dircache_gen(dir) (meta_gen + dgen + dc_gen). */
+	struct tess_dircache __rcu *dircache;
+	atomic_long_t dc_gen;
+	unsigned long dc_skip_gen;
 	/* Folios under writeback as write cache pieces, by index (§8.6):
 	 * durable in the journal, so an fsync does not wait for their home
 	 * writes. Empty when the inode goes (their writeback pins it). */
@@ -592,6 +620,11 @@ static inline unsigned long tess_dentry_gen(struct inode *dir)
 {
 	return atomic_long_read(&TESS_SB(dir->i_sb)->meta_gen) +
 	       atomic_long_read(&TESS_I(dir)->dgen);
+}
+
+static inline unsigned long tess_dircache_gen(struct inode *dir)
+{
+	return tess_dentry_gen(dir) + atomic_long_read(&TESS_I(dir)->dc_gen);
 }
 
 void tess_lock(struct tess_sb *s);
@@ -816,6 +849,8 @@ int tess_acl_init(struct inode *inode, struct posix_acl *dflt,
 void tess_forget_acls(struct tess_sb *s, u32 key_type, u64 id);
 struct inode *tess_icached(struct tess_sb *s, u64 ino);
 void tess_dir_names_gone(struct tess_sb *s, u64 dir);
+void tess_dircache_drop(struct inode *inode);
+void tess_dircache_invalidate_ino(struct tess_sb *s, u64 dir);
 /* vfs/inode.c */
 int tess_set_mode(struct inode *inode, struct iattr *ia);
 int tess_meta_begin(struct tess_sb *s, u32 mode);

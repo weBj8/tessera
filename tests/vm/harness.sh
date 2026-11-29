@@ -1146,6 +1146,150 @@ for i in range(32):
 	vm "${VMS[0]}" "python3 /root/tmpfile.py write $m/tmpf"
 	vm "${VMS[1]}" "python3 /root/tmpfile.py check $m/tmpf"
 	vm "${VMS[0]}" "rm -rf $m/tmpf"
+
+	log "RCU dircache: local/cross-node coherence, telldir/seekdir, >2048-entry fallback, and scandir rate"
+	vm "${VMS[0]}" "python3 -c '
+import ctypes, ctypes.util, os, time
+libc = ctypes.CDLL(ctypes.util.find_library(\"c\"), use_errno=True)
+
+class Dirent(ctypes.Structure):
+    _fields_ = [(\"d_ino\", ctypes.c_uint64), (\"d_off\", ctypes.c_int64),
+                (\"d_reclen\", ctypes.c_uint16), (\"d_type\", ctypes.c_uint8),
+                (\"d_name\", ctypes.c_char * 256)]
+
+libc.opendir.argtypes = [ctypes.c_char_p]
+libc.opendir.restype = ctypes.c_void_p
+libc.readdir64.argtypes = [ctypes.c_void_p]
+libc.readdir64.restype = ctypes.POINTER(Dirent)
+libc.telldir.argtypes = [ctypes.c_void_p]
+libc.telldir.restype = ctypes.c_long
+libc.seekdir.argtypes = [ctypes.c_void_p, ctypes.c_long]
+libc.rewinddir.argtypes = [ctypes.c_void_p]
+libc.closedir.argtypes = [ctypes.c_void_p]
+
+base = \"$m/dctest\"
+os.makedirs(f\"{base}/empty\", exist_ok=True)
+os.makedirs(f\"{base}/inl\", exist_ok=True)
+os.makedirs(f\"{base}/med\", exist_ok=True)
+os.makedirs(f\"{base}/big\", exist_ok=True)
+for i in range(12):
+    open(f\"{base}/inl/f_{i:02d}\", \"w\").close()
+for i in range(240):
+    open(f\"{base}/med/m_{i:03d}_long_addon_entry_name\", \"w\").close()
+for i in range(2500):
+    open(f\"{base}/big/b_{i:04d}\", \"w\").close()
+
+def check_seekdir(path, want_n):
+    # Warm dircache first
+    for _ in range(3):
+        assert len(os.listdir(path)) == want_n
+    dp = libc.opendir(path.encode())
+    assert dp
+    items = []
+    while True:
+        pos = libc.telldir(dp)
+        ep = libc.readdir64(dp)
+        if not ep:
+            eof_pos = libc.telldir(dp)
+            break
+        nm = ep.contents.d_name.decode()
+        items.append((pos, nm, ep.contents.d_ino, ep.contents.d_type))
+    names = [x[1] for x in items if x[1] not in (\".\", \"..\")]
+    assert len(names) == want_n and len(set(names)) == want_n, (path, len(names), want_n)
+    # Seek to EOF cookie -> immediate NULL
+    libc.seekdir(dp, eof_pos)
+    assert not libc.readdir64(dp)
+    # Seek to sampled cookies in reverse order and verify suffix matches
+    step = max(1, len(items) // 17)
+    for idx in range(len(items) - 1, -1, -step):
+        libc.seekdir(dp, items[idx][0])
+        got = []
+        while True:
+            ep = libc.readdir64(dp)
+            if not ep:
+                break
+            got.append((ep.contents.d_name.decode(), ep.contents.d_ino))
+        exp = [(x[1], x[2]) for x in items[idx:]]
+        assert got == exp, (path, idx, len(got), len(exp))
+    libc.rewinddir(dp)
+    got_rew = []
+    while True:
+        ep = libc.readdir64(dp)
+        if not ep:
+            break
+        got_rew.append(ep.contents.d_name.decode())
+    assert got_rew == [x[1] for x in items]
+    libc.closedir(dp)
+
+    # Small 256-byte getdents64 buffer (SYS_getdents64 = 217 on x86_64)
+    SYS_getdents64 = 217
+    libc.syscall.restype = ctypes.c_long
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    buf = ctypes.create_string_buffer(256)
+    small_names = []
+    while True:
+        n = libc.syscall(ctypes.c_long(SYS_getdents64), ctypes.c_int(fd), buf, ctypes.c_size_t(256))
+        assert n >= 0, os.strerror(ctypes.get_errno())
+        if n == 0:
+            break
+        off = 0
+        while off < n:
+            reclen = int.from_bytes(buf.raw[off + 16:off + 18], \"little\")
+            raw_nm = buf.raw[off + 19:off + reclen].split(b\"\\x00\", 1)[0].decode()
+            if raw_nm not in (\".\", \"..\"):
+                small_names.append(raw_nm)
+            off += reclen
+    os.close(fd)
+    assert sorted(small_names) == sorted(names), (path, len(small_names), len(names))
+
+check_seekdir(f\"{base}/empty\", 0)
+check_seekdir(f\"{base}/inl\", 12)
+check_seekdir(f\"{base}/med\", 240)
+check_seekdir(f\"{base}/big\", 2500)
+
+t0 = time.perf_counter()
+for _ in range(20000):
+    with os.scandir(f\"{base}/inl\") as it:
+        for _e in it:
+            pass
+dt = time.perf_counter() - t0
+print(f\"scandir_20k={dt:.4f}s ({dt * 1e6 / 20000:.2f} us/call)\")
+'" | tee "$LOGS/cluster.dircache"
+	# Cross-node coherence: warm dircache on every node, then mutate from each node in turn
+	# (create, mkdir, symlink, link, rename, unlink, rmdir, cross-dir rename) and assert
+	# immediate exact listdir visibility on all 3 nodes.
+	for v in "${VMS[@]}"; do
+		[ "$(vm "$v" "ls -1 $m/dctest/inl | wc -l")" = 12 ]
+		[ "$(vm "$v" "ls -1 $m/dctest/med | wc -l")" = 240 ]
+	done
+	for r in 1 2 3; do
+		local wv=${VMS[$((r - 1))]}
+		vm "$wv" "set -e
+			touch $m/dctest/inl/new_$r
+			mkdir $m/dctest/inl/dir_$r
+			ln -s new_$r $m/dctest/inl/sym_$r
+			ln $m/dctest/inl/new_$r $m/dctest/inl/hard_$r
+			mv $m/dctest/inl/f_0$r $m/dctest/inl/moved_$r"
+		[ "$(same ls $m/dctest/inl | wc -l)" -eq 16 ]
+		# Let RO readers re-warm dircache across all nodes after TESS_DIR_QUIET
+		sleep 0.2
+		for v in "${VMS[@]}"; do
+			vm "$v" "ls -1 $m/dctest/inl >/dev/null && ls -1 $m/dctest/inl >/dev/null"
+		done
+		vm "${VMS[$((r % ${#VMS[@]}))]}" "set -e
+			rm $m/dctest/inl/sym_$r $m/dctest/inl/hard_$r
+			rmdir $m/dctest/inl/dir_$r
+			mv $m/dctest/inl/moved_$r $m/dctest/med/from_inl_$r"
+		[ "$(same ls $m/dctest/inl | wc -l)" -eq 12 ]
+		[ "$(same ls $m/dctest/med | wc -l)" -eq $((240 + r)) ]
+	done
+	for v in "${VMS[@]}"; do
+		if vm "$v" "dmesg | grep -E 'Voluntary context switch within RCU|suspicious RCU usage|refcount_t'"; then
+			log "FAIL: RCU/refcount warning on $v"
+			return 1
+		fi
+	done
+	vm "${VMS[0]}" "rm -rf $m/dctest"
 	for v in "${VMS[@]}"; do
 		vm "$v" "df $m; umount $m"
 	done
