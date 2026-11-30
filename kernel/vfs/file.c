@@ -2858,8 +2858,10 @@ static ssize_t tess_write_space(struct inode *inode, loff_t pos, size_t len)
 		if (err)
 			break;
 		err = TESS_RUN(s, tess_fs_alloc_range(s->fs, inode->i_ino, b, n));
-		if (!err)
+		if (!err) {
 			tess_statcache_invalidate(inode);
+			tess_extcache_invalidate(inode);
+		}
 		tess_meta_end(s);
 		if (err == -ENOSPC && n > 1) {
 			/* Block by block for the part that fits. */
@@ -3387,6 +3389,7 @@ static int tess_shift_run(struct tess_sb *s, u64 ino)
 			break;
 		err = TESS_RUN(s, tess_fs_shift_step(s->fs, ino, TESS_RANGE_CHUNK,
 						     &done));
+		tess_obj_gone_ino(s, ino);
 		tess_meta_end(s);
 		cond_resched();
 	}
@@ -3431,8 +3434,10 @@ static int tess_shift_range(struct inode *inode, int mode, loff_t off,
 	err = TESS_RUN(s, tess_fs_shift_begin(s->fs, inode->i_ino, collapse,
 					      off / bs, len / bs));
 	tess_meta_end(s);
+	tess_extcache_invalidate(inode);
 	if (!err)
 		err = tess_shift_run(s, inode->i_ino);
+	tess_extcache_invalidate(inode);
 	if (err)
 		return err;
 	nsize = collapse ? size - len : size + len;
@@ -3581,6 +3586,7 @@ static long tess_fallocate(struct file *file, int mode, loff_t off,
 			err = TESS_RUN(s, tess_fs_alloc_range(s->fs, inode->i_ino,
 							      b, n));
 			tess_meta_end(s);
+			tess_extcache_invalidate(inode);
 		}
 		if (!err && !(mode & FALLOC_FL_KEEP_SIZE) &&
 		    end > i_size_read(inode))
@@ -3588,6 +3594,7 @@ static long tess_fallocate(struct file *file, int mode, loff_t off,
 	}
 unlock:
 	tess_statcache_invalidate(inode);
+	tess_extcache_invalidate(inode);
 	filemap_invalidate_unlock(mapping);
 	mark_inode_dirty(inode);
 out:
@@ -4011,6 +4018,7 @@ static int tess_move_compact_inline(struct tess_sb *s, struct inode *inode,
 	tess_meta_end(s);
 	if (!err && did) {
 		tess_statcache_invalidate(inode);
+		tess_extcache_invalidate(inode);
 		invalidate_inode_pages2(inode->i_mapping);
 		*moved += 1;
 		*done = true;
@@ -4117,6 +4125,7 @@ int tess_move(struct inode *inode, u32 kind, u32 arg, u64 *moved)
 								      TESS_JOB_RESTRIPE : kind,
 							      arg, v, n));
 					tess_meta_end(s);
+					tess_extcache_invalidate(inode);
 				}
 			}
 			if (!err)
@@ -4138,6 +4147,7 @@ int tess_move(struct inode *inode, u32 kind, u32 arg, u64 *moved)
 							      inode->i_ino,
 							      kind, arg, v, 0));
 			tess_meta_end(s);
+			tess_extcache_invalidate(inode);
 		}
 	}
 done:

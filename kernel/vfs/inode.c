@@ -1399,6 +1399,7 @@ static int tess_trim(struct tess_sb *s, u64 ino, u64 from)
 	while (!err && !done) {
 		err = TESS_RUN(s, tess_fs_trim(s->fs, ino, from,
 					       TESS_TRIM_BUDGET, &done));
+		tess_obj_gone_ino(s, ino);
 		if (!err && !done) {
 			tess_meta_end(s);
 			cond_resched();
@@ -1493,6 +1494,7 @@ static int tess_setattr(struct mnt_idmap *idmap, struct dentry *d,
 	if (err)
 		goto out;
 	if (range) {
+		tess_extcache_invalidate(inode);
 		truncate_setsize(inode, ia->ia_size);
 		inode_set_mtime_to_ts(inode, ts64(a.mtime));
 	}
