@@ -345,7 +345,10 @@ int tess_nsd_call_async(struct tess_call *c, u32 server, const u8 nsd_id[16],
 						 nsd_id, off, c, (u32)len, crc);
 		if (!err)
 			return 0;
-		call_del(c);
+		/* If conn_kill() already removed and failed `c`, its completion
+		 * callback has taken ownership: do not touch `c` or retry here. */
+		if (!call_del(c))
+			return 0;
 		c->fast_conn = 0;
 		if (err != -EAGAIN)
 			return err;

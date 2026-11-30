@@ -133,8 +133,17 @@ static bool conn_kill(struct tess_conn *c)
 		killed = true;
 	}
 	spin_unlock(&tm.conns_lock);
-	if (killed)
+	if (killed) {
+		/*
+		 * Barrier with fast-path senders (`tess_tcp_send_fast_nsd_req`):
+		 * every caller that saw `!c->dead` already ran `call_add()`, so
+		 * failing `c->id` here catches every fast-path NSD call on `c`.
+		 */
+		mutex_lock(&c->tx_proto_lock);
+		mutex_unlock(&c->tx_proto_lock);
+		tess_call_fail_conn(c->id);
 		conn_put(c);
+	}
 	return killed;
 }
 
@@ -216,7 +225,6 @@ static void conn_unhook(struct tess_conn *c)
 /* The connection broke: tell the core unless we closed it ourselves. */
 static void conn_failed(struct tess_conn *c)
 {
-	tess_call_fail_conn(c->id);
 	tess_ctl_lock();
 	if (conn_kill(c)) {
 		tess_node_closed(tm.node, c->id, ktime_get_ns());
@@ -1301,6 +1309,7 @@ void tess_tcp_cancel_call(struct tess_call *call)
 				tess_node_closed(tm.node, found->id,
 						 ktime_get_ns());
 				tess_run_actions();
+				tess_view_refresh();
 			}
 			conn_put(found);
 		}
@@ -1312,7 +1321,8 @@ void tess_tcp_close(u64 id)
 	struct tess_conn *c = conn_find_get(id);
 
 	if (c) {
-		conn_kill(c);
+		if (conn_kill(c))
+			tess_view_refresh();
 		conn_put(c);
 	}
 }
@@ -1335,6 +1345,9 @@ void tess_tcp_close_all(void)
 			spin_unlock(&tm.conns_lock);
 			if (!c)
 				break;
+			mutex_lock(&c->tx_proto_lock);
+			mutex_unlock(&c->tx_proto_lock);
+			tess_call_fail_conn(c->id);
 			conn_put(c);
 		}
 	}
