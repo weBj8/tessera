@@ -42,6 +42,8 @@ void tess_inode_set_attr(struct inode *inode, const struct tess_attr *a)
 	struct timespec64 ct = ts64(a->ctime);
 
 	tess_statcache_invalidate(inode);
+	if (a->blocks != inode->i_blocks || a->size != (u64)i_size_read(inode))
+		tess_extcache_invalidate(inode);
 	inode->i_mode = a->mode;
 	set_nlink(inode, a->nlink);
 	i_uid_write(inode, a->uid);
@@ -234,6 +236,7 @@ void tess_iupdate(struct super_block *sb, const struct tess_attr *a,
 
 	if (inode) {
 		tess_inode_set_attr(inode, a);
+		tess_extcache_invalidate(inode);
 		if (!a->nlink)
 			tess_open_cache_drop(inode);
 		if (freed)
@@ -252,20 +255,39 @@ int tess_refresh(struct inode *inode)
 	struct tess_attr a;
 	u64 unit = 0;
 	u8 usable = 0;
-	int err;
+	int err = TESS_RO_MISS;
 
-	err = tess_meta_begin(s, TESS_MODE_RO);
-	if (err)
-		return err;
-	err = TESS_RUN_RD(s, tess_fs_getattr(s->fs, inode->i_ino, &a));
-	if (!err) {
-		usable = tess_fs_tok_stat_usable(s->fs, inode->i_ino, &unit);
-		if (usable & 1)
-			rec_base = tess_rec_base_gen(s, unit);
-		if (usable & 2)
-			rgen = tess_range_gen(s, inode->i_ino);
+	/* Shared-read (&Fs) fast path (§11.2): runs in parallel across CPUs. */
+	if (!READ_ONCE(s->expelled) &&
+	    !(READ_ONCE(s->withdrawn) && s->errors_shutdown)) {
+		unsigned int nofs = tess_rd_lock(s);
+
+		err = tess_fs_getattr_ro(s->fs, inode->i_ino, &a);
+		if (!err) {
+			usable = tess_tok_stat_usable_fast(s, inode->i_ino,
+							   &unit);
+			if (usable & 1)
+				rec_base = tess_rec_base_gen(s, unit);
+			if (usable & 2)
+				rgen = tess_range_gen(s, inode->i_ino);
+		}
+		tess_rd_unlock(s, nofs);
 	}
-	tess_meta_end(s);
+	if (err == TESS_RO_MISS) {
+		err = tess_meta_begin(s, TESS_MODE_RO);
+		if (err)
+			return err;
+		err = TESS_RUN_RD(s, tess_fs_getattr(s->fs, inode->i_ino, &a));
+		if (!err) {
+			usable = tess_tok_stat_usable_fast(s, inode->i_ino,
+							   &unit);
+			if (usable & 1)
+				rec_base = tess_rec_base_gen(s, unit);
+			if (usable & 2)
+				rgen = tess_range_gen(s, inode->i_ino);
+		}
+		tess_meta_end(s);
+	}
 	if (!err && a.generation != inode->i_generation)
 		err = -ESTALE;
 	if (!err) {
@@ -475,20 +497,41 @@ static struct dentry *tess_lookup(struct inode *dir, struct dentry *d,
 		if (err)
 			return err < 0 ? ERR_PTR(err) : res;
 	}
-	err = tess_meta_begin(s, TESS_MODE_RO);
-	if (err)
-		return ERR_PTR(err);
-	gen = tess_dentry_gen(dir);
-	err = TESS_RUN_RD(s, tess_fs_lookup(s->fs, dir->i_ino, d->d_name.name,
-					    d->d_name.len, &a));
-	if (!err) {
-		usable = tess_fs_tok_stat_usable(s->fs, a.ino, &unit);
-		if (usable & 1)
-			rec_base = tess_rec_base_gen(s, unit);
-		if (usable & 2)
-			rgen = tess_range_gen(s, a.ino);
+	/* Shared-read (&Fs) lookup fast path (§11.2). */
+	err = TESS_RO_MISS;
+	if (!READ_ONCE(s->expelled) &&
+	    !(READ_ONCE(s->withdrawn) && s->errors_shutdown)) {
+		unsigned int nofs = tess_rd_lock(s);
+
+		gen = tess_dentry_gen(dir);
+		err = tess_fs_lookup_ro(s->fs, dir->i_ino, d->d_name.name,
+					d->d_name.len, &a);
+		if (!err) {
+			usable = tess_tok_stat_usable_fast(s, a.ino, &unit);
+			if (usable & 1)
+				rec_base = tess_rec_base_gen(s, unit);
+			if (usable & 2)
+				rgen = tess_range_gen(s, a.ino);
+		}
+		tess_rd_unlock(s, nofs);
 	}
-	tess_meta_end(s);
+	if (err == TESS_RO_MISS) {
+		err = tess_meta_begin(s, TESS_MODE_RO);
+		if (err)
+			return ERR_PTR(err);
+		gen = tess_dentry_gen(dir);
+		err = TESS_RUN_RD(s, tess_fs_lookup(s->fs, dir->i_ino,
+						    d->d_name.name,
+						    d->d_name.len, &a));
+		if (!err) {
+			usable = tess_tok_stat_usable_fast(s, a.ino, &unit);
+			if (usable & 1)
+				rec_base = tess_rec_base_gen(s, unit);
+			if (usable & 2)
+				rgen = tess_range_gen(s, a.ino);
+		}
+		tess_meta_end(s);
+	}
 	if (!err) {
 		inode = tess_iget_stat(dir->i_sb, &a, unit, usable, rec_base,
 				       rgen);
@@ -970,14 +1013,16 @@ static void give_rec(struct tess_sb *s, struct inode *inode)
 	u64 unit;
 
 	tess_lock(s);
-	mutex_lock(&tm.lock);
+	tess_ctl_lock();
+	tess_tok_all_lock(s);
 	unit = tess_fs_tok_give_rec(s->fs, tm.node, inode->i_ino,
 				    !atomic_read(&s->tok_inflight));
+	tess_tok_all_unlock(s);
 	tess_unlock(s);
 	if (unit != U64_MAX)
 		tess_rec_gone_unit(s, unit);
 	tess_run_actions();
-	mutex_unlock(&tm.lock);
+	tess_ctl_unlock();
 	if (unit != U64_MAX)
 		tess_forget_acls(s, TESS_KEY_INOREC, unit);
 }
@@ -1733,9 +1778,7 @@ static int reap_one(struct tess_sb *s, const struct tess_reap *r)
 	if (r->blocks && !r->here && READ_ONCE(s->dir_ship)) {
 		u32 held, node = 0;
 
-		tess_lock(s);
-		held = tess_fs_tok_mode(s->fs, TESS_KEY_INOOBJ, r->ino);
-		tess_unlock(s);
+		held = tess_tok_mode_key(s, TESS_KEY_INOOBJ, r->ino);
 		/* Held by one other node (get_or_ship never names this
 		 * one): that node frees it; held by several, or by
 		 * nobody: taken here, freed here. */
@@ -1786,9 +1829,7 @@ static void reap_fetch_units(struct tess_sb *s, struct list_head *todo)
 		u64 unit = 0;
 		u32 held;
 
-		tess_lock(s);
-		held = tess_fs_rec_key(s->fs, r->ino, &unit);
-		tess_unlock(s);
+		held = tess_tok_rec_key(s, r->ino, &unit);
 		if (held >= TESS_MODE_XW || (have && unit == last))
 			continue;
 		last = unit;
@@ -1910,14 +1951,12 @@ int tess_reap_here(struct tess_sb *s, u64 ino, u32 gen)
 	 * (tess_flock_revoke), so its last close here frees it. Checked and
 	 * noted under the mount lock, which tess_file_release unpins under
 	 * before it looks for the note. */
-	tess_lock(s);
 	tess_drop_idle_open_ino(s, ino, true);
-	err = tess_fs_tok_pins(s->fs, TESS_KEY_OPEN, ino) > 0;
+	err = tess_tok_pins_key(s, TESS_KEY_OPEN, ino) > 0;
 	if (err && xa_err(xa_store(&s->open_wanted, ino, xa_mk_value(1),
 				   GFP_NOFS)))
 		pr_warn_ratelimited("tessera: no memory to note that inode %llu was unlinked elsewhere; it is freed at the next mount\n",
 				    ino);
-	tess_unlock(s);
 	if (err)
 		return 0;
 	err = reap_one(s, &r);
@@ -1957,13 +1996,17 @@ static u32 shed_now(struct tess_sb *s, u32 *wait)
 {
 	u32 went;
 
-	mutex_lock(&tm.lock);
+	tess_ctl_lock();
+	tess_tok_all_lock(s);
 	went = tess_fs_tok_shed(s->fs, tm.node, wait);
+	tess_tok_all_unlock(s);
 	tess_unlock(s);
-	if (went)
+	if (went) {
 		atomic_long_inc(&s->rec_all);
+		atomic_long_inc(&s->obj_all);
+	}
 	tess_run_actions();
-	mutex_unlock(&tm.lock);
+	tess_ctl_unlock();
 	return went;
 }
 
@@ -2043,7 +2086,7 @@ void tess_open_cache_drop(struct inode *inode)
 
 	if (!s || !READ_ONCE(ti->open_cached))
 		return;
-	tess_lock(s);
+	spin_lock(&s->open_cached_lock);
 	spin_lock(&ti->open_lock);
 	if (!atomic_read(&ti->opens) && ti->open_cached) {
 		ti->open_cached = false;
@@ -2052,22 +2095,20 @@ void tess_open_cache_drop(struct inode *inode)
 		drop = true;
 	}
 	spin_unlock(&ti->open_lock);
-	if (drop) {
-		tess_fs_tok_unpin(s->fs, TESS_KEY_OPEN, inode->i_ino);
-		atomic_long_inc(&s->tok_ev);
-		wake_up(&s->tok_wq);
-	}
-	tess_unlock(s);
+	spin_unlock(&s->open_cached_lock);
+	if (drop)
+		tess_tok_unpin_key(s, TESS_KEY_OPEN, inode->i_ino);
 }
 
 bool tess_drop_idle_open_ino(struct tess_sb *s, u64 ino, bool mark_wanted)
 {
 	struct tess_inode *ti;
 	struct hlist_node *tmp;
-	bool dropped = false;
+	u32 unpins = 0;
 
 	if (!s || !s->sb)
 		return false;
+	spin_lock(&s->open_cached_lock);
 	hash_for_each_possible_safe(s->open_cached, ti, tmp, open_node, ino) {
 		if (ti->vfs.i_ino != ino)
 			continue;
@@ -2076,59 +2117,54 @@ bool tess_drop_idle_open_ino(struct tess_sb *s, u64 ino, bool mark_wanted)
 			ti->open_cached = false;
 			ti->open_wanted = false;
 			hash_del(&ti->open_node);
-			tess_fs_tok_unpin(s->fs, TESS_KEY_OPEN, ino);
-			atomic_long_inc(&s->tok_ev);
-			wake_up(&s->tok_wq);
-			dropped = true;
+			unpins++;
 		} else if (atomic_read(&ti->opens) > 0 && mark_wanted) {
 			WRITE_ONCE(ti->open_wanted, true);
 		}
 		spin_unlock(&ti->open_lock);
 	}
+	bool dropped = unpins > 0;
+
+	spin_unlock(&s->open_cached_lock);
+	while (unpins--)
+		tess_tok_unpin_key(s, TESS_KEY_OPEN, ino);
 	return dropped;
 }
 
 /*
- * Drop one inode's cached full-file Range(RO) pin (§11.2). Called with
- * tess_lock(s) held; if a buffered reader is currently inside read_iter,
- * drops tess_lock(s) to wait for it to drain (avoiding deadlock with
- * read_folio) and returns true with tess_lock(s) held again.
+ * Drop one inode's cached full-file Range(RO) pin (§11.2) without taking
+ * s->meta_rwsem: detaches under s->range_ro_lock, waits for active lockless
+ * readers to drain, then unpins Range(RO) on its local token bucket.
  */
-static bool range_ro_drop_ti_locked(struct tess_sb *s, struct tess_inode *ti)
+static void range_ro_drop_ti(struct tess_sb *s, struct tess_inode *ti)
 {
 	u64 ino = ti->vfs.i_ino;
-	struct inode *pin;
+	struct inode *pin = NULL;
+	bool unpin = false;
 
-	if (!ti->range_ro_cached)
-		return false;
+	spin_lock(&s->range_ro_lock);
+	if (!ti->range_ro_cached) {
+		spin_unlock(&s->range_ro_lock);
+		return;
+	}
 	WRITE_ONCE(ti->range_ro_draining, true);
 	smp_mb();
 	ti->range_ro_cached = false;
 	hash_del(&ti->range_ro_node);
 	if (atomic_dec_and_test(&ti->range_ro_refs)) {
-		tess_fs_tok_unpin_range(s->fs, ino, TESS_MODE_RO, 0, U64_MAX);
-		WRITE_ONCE(ti->range_ro_draining, false);
-		wake_up_all(&s->ro_read_wq);
-		atomic_long_inc(&s->tok_ev);
-		wake_up(&s->tok_wq);
-		return false;
+		unpin = true;
+	} else {
+		pin = igrab(&ti->vfs);
 	}
-	/* An active buffered reader holds struct file -> inode ref >= 1. */
-	pin = igrab(&ti->vfs);
-	tess_unlock(s);
-	wait_event(s->ro_read_wq, atomic_read(&ti->range_ro_refs) == 0);
-	tess_lock(s);
-	tess_fs_tok_unpin_range(s->fs, ino, TESS_MODE_RO, 0, U64_MAX);
+	spin_unlock(&s->range_ro_lock);
+
+	if (!unpin)
+		wait_event(s->ro_read_wq, atomic_read(&ti->range_ro_refs) == 0);
+	tess_tok_unpin_range_key(s, ino, TESS_MODE_RO, 0, U64_MAX);
 	WRITE_ONCE(ti->range_ro_draining, false);
 	wake_up_all(&s->ro_read_wq);
-	atomic_long_inc(&s->tok_ev);
-	wake_up(&s->tok_wq);
-	if (pin) {
-		tess_unlock(s);
+	if (pin)
 		iput(pin);
-		tess_lock(s);
-	}
-	return true;
 }
 
 void tess_range_ro_drop_inode(struct inode *inode)
@@ -2138,30 +2174,218 @@ void tess_range_ro_drop_inode(struct inode *inode)
 
 	if (!s || !READ_ONCE(ti->range_ro_cached))
 		return;
-	tess_lock(s);
-	range_ro_drop_ti_locked(s, ti);
-	tess_unlock(s);
+	range_ro_drop_ti(s, ti);
 }
 
-bool tess_range_ro_drop_ino_locked(struct tess_sb *s, u64 ino)
+void tess_range_ro_drop_ino(struct tess_sb *s, u64 ino)
 {
 	struct tess_inode *ti;
 	struct hlist_node *tmp;
-	bool dropped_lock = false;
 
-	if (!s || !s->sb || hash_empty(s->range_ro_cached))
+	if (!s || !s->sb)
+		return;
+	for (;;) {
+		struct inode *pin = NULL;
+		bool fast_unpin = false;
+		struct tess_inode *target = NULL;
+
+		spin_lock(&s->range_ro_lock);
+		hash_for_each_possible_safe(s->range_ro_cached, ti, tmp,
+					    range_ro_node, ino) {
+			if (ti->vfs.i_ino != ino || !ti->range_ro_cached)
+				continue;
+			WRITE_ONCE(ti->range_ro_draining, true);
+			smp_mb();
+			ti->range_ro_cached = false;
+			hash_del(&ti->range_ro_node);
+			target = ti;
+			if (atomic_dec_and_test(&ti->range_ro_refs))
+				fast_unpin = true;
+			else
+				pin = igrab(&ti->vfs);
+			break;
+		}
+		spin_unlock(&s->range_ro_lock);
+		if (!target)
+			return;
+		if (!fast_unpin)
+			wait_event(s->ro_read_wq,
+				   atomic_read(&target->range_ro_refs) == 0);
+		tess_tok_unpin_range_key(s, ino, TESS_MODE_RO, 0, U64_MAX);
+		WRITE_ONCE(target->range_ro_draining, false);
+		wake_up_all(&s->ro_read_wq);
+		if (pin)
+			iput(pin);
+	}
+}
+
+/* ---- Per-inode Extent Cache (§11.2) ------------------------------------ */
+
+void tess_extcache_free(struct inode *inode)
+{
+	struct tess_inode *ti = TESS_I(inode);
+
+	kvfree(ti->exts);
+	ti->exts = NULL;
+	ti->n_exts = 0;
+	ti->cap_exts = 0;
+	ti->ext_gen = 0;
+}
+
+bool tess_extcache_lookup(struct inode *inode, u64 blk, struct tess_loc *out)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	struct tess_inode *ti = TESS_I(inode);
+	unsigned long gen;
+	u32 lo, hi;
+	bool hit = false;
+
+	if (!s || tess_is_snap_ino(inode->i_ino) ||
+	    READ_ONCE(s->expelled) || READ_ONCE(s->withdrawn))
 		return false;
-again:
-	hash_for_each_possible_safe(s->range_ro_cached, ti, tmp, range_ro_node,
-				    ino) {
-		if (ti->vfs.i_ino != ino)
-			continue;
-		if (range_ro_drop_ti_locked(s, ti)) {
-			dropped_lock = true;
-			goto again;
+	if (!READ_ONCE(ti->ext_gen))
+		return false;
+	down_read(&ti->ext_rwsem);
+	gen = tess_inode_ext_gen(inode);
+	if (!ti->n_exts || ti->ext_gen != gen)
+		goto out;
+	lo = 0;
+	hi = ti->n_exts;
+	while (lo < hi) {
+		u32 mid = lo + ((hi - lo) >> 1);
+		const struct tess_ext_run *r = &ti->exts[mid];
+
+		if (blk < r->logical) {
+			hi = mid;
+		} else if (blk >= r->logical + r->count) {
+			lo = mid + 1;
+		} else {
+			u64 delta = (blk - r->logical) * s->block_size;
+
+			memset(out, 0, sizeof(*out));
+			out->disk = r->disk;
+			out->len = r->len;
+			out->off = r->disk ? r->off + delta : 0;
+			out->ino = inode->i_ino;
+			out->logical = blk;
+			if (r->disk) {
+				int k;
+
+				for (k = 0; k < 2; k++) {
+					out->alt[k].disk = r->alt[k].disk;
+					out->alt[k].off = r->alt[k].disk ?
+						r->alt[k].off + delta : 0;
+				}
+			}
+			hit = true;
+			break;
 		}
 	}
-	return dropped_lock;
+out:
+	up_read(&ti->ext_rwsem);
+	return hit;
+}
+
+static bool ext_can_merge_after(const struct tess_ext_run *r, u64 blk,
+				const struct tess_loc *loc, u64 bs)
+{
+	u64 delta;
+
+	if (r->logical + r->count != blk)
+		return false;
+	if (r->disk != loc->disk)
+		return false;
+	if (r->disk == 0)
+		return true;
+	if (r->len != bs || loc->len != bs)
+		return false;
+	delta = (u64)r->count * bs;
+	if (r->off + delta != loc->off)
+		return false;
+	if (r->alt[0].disk != loc->alt[0].disk ||
+	    r->alt[1].disk != loc->alt[1].disk)
+		return false;
+	if (r->alt[0].disk && r->alt[0].off + delta != loc->alt[0].off)
+		return false;
+	if (r->alt[1].disk && r->alt[1].off + delta != loc->alt[1].off)
+		return false;
+	return r->count < U32_MAX;
+}
+
+void tess_extcache_insert(struct inode *inode, u64 blk,
+			  const struct tess_loc *loc, unsigned long gen)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	struct tess_inode *ti = TESS_I(inode);
+	u64 bs = s->block_size;
+	u32 lo, hi;
+
+	if (!gen || tess_is_snap_ino(inode->i_ino) ||
+	    READ_ONCE(s->expelled) || READ_ONCE(s->withdrawn))
+		return;
+	if (gen != tess_inode_ext_gen(inode))
+		return;
+	down_write(&ti->ext_rwsem);
+	if (gen != tess_inode_ext_gen(inode))
+		goto out;
+	if (ti->ext_gen != gen) {
+		ti->n_exts = 0;
+		ti->ext_gen = gen;
+	}
+	lo = 0;
+	hi = ti->n_exts;
+	while (lo < hi) {
+		u32 mid = lo + ((hi - lo) >> 1);
+		const struct tess_ext_run *r = &ti->exts[mid];
+
+		if (blk < r->logical)
+			hi = mid;
+		else if (blk >= r->logical + r->count)
+			lo = mid + 1;
+		else
+			goto out;	/* already cached */
+	}
+	/* Coalesce with preceding run if contiguous. */
+	if (lo > 0 && ext_can_merge_after(&ti->exts[lo - 1], blk, loc, bs)) {
+		ti->exts[lo - 1].count++;
+		goto out;
+	}
+	if (ti->n_exts >= TESS_EXT_CACHE_MAX) {
+		/* Simple bounded eviction: drop oldest half to stay O(1) amortized. */
+		u32 drop = ti->n_exts / 2;
+
+		memmove(ti->exts, ti->exts + drop,
+			(ti->n_exts - drop) * sizeof(*ti->exts));
+		ti->n_exts -= drop;
+		lo = lo > drop ? lo - drop : 0;
+	}
+	if (ti->n_exts == ti->cap_exts) {
+		u32 ncap = ti->cap_exts ? min_t(u32, ti->cap_exts * 2,
+						TESS_EXT_CACHE_MAX) : 16;
+		struct tess_ext_run *ne = kvcalloc(ncap, sizeof(*ne),
+						   GFP_NOFS | __GFP_NOWARN);
+		if (!ne)
+			goto out;
+		if (ti->n_exts)
+			memcpy(ne, ti->exts, ti->n_exts * sizeof(*ne));
+		kvfree(ti->exts);
+		ti->exts = ne;
+		ti->cap_exts = ncap;
+	}
+	if (lo < ti->n_exts)
+		memmove(&ti->exts[lo + 1], &ti->exts[lo],
+			(ti->n_exts - lo) * sizeof(*ti->exts));
+	ti->exts[lo] = (struct tess_ext_run){
+		.logical = blk,
+		.count = 1,
+		.len = loc->len,
+		.disk = loc->disk,
+		.off = loc->disk ? loc->off : 0,
+		.alt = { loc->alt[0], loc->alt[1] },
+	};
+	ti->n_exts++;
+out:
+	up_write(&ti->ext_rwsem);
 }
 
 void tess_evict_inode(struct inode *inode)
@@ -2171,6 +2395,7 @@ void tess_evict_inode(struct inode *inode)
 	truncate_inode_pages_final(&inode->i_data);
 	clear_inode(inode);
 	tess_dircache_drop(inode);
+	tess_extcache_free(inode);
 	if (s) {
 		tess_range_ro_drop_inode(inode);
 		tess_open_cache_drop(inode);
@@ -2188,13 +2413,8 @@ void tess_evict_inode(struct inode *inode)
 /* Whether a file of this node has `ino` open (pins its Open token). */
 static bool tess_inode_open_here(struct tess_sb *s, u64 ino)
 {
-	bool open;
-
-	tess_lock(s);
 	tess_drop_idle_open_ino(s, ino, false);
-	open = tess_fs_tok_pins(s->fs, TESS_KEY_OPEN, ino) > 0;
-	tess_unlock(s);
-	return open;
+	return tess_tok_pins_key(s, TESS_KEY_OPEN, ino) > 0;
 }
 
 /*
@@ -2368,15 +2588,13 @@ static void dc_build_install(struct inode *dir, struct tess_dc_build *b)
 		memcpy(dc->ents, b->ents, b->n_ents * sizeof(b->ents[0]));
 		memcpy((char *)dc + hdr_ents, b->names, b->names_len);
 	}
-	tess_lock(s);
 	ok = !READ_ONCE(s->expelled) && !READ_ONCE(s->withdrawn) &&
 	     tess_dircache_gen(dir) == b->gen &&
-	     tess_fs_tok_mode(s->fs, TESS_KEY_INOOBJ, dir->i_ino) >=
+	     tess_tok_mode_key(s, TESS_KEY_INOOBJ, dir->i_ino) >=
 		     TESS_MODE_RO;
 	if (ok)
 		old = unrcu_pointer(xchg(&TESS_I(dir)->dircache,
 					 RCU_INITIALIZER(dc)));
-	tess_unlock(s);
 	if (ok)
 		tess_dircache_put(old);
 	else
@@ -2475,8 +2693,8 @@ static int tess_readdir(struct file *file, struct dir_context *ctx)
 			unsigned long cur_gen = tess_dircache_gen(dir);
 
 			if (READ_ONCE(s->withdrawn) || READ_ONCE(s->expelled) ||
-			    tess_fs_tok_mode(s->fs, TESS_KEY_INOOBJ,
-					     dir->i_ino) < TESS_MODE_RO) {
+			    tess_tok_mode_key(s, TESS_KEY_INOOBJ,
+					      dir->i_ino) < TESS_MODE_RO) {
 				dc_build_free(&b);
 			} else if (!b.gen_set) {
 				b.gen = cur_gen;

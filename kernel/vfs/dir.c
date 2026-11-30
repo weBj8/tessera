@@ -234,9 +234,7 @@ static u32 dir_route(struct tess_sb *s, u64 dir, u32 mode)
 	if (!ds || !READ_ONCE(s->dir_ship) || tess_is_snap_ino(dir) ||
 	    tess_is_snapdir_ino(dir) || READ_ONCE(s->expelled))
 		return 0;
-	tess_lock(s);
-	cur = tess_fs_tok_mode(s->fs, TESS_KEY_INOOBJ, dir);
-	tess_unlock(s);
+	cur = tess_tok_mode_key(s, TESS_KEY_INOOBJ, dir);
 	if (cur < mode) {
 		mutex_lock(&ds->lock);
 		m = dirm_get(ds, dir);
@@ -665,10 +663,10 @@ struct tess_dir_work {
 
 static void dir_reply(u32 from, u64 xid, const struct tess_dir_reply *r)
 {
-	mutex_lock(&tm.lock);
+	tess_ctl_lock();
 	tess_node_dir_reply(tm.node, from, xid, r);
 	tess_run_actions();
-	mutex_unlock(&tm.lock);
+	tess_ctl_unlock();
 }
 
 static struct qstr dir_name(const u8 *name, u32 len)
@@ -824,14 +822,14 @@ static void serve_free(struct tess_sb *s, const struct tess_attr *a)
 
 	if (a->nlink)
 		return;
-	tess_lock(s);
 	tess_drop_idle_open_ino(s, a->ino, false);
-	open = tess_fs_tok_pins(s->fs, TESS_KEY_OPEN, a->ino) > 0;
-	if (!open)
+	open = tess_tok_pins_key(s, TESS_KEY_OPEN, a->ino) > 0;
+	if (!open) {
+		tess_lock(s);
 		tess_fs_give_back(s->fs, a->ino);
-	tess_unlock(s);
-	if (!open)
+		tess_unlock(s);
 		tess_iupdate(s->sb, a, true);
+	}
 }
 
 static int serve_remove(struct tess_sb *s, const struct tess_dirop *op,
@@ -1037,9 +1035,7 @@ static void serve(struct tess_sb *s, u32 from, const struct tess_dirop *op,
 		r->err = tess_fset_check_local(s, op->dir, op->uid != 0);
 		return;
 	}
-	tess_lock(s);
-	held = tess_fs_tok_mode(s->fs, TESS_KEY_INOOBJ, op->dir);
-	tess_unlock(s);
+	held = tess_tok_mode_key(s, TESS_KEY_INOOBJ, op->dir);
 	if (held == TESS_MODE_NL) {
 		r->flags = TESS_DIRR_NOT_METANODE;
 		return;
@@ -1205,9 +1201,7 @@ static void serve_file(struct tess_sb *s, const struct tess_dirop *op,
 	u32 held, i;
 	int err;
 
-	tess_lock(s);
-	held = tess_fs_tok_mode(s->fs, TESS_KEY_INOOBJ, op->dir);
-	tess_unlock(s);
+	held = tess_tok_mode_key(s, TESS_KEY_INOOBJ, op->dir);
 	if (held != TESS_MODE_XW) {
 		r->flags = TESS_DIRR_NOT_METANODE;
 		return;
@@ -1224,7 +1218,7 @@ static void serve_file(struct tess_sb *s, const struct tess_dirop *op,
 		if (!err) {
 			u64 u = 0;
 
-			tess_fs_rec_key(s->fs, op->dir, &u);
+			tess_tok_rec_key(s, op->dir, &u);
 			tess_rec_gone_unit(s, u);
 		}
 		for (i = 0; !err && i < op->mode; i++)
@@ -1252,7 +1246,7 @@ static void serve_file(struct tess_sb *s, const struct tess_dirop *op,
 		if (!err) {
 			u64 u = 0;
 
-			tess_fs_rec_key(s->fs, op->dir, &u);
+			tess_tok_rec_key(s, op->dir, &u);
 			tess_rec_gone_unit(s, u);
 		}
 		commit = op->flags & TESS_DIRF_SYNC;
@@ -1283,14 +1277,14 @@ static void dirop_file(struct tess_sb *s, struct tess_dir_work *w)
 	}
 	if (!r.err)
 		serve_file(s, &w->op, &r, loc, unw, &cnt);
-	mutex_lock(&tm.lock);
+	tess_ctl_lock();
 	if (cnt && !r.err && !r.flags)
 		tess_node_dir_reply_locs(tm.node, w->from, w->xid, &r, loc,
 					 unw, cnt);
 	else
 		tess_node_dir_reply(tm.node, w->from, w->xid, &r);
 	tess_run_actions();
-	mutex_unlock(&tm.lock);
+	tess_ctl_unlock();
 	kfree(loc);
 	kfree(unw);
 }

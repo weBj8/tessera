@@ -312,31 +312,614 @@ pub const NOTHING_HELD: u64 = u64::MAX;
 /// Requests of others a [`Waiter`] turns away at most.
 const WAITER_BUDGET: u32 = 64;
 
-/// Token server state for every file system (and partition subset, §9.7)
-/// served on this node.
-#[derive(Debug, Default)]
-pub struct TokServer {
+/// Shard index for file-system-wide and FSM-owned keys (`FsGlobal`,
+/// `AllocRegion`, `InoRegion`, `Quota`).
+pub const FSM_SHARD: usize = 64;
+/// Total intra-node token server shards: 64 HRW partitions + 1 FSM shard (§9.7).
+pub const NUM_TOK_SHARDS: usize = 65;
+
+/// Intra-node token server shard (`0..64` partition or `64` FSM) owning `k`.
+#[inline]
+pub fn shard_of_key(k: &TokenKey) -> usize {
+    match tess_proto::types::key_partition(k) {
+        Some(p) => (p as usize) & 63,
+        None => FSM_SHARD,
+    }
+}
+
+/// Whether `mask` covers shard `idx` (`0..64` partition or `64` FSM).
+#[inline]
+pub fn mask_has_shard(mask: PartMask, idx: usize) -> bool {
+    if idx < 64 {
+        (mask.parts >> idx) & 1 != 0
+    } else {
+        mask.fsm
+    }
+}
+
+/// Single-shard mask for shard `idx`.
+#[inline]
+pub fn shard_mask(idx: usize) -> PartMask {
+    if idx < 64 {
+        PartMask {
+            parts: 1u64 << idx,
+            fsm: false,
+        }
+    } else {
+        PartMask {
+            parts: 0,
+            fsm: true,
+        }
+    }
+}
+
+/// Per-shard rebuild state (§15.2).
+#[derive(Debug, Default, Clone)]
+pub struct ShardRebuild {
+    pub min_seq: u64,
+    pub pending: alloc::collections::BTreeSet<NodeId>,
+    pub blind: alloc::collections::BTreeSet<NodeId>,
+}
+
+/// One independent token server shard (`0..64` partition or `64` FSM, §9.7).
+/// In the kernel module each shard is owned by its own per-shard mutex so
+/// concurrent acquires, relinquishes and POSIX locks on different partitions
+/// run in parallel across cores without sharing a node-wide lock.
+#[derive(Debug)]
+pub struct TokShard {
+    pub id: u8,
     fss: BTreeMap<[u8; 16], BTreeMap<TokenKey, KeyState>>,
-    /// Subset of partitions + FSM keys served here per file system; absent
-    /// means `PartMask::ALL` (standalone unit tests).
-    served: BTreeMap<[u8; 16], PartMask>,
-    /// Last grant seq per file system: one counter for all keys served here,
-    /// anchored at `(epoch << 40)` on role updates (§9.3) so a key's seqs
-    /// keep growing across empty states and partition moves; clients rely on
-    /// that ([`TokClient::granted`]).
+    /// Whether this shard serves `fs`; absent means served (standalone tests).
+    served: BTreeMap<[u8; 16], bool>,
+    /// Epoch-anchored monotonic grant sequence counter per file system (§9.3).
     seqs: BTreeMap<[u8; 16], u64>,
-    /// Failed or withdrawn nodes per file system whose journal is being
-    /// recovered: their tokens stay, and conflicting requests are denied with
-    /// `Recovering` until [`TokServer::recovered`] (§15.1 step 1).
+    /// Failed or withdrawn nodes whose journal is being recovered (§15.1).
     recovering: BTreeMap<[u8; 16], alloc::collections::BTreeSet<NodeId>>,
-    /// File systems whose newly gained partitions are being rebuilt (§15.2):
-    /// `mask` names the rebuilding partitions (already-held partitions keep
-    /// serving without pause), `pending` members that still have to report,
-    /// and `blind` failed nodes whose journals are not replayed yet.
-    rebuilding: BTreeMap<[u8; 16], Rebuild>,
-    /// Per-partition and FSM minimum membership epoch accepted by `acquire_from`
-    /// (`(64 partition epochs, fsm epoch)`), set when a partition is gained.
-    part_epochs: BTreeMap<[u8; 16], (Vec<u64>, u64)>,
+    /// Active rebuild for this shard (§15.2).
+    rebuilding: BTreeMap<[u8; 16], ShardRebuild>,
+    /// Minimum membership epoch accepted by `acquire_from` for this shard.
+    part_epoch: BTreeMap<[u8; 16], u64>,
+    /// Partition-local POSIX byte-range lock tables (§11.9).
+    plocks: BTreeMap<[u8; 16], crate::plock::PlockTable>,
+}
+
+impl TokShard {
+    pub fn new(id: u8) -> Self {
+        Self {
+            id,
+            fss: BTreeMap::new(),
+            served: BTreeMap::new(),
+            seqs: BTreeMap::new(),
+            recovering: BTreeMap::new(),
+            rebuilding: BTreeMap::new(),
+            part_epoch: BTreeMap::new(),
+            plocks: BTreeMap::new(),
+        }
+    }
+
+    pub fn is_served(&self, fs: &[u8; 16]) -> bool {
+        self.served.get(fs).copied().unwrap_or(true)
+    }
+
+    pub fn plock_table(&mut self, fs: [u8; 16]) -> &mut crate::plock::PlockTable {
+        self.plocks.entry(fs).or_default()
+    }
+
+    pub fn plock_table_ref(&self, fs: &[u8; 16]) -> Option<&crate::plock::PlockTable> {
+        self.plocks.get(fs)
+    }
+
+    pub fn begin_rebuild(&mut self, fs: [u8; 16], members: &[NodeId]) {
+        self.fss.remove(&fs);
+        self.recovering.remove(&fs);
+        self.part_epoch.remove(&fs);
+        self.plocks.remove(&fs);
+        self.served.insert(fs, true);
+        let mut pending = alloc::collections::BTreeSet::new();
+        for &m in members {
+            pending.insert(m);
+        }
+        self.rebuilding.insert(
+            fs,
+            ShardRebuild {
+                min_seq: 0,
+                pending,
+                blind: alloc::collections::BTreeSet::new(),
+            },
+        );
+    }
+
+    /// Update whether this shard is served for `fs` at `epoch`; returns true
+    /// if the shard was newly gained and entered rebuild.
+    pub fn update_served(
+        &mut self,
+        fs: [u8; 16],
+        now_served: bool,
+        epoch: u64,
+        members: &[NodeId],
+    ) -> bool {
+        let was_served = self.served.get(&fs).copied().unwrap_or(false);
+        if !now_served {
+            self.fss.remove(&fs);
+            self.part_epoch.remove(&fs);
+            self.rebuilding.remove(&fs);
+            self.plocks.remove(&fs);
+            self.served.insert(fs, false);
+            return false;
+        }
+        self.served.insert(fs, true);
+        let floor = epoch_seq_floor(epoch);
+        if floor > 0 {
+            let last = self.seqs.entry(fs).or_default();
+            if *last < floor {
+                *last = floor;
+            }
+        }
+        if !was_served {
+            if epoch > 0 {
+                self.part_epoch.insert(fs, epoch);
+            }
+            let rb = self.rebuilding.entry(fs).or_default();
+            rb.min_seq = rb.min_seq.max(floor);
+            for &m in members {
+                rb.pending.insert(m);
+            }
+            self.finish_rebuild(fs);
+            return true;
+        }
+        false
+    }
+
+    pub fn forget_fs(&mut self, fs: &[u8; 16]) {
+        self.fss.remove(fs);
+        self.served.remove(fs);
+        self.part_epoch.remove(fs);
+        self.recovering.remove(fs);
+        self.rebuilding.remove(fs);
+        self.plocks.remove(fs);
+    }
+
+    fn finish_rebuild(&mut self, fs: [u8; 16]) {
+        if self
+            .rebuilding
+            .get(&fs)
+            .is_some_and(|r| r.pending.is_empty() && r.blind.is_empty())
+        {
+            self.rebuilding.remove(&fs);
+        }
+    }
+
+    pub fn report_part(
+        &mut self,
+        fs: [u8; 16],
+        node: NodeId,
+        tokens: &[tess_proto::msg::HeldToken],
+    ) -> bool {
+        if !self
+            .rebuilding
+            .get(&fs)
+            .is_some_and(|rb| rb.pending.contains(&node))
+        {
+            return false;
+        }
+        if !self.is_served(&fs) {
+            return false;
+        }
+        let me = usize::from(self.id);
+        let keys = self.fss.entry(fs).or_default();
+        let last = self.seqs.entry(fs).or_default();
+        for t in tokens
+            .iter()
+            .filter(|t| supported(t.mode) && shard_of_key(&t.key) == me)
+        {
+            let st = keys.entry(t.key).or_default();
+            *last = (*last).max(t.seq);
+            if t.key.is_range() {
+                for r in &t.ranges {
+                    st.holders.push(Holder {
+                        node,
+                        mode: t.mode,
+                        seq: t.seq,
+                        range: *r,
+                    });
+                }
+                continue;
+            }
+            st.holders.retain(|h| h.node != node);
+            st.holders.push(Holder {
+                node,
+                mode: t.mode,
+                seq: t.seq,
+                range: Range64::FULL,
+            });
+        }
+        true
+    }
+
+    pub fn report_done(&mut self, fs: [u8; 16], node: NodeId) {
+        if let Some(rb) = self.rebuilding.get_mut(&fs) {
+            rb.pending.remove(&node);
+        }
+        self.finish_rebuild(fs);
+    }
+
+    pub fn rebuild_lost(&mut self, fs: &[u8; 16], node: NodeId) -> bool {
+        let Some(rb) = self.rebuilding.get_mut(fs) else {
+            return false;
+        };
+        if rb.pending.remove(&node) || !rb.blind.contains(&node) {
+            rb.blind.insert(node);
+            return true;
+        }
+        false
+    }
+
+    /// Handle one key request belonging to this shard (§9.3).
+    pub fn acquire_key(
+        &mut self,
+        fs: [u8; 16],
+        from: NodeId,
+        a: &TokAcquire,
+        idx: usize,
+        r: &TokReq,
+        repliers: Option<&[NodeId]>,
+    ) -> TokResult {
+        if !self.is_served(&fs) {
+            return TokResult::Denied {
+                key: r.key,
+                err: tess_proto::msg::TokErr::StaleEpoch,
+            };
+        }
+        if let Some(&min_ep) = self.part_epoch.get(&fs)
+            && min_ep != 0
+            && a.epochs.mem != 0
+            && a.epochs.mem < min_ep
+        {
+            return TokResult::Denied {
+                key: r.key,
+                err: tess_proto::msg::TokErr::StaleEpoch,
+            };
+        }
+        if self.rebuilding.contains_key(&fs) {
+            return TokResult::Denied {
+                key: r.key,
+                err: tess_proto::msg::TokErr::Recovering,
+            };
+        }
+        let rec = self.recovering.get(&fs).cloned().unwrap_or_default();
+        let keys = self.fss.entry(fs).or_default();
+        let st = keys.entry(r.key).or_default();
+        if let Some(nodes) = repliers {
+            for (rep, n) in a.revoke_replies.iter().zip(nodes) {
+                if rep.key != r.key || *n == from || rec.contains(n) {
+                    continue;
+                }
+                let Some(i) = st.holders.iter().position(|h| h.node == *n) else {
+                    continue;
+                };
+                let hseq = st.holders.get(i).map_or(0, |h| h.seq);
+                if hseq != rep.seq && hseq > rep.ticket {
+                    continue;
+                }
+                if r.key.is_range() {
+                    let mut segs = st.segs_of(*n);
+                    let mut seq = hseq;
+                    if rep.seq != NOTHING_HELD && rep.seq != 0 && rep.kept_mode != Mode::Nl {
+                        seq = rep.seq;
+                    }
+                    lower_range(&mut segs, r.desired, rep.kept_mode);
+                    st.set_segs(*n, &segs, seq);
+                } else if rep.kept_mode == Mode::Nl {
+                    st.holders.remove(i);
+                } else if let Some(h) = st.holders.get_mut(i) {
+                    h.mode = rep.kept_mode;
+                    if rep.seq != NOTHING_HELD && rep.seq != 0 {
+                        h.seq = rep.seq;
+                    }
+                }
+            }
+        } else {
+            let mut asked: Vec<(NodeId, u64)> = Vec::new();
+            for h in &st.holders {
+                if h.node != from
+                    && !rec.contains(&h.node)
+                    && overlaps(h.range, r.required)
+                    && !compatible(h.mode, r.mode)
+                    && !asked.iter().any(|(n, _)| *n == h.node)
+                {
+                    asked.push((h.node, h.seq));
+                }
+            }
+            for rep in a.revoke_replies.iter().filter(|x| x.key == r.key) {
+                let node = match asked.iter().find(|(_, s)| *s == rep.seq) {
+                    Some((n, _)) => Some(*n),
+                    None => {
+                        let mut c = asked.iter().filter(|(_, s)| *s <= rep.ticket);
+                        match (c.next(), c.next()) {
+                            (Some((n, _)), None) => Some(*n),
+                            _ => None,
+                        }
+                    }
+                };
+                let Some(n) = node else { continue };
+                asked.retain(|(x, _)| *x != n);
+                let Some(i) = st.holders.iter().position(|h| h.node == n) else {
+                    continue;
+                };
+                if r.key.is_range() {
+                    let mut segs = st.segs_of(n);
+                    let mut seq = st.holders.get(i).map_or(0, |h| h.seq);
+                    if rep.seq != NOTHING_HELD && rep.seq != 0 && rep.kept_mode != Mode::Nl {
+                        seq = rep.seq;
+                    }
+                    lower_range(&mut segs, r.desired, rep.kept_mode);
+                    st.set_segs(n, &segs, seq);
+                } else if rep.kept_mode == Mode::Nl {
+                    st.holders.remove(i);
+                } else if let Some(h) = st.holders.get_mut(i) {
+                    h.mode = rep.kept_mode;
+                    if rep.seq != NOTHING_HELD && rep.seq != 0 {
+                        h.seq = rep.seq;
+                    }
+                }
+            }
+        }
+        if !supported(r.mode) {
+            return TokResult::Denied {
+                key: r.key,
+                err: tess_proto::msg::TokErr::NoMem,
+            };
+        }
+        let mut conflicting: Vec<NodeId> = Vec::new();
+        for h in &st.holders {
+            if h.node != from
+                && overlaps(h.range, r.required)
+                && !compatible(h.mode, r.mode)
+                && !conflicting.contains(&h.node)
+            {
+                conflicting.push(h.node);
+            }
+        }
+        let held_by_failed = |n: &NodeId| rec.contains(n);
+        if conflicting.iter().any(held_by_failed) || held_by_failed(&from) {
+            return TokResult::Denied {
+                key: r.key,
+                err: tess_proto::msg::TokErr::Recovering,
+            };
+        }
+        let holds = if r.key.is_range() {
+            covers_range(&st.segs_of(from), r.required, r.mode)
+        } else {
+            st.holders
+                .iter()
+                .any(|h| h.node == from && covers(h.mode, r.mode))
+        };
+        if let Some(w) = st.waiter.as_mut()
+            && w.node != from
+            && !compatible(w.mode, r.mode)
+            && !(holds && w.rounds <= 1)
+            && overlaps(w.range, r.required)
+        {
+            if w.budget > 0 {
+                w.budget -= 1;
+                return TokResult::Denied {
+                    key: r.key,
+                    err: tess_proto::msg::TokErr::Recovering,
+                };
+            }
+            st.waiter = None;
+        }
+        if conflicting.is_empty() {
+            if st.waiter.is_some_and(|w| w.node == from) {
+                st.waiter = None;
+            }
+            let last = self.seqs.entry(fs).or_default();
+            *last += 1;
+            let seq = *last;
+            if r.key.is_range() {
+                let (mut lo, mut hi) = (
+                    r.desired.start.min(r.required.start),
+                    r.desired.end.max(r.required.end),
+                );
+                for h in &st.holders {
+                    if h.node == from || compatible(h.mode, r.mode) {
+                        continue;
+                    }
+                    if h.range.end <= r.required.start {
+                        lo = lo.max(h.range.end);
+                    } else if h.range.start >= r.required.end {
+                        hi = hi.min(h.range.start);
+                    }
+                }
+                let range = Range64 { start: lo, end: hi };
+                let mut segs = st.segs_of(from);
+                grant_range(&mut segs, range, r.mode);
+                st.set_segs(from, &segs, seq);
+                return TokResult::Granted {
+                    key: r.key,
+                    mode: r.mode,
+                    range,
+                    seq,
+                    data: None,
+                };
+            }
+            let mode = match st.holders.iter().find(|h| h.node == from) {
+                Some(h) if covers(h.mode, r.mode) => h.mode,
+                _ => r.mode,
+            };
+            st.holders.retain(|h| h.node != from);
+            st.holders.push(Holder {
+                node: from,
+                mode,
+                seq,
+                range: Range64::FULL,
+            });
+            TokResult::Granted {
+                key: r.key,
+                mode,
+                range: Range64::FULL,
+                seq,
+                data: None,
+            }
+        } else {
+            let ticket = self.seqs.get(&fs).copied().unwrap_or(0);
+            let ships = a.flags & tess_proto::msg::acq_flags::SHIP != 0 && conflicting.len() == 1;
+            if let Some(w) = st.waiter.as_mut()
+                && w.node == from
+            {
+                w.rounds = w.rounds.saturating_add(1);
+            } else if idx == 0
+                && r.mode != Mode::Nl
+                && st.waiter.is_none()
+                && !r.key.is_held_by_users()
+                && !ships
+            {
+                st.waiter = Some(Waiter {
+                    node: from,
+                    mode: r.mode,
+                    budget: WAITER_BUDGET,
+                    range: r.desired,
+                    rounds: 1,
+                });
+            }
+            TokResult::Busy {
+                key: r.key,
+                holders: conflicting,
+                revoke_ticket: ticket,
+            }
+        }
+    }
+
+    /// Handle a single-shard `TokAcquire` (§9.3, §9.7): every key in `a` must
+    /// belong to this shard.
+    pub fn acquire_from(
+        &mut self,
+        fs: [u8; 16],
+        from: NodeId,
+        a: &TokAcquire,
+        repliers: Option<&[NodeId]>,
+    ) -> TokGrant {
+        let repliers = repliers.filter(|r| r.len() == a.revoke_replies.len());
+        let mut results = Vec::with_capacity(a.keys.len());
+        for (idx, r) in a.keys.iter().enumerate() {
+            results.push(self.acquire_key(fs, from, a, idx, r, repliers));
+        }
+        TokGrant {
+            req_id: a.req_id,
+            results,
+        }
+    }
+
+    /// Handle a single-key relinquish on this shard.
+    pub fn relinquish_key(
+        &mut self,
+        fs: [u8; 16],
+        from: NodeId,
+        k: &TokenKey,
+        m: Mode,
+        range: Range64,
+    ) {
+        let Some(keys) = self.fss.get_mut(&fs) else {
+            return;
+        };
+        if let Some(st) = keys.get_mut(k) {
+            if k.is_range() {
+                let mut segs = st.segs_of(from);
+                let seq = st
+                    .holders
+                    .iter()
+                    .find(|h| h.node == from)
+                    .map_or(0, |h| h.seq);
+                lower_range(&mut segs, range, m);
+                st.set_segs(from, &segs, seq);
+            } else if m == Mode::Nl {
+                st.holders.retain(|h| h.node != from);
+            } else if let Some(h) = st.holders.iter_mut().find(|h| h.node == from) {
+                h.mode = m;
+            }
+            if st.waiter.is_some_and(|w| w.node == from) {
+                st.waiter = None;
+            }
+            if st.holders.is_empty() && st.waiter.is_none() {
+                keys.remove(k);
+            }
+        }
+    }
+
+    pub fn relinquish(&mut self, fs: [u8; 16], from: NodeId, r: &TokRelinquish) {
+        for (k, m, range) in &r.keys {
+            self.relinquish_key(fs, from, k, *m, *range);
+        }
+    }
+
+    pub fn holds_any(&self, fs: &[u8; 16], node: NodeId) -> bool {
+        self.fss.get(fs).is_some_and(|keys| {
+            keys.values()
+                .any(|st| st.holders.iter().any(|h| h.node == node))
+        })
+    }
+
+    pub fn freeze_recovery(&mut self, fs: [u8; 16], node: NodeId) -> bool {
+        self.recovering.entry(fs).or_default().insert(node)
+    }
+
+    pub fn is_recovering(&self, fs: &[u8; 16], node: NodeId) -> bool {
+        self.recovering.get(fs).is_some_and(|s| s.contains(&node))
+    }
+
+    pub fn recovered(&mut self, fs: [u8; 16], node: NodeId) {
+        if let Some(rb) = self.rebuilding.get_mut(&fs) {
+            rb.blind.remove(&node);
+            self.finish_rebuild(fs);
+        }
+        if let Some(s) = self.recovering.get_mut(&fs) {
+            s.remove(&node);
+            if s.is_empty() {
+                self.recovering.remove(&fs);
+            }
+        }
+        if let Some(keys) = self.fss.get_mut(&fs) {
+            keys.retain(|_, st| {
+                st.holders.retain(|h| h.node != node);
+                if st.waiter.is_some_and(|w| w.node == node) {
+                    st.waiter = None;
+                }
+                !st.holders.is_empty() || st.waiter.is_some()
+            });
+        }
+        if let Some(pt) = self.plocks.get_mut(&fs) {
+            pt.drop_node(node);
+        }
+    }
+
+    pub fn holder_ranges(
+        &self,
+        fs: &[u8; 16],
+        key: &TokenKey,
+    ) -> Vec<(NodeId, Range64, Mode, u64)> {
+        self.fss
+            .get(fs)
+            .and_then(|k| k.get(key))
+            .map(|st| {
+                st.holders
+                    .iter()
+                    .map(|h| (h.node, h.range, h.mode, h.seq))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// Token server coordinator over 64 HRW partition shards + 1 FSM shard (§9.7).
+#[derive(Debug)]
+pub struct TokServer {
+    shards: Vec<Option<alloc::boxed::Box<TokShard>>>,
+}
+
+impl Default for TokServer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Bit shift of the membership epoch in epoch-anchored grant sequence numbers (§9.7).
@@ -364,36 +947,55 @@ pub struct Rebuild {
 }
 
 impl TokServer {
+    pub fn new() -> Self {
+        let mut shards = Vec::with_capacity(NUM_TOK_SHARDS);
+        for i in 0..NUM_TOK_SHARDS {
+            shards.push(Some(alloc::boxed::Box::new(TokShard::new(i as u8))));
+        }
+        Self { shards }
+    }
+
+    /// Detach shard `idx` for independent per-shard locking in the kernel module.
+    pub fn take_shard(&mut self, idx: usize) -> Option<alloc::boxed::Box<TokShard>> {
+        self.shards.get_mut(idx)?.take()
+    }
+
+    /// Re-attach shard `idx` before multi-shard control operations.
+    pub fn put_shard(&mut self, idx: usize, shard: alloc::boxed::Box<TokShard>) {
+        if let Some(slot) = self.shards.get_mut(idx) {
+            *slot = Some(shard);
+        }
+    }
+
+    #[inline]
+    fn shard(&self, idx: usize) -> Option<&TokShard> {
+        self.shards.get(idx).and_then(|s| s.as_deref())
+    }
+
+    #[inline]
+    fn shard_mut(&mut self, idx: usize) -> Option<&mut TokShard> {
+        self.shards.get_mut(idx).and_then(|s| s.as_deref_mut())
+    }
+
+    fn all_shards(&self) -> impl Iterator<Item = &TokShard> {
+        self.shards.iter().filter_map(|s| s.as_deref())
+    }
+
+    fn all_shards_mut(&mut self) -> impl Iterator<Item = &mut TokShard> {
+        self.shards.iter_mut().filter_map(|s| s.as_deref_mut())
+    }
+
     /// Start serving all of `fs` with a table rebuilt from the reports of
     /// `members` (§15.2). Drops any state from an earlier term.
     pub fn begin_rebuild(&mut self, fs: [u8; 16], members: impl IntoIterator<Item = NodeId>) {
-        self.fss.remove(&fs);
-        self.recovering.remove(&fs);
-        self.part_epochs.remove(&fs);
-        self.served.insert(fs, PartMask::ALL);
-        self.rebuilding.insert(
-            fs,
-            Rebuild {
-                mask: PartMask::ALL,
-                min_seq: 0,
-                // Inserted one by one: `collect` into a set sorts with a
-                // stack frame too large for the kernel.
-                pending: {
-                    let mut p = alloc::collections::BTreeSet::new();
-                    for m in members {
-                        p.insert(m);
-                    }
-                    p
-                },
-                blind: alloc::collections::BTreeSet::new(),
-            },
-        );
+        let m: Vec<NodeId> = members.into_iter().collect();
+        for s in self.all_shards_mut() {
+            s.begin_rebuild(fs, &m);
+        }
     }
 
     /// Incrementally update the partition subset served on this node for
-    /// `fs` at membership/role `epoch` (§9.7, §15.2). Unchanged partitions
-    /// keep their live tables without pause; lost partitions are dropped;
-    /// newly gained partitions enter `rebuilding` and return as `PartMask`.
+    /// `fs` at membership/role `epoch` (§9.7, §15.2).
     pub fn update_parts(
         &mut self,
         fs: [u8; 16],
@@ -401,100 +1003,75 @@ impl TokServer {
         epoch: u64,
         members: &[NodeId],
     ) -> PartMask {
-        let old_mask = self.served.get(&fs).copied().unwrap_or(PartMask::NONE);
         if new_mask.is_empty() {
-            self.forget_fs(&fs);
-            self.served.insert(fs, PartMask::NONE);
+            for s in self.all_shards_mut() {
+                s.forget_fs(&fs);
+                s.served.insert(fs, false);
+            }
             return PartMask::NONE;
         }
-        let lost = old_mask.diff(new_mask);
-        let gained = new_mask.diff(old_mask);
-        self.served.insert(fs, new_mask);
-        let floor = epoch_seq_floor(epoch);
-        if floor > 0 {
-            let last = self.seqs.entry(fs).or_default();
-            if *last < floor {
-                *last = floor;
+        let mut gained = PartMask::NONE;
+        for (i, slot) in self.shards.iter_mut().enumerate() {
+            let Some(s) = slot.as_deref_mut() else {
+                continue;
+            };
+            let want = mask_has_shard(new_mask, i);
+            if s.update_served(fs, want, epoch, members) {
+                gained = gained.union(shard_mask(i));
             }
-        }
-        if !lost.is_empty() {
-            if let Some(keys) = self.fss.get_mut(&fs) {
-                let mut drop_keys = Vec::new();
-                for k in keys.keys() {
-                    if lost.contains_key(k) {
-                        drop_keys.push(*k);
-                    }
-                }
-                for k in drop_keys {
-                    keys.remove(&k);
-                }
-            }
-            if let Some(pe) = self.part_epochs.get_mut(&fs) {
-                for p in 0..64usize {
-                    if (lost.parts >> p) & 1 != 0
-                        && let Some(slot) = pe.0.get_mut(p)
-                    {
-                        *slot = 0;
-                    }
-                }
-                if lost.fsm {
-                    pe.1 = 0;
-                }
-            }
-            if let Some(rb) = self.rebuilding.get_mut(&fs) {
-                rb.mask = rb.mask.diff(lost);
-                if rb.mask.is_empty() {
-                    self.rebuilding.remove(&fs);
-                }
-            }
-        }
-        if !gained.is_empty() {
-            if epoch > 0 {
-                let pe = self
-                    .part_epochs
-                    .entry(fs)
-                    .or_insert_with(|| (vec![0u64; 64], 0));
-                if pe.0.len() < 64 {
-                    pe.0.resize(64, 0);
-                }
-                for p in 0..64usize {
-                    if (gained.parts >> p) & 1 != 0
-                        && let Some(slot) = pe.0.get_mut(p)
-                    {
-                        *slot = epoch;
-                    }
-                }
-                if gained.fsm {
-                    pe.1 = epoch;
-                }
-            }
-            let rb = self.rebuilding.entry(fs).or_default();
-            rb.mask = rb.mask.union(gained);
-            rb.min_seq = rb.min_seq.max(floor);
-            for &m in members {
-                rb.pending.insert(m);
-            }
-            self.finish_rebuild(fs);
         }
         gained
     }
 
     /// Partition subset currently served for `fs`.
     pub fn served_mask(&self, fs: &[u8; 16]) -> PartMask {
-        self.served.get(fs).copied().unwrap_or(PartMask::NONE)
+        let mut mask = PartMask::NONE;
+        for (i, slot) in self.shards.iter().enumerate() {
+            if let Some(s) = slot.as_deref()
+                && s.served.get(fs).copied().unwrap_or(false)
+            {
+                mask = mask.union(shard_mask(i));
+            }
+        }
+        mask
     }
 
     /// Stop serving `fs` (all partitions moved elsewhere).
     pub fn forget_fs(&mut self, fs: &[u8; 16]) {
-        self.fss.remove(fs);
-        self.served.remove(fs);
-        self.part_epochs.remove(fs);
-        self.recovering.remove(fs);
-        self.rebuilding.remove(fs);
+        for s in self.all_shards_mut() {
+            s.forget_fs(fs);
+        }
     }
 
-    pub fn rebuild(&self, fs: &[u8; 16]) -> Option<&Rebuild> {
-        self.rebuilding.get(fs)
+    pub fn rebuild(&self, fs: &[u8; 16]) -> Option<Rebuild> {
+        let mut mask = PartMask::NONE;
+        let mut min_seq = 0u64;
+        let mut pending = alloc::collections::BTreeSet::new();
+        let mut blind = alloc::collections::BTreeSet::new();
+        for (i, slot) in self.shards.iter().enumerate() {
+            if let Some(s) = slot.as_deref()
+                && let Some(rb) = s.rebuilding.get(fs)
+            {
+                mask = mask.union(shard_mask(i));
+                min_seq = min_seq.max(rb.min_seq);
+                for &n in &rb.pending {
+                    pending.insert(n);
+                }
+                for &n in &rb.blind {
+                    blind.insert(n);
+                }
+            }
+        }
+        if mask.is_empty() {
+            None
+        } else {
+            Some(Rebuild {
+                mask,
+                min_seq,
+                pending,
+                blind,
+            })
+        }
     }
 
     /// Install the tokens `node` reports holding in `fs` (its last page).
@@ -502,10 +1079,9 @@ impl TokServer {
         if !self.report_part(fs, node, tokens) {
             return;
         }
-        if let Some(rb) = self.rebuilding.get_mut(&fs) {
-            rb.pending.remove(&node);
+        for s in self.all_shards_mut() {
+            s.report_done(fs, node);
         }
-        self.finish_rebuild(fs);
     }
 
     /// Install a page of `node`'s report (more follow). Returns whether
@@ -516,99 +1092,72 @@ impl TokServer {
         node: NodeId,
         tokens: &[tess_proto::msg::HeldToken],
     ) -> bool {
-        if !self
-            .rebuilding
-            .get(&fs)
-            .is_some_and(|rb| rb.pending.contains(&node))
-        {
-            return false;
-        }
-        let srv_mask = self.served.get(&fs).copied().unwrap_or(PartMask::ALL);
-        let rb_mask = self.rebuilding.get(&fs).map_or(PartMask::ALL, |rb| rb.mask);
-        let keys = self.fss.entry(fs).or_default();
-        let last = self.seqs.entry(fs).or_default();
-        for t in tokens.iter().filter(|t| {
-            supported(t.mode) && srv_mask.contains_key(&t.key) && rb_mask.contains_key(&t.key)
-        }) {
-            let st = keys.entry(t.key).or_default();
-            *last = (*last).max(t.seq);
-            if t.key.is_range() {
-                // One report entry per mode held: their ranges add up.
-                for r in &t.ranges {
-                    st.holders.push(Holder {
-                        node,
-                        mode: t.mode,
-                        seq: t.seq,
-                        range: *r,
-                    });
-                }
-                continue;
+        let mut awaited = false;
+        for s in self.all_shards_mut() {
+            if s.report_part(fs, node, tokens) {
+                awaited = true;
             }
-            st.holders.retain(|h| h.node != node);
-            st.holders.push(Holder {
-                node,
-                mode: t.mode,
-                seq: t.seq,
-                range: Range64::FULL,
-            });
         }
-        true
+        awaited
     }
 
     /// A member that had to report failed: its tokens are unknown until
     /// its journal is replayed. Returns whether it was pending.
     pub fn rebuild_lost(&mut self, fs: &[u8; 16], node: NodeId) -> bool {
-        let Some(rb) = self.rebuilding.get_mut(fs) else {
-            return false;
-        };
-        if rb.pending.remove(&node) || !rb.blind.contains(&node) {
-            rb.blind.insert(node);
-            return true;
+        let mut any = false;
+        for s in self.all_shards_mut() {
+            if s.rebuild_lost(fs, node) {
+                any = true;
+            }
         }
-        false
-    }
-
-    fn finish_rebuild(&mut self, fs: [u8; 16]) {
-        if self
-            .rebuilding
-            .get(&fs)
-            .is_some_and(|r| r.pending.is_empty() && r.blind.is_empty())
-        {
-            self.rebuilding.remove(&fs);
-        }
+        any
     }
 
     /// File systems waiting for reports, with `(mask, min_seq, pending)`.
     pub fn reports_pending(&self) -> Vec<([u8; 16], PartMask, u64, Vec<NodeId>)> {
-        self.rebuilding
-            .iter()
-            .filter(|(_, r)| !r.pending.is_empty())
-            .map(|(f, r)| (*f, r.mask, r.min_seq, r.pending.iter().copied().collect()))
-            .collect()
+        let mut fss = alloc::collections::BTreeSet::new();
+        for s in self.all_shards() {
+            for (&fs, rb) in &s.rebuilding {
+                if !rb.pending.is_empty() {
+                    fss.insert(fs);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for fs in fss {
+            if let Some(rb) = self.rebuild(&fs)
+                && !rb.pending.is_empty()
+            {
+                out.push((
+                    fs,
+                    rb.mask,
+                    rb.min_seq,
+                    rb.pending.iter().copied().collect(),
+                ));
+            }
+        }
+        out
     }
 
     /// Tokens `node` holds in `fs` according to this table (tests).
     pub fn held_by(&self, fs: &[u8; 16], node: NodeId) -> Vec<(TokenKey, Mode)> {
-        self.fss
-            .get(fs)
-            .map(|keys| {
-                keys.iter()
-                    .filter_map(|(k, st)| {
-                        // The strongest mode of any range held.
-                        st.holders
-                            .iter()
-                            .filter(|h| h.node == node)
-                            .map(|h| h.mode)
-                            .max()
-                            .map(|m| (*k, m))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    pub fn new() -> Self {
-        Self::default()
+        let mut out = Vec::new();
+        for s in self.all_shards() {
+            if let Some(keys) = s.fss.get(fs) {
+                for (k, st) in keys {
+                    if let Some(m) = st
+                        .holders
+                        .iter()
+                        .filter(|h| h.node == node)
+                        .map(|h| h.mode)
+                        .max()
+                    {
+                        out.push((*k, m));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Handle `TokAcquire` from `from` (§9.3).
@@ -617,8 +1166,7 @@ impl TokServer {
     }
 
     /// [`TokServer::acquire`] knowing the node each revoke reply comes
-    /// from (`repliers`, one per `a.revoke_replies`; `EXT_REPLIERS`): a
-    /// reply counts for its own node only.
+    /// from (`repliers`, one per `a.revoke_replies`; `EXT_REPLIERS`).
     pub fn acquire_from(
         &mut self,
         fs: [u8; 16],
@@ -627,294 +1175,15 @@ impl TokServer {
         repliers: Option<&[NodeId]>,
     ) -> TokGrant {
         let repliers = repliers.filter(|r| r.len() == a.revoke_replies.len());
-        let srv_mask = self.served.get(&fs).copied().unwrap_or(PartMask::ALL);
-        let rb_mask = self
-            .rebuilding
-            .get(&fs)
-            .map_or(PartMask::NONE, |rb| rb.mask);
-        // A holder being recovered keeps its entries until its journal is
-        // replayed, whatever its revoke replies say (a withdrawn mount
-        // has forgotten its tokens, §15.5).
-        let rec = self.recovering.get(&fs).cloned().unwrap_or_default();
-        let part_ep = self.part_epochs.get(&fs);
-        let keys = self.fss.entry(fs).or_default();
-        let mut results = Vec::new();
+        let mut results = Vec::with_capacity(a.keys.len());
         for (idx, r) in a.keys.iter().enumerate() {
-            if !srv_mask.contains_key(&r.key) {
+            let sid = shard_of_key(&r.key);
+            if let Some(shard) = self.shard_mut(sid) {
+                results.push(shard.acquire_key(fs, from, a, idx, r, repliers));
+            } else {
                 results.push(TokResult::Denied {
                     key: r.key,
                     err: tess_proto::msg::TokErr::StaleEpoch,
-                });
-                continue;
-            }
-            if let Some((pe, fe)) = part_ep {
-                let min_ep = match tess_proto::types::key_partition(&r.key) {
-                    Some(p) => pe.get(p as usize).copied().unwrap_or(0),
-                    None => *fe,
-                };
-                if min_ep != 0 && a.epochs.mem != 0 && a.epochs.mem < min_ep {
-                    results.push(TokResult::Denied {
-                        key: r.key,
-                        err: tess_proto::msg::TokErr::StaleEpoch,
-                    });
-                    continue;
-                }
-            }
-            if rb_mask.contains_key(&r.key) {
-                results.push(TokResult::Denied {
-                    key: r.key,
-                    err: tess_proto::msg::TokErr::Recovering,
-                });
-                continue;
-            }
-            let st = keys.entry(r.key).or_default();
-            // Apply the holders' revoke replies collected by the requester.
-            // A reply counts if it names the grant the holder has, or if
-            // that grant was made before the revoke round (its ticket is
-            // the last seq then): a holder answering at a ticket refuses
-            // every grant of the key up to it that has not reached it yet
-            // (a request that timed out, a reply still on its way), so
-            // what it answers is all it will ever hold of them. (Matching
-            // the seq alone left a holder whose upgrade timed out with a
-            // grant it never had, and every request for the key was
-            // answered Busy for good, wi12.)
-            // A range key's holder gave up the requester's desired range
-            // (what it was asked to revoke) down to the mode it kept. The
-            // reply does not name its node: it is the holder asked (one
-            // holding desired bytes in a conflicting mode) whose grant it
-            // names, or the only one asked (the rule above).
-            if let Some(nodes) = repliers {
-                for (rep, n) in a.revoke_replies.iter().zip(nodes) {
-                    if rep.key != r.key || *n == from || rec.contains(n) {
-                        continue;
-                    }
-                    let Some(i) = st.holders.iter().position(|h| h.node == *n) else {
-                        continue;
-                    };
-                    let hseq = st.holders.get(i).map_or(0, |h| h.seq);
-                    if hseq != rep.seq && hseq > rep.ticket {
-                        // Granted again after the reply's round.
-                        continue;
-                    }
-                    if r.key.is_range() {
-                        let mut segs = st.segs_of(*n);
-                        let mut seq = hseq;
-                        if rep.seq != NOTHING_HELD && rep.seq != 0 && rep.kept_mode != Mode::Nl {
-                            seq = rep.seq;
-                        }
-                        lower_range(&mut segs, r.desired, rep.kept_mode);
-                        st.set_segs(*n, &segs, seq);
-                    } else if rep.kept_mode == Mode::Nl {
-                        st.holders.remove(i);
-                    } else if let Some(h) = st.holders.get_mut(i) {
-                        h.mode = rep.kept_mode;
-                        if rep.seq != NOTHING_HELD && rep.seq != 0 {
-                            h.seq = rep.seq;
-                        }
-                    }
-                }
-            } else {
-                // Without the nodes (a build before `EXT_REPLIERS`): a
-                // reply is the holder's whose grant it names, or else the
-                // one holder that can have answered at its ticket. Several
-                // could (another's revoke failed and left it in the
-                // table): the reply is not counted, the round repeats.
-                let mut asked: Vec<(NodeId, u64)> = Vec::new();
-                for h in &st.holders {
-                    if h.node != from
-                        && !rec.contains(&h.node)
-                        && overlaps(h.range, r.required)
-                        && !compatible(h.mode, r.mode)
-                        && !asked.iter().any(|(n, _)| *n == h.node)
-                    {
-                        asked.push((h.node, h.seq));
-                    }
-                }
-                for rep in a.revoke_replies.iter().filter(|x| x.key == r.key) {
-                    let node = match asked.iter().find(|(_, s)| *s == rep.seq) {
-                        Some((n, _)) => Some(*n),
-                        None => {
-                            let mut c = asked.iter().filter(|(_, s)| *s <= rep.ticket);
-                            match (c.next(), c.next()) {
-                                (Some((n, _)), None) => Some(*n),
-                                _ => None,
-                            }
-                        }
-                    };
-                    let Some(n) = node else { continue };
-                    asked.retain(|(x, _)| *x != n);
-                    let Some(i) = st.holders.iter().position(|h| h.node == n) else {
-                        continue;
-                    };
-                    if r.key.is_range() {
-                        let mut segs = st.segs_of(n);
-                        let mut seq = st.holders.get(i).map_or(0, |h| h.seq);
-                        if rep.seq != NOTHING_HELD && rep.seq != 0 && rep.kept_mode != Mode::Nl {
-                            seq = rep.seq;
-                        }
-                        lower_range(&mut segs, r.desired, rep.kept_mode);
-                        st.set_segs(n, &segs, seq);
-                    } else if rep.kept_mode == Mode::Nl {
-                        st.holders.remove(i);
-                    } else if let Some(h) = st.holders.get_mut(i) {
-                        h.mode = rep.kept_mode;
-                        if rep.seq != NOTHING_HELD && rep.seq != 0 {
-                            h.seq = rep.seq;
-                        }
-                    }
-                }
-            }
-            if !supported(r.mode) {
-                results.push(TokResult::Denied {
-                    key: r.key,
-                    err: tess_proto::msg::TokErr::NoMem,
-                });
-                continue;
-            }
-            // Other nodes holding bytes the request requires (every holder
-            // of other keys) in a conflicting mode.
-            let mut conflicting: Vec<NodeId> = Vec::new();
-            for h in &st.holders {
-                if h.node != from
-                    && overlaps(h.range, r.required)
-                    && !compatible(h.mode, r.mode)
-                    && !conflicting.contains(&h.node)
-                {
-                    conflicting.push(h.node);
-                }
-            }
-            let rec = self.recovering.get(&fs);
-            let held_by_failed = |n: &NodeId| rec.is_some_and(|s| s.contains(n));
-            // The failed node's new instance waits as well until its
-            // journal is replayed.
-            if conflicting.iter().any(held_by_failed) || held_by_failed(&from) {
-                results.push(TokResult::Denied {
-                    key: r.key,
-                    err: tess_proto::msg::TokErr::Recovering,
-                });
-                continue;
-            }
-            // A node is revoking this key: others asking in a conflicting
-            // mode wait their turn. A holder asking again for what it holds
-            // has given it up to the requester: granted in the requester's
-            // first round (a retry sleep of every old holder cost more than
-            // the requester's second round), not after it. Granted every time, a reader that
-            // re-asks within a millisecond held the key again whenever
-            // the writer came back: a node growing the inode file
-            // revoked another node's reads of it 4,000 times in 4 s.
-            let holds = if r.key.is_range() {
-                covers_range(&st.segs_of(from), r.required, r.mode)
-            } else {
-                st.holders
-                    .iter()
-                    .any(|h| h.node == from && covers(h.mode, r.mode))
-            };
-            if let Some(w) = st.waiter.as_mut()
-                && w.node != from
-                && !compatible(w.mode, r.mode)
-                && !(holds && w.rounds <= 1)
-                && overlaps(w.range, r.required)
-            {
-                if w.budget > 0 {
-                    w.budget -= 1;
-                    results.push(TokResult::Denied {
-                        key: r.key,
-                        err: tess_proto::msg::TokErr::Recovering,
-                    });
-                    continue;
-                }
-                st.waiter = None;
-            }
-            if conflicting.is_empty() {
-                if st.waiter.is_some_and(|w| w.node == from) {
-                    st.waiter = None;
-                }
-                let last = self.seqs.entry(fs).or_default();
-                *last += 1;
-                let seq = *last;
-                if r.key.is_range() {
-                    // The required bytes, and as much of the desired range
-                    // around them as no other node holds in a conflicting
-                    // mode (GPFS: required and desired ranges).
-                    let (mut lo, mut hi) = (
-                        r.desired.start.min(r.required.start),
-                        r.desired.end.max(r.required.end),
-                    );
-                    for h in &st.holders {
-                        if h.node == from || compatible(h.mode, r.mode) {
-                            continue;
-                        }
-                        if h.range.end <= r.required.start {
-                            lo = lo.max(h.range.end);
-                        } else if h.range.start >= r.required.end {
-                            hi = hi.min(h.range.start);
-                        }
-                    }
-                    let range = Range64 { start: lo, end: hi };
-                    let mut segs = st.segs_of(from);
-                    grant_range(&mut segs, range, r.mode);
-                    st.set_segs(from, &segs, seq);
-                    results.push(TokResult::Granted {
-                        key: r.key,
-                        mode: r.mode,
-                        range,
-                        seq,
-                        data: None,
-                    });
-                    continue;
-                }
-                let mode = match st.holders.iter().find(|h| h.node == from) {
-                    Some(h) if covers(h.mode, r.mode) => h.mode,
-                    _ => r.mode,
-                };
-                st.holders.retain(|h| h.node != from);
-                st.holders.push(Holder {
-                    node: from,
-                    mode,
-                    seq,
-                    range: Range64::FULL,
-                });
-                results.push(TokResult::Granted {
-                    key: r.key,
-                    mode,
-                    range: Range64::FULL,
-                    seq,
-                    data: None,
-                });
-            } else {
-                // The ticket of a revoke round is the last seq granted:
-                // grants after it are not covered by its replies.
-                let ticket = self.seqs.get(&fs).copied().unwrap_or(0);
-                // The main key of a request (extras, after it, never wait:
-                // they are not revoked for), shared or exclusive.
-                // Not for locks their users hold (flock, open): a holder
-                // keeps those, and others' non-blocking tries must not wait.
-                // Nor for a requester that ships its operation to the
-                // single holder instead (§9.8).
-                let ships =
-                    a.flags & tess_proto::msg::acq_flags::SHIP != 0 && conflicting.len() == 1;
-                if let Some(w) = st.waiter.as_mut()
-                    && w.node == from
-                {
-                    w.rounds = w.rounds.saturating_add(1);
-                } else if idx == 0
-                    && r.mode != Mode::Nl
-                    && st.waiter.is_none()
-                    && !r.key.is_held_by_users()
-                    && !ships
-                {
-                    st.waiter = Some(Waiter {
-                        node: from,
-                        mode: r.mode,
-                        budget: WAITER_BUDGET,
-                        range: r.desired,
-                        rounds: 1,
-                    });
-                }
-                results.push(TokResult::Busy {
-                    key: r.key,
-                    holders: conflicting,
-                    revoke_ticket: ticket,
                 });
             }
         }
@@ -926,31 +1195,10 @@ impl TokServer {
 
     /// Handle `TokRelinquish`: `from` gives up the listed tokens.
     pub fn relinquish(&mut self, fs: [u8; 16], from: NodeId, r: &TokRelinquish) {
-        let Some(keys) = self.fss.get_mut(&fs) else {
-            return;
-        };
         for (k, m, range) in &r.keys {
-            if let Some(st) = keys.get_mut(k) {
-                if k.is_range() {
-                    let mut segs = st.segs_of(from);
-                    let seq = st
-                        .holders
-                        .iter()
-                        .find(|h| h.node == from)
-                        .map_or(0, |h| h.seq);
-                    lower_range(&mut segs, *range, *m);
-                    st.set_segs(from, &segs, seq);
-                } else if *m == Mode::Nl {
-                    st.holders.retain(|h| h.node != from);
-                } else if let Some(h) = st.holders.iter_mut().find(|h| h.node == from) {
-                    h.mode = *m;
-                }
-                if st.waiter.is_some_and(|w| w.node == from) {
-                    st.waiter = None;
-                }
-                if st.holders.is_empty() && st.waiter.is_none() {
-                    keys.remove(k);
-                }
+            let sid = shard_of_key(k);
+            if let Some(shard) = self.shard_mut(sid) {
+                shard.relinquish_key(fs, from, k, *m, *range);
             }
         }
     }
@@ -958,72 +1206,94 @@ impl TokServer {
     /// `node` failed: hold its tokens until its journal of every file
     /// system it holds tokens of is recovered. Returns those file systems.
     pub fn begin_recovery(&mut self, node: NodeId) -> Vec<[u8; 16]> {
-        let mut out = Vec::new();
-        for (fs, keys) in &self.fss {
-            let already = self.recovering.get(fs).is_some_and(|s| s.contains(&node));
-            if !already
-                && keys
-                    .values()
-                    .any(|st| st.holders.iter().any(|h| h.node == node))
-            {
-                out.push(*fs);
+        let mut fss = alloc::collections::BTreeSet::new();
+        for s in self.all_shards() {
+            for (fs, keys) in &s.fss {
+                let already = s.recovering.get(fs).is_some_and(|r| r.contains(&node));
+                if !already
+                    && keys
+                        .values()
+                        .any(|st| st.holders.iter().any(|h| h.node == node))
+                {
+                    fss.insert(*fs);
+                }
             }
         }
-        for fs in &out {
-            self.recovering.entry(*fs).or_default().insert(node);
+        let mut out = Vec::with_capacity(fss.len());
+        for fs in fss {
+            for s in self.all_shards_mut() {
+                s.freeze_recovery(fs, node);
+            }
+            out.push(fs);
         }
         out
     }
 
-    /// `node` withdrew its mount of `fs` after an I/O error (§15.5): like
-    /// [`TokServer::begin_recovery`] for that file system only. False if
-    /// it holds nothing there (its journal is checkpointed: tokens are
-    /// given up only after a checkpoint) or is being recovered already.
+    /// `node` withdrew its mount of `fs` after an I/O error (§15.5).
     pub fn withdraw(&mut self, fs: [u8; 16], node: NodeId) -> bool {
-        let holds = self.fss.get(&fs).is_some_and(|keys| {
-            keys.values()
-                .any(|st| st.holders.iter().any(|h| h.node == node))
-        });
-        if !holds || self.is_recovering(&fs, node) {
+        if !self.holds_any(&fs, node) || self.is_recovering(&fs, node) {
             return false;
         }
-        self.recovering.entry(fs).or_default().insert(node);
+        self.freeze_recovery(fs, node);
         true
     }
 
-    /// Whether `node` holds any token in `fs` on this shard.
+    /// Whether `node` holds any token in `fs` on any shard.
     pub fn holds_any(&self, fs: &[u8; 16], node: NodeId) -> bool {
-        self.fss.get(fs).is_some_and(|keys| {
-            keys.values()
-                .any(|st| st.holders.iter().any(|h| h.node == node))
-        })
+        self.all_shards().any(|s| s.holds_any(fs, node))
     }
 
-    /// Put `node` into recovery in `fs` on this shard (§15.1, §15.5), even
-    /// if it currently holds no keys here (so a rejoined or withdrawn `node`
-    /// waits until its journal is replayed). Returns `true` if newly added.
+    /// Put `node` into recovery in `fs` across all shards (§15.1, §15.5).
     pub fn freeze_recovery(&mut self, fs: [u8; 16], node: NodeId) -> bool {
-        self.recovering.entry(fs).or_default().insert(node)
+        let mut any = false;
+        for s in self.all_shards_mut() {
+            if s.freeze_recovery(fs, node) {
+                any = true;
+            }
+        }
+        any
     }
 
     /// State of every file system served here (status).
     pub fn status(&self) -> Vec<tess_proto::ctl::TsStatus> {
-        // One by one (collecting into a set sorts on the stack: kernel
-        // frame limit).
         let mut fss = alloc::collections::BTreeSet::new();
-        for k in self
-            .fss
-            .keys()
-            .chain(self.served.keys())
-            .chain(self.rebuilding.keys())
-            .chain(self.recovering.keys())
-        {
-            fss.insert(*k);
+        for s in self.all_shards() {
+            for k in s
+                .fss
+                .keys()
+                .chain(s.served.keys())
+                .chain(s.rebuilding.keys())
+                .chain(s.recovering.keys())
+            {
+                fss.insert(*k);
+            }
         }
         let mut out = Vec::new();
         for fs in fss {
-            let rb = self.rebuilding.get(&fs);
-            let mask = self.served.get(&fs).copied().unwrap_or(PartMask::ALL);
+            let rb = self.rebuild(&fs);
+            let mut mask = PartMask::NONE;
+            let mut has_served = false;
+            for (i, slot) in self.shards.iter().enumerate() {
+                if let Some(s) = slot.as_deref()
+                    && let Some(&v) = s.served.get(&fs)
+                {
+                    has_served = true;
+                    if v {
+                        mask = mask.union(shard_mask(i));
+                    }
+                }
+            }
+            if !has_served {
+                mask = PartMask::ALL;
+            }
+            let mut rec = alloc::collections::BTreeSet::new();
+            for s in self.all_shards() {
+                if let Some(r) = s.recovering.get(&fs) {
+                    for &n in r {
+                        rec.insert(n);
+                    }
+                }
+            }
             let mut st = tess_proto::ctl::TsStatus {
                 fs_id: fs,
                 rebuilding: rb.is_some(),
@@ -1034,17 +1304,15 @@ impl TokServer {
                 fsm: mask.fsm,
             };
             if let Some(r) = rb {
-                for n in &r.pending {
-                    st.pending.push(*n);
+                for n in r.pending {
+                    st.pending.push(n);
                 }
-                for n in &r.blind {
-                    st.blind.push(*n);
+                for n in r.blind {
+                    st.blind.push(n);
                 }
             }
-            if let Some(s) = self.recovering.get(&fs) {
-                for n in s {
-                    st.recovering.push(*n);
-                }
+            for n in rec {
+                st.recovering.push(n);
             }
             out.push(st);
         }
@@ -1052,36 +1320,20 @@ impl TokServer {
     }
 
     pub fn is_recovering(&self, fs: &[u8; 16], node: NodeId) -> bool {
-        self.recovering.get(fs).is_some_and(|s| s.contains(&node))
+        self.all_shards().any(|s| s.is_recovering(fs, node))
     }
 
     /// The journal of `node` in `fs` was replayed: forget its tokens there.
     pub fn recovered(&mut self, fs: [u8; 16], node: NodeId) {
-        if let Some(rb) = self.rebuilding.get_mut(&fs) {
-            rb.blind.remove(&node);
-            self.finish_rebuild(fs);
-        }
-        if let Some(s) = self.recovering.get_mut(&fs) {
-            s.remove(&node);
-            if s.is_empty() {
-                self.recovering.remove(&fs);
-            }
-        }
-        if let Some(keys) = self.fss.get_mut(&fs) {
-            keys.retain(|_, st| {
-                st.holders.retain(|h| h.node != node);
-                if st.waiter.is_some_and(|w| w.node == node) {
-                    st.waiter = None;
-                }
-                !st.holders.is_empty() || st.waiter.is_some()
-            });
+        for s in self.all_shards_mut() {
+            s.recovered(fs, node);
         }
     }
 
     /// Holders of `key` (for status and tests).
     pub fn holders(&self, fs: &[u8; 16], key: &TokenKey) -> Vec<(NodeId, Mode)> {
-        self.fss
-            .get(fs)
+        self.shard(shard_of_key(key))
+            .and_then(|s| s.fss.get(fs))
             .and_then(|k| k.get(key))
             .map(|st| st.holders.iter().map(|h| (h.node, h.mode)).collect())
             .unwrap_or_default()
@@ -1090,7 +1342,7 @@ impl TokServer {
     /// `(pool, region)` pairs of `AllocRegion` tokens in `fs` currently held
     /// in `XW` by any node other than `except` (§10.7).
     pub fn other_xw_alloc_regions(&self, fs: &[u8; 16], except: NodeId) -> Vec<(u16, u32)> {
-        let Some(keys) = self.fss.get(fs) else {
+        let Some(keys) = self.shard(FSM_SHARD).and_then(|s| s.fss.get(fs)) else {
             return Vec::new();
         };
         let mut out = Vec::new();
@@ -1113,16 +1365,62 @@ impl TokServer {
         fs: &[u8; 16],
         key: &TokenKey,
     ) -> Vec<(NodeId, Range64, Mode, u64)> {
-        self.fss
-            .get(fs)
-            .and_then(|k| k.get(key))
-            .map(|st| {
-                st.holders
-                    .iter()
-                    .map(|h| (h.node, h.range, h.mode, h.seq))
-                    .collect()
-            })
+        self.shard(shard_of_key(key))
+            .map(|s| s.holder_ranges(fs, key))
             .unwrap_or_default()
+    }
+
+    /// POSIX lock set/test on the shard owning `lock.ino` (§9.7, §11.9).
+    pub fn plock_op(
+        &mut self,
+        fs: [u8; 16],
+        from: NodeId,
+        test_only: bool,
+        lock: &tess_proto::msg::Plock,
+    ) -> Option<(NodeId, tess_proto::msg::Plock)> {
+        let sid = shard_of_key(&TokenKey::Flock { ino: lock.ino });
+        let shard = self.shard_mut(sid)?;
+        let t = shard.plock_table(fs);
+        if test_only {
+            t.test(from, lock)
+        } else {
+            t.set(from, lock).err()
+        }
+    }
+
+    /// Reinstall one reported POSIX lock into its owning shard (§15.2).
+    pub fn plock_apply(&mut self, fs: [u8; 16], node: NodeId, lock: &tess_proto::msg::Plock) {
+        let sid = shard_of_key(&TokenKey::Flock { ino: lock.ino });
+        if let Some(shard) = self.shard_mut(sid) {
+            shard.plock_table(fs).apply(node, lock);
+        }
+    }
+
+    /// Whether `node` holds any POSIX lock in `fs` across shards.
+    pub fn plock_holds_any(&self, fs: &[u8; 16], node: NodeId) -> bool {
+        self.all_shards().any(|s| {
+            s.plock_table_ref(fs)
+                .is_some_and(|t| !t.of_node(node).is_empty())
+        })
+    }
+
+    /// All POSIX locks of `node` in `fs` across shards (tests).
+    pub fn plocks_of_node(&self, fs: &[u8; 16], node: NodeId) -> Vec<tess_proto::msg::Plock> {
+        let mut out = Vec::new();
+        for s in self.all_shards() {
+            if let Some(t) = s.plock_table_ref(fs) {
+                for l in t.of_node(node) {
+                    out.push(l);
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether no POSIX locks are held in `fs` across shards (tests).
+    pub fn plocks_empty(&self, fs: &[u8; 16]) -> bool {
+        self.all_shards()
+            .all(|s| s.plock_table_ref(fs).is_none_or(|t| t.is_empty()))
     }
 }
 
@@ -1229,45 +1527,66 @@ pub enum Revoke {
     Wait,
 }
 
-/// One file system's token cache on a node.
+/// Number of independent hash buckets in a mount's local token cache (§11.2).
+pub const NUM_LOCAL_TOK_BUCKETS: usize = 64;
+
+/// Local token cache bucket index (`0..64`) for `key` (§11.2).
+#[inline]
+pub fn local_tok_bucket(key: &TokenKey) -> usize {
+    let (tag, a, b): (u64, u64, u64) = match *key {
+        TokenKey::FsGlobal { what } => (1, u64::from(what), 0),
+        TokenKey::AllocRegion { pool, region } => (2, u64::from(pool), u64::from(region)),
+        TokenKey::InodeRec { unit } => (3, unit, 0),
+        TokenKey::InodeObj { ino } => (4, ino, 0),
+        TokenKey::Range { ino } => (5, ino, 0),
+        TokenKey::InoRegion { region } => (6, u64::from(region), 0),
+        TokenKey::Quota { kind, id } => (7, u64::from(kind), u64::from(id)),
+        TokenKey::Flock { ino } => (8, ino, 0),
+        TokenKey::Open { ino } => (9, ino, 0),
+        TokenKey::Inode { ino } => (10, ino, 0),
+        TokenKey::Metanode { ino } => (11, ino, 0),
+        TokenKey::DirBlock { dir, bucket } => (12, dir, bucket),
+        TokenKey::DirName { dir, hash } => (13, dir, hash),
+        TokenKey::Xattr { ino } => (14, ino, 0),
+    };
+    let mut h = tag.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ a.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ b.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    (h as usize) & (NUM_LOCAL_TOK_BUCKETS - 1)
+}
+
+/// Given-up grants remembered by [`TokClient`] across all buckets.
+#[cfg_attr(not(test), allow(dead_code))]
+const GIVEN_UP_KEEP: usize = 16384;
+/// Given-up grants remembered per [`LocalTokBucket`] (generous headroom for hash spread).
+const GIVEN_UP_KEEP_PER_BUCKET: usize = 512;
+
+/// One hash bucket of a mount's local token cache (§11.2).
+///
+/// Each bucket can be detached from [`TokClient`] and locked independently by
+/// the embedder so token pins, grants, and revokes on distinct keys run in
+/// parallel without contending on a mount-wide lock.
 #[derive(Debug, Default)]
-pub struct TokClient {
+pub struct LocalTokBucket {
     toks: BTreeMap<TokenKey, Held>,
-    /// Number of entries in [`Self::toks`] with `mode != Mode::Nl`, kept in O(1)
-    /// so periodic metrics polling never walks every cached token under the mount lock.
+    /// Number of entries in [`Self::toks`] with `mode != Mode::Nl`.
     cached_count: usize,
-    /// Keys whose `fresh` is set, so [`TokClient::used`] need not walk
-    /// every cached token (a node can hold hundreds of thousands).
+    /// Keys whose `fresh` is set.
     fresh: alloc::collections::BTreeSet<TokenKey>,
-    /// Grants given up (revoked to `Nl` and forgotten): their seq, the
-    /// newest last. A grant reply is installed after the mount lock is
-    /// taken again, so it can come after a revoke of a newer grant of
-    /// the same key (two operations asked at once); installing it then
-    /// made this node believe it held a token the server no longer
-    /// counted, and it went on with cached blocks others changed (lost
-    /// updates). Only the last [`GIVEN_UP_KEEP`] are kept: the window is
-    /// a thread's wakeup.
+    /// Grants given up (revoked to `Nl` and forgotten): `(seq, stamp)`.
     given_up: BTreeMap<TokenKey, (u64, u64)>,
-    /// `given_up` by stamp of the last give-up (the oldest first).
+    /// `given_up` by stamp of the last give-up (oldest first).
     given_up_order: BTreeMap<u64, TokenKey>,
     given_up_stamp: u64,
-    /// Per-requester report snapshots being sent in pages ([`TokClient::report_page_for`]).
-    report_snaps: BTreeMap<NodeId, Vec<tess_proto::msg::HeldToken>>,
-    /// Per-partition and FSM grant sequence floors (`epoch << 40`) established
-    /// when answering a new shard's `TokReport`: late pre-migration grants at or
-    /// below the floor were not in the report and are refused (§9.7, §15.2).
+    /// Per-partition and FSM grant sequence floors (`epoch << 40`).
     min_seq_part: Vec<u64>,
     min_seq_fsm: u64,
 }
 
-/// Given-up grants remembered by [`TokClient`].
-const GIVEN_UP_KEEP: usize = 16384;
-
-/// Tokens per report page (about 50 bytes each; a message body is at most
-/// 1 MiB).
-pub const REPORT_PAGE: usize = 8192;
-
-impl TokClient {
+impl LocalTokBucket {
     pub fn new() -> Self {
         Self::default()
     }
@@ -1349,8 +1668,7 @@ impl TokClient {
         }
     }
 
-    /// Pin the bytes `r` of range key `key` in `mode` (§9.2): a revoke of
-    /// bytes overlapping them waits until [`TokClient::unpin_range`].
+    /// Pin the bytes `r` of range key `key` in `mode` (§9.2).
     pub fn pin_range(&mut self, key: &TokenKey, mode: Mode, r: Range64) -> Pin {
         let Some(h) = self.toks.get_mut(key) else {
             return Pin::Acquire;
@@ -1374,7 +1692,7 @@ impl TokClient {
         Pin::Pinned
     }
 
-    /// Release a pin [`TokClient::pin_range`] took.
+    /// Release a pin [`LocalTokBucket::pin_range`] took.
     pub fn unpin_range(&mut self, key: &TokenKey, mode: Mode, r: Range64) {
         if let Some(h) = self.toks.get_mut(key)
             && let Some(i) = h.rpins.iter().position(|p| *p == (r, mode))
@@ -1387,6 +1705,13 @@ impl TokClient {
         }
     }
 
+    /// Whether bytes `r` of range key `key` are held in a mode covering `want`.
+    pub fn holds_range(&self, key: &TokenKey, want: Mode, r: Range64) -> bool {
+        self.toks
+            .get(key)
+            .is_some_and(|h| covers_range(&h.segs, r, want))
+    }
+
     /// The bytes of range key `key` held, and in which modes.
     pub fn ranges(&self, key: &TokenKey) -> Segs {
         self.toks.get(key).map_or_else(Vec::new, |h| h.segs.clone())
@@ -1397,8 +1722,7 @@ impl TokClient {
         self.toks.get(key).map_or(0, |h| h.xpins)
     }
 
-    /// Lower the held mode of a pinned token whose holder answers a
-    /// revoke keeping `mode` (the reply tells the server).
+    /// Lower the held mode of a pinned token whose holder answers a revoke keeping `mode`.
     pub fn lower(&mut self, key: &TokenKey, mode: Mode) {
         if let Some(h) = self.toks.get_mut(key)
             && !covers(mode, h.mode)
@@ -1416,7 +1740,7 @@ impl TokClient {
         self.toks.get(key).map_or(0, |h| h.seq)
     }
 
-    /// Tokens cached (held in a mode other than `Nl`).
+    /// Tokens cached in this bucket (held in a mode other than `Nl`).
     pub fn cached(&self) -> usize {
         self.cached_count
     }
@@ -1425,21 +1749,43 @@ impl TokClient {
         self.toks.get(key).map_or(0, |h| h.pins)
     }
 
-    /// A grant arrived. Grants never lower a held mode.
-    pub fn granted(&mut self, key: TokenKey, mode: Mode, seq: u64) {
-        self.granted_at(key, mode, seq, 0);
+    fn min_seq_of(&self, key: &TokenKey) -> u64 {
+        match tess_proto::types::key_partition(key) {
+            Some(p) => self.min_seq_part.get(p as usize).copied().unwrap_or(0),
+            None => self.min_seq_fsm,
+        }
     }
 
-    /// [`TokClient::granted`] at `now_ms` (non-zero): a token this node had
-    /// to give up before (or lower) is kept [`HOLD_MS`] before a revoke.
+    fn give_up(&mut self, key: TokenKey, seq: u64) {
+        self.given_up_stamp += 1;
+        let stamp = self.given_up_stamp;
+        let seq = match self.given_up.get(&key) {
+            Some(&(g, old)) => {
+                self.given_up_order.remove(&old);
+                g.max(seq)
+            }
+            None => seq,
+        };
+        self.given_up.insert(key, (seq, stamp));
+        self.given_up_order.insert(stamp, key);
+        while self.given_up.len() > GIVEN_UP_KEEP_PER_BUCKET {
+            let Some((_, k)) = self.given_up_order.pop_first() else {
+                break;
+            };
+            self.given_up.remove(&k);
+        }
+    }
+
+    fn forget_given_up(&mut self, key: &TokenKey) {
+        if let Some((_, stamp)) = self.given_up.remove(key) {
+            self.given_up_order.remove(&stamp);
+        }
+    }
+
     pub fn granted_at(&mut self, key: TokenKey, mode: Mode, seq: u64, now_ms: u64) {
         self.granted_range_at(key, mode, Range64::FULL, seq, now_ms);
     }
 
-    /// [`TokClient::granted_at`] of the bytes `range` of a range key (all
-    /// of a key of another kind): parts held in `Xw` stay so. Returns the
-    /// span of the bytes it adds to what was held (range keys): pages
-    /// cached there may be older than another node's writes.
     pub fn granted_range_at(
         &mut self,
         key: TokenKey,
@@ -1451,15 +1797,12 @@ impl TokClient {
         let mut added = None;
         let floor = self.min_seq_of(&key);
         if floor != 0 && seq <= floor {
-            // Pre-migration grant that arrived after this node reported its
-            // holdings to the new shard/FSM.
             return None;
         }
         let contended = held_on_contention(&key)
             && (self.given_up.contains_key(&key) || self.toks.get(&key).is_some_and(|h| h.revoked));
         if let Some(&(g, _)) = self.given_up.get(&key) {
             if seq <= g {
-                // A reply older than a grant already given up.
                 return None;
             }
             self.forget_given_up(&key);
@@ -1492,9 +1835,6 @@ impl TokClient {
         added
     }
 
-    /// A token granted unasked, along with another (prefetch): installed
-    /// like [`TokClient::granted`] but without the post-grant grace (no
-    /// operation of this node is waiting for it).
     pub fn granted_extra(&mut self, key: TokenKey, mode: Mode, seq: u64) -> Option<Range64> {
         let added = self.granted_range_at(key, mode, Range64::FULL, seq, 0);
         self.fresh.remove(&key);
@@ -1504,11 +1844,7 @@ impl TokClient {
         added
     }
 
-    /// An operation that waited for tokens has used them: end the
-    /// post-grant grace of every token `f` selects.
-    pub fn used(&mut self, f: impl Fn(&TokenKey) -> bool) {
-        // A plain loop: `BTreeSet::retain` with a closure monomorphizes
-        // into symbols too long for objtool.
+    pub fn used(&mut self, f: &dyn Fn(&TokenKey) -> bool) {
         let mut used = Vec::new();
         for k in &self.fresh {
             if f(k) {
@@ -1524,25 +1860,10 @@ impl TokClient {
         }
     }
 
-    /// Start handling a revoke of `key`. `force` skips the post-grant grace.
-    pub fn begin_revoke(&mut self, key: &TokenKey, force: bool) -> Revoke {
-        self.begin_revoke_at(key, force, 0)
-    }
-
-    /// [`TokClient::begin_revoke`] at `now_ms`: waits while a contended
-    /// token is held (unless `force`), and while another revoke of the
-    /// key is being handled: revokes of one key run one after the other,
-    /// each from what the one before left. (Two handled at once both see
-    /// the mode held at the start: one asking for `RO` would end after
-    /// one asking for `NL` and have the cache trust `RO` again with
-    /// nothing held, missing the next writer's changes.)
     pub fn begin_revoke_at(&mut self, key: &TokenKey, force: bool, now_ms: u64) -> Revoke {
         self.begin_revoke_range_at(key, Range64::FULL, force, now_ms)
     }
 
-    /// [`TokClient::begin_revoke_at`] of the bytes `r` of a range key
-    /// (§9.2): only pins overlapping them hold it up; `held` is the
-    /// strongest mode held over them.
     pub fn begin_revoke_range_at(
         &mut self,
         key: &TokenKey,
@@ -1550,9 +1871,6 @@ impl TokClient {
         force: bool,
         now_ms: u64,
     ) -> Revoke {
-        // Kept the whole hold, except an inode record unit, which is kept
-        // only while in use: a revoke seeing it pinned since it last looked
-        // starts its idle time again ([`HOLD_IDLE_MS`]).
         let idle_goes = matches!(key, TokenKey::InodeRec { .. });
         let holding = match self.toks.get_mut(key) {
             Some(h) if now_ms != 0 && h.hold_until_ms > now_ms => {
@@ -1597,159 +1915,6 @@ impl TokClient {
         }
     }
 
-    /// Remember that grants of `key` up to `seq` are given up. Only ever
-    /// raised: a revoke answered at a lower ticket (several revoke rounds
-    /// of one key overlap) must not let a grant the server counted given
-    /// up with an earlier answer be installed after all (seed 625 of
-    /// `tests/tokmodel.rs`).
-    ///
-    /// The least recently given up are forgotten first, each by its own
-    /// stamp: a key given up, granted again and given up again must not
-    /// be forgotten for its first give-up (a busy directory's late grants
-    /// were installed once 16384 give-ups had gone by, c12).
-    fn give_up(&mut self, key: TokenKey, seq: u64) {
-        self.given_up_stamp += 1;
-        let stamp = self.given_up_stamp;
-        let seq = match self.given_up.get(&key) {
-            Some(&(g, old)) => {
-                self.given_up_order.remove(&old);
-                g.max(seq)
-            }
-            None => seq,
-        };
-        self.given_up.insert(key, (seq, stamp));
-        self.given_up_order.insert(stamp, key);
-        while self.given_up.len() > GIVEN_UP_KEEP {
-            let Some((_, k)) = self.given_up_order.pop_first() else {
-                break;
-            };
-            self.given_up.remove(&k);
-        }
-    }
-
-    /// Forget that grants of `key` were given up (a newer one is held).
-    fn forget_given_up(&mut self, key: &TokenKey) {
-        if let Some((_, stamp)) = self.given_up.remove(key) {
-            self.given_up_order.remove(&stamp);
-        }
-    }
-
-    /// Tokens that hold up a revoke now (pinned, being revoked, fresh, or
-    /// in a hold window), for diagnosis: `(key, mode, pins, xpins,
-    /// revoking, fresh, hold_until_ms)`, at most `max`.
-    pub fn busy(&self, max: usize) -> Vec<(TokenKey, Mode, u32, u32, bool, bool, u64)> {
-        self.toks
-            .iter()
-            .filter(|(_, h)| h.pins > 0 || h.revoking || h.fresh)
-            .take(max)
-            .map(|(k, h)| {
-                (
-                    *k,
-                    h.mode,
-                    h.pins,
-                    h.xpins,
-                    h.revoking,
-                    h.fresh,
-                    h.hold_until_ms,
-                )
-            })
-            .collect()
-    }
-
-    fn min_seq_of(&self, key: &TokenKey) -> u64 {
-        match tess_proto::types::key_partition(key) {
-            Some(p) => self.min_seq_part.get(p as usize).copied().unwrap_or(0),
-            None => self.min_seq_fsm,
-        }
-    }
-
-    /// A new token server rebuilds its table from this node's report:
-    /// its seqs are not comparable with the old server's.
-    pub fn new_server(&mut self) {
-        self.given_up.clear();
-        self.given_up_order.clear();
-    }
-
-    /// Scoped [`TokClient::new_server`] for only the partitions in `mask` (§15.2):
-    /// unchanged partitions keep their `given_up` history intact.
-    pub fn new_server_mask(&mut self, mask: PartMask) {
-        if mask == PartMask::ALL {
-            self.new_server();
-            return;
-        }
-        if mask.is_empty() {
-            return;
-        }
-        let mut drop_keys = Vec::new();
-        for k in self.given_up.keys() {
-            if mask.contains_key(k) {
-                drop_keys.push(*k);
-            }
-        }
-        for k in drop_keys {
-            self.forget_given_up(&k);
-        }
-    }
-
-    /// Scoped [`TokClient::new_server_mask`] recording the new shard's sequence
-    /// floor `min_seq` (`epoch << 40`): refuses any late pre-migration grant
-    /// `<= min_seq` that was not already held when this report snapshot ran.
-    pub fn new_server_mask_seq(&mut self, mask: PartMask, min_seq: u64) {
-        if min_seq == 0 {
-            self.new_server_mask(mask);
-            return;
-        }
-        if mask.is_empty() {
-            return;
-        }
-        if self.min_seq_part.len() < 64 {
-            self.min_seq_part.resize(64, 0);
-        }
-        for p in 0..64usize {
-            if (mask.parts >> p) & 1 != 0
-                && let Some(slot) = self.min_seq_part.get_mut(p)
-            {
-                *slot = (*slot).max(min_seq);
-            }
-        }
-        if mask.fsm {
-            self.min_seq_fsm = self.min_seq_fsm.max(min_seq);
-        }
-        let mut drop_keys = Vec::new();
-        for (k, &(g, _)) in &self.given_up {
-            if mask.contains_key(k) && g <= min_seq {
-                drop_keys.push(*k);
-            }
-        }
-        for k in drop_keys {
-            self.forget_given_up(&k);
-        }
-    }
-
-    /// Finish a revoke keeping `kept`; returns the reply for the server.
-    /// `idle`: this node has no token request in flight (a key not held
-    /// is answered [`NOTHING_HELD`]).
-    pub fn end_revoke_idle(
-        &mut self,
-        ticket: u64,
-        key: TokenKey,
-        kept: Mode,
-        idle: bool,
-    ) -> TokRevokeReply {
-        let mut r = self.end_revoke(ticket, key, kept);
-        if idle && r.seq == 0 && kept == Mode::Nl {
-            r.seq = NOTHING_HELD;
-        }
-        self.answered(key, ticket);
-        r
-    }
-
-    /// A revoke of `key` at `ticket` was answered with what this node
-    /// holds: the server takes that answer for every grant of the key up
-    /// to the ticket, so one of them still on its way here (its request
-    /// timed out, or the reply is late) must never be installed (two
-    /// nodes would hold the key, wi9; or the server would wait for a
-    /// grant the node never had, wi12).
     pub fn answered(&mut self, key: TokenKey, ticket: u64) {
         if ticket == 0 || ticket == NOTHING_HELD {
             return;
@@ -1760,14 +1925,37 @@ impl TokClient {
         }
     }
 
-    /// Finish a revoke keeping `kept`; returns the reply for the server.
-    pub fn end_revoke(&mut self, ticket: u64, key: TokenKey, kept: Mode) -> TokRevokeReply {
-        self.end_revoke_range(ticket, key, kept, Range64::FULL)
+    pub fn end_revoke_idle(
+        &mut self,
+        ticket: u64,
+        key: TokenKey,
+        kept: Mode,
+        idle: bool,
+    ) -> TokRevokeReply {
+        let mut r = self.end_revoke_range(ticket, key, kept, Range64::FULL);
+        if idle && r.seq == 0 && kept == Mode::Nl {
+            r.seq = NOTHING_HELD;
+        }
+        self.answered(key, ticket);
+        r
     }
 
-    /// [`TokClient::end_revoke`] of the bytes `r` of a range key: they are
-    /// given up down to `kept`, the rest of the holding stays; the reply
-    /// lists the ranges still held.
+    pub fn end_revoke_range_idle(
+        &mut self,
+        ticket: u64,
+        key: TokenKey,
+        kept: Mode,
+        r: Range64,
+        idle: bool,
+    ) -> TokRevokeReply {
+        let mut rep = self.end_revoke_range(ticket, key, kept, r);
+        if idle && rep.seq == 0 && kept == Mode::Nl {
+            rep.seq = NOTHING_HELD;
+        }
+        self.answered(key, ticket);
+        rep
+    }
+
     pub fn end_revoke_range(
         &mut self,
         ticket: u64,
@@ -1846,19 +2034,472 @@ impl TokClient {
         }
     }
 
-    /// Everything held, for `TokRelinquish` at unmount. Clears the cache.
-    /// Everything held, for a new token server's `TokReport` (§15.2).
-    /// A page of the report to a new token server (§15.2): tokens
-    /// `cursor..` of a snapshot taken at cursor 0 (a page is one message;
-    /// a node can hold more tokens than one carries). The cursor of the
-    /// next page, if any.
+    pub fn can_shed(&self, key: &TokenKey, idle: bool) -> bool {
+        !key.is_range()
+            && self.toks.get(key).is_some_and(|h| {
+                h.pins == 0 && !h.revoking && (h.mode == Mode::Xw || (idle && h.mode == Mode::Ro))
+            })
+    }
+
+    pub fn shed(&mut self, key: &TokenKey, idle: bool) -> bool {
+        if !self.can_shed(key, idle) {
+            return false;
+        }
+        let seq = match self.toks.remove(key) {
+            Some(h) => {
+                if h.mode != Mode::Nl {
+                    self.cached_count -= 1;
+                }
+                h.seq
+            }
+            None => 0,
+        };
+        self.fresh.remove(key);
+        self.give_up(*key, seq);
+        true
+    }
+
+    fn new_server(&mut self) {
+        self.given_up.clear();
+        self.given_up_order.clear();
+    }
+
+    fn new_server_mask(&mut self, mask: PartMask) {
+        if mask == PartMask::ALL {
+            self.new_server();
+            return;
+        }
+        if mask.is_empty() {
+            return;
+        }
+        let mut drop_keys = Vec::new();
+        for k in self.given_up.keys() {
+            if mask.contains_key(k) {
+                drop_keys.push(*k);
+            }
+        }
+        for k in drop_keys {
+            self.forget_given_up(&k);
+        }
+    }
+
+    fn new_server_mask_seq(&mut self, mask: PartMask, min_seq: u64) {
+        if min_seq == 0 {
+            self.new_server_mask(mask);
+            return;
+        }
+        if mask.is_empty() {
+            return;
+        }
+        if self.min_seq_part.len() < 64 {
+            self.min_seq_part.resize(64, 0);
+        }
+        for p in 0..64usize {
+            if (mask.parts >> p) & 1 != 0
+                && let Some(slot) = self.min_seq_part.get_mut(p)
+            {
+                *slot = (*slot).max(min_seq);
+            }
+        }
+        if mask.fsm {
+            self.min_seq_fsm = self.min_seq_fsm.max(min_seq);
+        }
+        let mut drop_keys = Vec::new();
+        for (k, &(g, _)) in &self.given_up {
+            if mask.contains_key(k) && g <= min_seq {
+                drop_keys.push(*k);
+            }
+        }
+        for k in drop_keys {
+            self.forget_given_up(&k);
+        }
+    }
+
+    fn append_report(&self, mask: PartMask, out: &mut Vec<tess_proto::msg::HeldToken>) {
+        for (k, h) in self
+            .toks
+            .iter()
+            .filter(|(k, h)| h.mode != Mode::Nl && mask.contains_key(k))
+        {
+            if !k.is_range() {
+                out.push(tess_proto::msg::HeldToken {
+                    key: *k,
+                    mode: h.mode,
+                    ranges: vec![Range64::FULL],
+                    seq: h.seq,
+                });
+                continue;
+            }
+            for m in [Mode::Ro, Mode::Xw] {
+                let ranges: Vec<Range64> = h
+                    .segs
+                    .iter()
+                    .filter(|(_, x)| *x == m)
+                    .map(|(r, _)| *r)
+                    .collect();
+                if !ranges.is_empty() {
+                    out.push(tess_proto::msg::HeldToken {
+                        key: *k,
+                        mode: m,
+                        ranges,
+                        seq: h.seq,
+                    });
+                }
+            }
+        }
+    }
+
+    fn append_busy(&self, max: usize, out: &mut Vec<(TokenKey, Mode, u32, u32, bool, bool, u64)>) {
+        for (k, h) in &self.toks {
+            if out.len() >= max {
+                return;
+            }
+            if h.pins > 0 || h.revoking || h.fresh {
+                out.push((
+                    *k,
+                    h.mode,
+                    h.pins,
+                    h.xpins,
+                    h.revoking,
+                    h.fresh,
+                    h.hold_until_ms,
+                ));
+            }
+        }
+    }
+
+    fn take_all_into(&mut self, out: &mut Vec<(TokenKey, Mode, Range64)>) {
+        self.cached_count = 0;
+        for k in core::mem::take(&mut self.toks).into_keys() {
+            out.push((k, Mode::Nl, Range64::FULL));
+        }
+        self.fresh.clear();
+    }
+}
+
+/// One file system's token cache on a node, sharded across 64 independent
+/// [`LocalTokBucket`] instances (§11.2).
+#[derive(Debug)]
+pub struct TokClient {
+    buckets: Vec<Option<alloc::boxed::Box<LocalTokBucket>>>,
+    /// Per-requester report snapshots being sent in pages ([`TokClient::report_page_for`]).
+    report_snaps: BTreeMap<NodeId, Vec<tess_proto::msg::HeldToken>>,
+}
+
+impl Default for TokClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Tokens per report page (about 50 bytes each; a message body is at most
+/// 1 MiB).
+pub const REPORT_PAGE: usize = 8192;
+
+impl TokClient {
+    pub fn new() -> Self {
+        let mut buckets = Vec::with_capacity(NUM_LOCAL_TOK_BUCKETS);
+        for _ in 0..NUM_LOCAL_TOK_BUCKETS {
+            buckets.push(Some(alloc::boxed::Box::new(LocalTokBucket::new())));
+        }
+        Self {
+            buckets,
+            report_snaps: BTreeMap::new(),
+        }
+    }
+
+    /// Detach bucket `idx` (`0..64`) for lock-independent single-bucket access (§11.2).
+    pub fn take_bucket(&mut self, idx: usize) -> Option<alloc::boxed::Box<LocalTokBucket>> {
+        self.buckets.get_mut(idx).and_then(Option::take)
+    }
+
+    /// Re-attach a previously detached bucket `idx`.
+    pub fn put_bucket(&mut self, idx: usize, b: alloc::boxed::Box<LocalTokBucket>) {
+        if let Some(slot) = self.buckets.get_mut(idx) {
+            *slot = Some(b);
+        }
+    }
+
+    #[inline]
+    fn bucket(&self, key: &TokenKey) -> Option<&LocalTokBucket> {
+        self.buckets
+            .get(local_tok_bucket(key))
+            .and_then(|o| o.as_deref())
+    }
+
+    #[inline]
+    fn bucket_mut(&mut self, key: &TokenKey) -> Option<&mut LocalTokBucket> {
+        self.buckets
+            .get_mut(local_tok_bucket(key))
+            .and_then(|o| o.as_deref_mut())
+    }
+
+    pub fn mode(&self, key: &TokenKey) -> Mode {
+        self.bucket(key).map_or(Mode::Nl, |b| b.mode(key))
+    }
+
+    /// Usable for `mode` right now (held and not being revoked).
+    pub fn usable(&self, key: &TokenKey, mode: Mode) -> bool {
+        self.bucket(key).is_some_and(|b| b.usable(key, mode))
+    }
+
+    /// Whether bytes `r` of range key `key` are held in `mode` and not being
+    /// revoked right now.
+    pub fn usable_range(&self, key: &TokenKey, mode: Mode, r: Range64) -> bool {
+        self.bucket(key)
+            .is_some_and(|b| b.usable_range(key, mode, r))
+    }
+
+    /// Mark the token used (clears the post-grant grace).
+    pub fn touch(&mut self, key: &TokenKey) {
+        if let Some(b) = self.bucket_mut(key) {
+            b.touch(key);
+        }
+    }
+
+    pub fn pin(&mut self, key: &TokenKey, mode: Mode) -> Pin {
+        self.bucket_mut(key)
+            .map_or(Pin::Acquire, |b| b.pin(key, mode))
+    }
+
+    pub fn unpin(&mut self, key: &TokenKey) {
+        if let Some(b) = self.bucket_mut(key) {
+            b.unpin(key);
+        }
+    }
+
+    /// Release a pin taken in `mode`.
+    pub fn unpin_mode(&mut self, key: &TokenKey, mode: Mode) {
+        if let Some(b) = self.bucket_mut(key) {
+            b.unpin_mode(key, mode);
+        }
+    }
+
+    /// Pin the bytes `r` of range key `key` in `mode` (§9.2): a revoke of
+    /// bytes overlapping them waits until [`TokClient::unpin_range`].
+    pub fn pin_range(&mut self, key: &TokenKey, mode: Mode, r: Range64) -> Pin {
+        self.bucket_mut(key)
+            .map_or(Pin::Acquire, |b| b.pin_range(key, mode, r))
+    }
+
+    /// Release a pin [`TokClient::pin_range`] took.
+    pub fn unpin_range(&mut self, key: &TokenKey, mode: Mode, r: Range64) {
+        if let Some(b) = self.bucket_mut(key) {
+            b.unpin_range(key, mode, r);
+        }
+    }
+
+    /// The bytes of range key `key` held, and in which modes.
+    pub fn ranges(&self, key: &TokenKey) -> Segs {
+        self.bucket(key).map_or_else(Vec::new, |b| b.ranges(key))
+    }
+
+    /// Pins of `key` that need `Xw`.
+    pub fn xpins(&self, key: &TokenKey) -> u32 {
+        self.bucket(key).map_or(0, |b| b.xpins(key))
+    }
+
+    /// Lower the held mode of a pinned token whose holder answers a
+    /// revoke keeping `mode` (the reply tells the server).
+    pub fn lower(&mut self, key: &TokenKey, mode: Mode) {
+        if let Some(b) = self.bucket_mut(key) {
+            b.lower(key, mode);
+        }
+    }
+
+    /// Grant sequence of the held mode of `key` (0 if not held).
+    pub fn seq(&self, key: &TokenKey) -> u64 {
+        self.bucket(key).map_or(0, |b| b.seq(key))
+    }
+
+    /// Tokens cached (held in a mode other than `Nl`).
+    pub fn cached(&self) -> usize {
+        self.buckets.iter().flatten().map(|b| b.cached()).sum()
+    }
+
+    pub fn pins(&self, key: &TokenKey) -> u32 {
+        self.bucket(key).map_or(0, |b| b.pins(key))
+    }
+
+    /// A grant arrived. Grants never lower a held mode.
+    pub fn granted(&mut self, key: TokenKey, mode: Mode, seq: u64) {
+        self.granted_at(key, mode, seq, 0);
+    }
+
+    /// [`TokClient::granted`] at `now_ms` (non-zero): a token this node had
+    /// to give up before (or lower) is kept [`HOLD_MS`] before a revoke.
+    pub fn granted_at(&mut self, key: TokenKey, mode: Mode, seq: u64, now_ms: u64) {
+        self.granted_range_at(key, mode, Range64::FULL, seq, now_ms);
+    }
+
+    /// [`TokClient::granted_at`] of the bytes `range` of a range key (all
+    /// of a key of another kind): parts held in `Xw` stay so. Returns the
+    /// span of the bytes it adds to what was held (range keys): pages
+    /// cached there may be older than another node's writes.
+    pub fn granted_range_at(
+        &mut self,
+        key: TokenKey,
+        mode: Mode,
+        range: Range64,
+        seq: u64,
+        now_ms: u64,
+    ) -> Option<Range64> {
+        self.bucket_mut(&key)
+            .and_then(|b| b.granted_range_at(key, mode, range, seq, now_ms))
+    }
+
+    /// A token granted unasked, along with another (prefetch): installed
+    /// like [`TokClient::granted`] but without the post-grant grace (no
+    /// operation of this node is waiting for it).
+    pub fn granted_extra(&mut self, key: TokenKey, mode: Mode, seq: u64) -> Option<Range64> {
+        self.bucket_mut(&key)
+            .and_then(|b| b.granted_extra(key, mode, seq))
+    }
+
+    /// An operation that waited for tokens has used them: end the
+    /// post-grant grace of every token `f` selects.
+    pub fn used(&mut self, f: impl Fn(&TokenKey) -> bool) {
+        for b in self.buckets.iter_mut().flatten() {
+            b.used(&f);
+        }
+    }
+
+    /// Start handling a revoke of `key`. `force` skips the post-grant grace.
+    pub fn begin_revoke(&mut self, key: &TokenKey, force: bool) -> Revoke {
+        self.begin_revoke_at(key, force, 0)
+    }
+
+    /// [`TokClient::begin_revoke`] at `now_ms`.
+    pub fn begin_revoke_at(&mut self, key: &TokenKey, force: bool, now_ms: u64) -> Revoke {
+        self.begin_revoke_range_at(key, Range64::FULL, force, now_ms)
+    }
+
+    /// [`TokClient::begin_revoke_at`] of the bytes `r` of a range key (§9.2).
+    pub fn begin_revoke_range_at(
+        &mut self,
+        key: &TokenKey,
+        r: Range64,
+        force: bool,
+        now_ms: u64,
+    ) -> Revoke {
+        self.bucket_mut(key)
+            .map_or(Revoke::Proceed { held: Mode::Nl }, |b| {
+                b.begin_revoke_range_at(key, r, force, now_ms)
+            })
+    }
+
+    /// Tokens that hold up a revoke now, for diagnosis, at most `max`.
+    pub fn busy(&self, max: usize) -> Vec<(TokenKey, Mode, u32, u32, bool, bool, u64)> {
+        let mut out = Vec::new();
+        for b in self.buckets.iter().flatten() {
+            b.append_busy(max, &mut out);
+            if out.len() >= max {
+                break;
+            }
+        }
+        out
+    }
+
+    /// A new token server rebuilds its table from this node's report:
+    /// its seqs are not comparable with the old server's.
+    pub fn new_server(&mut self) {
+        for b in self.buckets.iter_mut().flatten() {
+            b.new_server();
+        }
+    }
+
+    /// Scoped [`TokClient::new_server`] for only the partitions in `mask` (§15.2).
+    pub fn new_server_mask(&mut self, mask: PartMask) {
+        if mask == PartMask::ALL {
+            self.new_server();
+            return;
+        }
+        if mask.is_empty() {
+            return;
+        }
+        for b in self.buckets.iter_mut().flatten() {
+            b.new_server_mask(mask);
+        }
+    }
+
+    /// Scoped [`TokClient::new_server_mask`] recording the new shard's sequence floor `min_seq`.
+    pub fn new_server_mask_seq(&mut self, mask: PartMask, min_seq: u64) {
+        if min_seq == 0 {
+            self.new_server_mask(mask);
+            return;
+        }
+        if mask.is_empty() {
+            return;
+        }
+        for b in self.buckets.iter_mut().flatten() {
+            b.new_server_mask_seq(mask, min_seq);
+        }
+    }
+
+    /// Finish a revoke keeping `kept`; returns the reply for the server.
+    pub fn end_revoke_idle(
+        &mut self,
+        ticket: u64,
+        key: TokenKey,
+        kept: Mode,
+        idle: bool,
+    ) -> TokRevokeReply {
+        self.bucket_mut(&key).map_or_else(
+            || TokRevokeReply {
+                ticket,
+                key,
+                kept_mode: kept,
+                kept: Vec::new(),
+                seq: if idle && kept == Mode::Nl {
+                    NOTHING_HELD
+                } else {
+                    0
+                },
+                data: None,
+            },
+            |b| b.end_revoke_idle(ticket, key, kept, idle),
+        )
+    }
+
+    /// A revoke of `key` at `ticket` was answered with what this node holds.
+    pub fn answered(&mut self, key: TokenKey, ticket: u64) {
+        if let Some(b) = self.bucket_mut(&key) {
+            b.answered(key, ticket);
+        }
+    }
+
+    /// Finish a revoke keeping `kept`; returns the reply for the server.
+    pub fn end_revoke(&mut self, ticket: u64, key: TokenKey, kept: Mode) -> TokRevokeReply {
+        self.end_revoke_range(ticket, key, kept, Range64::FULL)
+    }
+
+    /// [`TokClient::end_revoke`] of the bytes `r` of a range key.
+    pub fn end_revoke_range(
+        &mut self,
+        ticket: u64,
+        key: TokenKey,
+        kept: Mode,
+        r: Range64,
+    ) -> TokRevokeReply {
+        self.bucket_mut(&key).map_or_else(
+            || TokRevokeReply {
+                ticket,
+                key,
+                kept_mode: kept,
+                kept: Vec::new(),
+                seq: 0,
+                data: None,
+            },
+            |b| b.end_revoke_range(ticket, key, kept, r),
+        )
+    }
+
     pub fn report_page(&mut self, cursor: u64) -> (Vec<tess_proto::msg::HeldToken>, Option<u64>) {
         self.report_page_for(0, PartMask::ALL, 0, cursor)
     }
 
     /// Scoped [`TokClient::report_page`] for requester `from` covering `mask`
-    /// with sequence floor `min_seq` (§9.7, §15.2): concurrent report streams
-    /// from several token manager shards keep independent snapshots.
+    /// with sequence floor `min_seq` (§9.7, §15.2).
     pub fn report_page_for(
         &mut self,
         from: NodeId,
@@ -1895,81 +2536,25 @@ impl TokClient {
             return Vec::new();
         }
         let mut out = Vec::new();
-        for (k, h) in self
-            .toks
-            .iter()
-            .filter(|(k, h)| h.mode != Mode::Nl && mask.contains_key(k))
-        {
-            if !k.is_range() {
-                out.push(tess_proto::msg::HeldToken {
-                    key: *k,
-                    mode: h.mode,
-                    ranges: vec![Range64::FULL],
-                    seq: h.seq,
-                });
-                continue;
-            }
-            // One entry per mode held, with its ranges.
-            for m in [Mode::Ro, Mode::Xw] {
-                let ranges: Vec<Range64> = h
-                    .segs
-                    .iter()
-                    .filter(|(_, x)| *x == m)
-                    .map(|(r, _)| *r)
-                    .collect();
-                if !ranges.is_empty() {
-                    out.push(tess_proto::msg::HeldToken {
-                        key: *k,
-                        mode: m,
-                        ranges,
-                        seq: h.seq,
-                    });
-                }
-            }
+        for b in self.buckets.iter().flatten() {
+            b.append_report(mask, &mut out);
         }
         out
     }
 
-    /// Whether `key` may be given back of this node's own accord
-    /// ([`TokClient::shed`]): unpinned, no revoke of it under way, not a
-    /// range key, and held in `Xw` (no upgrade can be on its way) or, with
-    /// `idle` (no request of the mount on its way), in `Ro`.
     pub fn can_shed(&self, key: &TokenKey, idle: bool) -> bool {
-        !key.is_range()
-            && self.toks.get(key).is_some_and(|h| {
-                h.pins == 0 && !h.revoking && (h.mode == Mode::Xw || (idle && h.mode == Mode::Ro))
-            })
+        self.bucket(key).is_some_and(|b| b.can_shed(key, idle))
     }
 
-    /// Give `key` back of this node's own accord (a unit of inode records
-    /// all freed here, or that of a file whose unlink ships to its
-    /// directory's metanode, §9.8); the caller relinquishes it to the
-    /// server. Its grant is remembered as given up, as after a revoke to
-    /// `Nl`.
     pub fn shed(&mut self, key: &TokenKey, idle: bool) -> bool {
-        if !self.can_shed(key, idle) {
-            return false;
-        }
-        let seq = match self.toks.remove(key) {
-            Some(h) => {
-                if h.mode != Mode::Nl {
-                    self.cached_count -= 1;
-                }
-                h.seq
-            }
-            None => 0,
-        };
-        self.fresh.remove(key);
-        self.give_up(*key, seq);
-        true
+        self.bucket_mut(key).is_some_and(|b| b.shed(key, idle))
     }
 
     pub fn take_all(&mut self) -> TokRelinquish {
-        self.cached_count = 0;
-        let keys = core::mem::take(&mut self.toks)
-            .into_keys()
-            .map(|k| (k, Mode::Nl, Range64::FULL))
-            .collect();
+        let mut keys = Vec::new();
+        for b in self.buckets.iter_mut().flatten() {
+            b.take_all_into(&mut keys);
+        }
         TokRelinquish { keys }
     }
 }
@@ -2577,11 +3162,11 @@ mod tests {
 
     fn agree(ts: &TokServer, c: &BTreeMap<NodeId, TokClient>, nodes: &[NodeId]) {
         for &n in nodes {
-            let mut want: Segs = ts.fss[&FS][&FILE]
-                .holders
-                .iter()
-                .filter(|h| h.node == n)
-                .map(|h| (h.range, h.mode))
+            let mut want: Segs = ts
+                .holder_ranges(&FS, &FILE)
+                .into_iter()
+                .filter(|(node, _, _, _)| *node == n)
+                .map(|(_, range, mode, _)| (range, mode))
                 .collect();
             normalize(&mut want);
             assert_eq!(c[&n].ranges(&FILE), want, "node {n}");
@@ -3146,7 +3731,7 @@ mod tests {
         acquire(&mut ts, &mut clients, 1, Mode::Xw);
         let first = clients
             .get(&1)
-            .map(|c: &TokClient| c.toks[&META].seq)
+            .map(|c: &TokClient| c.seq(&META))
             .unwrap_or(0);
         let mut c1 = clients.remove(&1).unwrap_or_default();
         ts.relinquish(FS, 1, &c1.take_all());
@@ -3154,7 +3739,7 @@ mod tests {
         acquire(&mut ts, &mut clients, 2, Mode::Xw);
         let second = clients
             .get(&2)
-            .map(|c: &TokClient| c.toks[&META].seq)
+            .map(|c: &TokClient| c.seq(&META))
             .unwrap_or(0);
         assert!(second > first, "{second} after {first}");
     }
@@ -3481,7 +4066,12 @@ mod tests {
     fn cached_count_matches_live_modes() {
         let mut c = TokClient::new();
         let check = |c: &TokClient| {
-            let expected = c.toks.values().filter(|h| h.mode != Mode::Nl).count();
+            let expected: usize = c
+                .buckets
+                .iter()
+                .flatten()
+                .map(|b| b.toks.values().filter(|h| h.mode != Mode::Nl).count())
+                .sum();
             assert_eq!(c.cached(), expected);
         };
         check(&c);

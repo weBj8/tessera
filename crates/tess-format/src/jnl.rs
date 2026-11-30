@@ -302,6 +302,9 @@ pub mod kind {
     /// A lazy group: a replay applies the images of every group from
     /// the one named on (§8.6).
     pub const IMAGES_FROM: u8 = 75;
+    /// Physiological logical redo byte-span delta for an existing metadata
+    /// unit (`INCOMPAT_LOGICAL_LOG`, §8.1).
+    pub const UNIT_PATCH: u8 = 76;
     pub const ORPHAN_ADD: u8 = 80;
     pub const ORPHAN_DEL: u8 = 81;
     pub const CHECKPOINT: u8 = 90;
@@ -450,6 +453,17 @@ pub enum LogRecord<'a> {
     /// not down) and flushed: a replay skips it (§8.6).
     DataRetired {
         id: u64,
+    },
+    /// Physiological logical redo delta for an existing metadata unit (§8.1,
+    /// `INCOMPAT_LOGICAL_LOG`): `spans` encodes compact `(off: u32, len: u32,
+    /// bytes[len])` patches applied idempotently when on-disk `lsn < target_lsn`.
+    UnitPatch {
+        addr: DiskAddr,
+        alt: [DiskAddr; 2],
+        block_type: u16,
+        unit_len: u32,
+        target_lsn: u64,
+        spans: &'a [u8],
     },
     /// The group's units are home but not flushed before the next full
     /// group, nor are those of the groups since the one starting at `lsn`
@@ -777,6 +791,30 @@ impl<'a> LogRecord<'a> {
             }
             DATA_RETIRED => Self::DataRetired { id: r.u64()? },
             IMAGES_FROM => Self::ImagesFrom { lsn: r.u64()? },
+            UNIT_PATCH => {
+                let addr = r.get()?;
+                let alt = [r.get()?, r.get()?];
+                r.zeros(4)?;
+                let block_type = r.u16()?;
+                r.zeros(2)?;
+                let unit_len = r.u32()?;
+                let target_lsn = r.u64()?;
+                let slen = r.u32()? as usize;
+                r.zeros(4)?;
+                if unit_len == 0 || slen == 0 {
+                    return Err(FormatError::OutOfRange);
+                }
+                let spans = r.take(slen)?;
+                validate_unit_patch_spans(unit_len as usize, spans)?;
+                Self::UnitPatch {
+                    addr,
+                    alt,
+                    block_type,
+                    unit_len,
+                    target_lsn,
+                    spans,
+                }
+            }
             DATA_IMAGE => {
                 let id = r.u64()?;
                 let addr = r.get()?;
@@ -854,6 +892,7 @@ impl<'a> LogRecord<'a> {
             Self::DataImage { .. } => DATA_IMAGE,
             Self::DataRetired { .. } => DATA_RETIRED,
             Self::ImagesFrom { .. } => IMAGES_FROM,
+            Self::UnitPatch { .. } => UNIT_PATCH,
             Self::WriteIntent { .. } => WRITE_INTENT,
             Self::OrphanAdd { .. } => ORPHAN_ADD,
             Self::OrphanDel { .. } => ORPHAN_DEL,
@@ -885,6 +924,7 @@ impl<'a> LogRecord<'a> {
             Self::BlockImageCopies { image, .. } => 48 + image.len(),
             Self::DataImage { data, .. } => 72 + data.len(),
             Self::DataRetired { .. } | Self::ImagesFrom { .. } => 8,
+            Self::UnitPatch { spans, .. } => 64 + spans.len(),
             Self::WriteIntent { .. } => 24,
             Self::OrphanAdd { .. } | Self::OrphanDel { .. } => 16,
             Self::Checkpoint { .. } => 16,
@@ -1108,6 +1148,29 @@ impl<'a> LogRecord<'a> {
             }
             Self::DataRetired { id } => w.u64(*id)?,
             Self::ImagesFrom { lsn } => w.u64(*lsn)?,
+            Self::UnitPatch {
+                addr,
+                alt,
+                block_type,
+                unit_len,
+                target_lsn,
+                spans,
+            } => {
+                if *unit_len == 0 || spans.is_empty() {
+                    return Err(FormatError::OutOfRange);
+                }
+                w.put(addr)?;
+                w.put(&alt[0])?;
+                w.put(&alt[1])?;
+                w.zeros(4)?;
+                w.u16(*block_type)?;
+                w.zeros(2)?;
+                w.u32(*unit_len)?;
+                w.u64(*target_lsn)?;
+                w.u32(u32::try_from(spans.len()).map_err(|_| FormatError::OutOfRange)?)?;
+                w.zeros(4)?;
+                w.bytes(spans)?;
+            }
             Self::DataImage {
                 id,
                 addr,
@@ -1149,4 +1212,94 @@ impl<'a> LogRecord<'a> {
         }
         Ok(())
     }
+}
+
+/// Validate encoded `UnitPatch` spans (`(off: u32, len: u32, bytes[len])`
+/// repeated) against `unit_len` (§8.1).
+pub fn validate_unit_patch_spans(unit_len: usize, spans: &[u8]) -> Result<(), FormatError> {
+    let mut r = Reader::new(spans);
+    let mut count = 0usize;
+    while r.remaining() > 0 {
+        let off = r.u32()? as usize;
+        let len = r.u32()? as usize;
+        if len == 0 {
+            return Err(FormatError::Inconsistent);
+        }
+        let end = off.checked_add(len).ok_or(FormatError::OutOfRange)?;
+        if end > unit_len {
+            return Err(FormatError::OutOfRange);
+        }
+        let _ = r.take(len)?;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(FormatError::Inconsistent);
+    }
+    Ok(())
+}
+
+/// Encode changed byte spans between `base` and `cur` (same length) into `out`
+/// as repeated `(off: u32, len: u32, bytes)` entries (§8.1).
+///
+/// Adjacent differing spans separated by at most 16 equal bytes are coalesced
+/// to avoid per-span header overhead. Returns `Some(written)` iff `cur`
+/// differs from `base` and the encoded spans fit within `out` (callers pass a
+/// buffer bounded to `< unit.len() / 2` so wide rewrites fall back to full
+/// block images).
+pub fn encode_unit_patch_spans(base: &[u8], cur: &[u8], out: &mut [u8]) -> Option<usize> {
+    const MERGE_GAP: usize = 16;
+    if base.len() != cur.len() || cur.is_empty() {
+        return None;
+    }
+    let n = cur.len();
+    let mut pos = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        if base.get(i) == cur.get(i) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < n {
+            if base.get(i) != cur.get(i) {
+                i += 1;
+                continue;
+            }
+            // Look ahead up to MERGE_GAP bytes for another difference.
+            let mut gap = 0usize;
+            while gap < MERGE_GAP && i + gap < n && base.get(i + gap) == cur.get(i + gap) {
+                gap += 1;
+            }
+            if gap < MERGE_GAP && i + gap < n {
+                i += gap + 1;
+            } else {
+                break;
+            }
+        }
+        let len = i - start;
+        let need = 8 + len;
+        let dst = out.get_mut(pos..pos.checked_add(need)?)?;
+        let mut w = Writer::new(dst);
+        w.u32(u32::try_from(start).ok()?).ok()?;
+        w.u32(u32::try_from(len).ok()?).ok()?;
+        w.bytes(cur.get(start..i)?).ok()?;
+        pos += need;
+    }
+    if pos == 0 { None } else { Some(pos) }
+}
+
+/// Apply validated `UnitPatch` spans onto `unit` in place (§8.1).
+pub fn apply_unit_patch_spans(unit: &mut [u8], spans: &[u8]) -> Result<(), FormatError> {
+    let mut r = Reader::new(spans);
+    while r.remaining() > 0 {
+        let off = r.u32()? as usize;
+        let len = r.u32()? as usize;
+        let end = off.checked_add(len).ok_or(FormatError::OutOfRange)?;
+        let bytes = r.take(len)?;
+        unit.get_mut(off..end)
+            .ok_or(FormatError::OutOfRange)?
+            .copy_from_slice(bytes);
+    }
+    Ok(())
 }

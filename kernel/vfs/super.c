@@ -64,12 +64,19 @@ static struct inode *tess_alloc_inode(struct super_block *sb)
 	ti->sf_prev_ino = 0;
 	ti->sf_cursor = 0;
 	ti->sf_batches = 0;
+	init_rwsem(&ti->ext_rwsem);
+	ti->exts = NULL;
+	ti->n_exts = 0;
+	ti->cap_exts = 0;
+	ti->ext_gen = 0;
+	atomic_long_set(&ti->local_ext_gen, 0);
 	return &ti->vfs;
 }
 
 static void tess_free_inode(struct inode *inode)
 {
 	tess_dircache_drop(inode);
+	tess_extcache_free(inode);
 	kmem_cache_free(tess_inode_cachep, TESS_I(inode));
 }
 
@@ -81,17 +88,44 @@ static void tess_free_inode(struct inode *inode)
  * held (dropped meanwhile). `full`: the periodic commit's group, else an
  * fsync's, which may be lazy (§8.6).
  */
+/*
+ * Commit every dirty unit with GPFS-style Group Commit (§8.1, §9.5):
+ * concurrent durability callers piggyback onto an in-flight or next leader
+ * group so N parallel fsyncs coalesce into one journal commit group, while
+ * commit I/O runs without s->meta_rwsem.
+ */
 int tess_commit_unlocked_flushed(struct tess_sb *s, bool full,
 				 bool *flushed_files)
 {
 	struct tess_commit *c = NULL;
+	s64 want = atomic64_inc_return(&s->jnl_seq);
+	s64 batch;
 	int err, ioerr;
 
 	if (flushed_files)
 		*flushed_files = false;
+	while (READ_ONCE(s->committing) && s->commit_starter != current) {
+		if (READ_ONCE(s->expelled))
+			return -EIO;
+		tess_unlock(s);
+		wait_event(s->jnl_wq,
+			   !READ_ONCE(s->committing) || READ_ONCE(s->expelled));
+		tess_lock(s);
+		if (READ_ONCE(s->expelled))
+			return -EIO;
+		if (!full && !flushed_files &&
+		    atomic64_read(&s->jnl_committed) >= want)
+			return 0;
+	}
+	batch = atomic64_read(&s->jnl_seq);
 	err = TESS_RUN(s, tess_fs_sync_begin(s->fs, full, &c));
-	if (!c)
+	if (!c) {
+		if (!err && atomic64_read(&s->jnl_committed) < batch) {
+			atomic64_set(&s->jnl_committed, batch);
+			wake_up_all(&s->jnl_wq);
+		}
 		return err;
+	}
 	WRITE_ONCE(s->committing, true);
 	tess_unlock(s);
 	ioerr = tess_commit_run_flushed(s, c, flushed_files);
@@ -101,9 +135,12 @@ int tess_commit_unlocked_flushed(struct tess_sb *s, bool full,
 		tess_fs_io_error(s->fs);
 		tess_check_errors(s);
 		err = ioerr;
+	} else if (atomic64_read(&s->jnl_committed) < batch) {
+		atomic64_set(&s->jnl_committed, batch);
 	}
 	WRITE_ONCE(s->committing, false);
 	wake_up_all(&s->commit_wq);
+	wake_up_all(&s->jnl_wq);
 	tess_data_committed(s);
 	return err;
 }
@@ -304,12 +341,15 @@ static void tess_sb_free(struct tess_sb *s)
 		return;
 	if (!list_empty(&s->list)) {
 		tess_mount_unregister(s);
+		tess_tok_attach_all(s);
 		/* Give back every token (the TS forgets this node's holds);
 		 * an expelled mount has none left. */
-		mutex_lock(&tm.lock);
+		tess_ctl_lock();
 		tess_fs_tok_release_all(s->fs, tm.node);
 		tess_run_actions();
-		mutex_unlock(&tm.lock);
+		tess_ctl_unlock();
+	} else {
+		tess_tok_attach_all(s);
 	}
 	/* An unlock that saw the mount still up may have queued it. */
 	cancel_work_sync(&s->commit_work);
@@ -322,6 +362,7 @@ static void tess_sb_free(struct tess_sb *s)
 	tess_dirs_free(s);
 	tess_reap_drop(s);
 	xa_destroy(&s->open_wanted);
+	tess_sb_destroy_locks(s);
 	kfree(s->name);
 	kfree(s);
 }
@@ -433,6 +474,7 @@ int tess_shutdown(struct super_block *sb, u32 flags)
 	err = TESS_RUN(s, tess_fs_shutdown(s->fs,
 					   flags != FS_SHUTDOWN_FLAGS_NOLOGFLUSH));
 	WRITE_ONCE(s->expelled, true);
+	wake_up_all(&s->jnl_wq);
 	tess_unlock(s);
 	pr_warn("tessera: file system %16phN shut down (flags %u): %d\n",
 		s->fs_id, flags, err);
@@ -505,13 +547,13 @@ static void tess_withdraw_work(struct work_struct *w)
 
 	if (READ_ONCE(s->retired))
 		return;
-	mutex_lock(&tm.lock);
+	tess_ctl_lock();
 	acked = tess_node_withdraw_acked(tm.node, s->fs_id, false);
 	if (!acked) {
 		tess_node_tok_withdraw(tm.node, s->fs_id);
 		tess_run_actions();
 	}
-	mutex_unlock(&tm.lock);
+	tess_ctl_unlock();
 	if (acked) {
 		pr_warn("tessera: file system %16phN withdrawn: another node recovers its journal\n",
 			s->fs_id);
@@ -561,7 +603,9 @@ void tess_check_errors(struct tess_sb *s)
 		return;
 	WRITE_ONCE(s->withdrawn, true);
 	atomic_long_inc(&s->meta_gen);
+	tess_tok_all_lock(s);
 	tess_fs_withdraw(s->fs);
+	tess_tok_all_unlock(s);
 	pr_crit("tessera: file system %16phN withdraws after an I/O error\n",
 		s->fs_id);
 	queue_delayed_work(tm.wq, &s->withdraw_work, 0);
@@ -615,7 +659,7 @@ static int tess_retire_withdrawn(const u8 fs_id[16])
 	for (;;) {
 		bool acked;
 
-		mutex_lock(&tm.lock);
+		tess_ctl_lock();
 		acked = tess_node_withdraw_acked(tm.node, fs_id, false);
 		if (!acked) {
 			tess_node_tok_withdraw(tm.node, fs_id);
@@ -623,7 +667,7 @@ static int tess_retire_withdrawn(const u8 fs_id[16])
 		} else {
 			tess_node_withdraw_acked(tm.node, fs_id, true);
 		}
-		mutex_unlock(&tm.lock);
+		tess_ctl_unlock();
 		if (acked)
 			return 0;
 		if (msleep_interruptible(200))
@@ -641,7 +685,11 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	s = kzalloc(sizeof(*s), GFP_KERNEL);
 	if (!s)
 		return -ENOMEM;
-	mutex_init(&s->lock);
+	err = tess_sb_init_locks(s);
+	if (err) {
+		kfree(s);
+		return err;
+	}
 	spin_lock_init(&s->bufs_lock);
 	INIT_DELAYED_WORK(&s->sync_work, tess_sync_work);
 	INIT_WORK(&s->commit_work, tess_commit_work);
@@ -653,6 +701,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	atomic_set(&s->ioend_blocks, 0);
 	atomic_set(&s->ra_dir_active, 0);
 	atomic_long_set(&s->rec_all, 1);
+	atomic_long_set(&s->obj_all, 1);
 	init_waitqueue_head(&s->ioend_wq);
 	mutex_init(&s->alloc_lock);
 	INIT_DELAYED_WORK(&s->alloc_work, tess_alloc_work);
@@ -665,7 +714,6 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	INIT_LIST_HEAD(&s->list);
 	INIT_LIST_HEAD(&s->toksets);
 	init_waitqueue_head(&s->refs_wq);
-	init_waitqueue_head(&s->tok_wq);
 	xa_init(&s->open_wanted);
 	hash_init(s->open_cached);
 	hash_init(s->range_ro_cached);
@@ -673,6 +721,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	s->sb = sb;
 	s->name = kstrdup(fc->source, GFP_KERNEL);
 	if (!s->name || tess_dirs_init(s)) {
+		tess_sb_destroy_locks(s);
 		kfree(s->name);
 		kfree(s);
 		return -ENOMEM;
@@ -686,10 +735,12 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 		pr_err("tessera: file system %s was not prepared by tesserad\n",
 		       fc->source);
 		tess_dirs_free(s);
+		tess_sb_destroy_locks(s);
 		kfree(s->name);
 		kfree(s);
 		return -ENODEV;
 	}
+	tess_tok_detach_all(s);
 	tess_fs_set_cache_bytes(s->fs, tess_meta_cache_bytes());
 	s->token_server = tess_fs_ids(s->fs, s->fs_id);
 	err = tess_retire_withdrawn(s->fs_id);
@@ -715,10 +766,18 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 			err = TESS_RUN(s, tess_fs_enable_subblocks(s->fs));
 		if (!err && tess_fs_wants_dir_inline(s->fs))
 			err = TESS_RUN(s, tess_fs_enable_dir_inline(s->fs));
+		if (!err && tess_fs_wants_logical_log(s->fs))
+			err = TESS_RUN(s, tess_fs_enable_logical_log(s->fs));
 		if (!err)
 			err = TESS_RUN(s, tess_fs_getattr(s->fs, TESS_ROOT_INO,
 							  &root));
 		s->block_size = tess_fs_block_size(s->fs);
+		{
+			u64 ru = 0;
+
+			if (tess_fs_rec_unit_of(s->fs, 65536, &ru) && ru > 0)
+				WRITE_ONCE(s->rec_per_unit, (u32)(65536 / ru));
+		}
 		WRITE_ONCE(s->read_first, tess_fs_read_first(s->fs));
 		WRITE_ONCE(s->write_cache, tess_fs_write_cache(s->fs));
 		WRITE_ONCE(s->dir_ship, tess_fs_dir_ship(s->fs));

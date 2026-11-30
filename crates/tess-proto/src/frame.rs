@@ -513,3 +513,48 @@ fn build_with(
     }
     Ok(out)
 }
+
+/// Seal an un-MACed frame buffer in place by setting `flags::MAC`, refreshing
+/// the header+body CRC32C, and returning the 16-byte MAC to append (§13.2, §20.2).
+/// Used when per-connection TX ciphers seal frames outside the control mutex.
+pub fn seal_unmaced_head(
+    head_and_body: &mut [u8],
+    session: &mut crate::auth::Session,
+) -> Result<[u8; crate::auth::MAC_LEN], WireError> {
+    if head_and_body.len() < HEADER_SIZE {
+        return Err(WireError::Truncated);
+    }
+    let flags_bytes = head_and_body.get(8..12).ok_or(WireError::Truncated)?;
+    let mut fb = [0u8; 4];
+    fb.copy_from_slice(flags_bytes);
+    let new_flags = u32::from_le_bytes(fb) | flags::MAC;
+    if let Some(d) = head_and_body.get_mut(8..12) {
+        d.copy_from_slice(&new_flags.to_le_bytes());
+    }
+    let crc = {
+        let h = head_and_body
+            .get(..HEADER_SIZE)
+            .ok_or(WireError::Truncated)?;
+        let body = head_and_body
+            .get(HEADER_SIZE..)
+            .ok_or(WireError::Truncated)?;
+        crc32c_update(crc32c_skip(h, CRC_OFF), body)
+    };
+    if let Some(d) = head_and_body.get_mut(CRC_OFF..CRC_OFF + 4) {
+        d.copy_from_slice(&crc.to_le_bytes());
+    }
+    Ok(session.seal(head_and_body))
+}
+
+/// Return `HEADER_SIZE + body_len` from an encoded frame buffer.
+pub fn frame_head_len(buf: &[u8]) -> Result<usize, WireError> {
+    let bl = buf.get(56..60).ok_or(WireError::Truncated)?;
+    let mut a = [0u8; 4];
+    a.copy_from_slice(bl);
+    let body_len = u32::from_le_bytes(a) as usize;
+    let head_len = HEADER_SIZE + body_len;
+    if head_len > buf.len() {
+        return Err(WireError::Truncated);
+    }
+    Ok(head_len)
+}

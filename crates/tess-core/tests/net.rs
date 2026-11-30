@@ -1252,8 +1252,7 @@ mod svc {
         c.net.nodes[1].recovered(FS, 3);
         assert_eq!(c.plock(1, SET, 1, WRITE, 250, 349).0, TessErr::Ok);
         assert_eq!(c.plock(1, SET, 1, UNLOCK, 0, u64::MAX).0, TessErr::Ok);
-        let t = c.net.nodes[1].plock_table(&FS).unwrap();
-        assert!(t.is_empty(), "{:?}", t.on(42));
+        assert!(c.net.nodes[1].plocks_empty(&FS));
     }
 
     impl Cluster {
@@ -1912,4 +1911,114 @@ mod svc {
             }
         }
     }
+}
+
+#[test]
+fn conn_rx_cipher_fragmented_back_to_back_and_direct_bulk() {
+    use tess_core::net::FastRxStep;
+    use tess_core::svc::decide_direct_fast;
+    use tess_format::crc::crc32c;
+    use tess_proto::catalog::{Body, Op};
+    use tess_proto::frame::{Kind, RpcHeader, Svc, flags};
+    use tess_proto::msg::NsdWrite;
+    use tess_proto::types::{DataLoc, IoClass, TessErr};
+
+    let mut net = Net::new(2, 4096);
+    net.keys = vec![[0x42; 32]; 2];
+    net.install(2, 1);
+    assert!(net.all_up());
+
+    // Find an established connection between node 0 and node 1.
+    let (&(_, c0), &(_, c1)) = net
+        .links
+        .iter()
+        .find(|((a, _), (b, _))| *a == 0 && *b == 1)
+        .unwrap();
+    let (mut tx0, _rx0) = net.nodes[0].detach_conn_ciphers(c0).unwrap();
+    let (_tx1, mut rx1) = net.nodes[1].detach_conn_ciphers(c1).unwrap();
+
+    // Build two back-to-back non-bulk frames (xid 101 and 102) + one direct-bulk
+    // NsdWrite frame (xid 103) with 4096 B bulk payload.
+    let h1 = RpcHeader::new(Kind::Request, Svc::Tok, Op::TokAcquire.code().1, 101, 1, 2);
+    let f1 = tx0.build_frame(h1, b"first-body", &[]).unwrap();
+    let h2 = RpcHeader::new(Kind::Request, Svc::Tok, Op::TokAcquire.code().1, 102, 1, 2);
+    let f2 = tx0.build_frame(h2, b"second-body", &[]).unwrap();
+
+    let bulk = vec![0xABu8; 4096];
+    let bulk_crc = crc32c(&bulk);
+    let nsd_body = Body::NsdWrite(NsdWrite {
+        nsd_id: [7; 16],
+        sector: 0,
+        nsect: 8,
+        class: IoClass::Data,
+        flags: 0,
+        data: DataLoc::Tcp,
+        data_crc: bulk_crc,
+    })
+    .encode()
+    .unwrap();
+    let mut h3 = RpcHeader::new(Kind::Request, Svc::Nsd, Op::NsdWrite.code().1, 103, 1, 2);
+    h3.flags |= flags::HAS_BULK | flags::BULK_CSUM;
+    h3.mem_epoch = 1;
+    let sf3 = tx0
+        .build_split_frame(h3, &nsd_body, bulk.len() as u32, Some(bulk_crc))
+        .unwrap();
+    let mut f3 = Vec::new();
+    f3.extend_from_slice(&sf3.head[..sf3.head_len]);
+    f3.extend_from_slice(&bulk);
+    f3.extend_from_slice(&sf3.tail[..sf3.tail_len]);
+
+    // 1. Feed 20 bytes of f1 (partial header), then the rest of f1 + ALL of f2
+    //    in one chunk. Must consume ONLY the remainder of f1, leaving f2 untouched.
+    let mut stream12 = Vec::new();
+    stream12.extend_from_slice(&f1);
+    stream12.extend_from_slice(&f2);
+
+    let (u0, st0) = rx1.recv_step(&stream12[..20], |p, h, b| {
+        decide_direct_fast(p, h, b, 1, 1 << 63)
+    });
+    assert_eq!(u0, 20);
+    assert!(matches!(st0, FastRxStep::Need));
+
+    let rest = &stream12[20..];
+    let (u1, st1) = rx1.recv_step(rest, |p, h, b| decide_direct_fast(p, h, b, 1, 1 << 63));
+    assert_eq!(u1, f1.len() - 20);
+    let FastRxStep::Frame(got1) = st1 else {
+        panic!("expected frame 1, got {st1:?}");
+    };
+    assert_eq!(got1.header.xid, 101);
+    assert_eq!(got1.body, b"first-body");
+
+    // f2 must be parsed immediately from `rest[u1..]` with zero bytes trapped!
+    let (u2, st2) = rx1.recv_step(&rest[u1..], |p, h, b| {
+        decide_direct_fast(p, h, b, 1, 1 << 63)
+    });
+    assert_eq!(u2, f2.len());
+    let FastRxStep::Frame(got2) = st2 else {
+        panic!("expected frame 2, got {st2:?}");
+    };
+    assert_eq!(got2.header.xid, 102);
+    assert_eq!(got2.body, b"second-body");
+
+    // 2. Feed 70 bytes of f3 (header + partial body), then the rest of f3
+    //    (remaining body + 4096 B bulk + trailer) in one chunk. Must stop at
+    //    exact `head_len` so zero bulk bytes are swallowed into `rx1.rx`.
+    let (u3a, st3a) = rx1.recv_step(&f3[..70], |p, h, b| decide_direct_fast(p, h, b, 1, 1 << 63));
+    assert_eq!(u3a, 70);
+    assert!(matches!(st3a, FastRxStep::Need));
+
+    let rest3 = &f3[70..];
+    let (u3b, st3b) = rx1.recv_step(rest3, |p, h, b| decide_direct_fast(p, h, b, 1, 1 << 63));
+    assert_eq!(u3b, sf3.head_len - 70);
+    let FastRxStep::Direct(dir) = st3b else {
+        panic!("expected direct bulk, got {st3b:?}");
+    };
+    assert_eq!(dir.bulk_len as usize, bulk.len());
+    assert_eq!(dir.tail_len as usize, sf3.tail_len);
+    let bulk_and_tail = &rest3[u3b..];
+    assert_eq!(&bulk_and_tail[..bulk.len()], &bulk[..]);
+    let tail = &bulk_and_tail[bulk.len()..bulk.len() + dir.tail_len as usize];
+    let (hdr3, _) = rx1.finish_bulk(bulk_crc, true, tail).unwrap();
+    assert_eq!(hdr3.xid, 103);
+    assert_eq!(hdr3.status, TessErr::Ok);
 }

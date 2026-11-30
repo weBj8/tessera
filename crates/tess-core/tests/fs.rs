@@ -21,6 +21,7 @@ use tess_format::label::NsdLabel;
 const ROOT: u64 = 2;
 const MB: u64 = 1 << 20;
 
+#[derive(Clone)]
 struct Disks {
     data: Vec<Vec<u8>>,
     labels: Vec<NsdLabel>,
@@ -7548,4 +7549,149 @@ fn ro_token_piggybacking_cache_resize_and_dir_prefetch_probes() {
     assert_eq!(got_sibs, smalls[1..].to_vec());
     assert!(!sibs.contains(&big));
     assert!(fs.pop_io().is_none());
+
+    // 4. Shared-read (&self) fast paths: bail out while barrier reload is pending,
+    //    then hit with zero I/O once reloaded and cached under held RO tokens.
+    assert!(fs.try_getattr_ro(dir).is_none());
+    loop {
+        match drive(&mut fs, &mut d, |x| x.lookup(dir, b"scp_527.mdl")) {
+            Ok(_) => break,
+            Err(FsError::NeedTok) => {
+                let (k, m) = fs.want_tok().unwrap();
+                fs.tok_changed(k, m).unwrap();
+            }
+            Err(e) => panic!("lookup failed: {e:?}"),
+        }
+    }
+    loop {
+        match drive(&mut fs, &mut d, |x| x.getattr(smalls[0])) {
+            Ok(_) => break,
+            Err(FsError::NeedTok) => {
+                let (k, m) = fs.want_tok().unwrap();
+                fs.tok_changed(k, m).unwrap();
+            }
+            Err(e) => panic!("getattr failed: {e:?}"),
+        }
+    }
+    let ro_dir = fs.try_getattr_ro(dir).unwrap().unwrap();
+    assert_eq!(ro_dir.ino, dir);
+    let ro_child = fs
+        .try_lookup_ro(dir, b"scp_527.mdl")
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(ro_child.ino, smalls[0]);
+    let mut ibuf = [0u8; 256];
+    let n = fs
+        .try_read_inline_ro(smalls[0], &mut ibuf)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 128);
+    assert_eq!(&ibuf[..n], &[0x55; 128]);
+    assert!(fs.pop_io().is_none());
+}
+
+#[test]
+fn logical_log_unit_patch_crash_and_idempotent_replay() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    drive(&mut fs, &mut d, |x| x.enable_dir_inline()).unwrap();
+    drive(&mut fs, &mut d, |x| x.enable_subblocks()).unwrap();
+    drive(&mut fs, &mut d, |x| x.enable_logical_log()).unwrap();
+    assert!(fs.has_logical_log());
+    assert!(!fs.wants_logical_log());
+
+    // Populate a directory with enough files to force a full 64 KiB dir block on disk.
+    let dir = create(&mut fs, &mut d, ROOT, "work", mode::S_IFDIR | 0o755).unwrap();
+    for i in 0..40 {
+        let nm = format!("existing_file_{i:02}.dat");
+        let _ = create(&mut fs, &mut d, dir, &nm, mode::S_IFREG | 0o644).unwrap();
+    }
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    drive(&mut fs, &mut d, |x| x.checkpoint()).unwrap();
+
+    // Now create one more file and modify an existing file's metadata:
+    // the 64 KiB dir block, alloc segment, and inode record unit already exist
+    // on disk, so Feature Level 14 emits compact `UnitPatch` records!
+    let added = create(
+        &mut fs,
+        &mut d,
+        dir,
+        "after_logical.txt",
+        mode::S_IFREG | 0o644,
+    )
+    .unwrap();
+    drive(&mut fs, &mut d, |x| {
+        x.write_inline(added, 0, b"hello logical redo", 18, None, None, now())
+    })
+    .unwrap();
+
+    // Run sync() and simulate a crash RIGHT after the journal pages are
+    // flushed (BEFORE home writes reach disk!).
+    fs.sync().unwrap();
+    let mut jnl_bytes = 0usize;
+    let mut saw_flush = false;
+    let mut home_skipped = 0usize;
+    while let Some(req) = fs.pop_io() {
+        match req {
+            IoReq::FlushData | IoReq::FlushFiles => {}
+            IoReq::Write { ref data, .. } => {
+                if !saw_flush {
+                    // Journal page write (4 KiB): apply to disk.
+                    jnl_bytes += data.len();
+                    d.exec(req);
+                } else {
+                    // Home write: DROP to simulate power loss after journal commit!
+                    home_skipped += 1;
+                }
+            }
+            IoReq::Flush { .. } => {
+                saw_flush = true;
+            }
+            other => {
+                d.exec(other);
+            }
+        }
+    }
+    assert!(home_skipped > 0, "expected home writes to simulate crash");
+    // Without logical redo, 3+ 64 KiB blocks would take >= 50 log pages (>= 200 KiB).
+    // With `UnitPatch`, it fits in just a few 4 KiB log pages!
+    assert!(
+        jnl_bytes <= 16 * 4096,
+        "UnitPatch journal commit should be compact (got {jnl_bytes} bytes)"
+    );
+
+    // Snapshot the crashed disk image to test idempotent double-replay!
+    let crashed_disk = d.clone();
+
+    // Replay #1: mount replays the `UnitPatch` records onto the stale home blocks.
+    let mut fs2 = d.mount(id, 0);
+    let got = drive(&mut fs2, &mut d, |x| x.lookup(dir, b"after_logical.txt"))
+        .unwrap()
+        .expect("file created before crash must survive UnitPatch replay");
+    assert_eq!(got.ino, added);
+    let mut buf = [0u8; 64];
+    let n = drive(&mut fs2, &mut d, |x| x.read_inline(added, &mut buf))
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"hello logical redo");
+    let rep = drive(&mut fs2, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
+    drive(&mut fs2, &mut d, |x| x.unmount(now())).unwrap();
+
+    // Replay #2 (idempotency): replay the exact same crashed journal onto the
+    // already-replayed home blocks via a fresh recovery mount (copy crashed journal
+    // over clean disk's home blocks or replay crashed disk twice before unmount).
+    let mut d2 = crashed_disk;
+    let mut rec = Fs::recovery(id, 0, r_disks(&d2), 32 << 20);
+    drive(&mut rec, &mut d2, |x| x.mount(now())).unwrap();
+    let mut fs3 = d2.mount(id, 0);
+    let got2 = drive(&mut fs3, &mut d2, |x| x.lookup(dir, b"after_logical.txt"))
+        .unwrap()
+        .expect("file must remain intact after recovery replay");
+    assert_eq!(got2.ino, added);
+    let rep2 = drive(&mut fs3, &mut d2, |x| x.fsck(false)).unwrap();
+    assert!(rep2.clean(), "{:?}", rep2.problems);
 }

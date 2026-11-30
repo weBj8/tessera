@@ -52,11 +52,14 @@ pub mod features {
     pub const INCOMPAT_SUBBLOCKS: u64 = 1 << 4;
     /// incompat: inline directory entries in the inode tail (§7.5, §7.8, §18.4).
     pub const INCOMPAT_DIR_INLINE: u64 = 1 << 5;
+    /// incompat: physiological logical redo (`UnitPatch`) journal records (§8.1, §18.4).
+    pub const INCOMPAT_LOGICAL_LOG: u64 = 1 << 6;
     pub const INCOMPAT_SUPPORTED: u64 = INCOMPAT_SNAP_SPACES
         | INCOMPAT_TIERING
         | INCOMPAT_FILESET_LINKS
         | INCOMPAT_SUBBLOCKS
-        | INCOMPAT_DIR_INLINE;
+        | INCOMPAT_DIR_INLINE
+        | INCOMPAT_LOGICAL_LOG;
     pub const RO_COMPAT_SUPPORTED: u64 = 0;
 }
 

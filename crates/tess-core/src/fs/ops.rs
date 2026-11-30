@@ -405,6 +405,8 @@ pub struct Fs {
     pub(super) subblocks_allowed: bool,
     /// Whether the cluster's committed feature level allows `INCOMPAT_DIR_INLINE`.
     pub(super) dir_inline_allowed: bool,
+    /// Whether the cluster's committed feature level allows `INCOMPAT_LOGICAL_LOG`.
+    pub(super) logical_log_allowed: bool,
     /// `FILE_HEAT` tracking period in minutes (§17.4; 0: off).
     heat_period_mins: u32,
     /// Percentage of `FILE_HEAT` lost per unaccessed period (1..=99).
@@ -551,6 +553,7 @@ impl Fs {
             fileset_links_allowed: true,
             subblocks_allowed: true,
             dir_inline_allowed: true,
+            logical_log_allowed: true,
             heat_period_mins: 0,
             heat_loss_pct: 10,
             active_ro_dir: 0,
@@ -1514,6 +1517,8 @@ impl Fs {
             None => Journal::new(slot, blocks, geo),
         };
         j.set_lazy(self.lazy_home);
+        let logical = self.has_logical_log();
+        j.set_logical_log(logical);
         let r = j.scan(geo, &mut self.cache, entry.state == SlotState::Dirty);
         let owners = core::mem::take(&mut j.replay_owners);
         self.jnl = Some(j);
@@ -2062,6 +2067,42 @@ impl Fs {
         self.need_incompat(tess_format::desc::features::INCOMPAT_DIR_INLINE)
     }
 
+    /// Whether the cluster's committed feature level allows `INCOMPAT_LOGICAL_LOG` (§8.1, §18.4).
+    pub fn set_logical_log_allowed(&mut self, on: bool) {
+        self.logical_log_allowed = on;
+    }
+
+    /// Whether `INCOMPAT_LOGICAL_LOG` is active on this file system's descriptor.
+    pub fn has_logical_log(&self) -> bool {
+        let bit = tess_format::desc::features::INCOMPAT_LOGICAL_LOG;
+        self.desc.as_ref().is_some_and(|d| d.incompat & bit != 0)
+    }
+
+    /// Whether `INCOMPAT_LOGICAL_LOG` should be enabled on this mounted file system.
+    pub fn wants_logical_log(&self) -> bool {
+        self.logical_log_allowed && !self.has_logical_log() && !self.is_read_only()
+    }
+
+    /// Set `INCOMPAT_LOGICAL_LOG` on the descriptor under the barrier (§8.1, §18.4).
+    pub fn enable_logical_log(&mut self) -> Result<(), FsError> {
+        self.ready()?;
+        if !self.logical_log_allowed {
+            return Err(FsError::Inval);
+        }
+        if self.has_logical_log() {
+            if let Some(j) = self.jnl.as_mut() {
+                j.set_logical_log(true);
+            }
+            return Ok(());
+        }
+        self.run(|c| c.need(barrier_key(), Mode::Xw))?;
+        self.need_incompat(tess_format::desc::features::INCOMPAT_LOGICAL_LOG)?;
+        if let Some(j) = self.jnl.as_mut() {
+            j.set_logical_log(true);
+        }
+        Ok(())
+    }
+
     /// Compact a single-block (`depth = 0`) user directory into `INLINE_DATA`
     /// when its entries fit in the inode tail (`restripe`, §7.5, §7.8, §18.2).
     #[inline(never)]
@@ -2150,6 +2191,301 @@ impl Fs {
                 .copy_from_slice(bytes.get(..n).ok_or(FsError::Corrupt)?);
             Ok(Some(n))
         })
+    }
+
+    // ---- concurrent shared-read (&self) fast paths (§11.2) -----------------
+
+    #[inline]
+    fn ro_ready(&self) -> Option<&Geometry> {
+        if self.stage != Stage::Ready
+            || self.reload
+            || self.failed
+            || self.view.is_some()
+            || !self.cache.retry.is_empty()
+        {
+            return None;
+        }
+        if self.locks.enabled && !self.locks.covers_at(&barrier_key(), Mode::Ro, false) {
+            return None;
+        }
+        self.geo.as_ref()
+    }
+
+    #[inline]
+    fn ro_covers(&self, key: TokenKey) -> bool {
+        !self.locks.enabled || self.locks.covers_at(&key, Mode::Ro, false)
+    }
+
+    fn ro_rec<'a>(&'a self, geo: &Geometry, ino: u64) -> Option<Result<&'a [u8], FsError>> {
+        let isz = geo.inode_size as u64;
+        if ino == 0 || ino >= geo.max_ino() {
+            return Some(Err(FsError::Stale));
+        }
+        let ipb = geo.inodes_per_block();
+        let lb = ino / ipb;
+        let block = if ino < ipb {
+            self.cache.ifile_root.unwrap_or(geo.ifile_root)
+        } else {
+            if !self.ro_covers(TokenKey::InodeObj {
+                ino: sysino::INODE_FILE,
+            }) {
+                return None;
+            }
+            *self.cache.ifile.get(&lb)?
+        };
+        if !self.ro_covers(TokenKey::InodeRec {
+            unit: geo.rec_unit(ino),
+        }) {
+            return None;
+        }
+        let byte = (ino % ipb) * isz;
+        let sub = geo.sub_size();
+        let (base, _) = super::ptr_locs(geo, &block).ok()?;
+        let at = byte / sub * sub;
+        let loc = Loc::new(base.disk, base.off + at);
+        let unit = self.cache.get_ro(loc, sub as usize)?;
+        let off = (byte % sub) as usize;
+        let rec = unit.get(off..off + geo.inode_size)?;
+        Some(Ok(rec))
+    }
+
+    fn ro_inode(&self, geo: &Geometry, ino: u64) -> Option<Result<DiskInode, FsError>> {
+        let rec = match self.ro_rec(geo, ino)? {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e)),
+        };
+        match inode::read_record(rec, ino) {
+            Ok(Some(d)) if !d.is_free() => Some(Ok(d)),
+            Ok(_) => Some(Err(FsError::Stale)),
+            Err(_) => None,
+        }
+    }
+
+    fn ro_bmap(
+        &self,
+        geo: &Geometry,
+        ino: u64,
+        d: &DiskInode,
+        rec: &[u8],
+        logical: u64,
+    ) -> Option<Result<Option<(tess_format::addr::BlockPtr, bool)>, FsError>> {
+        if d.flags & inode::iflags::INLINE_DATA != 0 {
+            return Some(Ok(None));
+        }
+        let per = inode::ptrs_per_ind(geo.block_size());
+        let tail_n = inode::tail_ptr_count(geo.inode_size, d.xattr_len);
+        let (path, n) = match inode::ptr_path(logical, d.levels, tail_n, per) {
+            Some(p) => p,
+            None => return Some(Ok(None)),
+        };
+        let tslot = *path.first()?;
+        let tail = match inode::tail(rec) {
+            Ok(t) => t,
+            Err(_) => return None,
+        };
+        let toff = tslot * <tess_format::addr::BlockPtr as tess_format::Fixed>::SIZE;
+        let mut ptr = match <tess_format::addr::BlockPtr as tess_format::Fixed>::from_bytes(
+            tail.get(toff..toff + <tess_format::addr::BlockPtr as tess_format::Fixed>::SIZE)?,
+        ) {
+            Ok(p) => p,
+            Err(_) => return None,
+        };
+        if ptr.is_hole() {
+            return Some(Ok(None));
+        }
+        if n > 1 && !self.ro_covers(TokenKey::InodeObj { ino }) {
+            return None;
+        }
+        let bs = geo.block_size();
+        let pl_range = tess_format::block::payload_range(bs).ok()?;
+        let mut span = 1u64;
+        for _ in 0..d.levels {
+            span = span.checked_mul(per as u64)?;
+        }
+        let mut first = (tslot as u64).checked_mul(span)?;
+        for depth in 1..n {
+            let level = d.levels.checked_sub(depth as u8 - 1)?;
+            let (loc, _) = super::ptr_locs(geo, &ptr).ok()?;
+            let blk = self.cache.get_verified_ro(loc, bs)?;
+            let exp = tess_format::block::Expect {
+                block_type: BlockType::Ind,
+                fs_id_lo: geo.fs_id_lo,
+                owner_ino: ino,
+                owner_gen: d.generation,
+                logical: super::bmap::ind_logical(first, level),
+            };
+            if tess_format::block::open_trusted(blk, &exp).is_err() {
+                return None;
+            }
+            let slot = *path.get(depth)?;
+            let off = slot * <tess_format::addr::BlockPtr as tess_format::Fixed>::SIZE;
+            let pl = blk.get(pl_range.clone())?;
+            ptr = match <tess_format::addr::BlockPtr as tess_format::Fixed>::from_bytes(
+                pl.get(off..off + <tess_format::addr::BlockPtr as tess_format::Fixed>::SIZE)?,
+            ) {
+                Ok(p) => p,
+                Err(_) => return None,
+            };
+            if ptr.is_hole() {
+                return Some(Ok(None));
+            }
+            span /= per as u64;
+            first += (slot as u64) * span;
+        }
+        let unw = ptr.flags & tess_format::addr::ptr_flags::UNWRITTEN != 0;
+        Some(Ok(Some((ptr, unw))))
+    }
+
+    /// Lock-shared `&self` fast path for [`Fs::getattr`] (§11.2). Returns
+    /// `None` on any cache or token miss so the caller falls back to the
+    /// exclusive path.
+    #[inline(never)]
+    pub fn try_getattr_ro(&self, ino: u64) -> Option<Result<Attr, FsError>> {
+        let geo = self.ro_ready()?;
+        let d = match self.ro_inode(geo, ino)? {
+            Ok(d) => d,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(Ok(attr(ino, &d, geo)))
+    }
+
+    /// Lock-shared `&self` fast path for [`Fs::read_inline`] (§11.2).
+    #[inline(never)]
+    pub fn try_read_inline_ro(
+        &self,
+        ino: u64,
+        out: &mut [u8],
+    ) -> Option<Result<Option<usize>, FsError>> {
+        let geo = self.ro_ready()?;
+        let rec = match self.ro_rec(geo, ino)? {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e)),
+        };
+        let d = match inode::read_record(rec, ino) {
+            Ok(Some(d)) if !d.is_free() => d,
+            Ok(_) => return Some(Err(FsError::Stale)),
+            Err(_) => return None,
+        };
+        if d.mode & mode::S_IFMT != mode::S_IFREG {
+            return Some(Err(FsError::Inval));
+        }
+        if d.flags & inode::iflags::INLINE_DATA == 0 {
+            return Some(Ok(None));
+        }
+        let bytes = match inode::inline_data(rec, &d) {
+            Ok(b) => b,
+            Err(_) => return None,
+        };
+        let n = bytes.len().min(out.len());
+        out.get_mut(..n)?.copy_from_slice(bytes.get(..n)?);
+        Some(Ok(Some(n)))
+    }
+
+    /// Lock-shared `&self` fast path for read-only block mapping (§11.2).
+    #[inline(never)]
+    #[allow(clippy::type_complexity)]
+    pub fn try_map_read_ro(
+        &self,
+        ino: u64,
+        logical: u64,
+    ) -> Option<Result<Option<(Loc, Alts, u32)>, FsError>> {
+        let geo = self.ro_ready()?;
+        let rec = match self.ro_rec(geo, ino)? {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e)),
+        };
+        let d = match inode::read_record(rec, ino) {
+            Ok(Some(d)) if !d.is_free() => d,
+            Ok(_) => return Some(Err(FsError::Stale)),
+            Err(_) => return None,
+        };
+        if d.mode & mode::S_IFMT != mode::S_IFREG {
+            return Some(Err(FsError::Inval));
+        }
+        match self.ro_bmap(geo, ino, &d, rec, logical)? {
+            Ok(Some((ptr, false))) => {
+                let (l, a) = super::ptr_locs(geo, &ptr).ok()?;
+                let bytes = u32::from(ptr.nsub) * (geo.sub_size() as u32);
+                Some(Ok(Some((l, a, bytes))))
+            }
+            Ok(Some((_, true))) | Ok(None) => Some(Ok(None)),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    /// Lock-shared `&self` fast path for [`Fs::lookup`] (§11.2).
+    #[inline(never)]
+    pub fn try_lookup_ro(&self, dir: u64, name: &[u8]) -> Option<Result<Option<Attr>, FsError>> {
+        if check_name(name).is_err() {
+            return Some(Err(check_name(name).err().unwrap_or(FsError::Inval)));
+        }
+        let geo = self.ro_ready()?;
+        let rec = match self.ro_rec(geo, dir)? {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e)),
+        };
+        let d = match inode::read_record(rec, dir) {
+            Ok(Some(d)) if !d.is_free() => d,
+            Ok(_) => return Some(Err(FsError::Stale)),
+            Err(_) => return None,
+        };
+        if !d.is_dir() {
+            return Some(Err(FsError::NotDir));
+        }
+        if !self.ro_covers(TokenKey::InodeObj { ino: dir }) {
+            return None;
+        }
+        let h = tess_format::dir::name_hash(&geo.hash_salt, name);
+        let found_ino = if d.flags & inode::iflags::INLINE_DATA != 0 {
+            let raw = inode::inline_data(rec, &d).ok()?;
+            let v = tess_format::dir::InlineDirRef::new(raw).ok()?;
+            v.find(h, name).ok()?.map(|e| e.ino)
+        } else {
+            let bs = geo.block_size();
+            let pl_range = tess_format::block::payload_range(bs).ok()?;
+            let mut found = None;
+            let mut matched = false;
+            for depth in (0..=d.dir_max_depth).rev() {
+                let lb = tess_format::dir::bucket_block(h, depth);
+                let ptr = match self.ro_bmap(geo, dir, &d, rec, lb)? {
+                    Ok(Some((p, _))) => p,
+                    Ok(None) => continue,
+                    Err(e) => return Some(Err(e)),
+                };
+                let (loc, _) = super::ptr_locs(geo, &ptr).ok()?;
+                let blk = self.cache.get_verified_ro(loc, bs)?;
+                let exp = tess_format::block::Expect {
+                    block_type: BlockType::Dir,
+                    fs_id_lo: geo.fs_id_lo,
+                    owner_ino: dir,
+                    owner_gen: d.generation,
+                    logical: lb,
+                };
+                let (hdr, _) = tess_format::block::open_trusted(blk, &exp).ok()?;
+                if hdr.level > depth || tess_format::dir::bucket_block(h, hdr.level) != lb {
+                    return None;
+                }
+                let db = tess_format::dir::DirBlockRef::new(blk.get(pl_range)?).ok()?;
+                found = match db.find(h, name).ok()? {
+                    Some(i) => Some(db.entry(i).ok()?.ino),
+                    None => None,
+                };
+                matched = true;
+                break;
+            }
+            if !matched {
+                return None;
+            }
+            found
+        };
+        match found_ino {
+            Some(ino) => match self.ro_inode(geo, ino)? {
+                Ok(child) => Some(Ok(Some(attr(ino, &child, geo)))),
+                Err(FsError::Stale) => Some(Err(FsError::Corrupt)),
+                Err(e) => Some(Err(e)),
+            },
+            None => Some(Ok(None)),
+        }
     }
 
     /// Write `[off .. off + data.len())` into an `INLINE_DATA` regular file if
@@ -5358,6 +5694,11 @@ impl Fs {
                 None => self.replay_untagged = Some(tail),
             }
         }
+        let logical_log = self
+            .desc
+            .as_ref()
+            .is_some_and(|d| d.incompat & tess_format::desc::features::INCOMPAT_LOGICAL_LOG != 0);
+        j.set_logical_log(logical_log);
         let (ios, lazy) = j.commit_as(geo, self.cache.dirty(), full, frees)?;
         if !lazy {
             // The groups before this one leave the replay.
@@ -5408,17 +5749,22 @@ impl Fs {
     /// Mark metadata token `key` as revoking so operations stop on `NeedTok`
     /// while the embedder drops the mount lock to commit or report counts.
     pub fn tok_revoking(&mut self, key: TokenKey) {
-        self.locks.revoking.insert(key);
+        self.locks.insert_revoking(key);
     }
 
     /// Whether metadata token `key` is currently marked revoking.
     pub fn is_tok_revoking(&self, key: &TokenKey) -> bool {
-        self.locks.revoking.contains(key)
+        self.locks.contains_revoking(key)
+    }
+
+    /// Whether metadata token `key` is currently held in the core lock table.
+    pub fn is_tok_held(&self, key: &TokenKey) -> bool {
+        self.locks.contains_held(key)
     }
 
     /// Finish revoking metadata token `key` down to `mode`.
     pub fn tok_end_revoke(&mut self, key: TokenKey, mode: Mode) -> Result<(), FsError> {
-        self.locks.revoking.remove(&key);
+        self.locks.remove_revoking(&key);
         self.tok_changed(key, mode)
     }
 
@@ -5441,28 +5787,28 @@ impl Fs {
                     block_type: k,
                     owner: ino,
                     logical: mode as u64,
-                    base: self.locks.held.get(&key).map_or(0, |m| *m as u64),
+                    base: self.locks.get_held(&key).map_or(0, |m| m as u64),
                     lsn: 0,
                 });
             }
         }
         if mode == Mode::Nl {
-            if barrier && self.locks.held.contains_key(&key) {
+            if barrier && self.locks.contains_held(&key) {
                 // Its next holder may change the geometry (disk table):
                 // re-read it once the barrier comes back. Everything else
                 // stays covered by its own tokens.
                 self.reload = true;
             }
             self.cache.drop_key(&key)?;
-            self.locks.held.remove(&key);
-            self.locks.revoking.remove(&key);
+            self.locks.remove_held(&key);
+            self.locks.remove_revoking(&key);
         } else {
             // Granted anew: the geometry read at mount (or before the
             // barrier was lost) may be out of date.
-            if barrier && !self.locks.held.contains_key(&key) && self.stage == Stage::Ready {
+            if barrier && !self.locks.contains_held(&key) && self.stage == Stage::Ready {
                 self.reload = true;
             }
-            self.locks.held.insert(key, mode);
+            self.locks.insert_held(key, mode);
         }
         Ok(())
     }
@@ -5711,9 +6057,7 @@ impl Fs {
 
     /// Forget every metadata token (expel, unmount).
     pub fn toks_lost(&mut self) {
-        self.locks.held.clear();
-        self.locks.revoking.clear();
-        self.locks.want = None;
+        self.locks.clear();
     }
 
     /// Make replay of this node's journal a no-op (after [`Fs::sync`]):
@@ -5819,9 +6163,7 @@ impl Fs {
         self.cache.drop_all();
         self.queue.clear();
         self.queued_reads = 0;
-        self.locks.held.clear();
-        self.locks.revoking.clear();
-        self.locks.want = None;
+        self.locks.clear();
     }
 
     /// Forget all cached metadata (the metadata token was lost: another
@@ -6475,9 +6817,8 @@ pub(super) fn prefetch_recs(c: &mut Ctx<'_>, ino: u64) -> Result<(), FsError> {
         if c.locks.enabled
             && !c
                 .locks
-                .held
-                .get(&key)
-                .is_some_and(|m| crate::tok::covers(*m, Mode::Ro))
+                .get_held(&key)
+                .is_some_and(|m| crate::tok::covers(m, Mode::Ro))
         {
             return None;
         }

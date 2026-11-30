@@ -37,12 +37,21 @@ pub struct Partial {
     inos: BTreeMap<u32, u32>,
 }
 
+/// Independent per-region data/metadata allocation cursors (§10.1, §11.2).
+#[derive(Debug, Clone, Default)]
+pub struct RegionAlloc {
+    /// Next disk index within this region's stripe order.
+    pub next_disk: usize,
+    /// Next whole block to try per disk in this region.
+    pub hint: BTreeMap<u32, u64>,
+    /// Recently fragmented block to pack subblocks into per disk in this region.
+    pub sub_hint: BTreeMap<u32, u64>,
+}
+
 /// Saved allocation cursors.
 pub struct Cursor {
-    next_region: usize,
-    next_disk: usize,
-    hint: BTreeMap<(u32, u32), u64>,
-    sub_hint: BTreeMap<(u32, u32), u64>,
+    pool_region: BTreeMap<u16, usize>,
+    region_alloc: BTreeMap<u32, RegionAlloc>,
     ino_hint: BTreeMap<u32, u64>,
     ino_unit: BTreeMap<u32, u64>,
 }
@@ -53,12 +62,11 @@ pub struct AllocState {
     pub regions: Vec<u32>,
     /// Inode regions in preference order.
     pub ino_regions: Vec<u32>,
-    next_region: usize,
-    next_disk: usize,
-    /// Next block to try per (region, disk).
-    hint: BTreeMap<(u32, u32), u64>,
-    /// Recently fragmented block to pack subblocks into per (region, disk).
-    sub_hint: BTreeMap<(u32, u32), u64>,
+    /// Preferred region index per allocation pool (`u16::MAX` for metadata),
+    /// preventing metadata and data pools from contending on one global cursor.
+    pool_region: BTreeMap<u16, usize>,
+    /// Per-region sharded allocation cursors (`region -> RegionAlloc`).
+    region_alloc: BTreeMap<u32, RegionAlloc>,
     /// Next inode to try per inode region (the search wraps around).
     pub ino_hint: BTreeMap<u32, u64>,
     /// Per node the inodes are for (by its position, see
@@ -485,24 +493,85 @@ impl AllocState {
         }
     }
 
+    #[inline]
+    fn pool_key(u: Use) -> u16 {
+        match u {
+            Use::Meta => u16::MAX,
+            Use::Data(p) => p,
+        }
+    }
+
+    #[inline]
+    fn next_region_for(&self, u: Use) -> usize {
+        self.pool_region
+            .get(&Self::pool_key(u))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    fn set_next_region_for(&mut self, u: Use, ri: usize) {
+        self.pool_region.insert(Self::pool_key(u), ri);
+    }
+
+    #[inline]
+    fn region_next_disk(&self, r: u32) -> usize {
+        self.region_alloc.get(&r).map_or(0, |a| a.next_disk)
+    }
+
+    #[inline]
+    fn set_region_next_disk(&mut self, r: u32, di: usize) {
+        self.region_alloc.entry(r).or_default().next_disk = di;
+    }
+
+    #[inline]
+    fn region_hint(&self, r: u32, disk: u32, default: u64) -> u64 {
+        self.region_alloc
+            .get(&r)
+            .and_then(|a| a.hint.get(&disk).copied())
+            .unwrap_or(default)
+    }
+
+    #[inline]
+    fn set_region_hint(&mut self, r: u32, disk: u32, val: u64) {
+        self.region_alloc
+            .entry(r)
+            .or_default()
+            .hint
+            .insert(disk, val);
+    }
+
+    #[inline]
+    fn region_sub_hint(&self, r: u32, disk: u32, default: u64) -> u64 {
+        self.region_alloc
+            .get(&r)
+            .and_then(|a| a.sub_hint.get(&disk).copied())
+            .unwrap_or(default)
+    }
+
+    #[inline]
+    fn set_region_sub_hint(&mut self, r: u32, disk: u32, val: u64) {
+        self.region_alloc
+            .entry(r)
+            .or_default()
+            .sub_hint
+            .insert(disk, val);
+    }
+
     /// Allocation cursors, restored when an operation is retried so a
     /// retry allocates the same blocks.
     pub fn cursor(&self) -> Cursor {
         Cursor {
-            next_region: self.next_region,
-            next_disk: self.next_disk,
-            hint: self.hint.clone(),
-            sub_hint: self.sub_hint.clone(),
+            pool_region: self.pool_region.clone(),
+            region_alloc: self.region_alloc.clone(),
             ino_hint: self.ino_hint.clone(),
             ino_unit: self.ino_unit.clone(),
         }
     }
 
     pub fn restore(&mut self, c: Cursor) {
-        self.next_region = c.next_region;
-        self.next_disk = c.next_disk;
-        self.hint = c.hint;
-        self.sub_hint = c.sub_hint;
+        self.pool_region = c.pool_region;
+        self.region_alloc = c.region_alloc;
         self.ino_hint = c.ino_hint;
         self.ino_unit = c.ino_unit;
     }
@@ -894,11 +963,13 @@ impl Ctx<'_> {
             if pass == 1 && !skipped {
                 break;
             }
+            let base_ri = self.alloc.next_region_for(u);
             for i in 0..nr {
-                let ri = (self.alloc.next_region + i) % nr;
+                let ri = (base_ri + i) % nr;
                 let r = *self.alloc.regions.get(ri).ok_or(FsError::Corrupt)?;
+                let base_di = self.alloc.region_next_disk(r);
                 for j in 0..nd {
-                    let di = (self.alloc.next_disk + j) % nd;
+                    let di = (base_di + j) % nd;
                     let disk = *disks.get(di).ok_or(FsError::Corrupt)?;
                     let full = self.known_full(r, disk);
                     skipped |= full;
@@ -906,8 +977,8 @@ impl Ctx<'_> {
                         continue;
                     }
                     if let Some(b) = self.alloc_in(r, disk)? {
-                        self.alloc.next_region = ri;
-                        self.alloc.next_disk = (di + 1) % nd;
+                        self.alloc.set_next_region_for(u, ri);
+                        self.alloc.set_region_next_disk(r, (di + 1) % nd);
                         return Ok(self.geo.block_addr(disk, b));
                     }
                 }
@@ -1018,8 +1089,9 @@ impl Ctx<'_> {
             if pass == 1 && !skipped {
                 break;
             }
+            let base_ri = self.alloc.next_region_for(u);
             for i in 0..nr {
-                let ri = (self.alloc.next_region + i) % nr;
+                let ri = (base_ri + i) % nr;
                 let r = *self.alloc.regions.get(ri).ok_or(FsError::Corrupt)?;
                 let full = self.known_full(r, disk);
                 skipped |= full;
@@ -1038,7 +1110,7 @@ impl Ctx<'_> {
         let d = *self.geo.disk(disk)?;
         let (first, end) = self.geo.region_blocks(&d, r);
         let cap = self.geo.seg_capacity();
-        let hint = self.alloc.hint.get(&(r, disk)).copied().unwrap_or(first);
+        let hint = self.alloc.region_hint(r, disk, first);
         // Free full blocks of the segments read: if the region has none
         // the node can take, they are reported (§10.7; they count blocks
         // freed and not committed yet).
@@ -1077,7 +1149,7 @@ impl Ctx<'_> {
                         Ok(g.as_ref().free_full())
                     })?;
                     self.seg_changed(&d, r, k, ff);
-                    self.alloc.hint.insert((r, disk), seg_first + b + 1);
+                    self.alloc.set_region_hint(r, disk, seg_first + b + 1);
                     self.tx.allocated += 1;
                     self.tx.x().allocated_disks.push(disk);
                     return Ok(Some(seg_first + b));
@@ -1144,11 +1216,13 @@ impl Ctx<'_> {
             if pass == 1 && !skipped {
                 break;
             }
+            let base_ri = self.alloc.next_region_for(u);
             for i in 0..nr {
-                let ri = (self.alloc.next_region + i) % nr;
+                let ri = (base_ri + i) % nr;
                 let r = *self.alloc.regions.get(ri).ok_or(FsError::Corrupt)?;
+                let base_di = self.alloc.region_next_disk(r);
                 for j in 0..nd {
-                    let di = (self.alloc.next_disk + j) % nd;
+                    let di = (base_di + j) % nd;
                     let disk = *disks.get(di).ok_or(FsError::Corrupt)?;
                     let full = self.known_full(r, disk);
                     skipped |= full;
@@ -1156,8 +1230,8 @@ impl Ctx<'_> {
                         continue;
                     }
                     if let Some(addr) = self.alloc_sub_in(r, disk, nsub)? {
-                        self.alloc.next_region = ri;
-                        self.alloc.next_disk = (di + 1) % nd;
+                        self.alloc.set_next_region_for(u, ri);
+                        self.alloc.set_region_next_disk(r, (di + 1) % nd);
                         return Ok(addr);
                     }
                 }
@@ -1197,8 +1271,9 @@ impl Ctx<'_> {
             if pass == 1 && !skipped {
                 break;
             }
+            let base_ri = self.alloc.next_region_for(u);
             for i in 0..nr {
-                let ri = (self.alloc.next_region + i) % nr;
+                let ri = (base_ri + i) % nr;
                 let r = *self.alloc.regions.get(ri).ok_or(FsError::Corrupt)?;
                 let full = self.known_full(r, disk);
                 skipped |= full;
@@ -1269,12 +1344,7 @@ impl Ctx<'_> {
         }
         let cap = self.geo.seg_capacity();
         let s = self.geo.subs_per_block();
-        let shint = self
-            .alloc
-            .sub_hint
-            .get(&(r, disk))
-            .copied()
-            .unwrap_or(first);
+        let shint = self.alloc.region_sub_hint(r, disk, first);
         let bs = self.geo.block_size();
         // Pass 1: pack into a partially allocated block (`0 < used < s`).
         for (lo, hi) in [(shint.max(first), end), (first, shint.min(end))] {
@@ -1318,14 +1388,14 @@ impl Ctx<'_> {
                         Ok(g.as_ref().free_full())
                     })?;
                     self.seg_changed(&d, r, k, ff);
-                    self.alloc.sub_hint.insert((r, disk), seg_first + b);
+                    self.alloc.set_region_sub_hint(r, disk, seg_first + b);
                     return Ok(Some(self.geo.sub_addr(disk, seg_first + b, sub_off)));
                 }
                 k += 1;
             }
         }
         // Pass 2: carve `[0..nsub)` from a fresh whole block.
-        let hint = self.alloc.hint.get(&(r, disk)).copied().unwrap_or(first);
+        let hint = self.alloc.region_hint(r, disk, first);
         let mut seen = Vec::new();
         for (lo, hi) in [(hint.max(first), end), (first, hint.min(end))] {
             if lo >= hi {
@@ -1359,8 +1429,8 @@ impl Ctx<'_> {
                         Ok(g.as_ref().free_full())
                     })?;
                     self.seg_changed(&d, r, k, ff);
-                    self.alloc.hint.insert((r, disk), seg_first + b + 1);
-                    self.alloc.sub_hint.insert((r, disk), seg_first + b);
+                    self.alloc.set_region_hint(r, disk, seg_first + b + 1);
+                    self.alloc.set_region_sub_hint(r, disk, seg_first + b);
                     self.tx.allocated += 1;
                     self.tx.x().allocated_disks.push(disk);
                     return Ok(Some(self.geo.sub_addr(disk, seg_first + b, 0)));

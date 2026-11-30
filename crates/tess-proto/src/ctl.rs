@@ -357,6 +357,10 @@ pub struct MountPrepare {
     /// inode record tail and online `restripe` compaction of depth-0
     /// directories; committed feature level 13 or more, §7.5, §7.8, §18.4).
     pub dir_inline: bool,
+    /// Allow setting `INCOMPAT_LOGICAL_LOG` (physiological logical redo
+    /// `UnitPatch` journal records; committed feature level 14 or more,
+    /// §8.1, §18.4).
+    pub logical_log: bool,
 }
 
 /// Largest write-cache threshold (GPFS: 64 KiB, in steps of 4 KiB).
@@ -545,6 +549,7 @@ impl Mkfs {
             fileset_links: false,
             subblocks: false,
             dir_inline: false,
+            logical_log: false,
         }
     }
 }

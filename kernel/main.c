@@ -179,9 +179,102 @@ MODULE_PARM_DESC(inject_panic, "write tessera-panic to make the module hit an in
  * Debugging aid (module parameter trace_tok_ino): the token server's
  * decisions on the keys of this inode go to the trace buffer.
  */
-static ulong trace_tok_ino;
-module_param(trace_tok_ino, ulong, S_IRUGO | S_IWUSR);
+ulong tess_trace_tok_ino;
+module_param_named(trace_tok_ino, tess_trace_tok_ino, ulong, S_IRUGO | S_IWUSR);
 MODULE_PARM_DESC(trace_tok_ino, "trace token server decisions on one inode (debugging)");
+
+static void shards_detach_locked(void)
+{
+	unsigned int i;
+
+	if (tm.tok_shards_detached || !tm.node)
+		return;
+	for (i = 0; i < TESS_TOK_SHARDS; i++)
+		tm.tok_shards[i] = tess_node_take_tok_shard(tm.node, i);
+	tm.tok_shards_detached = true;
+}
+
+static void shards_attach_locked(void)
+{
+	unsigned int i;
+
+	if (!tm.tok_shards_detached || !tm.node)
+		return;
+	for (i = 0; i < TESS_TOK_SHARDS; i++) {
+		if (tm.tok_shards[i]) {
+			tess_node_put_tok_shard(tm.node, i, tm.tok_shards[i]);
+			tm.tok_shards[i] = NULL;
+		}
+	}
+	tm.tok_shards_detached = false;
+}
+
+/*
+ * Acquire the control-plane mutex and temporarily re-attach all 65 token
+ * shards into `tm.node` so multi-shard control operations (membership,
+ * role updates, recovery, status, slow-path RPCs) see a complete TokServer.
+ * Fast-path NSD I/O and single-shard token RPCs never take this lock (§9.7, §11.10).
+ */
+void tess_ctl_lock(void)
+{
+	mutex_lock(&tm.lock);
+	percpu_down_write(&tm.tok_ctl_sem);
+	shards_attach_locked();
+}
+
+void tess_ctl_unlock(void)
+{
+	shards_detach_locked();
+	percpu_up_write(&tm.tok_ctl_sem);
+	mutex_unlock(&tm.lock);
+}
+
+/*
+ * Publish an immutable RCU snapshot of active fast-ready peer connections and
+ * locally served NSDs for lockless NSD data-plane dispatch (§11.10, §13.5).
+ */
+void tess_view_refresh(void)
+{
+	struct tess_net_view *v, *old;
+	struct tess_peer_snap *ps;
+	u32 np, ns, i, j;
+
+	lockdep_assert_held(&tm.lock);
+	if (!tm.node)
+		return;
+	v = kzalloc(sizeof(*v), GFP_NOFS);
+	ps = kcalloc(TESS_NET_VIEW_MAX_PEERS, sizeof(*ps), GFP_NOFS);
+	if (!v || !ps) {
+		kfree(v);
+		kfree(ps);
+		return;
+	}
+	np = tess_node_peer_snap(tm.node, &v->epoch, &v->local, ps,
+				 TESS_NET_VIEW_MAX_PEERS);
+	if (np > TESS_NET_VIEW_MAX_PEERS)
+		np = TESS_NET_VIEW_MAX_PEERS;
+	v->n_peers = np;
+	for (i = 0; i < np; i++) {
+		v->peers[i].node = ps[i].node;
+		v->peers[i].n_aux = min_t(u32, ps[i].n_aux, 16);
+		v->peers[i].primary = ps[i].primary;
+		for (j = 0; j < v->peers[i].n_aux; j++)
+			v->peers[i].aux[j] = ps[i].aux[j];
+		atomic_set(&v->peers[i].rr, 0);
+	}
+	ns = min_t(u32, tess_node_n_nsds(tm.node), TESS_NET_VIEW_MAX_NSDS);
+	v->n_served = 0;
+	for (i = 0; i < ns; i++) {
+		if (tess_node_nsd_id(tm.node, i, v->served[v->n_served].nsd_id)) {
+			v->served[v->n_served].idx = i;
+			v->n_served++;
+		}
+	}
+	kfree(ps);
+	old = rcu_replace_pointer(tm.view, v, lockdep_is_held(&tm.lock));
+	if (old)
+		kfree_rcu(old, rcu);
+}
 
 /* ---- parallel work and block copy jobs (§18.2) ------------------------- */
 
@@ -377,7 +470,7 @@ static void tok_trace(void)
 	static char piece[TOK_TRACE_PIECE + 1];
 	size_t n, off, k;
 
-	tess_node_set_trace_ino(tm.node, READ_ONCE(trace_tok_ino));
+	tess_node_set_trace_ino(tm.node, READ_ONCE(tess_trace_tok_ino));
 	while ((n = tess_node_take_trace(tm.node, line, sizeof(line)))) {
 		for (off = 0; off < n; off += k) {
 			k = min_t(size_t, n - off, TOK_TRACE_PIECE);
@@ -388,7 +481,7 @@ static void tok_trace(void)
 	}
 }
 
-void tess_run_actions(void)
+void tess_run_actions_ctx(struct tess_action_ctx *ctx)
 {
 	struct tess_action a;
 
@@ -418,15 +511,17 @@ void tess_run_actions(void)
 			size_t bcap = 0;
 			struct tess_call *wc = NULL;
 
-			if (!a.cookie) {
-				bulk = tm.serve_tx_buf;
-				bcap = tm.serve_tx_cap;
-				tm.serve_tx_buf = NULL;
-				tm.serve_tx_cap = 0;
-			} else if (tm.write_tx_call &&
-				   tm.write_tx_call->cookie == a.cookie) {
-				wc = tm.write_tx_call;
-				bulk = wc->wbuf;
+			if (ctx) {
+				if (!a.cookie) {
+					bulk = ctx->serve_tx_buf;
+					bcap = ctx->serve_tx_cap;
+					ctx->serve_tx_buf = NULL;
+					ctx->serve_tx_cap = 0;
+				} else if (ctx->write_tx_call &&
+					   ctx->write_tx_call->cookie == a.cookie) {
+					wc = ctx->write_tx_call;
+					bulk = wc->wbuf;
+				}
 			}
 			if (!bulk || tess_tcp_send_split(a.conn, a.data, a.len,
 							 bulk, a.size, bcap, wc,
@@ -446,7 +541,7 @@ void tess_run_actions(void)
 			tess_call_done(&a);
 			break;
 		case TESS_ACT_SERVE:
-			tess_queue_serve(&a);
+			tess_queue_serve(&a, ctx);
 			break;
 		case TESS_ACT_REVOKE:
 			tess_queue_revoke(&a);
@@ -517,13 +612,17 @@ void tess_expel(void)
 	mutex_lock(&tm.mounts_lock);
 	/* Every mount first: I/O retrying under one mount's lock sees it
 	 * and gives up, so the locks below come free. */
-	list_for_each_entry(s, &tm.mounts, list)
+	list_for_each_entry(s, &tm.mounts, list) {
 		WRITE_ONCE(s->expelled, true);
+		wake_up_all(&s->jnl_wq);
+	}
 	wake_up_all(&tm.lease_wq);
 	list_for_each_entry(s, &tm.mounts, list) {
-		tess_lock(s);
+		tess_barrier_write_lock(s);
+		tess_tok_all_lock(s);
 		tess_fs_expel(s->fs);
-		tess_unlock(s);
+		tess_tok_all_unlock(s);
+		tess_barrier_write_unlock(s);
 		pr_err("tessera: node expelled, file system %16phN fails all operations\n",
 		       s->fs_id);
 	}
@@ -678,6 +777,37 @@ static void tess_prep_work_fn(struct work_struct *w)
 		}
 		tess_mount_put(di);
 	}
+	for (;;) {
+		struct tess_sb *ll = NULL;
+		int err;
+
+		mutex_lock(&tm.mounts_lock);
+		list_for_each_entry(s, &tm.mounts, list) {
+			tess_lock(s);
+			if (!ll && !READ_ONCE(s->expelled) &&
+			    !READ_ONCE(s->withdrawn) &&
+			    tess_fs_wants_logical_log(s->fs)) {
+				atomic_inc(&s->refs);
+				ll = s;
+			}
+			tess_unlock(s);
+		}
+		mutex_unlock(&tm.mounts_lock);
+		if (!ll)
+			break;
+		err = tess_meta_begin(ll, TESS_MODE_XW);
+		if (!err) {
+			err = TESS_RUN(ll, tess_fs_enable_logical_log(ll->fs));
+			tess_meta_end(ll);
+		}
+		if (err) {
+			pr_warn("tessera: enabling logical_log on %16phN: %d\n",
+				ll->fs_id, err);
+			tess_mount_put(ll);
+			break;
+		}
+		tess_mount_put(ll);
+	}
 }
 
 /*
@@ -702,10 +832,11 @@ void tess_prepare_changed(const void *blob, size_t len)
 
 static void tess_tick(struct work_struct *w)
 {
-	mutex_lock(&tm.lock);
+	tess_ctl_lock();
+	tess_tcp_sync_liveness();
 	tess_node_tick(tm.node, ktime_get_ns());
 	tess_run_actions();
-	mutex_unlock(&tm.lock);
+	tess_ctl_unlock();
 	if (!READ_ONCE(tm.stopping))
 		queue_delayed_work(tm.wq, &tm.tick, msecs_to_jiffies(TESS_TICK_MS));
 }
@@ -724,14 +855,27 @@ static void svc_wqs_destroy(void)
 
 static int __init tessera_init(void)
 {
-	tess_pool_init();
 	u8 boot_id[16];
+	unsigned int i;
 	int err;
 
+	tess_pool_init();
 	mutex_init(&tm.lock);
+	err = percpu_init_rwsem(&tm.tok_ctl_sem);
+	if (err)
+		return err;
+	for (i = 0; i < TESS_TOK_SHARDS; i++)
+		mutex_init(&tm.tok_lock[i]);
+	atomic64_set(&tm.seen_epoch, 0);
+	RCU_INIT_POINTER(tm.view, NULL);
 	spin_lock_init(&tm.failing_lock);
-	INIT_LIST_HEAD(&tm.conns);
-	INIT_LIST_HEAD(&tm.calls);
+	spin_lock_init(&tm.conns_lock);
+	for (i = 0; i < TESS_CONN_BUCKETS; i++)
+		INIT_HLIST_HEAD(&tm.conns_ht[i]);
+	for (i = 0; i < TESS_CALL_BUCKETS; i++) {
+		spin_lock_init(&tm.calls_ht[i].lock);
+		INIT_HLIST_HEAD(&tm.calls_ht[i].head);
+	}
 	atomic64_set(&tm.next_cookie, 0);
 	init_rwsem(&tm.served_sem);
 	mutex_init(&tm.mounts_lock);
@@ -743,8 +887,14 @@ static int __init tessera_init(void)
 	tm.fg_last_jiffies = jiffies - HZ;
 	get_random_bytes(boot_id, sizeof(boot_id));
 	tm.node = tess_node_new(boot_id);
-	if (!tm.node)
+	if (!tm.node) {
+		percpu_free_rwsem(&tm.tok_ctl_sem);
 		return -ENOMEM;
+	}
+	mutex_lock(&tm.lock);
+	shards_detach_locked();
+	tess_view_refresh();
+	mutex_unlock(&tm.lock);
 	tm.wq = alloc_workqueue("tessera", WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
 	if (!tm.wq) {
 		err = -ENOMEM;
@@ -858,23 +1008,37 @@ genl_exit:
 free_wq:
 	destroy_workqueue(tm.wq);
 free_node:
+	mutex_lock(&tm.lock);
+	shards_attach_locked();
+	{
+		struct tess_net_view *old = rcu_replace_pointer(tm.view, NULL, 1);
+
+		kfree(old);
+	}
+	mutex_unlock(&tm.lock);
 	tess_node_free(tm.node);
+	percpu_free_rwsem(&tm.tok_ctl_sem);
 	return err;
 }
 
 static void __exit tessera_exit(void)
 {
+	struct tess_net_view *old;
+
 	/* No mounts exist: the module is pinned while one does. */
 	tess_fs_unregister();
 	tess_genl_exit();
 	WRITE_ONCE(tm.stopping, true);
 	cancel_delayed_work_sync(&tm.tick);
-	mutex_lock(&tm.lock);
+	tess_ctl_lock();
 	tess_node_shutdown(tm.node);
 	tess_run_actions();
 	tess_tcp_stop_listen();
 	tess_tcp_close_all();
-	mutex_unlock(&tm.lock);
+	old = rcu_replace_pointer(tm.view, NULL, lockdep_is_held(&tm.lock));
+	tess_ctl_unlock();
+	if (old)
+		kfree_rcu(old, rcu);
 	/* Requests still queued answer to a node that is shutting down. */
 	drain_workqueue(tm.dir_wq);
 	destroy_workqueue(tm.dir_wq);
@@ -891,7 +1055,12 @@ static void __exit tessera_exit(void)
 	/* Connection release works drain queued Goodbyes, then free sockets. */
 	drain_workqueue(tm.wq);
 	destroy_workqueue(tm.wq);
+	rcu_barrier();
+	mutex_lock(&tm.lock);
+	shards_attach_locked();
+	mutex_unlock(&tm.lock);
 	tess_node_free(tm.node);
+	percpu_free_rwsem(&tm.tok_ctl_sem);
 	tess_pool_drain();
 	pr_info("tessera: unloaded\n");
 }

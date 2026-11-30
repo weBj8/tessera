@@ -878,3 +878,49 @@ fn golden() {
         }
     }
 }
+
+#[test]
+fn unit_patch_encode_apply_and_record_roundtrip() {
+    let base = vec![0x22u8; 65536];
+    let mut cur = base.clone();
+    // Simulate modifying 1 directory entry (64 bytes) and block header/trailer LSN+CRC.
+    cur[16..24].copy_from_slice(&42u64.to_le_bytes());
+    cur[4096..4160].fill(0x77);
+    cur[65532..65536].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+
+    let mut span_buf = vec![0u8; 32768];
+    let slen = jnl::encode_unit_patch_spans(&base, &cur, &mut span_buf).unwrap();
+    assert!(
+        slen < 256,
+        "compact UnitPatch spans should be tiny (got {slen} bytes vs 65536)"
+    );
+    let spans = &span_buf[..slen];
+
+    let rec = LogRecord::UnitPatch {
+        addr: DiskAddr::new(1, 32),
+        alt: [DiskAddr::new(2, 64), DiskAddr::NULL],
+        block_type: BlockType::Dir as u16,
+        unit_len: 65536,
+        target_lsn: 42,
+        spans,
+    };
+    let mut enc = vec![0u8; rec.body_len()];
+    rec.encode(&mut tess_format::Writer::new(&mut enc)).unwrap();
+    let dec = LogRecord::decode(rec.kind(), &enc).unwrap();
+    assert_eq!(dec, rec);
+
+    // Apply spans onto base and verify bit-for-bit equality and idempotency.
+    let mut patched = base.clone();
+    jnl::apply_unit_patch_spans(&mut patched, spans).unwrap();
+    assert_eq!(patched, cur);
+    jnl::apply_unit_patch_spans(&mut patched, spans).unwrap();
+    assert_eq!(patched, cur);
+
+    // Identical buffers produce None (no patch needed); out-of-range spans rejected.
+    assert!(jnl::encode_unit_patch_spans(&base, &base, &mut span_buf).is_none());
+    let mut bad_span = Vec::new();
+    bad_span.extend_from_slice(&65530u32.to_le_bytes());
+    bad_span.extend_from_slice(&16u32.to_le_bytes());
+    bad_span.extend_from_slice(&[0u8; 16]);
+    assert!(jnl::validate_unit_patch_spans(65536, &bad_span).is_err());
+}

@@ -201,6 +201,9 @@ struct Conn {
     session: Option<Session>,
     /// Acceptor side: the dialer proved the key with a sealed frame.
     authed: bool,
+    /// Post-handshake framing and MAC state was handed off to per-connection
+    /// ciphers in the embedder (§11.10, §13.1).
+    external_cipher: bool,
 }
 
 impl Conn {
@@ -217,7 +220,402 @@ impl Conn {
             nonce: [0; NONCE_LEN],
             session: None,
             authed: false,
+            external_cipher: false,
         }
+    }
+}
+
+/// Active fast-ready connections of one peer node (§11.10).
+#[derive(Debug, Clone)]
+pub struct PeerConnEntry {
+    pub node: NodeId,
+    pub primary: ConnId,
+    pub aux: Vec<ConnId>,
+}
+
+/// Immutable snapshot of active peers for RCU publication (§11.10).
+#[derive(Debug, Clone)]
+pub struct PeerConnsSnap {
+    pub epoch: u64,
+    pub local: NodeId,
+    pub peers: Vec<PeerConnEntry>,
+}
+
+/// Per-connection outgoing MAC sealer owned by `c->tx_proto_lock` (§11.10).
+#[derive(Debug)]
+pub struct ConnTxCipher {
+    peer: NodeId,
+    local: NodeId,
+    session: Option<Session>,
+}
+
+impl ConnTxCipher {
+    pub fn peer(&self) -> NodeId {
+        self.peer
+    }
+
+    pub fn local(&self) -> NodeId {
+        self.local
+    }
+
+    pub fn has_auth(&self) -> bool {
+        self.session.is_some()
+    }
+
+    /// Seal an un-MACed contiguous frame buffer if auth is enabled, returning
+    /// the 16-byte MAC to append (`None` if auth is off or already MACed).
+    pub fn seal_contiguous(&mut self, buf: &mut [u8]) -> Result<Option<[u8; MAC_LEN]>, WireError> {
+        let Some(s) = self.session.as_mut() else {
+            return Ok(None);
+        };
+        let head_len = frame::frame_head_len(buf)?;
+        let flags_bytes = buf.get(8..12).ok_or(WireError::Truncated)?;
+        let mut fb = [0u8; 4];
+        fb.copy_from_slice(flags_bytes);
+        if u32::from_le_bytes(fb) & frame::flags::MAC != 0 {
+            return Ok(None);
+        }
+        let head = buf.get_mut(..head_len).ok_or(WireError::Truncated)?;
+        Ok(Some(frame::seal_unmaced_head(head, s)?))
+    }
+
+    /// Seal an un-MACed split frame's head+body and append the 16-byte MAC to
+    /// `tail[..tail_len]` if auth is enabled and not already MACed.
+    pub fn seal_split(
+        &mut self,
+        head: &mut [u8],
+        tail: &mut [u8; frame::SPLIT_TAIL_MAX],
+        tail_len: &mut usize,
+    ) -> Result<(), WireError> {
+        let Some(s) = self.session.as_mut() else {
+            return Ok(());
+        };
+        if head.len() < frame::HEADER_SIZE {
+            return Err(WireError::Truncated);
+        }
+        let flags_bytes = head.get(8..12).ok_or(WireError::Truncated)?;
+        let mut fb = [0u8; 4];
+        fb.copy_from_slice(flags_bytes);
+        if u32::from_le_bytes(fb) & frame::flags::MAC != 0 {
+            return Ok(());
+        }
+        let mac = frame::seal_unmaced_head(head, s)?;
+        if *tail_len + MAC_LEN > frame::SPLIT_TAIL_MAX {
+            return Err(WireError::TooLarge);
+        }
+        if let Some(d) = tail.get_mut(*tail_len..*tail_len + MAC_LEN) {
+            d.copy_from_slice(&mac);
+        }
+        *tail_len += MAC_LEN;
+        Ok(())
+    }
+
+    /// Encode and seal a complete frame (used by fast-path NSD/TokShard replies).
+    pub fn build_frame(
+        &mut self,
+        h: RpcHeader,
+        body: &[u8],
+        bulk: &[u8],
+    ) -> Result<Vec<u8>, WireError> {
+        match self.session.as_mut() {
+            Some(s) => frame::build_sealed(h, body, bulk, s),
+            None => frame::build(h, body, bulk),
+        }
+    }
+
+    /// Encode and seal a split frame (used by fast-path NSD write/read-reply).
+    pub fn build_split_frame(
+        &mut self,
+        h: RpcHeader,
+        body: &[u8],
+        bulk_len: u32,
+        bulk_crc: Option<u32>,
+    ) -> Result<frame::SplitFrame, WireError> {
+        frame::build_split(h, body, bulk_len, bulk_crc, self.session.as_mut())
+    }
+}
+
+/// Verified incoming frame produced by [`ConnRxCipher::recv_step`] outside `tm.lock`.
+#[derive(Debug)]
+pub struct FastFrame {
+    pub header: RpcHeader,
+    pub body: Vec<u8>,
+    pub bulk: Vec<u8>,
+}
+
+/// Outcome of one [`ConnRxCipher::recv_step`] call.
+#[derive(Debug)]
+pub enum FastRxStep {
+    /// Need more bytes from the socket.
+    Need,
+    /// One complete, CRC- and MAC-verified frame ready for dispatch.
+    Frame(FastFrame),
+    /// Direct socket-to-buffer bulk payload follows immediately.
+    Direct(RxDirect),
+    /// Protocol or MAC violation: close connection.
+    Error(WireError),
+}
+
+/// Per-connection incoming frame parser and MAC verifier owned exclusively by
+/// `conn_rx` (single-threaded per connection, zero global lock, §11.10).
+#[derive(Debug)]
+pub struct ConnRxCipher {
+    peer: NodeId,
+    local: NodeId,
+    session: Option<Session>,
+    rx: Vec<u8>,
+    rx_bulk: Option<Box<RxBulk>>,
+}
+
+impl ConnRxCipher {
+    pub fn peer(&self) -> NodeId {
+        self.peer
+    }
+
+    pub fn local(&self) -> NodeId {
+        self.local
+    }
+
+    /// Feed `data` from the socket and return `(bytes_consumed, step)`.
+    /// Calls `decide_direct` when a frame header+body with `bulk_len > 0` is
+    /// ready so NSD read replies and write requests bypass intermediate copies.
+    ///
+    /// Invariant: `self.rx` never absorbs bytes past the end of the current
+    /// frame (or past `head_len` of a direct-bulk frame), so `conn_rx` always
+    /// keeps any subsequent frame or bulk payload in `c->rxbuf` with exact
+    /// byte-level `consumed` progress.
+    pub fn recv_step(
+        &mut self,
+        data: &[u8],
+        mut decide_direct: impl FnMut(NodeId, &RpcHeader, &[u8]) -> DirectDecision,
+    ) -> (usize, FastRxStep) {
+        if self.rx_bulk.is_some() {
+            return (0, FastRxStep::Error(WireError::Invalid));
+        }
+        if self.rx.is_empty() {
+            if data.is_empty() {
+                return (0, FastRxStep::Need);
+            }
+            match self.try_parse_one(data, &mut decide_direct) {
+                Ok(Some((used, step))) => return (used, step),
+                Ok(None) => {}
+                Err(e) => return (0, FastRxStep::Error(e)),
+            }
+            if self.rx.try_reserve(data.len()).is_err() {
+                return (0, FastRxStep::Error(WireError::NoMem));
+            }
+            self.rx.extend_from_slice(data);
+            return (data.len(), FastRxStep::Need);
+        }
+
+        // Buffered partial frame in `self.rx`: top up first to 64B header,
+        // then to `64 + body_len` before touching any bulk bytes, then to
+        // `64 + tail_len` before touching any following frame.
+        let mut pos = 0usize;
+        if self.rx.len() < frame::HEADER_SIZE {
+            let take = (frame::HEADER_SIZE - self.rx.len()).min(data.len());
+            if let Some(chunk) = data.get(..take) {
+                if self.rx.try_reserve(chunk.len()).is_err() {
+                    return (0, FastRxStep::Error(WireError::NoMem));
+                }
+                self.rx.extend_from_slice(chunk);
+            }
+            pos += take;
+            if self.rx.len() < frame::HEADER_SIZE {
+                return (pos, FastRxStep::Need);
+            }
+        }
+        let header = {
+            let Some(hb) = self.rx.get(..frame::HEADER_SIZE) else {
+                return (pos, FastRxStep::Need);
+            };
+            let mut h = [0u8; frame::HEADER_SIZE];
+            h.copy_from_slice(hb);
+            match RpcHeader::decode(&h) {
+                Ok(hdr) => hdr,
+                Err(e) => return (pos, FastRxStep::Error(e)),
+            }
+        };
+        let head_len = frame::HEADER_SIZE + header.body_len as usize;
+        if self.rx.len() < head_len {
+            let take = (head_len - self.rx.len()).min(data.len() - pos);
+            if let Some(chunk) = data.get(pos..pos + take) {
+                if self.rx.try_reserve(chunk.len()).is_err() {
+                    return (0, FastRxStep::Error(WireError::NoMem));
+                }
+                self.rx.extend_from_slice(chunk);
+            }
+            pos += take;
+            if self.rx.len() < head_len {
+                return (pos, FastRxStep::Need);
+            }
+        }
+        if self.rx.len() == head_len && header.bulk_len > 0 && head_len <= frame::SPLIT_HEAD_MAX {
+            let ph = match frame::parse_head(&self.rx) {
+                Ok(Some(ph)) => ph,
+                Ok(None) => return (pos, FastRxStep::Need),
+                Err(e) => return (pos, FastRxStep::Error(e)),
+            };
+            if ph.header.service != Svc::Ping
+                && (ph.header.src != self.peer || ph.header.dst != self.local)
+            {
+                return (pos, FastRxStep::Error(WireError::Invalid));
+            }
+            match decide_direct(self.peer, &ph.header, ph.body) {
+                DirectDecision::Direct(dir, state) => {
+                    let hdr = ph.header;
+                    let hl = ph.head_len;
+                    let mut covered = [0u8; frame::SPLIT_HEAD_MAX];
+                    if let Some(d) = covered.get_mut(..hl) {
+                        d.copy_from_slice(ph.covered);
+                    }
+                    self.rx.clear();
+                    self.rx_bulk = Some(Box::new(RxBulk {
+                        header: hdr,
+                        head_len: hl,
+                        covered,
+                        state,
+                    }));
+                    return (pos, FastRxStep::Direct(dir));
+                }
+                DirectDecision::ProtoError(e) => return (pos, FastRxStep::Error(e)),
+                DirectDecision::NotDirect => {}
+            }
+        }
+        let total = frame::HEADER_SIZE + header.tail_len();
+        if self.rx.len() < total {
+            let take = (total - self.rx.len()).min(data.len() - pos);
+            if let Some(chunk) = data.get(pos..pos + take) {
+                if self.rx.try_reserve(chunk.len()).is_err() {
+                    return (0, FastRxStep::Error(WireError::NoMem));
+                }
+                self.rx.extend_from_slice(chunk);
+            }
+            pos += take;
+            if self.rx.len() < total {
+                return (pos, FastRxStep::Need);
+            }
+        }
+        let mut buf = core::mem::take(&mut self.rx);
+        match frame::parse(&buf) {
+            Ok(Parsed::Frame { frame: f, used }) => {
+                if f.header.service != Svc::Ping
+                    && (f.header.src != self.peer || f.header.dst != self.local)
+                {
+                    return (pos, FastRxStep::Error(WireError::Invalid));
+                }
+                if !self.verify_mac(f.covered, f.mac) {
+                    return (pos, FastRxStep::Error(WireError::BadCrc));
+                }
+                let out = FastFrame {
+                    header: f.header,
+                    body: f.body.to_vec(),
+                    bulk: f.bulk.to_vec(),
+                };
+                if used < buf.len() {
+                    buf.drain(..used);
+                    self.rx = buf;
+                }
+                (pos, FastRxStep::Frame(out))
+            }
+            Ok(Parsed::Need(_)) => {
+                self.rx = buf;
+                (pos, FastRxStep::Need)
+            }
+            Err(e) => (pos, FastRxStep::Error(e)),
+        }
+    }
+
+    fn verify_mac(&mut self, covered: &[u8], mac: Option<&[u8]>) -> bool {
+        match self.session.as_mut() {
+            Some(s) => mac.is_some_and(|m| s.open(covered, m)),
+            None => mac.is_none(),
+        }
+    }
+
+    fn try_parse_one(
+        &mut self,
+        buf: &[u8],
+        decide_direct: &mut impl FnMut(NodeId, &RpcHeader, &[u8]) -> DirectDecision,
+    ) -> Result<Option<(usize, FastRxStep)>, WireError> {
+        let Some(ph) = frame::parse_head(buf)? else {
+            return Ok(None);
+        };
+        if ph.header.service != Svc::Ping
+            && (ph.header.src != self.peer || ph.header.dst != self.local)
+        {
+            return Err(WireError::Invalid);
+        }
+        if ph.header.bulk_len > 0 && ph.head_len <= frame::SPLIT_HEAD_MAX {
+            match decide_direct(self.peer, &ph.header, ph.body) {
+                DirectDecision::Direct(dir, state) => {
+                    let mut covered = [0u8; frame::SPLIT_HEAD_MAX];
+                    if let Some(d) = covered.get_mut(..ph.head_len) {
+                        d.copy_from_slice(ph.covered);
+                    }
+                    self.rx_bulk = Some(Box::new(RxBulk {
+                        header: ph.header,
+                        head_len: ph.head_len,
+                        covered,
+                        state,
+                    }));
+                    return Ok(Some((ph.head_len, FastRxStep::Direct(dir))));
+                }
+                DirectDecision::ProtoError(e) => return Err(e),
+                DirectDecision::NotDirect => {}
+            }
+        }
+        match frame::parse(buf)? {
+            Parsed::Need(_) => Ok(None),
+            Parsed::Frame { frame: f, used } => {
+                if !self.verify_mac(f.covered, f.mac) {
+                    return Err(WireError::BadCrc);
+                }
+                Ok(Some((
+                    used,
+                    FastRxStep::Frame(FastFrame {
+                        header: f.header,
+                        body: f.body.to_vec(),
+                        bulk: f.bulk.to_vec(),
+                    }),
+                )))
+            }
+        }
+    }
+
+    /// Complete a direct bulk receive started by [`FastRxStep::Direct`]:
+    /// verifies bulk CRC32C and session MAC outside `tm.lock`.
+    pub fn finish_bulk(
+        &mut self,
+        crc: u32,
+        has_buf: bool,
+        tail: &[u8],
+    ) -> Result<(RpcHeader, RxBulkState), WireError> {
+        let rb = self.rx_bulk.take().ok_or(WireError::Invalid)?;
+        let want_tail = frame::trailer_len(rb.header.flags);
+        if tail.len() != want_tail {
+            return Err(WireError::Truncated);
+        }
+        let mut at = 0usize;
+        if rb.header.flags & frame::flags::BULK_CSUM != 0 {
+            let cs = tail.get(..4).ok_or(WireError::Truncated)?;
+            let mut a = [0u8; 4];
+            a.copy_from_slice(cs);
+            if has_buf && crc != u32::from_le_bytes(a) {
+                return Err(WireError::BadCrc);
+            }
+            at = 4;
+        }
+        let mac = if rb.header.flags & frame::flags::MAC != 0 {
+            Some(tail.get(at..want_tail).ok_or(WireError::Truncated)?)
+        } else {
+            None
+        };
+        let covered = rb.covered.get(..rb.head_len).ok_or(WireError::Truncated)?;
+        if !self.verify_mac(covered, mac) {
+            return Err(WireError::BadCrc);
+        }
+        Ok((rb.header, rb.state))
     }
 }
 
@@ -1216,6 +1614,130 @@ impl Node {
                 })
                 .collect(),
             ts: Vec::new(),
+        }
+    }
+
+    /// Hand off `conn`'s post-handshake session keys and RX buffer to
+    /// per-connection ciphers so TX/RX framing and MAC run outside `tm.lock`
+    /// (§11.10). Returns `None` while the handshake or confirmation is pending.
+    pub fn detach_conn_ciphers(&mut self, conn: ConnId) -> Option<(ConnTxCipher, ConnRxCipher)> {
+        let local = self.local()?;
+        let has_key = self.key().is_some();
+        let is_up = self.conn_is_up(conn);
+        let c = self.conns.get_mut(&conn)?;
+        if c.external_cipher || !is_up || c.rx_bulk.is_some() {
+            return None;
+        }
+        let peer = c.peer?;
+        if c.outgoing && !c.aux && !c.confirmed {
+            return None;
+        }
+        if has_key && (c.session.is_none() || (!c.outgoing && !c.authed)) {
+            return None;
+        }
+        let sess = c.session.take();
+        let rx = core::mem::take(&mut c.rx);
+        c.external_cipher = true;
+        let tx_cipher = ConnTxCipher {
+            peer,
+            local,
+            session: sess.clone(),
+        };
+        let rx_cipher = ConnRxCipher {
+            peer,
+            local,
+            session: sess,
+            rx,
+            rx_bulk: None,
+        };
+        Some((tx_cipher, rx_cipher))
+    }
+
+    /// Dispatch a frame whose CRC32C and MAC were already verified by
+    /// [`ConnRxCipher`] outside `tm.lock`.
+    pub fn dispatch_verified(
+        &mut self,
+        conn: ConnId,
+        h: RpcHeader,
+        body: &[u8],
+        bulk: &[u8],
+        now_ns: u64,
+    ) {
+        self.now_ns = now_ns;
+        if let Some(n) = self.conn_peer(conn) {
+            if self.peer_has_conn(n, conn)
+                && let Some(p) = self.peers.get_mut(&n)
+            {
+                p.last_recv_ns = p.last_recv_ns.max(now_ns);
+            }
+            if h.mem_epoch > self.seen_epoch {
+                self.seen_epoch = h.mem_epoch;
+            }
+        }
+        if h.service != Svc::Ping {
+            self.dispatch_raw(conn, &h, body, bulk);
+            return;
+        }
+        let frame = frame::Frame {
+            header: h,
+            body,
+            bulk,
+            covered: &[],
+            mac: None,
+        };
+        match catalog::decode_frame(&frame) {
+            Ok(m) => self.dispatch(conn, m.header, m.body),
+            Err(e) => self.proto_error(conn, e),
+        }
+    }
+
+    /// Sync liveness timestamp and seen epoch from fast-path RX on `conn`.
+    pub fn touch_conn(&mut self, conn: ConnId, last_recv_ns: u64, seen_epoch: u64) {
+        if let Some(n) = self.conn_peer(conn)
+            && self.peer_has_conn(n, conn)
+            && let Some(p) = self.peers.get_mut(&n)
+            && last_recv_ns > p.last_recv_ns
+        {
+            p.last_recv_ns = last_recv_ns;
+        }
+        if seen_epoch > self.seen_epoch {
+            self.seen_epoch = seen_epoch;
+        }
+    }
+
+    /// Immutable snapshot of active peers and their `Up` connections for RCU
+    /// publication to the lockless NSD data plane (§11.10).
+    pub fn peer_conns_snapshot(&self) -> PeerConnsSnap {
+        let epoch = self.epoch();
+        let local = self.local().unwrap_or(0);
+        let mut peers = Vec::new();
+        for (&id, p) in &self.peers {
+            if p.state != PeerState::Up {
+                continue;
+            }
+            let primary = p.conn.unwrap_or(0);
+            let mut aux = Vec::new();
+            for &cid in &p.aux_conns {
+                if self.conns.get(&cid).is_some_and(|c| c.external_cipher) {
+                    aux.push(cid);
+                }
+            }
+            let primary_fast =
+                if primary != 0 && self.conns.get(&primary).is_some_and(|c| c.external_cipher) {
+                    primary
+                } else {
+                    0
+                };
+            peers.push(PeerConnEntry {
+                node: id,
+                primary: primary_fast,
+                aux,
+            });
+        }
+        PeerConnsSnap {
+            epoch,
+            local,
+            peers,
         }
     }
 

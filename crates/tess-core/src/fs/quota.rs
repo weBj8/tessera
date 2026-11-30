@@ -831,13 +831,11 @@ impl Fs {
         let slots = self.geometry().ok_or(FsError::Stale)?.log_slots as u64;
         let mut ids: alloc::collections::BTreeSet<u32> = alloc::collections::BTreeSet::new();
         // Ids charged here whose usage is not in a ledger record yet.
-        ids.extend(
-            self.cache
-                .qpending
-                .keys()
-                .filter(|(kk, _)| *kk == k)
-                .map(|(_, id)| *id),
-        );
+        for (kk, id) in self.cache.qpending.keys() {
+            if *kk == k {
+                ids.insert(*id);
+            }
+        }
         let mut need = false;
         for s in 0..=slots {
             let from = (s << LEDGER_SHIFT) + u64::from(s == 0 && k == kind::SPACE);

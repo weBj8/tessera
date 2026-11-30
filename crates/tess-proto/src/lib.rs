@@ -67,8 +67,10 @@ pub const PROTO_VERSION: u8 = 1;
 /// online `restripe`/`migrate` space compaction (§7.5, §7.6, §10.2, §10.3,
 /// descriptor bit `SUBBLOCKS`). Level 13: inline directory entries in the
 /// inode record tail and online `restripe` compaction of single-block
-/// directories (§7.5, §7.8, §18.2, descriptor bit `DIR_INLINE`).
-pub const FEATURE_LEVEL: u32 = 13;
+/// directories (§7.5, §7.8, §18.2, descriptor bit `DIR_INLINE`). Level 14:
+/// physiological logical redo (`UnitPatch`) journal records reducing log
+/// bandwidth on metadata updates (§8.1, §18.4, descriptor bit `LOGICAL_LOG`).
+pub const FEATURE_LEVEL: u32 = 14;
 /// Oldest committed level this build can run in (mixed-version window:
 /// N and N+1).
 pub const MIN_FEATURE_LEVEL: u32 = 1;

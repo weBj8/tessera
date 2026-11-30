@@ -103,6 +103,8 @@ pub struct Journal {
     /// retiring one forces the next group full so its retirement is logged
     /// before any later write to the rest of the block can omit it.
     new_blocks: BTreeMap<u64, (u64, u64)>,
+    /// Physiological logical redo (`UnitPatch`) enabled (`INCOMPAT_LOGICAL_LOG`, §8.1).
+    logical_log: bool,
 }
 
 /// High bit of `LogRecord::DataImage::logical`: the piece allocated a new
@@ -185,7 +187,18 @@ impl Journal {
             freed: false,
             force_full: false,
             new_blocks: BTreeMap::new(),
+            logical_log: false,
         }
+    }
+
+    /// Enable or disable physiological logical redo (`UnitPatch`, §8.1).
+    pub fn set_logical_log(&mut self, on: bool) {
+        self.logical_log = on;
+    }
+
+    /// Whether physiological logical redo (`UnitPatch`) is enabled.
+    pub fn logical_log(&self) -> bool {
+        self.logical_log
     }
 
     /// Let commits leave their units' home writes unflushed (§8.6).
@@ -428,7 +441,9 @@ impl Journal {
             Ok(()) => {}
         }
         let r = self.scan_loaded(geo, cache, replay);
-        self.loaded.clear();
+        if !matches!(r, Err(FsError::Need)) {
+            self.loaded.clear();
+        }
         r
     }
 
@@ -511,10 +526,11 @@ impl Journal {
                         r.kind,
                         tess_format::jnl::kind::BLOCK_IMAGE
                             | tess_format::jnl::kind::BLOCK_IMAGE_COPIES
+                            | tess_format::jnl::kind::UNIT_PATCH
                     )
             });
             if replay {
-                (out, self.replay_owners) = Self::replay(geo, &recs, nh.tail_lsn)?;
+                (out, self.replay_owners) = Self::replay(geo, cache, &recs, nh.tail_lsn)?;
                 // Versions written by the replay count as seen (§7.3).
                 for r in &out {
                     if let IoReq::Write { loc, data, .. } = r
@@ -565,30 +581,39 @@ impl Journal {
         }
     }
 
-    /// I/O re-applying what the journal holds from `tail`: the logged data
-    /// of every complete group (§8.6) that no complete group retired, then
-    /// the block images of the newest complete group and, if it names an
-    /// older one (`ImagesFrom`, a lazy group, §8.6), of every complete
-    /// group from that one on, in order (the home writes of the groups
-    /// before were flushed before it was written; a block an older image
-    /// names may hold something else since). Also the file each data
-    /// write belongs to.
+    /// I/O re-applying what the journal holds from `tail`: logged data pieces,
+    /// full physical block images, and physiological `UnitPatch` deltas (§8.1,
+    /// §8.6). Returns `Err(FsError::Need)` if home units must be read first to
+    /// apply a `UnitPatch`.
+    #[inline(never)]
     #[allow(clippy::type_complexity)]
     fn replay(
         geo: &Geometry,
+        cache: &mut Cache,
         recs: &[Rec],
         tail: u64,
     ) -> Result<(Vec<IoReq>, BTreeMap<Loc, u64>), FsError> {
+        enum ReplayEntry {
+            Full {
+                loc: Loc,
+                alt: Alts,
+                data: Vec<u8>,
+            },
+            Patch {
+                loc: Loc,
+                alt: Alts,
+                unit_len: usize,
+                target_lsn: u64,
+                spans: Vec<u8>,
+            },
+        }
+
         // Pieces logged by complete groups and not retired, in order.
         let mut pieces: Vec<(u64, IoReq, Loc, u64)> = Vec::new();
-        // Complete groups' images, by their `TxBegin` LSN, and where the
-        // newest complete group says the replay of images starts.
-        let mut images: Vec<(u64, Vec<IoReq>)> = Vec::new();
+        // Complete groups' metadata entries, by their `TxBegin` LSN.
+        let mut images: Vec<(u64, Vec<ReplayEntry>)> = Vec::new();
         let mut from = u64::MAX;
-        // The group being read: its pieces, retirements and images, its
-        // LSN and the `ImagesFrom` it names.
-        #[allow(clippy::type_complexity)]
-        let mut group: Option<(Vec<(u64, IoReq, Loc, u64)>, Vec<u64>, Vec<IoReq>)> = None;
+        let mut group: Option<(Vec<(u64, IoReq, Loc, u64)>, Vec<u64>, Vec<ReplayEntry>)> = None;
         let mut glsn = 0u64;
         let mut gfrom: Option<u64> = None;
         let mut count = 0u32;
@@ -616,10 +641,10 @@ impl Journal {
                     count += 1;
                 }
                 (LogRecord::BlockImage { addr, image, .. }, Some(g)) => {
-                    g.2.push(IoReq::Write {
+                    g.2.push(ReplayEntry::Full {
                         loc: loc_of(addr)?,
-                        data: image.to_vec(),
                         alt: Alts::NONE,
+                        data: image.to_vec(),
                     });
                     count += 1;
                 }
@@ -629,10 +654,30 @@ impl Journal {
                     },
                     Some(g),
                 ) => {
-                    g.2.push(IoReq::Write {
+                    g.2.push(ReplayEntry::Full {
                         loc: loc_of(addr)?,
-                        data: image.to_vec(),
                         alt: alts_of(&alt)?,
+                        data: image.to_vec(),
+                    });
+                    count += 1;
+                }
+                (
+                    LogRecord::UnitPatch {
+                        addr,
+                        alt,
+                        unit_len,
+                        target_lsn,
+                        spans,
+                        ..
+                    },
+                    Some(g),
+                ) => {
+                    g.2.push(ReplayEntry::Patch {
+                        loc: loc_of(addr)?,
+                        alt: alts_of(&alt)?,
+                        unit_len: unit_len as usize,
+                        target_lsn,
+                        spans: spans.to_vec(),
                     });
                     count += 1;
                 }
@@ -703,29 +748,106 @@ impl Journal {
                         pieces.extend(logged);
                         pieces.retain(|(id, ..)| !retired.contains(id));
                         from = gfrom.unwrap_or(glsn).min(glsn);
-                        // Older ones a later complete group does not name
-                        // are home.
                         images.retain(|(l, _)| *l >= from);
                         images.push((glsn, imgs));
                     }
                 }
-                // Records outside a group, or kinds this version does not
-                // write: the group cannot be trusted.
                 _ => return Err(FsError::Corrupt),
             }
         }
-        // The newest group torn: the complete ones before it say what is
-        // replayed (writing images already home again changes nothing:
-        // nobody else may write their blocks before a checkpoint).
+        // Phase A: queue disk reads for any `UnitPatch` whose base home unit
+        // is neither produced by an earlier `Full` image nor cached yet.
+        let mut have_full: BTreeSet<Loc> = BTreeSet::new();
+        let mut need_home = false;
+        for (l, ents) in &images {
+            if *l < from {
+                continue;
+            }
+            for e in ents {
+                match e {
+                    ReplayEntry::Full { loc, .. } => {
+                        have_full.insert(*loc);
+                    }
+                    ReplayEntry::Patch {
+                        loc, alt, unit_len, ..
+                    } => {
+                        if !have_full.contains(loc) && !cache.contains(*loc) {
+                            cache.set_alts(*loc, *alt);
+                            cache.want(*loc, *unit_len)?;
+                            need_home = true;
+                        }
+                    }
+                }
+            }
+        }
+        if need_home {
+            return Err(FsError::Need);
+        }
+        // Phase B: apply full images and physiological patches in strict group
+        // order, checking BlockHeader::lsn >= target_lsn for idempotency.
         let mut out = Vec::new();
         let mut owners = BTreeMap::new();
         for (_, w, loc, ino) in pieces {
             out.push(w);
             owners.insert(loc, ino);
         }
-        for (l, imgs) in images {
-            if l >= from {
-                out.extend(imgs);
+        let mut working: BTreeMap<Loc, (Vec<u8>, Alts)> = BTreeMap::new();
+        let mut order: Vec<Loc> = Vec::new();
+        let mut read_locs: Vec<Loc> = Vec::new();
+        for (l, ents) in images {
+            if l < from {
+                continue;
+            }
+            for e in ents {
+                match e {
+                    ReplayEntry::Full { loc, alt, data } => {
+                        if !working.contains_key(&loc) {
+                            order.push(loc);
+                        }
+                        working.insert(loc, (data, alt));
+                    }
+                    ReplayEntry::Patch {
+                        loc,
+                        alt,
+                        unit_len,
+                        target_lsn,
+                        spans,
+                    } => {
+                        if let alloc::collections::btree_map::Entry::Vacant(e) = working.entry(loc)
+                        {
+                            let base = cache.get(loc, unit_len)?.to_vec();
+                            read_locs.push(loc);
+                            order.push(loc);
+                            e.insert((base, alt));
+                        }
+                        if let Some((buf, walt)) = working.get_mut(&loc) {
+                            if walt.is_none() && !alt.is_none() {
+                                *walt = alt;
+                            }
+                            if buf.len() != unit_len {
+                                return Err(FsError::Corrupt);
+                            }
+                            let skip = target_lsn != 0
+                                && tess_format::block::peek(buf)
+                                    .is_some_and(|p| p.lsn >= target_lsn);
+                            if !skip {
+                                tess_format::jnl::apply_unit_patch_spans(buf, &spans)?;
+                                if target_lsn != 0 {
+                                    let _ = tess_format::block::set_lsn(buf, target_lsn);
+                                    let _ = tess_format::block::reseal(buf);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for loc in read_locs {
+            cache.forget(loc);
+        }
+        for loc in order {
+            if let Some((data, alt)) = working.remove(&loc) {
+                out.push(IoReq::Write { loc, data, alt });
             }
         }
         if !out.is_empty() {
@@ -753,7 +875,7 @@ impl Journal {
     pub fn commit_as<'a>(
         &mut self,
         geo: &Geometry,
-        dirty: impl Iterator<Item = Dirty<'a>>,
+        mut dirty: impl Iterator<Item = Dirty<'a>>,
         full: bool,
         frees: bool,
     ) -> Result<(Vec<IoReq>, bool), FsError> {
@@ -767,7 +889,7 @@ impl Journal {
                 self.open.pop_front();
             }
         }
-        let r = self.build(geo, dirty, from, frees);
+        let r = self.build(geo, &mut dirty, from, frees);
         if lazy && matches!(r, Err(FsError::NeedDrain | FsError::NoSpace)) {
             // The lazy groups hold the pages: the next one is full.
             self.force_full = true;
@@ -793,10 +915,11 @@ impl Journal {
 
     /// Build one group: lazy when `from` names the oldest group whose
     /// images it keeps in the replay.
+    #[inline(never)]
     fn build<'a>(
         &mut self,
         geo: &Geometry,
-        dirty: impl Iterator<Item = Dirty<'a>>,
+        dirty: &mut dyn Iterator<Item = Dirty<'a>>,
         from: Option<(u64, u64)>,
         frees: bool,
     ) -> Result<Vec<IoReq>, FsError> {
@@ -861,28 +984,64 @@ impl Journal {
             b.record(&r, lsn, &mut body)?;
             lsn += 1;
         }
+        let mut span_buf: Vec<u8> = Vec::new();
         for u in dirty {
             let addr = geo.addr_of(u.loc.disk, u.loc.off)?;
-            if u.alt.is_none() {
-                let r = LogRecord::BlockImage {
-                    addr,
-                    block_type: u.kind,
-                    image: u.data,
-                };
-                b.record(&r, lsn, &mut body)?;
-            } else {
-                // Replay writes every copy.
-                let mut alt = [DiskAddr::NULL; 2];
-                for (s, l) in alt.iter_mut().zip(u.alt.iter()) {
-                    *s = geo.addr_of(l.disk, l.off)?;
+            let mut alt = [DiskAddr::NULL; 2];
+            for (s, l) in alt.iter_mut().zip(u.alt.iter()) {
+                *s = geo.addr_of(l.disk, l.off)?;
+            }
+            let patched = if self.logical_log
+                && let Some(base) = u.base
+                && u.data.len() > 256
+            {
+                let max_spans = (u.data.len() / 2).saturating_sub(64);
+                if max_spans > 0 {
+                    if span_buf.len() < max_spans {
+                        span_buf.resize(max_spans, 0);
+                    }
+                    if let Some(slen) = tess_format::jnl::encode_unit_patch_spans(
+                        base,
+                        u.data,
+                        span_buf.get_mut(..max_spans).unwrap_or(&mut []),
+                    ) {
+                        let target_lsn = tess_format::block::peek(u.data).map_or(0, |p| p.lsn);
+                        let r = LogRecord::UnitPatch {
+                            addr,
+                            alt,
+                            block_type: u.kind,
+                            unit_len: u32::try_from(u.data.len()).map_err(|_| FsError::Inval)?,
+                            target_lsn,
+                            spans: span_buf.get(..slen).unwrap_or(&[]),
+                        };
+                        b.record(&r, lsn, &mut body)?;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
                 }
-                let r = LogRecord::BlockImageCopies {
-                    addr,
-                    alt,
-                    block_type: u.kind,
-                    image: u.data,
-                };
-                b.record(&r, lsn, &mut body)?;
+            } else {
+                false
+            };
+            if !patched {
+                if u.alt.is_none() {
+                    let r = LogRecord::BlockImage {
+                        addr,
+                        block_type: u.kind,
+                        image: u.data,
+                    };
+                    b.record(&r, lsn, &mut body)?;
+                } else {
+                    let r = LogRecord::BlockImageCopies {
+                        addr,
+                        alt,
+                        block_type: u.kind,
+                        image: u.data,
+                    };
+                    b.record(&r, lsn, &mut body)?;
+                }
             }
             home.push(IoReq::Write {
                 loc: u.loc,

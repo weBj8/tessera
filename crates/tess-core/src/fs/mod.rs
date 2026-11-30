@@ -143,18 +143,23 @@ impl core::fmt::Display for FsError {
     }
 }
 
-/// Metadata tokens as the core sees them (§9.1). Every cached metadata
+/// One hash bucket of [`Locks`] (§11.2).
+#[derive(Debug, Default)]
+struct LocksBucket {
+    held: BTreeMap<TokenKey, Mode>,
+    revoking: BTreeSet<TokenKey>,
+}
+
+/// Metadata tokens as the core sees them (§9.1), sharded across 64 hash
+/// buckets matching the local token cache (§11.2). Every cached metadata
 /// unit is covered by one key; an operation may read a unit only while
 /// the node holds the key in `Ro` or `Xw`, and change it only in `Xw`.
 /// Losing a key drops the units it covers from the cache; giving up `Xw`
 /// first makes every change durable (the embedder syncs and checkpoints).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Locks {
     pub enabled: bool,
-    pub held: BTreeMap<TokenKey, Mode>,
-    /// Metadata keys being revoked: normal operations stop with `NeedTok`
-    /// instead of touching their units while the mount lock is dropped.
-    pub revoking: BTreeSet<TokenKey>,
+    buckets: Vec<LocksBucket>,
     /// Internal commit folding (`mark_missed`, `fold_quota`, `miss_commit`)
     /// runs before a revoking key is given up and still uses `held`.
     pub folding: bool,
@@ -162,15 +167,86 @@ pub(crate) struct Locks {
     pub want: Option<(TokenKey, Mode)>,
 }
 
+impl Default for Locks {
+    fn default() -> Self {
+        let mut buckets = Vec::with_capacity(crate::tok::NUM_LOCAL_TOK_BUCKETS);
+        for _ in 0..crate::tok::NUM_LOCAL_TOK_BUCKETS {
+            buckets.push(LocksBucket::default());
+        }
+        Self {
+            enabled: false,
+            buckets,
+            folding: false,
+            want: None,
+        }
+    }
+}
+
 impl Locks {
+    #[inline]
+    fn bucket(&self, key: &TokenKey) -> Option<&LocksBucket> {
+        self.buckets.get(crate::tok::local_tok_bucket(key))
+    }
+
+    #[inline]
+    fn bucket_mut(&mut self, key: &TokenKey) -> Option<&mut LocksBucket> {
+        self.buckets.get_mut(crate::tok::local_tok_bucket(key))
+    }
+
+    pub fn get_held(&self, key: &TokenKey) -> Option<Mode> {
+        self.bucket(key).and_then(|b| b.held.get(key).copied())
+    }
+
+    pub fn contains_held(&self, key: &TokenKey) -> bool {
+        self.bucket(key).is_some_and(|b| b.held.contains_key(key))
+    }
+
+    pub fn insert_held(&mut self, key: TokenKey, mode: Mode) {
+        if let Some(b) = self.bucket_mut(&key) {
+            b.held.insert(key, mode);
+        }
+    }
+
+    pub fn remove_held(&mut self, key: &TokenKey) {
+        if let Some(b) = self.bucket_mut(key) {
+            b.held.remove(key);
+        }
+    }
+
+    pub fn insert_revoking(&mut self, key: TokenKey) {
+        if let Some(b) = self.bucket_mut(&key) {
+            b.revoking.insert(key);
+        }
+    }
+
+    pub fn remove_revoking(&mut self, key: &TokenKey) {
+        if let Some(b) = self.bucket_mut(key) {
+            b.revoking.remove(key);
+        }
+    }
+
+    pub fn contains_revoking(&self, key: &TokenKey) -> bool {
+        self.bucket(key).is_some_and(|b| b.revoking.contains(key))
+    }
+
+    pub fn clear(&mut self) {
+        for b in &mut self.buckets {
+            b.held.clear();
+            b.revoking.clear();
+        }
+        self.want = None;
+    }
+
     pub fn covers(&self, key: &TokenKey, mode: Mode) -> bool {
         self.covers_at(key, mode, self.folding)
     }
 
     pub fn covers_at(&self, key: &TokenKey, mode: Mode, folding: bool) -> bool {
-        (folding || !self.revoking.contains(key))
-            && self
-                .held
+        let Some(b) = self.bucket(key) else {
+            return false;
+        };
+        (folding || !b.revoking.contains(key))
+            && b.held
                 .get(key)
                 .is_some_and(|h| crate::tok::covers(*h, mode))
     }

@@ -23,6 +23,50 @@
 
 #include "../tessera.h"
 
+void tess_sb_init_temp_locks(struct tess_sb *s)
+{
+	int i;
+
+	init_rwsem(&s->meta_rwsem);
+	mutex_init(&s->jnl_lock);
+	atomic64_set(&s->jnl_seq, 0);
+	atomic64_set(&s->jnl_committed, 0);
+	init_waitqueue_head(&s->jnl_wq);
+	spin_lock_init(&s->open_cached_lock);
+	spin_lock_init(&s->range_ro_lock);
+	for (i = 0; i < TESS_LOCAL_TOK_BUCKETS; i++) {
+		mutex_init(&s->tok_lock[i]);
+		atomic_long_set(&s->tok_ev[i], 0);
+		init_waitqueue_head(&s->tok_wq[i]);
+	}
+}
+
+int tess_sb_init_locks(struct tess_sb *s)
+{
+	int err;
+
+	tess_sb_init_temp_locks(s);
+	err = percpu_init_rwsem(&s->barrier_rwsem);
+	if (err)
+		return err;
+	err = percpu_init_rwsem(&s->tok_rwsem);
+	if (err) {
+		percpu_free_rwsem(&s->barrier_rwsem);
+		return err;
+	}
+	s->percpu_locks_init = true;
+	return 0;
+}
+
+void tess_sb_destroy_locks(struct tess_sb *s)
+{
+	if (s->percpu_locks_init) {
+		percpu_free_rwsem(&s->tok_rwsem);
+		percpu_free_rwsem(&s->barrier_rwsem);
+		s->percpu_locks_init = false;
+	}
+}
+
 static void lock_taken(struct tess_sb *s)
 {
 	/* Reclaim must never re-enter the file system while we hold it. */
@@ -33,15 +77,22 @@ static void lock_taken(struct tess_sb *s)
 
 void tess_lock(struct tess_sb *s)
 {
-	mutex_lock(&s->lock);
+	if (s->percpu_locks_init)
+		percpu_down_read(&s->barrier_rwsem);
+	down_write(&s->meta_rwsem);
 	lock_taken(s);
 }
 
 /* tess_lock if the mount lock is free now. */
 bool tess_trylock(struct tess_sb *s)
 {
-	if (!mutex_trylock(&s->lock))
+	if (s->percpu_locks_init && !percpu_down_read_trylock(&s->barrier_rwsem))
 		return false;
+	if (!down_write_trylock(&s->meta_rwsem)) {
+		if (s->percpu_locks_init)
+			percpu_up_read(&s->barrier_rwsem);
+		return false;
+	}
 	lock_taken(s);
 	return true;
 }
@@ -59,7 +110,45 @@ void tess_unlock(struct tess_sb *s)
 		mod_delayed_work(tm.wq, &s->alloc_work, 0);
 	WRITE_ONCE(s->lock_pid, 0);
 	memalloc_nofs_restore(s->nofs);
-	mutex_unlock(&s->lock);
+	up_write(&s->meta_rwsem);
+	if (s->percpu_locks_init)
+		percpu_up_read(&s->barrier_rwsem);
+}
+
+unsigned int tess_rd_lock(struct tess_sb *s)
+{
+	unsigned int nofs;
+
+	if (s->percpu_locks_init)
+		percpu_down_read(&s->barrier_rwsem);
+	down_read(&s->meta_rwsem);
+	nofs = memalloc_nofs_save();
+	return nofs;
+}
+
+void tess_rd_unlock(struct tess_sb *s, unsigned int nofs)
+{
+	memalloc_nofs_restore(nofs);
+	up_read(&s->meta_rwsem);
+	if (s->percpu_locks_init)
+		percpu_up_read(&s->barrier_rwsem);
+}
+
+void tess_barrier_write_lock(struct tess_sb *s)
+{
+	if (s->percpu_locks_init)
+		percpu_down_write(&s->barrier_rwsem);
+	down_write(&s->meta_rwsem);
+	lock_taken(s);
+}
+
+void tess_barrier_write_unlock(struct tess_sb *s)
+{
+	WRITE_ONCE(s->lock_pid, 0);
+	memalloc_nofs_restore(s->nofs);
+	up_write(&s->meta_rwsem);
+	if (s->percpu_locks_init)
+		percpu_up_write(&s->barrier_rwsem);
 }
 
 struct lock_wait {
@@ -1777,7 +1866,7 @@ int tess_drain(struct tess_sb *s)
 	struct tess_io io;
 	int err = 0;
 
-	lockdep_assert_held(&s->lock);
+	lockdep_assert_held_write(&s->meta_rwsem);
 	meta_trace(s);
 	while (tess_fs_pop_io(s->fs, &io)) {
 		int e = 0;
@@ -2000,7 +2089,7 @@ int tess_drain_reads(struct tess_sb *s)
 	struct tess_rd *r;
 	int b, k = 0, err, stale = 0;
 
-	lockdep_assert_held(&s->lock);
+	lockdep_assert_held_write(&s->meta_rwsem);
 	if (!READ_ONCE(s->mounted))
 		return tess_drain(s);
 	r = kmalloc_array(TESS_RD_BATCH, sizeof(*r), GFP_NOIO | __GFP_NOWARN);

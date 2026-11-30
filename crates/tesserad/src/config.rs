@@ -1454,6 +1454,7 @@ impl ClusterConfig {
             fileset_links: self.cluster.level >= 11,
             subblocks: self.cluster.level >= 12,
             dir_inline: self.cluster.level >= 13,
+            logical_log: self.cluster.level >= 14,
         };
         p.check()
             .map_err(|_| invalid(format!("file system {} is not mountable", f.name)))?;

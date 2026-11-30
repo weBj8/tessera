@@ -752,7 +752,7 @@ impl Fs {
             e.1 = e.1.wrapping_add(i);
         }
         // Changes of this mount not folded into its ledger yet.
-        for (&(_, id), d) in self.cache.qpending.range((k, 0)..=(k, u32::MAX)) {
+        for (id, d) in self.cache.qpending.iter_kind(k) {
             let e = m.entry(id).or_default();
             e.0 = e.0.wrapping_add_signed(d.bytes);
             e.1 = e.1.wrapping_add_signed(d.inodes);

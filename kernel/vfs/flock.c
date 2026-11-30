@@ -52,11 +52,9 @@ int tess_pin_held(struct tess_sb *s, u32 kt, u64 ino, u32 mode, bool wait)
 	for (;;) {
 		if (READ_ONCE(s->expelled))
 			return -EIO;
-		tess_lock(s);
 		if (kt == TESS_KEY_OPEN && mode == TESS_MODE_XW)
 			tess_drop_idle_open_ino(s, ino, false);
-		r = tess_fs_tok_pin(s->fs, kt, ino, mode);
-		tess_unlock(s);
+		r = tess_tok_pin_key(s, kt, ino, mode, NULL);
 		if (r == TESS_TOK_PINNED)
 			return 0;
 		if (r < 0)
@@ -72,9 +70,7 @@ int tess_pin_held(struct tess_sb *s, u32 kt, u64 ino, u32 mode, bool wait)
 				continue;
 			}
 			if (!err) {
-				tess_lock(s);
-				tess_fs_tok_granted(s->fs, kt, ino, got, seq, 0);
-				tess_unlock(s);
+				tess_tok_granted_key(s, kt, ino, got, seq, 0);
 				continue;
 			}
 			if (err != -EBUSY && err != -EAGAIN &&
@@ -100,9 +96,7 @@ int tess_pin_open(struct tess_sb *s, u64 dir_ino, u64 ino, bool ro_data)
 	for (;;) {
 		if (READ_ONCE(s->expelled))
 			return -EIO;
-		tess_lock(s);
-		r = tess_fs_tok_pin(s->fs, TESS_KEY_OPEN, ino, TESS_MODE_RO);
-		tess_unlock(s);
+		r = tess_tok_pin_key(s, TESS_KEY_OPEN, ino, TESS_MODE_RO, NULL);
 		if (r == TESS_TOK_PINNED)
 			return 0;
 		if (r < 0)
@@ -110,10 +104,8 @@ int tess_pin_open(struct tess_sb *s, u64 dir_ino, u64 ino, bool ro_data)
 		if (r != TESS_TOK_REVOKING) {
 			err = tess_tok_open_ro_once(s, dir_ino, ino, &got, &seq);
 			if (!err) {
-				tess_lock(s);
-				tess_fs_tok_granted(s->fs, TESS_KEY_OPEN, ino,
-						    got, seq, 0);
-				tess_unlock(s);
+				tess_tok_granted_key(s, TESS_KEY_OPEN, ino,
+						     got, seq, 0);
 				continue;
 			}
 			if (err != -EBUSY && err != -EAGAIN &&
@@ -171,51 +163,61 @@ int tess_flock(struct file *file, int cmd, struct file_lock *fl)
 }
 
 /*
- * A revoke of this node's Flock token: a held (pinned) lock is kept and the
- * requester is told so; a released one is given up at once (nothing is
- * cached under it). Decided under the mount lock, so no lock is taken in
- * between.
+ * A revoke of this node's Flock/Open token: runs without s->meta_rwsem
+ * under its local token bucket lock (§11.2).
  */
 void tess_flock_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 		       u32 *kept, u64 *seq)
 {
 	u32 kt = q->key_type;
-	u32 held = tess_fs_tok_mode(s->fs, kt, q->key_ino);
+	u32 held;
+	int b = tess_fs_tok_bucket_of(kt, q->key_ino);
 
+	if (b < 0 || b >= TESS_LOCAL_TOK_BUCKETS) {
+		*kept = TESS_MODE_NL;
+		*seq = 0;
+		return;
+	}
 	if (kt == TESS_KEY_OPEN && q->mode == TESS_MODE_NL)
 		tess_drop_idle_open_ino(s, q->key_ino, true);
-	if (tess_fs_tok_pins(s->fs, kt, q->key_ino)) {
-		/* Open here and asked for in XW: unlinked elsewhere, it is
-		 * freed at its last close here (tess_file_release). */
+
+	percpu_down_read(&s->tok_rwsem);
+	mutex_lock(&s->tok_lock[b]);
+	held = tess_tb_mode(s->tok_buckets[b], kt, q->key_ino);
+	if (tess_tb_pins(s->tok_buckets[b], kt, q->key_ino)) {
 		if (kt == TESS_KEY_OPEN && q->mode == TESS_MODE_NL &&
 		    xa_err(xa_store(&s->open_wanted, q->key_ino, xa_mk_value(1),
 				    GFP_KERNEL)))
 			pr_warn_ratelimited("tessera: no memory to note that inode %llu was unlinked elsewhere; it is freed at the next mount\n",
 					    q->key_ino);
-		/*
-		 * Shared users may stay when the requester wants RO too. A
-		 * token held in XW but pinned only in RO (an earlier
-		 * exclusive use cached it) is lowered to RO.
-		 */
 		*kept = held;
 		if (q->mode == TESS_MODE_RO && held != TESS_MODE_NL &&
-		    !tess_fs_tok_xpins(s->fs, kt, q->key_ino)) {
+		    !tess_tb_xpins(s->tok_buckets[b], kt, q->key_ino)) {
 			*kept = TESS_MODE_RO;
-			tess_fs_tok_lower(s->fs, kt, q->key_ino, *kept);
+			tess_tb_lower(s->tok_buckets[b], kt, q->key_ino, *kept);
 		}
-		tess_fs_tok_seq(s->fs, kt, q->key_ino, seq);
-		tess_fs_tok_answered(s->fs, kt, q->key_ino, q->ticket);
+		tess_tb_seq(s->tok_buckets[b], kt, q->key_ino, seq);
+		tess_tb_answered(s->tok_buckets[b], kt, q->key_ino, q->ticket);
+		mutex_unlock(&s->tok_lock[b]);
+		percpu_up_read(&s->tok_rwsem);
 		return;
 	}
-	if (tess_fs_tok_begin_revoke(s->fs, kt, q->key_ino, true, 0) < 0) {
+	if (tess_tb_begin_revoke(s->tok_buckets[b], kt, q->key_ino, 1, 0) < 0) {
 		*kept = held;
-		tess_fs_tok_seq(s->fs, kt, q->key_ino, seq);
-		tess_fs_tok_answered(s->fs, kt, q->key_ino, q->ticket);
+		tess_tb_seq(s->tok_buckets[b], kt, q->key_ino, seq);
+		tess_tb_answered(s->tok_buckets[b], kt, q->key_ino, q->ticket);
+		mutex_unlock(&s->tok_lock[b]);
+		percpu_up_read(&s->tok_rwsem);
 		return;
 	}
 	*kept = TESS_MODE_NL;
-	tess_fs_tok_end_revoke(s->fs, kt, q->key_ino, *kept, false, q->ticket,
-			       seq);
+	tess_tb_end_revoke(s->tok_buckets[b], kt, q->key_ino, *kept, 0,
+			   q->ticket, seq);
+	atomic_long_inc(&s->tok_ev[b]);
+	if (wq_has_sleeper(&s->tok_wq[b]))
+		wake_up_all(&s->tok_wq[b]);
+	mutex_unlock(&s->tok_lock[b]);
+	percpu_up_read(&s->tok_rwsem);
 }
 
 /*

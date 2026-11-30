@@ -372,6 +372,17 @@
 #define TESS_NEED_ALLOC 7
 
 /**
+ * Concurrent shared-read (`&Fs`) fast path missed cache or token: fall back
+ * to the exclusive `TESS_RUN_RD` path (§11.2).
+ */
+#define TESS_RO_MISS 8
+
+/**
+ * Number of independent local token cache buckets per mount (§11.2).
+ */
+#define TESS_LOCAL_TOK_BUCKETS 64
+
+/**
  * Disk states (`MountDisk.state`).
  * `tess_fs_map` modes: look up only; allocate a hole (zeroed); allocate
  * for a write of the whole block (unwritten until `tess_fs_written`).
@@ -651,6 +662,20 @@
 #define TESS_PLOCK_CONFLICT_LEN 32
 
 /**
+ * Number of intra-node token server shards (64 HRW partitions + 1 FSM).
+ */
+#define TESS_TOK_SHARDS 65
+
+/**
+ * Fast-path RX step kind (`tess_fast_frame::step`).
+ */
+#define TESS_FAST_NEED 0
+
+#define TESS_FAST_FRAME 1
+
+#define TESS_FAST_DIRECT 2
+
+/**
  * The I/O of a commit run without the mount lock
  * ([`tess_fs_sync_begin`]). Opaque.
  */
@@ -680,6 +705,26 @@ struct tess_metrics;
  * Opaque per-module transport state.
  */
 struct tess_node;
+
+/**
+ * Opaque per-connection incoming parser/MAC handle (owned by `conn_rx`).
+ */
+struct tess_rx_cipher;
+
+/**
+ * Opaque detached bucket of a mount's local token cache (§11.2).
+ */
+struct tess_tok_bucket;
+
+/**
+ * Opaque per-shard token server handle protected by `tm.tok_lock[shard]`.
+ */
+struct tess_tok_shard;
+
+/**
+ * Opaque per-connection outgoing MAC/framing handle (`c->tx_proto_lock`).
+ */
+struct tess_tx_cipher;
 
 /**
  * Direct socket-read descriptor filled by [`tess_node_recv_step`].
@@ -1036,6 +1081,68 @@ struct tess_fileset_req {
   size_t space_len;
   uint8_t name[64];
   uint8_t space[64];
+};
+
+/**
+ * One CRC- and MAC-verified frame produced by [`tess_rx_cipher_step`].
+ */
+struct tess_fast_frame {
+  uint32_t step;
+  uint8_t kind;
+  uint8_t version;
+  uint16_t service;
+  uint16_t op;
+  uint16_t status;
+  uint32_t flags;
+  uint64_t xid;
+  uint32_t src;
+  uint32_t dst;
+  uint64_t mem_epoch;
+  uint64_t role_epoch;
+  uint8_t *body;
+  size_t body_len;
+  size_t body_cap;
+  uint8_t *bulk;
+  size_t bulk_len;
+  size_t bulk_cap;
+};
+
+/**
+ * Result of [`tess_rx_cipher_finish_bulk`].
+ */
+struct tess_fast_bulk_done {
+  /**
+   * 1 = NsdReadReply, 2 = NsdWrite request.
+   */
+  uint32_t kind;
+  int32_t status;
+  uint32_t from;
+  uint64_t xid;
+  uint64_t mem_epoch;
+  uint8_t nsd_id[16];
+  uint64_t off;
+  uint64_t size;
+};
+
+/**
+ * One peer's fast-ready connections for RCU snapshot publication.
+ */
+struct tess_peer_snap {
+  uint32_t node;
+  uint32_t n_aux;
+  uint64_t primary;
+  uint64_t aux[16];
+};
+
+/**
+ * Decoded fast-path NSD request (`tess_nsd_decode_fast_req`).
+ */
+struct tess_fast_nsd_req {
+  uint32_t serve_op;
+  uint8_t nsd_id[16];
+  uint64_t off;
+  uint64_t size;
+  uint32_t data_crc;
 };
 
 /**
@@ -2392,6 +2499,23 @@ uint8_t tess_fs_wants_dir_inline(struct tess_fs *f);
  * `f` must be live.
  */
 int32_t tess_fs_enable_dir_inline(struct tess_fs *f);
+
+/**
+ * Whether `MOUNT_PREPARE` enabled physiological logical redo logging on a rw
+ * mount whose descriptor does not yet carry `INCOMPAT_LOGICAL_LOG` (§8.1, §18.4).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint8_t tess_fs_wants_logical_log(struct tess_fs *f);
+
+/**
+ * Enable `INCOMPAT_LOGICAL_LOG` on the mounted file system under the barrier.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_enable_logical_log(struct tess_fs *f);
 
 /**
  * Read inline bytes of `ino` (live or snapshot view) into `buf[..cap]`: sets
@@ -4001,6 +4125,342 @@ int32_t tess_fs_snapshot_at(struct tess_fs *f,
  */
 int32_t tess_fs_snapshot_list(struct tess_fs *f, uint8_t *out, size_t cap, uint32_t *n);
 
+/**
+ * Bucket index (`0..TESS_LOCAL_TOK_BUCKETS`) for `(key_type, ino)`, or `-EINVAL`.
+ */
+int32_t tess_fs_tok_bucket_of(uint32_t key_type, uint64_t ino);
+
+/**
+ * Detach local token bucket `idx` (`0..64`) from `f` for independent locking.
+ *
+ * # Safety
+ * `f` must be live; caller holds exclusive control over `f`'s token table.
+ */
+struct tess_tok_bucket *tess_fs_tok_take_bucket(struct tess_fs *f, uint32_t idx);
+
+/**
+ * Re-attach a previously detached local token bucket `b` into `f`.
+ *
+ * # Safety
+ * `f` must be live; `b` must have been returned by [`tess_fs_tok_take_bucket`].
+ */
+void tess_fs_tok_put_bucket(struct tess_fs *f, uint32_t idx, struct tess_tok_bucket *b);
+
+/**
+ * Pin `(key_type, ino)` in `want` on its detached bucket (no mount lock).
+ *
+ * # Safety
+ * `b` must be live and locked exclusively.
+ */
+int32_t tess_tb_pin(struct tess_tok_bucket *b, uint32_t key_type, uint64_t ino, uint32_t want);
+
+/**
+ * Pin range `[start, end)` of file `ino` on its detached bucket (no mount lock).
+ *
+ * # Safety
+ * `b` must be live and locked exclusively.
+ */
+int32_t tess_tb_pin_range(struct tess_tok_bucket *b,
+                          uint64_t ino,
+                          uint32_t want,
+                          uint64_t start,
+                          uint64_t end);
+
+/**
+ * Release a pin on a detached bucket.
+ *
+ * # Safety
+ * `b` must be live and locked exclusively.
+ */
+void tess_tb_unpin(struct tess_tok_bucket *b, uint32_t key_type, uint64_t ino);
+
+/**
+ * Release a pin taken in `m` on a detached bucket.
+ *
+ * # Safety
+ * `b` must be live and locked exclusively.
+ */
+void tess_tb_unpin_mode(struct tess_tok_bucket *b, uint32_t key_type, uint64_t ino, uint32_t m);
+
+/**
+ * Release a range pin on a detached bucket.
+ *
+ * # Safety
+ * `b` must be live and locked exclusively.
+ */
+void tess_tb_unpin_range(struct tess_tok_bucket *b,
+                         uint64_t ino,
+                         uint32_t m,
+                         uint64_t start,
+                         uint64_t end);
+
+/**
+ * Whether `[start, end)` of file `ino` is held in `want` on its detached bucket.
+ *
+ * # Safety
+ * `b` must be live and locked.
+ */
+uint8_t tess_tb_holds_range(struct tess_tok_bucket *b,
+                            uint64_t ino,
+                            uint32_t want,
+                            uint64_t start,
+                            uint64_t end);
+
+/**
+ * Held mode (`TESS_MODE_*`) on a detached bucket.
+ *
+ * # Safety
+ * `b` must be live and locked.
+ */
+uint32_t tess_tb_mode(struct tess_tok_bucket *b, uint32_t key_type, uint64_t ino);
+
+/**
+ * Whether `(key_type, ino)` is usable in `want` right now on a detached bucket.
+ *
+ * # Safety
+ * `b` must be live and locked.
+ */
+uint8_t tess_tb_usable(struct tess_tok_bucket *b, uint32_t key_type, uint64_t ino, uint32_t want);
+
+/**
+ * Whether range `[start, end)` of `ino` is usable in `want` right now.
+ *
+ * # Safety
+ * `b` must be live and locked.
+ */
+uint8_t tess_tb_usable_range(struct tess_tok_bucket *b,
+                             uint64_t ino,
+                             uint32_t want,
+                             uint64_t start,
+                             uint64_t end);
+
+/**
+ * Mark a token used (clears post-grant grace) on a detached bucket.
+ *
+ * # Safety
+ * `b` must be live and locked exclusively.
+ */
+void tess_tb_touch(struct tess_tok_bucket *b, uint32_t key_type, uint64_t ino);
+
+/**
+ * Pin count on a detached bucket.
+ *
+ * # Safety
+ * `b` must be live and locked.
+ */
+uint32_t tess_tb_pins(struct tess_tok_bucket *b, uint32_t key_type, uint64_t ino);
+
+/**
+ * XW pin count on a detached bucket.
+ *
+ * # Safety
+ * `b` must be live and locked.
+ */
+uint32_t tess_tb_xpins(struct tess_tok_bucket *b, uint32_t key_type, uint64_t ino);
+
+/**
+ * Grant sequence of a held token on a detached bucket.
+ *
+ * # Safety
+ * `b` must be live and locked; `seq` writable.
+ */
+void tess_tb_seq(struct tess_tok_bucket *b, uint32_t key_type, uint64_t ino, uint64_t *seq);
+
+/**
+ * Lower held mode on a detached bucket.
+ *
+ * # Safety
+ * `b` must be live and locked exclusively.
+ */
+void tess_tb_lower(struct tess_tok_bucket *b, uint32_t key_type, uint64_t ino, uint32_t m);
+
+/**
+ * Record answered revoke ticket on a detached bucket.
+ *
+ * # Safety
+ * `b` must be live and locked exclusively.
+ */
+void tess_tb_answered(struct tess_tok_bucket *b, uint32_t key_type, uint64_t ino, uint64_t ticket);
+
+/**
+ * Install a non-range token grant on a detached bucket.
+ *
+ * # Safety
+ * `b` must be live and locked exclusively.
+ */
+uint32_t tess_tb_granted(struct tess_tok_bucket *b,
+                         uint32_t key_type,
+                         uint64_t ino,
+                         uint32_t got,
+                         uint64_t seq,
+                         uint64_t now_ms);
+
+/**
+ * Install a range token grant on a detached bucket. Returns 1 if new bytes were added.
+ *
+ * # Safety
+ * `b` must be live and locked exclusively; `new_start`/`new_end` writable.
+ */
+uint8_t tess_tb_granted_range(struct tess_tok_bucket *b,
+                              uint64_t ino,
+                              uint32_t got,
+                              uint64_t start,
+                              uint64_t end,
+                              uint64_t seq,
+                              uint64_t now_ms,
+                              uint64_t *new_start,
+                              uint64_t *new_end);
+
+/**
+ * Install a prefetched extra token grant on a detached bucket. Returns current held mode.
+ *
+ * # Safety
+ * `b` must be live and locked exclusively; `new_start`/`new_end` writable.
+ */
+uint32_t tess_tb_granted_extra(struct tess_tok_bucket *b,
+                               uint32_t key_type,
+                               uint64_t ino,
+                               uint32_t got,
+                               uint64_t seq,
+                               uint64_t *new_start,
+                               uint64_t *new_end);
+
+/**
+ * Begin revoking a non-range key on a detached bucket.
+ *
+ * # Safety
+ * `b` must be live and locked exclusively.
+ */
+int32_t tess_tb_begin_revoke(struct tess_tok_bucket *b,
+                             uint32_t key_type,
+                             uint64_t ino,
+                             uint8_t force,
+                             uint64_t now_ms);
+
+/**
+ * Begin revoking range `[start, end)` of `ino` on a detached bucket.
+ *
+ * # Safety
+ * `b` must be live and locked exclusively.
+ */
+int32_t tess_tb_begin_revoke_range(struct tess_tok_bucket *b,
+                                   uint64_t ino,
+                                   uint64_t start,
+                                   uint64_t end,
+                                   uint8_t force,
+                                   uint64_t now_ms);
+
+/**
+ * Finish revoking a non-range key on a detached bucket.
+ *
+ * # Safety
+ * `b` must be live and locked exclusively; `seq` writable.
+ */
+void tess_tb_end_revoke(struct tess_tok_bucket *b,
+                        uint32_t key_type,
+                        uint64_t ino,
+                        uint32_t kept,
+                        uint8_t idle,
+                        uint64_t ticket,
+                        uint64_t *seq);
+
+/**
+ * Finish revoking range `[start, end)` of `ino` on a detached bucket.
+ *
+ * # Safety
+ * `b` must be live and locked exclusively; `seq` writable.
+ */
+void tess_tb_end_revoke_range(struct tess_tok_bucket *b,
+                              uint64_t ino,
+                              uint64_t start,
+                              uint64_t end,
+                              uint32_t kept,
+                              uint8_t idle,
+                              uint64_t ticket,
+                              uint64_t *seq);
+
+/**
+ * Synchronize a metadata token grant/mode into `Fs`'s metadata lock table.
+ *
+ * # Safety
+ * `f` must be live and write-locked.
+ */
+int32_t tess_fs_meta_tok_changed(struct tess_fs *f, uint32_t key_type, uint64_t ino, uint32_t m);
+
+/**
+ * Mark a metadata token as revoking in `Fs` (before dropping the mount lock).
+ *
+ * # Safety
+ * `f` must be live and write-locked.
+ */
+void tess_fs_meta_tok_revoking(struct tess_fs *f, uint32_t key_type, uint64_t ino);
+
+/**
+ * Finish revoking a metadata token in `Fs` (drops cached units when `kept == NL`).
+ *
+ * # Safety
+ * `f` must be live and write-locked.
+ */
+int32_t tess_fs_meta_tok_end_revoke(struct tess_fs *f,
+                                    uint32_t key_type,
+                                    uint64_t ino,
+                                    uint32_t kept);
+
+/**
+ * Compute the inode record unit number of `ino` under a shared read lock.
+ * Returns 1 on success, 0 if geometry is unavailable.
+ *
+ * # Safety
+ * `f` must be live (shared read lock sufficient); `unit` writable.
+ */
+uint8_t tess_fs_rec_unit_of(const struct tess_fs *f, uint64_t ino, uint64_t *unit);
+
+/**
+ * Concurrent shared-read (`&Fs`) fast path for `getattr` (§11.2).
+ * Returns 0 on hit, [`TESS_RO_MISS`] on cache/token miss, or negated errno.
+ *
+ * # Safety
+ * `f` must be live under a shared read lock; `out` writable.
+ */
+int32_t tess_fs_getattr_ro(const struct tess_fs *f, uint64_t ino, struct tess_attr *out);
+
+/**
+ * Concurrent shared-read (`&Fs`) fast path for `lookup` (§11.2).
+ * Returns 0 on hit, `-ENOENT` on cached negative hit, [`TESS_RO_MISS`] on miss.
+ *
+ * # Safety
+ * `f` must be live under a shared read lock; `name` readable for `len`; `out` writable.
+ */
+int32_t tess_fs_lookup_ro(const struct tess_fs *f,
+                          uint64_t dir,
+                          const uint8_t *name,
+                          size_t len,
+                          struct tess_attr *out);
+
+/**
+ * Concurrent shared-read (`&Fs`) fast path for `read_inline` (§11.2).
+ *
+ * # Safety
+ * `f` must be live under a shared read lock; `out` writable for `cap`; outputs writable.
+ */
+int32_t tess_fs_read_inline_ro(const struct tess_fs *f,
+                               uint64_t ino,
+                               uint8_t *out,
+                               size_t cap,
+                               size_t *out_len,
+                               uint8_t *is_inline);
+
+/**
+ * Concurrent shared-read (`&Fs`) fast path for read-only block mapping (§11.2).
+ *
+ * # Safety
+ * `f` must be live under a shared read lock; `out` writable.
+ */
+int32_t tess_fs_map_read_ro(const struct tess_fs *f,
+                            uint64_t ino,
+                            uint64_t logical,
+                            struct tess_loc *out);
+
 #if defined(TESS_KERNEL)
 /**
  * `kmalloc(size, GFP_NOFS)` with at least `align` alignment, or NULL.
@@ -4282,5 +4742,267 @@ void tess_node_tok_relinquish(struct tess_node *n,
                               const uint8_t *fs_id,
                               uint32_t key_type,
                               uint64_t key_ino);
+
+/**
+ * Detach token shard `idx` (`0..65`) from `n` for independent per-shard locking.
+ *
+ * # Safety
+ * `n` must be live under `tm.lock` + `percpu_down_write(&tm.tok_ctl_sem)`.
+ */
+struct tess_tok_shard *tess_node_take_tok_shard(struct tess_node *n, uint32_t idx);
+
+/**
+ * Re-attach token shard `idx` back into `n` before multi-shard control ops.
+ *
+ * # Safety
+ * `n` and `shard` must be live under `tm.lock` + `percpu_down_write`.
+ */
+void tess_node_put_tok_shard(struct tess_node *n, uint32_t idx, struct tess_tok_shard *shard);
+
+/**
+ * Free a detached token shard at module exit.
+ *
+ * # Safety
+ * `shard` must come from `tess_node_take_tok_shard` or be NULL.
+ */
+void tess_tok_shard_free(struct tess_tok_shard *shard);
+
+/**
+ * Classify a verified `Svc::Tok` request: returns `0..64` shard id if every
+ * key belongs to one shard, else `-1` (use slow path).
+ *
+ * # Safety
+ * `body` readable for `body_len` bytes.
+ */
+int32_t tess_tok_classify_fast(uint16_t op, const uint8_t *body, size_t body_len);
+
+/**
+ * Handle a single-shard `TokAcquire`, `TokRelinquish` or `Plock` request
+ * under `tm.tok_lock[shard]` without taking `tm.lock` (§9.7).
+ * Returns `TessErr as u16` and writes an owned reply body to `out_*` (freed
+ * with `tess_kfree(*out_buf, *out_cap)`).
+ *
+ * # Safety
+ * `shard` must be live under its per-shard mutex; `body` readable for `body_len`.
+ */
+uint16_t tess_tok_shard_handle_fast(struct tess_tok_shard *shard,
+                                    uint16_t op,
+                                    uint32_t from,
+                                    uint64_t epoch,
+                                    const uint8_t *body,
+                                    size_t body_len,
+                                    uint8_t **out_buf,
+                                    size_t *out_len,
+                                    size_t *out_cap);
+
+/**
+ * Detach post-handshake TX/RX ciphers for `conn` so framing and BLAKE2s MAC
+ * run per connection outside `tm.lock` (§11.10). Returns 1 if detached, 0 else.
+ *
+ * # Safety
+ * `n` must be live under `tm.lock`; `tx_out`/`rx_out` non-null.
+ */
+uint8_t tess_node_detach_ciphers(struct tess_node *n,
+                                 uint64_t conn,
+                                 struct tess_tx_cipher **tx_out,
+                                 struct tess_rx_cipher **rx_out);
+
+/**
+ * Free a detached TX cipher.
+ *
+ * # Safety
+ * `c` must come from `tess_node_detach_ciphers` or be NULL.
+ */
+void tess_tx_cipher_free(struct tess_tx_cipher *c);
+
+/**
+ * Free a detached RX cipher.
+ *
+ * # Safety
+ * `c` must come from `tess_node_detach_ciphers` or be NULL.
+ */
+void tess_rx_cipher_free(struct tess_rx_cipher *c);
+
+/**
+ * Seal an un-MACed contiguous frame buffer under `c->tx_proto_lock`.
+ * Returns 1 if 16-byte MAC was written to `mac_out`, 0 if none needed, <0 on error.
+ *
+ * # Safety
+ * `c` held under `tx_proto_lock`; `data` writable for `len`; `mac_out` writable for 16 bytes.
+ */
+int32_t tess_tx_cipher_seal_raw(struct tess_tx_cipher *c,
+                                uint8_t *data,
+                                size_t len,
+                                uint8_t *mac_out);
+
+/**
+ * Seal an un-MACed split frame's head+body under `c->tx_proto_lock`, appending
+ * any 16-byte MAC to `tail[..*tail_len]`.
+ *
+ * # Safety
+ * `c` held under `tx_proto_lock`; `head` writable for `head_len`; `tail` writable for 20 bytes.
+ */
+int32_t tess_tx_cipher_seal_split(struct tess_tx_cipher *c,
+                                  uint8_t *head,
+                                  size_t head_len,
+                                  uint8_t *tail,
+                                  size_t *tail_len);
+
+/**
+ * Build and seal a complete frame on `c` under `c->tx_proto_lock` (fast-path
+ * token shard replies or small NSD messages). Returns 0 on success.
+ *
+ * # Safety
+ * `c` held under `tx_proto_lock`; `body` readable for `body_len`.
+ */
+int32_t tess_tx_cipher_build_frame(struct tess_tx_cipher *c,
+                                   uint8_t kind,
+                                   uint16_t service,
+                                   uint16_t op,
+                                   uint16_t status,
+                                   uint64_t xid,
+                                   uint64_t epoch,
+                                   const uint8_t *body,
+                                   size_t body_len,
+                                   uint8_t **out_buf,
+                                   size_t *out_len,
+                                   size_t *out_cap);
+
+/**
+ * Build and seal a fast-path NSD request on `c` under `c->tx_proto_lock`.
+ * For `TESS_SERVE_WRITE` with `len > 0`, returns split `head[..*head_len]` +
+ * `tail[..*tail_len]` (caller sends `bulk` zero-copy); for other ops, returns
+ * the entire frame in `head[..*head_len]` with `*tail_len = 0`.
+ *
+ * # Safety
+ * `c` held under `tx_proto_lock`; `nsd_id` 16 B; `head_out` 128 B; `tail_out` 20 B.
+ */
+int32_t tess_tx_cipher_build_nsd_req(struct tess_tx_cipher *c,
+                                     uint64_t xid,
+                                     uint64_t epoch,
+                                     uint32_t serve_op,
+                                     const uint8_t *nsd_id,
+                                     uint64_t off,
+                                     uint32_t len,
+                                     uint32_t crc,
+                                     uint8_t *head_out,
+                                     size_t *head_len,
+                                     uint8_t *tail_out,
+                                     size_t *tail_len);
+
+/**
+ * Build and seal a fast-path NSD reply on `c` under `c->tx_proto_lock`.
+ * Returns 1 for split frame (`NsdRead` Ok with `len > 0`), 0 for head+tail only, <0 on error.
+ *
+ * # Safety
+ * `c` held under `tx_proto_lock`; `head_out` 128 B; `tail_out` 20 B.
+ */
+int32_t tess_tx_cipher_build_nsd_reply(struct tess_tx_cipher *c,
+                                       uint64_t xid,
+                                       uint64_t epoch,
+                                       uint32_t serve_op,
+                                       int32_t status,
+                                       uint32_t len,
+                                       uint64_t size,
+                                       uint32_t crc,
+                                       uint8_t *head_out,
+                                       size_t *head_len,
+                                       uint8_t *tail_out,
+                                       size_t *tail_len);
+
+/**
+ * Step per-connection RX parser and MAC verifier outside `tm.lock` (§11.10).
+ * Returns consumed bytes (`>= 0`) or `-EIO` on protocol/MAC violation.
+ *
+ * # Safety
+ * `c` owned exclusively by `conn_rx`; `data` readable for `len`; `frame_out`/`dir_out` non-null.
+ */
+ptrdiff_t tess_rx_cipher_step(struct tess_rx_cipher *c,
+                              const uint8_t *data,
+                              size_t len,
+                              uint64_t epoch,
+                              uint64_t fast_xid_bit,
+                              struct tess_fast_frame *frame_out,
+                              struct tess_rx_direct *dir_out);
+
+/**
+ * Complete a direct bulk receive on `c` outside `tm.lock` (verifies CRC32C and MAC).
+ *
+ * # Safety
+ * `c` owned exclusively by `conn_rx`; `tail` readable for `tail_len`; `out` non-null.
+ */
+int32_t tess_rx_cipher_finish_bulk(struct tess_rx_cipher *c,
+                                   uint32_t crc,
+                                   uint8_t has_buf,
+                                   const uint8_t *tail,
+                                   size_t tail_len,
+                                   struct tess_fast_bulk_done *out);
+
+/**
+ * Dispatch a frame already verified by `tess_rx_cipher_step` onto `n` under `tm.lock`.
+ *
+ * # Safety
+ * `n` held under `tm.lock`; `f` readable with valid `body`/`bulk` slices.
+ */
+void tess_node_dispatch_verified(struct tess_node *n,
+                                 uint64_t conn,
+                                 const struct tess_fast_frame *f,
+                                 uint64_t now_ns);
+
+/**
+ * Sync fast-path connection liveness timestamp and seen epoch into `n`.
+ *
+ * # Safety
+ * `n` held under `tm.lock`.
+ */
+void tess_node_touch_conn(struct tess_node *n,
+                          uint64_t conn,
+                          uint64_t last_recv_ns,
+                          uint64_t seen_epoch);
+
+/**
+ * Export active fast-ready peer connections for RCU snapshot publication.
+ *
+ * # Safety
+ * `n` held under `tm.lock`; `peers_out` writable for `max_peers` entries.
+ */
+uint32_t tess_node_peer_snap(struct tess_node *n,
+                             uint64_t *epoch_out,
+                             uint32_t *local_out,
+                             struct tess_peer_snap *peers_out,
+                             uint32_t max_peers);
+
+/**
+ * Export served NSD id `i` into `nsd_id_out` (16 bytes); returns 1 if valid.
+ *
+ * # Safety
+ * `n` held under `tm.lock`; `nsd_id_out` writable for 16 bytes.
+ */
+uint8_t tess_node_nsd_id(struct tess_node *n, uint32_t i, uint8_t *nsd_id_out);
+
+/**
+ * Decode a verified `Svc::Nsd` request body outside `tm.lock`.
+ *
+ * # Safety
+ * `body` readable for `body_len`; `out` non-null.
+ */
+int32_t tess_nsd_decode_fast_req(uint16_t op,
+                                 const uint8_t *body,
+                                 size_t body_len,
+                                 uint32_t bulk_len,
+                                 struct tess_fast_nsd_req *out);
+
+/**
+ * Decode a verified `Svc::Nsd` reply outside `tm.lock`.
+ *
+ * # Safety
+ * `body` readable for `body_len`.
+ */
+int32_t tess_nsd_decode_fast_reply(uint16_t op,
+                                   uint16_t status,
+                                   const uint8_t *body,
+                                   size_t body_len,
+                                   uint32_t bulk_len,
+                                   uint64_t *size_out);
 
 #endif  /* TESS_KABI_H */

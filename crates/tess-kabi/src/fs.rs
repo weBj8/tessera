@@ -62,6 +62,12 @@ pub const TESS_NEED_DRAIN: i32 = 6;
 /// before reclaiming regions or returning `ENOSPC` (§10.7): send an
 /// `AllocReport` and retry.
 pub const TESS_NEED_ALLOC: i32 = 7;
+/// Concurrent shared-read (`&Fs`) fast path missed cache or token: fall back
+/// to the exclusive `TESS_RUN_RD` path (§11.2).
+pub const TESS_RO_MISS: i32 = 8;
+/// Number of independent local token cache buckets per mount (§11.2).
+pub const TESS_LOCAL_TOK_BUCKETS: usize = 64;
+const _: () = assert!(TESS_LOCAL_TOK_BUCKETS == tess_core::tok::NUM_LOCAL_TOK_BUCKETS);
 /// Disk states (`MountDisk.state`).
 /// `tess_fs_map` modes: look up only; allocate a hole (zeroed); allocate
 /// for a write of the whole block (unwritten until `tess_fs_written`).
@@ -552,12 +558,16 @@ pub unsafe extern "C" fn tess_fs_prepare_changed(
     f.prep.tiering = p.tiering;
     f.prep.fileset_links = p.fileset_links;
     f.prep.subblocks = p.subblocks;
+    f.prep.dir_inline = p.dir_inline;
+    f.prep.logical_log = p.logical_log;
     f.prep.file_heat_period_mins = p.file_heat_period_mins;
     f.prep.file_heat_loss_pct = p.file_heat_loss_pct;
     if let Some(x) = f.fs.as_mut() {
         x.set_tiering_allowed(p.tiering);
         x.set_fileset_links_allowed(p.fileset_links);
         x.set_subblocks_allowed(p.subblocks);
+        x.set_dir_inline_allowed(p.dir_inline);
+        x.set_logical_log_allowed(p.logical_log);
         x.set_file_heat(p.file_heat_period_mins, p.file_heat_loss_pct);
     }
     // Slot owners and manager roles (§9.7, §14.1): a node given a slot since
@@ -1686,6 +1696,7 @@ fn open_core(f: &mut tess_fs, disks: Vec<MountDisk>) {
         x.set_fileset_links_allowed(p.fileset_links);
         x.set_subblocks_allowed(p.subblocks);
         x.set_dir_inline_allowed(p.dir_inline);
+        x.set_logical_log_allowed(p.logical_log);
         x.set_file_heat(p.file_heat_period_mins, p.file_heat_loss_pct);
         x.set_recover_files(core::mem::take(&mut f.recover_files));
     }
@@ -3387,6 +3398,33 @@ pub unsafe extern "C" fn tess_fs_enable_dir_inline(f: *mut tess_fs) -> i32 {
         return TESS_EINVAL;
     };
     result(f.fs().and_then(Fs::enable_dir_inline), |()| {})
+}
+
+/// Whether `MOUNT_PREPARE` enabled physiological logical redo logging on a rw
+/// mount whose descriptor does not yet carry `INCOMPAT_LOGICAL_LOG` (§8.1, §18.4).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_wants_logical_log(f: *mut tess_fs) -> u8 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return 0;
+    };
+    u8::from(!f.recovery && f.mkfs.is_none() && f.fs.as_ref().is_some_and(Fs::wants_logical_log))
+}
+
+/// Enable `INCOMPAT_LOGICAL_LOG` on the mounted file system under the barrier.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_enable_logical_log(f: *mut tess_fs) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    result(f.fs().and_then(Fs::enable_logical_log), |()| {})
 }
 
 /// Read inline bytes of `ino` (live or snapshot view) into `buf[..cap]`: sets
@@ -6243,7 +6281,7 @@ fn note_scan_want(f: &mut tess_fs, borrowed: &mut alloc::collections::BTreeSet<T
         TokenKey::InodeRec { .. } | TokenKey::InoRegion { .. } => true,
         _ => false,
     };
-    if track && f.tok.mode(&k) == Mode::Nl && borrowed.len() < 1024 {
+    if track && !x.is_tok_held(&k) && borrowed.len() < 1024 {
         borrowed.insert(k);
     }
 }
@@ -7663,5 +7701,777 @@ pub unsafe extern "C" fn tess_fs_snapshot_list(
             0
         }
         Err(e) => errno(e),
+    }
+}
+
+// ---- sharded local token buckets & shared-read fast paths (§11.2) ----------
+
+/// Opaque detached bucket of a mount's local token cache (§11.2).
+#[allow(non_camel_case_types)]
+pub struct tess_tok_bucket {
+    inner: Box<tess_core::tok::LocalTokBucket>,
+}
+
+unsafe fn tb<'a>(b: *mut tess_tok_bucket) -> Option<&'a mut tess_core::tok::LocalTokBucket> {
+    if b.is_null() {
+        return None;
+    }
+    // SAFETY: caller owns exclusive lock on this bucket.
+    Some(&mut unsafe { &mut *b }.inner)
+}
+
+unsafe fn fs_const<'a>(f: *const tess_fs) -> Option<&'a tess_fs> {
+    if f.is_null() {
+        return None;
+    }
+    // SAFETY: caller holds shared read lock on the mount.
+    Some(unsafe { &*f })
+}
+
+/// Bucket index (`0..TESS_LOCAL_TOK_BUCKETS`) for `(key_type, ino)`, or `-EINVAL`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tess_fs_tok_bucket_of(key_type: u32, ino: u64) -> i32 {
+    match key(key_type, ino) {
+        Some(k) => tess_core::tok::local_tok_bucket(&k) as i32,
+        None => TESS_EINVAL,
+    }
+}
+
+/// Detach local token bucket `idx` (`0..64`) from `f` for independent locking.
+///
+/// # Safety
+/// `f` must be live; caller holds exclusive control over `f`'s token table.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_take_bucket(
+    f: *mut tess_fs,
+    idx: u32,
+) -> *mut tess_tok_bucket {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return core::ptr::null_mut();
+    };
+    match f.tok.take_bucket(idx as usize) {
+        Some(inner) => Box::into_raw(Box::new(tess_tok_bucket { inner })),
+        None => core::ptr::null_mut(),
+    }
+}
+
+/// Re-attach a previously detached local token bucket `b` into `f`.
+///
+/// # Safety
+/// `f` must be live; `b` must have been returned by [`tess_fs_tok_take_bucket`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_put_bucket(
+    f: *mut tess_fs,
+    idx: u32,
+    b: *mut tess_tok_bucket,
+) {
+    if b.is_null() {
+        return;
+    }
+    // SAFETY: `b` was created via `Box::into_raw` in `tess_fs_tok_take_bucket`.
+    let boxed = unsafe { Box::from_raw(b) };
+    // SAFETY: caller contract.
+    if let Some(f) = unsafe { fs(f) } {
+        f.tok.put_bucket(idx as usize, boxed.inner);
+    }
+}
+
+/// Pin `(key_type, ino)` in `want` on its detached bucket (no mount lock).
+///
+/// # Safety
+/// `b` must be live and locked exclusively.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_tb_pin(
+    b: *mut tess_tok_bucket,
+    key_type: u32,
+    ino: u64,
+    want: u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(b), Some(k), Some(m)) = (unsafe { tb(b) }, key(key_type, ino), mode(want)) else {
+        return TESS_EINVAL;
+    };
+    match b.pin(&k, m) {
+        Pin::Pinned => TESS_TOK_PINNED,
+        Pin::Acquire => TESS_TOK_ACQUIRE,
+        Pin::Revoking => TESS_TOK_REVOKING,
+    }
+}
+
+/// Pin range `[start, end)` of file `ino` on its detached bucket (no mount lock).
+///
+/// # Safety
+/// `b` must be live and locked exclusively.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_tb_pin_range(
+    b: *mut tess_tok_bucket,
+    ino: u64,
+    want: u32,
+    start: u64,
+    end: u64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(b), Some(m)) = (unsafe { tb(b) }, mode(want)) else {
+        return TESS_EINVAL;
+    };
+    if start >= end {
+        return TESS_EINVAL;
+    }
+    match b.pin_range(&TokenKey::Range { ino }, m, Range64 { start, end }) {
+        Pin::Pinned => TESS_TOK_PINNED,
+        Pin::Acquire => TESS_TOK_ACQUIRE,
+        Pin::Revoking => TESS_TOK_REVOKING,
+    }
+}
+
+/// Release a pin on a detached bucket.
+///
+/// # Safety
+/// `b` must be live and locked exclusively.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_tb_unpin(b: *mut tess_tok_bucket, key_type: u32, ino: u64) {
+    // SAFETY: caller contract.
+    if let (Some(b), Some(k)) = (unsafe { tb(b) }, key(key_type, ino)) {
+        b.unpin(&k);
+    }
+}
+
+/// Release a pin taken in `m` on a detached bucket.
+///
+/// # Safety
+/// `b` must be live and locked exclusively.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_tb_unpin_mode(
+    b: *mut tess_tok_bucket,
+    key_type: u32,
+    ino: u64,
+    m: u32,
+) {
+    // SAFETY: caller contract.
+    if let (Some(b), Some(k), Some(m)) = (unsafe { tb(b) }, key(key_type, ino), mode(m)) {
+        b.unpin_mode(&k, m);
+    }
+}
+
+/// Release a range pin on a detached bucket.
+///
+/// # Safety
+/// `b` must be live and locked exclusively.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_tb_unpin_range(
+    b: *mut tess_tok_bucket,
+    ino: u64,
+    m: u32,
+    start: u64,
+    end: u64,
+) {
+    // SAFETY: caller contract.
+    if let (Some(b), Some(m)) = (unsafe { tb(b) }, mode(m)) {
+        b.unpin_range(&TokenKey::Range { ino }, m, Range64 { start, end });
+    }
+}
+
+/// Whether `[start, end)` of file `ino` is held in `want` on its detached bucket.
+///
+/// # Safety
+/// `b` must be live and locked.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_tb_holds_range(
+    b: *mut tess_tok_bucket,
+    ino: u64,
+    want: u32,
+    start: u64,
+    end: u64,
+) -> u8 {
+    // SAFETY: caller contract.
+    let (Some(b), Some(m)) = (unsafe { tb(b) }, mode(want)) else {
+        return 0;
+    };
+    u8::from(b.holds_range(&TokenKey::Range { ino }, m, Range64 { start, end }))
+}
+
+/// Held mode (`TESS_MODE_*`) on a detached bucket.
+///
+/// # Safety
+/// `b` must be live and locked.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_tb_mode(b: *mut tess_tok_bucket, key_type: u32, ino: u64) -> u32 {
+    // SAFETY: caller contract.
+    match (unsafe { tb(b) }, key(key_type, ino)) {
+        (Some(b), Some(k)) => mode_c(b.mode(&k)),
+        _ => 0,
+    }
+}
+
+/// Whether `(key_type, ino)` is usable in `want` right now on a detached bucket.
+///
+/// # Safety
+/// `b` must be live and locked.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_tb_usable(
+    b: *mut tess_tok_bucket,
+    key_type: u32,
+    ino: u64,
+    want: u32,
+) -> u8 {
+    // SAFETY: caller contract.
+    match (unsafe { tb(b) }, key(key_type, ino), mode(want)) {
+        (Some(b), Some(k), Some(m)) => u8::from(b.usable(&k, m)),
+        _ => 0,
+    }
+}
+
+/// Whether range `[start, end)` of `ino` is usable in `want` right now.
+///
+/// # Safety
+/// `b` must be live and locked.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_tb_usable_range(
+    b: *mut tess_tok_bucket,
+    ino: u64,
+    want: u32,
+    start: u64,
+    end: u64,
+) -> u8 {
+    // SAFETY: caller contract.
+    match (unsafe { tb(b) }, mode(want)) {
+        (Some(b), Some(m)) => {
+            u8::from(b.usable_range(&TokenKey::Range { ino }, m, Range64 { start, end }))
+        }
+        _ => 0,
+    }
+}
+
+/// Mark a token used (clears post-grant grace) on a detached bucket.
+///
+/// # Safety
+/// `b` must be live and locked exclusively.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_tb_touch(b: *mut tess_tok_bucket, key_type: u32, ino: u64) {
+    // SAFETY: caller contract.
+    if let (Some(b), Some(k)) = (unsafe { tb(b) }, key(key_type, ino)) {
+        b.touch(&k);
+    }
+}
+
+/// Pin count on a detached bucket.
+///
+/// # Safety
+/// `b` must be live and locked.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_tb_pins(b: *mut tess_tok_bucket, key_type: u32, ino: u64) -> u32 {
+    // SAFETY: caller contract.
+    match (unsafe { tb(b) }, key(key_type, ino)) {
+        (Some(b), Some(k)) => b.pins(&k),
+        _ => 0,
+    }
+}
+
+/// XW pin count on a detached bucket.
+///
+/// # Safety
+/// `b` must be live and locked.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_tb_xpins(b: *mut tess_tok_bucket, key_type: u32, ino: u64) -> u32 {
+    // SAFETY: caller contract.
+    match (unsafe { tb(b) }, key(key_type, ino)) {
+        (Some(b), Some(k)) => b.xpins(&k),
+        _ => 0,
+    }
+}
+
+/// Grant sequence of a held token on a detached bucket.
+///
+/// # Safety
+/// `b` must be live and locked; `seq` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_tb_seq(
+    b: *mut tess_tok_bucket,
+    key_type: u32,
+    ino: u64,
+    seq: *mut u64,
+) {
+    // SAFETY: caller contract.
+    if let (Some(b), Some(k)) = (unsafe { tb(b) }, key(key_type, ino)) {
+        // SAFETY: caller contract.
+        unsafe { put(seq, b.seq(&k)) };
+    }
+}
+
+/// Lower held mode on a detached bucket.
+///
+/// # Safety
+/// `b` must be live and locked exclusively.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_tb_lower(b: *mut tess_tok_bucket, key_type: u32, ino: u64, m: u32) {
+    // SAFETY: caller contract.
+    if let (Some(b), Some(k), Some(m)) = (unsafe { tb(b) }, key(key_type, ino), mode(m)) {
+        b.lower(&k, m);
+    }
+}
+
+/// Record answered revoke ticket on a detached bucket.
+///
+/// # Safety
+/// `b` must be live and locked exclusively.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_tb_answered(
+    b: *mut tess_tok_bucket,
+    key_type: u32,
+    ino: u64,
+    ticket: u64,
+) {
+    // SAFETY: caller contract.
+    if let (Some(b), Some(k)) = (unsafe { tb(b) }, key(key_type, ino)) {
+        b.answered(k, ticket);
+    }
+}
+
+/// Install a non-range token grant on a detached bucket.
+///
+/// # Safety
+/// `b` must be live and locked exclusively.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_tb_granted(
+    b: *mut tess_tok_bucket,
+    key_type: u32,
+    ino: u64,
+    got: u32,
+    seq: u64,
+    now_ms: u64,
+) -> u32 {
+    // SAFETY: caller contract.
+    let (Some(b), Some(k), Some(m)) = (unsafe { tb(b) }, key(key_type, ino), mode(got)) else {
+        return 0;
+    };
+    b.granted_at(k, m, seq, now_ms);
+    mode_c(b.mode(&k))
+}
+
+/// Install a range token grant on a detached bucket. Returns 1 if new bytes were added.
+///
+/// # Safety
+/// `b` must be live and locked exclusively; `new_start`/`new_end` writable.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tess_tb_granted_range(
+    b: *mut tess_tok_bucket,
+    ino: u64,
+    got: u32,
+    start: u64,
+    end: u64,
+    seq: u64,
+    now_ms: u64,
+    new_start: *mut u64,
+    new_end: *mut u64,
+) -> u8 {
+    // SAFETY: caller contract.
+    let (Some(b), Some(m)) = (unsafe { tb(b) }, mode(got)) else {
+        return 0;
+    };
+    match b.granted_range_at(
+        TokenKey::Range { ino },
+        m,
+        Range64 { start, end },
+        seq,
+        now_ms,
+    ) {
+        Some(r) => {
+            // SAFETY: caller contract.
+            unsafe {
+                put(new_start, r.start);
+                put(new_end, r.end);
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+/// Install a prefetched extra token grant on a detached bucket. Returns current held mode.
+///
+/// # Safety
+/// `b` must be live and locked exclusively; `new_start`/`new_end` writable.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tess_tb_granted_extra(
+    b: *mut tess_tok_bucket,
+    key_type: u32,
+    ino: u64,
+    got: u32,
+    seq: u64,
+    new_start: *mut u64,
+    new_end: *mut u64,
+) -> u32 {
+    // SAFETY: caller contract.
+    unsafe {
+        put(new_start, 0);
+        put(new_end, 0);
+    }
+    // SAFETY: caller contract.
+    let (Some(b), Some(k), Some(m)) = (unsafe { tb(b) }, key(key_type, ino), mode(got)) else {
+        return 0;
+    };
+    if let Some(r) = b.granted_extra(k, m, seq) {
+        // SAFETY: caller contract.
+        unsafe {
+            put(new_start, r.start);
+            put(new_end, r.end);
+        }
+    }
+    mode_c(b.mode(&k))
+}
+
+/// Begin revoking a non-range key on a detached bucket.
+///
+/// # Safety
+/// `b` must be live and locked exclusively.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_tb_begin_revoke(
+    b: *mut tess_tok_bucket,
+    key_type: u32,
+    ino: u64,
+    force: u8,
+    now_ms: u64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(b), Some(k)) = (unsafe { tb(b) }, key(key_type, ino)) else {
+        return TESS_EINVAL;
+    };
+    match b.begin_revoke_at(&k, force != 0, now_ms) {
+        Revoke::Proceed { held } => mode_c(held) as i32,
+        Revoke::Wait => -11, // -EAGAIN
+    }
+}
+
+/// Begin revoking range `[start, end)` of `ino` on a detached bucket.
+///
+/// # Safety
+/// `b` must be live and locked exclusively.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_tb_begin_revoke_range(
+    b: *mut tess_tok_bucket,
+    ino: u64,
+    start: u64,
+    end: u64,
+    force: u8,
+    now_ms: u64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(b) = (unsafe { tb(b) }) else {
+        return TESS_EINVAL;
+    };
+    if start >= end {
+        return TESS_EINVAL;
+    }
+    match b.begin_revoke_range_at(
+        &TokenKey::Range { ino },
+        Range64 { start, end },
+        force != 0,
+        now_ms,
+    ) {
+        Revoke::Proceed { held } => mode_c(held) as i32,
+        Revoke::Wait => -11, // -EAGAIN
+    }
+}
+
+/// Finish revoking a non-range key on a detached bucket.
+///
+/// # Safety
+/// `b` must be live and locked exclusively; `seq` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_tb_end_revoke(
+    b: *mut tess_tok_bucket,
+    key_type: u32,
+    ino: u64,
+    kept: u32,
+    idle: u8,
+    ticket: u64,
+    seq: *mut u64,
+) {
+    // SAFETY: caller contract.
+    let (Some(b), Some(k), Some(m)) = (unsafe { tb(b) }, key(key_type, ino), mode(kept)) else {
+        return;
+    };
+    let r = b.end_revoke_idle(ticket, k, m, idle != 0);
+    // SAFETY: caller contract.
+    unsafe { put(seq, r.seq) };
+}
+
+/// Finish revoking range `[start, end)` of `ino` on a detached bucket.
+///
+/// # Safety
+/// `b` must be live and locked exclusively; `seq` writable.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tess_tb_end_revoke_range(
+    b: *mut tess_tok_bucket,
+    ino: u64,
+    start: u64,
+    end: u64,
+    kept: u32,
+    idle: u8,
+    ticket: u64,
+    seq: *mut u64,
+) {
+    // SAFETY: caller contract.
+    let (Some(b), Some(m)) = (unsafe { tb(b) }, mode(kept)) else {
+        return;
+    };
+    let r = b.end_revoke_range_idle(
+        ticket,
+        TokenKey::Range { ino },
+        m,
+        Range64 { start, end },
+        idle != 0,
+    );
+    // SAFETY: caller contract.
+    unsafe { put(seq, r.seq) };
+}
+
+/// Synchronize a metadata token grant/mode into `Fs`'s metadata lock table.
+///
+/// # Safety
+/// `f` must be live and write-locked.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_meta_tok_changed(
+    f: *mut tess_fs,
+    key_type: u32,
+    ino: u64,
+    m: u32,
+) -> i32 {
+    if !key_is_meta(key_type) {
+        return 0;
+    }
+    // SAFETY: caller contract.
+    let (Some(f), Some(k), Some(m)) = (unsafe { fs(f) }, key(key_type, ino), mode(m)) else {
+        return TESS_EINVAL;
+    };
+    let Some(x) = f.fs.as_mut() else {
+        return 0;
+    };
+    if m != Mode::Nl && x.is_tok_revoking(&k) {
+        return 0;
+    }
+    match x.tok_changed(k, m) {
+        Ok(()) => 0,
+        Err(e) => errno(e),
+    }
+}
+
+/// Mark a metadata token as revoking in `Fs` (before dropping the mount lock).
+///
+/// # Safety
+/// `f` must be live and write-locked.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_meta_tok_revoking(f: *mut tess_fs, key_type: u32, ino: u64) {
+    if !key_is_meta(key_type) {
+        return;
+    }
+    // SAFETY: caller contract.
+    if let (Some(f), Some(k)) = (unsafe { fs(f) }, key(key_type, ino))
+        && let Some(x) = f.fs.as_mut()
+    {
+        x.tok_revoking(k);
+    }
+}
+
+/// Finish revoking a metadata token in `Fs` (drops cached units when `kept == NL`).
+///
+/// # Safety
+/// `f` must be live and write-locked.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_meta_tok_end_revoke(
+    f: *mut tess_fs,
+    key_type: u32,
+    ino: u64,
+    kept: u32,
+) -> i32 {
+    if !key_is_meta(key_type) {
+        return 0;
+    }
+    // SAFETY: caller contract.
+    let (Some(f), Some(k), Some(m)) = (unsafe { fs(f) }, key(key_type, ino), mode(kept)) else {
+        return TESS_EINVAL;
+    };
+    let Some(x) = f.fs.as_mut() else {
+        return 0;
+    };
+    match x.tok_end_revoke(k, m) {
+        Ok(()) => 0,
+        Err(e) => errno(e),
+    }
+}
+
+/// Compute the inode record unit number of `ino` under a shared read lock.
+/// Returns 1 on success, 0 if geometry is unavailable.
+///
+/// # Safety
+/// `f` must be live (shared read lock sufficient); `unit` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_rec_unit_of(f: *const tess_fs, ino: u64, unit: *mut u64) -> u8 {
+    // SAFETY: caller contract.
+    let Some(geo) = (unsafe { fs_const(f) })
+        .and_then(|f| f.fs.as_ref())
+        .and_then(Fs::geometry)
+    else {
+        return 0;
+    };
+    // SAFETY: caller contract.
+    unsafe { put(unit, geo.rec_unit(ino)) };
+    1
+}
+
+/// Concurrent shared-read (`&Fs`) fast path for `getattr` (§11.2).
+/// Returns 0 on hit, [`TESS_RO_MISS`] on cache/token miss, or negated errno.
+///
+/// # Safety
+/// `f` must be live under a shared read lock; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_getattr_ro(
+    f: *const tess_fs,
+    ino: u64,
+    out: *mut tess_attr,
+) -> i32 {
+    if split_view(ino).1.is_some() {
+        return TESS_RO_MISS;
+    }
+    // SAFETY: caller contract.
+    let Some(x) = (unsafe { fs_const(f) }).and_then(|f| f.fs.as_ref()) else {
+        return TESS_RO_MISS;
+    };
+    match x.try_getattr_ro(ino) {
+        Some(Ok(a)) => {
+            // SAFETY: caller contract.
+            unsafe { put(out, cattr(&a)) };
+            0
+        }
+        Some(Err(e)) => errno(e),
+        None => TESS_RO_MISS,
+    }
+}
+
+/// Concurrent shared-read (`&Fs`) fast path for `lookup` (§11.2).
+/// Returns 0 on hit, `-ENOENT` on cached negative hit, [`TESS_RO_MISS`] on miss.
+///
+/// # Safety
+/// `f` must be live under a shared read lock; `name` readable for `len`; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_lookup_ro(
+    f: *const tess_fs,
+    dir: u64,
+    name: *const u8,
+    len: usize,
+    out: *mut tess_attr,
+) -> i32 {
+    if split_view(dir).1.is_some() {
+        return TESS_RO_MISS;
+    }
+    // SAFETY: caller contract.
+    let (Some(x), name) = (unsafe { fs_const(f) }.and_then(|f| f.fs.as_ref()), unsafe {
+        slice(name, len)
+    }) else {
+        return TESS_RO_MISS;
+    };
+    match x.try_lookup_ro(dir, name) {
+        Some(Ok(Some(a))) => {
+            // SAFETY: caller contract.
+            unsafe { put(out, cattr(&a)) };
+            0
+        }
+        Some(Ok(None)) => errno(FsError::NoEnt),
+        Some(Err(e)) => errno(e),
+        None => TESS_RO_MISS,
+    }
+}
+
+/// Concurrent shared-read (`&Fs`) fast path for `read_inline` (§11.2).
+///
+/// # Safety
+/// `f` must be live under a shared read lock; `out` writable for `cap`; outputs writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_read_inline_ro(
+    f: *const tess_fs,
+    ino: u64,
+    out: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+    is_inline: *mut u8,
+) -> i32 {
+    if split_view(ino).1.is_some() || out.is_null() {
+        return TESS_RO_MISS;
+    }
+    // SAFETY: caller contract.
+    let Some(x) = (unsafe { fs_const(f) }).and_then(|f| f.fs.as_ref()) else {
+        return TESS_RO_MISS;
+    };
+    // SAFETY: caller guarantees `out` is writable for `cap` bytes.
+    let dst = unsafe { core::slice::from_raw_parts_mut(out, cap) };
+    match x.try_read_inline_ro(ino, dst) {
+        Some(Ok(Some(n))) => {
+            // SAFETY: caller contract.
+            unsafe {
+                put(out_len, n);
+                put(is_inline, 1);
+            }
+            0
+        }
+        Some(Ok(None)) => {
+            // SAFETY: caller contract.
+            unsafe {
+                put(out_len, 0);
+                put(is_inline, 0);
+            }
+            0
+        }
+        Some(Err(e)) => errno(e),
+        None => TESS_RO_MISS,
+    }
+}
+
+/// Concurrent shared-read (`&Fs`) fast path for read-only block mapping (§11.2).
+///
+/// # Safety
+/// `f` must be live under a shared read lock; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_map_read_ro(
+    f: *const tess_fs,
+    ino: u64,
+    logical: u64,
+    out: *mut tess_loc,
+) -> i32 {
+    if split_view(ino).1.is_some() {
+        return TESS_RO_MISS;
+    }
+    // SAFETY: caller contract.
+    let Some(x) = (unsafe { fs_const(f) }).and_then(|f| f.fs.as_ref()) else {
+        return TESS_RO_MISS;
+    };
+    match x.try_map_read_ro(ino, logical) {
+        Some(Ok(Some((l, a, bytes)))) => {
+            // SAFETY: caller contract.
+            unsafe {
+                put(
+                    out,
+                    tess_loc {
+                        disk: l.disk,
+                        len: bytes,
+                        off: l.off,
+                        alt: copies(&a),
+                        ino,
+                        logical,
+                    },
+                );
+            }
+            0
+        }
+        Some(Ok(None)) => {
+            // SAFETY: caller contract.
+            unsafe { put(out, tess_loc::default()) };
+            0
+        }
+        Some(Err(e)) => errno(e),
+        None => TESS_RO_MISS,
     }
 }

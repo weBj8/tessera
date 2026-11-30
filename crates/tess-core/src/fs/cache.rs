@@ -1,13 +1,14 @@
 //! Metadata block cache and transactions.
 //!
 //! The core never performs I/O. Every metadata *unit* (a whole metadata
-//! block, or one inode record) is addressed by a [`Loc`] and read through
-//! the [`Cache`]. A miss records the read and fails the operation with
-//! [`FsError::Need`]; the embedder performs the queued reads, feeds the
-//! bytes back with [`Cache::fill`] and re-runs the operation from the
-//! start. Operations therefore never block and never run with
-//! half-applied state: all changes go into a [`Tx`] overlay that is only
-//! merged into the cache (as dirty units) when the operation succeeds.
+//! block, or one inode record) is addressed by a [`Loc`] and stored across
+//! [`CACHE_BUCKETS`] (64) hash buckets in [`Cache`] (§11.2). A miss records
+//! the read and fails the operation with [`FsError::Need`]; the embedder
+//! performs the queued reads, feeds the bytes back with [`Cache::fill`] and
+//! re-runs the operation from the start. Operations therefore never block
+//! and never run with half-applied state: all changes go into a [`Tx`]
+//! overlay that is only merged into the cache (as dirty units) when the
+//! operation succeeds.
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -16,6 +17,30 @@ use alloc::vec::Vec;
 use tess_proto::types::TokenKey;
 
 use super::FsError;
+
+/// Number of hash buckets in the sharded metadata cache (§11.2).
+pub const CACHE_BUCKETS: usize = 64;
+
+/// Number of shards in [`QuotaPending`] (§11.2, §16.3).
+pub const QUOTA_SHARDS: usize = 16;
+
+/// Hash bucket index (`0..64`) for metadata unit location `loc` (§11.2).
+#[inline]
+pub fn cache_bucket_of(loc: Loc) -> usize {
+    let mut h = u64::from(loc.disk).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (loc.off >> 10).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    ((h ^ (h >> 27)) as usize) & (CACHE_BUCKETS - 1)
+}
+
+/// Shard index (`0..16`) for quota key `(kind, id)`.
+#[inline]
+pub fn quota_shard_of(kind: u8, id: u32) -> usize {
+    let h = (u64::from(kind).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        ^ (u64::from(id).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+    ((h ^ (h >> 32)) as usize) & (QUOTA_SHARDS - 1)
+}
 
 /// Units being read without the mount lock (§8.1, [`Cache::rd_begin`]).
 #[derive(Debug, Default)]
@@ -88,6 +113,11 @@ impl Alts {
 #[derive(Debug)]
 struct Unit {
     data: Vec<u8>,
+    /// Clean on-disk image saved when an existing cached unit is first
+    /// dirtied, used by the physiological redo log (`UnitPatch`, §8.1) to
+    /// emit compact byte-span deltas instead of full 64 KiB block images.
+    /// `None` for clean units or freshly created units (`Tx::create`).
+    base: Option<Vec<u8>>,
     dirty: bool,
     /// A metadata block whose CRC was checked since it was read (or that
     /// was written here): later opens skip the CRC.
@@ -95,9 +125,7 @@ struct Unit {
     /// Block type for journal images (`BlockType as u16`).
     kind: u16,
     /// A metadata block changed since its CRC was computed: sealed by
-    /// [`Cache::seal_dirty`] before it is written (a block changed by many
-    /// operations between two commits is checksummed once, not per
-    /// operation).
+    /// [`Cache::seal_dirty`] before it is written.
     unsealed: bool,
 }
 
@@ -140,6 +168,9 @@ pub struct Dirty<'a> {
     pub alt: Alts,
     pub kind: u16,
     pub data: &'a [u8],
+    /// Clean pre-modification snapshot when the unit existed on disk before
+    /// being dirtied (`None` for newly allocated/created units).
+    pub base: Option<&'a [u8]>,
 }
 
 /// A change of this node's quota usage not yet in its ledger record
@@ -153,119 +184,113 @@ pub struct QDelta {
     pub inodes: i64,
 }
 
-/// Spare unit buffers kept by a [`Cache`].
-const SPARE_BUFS: usize = 32;
-/// Smaller buffers are not worth keeping.
-const SPARE_MIN: usize = 512;
-
-pub struct Cache {
-    /// Inode file block → disk address, as mapped while this node held
-    /// the inode file's token (`InodeObj { ino: INODE_FILE }`); every
-    /// inode lookup walked the inode file's block map (a fifth of a
-    /// create's CPU time). Forgotten when that token goes, when the cache
-    /// is dropped, and when this node changes an inode file pointer.
-    pub ifile: BTreeMap<u64, tess_format::addr::BlockPtr>,
-    /// Block 0 of the inode file with copies added or freed by a metadata
-    /// repair, until the descriptor names them (`Fs::desc_names_changed`).
-    pub ifile_root: Option<tess_format::addr::BlockPtr>,
-    /// Buffers of dropped units, reused for transaction copies: a fresh
-    /// 64 KiB allocation is zeroed pages from the kernel (a sixth of a
-    /// create's CPU time went to allocating them).
-    spare: Vec<Vec<u8>>,
-    /// Quota usage changes of applied operations, by `(kind, id)`, not
-    /// yet in this node's ledger records: an operation changing a ledger
-    /// record copied its whole block (three per create). Folded into the
-    /// ledgers by `Fs::sync` in the commit that carries the operations,
-    /// so a crash keeps both or neither. Part of the dirty state.
-    pub qpending: BTreeMap<(u8, u32), QDelta>,
-    units: BTreeMap<Loc, Unit>,
-    /// The other copies of units of metadata blocks with copies (§12),
-    /// set whenever the block is reached through its pointer: reads may
-    /// go to any copy, writes go to every copy. Empty without metadata
-    /// copies.
-    alts: BTreeMap<Loc, Alts>,
-    /// Units read again copy by copy after one failed its check (§12.7,
-    /// self-heal): the copies, and how many were tried. The read of a
-    /// unit here goes to copy `tried - 1` (0: `loc` itself) alone.
-    pub retry: BTreeMap<Loc, (u8, Alts)>,
-    /// Copies found bad and rewritten from the good one read after them
-    /// (§12.3 self-heal): queued by the embedder after the operation.
-    pub heal: Vec<(Loc, Vec<u8>)>,
-    /// Reads requested by failed operations: loc → length.
-    wanted: BTreeMap<Loc, u32>,
-    /// Reads running without the mount lock ([`Cache::rd_begin`]).
-    /// Boxed: the cache is part of `Fs`, built on the kernel stack.
-    rd: alloc::boxed::Box<RdState>,
-    /// Version clock of metadata blocks (`BlockHeader::lsn`, §7.9): the
-    /// highest version read or written here. A commit stamps every block
-    /// it changes with one more, so versions only grow, across nodes too
-    /// (a block is read before it is changed: a Lamport clock).
-    pub vclock: u64,
-    /// Debugging (`Fs::set_trace`): metadata block reads and writes are
-    /// recorded in `events` for the embedder to log, and a read of an
-    /// older version than this node saw of the same block is reported.
-    pub trace: bool,
-    pub events: Vec<MetaEvent>,
-    seen: BTreeMap<Loc, (tess_format::block::Peek, u64)>,
-    /// Clean units in load order, for eviction.
-    fifo: VecDeque<Loc>,
-    /// Units of a commit whose home writes are still running
-    /// ([`super::ops::Fs::sync_begin`]): clean, but kept like dirty ones
-    /// (evicted or dropped, they would be read back older from home).
-    pinned: BTreeSet<Loc>,
-    /// Locations of dirty units currently in [`Self::units`], so commits and
-    /// revoke checks scan `O(N_dirty)` instead of all cached units.
-    dirty_locs: BTreeSet<Loc>,
-    bytes: usize,
-    dirty_bytes: usize,
-    cap: usize,
-    /// Token covering each unit read under one (§9.1), and the reverse.
-    loc_key: BTreeMap<Loc, TokenKey>,
-    tags: BTreeMap<TokenKey, BTreeSet<Loc>>,
+/// Sharded accumulator for pending quota usage deltas (§11.2, §16.3).
+#[derive(Debug)]
+pub struct QuotaPending {
+    shards: Vec<BTreeMap<(u8, u32), QDelta>>,
+    count: usize,
 }
 
-impl Cache {
-    pub fn new(cap: usize) -> Self {
-        Self {
-            ifile: BTreeMap::new(),
-            spare: Vec::new(),
-            qpending: BTreeMap::new(),
-            loc_key: BTreeMap::new(),
-            tags: BTreeMap::new(),
-            ifile_root: None,
-            units: BTreeMap::new(),
-            alts: BTreeMap::new(),
-            retry: BTreeMap::new(),
-            heal: Vec::new(),
-            vclock: 0,
-            trace: false,
-            events: Vec::new(),
-            seen: BTreeMap::new(),
-            wanted: BTreeMap::new(),
-            rd: alloc::boxed::Box::default(),
-            fifo: VecDeque::new(),
-            pinned: BTreeSet::new(),
-            dirty_locs: BTreeSet::new(),
-            bytes: 0,
-            dirty_bytes: 0,
-            cap,
+impl Default for QuotaPending {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl QuotaPending {
+    pub fn new() -> Self {
+        let mut shards = Vec::with_capacity(QUOTA_SHARDS);
+        for _ in 0..QUOTA_SHARDS {
+            shards.push(BTreeMap::new());
+        }
+        Self { shards, count: 0 }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn get(&self, key: &(u8, u32)) -> Option<&QDelta> {
+        self.shards.get(quota_shard_of(key.0, key.1))?.get(key)
+    }
+
+    pub fn remove(&mut self, key: &(u8, u32)) -> Option<QDelta> {
+        let out = self
+            .shards
+            .get_mut(quota_shard_of(key.0, key.1))?
+            .remove(key);
+        if out.is_some() {
+            self.count -= 1;
+        }
+        out
+    }
+
+    pub fn add(&mut self, key: (u8, u32), d: QDelta) {
+        if let Some(shard) = self.shards.get_mut(quota_shard_of(key.0, key.1)) {
+            let existed = shard.contains_key(&key);
+            let e = shard.entry(key).or_insert(QDelta {
+                bytes: 0,
+                inodes: 0,
+                ..d
+            });
+            e.bytes = e.bytes.wrapping_add(d.bytes);
+            e.inodes = e.inodes.wrapping_add(d.inodes);
+            if !existed {
+                self.count += 1;
+            }
         }
     }
 
-    /// The cached bytes of `loc`, or queue a read of `len` bytes.
-    pub fn get(&mut self, loc: Loc, len: usize) -> Result<&[u8], FsError> {
-        if !self.units.contains_key(&loc) {
-            self.want(loc, len)?;
-            return Err(FsError::Need);
+    pub fn clear(&mut self) {
+        for s in &mut self.shards {
+            s.clear();
         }
-        match self.units.get(&loc) {
-            Some(u) if u.data.len() == len => Ok(&u.data),
-            _ => Err(FsError::Corrupt),
-        }
+        self.count = 0;
     }
 
-    /// The unit at `loc` has other copies `alt` (or none).
-    pub fn set_alts(&mut self, loc: Loc, alt: Alts) {
+    pub fn iter(&self) -> impl Iterator<Item = (&(u8, u32), &QDelta)> {
+        self.shards.iter().flat_map(|s| s.iter())
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &(u8, u32)> {
+        self.shards.iter().flat_map(|s| s.keys())
+    }
+
+    pub fn iter_kind(&self, k: u8) -> impl Iterator<Item = (u32, &QDelta)> {
+        self.shards
+            .iter()
+            .flat_map(move |s| s.range((k, 0)..=(k, u32::MAX)).map(|(&(_, id), d)| (id, d)))
+    }
+}
+
+/// One hash bucket of the metadata cache (§11.2).
+#[derive(Debug, Default)]
+struct CacheBucket {
+    units: BTreeMap<Loc, Unit>,
+    /// The other copies of units of metadata blocks with copies (§12).
+    alts: BTreeMap<Loc, Alts>,
+    /// Clean units in load order, for eviction.
+    fifo: VecDeque<Loc>,
+    /// Units of a commit whose home writes are still running.
+    pinned: BTreeSet<Loc>,
+    /// Locations of dirty units currently in [`Self::units`].
+    dirty_locs: BTreeSet<Loc>,
+    /// Token covering each unit read under one (§9.1).
+    loc_key: BTreeMap<Loc, TokenKey>,
+    bytes: usize,
+    dirty_bytes: usize,
+}
+
+impl CacheBucket {
+    #[inline]
+    fn alts_of(&self, loc: Loc) -> Alts {
+        if self.alts.is_empty() {
+            return Alts::NONE;
+        }
+        self.alts.get(&loc).copied().unwrap_or(Alts::NONE)
+    }
+
+    fn set_alts(&mut self, loc: Loc, alt: Alts) {
         if alt.is_none() {
             if !self.alts.is_empty() {
                 self.alts.remove(&loc);
@@ -274,19 +299,146 @@ impl Cache {
             self.alts.insert(loc, alt);
         }
     }
+}
 
-    /// The other copies of the unit at `loc`.
+/// Spare unit buffers kept by a [`Cache`].
+const SPARE_BUFS: usize = 32;
+/// Smaller buffers are not worth keeping.
+const SPARE_MIN: usize = 512;
+
+pub struct Cache {
+    /// Inode file block → disk address, as mapped while this node held
+    /// the inode file's token (`InodeObj { ino: INODE_FILE }`).
+    pub ifile: BTreeMap<u64, tess_format::addr::BlockPtr>,
+    /// Block 0 of the inode file with copies added or freed by a metadata
+    /// repair, until the descriptor names them (`Fs::desc_names_changed`).
+    pub ifile_root: Option<tess_format::addr::BlockPtr>,
+    /// Buffers of dropped units, reused for transaction copies.
+    spare: Vec<Vec<u8>>,
+    /// Quota usage changes of applied operations, sharded by `(kind, id)`.
+    pub qpending: QuotaPending,
+    /// 64 hash buckets partitioned by [`cache_bucket_of`] (§11.2).
+    buckets: Vec<CacheBucket>,
+    /// Units read again copy by copy after one failed its check (§12.7).
+    pub retry: BTreeMap<Loc, (u8, Alts)>,
+    /// Copies found bad and rewritten from the good one read after them.
+    pub heal: Vec<(Loc, Vec<u8>)>,
+    /// Reads requested by failed operations: loc → length.
+    wanted: BTreeMap<Loc, u32>,
+    /// Reads running without the mount lock ([`Cache::rd_begin`]).
+    rd: alloc::boxed::Box<RdState>,
+    /// Version clock of metadata blocks (`BlockHeader::lsn`, §7.9).
+    pub vclock: u64,
+    /// Debugging (`Fs::set_trace`).
+    pub trace: bool,
+    pub events: Vec<MetaEvent>,
+    seen: BTreeMap<Loc, (tess_format::block::Peek, u64)>,
+    /// Eviction rotor across the 64 buckets.
+    evict_rotor: usize,
+    bytes: usize,
+    dirty_bytes: usize,
+    cap: usize,
+    /// Reverse index: token key -> units covered by it (§9.1).
+    tags: BTreeMap<TokenKey, BTreeSet<Loc>>,
+}
+
+impl Cache {
+    pub fn new(cap: usize) -> Self {
+        let mut buckets = Vec::with_capacity(CACHE_BUCKETS);
+        for _ in 0..CACHE_BUCKETS {
+            buckets.push(CacheBucket::default());
+        }
+        Self {
+            ifile: BTreeMap::new(),
+            spare: Vec::new(),
+            qpending: QuotaPending::new(),
+            buckets,
+            tags: BTreeMap::new(),
+            ifile_root: None,
+            retry: BTreeMap::new(),
+            heal: Vec::new(),
+            vclock: 0,
+            trace: false,
+            events: Vec::new(),
+            seen: BTreeMap::new(),
+            wanted: BTreeMap::new(),
+            rd: alloc::boxed::Box::default(),
+            evict_rotor: 0,
+            bytes: 0,
+            dirty_bytes: 0,
+            cap,
+        }
+    }
+
+    #[inline]
+    fn bucket(&self, loc: Loc) -> Option<&CacheBucket> {
+        self.buckets.get(cache_bucket_of(loc))
+    }
+
+    #[inline]
+    fn bucket_mut(&mut self, loc: Loc) -> Option<&mut CacheBucket> {
+        self.buckets.get_mut(cache_bucket_of(loc))
+    }
+
+    /// Pure shared read-only lookup for concurrent `&Fs` fast paths (§11.2):
+    /// returns `Some(&[u8])` iff `loc` is cached with exact length `len` and
+    /// does not mutate any cache state.
+    #[inline]
+    pub fn get_ro(&self, loc: Loc, len: usize) -> Option<&[u8]> {
+        let u = self.bucket(loc)?.units.get(&loc)?;
+        if u.data.len() == len {
+            Some(&u.data)
+        } else {
+            None
+        }
+    }
+
+    /// Pure shared read-only lookup requiring the unit's CRC to have been
+    /// verified already.
+    #[inline]
+    pub fn get_verified_ro(&self, loc: Loc, len: usize) -> Option<&[u8]> {
+        let u = self.bucket(loc)?.units.get(&loc)?;
+        if u.verified && u.data.len() == len {
+            Some(&u.data)
+        } else {
+            None
+        }
+    }
+
+    /// The cached bytes of `loc`, or queue a read of `len` bytes.
+    pub fn get(&mut self, loc: Loc, len: usize) -> Result<&[u8], FsError> {
+        let present = self.bucket(loc).is_some_and(|b| b.units.contains_key(&loc));
+        if !present {
+            self.want(loc, len)?;
+            return Err(FsError::Need);
+        }
+        match self.bucket(loc).and_then(|b| b.units.get(&loc)) {
+            Some(u) if u.data.len() == len => Ok(&u.data),
+            _ => Err(FsError::Corrupt),
+        }
+    }
+
+    /// The unit at `loc` has other copies `alt` (or none).
+    pub fn set_alts(&mut self, loc: Loc, alt: Alts) {
+        if let Some(b) = self.bucket_mut(loc) {
+            b.set_alts(loc, alt);
+        }
+    }
+
     /// The block at `first` (`len` bytes) has the other copies `alt` now:
     /// every cached unit inside it (inode records, shadow records) takes
     /// them, so its writes go to the new copies too.
     pub fn rebase_alts(&mut self, first: Loc, len: u64, alt: Alts) {
         let end = Loc::new(first.disk, first.off + len);
-        let keys: Vec<Loc> = self
-            .units
-            .range(first..end)
-            .map(|(k, _)| *k)
-            .chain(self.alts.range(first..end).map(|(k, _)| *k))
-            .collect();
+        let mut keys = Vec::new();
+        for b in &self.buckets {
+            for (k, _) in b.units.range(first..end) {
+                keys.push(*k);
+            }
+            for (k, _) in b.alts.range(first..end) {
+                keys.push(*k);
+            }
+        }
         for k in keys {
             self.set_alts(k, alt.shifted(k.off - first.off));
         }
@@ -294,15 +446,15 @@ impl Cache {
     }
 
     pub fn alts_of(&self, loc: Loc) -> Alts {
-        if self.alts.is_empty() {
-            return Alts::NONE;
-        }
-        self.alts.get(&loc).copied().unwrap_or(Alts::NONE)
+        self.bucket(loc).map_or(Alts::NONE, |b| b.alts_of(loc))
     }
 
     /// Record that `loc` is covered by token `key`.
     pub fn tag(&mut self, loc: Loc, key: TokenKey) {
-        if let Some(old) = self.loc_key.insert(loc, key) {
+        let old = self
+            .bucket_mut(loc)
+            .and_then(|b| b.loc_key.insert(loc, key));
+        if let Some(old) = old {
             if old == key {
                 return;
             }
@@ -321,7 +473,7 @@ impl Cache {
     }
 
     fn untag(&mut self, loc: Loc) {
-        if let Some(k) = self.loc_key.remove(&loc) {
+        if let Some(k) = self.bucket_mut(loc).and_then(|b| b.loc_key.remove(&loc)) {
             self.untag_key(k, loc);
         }
     }
@@ -340,21 +492,31 @@ impl Cache {
         let Some(locs) = self.tags.get(key) else {
             return Ok(());
         };
-        if locs
-            .iter()
-            .any(|l| self.pinned.contains(l) || self.units.get(l).is_some_and(|u| u.dirty))
-        {
+        if locs.iter().any(|l| {
+            self.bucket(*l)
+                .is_some_and(|b| b.pinned.contains(l) || b.units.get(l).is_some_and(|u| u.dirty))
+        }) {
             return Err(FsError::Inval);
         }
         let locs = self.tags.remove(key).unwrap_or_default();
         for l in locs {
-            // Tagged before it is read: it may be read right now, and
-            // another node may change it once the key is gone.
             self.rd_changed(l);
-            self.loc_key.remove(&l);
-            if let Some(u) = self.units.remove(&l) {
+            let removed = if let Some(b) = self.bucket_mut(l) {
+                b.loc_key.remove(&l);
+                let u = b.units.remove(&l);
+                if let Some(ref u) = u {
+                    b.bytes -= u.data.len();
+                }
+                u
+            } else {
+                None
+            };
+            if let Some(u) = removed {
                 self.bytes -= u.data.len();
                 self.recycle(u.data);
+                if let Some(base) = u.base {
+                    self.recycle(base);
+                }
             }
         }
         Ok(())
@@ -362,77 +524,127 @@ impl Cache {
 
     /// The token covering unit `loc`, if it was read under one.
     pub fn key_of(&self, loc: Loc) -> Option<TokenKey> {
-        self.loc_key.get(&loc).copied()
+        self.bucket(loc)?.loc_key.get(&loc).copied()
     }
 
-    /// Whether giving up `key` must commit first: a unit it covers is
-    /// dirty or pinned (its commit's I/O runs on), a dirty unit has no
-    /// token (it may be one of them), or quota usage waits to be folded.
+    /// Whether giving up `key` must commit first.
     pub fn key_unsettled(&self, key: &TokenKey) -> bool {
         self.any_unsettled() || self.key_busy(key)
     }
 
-    /// The part of [`Cache::key_unsettled`] no key changes: quota usage
-    /// waits to be folded, or a dirty unit has no token. The latter walks
-    /// every unit; one asking about many keys asks this once.
+    /// The part of [`Cache::key_unsettled`] no key changes.
     pub fn any_unsettled(&self) -> bool {
         !self.qpending.is_empty() || self.any_dirty_untagged()
     }
 
     /// A dirty unit no token covers.
     pub fn any_dirty_untagged(&self) -> bool {
-        self.dirty_bytes > 0
-            && self
-                .dirty_locs
-                .iter()
-                .any(|l| !self.loc_key.contains_key(l))
+        if self.dirty_bytes == 0 {
+            return false;
+        }
+        self.buckets
+            .iter()
+            .any(|b| b.dirty_locs.iter().any(|l| !b.loc_key.contains_key(l)))
     }
 
-    /// The part of [`Cache::key_unsettled`] about `key` itself: a unit it
-    /// covers is dirty or pinned.
+    /// The part of [`Cache::key_unsettled`] about `key` itself.
     pub fn key_busy(&self, key: &TokenKey) -> bool {
         self.tags.get(key).is_some_and(|locs| {
-            locs.iter()
-                .any(|l| self.pinned.contains(l) || self.units.get(l).is_some_and(|u| u.dirty))
+            locs.iter().any(|l| {
+                self.bucket(*l).is_some_and(|b| {
+                    b.pinned.contains(l) || b.units.get(l).is_some_and(|u| u.dirty)
+                })
+            })
         })
     }
 
     pub fn contains(&self, loc: Loc) -> bool {
-        self.units.contains_key(&loc)
+        self.bucket(loc).is_some_and(|b| b.units.contains_key(&loc))
     }
 
-    /// The block at `old` (`len` bytes) is found at `new` from now on (its
-    /// first copy changed: the copy at `old` left it, §18.2): every cached
-    /// unit inside it moves there, with its state and token.
+    /// The block at `old` (`len` bytes) is found at `new` from now on.
     pub fn rekey(&mut self, old: Loc, new: Loc, len: u64) {
         let end = Loc::new(old.disk, old.off + len);
         self.rd_changed_range(old, len);
         self.rd_changed_range(new, len);
         let moved = |l: Loc| Loc::new(new.disk, new.off + (l.off - old.off));
-        let keys: Vec<Loc> = self.units.range(old..end).map(|(k, _)| *k).collect();
-        for k in keys {
-            if let Some(u) = self.units.remove(&k)
-                && let Some(x) = self.units.insert(moved(k), u)
-            {
-                self.bytes -= x.data.len();
-            }
-            if let Some(t) = self.loc_key.get(&k).copied() {
-                self.untag(k);
-                self.tag(moved(k), t);
-            }
-            for f in self.fifo.iter_mut().filter(|f| **f == k) {
-                *f = moved(k);
-            }
-            if self.pinned.remove(&k) {
-                self.pinned.insert(moved(k));
-            }
-            if self.dirty_locs.remove(&k) {
-                self.dirty_locs.insert(moved(k));
+        let mut keys = Vec::new();
+        for b in &self.buckets {
+            for (k, _) in b.units.range(old..end) {
+                keys.push(*k);
             }
         }
-        let alts: Vec<Loc> = self.alts.range(old..end).map(|(k, _)| *k).collect();
-        for k in alts {
-            self.alts.remove(&k);
+        for k in keys {
+            let nk = moved(k);
+            let old_tag = self.key_of(k);
+            if old_tag.is_some() {
+                self.untag(k);
+            }
+            let (unit, was_pinned, was_dirty) = if let Some(b) = self.bucket_mut(k) {
+                let u = b.units.remove(&k);
+                let mut wd = false;
+                if let Some(ref u) = u {
+                    b.bytes -= u.data.len();
+                    if u.dirty {
+                        b.dirty_bytes -= u.data.len();
+                        wd = true;
+                    }
+                }
+                let wp = b.pinned.remove(&k);
+                b.dirty_locs.remove(&k);
+                for f in b.fifo.iter_mut().filter(|f| **f == k) {
+                    *f = Loc::NONE;
+                }
+                (u, wp, wd)
+            } else {
+                (None, false, false)
+            };
+            if let Some(u) = unit {
+                let ulen = u.data.len();
+                let mut replaced_len = 0usize;
+                let mut replaced_dirty = 0usize;
+                let mut replaced_data = None;
+                let mut replaced_base = None;
+                if let Some(nb) = self.bucket_mut(nk) {
+                    if let Some(x) = nb.units.insert(nk, u) {
+                        replaced_len = x.data.len();
+                        nb.bytes -= replaced_len;
+                        if x.dirty {
+                            replaced_dirty = x.data.len();
+                            nb.dirty_bytes -= replaced_dirty;
+                        }
+                        replaced_data = Some(x.data);
+                        replaced_base = x.base;
+                    }
+                    nb.bytes += ulen;
+                    if was_dirty {
+                        nb.dirty_bytes += ulen;
+                        nb.dirty_locs.insert(nk);
+                    } else {
+                        nb.fifo.push_back(nk);
+                    }
+                    if was_pinned {
+                        nb.pinned.insert(nk);
+                    }
+                }
+                self.bytes -= replaced_len;
+                self.dirty_bytes -= replaced_dirty;
+                if let Some(d) = replaced_data {
+                    self.recycle(d);
+                }
+                if let Some(bs) = replaced_base {
+                    self.recycle(bs);
+                }
+            }
+            if let Some(t) = old_tag {
+                self.tag(nk, t);
+            }
+        }
+        for b in &mut self.buckets {
+            let alts: Vec<Loc> = b.alts.range(old..end).map(|(k, _)| *k).collect();
+            for k in alts {
+                b.alts.remove(&k);
+            }
         }
         let wanted: Vec<Loc> = self.wanted.range(old..end).map(|(k, _)| *k).collect();
         for k in wanted {
@@ -442,11 +654,13 @@ impl Cache {
 
     /// Whether the cached block at `loc` passed its CRC check.
     pub fn verified(&self, loc: Loc) -> bool {
-        self.units.get(&loc).is_some_and(|u| u.verified)
+        self.bucket(loc)
+            .and_then(|b| b.units.get(&loc))
+            .is_some_and(|u| u.verified)
     }
 
     pub fn set_verified(&mut self, loc: Loc) {
-        if let Some(u) = self.units.get_mut(&loc) {
+        if let Some(u) = self.bucket_mut(loc).and_then(|b| b.units.get_mut(&loc)) {
             u.verified = true;
         }
     }
@@ -454,7 +668,7 @@ impl Cache {
     /// Queue a read without failing (prefetch).
     pub fn want(&mut self, loc: Loc, len: usize) -> Result<(), FsError> {
         let len = u32::try_from(len).map_err(|_| FsError::Inval)?;
-        if !self.units.contains_key(&loc) {
+        if !self.contains(loc) {
             self.wanted.insert(loc, len);
         }
         Ok(())
@@ -475,10 +689,7 @@ impl Cache {
         core::mem::take(&mut self.wanted)
     }
 
-    /// Reads of units `locs` start without the mount lock (§8.1): until
-    /// [`Cache::rd_end`], a change of one of them (written here, dropped
-    /// with its token, freed, moved, or the cache dropped) makes what was
-    /// read of it stale. Returns the read's start time.
+    /// Reads of units `locs` start without the mount lock (§8.1).
     pub fn rd_begin(&mut self, locs: &[Loc]) -> u64 {
         self.rd.seq += 1;
         for l in locs {
@@ -487,8 +698,7 @@ impl Cache {
         self.rd.seq
     }
 
-    /// A read of `loc` begun at `start` ended: whether what it read is
-    /// still current (nothing changed `loc` since it began).
+    /// A read of `loc` begun at `start` ended.
     pub fn rd_end(&mut self, loc: Loc, start: u64) -> bool {
         let Some(e) = self.rd.units.get_mut(&loc) else {
             return false;
@@ -538,7 +748,7 @@ impl Cache {
     /// Install bytes read from disk. Ignored if the unit is already cached
     /// (a dirty copy is newer than the disk).
     pub fn fill(&mut self, loc: Loc, data: Vec<u8>) {
-        if self.units.contains_key(&loc) {
+        if self.contains(loc) {
             return;
         }
         if let Some(p) = tess_format::block::peek(&data) {
@@ -547,88 +757,157 @@ impl Cache {
                 self.note(MetaOp::Read, loc, &p, p.lsn, p.lsn);
             }
         }
-        self.bytes += data.len();
-        self.units.insert(
-            loc,
-            Unit {
-                data,
-                dirty: false,
-                verified: false,
-                kind: 0,
-                unsealed: false,
-            },
-        );
-        self.fifo.push_back(loc);
+        let len = data.len();
+        if let Some(b) = self.bucket_mut(loc) {
+            b.bytes += len;
+            b.units.insert(
+                loc,
+                Unit {
+                    data,
+                    base: None,
+                    dirty: false,
+                    verified: false,
+                    kind: 0,
+                    unsealed: false,
+                },
+            );
+            b.fifo.push_back(loc);
+        }
+        self.bytes += len;
         self.evict();
     }
 
     fn evict(&mut self) {
-        while self.bytes > self.cap {
-            let Some(loc) = self.fifo.pop_front() else {
-                return;
-            };
-            if self.units.get(&loc).is_some_and(|u| !u.dirty)
-                && !self.pinned.contains(&loc)
-                && let Some(u) = self.units.remove(&loc)
-            {
+        let mut empty_streak = 0usize;
+        while self.bytes > self.cap && empty_streak < CACHE_BUCKETS {
+            let idx = self.evict_rotor & (CACHE_BUCKETS - 1);
+            self.evict_rotor = self.evict_rotor.wrapping_add(1);
+            let popped = self.buckets.get_mut(idx).and_then(|b| {
+                while let Some(loc) = b.fifo.pop_front() {
+                    if loc.is_none() {
+                        continue;
+                    }
+                    if b.units.get(&loc).is_some_and(|u| !u.dirty)
+                        && !b.pinned.contains(&loc)
+                        && let Some(u) = b.units.remove(&loc)
+                    {
+                        b.bytes -= u.data.len();
+                        if !b.alts.is_empty() {
+                            b.alts.remove(&loc);
+                        }
+                        return Some((loc, u));
+                    }
+                }
+                None
+            });
+            if let Some((loc, u)) = popped {
+                empty_streak = 0;
                 self.bytes -= u.data.len();
                 self.recycle(u.data);
-                self.untag(loc);
-                if !self.alts.is_empty() {
-                    self.alts.remove(&loc);
+                if let Some(base) = u.base {
+                    self.recycle(base);
                 }
+                self.untag(loc);
+            } else {
+                empty_streak += 1;
             }
         }
     }
 
-    /// Store a modified unit as dirty.
-    fn put_dirty(&mut self, loc: Loc, data: Vec<u8>, kind: u16, unsealed: bool) {
+    /// Store a modified unit as dirty. `fresh`: created from scratch by
+    /// `Tx::create` (no clean on-disk base to diff against).
+    fn put_dirty(&mut self, loc: Loc, data: Vec<u8>, kind: u16, unsealed: bool, fresh: bool) {
         self.rd_changed(loc);
         let len = data.len();
-        let was = self.units.get(&loc).is_some_and(|u| u.dirty && u.unsealed);
-        if self.trace && !self.units.get(&loc).is_some_and(|u| u.dirty) {
-            let base = self
-                .units
-                .get(&loc)
-                .and_then(|u| tess_format::block::peek(&u.data))
-                .map_or(0, |p| p.lsn);
-            if let Some(p) = tess_format::block::peek(&data) {
-                self.push_event(MetaEvent {
-                    what: MetaOp::Dirty,
-                    loc,
-                    block_type: p.block_type,
-                    owner: p.owner_ino,
-                    logical: p.logical,
-                    base,
-                    lsn: 0,
+        let (was_unsealed, trace_base) =
+            self.bucket(loc)
+                .and_then(|b| b.units.get(&loc))
+                .map_or((false, Some(0u64)), |u| {
+                    let tb = if self.trace && !u.dirty {
+                        Some(tess_format::block::peek(&u.data).map_or(0, |p| p.lsn))
+                    } else {
+                        None
+                    };
+                    (u.dirty && u.unsealed, tb)
                 });
-            }
+        if self.trace
+            && let Some(base) = trace_base
+            && let Some(p) = tess_format::block::peek(&data)
+        {
+            self.push_event(MetaEvent {
+                what: MetaOp::Dirty,
+                loc,
+                block_type: p.block_type,
+                owner: p.owner_ino,
+                logical: p.logical,
+                base,
+                lsn: 0,
+            });
         }
-        let old = self.units.insert(
-            loc,
-            Unit {
-                data,
-                dirty: true,
-                verified: true,
-                kind,
-                unsealed: unsealed || was,
-            },
-        );
-        if let Some(u) = old {
-            self.bytes -= u.data.len();
-            if u.dirty {
-                self.dirty_bytes -= u.data.len();
-            }
-            self.recycle(u.data);
+        let mut recycle_data = None;
+        let mut recycle_base = None;
+        let mut old_len = 0usize;
+        let mut old_dirty_len = 0usize;
+        if let Some(b) = self.bucket_mut(loc) {
+            let old = b.units.remove(&loc);
+            let kept_base = match old {
+                Some(u) => {
+                    old_len = u.data.len();
+                    b.bytes -= old_len;
+                    if u.dirty {
+                        old_dirty_len = u.data.len();
+                        b.dirty_bytes -= old_dirty_len;
+                        recycle_data = Some(u.data);
+                        if fresh {
+                            recycle_base = u.base;
+                            None
+                        } else {
+                            u.base
+                        }
+                    } else if fresh {
+                        recycle_data = Some(u.data);
+                        recycle_base = u.base;
+                        None
+                    } else {
+                        // Move clean on-disk bytes into `base` with zero memcpy
+                        // for physiological redo (`UnitPatch`, §8.1).
+                        recycle_base = u.base;
+                        if u.data.len() == len {
+                            Some(u.data)
+                        } else {
+                            recycle_data = Some(u.data);
+                            None
+                        }
+                    }
+                }
+                None => None,
+            };
+            b.units.insert(
+                loc,
+                Unit {
+                    data,
+                    base: kept_base,
+                    dirty: true,
+                    verified: true,
+                    kind,
+                    unsealed: unsealed || was_unsealed,
+                },
+            );
+            b.bytes += len;
+            b.dirty_bytes += len;
+            b.dirty_locs.insert(loc);
         }
-        self.bytes += len;
-        self.dirty_bytes += len;
-        self.dirty_locs.insert(loc);
+        self.bytes = self.bytes - old_len + len;
+        self.dirty_bytes = self.dirty_bytes - old_dirty_len + len;
+        if let Some(d) = recycle_data {
+            self.recycle(d);
+        }
+        if let Some(bs) = recycle_base {
+            self.recycle(bs);
+        }
     }
 
-    /// Keep a dropped unit's buffer for [`Cache::copy_of`]. When the
-    /// spares are full the smallest one gives way to a larger buffer: a
-    /// fresh block-sized buffer is a large page allocation, zeroed.
+    /// Keep a dropped unit's buffer for [`Cache::copy_of`].
     fn recycle(&mut self, v: Vec<u8>) {
         if v.capacity() < SPARE_MIN {
             return;
@@ -651,12 +930,7 @@ impl Cache {
         }
     }
 
-    /// A copy of the cached unit at `loc` (`len` bytes), in a reused
-    /// buffer when there is one that fits: the smallest of at least `len`
-    /// bytes and at most twice that. (A small unit taking a block-sized
-    /// spare would keep it in the cache while its own small buffer, too
-    /// small to keep, is dropped: every block-sized copy would then be a
-    /// fresh allocation.)
+    /// A copy of the cached unit at `loc` (`len` bytes), in a reused buffer.
     pub fn copy_of(&mut self, loc: Loc, len: usize) -> Result<Vec<u8>, FsError> {
         let i = self
             .spare
@@ -696,13 +970,16 @@ impl Cache {
     }
 
     pub fn dirty(&self) -> impl Iterator<Item = Dirty<'_>> {
-        self.dirty_locs.iter().filter_map(|l| {
-            let u = self.units.get(l)?;
-            u.dirty.then(|| Dirty {
-                loc: *l,
-                alt: self.alts_of(*l),
-                kind: u.kind,
-                data: &u.data,
+        self.buckets.iter().flat_map(|b| {
+            b.dirty_locs.iter().filter_map(move |l| {
+                let u = b.units.get(l)?;
+                u.dirty.then(|| Dirty {
+                    loc: *l,
+                    alt: b.alts_of(*l),
+                    kind: u.kind,
+                    data: &u.data,
+                    base: u.base.as_deref(),
+                })
             })
         })
     }
@@ -710,25 +987,24 @@ impl Cache {
     /// Compute the CRC of every dirty metadata block changed since it was
     /// last sealed; before the dirty units are written (journal commit).
     pub fn seal_dirty(&mut self) {
-        // One version for the whole commit, above every version seen.
         let v = self.vclock + 1;
         let mut stamped = false;
         let mut ev = Vec::new();
-        for &l in &self.dirty_locs {
-            if let Some(u) = self.units.get_mut(&l)
-                && u.dirty
-                && u.unsealed
-            {
-                let p = tess_format::block::peek(&u.data);
-                // Only fails for a unit too short to be a block, which
-                // `put_header` already refused.
-                if p.is_some() && tess_format::block::set_lsn(&mut u.data, v).is_ok() {
-                    stamped = true;
-                }
-                let _ = tess_format::block::reseal(&mut u.data);
-                u.unsealed = false;
-                if let (true, Some(p)) = (self.trace, p) {
-                    ev.push((l, p));
+        for b in &mut self.buckets {
+            for &l in &b.dirty_locs {
+                if let Some(u) = b.units.get_mut(&l)
+                    && u.dirty
+                    && u.unsealed
+                {
+                    let p = tess_format::block::peek(&u.data);
+                    if p.is_some() && tess_format::block::set_lsn(&mut u.data, v).is_ok() {
+                        stamped = true;
+                    }
+                    let _ = tess_format::block::reseal(&mut u.data);
+                    u.unsealed = false;
+                    if let (true, Some(p)) = (self.trace, p) {
+                        ev.push((l, p));
+                    }
                 }
             }
         }
@@ -796,76 +1072,113 @@ impl Cache {
 
     /// After the dirty units reached their home locations.
     pub fn mark_all_clean(&mut self) {
-        for l in core::mem::take(&mut self.dirty_locs) {
-            if let Some(u) = self.units.get_mut(&l)
-                && u.dirty
-            {
-                u.dirty = false;
-                self.fifo.push_back(l);
+        let mut to_recycle = Vec::new();
+        for b in &mut self.buckets {
+            for l in core::mem::take(&mut b.dirty_locs) {
+                if let Some(u) = b.units.get_mut(&l)
+                    && u.dirty
+                {
+                    u.dirty = false;
+                    if let Some(base) = u.base.take() {
+                        to_recycle.push(base);
+                    }
+                    b.fifo.push_back(l);
+                }
             }
+            b.dirty_bytes = 0;
         }
         self.dirty_bytes = 0;
+        for v in to_recycle {
+            self.recycle(v);
+        }
         self.evict();
     }
 
     /// [`Cache::mark_all_clean`] for a commit whose home writes run on:
     /// the units are pinned until [`Cache::unpin`].
     pub fn mark_all_clean_pinned(&mut self) {
-        for l in core::mem::take(&mut self.dirty_locs) {
-            if let Some(u) = self.units.get_mut(&l)
-                && u.dirty
-            {
-                u.dirty = false;
-                self.pinned.insert(l);
+        let mut to_recycle = Vec::new();
+        for b in &mut self.buckets {
+            for l in core::mem::take(&mut b.dirty_locs) {
+                if let Some(u) = b.units.get_mut(&l)
+                    && u.dirty
+                {
+                    u.dirty = false;
+                    if let Some(base) = u.base.take() {
+                        to_recycle.push(base);
+                    }
+                    b.pinned.insert(l);
+                }
             }
+            b.dirty_bytes = 0;
         }
         self.dirty_bytes = 0;
+        for v in to_recycle {
+            self.recycle(v);
+        }
     }
 
     /// The pinned units are home: evictable again.
     pub fn unpin(&mut self) {
-        for l in core::mem::take(&mut self.pinned) {
-            if self.units.get(&l).is_some_and(|u| !u.dirty) {
-                self.fifo.push_back(l);
+        for b in &mut self.buckets {
+            for l in core::mem::take(&mut b.pinned) {
+                if b.units.get(&l).is_some_and(|u| !u.dirty) {
+                    b.fifo.push_back(l);
+                }
             }
         }
         self.evict();
     }
 
-    /// Drop a clean unit (e.g. journal pages after the mount scan).
-    /// Remove the clean unit at `loc` and return its bytes (a reader that
-    /// keeps them itself: they are not evicted under it).
+    /// Remove the clean unit at `loc` and return its bytes.
     pub fn take(&mut self, loc: Loc) -> Option<Vec<u8>> {
         self.rd_changed(loc);
-        if !self.units.get(&loc).is_some_and(|u| !u.dirty) || self.pinned.contains(&loc) {
-            return None;
-        }
-        let u = self.units.remove(&loc)?;
-        self.bytes -= u.data.len();
+        let removed = {
+            let b = self.bucket_mut(loc)?;
+            if !b.units.get(&loc).is_some_and(|u| !u.dirty) || b.pinned.contains(&loc) {
+                return None;
+            }
+            let u = b.units.remove(&loc)?;
+            b.bytes -= u.data.len();
+            if !b.alts.is_empty() {
+                b.alts.remove(&loc);
+            }
+            u
+        };
+        self.bytes -= removed.data.len();
         self.untag(loc);
-        if !self.alts.is_empty() {
-            self.alts.remove(&loc);
+        if let Some(base) = removed.base {
+            self.recycle(base);
         }
-        Some(u.data)
+        Some(removed.data)
     }
 
     pub fn forget(&mut self, loc: Loc) {
         self.rd_changed(loc);
-        if self.units.get(&loc).is_some_and(|u| !u.dirty)
-            && !self.pinned.contains(&loc)
-            && let Some(u) = self.units.remove(&loc)
-        {
+        let removed = if let Some(b) = self.bucket_mut(loc) {
+            if b.units.get(&loc).is_some_and(|u| !u.dirty) && !b.pinned.contains(&loc) {
+                let u = b.units.remove(&loc);
+                if let Some(ref u) = u {
+                    b.bytes -= u.data.len();
+                }
+                u
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(u) = removed {
             self.bytes -= u.data.len();
             self.untag(loc);
+            if let Some(base) = u.base {
+                self.recycle(base);
+            }
         }
     }
 
-    /// Drop clean units inside `[off, off + len)` of `disk` (a freed block
-    /// that may be reused with a different unit layout).
-    /// The unit at `loc` (`len` bytes) failed its check (a copy holds
-    /// garbage: wiped, or a write it missed): read it again from its next
-    /// copy not in `skip` (disks that are down). False when every copy
-    /// was tried (it is corrupt).
+    /// The unit at `loc` (`len` bytes) failed its check: read it again from
+    /// its next copy not in `skip`.
     pub fn retry_copy(&mut self, loc: Loc, len: usize, skip: impl Fn(u32) -> bool) -> bool {
         let (mut tried, alt) = self
             .retry
@@ -892,39 +1205,41 @@ impl Cache {
         true
     }
 
-    /// The cached units (their data and block type) starting in
-    /// `[at, at + len)`, themselves or one of their copies: what one write
-    /// of that range held, to name the owners of a metadata write that
-    /// missed a copy there.
+    /// The cached units (their data and block type) starting in `[at, at + len)`.
     pub fn units_with_copy_in(&self, at: Loc, len: u64) -> Vec<(&[u8], u16)> {
         let end = Loc::new(at.disk, at.off + len);
-        let mut out: Vec<(&[u8], u16)> = self
-            .units
-            .range(at..end)
-            .map(|(_, u)| (u.data.as_slice(), u.kind))
-            .collect();
+        let mut out = Vec::new();
+        for b in &self.buckets {
+            for (_, u) in b.units.range(at..end) {
+                out.push((u.data.as_slice(), u.kind));
+            }
+        }
         if out.is_empty() {
             let inside = |l: &Loc| l.disk == at.disk && l.off >= at.off && l.off < end.off;
-            out = self
-                .alts
-                .iter()
-                .filter(|(_, a)| a.iter().any(inside))
-                .filter_map(|(loc, _)| self.units.get(loc))
-                .map(|u| (u.data.as_slice(), u.kind))
-                .collect();
+            for b in &self.buckets {
+                for (loc, a) in &b.alts {
+                    if a.iter().any(inside)
+                        && let Some(u) = b.units.get(loc)
+                    {
+                        out.push((u.data.as_slice(), u.kind));
+                    }
+                }
+            }
         }
         out
     }
 
-    /// The unit at `loc` (`len` bytes) passed its check after copies
-    /// before it failed theirs ([`Cache::retry_copy`]): those copies, on
-    /// disks not in `skip`, are rewritten with it (§12.3).
+    /// The unit at `loc` (`len` bytes) passed its check after copies before it failed.
     #[inline(never)]
     pub fn healed(&mut self, loc: Loc, len: usize, skip: &dyn Fn(u32) -> bool) {
         let Some((tried, alt)) = self.retry.remove(&loc) else {
             return;
         };
-        let Some(good) = self.units.get(&loc).map(|u| u.data.clone()) else {
+        let Some(good) = self
+            .bucket(loc)
+            .and_then(|b| b.units.get(&loc))
+            .map(|u| u.data.clone())
+        else {
             return;
         };
         if good.len() != len {
@@ -938,8 +1253,7 @@ impl Cache {
         }
     }
 
-    /// The copy the next read of `loc` goes to, if it is being read copy
-    /// by copy ([`Cache::retry_copy`]).
+    /// The copy the next read of `loc` goes to, if it is being read copy by copy.
     pub fn retry_source(&self, loc: Loc) -> Option<Loc> {
         let (tried, alt) = self.retry.get(&loc)?;
         core::iter::once(loc)
@@ -949,61 +1263,73 @@ impl Cache {
 
     pub fn forget_range(&mut self, disk: u32, off: u64, len: u64) {
         self.rd_changed_range(Loc::new(disk, off), len);
-        let keys: Vec<Loc> = self
-            .units
-            .range(Loc::new(disk, off)..Loc::new(disk, off + len))
-            .filter(|(_, u)| !u.dirty)
-            .map(|(l, _)| *l)
-            .collect();
+        let lo = Loc::new(disk, off);
+        let hi = Loc::new(disk, off + len);
+        let mut keys = Vec::new();
+        for b in &self.buckets {
+            for (l, u) in b.units.range(lo..hi) {
+                if !u.dirty {
+                    keys.push(*l);
+                }
+            }
+        }
         for l in keys {
             self.forget(l);
         }
     }
 
-    /// Drop every clean unit; dirty ones are kept.
-    /// Forget everything, dirty units too (forced shutdown: they are lost,
-    /// journal replay restores the last commit).
+    /// Forget everything, dirty units too (forced shutdown).
     pub fn drop_all(&mut self) {
         self.rd_changed_all();
         self.ifile.clear();
         self.qpending.clear();
-        self.units.clear();
-        self.alts.clear();
+        for b in &mut self.buckets {
+            b.units.clear();
+            b.alts.clear();
+            b.fifo.clear();
+            b.pinned.clear();
+            b.dirty_locs.clear();
+            b.loc_key.clear();
+            b.bytes = 0;
+            b.dirty_bytes = 0;
+        }
+        self.tags.clear();
         self.bytes = 0;
         self.dirty_bytes = 0;
-        self.fifo.clear();
         self.wanted.clear();
-        self.pinned.clear();
-        self.dirty_locs.clear();
     }
 
+    /// Drop every clean unit; dirty ones are kept.
     pub fn drop_clean(&mut self) {
         self.rd_changed_all();
         self.ifile.clear();
-        let mut bytes = 0;
-        let pinned = &self.pinned;
-        self.units.retain(|l, u| {
-            let keep = u.dirty || pinned.contains(l);
-            if keep {
-                bytes += u.data.len();
-            }
-            keep
-        });
-        self.bytes = bytes;
-        self.fifo.clear();
-        self.wanted.clear();
-        let units = &self.units;
-        self.alts.retain(|l, _| units.contains_key(l));
-        // Rebuild the key index from the surviving (dirty) units; plain
-        // loops keep the monomorphized names short enough for objtool.
-        let old = core::mem::take(&mut self.loc_key);
+        let mut total_bytes = 0usize;
         self.tags.clear();
-        for (l, k) in old {
-            if self.units.contains_key(&l) {
-                self.loc_key.insert(l, k);
-                self.tags.entry(k).or_default().insert(l);
+        for b in &mut self.buckets {
+            let mut bbytes = 0usize;
+            let pinned = &b.pinned;
+            b.units.retain(|l, u| {
+                let keep = u.dirty || pinned.contains(l);
+                if keep {
+                    bbytes += u.data.len();
+                }
+                keep
+            });
+            b.bytes = bbytes;
+            total_bytes += bbytes;
+            b.fifo.clear();
+            let units = &b.units;
+            b.alts.retain(|l, _| units.contains_key(l));
+            let old = core::mem::take(&mut b.loc_key);
+            for (l, k) in old {
+                if b.units.contains_key(&l) {
+                    b.loc_key.insert(l, k);
+                    self.tags.entry(k).or_default().insert(l);
+                }
             }
         }
+        self.bytes = total_bytes;
+        self.wanted.clear();
     }
 }
 
@@ -1018,9 +1344,7 @@ pub struct Copy {
     pub len: u64,
 }
 
-/// A subblock range freed by a transaction on `(disk, block)`: `mask` marks the
-/// freed subblocks (`u32::MAX` for a whole block), and `whole` is true when
-/// freeing those bits transitioned the physical block to completely free.
+/// A subblock range freed by a transaction on `(disk, block)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FreedSpan {
     pub disk: u32,
@@ -1039,9 +1363,6 @@ pub struct Effects {
     pub allocated_disks: Vec<u32>,
     pub owners: Vec<(Loc, u64, u64)>,
     pub short: Vec<u64>,
-    /// Free full blocks of the alloc map segments changed `((disk, seg),
-    /// free)`, used inodes of the inode regions changed, inodes allocated
-    /// minus freed (§10.7).
     pub seg_free: Vec<((u32, u32), u32)>,
     pub ino_used: Vec<(u32, u32)>,
     pub ino_delta: i64,
@@ -1053,15 +1374,13 @@ pub struct Tx {
     w: BTreeMap<Loc, (Vec<u8>, u16)>,
     /// Metadata blocks of `w` whose CRC is computed in [`Tx::apply`].
     unsealed: BTreeSet<Loc>,
-    /// Ranges to zero on disk before the next data or metadata write
-    /// (newly allocated blocks that are not written as a whole unit).
-    /// At every copy of the block (`Alts`, §12).
+    /// Units created from scratch by [`Tx::create`] (must log full image, not delta).
+    created: BTreeSet<Loc>,
+    /// Ranges to zero on disk before the next data or metadata write.
     pub zero: Vec<(Loc, Alts, u64)>,
-    /// Data copies (copy-on-write of a block shared with a snapshot,
-    /// §16.1), done before the caller writes into the target.
+    /// Data copies (copy-on-write of a block shared with a snapshot, §16.1).
     pub copy: Vec<Copy>,
-    /// Data written outside the journal before the transaction commits
-    /// (ordered data, e.g. long symlink targets), after the zeroing.
+    /// Data written outside the journal before the transaction commits.
     pub data: Vec<(Loc, Alts, Vec<u8>)>,
     /// Subblock spans freed by this transaction.
     pub freed: Vec<FreedSpan>,
@@ -1069,34 +1388,18 @@ pub struct Tx {
     pub allocated: u64,
     /// Quota usage changes, merged into [`Cache::qpending`] on apply.
     pub qdelta: Vec<((u8, u32), QDelta)>,
-    /// Rarely used parts, boxed: the transaction lives on the stack of
-    /// every operation (kernel frame limit).
+    /// Rarely used parts, boxed.
     x: Option<alloc::boxed::Box<TxExtra>>,
 }
 
 /// The rarely used parts of a [`Tx`].
 #[derive(Clone, Default)]
 pub struct TxExtra {
-    /// Metadata blocks moved by this transaction (`old`, `new`, length):
-    /// their units are read from `old` until [`Tx::apply`] moves them in
-    /// the cache (`Cache::rekey`), so an aborted transaction leaves the
-    /// cache as it was.
     moves: Vec<(Loc, Loc, u64)>,
-    /// Other copies of blocks whose copies this transaction changed, set
-    /// in the cache at apply (`Cache::rebase_alts`).
     pub rebase: Vec<(Loc, u64, Alts)>,
-    /// Block 0 of the inode file, if this transaction moved it or changed
-    /// its copies (until the descriptor names it).
     pub ifile_root: Option<tess_format::addr::BlockPtr>,
-    /// The file data block `(ino, logical)` of a `zero` or `copy` write,
-    /// by its first location: a copy the write misses (its disk went down
-    /// meanwhile) is marked stale (`Fs::missed`, §12.7).
     pub owners: Vec<(Loc, u64, u64)>,
-    /// Inodes given data blocks with fewer copies than asked, or whose
-    /// copies on down disks went stale (§12.4): on the missed-update list
-    /// of every down disk.
     pub short: Vec<u64>,
-    /// See [`Effects::seg_free`].
     pub seg_free: Vec<((u32, u32), u32)>,
     pub ino_used: Vec<(u32, u32)>,
     pub ino_delta: i64,
@@ -1121,8 +1424,7 @@ impl Tx {
         })
     }
 
-    /// Where the unit at `loc` is read from: a block this transaction
-    /// moved is still cached (or on disk) at its old place.
+    /// Where the unit at `loc` is read from.
     pub fn src(&self, loc: Loc) -> Loc {
         let Some(x) = self.x.as_ref() else {
             return loc;
@@ -1135,9 +1437,7 @@ impl Tx {
         loc
     }
 
-    /// The metadata block at `old` (`len` bytes) is at `new` from now on:
-    /// its units written by this transaction move, the others are read
-    /// from `old` until the transaction applies.
+    /// The metadata block at `old` (`len` bytes) is at `new` from now on.
     pub fn rekey(&mut self, old: Loc, new: Loc, len: u64) {
         let old = self.src(old);
         self.x().moves.push((old, new, len));
@@ -1150,6 +1450,9 @@ impl Tx {
             }
             if self.unsealed.remove(&k) {
                 self.unsealed.insert(moved(k));
+            }
+            if self.created.remove(&k) {
+                self.created.insert(moved(k));
             }
         }
     }
@@ -1211,6 +1514,7 @@ impl Tx {
 
     /// A fresh zero-filled unit that does not need to be read first.
     pub fn create(&mut self, loc: Loc, len: usize, kind: u16) -> &mut [u8] {
+        self.created.insert(loc);
         let e = self.w.entry(loc).or_insert_with(|| (Vec::new(), kind));
         e.0 = vec![0; len];
         e.1 = kind;
@@ -1221,10 +1525,7 @@ impl Tx {
         self.w.is_empty() && self.zero.is_empty() && self.data.is_empty() && self.freed.is_empty()
     }
 
-    /// Drop an aborted transaction: its unit copies go back to the
-    /// cache's spare buffers. An operation run again after a token or a
-    /// read it needed copies the same units again, and a fresh 64 KiB
-    /// buffer is an allocation per unit.
+    /// Drop an aborted transaction: its unit copies go back to the spare pool.
     #[inline(never)]
     pub fn discard(&mut self, cache: &mut Cache) {
         for (_, (data, _)) in core::mem::take(&mut self.w) {
@@ -1232,8 +1533,7 @@ impl Tx {
         }
     }
 
-    /// Restore this transaction to `saved`, recycling any unit buffers
-    /// allocated after `saved` was taken.
+    /// Restore this transaction to `saved`, recycling any unit buffers allocated after.
     #[inline(never)]
     pub fn rollback_to(&mut self, saved: Self, cache: &mut Cache) {
         let old_w = core::mem::take(&mut self.w);
@@ -1253,7 +1553,8 @@ impl Tx {
         }
         for (loc, (data, kind)) in self.w {
             let unsealed = self.unsealed.contains(&loc);
-            cache.put_dirty(loc, data, kind, unsealed);
+            let fresh = self.created.contains(&loc);
+            cache.put_dirty(loc, data, kind, unsealed, fresh);
         }
         for (l, len, alt) in &x.rebase {
             cache.rebase_alts(*l, *len, *alt);
@@ -1262,13 +1563,7 @@ impl Tx {
             cache.ifile_root = Some(p);
         }
         for (key, d) in self.qdelta {
-            let e = cache.qpending.entry(key).or_insert(QDelta {
-                bytes: 0,
-                inodes: 0,
-                ..d
-            });
-            e.bytes = e.bytes.wrapping_add(d.bytes);
-            e.inodes = e.inodes.wrapping_add(d.inodes);
+            cache.qpending.add(key, d);
         }
         Effects {
             zero: self.zero,
@@ -1307,6 +1602,7 @@ mod tests {
         assert_eq!(c.get(l, 8).unwrap()[0], 9);
         assert_eq!(c.dirty_bytes(), 8);
         assert_eq!(c.dirty().count(), 1);
+        assert_eq!(c.dirty().next().unwrap().base, Some(&[1u8; 8][..]));
         c.mark_all_clean();
         assert_eq!(c.dirty_bytes(), 0);
     }
@@ -1322,12 +1618,14 @@ mod tests {
         c.set_alts(a, Alts([Loc::new(2, 64), Loc::NONE]));
         c.set_alts(b, Alts([Loc::new(2, 80), Loc::NONE]));
         let got = |c: &Cache, at: Loc, len: u64| -> Vec<u8> {
-            c.units_with_copy_in(at, len)
+            let mut v: Vec<u8> = c
+                .units_with_copy_in(at, len)
                 .iter()
                 .map(|(d, _)| d[0])
-                .collect()
+                .collect();
+            v.sort_unstable();
+            v
         };
-        // One write of both units, through either copy.
         assert_eq!(got(&c, a, 32), vec![1, 2]);
         assert_eq!(got(&c, Loc::new(2, 64), 32), vec![1, 2]);
         assert_eq!(got(&c, Loc::new(2, 80), 16), vec![2]);
@@ -1347,14 +1645,11 @@ mod tests {
         assert!(!c.contains(Loc::new(1, 16)));
     }
 
-    /// A read run without the mount lock is current only if nothing
-    /// changed its unit while it ran (§8.1).
     #[test]
     fn a_read_overtaken_by_a_change_is_stale() {
         let x = Loc::new(1, 0);
         let y = Loc::new(1, 16);
 
-        // Nothing happened: current. Another unit changing doesn't count.
         let mut c = Cache::new(1 << 20);
         let t = c.rd_begin(&[x]);
         let mut tx = Tx::default();
@@ -1363,8 +1658,6 @@ mod tests {
         assert!(c.rd_end(x, t));
         assert_eq!(c.rd_running(), 0);
 
-        // Written here, committed and evicted while the read ran: what it
-        // read is older than what the disk will hold.
         let mut c = Cache::new(16);
         let t = c.rd_begin(&[x]);
         let mut tx = Tx::default();
@@ -1375,8 +1668,6 @@ mod tests {
         assert!(!c.contains(x), "evicted");
         assert!(!c.rd_end(x, t));
 
-        // Its token lost (tagged before the read): another node may
-        // change it.
         let mut c = Cache::new(1 << 20);
         let key = TokenKey::InodeObj { ino: 9 };
         c.tag(x, key);
@@ -1384,7 +1675,6 @@ mod tests {
         c.drop_key(&key).unwrap();
         assert!(!c.rd_end(x, t));
 
-        // Freed (a range), moved, or the whole cache dropped.
         let mut c = Cache::new(1 << 20);
         let t = c.rd_begin(&[x, y]);
         c.forget_range(1, 8, 16);
@@ -1400,8 +1690,6 @@ mod tests {
         c.drop_clean();
         assert!(!c.rd_end(x, t));
 
-        // Two reads of one unit: only the one begun before the change is
-        // stale.
         let mut c = Cache::new(1 << 20);
         let t1 = c.rd_begin(&[x]);
         c.forget(x);

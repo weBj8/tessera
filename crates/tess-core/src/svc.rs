@@ -29,10 +29,10 @@ use tess_proto::types::{
 
 use crate::allocmgr::AllocMgr;
 use crate::net::{
-    Action, ConnId, DirectDecision, Event, Node, Request, RxBulkKind, RxBulkState, RxDirect,
+    Action, ConnId, ConnRxCipher, ConnTxCipher, DirectDecision, Event, Node, Request, RxBulkKind,
+    RxBulkState, RxDirect,
 };
-use crate::plock::PlockTable;
-use crate::tok::{Acquire, Step, TokServer};
+use crate::tok::{Acquire, Step, TokServer, TokShard, shard_of_key};
 
 /// NSD requests address 512-byte sectors.
 pub const SECTOR: u64 = 512;
@@ -218,8 +218,6 @@ struct AcqState {
 pub struct Services {
     node: Node,
     ts: TokServer,
-    /// POSIX lock tables of the file systems (partitions) served here (§11.9, §9.7).
-    plocks: BTreeMap<[u8; 16], PlockTable>,
     calls: BTreeMap<u64, Pending>,
     acquires: BTreeMap<u64, AcqState>,
     /// Extras granted to finished acquires (see [`Services::take_extras`]),
@@ -343,7 +341,6 @@ impl Services {
         Self {
             node,
             ts: TokServer::new(),
-            plocks: BTreeMap::new(),
             calls: BTreeMap::new(),
             acquires: BTreeMap::new(),
             extras_done: BTreeMap::new(),
@@ -453,21 +450,14 @@ impl Services {
                 self.allocs.remove(&r.fs_id);
                 self.drop_fsm_state(&r.fs_id);
             }
-            if lost.parts != 0
-                && let Some(pt) = self.plocks.get_mut(&r.fs_id)
-            {
-                pt.drop_mask(lost);
-            }
             let gained = self.ts.update_parts(r.fs_id, new_mask, epoch, &members);
             if new_mask.is_empty() {
                 self.serving.remove(&r.fs_id);
-                self.plocks.remove(&r.fs_id);
                 self.allocs.remove(&r.fs_id);
                 self.clear_fs_reports(&r.fs_id);
                 continue;
             }
             self.serving.insert(r.fs_id, new_mask);
-            self.plocks.entry(r.fs_id).or_default();
             if gained.fsm {
                 self.allocs.insert(r.fs_id, AllocMgr::new());
             }
@@ -524,7 +514,6 @@ impl Services {
         for f in gone {
             self.serving.remove(&f);
             self.ts.forget_fs(&f);
-            self.plocks.remove(&f);
             self.allocs.remove(&f);
             self.drop_fsm_state(&f);
             self.clear_fs_reports(&f);
@@ -724,11 +713,7 @@ impl Services {
     }
 
     fn local_holds_any(&self, fs_id: &[u8; 16], node: NodeId) -> bool {
-        self.ts.holds_any(fs_id, node)
-            || self
-                .plocks
-                .get(fs_id)
-                .is_some_and(|t| !t.of_node(node).is_empty())
+        self.ts.holds_any(fs_id, node) || self.ts.plock_holds_any(fs_id, node)
     }
 
     fn local_xw_range_inos(&self, fs_id: &[u8; 16], node: NodeId) -> Vec<u64> {
@@ -1157,7 +1142,6 @@ impl Services {
             let served: Vec<[u8; 16]> = self.serving.keys().copied().collect();
             for fs in served {
                 self.ts.forget_fs(&fs);
-                self.plocks.remove(&fs);
             }
             self.allocs.clear();
             self.serving.clear();
@@ -1248,11 +1232,8 @@ impl Services {
     }
 
     fn apply_recovered(&mut self, fs_id: [u8; 16], node: NodeId) {
+        // Releases both tokens and POSIX locks owned by `node` across all shards (§15).
         self.ts.recovered(fs_id, node);
-        // A failed node's POSIX locks go with it (§15).
-        if let Some(t) = self.plocks.get_mut(&fs_id) {
-            t.drop_node(node);
-        }
     }
 
     /// The journal of `node` in `fs_id` was replayed on this FSM (§15.1 step 3):
@@ -1297,9 +1278,14 @@ impl Services {
         }
     }
 
-    /// POSIX locks of `fs_id` at this lock home (tests, status).
-    pub fn plock_table(&self, fs_id: &[u8; 16]) -> Option<&PlockTable> {
-        self.plocks.get(fs_id)
+    /// POSIX locks of `node` in `fs_id` across all shards (tests, status).
+    pub fn plocks_of_node(&self, fs_id: &[u8; 16], node: NodeId) -> Vec<Plock> {
+        self.ts.plocks_of_node(fs_id, node)
+    }
+
+    /// Whether no POSIX locks are held in `fs_id` across all shards (tests).
+    pub fn plocks_empty(&self, fs_id: &[u8; 16]) -> bool {
+        self.ts.plocks_empty(fs_id)
     }
 
     /// Set, clear or test a POSIX lock at the lock home `server` (`0`: route
@@ -1550,12 +1536,7 @@ impl Services {
                     self.reply_err(&r, TessErr::Recovering);
                     return;
                 }
-                let t = self.plocks.entry(fs).or_default();
-                let conflict = if q.op == plock::TEST {
-                    t.test(r.from, &q.lock)
-                } else {
-                    t.set(r.from, &q.lock).err()
-                };
+                let conflict = self.ts.plock_op(fs, r.from, q.op == plock::TEST, &q.lock);
                 let body = Body::PlockReply(PlockReply {
                     conflict: conflict.into_iter().collect(),
                 });
@@ -2394,10 +2375,9 @@ impl Services {
                         .map(|rb| rb.mask)
                     {
                         let accept = srv_mask.inter(rb_mask);
-                        let t = self.plocks.entry(fs_id).or_default();
                         for l in &m.plocks {
                             if accept.contains_ino(l.ino) {
-                                t.apply(node, l);
+                                self.ts.plock_apply(fs_id, node, l);
                             }
                         }
                     }
@@ -2526,4 +2506,446 @@ impl Services {
             }
         }
     }
+
+    // ---- Phase 2: per-shard token server & lockless fast-path bridges ----
+
+    pub fn take_tok_shard(&mut self, idx: usize) -> Option<Box<TokShard>> {
+        self.ts.take_shard(idx)
+    }
+
+    pub fn put_tok_shard(&mut self, idx: usize, shard: Box<TokShard>) {
+        self.ts.put_shard(idx, shard);
+    }
+
+    pub fn detach_conn_ciphers(&mut self, conn: ConnId) -> Option<(ConnTxCipher, ConnRxCipher)> {
+        self.node.detach_conn_ciphers(conn)
+    }
+
+    pub fn dispatch_verified(
+        &mut self,
+        conn: ConnId,
+        h: tess_proto::frame::RpcHeader,
+        body: &[u8],
+        bulk: &[u8],
+        now_ns: u64,
+    ) {
+        self.now_ns = now_ns;
+        self.node.dispatch_verified(conn, h, body, bulk, now_ns);
+    }
+
+    pub fn touch_conn(&mut self, conn: ConnId, last_recv_ns: u64, seen_epoch: u64) {
+        self.node.touch_conn(conn, last_recv_ns, seen_epoch);
+    }
+
+    pub fn peer_conns_snapshot(&self) -> crate::net::PeerConnsSnap {
+        self.node.peer_conns_snapshot()
+    }
+}
+
+/// Fast-path classification of a verified `Svc::Tok` request: returns the
+/// single shard index (`0..64` partition or `64` FSM) when every key in the
+/// request belongs to that shard and can execute under its per-shard mutex
+/// without taking `tm.lock` (§9.7, §11.10).
+pub fn classify_tok_fast(op: u16, body: &[u8]) -> Option<usize> {
+    let op_enum = Op::from_code(tess_proto::frame::Svc::Tok, op).ok()?;
+    match op_enum {
+        Op::TokAcquire => {
+            let (Body::TokAcquire(a), rest) =
+                Body::decode_for(Op::TokAcquire, Kind::Request, TessErr::Ok, body).ok()?
+            else {
+                return None;
+            };
+            let exts = catalog::parse_exts(rest).ok()?;
+            catalog::ext_fs_id(&exts)?;
+            let first = a.keys.first()?;
+            let sid = shard_of_key(&first.key);
+            if a.keys.iter().all(|k| shard_of_key(&k.key) == sid) {
+                Some(sid)
+            } else {
+                None
+            }
+        }
+        Op::TokRelinquish => {
+            let (Body::TokRelinquish(r), rest) =
+                Body::decode_for(Op::TokRelinquish, Kind::Request, TessErr::Ok, body).ok()?
+            else {
+                return None;
+            };
+            let exts = catalog::parse_exts(rest).ok()?;
+            catalog::ext_fs_id(&exts)?;
+            let first = r.keys.first()?;
+            let sid = shard_of_key(&first.0);
+            if r.keys.iter().all(|(k, _, _)| shard_of_key(k) == sid) {
+                Some(sid)
+            } else {
+                None
+            }
+        }
+        Op::Plock => {
+            let (Body::Plock(q), rest) =
+                Body::decode_for(Op::Plock, Kind::Request, TessErr::Ok, body).ok()?
+            else {
+                return None;
+            };
+            let exts = catalog::parse_exts(rest).ok()?;
+            catalog::ext_fs_id(&exts)?;
+            Some(shard_of_key(&TokenKey::Flock { ino: q.lock.ino }))
+        }
+        _ => None,
+    }
+}
+
+/// Execute a single-shard `TokAcquire`, `TokRelinquish` or `Plock` request
+/// directly on `shard` under its per-shard mutex (zero `tm.lock`, §9.7).
+/// Returns `(status, reply_body_bytes)` ready to be framed and sealed on the
+/// connection's `ConnTxCipher`.
+pub fn handle_tok_shard_fast(
+    shard: &mut TokShard,
+    op: u16,
+    from: NodeId,
+    epoch: u64,
+    body: &[u8],
+) -> (TessErr, Vec<u8>) {
+    let err_body = || {
+        Body::Error(tess_proto::types::ErrInfo {
+            hint_node: 0,
+            hint_epochs: Epochs {
+                mem: epoch,
+                role: 0,
+            },
+        })
+        .encode()
+        .unwrap_or_default()
+    };
+    let Ok(op_enum) = Op::from_code(tess_proto::frame::Svc::Tok, op) else {
+        return (TessErr::Proto, err_body());
+    };
+    let Ok((decoded, rest)) = Body::decode_for(op_enum, Kind::Request, TessErr::Ok, body) else {
+        return (TessErr::Proto, err_body());
+    };
+    let Ok(exts) = catalog::parse_exts(rest) else {
+        return (TessErr::Proto, err_body());
+    };
+    let Some(fs) = catalog::ext_fs_id(&exts) else {
+        return (TessErr::Proto, err_body());
+    };
+    let repliers = catalog::ext_repliers(&exts);
+    match decoded {
+        Body::TokAcquire(a) => {
+            if !shard.is_served(&fs) {
+                return (TessErr::StaleEpoch, err_body());
+            }
+            let g = shard.acquire_from(fs, from, &a, repliers.as_deref());
+            match Body::TokAcquireReply(g).encode() {
+                Ok(b) => (TessErr::Ok, b),
+                Err(_) => (TessErr::Proto, err_body()),
+            }
+        }
+        Body::TokRelinquish(x) => {
+            if !shard.is_served(&fs) {
+                return (TessErr::StaleEpoch, err_body());
+            }
+            shard.relinquish(fs, from, &x);
+            match Body::TokRelinquishReply(Empty {}).encode() {
+                Ok(b) => (TessErr::Ok, b),
+                Err(_) => (TessErr::Proto, err_body()),
+            }
+        }
+        Body::Plock(q) => {
+            if !shard.is_served(&fs) {
+                return (TessErr::StaleEpoch, err_body());
+            }
+            if shard.is_recovering(&fs, from) {
+                return (TessErr::Recovering, err_body());
+            }
+            let t = shard.plock_table(fs);
+            let conflict = if q.op == plock::TEST {
+                t.test(from, &q.lock)
+            } else {
+                t.set(from, &q.lock).err()
+            };
+            match Body::PlockReply(PlockReply {
+                conflict: conflict.into_iter().collect(),
+            })
+            .encode()
+            {
+                Ok(b) => (TessErr::Ok, b),
+                Err(_) => (TessErr::Proto, err_body()),
+            }
+        }
+        _ => (TessErr::Proto, err_body()),
+    }
+}
+
+/// Decoded fast-path NSD request (for lockless server dispatch, §13.5).
+#[derive(Debug, Clone, Copy)]
+pub struct FastNsdReq {
+    pub op: ServeOp,
+    pub nsd_id: [u8; 16],
+    pub off: u64,
+    pub size: u64,
+    pub data_crc: u32,
+}
+
+/// Decode a verified `Svc::Nsd` request body outside `tm.lock`.
+pub fn decode_nsd_fast_req(op: u16, body: &[u8], bulk_len: u32) -> Result<FastNsdReq, TessErr> {
+    let op_enum = Op::from_code(tess_proto::frame::Svc::Nsd, op).map_err(|_| TessErr::Proto)?;
+    let (decoded, rest) =
+        Body::decode_for(op_enum, Kind::Request, TessErr::Ok, body).map_err(|_| TessErr::Proto)?;
+    let _exts = catalog::parse_exts(rest).map_err(|_| TessErr::Proto)?;
+    match decoded {
+        Body::NsdRead(m) => {
+            let len = u64::from(m.nsect) * SECTOR;
+            let off = m.sector.checked_mul(SECTOR).ok_or(TessErr::Proto)?;
+            Ok(FastNsdReq {
+                op: ServeOp::Read,
+                nsd_id: m.nsd_id,
+                off,
+                size: len,
+                data_crc: 0,
+            })
+        }
+        Body::NsdWrite(m) => {
+            let len = u64::from(m.nsect) * SECTOR;
+            if u64::from(bulk_len) != len || m.data != DataLoc::Tcp {
+                return Err(TessErr::Proto);
+            }
+            let off = m.sector.checked_mul(SECTOR).ok_or(TessErr::Proto)?;
+            Ok(FastNsdReq {
+                op: ServeOp::Write,
+                nsd_id: m.nsd_id,
+                off,
+                size: len,
+                data_crc: m.data_crc,
+            })
+        }
+        Body::NsdFlush(m) => Ok(FastNsdReq {
+            op: ServeOp::Flush,
+            nsd_id: m.nsd_id,
+            off: 0,
+            size: 0,
+            data_crc: 0,
+        }),
+        Body::NsdInfo(m) => Ok(FastNsdReq {
+            op: ServeOp::Info,
+            nsd_id: m.nsd_id,
+            off: 0,
+            size: 0,
+            data_crc: 0,
+        }),
+        _ => Err(TessErr::Proto),
+    }
+}
+
+/// Decode a verified `Svc::Nsd` reply outside `tm.lock`, returning `(status, size)`.
+pub fn decode_nsd_fast_reply(
+    op: u16,
+    status: TessErr,
+    body: &[u8],
+    bulk_len: u32,
+) -> (TessErr, u64) {
+    if status != TessErr::Ok {
+        return (status, 0);
+    }
+    let Ok(op_enum) = Op::from_code(tess_proto::frame::Svc::Nsd, op) else {
+        return (TessErr::Proto, 0);
+    };
+    let Ok((decoded, _)) = Body::decode_for(op_enum, Kind::Reply, TessErr::Ok, body) else {
+        return (TessErr::Proto, 0);
+    };
+    match decoded {
+        Body::NsdReadReply(m) => {
+            if m.len == bulk_len {
+                (TessErr::Ok, u64::from(m.len))
+            } else {
+                (TessErr::Proto, 0)
+            }
+        }
+        Body::NsdWriteReply(m) => (TessErr::Ok, u64::from(m.nsect) * SECTOR),
+        Body::NsdFlushReply(_) => (TessErr::Ok, 0),
+        Body::NsdInfoReply(m) => (TessErr::Ok, m.size),
+        _ => (TessErr::Proto, 0),
+    }
+}
+
+/// Decide whether an incoming verified header+body on [`ConnRxCipher`] is a
+/// direct-bulk `NsdReadReply` (for a fast-path `xid`) or `NsdWrite` request.
+pub fn decide_direct_fast(
+    peer: NodeId,
+    hdr: &tess_proto::frame::RpcHeader,
+    body: &[u8],
+    epoch: u64,
+    fast_xid_bit: u64,
+) -> DirectDecision {
+    let tail_len = tess_proto::frame::trailer_len(hdr.flags) as u32;
+    match (hdr.kind, hdr.service, hdr.op) {
+        (Kind::Reply, tess_proto::frame::Svc::Nsd, 1)
+            if hdr.status == TessErr::Ok && (hdr.xid & fast_xid_bit) != 0 =>
+        {
+            let (decoded, rest) =
+                match Body::decode_for(Op::NsdRead, Kind::Reply, TessErr::Ok, body) {
+                    Ok(x) => x,
+                    Err(e) => return DirectDecision::ProtoError(e),
+                };
+            if let Err(e) = catalog::parse_exts(rest) {
+                return DirectDecision::ProtoError(e);
+            }
+            let Body::NsdReadReply(m) = decoded else {
+                return DirectDecision::ProtoError(tess_proto::wire::WireError::UnknownOp);
+            };
+            if m.len != hdr.bulk_len {
+                return DirectDecision::ProtoError(tess_proto::wire::WireError::Invalid);
+            }
+            DirectDecision::Direct(
+                RxDirect {
+                    kind: RxBulkKind::Call {
+                        cookie: hdr.xid & !fast_xid_bit,
+                    },
+                    bulk_len: hdr.bulk_len,
+                    tail_len,
+                },
+                RxBulkState::ReadReply {
+                    xid: hdr.xid,
+                    peer,
+                    expected_crc: m.crc32c,
+                },
+            )
+        }
+        (Kind::Request, tess_proto::frame::Svc::Nsd, 2) if hdr.mem_epoch >= epoch => {
+            let parsed = Body::decode_for(Op::NsdWrite, Kind::Request, TessErr::Ok, body).and_then(
+                |(b, rest)| {
+                    catalog::parse_exts(rest)?;
+                    Ok(b)
+                },
+            );
+            match parsed {
+                Ok(Body::NsdWrite(m)) => {
+                    let valid_proto = u64::from(m.nsect) * SECTOR == u64::from(hdr.bulk_len)
+                        && m.data == DataLoc::Tcp;
+                    let kind = if valid_proto {
+                        RxBulkKind::Serve
+                    } else {
+                        RxBulkKind::Call { cookie: 0 }
+                    };
+                    DirectDecision::Direct(
+                        RxDirect {
+                            kind,
+                            bulk_len: hdr.bulk_len,
+                            tail_len,
+                        },
+                        RxBulkState::WriteReq {
+                            from: peer,
+                            xid: hdr.xid,
+                            nsd_id: m.nsd_id,
+                            sector: m.sector,
+                            nsect: m.nsect,
+                            expected_crc: m.data_crc,
+                            valid_proto,
+                        },
+                    )
+                }
+                _ => DirectDecision::Direct(
+                    RxDirect {
+                        kind: RxBulkKind::Call { cookie: 0 },
+                        bulk_len: hdr.bulk_len,
+                        tail_len,
+                    },
+                    RxBulkState::WriteReq {
+                        from: peer,
+                        xid: hdr.xid,
+                        nsd_id: [0; 16],
+                        sector: 0,
+                        nsect: 0,
+                        expected_crc: 0,
+                        valid_proto: false,
+                    },
+                ),
+            }
+        }
+        _ => DirectDecision::NotDirect,
+    }
+}
+
+/// Encode an NSD request body for fast-path lockless client sends (§13.5).
+pub fn encode_nsd_fast_req(
+    op: ServeOp,
+    nsd_id: [u8; 16],
+    off: u64,
+    len: u32,
+    crc: u32,
+) -> Result<(u16, Vec<u8>), TessErr> {
+    if !off.is_multiple_of(SECTOR) || !u64::from(len).is_multiple_of(SECTOR) {
+        return Err(TessErr::Proto);
+    }
+    let sector = off / SECTOR;
+    let nsect = len / SECTOR as u32;
+    let body = match op {
+        ServeOp::Read => Body::NsdRead(NsdRead {
+            nsd_id,
+            sector,
+            nsect,
+            class: IoClass::Meta,
+            data: DataLoc::Tcp,
+        }),
+        ServeOp::Write => Body::NsdWrite(NsdWrite {
+            nsd_id,
+            sector,
+            nsect,
+            data_crc: crc,
+            flags: 0,
+            class: IoClass::Meta,
+            data: DataLoc::Tcp,
+        }),
+        ServeOp::Flush => Body::NsdFlush(NsdFlush { nsd_id }),
+        ServeOp::Info => Body::NsdInfo(NsdInfo { nsd_id }),
+    };
+    let (_, code) = body.op_kind().ok_or(TessErr::Proto)?.0.code();
+    let bytes = body.encode().map_err(|_| TessErr::Proto)?;
+    Ok((code, bytes))
+}
+
+/// Encode an NSD reply body for fast-path lockless server replies (§13.5).
+pub fn encode_nsd_fast_reply(
+    op: ServeOp,
+    status: TessErr,
+    epoch: u64,
+    len: u32,
+    size: u64,
+    crc: u32,
+) -> Result<(u16, Vec<u8>), TessErr> {
+    let op_enum = match op {
+        ServeOp::Read => Op::NsdRead,
+        ServeOp::Write => Op::NsdWrite,
+        ServeOp::Flush => Op::NsdFlush,
+        ServeOp::Info => Op::NsdInfo,
+    };
+    let (_, code) = op_enum.code();
+    if status != TessErr::Ok {
+        let eb = Body::Error(tess_proto::types::ErrInfo {
+            hint_node: 0,
+            hint_epochs: Epochs {
+                mem: epoch,
+                role: 0,
+            },
+        })
+        .encode()
+        .map_err(|_| TessErr::Proto)?;
+        return Ok((code, eb));
+    }
+    let body = match op {
+        ServeOp::Read => Body::NsdReadReply(NsdReadReply { len, crc32c: crc }),
+        ServeOp::Write => Body::NsdWriteReply(NsdWriteReply {
+            nsect: (len as u64 / SECTOR) as u32,
+        }),
+        ServeOp::Flush => Body::NsdFlushReply(Empty {}),
+        ServeOp::Info => Body::NsdInfoReply(NsdInfoReply {
+            size,
+            sector_size: SECTOR as u32,
+            wcache: true,
+            pi: false,
+            state: 0,
+        }),
+    };
+    let bytes = body.encode().map_err(|_| TessErr::Proto)?;
+    Ok((code, bytes))
 }

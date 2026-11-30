@@ -89,11 +89,12 @@ static int tess_set_membership(struct sk_buff *skb, struct genl_info *info)
 
 	if (!a)
 		return -EINVAL;
-	mutex_lock(&tm.lock);
+	tess_ctl_lock();
 	err = tess_node_set_membership(tm.node, nla_data(a), nla_len(a),
 				       ktime_get_ns());
 	tess_run_actions();
-	mutex_unlock(&tm.lock);
+	tess_view_refresh();
+	tess_ctl_unlock();
 	return err;
 }
 
@@ -107,7 +108,7 @@ static int tess_mount_prepare(struct sk_buff *skb, struct genl_info *info)
 
 	if (!a)
 		return -EINVAL;
-	mutex_lock(&tm.lock);
+	tess_ctl_lock();
 	spin_lock(&tm.failing_lock);
 	for (i = 0; i < TESS_FAILING_MAX; i++)
 		was_down[i] = tm.failing_at[i] &&
@@ -129,7 +130,7 @@ static int tess_mount_prepare(struct sk_buff *skb, struct genl_info *info)
 				tm.failing_at[i] = 0;
 		spin_unlock(&tm.failing_lock);
 	}
-	mutex_unlock(&tm.lock);
+	tess_ctl_unlock();
 	if (!err)
 		tess_prepare_changed(nla_data(a), nla_len(a));
 	return err;
@@ -142,9 +143,10 @@ static int tess_set_nsds(struct sk_buff *skb, struct genl_info *info)
 
 	if (!a)
 		return -EINVAL;
-	mutex_lock(&tm.lock);
+	tess_ctl_lock();
 	err = tess_node_set_nsds(tm.node, nla_data(a), nla_len(a));
-	mutex_unlock(&tm.lock);
+	tess_view_refresh();
+	tess_ctl_unlock();
 	return err ? err : tess_served_reopen();
 }
 
@@ -620,7 +622,7 @@ static int tess_fsck_cmd(struct sk_buff *skb, struct genl_info *info)
 	s = kzalloc(sizeof(*s), GFP_KERNEL);
 	if (!s)
 		return -ENOMEM;
-	mutex_init(&s->lock);
+	tess_sb_init_temp_locks(s);
 	mutex_init(&s->open_lock);
 	s->open_lock_init = true;
 	INIT_LIST_HEAD(&s->list);
@@ -962,12 +964,15 @@ static int tess_iscan_cmd(struct sk_buff *skb, struct genl_info *info)
 		cond_resched();
 	}
 	tess_lock(s);
-	mutex_lock(&tm.lock);
+	tess_ctl_lock();
+	tess_tok_all_lock(s);
 	tess_fs_iscan_shed(s->fs, tm.node, it, !atomic_read(&s->tok_inflight));
+	tess_tok_all_unlock(s);
 	tess_unlock(s);
 	atomic_long_inc(&s->rec_all);
+	atomic_long_inc(&s->obj_all);
 	tess_run_actions();
-	mutex_unlock(&tm.lock);
+	tess_ctl_unlock();
 	n = tess_iscan_finish(it, buf, TESS_STATUS_MAX);
 	it = NULL;
 	if (n < 0) {
@@ -988,13 +993,16 @@ static int tess_iscan_cmd(struct sk_buff *skb, struct genl_info *info)
 put:
 	if (it) {
 		tess_lock(s);
-		mutex_lock(&tm.lock);
+		tess_ctl_lock();
+		tess_tok_all_lock(s);
 		tess_fs_iscan_shed(s->fs, tm.node, it,
 				   !atomic_read(&s->tok_inflight));
+		tess_tok_all_unlock(s);
 		tess_unlock(s);
 		atomic_long_inc(&s->rec_all);
+		atomic_long_inc(&s->obj_all);
 		tess_run_actions();
-		mutex_unlock(&tm.lock);
+		tess_ctl_unlock();
 		tess_iscan_free(it);
 	}
 	kvfree(buf);
@@ -1063,12 +1071,12 @@ static int tess_dscan_cmd(struct sk_buff *skb, struct genl_info *info)
 		cond_resched();
 	}
 	tess_lock(s);
-	mutex_lock(&tm.lock);
+	tess_ctl_lock();
 	tess_fs_dscan_shed(s->fs, tm.node, it, !atomic_read(&s->tok_inflight));
 	tess_unlock(s);
 	atomic_long_inc(&s->rec_all);
 	tess_run_actions();
-	mutex_unlock(&tm.lock);
+	tess_ctl_unlock();
 	n = tess_dscan_finish(it, buf, TESS_STATUS_MAX);
 	it = NULL;
 	if (n < 0) {
@@ -1089,13 +1097,13 @@ static int tess_dscan_cmd(struct sk_buff *skb, struct genl_info *info)
 put:
 	if (it && s) {
 		tess_lock(s);
-		mutex_lock(&tm.lock);
+		tess_ctl_lock();
 		tess_fs_dscan_shed(s->fs, tm.node, it,
 				   !atomic_read(&s->tok_inflight));
 		tess_unlock(s);
 		atomic_long_inc(&s->rec_all);
 		tess_run_actions();
-		mutex_unlock(&tm.lock);
+		tess_ctl_unlock();
 	}
 	tess_dscan_free(it);
 	kvfree(buf);
@@ -1181,7 +1189,7 @@ static int tess_add_disk_cmd(struct sk_buff *skb, struct genl_info *info)
 	s = kzalloc(sizeof(*s), GFP_KERNEL);
 	if (!s)
 		return -ENOMEM;
-	mutex_init(&s->lock);
+	tess_sb_init_temp_locks(s);
 	mutex_init(&s->open_lock);
 	s->open_lock_init = true;
 	INIT_LIST_HEAD(&s->list);
@@ -1264,7 +1272,7 @@ static int tess_add_slots_cmd(struct sk_buff *skb, struct genl_info *info)
 	s = kzalloc(sizeof(*s), GFP_KERNEL);
 	if (!s)
 		return -ENOMEM;
-	mutex_init(&s->lock);
+	tess_sb_init_temp_locks(s);
 	mutex_init(&s->open_lock);
 	s->open_lock_init = true;
 	INIT_LIST_HEAD(&s->list);
@@ -1352,7 +1360,7 @@ static int tess_set_max_inodes_cmd(struct sk_buff *skb, struct genl_info *info)
 	s = kzalloc(sizeof(*s), GFP_KERNEL);
 	if (!s)
 		return -ENOMEM;
-	mutex_init(&s->lock);
+	tess_sb_init_temp_locks(s);
 	mutex_init(&s->open_lock);
 	s->open_lock_init = true;
 	INIT_LIST_HEAD(&s->list);
@@ -1410,7 +1418,7 @@ static int tess_mkfs(struct sk_buff *skb, struct genl_info *info)
 	s = kzalloc(sizeof(*s), GFP_KERNEL);
 	if (!s)
 		return -ENOMEM;
-	mutex_init(&s->lock);
+	tess_sb_init_temp_locks(s);
 	mutex_init(&s->open_lock);
 	s->open_lock_init = true;
 	s->fs = tess_fs_open_mkfs(nla_data(a), nla_len(a));
@@ -1443,9 +1451,9 @@ static int tess_stats_get(struct sk_buff *skb, struct genl_info *info)
 	buf = kvmalloc(TESS_STATUS_MAX, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
-	mutex_lock(&tm.lock);
+	tess_ctl_lock();
 	n = tess_node_status(tm.node, buf, TESS_STATUS_MAX);
-	mutex_unlock(&tm.lock);
+	tess_ctl_unlock();
 	if (n < 0) {
 		err = n;
 		goto out;
@@ -1513,7 +1521,9 @@ static int tess_metrics_cmd(struct sk_buff *skb, struct genl_info *info)
 		 */
 		if (!tess_trylock(s))
 			continue;
+		tess_tok_all_lock(s);
 		tess_metrics_add(m, s->fs, &c);
+		tess_tok_all_unlock(s);
 		tess_unlock(s);
 	}
 	mutex_unlock(&tm.mounts_lock);

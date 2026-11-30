@@ -20,6 +20,7 @@
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/net.h>
+#include <linux/percpu-rwsem.h>
 #include <linux/rcupdate.h>
 #include <linux/refcount.h>
 #include <linux/rwsem.h>
@@ -38,21 +39,78 @@
 /* A failing report is kept this long (tesserad reads it every second). */
 #define TESS_FAILING_MS 10000
 
+/* Sharded hash tables for pending RPC calls and active TCP connections (§11.10). */
+#define TESS_CALL_BITS 6
+#define TESS_CALL_BUCKETS (1U << TESS_CALL_BITS)
+#define TESS_CONN_BITS 6
+#define TESS_CONN_BUCKETS (1U << TESS_CONN_BITS)
+#define TESS_FAST_XID_BIT (1ULL << 62)
+#define TESS_NET_VIEW_MAX_PEERS 128
+#define TESS_NET_VIEW_MAX_NSDS 128
+
+struct tess_peer_entry {
+	u32 node;
+	u32 n_aux;
+	u64 primary;
+	u64 aux[16];
+	atomic_t rr;
+};
+
+struct tess_served_entry {
+	u8 nsd_id[16];
+	u32 idx;
+};
+
+/* RCU-published read-only cluster/NSD snapshot for the lockless data plane. */
+struct tess_net_view {
+	struct rcu_head rcu;
+	u64 epoch;
+	u32 local;
+	u32 n_peers;
+	u32 n_served;
+	struct tess_peer_entry peers[TESS_NET_VIEW_MAX_PEERS];
+	struct tess_served_entry served[TESS_NET_VIEW_MAX_NSDS];
+};
+
+struct tess_call_bucket {
+	spinlock_t lock;
+	struct hlist_head head;
+};
+
+/* Stack-local zero-copy bulk context handed to tess_run_actions_ctx(). */
+struct tess_action_ctx {
+	void *serve_tx_buf;
+	size_t serve_tx_cap;
+	struct tess_call *write_tx_call;
+	void *rx_serve_buf;
+	size_t rx_serve_cap;
+};
+
 struct tess_module {
 	struct mutex lock;
 	struct tess_node *node;
+	/* 65 independent token server shards (64 HRW partitions + 1 FSM, §9.7):
+	 * fast-path acquires/relinquishes/plocks take percpu_down_read(&tok_ctl_sem)
+	 * plus tok_lock[shard] without touching tm.lock. */
+	struct percpu_rw_semaphore tok_ctl_sem;
+	struct mutex tok_lock[TESS_TOK_SHARDS];
+	struct tess_tok_shard *tok_shards[TESS_TOK_SHARDS];
+	bool tok_shards_detached;
+	struct tess_net_view __rcu *view;
+	atomic64_t seen_epoch;
 	/* A Rust panic poisoned the module (§15.6): no Rust code runs,
 	 * no I/O is issued, tesserad has the node declared failed. */
 	bool poisoned;
 	struct workqueue_struct *wq;
 	struct delayed_work tick;
-	struct list_head conns;		/* struct tess_conn, under lock */
+	spinlock_t conns_lock;
+	struct hlist_head conns_ht[TESS_CONN_BUCKETS]; /* RCU-protected */
 	struct socket *listener;	/* under lock */
 	u16 listen_port;
 	u32 listen_ip;	/* as tess_node_listen_ip */
 	struct work_struct accept_work;
 	bool stopping;
-	struct list_head calls;		/* struct tess_call, under lock */
+	struct tess_call_bucket calls_ht[TESS_CALL_BUCKETS];
 	atomic64_t next_cookie;
 	struct workqueue_struct *svc_wq;	/* revokes, NSD flush and info */
 	/* NSD reads and writes served (§13.5): small and large apart. */
@@ -66,12 +124,6 @@ struct tess_module {
 	struct workqueue_struct *wb_wq;		/* parallel writeback */
 	struct workqueue_struct *copy_wq;	/* a write's other copies */
 	struct workqueue_struct *job_wq;	/* files a job moves at once */
-	/* Zero-copy bulk buffers handed across tess_run_actions() under lock. */
-	void *serve_tx_buf;
-	size_t serve_tx_cap;
-	struct tess_call *write_tx_call;
-	void *rx_serve_buf;
-	size_t rx_serve_cap;
 	struct rw_semaphore served_sem;	/* served, n_served */
 	struct file **served;		/* disks served to peers */
 	u32 n_served;
@@ -107,9 +159,10 @@ struct tess_brange {
 #define TESS_BRANGE_FULL ((struct tess_brange){ 0, U64_MAX })
 
 struct tess_call {
-	struct list_head list;		/* tm.calls, under tm.lock */
+	struct hlist_node hnode;	/* tm.calls_ht[h], under bucket lock */
 	u64 cookie;
-	atomic_t refs;			/* 1 (tm.calls) + borrowed TX/RX */
+	u64 fast_conn;			/* fast-path NSD connection id, or 0 */
+	atomic_t refs;			/* 1 (calls_ht) + borrowed TX/RX */
 	struct completion done;
 	void (*end)(struct tess_call *c);
 	void *priv;
@@ -156,7 +209,15 @@ static inline void tess_revoke_at(struct tess_revoke_req *q, const char *phase)
 extern struct tess_module tm;
 
 /* main.c */
-void tess_run_actions(void);	/* caller holds tm.lock */
+extern ulong tess_trace_tok_ino;
+void tess_ctl_lock(void);
+void tess_ctl_unlock(void);
+void tess_view_refresh(void);		/* caller holds tm.lock */
+void tess_run_actions_ctx(struct tess_action_ctx *ctx);	/* caller holds tm.lock */
+static inline void tess_run_actions(void)
+{
+	tess_run_actions_ctx(NULL);
+}
 
 /* net/tcp.c */
 void tess_tcp_init(void);
@@ -172,6 +233,13 @@ int tess_tcp_send_split(u64 id, const u8 *head, size_t head_len,
 			const void *bulk, size_t bulk_len, size_t bulk_cap,
 			struct tess_call *wcall, const u8 *tail,
 			size_t tail_len);
+int tess_tcp_send_fast_nsd_req(u64 conn_id, u64 xid, u64 epoch, u32 op,
+			       const u8 nsd_id[16], u64 off,
+			       struct tess_call *c, u32 len, u32 crc);
+int tess_tcp_send_fast_nsd_reply(u64 conn_id, u64 xid, u64 epoch, u32 op,
+				 int status, void *buf, u32 len, u64 size,
+				 u32 crc);
+void tess_tcp_sync_liveness(void);	/* caller holds tm.lock */
 void tess_tcp_cancel_call(struct tess_call *c);	/* caller holds tm.lock */
 void tess_tcp_close(u64 id);
 void tess_tcp_close_all(void);	/* caller holds tm.lock */
@@ -184,9 +252,17 @@ void tess_expel(void);
 
 /* net/call.c */
 void tess_call_put(struct tess_call *c);
-struct tess_call *tess_call_rx_get(u64 cookie, size_t len); /* under tm.lock */
+struct tess_call *tess_call_rx_get(u64 cookie, size_t len,
+				   struct tess_call **slot);
 void tess_call_done(const struct tess_action *a);	/* under tm.lock */
-void tess_queue_serve(const struct tess_action *a);	/* under tm.lock */
+void tess_call_complete_fast(u64 cookie, int status, u64 size, u8 *data,
+			     size_t data_len, size_t data_cap);
+void tess_call_fail_conn(u64 conn_id);
+void tess_queue_serve(const struct tess_action *a,
+		      struct tess_action_ctx *ctx);	/* under tm.lock */
+void tess_queue_serve_fast(u32 from, u64 xid, u64 reply_conn, u32 op,
+			   u32 nsd_idx, u64 off, u64 size, u8 *data,
+			   size_t len, size_t cap);
 void tess_queue_revoke(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_dirop(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_recover(const struct tess_action *a);	/* under tm.lock */
@@ -346,14 +422,35 @@ struct tess_sb {
 	/* Free bytes at `free_at` (jiffies), for tess_write_space. */
 	atomic64_t free_est;
 	unsigned long free_at;
-	struct mutex lock;
-	unsigned int nofs;		/* memalloc_nofs_save() cookie, under lock */
-	/* Who holds `lock` and since when (jiffies): a revoke kept waiting
-	 * for it shows the holder's stack (tess_lock_report). */
+	/* Mount-wide structural barrier (§11.2): normal ops take read (per-CPU
+	 * fast path), structural barrier ops (add-disk, remount, withdraw,
+	 * expel, shutdown) take write. */
+	struct percpu_rw_semaphore barrier_rwsem;
+	/* Metadata core rwsem (§11.2): shared read (`tess_rd_lock`) for pure
+	 * `&Fs` cache-hit fast paths; exclusive write (`tess_lock`) for cache
+	 * mutations, allocations, and I/O drains. */
+	struct rw_semaphore meta_rwsem;
+	unsigned int nofs;		/* memalloc_nofs_save() cookie, under write */
+	/* Who holds `meta_rwsem` for write and since when (jiffies). */
 	pid_t lock_pid;
 	unsigned long lock_at;
+	/* 64-bucket sharded local token table (§11.2): single-key ops take
+	 * percpu_down_read(&tok_rwsem) + tok_lock[b]; rare multi-bucket ops
+	 * (TokReport, release_all, dump, prefetch, shed, expel, withdraw)
+	 * take percpu_down_write(&tok_rwsem) and temporarily re-attach. */
+	struct percpu_rw_semaphore tok_rwsem;
+	bool percpu_locks_init;
+	bool tok_detached;
+	struct mutex tok_lock[TESS_LOCAL_TOK_BUCKETS];
+	struct tess_tok_bucket *tok_buckets[TESS_LOCAL_TOK_BUCKETS];
+	/* Group Commit coordinator (§8.1): batches concurrent durability
+	 * waiters into a single journal commit group. */
+	struct mutex jnl_lock;
+	atomic64_t jnl_seq;
+	atomic64_t jnl_committed;
+	wait_queue_head_t jnl_wq;
 	/* The running operations' token sets (struct tess_tokset), under
-	 * `lock`: a revoke kept waiting for pins shows their holders. */
+	 * `meta_rwsem` write: a revoke kept waiting for pins shows holders. */
 	struct list_head toksets;
 	struct tess_fs *fs;
 	struct super_block *sb;
@@ -366,6 +463,7 @@ struct tess_sb {
 	bool adding;			/* tess fs add-disk on this mount */
 	char *name;			/* file system name (mount source) */
 	u64 block_size;
+	u32 rec_per_unit;		/* sub_size / inode_size, constant */
 	struct delayed_work sync_work;
 	/* A commit started early, dirty metadata half way to the journal's
 	 * limit (tess_unlock, tess_commit_work). */
@@ -389,20 +487,21 @@ struct tess_sb {
 	struct list_head list;		/* tm.mounts */
 	atomic_t refs;			/* revoke handlers using it */
 	wait_queue_head_t refs_wq;
-	/* Token events (a pin dropped, a revoke ended), counted; waiters for
-	 * a revoking token or for pins to go sleep on `tok_wq` (tok_wait). */
-	atomic_long_t tok_ev;
-	wait_queue_head_t tok_wq;
+	/* Token events per local token bucket (pin dropped, revoke ended). */
+	atomic_long_t tok_ev[TESS_LOCAL_TOK_BUCKETS];
+	wait_queue_head_t tok_wq[TESS_LOCAL_TOK_BUCKETS];
 	/* Bumped whenever the metadata token is lost: cached dentries and
 	 * attributes from before are revalidated (d_time holds the value). */
 	atomic_long_t meta_gen;
-	/* statCache generations (§11.2): rec_all grows when bulk InodeRec
-	 * tokens are shed; rec_bucket[unit] and range_bucket[ino] grow when
-	 * an InodeRec unit or full-file Range token leaves >= RO. */
+	/* statCache & extCache generations (§11.2): rec_all/obj_all grow when
+	 * bulk tokens are shed; per-bucket counters grow when an InodeRec,
+	 * InodeObj, or Range token leaves >= RO. */
 #define TESS_STAT_BUCKETS 256
 	atomic_long_t rec_all;
 	atomic_long_t rec_bucket[TESS_STAT_BUCKETS];
 	atomic_long_t range_bucket[TESS_STAT_BUCKETS];
+	atomic_long_t obj_all;
+	atomic_long_t obj_bucket[TESS_STAT_BUCKETS];
 	/* The node was expelled: every operation fails with -EIO. */
 	bool expelled;
 	/* Withdrawn after a metadata I/O error (§15.5): tokens forgotten,
@@ -471,13 +570,15 @@ struct tess_sb {
 	struct work_struct shed_work;
 	/* Inodes open here whose Open token another node asked for in XW
 	 * (to free it, unlinked there): their last close here looks at the
-	 * link count again (tess_file_release). Under the mount lock. */
+	 * link count again (tess_file_release). */
 	struct xarray open_wanted;
 	/* Inodes holding a cached Open(RO) pin on this mount, indexed by
-	 * i_ino under the mount lock so revokes find I_FREEING inodes too. */
+	 * i_ino under open_cached_lock (nests outside ti->open_lock). */
+	spinlock_t open_cached_lock;
 	DECLARE_HASHTABLE(open_cached, 8);
 	/* Inodes holding a cached full-file Range(RO) [0, U64_MAX) pin for
-	 * lockless buffered reads (§11.2), indexed by i_ino under mount lock. */
+	 * lockless buffered reads (§11.2), indexed by i_ino under range_ro_lock. */
+	spinlock_t range_ro_lock;
 	DECLARE_HASHTABLE(range_ro_cached, 8);
 	wait_queue_head_t ro_read_wq;
 	/* Counters (§21.1, METRICS). */
@@ -511,6 +612,20 @@ struct tess_dircache {
 	loff_t eof_pos;		/* terminal ctx->pos at EOF */
 	u32 n_ents;
 	struct tess_dircache_ent ents[];	/* followed by packed char names[] */
+};
+
+/* Per-inode Extent Cache run (§11.2): maps contiguous logical blocks to
+ * contiguous physical disk locations, invalidated on InodeRec/InodeObj
+ * revoke or local block-map mutations. */
+#define TESS_EXT_CACHE_MAX 1024
+
+struct tess_ext_run {
+	u64 logical;			/* first logical block */
+	u32 count;			/* contiguous blocks (>= 1) */
+	u32 len;			/* byte length per block (bs if count > 1) */
+	u32 disk;			/* primary disk (0 = hole) */
+	u64 off;			/* primary byte offset of `logical` */
+	struct tess_copy alt[2];	/* mirror copies of `logical` */
 };
 
 /* In-core inode. */
@@ -587,6 +702,14 @@ struct tess_inode {
 	u64 sf_prev_ino;
 	u64 sf_cursor;
 	u32 sf_batches;
+	/* Per-inode Extent Cache (§11.2): maps logical blocks to disk locations
+	 * without taking s->meta_rwsem. Protected by ext_rwsem. */
+	struct rw_semaphore ext_rwsem;
+	struct tess_ext_run *exts;
+	u32 n_exts;
+	u32 cap_exts;
+	unsigned long ext_gen;
+	atomic_long_t local_ext_gen;
 };
 
 /* Minimum interval between FILE_HEAT updates per inode per node (§17.4). */
@@ -699,6 +822,33 @@ static inline void tess_range_gone_ino(struct tess_sb *s, u64 ino)
 	atomic_long_inc(&s->range_bucket[ino & (TESS_STAT_BUCKETS - 1)]);
 }
 
+static inline void tess_obj_gone_ino(struct tess_sb *s, u64 ino)
+{
+	atomic_long_inc(&s->obj_bucket[ino & (TESS_STAT_BUCKETS - 1)]);
+}
+
+static inline unsigned long tess_inode_ext_gen(struct inode *inode)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	struct tess_inode *ti = TESS_I(inode);
+	unsigned long g = tess_rec_base_gen(s, READ_ONCE(ti->rec_unit)) +
+			  atomic_long_read(&s->obj_all) +
+			  atomic_long_read(&s->obj_bucket[inode->i_ino & (TESS_STAT_BUCKETS - 1)]) +
+			  atomic_long_read(&ti->local_ext_gen);
+
+	return g ?: 1;
+}
+
+static inline void tess_extcache_invalidate(struct inode *inode)
+{
+	atomic_long_inc(&TESS_I(inode)->local_ext_gen);
+}
+
+void tess_extcache_free(struct inode *inode);
+bool tess_extcache_lookup(struct inode *inode, u64 blk, struct tess_loc *out);
+void tess_extcache_insert(struct inode *inode, u64 blk,
+			  const struct tess_loc *loc, unsigned long gen);
+
 static inline void tess_statcache_invalidate(struct inode *inode)
 {
 	atomic_long_inc(&TESS_I(inode)->local_attr_gen);
@@ -741,7 +891,7 @@ static inline void tess_range_ro_put(struct inode *inode)
 }
 
 void tess_range_ro_drop_inode(struct inode *inode);
-bool tess_range_ro_drop_ino_locked(struct tess_sb *s, u64 ino);
+void tess_range_ro_drop_ino(struct tess_sb *s, u64 ino);
 
 static inline bool tess_statcache_attr_valid(struct inode *inode)
 {
@@ -776,12 +926,57 @@ static inline bool tess_statcache_valid(struct inode *inode, u32 mask)
 	return true;
 }
 
+void tess_sb_init_temp_locks(struct tess_sb *s);
+int tess_sb_init_locks(struct tess_sb *s);
+void tess_sb_destroy_locks(struct tess_sb *s);
+void tess_tok_detach_all(struct tess_sb *s);
+void tess_tok_attach_all(struct tess_sb *s);
+void tess_tok_all_lock(struct tess_sb *s);
+void tess_tok_all_unlock(struct tess_sb *s);
 void tess_lock(struct tess_sb *s);
 bool tess_trylock(struct tess_sb *s);
 void tess_unlock(struct tess_sb *s);
+unsigned int tess_rd_lock(struct tess_sb *s);
+void tess_rd_unlock(struct tess_sb *s, unsigned int nofs);
+void tess_barrier_write_lock(struct tess_sb *s);
+void tess_barrier_write_unlock(struct tess_sb *s);
 void tess_lock_report(struct tess_sb *s, const char *why);
 void tess_lock_reporting(struct tess_sb *s, const char *why,
 			 unsigned long report_at);
+/* Sharded local token bucket ops (§11.2): never take s->meta_rwsem. */
+int tess_tok_pin_key(struct tess_sb *s, u32 kt, u64 ino, u32 mode, long *ev);
+int tess_tok_pin_range_key(struct tess_sb *s, u64 ino, u32 mode, u64 start,
+			   u64 end, long *ev);
+void tess_tok_unpin_key(struct tess_sb *s, u32 kt, u64 ino);
+void tess_tok_unpin_mode_key(struct tess_sb *s, u32 kt, u64 ino, u32 mode);
+void tess_tok_unpin_range_key(struct tess_sb *s, u64 ino, u32 mode, u64 start,
+			      u64 end);
+u32 tess_tok_mode_key(struct tess_sb *s, u32 kt, u64 ino);
+u32 tess_tok_pins_key(struct tess_sb *s, u32 kt, u64 ino);
+u32 tess_tok_xpins_key(struct tess_sb *s, u32 kt, u64 ino);
+void tess_tok_lower_key(struct tess_sb *s, u32 kt, u64 ino, u32 mode);
+void tess_tok_seq_key(struct tess_sb *s, u32 kt, u64 ino, u64 *seq);
+void tess_tok_answered_key(struct tess_sb *s, u32 kt, u64 ino, u64 ticket);
+u32 tess_tok_granted_key(struct tess_sb *s, u32 kt, u64 ino, u32 got, u64 seq,
+			 u64 now_ms);
+bool tess_tok_granted_range_key(struct tess_sb *s, u64 ino, u32 got, u64 start,
+				u64 end, u64 seq, u64 now_ms,
+				struct tess_brange *added);
+u32 tess_tok_granted_extra_key(struct tess_sb *s, u32 kt, u64 ino, u32 got,
+			       u64 seq, struct tess_brange *added);
+int tess_tok_begin_revoke_key(struct tess_sb *s, u32 kt, u64 ino, bool force,
+			      u64 now_ms, long *ev);
+int tess_tok_begin_revoke_range_key(struct tess_sb *s, u64 ino, u64 start,
+				    u64 end, bool force, u64 now_ms, long *ev);
+void tess_tok_end_revoke_key(struct tess_sb *s, u32 kt, u64 ino, u32 kept,
+			     bool idle, u64 ticket, u64 *seq);
+void tess_tok_end_revoke_range_key(struct tess_sb *s, u64 ino, u64 start,
+				   u64 end, u32 kept, bool idle, u64 ticket,
+				   u64 *seq);
+u32 tess_tok_rec_key(struct tess_sb *s, u64 ino, u64 *unit);
+u8 tess_tok_stat_usable_fast(struct tess_sb *s, u64 ino, u64 *unit);
+struct tess_tokset;
+void tess_tokset_used(struct tess_sb *s, struct tess_tokset *ts);
 
 /*
  * Run a tess_fs_* call until it no longer needs I/O, executing the queued
@@ -869,8 +1064,8 @@ void tess_lock_reporting(struct tess_sb *s, const char *why,
 			continue;					\
 		}							\
 		if (__r != TESS_NEED_IO) {				\
-			if (__t)					\
-				tess_fs_tok_used((s)->fs);		\
+			if (__t && __ts)				\
+				tess_tokset_used((s), __ts);		\
 			break;						\
 		}							\
 		if (++__n > TESS_MAX_RETRIES) {				\
