@@ -181,7 +181,7 @@ void tess_flock_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 	if (kt == TESS_KEY_OPEN && q->mode == TESS_MODE_NL)
 		tess_drop_idle_open_ino(s, q->key_ino, true);
 
-	percpu_down_read(&s->tok_rwsem);
+	down_read(&s->tok_rwsem);
 	mutex_lock(&s->tok_lock[b]);
 	held = tess_tb_mode(s->tok_buckets[b], kt, q->key_ino);
 	if (tess_tb_pins(s->tok_buckets[b], kt, q->key_ino)) {
@@ -199,7 +199,7 @@ void tess_flock_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 		tess_tb_seq(s->tok_buckets[b], kt, q->key_ino, seq);
 		tess_tb_answered(s->tok_buckets[b], kt, q->key_ino, q->ticket);
 		mutex_unlock(&s->tok_lock[b]);
-		percpu_up_read(&s->tok_rwsem);
+		up_read(&s->tok_rwsem);
 		return;
 	}
 	if (tess_tb_begin_revoke(s->tok_buckets[b], kt, q->key_ino, 1, 0) < 0) {
@@ -207,7 +207,7 @@ void tess_flock_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 		tess_tb_seq(s->tok_buckets[b], kt, q->key_ino, seq);
 		tess_tb_answered(s->tok_buckets[b], kt, q->key_ino, q->ticket);
 		mutex_unlock(&s->tok_lock[b]);
-		percpu_up_read(&s->tok_rwsem);
+		up_read(&s->tok_rwsem);
 		return;
 	}
 	*kept = TESS_MODE_NL;
@@ -217,7 +217,7 @@ void tess_flock_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 	if (wq_has_sleeper(&s->tok_wq[b]))
 		wake_up_all(&s->tok_wq[b]);
 	mutex_unlock(&s->tok_lock[b]);
-	percpu_up_read(&s->tok_rwsem);
+	up_read(&s->tok_rwsem);
 }
 
 /*

@@ -218,14 +218,14 @@ static void shards_attach_locked(void)
 void tess_ctl_lock(void)
 {
 	mutex_lock(&tm.lock);
-	percpu_down_write(&tm.tok_ctl_sem);
+	down_write(&tm.tok_ctl_sem);
 	shards_attach_locked();
 }
 
 void tess_ctl_unlock(void)
 {
 	shards_detach_locked();
-	percpu_up_write(&tm.tok_ctl_sem);
+	up_write(&tm.tok_ctl_sem);
 	mutex_unlock(&tm.lock);
 }
 
@@ -861,9 +861,7 @@ static int __init tessera_init(void)
 
 	tess_pool_init();
 	mutex_init(&tm.lock);
-	err = percpu_init_rwsem(&tm.tok_ctl_sem);
-	if (err)
-		return err;
+	init_rwsem(&tm.tok_ctl_sem);
 	for (i = 0; i < TESS_TOK_SHARDS; i++)
 		mutex_init(&tm.tok_lock[i]);
 	atomic64_set(&tm.seen_epoch, 0);
@@ -887,10 +885,8 @@ static int __init tessera_init(void)
 	tm.fg_last_jiffies = jiffies - HZ;
 	get_random_bytes(boot_id, sizeof(boot_id));
 	tm.node = tess_node_new(boot_id);
-	if (!tm.node) {
-		percpu_free_rwsem(&tm.tok_ctl_sem);
+	if (!tm.node)
 		return -ENOMEM;
-	}
 	mutex_lock(&tm.lock);
 	shards_detach_locked();
 	tess_view_refresh();
@@ -1017,7 +1013,6 @@ free_node:
 	}
 	mutex_unlock(&tm.lock);
 	tess_node_free(tm.node);
-	percpu_free_rwsem(&tm.tok_ctl_sem);
 	return err;
 }
 
@@ -1060,7 +1055,6 @@ static void __exit tessera_exit(void)
 	shards_attach_locked();
 	mutex_unlock(&tm.lock);
 	tess_node_free(tm.node);
-	percpu_free_rwsem(&tm.tok_ctl_sem);
 	tess_pool_drain();
 	pr_info("tessera: unloaded\n");
 }

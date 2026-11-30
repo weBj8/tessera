@@ -28,9 +28,11 @@ void tess_sb_init_temp_locks(struct tess_sb *s)
 	int i;
 
 	init_rwsem(&s->meta_rwsem);
+	init_rwsem(&s->tok_rwsem);
 	mutex_init(&s->jnl_lock);
 	atomic64_set(&s->jnl_seq, 0);
 	atomic64_set(&s->jnl_committed, 0);
+	atomic64_set(&s->jnl_flushed_seq, 0);
 	init_waitqueue_head(&s->jnl_wq);
 	spin_lock_init(&s->open_cached_lock);
 	spin_lock_init(&s->range_ro_lock);
@@ -49,11 +51,6 @@ int tess_sb_init_locks(struct tess_sb *s)
 	err = percpu_init_rwsem(&s->barrier_rwsem);
 	if (err)
 		return err;
-	err = percpu_init_rwsem(&s->tok_rwsem);
-	if (err) {
-		percpu_free_rwsem(&s->barrier_rwsem);
-		return err;
-	}
 	s->percpu_locks_init = true;
 	return 0;
 }
@@ -61,7 +58,6 @@ int tess_sb_init_locks(struct tess_sb *s)
 void tess_sb_destroy_locks(struct tess_sb *s)
 {
 	if (s->percpu_locks_init) {
-		percpu_free_rwsem(&s->tok_rwsem);
 		percpu_free_rwsem(&s->barrier_rwsem);
 		s->percpu_locks_init = false;
 	}

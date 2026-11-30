@@ -474,6 +474,7 @@ int tess_tok_acquire_with_once(u32 server, const u8 fs_id[16], u32 key_type,
 			       u32 *got, u64 *seq)
 {
 	struct tess_call c;
+	u32 req_n = x->n;
 	int err;
 
 	call_init(&c, NULL, 0);
@@ -491,11 +492,14 @@ int tess_tok_acquire_with_once(u32 server, const u8 fs_id[16], u32 key_type,
 	tess_ctl_unlock();
 	if (!err)
 		err = call_wait(&c);
-	/* The extras granted (none if the call was cancelled). */
-	tess_ctl_lock();
-	x->n = tess_node_tok_extras(tm.node, c.cookie, x->type, x->ino,
-				    x->mode, x->seq, TESS_TOK_EXTRA_MAX);
-	tess_ctl_unlock();
+	/* The extras granted (none if none were requested or call failed). */
+	if (req_n) {
+		tess_ctl_lock();
+		x->n = tess_node_tok_extras(tm.node, c.cookie, x->type, x->ino,
+					    x->mode, x->seq,
+					    TESS_TOK_EXTRA_MAX);
+		tess_ctl_unlock();
+	}
 	if (!err) {
 		*got = c.mode;
 		*seq = c.seq;

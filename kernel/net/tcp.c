@@ -444,7 +444,7 @@ static void conn_dispatch_fast(struct tess_conn *c, struct tess_fast_frame *f)
 				u16 st;
 				bool handled = false;
 
-				percpu_down_read(&tm.tok_ctl_sem);
+				down_read(&tm.tok_ctl_sem);
 				mutex_lock(&tm.tok_lock[sid]);
 				if (tm.tok_shards[sid]) {
 					st = tess_tok_shard_handle_fast(
@@ -455,7 +455,7 @@ static void conn_dispatch_fast(struct tess_conn *c, struct tess_fast_frame *f)
 					handled = true;
 				}
 				mutex_unlock(&tm.tok_lock[sid]);
-				percpu_up_read(&tm.tok_ctl_sem);
+				up_read(&tm.tok_ctl_sem);
 
 				if (handled) {
 					conn_send_fast_reply(c, 2, f->op, st,

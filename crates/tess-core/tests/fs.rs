@@ -7695,3 +7695,111 @@ fn logical_log_unit_patch_crash_and_idempotent_replay() {
     let rep2 = drive(&mut fs3, &mut d2, |x| x.fsck(false)).unwrap();
     assert!(rep2.clean(), "{:?}", rep2.problems);
 }
+
+#[test]
+fn revoke_needs_commit_ignores_unrelated_open_commit() {
+    use tess_proto::types::{Mode, TokenKey};
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    fs.set_locking(true);
+    fn run_locked(fs: &mut Fs, d: &mut Disks, mut f: impl FnMut(&mut Fs) -> Result<(), FsError>) {
+        loop {
+            match f(fs) {
+                Ok(()) => return,
+                Err(FsError::Need) => {
+                    while let Some(req) = fs.pop_io() {
+                        if let Some((loc, data)) = d.exec(req) {
+                            fs.fill(loc, data);
+                        }
+                    }
+                }
+                Err(FsError::NeedTok) => {
+                    let (k, _) = fs.want_tok().unwrap();
+                    fs.tok_changed(k, Mode::Xw).unwrap();
+                }
+                Err(e) => panic!("unexpected: {e:?}"),
+            }
+        }
+    }
+
+    // Create two directories and checkpoint so both are clean and outside any replay group.
+    let dir_mode = NewInode {
+        mode: mode::S_IFDIR | 0o755,
+        ..NewInode::default()
+    };
+    let file_mode = NewInode {
+        mode: mode::S_IFREG | 0o644,
+        ..NewInode::default()
+    };
+    let mut dir_a = 0u64;
+    let mut dir_b = 0u64;
+    run_locked(&mut fs, &mut d, |x| {
+        dir_a = x.create(ROOT, b"a", dir_mode, now())?.ino;
+        Ok(())
+    });
+    run_locked(&mut fs, &mut d, |x| {
+        dir_b = x.create(ROOT, b"b", dir_mode, now())?.ino;
+        Ok(())
+    });
+    run_locked(&mut fs, &mut d, |x| x.sync());
+    run_locked(&mut fs, &mut d, |x| x.checkpoint());
+    let key_a = TokenKey::InodeObj { ino: dir_a };
+    let key_b = TokenKey::InodeObj { ino: dir_b };
+    assert!(!fs.revoke_needs_commit(&key_a));
+    assert!(!fs.revoke_needs_commit(&key_b));
+
+    // Modify dir_a and begin an async commit (`sync_begin`), leaving `commit_open` active.
+    run_locked(&mut fs, &mut d, |x| {
+        x.create(dir_a, b"f1", file_mode, now())?;
+        Ok(())
+    });
+    let mut c1 = fs
+        .sync_begin(false)
+        .unwrap()
+        .expect("expected commit for dir_a");
+    assert!(
+        fs.revoke_needs_commit(&key_a),
+        "dir_a is pinned in the in-flight commit"
+    );
+    assert!(
+        !fs.revoke_needs_commit(&key_b),
+        "clean unrelated dir_b must not wait for dir_a's in-flight commit"
+    );
+    while let Some(req) = c1.pop_io() {
+        assert!(d.exec(req).is_none());
+    }
+    fs.sync_end(&c1, true);
+
+    // dir_a is now committed (in replay_keys, not checkpointed yet); dir_b is still clean.
+    assert!(fs.revoke_needs_commit(&key_a));
+    assert!(!fs.revoke_needs_commit(&key_b));
+
+    // Start a second `full` async commit that touches ONLY dir_b: until `sync_end(ok=true)`
+    // lands on disk, dir_a from the previous un-checkpointed group must STILL report
+    // `revoke_needs_commit == true` (replay_keys pruning must be deferred until `sync_end`).
+    run_locked(&mut fs, &mut d, |x| {
+        x.create(dir_b, b"f2", file_mode, now())?;
+        Ok(())
+    });
+    let mut c2 = fs
+        .sync_begin(true)
+        .unwrap()
+        .expect("expected full commit for dir_b");
+    assert!(
+        fs.revoke_needs_commit(&key_a),
+        "dir_a from older group must stay protected until full commit c2 lands"
+    );
+    assert!(fs.revoke_needs_commit(&key_b), "dir_b is pinned in c2");
+    while let Some(req) = c2.pop_io() {
+        assert!(d.exec(req).is_none());
+    }
+    fs.sync_end(&c2, true);
+
+    // Once full commit c2 is durable, older group dir_a leaves replay and is clean.
+    assert!(
+        !fs.revoke_needs_commit(&key_a),
+        "dir_a should no longer need commit once full commit c2 retired its older group"
+    );
+    assert!(fs.revoke_needs_commit(&key_b));
+}

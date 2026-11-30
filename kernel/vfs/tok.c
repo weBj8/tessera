@@ -9,7 +9,7 @@
  * acquire `s->meta_rwsem`; metadata tokens synchronize with `Fs`'s lock table
  * under `s->meta_rwsem` write. Rare multi-bucket operations (`TokReport`,
  * `release_all`, `dump`, `prefetch`, `shed`, `expel`, `withdraw`) take
- * `percpu_down_write(&s->tok_rwsem)` and temporarily re-attach all 64 buckets.
+ * `down_write(&s->tok_rwsem)` and temporarily re-attach all 64 buckets.
  */
 #include <linux/delay.h>
 #include <linux/fs.h>
@@ -50,11 +50,11 @@ void tess_tok_detach_all(struct tess_sb *s)
 
 	if (!s->fs || !s->percpu_locks_init || s->tok_detached)
 		return;
-	percpu_down_write(&s->tok_rwsem);
+	down_write(&s->tok_rwsem);
 	for (i = 0; i < TESS_LOCAL_TOK_BUCKETS; i++)
 		s->tok_buckets[i] = tess_fs_tok_take_bucket(s->fs, i);
 	s->tok_detached = true;
-	percpu_up_write(&s->tok_rwsem);
+	up_write(&s->tok_rwsem);
 }
 
 void tess_tok_attach_all(struct tess_sb *s)
@@ -63,7 +63,7 @@ void tess_tok_attach_all(struct tess_sb *s)
 
 	if (!s->fs || !s->percpu_locks_init || !s->tok_detached)
 		return;
-	percpu_down_write(&s->tok_rwsem);
+	down_write(&s->tok_rwsem);
 	for (i = 0; i < TESS_LOCAL_TOK_BUCKETS; i++) {
 		if (s->tok_buckets[i]) {
 			tess_fs_tok_put_bucket(s->fs, i, s->tok_buckets[i]);
@@ -71,7 +71,7 @@ void tess_tok_attach_all(struct tess_sb *s)
 		}
 	}
 	s->tok_detached = false;
-	percpu_up_write(&s->tok_rwsem);
+	up_write(&s->tok_rwsem);
 }
 
 void tess_tok_all_lock(struct tess_sb *s)
@@ -80,7 +80,7 @@ void tess_tok_all_lock(struct tess_sb *s)
 
 	if (!s->percpu_locks_init)
 		return;
-	percpu_down_write(&s->tok_rwsem);
+	down_write(&s->tok_rwsem);
 	if (s->tok_detached && s->fs) {
 		for (i = 0; i < TESS_LOCAL_TOK_BUCKETS; i++) {
 			if (s->tok_buckets[i]) {
@@ -102,7 +102,7 @@ void tess_tok_all_unlock(struct tess_sb *s)
 		for (i = 0; i < TESS_LOCAL_TOK_BUCKETS; i++)
 			s->tok_buckets[i] = tess_fs_tok_take_bucket(s->fs, i);
 	}
-	percpu_up_write(&s->tok_rwsem);
+	up_write(&s->tok_rwsem);
 }
 
 int tess_tok_pin_key(struct tess_sb *s, u32 kt, u64 ino, u32 mode, long *ev)
@@ -112,13 +112,13 @@ int tess_tok_pin_key(struct tess_sb *s, u32 kt, u64 ino, u32 mode, long *ev)
 
 	if (b < 0)
 		return b;
-	percpu_down_read(&s->tok_rwsem);
+	down_read(&s->tok_rwsem);
 	mutex_lock(&s->tok_lock[b]);
 	r = tess_tb_pin(s->tok_buckets[b], kt, ino, mode);
 	if (ev)
 		*ev = atomic_long_read(&s->tok_ev[b]);
 	mutex_unlock(&s->tok_lock[b]);
-	percpu_up_read(&s->tok_rwsem);
+	up_read(&s->tok_rwsem);
 	return r;
 }
 
@@ -130,13 +130,13 @@ int tess_tok_pin_range_key(struct tess_sb *s, u64 ino, u32 mode, u64 start,
 
 	if (b < 0)
 		return b;
-	percpu_down_read(&s->tok_rwsem);
+	down_read(&s->tok_rwsem);
 	mutex_lock(&s->tok_lock[b]);
 	r = tess_tb_pin_range(s->tok_buckets[b], ino, mode, start, end);
 	if (ev)
 		*ev = atomic_long_read(&s->tok_ev[b]);
 	mutex_unlock(&s->tok_lock[b]);
-	percpu_up_read(&s->tok_rwsem);
+	up_read(&s->tok_rwsem);
 	return r;
 }
 
@@ -146,12 +146,12 @@ void tess_tok_unpin_key(struct tess_sb *s, u32 kt, u64 ino)
 
 	if (b < 0)
 		return;
-	percpu_down_read(&s->tok_rwsem);
+	down_read(&s->tok_rwsem);
 	mutex_lock(&s->tok_lock[b]);
 	tess_tb_unpin(s->tok_buckets[b], kt, ino);
 	tok_event_b(s, b);
 	mutex_unlock(&s->tok_lock[b]);
-	percpu_up_read(&s->tok_rwsem);
+	up_read(&s->tok_rwsem);
 }
 
 void tess_tok_unpin_mode_key(struct tess_sb *s, u32 kt, u64 ino, u32 mode)
@@ -160,12 +160,12 @@ void tess_tok_unpin_mode_key(struct tess_sb *s, u32 kt, u64 ino, u32 mode)
 
 	if (b < 0)
 		return;
-	percpu_down_read(&s->tok_rwsem);
+	down_read(&s->tok_rwsem);
 	mutex_lock(&s->tok_lock[b]);
 	tess_tb_unpin_mode(s->tok_buckets[b], kt, ino, mode);
 	tok_event_b(s, b);
 	mutex_unlock(&s->tok_lock[b]);
-	percpu_up_read(&s->tok_rwsem);
+	up_read(&s->tok_rwsem);
 }
 
 void tess_tok_unpin_range_key(struct tess_sb *s, u64 ino, u32 mode, u64 start,
@@ -175,12 +175,12 @@ void tess_tok_unpin_range_key(struct tess_sb *s, u64 ino, u32 mode, u64 start,
 
 	if (b < 0)
 		return;
-	percpu_down_read(&s->tok_rwsem);
+	down_read(&s->tok_rwsem);
 	mutex_lock(&s->tok_lock[b]);
 	tess_tb_unpin_range(s->tok_buckets[b], ino, mode, start, end);
 	tok_event_b(s, b);
 	mutex_unlock(&s->tok_lock[b]);
-	percpu_up_read(&s->tok_rwsem);
+	up_read(&s->tok_rwsem);
 }
 
 u32 tess_tok_mode_key(struct tess_sb *s, u32 kt, u64 ino)
@@ -190,11 +190,11 @@ u32 tess_tok_mode_key(struct tess_sb *s, u32 kt, u64 ino)
 
 	if (b < 0)
 		return 0;
-	percpu_down_read(&s->tok_rwsem);
+	down_read(&s->tok_rwsem);
 	mutex_lock(&s->tok_lock[b]);
 	m = tess_tb_mode(s->tok_buckets[b], kt, ino);
 	mutex_unlock(&s->tok_lock[b]);
-	percpu_up_read(&s->tok_rwsem);
+	up_read(&s->tok_rwsem);
 	return m;
 }
 
@@ -205,11 +205,11 @@ u32 tess_tok_pins_key(struct tess_sb *s, u32 kt, u64 ino)
 
 	if (b < 0)
 		return 0;
-	percpu_down_read(&s->tok_rwsem);
+	down_read(&s->tok_rwsem);
 	mutex_lock(&s->tok_lock[b]);
 	p = tess_tb_pins(s->tok_buckets[b], kt, ino);
 	mutex_unlock(&s->tok_lock[b]);
-	percpu_up_read(&s->tok_rwsem);
+	up_read(&s->tok_rwsem);
 	return p;
 }
 
@@ -220,11 +220,11 @@ u32 tess_tok_xpins_key(struct tess_sb *s, u32 kt, u64 ino)
 
 	if (b < 0)
 		return 0;
-	percpu_down_read(&s->tok_rwsem);
+	down_read(&s->tok_rwsem);
 	mutex_lock(&s->tok_lock[b]);
 	p = tess_tb_xpins(s->tok_buckets[b], kt, ino);
 	mutex_unlock(&s->tok_lock[b]);
-	percpu_up_read(&s->tok_rwsem);
+	up_read(&s->tok_rwsem);
 	return p;
 }
 
@@ -234,11 +234,11 @@ void tess_tok_lower_key(struct tess_sb *s, u32 kt, u64 ino, u32 mode)
 
 	if (b < 0)
 		return;
-	percpu_down_read(&s->tok_rwsem);
+	down_read(&s->tok_rwsem);
 	mutex_lock(&s->tok_lock[b]);
 	tess_tb_lower(s->tok_buckets[b], kt, ino, mode);
 	mutex_unlock(&s->tok_lock[b]);
-	percpu_up_read(&s->tok_rwsem);
+	up_read(&s->tok_rwsem);
 }
 
 void tess_tok_seq_key(struct tess_sb *s, u32 kt, u64 ino, u64 *seq)
@@ -249,11 +249,11 @@ void tess_tok_seq_key(struct tess_sb *s, u32 kt, u64 ino, u64 *seq)
 		*seq = 0;
 		return;
 	}
-	percpu_down_read(&s->tok_rwsem);
+	down_read(&s->tok_rwsem);
 	mutex_lock(&s->tok_lock[b]);
 	tess_tb_seq(s->tok_buckets[b], kt, ino, seq);
 	mutex_unlock(&s->tok_lock[b]);
-	percpu_up_read(&s->tok_rwsem);
+	up_read(&s->tok_rwsem);
 }
 
 void tess_tok_answered_key(struct tess_sb *s, u32 kt, u64 ino, u64 ticket)
@@ -262,11 +262,11 @@ void tess_tok_answered_key(struct tess_sb *s, u32 kt, u64 ino, u64 ticket)
 
 	if (b < 0)
 		return;
-	percpu_down_read(&s->tok_rwsem);
+	down_read(&s->tok_rwsem);
 	mutex_lock(&s->tok_lock[b]);
 	tess_tb_answered(s->tok_buckets[b], kt, ino, ticket);
 	mutex_unlock(&s->tok_lock[b]);
-	percpu_up_read(&s->tok_rwsem);
+	up_read(&s->tok_rwsem);
 }
 
 u32 tess_tok_granted_key(struct tess_sb *s, u32 kt, u64 ino, u32 got, u64 seq,
@@ -277,11 +277,11 @@ u32 tess_tok_granted_key(struct tess_sb *s, u32 kt, u64 ino, u32 got, u64 seq,
 
 	if (b < 0)
 		return 0;
-	percpu_down_read(&s->tok_rwsem);
+	down_read(&s->tok_rwsem);
 	mutex_lock(&s->tok_lock[b]);
 	held = tess_tb_granted(s->tok_buckets[b], kt, ino, got, seq, now_ms);
 	mutex_unlock(&s->tok_lock[b]);
-	percpu_up_read(&s->tok_rwsem);
+	up_read(&s->tok_rwsem);
 	return held;
 }
 
@@ -296,12 +296,12 @@ bool tess_tok_granted_range_key(struct tess_sb *s, u64 ino, u32 got, u64 start,
 	added->end = 0;
 	if (b < 0)
 		return false;
-	percpu_down_read(&s->tok_rwsem);
+	down_read(&s->tok_rwsem);
 	mutex_lock(&s->tok_lock[b]);
 	ok = tess_tb_granted_range(s->tok_buckets[b], ino, got, start, end, seq,
 				   now_ms, &added->start, &added->end);
 	mutex_unlock(&s->tok_lock[b]);
-	percpu_up_read(&s->tok_rwsem);
+	up_read(&s->tok_rwsem);
 	if (!ok)
 		added->end = 0;
 	return ok != 0;
@@ -317,12 +317,12 @@ u32 tess_tok_granted_extra_key(struct tess_sb *s, u32 kt, u64 ino, u32 got,
 	added->end = 0;
 	if (b < 0)
 		return 0;
-	percpu_down_read(&s->tok_rwsem);
+	down_read(&s->tok_rwsem);
 	mutex_lock(&s->tok_lock[b]);
 	held = tess_tb_granted_extra(s->tok_buckets[b], kt, ino, got, seq,
 				     &added->start, &added->end);
 	mutex_unlock(&s->tok_lock[b]);
-	percpu_up_read(&s->tok_rwsem);
+	up_read(&s->tok_rwsem);
 	return held;
 }
 
@@ -334,14 +334,14 @@ int tess_tok_begin_revoke_key(struct tess_sb *s, u32 kt, u64 ino, bool force,
 
 	if (b < 0)
 		return b;
-	percpu_down_read(&s->tok_rwsem);
+	down_read(&s->tok_rwsem);
 	mutex_lock(&s->tok_lock[b]);
 	r = tess_tb_begin_revoke(s->tok_buckets[b], kt, ino, force ? 1 : 0,
 				 now_ms);
 	if (ev)
 		*ev = atomic_long_read(&s->tok_ev[b]);
 	mutex_unlock(&s->tok_lock[b]);
-	percpu_up_read(&s->tok_rwsem);
+	up_read(&s->tok_rwsem);
 	return r;
 }
 
@@ -353,14 +353,14 @@ int tess_tok_begin_revoke_range_key(struct tess_sb *s, u64 ino, u64 start,
 
 	if (b < 0)
 		return b;
-	percpu_down_read(&s->tok_rwsem);
+	down_read(&s->tok_rwsem);
 	mutex_lock(&s->tok_lock[b]);
 	r = tess_tb_begin_revoke_range(s->tok_buckets[b], ino, start, end,
 				       force ? 1 : 0, now_ms);
 	if (ev)
 		*ev = atomic_long_read(&s->tok_ev[b]);
 	mutex_unlock(&s->tok_lock[b]);
-	percpu_up_read(&s->tok_rwsem);
+	up_read(&s->tok_rwsem);
 	return r;
 }
 
@@ -371,13 +371,13 @@ void tess_tok_end_revoke_key(struct tess_sb *s, u32 kt, u64 ino, u32 kept,
 
 	if (b < 0)
 		return;
-	percpu_down_read(&s->tok_rwsem);
+	down_read(&s->tok_rwsem);
 	mutex_lock(&s->tok_lock[b]);
 	tess_tb_end_revoke(s->tok_buckets[b], kt, ino, kept, idle ? 1 : 0,
 			   ticket, seq);
 	tok_event_b(s, b);
 	mutex_unlock(&s->tok_lock[b]);
-	percpu_up_read(&s->tok_rwsem);
+	up_read(&s->tok_rwsem);
 }
 
 void tess_tok_end_revoke_range_key(struct tess_sb *s, u64 ino, u64 start,
@@ -388,13 +388,13 @@ void tess_tok_end_revoke_range_key(struct tess_sb *s, u64 ino, u64 start,
 
 	if (b < 0)
 		return;
-	percpu_down_read(&s->tok_rwsem);
+	down_read(&s->tok_rwsem);
 	mutex_lock(&s->tok_lock[b]);
 	tess_tb_end_revoke_range(s->tok_buckets[b], ino, start, end, kept,
 				 idle ? 1 : 0, ticket, seq);
 	tok_event_b(s, b);
 	mutex_unlock(&s->tok_lock[b]);
-	percpu_up_read(&s->tok_rwsem);
+	up_read(&s->tok_rwsem);
 }
 
 u32 tess_tok_rec_key(struct tess_sb *s, u64 ino, u64 *unit)
@@ -428,23 +428,23 @@ u8 tess_tok_stat_usable_fast(struct tess_sb *s, u64 ino, u64 *unit)
 		*unit = u;
 	br = tok_bucket_idx(TESS_KEY_INOREC, u);
 	if (br >= 0) {
-		percpu_down_read(&s->tok_rwsem);
+		down_read(&s->tok_rwsem);
 		mutex_lock(&s->tok_lock[br]);
 		if (tess_tb_usable(s->tok_buckets[br], TESS_KEY_INOREC, u,
 				   TESS_MODE_RO))
 			bits |= 1;
 		mutex_unlock(&s->tok_lock[br]);
-		percpu_up_read(&s->tok_rwsem);
+		up_read(&s->tok_rwsem);
 	}
 	bq = tok_bucket_idx(TESS_KEY_RANGE, ino);
 	if (bq >= 0) {
-		percpu_down_read(&s->tok_rwsem);
+		down_read(&s->tok_rwsem);
 		mutex_lock(&s->tok_lock[bq]);
 		if (tess_tb_usable_range(s->tok_buckets[bq], ino, TESS_MODE_RO,
 					 0, U64_MAX))
 			bits |= 2;
 		mutex_unlock(&s->tok_lock[bq]);
-		percpu_up_read(&s->tok_rwsem);
+		up_read(&s->tok_rwsem);
 	}
 	return bits;
 }
@@ -903,12 +903,12 @@ void tess_tokset_used(struct tess_sb *s, struct tess_tokset *ts)
 
 		if (b < 0)
 			continue;
-		percpu_down_read(&s->tok_rwsem);
+		down_read(&s->tok_rwsem);
 		mutex_lock(&s->tok_lock[b]);
 		tess_tb_touch(s->tok_buckets[b], ts->e[i].key_type,
 			      ts->e[i].ino);
 		mutex_unlock(&s->tok_lock[b]);
-		percpu_up_read(&s->tok_rwsem);
+		up_read(&s->tok_rwsem);
 	}
 }
 
@@ -1298,43 +1298,51 @@ static u32 begin_revoke_meta(struct tess_sb *s, const struct tess_revoke_req *q)
 	unsigned long start = jiffies;
 	bool reported = false;
 	char why[48];
+	int r;
 
 	if (b < 0) {
 		tess_lock(s);
 		return TESS_MODE_NL;
 	}
+	/*
+	 * Wait for the key's bucket state (pins / fresh / hold / active
+	 * revoke) under `s->tok_lock[b]` ONLY — without taking `s->meta_rwsem`
+	 * on every retry. Once `tess_tok_begin_revoke_key` sets `revoking`
+	 * atomically in bucket `b`, no new pin can succeed; we then take
+	 * `s->meta_rwsem` write ONCE to drain shared `&Fs` readers and mirror
+	 * the revoking state into `Fs::locks`.
+	 */
 	for (;;) {
 		bool force = time_after(jiffies, start +
 					msecs_to_jiffies(TESS_REVOKE_GRACE_MS));
 		long ev;
-		int r;
 
-		if (reported) {
-			tess_lock(s);
-		} else {
-			snprintf(why, sizeof(why), "revoke of key %u/%llu",
-				 key_type, ino);
-			tess_lock_reporting(s, why, start + 20 * HZ);
-			reported = time_after_eq(jiffies, start + 20 * HZ);
-		}
 		r = tess_tok_begin_revoke_key(s, key_type, ino, force,
 					      tess_now_ms(), &ev);
-		if (r >= 0) {
-			tess_fs_meta_tok_revoking(s->fs, key_type, ino);
-			return r;
-		}
+		if (r >= 0)
+			break;
 		if (!reported && time_after(jiffies, start + 20 * HZ)) {
 			pr_warn("tessera: revoke of key %u/%llu waits 20 s for its users\n",
 				key_type, ino);
+			tess_lock(s);
 			tess_tok_all_lock(s);
 			tess_fs_tok_dump(s->fs);
 			tess_tok_all_unlock(s);
 			tess_pins_report(s, key_type, ino);
+			tess_unlock(s);
 			reported = true;
 		}
-		tess_unlock(s);
 		tok_wait_b(s, b, ev);
 	}
+	if (reported) {
+		tess_lock(s);
+	} else {
+		snprintf(why, sizeof(why), "revoke of key %u/%llu",
+			 key_type, ino);
+		tess_lock_reporting(s, why, start + 20 * HZ);
+	}
+	tess_fs_meta_tok_revoking(s->fs, key_type, ino);
+	return r;
 }
 
 void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
@@ -1362,17 +1370,52 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 						  q->key_ino))) ||
 		    (q->key_type == TESS_KEY_META && held != TESS_MODE_NL)) {
 			bool done = false;
+			bool need = true;
 
-			tess_revoke_at(q, "committing the journal");
-			err = tess_commit_unlocked(s, false);
-			if (!err && q->key_type != TESS_KEY_META) {
+			/*
+			 * If another commit is already in flight, wait for it
+			 * first: once it finishes, this key may already be
+			 * clean and pruned (no second commit needed) or ready
+			 * for a fast `checkpoint_key` without flushing
+			 * unrelated dirty units.
+			 */
+			if (q->key_type != TESS_KEY_META) {
+				while (READ_ONCE(s->committing) &&
+				       s->commit_starter != current &&
+				       !READ_ONCE(s->expelled)) {
+					tess_revoke_at(q, "waiting for in-flight commit");
+					tess_unlock(s);
+					wait_event(s->jnl_wq,
+						   !READ_ONCE(s->committing) ||
+						   READ_ONCE(s->expelled));
+					tess_lock(s);
+				}
+				if (READ_ONCE(s->expelled))
+					err = -EIO;
+				else
+					need = tess_fs_revoke_needs_commit(
+						s->fs, q->key_type, q->key_ino);
+			}
+			if (!err && need && q->key_type != TESS_KEY_META &&
+			    !READ_ONCE(s->committing)) {
 				tess_revoke_at(q, "checkpointing");
 				err = TESS_RUN(s, tess_fs_checkpoint_key(s->fs,
 									 q->key_type,
 									 q->key_ino,
 									 &done));
 			}
-			if (!err && !done) {
+			if (!err && need && !done) {
+				tess_revoke_at(q, "committing the journal");
+				err = tess_commit_unlocked(s, false);
+				if (!err && q->key_type != TESS_KEY_META) {
+					tess_revoke_at(q, "checkpointing");
+					err = TESS_RUN(s, tess_fs_checkpoint_key(s->fs,
+										 q->key_type,
+										 q->key_ino,
+										 &done));
+				}
+			}
+			if (!err && need && !done) {
 				err = TESS_RUN(s, tess_fs_sync(s->fs));
 				tess_revoke_at(q, "checkpointing");
 				if (!err)

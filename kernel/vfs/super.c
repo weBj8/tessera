@@ -100,6 +100,7 @@ int tess_commit_unlocked_flushed(struct tess_sb *s, bool full,
 	struct tess_commit *c = NULL;
 	s64 want = atomic64_inc_return(&s->jnl_seq);
 	s64 batch;
+	bool group_flushed = false;
 	int err, ioerr;
 
 	if (flushed_files)
@@ -113,9 +114,13 @@ int tess_commit_unlocked_flushed(struct tess_sb *s, bool full,
 		tess_lock(s);
 		if (READ_ONCE(s->expelled))
 			return -EIO;
-		if (!full && !flushed_files &&
-		    atomic64_read(&s->jnl_committed) >= want)
+		if (!full && atomic64_read(&s->jnl_committed) >= want) {
+			if (flushed_files)
+				*flushed_files =
+					atomic64_read(&s->jnl_flushed_seq) >=
+					want;
 			return 0;
+		}
 	}
 	batch = atomic64_read(&s->jnl_seq);
 	err = TESS_RUN(s, tess_fs_sync_begin(s->fs, full, &c));
@@ -128,15 +133,21 @@ int tess_commit_unlocked_flushed(struct tess_sb *s, bool full,
 	}
 	WRITE_ONCE(s->committing, true);
 	tess_unlock(s);
-	ioerr = tess_commit_run_flushed(s, c, flushed_files);
+	ioerr = tess_commit_run_flushed(s, c, &group_flushed);
 	tess_lock(s);
 	tess_fs_sync_end(s->fs, c, !ioerr);
 	if (ioerr) {
 		tess_fs_io_error(s->fs);
 		tess_check_errors(s);
 		err = ioerr;
-	} else if (atomic64_read(&s->jnl_committed) < batch) {
-		atomic64_set(&s->jnl_committed, batch);
+	} else {
+		if (group_flushed &&
+		    atomic64_read(&s->jnl_flushed_seq) < batch)
+			atomic64_set(&s->jnl_flushed_seq, batch);
+		if (atomic64_read(&s->jnl_committed) < batch)
+			atomic64_set(&s->jnl_committed, batch);
+		if (flushed_files)
+			*flushed_files = group_flushed;
 	}
 	WRITE_ONCE(s->committing, false);
 	wake_up_all(&s->commit_wq);

@@ -90,9 +90,9 @@ struct tess_module {
 	struct mutex lock;
 	struct tess_node *node;
 	/* 65 independent token server shards (64 HRW partitions + 1 FSM, §9.7):
-	 * fast-path acquires/relinquishes/plocks take percpu_down_read(&tok_ctl_sem)
+	 * fast-path acquires/relinquishes/plocks take down_read(&tok_ctl_sem)
 	 * plus tok_lock[shard] without touching tm.lock. */
-	struct percpu_rw_semaphore tok_ctl_sem;
+	struct rw_semaphore tok_ctl_sem;
 	struct mutex tok_lock[TESS_TOK_SHARDS];
 	struct tess_tok_shard *tok_shards[TESS_TOK_SHARDS];
 	bool tok_shards_detached;
@@ -435,10 +435,10 @@ struct tess_sb {
 	pid_t lock_pid;
 	unsigned long lock_at;
 	/* 64-bucket sharded local token table (§11.2): single-key ops take
-	 * percpu_down_read(&tok_rwsem) + tok_lock[b]; rare multi-bucket ops
-	 * (TokReport, release_all, dump, prefetch, shed, expel, withdraw)
-	 * take percpu_down_write(&tok_rwsem) and temporarily re-attach. */
-	struct percpu_rw_semaphore tok_rwsem;
+	 * down_read(&tok_rwsem) + tok_lock[b]; multi-bucket ops (TokReport,
+	 * release_all, dump, prefetch, shed, expel, withdraw) take
+	 * down_write(&tok_rwsem) and temporarily re-attach. */
+	struct rw_semaphore tok_rwsem;
 	bool percpu_locks_init;
 	bool tok_detached;
 	struct mutex tok_lock[TESS_LOCAL_TOK_BUCKETS];
@@ -448,6 +448,7 @@ struct tess_sb {
 	struct mutex jnl_lock;
 	atomic64_t jnl_seq;
 	atomic64_t jnl_committed;
+	atomic64_t jnl_flushed_seq;
 	wait_queue_head_t jnl_wq;
 	/* The running operations' token sets (struct tess_tokset), under
 	 * `meta_rwsem` write: a revoke kept waiting for pins shows holders. */

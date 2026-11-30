@@ -362,6 +362,13 @@ pub struct Fs {
     /// ([`Fs::sync_begin`]), and the id of the next one.
     commit_open: Option<u64>,
     commit_next: u64,
+    /// Deferred `replay_keys` prune threshold for an in-flight non-lazy commit
+    /// (`sync_begin`), applied only once `sync_end(ok=true)` makes it durable.
+    commit_prune_tail: Option<u64>,
+    /// Conservative `jnl.replay_from()` saved before `sync_begin` advanced
+    /// `images_from`, so `revoke_needs_commit` keeps protecting older groups
+    /// until `sync_end(ok=true)`.
+    commit_prev_from: Option<Option<u64>>,
     /// Id of the next piece the write cache logs (§8.6).
     piece_next: u64,
     /// Inside `sync`, folding quota changes (its transaction must not
@@ -536,6 +543,8 @@ impl Fs {
             commit_bytes: 0,
             commit_open: None,
             commit_next: 1,
+            commit_prune_tail: None,
+            commit_prev_from: None,
             piece_next: 1,
             folding: false,
             probing: false,
@@ -5453,9 +5462,12 @@ impl Fs {
 
     /// Commit all dirty metadata through the journal and write it home.
     pub fn sync(&mut self) -> Result<(), FsError> {
-        if let Some(ios) = self.commit_build(false)? {
+        if let Some((ios, prune_tail)) = self.commit_build(false)? {
             self.queue.extend(ios);
             self.cache.mark_all_clean();
+            if let Some(t) = prune_tail {
+                self.replay_keys.retain(|_, lsn| *lsn >= t);
+            }
             let freed = self.alloc.release_quarantine();
             self.forget_freed(freed);
         }
@@ -5474,7 +5486,8 @@ impl Fs {
     /// commit.
     pub fn sync_begin(&mut self, full: bool) -> Result<Option<CommitIo>, FsError> {
         let lsn = self.jnl.as_ref().map_or(0, Journal::next_seq);
-        let Some(ios) = self.commit_build(full)? else {
+        let prev_from = self.jnl.as_ref().and_then(Journal::replay_from);
+        let Some((ios, prune_tail)) = self.commit_build(full)? else {
             return Ok(None);
         };
         // The pieces it logs are home only after its I/O (§8.6).
@@ -5484,6 +5497,8 @@ impl Fs {
         let id = self.commit_next;
         self.commit_next += 1;
         self.commit_open = Some(id);
+        self.commit_prune_tail = prune_tail;
+        self.commit_prev_from = Some(prev_from);
         self.cache.mark_all_clean_pinned();
         self.alloc.quarantine_committing();
         Ok(Some(CommitIo {
@@ -5500,8 +5515,13 @@ impl Fs {
             return;
         }
         self.commit_open = None;
+        let prune_tail = self.commit_prune_tail.take();
+        self.commit_prev_from = None;
         self.cache.unpin();
         if ok {
+            if let Some(t) = prune_tail {
+                self.replay_keys.retain(|_, lsn| *lsn >= t);
+            }
             if let Some(j) = self.jnl.as_mut() {
                 j.release();
             }
@@ -5645,7 +5665,8 @@ impl Fs {
     /// the caller marks the units clean and releases the quarantine. A
     /// `full` group flushes every disk first and logs the retirements
     /// (the periodic commit), else it may be lazy (§8.6).
-    fn commit_build(&mut self, full: bool) -> Result<Option<Vec<IoReq>>, FsError> {
+    #[allow(clippy::type_complexity)]
+    fn commit_build(&mut self, full: bool) -> Result<Option<(Vec<IoReq>, Option<u64>)>, FsError> {
         self.no_open_commit()?;
         if self.failed {
             return Err(FsError::Io);
@@ -5700,14 +5721,11 @@ impl Fs {
             .is_some_and(|d| d.incompat & tess_format::desc::features::INCOMPAT_LOGICAL_LOG != 0);
         j.set_logical_log(logical_log);
         let (ios, lazy) = j.commit_as(geo, self.cache.dirty(), full, frees)?;
-        if !lazy {
-            // The groups before this one leave the replay.
-            self.replay_keys.retain(|_, lsn| *lsn >= tail);
-        }
+        let prune_tail = (!lazy).then_some(tail);
         self.foreign = false;
         self.commits += 1;
         self.commit_bytes += dirty;
-        Ok(Some(ios))
+        Ok(Some((ios, prune_tail)))
     }
 
     /// Check metadata tokens (shared mounts): every operation then needs
@@ -6117,20 +6135,43 @@ impl Fs {
     /// node changed under it is durable home (the full group a replay
     /// starts from flushed every disk first).
     pub fn revoke_needs_commit(&self, key: &TokenKey) -> bool {
-        self.all_need_commit() || self.key_needs_commit(key)
+        self.revoke_all_need_commit() || self.key_needs_commit(key)
     }
 
-    /// The part of [`Fs::revoke_needs_commit`] that holds for every key
-    /// alike (it walks the whole cache once): no journal, a failed or open
-    /// commit, unfolded quota, a dirty unit without a token, frees waiting
-    /// on a down disk, or missed copies to note.
-    fn all_need_commit(&self) -> bool {
+    /// Global conditions forcing any key revoke to commit/checkpoint. Unlike
+    /// [`Fs::all_need_commit`] (used by `checkpoint_key`, which must write to
+    /// the journal), an unrelated in-flight commit (`commit_open.is_some()`)
+    /// does not force clean keys outside that commit to wait: every unit of
+    /// the in-flight commit is pinned (`cache.key_busy`) and every key from
+    /// both older un-checkpointed groups and the in-flight commit stays
+    /// protected in `replay_keys` until `sync_end(ok=true)`.
+    fn revoke_all_need_commit(&self) -> bool {
         self.jnl.is_none()
             || self.failed
-            || self.commit_open.is_some()
             || self.cache.any_unsettled()
             || !self.alloc.down.is_empty()
             || !self.miss.pending.is_empty()
+    }
+
+    /// The part of [`Fs::checkpoint_key`] that holds for every key
+    /// alike: no journal, a failed or open commit, unfolded quota, a dirty
+    /// unit without a token, frees waiting on a down disk, or missed copies
+    /// to note.
+    fn all_need_commit(&self) -> bool {
+        self.commit_open.is_some() || self.revoke_all_need_commit()
+    }
+
+    /// Effective conservative `replay_from()` accounting for an in-flight
+    /// `sync_begin` commit whose `images_from` has not landed on disk yet.
+    fn effective_replay_from(&self) -> Option<u64> {
+        let cur = self.jnl.as_ref().and_then(Journal::replay_from);
+        match self.commit_prev_from {
+            Some(Some(prev)) => Some(match cur {
+                Some(c) => prev.min(c),
+                None => prev,
+            }),
+            _ => cur,
+        }
     }
 
     /// The part of [`Fs::revoke_needs_commit`] about `key`: a unit it
@@ -6140,7 +6181,7 @@ impl Fs {
         if self.cache.key_busy(key) {
             return true;
         }
-        let Some(from) = self.jnl.as_ref().and_then(|j| j.replay_from()) else {
+        let Some(from) = self.effective_replay_from() else {
             return false;
         };
         from == 0
