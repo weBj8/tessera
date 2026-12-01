@@ -599,12 +599,15 @@ impl Cache {
             } else {
                 (None, false, false)
             };
-            if let Some(u) = unit {
+            if let Some(mut u) = unit {
                 let ulen = u.data.len();
                 let mut replaced_len = 0usize;
                 let mut replaced_dirty = 0usize;
                 let mut replaced_data = None;
                 let mut replaced_base = None;
+                if let Some(bs) = u.base.take() {
+                    self.recycle(bs);
+                }
                 if let Some(nb) = self.bucket_mut(nk) {
                     if let Some(x) = nb.units.insert(nk, u) {
                         replaced_len = x.data.len();

@@ -7803,3 +7803,71 @@ fn revoke_needs_commit_ignores_unrelated_open_commit() {
     );
     assert!(fs.revoke_needs_commit(&key_b));
 }
+
+#[test]
+fn logical_log_unit_patch_cross_node_lower_lsn_replay() {
+    // Regression test for multi-node UnitPatch replay: slot 0 advances a block's
+    // on-disk BlockHeader::lsn far past slot 1's fresh journal sequence; then
+    // slot 1 modifies the same directory & inode/alloc maps with a lower LSN
+    // and crashes before writing home. Replay MUST apply slot 1's UnitPatch
+    // records unconditionally rather than skipping when disk LSN >= target_lsn.
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(2);
+
+    // Slot 0 builds a 64 KiB directory and advances its LSN to a high value.
+    let mut fs0 = d.mount(id, 0);
+    drive(&mut fs0, &mut d, |x| x.enable_dir_inline()).unwrap();
+    drive(&mut fs0, &mut d, |x| x.enable_subblocks()).unwrap();
+    drive(&mut fs0, &mut d, |x| x.enable_logical_log()).unwrap();
+    let dir = create(&mut fs0, &mut d, ROOT, "shared", mode::S_IFDIR | 0o755).unwrap();
+    for i in 0..40 {
+        let nm = format!("slot0_file_{i:02}.dat");
+        let _ = create(&mut fs0, &mut d, dir, &nm, mode::S_IFREG | 0o644).unwrap();
+        drive(&mut fs0, &mut d, |x| x.sync()).unwrap();
+    }
+    drive(&mut fs0, &mut d, |x| x.checkpoint()).unwrap();
+    drive(&mut fs0, &mut d, |x| x.unmount(now())).unwrap();
+
+    // Slot 1 mounts fresh (jnl.seq starts low) and adds a new file to `dir`,
+    // emitting UnitPatch records with target_lsn << slot 0's on-disk LSN.
+    let mut fs1 = d.mount(id, 1);
+    let ino1 = create(
+        &mut fs1,
+        &mut d,
+        dir,
+        "slot1_new.dat",
+        mode::S_IFREG | 0o644,
+    )
+    .unwrap();
+    fs1.sync().unwrap();
+    let mut all_ios = Vec::new();
+    while let Some(req) = fs1.pop_io() {
+        all_ios.push(req);
+    }
+    // Simulate crash right after journal flush, before home writes land.
+    let first_flush = all_ios
+        .iter()
+        .position(|r| matches!(r, IoReq::Flush { .. }))
+        .expect("expected journal flush");
+    for req in all_ios.drain(..=first_flush) {
+        assert!(d.exec(req).is_none());
+    }
+    drop(fs1);
+
+    // Recover slot 1 (twice, verifying idempotency) and check fsck + lookup.
+    for _ in 0..2 {
+        let mut d_snap = d.clone();
+        let mut rec = Fs::recovery(id, 1, r_disks(&d_snap), 16 << 20);
+        drive(&mut rec, &mut d_snap, |x| x.mount(now())).unwrap();
+        d = d_snap;
+    }
+
+    let mut fs_check = d.mount(id, 0);
+    let got = drive(&mut fs_check, &mut d, |x| x.lookup(dir, b"slot1_new.dat"))
+        .unwrap()
+        .expect("slot1_new.dat must survive lower-LSN cross-node UnitPatch replay");
+    assert_eq!(got.ino, ino1);
+    let rep = drive(&mut fs_check, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "fsck problems: {:?}", rep.problems);
+    drive(&mut fs_check, &mut d, |x| x.unmount(now())).unwrap();
+}

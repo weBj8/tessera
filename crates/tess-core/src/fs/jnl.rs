@@ -827,15 +827,20 @@ impl Journal {
                             if buf.len() != unit_len {
                                 return Err(FsError::Corrupt);
                             }
-                            let skip = target_lsn != 0
-                                && tess_format::block::peek(buf)
-                                    .is_some_and(|p| p.lsn >= target_lsn);
-                            if !skip {
-                                tess_format::jnl::apply_unit_patch_spans(buf, &spans)?;
-                                if target_lsn != 0 {
-                                    let _ = tess_format::block::set_lsn(buf, target_lsn);
-                                    let _ = tess_format::block::reseal(buf);
-                                }
+                            // Apply byte-overwrite spans unconditionally in
+                            // group order. `BlockHeader::lsn` is per-node (not
+                            // cluster-global), so another node's earlier write
+                            // before token transfer can have a higher LSN than
+                            // this slot's `target_lsn`. Because the crashed
+                            // node held the XW token for every unit in its
+                            // un-checkpointed replay window, disk holds some
+                            // state `S_m` (0 <= m <= k) of this window; pure
+                            // overwrite patches `P_1..P_k` applied in order
+                            // always converge to exact `S_k` (idempotently).
+                            tess_format::jnl::apply_unit_patch_spans(buf, &spans)?;
+                            if target_lsn != 0 {
+                                let _ = tess_format::block::set_lsn(buf, target_lsn);
+                                let _ = tess_format::block::reseal(buf);
                             }
                         }
                     }
