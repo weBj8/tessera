@@ -191,12 +191,14 @@ pub struct MgrView {
 pub enum ReclaimPhase {
     #[default]
     Idle,
-    /// Sent `NeedAlloc` to refresh `MgrView` and `peer_xw`.
-    RecallPeers,
+    /// Sent `NeedAlloc` to refresh `MgrView` and `peer_xw`. `hard` records
+    /// whether this reclaim was triggered at or below `hard_mark`.
+    RecallPeers { hard: bool },
     /// Downgraded peers' `XW` regions to `RO`; fetching their reported counts.
-    FetchAfterRecall,
-    /// Synchronized with peers when free blocks stood at `free_at`.
-    Synced { free_at: u64 },
+    FetchAfterRecall { hard: bool },
+    /// Synchronized with peers. Once `hard_done` is true, no further reclaim
+    /// is triggered until committed free space rises above `low_mark + 64`.
+    Synced { hard_done: bool },
 }
 
 /// This node's side of the allocation manager (§10.7): what it changed
@@ -375,9 +377,9 @@ impl MgrState {
             for ph in self.reclaim.values_mut() {
                 if matches!(
                     ph,
-                    ReclaimPhase::RecallPeers | ReclaimPhase::FetchAfterRecall
+                    ReclaimPhase::RecallPeers { .. } | ReclaimPhase::FetchAfterRecall { .. }
                 ) {
-                    *ph = ReclaimPhase::Synced { free_at: 0 };
+                    *ph = ReclaimPhase::Synced { hard_done: true };
                 }
             }
             return;
@@ -410,8 +412,8 @@ impl MgrState {
         }
         self.view = Some(v);
         for ph in self.reclaim.values_mut() {
-            if *ph == ReclaimPhase::FetchAfterRecall {
-                *ph = ReclaimPhase::Synced { free_at: u64::MAX };
+            if let ReclaimPhase::FetchAfterRecall { hard } = *ph {
+                *ph = ReclaimPhase::Synced { hard_done: hard };
             }
         }
         self.want_seed = sum.want_seed;
@@ -1335,7 +1337,7 @@ impl<L: LockBackend> Ctx<'_, L> {
             return Ok(());
         }
         if cur_free > low_mark {
-            if cur_free > low_mark.saturating_add(64) {
+            if self.tx.allocated == 0 && cur_free > low_mark.saturating_add(64) {
                 self.alloc.with_mgr_mut(|m| {
                     m.reclaim.remove(&slot_key);
                 });
@@ -1348,11 +1350,17 @@ impl<L: LockBackend> Ctx<'_, L> {
         match phase {
             ReclaimPhase::Idle => {
                 self.alloc.with_mgr_mut(|m| {
-                    m.reclaim.insert(slot_key, ReclaimPhase::RecallPeers);
+                    m.reclaim.insert(
+                        slot_key,
+                        ReclaimPhase::RecallPeers {
+                            hard: cur_free <= hard_mark,
+                        },
+                    );
                 });
                 Err(FsError::NeedAlloc)
             }
-            ReclaimPhase::RecallPeers => {
+            ReclaimPhase::RecallPeers { hard } => {
+                let hard = hard || cur_free <= hard_mark;
                 let peer_regions: Vec<(u16, u32)> = self.alloc.with_mgr(|m| {
                     m.view
                         .as_ref()
@@ -1368,7 +1376,7 @@ impl<L: LockBackend> Ctx<'_, L> {
                 if peer_regions.is_empty() {
                     self.alloc.with_mgr_mut(|m| {
                         m.reclaim
-                            .insert(slot_key, ReclaimPhase::Synced { free_at: cur_free });
+                            .insert(slot_key, ReclaimPhase::Synced { hard_done: hard });
                     });
                     return Ok(());
                 }
@@ -1377,24 +1385,17 @@ impl<L: LockBackend> Ctx<'_, L> {
                     self.need(key, tess_proto::types::Mode::Ro)?;
                 }
                 self.alloc.with_mgr_mut(|m| {
-                    m.reclaim.insert(slot_key, ReclaimPhase::FetchAfterRecall);
+                    m.reclaim
+                        .insert(slot_key, ReclaimPhase::FetchAfterRecall { hard });
                 });
                 Err(FsError::NeedAlloc)
             }
-            ReclaimPhase::FetchAfterRecall => Err(FsError::NeedAlloc),
-            ReclaimPhase::Synced { free_at } => {
-                let recorded = if free_at == u64::MAX || cur_free > free_at {
+            ReclaimPhase::FetchAfterRecall { .. } => Err(FsError::NeedAlloc),
+            ReclaimPhase::Synced { hard_done } => {
+                if !hard_done && cur_free <= hard_mark {
                     self.alloc.with_mgr_mut(|m| {
                         m.reclaim
-                            .insert(slot_key, ReclaimPhase::Synced { free_at: cur_free });
-                    });
-                    cur_free
-                } else {
-                    free_at
-                };
-                if cur_free <= hard_mark && recorded > hard_mark {
-                    self.alloc.with_mgr_mut(|m| {
-                        m.reclaim.insert(slot_key, ReclaimPhase::RecallPeers);
+                            .insert(slot_key, ReclaimPhase::RecallPeers { hard: true });
                     });
                     return Err(FsError::NeedAlloc);
                 }

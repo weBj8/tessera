@@ -3423,3 +3423,66 @@ fn move_alloc_off_disk_nonreg_and_stale_without_snaps_is_noop() {
         .unwrap();
     assert!(items.is_empty() && next.is_none());
 }
+
+/// Filling pool 0 with 16-block range mappings up to the metadata reserve
+/// (`hard_mark`) must return `FsError::NoSpace` without livelocking in
+/// `reclaim_pool` when a 16-block batch straddles `hard_mark`.
+#[test]
+fn reclaim_pool_multi_block_straddling_hard_mark_no_livelock() {
+    let mut c = Cluster::new(3);
+    c.alloc_mgr = Some(tess_core::allocmgr::AllocMgr::new());
+    for i in 0..3 {
+        c.alloc_sync_node(i, true);
+    }
+    for i in 0..3 {
+        c.alloc_sync_node(i, false);
+    }
+    let f = c.create(0, ROOT, "sysfill", mode::S_IFREG | 0o644).unwrap();
+    // Have node 1 allocate one block so node 1 holds a peer XW region.
+    let f1 = c.create(1, ROOT, "peer", mode::S_IFREG | 0o644).unwrap();
+    c.op(1, |x| x.map_whole_range_copies(f1, 0, 1)).unwrap();
+    c.alloc_sync_node(1, false);
+    c.alloc_sync_node(0, false);
+
+    // Map 16-block batches on node 0 until pool 0 hits the metadata reserve.
+    let mut blk = 0u64;
+    let mut hit_nospace = false;
+    for _ in 0..500 {
+        let mut need_allocs = 0usize;
+        let res = loop {
+            let r = c.nodes[0]
+                .as_mut()
+                .unwrap()
+                .map_whole_range_copies(f, blk, 16);
+            c.pump(0);
+            match r {
+                Err(FsError::Need) => {}
+                Err(FsError::NeedAlloc) => {
+                    need_allocs += 1;
+                    assert!(
+                        need_allocs <= 4,
+                        "reclaim_pool livelocked on blk {blk}: {need_allocs} NeedAlloc retries"
+                    );
+                    c.alloc_sync_node(0, false);
+                }
+                Err(FsError::NeedTok) => {
+                    let (k, m) = c.nodes[0].as_mut().unwrap().want_tok().unwrap();
+                    assert!(c.acquire(0, k, m));
+                }
+                other => break other,
+            }
+        };
+        match res {
+            Ok(_) => blk += 16,
+            Err(FsError::NoSpace) => {
+                hit_nospace = true;
+                break;
+            }
+            Err(e) => panic!("unexpected error at blk {blk}: {e:?}"),
+        }
+    }
+    assert!(
+        hit_nospace,
+        "expected pool 0 to hit metadata reserve NoSpace"
+    );
+}
