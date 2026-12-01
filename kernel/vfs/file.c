@@ -2548,6 +2548,8 @@ long tess_donate_ioctl(struct file *file, void __user *arg)
 		if (done_blks > 0) {
 			u64 bytes = done_blks * bs;
 
+			tess_statcache_invalidate(src);
+			tess_statcache_invalidate(dst);
 			tess_extcache_invalidate(src);
 			tess_extcache_invalidate(dst);
 			truncate_inode_pages_range(src->i_mapping, req.src_off,
@@ -2556,6 +2558,8 @@ long tess_donate_ioctl(struct file *file, void __user *arg)
 						   req.dst_off + bytes - 1);
 			if (req.dst_off + bytes > i_size_read(dst))
 				i_size_write(dst, req.dst_off + bytes);
+			tess_refresh(src);
+			tess_refresh(dst);
 			err = 0;
 		}
 		range_put_bytes(dst, TESS_MODE_XW, req.dst_off,
