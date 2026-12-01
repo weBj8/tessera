@@ -19,7 +19,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_channel};
@@ -120,9 +120,9 @@ struct Daemon {
     cluster_id: [u8; 16],
     raft: Option<Raft>,
     cfg: Option<ClusterConfig>,
-    addrs: BTreeMap<u32, SocketAddrV4>,
+    addrs: BTreeMap<u32, SocketAddr>,
     my_ip: [u8; 4],
-    out: BTreeMap<u32, (SocketAddrV4, SyncSender<Envelope>)>,
+    out: BTreeMap<u32, (SocketAddr, SyncSender<Envelope>)>,
     /// Proposals waiting for their commit: log index → (term, reply).
     pending: BTreeMap<u64, (u64, Reply)>,
     /// Requests forwarded to the leader.
@@ -195,11 +195,11 @@ fn seed() -> u64 {
 
 /// Sender thread to one peer: connects lazily, drops messages on errors
 /// (Raft retransmits).
-fn peer_sender(addr: SocketAddrV4, rx: Receiver<Envelope>) {
+fn peer_sender(addr: SocketAddr, rx: Receiver<Envelope>) {
     let mut conn: Option<TcpStream> = None;
     for env in rx {
         if conn.is_none() {
-            conn = TcpStream::connect_timeout(&addr.into(), Duration::from_secs(1))
+            conn = TcpStream::connect_timeout(&addr, Duration::from_secs(1))
                 .ok()
                 .inspect(|s| {
                     let _ = s.set_nodelay(true);
@@ -1621,7 +1621,7 @@ impl Daemon {
             };
             for n in c.nodes {
                 if n.id == id.node_id {
-                    self.my_ip = n.data.ip().octets();
+                    self.my_ip = n.ipv4_octets();
                 }
                 self.addrs.insert(n.id, n.admin());
             }
@@ -1717,7 +1717,10 @@ impl Daemon {
                 return Ok(());
             }
         }
-        let from_addr = SocketAddrV4::new(Ipv4Addr::from(env.from_ip), env.from_port);
+        let from_addr = SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::from(env.from_ip),
+            env.from_port,
+        ));
         if self.raft.is_none() {
             // Admission: the first leader message naming this host.
             if env.to_name.0 != self.o.name.as_bytes() || !matches!(env.body, PeerBody::Raft(_)) {
@@ -2293,7 +2296,7 @@ impl Daemon {
         let me = self.me();
         let Some(c) = self.cfg.as_ref() else { return };
         if let Some(n) = c.nodes.iter().find(|n| n.id == me) {
-            self.my_ip = n.data.ip().octets();
+            self.my_ip = n.ipv4_octets();
         }
         if let Some(p) = self.o.export.as_ref()
             && let Err(e) = c.store(p)

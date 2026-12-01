@@ -672,7 +672,7 @@ void tess_run_actions_ctx(struct tess_action_ctx *ctx)
 	while (tess_node_pop_action(tm.node, &a)) {
 		switch (a.kind) {
 		case TESS_ACT_CONNECT:
-			if (tess_tcp_connect(a.conn, a.ipv4, a.port))
+			if (tess_tcp_connect(a.conn, a.family, a.addr, a.port))
 				tess_node_closed(tm.node, a.conn, ktime_get_ns());
 			break;
 		case TESS_ACT_SEND:
@@ -740,17 +740,29 @@ void tess_run_actions_ctx(struct tess_action_ctx *ctx)
 			break;
 		}
 	}
-	/* The listener follows this node's data endpoint in the view: it
-	 * binds that address only, not every interface (§13.1). */
-	if (!tm.stopping &&
-	    (tess_node_listen_port(tm.node) != tm.listen_port ||
-	     tess_node_listen_ip(tm.node) != tm.listen_ip)) {
-		u16 port = tess_node_listen_port(tm.node);
-		__be32 ip = (__force __be32)tess_node_listen_ip(tm.node);
+	/* Listeners follow this node's configured data endpoints in the view:
+	 * bind each configured IPv4/IPv6 address, not every interface (§13.1). */
+	if (!tm.stopping) {
+		struct tess_listen_ep want[TESS_MAX_LISTENERS];
+		u32 n = min_t(u32, tess_node_listen_count(tm.node),
+			      TESS_MAX_LISTENERS);
+		bool changed = (n != tm.n_listeners);
+		u32 i;
 
-		tess_tcp_stop_listen();
-		if (tess_tcp_listen(ip, port))
-			pr_err("tessera: cannot listen on %pI4:%u\n", &ip, port);
+		memset(want, 0, sizeof(want));
+		for (i = 0; i < n; i++) {
+			tess_node_listen_at(tm.node, i, &want[i].family,
+					    want[i].addr, &want[i].port);
+			if (!changed &&
+			    memcmp(&want[i], &tm.listen_eps[i],
+				   sizeof(want[i])) != 0)
+				changed = true;
+		}
+		if (changed) {
+			tess_tcp_stop_listen();
+			if (n && tess_tcp_listen_multi(want, n))
+				pr_err("tessera: failed to bind data listeners\n");
+		}
 	}
 }
 

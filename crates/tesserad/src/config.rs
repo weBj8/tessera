@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -881,8 +881,11 @@ pub struct NodeConfig {
     pub id: u32,
     /// Host name; `tesserad` finds its own entry by it.
     pub name: String,
-    /// Data network endpoint (`ip:port`).
-    pub data: SocketAddrV4,
+    /// Primary data network endpoint (`ip:port` or `[ipv6]:port`, §13.1).
+    pub data: SocketAddr,
+    /// Additional data network endpoints for multi-path failover (§13.1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_addrs: Vec<SocketAddr>,
     /// Quorum node: a voting member of the config store (§14.1, §14.2).
     #[serde(default)]
     pub quorum: bool,
@@ -915,11 +918,34 @@ pub struct NodeConfig {
 impl NodeConfig {
     /// Admin endpoint of the node's `tesserad` (same address as the data
     /// network in this build).
-    pub fn admin(&self) -> SocketAddrV4 {
-        SocketAddrV4::new(
-            *self.data.ip(),
+    pub fn admin(&self) -> SocketAddr {
+        SocketAddr::new(
+            self.data.ip(),
             self.admin_port.unwrap_or(crate::proto::ADMIN_PORT),
         )
+    }
+
+    /// Primary IPv4 octets for legacy peer-envelope headers (zero for pure IPv6).
+    pub fn ipv4_octets(&self) -> [u8; 4] {
+        match self.data.ip() {
+            IpAddr::V4(v4) => v4.octets(),
+            IpAddr::V6(_) => self
+                .data_addrs
+                .iter()
+                .find_map(|a| match a.ip() {
+                    IpAddr::V4(v4) => Some(v4.octets()),
+                    IpAddr::V6(_) => None,
+                })
+                .unwrap_or([0; 4]),
+        }
+    }
+}
+
+/// Convert a [`SocketAddr`] (IPv4 or IPv6) to a kernel [`Endpoint`] (§13.1).
+pub fn socket_to_endpoint(a: SocketAddr) -> Endpoint {
+    match a {
+        SocketAddr::V4(v4) => Endpoint::v4(v4.ip().octets(), v4.port()),
+        SocketAddr::V6(v6) => Endpoint::v6(v6.ip().octets(), v6.port()),
     }
 }
 
@@ -1037,6 +1063,7 @@ impl ClusterConfig {
                 a.id != b.id
                     || a.name != b.name
                     || a.data != b.data
+                    || a.data_addrs != b.data_addrs
                     || a.manager != b.manager
                     || a.down != b.down
                     || a.incarnation != b.incarnation
@@ -1161,6 +1188,19 @@ impl ClusterConfig {
             }
             if n.data.port() == 0 || n.data.ip().is_unspecified() || !addrs.insert(n.data) {
                 return Err(invalid(format!("bad or duplicate data address {}", n.data)));
+            }
+            if n.data_addrs.len() >= tess_proto::ctl::MAX_NODE_ENDPOINTS {
+                return Err(invalid(format!(
+                    "node {} ({}): at most {} data addresses allowed",
+                    n.id,
+                    n.name,
+                    tess_proto::ctl::MAX_NODE_ENDPOINTS
+                )));
+            }
+            for &extra in &n.data_addrs {
+                if extra.port() == 0 || extra.ip().is_unspecified() || !addrs.insert(extra) {
+                    return Err(invalid(format!("bad or duplicate data address {extra}")));
+                }
             }
             if n.manager && self.cluster.level < 10 {
                 return Err(invalid(format!(
@@ -1433,7 +1473,7 @@ impl ClusterConfig {
         &mut self,
         id: Option<u32>,
         name: &str,
-        data: SocketAddrV4,
+        data: SocketAddr,
         quorum: bool,
     ) -> Result<u32, ConfigError> {
         self.add_node_with_roles(id, name, data, quorum, false)
@@ -1444,7 +1484,20 @@ impl ClusterConfig {
         &mut self,
         id: Option<u32>,
         name: &str,
-        data: SocketAddrV4,
+        data: SocketAddr,
+        quorum: bool,
+        manager: bool,
+    ) -> Result<u32, ConfigError> {
+        self.add_node_with_addrs(id, name, data, Vec::new(), quorum, manager)
+    }
+
+    /// [`ClusterConfig::add_node_with_roles`] with additional data-network endpoints (§13.1).
+    pub fn add_node_with_addrs(
+        &mut self,
+        id: Option<u32>,
+        name: &str,
+        data: SocketAddr,
+        data_addrs: Vec<SocketAddr>,
         quorum: bool,
         manager: bool,
     ) -> Result<u32, ConfigError> {
@@ -1460,6 +1513,7 @@ impl ClusterConfig {
             id,
             name: name.to_owned(),
             data,
+            data_addrs,
             quorum,
             manager,
             down: false,
@@ -2273,10 +2327,13 @@ impl ClusterConfig {
             .filter(|n| !n.down)
             .map(|n| Member {
                 node: n.id,
-                tcp: Endpoint {
-                    ipv4: n.data.ip().octets(),
-                    port: n.data.port(),
-                },
+                tcp: socket_to_endpoint(n.data),
+                extra_tcp: n
+                    .data_addrs
+                    .iter()
+                    .copied()
+                    .map(socket_to_endpoint)
+                    .collect(),
                 incarnation: n.incarnation,
             })
             .collect();
@@ -2315,14 +2372,18 @@ pub fn parse_hex16(s: &str) -> Result<[u8; 16], ConfigError> {
     Ok(out)
 }
 
-/// Parse `ip[:port]` with [`DEFAULT_PORT`].
-pub fn parse_endpoint(s: &str) -> Result<SocketAddrV4, ConfigError> {
-    if let Ok(a) = s.parse::<SocketAddrV4>() {
+/// Parse `ip[:port]` or `[ipv6][:port]` with [`DEFAULT_PORT`] (§13.1).
+pub fn parse_endpoint(s: &str) -> Result<SocketAddr, ConfigError> {
+    if let Ok(a) = s.parse::<SocketAddr>() {
         return Ok(a);
     }
-    s.parse::<Ipv4Addr>()
-        .map(|ip| SocketAddrV4::new(ip, DEFAULT_PORT))
-        .map_err(|_| invalid(format!("bad address {s:?}")))
+    if let Ok(ip) = s.parse::<Ipv4Addr>() {
+        return Ok(SocketAddr::new(IpAddr::V4(ip), DEFAULT_PORT));
+    }
+    if let Ok(ip) = s.parse::<Ipv6Addr>() {
+        return Ok(SocketAddr::new(IpAddr::V6(ip), DEFAULT_PORT));
+    }
+    Err(invalid(format!("bad address {s:?}")))
 }
 
 #[cfg(test)]
@@ -2456,7 +2517,7 @@ mod tests {
         assert_eq!(ClusterConfig::parse(&text).unwrap(), c);
         let m = c.membership(2).unwrap();
         assert_eq!(m.members.len(), 3);
-        assert_eq!(m.members[2].tcp.ipv4, [10, 88, 0, 13]);
+        assert_eq!(m.members[2].tcp.ipv4(), [10, 88, 0, 13]);
         assert_eq!(m.members[2].tcp.port, DEFAULT_PORT);
         assert!(c.membership(9).is_err());
     }

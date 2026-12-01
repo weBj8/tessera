@@ -10,11 +10,13 @@
  * (so a final Goodbye goes out), then frees the socket.
  */
 #include <linux/in.h>
+#include <linux/in6.h>
 #include <linux/ktime.h>
 #include <linux/slab.h>
 #include <linux/tcp.h>
 #include <net/sock.h>
 #include <net/tcp.h>
+#include <net/ipv6.h>
 
 #include "../tessera.h"
 
@@ -66,7 +68,8 @@ struct tess_conn {
 	u64 id;
 	bool dead;			/* under tm.conns_lock */
 	struct socket *sock;
-	struct sockaddr_in peer;	/* outgoing only */
+	struct sockaddr_storage peer;	/* outgoing only (IPv4 or IPv6) */
+	int peer_len;
 	/* Per-connection framing & BLAKE2s TX MAC lock (§11.10): guarantees
 	 * tx_seq order matches c->txq insertion order without tm.lock. */
 	struct mutex tx_proto_lock;
@@ -95,7 +98,7 @@ struct tess_conn {
 	u8 tailbuf[20];
 };
 
-static void (*listener_old_data_ready)(struct sock *sk);
+static void (*listener_old_data_ready[TESS_MAX_LISTENERS])(struct sock *sk);
 
 static void conn_put(struct tess_conn *c)
 {
@@ -890,14 +893,15 @@ static void conn_connect(struct work_struct *w)
 	struct socket *sock;
 	int err;
 
-	err = sock_create_kern(&init_net, AF_INET, SOCK_STREAM, IPPROTO_TCP, &sock);
+	err = sock_create_kern(&init_net, c->peer.ss_family, SOCK_STREAM,
+			       IPPROTO_TCP, &sock);
 	if (err) {
 		conn_failed(c);
 		return;
 	}
 	sock->sk->sk_sndtimeo = TESS_CONNECT_TIMEOUT;
 	err = kernel_connect(sock, (struct sockaddr_unsized *)&c->peer,
-			     sizeof(c->peer), 0);
+			     c->peer_len, 0);
 	if (err) {
 		sock_release(sock);
 		conn_failed(c);
@@ -980,15 +984,28 @@ static void conn_insert(struct tess_conn *c)
 	spin_unlock(&tm.conns_lock);
 }
 
-int tess_tcp_connect(u64 id, const u8 ipv4[4], u16 port)
+int tess_tcp_connect(u64 id, u8 family, const u8 addr[16], u16 port)
 {
 	struct tess_conn *c = conn_alloc(id);
 
 	if (!c)
 		return -ENOMEM;
-	c->peer.sin_family = AF_INET;
-	c->peer.sin_port = htons(port);
-	memcpy(&c->peer.sin_addr.s_addr, ipv4, 4);
+	memset(&c->peer, 0, sizeof(c->peer));
+	if (family == 6) {
+		struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&c->peer;
+
+		a6->sin6_family = AF_INET6;
+		a6->sin6_port = htons(port);
+		memcpy(&a6->sin6_addr, addr, 16);
+		c->peer_len = sizeof(*a6);
+	} else {
+		struct sockaddr_in *a4 = (struct sockaddr_in *)&c->peer;
+
+		a4->sin_family = AF_INET;
+		a4->sin_port = htons(port);
+		memcpy(&a4->sin_addr.s_addr, addr, 4);
+		c->peer_len = sizeof(*a4);
+	}
 	conn_insert(c);
 	queue_work(tm.wq, &c->connect_work);
 	return 0;
@@ -1357,23 +1374,27 @@ static void tess_listen_data_ready(struct sock *sk)
 
 static void tess_accept(struct work_struct *w)
 {
-	mutex_lock(&tm.lock);
-	while (tm.listener) {
-		struct socket *ns;
-		struct tess_conn *c;
+	u32 i;
 
-		if (kernel_accept(tm.listener, &ns, O_NONBLOCK))
-			break;
-		c = conn_alloc(tess_node_accepted(tm.node, ktime_get_ns()));
-		if (!c) {
-			sock_release(ns);
-			/* The core expires the half-open id after HELLO_TIMEOUT. */
-			continue;
+	mutex_lock(&tm.lock);
+	for (i = 0; i < tm.n_listeners; i++) {
+		while (tm.listeners[i]) {
+			struct socket *ns;
+			struct tess_conn *c;
+
+			if (kernel_accept(tm.listeners[i], &ns, O_NONBLOCK))
+				break;
+			c = conn_alloc(tess_node_accepted(tm.node, ktime_get_ns()));
+			if (!c) {
+				sock_release(ns);
+				/* The core expires the half-open id after HELLO_TIMEOUT. */
+				continue;
+			}
+			c->sock = ns;
+			conn_insert(c);
+			conn_hook(c);
+			queue_work(tm.wq, &c->rx_work);
 		}
-		c->sock = ns;
-		conn_insert(c);
-		conn_hook(c);
-		queue_work(tm.wq, &c->rx_work);
 	}
 	mutex_unlock(&tm.lock);
 }
@@ -1383,24 +1404,39 @@ void tess_tcp_init(void)
 	INIT_WORK(&tm.accept_work, tess_accept);
 }
 
-int tess_tcp_listen(__be32 ip, u16 port)
+static int listen_one(const struct tess_listen_ep *ep, u32 idx)
 {
-	struct sockaddr_in a = {
-		.sin_family = AF_INET,
-		.sin_port = htons(port),
-		.sin_addr.s_addr = ip,
-	};
+	struct sockaddr_storage ss;
 	struct socket *s;
-	int err;
+	int af, slen, err;
 
-	lockdep_assert_held(&tm.lock);
-	if (!port)
+	if (!ep->port)
 		return 0;
-	err = sock_create_kern(&init_net, AF_INET, SOCK_STREAM, IPPROTO_TCP, &s);
+	memset(&ss, 0, sizeof(ss));
+	if (ep->family == 6) {
+		struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&ss;
+
+		af = AF_INET6;
+		a6->sin6_family = AF_INET6;
+		a6->sin6_port = htons(ep->port);
+		memcpy(&a6->sin6_addr, ep->addr, 16);
+		slen = sizeof(*a6);
+	} else {
+		struct sockaddr_in *a4 = (struct sockaddr_in *)&ss;
+
+		af = AF_INET;
+		a4->sin_family = AF_INET;
+		a4->sin_port = htons(ep->port);
+		memcpy(&a4->sin_addr.s_addr, ep->addr, 4);
+		slen = sizeof(*a4);
+	}
+	err = sock_create_kern(&init_net, af, SOCK_STREAM, IPPROTO_TCP, &s);
 	if (err)
 		return err;
 	sock_set_reuseaddr(s->sk);
-	err = kernel_bind(s, (struct sockaddr_unsized *)&a, sizeof(a));
+	if (af == AF_INET6)
+		ip6_sock_set_v6only(s->sk);
+	err = kernel_bind(s, (struct sockaddr_unsized *)&ss, slen);
 	if (!err)
 		err = kernel_listen(s, 64);
 	if (err) {
@@ -1408,31 +1444,58 @@ int tess_tcp_listen(__be32 ip, u16 port)
 		return err;
 	}
 	write_lock_bh(&s->sk->sk_callback_lock);
-	listener_old_data_ready = s->sk->sk_data_ready;
+	listener_old_data_ready[idx] = s->sk->sk_data_ready;
 	s->sk->sk_user_data = &tm;
 	s->sk->sk_data_ready = tess_listen_data_ready;
 	write_unlock_bh(&s->sk->sk_callback_lock);
-	tm.listener = s;
-	tm.listen_port = port;
-	tm.listen_ip = (__force u32)ip;
-	pr_info("tessera: listening on %pI4:%u\n", &ip, port);
-	queue_work(tm.wq, &tm.accept_work);
+	tm.listeners[idx] = s;
+	tm.listen_eps[idx] = *ep;
+	if (af == AF_INET6)
+		pr_info("tessera: listening on [%pI6c]:%u\n", ep->addr,
+			ep->port);
+	else
+		pr_info("tessera: listening on %pI4:%u\n", ep->addr, ep->port);
+	return 0;
+}
+
+int tess_tcp_listen_multi(const struct tess_listen_ep *eps, u32 n)
+{
+	u32 i;
+	int err = 0;
+
+	lockdep_assert_held(&tm.lock);
+	n = min_t(u32, n, TESS_MAX_LISTENERS);
+	for (i = 0; i < n; i++) {
+		err = listen_one(&eps[i], i);
+		if (err) {
+			tm.n_listeners = i;
+			tess_tcp_stop_listen();
+			return err;
+		}
+	}
+	tm.n_listeners = n;
+	if (n)
+		queue_work(tm.wq, &tm.accept_work);
 	return 0;
 }
 
 void tess_tcp_stop_listen(void)
 {
-	struct socket *s = tm.listener;
+	u32 i;
 
 	lockdep_assert_held(&tm.lock);
-	if (!s)
-		return;
-	write_lock_bh(&s->sk->sk_callback_lock);
-	s->sk->sk_user_data = NULL;
-	s->sk->sk_data_ready = listener_old_data_ready;
-	write_unlock_bh(&s->sk->sk_callback_lock);
-	tm.listener = NULL;
-	tm.listen_port = 0;
-	tm.listen_ip = 0;
-	sock_release(s);
+	for (i = 0; i < tm.n_listeners && i < TESS_MAX_LISTENERS; i++) {
+		struct socket *s = tm.listeners[i];
+
+		if (!s)
+			continue;
+		write_lock_bh(&s->sk->sk_callback_lock);
+		s->sk->sk_user_data = NULL;
+		s->sk->sk_data_ready = listener_old_data_ready[i];
+		write_unlock_bh(&s->sk->sk_callback_lock);
+		tm.listeners[i] = NULL;
+		memset(&tm.listen_eps[i], 0, sizeof(tm.listen_eps[i]));
+		sock_release(s);
+	}
+	tm.n_listeners = 0;
 }

@@ -795,7 +795,15 @@ struct tess_rx_direct {
 struct tess_action {
   uint32_t kind;
   uint16_t port;
+  /**
+   * Address family of `TESS_ACT_CONNECT` (`4` = IPv4, `6` = IPv6, §13.1).
+   */
+  uint8_t family;
   uint8_t ipv4[4];
+  /**
+   * Full address bytes (`addr[..4]` for IPv4, `addr[..16]` for IPv6, §13.1).
+   */
+  uint8_t addr[16];
   uint64_t conn;
   const uint8_t *data;
   size_t len;
@@ -1413,6 +1421,27 @@ uint16_t tess_node_listen_port(const struct tess_node *n);
  * `n` must be live.
  */
 uint32_t tess_node_listen_ip(const struct tess_node *n);
+
+/**
+ * Number of configured local data endpoints (IPv4 and/or IPv6, §13.1).
+ *
+ * # Safety
+ * `n` must be live.
+ */
+uint32_t tess_node_listen_count(const struct tess_node *n);
+
+/**
+ * Read local data endpoint `idx` (`family` = 4 or 6, `addr[16]`, `port`).
+ * Returns `1` if `idx` is in range, else `0`.
+ *
+ * # Safety
+ * `n` must be live; `family`, `addr` (16 bytes), and `port` writable.
+ */
+uint8_t tess_node_listen_at(const struct tess_node *n,
+                            uint32_t idx,
+                            uint8_t *family,
+                            uint8_t *addr,
+                            uint16_t *port);
 
 /**
  * Periodic timer.

@@ -75,6 +75,14 @@ struct tess_net_view {
 	struct tess_served_entry served[TESS_NET_VIEW_MAX_NSDS];
 };
 
+#define TESS_MAX_LISTENERS 4
+
+struct tess_listen_ep {
+	u8 family;
+	u8 addr[16];
+	u16 port;
+};
+
 struct tess_call_bucket {
 	spinlock_t lock;
 	struct hlist_head head;
@@ -112,9 +120,9 @@ struct tess_module {
 	struct work_struct svc_hb_work;
 	spinlock_t conns_lock;
 	struct hlist_head conns_ht[TESS_CONN_BUCKETS]; /* RCU-protected */
-	struct socket *listener;	/* under lock */
-	u16 listen_port;
-	u32 listen_ip;	/* as tess_node_listen_ip */
+	struct socket *listeners[TESS_MAX_LISTENERS];	/* under lock */
+	struct tess_listen_ep listen_eps[TESS_MAX_LISTENERS];
+	u32 n_listeners;
 	struct work_struct accept_work;
 	bool stopping;
 	struct tess_call_bucket calls_ht[TESS_CALL_BUCKETS];
@@ -242,9 +250,9 @@ static inline void tess_run_actions(void)
 
 /* net/tcp.c */
 void tess_tcp_init(void);
-int tess_tcp_listen(__be32 ip, u16 port);	/* caller holds tm.lock */
+int tess_tcp_listen_multi(const struct tess_listen_ep *eps, u32 n); /* caller holds tm.lock */
 void tess_tcp_stop_listen(void);	/* caller holds tm.lock */
-int tess_tcp_connect(u64 id, const u8 ipv4[4], u16 port);
+int tess_tcp_connect(u64 id, u8 family, const u8 addr[16], u16 port);
 /* Queues `data` (len bytes) and owns it: freed with tess_kfree(data, cap). */
 int tess_tcp_send(u64 id, u8 *data, size_t len, size_t cap);
 /* Scatter-gather send: head[..head_len], bulk[..bulk_len], tail[..tail_len].

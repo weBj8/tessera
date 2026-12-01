@@ -8,7 +8,7 @@
 //! The config store across real `tesserad` processes on localhost: bootstrap,
 //! admission of new nodes, voter promotion, leader failure, restart.
 
-use std::net::SocketAddrV4;
+use std::net::{SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -77,8 +77,8 @@ fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
     }
 }
 
-fn ep(port: u16) -> SocketAddrV4 {
-    SocketAddrV4::new([127, 0, 0, 1].into(), port)
+fn ep(port: u16) -> SocketAddr {
+    SocketAddr::V4(SocketAddrV4::new([127, 0, 0, 1].into(), port))
 }
 
 #[test]

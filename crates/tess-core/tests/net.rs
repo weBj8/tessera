@@ -53,10 +53,8 @@ fn view_k(n: u32, epoch: u64, local: u32, auth_key: [u8; 32]) -> Membership {
         members: (1..=n)
             .map(|i| Member {
                 node: i,
-                tcp: Endpoint {
-                    ipv4: [10, 0, 0, i as u8],
-                    port: 1191,
-                },
+                tcp: Endpoint::v4([10, 0, 0, i as u8], 1191),
+                extra_tcp: Vec::new(),
                 incarnation: 0,
             })
             .collect(),
@@ -122,8 +120,12 @@ impl Net {
 
     fn apply(&mut self, i: usize, a: Action) {
         match a {
-            Action::Connect { conn, ipv4, port } => {
-                let j = self.addrs.iter().position(|x| *x == (ipv4, port)).unwrap();
+            Action::Connect { conn, endpoint } => {
+                let j = self
+                    .addrs
+                    .iter()
+                    .position(|x| *x == (endpoint.ipv4(), endpoint.port))
+                    .unwrap();
                 if self.dead[j] {
                     self.nodes[i].node_mut().on_closed(conn, self.now);
                     return;
@@ -2080,4 +2082,203 @@ fn self_fence_emitted_before_hello_reply_on_newer_epoch() {
         fence_pos < send_pos,
         "SelfFence ({fence_pos}) must precede HelloReply ({send_pos})"
     );
+}
+
+/// Multi-address data network, IPv6 endpoints, and single-path failover (§13.1):
+/// - dual-homed nodes (IPv4 + IPv6 endpoints) stripe `tcp_conns` across distinct paths;
+/// - cutting the primary path promotes the surviving auxiliary path immediately so the
+///   peer stays `PeerState::Up` (no expel), failing only in-flight RPCs on the dead socket
+///   for immediate retry over the surviving path;
+/// - only when ALL paths fail does the peer transition to `PeerState::Down`, and redials
+///   rotate across endpoints automatically.
+#[test]
+fn multipath_failover_and_ipv6_endpoints() {
+    use tess_proto::ctl::{AF_IPV4, AF_IPV6};
+    use tess_proto::frame::Svc;
+    use tess_proto::types::TessErr;
+
+    let ep1_a = Endpoint::v4([10, 10, 0, 1], 1191);
+    let ep1_b = Endpoint::v6([0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 1191);
+    let ep2_a = Endpoint::v4([10, 10, 0, 2], 1191);
+    let ep2_b = Endpoint::v6([0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], 1191);
+    assert_eq!(ep1_a.family, AF_IPV4);
+    assert_eq!(ep1_b.family, AF_IPV6);
+    assert!(ep1_b.is_ipv6());
+
+    let mk_view = |local: u32| Membership {
+        cluster_id: [0xd9; 16],
+        epoch: 1,
+        local,
+        members: vec![
+            Member {
+                node: 1,
+                tcp: ep1_a,
+                extra_tcp: vec![ep1_b],
+                incarnation: 0,
+            },
+            Member {
+                node: 2,
+                tcp: ep2_a,
+                extra_tcp: vec![ep2_b],
+                incarnation: 0,
+            },
+        ],
+        auth_key: [0; 32],
+        ping_ms: 1000,
+        peer_timeout_ms: 5000,
+    };
+
+    let mut n1 = Node::new([1; 16]);
+    let mut n2 = Node::new([2; 16]);
+    n1.set_conns_per_peer(2);
+    n2.set_conns_per_peer(2);
+    n1.set_membership(mk_view(1), 1).unwrap();
+    n2.set_membership(mk_view(2), 1).unwrap();
+    assert_eq!(n1.listen_endpoints(), vec![ep1_a, ep1_b]);
+    assert_eq!(n2.listen_endpoints(), vec![ep2_a, ep2_b]);
+
+    let mut links: BTreeMap<(usize, u64), (usize, u64)> = BTreeMap::new();
+    let mut dialed_eps: Vec<(u64, Endpoint)> = Vec::new();
+    let mut wire: VecDeque<(usize, u64, Vec<u8>)> = VecDeque::new();
+    let mut now = 10u64;
+
+    let pump = |n1: &mut Node,
+                n2: &mut Node,
+                links: &mut BTreeMap<(usize, u64), (usize, u64)>,
+                dialed_eps: &mut Vec<(u64, Endpoint)>,
+                wire: &mut VecDeque<(usize, u64, Vec<u8>)>,
+                replies: &mut Vec<(u64, TessErr)>,
+                now: u64| {
+        for _ in 0..200 {
+            let mut moved = false;
+            for side in 0..2 {
+                loop {
+                    let act = if side == 0 {
+                        n1.pop_action()
+                    } else {
+                        n2.pop_action()
+                    };
+                    let Some(a) = act else { break };
+                    moved = true;
+                    match a {
+                        Action::Connect { conn, endpoint } => {
+                            dialed_eps.push((conn, endpoint));
+                            let peer_node = if side == 0 { &mut *n2 } else { &mut *n1 };
+                            let acc = peer_node.on_accepted(now);
+                            let peer_side = 1 - side;
+                            links.insert((side, conn), (peer_side, acc));
+                            links.insert((peer_side, acc), (side, conn));
+                            let node2 = if side == 0 { &mut *n1 } else { &mut *n2 };
+                            node2.on_connected(conn, now);
+                        }
+                        Action::Send { conn, bytes } => {
+                            if let Some(&(ps, pc)) = links.get(&(side, conn)) {
+                                wire.push_back((ps, pc, bytes));
+                            }
+                        }
+                        Action::Close { conn } => {
+                            if let Some((ps, pc)) = links.remove(&(side, conn)) {
+                                links.remove(&(ps, pc));
+                            }
+                        }
+                        Action::Request(req) => {
+                            let node2 = if side == 0 { &mut *n1 } else { &mut *n2 };
+                            node2.reply(
+                                req.from,
+                                req.xid,
+                                req.service,
+                                req.op,
+                                TessErr::Ok,
+                                b"ok",
+                                &[],
+                            );
+                        }
+                        Action::Reply { xid, status, .. } => {
+                            replies.push((xid, status));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some((side, c, bytes)) = wire.pop_front() {
+                moved = true;
+                let node = if side == 0 { &mut *n1 } else { &mut *n2 };
+                node.on_recv(c, &bytes, now);
+            }
+            if !moved {
+                break;
+            }
+        }
+    };
+
+    let mut replies = Vec::new();
+    pump(
+        &mut n1,
+        &mut n2,
+        &mut links,
+        &mut dialed_eps,
+        &mut wire,
+        &mut replies,
+        now,
+    );
+
+    // Both IPv4 (primary) and IPv6 (auxiliary) endpoints were dialed!
+    assert_eq!(dialed_eps.len(), 2, "dialed={dialed_eps:?}");
+    assert_eq!(dialed_eps[0].1, ep2_a, "primary dials IPv4 endpoint");
+    assert_eq!(dialed_eps[1].1, ep2_b, "aux lane dials IPv6 endpoint");
+    let primary_conn = dialed_eps[0].0;
+    let aux_conn = dialed_eps[1].0;
+    assert_eq!(n1.status().peers[0].state, PeerState::Up);
+
+    // Start an RPC on the primary path, then cut ONLY the primary path (pulling NIC 1!).
+    let xid1 = n1.call(2, Svc::Tok, 1, b"req1", &[]).unwrap();
+    // Simulate primary NIC cable pulled before reply returns.
+    if let Some((ps, pc)) = links.remove(&(0, primary_conn)) {
+        links.remove(&(ps, pc));
+    }
+    now += 100_000;
+    n1.on_closed(primary_conn, now);
+
+    // Peer MUST stay Up (auxiliary IPv6 path promoted to primary; no node expel!).
+    assert_eq!(
+        n1.status().peers[0].state,
+        PeerState::Up,
+        "surviving IPv6 path must keep peer Up when primary IPv4 path fails"
+    );
+    // In-flight RPC on dead socket fails cleanly for immediate caller retry...
+    pump(
+        &mut n1,
+        &mut n2,
+        &mut links,
+        &mut dialed_eps,
+        &mut wire,
+        &mut replies,
+        now,
+    );
+    assert!(
+        replies.contains(&(xid1, TessErr::Shutdown)),
+        "in-flight RPC on cut path must fail cleanly for retry: {replies:?}"
+    );
+    // ...and retry succeeds immediately over the promoted IPv6 path!
+    let xid2 = n1.call(2, Svc::Tok, 1, b"req2", &[]).unwrap();
+    pump(
+        &mut n1,
+        &mut n2,
+        &mut links,
+        &mut dialed_eps,
+        &mut wire,
+        &mut replies,
+        now,
+    );
+    assert!(
+        replies.contains(&(xid2, TessErr::Ok)),
+        "retried RPC must succeed over surviving IPv6 path: {replies:?}"
+    );
+
+    // Only when the last surviving path is ALSO cut does the peer go Down!
+    if let Some((ps, pc)) = links.remove(&(0, aux_conn)) {
+        links.remove(&(ps, pc));
+    }
+    n1.on_closed(aux_conn, now + 100);
+    assert_eq!(n1.status().peers[0].state, PeerState::Down);
 }

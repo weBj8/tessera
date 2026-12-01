@@ -182,7 +182,11 @@ pub const TESS_ESHIP: i32 = -66;
 pub struct tess_action {
     pub kind: u32,
     pub port: u16,
+    /// Address family of `TESS_ACT_CONNECT` (`4` = IPv4, `6` = IPv6, §13.1).
+    pub family: u8,
     pub ipv4: [u8; 4],
+    /// Full address bytes (`addr[..4]` for IPv4, `addr[..16]` for IPv6, §13.1).
+    pub addr: [u8; 16],
     pub conn: u64,
     pub data: *const u8,
     pub len: usize,
@@ -545,7 +549,56 @@ pub unsafe extern "C" fn tess_node_listen_ip(n: *const tess_node) -> u32 {
     n.svc
         .node()
         .listen_endpoint()
-        .map_or(0, |e| u32::from_ne_bytes(e.ipv4))
+        .map_or(0, |e| u32::from_ne_bytes(e.ipv4()))
+}
+
+/// Number of configured local data endpoints (IPv4 and/or IPv6, §13.1).
+///
+/// # Safety
+/// `n` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_listen_count(n: *const tess_node) -> u32 {
+    // SAFETY: caller contract.
+    let Some(n) = (unsafe { n.as_ref() }) else {
+        return 0;
+    };
+    n.svc.node().listen_endpoints().len() as u32
+}
+
+/// Read local data endpoint `idx` (`family` = 4 or 6, `addr[16]`, `port`).
+/// Returns `1` if `idx` is in range, else `0`.
+///
+/// # Safety
+/// `n` must be live; `family`, `addr` (16 bytes), and `port` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_listen_at(
+    n: *const tess_node,
+    idx: u32,
+    family: *mut u8,
+    addr: *mut u8,
+    port: *mut u16,
+) -> u8 {
+    // SAFETY: caller contract.
+    let Some(n) = (unsafe { n.as_ref() }) else {
+        return 0;
+    };
+    let eps = n.svc.node().listen_endpoints();
+    let Some(ep) = eps.get(idx as usize) else {
+        return 0;
+    };
+    // SAFETY: caller contract.
+    unsafe {
+        if !family.is_null() {
+            *family = ep.family;
+        }
+        if !addr.is_null() {
+            core::ptr::copy_nonoverlapping(ep.addr.as_ptr(), addr, 16);
+        }
+        if !port.is_null() {
+            *port = ep.port;
+        }
+    }
+    1
 }
 
 /// Periodic timer.
@@ -809,7 +862,9 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
     let mut r = tess_action {
         kind: TESS_ACT_NONE,
         port: 0,
+        family: 0,
         ipv4: [0; 4],
+        addr: [0; 16],
         conn: 0,
         data: core::ptr::null(),
         len: 0,
@@ -834,11 +889,13 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
     };
     let mut data = false;
     match a {
-        Out::Net(Action::Connect { conn, ipv4, port }) => {
+        Out::Net(Action::Connect { conn, endpoint }) => {
             r.kind = TESS_ACT_CONNECT;
             r.conn = conn;
-            r.ipv4 = ipv4;
-            r.port = port;
+            r.family = endpoint.family;
+            r.ipv4 = endpoint.ipv4();
+            r.addr = endpoint.addr;
+            r.port = endpoint.port;
         }
         Out::Net(Action::Send { conn, bytes }) => {
             r.kind = TESS_ACT_SEND;

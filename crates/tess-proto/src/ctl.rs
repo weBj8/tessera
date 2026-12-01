@@ -95,12 +95,52 @@ pub struct Lease {
     pub epoch: u64,
 }
 
-/// One data-network endpoint of a member (§13.1, TCP only for now).
+/// Address family of a data-network [`Endpoint`] (§13.1).
+pub const AF_IPV4: u8 = 4;
+pub const AF_IPV6: u8 = 6;
+/// Maximum configured data endpoints per member (1 primary + 3 extra, §13.1).
+pub const MAX_NODE_ENDPOINTS: usize = 4;
+
+/// One data-network endpoint of a member (§13.1, IPv4 or IPv6 TCP).
 #[derive(Wire, Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
 pub struct Endpoint {
-    pub ipv4: [u8; 4],
+    /// `AF_IPV4` (4, IPv4 octets in `addr[..4]`) or `AF_IPV6` (6, IPv6 in `addr[..16]`).
+    pub family: u8,
+    pub addr: [u8; 16],
     pub port: u16,
+}
+
+impl Endpoint {
+    pub const fn v4(ipv4: [u8; 4], port: u16) -> Self {
+        Self {
+            family: AF_IPV4,
+            addr: [
+                ipv4[0], ipv4[1], ipv4[2], ipv4[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+            port,
+        }
+    }
+
+    pub const fn v6(ipv6: [u8; 16], port: u16) -> Self {
+        Self {
+            family: AF_IPV6,
+            addr: ipv6,
+            port,
+        }
+    }
+
+    pub const fn ipv4(&self) -> [u8; 4] {
+        [self.addr[0], self.addr[1], self.addr[2], self.addr[3]]
+    }
+
+    pub const fn is_ipv6(&self) -> bool {
+        self.family == AF_IPV6
+    }
+
+    pub const fn valid(&self) -> bool {
+        self.family == AF_IPV4 || self.family == AF_IPV6
+    }
 }
 
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]
@@ -108,9 +148,21 @@ pub struct Endpoint {
 pub struct Member {
     pub node: NodeId,
     pub tcp: Endpoint,
+    /// Additional data-network endpoints for multi-path failover (§13.1).
+    pub extra_tcp: Vec<Endpoint>,
     /// Bumped every time the node rejoins after being declared failed: a
     /// new incarnation holds none of the old one's tokens (§14.3).
     pub incarnation: u32,
+}
+
+impl Member {
+    /// All configured data endpoints of this member (`tcp` followed by `extra_tcp`).
+    pub fn endpoints(&self) -> Vec<Endpoint> {
+        let mut out = Vec::with_capacity(1 + self.extra_tcp.len());
+        out.push(self.tcp);
+        out.extend_from_slice(&self.extra_tcp);
+        out
+    }
 }
 
 /// A membership view pushed by `tesserad` (`SET_MEMBERSHIP`, §14.3).
@@ -143,7 +195,12 @@ impl Membership {
             .all(|w| matches!(w, [a, b] if a.node < b.node));
         let nonzero = self.members.iter().all(|m| m.node != 0);
         let has_local = self.members.iter().any(|m| m.node == self.local);
-        if sorted && nonzero && has_local {
+        let eps_ok = self.members.iter().all(|m| {
+            m.tcp.valid()
+                && m.extra_tcp.len() < MAX_NODE_ENDPOINTS
+                && m.extra_tcp.iter().all(Endpoint::valid)
+        });
+        if sorted && nonzero && has_local && eps_ok {
             Ok(())
         } else {
             Err(WireError::Invalid)

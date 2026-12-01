@@ -111,13 +111,9 @@ pub enum DirectDecision {
 /// Work for the embedder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    /// Open a TCP connection; report [`Node::on_connected`] or
-    /// [`Node::on_closed`].
-    Connect {
-        conn: ConnId,
-        ipv4: [u8; 4],
-        port: u16,
-    },
+    /// Open a TCP connection (IPv4 or IPv6, §13.1); report [`Node::on_connected`]
+    /// or [`Node::on_closed`].
+    Connect { conn: ConnId, endpoint: Endpoint },
     /// Queue bytes on the connection, in order.
     Send { conn: ConnId, bytes: Vec<u8> },
     /// Queue a scatter-gather frame whose bulk payload stays in an external buffer.
@@ -630,6 +626,8 @@ struct Peer {
     conn: Option<ConnId>,
     aux_conns: Vec<ConnId>,
     aux_dialing: Vec<ConnId>,
+    /// Next endpoint index to dial across `member.endpoints()` (§13.1).
+    addr_idx: usize,
     pool_ok: bool,
     rr: usize,
     next_aux_ns: u64,
@@ -710,10 +708,19 @@ impl Node {
         self.view.as_ref().map(|v| v.local)
     }
 
-    /// This node's own data endpoint from the current view.
+    /// This node's primary data endpoint from the current view.
     pub fn listen_endpoint(&self) -> Option<Endpoint> {
         let v = self.view.as_ref()?;
         v.member(v.local).map(|m| m.tcp)
+    }
+
+    /// All configured local data endpoints (primary + extra, §13.1).
+    pub fn listen_endpoints(&self) -> Vec<Endpoint> {
+        self.view
+            .as_ref()
+            .and_then(|v| v.member(v.local))
+            .map(Member::endpoints)
+            .unwrap_or_default()
     }
 
     pub fn epoch(&self) -> u64 {
@@ -806,9 +813,10 @@ impl Node {
         }
         for mem in m.members.iter().filter(|x| x.node != local) {
             match self.peers.get_mut(&mem.node) {
-                Some(p) if p.member.tcp != mem.tcp => {
-                    // Endpoint moved: reconnect.
+                Some(p) if p.member.tcp != mem.tcp || p.member.extra_tcp != mem.extra_tcp => {
+                    // Endpoints changed: reconnect.
                     p.member = mem.clone();
+                    p.addr_idx = 0;
                     let old_conns: Vec<ConnId> = p
                         .conn
                         .take()
@@ -830,6 +838,7 @@ impl Node {
                             conn: None,
                             aux_conns: Vec::new(),
                             aux_dialing: Vec::new(),
+                            addr_idx: 0,
                             pool_ok: false,
                             rr: 0,
                             next_aux_ns: 0,
@@ -2033,6 +2042,11 @@ impl Node {
         let (was_up, aux_to_close): (bool, Vec<ConnId>) = match self.peers.get_mut(&n) {
             Some(p) => {
                 let was_up = p.state == PeerState::Up;
+                let was_connecting = p.state == PeerState::Connecting;
+                let n_eps = 1 + p.member.extra_tcp.len();
+                if n_eps > 1 {
+                    p.addr_idx = (p.addr_idx + 1) % n_eps;
+                }
                 p.conn = None;
                 p.pool_ok = false;
                 p.rr = 0;
@@ -2040,7 +2054,12 @@ impl Node {
                 p.state = PeerState::Down;
                 p.proto = 0;
                 p.rtt_ns = 0;
-                p.next_dial_ns = now + retry;
+                // When another path exists after a failed connect attempt, try it right away.
+                p.next_dial_ns = if was_connecting && n_eps > 1 {
+                    now
+                } else {
+                    now + retry
+                };
                 let aux = core::mem::take(&mut p.aux_conns)
                     .into_iter()
                     .chain(core::mem::take(&mut p.aux_dialing))
@@ -2102,19 +2121,26 @@ impl Node {
         let Some(p) = self.peers.get_mut(&n) else {
             return;
         };
+        let eps = p.member.endpoints();
+        let lane = if aux {
+            1 + p.aux_conns.len() + p.aux_dialing.len()
+        } else {
+            0
+        };
+        let ep = *eps
+            .get((p.addr_idx + lane) % eps.len().max(1))
+            .unwrap_or(&p.member.tcp);
         if aux {
             p.aux_dialing.push(id);
         } else {
             p.conn = Some(id);
             p.state = PeerState::Connecting;
         }
-        let ep = p.member.tcp;
         self.conns
             .insert(id, Conn::new(Some(n), true, aux, self.now_ns));
         self.actions.push_back(Action::Connect {
             conn: id,
-            ipv4: ep.ipv4,
-            port: ep.port,
+            endpoint: ep,
         });
     }
 
@@ -2415,12 +2441,37 @@ impl Node {
         let Some(n) = c.peer else {
             return;
         };
+        let now = self.now_ns;
+        let retry = self.ping_ns();
         if self.peers.get(&n).is_some_and(|p| p.conn == Some(conn)) {
+            // Multi-path failover (§13.1): if another lane is still Up, promote
+            // it immediately to primary without marking the peer Down; only
+            // RPCs in flight on the dead socket fail so they retry over the
+            // surviving path.
+            if let Some(promoted) = self.peers.get_mut(&n).and_then(|p| {
+                if p.state == PeerState::Up && !p.aux_conns.is_empty() {
+                    let next = p.aux_conns.remove(0);
+                    p.conn = Some(next);
+                    let n_eps = 1 + p.member.extra_tcp.len();
+                    if n_eps > 1 {
+                        p.addr_idx = (p.addr_idx + 1) % n_eps;
+                    }
+                    p.next_aux_ns = now + retry;
+                    Some(next)
+                } else {
+                    None
+                }
+            }) {
+                if let Some(pc) = self.conns.get_mut(&promoted) {
+                    pc.aux = false;
+                    pc.confirmed = true;
+                }
+                self.fail_conn_calls(conn);
+                return;
+            }
             self.mark_down(n);
             return;
         }
-        let now = self.now_ns;
-        let retry = self.ping_ns();
         let was_aux = self.peers.get_mut(&n).is_some_and(|p| {
             let had_up = p.aux_conns.contains(&conn);
             let had_dial = p.aux_dialing.contains(&conn);

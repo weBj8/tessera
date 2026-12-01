@@ -8,7 +8,7 @@
 
 mod s3;
 
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -551,9 +551,10 @@ enum ClusterCmd {
     /// Create a new cluster with this node as its first quorum node.
     Create {
         name: String,
-        /// This node's data network address, `ip[:port]`.
-        #[arg(long, value_parser = parse_ep)]
-        data: SocketAddrV4,
+        /// This node's data network address(es), `ip[:port]` or `[ipv6][:port]`
+        /// (may be repeated up to 4 times for multi-path failover, §13.1).
+        #[arg(long, value_parser = parse_ep, required = true)]
+        data: Vec<SocketAddr>,
         /// This node's id (default 1).
         #[arg(long, default_value_t = 1)]
         id: u32,
@@ -615,9 +616,10 @@ enum NodeCmd {
     Add {
         /// Host name of the node.
         name: String,
-        /// Data network address, `ip[:port]` (default port 1191).
-        #[arg(long, value_parser = parse_ep)]
-        data: SocketAddrV4,
+        /// Data network address(es), `ip[:port]` or `[ipv6][:port]` (default
+        /// port 1191; may be repeated up to 4 times for multi-path failover, §13.1).
+        #[arg(long, value_parser = parse_ep, required = true)]
+        data: Vec<SocketAddr>,
         /// Node id (default: smallest unused).
         #[arg(long)]
         id: Option<u32>,
@@ -648,7 +650,7 @@ enum NodeCmd {
     Status,
 }
 
-fn parse_ep(s: &str) -> Result<SocketAddrV4, String> {
+fn parse_ep(s: &str) -> Result<SocketAddr, String> {
     config::parse_endpoint(s).map_err(|e| e.to_string())
 }
 
@@ -836,9 +838,17 @@ fn run(cli: Cli) -> Res {
             if !no_auth && tesserad::key::load(&cli.state_dir)?.is_none() {
                 tesserad::key::install(&cli.state_dir, &tesserad::key::generate()?)?;
             }
+            let (&primary, extra) = data.split_first().ok_or("--data is required")?;
             let mut c = ClusterConfig::new(&name, random_id()?);
             let is_mgr = c.cluster.level >= 10;
-            c.add_node_with_roles(Some(id), &hostname()?, data, true, is_mgr)?;
+            c.add_node_with_addrs(
+                Some(id),
+                &hostname()?,
+                primary,
+                extra.to_vec(),
+                true,
+                is_mgr,
+            )?;
             let epoch = api.bootstrap(&c)?;
             println!("created cluster {name} id {}, epoch {epoch}", c.cluster.id);
         }
@@ -940,9 +950,14 @@ fn run(cli: Cli) -> Res {
             quorum,
             manager,
         }) => {
-            let (id, c) =
-                api.update(|c| Ok(c.add_node_with_roles(id, &name, data, quorum, manager)?))?;
-            println!("added node {id} {name} {data}, epoch {}", c.cluster.epoch);
+            let (&primary, extra) = data.split_first().ok_or("--data is required")?;
+            let (id, c) = api.update(|c| {
+                Ok(c.add_node_with_addrs(id, &name, primary, extra.to_vec(), quorum, manager)?)
+            })?;
+            println!(
+                "added node {id} {name} {primary}, epoch {}",
+                c.cluster.epoch
+            );
         }
         Cmd::Node(NodeCmd::Set {
             node,
