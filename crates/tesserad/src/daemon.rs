@@ -108,6 +108,10 @@ struct ModState {
     key: [u8; 32],
     /// Local X25519 identity private key for pairwise transport sessions (§20.2).
     node_privkey: [u8; 32],
+    /// File systems withdrawn by peer revoke-timeout request (`WithdrawFs`, §15.5)
+    /// that `auto_remount_loop` should self-heal (local disk I/O `errors=remount-ro`
+    /// withdraws intentionally stay mounted read-only).
+    remount_fs: std::collections::BTreeSet<String>,
 }
 
 type Watch = Arc<(Mutex<ModState>, Condvar)>;
@@ -1812,6 +1816,17 @@ impl Daemon {
                         env.from,
                         crate::config::hex(&fs_id)
                     );
+                    let fs_hex = crate::config::hex(&fs_id);
+                    if let Some(name) = self
+                        .cfg
+                        .as_ref()
+                        .and_then(|c| c.filesystems.iter().find(|f| f.id == fs_hex))
+                        .map(|f| f.name.clone())
+                    {
+                        self.publish(|st| {
+                            st.remount_fs.insert(name);
+                        });
+                    }
                     std::thread::spawn(move || {
                         if let Err(e) =
                             crate::genl::Module::open().and_then(|m| m.withdraw_fs(&fs_id))
@@ -2725,7 +2740,7 @@ fn auto_remount_loop(w: Watch) {
     let mut known: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut backoff: BTreeMap<String, Instant> = BTreeMap::new();
     loop {
-        let (me, cfg) = {
+        let (me, cfg, remount_fs) = {
             let g = match w.0.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
@@ -2734,7 +2749,7 @@ fn auto_remount_loop(w: Watch) {
                 Ok((g, _)) => g,
                 Err(p) => p.into_inner().0,
             };
-            (g.me, g.cfg.clone())
+            (g.me, g.cfg.clone(), g.remount_fs.clone())
         };
         for (fs, dir, opts) in all_tessera_mounts() {
             known.insert(fs, (dir, opts));
@@ -2750,13 +2765,14 @@ fn auto_remount_loop(w: Watch) {
         let Ok(m) = crate::genl::Module::open().and_then(|m| m.metrics()) else {
             continue;
         };
-        let target_flags =
-            tess_proto::ctl::mount_flags::WITHDRAWN | tess_proto::ctl::mount_flags::EXPELLED;
         for mm in &m.mounts {
-            if mm.flags & target_flags == 0 {
+            let fs_name = String::from_utf8_lossy(&mm.fs_name.0).into_owned();
+            let is_expelled = mm.flags & tess_proto::ctl::mount_flags::EXPELLED != 0;
+            let is_peer_withdrawn = (mm.flags & tess_proto::ctl::mount_flags::WITHDRAWN != 0)
+                && remount_fs.contains(&fs_name);
+            if !is_expelled && !is_peer_withdrawn {
                 continue;
             }
-            let fs_name = String::from_utf8_lossy(&mm.fs_name.0).into_owned();
             let Some((dir, opts)) = known.get(&fs_name).cloned() else {
                 continue;
             };
@@ -2784,6 +2800,9 @@ fn auto_remount_loop(w: Watch) {
                 Ok(st) if st.success() => {
                     eprintln!("tesserad: auto-remount: remounted {fs_name} at {dir}");
                     backoff.remove(&fs_name);
+                    if let Ok(mut g) = w.0.lock() {
+                        g.remount_fs.remove(&fs_name);
+                    }
                 }
                 Ok(st) => {
                     eprintln!("tesserad: auto-remount: mount {fs_name} at {dir} exited {st}");
