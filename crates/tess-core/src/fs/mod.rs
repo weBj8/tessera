@@ -427,11 +427,9 @@ impl<L: LockBackend> Ctx<'_, L> {
         }
         self.tx.note_key(key, mode);
         if self.op.is_some() {
+            // Defer tagging: `snapshot_unit` verifies existing tag under its
+            // bucket lock (0 extra locks on hit) and tags immediately on miss.
             self.tx.note_tag(loc, key);
-            // Also tag immediately if not yet tagged so cache-miss reads carry their key.
-            if self.cache.key_of(loc) != Some(key) {
-                self.cache.tag(loc, key);
-            }
         } else {
             self.cache.tag(loc, key);
         }
@@ -456,6 +454,9 @@ impl<L: LockBackend> Ctx<'_, L> {
         let n = u32::try_from(len).map_err(|_| FsError::Inval)?;
         if let Some(op) = self.op.as_deref_mut() {
             if !self.cache.contains(loc) {
+                if let Some(k) = self.tx.tag_of(loc) {
+                    self.cache.tag(loc, k);
+                }
                 op.want_read(loc, n);
             }
             Ok(())
@@ -531,10 +532,13 @@ impl<L: LockBackend> Ctx<'_, L> {
         exp: &Expect,
     ) -> Result<(BlockHeader, BlockTrailer), FsError> {
         let bs = self.geo.block_size();
-        if self.tx.has(loc) || self.cache.verified(self.tx.src(loc)) {
-            return Ok(block::open_trusted(self.read(loc, bs)?, exp)?);
+        let src = self.tx.src(loc);
+        let (b, trusted) = self
+            .tx
+            .read_in_verified(self.cache, self.op.as_deref_mut(), loc, bs)?;
+        if trusted {
+            return Ok(block::open_trusted(b, exp)?);
         }
-        let b = self.read(loc, bs)?;
         let checked = (|| {
             let r = block::open(b, exp)?;
             let pl = b.get(block::payload_range(bs)?).ok_or(FsError::Corrupt)?;
@@ -545,10 +549,10 @@ impl<L: LockBackend> Ctx<'_, L> {
             }
             Ok::<_, FsError>(r)
         })();
-        let src = self.tx.src(loc);
         match checked {
             Ok(r) => {
                 self.cache.set_verified(src);
+                self.tx.mark_verified(src);
                 if self.cache.has_retry() {
                     self.cache.healed(src, bs, &|d| self.alloc.is_down(d));
                 }
@@ -577,10 +581,12 @@ impl<L: LockBackend> Ctx<'_, L> {
     pub fn unit(&mut self, p: &BlockPtr) -> Result<Loc, FsError> {
         let (loc, alt) = self.locs(p)?;
         let alt = self.readable(alt);
-        if self.op.is_some() {
-            self.tx.note_alts(loc, alt);
+        if !alt.is_none() || self.cache.has_alts() {
+            if self.op.is_some() {
+                self.tx.note_alts(loc, alt);
+            }
+            self.cache.set_alts(loc, alt);
         }
-        self.cache.set_alts(loc, alt);
         Ok(loc)
     }
 
@@ -609,10 +615,12 @@ impl<L: LockBackend> Ctx<'_, L> {
         let (loc, alt) = self.locs(p)?;
         let l = Loc::new(loc.disk, loc.off + at);
         let alt = self.readable(alt.shifted(at));
-        if self.op.is_some() {
-            self.tx.note_alts(l, alt);
+        if !alt.is_none() || self.cache.has_alts() {
+            if self.op.is_some() {
+                self.tx.note_alts(l, alt);
+            }
+            self.cache.set_alts(l, alt);
         }
-        self.cache.set_alts(l, alt);
         Ok(l)
     }
 

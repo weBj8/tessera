@@ -8636,6 +8636,19 @@ pub unsafe extern "C" fn tess_op_free(op: *mut tess_op) {
     }
 }
 
+/// Whether `op` has any queued reads or I/O requests pending (returns 1 or 0).
+///
+/// # Safety
+/// `op` must be NULL or a live pointer returned by [`tess_op_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_op_has_io(op: *const tess_op) -> u8 {
+    if op.is_null() {
+        return 0;
+    }
+    // SAFETY: caller guarantees `op` is a live `tess_op`.
+    u8::from(unsafe { &*op }.op.has_io())
+}
+
 /// Pop the next I/O request queued on `op`. Returns 1 if an I/O was written to
 /// `*out`, or 0 when `op`'s queue is empty.
 ///

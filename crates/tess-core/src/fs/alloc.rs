@@ -69,7 +69,8 @@ struct AllocStripe {
     region_alloc: BTreeMap<u32, RegionAlloc>,
     /// Next inode to try per inode region.
     ino_hint: BTreeMap<u32, u64>,
-    /// Per-node last record-unit inode cursor.
+    /// Per-inode-region last record-unit inode cursor (packs all slots of an
+    /// `InodeRec` unit densely even while concurrent threads spread across regions).
     ino_unit: BTreeMap<u32, u64>,
 }
 
@@ -107,10 +108,10 @@ pub struct AllocGlobal {
 
 /// Sharded GPFS-aligned allocator state (§10.1, §11.2, §11.10).
 pub struct AllocState<L: LockBackend = CellLock> {
-    /// Block regions in preference order.
-    regions: L::RwLock<Vec<u32>>,
-    /// Inode regions in preference order.
-    ino_regions: L::RwLock<Vec<u32>>,
+    /// Block regions in preference order (immutable after mount).
+    regions: Vec<u32>,
+    /// Inode regions in preference order (mutated only under `&mut Fs`).
+    ino_regions: Vec<u32>,
     /// 64 independent region lock stripes (`region & 63`).
     stripes: Vec<L::Mutex<AllocStripe>>,
     /// Block pointers and generations of alloc map segments by `(map_ino, logical)`.
@@ -141,8 +142,8 @@ impl<L: LockBackend> Default for AllocState<L> {
             ));
         }
         Self {
-            regions: L::RwLock::new_in(Vec::new(), lock_class::ALLOC_GLOBAL),
-            ino_regions: L::RwLock::new_in(Vec::new(), lock_class::ALLOC_GLOBAL),
+            regions: Vec::new(),
+            ino_regions: Vec::new(),
             stripes,
             segs: L::RwLock::new_in(BTreeMap::new(), lock_class::ALLOC_GLOBAL),
             node_pos: 0,
@@ -507,14 +508,13 @@ pub struct SegWait {
 impl<L: LockBackend> AllocState<L> {
     /// Region preference for `node` among `n_nodes` (see [`region_order`]).
     pub fn new(n_regions: u32, n_ino_regions: u32, node_pos: u32, n_nodes: u32) -> Self {
-        let s = Self {
+        Self {
+            regions: region_order(n_regions, node_pos, n_nodes),
+            ino_regions: region_order(n_ino_regions, node_pos, n_nodes),
             node_pos,
             n_nodes,
             ..Self::default()
-        };
-        *s.regions.write() = region_order(n_regions, node_pos, n_nodes);
-        *s.ino_regions.write() = region_order(n_ino_regions, node_pos, n_nodes);
-        s
+        }
     }
 
     #[inline]
@@ -523,23 +523,25 @@ impl<L: LockBackend> AllocState<L> {
     }
 
     /// Expand this node's striped inode region order when `n_ino_regions` grows online (§18.3).
-    pub fn grow_ino_regions(&self, n_ino_regions: u32) {
-        let mut r = self.ino_regions.write();
-        if n_ino_regions as usize > r.len() {
-            *r = region_order(n_ino_regions, self.node_pos, self.n_nodes);
+    pub fn grow_ino_regions(&mut self, n_ino_regions: u32) {
+        if n_ino_regions as usize > self.ino_regions.len() {
+            self.ino_regions = region_order(n_ino_regions, self.node_pos, self.n_nodes);
         }
     }
 
+    #[inline]
     pub fn regions_len(&self) -> usize {
-        self.regions.read().len()
+        self.regions.len()
     }
 
+    #[inline]
     pub fn region_at(&self, idx: usize) -> Option<u32> {
-        self.regions.read().get(idx).copied()
+        self.regions.get(idx).copied()
     }
 
-    pub fn ino_regions_snapshot(&self) -> Vec<u32> {
-        self.ino_regions.read().clone()
+    #[inline]
+    pub fn ino_regions(&self) -> &[u32] {
+        &self.ino_regions
     }
 
     pub fn next_spread_seed(&self, base: u64) -> u64 {
@@ -905,8 +907,8 @@ impl<L: LockBackend> AllocState<L> {
                     }
                 }
             }
-            for &(pos, v) in &h.ino_units {
-                self.ino_unit_set(pos, v);
+            for &(r, v) in &h.ino_units {
+                self.ino_unit_set(r, v);
             }
             for &(r, disk, v) in &h.block_hints {
                 self.set_region_hint(r, disk, v);
@@ -917,6 +919,15 @@ impl<L: LockBackend> AllocState<L> {
             for &(r, di) in &h.disk_rotors {
                 self.set_region_next_disk(r, di);
             }
+        }
+        if eff.seg_free.is_empty()
+            && eff.ino_used.is_empty()
+            && eff.freed.is_empty()
+            && eff.allocated == 0
+            && eff.allocated_disks.is_empty()
+            && eff.ino_delta == 0
+        {
+            return;
         }
         let mut g = self.global.lock();
         let AllocGlobal {
@@ -2027,7 +2038,7 @@ impl<L: LockBackend> Ctx<'_, L> {
         let per_unit = self.ino_per_unit();
         let pos = for_slot.map_or(self.alloc.node_pos, u32::from);
         let regions = if pos == self.alloc.node_pos {
-            self.alloc.ino_regions_snapshot()
+            self.alloc.ino_regions().to_vec()
         } else {
             region_order(self.geo.n_ino_regions, pos, self.alloc.n_nodes)
         };
@@ -2038,7 +2049,7 @@ impl<L: LockBackend> Ctx<'_, L> {
                 break;
             }
             let (_, hint) = self.ino_cursor(r);
-            let rest = self.alloc.ino_unit_get(pos);
+            let rest = self.alloc.ino_unit_get(r);
             let Ok(pl) = self.block(&a, &exp) else { break };
             let Ok(map) = InoMapRef::open(pl) else { break };
             if let Some(ino) = rest
@@ -2082,7 +2093,6 @@ impl<L: LockBackend> Ctx<'_, L> {
         a: &BlockPtr,
         exp: &tess_format::block::Expect,
         ino: u64,
-        pos: u32,
         hint: u64,
     ) -> Result<u64, FsError> {
         let per_unit = self.ino_per_unit();
@@ -2100,12 +2110,12 @@ impl<L: LockBackend> Ctx<'_, L> {
             if next_unit > hint {
                 h.ino_hints.push((r, next_unit));
             }
-            h.ino_units.push((pos, ino + 1));
+            h.ino_units.push((r, ino + 1));
         } else {
             if next_unit > hint {
                 self.alloc.ino_hint_set(r, next_unit);
             }
-            self.alloc.ino_unit_set(pos, ino + 1);
+            self.alloc.ino_unit_set(r, ino + 1);
         }
         Ok(ino)
     }
@@ -2119,24 +2129,24 @@ impl<L: LockBackend> Ctx<'_, L> {
         let per_unit = self.ino_per_unit();
         let pos = for_slot.map_or(self.alloc.node_pos, u32::from);
         let regions = if pos == self.alloc.node_pos {
-            self.alloc.ino_regions_snapshot()
+            self.alloc.ino_regions().to_vec()
         } else {
             region_order(self.geo.n_ino_regions, pos, self.alloc.n_nodes)
         };
-        if let Some(rest_ino) = self
-            .alloc
-            .ino_unit_get(pos)
-            .filter(|i| !i.is_multiple_of(per_unit))
-        {
-            let lb = rest_ino / ipb;
-            if let Ok(r) = self.geo.ino_region(rest_ino)
-                && (lb == 0 || self.bmap(sysino::INODE_FILE, lb, Create::No)?.is_some())
+        for &r in &regions {
+            if let Some(rest_ino) = self
+                .alloc
+                .ino_unit_get(r)
+                .filter(|i| !i.is_multiple_of(per_unit))
             {
-                let (a, exp) = self.ino_map(r)?;
-                let (_, hint) = self.ino_cursor(r);
-                let map = InoMapRef::open(self.block(&a, &exp)?)?;
-                if map.state(rest_ino) == Some(InoState::Free) {
-                    return self.claim_ino(r, &a, &exp, rest_ino, pos, hint).map(Some);
+                let lb = rest_ino / ipb;
+                if lb == 0 || self.bmap(sysino::INODE_FILE, lb, Create::No)?.is_some() {
+                    let (a, exp) = self.ino_map(r)?;
+                    let (_, hint) = self.ino_cursor(r);
+                    let map = InoMapRef::open(self.block(&a, &exp)?)?;
+                    if map.state(rest_ino) == Some(InoState::Free) {
+                        return self.claim_ino(r, &a, &exp, rest_ino, hint).map(Some);
+                    }
                 }
             }
         }
@@ -2190,7 +2200,7 @@ impl<L: LockBackend> Ctx<'_, L> {
                             }
                         };
                         if let Some(ino) = found {
-                            return self.claim_ino(r, &a, &exp, ino, pos, hint).map(Some);
+                            return self.claim_ino(r, &a, &exp, ino, hint).map(Some);
                         }
                         lb += 1;
                     }
@@ -2208,35 +2218,47 @@ impl<L: LockBackend> Ctx<'_, L> {
         }
         let per_unit = self.ino_per_unit();
         let pos = for_slot.map_or(self.alloc.node_pos, u32::from);
-        let mut regions = if pos == self.alloc.node_pos {
-            self.alloc.ino_regions_snapshot()
-        } else {
-            region_order(self.geo.n_ino_regions, pos, self.alloc.n_nodes)
-        };
-        // Spread concurrent creates across this node's own inode regions (GPFS).
-        if self.alloc_seed != 0 && regions.len() > 1 {
+        let peer_regions = (pos != self.alloc.node_pos)
+            .then(|| region_order(self.geo.n_ino_regions, pos, self.alloc.n_nodes));
+        let n_reg = peer_regions
+            .as_deref()
+            .map_or(self.alloc.ino_regions().len(), <[u32]>::len);
+        // Spread concurrent creates across this node's own inode regions (GPFS)
+        // without allocating, while densely packing each region's active 4-inode unit.
+        let (own, shift) = if self.alloc_seed != 0 && n_reg > 1 {
             let n_nodes = self.alloc.n_nodes.max(1);
-            let own = regions
+            let slice = peer_regions.as_deref().unwrap_or(self.alloc.ino_regions());
+            let own = slice
                 .iter()
                 .take_while(|&&r| r % n_nodes == pos % n_nodes)
                 .count();
-            if own > 1
-                && let Some(own_slice) = regions.get_mut(..own)
-            {
-                own_slice.rotate_left((self.alloc_seed as usize) % own);
+            if own > 1 {
+                (own, (self.alloc_seed as usize) % own)
+            } else {
+                (0, 0)
             }
-        }
-        let rest = if self.alloc_seed == 0 {
-            self.alloc
-                .ino_unit_get(pos)
-                .filter(|i| !i.is_multiple_of(per_unit))
         } else {
-            None
+            (0, 0)
         };
         for whole in [true, false] {
-            for &r in &regions {
+            for idx in 0..n_reg {
+                let real_idx = if idx < own { (idx + shift) % own } else { idx };
+                let Some(&r) = peer_regions
+                    .as_deref()
+                    .unwrap_or(self.alloc.ino_regions())
+                    .get(real_idx)
+                else {
+                    continue;
+                };
                 let (a, exp) = self.ino_map(r)?;
                 let (base, hint) = self.ino_cursor(r);
+                let rest = if whole {
+                    self.alloc
+                        .ino_unit_get(r)
+                        .filter(|i| !i.is_multiple_of(per_unit))
+                } else {
+                    None
+                };
                 let map = InoMapRef::open(self.block(&a, &exp)?)?;
                 if map.n_used() >= map.n_inodes() {
                     continue;
@@ -2252,7 +2274,7 @@ impl<L: LockBackend> Ctx<'_, L> {
                         .or_else(|| map.find_free(base).filter(|i| *i < hint))
                 };
                 let Some(ino) = found else { continue };
-                return self.claim_ino(r, &a, &exp, ino, pos, hint);
+                return self.claim_ino(r, &a, &exp, ino, hint);
             }
         }
         Err(FsError::NoSpace)

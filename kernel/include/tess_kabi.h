@@ -4541,6 +4541,14 @@ struct tess_op *tess_op_new(uint64_t seed);
 void tess_op_free(struct tess_op *op);
 
 /**
+ * Whether `op` has any queued reads or I/O requests pending (returns 1 or 0).
+ *
+ * # Safety
+ * `op` must be NULL or a live pointer returned by [`tess_op_new`].
+ */
+uint8_t tess_op_has_io(const struct tess_op *op);
+
+/**
  * Pop the next I/O request queued on `op`. Returns 1 if an I/O was written to
  * `*out`, or 0 when `op`'s queue is empty.
  *

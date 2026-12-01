@@ -2238,6 +2238,8 @@ int tess_drain_op(struct tess_sb *s, struct tess_op *op, unsigned int *nofsp)
 	int b, cap, k = 0, err = 0;
 
 	lockdep_assert_held_read(&s->meta_rwsem);
+	if (!tess_op_has_io(op))
+		return 0;
 	r = kmalloc_array(TESS_RD_BATCH, sizeof(*r), GFP_NOIO | __GFP_NOWARN);
 	cap = r ? TESS_RD_BATCH : 1;
 	for (b = 0; b < TESS_RD_ROUNDS; b++) {

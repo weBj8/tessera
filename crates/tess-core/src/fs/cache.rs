@@ -435,6 +435,9 @@ pub struct Cache<L: LockBackend = CellLock> {
     cap: AtomicUsize,
     /// Number of active lockless `rd_begin` units (fast skip when 0).
     rd_running: AtomicUsize,
+    /// True once any non-empty replica `Alts` has been stored (fast skip for
+    /// single-copy metadata blocks when false).
+    has_alts: AtomicBool,
 }
 
 /// Insert `val` into a small sorted deduplicated array (capacity `N`).
@@ -495,7 +498,13 @@ impl<L: LockBackend> Cache<L> {
             dirty_bytes: AtomicUsize::new(0),
             cap: AtomicUsize::new(cap),
             rd_running: AtomicUsize::new(0),
+            has_alts: AtomicBool::new(false),
         }
+    }
+
+    #[inline]
+    pub fn has_alts(&self) -> bool {
+        self.has_alts.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -620,8 +629,13 @@ impl<L: LockBackend> Cache<L> {
     }
 
     /// Snapshot `loc` (`len` bytes) under a single bucket lock, returning
-    /// `(bytes, gen, verified)` for a [`Tx`] read overlay.
-    pub fn snapshot_unit(&self, loc: Loc, len: usize) -> Result<(Vec<u8>, u64, bool), FsError> {
+    /// `(bytes, gen, verified, already_tagged)` for a [`Tx`] read overlay.
+    pub fn snapshot_unit(
+        &self,
+        loc: Loc,
+        len: usize,
+        expect_key: Option<TokenKey>,
+    ) -> Result<(Vec<u8>, u64, bool, bool), FsError> {
         let mut g = self.bucket_lock(loc).ok_or(FsError::Corrupt)?.lock();
         let (ver, verified, data_len) = match g.units.get(&loc) {
             Some(u) => (u.ver, u.verified, u.data.len()),
@@ -630,11 +644,12 @@ impl<L: LockBackend> Cache<L> {
         if data_len != len {
             return Err(FsError::Corrupt);
         }
+        let already_tagged = expect_key.is_some_and(|k| g.loc_key.get(&loc) == Some(&k));
         let mut buf = g.take_spare(len);
         if let Some(u) = g.units.get(&loc) {
             buf.extend_from_slice(&u.data);
         }
-        Ok((buf, ver, verified))
+        Ok((buf, ver, verified, already_tagged))
     }
 
     /// Return a spare buffer to `loc`'s bucket pool.
@@ -669,6 +684,12 @@ impl<L: LockBackend> Cache<L> {
 
     /// The unit at `loc` has other copies `alt` (or none).
     pub fn set_alts(&self, loc: Loc, alt: Alts) {
+        if alt.is_none() && !self.has_alts.load(Ordering::Relaxed) {
+            return;
+        }
+        if !alt.is_none() {
+            self.has_alts.store(true, Ordering::Release);
+        }
         if let Some(m) = self.bucket_lock(loc) {
             m.lock().set_alts(loc, alt);
         }
@@ -1313,8 +1334,8 @@ impl<L: LockBackend> Cache<L> {
 
     /// A copy of the cached unit at `loc` (`len` bytes), in a reused buffer.
     pub fn copy_of(&self, loc: Loc, len: usize) -> Result<Vec<u8>, FsError> {
-        match self.snapshot_unit(loc, len) {
-            Ok((v, _, _)) => Ok(v),
+        match self.snapshot_unit(loc, len, None) {
+            Ok((v, _, _, _)) => Ok(v),
             Err(FsError::Need) => {
                 self.want(loc, len)?;
                 Err(FsError::Need)
@@ -1832,8 +1853,9 @@ pub struct Effects {
 #[derive(Clone, Default)]
 pub struct Tx {
     w: BTreeMap<Loc, (Vec<u8>, u16)>,
-    /// Read snapshots taken from [`Cache`] under single-bucket locks during this op.
-    r: BTreeMap<Loc, Vec<u8>>,
+    /// Read snapshots `(bytes, verified)` taken from [`Cache`] under single-bucket
+    /// locks during this op.
+    r: BTreeMap<Loc, (Vec<u8>, bool)>,
     /// Generation of every unit read from [`Cache`] (`src_loc -> gen`), validated
     /// atomically at [`Tx::commit_concurrent`].
     read_set: BTreeMap<Loc, u64>,
@@ -1920,6 +1942,23 @@ impl Tx {
         self.tags.insert(loc, key);
     }
 
+    /// Pending deferred token tag recorded for `loc`, if any.
+    pub fn tag_of(&self, loc: Loc) -> Option<TokenKey> {
+        self.tags.get(&loc).copied()
+    }
+
+    /// Whether `src` was read in this transaction and already marked CRC-verified.
+    pub fn is_verified(&self, src: Loc) -> bool {
+        self.r.get(&src).is_some_and(|(_, v)| *v)
+    }
+
+    /// Mark an already-read snapshot as verified so repeat checks in the same tx skip CRC.
+    pub fn mark_verified(&mut self, src: Loc) {
+        if let Some((_, v)) = self.r.get_mut(&src) {
+            *v = true;
+        }
+    }
+
     /// Record replica alts resolved for `loc`.
     pub fn note_alts(&mut self, loc: Loc, alt: Alts) {
         if !alt.is_none() {
@@ -1960,32 +1999,38 @@ impl Tx {
         }
     }
 
-    /// Read `loc` (`len` bytes) via the overlay or a single-bucket cache
-    /// snapshot, recording `(src_loc, gen)` in `read_set`. On cache miss,
-    /// records the read in `op` (when `Some`) or in `cache.wanted` (when `None`).
-    pub fn read_in<L: LockBackend>(
+    /// Like [`Tx::read_in`], also returning whether the unit is already trusted
+    /// (in the dirty overlay `w`, or already CRC-verified in the cache).
+    pub fn read_in_verified<L: LockBackend>(
         &mut self,
         cache: &Cache<L>,
         op: Option<&mut OpCtx>,
         loc: Loc,
         len: usize,
-    ) -> Result<&[u8], FsError> {
+    ) -> Result<(&[u8], bool), FsError> {
         if self.w.contains_key(&loc) {
             let (d, _) = self.w.get(&loc).ok_or(FsError::Corrupt)?;
             return if d.len() == len {
-                Ok(d)
+                Ok((d, true))
             } else {
                 Err(FsError::Corrupt)
             };
         }
         let src = self.src(loc);
         if !self.r.contains_key(&src) {
-            match cache.snapshot_unit(src, len) {
-                Ok((buf, ver, _)) => {
+            let expect_key = self.tags.get(&src).copied();
+            match cache.snapshot_unit(src, len, expect_key) {
+                Ok((buf, ver, verified, already_tagged)) => {
                     self.read_set.entry(src).or_insert(ver);
-                    self.r.insert(src, buf);
+                    if already_tagged {
+                        self.tags.remove(&src);
+                    }
+                    self.r.insert(src, (buf, verified));
                 }
                 Err(FsError::Need) => {
+                    if let Some(k) = expect_key {
+                        cache.tag(src, k);
+                    }
                     if let Some(op) = op {
                         let n = u32::try_from(len).map_err(|_| FsError::Inval)?;
                         op.want_read(src, n);
@@ -1997,12 +2042,25 @@ impl Tx {
                 Err(e) => return Err(e),
             }
         }
-        let buf = self.r.get(&src).ok_or(FsError::Corrupt)?;
+        let (buf, verified) = self.r.get(&src).ok_or(FsError::Corrupt)?;
         if buf.len() == len {
-            Ok(buf)
+            Ok((buf, *verified))
         } else {
             Err(FsError::Corrupt)
         }
+    }
+
+    /// Read `loc` (`len` bytes) via the overlay or a single-bucket cache
+    /// snapshot, recording `(src_loc, gen)` in `read_set`. On cache miss,
+    /// records the read in `op` (when `Some`) or in `cache.wanted` (when `None`).
+    pub fn read_in<L: LockBackend>(
+        &mut self,
+        cache: &Cache<L>,
+        op: Option<&mut OpCtx>,
+        loc: Loc,
+        len: usize,
+    ) -> Result<&[u8], FsError> {
+        self.read_in_verified(cache, op, loc, len).map(|(b, _)| b)
     }
 
     /// Convenience wrapper for single-threaded / legacy callers.
@@ -2027,15 +2085,22 @@ impl Tx {
     ) -> Result<&mut [u8], FsError> {
         if !self.w.contains_key(&loc) {
             let src = self.src(loc);
-            let buf = if let Some(b) = self.r.remove(&src) {
+            let buf = if let Some((b, _)) = self.r.remove(&src) {
                 b
             } else {
-                match cache.snapshot_unit(src, len) {
-                    Ok((b, ver, _)) => {
+                let expect_key = self.tags.get(&src).copied();
+                match cache.snapshot_unit(src, len, expect_key) {
+                    Ok((b, ver, _, already_tagged)) => {
                         self.read_set.entry(src).or_insert(ver);
+                        if already_tagged {
+                            self.tags.remove(&src);
+                        }
                         b
                     }
                     Err(FsError::Need) => {
+                        if let Some(k) = expect_key {
+                            cache.tag(src, k);
+                        }
                         if let Some(op) = op {
                             let n = u32::try_from(len).map_err(|_| FsError::Inval)?;
                             op.want_read(src, n);
@@ -2097,7 +2162,7 @@ impl Tx {
         for (loc, (data, _)) in core::mem::take(&mut self.w) {
             cache.recycle_at(loc, data);
         }
-        for (loc, data) in core::mem::take(&mut self.r) {
+        for (loc, (data, _)) in core::mem::take(&mut self.r) {
             cache.recycle_at(loc, data);
         }
     }
@@ -2113,7 +2178,7 @@ impl Tx {
                 cache.recycle_at(loc, data);
             }
         }
-        for (loc, data) in old_r {
+        for (loc, (data, _)) in old_r {
             if !self.r.contains_key(&loc) {
                 cache.recycle_at(loc, data);
             }
@@ -2122,7 +2187,7 @@ impl Tx {
 
     /// Merge into the cache (exclusive `&mut Fs` path); returns the side effects.
     pub fn apply<L: LockBackend>(mut self, cache: &Cache<L>) -> Effects {
-        for (loc, data) in core::mem::take(&mut self.r) {
+        for (loc, (data, _)) in core::mem::take(&mut self.r) {
             cache.recycle_at(loc, data);
         }
         let x = self.x.map(|b| *b).unwrap_or_default();
@@ -2179,16 +2244,11 @@ impl Tx {
     ///   so `lockdep` nesting depth never exceeds 7.
     #[inline(never)]
     pub fn commit_concurrent<L: LockBackend>(
-        mut self,
+        self,
         cache: &Cache<L>,
         locks: &super::Locks<L>,
         tx_commit_sem: &L::RwLock<()>,
     ) -> Result<Effects, CommitAbort> {
-        // Recycle read snapshots up front; read_set carries the expected gens.
-        for (loc, data) in core::mem::take(&mut self.r) {
-            cache.recycle_at(loc, data);
-        }
-
         let has_moves_or_rebase = self
             .x
             .as_ref()
@@ -2251,7 +2311,15 @@ impl Tx {
         lb_idxs: &[usize; MAX_NESTED_LOCKS],
         lb_len: usize,
     ) -> Result<Effects, CommitAbort> {
-        let _tx_rd = tx_commit_sem.read();
+        // Pure single-bucket read-only ops (e.g. getattr/lookup) need no cross-bucket
+        // atomicity against wide transactions, avoiding global rwsem cacheline bounce.
+        let need_tx_sem = !(self.w.is_empty()
+            && self.qdelta.is_empty()
+            && self.tags.is_empty()
+            && self.alts.is_empty()
+            && self.x.is_none()
+            && cb_len <= 1);
+        let _tx_rd = need_tx_sem.then(|| tx_commit_sem.read());
 
         let mut cb_guards: [Option<<L::Mutex<CacheBucket> as CoreMutex<CacheBucket>>::Guard<'_>>;
             MAX_NESTED_LOCKS] = [None, None, None, None, None, None, None];
@@ -2259,6 +2327,18 @@ impl Tx {
             let idx = cb_idxs.get(depth).copied().unwrap_or(0);
             if let (Some(slot), Some(m)) = (cb_guards.get_mut(depth), cache.buckets.get(idx)) {
                 *slot = Some(m.lock_nested(depth as u32));
+            }
+        }
+
+        // Recycle read snapshots directly into the already-locked buckets.
+        for (loc, (data, _)) in core::mem::take(&mut self.r) {
+            let bidx = cache_bucket_of(loc);
+            if let Some(p) = cb_idxs
+                .get(..cb_len)
+                .and_then(|s| s.iter().position(|&x| x == bidx))
+                && let Some(Some(g)) = cb_guards.get_mut(p)
+            {
+                g.recycle(data);
             }
         }
 
@@ -2343,6 +2423,9 @@ impl Tx {
         let mut tag_updates: Vec<(Loc, TokenKey, Option<TokenKey>)> = Vec::new();
 
         for (loc, alt) in core::mem::take(&mut self.alts) {
+            if !alt.is_none() {
+                cache.has_alts.store(true, Ordering::Release);
+            }
             let bidx = cache_bucket_of(loc);
             if let Some(p) = cb_idxs
                 .get(..cb_len)
@@ -2478,7 +2561,7 @@ impl Tx {
         cache: &Cache<L>,
         locks: &super::Locks<L>,
     ) -> Result<Effects, CommitAbort> {
-        for (loc, data) in core::mem::take(&mut self.r) {
+        for (loc, (data, _)) in core::mem::take(&mut self.r) {
             cache.recycle_at(loc, data);
         }
         if locks.is_enabled() {
