@@ -437,8 +437,9 @@ static int verify_read_data_csum(struct inode *inode, const struct tess_loc *l,
 	got = tess_crc32c(dst, io_len);
 	if (likely(got == want))
 		return 0;
-	pr_warn_ratelimited("tessera: data csum mismatch on ino %lu blk %llu (got 0x%08x want 0x%08x), trying other replicas\n",
-			    inode->i_ino, logical, got, want);
+	pr_warn_ratelimited("tessera: data csum mismatch on ino %llu blk %llu (got 0x%08x want 0x%08x), trying other replicas\n",
+			    (unsigned long long)inode->i_ino,
+			    (unsigned long long)logical, got, want);
 	for (j = 0; j < 3; j++) {
 		u32 d = j == 0 ? l->disk : l->alt[j - 1].disk;
 		u64 o = j == 0 ? l->off : l->alt[j - 1].off;
@@ -2515,11 +2516,14 @@ long tess_donate_ioctl(struct file *file, void __user *arg)
 		err = filemap_write_and_wait_range(dst->i_mapping, req.dst_off,
 						   req.dst_off + req.len - 1);
 	if (!err)
-		err = tess_range_get(src, req.src_off, req.len, true);
+		err = range_get_bytes(src, TESS_MODE_XW, req.src_off,
+				      req.src_off + req.len);
 	if (!err) {
-		err = tess_range_get(dst, req.dst_off, req.len, true);
+		err = range_get_bytes(dst, TESS_MODE_XW, req.dst_off,
+				      req.dst_off + req.len);
 		if (err)
-			tess_range_put(src, req.src_off, req.len, true);
+			range_put_bytes(src, TESS_MODE_XW, req.src_off,
+					req.src_off + req.len);
 	}
 	if (!err) {
 		total_blks = req.len / bs;
@@ -2554,8 +2558,10 @@ long tess_donate_ioctl(struct file *file, void __user *arg)
 				i_size_write(dst, req.dst_off + bytes);
 			err = 0;
 		}
-		tess_range_put(dst, req.dst_off, req.len, true);
-		tess_range_put(src, req.src_off, req.len, true);
+		range_put_bytes(dst, TESS_MODE_XW, req.dst_off,
+				req.dst_off + req.len);
+		range_put_bytes(src, TESS_MODE_XW, req.src_off,
+				req.src_off + req.len);
 	}
 	unlock_two_nondirectories(dst, src);
 	fput(src_file);
