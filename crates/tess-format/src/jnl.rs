@@ -305,6 +305,9 @@ pub mod kind {
     /// Physiological logical redo byte-span delta for an existing metadata
     /// unit (`INCOMPAT_LOGICAL_LOG`, §8.1).
     pub const UNIT_PATCH: u8 = 76;
+    /// Newly allocated relocation copy (`move_alloc`) not yet switched by
+    /// `move_switch` (§7.9): replay frees it if unreferenced.
+    pub const MOVE_INTENT: u8 = 77;
     pub const ORPHAN_ADD: u8 = 80;
     pub const ORPHAN_DEL: u8 = 81;
     pub const CHECKPOINT: u8 = 90;
@@ -478,6 +481,14 @@ pub enum LogRecord<'a> {
         ino: u64,
         first: u64,
         count: u32,
+    },
+    /// Newly allocated relocation copy (`move_alloc`) for `(ino, logical)`
+    /// whose pointer has not yet been switched (`move_switch`, §7.9).
+    MoveIntent {
+        ino: u64,
+        logical: u64,
+        addr: DiskAddr,
+        nsub: u16,
     },
     OrphanAdd {
         fileset: u32,
@@ -840,6 +851,22 @@ impl<'a> LogRecord<'a> {
                 r.zeros(4)?;
                 Self::WriteIntent { ino, first, count }
             }
+            MOVE_INTENT => {
+                let ino = r.u64()?;
+                let logical = r.u64()?;
+                let addr = r.get()?;
+                let nsub = r.u16()?;
+                r.zeros(2)?;
+                if nsub == 0 {
+                    return Err(FormatError::OutOfRange);
+                }
+                Self::MoveIntent {
+                    ino,
+                    logical,
+                    addr,
+                    nsub,
+                }
+            }
             ORPHAN_ADD | ORPHAN_DEL => {
                 let fileset = r.u32()?;
                 r.zeros(4)?;
@@ -894,6 +921,7 @@ impl<'a> LogRecord<'a> {
             Self::ImagesFrom { .. } => IMAGES_FROM,
             Self::UnitPatch { .. } => UNIT_PATCH,
             Self::WriteIntent { .. } => WRITE_INTENT,
+            Self::MoveIntent { .. } => MOVE_INTENT,
             Self::OrphanAdd { .. } => ORPHAN_ADD,
             Self::OrphanDel { .. } => ORPHAN_DEL,
             Self::Checkpoint { .. } => CHECKPOINT,
@@ -926,6 +954,7 @@ impl<'a> LogRecord<'a> {
             Self::DataRetired { .. } | Self::ImagesFrom { .. } => 8,
             Self::UnitPatch { spans, .. } => 64 + spans.len(),
             Self::WriteIntent { .. } => 24,
+            Self::MoveIntent { .. } => 16 + DiskAddr::SIZE + 4,
             Self::OrphanAdd { .. } | Self::OrphanDel { .. } => 16,
             Self::Checkpoint { .. } => 16,
         }
@@ -1195,6 +1224,21 @@ impl<'a> LogRecord<'a> {
                 w.u64(*first)?;
                 w.u32(*count)?;
                 w.zeros(4)?;
+            }
+            Self::MoveIntent {
+                ino,
+                logical,
+                addr,
+                nsub,
+            } => {
+                if *nsub == 0 {
+                    return Err(FormatError::OutOfRange);
+                }
+                w.u64(*ino)?;
+                w.u64(*logical)?;
+                w.put(addr)?;
+                w.u16(*nsub)?;
+                w.zeros(2)?;
             }
             Self::OrphanAdd { fileset, ino } | Self::OrphanDel { fileset, ino } => {
                 w.u32(*fileset)?;

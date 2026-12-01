@@ -2443,6 +2443,18 @@ int32_t tess_fs_move_switch(struct tess_fs *f,
                             uint32_t n);
 
 /**
+ * Abort a relocation batch whose copy failed before [`tess_fs_move_switch`]:
+ * frees unreferenced newly allocated copies and clears their move intents (§7.9).
+ *
+ * # Safety
+ * `f` must be live; `moved` readable for `n` entries.
+ */
+int32_t tess_fs_move_abort(struct tess_fs *f,
+                           uint64_t ino,
+                           const struct tess_migrate *moved,
+                           uint32_t n);
+
+/**
  * Allocated user inodes in `from..to`, at most `max`, into `out`
  * (windowed to at most 16 inode regions per call). `*next` is where the
  * next call starts, `u64::MAX` when `to` or the end of the map is reached.

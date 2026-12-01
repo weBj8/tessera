@@ -127,6 +127,14 @@ struct IntentState {
     /// Some could not be (inode 0, or own journal at a shared mount):
     /// copies may differ until a scrub.
     unresolved: bool,
+    /// Move intents found by the replay were resolved (§7.9).
+    moves_resolved: bool,
+    /// Frozen `(pool, region)` alloc regions held in `XW` by the failed node
+    /// during cluster recovery (`None` = standalone recovery, all regions safe).
+    recover_regions: Option<alloc::collections::BTreeSet<(u16, u32)>>,
+    /// Move intents deferred to a token-locked mount because their `AllocRegion`
+    /// was not held by the failed node at crash time.
+    pending_moves: Vec<(u64, u64, tess_format::addr::DiskAddr, u16)>,
 }
 
 /// One disk of the file system as opened by the embedder.
@@ -999,12 +1007,14 @@ impl<L: LockBackend> Fs<L> {
                         self.open_journal()?;
                         self.replayed = true;
                     }
-                    // Writes the node had in flight (§12.4a).
+                    // Writes the node had in flight (§12.4a), and unswitched
+                    // relocation blocks allocated before a crash (§7.9).
                     self.resolve_intents()?;
+                    self.resolve_move_intents()?;
                     if self.recover {
                         // Images it replayed past down disks go on the
                         // slot's list, through its journal (§12.4).
-                        if !self.miss.pending.is_empty() {
+                        if !self.miss.pending.is_empty() || self.cache.dirty_bytes() > 0 {
                             self.sync()?;
                         }
                         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
@@ -4149,7 +4159,7 @@ impl<L: LockBackend> Fs<L> {
         sel: MoveSel,
     ) -> Result<MoveBatch, FsError> {
         self.ready()?;
-        self.run(|c| {
+        let res = self.run(|c| {
             let d = c.inode(ino)?;
             if d.mode & mode::S_IFMT != mode::S_IFREG {
                 return Err(FsError::Inval);
@@ -4223,7 +4233,23 @@ impl<L: LockBackend> Fs<L> {
                 }
             }
             Ok((out, win_next))
-        })
+        })?;
+        let (out, win_next) = res;
+        if let (Some(geo), Some(j)) = (self.geo.as_ref(), self.jnl.as_mut()) {
+            let sub = geo.sub_size() as u32;
+            for m in &out {
+                if m.how == move_how::REPLACE || m.how == move_how::ADD {
+                    let to_a = geo.addr_of(m.to.disk, m.to.off)?;
+                    let nsub = if m.len == 0 {
+                        geo.subs_per_block() as u16
+                    } else {
+                        (m.len / sub).max(1) as u16
+                    };
+                    j.add_move_intent(ino, m.logical, to_a, nsub);
+                }
+            }
+        }
+        Ok((out, win_next))
     }
 
     /// Moving data blocks, step 2: point each block at its new copies and
@@ -4333,7 +4359,63 @@ impl<L: LockBackend> Fs<L> {
                 }
             }
             Ok(())
-        })
+        })?;
+        if let (Some(geo), Some(j)) = (self.geo.as_ref(), self.jnl.as_mut()) {
+            for m in moved {
+                if (m.how == move_how::REPLACE || m.how == move_how::ADD)
+                    && let Ok(to_a) = geo.addr_of(m.to.disk, m.to.off)
+                {
+                    j.clear_move_intent(ino, m.logical, to_a);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Abort an in-progress relocation batch (`move_alloc` succeeded, copy
+    /// failed before `move_switch`): free any unreferenced newly allocated
+    /// copies and clear their move intents (§7.9).
+    pub fn move_abort(&mut self, ino: u64, moved: &[MoveItem]) -> Result<(), FsError> {
+        self.ready()?;
+        let items: Vec<(u64, tess_format::addr::DiskAddr, u16)> = {
+            let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+            let sub = geo.sub_size() as u32;
+            let mut v = Vec::new();
+            for m in moved {
+                if m.how == move_how::REPLACE || m.how == move_how::ADD {
+                    let to_a = geo.addr_of(m.to.disk, m.to.off)?;
+                    let nsub = if m.len == 0 {
+                        geo.subs_per_block() as u16
+                    } else {
+                        (m.len / sub).max(1) as u16
+                    };
+                    v.push((m.logical, to_a, nsub));
+                }
+            }
+            v
+        };
+        if !items.is_empty() {
+            self.run(|c| {
+                for &(logical, to_a, nsub) in &items {
+                    let referenced = match c.bmap(ino, logical, Create::No) {
+                        Ok(Some(m)) => m.ptr.replicas().any(|(_, a)| *a == to_a),
+                        Ok(None) => false,
+                        Err(e @ (FsError::Need | FsError::NeedTok)) => return Err(e),
+                        Err(_) => false,
+                    };
+                    if !referenced {
+                        c.free_subblocks_idempotent(to_a, nsub)?;
+                    }
+                }
+                Ok(())
+            })?;
+            if let Some(j) = self.jnl.as_mut() {
+                for &(logical, to_a, _) in &items {
+                    j.clear_move_intent(ino, logical, to_a);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Repair the metadata copies on disk `disk` of the inodes in
@@ -5751,6 +5833,113 @@ impl<L: LockBackend> Fs<L> {
             }
         }
         self.intent.resolved = true;
+        Ok(())
+    }
+
+    /// A recovery handle: the `(pool, region)` alloc regions the failed node
+    /// held in `XW` (frozen until `TokRecovered`, §7.9).
+    pub fn set_recover_regions(
+        &mut self,
+        regions: Option<alloc::collections::BTreeSet<(u16, u32)>>,
+    ) {
+        self.intent.recover_regions = regions;
+    }
+
+    /// Move intents found during cluster recovery whose `AllocRegion` was not
+    /// frozen by the failed node and must be reclaimed under normal tokens.
+    pub fn take_pending_moves(&mut self) -> Vec<(u64, u64, tess_format::addr::DiskAddr, u16)> {
+        core::mem::take(&mut self.intent.pending_moves)
+    }
+
+    /// Reclaim unswitched relocation copies deferred from cluster recovery
+    /// under normal token locking (§7.9).
+    pub fn reclaim_move_intents(
+        &mut self,
+        moves: &[(u64, u64, tess_format::addr::DiskAddr, u16)],
+    ) -> Result<u64, FsError> {
+        self.ready()?;
+        if moves.is_empty() {
+            return Ok(0);
+        }
+        self.run(|c| {
+            let mut freed = 0u64;
+            for &(ino, logical, addr, nsub) in moves {
+                let referenced = match c.bmap(ino, logical, Create::No) {
+                    Ok(Some(m)) => m.ptr.replicas().any(|(_, a)| *a == addr),
+                    Ok(None) => false,
+                    Err(e @ (FsError::Need | FsError::NeedTok)) => return Err(e),
+                    Err(_) => false,
+                };
+                if !referenced {
+                    c.free_subblocks_idempotent(addr, nsub)?;
+                    freed += 1;
+                }
+            }
+            Ok(freed)
+        })
+    }
+
+    /// Free unswitched relocation copies recorded in `MoveIntent` records of
+    /// the replayed journal (§7.9). Out of line for kernel stack frame limits.
+    #[inline(never)]
+    fn resolve_move_intents(&mut self) -> Result<(), FsError> {
+        if self.intent.moves_resolved {
+            return Ok(());
+        }
+        let found = self
+            .jnl
+            .as_ref()
+            .map(|j| j.found_moves.clone())
+            .unwrap_or_default();
+        if found.is_empty() {
+            self.intent.moves_resolved = true;
+            return Ok(());
+        }
+        let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+        let mut local = Vec::new();
+        let mut deferred = Vec::new();
+        for item in found {
+            let (_, _, addr, nsub) = item;
+            let safe_here = if !self.recover {
+                true
+            } else if let Some(ref frozen) = self.intent.recover_regions {
+                let Ok(d) = geo.disk(addr.disk) else {
+                    continue;
+                };
+                let Ok((blk, _)) = geo.addr_sub(addr, nsub) else {
+                    continue;
+                };
+                let Ok(reg) = geo.block_region(d, blk) else {
+                    continue;
+                };
+                frozen.contains(&(d.pool, reg))
+            } else {
+                true
+            };
+            if safe_here {
+                local.push(item);
+            } else {
+                deferred.push(item);
+            }
+        }
+        if !local.is_empty() {
+            self.run(|c| {
+                for &(ino, logical, addr, nsub) in &local {
+                    let referenced = match c.bmap(ino, logical, Create::No) {
+                        Ok(Some(m)) => m.ptr.replicas().any(|(_, a)| *a == addr),
+                        Ok(None) => false,
+                        Err(e @ (FsError::Need | FsError::NeedTok)) => return Err(e),
+                        Err(_) => false,
+                    };
+                    if !referenced {
+                        c.free_subblocks_idempotent(addr, nsub)?;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        self.intent.pending_moves = deferred;
+        self.intent.moves_resolved = true;
         Ok(())
     }
 

@@ -68,6 +68,12 @@ pub struct Journal {
     /// Write intents of the newest group found by a replaying scan:
     /// `(ino, first block, count)`.
     pub found: Vec<(u64, u64, u32)>,
+    /// Open relocation intents (§7.9): `(ino, logical, new_addr) -> nsub`
+    /// allocated by `move_alloc` and not yet switched by `move_switch`.
+    move_intents: BTreeMap<(u64, u64, DiskAddr), u16>,
+    /// Move intents of the newest group found by a replaying scan:
+    /// `(ino, logical, new_addr, nsub)`.
+    pub found_moves: Vec<(u64, u64, DiskAddr, u16)>,
     /// Pages a scan read so far, by index, taken out of the cache: a
     /// journal larger than the cache is read in rounds (§8.4).
     loaded: BTreeMap<u64, Vec<u8>>,
@@ -176,6 +182,8 @@ impl Journal {
             intents_new: false,
             epoch: 1,
             found: Vec::new(),
+            move_intents: BTreeMap::new(),
+            found_moves: Vec::new(),
             loaded: BTreeMap::new(),
             staged: Vec::new(),
             open: VecDeque::new(),
@@ -188,6 +196,21 @@ impl Journal {
             force_full: false,
             new_blocks: BTreeMap::new(),
             logical_log: false,
+        }
+    }
+
+    /// Register an open relocation copy allocated by `move_alloc` (§7.9).
+    pub fn add_move_intent(&mut self, ino: u64, logical: u64, addr: DiskAddr, nsub: u16) {
+        if nsub > 0 {
+            self.move_intents.insert((ino, logical, addr), nsub);
+            self.checkpointed = false;
+        }
+    }
+
+    /// Clear a relocation copy switched by `move_switch` or freed by `move_abort` (§7.9).
+    pub fn clear_move_intent(&mut self, ino: u64, logical: u64, addr: DiskAddr) {
+        if self.move_intents.remove(&(ino, logical, addr)).is_some() {
+            self.checkpointed = false;
         }
     }
 
@@ -496,8 +519,9 @@ impl Journal {
             }
             let recs = self.reassemble(first, ni)?;
             let last_lsn = recs.iter().map(|r| r.lsn).max().unwrap_or(nh.seq);
-            // The newest group's write intents (§12.4a).
+            // The newest group's write intents (§12.4a) and move intents (§7.9).
             self.found.clear();
+            self.found_moves.clear();
             if replay {
                 // Every group lists the intents first, after `TxBegin`: a
                 // torn group's list is complete once another record (an
@@ -505,6 +529,7 @@ impl Journal {
                 let mut ended = false;
                 for r in recs.iter().filter(|r| r.lsn >= nh.tail_lsn) {
                     if r.kind != tess_format::jnl::kind::WRITE_INTENT
+                        && r.kind != tess_format::jnl::kind::MOVE_INTENT
                         && r.kind != tess_format::jnl::kind::TX_BEGIN
                     {
                         ended = true;
@@ -514,6 +539,16 @@ impl Journal {
                             LogRecord::decode(r.kind, &r.body)
                     {
                         self.found.push((ino, first, count));
+                    }
+                    if r.kind == tess_format::jnl::kind::MOVE_INTENT
+                        && let Ok(LogRecord::MoveIntent {
+                            ino,
+                            logical,
+                            addr,
+                            nsub,
+                        }) = LogRecord::decode(r.kind, &r.body)
+                    {
+                        self.found_moves.push((ino, logical, addr, nsub));
                     }
                 }
                 // A group torn inside its intent list: the one before it
@@ -744,7 +779,9 @@ impl Journal {
                     g.1.push(id);
                     count += 1;
                 }
-                (LogRecord::WriteIntent { .. }, Some(_)) => count += 1,
+                (LogRecord::WriteIntent { .. } | LogRecord::MoveIntent { .. }, Some(_)) => {
+                    count += 1
+                }
                 (LogRecord::TxEnd { n_records }, Some(_)) => {
                     if let Some((logged, retired, imgs)) = group.take()
                         && n_records == count
@@ -963,6 +1000,18 @@ impl Journal {
                 b.record(&r, lsn, &mut body)?;
                 lsn += 1;
             }
+        }
+        // Every group lists open relocation intents (§7.9): newly allocated
+        // copies not yet switched by `move_switch`.
+        for (&(ino, logical, addr), &nsub) in &self.move_intents {
+            let r = LogRecord::MoveIntent {
+                ino,
+                logical,
+                addr,
+                nsub,
+            };
+            b.record(&r, lsn, &mut body)?;
+            lsn += 1;
         }
         // Pieces home since the last full group: a replay skips them
         // (§8.6). A lazy group does not flush them: not yet.

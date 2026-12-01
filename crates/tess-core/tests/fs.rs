@@ -8017,3 +8017,64 @@ fn an_inode_allocated_again_starts_from_an_empty_tail() {
         drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
     }
 }
+
+/// D8: A crash between `move_alloc` (committed) and `move_switch` must not
+/// leak the newly allocated blocks: journal replay resolves `MoveIntent`
+/// records and frees unreferenced new copies so read-only `fsck` is clean.
+/// Also verifies `move_abort` frees allocated blocks when a copy fails.
+#[test]
+fn move_intent_crash_recovery_reclaims_unswitched_blocks() {
+    use tess_core::fs::MoveSel;
+    let mut d = Disks::new(&[64 * MB, 64 * MB]);
+    let id = d.mkfs_meta(1, &[], 0, 1, 1);
+    let mut fs = d.mount(id, 0);
+    let f = create(&mut fs, &mut d, ROOT, "big", mode::S_IFREG | 0o644).unwrap();
+    // Write 16 blocks striped across both disks.
+    let payload = vec![0x42u8; 16 * 65536];
+    write_file(&mut fs, &mut d, f, &payload);
+    let victim = drive(&mut fs, &mut d, |x| x.map(f, 0, false))
+        .unwrap()
+        .unwrap()
+        .0
+        .disk;
+    drive(&mut fs, &mut d, |x| {
+        x.set_disk_status(victim, tess_format::desc::DiskStatus::Emptying)
+    })
+    .unwrap();
+    sync(&mut fs, &mut d);
+
+    // Part 1: move_alloc followed by move_abort leaves 0 leaked blocks.
+    let (items, _) = drive(&mut fs, &mut d, |x| {
+        x.move_alloc(f, 0, 16, MoveSel::OffDisk(victim))
+    })
+    .unwrap();
+    assert!(!items.is_empty());
+    drive(&mut fs, &mut d, |x| x.move_abort(f, &items)).unwrap();
+    sync(&mut fs, &mut d);
+    let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "after move_abort: {:?}", rep.problems);
+
+    // Part 2: move_alloc committed to journal, then crash before move_switch!
+    let (items, _) = drive(&mut fs, &mut d, |x| {
+        x.move_alloc(f, 0, 16, MoveSel::OffDisk(victim))
+    })
+    .unwrap();
+    assert!(!items.is_empty());
+    // Commit move_alloc's alloc-map changes + MoveIntent records, then drop
+    // the mount handle without unmount or move_switch (simulating a crash).
+    sync(&mut fs, &mut d);
+    drop(fs);
+
+    // Remount replays slot 0's journal and resolves MoveIntent records.
+    let mut fs = d.mount(id, 0);
+    sync(&mut fs, &mut d);
+    let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(
+        rep.clean(),
+        "after crash between move_alloc and move_switch: {:?}",
+        rep.problems
+    );
+    // Original file data is completely intact.
+    assert_eq!(read_file(&mut fs, &mut d, f), payload);
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+}

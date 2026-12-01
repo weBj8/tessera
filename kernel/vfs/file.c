@@ -4321,6 +4321,11 @@ int tess_move(struct inode *inode, u32 kind, u32 arg, u64 *moved)
 					tess_meta_end(s);
 					tess_extcache_invalidate(inode);
 				}
+			} else if (!tess_meta_begin(s, TESS_MODE_XW)) {
+				TESS_RUN(s, tess_fs_move_abort(s->fs,
+							       inode->i_ino,
+							       v, n));
+				tess_meta_end(s);
 			}
 			if (!err)
 				*moved += n;

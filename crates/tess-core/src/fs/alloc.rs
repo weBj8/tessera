@@ -2020,6 +2020,20 @@ impl<L: LockBackend> Ctx<'_, L> {
     }
 
     pub fn free_subblocks(&mut self, a: DiskAddr, nsub: u16) -> Result<(), FsError> {
+        self.free_subblocks_inner(a, nsub, false)
+    }
+
+    /// Idempotent [`Self::free_subblocks`] for move-intent crash recovery (§7.9).
+    pub fn free_subblocks_idempotent(&mut self, a: DiskAddr, nsub: u16) -> Result<(), FsError> {
+        self.free_subblocks_inner(a, nsub, true)
+    }
+
+    fn free_subblocks_inner(
+        &mut self,
+        a: DiskAddr,
+        nsub: u16,
+        idempotent: bool,
+    ) -> Result<(), FsError> {
         let d = *self.geo.disk(a.disk)?;
         let (block, sub_off) = self.geo.addr_sub(a, nsub)?;
         let r = self.geo.block_region(&d, block)?;
@@ -2031,7 +2045,7 @@ impl<L: LockBackend> Ctx<'_, L> {
         let b = (rel % cap) as u32;
         let (ff, whole) = self.block_mut(&sa, &exp, |pl| {
             let mut g = Segment::new(pl)?;
-            g.set_range(b, sub_off, u32::from(nsub), false, false)?;
+            g.set_range(b, sub_off, u32::from(nsub), false, idempotent)?;
             let sr = g.as_ref();
             let now_empty = sr
                 .block_bits(b)

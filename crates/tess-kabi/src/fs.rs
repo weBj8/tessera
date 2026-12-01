@@ -3195,6 +3195,38 @@ pub unsafe extern "C" fn tess_fs_move_switch(
     result(f.fs().and_then(|x| x.move_switch(ino, sel, &v)), |_| ())
 }
 
+/// Abort a relocation batch whose copy failed before [`tess_fs_move_switch`]:
+/// frees unreferenced newly allocated copies and clears their move intents (§7.9).
+///
+/// # Safety
+/// `f` must be live; `moved` readable for `n` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_move_abort(
+    f: *mut tess_fs,
+    ino: u64,
+    moved: *const tess_migrate,
+    n: u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    let mut v = Vec::new();
+    for i in 0..n as usize {
+        // SAFETY: caller contract.
+        let m = unsafe { moved.add(i).read() };
+        v.push(tess_core::fs::MoveItem {
+            logical: m.logical,
+            slot: m.slot,
+            how: m.how,
+            len: m.len,
+            from: Loc::new(m.from_disk, m.from_off),
+            to: Loc::new(m.to_disk, m.to_off),
+        });
+    }
+    result(f.fs().and_then(|x| x.move_abort(ino, &v)), |_| ())
+}
+
 /// Allocated user inodes in `from..to`, at most `max`, into `out`
 /// (windowed to at most 16 inode regions per call). `*next` is where the
 /// next call starts, `u64::MAX` when `to` or the end of the map is reached.
