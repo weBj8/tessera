@@ -112,7 +112,7 @@ Everything that happens per system call or per I/O (tokens, block mapping, alloc
 
 ### 1.4 Why a kernel client
 
-A FUSE client pays context switches and copies per request and can't take part in the page cache's writeback, readahead and folio locking without round trips. Tokens decide what a node may cache, so the client must own its cache: Tessera implements `address_space_operations` itself and submits bios directly. GPFS likewise runs its data path in a kernel extension.
+A FUSE client pays context switches and copies per request and can't take part in the page cache's writeback, readahead and folio locking without round trips. Tokens decide what a node may cache, so the client must own its cache: Tessera implements `address_space_operations` itself and submits bios directly. Unlike GPFS — which splits a thin kernel VFS/page-cache extension (`mmfslinux`) from a userspace daemon (`mmfsd`) that owns the token manager, recovery log, allocation and recovery — Tessera keeps the entire `no_std` core (tokens, journal, metadata cache, allocation and recovery) inside `tessera.ko` so hot-path VFS and NSD operations never cross the kernel–userspace boundary, relying on Rust memory safety, lockdep/KASAN/KCSAN verification and typed `tess-kabi` borrow discipline (§1.5, §23.3) to contain kernel fault risk.
 
 ### 1.5 Rust and C
 
