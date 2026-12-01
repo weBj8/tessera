@@ -4663,6 +4663,15 @@ impl<L: LockBackend> Fs<L> {
                 self.sync()?;
             }
             let needs_barrier = ino < sysino::FIRST_USER && !is_ifile_nonroot;
+            // Each non-root INODE_FILE leaf block acquires `subs_per_block()`
+            // (32) InodeRec tokens; keep one leaf block per window so a single
+            // step stays well within the kernel's per-op token-set cap (64)
+            // and never mixes block 0's barrier XW with `first > 0` blocks.
+            let win_budget = if ino == sysino::INODE_FILE {
+                1
+            } else {
+                REPAIR_WINDOW
+            };
             let (n, next) = self.run(|c| {
                 if ino >= sysino::FIRST_USER {
                     c.need(TokenKey::InodeObj { ino }, obj_mode)?;
@@ -4676,10 +4685,10 @@ impl<L: LockBackend> Fs<L> {
                 } else {
                     c.need(barrier_key(), Mode::Xw)?;
                 }
-                c.repair_win = Some((start, REPAIR_WINDOW));
+                c.repair_win = Some((start, win_budget));
                 c.repair_next = None;
                 let n = c.repair_meta_of(ino, fix)?;
-                let used = REPAIR_WINDOW - c.repair_win.map_or(0, |w| w.1);
+                let used = win_budget - c.repair_win.map_or(0, |w| w.1);
                 Ok(((n, used), c.repair_next))
             })?;
             if needs_barrier {
@@ -4756,6 +4765,56 @@ impl<L: LockBackend> Fs<L> {
         Ok(None)
     }
 
+    fn meta_pass_finish(
+        &mut self,
+        fix: super::bmap::MetaFix,
+        from: u64,
+        per_inode: bool,
+        r: (u64, Option<u64>),
+    ) -> Result<(u64, Option<u64>), FsError> {
+        let res = (|| -> Result<(), FsError> {
+            // This node's journal may have moved: its next commit goes
+            // there (after the copies queued above).
+            if r.0 > 0 && matches!(fix, super::bmap::MetaFix::MoveOff(_)) {
+                self.refresh_journal_blocks()?;
+            }
+            // A repair step of user inodes leaves what it changed (pointers
+            // to added copies) to the next commit, which goes after the
+            // flushes queued above. A commit here made every step of a repair
+            // under load wait for one, and retried while the load dirtied
+            // more, the step could fail.
+            if !(per_inode && self.locks.is_enabled())
+                || from < sysino::FIRST_USER
+                || (r.0 > 0 && matches!(fix, super::bmap::MetaFix::MoveOff(_)))
+            {
+                self.sync()?;
+            }
+            if r.0 > 0 && matches!(fix, super::bmap::MetaFix::MoveOff(_)) {
+                self.checkpoint()?;
+            }
+            // The descriptor names the blocks it names where they are now.
+            self.desc_names_changed()?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.miss.repair_pending_ret = None;
+                Ok(r)
+            }
+            Err(
+                e @ (FsError::Need
+                | FsError::NeedCommit
+                | FsError::NeedTok
+                | FsError::NeedDrain
+                | FsError::NeedAlloc),
+            ) => Err(e),
+            Err(e) => {
+                self.miss.repair_pending_ret = None;
+                Err(e)
+            }
+        }
+    }
+
     fn meta_pass(
         &mut self,
         fix: super::bmap::MetaFix,
@@ -4770,6 +4829,12 @@ impl<L: LockBackend> Fs<L> {
         // non-root INODE_FILE blocks hold InodeObj{1} + their block's InodeRec
         // units, and only fixed system files + INODE_FILE block 0 take barrier XW.
         let per_inode = true;
+        if let Some((pf, done)) = self.miss.repair_pending_ret {
+            if pf == from {
+                return self.meta_pass_finish(fix, from, per_inode, done);
+            }
+            self.miss.repair_pending_ret = None;
+        }
         if !(per_inode && self.locks.is_enabled()) {
             self.sync()?;
         }
@@ -4843,29 +4908,9 @@ impl<L: LockBackend> Fs<L> {
             for d in 1..=self.disks.len() as u32 {
                 self.queue.push_back(IoReq::Flush { disk: d });
             }
-            // This node's journal may have moved: its next commit goes
-            // there (after the copies queued above).
-            if matches!(fix, super::bmap::MetaFix::MoveOff(_)) {
-                self.refresh_journal_blocks()?;
-            }
         }
-        // A repair step of user inodes leaves what it changed (pointers
-        // to added copies) to the next commit, which goes after the
-        // flushes queued above. A commit here made every step of a repair
-        // under load wait for one, and retried while the load dirtied
-        // more, the step could fail.
-        if !(per_inode && self.locks.is_enabled())
-            || from < sysino::FIRST_USER
-            || (r.0 > 0 && matches!(fix, super::bmap::MetaFix::MoveOff(_)))
-        {
-            self.sync()?;
-        }
-        if r.0 > 0 && matches!(fix, super::bmap::MetaFix::MoveOff(_)) {
-            self.checkpoint()?;
-        }
-        // The descriptor names the blocks it names where they are now.
-        self.desc_names_changed()?;
-        Ok(r)
+        self.miss.repair_pending_ret = Some((from, r));
+        self.meta_pass_finish(fix, from, per_inode, r)
     }
 
     /// Allocated user inodes in `from..to` (at most `max`), windowed so

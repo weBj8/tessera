@@ -44,6 +44,9 @@ pub struct MissState {
     pub repair_cursor: Option<(u64, u64)>,
     /// A repair step's progress: `(its from, next inode)`.
     pub repair_resume: Option<(u64, u64)>,
+    /// Completed `meta_pass` step result waiting for its trailing `sync()`
+    /// commit to finish: `(from, (copies, next))`.
+    pub repair_pending_ret: Option<(u64, (u64, Option<u64>))>,
     /// A repair that visits every inode: the allocated inodes of one
     /// inode region, read once (§18.2), until the next scope is loaded.
     pub repair_region: Option<(u32, Vec<u64>)>,

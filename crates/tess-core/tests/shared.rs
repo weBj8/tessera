@@ -3293,3 +3293,72 @@ fn inode_size_2048_eliminates_adjacent_inorec_handoffs() {
         rep.problems
     );
 }
+
+/// Metadata replication (`repair_meta(0, ...)`) over a multi-block
+/// `INODE_FILE` isolates block 0's barrier window from non-root blocks and
+/// bounds each non-root `INODE_FILE` step to a single leaf block so a single
+/// step never exceeds the kernel's per-op token-set cap (64).
+#[test]
+fn replicate_meta_ifile_bounds_tokens_per_step() {
+    let mut c = Cluster::with_copies(3, 2);
+    let dir = c.create(0, ROOT, "d", mode::S_IFDIR | 0o755).unwrap();
+    // Create files on all 3 nodes so INODE_FILE spans multiple non-root blocks
+    // across distinct inode regions (block 1, block 16, block 32, ...).
+    for node in 0..3 {
+        for i in 0..80 {
+            c.create(node, dir, &format!("n{node}-f{i}"), mode::S_IFREG | 0o644)
+                .unwrap();
+        }
+        c.op(node, |f| f.sync()).unwrap();
+    }
+    // Bump metadata copies from 2 to 3 and replicate metadata across all inodes.
+    for node in 0..3 {
+        c.nodes[node].as_mut().unwrap().set_meta_copies(3);
+    }
+    let mut from = Some(0u64);
+    let mut saw_barrier_step = false;
+    let mut saw_nonroot_ifile_step = false;
+    while let Some(f) = from {
+        c.asked.clear();
+        let (_, next) = c.op(0, |x| x.repair_meta(0, f, u64::MAX, 1)).unwrap();
+        let unique: BTreeSet<TokenKey> = c.asked.iter().map(|(k, _)| *k).collect();
+        assert!(
+            unique.len() <= 64,
+            "repair_meta step from {f} asked for {} unique tokens (> 64): {:?}",
+            unique.len(),
+            unique
+        );
+        let has_barrier = unique.contains(&TokenKey::FsGlobal {
+            what: tess_core::tok::TOK_META,
+        });
+        let nonroot_rec_count = unique
+            .iter()
+            .filter(|k| matches!(k, TokenKey::InodeRec { unit } if *unit >= 32))
+            .count();
+        if has_barrier && f == 0 {
+            saw_barrier_step = true;
+            assert_eq!(
+                nonroot_rec_count, 0,
+                "INODE_FILE block 0 barrier step must not acquire non-root InodeRec tokens: {unique:?}"
+            );
+        }
+        if !has_barrier && f == 1 && nonroot_rec_count > 0 {
+            saw_nonroot_ifile_step = true;
+            assert!(
+                nonroot_rec_count <= 32,
+                "non-root INODE_FILE step acquired {nonroot_rec_count} InodeRec tokens (> 32)"
+            );
+        }
+        from = next;
+    }
+    assert!(saw_barrier_step, "expected INODE_FILE block 0 barrier step");
+    assert!(
+        saw_nonroot_ifile_step,
+        "expected non-root INODE_FILE per-block step"
+    );
+    for node in 0..3 {
+        c.op(node, |f| f.sync()).unwrap();
+    }
+    let rep = c.op(0, |f| f.fsck(false)).unwrap();
+    assert!(rep.clean(), "fsck after replicate_meta: {:?}", rep.problems);
+}

@@ -1125,8 +1125,18 @@ static int tess_tok_need_key(struct tess_sb *s, struct tess_tokset **tsp,
 		if (c >= 0)
 			break;
 	}
-	if (!ts || (c && ts->n == TESS_TOKSET_MAX))
-		return tok_fetch(s, key_type, ino, mode);
+	if (!ts || (c && ts->n == TESS_TOKSET_MAX)) {
+		struct tess_tokent tmp = {
+			.ino = ino,
+			.key_type = key_type,
+			.mode = mode,
+		};
+
+		err = tok_pin(s, &tmp);
+		if (!err)
+			tess_tok_unpin_key(s, key_type, ino);
+		return err;
+	}
 	e = &ts->e[i];
 	if (c) {
 		memmove(e + 1, e, (ts->n - i) * sizeof(*e));

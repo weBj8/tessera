@@ -1880,12 +1880,21 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
             if self.repair_next.is_some() {
                 return Ok(*p);
             }
+            if ino == super::geo::sysino::INODE_FILE && from == 0 && first > 0 {
+                self.repair_next = Some(first);
+                return Ok(*p);
+            }
             if first >= from {
                 if budget == 0 {
                     self.repair_next = Some(first);
                     return Ok(*p);
                 }
-                if level > 0 || meta_leaf {
+                let counts = if ino == super::geo::sysino::INODE_FILE {
+                    level == 0
+                } else {
+                    level > 0 || meta_leaf
+                };
+                if counts {
                     self.repair_win = Some((from, budget - 1));
                 }
             } else if level == 0 {
