@@ -70,7 +70,7 @@ pub const PROTO_VERSION: u8 = 1;
 /// directories (§7.5, §7.8, §18.2, descriptor bit `DIR_INLINE`). Level 14:
 /// physiological logical redo (`UnitPatch`) journal records reducing log
 /// bandwidth on metadata updates (§8.1, §18.4, descriptor bit `LOGICAL_LOG`).
-pub const FEATURE_LEVEL: u32 = 14;
+pub const FEATURE_LEVEL: u32 = 15;
 /// Oldest committed level this build can run in (mixed-version window:
 /// N and N+1).
 pub const MIN_FEATURE_LEVEL: u32 = 1;

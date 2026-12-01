@@ -233,6 +233,7 @@ fn module_loop(w: Watch, tx: Sender<Ev>) {
     let mut last_err = String::new();
     let mut expelled: Option<u32> = None;
     let mut pushed_key = [0u8; 32];
+    let mut pushed_doc_epoch = 0u64;
     loop {
         let st = {
             let (m, cv) = &*w;
@@ -260,7 +261,14 @@ fn module_loop(w: Watch, tx: Sender<Ev>) {
                 let _ = tx.send(Ev::Expelled(inc));
                 return Ok(());
             }
-            push_module(&module, cfg, st.me, st.key, &mut pushed_key)?;
+            push_module(
+                &module,
+                cfg,
+                st.me,
+                st.key,
+                &mut pushed_key,
+                &mut pushed_doc_epoch,
+            )?;
             let left = st.lease.map_or(0, |t| {
                 t.saturating_duration_since(Instant::now()).as_millis()
             });
@@ -599,7 +607,7 @@ fn mark_unresponsive_down(
     // update retried after a conflict sees that later one: in release13
     // the first try declared node 2 failed but did not learn so, node 2
     // rejoined, and the retry expelled the new incarnation too.
-    if c.cluster.epoch != epoch {
+    if c.view_epoch() != epoch {
         return Vec::new();
     }
     let mut n = Vec::new();
@@ -853,13 +861,15 @@ fn run_policy_job(
     })
 }
 
-/// Push the view if the module's differs from the configuration.
+/// Push the view if the module's differs from the configuration, or push
+/// updated `MOUNT_PREPARE` settings when only the document epoch advanced.
 fn push_module(
     module: &crate::genl::Module,
     cfg: &ClusterConfig,
     me: u32,
     key: [u8; 32],
     pushed_key: &mut [u8; 32],
+    pushed_doc_epoch: &mut u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let st = module.status()?;
     if cfg.nodes.iter().all(|n| n.id != me || n.down) {
@@ -875,7 +885,8 @@ fn push_module(
         )
         .into());
     }
-    if st.epoch != cfg.cluster.epoch || st.local != me || key != *pushed_key {
+    let view_epoch = cfg.view_epoch();
+    if st.epoch != view_epoch || st.local != me || key != *pushed_key {
         // Mount requests first: they carry no epoch, so the module's epoch
         // only advances once everything of this configuration is in.
         module.set_nsds(&cfg.served_nsds(me)?)?;
@@ -902,12 +913,23 @@ fn push_module(
         }
         module.set_membership(&view)?;
         *pushed_key = key;
+        *pushed_doc_epoch = cfg.cluster.epoch;
         eprintln!(
-            "tesserad: installed membership epoch {} ({} nodes, {} file systems) as node {me}",
+            "tesserad: installed membership view_epoch {view_epoch} (doc epoch {}, {} nodes, {} file systems) as node {me}",
             cfg.cluster.epoch,
             cfg.nodes.len(),
             cfg.filesystems.len(),
         );
+    } else if *pushed_doc_epoch != cfg.cluster.epoch {
+        // Settings-only change (policy, copy counts, read policy, file heat):
+        // update MOUNT_PREPARE without reinstalling membership (§14.1, §14.6).
+        for f in &cfg.filesystems {
+            if cfg.slot_of(f, me).is_none() {
+                continue;
+            }
+            module.mount_prepare(&cfg.mount_prepare(f, me)?)?;
+        }
+        *pushed_doc_epoch = cfg.cluster.epoch;
     }
     Ok(())
 }
@@ -1323,6 +1345,7 @@ impl Daemon {
                 self.propose(cmd, reply)?;
             }
             Request::Job(j) => self.propose(ConfigCmd::Job(j), reply)?,
+            Request::S3(s) => self.propose(ConfigCmd::S3(s), reply)?,
             Request::Status | Request::Bootstrap { .. } | Request::LabelDisk { .. } => {}
         }
         Ok(())
@@ -1521,6 +1544,7 @@ impl Daemon {
         let (base_epoch, config) = match ConfigCmd::from_slice(cmd) {
             Ok(ConfigCmd::Cas { base_epoch, config }) => (base_epoch, config),
             Ok(ConfigCmd::Job(j)) => return self.apply_job(j),
+            Ok(ConfigCmd::S3(s)) => return self.apply_s3(s),
             Err(_) => return Response::Error(text("undecodable command")),
         };
         let cur = self.cfg.as_ref().map_or(0, |c| c.cluster.epoch);
@@ -1529,12 +1553,34 @@ impl Daemon {
         }
         match ClusterConfig::parse(&String::from_utf8_lossy(&config.0)) {
             Ok(mut c) => {
-                c.cluster.epoch = base_epoch + 1;
+                if let Some(prev) = self.cfg.as_ref() {
+                    c.advance_epochs(prev, base_epoch + 1);
+                } else {
+                    c.cluster.epoch = base_epoch + 1;
+                    c.cluster.view_epoch = if c.cluster.level >= crate::config::VIEW_EPOCH_LEVEL {
+                        c.cluster.epoch
+                    } else {
+                        0
+                    };
+                }
                 let epoch = c.cluster.epoch;
                 self.cfg = Some(c);
                 Response::Updated { epoch }
             }
             Err(e) => Response::Error(text(e.to_string())),
+        }
+    }
+
+    /// Apply a per-entry S3 command (§14.1, §18a, feature level 15+):
+    /// neither `cluster.epoch` nor `cluster.view_epoch` advances.
+    fn apply_s3(&mut self, cmd: crate::proto::S3Cmd) -> Response {
+        let Some(c) = self.cfg.as_mut() else {
+            return Response::Error(text("no cluster"));
+        };
+        match c.apply_s3(cmd) {
+            Ok(version) => Response::S3Ok { version },
+            Err(crate::config::S3ApplyError::Conflict) => Response::Conflict,
+            Err(crate::config::S3ApplyError::Invalid(e)) => Response::Error(text(e)),
         }
     }
 
@@ -1894,7 +1940,7 @@ mod tests {
     #[test]
     fn a_rejoined_holder_is_not_expelled_for_its_old_miss() {
         let mut c = three();
-        let at = c.cluster.epoch;
+        let at = c.view_epoch();
         let done = BTreeMap::new();
         // Declared failed in the membership of the report.
         assert_eq!(
@@ -1902,16 +1948,18 @@ mod tests {
             vec![(2, 0)]
         );
         c.cluster.epoch += 1;
+        c.cluster.view_epoch += 1;
         // It rejoins as incarnation 1: the retry of the same report
         // (still of epoch `at`) leaves it alone.
         let n = c.nodes.iter_mut().find(|n| n.id == 2).unwrap();
         n.down = false;
         n.incarnation += 1;
         c.cluster.epoch += 1;
+        c.cluster.view_epoch += 1;
         assert!(mark_unresponsive_down(&mut c, &[2], at, &done).is_empty());
         assert!(!c.nodes.iter().find(|n| n.id == 2).unwrap().down);
         // A miss reported in the new membership counts.
-        let now = c.cluster.epoch;
+        let now = c.view_epoch();
         assert_eq!(
             mark_unresponsive_down(&mut c, &[2], now, &done),
             vec![(2, 1)]

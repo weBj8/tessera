@@ -210,18 +210,19 @@ async fn head_bucket(c: &Ctx) -> Result<Res, S3Error> {
 
 /// Change the configuration through the local `tesserad` and use the
 /// result at once.
-pub(crate) async fn update_config(
+pub(crate) async fn s3_config_op(
     c: &Ctx,
-    f: impl FnMut(&mut tesserad::config::ClusterConfig) -> Result<(), Box<dyn std::error::Error>>
+    f: impl FnOnce(
+        tesserad::api::Client,
+    ) -> Result<tesserad::config::ClusterConfig, Box<dyn std::error::Error>>
     + Send
     + 'static,
 ) -> Result<(), S3Error> {
     let sock = c.st.api_socket.clone();
     let shared = c.st.conf.clone();
     blocking(move || {
-        let (_, next) = tesserad::api::Client::new(sock)
-            .retry_for(std::time::Duration::from_secs(10))
-            .update(f)
+        let client = tesserad::api::Client::new(sock).retry_for(std::time::Duration::from_secs(10));
+        let next = f(client)
             .map_err(|e| S3Error::unavailable().with_message(format!("configuration: {e}")))?;
         shared.install(&next);
         Ok(())
@@ -275,18 +276,14 @@ async fn create_bucket(c: &mut Ctx) -> Result<Res, S3Error> {
     })
     .await?;
     let (n, acct, p) = (name.clone(), c.account.name.clone(), path.clone());
-    let r = update_config(c, move |cfg| {
-        if cfg.s3.bucket(&n).is_some() {
-            return Err("the bucket exists".into());
-        }
-        cfg.s3.buckets.push(tesserad::s3::S3Bucket {
-            name: n.clone(),
-            account: acct.clone(),
-            path: p.clone(),
+    let r = s3_config_op(c, move |client| {
+        client.s3_create_bucket(tesserad::s3::S3Bucket {
+            name: n,
+            account: acct,
+            path: p,
             created: true,
             ..Default::default()
-        });
-        Ok(())
+        })
     })
     .await;
     if let Err(e) = r {
@@ -331,11 +328,7 @@ async fn delete_bucket(c: &Ctx) -> Result<Res, S3Error> {
     })
     .await?;
     let n = name.clone();
-    update_config(c, move |cfg| {
-        cfg.s3.buckets.retain(|b| b.name != n);
-        Ok(())
-    })
-    .await?;
+    s3_config_op(c, move |client| client.s3_delete_bucket(&n)).await?;
     if c.conf.bucket(&name).is_some_and(|b| b.created) {
         let _ = as_user(&c.ident, move || {
             let b = open_bucket(&path, true)?;

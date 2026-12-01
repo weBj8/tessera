@@ -77,7 +77,7 @@ impl Shared {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        if next.epoch >= g.epoch {
+        if (next.epoch, next.s3.rev) >= (g.epoch, g.s3.rev) {
             *g = next;
         }
     }

@@ -331,6 +331,21 @@ impl ClusterConfig {
             )));
         }
         self.cluster.level = level;
+        if level >= VIEW_EPOCH_LEVEL {
+            if self.cluster.view_epoch == 0 {
+                self.cluster.view_epoch = self.cluster.epoch;
+            }
+            for a in &mut self.s3.accounts {
+                if a.version == 0 {
+                    a.version = 1;
+                }
+            }
+            for b in &mut self.s3.buckets {
+                if b.version == 0 {
+                    b.version = 1;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -611,14 +626,22 @@ impl FsConfig {
     }
 }
 
+/// Feature level that splits `cluster.view_epoch` from `cluster.epoch` and
+/// adds per-entry `ConfigCmd::S3` commands (§14.1, §18a.1).
+pub const VIEW_EPOCH_LEVEL: u32 = 15;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Cluster {
     pub name: String,
     /// 32 hex digits.
     pub id: String,
-    /// Membership epoch; bumped on every change.
+    /// Configuration document version (CAS baseline; §14.1).
     pub epoch: u64,
+    /// Membership/topology view epoch pushed to kernel modules (feature level
+    /// 15+, §14.1, §14.3). Zero below feature level 15 (falls back to `epoch`).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub view_epoch: u64,
     /// Committed feature level (§18.4): every node runs a build that
     /// supports it; raised by `tess upgrade commit`.
     #[serde(default = "one")]
@@ -684,6 +707,14 @@ pub enum ConfigError {
     Invalid(String),
 }
 
+/// Failure applying a per-entry S3 command (§14.1, §18a).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum S3ApplyError {
+    /// Entry `expected_version` did not match the committed entry version.
+    Conflict,
+    Invalid(String),
+}
+
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -717,6 +748,7 @@ impl ClusterConfig {
                 name: name.to_owned(),
                 id: hex(&id),
                 epoch: 1,
+                view_epoch: 1,
                 // Every node of a new cluster runs this build.
                 level: tess_proto::FEATURE_LEVEL,
             },
@@ -727,6 +759,97 @@ impl ClusterConfig {
             jobs: Vec::new(),
             s3: crate::s3::S3Config::default(),
         }
+    }
+
+    /// Effective membership epoch pushed to kernel modules (§14.1, §14.3).
+    pub fn view_epoch(&self) -> u64 {
+        if self.cluster.view_epoch != 0 {
+            self.cluster.view_epoch
+        } else {
+            self.cluster.epoch
+        }
+    }
+
+    /// Advance the document epoch and, when `view_changed` is true and the
+    /// committed feature level is at least [`VIEW_EPOCH_LEVEL`], advance
+    /// `view_epoch` as well.
+    pub fn advance_epochs(&mut self, prev: &ClusterConfig, next_doc_epoch: u64) {
+        self.cluster.epoch = next_doc_epoch;
+        if self.cluster.level >= VIEW_EPOCH_LEVEL {
+            let base_view = prev.view_epoch();
+            self.cluster.view_epoch = if prev.view_changed(self) {
+                base_view + 1
+            } else {
+                base_view
+            };
+        } else {
+            self.cluster.view_epoch = 0;
+        }
+    }
+
+    fn bump_view(&mut self) {
+        self.cluster.epoch += 1;
+        if self.cluster.level >= VIEW_EPOCH_LEVEL {
+            self.cluster.view_epoch = self.view_epoch() + 1;
+        }
+    }
+
+    /// Whether `other` changes any membership or topology state pushed to
+    /// kernel modules via `SET_MEMBERSHIP` / `SET_NSDS` (§14.1, §14.6).
+    ///
+    /// Settings-only changes (policy, copy counts, read policy, file heat,
+    /// policy intervals, S3 config, jobs) return `false` so modules update
+    /// `MOUNT_PREPARE` without reinstalling membership or triggering
+    /// `StaleEpoch` churn.
+    pub fn view_changed(&self, other: &ClusterConfig) -> bool {
+        if self.cluster.id != other.cluster.id
+            || self.params.ping_ms != other.params.ping_ms
+            || self.params.peer_timeout_ms != other.params.peer_timeout_ms
+        {
+            return true;
+        }
+        if self.nodes.len() != other.nodes.len()
+            || self.nodes.iter().zip(&other.nodes).any(|(a, b)| {
+                a.id != b.id
+                    || a.name != b.name
+                    || a.data != b.data
+                    || a.manager != b.manager
+                    || a.down != b.down
+                    || a.incarnation != b.incarnation
+            })
+        {
+            return true;
+        }
+        if self.nsds.len() != other.nsds.len()
+            || self.nsds.iter().zip(&other.nsds).any(|(a, b)| {
+                a.name != b.name
+                    || a.id != b.id
+                    || a.server != b.server
+                    || a.device != b.device
+                    || a.fg != b.fg
+                    || a.state != b.state
+            })
+        {
+            return true;
+        }
+        if self.filesystems.len() != other.filesystems.len()
+            || self
+                .filesystems
+                .iter()
+                .zip(&other.filesystems)
+                .any(|(a, b)| {
+                    a.name != b.name
+                        || a.id != b.id
+                        || a.log_slots != b.log_slots
+                        || a.token_server != b.token_server
+                        || a.disks != b.disks
+                        || a.slots != b.slots
+                        || a.removed != b.removed
+                })
+        {
+            return true;
+        }
+        false
     }
 
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
@@ -1124,7 +1247,7 @@ impl ClusterConfig {
         });
         next.nodes.sort_by_key(|n| n.id);
         self.slots_kept(&next)?;
-        next.cluster.epoch += 1;
+        next.bump_view();
         next.validate()?;
         *self = next;
         Ok(id)
@@ -1149,7 +1272,7 @@ impl ClusterConfig {
             }
             n.manager = manager;
         }
-        next.cluster.epoch += 1;
+        next.bump_view();
         next.validate()?;
         *self = next;
         Ok(target_id)
@@ -1183,6 +1306,9 @@ impl ClusterConfig {
         if !has_slot {
             next.assign_slot(fs, target.id)?;
             next.cluster.epoch -= 1;
+            if next.cluster.level >= VIEW_EPOCH_LEVEL && next.cluster.view_epoch > 0 {
+                next.cluster.view_epoch -= 1;
+            }
         }
         let f = next
             .filesystems
@@ -1190,7 +1316,7 @@ impl ClusterConfig {
             .find(|f| f.name == fs)
             .ok_or_else(|| invalid(format!("no file system {fs}")))?;
         f.token_server = target.name.clone();
-        next.cluster.epoch += 1;
+        next.bump_view();
         next.validate()?;
         *self = next;
         Ok(target.name)
@@ -1200,7 +1326,7 @@ impl ClusterConfig {
     pub fn add_nsd(&mut self, d: NsdConfig) -> Result<(), ConfigError> {
         let mut next = self.clone();
         next.nsds.push(d);
-        next.cluster.epoch += 1;
+        next.bump_view();
         next.validate()?;
         *self = next;
         Ok(())
@@ -1242,7 +1368,7 @@ impl ClusterConfig {
     pub fn add_fs(&mut self, f: FsConfig) -> Result<(), ConfigError> {
         let mut next = self.clone();
         next.filesystems.push(f);
-        next.cluster.epoch += 1;
+        next.bump_view();
         next.validate()?;
         *self = next;
         Ok(())
@@ -1256,7 +1382,7 @@ impl ClusterConfig {
         if self.filesystems.len() == before {
             return Err(invalid(format!("no file system {name}")));
         }
-        self.cluster.epoch += 1;
+        self.bump_view();
         Ok(())
     }
 
@@ -1478,7 +1604,7 @@ impl ClusterConfig {
             return Err(invalid(format!("no node {id}")));
         }
         self.slots_kept(&next)?;
-        next.cluster.epoch += 1;
+        next.bump_view();
         *self = next;
         Ok(())
     }
@@ -1572,7 +1698,7 @@ impl ClusterConfig {
         if let Some(x) = f.slots.get_mut(s) {
             *x = node;
         }
-        next.cluster.epoch += 1;
+        next.bump_view();
         next.validate()?;
         *self = next;
         u16::try_from(s).map_err(|_| invalid("slot out of range"))
@@ -1596,10 +1722,135 @@ impl ClusterConfig {
         }
         f.log_slots = n;
         f.slots.resize(n as usize, 0);
-        next.cluster.epoch += 1;
+        next.bump_view();
         next.validate()?;
         *self = next;
         Ok(())
+    }
+
+    /// Apply a per-entry S3 command (§14.1, §18a, feature level 15+) without
+    /// modifying `cluster.epoch` or `cluster.view_epoch`.
+    pub fn apply_s3(&mut self, cmd: crate::proto::S3Cmd) -> Result<u64, S3ApplyError> {
+        if self.cluster.level < VIEW_EPOCH_LEVEL {
+            return Err(S3ApplyError::Invalid(format!(
+                "per-entry S3 commands need feature level {VIEW_EPOCH_LEVEL} (tess upgrade commit)"
+            )));
+        }
+        let s = |b: &Bytes| String::from_utf8_lossy(&b.0).into_owned();
+        let mut next = self.s3.clone();
+        let out_ver = match cmd {
+            crate::proto::S3Cmd::SetSettings {
+                nodes,
+                port,
+                domains,
+                region,
+            } => {
+                next.nodes = nodes.iter().map(s).collect();
+                next.port = port;
+                next.domains = domains.iter().map(s).collect();
+                next.region = s(&region);
+                next.rev = next.rev.saturating_add(1);
+                next.rev
+            }
+            crate::proto::S3Cmd::PutAccount {
+                expected_version,
+                account_toml,
+            } => {
+                let mut acct: crate::s3::S3Account = toml::from_str(&s(&account_toml))
+                    .map_err(|e| S3ApplyError::Invalid(format!("bad S3 account: {e}")))?;
+                if expected_version == 0 {
+                    if next.accounts.iter().any(|a| a.name == acct.name) {
+                        return Err(S3ApplyError::Invalid(format!(
+                            "account {} exists",
+                            acct.name
+                        )));
+                    }
+                    acct.version = 1;
+                    next.accounts.push(acct);
+                    next.rev = next.rev.saturating_add(1);
+                    1
+                } else {
+                    let Some(cur) = next.accounts.iter_mut().find(|a| a.name == acct.name) else {
+                        return Err(S3ApplyError::Invalid(format!("no account {}", acct.name)));
+                    };
+                    let cur_ver = cur.version.max(1);
+                    if cur_ver != expected_version {
+                        return Err(S3ApplyError::Conflict);
+                    }
+                    let new_ver = cur_ver.saturating_add(1);
+                    acct.version = new_ver;
+                    *cur = acct;
+                    next.rev = next.rev.saturating_add(1);
+                    new_ver
+                }
+            }
+            crate::proto::S3Cmd::DelAccount { name } => {
+                let name = s(&name);
+                if let Some(b) = next.buckets.iter().find(|b| b.account == name) {
+                    return Err(S3ApplyError::Invalid(format!(
+                        "account {name} owns bucket {}: delete it first",
+                        b.name
+                    )));
+                }
+                let before = next.accounts.len();
+                next.accounts.retain(|a| a.name != name);
+                if next.accounts.len() == before {
+                    return Err(S3ApplyError::Invalid(format!("no account {name}")));
+                }
+                next.rev = next.rev.saturating_add(1);
+                next.rev
+            }
+            crate::proto::S3Cmd::PutBucket {
+                expected_version,
+                bucket_toml,
+            } => {
+                let mut bkt: crate::s3::S3Bucket = toml::from_str(&s(&bucket_toml))
+                    .map_err(|e| S3ApplyError::Invalid(format!("bad S3 bucket: {e}")))?;
+                if expected_version == 0 {
+                    if next.buckets.iter().any(|b| b.name == bkt.name) {
+                        return Err(S3ApplyError::Invalid(format!(
+                            "the bucket exists: {}",
+                            bkt.name
+                        )));
+                    }
+                    bkt.version = 1;
+                    next.buckets.push(bkt);
+                    next.rev = next.rev.saturating_add(1);
+                    1
+                } else {
+                    let Some(cur) = next.buckets.iter_mut().find(|b| b.name == bkt.name) else {
+                        return Err(S3ApplyError::Invalid(format!(
+                            "the bucket is gone: {}",
+                            bkt.name
+                        )));
+                    };
+                    let cur_ver = cur.version.max(1);
+                    if cur_ver != expected_version {
+                        return Err(S3ApplyError::Conflict);
+                    }
+                    let new_ver = cur_ver.saturating_add(1);
+                    bkt.version = new_ver;
+                    *cur = bkt;
+                    next.rev = next.rev.saturating_add(1);
+                    new_ver
+                }
+            }
+            crate::proto::S3Cmd::DelBucket { name } => {
+                let name = s(&name);
+                let before = next.buckets.len();
+                next.buckets.retain(|b| b.name != name);
+                if next.buckets.len() == before {
+                    return Err(S3ApplyError::Invalid(format!("no bucket {name}")));
+                }
+                next.rev = next.rev.saturating_add(1);
+                next.rev
+            }
+        };
+        let node_names: BTreeSet<&str> = self.nodes.iter().map(|n| n.name.as_str()).collect();
+        next.validate(&node_names, self.cluster.level)
+            .map_err(|e| S3ApplyError::Invalid(e.to_string()))?;
+        self.s3 = next;
+        Ok(out_ver)
     }
 
     /// The membership view for node `local` (§14.3). In this build every
@@ -1621,7 +1872,7 @@ impl ClusterConfig {
         members.sort_by_key(|m| m.node);
         let m = Membership {
             cluster_id: self.cluster_id()?,
-            epoch: self.cluster.epoch,
+            epoch: self.view_epoch(),
             local,
             members,
             // The daemon adds the cluster key (it is not in the
@@ -2296,5 +2547,124 @@ mod tests {
         c.job_done(jid2, 1, 0, 100, 35, 1);
         let jd = c.jobs.iter().find(|j| j.id == jid2).unwrap();
         assert_eq!((jd.state, jd.inodes, jd.moved), (JobState::Done, 100, 35));
+    }
+
+    #[test]
+    fn view_epoch_splits_settings_and_s3_commands_keep_epochs_stable() {
+        let mut c = ClusterConfig::new("t", [0xaa; 16]);
+        c.add_node(Some(1), "n1", parse_endpoint("10.0.0.1").unwrap(), true)
+            .unwrap();
+        c.add_nsd(NsdConfig {
+            full_repair: false,
+            name: "d1".into(),
+            id: hex(&[0x11; 16]),
+            server: "n1".into(),
+            device: "/dev/vdb".into(),
+            fg: 1,
+            state: NsdState::Up,
+        })
+        .unwrap();
+        c.add_fs(FsConfig {
+            name: "fs0".into(),
+            id: hex(&[0x22; 16]),
+            log_slots: 4,
+            token_server: "n1".into(),
+            disks: vec!["d1".into()],
+            ..FsConfig::default()
+        })
+        .unwrap();
+
+        let base_doc = c.cluster.epoch;
+        let base_view = c.view_epoch();
+        assert_eq!(c.membership(1).unwrap().epoch, base_view);
+
+        // Settings-only CAS change bumps doc epoch, NOT view_epoch.
+        let mut settings = c.clone();
+        settings.filesystems[0].policy = "RULE 'a' SET POOL 'system'\n".into();
+        settings.advance_epochs(&c, base_doc + 1);
+        assert_eq!(settings.cluster.epoch, base_doc + 1);
+        assert_eq!(settings.view_epoch(), base_view);
+        assert_eq!(settings.membership(1).unwrap().epoch, base_view);
+        c = settings;
+
+        // Create an S3 account and 1,000 buckets via ConfigCmd::S3: neither
+        // cluster.epoch nor view_epoch advances!
+        let acct = crate::s3::S3Account {
+            name: "app".into(),
+            uid: 1000,
+            gid: 1000,
+            keys: vec![crate::s3::generate_key().unwrap()],
+            ..Default::default()
+        };
+        let v = c
+            .apply_s3(crate::proto::S3Cmd::PutAccount {
+                expected_version: 0,
+                account_toml: Bytes(toml::to_string(&acct).unwrap().into_bytes()),
+            })
+            .unwrap();
+        assert_eq!(v, 1);
+
+        let doc_before = c.cluster.epoch;
+        let view_before = c.view_epoch();
+        for i in 0..1000u32 {
+            let bkt = crate::s3::S3Bucket {
+                name: format!("bkt-{i:04}"),
+                account: "app".into(),
+                path: format!("/mnt/fs0/b{i}"),
+                ..Default::default()
+            };
+            let bv = c
+                .apply_s3(crate::proto::S3Cmd::PutBucket {
+                    expected_version: 0,
+                    bucket_toml: Bytes(toml::to_string(&bkt).unwrap().into_bytes()),
+                })
+                .unwrap();
+            assert_eq!(bv, 1);
+        }
+        assert_eq!(c.cluster.epoch, doc_before);
+        assert_eq!(c.view_epoch(), view_before);
+        assert_eq!(c.membership(1).unwrap().epoch, view_before);
+        assert_eq!(c.s3.buckets.len(), 1000);
+        assert_eq!(c.s3.rev, 1001);
+
+        // Concurrent updates to DIFFERENT buckets do not conflict!
+        let mut b0 = c.s3.bucket("bkt-0000").unwrap().clone();
+        let mut b1 = c.s3.bucket("bkt-0001").unwrap().clone();
+        b0.versioning = "Enabled".into();
+        b1.versioning = "Suspended".into();
+        assert_eq!(
+            c.apply_s3(crate::proto::S3Cmd::PutBucket {
+                expected_version: 1,
+                bucket_toml: Bytes(toml::to_string(&b0).unwrap().into_bytes()),
+            }),
+            Ok(2)
+        );
+        assert_eq!(
+            c.apply_s3(crate::proto::S3Cmd::PutBucket {
+                expected_version: 1,
+                bucket_toml: Bytes(toml::to_string(&b1).unwrap().into_bytes()),
+            }),
+            Ok(2)
+        );
+        // Stale-version update to the SAME bucket conflicts.
+        assert_eq!(
+            c.apply_s3(crate::proto::S3Cmd::PutBucket {
+                expected_version: 1,
+                bucket_toml: Bytes(toml::to_string(&b0).unwrap().into_bytes()),
+            }),
+            Err(S3ApplyError::Conflict)
+        );
+
+        // Topology change still bumps view_epoch.
+        let mut topo = c.clone();
+        topo.mark_down(1);
+        topo.advance_epochs(&c, c.cluster.epoch + 1);
+        assert_eq!(topo.view_epoch(), view_before + 1);
+
+        // Below feature level 15: view_epoch is omitted in TOML.
+        let mut legacy = ClusterConfig::new("old", [0xbb; 16]);
+        legacy.cluster.level = 14;
+        legacy.cluster.view_epoch = 0;
+        assert!(!legacy.to_toml().unwrap().contains("view_epoch"));
     }
 }

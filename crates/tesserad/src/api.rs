@@ -135,7 +135,7 @@ impl Client {
             };
             match self.call_retry(&req)? {
                 Response::Updated { epoch } => {
-                    next.cluster.epoch = epoch;
+                    next.advance_epochs(&base, epoch);
                     return Ok((v, next));
                 }
                 Response::Conflict => sent = Some((v, next)),
@@ -160,6 +160,256 @@ impl Client {
         self.call_retry(&Request::Job(cmd))
     }
 
+    /// A per-entry S3 command (§14.1, §18a, feature level 15+).
+    pub fn s3(&self, cmd: crate::proto::S3Cmd) -> Res<Response> {
+        self.call_retry(&Request::S3(cmd))
+    }
+
+    /// Update S3 gateway settings (uses `ConfigCmd::S3` at feature level 15+,
+    /// falling back to full-document CAS below 15).
+    pub fn s3_edit_settings(
+        &self,
+        mut f: impl FnMut(&mut ClusterConfig) -> Res<()>,
+    ) -> Res<ClusterConfig> {
+        let base = self.require()?;
+        if base.cluster.level < crate::config::VIEW_EPOCH_LEVEL {
+            let (_, c) = self.update(f)?;
+            return Ok(c);
+        }
+        let mut next = base;
+        f(&mut next)?;
+        let cmd = crate::proto::S3Cmd::SetSettings {
+            nodes: next
+                .s3
+                .nodes
+                .iter()
+                .map(|s| Bytes(s.as_bytes().to_vec()))
+                .collect(),
+            port: next.s3.port,
+            domains: next
+                .s3
+                .domains
+                .iter()
+                .map(|s| Bytes(s.as_bytes().to_vec()))
+                .collect(),
+            region: Bytes(next.s3.region.as_bytes().to_vec()),
+        };
+        match self.s3(cmd)? {
+            Response::S3Ok { version } => {
+                next.s3.rev = version;
+                Ok(next)
+            }
+            Response::Error(e) => Err(text(&e).into()),
+            r => Err(format!("unexpected reply {r:?}").into()),
+        }
+    }
+
+    /// Create a new S3 account (`ConfigCmd::S3` at feature level 15+).
+    pub fn s3_create_account(&self, acct: crate::s3::S3Account) -> Res<crate::s3::S3Account> {
+        let base = self.require()?;
+        if base.cluster.level < crate::config::VIEW_EPOCH_LEVEL {
+            let (a, _) = self.update(move |c| {
+                if c.s3.account(&acct.name).is_some() {
+                    return Err(format!("account {} exists", acct.name).into());
+                }
+                c.s3.accounts.push(acct.clone());
+                Ok(acct.clone())
+            })?;
+            return Ok(a);
+        }
+        let body = toml::to_string(&acct)?;
+        match self.s3(crate::proto::S3Cmd::PutAccount {
+            expected_version: 0,
+            account_toml: Bytes(body.into_bytes()),
+        })? {
+            Response::S3Ok { version } => {
+                let mut a = acct;
+                a.version = version;
+                Ok(a)
+            }
+            Response::Error(e) => Err(text(&e).into()),
+            r => Err(format!("unexpected reply {r:?}").into()),
+        }
+    }
+
+    /// Update an existing S3 account with per-account version CAS (feature level 15+).
+    pub fn s3_update_account(
+        &self,
+        name: &str,
+        mut f: impl FnMut(&mut crate::s3::S3Account) -> Res<()>,
+    ) -> Res<crate::s3::S3Account> {
+        let base = self.require()?;
+        if base.cluster.level < crate::config::VIEW_EPOCH_LEVEL {
+            let (a, _) = self.update(|c| {
+                let a =
+                    c.s3.accounts
+                        .iter_mut()
+                        .find(|a| a.name == name)
+                        .ok_or_else(|| format!("no account {name}"))?;
+                f(a)?;
+                Ok(a.clone())
+            })?;
+            return Ok(a);
+        }
+        for _ in 0..100 {
+            let cur = self.require()?;
+            let mut acct = cur
+                .s3
+                .account(name)
+                .ok_or_else(|| format!("no account {name}"))?
+                .clone();
+            let expected_version = acct.version.max(1);
+            f(&mut acct)?;
+            let body = toml::to_string(&acct)?;
+            match self.s3(crate::proto::S3Cmd::PutAccount {
+                expected_version,
+                account_toml: Bytes(body.into_bytes()),
+            })? {
+                Response::S3Ok { version } => {
+                    acct.version = version;
+                    return Ok(acct);
+                }
+                Response::Conflict => continue,
+                Response::Error(e) => return Err(text(&e).into()),
+                r => return Err(format!("unexpected reply {r:?}").into()),
+            }
+        }
+        Err("too many concurrent S3 account changes".into())
+    }
+
+    /// Delete an S3 account (`ConfigCmd::S3` at feature level 15+).
+    pub fn s3_delete_account(&self, name: &str) -> Res<()> {
+        let base = self.require()?;
+        if base.cluster.level < crate::config::VIEW_EPOCH_LEVEL {
+            self.update(|c| {
+                if let Some(b) = c.s3.buckets.iter().find(|b| b.account == name) {
+                    return Err(
+                        format!("account {name} owns bucket {}: delete it first", b.name).into(),
+                    );
+                }
+                let before = c.s3.accounts.len();
+                c.s3.accounts.retain(|a| a.name != name);
+                if c.s3.accounts.len() == before {
+                    return Err(format!("no account {name}").into());
+                }
+                Ok(())
+            })?;
+            return Ok(());
+        }
+        match self.s3(crate::proto::S3Cmd::DelAccount {
+            name: Bytes(name.as_bytes().to_vec()),
+        })? {
+            Response::S3Ok { .. } => Ok(()),
+            Response::Error(e) => Err(text(&e).into()),
+            r => Err(format!("unexpected reply {r:?}").into()),
+        }
+    }
+
+    /// Create an S3 bucket (`ConfigCmd::S3` at feature level 15+), returning
+    /// the updated configuration snapshot.
+    pub fn s3_create_bucket(&self, bucket: crate::s3::S3Bucket) -> Res<ClusterConfig> {
+        let base = self.require()?;
+        if base.cluster.level < crate::config::VIEW_EPOCH_LEVEL {
+            let (_, c) = self.update(move |c| {
+                if c.s3.bucket(&bucket.name).is_some() {
+                    return Err("the bucket exists".into());
+                }
+                c.s3.buckets.push(bucket.clone());
+                Ok(())
+            })?;
+            return Ok(c);
+        }
+        let body = toml::to_string(&bucket)?;
+        match self.s3(crate::proto::S3Cmd::PutBucket {
+            expected_version: 0,
+            bucket_toml: Bytes(body.into_bytes()),
+        })? {
+            Response::S3Ok { version } => {
+                let mut next = base;
+                let mut b = bucket;
+                b.version = version;
+                next.s3.buckets.push(b);
+                next.s3.rev = next.s3.rev.saturating_add(1);
+                Ok(next)
+            }
+            Response::Error(e) => Err(text(&e).into()),
+            r => Err(format!("unexpected reply {r:?}").into()),
+        }
+    }
+
+    /// Update an existing S3 bucket with per-bucket version CAS (feature level 15+).
+    pub fn s3_update_bucket(
+        &self,
+        name: &str,
+        mut f: impl FnMut(&mut crate::s3::S3Bucket) -> Res<()>,
+    ) -> Res<ClusterConfig> {
+        let base = self.require()?;
+        if base.cluster.level < crate::config::VIEW_EPOCH_LEVEL {
+            let (_, c) = self.update(|c| {
+                let b =
+                    c.s3.buckets
+                        .iter_mut()
+                        .find(|b| b.name == name)
+                        .ok_or("the bucket is gone")?;
+                f(b)?;
+                Ok(())
+            })?;
+            return Ok(c);
+        }
+        for _ in 0..100 {
+            let mut cur = self.require()?;
+            let mut bkt = cur.s3.bucket(name).ok_or("the bucket is gone")?.clone();
+            let expected_version = bkt.version.max(1);
+            f(&mut bkt)?;
+            let body = toml::to_string(&bkt)?;
+            match self.s3(crate::proto::S3Cmd::PutBucket {
+                expected_version,
+                bucket_toml: Bytes(body.into_bytes()),
+            })? {
+                Response::S3Ok { version } => {
+                    bkt.version = version;
+                    if let Some(slot) = cur.s3.buckets.iter_mut().find(|b| b.name == name) {
+                        *slot = bkt;
+                    }
+                    cur.s3.rev = cur.s3.rev.saturating_add(1);
+                    return Ok(cur);
+                }
+                Response::Conflict => continue,
+                Response::Error(e) => return Err(text(&e).into()),
+                r => return Err(format!("unexpected reply {r:?}").into()),
+            }
+        }
+        Err("too many concurrent S3 bucket changes".into())
+    }
+
+    /// Delete an S3 bucket (`ConfigCmd::S3` at feature level 15+).
+    pub fn s3_delete_bucket(&self, name: &str) -> Res<ClusterConfig> {
+        let base = self.require()?;
+        if base.cluster.level < crate::config::VIEW_EPOCH_LEVEL {
+            let (_, c) = self.update(|c| {
+                let before = c.s3.buckets.len();
+                c.s3.buckets.retain(|b| b.name != name);
+                if c.s3.buckets.len() == before {
+                    return Err(format!("no bucket {name}").into());
+                }
+                Ok(())
+            })?;
+            return Ok(c);
+        }
+        match self.s3(crate::proto::S3Cmd::DelBucket {
+            name: Bytes(name.as_bytes().to_vec()),
+        })? {
+            Response::S3Ok { version } => {
+                let mut next = base;
+                next.s3.buckets.retain(|b| b.name != name);
+                next.s3.rev = version;
+                Ok(next)
+            }
+            Response::Error(e) => Err(text(&e).into()),
+            r => Err(format!("unexpected reply {r:?}").into()),
+        }
+    }
+
     pub fn status(&self) -> Res<RaftStatus> {
         match self.call(&Request::Status)? {
             Response::Status(s) => Ok(s),
@@ -169,11 +419,12 @@ impl Client {
     }
 }
 
-/// `a` and `b` are the same configuration but for the epoch (which a commit
+/// `a` and `b` are the same configuration but for the epochs (which a commit
 /// sets itself).
 fn same_but_epoch(a: &ClusterConfig, b: &ClusterConfig) -> bool {
     let mut b = b.clone();
     b.cluster.epoch = a.cluster.epoch;
+    b.cluster.view_epoch = a.cluster.view_epoch;
     *a == b
 }
 
@@ -234,7 +485,7 @@ mod tests {
                                 let mut n =
                                     ClusterConfig::parse(&String::from_utf8_lossy(&config.0))
                                         .unwrap();
-                                n.cluster.epoch = base_epoch + 1;
+                                n.advance_epochs(&cur, base_epoch + 1);
                                 after = Some(n);
                                 Response::Retry(Bytes(b"leadership changed".to_vec()))
                             }

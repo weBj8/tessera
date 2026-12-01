@@ -19,9 +19,17 @@ pub const DEFAULT_REGION: &str = "us-east-1";
 /// Access keys an account may have at once (one replacing the other).
 pub const MAX_KEYS: usize = 2;
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct S3Config {
+    /// Monotonic S3 configuration revision, bumped by `ConfigCmd::S3` at
+    /// feature level 15+ without advancing `cluster.epoch` or `view_epoch`.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub rev: u64,
     /// S3 nodes, by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nodes: Vec<String>,
@@ -46,6 +54,7 @@ fn default_port() -> u16 {
 impl Default for S3Config {
     fn default() -> Self {
         Self {
+            rev: 0,
             nodes: Vec::new(),
             port: DEFAULT_PORT,
             domains: Vec::new(),
@@ -76,6 +85,9 @@ pub struct S3Account {
     /// no keys. At most one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub anonymous: bool,
+    /// Per-account CAS version for `ConfigCmd::S3` (feature level 15+).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub version: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +117,9 @@ pub struct S3Bucket {
     /// Lifecycle configuration, XML (§18a.12; checked by tess-s3d).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lifecycle: String,
+    /// Per-bucket CAS version for `ConfigCmd::S3` (feature level 15+).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub version: u64,
 }
 
 /// Largest bucket policy (S3: 20 KiB) and lifecycle configuration.

@@ -39,6 +39,38 @@ pub enum Request {
         nsd_id: [u8; 16],
         force: bool,
     } = 5,
+    /// S3 gateway configuration commands (§14.1, §18a): replicated without
+    /// bumping `cluster.epoch` or `cluster.view_epoch`.
+    S3(S3Cmd) = 6,
+}
+
+/// Per-entry S3 configuration commands (§14.1, §18a, feature level 15+).
+#[derive(Wire, Debug, Clone, PartialEq, Eq)]
+#[repr(u8)]
+pub enum S3Cmd {
+    /// Update S3 gateway settings (nodes, port, domains, region).
+    SetSettings {
+        nodes: Vec<Bytes>,
+        port: u16,
+        domains: Vec<Bytes>,
+        region: Bytes,
+    } = 0,
+    /// Create or update an account (`expected_version == 0` requires absent;
+    /// otherwise must match the current `account.version`).
+    PutAccount {
+        expected_version: u64,
+        account_toml: Bytes,
+    } = 1,
+    /// Delete an account (must own no buckets).
+    DelAccount { name: Bytes } = 2,
+    /// Create or update a bucket (`expected_version == 0` requires absent;
+    /// otherwise must match the current `bucket.version`).
+    PutBucket {
+        expected_version: u64,
+        bucket_toml: Bytes,
+    } = 3,
+    /// Delete a bucket by name.
+    DelBucket { name: Bytes } = 4,
 }
 
 /// Job commands of the config store (§18.2).
@@ -143,6 +175,10 @@ pub enum Response {
     } = 7,
     /// Done (`LabelDisk`).
     Ok = 8,
+    /// An S3 command applied; `version` is the new entry version (or `s3.rev`).
+    S3Ok {
+        version: u64,
+    } = 9,
 }
 
 /// Daemon-to-daemon payload.
@@ -276,6 +312,7 @@ pub enum ConfigCmd {
         config: Bytes,
     } = 0,
     Job(JobCmd) = 1,
+    S3(S3Cmd) = 2,
 }
 
 #[cfg(test)]

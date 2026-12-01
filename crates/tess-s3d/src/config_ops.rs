@@ -9,7 +9,7 @@ use tess_s3::xml::{self, HEADER, NS, elem};
 
 use crate::body;
 use crate::fsops::{self, s3err};
-use crate::ops::update_config;
+use crate::ops::s3_config_op;
 use crate::server::{Ctx, Res, as_user, response, xml_response};
 use crate::versions;
 
@@ -27,15 +27,11 @@ async fn set_bucket(
     f: impl Fn(&mut tesserad::s3::S3Bucket) + Send + 'static,
 ) -> Result<(), S3Error> {
     let name = c.bucket_name().to_owned();
-    update_config(c, move |cfg| {
-        let b = cfg
-            .s3
-            .buckets
-            .iter_mut()
-            .find(|b| b.name == name)
-            .ok_or("the bucket is gone")?;
-        f(b);
-        Ok(())
+    s3_config_op(c, move |client| {
+        client.s3_update_bucket(&name, |b| {
+            f(b);
+            Ok(())
+        })
     })
     .await
 }

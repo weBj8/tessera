@@ -155,7 +155,7 @@ pub fn run(api: &Client, cmd: S3Cmd) -> Res {
             no_domains,
             region,
         } => {
-            let (_, c) = api.update(|c| {
+            let c = api.s3_edit_settings(|c| {
                 if let Some(p) = port {
                     c.s3.port = p;
                 }
@@ -172,7 +172,7 @@ pub fn run(api: &Client, cmd: S3Cmd) -> Res {
             println!("S3 settings changed, epoch {}", c.cluster.epoch);
         }
         S3Cmd::Node(NodeCmd::Add { names }) => {
-            let (_, c) = api.update(|c| {
+            let c = api.s3_edit_settings(|c| {
                 for n in &names {
                     if c.node_by_name(n).is_none() {
                         return Err(format!("no node {n}").into());
@@ -191,7 +191,7 @@ pub fn run(api: &Client, cmd: S3Cmd) -> Res {
             );
         }
         S3Cmd::Node(NodeCmd::Remove { names }) => {
-            let (_, c) = api.update(|c| {
+            let c = api.s3_edit_settings(|c| {
                 c.s3.nodes.retain(|n| !names.contains(n));
                 Ok(())
             })?;
@@ -215,26 +215,19 @@ pub fn run(api: &Client, cmd: S3Cmd) -> Res {
             anonymous,
         }) => {
             let key = s3::generate_key()?;
-            let k = key.clone();
-            let (a, _) = api.update(|c| {
-                if c.s3.account(&name).is_some() {
-                    return Err(format!("account {name} exists").into());
-                }
-                let a = S3Account {
-                    name: name.clone(),
-                    uid,
-                    gid,
-                    groups: groups.clone(),
-                    new_buckets_path: new_buckets_path.clone().unwrap_or_default(),
-                    keys: if anonymous {
-                        Vec::new()
-                    } else {
-                        vec![k.clone()]
-                    },
-                    anonymous,
-                };
-                c.s3.accounts.push(a.clone());
-                Ok(a)
+            let a = api.s3_create_account(S3Account {
+                name,
+                uid,
+                gid,
+                groups,
+                new_buckets_path: new_buckets_path.unwrap_or_default(),
+                keys: if anonymous {
+                    Vec::new()
+                } else {
+                    vec![key.clone()]
+                },
+                anonymous,
+                version: 0,
             })?;
             println!(
                 "created {}S3 account {} (uid {}, gid {})",
@@ -286,12 +279,7 @@ pub fn run(api: &Client, cmd: S3Cmd) -> Res {
             } else {
                 None
             };
-            let (a, _) = api.update(|c| {
-                let a =
-                    c.s3.accounts
-                        .iter_mut()
-                        .find(|a| a.name == name)
-                        .ok_or_else(|| format!("no account {name}"))?;
+            let a = api.s3_update_account(&name, |a| {
                 if let Some(u) = uid {
                     a.uid = u;
                 }
@@ -317,7 +305,7 @@ pub fn run(api: &Client, cmd: S3Cmd) -> Res {
                 if let Some(k) = &new_key {
                     a.keys.push(k.clone());
                 }
-                Ok(a.clone())
+                Ok(())
             })?;
             println!("updated S3 account {}", a.name);
             if let Some(k) = &new_key {
@@ -325,19 +313,7 @@ pub fn run(api: &Client, cmd: S3Cmd) -> Res {
             }
         }
         S3Cmd::Account(AccountCmd::Delete { name }) => {
-            api.update(|c| {
-                if let Some(b) = c.s3.buckets.iter().find(|b| b.account == name) {
-                    return Err(
-                        format!("account {name} owns bucket {}: delete it first", b.name).into(),
-                    );
-                }
-                let before = c.s3.accounts.len();
-                c.s3.accounts.retain(|a| a.name != name);
-                if c.s3.accounts.len() == before {
-                    return Err(format!("no account {name}").into());
-                }
-                Ok(())
-            })?;
+            api.s3_delete_account(&name)?;
             println!("deleted S3 account {name}");
         }
         S3Cmd::Bucket(BucketCmd::Create {
@@ -358,18 +334,12 @@ pub fn run(api: &Client, cmd: S3Cmd) -> Res {
                 )
                 .into());
             }
-            api.update(|c| {
-                if c.s3.bucket(&name).is_some() {
-                    return Err(format!("bucket {name} exists").into());
-                }
-                c.s3.buckets.push(S3Bucket {
-                    name: name.clone(),
-                    account: account.clone(),
-                    path: path.clone(),
-                    created: false,
-                    ..Default::default()
-                });
-                Ok(())
+            api.s3_create_bucket(S3Bucket {
+                name: name.clone(),
+                account: account.clone(),
+                path: path.clone(),
+                created: false,
+                ..Default::default()
             })?;
             println!("created bucket {name} of account {account} at {path}");
         }
@@ -385,14 +355,7 @@ pub fn run(api: &Client, cmd: S3Cmd) -> Res {
             }
         }
         S3Cmd::Bucket(BucketCmd::Delete { name }) => {
-            api.update(|c| {
-                let before = c.s3.buckets.len();
-                c.s3.buckets.retain(|b| b.name != name);
-                if c.s3.buckets.len() == before {
-                    return Err(format!("no bucket {name}").into());
-                }
-                Ok(())
-            })?;
+            api.s3_delete_bucket(&name)?;
             println!("deleted bucket {name} (its directory and files stay)");
         }
     }

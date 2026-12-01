@@ -732,17 +732,22 @@ fn spec_nsd(spec: &str) -> &str {
 /// newer one), plus a margin for the other nodes. A node that lags behind
 /// waits for the view before skipping a disk (`view_behind`), and NSD
 /// servers refuse its requests until it catches up.
-fn wait_epoch(api: &Client, epoch: u64) -> Res {
+fn wait_epoch(api: &Client, c: &ClusterConfig) -> Res {
+    let doc_epoch = c.cluster.epoch;
+    let view_epoch = c.view_epoch();
     let t = std::time::Instant::now();
     loop {
         let s = api.status()?;
         let m = Module::open()?.status()?;
-        if s.epoch >= epoch && m.epoch >= epoch {
+        if s.epoch >= doc_epoch && m.epoch >= view_epoch {
             std::thread::sleep(std::time::Duration::from_secs(3));
             return Ok(());
         }
         if t.elapsed() > std::time::Duration::from_secs(60) {
-            return Err(format!("modules did not install epoch {epoch}").into());
+            return Err(format!(
+                "modules did not install view epoch {view_epoch} (doc {doc_epoch})"
+            )
+            .into());
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
@@ -1098,7 +1103,7 @@ fn run(cli: Cli) -> Res {
                     "new metadata blocks of {name} get {copies} copies, epoch {}",
                     c.cluster.epoch
                 );
-                wait_epoch(&api, c.cluster.epoch)?;
+                wait_epoch(&api, &c)?;
                 let id = job_submit(&api, &name, tess_proto::ctl::job_kind::REPLICATE_META, 0)?;
                 println!("metadata replication of {name} to {copies} copies: job {id}");
                 if !no_wait {
@@ -1119,7 +1124,7 @@ fn run(cli: Cli) -> Res {
                 "new files of {name} get {copies} copies, epoch {}",
                 c.cluster.epoch
             );
-            wait_epoch(&api, c.cluster.epoch)?;
+            wait_epoch(&api, &c)?;
             let id = job_submit(
                 &api,
                 &name,
@@ -1148,7 +1153,7 @@ fn run(cli: Cli) -> Res {
             println!("NSD {name} is recovering, epoch {}", c.cluster.epoch);
             // Every module must have the new state before the copy starts,
             // or a writer could skip the disk behind the copy.
-            wait_epoch(&api, c.cluster.epoch)?;
+            wait_epoch(&api, &c)?;
             repair_nsd(&api, &c, &name)?;
         }
         Cmd::Fs(FsCmd::Create {
@@ -1303,7 +1308,7 @@ fn run(cli: Cli) -> Res {
             Module::open()?.mkfs(&req)?;
             let (_, c) = api.update(|c| Ok(c.add_fs(f.clone())?))?;
             if target_ino_regions > 256 {
-                wait_epoch(&api, c.cluster.epoch)?;
+                wait_epoch(&api, &c)?;
                 prepare(&api, &name)?;
                 Module::open()?.set_max_inodes(&tess_proto::ctl::SetMaxInodes {
                     fs_name: tess_proto::wire::Bytes(name.clone().into_bytes()),

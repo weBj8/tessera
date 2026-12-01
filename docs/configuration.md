@@ -57,7 +57,8 @@ peer_timeout_ms = 5000
 | --- | --- | --- |
 | `name` | `tess cluster create NAME` | Cluster name |
 | `id` | `tess cluster create` | Random 128-bit id (32 hex digits) |
-| `epoch` | every change | Membership epoch, bumped on every committed change; modules refuse messages from older epochs (§14.3) |
+| `epoch` | every CAS change | Configuration document version (compare-and-set baseline; §14.1) |
+| `view_epoch` | topology/membership changes | Membership epoch pushed to kernel modules (feature level 15; bumped only when nodes, NSDs, file system managers/disks/slots, or transport timeouts change; modules refuse messages from older view epochs, §14.3) |
 | `level` | `tess upgrade commit` | Committed feature level (§18.4). Nodes whose build doesn't support it can't join |
 
 ### `[[node]]`
