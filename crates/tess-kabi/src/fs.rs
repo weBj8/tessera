@@ -10383,6 +10383,12 @@ pub unsafe extern "C" fn tess_fs_extents_c(
     }
 }
 
+/// Starting index among `n_remote` online remote `up` replicas for `(ino, block)` (§12.5, C11).
+#[unsafe(no_mangle)]
+pub extern "C" fn tess_read_replica_start(ino: u64, block: u64, n_remote: u32) -> u32 {
+    tess_core::fs::remote_replica_start(ino, block, n_remote as usize) as u32
+}
+
 #[cfg(all(test, not(target_os = "none")))]
 mod ffi_aliasing_tests {
     #![allow(clippy::unwrap_used)]

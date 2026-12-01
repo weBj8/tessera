@@ -918,10 +918,11 @@ static int copies_write(struct tess_sb *s, const struct tess_copy *c,
  * disk went down) or a read failed on: the caller has it marked stale or
  * rewritten (§12.7).
  */
-static int copies_io(struct tess_sb *s, u32 disk, u64 off,
-		     const struct tess_copy *alt, bool write,
-		     int (*fn)(struct tess_sb *s, u32 disk, u64 off, void *arg),
-		     void *arg, u32 *missed)
+static int copies_io_hint(struct tess_sb *s, u32 disk, u64 off,
+			  const struct tess_copy *alt, bool write,
+			  int (*fn)(struct tess_sb *s, u32 disk, u64 off,
+				    void *arg),
+			  void *arg, u32 *missed, u64 hint_ino, u64 hint_blk)
 {
 	struct tess_copy c[1 + 2] = { { .disk = disk, .off = off } };
 	int i, err, first_err = -EIO;
@@ -961,15 +962,18 @@ static int copies_io(struct tess_sb *s, u32 disk, u64 off,
 	}
 	/*
 	 * Reads: local copies first (unless readReplicaPolicy is `first`), then
-	 * remote copies on online members, then any remaining up copy (e.g., a
-	 * single-copy-meta disk whose server is temporarily offline while a
-	 * replicated journal copy lives on a survivor, §8).
+	 * remote copies on online members spread by (ino, logical_block) hash
+	 * (§12.5, C11), then any remaining up copy (e.g., a single-copy-meta
+	 * disk whose server is temporarily offline while a replicated journal
+	 * copy lives on a survivor, §8).
 	 */
 	if (!write) {
 		bool first = READ_ONCE(s->read_first);
 		int pass;
 
 		for (pass = 0; pass < 3; pass++) {
+			int cand[3], nc = 0, start = 0, k;
+
 			for (i = 0; i < 3; i++) {
 				bool local, online;
 				int tier;
@@ -983,8 +987,14 @@ static int copies_io(struct tess_sb *s, u32 disk, u64 off,
 					tier = online ? 0 : 2;
 				else
 					tier = local ? 0 : (online ? 1 : 2);
-				if (tier != pass)
-					continue;
+				if (tier == pass)
+					cand[nc++] = i;
+			}
+			if (!first && pass == 1 && nc > 1)
+				start = tess_read_replica_start(
+					hint_ino, hint_blk, (u32)nc);
+			for (k = 0; k < nc; k++) {
+				i = cand[(start + k) % nc];
 				err = fn(s, c[i].disk, c[i].off, arg);
 				if (!err)
 					return 0;
@@ -998,6 +1008,15 @@ static int copies_io(struct tess_sb *s, u32 disk, u64 off,
 		return first_err;
 	}
 	return copies_write(s, c, fn, arg, missed);
+}
+
+static int copies_io(struct tess_sb *s, u32 disk, u64 off,
+		     const struct tess_copy *alt, bool write,
+		     int (*fn)(struct tess_sb *s, u32 disk, u64 off, void *arg),
+		     void *arg, u32 *missed)
+{
+	return copies_io_hint(s, disk, off, alt, write, fn, arg, missed,
+			      (u64)disk, off >> 16);
 }
 
 /* The copy `i` of `disk`/`off`/`alt` (0: the first). */
@@ -1183,8 +1202,9 @@ static int loc_rw(struct tess_sb *s, const struct tess_loc *l, void *buf,
 	u32 missed = 0;
 	int err, i;
 
-	err = copies_io(s, l->disk, l->off, l->alt, write, rw_one, &a,
-			&missed);
+	err = copies_io_hint(s, l->disk, l->off, l->alt, write, rw_one, &a,
+			     &missed, l->ino ? l->ino : (u64)l->disk,
+			     l->ino ? l->logical : (l->off >> 16));
 	/* A copy a read failed on is stale too: `tess fs restripe
 	 * --replicate` rewrites it. */
 	if (!missed || !l->ino || (!write && err))

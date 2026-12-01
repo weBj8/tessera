@@ -739,11 +739,11 @@ read(fd, off, len)
   ├─ filemap_read(): page cache hit → copy out
   └─ miss: readahead
         ├─ map the blocks (core, under `meta_rwsem` read lock or per-inode `ext_rwsem`)
-        ├─ choose a copy: local disk first, else the first up copy (§12.5)
+        ├─ choose a copy: local disk first, else `(ino + block)` hash across remote up copies (§12.5)
         └─ one I/O per block, in parallel on the prefetch workqueue
 ```
 
-Folios are up to one block (large folios). A block is read once into a bounce buffer and copied to its folios.
+Folios are up to one block (large folios). A single folio or contiguous folio batch covering the read is mapped directly (`folios_map`) and read straight from disk into page-cache memory without a bounce buffer; a bounce buffer is allocated lazily only when direct mapping is unavailable (e.g. highmem or mapping failure).
 
 ### 11.4 Write path
 
@@ -868,7 +868,7 @@ A data write goes to every copy of the block at once. A node that fails during i
 
 ### 12.5 Read replica policy
 
-`tess fs set-read-replica FS local|first` (GPFS `readReplicaPolicy`): `local` reads a copy on a disk attached to the reading node first; `first` reads the first copy that is up. Either way only up, fresh copies are read.
+`tess fs set-read-replica FS local|first` (GPFS `readReplicaPolicy`): `local` reads a copy on a disk attached to the reading node first; when no local copy exists, it picks among online remote `up` copies using a hash of `(ino, logical_block)` (falling back to the remaining copies on error) so read load spreads evenly across NSD servers. `first` reads the first copy that is up. Either way only up, fresh copies are read.
 
 ### 12.6 Disk failures
 

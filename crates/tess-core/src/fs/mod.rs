@@ -1005,6 +1005,23 @@ impl<L: LockBackend> Ctx<'_, L> {
     }
 }
 
+/// Pick the starting index among `n_remote` online remote `up` replicas for a
+/// read of `(ino, block)` (§12.5, C11) using SplitMix64 mixing so readers with
+/// no local replica distribute load evenly across all NSD servers.
+#[inline]
+pub fn remote_replica_start(ino: u64, block: u64, n_remote: usize) -> usize {
+    if n_remote <= 1 {
+        return 0;
+    }
+    let mut z = ino
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add(block.wrapping_mul(0xbf58_476d_1ce4_e5b9));
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    (z as usize) % n_remote
+}
+
 /// Monotonic `ctime` update (§11.2, C12): returns `max(now, old + 1 ns)` so
 /// cross-node wall-clock skew never causes an inode's `ctime` to move backward
 /// or stay equal across distinct metadata changes.
@@ -1117,4 +1134,32 @@ pub(crate) fn ind_ptrs(payload: &[u8], n: usize) -> Result<Vec<BlockPtr>, FsErro
         )?);
     }
     Ok(v)
+}
+
+#[cfg(test)]
+mod read_spread_tests {
+    use super::remote_replica_start;
+
+    /// C11: With 3 remote replicas and no local copy, `(ino, block)` hash
+    /// spreading distributes reads across all 3 servers within 20% (in fact
+    /// within a few percent).
+    #[test]
+    fn remote_replica_read_spread_within_20_percent() {
+        let mut counts = [0u64; 3];
+        for ino in 100..120u64 {
+            for blk in 0..500u64 {
+                let idx = remote_replica_start(ino, blk, 3);
+                if let Some(c) = counts.get_mut(idx) {
+                    *c += 1;
+                }
+            }
+        }
+        let min = counts.iter().copied().min().unwrap_or(0);
+        let max = counts.iter().copied().max().unwrap_or(0);
+        assert!(min > 0);
+        assert!(
+            max * 100 <= min * 120,
+            "3-replica remote read spread exceeded 20%: {counts:?}"
+        );
+    }
 }

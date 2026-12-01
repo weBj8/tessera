@@ -5317,6 +5317,11 @@ int32_t tess_fs_extents_c(const struct tess_fs *f,
                           uint32_t max,
                           uint32_t *n);
 
+/**
+ * Starting index among `n_remote` online remote `up` replicas for `(ino, block)` (§12.5, C11).
+ */
+uint32_t tess_read_replica_start(uint64_t ino, uint64_t block, uint32_t n_remote);
+
 #if defined(TESS_KERNEL)
 /**
  * `kmalloc(size, GFP_NOFS)` with at least `align` alignment, or NULL.

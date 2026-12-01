@@ -395,8 +395,9 @@ static void folios_unmap(void *va, u32 np)
 
 /*
  * Read `n` folios that are contiguous in the file and lie in one file
- * system block with one disk read through `buf`, then end the
- * reads. The block was mapped once by the caller (`l->disk` 0: a hole).
+ * system block directly into the mapped folios (§11.3, C11), falling back to
+ * a lazily allocated bounce buffer only when direct mapping is unavailable.
+ * The block was mapped once by the caller (`l->disk` 0: a hole).
  */
 static void read_batch(struct inode *inode, struct folio **f, int n,
 		       const struct tess_loc *l, void *buf)
@@ -404,7 +405,7 @@ static void read_batch(struct inode *inode, struct folio **f, int n,
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 	loff_t size = i_size_read(inode), pos = folio_pos(f[0]);
 	size_t len = 0, done = 0;
-	void *va = NULL;
+	void *va = NULL, *own_buf = NULL;
 	u32 np = 0;
 	int i, err = 0;
 
@@ -412,20 +413,32 @@ static void read_batch(struct inode *inode, struct folio **f, int n,
 		len += folio_size(f[i]);
 	if (l->disk) {
 		size_t io_len = min_t(size_t, len, l->len);
+		void *dst;
 
 		tess_piece_wait_block(inode, pos / s->block_size);
 		/* Straight into the folios (locked, not uptodate: nobody
-		 * else writes them), not through `buf`, when the fragment
-		 * covers every folio in the batch. */
-		if (io_len == len)
-			va = folios_map(f, n, len, &np);
-		err = tess_loc_rw(s, l, va ?: buf, io_len, false);
-		folios_unmap(va, np);
-		if (!err) {
-			if (!va && io_len < len)
-				memset(buf + io_len, 0, len - io_len);
-			atomic_set(&TESS_I(inode)->uncached_read, 1);
+		 * else writes them), skipping bounce allocation & memcpy. */
+		va = folios_map(f, n, len, &np);
+		if (va) {
+			dst = va;
+		} else {
+			if (!buf) {
+				own_buf = tess_buf_get(s);
+				buf = own_buf;
+			}
+			dst = buf;
 		}
+		if (!dst) {
+			err = -ENOMEM;
+		} else {
+			err = tess_loc_rw(s, l, dst, io_len, false);
+			if (!err) {
+				if (io_len < len)
+					memset(dst + io_len, 0, len - io_len);
+				atomic_set(&TESS_I(inode)->uncached_read, 1);
+			}
+		}
+		folios_unmap(va, np);
 	}
 	for (i = 0; i < n; i++) {
 		size_t fl = folio_size(f[i]);
@@ -443,6 +456,8 @@ static void read_batch(struct inode *inode, struct folio **f, int n,
 		folio_end_read(f[i], err == 0);
 		done += fl;
 	}
+	if (own_buf)
+		tess_buf_put(s, own_buf);
 }
 
 /*
@@ -462,20 +477,9 @@ static void tess_ra_work_fn(struct work_struct *w)
 {
 	struct tess_ra_work *rw = container_of(w, struct tess_ra_work, work);
 	struct tess_sb *s = TESS_SB(rw->inode->i_sb);
-	void *buf = tess_buf_get(s);
-	int i;
 
-	if (buf) {
-		read_batch(rw->inode, rw->f, rw->n, &rw->loc, buf);
-		atomic64_inc(&s->cnt.prefetch_ios);
-	} else {
-		for (i = 0; i < rw->n; i++) {
-			int err = tess_read_page(rw->inode, rw->f[i]);
-
-			folio_end_read(rw->f[i], err == 0);
-		}
-	}
-	tess_buf_put(s, buf);
+	read_batch(rw->inode, rw->f, rw->n, &rw->loc, NULL);
+	atomic64_inc(&s->cnt.prefetch_ios);
 	kfree(rw);
 }
 
@@ -520,7 +524,6 @@ static void tess_readahead(struct readahead_control *rac)
 	u64 bs = s->block_size, blk = U64_MAX;
 	struct folio *f[TESS_BATCH], *folio;
 	loff_t size = i_size_read(inode);
-	void *buf = tess_buf_get(s);
 	struct tess_loc loc = {};
 	int n = 0;
 
@@ -528,13 +531,11 @@ static void tess_readahead(struct readahead_control *rac)
 		loff_t pos = folio_pos(folio);
 		bool fits;
 
-		if (!buf || pos >= size || (pos == 0 && size <= TESS_INLINE_MAX)) {
-			/* No memory or inline file: one folio at a time;
-			 * past EOF: zeroes. */
-			int err = (buf && pos >= size) ? 0 :
-				  tess_read_page(inode, folio);
+		if (pos >= size || (pos == 0 && size <= TESS_INLINE_MAX)) {
+			/* Inline file or past EOF: one folio at a time. */
+			int err = pos >= size ? 0 : tess_read_page(inode, folio);
 
-			if (buf && pos >= size)
+			if (pos >= size)
 				folio_zero_range(folio, 0, folio_size(folio));
 			folio_end_read(folio, err == 0);
 			continue;
@@ -542,7 +543,7 @@ static void tess_readahead(struct readahead_control *rac)
 		fits = n > 0 && pos / bs == blk && n < TESS_BATCH &&
 		       folio_pos(f[n - 1]) + folio_size(f[n - 1]) == pos;
 		if (!fits && n) {
-			ra_submit(inode, f, n, &loc, buf);
+			ra_submit(inode, f, n, &loc, NULL);
 			n = 0;
 		}
 		if (!n) {
@@ -555,8 +556,7 @@ static void tess_readahead(struct readahead_control *rac)
 		f[n++] = folio;
 	}
 	if (n)
-		ra_submit(inode, f, n, &loc, buf);
-	tess_buf_put(s, buf);
+		ra_submit(inode, f, n, &loc, NULL);
 }
 
 static int tess_read_folio(struct file *file, struct folio *folio)
