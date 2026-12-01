@@ -2610,7 +2610,9 @@ fn job_wait(api: &tesserad::api::Client, id: u64) -> Result<(), Box<dyn std::err
             last = line;
         }
         match j.state {
-            JobState::Running => std::thread::sleep(std::time::Duration::from_millis(500)),
+            JobState::Running | JobState::Paused => {
+                std::thread::sleep(std::time::Duration::from_millis(500))
+            }
             JobState::Done => return Ok(()),
             _ => return Err(format!("job {id} {:?}: {}", j.state, j.error).into()),
         }

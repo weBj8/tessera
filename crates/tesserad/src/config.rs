@@ -77,9 +77,27 @@ pub struct Job {
 #[serde(rename_all = "lowercase")]
 pub enum JobState {
     Running,
+    /// Preempted by a higher-priority job on the same file system (feature
+    /// level 15+, §18.2); resumed automatically once the higher-priority job ends.
+    Paused,
     Done,
     Failed,
     Cancelled,
+}
+
+/// Priority tier of an admin job kind (§18.2): higher wins preemption.
+/// `repair` > `empty` > `replicate`/`restripe`/`migrate` > `policy`.
+pub fn job_priority(kind: u8) -> u8 {
+    use tess_proto::ctl::job_kind;
+    match kind {
+        job_kind::REPAIR => 4,
+        job_kind::EMPTY_DISK => 3,
+        job_kind::REPLICATE | job_kind::REPLICATE_META | job_kind::RESTRIPE | job_kind::MIGRATE => {
+            2
+        }
+        job_kind::POLICY => 1,
+        _ => 0,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,7 +121,8 @@ const JOBS_KEPT: usize = 32;
 pub type JobChunk = (u64, String, u8, u32, u64, u64);
 
 impl ClusterConfig {
-    /// Start a job; returns its id.
+    /// Start a job; returns its id. At feature level 15+, a strictly higher-priority
+    /// job preempts a lower-priority running job on the same file system to `Paused`.
     pub fn job_submit(&mut self, fs: &str, kind: u8, arg: u32) -> Result<u64, ConfigError> {
         if !self.filesystems.iter().any(|f| f.name == fs) {
             return Err(invalid(format!("no file system {fs}")));
@@ -111,7 +130,24 @@ impl ClusterConfig {
         if kind > tess_proto::ctl::job_kind::POLICY {
             return Err(invalid("unknown job kind"));
         }
-        if self
+        let pri = job_priority(kind);
+        let preempt = self.cluster.level >= VIEW_EPOCH_LEVEL;
+        if preempt {
+            if self.jobs.iter().any(|j| {
+                j.fs == fs
+                    && matches!(j.state, JobState::Running | JobState::Paused)
+                    && job_priority(j.kind) >= pri
+            }) {
+                return Err(invalid(format!(
+                    "a job of equal or higher priority is already active on {fs}"
+                )));
+            }
+            for j in &mut self.jobs {
+                if j.fs == fs && j.state == JobState::Running && job_priority(j.kind) < pri {
+                    j.state = JobState::Paused;
+                }
+            }
+        } else if self
             .jobs
             .iter()
             .any(|j| j.fs == fs && j.state == JobState::Running)
@@ -136,7 +172,11 @@ impl ClusterConfig {
             error: String::new(),
         });
         while self.jobs.len() > JOBS_KEPT {
-            match self.jobs.iter().position(|j| j.state != JobState::Running) {
+            match self
+                .jobs
+                .iter()
+                .position(|j| !matches!(j.state, JobState::Running | JobState::Paused))
+            {
                 Some(i) => {
                     self.jobs.remove(i);
                 }
@@ -144,6 +184,29 @@ impl ClusterConfig {
             }
         }
         Ok(id)
+    }
+
+    /// Resume the highest-priority `Paused` job on `fs` once no job is `Running`.
+    fn job_resume_highest(&mut self, fs: &str) {
+        if self
+            .jobs
+            .iter()
+            .any(|j| j.fs == fs && j.state == JobState::Running)
+        {
+            return;
+        }
+        let best = self
+            .jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, j)| j.fs == fs && j.state == JobState::Paused)
+            .max_by_key(|(_, j)| (job_priority(j.kind), u64::MAX - j.id))
+            .map(|(idx, _)| idx);
+        if let Some(idx) = best
+            && let Some(j) = self.jobs.get_mut(idx)
+        {
+            j.state = JobState::Running;
+        }
     }
 
     /// Hand node `node`, which mounts `mounted`, a chunk of a running job.
@@ -251,30 +314,50 @@ impl ClusterConfig {
         moved: u64,
         max_ino: u64,
     ) {
-        let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) else {
-            return;
-        };
-        let before = j.claims.len();
-        j.claims.retain(|c| !(c.node == node && c.from == from));
-        if j.claims.len() == before {
-            return; // handed to another node meanwhile
-        }
-        j.chunks_done += 1;
-        if j.kind == tess_proto::ctl::job_kind::POLICY {
-            j.inodes = inodes;
-            j.moved = moved;
-        } else {
-            j.inodes += inodes;
-            j.moved += moved;
-        }
-        j.max_ino = j.max_ino.max(max_ino);
-        if j.state == JobState::Running
-            && j.claims.is_empty()
-            && j.retry.is_empty()
-            && j.max_ino != 0
-            && j.next_ino >= j.max_ino
+        let mut resume_fs: Option<String> = None;
         {
-            j.state = JobState::Done;
+            let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) else {
+                return;
+            };
+            let before = j.claims.len();
+            j.claims.retain(|c| !(c.node == node && c.from == from));
+            if j.claims.len() == before {
+                return; // handed to another node meanwhile
+            }
+            // A policy pass stopped early because it was preempted to Paused:
+            // re-queue its single whole-FS pass so it runs again when resumed.
+            if j.kind == tess_proto::ctl::job_kind::POLICY && j.state == JobState::Paused {
+                j.inodes = inodes;
+                j.moved = moved;
+                if !j.retry.contains(&(0, u64::MAX)) {
+                    j.retry.push((0, u64::MAX));
+                }
+                return;
+            }
+            j.chunks_done += 1;
+            if j.kind == tess_proto::ctl::job_kind::POLICY {
+                j.inodes = inodes;
+                j.moved = moved;
+            } else {
+                j.inodes += inodes;
+                j.moved += moved;
+            }
+            j.max_ino = j.max_ino.max(max_ino);
+            if matches!(j.state, JobState::Running | JobState::Paused)
+                && j.claims.is_empty()
+                && j.retry.is_empty()
+                && j.max_ino != 0
+                && j.next_ino >= j.max_ino
+            {
+                let was_running = j.state == JobState::Running;
+                j.state = JobState::Done;
+                if was_running {
+                    resume_fs = Some(j.fs.clone());
+                }
+            }
+        }
+        if let Some(fs) = resume_fs {
+            self.job_resume_highest(&fs);
         }
     }
 
@@ -283,7 +366,7 @@ impl ClusterConfig {
         let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) else {
             return;
         };
-        if j.state != JobState::Running
+        if !matches!(j.state, JobState::Running | JobState::Paused)
             || !j.claims.iter().any(|c| c.node == node && c.from == from)
         {
             return;
@@ -294,25 +377,42 @@ impl ClusterConfig {
 
     /// The chunk of job `id` from `from` failed on node `node`.
     pub fn job_fail(&mut self, id: u64, node: u32, from: u64, error: &str) {
+        let mut resume_fs = None;
         if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
             j.claims.retain(|c| !(c.node == node && c.from == from));
-            if j.state == JobState::Running {
+            if matches!(j.state, JobState::Running | JobState::Paused) {
+                let was_running = j.state == JobState::Running;
                 j.state = JobState::Failed;
                 j.error = format!("node {node}, inodes from {from}: {error}");
+                if was_running {
+                    resume_fs = Some(j.fs.clone());
+                }
             }
+        }
+        if let Some(fs) = resume_fs {
+            self.job_resume_highest(&fs);
         }
     }
 
     pub fn job_cancel(&mut self, id: u64) -> bool {
-        match self.jobs.iter_mut().find(|j| j.id == id) {
-            Some(j) if j.state == JobState::Running => {
+        let mut resume_fs = None;
+        let cancelled = match self.jobs.iter_mut().find(|j| j.id == id) {
+            Some(j) if matches!(j.state, JobState::Running | JobState::Paused) => {
+                let was_running = j.state == JobState::Running;
                 j.state = JobState::Cancelled;
                 j.claims.clear();
                 j.retry.clear();
+                if was_running {
+                    resume_fs = Some(j.fs.clone());
+                }
                 true
             }
             _ => false,
+        };
+        if let Some(fs) = resume_fs {
+            self.job_resume_highest(&fs);
         }
+        cancelled
     }
 
     /// Raise the committed feature level (§18.4) to `level`: every node
@@ -355,7 +455,7 @@ impl ClusterConfig {
             let (lost, kept): (Vec<Claim>, Vec<Claim>) =
                 j.claims.iter().partition(|c| c.node == node);
             j.claims = kept;
-            if j.state == JobState::Running {
+            if matches!(j.state, JobState::Running | JobState::Paused) {
                 j.retry.extend(lost.iter().map(|c| (c.from, c.to)));
             }
         }
@@ -2666,5 +2766,83 @@ mod tests {
         legacy.cluster.level = 14;
         legacy.cluster.view_epoch = 0;
         assert!(!legacy.to_toml().unwrap().contains("view_epoch"));
+    }
+
+    #[test]
+    fn job_priority_preempts_policy_for_repair_and_resumes_automatically() {
+        use tess_proto::ctl::job_kind;
+        let mut c = ClusterConfig::new("t", [0xcc; 16]);
+        c.add_node(Some(1), "n1", parse_endpoint("10.0.0.1").unwrap(), true)
+            .unwrap();
+        c.add_nsd(NsdConfig {
+            full_repair: false,
+            name: "d1".into(),
+            id: hex(&[0x11; 16]),
+            server: "n1".into(),
+            device: "/dev/vdb".into(),
+            fg: 1,
+            state: NsdState::Up,
+        })
+        .unwrap();
+        c.add_fs(FsConfig {
+            name: "fs0".into(),
+            id: hex(&[0x22; 16]),
+            log_slots: 4,
+            token_server: "n1".into(),
+            disks: vec!["d1".into()],
+            ..FsConfig::default()
+        })
+        .unwrap();
+        let mounted = vec!["fs0".to_string()];
+        c.nodes[0].mounted = mounted.clone();
+
+        // Start a policy job and claim it.
+        let pol = c.job_submit("fs0", job_kind::POLICY, 2).unwrap();
+        assert_eq!(c.job_claim(1, &mounted).unwrap().0, pol);
+        // Same-priority policy job is rejected.
+        assert!(c.job_submit("fs0", job_kind::POLICY, 2).is_err());
+
+        // Submitting a repair preempts the running policy job to Paused.
+        let rep = c.job_submit("fs0", job_kind::REPAIR, 1).unwrap();
+        assert_eq!(
+            c.jobs.iter().find(|j| j.id == pol).unwrap().state,
+            JobState::Paused
+        );
+        assert_eq!(
+            c.jobs.iter().find(|j| j.id == rep).unwrap().state,
+            JobState::Running
+        );
+        // Equal-or-lower priority (restripe/empty) is rejected while repair runs.
+        assert!(c.job_submit("fs0", job_kind::RESTRIPE, 0).is_err());
+        assert!(c.job_submit("fs0", job_kind::EMPTY_DISK, 1).is_err());
+
+        // The paused policy job stops early and reports job_done: re-queued, still Paused!
+        c.job_done(pol, 1, 0, 10, 2, 1);
+        assert_eq!(
+            c.jobs.iter().find(|j| j.id == pol).unwrap().state,
+            JobState::Paused
+        );
+
+        // Repair claims and completes -> policy job automatically resumes to Running!
+        let rch = c.job_claim(1, &mounted).unwrap();
+        assert_eq!(rch.0, rep);
+        c.job_done(rep, 1, rch.4, 50, 5, 100);
+        assert_eq!(
+            c.jobs.iter().find(|j| j.id == rep).unwrap().state,
+            JobState::Done
+        );
+        assert_eq!(
+            c.jobs.iter().find(|j| j.id == pol).unwrap().state,
+            JobState::Running
+        );
+
+        // Resumed policy job reclaims its pass and completes cleanly.
+        let pch = c.job_claim(1, &mounted).unwrap();
+        assert_eq!(pch.0, pol);
+        c.job_done(pol, 1, 0, 200, 40, 1);
+        assert_eq!(
+            c.jobs.iter().find(|j| j.id == pol).unwrap().state,
+            JobState::Done
+        );
     }
 }

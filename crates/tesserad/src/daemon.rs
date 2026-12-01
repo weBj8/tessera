@@ -367,11 +367,13 @@ fn auto_policy_loop(w: Watch, socket: std::path::PathBuf) {
             if f.policy.trim().is_empty() {
                 continue;
             }
-            if cfg
-                .jobs
-                .iter()
-                .any(|j| j.fs == fs_name && j.state == crate::config::JobState::Running)
-            {
+            if cfg.jobs.iter().any(|j| {
+                j.fs == fs_name
+                    && matches!(
+                        j.state,
+                        crate::config::JobState::Running | crate::config::JobState::Paused
+                    )
+            }) {
                 continue;
             }
             if cfg.policy_coordinator(&fs_name) != Some(me) {
