@@ -62,6 +62,13 @@ fn alloc_failed(_: Layout) -> ! {
     unsafe { tess_rust_panic(m.as_ptr(), m.len()) }
 }
 
+/// Panic on kernel lock allocation failure (same non-returning exit as OOM).
+pub fn oom() -> ! {
+    let m = b"lock allocation failure";
+    // SAFETY: `m` is a static string of that length.
+    unsafe { tess_rust_panic(m.as_ptr(), m.len()) }
+}
+
 /// Panic on purpose (the module's `inject_panic` test hook, §15.6).
 #[unsafe(no_mangle)]
 #[allow(clippy::panic)]

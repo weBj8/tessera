@@ -157,6 +157,84 @@ void tess_rust_panic(const uint8_t *msg, size_t len)
 	}
 }
 
+/* ---- Rust sleeping-lock hooks (tess-kabi/src/sync.rs, §11.10) ----------- */
+
+#ifdef CONFIG_LOCKDEP
+static struct lock_class_key tess_kmutex_keys[16];
+static struct lock_class_key tess_krwsem_keys[16];
+#endif
+
+void *tess_kmutex_alloc(uint32_t class_id)
+{
+	struct mutex *m = kmalloc(sizeof(*m), GFP_NOFS);
+
+	if (!m)
+		return NULL;
+	mutex_init(m);
+#ifdef CONFIG_LOCKDEP
+	lockdep_set_class(m, &tess_kmutex_keys[class_id & 15]);
+#endif
+	return m;
+}
+
+void tess_kmutex_free(void *p)
+{
+	struct mutex *m = p;
+
+	if (!m)
+		return;
+	mutex_destroy(m);
+	kfree(m);
+}
+
+void tess_kmutex_lock_nested(void *p, uint32_t subclass)
+{
+	mutex_lock_nested((struct mutex *)p, subclass);
+}
+
+void tess_kmutex_unlock(void *p)
+{
+	mutex_unlock((struct mutex *)p);
+}
+
+void *tess_krwsem_alloc(uint32_t class_id)
+{
+	struct rw_semaphore *r = kmalloc(sizeof(*r), GFP_NOFS);
+
+	if (!r)
+		return NULL;
+	init_rwsem(r);
+#ifdef CONFIG_LOCKDEP
+	lockdep_set_class(r, &tess_krwsem_keys[class_id & 15]);
+#endif
+	return r;
+}
+
+void tess_krwsem_free(void *p)
+{
+	kfree(p);
+}
+
+void tess_krwsem_rd_lock(void *p)
+{
+	down_read((struct rw_semaphore *)p);
+}
+
+void tess_krwsem_rd_unlock(void *p)
+{
+	up_read((struct rw_semaphore *)p);
+}
+
+void tess_krwsem_wr_lock(void *p)
+{
+	down_write((struct rw_semaphore *)p);
+}
+
+void tess_krwsem_wr_unlock(void *p)
+{
+	up_write((struct rw_semaphore *)p);
+}
+
 /*
  * Test hook (§15.6): writing the magic value to the `inject_panic`
  * parameter panics in Rust, as an internal error would.

@@ -31,16 +31,27 @@ int tess_xattr_get(struct inode *inode, const char *name, void *buf,
 		   size_t size)
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
+	struct tess_op *op = tess_op_new(inode->i_ino);
+	size_t nlen = strlen(name);
 	size_t len = 0;
+	unsigned int nofs;
 	int err;
 
-	err = tess_meta_begin(s, TESS_MODE_RO);
-	if (err)
-		return err;
-	err = TESS_RUN_RD(s, tess_fs_getxattr(s->fs, inode->i_ino, name,
-					      strlen(name), size ? buf : NULL,
-					      size, &len));
-	tess_meta_end(s);
+	if (!op)
+		return -ENOMEM;
+	err = tess_meta_begin_concurrent(s, TESS_MODE_RO, &nofs);
+	if (!err) {
+		err = TESS_RUN_C(s, op, nofs,
+				 tess_fs_getxattr_c(s->fs, op, inode->i_ino,
+						    name, nlen,
+						    size ? buf : NULL, size,
+						    &len),
+				 tess_fs_getxattr(s->fs, inode->i_ino, name,
+						  nlen, size ? buf : NULL, size,
+						  &len));
+		tess_meta_end_concurrent(s, nofs);
+	}
+	tess_op_free(op);
 	return err ? err : len;
 }
 
@@ -48,18 +59,34 @@ int tess_xattr_set(struct inode *inode, const char *name, const void *value,
 		   size_t size, int flags)
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
+	struct tess_op *op = tess_op_new(inode->i_ino);
+	size_t nlen = strlen(name);
 	struct tess_attr a;
+	unsigned int nofs;
 	int err;
 
-	err = tess_meta_begin(s, TESS_MODE_XW);
-	if (err)
-		return err;
-	err = TESS_RUN(s, tess_fs_setxattr(s->fs, inode->i_ino, name,
-					   strlen(name), value, size,
-					   value != NULL, flags, tess_now()));
-	if (!err)
-		err = TESS_RUN(s, tess_fs_getattr(s->fs, inode->i_ino, &a));
-	tess_meta_end(s);
+	if (!op)
+		return -ENOMEM;
+	err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
+	if (!err) {
+		err = TESS_RUN_C(s, op, nofs,
+				 tess_fs_setxattr_c(s->fs, op, inode->i_ino,
+						    name, nlen, value, size,
+						    value != NULL, flags,
+						    tess_now()),
+				 tess_fs_setxattr(s->fs, inode->i_ino, name,
+						  nlen, value, size,
+						  value != NULL, flags,
+						  tess_now()));
+		if (!err)
+			err = TESS_RUN_C(s, op, nofs,
+					 tess_fs_getattr_c(s->fs, op,
+							   inode->i_ino, &a),
+					 tess_fs_getattr(s->fs, inode->i_ino,
+							 &a));
+		tess_meta_end_concurrent(s, nofs);
+	}
+	tess_op_free(op);
 	if (!err)
 		tess_inode_set_attr(inode, &a);
 	return err;
@@ -129,18 +156,38 @@ ssize_t tess_listxattr(struct dentry *d, char *buf, size_t size)
 	char *all = NULL;
 	int err;
 
-	err = tess_meta_begin(s, TESS_MODE_RO);
-	if (err)
-		return err;
-	err = TESS_RUN(s, tess_fs_listxattr(s->fs, inode->i_ino, NULL, 0,
-					    &len));
-	if (!err && len) {
-		all = kvmalloc(len, GFP_NOFS);
-		err = all ? TESS_RUN(s, tess_fs_listxattr(s->fs, inode->i_ino,
-							  all, len, &len)) :
-			    -ENOMEM;
+	{
+		struct tess_op *op = tess_op_new(inode->i_ino);
+		unsigned int nofs;
+
+		if (!op)
+			return -ENOMEM;
+		err = tess_meta_begin_concurrent(s, TESS_MODE_RO, &nofs);
+		if (!err) {
+			err = TESS_RUN_C(s, op, nofs,
+					 tess_fs_listxattr_c(s->fs, op,
+							     inode->i_ino, NULL,
+							     0, &len),
+					 tess_fs_listxattr(s->fs, inode->i_ino,
+							   NULL, 0, &len));
+			if (!err && len) {
+				all = kvmalloc(len, GFP_NOFS);
+				err = all ?
+					TESS_RUN_C(s, op, nofs,
+						   tess_fs_listxattr_c(s->fs, op,
+								       inode->i_ino,
+								       all, len,
+								       &len),
+						   tess_fs_listxattr(s->fs,
+								     inode->i_ino,
+								     all, len,
+								     &len)) :
+					-ENOMEM;
+			}
+			tess_meta_end_concurrent(s, nofs);
+		}
+		tess_op_free(op);
 	}
-	tess_meta_end(s);
 	if (err)
 		goto out;
 	/* trusted.* only for CAP_SYS_ADMIN, as everywhere. */

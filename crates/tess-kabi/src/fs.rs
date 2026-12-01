@@ -13,12 +13,17 @@ use alloc::vec::Vec;
 
 use tess_core::fs::cache::Loc;
 use tess_core::fs::mkfs::{MkfsDisk as CoreMkfsDisk, MkfsParams, mkfs};
-use tess_core::fs::{Attr, Fs, FsError, IoReq, MountDisk, NewInode, NewLink, ReadEnd, SetAttr};
+use tess_core::fs::{
+    Attr, Fs as RawFs, FsError, IoReq, MountDisk, NewInode, NewLink, OpCtx, OpRead, ReadEnd,
+    SetAttr,
+};
 use tess_format::inode::Ts;
 use tess_format::label::NsdLabel;
 use tess_proto::ctl::{Mkfs, MountPrepare};
 use tess_proto::types::{Mode, Range64, TokenKey};
 use tess_proto::wire::Wire;
+
+type Fs = RawFs<crate::sync::KernelLock>;
 
 use crate::{TESS_EINVAL, key, mode, mode_c, node, slice, tess_node};
 use tess_core::tok::{Pin, Revoke, TokClient};
@@ -65,6 +70,10 @@ pub const TESS_NEED_ALLOC: i32 = 7;
 /// Concurrent shared-read (`&Fs`) fast path missed cache or token: fall back
 /// to the exclusive `TESS_RUN_RD` path (§11.2).
 pub const TESS_RO_MISS: i32 = 8;
+/// Concurrent `&Fs` operation cannot run right now (geometry reload, degraded
+/// disk missed-update tracking, or replicated write-intent needed): fall back
+/// to the exclusive mount-lock path once (§11.2).
+pub const TESS_NEED_EXCL: i32 = 9;
 /// Number of independent local token cache buckets per mount (§11.2).
 pub const TESS_LOCAL_TOK_BUCKETS: usize = 64;
 const _: () = assert!(TESS_LOCAL_TOK_BUCKETS == tess_core::tok::NUM_LOCAL_TOK_BUCKETS);
@@ -1699,9 +1708,9 @@ pub unsafe extern "C" fn tess_fs_mount(f: *mut tess_fs, now: tess_ts) -> i32 {
 fn open_core(f: &mut tess_fs, disks: Vec<MountDisk>) {
     let p = &f.prep;
     f.fs = Some(if f.recovery {
-        Fs::recovery(p.fs_id, p.slot, disks, RECOVERY_CACHE_BYTES)
+        Fs::recovery_with_lock(p.fs_id, p.slot, disks, RECOVERY_CACHE_BYTES)
     } else {
-        Fs::new(
+        Fs::new_with_lock(
             p.fs_id,
             p.slot,
             p.node_pos,
@@ -4177,10 +4186,10 @@ pub unsafe extern "C" fn tess_fs_alloc_report_due(f: *mut tess_fs) -> u8 {
 /// `f` must be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_alloc_urgent(f: *mut tess_fs) -> u8 {
-    // SAFETY: caller contract.
+    // SAFETY: caller contract (shared read-only inspection).
     u8::from(
-        unsafe { fs(f) }
-            .and_then(|f| f.fs().ok())
+        unsafe { fs_const(f) }
+            .and_then(|f| f.fs.as_ref())
             .is_some_and(|x| x.alloc_urgent()),
     )
 }
@@ -4453,8 +4462,8 @@ pub unsafe extern "C" fn tess_fs_failed(f: *mut tess_fs) -> u8 {
 /// `f` must be live. Called with the mount lock held.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_commit_due(f: *mut tess_fs) -> bool {
-    // SAFETY: caller contract.
-    unsafe { fs(f) }
+    // SAFETY: caller contract (shared read-only inspection).
+    unsafe { fs_const(f) }
         .and_then(|f| f.fs.as_ref())
         .is_some_and(|x| x.commit_due())
 }
@@ -8562,5 +8571,1164 @@ pub unsafe extern "C" fn tess_fs_map_read_ro(
         }
         Some(Err(e)) => errno(e),
         None => TESS_RO_MISS,
+    }
+}
+
+// ---- concurrent (&Fs) operation context and foreground writes/reads (§11.2) ----
+
+/// Opaque caller-local operation context for concurrent `&Fs` execution (§11.2).
+#[allow(non_camel_case_types)]
+pub struct tess_op {
+    op: OpCtx,
+    held: Vec<u8>,
+}
+
+/// Opaque handle for an in-flight lockless read started by [`tess_op_read_begin`].
+#[allow(non_camel_case_types)]
+pub struct tess_op_read {
+    r: OpRead,
+}
+
+#[inline]
+unsafe fn op_mut<'a>(p: *mut tess_op) -> Option<&'a mut tess_op> {
+    if p.is_null() {
+        None
+    } else {
+        // SAFETY: caller guarantees `p` is a live, exclusively owned `tess_op`.
+        Some(unsafe { &mut *p })
+    }
+}
+
+#[inline]
+unsafe fn concurrent_fs<'a>(f: *const tess_fs) -> Result<(&'a tess_fs, &'a Fs), i32> {
+    // SAFETY: caller holds `meta_rwsem` read (or write) lock; `f` is live.
+    let Some(tf) = (unsafe { fs_const(f) }) else {
+        return Err(TESS_EINVAL);
+    };
+    let Some(x) = tf.fs.as_ref() else {
+        return Err(TESS_NEED_EXCL);
+    };
+    if !x.can_run_concurrent() {
+        return Err(TESS_NEED_EXCL);
+    }
+    Ok((tf, x))
+}
+
+/// Allocate a caller-local operation context for concurrent `&Fs` calls (§11.2).
+/// `seed` spreads concurrent allocations across regions (e.g. target dir/inode).
+#[unsafe(no_mangle)]
+pub extern "C" fn tess_op_new(seed: u64) -> *mut tess_op {
+    Box::into_raw(Box::new(tess_op {
+        op: OpCtx::with_seed(seed),
+        held: Vec::new(),
+    }))
+}
+
+/// Free a [`tess_op`] allocated by [`tess_op_new`].
+///
+/// # Safety
+/// `op` must be NULL or a live pointer returned by [`tess_op_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_op_free(op: *mut tess_op) {
+    if !op.is_null() {
+        // SAFETY: `op` came from `Box::into_raw` in `tess_op_new`.
+        drop(unsafe { Box::from_raw(op) });
+    }
+}
+
+/// Pop the next I/O request queued on `op`. Returns 1 if an I/O was written to
+/// `*out`, or 0 when `op`'s queue is empty.
+///
+/// # Safety
+/// `op` must be live; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_op_pop_io(op: *mut tess_op, out: *mut tess_io) -> u8 {
+    // SAFETY: caller contract.
+    let (Some(op), Some(out)) = (unsafe { op_mut(op) }, unsafe { out.as_mut() }) else {
+        return 0;
+    };
+    let Some(io) = op.op.pop_io() else {
+        return 0;
+    };
+    *out = to_io(io, &mut op.held);
+    1
+}
+
+/// File block `(ino, logical)` owning the last popped I/O on `op`, if any.
+/// Returns 1 if set, 0 otherwise.
+///
+/// # Safety
+/// `op` must be live; `ino` and `logical` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_op_io_owner(
+    op: *mut tess_op,
+    ino: *mut u64,
+    logical: *mut u64,
+) -> u8 {
+    // SAFETY: caller contract.
+    let Some(op) = (unsafe { op_mut(op) }) else {
+        return 0;
+    };
+    let Some((i, l)) = op.op.cur_io_owner() else {
+        return 0;
+    };
+    // SAFETY: caller contract.
+    unsafe {
+        put(ino, i);
+        put(logical, l);
+    }
+    1
+}
+
+/// Take the metadata token `(key_type, ino, want)` that `op` stopped on.
+/// Returns 1 if a token was waiting, 0 otherwise.
+///
+/// # Safety
+/// `op` must be live; output pointers writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_op_want_tok(
+    op: *mut tess_op,
+    key_type: *mut u32,
+    ino: *mut u64,
+    want: *mut u32,
+) -> u8 {
+    // SAFETY: caller contract.
+    let Some(op) = (unsafe { op_mut(op) }) else {
+        return 0;
+    };
+    let Some((k, m)) = op.op.take_want_tok() else {
+        return 0;
+    };
+    let Some((kt, id)) = crate::key_c(&k) else {
+        return 0;
+    };
+    // SAFETY: caller contract.
+    unsafe {
+        put(key_type, kt);
+        put(ino, id);
+        put(want, mode_c(m));
+    }
+    1
+}
+
+/// Begin an unlocked read from the head of `op`'s I/O queue under shared
+/// `meta_rwsem` read lock (§8.1, §11.2). Returns 1 if a read was taken and
+/// `*rd_out` set, or 0 when the next queued item is not a read (or queue empty).
+///
+/// # Safety
+/// `f` must be live under shared read lock; `op` live; `out` and `rd_out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_op_read_begin(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    out: *mut tess_io,
+    rd_out: *mut *mut tess_op_read,
+) -> u8 {
+    // SAFETY: caller contract.
+    let (Some(x), Some(op), Some(out), Some(rd_out)) = (
+        unsafe { fs_const(f) }.and_then(|tf| tf.fs.as_ref()),
+        unsafe { op_mut(op) },
+        unsafe { out.as_mut() },
+        unsafe { rd_out.as_mut() },
+    ) else {
+        return 0;
+    };
+    let Some((r, io)) = x.read_begin_concurrent(&mut op.op) else {
+        return 0;
+    };
+    *out = to_io(io, &mut op.held);
+    *rd_out = Box::into_raw(Box::new(tess_op_read { r }));
+    1
+}
+
+/// Abort an in-flight read returned by [`tess_op_read_begin`] and free `rd`.
+///
+/// # Safety
+/// `f` must be live under shared read lock; `rd` must come from [`tess_op_read_begin`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_op_read_drop(f: *const tess_fs, rd: *mut tess_op_read) {
+    if rd.is_null() {
+        return;
+    }
+    // SAFETY: `rd` came from `Box::into_raw` in `tess_op_read_begin`.
+    let rd = unsafe { Box::from_raw(rd) };
+    // SAFETY: caller contract.
+    if let Some(x) = unsafe { fs_const(f) }.and_then(|tf| tf.fs.as_ref()) {
+        x.read_drop_concurrent(rd.r);
+    }
+}
+
+/// Complete an in-flight read returned by [`tess_op_read_begin`] and free `rd`.
+/// Returns [`TESS_READ_INSTALLED`], [`TESS_READ_STALE`], or [`TESS_READ_FAILED`].
+///
+/// # Safety
+/// `f` must be live under shared read lock; `rd` from [`tess_op_read_begin`];
+/// `data` null or readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_op_read_end(
+    f: *const tess_fs,
+    rd: *mut tess_op_read,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    if rd.is_null() {
+        return TESS_READ_STALE;
+    }
+    // SAFETY: `rd` came from `Box::into_raw` in `tess_op_read_begin`.
+    let rd = unsafe { Box::from_raw(rd) };
+    // SAFETY: caller contract.
+    let Some(x) = unsafe { fs_const(f) }.and_then(|tf| tf.fs.as_ref()) else {
+        return TESS_READ_STALE;
+    };
+    // SAFETY: caller contract.
+    let b = (!data.is_null()).then(|| unsafe { slice(data, len) });
+    match x.read_end_concurrent(rd.r, b) {
+        ReadEnd::Installed => TESS_READ_INSTALLED,
+        ReadEnd::Stale => TESS_READ_STALE,
+        ReadEnd::Failed => TESS_READ_FAILED,
+    }
+}
+
+/// Concurrent `&Fs` `getattr` (§11.2).
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_getattr_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    ino: u64,
+    out: *mut tess_attr,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((_, x), Some(op)) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    let (raw, view) = split_view(ino);
+    op.op.view = view;
+    result(x.getattr_concurrent(&mut op.op, raw), |a| {
+        let mut c = cattr(&a);
+        c.ino = join_view(c.ino, view);
+        // SAFETY: caller contract.
+        unsafe { put(out, c) };
+    })
+}
+
+/// Concurrent `&Fs` `lookup` (§11.2).
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live; `name` readable for `len`; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_lookup_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    dir: u64,
+    name: *const u8,
+    len: usize,
+    out: *mut tess_attr,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((_, x), Some(op), name) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+        unsafe { slice(name, len) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    let (raw, view) = split_view(dir);
+    op.op.view = view;
+    match x.lookup_concurrent(&mut op.op, raw, name) {
+        Ok(Some(mut a)) => {
+            a.ino = join_view(a.ino, view);
+            // SAFETY: caller contract.
+            unsafe { put(out, cattr(&a)) };
+            0
+        }
+        Ok(None) => errno(FsError::NoEnt),
+        Err(e) => errno(e),
+    }
+}
+
+/// Concurrent `&Fs` `lookup_ino` (§11.2).
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live; `name` readable for `len`; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_lookup_ino_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    dir: u64,
+    name: *const u8,
+    len: usize,
+    out: *mut u64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((_, x), Some(op), name) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+        unsafe { slice(name, len) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    let (raw, view) = split_view(dir);
+    op.op.view = view;
+    match x.lookup_ino_concurrent(&mut op.op, raw, name) {
+        Ok(Some(ino)) => {
+            // SAFETY: caller contract.
+            unsafe { put(out, join_view(ino, view)) };
+            0
+        }
+        Ok(None) => errno(FsError::NoEnt),
+        Err(e) => errno(e),
+    }
+}
+
+/// Concurrent `&Fs` `readdir` (§11.2).
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live; `out` writable for `cap`; `n` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_readdir_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    dir: u64,
+    pos: u64,
+    out: *mut tess_dirent,
+    cap: u32,
+    n: *mut u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((_, x), Some(op)) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    if out.is_null() || n.is_null() || cap == 0 {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract (`cap` writable entries).
+    let out = unsafe { core::slice::from_raw_parts_mut(out, cap as usize) };
+    let (raw, view) = split_view(dir);
+    op.op.view = view;
+    match x.readdir_concurrent(&mut op.op, raw, pos, cap as usize) {
+        Ok((v, _)) if v.is_empty() => errno(FsError::NoEnt),
+        Ok((v, _)) => {
+            for (o, e) in out.iter_mut().zip(&v) {
+                o.ino = join_view(e.ino, view);
+                o.next = e.next;
+                o.ftype = e.ftype;
+                o.name_len = e.name.len() as u16;
+                if let Some(d) = o.name.get_mut(..e.name.len()) {
+                    d.copy_from_slice(&e.name);
+                }
+            }
+            // SAFETY: caller contract.
+            unsafe { put(n, v.len().min(out.len()) as u32) };
+            0
+        }
+        Err(e) => errno(e),
+    }
+}
+
+/// Concurrent `&Fs` `parent` (§11.2).
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_parent_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    dir: u64,
+    out: *mut u64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((_, x), Some(op)) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    let (raw, view) = split_view(dir);
+    op.op.view = view;
+    result(x.parent_concurrent(&mut op.op, raw), |p| {
+        // SAFETY: caller contract.
+        unsafe { put(out, join_view(p, view)) };
+    })
+}
+
+/// Concurrent `&Fs` `read_inline` (§11.2).
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live; `buf` writable for `cap`; outputs writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_read_inline_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    ino: u64,
+    buf: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+    is_inline: *mut u8,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((_, x), Some(op)) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    if cap > 0 && buf.is_null() {
+        return TESS_EINVAL;
+    }
+    let dst = if cap == 0 {
+        &mut [][..]
+    } else {
+        // SAFETY: caller contract.
+        unsafe { core::slice::from_raw_parts_mut(buf, cap) }
+    };
+    let (raw, view) = split_view(ino);
+    op.op.view = view;
+    result(x.read_inline_concurrent(&mut op.op, raw, dst), |opt| {
+        // SAFETY: caller contract.
+        unsafe {
+            put(is_inline, u8::from(opt.is_some()));
+            put(out_len, opt.unwrap_or(0));
+        }
+    })
+}
+
+/// Concurrent `&Fs` `write_inline` (§11.2).
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live; `data` readable for `len`; `did_inline` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_write_inline_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    ino: u64,
+    off: u64,
+    data: *const u8,
+    len: usize,
+    new_size: u64,
+    mtime: tess_ts,
+    ctime: tess_ts,
+    now: tess_ts,
+    did_inline: *mut u8,
+) -> i32 {
+    if split_view(ino).1.is_some() {
+        return -30; // EROFS
+    }
+    if len > 0 && data.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract.
+    let ((_, x), Some(op)) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    let src = if len == 0 {
+        &[][..]
+    } else {
+        // SAFETY: caller contract.
+        unsafe { core::slice::from_raw_parts(data, len) }
+    };
+    let mt = (mtime.sec != 0 || mtime.nsec != 0).then(|| ts(mtime));
+    let ct = (ctime.sec != 0 || ctime.nsec != 0).then(|| ts(ctime));
+    op.op.view = None;
+    result(
+        x.write_inline_concurrent(&mut op.op, ino, off, src, new_size, mt, ct, ts(now)),
+        // SAFETY: caller contract.
+        |ok| unsafe { put(did_inline, u8::from(ok)) },
+    )
+}
+
+/// Concurrent `&Fs` `create` (§11.2).
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live; `name` readable for `len`; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_create_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    dir: u64,
+    name: *const u8,
+    len: usize,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    rdev: u64,
+    for_node: u32,
+    now: tess_ts,
+    out: *mut tess_attr,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((tf, x), Some(op), name) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+        unsafe { slice(name, len) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    let n = NewInode {
+        mode,
+        uid,
+        gid,
+        rdev,
+        for_slot: slot_of(tf, for_node),
+    };
+    op.op.view = None;
+    result(
+        x.create_concurrent(&mut op.op, dir, name, n, ts(now)),
+        // SAFETY: caller contract.
+        |a| unsafe { put(out, cattr(&a)) },
+    )
+}
+
+/// Concurrent `&Fs` `create_tmp` (§11.2).
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_create_tmp_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    dir: u64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    now: tess_ts,
+    out: *mut tess_attr,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((_, x), Some(op)) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    let n = NewInode {
+        mode,
+        uid,
+        gid,
+        rdev: 0,
+        for_slot: None,
+    };
+    op.op.view = None;
+    result(
+        x.create_tmp_concurrent(&mut op.op, dir, n, ts(now)),
+        // SAFETY: caller contract.
+        |a| unsafe { put(out, cattr(&a)) },
+    )
+}
+
+/// Concurrent `&Fs` `unlink` (§11.2).
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live; `name` readable for `len`; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_unlink_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    dir: u64,
+    name: *const u8,
+    len: usize,
+    rmdir: bool,
+    now: tess_ts,
+    out: *mut tess_attr,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((_, x), Some(op), name) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+        unsafe { slice(name, len) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    op.op.view = None;
+    result(
+        x.unlink_concurrent(&mut op.op, dir, name, rmdir, ts(now)),
+        // SAFETY: caller contract.
+        |a| unsafe { put(out, cattr(&a)) },
+    )
+}
+
+/// Concurrent `&Fs` `rename` (§11.2).
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live; names readable; `victim` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_rename_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    sdir: u64,
+    sname: *const u8,
+    slen: usize,
+    ddir: u64,
+    dname: *const u8,
+    dlen: usize,
+    flags: u32,
+    now: tess_ts,
+    victim: *mut tess_attr,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((_, x), Some(op), sn, dn) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+        unsafe { slice(sname, slen) },
+        unsafe { slice(dname, dlen) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    op.op.view = None;
+    match x.rename_concurrent(&mut op.op, sdir, sn, ddir, dn, flags, ts(now)) {
+        Ok(r) => match r.victim {
+            Some(a) => {
+                // SAFETY: caller contract.
+                unsafe { put(victim, cattr(&a)) };
+                TESS_RENAME_REPLACED
+            }
+            None => 0,
+        },
+        Err(e) => errno(e),
+    }
+}
+
+/// Concurrent `&Fs` `link` (§11.2).
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live; `name` readable for `len`; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_link_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    ino: u64,
+    dir: u64,
+    name: *const u8,
+    len: usize,
+    now: tess_ts,
+    out: *mut tess_attr,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((_, x), Some(op), name) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+        unsafe { slice(name, len) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    op.op.view = None;
+    result(
+        x.link_concurrent(&mut op.op, ino, dir, name, ts(now)),
+        // SAFETY: caller contract.
+        |a| unsafe { put(out, cattr(&a)) },
+    )
+}
+
+/// Concurrent `&Fs` `symlink` (§11.2).
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live; `name`/`target` readable; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_symlink_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    dir: u64,
+    name: *const u8,
+    len: usize,
+    target: *const u8,
+    tlen: usize,
+    uid: u32,
+    gid: u32,
+    for_node: u32,
+    now: tess_ts,
+    out: *mut tess_attr,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((tf, x), Some(op), name, target) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+        unsafe { slice(name, len) },
+        unsafe { slice(target, tlen) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    let o = NewLink {
+        uid,
+        gid,
+        for_slot: slot_of(tf, for_node),
+    };
+    op.op.view = None;
+    result(
+        x.symlink_concurrent(&mut op.op, dir, name, target, o, ts(now)),
+        // SAFETY: caller contract.
+        |a| unsafe { put(out, cattr(&a)) },
+    )
+}
+
+/// Concurrent `&Fs` `readlink` (§11.2).
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live; `buf` writable for `cap`; `out_len` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_readlink_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    ino: u64,
+    buf: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((_, x), Some(op)) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    let (raw, view) = split_view(ino);
+    op.op.view = view;
+    match x.readlink_concurrent(&mut op.op, raw) {
+        Ok(t) if t.len() <= cap && !buf.is_null() => {
+            // SAFETY: caller contract.
+            unsafe {
+                core::ptr::copy_nonoverlapping(t.as_ptr(), buf, t.len());
+                put(out_len, t.len());
+            }
+            0
+        }
+        Ok(_) => errno(FsError::NameTooLong),
+        Err(e) => errno(e),
+    }
+}
+
+/// Concurrent `&Fs` `free_inode` (§11.2).
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_free_inode_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    ino: u64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((_, x), Some(op)) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    op.op.view = None;
+    result(x.free_inode_concurrent(&mut op.op, ino), |_| ())
+}
+
+/// Concurrent `&Fs` `setattr` (§11.2).
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live; `s` readable; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_setattr_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    ino: u64,
+    s: *const tess_setattr,
+    now: tess_ts,
+    out: *mut tess_attr,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((_, x), Some(op), Some(s)) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+        unsafe { s.as_ref() },
+    ) else {
+        return TESS_EINVAL;
+    };
+    let on = |bit: u32| s.valid & bit != 0;
+    let sa = SetAttr {
+        mode: on(TESS_SET_MODE).then_some(s.mode),
+        uid: on(TESS_SET_UID).then_some(s.uid),
+        gid: on(TESS_SET_GID).then_some(s.gid),
+        size: on(TESS_SET_SIZE).then_some(s.size),
+        atime: on(TESS_SET_ATIME).then(|| ts(s.atime)),
+        mtime: on(TESS_SET_MTIME).then(|| ts(s.mtime)),
+        ctime: on(TESS_SET_CTIME).then(|| ts(s.ctime)),
+        truncate: on(TESS_SET_TRUNC),
+        grow: on(TESS_SET_GROW),
+        flags: on(TESS_SET_FLAGS).then_some(s.flags & !TESS_IFL_NO_XATTR),
+        bump_heat: on(TESS_SET_HEAT),
+    };
+    op.op.view = None;
+    result(
+        x.setattr_concurrent(&mut op.op, ino, sa, ts(now)),
+        // SAFETY: caller contract.
+        |a| unsafe { put(out, cattr(&a)) },
+    )
+}
+
+/// Concurrent `&Fs` `map_bytes` (§11.2). Returns [`TESS_NEED_EXCL`] if an
+/// in-place overwrite of a replicated block requires journaling a write intent.
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live; `loc` and `fresh` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_map_bytes_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    ino: u64,
+    logical: u64,
+    need_bytes: u32,
+    create: u32,
+    loc: *mut tess_loc,
+    fresh: *mut u8,
+) -> i32 {
+    use tess_core::fs::bmap::Create;
+    if create != TESS_MAP_READ && split_view(ino).1.is_some() {
+        return -30; // EROFS
+    }
+    // SAFETY: caller contract.
+    let ((_, x), Some(op)) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    let how = match create {
+        TESS_MAP_READ => Create::No,
+        TESS_MAP_WHOLE => Create::Whole,
+        _ => Create::Data,
+    };
+    let (raw, view) = split_view(ino);
+    op.op.view = view;
+    let nb = if need_bytes == 0 {
+        x.block_size() as u32
+    } else {
+        need_bytes
+    };
+    match x.map_copies_bytes_concurrent(&mut op.op, raw, logical, nb, how) {
+        Ok((_, true)) => TESS_NEED_EXCL,
+        Ok((m, false)) => {
+            let (l, a, blen, n) =
+                m.unwrap_or((Loc::new(0, 0), tess_core::fs::cache::Alts::NONE, 0, false));
+            // SAFETY: caller contract.
+            unsafe {
+                put(
+                    loc,
+                    tess_loc {
+                        disk: l.disk,
+                        len: blen,
+                        off: l.off,
+                        alt: copies(&a),
+                        ino,
+                        logical,
+                    },
+                );
+                put(fresh, u8::from(n));
+            }
+            0
+        }
+        Err(e) => errno(e),
+    }
+}
+
+/// Concurrent `&Fs` `map_range` (§11.2). Returns [`TESS_NEED_EXCL`] if any
+/// overwritten replicated block requires journaling a write intent.
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live; `loc` and `unwritten` writable for `n`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_map_range_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    ino: u64,
+    first: u64,
+    n: u32,
+    loc: *mut tess_loc,
+    unwritten: *mut bool,
+) -> i32 {
+    if n == 0 || n as usize > TESS_MAP_RANGE_MAX || split_view(ino).1.is_some() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract.
+    let ((_, x), Some(op)) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    op.op.view = None;
+    let bs = x.block_size() as u32;
+    match x.map_whole_range_copies_concurrent(&mut op.op, ino, first, n, true) {
+        Ok((_, over)) if !over.is_empty() => TESS_NEED_EXCL,
+        Ok((v, _)) => {
+            for (i, (l, a, u)) in v.iter().enumerate() {
+                // SAFETY: caller contract (`n` entries).
+                unsafe {
+                    put(
+                        loc.add(i),
+                        tess_loc {
+                            disk: l.disk,
+                            len: bs,
+                            off: l.off,
+                            alt: copies(a),
+                            ino,
+                            logical: first + i as u64,
+                        },
+                    );
+                    put(unwritten.add(i), *u);
+                }
+            }
+            0
+        }
+        Err(e) => errno(e),
+    }
+}
+
+/// Concurrent `&Fs` `written` (§11.2).
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_written_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    ino: u64,
+    logical: u64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((_, x), Some(op)) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    op.op.view = None;
+    result(x.written_concurrent(&mut op.op, ino, logical), |_| ())
+}
+
+/// Concurrent `&Fs` `written_range` (§11.2).
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_written_range_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    ino: u64,
+    first: u64,
+    n: u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((_, x), Some(op)) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    op.op.view = None;
+    result(
+        x.written_range_concurrent(&mut op.op, ino, first, n),
+        |_| (),
+    )
+}
+
+/// Concurrent `&Fs` `getxattr` (§11.2).
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live; `name` readable; `buf`/`len` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_getxattr_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    ino: u64,
+    name: *const u8,
+    nlen: usize,
+    buf: *mut u8,
+    cap: usize,
+    len: *mut usize,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((_, x), Some(op), n) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+        unsafe { slice(name, nlen) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    let (raw, view) = split_view(ino);
+    op.op.view = view;
+    match x.getxattr_concurrent(&mut op.op, raw, n) {
+        Ok(v) => {
+            // SAFETY: caller contract.
+            unsafe { put(len, v.len()) };
+            if buf.is_null() {
+                0
+            } else if v.len() > cap {
+                -34
+            } else {
+                // SAFETY: caller contract.
+                unsafe { core::ptr::copy_nonoverlapping(v.as_ptr(), buf, v.len()) };
+                0
+            }
+        }
+        Err(e) => errno(e),
+    }
+}
+
+/// Concurrent `&Fs` `listxattr` (§11.2).
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live; `buf`/`len` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_listxattr_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    ino: u64,
+    buf: *mut u8,
+    cap: usize,
+    len: *mut usize,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((_, x), Some(op)) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    let (raw, view) = split_view(ino);
+    op.op.view = view;
+    match x.listxattr_concurrent(&mut op.op, raw) {
+        Ok(names) => {
+            let total: usize = names.iter().map(|n| n.len() + 1).sum();
+            // SAFETY: caller contract.
+            unsafe { put(len, total) };
+            if buf.is_null() {
+                return 0;
+            }
+            if total > cap {
+                return -34;
+            }
+            let mut p = buf;
+            for n in &names {
+                // SAFETY: fits in `cap`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(n.as_ptr(), p, n.len());
+                    p = p.add(n.len());
+                    *p = 0;
+                    p = p.add(1);
+                }
+            }
+            0
+        }
+        Err(e) => errno(e),
+    }
+}
+
+/// Concurrent `&Fs` `setxattr` (§11.2).
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live; `name`/`value` readable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_setxattr_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    ino: u64,
+    name: *const u8,
+    nlen: usize,
+    value: *const u8,
+    vlen: usize,
+    has_value: bool,
+    flags: u32,
+    now: tess_ts,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((_, x), Some(op), n, v) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+        unsafe { slice(name, nlen) },
+        unsafe { slice(value, vlen) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    op.op.view = None;
+    let v = has_value.then_some(v);
+    match x.setxattr_concurrent(&mut op.op, ino, n, v, flags, ts(now)) {
+        Ok(()) => 0,
+        Err(FsError::NoSpace) => -7,
+        Err(e) => errno(e),
     }
 }

@@ -456,8 +456,9 @@ struct tess_sb {
 	 * under the token it gives up (§9.4). */
 	wait_queue_head_t rd_wq;
 	atomic_t rd_gen;
-	/* The running operations' token sets (struct tess_tokset), under
-	 * `meta_rwsem` write: a revoke kept waiting for pins shows holders. */
+	/* The running operations' token sets (struct tess_tokset), protected by
+	 * `toksets_lock` so concurrent `&Fs` operations can track/unpin sets. */
+	spinlock_t toksets_lock;
 	struct list_head toksets;
 	struct tess_fs *fs;
 	struct super_block *sb;
@@ -1089,6 +1090,98 @@ void tess_tokset_used(struct tess_sb *s, struct tess_tokset *ts);
 })
 
 /*
+ * Run a concurrent `&Fs` operation under shared `meta_rwsem` read lock
+ * (`tess_rd_lock` / `tess_meta_begin_concurrent`) with a caller-local
+ * `struct tess_op *` (§11.2, §11.10).
+ *
+ * Hot cache/token hits and concurrent sharded mutations execute in parallel
+ * across all CPUs without ever acquiring `meta_rwsem` for write. Rare cold
+ * token misses, journal-threshold waits, and structural-reload fallbacks
+ * (`TESS_NEED_EXCL`) transiently upgrade or fall back to `call_excl`.
+ */
+#define TESS_RUN_C(s, op, nofs, call_c, call_excl) ({			\
+	struct tess_tokset *__ts = NULL;				\
+	int __r, __e, __n = 0, __t = 0;					\
+	for (;;) {							\
+		__r = (call_c);						\
+		__e = tess_drain_op((s), (op), &(nofs));		\
+		if (__e < 0) {						\
+			__r = __e;					\
+			break;						\
+		}							\
+		if (__r == TESS_NEED_EXCL) {				\
+			if (__ts) {					\
+				tess_tokset_done((s), __ts);		\
+				__ts = NULL;				\
+			}						\
+			tess_rd_unlock((s), (nofs));			\
+			tess_lock((s));					\
+			__r = TESS_RUN_RD((s), (call_excl));		\
+			tess_unlock((s));				\
+			(nofs) = tess_rd_lock((s));			\
+			break;						\
+		}							\
+		if (__r == TESS_NEED_DISK) {				\
+			__e = ++__n > TESS_MAX_RETRIES ? -EIO		\
+				: tess_disks_grow_concurrent((s), &(nofs)); \
+			if (__e) {					\
+				__r = __e;				\
+				break;					\
+			}						\
+			continue;					\
+		}							\
+		if (__r == TESS_NEED_COMMIT) {				\
+			__e = ++__n > TESS_MAX_RETRIES ? -EIO		\
+				: tess_commit_wait_concurrent((s), &(nofs)); \
+			if (__e) {					\
+				__r = __e;				\
+				break;					\
+			}						\
+			continue;					\
+		}							\
+		if (__r == TESS_NEED_DRAIN) {				\
+			__e = ++__n > TESS_MAX_RETRIES ? -EIO		\
+				: tess_data_drain_concurrent((s), &(nofs)); \
+			if (__e) {					\
+				__r = __e;				\
+				break;					\
+			}						\
+			continue;					\
+		}							\
+		if (__r == TESS_NEED_ALLOC) {				\
+			__e = ++__n > TESS_MAX_RETRIES ? -EIO		\
+				: tess_alloc_sync_concurrent((s), &(nofs)); \
+			if (__e) {					\
+				__r = __e;				\
+				break;					\
+			}						\
+			continue;					\
+		}							\
+		if (__r == TESS_NEED_TOK) {				\
+			__e = ++__t > TESS_MAX_TOK_ROUNDS ? -EDEADLK	\
+				: tess_tok_need_op((s), (op), &__ts, &(nofs)); \
+			if (__e) {					\
+				__r = __e;				\
+				break;					\
+			}						\
+			continue;					\
+		}							\
+		if (__r != TESS_NEED_IO) {				\
+			if (__t && __ts)				\
+				tess_tokset_used((s), __ts);		\
+			break;						\
+		}							\
+		if (++__n > TESS_MAX_RETRIES) {				\
+			__r = -EIO;					\
+			break;						\
+		}							\
+	}								\
+	if (__ts)							\
+		tess_tokset_done((s), __ts);				\
+	__r;								\
+})
+
+/*
  * The time of a change: the coarse clock, as current_time() of the VFS
  * (file_update_time, chmod's ctime), so times set here and there are in
  * order.
@@ -1166,6 +1259,18 @@ void tess_finish_shifts(struct tess_sb *s);
  */
 struct tess_tokset;
 int tess_tok_need(struct tess_sb *s, struct tess_tokset **ts);
+int tess_tok_need_op(struct tess_sb *s, struct tess_op *op,
+		     struct tess_tokset **tsp, unsigned int *nofsp);
+int tess_meta_begin(struct tess_sb *s, u32 mode);
+void tess_meta_end(struct tess_sb *s);
+int tess_meta_begin_concurrent(struct tess_sb *s, u32 mode,
+			       unsigned int *nofsp);
+void tess_meta_end_concurrent(struct tess_sb *s, unsigned int nofs);
+int tess_drain_op(struct tess_sb *s, struct tess_op *op, unsigned int *nofsp);
+int tess_disks_grow_concurrent(struct tess_sb *s, unsigned int *nofsp);
+int tess_commit_wait_concurrent(struct tess_sb *s, unsigned int *nofsp);
+int tess_data_drain_concurrent(struct tess_sb *s, unsigned int *nofsp);
+int tess_alloc_sync_concurrent(struct tess_sb *s, unsigned int *nofsp);
 /* Unpin and free an operation's tokens; called with the mount locked. */
 void tess_tokset_done(struct tess_sb *s, struct tess_tokset *ts);
 /* Log the operations pinning a key and their stacks; mount locked. */

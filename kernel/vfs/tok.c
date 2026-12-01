@@ -1092,22 +1092,21 @@ static int tok_pin(struct tess_sb *s, const struct tess_tokent *e)
 	}
 }
 
-int tess_tok_need(struct tess_sb *s, struct tess_tokset **tsp)
+static int tess_tok_need_key(struct tess_sb *s, struct tess_tokset **tsp,
+			     u32 key_type, u64 ino, u32 mode)
 {
 	struct tess_tokset *ts = *tsp;
 	struct tess_tokent *e;
-	u32 key_type, mode;
-	u64 ino;
 	int i, j, c = 1, err;
 
-	if (!tess_fs_want_tok(s->fs, &key_type, &ino, &mode))
-		return -EIO;
 	if (!ts) {
 		ts = kzalloc(sizeof(*ts), GFP_NOFS);
 		if (ts) {
 			ts->task = current;
 			ts->since = jiffies;
+			spin_lock(&s->toksets_lock);
 			list_add(&ts->link, &s->toksets);
+			spin_unlock(&s->toksets_lock);
 		}
 		*tsp = ts;
 	}
@@ -1144,6 +1143,33 @@ int tess_tok_need(struct tess_sb *s, struct tess_tokset **tsp)
 	return 0;
 }
 
+int tess_tok_need(struct tess_sb *s, struct tess_tokset **tsp)
+{
+	u32 key_type, mode;
+	u64 ino;
+
+	if (!tess_fs_want_tok(s->fs, &key_type, &ino, &mode))
+		return -EIO;
+	return tess_tok_need_key(s, tsp, key_type, ino, mode);
+}
+
+int tess_tok_need_op(struct tess_sb *s, struct tess_op *op,
+		     struct tess_tokset **tsp, unsigned int *nofsp)
+{
+	u32 key_type, mode;
+	u64 ino;
+	int err;
+
+	if (!tess_op_want_tok(op, &key_type, &ino, &mode))
+		return -EIO;
+	tess_rd_unlock(s, *nofsp);
+	tess_lock(s);
+	err = tess_tok_need_key(s, tsp, key_type, ino, mode);
+	tess_unlock(s);
+	*nofsp = tess_rd_lock(s);
+	return err;
+}
+
 void tess_tokset_done(struct tess_sb *s, struct tess_tokset *ts)
 {
 	int i;
@@ -1151,7 +1177,9 @@ void tess_tokset_done(struct tess_sb *s, struct tess_tokset *ts)
 	for (i = 0; i < ts->n; i++)
 		if (ts->e[i].pinned)
 			tess_tok_unpin_key(s, ts->e[i].key_type, ts->e[i].ino);
+	spin_lock(&s->toksets_lock);
 	list_del(&ts->link);
+	spin_unlock(&s->toksets_lock);
 	kfree(ts);
 }
 
@@ -1160,6 +1188,7 @@ void tess_pins_report(struct tess_sb *s, u32 key_type, u64 ino)
 	struct tess_tokset *ts;
 	int i;
 
+	spin_lock(&s->toksets_lock);
 	list_for_each_entry(ts, &s->toksets, link) {
 		for (i = 0; i < ts->n; i++)
 			if (ts->e[i].pinned && !tokent_cmp(&ts->e[i], key_type, ino))
@@ -1171,6 +1200,7 @@ void tess_pins_report(struct tess_sb *s, u32 key_type, u64 ino)
 			jiffies_to_msecs(jiffies - ts->since), ts->n);
 		sched_show_task(ts->task);
 	}
+	spin_unlock(&s->toksets_lock);
 }
 
 int tess_meta_begin(struct tess_sb *s, u32 mode)
@@ -1187,6 +1217,22 @@ int tess_meta_begin(struct tess_sb *s, u32 mode)
 void tess_meta_end(struct tess_sb *s)
 {
 	tess_unlock(s);
+}
+
+int tess_meta_begin_concurrent(struct tess_sb *s, u32 mode, unsigned int *nofsp)
+{
+	if (READ_ONCE(s->expelled))
+		return -EIO;
+	if (READ_ONCE(s->withdrawn) &&
+	    (mode == TESS_MODE_XW || s->errors_shutdown))
+		return s->errors_shutdown ? -EIO : -EROFS;
+	*nofsp = tess_rd_lock(s);
+	return 0;
+}
+
+void tess_meta_end_concurrent(struct tess_sb *s, unsigned int nofs)
+{
+	tess_rd_unlock(s, nofs);
 }
 
 void tess_mount_register(struct tess_sb *s)

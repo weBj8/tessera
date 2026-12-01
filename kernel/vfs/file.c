@@ -104,20 +104,31 @@ static int tess_map_how_bytes(struct inode *inode, loff_t pos, u32 need_bytes,
 		}
 	}
 
-	err = tess_meta_begin(s, how == TESS_MAP_READ ? TESS_MODE_RO :
-							TESS_MODE_XW);
-	if (err)
-		return err;
-	if (how == TESS_MAP_READ && !READ_ONCE(ti->rec_unit) &&
-	    READ_ONCE(s->rec_per_unit))
-		WRITE_ONCE(ti->rec_unit,
-			   inode->i_ino / READ_ONCE(s->rec_per_unit));
 	{
-		unsigned long gen = how == TESS_MAP_READ ?
-			tess_inode_ext_gen(inode) : 0;
+		struct tess_op *op = tess_op_new(inode->i_ino);
+		unsigned int nofs;
+		unsigned long gen;
 
-		err = TESS_RUN(s, tess_fs_map_bytes(s->fs, inode->i_ino, blk,
-						    need_bytes, how, l, &uw));
+		if (!op)
+			return -ENOMEM;
+		err = tess_meta_begin_concurrent(s, how == TESS_MAP_READ ?
+						    TESS_MODE_RO : TESS_MODE_XW,
+						 &nofs);
+		if (err) {
+			tess_op_free(op);
+			return err;
+		}
+		if (how == TESS_MAP_READ && !READ_ONCE(ti->rec_unit) &&
+		    READ_ONCE(s->rec_per_unit))
+			WRITE_ONCE(ti->rec_unit,
+				   inode->i_ino / READ_ONCE(s->rec_per_unit));
+		gen = how == TESS_MAP_READ ? tess_inode_ext_gen(inode) : 0;
+		err = TESS_RUN_C(s, op, nofs,
+				 tess_fs_map_bytes_c(s->fs, op, inode->i_ino,
+						     blk, need_bytes, how, l,
+						     &uw),
+				 tess_fs_map_bytes(s->fs, inode->i_ino, blk,
+						   need_bytes, how, l, &uw));
 		if (!err && how != TESS_MAP_READ) {
 			tess_statcache_invalidate(inode);
 			tess_extcache_invalidate(inode);
@@ -125,12 +136,13 @@ static int tess_map_how_bytes(struct inode *inode, loff_t pos, u32 need_bytes,
 		if (!err && how == TESS_MAP_READ && !uw &&
 		    !tess_is_snap_ino(inode->i_ino))
 			tess_extcache_insert(inode, blk, l, gen);
+		if (!err && unwritten)
+			*unwritten = uw != 0;
+		if (!err && ep)
+			*ep = tess_wr_begin(s);
+		tess_meta_end_concurrent(s, nofs);
+		tess_op_free(op);
 	}
-	if (!err && unwritten)
-		*unwritten = uw != 0;
-	if (!err && ep)
-		*ep = tess_wr_begin(s);
-	tess_meta_end(s);
 	if (!err && l->disk)
 		tess_loc_shift(l, pos % bs);
 	return err;
@@ -170,13 +182,25 @@ static int tess_try_read_inline(struct inode *inode, u8 *dst, size_t cap,
 		tess_rd_unlock(s, nofs);
 	}
 	if (err == TESS_RO_MISS) {
-		err = tess_meta_begin(s, TESS_MODE_RO);
-		if (err)
-			return err;
-		err = TESS_RUN_RD(s, tess_fs_read_inline(s->fs, inode->i_ino,
-							 dst, cap, out_len,
-							 &inl));
-		tess_meta_end(s);
+		struct tess_op *op = tess_op_new(inode->i_ino);
+		unsigned int nofs;
+
+		if (!op)
+			return -ENOMEM;
+		err = tess_meta_begin_concurrent(s, TESS_MODE_RO, &nofs);
+		if (!err) {
+			err = TESS_RUN_C(s, op, nofs,
+					 tess_fs_read_inline_c(s->fs, op,
+							       inode->i_ino,
+							       dst, cap,
+							       out_len, &inl),
+					 tess_fs_read_inline(s->fs,
+							     inode->i_ino, dst,
+							     cap, out_len,
+							     &inl));
+			tess_meta_end_concurrent(s, nofs);
+		}
+		tess_op_free(op);
 	}
 	*is_inline = inl != 0;
 	return err;
@@ -186,19 +210,29 @@ static int tess_try_write_inline(struct inode *inode, const void *data,
 				 size_t dlen, u64 new_size, bool *did)
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
+	struct tess_op *op = tess_op_new(inode->i_ino);
+	struct tess_ts mt = tess_tts(inode_get_mtime(inode));
+	struct tess_ts ct = tess_tts(inode_get_ctime(inode));
+	unsigned int nofs;
 	u8 ok = 0;
 	int err;
 
 	*did = false;
-	err = tess_meta_begin(s, TESS_MODE_XW);
-	if (err)
-		return err;
-	err = TESS_RUN(s, tess_fs_write_inline(s->fs, inode->i_ino, 0, data,
-					       dlen, new_size,
-					       tess_tts(inode_get_mtime(inode)),
-					       tess_tts(inode_get_ctime(inode)),
-					       tess_now(), &ok));
-	tess_meta_end(s);
+	if (!op)
+		return -ENOMEM;
+	err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
+	if (!err) {
+		err = TESS_RUN_C(s, op, nofs,
+				 tess_fs_write_inline_c(s->fs, op, inode->i_ino,
+							0, data, dlen, new_size,
+							mt, ct, tess_now(),
+							&ok),
+				 tess_fs_write_inline(s->fs, inode->i_ino, 0,
+						      data, dlen, new_size, mt,
+						      ct, tess_now(), &ok));
+		tess_meta_end_concurrent(s, nofs);
+	}
+	tess_op_free(op);
 	if (!err && ok) {
 		tess_statcache_invalidate(inode);
 		tess_extcache_invalidate(inode);
@@ -675,14 +709,30 @@ static int write_batch(struct inode *inode, struct folio **f, int n, void *buf)
 	}
 	if (!err && whole && unwritten) {
 		err = tess_loc_flush_unwritten(s, &l);
-		if (!err)
-			err = tess_meta_begin(s, TESS_MODE_XW);
 		if (!err) {
-			err = TESS_RUN(s, tess_fs_written(s->fs, inode->i_ino,
-							  pos / bs));
-			tess_meta_end(s);
-			if (!err)
-				tess_extcache_invalidate(inode);
+			struct tess_op *op = tess_op_new(inode->i_ino);
+			unsigned int nofs;
+
+			if (!op) {
+				err = -ENOMEM;
+			} else {
+				err = tess_meta_begin_concurrent(s, TESS_MODE_XW,
+								 &nofs);
+				if (!err) {
+					err = TESS_RUN_C(s, op, nofs,
+							 tess_fs_written_c(s->fs,
+									   op,
+									   inode->i_ino,
+									   pos / bs),
+							 tess_fs_written(s->fs,
+									 inode->i_ino,
+									 pos / bs));
+					tess_meta_end_concurrent(s, nofs);
+					if (!err)
+						tess_extcache_invalidate(inode);
+				}
+				tess_op_free(op);
+			}
 		}
 	}
 end_wb:
@@ -830,13 +880,32 @@ static void wb_group_done(struct tess_wb_group *g, struct inode *inode,
 					    0, (struct tess_ts){},
 					    (struct tess_ts){}, false, NULL))
 				continue;
-			k = tess_meta_begin(s, TESS_MODE_XW);
-			if (!k) {
-				k = TESS_RUN(s, tess_fs_written_range(s->fs, inode->i_ino,
-								      g->first + lo, i - lo));
-				tess_meta_end(s);
-				if (!k)
-					tess_extcache_invalidate(inode);
+			{
+				struct tess_op *op = tess_op_new(inode->i_ino);
+				unsigned int nofs;
+
+				if (!op) {
+					k = -ENOMEM;
+				} else {
+					k = tess_meta_begin_concurrent(s, TESS_MODE_XW,
+								       &nofs);
+					if (!k) {
+						k = TESS_RUN_C(s, op, nofs,
+							       tess_fs_written_range_c(s->fs,
+										       op,
+										       inode->i_ino,
+										       g->first + lo,
+										       i - lo),
+							       tess_fs_written_range(s->fs,
+										     inode->i_ino,
+										     g->first + lo,
+										     i - lo));
+						tess_meta_end_concurrent(s, nofs);
+						if (!k)
+							tess_extcache_invalidate(inode);
+					}
+					tess_op_free(op);
+				}
 			}
 			if (k)
 				err = k;
@@ -1157,14 +1226,29 @@ static void wb_group_map(struct inode *inode, struct tess_wb_group *g)
 	if (err == 1) {
 		err = 0;
 	} else if (!err) {
-		err = tess_meta_begin(s, TESS_MODE_XW);
-		if (err)
+		struct tess_op *op = tess_op_new(inode->i_ino);
+		unsigned int nofs;
+
+		if (!op) {
+			err = -ENOMEM;
 			goto mapped;
-		err = TESS_RUN(s, tess_fs_map_range(s->fs, inode->i_ino, g->first,
-						    g->n, loc, g->unwritten));
+		}
+		err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
+		if (err) {
+			tess_op_free(op);
+			goto mapped;
+		}
+		err = TESS_RUN_C(s, op, nofs,
+				 tess_fs_map_range_c(s->fs, op, inode->i_ino,
+						     g->first, g->n, loc,
+						     g->unwritten),
+				 tess_fs_map_range(s->fs, inode->i_ino,
+						   g->first, g->n, loc,
+						   g->unwritten));
 		if (!err)
 			g->ep = tess_wr_begin(s);
-		tess_meta_end(s);
+		tess_meta_end_concurrent(s, nofs);
+		tess_op_free(op);
 	}
 mapped:
 	if (err) {
@@ -1657,15 +1741,28 @@ static void tess_dio_complete_work(struct work_struct *w)
 	for (i = 0; !err && i < dio->n_uw; i++)
 		err = tess_loc_flush_unwritten(s, &dio->uw[i]);
 	if (!err && dio->n_uw) {
-		err = tess_meta_begin(s, TESS_MODE_XW);
-		if (!err) {
-			for (i = 0; !err && i < dio->n_uw; i++)
-				err = TESS_RUN(s, tess_fs_written(s->fs,
-								  inode->i_ino,
-								  dio->uw[i].logical));
-			tess_meta_end(s);
-			if (!err)
-				tess_extcache_invalidate(inode);
+		struct tess_op *op = tess_op_new(inode->i_ino);
+		unsigned int nofs;
+
+		if (!op) {
+			err = -ENOMEM;
+		} else {
+			err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
+			if (!err) {
+				for (i = 0; !err && i < dio->n_uw; i++)
+					err = TESS_RUN_C(s, op, nofs,
+							 tess_fs_written_c(s->fs,
+									   op,
+									   inode->i_ino,
+									   dio->uw[i].logical),
+							 tess_fs_written(s->fs,
+									 inode->i_ino,
+									 dio->uw[i].logical));
+				tess_meta_end_concurrent(s, nofs);
+				if (!err)
+					tess_extcache_invalidate(inode);
+			}
+			tess_op_free(op);
 		}
 	}
 	if (!list_empty(&dio->uw_rng.list)) {
@@ -2000,15 +2097,28 @@ static ssize_t dio_chunk(struct inode *inode, struct iov_iter *it, loff_t pos,
 	for (i = 0; !err && i < c->n_uw; i++)
 		err = tess_loc_flush_unwritten(s, &c->uw[i]);
 	if (!err && c->n_uw) {
-		err = tess_meta_begin(s, TESS_MODE_XW);
-		if (!err) {
-			for (i = 0; !err && i < c->n_uw; i++)
-				err = TESS_RUN(s, tess_fs_written(s->fs,
-								  inode->i_ino,
-								  c->uw[i].logical));
-			tess_meta_end(s);
-			if (!err)
-				tess_extcache_invalidate(inode);
+		struct tess_op *op = tess_op_new(inode->i_ino);
+		unsigned int nofs;
+
+		if (!op) {
+			err = -ENOMEM;
+		} else {
+			err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
+			if (!err) {
+				for (i = 0; !err && i < c->n_uw; i++)
+					err = TESS_RUN_C(s, op, nofs,
+							 tess_fs_written_c(s->fs,
+									   op,
+									   inode->i_ino,
+									   c->uw[i].logical),
+							 tess_fs_written(s->fs,
+									 inode->i_ino,
+									 c->uw[i].logical));
+				tess_meta_end_concurrent(s, nofs);
+				if (!err)
+					tess_extcache_invalidate(inode);
+			}
+			tess_op_free(op);
 		}
 	}
 	vm_unmap_ram(va, np);
@@ -2333,10 +2443,22 @@ static void tess_maybe_bump_heat(struct inode *inode)
 	if (!atomic_xchg(&ti->uncached_read, 0))
 		return;
 	WRITE_ONCE(ti->heat_at, now_j ? now_j : 1);
-	if (tess_meta_begin(s, TESS_MODE_XW))
-		return;
-	TESS_RUN(s, tess_fs_setattr(s->fs, inode->i_ino, &sa, tess_now(), &a));
-	tess_meta_end(s);
+	{
+		struct tess_op *op = tess_op_new(inode->i_ino);
+		unsigned int nofs;
+
+		if (!op)
+			return;
+		if (!tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs)) {
+			TESS_RUN_C(s, op, nofs,
+				   tess_fs_setattr_c(s->fs, op, inode->i_ino,
+						     &sa, tess_now(), &a),
+				   tess_fs_setattr(s->fs, inode->i_ino, &sa,
+						   tess_now(), &a));
+			tess_meta_end_concurrent(s, nofs);
+		}
+		tess_op_free(op);
+	}
 }
 
 /*
@@ -3449,12 +3571,24 @@ static int tess_shift_range(struct inode *inode, int mode, loff_t off,
 		sa.mtime.nsec = now.tv_nsec;
 		sa.ctime = sa.mtime;
 	}
-	err = tess_meta_begin(s, TESS_MODE_XW);
-	if (err)
-		return err;
-	err = TESS_RUN(s, tess_fs_setattr(s->fs, inode->i_ino, &sa, tess_now(),
-					  &a));
-	tess_meta_end(s);
+	{
+		struct tess_op *op = tess_op_new(inode->i_ino);
+		unsigned int nofs;
+
+		if (!op)
+			return -ENOMEM;
+		err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
+		if (!err) {
+			err = TESS_RUN_C(s, op, nofs,
+					 tess_fs_setattr_c(s->fs, op,
+							   inode->i_ino, &sa,
+							   tess_now(), &a),
+					 tess_fs_setattr(s->fs, inode->i_ino,
+							 &sa, tess_now(), &a));
+			tess_meta_end_concurrent(s, nofs);
+		}
+		tess_op_free(op);
+	}
 	if (err)
 		return err;
 	i_size_write(inode, nsize);

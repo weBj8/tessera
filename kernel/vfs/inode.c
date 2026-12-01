@@ -120,12 +120,23 @@ static int tess_update_time(struct inode *inode, enum fs_update_time type,
 			sa.valid |= TESS_SET_HEAT;
 		}
 	}
-	err = tess_meta_begin(s, TESS_MODE_XW);
-	if (err)
-		return err;
-	err = TESS_RUN(s, tess_fs_setattr(s->fs, inode->i_ino, &sa, tess_now(),
-					  &a));
-	tess_meta_end(s);
+	{
+		struct tess_op *op = tess_op_new(inode->i_ino);
+		unsigned int nofs;
+
+		if (!op)
+			return -ENOMEM;
+		err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
+		if (!err) {
+			err = TESS_RUN_C(s, op, nofs,
+					 tess_fs_setattr_c(s->fs, op, inode->i_ino,
+							   &sa, tess_now(), &a),
+					 tess_fs_setattr(s->fs, inode->i_ino,
+							 &sa, tess_now(), &a));
+			tess_meta_end_concurrent(s, nofs);
+		}
+		tess_op_free(op);
+	}
 	if (!err)
 		tess_inode_set_attr(inode, &a);
 	return err;
@@ -274,10 +285,19 @@ int tess_refresh(struct inode *inode)
 		tess_rd_unlock(s, nofs);
 	}
 	if (err == TESS_RO_MISS) {
-		err = tess_meta_begin(s, TESS_MODE_RO);
-		if (err)
+		struct tess_op *op = tess_op_new(inode->i_ino);
+		unsigned int nofs;
+
+		if (!op)
+			return -ENOMEM;
+		err = tess_meta_begin_concurrent(s, TESS_MODE_RO, &nofs);
+		if (err) {
+			tess_op_free(op);
 			return err;
-		err = TESS_RUN_RD(s, tess_fs_getattr(s->fs, inode->i_ino, &a));
+		}
+		err = TESS_RUN_C(s, op, nofs,
+				 tess_fs_getattr_c(s->fs, op, inode->i_ino, &a),
+				 tess_fs_getattr(s->fs, inode->i_ino, &a));
 		if (!err) {
 			usable = tess_tok_stat_usable_fast(s, inode->i_ino,
 							   &unit);
@@ -286,7 +306,8 @@ int tess_refresh(struct inode *inode)
 			if (usable & 2)
 				rgen = tess_range_gen(s, inode->i_ino);
 		}
-		tess_meta_end(s);
+		tess_meta_end_concurrent(s, nofs);
+		tess_op_free(op);
 	}
 	if (!err && a.generation != inode->i_generation)
 		err = -ESTALE;
@@ -516,13 +537,24 @@ static struct dentry *tess_lookup(struct inode *dir, struct dentry *d,
 		tess_rd_unlock(s, nofs);
 	}
 	if (err == TESS_RO_MISS) {
-		err = tess_meta_begin(s, TESS_MODE_RO);
-		if (err)
+		struct tess_op *op = tess_op_new(dir->i_ino);
+		unsigned int nofs;
+
+		if (!op)
+			return ERR_PTR(-ENOMEM);
+		err = tess_meta_begin_concurrent(s, TESS_MODE_RO, &nofs);
+		if (err) {
+			tess_op_free(op);
 			return ERR_PTR(err);
+		}
 		gen = tess_dentry_gen(dir);
-		err = TESS_RUN_RD(s, tess_fs_lookup(s->fs, dir->i_ino,
-						    d->d_name.name,
-						    d->d_name.len, &a));
+		err = TESS_RUN_C(s, op, nofs,
+				 tess_fs_lookup_c(s->fs, op, dir->i_ino,
+						  d->d_name.name, d->d_name.len,
+						  &a),
+				 tess_fs_lookup(s->fs, dir->i_ino,
+						d->d_name.name, d->d_name.len,
+						&a));
 		if (!err) {
 			usable = tess_tok_stat_usable_fast(s, a.ino, &unit);
 			if (usable & 1)
@@ -530,7 +562,8 @@ static struct dentry *tess_lookup(struct inode *dir, struct dentry *d,
 			if (usable & 2)
 				rgen = tess_range_gen(s, a.ino);
 		}
-		tess_meta_end(s);
+		tess_meta_end_concurrent(s, nofs);
+		tess_op_free(op);
 	}
 	if (!err) {
 		inode = tess_iget_stat(dir->i_sb, &a, unit, usable, rec_base,
@@ -573,18 +606,30 @@ int tess_ns_create(struct tess_sb *s, u64 dir, const struct qstr *name,
 		   umode_t mode, u32 uid, u32 gid, u32 rdev, u32 for_node,
 		   struct tess_ts now, struct tess_attr *a, struct tess_attr *pa)
 {
-	int err = tess_meta_begin(s, TESS_MODE_XW);
+	struct tess_op *op = tess_op_new(dir);
+	unsigned int nofs;
+	int err;
 
-	if (err)
+	if (!op)
+		return -ENOMEM;
+	err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
+	if (err) {
+		tess_op_free(op);
 		return err;
-	err = TESS_RUN_RD(s, tess_fs_create(s->fs, dir, name->name, name->len,
-					    mode, uid, gid, rdev, for_node, now,
-					    a));
+	}
+	err = TESS_RUN_C(s, op, nofs,
+			 tess_fs_create_c(s->fs, op, dir, name->name, name->len,
+					  mode, uid, gid, rdev, for_node, now, a),
+			 tess_fs_create(s->fs, dir, name->name, name->len,
+					mode, uid, gid, rdev, for_node, now, a));
 	if (!err) {
 		tess_dircache_invalidate_ino(s, dir);
-		err = TESS_RUN(s, tess_fs_getattr(s->fs, dir, pa));
+		err = TESS_RUN_C(s, op, nofs,
+				 tess_fs_getattr_c(s->fs, op, dir, pa),
+				 tess_fs_getattr(s->fs, dir, pa));
 	}
-	tess_meta_end(s);
+	tess_meta_end_concurrent(s, nofs);
+	tess_op_free(op);
 	return err;
 }
 
@@ -593,18 +638,30 @@ int tess_ns_symlink(struct tess_sb *s, u64 dir, const struct qstr *name,
 		    u32 for_node, struct tess_ts now, struct tess_attr *a,
 		    struct tess_attr *pa)
 {
-	int err = tess_meta_begin(s, TESS_MODE_XW);
+	struct tess_op *op = tess_op_new(dir);
+	unsigned int nofs;
+	int err;
 
-	if (err)
+	if (!op)
+		return -ENOMEM;
+	err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
+	if (err) {
+		tess_op_free(op);
 		return err;
-	err = TESS_RUN_RD(s, tess_fs_symlink(s->fs, dir, name->name,
-					     name->len, target, tlen, uid, gid,
-					     for_node, now, a));
+	}
+	err = TESS_RUN_C(s, op, nofs,
+			 tess_fs_symlink_c(s->fs, op, dir, name->name, name->len,
+					   target, tlen, uid, gid, for_node, now, a),
+			 tess_fs_symlink(s->fs, dir, name->name, name->len,
+					 target, tlen, uid, gid, for_node, now, a));
 	if (!err) {
 		tess_dircache_invalidate_ino(s, dir);
-		err = TESS_RUN(s, tess_fs_getattr(s->fs, dir, pa));
+		err = TESS_RUN_C(s, op, nofs,
+				 tess_fs_getattr_c(s->fs, op, dir, pa),
+				 tess_fs_getattr(s->fs, dir, pa));
 	}
-	tess_meta_end(s);
+	tess_meta_end_concurrent(s, nofs);
+	tess_op_free(op);
 	return err;
 }
 
@@ -612,17 +669,30 @@ int tess_ns_symlink(struct tess_sb *s, u64 dir, const struct qstr *name,
 int tess_ns_link(struct tess_sb *s, u64 ino, u64 dir, const struct qstr *name,
 		 struct tess_ts now, struct tess_attr *a, struct tess_attr *pa)
 {
-	int err = tess_meta_begin(s, TESS_MODE_XW);
+	struct tess_op *op = tess_op_new(dir);
+	unsigned int nofs;
+	int err;
 
-	if (err)
+	if (!op)
+		return -ENOMEM;
+	err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
+	if (err) {
+		tess_op_free(op);
 		return err;
-	err = TESS_RUN_RD(s, tess_fs_link(s->fs, ino, dir, name->name,
-					  name->len, now, a));
+	}
+	err = TESS_RUN_C(s, op, nofs,
+			 tess_fs_link_c(s->fs, op, ino, dir, name->name,
+					name->len, now, a),
+			 tess_fs_link(s->fs, ino, dir, name->name,
+				      name->len, now, a));
 	if (!err) {
 		tess_dircache_invalidate_ino(s, dir);
-		err = TESS_RUN(s, tess_fs_getattr(s->fs, dir, pa));
+		err = TESS_RUN_C(s, op, nofs,
+				 tess_fs_getattr_c(s->fs, op, dir, pa),
+				 tess_fs_getattr(s->fs, dir, pa));
 	}
-	tess_meta_end(s);
+	tess_meta_end_concurrent(s, nofs);
+	tess_op_free(op);
 	return err;
 }
 
@@ -657,22 +727,42 @@ int tess_ns_remove(struct tess_sb *s, u64 dir, const struct qstr *name,
 {
 	int err;
 
-	/* The file's data is left alone: freeing it, once no node has it
-	 * open, takes its range token (tess_reap). */
+	/* Local unlinks run concurrently on `&Fs` under shared `meta_rwsem`
+	 * read lock (§11.2); shipped metanode checks stay in one write hold. */
+	if (!check) {
+		struct tess_op *op = tess_op_new(dir);
+		unsigned int nofs;
+
+		if (!op)
+			return -ENOMEM;
+		err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
+		if (!err) {
+			err = TESS_RUN_C(s, op, nofs,
+					 tess_fs_unlink_c(s->fs, op, dir,
+							  name->name, name->len,
+							  rmdir, now, a),
+					 tess_fs_unlink(s->fs, dir, name->name,
+							name->len, rmdir, now, a));
+			if (!err) {
+				tess_dircache_invalidate_ino(s, dir);
+				if (rmdir && ino)
+					tess_dircache_invalidate_ino(s, ino);
+				err = TESS_RUN_C(s, op, nofs,
+						 tess_fs_getattr_c(s->fs, op, dir, pa),
+						 tess_fs_getattr(s->fs, dir, pa));
+			}
+			tess_meta_end_concurrent(s, nofs);
+		}
+		tess_op_free(op);
+		return err;
+	}
 	err = tess_meta_begin(s, TESS_MODE_XW);
 	if (!err) {
-		if (check)
-			err = tess_ns_check(s, dir, name, ino);
-		/* A metanode's check and change stay in one lock hold. */
-		if (!err && check)
+		err = tess_ns_check(s, dir, name, ino);
+		if (!err)
 			err = TESS_RUN(s, tess_fs_unlink(s->fs, dir, name->name,
 							 name->len, rmdir, now,
 							 a));
-		else if (!err)
-			err = TESS_RUN_RD(s, tess_fs_unlink(s->fs, dir,
-							    name->name,
-							    name->len, rmdir,
-							    now, a));
 		if (!err) {
 			tess_dircache_invalidate_ino(s, dir);
 			if (rmdir && ino)
@@ -704,26 +794,63 @@ int tess_ns_rename(struct tess_sb *s, u64 odir, const struct qstr *oname,
 		if (err)
 			return err;
 	}
+	if (!check) {
+		struct tess_op *op = tess_op_new(odir ^ ndir);
+		unsigned int nofs;
+
+		if (!op) {
+			err = -ENOMEM;
+			goto out;
+		}
+		err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
+		if (err) {
+			tess_op_free(op);
+			goto out;
+		}
+		ret = TESS_RUN_C(s, op, nofs,
+				 tess_fs_rename_c(s->fs, op, odir, oname->name,
+						  oname->len, ndir, nname->name,
+						  nname->len, flags, now, &r->va),
+				 tess_fs_rename(s->fs, odir, oname->name,
+						oname->len, ndir, nname->name,
+						nname->len, flags, now, &r->va));
+		err = ret < 0 ? ret : 0;
+		if (!err) {
+			tess_dircache_invalidate_ino(s, odir);
+			if (ndir != odir)
+				tess_dircache_invalidate_ino(s, ndir);
+			err = TESS_RUN_C(s, op, nofs,
+					 tess_fs_getattr_c(s->fs, op, odir, &r->odir),
+					 tess_fs_getattr(s->fs, odir, &r->odir));
+		}
+		if (!err && ndir != odir)
+			err = TESS_RUN_C(s, op, nofs,
+					 tess_fs_getattr_c(s->fs, op, ndir, &r->ndir),
+					 tess_fs_getattr(s->fs, ndir, &r->ndir));
+		if (!err)
+			err = TESS_RUN_C(s, op, nofs,
+					 tess_fs_getattr_c(s->fs, op, moved, &r->moved),
+					 tess_fs_getattr(s->fs, moved, &r->moved));
+		if (!err && victim && (flags & RENAME_EXCHANGE))
+			err = TESS_RUN_C(s, op, nofs,
+					 tess_fs_getattr_c(s->fs, op, victim, &r->victim),
+					 tess_fs_getattr(s->fs, victim, &r->victim));
+		tess_meta_end_concurrent(s, nofs);
+		tess_op_free(op);
+		goto out;
+	}
 	err = tess_meta_begin(s, TESS_MODE_XW);
 	if (err)
 		goto out;
-	if (check) {
-		err = tess_ns_check(s, odir, oname, moved);
-		if (!err)
-			err = tess_ns_check(s, ndir, nname, victim);
-	}
+	err = tess_ns_check(s, odir, oname, moved);
+	if (!err)
+		err = tess_ns_check(s, ndir, nname, victim);
 	/* A metanode's checks and change stay in one lock hold. */
-	if (!err && check) {
+	if (!err) {
 		ret = TESS_RUN(s, tess_fs_rename(s->fs, odir, oname->name,
 						 oname->len, ndir, nname->name,
 						 nname->len, flags, now,
 						 &r->va));
-		err = ret < 0 ? ret : 0;
-	} else if (!err) {
-		ret = TESS_RUN_RD(s, tess_fs_rename(s->fs, odir, oname->name,
-						    oname->len, ndir,
-						    nname->name, nname->len,
-						    flags, now, &r->va));
 		err = ret < 0 ? ret : 0;
 	}
 	if (!err) {
@@ -970,16 +1097,31 @@ static int tess_tmpfile(struct mnt_idmap *idmap, struct inode *dir,
 	err = tess_acl_create(dir, &mode, &dflt, &acl);
 	if (err)
 		return err;
-	err = tess_meta_begin(s, TESS_MODE_XW);
-	if (err)
-		goto release;
-	err = TESS_RUN(s, tess_fs_create_tmp(s->fs, dir->i_ino, mode,
-					     from_kuid(&init_user_ns,
-						       mapped_fsuid(idmap,
-								    i_user_ns(dir))),
-					     from_kgid(&init_user_ns, gid),
-					     tess_now(), &a));
-	tess_meta_end(s);
+	{
+		struct tess_op *op = tess_op_new(dir->i_ino);
+		u32 uid = from_kuid(&init_user_ns,
+				    mapped_fsuid(idmap, i_user_ns(dir)));
+		u32 kg = from_kgid(&init_user_ns, gid);
+		unsigned int nofs;
+
+		if (!op) {
+			err = -ENOMEM;
+			goto release;
+		}
+		err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
+		if (!err) {
+			err = TESS_RUN_C(s, op, nofs,
+					 tess_fs_create_tmp_c(s->fs, op,
+							      dir->i_ino, mode,
+							      uid, kg,
+							      tess_now(), &a),
+					 tess_fs_create_tmp(s->fs, dir->i_ino,
+							    mode, uid, kg,
+							    tess_now(), &a));
+			tess_meta_end_concurrent(s, nofs);
+		}
+		tess_op_free(op);
+	}
 	if (err)
 		goto release;
 	inode = tess_iget(dir->i_sb, &a);
@@ -1367,11 +1509,26 @@ static const char *tess_get_link(struct dentry *d, struct inode *inode,
 	buf = kmalloc(PATH_MAX, GFP_KERNEL);
 	if (!buf)
 		return ERR_PTR(-ENOMEM);
-	n = tess_meta_begin(s, TESS_MODE_RO);
-	if (!n) {
-		n = TESS_RUN_RD(s, tess_fs_readlink(s->fs, inode->i_ino, buf,
-						    PATH_MAX - 1, &len));
-		tess_meta_end(s);
+	{
+		struct tess_op *op = tess_op_new(inode->i_ino);
+		unsigned int nofs;
+
+		if (!op) {
+			kfree(buf);
+			return ERR_PTR(-ENOMEM);
+		}
+		n = tess_meta_begin_concurrent(s, TESS_MODE_RO, &nofs);
+		if (!n) {
+			n = TESS_RUN_C(s, op, nofs,
+				       tess_fs_readlink_c(s->fs, op,
+							  inode->i_ino, buf,
+							  PATH_MAX - 1, &len),
+				       tess_fs_readlink(s->fs, inode->i_ino,
+							buf, PATH_MAX - 1,
+							&len));
+			tess_meta_end_concurrent(s, nofs);
+		}
+		tess_op_free(op);
 	}
 	if (n < 0) {
 		kfree(buf);
@@ -1479,18 +1636,38 @@ static int tess_setattr(struct mnt_idmap *idmap, struct dentry *d,
 		sa.valid |= TESS_SET_CTIME;
 		sa.ctime = tts(ia->ia_ctime);
 	}
-	err = tess_meta_begin(s, TESS_MODE_XW);
-	if (err)
-		goto out;
-	/* Shrinking: free the blocks past the new end in bounded steps
-	 * first (a crash meanwhile leaves holes inside the old size). */
-	if (shrink)
+	if (!shrink) {
+		struct tess_op *op = tess_op_new(inode->i_ino);
+		unsigned int nofs;
+
+		if (!op) {
+			err = -ENOMEM;
+			goto out;
+		}
+		err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
+		if (!err) {
+			err = TESS_RUN_C(s, op, nofs,
+					 tess_fs_setattr_c(s->fs, op,
+							   inode->i_ino, &sa,
+							   tess_now(), &a),
+					 tess_fs_setattr(s->fs, inode->i_ino,
+							 &sa, tess_now(), &a));
+			tess_meta_end_concurrent(s, nofs);
+		}
+		tess_op_free(op);
+	} else {
+		err = tess_meta_begin(s, TESS_MODE_XW);
+		if (err)
+			goto out;
+		/* Shrinking: free the blocks past the new end in bounded steps
+		 * first (a crash meanwhile leaves holes inside the old size). */
 		err = tess_trim(s, inode->i_ino,
 				DIV_ROUND_UP(ia->ia_size, s->block_size));
-	if (!err)
-		err = TESS_RUN(s, tess_fs_setattr(s->fs, inode->i_ino, &sa,
-						  tess_now(), &a));
-	tess_meta_end(s);
+		if (!err)
+			err = TESS_RUN(s, tess_fs_setattr(s->fs, inode->i_ino,
+							  &sa, tess_now(), &a));
+		tess_meta_end(s);
+	}
 	if (err)
 		goto out;
 	if (range) {
@@ -1525,12 +1702,23 @@ int tess_set_mode(struct inode *inode, struct iattr *ia)
 	struct tess_attr a;
 	int err;
 
-	err = tess_meta_begin(s, TESS_MODE_XW);
-	if (err)
-		return err;
-	err = TESS_RUN(s, tess_fs_setattr(s->fs, inode->i_ino, &sa, tess_now(),
-					  &a));
-	tess_meta_end(s);
+	{
+		struct tess_op *op = tess_op_new(inode->i_ino);
+		unsigned int nofs;
+
+		if (!op)
+			return -ENOMEM;
+		err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
+		if (!err) {
+			err = TESS_RUN_C(s, op, nofs,
+					 tess_fs_setattr_c(s->fs, op, inode->i_ino,
+							   &sa, tess_now(), &a),
+					 tess_fs_setattr(s->fs, inode->i_ino,
+							 &sa, tess_now(), &a));
+			tess_meta_end_concurrent(s, nofs);
+		}
+		tess_op_free(op);
+	}
 	if (!err)
 		tess_inode_set_attr(inode, &a);
 	return err;
@@ -1652,6 +1840,27 @@ static int tess_write_inode_live(struct tess_sb *s, struct inode *inode,
 		}
 		/* Not (reachable as) its metanode any more: here from now. */
 		cmpxchg(&TESS_I(inode)->fmeta, meta, 0);
+	}
+	if (wbc->sync_mode != WB_SYNC_ALL) {
+		struct tess_op *op = tess_op_new(inode->i_ino);
+		unsigned int nofs;
+
+		if (!op)
+			return -ENOMEM;
+		err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
+		if (!err) {
+			err = TESS_RUN_C(s, op, nofs,
+					 tess_fs_setattr_c(s->fs, op,
+							   inode->i_ino, &sa,
+							   tess_now(), &a),
+					 tess_fs_setattr(s->fs, inode->i_ino,
+							 &sa, tess_now(), &a));
+			tess_meta_end_concurrent(s, nofs);
+		}
+		tess_op_free(op);
+		if (!err)
+			inode->i_blocks = a.blocks;
+		return err;
 	}
 	err = tess_meta_begin(s, TESS_MODE_XW);
 	if (err)
@@ -2749,31 +2958,50 @@ static int tess_readdir(struct file *file, struct dir_context *ctx)
 	for (;;) {
 		u32 i, n = 0;
 
-		err = tess_meta_begin(s, TESS_MODE_RO);
-		if (err) {
-			dc_build_free(&b);
-			if (emit_done)
-				err = 0;
-			break;
-		}
-		err = TESS_RUN_RD(s, tess_fs_readdir(s->fs, dir->i_ino,
-						     fetch_pos, e,
-						     TESS_READDIR_BATCH, &n));
-		if (b.active) {
-			unsigned long cur_gen = tess_dircache_gen(dir);
+		{
+			struct tess_op *op = tess_op_new(dir->i_ino);
+			unsigned int nofs;
 
-			if (READ_ONCE(s->withdrawn) || READ_ONCE(s->expelled) ||
-			    tess_tok_mode_key(s, TESS_KEY_INOOBJ,
-					      dir->i_ino) < TESS_MODE_RO) {
+			if (!op) {
 				dc_build_free(&b);
-			} else if (!b.gen_set) {
-				b.gen = cur_gen;
-				b.gen_set = true;
-			} else if (cur_gen != b.gen) {
-				dc_build_free(&b);
+				err = emit_done ? 0 : -ENOMEM;
+				break;
 			}
+			err = tess_meta_begin_concurrent(s, TESS_MODE_RO, &nofs);
+			if (err) {
+				tess_op_free(op);
+				dc_build_free(&b);
+				if (emit_done)
+					err = 0;
+				break;
+			}
+			err = TESS_RUN_C(s, op, nofs,
+					 tess_fs_readdir_c(s->fs, op,
+							   dir->i_ino, fetch_pos,
+							   e, TESS_READDIR_BATCH,
+							   &n),
+					 tess_fs_readdir(s->fs, dir->i_ino,
+							 fetch_pos, e,
+							 TESS_READDIR_BATCH,
+							 &n));
+			if (b.active) {
+				unsigned long cur_gen = tess_dircache_gen(dir);
+
+				if (READ_ONCE(s->withdrawn) ||
+				    READ_ONCE(s->expelled) ||
+				    tess_tok_mode_key(s, TESS_KEY_INOOBJ,
+						      dir->i_ino) < TESS_MODE_RO) {
+					dc_build_free(&b);
+				} else if (!b.gen_set) {
+					b.gen = cur_gen;
+					b.gen_set = true;
+				} else if (cur_gen != b.gen) {
+					dc_build_free(&b);
+				}
+			}
+			tess_meta_end_concurrent(s, nofs);
+			tess_op_free(op);
 		}
-		tess_meta_end(s);
 		if (err) {
 			if (err == -ENOENT && b.active)
 				dc_build_install(dir, &b);
@@ -2882,12 +3110,23 @@ static int tess_fileattr_set(struct mnt_idmap *idmap, struct dentry *d,
 	if (fl)
 		return -EOPNOTSUPP;
 	sa.ctime = tts(inode_set_ctime_current(inode));
-	err = tess_meta_begin(s, TESS_MODE_XW);
-	if (err)
-		return err;
-	err = TESS_RUN(s, tess_fs_setattr(s->fs, inode->i_ino, &sa, tess_now(),
-					  &a));
-	tess_meta_end(s);
+	{
+		struct tess_op *op = tess_op_new(inode->i_ino);
+		unsigned int nofs;
+
+		if (!op)
+			return -ENOMEM;
+		err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
+		if (!err) {
+			err = TESS_RUN_C(s, op, nofs,
+					 tess_fs_setattr_c(s->fs, op, inode->i_ino,
+							   &sa, tess_now(), &a),
+					 tess_fs_setattr(s->fs, inode->i_ino,
+							 &sa, tess_now(), &a));
+			tess_meta_end_concurrent(s, nofs);
+		}
+		tess_op_free(op);
+	}
 	if (!err)
 		tess_inode_set_attr(inode, &a);
 	return err;

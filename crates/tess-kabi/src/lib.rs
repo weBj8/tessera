@@ -23,6 +23,8 @@ pub mod dir;
 pub mod fs;
 #[cfg(target_os = "none")]
 mod kernel;
+pub mod svc;
+mod sync;
 
 /// A line in the kernel log (warning level); stderr on the host.
 pub(crate) fn log(s: &str) {
@@ -34,7 +36,6 @@ pub(crate) fn log(s: &str) {
         std::eprintln!("{s}");
     }
 }
-pub mod svc;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;

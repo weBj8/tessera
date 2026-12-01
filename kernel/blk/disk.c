@@ -37,6 +37,7 @@ void tess_sb_init_temp_locks(struct tess_sb *s)
 	init_waitqueue_head(&s->rd_wq);
 	spin_lock_init(&s->open_cached_lock);
 	spin_lock_init(&s->range_ro_lock);
+	spin_lock_init(&s->toksets_lock);
 	for (i = 0; i < TESS_LOCAL_TOK_BUCKETS; i++) {
 		mutex_init(&s->tok_lock[i]);
 		atomic_long_set(&s->tok_ev[i], 0);
@@ -125,6 +126,12 @@ unsigned int tess_rd_lock(struct tess_sb *s)
 
 void tess_rd_unlock(struct tess_sb *s, unsigned int nofs)
 {
+	if (s->fs && !READ_ONCE(s->committing) && READ_ONCE(s->mounted) &&
+	    tess_fs_commit_due(s->fs))
+		queue_work(tm.wq, &s->commit_work);
+	if (s->fs && !READ_ONCE(s->alloc_running) && READ_ONCE(s->mounted) &&
+	    tess_fs_alloc_urgent(s->fs))
+		mod_delayed_work(tm.wq, &s->alloc_work, 0);
 	memalloc_nofs_restore(nofs);
 	up_read(&s->meta_rwsem);
 	if (s->percpu_locks_init)
@@ -2113,6 +2120,263 @@ int tess_drain_reads(struct tess_sb *s)
 	}
 	err = tess_drain(s);
 	return err ? err : stale;
+}
+
+struct tess_op_rd {
+	struct tess_io io;
+	struct tess_op_read *rd;
+	void *buf;
+	int err;
+	u32 bad;
+};
+
+static void op_report_io_error(struct tess_sb *s, unsigned int *nofsp)
+{
+	tess_rd_unlock(s, *nofsp);
+	tess_lock(s);
+	tess_fs_io_error(s->fs);
+	tess_check_errors(s);
+	tess_unlock(s);
+	*nofsp = tess_rd_lock(s);
+}
+
+static void op_report_missed(struct tess_sb *s, unsigned int *nofsp,
+			     u64 ino, u64 logical, u32 disk, u64 off,
+			     const struct tess_copy *alt, u32 missed)
+{
+	int i;
+
+	tess_rd_unlock(s, *nofsp);
+	tess_lock(s);
+	for (i = 0; i < 3; i++) {
+		u32 d;
+		u64 o;
+
+		if (!(missed & BIT(i)))
+			continue;
+		copy_at(disk, off, alt, i, &d, &o);
+		tess_fs_missed_data(s->fs, ino, logical, d, o);
+	}
+	tess_unlock(s);
+	*nofsp = tess_rd_lock(s);
+}
+
+static int drain_op_read_batch(struct tess_sb *s, struct tess_op *op,
+			       struct tess_op_rd *r, int cap,
+			       unsigned int *nofsp)
+{
+	unsigned int io_nofs;
+	int i, n = 0, err = 0;
+
+	while (n < cap &&
+	       tess_op_read_begin(s->fs, op, &r[n].io, &r[n].rd))
+		n++;
+	if (!n)
+		return 0;
+	tess_rd_unlock(s, *nofsp);
+	io_nofs = memalloc_nofs_save();
+	for (i = 0; i < n; i++) {
+		struct rw_arg a = { .len = r[i].io.len };
+
+		r[i].bad = 0;
+		r[i].buf = tess_buf_alloc(r[i].io.len, GFP_NOIO);
+		if (!r[i].buf) {
+			r[i].err = -ENOMEM;
+			continue;
+		}
+		a.buf = r[i].buf;
+		r[i].err = copies_io(s, r[i].io.disk, r[i].io.off, r[i].io.alt,
+				     false, rw_one, &a, &r[i].bad);
+	}
+	memalloc_nofs_restore(io_nofs);
+	*nofsp = tess_rd_lock(s);
+	for (i = 0; i < n; i++) {
+		struct tess_io *io = &r[i].io;
+		int e = r[i].err;
+
+		if (e == -ENOMEM) {
+			tess_op_read_drop(s->fs, r[i].rd);
+		} else {
+			switch (tess_op_read_end(s->fs, r[i].rd,
+						 e ? NULL : r[i].buf,
+						 e ? 0 : io->len)) {
+			case TESS_READ_STALE:
+				e = 0;
+				break;
+			case TESS_READ_INSTALLED:
+				if (!e && r[i].bad)
+					heal(s, io, r[i].buf, r[i].bad);
+				if (!e && READ_ONCE(check_copies))
+					compare_copies(s, io, r[i].buf);
+				e = 0;
+				break;
+			}
+		}
+		if (r[i].buf)
+			tess_buf_free(r[i].buf, io->len);
+		if (e && !err) {
+			pr_err("tessera: I/O %u on disk %u at %llu failed: %d\n",
+			       io->kind, io->disk, io->off, e);
+			op_report_io_error(s, nofsp);
+			err = -EIO;
+		}
+	}
+	atomic_inc(&s->rd_gen);
+	wake_up_all(&s->rd_wq);
+	return err ? err : n;
+}
+
+/*
+ * Drain I/O queued on caller-local `op` under shared `meta_rwsem` read lock
+ * (§11.2): reads, zeros, COW copies, and data writes all run unlocked without
+ * ever taking `meta_rwsem` for write.
+ */
+int tess_drain_op(struct tess_sb *s, struct tess_op *op, unsigned int *nofsp)
+{
+	struct tess_op_rd *r, one;
+	struct tess_io io;
+	int b, cap, k = 0, err = 0;
+
+	lockdep_assert_held_read(&s->meta_rwsem);
+	r = kmalloc_array(TESS_RD_BATCH, sizeof(*r), GFP_NOIO | __GFP_NOWARN);
+	cap = r ? TESS_RD_BATCH : 1;
+	for (b = 0; b < TESS_RD_ROUNDS; b++) {
+		k = drain_op_read_batch(s, op, r ? r : &one, cap, nofsp);
+		if (k <= 0)
+			break;
+	}
+	kfree(r);
+	if (k < 0) {
+		while (tess_op_pop_io(op, &io))
+			;
+		return k;
+	}
+	while (tess_op_pop_io(op, &io)) {
+		u64 owner_ino = 0, owner_logical = 0;
+		bool has_owner = tess_op_io_owner(op, &owner_ino, &owner_logical) != 0;
+		unsigned int io_nofs;
+		u32 missed = 0;
+		int e = 0;
+
+		if (err)
+			continue;
+		tess_rd_unlock(s, *nofsp);
+		io_nofs = memalloc_nofs_save();
+		switch (io.kind) {
+		case TESS_IO_WRITE: {
+			struct rw_arg a = { .buf = (void *)io.data, .len = io.len,
+					    .write = true, .cls = TESS_W_META };
+
+			e = copies_io(s, io.disk, io.off, io.alt, true, rw_one,
+				      &a, &missed);
+			break;
+		}
+		case TESS_IO_ZERO:
+			if ((io.off | io.len) & (SECTOR_SIZE - 1))
+				e = zero_unaligned(s, &io, &missed);
+			else
+				e = copies_io(s, io.disk, io.off, io.alt, true,
+					      zero_one, &io.len, &missed);
+			break;
+		case TESS_IO_FLUSH:
+			e = tess_disk_flush(s, io.disk);
+			break;
+		case TESS_IO_FLUSH_DATA:
+			e = tess_disks_flush(s);
+			break;
+		case TESS_IO_FLUSH_FILES:
+			e = tess_disks_flush_files(s);
+			break;
+		case TESS_IO_COPY: {
+			void *buf = kvmalloc(io.len, GFP_NOIO);
+
+			if (!buf) {
+				e = -ENOMEM;
+				break;
+			}
+			{
+				struct rw_arg a = { .buf = buf, .len = io.len };
+
+				e = copies_io(s, io.src_disk, io.src_off,
+					      io.src_alt, false, rw_one, &a, NULL);
+				a.write = true;
+				if (!e) {
+					e = copies_io(s, io.disk, io.off, io.alt,
+						      true, rw_one, &a, &missed);
+					if (e == -EIO && !io.alt[0].disk &&
+					    disk_state(s, io.disk) == TESS_DISK_DOWN) {
+						e = 0;
+						missed = 1;
+					}
+				}
+			}
+			kvfree(buf);
+			break;
+		}
+		default:
+			e = -EINVAL;
+		}
+		memalloc_nofs_restore(io_nofs);
+		*nofsp = tess_rd_lock(s);
+		if (!e && missed && has_owner)
+			op_report_missed(s, nofsp, owner_ino, owner_logical,
+					 io.disk, io.off, io.alt, missed);
+		if (e) {
+			pr_err("tessera: I/O %u on disk %u at %llu failed: %d\n",
+			       io.kind, io.disk, io.off, e);
+			op_report_io_error(s, nofsp);
+			err = -EIO;
+		}
+	}
+	return err;
+}
+
+int tess_disks_grow_concurrent(struct tess_sb *s, unsigned int *nofsp)
+{
+	int err;
+
+	tess_rd_unlock(s, *nofsp);
+	tess_lock(s);
+	err = tess_disks_grow(s);
+	tess_unlock(s);
+	*nofsp = tess_rd_lock(s);
+	return err;
+}
+
+int tess_commit_wait_concurrent(struct tess_sb *s, unsigned int *nofsp)
+{
+	int err;
+
+	tess_rd_unlock(s, *nofsp);
+	tess_lock(s);
+	err = tess_commit_wait(s);
+	tess_unlock(s);
+	*nofsp = tess_rd_lock(s);
+	return err;
+}
+
+int tess_data_drain_concurrent(struct tess_sb *s, unsigned int *nofsp)
+{
+	int err;
+
+	tess_rd_unlock(s, *nofsp);
+	tess_lock(s);
+	err = tess_data_drain(s);
+	tess_unlock(s);
+	*nofsp = tess_rd_lock(s);
+	return err;
+}
+
+int tess_alloc_sync_concurrent(struct tess_sb *s, unsigned int *nofsp)
+{
+	int err;
+
+	tess_rd_unlock(s, *nofsp);
+	tess_lock(s);
+	err = tess_alloc_sync_locked(s);
+	tess_unlock(s);
+	*nofsp = tess_rd_lock(s);
+	return err;
 }
 
 /* Read both label copies of member `i` of `d` and check them. */

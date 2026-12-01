@@ -378,6 +378,13 @@
 #define TESS_RO_MISS 8
 
 /**
+ * Concurrent `&Fs` operation cannot run right now (geometry reload, degraded
+ * disk missed-update tracking, or replicated write-intent needed): fall back
+ * to the exclusive mount-lock path once (§11.2).
+ */
+#define TESS_NEED_EXCL 9
+
+/**
  * Number of independent local token cache buckets per mount (§11.2).
  */
 #define TESS_LOCAL_TOK_BUCKETS 64
@@ -705,6 +712,16 @@ struct tess_metrics;
  * Opaque per-module transport state.
  */
 struct tess_node;
+
+/**
+ * Opaque caller-local operation context for concurrent `&Fs` execution (§11.2).
+ */
+struct tess_op;
+
+/**
+ * Opaque handle for an in-flight lockless read started by [`tess_op_read_begin`].
+ */
+struct tess_op_read;
 
 /**
  * Opaque per-connection incoming parser/MAC handle (owned by `conn_rx`).
@@ -4509,6 +4526,406 @@ int32_t tess_fs_map_read_ro(const struct tess_fs *f,
                             uint64_t logical,
                             struct tess_loc *out);
 
+/**
+ * Allocate a caller-local operation context for concurrent `&Fs` calls (§11.2).
+ * `seed` spreads concurrent allocations across regions (e.g. target dir/inode).
+ */
+struct tess_op *tess_op_new(uint64_t seed);
+
+/**
+ * Free a [`tess_op`] allocated by [`tess_op_new`].
+ *
+ * # Safety
+ * `op` must be NULL or a live pointer returned by [`tess_op_new`].
+ */
+void tess_op_free(struct tess_op *op);
+
+/**
+ * Pop the next I/O request queued on `op`. Returns 1 if an I/O was written to
+ * `*out`, or 0 when `op`'s queue is empty.
+ *
+ * # Safety
+ * `op` must be live; `out` writable.
+ */
+uint8_t tess_op_pop_io(struct tess_op *op, struct tess_io *out);
+
+/**
+ * File block `(ino, logical)` owning the last popped I/O on `op`, if any.
+ * Returns 1 if set, 0 otherwise.
+ *
+ * # Safety
+ * `op` must be live; `ino` and `logical` writable.
+ */
+uint8_t tess_op_io_owner(struct tess_op *op, uint64_t *ino, uint64_t *logical);
+
+/**
+ * Take the metadata token `(key_type, ino, want)` that `op` stopped on.
+ * Returns 1 if a token was waiting, 0 otherwise.
+ *
+ * # Safety
+ * `op` must be live; output pointers writable.
+ */
+uint8_t tess_op_want_tok(struct tess_op *op, uint32_t *key_type, uint64_t *ino, uint32_t *want);
+
+/**
+ * Begin an unlocked read from the head of `op`'s I/O queue under shared
+ * `meta_rwsem` read lock (§8.1, §11.2). Returns 1 if a read was taken and
+ * `*rd_out` set, or 0 when the next queued item is not a read (or queue empty).
+ *
+ * # Safety
+ * `f` must be live under shared read lock; `op` live; `out` and `rd_out` writable.
+ */
+uint8_t tess_op_read_begin(const struct tess_fs *f,
+                           struct tess_op *op,
+                           struct tess_io *out,
+                           struct tess_op_read **rd_out);
+
+/**
+ * Abort an in-flight read returned by [`tess_op_read_begin`] and free `rd`.
+ *
+ * # Safety
+ * `f` must be live under shared read lock; `rd` must come from [`tess_op_read_begin`].
+ */
+void tess_op_read_drop(const struct tess_fs *f, struct tess_op_read *rd);
+
+/**
+ * Complete an in-flight read returned by [`tess_op_read_begin`] and free `rd`.
+ * Returns [`TESS_READ_INSTALLED`], [`TESS_READ_STALE`], or [`TESS_READ_FAILED`].
+ *
+ * # Safety
+ * `f` must be live under shared read lock; `rd` from [`tess_op_read_begin`];
+ * `data` null or readable for `len` bytes.
+ */
+int32_t tess_op_read_end(const struct tess_fs *f,
+                         struct tess_op_read *rd,
+                         const uint8_t *data,
+                         size_t len);
+
+/**
+ * Concurrent `&Fs` `getattr` (§11.2).
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live; `out` writable.
+ */
+int32_t tess_fs_getattr_c(const struct tess_fs *f,
+                          struct tess_op *op,
+                          uint64_t ino,
+                          struct tess_attr *out);
+
+/**
+ * Concurrent `&Fs` `lookup` (§11.2).
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live; `name` readable for `len`; `out` writable.
+ */
+int32_t tess_fs_lookup_c(const struct tess_fs *f,
+                         struct tess_op *op,
+                         uint64_t dir,
+                         const uint8_t *name,
+                         size_t len,
+                         struct tess_attr *out);
+
+/**
+ * Concurrent `&Fs` `lookup_ino` (§11.2).
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live; `name` readable for `len`; `out` writable.
+ */
+int32_t tess_fs_lookup_ino_c(const struct tess_fs *f,
+                             struct tess_op *op,
+                             uint64_t dir,
+                             const uint8_t *name,
+                             size_t len,
+                             uint64_t *out);
+
+/**
+ * Concurrent `&Fs` `readdir` (§11.2).
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live; `out` writable for `cap`; `n` writable.
+ */
+int32_t tess_fs_readdir_c(const struct tess_fs *f,
+                          struct tess_op *op,
+                          uint64_t dir,
+                          uint64_t pos,
+                          struct tess_dirent *out,
+                          uint32_t cap,
+                          uint32_t *n);
+
+/**
+ * Concurrent `&Fs` `parent` (§11.2).
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live; `out` writable.
+ */
+int32_t tess_fs_parent_c(const struct tess_fs *f, struct tess_op *op, uint64_t dir, uint64_t *out);
+
+/**
+ * Concurrent `&Fs` `read_inline` (§11.2).
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live; `buf` writable for `cap`; outputs writable.
+ */
+int32_t tess_fs_read_inline_c(const struct tess_fs *f,
+                              struct tess_op *op,
+                              uint64_t ino,
+                              uint8_t *buf,
+                              size_t cap,
+                              size_t *out_len,
+                              uint8_t *is_inline);
+
+/**
+ * Concurrent `&Fs` `write_inline` (§11.2).
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live; `data` readable for `len`; `did_inline` writable.
+ */
+int32_t tess_fs_write_inline_c(const struct tess_fs *f,
+                               struct tess_op *op,
+                               uint64_t ino,
+                               uint64_t off,
+                               const uint8_t *data,
+                               size_t len,
+                               uint64_t new_size,
+                               struct tess_ts mtime,
+                               struct tess_ts ctime,
+                               struct tess_ts now,
+                               uint8_t *did_inline);
+
+/**
+ * Concurrent `&Fs` `create` (§11.2).
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live; `name` readable for `len`; `out` writable.
+ */
+int32_t tess_fs_create_c(const struct tess_fs *f,
+                         struct tess_op *op,
+                         uint64_t dir,
+                         const uint8_t *name,
+                         size_t len,
+                         uint32_t mode,
+                         uint32_t uid,
+                         uint32_t gid,
+                         uint64_t rdev,
+                         uint32_t for_node,
+                         struct tess_ts now,
+                         struct tess_attr *out);
+
+/**
+ * Concurrent `&Fs` `create_tmp` (§11.2).
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live; `out` writable.
+ */
+int32_t tess_fs_create_tmp_c(const struct tess_fs *f,
+                             struct tess_op *op,
+                             uint64_t dir,
+                             uint32_t mode,
+                             uint32_t uid,
+                             uint32_t gid,
+                             struct tess_ts now,
+                             struct tess_attr *out);
+
+/**
+ * Concurrent `&Fs` `unlink` (§11.2).
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live; `name` readable for `len`; `out` writable.
+ */
+int32_t tess_fs_unlink_c(const struct tess_fs *f,
+                         struct tess_op *op,
+                         uint64_t dir,
+                         const uint8_t *name,
+                         size_t len,
+                         bool rmdir,
+                         struct tess_ts now,
+                         struct tess_attr *out);
+
+/**
+ * Concurrent `&Fs` `rename` (§11.2).
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live; names readable; `victim` writable.
+ */
+int32_t tess_fs_rename_c(const struct tess_fs *f,
+                         struct tess_op *op,
+                         uint64_t sdir,
+                         const uint8_t *sname,
+                         size_t slen,
+                         uint64_t ddir,
+                         const uint8_t *dname,
+                         size_t dlen,
+                         uint32_t flags,
+                         struct tess_ts now,
+                         struct tess_attr *victim);
+
+/**
+ * Concurrent `&Fs` `link` (§11.2).
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live; `name` readable for `len`; `out` writable.
+ */
+int32_t tess_fs_link_c(const struct tess_fs *f,
+                       struct tess_op *op,
+                       uint64_t ino,
+                       uint64_t dir,
+                       const uint8_t *name,
+                       size_t len,
+                       struct tess_ts now,
+                       struct tess_attr *out);
+
+/**
+ * Concurrent `&Fs` `symlink` (§11.2).
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live; `name`/`target` readable; `out` writable.
+ */
+int32_t tess_fs_symlink_c(const struct tess_fs *f,
+                          struct tess_op *op,
+                          uint64_t dir,
+                          const uint8_t *name,
+                          size_t len,
+                          const uint8_t *target,
+                          size_t tlen,
+                          uint32_t uid,
+                          uint32_t gid,
+                          uint32_t for_node,
+                          struct tess_ts now,
+                          struct tess_attr *out);
+
+/**
+ * Concurrent `&Fs` `readlink` (§11.2).
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live; `buf` writable for `cap`; `out_len` writable.
+ */
+int32_t tess_fs_readlink_c(const struct tess_fs *f,
+                           struct tess_op *op,
+                           uint64_t ino,
+                           uint8_t *buf,
+                           size_t cap,
+                           size_t *out_len);
+
+/**
+ * Concurrent `&Fs` `free_inode` (§11.2).
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live.
+ */
+int32_t tess_fs_free_inode_c(const struct tess_fs *f, struct tess_op *op, uint64_t ino);
+
+/**
+ * Concurrent `&Fs` `setattr` (§11.2).
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live; `s` readable; `out` writable.
+ */
+int32_t tess_fs_setattr_c(const struct tess_fs *f,
+                          struct tess_op *op,
+                          uint64_t ino,
+                          const struct tess_setattr *s,
+                          struct tess_ts now,
+                          struct tess_attr *out);
+
+/**
+ * Concurrent `&Fs` `map_bytes` (§11.2). Returns [`TESS_NEED_EXCL`] if an
+ * in-place overwrite of a replicated block requires journaling a write intent.
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live; `loc` and `fresh` writable.
+ */
+int32_t tess_fs_map_bytes_c(const struct tess_fs *f,
+                            struct tess_op *op,
+                            uint64_t ino,
+                            uint64_t logical,
+                            uint32_t need_bytes,
+                            uint32_t create,
+                            struct tess_loc *loc,
+                            uint8_t *fresh);
+
+/**
+ * Concurrent `&Fs` `map_range` (§11.2). Returns [`TESS_NEED_EXCL`] if any
+ * overwritten replicated block requires journaling a write intent.
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live; `loc` and `unwritten` writable for `n`.
+ */
+int32_t tess_fs_map_range_c(const struct tess_fs *f,
+                            struct tess_op *op,
+                            uint64_t ino,
+                            uint64_t first,
+                            uint32_t n,
+                            struct tess_loc *loc,
+                            bool *unwritten);
+
+/**
+ * Concurrent `&Fs` `written` (§11.2).
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live.
+ */
+int32_t tess_fs_written_c(const struct tess_fs *f,
+                          struct tess_op *op,
+                          uint64_t ino,
+                          uint64_t logical);
+
+/**
+ * Concurrent `&Fs` `written_range` (§11.2).
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live.
+ */
+int32_t tess_fs_written_range_c(const struct tess_fs *f,
+                                struct tess_op *op,
+                                uint64_t ino,
+                                uint64_t first,
+                                uint32_t n);
+
+/**
+ * Concurrent `&Fs` `getxattr` (§11.2).
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live; `name` readable; `buf`/`len` writable.
+ */
+int32_t tess_fs_getxattr_c(const struct tess_fs *f,
+                           struct tess_op *op,
+                           uint64_t ino,
+                           const uint8_t *name,
+                           size_t nlen,
+                           uint8_t *buf,
+                           size_t cap,
+                           size_t *len);
+
+/**
+ * Concurrent `&Fs` `listxattr` (§11.2).
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live; `buf`/`len` writable.
+ */
+int32_t tess_fs_listxattr_c(const struct tess_fs *f,
+                            struct tess_op *op,
+                            uint64_t ino,
+                            uint8_t *buf,
+                            size_t cap,
+                            size_t *len);
+
+/**
+ * Concurrent `&Fs` `setxattr` (§11.2).
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live; `name`/`value` readable.
+ */
+int32_t tess_fs_setxattr_c(const struct tess_fs *f,
+                           struct tess_op *op,
+                           uint64_t ino,
+                           const uint8_t *name,
+                           size_t nlen,
+                           const uint8_t *value,
+                           size_t vlen,
+                           bool has_value,
+                           uint32_t flags,
+                           struct tess_ts now);
+
 #if defined(TESS_KERNEL)
 /**
  * `kmalloc(size, GFP_NOFS)` with at least `align` alignment, or NULL.
@@ -5052,5 +5469,45 @@ int32_t tess_nsd_decode_fast_reply(uint16_t op,
                                    size_t body_len,
                                    uint32_t bulk_len,
                                    uint64_t *size_out);
+
+#if defined(TESS_KERNEL)
+extern void *tess_kmutex_alloc(uint32_t class_id);
+#endif
+
+#if defined(TESS_KERNEL)
+extern void tess_kmutex_free(void *m);
+#endif
+
+#if defined(TESS_KERNEL)
+extern void tess_kmutex_lock_nested(void *m, uint32_t subclass);
+#endif
+
+#if defined(TESS_KERNEL)
+extern void tess_kmutex_unlock(void *m);
+#endif
+
+#if defined(TESS_KERNEL)
+extern void *tess_krwsem_alloc(uint32_t class_id);
+#endif
+
+#if defined(TESS_KERNEL)
+extern void tess_krwsem_free(void *r);
+#endif
+
+#if defined(TESS_KERNEL)
+extern void tess_krwsem_rd_lock(void *r);
+#endif
+
+#if defined(TESS_KERNEL)
+extern void tess_krwsem_rd_unlock(void *r);
+#endif
+
+#if defined(TESS_KERNEL)
+extern void tess_krwsem_wr_lock(void *r);
+#endif
+
+#if defined(TESS_KERNEL)
+extern void tess_krwsem_wr_unlock(void *r);
+#endif
 
 #endif  /* TESS_KABI_H */
