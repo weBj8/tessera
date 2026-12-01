@@ -434,7 +434,7 @@ static int verify_read_data_csum(struct inode *inode, const struct tess_loc *l,
 	tess_op_free(op);
 	if (err || !has)
 		return 0;
-	got = tess_crc32c(dst, io_len);
+	got = tess_crc_castagnoli(dst, io_len);
 	if (likely(got == want))
 		return 0;
 	pr_warn_ratelimited("tessera: data csum mismatch on ino %llu blk %llu (got 0x%08x want 0x%08x), trying other replicas\n",
@@ -447,7 +447,7 @@ static int verify_read_data_csum(struct inode *inode, const struct tess_loc *l,
 		if (!d)
 			continue;
 		if (!tess_disk_rw(s, d, o, dst, io_len, false) &&
-		    tess_crc32c(dst, io_len) == want)
+		    tess_crc_castagnoli(dst, io_len) == want)
 			return 0;
 	}
 	return -EIO;
@@ -760,7 +760,7 @@ static int write_batch(struct inode *inode, struct folio **f, int n, void *buf)
 		data = va ?: buf;
 		if (whole && unwritten) {
 			if (s->data_csum && io_len == bs) {
-				csum = tess_crc32c(data, io_len);
+				csum = tess_crc_castagnoli(data, io_len);
 				has_csum = true;
 			}
 			err = tess_loc_write_unwritten(s, &l, data, io_len);
@@ -1156,7 +1156,7 @@ static void tess_wb_work_fn(struct work_struct *w)
 				if (s->data_csum && g->unwritten[ww->idx + j] &&
 				    len - blk_start == s->block_size)
 					g->csum[ww->idx + j] =
-						tess_crc32c((const u8 *)(va ?: rbuf) + blk_start,
+						tess_crc_castagnoli((const u8 *)(va ?: rbuf) + blk_start,
 							    s->block_size);
 			}
 			if (all_unw && !g->meta) {
@@ -5050,7 +5050,7 @@ static int scrub_item(struct tess_sb *s, const struct tess_replica_item *it,
 			bad_crc[i] = tess_block_bad_crc(b, len);
 			ver[i] = tess_block_version(b, len);
 		} else if (it->has_csum) {
-			bad_crc[i] = tess_crc32c(b, len) != it->csum;
+			bad_crc[i] = tess_crc_castagnoli(b, len) != it->csum;
 		}
 		if (r < 0) {
 			r = i;

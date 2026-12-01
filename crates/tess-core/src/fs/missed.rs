@@ -10,7 +10,7 @@
 //! low 32) make an entry current while its `rgen` is at least the disk's
 //! completed generation; a completed repair retires every older entry.
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use tess_format::addr::BlockPtr;
@@ -57,7 +57,7 @@ pub struct MissState {
     /// acquired the global barrier in XW (§9.6, §12.8, §18.2).
     pub barrier_xw_ops: u64,
     /// This slot's forwarded `DirOp` idempotency ring (§9.8).
-    pub dedup_ring: VecDeque<DirDedupEntry>,
+    pub dedup_ring: Vec<DirDedupEntry>,
     /// O(1) lookup index for `dedup_ring` by `(req_node, req_inc, req_seq)`.
     pub dedup_index: BTreeMap<(u32, u32, u64), DirDedupEntry>,
     /// Cached block pointer for this slot's `DirDedup` block (`log + MISSED_BLOCKS`).
@@ -538,10 +538,8 @@ impl<L: crate::sync::LockBackend> Fs<L> {
         let log_bytes = self.jnl.as_ref().map(|j| j.bytes());
         let cached_block = self.miss.dedup_block;
         let loaded = self.miss.dedup_loaded;
-        let mut ring = VecDeque::with_capacity(self.miss.dedup_ring.len() + 1);
-        for e in &self.miss.dedup_ring {
-            ring.push_back(*e);
-        }
+        let mut ring = Vec::with_capacity(self.miss.dedup_ring.len() + 1);
+        ring.extend_from_slice(&self.miss.dedup_ring);
         let index = self.miss.dedup_index.clone();
 
         let (blk, exp, new_ring, new_index) = self.run(|c| {
@@ -582,7 +580,7 @@ impl<L: crate::sync::LockBackend> Fs<L> {
                 idx.clear();
                 decode_table::<DirDedupEntry>(c.block(&p, &exp)?, &mut |_, e| {
                     idx.insert((e.req_node, e.req_inc, e.req_seq), e);
-                    r.push_back(e);
+                    r.push(e);
                     Ok(())
                 })?;
             }
@@ -594,11 +592,10 @@ impl<L: crate::sync::LockBackend> Fs<L> {
             {
                 r.remove(pos);
             }
-            r.push_back(entry);
+            r.push(entry);
             while r.len() > DIR_DEDUP_CAP {
-                if let Some(old) = r.pop_front() {
-                    idx.remove(&(old.req_node, old.req_inc, old.req_seq));
-                }
+                let old = r.remove(0);
+                idx.remove(&(old.req_node, old.req_inc, old.req_seq));
             }
             c.block_mut(&p, &exp, |pl| {
                 encode_table(pl, r.iter())?;

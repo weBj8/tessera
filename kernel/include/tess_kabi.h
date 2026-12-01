@@ -2197,14 +2197,6 @@ uint64_t tess_fs_sys_block_size(const struct tess_fs *f);
 uint8_t tess_fs_has_data_csum(const struct tess_fs *f);
 
 /**
- * Compute CRC32C over `buf[..len]` (§7.6).
- *
- * # Safety
- * `buf` must be readable for `len` bytes when `len > 0`.
- */
-uint32_t tess_crc32c(const uint8_t *buf, size_t len);
-
-/**
  * Largest file size of the mounted file system (`s_maxbytes`).
  *
  * # Safety

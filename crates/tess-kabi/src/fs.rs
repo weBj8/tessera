@@ -1977,20 +1977,6 @@ pub unsafe extern "C" fn tess_fs_has_data_csum(f: *const tess_fs) -> u8 {
     )
 }
 
-/// Compute CRC32C over `buf[..len]` (§7.6).
-///
-/// # Safety
-/// `buf` must be readable for `len` bytes when `len > 0`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_crc32c(buf: *const u8, len: usize) -> u32 {
-    if buf.is_null() || len == 0 {
-        return 0;
-    }
-    // SAFETY: caller contract.
-    let s = unsafe { core::slice::from_raw_parts(buf, len) };
-    tess_format::crc::crc32c(s)
-}
-
 /// Largest file size of the mounted file system (`s_maxbytes`).
 ///
 /// # Safety
