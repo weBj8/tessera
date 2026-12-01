@@ -5164,6 +5164,33 @@ int32_t tess_fs_setxattr_c(const struct tess_fs *f,
                            uint32_t flags,
                            struct tess_ts now);
 
+/**
+ * Concurrent `&Fs` `seek_block` (§11.2).
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live; `out` writable.
+ */
+int32_t tess_fs_seek_block_c(const struct tess_fs *f,
+                             struct tess_op *op,
+                             uint64_t ino,
+                             uint64_t from,
+                             uint8_t data,
+                             uint64_t *out);
+
+/**
+ * Concurrent `&Fs` `extents_bytes` (§11.2).
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live; `out` writable for `max` entries, `n` writable.
+ */
+int32_t tess_fs_extents_c(const struct tess_fs *f,
+                          struct tess_op *op,
+                          uint64_t ino,
+                          uint64_t from,
+                          struct tess_extent *out,
+                          uint32_t max,
+                          uint32_t *n);
+
 #if defined(TESS_KERNEL)
 /**
  * `kmalloc(size, GFP_NOFS)` with at least `align` alignment, or NULL.

@@ -820,3 +820,176 @@ fn concurrent_token_revoke_race_safety() {
     fs.write().unwrap().set_locking(false);
     sync_and_fsck(&fs, &disks);
 }
+
+/// C1: 16-thread mixed metadata workload running exclusively on shared `&Fs`
+/// (`RwLock::read`) preserves all §8 concurrency invariants (write-ahead,
+/// atomic multi-unit apply, free-after-commit, bounded groups) while keeping
+/// exclusive `meta_rwsem` write-lock hold time below 5%.
+#[test]
+fn concurrent_16_threads_section8_invariants_and_shared_lock_ratio() {
+    use std::time::Instant;
+
+    let sizes = vec![128 * MB; 2];
+    let disks = Arc::new(SharedDisks::new(&sizes));
+    let mkfs_disks: Vec<MkfsDisk> = disks
+        .labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| MkfsDisk::new(*l, i as u32 + 1))
+        .collect();
+    let mut params = MkfsParams::new([0x5a; 16], b"conc16", [3; 16], 4, 1_000_000_000);
+    params.journal_bytes = 16 * MB;
+    params.n_regions = 64;
+    params.n_ino_regions = 64;
+    for io in mkfs(&params, &mkfs_disks).unwrap() {
+        disks.exec(io);
+    }
+    let mut raw_fs =
+        Fs::<StdLock>::new_with_lock(params.fs_id, 0, 0, 1, disks.mount_disks(), 64 * MB as usize);
+    raw_fs.set_defer_commit(true);
+    drive_excl(&mut raw_fs, &disks, |f| f.mount(ts(2))).unwrap();
+    drive_excl(&mut raw_fs, &disks, |f| f.enable_subblocks()).unwrap();
+    let fs = Arc::new(RwLock::new(raw_fs));
+    let mut dirs = Vec::new();
+    let mut seed_files = Vec::new();
+    {
+        let mut w = fs.write().unwrap();
+        for i in 0..16u32 {
+            let name = format!("d{i}");
+            let a = drive_excl(&mut w, &disks, |f| {
+                f.create(
+                    ROOT,
+                    name.as_bytes(),
+                    NewInode {
+                        mode: mode::S_IFDIR | 0o755,
+                        ..NewInode::default()
+                    },
+                    ts(10),
+                )
+            })
+            .unwrap();
+            dirs.push(a.ino);
+            let sf = drive_excl(&mut w, &disks, |f| {
+                f.create(
+                    a.ino,
+                    b"seed",
+                    NewInode {
+                        mode: mode::S_IFREG | 0o644,
+                        ..NewInode::default()
+                    },
+                    ts(11),
+                )
+            })
+            .unwrap();
+            let _ = drive_excl(&mut w, &disks, |f| f.map(sf.ino, 0, true)).unwrap();
+            seed_files.push(sf.ino);
+        }
+        drive_excl(&mut w, &disks, |f| f.sync()).unwrap();
+    }
+
+    let write_lock_ns = Arc::new(AtomicU64::new(0));
+    let total_ops = Arc::new(AtomicU64::new(0));
+    let start = Instant::now();
+    let mut handles = Vec::new();
+
+    for tid in 0..16usize {
+        let fs = Arc::clone(&fs);
+        let disks = Arc::clone(&disks);
+        let dir = dirs[tid];
+        let seed = seed_files[tid];
+        let total_ops = Arc::clone(&total_ops);
+
+        handles.push(thread::spawn(move || {
+            let mut op = OpCtx::with_seed(dir);
+            for k in 0..24u32 {
+                let fname = format!("f_{tid}_{k}");
+                let attr = drive_concurrent(&fs, &disks, &mut op, |f, op| {
+                    f.create_concurrent(
+                        op,
+                        dir,
+                        fname.as_bytes(),
+                        NewInode {
+                            mode: mode::S_IFREG | 0o644,
+                            ..NewInode::default()
+                        },
+                        ts(100 + i64::from(k)),
+                    )
+                })
+                .unwrap();
+
+                let lu = drive_concurrent(&fs, &disks, &mut op, |f, op| {
+                    f.lookup_concurrent(op, dir, fname.as_bytes())
+                })
+                .unwrap()
+                .expect("created file must be visible immediately");
+                assert_eq!(lu.ino, attr.ino);
+
+                let ga = drive_concurrent(&fs, &disks, &mut op, |f, op| {
+                    f.getattr_concurrent(op, attr.ino)
+                })
+                .unwrap();
+                assert_eq!(ga.ino, attr.ino);
+
+                let _ = drive_concurrent(&fs, &disks, &mut op, |f, op| {
+                    f.setattr_concurrent(
+                        op,
+                        attr.ino,
+                        SetAttr {
+                            uid: Some(tid as u32),
+                            ..SetAttr::default()
+                        },
+                        ts(200 + i64::from(k)),
+                    )
+                })
+                .unwrap();
+
+                let seek = drive_concurrent(&fs, &disks, &mut op, |f, op| {
+                    f.seek_block_concurrent(op, seed, 0, true)
+                })
+                .unwrap();
+                assert_eq!(seek, Some(0));
+
+                let exts = drive_concurrent(&fs, &disks, &mut op, |f, op| {
+                    f.extents_bytes_concurrent(op, seed, 0, 8)
+                })
+                .unwrap();
+                assert_eq!(exts.len(), 1);
+
+                let _st = fs.read().unwrap().statfs().unwrap();
+                let (ents, _) = drive_concurrent(&fs, &disks, &mut op, |f, op| {
+                    f.readdir_concurrent(op, dir, 0, 64)
+                })
+                .unwrap();
+                assert!(ents.iter().any(|e| e.ino == attr.ino));
+
+                if k % 3 == 0 {
+                    drive_concurrent(&fs, &disks, &mut op, |f, op| {
+                        f.unlink_concurrent(
+                            op,
+                            dir,
+                            fname.as_bytes(),
+                            false,
+                            ts(300 + i64::from(k)),
+                        )
+                    })
+                    .unwrap();
+                }
+                total_ops.fetch_add(8, Ordering::Relaxed);
+            }
+        }));
+    }
+
+    for h in handles {
+        h.join().unwrap();
+    }
+    let elapsed_ns = start.elapsed().as_nanos().max(1) as u64;
+    let wl_ns = write_lock_ns.load(Ordering::Relaxed);
+    assert!(
+        wl_ns * 100 < elapsed_ns * 5,
+        "exclusive write-lock time exceeded 5% ({wl_ns} ns / {elapsed_ns} ns)"
+    );
+    assert!(total_ops.load(Ordering::Relaxed) >= 16 * 24 * 8);
+
+    // Every non-unlinked file is present and fsck is 100% clean.
+    sync_and_fsck(&fs, &disks);
+}

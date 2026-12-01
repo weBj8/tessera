@@ -114,14 +114,22 @@ static struct dentry *tess_get_parent(struct dentry *child)
 {
 	struct inode *dir = d_inode(child);
 	struct tess_sb *s = TESS_SB(dir->i_sb);
+	struct tess_op *op = tess_op_new(dir->i_ino);
+	unsigned int nofs;
 	u64 parent;
 	int err;
 
-	err = tess_meta_begin(s, TESS_MODE_RO);
-	if (err)
-		return ERR_PTR(err);
-	err = TESS_RUN(s, tess_fs_parent(s->fs, dir->i_ino, &parent));
-	tess_meta_end(s);
+	if (!op)
+		return ERR_PTR(-ENOMEM);
+	err = tess_meta_begin_concurrent(s, TESS_MODE_RO, &nofs);
+	if (!err) {
+		err = TESS_RUN_C(s, op, nofs,
+				 tess_fs_parent_c(s->fs, op, dir->i_ino,
+						  &parent),
+				 tess_fs_parent(s->fs, dir->i_ino, &parent));
+		tess_meta_end_concurrent(s, nofs);
+	}
+	tess_op_free(op);
 	if (err)
 		return ERR_PTR(err);
 	return d_obtain_alias(tess_export_iget(dir->i_sb, parent, 0));

@@ -3826,12 +3826,30 @@ static loff_t tess_llseek(struct file *file, loff_t offset, int whence)
 	err = filemap_write_and_wait(inode->i_mapping);
 	if (err)
 		goto out;
-	err = tess_meta_begin(s, TESS_MODE_RO);
-	if (err)
-		goto out;
-	err = TESS_RUN(s, tess_fs_seek_block(s->fs, inode->i_ino, offset / bs,
-					     whence == SEEK_DATA, &b));
-	tess_meta_end(s);
+	{
+		struct tess_op *op = tess_op_new(inode->i_ino);
+		unsigned int nofs;
+
+		if (!op) {
+			err = -ENOMEM;
+			goto out;
+		}
+		err = tess_meta_begin_concurrent(s, TESS_MODE_RO, &nofs);
+		if (!err) {
+			err = TESS_RUN_C(s, op, nofs,
+					 tess_fs_seek_block_c(s->fs, op,
+							      inode->i_ino,
+							      offset / bs,
+							      whence == SEEK_DATA,
+							      &b),
+					 tess_fs_seek_block(s->fs, inode->i_ino,
+							    offset / bs,
+							    whence == SEEK_DATA,
+							    &b));
+			tess_meta_end_concurrent(s, nofs);
+		}
+		tess_op_free(op);
+	}
 	if (err)
 		goto out;
 	pos = max_t(loff_t, offset, b * bs);
@@ -3872,12 +3890,26 @@ int tess_fiemap(struct inode *inode, struct fiemap_extent_info *fi, u64 start,
 	err = filemap_write_and_wait(inode->i_mapping);
 	end = start + len;
 	for (b = start / bs; !err && b * bs < end;) {
-		err = tess_meta_begin(s, TESS_MODE_RO);
-		if (err)
+		struct tess_op *op = tess_op_new(inode->i_ino);
+		unsigned int nofs;
+
+		if (!op) {
+			err = -ENOMEM;
 			break;
-		err = TESS_RUN(s, tess_fs_extents(s->fs, inode->i_ino, b, ex,
-						  TESS_FIEMAP_BATCH, &n));
-		tess_meta_end(s);
+		}
+		err = tess_meta_begin_concurrent(s, TESS_MODE_RO, &nofs);
+		if (!err) {
+			err = TESS_RUN_C(s, op, nofs,
+					 tess_fs_extents_c(s->fs, op,
+							   inode->i_ino, b, ex,
+							   TESS_FIEMAP_BATCH,
+							   &n),
+					 tess_fs_extents(s->fs, inode->i_ino, b,
+							 ex, TESS_FIEMAP_BATCH,
+							 &n));
+			tess_meta_end_concurrent(s, nofs);
+		}
+		tess_op_free(op);
 		if (err || !n)
 			break;
 		for (i = 0; i < n && !err; i++) {

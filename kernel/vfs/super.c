@@ -360,13 +360,15 @@ static int tess_statfs(struct dentry *d, struct kstatfs *buf)
 	struct tess_statfs st;
 	int err;
 
+	unsigned int nofs;
+
 	/* Inodes unlinked so far count as free (tess_reap waits for a
 	 * pause in the unlinks), as XFS's statfs flushes its inode GC,
 	 * bounded so statfs/fstatfs never stalls behind a bulk rm -rf. */
 	tess_reap_flush_statfs(s);
-	tess_lock(s);
+	nofs = tess_rd_lock(s);
 	err = tess_fs_statfs(s->fs, &st);
-	tess_unlock(s);
+	tess_rd_unlock(s, nofs);
 	if (err)
 		return err;
 	buf->f_type = TESSERA_MAGIC;

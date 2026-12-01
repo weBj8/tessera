@@ -6433,26 +6433,47 @@ impl<L: LockBackend> Fs<L> {
     /// bounds them by the file size).
     pub fn seek_block(&mut self, ino: u64, from: u64, data: bool) -> Result<Option<u64>, FsError> {
         self.ready()?;
-        self.run(|c| {
-            let d = c.inode(ino)?;
-            if d.flags & inode::iflags::INLINE_DATA != 0 && d.mode & mode::S_IFMT == mode::S_IFREG {
-                return if data {
-                    Ok((from == 0 && d.size > 0).then_some(0))
-                } else {
-                    Ok(Some(if from == 0 && d.size > 0 { 1 } else { from }))
-                };
-            }
-            if data {
-                return Ok(c.next_mapped(ino, from)?.map(|(b, ..)| b));
-            }
-            let mut b = from;
-            loop {
-                match c.next_mapped(ino, b)? {
-                    Some((m, ..)) if m == b => b += 1,
-                    _ => return Ok(Some(b)),
-                }
-            }
+        self.run(|c| Self::seek_block_inner(c, ino, from, data))
+    }
+
+    /// Concurrent [`Fs::seek_block`] running on `&self` with caller-local `op`.
+    pub fn seek_block_concurrent(
+        &self,
+        op: &mut OpCtx,
+        ino: u64,
+        from: u64,
+        data: bool,
+    ) -> Result<Option<u64>, FsError> {
+        self.ready()?;
+        self.run_concurrent(op, false, false, |c| {
+            Self::seek_block_inner(c, ino, from, data)
         })
+    }
+
+    fn seek_block_inner(
+        c: &mut Ctx<'_, L>,
+        ino: u64,
+        from: u64,
+        data: bool,
+    ) -> Result<Option<u64>, FsError> {
+        let d = c.inode(ino)?;
+        if d.flags & inode::iflags::INLINE_DATA != 0 && d.mode & mode::S_IFMT == mode::S_IFREG {
+            return if data {
+                Ok((from == 0 && d.size > 0).then_some(0))
+            } else {
+                Ok(Some(if from == 0 && d.size > 0 { 1 } else { from }))
+            };
+        }
+        if data {
+            return Ok(c.next_mapped(ino, from)?.map(|(b, ..)| b));
+        }
+        let mut b = from;
+        loop {
+            match c.next_mapped(ino, b)? {
+                Some((m, ..)) if m == b => b += 1,
+                _ => return Ok(Some(b)),
+            }
+        }
     }
 
     /// Mapped extents of a regular file from logical block `from`, merged
@@ -6509,41 +6530,65 @@ impl<L: LockBackend> Fs<L> {
         if max == 0 {
             return Ok(Vec::new());
         }
-        self.run(|c| {
-            let d = c.inode(ino)?;
-            if d.flags & inode::iflags::INLINE_DATA != 0 && d.mode & mode::S_IFMT == mode::S_IFREG {
-                if from == 0 && d.size > 0 {
-                    return Ok(alloc::vec![(0, Loc::new(0, 0), d.size, false, true)]);
-                }
-                return Ok(Vec::new());
-            }
-            let bs = c.geo.block_size() as u64;
-            let sub = c.geo.sub_size();
-            let mut out: Vec<(u64, Loc, u64, bool, bool)> = Vec::new();
-            let mut b = from;
-            while let Some((l, p)) = c.next_mapped_ptr(ino, b)? {
-                let uw = p.flags & tess_format::addr::ptr_flags::UNWRITTEN != 0;
-                let loc = c.loc(p.addr[0])?;
-                let len = u64::from(p.nsub) * sub;
-                let n = out.len();
-                match out.last_mut() {
-                    Some(e)
-                        if e.2.is_multiple_of(bs)
-                            && len == bs
-                            && e.0 + (e.2 / bs) == l
-                            && e.3 == uw
-                            && e.1.disk == loc.disk
-                            && e.1.off + e.2 == loc.off =>
-                    {
-                        e.2 += bs;
-                    }
-                    _ if n == max => break,
-                    _ => out.push((l, loc, len, uw, false)),
-                }
-                b = l + 1;
-            }
-            Ok(out)
+        self.run(|c| Self::extents_bytes_inner(c, ino, from, max))
+    }
+
+    /// Concurrent [`Fs::extents_bytes`] running on `&self` with caller-local `op`.
+    pub fn extents_bytes_concurrent(
+        &self,
+        op: &mut OpCtx,
+        ino: u64,
+        from: u64,
+        max: usize,
+    ) -> Result<Vec<ByteExtent>, FsError> {
+        self.ready()?;
+        if max == 0 {
+            return Ok(Vec::new());
+        }
+        self.run_concurrent(op, false, false, |c| {
+            Self::extents_bytes_inner(c, ino, from, max)
         })
+    }
+
+    fn extents_bytes_inner(
+        c: &mut Ctx<'_, L>,
+        ino: u64,
+        from: u64,
+        max: usize,
+    ) -> Result<Vec<ByteExtent>, FsError> {
+        let d = c.inode(ino)?;
+        if d.flags & inode::iflags::INLINE_DATA != 0 && d.mode & mode::S_IFMT == mode::S_IFREG {
+            if from == 0 && d.size > 0 {
+                return Ok(alloc::vec![(0, Loc::new(0, 0), d.size, false, true)]);
+            }
+            return Ok(Vec::new());
+        }
+        let bs = c.geo.block_size() as u64;
+        let sub = c.geo.sub_size();
+        let mut out: Vec<(u64, Loc, u64, bool, bool)> = Vec::new();
+        let mut b = from;
+        while let Some((l, p)) = c.next_mapped_ptr(ino, b)? {
+            let uw = p.flags & tess_format::addr::ptr_flags::UNWRITTEN != 0;
+            let loc = c.loc(p.addr[0])?;
+            let len = u64::from(p.nsub) * sub;
+            let n = out.len();
+            match out.last_mut() {
+                Some(e)
+                    if e.2.is_multiple_of(bs)
+                        && len == bs
+                        && e.0 + (e.2 / bs) == l
+                        && e.3 == uw
+                        && e.1.disk == loc.disk
+                        && e.1.off + e.2 == loc.off =>
+                {
+                    e.2 += bs;
+                }
+                _ if n == max => break,
+                _ => out.push((l, loc, len, uw, false)),
+            }
+            b = l + 1;
+        }
+        Ok(out)
     }
 
     pub fn readdir(

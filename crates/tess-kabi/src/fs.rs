@@ -10295,6 +10295,92 @@ pub unsafe extern "C" fn tess_fs_setxattr_c(
     }
 }
 
+/// Concurrent `&Fs` `seek_block` (§11.2).
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_seek_block_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    ino: u64,
+    from: u64,
+    data: u8,
+    out: *mut u64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((_, x), Some(op)) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    let (raw, view) = split_view(ino);
+    op.op.view = view;
+    match x.seek_block_concurrent(&mut op.op, raw, from, data != 0) {
+        Ok(None) => -6,
+        r => result(r, |b| {
+            // SAFETY: caller contract.
+            unsafe { put(out, b.unwrap_or(0)) }
+        }),
+    }
+}
+
+/// Concurrent `&Fs` `extents_bytes` (§11.2).
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live; `out` writable for `max` entries, `n` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_extents_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    ino: u64,
+    from: u64,
+    out: *mut tess_extent,
+    max: u32,
+    n: *mut u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((_, x), Some(op)) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    if out.is_null() {
+        return TESS_EINVAL;
+    }
+    let (raw, view) = split_view(ino);
+    op.op.view = view;
+    match x.extents_bytes_concurrent(&mut op.op, raw, from, max as usize) {
+        Ok(v) => {
+            for (i, (l, loc, len, uw, inl)) in v.iter().enumerate() {
+                // SAFETY: caller contract: `i < max`.
+                unsafe {
+                    out.add(i).write(tess_extent {
+                        logical: *l,
+                        off: loc.off,
+                        len: *len,
+                        disk: loc.disk,
+                        unwritten: *uw,
+                        inline_data: u8::from(*inl),
+                    });
+                }
+            }
+            // SAFETY: caller contract.
+            unsafe { put(n, v.len() as u32) };
+            0
+        }
+        Err(e) => result(Err::<(), _>(e), |_| ()),
+    }
+}
+
 #[cfg(all(test, not(target_os = "none")))]
 mod ffi_aliasing_tests {
     #![allow(clippy::unwrap_used)]

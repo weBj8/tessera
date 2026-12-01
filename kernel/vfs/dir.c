@@ -759,13 +759,22 @@ static struct qstr dir_name(const u8 *name, u32 len)
 static int serve_lookup(struct tess_sb *s, u64 dir, const struct qstr *name,
 			struct tess_attr *a)
 {
-	int err = tess_meta_begin(s, TESS_MODE_RO);
+	struct tess_op *op = tess_op_new(dir);
+	unsigned int nofs;
+	int err;
 
-	if (err)
-		return err;
-	err = TESS_RUN_RD(s, tess_fs_lookup(s->fs, dir, name->name, name->len,
-					    a));
-	tess_meta_end(s);
+	if (!op)
+		return -ENOMEM;
+	err = tess_meta_begin_concurrent(s, TESS_MODE_RO, &nofs);
+	if (!err) {
+		err = TESS_RUN_C(s, op, nofs,
+				 tess_fs_lookup_c(s->fs, op, dir, name->name,
+						  name->len, a),
+				 tess_fs_lookup(s->fs, dir, name->name,
+						name->len, a));
+		tess_meta_end_concurrent(s, nofs);
+	}
+	tess_op_free(op);
 	return err;
 }
 
@@ -774,14 +783,24 @@ static int serve_lookup(struct tess_sb *s, u64 dir, const struct qstr *name,
 static int serve_lookup_ino(struct tess_sb *s, u64 dir,
 			    const struct qstr *name, struct tess_attr *a)
 {
-	int err = tess_meta_begin(s, TESS_MODE_RO);
+	struct tess_op *op = tess_op_new(dir);
+	unsigned int nofs;
+	int err;
 
-	if (err)
-		return err;
+	if (!op)
+		return -ENOMEM;
 	memset(a, 0, sizeof(*a));
-	err = TESS_RUN_RD(s, tess_fs_lookup_ino(s->fs, dir, name->name,
-						name->len, &a->ino));
-	tess_meta_end(s);
+	err = tess_meta_begin_concurrent(s, TESS_MODE_RO, &nofs);
+	if (!err) {
+		err = TESS_RUN_C(s, op, nofs,
+				 tess_fs_lookup_ino_c(s->fs, op, dir,
+						      name->name, name->len,
+						      &a->ino),
+				 tess_fs_lookup_ino(s->fs, dir, name->name,
+						    name->len, &a->ino));
+		tess_meta_end_concurrent(s, nofs);
+	}
+	tess_op_free(op);
 	return err;
 }
 
@@ -805,11 +824,21 @@ static struct inode *serve_dir_inode(struct tess_sb *s, u64 dir)
 			return inode;
 		iput(inode);
 	}
-	err = tess_meta_begin(s, TESS_MODE_RO);
-	if (err)
-		return ERR_PTR(err);
-	err = TESS_RUN(s, tess_fs_getattr(s->fs, dir, &a));
-	tess_meta_end(s);
+	{
+		struct tess_op *op = tess_op_new(dir);
+		unsigned int nofs;
+
+		if (!op)
+			return ERR_PTR(-ENOMEM);
+		err = tess_meta_begin_concurrent(s, TESS_MODE_RO, &nofs);
+		if (!err) {
+			err = TESS_RUN_C(s, op, nofs,
+					 tess_fs_getattr_c(s->fs, op, dir, &a),
+					 tess_fs_getattr(s->fs, dir, &a));
+			tess_meta_end_concurrent(s, nofs);
+		}
+		tess_op_free(op);
+	}
 	if (err)
 		return ERR_PTR(err);
 	return tess_iget(s->sb, &a);
