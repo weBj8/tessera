@@ -993,7 +993,16 @@ impl<L: crate::sync::LockBackend> Fs<L> {
         let ipu = (geo.sub_size() / (geo.inode_size.max(1) as u64)).max(1);
         let units_per_blk = (ipb / ipu).max(1);
         let is_ifile_nonroot = meta && ino == sysino::INODE_FILE && from > 0;
-        let to = from.saturating_add(max as u64);
+        // On shared mounts, each non-root INODE_FILE leaf block acquires
+        // `units_per_blk` (32) InodeRec tokens; cap INODE_FILE windows to 1
+        // logical block so block 0's barrier XW never spans `first > 0` and
+        // each non-root window stays within the kernel's per-op token-set cap.
+        let eff_max = if meta && ino == sysino::INODE_FILE && self.locks.is_enabled() {
+            1
+        } else {
+            max
+        };
+        let to = from.saturating_add(eff_max as u64);
         if meta {
             // What this node changed is home before its copies are read.
             if ino < sysino::FIRST_USER || self.repair_needs_sync(ino) {

@@ -3356,6 +3356,44 @@ fn replicate_meta_ifile_bounds_tokens_per_step() {
         saw_nonroot_ifile_step,
         "expected non-root INODE_FILE per-block step"
     );
+    // Scrubbing INODE_FILE on a shared mount must also bound every step to
+    // <= 64 unique tokens and isolate block 0's barrier window from non-root
+    // blocks.
+    let mut sfrom = Some(0u64);
+    let mut scrub_barrier = false;
+    let mut scrub_nonroot = false;
+    while let Some(f) = sfrom {
+        c.asked.clear();
+        let (items, next) = c.op(0, |x| x.replica_items(1, true, f, 64)).unwrap();
+        let unique: BTreeSet<TokenKey> = c.asked.iter().map(|(k, _)| *k).collect();
+        assert!(
+            unique.len() <= 64,
+            "replica_items step from {f} asked for {} unique tokens (> 64)",
+            unique.len()
+        );
+        let has_barrier = unique.contains(&TokenKey::FsGlobal {
+            what: tess_core::tok::TOK_META,
+        });
+        let nonroot_rec_count = unique
+            .iter()
+            .filter(|k| matches!(k, TokenKey::InodeRec { unit } if *unit >= 32))
+            .count();
+        if f == 0 {
+            scrub_barrier = true;
+            assert!(
+                items
+                    .iter()
+                    .all(|it| it.logical == 0 || it.logical == u64::MAX)
+            );
+            assert_eq!(nonroot_rec_count, 0);
+        } else {
+            scrub_nonroot = true;
+            assert!(!has_barrier);
+            assert!(nonroot_rec_count <= 32);
+        }
+        sfrom = next;
+    }
+    assert!(scrub_barrier && scrub_nonroot);
     for node in 0..3 {
         c.op(node, |f| f.sync()).unwrap();
     }
