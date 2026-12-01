@@ -1193,6 +1193,7 @@ fn run(cli: Cli) -> Res {
         Cmd::Nsd(NsdCmd::Start { name }) => {
             let cur = api.require()?;
             if cur.cluster.level >= tesserad::config::VIEW_EPOCH_LEVEL {
+                let prev_job_id = cur.jobs.iter().map(|j| j.id).max().unwrap_or(0);
                 let (op_id, c) = api.update(|c| Ok(c.op_submit_nsd_start(&name)?))?;
                 println!(
                     "NSD {name} start submitted (op {op_id}), epoch {}",
@@ -1200,6 +1201,24 @@ fn run(cli: Cli) -> Res {
                 );
                 op_wait(&api, op_id)?;
                 let final_c = api.require()?;
+                for j in final_c.jobs.iter().filter(|j| {
+                    j.id > prev_job_id
+                        && j.kind == tess_proto::ctl::job_kind::REPAIR
+                        && j.state == tesserad::config::JobState::Done
+                }) {
+                    let matches_nsd = final_c
+                        .filesystems
+                        .iter()
+                        .find(|f| f.name == j.fs)
+                        .is_some_and(|f| f.live_nsds().contains(&name.as_str()));
+                    if matches_nsd {
+                        println!(
+                            "job {}: {:?}, {} chunks, {} inodes, {} blocks moved",
+                            j.id, j.state, j.chunks_done, j.inodes, j.moved
+                        );
+                        println!("repaired {name} in {}", j.fs);
+                    }
+                }
                 println!("NSD {name} is up, epoch {}", final_c.cluster.epoch);
             } else {
                 // Written from now on, read only after the repair.
