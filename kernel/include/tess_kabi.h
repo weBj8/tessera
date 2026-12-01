@@ -2901,6 +2901,29 @@ int32_t tess_fs_alloc_report_quick(struct tess_fs *f, uint8_t *out, size_t cap, 
 int32_t tess_fs_alloc_summary(struct tess_fs *f, uint64_t id, const uint8_t *data, size_t len);
 
 /**
+ * Try to draw `logical_blocks` of unreserved buffered-write space from this
+ * node's cluster dirty-data budget (§10.6). Returns 1 if covered by the
+ * current grant, 0 if a top-up `AllocReport` or immediate preallocation is
+ * needed. Safe under shared `meta_rwsem` read lock.
+ *
+ * # Safety
+ * `f` must be live with `meta_rwsem` held for read or write.
+ */
+uint8_t tess_fs_dirty_take(const struct tess_fs *f,
+                           uint64_t logical_blocks,
+                           uint64_t max_ram_blocks);
+
+/**
+ * Release `logical_blocks` of unreserved buffered-write space back to this
+ * node's dirty-data budget after writeback, truncate or eviction (§10.6).
+ * Safe under shared `meta_rwsem` read lock.
+ *
+ * # Safety
+ * `f` must be live with `meta_rwsem` held for read or write.
+ */
+void tess_fs_dirty_release(const struct tess_fs *f, uint64_t logical_blocks);
+
+/**
  * Whether another allocation report should be sent at once (a seed the
  * manager waits for, or more changes than one report carries).
  *

@@ -52,8 +52,20 @@ pub const EXT_ALLOC_HELD: u16 = 3;
 /// client ignores it and reports all tokens, which the receiver filters.
 pub const EXT_PART_MASK: u16 = 4;
 
+/// Unreserved dirty-data block budget (§10.6, §10.7): 8 bytes (`u64`
+/// little-endian physical blocks). On `AllocReport` it carries the
+/// reporter's requested budget (0 when idle); on `AllocReportReply` it
+/// carries the manager's granted budget. Non-critical: older peers ignore it.
+pub const EXT_DIRTY_BUDGET: u16 = 5;
+
 /// Extension types this build understands.
-pub const KNOWN_EXTS: &[u16] = &[EXT_FS_ID, EXT_REPLIERS, EXT_ALLOC_HELD, EXT_PART_MASK];
+pub const KNOWN_EXTS: &[u16] = &[
+    EXT_FS_ID,
+    EXT_REPLIERS,
+    EXT_ALLOC_HELD,
+    EXT_PART_MASK,
+    EXT_DIRTY_BUDGET,
+];
 
 /// The `fs_id` carried by [`EXT_FS_ID`], if present and well-formed.
 pub fn ext_fs_id(exts: &[Ext<'_>]) -> Option<[u8; 16]> {
@@ -162,13 +174,48 @@ pub fn part_mask_value(mask: crate::types::PartMask, min_seq: u64) -> [u8; 17] {
     ]
 }
 
+/// Physical-block dirty-data budget carried by [`EXT_DIRTY_BUDGET`], if present.
+pub fn ext_dirty_budget(exts: &[Ext<'_>]) -> Option<u64> {
+    let e = exts.iter().find(|e| e.ty == EXT_DIRTY_BUDGET)?;
+    let b: [u8; 8] = e.value.try_into().ok()?;
+    Some(u64::from_le_bytes(b))
+}
+
+/// Encode `blocks` as the 8-byte value of [`EXT_DIRTY_BUDGET`].
+pub fn dirty_budget_value(blocks: u64) -> [u8; 8] {
+    blocks.to_le_bytes()
+}
+
+/// Decode an `AllocReport` payload (`AllocReport` followed by optional
+/// TLV extensions such as [`EXT_DIRTY_BUDGET`]).
+pub fn decode_alloc_report(b: &[u8]) -> Result<(AllocReport, u64), WireError> {
+    let mut r = Dec::new(b);
+    let rep = AllocReport::decode(&mut r)?;
+    let exts = parse_exts(r.rest())?;
+    Ok((rep, ext_dirty_budget(&exts).unwrap_or(0)))
+}
+
+/// Decoded `AllocReportReply` payload: `(summary, peer_xw_regions, dirty_grant_blocks)`.
+pub type AllocSummaryFull = (AllocSummary, Vec<(u16, u32)>, u64);
+
 /// Decode an `AllocReportReply` payload (`AllocSummary` followed by optional
-/// TLV extensions such as [`EXT_ALLOC_HELD`]).
-pub fn decode_alloc_summary(b: &[u8]) -> Result<(AllocSummary, Vec<(u16, u32)>), WireError> {
+/// TLV extensions such as [`EXT_ALLOC_HELD`] and [`EXT_DIRTY_BUDGET`]).
+pub fn decode_alloc_summary_full(b: &[u8]) -> Result<AllocSummaryFull, WireError> {
     let mut r = Dec::new(b);
     let sum = AllocSummary::decode(&mut r)?;
     let exts = parse_exts(r.rest())?;
-    Ok((sum, ext_alloc_held(&exts).unwrap_or_default()))
+    Ok((
+        sum,
+        ext_alloc_held(&exts).unwrap_or_default(),
+        ext_dirty_budget(&exts).unwrap_or(0),
+    ))
+}
+
+/// Decode an `AllocReportReply` payload (`AllocSummary` followed by optional
+/// TLV extensions such as [`EXT_ALLOC_HELD`]).
+pub fn decode_alloc_summary(b: &[u8]) -> Result<(AllocSummary, Vec<(u16, u32)>), WireError> {
+    let (sum, held, _) = decode_alloc_summary_full(b)?;
+    Ok((sum, held))
 }
 
 /// Parse an extension area; returns known extensions only.

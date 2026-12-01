@@ -1673,6 +1673,8 @@ static int tess_setattr(struct mnt_idmap *idmap, struct dentry *d,
 	if (range) {
 		tess_extcache_invalidate(inode);
 		truncate_setsize(inode, ia->ia_size);
+		if (!mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY))
+			tess_dirty_release_inode(inode, 0, true);
 		inode_set_mtime_to_ts(inode, ts64(a.mtime));
 	}
 	tess_inode_set_attr(inode, &a);
@@ -2813,6 +2815,8 @@ void tess_evict_inode(struct inode *inode)
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 
 	truncate_inode_pages_final(&inode->i_data);
+	if (s && !tess_is_snap_ino(inode->i_ino))
+		tess_dirty_release_inode(inode, 0, true);
 	clear_inode(inode);
 	tess_dircache_drop(inode);
 	tess_extcache_free(inode);

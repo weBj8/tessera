@@ -28,6 +28,16 @@ pub const SEED_WAIT_NS: u64 = 60_000_000_000;
 
 const UNKNOWN: u32 = u32::MAX;
 
+/// Minimum safety margin (physical blocks) kept ungranted by [`AllocMgr`]
+/// for metadata and allocator headroom (§10.6, §10.7).
+pub const DIRTY_SAFETY_MIN_BLOCKS: u64 = 64;
+
+/// Safety margin subtracted from cluster free blocks before granting
+/// unreserved dirty-data budgets (`max(64, free / 16)`, clamped to `free`).
+pub fn dirty_safety_margin(free: u64) -> u64 {
+    (free / 16).max(DIRTY_SAFETY_MIN_BLOCKS).min(free)
+}
+
 #[derive(Debug, Clone)]
 struct Disk {
     pool: u16,
@@ -45,6 +55,8 @@ pub struct AllocMgr {
     inos: Vec<u32>,
     /// The node asked for a seed, and when (it or its last seed page).
     seeder: Option<(NodeId, u64)>,
+    /// Unreserved dirty-data budgets (physical blocks) granted per node (§10.6).
+    dirty_grants: BTreeMap<NodeId, u64>,
 }
 
 impl AllocMgr {
@@ -94,6 +106,19 @@ impl AllocMgr {
         holds: impl Fn(&TokenKey) -> bool,
         now_ns: u64,
     ) -> AllocSummary {
+        self.report_with_budget(from, r, 0, holds, now_ns).0
+    }
+
+    /// [`Self::report`] with an unreserved dirty-data budget request
+    /// (`dirty_want`, physical blocks). Returns `(summary, dirty_grant)`.
+    pub fn report_with_budget(
+        &mut self,
+        from: NodeId,
+        r: &AllocReport,
+        dirty_want: u64,
+        holds: impl Fn(&TokenKey) -> bool,
+        now_ns: u64,
+    ) -> (AllocSummary, u64) {
         self.adopt(r);
         for s in &r.segs {
             let Some(d) = self.disks.get_mut(&s.disk) else {
@@ -131,7 +156,69 @@ impl AllocMgr {
         if r.seed && self.seeder.is_some_and(|(n, _)| n == from) {
             self.seeder = Some((from, now_ns));
         }
-        self.summary(from, r, now_ns)
+        let sum = self.summary(from, r, now_ns);
+        let free = if sum.complete {
+            let mut total = 0u64;
+            for d in &sum.disks {
+                for &b in &d.regions {
+                    if b != u64::MAX {
+                        total = total.saturating_add(b);
+                    }
+                }
+            }
+            Some(total)
+        } else {
+            None
+        };
+        let grant = self.grant_dirty(from, dirty_want, free);
+        (sum, grant)
+    }
+
+    /// Compute and record `from`'s unreserved dirty-data budget (physical blocks).
+    /// Total grants across all nodes never exceed `free - dirty_safety_margin(free)`.
+    fn grant_dirty(&mut self, from: NodeId, want: u64, free: Option<u64>) -> u64 {
+        if want == 0 {
+            self.dirty_grants.remove(&from);
+            return 0;
+        }
+        let Some(free) = free else {
+            self.dirty_grants.remove(&from);
+            return 0;
+        };
+        let cap = free.saturating_sub(dirty_safety_margin(free));
+        let others: u64 = self
+            .dirty_grants
+            .iter()
+            .filter(|(n, _)| **n != from)
+            .map(|(_, g)| *g)
+            .fold(0u64, u64::saturating_add);
+        let avail = cap.saturating_sub(others);
+        let grant = want.min(avail);
+        if grant == 0 {
+            self.dirty_grants.remove(&from);
+        } else {
+            self.dirty_grants.insert(from, grant);
+        }
+        grant
+    }
+
+    /// Reclaim the unreserved dirty-data budget held by `node` (on node
+    /// failure or mount withdrawal, §10.6).
+    pub fn forget_node(&mut self, node: NodeId) {
+        self.dirty_grants.remove(&node);
+    }
+
+    /// Sum of all currently granted dirty-data budgets across nodes.
+    pub fn dirty_granted_total(&self) -> u64 {
+        self.dirty_grants
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Dirty-data budget currently granted to `node`.
+    pub fn dirty_granted_of(&self, node: NodeId) -> u64 {
+        self.dirty_grants.get(&node).copied().unwrap_or(0)
     }
 
     fn summary(&mut self, from: NodeId, r: &AllocReport, now_ns: u64) -> AllocSummary {
@@ -393,5 +480,70 @@ mod tests {
         assert!(!s.complete && s.want_seed);
         assert_eq!(s.disks[1].regions, alloc::vec![u64::MAX, u64::MAX]);
         assert_eq!(s.disks[0].regions, alloc::vec![20, 20]);
+    }
+
+    #[test]
+    fn eight_nodes_dirty_budget_caps_cluster_free_and_reclaims_on_fail_or_idle() {
+        // Cluster has 4,000 free blocks; 8 nodes each have 1,000 blocks of RAM
+        // (total RAM = 8,000 blocks = 2x cluster free space).
+        let mut m = AllocMgr::new();
+        let seed = report(
+            &[
+                (1, 0, 800),
+                (1, 1, 800),
+                (1, 2, 800),
+                (1, 3, 800),
+                (2, 0, 400),
+                (2, 1, 400),
+            ],
+            &[(0, 10), (1, 10)],
+            true,
+        );
+        let (sum, g0) = m.report_with_budget(1, &seed, 0, |_| false, 0);
+        assert!(sum.complete);
+        assert_eq!(g0, 0);
+
+        let total_free = 4000u64;
+        let max_grantable = total_free - dirty_safety_margin(total_free);
+        let empty = report(&[], &[], false);
+
+        // All 8 nodes try to draw 1,000 blocks each in 256-block chunks.
+        let mut granted = [0u64; 8];
+        for _round in 0..4 {
+            for (idx, g) in granted.iter_mut().enumerate() {
+                let node = (idx + 1) as NodeId;
+                let want = (*g + 256).min(1000);
+                let (_, got) = m.report_with_budget(node, &empty, want, |_| false, 1);
+                *g = got;
+                assert!(
+                    m.dirty_granted_total() <= max_grantable,
+                    "total granted {} exceeded cap {}",
+                    m.dirty_granted_total(),
+                    max_grantable
+                );
+            }
+        }
+        // Exactly max_grantable blocks were handed out across the 8 nodes;
+        // excess requests were denied so callers fall back to immediate
+        // preallocation (ENOSPC at write() rather than writeback).
+        assert_eq!(m.dirty_granted_total(), max_grantable);
+        assert!(granted.iter().sum::<u64>() < 8000);
+        assert!(granted.iter().any(|&g| g < 1000));
+
+        // Node 1 goes idle and returns its budget; node 8 can draw the freed share.
+        let n1_had = m.dirty_granted_of(1);
+        assert!(n1_had > 0);
+        let (_, g1) = m.report_with_budget(1, &empty, 0, |_| false, 2);
+        assert_eq!(g1, 0);
+        assert_eq!(m.dirty_granted_total(), max_grantable - n1_had);
+        let (_, g8) = m.report_with_budget(8, &empty, granted[7] + n1_had, |_| false, 3);
+        assert_eq!(g8, granted[7] + n1_had);
+
+        // Node 2 fails: forget_node reclaims its dirty budget immediately.
+        let n2_had = m.dirty_granted_of(2);
+        assert!(n2_had > 0);
+        m.forget_node(2);
+        assert_eq!(m.dirty_granted_of(2), 0);
+        assert_eq!(m.dirty_granted_total(), max_grantable - n2_had);
     }
 }

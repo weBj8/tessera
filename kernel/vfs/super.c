@@ -53,6 +53,8 @@ static struct inode *tess_alloc_inode(struct super_block *sb)
 	ti->attr_gen = 0;
 	ti->range_ok_gen = 0;
 	atomic_long_set(&ti->dgen, 0);
+	atomic64_set(&ti->unres_blocks, 0);
+	ti->last_unres_blk = U64_MAX;
 	RCU_INIT_POINTER(ti->dircache, NULL);
 	atomic_long_set(&ti->dc_gen, 0);
 	ti->dc_skip_gen = ULONG_MAX;

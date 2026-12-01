@@ -924,6 +924,9 @@ static void wb_group_done(struct tess_wb_group *g, struct inode *inode,
 		if (wb)
 			wb_done(wb, err);
 	}
+	tess_dirty_release_inode(inode, g->n,
+				 !mapping_tagged(inode->i_mapping,
+						 PAGECACHE_TAG_DIRTY));
 	kfree(g);
 }
 
@@ -2936,45 +2939,93 @@ static ssize_t tess_read_iter(struct kiocb *iocb, struct iov_iter *to)
 /* Blocks per core call of a range operation (bounds one transaction). */
 #define TESS_RANGE_CHUNK 64
 
+/* Release unreserved buffered-write blocks accounted to `inode` (§10.6). */
+void tess_dirty_release_inode(struct inode *inode, u64 blocks, bool drain_all)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	struct tess_inode *ti = TESS_I(inode);
+	u64 rel = 0;
+
+	if (!s || !s->fs)
+		return;
+	WRITE_ONCE(ti->last_unres_blk, U64_MAX);
+	if (drain_all) {
+		rel = (u64)atomic64_xchg(&ti->unres_blocks, 0);
+	} else if (blocks > 0) {
+		s64 cur = atomic64_read(&ti->unres_blocks);
+
+		while (cur > 0) {
+			u64 take = min_t(u64, blocks, (u64)cur);
+
+			if (atomic64_try_cmpxchg(&ti->unres_blocks, &cur,
+						 cur - (s64)take)) {
+				rel = take;
+				break;
+			}
+		}
+	}
+	if (rel > 0) {
+		tess_rd_lock(s);
+		tess_fs_dirty_release(s->fs, rel);
+		tess_rd_unlock(s);
+	}
+}
+
 /*
  * Space for a buffered write (or mmap store) of [pos, pos + len). Blocks
  * are allocated at writeback, which cannot report ENOSPC to the writer:
- * while the file system has more free space than this node's memory could
- * hold dirty, nothing is done; below that, the write's holes are allocated
- * now (as preallocated blocks, which writeback fills). Returns the bytes
- * from pos that have space (len, or less at ENOSPC), or an error.
+ * unreserved buffered writes draw against this node's cluster-coordinated
+ * dirty-data budget granted by the allocation manager (§10.6, §10.7). When
+ * the budget cannot cover the write even after a quick budget top-up, the
+ * write's holes are allocated now (as preallocated blocks, which writeback
+ * fills) so ENOSPC is returned to the writer. Returns the bytes from pos
+ * that have space (len, or less at ENOSPC), or an error.
  * Called with the inode locked and its range token held in XW.
  */
 static ssize_t tess_write_space(struct inode *inode, loff_t pos, size_t len)
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
-	u64 bs = s->block_size, b, last, n;
-	u64 low = (u64)totalram_pages() << PAGE_SHIFT;
-	bool single = false;
+	struct tess_inode *ti = TESS_I(inode);
+	u64 bs = s->block_size, first, last, need, b, n;
+	u64 ram_blks = ((u64)totalram_pages() << PAGE_SHIFT) / bs;
+	bool single = false, ok;
 	int err = 0;
 
 	if (!len)
 		return 0;
-	if (time_after(jiffies, READ_ONCE(s->free_at) + HZ / 4) ||
-	    (u64)atomic64_read(&s->free_est) < low) {
-		struct tess_statfs st;
-
-		/* Low on space: the inodes unlinked so far are freed first
-		 * (tess_reap waits for a pause in the unlinks). */
-		if ((u64)atomic64_read(&s->free_est) < low)
-			tess_reap_flush(s);
-		tess_lock(s);
-		err = tess_fs_statfs(s->fs, &st);
-		tess_unlock(s);
-		if (err)
-			return err;
-		atomic64_set(&s->free_est, st.free_blocks * st.block_size);
-		WRITE_ONCE(s->free_at, jiffies);
-	}
-	if ((u64)atomic64_read(&s->free_est) >= low)
-		return len;
+	first = pos / bs;
 	last = DIV_ROUND_UP(pos + len, bs);
-	for (b = pos / bs; b < last;) {
+	need = last - first;
+	if (first == READ_ONCE(ti->last_unres_blk) && need > 0)
+		need--;
+	if (!need)
+		return len;
+
+	tess_rd_lock(s);
+	ok = tess_fs_dirty_take(s->fs, need, ram_blks) != 0;
+	tess_rd_unlock(s);
+	if (!ok && (!READ_ONCE(s->dirty_exhausted) ||
+		    time_after(jiffies, READ_ONCE(s->dirty_sync_at) + HZ / 4))) {
+		if (READ_ONCE(s->dirty_exhausted))
+			tess_reap_flush(s);
+		tess_alloc_sync(s, false);
+		tess_rd_lock(s);
+		ok = tess_fs_dirty_take(s->fs, need, ram_blks) != 0;
+		tess_rd_unlock(s);
+		if (!ok) {
+			WRITE_ONCE(s->dirty_exhausted, true);
+			WRITE_ONCE(s->dirty_sync_at, jiffies);
+		}
+	}
+	if (ok) {
+		WRITE_ONCE(s->dirty_exhausted, false);
+		atomic64_add(need, &ti->unres_blocks);
+		WRITE_ONCE(ti->last_unres_blk, last - 1);
+		return len;
+	}
+
+	tess_reap_flush(s);
+	for (b = first; b < last;) {
 		n = single ? 1 : min_t(u64, last - b, TESS_RANGE_CHUNK);
 		err = tess_meta_begin(s, TESS_MODE_XW);
 		if (err)

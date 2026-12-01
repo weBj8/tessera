@@ -1237,6 +1237,7 @@ impl Services {
                 .collect();
             if let Some(m) = self.allocs.get_mut(&f) {
                 m.forget(&keys);
+                m.forget_node(node);
             }
         }
     }
@@ -1538,9 +1539,10 @@ impl Services {
                 catalog::ext_fs_id(&exts),
                 catalog::ext_repliers(&exts),
                 catalog::ext_part_mask(&exts),
+                catalog::ext_dirty_budget(&exts).unwrap_or(0),
             ))
         });
-        let Ok((body, fs_id, repliers, part_mask)) = decoded else {
+        let Ok((body, fs_id, repliers, part_mask, dirty_want)) = decoded else {
             self.reply_err(&r, TessErr::Proto);
             return;
         };
@@ -1583,9 +1585,10 @@ impl Services {
                 let now = self.now_ns;
                 let ts = &self.ts;
                 let from = r.from;
-                let sum = self.allocs.entry(fs).or_default().report(
+                let (sum, dirty_grant) = self.allocs.entry(fs).or_default().report_with_budget(
                     from,
                     &a,
+                    dirty_want,
                     |k| {
                         ts.holders(&fs, k)
                             .iter()
@@ -1594,17 +1597,41 @@ impl Services {
                     now,
                 );
                 let held = self.ts.other_xw_alloc_regions(&fs, from);
+                let budget_ext = catalog::dirty_budget_value(dirty_grant);
                 if held.is_empty() {
-                    self.reply(r.from, r.xid, &Body::AllocReportReply(sum), &[]);
+                    if dirty_grant == 0 {
+                        self.reply(r.from, r.xid, &Body::AllocReportReply(sum), &[]);
+                    } else {
+                        self.reply_ext(
+                            r.from,
+                            r.xid,
+                            &Body::AllocReportReply(sum),
+                            &[(catalog::EXT_DIRTY_BUDGET, &budget_ext)],
+                            &[],
+                        );
+                    }
                 } else {
                     let ext = catalog::alloc_held_value(&held);
-                    self.reply_ext(
-                        r.from,
-                        r.xid,
-                        &Body::AllocReportReply(sum),
-                        &[(catalog::EXT_ALLOC_HELD, &ext)],
-                        &[],
-                    );
+                    if dirty_grant == 0 {
+                        self.reply_ext(
+                            r.from,
+                            r.xid,
+                            &Body::AllocReportReply(sum),
+                            &[(catalog::EXT_ALLOC_HELD, &ext)],
+                            &[],
+                        );
+                    } else {
+                        self.reply_ext(
+                            r.from,
+                            r.xid,
+                            &Body::AllocReportReply(sum),
+                            &[
+                                (catalog::EXT_ALLOC_HELD, &ext),
+                                (catalog::EXT_DIRTY_BUDGET, &budget_ext),
+                            ],
+                            &[],
+                        );
+                    }
                 }
             }
             (Body::TokAcquire(a), Some(fs)) => {
@@ -2023,6 +2050,19 @@ impl Services {
         fs_id: [u8; 16],
         r: tess_proto::msg::AllocReport,
     ) {
+        self.alloc_report_with_budget(cookie, server, fs_id, r, 0);
+    }
+
+    /// [`Self::alloc_report`] carrying an unreserved dirty-data block budget
+    /// request in [`catalog::EXT_DIRTY_BUDGET`] (§10.6, §10.7).
+    pub fn alloc_report_with_budget(
+        &mut self,
+        cookie: Option<u64>,
+        server: NodeId,
+        fs_id: [u8; 16],
+        r: tess_proto::msg::AllocReport,
+        dirty_want: u64,
+    ) {
         let dst = self.resolve_fsm(server, &fs_id);
         let p = match cookie {
             Some(cookie) => Pending::Nsd {
@@ -2031,7 +2071,19 @@ impl Services {
             },
             None => Pending::Ignore,
         };
-        let res = self.call(dst, &Body::AllocReport(r), Some(&fs_id), &[], p);
+        let res = if dirty_want > 0 {
+            let ext = catalog::dirty_budget_value(dirty_want);
+            self.call_exts(
+                dst,
+                &Body::AllocReport(r),
+                Some(&fs_id),
+                &[(catalog::EXT_DIRTY_BUDGET, &ext)],
+                &[],
+                p,
+            )
+        } else {
+            self.call(dst, &Body::AllocReport(r), Some(&fs_id), &[], p)
+        };
         if let (Err(e), Some(cookie)) = (res, cookie) {
             self.out.push_back(Out::NsdDone {
                 cookie,

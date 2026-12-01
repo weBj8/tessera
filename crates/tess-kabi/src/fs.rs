@@ -4249,7 +4249,14 @@ pub unsafe extern "C" fn tess_fs_alloc_report(
         Ok(v) => v,
         Err(e) => return errno(e),
     };
-    let v = match tess_proto::wire::Wire::to_vec(&rep) {
+    let dirty_want = x.dirty_budget_want();
+    let v = match tess_proto::wire::Wire::to_vec(&rep).and_then(|mut v| {
+        if dirty_want > 0 {
+            let ext = tess_proto::catalog::dirty_budget_value(dirty_want);
+            tess_proto::catalog::push_ext(&mut v, tess_proto::catalog::EXT_DIRTY_BUDGET, &ext)?;
+        }
+        Ok(v)
+    }) {
         Ok(v) if v.len() <= cap && !out.is_null() && i32::try_from(v.len()).is_ok() => v,
         _ => {
             x.alloc_summary(rid, None);
@@ -4287,7 +4294,14 @@ pub unsafe extern "C" fn tess_fs_alloc_report_quick(
         Ok(v) => v,
         Err(e) => return errno(e),
     };
-    let v = match tess_proto::wire::Wire::to_vec(&rep) {
+    let dirty_want = x.dirty_budget_want();
+    let v = match tess_proto::wire::Wire::to_vec(&rep).and_then(|mut v| {
+        if dirty_want > 0 {
+            let ext = tess_proto::catalog::dirty_budget_value(dirty_want);
+            tess_proto::catalog::push_ext(&mut v, tess_proto::catalog::EXT_DIRTY_BUDGET, &ext)?;
+        }
+        Ok(v)
+    }) {
         Ok(v) if v.len() <= cap && !out.is_null() && i32::try_from(v.len()).is_ok() => v,
         _ => {
             x.alloc_summary(rid, None);
@@ -4327,10 +4341,45 @@ pub unsafe extern "C" fn tess_fs_alloc_summary(
     } else {
         // SAFETY: caller contract.
         let b = unsafe { core::slice::from_raw_parts(data, len) };
-        tess_proto::catalog::decode_alloc_summary(b).ok()
+        tess_proto::catalog::decode_alloc_summary_full(b).ok()
     };
-    x.alloc_summary_ext(id, sum);
+    x.alloc_summary_full(id, sum);
     0
+}
+
+/// Try to draw `logical_blocks` of unreserved buffered-write space from this
+/// node's cluster dirty-data budget (§10.6). Returns 1 if covered by the
+/// current grant, 0 if a top-up `AllocReport` or immediate preallocation is
+/// needed. Safe under shared `meta_rwsem` read lock.
+///
+/// # Safety
+/// `f` must be live with `meta_rwsem` held for read or write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_dirty_take(
+    f: *const tess_fs,
+    logical_blocks: u64,
+    max_ram_blocks: u64,
+) -> u8 {
+    // SAFETY: caller contract.
+    u8::from(
+        unsafe { fs_shared(f) }
+            .and_then(|f| f.fs.as_ref())
+            .is_some_and(|x| x.dirty_budget_take(logical_blocks, max_ram_blocks)),
+    )
+}
+
+/// Release `logical_blocks` of unreserved buffered-write space back to this
+/// node's dirty-data budget after writeback, truncate or eviction (§10.6).
+/// Safe under shared `meta_rwsem` read lock.
+///
+/// # Safety
+/// `f` must be live with `meta_rwsem` held for read or write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_dirty_release(f: *const tess_fs, logical_blocks: u64) {
+    // SAFETY: caller contract.
+    if let Some(x) = unsafe { fs_shared(f) }.and_then(|f| f.fs.as_ref()) {
+        x.dirty_budget_release(logical_blocks);
+    }
 }
 
 /// Whether another allocation report should be sent at once (a seed the

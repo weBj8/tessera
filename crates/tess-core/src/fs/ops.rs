@@ -7002,6 +7002,83 @@ impl<L: LockBackend> Fs<L> {
         self.alloc.with_mgr_mut(|m| m.done_ext(id, sum, &taking));
     }
 
+    /// [`Fs::alloc_summary`] with `EXT_ALLOC_HELD` and `EXT_DIRTY_BUDGET` grant.
+    pub fn alloc_summary_full(
+        &mut self,
+        id: u64,
+        sum: Option<tess_proto::catalog::AllocSummaryFull>,
+    ) {
+        let taking: Vec<u32> = self.taking_disks().iter().map(|(d, _)| *d).collect();
+        self.alloc.with_mgr_mut(|m| m.done_full(id, sum, &taking));
+    }
+
+    /// Physical blocks requested for the next `AllocReport`'s `EXT_DIRTY_BUDGET`.
+    pub fn dirty_budget_want(&self) -> u64 {
+        self.alloc.with_mgr(|m| m.dirty_want.max(m.dirty_used))
+    }
+
+    /// Try to draw `logical_blocks` of unreserved buffered-write space from
+    /// this node's granted cluster dirty-data budget (§10.6).
+    ///
+    /// Returns `true` if the node's current grant covers the write (and
+    /// charges `dirty_used`). Returns `false` if the grant is insufficient
+    /// and updates `dirty_want` so a quick `AllocReport` can request a top-up
+    /// share (bounded by `max_ram_blocks`).
+    pub fn dirty_budget_take(&self, logical_blocks: u64, max_ram_blocks: u64) -> bool {
+        if logical_blocks == 0 {
+            return true;
+        }
+        let repl = self
+            .geo
+            .as_ref()
+            .map_or(1u64, |g| u64::from(g.repl_data.max(1)));
+        let phys = logical_blocks.saturating_mul(repl);
+        let max_phys = max_ram_blocks.saturating_mul(repl);
+        self.alloc.with_mgr_mut(|m| {
+            let next = m.dirty_used.saturating_add(phys);
+            if next <= m.dirty_grant {
+                m.dirty_used = next;
+                m.dirty_want = m.dirty_want.max(next);
+                true
+            } else {
+                let chunk = phys.max(super::alloc::DIRTY_BUDGET_CHUNK);
+                let target = m.dirty_used.saturating_add(chunk);
+                m.dirty_want = if max_phys > 0 {
+                    target.min(max_phys)
+                } else {
+                    target
+                };
+                false
+            }
+        })
+    }
+
+    /// Release `logical_blocks` of unreserved buffered-write space back to
+    /// this node's dirty-data budget after writeback, truncate or eviction (§10.6).
+    pub fn dirty_budget_release(&self, logical_blocks: u64) {
+        if logical_blocks == 0 {
+            return;
+        }
+        let repl = self
+            .geo
+            .as_ref()
+            .map_or(1u64, |g| u64::from(g.repl_data.max(1)));
+        let phys = logical_blocks.saturating_mul(repl);
+        self.alloc.with_mgr_mut(|m| {
+            m.dirty_used = m.dirty_used.saturating_sub(phys);
+            if m.dirty_used == 0 {
+                m.dirty_want = 0;
+            } else if m.dirty_want > m.dirty_grant {
+                m.dirty_want = m.dirty_used;
+            }
+        });
+    }
+
+    /// Current `(dirty_used, dirty_grant)` in physical blocks (for tests/metrics).
+    pub fn dirty_budget_state(&self) -> (u64, u64) {
+        self.alloc.with_mgr(|m| (m.dirty_used, m.dirty_grant))
+    }
+
     /// The disks that take new blocks, as the free space counts them.
     fn taking_disks(&self) -> Vec<(u32, u64)> {
         self.geo

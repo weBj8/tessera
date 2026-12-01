@@ -517,10 +517,11 @@ pub unsafe extern "C" fn tess_node_alloc_report(
     if !n.prepared.iter().any(|p| p.fs_id == fs) {
         return TESS_EINVAL;
     }
-    let Ok(r) = tess_proto::msg::AllocReport::from_slice(b) else {
+    let Ok((r, dirty_want)) = tess_proto::catalog::decode_alloc_report(b) else {
         return TESS_EINVAL;
     };
-    n.svc.alloc_report(Some(cookie), 0, fs, r);
+    n.svc
+        .alloc_report_with_budget(Some(cookie), 0, fs, r, dirty_want);
     0
 }
 

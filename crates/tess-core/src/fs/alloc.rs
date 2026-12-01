@@ -27,6 +27,10 @@ pub const ALLOC_STRIPES: usize = 64;
 /// node counts them.
 pub const RESERVE_BLOCKS: u64 = 64;
 
+/// Default unreserved dirty-data budget chunk (physical blocks) requested per
+/// top-up from the allocation manager (§10.6, §10.7).
+pub const DIRTY_BUDGET_CHUNK: u64 = 256;
+
 /// What [`Ctx::count_free`] counted.
 #[derive(Debug, Default)]
 pub struct Counted {
@@ -229,6 +233,16 @@ pub struct MgrState {
     /// Used inodes as this node counts them (mount count and its own
     /// changes): `statfs` until the manager knows them.
     pub used_local: i64,
+    /// Unreserved dirty-data blocks (physical) currently accounted to
+    /// buffered writes on this node (§10.6).
+    pub dirty_used: u64,
+    /// Unreserved dirty-data budget (physical blocks) currently granted by
+    /// the allocation manager (§10.6, §10.7).
+    pub dirty_grant: u64,
+    /// Target dirty-data budget (physical blocks) to request in the next
+    /// `AllocReport` (clamped after a short grant; trimmed to `dirty_used`
+    /// once satisfied so idle budget returns to the cluster).
+    pub dirty_want: u64,
 }
 
 impl MgrState {
@@ -325,8 +339,18 @@ impl MgrState {
         sum: Option<(tess_proto::msg::AllocSummary, Vec<(u16, u32)>)>,
         taking: &[u32],
     ) {
+        self.done_full(id, sum.map(|(s, h)| (s, h, self.dirty_grant)), taking);
+    }
+
+    /// [`MgrState::done`] with `EXT_ALLOC_HELD` and `EXT_DIRTY_BUDGET` grant.
+    pub fn done_full(
+        &mut self,
+        id: u64,
+        sum: Option<tess_proto::catalog::AllocSummaryFull>,
+        taking: &[u32],
+    ) {
         let f = self.inflight.remove(&id);
-        let Some((sum, peer_xw)) = sum else {
+        let Some((sum, peer_xw, dirty_grant)) = sum else {
             if let Some(f) = f {
                 if f.seed {
                     for ((disk, seg), free) in f.segs {
@@ -358,6 +382,10 @@ impl MgrState {
             }
             return;
         };
+        self.dirty_grant = dirty_grant;
+        // Trim excess want after the report completes so idle/unused shares
+        // return naturally on subsequent periodic reports.
+        self.dirty_want = self.dirty_used.min(dirty_grant);
         let mut v = MgrView::default();
         // Inserted one by one: collecting into `BTreeSet` pulls in `driftsort`
         // (4 KiB stack frame, over the 2 KiB kernel limit).

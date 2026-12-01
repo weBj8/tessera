@@ -447,6 +447,9 @@ struct tess_sb {
 	/* Free bytes at `free_at` (jiffies), for tess_write_space. */
 	atomic64_t free_est;
 	unsigned long free_at;
+	/* Cluster dirty-data budget exhaustion cooldown (§10.6). */
+	bool dirty_exhausted;
+	unsigned long dirty_sync_at;
 	/* Mount-wide structural barrier (§11.2): normal ops take read (per-CPU
 	 * fast path), structural barrier ops (add-disk, remount, withdraw,
 	 * expel, shutdown) take write. */
@@ -756,6 +759,9 @@ struct tess_inode {
 	u32 cap_exts;
 	unsigned long ext_gen;
 	atomic_long_t local_ext_gen;
+	/* Unreserved buffered-write blocks accounted to this inode (§10.6). */
+	atomic64_t unres_blocks;
+	u64 last_unres_blk;
 };
 
 /* Minimum interval between FILE_HEAT updates per inode per node (§17.4). */
@@ -1502,6 +1508,7 @@ void tess_fs_unregister(void);
 void tess_ioend_work(struct work_struct *w);
 void tess_alloc_sync(struct tess_sb *s, bool recount);
 int tess_alloc_sync_locked(struct tess_sb *s);
+void tess_dirty_release_inode(struct inode *inode, u64 blocks, bool drain_all);
 
 /* vfs/inode.c */
 extern const struct inode_operations tess_dir_iops;
