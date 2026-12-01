@@ -373,16 +373,111 @@ pub struct DirCache {
 /// Directories and entries the cache holds at most.
 const CACHE_DIRS: usize = 4096;
 const CACHE_ENTRIES: usize = 4 << 20;
+/// Directories with more than this many entries stream through bounded
+/// min-selection (`select_top_k`, §18a.5) instead of caching the full list.
+const CACHE_DIR_LIMIT: usize = 16_384;
+
+type DirId = (u64, u64);
+type DirTimes = (i64, i64);
+
+#[allow(clippy::unnecessary_cast)]
+fn dir_stat_key(fd: &OwnedFd) -> Result<(DirId, DirTimes), Errno> {
+    let st = fs::fstat(fd)?;
+    let id = (st.st_dev as u64, st.st_ino as u64);
+    let times = (
+        (st.st_mtime as i64) * 1_000_000_000 + st.st_mtime_nsec as i64,
+        (st.st_ctime as i64) * 1_000_000_000 + st.st_ctime_nsec as i64,
+    );
+    Ok((id, times))
+}
+
+fn read_dir_entry(fd: &OwnedFd, e: &fs::DirEntry) -> Option<Entry> {
+    let name = e.file_name().to_str().ok()?;
+    if name == "." || name == ".." || tess_s3::key::reserved(name) {
+        return None;
+    }
+    let dir = match e.file_type() {
+        fs::FileType::Directory => true,
+        fs::FileType::RegularFile => false,
+        fs::FileType::Unknown => match fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(s) => match fs::FileType::from_raw_mode(s.st_mode as _) {
+                fs::FileType::Directory => true,
+                fs::FileType::RegularFile => false,
+                _ => return None,
+            },
+            Err(_) => return None,
+        },
+        _ => return None,
+    };
+    Some(Entry {
+        name: name.to_owned(),
+        dir,
+    })
+}
 
 impl DirCache {
+    /// Incrementally patch a cached directory after a local put/mkdir without
+    /// discarding and re-reading the entire directory (§18a.5).
+    pub fn note_put(&self, dir_fd: &OwnedFd, name: &str, dir: bool) {
+        if tess_s3::key::reserved(name) {
+            return;
+        }
+        let Ok((id, times)) = dir_stat_key(dir_fd) else {
+            return;
+        };
+        let Ok(mut m) = self.map.lock() else {
+            return;
+        };
+        let Some((mt, ct, arc)) = m.get_mut(&id) else {
+            return;
+        };
+        let entry = Entry {
+            name: name.to_owned(),
+            dir,
+        };
+        let v = Arc::make_mut(arc);
+        if v.len() >= CACHE_DIR_LIMIT {
+            m.remove(&id);
+            return;
+        }
+        let pos = v.partition_point(|e| {
+            let a = e.name.as_bytes().iter().chain(e.dir.then_some(&b'/'));
+            let b = entry
+                .name
+                .as_bytes()
+                .iter()
+                .chain(entry.dir.then_some(&b'/'));
+            a.cmp(b) == std::cmp::Ordering::Less
+        });
+        if v.get(pos) != Some(&entry) {
+            v.insert(pos, entry);
+        }
+        *mt = times.0;
+        *ct = times.1;
+    }
+
+    /// Incrementally patch a cached directory after a local unlink/rmdir (§18a.5).
+    pub fn note_delete(&self, dir_fd: &OwnedFd, name: &str, dir: bool) {
+        let Ok((id, times)) = dir_stat_key(dir_fd) else {
+            return;
+        };
+        let Ok(mut m) = self.map.lock() else {
+            return;
+        };
+        let Some((mt, ct, arc)) = m.get_mut(&id) else {
+            return;
+        };
+        let v = Arc::make_mut(arc);
+        if let Some(pos) = v.iter().position(|e| e.name == name && e.dir == dir) {
+            v.remove(pos);
+        }
+        *mt = times.0;
+        *ct = times.1;
+    }
+
     #[allow(clippy::unnecessary_cast)]
     fn entries(&self, fd: &OwnedFd) -> Result<Arc<Vec<Entry>>, Errno> {
-        let st = fs::fstat(fd)?;
-        let id = (st.st_dev as u64, st.st_ino as u64);
-        let times = (
-            (st.st_mtime as i64) * 1_000_000_000 + st.st_mtime_nsec as i64,
-            (st.st_ctime as i64) * 1_000_000_000 + st.st_ctime_nsec as i64,
-        );
+        let (id, times) = dir_stat_key(fd)?;
         if let Ok(m) = self.map.lock()
             && let Some((mt, ct, v)) = m.get(&id)
             && (*mt, *ct) == times
@@ -392,33 +487,15 @@ impl DirCache {
         let mut v = Vec::new();
         for e in fs::Dir::read_from(fd)? {
             let e = e?;
-            let Ok(name) = e.file_name().to_str() else {
-                continue;
-            };
-            if name == "." || name == ".." || tess_s3::key::reserved(name) {
-                continue;
+            if let Some(ent) = read_dir_entry(fd, &e) {
+                v.push(ent);
             }
-            let dir = match e.file_type() {
-                fs::FileType::Directory => true,
-                fs::FileType::RegularFile => false,
-                fs::FileType::Unknown => match fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) {
-                    Ok(s) => match fs::FileType::from_raw_mode(s.st_mode as _) {
-                        fs::FileType::Directory => true,
-                        fs::FileType::RegularFile => false,
-                        _ => continue,
-                    },
-                    Err(_) => continue,
-                },
-                _ => continue,
-            };
-            v.push(Entry {
-                name: name.to_owned(),
-                dir,
-            });
         }
         list::sort(&mut v);
         let v = Arc::new(v);
-        if let Ok(mut m) = self.map.lock() {
+        if v.len() <= CACHE_DIR_LIMIT
+            && let Ok(mut m) = self.map.lock()
+        {
             let total: usize = m.values().map(|(_, _, e)| e.len()).sum();
             if m.len() >= CACHE_DIRS || total + v.len() > CACHE_ENTRIES {
                 m.clear();
@@ -428,6 +505,66 @@ impl DirCache {
             }
         }
         Ok(v)
+    }
+
+    /// Bounded-memory listing of directory `fd`: hits the cache when warm,
+    /// caches small directories (`<= CACHE_DIR_LIMIT`), and streams larger
+    /// directories directly through `list::select_top_k` (`O(limit)` memory,
+    /// §18a.5).
+    fn entries_window(
+        &self,
+        fd: &OwnedFd,
+        dir: &str,
+        np: Option<&str>,
+        marker: &str,
+        limit: usize,
+    ) -> Result<(Arc<Vec<Entry>>, bool), Errno> {
+        let (id, times) = dir_stat_key(fd)?;
+        if let Ok(m) = self.map.lock()
+            && let Some((mt, ct, v)) = m.get(&id)
+            && (*mt, *ct) == times
+        {
+            return Ok((v.clone(), false));
+        }
+        let mut small: Option<Vec<Entry>> = Some(Vec::new());
+        let mut streamed: Vec<Entry> = Vec::new();
+        let mut has_more = false;
+        let mut raw_iter = fs::Dir::read_from(fd)?;
+        while let Some(res) = raw_iter.next() {
+            let e = res?;
+            let Some(ent) = read_dir_entry(fd, &e) else {
+                continue;
+            };
+            if let Some(v) = small.as_mut() {
+                v.push(ent);
+                if v.len() > CACHE_DIR_LIMIT {
+                    // Spill into bounded O(limit) top-k selection for the rest of the dir.
+                    let taken = small.take().unwrap_or_default();
+                    let rest = raw_iter.filter_map(|r| r.ok().and_then(|d| read_dir_entry(fd, &d)));
+                    let (top, more) =
+                        list::select_top_k(taken.into_iter().chain(rest), dir, np, marker, limit);
+                    streamed = top;
+                    has_more = more;
+                    break;
+                }
+            }
+        }
+        if let Some(mut v) = small {
+            list::sort(&mut v);
+            let v = Arc::new(v);
+            if let Ok(mut m) = self.map.lock() {
+                let total: usize = m.values().map(|(_, _, e)| e.len()).sum();
+                if m.len() >= CACHE_DIRS || total + v.len() > CACHE_ENTRIES {
+                    m.clear();
+                }
+                if v.len() <= CACHE_ENTRIES {
+                    m.insert(id, (times.0, times.1, v.clone()));
+                }
+            }
+            Ok((v, false))
+        } else {
+            Ok((Arc::new(streamed), has_more))
+        }
     }
 }
 
@@ -501,6 +638,39 @@ impl list::Tree for Tree<'_> {
         Some(Arc::new(all))
     }
 
+    fn entries_window(
+        &mut self,
+        dir: &str,
+        np: Option<&str>,
+        marker: &str,
+        limit: usize,
+    ) -> Option<(Arc<Vec<Entry>>, bool)> {
+        if self.versions {
+            return self.entries(dir).map(|v| (v, false));
+        }
+        if dir.starts_with('/') || dir.contains("//") {
+            return None;
+        }
+        let path = dir.trim_end_matches('/');
+        let fd = match self.bucket.open(path, OFlags::RDONLY | OFlags::DIRECTORY) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::XDEV | Errno::LOOP | Errno::NAMETOOLONG) => {
+                return None;
+            }
+            Err(e) => {
+                self.error.get_or_insert(e);
+                return None;
+            }
+        };
+        match self.cache.entries_window(&fd, dir, np, marker, limit) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                self.error.get_or_insert(e);
+                None
+            }
+        }
+    }
+
     fn is_dir_object(&mut self, dir: &str) -> bool {
         if dir.starts_with('/') || dir.contains("//") {
             return false;
@@ -512,6 +682,127 @@ impl list::Tree for Tree<'_> {
             .and_then(record_of)
             .is_some_and(|r| r.dir)
     }
+}
+
+/// Split a range copy `(src_off, dst_off, len)` on a file system with data
+/// block size `blk_size` into `(prefix_copy, aligned_donate, suffix_copy)`
+/// bytes (§18a.4). When `src_off` and `dst_off` have different alignments mod
+/// `blk_size`, nothing is block-aligned and `(len, 0, 0)` is returned.
+pub fn plan_donate_range(src_off: u64, dst_off: u64, len: u64, blk_size: u64) -> (u64, u64, u64) {
+    if blk_size == 0 || !blk_size.is_power_of_two() || len < blk_size {
+        return (len, 0, 0);
+    }
+    let mask = blk_size - 1;
+    if (src_off & mask) != (dst_off & mask) {
+        return (len, 0, 0);
+    }
+    let rem = src_off & mask;
+    let prefix = if rem == 0 { 0 } else { blk_size - rem };
+    if prefix >= len {
+        return (len, 0, 0);
+    }
+    let after_prefix = len - prefix;
+    let donate = after_prefix & !mask;
+    let suffix = after_prefix - donate;
+    (prefix, donate, suffix)
+}
+
+#[repr(C)]
+struct TessDonateReq {
+    src_fd: i32,
+    flags: u32,
+    src_off: u64,
+    dst_off: u64,
+    len: u64,
+    donated: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<TessDonateReq>() == 40);
+/// `_IOWR('T', 0x11, struct tess_donate_req)` matching `kernel/tessera.h`.
+const TESS_IOC_DONATE_BLOCKS: rustix::ioctl::Opcode =
+    rustix::ioctl::opcode::read_write::<TessDonateReq>(b'T', 0x11);
+
+#[allow(unsafe_code)]
+fn donate_ioctl(
+    src: &File,
+    src_off: u64,
+    dst: &File,
+    dst_off: u64,
+    len: u64,
+) -> Result<u64, Errno> {
+    use std::os::fd::AsRawFd;
+    let mut req = TessDonateReq {
+        src_fd: src.as_raw_fd(),
+        flags: 0,
+        src_off,
+        dst_off,
+        len,
+        donated: 0,
+    };
+    // SAFETY: `TESS_IOC_DONATE_BLOCKS` expects a mutable `TessDonateReq` pointer.
+    let ctl = unsafe {
+        rustix::ioctl::Updater::<{ TESS_IOC_DONATE_BLOCKS }, TessDonateReq>::new(&mut req)
+    };
+    // SAFETY: `dst` is a valid open file descriptor; `req` lives across the syscall.
+    unsafe { rustix::ioctl::ioctl(dst, ctl) }?;
+    Ok(req.donated)
+}
+
+/// Append `len` bytes from `src` at `src_off` to `dst` at `dst_off`, donating
+/// whole-block aligned runs via `TESS_IOC_DONATE_BLOCKS` when supported and
+/// copying only unaligned boundary bytes or non-donatable blocks (§18a.4).
+/// Returns `(donated_bytes, copied_bytes)`.
+pub fn donate_or_copy_range(
+    src: &File,
+    src_off: u64,
+    dst: &File,
+    dst_off: u64,
+    len: u64,
+) -> Result<(u64, u64), Errno> {
+    use std::io::{Seek, SeekFrom};
+    let blk_size = fs::fstat(dst).map_or(65_536, |st| (st.st_blksize as u64).max(4096));
+    let (prefix, donate_len, suffix) = plan_donate_range(src_off, dst_off, len, blk_size);
+    let mut donated_total = 0u64;
+    let mut copied_total = 0u64;
+    let mut s_off = src_off;
+    let mut d_off = dst_off;
+
+    if prefix > 0 {
+        copy_range(src, s_off, dst, prefix)?;
+        s_off += prefix;
+        d_off += prefix;
+        copied_total += prefix;
+    }
+    if donate_len > 0 {
+        match donate_ioctl(src, s_off, dst, d_off, donate_len) {
+            Ok(got) if got > 0 => {
+                donated_total += got;
+                s_off += got;
+                d_off += got;
+                let mut d = dst;
+                d.seek(SeekFrom::Start(d_off))
+                    .map_err(|e| Errno::from_io_error(&e).unwrap_or(Errno::IO))?;
+                let rem = donate_len - got;
+                if rem > 0 {
+                    copy_range(src, s_off, dst, rem)?;
+                    s_off += rem;
+                    copied_total += rem;
+                }
+            }
+            Ok(_)
+            | Err(Errno::NOTTY | Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL | Errno::ACCESS) => {
+                copy_range(src, s_off, dst, donate_len)?;
+                s_off += donate_len;
+                copied_total += donate_len;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if suffix > 0 {
+        copy_range(src, s_off, dst, suffix)?;
+        copied_total += suffix;
+    }
+    Ok((donated_total, copied_total))
 }
 
 /// Copy `len` bytes of `src` from `off` to the end of `dst`.
@@ -550,4 +841,40 @@ fn copy_by_read(src: &File, mut off: u64, dst: &File, mut len: u64) -> Result<()
         len -= n as u64;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn plan_donate_10gib_multipart_writes_under_1_percent() {
+        // 10 GiB upload: 1,024 parts of 10 MiB each (multiple of 64 KiB and 2 MiB;
+        // also test 4 MiB aligned parts of 8 MiB).
+        for (blk_size, part_size, n_parts) in [
+            (64 * 1024u64, 10 * 1024 * 1024u64, 1024u64),
+            (4 * 1024 * 1024u64, 8 * 1024 * 1024u64, 1280u64),
+        ] {
+            let total = part_size * n_parts;
+            let mut dst_off = 0u64;
+            let mut donated = 0u64;
+            let mut copied = 0u64;
+            for _ in 0..n_parts {
+                let (pre, don, suf) = plan_donate_range(0, dst_off, part_size, blk_size);
+                copied += pre + suf;
+                donated += don;
+                dst_off += part_size;
+            }
+            assert_eq!(donated + copied, total);
+            assert_eq!(copied, 0, "block-aligned parts must copy 0 bytes");
+            assert!(copied * 100 < total);
+        }
+        // Final unaligned tail part (e.g. 500 KiB + 123 B) copies only the 123 B tail!
+        let tail = 500 * 1024 + 123u64;
+        let (pre, don, suf) = plan_donate_range(0, 10 << 30, tail, 64 * 1024);
+        assert_eq!(pre, 0);
+        assert_eq!(don, 7 * 64 * 1024);
+        assert_eq!(suf, tail - don);
+    }
 }

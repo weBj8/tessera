@@ -9,6 +9,7 @@
 //! marker is skipped without being read.
 
 use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,12 +47,87 @@ pub fn sort(v: &mut [Entry]) {
     v.sort_unstable_by(Entry::cmp_key);
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeapEntry(Entry);
+
+impl Ord for HeapEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.cmp_key(&other.0)
+    }
+}
+
+impl PartialOrd for HeapEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Bounded-memory single-pass selection of up to `limit` smallest entries in
+/// S3 order within directory `dir` that lie after `marker` and match optional
+/// name prefix `np` (§18a.5). Returns `(selected_sorted, has_more)`, keeping
+/// heap memory bounded to `O(limit)` regardless of total directory size.
+pub fn select_top_k<I: IntoIterator<Item = Entry>>(
+    entries: I,
+    dir: &str,
+    np: Option<&str>,
+    marker: &str,
+    limit: usize,
+) -> (Vec<Entry>, bool) {
+    if limit == 0 {
+        return (Vec::new(), false);
+    }
+    let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(limit.saturating_add(1));
+    let mut overflowed = false;
+    for e in entries {
+        if let Some(p) = np
+            && !e.name.starts_with(p)
+        {
+            continue;
+        }
+        let f = e.full(dir);
+        let before = if e.dir {
+            f.as_str() < marker && !marker.starts_with(&f)
+        } else {
+            f.as_str() <= marker
+        };
+        if before {
+            continue;
+        }
+        let item = HeapEntry(e);
+        if heap.len() < limit {
+            heap.push(item);
+        } else if let Some(top) = heap.peek() {
+            overflowed = true;
+            if item < *top {
+                let _ = heap.pop();
+                heap.push(item);
+            }
+        }
+    }
+    let mut out: Vec<Entry> = heap.into_sorted_vec().into_iter().map(|h| h.0).collect();
+    // `BinaryHeap::into_sorted_vec` returns ascending order for a max-heap.
+    let _ = &mut out;
+    (out, overflowed)
+}
+
 /// The directory tree of a bucket.
 pub trait Tree {
     /// The entries of directory `dir` (`""` for the bucket's directory,
     /// else `a/b/`), sorted with [`sort`], regular files and directories
     /// only, without the gateway's names; `None` if it isn't a directory.
     fn entries(&mut self, dir: &str) -> Option<Arc<Vec<Entry>>>;
+    /// Bounded-memory window of up to `limit` entries after `marker` matching
+    /// `np`, returning `(entries_sorted, has_more)`. Implementations backed
+    /// by large uncached directories stream directly into [`select_top_k`].
+    fn entries_window(
+        &mut self,
+        dir: &str,
+        _np: Option<&str>,
+        _marker: &str,
+        _limit: usize,
+    ) -> Option<(Arc<Vec<Entry>>, bool)> {
+        self.entries(dir).map(|v| (v, false))
+    }
     /// Whether directory `dir` (`a/b/`) is a directory object.
     fn is_dir_object(&mut self, dir: &str) -> bool;
 }
@@ -142,46 +218,68 @@ impl<T: Tree> Walk<'_, T> {
         {
             return false;
         }
-        let Some(entries) = self.tree.entries(dir) else {
-            return true;
-        };
-        // Skip what lies wholly before the marker, then what does not
-        // match the prefix: both are runs at the start of the sorted list.
-        let mut start = entries.partition_point(|e| {
-            let f = e.full(dir);
-            if e.dir {
-                f.as_str() < m && !m.starts_with(&f)
-            } else {
-                f.as_str() <= m
-            }
-        });
-        if let Some(np) = np {
-            let probe = Entry {
-                name: np.to_owned(),
-                dir: false,
+        let mut cur_marker = m.to_owned();
+        loop {
+            let need = self
+                .p
+                .max
+                .saturating_sub(self.out.items.len())
+                .saturating_add(1);
+            let Some((entries, has_more)) =
+                self.tree.entries_window(dir, np, cur_marker.as_str(), need)
+            else {
+                return true;
             };
-            start = start.max(entries.partition_point(|e| e.cmp_key(&probe) == Ordering::Less));
-        }
-        for e in entries.get(start..).unwrap_or_default() {
-            if let Some(np) = np
-                && !e.name.starts_with(np)
-            {
+            // Skip what lies wholly before the marker, then what does not
+            // match the prefix: both are runs at the start of the sorted list.
+            let mut start = entries.partition_point(|e| {
+                let f = e.full(dir);
+                if e.dir {
+                    f.as_str() < cur_marker.as_str() && !cur_marker.starts_with(&f)
+                } else {
+                    f.as_str() <= cur_marker.as_str()
+                }
+            });
+            if let Some(np) = np {
+                let probe = Entry {
+                    name: np.to_owned(),
+                    dir: false,
+                };
+                start = start.max(entries.partition_point(|e| e.cmp_key(&probe) == Ordering::Less));
+            }
+            let mut last_seen: Option<String> = None;
+            for e in entries.get(start..).unwrap_or_default() {
+                if let Some(np) = np
+                    && !e.name.starts_with(np)
+                {
+                    break;
+                }
+                let full = e.full(dir);
+                last_seen = Some(full.clone());
+                let go_on = if e.dir {
+                    if let Some(cp) = self.group(&full) {
+                        let cp = cp.to_owned();
+                        self.prefix(&cp)
+                    } else {
+                        self.walk(&full, None)
+                    }
+                } else {
+                    self.key(full)
+                };
+                if !go_on {
+                    return false;
+                }
+            }
+            if !has_more {
                 break;
             }
-            let full = e.full(dir);
-            let go_on = if e.dir {
-                if let Some(cp) = self.group(&full) {
-                    let cp = cp.to_owned();
-                    self.prefix(&cp)
-                } else {
-                    self.walk(&full, None)
-                }
-            } else {
-                self.key(full)
+            let Some(next_m) = last_seen else {
+                break;
             };
-            if !go_on {
-                return false;
+            if next_m <= cur_marker {
+                break;
             }
+            cur_marker = next_m;
         }
         true
     }
@@ -436,5 +534,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn select_top_k_matches_full_sort_in_bounded_memory() {
+        let mut raw: Vec<Entry> = (0..25_000u32)
+            .map(|i| {
+                let h = i.wrapping_mul(2_654_435_761);
+                Entry {
+                    name: format!("obj-{h:08x}-{i:05}"),
+                    dir: i % 97 == 0,
+                }
+            })
+            .collect();
+        let mut full = raw.clone();
+        sort(&mut full);
+
+        for (np, marker) in [
+            (None, ""),
+            (None, "obj-80000000"),
+            (Some("obj-a"), "obj-a4000000"),
+        ] {
+            let (got, has_more) = select_top_k(raw.clone(), "", np, marker, 1001);
+            let want_all: Vec<Entry> = full
+                .iter()
+                .filter(|e| np.is_none_or(|p| e.name.starts_with(p)))
+                .filter(|e| {
+                    let f = e.full("");
+                    if e.dir {
+                        !(f.as_str() < marker && !marker.starts_with(&f))
+                    } else {
+                        f.as_str() > marker
+                    }
+                })
+                .cloned()
+                .collect();
+            let want: Vec<Entry> = want_all.iter().take(1001).cloned().collect();
+            assert_eq!(got, want);
+            assert_eq!(has_more, want_all.len() > 1001);
+        }
+        raw.clear();
     }
 }

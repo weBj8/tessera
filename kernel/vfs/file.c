@@ -15,6 +15,7 @@
  * drops those of bytes newly held.
  */
 #include <linux/fiemap.h>
+#include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/fadvise.h>
 #include <linux/falloc.h>
@@ -2477,6 +2478,91 @@ static void tess_pattern_read(struct file *file, loff_t off, size_t len)
 		for (k = 0; k < -pf_len; k++)
 			prefetch_range(file, pf_off + k * stride, len);
 	}
+}
+
+/* Zero-copy block donation: TESS_IOC_DONATE_BLOCKS (§18a.4). */
+long tess_donate_ioctl(struct file *file, void __user *arg)
+{
+	struct inode *dst = file_inode(file);
+	struct tess_sb *s = TESS_SB(dst->i_sb);
+	struct tess_donate_req req;
+	struct file *src_file;
+	struct inode *src;
+	u64 bs = s->block_size, total_blks, done_blks = 0;
+	int err = 0;
+
+	if (!S_ISREG(dst->i_mode) || !(file->f_mode & FMODE_WRITE) ||
+	    tess_is_snap_ino(dst->i_ino))
+		return -EINVAL;
+	if (copy_from_user(&req, arg, sizeof(req)))
+		return -EFAULT;
+	if (req.flags || !req.len || (req.src_off % bs) || (req.dst_off % bs) ||
+	    (req.len % bs))
+		return -EINVAL;
+	src_file = fget(req.src_fd);
+	if (!src_file)
+		return -EBADF;
+	src = file_inode(src_file);
+	if (!S_ISREG(src->i_mode) || !(src_file->f_mode & FMODE_WRITE) ||
+	    src->i_sb != dst->i_sb || src == dst || tess_is_snap_ino(src->i_ino)) {
+		fput(src_file);
+		return -EINVAL;
+	}
+	lock_two_nondirectories(dst, src);
+	err = filemap_write_and_wait_range(src->i_mapping, req.src_off,
+					   req.src_off + req.len - 1);
+	if (!err)
+		err = filemap_write_and_wait_range(dst->i_mapping, req.dst_off,
+						   req.dst_off + req.len - 1);
+	if (!err)
+		err = tess_range_get(src, req.src_off, req.len, true);
+	if (!err) {
+		err = tess_range_get(dst, req.dst_off, req.len, true);
+		if (err)
+			tess_range_put(src, req.src_off, req.len, true);
+	}
+	if (!err) {
+		total_blks = req.len / bs;
+		while (done_blks < total_blks) {
+			u64 step = 0;
+
+			err = tess_meta_begin(s, TESS_MODE_XW);
+			if (err)
+				break;
+			err = TESS_RUN(s, tess_fs_donate_blocks(
+						  s->fs, dst->i_ino,
+						  (req.dst_off / bs) + done_blks,
+						  src->i_ino,
+						  (req.src_off / bs) + done_blks,
+						  total_blks - done_blks,
+						  tess_now(), &step));
+			tess_meta_end(s);
+			if (err || step == 0)
+				break;
+			done_blks += step;
+		}
+		if (done_blks > 0) {
+			u64 bytes = done_blks * bs;
+
+			tess_extcache_invalidate(src);
+			tess_extcache_invalidate(dst);
+			truncate_inode_pages_range(src->i_mapping, req.src_off,
+						   req.src_off + bytes - 1);
+			truncate_inode_pages_range(dst->i_mapping, req.dst_off,
+						   req.dst_off + bytes - 1);
+			if (req.dst_off + bytes > i_size_read(dst))
+				i_size_write(dst, req.dst_off + bytes);
+			err = 0;
+		}
+		tess_range_put(dst, req.dst_off, req.len, true);
+		tess_range_put(src, req.src_off, req.len, true);
+	}
+	unlock_two_nondirectories(dst, src);
+	fput(src_file);
+	req.donated = done_blks * bs;
+	if (!err && copy_to_user(arg, &req, sizeof(req)))
+		return -EFAULT;
+	return err;
 }
 
 /* Hinted prefetch: TESS_IOC_PREFETCH (§11.5). */

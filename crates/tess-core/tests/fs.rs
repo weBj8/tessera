@@ -8985,3 +8985,111 @@ fn data_csum_arbitrates_corrupt_replica_and_clears_on_inplace_overwrite() {
     let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(rep.clean(), "{:?}", rep.problems);
 }
+
+/// Zero-copy block donation (`Fs::donate_blocks`, §18a.4):
+/// - moves whole-block aligned private `BlockPtr`s from multipart part files
+///   into the target object inode with 0 new block allocations and 0 data copies;
+/// - stops cleanly before snapshot-shared blocks so snapshot data is never stolen;
+/// - remount and offline `fsck` report 0 problems.
+#[test]
+fn donate_blocks_zero_copy_multipart_assembly_and_snapshot_safety() {
+    use tess_core::fs::bmap::Create;
+
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let bs = fs.block_size() as usize;
+
+    // Create two 4-block part files (256 KiB each) and record their physical locations.
+    let p1 = create(&mut fs, &mut d, ROOT, "part1", mode::S_IFREG | 0o644).unwrap();
+    let p2 = create(&mut fs, &mut d, ROOT, "part2", mode::S_IFREG | 0o644).unwrap();
+    let dst = create(&mut fs, &mut d, ROOT, "object", mode::S_IFREG | 0o644).unwrap();
+    let mut orig_locs = Vec::new();
+    for (idx, part) in [p1, p2].into_iter().enumerate() {
+        for blk in 0..4u64 {
+            let (loc, _, _, _) = drive(&mut fs, &mut d, |x| {
+                x.map_copies_bytes(part, blk, bs as u32, Create::Whole)
+            })
+            .unwrap()
+            .unwrap();
+            let byte = ((idx as u8) * 16) + blk as u8 + 1;
+            d.put(loc, &vec![byte; bs]);
+            drive(&mut fs, &mut d, |x| x.written(part, blk)).unwrap();
+            orig_locs.push((loc, byte));
+        }
+        drive(&mut fs, &mut d, |x| {
+            x.setattr(
+                part,
+                SetAttr {
+                    size: Some(4 * bs as u64),
+                    grow: true,
+                    ..Default::default()
+                },
+                now(),
+            )
+        })
+        .unwrap();
+    }
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    let free_before = fs.statfs().unwrap().free_blocks;
+
+    // Donate all 4 blocks of p1 -> dst[0..4] and all 4 blocks of p2 -> dst[4..8].
+    let d1 = drive(&mut fs, &mut d, |x| {
+        x.donate_blocks(dst, 0, p1, 0, 4, now())
+    })
+    .unwrap();
+    let d2 = drive(&mut fs, &mut d, |x| {
+        x.donate_blocks(dst, 4, p2, 0, 4, now())
+    })
+    .unwrap();
+    assert_eq!((d1, d2), (4, 4));
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+
+    // ZERO new data blocks allocated!
+    assert_eq!(fs.statfs().unwrap().free_blocks, free_before);
+    assert_eq!(drive(&mut fs, &mut d, |x| x.getattr(p1)).unwrap().blocks, 0);
+    assert_eq!(drive(&mut fs, &mut d, |x| x.getattr(p2)).unwrap().blocks, 0);
+    let dst_attr = drive(&mut fs, &mut d, |x| x.getattr(dst)).unwrap();
+    assert_eq!(dst_attr.size, 8 * bs as u64);
+    assert_eq!(dst_attr.blocks, 8 * (bs as u64 / 512));
+
+    // Target blocks point to the EXACT original physical disk locations (0 bytes copied)!
+    for (blk, &(want_loc, want_byte)) in orig_locs.iter().enumerate() {
+        let (got_loc, _) = drive(&mut fs, &mut d, |x| x.map(dst, blk as u64, false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_loc, want_loc);
+        assert!(d.read(got_loc, bs).iter().all(|&b| b == want_byte));
+    }
+
+    // Snapshot safety: a block shared with a snapshot must NOT be donated out of src.
+    let p3 = create(&mut fs, &mut d, ROOT, "part3", mode::S_IFREG | 0o644).unwrap();
+    let (l3, _, _, _) = drive(&mut fs, &mut d, |x| {
+        x.map_copies_bytes(p3, 0, bs as u32, Create::Whole)
+    })
+    .unwrap()
+    .unwrap();
+    d.put(l3, &vec![0x77; bs]);
+    drive(&mut fs, &mut d, |x| x.written(p3, 0)).unwrap();
+    let s1 = drive(&mut fs, &mut d, |x| x.snapshot_create(b"s_don", now())).unwrap();
+    let d3 = drive(&mut fs, &mut d, |x| {
+        x.donate_blocks(dst, 8, p3, 0, 1, now())
+    })
+    .unwrap();
+    assert_eq!(d3, 0, "snapshot-shared block must not be donated");
+    fs.set_view(Some(s1));
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.map(p3, 0, false))
+            .unwrap()
+            .unwrap()
+            .0,
+        l3
+    );
+    fs.set_view(None);
+
+    while !drive(&mut fs, &mut d, |x| x.snapshot_delete_step(b"s_don")).unwrap() {}
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    let mut fs = d.mount(id, 0);
+    let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
+}

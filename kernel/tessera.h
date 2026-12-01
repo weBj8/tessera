@@ -822,6 +822,23 @@ struct tess_prefetch {
 
 long tess_prefetch_ioctl(struct file *file, void __user *arg);
 
+/*
+ * Zero-copy block donation (§18a.4): `ioctl(dst_fd, TESS_IOC_DONATE_BLOCKS, &d)`
+ * moves whole-block aligned private pointers from `src_fd` into `dst_fd`.
+ */
+struct tess_donate_req {
+	__s32 src_fd;
+	__u32 flags;		/* 0 */
+	__u64 src_off;
+	__u64 dst_off;
+	__u64 len;
+	__u64 donated;		/* bytes donated (output) */
+};
+
+#define TESS_IOC_DONATE_BLOCKS _IOWR('T', 0x11, struct tess_donate_req)
+
+long tess_donate_ioctl(struct file *file, void __user *arg);
+
 static inline struct tess_inode *TESS_I(struct inode *inode)
 {
 	return container_of(inode, struct tess_inode, vfs);

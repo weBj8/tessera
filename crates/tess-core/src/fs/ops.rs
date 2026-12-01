@@ -6442,6 +6442,111 @@ impl<L: LockBackend> Fs<L> {
         })
     }
 
+    /// Atomically move up to `count` whole-block aligned private `BlockPtr`s
+    /// from `src_ino` (`src_first..`) into holes of `dst_ino` (`dst_first..`)
+    /// without copying data blocks (§18a.4, zero-copy multipart assembly).
+    ///
+    /// Stops at the first block that is shared with a snapshot, not a full
+    /// data block, unwritten, or already mapped in `dst_ino`, and returns the
+    /// number of blocks donated in this bounded transaction (at most 256 per
+    /// call; caller loops while `donated > 0` and falls back to copy for any
+    /// remaining unaligned or snapshot-shared bytes).
+    #[inline(never)]
+    pub fn donate_blocks(
+        &mut self,
+        dst_ino: u64,
+        dst_first: u64,
+        src_ino: u64,
+        src_first: u64,
+        count: u64,
+        now: Ts,
+    ) -> Result<u64, FsError> {
+        use tess_format::addr::{BIRTH_EPOCH_MASK, BlockPtr};
+        self.ready()?;
+        if count == 0
+            || dst_ino == src_ino
+            || dst_ino < sysino::FIRST_USER
+            || src_ino < sysino::FIRST_USER
+        {
+            return Err(FsError::Inval);
+        }
+        let batch = count.min(256);
+        self.run(|c| {
+            let (lo, hi) = if src_ino < dst_ino {
+                (src_ino, dst_ino)
+            } else {
+                (dst_ino, src_ino)
+            };
+            c.need(
+                tess_proto::types::TokenKey::InodeObj { ino: lo },
+                tess_proto::types::Mode::Xw,
+            )?;
+            c.need(
+                tess_proto::types::TokenKey::InodeObj { ino: hi },
+                tess_proto::types::Mode::Xw,
+            )?;
+            let ds = c.inode(src_ino)?;
+            let dd = c.inode(dst_ino)?;
+            if ds.mode & mode::S_IFMT != mode::S_IFREG || dd.mode & mode::S_IFMT != mode::S_IFREG {
+                return Err(FsError::Inval);
+            }
+            if ds.flags & inode::iflags::INLINE_DATA != 0 {
+                return Ok(0);
+            }
+            let dbs = c.geo.data_block_size();
+            let d_sub = c.geo.data_block_sys_subs();
+            let max_dst = c.max_blocks(&dd);
+            if dst_first.checked_add(batch).is_none_or(|e| e > max_dst) {
+                return Err(FsError::TooBig);
+            }
+            if dd.flags & inode::iflags::INLINE_DATA != 0 {
+                c.promote_inline(dst_ino, d_sub)?;
+            }
+            let mut donated = 0u64;
+            for i in 0..batch {
+                let sb = src_first.checked_add(i).ok_or(FsError::Inval)?;
+                let db = dst_first.checked_add(i).ok_or(FsError::Inval)?;
+                if c.bmap(dst_ino, db, Create::No)?.is_some() {
+                    break;
+                }
+                match c.bmap(src_ino, sb, Create::No)? {
+                    None => {
+                        donated += 1;
+                    }
+                    Some(m) => {
+                        if m.ptr.nsub != d_sub || m.unwritten || c.shared(src_ino, &m.ptr)? {
+                            break;
+                        }
+                        let Some(mut p) = c.remap(src_ino, sb, |_| Ok(BlockPtr::NULL))? else {
+                            break;
+                        };
+                        c.add_nsub_count(src_ino, p.nsub, false)?;
+                        p.birth = (p.birth & !BIRTH_EPOCH_MASK) | c.geo.snap_epoch;
+                        c.bmap(dst_ino, db, Create::Place(p))?;
+                        donated += 1;
+                    }
+                }
+            }
+            if donated > 0 {
+                let mut ds2 = c.inode(src_ino)?;
+                ds2.ctime = super::mono_ctime(ds2.ctime, now);
+                ds2.change_count += 1;
+                c.put_inode(src_ino, &ds2)?;
+
+                let mut dd2 = c.inode(dst_ino)?;
+                let end_bytes = (dst_first + donated).saturating_mul(dbs);
+                if end_bytes > dd2.size {
+                    dd2.size = end_bytes;
+                }
+                dd2.mtime = now;
+                dd2.ctime = super::mono_ctime(dd2.ctime, now);
+                dd2.change_count += 1;
+                c.put_inode(dst_ino, &dd2)?;
+            }
+            Ok(donated)
+        })
+    }
+
     /// One step of the shift recorded in `ino` (at most `budget` blocks):
     /// frees the collapsed range, then moves the blocks past it, then sets
     /// the new size and clears the record, each in one transaction with

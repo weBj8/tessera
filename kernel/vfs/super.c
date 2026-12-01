@@ -542,6 +542,8 @@ long tess_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	switch (cmd) {
 	case TESS_IOC_PREFETCH:
 		return tess_prefetch_ioctl(file, (void __user *)arg);
+	case TESS_IOC_DONATE_BLOCKS:
+		return tess_donate_ioctl(file, (void __user *)arg);
 	case FS_IOC_SHUTDOWN:
 		if (!capable(CAP_SYS_ADMIN))
 			return -EPERM;

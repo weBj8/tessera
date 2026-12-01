@@ -703,6 +703,7 @@ fn finish_file(
 #[allow(clippy::too_many_arguments)]
 fn finish_object(
     b: &Bucket,
+    cache: &fsops::DirCache,
     nf: NewFile,
     mut rec: Record,
     parents: &[&str],
@@ -722,6 +723,9 @@ fn finish_object(
     fsops::set_record(&nf.file, &rec).map_err(|e| s3err(e, S3Error::internal))?;
     rustix::fs::fsync(&nf.file).map_err(|e| s3err(e, S3Error::internal))?;
     versions::publish(b, nf, &rec, parents, name, mode, noreplace)?;
+    if let Ok(dir_fd) = b.dir(parents) {
+        cache.note_put(&dir_fd, name, false);
+    }
     Ok(rec)
 }
 
@@ -869,10 +873,11 @@ async fn put_object(c: &mut Ctx) -> Result<Res, S3Error> {
         tags,
         ..Record::default()
     };
+    let cache = c.st.cache.clone();
     let rec = as_user(&c.ident, move || {
         let b = open_bucket(&p2, any)?;
         let segs: Vec<&str> = d2.iter().map(String::as_str).collect();
-        finish_object(&b, r.file, rec, &segs, &name, mode, noreplace)
+        finish_object(&b, &cache, r.file, rec, &segs, &name, mode, noreplace)
     })
     .await?;
     let mut h = vec![("etag", quoted(&rec.etag))];
@@ -1302,10 +1307,22 @@ fn delete_versioned(
 async fn delete_object(c: &Ctx) -> Result<Res, S3Error> {
     let path = c.bucket_path()?;
     let k = c.key().to_owned();
-    let (any, mode, vid) = (c.st.any_fs, c.mode(), c.vid().map(str::to_owned));
+    let (any, mode, vid, cache) = (
+        c.st.any_fs,
+        c.mode(),
+        c.vid().map(str::to_owned),
+        c.st.cache.clone(),
+    );
     let d = as_user(&c.ident, move || {
         let b = open_bucket(&path, any)?;
-        delete_versioned(&b, &k, mode, vid.as_deref())
+        let res = delete_versioned(&b, &k, mode, vid.as_deref())?;
+        if let Ok(parsed) = key::parse(&k)
+            && let Some(leaf) = parsed.name()
+            && let Ok(dir_fd) = b.dir(parsed.parents())
+        {
+            cache.note_delete(&dir_fd, leaf, parsed.dir);
+        }
+        Ok(res)
     })
     .await?;
     let mut h = Vec::new();
@@ -1350,14 +1367,23 @@ async fn delete_objects(c: &mut Ctx) -> Result<Res, S3Error> {
             c.authorized(c.bucket_name(), action, Some(k)).map(|_| ())
         })
         .collect();
-    let (any, mode) = (c.st.any_fs, c.mode());
+    let (any, mode, cache) = (c.st.any_fs, c.mode(), c.st.cache.clone());
     let results = as_user(&c.ident, move || {
         let b = open_bucket(&path, any)?;
         Ok(keys
             .into_iter()
             .zip(allowed)
             .map(|((k, v), ok)| {
-                let r = ok.and_then(|()| delete_versioned(&b, &k, mode, v.as_deref()));
+                let r = ok.and_then(|()| {
+                    let res = delete_versioned(&b, &k, mode, v.as_deref())?;
+                    if let Ok(parsed) = key::parse(&k)
+                        && let Some(leaf) = parsed.name()
+                        && let Ok(dir_fd) = b.dir(parsed.parents())
+                    {
+                        cache.note_delete(&dir_fd, leaf, parsed.dir);
+                    }
+                    Ok(res)
+                });
                 (k, r)
             })
             .collect::<Vec<_>>())
@@ -1525,7 +1551,7 @@ async fn copy_object(c: &Ctx) -> Result<Res, S3Error> {
     };
     let dir: Vec<String> = parsed.parents().iter().map(|s| (*s).to_owned()).collect();
     let name = parsed.name().unwrap_or_default().to_owned();
-    let (ident, any) = (c.ident.clone(), c.st.any_fs);
+    let (ident, any, cache) = (c.ident.clone(), c.st.any_fs, c.st.cache.clone());
     let Some(sfile) = src.file else {
         return Err(S3Error::invalid_request("can't copy a directory object"));
     };
@@ -1560,7 +1586,7 @@ async fn copy_object(c: &Ctx) -> Result<Res, S3Error> {
                         version: vid,
                         ..Record::default()
                     };
-                    let rec = finish_object(&b, nf, rec, &segs, &name, mode, false)?;
+                    let rec = finish_object(&b, &cache, nf, rec, &segs, &name, mode, false)?;
                     let mut x = format!(
                         "<CopyObjectResult xmlns=\"{NS}\">{}{}",
                         elem("LastModified", &iso(rec.mtime_ns)),
@@ -2145,7 +2171,7 @@ async fn complete_upload(c: &mut Ctx) -> Result<Res, S3Error> {
     let parsed = key::parse(&info.key)?;
     let dir: Vec<String> = parsed.parents().iter().map(|s| (*s).to_owned()).collect();
     let name = parsed.name().unwrap_or_default().to_owned();
-    let (ident, any) = (c.ident.clone(), c.st.any_fs);
+    let (ident, any, cache) = (c.ident.clone(), c.st.any_fs, c.st.cache.clone());
     let (bucket, k) = (c.bucket_name().to_owned(), c.key().to_owned());
     let vh = vid.clone();
     Ok(with_version(
@@ -2159,11 +2185,18 @@ async fn complete_upload(c: &mut Ctx) -> Result<Res, S3Error> {
                     .dir(&upload_segs(&id))
                     .map_err(|e| s3err(e, S3Error::no_such_upload))?;
                 let mut full = info.algo.filter(|_| info.full).map(Hasher::new);
+                let mut dst_off = 0u64;
                 for (n, size, _, _) in &chosen {
-                    let fd = fsops::Bucket {
+                    let b_up = fsops::Bucket {
                         fd: up.try_clone().map_err(|_| S3Error::internal())?,
+                    };
+                    let pname = format!("part-{n}");
+                    let fd = if full.is_none() {
+                        b_up.open(&pname, OFlags::RDWR)
+                            .or_else(|_| b_up.open(&pname, OFlags::RDONLY))
+                    } else {
+                        b_up.open(&pname, OFlags::RDONLY)
                     }
-                    .open(&format!("part-{n}"), OFlags::RDONLY)
                     .map_err(|e| s3err(e, S3Error::invalid_part))?;
                     let pf = File::from(fd);
                     match full.as_mut() {
@@ -2184,9 +2217,12 @@ async fn complete_upload(c: &mut Ctx) -> Result<Res, S3Error> {
                                 off += got as u64;
                             }
                         }
-                        None => fsops::copy_range(&pf, 0, &nf.file, *size)
-                            .map_err(|e| s3err(e, S3Error::internal))?,
+                        None => {
+                            fsops::donate_or_copy_range(&pf, 0, &nf.file, dst_off, *size)
+                                .map_err(|e| s3err(e, S3Error::internal))?;
+                        }
                     }
+                    dst_off += *size;
                 }
                 let md5s: Vec<[u8; 16]> = chosen.iter().map(|p| p.2).collect();
                 let etag = checksum::multipart_etag(&md5s);
@@ -2225,7 +2261,7 @@ async fn complete_upload(c: &mut Ctx) -> Result<Res, S3Error> {
                     version: vid,
                     ..Record::default()
                 };
-                let rec = finish_object(&b, nf, rec, &segs, &name, mode, false)?;
+                let rec = finish_object(&b, &cache, nf, rec, &segs, &name, mode, false)?;
                 remember_done(&b, &id, &k, &rec);
                 let _ = fsops::remove_tree(&b, &upload_segs(&id));
                 Ok(complete_result(&bucket, &k, &etag, sum.as_ref()))

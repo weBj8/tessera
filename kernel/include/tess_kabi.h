@@ -2480,6 +2480,23 @@ int32_t tess_fs_written_range_csum(struct tess_fs *f,
                                    const uint32_t *csums);
 
 /**
+ * Atomically move up to `count` whole-block aligned private `BlockPtr`s
+ * from `src_ino` (`src_first..`) into holes of `dst_ino` (`dst_first..`)
+ * (`Fs::donate_blocks`, §18a.4). Writes the number of blocks donated into `*donated`.
+ *
+ * # Safety
+ * `f` must be live; `donated` writable.
+ */
+int32_t tess_fs_donate_blocks(struct tess_fs *f,
+                              uint64_t dst_ino,
+                              uint64_t dst_first,
+                              uint64_t src_ino,
+                              uint64_t src_first,
+                              uint64_t count,
+                              struct tess_ts now,
+                              uint64_t *donated);
+
+/**
  * Preallocate logical blocks `first..first + count` (`fallocate`).
  *
  * # Safety

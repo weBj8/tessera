@@ -2857,6 +2857,37 @@ pub unsafe extern "C" fn tess_fs_written_range_csum(
     )
 }
 
+/// Atomically move up to `count` whole-block aligned private `BlockPtr`s
+/// from `src_ino` (`src_first..`) into holes of `dst_ino` (`dst_first..`)
+/// (`Fs::donate_blocks`, §18a.4). Writes the number of blocks donated into `*donated`.
+///
+/// # Safety
+/// `f` must be live; `donated` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_donate_blocks(
+    f: *mut tess_fs,
+    dst_ino: u64,
+    dst_first: u64,
+    src_ino: u64,
+    src_first: u64,
+    count: u64,
+    now: tess_ts,
+    donated: *mut u64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    result(
+        f.fs()
+            .and_then(|x| x.donate_blocks(dst_ino, dst_first, src_ino, src_first, count, ts(now))),
+        |n| {
+            // SAFETY: caller contract.
+            unsafe { put(donated, n) };
+        },
+    )
+}
+
 /// Preallocate logical blocks `first..first + count` (`fallocate`).
 ///
 /// # Safety
