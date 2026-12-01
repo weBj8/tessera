@@ -806,18 +806,50 @@ impl Node {
             if *v == m {
                 return Ok(());
             }
-            // The cluster key or local identity key arrived or changed within
-            // an epoch: new connections use it; established sessions carry on.
+            // The cluster key, per-node X25519 keys, or timing tunables
+            // arrived or changed within an epoch: update keys in place and
+            // reconnect any peer whose pairwise key changed.
             let mut same = v.clone();
             same.auth_key = m.auth_key;
             same.node_privkey = m.node_privkey;
             same.ping_ms = m.ping_ms;
             same.peer_timeout_ms = m.peer_timeout_ms;
+            if same.members.len() == m.members.len() {
+                for (a, b) in same.members.iter_mut().zip(&m.members) {
+                    if a.node == b.node {
+                        a.pubkey = b.pubkey;
+                    }
+                }
+            }
             if same == m {
-                v.auth_key = m.auth_key;
-                v.node_privkey = m.node_privkey;
-                v.ping_ms = m.ping_ms;
-                v.peer_timeout_ms = m.peer_timeout_ms;
+                let local = m.local;
+                let local_pub_changed = old_local_pub != new_local_pub;
+                *v = m.clone();
+                let mut reconnect = Vec::new();
+                for mem in m.members.iter().filter(|x| x.node != local) {
+                    if let Some(p) = self.peers.get_mut(&mem.node) {
+                        let changed = p.member.pubkey != mem.pubkey
+                            || (local_pub_changed && mem.pubkey.iter().any(|&b| b != 0));
+                        p.member.pubkey = mem.pubkey;
+                        if changed {
+                            let old_conns: Vec<ConnId> = p
+                                .conn
+                                .take()
+                                .into_iter()
+                                .chain(core::mem::take(&mut p.aux_conns))
+                                .chain(core::mem::take(&mut p.aux_dialing))
+                                .collect();
+                            reconnect.push((mem.node, old_conns));
+                        }
+                    }
+                }
+                for (node, old_conns) in reconnect {
+                    for c in old_conns {
+                        self.close(c);
+                    }
+                    self.mark_down(node);
+                }
+                self.tick(now_ns);
                 return Ok(());
             }
             // One cluster and one node id per host: the module stays

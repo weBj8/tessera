@@ -258,6 +258,7 @@ fn module_loop(w: Watch, tx: Sender<Ev>) {
     let mut expelled: Option<u32> = None;
     let mut pushed_key = [0u8; 32];
     let mut pushed_node_key = [0u8; 32];
+    let mut pushed_pubkeys: Vec<(u32, String)> = Vec::new();
     let mut pushed_doc_epoch = 0u64;
     loop {
         let st = {
@@ -294,6 +295,7 @@ fn module_loop(w: Watch, tx: Sender<Ev>) {
                 st.node_privkey,
                 &mut pushed_key,
                 &mut pushed_node_key,
+                &mut pushed_pubkeys,
                 &mut pushed_doc_epoch,
             )?;
             let left = st.lease.map_or(0, |t| {
@@ -1407,6 +1409,7 @@ fn push_module(
     node_privkey: [u8; 32],
     pushed_key: &mut [u8; 32],
     pushed_node_key: &mut [u8; 32],
+    pushed_pubkeys: &mut Vec<(u32, String)>,
     pushed_doc_epoch: &mut u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let st = module.status()?;
@@ -1424,10 +1427,17 @@ fn push_module(
         .into());
     }
     let view_epoch = cfg.view_epoch();
+    let cur_pubkeys: Vec<(u32, String)> = cfg
+        .nodes
+        .iter()
+        .filter(|n| !n.down)
+        .map(|n| (n.id, n.pubkey.clone()))
+        .collect();
     if st.epoch != view_epoch
         || st.local != me
         || key != *pushed_key
         || node_privkey != *pushed_node_key
+        || cur_pubkeys != *pushed_pubkeys
     {
         // Mount requests first: they carry no epoch, so the module's epoch
         // only advances once everything of this configuration is in.
@@ -1456,6 +1466,7 @@ fn push_module(
         module.set_membership(&view)?;
         *pushed_key = key;
         *pushed_node_key = node_privkey;
+        *pushed_pubkeys = cur_pubkeys;
         *pushed_doc_epoch = cfg.cluster.epoch;
         eprintln!(
             "tesserad: installed membership view_epoch {view_epoch} (doc epoch {}, {} nodes, {} file systems) as node {me}",
@@ -2293,6 +2304,15 @@ impl Daemon {
                 c.job_progress(id, node, from, inodes, moved);
                 Response::JobOk { id }
             }
+            JobCmd::Pubkey { node, pubkey } => {
+                let hex_pk = s(&pubkey);
+                if crate::config::parse_hex32(&hex_pk).is_ok_and(|k| k.iter().any(|&b| b != 0))
+                    && let Some(n) = c.nodes.iter_mut().find(|n| n.id == node)
+                {
+                    n.pubkey = hex_pk;
+                }
+                Response::JobOk { id: 0 }
+            }
         }
     }
 
@@ -2573,14 +2593,10 @@ impl Daemon {
             return Ok(());
         }
         self.last_pubkey_push = Some(now);
-        let mut next = c.clone();
-        if let Some(x) = next.nodes.iter_mut().find(|x| x.id == me) {
-            x.pubkey = pub_hex;
-        }
-        let req = Request::Update {
-            base_epoch: c.cluster.epoch,
-            config: Bytes(next.to_toml().map_err(io::Error::other)?.into_bytes()),
-        };
+        let req = Request::Job(JobCmd::Pubkey {
+            node: me,
+            pubkey: Bytes(pub_hex.into_bytes()),
+        });
         let (tx, _rx) = channel();
         self.on_request(req, Reply::Local(tx))
     }

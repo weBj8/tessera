@@ -131,6 +131,11 @@ pub enum JobCmd {
         inodes: u64,
         moved: u64,
     } = 9,
+    /// `node` enrolled its per-node X25519 identity public key (§20.2).
+    Pubkey {
+        node: u32,
+        pubkey: Bytes,
+    } = 10,
 }
 
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]
