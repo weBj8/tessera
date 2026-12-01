@@ -4592,17 +4592,14 @@ static int tess_move_snap_ino(struct tess_sb *s, u64 ino, u32 victim,
 {
 	struct tess_migrate *v;
 	u64 bs = s->block_size, first = 0, next;
-	void *buf;
+	void *buf = NULL;
 	bool more = true;
 	u32 n;
 	int err = 0;
 
 	v = kcalloc(TESS_MIGRATE_BATCH, sizeof(*v), GFP_KERNEL);
-	buf = kvmalloc(TESS_MIGRATE_BATCH * bs, GFP_KERNEL);
-	if (!v || !buf) {
-		err = -ENOMEM;
-		goto free;
-	}
+	if (!v)
+		return -ENOMEM;
 	while (!err && more) {
 		size_t copied = 0;
 		u64 start_ns = 0;
@@ -4623,6 +4620,20 @@ static int tess_move_snap_ino(struct tess_sb *s, u64 ino, u32 victim,
 			tess_meta_end(s);
 		}
 		if (!err && n) {
+			if (!buf) {
+				buf = kvmalloc(TESS_MIGRATE_BATCH * bs,
+					       GFP_KERNEL);
+				if (!buf) {
+					err = -ENOMEM;
+					if (!tess_meta_begin(s, TESS_MODE_XW)) {
+						TESS_RUN(s, tess_fs_move_abort(
+								s->fs, ino,
+								v, n));
+						tess_meta_end(s);
+					}
+					break;
+				}
+			}
 			err = move_copy(s, ino, v, n, buf, &copied, &start_ns);
 			if (!err) {
 				err = tess_meta_begin(s, TESS_MODE_XW);
@@ -4646,7 +4657,6 @@ static int tess_move_snap_ino(struct tess_sb *s, u64 ino, u32 victim,
 		first = next;
 		cond_resched();
 	}
-free:
 	kvfree(buf);
 	kfree(v);
 	return err;

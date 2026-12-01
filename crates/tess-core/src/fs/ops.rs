@@ -4291,8 +4291,17 @@ impl<L: LockBackend> Fs<L> {
             {
                 return c.move_alloc_snap_off(ino, first, max, victim);
             }
-            let d = c.inode(ino)?;
+            let d = match c.inode(ino) {
+                Ok(d) => d,
+                Err(FsError::Stale) if matches!(sel, MoveSel::OffDisk(_)) => {
+                    return Ok((Vec::new(), None));
+                }
+                Err(e) => return Err(e),
+            };
             if d.mode & mode::S_IFMT != mode::S_IFREG {
+                if matches!(sel, MoveSel::OffDisk(_)) {
+                    return Ok((Vec::new(), None));
+                }
                 return Err(FsError::Inval);
             }
             if let MoveSel::Pool(p) = sel

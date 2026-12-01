@@ -3362,3 +3362,26 @@ fn replicate_meta_ifile_bounds_tokens_per_step() {
     let rep = c.op(0, |f| f.fsck(false)).unwrap();
     assert!(rep.clean(), "fsck after replicate_meta: {:?}", rep.problems);
 }
+
+/// `move_alloc` with `MoveSel::OffDisk` on a non-regular or stale inode when
+/// no snapshots exist returns an empty batch rather than `Inval`/`Stale`.
+#[test]
+fn move_alloc_off_disk_nonreg_and_stale_without_snaps_is_noop() {
+    let mut c = Cluster::with_copies(2, 2);
+    let dir = c.create(0, ROOT, "d", mode::S_IFDIR | 0o755).unwrap();
+    let f = c.create(0, dir, "tmp", mode::S_IFREG | 0o644).unwrap();
+    c.unlink(0, dir, "tmp", false).unwrap();
+    c.op(0, |x| x.sync()).unwrap();
+    let (items, next) = c
+        .op(0, |x| {
+            x.move_alloc(dir, 0, 16, tess_core::fs::MoveSel::OffDisk(1))
+        })
+        .unwrap();
+    assert!(items.is_empty() && next.is_none());
+    let (items, next) = c
+        .op(0, |x| {
+            x.move_alloc(f, 0, 16, tess_core::fs::MoveSel::OffDisk(1))
+        })
+        .unwrap();
+    assert!(items.is_empty() && next.is_none());
+}
