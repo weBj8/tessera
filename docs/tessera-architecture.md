@@ -992,14 +992,24 @@ The cluster works while a majority of quorum nodes can talk to each other and el
 A node may do disk I/O, local or through an NSD server, only while it holds a lease:
 
 - The leader renews its own lease while a majority answered within an election timeout. A follower renews only when it heard from the leader in the last 2 seconds and has applied everything the leader reported committed, so a node that comes back from a partition sees itself declared failed before it can renew.
-- `tesserad` hands the lease to the module (`valid_ms`, `lease_ms`). The module checks it before every disk or NSD request, and again after waiting for one: without a valid lease, a request waits up to 30 seconds, then fails with `EIO`.
-- A node's journal is replayed only after `lease_ms + 4 s` past its failure (§15.1), by which time any I/O it issued has ended or been refused.
+- `tesserad` hands the lease to the module (`valid_ms`, `lease_ms`, `epoch`). The module tracks expiry on the monotonic boot clock (`ktime_get_boottime_ns`, which advances across guest suspend) and binds the lease to the view `epoch` for which it was granted, refusing any renewal whose `epoch` is behind the highest epoch already observed from a peer. The module checks lease validity before every disk or NSD request, again after waiting for one, and under a memory-ordered in-flight counter around every local bio and flush: without a valid lease, a request waits up to 30 seconds, then fails with `EIO`.
+- When a view drops a member (or raises its incarnation), each NSD server immediately blocks new requests from the removed member, drains all in-flight NSD requests from that member, and only then advances its confirmed `fenced_epoch` to the new view epoch. Before replaying a failed node's journal (§15.1), the file system manager probes every reachable NSD server holding a non-down disk of the file system until each confirms `fenced_epoch` at or above the recovery view epoch; the fixed `lease_ms + 4 s` wait is used only when a non-down disk's server is unreachable (such as a single-copy disk kept `up` on the failed node itself).
 
 ### 14.5 Fencing
 
-- **NSD-server fencing**: NSD servers refuse requests from nodes outside their current view. This fences every disk reached through a server.
-- **Lease fencing**: a node's own module stops its I/O when its lease runs out; this is what fences a disk local to a failed node.
+- **NSD-server fencing**: NSD servers refuse requests from nodes outside their current view and drain in-flight requests from removed members before confirming the view for replay. This fences every disk reached through a server.
+- **Epoch-bound lease and peer-triggered self-fencing**: a node's own module stops its I/O when its boot-clock lease expires or when any incoming frame (including `Hello`) carries a `mem_epoch` newer than the lease's epoch. On seeing a newer epoch, the module invalidates its lease immediately and waits for all in-flight local bios and flushes to complete before replying to the handshake or serving NSD requests. Because another node must complete a handshake before touching this node's disk over NSD, local self-fencing completes before external I/O can begin.
 - An expelled mount checks its expelled flag before every I/O attempt, including retries, so I/O queued before an expel never lands after the node rejoins.
+- **Residual virtio queue window**: a bio already handed to the hypervisor's virtio queue before a VM pause cannot be cancelled from inside the guest; on resume it may complete on the local disk. Multi-copy replication, write intents (§12.4a), and repair upon rejoin reconcile any resulting divergence.
+
+The table below shows which mechanism blocks a stale write issued by a VM that resumes after being paused longer than `failure_ms`:
+
+| Copies | Failed node's local disk state | Write type | What blocks or reconciles the write on resume |
+|---|---|---|---|
+| ≥ 2 | Marked `down` | Data block | Remote copy writes are refused by NSD servers (`Fenced`/`StaleEpoch`); local copy is `down` (not read by cluster) and overwritten during repair upon rejoin. Any bio still inside guest is blocked by boot-clock lease expiry or peer-triggered self-fence on first frame. |
+| ≥ 2 | Marked `down` | Journal commit | Must write and flush every non-down copy, including remote replicas; remote NSD servers refuse the commit, so the transaction never becomes durable. Local disk copy is `down` and repaired on rejoin. |
+| ≥ 2 | Marked `down` | Metadata writeback | Remote replicas refused by NSD servers; local copy is `down` and repaired on rejoin; write intents (§12.4a) resolve any partial multi-copy write. |
+| 1 (or no spare FG) | Kept `up` (no redundancy) | Data / journal / metadata | Boot-clock lease expiry blocks new bios after suspend; if hypervisor clock froze during pause, the first incoming peer frame (`Hello` or RPC) self-fences and drains in-flight local bios before external access, and `tesserad` expels before renewing. Pre-pause bios already in the hypervisor virtio queue cannot be intercepted from inside the guest; write intents and fsck/scrub reconcile metadata. |
 
 GPFS also offers SCSI-3 persistent reservations for shared LUNs; Tessera has no shared LUNs (§2).
 
@@ -1046,7 +1056,7 @@ Clients route each request by `(fs_id, key)` to its current owner; a node that n
 ### 15.3 Partitions and pauses
 
 - A node cut off from the leader's side loses its lease and stops I/O; it is declared failed, recovered, and rejoins as a new incarnation once the network is back.
-- A node frozen (VM paused) does not see time pass; when it resumes, its lease may look valid, but its next I/O through an NSD server is refused (it is not in the view), and its own disk is protected because its daemon learns it was declared failed and expels it before renewing.
+- A node frozen (VM paused) may resume after being declared failed: boot-clock expiry and peer-triggered self-fencing (on the first incoming frame, including `Hello`, carrying a newer `mem_epoch`) invalidate its lease and drain in-flight local bios before answering handshakes or serving NSD requests, its remote I/O is refused by NSD servers, and its daemon expels it before renewing (§14.4, §14.5).
 
 ### 15.4 Whole-cluster restart
 

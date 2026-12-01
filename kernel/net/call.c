@@ -704,6 +704,9 @@ int tess_plock_call(const u8 fs_id[16], u32 op, u64 ino, u64 owner, u32 pid,
 
 struct tess_serve {
 	struct work_struct work;
+	struct list_head active;	/* tm.active_serves, under tm.serve_lock */
+	u64 gen;
+	u64 req_epoch;
 	u32 from;
 	u64 xid;
 	u64 reply_conn;		/* non-zero: fast-path reply connection */
@@ -715,6 +718,125 @@ struct tess_serve {
 	size_t len, cap;
 	bool buf_pooled;	/* true: tess_buf_free; false: tess_kfree */
 };
+
+static void serve_track_begin(struct tess_serve *r)
+{
+	r->gen = (u64)atomic64_inc_return(&tm.serve_gen);
+	spin_lock(&tm.serve_lock);
+	list_add_tail(&r->active, &tm.active_serves);
+	spin_unlock(&tm.serve_lock);
+}
+
+static void serve_track_end(struct tess_serve *r)
+{
+	spin_lock(&tm.serve_lock);
+	if (!list_empty(&r->active))
+		list_del_init(&r->active);
+	spin_unlock(&tm.serve_lock);
+	wake_up_all(&tm.serve_wq);
+}
+
+static void advance_fenced_epoch(u64 epoch)
+{
+	s64 cur = atomic64_read(&tm.fenced_epoch);
+
+	while ((s64)epoch > cur) {
+		if (atomic64_try_cmpxchg(&tm.fenced_epoch, &cur, (s64)epoch))
+			break;
+	}
+	wake_up_all(&tm.serve_wq);
+}
+
+static bool has_active_serves(const u32 *removed, u32 n_removed, u64 max_gen)
+{
+	struct tess_serve *s;
+	bool found = false;
+
+	spin_lock(&tm.serve_lock);
+	list_for_each_entry(s, &tm.active_serves, active) {
+		u32 i;
+
+		if (s->gen > max_gen)
+			continue;
+		if (!n_removed) {
+			found = true;
+			break;
+		}
+		for (i = 0; i < n_removed; i++) {
+			if (s->from == removed[i]) {
+				found = true;
+				break;
+			}
+		}
+		if (found)
+			break;
+	}
+	spin_unlock(&tm.serve_lock);
+	return found;
+}
+
+struct tess_fence_drain {
+	struct work_struct work;
+	u64 epoch;
+	u32 n_removed;
+	u32 removed[];
+};
+
+static void tess_fence_drain_work(struct work_struct *w)
+{
+	struct tess_fence_drain *d =
+		container_of(w, struct tess_fence_drain, work);
+	u64 barrier_gen;
+
+	mutex_lock(&tm.fence_drain_lock);
+	/* Wait for any concurrent lockless RCU fast-path RX that read the
+	 * old tm.view to either queue onto active_serves or finish. */
+	synchronize_rcu();
+	barrier_gen = (u64)atomic64_read(&tm.serve_gen);
+	wait_event(tm.serve_wq,
+		   !has_active_serves(d->removed, d->n_removed, barrier_gen));
+	advance_fenced_epoch(d->epoch);
+	mutex_unlock(&tm.fence_drain_lock);
+	kfree(d);
+}
+
+/*
+ * After installing membership view `epoch`, drain all in-flight NSD serves
+ * from `removed[..n_removed]` before advertising `fenced_epoch >= epoch` to
+ * recovering file system managers (§14.4).
+ */
+void tess_fence_after_view(u64 epoch, const u32 *removed, u32 n_removed)
+{
+	struct tess_fence_drain *d;
+
+	if (!n_removed) {
+		/* No member left or changed incarnation: once any earlier
+		 * drain finishes, advance fenced_epoch. */
+		if (mutex_trylock(&tm.fence_drain_lock)) {
+			advance_fenced_epoch(epoch);
+			mutex_unlock(&tm.fence_drain_lock);
+			return;
+		}
+	}
+	d = kmalloc(struct_size(d, removed, n_removed), GFP_KERNEL);
+	if (!d) {
+		/* Synchronous fallback if allocation fails. */
+		mutex_lock(&tm.fence_drain_lock);
+		synchronize_rcu();
+		wait_event(tm.serve_wq,
+			   !has_active_serves(removed, n_removed,
+					      (u64)atomic64_read(&tm.serve_gen)));
+		advance_fenced_epoch(epoch);
+		mutex_unlock(&tm.fence_drain_lock);
+		return;
+	}
+	INIT_WORK(&d->work, tess_fence_drain_work);
+	d->epoch = epoch;
+	d->n_removed = n_removed;
+	if (n_removed)
+		memcpy(d->removed, removed, n_removed * sizeof(u32));
+	queue_work(tm.svc_wq, &d->work);
+}
 
 static bool view_is_member(u32 node, u64 *epoch_out)
 {
@@ -795,6 +917,10 @@ static void tess_serve_work(struct work_struct *w)
 		err = blkdev_issue_flush(bdev);
 		break;
 	case TESS_SERVE_INFO:
+		if (r->req_epoch > (u64)atomic64_read(&tm.fenced_epoch)) {
+			err = -ESTALE;
+			break;
+		}
 		size = bdev_nr_bytes(bdev);
 		break;
 	default:
@@ -803,6 +929,7 @@ static void tess_serve_work(struct work_struct *w)
 out:
 	up_read(&tm.served_sem);
 reply:
+	serve_track_end(r);
 	if (r->reply_conn) {
 		int serr = tess_tcp_send_fast_nsd_reply(
 			r->reply_conn, r->xid, epoch, r->op, err,
@@ -850,8 +977,8 @@ free_done:
 #define TESS_NSD_SMALL (64 << 10)
 
 /* Lockless fast-path NSD serve dispatch (called from conn_rx outside tm.lock). */
-void tess_queue_serve_fast(u32 from, u64 xid, u64 reply_conn, u32 op,
-			   u32 nsd_idx, u64 off, u64 size, u8 *data,
+void tess_queue_serve_fast(u32 from, u64 xid, u64 reply_conn, u64 req_epoch,
+			   u32 op, u32 nsd_idx, u64 off, u64 size, u8 *data,
 			   size_t len, size_t cap)
 {
 	struct tess_serve *r = kzalloc(sizeof(*r), GFP_NOFS);
@@ -865,6 +992,8 @@ void tess_queue_serve_fast(u32 from, u64 xid, u64 reply_conn, u32 op,
 		return;
 	}
 	INIT_WORK(&r->work, tess_serve_work);
+	INIT_LIST_HEAD(&r->active);
+	r->req_epoch = req_epoch;
 	r->from = from;
 	r->xid = xid;
 	r->reply_conn = reply_conn;
@@ -876,6 +1005,7 @@ void tess_queue_serve_fast(u32 from, u64 xid, u64 reply_conn, u32 op,
 	r->len = len;
 	r->cap = cap;
 	r->buf_pooled = (len == cap && len > 0);
+	serve_track_begin(r);
 	if (r->op == TESS_SERVE_READ || r->op == TESS_SERVE_WRITE)
 		wq = max_t(u64, r->size, r->len) <= TESS_NSD_SMALL ?
 			     tm.nsd_small_wq : tm.nsd_large_wq;
@@ -925,6 +1055,8 @@ void tess_queue_serve(const struct tess_action *a, struct tess_action_ctx *ctx)
 		return;
 	}
 	INIT_WORK(&r->work, tess_serve_work);
+	INIT_LIST_HEAD(&r->active);
+	r->req_epoch = a->seq;
 	r->from = a->from;
 	r->xid = a->xid;
 	r->op = a->serve_op;
@@ -932,6 +1064,7 @@ void tess_queue_serve(const struct tess_action *a, struct tess_action_ctx *ctx)
 	r->off = a->off;
 	r->size = a->size;
 	r->len = wlen;
+	serve_track_begin(r);
 	if (r->op == TESS_SERVE_READ || r->op == TESS_SERVE_WRITE)
 		wq = max_t(u64, r->size, r->len) <= TESS_NSD_SMALL ?
 			     tm.nsd_small_wq : tm.nsd_large_wq;
@@ -1249,6 +1382,89 @@ static int recover_once(const u8 fs_id[16], u32 node)
 	return err;
 }
 
+/*
+ * Fence before journal replay (§14.4): wait for every reachable NSD server
+ * hosting a non-down disk of `fs_id` to confirm that it installed the current
+ * view and drained in-flight requests from removed members. Fall back to the
+ * fixed `lease_ms + 4 s` wait only when a non-down disk's server is
+ * unreachable (e.g., a single-copy disk kept up on the failed node).
+ */
+static void wait_nsd_fence(const u8 fs_id[16], u32 failed_node)
+{
+	struct tess_fs_server *srvs;
+	unsigned long start = jiffies;
+	u32 lease = READ_ONCE(tm.lease_ms);
+	u32 fallback_ms = (lease ? lease : 10000) + 4000;
+	u32 local = 0, n, i;
+	u64 rec_epoch = 0;
+
+	srvs = kmalloc_array(64, sizeof(*srvs), GFP_KERNEL);
+	if (!srvs) {
+		msleep(fallback_ms);
+		return;
+	}
+	pr_info("tessera: node %u failed, waiting for NSD servers of %16phN to confirm view drain\n",
+		failed_node, fs_id);
+	for (;;) {
+		bool all_reachable_ok = true;
+		bool any_unreachable = false;
+
+		if (READ_ONCE(tm.stopping))
+			break;
+		mutex_lock(&tm.lock);
+		n = tess_node_fs_nsd_servers(tm.node, fs_id, srvs, 64,
+					     &local, &rec_epoch);
+		mutex_unlock(&tm.lock);
+		if (!n) {
+			unsigned long elapsed = jiffies_to_msecs(jiffies - start);
+
+			if (elapsed < fallback_ms)
+				msleep(fallback_ms - elapsed);
+			break;
+		}
+		for (i = 0; i < n; i++) {
+			if (!srvs[i].reachable) {
+				any_unreachable = true;
+				continue;
+			}
+			if (srvs[i].node == local) {
+				if ((u64)atomic64_read(&tm.fenced_epoch) < rec_epoch) {
+					wait_event_timeout(
+						tm.serve_wq,
+						(u64)atomic64_read(&tm.fenced_epoch) >= rec_epoch ||
+							READ_ONCE(tm.stopping),
+						msecs_to_jiffies(200));
+					if ((u64)atomic64_read(&tm.fenced_epoch) < rec_epoch)
+						all_reachable_ok = false;
+				}
+			} else {
+				u64 sz = 0;
+				int err = tess_nsd_call_once(srvs[i].node,
+							     srvs[i].nsd_id,
+							     TESS_SERVE_INFO,
+							     0, NULL, 0, &sz);
+				if (err)
+					all_reachable_ok = false;
+			}
+		}
+		if (all_reachable_ok) {
+			if (any_unreachable) {
+				unsigned long elapsed =
+					jiffies_to_msecs(jiffies - start);
+				if (elapsed < fallback_ms) {
+					pr_info("tessera: node %u recovery in %16phN: unreachable NSD server, waiting %lu ms\n",
+						failed_node, fs_id,
+						fallback_ms - elapsed);
+					msleep(fallback_ms - elapsed);
+				}
+			}
+			break;
+		}
+		msleep(100);
+	}
+	kfree(srvs);
+}
+
 static void tess_recover_work(struct work_struct *w)
 {
 	struct tess_recover *r = container_of(w, struct tess_recover, work);
@@ -1264,17 +1480,8 @@ static void tess_recover_work(struct work_struct *w)
 		err = 0;
 		goto done;
 	}
-	if (!r->rebooted) {
-		/* Fence (§14.4): the failed node may write until its lease
-		 * runs out; add the longest leader overlap and I/O time. */
-		u32 wait = READ_ONCE(tm.lease_ms);
-
-		wait = (wait ? wait : 10000) + 4000;
-
-		pr_info("tessera: node %u failed, recovering file system %16phN in %u ms\n",
-			r->node, r->fs_id, wait);
-		msleep(wait);
-	}
+	if (!r->rebooted)
+		wait_nsd_fence(r->fs_id, r->node);
 	/*
 	 * Until it works: a disk its journal needs may be up but unreachable
 	 * (its server failed too, and declaring it down would have left

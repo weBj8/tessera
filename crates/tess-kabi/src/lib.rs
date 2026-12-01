@@ -60,6 +60,8 @@ pub struct tess_node {
     held: Vec<u8>,
     /// Header+body bytes referenced by the last `TESS_ACT_SEND_SPLIT`.
     split_head: [u8; SPLIT_HEAD_MAX],
+    /// Members dropped or reincarnated by the last `SET_MEMBERSHIP` (§14.4).
+    last_removed: Vec<u32>,
 }
 
 /// No action pending.
@@ -102,6 +104,10 @@ pub const TESS_ACT_DIROP: u32 = 11;
 /// bulk of `size` bytes (`cookie == 0`: the serve buffer, else the write
 /// call `cookie`), then `tail[..tail_len]` (§13.2).
 pub const TESS_ACT_SEND_SPLIT: u32 = 12;
+/// A peer frame carried a newer membership epoch (`seq`) than the installed
+/// view (`mode != 0` when MAC-verified or unauthenticated mode, §14.5):
+/// invalidate the disk lease and drain in-flight local bios before answering.
+pub const TESS_ACT_SELF_FENCE: u32 = 13;
 
 /// Direct socket-read kinds ([`tess_rx_direct::kind`]).
 pub const TESS_RX_NONE: u32 = 0;
@@ -325,6 +331,7 @@ pub unsafe extern "C" fn tess_node_new(boot_id: *const u8) -> *mut tess_node {
         prepared: Vec::new(),
         held: Vec::new(),
         split_head: [0; SPLIT_HEAD_MAX],
+        last_removed: Vec::new(),
     }))
 }
 
@@ -382,6 +389,7 @@ pub unsafe extern "C" fn tess_node_set_membership(
                 .map(|(b, _)| *b)
                 .collect();
             sync_roles(n, &removed);
+            n.last_removed = removed;
             0
         }
         Err(TessErr::StaleEpoch) => TESS_ESTALE,
@@ -415,8 +423,34 @@ pub unsafe extern "C" fn tess_node_is_member(n: *const tess_node, node_id: u32) 
     unsafe { n.as_ref() }.is_some_and(|n| n.svc.node().is_member(node_id))
 }
 
+/// Drain the member node ids dropped or reincarnated by the last
+/// [`tess_node_set_membership`] into `out[..cap]`, returning how many were
+/// copied (or the total count if `out` is null).
+///
+/// # Safety
+/// `n` must be live; `out` writable for `cap` elements when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_take_removed(
+    n: *mut tess_node,
+    out: *mut u32,
+    cap: usize,
+) -> u32 {
+    // SAFETY: caller contract.
+    let Some(n) = (unsafe { node(n) }) else {
+        return 0;
+    };
+    let removed = core::mem::take(&mut n.last_removed);
+    if out.is_null() || cap == 0 {
+        return removed.len() as u32;
+    }
+    let count = removed.len().min(cap);
+    // SAFETY: caller guarantees `out` is writable for `cap >= count` elements.
+    unsafe { core::ptr::copy_nonoverlapping(removed.as_ptr(), out, count) };
+    count as u32
+}
+
 /// Decode a Wire-encoded `Lease` (`SET_LEASE`): time left and lease
-/// duration in milliseconds.
+/// duration in milliseconds, and the view epoch for which it was granted.
 ///
 /// # Safety
 /// `blob` readable for `len` bytes; outputs writable.
@@ -426,6 +460,7 @@ pub unsafe extern "C" fn tess_lease_parse(
     len: usize,
     valid_ms: *mut u32,
     lease_ms: *mut u32,
+    epoch: *mut u64,
 ) -> i32 {
     // SAFETY: caller contract.
     match tess_proto::ctl::Lease::from_slice(unsafe { slice(blob, len) }) {
@@ -437,6 +472,9 @@ pub unsafe extern "C" fn tess_lease_parse(
                 }
                 if let Some(v) = lease_ms.as_mut() {
                     *v = l.lease_ms;
+                }
+                if let Some(v) = epoch.as_mut() {
+                    *v = l.epoch;
                 }
             }
             0
@@ -792,6 +830,11 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
             r.kind = TESS_ACT_CLOSE;
             r.conn = conn;
         }
+        Out::Net(Action::SelfFence { epoch, verified }) => {
+            r.kind = TESS_ACT_SELF_FENCE;
+            r.seq = epoch;
+            r.mode = u32::from(verified);
+        }
         Out::Net(Action::Event(e)) => {
             r.kind = TESS_ACT_LOG;
             n.held.clear();
@@ -861,6 +904,7 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
         Out::Serve {
             from,
             xid,
+            mem_epoch,
             op,
             nsd,
             off,
@@ -870,6 +914,7 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
             r.kind = TESS_ACT_SERVE;
             r.from = from;
             r.xid = xid;
+            r.seq = mem_epoch;
             r.serve_op = match op {
                 ServeOp::Read => TESS_SERVE_READ,
                 ServeOp::Write => TESS_SERVE_WRITE,

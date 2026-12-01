@@ -124,6 +124,10 @@ pub enum Action {
     SendSplit(Box<SplitSend>),
     /// Close the connection; no `on_closed` callback is needed.
     Close { conn: ConnId },
+    /// A peer frame carried a newer membership epoch than our installed view
+    /// (§14.5): invalidate the local disk lease and drain in-flight local
+    /// bios BEFORE answering handshakes or serving NSD requests.
+    SelfFence { epoch: u64, verified: bool },
     /// Something worth logging.
     Event(Event),
     /// A request for a service other than `PING`.
@@ -143,6 +147,7 @@ pub enum Action {
 pub struct Request {
     pub from: NodeId,
     pub xid: u64,
+    pub mem_epoch: u64,
     pub service: Svc,
     pub op: u16,
     pub body: Vec<u8>,
@@ -1235,8 +1240,8 @@ impl Node {
                 return None;
             }
         }
-        if self.conn_peer(conn).is_some() && rb.header.mem_epoch > self.seen_epoch {
-            self.seen_epoch = rb.header.mem_epoch;
+        if self.conn_peer(conn).is_some() {
+            self.note_peer_epoch(rb.header.mem_epoch, true);
         }
         let confirm_peer = match self.conns.get_mut(&conn) {
             Some(c) if c.outgoing && !c.aux && !c.confirmed => {
@@ -1428,9 +1433,11 @@ impl Node {
         self.next_xid += 1;
         if dst == local {
             self.calls.insert(xid, (dst, 0));
+            let mem_epoch = self.epoch();
             self.actions.push_back(Action::Request(Request {
                 from: local,
                 xid,
+                mem_epoch,
                 service,
                 op,
                 body: body.to_vec(),
@@ -1743,8 +1750,31 @@ impl Node {
 
     // ---- internals ------------------------------------------------------
 
+    /// Record an observed peer `mem_epoch` and emit [`Action::SelfFence`] when
+    /// it is newer than this node's installed view (§14.5). Emitted before any
+    /// reply (`HelloReply`) or service dispatch so the embedder invalidates its
+    /// local disk lease and drains in-flight local bios before external I/O.
+    fn note_peer_epoch(&mut self, mem_epoch: u64, verified: bool) {
+        if verified && mem_epoch > self.seen_epoch {
+            self.seen_epoch = mem_epoch;
+        }
+        let local_epoch = self.epoch();
+        if local_epoch > 0 && mem_epoch > local_epoch {
+            self.actions.push_back(Action::SelfFence {
+                epoch: mem_epoch,
+                verified,
+            });
+        }
+    }
+
     fn dispatch(&mut self, conn: ConnId, h: RpcHeader, body: Option<Body>) {
         let epoch = self.epoch();
+        let verified = if matches!(body, Some(Body::Hello(_))) {
+            self.key().is_none()
+        } else {
+            self.conn_peer(conn).is_some()
+        };
+        self.note_peer_epoch(h.mem_epoch, verified);
         if h.kind == Kind::Request && h.mem_epoch < epoch && !matches!(body, Some(Body::Hello(_))) {
             self.reply_err(conn, &h, TessErr::StaleEpoch);
             return;
@@ -1785,6 +1815,7 @@ impl Node {
             self.proto_error(conn, WireError::Invalid);
             return;
         }
+        self.note_peer_epoch(h.mem_epoch, true);
         match h.kind {
             Kind::Request if h.mem_epoch < self.epoch() => {
                 self.reply_err(conn, h, TessErr::StaleEpoch)
@@ -1794,6 +1825,7 @@ impl Node {
                 self.actions.push_back(Action::Request(Request {
                     from: peer,
                     xid: h.xid,
+                    mem_epoch: h.mem_epoch,
                     service: h.service,
                     op: h.op,
                     body: body.to_vec(),

@@ -887,6 +887,88 @@ pub unsafe extern "C" fn tess_fs_open(
     }))
 }
 
+/// Distinct NSD server entry of a prepared file system, used by journal
+/// recovery to wait for reachable NSD servers to confirm view drain (§14.4).
+#[repr(C)]
+#[allow(non_camel_case_types)]
+pub struct tess_fs_server {
+    pub node: u32,
+    /// 1 if `node` is a member of the current view, 0 if unreachable.
+    pub reachable: u8,
+    pub nsd_id: [u8; 16],
+}
+
+/// Fill `out[..cap]` with the distinct NSD servers hosting non-`Down` disks
+/// of the prepared file system `fs_id`, returning the number of entries
+/// written. Also writes `*local_node` (if non-null) and `*epoch_out` (if
+/// non-null).
+///
+/// # Safety
+/// `n` must be live; `fs_id` readable for 16 bytes; `out` writable for `cap`
+/// entries when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_fs_nsd_servers(
+    n: *const tess_node,
+    fs_id: *const u8,
+    out: *mut tess_fs_server,
+    cap: usize,
+    local_node: *mut u32,
+    epoch_out: *mut u64,
+) -> u32 {
+    // SAFETY: caller contract.
+    let (Some(n), Some(id)) = (unsafe { n.as_ref() }, unsafe { crate::id16(fs_id) }) else {
+        return 0;
+    };
+    // SAFETY: caller contract: `local_node` writable when non-null.
+    if let Some(loc) = unsafe { local_node.as_mut() } {
+        *loc = n.svc.node().local().unwrap_or(0);
+    }
+    // SAFETY: caller contract: `epoch_out` writable when non-null.
+    if let Some(ep) = unsafe { epoch_out.as_mut() } {
+        *ep = n.svc.node().epoch();
+    }
+    let Some(p) = n.prepared.iter().find(|p| p.fs_id == id) else {
+        return 0;
+    };
+    if out.is_null() || cap == 0 {
+        return 0;
+    }
+    let mut written: usize = 0;
+    for d in &p.disks {
+        if d.state == tess_proto::ctl::disk_state::DOWN
+            || d.state == tess_proto::ctl::disk_state::REMOVED
+        {
+            continue;
+        }
+        // Deduplicate by server node id.
+        let mut seen = false;
+        for i in 0..written {
+            // SAFETY: `out` is writable/readable for `written <= cap` entries.
+            if unsafe { (*out.add(i)).node } == d.server {
+                seen = true;
+                break;
+            }
+        }
+        if seen {
+            continue;
+        }
+        if written >= cap {
+            break;
+        }
+        let reachable = u8::from(n.svc.node().is_member(d.server));
+        // SAFETY: `written < cap`, caller guarantees `out` writable for `cap`.
+        unsafe {
+            *out.add(written) = tess_fs_server {
+                node: d.server,
+                reachable,
+                nsd_id: d.nsd_id,
+            };
+        }
+        written += 1;
+    }
+    written as u32
+}
+
 /// Whether `node_id` owns a log slot of the prepared file system `fs_id`
 /// (a node without one has no journal to replay).
 ///

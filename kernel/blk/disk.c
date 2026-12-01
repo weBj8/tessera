@@ -425,11 +425,23 @@ static int member_rw_s(struct tess_sb *s, struct tess_member *m, u64 off,
 {
 	int err;
 
-	if (m->bdev_file)
-		err = tess_bdev_rw(file_bdev(m->bdev_file), off, buf, len,
-				   write);
-	else
+	if (m->bdev_file) {
+		for (;;) {
+			if (s && READ_ONCE(s->expelled))
+				return -EIO;
+			if (tess_local_io_enter()) {
+				err = tess_bdev_rw(file_bdev(m->bdev_file),
+						   off, buf, len, write);
+				tess_local_io_exit();
+				break;
+			}
+			err = tess_lease_wait();
+			if (err)
+				return err;
+		}
+	} else {
 		err = nsd_rw(s, m, off, buf, len, write);
+	}
 	if (err == -EIO && !(s && READ_ONCE(s->expelled))) {
 		pr_warn_ratelimited("tessera: NSD %16phN: I/O error, reporting it failing\n",
 				    m->nsd_id);
@@ -1227,6 +1239,7 @@ static void rw_bio_end(struct bio *bio)
 	struct tess_rwpiece *pc = bio->bi_private;
 	struct tess_rw_async *a = pc->a;
 
+	tess_local_io_exit();
 	if (bio->bi_status)
 		WRITE_ONCE(pc->err, blk_status_to_errno(bio->bi_status));
 	bio_put(bio);
@@ -1271,6 +1284,11 @@ static void rw_submit_local(struct tess_rwpiece *pc)
 			if (bio_add_page(bio, pg, n, offset_in_page(v)) != n)
 				break;
 			done += n;
+		}
+		if (!tess_local_io_enter()) {
+			bio_put(bio);
+			WRITE_ONCE(pc->err, -EAGAIN);
+			break;
 		}
 		atomic_inc(&pc->a->pending);
 		submit_bio(bio);
@@ -1730,7 +1748,19 @@ static int disk_flush(struct tess_sb *s, u32 disk)
 			continue;
 		up |= st == TESS_DISK_UP;
 		if (m->bdev_file) {
-			err = blkdev_issue_flush(file_bdev(m->bdev_file));
+			for (;;) {
+				if (READ_ONCE(s->expelled))
+					return -EIO;
+				if (tess_local_io_enter()) {
+					err = blkdev_issue_flush(
+						file_bdev(m->bdev_file));
+					tess_local_io_exit();
+					break;
+				}
+				err = tess_lease_wait();
+				if (err)
+					return err;
+			}
 		} else {
 			unsigned int waited = 0;
 

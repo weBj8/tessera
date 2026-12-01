@@ -276,6 +276,7 @@ fn module_loop(w: Watch, tx: Sender<Ev>) {
                 module.set_lease(&tess_proto::ctl::Lease {
                     valid_ms: u32::try_from(left).unwrap_or(u32::MAX),
                     lease_ms: u32::try_from(cfg.params.lease_ms).unwrap_or(u32::MAX),
+                    epoch: cfg.view_epoch(),
                 })?;
             }
             Ok(())

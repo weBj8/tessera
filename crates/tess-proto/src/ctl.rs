@@ -63,7 +63,8 @@ pub mod genl {
     pub const ATTR_BLOB: u16 = 1;
 }
 
-/// Disk lease (§14.4): the node may issue I/O for `valid_ms` from now.
+/// Disk lease (§14.4): the node may issue I/O for `valid_ms` from now,
+/// bound to the membership view `epoch` for which it was granted.
 #[derive(Wire, Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
 pub struct Lease {
@@ -72,6 +73,8 @@ pub struct Lease {
     /// The cluster's lease duration (`lease_ms`): how long a failed node
     /// may still issue I/O after its last renewal.
     pub lease_ms: u32,
+    /// View epoch for which this lease was granted.
+    pub epoch: u64,
 }
 
 /// One data-network endpoint of a member (§13.1, TCP only for now).

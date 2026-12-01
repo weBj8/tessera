@@ -234,16 +234,6 @@ static void conn_failed(struct tess_conn *c)
 	tess_ctl_unlock();
 }
 
-static void conn_note_seen_epoch(u64 ep)
-{
-	s64 cur = atomic64_read(&tm.seen_epoch);
-
-	while ((s64)ep > cur) {
-		if (atomic64_try_cmpxchg(&tm.seen_epoch, &cur, (s64)ep))
-			break;
-	}
-}
-
 /* Detach post-handshake per-connection ciphers (under tm.lock). */
 static void conn_try_detach_ciphers(struct tess_conn *c)
 {
@@ -364,7 +354,7 @@ static void conn_dispatch_fast(struct tess_conn *c, struct tess_fast_frame *f)
 	u64 v_epoch = 0;
 
 	WRITE_ONCE(c->last_recv_ns, now_ns);
-	conn_note_seen_epoch(f->mem_epoch);
+	tess_lease_self_fence(f->mem_epoch, true);
 
 	/* 1. Fast-path NSD reply (NsdRead/Write/Flush/Info). */
 	if (f->kind == 2 && f->service == 6 &&
@@ -408,6 +398,7 @@ static void conn_dispatch_fast(struct tess_conn *c, struct tess_fast_frame *f)
 
 				f->bulk = NULL;
 				tess_queue_serve_fast(f->src, f->xid, c->id,
+						      f->mem_epoch,
 						      nr.serve_op,
 						      (u32)nsd_idx, nr.off,
 						      nr.size, data, dlen,
@@ -607,7 +598,7 @@ static int conn_rx_bulk(struct tess_conn *c)
 			return -ESHUTDOWN;
 		}
 		WRITE_ONCE(c->last_recv_ns, ktime_get_ns());
-		conn_note_seen_epoch(bd.mem_epoch);
+		tess_lease_self_fence(bd.mem_epoch, true);
 		if (bd.kind == 1) {
 			u64 cookie = bd.xid & ~TESS_FAST_XID_BIT;
 
@@ -628,6 +619,7 @@ static int conn_rx_bulk(struct tess_conn *c)
 				if (nsd_idx >= 0) {
 					tess_queue_serve_fast(bd.from, bd.xid,
 							      c->id,
+							      bd.mem_epoch,
 							      TESS_SERVE_WRITE,
 							      (u32)nsd_idx,
 							      bd.off, bd.size,

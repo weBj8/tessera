@@ -126,6 +126,12 @@ pub unsafe extern "C" fn tess_node_serve_reply(
     };
     let st = if status == 0 {
         TessErr::Ok
+    } else if status == -19 {
+        TessErr::NotServed
+    } else if status == -13 {
+        TessErr::Fenced
+    } else if status == crate::TESS_EAGAIN || status == crate::TESS_ESTALE {
+        TessErr::StaleEpoch
     } else {
         TessErr::Io
     };
@@ -1076,7 +1082,9 @@ pub unsafe extern "C" fn tess_tx_cipher_build_nsd_reply(
         TessErr::Ok
     } else if status == -19 {
         TessErr::NotServed
-    } else if status == crate::TESS_EAGAIN {
+    } else if status == -13 {
+        TessErr::Fenced
+    } else if status == crate::TESS_EAGAIN || status == crate::TESS_ESTALE {
         TessErr::StaleEpoch
     } else {
         TessErr::Io

@@ -731,6 +731,9 @@ void tess_run_actions_ctx(struct tess_action_ctx *ctx)
 		case TESS_ACT_DIROP:
 			tess_queue_dirop(&a);
 			break;
+		case TESS_ACT_SELF_FENCE:
+			tess_lease_self_fence(a.seq, a.mode != 0);
+			break;
 		}
 	}
 	/* The listener follows this node's data endpoint in the view: it
@@ -754,8 +757,53 @@ void tess_run_actions_ctx(struct tess_action_ctx *ctx)
 
 static bool lease_valid(void)
 {
-	return ktime_get_ns() < (u64)atomic64_read(&tm.lease_until) &&
-	       !READ_ONCE(tm.poisoned);
+	u64 until = (u64)atomic64_read(&tm.lease_until);
+	u64 l_ep;
+
+	if (READ_ONCE(tm.poisoned) || ktime_get_boottime_ns() >= until)
+		return false;
+	smp_rmb();
+	l_ep = (u64)atomic64_read(&tm.lease_epoch);
+	return (u64)atomic64_read(&tm.seen_epoch) <= l_ep;
+}
+
+bool tess_local_io_enter(void)
+{
+	atomic_inc(&tm.local_io_inflight);
+	smp_mb__after_atomic();
+	if (likely(lease_valid()))
+		return true;
+	if (atomic_dec_and_test(&tm.local_io_inflight))
+		wake_up_all(&tm.local_io_wq);
+	return false;
+}
+
+void tess_local_io_exit(void)
+{
+	if (atomic_dec_and_test(&tm.local_io_inflight))
+		wake_up_all(&tm.local_io_wq);
+}
+
+void tess_lease_self_fence(u64 epoch, bool verified)
+{
+	u64 l_ep;
+
+	if (verified) {
+		s64 cur = atomic64_read(&tm.seen_epoch);
+
+		while ((s64)epoch > cur) {
+			if (atomic64_try_cmpxchg(&tm.seen_epoch, &cur,
+						 (s64)epoch))
+				break;
+		}
+	}
+	l_ep = (u64)atomic64_read(&tm.lease_epoch);
+	if (epoch > l_ep && atomic64_read(&tm.lease_until) != 0) {
+		atomic64_set(&tm.lease_until, 0);
+		smp_mb();
+		wait_event(tm.local_io_wq,
+			   atomic_read(&tm.local_io_inflight) == 0);
+	}
 }
 
 int tess_lease_wait(void)
@@ -772,10 +820,15 @@ int tess_lease_wait(void)
 	return -EIO;
 }
 
-void tess_set_lease(u32 valid_ms)
+void tess_set_lease(u32 valid_ms, u64 epoch)
 {
+	if (READ_ONCE(tm.poisoned) ||
+	    epoch < (u64)atomic64_read(&tm.seen_epoch))
+		return;
+	atomic64_set(&tm.lease_epoch, (s64)epoch);
+	smp_wmb();
 	atomic64_set(&tm.lease_until,
-		     ktime_get_ns() + (u64)valid_ms * NSEC_PER_MSEC);
+		     ktime_get_boottime_ns() + (u64)valid_ms * NSEC_PER_MSEC);
 	wake_up_all(&tm.lease_wq);
 }
 
@@ -1056,6 +1109,15 @@ static int __init tessera_init(void)
 	mutex_init(&tm.mounts_lock);
 	INIT_LIST_HEAD(&tm.mounts);
 	atomic64_set(&tm.lease_until, 0);
+	atomic64_set(&tm.lease_epoch, 0);
+	atomic_set(&tm.local_io_inflight, 0);
+	init_waitqueue_head(&tm.local_io_wq);
+	spin_lock_init(&tm.serve_lock);
+	INIT_LIST_HEAD(&tm.active_serves);
+	init_waitqueue_head(&tm.serve_wq);
+	atomic64_set(&tm.serve_gen, 0);
+	atomic64_set(&tm.fenced_epoch, 0);
+	mutex_init(&tm.fence_drain_lock);
 	init_waitqueue_head(&tm.lease_wq);
 	INIT_DELAYED_WORK(&tm.tick, tess_tick);
 	tess_tcp_init();

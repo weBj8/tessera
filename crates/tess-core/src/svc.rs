@@ -143,6 +143,7 @@ pub enum Out {
     Serve {
         from: NodeId,
         xid: u64,
+        mem_epoch: u64,
         op: ServeOp,
         nsd: usize,
         off: u64,
@@ -1103,9 +1104,16 @@ impl Services {
                     self.node
                         .reply(from, xid, svc, code, TessErr::Corrupt, &[], &[]);
                 } else {
+                    if self.node.epoch() > 0 && hdr.mem_epoch > self.node.epoch() {
+                        self.out.push_back(Out::Net(Action::SelfFence {
+                            epoch: hdr.mem_epoch,
+                            verified: true,
+                        }));
+                    }
                     let req = Request {
                         from,
                         xid,
+                        mem_epoch: hdr.mem_epoch,
                         service: svc,
                         op: code,
                         body: Vec::new(),
@@ -1755,6 +1763,7 @@ impl Services {
         self.out.push_back(Out::Serve {
             from: r.from,
             xid: r.xid,
+            mem_epoch: r.mem_epoch,
             op,
             nsd,
             off,

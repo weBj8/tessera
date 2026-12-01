@@ -130,8 +130,22 @@ struct tess_module {
 	struct mutex mounts_lock;
 	struct list_head mounts;	/* struct tess_sb, under mounts_lock */
 	/* Disk lease (§14.4): no disk or NSD I/O at or after this time
-	 * (ktime_get_ns). Set by tesserad with SET_LEASE. */
+	 * (ktime_get_boottime_ns). Set by tesserad with SET_LEASE and bound
+	 * to lease_epoch. */
 	atomic64_t lease_until;
+	atomic64_t lease_epoch;
+	/* In-flight local client bios/flushes drained on peer-triggered
+	 * self-fencing (§14.5). */
+	atomic_t local_io_inflight;
+	wait_queue_head_t local_io_wq;
+	/* Active NSD server requests drained on member removal before
+	 * advancing fenced_epoch (§14.4). */
+	spinlock_t serve_lock;
+	struct list_head active_serves;
+	wait_queue_head_t serve_wq;
+	atomic64_t serve_gen;
+	atomic64_t fenced_epoch;
+	struct mutex fence_drain_lock;
 	/* RPC calls waited for, and those that failed (§21.1). */
 	atomic64_t rpc_calls, rpc_errors;
 	wait_queue_head_t lease_wq;
@@ -246,7 +260,10 @@ void tess_tcp_close_all(void);	/* caller holds tm.lock */
 
 /* Wait (bounded) for a valid disk lease; 0 or -EIO. */
 int tess_lease_wait(void);
-void tess_set_lease(u32 valid_ms);
+void tess_set_lease(u32 valid_ms, u64 epoch);
+void tess_lease_self_fence(u64 epoch, bool verified);
+bool tess_local_io_enter(void);
+void tess_local_io_exit(void);
 /* The node was declared failed: fail every mount (§15.5). */
 void tess_expel(void);
 
@@ -260,9 +277,10 @@ void tess_call_complete_fast(u64 cookie, int status, u64 size, u8 *data,
 void tess_call_fail_conn(u64 conn_id);
 void tess_queue_serve(const struct tess_action *a,
 		      struct tess_action_ctx *ctx);	/* under tm.lock */
-void tess_queue_serve_fast(u32 from, u64 xid, u64 reply_conn, u32 op,
-			   u32 nsd_idx, u64 off, u64 size, u8 *data,
+void tess_queue_serve_fast(u32 from, u64 xid, u64 reply_conn, u64 req_epoch,
+			   u32 op, u32 nsd_idx, u64 off, u64 size, u8 *data,
 			   size_t len, size_t cap);
+void tess_fence_after_view(u64 epoch, const u32 *removed, u32 n_removed);
 void tess_queue_revoke(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_dirop(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_recover(const struct tess_action *a);	/* under tm.lock */

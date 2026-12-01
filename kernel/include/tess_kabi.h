@@ -84,6 +84,13 @@
 #define TESS_ACT_SEND_SPLIT 12
 
 /**
+ * A peer frame carried a newer membership epoch (`seq`) than the installed
+ * view (`mode != 0` when MAC-verified or unauthenticated mode, §14.5):
+ * invalidate the disk lease and drain in-flight local bios before answering.
+ */
+#define TESS_ACT_SELF_FENCE 13
+
+/**
  * Direct socket-read kinds ([`tess_rx_direct::kind`]).
  */
 #define TESS_RX_NONE 0
@@ -881,6 +888,19 @@ struct tess_loc {
 };
 
 /**
+ * Distinct NSD server entry of a prepared file system, used by journal
+ * recovery to wait for reachable NSD servers to confirm view drain (§14.4).
+ */
+struct tess_fs_server {
+  uint32_t node;
+  /**
+   * 1 if `node` is a member of the current view, 0 if unreachable.
+   */
+  uint8_t reachable;
+  uint8_t nsd_id[16];
+};
+
+/**
  * One I/O request. `data` (writes) stays valid until the next call on the
  * same handle.
  */
@@ -1209,13 +1229,27 @@ void tess_node_recovered(struct tess_node *n, const uint8_t *fs_id, uint32_t nod
 bool tess_node_is_member(const struct tess_node *n, uint32_t node_id);
 
 /**
+ * Drain the member node ids dropped or reincarnated by the last
+ * [`tess_node_set_membership`] into `out[..cap]`, returning how many were
+ * copied (or the total count if `out` is null).
+ *
+ * # Safety
+ * `n` must be live; `out` writable for `cap` elements when non-null.
+ */
+uint32_t tess_node_take_removed(struct tess_node *n, uint32_t *out, size_t cap);
+
+/**
  * Decode a Wire-encoded `Lease` (`SET_LEASE`): time left and lease
- * duration in milliseconds.
+ * duration in milliseconds, and the view epoch for which it was granted.
  *
  * # Safety
  * `blob` readable for `len` bytes; outputs writable.
  */
-int32_t tess_lease_parse(const uint8_t *blob, size_t len, uint32_t *valid_ms, uint32_t *lease_ms);
+int32_t tess_lease_parse(const uint8_t *blob,
+                         size_t len,
+                         uint32_t *valid_ms,
+                         uint32_t *lease_ms,
+                         uint64_t *epoch);
 
 /**
  * Membership epoch of this node's view (0 before the first).
@@ -1575,6 +1609,23 @@ int32_t tess_fs_disk_join(struct tess_fs *f, uint32_t index, uint64_t data_start
  * `n` must be live; `name` readable for `len` bytes.
  */
 struct tess_fs *tess_fs_open(struct tess_node *n, const uint8_t *name, size_t len);
+
+/**
+ * Fill `out[..cap]` with the distinct NSD servers hosting non-`Down` disks
+ * of the prepared file system `fs_id`, returning the number of entries
+ * written. Also writes `*local_node` (if non-null) and `*epoch_out` (if
+ * non-null).
+ *
+ * # Safety
+ * `n` must be live; `fs_id` readable for 16 bytes; `out` writable for `cap`
+ * entries when non-null.
+ */
+uint32_t tess_node_fs_nsd_servers(const struct tess_node *n,
+                                  const uint8_t *fs_id,
+                                  struct tess_fs_server *out,
+                                  size_t cap,
+                                  uint32_t *local_node,
+                                  uint64_t *epoch_out);
 
 /**
  * Whether `node_id` owns a log slot of the prepared file system `fs_id`

@@ -148,6 +148,7 @@ impl Net {
                 }
             }
             Action::Event(e) => self.events.push((i, e)),
+            Action::SelfFence { .. } => {}
             Action::Request(_) | Action::Reply { .. } => panic!("consumed by Services"),
         }
     }
@@ -2021,4 +2022,62 @@ fn conn_rx_cipher_fragmented_back_to_back_and_direct_bulk() {
     let (hdr3, _) = rx1.finish_bulk(bulk_crc, true, tail).unwrap();
     assert_eq!(hdr3.xid, 103);
     assert_eq!(hdr3.status, TessErr::Ok);
+}
+
+#[test]
+fn self_fence_emitted_before_hello_reply_on_newer_epoch() {
+    // Node 2 is at epoch 1 (simulating a VM that was paused and missed epoch 2).
+    // Node 1 advances to epoch 2 and dials Node 2 with Hello(mem_epoch = 2).
+    // Node 2 MUST emit Action::SelfFence { epoch: 2, .. } strictly BEFORE
+    // sending HelloReply so local in-flight bios drain before external I/O.
+    let key = [0x42u8; 32];
+    let mut v1 = view(2, 2, 1);
+    v1.auth_key = key;
+    let mut v2 = view(2, 1, 2);
+    v2.auth_key = key;
+    let mut n1 = Node::new([1; 16]);
+    let mut n2 = Node::new([2; 16]);
+    n1.set_membership(v1, 0).unwrap();
+    n2.set_membership(v2, 0).unwrap();
+
+    // Drain n1's Connect action and drive n1 -> Hello frame bytes.
+    let mut dial_conn = None;
+    while let Some(a) = n1.pop_action() {
+        if let Action::Connect { conn, .. } = a {
+            dial_conn = Some(conn);
+        }
+    }
+    let dial_conn = dial_conn.expect("node 1 dials node 2");
+    n1.on_connected(dial_conn, 10);
+    let mut hello_bytes = Vec::new();
+    while let Some(a) = n1.pop_action() {
+        if let Action::Send { conn, bytes } = a
+            && conn == dial_conn
+        {
+            hello_bytes.extend_from_slice(&bytes);
+        }
+    }
+    assert!(!hello_bytes.is_empty());
+
+    // Drain any initial actions on n2, then accept and feed Hello(epoch=2).
+    while n2.pop_action().is_some() {}
+    let acc = n2.on_accepted(20);
+    n2.on_recv(acc, &hello_bytes, 25);
+
+    let mut actions = Vec::new();
+    while let Some(a) = n2.pop_action() {
+        actions.push(a);
+    }
+    let fence_pos = actions
+        .iter()
+        .position(|a| matches!(a, Action::SelfFence { epoch: 2, .. }))
+        .expect("SelfFence(epoch=2) must be emitted on newer Hello");
+    let send_pos = actions
+        .iter()
+        .position(|a| matches!(a, Action::Send { conn, .. } if *conn == acc))
+        .expect("HelloReply Send must be emitted");
+    assert!(
+        fence_pos < send_pos,
+        "SelfFence ({fence_pos}) must precede HelloReply ({send_pos})"
+    );
 }

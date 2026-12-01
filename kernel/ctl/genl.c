@@ -85,6 +85,9 @@ static struct genl_family tess_family;
 static int tess_set_membership(struct sk_buff *skb, struct genl_info *info)
 {
 	struct nlattr *a = info->attrs[TESS_A_BLOB];
+	u32 rem[64];
+	u32 n_rem = 0;
+	u64 new_epoch = 0;
 	int err;
 
 	if (!a)
@@ -94,7 +97,13 @@ static int tess_set_membership(struct sk_buff *skb, struct genl_info *info)
 				       ktime_get_ns());
 	tess_run_actions();
 	tess_view_refresh();
+	if (!err) {
+		new_epoch = tess_node_epoch(tm.node);
+		n_rem = tess_node_take_removed(tm.node, rem, ARRAY_SIZE(rem));
+	}
 	tess_ctl_unlock();
+	if (!err)
+		tess_fence_after_view(new_epoch, rem, n_rem);
 	return err;
 }
 
@@ -154,15 +163,16 @@ static int tess_set_lease_cmd(struct sk_buff *skb, struct genl_info *info)
 {
 	struct nlattr *a = info->attrs[TESS_A_BLOB];
 	u32 valid, lease;
+	u64 epoch = 0;
 	int err;
 
 	if (!a)
 		return -EINVAL;
-	err = tess_lease_parse(nla_data(a), nla_len(a), &valid, &lease);
+	err = tess_lease_parse(nla_data(a), nla_len(a), &valid, &lease, &epoch);
 	if (err)
 		return err;
 	WRITE_ONCE(tm.lease_ms, lease);
-	tess_set_lease(valid);
+	tess_set_lease(valid, epoch);
 	return 0;
 }
 
@@ -1480,7 +1490,7 @@ static int tess_metrics_cmd(struct sk_buff *skb, struct genl_info *info)
 	struct tess_metrics *m;
 	struct sk_buff *msg;
 	struct tess_sb *s;
-	u64 epoch, until, now = ktime_get_ns();
+	u64 epoch, until, now = ktime_get_boottime_ns();
 	void *hdr, *buf;
 	int n, err;
 
