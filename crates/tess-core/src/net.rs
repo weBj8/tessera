@@ -1604,6 +1604,7 @@ impl Node {
     }
 
     pub fn status(&self) -> NodeStatus {
+        let now = self.now_ns;
         NodeStatus {
             cluster_id: self.view.as_ref().map_or([0; 16], |v| v.cluster_id),
             boot_id: self.boot_id,
@@ -1612,15 +1613,25 @@ impl Node {
             peers: self
                 .peers
                 .values()
-                .map(|p| PeerStatus {
-                    node: p.member.node,
-                    state: p.state,
-                    proto: p.proto,
-                    boot_id: p.boot_id,
-                    rtt_ns: p.rtt_ns,
+                .map(|p| {
+                    let silent_ms = if p.state == PeerState::Up && p.last_recv_ns > 0 {
+                        u32::try_from(now.saturating_sub(p.last_recv_ns) / 1_000_000)
+                            .unwrap_or(u32::MAX)
+                    } else {
+                        u32::MAX
+                    };
+                    PeerStatus {
+                        node: p.member.node,
+                        state: p.state,
+                        proto: p.proto,
+                        boot_id: p.boot_id,
+                        rtt_ns: p.rtt_ns,
+                        silent_ms,
+                    }
                 })
                 .collect(),
             ts: Vec::new(),
+            svc_heartbeat: 0,
         }
     }
 

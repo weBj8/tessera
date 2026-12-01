@@ -985,7 +985,9 @@ The cluster works while a majority of quorum nodes can talk to each other and el
 
 ### 14.3 Failure detection and expel
 
-- The leader records when it last heard from each node's daemon. A node silent for `failure_ms` (default 25 s) is declared failed: `down` is set in the configuration, which is a new epoch without it, and its NSDs go down where every block keeps an available copy (§12.6).
+- The leader records when it last heard from each node's daemon, and each node's daemon reports its kernel module's per-peer transport liveness (`PeerStatus` state and `silent_ms`) to the leader. A node is declared failed on silence only when **both** signals hold: its daemon has been silent for `failure_ms` (default 25 s) **and** at least one surviving member's kernel module reports kernel pings to that node lost (or no surviving kernel health reports exist for it). A briefly paused or restarting daemon whose kernel module keeps answering pings is therefore not expelled, while its module continues serving I/O on its remaining disk lease (`lease_ms` plus bounded wait in `tess_lease_wait`).
+- Each node's daemon also probes its local kernel module every second (`STATS_GET`, checking both control-channel responsiveness and a service-workqueue heartbeat incremented on `tm.svc_wq`). If the local module stops answering or its service workqueue stops advancing for half of `failure_ms`, the daemon proactively declares its own node failed within one `failure_ms` rather than waiting for a revoke deadline.
+- When declared failed, `down` is set in the configuration (`view_epoch` advances without it), and its NSDs go down with reason `node_fail` where every block keeps an available copy (§12.6).
 - A node reported for missing a revoke deadline (§9.3) is declared failed the same way, at most once per 90 seconds per node (GPFS expel).
 - A failed node's daemon learns from the committed configuration that it was declared failed, tells its module to expel itself (every mount fails all operations, its tokens are forgotten without being returned, I/O stops), and asks to rejoin: `down` is cleared and its incarnation raised. Mounts of the old incarnation must be unmounted and mounted again.
 
@@ -1395,7 +1397,7 @@ Cluster nodes are trusted: each has root and access to every disk. The design ke
 
 - `tess cluster create` makes a 32-byte cluster key (`/var/lib/tessera/cluster.key`, mode 0600); `tess cluster join-key` installs it on a new node before `tess node add`.
 - **Kernel connections**: the dialer's `Hello` carries a nonce; the acceptor answers with its nonce and a keyed BLAKE2s proof over both node ids and nonces, and binds the connection only after the dialer's first frame verifies. Per-direction session keys derive from the key and both nonces; every later frame carries a 16-byte MAC over a sequence number, header and body. Tampering or replay drops the connection. Bulk data is protected by its CRC only.
-- **Daemon messages**: each envelope carries a MAC of the key over the sender's incarnation, a message number and its wall clock; a number already seen for that incarnation, or a clock more than 60 s off, is dropped.
+- **Daemon messages**: each envelope carries a MAC of the key over the sender's random boot incarnation (`boot`) and monotonic sequence number (`seq`); any message with `seq` already seen for `(from, boot)` is dropped without depending on wall-clock agreement, so NTP steps or VM clock jumps do not disrupt cluster communication.
 - Without a key (`--no-auth`), nothing is authenticated; for test clusters only.
 
 ### 20.3 Administration

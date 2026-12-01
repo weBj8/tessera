@@ -103,6 +103,10 @@ struct tess_module {
 	bool poisoned;
 	struct workqueue_struct *wq;
 	struct delayed_work tick;
+	/* Monotonic heartbeat incremented on tm.svc_wq so tesserad detects
+	 * a wedged service workqueue within failure_ms (§14.3). */
+	atomic64_t svc_hb;
+	struct work_struct svc_hb_work;
 	spinlock_t conns_lock;
 	struct hlist_head conns_ht[TESS_CONN_BUCKETS]; /* RCU-protected */
 	struct socket *listener;	/* under lock */

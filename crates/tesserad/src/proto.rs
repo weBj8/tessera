@@ -195,6 +195,13 @@ pub enum PeerBody {
         req_id: u64,
         resp: Response,
     } = 2,
+    /// Periodic kernel peer-liveness summary reported by a node's daemon to
+    /// the leader (§14.3): peer ids whose kernel pings are currently `Up`
+    /// vs `Down`/timed-out.
+    KernelHealth {
+        up: Vec<u32>,
+        down: Vec<u32>,
+    } = 3,
 }
 
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]
@@ -228,19 +235,20 @@ pub struct Envelope {
 pub const REPLAY_WINDOW_MS: u64 = 60_000;
 
 /// Replay protection of authenticated admin messages (§20.2): the highest
-/// message number seen per sender incarnation, and when (ms).
+/// message number seen per sender incarnation `(from, boot)`, and local
+/// arrival time (ms) for bounded eviction. Independent of wall-clock skew
+/// between nodes so NTP steps or VM pauses never disrupt cluster traffic.
 #[derive(Debug, Default)]
 pub struct ReplayGuard {
     seen: std::collections::BTreeMap<(u32, u64), (u64, u64)>,
 }
 
 impl ReplayGuard {
-    /// Whether `env` (its MAC checked) is new at wall time `now_ms`:
-    /// within the window, and numbered above what its sender's
-    /// incarnation sent before. Entries older than twice the window go
-    /// (their messages are outside it anyway).
+    /// Whether `env` (its MAC checked) has a strictly newer `seq` for
+    /// `(env.from, env.boot)`. Wall-clock `env.time_ms` is ignored so clock
+    /// jumps never cause false drops.
     pub fn accept(&mut self, env: &Envelope, now_ms: u64) -> bool {
-        if now_ms.abs_diff(env.time_ms) > REPLAY_WINDOW_MS {
+        if env.seq == 0 {
             return false;
         }
         let e = self.seen.entry((env.from, env.boot)).or_insert((0, now_ms));
@@ -248,9 +256,14 @@ impl ReplayGuard {
             return false;
         }
         *e = (env.seq, now_ms);
-        if self.seen.len() > 64 {
-            self.seen
-                .retain(|_, (_, t)| now_ms.saturating_sub(*t) < 2 * REPLAY_WINDOW_MS);
+        if self.seen.len() > 128
+            && let Some(oldest) = self
+                .seen
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(k, _)| *k)
+        {
+            self.seen.remove(&oldest);
         }
         true
     }
@@ -351,14 +364,18 @@ mod replay_tests {
         assert!(g.accept(&env(1, 7, 3, t), t + 10));
         assert!(!g.accept(&env(1, 7, 2, t), t + 10));
         assert!(g.accept(&env(2, 7, 1, t), t));
-        assert!(!g.accept(&env(1, 8, 1, t - REPLAY_WINDOW_MS - 1), t));
-        assert!(!g.accept(&env(1, 8, 1, t + REPLAY_WINDOW_MS + 1), t));
-        assert!(g.accept(&env(1, 8, 1, t), t + 5));
+        // Wall-clock jumps (+/- 5 minutes) must NOT disrupt acceptance;
+        // replay protection relies on monotonic `(from, boot, seq)`.
+        assert!(g.accept(&env(1, 7, 4, t + 300_000), t + 20));
+        assert!(!g.accept(&env(1, 7, 4, t + 300_000), t + 25));
+        assert!(g.accept(&env(1, 8, 1, t - 300_000), t + 30));
+        assert!(!g.accept(&env(1, 8, 1, t - 300_000), t + 35));
+        assert!(!g.accept(&env(1, 9, 0, t), t + 40));
         let k: tess_proto::auth::Key = [9; 32];
-        let mut e = env(1, 7, 4, t);
+        let mut e = env(1, 7, 5, t);
         e.seal(Some(&k)).unwrap();
         assert!(e.verify(&k));
-        e.seq = 5;
+        e.seq = 6;
         assert!(!e.verify(&k));
     }
 }

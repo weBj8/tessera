@@ -1386,7 +1386,7 @@ void tess_node_shutdown(struct tess_node *n);
  * # Safety
  * `n` must be live; `buf` writable for `cap` bytes.
  */
-int32_t tess_node_status(const struct tess_node *n, uint8_t *buf, size_t cap);
+int32_t tess_node_status(const struct tess_node *n, uint64_t svc_hb, uint8_t *buf, size_t cap);
 
 /**
  * Debugging aid: trace the token server's decisions on the keys of inode

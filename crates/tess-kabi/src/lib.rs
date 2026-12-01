@@ -705,12 +705,19 @@ pub unsafe extern "C" fn tess_node_shutdown(n: *mut tess_node) {
 /// # Safety
 /// `n` must be live; `buf` writable for `cap` bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_node_status(n: *const tess_node, buf: *mut u8, cap: usize) -> i32 {
+pub unsafe extern "C" fn tess_node_status(
+    n: *const tess_node,
+    svc_hb: u64,
+    buf: *mut u8,
+    cap: usize,
+) -> i32 {
     // SAFETY: caller contract.
     let Some(n) = (unsafe { n.as_ref() }) else {
         return TESS_EINVAL;
     };
-    let Ok(v) = n.svc.status().to_vec() else {
+    let mut st = n.svc.status();
+    st.svc_heartbeat = svc_hb;
+    let Ok(v) = st.to_vec() else {
         return TESS_EINVAL;
     };
     if v.len() > cap || buf.is_null() || v.len() > i32::MAX as usize {

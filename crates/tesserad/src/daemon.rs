@@ -70,6 +70,11 @@ pub enum Ev {
     Api(Request, Sender<Response>),
     /// The module was expelled for this incarnation: rejoin.
     Expelled(u32),
+    /// Local kernel module's per-peer transport liveness summary (§14.3).
+    KernelHealthLocal {
+        up: Vec<u32>,
+        down: Vec<u32>,
+    },
 }
 
 enum Reply {
@@ -119,6 +124,13 @@ struct Daemon {
     watch: Watch,
     /// Leader: when each node was last heard from (failure detection).
     heard: BTreeMap<u32, Instant>,
+    /// Leader: latest kernel peer-liveness reports per reporting node (§14.3).
+    kernel_reports: BTreeMap<u32, (Instant, Vec<u32>, Vec<u32>)>,
+    /// Monotonic base and last healthy local-module probe time (ms since base);
+    /// 0 until the module has installed its first view (§14.3).
+    mod_boot: Instant,
+    mod_healthy_ms: Arc<std::sync::atomic::AtomicU64>,
+    self_wedged_at: Option<Instant>,
     was_leader: bool,
     /// Last message from the current leader (lease renewal).
     leader_contact: Option<Instant>,
@@ -620,14 +632,48 @@ fn auto_repair_nsd(
 /// is still up in the configuration is declared down, so every node stops
 /// using it: its block copies are skipped and marked stale, mirrors carry
 /// on. `tess nsd start` brings it back (repair, resync).
-fn failing_loop(watch: Watch, socket: std::path::PathBuf) {
+fn failing_loop(
+    watch: Watch,
+    socket: std::path::PathBuf,
+    tx: Sender<Ev>,
+    mod_boot: Instant,
+    mod_healthy_ms: Arc<std::sync::atomic::AtomicU64>,
+) {
     let client = crate::api::Client::new(socket).retry_for(Duration::from_secs(5));
     let mut expelled = std::collections::BTreeMap::new();
     let mut declared = false;
+    let mut prev_hb: u64 = 0;
     let mut nospace_sent: std::collections::BTreeMap<Vec<u8>, Instant> =
         std::collections::BTreeMap::new();
     loop {
         std::thread::sleep(Duration::from_secs(1));
+        // Local module health & kernel peer-liveness probe (§14.3).
+        if let Ok(st) = crate::genl::Module::open().and_then(|m| m.status()) {
+            let now_ms = mod_boot.elapsed().as_millis() as u64;
+            if st.epoch > 0 && (prev_hb == 0 || st.svc_heartbeat > prev_hb) {
+                prev_hb = st.svc_heartbeat;
+                mod_healthy_ms.store(now_ms.max(1), std::sync::atomic::Ordering::Release);
+            }
+            if st.epoch > 0 {
+                let peer_timeout = watch
+                    .0
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.cfg.as_ref().map(|c| c.params.peer_timeout_ms))
+                    .unwrap_or(5_000);
+                let limit_ms = u32::try_from(peer_timeout).unwrap_or(u32::MAX);
+                let mut up = Vec::new();
+                let mut down = Vec::new();
+                for p in &st.peers {
+                    if p.state == tess_proto::ctl::PeerState::Up && p.silent_ms < limit_ms {
+                        up.push(p.node);
+                    } else {
+                        down.push(p.node);
+                    }
+                }
+                let _ = tx.send(Ev::KernelHealthLocal { up, down });
+            }
+        }
         let m = match crate::genl::Module::open().and_then(|m| m.metrics()) {
             Ok(m) => m,
             Err(e) if crate::genl::is_poisoned(e.as_ref()) => {
@@ -1132,13 +1178,20 @@ pub fn run(o: Opts) -> io::Result<()> {
         std::thread::spawn(move || api_listener(api, tx));
     }
     let watch: Watch = Arc::new((Mutex::new(ModState::default()), Condvar::new()));
+    let mod_boot = Instant::now();
+    let mod_healthy_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     if o.module {
-        let (w, tx) = (watch.clone(), tx.clone());
-        std::thread::spawn(move || module_loop(w, tx));
+        let (w, tx_m) = (watch.clone(), tx.clone());
+        std::thread::spawn(move || module_loop(w, tx_m));
         let (w, sock) = (watch.clone(), o.socket.clone());
         std::thread::spawn(move || job_loop(w, sock));
-        let (w, sock) = (watch.clone(), o.socket.clone());
-        std::thread::spawn(move || failing_loop(w, sock));
+        let (w, sock, tx_h, h_ms) = (
+            watch.clone(),
+            o.socket.clone(),
+            tx.clone(),
+            mod_healthy_ms.clone(),
+        );
+        std::thread::spawn(move || failing_loop(w, sock, tx_h, mod_boot, h_ms));
         let (w, sock) = (watch.clone(), o.socket.clone());
         std::thread::spawn(move || auto_policy_loop(w, sock));
         let (w, sock) = (watch.clone(), o.socket.clone());
@@ -1170,7 +1223,7 @@ pub fn run(o: Opts) -> io::Result<()> {
             }
         }
     });
-    let mut d = Daemon::open(o, watch)?;
+    let mut d = Daemon::open(o, watch, mod_boot, mod_healthy_ms)?;
     for ev in rx {
         d.handle(ev)?;
     }
@@ -1178,7 +1231,12 @@ pub fn run(o: Opts) -> io::Result<()> {
 }
 
 impl Daemon {
-    fn open(o: Opts, watch: Watch) -> io::Result<Self> {
+    fn open(
+        o: Opts,
+        watch: Watch,
+        mod_boot: Instant,
+        mod_healthy_ms: Arc<std::sync::atomic::AtomicU64>,
+    ) -> io::Result<Self> {
         let store = Store::open(&o.state_dir)?;
         let ident = store.identity()?;
         let mut d = Self {
@@ -1197,6 +1255,10 @@ impl Daemon {
             next_req: 1,
             watch,
             heard: BTreeMap::new(),
+            kernel_reports: BTreeMap::new(),
+            mod_boot,
+            mod_healthy_ms,
+            self_wedged_at: None,
             was_leader: false,
             leader_contact: None,
             lease: None,
@@ -1319,6 +1381,22 @@ impl Daemon {
             }
             Ev::Peer(env) => self.on_peer(*env)?,
             Ev::Api(req, tx) => self.on_request(req, Reply::Local(tx))?,
+            Ev::KernelHealthLocal { up, down } => {
+                let me = self.me();
+                if me != 0 {
+                    let is_leader = self.raft.as_ref().is_some_and(|r| r.role() == Role::Leader);
+                    if is_leader {
+                        self.kernel_reports.insert(me, (Instant::now(), up, down));
+                    } else if let Some(l) = self
+                        .raft
+                        .as_ref()
+                        .map(Raft::leader)
+                        .filter(|&l| l != 0 && l != me)
+                    {
+                        self.send(l, PeerBody::KernelHealth { up, down });
+                    }
+                }
+            }
         }
         self.drain()
     }
@@ -1380,6 +1458,10 @@ impl Daemon {
                 if let Some((_, tx)) = self.fwd.remove(&req_id) {
                     let _ = tx.send(resp);
                 }
+            }
+            PeerBody::KernelHealth { up, down } => {
+                self.kernel_reports
+                    .insert(env.from, (Instant::now(), up, down));
             }
         }
         Ok(())
@@ -1963,8 +2045,58 @@ impl Daemon {
                 self.publish(|st| st.lease = Some(until));
             }
         }
+        let is_leader_role = r.role() == Role::Leader;
+        let leader_can_read = is_leader_role && r.can_read();
+        let leader_id = r.leader();
+
+        // Local module health watchdog (§14.3): if the module stopped answering
+        // STATS_GET or tm.svc_wq stopped advancing its heartbeat for half of
+        // failure_ms, proactively declare this node failed within one failure_ms.
+        if self.o.module
+            && let Some(c) = self.cfg.clone()
+            && let Some(node) = c.nodes.iter().find(|n| n.id == me)
+            && !node.down
+        {
+            let last_ok = self
+                .mod_healthy_ms
+                .load(std::sync::atomic::Ordering::Acquire);
+            let now_ms = self.mod_boot.elapsed().as_millis() as u64;
+            let half = (p.failure_ms / 2).max(2_000);
+            if last_ok > 0
+                && now_ms.saturating_sub(last_ok) > half
+                && self
+                    .self_wedged_at
+                    .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5))
+            {
+                self.self_wedged_at = Some(now);
+                eprintln!(
+                    "tesserad: local kernel module unresponsive for {} ms: declaring self (node {me}) failed",
+                    now_ms.saturating_sub(last_ok)
+                );
+                let mut next = c.clone();
+                next.mark_down(me);
+                if let Ok(toml) = next.to_toml() {
+                    if is_leader_role {
+                        let cmd = ConfigCmd::Cas {
+                            base_epoch: c.cluster.epoch,
+                            config: Bytes(toml.into_bytes()),
+                        };
+                        let _ = self.propose(cmd, Reply::None);
+                    } else if leader_id != 0 && leader_id != me {
+                        let req = Request::Update {
+                            base_epoch: c.cluster.epoch,
+                            config: Bytes(toml.into_bytes()),
+                        };
+                        let req_id = self.next_req;
+                        self.next_req += 1;
+                        self.send(leader_id, PeerBody::Forward { req_id, req });
+                    }
+                }
+            }
+        }
+
         // Failure detection on the leader.
-        let leader = r.role() == Role::Leader && r.can_read();
+        let leader = leader_can_read;
         if !leader {
             self.was_leader = false;
             return Ok(());
@@ -1973,6 +2105,7 @@ impl Daemon {
             // Give everyone a full period from the start of this term.
             self.was_leader = true;
             self.heard.clear();
+            self.kernel_reports.clear();
         }
         if self
             .proposing_down
@@ -1992,6 +2125,16 @@ impl Daemon {
             .filter(|n| {
                 let t = *self.heard.entry(n.id).or_insert(now);
                 now.duration_since(t) > limit
+            })
+            .filter(|n| {
+                let declare = should_declare_failed(n.id, &self.kernel_reports, now, limit);
+                if !declare {
+                    eprintln!(
+                        "tesserad: node {} daemon silent for {} ms but kernel peers report it Up; not expelling",
+                        n.id, p.failure_ms
+                    );
+                }
+                declare
             })
             .map(|n| n.id)
             .collect();
@@ -2095,6 +2238,32 @@ fn parse_cfg(b: &[u8]) -> io::Result<Option<ClusterConfig>> {
         .map_err(io::Error::other)
 }
 
+/// Dual-signal failure detection (§14.3): once `victim`'s daemon has been
+/// silent for `failure_ms`, declare it failed only if at least one surviving
+/// member's kernel module also reports kernel pings to `victim` lost — or if
+/// no fresh kernel health report from any surviving member says `victim` is Up.
+fn should_declare_failed(
+    victim: u32,
+    reports: &BTreeMap<u32, (Instant, Vec<u32>, Vec<u32>)>,
+    now: Instant,
+    limit: Duration,
+) -> bool {
+    let mut any_up = false;
+    let mut any_down = false;
+    for (&reporter, (at, up, down)) in reports {
+        if reporter == victim || now.duration_since(*at) > limit {
+            continue;
+        }
+        if down.contains(&victim) {
+            any_down = true;
+        }
+        if up.contains(&victim) {
+            any_up = true;
+        }
+    }
+    any_down || !any_up
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
@@ -2181,5 +2350,29 @@ mod tests {
             n.mounted.clear();
         }
         assert_eq!(c.policy_coordinator("fs1"), None);
+    }
+
+    #[test]
+    fn dual_signal_failure_detection_respects_kernel_liveness() {
+        let now = Instant::now();
+        let limit = Duration::from_secs(25);
+
+        // No kernel reports (e.g., userspace-only cluster): daemon silence suffices.
+        let empty = BTreeMap::new();
+        assert!(should_declare_failed(3, &empty, now, limit));
+
+        // Surviving nodes' kernel modules still see node 3 Up (e.g. daemon SIGSTOP):
+        // do NOT expel node 3.
+        let mut up_only = BTreeMap::new();
+        up_only.insert(1, (now, vec![2, 3], vec![]));
+        up_only.insert(2, (now, vec![1, 3], vec![]));
+        assert!(!should_declare_failed(3, &up_only, now, limit));
+
+        // At least one surviving kernel module reports node 3 Down (ping lost):
+        // declare node 3 failed!
+        let mut one_down = BTreeMap::new();
+        one_down.insert(1, (now, vec![2], vec![3]));
+        one_down.insert(2, (now, vec![1, 3], vec![]));
+        assert!(should_declare_failed(3, &one_down, now, limit));
     }
 }

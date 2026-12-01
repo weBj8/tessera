@@ -103,6 +103,10 @@ TESSERAD_OPTS="--metrics-token-file /etc/tessera/metrics.token"
 
 The installer preserves both option files. Restart the service after
 changing options (`systemctl restart tesserad` or `rc-service tesserad restart`).
+Restarting `tesserad` is non-disruptive: `tessera.ko` continues serving I/O on
+its remaining disk lease (and pauses new I/O up to 30 s awaiting renewal if the
+restart outlasts `lease_ms`), and the cluster does not expel the node while its
+kernel pings remain healthy (§14.3).
 
 ### Stopping a node
 

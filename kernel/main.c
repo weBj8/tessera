@@ -1060,6 +1060,11 @@ void tess_prepare_changed(const void *blob, size_t len)
 	queue_work(tm.svc_wq, &pw->work);
 }
 
+static void tess_svc_hb_fn(struct work_struct *w)
+{
+	atomic64_inc(&tm.svc_hb);
+}
+
 static void tess_tick(struct work_struct *w)
 {
 	tess_ctl_lock();
@@ -1067,8 +1072,10 @@ static void tess_tick(struct work_struct *w)
 	tess_node_tick(tm.node, ktime_get_ns());
 	tess_run_actions();
 	tess_ctl_unlock();
-	if (!READ_ONCE(tm.stopping))
+	if (!READ_ONCE(tm.stopping)) {
+		queue_work(tm.svc_wq, &tm.svc_hb_work);
 		queue_delayed_work(tm.wq, &tm.tick, msecs_to_jiffies(TESS_TICK_MS));
+	}
 }
 
 
@@ -1119,6 +1126,8 @@ static int __init tessera_init(void)
 	atomic64_set(&tm.fenced_epoch, 0);
 	mutex_init(&tm.fence_drain_lock);
 	init_waitqueue_head(&tm.lease_wq);
+	atomic64_set(&tm.svc_hb, 0);
+	INIT_WORK(&tm.svc_hb_work, tess_svc_hb_fn);
 	INIT_DELAYED_WORK(&tm.tick, tess_tick);
 	tess_tcp_init();
 	tm.fg_last_jiffies = jiffies - HZ;

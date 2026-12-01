@@ -1462,7 +1462,8 @@ static int tess_stats_get(struct sk_buff *skb, struct genl_info *info)
 	if (!buf)
 		return -ENOMEM;
 	tess_ctl_lock();
-	n = tess_node_status(tm.node, buf, TESS_STATUS_MAX);
+	n = tess_node_status(tm.node, (u64)atomic64_read(&tm.svc_hb),
+			     buf, TESS_STATUS_MAX);
 	tess_ctl_unlock();
 	if (n < 0) {
 		err = n;

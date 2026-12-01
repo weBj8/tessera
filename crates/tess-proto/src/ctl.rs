@@ -157,6 +157,9 @@ pub struct PeerStatus {
     pub boot_id: [u8; 16],
     /// Last measured `Ping` round trip, 0 if none yet.
     pub rtt_ns: u64,
+    /// Milliseconds since the last frame received from this peer
+    /// (`u32::MAX` if never heard or not `Up`).
+    pub silent_ms: u32,
 }
 
 /// Reply to `STATS_GET`.
@@ -172,6 +175,9 @@ pub struct NodeStatus {
     pub cluster_id: [u8; 16],
     /// File systems this node is the token server of (§15.2).
     pub ts: Vec<TsStatus>,
+    /// Monotonic counter incremented by the module's service workqueue
+    /// (`tm.svc_wq`) so `tesserad` detects a wedged module (§14.3).
+    pub svc_heartbeat: u64,
 }
 
 /// The token server of one file system on this node: a table being
