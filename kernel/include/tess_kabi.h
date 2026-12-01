@@ -1072,6 +1072,7 @@ struct tess_counters {
   uint64_t tok_acquires;
   uint64_t tok_acquire_ns;
   uint64_t tok_revokes;
+  uint64_t barrier_xw;
   uint64_t prefetch_ios;
   uint64_t prefetch_ranges;
 };

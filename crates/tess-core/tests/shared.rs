@@ -3019,3 +3019,81 @@ fn a_new_inode_file_block_is_not_read_before_it_is_zeroed() {
         c.op(i, |x| x.unmount(now())).unwrap();
     }
 }
+
+/// Narrow barrier (§9.6, §12.8, §18.2): scrubbing user-inode metadata and
+/// moving/re-replicating user-inode metadata use per-inode tokens and never
+/// acquire the global barrier in XW.
+#[test]
+fn scrub_and_move_meta_off_user_inodes_avoid_barrier_xw() {
+    let mut c = Cluster::build_on(2, 3, 3, 2, None);
+    let mut dirs = Vec::new();
+    for i in 0..12 {
+        let d = c
+            .create(0, ROOT, &format!("d{i}"), mode::S_IFDIR | 0o755)
+            .unwrap();
+        // Put enough entries so the directory has a dedicated 64 KiB metadata block.
+        for j in 0..8 {
+            c.create(
+                0,
+                d,
+                &format!("file_long_name_{i}_{j}"),
+                mode::S_IFREG | 0o644,
+            )
+            .unwrap();
+        }
+        dirs.push(d);
+    }
+    c.op(0, |x| x.sync()).unwrap();
+
+    // Scrub every user directory's metadata on node 1 while node 0 stays mounted:
+    // barrier_xw_ops must stay 0!
+    let before = c.nodes[1].as_ref().unwrap().barrier_xw_ops();
+    for &d in &dirs {
+        let (items, _) = c.op(1, |x| x.replica_items(d, true, 0, 64)).unwrap();
+        assert!(
+            !items.is_empty(),
+            "expected replicated meta blocks for dir {d}"
+        );
+    }
+    assert_eq!(
+        c.nodes[1].as_ref().unwrap().barrier_xw_ops(),
+        before,
+        "metadata scrub of user inodes must not acquire barrier XW"
+    );
+
+    // Move user-inode metadata off disk 1 (emptying) without taking barrier XW.
+    c.op(1, |x| {
+        x.set_disk_status(1, tess_format::desc::DiskStatus::Emptying)
+    })
+    .unwrap();
+    let before_move = c.nodes[1].as_ref().unwrap().barrier_xw_ops();
+    let mut at = tess_core::fs::geo::sysino::FIRST_USER;
+    loop {
+        let (_, next) = c.op(1, |x| x.move_meta_off(1, at, u64::MAX, 4)).unwrap();
+        match next {
+            Some(n) => at = n,
+            None => break,
+        }
+    }
+    assert_eq!(
+        c.nodes[1].as_ref().unwrap().barrier_xw_ops(),
+        before_move,
+        "move_meta_off on user inodes must not acquire barrier XW"
+    );
+
+    // Re-replicate user-inode metadata (Repair(0)) also takes zero barrier XW.
+    let before_rep = c.nodes[1].as_ref().unwrap().barrier_xw_ops();
+    let mut at = tess_core::fs::geo::sysino::FIRST_USER;
+    loop {
+        let (_, next) = c.op(1, |x| x.repair_meta(0, at, u64::MAX, 4)).unwrap();
+        match next {
+            Some(n) => at = n,
+            None => break,
+        }
+    }
+    assert_eq!(
+        c.nodes[1].as_ref().unwrap().barrier_xw_ops(),
+        before_rep,
+        "repair_meta(0) on user inodes must not acquire barrier XW"
+    );
+}

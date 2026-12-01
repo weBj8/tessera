@@ -407,8 +407,8 @@ struct tess_disk {
 /* Counters of one mount (§21.1); updated with atomic64 ops. */
 struct tess_mount_counters {
 	atomic64_t read_ops, read_bytes, write_ops, write_bytes, io_errors,
-		io_ns, tok_acquires, tok_acquire_ns, tok_revokes, prefetch_ios,
-		prefetch_ranges;
+		io_ns, tok_acquires, tok_acquire_ns, tok_revokes, barrier_xw,
+		prefetch_ios, prefetch_ranges;
 };
 
 /*

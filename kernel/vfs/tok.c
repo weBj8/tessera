@@ -484,6 +484,8 @@ int tess_tok_acquire_counted(struct tess_sb *s, u32 key_type, u64 ino,
 		err = -EIO;
 	atomic64_inc(&s->cnt.tok_acquires);
 	atomic64_add(ktime_get_ns() - t0, &s->cnt.tok_acquire_ns);
+	if (!err && key_type == TESS_KEY_META && mode == TESS_MODE_XW)
+		atomic64_inc(&s->cnt.barrier_xw);
 	return err;
 }
 
@@ -504,6 +506,8 @@ static int tok_acquire_x(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
 					 got, seq);
 	atomic64_inc(&s->cnt.tok_acquires);
 	atomic64_add(ktime_get_ns() - t0, &s->cnt.tok_acquire_ns);
+	if (!err && key_type == TESS_KEY_META && mode == TESS_MODE_XW)
+		atomic64_inc(&s->cnt.barrier_xw);
 	if (err == -EAGAIN || err == -EBUSY || err == TESS_ERECOVERING ||
 	    err == -ETIMEDOUT || err == -ENOTCONN || err == -ECONNRESET)
 		err = tess_tok_acquire_counted(s, key_type, ino, mode, NULL,

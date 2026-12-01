@@ -48,6 +48,9 @@ pub struct MissState {
     pub repair_widest: u32,
     /// Repair steps that committed this node's metadata first (tests).
     pub repair_syncs: u64,
+    /// Maintenance steps (scrub, repair, move_meta_off, copy changes) that
+    /// acquired the global barrier in XW (§9.6, §12.8, §18.2).
+    pub barrier_xw_ops: u64,
 }
 
 /// Started and completed repair generations of a disk.
@@ -224,6 +227,15 @@ impl<L: crate::sync::LockBackend> Fs<L> {
     /// Repair steps that committed this node's metadata first (tests).
     pub fn repair_syncs(&self) -> u64 {
         self.miss.repair_syncs
+    }
+
+    /// Maintenance steps that required the global barrier in XW (§9.6).
+    pub fn barrier_xw_ops(&self) -> u64 {
+        self.miss.barrier_xw_ops
+    }
+
+    pub(super) fn note_barrier_xw(&mut self) {
+        self.miss.barrier_xw_ops += 1;
     }
 
     /// Misses not written to this slot's list yet (tests).

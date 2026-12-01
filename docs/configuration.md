@@ -315,6 +315,7 @@ removed (`tess node remove`) and added again.
 | `tessera_io_errors_total`, `tessera_io_seconds_total` | `fs` | Failed disk I/O, time spent in disk I/O |
 | `tessera_token_acquire_total`, `tessera_token_acquire_seconds_total` | `fs` | Tokens acquired from the token server, time spent waiting |
 | `tessera_token_revokes_total`, `tessera_token_cached` | `fs` | Revokes of this node's tokens, tokens held |
+| `tessera_barrier_xw_total` | `fs` | Exclusive barrier token (`FsGlobal{1}` `XW`) acquisitions |
 | `tessera_prefetch_ios_total`, `tessera_prefetch_ranges_total` | `fs` | Blocks read ahead, ranges prefetched |
 | `tessera_metadata_cache_bytes`, `tessera_metadata_dirty_bytes` | `fs` | Metadata cached, and changed but not committed |
 | `tessera_journal_commits_total`, `tessera_journal_bytes_total` | `fs` | Journal commits and bytes logged |

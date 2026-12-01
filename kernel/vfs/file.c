@@ -4475,32 +4475,22 @@ int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 		}
 
 		/*
-		 * A repair takes each inode's own tokens (§18.2): the mount is
-		 * locked for one inode at a time, so a revoke waits for one
-		 * inode's copies at most (a turn of 16-inode steps held it
-		 * past the 45 s deadline when copies went over the network,
-		 * and the node was expelled, wi14). Moves and metadata copy
-		 * changes run under the barrier: turns of about 10 s, steps
-		 * of 16 inodes (each hand-over of the barrier makes every node
-		 * commit, so short turns made those jobs take hours).
+		 * Repair, metadata copy-count changes, and moving metadata off
+		 * a disk all run per inode on shared mounts (§9.6, §18.2): each
+		 * turn locks the mount for a single inode/window so revokes
+		 * never wait behind 10 s barrier turns.
 		 */
-		bool repair = q->kind == TESS_JOB_REPAIR;
-		u32 step = repair ? 1 : 16;
-		struct tess_job_ahead *ahead = NULL;
+		u32 step = 1;
+		struct tess_job_ahead *ahead = kmalloc(sizeof(*ahead), GFP_KERNEL);
 		u64 ahead_to = 0;	/* the next fetch ahead starts there */
 
-		if (repair) {
-			ahead = kmalloc(sizeof(*ahead), GFP_KERNEL);
-			if (ahead)
-				ahead->s = s;
-		}
+		if (ahead)
+			ahead->s = s;
 		while (!err && more) {
 			if (fatal_signal_pending(current)) {
 				err = -EINTR;
 				break;
 			}
-			unsigned long until = jiffies + (repair ? 0 : 10 * HZ);
-
 			if (ahead && ahead_to != U64_MAX && at >= ahead_to)
 				ahead_to = job_fetch_ahead(s, ahead, disk & ~TESS_META_OFF,
 							   max(at, ahead_to),
@@ -4509,15 +4499,12 @@ int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 			err = tess_meta_begin(s, TESS_MODE_XW);
 			if (err)
 				break;
-			do {
-				c = 0;
-				err = TESS_RUN(s, tess_fs_repair_meta(s->fs, disk,
-								      at, q->to_ino,
-								      step, &c, &at,
-								      &more));
-				*moved += c;
-			} while (!err && more && time_before(jiffies, until) &&
-				 !fatal_signal_pending(current));
+			c = 0;
+			err = TESS_RUN(s, tess_fs_repair_meta(s->fs, disk,
+							      at, q->to_ino,
+							      step, &c, &at,
+							      &more));
+			*moved += c;
 			tess_meta_end(s);
 			cond_resched();
 		}
@@ -4850,7 +4837,9 @@ int tess_scrub(struct tess_sb *s, const struct tess_scrub_req *req,
 					err = -EINTR;
 					break;
 				}
-				err = tess_meta_begin(s, TESS_MODE_XW);
+				err = tess_meta_begin(s, req->repair ?
+						      TESS_MODE_XW :
+						      TESS_MODE_RO);
 				if (err)
 					goto out;
 				err = scrub_items(s, inos[i], true, at, &v, &cap,

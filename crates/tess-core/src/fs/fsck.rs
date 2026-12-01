@@ -975,19 +975,57 @@ impl<L: crate::sync::LockBackend> Fs<L> {
         max: usize,
     ) -> Result<(Vec<ReplicaItem>, Option<u64>), FsError> {
         self.ready()?;
-        let bs = self.geometry().ok_or(FsError::Stale)?.block_size() as u64;
+        let geo = self.geometry().ok_or(FsError::Stale)?;
+        let bs = geo.block_size() as u64;
+        let ipb = geo.inodes_per_block();
+        let ipu = (geo.sub_size() / (geo.inode_size.max(1) as u64)).max(1);
+        let units_per_blk = (ipb / ipu).max(1);
+        let is_ifile_nonroot = meta && ino == sysino::INODE_FILE && from > 0;
         let to = from.saturating_add(max as u64);
         if meta {
             // What this node changed is home before its copies are read.
-            self.sync()?;
+            if ino < sysino::FIRST_USER || self.repair_needs_sync(ino) {
+                self.sync()?;
+            }
         }
-        self.run(|c| {
-            // Metadata: under the barrier, every node committed and
-            // writes nothing until it is given back.
+        let (res, took_barrier) = self.run(|c| {
+            // Narrow barrier (§9.6, §12.8): user inodes take their own InodeObj
+            // and InodeRec (RO); non-root INODE_FILE blocks take InodeObj{1}
+            // plus the leaf block's InodeRec units (RO); only fixed system files
+            // and INODE_FILE block 0 take the global barrier in XW.
+            let mut took_barrier = false;
             if meta && c.locks.is_enabled() {
-                c.need(super::ops::barrier_key(), tess_proto::types::Mode::Xw)?;
+                if ino >= sysino::FIRST_USER {
+                    c.need(
+                        tess_proto::types::TokenKey::InodeObj { ino },
+                        tess_proto::types::Mode::Ro,
+                    )?;
+                } else if is_ifile_nonroot {
+                    c.need(
+                        tess_proto::types::TokenKey::InodeObj {
+                            ino: sysino::INODE_FILE,
+                        },
+                        tess_proto::types::Mode::Ro,
+                    )?;
+                } else {
+                    c.need(super::ops::barrier_key(), tess_proto::types::Mode::Xw)?;
+                    took_barrier = true;
+                }
             }
             let (ptrs, nx) = c.replica_ptrs(ino, meta, from, to)?;
+            if is_ifile_nonroot && c.locks.is_enabled() {
+                for (logical, _) in &ptrs {
+                    if *logical != u64::MAX && *logical > 0 {
+                        let first_u = logical.saturating_mul(units_per_blk);
+                        for u in first_u..first_u.saturating_add(units_per_blk) {
+                            c.need(
+                                tess_proto::types::TokenKey::InodeRec { unit: u },
+                                tess_proto::types::Mode::Ro,
+                            )?;
+                        }
+                    }
+                }
+            }
             // A symbolic link's block holds its target in its first bytes
             // only (written alone, no header): compared there, as data
             // (release6's scrub reported every block-stored link whose
@@ -1040,8 +1078,12 @@ impl<L: crate::sync::LockBackend> Fs<L> {
                 Ok(d) => d.size.div_ceil(bs),
                 Err(_) => 0,
             };
-            Ok((out, nx.filter(|n| *n < end)))
-        })
+            Ok(((out, nx.filter(|n| *n < end)), took_barrier))
+        })?;
+        if took_barrier {
+            self.note_barrier_xw();
+        }
+        Ok(res)
     }
 }
 

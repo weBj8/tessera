@@ -204,6 +204,8 @@ pub struct MountMetrics {
     pub token_acquires: u64,
     pub token_acquire_ns: u64,
     pub token_revokes: u64,
+    /// Exclusive barrier token (`FsGlobal{1}` `XW`) acquisitions (§9.6).
+    pub barrier_xw: u64,
     /// Blocks read ahead by the prefetch workers (§11.5).
     pub prefetch_ios: u64,
     /// Ranges prefetched for a detected pattern (backward, strided) or a

@@ -4419,15 +4419,28 @@ impl<L: LockBackend> Fs<L> {
             // commit of everything before every inode made each step of
             // a repair under load wait for one, a third of a repair that
             // took an hour (chaos).
+            let is_ifile_nonroot = ino == sysino::INODE_FILE && start > 0;
+            let obj_mode = match fix {
+                super::bmap::MetaFix::Repair(d) if d != 0 => Mode::Ro,
+                _ => Mode::Xw,
+            };
             if ino < sysino::FIRST_USER || self.repair_needs_sync(ino) {
                 self.miss.repair_syncs += 1;
                 self.sync()?;
             }
+            let needs_barrier = ino < sysino::FIRST_USER && !is_ifile_nonroot;
             let (n, next) = self.run(|c| {
-                if ino < sysino::FIRST_USER {
-                    c.need(barrier_key(), Mode::Xw)?;
+                if ino >= sysino::FIRST_USER {
+                    c.need(TokenKey::InodeObj { ino }, obj_mode)?;
+                } else if is_ifile_nonroot {
+                    c.need(
+                        TokenKey::InodeObj {
+                            ino: sysino::INODE_FILE,
+                        },
+                        obj_mode,
+                    )?;
                 } else {
-                    c.need(TokenKey::InodeObj { ino }, Mode::Ro)?;
+                    c.need(barrier_key(), Mode::Xw)?;
                 }
                 c.repair_win = Some((start, REPAIR_WINDOW));
                 c.repair_next = None;
@@ -4435,6 +4448,9 @@ impl<L: LockBackend> Fs<L> {
                 let used = REPAIR_WINDOW - c.repair_win.map_or(0, |w| w.1);
                 Ok(((n, used), c.repair_next))
             })?;
+            if needs_barrier {
+                self.note_barrier_xw();
+            }
             let (n, used) = n;
             copies += n;
             self.miss.repair_windows += 1;
@@ -4459,10 +4475,16 @@ impl<L: LockBackend> Fs<L> {
     /// metadata first ([`Fs::repair_pass`]): a commit's I/O under way, a
     /// unit of the inode dirty or pinned, or a dirty unit no token covers
     /// (which could be one). Quota changes waiting to be folded are not.
-    fn repair_needs_sync(&self, ino: u64) -> bool {
+    pub(super) fn repair_needs_sync(&self, ino: u64) -> bool {
+        let rec_busy = self.geo.as_ref().is_some_and(|g| {
+            self.cache.key_busy(&TokenKey::InodeRec {
+                unit: g.rec_unit(ino),
+            })
+        });
         self.commit_open.is_some()
             || self.cache.any_dirty_untagged()
             || self.cache.key_busy(&TokenKey::InodeObj { ino })
+            || rec_busy
     }
 
     /// The next allocated inode from `cur`, below `to`, for a repair that
@@ -4508,11 +4530,12 @@ impl<L: LockBackend> Fs<L> {
         max: usize,
     ) -> Result<(u64, Option<u64>), FsError> {
         self.ready()?;
-        let per_inode = matches!(fix, super::bmap::MetaFix::Repair(d) if d != 0);
-        // Nothing of this node's is dirty: its cached units' copies are
-        // all on disk before blocks get new copies. A repair of user
-        // inodes commits per inode, only when that inode needs it
-        // ([`Fs::repair_pass`]).
+        // Every metadata maintenance mode (single-disk repair, copy-count change,
+        // and moving metadata off a disk) runs per-inode on shared mounts (§9.6,
+        // §18.2): user inodes hold only their own InodeObj + InodeRec tokens,
+        // non-root INODE_FILE blocks hold InodeObj{1} + their block's InodeRec
+        // units, and only fixed system files + INODE_FILE block 0 take barrier XW.
+        let per_inode = true;
         if !(per_inode && self.locks.is_enabled()) {
             self.sync()?;
         }
@@ -4595,7 +4618,10 @@ impl<L: LockBackend> Fs<L> {
         // flushes queued above. A commit here made every step of a repair
         // under load wait for one, and retried while the load dirtied
         // more, the step could fail.
-        if !(per_inode && self.locks.is_enabled()) || from < sysino::FIRST_USER {
+        if !(per_inode && self.locks.is_enabled())
+            || from < sysino::FIRST_USER
+            || (r.0 > 0 && matches!(fix, super::bmap::MetaFix::MoveOff(_)))
+        {
             self.sync()?;
         }
         if r.0 > 0 && matches!(fix, super::bmap::MetaFix::MoveOff(_)) {

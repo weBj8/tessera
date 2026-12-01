@@ -1845,6 +1845,19 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
             // The blocks the descriptor names keep extra copies: until
             // the descriptor is written again it may name them.
             use super::geo::sysino;
+            if ino == sysino::INODE_FILE && first > 0 && self.locks.is_enabled() {
+                let ipb = self.geo.inodes_per_block();
+                let ipu = (self.geo.sub_size() / (self.geo.inode_size.max(1) as u64)).max(1);
+                let units_per_blk = (ipb / ipu).max(1);
+                let mode = match fix {
+                    MetaFix::Repair(d) if d != 0 => tess_proto::types::Mode::Ro,
+                    _ => tess_proto::types::Mode::Xw,
+                };
+                let first_u = first.saturating_mul(units_per_blk);
+                for u in first_u..first_u.saturating_add(units_per_blk) {
+                    self.need(tess_proto::types::TokenKey::InodeRec { unit: u }, mode)?;
+                }
+            }
             let named = matches!(ino, sysino::DISKTAB | sysino::POOLTAB | sysino::JNLTAB)
                 || (ino == sysino::INODE_FILE && first == 0);
             let np = self.fix_meta_copies(p, fix, !named, n)?;

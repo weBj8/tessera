@@ -132,6 +132,12 @@ pub fn render(m: &Metrics, cfg: Option<&crate::config::ClusterConfig>) -> String
             |x| x.token_revokes as f64,
         ),
         one(
+            "tessera_barrier_xw_total",
+            "Exclusive barrier token (FsGlobal{1} XW) acquisitions.",
+            "counter",
+            |x| x.barrier_xw as f64,
+        ),
+        one(
             "tessera_prefetch_ios_total",
             "File system blocks read ahead by the prefetch workers.",
             "counter",
@@ -366,6 +372,7 @@ mod tests {
                 token_acquires: 5,
                 token_acquire_ns: 0,
                 token_revokes: 3,
+                barrier_xw: 2,
                 prefetch_ios: 0,
                 prefetch_ranges: 0,
                 tokens_cached: 9,
