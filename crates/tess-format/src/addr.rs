@@ -49,8 +49,13 @@ pub mod ptr_flags {
     pub const UNWRITTEN: u16 = 1 << 3;
     /// Logical block known to be all zeros, no I/O.
     pub const ZERO: u16 = 1 << 4;
-    pub const ALL: u16 = STALE_MASK | UNWRITTEN | ZERO;
+    /// High 32 bits of `BlockPtr.birth` hold the data block's CRC32C (§7.6).
+    pub const HAS_CSUM: u16 = 1 << 5;
+    pub const ALL: u16 = STALE_MASK | UNWRITTEN | ZERO | HAS_CSUM;
 }
+
+/// Mask of the snapshot birth epoch stored in the low 32 bits of `BlockPtr.birth`.
+pub const BIRTH_EPOCH_MASK: u64 = 0xFFFF_FFFF;
 
 /// One logical block of a file with up to [`MAX_REPL`] replicas. 48 bytes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -84,6 +89,28 @@ impl BlockPtr {
 
     pub fn is_stale(&self, replica: usize) -> bool {
         replica < MAX_REPL && self.flags & (1 << replica) != 0
+    }
+
+    /// Snapshot birth epoch (low 32 bits of `birth`; snapshot ids stay `< 2^22`).
+    pub fn birth_epoch(&self) -> u64 {
+        self.birth & BIRTH_EPOCH_MASK
+    }
+
+    /// Stored data block CRC32C when `ptr_flags::HAS_CSUM` is set (§7.6).
+    pub fn data_csum(&self) -> Option<u32> {
+        (self.flags & ptr_flags::HAS_CSUM != 0).then_some((self.birth >> 32) as u32)
+    }
+
+    /// Attach a data block CRC32C in the high 32 bits of `birth` and set `HAS_CSUM`.
+    pub fn set_data_csum(&mut self, csum: u32) {
+        self.birth = self.birth_epoch() | (u64::from(csum) << 32);
+        self.flags |= ptr_flags::HAS_CSUM;
+    }
+
+    /// Clear `HAS_CSUM` and the high 32 bits of `birth`, preserving the birth epoch.
+    pub fn clear_data_csum(&mut self) {
+        self.birth = self.birth_epoch();
+        self.flags &= !ptr_flags::HAS_CSUM;
     }
 }
 

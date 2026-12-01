@@ -1289,6 +1289,7 @@ pub unsafe extern "C" fn tess_fs_mkfs(f: *mut tess_fs) -> i32 {
     p.default_pool = r.default_pool;
     p.fast_tier_pool = r.fast_tier_pool;
     p.quota = r.quota;
+    p.data_csum = r.data_csum;
     match mkfs(&p, &disks) {
         Ok(ios) => {
             job.ios = ios.into();
@@ -1960,6 +1961,34 @@ pub unsafe extern "C" fn tess_fs_sys_block_size(f: *const tess_fs) -> u64 {
     unsafe { fs_ref(f) }
         .and_then(|f| f.fs.as_ref())
         .map_or(0, Fs::sys_block_size)
+}
+
+/// Whether per-file-system data block CRC32C (`INCOMPAT_DATA_CSUM`, §7.6) is enabled.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_has_data_csum(f: *const tess_fs) -> u8 {
+    // SAFETY: caller contract.
+    u8::from(
+        unsafe { fs_ref(f) }
+            .and_then(|f| f.fs.as_ref())
+            .is_some_and(Fs::has_data_csum),
+    )
+}
+
+/// Compute CRC32C over `buf[..len]` (§7.6).
+///
+/// # Safety
+/// `buf` must be readable for `len` bytes when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_crc32c(buf: *const u8, len: usize) -> u32 {
+    if buf.is_null() || len == 0 {
+        return 0;
+    }
+    // SAFETY: caller contract.
+    let s = unsafe { core::slice::from_raw_parts(buf, len) };
+    tess_format::crc::crc32c(s)
 }
 
 /// Largest file size of the mounted file system (`s_maxbytes`).
@@ -2777,6 +2806,57 @@ pub unsafe extern "C" fn tess_fs_written(f: *mut tess_fs, ino: u64, logical: u64
     result(f.fs().and_then(|x| x.written(ino, logical)), |()| {})
 }
 
+/// [`tess_fs_written`] recording CRC32C `csum` when `INCOMPAT_DATA_CSUM` is set (§7.6).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_written_csum(
+    f: *mut tess_fs,
+    ino: u64,
+    logical: u64,
+    csum: u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    result(
+        f.fs().and_then(|x| x.written_csum(ino, logical, csum)),
+        |()| {},
+    )
+}
+
+/// [`tess_fs_written_range`] recording per-block CRC32Cs when `INCOMPAT_DATA_CSUM` is set (§7.6).
+///
+/// # Safety
+/// `f` must be live; `csums` readable for `n` entries when `n > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_written_range_csum(
+    f: *mut tess_fs,
+    ino: u64,
+    first: u64,
+    n: u32,
+    csums: *const u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    if n == 0 {
+        return 0;
+    }
+    if csums.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract.
+    let slice = unsafe { core::slice::from_raw_parts(csums, n as usize) };
+    result(
+        f.fs().and_then(|x| x.written_range_csum(ino, first, slice)),
+        |()| {},
+    )
+}
+
 /// Preallocate logical blocks `first..first + count` (`fallocate`).
 ///
 /// # Safety
@@ -3469,6 +3549,9 @@ pub struct tess_replica_item {
     /// Copies in `c` (2 or 3).
     pub n: u32,
     pub meta: bool,
+    /// Stored data CRC32C when `has_csum != 0` (§7.6).
+    pub csum: u32,
+    pub has_csum: u8,
     pub c: [tess_copy; 3],
 }
 
@@ -3521,6 +3604,8 @@ pub unsafe extern "C" fn tess_fs_replica_items(
                         len: it.len,
                         n: it.copies.len().min(3) as u32,
                         meta: it.meta,
+                        csum: it.data_csum.unwrap_or(0),
+                        has_csum: u8::from(it.data_csum.is_some()),
                         c,
                     })
                 };
@@ -10178,6 +10263,109 @@ pub unsafe extern "C" fn tess_fs_written_range_c(
     result(
         x.written_range_concurrent(&mut op.op, ino, first, n),
         |_| (),
+    )
+}
+
+/// Concurrent `&Fs` `written_csum` (§7.6, §11.2).
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_written_csum_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    ino: u64,
+    logical: u64,
+    csum: u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((_, x), Some(op)) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    op.op.view = None;
+    result(
+        x.written_csum_concurrent(&mut op.op, ino, logical, csum),
+        |_| (),
+    )
+}
+
+/// Concurrent `&Fs` `written_range_csum` (§7.6, §11.2).
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live; `csums` readable for `n` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_written_range_csum_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    ino: u64,
+    first: u64,
+    n: u32,
+    csums: *const u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((_, x), Some(op)) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    if n == 0 {
+        return 0;
+    }
+    if csums.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract.
+    let slice = unsafe { core::slice::from_raw_parts(csums, n as usize) };
+    op.op.view = None;
+    result(
+        x.written_range_csum_concurrent(&mut op.op, ino, first, slice),
+        |_| (),
+    )
+}
+
+/// Concurrent `&Fs` `data_block_csum` (§7.6, §11.2): writes `*has_csum` (`0`/`1`) and `*csum`.
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live; `csum` and `has_csum` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_data_block_csum_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    ino: u64,
+    logical: u64,
+    csum: *mut u32,
+    has_csum: *mut u8,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((_, x), Some(op)) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    op.op.view = None;
+    result(
+        x.data_block_csum_concurrent(&mut op.op, ino, logical),
+        |v| {
+            // SAFETY: caller contract.
+            unsafe {
+                put(csum, v.unwrap_or(0));
+                put(has_csum, u8::from(v.is_some()));
+            }
+        },
     )
 }
 

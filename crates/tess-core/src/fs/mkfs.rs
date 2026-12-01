@@ -107,6 +107,8 @@ pub struct MkfsParams {
     /// GPFS (`mmcrfs -Q no`): every create and allocation charges three
     /// ledgers otherwise. `tess-tools quota on` turns them on later.
     pub quota: bool,
+    /// Opt-in per-file-system data block CRC32C (`INCOMPAT_DATA_CSUM`, §7.6).
+    pub data_csum: bool,
 }
 
 /// A storage pool to create.
@@ -156,6 +158,7 @@ impl MkfsParams {
             default_pool: 0,
             fast_tier_pool: None,
             quota: false,
+            data_csum: false,
         }
     }
 }
@@ -1054,6 +1057,10 @@ fn descriptor(
             0
         }) | (if p.data_block_shift > p.block_shift {
             tess_format::desc::features::INCOMPAT_LARGE_BLOCK
+        } else {
+            0
+        }) | (if p.data_csum {
+            tess_format::desc::features::INCOMPAT_DATA_CSUM
         } else {
             0
         }),

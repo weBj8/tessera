@@ -399,6 +399,58 @@ static void folios_unmap(void *va, u32 np)
  * a lazily allocated bounce buffer only when direct mapping is unavailable.
  * The block was mapped once by the caller (`l->disk` 0: a hole).
  */
+/*
+ * Optional read-time data CRC32C verification (off by default, §7.6):
+ * when `data_csum_read` is enabled on a `--data-csum` file system, check
+ * `dst[..io_len]` against the pointer's stored CRC32C and fall back to any
+ * other replica whose bytes match.
+ */
+static int verify_read_data_csum(struct inode *inode, const struct tess_loc *l,
+				 u64 logical, void *dst, size_t io_len)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	struct tess_op *op;
+	unsigned int nofs;
+	u32 want = 0, got;
+	u8 has = 0;
+	int err, j;
+
+	if (io_len != s->block_size || tess_is_snap_ino(inode->i_ino))
+		return 0;
+	op = tess_op_new(inode->i_ino);
+	if (!op)
+		return 0;
+	err = tess_meta_begin_concurrent(s, TESS_MODE_RO, &nofs);
+	if (!err) {
+		err = TESS_RUN_C(s, op, nofs,
+				 tess_fs_data_block_csum_c(s->fs, op,
+							   inode->i_ino,
+							   logical, &want,
+							   &has),
+				 0);
+		tess_meta_end_concurrent(s, nofs);
+	}
+	tess_op_free(op);
+	if (err || !has)
+		return 0;
+	got = tess_crc32c(dst, io_len);
+	if (likely(got == want))
+		return 0;
+	pr_warn_ratelimited("tessera: data csum mismatch on ino %lu blk %llu (got 0x%08x want 0x%08x), trying other replicas\n",
+			    inode->i_ino, logical, got, want);
+	for (j = 0; j < 3; j++) {
+		u32 d = j == 0 ? l->disk : l->alt[j - 1].disk;
+		u64 o = j == 0 ? l->off : l->alt[j - 1].off;
+
+		if (!d)
+			continue;
+		if (!tess_disk_rw(s, d, o, dst, io_len, false) &&
+		    tess_crc32c(dst, io_len) == want)
+			return 0;
+	}
+	return -EIO;
+}
+
 static void read_batch(struct inode *inode, struct folio **f, int n,
 		       const struct tess_loc *l, void *buf)
 {
@@ -432,6 +484,11 @@ static void read_batch(struct inode *inode, struct folio **f, int n,
 			err = -ENOMEM;
 		} else {
 			err = tess_loc_rw(s, l, dst, io_len, false);
+			if (!err && unlikely(s->data_csum &&
+					     READ_ONCE(tess_data_csum_read)))
+				err = verify_read_data_csum(inode, l,
+							    pos / s->block_size,
+							    dst, io_len);
 			if (!err) {
 				if (io_len < len)
 					memset(dst + io_len, 0, len - io_len);
@@ -631,7 +688,8 @@ static int write_batch(struct inode *inode, struct folio **f, int n, void *buf)
 	struct tess_loc l;
 	size_t len = 0, at;
 	void *va = NULL, *data;
-	u32 ep, np = 0;
+	u32 ep, np = 0, csum = 0;
+	bool has_csum = false;
 	int i, err;
 
 	for (i = 0; i < n; i++)
@@ -699,6 +757,10 @@ static int write_batch(struct inode *inode, struct folio **f, int n, void *buf)
 		}
 		data = va ?: buf;
 		if (whole && unwritten) {
+			if (s->data_csum && io_len == bs) {
+				csum = tess_crc32c(data, io_len);
+				has_csum = true;
+			}
 			err = tess_loc_write_unwritten(s, &l, data, io_len);
 		} else {
 			atomic64_inc(&TESS_I(inode)->fdata_seq);
@@ -719,14 +781,26 @@ static int write_batch(struct inode *inode, struct folio **f, int n, void *buf)
 				err = tess_meta_begin_concurrent(s, TESS_MODE_XW,
 								 &nofs);
 				if (!err) {
-					err = TESS_RUN_C(s, op, nofs,
-							 tess_fs_written_c(s->fs,
-									   op,
-									   inode->i_ino,
-									   pos / bs),
-							 tess_fs_written(s->fs,
-									 inode->i_ino,
-									 pos / bs));
+					if (has_csum)
+						err = TESS_RUN_C(s, op, nofs,
+								 tess_fs_written_csum_c(s->fs,
+											op,
+											inode->i_ino,
+											pos / bs,
+											csum),
+								 tess_fs_written_csum(s->fs,
+										      inode->i_ino,
+										      pos / bs,
+										      csum));
+					else
+						err = TESS_RUN_C(s, op, nofs,
+								 tess_fs_written_c(s->fs,
+										   op,
+										   inode->i_ino,
+										   pos / bs),
+								 tess_fs_written(s->fs,
+										 inode->i_ino,
+										 pos / bs));
 					tess_meta_end_concurrent(s, nofs);
 					if (!err)
 						tess_extcache_invalidate(inode);
@@ -828,6 +902,7 @@ struct tess_wb_group {
 	struct list_head ioend;		/* s->ioends */
 	struct tess_wb_work *works[TESS_WB_GROUP];
 	bool unwritten[TESS_WB_GROUP];
+	u32 csum[TESS_WB_GROUP];
 };
 
 /*
@@ -890,16 +965,30 @@ static void wb_group_done(struct tess_wb_group *g, struct inode *inode,
 					k = tess_meta_begin_concurrent(s, TESS_MODE_XW,
 								       &nofs);
 					if (!k) {
-						k = TESS_RUN_C(s, op, nofs,
-							       tess_fs_written_range_c(s->fs,
-										       op,
-										       inode->i_ino,
-										       g->first + lo,
-										       i - lo),
-							       tess_fs_written_range(s->fs,
-										     inode->i_ino,
-										     g->first + lo,
-										     i - lo));
+						if (s->data_csum)
+							k = TESS_RUN_C(s, op, nofs,
+								       tess_fs_written_range_csum_c(s->fs,
+												    op,
+												    inode->i_ino,
+												    g->first + lo,
+												    i - lo,
+												    &g->csum[lo]),
+								       tess_fs_written_range_csum(s->fs,
+												  inode->i_ino,
+												  g->first + lo,
+												  i - lo,
+												  &g->csum[lo]));
+						else
+							k = TESS_RUN_C(s, op, nofs,
+								       tess_fs_written_range_c(s->fs,
+											       op,
+											       inode->i_ino,
+											       g->first + lo,
+											       i - lo),
+								       tess_fs_written_range(s->fs,
+											     inode->i_ino,
+											     g->first + lo,
+											     i - lo));
 						tess_meta_end_concurrent(s, nofs);
 						if (!k)
 							tess_extcache_invalidate(inode);
@@ -1051,6 +1140,7 @@ static void tess_wb_work_fn(struct work_struct *w)
 
 			for (j = 0; j < k; j++) {
 				struct tess_wb_work *x = g->works[ww->idx + j];
+				size_t blk_start = len;
 
 				if (!g->unwritten[ww->idx + j])
 					all_unw = false;
@@ -1061,6 +1151,11 @@ static void tess_wb_work_fn(struct work_struct *w)
 								  folio_size(x->f[i]));
 					len += folio_size(x->f[i]);
 				}
+				if (s->data_csum && g->unwritten[ww->idx + j] &&
+				    len - blk_start == s->block_size)
+					g->csum[ww->idx + j] =
+						tess_crc32c((const u8 *)(va ?: rbuf) + blk_start,
+							    s->block_size);
 			}
 			if (all_unw && !g->meta) {
 				err = tess_loc_write_unwritten(s, &ww->loc,
@@ -4862,6 +4957,8 @@ static int scrub_item(struct tess_sb *s, const struct tess_replica_item *it,
 		if (it->meta) {
 			bad_crc[i] = tess_block_bad_crc(b, len);
 			ver[i] = tess_block_version(b, len);
+		} else if (it->has_csum) {
+			bad_crc[i] = tess_crc32c(b, len) != it->csum;
 		}
 		if (r < 0) {
 			r = i;
@@ -4869,9 +4966,14 @@ static int scrub_item(struct tess_sb *s, const struct tess_replica_item *it,
 		} else {
 			same[i] = !memcmp(ref, buf, len);
 		}
-		/* The newest valid version (§7.3): the others missed writes. */
-		if (!bad_crc[i] && (good < 0 || ver[i] > ver[good]))
-			good = i;
+		/* The newest valid version (§7.3) or valid data CRC32C (§7.6). */
+		if (it->meta) {
+			if (!bad_crc[i] && (good < 0 || ver[i] > ver[good]))
+				good = i;
+		} else if (it->has_csum) {
+			if (!bad_crc[i] && good < 0)
+				good = i;
+		}
 	}
 	for (i = 0; i < it->n; i++) {
 		if (!ok[i] || same[i])
@@ -4899,21 +5001,32 @@ static int scrub_item(struct tess_sb *s, const struct tess_replica_item *it,
 		}
 		r = good;
 	} else if (differ) {
-		/* Data: only from a copy the operator trusts. */
-		if (!req->n_exclude) {
-			pr_warn("tessera: scrub: inode %llu block %lld: data copies differ; left as they are (repair with --exclude NSD naming the disk to distrust)\n",
-				it->ino, (long long)it->logical);
-			return 0;
-		}
-		for (r = -1, i = 0; i < it->n; i++)
-			if (ok[i] && !scrub_excluded(req, it->c[i].disk)) {
-				r = i;
-				break;
+		/* Data with stored CRC32C (§7.6): pick a matching copy automatically
+		 * unless the operator explicitly narrowed the choice with --exclude. */
+		if (it->has_csum && !req->n_exclude) {
+			if (good < 0) {
+				pr_err("tessera: scrub: inode %llu block %lld: no data copy matches stored CRC32C 0x%08x\n",
+				       it->ino, (long long)it->logical, it->csum);
+				return 0;
 			}
-		if (r < 0) {
-			pr_warn("tessera: scrub: inode %llu block %lld: every readable copy is on an excluded disk\n",
-				it->ino, (long long)it->logical);
-			return 0;
+			r = good;
+		} else {
+			/* Data without checksum: only from a copy the operator trusts. */
+			if (!req->n_exclude) {
+				pr_warn("tessera: scrub: inode %llu block %lld: data copies differ; left as they are (repair with --exclude NSD naming the disk to distrust)\n",
+					it->ino, (long long)it->logical);
+				return 0;
+			}
+			for (r = -1, i = 0; i < it->n; i++)
+				if (ok[i] && !scrub_excluded(req, it->c[i].disk)) {
+					r = i;
+					break;
+				}
+			if (r < 0) {
+				pr_warn("tessera: scrub: inode %llu block %lld: every readable copy is on an excluded disk\n",
+					it->ino, (long long)it->logical);
+				return 0;
+			}
 		}
 	}
 	err = tess_disk_rw(s, it->c[r].disk, it->c[r].off, ref, len, false);

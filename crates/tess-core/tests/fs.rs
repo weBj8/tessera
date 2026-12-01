@@ -8834,3 +8834,154 @@ fn large_data_block_4mib_reduces_indirects_and_delete_txs_by_64x() {
     let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(rep.clean(), "{:?}", rep.problems);
 }
+
+/// Opt-in per-file-system data block CRC32C (`INCOMPAT_DATA_CSUM`, §7.6, §12.8):
+/// - `written_csum` stores the CRC32C in the high 32 bits of `BlockPtr.birth`
+///   with `ptr_flags::HAS_CSUM` while preserving the low 32-bit snapshot birth epoch;
+/// - corrupting replica 0 directly on disk is detected and arbitrated automatically
+///   by `scrub_pick_data_replica` without `--exclude`, repairing replica 0 from replica 1;
+/// - snapshots coexist cleanly (high-32-bit CRC never breaks `birth_epoch()` COW);
+/// - in-place overwrite clears `HAS_CSUM` in the journal before writing data.
+#[test]
+fn data_csum_arbitrates_corrupt_replica_and_clears_on_inplace_overwrite() {
+    use tess_core::fs::bmap::Create;
+    use tess_core::fs::fsck::scrub_pick_data_replica;
+    use tess_format::crc::crc32c;
+
+    let mut d = Disks::new(&[64 * MB, 64 * MB]);
+    let id = [0xc4; 16];
+    let mut p = MkfsParams::new(id, b"csumfs", [0x44; 16], 1, 1_000_000_000);
+    p.journal_bytes = 2 * MB;
+    p.repl_meta = 2;
+    p.max_repl_meta = 2;
+    p.repl_data = 2;
+    p.max_repl_data = 2;
+    p.data_csum = true;
+    let md: Vec<MkfsDisk> = d
+        .labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| MkfsDisk::new(*l, i as u32 + 1))
+        .collect();
+    for r in mkfs(&p, &md).unwrap() {
+        assert!(d.exec(r).is_none());
+    }
+
+    let mut fs = d.mount(id, 0);
+    assert!(fs.has_data_csum());
+    let bs = fs.block_size() as usize;
+
+    // 1. Write-once whole block -> UNWRITTEN -> written_csum records CRC32C.
+    let f = create(&mut fs, &mut d, ROOT, "obj.bin", mode::S_IFREG | 0o644).unwrap();
+    let (loc0, alts, blen, uw) = drive(&mut fs, &mut d, |x| {
+        x.map_copies_bytes(f, 0, bs as u32, Create::Whole)
+    })
+    .unwrap()
+    .unwrap();
+    assert!(uw);
+    assert_eq!(blen as usize, bs);
+    let loc1 = *alts.iter().next().expect("second replica");
+    let payload: Vec<u8> = (0..bs).map(|i| ((i * 31 + 17) & 0xff) as u8).collect();
+    let want_crc = crc32c(&payload);
+    d.put(loc0, &payload);
+    d.put(loc1, &payload);
+    drive(&mut fs, &mut d, |x| x.written_csum(f, 0, want_crc)).unwrap();
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            f,
+            SetAttr {
+                size: Some(bs as u64),
+                grow: true,
+                ..Default::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.data_block_csum(f, 0)).unwrap(),
+        Some(want_crc)
+    );
+
+    // 2. Corrupt replica 0 directly on disk (simulating `dd` silent bit-rot).
+    let mut bad = payload.clone();
+    bad[4096] ^= 0x5a;
+    d.put(loc0, &bad);
+
+    // Scrub reads both copies and automatically selects replica 1 without `--exclude`!
+    let (items, _) = drive(&mut fs, &mut d, |x| x.replica_items(f, false, 0, 16)).unwrap();
+    assert_eq!(items.len(), 1);
+    let item = &items[0];
+    assert_eq!(item.copies.len(), 2);
+    assert_eq!(item.data_csum, Some(want_crc));
+    let c0 = d.read(item.copies[0], item.len as usize);
+    let c1 = d.read(item.copies[1], item.len as usize);
+    assert_ne!(c0, c1);
+    let good = scrub_pick_data_replica(&[&c0, &c1], item.data_csum)
+        .expect("checksum must identify uncorrupted replica");
+    assert_eq!(
+        good, 1,
+        "replica 1 must win arbitration over corrupt replica 0"
+    );
+    // Repair corrupt replica 0 from good replica 1.
+    d.put(item.copies[0], &c1);
+    assert_eq!(d.read(loc0, bs), payload);
+
+    // 3. Snapshot coexistence: high-32-bit CRC must NOT break `birth_epoch()` COW.
+    let s1 = drive(&mut fs, &mut d, |x| x.snapshot_create(b"s_csum", now())).unwrap();
+    let (loc_cow, _, _, _) = drive(&mut fs, &mut d, |x| {
+        x.map_copies_bytes(f, 0, bs as u32, Create::Data)
+    })
+    .unwrap()
+    .unwrap();
+    assert_ne!(
+        loc_cow, loc0,
+        "block born before snapshot must COW even with HAS_CSUM set"
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.data_block_csum(f, 0)).unwrap(),
+        None,
+        "in-place/COW overwrite must clear HAS_CSUM"
+    );
+    fs.set_view(Some(s1));
+    let (snap_loc, _) = drive(&mut fs, &mut d, |x| x.map(f, 0, false))
+        .unwrap()
+        .unwrap();
+    assert_eq!(snap_loc, loc0);
+    assert_eq!(d.read(snap_loc, bs), payload);
+    fs.set_view(None);
+
+    // 4. Direct in-place overwrite (without snapshot COW) clears HAS_CSUM before data write.
+    let f2 = create(&mut fs, &mut d, ROOT, "ow.bin", mode::S_IFREG | 0o644).unwrap();
+    let (l2, a2, _, _) = drive(&mut fs, &mut d, |x| {
+        x.map_copies_bytes(f2, 0, bs as u32, Create::Whole)
+    })
+    .unwrap()
+    .unwrap();
+    d.put(l2, &payload);
+    d.put(*a2.iter().next().unwrap(), &payload);
+    drive(&mut fs, &mut d, |x| x.written_csum(f2, 0, want_crc)).unwrap();
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.data_block_csum(f2, 0)).unwrap(),
+        Some(want_crc)
+    );
+    let (l2_ow, _, _, _) = drive(&mut fs, &mut d, |x| {
+        x.map_copies_bytes(f2, 0, 4096, Create::Data)
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(l2_ow, l2);
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.data_block_csum(f2, 0)).unwrap(),
+        None,
+        "in-place overwrite must clear HAS_CSUM in journal before data write"
+    );
+
+    // Remount and verify offline fsck is clean.
+    while !drive(&mut fs, &mut d, |x| x.snapshot_delete_step(b"s_csum")).unwrap() {}
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    let mut fs = d.mount(id, 0);
+    assert!(fs.has_data_csum());
+    let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
+}

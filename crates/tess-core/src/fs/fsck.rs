@@ -1080,6 +1080,7 @@ impl<L: crate::sync::LockBackend> Fs<L> {
                         } else {
                             u64::from(p.nsub) * c.geo.sub_size()
                         },
+                        data_csum: if meta { None } else { p.data_csum() },
                     });
                 }
             }
@@ -1109,6 +1110,19 @@ pub struct ReplicaItem {
     /// The copies that can be read, first copy first.
     pub copies: Vec<super::Loc>,
     pub len: u64,
+    /// Stored data block CRC32C when `ptr_flags::HAS_CSUM` is set (§7.6).
+    pub data_csum: Option<u32>,
+}
+
+/// Arbitrate conflicting data replicas during scrub using the stored CRC32C
+/// (§7.6, §12.8): returns the index of the first readable copy whose CRC32C
+/// matches `expected_csum`, or `None` when no checksum is recorded or no copy
+/// matches.
+pub fn scrub_pick_data_replica(copies: &[&[u8]], expected_csum: Option<u32>) -> Option<usize> {
+    let want = expected_csum?;
+    copies
+        .iter()
+        .position(|b| tess_format::crc::crc32c(b) == want)
 }
 
 /// Check fileset table invariants and collect valid unlinked fileset root

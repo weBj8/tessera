@@ -374,6 +374,9 @@ MODULE_PARM_DESC(job_mibps, "cap on this node's block copy job I/O, MiB/s (0: no
 static bool job_qos = true;
 module_param(job_qos, bool, S_IRUGO | S_IWUSR);
 MODULE_PARM_DESC(job_qos, "scale job I/O and scans back while foreground VFS ops are active");
+bool tess_data_csum_read;
+module_param_named(data_csum_read, tess_data_csum_read, bool, S_IRUGO | S_IWUSR);
+MODULE_PARM_DESC(data_csum_read, "verify stored data block CRC32C on read (off by default)");
 static unsigned int tcp_conns = 4;
 module_param(tcp_conns, uint, S_IRUGO | S_IWUSR);
 MODULE_PARM_DESC(tcp_conns, "TCP connections per peer pair (1-16)");

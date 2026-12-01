@@ -56,13 +56,16 @@ pub mod features {
     pub const INCOMPAT_LOGICAL_LOG: u64 = 1 << 6;
     /// incompat: selectable regular-file data block size (`64 KiB..=16 MiB`, §7.6).
     pub const INCOMPAT_LARGE_BLOCK: u64 = 1 << 7;
+    /// incompat: per-file-system data block CRC32C in `BlockPtr.birth` high 32 bits (§7.6).
+    pub const INCOMPAT_DATA_CSUM: u64 = 1 << 8;
     pub const INCOMPAT_SUPPORTED: u64 = INCOMPAT_SNAP_SPACES
         | INCOMPAT_TIERING
         | INCOMPAT_FILESET_LINKS
         | INCOMPAT_SUBBLOCKS
         | INCOMPAT_DIR_INLINE
         | INCOMPAT_LOGICAL_LOG
-        | INCOMPAT_LARGE_BLOCK;
+        | INCOMPAT_LARGE_BLOCK
+        | INCOMPAT_DATA_CSUM;
     pub const RO_COMPAT_SUPPORTED: u64 = 0;
 }
 

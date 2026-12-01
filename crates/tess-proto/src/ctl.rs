@@ -541,6 +541,8 @@ pub struct Mkfs {
     pub inode_size: u32,
     /// log2 of regular-file data block size (`0`: default 16 = 64 KiB; `16..=24`, §7.6).
     pub data_block_shift: u8,
+    /// Enable per-file-system data block CRC32C (`INCOMPAT_DATA_CSUM`, §7.6).
+    pub data_csum: bool,
 }
 
 impl Mkfs {

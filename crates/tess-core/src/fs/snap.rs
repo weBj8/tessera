@@ -261,7 +261,7 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
         if !snapped(ino) || p.is_hole() || !self.geo.snap_any() {
             return Ok(false);
         }
-        Ok(p.birth < self.cow_of(ino)?)
+        Ok(p.birth_epoch() < self.cow_of(ino)?)
     }
 
     /// Give up `nsub` subblocks at `a` (born `birth`) of inode `ino`: freed,
@@ -274,6 +274,7 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
         nsub: u16,
         birth: u64,
     ) -> Result<(), FsError> {
+        let birth = birth & tess_format::addr::BIRTH_EPOCH_MASK;
         if snapped(ino) && self.geo.snap_any() {
             let t = self.cow_of(ino)?;
             if birth < t {
@@ -288,8 +289,9 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
 
     /// [`Ctx::release_sub`] of every copy of block/fragment `p`.
     pub(crate) fn release_ptr(&mut self, ino: u64, p: &BlockPtr) -> Result<(), FsError> {
+        let epoch = p.birth_epoch();
         for (_, a) in p.replicas() {
-            self.release_sub(ino, *a, p.nsub, p.birth)?;
+            self.release_sub(ino, *a, p.nsub, epoch)?;
         }
         Ok(())
     }

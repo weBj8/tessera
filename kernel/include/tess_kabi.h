@@ -1099,6 +1099,11 @@ struct tess_replica_item {
    */
   uint32_t n;
   bool meta;
+  /**
+   * Stored data CRC32C when `has_csum != 0` (§7.6).
+   */
+  uint32_t csum;
+  uint8_t has_csum;
   struct tess_copy c[3];
 };
 
@@ -2073,6 +2078,22 @@ uint64_t tess_fs_block_size(const struct tess_fs *f);
 uint64_t tess_fs_sys_block_size(const struct tess_fs *f);
 
 /**
+ * Whether per-file-system data block CRC32C (`INCOMPAT_DATA_CSUM`, §7.6) is enabled.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint8_t tess_fs_has_data_csum(const struct tess_fs *f);
+
+/**
+ * Compute CRC32C over `buf[..len]` (§7.6).
+ *
+ * # Safety
+ * `buf` must be readable for `len` bytes when `len > 0`.
+ */
+uint32_t tess_crc32c(const uint8_t *buf, size_t len);
+
+/**
  * Largest file size of the mounted file system (`s_maxbytes`).
  *
  * # Safety
@@ -2437,6 +2458,26 @@ int32_t tess_fs_written_range(struct tess_fs *f, uint64_t ino, uint64_t first, u
  * `f` must be live.
  */
 int32_t tess_fs_written(struct tess_fs *f, uint64_t ino, uint64_t logical);
+
+/**
+ * [`tess_fs_written`] recording CRC32C `csum` when `INCOMPAT_DATA_CSUM` is set (§7.6).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_written_csum(struct tess_fs *f, uint64_t ino, uint64_t logical, uint32_t csum);
+
+/**
+ * [`tess_fs_written_range`] recording per-block CRC32Cs when `INCOMPAT_DATA_CSUM` is set (§7.6).
+ *
+ * # Safety
+ * `f` must be live; `csums` readable for `n` entries when `n > 0`.
+ */
+int32_t tess_fs_written_range_csum(struct tess_fs *f,
+                                   uint64_t ino,
+                                   uint64_t first,
+                                   uint32_t n,
+                                   const uint32_t *csums);
 
 /**
  * Preallocate logical blocks `first..first + count` (`fallocate`).
@@ -5254,6 +5295,44 @@ int32_t tess_fs_written_range_c(const struct tess_fs *f,
                                 uint64_t ino,
                                 uint64_t first,
                                 uint32_t n);
+
+/**
+ * Concurrent `&Fs` `written_csum` (§7.6, §11.2).
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live.
+ */
+int32_t tess_fs_written_csum_c(const struct tess_fs *f,
+                               struct tess_op *op,
+                               uint64_t ino,
+                               uint64_t logical,
+                               uint32_t csum);
+
+/**
+ * Concurrent `&Fs` `written_range_csum` (§7.6, §11.2).
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live; `csums` readable for `n` entries.
+ */
+int32_t tess_fs_written_range_csum_c(const struct tess_fs *f,
+                                     struct tess_op *op,
+                                     uint64_t ino,
+                                     uint64_t first,
+                                     uint32_t n,
+                                     const uint32_t *csums);
+
+/**
+ * Concurrent `&Fs` `data_block_csum` (§7.6, §11.2): writes `*has_csum` (`0`/`1`) and `*csum`.
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live; `csum` and `has_csum` writable.
+ */
+int32_t tess_fs_data_block_csum_c(const struct tess_fs *f,
+                                  struct tess_op *op,
+                                  uint64_t ino,
+                                  uint64_t logical,
+                                  uint32_t *csum,
+                                  uint8_t *has_csum);
 
 /**
  * Concurrent `&Fs` `getxattr` (§11.2).

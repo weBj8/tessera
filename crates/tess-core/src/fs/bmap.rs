@@ -368,8 +368,9 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
             np.addr = q.addr;
             np.nsub = q.nsub;
         }
-        // The new block's copies are all written fresh.
-        np.flags &= !ptr_flags::STALE_MASK;
+        // The new block's copies are all written fresh; drop any stale data checksum
+        // because the caller is about to overwrite this private copy.
+        np.flags &= !(ptr_flags::STALE_MASK | ptr_flags::HAS_CSUM);
         np.birth = self.geo.snap_epoch;
         self.set_ptr(ino, d.generation, at, &np)?;
         self.release_ptr(ino, p)
@@ -784,6 +785,13 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
         if matches!(create, Create::Data | Create::Whole | Create::Piece)
             && ino >= super::geo::sysino::FIRST_USER
         {
+            let mut ptr_dirty = false;
+            // Clear any stored data CRC32C in the journal before an in-place
+            // overwrite of an already-written block (§7.6).
+            if ptr.flags & ptr_flags::UNWRITTEN == 0 && ptr.flags & ptr_flags::HAS_CSUM != 0 {
+                ptr.clear_data_csum();
+                ptr_dirty = true;
+            }
             let miss = self.copies_on_down(&ptr) & !ptr.flags & ptr_flags::STALE_MASK;
             if miss != 0
                 && ptr
@@ -791,9 +799,12 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
                     .any(|(i, _)| miss & (1 << i) == 0 && !ptr.is_stale(i))
             {
                 ptr.flags |= miss;
-                self.set_ptr(ino, gen_, at, &ptr)?;
+                ptr_dirty = true;
                 // On the missed-update list of the down disks (§12.4).
                 self.tx.x().short.push(ino);
+            }
+            if ptr_dirty {
+                self.set_ptr(ino, gen_, at, &ptr)?;
             }
         }
         let unwritten = ptr.flags & ptr_flags::UNWRITTEN != 0;
@@ -947,35 +958,48 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
     }
 
     /// Data block `logical` of `ino` (pointer `p`) is about to be written
-    /// in place: its copies on down disks miss it, marked stale now
-    /// (§12.7). Returns the pointer as it is after.
+    /// in place: clear any stored data CRC32C (§7.6) and mark copies on down
+    /// disks stale (§12.7). Returns the pointer as it is after.
     pub(crate) fn write_ptr(
         &mut self,
         ino: u64,
         logical: u64,
         p: &BlockPtr,
     ) -> Result<BlockPtr, FsError> {
-        let miss = self.copies_on_down(p) & !p.flags & ptr_flags::STALE_MASK;
-        if miss == 0 || ino < super::geo::sysino::FIRST_USER {
+        if ino < super::geo::sysino::FIRST_USER {
             return Ok(*p);
         }
-        // Some copy must stay fresh to take the write.
-        if !p
-            .replicas()
-            .any(|(i, _)| miss & (1 << i) == 0 && !p.is_stale(i))
+        let clear_csum = p.flags & ptr_flags::HAS_CSUM != 0;
+        let mut miss = self.copies_on_down(p) & !p.flags & ptr_flags::STALE_MASK;
+        if miss != 0
+            && !p
+                .replicas()
+                .any(|(i, _)| miss & (1 << i) == 0 && !p.is_stale(i))
         {
+            // Some copy must stay fresh to take the write.
+            miss = 0;
+        }
+        if miss == 0 && !clear_csum {
             return Ok(*p);
         }
-        // On the missed-update list of the down disks (§12.4).
-        self.tx.x().short.push(ino);
+        if miss != 0 {
+            // On the missed-update list of the down disks (§12.4).
+            self.tx.x().short.push(ino);
+        }
         Ok(self
             .remap(ino, logical, |q| {
                 let mut n = *q;
+                if clear_csum {
+                    n.clear_data_csum();
+                }
                 n.flags |= miss;
                 Ok(n)
             })?
             .map_or(*p, |_| {
                 let mut n = *p;
+                if clear_csum {
+                    n.clear_data_csum();
+                }
                 n.flags |= miss;
                 n
             }))

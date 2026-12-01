@@ -375,6 +375,10 @@ enum FsCmd {
         /// e.g. 64K, 256K, 1M, 4M, 16M; metadata stays 64 KiB, §7.6).
         #[arg(long, value_parser = parse_size)]
         block_size: Option<u64>,
+        /// Record CRC32C checksums for whole-block data writes (`INCOMPAT_DATA_CSUM`,
+        /// §7.6) so scrub can arbitrate conflicting replicas automatically.
+        #[arg(long)]
+        data_csum: bool,
     },
     /// Delete a file system from the configuration. It must not be
     /// mounted; its disks keep their data until formatted again.
@@ -1224,6 +1228,7 @@ fn run(cli: Cli) -> Res {
             log_copies,
             inode_size,
             block_size,
+            data_csum,
         }) => {
             if !matches!(inode_size, 1024 | 2048) {
                 return Err("--inode-size must be 1024 or 2048".into());
@@ -1388,6 +1393,7 @@ fn run(cli: Cli) -> Res {
                 n_ino_regions: target_ino_regions.min(256),
                 inode_size,
                 data_block_shift,
+                data_csum,
             };
             Module::open()?.mkfs(&req)?;
             let (_, c) = api.update(|c| Ok(c.add_fs(f.clone())?))?;

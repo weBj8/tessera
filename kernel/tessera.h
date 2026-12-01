@@ -507,6 +507,7 @@ struct tess_sb {
 	char *name;			/* file system name (mount source) */
 	u64 block_size;
 	u64 sys_block_size;
+	bool data_csum;			/* INCOMPAT_DATA_CSUM (§7.6) */
 	u32 rec_per_unit;		/* sub_size / inode_size, constant */
 	struct delayed_work sync_work;
 	/* A commit started early, dirty metadata half way to the journal's
@@ -1483,6 +1484,7 @@ int tess_parallel(struct workqueue_struct *wq, int n,
 /* Block copy jobs (§18.2, module parameters): files moved at once per
  * node, and the node's cap on their I/O in MiB/s (0: none). */
 extern unsigned int tess_job_workers;
+extern bool tess_data_csum_read;
 size_t tess_meta_cache_bytes(void);
 unsigned int tess_max_tokens(void);
 int tess_job_throttle(size_t bytes, u64 start_ns);

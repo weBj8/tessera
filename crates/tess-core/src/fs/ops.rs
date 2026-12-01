@@ -975,6 +975,14 @@ impl<L: LockBackend> Fs<L> {
         self.geo.as_ref().map_or(0, |g| g.block_size() as u64)
     }
 
+    /// Whether per-file-system data block CRC32C (`INCOMPAT_DATA_CSUM`, §7.6)
+    /// is enabled on this file system.
+    pub fn has_data_csum(&self) -> bool {
+        self.desc
+            .as_ref()
+            .is_some_and(|d| d.incompat & tess_format::desc::features::INCOMPAT_DATA_CSUM != 0)
+    }
+
     /// Largest file size the block map can address: every tail pointer of
     /// an inode without inline xattrs over `MAX_LEVELS` levels of indirect
     /// blocks, at most `i64::MAX` (§7.5).
@@ -2682,6 +2690,110 @@ impl<L: LockBackend> Fs<L> {
         })
     }
 
+    /// Concurrent [`Fs::written_csum`] running on `&self` with caller-local `op`.
+    pub fn written_csum_concurrent(
+        &self,
+        op: &mut OpCtx,
+        ino: u64,
+        logical: u64,
+        csum: u32,
+    ) -> Result<(), FsError> {
+        self.ready()?;
+        let store = self.has_data_csum();
+        self.run_concurrent(op, false, false, |c| {
+            if let Some(m) = c.bmap(ino, logical, Create::No)?
+                && m.unwritten
+            {
+                c.bmap(ino, logical, Create::Meta)?;
+                if store {
+                    c.remap(ino, logical, |p| {
+                        let mut n = *p;
+                        n.set_data_csum(csum);
+                        Ok(n)
+                    })?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Concurrent [`Fs::written_range_csum`] running on `&self` with caller-local `op`.
+    pub fn written_range_csum_concurrent(
+        &self,
+        op: &mut OpCtx,
+        ino: u64,
+        first: u64,
+        csums: &[u32],
+    ) -> Result<(), FsError> {
+        self.ready()?;
+        let store = self.has_data_csum();
+        self.run_concurrent(op, false, false, |c| {
+            for (i, &csum) in csums.iter().enumerate() {
+                let b = first.saturating_add(i as u64);
+                if let Some(m) = c.bmap(ino, b, Create::No)?
+                    && m.unwritten
+                {
+                    c.bmap(ino, b, Create::Meta)?;
+                    if store {
+                        c.remap(ino, b, |p| {
+                            let mut n = *p;
+                            n.set_data_csum(csum);
+                            Ok(n)
+                        })?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Concurrent [`Fs::clear_data_csum`] running on `&self` with caller-local `op`.
+    pub fn clear_data_csum_concurrent(
+        &self,
+        op: &mut OpCtx,
+        ino: u64,
+        first: u64,
+        n: u32,
+    ) -> Result<bool, FsError> {
+        self.ready()?;
+        if !self.has_data_csum() {
+            return Ok(false);
+        }
+        self.run_concurrent(op, false, false, |c| {
+            let mut cleared = false;
+            for b in first..first.saturating_add(u64::from(n)) {
+                if let Some(m) = c.bmap(ino, b, Create::No)?
+                    && m.ptr.flags & tess_format::addr::ptr_flags::HAS_CSUM != 0
+                {
+                    c.remap(ino, b, |p| {
+                        let mut q = *p;
+                        q.clear_data_csum();
+                        Ok(q)
+                    })?;
+                    cleared = true;
+                }
+            }
+            Ok(cleared)
+        })
+    }
+
+    /// Concurrent [`Fs::data_block_csum`] running on `&self` with caller-local `op`.
+    pub fn data_block_csum_concurrent(
+        &self,
+        op: &mut OpCtx,
+        ino: u64,
+        logical: u64,
+    ) -> Result<Option<u32>, FsError> {
+        self.ready()?;
+        if !self.has_data_csum() {
+            return Ok(None);
+        }
+        self.run_concurrent(op, false, false, |c| {
+            Ok(c.bmap(ino, logical, Create::No)?
+                .and_then(|m| m.ptr.data_csum()))
+        })
+    }
+
     pub(super) fn ready(&self) -> Result<(), FsError> {
         if self.stage == Stage::Ready {
             Ok(())
@@ -4324,13 +4436,14 @@ impl<L: LockBackend> Fs<L> {
                     let (old_nsub, old_birth) = match orig_meta {
                         Some((lg, on, ob)) if lg == m.logical => (on, ob),
                         _ => {
-                            orig_meta = Some((m.logical, p.nsub, p.birth));
+                            orig_meta = Some((m.logical, p.nsub, p.birth_epoch()));
                             if want_nsub < p.nsub {
                                 nsub_shrink = p.nsub - want_nsub;
                                 n.nsub = want_nsub;
                                 n.birth = epoch;
+                                n.flags &= !tess_format::addr::ptr_flags::HAS_CSUM;
                             }
-                            (p.nsub, p.birth)
+                            (p.nsub, p.birth_epoch())
                         }
                     };
                     // Moved with another copy's data.
@@ -6161,6 +6274,96 @@ impl<L: LockBackend> Fs<L> {
                 _ => {}
             }
             Ok(())
+        })
+    }
+
+    /// [`Fs::written`] that also records the block's CRC32C in `BlockPtr.birth`
+    /// when `INCOMPAT_DATA_CSUM` is enabled on this file system (§7.6).
+    pub fn written_csum(&mut self, ino: u64, logical: u64, csum: u32) -> Result<(), FsError> {
+        self.ready()?;
+        let store = self.has_data_csum();
+        self.run(|c| {
+            if let Some(m) = c.bmap(ino, logical, Create::No)?
+                && m.unwritten
+            {
+                c.bmap(ino, logical, Create::Meta)?;
+                if store {
+                    c.remap(ino, logical, |p| {
+                        let mut n = *p;
+                        n.set_data_csum(csum);
+                        Ok(n)
+                    })?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// [`Fs::written_range`] that also records per-block CRC32Cs when
+    /// `INCOMPAT_DATA_CSUM` is enabled (§7.6).
+    pub fn written_range_csum(
+        &mut self,
+        ino: u64,
+        first: u64,
+        csums: &[u32],
+    ) -> Result<(), FsError> {
+        self.ready()?;
+        let store = self.has_data_csum();
+        self.run(|c| {
+            for (i, &csum) in csums.iter().enumerate() {
+                let b = first.saturating_add(i as u64);
+                if let Some(m) = c.bmap(ino, b, Create::No)?
+                    && m.unwritten
+                {
+                    c.bmap(ino, b, Create::Meta)?;
+                    if store {
+                        c.remap(ino, b, |p| {
+                            let mut n = *p;
+                            n.set_data_csum(csum);
+                            Ok(n)
+                        })?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Clear `ptr_flags::HAS_CSUM` on `first..first + n` of `ino` before an
+    /// in-place overwrite (§7.6). Returns whether any pointer changed.
+    pub fn clear_data_csum(&mut self, ino: u64, first: u64, n: u32) -> Result<bool, FsError> {
+        self.ready()?;
+        if !self.has_data_csum() {
+            return Ok(false);
+        }
+        self.run(|c| {
+            let mut cleared = false;
+            for b in first..first.saturating_add(u64::from(n)) {
+                if let Some(m) = c.bmap(ino, b, Create::No)?
+                    && m.ptr.flags & tess_format::addr::ptr_flags::HAS_CSUM != 0
+                {
+                    c.remap(ino, b, |p| {
+                        let mut q = *p;
+                        q.clear_data_csum();
+                        Ok(q)
+                    })?;
+                    cleared = true;
+                }
+            }
+            Ok(cleared)
+        })
+    }
+
+    /// Return the stored data block CRC32C of `(ino, logical)`, if `HAS_CSUM`
+    /// is set (§7.6).
+    pub fn data_block_csum(&mut self, ino: u64, logical: u64) -> Result<Option<u32>, FsError> {
+        self.ready()?;
+        if !self.has_data_csum() {
+            return Ok(None);
+        }
+        self.run(|c| {
+            Ok(c.bmap(ino, logical, Create::No)?
+                .and_then(|m| m.ptr.data_csum()))
         })
     }
 
@@ -9037,7 +9240,7 @@ impl<L: LockBackend> Ctx<'_, L> {
                     let a = *s;
                     *s = tess_format::addr::DiskAddr::NULL;
                     np.flags &= !(1u16 << slot);
-                    self.release_sub(ino, a, p.nsub, p.birth)?;
+                    self.release_sub(ino, a, p.nsub, p.birth_epoch())?;
                     changed = true;
                     n -= 1;
                 }
