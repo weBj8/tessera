@@ -57,7 +57,7 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
             .checked_add_signed(nlink_delta)
             .ok_or(FsError::Corrupt)?;
         p.mtime = now;
-        p.ctime = now;
+        p.ctime = super::mono_ctime(p.ctime, now);
         p.change_count += 1;
         self.put_inode(dir, &p)
     }
@@ -148,7 +148,7 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
         } else {
             t.nlink.saturating_sub(1)
         };
-        t.ctime = now;
+        t.ctime = super::mono_ctime(t.ctime, now);
         self.put_inode(tino, &t)?;
         if t.nlink == 0 {
             self.set_orphan(tino, true)?;
@@ -307,7 +307,7 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
                 self.touch_dir(to, 0, now)?;
             }
         }
-        d2.ctime = now;
+        d2.ctime = super::mono_ctime(d2.ctime, now);
         d2.change_count += 1;
         self.put_inode(ino, &d2)?;
         Ok(())
@@ -425,7 +425,7 @@ impl<L: crate::sync::LockBackend> Fs<L> {
             d = c.inode(ino)?;
         }
         d.nlink += 1;
-        d.ctime = now;
+        d.ctime = super::mono_ctime(d.ctime, now);
         d.change_count += 1;
         c.put_inode(ino, &d)?;
         Ok(attr(ino, &d, c.geo))

@@ -2979,7 +2979,7 @@ impl<L: LockBackend> Fs<L> {
                 d2.levels = 0;
                 d2.dir_max_depth = 0;
                 d2.size = used as u64;
-                d2.ctime = now;
+                d2.ctime = super::mono_ctime(d2.ctime, now);
                 d2.change_count += 1;
                 c.put_inode(dir, &d2)?;
                 let rec = c.rec_mut(dir)?;
@@ -3403,7 +3403,7 @@ impl<L: LockBackend> Fs<L> {
         if let Some(t) = mtime {
             d.mtime = t;
         }
-        d.ctime = ctime.unwrap_or(now);
+        d.ctime = super::mono_ctime(d.ctime, ctime.unwrap_or(now));
         d.change_count += 1;
         c.put_inode(ino, &d)?;
         let rec = c.rec_mut(ino)?;
@@ -3473,7 +3473,7 @@ impl<L: LockBackend> Fs<L> {
                 d2.flags |= inode::iflags::INLINE_DATA;
                 d2.levels = 0;
                 d2.size = size;
-                d2.ctime = now;
+                d2.ctime = super::mono_ctime(d2.ctime, now);
                 d2.change_count += 1;
                 c.put_inode(ino, &d2)?;
                 let rec = c.rec_mut(ino)?;
@@ -3843,7 +3843,7 @@ impl<L: LockBackend> Fs<L> {
         let out = {
             let mut d = c.inode(ino)?;
             d.nlink = if is_dir { 0 } else { d.nlink.saturating_sub(1) };
-            d.ctime = now;
+            d.ctime = super::mono_ctime(d.ctime, now);
             c.put_inode(ino, &d)?;
             if d.nlink == 0 {
                 c.set_orphan(ino, true)?;
@@ -3856,7 +3856,7 @@ impl<L: LockBackend> Fs<L> {
             p.nlink = p.nlink.saturating_sub(1);
         }
         p.mtime = now;
-        p.ctime = now;
+        p.ctime = super::mono_ctime(p.ctime, now);
         p.change_count += 1;
         c.put_inode(dir, &p)?;
         Ok(out)
@@ -5390,7 +5390,7 @@ impl<L: LockBackend> Fs<L> {
             && s.ctime.is_none()
             && s.flags.is_none();
         if !atime_only {
-            d.ctime = s.ctime.unwrap_or(now);
+            d.ctime = super::mono_ctime(d.ctime, s.ctime.unwrap_or(now));
             d.change_count += 1;
         }
         c.put_inode(ino, &d)?;
@@ -8597,7 +8597,7 @@ fn create_finish<L: LockBackend>(
         let mut p2 = c.inode(dir)?;
         p2.nlink = parent_nlink;
         p2.mtime = now;
-        p2.ctime = now;
+        p2.ctime = super::mono_ctime(p2.ctime, now);
         p2.change_count += 1;
         c.put_inode(dir, &p2)?;
     }

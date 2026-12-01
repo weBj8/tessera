@@ -584,7 +584,7 @@ impl<L: crate::sync::LockBackend> Fs<L> {
             }
             d.fileset = id;
             d.flags |= iflags::FSET_ROOT;
-            d.ctime = now;
+            d.ctime = super::mono_ctime(d.ctime, now);
             c.put_inode(root, &d)?;
             if use_explicit && space != 0 {
                 c.charge_space(space, 1, true)?;
@@ -841,7 +841,7 @@ impl<L: crate::sync::LockBackend> Fs<L> {
             c.touch_dir(parent_dir, 1, now)?;
             let mut rd = c.dir_inode(e.root_ino)?;
             rd.parent_hint = parent_dir;
-            rd.ctime = now;
+            rd.ctime = super::mono_ctime(rd.ctime, now);
             rd.change_count += 1;
             c.put_inode(e.root_ino, &rd)?;
             let slot = v.get_mut(i).ok_or(FsError::Corrupt)?;
@@ -936,7 +936,7 @@ impl<L: crate::sync::LockBackend> Fs<L> {
             c.touch_dir(pdir, -1, now)?;
             let mut rd = c.dir_inode(e.root_ino)?;
             rd.parent_hint = e.root_ino;
-            rd.ctime = now;
+            rd.ctime = super::mono_ctime(rd.ctime, now);
             rd.change_count += 1;
             c.put_inode(e.root_ino, &rd)?;
             let space = c.geo.space_of_fileset(e.id);

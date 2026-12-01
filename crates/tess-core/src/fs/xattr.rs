@@ -227,7 +227,7 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
                 self.free_owned_block(ino, a, old_birth)?;
                 d.nsub = d.nsub.checked_sub(s).ok_or(FsError::Corrupt)?;
             }
-            d.ctime = now;
+            d.ctime = super::mono_ctime(d.ctime, now);
             d.change_count += 1;
             self.put_inode(ino, &d)?;
             let rec = self.rec_mut(ino)?;
@@ -261,7 +261,7 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
         };
         let old = usize::from(d.xattr_len);
         d.xattr_len = 0;
-        d.ctime = now;
+        d.ctime = super::mono_ctime(d.ctime, now);
         d.change_count += 1;
         self.put_inode(ino, &d)?;
         if old > 0 {

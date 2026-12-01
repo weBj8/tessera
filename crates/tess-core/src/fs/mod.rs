@@ -1005,6 +1005,32 @@ impl<L: LockBackend> Ctx<'_, L> {
     }
 }
 
+/// Monotonic `ctime` update (§11.2, C12): returns `max(now, old + 1 ns)` so
+/// cross-node wall-clock skew never causes an inode's `ctime` to move backward
+/// or stay equal across distinct metadata changes.
+#[inline]
+pub(crate) fn mono_ctime(
+    old: tess_format::inode::Ts,
+    now: tess_format::inode::Ts,
+) -> tess_format::inode::Ts {
+    let next = if old.nsec >= 999_999_999 {
+        tess_format::inode::Ts {
+            sec: old.sec.saturating_add(1),
+            nsec: 0,
+        }
+    } else {
+        tess_format::inode::Ts {
+            sec: old.sec,
+            nsec: old.nsec + 1,
+        }
+    };
+    if (now.sec, now.nsec) > (next.sec, next.nsec) {
+        now
+    } else {
+        next
+    }
+}
+
 /// `p` without its stale copies, with the first fresh one first.
 pub fn fresh_copies(p: &BlockPtr) -> BlockPtr {
     use tess_format::addr::ptr_flags::STALE_MASK;

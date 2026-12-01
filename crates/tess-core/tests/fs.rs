@@ -8562,3 +8562,114 @@ fn cold_create_and_rename_retries_p99_at_most_3() {
     );
     drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
 }
+
+/// C12: Dialing a node's wall clock back by 10 seconds before modifying an
+/// inode must keep `ctime` strictly greater than its previous value (`old + 1 ns`)
+/// while leaving `mtime` unaffected.
+#[test]
+fn ctime_is_strictly_monotonic_across_backward_clock_skew() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let t0 = Ts {
+        sec: 1_700_000_000,
+        nsec: 500,
+    };
+    let f = drive(&mut fs, &mut d, |x| {
+        x.create(
+            ROOT,
+            b"skewed",
+            NewInode {
+                mode: mode::S_IFREG | 0o644,
+                ..NewInode::default()
+            },
+            t0,
+        )
+    })
+    .unwrap()
+    .ino;
+    let a0 = drive(&mut fs, &mut d, |x| x.getattr(f)).unwrap();
+    assert_eq!(a0.ctime, t0);
+
+    // Dial the clock back by 10 seconds and chmod: ctime must strictly increase!
+    let t_back = Ts {
+        sec: t0.sec - 10,
+        nsec: 0,
+    };
+    let a1 = drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            f,
+            SetAttr {
+                mode: Some(0o600),
+                mtime: Some(t_back),
+                ..SetAttr::default()
+            },
+            t_back,
+        )
+    })
+    .unwrap();
+    assert_eq!(a1.mtime, t_back, "mtime keeps requested timestamp");
+    assert!(
+        (a1.ctime.sec, a1.ctime.nsec) > (a0.ctime.sec, a0.ctime.nsec),
+        "ctime {:?} must be strictly greater than {:?}",
+        a1.ctime,
+        a0.ctime
+    );
+    assert_eq!(
+        a1.ctime,
+        Ts {
+            sec: t0.sec,
+            nsec: t0.nsec + 1
+        }
+    );
+
+    // Setting an xattr with the skewed clock advances ctime again.
+    drive(&mut fs, &mut d, |x| {
+        x.setxattr(f, b"user.k", Some(b"v"), 0, t_back)
+    })
+    .unwrap();
+    let a2 = drive(&mut fs, &mut d, |x| x.getattr(f)).unwrap();
+    assert!(
+        (a2.ctime.sec, a2.ctime.nsec) > (a1.ctime.sec, a1.ctime.nsec),
+        "xattr ctime {:?} must advance past {:?}",
+        a2.ctime,
+        a1.ctime
+    );
+
+    // Test nsec rollover at 999_999_999 -> sec + 1, nsec = 0.
+    let t_edge = Ts {
+        sec: t0.sec + 5,
+        nsec: 999_999_999,
+    };
+    let a3 = drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            f,
+            SetAttr {
+                uid: Some(42),
+                ..SetAttr::default()
+            },
+            t_edge,
+        )
+    })
+    .unwrap();
+    assert_eq!(a3.ctime, t_edge);
+    let a4 = drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            f,
+            SetAttr {
+                uid: Some(43),
+                ..SetAttr::default()
+            },
+            t_back,
+        )
+    })
+    .unwrap();
+    assert_eq!(
+        a4.ctime,
+        Ts {
+            sec: t_edge.sec + 1,
+            nsec: 0
+        }
+    );
+    drive(&mut fs, &mut d, |x| x.unmount(t_edge)).unwrap();
+}
