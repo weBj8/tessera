@@ -5224,6 +5224,25 @@ pub unsafe extern "C" fn tess_fs_revoke_needs_commit(
     }
 }
 
+/// Whether a read asked for under metadata token `key_type`/`ino` has
+/// not ended (`Fs::tok_reads_pending`, §9.4): 1 while one is queued or
+/// runs without the mount lock, and the token is not given up. The caller
+/// runs the queue (`tess_fs_pop_io`) and waits for the running reads.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_reads_pending(f: *mut tess_fs, key_type: u32, ino: u64) -> u8 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return 0;
+    };
+    match (key(key_type, ino), f.fs.as_ref()) {
+        (Some(k), Some(x)) => u8::from(x.tok_reads_pending(&k)),
+        _ => 0,
+    }
+}
+
 /// An inode that was allocated from a record that was not free with an
 /// empty tail (`Fs::take_stale_rec`, §7.5; the allocation made it so),
 /// for the kernel log: 0 when there is none.
@@ -6373,6 +6392,7 @@ fn shed_scan_borrowed(
     for k in core::mem::take(borrowed) {
         if tok.mode(&k) == Mode::Ro
             && tok.can_shed(&k, idle)
+            && !x.tok_reads_pending(&k)
             && x.tok_changed(k, Mode::Nl).is_ok()
             && tok.shed(&k, idle)
         {

@@ -4196,7 +4196,7 @@ impl Fs {
             if !can_go(&k) {
                 continue;
             }
-            if all || self.failed || self.key_needs_commit(&k) {
+            if all || self.failed || self.key_needs_commit(&k) || self.tok_reads_pending(&k) {
                 wait.insert(k);
             } else if self.tok_changed(k, Mode::Nl).is_ok() {
                 go.push(k);
@@ -6281,11 +6281,41 @@ impl Fs {
             || self.replay_keys.get(key).is_some_and(|l| *l >= from)
     }
 
+    /// Whether a read asked for under metadata token `key` has not ended
+    /// (§9.4): wanted by an operation, queued, or running without the
+    /// mount lock. The token is not given up meanwhile: a unit in the
+    /// cache implies its token, and a read that ended after the token
+    /// went would install a unit no token covers, which stays when the
+    /// token comes back and another node changed it in between. The
+    /// embedder runs the queue ([`Fs::pop_io`]) and waits for the running
+    /// reads ([`Fs::read_end`]) first.
+    pub fn tok_reads_pending(&self, key: &TokenKey) -> bool {
+        if self.cache.key_reading(key) {
+            return true;
+        }
+        self.queue.iter().any(|io| {
+            let IoReq::Read { loc, len, .. } = io else {
+                return false;
+            };
+            let unit = self.rq.redirect.get(loc).copied().unwrap_or(*loc);
+            let one = [*len];
+            let parts = self.rq.merged.get(&unit).map_or(&one[..], Vec::as_slice);
+            let mut at = 0u64;
+            parts.iter().any(|p| {
+                let l = Loc::new(unit.disk, unit.off + at);
+                at += u64::from(*p);
+                self.cache.tagged(l, key)
+            })
+        })
+    }
+
     /// Drop `key`'s units from the cache as a revoke to `Nl` would, if that
     /// needs no commit first ([`Fs::revoke_needs_commit`]); whether it did
     /// (the caller then gives the token up).
     pub fn drop_key(&mut self, key: TokenKey) -> bool {
-        !self.revoke_needs_commit(&key) && self.tok_changed(key, Mode::Nl).is_ok()
+        !self.revoke_needs_commit(&key)
+            && !self.tok_reads_pending(&key)
+            && self.tok_changed(key, Mode::Nl).is_ok()
     }
 
     /// Withdraw after an I/O error (§15.5): every cached unit goes, dirty
@@ -6954,12 +6984,9 @@ pub(super) fn prefetch_recs(c: &mut Ctx<'_>, ino: u64) -> Result<(), FsError> {
             return None;
         }
         let key = c.rec_key(u_ino)?;
-        if c.locks.enabled
-            && !c
-                .locks
-                .get_held(&key)
-                .is_some_and(|m| crate::tok::covers(m, Mode::Ro))
-        {
+        // Not a key being revoked either: its read would be asked for
+        // under a token on its way out (§9.4).
+        if c.locks.enabled && !c.locks.covers(&key, Mode::Ro) {
             return None;
         }
         let l = Loc::new(base_loc.disk, base_loc.off + u * sub);

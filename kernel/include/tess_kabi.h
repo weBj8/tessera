@@ -3305,6 +3305,17 @@ void tess_fs_tok_end_revoke(struct tess_fs *f,
 bool tess_fs_revoke_needs_commit(struct tess_fs *f, uint32_t key_type, uint64_t ino);
 
 /**
+ * Whether a read asked for under metadata token `key_type`/`ino` has
+ * not ended (`Fs::tok_reads_pending`, §9.4): 1 while one is queued or
+ * runs without the mount lock, and the token is not given up. The caller
+ * runs the queue (`tess_fs_pop_io`) and waits for the running reads.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint8_t tess_fs_tok_reads_pending(struct tess_fs *f, uint32_t key_type, uint64_t ino);
+
+/**
  * An inode that was allocated from a record that was not free with an
  * empty tail (`Fs::take_stale_rec`, §7.5; the allocation made it so),
  * for the kernel log: 0 when there is none.

@@ -291,6 +291,11 @@ impl Cluster {
         {
             self.alloc_sync_node(j, false);
         }
+        // As the kernel (§9.4): a key is given up only when no read asked
+        // for under it is queued; the queued ones are run first.
+        while keep == Mode::Nl && self.nodes[j].as_ref().unwrap().tok_reads_pending(&key) {
+            self.pump(j);
+        }
         self.nodes[j]
             .as_mut()
             .unwrap()
@@ -2752,6 +2757,62 @@ fn inline_and_subblock_fragments_across_nodes() {
             }
             Err(e) => panic!("fsck failed: {e:?}"),
         }
+    }
+}
+
+/// A unit in the cache implies its token (§9.4): a read asked for under
+/// a key and left queued keeps the key (a voluntary give-up waits, a
+/// revoke runs the read first). Given up with the read queued, the read
+/// ran later and installed a unit no token covered; it was still there
+/// when the token came back, older than what the other node had written.
+#[test]
+fn a_token_is_kept_while_a_read_asked_under_it_is_queued() {
+    let mut c = Cluster::new(2);
+    let f = c.create(0, ROOT, "f", mode::S_IFREG | 0o644).unwrap();
+    c.op(0, |x| x.sync()).unwrap();
+
+    // Node 1 asks for the record: its tokens are granted, its read stays
+    // queued (another caller's reads wait in the queue like this while
+    // the mount lock is dropped).
+    let unit = c.nodes[1].as_ref().unwrap().geometry().unwrap().rec_unit(f);
+    let key = TokenKey::InodeRec { unit };
+    for _ in 0..1000 {
+        match c.nodes[1].as_mut().unwrap().getattr(f) {
+            Err(FsError::NeedTok) => {
+                let (k, m) = c.nodes[1].as_mut().unwrap().want_tok().unwrap();
+                assert!(c.acquire(1, k, m));
+            }
+            Err(FsError::Need) => {
+                if c.nodes[1].as_ref().unwrap().tok_reads_pending(&key) {
+                    break;
+                }
+                c.pump(1);
+            }
+            r => panic!("the record was cached already: {r:?}"),
+        }
+    }
+    let n1 = c.nodes[1].as_mut().unwrap();
+    assert!(n1.tok_reads_pending(&key));
+    // Not given up by itself meanwhile.
+    assert!(!n1.drop_key(key));
+    assert!(n1.is_tok_held(&key));
+
+    // Node 0 changes the record twice: the first change revokes node 1's
+    // token (its queued read runs first, and what it installed goes with
+    // the token), the second is what node 1 must see.
+    for m in [0o600, 0o640] {
+        let s = SetAttr {
+            mode: Some(m),
+            ..SetAttr::default()
+        };
+        c.op(0, |x| x.setattr(f, s, now())).unwrap();
+    }
+    assert!(!c.nodes[1].as_ref().unwrap().tok_reads_pending(&key));
+    let a = c.op(1, |x| x.getattr(f)).unwrap();
+    assert_eq!(a.mode & 0o777, 0o640);
+
+    for i in 0..2 {
+        c.op(i, |x| x.unmount(now())).unwrap();
     }
 }
 

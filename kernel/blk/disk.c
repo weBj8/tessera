@@ -34,6 +34,7 @@ void tess_sb_init_temp_locks(struct tess_sb *s)
 	atomic64_set(&s->jnl_committed, 0);
 	atomic64_set(&s->jnl_flushed_seq, 0);
 	init_waitqueue_head(&s->jnl_wq);
+	init_waitqueue_head(&s->rd_wq);
 	spin_lock_init(&s->open_cached_lock);
 	spin_lock_init(&s->range_ro_lock);
 	for (i = 0; i < TESS_LOCAL_TOK_BUCKETS; i++) {
@@ -2064,6 +2065,9 @@ static int drain_read_batch(struct tess_sb *s, struct tess_rd *r, int *stale)
 			err = -EIO;
 		}
 	}
+	/* A revoke may wait for these reads (revoke_wait_reads). */
+	atomic_inc(&s->rd_gen);
+	wake_up_all(&s->rd_wq);
 	return err ? err : n;
 }
 

@@ -526,6 +526,22 @@ impl Cache {
         Ok(())
     }
 
+    /// Whether a read of a unit `key` covers was asked for and has not
+    /// ended: wanted by an operation, or running without the mount lock
+    /// ([`Cache::rd_begin`]). The embedder's queue is checked by
+    /// [`crate::fs::Fs::tok_reads_pending`].
+    pub fn key_reading(&self, key: &TokenKey) -> bool {
+        self.tags.get(key).is_some_and(|locs| {
+            locs.iter()
+                .any(|l| self.wanted.contains_key(l) || self.rd.units.contains_key(l))
+        })
+    }
+
+    /// Whether `loc` is tagged with `key`.
+    pub fn tagged(&self, loc: Loc, key: &TokenKey) -> bool {
+        self.key_of(loc).as_ref() == Some(key)
+    }
+
     /// The token covering unit `loc`, if it was read under one.
     pub fn key_of(&self, loc: Loc) -> Option<TokenKey> {
         self.bucket(loc)?.loc_key.get(&loc).copied()
@@ -1328,7 +1344,10 @@ impl Cache {
         self.wanted.clear();
     }
 
-    /// Drop every clean unit; dirty ones are kept.
+    /// Drop every clean unit; dirty ones are kept. A location with no
+    /// unit keeps its tag: a read asked for under its token may be queued,
+    /// and the token is not given up before that read ends
+    /// ([`Cache::key_reading`]).
     pub fn drop_clean(&mut self) {
         self.rd_changed_all();
         self.ifile.clear();
@@ -1337,10 +1356,13 @@ impl Cache {
         for b in &mut self.buckets {
             let mut bbytes = 0usize;
             let pinned = &b.pinned;
+            let mut dropped = BTreeSet::new();
             b.units.retain(|l, u| {
                 let keep = u.dirty || pinned.contains(l);
                 if keep {
                     bbytes += u.data.len();
+                } else {
+                    dropped.insert(*l);
                 }
                 keep
             });
@@ -1351,7 +1373,7 @@ impl Cache {
             b.alts.retain(|l, _| units.contains_key(l));
             let old = core::mem::take(&mut b.loc_key);
             for (l, k) in old {
-                if b.units.contains_key(&l) {
+                if !dropped.contains(&l) {
                     b.loc_key.insert(l, k);
                     self.tags.entry(k).or_default().insert(l);
                 }
@@ -1767,5 +1789,35 @@ mod tests {
         tx3.apply(&mut c);
         c.drop_all();
         assert_eq!(c.dirty().count(), 0);
+    }
+
+    #[test]
+    fn reads_asked_for_keep_their_key() {
+        let mut c = Cache::new(1 << 20);
+        let key = TokenKey::InodeObj { ino: 9 };
+        let x = Loc::new(1, 0);
+        let y = Loc::new(1, 64);
+        c.tag(x, key);
+        assert!(!c.key_reading(&key));
+        c.want(x, 16).unwrap();
+        assert!(c.key_reading(&key));
+        // Queued by the embedder (its queue is checked there).
+        assert_eq!(c.take_wanted().len(), 1);
+        assert!(!c.key_reading(&key));
+        // Dropping the clean cache keeps the key of a read still queued.
+        c.fill(y, vec![0; 16]);
+        c.tag(y, key);
+        c.drop_clean();
+        assert_eq!(c.key_of(x), Some(key));
+        assert_eq!(c.key_of(y), None, "its unit went");
+        let t = c.rd_begin(&[x]);
+        assert!(c.key_reading(&key));
+        c.rd_end(x, t);
+        assert!(!c.key_reading(&key));
+
+        c.want(x, 16).unwrap();
+        c.want(y, 16).unwrap();
+        c.unwant_range(x, 32);
+        assert_eq!(c.take_wanted().keys().copied().collect::<Vec<_>>(), [y]);
     }
 }

@@ -1287,6 +1287,38 @@ static u32 begin_revoke_range(struct tess_sb *s, const struct tess_revoke_req *q
 }
 
 /*
+ * A metadata token is given up only when no read asked for under it is
+ * queued or running (§9.4): a unit in the cache implies its token, and a
+ * read that ended after the token went would install a unit no token
+ * covers. The queued reads run here, under the mount lock; those running
+ * without it (tess_drain_reads) are waited for. Mount locked, dropped
+ * while it waits.
+ */
+static int revoke_wait_reads(struct tess_sb *s, struct tess_revoke_req *q)
+{
+	int err = 0;
+
+	while (!READ_ONCE(s->expelled) && !READ_ONCE(s->withdrawn) &&
+	       tess_fs_tok_reads_pending(s->fs, q->key_type, q->key_ino)) {
+		int gen;
+
+		err = tess_drain(s);
+		if (err || !tess_fs_tok_reads_pending(s->fs, q->key_type,
+						      q->key_ino))
+			break;
+		tess_revoke_at(q, "waiting for metadata reads under the token");
+		gen = atomic_read(&s->rd_gen);
+		tess_unlock(s);
+		wait_event_timeout(s->rd_wq,
+				   atomic_read(&s->rd_gen) != gen ||
+				   READ_ONCE(s->expelled) ||
+				   READ_ONCE(s->withdrawn), HZ);
+		tess_lock(s);
+	}
+	return err;
+}
+
+/*
  * Wait until a metadata token may be revoked and mark it revoking; returns
  * the held mode with s->meta_rwsem held for write.
  */
@@ -1475,6 +1507,12 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 			tess_unlock(s);
 			tess_alloc_sync(s, false);
 			tess_lock(s);
+		}
+		if (keep == TESS_MODE_NL && held != TESS_MODE_NL) {
+			int e = revoke_wait_reads(s, q);
+
+			if (!err)
+				err = e;
 		}
 		if (keep == TESS_MODE_NL && held != TESS_MODE_NL &&
 		    (q->key_type == TESS_KEY_INOOBJ ||

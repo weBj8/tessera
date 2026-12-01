@@ -450,6 +450,12 @@ struct tess_sb {
 	atomic64_t jnl_committed;
 	atomic64_t jnl_flushed_seq;
 	wait_queue_head_t jnl_wq;
+	/* Metadata reads run without the mount lock (tess_drain_reads):
+	 * `rd_gen` counts their batches as they end, under the mount lock,
+	 * and wakes `rd_wq`. A revoke waits there for the reads asked for
+	 * under the token it gives up (§9.4). */
+	wait_queue_head_t rd_wq;
+	atomic_t rd_gen;
 	/* The running operations' token sets (struct tess_tokset), under
 	 * `meta_rwsem` write: a revoke kept waiting for pins shows holders. */
 	struct list_head toksets;
