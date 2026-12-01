@@ -461,176 +461,440 @@ fn auto_policy_loop(w: Watch, socket: std::path::PathBuf) {
     }
 }
 
-/// Automatic NSD recovery on node rejoin (§6.4): when `params.auto_nsd_start`
-/// is enabled (at feature level 15+), an NSD marked `down` with reason
-/// `node_fail` whose server node is back online is moved to `recovering`,
-/// repaired on every affected file system, and returned to `up` automatically.
-fn auto_nsd_start_loop(w: Watch, socket: std::path::PathBuf) {
+/// Durable administrative operation coordinator loop (§6.4, §18.3):
+/// 1. When `params.auto_nsd_start` is enabled (FL 15+), submits a resumable
+///    `NsdStart` operation for any NSD marked `down` with reason `node_fail`
+///    whose server node is back online.
+/// 2. Advances every active `AdminOp` (`RemoveDisk` and `NsdStart`) whose
+///    coordinator is this node through its idempotent stages via Raft CAS.
+///    Killing the CLI, coordinator, or Raft leader at any stage boundary
+///    resumes cleanly from the recorded stage without manual cleanup.
+fn admin_op_loop(w: Watch, socket: std::path::PathBuf) {
     let client = crate::api::Client::new(socket).retry_for(Duration::from_secs(5));
-    let mut backoff: std::collections::BTreeMap<String, Instant> =
-        std::collections::BTreeMap::new();
+    let mut backoff: BTreeMap<u64, Instant> = BTreeMap::new();
+    let mut nsd_backoff: BTreeMap<String, Instant> = BTreeMap::new();
     loop {
         let (me, cfg) = {
             let g = match w.0.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            let g = match w.1.wait_timeout(g, Duration::from_secs(2)) {
+            let g = match w.1.wait_timeout(g, Duration::from_secs(1)) {
                 Ok((g, _)) => g,
                 Err(p) => p.into_inner().0,
             };
             (g.me, g.cfg.clone())
         };
         let Some(cfg) = cfg else { continue };
-        if me == 0
-            || !cfg.params.auto_nsd_start
-            || cfg.cluster.level < crate::config::VIEW_EPOCH_LEVEL
-        {
+        if me == 0 || cfg.cluster.level < crate::config::VIEW_EPOCH_LEVEL {
             continue;
         }
-        let candidates: Vec<String> = cfg
-            .nsds
+        // 1. Auto-submit NsdStart for NodeFail NSDs whose server rejoined.
+        if cfg.params.auto_nsd_start {
+            let candidates: Vec<String> = cfg
+                .nsds
+                .iter()
+                .filter(|d| {
+                    d.state == crate::config::NsdState::Down
+                        && d.down_reason == crate::config::NsdDownReason::NodeFail
+                        && cfg.nodes.iter().any(|n| n.name == d.server && !n.down)
+                        && !cfg.ops.iter().any(|o| {
+                            !o.stage.is_terminal()
+                                && o.kind == crate::config::AdminOpKind::NsdStart
+                                && o.target == d.name
+                        })
+                        && cfg.auto_nsd_coordinator(&d.name) == Some(me)
+                })
+                .map(|d| d.name.clone())
+                .collect();
+            for nsd_name in candidates {
+                if nsd_backoff
+                    .get(&nsd_name)
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+                {
+                    continue;
+                }
+                nsd_backoff.insert(nsd_name.clone(), Instant::now());
+                match client.update(|c| Ok(c.op_submit_nsd_start(&nsd_name)?)) {
+                    Ok((id, _)) => {
+                        eprintln!("tesserad: auto-nsd-start: submitted op {id} for {nsd_name}");
+                        nsd_backoff.remove(&nsd_name);
+                    }
+                    Err(e) => {
+                        eprintln!("tesserad: auto-nsd-start {nsd_name}: {e}");
+                    }
+                }
+            }
+        }
+        // 2. Drive active durable AdminOps coordinated by this node.
+        let active: Vec<crate::config::AdminOp> = cfg
+            .ops
             .iter()
-            .filter(|d| {
-                d.state == crate::config::NsdState::Down
-                    && d.down_reason == crate::config::NsdDownReason::NodeFail
-                    && cfg.nodes.iter().any(|n| n.name == d.server && !n.down)
-                    && cfg.auto_nsd_coordinator(&d.name) == Some(me)
-            })
-            .map(|d| d.name.clone())
+            .filter(|o| !o.stage.is_terminal() && cfg.op_coordinator(o) == Some(me))
+            .cloned()
             .collect();
-        for nsd_name in candidates {
+        for op in active {
             if backoff
-                .get(&nsd_name)
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+                .get(&op.id)
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
             {
                 continue;
             }
-            backoff.insert(nsd_name.clone(), Instant::now());
-            if let Err(e) = auto_repair_nsd(&client, &nsd_name) {
-                eprintln!("tesserad: auto-nsd-start {nsd_name}: {e}");
+            if let Err(e) = step_admin_op(&client, &cfg, &op) {
+                eprintln!("tesserad: op {} ({:?} {}): {e}", op.id, op.kind, op.target);
+                backoff.insert(op.id, Instant::now());
             } else {
-                backoff.remove(&nsd_name);
+                backoff.remove(&op.id);
             }
         }
     }
 }
 
-fn auto_repair_nsd(
+fn find_or_submit_job(
     client: &crate::api::Client,
-    name: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Transition Down(NodeFail) -> Recovering.
-    let ((), c) = client.update(|c| {
-        let d = c
-            .nsds
-            .iter_mut()
-            .find(|d| d.name == name)
-            .ok_or("no such NSD")?;
-        if d.state != crate::config::NsdState::Down
-            || d.down_reason != crate::config::NsdDownReason::NodeFail
-        {
-            return Err("NSD no longer eligible for auto-start".into());
-        }
-        d.state = crate::config::NsdState::Recovering;
-        d.down_reason = crate::config::NsdDownReason::None;
-        Ok(())
-    })?;
-    eprintln!(
-        "tesserad: auto-nsd-start: {name} is recovering, view_epoch {}",
-        c.view_epoch()
-    );
-    // 2. Wait for the local module to install the new view_epoch (plus margin).
-    let target = c.view_epoch();
-    let t0 = Instant::now();
-    loop {
-        if let Ok(m) = crate::genl::Module::open().and_then(|m| m.status())
-            && m.epoch >= target
-        {
-            break;
-        }
-        if t0.elapsed() > Duration::from_secs(15) {
-            return Err("timed out waiting for view_epoch".into());
-        }
-        std::thread::sleep(Duration::from_millis(100));
+    cfg: &ClusterConfig,
+    fs: &str,
+    kind: u8,
+    arg: u32,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    if let Some(j) = cfg.jobs.iter().find(|j| {
+        j.fs == fs
+            && j.kind == kind
+            && j.arg == arg
+            && matches!(
+                j.state,
+                crate::config::JobState::Running | crate::config::JobState::Paused
+            )
+    }) {
+        return Ok(j.id);
     }
-    std::thread::sleep(Duration::from_millis(1500));
+    match client.job(JobCmd::Submit {
+        fs: Bytes(fs.as_bytes().to_vec()),
+        kind,
+        arg,
+    })? {
+        crate::proto::Response::JobOk { id } => Ok(id),
+        other => Err(format!("unexpected job submit reply: {other:?}").into()),
+    }
+}
 
-    // 3. Repair every file system using this NSD.
-    for f in &c.filesystems {
-        for (i, d) in f.disks.iter().enumerate() {
-            let nsd = d.split(['@', ':']).next().unwrap_or(d);
-            if nsd != name || f.removed.contains(&(i as u32 + 1)) {
-                continue;
-            }
-            let full = c.nsds.iter().any(|x| x.name == name && x.full_repair);
-            let arg = (i as u32 + 1) | if full { tess_proto::ctl::REPAIR_ALL } else { 0 };
+fn fail_admin_op(client: &crate::api::Client, op_id: u64, msg: String) {
+    let _ = client.update(|c| {
+        if let Some(o) = c.ops.iter_mut().find(|o| o.id == op_id) {
+            o.stage = crate::config::AdminOpStage::Failed;
+            o.error = msg.clone();
+        }
+        Ok(())
+    });
+}
+
+fn step_admin_op(
+    client: &crate::api::Client,
+    cfg: &ClusterConfig,
+    op: &crate::config::AdminOp,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::config::{AdminOpKind, AdminOpStage, JobState, NsdDownReason, NsdState};
+    match (op.kind, op.stage) {
+        (AdminOpKind::RemoveDisk, AdminOpStage::Mark) => {
             let module = crate::genl::Module::open()?;
-            module.disk_state(&tess_proto::ctl::DiskState {
-                fs_name: Bytes(f.name.clone().into_bytes()),
-                index: i as u32 + 1,
-                status: tess_proto::ctl::DISK_REPAIR_BEGIN,
-            })?;
-            let id = match client.job(JobCmd::Submit {
-                fs: Bytes(f.name.clone().into_bytes()),
-                kind: tess_proto::ctl::job_kind::REPAIR,
-                arg,
-            })? {
-                crate::proto::Response::JobOk { id } => id,
-                other => return Err(format!("unexpected repair submit reply: {other:?}").into()),
+            let rep = match module.disk_state(&tess_proto::ctl::DiskState {
+                fs_name: Bytes(op.target.clone().into_bytes()),
+                index: op.disk_index,
+                status: tess_format::desc::DiskStatus::Emptying as u8,
+            }) {
+                Ok(r) => r,
+                Err(e) => {
+                    fail_admin_op(client, op.id, format!("mark emptying: {e}"));
+                    return Ok(());
+                }
             };
-            // Wait for the repair job to finish.
-            loop {
-                std::thread::sleep(Duration::from_millis(500));
-                let cur = client.get()?.ok_or("no config")?;
-                let Some(j) = cur.jobs.iter().find(|j| j.id == id) else {
-                    break;
-                };
-                match j.state {
-                    crate::config::JobState::Running | crate::config::JobState::Paused => {}
-                    crate::config::JobState::Done => break,
-                    crate::config::JobState::Failed => {
-                        return Err(format!("repair job {id} failed: {}", j.error).into());
+            let next_stage = if rep.used_blocks > 0 {
+                AdminOpStage::Move
+            } else {
+                AdminOpStage::Remove
+            };
+            client.update(|c| {
+                if let Some(o) = c.ops.iter_mut().find(|o| o.id == op.id)
+                    && o.stage == AdminOpStage::Mark
+                {
+                    o.stage = next_stage;
+                }
+                Ok(())
+            })?;
+        }
+        (AdminOpKind::RemoveDisk, AdminOpStage::Move) => {
+            if op.job_id == 0 {
+                let id = find_or_submit_job(
+                    client,
+                    cfg,
+                    &op.target,
+                    tess_proto::ctl::job_kind::EMPTY_DISK,
+                    op.disk_index,
+                )?;
+                client.update(|c| {
+                    if let Some(o) = c.ops.iter_mut().find(|o| o.id == op.id)
+                        && o.stage == AdminOpStage::Move
+                        && o.job_id == 0
+                    {
+                        o.job_id = id;
                     }
-                    crate::config::JobState::Cancelled => {
-                        return Err(format!("repair job {id} cancelled").into());
+                    Ok(())
+                })?;
+            } else if let Some(j) = cfg.jobs.iter().find(|j| j.id == op.job_id) {
+                match j.state {
+                    JobState::Running | JobState::Paused => {}
+                    JobState::Done => {
+                        client.update(|c| {
+                            if let Some(o) = c.ops.iter_mut().find(|o| o.id == op.id)
+                                && o.stage == AdminOpStage::Move
+                            {
+                                o.stage = AdminOpStage::Remove;
+                                o.job_id = 0;
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    JobState::Failed => {
+                        fail_admin_op(client, op.id, format!("empty-disk job failed: {}", j.error));
+                    }
+                    JobState::Cancelled => {
+                        fail_admin_op(client, op.id, "empty-disk job cancelled".to_string());
                     }
                 }
+            } else {
+                // Job pruned (already done long ago): advance to Remove.
+                client.update(|c| {
+                    if let Some(o) = c.ops.iter_mut().find(|o| o.id == op.id)
+                        && o.stage == AdminOpStage::Move
+                    {
+                        o.stage = AdminOpStage::Remove;
+                        o.job_id = 0;
+                    }
+                    Ok(())
+                })?;
             }
-            let now = client.get()?.ok_or("no config")?;
-            if now
-                .nsds
+        }
+        (AdminOpKind::RemoveDisk, AdminOpStage::Remove) => {
+            let module = crate::genl::Module::open()?;
+            if let Err(e) = module.disk_state(&tess_proto::ctl::DiskState {
+                fs_name: Bytes(op.target.clone().into_bytes()),
+                index: op.disk_index,
+                status: tess_format::desc::DiskStatus::Removed as u8,
+            }) {
+                fail_admin_op(client, op.id, format!("mark removed: {e}"));
+                return Ok(());
+            }
+            client.update(|c| {
+                if let Some(o) = c.ops.iter_mut().find(|o| o.id == op.id)
+                    && o.stage == AdminOpStage::Remove
+                {
+                    o.stage = AdminOpStage::Config;
+                }
+                Ok(())
+            })?;
+        }
+        (AdminOpKind::RemoveDisk, AdminOpStage::Config) => {
+            client.update(|c| {
+                if let Some(f) = c.filesystems.iter_mut().find(|f| f.name == op.target)
+                    && !f.removed.contains(&op.disk_index)
+                {
+                    f.removed.push(op.disk_index);
+                }
+                if let Some(o) = c.ops.iter_mut().find(|o| o.id == op.id) {
+                    o.stage = AdminOpStage::Done;
+                }
+                Ok(())
+            })?;
+            eprintln!(
+                "tesserad: op {}: removed {} (disk {}) from {}",
+                op.id, op.disk, op.disk_index, op.target
+            );
+        }
+        (AdminOpKind::NsdStart, AdminOpStage::Recovering) => {
+            let (_, updated) = client.update(|c| {
+                let d = c
+                    .nsds
+                    .iter_mut()
+                    .find(|d| d.name == op.target)
+                    .ok_or("no such NSD")?;
+                if d.state == NsdState::Down {
+                    d.state = NsdState::Recovering;
+                    d.down_reason = NsdDownReason::None;
+                }
+                let next_view = c.view_epoch() + 1;
+                if let Some(o) = c.ops.iter_mut().find(|o| o.id == op.id)
+                    && o.stage == AdminOpStage::Recovering
+                {
+                    o.stage = AdminOpStage::Repair;
+                    o.fs_cursor = 0;
+                    o.job_id = 0;
+                    o.wait_epoch = next_view;
+                }
+                Ok(())
+            })?;
+            // Fix wait_epoch to the committed view_epoch if it didn't bump (already Recovering).
+            let committed_ve = updated.view_epoch();
+            if updated
+                .ops
                 .iter()
-                .any(|x| x.name == name && x.state == crate::config::NsdState::Recovering)
+                .any(|o| o.id == op.id && o.wait_epoch > committed_ve)
             {
-                let _ = crate::genl::Module::open()?.disk_state(&tess_proto::ctl::DiskState {
-                    fs_name: Bytes(f.name.clone().into_bytes()),
-                    index: i as u32 + 1,
-                    status: tess_proto::ctl::DISK_REPAIR_END,
+                let _ = client.update(|c| {
+                    if let Some(o) = c.ops.iter_mut().find(|o| o.id == op.id) {
+                        o.wait_epoch = committed_ve;
+                    }
+                    Ok(())
                 });
             }
         }
-    }
-
-    // 4. Mark Recovering -> Up.
-    let ((), final_cfg) = client.update(|c| {
-        let d = c
-            .nsds
-            .iter_mut()
-            .find(|d| d.name == name)
-            .ok_or("no such NSD")?;
-        if d.state != crate::config::NsdState::Recovering {
-            return Err("NSD went down during auto-repair".into());
+        (AdminOpKind::NsdStart, AdminOpStage::Repair) => {
+            if let Some(d) = cfg.nsds.iter().find(|d| d.name == op.target)
+                && d.state != NsdState::Recovering
+            {
+                fail_admin_op(
+                    client,
+                    op.id,
+                    format!(
+                        "{} went down while it was repaired: run tess nsd start {} again",
+                        op.target, op.target
+                    ),
+                );
+                return Ok(());
+            }
+            if op.wait_epoch > 0 {
+                let st = crate::genl::Module::open().and_then(|m| m.status())?;
+                if st.epoch < op.wait_epoch {
+                    return Ok(());
+                }
+            }
+            let targets: Vec<(String, u32)> = cfg
+                .filesystems
+                .iter()
+                .flat_map(|f| {
+                    f.disks.iter().enumerate().filter_map(|(i, d)| {
+                        let nsd = d.split(['@', ':']).next().unwrap_or(d);
+                        (nsd == op.target && !f.removed.contains(&(i as u32 + 1)))
+                            .then(|| (f.name.clone(), i as u32 + 1))
+                    })
+                })
+                .collect();
+            let cur = op.fs_cursor as usize;
+            if cur >= targets.len() {
+                client.update(|c| {
+                    if let Some(o) = c.ops.iter_mut().find(|o| o.id == op.id)
+                        && o.stage == AdminOpStage::Repair
+                    {
+                        o.stage = AdminOpStage::Up;
+                        o.job_id = 0;
+                    }
+                    Ok(())
+                })?;
+                return Ok(());
+            }
+            let Some((fs_name, disk_idx)) = targets.get(cur) else {
+                return Ok(());
+            };
+            let full = cfg
+                .nsds
+                .iter()
+                .any(|x| x.name == op.target && x.full_repair);
+            let arg = *disk_idx | if full { tess_proto::ctl::REPAIR_ALL } else { 0 };
+            if op.job_id == 0 {
+                // Brief margin after view_epoch so peers see Recovering before repair starts.
+                std::thread::sleep(Duration::from_millis(1200));
+                crate::genl::Module::open()?.disk_state(&tess_proto::ctl::DiskState {
+                    fs_name: Bytes(fs_name.clone().into_bytes()),
+                    index: *disk_idx,
+                    status: tess_proto::ctl::DISK_REPAIR_BEGIN,
+                })?;
+                let id = find_or_submit_job(
+                    client,
+                    cfg,
+                    fs_name,
+                    tess_proto::ctl::job_kind::REPAIR,
+                    arg,
+                )?;
+                client.update(|c| {
+                    if let Some(o) = c.ops.iter_mut().find(|o| o.id == op.id)
+                        && o.stage == AdminOpStage::Repair
+                        && o.job_id == 0
+                    {
+                        o.job_id = id;
+                    }
+                    Ok(())
+                })?;
+            } else if let Some(j) = cfg.jobs.iter().find(|j| j.id == op.job_id) {
+                match j.state {
+                    JobState::Running | JobState::Paused => {}
+                    JobState::Done => {
+                        let _ = crate::genl::Module::open().and_then(|m| {
+                            m.disk_state(&tess_proto::ctl::DiskState {
+                                fs_name: Bytes(fs_name.clone().into_bytes()),
+                                index: *disk_idx,
+                                status: tess_proto::ctl::DISK_REPAIR_END,
+                            })
+                        });
+                        client.update(|c| {
+                            if let Some(o) = c.ops.iter_mut().find(|o| o.id == op.id)
+                                && o.stage == AdminOpStage::Repair
+                                && o.fs_cursor == op.fs_cursor
+                            {
+                                o.fs_cursor += 1;
+                                o.job_id = 0;
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    JobState::Failed => {
+                        fail_admin_op(client, op.id, format!("repair job failed: {}", j.error));
+                    }
+                    JobState::Cancelled => {
+                        fail_admin_op(client, op.id, "repair job cancelled".to_string());
+                    }
+                }
+            } else {
+                client.update(|c| {
+                    if let Some(o) = c.ops.iter_mut().find(|o| o.id == op.id)
+                        && o.stage == AdminOpStage::Repair
+                    {
+                        o.fs_cursor += 1;
+                        o.job_id = 0;
+                    }
+                    Ok(())
+                })?;
+            }
         }
-        d.state = crate::config::NsdState::Up;
-        d.down_reason = crate::config::NsdDownReason::None;
-        d.full_repair = false;
-        Ok(())
-    })?;
-    eprintln!(
-        "tesserad: auto-nsd-start: {name} is up, view_epoch {}",
-        final_cfg.view_epoch()
-    );
+        (AdminOpKind::NsdStart, AdminOpStage::Up) => {
+            client.update(|c| {
+                let Some(d) = c.nsds.iter_mut().find(|d| d.name == op.target) else {
+                    if let Some(o) = c.ops.iter_mut().find(|o| o.id == op.id) {
+                        o.stage = AdminOpStage::Failed;
+                        o.error = "no such NSD".to_string();
+                    }
+                    return Ok(());
+                };
+                if d.state != NsdState::Recovering && d.state != NsdState::Up {
+                    if let Some(o) = c.ops.iter_mut().find(|o| o.id == op.id) {
+                        o.stage = AdminOpStage::Failed;
+                        o.error = format!(
+                            "{} went down while it was repaired: run tess nsd start {} again",
+                            op.target, op.target
+                        );
+                    }
+                    return Ok(());
+                }
+                d.state = NsdState::Up;
+                d.down_reason = NsdDownReason::None;
+                d.full_repair = false;
+                if let Some(o) = c.ops.iter_mut().find(|o| o.id == op.id) {
+                    o.stage = AdminOpStage::Done;
+                }
+                Ok(())
+            })?;
+            eprintln!("tesserad: op {}: NSD {} is up", op.id, op.target);
+        }
+        _ => {}
+    }
     Ok(())
 }
 
@@ -1225,7 +1489,7 @@ pub fn run(o: Opts) -> io::Result<()> {
         let (w, sock) = (watch.clone(), o.socket.clone());
         std::thread::spawn(move || auto_policy_loop(w, sock));
         let (w, sock) = (watch.clone(), o.socket.clone());
-        std::thread::spawn(move || auto_nsd_start_loop(w, sock));
+        std::thread::spawn(move || admin_op_loop(w, sock));
         let w = watch.clone();
         std::thread::spawn(move || auto_remount_loop(w));
         if o.metrics_port != 0 {

@@ -1164,25 +1164,37 @@ fn run(cli: Cli) -> Res {
             }
         }
         Cmd::Nsd(NsdCmd::Start { name }) => {
-            // Written from now on, read only after the repair.
-            let (_, c) = api.update(|c| {
-                let d = c
-                    .nsds
-                    .iter_mut()
-                    .find(|d| d.name == name)
-                    .ok_or("no such NSD")?;
-                if d.state == NsdState::Up {
-                    return Err("NSD is up".into());
-                }
-                d.state = NsdState::Recovering;
-                d.down_reason = tesserad::config::NsdDownReason::None;
-                Ok(())
-            })?;
-            println!("NSD {name} is recovering, epoch {}", c.cluster.epoch);
-            // Every module must have the new state before the copy starts,
-            // or a writer could skip the disk behind the copy.
-            wait_epoch(&api, &c)?;
-            repair_nsd(&api, &c, &name)?;
+            let cur = api.require()?;
+            if cur.cluster.level >= tesserad::config::VIEW_EPOCH_LEVEL {
+                let (op_id, c) = api.update(|c| Ok(c.op_submit_nsd_start(&name)?))?;
+                println!(
+                    "NSD {name} start submitted (op {op_id}), epoch {}",
+                    c.cluster.epoch
+                );
+                op_wait(&api, op_id)?;
+                let final_c = api.require()?;
+                println!("NSD {name} is up, epoch {}", final_c.cluster.epoch);
+            } else {
+                // Written from now on, read only after the repair.
+                let (_, c) = api.update(|c| {
+                    let d = c
+                        .nsds
+                        .iter_mut()
+                        .find(|d| d.name == name)
+                        .ok_or("no such NSD")?;
+                    if d.state == NsdState::Up {
+                        return Err("NSD is up".into());
+                    }
+                    d.state = NsdState::Recovering;
+                    d.down_reason = tesserad::config::NsdDownReason::None;
+                    Ok(())
+                })?;
+                println!("NSD {name} is recovering, epoch {}", c.cluster.epoch);
+                // Every module must have the new state before the copy starts,
+                // or a writer could skip the disk behind the copy.
+                wait_epoch(&api, &c)?;
+                repair_nsd(&api, &c, &name)?;
+            }
         }
         Cmd::Fs(FsCmd::Create {
             name,
@@ -1756,57 +1768,72 @@ fn run(cli: Cli) -> Res {
         Cmd::Fs(FsCmd::RemoveDisk { name, disk, force }) => {
             use tess_format::desc::DiskStatus;
             let c = api.require()?;
-            let down = c.nsd(&disk).is_ok_and(|d| d.state != NsdState::Up);
-            if down && !force {
-                return Err(format!(
-                    "{disk} is not up: start it (tess nsd start), or remove it with --force to make its blocks again from their other copies (blocks with none are lost)"
-                )
-                .into());
-            }
-            if force && !down {
-                return Err(format!("{disk} is up: --force is for a disk that is down for good (tess nsd stop it first)").into());
-            }
-            let f = c
-                .filesystems
-                .iter()
-                .find(|f| f.name == name)
-                .ok_or("no such file system")?;
-            let index = f
-                .nsds()
-                .iter()
-                .enumerate()
-                .find(|(i, n)| **n == disk.as_str() && !f.is_removed(i + 1))
-                .map(|(i, _)| i as u32 + 1)
-                .ok_or_else(|| format!("{disk} is not a disk of {name}"))?;
-            let m = Module::open()?;
-            let state = |st: DiskStatus| {
-                m.disk_state(&tess_proto::ctl::DiskState {
-                    fs_name: tess_proto::wire::Bytes(name.clone().into_bytes()),
-                    index,
-                    status: st as u8,
-                })
-                .map_err(|e| format!("disk {index}: {e} (is {name} mounted here?)"))
-            };
-            let used = state(DiskStatus::Emptying)?.used_blocks;
-            println!("disk {index} ({disk}) emptying: {used} blocks to move");
-            if used > 0 {
-                let id = job_submit(&api, &name, tess_proto::ctl::job_kind::EMPTY_DISK, index)?;
-                println!("job {id}");
-                job_wait(&api, id)?;
-            }
-            state(DiskStatus::Removed)?;
-            let (_, c) = api.update(|c| {
+            if c.cluster.level >= tesserad::config::VIEW_EPOCH_LEVEL {
+                let (op_id, c) =
+                    api.update(|c| Ok(c.op_submit_remove_disk(&name, &disk, force)?))?;
+                println!(
+                    "removing {disk} from {name} (op {op_id}), epoch {}",
+                    c.cluster.epoch
+                );
+                op_wait(&api, op_id)?;
+                let final_c = api.require()?;
+                println!(
+                    "removed {disk} from {name}, epoch {}",
+                    final_c.cluster.epoch
+                );
+            } else {
+                let down = c.nsd(&disk).is_ok_and(|d| d.state != NsdState::Up);
+                if down && !force {
+                    return Err(format!(
+                        "{disk} is not up: start it (tess nsd start), or remove it with --force to make its blocks again from their other copies (blocks with none are lost)"
+                    )
+                    .into());
+                }
+                if force && !down {
+                    return Err(format!("{disk} is up: --force is for a disk that is down for good (tess nsd stop it first)").into());
+                }
                 let f = c
                     .filesystems
-                    .iter_mut()
+                    .iter()
                     .find(|f| f.name == name)
                     .ok_or("no such file system")?;
-                if !f.removed.contains(&index) {
-                    f.removed.push(index);
+                let index = f
+                    .nsds()
+                    .iter()
+                    .enumerate()
+                    .find(|(i, n)| **n == disk.as_str() && !f.is_removed(i + 1))
+                    .map(|(i, _)| i as u32 + 1)
+                    .ok_or_else(|| format!("{disk} is not a disk of {name}"))?;
+                let m = Module::open()?;
+                let state = |st: DiskStatus| {
+                    m.disk_state(&tess_proto::ctl::DiskState {
+                        fs_name: tess_proto::wire::Bytes(name.clone().into_bytes()),
+                        index,
+                        status: st as u8,
+                    })
+                    .map_err(|e| format!("disk {index}: {e} (is {name} mounted here?)"))
+                };
+                let used = state(DiskStatus::Emptying)?.used_blocks;
+                println!("disk {index} ({disk}) emptying: {used} blocks to move");
+                if used > 0 {
+                    let id = job_submit(&api, &name, tess_proto::ctl::job_kind::EMPTY_DISK, index)?;
+                    println!("job {id}");
+                    job_wait(&api, id)?;
                 }
-                Ok(())
-            })?;
-            println!("removed {disk} from {name}, epoch {}", c.cluster.epoch);
+                state(DiskStatus::Removed)?;
+                let (_, c) = api.update(|c| {
+                    let f = c
+                        .filesystems
+                        .iter_mut()
+                        .find(|f| f.name == name)
+                        .ok_or("no such file system")?;
+                    if !f.removed.contains(&index) {
+                        f.removed.push(index);
+                    }
+                    Ok(())
+                })?;
+                println!("removed {disk} from {name}, epoch {}", c.cluster.epoch);
+            }
         }
         Cmd::Job(JobCmdCli::List) => {
             let c = api.require()?;
@@ -2634,6 +2661,37 @@ fn job_submit(
         return Ok(j.id);
     }
     r
+}
+
+/// Wait for durable administrative operation `id` to complete (§18.3).
+fn op_wait(api: &tesserad::api::Client, id: u64) -> Result<(), Box<dyn std::error::Error>> {
+    use tesserad::config::AdminOpStage;
+    let mut last_stage = None;
+    loop {
+        let c = api.require()?;
+        let Some(op) = c.ops.iter().find(|o| o.id == id) else {
+            return Ok(());
+        };
+        if last_stage != Some(op.stage) {
+            last_stage = Some(op.stage);
+            println!(
+                "op {id}: {:?} ({})",
+                op.stage,
+                if op.job_id != 0 {
+                    format!("job {}", op.job_id)
+                } else {
+                    op.target.clone()
+                }
+            );
+        }
+        match op.stage {
+            AdminOpStage::Done => return Ok(()),
+            AdminOpStage::Failed => {
+                return Err(format!("op {id} failed: {}", op.error).into());
+            }
+            _ => std::thread::sleep(std::time::Duration::from_millis(500)),
+        }
+    }
 }
 
 /// Wait for job `id` to end, printing progress; an error unless done.

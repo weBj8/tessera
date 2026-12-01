@@ -38,9 +38,87 @@ pub struct ClusterConfig {
     /// progress is no configuration change.
     #[serde(default, rename = "job", skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<Job>,
+    /// Durable multi-step administrative operations (§18.3, `remove-disk` and
+    /// `nsd start`), driven by `tesserad` through idempotent stages so killing
+    /// the CLI or coordinator mid-way converges cleanly.
+    #[serde(default, rename = "op", skip_serializing_if = "Vec::is_empty")]
+    pub ops: Vec<AdminOp>,
     /// The S3 gateway (§18a): nodes, settings, accounts and buckets.
     #[serde(default, skip_serializing_if = "crate::s3::S3Config::is_unset")]
     pub s3: crate::s3::S3Config,
+}
+
+/// Kind of durable multi-step administrative operation (§18.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdminOpKind {
+    RemoveDisk,
+    NsdStart,
+}
+
+/// Stage of an [`AdminOp`] (§18.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdminOpStage {
+    /// `RemoveDisk`: mark disk `Emptying` in on-disk disk table.
+    Mark,
+    /// `RemoveDisk`: run `EMPTY_DISK` job to move blocks off the disk.
+    Move,
+    /// `RemoveDisk`: mark disk `Removed` in on-disk disk table.
+    Remove,
+    /// `RemoveDisk`: record disk index in `FsConfig::removed`.
+    Config,
+    /// `NsdStart`: transition NSD to `Recovering` and wait for `view_epoch`.
+    Recovering,
+    /// `NsdStart`: run `DISK_REPAIR_BEGIN` → `REPAIR` job → `DISK_REPAIR_END`.
+    Repair,
+    /// `NsdStart`: transition NSD from `Recovering` to `Up`.
+    Up,
+    /// Completed cleanly.
+    Done,
+    /// Terminated with an error.
+    Failed,
+}
+
+impl AdminOpStage {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Done | Self::Failed)
+    }
+}
+
+/// Maximum finished/failed [`AdminOp`] records retained in configuration.
+const OPS_KEPT: usize = 32;
+
+/// A resumable multi-step administrative operation stored in Raft config (§18.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminOp {
+    pub id: u64,
+    pub kind: AdminOpKind,
+    /// File system name (`RemoveDisk`) or NSD name (`NsdStart`).
+    pub target: String,
+    /// NSD name for `RemoveDisk`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub disk: String,
+    /// 1-based disk index in the file system for `RemoveDisk`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub disk_index: u32,
+    /// `--force` flag for `RemoveDisk`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub force: bool,
+    pub stage: AdminOpStage,
+    /// Active job id during `Move` or `Repair` (0 if not yet submitted).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub job_id: u64,
+    /// Index into affected file systems during `NsdStart::Repair`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fs_cursor: u32,
+    /// View epoch to wait for before starting `NsdStart::Repair`.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub wait_epoch: u64,
+    /// Failure description when `stage == Failed`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
 }
 
 /// A parallel admin job (§18.2, C.8): a whole file system's inodes in
@@ -902,6 +980,7 @@ impl ClusterConfig {
             filesystems: Vec::new(),
             params: Params::default(),
             jobs: Vec::new(),
+            ops: Vec::new(),
             s3: crate::s3::S3Config::default(),
         }
     }
@@ -1841,6 +1920,119 @@ impl ClusterConfig {
                     .map(|n| n.id)
                     .min()
             })
+    }
+
+    /// Coordinator node responsible for advancing durable [`AdminOp`] `op` (§18.3).
+    pub fn op_coordinator(&self, op: &AdminOp) -> Option<u32> {
+        match op.kind {
+            AdminOpKind::RemoveDisk => self
+                .nodes
+                .iter()
+                .filter(|n| !n.down && n.mounted.iter().any(|m| m == &op.target))
+                .map(|n| n.id)
+                .min(),
+            AdminOpKind::NsdStart => self.auto_nsd_coordinator(&op.target),
+        }
+    }
+
+    fn prune_ops(&mut self) {
+        while self.ops.len() > OPS_KEPT {
+            match self.ops.iter().position(|o| o.stage.is_terminal()) {
+                Some(i) => {
+                    self.ops.remove(i);
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// Submit a durable `remove-disk` operation record (§18.3). Returns its id
+    /// (or the existing active op's id if an identical removal is already running).
+    pub fn op_submit_remove_disk(
+        &mut self,
+        fs: &str,
+        disk: &str,
+        force: bool,
+    ) -> Result<u64, ConfigError> {
+        let down = self.nsd(disk).is_ok_and(|d| d.state != NsdState::Up);
+        if down && !force {
+            return Err(invalid(format!(
+                "{disk} is not up: start it (tess nsd start), or remove it with --force to make its blocks again from their other copies (blocks with none are lost)"
+            )));
+        }
+        if force && !down {
+            return Err(invalid(format!(
+                "{disk} is up: --force is for a disk that is down for good (tess nsd stop it first)"
+            )));
+        }
+        let f = self
+            .filesystems
+            .iter()
+            .find(|f| f.name == fs)
+            .ok_or_else(|| invalid(format!("no file system {fs}")))?;
+        let index = f
+            .nsds()
+            .iter()
+            .enumerate()
+            .find(|(i, n)| **n == disk && !f.is_removed(i + 1))
+            .map(|(i, _)| i as u32 + 1)
+            .ok_or_else(|| invalid(format!("{disk} is not a disk of {fs}")))?;
+        if let Some(existing) = self.ops.iter().find(|o| {
+            !o.stage.is_terminal()
+                && o.kind == AdminOpKind::RemoveDisk
+                && o.target == fs
+                && o.disk_index == index
+        }) {
+            return Ok(existing.id);
+        }
+        let id = self.ops.iter().map(|o| o.id).max().unwrap_or(0) + 1;
+        self.ops.push(AdminOp {
+            id,
+            kind: AdminOpKind::RemoveDisk,
+            target: fs.to_owned(),
+            disk: disk.to_owned(),
+            disk_index: index,
+            force,
+            stage: AdminOpStage::Mark,
+            job_id: 0,
+            fs_cursor: 0,
+            wait_epoch: 0,
+            error: String::new(),
+        });
+        self.prune_ops();
+        Ok(id)
+    }
+
+    /// Submit a durable `nsd start` operation record (§18.3). Returns its id
+    /// (or the existing active op's id if one is already running for `nsd`).
+    pub fn op_submit_nsd_start(&mut self, nsd: &str) -> Result<u64, ConfigError> {
+        let d = self.nsd(nsd)?;
+        if d.state == NsdState::Up {
+            return Err(invalid("NSD is up"));
+        }
+        if let Some(existing) = self
+            .ops
+            .iter()
+            .find(|o| !o.stage.is_terminal() && o.kind == AdminOpKind::NsdStart && o.target == nsd)
+        {
+            return Ok(existing.id);
+        }
+        let id = self.ops.iter().map(|o| o.id).max().unwrap_or(0) + 1;
+        self.ops.push(AdminOp {
+            id,
+            kind: AdminOpKind::NsdStart,
+            target: nsd.to_owned(),
+            disk: String::new(),
+            disk_index: 0,
+            force: false,
+            stage: AdminOpStage::Recovering,
+            job_id: 0,
+            fs_cursor: 0,
+            wait_epoch: 0,
+            error: String::new(),
+        });
+        self.prune_ops();
+        Ok(id)
     }
 
     /// Give node `node` a log slot of file system `fs` (§14.1): the one it
@@ -3034,5 +3226,66 @@ mod tests {
         let d3 = c.nsd("d3").unwrap();
         assert_eq!(d3.state, NsdState::Down);
         assert_eq!(d3.down_reason, NsdDownReason::NodeFail);
+    }
+
+    #[test]
+    fn durable_admin_ops_round_trip_and_failover_coordinator() {
+        let mut c = ClusterConfig::new("c", [1; 16]);
+        for i in 1..=3u32 {
+            c.add_node(
+                Some(i),
+                &format!("n{i}"),
+                format!("10.0.0.{i}:1191").parse().unwrap(),
+                true,
+            )
+            .unwrap();
+            c.add_nsd(NsdConfig {
+                name: format!("d{i}"),
+                id: format!("{i:032x}"),
+                server: format!("n{i}"),
+                device: format!("/dev/vd{i}"),
+                fg: i,
+                state: NsdState::Up,
+                down_reason: NsdDownReason::None,
+                full_repair: false,
+            })
+            .unwrap();
+            c.nodes[(i - 1) as usize].mounted = vec!["fs0".to_string()];
+        }
+        c.add_fs(FsConfig {
+            name: "fs0".into(),
+            id: format!("{:032x}", 10),
+            log_slots: 4,
+            token_server: "n1".into(),
+            disks: vec!["d1".into(), "d2".into(), "d3".into()],
+            data_copies: 2,
+            max_copies: 3,
+            meta_copies: 2,
+            max_meta_copies: 3,
+            ..FsConfig::default()
+        })
+        .unwrap();
+
+        // Submit remove-disk op; resubmitting returns same op id idempotently.
+        let id1 = c.op_submit_remove_disk("fs0", "d3", false).unwrap();
+        assert_eq!(c.op_submit_remove_disk("fs0", "d3", false).unwrap(), id1);
+        assert_eq!(c.ops[0].stage, AdminOpStage::Mark);
+        assert_eq!(c.op_coordinator(&c.ops[0]), Some(1));
+
+        // Round-trip through TOML preserves AdminOp state cleanly.
+        let toml = c.to_toml().unwrap();
+        let c2 = ClusterConfig::parse(&toml).unwrap();
+        assert_eq!(c2.ops, c.ops);
+
+        // If coordinator node 1 goes down mid-op, node 2 takes over automatically!
+        c.mark_down(1);
+        assert_eq!(c.op_coordinator(&c.ops[0]), Some(2));
+
+        // NsdStart op on downed d1 is submitted and deduplicated cleanly.
+        let id2 = c.op_submit_nsd_start("d1").unwrap();
+        assert_eq!(c.op_submit_nsd_start("d1").unwrap(), id2);
+        let op2 = c.ops.iter().find(|o| o.id == id2).unwrap();
+        assert_eq!(op2.stage, AdminOpStage::Recovering);
+        assert_eq!(c.op_coordinator(op2), Some(2));
     }
 }
