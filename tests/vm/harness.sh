@@ -2867,6 +2867,38 @@ s3_step() {
 }
 S3ENV=
 
+debug_check() {
+	local v bad=0
+	for v in "${VMS[@]}"; do
+		if vm "$v" "dmesg | grep -E 'possible recursive locking|possible circular locking|inconsistent lock state|INFO: lockdep|BUG: KASAN|BUG: KCSAN|BUG: sleeping function called from invalid context|Voluntary context switch within RCU|suspicious RCU usage'"; then
+			log "FAIL: debug kernel diagnostic detected on $v"
+			bad=1
+		fi
+	done
+	return "$bad"
+}
+
+debug_verify() {
+	local v opt missing=0
+	for v in "${VMS[@]}"; do
+		for opt in CONFIG_PROVE_LOCKING CONFIG_KASAN CONFIG_KCSAN CONFIG_DEBUG_ATOMIC_SLEEP; do
+			if ! vm "$v" "(zcat /proc/config.gz 2>/dev/null || cat /boot/config-\$(uname -r) 2>/dev/null) | grep -q '^${opt}=y'"; then
+				log "NOTE: $v kernel missing ${opt}=y"
+				missing=1
+			fi
+		done
+	done
+	if [ "$missing" -ne 0 ] && [ "${TESS_DEBUG_STRICT:-0}" = 1 ]; then
+		log "FAIL: TESS_DEBUG_STRICT=1 requires PROVE_LOCKING/KASAN/KCSAN/DEBUG_ATOMIC_SLEEP on all VMs"
+		return 1
+	fi
+	for step in cluster stress chaos; do
+		"$0" "$step" || { log "FAIL: debug_verify step $step"; return 1; }
+		debug_check || return 1
+	done
+	log "PASS: debug_verify (cluster, stress, chaos: 0 lockdep/KASAN/KCSAN/atomic-sleep diagnostics)"
+}
+
 mkdir -p "$LOGS"
 case ${1:-all} in
 deploy) deploy ;;
@@ -2874,6 +2906,8 @@ evidence) evidence "${2:-}" ;;
 package) package_step ;;
 restart) restart_vms ;;
 kbuild) kbuild ;;
+debug_check) debug_check ;;
+debug_verify) debug_verify ;;
 up) up ;;
 check) check ;;
 check_header) check_header ;;

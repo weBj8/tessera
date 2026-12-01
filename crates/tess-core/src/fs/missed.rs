@@ -538,7 +538,10 @@ impl<L: crate::sync::LockBackend> Fs<L> {
         let log_bytes = self.jnl.as_ref().map(|j| j.bytes());
         let cached_block = self.miss.dedup_block;
         let loaded = self.miss.dedup_loaded;
-        let ring = self.miss.dedup_ring.clone();
+        let mut ring = VecDeque::with_capacity(self.miss.dedup_ring.len() + 1);
+        for e in &self.miss.dedup_ring {
+            ring.push_back(*e);
+        }
         let index = self.miss.dedup_index.clone();
 
         let (blk, exp, new_ring, new_index) = self.run(|c| {

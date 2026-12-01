@@ -198,6 +198,7 @@ from the host's disks first, which an SSD does not.
 | Step | What it does |
 | --- | --- |
 | `deploy` | Builds `tess`, `tesserad`, `tess-tools` and `tessera.ko` on the first VM from the working tree (not git), installs on every VM |
+| `debug_verify` | Checks active VM kernels for `CONFIG_PROVE_LOCKING`, `CONFIG_KASAN`, `CONFIG_KCSAN`, and `CONFIG_DEBUG_ATOMIC_SLEEP`, runs `cluster`, `stress`, and `chaos`, and fails on any lockdep/KASAN/KCSAN/atomic-sleep `dmesg` report |
 | `package` | Release packaging instead of a deploy: `dist/package.sh` (committed files at HEAD), `makepkg` on the first VM, `pacman -U` on every VM; checks DKMS built the module for the running kernel and the installed version |
 | `kbuild` | Only builds the module, in a separate directory (compile check) |
 | `up`, `check` | Fresh cluster: cluster key, quorum nodes, Raft voters, full mesh |

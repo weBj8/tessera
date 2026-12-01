@@ -593,7 +593,7 @@ On `TokRevoke` a holder:
 4. Drops what the new mode does not let it keep: cached metadata units read under the key; for `Range`, the file's page cache (unmapping mmaps).
 5. Replies with the mode it keeps.
 
-Revokes run on their own workqueue so they are never stuck behind application I/O. Revokes of one key (several requesters asking at once) are handled one after the other, each starting from the mode the one before left: handled at once, all would start from the same mode, and one keeping `RO` that ends after one giving the key up would have the cache trust `RO` with nothing held, missing the next writer's changes. A pinned `Flock` or `Open` token is kept: the reply says so and the requester gets `Busy`.
+Revokes run on their own workqueue so they are never stuck behind application I/O. Revokes of one key (several requesters asking at once) are handled one after the other, each starting from the mode the one before left: handled at once, all would start from the same mode, and one keeping `RO` that ends after one giving the key up would have the cache trust `RO` with nothing held, missing the next writer's changes. A pinned `Flock` or `Open` token is kept: the reply says so and the requester gets `Busy`. Metadata revoke orchestration (missed-copy drain, in-flight commit wait, fast per-key checkpoint vs. unlocked commit vs. full revoke sync, allocation-region reporting, read draining, end-revoke retry fallback, and cache invalidation flags) runs as a pure state machine (`MetaRevokeSm`) in `tess-core`, leaving the kernel C glue (`kernel/vfs/tok.c`) to execute only sleep/wake and I/O actions.
 
 ### 9.5 Pins, order and batching
 
@@ -1515,6 +1515,7 @@ There is no simulator for the kernel side. `tests/vm/harness.sh` drives three in
 | `upgrade` | rolling restart of every node under load |
 | `s3` | three S3 nodes over one file system: every operation through boto3, objects written through one node read and listed through the others, multipart parts through different nodes, objects and files read both ways (S3 and POSIX), permissions of two accounts, presigned URLs and chunked uploads with checksums, an S3 node killed during uploads |
 | `chaos` | rounds of power cuts, partitions, daemon kills and VM pauses under load; every fsync-confirmed file checked after each round and after a clean remount; fsck |
+| `debug_verify` | verifies debug kernel options (`PROVE_LOCKING`, `KASAN`, `KCSAN`, `DEBUG_ATOMIC_SLEEP`), runs `cluster`, `stress`, and `chaos`, and fails on any lockdep, KASAN, KCSAN, or atomic-sleep diagnostic in `dmesg` |
 | `pjdfstest` | the pjdfstest POSIX compliance suite (238 test files, ~8 800 assertions) |
 | `xfstests` | the `generic` quick group |
 

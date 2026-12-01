@@ -1159,6 +1159,359 @@ pub unsafe extern "C" fn tess_timing_policy(out: *mut tess_timing_policy) {
     }
 }
 
+/// Metadata revoke state machine steps returned by `tess_revoke_sm_next` (§9.4, C3).
+pub const TESS_REV_DRAIN_MISSED: u32 = 1;
+pub const TESS_REV_BEGIN: u32 = 2;
+pub const TESS_REV_WAIT_COMMIT: u32 = 3;
+pub const TESS_REV_CHECKPOINT_KEY: u32 = 4;
+pub const TESS_REV_COMMIT_UNLOCKED: u32 = 5;
+pub const TESS_REV_SYNC_CHECKPOINT: u32 = 6;
+pub const TESS_REV_REPORT_ALLOC: u32 = 7;
+pub const TESS_REV_WAIT_READS: u32 = 8;
+pub const TESS_REV_END_REVOKE: u32 = 9;
+pub const TESS_REV_RETRY_WAIT_COMMIT: u32 = 10;
+pub const TESS_REV_RETRY_FORCE_SYNC: u32 = 11;
+pub const TESS_REV_FINISH: u32 = 12;
+
+/// Opaque POD mirror of `tess_core::tok::MetaRevokeSm` for stack allocation in C.
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(non_camel_case_types)]
+pub struct tess_meta_revoke_sm {
+    pub stage: u8,
+    pub is_barrier: u8,
+    pub is_alloc: u8,
+    pub is_inorec: u8,
+    pub is_inoobj: u8,
+    pub want_mode: u8,
+    pub held: u8,
+    pub keep: u8,
+    pub need_commit: u8,
+    pub _pad: [u8; 3],
+    pub err: i32,
+}
+
+/// Observations fed by C into `tess_revoke_sm_next`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(non_camel_case_types)]
+pub struct tess_meta_revoke_input {
+    pub held: u32,
+    pub expelled: u8,
+    pub withdrawn: u8,
+    pub has_missed: u8,
+    pub needs_commit: u8,
+    pub committing_other: u8,
+    pub checkpoint_done: u8,
+    pub alloc_dirty: u8,
+    pub _pad: u8,
+    pub last_err: i32,
+}
+
+/// Action returned by `tess_revoke_sm_next`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(non_camel_case_types)]
+pub struct tess_meta_revoke_action {
+    pub step: u32,
+    pub keep: u32,
+    pub err: i32,
+    pub bump_meta_gen: u8,
+    pub bump_rec_gen: u8,
+    pub bump_obj_gen: u8,
+    pub forget_dir: u8,
+    pub forget_acls: u8,
+    pub _pad: [u8; 3],
+}
+
+fn mode_from_u32(m: u32) -> Mode {
+    match m {
+        1 => Mode::Ro,
+        2 => Mode::Xw,
+        _ => Mode::Nl,
+    }
+}
+
+fn stage_to_u8(s: tess_core::tok::MetaRevokeStage) -> u8 {
+    use tess_core::tok::MetaRevokeStage::*;
+    match s {
+        Start => 0,
+        AfterDrainMissed => 1,
+        AfterBegin => 2,
+        AfterWaitCommit => 3,
+        AfterFastCheckpoint => 4,
+        AfterCommitUnlocked => 5,
+        AfterUnlockedCheckpoint => 6,
+        AfterFullSync => 7,
+        AfterReportAlloc => 8,
+        AfterWaitReads => 9,
+        AfterEndRevoke => 10,
+        AfterRetryWaitCommit => 11,
+        AfterRetryForceSync => 12,
+        Done => 13,
+    }
+}
+
+fn stage_from_u8(v: u8) -> tess_core::tok::MetaRevokeStage {
+    use tess_core::tok::MetaRevokeStage::*;
+    match v {
+        0 => Start,
+        1 => AfterDrainMissed,
+        2 => AfterBegin,
+        3 => AfterWaitCommit,
+        4 => AfterFastCheckpoint,
+        5 => AfterCommitUnlocked,
+        6 => AfterUnlockedCheckpoint,
+        7 => AfterFullSync,
+        8 => AfterReportAlloc,
+        9 => AfterWaitReads,
+        10 => AfterEndRevoke,
+        11 => AfterRetryWaitCommit,
+        12 => AfterRetryForceSync,
+        _ => Done,
+    }
+}
+
+/// Initialize a metadata revoke state machine (`tess_core::tok::MetaRevokeSm`).
+///
+/// # Safety
+/// `sm` must point to writable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_revoke_sm_init(
+    sm: *mut tess_meta_revoke_sm,
+    key_type: u32,
+    want_mode: u32,
+) {
+    if sm.is_null() {
+        return;
+    }
+    let s = tess_core::tok::MetaRevokeSm::new(
+        key_type == TESS_KEY_META,
+        key_type == TESS_KEY_ALLOC || key_type == TESS_KEY_INOALLOC,
+        key_type == TESS_KEY_INOREC,
+        key_type == TESS_KEY_INOOBJ,
+        mode_from_u32(want_mode),
+    );
+    // SAFETY: caller contract.
+    unsafe {
+        sm.write(tess_meta_revoke_sm {
+            stage: stage_to_u8(s.stage),
+            is_barrier: u8::from(s.is_barrier),
+            is_alloc: u8::from(s.is_alloc),
+            is_inorec: u8::from(s.is_inorec),
+            is_inoobj: u8::from(s.is_inoobj),
+            want_mode: s.want_mode as u8,
+            held: s.held as u8,
+            keep: s.keep as u8,
+            need_commit: u8::from(s.need_commit),
+            _pad: [0; 3],
+            err: s.err,
+        });
+    }
+}
+
+/// Advance the metadata revoke state machine by one step (§9.4, C3).
+///
+/// # Safety
+/// `sm`, `inp`, and `out` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_revoke_sm_next(
+    sm: *mut tess_meta_revoke_sm,
+    inp: *const tess_meta_revoke_input,
+    out: *mut tess_meta_revoke_action,
+) {
+    if sm.is_null() || inp.is_null() || out.is_null() {
+        return;
+    }
+    // SAFETY: caller contract.
+    let raw = unsafe { *sm };
+    // SAFETY: caller contract.
+    let ri = unsafe { *inp };
+    let mut core_sm = tess_core::tok::MetaRevokeSm {
+        stage: stage_from_u8(raw.stage),
+        is_barrier: raw.is_barrier != 0,
+        is_alloc: raw.is_alloc != 0,
+        is_inorec: raw.is_inorec != 0,
+        is_inoobj: raw.is_inoobj != 0,
+        want_mode: mode_from_u32(u32::from(raw.want_mode)),
+        held: mode_from_u32(u32::from(raw.held)),
+        keep: mode_from_u32(u32::from(raw.keep)),
+        err: raw.err,
+        need_commit: raw.need_commit != 0,
+    };
+    let step = core_sm.next(tess_core::tok::MetaRevokeInput {
+        held: mode_from_u32(ri.held),
+        expelled: ri.expelled != 0,
+        withdrawn: ri.withdrawn != 0,
+        has_missed: ri.has_missed != 0,
+        needs_commit: ri.needs_commit != 0,
+        committing_other: ri.committing_other != 0,
+        checkpoint_done: ri.checkpoint_done != 0,
+        alloc_dirty: ri.alloc_dirty != 0,
+        last_err: ri.last_err,
+    });
+    // SAFETY: caller contract.
+    unsafe {
+        sm.write(tess_meta_revoke_sm {
+            stage: stage_to_u8(core_sm.stage),
+            is_barrier: u8::from(core_sm.is_barrier),
+            is_alloc: u8::from(core_sm.is_alloc),
+            is_inorec: u8::from(core_sm.is_inorec),
+            is_inoobj: u8::from(core_sm.is_inoobj),
+            want_mode: core_sm.want_mode as u8,
+            held: core_sm.held as u8,
+            keep: core_sm.keep as u8,
+            need_commit: u8::from(core_sm.need_commit),
+            _pad: [0; 3],
+            err: core_sm.err,
+        });
+    }
+    use tess_core::tok::MetaRevokeStep::*;
+    let act = match step {
+        DrainMissed => tess_meta_revoke_action {
+            step: TESS_REV_DRAIN_MISSED,
+            keep: core_sm.keep as u32,
+            err: core_sm.err,
+            bump_meta_gen: 0,
+            bump_rec_gen: 0,
+            bump_obj_gen: 0,
+            forget_dir: 0,
+            forget_acls: 0,
+            _pad: [0; 3],
+        },
+        BeginRevoke => tess_meta_revoke_action {
+            step: TESS_REV_BEGIN,
+            keep: core_sm.keep as u32,
+            err: core_sm.err,
+            bump_meta_gen: 0,
+            bump_rec_gen: 0,
+            bump_obj_gen: 0,
+            forget_dir: 0,
+            forget_acls: 0,
+            _pad: [0; 3],
+        },
+        WaitInflightCommit => tess_meta_revoke_action {
+            step: TESS_REV_WAIT_COMMIT,
+            keep: core_sm.keep as u32,
+            err: core_sm.err,
+            bump_meta_gen: 0,
+            bump_rec_gen: 0,
+            bump_obj_gen: 0,
+            forget_dir: 0,
+            forget_acls: 0,
+            _pad: [0; 3],
+        },
+        CheckpointKey => tess_meta_revoke_action {
+            step: TESS_REV_CHECKPOINT_KEY,
+            keep: core_sm.keep as u32,
+            err: core_sm.err,
+            bump_meta_gen: 0,
+            bump_rec_gen: 0,
+            bump_obj_gen: 0,
+            forget_dir: 0,
+            forget_acls: 0,
+            _pad: [0; 3],
+        },
+        CommitUnlocked => tess_meta_revoke_action {
+            step: TESS_REV_COMMIT_UNLOCKED,
+            keep: core_sm.keep as u32,
+            err: core_sm.err,
+            bump_meta_gen: 0,
+            bump_rec_gen: 0,
+            bump_obj_gen: 0,
+            forget_dir: 0,
+            forget_acls: 0,
+            _pad: [0; 3],
+        },
+        SyncAndCheckpoint => tess_meta_revoke_action {
+            step: TESS_REV_SYNC_CHECKPOINT,
+            keep: core_sm.keep as u32,
+            err: core_sm.err,
+            bump_meta_gen: 0,
+            bump_rec_gen: 0,
+            bump_obj_gen: 0,
+            forget_dir: 0,
+            forget_acls: 0,
+            _pad: [0; 3],
+        },
+        ReportAlloc => tess_meta_revoke_action {
+            step: TESS_REV_REPORT_ALLOC,
+            keep: core_sm.keep as u32,
+            err: core_sm.err,
+            bump_meta_gen: 0,
+            bump_rec_gen: 0,
+            bump_obj_gen: 0,
+            forget_dir: 0,
+            forget_acls: 0,
+            _pad: [0; 3],
+        },
+        WaitReads => tess_meta_revoke_action {
+            step: TESS_REV_WAIT_READS,
+            keep: core_sm.keep as u32,
+            err: core_sm.err,
+            bump_meta_gen: 0,
+            bump_rec_gen: 0,
+            bump_obj_gen: 0,
+            forget_dir: 0,
+            forget_acls: 0,
+            _pad: [0; 3],
+        },
+        EndRevoke => tess_meta_revoke_action {
+            step: TESS_REV_END_REVOKE,
+            keep: core_sm.keep as u32,
+            err: core_sm.err,
+            bump_meta_gen: 0,
+            bump_rec_gen: 0,
+            bump_obj_gen: 0,
+            forget_dir: 0,
+            forget_acls: 0,
+            _pad: [0; 3],
+        },
+        RetryWaitCommit => tess_meta_revoke_action {
+            step: TESS_REV_RETRY_WAIT_COMMIT,
+            keep: core_sm.keep as u32,
+            err: core_sm.err,
+            bump_meta_gen: 0,
+            bump_rec_gen: 0,
+            bump_obj_gen: 0,
+            forget_dir: 0,
+            forget_acls: 0,
+            _pad: [0; 3],
+        },
+        RetryForceSyncAndEnd => tess_meta_revoke_action {
+            step: TESS_REV_RETRY_FORCE_SYNC,
+            keep: core_sm.keep as u32,
+            err: core_sm.err,
+            bump_meta_gen: 0,
+            bump_rec_gen: 0,
+            bump_obj_gen: 0,
+            forget_dir: 0,
+            forget_acls: 0,
+            _pad: [0; 3],
+        },
+        Finish {
+            keep,
+            bump_meta_gen,
+            bump_rec_gen,
+            bump_obj_gen,
+            forget_dir,
+            forget_acls,
+        } => tess_meta_revoke_action {
+            step: TESS_REV_FINISH,
+            keep: keep as u32,
+            err: core_sm.err,
+            bump_meta_gen: u8::from(bump_meta_gen),
+            bump_rec_gen: u8::from(bump_rec_gen),
+            bump_obj_gen: u8::from(bump_obj_gen),
+            forget_dir: u8::from(forget_dir),
+            forget_acls: u8::from(forget_acls),
+            _pad: [0; 3],
+        },
+    };
+    // SAFETY: caller contract.
+    unsafe { out.write(act) };
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

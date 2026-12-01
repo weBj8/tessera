@@ -213,6 +213,33 @@
 #define TESS_ESHIP -66
 
 /**
+ * Metadata revoke state machine steps returned by `tess_revoke_sm_next` (§9.4, C3).
+ */
+#define TESS_REV_DRAIN_MISSED 1
+
+#define TESS_REV_BEGIN 2
+
+#define TESS_REV_WAIT_COMMIT 3
+
+#define TESS_REV_CHECKPOINT_KEY 4
+
+#define TESS_REV_COMMIT_UNLOCKED 5
+
+#define TESS_REV_SYNC_CHECKPOINT 6
+
+#define TESS_REV_REPORT_ALLOC 7
+
+#define TESS_REV_WAIT_READS 8
+
+#define TESS_REV_END_REVOKE 9
+
+#define TESS_REV_RETRY_WAIT_COMMIT 10
+
+#define TESS_REV_RETRY_FORCE_SYNC 11
+
+#define TESS_REV_FINISH 12
+
+/**
  * Longest name in a `tess_dirop`.
  */
 #define TESS_DIR_NAME_MAX 255
@@ -823,6 +850,54 @@ struct tess_timing_policy {
   uint32_t retry_step_ms;
   uint32_t call_backoff_ms;
   uint32_t plock_retry_ms;
+};
+
+/**
+ * Opaque POD mirror of `tess_core::tok::MetaRevokeSm` for stack allocation in C.
+ */
+struct tess_meta_revoke_sm {
+  uint8_t stage;
+  uint8_t is_barrier;
+  uint8_t is_alloc;
+  uint8_t is_inorec;
+  uint8_t is_inoobj;
+  uint8_t want_mode;
+  uint8_t held;
+  uint8_t keep;
+  uint8_t need_commit;
+  uint8_t _pad[3];
+  int32_t err;
+};
+
+/**
+ * Observations fed by C into `tess_revoke_sm_next`.
+ */
+struct tess_meta_revoke_input {
+  uint32_t held;
+  uint8_t expelled;
+  uint8_t withdrawn;
+  uint8_t has_missed;
+  uint8_t needs_commit;
+  uint8_t committing_other;
+  uint8_t checkpoint_done;
+  uint8_t alloc_dirty;
+  uint8_t _pad;
+  int32_t last_err;
+};
+
+/**
+ * Action returned by `tess_revoke_sm_next`.
+ */
+struct tess_meta_revoke_action {
+  uint32_t step;
+  uint32_t keep;
+  int32_t err;
+  uint8_t bump_meta_gen;
+  uint8_t bump_rec_gen;
+  uint8_t bump_obj_gen;
+  uint8_t forget_dir;
+  uint8_t forget_acls;
+  uint8_t _pad[3];
 };
 
 struct tess_ts {
@@ -1487,6 +1562,24 @@ uint8_t *tess_node_take_held(struct tess_node *n, size_t *cap);
  * `out` must be a valid writable pointer to `tess_timing_policy`.
  */
 void tess_timing_policy(struct tess_timing_policy *out);
+
+/**
+ * Initialize a metadata revoke state machine (`tess_core::tok::MetaRevokeSm`).
+ *
+ * # Safety
+ * `sm` must point to writable memory.
+ */
+void tess_revoke_sm_init(struct tess_meta_revoke_sm *sm, uint32_t key_type, uint32_t want_mode);
+
+/**
+ * Advance the metadata revoke state machine by one step (§9.4, C3).
+ *
+ * # Safety
+ * `sm`, `inp`, and `out` must be valid pointers.
+ */
+void tess_revoke_sm_next(struct tess_meta_revoke_sm *sm,
+                         const struct tess_meta_revoke_input *inp,
+                         struct tess_meta_revoke_action *out);
 
 /**
  * Current `(node_id, incarnation)` of `n` (0, 0 before join), for tagging

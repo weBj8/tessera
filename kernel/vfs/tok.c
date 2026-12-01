@@ -1471,161 +1471,148 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 	atomic64_inc(&s->cnt.tok_revokes);
 
 	if (tess_key_is_meta(q->key_type)) {
-		/*
-		 * Before revoking the cluster barrier, drain queued missed-copy
-		 * marks on the non-revoking commit worker while the barrier is
-		 * still held in RO. Revoke commits below skip mark_missed() so
-		 * revoking one metadata token never acquires unrelated metadata
-		 * tokens (e.g., INODE_FILE / InodeObj while revoking AllocRegion).
-		 */
-		if (q->key_type == TESS_KEY_META && !READ_ONCE(s->expelled)) {
-			bool drain;
+		struct tess_meta_revoke_sm sm;
+		struct tess_meta_revoke_input inp = {};
+		struct tess_meta_revoke_action act = {};
+		bool locked = false;
 
+		tess_revoke_sm_init(&sm, q->key_type, q->mode);
+		if (q->key_type == TESS_KEY_META && !READ_ONCE(s->expelled)) {
 			tess_lock(s);
-			drain = tess_fs_has_missed(s->fs) &&
+			inp.has_missed = tess_fs_has_missed(s->fs) &&
 				tess_tok_mode_key(s, TESS_KEY_META, 0) !=
 					TESS_MODE_NL;
 			tess_unlock(s);
-			if (drain) {
+		}
+		for (;;) {
+			inp.expelled = READ_ONCE(s->expelled) ? 1 : 0;
+			inp.withdrawn = READ_ONCE(s->withdrawn) ? 1 : 0;
+			inp.committing_other = (READ_ONCE(s->committing) &&
+						s->commit_starter != current) ? 1 : 0;
+			if (locked) {
+				inp.needs_commit = tess_fs_revoke_needs_commit(
+					s->fs, q->key_type, q->key_ino) ? 1 : 0;
+				inp.alloc_dirty =
+					(q->key_type == TESS_KEY_ALLOC ||
+					 q->key_type == TESS_KEY_INOALLOC) &&
+					tess_fs_alloc_region_dirty(
+						s->fs, q->key_type, q->key_ino)
+					? 1 : 0;
+			}
+			tess_revoke_sm_next(&sm, &inp, &act);
+			inp.last_err = 0;
+			inp.checkpoint_done = 0;
+
+			switch (act.step) {
+			case TESS_REV_DRAIN_MISSED:
 				tess_revoke_at(q, "draining missed-copy marks");
 				queue_work(tm.wq, &s->commit_work);
 				flush_work(&s->commit_work);
-			}
-		}
-		tess_revoke_at(q, "waiting for the mount lock or the token's users");
-		held = begin_revoke_meta(s, q);
-		keep = kept_mode(held, q->mode);
+				break;
+			case TESS_REV_BEGIN:
+				tess_revoke_at(q, "waiting for meta_rwsem or the token's users");
+				held = begin_revoke_meta(s, q);
+				locked = true;
+				inp.held = held;
+				break;
+			case TESS_REV_WAIT_COMMIT:
+			case TESS_REV_RETRY_WAIT_COMMIT:
+				tess_revoke_at(q, "waiting for in-flight commit");
+				tess_unlock(s);
+				wait_event(s->jnl_wq,
+					   !READ_ONCE(s->committing) ||
+					   READ_ONCE(s->expelled));
+				tess_lock(s);
+				break;
+			case TESS_REV_CHECKPOINT_KEY: {
+				bool done = false;
 
-		if ((held == TESS_MODE_XW &&
-		     (q->key_type == TESS_KEY_META ||
-		      tess_fs_revoke_needs_commit(s->fs, q->key_type,
-						  q->key_ino))) ||
-		    (q->key_type == TESS_KEY_META && held != TESS_MODE_NL)) {
-			bool done = false;
-			bool need = true;
-
-			/*
-			 * If another commit is already in flight, wait for it
-			 * first: once it finishes, this key may already be
-			 * clean and pruned (no second commit needed) or ready
-			 * for a fast `checkpoint_key` without flushing
-			 * unrelated dirty units.
-			 */
-			if (q->key_type != TESS_KEY_META) {
-				while (READ_ONCE(s->committing) &&
-				       s->commit_starter != current &&
-				       !READ_ONCE(s->expelled)) {
-					tess_revoke_at(q, "waiting for in-flight commit");
-					tess_unlock(s);
-					wait_event(s->jnl_wq,
-						   !READ_ONCE(s->committing) ||
-						   READ_ONCE(s->expelled));
-					tess_lock(s);
-				}
-				if (READ_ONCE(s->expelled))
-					err = -EIO;
-				else
-					need = tess_fs_revoke_needs_commit(
-						s->fs, q->key_type, q->key_ino);
-			}
-			if (!err && need && q->key_type != TESS_KEY_META &&
-			    !READ_ONCE(s->committing)) {
 				tess_revoke_at(q, "checkpointing");
-				err = TESS_RUN(s, tess_fs_checkpoint_key(s->fs,
-									 q->key_type,
-									 q->key_ino,
-									 &done));
+				inp.last_err = TESS_RUN(
+					s, tess_fs_checkpoint_key(s->fs,
+								  q->key_type,
+								  q->key_ino,
+								  &done));
+				inp.checkpoint_done = done ? 1 : 0;
+				break;
 			}
-			if (!err && need && !done) {
+			case TESS_REV_COMMIT_UNLOCKED:
 				tess_revoke_at(q, "committing the journal");
-				err = tess_commit_revoke_unlocked(s);
-				if (!err && q->key_type != TESS_KEY_META) {
-					tess_revoke_at(q, "checkpointing");
-					err = TESS_RUN(s, tess_fs_checkpoint_key(s->fs,
-										 q->key_type,
-										 q->key_ino,
-										 &done));
-				}
-			}
-			if (!err && need && !done) {
-				err = TESS_RUN(s, tess_fs_sync_revoke(s->fs));
+				inp.last_err = tess_commit_revoke_unlocked(s);
+				break;
+			case TESS_REV_SYNC_CHECKPOINT:
+				inp.last_err = TESS_RUN(
+					s, tess_fs_sync_revoke(s->fs));
 				tess_revoke_at(q, "checkpointing");
-				if (!err)
-					err = TESS_RUN(s, tess_fs_checkpoint(s->fs));
-			}
-		}
-		if (!err && held == TESS_MODE_XW && keep != TESS_MODE_XW &&
-		    (q->key_type == TESS_KEY_ALLOC ||
-		     q->key_type == TESS_KEY_INOALLOC) &&
-		    tess_fs_alloc_region_dirty(s->fs, q->key_type,
-					       q->key_ino)) {
-			tess_revoke_at(q, "reporting region counts");
-			tess_unlock(s);
-			tess_alloc_sync(s, false);
-			tess_lock(s);
-		}
-		if (keep == TESS_MODE_NL && held != TESS_MODE_NL) {
-			int e = revoke_wait_reads(s, q);
-
-			if (!err)
-				err = e;
-		}
-		if (keep == TESS_MODE_NL && held != TESS_MODE_NL &&
-		    (q->key_type == TESS_KEY_INOOBJ ||
-		     q->key_type == TESS_KEY_INOREC))
-			forget = true;
-		if (err)
-			pr_err("tessera: revoke of key %u/%llu: %d\n",
-			       q->key_type, q->key_ino, err);
-		if (q->key_type == TESS_KEY_INOREC && keep == TESS_MODE_NL &&
-		    held != TESS_MODE_NL)
-			tess_rec_gone_unit(s, q->key_ino);
-		if (q->key_type == TESS_KEY_INOOBJ && keep == TESS_MODE_NL &&
-		    held != TESS_MODE_NL)
-			tess_obj_gone_ino(s, q->key_ino);
-		{
-			int er = tess_fs_meta_tok_end_revoke(s->fs, q->key_type,
-							     q->key_ino, keep);
-			if (er && !READ_ONCE(s->expelled) &&
-			    !READ_ONCE(s->withdrawn)) {
-				pr_err("tessera: meta_tok_end_revoke key %u/%llu held=%u keep=%u failed (%d); forcing sync+checkpoint\n",
-				       q->key_type, q->key_ino, held, keep, er);
-				while (READ_ONCE(s->committing) &&
-				       s->commit_starter != current &&
-				       !READ_ONCE(s->expelled)) {
-					tess_unlock(s);
-					wait_event(s->jnl_wq,
-						   !READ_ONCE(s->committing) ||
-						   READ_ONCE(s->expelled));
-					tess_lock(s);
-				}
+				if (!inp.last_err)
+					inp.last_err = TESS_RUN(
+						s, tess_fs_checkpoint(s->fs));
+				break;
+			case TESS_REV_REPORT_ALLOC:
+				tess_revoke_at(q, "reporting region counts");
+				tess_unlock(s);
+				tess_alloc_sync(s, false);
+				tess_lock(s);
+				break;
+			case TESS_REV_WAIT_READS:
+				inp.last_err = revoke_wait_reads(s, q);
+				break;
+			case TESS_REV_END_REVOKE:
+				if (act.err)
+					pr_err("tessera: revoke of key %u/%llu: %d\n",
+					       q->key_type, q->key_ino, act.err);
+				if (q->key_type == TESS_KEY_INOREC &&
+				    act.keep == TESS_MODE_NL &&
+				    held != TESS_MODE_NL)
+					tess_rec_gone_unit(s, q->key_ino);
+				if (q->key_type == TESS_KEY_INOOBJ &&
+				    act.keep == TESS_MODE_NL &&
+				    held != TESS_MODE_NL)
+					tess_obj_gone_ino(s, q->key_ino);
+				inp.last_err = tess_fs_meta_tok_end_revoke(
+					s->fs, q->key_type, q->key_ino,
+					act.keep);
+				if (inp.last_err && !READ_ONCE(s->expelled) &&
+				    !READ_ONCE(s->withdrawn))
+					pr_err("tessera: meta_tok_end_revoke key %u/%llu held=%u keep=%u failed (%d); forcing sync+checkpoint\n",
+					       q->key_type, q->key_ino, held,
+					       act.keep, inp.last_err);
+				break;
+			case TESS_REV_RETRY_FORCE_SYNC:
 				if (!READ_ONCE(s->expelled)) {
+					int er;
+
 					TESS_RUN(s, tess_fs_sync_revoke(s->fs));
 					TESS_RUN(s, tess_fs_checkpoint(s->fs));
 					er = tess_fs_meta_tok_end_revoke(
 						s->fs, q->key_type, q->key_ino,
-						keep);
+						act.keep);
 					if (er)
 						pr_err("tessera: meta_tok_end_revoke key %u/%llu retry failed: %d\n",
 						       q->key_type, q->key_ino,
 						       er);
 				}
-			}
-		}
-		tess_tok_end_revoke_key(s, q->key_type, q->key_ino, keep,
+				break;
+			case TESS_REV_FINISH:
+				keep = act.keep;
+				forget = act.forget_acls != 0;
+				tess_tok_end_revoke_key(
+					s, q->key_type, q->key_ino, keep,
 					!atomic_read(&s->tok_inflight),
 					q->ticket, seq);
-		tess_check_errors(s);
-		tess_unlock(s);
-		if (q->key_type == TESS_KEY_META && keep == TESS_MODE_NL &&
-		    held != TESS_MODE_NL)
-			atomic_long_inc(&s->meta_gen);
-		if (forget && q->key_type == TESS_KEY_INOOBJ)
-			tess_dir_names_gone(s, q->key_ino);
-		if (forget)
-			tess_forget_acls(s, q->key_type, q->key_ino);
-		*kept = keep;
-		return;
+				tess_check_errors(s);
+				tess_unlock(s);
+				if (act.bump_meta_gen)
+					atomic_long_inc(&s->meta_gen);
+				if (act.forget_dir)
+					tess_dir_names_gone(s, q->key_ino);
+				if (forget)
+					tess_forget_acls(s, q->key_type,
+							 q->key_ino);
+				*kept = keep;
+				return;
+			}
+		}
 	}
 
 	/* Range token revoke: runs without s->meta_rwsem unless write-cache

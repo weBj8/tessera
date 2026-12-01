@@ -3125,6 +3125,305 @@ impl ResultKey for TokResult {
     }
 }
 
+/// Pure metadata-token revoke orchestration state machine (§9.4, C3).
+///
+/// Decides every step of a metadata revoke — barrier missed-copy drain,
+/// in-flight commit wait, fast per-key checkpoint vs. unlocked commit vs.
+/// full revoke sync, allocation-region count sync, pending-read drain,
+/// `end_revoke` retry fallback, and cache/dentry invalidation flags — while
+/// leaving the C kernel glue (`kernel/vfs/tok.c`) to execute only blocking
+/// waits and I/O calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetaRevokeStage {
+    Start,
+    AfterDrainMissed,
+    AfterBegin,
+    AfterWaitCommit,
+    AfterFastCheckpoint,
+    AfterCommitUnlocked,
+    AfterUnlockedCheckpoint,
+    AfterFullSync,
+    AfterReportAlloc,
+    AfterWaitReads,
+    AfterEndRevoke,
+    AfterRetryWaitCommit,
+    AfterRetryForceSync,
+    Done,
+}
+
+/// Snapshot of runtime observations passed into [`MetaRevokeSm::next`].
+#[derive(Debug, Clone, Copy)]
+pub struct MetaRevokeInput {
+    pub held: Mode,
+    pub expelled: bool,
+    pub withdrawn: bool,
+    pub has_missed: bool,
+    pub needs_commit: bool,
+    pub committing_other: bool,
+    pub checkpoint_done: bool,
+    pub alloc_dirty: bool,
+    pub last_err: i32,
+}
+
+impl Default for MetaRevokeInput {
+    fn default() -> Self {
+        Self {
+            held: Mode::Nl,
+            expelled: false,
+            withdrawn: false,
+            has_missed: false,
+            needs_commit: false,
+            committing_other: false,
+            checkpoint_done: false,
+            alloc_dirty: false,
+            last_err: 0,
+        }
+    }
+}
+
+/// Concrete step the kernel C glue executes for [`MetaRevokeSm`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetaRevokeStep {
+    /// Flush queued missed-copy marks on the barrier while it is still `RO`.
+    DrainMissed,
+    /// Acquire `meta_rwsem`, wait for pins/hold window, and mark key revoking.
+    BeginRevoke,
+    /// Drop `meta_rwsem`, wait for the in-flight commit to finish, and re-lock.
+    WaitInflightCommit,
+    /// Attempt fast per-key checkpoint (`Fs::checkpoint_key`).
+    CheckpointKey,
+    /// Run unlocked revoke commit (`tess_commit_revoke_unlocked`).
+    CommitUnlocked,
+    /// Fall back to full revoke sync + full checkpoint.
+    SyncAndCheckpoint,
+    /// Drop `meta_rwsem`, sync allocation-region counts to the AllocMgr, re-lock.
+    ReportAlloc,
+    /// Drain queued and in-flight metadata reads covering the revoked key.
+    WaitReads,
+    /// Drop cached units for the key (`Fs::tok_end_revoke`).
+    EndRevoke,
+    /// Retry path: drop `meta_rwsem`, wait for in-flight commit, and re-lock.
+    RetryWaitCommit,
+    /// Retry path: force full revoke sync + checkpoint and re-run `EndRevoke`.
+    RetryForceSyncAndEnd,
+    /// Finish the revoke, reporting final `keep` mode and invalidation flags.
+    Finish {
+        keep: Mode,
+        bump_meta_gen: bool,
+        bump_rec_gen: bool,
+        bump_obj_gen: bool,
+        forget_dir: bool,
+        forget_acls: bool,
+    },
+}
+
+/// Stateful driver for metadata token revocations (§9.4).
+#[derive(Debug, Clone, Copy)]
+pub struct MetaRevokeSm {
+    pub stage: MetaRevokeStage,
+    pub is_barrier: bool,
+    pub is_alloc: bool,
+    pub is_inorec: bool,
+    pub is_inoobj: bool,
+    pub want_mode: Mode,
+    pub held: Mode,
+    pub keep: Mode,
+    pub err: i32,
+    pub need_commit: bool,
+}
+
+impl MetaRevokeSm {
+    pub const fn new(
+        is_barrier: bool,
+        is_alloc: bool,
+        is_inorec: bool,
+        is_inoobj: bool,
+        want_mode: Mode,
+    ) -> Self {
+        Self {
+            stage: MetaRevokeStage::Start,
+            is_barrier,
+            is_alloc,
+            is_inorec,
+            is_inoobj,
+            want_mode,
+            held: Mode::Nl,
+            keep: Mode::Nl,
+            err: 0,
+            need_commit: false,
+        }
+    }
+
+    fn kept_mode(held: Mode, want: Mode) -> Mode {
+        if (held as u8) < (want as u8) {
+            held
+        } else {
+            want
+        }
+    }
+
+    /// Advance the metadata revoke state machine and return the next action.
+    pub fn next(&mut self, inp: MetaRevokeInput) -> MetaRevokeStep {
+        match self.stage {
+            MetaRevokeStage::Start => {
+                if self.is_barrier && !inp.expelled && inp.has_missed {
+                    self.stage = MetaRevokeStage::AfterDrainMissed;
+                    return MetaRevokeStep::DrainMissed;
+                }
+                self.stage = MetaRevokeStage::AfterBegin;
+                MetaRevokeStep::BeginRevoke
+            }
+            MetaRevokeStage::AfterDrainMissed => {
+                self.stage = MetaRevokeStage::AfterBegin;
+                MetaRevokeStep::BeginRevoke
+            }
+            MetaRevokeStage::AfterBegin => {
+                self.held = inp.held;
+                self.keep = Self::kept_mode(inp.held, self.want_mode);
+                let must_commit = (self.held == Mode::Xw && (self.is_barrier || inp.needs_commit))
+                    || (self.is_barrier && self.held != Mode::Nl);
+                self.need_commit = must_commit;
+                if must_commit {
+                    if !self.is_barrier && inp.committing_other && !inp.expelled {
+                        self.stage = MetaRevokeStage::AfterWaitCommit;
+                        return MetaRevokeStep::WaitInflightCommit;
+                    }
+                    return self.route_after_commit_wait(inp);
+                }
+                self.route_after_commit(inp)
+            }
+            MetaRevokeStage::AfterWaitCommit => {
+                if inp.expelled {
+                    self.err = -5; // -EIO
+                    return self.route_after_commit(inp);
+                }
+                if !self.is_barrier && inp.committing_other {
+                    return MetaRevokeStep::WaitInflightCommit;
+                }
+                self.need_commit = self.is_barrier || inp.needs_commit;
+                self.route_after_commit_wait(inp)
+            }
+            MetaRevokeStage::AfterFastCheckpoint => {
+                if inp.last_err != 0 {
+                    self.err = inp.last_err;
+                    return self.route_after_commit(inp);
+                }
+                if inp.checkpoint_done {
+                    return self.route_after_commit(inp);
+                }
+                self.stage = MetaRevokeStage::AfterCommitUnlocked;
+                MetaRevokeStep::CommitUnlocked
+            }
+            MetaRevokeStage::AfterCommitUnlocked => {
+                if inp.last_err != 0 {
+                    self.err = inp.last_err;
+                    return self.route_after_commit(inp);
+                }
+                if !self.is_barrier {
+                    self.stage = MetaRevokeStage::AfterUnlockedCheckpoint;
+                    return MetaRevokeStep::CheckpointKey;
+                }
+                self.stage = MetaRevokeStage::AfterFullSync;
+                MetaRevokeStep::SyncAndCheckpoint
+            }
+            MetaRevokeStage::AfterUnlockedCheckpoint => {
+                if inp.last_err != 0 {
+                    self.err = inp.last_err;
+                    return self.route_after_commit(inp);
+                }
+                if inp.checkpoint_done {
+                    return self.route_after_commit(inp);
+                }
+                self.stage = MetaRevokeStage::AfterFullSync;
+                MetaRevokeStep::SyncAndCheckpoint
+            }
+            MetaRevokeStage::AfterFullSync => {
+                if inp.last_err != 0 {
+                    self.err = inp.last_err;
+                }
+                self.route_after_commit(inp)
+            }
+            MetaRevokeStage::AfterReportAlloc => self.route_wait_reads(),
+            MetaRevokeStage::AfterWaitReads => {
+                if self.err == 0 && inp.last_err != 0 {
+                    self.err = inp.last_err;
+                }
+                self.stage = MetaRevokeStage::AfterEndRevoke;
+                MetaRevokeStep::EndRevoke
+            }
+            MetaRevokeStage::AfterEndRevoke => {
+                if inp.last_err != 0 && !inp.expelled && !inp.withdrawn {
+                    if inp.committing_other {
+                        self.stage = MetaRevokeStage::AfterRetryWaitCommit;
+                        return MetaRevokeStep::RetryWaitCommit;
+                    }
+                    self.stage = MetaRevokeStage::AfterRetryForceSync;
+                    return MetaRevokeStep::RetryForceSyncAndEnd;
+                }
+                self.finish()
+            }
+            MetaRevokeStage::AfterRetryWaitCommit => {
+                if inp.expelled {
+                    return self.finish();
+                }
+                if inp.committing_other {
+                    return MetaRevokeStep::RetryWaitCommit;
+                }
+                self.stage = MetaRevokeStage::AfterRetryForceSync;
+                MetaRevokeStep::RetryForceSyncAndEnd
+            }
+            MetaRevokeStage::AfterRetryForceSync | MetaRevokeStage::Done => self.finish(),
+        }
+    }
+
+    fn route_after_commit_wait(&mut self, inp: MetaRevokeInput) -> MetaRevokeStep {
+        if self.err != 0 || !self.need_commit {
+            return self.route_after_commit(inp);
+        }
+        if !self.is_barrier && !inp.committing_other {
+            self.stage = MetaRevokeStage::AfterFastCheckpoint;
+            return MetaRevokeStep::CheckpointKey;
+        }
+        self.stage = MetaRevokeStage::AfterCommitUnlocked;
+        MetaRevokeStep::CommitUnlocked
+    }
+
+    fn route_after_commit(&mut self, inp: MetaRevokeInput) -> MetaRevokeStep {
+        if self.err == 0
+            && self.held == Mode::Xw
+            && self.keep != Mode::Xw
+            && self.is_alloc
+            && inp.alloc_dirty
+        {
+            self.stage = MetaRevokeStage::AfterReportAlloc;
+            return MetaRevokeStep::ReportAlloc;
+        }
+        self.route_wait_reads()
+    }
+
+    fn route_wait_reads(&mut self) -> MetaRevokeStep {
+        if self.keep == Mode::Nl && self.held != Mode::Nl {
+            self.stage = MetaRevokeStage::AfterWaitReads;
+            return MetaRevokeStep::WaitReads;
+        }
+        self.stage = MetaRevokeStage::AfterEndRevoke;
+        MetaRevokeStep::EndRevoke
+    }
+
+    fn finish(&mut self) -> MetaRevokeStep {
+        self.stage = MetaRevokeStage::Done;
+        let dropped = self.keep == Mode::Nl && self.held != Mode::Nl;
+        MetaRevokeStep::Finish {
+            keep: self.keep,
+            bump_meta_gen: self.is_barrier && dropped,
+            bump_rec_gen: self.is_inorec && dropped,
+            bump_obj_gen: self.is_inoobj && dropped,
+            forget_dir: self.is_inoobj && dropped,
+            forget_acls: (self.is_inoobj || self.is_inorec) && dropped,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
@@ -4428,6 +4727,89 @@ mod tests {
         assert!(
             !picks.iter().any(|&(k, ev)| k == kr && ev),
             "re-pinned inode Range token must not be reclaimed as evicted"
+        );
+    }
+
+    #[test]
+    fn meta_revoke_sm_covers_all_orchestration_paths() {
+        // 1. Barrier key with missed marks: DrainMissed -> BeginRevoke -> CommitUnlocked -> SyncAndCheckpoint -> WaitReads -> EndRevoke -> Finish.
+        let mut sm = MetaRevokeSm::new(true, false, false, false, Mode::Nl);
+        let mut inp = MetaRevokeInput {
+            has_missed: true,
+            ..Default::default()
+        };
+        assert_eq!(sm.next(inp), MetaRevokeStep::DrainMissed);
+        assert_eq!(sm.next(inp), MetaRevokeStep::BeginRevoke);
+        inp.held = Mode::Ro;
+        assert_eq!(sm.next(inp), MetaRevokeStep::CommitUnlocked);
+        assert_eq!(sm.next(inp), MetaRevokeStep::SyncAndCheckpoint);
+        assert_eq!(sm.next(inp), MetaRevokeStep::WaitReads);
+        assert_eq!(sm.next(inp), MetaRevokeStep::EndRevoke);
+        assert_eq!(
+            sm.next(inp),
+            MetaRevokeStep::Finish {
+                keep: Mode::Nl,
+                bump_meta_gen: true,
+                bump_rec_gen: false,
+                bump_obj_gen: false,
+                forget_dir: false,
+                forget_acls: false,
+            }
+        );
+
+        // 2. XW InodeObj key with in-flight commit that cleans it -> fast skip of commit,
+        //    then WaitReads -> EndRevoke fails -> RetryForceSyncAndEnd -> Finish with forget_dir/acls.
+        let mut sm = MetaRevokeSm::new(false, false, false, true, Mode::Nl);
+        let mut inp = MetaRevokeInput::default();
+        assert_eq!(sm.next(inp), MetaRevokeStep::BeginRevoke);
+        inp.held = Mode::Xw;
+        inp.needs_commit = true;
+        inp.committing_other = true;
+        assert_eq!(sm.next(inp), MetaRevokeStep::WaitInflightCommit);
+        inp.committing_other = false;
+        inp.needs_commit = false; // in-flight commit already cleaned it!
+        assert_eq!(sm.next(inp), MetaRevokeStep::WaitReads);
+        assert_eq!(sm.next(inp), MetaRevokeStep::EndRevoke);
+        inp.last_err = -16; // EBUSY -> triggers forced sync+checkpoint retry
+        assert_eq!(sm.next(inp), MetaRevokeStep::RetryForceSyncAndEnd);
+        inp.last_err = 0;
+        assert_eq!(
+            sm.next(inp),
+            MetaRevokeStep::Finish {
+                keep: Mode::Nl,
+                bump_meta_gen: false,
+                bump_rec_gen: false,
+                bump_obj_gen: true,
+                forget_dir: true,
+                forget_acls: true,
+            }
+        );
+
+        // 3. XW AllocRegion downgrade to RO: CheckpointKey fails to settle -> CommitUnlocked ->
+        //    CheckpointKey succeeds -> ReportAlloc -> EndRevoke (no WaitReads because keep == Ro) -> Finish.
+        let mut sm = MetaRevokeSm::new(false, true, false, false, Mode::Ro);
+        let mut inp = MetaRevokeInput::default();
+        assert_eq!(sm.next(inp), MetaRevokeStep::BeginRevoke);
+        inp.held = Mode::Xw;
+        inp.needs_commit = true;
+        inp.alloc_dirty = true;
+        assert_eq!(sm.next(inp), MetaRevokeStep::CheckpointKey);
+        inp.checkpoint_done = false;
+        assert_eq!(sm.next(inp), MetaRevokeStep::CommitUnlocked);
+        assert_eq!(sm.next(inp), MetaRevokeStep::CheckpointKey);
+        inp.checkpoint_done = true;
+        assert_eq!(sm.next(inp), MetaRevokeStep::ReportAlloc);
+        assert_eq!(sm.next(inp), MetaRevokeStep::EndRevoke);
+        assert_eq!(
+            sm.next(inp),
+            MetaRevokeStep::Finish {
+                keep: Mode::Ro,
+                bump_meta_gen: false,
+                bump_rec_gen: false,
+                bump_obj_gen: false,
+                forget_dir: false,
+                forget_acls: false,
+            }
         );
     }
 }
