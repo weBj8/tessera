@@ -94,8 +94,8 @@ static void tess_free_inode(struct inode *inode)
  * group so N parallel fsyncs coalesce into one journal commit group, while
  * commit I/O runs without s->meta_rwsem.
  */
-int tess_commit_unlocked_flushed(struct tess_sb *s, bool full,
-				 bool *flushed_files)
+static int commit_unlocked_flushed(struct tess_sb *s, bool full,
+				   bool for_revoke, bool *flushed_files)
 {
 	struct tess_commit *c = NULL;
 	s64 want = atomic64_inc_return(&s->jnl_seq);
@@ -114,7 +114,8 @@ int tess_commit_unlocked_flushed(struct tess_sb *s, bool full,
 		tess_lock(s);
 		if (READ_ONCE(s->expelled))
 			return -EIO;
-		if (!full && atomic64_read(&s->jnl_committed) >= want) {
+		if (!full && (for_revoke || !tess_fs_has_missed(s->fs)) &&
+		    atomic64_read(&s->jnl_committed) >= want) {
 			if (flushed_files)
 				*flushed_files =
 					atomic64_read(&s->jnl_flushed_seq) >=
@@ -123,7 +124,9 @@ int tess_commit_unlocked_flushed(struct tess_sb *s, bool full,
 		}
 	}
 	batch = atomic64_read(&s->jnl_seq);
-	err = TESS_RUN(s, tess_fs_sync_begin(s->fs, full, &c));
+	err = TESS_RUN(s, for_revoke ?
+		       tess_fs_sync_begin_revoke(s->fs, &c) :
+		       tess_fs_sync_begin(s->fs, full, &c));
 	if (!c) {
 		if (!err && atomic64_read(&s->jnl_committed) < batch) {
 			atomic64_set(&s->jnl_committed, batch);
@@ -156,9 +159,20 @@ int tess_commit_unlocked_flushed(struct tess_sb *s, bool full,
 	return err;
 }
 
+int tess_commit_unlocked_flushed(struct tess_sb *s, bool full,
+				 bool *flushed_files)
+{
+	return commit_unlocked_flushed(s, full, false, flushed_files);
+}
+
 int tess_commit_unlocked(struct tess_sb *s, bool full)
 {
-	return tess_commit_unlocked_flushed(s, full, NULL);
+	return commit_unlocked_flushed(s, full, false, NULL);
+}
+
+int tess_commit_revoke_unlocked(struct tess_sb *s)
+{
+	return commit_unlocked_flushed(s, false, true, NULL);
 }
 
 void tess_commit_work(struct work_struct *w)
@@ -167,8 +181,9 @@ void tess_commit_work(struct work_struct *w)
 	int err = 0;
 
 	tess_lock(s);
-	if (READ_ONCE(s->mounted) && !READ_ONCE(s->committing) &&
-	    tess_fs_commit_due(s->fs))
+	if (READ_ONCE(s->mounted) && !READ_ONCE(s->expelled) &&
+	    (tess_fs_has_missed(s->fs) ||
+	     (!READ_ONCE(s->committing) && tess_fs_commit_due(s->fs))))
 		err = tess_commit_unlocked(s, false);
 	tess_unlock(s);
 	if (err && !READ_ONCE(s->expelled) && !tess_fs_failed(s->fs))

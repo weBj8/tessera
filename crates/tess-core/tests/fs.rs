@@ -7871,3 +7871,70 @@ fn logical_log_unit_patch_cross_node_lower_lsn_replay() {
     assert!(rep.clean(), "fsck problems: {:?}", rep.problems);
     drive(&mut fs_check, &mut d, |x| x.unmount(now())).unwrap();
 }
+
+#[test]
+fn revoke_commit_skips_mark_missed_without_token_acquire() {
+    use tess_core::fs::bmap::Create;
+    use tess_proto::types::{Mode, TokenKey};
+
+    let mut d = Disks::new(&[96 * MB, 96 * MB, 96 * MB]);
+    let id = d.mkfs_meta(2, &[], 0, 2, 2);
+    let mut fs = d.mount(id, 0);
+    let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG | 0o644).unwrap();
+    let (l, alt, _) = drive(&mut fs, &mut d, |x| x.map_copies(f, 0, Create::Whole))
+        .unwrap()
+        .unwrap();
+    let bs = fs.block_size() as usize;
+    d.exec(IoReq::Write {
+        loc: l,
+        data: vec![7u8; bs],
+        alt,
+    });
+    drive(&mut fs, &mut d, |x| x.written(f, 0)).unwrap();
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    drive(&mut fs, &mut d, |x| x.checkpoint()).unwrap();
+
+    // Enable token locking and drop all metadata tokens except barrier (RO)
+    // and the file's allocation region — deliberately withholding INODE_FILE
+    // (4/1) and InodeObj(f) (4/f).
+    let copy1 = alt.iter().copied().next().expect("replicated copy");
+    let missed_disk = tess_core::fs::split_disk(copy1.disk).0;
+    let barrier = TokenKey::FsGlobal {
+        what: tess_core::tok::TOK_META,
+    };
+    fs.set_locking(true);
+    fs.tok_changed(barrier, Mode::Ro).unwrap();
+    // Simulate a missed data copy write while disk is down.
+    fs.set_down_disks([missed_disk].into_iter().collect());
+    fs.missed_data(f, 0, copy1);
+    assert!(fs.has_missed());
+    assert!(fs.commit_due());
+
+    // A normal commit demands INODE_FILE / InodeObj tokens to mark_stale_at.
+    assert_eq!(fs.sync_begin(false).unwrap_err(), FsError::NeedTok);
+    assert!(fs.want_tok().is_some());
+
+    // A revoke commit MUST NOT demand any new metadata tokens, yet still
+    // flushes the missed-update list (`Mul`) while barrier is held/revoking.
+    fs.tok_revoking(barrier);
+    let c = drive(&mut fs, &mut d, |x| x.sync_begin_revoke())
+        .expect("revoke commit must not need tokens");
+    assert!(c.is_some(), "expected Mul flush commit");
+    if let Some(mut c) = c {
+        while let Some(req) = c.pop_io() {
+            let _ = d.exec(req);
+        }
+        fs.sync_end(&c, true);
+    }
+    fs.tok_end_revoke(barrier, Mode::Ro).unwrap();
+    // Missed stale mark is still queued for the non-revoking commit worker.
+    assert!(fs.has_missed());
+    assert_eq!(fs.pending_misses(), 0);
+
+    // Once normal locking resumes, a normal sync marks the copy stale.
+    fs.set_locking(false);
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    assert!(!fs.has_missed());
+    let copies = drive(&mut fs, &mut d, |x| x.debug_block_copies(f)).unwrap();
+    assert!(copies[0].is_stale(1));
+}

@@ -1596,10 +1596,11 @@ impl Fs {
         }
     }
 
-    /// Whether this mount may run a transaction now: unshared, or holding
-    /// the barrier token.
+    /// Whether this mount may run a commit-time untracked transaction now:
+    /// unshared, or still holding the barrier token (including while it is
+    /// being revoked, before it is dropped to `Nl`).
     pub(super) fn holds_barrier(&self) -> bool {
-        !self.locks.enabled || self.locks.covers_at(&barrier_key(), Mode::Ro, self.folding)
+        !self.locks.enabled || self.locks.covers_at(&barrier_key(), Mode::Ro, true)
     }
 
     /// [`Fs::run`] for work that must not commit first (it runs inside
@@ -1698,7 +1699,7 @@ impl Fs {
                 self.locks.want = Some((k, Mode::Ro));
                 return Err(FsError::NeedTok);
             }
-            if self.reload && !self.probing {
+            if self.reload && !self.probing && !self.folding {
                 self.reload = false;
                 // The reload reads live tables (its own operations must
                 // not resolve a snapshot view it has not read yet).
@@ -2728,7 +2729,10 @@ impl Fs {
     /// (page writeback, direct I/O) reports with [`Fs::missed_data`].
     pub fn missed_copy(&mut self, at: Loc, len: u64) {
         match self.cur_owner {
-            Some((ino, l)) => self.missed.push((ino, l, at)),
+            Some((ino, l)) => {
+                self.missed.push((ino, l, at));
+                self.miss_at(at, ino);
+            }
             // Metadata (§12.4): no stale bit, no known owner; a write may
             // hold several units (merged).
             None => self.miss_unknown(at, len),
@@ -2739,6 +2743,13 @@ impl Fs {
     /// embedder made (§12.7): marked stale before the next commit.
     pub fn missed_data(&mut self, ino: u64, logical: u64, at: Loc) {
         self.missed.push((ino, logical, at));
+        self.miss_at(at, ino);
+    }
+
+    /// Whether missed-copy data writes are waiting to be marked stale in
+    /// their inode block maps.
+    pub fn has_missed(&self) -> bool {
+        !self.missed.is_empty()
     }
 
     fn mark_missed(&mut self) -> Result<(), FsError> {
@@ -5453,16 +5464,28 @@ impl Fs {
             && !self.failed
             && !self.is_read_only()
             && (self.cache.dirty_bytes() as u64 * 8 > j.bytes()
-                || self.alloc.n_quarantined() >= 512)
+                || self.alloc.n_quarantined() >= 512
+                || !self.missed.is_empty())
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.cache.dirty_bytes() > 0 || !self.cache.qpending.is_empty()
+        self.cache.dirty_bytes() > 0 || !self.cache.qpending.is_empty() || !self.missed.is_empty()
     }
 
     /// Commit all dirty metadata through the journal and write it home.
     pub fn sync(&mut self) -> Result<(), FsError> {
-        if let Some((ios, prune_tail)) = self.commit_build(false)? {
+        self.sync_inner(true)
+    }
+
+    /// Commit all dirty metadata for a token revoke: skips `mark_missed`
+    /// so the revoke path never acquires unrelated metadata tokens over
+    /// the network while holding the revoking token (§9.3).
+    pub fn sync_revoke(&mut self) -> Result<(), FsError> {
+        self.sync_inner(false)
+    }
+
+    fn sync_inner(&mut self, mark_missed: bool) -> Result<(), FsError> {
+        if let Some((ios, prune_tail)) = self.commit_build(false, mark_missed)? {
             self.queue.extend(ios);
             self.cache.mark_all_clean();
             if let Some(t) = prune_tail {
@@ -5485,9 +5508,24 @@ impl Fs {
     /// intent group) fails [`FsError::NeedCommit`]. `None`: nothing to
     /// commit.
     pub fn sync_begin(&mut self, full: bool) -> Result<Option<CommitIo>, FsError> {
+        self.sync_begin_inner(full, true)
+    }
+
+    /// [`Fs::sync_begin`] for a token revoke: skips `mark_missed` so the
+    /// revoke handler never acquires unrelated metadata tokens while
+    /// holding the revoking token (§9.3).
+    pub fn sync_begin_revoke(&mut self) -> Result<Option<CommitIo>, FsError> {
+        self.sync_begin_inner(false, false)
+    }
+
+    fn sync_begin_inner(
+        &mut self,
+        full: bool,
+        mark_missed: bool,
+    ) -> Result<Option<CommitIo>, FsError> {
         let lsn = self.jnl.as_ref().map_or(0, Journal::next_seq);
         let prev_from = self.jnl.as_ref().and_then(Journal::replay_from);
-        let Some((ios, prune_tail)) = self.commit_build(full)? else {
+        let Some((ios, prune_tail)) = self.commit_build(full, mark_missed)? else {
             return Ok(None);
         };
         // The pieces it logs are home only after its I/O (§8.6).
@@ -5666,19 +5704,26 @@ impl Fs {
     /// `full` group flushes every disk first and logs the retirements
     /// (the periodic commit), else it may be lazy (§8.6).
     #[allow(clippy::type_complexity)]
-    fn commit_build(&mut self, full: bool) -> Result<Option<(Vec<IoReq>, Option<u64>)>, FsError> {
+    fn commit_build(
+        &mut self,
+        full: bool,
+        mark_missed: bool,
+    ) -> Result<Option<(Vec<IoReq>, Option<u64>)>, FsError> {
         self.no_open_commit()?;
         if self.failed {
             return Err(FsError::Io);
         }
         // Copies that missed writes are stale in this commit (§12.7): in
         // it, whatever is dirty already (deferred, it would wait for
-        // this very commit).
-        let folding = self.folding;
-        self.folding = true;
-        let r = self.mark_missed();
-        self.folding = folding;
-        r?;
+        // this very commit). Skipped on revoke commits so revoking one
+        // metadata token never acquires unrelated inode/ifile tokens.
+        if mark_missed {
+            let folding = self.folding;
+            self.folding = true;
+            let r = self.mark_missed();
+            self.folding = folding;
+            r?;
+        }
         // Quota usage kept aside goes into the ledgers first, in this
         // commit (with the operations that changed it).
         if !self.cache.qpending.is_empty() {

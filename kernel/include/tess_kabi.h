@@ -1697,6 +1697,15 @@ int32_t tess_fs_sync_begin(struct tess_fs *f,
                            struct tess_commit **out);
 
 /**
+ * [`tess_fs_sync_begin`] for a token revoke: skips `mark_missed` so
+ * revoking one metadata token never acquires unrelated metadata tokens.
+ *
+ * # Safety
+ * `f` must be live; `out` writable. Called with the mount lock held.
+ */
+int32_t tess_fs_sync_begin_revoke(struct tess_fs *f, struct tess_commit **out);
+
+/**
  * The next I/O of commit `c`, in order (journal pages, a flush, the
  * units home, a flush); false when there is none. A write's data stays
  * valid until the next call.
@@ -2197,6 +2206,15 @@ void tess_fs_missed_data(struct tess_fs *f,
                          uint64_t logical,
                          uint32_t disk,
                          uint64_t off);
+
+/**
+ * Whether missed-copy data writes are queued to be marked stale in
+ * their inode block maps (1 yes, 0 no).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint8_t tess_fs_has_missed(struct tess_fs *f);
 
 /**
  * Whether the descriptor set should move off a disk that is down
@@ -2829,6 +2847,15 @@ bool tess_fs_needs_sync(struct tess_fs *f);
  * `f` must be live.
  */
 int32_t tess_fs_sync(struct tess_fs *f);
+
+/**
+ * [`tess_fs_sync`] for a token revoke: skips `mark_missed` so revoking
+ * one metadata token never acquires unrelated metadata tokens.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_sync_revoke(struct tess_fs *f);
 
 /**
  * Clean unmount.

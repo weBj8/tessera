@@ -1328,6 +1328,7 @@ int tess_commit_run(struct tess_sb *s, struct tess_commit *c);
 int tess_commit_run_flushed(struct tess_sb *s, struct tess_commit *c,
 			    bool *flushed_files);
 int tess_commit_unlocked(struct tess_sb *s, bool full);
+int tess_commit_revoke_unlocked(struct tess_sb *s);
 int tess_commit_unlocked_flushed(struct tess_sb *s, bool full,
 				 bool *flushed_files);
 void tess_commit_work(struct work_struct *w);

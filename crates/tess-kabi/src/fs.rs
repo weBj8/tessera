@@ -1443,6 +1443,31 @@ pub unsafe extern "C" fn tess_fs_sync_begin(
     })
 }
 
+/// [`tess_fs_sync_begin`] for a token revoke: skips `mark_missed` so
+/// revoking one metadata token never acquires unrelated metadata tokens.
+///
+/// # Safety
+/// `f` must be live; `out` writable. Called with the mount lock held.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_sync_begin_revoke(
+    f: *mut tess_fs,
+    out: *mut *mut tess_commit,
+) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(f), Some(out)) = (unsafe { fs(f) }, unsafe { out.as_mut() }) else {
+        return TESS_EINVAL;
+    };
+    *out = core::ptr::null_mut();
+    result(f.fs().and_then(|x| x.sync_begin_revoke()), |c| {
+        if let Some(c) = c {
+            *out = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(tess_commit {
+                c,
+                held: Vec::new(),
+            }));
+        }
+    })
+}
+
 /// The next I/O of commit `c`, in order (journal pages, a flush, the
 /// units home, a flush); false when there is none. A write's data stays
 /// valid until the next call.
@@ -2667,6 +2692,21 @@ pub unsafe extern "C" fn tess_fs_missed_data(
     if let Some(x) = unsafe { fs(f) }.and_then(|f| f.fs.as_mut()) {
         x.missed_data(ino, logical, Loc::new(disk, off));
     }
+}
+
+/// Whether missed-copy data writes are queued to be marked stale in
+/// their inode block maps (1 yes, 0 no).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_has_missed(f: *mut tess_fs) -> u8 {
+    // SAFETY: caller contract.
+    u8::from(
+        unsafe { fs(f) }
+            .and_then(|f| f.fs.as_ref())
+            .is_some_and(Fs::has_missed),
+    )
 }
 
 /// Whether the descriptor set should move off a disk that is down
@@ -4190,6 +4230,20 @@ pub unsafe extern "C" fn tess_fs_sync(f: *mut tess_fs) -> i32 {
         return TESS_EINVAL;
     };
     result(f.fs().and_then(|x| x.sync()), |_| ())
+}
+
+/// [`tess_fs_sync`] for a token revoke: skips `mark_missed` so revoking
+/// one metadata token never acquires unrelated metadata tokens.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_sync_revoke(f: *mut tess_fs) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    result(f.fs().and_then(|x| x.sync_revoke()), |_| ())
 }
 
 /// Clean unmount.

@@ -1383,6 +1383,27 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 	atomic64_inc(&s->cnt.tok_revokes);
 
 	if (tess_key_is_meta(q->key_type)) {
+		/*
+		 * Before revoking the cluster barrier, drain queued missed-copy
+		 * marks on the non-revoking commit worker while the barrier is
+		 * still held in RO. Revoke commits below skip mark_missed() so
+		 * revoking one metadata token never acquires unrelated metadata
+		 * tokens (e.g., INODE_FILE / InodeObj while revoking AllocRegion).
+		 */
+		if (q->key_type == TESS_KEY_META && !READ_ONCE(s->expelled)) {
+			bool drain;
+
+			tess_lock(s);
+			drain = tess_fs_has_missed(s->fs) &&
+				tess_tok_mode_key(s, TESS_KEY_META, 0) !=
+					TESS_MODE_NL;
+			tess_unlock(s);
+			if (drain) {
+				tess_revoke_at(q, "draining missed-copy marks");
+				queue_work(tm.wq, &s->commit_work);
+				flush_work(&s->commit_work);
+			}
+		}
 		tess_revoke_at(q, "waiting for the mount lock or the token's users");
 		held = begin_revoke_meta(s, q);
 		keep = kept_mode(held, q->mode);
@@ -1429,7 +1450,7 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 			}
 			if (!err && need && !done) {
 				tess_revoke_at(q, "committing the journal");
-				err = tess_commit_unlocked(s, false);
+				err = tess_commit_revoke_unlocked(s);
 				if (!err && q->key_type != TESS_KEY_META) {
 					tess_revoke_at(q, "checkpointing");
 					err = TESS_RUN(s, tess_fs_checkpoint_key(s->fs,
@@ -1439,7 +1460,7 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 				}
 			}
 			if (!err && need && !done) {
-				err = TESS_RUN(s, tess_fs_sync(s->fs));
+				err = TESS_RUN(s, tess_fs_sync_revoke(s->fs));
 				tess_revoke_at(q, "checkpointing");
 				if (!err)
 					err = TESS_RUN(s, tess_fs_checkpoint(s->fs));
@@ -1485,7 +1506,7 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 					tess_lock(s);
 				}
 				if (!READ_ONCE(s->expelled)) {
-					TESS_RUN(s, tess_fs_sync(s->fs));
+					TESS_RUN(s, tess_fs_sync_revoke(s->fs));
 					TESS_RUN(s, tess_fs_checkpoint(s->fs));
 					er = tess_fs_meta_tok_end_revoke(
 						s->fs, q->key_type, q->key_ino,
@@ -1558,7 +1579,7 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 			tess_revoke_at(q, "committing the write cache's retirement");
 			tess_lock(s);
 			if (tess_fs_data_in_log(s->fs))
-				err = TESS_RUN(s, tess_fs_sync(s->fs));
+				err = TESS_RUN(s, tess_fs_sync_revoke(s->fs));
 			if (!err && tess_fs_data_in_log(s->fs)) {
 				tess_revoke_at(q, "checkpointing the write cache");
 				err = TESS_RUN(s, tess_fs_checkpoint(s->fs));
