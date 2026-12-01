@@ -238,7 +238,7 @@ void tess_flock_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 /* Pid sent for an OFD lock (reported as -1, as locally). */
 #define TESS_PLOCK_OFD_PID U32_MAX
 /* How long a lock request waits for an unreachable or recovering home. */
-#define TESS_PLOCK_RETRY_MS 180000
+#define TESS_PLOCK_RETRY_MS (tess_tp.plock_retry_ms)
 
 struct plock_req {
 	u64 ino, owner, start, end;

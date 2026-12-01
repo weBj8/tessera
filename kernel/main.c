@@ -20,6 +20,7 @@
 #include "tessera.h"
 
 struct tess_module tm;
+struct tess_timing_policy tess_tp;
 
 /* ---- Rust runtime hooks (tess-kabi/src/kernel.rs) ---------------------- */
 
@@ -1112,6 +1113,7 @@ static int __init tessera_init(void)
 		INIT_HLIST_HEAD(&tm.calls_ht[i].head);
 	}
 	atomic64_set(&tm.next_cookie, 0);
+	tess_timing_policy(&tess_tp);
 	init_rwsem(&tm.served_sem);
 	mutex_init(&tm.mounts_lock);
 	INIT_LIST_HEAD(&tm.mounts);

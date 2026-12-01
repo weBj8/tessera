@@ -41,7 +41,7 @@ static inline void tok_event_b(struct tess_sb *s, int b)
 static void tok_wait_b(struct tess_sb *s, int b, long ev)
 {
 	wait_event_timeout(s->tok_wq[b], atomic_long_read(&s->tok_ev[b]) != ev,
-			   msecs_to_jiffies(1));
+			   msecs_to_jiffies(tess_tp.revoke_wait_ms));
 }
 
 void tess_tok_detach_all(struct tess_sb *s)
@@ -457,7 +457,7 @@ u8 tess_tok_stat_usable_fast(struct tess_sb *s, u64 ino, u64 *unit)
 
 /* A just-granted token is left alone this long so its requester can use it
  * once (anti-livelock), then revoked regardless. */
-#define TESS_REVOKE_GRACE_MS 100
+#define TESS_REVOKE_GRACE_MS (tess_tp.revoke_grace_ms)
 
 static inline void tok_inflight_begin(struct tess_sb *s)
 {

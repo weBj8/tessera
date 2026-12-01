@@ -1485,7 +1485,7 @@ impl Held {
 
 /// How long a contended token is kept after it is granted (ms): a batch
 /// of operations per handoff. The kernel forces a revoke after 100 ms.
-pub const HOLD_MS: u64 = 50;
+pub const HOLD_MS: u64 = crate::timing::TimingPolicy::DEFAULT.hold_ms as u64;
 
 /// A held contended inode record unit not used for this long (ms) goes at
 /// once: a node that took a shared directory's record for one lookup kept
@@ -1493,7 +1493,7 @@ pub const HOLD_MS: u64 = 50;
 /// record units: a file's range or object token sits unpinned between a
 /// writer's 1 MiB writes for longer than this, and releasing it there
 /// handed a shared file's ranges back and forth mid-batch.
-pub const HOLD_IDLE_MS: u64 = 5;
+pub const HOLD_IDLE_MS: u64 = crate::timing::TimingPolicy::DEFAULT.hold_idle_ms as u64;
 
 /// Keys kept [`HOLD_MS`] when contended: those of user files and
 /// directories (a shared directory, a shared file) and inode records. Not

@@ -33,11 +33,14 @@
 #define TESS_KERNEL
 #include "include/tess_kabi.h"
 
-#define TESS_TICK_MS 100
+/* Centralized timing policy populated at module init from tess-core (§9.5). */
+extern struct tess_timing_policy tess_tp;
+
+#define TESS_TICK_MS (tess_tp.tick_ms)
 
 #define TESS_FAILING_MAX 16
 /* A failing report is kept this long (tesserad reads it every second). */
-#define TESS_FAILING_MS 10000
+#define TESS_FAILING_MS (tess_tp.failing_ms)
 
 /* Sharded hash tables for pending RPC calls and active TCP connections (§11.10). */
 #define TESS_CALL_BITS 6
@@ -417,8 +420,8 @@ struct tess_disk {
  * fallocate and a write low on space run it at once. The pause is the
  * metanode's busy window (TESS_DIR_BUSY): shorter, a shipped unlink
  * waiting out a token's hold window (up to 100 ms) looked like one. */
-#define TESS_REAP_QUIET_MS 1000
-#define TESS_REAP_MAX_MS 10000
+#define TESS_REAP_QUIET_MS (tess_tp.reap_quiet_ms)
+#define TESS_REAP_MAX_MS (tess_tp.reap_max_ms)
 #define TESS_REAP_BATCH 16384
 
 /* Prefetch reads in flight per node (prefetchThreads, §11.5). */

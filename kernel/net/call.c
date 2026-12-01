@@ -24,12 +24,12 @@
  * the revokes over. */
 #define TESS_ACQUIRE_TIMEOUT (170 * HZ)
 /* Transient failures (peer down, epoch change) are retried this long. */
-#define TESS_RETRY_MS 30000
+#define TESS_RETRY_MS (tess_tp.call_retry_ms)
 /* A token held by a failed node is free once the node is declared failed
  * (failure_ms), its lease ran out (lease_ms) and its journal is replayed:
  * wait that long. */
-#define TESS_RECOVERY_RETRY_MS 180000
-#define TESS_RETRY_STEP_MS 100
+#define TESS_RECOVERY_RETRY_MS (tess_tp.recovery_retry_ms)
+#define TESS_RETRY_STEP_MS (tess_tp.retry_step_ms)
 
 static inline struct tess_call_bucket *call_bucket(u64 cookie)
 {
@@ -1438,7 +1438,7 @@ static void wait_nsd_fence(const u8 fs_id[16], u32 failed_node)
 						tm.serve_wq,
 						(u64)atomic64_read(&tm.fenced_epoch) >= rec_epoch ||
 							READ_ONCE(tm.stopping),
-						msecs_to_jiffies(200));
+						msecs_to_jiffies(tess_tp.call_backoff_ms));
 					if ((u64)atomic64_read(&tm.fenced_epoch) < rec_epoch)
 						all_reachable_ok = false;
 				}

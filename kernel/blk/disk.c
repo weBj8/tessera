@@ -279,7 +279,7 @@ static u32 member_state(struct tess_sb *s, struct tess_member *m)
 /* Transient failures of a disk's server are retried this long, unless
  * the disk is declared down meanwhile (the other block copies carry
  * on). */
-#define TESS_MEMBER_RETRY_MS 30000
+#define TESS_MEMBER_RETRY_MS (tess_tp.member_retry_ms)
 
 /*
  * Errors of a remote member that pass: its server is restarting, moving
@@ -789,7 +789,7 @@ static void copy_write_one(struct copy_write *w)
 	}
 	err = w->fn(s, c->disk, c->off, w->arg);
 	if (err && st == TESS_DISK_RECOVERING) {
-		unsigned long until = jiffies + msecs_to_jiffies(5000);
+		unsigned long until = jiffies + msecs_to_jiffies(tess_tp.disk_retry_ms);
 
 		/*
 		 * A copy being repaired takes every write like one that

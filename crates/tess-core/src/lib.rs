@@ -17,4 +17,5 @@ pub mod plock;
 pub mod policy;
 pub mod svc;
 pub mod sync;
+pub mod timing;
 pub mod tok;

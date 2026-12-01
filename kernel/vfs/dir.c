@@ -49,11 +49,11 @@
 #define TESS_DIR_TRIES 3
 /* A COMMIT to a metanode is retried this long over transient failures;
  * then the outcomes are checked (dir_verify). */
-#define TESS_DIR_COMMIT_MS 10000
+#define TESS_DIR_COMMIT_MS (tess_tp.dir_commit_ms)
 /* Outcomes kept per metanode between commits; past that, a metanode
  * that fails makes the next fsync fail. */
 #define TESS_DIR_CHECKS 1024
-#define TESS_DIR_RETRY_MS 100
+#define TESS_DIR_RETRY_MS (tess_tp.dir_retry_ms)
 
 /* What this node knows about one directory. */
 struct tess_dirm {

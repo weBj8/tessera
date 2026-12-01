@@ -1100,6 +1100,65 @@ impl core::fmt::Display for Show<'_> {
     }
 }
 
+/// Centralized timing and handoff policy constants exported from
+/// `tess-core::timing::TimingPolicy` (§9.5, C2).
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(non_camel_case_types)]
+pub struct tess_timing_policy {
+    pub hold_ms: u32,
+    pub hold_idle_ms: u32,
+    pub revoke_grace_ms: u32,
+    pub revoke_wait_ms: u32,
+    pub tick_ms: u32,
+    pub failing_ms: u32,
+    pub reap_quiet_ms: u32,
+    pub reap_max_ms: u32,
+    pub dir_commit_ms: u32,
+    pub dir_retry_ms: u32,
+    pub member_retry_ms: u32,
+    pub disk_retry_ms: u32,
+    pub call_retry_ms: u32,
+    pub recovery_retry_ms: u32,
+    pub retry_step_ms: u32,
+    pub call_backoff_ms: u32,
+    pub plock_retry_ms: u32,
+}
+
+/// Populate `*out` with `tess-core::timing::TimingPolicy::DEFAULT` (§9.5).
+///
+/// # Safety
+/// `out` must be a valid writable pointer to `tess_timing_policy`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_timing_policy(out: *mut tess_timing_policy) {
+    if out.is_null() {
+        return;
+    }
+    let p = tess_core::timing::TimingPolicy::DEFAULT;
+    // SAFETY: caller contract.
+    unsafe {
+        out.write(tess_timing_policy {
+            hold_ms: p.hold_ms,
+            hold_idle_ms: p.hold_idle_ms,
+            revoke_grace_ms: p.revoke_grace_ms,
+            revoke_wait_ms: p.revoke_wait_ms,
+            tick_ms: p.tick_ms,
+            failing_ms: p.failing_ms,
+            reap_quiet_ms: p.reap_quiet_ms,
+            reap_max_ms: p.reap_max_ms,
+            dir_commit_ms: p.dir_commit_ms,
+            dir_retry_ms: p.dir_retry_ms,
+            member_retry_ms: p.member_retry_ms,
+            disk_retry_ms: p.disk_retry_ms,
+            call_retry_ms: p.call_retry_ms,
+            recovery_retry_ms: p.recovery_retry_ms,
+            retry_step_ms: p.retry_step_ms,
+            call_backoff_ms: p.call_backoff_ms,
+            plock_retry_ms: p.plock_retry_ms,
+        });
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

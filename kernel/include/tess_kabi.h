@@ -801,6 +801,30 @@ struct tess_action {
   uint32_t tail_len;
 };
 
+/**
+ * Centralized timing and handoff policy constants exported from
+ * `tess-core::timing::TimingPolicy` (§9.5, C2).
+ */
+struct tess_timing_policy {
+  uint32_t hold_ms;
+  uint32_t hold_idle_ms;
+  uint32_t revoke_grace_ms;
+  uint32_t revoke_wait_ms;
+  uint32_t tick_ms;
+  uint32_t failing_ms;
+  uint32_t reap_quiet_ms;
+  uint32_t reap_max_ms;
+  uint32_t dir_commit_ms;
+  uint32_t dir_retry_ms;
+  uint32_t member_retry_ms;
+  uint32_t disk_retry_ms;
+  uint32_t call_retry_ms;
+  uint32_t recovery_retry_ms;
+  uint32_t retry_step_ms;
+  uint32_t call_backoff_ms;
+  uint32_t plock_retry_ms;
+};
+
 struct tess_ts {
   int64_t sec;
   uint32_t nsec;
@@ -1455,6 +1479,14 @@ bool tess_node_pop_action(struct tess_node *n, struct tess_action *out);
  * from the module's allocator).
  */
 uint8_t *tess_node_take_held(struct tess_node *n, size_t *cap);
+
+/**
+ * Populate `*out` with `tess-core::timing::TimingPolicy::DEFAULT` (§9.5).
+ *
+ * # Safety
+ * `out` must be a valid writable pointer to `tess_timing_policy`.
+ */
+void tess_timing_policy(struct tess_timing_policy *out);
 
 /**
  * Current `(node_id, incarnation)` of `n` (0, 0 before join), for tagging
