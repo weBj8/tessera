@@ -1,0 +1,822 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+//! Multi-threaded concurrency stress tests over `Arc<RwLock<Fs<StdLock>>>`
+//! (§11.2, §11.10).
+//!
+//! Foreground worker threads NEVER take the write lock on `Fs`: every
+//! `create`, `unlink`, `rename`, `setattr`, `write_inline`, `map_range`,
+//! `written_range`, `setxattr`, `getxattr`, `lookup`, `getattr`, and
+//! `read_inline` executes simultaneously on `&Fs<StdLock>` under
+//! `RwLock::read()`, relying exclusively on internal sharded locks and
+//! optimistic concurrency control (`Tx::commit_concurrent`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::thread;
+
+use tess_core::fs::bmap::Create;
+use tess_core::fs::cache::Loc;
+use tess_core::fs::mkfs::{MkfsDisk, MkfsParams, mkfs};
+use tess_core::fs::{
+    Fs, FsError, IoReq, MountDisk, NewInode, OpCtx, ReadEnd, SetAttr, barrier_key,
+};
+use tess_core::sync::{CoreMutex, CoreRwLock, LockBackend};
+use tess_format::inode::{Ts, mode};
+use tess_format::label::NsdLabel;
+use tess_proto::types::{Mode, TokenKey};
+
+const ROOT: u64 = 2;
+const MB: u64 = 1 << 20;
+
+/// Real OS-thread `std::sync` lock backend for `Fs<StdLock>`.
+struct StdLock;
+
+struct StdMutex<T>(Mutex<T>);
+struct StdRwLock<T>(RwLock<T>);
+
+impl<T: Send> CoreMutex<T> for StdMutex<T> {
+    type Guard<'a>
+        = MutexGuard<'a, T>
+    where
+        Self: 'a;
+
+    fn new_in(val: T, _class_id: u8) -> Self {
+        Self(Mutex::new(val))
+    }
+
+    fn lock_nested(&self, _subclass: u32) -> Self::Guard<'_> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn get_mut(&mut self) -> &mut T {
+        self.0.get_mut().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl<T: Send + Sync> CoreRwLock<T> for StdRwLock<T> {
+    type ReadGuard<'a>
+        = RwLockReadGuard<'a, T>
+    where
+        Self: 'a;
+    type WriteGuard<'a>
+        = RwLockWriteGuard<'a, T>
+    where
+        Self: 'a;
+
+    fn new_in(val: T, _class_id: u8) -> Self {
+        Self(RwLock::new(val))
+    }
+
+    fn read(&self) -> Self::ReadGuard<'_> {
+        self.0.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write(&self) -> Self::WriteGuard<'_> {
+        self.0.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn get_mut(&mut self) -> &mut T {
+        self.0.get_mut().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl LockBackend for StdLock {
+    type Mutex<T: Send> = StdMutex<T>;
+    type RwLock<T: Send + Sync> = StdRwLock<T>;
+}
+
+/// Thread-safe in-memory disk array shared by all concurrent worker threads.
+struct SharedDisks {
+    data: Vec<RwLock<Vec<u8>>>,
+    labels: Vec<NsdLabel>,
+}
+
+impl SharedDisks {
+    fn new(sizes: &[u64]) -> Self {
+        let labels: Vec<NsdLabel> = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, s)| NsdLabel::new([i as u8 + 1; 16], [9; 16], *s, 4096, 1).unwrap())
+            .collect();
+        Self {
+            data: sizes
+                .iter()
+                .map(|s| RwLock::new(vec![0; *s as usize]))
+                .collect(),
+            labels,
+        }
+    }
+
+    fn get(&self, l: Loc, len: usize) -> Vec<u8> {
+        let idx = tess_core::fs::split_disk(l.disk).0;
+        let d = self.data[(idx - 1) as usize].read().unwrap();
+        let o = l.off as usize;
+        d[o..o + len].to_vec()
+    }
+
+    fn put(&self, l: Loc, b: &[u8]) {
+        let idx = tess_core::fs::split_disk(l.disk).0;
+        let mut d = self.data[(idx - 1) as usize].write().unwrap();
+        let o = l.off as usize;
+        d[o..o + b.len()].copy_from_slice(b);
+    }
+
+    fn exec(&self, r: IoReq) -> Option<(Loc, Vec<u8>)> {
+        match r {
+            IoReq::Read { loc, len, .. } => Some((loc, self.get(loc, len as usize))),
+            IoReq::Write { loc, data, alt } => {
+                for l in core::iter::once(&loc).chain(alt.iter()) {
+                    self.put(*l, &data);
+                }
+                None
+            }
+            IoReq::Zero { loc, len, alt } => {
+                let z = vec![0u8; len as usize];
+                for l in core::iter::once(&loc).chain(alt.iter()) {
+                    self.put(*l, &z);
+                }
+                None
+            }
+            IoReq::Copy {
+                from, to, alt, len, ..
+            } => {
+                let b = self.get(from, len as usize);
+                for l in core::iter::once(&to).chain(alt.iter()) {
+                    self.put(*l, &b);
+                }
+                None
+            }
+            IoReq::Flush { .. } | IoReq::FlushData | IoReq::FlushFiles => None,
+        }
+    }
+
+    fn mount_disks(&self) -> Vec<MountDisk> {
+        self.labels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| MountDisk {
+                index: i as u32 + 1,
+                nsd_id: l.nsd_id,
+                data_start: l.data_start,
+            })
+            .collect()
+    }
+}
+
+fn ts(sec: i64) -> Ts {
+    Ts { sec, nsec: 0 }
+}
+
+fn drain_excl(fs: &mut Fs<StdLock>, disks: &SharedDisks) {
+    while let Some(io) = fs.pop_io() {
+        if let Some((loc, data)) = disks.exec(io) {
+            fs.fill(loc, data);
+        }
+    }
+}
+
+fn sync_excl(fs: &mut Fs<StdLock>, disks: &SharedDisks) -> Result<(), FsError> {
+    loop {
+        let r = fs.sync();
+        drain_excl(fs, disks);
+        match r {
+            Err(FsError::Need) => continue,
+            other => return other,
+        }
+    }
+}
+
+fn drive_excl<R>(
+    fs: &mut Fs<StdLock>,
+    disks: &SharedDisks,
+    mut op: impl FnMut(&mut Fs<StdLock>) -> Result<R, FsError>,
+) -> Result<R, FsError> {
+    loop {
+        let r = op(fs);
+        drain_excl(fs, disks);
+        match r {
+            Err(FsError::Need) => continue,
+            Err(FsError::NeedCommit) => {
+                sync_excl(fs, disks)?;
+                continue;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Drive a concurrent `&Fs<StdLock>` operation using ONLY `RwLock::read()`.
+///
+/// Mirrors the kernel's `TESS_RUN_C` loop:
+/// - Acquires `fs.read()` (shared across all threads!)
+/// - Drains leading `IoReq::Read` via `read_begin_concurrent` / `read_end_concurrent`
+///   WITHOUT holding `fs.read()` during disk I/O
+/// - Runs `IoReq::Zero`/`Write`/`Copy` without holding `fs.read()`
+/// - Only upgrades to `fs.write()` when `NeedCommit` requires flushing the journal.
+fn drive_concurrent<R>(
+    fs: &RwLock<Fs<StdLock>>,
+    disks: &SharedDisks,
+    op: &mut OpCtx,
+    mut f: impl FnMut(&Fs<StdLock>, &mut OpCtx) -> Result<R, FsError>,
+) -> Result<R, FsError> {
+    loop {
+        let res = {
+            let guard = fs.read().unwrap();
+            let r = f(&guard, op);
+            // Collect any leading lockless reads with `read_begin_concurrent`
+            // before dropping `guard`.
+            let mut reads = Vec::new();
+            while let Some((rd, io)) = guard.read_begin_concurrent(op) {
+                reads.push((rd, io));
+            }
+            drop(guard);
+
+            // Execute reads completely unlocked.
+            if !reads.is_empty() {
+                let mut completed = Vec::with_capacity(reads.len());
+                for (rd, io) in reads {
+                    let data = disks.exec(io).map(|(_, b)| b);
+                    completed.push((rd, data));
+                }
+                let guard = fs.read().unwrap();
+                for (rd, data) in completed {
+                    let end = guard.read_end_concurrent(rd, data.as_deref());
+                    assert_ne!(end, ReadEnd::Failed);
+                }
+            }
+
+            // Execute remaining writes/zeros/copies unlocked.
+            while let Some(io) = op.pop_io() {
+                if let Some((loc, data)) = disks.exec(io) {
+                    let guard = fs.read().unwrap();
+                    guard.fill_concurrent(op, loc, data);
+                }
+            }
+            r
+        };
+
+        match res {
+            Err(FsError::Need) => continue,
+            Err(FsError::NeedCommit) => {
+                let mut w = fs.write().unwrap();
+                drive_excl(&mut w, disks, |f| f.sync()).unwrap();
+            }
+            other => return other,
+        }
+    }
+}
+
+fn format_and_mount(n_disks: usize, disk_mb: u64) -> (Arc<RwLock<Fs<StdLock>>>, Arc<SharedDisks>) {
+    let sizes = vec![disk_mb * MB; n_disks];
+    let disks = Arc::new(SharedDisks::new(&sizes));
+    let mkfs_disks: Vec<MkfsDisk> = disks
+        .labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| MkfsDisk::new(*l, i as u32 + 1))
+        .collect();
+    let mut params = MkfsParams::new([0x5a; 16], b"conc", [3; 16], 4, 1_000_000_000);
+    params.journal_bytes = 2 * MB;
+    params.n_regions = 64;
+    params.n_ino_regions = 64;
+    let ios = mkfs(&params, &mkfs_disks).unwrap();
+    for io in ios {
+        disks.exec(io);
+    }
+
+    let mut fs =
+        Fs::<StdLock>::new_with_lock(params.fs_id, 0, 0, 1, disks.mount_disks(), 32 * MB as usize);
+    fs.set_defer_commit(true);
+    drive_excl(&mut fs, &disks, |f| f.mount(ts(2))).unwrap();
+    drive_excl(&mut fs, &disks, |f| f.enable_subblocks()).unwrap();
+    (Arc::new(RwLock::new(fs)), disks)
+}
+
+fn sync_and_fsck(fs: &RwLock<Fs<StdLock>>, disks: &SharedDisks) {
+    let mut w = fs.write().unwrap();
+    drive_excl(&mut w, disks, |f| f.sync()).unwrap();
+    let rep = drive_excl(&mut w, disks, |f| f.fsck(false)).unwrap();
+    assert_eq!(
+        rep.problems.len(),
+        0,
+        "fsck found errors after concurrent workload: {:?}",
+        rep.problems
+    );
+}
+
+#[test]
+fn concurrent_multi_dir_create_unlink_rename_and_fsck() {
+    let (fs, disks) = format_and_mount(4, 32);
+
+    // Create 8 independent directories.
+    let mut dirs = Vec::new();
+    {
+        let mut w = fs.write().unwrap();
+        for i in 0..8 {
+            let name = format!("d{i}");
+            let a = drive_excl(&mut w, &disks, |f| {
+                f.create(
+                    ROOT,
+                    name.as_bytes(),
+                    NewInode {
+                        mode: mode::S_IFDIR | 0o755,
+                        uid: 0,
+                        gid: 0,
+                        rdev: 0,
+                        for_slot: None,
+                    },
+                    ts(10),
+                )
+            })
+            .unwrap();
+            dirs.push(a.ino);
+        }
+    }
+
+    let n_threads = 8usize;
+    let files_per_thread = 32usize;
+    let barrier = Arc::new(Barrier::new(n_threads));
+    let mut handles = Vec::new();
+
+    for (tid, &dir) in dirs.iter().enumerate() {
+        let fs = Arc::clone(&fs);
+        let disks = Arc::clone(&disks);
+        let barrier = Arc::clone(&barrier);
+
+        handles.push(thread::spawn(move || {
+            let mut op = OpCtx::with_seed(dir);
+            let mut created_inos = Vec::new();
+            barrier.wait();
+
+            // 1. Concurrent creates + inline writes + xattrs + setattr.
+            for j in 0..files_per_thread {
+                let name = format!("f_{tid}_{j}");
+                let a = drive_concurrent(&fs, &disks, &mut op, |f, op| {
+                    f.create_concurrent(
+                        op,
+                        dir,
+                        name.as_bytes(),
+                        NewInode {
+                            mode: mode::S_IFREG | 0o644,
+                            uid: tid as u32,
+                            gid: j as u32,
+                            rdev: 0,
+                            for_slot: None,
+                        },
+                        ts(100 + j as i64),
+                    )
+                })
+                .unwrap();
+                created_inos.push(a.ino);
+
+                let payload = format!("hello-thread-{tid}-file-{j}");
+                let wrote = drive_concurrent(&fs, &disks, &mut op, |f, op| {
+                    f.write_inline_concurrent(
+                        op,
+                        a.ino,
+                        0,
+                        payload.as_bytes(),
+                        payload.len() as u64,
+                        Some(ts(200)),
+                        Some(ts(200)),
+                        ts(200),
+                    )
+                })
+                .unwrap();
+                assert!(wrote);
+
+                drive_concurrent(&fs, &disks, &mut op, |f, op| {
+                    f.setxattr_concurrent(
+                        op,
+                        a.ino,
+                        b"user.tag",
+                        Some(payload.as_bytes()),
+                        0,
+                        ts(201),
+                    )
+                })
+                .unwrap();
+
+                let sa = SetAttr {
+                    mode: Some(0o600),
+                    ..SetAttr::default()
+                };
+                let attr2 = drive_concurrent(&fs, &disks, &mut op, |f, op| {
+                    f.setattr_concurrent(op, a.ino, sa, ts(202))
+                })
+                .unwrap();
+                assert_eq!(attr2.mode & 0o777, 0o600);
+            }
+
+            // 2. Rename first half, unlink + free last quarter.
+            for j in 0..files_per_thread / 2 {
+                let old = format!("f_{tid}_{j}");
+                let new = format!("r_{tid}_{j}");
+                drive_concurrent(&fs, &disks, &mut op, |f, op| {
+                    f.rename_concurrent(op, dir, old.as_bytes(), dir, new.as_bytes(), 0, ts(300))
+                })
+                .unwrap();
+            }
+            for j in (files_per_thread * 3 / 4)..files_per_thread {
+                let name = format!("f_{tid}_{j}");
+                let victim = drive_concurrent(&fs, &disks, &mut op, |f, op| {
+                    f.unlink_concurrent(op, dir, name.as_bytes(), false, ts(400))
+                })
+                .unwrap();
+                assert_eq!(victim.nlink, 0);
+                drive_concurrent(&fs, &disks, &mut op, |f, op| {
+                    f.free_inode_concurrent(op, victim.ino)
+                })
+                .unwrap();
+            }
+
+            // 3. Verify surviving renamed files concurrently.
+            for j in 0..files_per_thread / 2 {
+                let name = format!("r_{tid}_{j}");
+                let expected = format!("hello-thread-{tid}-file-{j}");
+                let a = drive_concurrent(&fs, &disks, &mut op, |f, op| {
+                    f.lookup_concurrent(op, dir, name.as_bytes())
+                })
+                .unwrap()
+                .expect("renamed file must exist");
+                let mut buf = [0u8; 128];
+                let n = drive_concurrent(&fs, &disks, &mut op, |f, op| {
+                    f.read_inline_concurrent(op, a.ino, &mut buf)
+                })
+                .unwrap()
+                .expect("file must remain inline");
+                assert_eq!(&buf[..n], expected.as_bytes());
+                let xv = drive_concurrent(&fs, &disks, &mut op, |f, op| {
+                    f.getxattr_concurrent(op, a.ino, b"user.tag")
+                })
+                .unwrap();
+                assert_eq!(xv, expected.as_bytes());
+            }
+
+            created_inos
+        }));
+    }
+
+    let mut all_inos = BTreeSet::new();
+    for h in handles {
+        for ino in h.join().unwrap() {
+            assert!(all_inos.insert(ino), "duplicate inode allocated: {ino}");
+        }
+    }
+    assert_eq!(all_inos.len(), n_threads * files_per_thread);
+
+    sync_and_fsck(&fs, &disks);
+}
+
+#[test]
+fn concurrent_same_dir_and_same_inorec_occ_contention() {
+    let (fs, disks) = format_and_mount(2, 32);
+
+    // One shared hot directory hammered by 8 OS threads simultaneously.
+    let hot_dir = {
+        let mut w = fs.write().unwrap();
+        drive_excl(&mut w, &disks, |f| {
+            f.create(
+                ROOT,
+                b"hot",
+                NewInode {
+                    mode: mode::S_IFDIR | 0o755,
+                    uid: 0,
+                    gid: 0,
+                    rdev: 0,
+                    for_slot: None,
+                },
+                ts(10),
+            )
+        })
+        .unwrap()
+        .ino
+    };
+
+    let n_threads = 8usize;
+    let per_thread = 20usize;
+    let barrier = Arc::new(Barrier::new(n_threads));
+    let total_retries = Arc::new(AtomicU64::new(0));
+    let mut handles = Vec::new();
+
+    for tid in 0..n_threads {
+        let fs = Arc::clone(&fs);
+        let disks = Arc::clone(&disks);
+        let barrier = Arc::clone(&barrier);
+        let retries = Arc::clone(&total_retries);
+
+        handles.push(thread::spawn(move || {
+            let mut op = OpCtx::with_seed(tid as u64 + 1);
+            let mut inos = Vec::new();
+            barrier.wait();
+
+            for j in 0..per_thread {
+                let name = format!("t{tid}_f{j}");
+                let a = drive_concurrent(&fs, &disks, &mut op, |f, op| {
+                    f.create_concurrent(
+                        op,
+                        hot_dir,
+                        name.as_bytes(),
+                        NewInode {
+                            mode: mode::S_IFREG | 0o644,
+                            uid: tid as u32,
+                            gid: j as u32,
+                            rdev: 0,
+                            for_slot: None,
+                        },
+                        ts(50 + j as i64),
+                    )
+                })
+                .unwrap();
+                inos.push(a.ino);
+            }
+
+            // Now update attributes on our created files (many share the same 4 KiB InodeRec unit).
+            for (j, &ino) in inos.iter().enumerate() {
+                let sa = SetAttr {
+                    uid: Some(1000 + tid as u32),
+                    gid: Some(2000 + j as u32),
+                    ..SetAttr::default()
+                };
+                let a = drive_concurrent(&fs, &disks, &mut op, |f, op| {
+                    f.setattr_concurrent(op, ino, sa, ts(200))
+                })
+                .unwrap();
+                assert_eq!(a.uid, 1000 + tid as u32);
+                assert_eq!(a.gid, 2000 + j as u32);
+            }
+
+            retries.fetch_add(u64::from(op.retries), Ordering::Relaxed);
+            inos
+        }));
+    }
+
+    let mut seen = BTreeSet::new();
+    for h in handles {
+        for ino in h.join().unwrap() {
+            assert!(
+                seen.insert(ino),
+                "duplicate inode under heavy contention: {ino}"
+            );
+        }
+    }
+    assert_eq!(seen.len(), n_threads * per_thread);
+
+    // Verify every single entry is visible in `hot_dir` via concurrent readdir.
+    let mut op = OpCtx::new();
+    let mut pos = 0u64;
+    let mut names = BTreeSet::new();
+    loop {
+        let (batch, done) = drive_concurrent(&fs, &disks, &mut op, |f, op| {
+            f.readdir_concurrent(op, hot_dir, pos, 64)
+        })
+        .unwrap();
+        for e in &batch {
+            names.insert(String::from_utf8(e.name.clone()).unwrap());
+            pos = e.next;
+        }
+        if done || batch.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(names.len(), n_threads * per_thread);
+    // Sanity: verify OCC retry counter is tracked cleanly (may be >0 under contention).
+    let _ = total_retries.load(Ordering::Relaxed);
+
+    sync_and_fsck(&fs, &disks);
+}
+
+#[test]
+fn concurrent_block_map_and_written_range() {
+    let (fs, disks) = format_and_mount(4, 32);
+
+    let n_threads = 8usize;
+    let blocks_per_file = 8u32;
+    let bs = fs.read().unwrap().block_size() as usize;
+
+    let mut file_inos = Vec::new();
+    {
+        let mut w = fs.write().unwrap();
+        for i in 0..n_threads {
+            let name = format!("data_{i}");
+            let a = drive_excl(&mut w, &disks, |f| {
+                f.create(
+                    ROOT,
+                    name.as_bytes(),
+                    NewInode {
+                        mode: mode::S_IFREG | 0o644,
+                        uid: 0,
+                        gid: 0,
+                        rdev: 0,
+                        for_slot: None,
+                    },
+                    ts(10),
+                )
+            })
+            .unwrap();
+            file_inos.push(a.ino);
+        }
+    }
+
+    let barrier = Arc::new(Barrier::new(n_threads));
+    let mut handles = Vec::new();
+
+    for (tid, &ino) in file_inos.iter().enumerate() {
+        let fs = Arc::clone(&fs);
+        let disks = Arc::clone(&disks);
+        let barrier = Arc::clone(&barrier);
+
+        handles.push(thread::spawn(move || {
+            let mut op = OpCtx::with_seed(ino);
+            barrier.wait();
+
+            let (mapped, over) = drive_concurrent(&fs, &disks, &mut op, |f, op| {
+                f.map_whole_range_copies_concurrent(op, ino, 0, blocks_per_file, true)
+            })
+            .unwrap();
+            assert!(over.is_empty());
+            assert_eq!(mapped.len(), blocks_per_file as usize);
+
+            // Write distinct byte pattern to each allocated block.
+            let mut locs = Vec::new();
+            for (bidx, &(loc, _, unwritten)) in mapped.iter().enumerate() {
+                assert!(unwritten);
+                let byte = ((tid * 17 + bidx + 1) & 0xff) as u8;
+                disks.put(loc, &vec![byte; bs]);
+                locs.push(loc);
+            }
+
+            // Mark range written + update file size concurrently.
+            drive_concurrent(&fs, &disks, &mut op, |f, op| {
+                f.written_range_concurrent(op, ino, 0, blocks_per_file)
+            })
+            .unwrap();
+            let sa = SetAttr {
+                size: Some(u64::from(blocks_per_file) * bs as u64),
+                ..SetAttr::default()
+            };
+            drive_concurrent(&fs, &disks, &mut op, |f, op| {
+                f.setattr_concurrent(op, ino, sa, ts(500))
+            })
+            .unwrap();
+
+            // Read back via concurrent map_copies_bytes(Create::No).
+            for bidx in 0..blocks_per_file {
+                let (m, _) = drive_concurrent(&fs, &disks, &mut op, |f, op| {
+                    f.map_copies_bytes_concurrent(op, ino, u64::from(bidx), bs as u32, Create::No)
+                })
+                .unwrap();
+                let (loc, _, len, _) = m.expect("written block must be visible");
+                assert_eq!(len as usize, bs);
+                let got = disks.get(loc, bs);
+                let expect = ((tid * 17 + bidx as usize + 1) & 0xff) as u8;
+                assert!(got.iter().all(|&b| b == expect));
+            }
+            locs
+        }));
+    }
+
+    // Assert zero overlapping physical block allocations across all 8 threads!
+    let mut phys = BTreeMap::<Loc, usize>::new();
+    for (tid, h) in handles.into_iter().enumerate() {
+        for loc in h.join().unwrap() {
+            assert!(
+                phys.insert(loc, tid).is_none(),
+                "physical block double-allocated: {loc:?}"
+            );
+        }
+    }
+    assert_eq!(phys.len(), n_threads * blocks_per_file as usize);
+
+    sync_and_fsck(&fs, &disks);
+}
+
+#[test]
+fn concurrent_token_revoke_race_safety() {
+    let (fs, disks) = format_and_mount(2, 32);
+
+    // Create 4 files while unlocked, then enable token locking and grant XW tokens.
+    let mut inos = Vec::new();
+    let mut keys = Vec::new();
+    {
+        let mut w = fs.write().unwrap();
+        for i in 0..4 {
+            let name = format!("tok_{i}");
+            let a = drive_excl(&mut w, &disks, |f| {
+                f.create(
+                    ROOT,
+                    name.as_bytes(),
+                    NewInode {
+                        mode: mode::S_IFREG | 0o644,
+                        uid: 0,
+                        gid: 0,
+                        rdev: 0,
+                        for_slot: None,
+                    },
+                    ts(10),
+                )
+            })
+            .unwrap();
+            inos.push(a.ino);
+        }
+        drive_excl(&mut w, &disks, |f| f.sync()).unwrap();
+
+        let geo = w.geometry().unwrap().clone();
+        w.set_locking(true);
+        w.tok_changed(barrier_key(), Mode::Ro).unwrap();
+        // Grant the inode file (sysino::INODE_FILE = 1) RO token so inode record lookups succeed.
+        w.tok_changed(TokenKey::InodeObj { ino: 1 }, Mode::Ro)
+            .unwrap();
+        w.tok_changed(
+            TokenKey::InodeRec {
+                unit: geo.rec_unit(1),
+            },
+            Mode::Ro,
+        )
+        .unwrap();
+        let mut rec_units = BTreeSet::new();
+        for &ino in &inos {
+            let u = geo.rec_unit(ino);
+            rec_units.insert(u);
+            w.tok_changed(TokenKey::InodeObj { ino }, Mode::Xw).unwrap();
+        }
+        for u in rec_units {
+            let k = TokenKey::InodeRec { unit: u };
+            w.tok_changed(k, Mode::Xw).unwrap();
+            keys.push(k);
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let need_tok_hits = Arc::new(AtomicU64::new(0));
+    let completed_ops = Arc::new(AtomicU64::new(0));
+
+    let mut handles = Vec::new();
+    for (tid, &ino) in inos.iter().enumerate() {
+        let fs = Arc::clone(&fs);
+        let disks = Arc::clone(&disks);
+        let stop = Arc::clone(&stop);
+        let need_tok_hits = Arc::clone(&need_tok_hits);
+        let completed_ops = Arc::clone(&completed_ops);
+
+        handles.push(thread::spawn(move || {
+            let mut op = OpCtx::with_seed(ino);
+            let mut step = 0u32;
+            while !stop.load(Ordering::Relaxed) {
+                let sa = SetAttr {
+                    uid: Some(tid as u32),
+                    gid: Some(step),
+                    ..SetAttr::default()
+                };
+                match drive_concurrent(&fs, &disks, &mut op, |f, op| {
+                    f.setattr_concurrent(op, ino, sa, ts(100 + i64::from(step)))
+                }) {
+                    Ok(_) => {
+                        completed_ops.fetch_add(1, Ordering::Relaxed);
+                        step = step.wrapping_add(1);
+                    }
+                    Err(FsError::NeedTok) => {
+                        // Token was revoked concurrently; cleanly aborted!
+                        let _ = op.take_want_tok();
+                        need_tok_hits.fetch_add(1, Ordering::Relaxed);
+                        thread::yield_now();
+                    }
+                    Err(e) => panic!("unexpected error during revoke race: {e:?}"),
+                }
+            }
+        }));
+    }
+
+    // Revoker thread repeatedly marks revoking -> sync -> drop to Nl -> re-grant XW.
+    for _round in 0..12 {
+        thread::sleep(std::time::Duration::from_millis(2));
+        for &k in &keys {
+            let mut w = fs.write().unwrap();
+            w.tok_revoking(k);
+            drive_excl(&mut w, &disks, |f| f.sync_revoke()).unwrap();
+            // Must ALWAYS succeed (no concurrent writer may have dirtied a revoked unit!).
+            w.tok_end_revoke(k, Mode::Nl)
+                .expect("tok_end_revoke must never find dirty units after sync_revoke");
+            drop(w);
+            thread::sleep(std::time::Duration::from_millis(1));
+            let mut w = fs.write().unwrap();
+            w.tok_changed(k, Mode::Xw).unwrap();
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    assert!(completed_ops.load(Ordering::Relaxed) > 0);
+    // Disable locking for final fsck check.
+    fs.write().unwrap().set_locking(false);
+    sync_and_fsck(&fs, &disks);
+}

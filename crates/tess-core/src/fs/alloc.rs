@@ -7,15 +7,21 @@
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use tess_format::addr::{BlockPtr, DiskAddr};
 use tess_format::block::BlockType;
 use tess_format::inomap::{INOS_PER_REGION, InoMap, InoMapRef, InoState};
 use tess_format::region::{Segment, SegmentRef};
 
+use crate::sync::{CellLock, CoreMutex, CoreRwLock, LockBackend, lock_class};
+
 use super::bmap::Create;
 use super::geo::{Use, sysino};
 use super::{Ctx, FsError};
+
+/// Number of independent allocation-region lock stripes (§11.2, §11.10).
+pub const ALLOC_STRIPES: usize = 64;
 
 /// Free blocks only operations that free space may take (§10.6), as this
 /// node counts them.
@@ -56,72 +62,98 @@ pub struct Cursor {
     ino_unit: BTreeMap<u32, u64>,
 }
 
+/// One allocation-region lock stripe (`region_id & 63`, §11.2).
 #[derive(Debug, Default)]
-pub struct AllocState {
-    /// Block regions in preference order.
-    pub regions: Vec<u32>,
-    /// Inode regions in preference order.
-    pub ino_regions: Vec<u32>,
-    /// Preferred region index per allocation pool (`u16::MAX` for metadata),
-    /// preventing metadata and data pools from contending on one global cursor.
-    pool_region: BTreeMap<u16, usize>,
+struct AllocStripe {
     /// Per-region sharded allocation cursors (`region -> RegionAlloc`).
     region_alloc: BTreeMap<u32, RegionAlloc>,
-    /// Next inode to try per inode region (the search wraps around).
-    pub ino_hint: BTreeMap<u32, u64>,
-    /// Per node the inodes are for (by its position, see
-    /// [`region_order`]): the next inode of the record unit last given to
-    /// it. A unit holds the records of one node's files only, so no
-    /// node's stat or unlink takes the record token from a node working
-    /// on another file of the unit.
-    pub ino_unit: BTreeMap<u32, u64>,
-    /// This node's position among the `n_nodes` configured nodes (its
-    /// log slot).
-    pub node_pos: u32,
-    pub n_nodes: u32,
+    /// Next inode to try per inode region.
+    ino_hint: BTreeMap<u32, u64>,
+    /// Per-node last record-unit inode cursor.
+    ino_unit: BTreeMap<u32, u64>,
+}
+
+/// Cold / commit-time global allocator state guarded by `ALLOC_GLOBAL`.
+#[derive(Debug, Default)]
+pub struct AllocGlobal {
+    /// Preferred region index per allocation pool (`u16::MAX` for metadata).
+    pub pool_region: BTreeMap<u16, usize>,
     /// `(disk, block) -> (subblock_mask, whole_freed_count)` freed since the
     /// last durable journal commit (§10.3).
-    quarantine: BTreeMap<(u32, u64), (u32, u32)>,
-    /// Subblock spans freed by a commit whose I/O runs on
-    /// ([`super::ops::Fs::sync_begin`]): reusable once it is durable.
-    committing: BTreeMap<(u32, u64), (u32, u32)>,
-    /// Free blocks, from the mount-time scan plus committed changes.
-    pub free_blocks: u64,
+    pub quarantine: BTreeMap<(u32, u64), (u32, u32)>,
+    /// Subblock spans freed by a commit whose I/O runs on (`sync_begin`).
+    pub committing: BTreeMap<(u32, u64), (u32, u32)>,
     /// Per-disk local free block count (mount count plus committed changes).
     pub disk_free: BTreeMap<u32, u64>,
     /// Set when a non-freeing data allocation hits `FsError::NoSpace` (§17.3).
     pub data_nospace: bool,
-    /// The operation running frees space (unlink, truncate, punch): it
-    /// may use the reserve (§10.6).
+    /// Legacy exclusive-path freeing flag (concurrent paths use `Ctx::freeing`).
     pub freeing: bool,
-    /// Disks that are down (their NSDs, §6.4): nothing new goes to them,
-    /// so a block's copies land on disks that can be written now.
+    /// Disks that are down (their NSDs, §6.4).
     pub down: BTreeSet<u32>,
-    /// Of `down`, those being repaired (written, not read, §12.7): the
-    /// repair may put missing copies there.
+    /// Of `down`, those being repaired (written, not read, §12.7).
     pub recovering: BTreeSet<u32>,
-    /// Block pointers and generations of alloc map segments by `(map
-    /// inode, logical)`, filled at mount (the free count reads every
-    /// segment): an allocation inside a block map walk (an indirect block
-    /// of a growing file) then needs no second, nested walk of the alloc
-    /// map file, which overflowed the kernel stack. The pointers change
-    /// only under the barrier (disks added, metadata copies repaired):
-    /// dropped when it comes back, updated by the repair.
-    pub segs: BTreeMap<(u64, u64), (BlockPtr, u32)>,
-    /// Keys of `segs` filled by the operation running now: forgotten if
-    /// it fails (they may hold its uncommitted pointers).
+    /// Keys of `segs` filled by an exclusive-path operation (forgotten on rollback).
     pub segs_added: Vec<(u64, u64)>,
-    /// Segment lookups deferred to the top of the stack. Boxed: `Fs` is
-    /// built on the kernel stack.
+    /// Deferred segment lookups for exclusive-path operations.
     pub seg_wait: alloc::boxed::Box<SegWait>,
-    /// Cluster-wide counts of the allocation manager (§10.7). Boxed: `Fs`
-    /// is built on the kernel stack.
+    /// Cluster-wide counts of the allocation manager (§10.7).
     pub mgr: alloc::boxed::Box<MgrState>,
-    /// The count of the maps in progress: maps larger than the cache are
-    /// counted over several rounds (§10.7).
+    /// The count of the maps in progress.
     counting: Option<alloc::boxed::Box<Partial>>,
     /// A separate, resumable per-disk or per-pool statistics scan.
     stats_counting: Option<(Vec<u32>, alloc::boxed::Box<Partial>)>,
+}
+
+/// Sharded GPFS-aligned allocator state (§10.1, §11.2, §11.10).
+pub struct AllocState<L: LockBackend = CellLock> {
+    /// Block regions in preference order.
+    regions: L::RwLock<Vec<u32>>,
+    /// Inode regions in preference order.
+    ino_regions: L::RwLock<Vec<u32>>,
+    /// 64 independent region lock stripes (`region & 63`).
+    stripes: Vec<L::Mutex<AllocStripe>>,
+    /// Block pointers and generations of alloc map segments by `(map_ino, logical)`.
+    #[allow(clippy::type_complexity)]
+    segs: L::RwLock<BTreeMap<(u64, u64), (BlockPtr, u32)>>,
+    /// This node's position among the `n_nodes` configured nodes (its log slot).
+    pub node_pos: u32,
+    pub n_nodes: u32,
+    /// Free blocks, from the mount-time scan plus committed changes.
+    free_blocks: AtomicU64,
+    /// Fast count of quarantined + committing entries (0 skips lock on hot allocs).
+    quarantine_count: AtomicUsize,
+    /// Fast count of down disks (0 skips lock on hot allocs).
+    down_count: AtomicUsize,
+    /// Concurrent allocation spread rotor.
+    alloc_rotor: AtomicUsize,
+    /// Cold/commit-time state.
+    global: L::Mutex<AllocGlobal>,
+}
+
+impl<L: LockBackend> Default for AllocState<L> {
+    fn default() -> Self {
+        let mut stripes = Vec::with_capacity(ALLOC_STRIPES);
+        for _ in 0..ALLOC_STRIPES {
+            stripes.push(L::Mutex::new_in(
+                AllocStripe::default(),
+                lock_class::ALLOC_STRIPE,
+            ));
+        }
+        Self {
+            regions: L::RwLock::new_in(Vec::new(), lock_class::ALLOC_GLOBAL),
+            ino_regions: L::RwLock::new_in(Vec::new(), lock_class::ALLOC_GLOBAL),
+            stripes,
+            segs: L::RwLock::new_in(BTreeMap::new(), lock_class::ALLOC_GLOBAL),
+            node_pos: 0,
+            n_nodes: 0,
+            free_blocks: AtomicU64::new(0),
+            quarantine_count: AtomicUsize::new(0),
+            down_count: AtomicUsize::new(0),
+            alloc_rotor: AtomicUsize::new(0),
+            global: L::Mutex::new_in(AllocGlobal::default(), lock_class::ALLOC_GLOBAL),
+        }
+    }
 }
 
 /// A report sent and not answered yet.
@@ -472,26 +504,226 @@ pub struct SegWait {
     pub tried: BTreeSet<(u64, u64)>,
 }
 
-impl AllocState {
-    /// Region preference for `node` among `n_nodes` (see
-    /// [`region_order`]).
+impl<L: LockBackend> AllocState<L> {
+    /// Region preference for `node` among `n_nodes` (see [`region_order`]).
     pub fn new(n_regions: u32, n_ino_regions: u32, node_pos: u32, n_nodes: u32) -> Self {
-        Self {
-            regions: region_order(n_regions, node_pos, n_nodes),
-            ino_regions: region_order(n_ino_regions, node_pos, n_nodes),
+        let s = Self {
             node_pos,
             n_nodes,
             ..Self::default()
+        };
+        *s.regions.write() = region_order(n_regions, node_pos, n_nodes);
+        *s.ino_regions.write() = region_order(n_ino_regions, node_pos, n_nodes);
+        s
+    }
+
+    #[inline]
+    fn stripe(&self, key: u32) -> Option<&L::Mutex<AllocStripe>> {
+        self.stripes.get((key as usize) & (ALLOC_STRIPES - 1))
+    }
+
+    /// Expand this node's striped inode region order when `n_ino_regions` grows online (§18.3).
+    pub fn grow_ino_regions(&self, n_ino_regions: u32) {
+        let mut r = self.ino_regions.write();
+        if n_ino_regions as usize > r.len() {
+            *r = region_order(n_ino_regions, self.node_pos, self.n_nodes);
         }
     }
 
-    /// Expand this node's striped inode region order when `n_ino_regions`
-    /// grows online (§18.3).
-    pub fn grow_ino_regions(&mut self, n_ino_regions: u32) {
-        if n_ino_regions as usize > self.ino_regions.len() {
-            self.ino_regions = region_order(n_ino_regions, self.node_pos, self.n_nodes);
+    pub fn regions_len(&self) -> usize {
+        self.regions.read().len()
+    }
+
+    pub fn region_at(&self, idx: usize) -> Option<u32> {
+        self.regions.read().get(idx).copied()
+    }
+
+    pub fn ino_regions_snapshot(&self) -> Vec<u32> {
+        self.ino_regions.read().clone()
+    }
+
+    pub fn next_spread_seed(&self, base: u64) -> u64 {
+        let r = self.alloc_rotor.fetch_add(1, Ordering::Relaxed) as u64;
+        base.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ r
+    }
+
+    // ---- Segment pointer cache (shared RwLock) -----------------------------
+
+    pub fn seg_get(&self, k: &(u64, u64)) -> Option<(BlockPtr, u32)> {
+        self.segs.read().get(k).copied()
+    }
+
+    pub fn seg_contains(&self, k: &(u64, u64)) -> bool {
+        self.segs.read().contains_key(k)
+    }
+
+    pub fn seg_insert(&self, k: (u64, u64), v: (BlockPtr, u32)) {
+        self.segs.write().insert(k, v);
+    }
+
+    pub fn remove_seg(&self, k: &(u64, u64)) {
+        self.segs.write().remove(k);
+    }
+
+    pub fn clear_segs(&self) {
+        self.segs.write().clear();
+    }
+
+    pub fn segs_added_len(&self) -> usize {
+        self.global.lock().segs_added.len()
+    }
+
+    pub fn push_segs_added(&self, k: (u64, u64)) {
+        self.global.lock().segs_added.push(k);
+    }
+
+    pub fn clear_segs_added(&self) {
+        self.global.lock().segs_added.clear();
+    }
+
+    pub fn rollback_segs_added(&self, to_len: usize) {
+        let mut removed = Vec::new();
+        {
+            let mut g = self.global.lock();
+            while g.segs_added.len() > to_len {
+                if let Some(k) = g.segs_added.pop() {
+                    removed.push(k);
+                }
+            }
+        }
+        if !removed.is_empty() {
+            let mut segs = self.segs.write();
+            for k in removed {
+                segs.remove(&k);
+            }
         }
     }
+
+    pub fn clear_seg_wait_tried(&self) {
+        self.global.lock().seg_wait.tried.clear();
+    }
+
+    pub fn clear_seg_wait(&self) {
+        let mut g = self.global.lock();
+        g.seg_wait.want.clear();
+        g.seg_wait.tried.clear();
+    }
+
+    // ---- Down / recovering disk fast checks --------------------------------
+
+    #[inline]
+    pub fn has_down(&self) -> bool {
+        self.down_count.load(Ordering::Acquire) != 0
+    }
+
+    #[inline]
+    pub fn is_down(&self, disk: u32) -> bool {
+        if self.down_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.global.lock().down.contains(&disk)
+    }
+
+    #[inline]
+    pub fn is_down_not_recovering(&self, disk: u32) -> bool {
+        if self.down_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let g = self.global.lock();
+        g.down.contains(&disk) && !g.recovering.contains(&disk)
+    }
+
+    pub fn set_down_disks(&self, down: BTreeSet<u32>, recovering: BTreeSet<u32>) {
+        let n = down.len();
+        let mut g = self.global.lock();
+        g.down = down;
+        g.recovering = recovering;
+        self.down_count.store(n, Ordering::Release);
+    }
+
+    pub fn insert_down(&self, disk: u32) {
+        let mut g = self.global.lock();
+        if g.down.insert(disk) {
+            self.down_count.store(g.down.len(), Ordering::Release);
+        }
+    }
+
+    pub fn insert_recovering(&self, disk: u32) {
+        let mut g = self.global.lock();
+        g.recovering.insert(disk);
+    }
+
+    pub fn remove_down(&self, disk: u32) {
+        let mut g = self.global.lock();
+        g.down.remove(&disk);
+        g.recovering.remove(&disk);
+        self.down_count.store(g.down.len(), Ordering::Release);
+    }
+
+    pub fn down_snapshot(&self) -> BTreeSet<u32> {
+        if self.down_count.load(Ordering::Acquire) == 0 {
+            return BTreeSet::new();
+        }
+        self.global.lock().down.clone()
+    }
+
+    pub fn is_recovering(&self, disk: u32) -> bool {
+        self.global.lock().recovering.contains(&disk)
+    }
+
+    // ---- Free blocks & global accessors ------------------------------------
+
+    #[inline]
+    pub fn free_blocks(&self) -> u64 {
+        self.free_blocks.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_free_blocks(&self, n: u64) {
+        self.free_blocks.store(n, Ordering::Release);
+    }
+
+    pub fn set_disk_free(&self, disk: u32, n: u64) {
+        self.global.lock().disk_free.insert(disk, n);
+    }
+
+    pub fn clear_disk_free(&self) {
+        self.global.lock().disk_free.clear();
+    }
+
+    pub fn data_nospace(&self) -> bool {
+        self.global.lock().data_nospace
+    }
+
+    pub fn set_data_nospace(&self, v: bool) {
+        self.global.lock().data_nospace = v;
+    }
+
+    pub fn freeing(&self) -> bool {
+        self.global.lock().freeing
+    }
+
+    pub fn set_freeing(&self, v: bool) {
+        self.global.lock().freeing = v;
+    }
+
+    pub fn with_mgr<R>(&self, f: impl FnOnce(&MgrState) -> R) -> R {
+        let g = self.global.lock();
+        f(&g.mgr)
+    }
+
+    pub fn with_mgr_mut<R>(&self, f: impl FnOnce(&mut MgrState) -> R) -> R {
+        let mut g = self.global.lock();
+        f(&mut g.mgr)
+    }
+
+    pub fn clear_counting(&self) {
+        let mut g = self.global.lock();
+        g.counting = None;
+        g.stats_counting = None;
+    }
+
+    // ---- Per-region sharded cursors (64 stripes) ---------------------------
 
     #[inline]
     fn pool_key(u: Use) -> u16 {
@@ -503,86 +735,199 @@ impl AllocState {
 
     #[inline]
     fn next_region_for(&self, u: Use) -> usize {
-        self.pool_region
+        self.global
+            .lock()
+            .pool_region
             .get(&Self::pool_key(u))
             .copied()
             .unwrap_or(0)
     }
 
     #[inline]
-    fn set_next_region_for(&mut self, u: Use, ri: usize) {
-        self.pool_region.insert(Self::pool_key(u), ri);
+    fn set_next_region_for(&self, u: Use, ri: usize) {
+        self.global.lock().pool_region.insert(Self::pool_key(u), ri);
     }
 
     #[inline]
     fn region_next_disk(&self, r: u32) -> usize {
-        self.region_alloc.get(&r).map_or(0, |a| a.next_disk)
+        self.stripe(r)
+            .and_then(|m| m.lock().region_alloc.get(&r).map(|a| a.next_disk))
+            .unwrap_or(0)
     }
 
     #[inline]
-    fn set_region_next_disk(&mut self, r: u32, di: usize) {
-        self.region_alloc.entry(r).or_default().next_disk = di;
+    fn set_region_next_disk(&self, r: u32, di: usize) {
+        if let Some(m) = self.stripe(r) {
+            m.lock().region_alloc.entry(r).or_default().next_disk = di;
+        }
     }
 
     #[inline]
     fn region_hint(&self, r: u32, disk: u32, default: u64) -> u64 {
-        self.region_alloc
-            .get(&r)
-            .and_then(|a| a.hint.get(&disk).copied())
+        self.stripe(r)
+            .and_then(|m| {
+                m.lock()
+                    .region_alloc
+                    .get(&r)
+                    .and_then(|a| a.hint.get(&disk).copied())
+            })
             .unwrap_or(default)
     }
 
     #[inline]
-    fn set_region_hint(&mut self, r: u32, disk: u32, val: u64) {
-        self.region_alloc
-            .entry(r)
-            .or_default()
-            .hint
-            .insert(disk, val);
+    fn set_region_hint(&self, r: u32, disk: u32, val: u64) {
+        if let Some(m) = self.stripe(r) {
+            m.lock()
+                .region_alloc
+                .entry(r)
+                .or_default()
+                .hint
+                .insert(disk, val);
+        }
     }
 
     #[inline]
     fn region_sub_hint(&self, r: u32, disk: u32, default: u64) -> u64 {
-        self.region_alloc
-            .get(&r)
-            .and_then(|a| a.sub_hint.get(&disk).copied())
+        self.stripe(r)
+            .and_then(|m| {
+                m.lock()
+                    .region_alloc
+                    .get(&r)
+                    .and_then(|a| a.sub_hint.get(&disk).copied())
+            })
             .unwrap_or(default)
     }
 
     #[inline]
-    fn set_region_sub_hint(&mut self, r: u32, disk: u32, val: u64) {
-        self.region_alloc
-            .entry(r)
-            .or_default()
-            .sub_hint
-            .insert(disk, val);
-    }
-
-    /// Allocation cursors, restored when an operation is retried so a
-    /// retry allocates the same blocks.
-    pub fn cursor(&self) -> Cursor {
-        Cursor {
-            pool_region: self.pool_region.clone(),
-            region_alloc: self.region_alloc.clone(),
-            ino_hint: self.ino_hint.clone(),
-            ino_unit: self.ino_unit.clone(),
+    fn set_region_sub_hint(&self, r: u32, disk: u32, val: u64) {
+        if let Some(m) = self.stripe(r) {
+            m.lock()
+                .region_alloc
+                .entry(r)
+                .or_default()
+                .sub_hint
+                .insert(disk, val);
         }
     }
 
-    pub fn restore(&mut self, c: Cursor) {
-        self.pool_region = c.pool_region;
-        self.region_alloc = c.region_alloc;
-        self.ino_hint = c.ino_hint;
-        self.ino_unit = c.ino_unit;
+    #[inline]
+    pub fn ino_hint_get(&self, r: u32) -> Option<u64> {
+        self.stripe(r)?.lock().ino_hint.get(&r).copied()
     }
 
-    /// An operation was applied: the segments and inode regions it changed
-    /// count as it left them in a count in progress.
-    pub fn applied(&mut self, eff: &super::cache::Effects) {
-        for p in self
-            .counting
+    #[inline]
+    pub fn ino_hint_set(&self, r: u32, v: u64) {
+        if let Some(m) = self.stripe(r) {
+            m.lock().ino_hint.insert(r, v);
+        }
+    }
+
+    #[inline]
+    pub fn ino_unit_get(&self, pos: u32) -> Option<u64> {
+        self.stripe(pos)?.lock().ino_unit.get(&pos).copied()
+    }
+
+    #[inline]
+    pub fn ino_unit_set(&self, pos: u32, v: u64) {
+        if let Some(m) = self.stripe(pos) {
+            m.lock().ino_unit.insert(pos, v);
+        }
+    }
+
+    pub fn clear_ino_hints(&self) {
+        for m in &self.stripes {
+            let mut st = m.lock();
+            st.ino_hint.clear();
+            st.ino_unit.clear();
+        }
+    }
+
+    /// Allocation cursors, restored when a speculative sub-operation rolls back.
+    pub fn cursor(&self) -> Cursor {
+        let mut region_alloc = BTreeMap::new();
+        let mut ino_hint = BTreeMap::new();
+        let mut ino_unit = BTreeMap::new();
+        for m in &self.stripes {
+            let st = m.lock();
+            for (&k, v) in &st.region_alloc {
+                region_alloc.insert(k, v.clone());
+            }
+            for (&k, &v) in &st.ino_hint {
+                ino_hint.insert(k, v);
+            }
+            for (&k, &v) in &st.ino_unit {
+                ino_unit.insert(k, v);
+            }
+        }
+        let pool_region = self.global.lock().pool_region.clone();
+        Cursor {
+            pool_region,
+            region_alloc,
+            ino_hint,
+            ino_unit,
+        }
+    }
+
+    pub fn restore(&self, c: Cursor) {
+        for m in &self.stripes {
+            let mut st = m.lock();
+            st.region_alloc.clear();
+            st.ino_hint.clear();
+            st.ino_unit.clear();
+        }
+        for (k, v) in c.region_alloc {
+            if let Some(m) = self.stripe(k) {
+                m.lock().region_alloc.insert(k, v);
+            }
+        }
+        for (k, v) in c.ino_hint {
+            if let Some(m) = self.stripe(k) {
+                m.lock().ino_hint.insert(k, v);
+            }
+        }
+        for (k, v) in c.ino_unit {
+            if let Some(m) = self.stripe(k) {
+                m.lock().ino_unit.insert(k, v);
+            }
+        }
+        self.global.lock().pool_region = c.pool_region;
+    }
+
+    /// An operation was applied: update deferred stripe hints, counts, and manager deltas.
+    pub fn applied(&self, eff: &super::cache::Effects) {
+        if let Some(h) = eff.alloc_hints.as_deref() {
+            for &(r, v) in &h.ino_hints {
+                if let Some(m) = self.stripe(r) {
+                    let mut st = m.lock();
+                    let cur = st.ino_hint.get(&r).copied().unwrap_or(0);
+                    if v > cur {
+                        st.ino_hint.insert(r, v);
+                    }
+                }
+            }
+            for &(pos, v) in &h.ino_units {
+                self.ino_unit_set(pos, v);
+            }
+            for &(r, disk, v) in &h.block_hints {
+                self.set_region_hint(r, disk, v);
+            }
+            for &(r, disk, v) in &h.sub_hints {
+                self.set_region_sub_hint(r, disk, v);
+            }
+            for &(r, di) in &h.disk_rotors {
+                self.set_region_next_disk(r, di);
+            }
+        }
+        let mut g = self.global.lock();
+        let AllocGlobal {
+            counting,
+            stats_counting,
+            mgr,
+            ..
+        } = &mut *g;
+        for p in counting
             .iter_mut()
-            .chain(self.stats_counting.iter_mut().map(|(_, partial)| partial))
+            .chain(stats_counting.iter_mut().map(|(_, partial)| partial))
         {
             for (k, v) in &eff.seg_free {
                 if p.segs.contains_key(k) {
@@ -595,40 +940,73 @@ impl AllocState {
                 }
             }
         }
-        self.mgr.applied(eff);
+        mgr.applied(eff);
     }
 
-    pub fn quarantine(&mut self, freed: &[super::cache::FreedSpan]) {
+    pub fn quarantine(&self, freed: &[super::cache::FreedSpan]) {
+        if freed.is_empty() {
+            return;
+        }
+        let mut g = self.global.lock();
         for f in freed {
-            let e = self.quarantine.entry((f.disk, f.block)).or_insert((0, 0));
+            let e = g.quarantine.entry((f.disk, f.block)).or_insert((0, 0));
             e.0 |= f.mask;
             if f.whole {
                 e.1 += 1;
             }
         }
+        self.quarantine_count
+            .store(g.quarantine.len() + g.committing.len(), Ordering::Release);
     }
 
     /// Quarantined subblock mask of `(disk, block)` (`0`: none quarantined).
+    #[inline]
     pub fn quarantine_mask(&self, disk: u32, block: u64) -> u32 {
-        let q = self.quarantine.get(&(disk, block)).map_or(0, |x| x.0);
-        let c = self.committing.get(&(disk, block)).map_or(0, |x| x.0);
+        if self.quarantine_count.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        let g = self.global.lock();
+        let q = g.quarantine.get(&(disk, block)).map_or(0, |x| x.0);
+        let c = g.committing.get(&(disk, block)).map_or(0, |x| x.0);
         q | c
     }
 
+    /// Whether `(disk, block)` has any quarantined or committing entry.
+    #[inline]
+    pub fn is_quarantined(&self, disk: u32, block: u64) -> bool {
+        if self.quarantine_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let g = self.global.lock();
+        g.quarantine.contains_key(&(disk, block)) || g.committing.contains_key(&(disk, block))
+    }
+
     /// Whether any freed block or subblock awaits commit durability (§8.6).
+    #[inline]
     pub fn has_quarantined(&self) -> bool {
-        !self.quarantine.is_empty() || !self.committing.is_empty()
+        self.quarantine_count.load(Ordering::Acquire) != 0
     }
 
     /// Account blocks allocated by a committed transaction.
-    pub fn allocated(&mut self, n: u64) {
-        self.free_blocks = self.free_blocks.saturating_sub(n);
+    pub fn allocated(&self, n: u64) {
+        if n == 0 {
+            return;
+        }
+        let _ = self
+            .free_blocks
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(n))
+            });
     }
 
     /// Account per-disk blocks allocated by a committed transaction.
-    pub fn allocated_on(&mut self, disks: &[u32]) {
+    pub fn allocated_on(&self, disks: &[u32]) {
+        if disks.is_empty() {
+            return;
+        }
+        let mut g = self.global.lock();
         for &d in disks {
-            if let Some(f) = self.disk_free.get_mut(&d) {
+            if let Some(f) = g.disk_free.get_mut(&d) {
                 *f = f.saturating_sub(1);
             }
         }
@@ -636,109 +1014,172 @@ impl AllocState {
 
     /// Free blocks on `disk`: the manager's count when known, else local.
     pub fn disk_free_estimate(&self, disk: u32) -> u64 {
-        self.mgr
+        let g = self.global.lock();
+        g.mgr
             .disk_free(disk)
-            .unwrap_or_else(|| self.disk_free.get(&disk).copied().unwrap_or(0))
+            .unwrap_or_else(|| g.disk_free.get(&disk).copied().unwrap_or(0))
     }
 
     /// Free blocks for the reserve (§10.6): the cluster-wide count when the
     /// allocation manager knows it (§10.7), else this node's.
     pub fn free_estimate(&self) -> u64 {
-        self.mgr.free_blocks().unwrap_or(self.free_blocks)
+        let local = self.free_blocks.load(Ordering::Acquire);
+        self.global.lock().mgr.free_blocks().unwrap_or(local)
     }
 
     /// Whole freed blocks waiting for the next commit.
     pub fn n_quarantined(&self) -> u64 {
-        self.quarantine
+        if self.quarantine_count.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        let g = self.global.lock();
+        g.quarantine
             .values()
-            .chain(self.committing.values())
+            .chain(g.committing.values())
             .map(|(_, w)| u64::from(*w))
             .sum()
     }
 
     /// Whole freed blocks on `disk` waiting for the next commit.
     pub fn n_quarantined_disk(&self, disk: u32) -> u64 {
-        self.quarantine
+        if self.quarantine_count.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        let g = self.global.lock();
+        g.quarantine
             .iter()
-            .chain(self.committing.iter())
+            .chain(g.committing.iter())
             .filter(|&((d, _), _)| *d == disk)
             .map(|(_, (_, w))| u64::from(*w))
             .sum()
     }
 
-    /// The quarantine goes with a commit whose I/O runs on: blocks freed
-    /// from now on wait for the next one.
-    pub fn quarantine_committing(&mut self) {
-        for (k, (m, w)) in core::mem::take(&mut self.quarantine) {
-            let e = self.committing.entry(k).or_insert((0, 0));
+    /// The quarantine goes with a commit whose I/O runs on.
+    pub fn quarantine_committing(&self) {
+        if self.quarantine_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut g = self.global.lock();
+        let q = core::mem::take(&mut g.quarantine);
+        for (k, (m, w)) in q {
+            let e = g.committing.entry(k).or_insert((0, 0));
             e.0 |= m;
             e.1 += w;
         }
+        self.quarantine_count
+            .store(g.quarantine.len() + g.committing.len(), Ordering::Release);
     }
 
-    /// That commit is durable: its freed blocks are reusable. Returns whole
-    /// freed blocks whose cached metadata units must be forgotten.
-    pub fn release_committing(&mut self) -> BTreeSet<(u32, u64)> {
+    /// That commit is durable: its freed blocks are reusable.
+    pub fn release_committing(&self) -> BTreeSet<(u32, u64)> {
+        if self.quarantine_count.load(Ordering::Acquire) == 0 {
+            return BTreeSet::new();
+        }
+        let mut g = self.global.lock();
         let mut out = BTreeSet::new();
-        for ((d, b), (m, w)) in core::mem::take(&mut self.committing) {
+        let mut freed_total = 0u64;
+        let comm = core::mem::take(&mut g.committing);
+        for ((d, b), (m, w)) in comm {
             if w > 0 {
-                self.free_blocks += u64::from(w);
-                *self.disk_free.entry(d).or_insert(0) += u64::from(w);
+                freed_total += u64::from(w);
+                *g.disk_free.entry(d).or_insert(0) += u64::from(w);
             }
             if m == u32::MAX || w > 0 {
                 out.insert((d, b));
             }
+        }
+        self.quarantine_count
+            .store(g.quarantine.len() + g.committing.len(), Ordering::Release);
+        drop(g);
+        if freed_total > 0 {
+            self.free_blocks.fetch_add(freed_total, Ordering::AcqRel);
         }
         out
     }
 
-    pub fn release_quarantine(&mut self) -> BTreeSet<(u32, u64)> {
+    pub fn release_quarantine(&self) -> BTreeSet<(u32, u64)> {
+        if self.quarantine_count.load(Ordering::Acquire) == 0 {
+            return BTreeSet::new();
+        }
+        let mut g = self.global.lock();
         let mut out = BTreeSet::new();
-        for ((d, b), (m, w)) in core::mem::take(&mut self.quarantine) {
+        let mut freed_total = 0u64;
+        let q = core::mem::take(&mut g.quarantine);
+        for ((d, b), (m, w)) in q {
             if w > 0 {
-                self.free_blocks += u64::from(w);
-                *self.disk_free.entry(d).or_insert(0) += u64::from(w);
+                freed_total += u64::from(w);
+                *g.disk_free.entry(d).or_insert(0) += u64::from(w);
             }
             if m == u32::MAX || w > 0 {
                 out.insert((d, b));
             }
+        }
+        self.quarantine_count
+            .store(g.quarantine.len() + g.committing.len(), Ordering::Release);
+        drop(g);
+        if freed_total > 0 {
+            self.free_blocks.fetch_add(freed_total, Ordering::AcqRel);
         }
         out
     }
 }
 
-impl Ctx<'_> {
+impl<L: LockBackend> Ctx<'_, L> {
     fn sys_gen(&mut self, ino: u64) -> Result<u32, FsError> {
         Ok(self.inode(ino)?.generation)
     }
 
-    /// Look up the segments operations needed ([`AllocState::segs_want`])
-    /// into the cache, with nothing else on the stack (§10.1). The
-    /// pointers are the committed ones: nothing has run in this
-    /// transaction yet, so they are kept whatever becomes of it.
+    /// Look up the segments operations needed into the cache, with nothing
+    /// else on the stack (§10.1).
     pub(super) fn resolve_segs(&mut self) -> Result<(), FsError> {
-        if self.alloc.seg_wait.want.is_empty() {
+        let empty = match &self.op {
+            Some(op) => op.seg_wait_want.is_empty(),
+            None => self.alloc.global.lock().seg_wait.want.is_empty(),
+        };
+        if empty {
             return Ok(());
         }
-        self.alloc.seg_wait.resolving = true;
-        let r = self.resolve_segs_in();
-        self.alloc.seg_wait.resolving = false;
-        r
+        if let Some(op) = self.op.as_deref_mut() {
+            op.seg_wait_resolving = true;
+            let r = self.resolve_segs_in();
+            if let Some(op) = self.op.as_deref_mut() {
+                op.seg_wait_resolving = false;
+            }
+            r
+        } else {
+            self.alloc.global.lock().seg_wait.resolving = true;
+            let r = self.resolve_segs_in();
+            self.alloc.global.lock().seg_wait.resolving = false;
+            r
+        }
     }
 
     #[inline(never)]
     fn resolve_segs_in(&mut self) -> Result<(), FsError> {
-        while let Some(&(map, logical)) = self.alloc.seg_wait.want.last() {
-            if !self.alloc.segs.contains_key(&(map, logical)) {
+        loop {
+            let next = match &self.op {
+                Some(op) => op.seg_wait_want.last().copied(),
+                None => self.alloc.global.lock().seg_wait.want.last().copied(),
+            };
+            let Some((map, logical)) = next else {
+                break;
+            };
+            if !self.alloc.seg_contains(&(map, logical)) {
                 let a = self
                     .bmap(map, logical, Create::No)?
                     .ok_or(FsError::Corrupt)?
                     .ptr;
                 let g = self.sys_gen(map)?;
-                self.alloc.segs.insert((map, logical), (a, g));
+                self.alloc.seg_insert((map, logical), (a, g));
             }
-            self.alloc.seg_wait.tried.insert((map, logical));
-            self.alloc.seg_wait.want.pop();
+            if let Some(op) = self.op.as_deref_mut() {
+                op.seg_wait_tried.insert((map, logical));
+                op.seg_wait_want.pop();
+            } else {
+                let mut gl = self.alloc.global.lock();
+                gl.seg_wait.tried.insert((map, logical));
+                gl.seg_wait.want.pop();
+            }
         }
         Ok(())
     }
@@ -760,27 +1201,44 @@ impl Ctx<'_> {
         k: u64,
     ) -> Result<(BlockPtr, tess_format::block::Expect), FsError> {
         let (map, logical) = self.geo.seg_logical(region, disk, k)?;
-        let (a, g) = match self.alloc.segs.get(&(map, logical)) {
-            Some(x) => *x,
-            // Inside an operation: looked up before it runs again.
-            None if !self.alloc.seg_wait.resolving
-                && self.view.is_none()
-                && !self.alloc.seg_wait.tried.contains(&(map, logical)) =>
-            {
-                if !self.alloc.seg_wait.want.contains(&(map, logical)) {
-                    self.alloc.seg_wait.want.push((map, logical));
-                }
-                return Err(FsError::Need);
-            }
+        let (a, g) = match self.alloc.seg_get(&(map, logical)) {
+            Some(x) => x,
             None => {
+                let defer = if let Some(op) = &self.op {
+                    !op.seg_wait_resolving
+                        && self.view.is_none()
+                        && !op.seg_wait_tried.contains(&(map, logical))
+                } else {
+                    let gl = self.alloc.global.lock();
+                    !gl.seg_wait.resolving
+                        && self.view.is_none()
+                        && !gl.seg_wait.tried.contains(&(map, logical))
+                };
+                if defer {
+                    if let Some(op) = self.op.as_deref_mut() {
+                        if !op.seg_wait_want.contains(&(map, logical)) {
+                            op.seg_wait_want.push((map, logical));
+                        }
+                    } else {
+                        let mut gl = self.alloc.global.lock();
+                        if !gl.seg_wait.want.contains(&(map, logical)) {
+                            gl.seg_wait.want.push((map, logical));
+                        }
+                    }
+                    return Err(FsError::Need);
+                }
                 let a = self
                     .bmap(map, logical, Create::No)?
                     .ok_or(FsError::Corrupt)?
                     .ptr;
                 let g = self.sys_gen(map)?;
                 if self.view.is_none() {
-                    self.alloc.segs.insert((map, logical), (a, g));
-                    self.alloc.segs_added.push((map, logical));
+                    self.alloc.seg_insert((map, logical), (a, g));
+                    if let Some(op) = self.op.as_deref_mut() {
+                        op.segs_added.push((map, logical));
+                    } else {
+                        self.alloc.push_segs_added((map, logical));
+                    }
                 }
                 (a, g)
             }
@@ -788,13 +1246,7 @@ impl Ctx<'_> {
         Ok((a, self.expect(BlockType::Alloc, map, g, logical)))
     }
 
-    /// Allocate one full block for `u`, striping round-robin over the
-    /// disks that take it (§10.1). The last [`RESERVE_BLOCKS`] free blocks
-    /// are kept for operations that free space (§10.6): a file system
-    /// filled by writes can still delete and truncate (a snapshot's
-    /// copy-on-write of the indirect blocks they change needs blocks).
-    /// Metadata reserve on pool 0 (`system`, §10.6): see
-    /// [`super::geo::Geometry::pool0_meta_reserve`].
+    /// Metadata reserve on pool 0 (`system`, §10.6).
     pub fn pool0_meta_reserve(&self) -> u64 {
         self.geo.pool0_meta_reserve()
     }
@@ -802,7 +1254,7 @@ impl Ctx<'_> {
     /// Estimated free blocks on pool 0 disks that take metadata, minus blocks
     /// allocated on those disks by this transaction so far.
     pub fn pool0_meta_free_estimate(&self) -> u64 {
-        let down = &self.alloc.down;
+        let down = self.alloc.down_snapshot();
         let base: u64 = self
             .geo
             .disks
@@ -818,9 +1270,7 @@ impl Ctx<'_> {
         base.saturating_sub(taken)
     }
 
-    /// Whether metadata space in `system` is low enough that inode allocation
-    /// should reuse already-mapped inode segments and avoid speculative
-    /// `INODE_FILE` preallocation (§7.5, §10.1).
+    /// Whether metadata space in `system` is low.
     pub fn pool0_meta_low(&self) -> bool {
         let grow = super::ops::IFILE_GROW * u64::from(self.geo.repl_meta.max(1));
         let free = self.alloc.free_estimate().saturating_sub(self.tx.allocated);
@@ -828,11 +1278,7 @@ impl Ctx<'_> {
             || self.pool0_meta_free_estimate() <= self.pool0_meta_reserve().saturating_add(grow)
     }
 
-    /// GPFS-style low-space region reclamation (§10.7): refresh the allocation
-    /// manager summary (`NeedAlloc`) and downgrade peers' `XW` `AllocRegion`
-    /// tokens matching `pool_filter` (`None` = all pools) to `RO` (`NeedTok`),
-    /// forcing peers to commit and report exact bitmap counts before crossing
-    /// `hard_mark`.
+    /// GPFS-style low-space region reclamation (§10.7).
     #[inline(never)]
     fn reclaim_pool(
         &mut self,
@@ -842,77 +1288,75 @@ impl Ctx<'_> {
         low_mark: u64,
         hard_mark: u64,
     ) -> Result<(), FsError> {
-        if self.alloc.freeing || !self.locks.enabled || self.alloc.mgr.view.is_none() {
+        if self.freeing || !self.locks.is_enabled() {
+            return Ok(());
+        }
+        let has_view = self.alloc.with_mgr(|m| m.view.is_some());
+        if !has_view {
             return Ok(());
         }
         if cur_free > low_mark {
             if cur_free > low_mark.saturating_add(64) {
-                self.alloc.mgr.reclaim.remove(&slot_key);
+                self.alloc.with_mgr_mut(|m| {
+                    m.reclaim.remove(&slot_key);
+                });
             }
             return Ok(());
         }
         let phase = self
             .alloc
-            .mgr
-            .reclaim
-            .get(&slot_key)
-            .copied()
-            .unwrap_or_default();
+            .with_mgr(|m| m.reclaim.get(&slot_key).copied().unwrap_or_default());
         match phase {
             ReclaimPhase::Idle => {
-                self.alloc
-                    .mgr
-                    .reclaim
-                    .insert(slot_key, ReclaimPhase::RecallPeers);
+                self.alloc.with_mgr_mut(|m| {
+                    m.reclaim.insert(slot_key, ReclaimPhase::RecallPeers);
+                });
                 Err(FsError::NeedAlloc)
             }
             ReclaimPhase::RecallPeers => {
-                let peer_regions: Vec<(u16, u32)> = self
-                    .alloc
-                    .mgr
-                    .view
-                    .as_ref()
-                    .map(|v| {
-                        v.peer_xw
-                            .iter()
-                            .copied()
-                            .filter(|&(p, _)| pool_filter.is_none_or(|want| p == want))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let peer_regions: Vec<(u16, u32)> = self.alloc.with_mgr(|m| {
+                    m.view
+                        .as_ref()
+                        .map(|v| {
+                            v.peer_xw
+                                .iter()
+                                .copied()
+                                .filter(|&(p, _)| pool_filter.is_none_or(|want| p == want))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                });
                 if peer_regions.is_empty() {
-                    self.alloc
-                        .mgr
-                        .reclaim
-                        .insert(slot_key, ReclaimPhase::Synced { free_at: cur_free });
+                    self.alloc.with_mgr_mut(|m| {
+                        m.reclaim
+                            .insert(slot_key, ReclaimPhase::Synced { free_at: cur_free });
+                    });
                     return Ok(());
                 }
                 for (pool, r) in peer_regions {
                     let key = tess_proto::types::TokenKey::AllocRegion { pool, region: r };
                     self.need(key, tess_proto::types::Mode::Ro)?;
                 }
-                self.alloc
-                    .mgr
-                    .reclaim
-                    .insert(slot_key, ReclaimPhase::FetchAfterRecall);
+                self.alloc.with_mgr_mut(|m| {
+                    m.reclaim.insert(slot_key, ReclaimPhase::FetchAfterRecall);
+                });
                 Err(FsError::NeedAlloc)
             }
             ReclaimPhase::FetchAfterRecall => Err(FsError::NeedAlloc),
             ReclaimPhase::Synced { free_at } => {
                 let recorded = if free_at == u64::MAX || cur_free > free_at {
-                    self.alloc
-                        .mgr
-                        .reclaim
-                        .insert(slot_key, ReclaimPhase::Synced { free_at: cur_free });
+                    self.alloc.with_mgr_mut(|m| {
+                        m.reclaim
+                            .insert(slot_key, ReclaimPhase::Synced { free_at: cur_free });
+                    });
                     cur_free
                 } else {
                     free_at
                 };
                 if cur_free <= hard_mark && recorded > hard_mark {
-                    self.alloc
-                        .mgr
-                        .reclaim
-                        .insert(slot_key, ReclaimPhase::RecallPeers);
+                    self.alloc.with_mgr_mut(|m| {
+                        m.reclaim.insert(slot_key, ReclaimPhase::RecallPeers);
+                    });
                     return Err(FsError::NeedAlloc);
                 }
                 Ok(())
@@ -920,34 +1364,46 @@ impl Ctx<'_> {
         }
     }
 
+    /// Pick starting region index for `u`, spreading across this node's own
+    /// regions when `self.alloc_seed != 0` (GPFS concurrent allocation spread).
+    #[inline]
+    fn spread_region_start(&self, u: Use, nr: usize) -> usize {
+        if self.alloc_seed != 0 && nr > 1 {
+            let n_nodes = self.alloc.n_nodes.max(1) as usize;
+            let own = nr.div_ceil(n_nodes).max(1);
+            if own > 1 {
+                return (self.alloc_seed as usize) % own;
+            }
+        }
+        self.alloc.next_region_for(u)
+    }
+
     pub fn alloc_for(&mut self, u: Use) -> Result<DiskAddr, FsError> {
-        // The blocks this transaction took so far are not in the count yet
-        // (it changes when the transaction is applied).
         let peers = u64::from(self.alloc.n_nodes.saturating_sub(1));
-        if !self.alloc.freeing {
+        if !self.freeing {
             let free0 = self.alloc.free_estimate().saturating_sub(self.tx.allocated);
             let low = RESERVE_BLOCKS.saturating_add(peers * 64);
             self.reclaim_pool(u16::MAX, None, free0, low, RESERVE_BLOCKS)?;
             let free = self.alloc.free_estimate().saturating_sub(self.tx.allocated);
             if free <= RESERVE_BLOCKS {
                 if matches!(u, Use::Data(_)) {
-                    self.alloc.data_nospace = true;
+                    self.data_nospace = true;
                 }
                 return Err(FsError::NoSpace);
             }
         }
-        if u == Use::Data(0) && !self.alloc.freeing {
+        if u == Use::Data(0) && !self.freeing {
             let rsv = self.pool0_meta_reserve();
             let margin = (peers * 128).min(rsv.saturating_mul(2));
             let mfree0 = self.pool0_meta_free_estimate();
             self.reclaim_pool(0, Some(0), mfree0, rsv.saturating_add(margin), rsv)?;
             if self.pool0_meta_free_estimate() <= rsv {
-                self.alloc.data_nospace = true;
+                self.data_nospace = true;
                 return Err(FsError::NoSpace);
             }
         }
-        let nr = self.alloc.regions.len();
-        let down = &self.alloc.down;
+        let nr = self.alloc.regions_len();
+        let down = self.alloc.down_snapshot();
         let disks: Vec<u32> = self
             .geo
             .disks
@@ -956,17 +1412,15 @@ impl Ctx<'_> {
             .map(|d| d.index)
             .collect();
         let nd = disks.len();
-        // First the regions the allocation manager counts free blocks in
-        // (§10.7), then, if none had any, the others (its counts lag).
         let mut skipped = false;
         for pass in 0..2 {
             if pass == 1 && !skipped {
                 break;
             }
-            let base_ri = self.alloc.next_region_for(u);
+            let base_ri = self.spread_region_start(u, nr);
             for i in 0..nr {
                 let ri = (base_ri + i) % nr;
-                let r = *self.alloc.regions.get(ri).ok_or(FsError::Corrupt)?;
+                let r = self.alloc.region_at(ri).ok_or(FsError::Corrupt)?;
                 let base_di = self.alloc.region_next_disk(r);
                 for j in 0..nd {
                     let di = (base_di + j) % nd;
@@ -977,24 +1431,27 @@ impl Ctx<'_> {
                         continue;
                     }
                     if let Some(b) = self.alloc_in(r, disk)? {
-                        self.alloc.set_next_region_for(u, ri);
-                        self.alloc.set_region_next_disk(r, (di + 1) % nd);
+                        if self.op.is_some() {
+                            self.tx.x().hints().disk_rotors.push((r, (di + 1) % nd));
+                        } else {
+                            if self.alloc_seed == 0 {
+                                self.alloc.set_next_region_for(u, ri);
+                            }
+                            self.alloc.set_region_next_disk(r, (di + 1) % nd);
+                        }
                         return Ok(self.geo.block_addr(disk, b));
                     }
                 }
             }
         }
-        if matches!(u, Use::Data(_)) && !self.alloc.freeing {
-            self.alloc.data_nospace = true;
+        if matches!(u, Use::Data(_)) && !self.freeing {
+            self.data_nospace = true;
         }
         Err(FsError::NoSpace)
     }
 
-    /// Whether region `r` of `disk` is not worth reading for a free block:
-    /// the allocation manager counts none there (§10.7), and this node
-    /// does not own the region (whose maps it has cached, exact).
     fn known_full(&self, r: u32, disk: u32) -> bool {
-        if !self.alloc.mgr.known_full(disk, r) {
+        if !self.alloc.with_mgr(|m| m.known_full(disk, r)) {
             return false;
         }
         let Ok(d) = self.geo.disk(disk) else {
@@ -1004,14 +1461,9 @@ impl Ctx<'_> {
             pool: d.pool,
             region: r,
         };
-        !self.locks.enabled || !self.locks.covers(&key, tess_proto::types::Mode::Xw)
+        !self.locks.is_enabled() || !self.locks.covers(&key, tess_proto::types::Mode::Xw)
     }
 
-    /// A block for `u` with `n` copies (§12): the first striped as
-    /// [`Ctx::alloc_for`], each other on a disk of a failure group none of
-    /// the copies before is in (as many as the disks allow: with fewer
-    /// failure groups than copies, fewer copies, like GPFS's
-    /// `strictReplication=whenpossible`).
     pub fn alloc_ptr(&mut self, u: Use, n: u8) -> Result<BlockPtr, FsError> {
         let first = self.alloc_for(u)?;
         let mut addrs: Vec<DiskAddr> = alloc::vec![first];
@@ -1020,16 +1472,12 @@ impl Ctx<'_> {
                 .iter()
                 .filter_map(|a| self.geo.disk(a.disk).ok().map(|d| d.fg))
                 .collect();
-            // Disks of a new failure group, from the one after the last
-            // copy's disk (copies spread like the first ones).
             let last = addrs.last().map_or(0, |a| a.disk);
             let mut cand: Vec<u32> = self
                 .geo
                 .disks
                 .iter()
-                .filter(|d| {
-                    d.takes(u) && !self.alloc.down.contains(&d.index) && !used.contains(&d.fg)
-                })
+                .filter(|d| d.takes(u) && !self.alloc.is_down(d.index) && !used.contains(&d.fg))
                 .map(|d| d.index)
                 .collect();
             let at = cand.iter().position(|d| *d > last).unwrap_or(0);
@@ -1053,15 +1501,11 @@ impl Ctx<'_> {
         Ok(super::copies_ptr(self.geo, &addrs))
     }
 
-    /// A metadata block with the file system's metadata copies (§12).
     pub fn alloc_meta_ptr(&mut self) -> Result<BlockPtr, FsError> {
         let n = self.geo.repl_meta;
         self.alloc_ptr(Use::Meta, n)
     }
 
-    /// Copies of a new data block of `d`: its own count (`repl_data`, set
-    /// from the file system's default when it was created), at most the
-    /// file system's maximum.
     pub fn data_copies(&self, d: &tess_format::inode::DiskInode) -> u8 {
         let n = if d.repl_data == 0 {
             self.geo.repl_data
@@ -1071,28 +1515,29 @@ impl Ctx<'_> {
         n.clamp(1, self.geo.max_repl_data.max(1))
     }
 
-    /// Allocate one full block for `u` on disk `disk` (restripe).
     pub fn alloc_on(&mut self, u: Use, disk: u32) -> Result<DiskAddr, FsError> {
         self.alloc_on_rec(u, disk, false)
     }
 
-    /// [`Ctx::alloc_on`]; with `rec`, also on a disk being repaired.
     pub fn alloc_on_rec(&mut self, u: Use, disk: u32, rec: bool) -> Result<DiskAddr, FsError> {
-        let down =
-            self.alloc.down.contains(&disk) && !(rec && self.alloc.recovering.contains(&disk));
+        let down = if rec {
+            self.alloc.is_down_not_recovering(disk)
+        } else {
+            self.alloc.is_down(disk)
+        };
         if !self.geo.disk(disk)?.takes(u) || down {
             return Err(FsError::Inval);
         }
-        let nr = self.alloc.regions.len();
+        let nr = self.alloc.regions_len();
         let mut skipped = false;
         for pass in 0..2 {
             if pass == 1 && !skipped {
                 break;
             }
-            let base_ri = self.alloc.next_region_for(u);
+            let base_ri = self.spread_region_start(u, nr);
             for i in 0..nr {
                 let ri = (base_ri + i) % nr;
-                let r = *self.alloc.regions.get(ri).ok_or(FsError::Corrupt)?;
+                let r = self.alloc.region_at(ri).ok_or(FsError::Corrupt)?;
                 let full = self.known_full(r, disk);
                 skipped |= full;
                 if full != (pass == 1) {
@@ -1111,11 +1556,7 @@ impl Ctx<'_> {
         let (first, end) = self.geo.region_blocks(&d, r);
         let cap = self.geo.seg_capacity();
         let hint = self.alloc.region_hint(r, disk, first);
-        // Free full blocks of the segments read: if the region has none
-        // the node can take, they are reported (§10.7; they count blocks
-        // freed and not committed yet).
         let mut seen = Vec::new();
-        // Two passes: from the hint to the end, then from the start.
         for (lo, hi) in [(hint.max(first), end), (first, hint.min(end))] {
             let mut k = (lo - first) / cap;
             while first + k * cap < hi {
@@ -1124,9 +1565,11 @@ impl Ctx<'_> {
                 let loc = self.unit(&a)?;
                 self.lock(self.block_key(&exp), tess_proto::types::Mode::Ro, loc)?;
                 self.verify(loc, &exp)?;
-                let (quarantine, committing) = (&self.alloc.quarantine, &self.alloc.committing);
                 let bs = self.geo.block_size();
-                let raw = self.tx.read(self.cache, loc, bs)?;
+                let alloc_ref = self.alloc;
+                let raw = self
+                    .tx
+                    .read_in(self.cache, self.op.as_deref_mut(), loc, bs)?;
                 let pl = raw
                     .get(tess_format::block::payload_range(bs)?)
                     .ok_or(FsError::Corrupt)?;
@@ -1138,8 +1581,7 @@ impl Ctx<'_> {
                 let found = (start..stop).find(|b| {
                     seg.block_bits(*b as u32)
                         .is_some_and(|bits| bits.iter().all(|x| *x == 0))
-                        && !quarantine.contains_key(&(disk, seg_first + b))
-                        && !committing.contains_key(&(disk, seg_first + b))
+                        && !alloc_ref.is_quarantined(disk, seg_first + b)
                 });
                 if let Some(b) = found {
                     let s = self.geo.subs_per_block();
@@ -1149,7 +1591,15 @@ impl Ctx<'_> {
                         Ok(g.as_ref().free_full())
                     })?;
                     self.seg_changed(&d, r, k, ff);
-                    self.alloc.set_region_hint(r, disk, seg_first + b + 1);
+                    if self.op.is_some() {
+                        self.tx
+                            .x()
+                            .hints()
+                            .block_hints
+                            .push((r, disk, seg_first + b + 1));
+                    } else {
+                        self.alloc.set_region_hint(r, disk, seg_first + b + 1);
+                    }
                     self.tx.allocated += 1;
                     self.tx.x().allocated_disks.push(disk);
                     return Ok(Some(seg_first + b));
@@ -1158,17 +1608,18 @@ impl Ctx<'_> {
             }
         }
         let spr = self.geo.segs_per_region(&d);
-        for (k, free) in seen {
-            if let Ok(seg) = u32::try_from(u64::from(r) * spr + k) {
-                self.alloc.mgr.segs.insert((disk, seg), free);
-            }
+        if !seen.is_empty() {
+            self.alloc.with_mgr_mut(|m| {
+                for (k, free) in seen {
+                    if let Ok(seg) = u32::try_from(u64::from(r) * spr + k) {
+                        m.segs.insert((disk, seg), free);
+                    }
+                }
+            });
         }
         Ok(None)
     }
 
-    /// Allocate `nsub` contiguous subblocks (`1..=S`) for `u`, packing
-    /// subblock fragments (`nsub < S`) best-fit into already fragmented blocks
-    /// before carving a fresh whole block (§10.2).
     #[inline(never)]
     pub fn alloc_sub_for(&mut self, u: Use, nsub: u16) -> Result<DiskAddr, FsError> {
         let s = self.geo.subs_per_block();
@@ -1179,30 +1630,30 @@ impl Ctx<'_> {
             return self.alloc_for(u);
         }
         let peers = u64::from(self.alloc.n_nodes.saturating_sub(1));
-        if !self.alloc.freeing {
+        if !self.freeing {
             let free0 = self.alloc.free_estimate().saturating_sub(self.tx.allocated);
             let low = RESERVE_BLOCKS.saturating_add(peers * 64);
             self.reclaim_pool(u16::MAX, None, free0, low, RESERVE_BLOCKS)?;
             let free = self.alloc.free_estimate().saturating_sub(self.tx.allocated);
             if free <= RESERVE_BLOCKS {
                 if matches!(u, Use::Data(_)) {
-                    self.alloc.data_nospace = true;
+                    self.data_nospace = true;
                 }
                 return Err(FsError::NoSpace);
             }
         }
-        if u == Use::Data(0) && !self.alloc.freeing {
+        if u == Use::Data(0) && !self.freeing {
             let rsv = self.pool0_meta_reserve();
             let margin = (peers * 128).min(rsv.saturating_mul(2));
             let mfree0 = self.pool0_meta_free_estimate();
             self.reclaim_pool(0, Some(0), mfree0, rsv.saturating_add(margin), rsv)?;
             if self.pool0_meta_free_estimate() <= rsv {
-                self.alloc.data_nospace = true;
+                self.data_nospace = true;
                 return Err(FsError::NoSpace);
             }
         }
-        let nr = self.alloc.regions.len();
-        let down = &self.alloc.down;
+        let nr = self.alloc.regions_len();
+        let down = self.alloc.down_snapshot();
         let disks: Vec<u32> = self
             .geo
             .disks
@@ -1216,10 +1667,10 @@ impl Ctx<'_> {
             if pass == 1 && !skipped {
                 break;
             }
-            let base_ri = self.alloc.next_region_for(u);
+            let base_ri = self.spread_region_start(u, nr);
             for i in 0..nr {
                 let ri = (base_ri + i) % nr;
-                let r = *self.alloc.regions.get(ri).ok_or(FsError::Corrupt)?;
+                let r = self.alloc.region_at(ri).ok_or(FsError::Corrupt)?;
                 let base_di = self.alloc.region_next_disk(r);
                 for j in 0..nd {
                     let di = (base_di + j) % nd;
@@ -1230,21 +1681,25 @@ impl Ctx<'_> {
                         continue;
                     }
                     if let Some(addr) = self.alloc_sub_in(r, disk, nsub)? {
-                        self.alloc.set_next_region_for(u, ri);
-                        self.alloc.set_region_next_disk(r, (di + 1) % nd);
+                        if self.op.is_some() {
+                            self.tx.x().hints().disk_rotors.push((r, (di + 1) % nd));
+                        } else {
+                            if self.alloc_seed == 0 {
+                                self.alloc.set_next_region_for(u, ri);
+                            }
+                            self.alloc.set_region_next_disk(r, (di + 1) % nd);
+                        }
                         return Ok(addr);
                     }
                 }
             }
         }
-        if matches!(u, Use::Data(_)) && !self.alloc.freeing {
-            self.alloc.data_nospace = true;
+        if matches!(u, Use::Data(_)) && !self.freeing {
+            self.data_nospace = true;
         }
         Err(FsError::NoSpace)
     }
 
-    /// Allocate `nsub` contiguous subblocks on `disk` (`rec`: also on a disk
-    /// being repaired).
     #[inline(never)]
     pub fn alloc_sub_on_rec(
         &mut self,
@@ -1260,21 +1715,24 @@ impl Ctx<'_> {
         if u32::from(nsub) == s {
             return self.alloc_on_rec(u, disk, rec);
         }
-        let down =
-            self.alloc.down.contains(&disk) && !(rec && self.alloc.recovering.contains(&disk));
+        let down = if rec {
+            self.alloc.is_down_not_recovering(disk)
+        } else {
+            self.alloc.is_down(disk)
+        };
         if !self.geo.disk(disk)?.takes(u) || down {
             return Err(FsError::Inval);
         }
-        let nr = self.alloc.regions.len();
+        let nr = self.alloc.regions_len();
         let mut skipped = false;
         for pass in 0..2 {
             if pass == 1 && !skipped {
                 break;
             }
-            let base_ri = self.alloc.next_region_for(u);
+            let base_ri = self.spread_region_start(u, nr);
             for i in 0..nr {
                 let ri = (base_ri + i) % nr;
-                let r = *self.alloc.regions.get(ri).ok_or(FsError::Corrupt)?;
+                let r = self.alloc.region_at(ri).ok_or(FsError::Corrupt)?;
                 let full = self.known_full(r, disk);
                 skipped |= full;
                 if full != (pass == 1) {
@@ -1288,8 +1746,6 @@ impl Ctx<'_> {
         Err(FsError::NoSpace)
     }
 
-    /// Allocate `nsub` contiguous subblocks for `u` with up to `n` copies
-    /// across distinct failure groups (§10.2, §12.2).
     #[inline(never)]
     pub fn alloc_sub_ptr(&mut self, u: Use, n: u8, nsub: u16) -> Result<BlockPtr, FsError> {
         if u32::from(nsub) >= self.geo.subs_per_block() {
@@ -1307,9 +1763,7 @@ impl Ctx<'_> {
                 .geo
                 .disks
                 .iter()
-                .filter(|d| {
-                    d.takes(u) && !self.alloc.down.contains(&d.index) && !used.contains(&d.fg)
-                })
+                .filter(|d| d.takes(u) && !self.alloc.is_down(d.index) && !used.contains(&d.fg))
                 .map(|d| d.index)
                 .collect();
             let at = cand.iter().position(|d| *d > last).unwrap_or(0);
@@ -1333,8 +1787,6 @@ impl Ctx<'_> {
         Ok(super::copies_sub_ptr(self.geo, &addrs, nsub))
     }
 
-    /// Allocate `nsub` contiguous subblocks in `(r, disk)`: pack best-fit into
-    /// an already fragmented block first, else carve from a fresh whole block.
     #[inline(never)]
     fn alloc_sub_in(&mut self, r: u32, disk: u32, nsub: u16) -> Result<Option<DiskAddr>, FsError> {
         let d = *self.geo.disk(disk)?;
@@ -1346,7 +1798,6 @@ impl Ctx<'_> {
         let s = self.geo.subs_per_block();
         let shint = self.alloc.region_sub_hint(r, disk, first);
         let bs = self.geo.block_size();
-        // Pass 1: pack into a partially allocated block (`0 < used < s`).
         for (lo, hi) in [(shint.max(first), end), (first, shint.min(end))] {
             if lo >= hi {
                 continue;
@@ -1358,7 +1809,10 @@ impl Ctx<'_> {
                 let loc = self.unit(&a)?;
                 self.lock(self.block_key(&exp), tess_proto::types::Mode::Ro, loc)?;
                 self.verify(loc, &exp)?;
-                let raw = self.tx.read(self.cache, loc, bs)?;
+                let alloc_ref = self.alloc;
+                let raw = self
+                    .tx
+                    .read_in(self.cache, self.op.as_deref_mut(), loc, bs)?;
                 let pl = raw
                     .get(tess_format::block::payload_range(bs)?)
                     .ok_or(FsError::Corrupt)?;
@@ -1375,7 +1829,7 @@ impl Ctx<'_> {
                     if used_ones == 0 || used_ones + u32::from(nsub) > s {
                         continue;
                     }
-                    let qmask = self.alloc.quarantine_mask(disk, seg_first + b);
+                    let qmask = alloc_ref.quarantine_mask(disk, seg_first + b);
                     if let Some(sub_off) = best_fit_sub_run(bits, qmask, s, nsub) {
                         chosen = Some((b, sub_off));
                         break;
@@ -1388,13 +1842,16 @@ impl Ctx<'_> {
                         Ok(g.as_ref().free_full())
                     })?;
                     self.seg_changed(&d, r, k, ff);
-                    self.alloc.set_region_sub_hint(r, disk, seg_first + b);
+                    if self.op.is_some() {
+                        self.tx.x().hints().sub_hints.push((r, disk, seg_first + b));
+                    } else {
+                        self.alloc.set_region_sub_hint(r, disk, seg_first + b);
+                    }
                     return Ok(Some(self.geo.sub_addr(disk, seg_first + b, sub_off)));
                 }
                 k += 1;
             }
         }
-        // Pass 2: carve `[0..nsub)` from a fresh whole block.
         let hint = self.alloc.region_hint(r, disk, first);
         let mut seen = Vec::new();
         for (lo, hi) in [(hint.max(first), end), (first, hint.min(end))] {
@@ -1408,7 +1865,10 @@ impl Ctx<'_> {
                 let loc = self.unit(&a)?;
                 self.lock(self.block_key(&exp), tess_proto::types::Mode::Ro, loc)?;
                 self.verify(loc, &exp)?;
-                let raw = self.tx.read(self.cache, loc, bs)?;
+                let alloc_ref = self.alloc;
+                let raw = self
+                    .tx
+                    .read_in(self.cache, self.op.as_deref_mut(), loc, bs)?;
                 let pl = raw
                     .get(tess_format::block::payload_range(bs)?)
                     .ok_or(FsError::Corrupt)?;
@@ -1420,7 +1880,7 @@ impl Ctx<'_> {
                 let found = (start..stop).find(|b| {
                     seg.block_bits(*b as u32)
                         .is_some_and(|bits| bits.iter().all(|x| *x == 0))
-                        && self.alloc.quarantine_mask(disk, seg_first + b) == 0
+                        && alloc_ref.quarantine_mask(disk, seg_first + b) == 0
                 });
                 if let Some(b) = found {
                     let ff = self.block_mut(&a, &exp, |pl| {
@@ -1429,8 +1889,14 @@ impl Ctx<'_> {
                         Ok(g.as_ref().free_full())
                     })?;
                     self.seg_changed(&d, r, k, ff);
-                    self.alloc.set_region_hint(r, disk, seg_first + b + 1);
-                    self.alloc.set_region_sub_hint(r, disk, seg_first + b);
+                    if self.op.is_some() {
+                        let h = self.tx.x().hints();
+                        h.block_hints.push((r, disk, seg_first + b + 1));
+                        h.sub_hints.push((r, disk, seg_first + b));
+                    } else {
+                        self.alloc.set_region_hint(r, disk, seg_first + b + 1);
+                        self.alloc.set_region_sub_hint(r, disk, seg_first + b);
+                    }
                     self.tx.allocated += 1;
                     self.tx.x().allocated_disks.push(disk);
                     return Ok(Some(self.geo.sub_addr(disk, seg_first + b, 0)));
@@ -1439,18 +1905,18 @@ impl Ctx<'_> {
             }
         }
         let spr = self.geo.segs_per_region(&d);
-        for (k, free) in seen {
-            if let Ok(seg) = u32::try_from(u64::from(r) * spr + k) {
-                self.alloc.mgr.segs.insert((disk, seg), free);
-            }
+        if !seen.is_empty() {
+            self.alloc.with_mgr_mut(|m| {
+                for (k, free) in seen {
+                    if let Ok(seg) = u32::try_from(u64::from(r) * spr + k) {
+                        m.segs.insert((disk, seg), free);
+                    }
+                }
+            });
         }
         Ok(None)
     }
 
-    /// Try to extend an existing subblock allocation at `a` from `old_nsub` to
-    /// `new_nsub` contiguous subblocks within the same physical block. Returns
-    /// `Ok(true)` if extended in place, `Ok(false)` if trailing subblocks are
-    /// out of bounds, already allocated, or quarantined.
     #[inline(never)]
     pub fn try_grow_sub_in_place(
         &mut self,
@@ -1468,12 +1934,8 @@ impl Ctx<'_> {
         if sub_off + u32::from(new_nsub) > s {
             return Ok(false);
         }
-        if !self.alloc.freeing {
-            // Growing within an already cracked block does not consume `free_full`,
-            // so no whole-block reserve check is needed here.
-        }
         let d = *self.geo.disk(a.disk)?;
-        if self.alloc.down.contains(&a.disk) {
+        if self.alloc.is_down(a.disk) {
             return Ok(false);
         }
         let r = self.geo.block_region(&d, block)?;
@@ -1489,7 +1951,9 @@ impl Ctx<'_> {
         self.verify(loc, &exp)?;
         let qmask = self.alloc.quarantine_mask(a.disk, block);
         {
-            let raw = self.tx.read(self.cache, loc, bs)?;
+            let raw = self
+                .tx
+                .read_in(self.cache, self.op.as_deref_mut(), loc, bs)?;
             let pl = raw
                 .get(tess_format::block::payload_range(bs)?)
                 .ok_or(FsError::Corrupt)?;
@@ -1511,7 +1975,6 @@ impl Ctx<'_> {
         Ok(true)
     }
 
-    /// Free `nsub` contiguous subblocks starting at `a`.
     pub fn free_subblocks(&mut self, a: DiskAddr, nsub: u16) -> Result<(), FsError> {
         let d = *self.geo.disk(a.disk)?;
         let (block, sub_off) = self.geo.addr_sub(a, nsub)?;
@@ -1542,7 +2005,6 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// Free one full block.
     pub fn free_block(&mut self, a: DiskAddr) -> Result<(), FsError> {
         let s = self.geo.subs_per_block() as u16;
         self.free_subblocks(a, s)
@@ -1560,28 +2022,23 @@ impl Ctx<'_> {
         ))
     }
 
-    /// The inodes `alloc_ino(for_slot)` would hand out next (`n` at
-    /// most), from the cached inode maps only: the record unit keys of a
-    /// create's likely future, for token prefetch. Empty when nothing is
-    /// cached.
     pub fn next_inodes(&mut self, n: usize, for_slot: Option<u16>) -> Vec<u64> {
         let mut out = Vec::new();
         let per_unit = self.ino_per_unit();
         let pos = for_slot.map_or(self.alloc.node_pos, u32::from);
         let regions = if pos == self.alloc.node_pos {
-            self.alloc.ino_regions.clone()
+            self.alloc.ino_regions_snapshot()
         } else {
             region_order(self.geo.n_ino_regions, pos, self.alloc.n_nodes)
         };
         for r in regions {
             let Ok((a, exp)) = self.ino_map(r) else { break };
-            // Only what is cached: this is a guess, it must not read.
             let Ok(loc) = self.loc(a.addr[0]) else { break };
             if !self.cache.contains(loc) {
                 break;
             }
             let (_, hint) = self.ino_cursor(r);
-            let rest = self.alloc.ino_unit.get(&pos).copied();
+            let rest = self.alloc.ino_unit_get(pos);
             let Ok(pl) = self.block(&a, &exp) else { break };
             let Ok(map) = InoMapRef::open(pl) else { break };
             if let Some(ino) = rest
@@ -1607,28 +2064,15 @@ impl Ctx<'_> {
         out
     }
 
-    /// Inode records per record unit (the unit of `InodeRec` tokens).
     fn ino_per_unit(&self) -> u64 {
         (self.geo.sub_size() / self.geo.inode_size as u64).max(1)
     }
 
-    /// First user inode of region `r` and where its search starts.
     fn ino_cursor(&self, r: u32) -> (u64, u64) {
         let per_unit = self.ino_per_unit();
-        // User inodes never share a record unit with system inodes:
-        // every node reads those, so a shared unit would bounce between
-        // nodes on every change of the user inode.
         let first_user = sysino::FIRST_USER.div_ceil(per_unit) * per_unit;
         let base = (u64::from(r) * u64::from(INOS_PER_REGION)).max(first_user);
-        // Start after the last unit taken here (the map is filled in
-        // order); wrap around for inodes freed meanwhile.
-        let hint = self
-            .alloc
-            .ino_hint
-            .get(&r)
-            .copied()
-            .unwrap_or(base)
-            .max(base);
+        let hint = self.alloc.ino_hint_get(r).unwrap_or(base).max(base);
         (base, hint)
     }
 
@@ -1651,18 +2095,21 @@ impl Ctx<'_> {
         x.ino_used.push((r, used));
         x.ino_delta += 1;
         let next_unit = (ino / per_unit + 1) * per_unit;
-        if next_unit > hint {
-            self.alloc.ino_hint.insert(r, next_unit);
+        if self.op.is_some() {
+            let h = self.tx.x().hints();
+            if next_unit > hint {
+                h.ino_hints.push((r, next_unit));
+            }
+            h.ino_units.push((pos, ino + 1));
+        } else {
+            if next_unit > hint {
+                self.alloc.ino_hint_set(r, next_unit);
+            }
+            self.alloc.ino_unit_set(pos, ino + 1);
         }
-        self.alloc.ino_unit.insert(pos, ino + 1);
         Ok(ino)
     }
 
-    /// Inode segment manager (`--inode-segment-mgr`, §10.1): find and claim a
-    /// free inode inside blocks of `INODE_FILE` that are already mapped on
-    /// disk, avoiding any new physical metadata block allocation. Searches
-    /// whole free record units first (keeping per-node `InodeRec` isolation),
-    /// then any free inode in mapped blocks.
     #[inline(never)]
     pub(super) fn alloc_ino_in_mapped(
         &mut self,
@@ -1672,15 +2119,13 @@ impl Ctx<'_> {
         let per_unit = self.ino_per_unit();
         let pos = for_slot.map_or(self.alloc.node_pos, u32::from);
         let regions = if pos == self.alloc.node_pos {
-            self.alloc.ino_regions.clone()
+            self.alloc.ino_regions_snapshot()
         } else {
             region_order(self.geo.n_ino_regions, pos, self.alloc.n_nodes)
         };
         if let Some(rest_ino) = self
             .alloc
-            .ino_unit
-            .get(&pos)
-            .copied()
+            .ino_unit_get(pos)
             .filter(|i| !i.is_multiple_of(per_unit))
         {
             let lb = rest_ino / ipb;
@@ -1704,7 +2149,6 @@ impl Ctx<'_> {
                 }
                 let lb_base = base / ipb;
                 let lb_end = reg_end.div_ceil(ipb);
-                // Skip regions with no mapped INODE_FILE blocks without taking InoRegion{r}.
                 let has_mapped = if lb_base == 0 {
                     true
                 } else {
@@ -1756,15 +2200,6 @@ impl Ctx<'_> {
         Ok(None)
     }
 
-    /// Allocate an inode number for the node in log slot `for_slot`
-    /// (`None`: this node; else the node a directory metanode creates it
-    /// for, §9.8), from that node's inode regions first, as it would
-    /// itself: unlinking and freeing its files then change its own
-    /// regions' maps, not the metanode's. It goes in the record unit last
-    /// given to that node while that has room, else in a unit no inode is
-    /// used in; only a map without such a unit gives any free inode. When
-    /// metadata space in `system` is low (§10.1), already-mapped blocks of
-    /// `INODE_FILE` are searched first before expanding `INODE_FILE`.
     pub fn alloc_ino(&mut self, for_slot: Option<u16>) -> Result<u64, FsError> {
         if self.pool0_meta_low()
             && let Some(ino) = self.alloc_ino_in_mapped(for_slot)?
@@ -1773,23 +2208,36 @@ impl Ctx<'_> {
         }
         let per_unit = self.ino_per_unit();
         let pos = for_slot.map_or(self.alloc.node_pos, u32::from);
-        let regions = if pos == self.alloc.node_pos {
-            self.alloc.ino_regions.clone()
+        let mut regions = if pos == self.alloc.node_pos {
+            self.alloc.ino_regions_snapshot()
         } else {
             region_order(self.geo.n_ino_regions, pos, self.alloc.n_nodes)
         };
-        let rest = self
-            .alloc
-            .ino_unit
-            .get(&pos)
-            .copied()
-            .filter(|i| !i.is_multiple_of(per_unit));
+        // Spread concurrent creates across this node's own inode regions (GPFS).
+        if self.alloc_seed != 0 && regions.len() > 1 {
+            let n_nodes = self.alloc.n_nodes.max(1);
+            let own = regions
+                .iter()
+                .take_while(|&&r| r % n_nodes == pos % n_nodes)
+                .count();
+            if own > 1
+                && let Some(own_slice) = regions.get_mut(..own)
+            {
+                own_slice.rotate_left((self.alloc_seed as usize) % own);
+            }
+        }
+        let rest = if self.alloc_seed == 0 {
+            self.alloc
+                .ino_unit_get(pos)
+                .filter(|i| !i.is_multiple_of(per_unit))
+        } else {
+            None
+        };
         for whole in [true, false] {
             for &r in &regions {
                 let (a, exp) = self.ino_map(r)?;
                 let (base, hint) = self.ino_cursor(r);
                 let map = InoMapRef::open(self.block(&a, &exp)?)?;
-                // A full region is skipped without scanning it.
                 if map.n_used() >= map.n_inodes() {
                     continue;
                 }
@@ -1824,12 +2272,13 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// Count free blocks of the specified disks in bounded, resumable rounds.
-    /// Statistics are approximate when other nodes change the maps concurrently.
     pub fn count_free_disks(&mut self, disks: &[u32]) -> Result<u64, FsError> {
-        let mut p = match self.alloc.stats_counting.take() {
-            Some((keys, p)) if keys == disks => p,
-            _ => Default::default(),
+        let mut p = {
+            let mut gl = self.alloc.global.lock();
+            match gl.stats_counting.take() {
+                Some((keys, p)) if keys == disks => p,
+                _ => Default::default(),
+            }
         };
         let budget = self.cache.cap() / 2;
         let mut free = 0;
@@ -1865,23 +2314,14 @@ impl Ctx<'_> {
             }
         }
         if need {
-            self.alloc.stats_counting = Some((disks.to_vec(), p));
+            self.alloc.global.lock().stats_counting = Some((disks.to_vec(), p));
             return Err(FsError::Need);
         }
         Ok(free)
     }
 
-    /// Count free blocks in every segment (mount-time statistics) of the
-    /// disks that take new blocks (`Ready`), and used inodes in every
-    /// inode region. Returns the free blocks and the counts per segment
-    /// and inode region, a seed for the allocation manager (§10.7; slots
-    /// past a region's last segment count 0). Maps larger than the cache
-    /// take several rounds (`Need`): each keeps what it counted (updated
-    /// by the operations applied meanwhile, [`AllocState::applied`]) and
-    /// asks for at most half of the cache, so blocks read never evict
-    /// those still to count.
     pub fn count_free(&mut self) -> Result<Counted, FsError> {
-        let mut p = self.alloc.counting.take().unwrap_or_default();
+        let mut p = self.alloc.global.lock().counting.take().unwrap_or_default();
         let budget = self.cache.cap() / 2;
         let mut c = Counted::default();
         let disks: Vec<_> = self
@@ -1909,7 +2349,6 @@ impl Ctx<'_> {
                         continue;
                     }
                     let counted = p.segs.get(&(d.index, seg)).copied();
-                    // Queue segment reads (up to the budget) before failing.
                     let n = match counted {
                         Some(n) => Ok(n),
                         None if self.cache.wanted_bytes() >= budget => Err(FsError::Need),
@@ -1953,7 +2392,7 @@ impl Ctx<'_> {
             }
         }
         if need {
-            self.alloc.counting = Some(p);
+            self.alloc.global.lock().counting = Some(p);
             return Err(FsError::Need);
         }
         Ok(c)

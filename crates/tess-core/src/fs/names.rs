@@ -47,7 +47,7 @@ pub struct Renamed {
     pub victim: Option<Attr>,
 }
 
-impl Ctx<'_> {
+impl<L: crate::sync::LockBackend> Ctx<'_, L> {
     /// Update a directory after a change of its entries: times, change
     /// count and link count (`+1`/`-1` for a subdirectory moved in/out).
     pub(super) fn touch_dir(&mut self, dir: u64, nlink_delta: i32, now: Ts) -> Result<(), FsError> {
@@ -244,7 +244,38 @@ impl Ctx<'_> {
     }
 }
 
-impl Fs {
+impl<L: crate::sync::LockBackend> Fs<L> {
+    fn do_rename(
+        c: &mut Ctx<'_, L>,
+        sdir: u64,
+        sname: &[u8],
+        ddir: u64,
+        dname: &[u8],
+        flags: u32,
+        now: Ts,
+    ) -> Result<Renamed, FsError> {
+        let r = c.rename(
+            sdir,
+            sname,
+            ddir,
+            dname,
+            flags & !rename_flags::WHITEOUT,
+            now,
+        )?;
+        if flags & rename_flags::WHITEOUT != 0 {
+            let src = c.inode(sdir)?;
+            let n = crate::fs::NewInode {
+                mode: mode::S_IFCHR,
+                uid: whiteout_owner(&src).0,
+                gid: whiteout_owner(&src).1,
+                rdev: 0,
+                for_slot: None,
+            };
+            super::ops::create_in(c, sdir, sname, n, now, 0)?;
+        }
+        Ok(r)
+    }
+
     /// Rename `sname` in `sdir` to `dname` in `ddir` (`rename_flags`).
     pub fn rename(
         &mut self,
@@ -265,67 +296,150 @@ impl Fs {
         {
             return Err(FsError::Inval);
         }
-        self.run(|c| {
-            let r = c.rename(
-                sdir,
-                sname,
-                ddir,
-                dname,
-                flags & !rename_flags::WHITEOUT,
-                now,
-            )?;
-            if flags & rename_flags::WHITEOUT != 0 {
-                // Overlayfs: a whiteout (character device 0:0) takes the
-                // old name in the same transaction.
-                let src = c.inode(sdir)?;
-                let n = crate::fs::NewInode {
-                    mode: mode::S_IFCHR,
-                    uid: whiteout_owner(&src).0,
-                    gid: whiteout_owner(&src).1,
-                    rdev: 0,
-                    for_slot: None,
-                };
-                super::ops::create_in(c, sdir, sname, n, now, 0)?;
-            }
-            Ok(r)
+        self.run(|c| Self::do_rename(c, sdir, sname, ddir, dname, flags, now))
+    }
+
+    /// Concurrent [`Fs::rename`] running on `&self` with caller-local `op`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rename_concurrent(
+        &self,
+        op: &mut super::OpCtx,
+        sdir: u64,
+        sname: &[u8],
+        ddir: u64,
+        dname: &[u8],
+        flags: u32,
+        now: Ts,
+    ) -> Result<Renamed, FsError> {
+        self.ready()?;
+        check_name(sname)?;
+        check_name(dname)?;
+        let all = rename_flags::NOREPLACE | rename_flags::EXCHANGE | rename_flags::WHITEOUT;
+        if flags & !all != 0
+            || flags & rename_flags::EXCHANGE != 0
+                && flags & (rename_flags::NOREPLACE | rename_flags::WHITEOUT) != 0
+        {
+            return Err(FsError::Inval);
+        }
+        self.run_concurrent(op, true, false, |c| {
+            Self::do_rename(c, sdir, sname, ddir, dname, flags, now)
         })
+    }
+
+    fn do_link(
+        c: &mut Ctx<'_, L>,
+        ino: u64,
+        ddir: u64,
+        dname: &[u8],
+        now: Ts,
+    ) -> Result<Attr, FsError> {
+        let dd = c.dir_inode(ddir)?;
+        let mut d = c.inode(ino)?;
+        if d.is_dir() {
+            return Err(FsError::Perm);
+        }
+        if d.fileset != dd.fileset {
+            return Err(FsError::Xdev);
+        }
+        if d.nlink >= MAX_LINKS {
+            return Err(FsError::TooManyLinks);
+        }
+        if c.dir_lookup(ddir, dname)?.is_some() {
+            return Err(FsError::Exist);
+        }
+        c.dir_insert(ddir, dname, ino, d.generation, ftype_of(d.mode))?;
+        c.touch_dir(ddir, 0, now)?;
+        d = c.inode(ino)?;
+        if d.nlink == 0 {
+            c.set_orphan(ino, false)?;
+            d = c.inode(ino)?;
+        }
+        d.nlink += 1;
+        d.ctime = now;
+        d.change_count += 1;
+        c.put_inode(ino, &d)?;
+        Ok(attr(ino, &d, c.geo))
     }
 
     /// Add the name `dname` in `ddir` for the existing inode `ino`.
     pub fn link(&mut self, ino: u64, ddir: u64, dname: &[u8], now: Ts) -> Result<Attr, FsError> {
         self.ready()?;
         check_name(dname)?;
-        self.run(|c| {
-            let dd = c.dir_inode(ddir)?;
-            let mut d = c.inode(ino)?;
-            if d.is_dir() {
-                return Err(FsError::Perm);
-            }
-            if d.fileset != dd.fileset {
-                return Err(FsError::Xdev);
-            }
-            // A link count of 0 is an O_TMPFILE file (or an unlinked open
-            // one): the VFS only lets linkat(2) name the former.
-            if d.nlink >= MAX_LINKS {
-                return Err(FsError::TooManyLinks);
-            }
-            if c.dir_lookup(ddir, dname)?.is_some() {
-                return Err(FsError::Exist);
-            }
-            c.dir_insert(ddir, dname, ino, d.generation, ftype_of(d.mode))?;
-            c.touch_dir(ddir, 0, now)?;
-            d = c.inode(ino)?;
-            if d.nlink == 0 {
-                // An O_TMPFILE file gets its first name.
-                c.set_orphan(ino, false)?;
-                d = c.inode(ino)?;
-            }
-            d.nlink += 1;
-            d.ctime = now;
-            d.change_count += 1;
-            c.put_inode(ino, &d)?;
-            Ok(attr(ino, &d, c.geo))
+        self.run(|c| Self::do_link(c, ino, ddir, dname, now))
+    }
+
+    /// Concurrent [`Fs::link`] running on `&self` with caller-local `op`.
+    pub fn link_concurrent(
+        &self,
+        op: &mut super::OpCtx,
+        ino: u64,
+        ddir: u64,
+        dname: &[u8],
+        now: Ts,
+    ) -> Result<Attr, FsError> {
+        self.ready()?;
+        check_name(dname)?;
+        self.run_concurrent(op, false, false, |c| {
+            Self::do_link(c, ino, ddir, dname, now)
         })
+    }
+
+    fn do_symlink(
+        c: &mut Ctx<'_, L>,
+        dir: u64,
+        name: &[u8],
+        target: &[u8],
+        o: NewLink,
+        now: Ts,
+    ) -> Result<Attr, FsError> {
+        let fileset = c.dir_inode(dir)?.fileset;
+        if c.dir_lookup(dir, name)?.is_some() {
+            return Err(FsError::Exist);
+        }
+        let ino = c.alloc_ino(o.for_slot)?;
+        let generation = super::ops::init_record(c, ino)?;
+        let inline = target.len() <= inode::inline_capacity(c.geo.inode_size, 0);
+        let d = DiskInode {
+            fileset,
+            mode: mode::S_IFLNK | 0o777,
+            nlink: 1,
+            uid: o.uid,
+            gid: o.gid,
+            size: target.len() as u64,
+            atime: now,
+            mtime: now,
+            ctime: now,
+            btime: now,
+            generation,
+            repl_data: c.geo.repl_data,
+            repl_meta: 1,
+            parent_hint: dir,
+            flags: if inline { iflags::INLINE_DATA } else { 0 },
+            ..DiskInode::default()
+        };
+        c.put_inode(ino, &d)?;
+        if inline {
+            let rec = c.rec_mut(ino)?;
+            let tail = inode::tail_mut(rec)?;
+            tail.fill(0);
+            tail.get_mut(..target.len())
+                .ok_or(FsError::Corrupt)?
+                .copy_from_slice(target);
+            inode::reseal_record(rec)?;
+        } else {
+            let m = c.bmap(ino, 0, Create::Meta)?.ok_or(FsError::Corrupt)?;
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(symlink_io_len(target.len()))
+                .map_err(|_| FsError::NoSpace)?;
+            buf.extend_from_slice(target);
+            buf.resize(symlink_io_len(target.len()), 0);
+            let (loc, alt) = c.locs(&m.ptr)?;
+            c.tx.data.push((loc, alt, buf));
+        }
+        c.touch_dir(dir, 0, now)?;
+        let d = c.inode(ino)?;
+        c.dir_insert(dir, name, ino, generation, ftype::LNK)?;
+        Ok(attr(ino, &d, c.geo))
     }
 
     /// Create the symbolic link `name` in `dir` pointing to `target`.
@@ -348,84 +462,66 @@ impl Fs {
             return Err(FsError::NameTooLong);
         }
         self.ino_slot = o.for_slot;
-        self.run(|c| {
-            let fileset = c.dir_inode(dir)?.fileset;
-            if c.dir_lookup(dir, name)?.is_some() {
-                return Err(FsError::Exist);
-            }
-            let ino = c.alloc_ino(o.for_slot)?;
-            let generation = super::ops::init_record(c, ino)?;
-            let inline = target.len() <= inode::inline_capacity(c.geo.inode_size, 0);
-            let d = DiskInode {
-                fileset,
-                mode: mode::S_IFLNK | 0o777,
-                nlink: 1,
-                uid: o.uid,
-                gid: o.gid,
-                size: target.len() as u64,
-                atime: now,
-                mtime: now,
-                ctime: now,
-                btime: now,
-                generation,
-                repl_data: c.geo.repl_data,
-                repl_meta: 1,
-                parent_hint: dir,
-                flags: if inline { iflags::INLINE_DATA } else { 0 },
-                ..DiskInode::default()
-            };
-            c.put_inode(ino, &d)?;
-            if inline {
-                let rec = c.rec_mut(ino)?;
-                let tail = inode::tail_mut(rec)?;
-                tail.fill(0);
-                tail.get_mut(..target.len())
-                    .ok_or(FsError::Corrupt)?
-                    .copy_from_slice(target);
-                inode::reseal_record(rec)?;
-            } else {
-                let m = c.bmap(ino, 0, Create::Meta)?.ok_or(FsError::Corrupt)?;
-                let mut buf = Vec::new();
-                buf.try_reserve_exact(symlink_io_len(target.len()))
-                    .map_err(|_| FsError::NoSpace)?;
-                buf.extend_from_slice(target);
-                buf.resize(symlink_io_len(target.len()), 0);
-                let (loc, alt) = c.locs(&m.ptr)?;
-                c.tx.data.push((loc, alt, buf));
-            }
-            c.touch_dir(dir, 0, now)?;
-            let d = c.inode(ino)?;
-            c.dir_insert(dir, name, ino, generation, ftype::LNK)?;
-            Ok(attr(ino, &d, c.geo))
+        self.run(|c| Self::do_symlink(c, dir, name, target, o, now))
+    }
+
+    /// Concurrent [`Fs::symlink`] running on `&self` with caller-local `op`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn symlink_concurrent(
+        &self,
+        op: &mut super::OpCtx,
+        dir: u64,
+        name: &[u8],
+        target: &[u8],
+        o: NewLink,
+        now: Ts,
+    ) -> Result<Attr, FsError> {
+        self.ready()?;
+        check_name(name)?;
+        if target.is_empty() || target.contains(&0) {
+            return Err(FsError::Inval);
+        }
+        if target.len() > MAX_SYMLINK {
+            return Err(FsError::NameTooLong);
+        }
+        self.run_concurrent(op, false, false, |c| {
+            Self::do_symlink(c, dir, name, target, o, now)
         })
+    }
+
+    fn do_readlink(c: &mut Ctx<'_, L>, ino: u64) -> Result<Vec<u8>, FsError> {
+        let d = c.inode(ino)?;
+        if d.mode & mode::S_IFMT != mode::S_IFLNK {
+            return Err(FsError::Inval);
+        }
+        let n = usize::try_from(d.size).map_err(|_| FsError::Corrupt)?;
+        if n > MAX_SYMLINK {
+            return Err(FsError::Corrupt);
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(n).map_err(|_| FsError::NoSpace)?;
+        if d.flags & iflags::INLINE_DATA != 0 {
+            out.extend_from_slice(inode::inline_data(c.rec(ino)?, &d)?);
+            return Ok(out);
+        }
+        let m = c.bmap(ino, 0, Create::No)?.ok_or(FsError::Corrupt)?;
+        let loc: Loc = c.sub_unit(&m.ptr, 0)?;
+        c.lock(c.rec_key(ino), tess_proto::types::Mode::Ro, loc)?;
+        let b = c.read(loc, symlink_io_len(n))?;
+        out.extend_from_slice(b.get(..n).ok_or(FsError::Corrupt)?);
+        Ok(out)
     }
 
     /// Target of the symbolic link `ino`.
     pub fn readlink(&mut self, ino: u64) -> Result<Vec<u8>, FsError> {
         self.ready()?;
-        self.run(|c| {
-            let d = c.inode(ino)?;
-            if d.mode & mode::S_IFMT != mode::S_IFLNK {
-                return Err(FsError::Inval);
-            }
-            let n = usize::try_from(d.size).map_err(|_| FsError::Corrupt)?;
-            if n > MAX_SYMLINK {
-                return Err(FsError::Corrupt);
-            }
-            let mut out = Vec::new();
-            out.try_reserve_exact(n).map_err(|_| FsError::NoSpace)?;
-            if d.flags & iflags::INLINE_DATA != 0 {
-                out.extend_from_slice(inode::inline_data(c.rec(ino)?, &d)?);
-                return Ok(out);
-            }
-            let m = c.bmap(ino, 0, Create::No)?.ok_or(FsError::Corrupt)?;
-            let loc: Loc = c.sub_unit(&m.ptr, 0)?;
-            // Freed with the inode record: cached under its token.
-            c.lock(c.rec_key(ino), tess_proto::types::Mode::Ro, loc)?;
-            let b = c.read(loc, symlink_io_len(n))?;
-            out.extend_from_slice(b.get(..n).ok_or(FsError::Corrupt)?);
-            Ok(out)
-        })
+        self.run(|c| Self::do_readlink(c, ino))
+    }
+
+    /// Concurrent [`Fs::readlink`] running on `&self` with caller-local `op`.
+    pub fn readlink_concurrent(&self, op: &mut super::OpCtx, ino: u64) -> Result<Vec<u8>, FsError> {
+        self.ready()?;
+        self.run_concurrent(op, false, false, |c| Self::do_readlink(c, ino))
     }
 }
 

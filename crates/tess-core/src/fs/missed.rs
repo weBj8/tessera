@@ -55,7 +55,7 @@ pub(crate) fn rgens(g: u64) -> (u32, u32) {
     ((g >> 32) as u32, g as u32)
 }
 
-impl Ctx<'_> {
+impl<L: crate::sync::LockBackend> Ctx<'_, L> {
     /// The list blocks of `slot` with what they are expected to hold;
     /// `None` for a journal without them (made before lists existed: a
     /// repair visits every inode).
@@ -142,7 +142,7 @@ impl Ctx<'_> {
         // list's tells).
         for (p, _) in blocks {
             for (_, a) in p.replicas() {
-                if self.alloc.down.contains(&a.disk) && !self.alloc.recovering.contains(&a.disk) {
+                if self.alloc.is_down_not_recovering(a.disk) {
                     add.insert((a.disk, jino));
                 }
             }
@@ -214,7 +214,7 @@ impl Ctx<'_> {
     }
 }
 
-impl Fs {
+impl<L: crate::sync::LockBackend> Fs<L> {
     /// Repair windows this mount ran (one transaction each) and the most
     /// metadata blocks one took (tests).
     pub fn repair_windows(&self) -> (u64, u32) {
@@ -233,8 +233,7 @@ impl Fs {
 
     /// Inode `ino` has a copy on every down disk that missed a write.
     pub(super) fn miss_on_down(&mut self, ino: u64) {
-        let down: Vec<u32> = self.alloc.down.iter().copied().collect();
-        for d in down {
+        for d in self.alloc.down_snapshot() {
             self.miss.pending.insert((d, ino));
         }
     }
@@ -249,7 +248,7 @@ impl Fs {
             .cache
             .units_with_copy_in(at, len)
             .into_iter()
-            .map(|(data, kind)| unit_owner(data, kind))
+            .map(|(data, kind)| unit_owner(&data, kind))
             .collect();
         if owners.is_empty() {
             self.miss_at(at, 0);
@@ -270,16 +269,15 @@ impl Fs {
     /// (allocated while a disk was down: the repair adds the missing
     /// ones).
     pub(super) fn miss_dirty(&mut self) {
-        if self.alloc.down.is_empty() {
+        if !self.alloc.has_down() {
             return;
         }
         let want = self.geometry().map_or(1, |g| usize::from(g.repl_meta));
         let down: Vec<u32> = self
             .alloc
-            .down
-            .iter()
-            .filter(|d| !self.alloc.recovering.contains(d))
-            .copied()
+            .down_snapshot()
+            .into_iter()
+            .filter(|d| self.alloc.is_down_not_recovering(*d))
             .collect();
         let mut v = Vec::new();
         for u in self.cache.dirty() {
@@ -311,14 +309,14 @@ impl Fs {
         ios: &[super::IoReq],
         data_owners: &BTreeMap<super::cache::Loc, u64>,
     ) {
-        if self.alloc.down.is_empty() {
+        if !self.alloc.has_down() {
             return;
         }
         for r in ios {
             if let super::IoReq::Write { loc, data, alt } = r {
                 for l in core::iter::once(loc).chain(alt.iter()) {
                     let d = super::split_disk(l.disk).0;
-                    if self.alloc.down.contains(&d) {
+                    if self.alloc.is_down(d) {
                         // Logged file data (§8.6) is its file's; a block
                         // image names its owner.
                         let o = data_owners
@@ -378,7 +376,7 @@ impl Fs {
             self.miss_forgot = true;
         }
         let r = self.run(|c| {
-            if c.locks.enabled {
+            if c.locks.is_enabled() {
                 c.need(super::ops::barrier_key(), tess_proto::types::Mode::Xw)?;
             }
             c.missed_scope(disk)

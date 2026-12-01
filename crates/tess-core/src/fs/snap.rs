@@ -227,7 +227,7 @@ fn cow_targets(v: &[Snap]) -> (u64, Vec<(u32, u64)>) {
     )
 }
 
-impl Ctx<'_> {
+impl<L: crate::sync::LockBackend> Ctx<'_, L> {
     /// The inode space of `ino` (§16.2): from its record as this operation
     /// found it (a freed inode's too), else as it is now (an inode this
     /// operation allocates); 0 without spaces.
@@ -755,7 +755,7 @@ impl Ctx<'_> {
     }
 }
 
-impl Fs {
+impl<L: crate::sync::LockBackend> Fs<L> {
     /// `(addr, nsub)` entries on the dead list of snapshot slot `slot` (fsck).
     pub(crate) fn dead_blocks(&mut self, slot: u16) -> Result<Vec<(DiskAddr, u16)>, FsError> {
         self.run(|c| {

@@ -156,7 +156,7 @@ fn resolve_space_opt(
     Ok(se.id)
 }
 
-impl Ctx<'_> {
+impl<L: crate::sync::LockBackend> Ctx<'_, L> {
     fn fsettab(
         &mut self,
     ) -> Result<(tess_format::addr::BlockPtr, tess_format::block::Expect), FsError> {
@@ -263,7 +263,7 @@ impl Ctx<'_> {
     }
 }
 
-impl Fs {
+impl<L: crate::sync::LockBackend> Fs<L> {
     /// Ensure `INCOMPAT_FILESET_LINKS` is active on the descriptor, seeding
     /// space inode ledgers first if the file system already has pre-level-11
     /// independent filesets (§16.2, §18.4).
@@ -1219,7 +1219,11 @@ impl Fs {
 /// record and its bitmap slot (preserving CoW shadow copies for snapshots).
 /// Returns `true` when `ino` is completely freed, `false` if more blocks remain.
 #[inline(never)]
-fn purge_fset_inode(c: &mut Ctx<'_>, ino: u64, left_blocks: &mut u64) -> Result<bool, FsError> {
+fn purge_fset_inode<L: crate::sync::LockBackend>(
+    c: &mut Ctx<'_, L>,
+    ino: u64,
+    left_blocks: &mut u64,
+) -> Result<bool, FsError> {
     c.rec_for_change(ino)?;
     let d = c.inode(ino)?;
     if d.flags & iflags::INLINE_DATA == 0 {

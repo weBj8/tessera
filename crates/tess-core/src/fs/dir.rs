@@ -47,7 +47,7 @@ pub fn check_name(name: &[u8]) -> Result<(), FsError> {
     Ok(())
 }
 
-impl Ctx<'_> {
+impl<L: crate::sync::LockBackend> Ctx<'_, L> {
     fn dir_expect(&self, dir: u64, d: &DiskInode, lb: u64) -> Expect {
         self.expect(BlockType::Dir, dir, d.generation, lb)
     }
@@ -595,7 +595,7 @@ impl Ctx<'_> {
             &tess_proto::types::TokenKey::InodeRec { unit: dir_unit },
             tess_proto::types::Mode::Ro,
         ) || (dir >= ipb
-            && (!self.cache.ifile.contains_key(&(dir / ipb))
+            && (!self.cache.ifile_contains(dir / ipb)
                 || !self.locks.covers(
                     &tess_proto::types::TokenKey::InodeObj {
                         ino: super::geo::sysino::INODE_FILE,

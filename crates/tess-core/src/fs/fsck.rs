@@ -145,7 +145,7 @@ impl Need {
     }
 }
 
-impl Fs {
+impl<L: crate::sync::LockBackend> Fs<L> {
     /// Check the whole file system (§18.5); with `repair`, fix what is
     /// safe to fix. Fails with `Need` until every metadata block it needs
     /// was read (call again after the I/O, like any operation).
@@ -549,7 +549,7 @@ impl Fs {
     }
 }
 
-impl Fs {
+impl<L: crate::sync::LockBackend> Fs<L> {
     /// Damage the file system for fsck tests: set `ino`'s link count to
     /// 5, free its first data block in the allocation map, and remove the
     /// root entry of `orphan` without touching its inode.
@@ -601,7 +601,7 @@ impl Fs {
     }
 }
 
-impl Fs {
+impl<L: crate::sync::LockBackend> Fs<L> {
     /// Byte extents of disk `index` that hold data: the descriptor area
     /// and every block the allocation map marks used, coalesced, sorted
     /// (mirror resync copies only these, §12.7).
@@ -662,7 +662,7 @@ fn sys_files(geo: &super::geo::Geometry) -> Vec<u64> {
     v
 }
 
-impl super::Ctx<'_> {
+impl<L: crate::sync::LockBackend> super::Ctx<'_, L> {
     /// The record of `ino`, `None` if it is free (fsck).
     pub(crate) fn raw_inode(&mut self, ino: u64) -> Result<Option<DiskInode>, FsError> {
         let rec = self.rec(ino)?;
@@ -698,7 +698,7 @@ fn quota_details(
     }
 }
 
-impl Fs {
+impl<L: crate::sync::LockBackend> Fs<L> {
     /// Blocks only snapshots hold: their dead lists (§16.1), as reference
     /// lists of pseudo owners. Out of line: keeps `fsck_pass` small.
     #[inline(never)]
@@ -719,7 +719,7 @@ impl Fs {
     }
 }
 
-impl Fs {
+impl<L: crate::sync::LockBackend> Fs<L> {
     /// Usage per id of quota kind `k` as its ledgers record it, summed
     /// over every slot: `Need` until every ledger block was read, each
     /// kept in `lr` once read.
@@ -752,7 +752,7 @@ impl Fs {
             e.1 = e.1.wrapping_add(i);
         }
         // Changes of this mount not folded into its ledger yet.
-        for (id, d) in self.cache.qpending.iter_kind(k) {
+        for (id, d) in self.cache.qpending.snapshot_kind(k) {
             let e = m.entry(id).or_default();
             e.0 = e.0.wrapping_add_signed(d.bytes);
             e.1 = e.1.wrapping_add_signed(d.inodes);
@@ -832,7 +832,7 @@ impl Fs {
     }
 }
 
-impl Fs {
+impl<L: crate::sync::LockBackend> Fs<L> {
     /// Check independent fileset space inode ledgers (`kind::SPACE`, §16.2).
     #[inline(never)]
     fn check_space_usage(
@@ -933,7 +933,7 @@ impl Fs {
     }
 }
 
-impl Fs {
+impl<L: crate::sync::LockBackend> Fs<L> {
     /// Apply the repairs, each its own transaction; returns how many.
     /// Out of line: keeps `fsck_pass` small.
     #[inline(never)]
@@ -984,7 +984,7 @@ impl Fs {
         self.run(|c| {
             // Metadata: under the barrier, every node committed and
             // writes nothing until it is given back.
-            if meta && c.locks.enabled {
+            if meta && c.locks.is_enabled() {
                 c.need(super::ops::barrier_key(), tess_proto::types::Mode::Xw)?;
             }
             let (ptrs, nx) = c.replica_ptrs(ino, meta, from, to)?;
@@ -1011,7 +1011,7 @@ impl Fs {
                 }
                 let mut copies = Vec::new();
                 for (i, a) in p.replicas() {
-                    if p.is_stale(i) || c.alloc.down.contains(&a.disk) {
+                    if p.is_stale(i) || c.alloc.is_down(a.disk) {
                         continue;
                     }
                     copies.push(c.loc(*a)?);

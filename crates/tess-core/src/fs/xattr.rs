@@ -159,7 +159,7 @@ pub mod xattr_flags {
 /// Tail pointer slots always left to the block map.
 const MIN_TAIL_PTRS: usize = 2;
 
-impl Ctx<'_> {
+impl<L: crate::sync::LockBackend> Ctx<'_, L> {
     fn xattr_expect(&self, ino: u64, d: &DiskInode) -> tess_format::block::Expect {
         self.expect(BlockType::Xattr, ino, d.generation, 0)
     }
@@ -305,7 +305,42 @@ fn check_xname(name: &[u8]) -> Result<(), FsError> {
     Ok(())
 }
 
-impl Fs {
+impl<L: crate::sync::LockBackend> Fs<L> {
+    fn do_setxattr(
+        c: &mut Ctx<'_, L>,
+        ino: u64,
+        name: &[u8],
+        value: Option<&[u8]>,
+        flags: u32,
+        now: Ts,
+    ) -> Result<(), FsError> {
+        let (_, mut l) = c.xattrs(ino)?;
+        let pos = l.binary_search_by(|x| x.name.as_slice().cmp(name));
+        match (pos, value) {
+            (Ok(_), Some(_)) if flags & xattr_flags::CREATE != 0 => return Err(FsError::Exist),
+            (Err(_), Some(_)) if flags & xattr_flags::REPLACE != 0 => {
+                return Err(FsError::NoData);
+            }
+            (Err(_), None) => return Err(FsError::NoData),
+            (Ok(i), None) => {
+                l.remove(i);
+            }
+            (Ok(i), Some(v)) => {
+                if let Some(x) = l.get_mut(i) {
+                    x.value = v.to_vec();
+                }
+            }
+            (Err(i), Some(v)) => l.insert(
+                i,
+                Xattr {
+                    name: name.to_vec(),
+                    value: v.to_vec(),
+                },
+            ),
+        }
+        c.put_xattrs(ino, &l, now)
+    }
+
     /// Value of attribute `name` of `ino`; `NoData` if it has none.
     pub fn getxattr(&mut self, ino: u64, name: &[u8]) -> Result<Vec<u8>, FsError> {
         self.ready()?;
@@ -319,10 +354,40 @@ impl Fs {
         })
     }
 
+    /// Concurrent [`Fs::getxattr`] running on `&self` with caller-local `op`.
+    pub fn getxattr_concurrent(
+        &self,
+        op: &mut super::OpCtx,
+        ino: u64,
+        name: &[u8],
+    ) -> Result<Vec<u8>, FsError> {
+        self.ready()?;
+        check_xname(name)?;
+        self.run_concurrent(op, false, false, |c| {
+            let (_, l) = c.xattrs(ino)?;
+            l.into_iter()
+                .find(|x| x.name == name)
+                .map(|x| x.value)
+                .ok_or(FsError::NoData)
+        })
+    }
+
     /// Names of the attributes of `ino`, sorted.
     pub fn listxattr(&mut self, ino: u64) -> Result<Vec<Vec<u8>>, FsError> {
         self.ready()?;
         self.run(|c| Ok(c.xattrs(ino)?.1.into_iter().map(|x| x.name).collect()))
+    }
+
+    /// Concurrent [`Fs::listxattr`] running on `&self` with caller-local `op`.
+    pub fn listxattr_concurrent(
+        &self,
+        op: &mut super::OpCtx,
+        ino: u64,
+    ) -> Result<Vec<Vec<u8>>, FsError> {
+        self.ready()?;
+        self.run_concurrent(op, false, false, |c| {
+            Ok(c.xattrs(ino)?.1.into_iter().map(|x| x.name).collect())
+        })
     }
 
     /// Set (`Some`) or remove (`None`) attribute `name` of `ino`
@@ -340,32 +405,27 @@ impl Fs {
         if value.is_some_and(|v| v.len() > MAX_VALUE) {
             return Err(FsError::NoSpace);
         }
-        self.run(|c| {
-            let (_, mut l) = c.xattrs(ino)?;
-            let pos = l.binary_search_by(|x| x.name.as_slice().cmp(name));
-            match (pos, value) {
-                (Ok(_), Some(_)) if flags & xattr_flags::CREATE != 0 => return Err(FsError::Exist),
-                (Err(_), Some(_)) if flags & xattr_flags::REPLACE != 0 => {
-                    return Err(FsError::NoData);
-                }
-                (Err(_), None) => return Err(FsError::NoData),
-                (Ok(i), None) => {
-                    l.remove(i);
-                }
-                (Ok(i), Some(v)) => {
-                    if let Some(x) = l.get_mut(i) {
-                        x.value = v.to_vec();
-                    }
-                }
-                (Err(i), Some(v)) => l.insert(
-                    i,
-                    Xattr {
-                        name: name.to_vec(),
-                        value: v.to_vec(),
-                    },
-                ),
-            }
-            c.put_xattrs(ino, &l, now)
+        self.run(|c| Self::do_setxattr(c, ino, name, value, flags, now))
+    }
+
+    /// Concurrent [`Fs::setxattr`] running on `&self` with caller-local `op`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn setxattr_concurrent(
+        &self,
+        op: &mut super::OpCtx,
+        ino: u64,
+        name: &[u8],
+        value: Option<&[u8]>,
+        flags: u32,
+        now: Ts,
+    ) -> Result<(), FsError> {
+        self.ready()?;
+        check_xname(name)?;
+        if value.is_some_and(|v| v.len() > MAX_VALUE) {
+            return Err(FsError::NoSpace);
+        }
+        self.run_concurrent(op, false, false, |c| {
+            Self::do_setxattr(c, ino, name, value, flags, now)
         })
     }
 }

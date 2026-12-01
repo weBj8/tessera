@@ -1,15 +1,16 @@
-//! Single-node file system logic (§7, §10, §8.4).
+//! Single-node file system logic (§7, §10, §8.4, §11.2).
 //!
 //! [`Fs`] implements the namespace and block-mapping operations of a mounted
-//! file system on top of the metadata [`cache`]. It never performs I/O
-//! itself: operations either complete, or fail with [`FsError::Need`] after
-//! queueing the reads they are missing; the embedder then drains
-//! [`Fs::pop_io`], performs the I/O, feeds read results back with
-//! [`Fs::fill`] and retries. Writes (journal pages, checkpoints, zeroing of
-//! new blocks) are queued the same way and must be executed in order.
+//! file system on top of the sharded metadata [`cache`]. It never performs
+//! I/O itself: operations either complete, or fail with [`FsError::Need`]
+//! after queueing the reads they are missing (in the caller's [`OpCtx`] for
+//! concurrent `&Fs` operations, or in [`Fs::pop_io`] for exclusive paths);
+//! the embedder then performs the I/O, feeds read results back with
+//! [`Fs::fill`] and retries.
 //!
-//! Every operation runs in a [`cache::Tx`]; a `Need` discards it, so a
-//! retried operation starts from unchanged state.
+//! Every operation runs in a private [`cache::Tx`] overlay; a `Need` or
+//! optimistic concurrency conflict discards it cleanly, so a retried
+//! operation starts from unchanged state.
 
 pub mod alloc;
 pub mod bmap;
@@ -22,6 +23,7 @@ pub mod jnl;
 mod missed;
 pub mod mkfs;
 pub mod names;
+pub mod opctx;
 mod ops;
 pub mod quota;
 pub mod snap;
@@ -29,6 +31,7 @@ pub mod xattr;
 
 use ::alloc::collections::{BTreeMap, BTreeSet};
 use ::alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use tess_proto::types::{Mode, TokenKey};
 
@@ -37,7 +40,10 @@ use tess_format::addr::{BlockPtr, DiskAddr};
 use tess_format::block::{self, BlockHeader, BlockTrailer, BlockType, Expect};
 use tess_format::inode::{self, DiskInode};
 
+use crate::sync::{CellLock, CoreMutex, LockBackend, lock_class};
+
 pub use names::{MAX_LINKS, MAX_SYMLINK, NewLink, Renamed, rename_flags};
+pub use opctx::{OpCtx, OpRead};
 pub use ops::{
     Attr, BULK_MAP_BLOCKS, ByteExtent, CommitIo, DirEntryOut, Fs, IoReq, MountDisk, MoveItem,
     MoveSel, NewDisk, NewInode, ReadEnd, SetAttr, StatFs, barrier_key, move_how,
@@ -145,119 +151,161 @@ impl core::fmt::Display for FsError {
 
 /// One hash bucket of [`Locks`] (§11.2).
 #[derive(Debug, Default)]
-struct LocksBucket {
+pub(crate) struct LocksBucket {
     held: BTreeMap<TokenKey, Mode>,
     revoking: BTreeSet<TokenKey>,
 }
 
-/// Metadata tokens as the core sees them (§9.1), sharded across 64 hash
-/// buckets matching the local token cache (§11.2). Every cached metadata
-/// unit is covered by one key; an operation may read a unit only while
-/// the node holds the key in `Ro` or `Xw`, and change it only in `Xw`.
-/// Losing a key drops the units it covers from the cache; giving up `Xw`
-/// first makes every change durable (the embedder syncs and checkpoints).
-#[derive(Debug)]
-pub(crate) struct Locks {
-    pub enabled: bool,
-    buckets: Vec<LocksBucket>,
-    /// Internal commit folding (`mark_missed`, `fold_quota`, `miss_commit`)
-    /// runs before a revoking key is given up and still uses `held`.
-    pub folding: bool,
-    /// The key the last operation stopped on.
-    pub want: Option<(TokenKey, Mode)>,
-}
-
-impl Default for Locks {
-    fn default() -> Self {
-        let mut buckets = Vec::with_capacity(crate::tok::NUM_LOCAL_TOK_BUCKETS);
-        for _ in 0..crate::tok::NUM_LOCAL_TOK_BUCKETS {
-            buckets.push(LocksBucket::default());
-        }
-        Self {
-            enabled: false,
-            buckets,
-            folding: false,
-            want: None,
-        }
-    }
-}
-
-impl Locks {
+impl LocksBucket {
     #[inline]
-    fn bucket(&self, key: &TokenKey) -> Option<&LocksBucket> {
-        self.buckets.get(crate::tok::local_tok_bucket(key))
-    }
-
-    #[inline]
-    fn bucket_mut(&mut self, key: &TokenKey) -> Option<&mut LocksBucket> {
-        self.buckets.get_mut(crate::tok::local_tok_bucket(key))
-    }
-
-    pub fn get_held(&self, key: &TokenKey) -> Option<Mode> {
-        self.bucket(key).and_then(|b| b.held.get(key).copied())
-    }
-
-    pub fn contains_held(&self, key: &TokenKey) -> bool {
-        self.bucket(key).is_some_and(|b| b.held.contains_key(key))
-    }
-
-    pub fn insert_held(&mut self, key: TokenKey, mode: Mode) {
-        if let Some(b) = self.bucket_mut(&key) {
-            b.held.insert(key, mode);
-        }
-    }
-
-    pub fn remove_held(&mut self, key: &TokenKey) {
-        if let Some(b) = self.bucket_mut(key) {
-            b.held.remove(key);
-        }
-    }
-
-    pub fn insert_revoking(&mut self, key: TokenKey) {
-        if let Some(b) = self.bucket_mut(&key) {
-            b.revoking.insert(key);
-        }
-    }
-
-    pub fn remove_revoking(&mut self, key: &TokenKey) {
-        if let Some(b) = self.bucket_mut(key) {
-            b.revoking.remove(key);
-        }
-    }
-
-    pub fn contains_revoking(&self, key: &TokenKey) -> bool {
-        self.bucket(key).is_some_and(|b| b.revoking.contains(key))
-    }
-
-    pub fn clear(&mut self) {
-        for b in &mut self.buckets {
-            b.held.clear();
-            b.revoking.clear();
-        }
-        self.want = None;
-    }
-
-    pub fn covers(&self, key: &TokenKey, mode: Mode) -> bool {
-        self.covers_at(key, mode, self.folding)
-    }
-
-    pub fn covers_at(&self, key: &TokenKey, mode: Mode, folding: bool) -> bool {
-        let Some(b) = self.bucket(key) else {
-            return false;
-        };
-        (folding || !b.revoking.contains(key))
-            && b.held
+    pub(crate) fn covers_at(&self, key: &TokenKey, mode: Mode, folding: bool) -> bool {
+        (folding || !self.revoking.contains(key))
+            && self
+                .held
                 .get(key)
                 .is_some_and(|h| crate::tok::covers(*h, mode))
     }
 }
 
-/// Per-operation context: geometry, cache and the transaction being built.
-pub(crate) struct Ctx<'a> {
+/// Metadata tokens as the core sees them (§9.1), sharded across 64
+/// mutex-protected hash buckets matching the local token cache (§11.2).
+pub struct Locks<L: LockBackend = CellLock> {
+    enabled: AtomicBool,
+    buckets: Vec<L::Mutex<LocksBucket>>,
+    /// Internal commit folding (`mark_missed`, `fold_quota`, `miss_commit`)
+    /// runs before a revoking key is given up and still uses `held`.
+    folding: AtomicBool,
+    /// The key the last exclusive-path operation stopped on.
+    want: L::Mutex<Option<(TokenKey, Mode)>>,
+}
+
+impl<L: LockBackend> Default for Locks<L> {
+    fn default() -> Self {
+        let mut buckets = Vec::with_capacity(crate::tok::NUM_LOCAL_TOK_BUCKETS);
+        for _ in 0..crate::tok::NUM_LOCAL_TOK_BUCKETS {
+            buckets.push(L::Mutex::new_in(
+                LocksBucket::default(),
+                lock_class::LOCKS_BUCKET,
+            ));
+        }
+        Self {
+            enabled: AtomicBool::new(false),
+            buckets,
+            folding: AtomicBool::new(false),
+            want: L::Mutex::new_in(None, lock_class::LOCKS_BUCKET),
+        }
+    }
+}
+
+impl<L: LockBackend> Locks<L> {
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_enabled(&self, on: bool) {
+        self.enabled.store(on, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_folding(&self) -> bool {
+        self.folding.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_folding(&self, on: bool) {
+        self.folding.store(on, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn bucket_lock(&self, idx: usize) -> Option<&L::Mutex<LocksBucket>> {
+        self.buckets.get(idx)
+    }
+
+    #[inline]
+    fn bucket_of(&self, key: &TokenKey) -> Option<&L::Mutex<LocksBucket>> {
+        self.buckets.get(crate::tok::local_tok_bucket(key))
+    }
+
+    pub fn set_want(&self, key: TokenKey, mode: Mode) {
+        *self.want.lock() = Some((key, mode));
+    }
+
+    pub fn take_want(&self) -> Option<(TokenKey, Mode)> {
+        self.want.lock().take()
+    }
+
+    pub fn clear_want(&self) {
+        *self.want.lock() = None;
+    }
+
+    pub fn get_held(&self, key: &TokenKey) -> Option<Mode> {
+        self.bucket_of(key)?.lock().held.get(key).copied()
+    }
+
+    pub fn contains_held(&self, key: &TokenKey) -> bool {
+        self.bucket_of(key)
+            .is_some_and(|m| m.lock().held.contains_key(key))
+    }
+
+    pub fn insert_held(&self, key: TokenKey, mode: Mode) {
+        if let Some(m) = self.bucket_of(&key) {
+            m.lock().held.insert(key, mode);
+        }
+    }
+
+    pub fn remove_held(&self, key: &TokenKey) {
+        if let Some(m) = self.bucket_of(key) {
+            m.lock().held.remove(key);
+        }
+    }
+
+    pub fn insert_revoking(&self, key: TokenKey) {
+        if let Some(m) = self.bucket_of(&key) {
+            m.lock().revoking.insert(key);
+        }
+    }
+
+    pub fn remove_revoking(&self, key: &TokenKey) {
+        if let Some(m) = self.bucket_of(key) {
+            m.lock().revoking.remove(key);
+        }
+    }
+
+    pub fn contains_revoking(&self, key: &TokenKey) -> bool {
+        self.bucket_of(key)
+            .is_some_and(|m| m.lock().revoking.contains(key))
+    }
+
+    pub fn clear(&self) {
+        for m in &self.buckets {
+            let mut b = m.lock();
+            b.held.clear();
+            b.revoking.clear();
+        }
+        *self.want.lock() = None;
+    }
+
+    pub fn covers(&self, key: &TokenKey, mode: Mode) -> bool {
+        self.covers_at(key, mode, self.is_folding())
+    }
+
+    pub fn covers_at(&self, key: &TokenKey, mode: Mode, folding: bool) -> bool {
+        self.bucket_of(key)
+            .is_some_and(|m| m.lock().covers_at(key, mode, folding))
+    }
+}
+
+/// Per-operation context: geometry, shared sharded cache/allocator/locks,
+/// optional caller-local [`OpCtx`] and the transaction being built.
+pub(crate) struct Ctx<'a, L: LockBackend = CellLock> {
     pub geo: &'a Geometry,
-    pub cache: &'a mut Cache,
-    pub alloc: &'a mut AllocState,
-    pub locks: &'a mut Locks,
+    pub cache: &'a Cache<L>,
+    pub alloc: &'a AllocState<L>,
+    pub locks: &'a Locks<L>,
+    /// Caller-local queue/token-miss state on concurrent `&Fs` paths (`None` on legacy `&mut Fs`).
+    pub op: Option<&'a mut OpCtx>,
     /// This mount's log slot (its quota ledgers, §16.3).
     pub slot: u16,
     /// Snapshot slot this operation reads (§16.1): inode records resolve
@@ -286,6 +334,12 @@ pub(crate) struct Ctx<'a> {
     pub has_subblocks: bool,
     /// Whether `INCOMPAT_DIR_INLINE` is active on the descriptor (§7.5, §7.8).
     pub has_dir_inline: bool,
+    /// Per-operation freeing flag (unlink/truncate/punch may use reserve, §10.6).
+    pub freeing: bool,
+    /// Set when a non-freeing data allocation in this op hit `NoSpace` (§17.3).
+    pub data_nospace: bool,
+    /// Per-operation allocation region spread seed (0 = sequential preference).
+    pub alloc_seed: u64,
 }
 
 /// Whether the blocks owned by `ino` can change after mkfs. The other
@@ -316,15 +370,19 @@ pub(crate) struct Savepoint {
     data_nospace: bool,
 }
 
-impl Ctx<'_> {
+impl<L: LockBackend> Ctx<'_, L> {
     #[inline(never)]
     pub(crate) fn savepoint(&self) -> Savepoint {
+        let segs_len = match &self.op {
+            Some(op) => op.segs_added.len(),
+            None => self.alloc.segs_added_len(),
+        };
         Savepoint {
             tx: self.tx.clone(),
             cursor: self.alloc.cursor(),
-            segs_len: self.alloc.segs_added.len(),
+            segs_len,
             ifile_changed: self.ifile_changed,
-            data_nospace: self.alloc.data_nospace,
+            data_nospace: self.data_nospace,
         }
     }
 
@@ -332,47 +390,81 @@ impl Ctx<'_> {
     pub(crate) fn rollback(&mut self, sp: Savepoint) {
         self.tx.rollback_to(*sp.tx, self.cache);
         self.alloc.restore(sp.cursor);
-        while self.alloc.segs_added.len() > sp.segs_len {
-            if let Some(k) = self.alloc.segs_added.pop() {
-                self.alloc.segs.remove(&k);
+        if let Some(op) = self.op.as_deref_mut() {
+            while op.segs_added.len() > sp.segs_len {
+                if let Some(k) = op.segs_added.pop() {
+                    self.alloc.remove_seg(&k);
+                }
             }
+        } else {
+            self.alloc.rollback_segs_added(sp.segs_len);
         }
         self.ifile_changed = sp.ifile_changed;
-        self.alloc.data_nospace = sp.data_nospace;
+        self.data_nospace = sp.data_nospace;
+    }
+
+    /// Record a token miss in the caller's `OpCtx` (concurrent) or `Locks::want` (exclusive).
+    #[inline]
+    fn record_want_tok(&mut self, key: TokenKey, mode: Mode) {
+        if let Some(op) = self.op.as_deref_mut() {
+            op.want_tok = Some((key, mode));
+        } else {
+            self.locks.set_want(key, mode);
+        }
     }
 
     /// Require `key` in `mode` (or stronger) for this operation; tag `loc`
     /// with it so losing the key drops the unit.
     pub fn lock(&mut self, key: Option<TokenKey>, mode: Mode, loc: Loc) -> Result<(), FsError> {
         let Some(key) = key else { return Ok(()) };
-        if !self.locks.enabled {
+        if !self.locks.is_enabled() {
             return Ok(());
         }
         let ok = self.locks.covers(&key, mode);
         if !ok {
-            self.locks.want = Some((key, mode));
+            self.record_want_tok(key, mode);
             return Err(FsError::NeedTok);
         }
-        self.cache.tag(loc, key);
+        self.tx.note_key(key, mode);
+        if self.op.is_some() {
+            self.tx.note_tag(loc, key);
+            // Also tag immediately if not yet tagged so cache-miss reads carry their key.
+            if self.cache.key_of(loc) != Some(key) {
+                self.cache.tag(loc, key);
+            }
+        } else {
+            self.cache.tag(loc, key);
+        }
         Ok(())
     }
 
     /// Require `key` in `mode` without reading anything under it.
     pub fn need(&mut self, key: TokenKey, mode: Mode) -> Result<(), FsError> {
-        if !self.locks.enabled {
+        if !self.locks.is_enabled() {
             return Ok(());
         }
         if self.locks.covers(&key, mode) {
+            self.tx.note_key(key, mode);
             return Ok(());
         }
-        self.locks.want = Some((key, mode));
+        self.record_want_tok(key, mode);
         Err(FsError::NeedTok)
     }
 
-    /// Key of the inode record unit holding `ino`. Every record has one,
-    /// even those that never change: a unit holds several records, and a
-    /// unit read without its key would stay cached when another node
-    /// changes a neighbour record.
+    /// Queue a prefetch/miss read into `OpCtx` (concurrent) or `Cache::wanted` (exclusive).
+    pub(crate) fn want_read(&mut self, loc: Loc, len: usize) -> Result<(), FsError> {
+        let n = u32::try_from(len).map_err(|_| FsError::Inval)?;
+        if let Some(op) = self.op.as_deref_mut() {
+            if !self.cache.contains(loc) {
+                op.want_read(loc, n);
+            }
+            Ok(())
+        } else {
+            self.cache.want(loc, len)
+        }
+    }
+
+    /// Key of the inode record unit holding `ino`.
     pub fn rec_key(&self, ino: u64) -> Option<TokenKey> {
         Some(TokenKey::InodeRec {
             unit: self.geo.rec_unit(ino),
@@ -408,11 +500,13 @@ impl Ctx<'_> {
     }
 
     pub fn read(&mut self, loc: Loc, len: usize) -> Result<&[u8], FsError> {
-        self.tx.read(self.cache, loc, len)
+        self.tx
+            .read_in(self.cache, self.op.as_deref_mut(), loc, len)
     }
 
     pub fn write(&mut self, loc: Loc, len: usize, kind: BlockType) -> Result<&mut [u8], FsError> {
-        self.tx.write(self.cache, loc, len, kind as u16)
+        self.tx
+            .write_in(self.cache, self.op.as_deref_mut(), loc, len, kind as u16)
     }
 
     pub fn loc(&self, a: DiskAddr) -> Result<Loc, FsError> {
@@ -443,7 +537,6 @@ impl Ctx<'_> {
         let b = self.read(loc, bs)?;
         let checked = (|| {
             let r = block::open(b, exp)?;
-            // Contents checked once per read from disk, like the CRC.
             let pl = b.get(block::payload_range(bs)?).ok_or(FsError::Corrupt)?;
             match exp.block_type {
                 BlockType::Dir => tess_format::dir::DirBlockRef::check(pl)?,
@@ -456,9 +549,8 @@ impl Ctx<'_> {
         match checked {
             Ok(r) => {
                 self.cache.set_verified(src);
-                if !self.cache.retry.is_empty() {
-                    let down = &self.alloc.down;
-                    self.cache.healed(src, bs, &|d| down.contains(&d));
+                if self.cache.has_retry() {
+                    self.cache.healed(src, bs, &|d| self.alloc.is_down(d));
                 }
                 Ok(r)
             }
@@ -466,20 +558,18 @@ impl Ctx<'_> {
         }
     }
 
-    /// The unit at `loc` failed its check with `e`: if it has another copy
-    /// not tried yet, read that one (self-heal, §12.7; a copy may be
-    /// garbage: a disk wiped, or replaced, before it was declared down)
-    /// and return `Need`; else `e`.
+    /// The unit at `loc` failed its check with `e`: retry another copy if available.
     pub fn bad_copy(&mut self, loc: Loc, len: usize, e: FsError) -> FsError {
         if self.tx.has(loc) || e == FsError::Need {
             return e;
         }
-        let down = &self.alloc.down;
-        if self.cache.retry_copy(loc, len, |d| down.contains(&d)) {
-            FsError::Need
+        let retried = if let Some(op) = self.op.as_deref_mut() {
+            self.cache
+                .retry_copy_in(op, loc, len, |d| self.alloc.is_down(d))
         } else {
-            e
-        }
+            self.cache.retry_copy(loc, len, |d| self.alloc.is_down(d))
+        };
+        if retried { FsError::Need } else { e }
     }
 
     /// The cache unit of metadata block `p` (its first copy), with its
@@ -487,16 +577,13 @@ impl Ctx<'_> {
     pub fn unit(&mut self, p: &BlockPtr) -> Result<Loc, FsError> {
         let (loc, alt) = self.locs(p)?;
         let alt = self.readable(alt);
+        if self.op.is_some() {
+            self.tx.note_alts(loc, alt);
+        }
         self.cache.set_alts(loc, alt);
         Ok(loc)
     }
 
-    /// `alt` without the copies this transaction is making (a metadata
-    /// copy added by a repair, §12.7): they hold nothing until it applies
-    /// and its copy I/O ran, so a read must not go there. The full copies
-    /// are set at apply (`Tx::rebase`). A read queued by a transaction
-    /// that then aborts (`Need`) used to keep them and could read garbage
-    /// (EUCLEAN in `tess fs set-copies --meta` on the VMs).
     fn readable(&self, alt: Alts) -> Alts {
         if self.tx.copy.is_empty() {
             return alt;
@@ -517,12 +604,14 @@ impl Ctx<'_> {
         out
     }
 
-    /// The cache unit at byte `at` of metadata block `p` (a subblock
-    /// unit: inode records, shadow records), with its other copies.
+    /// The cache unit at byte `at` of metadata block `p` (a subblock unit).
     pub fn sub_unit(&mut self, p: &BlockPtr, at: u64) -> Result<Loc, FsError> {
         let (loc, alt) = self.locs(p)?;
         let l = Loc::new(loc.disk, loc.off + at);
         let alt = self.readable(alt.shifted(at));
+        if self.op.is_some() {
+            self.tx.note_alts(l, alt);
+        }
         self.cache.set_alts(l, alt);
         Ok(l)
     }
@@ -615,9 +704,7 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// The inode record of `ino` lives at byte `.1` of the subblock unit
-    /// `.0`. Inode records are cached and journaled per subblock so every
-    /// unit has a [`DiskAddr`].
+    /// The inode record of `ino` lives at byte `.1` of the subblock unit `.0`.
     pub fn inode_loc(&mut self, ino: u64) -> Result<(Loc, usize), FsError> {
         let isz = self.geo.inode_size as u64;
         if ino == 0 || ino >= self.geo.max_ino() {
@@ -628,10 +715,9 @@ impl Ctx<'_> {
         let block = if ino < ipb {
             self.tx
                 .ifile_root()
-                .or(self.cache.ifile_root)
+                .or_else(|| self.cache.ifile_root())
                 .unwrap_or(self.geo.ifile_root)
-        } else if let Some(a) = self.cache.ifile.get(&lb).copied() {
-            // Mapped under the token, which is still held.
+        } else if let Some(a) = self.cache.ifile_get(lb) {
             self.need(
                 TokenKey::InodeObj {
                     ino: sysino::INODE_FILE,
@@ -645,7 +731,7 @@ impl Ctx<'_> {
                 .ok_or(FsError::Stale)?
                 .ptr;
             if !self.ifile_changed && self.view.is_none() {
-                self.cache.ifile.insert(lb, a);
+                self.cache.ifile_insert(lb, a);
             }
             a
         };
@@ -654,16 +740,16 @@ impl Ctx<'_> {
         let (base, alt) = self.locs(&block)?;
         let at = byte / sub * sub;
         let loc = Loc::new(base.disk, base.off + at);
-        // The record's subblock unit has the inode file block's copies
-        // (not one this transaction is making).
         let alt = self.readable(alt.shifted(at));
+        if self.op.is_some() {
+            self.tx.note_alts(loc, alt);
+        }
         self.cache.set_alts(loc, alt);
         Ok((loc, (byte % sub) as usize))
     }
 
     /// The record of `ino` (as the snapshot being viewed sees it, §16.1).
     pub fn rec(&mut self, ino: u64) -> Result<&[u8], FsError> {
-        // System files (the inode file, shadow files) are always live.
         if let Some(v) = self.view
             && snap::snapped(ino)
         {
@@ -677,7 +763,7 @@ impl Ctx<'_> {
         let (loc, off) = self.inode_loc(ino)?;
         self.lock(self.rec_key(ino), Mode::Ro, loc)?;
         let (isz, sub) = (self.geo.inode_size, self.geo.sub_size() as usize);
-        if self.locks.enabled && ino >= sysino::FIRST_USER && !self.cache.contains(loc) {
+        if self.locks.is_enabled() && ino >= sysino::FIRST_USER && !self.cache.contains(loc) {
             ops::prefetch_recs(self, ino)?;
         }
         self.read(loc, sub)?
@@ -685,10 +771,7 @@ impl Ctx<'_> {
             .ok_or(FsError::Corrupt)
     }
 
-    /// Take `ino`'s record unit in XW before reading a record the
-    /// operation is about to change: reading first would ask for RO, then
-    /// for XW, two token round trips (and two revokes of another holder)
-    /// where one does.
+    /// Take `ino`'s record unit in XW before reading a record about to change.
     pub(crate) fn rec_for_change(&mut self, ino: u64) -> Result<(), FsError> {
         if self.view.is_some() {
             return Ok(());
@@ -701,7 +784,6 @@ impl Ctx<'_> {
         if self.view.is_some() {
             return Err(FsError::Perm);
         }
-        // The newest snapshot keeps the record as it was (§16.1).
         if snap::snapped(ino) && self.geo.snap_any() {
             self.cow_record(ino)?;
         }
@@ -718,17 +800,14 @@ impl Ctx<'_> {
         let rec = self.rec(ino)?;
         match inode::read_record(rec, ino) {
             Ok(Some(d)) if !d.is_free() => {
-                if !self.cache.retry.is_empty() && self.view.is_none() {
+                if self.cache.has_retry() && self.view.is_none() {
                     let (loc, _) = self.inode_loc(ino)?;
                     let sub = self.geo.sub_size() as usize;
-                    let down = &self.alloc.down;
-                    self.cache.healed(loc, sub, &|d| down.contains(&d));
+                    self.cache.healed(loc, sub, &|d| self.alloc.is_down(d));
                 }
                 Ok(d)
             }
             Ok(_) => Err(FsError::Stale),
-            // A record that fails its checksum: another copy of its
-            // inode file block may hold it (self-heal, §12.7).
             Err(e) => {
                 let e = FsError::from(e);
                 if self.view.is_some() {
@@ -741,8 +820,6 @@ impl Ctx<'_> {
         }
     }
 
-    /// Quota-relevant fields of `ino`'s current record (`nsub`, `[uid, gid, fileset]`),
-    /// kept out of [`Self::put_inode`]'s frame so `DiskInode` is not live during quota accounting.
     #[inline(never)]
     fn old_inode_quota(&mut self, ino: u64) -> Result<Option<(u64, [u32; 3])>, FsError> {
         Ok(inode::read_record(self.rec(ino)?, ino)
@@ -752,9 +829,7 @@ impl Ctx<'_> {
             .map(|o| (o.nsub, [o.uid, o.gid, o.fileset])))
     }
 
-    /// Write the record of `ino`. For user inodes, quota usage follows
-    /// the change (§16.3): allocated space (`nsub`), the inode itself, and
-    /// both on a change of owner.
+    /// Write the record of `ino`, updating user/group/fileset quota usage.
     pub fn put_inode(&mut self, ino: u64, d: &DiskInode) -> Result<(), FsError> {
         if ino >= sysino::FIRST_USER {
             let old = self.old_inode_quota(ino)?;
@@ -817,7 +892,7 @@ impl Ctx<'_> {
     pub fn set_tail_ptr(&mut self, ino: u64, i: usize, p: &BlockPtr) -> Result<(), FsError> {
         if ino == sysino::INODE_FILE {
             self.ifile_changed = true;
-            self.cache.ifile.clear();
+            self.cache.ifile_clear();
         }
         let d = self.inode(ino)?;
         let rec = self.rec_mut(ino)?;
@@ -826,8 +901,7 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// Queue zeroing of data block or fragment `logical` of `ino` (pointer
-    /// `p`, every fresh copy) before it is used.
+    /// Queue zeroing of data block or fragment `logical` of `ino`.
     pub fn zero_data(&mut self, ino: u64, logical: u64, p: &BlockPtr) -> Result<(), FsError> {
         let (loc, alt) = self.locs(p)?;
         let len = u64::from(p.nsub) * self.geo.sub_size();
@@ -836,9 +910,7 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// Copy `i` of data block `logical` of `ino`, at `at`, missed a write
-    /// (its disk went down while the write was made): marked stale if
-    /// another copy is fresh (§12.7). Nothing if the block moved since.
+    /// Mark copy `i` of data block `logical` of `ino` stale if another copy is fresh.
     pub fn mark_stale_at(&mut self, ino: u64, logical: u64, at: Loc) -> Result<(), FsError> {
         let Some(m) = self.bmap(ino, logical, Create::No)? else {
             return Ok(());
@@ -869,19 +941,15 @@ impl Ctx<'_> {
     }
 
     /// Location of a block's first copy and its other copies (§12).
-    /// Stale copies (they missed writes while their disk was down,
-    /// §12.7) are left out: never read, and written only by the repair.
     pub fn locs(&self, p: &BlockPtr) -> Result<(Loc, Alts), FsError> {
         ptr_locs(self.geo, &fresh_copies(p))
     }
 
-    /// Copies of `p` on disks that are down now: they will miss the
-    /// writes about to be made (bit `i`: copy `i`).
+    /// Copies of `p` on disks that are down now.
     pub fn copies_on_down(&self, p: &BlockPtr) -> u16 {
         let mut m = 0;
         for (i, a) in p.replicas() {
-            // A recovering disk takes writes (its repair runs meanwhile).
-            if self.alloc.down.contains(&a.disk) && !self.alloc.recovering.contains(&a.disk) {
+            if self.alloc.is_down_not_recovering(a.disk) {
                 m |= 1 << i;
             }
         }
@@ -889,8 +957,7 @@ impl Ctx<'_> {
     }
 }
 
-/// `p` without its stale copies, with the first fresh one first. A
-/// block whose copies are all stale keeps them (nothing better to read).
+/// `p` without its stale copies, with the first fresh one first.
 pub fn fresh_copies(p: &BlockPtr) -> BlockPtr {
     use tess_format::addr::ptr_flags::STALE_MASK;
     if p.flags & STALE_MASK == 0 {

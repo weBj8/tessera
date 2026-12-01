@@ -4,6 +4,7 @@
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tess_format::block::BlockType;
 use tess_format::desc::DiskEntry;
@@ -14,11 +15,13 @@ use tess_format::systab::{JournalSlot, SlotState, decode_table, encode_table};
 
 use super::alloc::AllocState;
 use super::bmap::Create;
-use super::cache::{Alts, Cache, Loc, Tx};
+use super::cache::{Alts, Cache, CommitAbort, Loc, Tx};
 use super::dir::check_name;
 use super::geo::{Disk, Geometry, Use, sysino};
 use super::jnl::{Journal, Piece};
+use super::opctx::{OpCtx, OpRead};
 use super::{Ctx, FsError, ftype_of};
+use crate::sync::{CellLock, CoreMutex, CoreRwLock, LockBackend, lock_class};
 use tess_proto::msg::AllocReport;
 use tess_proto::types::{Mode, TokenKey};
 
@@ -252,7 +255,7 @@ enum Stage {
     Recovered,
 }
 
-pub struct Fs {
+pub struct Fs<L: LockBackend = CellLock> {
     fs_id: [u8; 16],
     node_pos: u32,
     n_nodes: u32,
@@ -261,8 +264,12 @@ pub struct Fs {
     stage: Stage,
     geo: Option<Geometry>,
     desc: Option<Box<FsDescriptor>>,
-    pub(super) cache: alloc::boxed::Box<Cache>,
-    pub(super) alloc: alloc::boxed::Box<AllocState>,
+    pub(super) cache: alloc::boxed::Box<Cache<L>>,
+    pub(super) alloc: alloc::boxed::Box<AllocState<L>>,
+    /// Transaction-commit barrier (§11.2, §11.10): shared across concurrent
+    /// sharded `Tx::commit_concurrent` applies, exclusive for atomic journal
+    /// dirty-unit snapshots (`sync_begin`) and wide (>7 bucket) commits.
+    pub(super) tx_commit_sem: alloc::boxed::Box<L::RwLock<()>>,
     jnl: Option<Journal>,
     /// Lazy commits (§8.6): [`Fs::set_lazy_home`].
     lazy_home: bool,
@@ -275,7 +282,7 @@ pub struct Fs {
     /// descriptors): the embedder may count them with the units a commit
     /// writes home, which a lazy group does not flush, so the next group
     /// is full (§8.6).
-    foreign: bool,
+    foreign: AtomicBool,
     /// Metadata tokens whose units this node's journal imaged, with the
     /// LSN of the last group that did; `replay_untagged`, the last group
     /// imaging a unit read under no token. A token none of whose units a
@@ -291,7 +298,7 @@ pub struct Fs {
     /// make an inode there (the metanode making this node's files) had
     /// to revoke them one at a time; given back, its first request takes
     /// a run of them at once (prefetch takes free keys only).
-    shed: alloc::collections::BTreeSet<TokenKey>,
+    shed: L::Mutex<alloc::collections::BTreeSet<TokenKey>>,
     queue: VecDeque<IoReq>,
     /// Bytes of the reads in `queue` (`reads_backlog_full` asked for a
     /// sum over the queue on every call: an eighth of fsck's time).
@@ -342,7 +349,7 @@ pub struct Fs {
     /// Shut down (`FS_IOC_SHUTDOWN`): everything fails.
     shut: bool,
     /// Boxed: keeps `Fs` well below the 2048-byte kernel stack frame limit.
-    locks: alloc::boxed::Box<super::Locks>,
+    locks: alloc::boxed::Box<super::Locks<L>>,
     /// Recovery handle (§8.4): replay another node's log slot, nothing
     /// else.
     recover: bool,
@@ -419,7 +426,7 @@ pub struct Fs {
     /// Percentage of `FILE_HEAT` lost per unaccessed period (1..=99).
     heat_loss_pct: u8,
     /// Most recently read/looked-up directory inode for `RO` token piggybacking (§9.3).
-    active_ro_dir: u64,
+    active_ro_dir: AtomicU64,
 }
 
 /// A disk to add to an unmounted file system (`tess fs add-disk`).
@@ -482,11 +489,33 @@ fn choose_boxed_descriptor(replicas: &[DescReplica]) -> Result<Box<FsDescriptor>
 /// (a 16-byte key each).
 const SHED_MAX: usize = 65536;
 
-impl Fs {
+impl Fs<CellLock> {
     /// Prepare to mount file system `fs_id` from `disks` (every disk of the
     /// file system, any order) as log slot `slot`. `node_pos`/`n_nodes`
     /// select this node's preferred allocation regions.
     pub fn new(
+        fs_id: [u8; 16],
+        slot: u16,
+        node_pos: u32,
+        n_nodes: u32,
+        disks: Vec<MountDisk>,
+        cache_bytes: usize,
+    ) -> Self {
+        Self::new_with_lock(fs_id, slot, node_pos, n_nodes, disks, cache_bytes)
+    }
+
+    /// A handle that replays and checkpoints log slot `slot` of a failed
+    /// node (§8.4) instead of mounting: [`Fs::mount`] returns `Ok` once
+    /// done. The caller must hold off every node that could change the
+    /// metadata the failed node held (its tokens are in recovery).
+    pub fn recovery(fs_id: [u8; 16], slot: u16, disks: Vec<MountDisk>, cache_bytes: usize) -> Self {
+        Self::recovery_with_lock(fs_id, slot, disks, cache_bytes)
+    }
+}
+
+impl<L: LockBackend> Fs<L> {
+    /// Prepare to mount file system `fs_id` using lock backend `L` (§11.1, §11.2).
+    pub fn new_with_lock(
         fs_id: [u8; 16],
         slot: u16,
         node_pos: u32,
@@ -506,14 +535,15 @@ impl Fs {
             desc: None,
             cache: alloc::boxed::Box::new(Cache::new(cache_bytes)),
             alloc: alloc::boxed::Box::default(),
+            tx_commit_sem: alloc::boxed::Box::new(L::RwLock::new_in((), lock_class::TX_COMMIT)),
             jnl: None,
             lazy_home: false,
             defer_commit: false,
             bulk: false,
-            foreign: false,
+            foreign: AtomicBool::new(false),
             replay_keys: alloc::collections::BTreeMap::new(),
             replay_untagged: None,
-            shed: alloc::collections::BTreeSet::new(),
+            shed: L::Mutex::new_in(alloc::collections::BTreeSet::new(), lock_class::CACHE_META),
             queue: VecDeque::new(),
             queued_reads: 0,
             io_owner: alloc::collections::BTreeMap::new(),
@@ -565,16 +595,18 @@ impl Fs {
             logical_log_allowed: true,
             heat_period_mins: 0,
             heat_loss_pct: 10,
-            active_ro_dir: 0,
+            active_ro_dir: AtomicU64::new(0),
         }
     }
 
-    /// A handle that replays and checkpoints log slot `slot` of a failed
-    /// node (§8.4) instead of mounting: [`Fs::mount`] returns `Ok` once
-    /// done. The caller must hold off every node that could change the
-    /// metadata the failed node held (its tokens are in recovery).
-    pub fn recovery(fs_id: [u8; 16], slot: u16, disks: Vec<MountDisk>, cache_bytes: usize) -> Self {
-        let mut f = Self::new(fs_id, slot, 0, 1, disks, cache_bytes);
+    /// Recovery handle with custom lock backend `L`.
+    pub fn recovery_with_lock(
+        fs_id: [u8; 16],
+        slot: u16,
+        disks: Vec<MountDisk>,
+        cache_bytes: usize,
+    ) -> Self {
+        let mut f = Self::new_with_lock(fs_id, slot, 0, 1, disks, cache_bytes);
         f.recover = true;
         f
     }
@@ -583,7 +615,7 @@ impl Fs {
     /// Queue writes of the embedder's after those already queued (labels
     /// of an added disk).
     pub fn queue_io(&mut self, ios: impl IntoIterator<Item = IoReq>) {
-        self.foreign = true;
+        self.foreign.store(true, Ordering::Release);
         self.queue.extend(ios);
     }
 
@@ -637,8 +669,7 @@ impl Fs {
 
     /// Up to `max` traced metadata events, oldest first.
     pub fn take_meta_events(&mut self, max: usize) -> Vec<super::cache::MetaEvent> {
-        let n = max.min(self.cache.events.len());
-        self.cache.events.drain(..n).collect()
+        self.cache.take_events(max)
     }
 
     pub fn fill(&mut self, loc: Loc, data: Vec<u8>) {
@@ -817,7 +848,7 @@ impl Fs {
     /// tail (made so by the allocation, §7.5): `None` when there is none
     /// to report.
     pub fn take_stale_rec(&mut self) -> Option<u64> {
-        self.cache.stale_recs.pop()
+        self.cache.take_stale_rec()
     }
 
     pub fn is_failed(&self) -> bool {
@@ -994,9 +1025,10 @@ impl Fs {
                     }
                     // A statistic: read without tokens, then forget what
                     // was read untracked.
-                    let locking = core::mem::replace(&mut self.locks.enabled, false);
+                    let locking = self.locks.is_enabled();
+                    self.locks.set_enabled(false);
                     let r = self.run(|c| c.count_free());
-                    self.locks.enabled = locking;
+                    self.locks.set_enabled(locking);
                     if !matches!(r, Err(FsError::Need)) {
                         self.cache.drop_clean();
                     }
@@ -1035,7 +1067,7 @@ impl Fs {
                 .map(|g| g.status);
             let candidate = cur.contains(&d.index)
                 || status.is_none_or(|s| s == tess_format::desc::DiskStatus::Ready);
-            if self.alloc.down.contains(&d.index) || d.data_start == 0 || !candidate {
+            if self.alloc.is_down(d.index) || d.data_start == 0 || !candidate {
                 continue;
             }
             replicas.push((d.index, [None, None]));
@@ -1161,7 +1193,7 @@ impl Fs {
             return Ok(());
         }
         self.desc_active = Self::active_slots(&replicas, &desc);
-        self.cache.ifile_root = None;
+        self.cache.set_ifile_root(None);
         let mut grown_inos = None;
         if let Some(g) = self.geo.as_mut() {
             g.ifile_root = desc.inode_file_root;
@@ -1211,7 +1243,7 @@ impl Fs {
             d.journal_table,
         ];
         if have.iter().zip(&ptrs).all(|(a, b)| a.addr == b.addr) {
-            self.cache.ifile_root = None;
+            self.cache.set_ifile_root(None);
             return Ok(());
         }
         // What the new descriptor names is home first.
@@ -1229,7 +1261,7 @@ impl Fs {
         if let Some(g) = self.geo.as_mut() {
             g.ifile_root.addr = ptrs[0].addr;
         }
-        self.cache.ifile_root = None;
+        self.cache.set_ifile_root(None);
         self.write_descriptor(n, false)
     }
 
@@ -1248,11 +1280,12 @@ impl Fs {
             return false;
         };
         let cur = self.desc_disks();
-        let down = cur.iter().filter(|d| self.alloc.down.contains(d)).count();
+        let down_set = self.alloc.down_snapshot();
+        let down = cur.iter().filter(|d| down_set.contains(d)).count();
         if down == 0 || 2 * (cur.len() - down) <= cur.len() {
             return false;
         }
-        let new = super::geo::pick_desc_set(geo, &self.alloc.down, &cur);
+        let new = super::geo::pick_desc_set(geo, &down_set, &cur);
         new.iter().any(|d| !cur.contains(d))
     }
 
@@ -1263,7 +1296,7 @@ impl Fs {
     pub fn move_descriptor(&mut self) -> Result<bool, FsError> {
         self.ready()?;
         self.run(|c| {
-            if c.locks.enabled {
+            if c.locks.is_enabled() {
                 c.need(barrier_key(), Mode::Xw)?;
             }
             Ok(())
@@ -1430,22 +1463,27 @@ impl Fs {
             self.geo = Some(geo);
             return Ok(());
         }
-        let down = core::mem::take(&mut self.alloc.down);
-        let rec = core::mem::take(&mut self.alloc.recovering);
+        let down = self.alloc.down_snapshot();
+        // Inserted one by one: collecting into `BTreeSet` pulls in `driftsort` (4 KiB stack frame).
+        let mut rec = alloc::collections::BTreeSet::new();
+        for &d in &down {
+            if self.alloc.is_recovering(d) {
+                rec.insert(d);
+            }
+        }
         *self.alloc = AllocState::new(
             geo.n_regions,
             geo.n_ino_regions,
             self.node_pos,
             self.n_nodes,
         );
-        self.alloc.down = down;
-        self.alloc.recovering = rec;
+        self.alloc.set_down_disks(down, rec);
         self.geo = Some(geo);
         Ok(())
     }
 
     fn jnltab(
-        c: &mut Ctx<'_>,
+        c: &mut Ctx<'_, L>,
     ) -> Result<(tess_format::addr::BlockPtr, tess_format::block::Expect), FsError> {
         let a = c
             .bmap(sysino::JNLTAB, 0, Create::No)?
@@ -1455,7 +1493,7 @@ impl Fs {
         Ok((a, c.expect(BlockType::JnlTab, sysino::JNLTAB, g, 0)))
     }
 
-    pub(super) fn slot_entry(c: &mut Ctx<'_>, slot: u16) -> Result<JournalSlot, FsError> {
+    pub(super) fn slot_entry(c: &mut Ctx<'_, L>, slot: u16) -> Result<JournalSlot, FsError> {
         let (a, exp) = Self::jnltab(c)?;
         let mut found = None;
         decode_table::<JournalSlot>(c.block(&a, &exp)?, &mut |_, e| {
@@ -1592,9 +1630,9 @@ impl Fs {
     /// `run` is inlined into many callers (kernel stack frames).
     #[inline(never)]
     fn queue_heals(&mut self) {
-        for (loc, data) in core::mem::take(&mut self.cache.heal) {
+        for (loc, data) in self.cache.take_heal() {
             self.heals += 1;
-            self.foreign = true;
+            self.foreign.store(true, Ordering::Release);
             self.queue.push_back(IoReq::Write {
                 loc,
                 data,
@@ -1607,14 +1645,14 @@ impl Fs {
     /// unshared, or still holding the barrier token (including while it is
     /// being revoked, before it is dropped to `Nl`).
     pub(super) fn holds_barrier(&self) -> bool {
-        !self.locks.enabled || self.locks.covers_at(&barrier_key(), Mode::Ro, true)
+        !self.locks.is_enabled() || self.locks.covers_at(&barrier_key(), Mode::Ro, true)
     }
 
     /// [`Fs::run`] for work that must not commit first (it runs inside
     /// a commit: the missed-update list).
     pub(super) fn run_untracked<R>(
         &mut self,
-        f: impl FnOnce(&mut Ctx<'_>) -> Result<R, FsError>,
+        f: impl FnOnce(&mut Ctx<'_, L>) -> Result<R, FsError>,
     ) -> Result<R, FsError> {
         let folding = core::mem::replace(&mut self.folding, true);
         let r = self.run(f);
@@ -1699,11 +1737,11 @@ impl Fs {
         // Every operation of a shared mount holds the barrier token: its
         // holder in XW (snapshot, disk add/remove) has every other node
         // quiesced, synced and its cache dropped (§16.1, §18.2).
-        self.locks.folding = self.folding;
-        if self.locks.enabled && self.stage == Stage::Ready {
+        self.locks.set_folding(self.folding);
+        if self.locks.is_enabled() && self.stage == Stage::Ready {
             let k = barrier_key();
             if !self.locks.covers(&k, Mode::Ro) {
-                self.locks.want = Some((k, Mode::Ro));
+                self.locks.set_want(k, Mode::Ro);
                 return Err(FsError::NeedTok);
             }
             if self.reload && !self.probing && !self.folding {
@@ -1731,7 +1769,7 @@ impl Fs {
             ),
         };
         let saved = alloc::boxed::Box::new(self.alloc.cursor());
-        self.alloc.segs_added.clear();
+        self.alloc.clear_segs_added();
         Ok((read_only, pressed, view, saved))
     }
 
@@ -1740,18 +1778,20 @@ impl Fs {
     #[inline(never)]
     fn run_dyn(
         &mut self,
-        f: &mut dyn FnMut(&mut Ctx<'_>) -> Result<(), FsError>,
+        f: &mut dyn FnMut(&mut Ctx<'_, L>) -> Result<(), FsError>,
     ) -> Result<(), FsError> {
         let (read_only, pressed, view, saved) = self.prepare_run()?;
         let has_fileset_links = self.has_fileset_links();
         let has_subblocks = self.has_subblocks();
         let has_dir_inline = self.has_dir_inline();
+        let freeing = self.alloc.freeing();
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
         let mut c = Ctx {
             geo,
-            cache: &mut self.cache,
-            alloc: &mut self.alloc,
-            locks: &mut self.locks,
+            cache: &self.cache,
+            alloc: &self.alloc,
+            locks: &self.locks,
+            op: None,
             slot: self.slot,
             view,
             snap_recs: Vec::new(),
@@ -1763,13 +1803,19 @@ impl Fs {
             has_fileset_links,
             has_subblocks,
             has_dir_inline,
+            freeing,
+            data_nospace: false,
+            alloc_seed: 0,
         };
         let r = c
             .resolve_segs()
             .and_then(|()| f(&mut c))
             .and_then(|()| c.snap_flush());
-        if r.is_ok() && !c.alloc.seg_wait.tried.is_empty() {
-            c.alloc.seg_wait.tried.clear();
+        if c.data_nospace {
+            self.alloc.set_data_nospace(true);
+        }
+        if r.is_ok() {
+            c.alloc.clear_seg_wait_tried();
         }
         let tx = c.tx;
         match self.finish_run(tx, saved, read_only, pressed, r.err())? {
@@ -1780,7 +1826,7 @@ impl Fs {
 
     pub(super) fn run<R>(
         &mut self,
-        f: impl FnOnce(&mut Ctx<'_>) -> Result<R, FsError>,
+        f: impl FnOnce(&mut Ctx<'_, L>) -> Result<R, FsError>,
     ) -> Result<R, FsError> {
         let mut f = Some(f);
         let mut out = None;
@@ -1839,7 +1885,7 @@ impl Fs {
     ) -> Result<Option<FsError>, FsError> {
         // Bad copies found and read past are rewritten with the good one
         // (§12.3), whatever became of the operation.
-        if !self.cache.heal.is_empty() {
+        if self.cache.has_heal() {
             self.queue_heals();
         }
         // Read-only after an I/O error: what would change something fails.
@@ -1857,7 +1903,7 @@ impl Fs {
         }
         match err {
             None => {
-                let eff = tx.apply(&mut self.cache);
+                let eff = tx.apply(&self.cache);
                 self.alloc.applied(&eff);
                 for (loc, ino, l) in &eff.owners {
                     self.io_owner.insert(*loc, (*ino, *l));
@@ -1879,7 +1925,7 @@ impl Fs {
                     });
                 }
                 for (loc, alt, data) in eff.data {
-                    self.foreign = true;
+                    self.foreign.store(true, Ordering::Release);
                     self.queue.push_back(IoReq::Write { loc, data, alt });
                 }
                 self.alloc.quarantine(&eff.freed);
@@ -1892,11 +1938,9 @@ impl Fs {
                 for (loc, _, len) in &tx.zero {
                     self.cache.unwant_range(*loc, *len);
                 }
-                tx.discard(&mut self.cache);
+                tx.discard(&self.cache);
                 self.alloc.restore(*saved);
-                for k in core::mem::take(&mut self.alloc.segs_added) {
-                    self.alloc.segs.remove(&k);
-                }
+                self.alloc.rollback_segs_added(0);
                 // Out of space while freed blocks wait for the commit that
                 // makes their freeing durable: commit, then run again.
                 if e == FsError::NoSpace && self.alloc.has_quarantined() && !read_only {
@@ -1907,6 +1951,711 @@ impl Fs {
         }
         self.queue_reads();
         Ok(err)
+    }
+
+    // ---- concurrent (&self) transaction engine (§11.2, §11.10) -------------
+
+    /// Maximum optimistic concurrency retries before taking `tx_commit_sem`
+    /// exclusively for one livelock-free fallback attempt.
+    const MAX_OCC_RETRIES: u32 = 16;
+
+    /// Whether foreground operations may execute concurrently on `&self` with
+    /// caller-local [`OpCtx`] (true in normal `Ready` operation; false while a
+    /// geometry reload, disk removal, or degraded-disk missed-update tracking
+    /// requires the exclusive mount path).
+    #[inline]
+    pub fn can_run_concurrent(&self) -> bool {
+        self.stage == Stage::Ready
+            && !self.shut
+            && !self.reload
+            && self.removed.is_empty()
+            && !self.alloc.has_down()
+    }
+
+    /// Queue uncached reads collected in `op.wanted` into `op.queue`,
+    /// coalescing contiguous units on the same disk (up to [`MERGE_MAX`]).
+    #[inline(never)]
+    fn queue_reads_in(&self, op: &mut OpCtx) {
+        if op.wanted.is_empty() {
+            return;
+        }
+        let wanted = core::mem::take(&mut op.wanted);
+        let mut run: Option<(Loc, Alts, u64, Vec<u32>)> = None;
+        for (loc, len) in wanted {
+            if let Some(c) = self.cache.retry_source(loc) {
+                if c != loc {
+                    op.redirect.insert(c, loc);
+                }
+                op.merged.remove(&c);
+                op.queue.push_back(IoReq::Read {
+                    loc: c,
+                    len,
+                    alt: Alts::NONE,
+                });
+                continue;
+            }
+            let alt = self.cache.alts_of(loc);
+            if let Some((start, salt, total, parts)) = run.as_mut()
+                && start.disk == loc.disk
+                && start.off + *total == loc.off
+                && *total + u64::from(len) <= MERGE_MAX
+                && salt.shifted(*total) == alt
+            {
+                *total += u64::from(len);
+                parts.push(len);
+                continue;
+            }
+            if let Some((rloc, ralt, rtotal, rparts)) = run.take() {
+                let rlen = u32::try_from(rtotal).unwrap_or(u32::MAX);
+                if rparts.len() > 1 {
+                    op.merged.insert(rloc, rparts);
+                } else {
+                    op.merged.remove(&rloc);
+                }
+                op.queue.push_back(IoReq::Read {
+                    loc: rloc,
+                    len: rlen,
+                    alt: ralt,
+                });
+            }
+            run = Some((loc, alt, u64::from(len), alloc::vec![len]));
+        }
+        if let Some((rloc, ralt, rtotal, rparts)) = run {
+            let rlen = u32::try_from(rtotal).unwrap_or(u32::MAX);
+            if rparts.len() > 1 {
+                op.merged.insert(rloc, rparts);
+            } else {
+                op.merged.remove(&rloc);
+            }
+            op.queue.push_back(IoReq::Read {
+                loc: rloc,
+                len: rlen,
+                alt: ralt,
+            });
+        }
+    }
+
+    /// Install bytes read for an [`IoReq::Read`] popped from `op` (§11.2).
+    pub fn fill_concurrent(&self, op: &mut OpCtx, loc: Loc, data: Vec<u8>) {
+        let loc = op.redirect.remove(&loc).unwrap_or(loc);
+        let Some(parts) = op.merged.remove(&loc) else {
+            self.cache.fill(loc, data);
+            return;
+        };
+        let mut at = 0usize;
+        for len in parts {
+            let n = len as usize;
+            let Some(b) = data.get(at..at + n) else { break };
+            self.cache
+                .fill(Loc::new(loc.disk, loc.off + at as u64), b.to_vec());
+            at += n;
+        }
+    }
+
+    /// Take the read at the head of `op`'s queue to run without holding any
+    /// mount lock (§8.1, §11.2); complete with [`Fs::read_end_concurrent`] or
+    /// abort with [`Fs::read_drop_concurrent`].
+    pub fn read_begin_concurrent(&self, op: &mut OpCtx) -> Option<(OpRead, IoReq)> {
+        if !matches!(op.queue.front(), Some(IoReq::Read { .. })) {
+            return None;
+        }
+        let IoReq::Read { loc, len, alt } = op.queue.pop_front()? else {
+            return None;
+        };
+        let unit = op.redirect.remove(&loc).unwrap_or(loc);
+        let parts = op.merged.remove(&unit).unwrap_or_else(|| alloc::vec![len]);
+        let mut locs = Vec::with_capacity(parts.len());
+        let mut at = 0u64;
+        for p in &parts {
+            locs.push(Loc::new(unit.disk, unit.off + at));
+            at += u64::from(*p);
+        }
+        let start = self.cache.rd_begin(&locs);
+        Some((
+            OpRead {
+                unit,
+                read: loc,
+                parts,
+                start,
+            },
+            IoReq::Read { loc, len, alt },
+        ))
+    }
+
+    /// Cancel an in-flight read started by [`Fs::read_begin_concurrent`].
+    pub fn read_drop_concurrent(&self, r: OpRead) {
+        let mut at = 0u64;
+        for p in &r.parts {
+            self.cache
+                .rd_end(Loc::new(r.unit.disk, r.unit.off + at), r.start);
+            at += u64::from(*p);
+        }
+    }
+
+    /// Complete an in-flight read started by [`Fs::read_begin_concurrent`],
+    /// dropping stale bytes if any unit changed or lost its token meanwhile.
+    pub fn read_end_concurrent(&self, r: OpRead, data: Option<&[u8]>) -> ReadEnd {
+        let mut all = true;
+        let mut at = 0u64;
+        for p in &r.parts {
+            let l = Loc::new(r.unit.disk, r.unit.off + at);
+            let current = self.cache.rd_end(l, r.start);
+            all &= current;
+            if current && let Some(d) = data {
+                let b = usize::try_from(at)
+                    .ok()
+                    .and_then(|a| d.get(a..a.checked_add(*p as usize)?));
+                match b {
+                    Some(b) => self.cache.fill(l, b.to_vec()),
+                    None => all = false,
+                }
+            }
+            at += u64::from(*p);
+        }
+        match data {
+            Some(_) if all => ReadEnd::Installed,
+            Some(_) => ReadEnd::Stale,
+            None if !all => ReadEnd::Stale,
+            None if r.parts.len() == 1 && self.is_desc_slot(r.read, at) => {
+                self.cache.fill(r.unit, alloc::vec![0; DESC_BLOCK_SIZE]);
+                ReadEnd::Installed
+            }
+            None => ReadEnd::Failed,
+        }
+    }
+
+    /// Non-generic concurrent transaction driver (§11.2, §11.10).
+    ///
+    /// Runs `f` against a private [`Tx`] overlay using caller-local [`OpCtx`],
+    /// commits atomically under strictly ascending sharded bucket locks
+    /// (`Tx::commit_concurrent`), retries up to [`Self::MAX_OCC_RETRIES`] on
+    /// optimistic concurrency conflict, and falls back to one livelock-free
+    /// attempt under `tx_commit_sem.write()`.
+    #[inline(never)]
+    fn run_concurrent_dyn(
+        &self,
+        op: &mut OpCtx,
+        freeing: bool,
+        bulk: bool,
+        f: &mut dyn FnMut(&mut Ctx<'_, L>) -> Result<(), FsError>,
+    ) -> Result<(), FsError> {
+        self.ready()?;
+        if self.shut {
+            return Err(FsError::Io);
+        }
+        let read_only = self.is_read_only();
+        if self.failed && !read_only {
+            return Err(FsError::Io);
+        }
+        if self.locks.is_enabled() && !self.locks.covers(&barrier_key(), Mode::Ro) {
+            op.want_tok = Some((barrier_key(), Mode::Ro));
+            return Err(FsError::NeedTok);
+        }
+        let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+        let view = match op.view {
+            None => None,
+            Some(id) => Some(
+                geo.snaps
+                    .iter()
+                    .find(|s| s.id == id && s.state == tess_format::systab::snap_state::VALID)
+                    .map(|s| s.slot)
+                    .ok_or(FsError::Stale)?,
+            ),
+        };
+        let has_fileset_links = self.has_fileset_links();
+        let has_subblocks = self.has_subblocks();
+        let has_dir_inline = self.has_dir_inline();
+
+        for attempt in 0..=Self::MAX_OCC_RETRIES {
+            let exclusive_guard = if attempt == Self::MAX_OCC_RETRIES {
+                Some(self.tx_commit_sem.write())
+            } else {
+                None
+            };
+            op.want_tok = None;
+            op.wanted.clear();
+            op.segs_added.clear();
+            let alloc_seed = op.alloc_seed;
+            let pressed = if bulk {
+                self.bulk_needs_sync()
+            } else {
+                self.needs_sync()
+            };
+
+            let (r, mut tx) = {
+                let mut c = Ctx {
+                    geo,
+                    cache: &self.cache,
+                    alloc: &self.alloc,
+                    locks: &self.locks,
+                    op: Some(op),
+                    slot: self.slot,
+                    view,
+                    snap_recs: Vec::new(),
+                    snap_dead: Vec::new(),
+                    tx: alloc::boxed::Box::default(),
+                    ifile_changed: false,
+                    repair_win: None,
+                    repair_next: None,
+                    has_fileset_links,
+                    has_subblocks,
+                    has_dir_inline,
+                    freeing,
+                    data_nospace: false,
+                    alloc_seed,
+                };
+                let r = c
+                    .resolve_segs()
+                    .and_then(|()| f(&mut c))
+                    .and_then(|()| c.snap_flush());
+                if c.data_nospace {
+                    self.alloc.set_data_nospace(true);
+                }
+                (r, c.tx)
+            };
+
+            let mut err = r.err();
+            if read_only && err.is_none() && !tx.is_empty() {
+                err = Some(FsError::ReadOnly);
+            }
+            if pressed && err.is_none() && !tx.is_empty() {
+                err = Some(FsError::NeedCommit);
+            }
+
+            match err {
+                None => {
+                    let commit_res = if exclusive_guard.is_some() {
+                        tx.commit_under_exclusive(&self.cache, &self.locks)
+                    } else {
+                        tx.commit_concurrent(&self.cache, &self.locks, &self.tx_commit_sem)
+                    };
+                    drop(exclusive_guard);
+                    match commit_res {
+                        Ok(eff) => {
+                            op.seg_wait_tried.clear();
+                            op.segs_added.clear();
+                            self.alloc.applied(&eff);
+                            for (loc, ino, l) in &eff.owners {
+                                op.io_owner.insert(*loc, (*ino, *l));
+                            }
+                            for (loc, alt, len) in eff.zero {
+                                self.cache.forget_range(loc.disk, loc.off, len);
+                                self.cache.unwant_range(loc, len);
+                                op.unwant_range(loc, len);
+                                op.queue.push_back(IoReq::Zero { loc, len, alt });
+                            }
+                            for cp in eff.copy {
+                                op.queue.push_back(IoReq::Copy {
+                                    from: cp.from,
+                                    from_alt: cp.from_alt,
+                                    to: cp.to,
+                                    alt: cp.alt,
+                                    len: cp.len,
+                                });
+                            }
+                            for (loc, alt, data) in eff.data {
+                                self.foreign.store(true, Ordering::Release);
+                                op.queue.push_back(IoReq::Write { loc, data, alt });
+                            }
+                            self.alloc.quarantine(&eff.freed);
+                            self.alloc.allocated(eff.allocated);
+                            self.alloc.allocated_on(&eff.allocated_disks);
+                            self.queue_reads_in(op);
+                            return Ok(());
+                        }
+                        Err(CommitAbort::Conflict) => {
+                            for k in op.segs_added.drain(..) {
+                                self.alloc.remove_seg(&k);
+                            }
+                            op.retries = op.retries.saturating_add(1);
+                            op.alloc_seed = op.alloc_seed.wrapping_add(1);
+                            continue;
+                        }
+                        Err(CommitAbort::NeedTok(k, m)) => {
+                            for k_seg in op.segs_added.drain(..) {
+                                self.alloc.remove_seg(&k_seg);
+                            }
+                            op.want_tok = Some((k, m));
+                            self.queue_reads_in(op);
+                            return Err(FsError::NeedTok);
+                        }
+                    }
+                }
+                Some(e) => {
+                    drop(exclusive_guard);
+                    for (loc, _, len) in &tx.zero {
+                        op.unwant_range(*loc, *len);
+                    }
+                    tx.discard(&self.cache);
+                    for k in op.segs_added.drain(..) {
+                        self.alloc.remove_seg(&k);
+                    }
+                    if e == FsError::NoSpace && self.alloc.has_quarantined() && !read_only {
+                        return Err(FsError::NeedCommit);
+                    }
+                    self.queue_reads_in(op);
+                    return Err(e);
+                }
+            }
+        }
+        Err(FsError::Stale)
+    }
+
+    /// Execute a foreground transaction concurrently on `&self` using `op` (§11.2).
+    pub(super) fn run_concurrent<R>(
+        &self,
+        op: &mut OpCtx,
+        freeing: bool,
+        bulk: bool,
+        mut f: impl FnMut(&mut Ctx<'_, L>) -> Result<R, FsError>,
+    ) -> Result<R, FsError> {
+        let mut out = None;
+        self.run_concurrent_dyn(op, freeing, bulk, &mut |c| {
+            out = Some(f(c)?);
+            Ok(())
+        })?;
+        out.ok_or(FsError::Corrupt)
+    }
+
+    // ---- concurrent (&self) foreground operations (§11.2) ------------------
+
+    /// Concurrent [`Fs::getattr`] running on `&self` with caller-local `op`.
+    pub fn getattr_concurrent(&self, op: &mut OpCtx, ino: u64) -> Result<Attr, FsError> {
+        self.ready()?;
+        self.run_concurrent(op, false, false, |c| {
+            let d = c.inode(ino)?;
+            Ok(attr(ino, &d, c.geo))
+        })
+    }
+
+    /// Concurrent [`Fs::getattr_for_change`] running on `&self` with caller-local `op`.
+    pub fn getattr_for_change_concurrent(&self, op: &mut OpCtx, ino: u64) -> Result<Attr, FsError> {
+        self.ready()?;
+        self.run_concurrent(op, false, false, |c| {
+            c.rec_for_change(ino)?;
+            let d = c.inode(ino)?;
+            Ok(attr(ino, &d, c.geo))
+        })
+    }
+
+    /// Concurrent [`Fs::lookup`] running on `&self` with caller-local `op`.
+    pub fn lookup_concurrent(
+        &self,
+        op: &mut OpCtx,
+        dir: u64,
+        name: &[u8],
+    ) -> Result<Option<Attr>, FsError> {
+        self.ready()?;
+        check_name(name)?;
+        self.active_ro_dir.store(dir, Ordering::Relaxed);
+        self.run_concurrent(op, false, false, |c| match c.dir_lookup(dir, name)? {
+            Some((ino, _)) => {
+                let d = c.inode(ino).map_err(|e| {
+                    if e == FsError::Stale {
+                        FsError::Corrupt
+                    } else {
+                        e
+                    }
+                })?;
+                Ok(Some(attr(ino, &d, c.geo)))
+            }
+            None => Ok(None),
+        })
+    }
+
+    /// Concurrent [`Fs::lookup_ino`] running on `&self` with caller-local `op`.
+    pub fn lookup_ino_concurrent(
+        &self,
+        op: &mut OpCtx,
+        dir: u64,
+        name: &[u8],
+    ) -> Result<Option<u64>, FsError> {
+        self.ready()?;
+        check_name(name)?;
+        self.run_concurrent(op, false, false, |c| {
+            Ok(c.dir_lookup(dir, name)?.map(|(ino, _)| ino))
+        })
+    }
+
+    /// Concurrent [`Fs::readdir`] running on `&self` with caller-local `op`.
+    pub fn readdir_concurrent(
+        &self,
+        op: &mut OpCtx,
+        dir: u64,
+        pos: u64,
+        max: usize,
+    ) -> Result<(Vec<DirEntryOut>, bool), FsError> {
+        self.ready()?;
+        self.active_ro_dir.store(dir, Ordering::Relaxed);
+        self.run_concurrent(op, false, false, |c| c.dir_read(dir, pos, max))
+    }
+
+    /// Concurrent [`Fs::parent`] running on `&self` with caller-local `op`.
+    pub fn parent_concurrent(&self, op: &mut OpCtx, dir: u64) -> Result<u64, FsError> {
+        self.ready()?;
+        self.run_concurrent(op, false, false, |c| Ok(c.dir_inode(dir)?.parent_hint))
+    }
+
+    /// Concurrent [`Fs::read_inline`] running on `&self` with caller-local `op`.
+    pub fn read_inline_concurrent(
+        &self,
+        op: &mut OpCtx,
+        ino: u64,
+        out: &mut [u8],
+    ) -> Result<Option<usize>, FsError> {
+        self.ready()?;
+        self.run_concurrent(op, false, false, |c| {
+            let d = c.inode(ino)?;
+            if d.mode & mode::S_IFMT != mode::S_IFREG {
+                return Err(FsError::Inval);
+            }
+            if d.flags & inode::iflags::INLINE_DATA == 0 {
+                return Ok(None);
+            }
+            let bytes = inode::inline_data(c.rec(ino)?, &d)?;
+            let n = bytes.len().min(out.len());
+            out.get_mut(..n)
+                .ok_or(FsError::Corrupt)?
+                .copy_from_slice(bytes.get(..n).ok_or(FsError::Corrupt)?);
+            Ok(Some(n))
+        })
+    }
+
+    /// Concurrent [`Fs::write_inline`] running on `&self` with caller-local `op`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_inline_concurrent(
+        &self,
+        op: &mut OpCtx,
+        ino: u64,
+        off: u64,
+        data: &[u8],
+        new_size: u64,
+        mtime: Option<Ts>,
+        ctime: Option<Ts>,
+        now: Ts,
+    ) -> Result<bool, FsError> {
+        self.ready()?;
+        self.run_concurrent(op, false, false, |c| {
+            Self::do_write_inline(c, ino, off, data, new_size, mtime, ctime, now)
+        })
+    }
+
+    /// Concurrent [`Fs::create`] running on `&self` with caller-local `op`.
+    pub fn create_concurrent(
+        &self,
+        op: &mut OpCtx,
+        dir: u64,
+        name: &[u8],
+        n: NewInode,
+        now: Ts,
+    ) -> Result<Attr, FsError> {
+        self.ready()?;
+        check_name(name)?;
+        if n.mode & mode::S_IFMT == 0 {
+            return Err(FsError::Inval);
+        }
+        let fset_name =
+            if n.mode & mode::S_IFMT == mode::S_IFREG && self.policy.places_with_fileset() {
+                Some(self.run_concurrent(op, false, false, |c| {
+                    let fid = c.dir_inode(dir)?.fileset;
+                    c.fileset_name(fid)
+                })?)
+            } else {
+                None
+            };
+        let (pool, copies, fast_blocks) = self.place(name, fset_name.as_deref(), &n, now);
+        self.run_concurrent(op, false, false, |c| {
+            let a = create_in(c, dir, name, n, now, pool)?;
+            if copies.is_some() || fast_blocks > 0 {
+                apply_create_placement(c, a.ino, copies, fast_blocks)?;
+            }
+            Ok(a)
+        })
+    }
+
+    /// Concurrent [`Fs::create_tmp`] running on `&self` with caller-local `op`.
+    pub fn create_tmp_concurrent(
+        &self,
+        op: &mut OpCtx,
+        dir: u64,
+        n: NewInode,
+        now: Ts,
+    ) -> Result<Attr, FsError> {
+        self.ready()?;
+        if n.mode & mode::S_IFMT != mode::S_IFREG {
+            return Err(FsError::Inval);
+        }
+        self.run_concurrent(op, false, false, |c| Self::do_create_tmp(c, dir, n, now))
+    }
+
+    /// Concurrent [`Fs::unlink`] running on `&self` with caller-local `op`.
+    pub fn unlink_concurrent(
+        &self,
+        op: &mut OpCtx,
+        dir: u64,
+        name: &[u8],
+        rmdir: bool,
+        now: Ts,
+    ) -> Result<Attr, FsError> {
+        self.ready()?;
+        check_name(name)?;
+        self.run_concurrent(op, true, false, |c| {
+            Self::do_unlink(c, dir, name, rmdir, now)
+        })
+    }
+
+    /// Concurrent [`Fs::free_inode`] running on `&self` with caller-local `op`.
+    pub fn free_inode_concurrent(&self, op: &mut OpCtx, ino: u64) -> Result<(), FsError> {
+        self.ready()?;
+        let unit = self.run_concurrent(op, true, false, |c| Self::do_free_inode(c, ino))?;
+        if let Some(k) = unit
+            && self.locks.is_enabled()
+        {
+            let mut shed = self.shed.lock();
+            if shed.len() < SHED_MAX {
+                shed.insert(k);
+            }
+        }
+        Ok(())
+    }
+
+    /// Concurrent [`Fs::setattr`] running on `&self` with caller-local `op`.
+    pub fn setattr_concurrent(
+        &self,
+        op: &mut OpCtx,
+        ino: u64,
+        s: SetAttr,
+        now: Ts,
+    ) -> Result<Attr, FsError> {
+        self.ready()?;
+        let has_tiering = self.has_tiering();
+        let heat_period_mins = self.heat_period_mins;
+        let heat_loss_pct = self.heat_loss_pct;
+        let freeing = s.size.is_some();
+        self.run_concurrent(op, freeing, false, |c| {
+            Self::do_setattr(c, ino, s, now, has_tiering, heat_period_mins, heat_loss_pct)
+        })
+    }
+
+    /// Concurrent [`Fs::map_copies_bytes`] running on `&self` with caller-local `op`.
+    /// Returns `(mapping, needs_write_intent)` where `needs_write_intent` is true
+    /// only for in-place overwrites of replicated (`repl_data > 1`) blocks.
+    #[allow(clippy::type_complexity)]
+    pub fn map_copies_bytes_concurrent(
+        &self,
+        op: &mut OpCtx,
+        ino: u64,
+        logical: u64,
+        need_bytes: u32,
+        how: Create,
+    ) -> Result<(Option<(Loc, Alts, u32, bool)>, bool), FsError> {
+        if !matches!(how, Create::No | Create::Data | Create::Whole) {
+            return Err(FsError::Inval);
+        }
+        self.ready()?;
+        let r = self.run_concurrent(op, false, false, |c| {
+            let d = c.inode(ino)?;
+            if d.mode & mode::S_IFMT != mode::S_IFREG {
+                return Err(FsError::Inval);
+            }
+            let sub = c.geo.sub_size() as u32;
+            match c.bmap_bytes(ino, logical, how, need_bytes)? {
+                Some(m) if how == Create::Whole => {
+                    let (l, a) = c.locs(&m.ptr)?;
+                    let bytes = u32::from(m.ptr.nsub) * sub;
+                    Ok(Some((l, a, bytes, m.unwritten)))
+                }
+                Some(m) if m.unwritten => Ok(None),
+                Some(m) => {
+                    let (l, a) = c.locs(&m.ptr)?;
+                    let bytes = u32::from(m.ptr.nsub) * sub;
+                    Ok(Some((l, a, bytes, m.new)))
+                }
+                None => Ok(None),
+            }
+        })?;
+        let needs_intent = how != Create::No
+            && r.as_ref()
+                .is_some_and(|(_, a, _, flag)| !a.is_none() && !(how == Create::Whole && *flag));
+        Ok((r, needs_intent))
+    }
+
+    /// Concurrent [`Fs::map_whole_range_copies`] running on `&self` with caller-local `op`.
+    /// Returns `(blocks, intent_logicals)` where `intent_logicals` lists overwritten
+    /// replicated logical blocks needing [`Fs::note_write_intents`] before data I/O.
+    #[allow(clippy::type_complexity)]
+    pub fn map_whole_range_copies_concurrent(
+        &self,
+        op: &mut OpCtx,
+        ino: u64,
+        first: u64,
+        n: u32,
+        intents: bool,
+    ) -> Result<(Vec<(Loc, Alts, bool)>, Vec<u64>), FsError> {
+        self.ready()?;
+        let bulk = n >= BULK_MAP_BLOCKS;
+        let out = self.run_concurrent(op, false, bulk, |c| {
+            let d = c.inode(ino)?;
+            if d.mode & mode::S_IFMT != mode::S_IFREG {
+                return Err(FsError::Inval);
+            }
+            let mut out = Vec::new();
+            for b in first..first.saturating_add(u64::from(n)) {
+                let m = c.bmap(ino, b, Create::Whole)?.ok_or(FsError::Io)?;
+                let (l, a) = c.locs(&m.ptr)?;
+                out.push((l, a, m.unwritten));
+            }
+            Ok(out)
+        })?;
+        let over: Vec<u64> = if intents {
+            out.iter()
+                .zip(first..)
+                .filter(|((_, a, unwritten), _)| !a.is_none() && !*unwritten)
+                .map(|(_, b)| b)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok((out, over))
+    }
+
+    /// Concurrent [`Fs::written_range`] running on `&self` with caller-local `op`.
+    pub fn written_range_concurrent(
+        &self,
+        op: &mut OpCtx,
+        ino: u64,
+        first: u64,
+        n: u32,
+    ) -> Result<(), FsError> {
+        self.ready()?;
+        self.run_concurrent(op, false, false, |c| {
+            for b in first..first.saturating_add(u64::from(n)) {
+                if let Some(m) = c.bmap(ino, b, Create::No)?
+                    && m.unwritten
+                {
+                    c.bmap(ino, b, Create::Meta)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Concurrent [`Fs::written`] running on `&self` with caller-local `op`.
+    pub fn written_concurrent(
+        &self,
+        op: &mut OpCtx,
+        ino: u64,
+        logical: u64,
+    ) -> Result<(), FsError> {
+        self.ready()?;
+        self.run_concurrent(op, false, false, |c| {
+            if let Some(m) = c.bmap(ino, logical, Create::No)?
+                && m.unwritten
+            {
+                c.bmap(ino, logical, Create::Meta)?;
+            }
+            Ok(())
+        })
     }
 
     pub(super) fn ready(&self) -> Result<(), FsError> {
@@ -1940,7 +2689,7 @@ impl Fs {
     pub fn lookup(&mut self, dir: u64, name: &[u8]) -> Result<Option<Attr>, FsError> {
         self.ready()?;
         check_name(name)?;
-        self.active_ro_dir = dir;
+        self.active_ro_dir.store(dir, Ordering::Relaxed);
         self.run(|c| match c.dir_lookup(dir, name)? {
             Some((ino, _)) => {
                 let d = c.inode(ino).map_err(|e| {
@@ -2258,11 +3007,11 @@ impl Fs {
             || self.reload
             || self.failed
             || self.view.is_some()
-            || !self.cache.retry.is_empty()
+            || self.cache.has_retry()
         {
             return None;
         }
-        if self.locks.enabled && !self.locks.covers_at(&barrier_key(), Mode::Ro, false) {
+        if self.locks.is_enabled() && !self.locks.covers_at(&barrier_key(), Mode::Ro, false) {
             return None;
         }
         self.geo.as_ref()
@@ -2270,10 +3019,17 @@ impl Fs {
 
     #[inline]
     fn ro_covers(&self, key: TokenKey) -> bool {
-        !self.locks.enabled || self.locks.covers_at(&key, Mode::Ro, false)
+        !self.locks.is_enabled() || self.locks.covers_at(&key, Mode::Ro, false)
     }
 
-    fn ro_rec<'a>(&'a self, geo: &Geometry, ino: u64) -> Option<Result<&'a [u8], FsError>> {
+    /// Execute `f` with the cached inode record of `ino` under a single cache
+    /// bucket lock (zero-copy fast path for concurrent `&Fs` reads, §11.2).
+    fn with_ro_rec<R>(
+        &self,
+        geo: &Geometry,
+        ino: u64,
+        f: impl FnOnce(&[u8]) -> Option<Result<R, FsError>>,
+    ) -> Option<Result<R, FsError>> {
         let isz = geo.inode_size as u64;
         if ino == 0 || ino >= geo.max_ino() {
             return Some(Err(FsError::Stale));
@@ -2281,14 +3037,14 @@ impl Fs {
         let ipb = geo.inodes_per_block();
         let lb = ino / ipb;
         let block = if ino < ipb {
-            self.cache.ifile_root.unwrap_or(geo.ifile_root)
+            self.cache.ifile_root().unwrap_or(geo.ifile_root)
         } else {
             if !self.ro_covers(TokenKey::InodeObj {
                 ino: sysino::INODE_FILE,
             }) {
                 return None;
             }
-            *self.cache.ifile.get(&lb)?
+            self.cache.ifile_get(lb)?
         };
         if !self.ro_covers(TokenKey::InodeRec {
             unit: geo.rec_unit(ino),
@@ -2300,25 +3056,79 @@ impl Fs {
         let (base, _) = super::ptr_locs(geo, &block).ok()?;
         let at = byte / sub * sub;
         let loc = Loc::new(base.disk, base.off + at);
-        let unit = self.cache.get_ro(loc, sub as usize)?;
         let off = (byte % sub) as usize;
-        let rec = unit.get(off..off + geo.inode_size)?;
-        Some(Ok(rec))
+        self.cache.with_ro(loc, sub as usize, |unit| {
+            let rec = unit.get(off..off + geo.inode_size)?;
+            f(rec)
+        })?
     }
 
     fn ro_inode(&self, geo: &Geometry, ino: u64) -> Option<Result<DiskInode, FsError>> {
-        let rec = match self.ro_rec(geo, ino)? {
-            Ok(r) => r,
-            Err(e) => return Some(Err(e)),
-        };
-        match inode::read_record(rec, ino) {
+        self.with_ro_rec(geo, ino, |rec| match inode::read_record(rec, ino) {
             Ok(Some(d)) if !d.is_free() => Some(Ok(d)),
             Ok(_) => Some(Err(FsError::Stale)),
             Err(_) => None,
-        }
+        })
     }
 
-    fn ro_bmap(
+    #[allow(clippy::too_many_arguments)]
+    fn ro_bmap_from_ptr(
+        &self,
+        geo: &Geometry,
+        ino: u64,
+        d: &DiskInode,
+        tslot: usize,
+        mut ptr: tess_format::addr::BlockPtr,
+        path: &[usize; 5],
+        n: usize,
+    ) -> Option<Result<Option<(tess_format::addr::BlockPtr, bool)>, FsError>> {
+        if ptr.is_hole() {
+            return Some(Ok(None));
+        }
+        if n > 1 && !self.ro_covers(TokenKey::InodeObj { ino }) {
+            return None;
+        }
+        let per = inode::ptrs_per_ind(geo.block_size());
+        let bs = geo.block_size();
+        let pl_range = tess_format::block::payload_range(bs).ok()?;
+        let mut span = 1u64;
+        for _ in 0..d.levels {
+            span = span.checked_mul(per as u64)?;
+        }
+        let mut first = (tslot as u64).checked_mul(span)?;
+        for depth in 1..n {
+            let level = d.levels.checked_sub(depth as u8 - 1)?;
+            let (loc, _) = super::ptr_locs(geo, &ptr).ok()?;
+            let exp = tess_format::block::Expect {
+                block_type: BlockType::Ind,
+                fs_id_lo: geo.fs_id_lo,
+                owner_ino: ino,
+                owner_gen: d.generation,
+                logical: super::bmap::ind_logical(first, level),
+            };
+            let slot = *path.get(depth)?;
+            let off = slot * <tess_format::addr::BlockPtr as tess_format::Fixed>::SIZE;
+            ptr = self.cache.with_verified_ro(loc, bs, |blk| {
+                if tess_format::block::open_trusted(blk, &exp).is_err() {
+                    return None;
+                }
+                let pl = blk.get(pl_range.clone())?;
+                <tess_format::addr::BlockPtr as tess_format::Fixed>::from_bytes(
+                    pl.get(off..off + <tess_format::addr::BlockPtr as tess_format::Fixed>::SIZE)?,
+                )
+                .ok()
+            })??;
+            if ptr.is_hole() {
+                return Some(Ok(None));
+            }
+            span /= per as u64;
+            first += (slot as u64) * span;
+        }
+        let unw = ptr.flags & tess_format::addr::ptr_flags::UNWRITTEN != 0;
+        Some(Ok(Some((ptr, unw))))
+    }
+
+    fn ro_bmap_rec(
         &self,
         geo: &Geometry,
         ino: u64,
@@ -2336,66 +3146,16 @@ impl Fs {
             None => return Some(Ok(None)),
         };
         let tslot = *path.first()?;
-        let tail = match inode::tail(rec) {
-            Ok(t) => t,
-            Err(_) => return None,
-        };
+        let tail = inode::tail(rec).ok()?;
         let toff = tslot * <tess_format::addr::BlockPtr as tess_format::Fixed>::SIZE;
-        let mut ptr = match <tess_format::addr::BlockPtr as tess_format::Fixed>::from_bytes(
+        let ptr = <tess_format::addr::BlockPtr as tess_format::Fixed>::from_bytes(
             tail.get(toff..toff + <tess_format::addr::BlockPtr as tess_format::Fixed>::SIZE)?,
-        ) {
-            Ok(p) => p,
-            Err(_) => return None,
-        };
-        if ptr.is_hole() {
-            return Some(Ok(None));
-        }
-        if n > 1 && !self.ro_covers(TokenKey::InodeObj { ino }) {
-            return None;
-        }
-        let bs = geo.block_size();
-        let pl_range = tess_format::block::payload_range(bs).ok()?;
-        let mut span = 1u64;
-        for _ in 0..d.levels {
-            span = span.checked_mul(per as u64)?;
-        }
-        let mut first = (tslot as u64).checked_mul(span)?;
-        for depth in 1..n {
-            let level = d.levels.checked_sub(depth as u8 - 1)?;
-            let (loc, _) = super::ptr_locs(geo, &ptr).ok()?;
-            let blk = self.cache.get_verified_ro(loc, bs)?;
-            let exp = tess_format::block::Expect {
-                block_type: BlockType::Ind,
-                fs_id_lo: geo.fs_id_lo,
-                owner_ino: ino,
-                owner_gen: d.generation,
-                logical: super::bmap::ind_logical(first, level),
-            };
-            if tess_format::block::open_trusted(blk, &exp).is_err() {
-                return None;
-            }
-            let slot = *path.get(depth)?;
-            let off = slot * <tess_format::addr::BlockPtr as tess_format::Fixed>::SIZE;
-            let pl = blk.get(pl_range.clone())?;
-            ptr = match <tess_format::addr::BlockPtr as tess_format::Fixed>::from_bytes(
-                pl.get(off..off + <tess_format::addr::BlockPtr as tess_format::Fixed>::SIZE)?,
-            ) {
-                Ok(p) => p,
-                Err(_) => return None,
-            };
-            if ptr.is_hole() {
-                return Some(Ok(None));
-            }
-            span /= per as u64;
-            first += (slot as u64) * span;
-        }
-        let unw = ptr.flags & tess_format::addr::ptr_flags::UNWRITTEN != 0;
-        Some(Ok(Some((ptr, unw))))
+        )
+        .ok()?;
+        self.ro_bmap_from_ptr(geo, ino, d, tslot, ptr, &path, n)
     }
 
-    /// Lock-shared `&self` fast path for [`Fs::getattr`] (§11.2). Returns
-    /// `None` on any cache or token miss so the caller falls back to the
-    /// exclusive path.
+    /// Lock-shared `&self` fast path for [`Fs::getattr`] (§11.2).
     #[inline(never)]
     pub fn try_getattr_ro(&self, ino: u64) -> Option<Result<Attr, FsError>> {
         let geo = self.ro_ready()?;
@@ -2414,28 +3174,26 @@ impl Fs {
         out: &mut [u8],
     ) -> Option<Result<Option<usize>, FsError>> {
         let geo = self.ro_ready()?;
-        let rec = match self.ro_rec(geo, ino)? {
-            Ok(r) => r,
-            Err(e) => return Some(Err(e)),
-        };
-        let d = match inode::read_record(rec, ino) {
-            Ok(Some(d)) if !d.is_free() => d,
-            Ok(_) => return Some(Err(FsError::Stale)),
-            Err(_) => return None,
-        };
-        if d.mode & mode::S_IFMT != mode::S_IFREG {
-            return Some(Err(FsError::Inval));
-        }
-        if d.flags & inode::iflags::INLINE_DATA == 0 {
-            return Some(Ok(None));
-        }
-        let bytes = match inode::inline_data(rec, &d) {
-            Ok(b) => b,
-            Err(_) => return None,
-        };
-        let n = bytes.len().min(out.len());
-        out.get_mut(..n)?.copy_from_slice(bytes.get(..n)?);
-        Some(Ok(Some(n)))
+        self.with_ro_rec(geo, ino, |rec| {
+            let d = match inode::read_record(rec, ino) {
+                Ok(Some(d)) if !d.is_free() => d,
+                Ok(_) => return Some(Err(FsError::Stale)),
+                Err(_) => return None,
+            };
+            if d.mode & mode::S_IFMT != mode::S_IFREG {
+                return Some(Err(FsError::Inval));
+            }
+            if d.flags & inode::iflags::INLINE_DATA == 0 {
+                return Some(Ok(None));
+            }
+            let bytes = match inode::inline_data(rec, &d) {
+                Ok(b) => b,
+                Err(_) => return None,
+            };
+            let n = bytes.len().min(out.len());
+            out.get_mut(..n)?.copy_from_slice(bytes.get(..n)?);
+            Some(Ok(Some(n)))
+        })
     }
 
     /// Lock-shared `&self` fast path for read-only block mapping (§11.2).
@@ -2447,19 +3205,40 @@ impl Fs {
         logical: u64,
     ) -> Option<Result<Option<(Loc, Alts, u32)>, FsError>> {
         let geo = self.ro_ready()?;
-        let rec = match self.ro_rec(geo, ino)? {
-            Ok(r) => r,
+        // Extract inode & tail pointer under single bucket lock, then walk indirects
+        // one bucket lock at a time (never nesting cache buckets on RO fast paths).
+        let (d, tslot, ptr, path, n) = match self.with_ro_rec(geo, ino, |rec| {
+            let d = match inode::read_record(rec, ino) {
+                Ok(Some(d)) if !d.is_free() => d,
+                Ok(_) => return Some(Err(FsError::Stale)),
+                Err(_) => return None,
+            };
+            if d.mode & mode::S_IFMT != mode::S_IFREG {
+                return Some(Err(FsError::Inval));
+            }
+            if d.flags & inode::iflags::INLINE_DATA != 0 {
+                return Some(Ok(None));
+            }
+            let per = inode::ptrs_per_ind(geo.block_size());
+            let tail_n = inode::tail_ptr_count(geo.inode_size, d.xattr_len);
+            let (path, n) = match inode::ptr_path(logical, d.levels, tail_n, per) {
+                Some(p) => p,
+                None => return Some(Ok(None)),
+            };
+            let tslot = *path.first()?;
+            let tail = inode::tail(rec).ok()?;
+            let toff = tslot * <tess_format::addr::BlockPtr as tess_format::Fixed>::SIZE;
+            let ptr = <tess_format::addr::BlockPtr as tess_format::Fixed>::from_bytes(
+                tail.get(toff..toff + <tess_format::addr::BlockPtr as tess_format::Fixed>::SIZE)?,
+            )
+            .ok()?;
+            Some(Ok(Some((d, tslot, ptr, path, n))))
+        })? {
+            Ok(Some(v)) => v,
+            Ok(None) => return Some(Ok(None)),
             Err(e) => return Some(Err(e)),
         };
-        let d = match inode::read_record(rec, ino) {
-            Ok(Some(d)) if !d.is_free() => d,
-            Ok(_) => return Some(Err(FsError::Stale)),
-            Err(_) => return None,
-        };
-        if d.mode & mode::S_IFMT != mode::S_IFREG {
-            return Some(Err(FsError::Inval));
-        }
-        match self.ro_bmap(geo, ino, &d, rec, logical)? {
+        match self.ro_bmap_from_ptr(geo, ino, &d, tslot, ptr, &path, n)? {
             Ok(Some((ptr, false))) => {
                 let (l, a) = super::ptr_locs(geo, &ptr).ok()?;
                 let bytes = u32::from(ptr.nsub) * (geo.sub_size() as u32);
@@ -2477,26 +3256,36 @@ impl Fs {
             return Some(Err(check_name(name).err().unwrap_or(FsError::Inval)));
         }
         let geo = self.ro_ready()?;
-        let rec = match self.ro_rec(geo, dir)? {
-            Ok(r) => r,
+        let h = tess_format::dir::name_hash(&geo.hash_salt, name);
+        // Copy out only the small 1 KiB directory record under 1 bucket lock so
+        // directory block lookups never nest cache bucket locks.
+        type RoDirRec = Result<(DiskInode, Option<Option<u64>>, Vec<u8>), FsError>;
+        let rec_copy: Option<RoDirRec> = self.with_ro_rec(geo, dir, |rec| {
+            let d = match inode::read_record(rec, dir) {
+                Ok(Some(d)) if !d.is_free() => d,
+                Ok(_) => return Some(Err(FsError::Stale)),
+                Err(_) => return None,
+            };
+            if !d.is_dir() {
+                return Some(Err(FsError::NotDir));
+            }
+            if !self.ro_covers(TokenKey::InodeObj { ino: dir }) {
+                return None;
+            }
+            if d.flags & inode::iflags::INLINE_DATA != 0 {
+                let raw = inode::inline_data(rec, &d).ok()?;
+                let v = tess_format::dir::InlineDirRef::new(raw).ok()?;
+                let found = v.find(h, name).ok()?.map(|e| e.ino);
+                return Some(Ok((d, Some(found), Vec::new())));
+            }
+            Some(Ok((d, None, rec.to_vec())))
+        });
+        let (d, inline_found, rec_buf) = match rec_copy? {
+            Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
-        let d = match inode::read_record(rec, dir) {
-            Ok(Some(d)) if !d.is_free() => d,
-            Ok(_) => return Some(Err(FsError::Stale)),
-            Err(_) => return None,
-        };
-        if !d.is_dir() {
-            return Some(Err(FsError::NotDir));
-        }
-        if !self.ro_covers(TokenKey::InodeObj { ino: dir }) {
-            return None;
-        }
-        let h = tess_format::dir::name_hash(&geo.hash_salt, name);
-        let found_ino = if d.flags & inode::iflags::INLINE_DATA != 0 {
-            let raw = inode::inline_data(rec, &d).ok()?;
-            let v = tess_format::dir::InlineDirRef::new(raw).ok()?;
-            v.find(h, name).ok()?.map(|e| e.ino)
+        let found_ino = if let Some(ino) = inline_found {
+            ino
         } else {
             let bs = geo.block_size();
             let pl_range = tess_format::block::payload_range(bs).ok()?;
@@ -2504,13 +3293,12 @@ impl Fs {
             let mut matched = false;
             for depth in (0..=d.dir_max_depth).rev() {
                 let lb = tess_format::dir::bucket_block(h, depth);
-                let ptr = match self.ro_bmap(geo, dir, &d, rec, lb)? {
+                let ptr = match self.ro_bmap_rec(geo, dir, &d, &rec_buf, lb)? {
                     Ok(Some((p, _))) => p,
                     Ok(None) => continue,
                     Err(e) => return Some(Err(e)),
                 };
                 let (loc, _) = super::ptr_locs(geo, &ptr).ok()?;
-                let blk = self.cache.get_verified_ro(loc, bs)?;
                 let exp = tess_format::block::Expect {
                     block_type: BlockType::Dir,
                     fs_id_lo: geo.fs_id_lo,
@@ -2518,15 +3306,19 @@ impl Fs {
                     owner_gen: d.generation,
                     logical: lb,
                 };
-                let (hdr, _) = tess_format::block::open_trusted(blk, &exp).ok()?;
-                if hdr.level > depth || tess_format::dir::bucket_block(h, hdr.level) != lb {
-                    return None;
-                }
-                let db = tess_format::dir::DirBlockRef::new(blk.get(pl_range)?).ok()?;
-                found = match db.find(h, name).ok()? {
-                    Some(i) => Some(db.entry(i).ok()?.ino),
-                    None => None,
-                };
+                let res = self.cache.with_verified_ro(loc, bs, |blk| {
+                    let (hdr, _) = tess_format::block::open_trusted(blk, &exp).ok()?;
+                    if hdr.level > depth || tess_format::dir::bucket_block(h, hdr.level) != lb {
+                        return None;
+                    }
+                    let db = tess_format::dir::DirBlockRef::new(blk.get(pl_range.clone())?).ok()?;
+                    let f = match db.find(h, name).ok()? {
+                        Some(i) => Some(db.entry(i).ok()?.ino),
+                        None => None,
+                    };
+                    Some(f)
+                })??;
+                found = res;
                 matched = true;
                 break;
             }
@@ -2560,49 +3352,61 @@ impl Fs {
         now: Ts,
     ) -> Result<bool, FsError> {
         self.ready()?;
-        self.run(|c| {
-            if !c.has_subblocks {
-                return Ok(false);
-            }
-            let mut d = c.inode(ino)?;
-            if d.mode & mode::S_IFMT != mode::S_IFREG {
-                return Err(FsError::Inval);
-            }
-            if d.flags & inode::iflags::INLINE_DATA == 0 {
-                return Ok(false);
-            }
-            let cap = inode::inline_capacity(c.geo.inode_size, d.xattr_len);
-            let end = off.checked_add(data.len() as u64).ok_or(FsError::Inval)?;
-            let final_size = new_size.max(end);
-            if final_size > cap as u64 {
-                return Ok(false);
-            }
-            let old_size = d.size as usize;
-            d.size = final_size;
-            if let Some(t) = mtime {
-                d.mtime = t;
-            }
-            d.ctime = ctime.unwrap_or(now);
-            d.change_count += 1;
-            c.put_inode(ino, &d)?;
-            let rec = c.rec_mut(ino)?;
-            let tail = inode::tail_mut(rec)?;
-            let area = tail.get_mut(..cap).ok_or(FsError::Corrupt)?;
-            let o = off as usize;
-            let e = end as usize;
-            let fsz = final_size as usize;
-            if o > old_size {
-                area.get_mut(old_size..o).ok_or(FsError::Corrupt)?.fill(0);
-            }
-            area.get_mut(o..e)
-                .ok_or(FsError::Corrupt)?
-                .copy_from_slice(data);
-            if fsz < cap {
-                area.get_mut(fsz..cap).ok_or(FsError::Corrupt)?.fill(0);
-            }
-            inode::reseal_record(rec)?;
-            Ok(true)
-        })
+        self.run(|c| Self::do_write_inline(c, ino, off, data, new_size, mtime, ctime, now))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn do_write_inline(
+        c: &mut Ctx<'_, L>,
+        ino: u64,
+        off: u64,
+        data: &[u8],
+        new_size: u64,
+        mtime: Option<Ts>,
+        ctime: Option<Ts>,
+        now: Ts,
+    ) -> Result<bool, FsError> {
+        if !c.has_subblocks {
+            return Ok(false);
+        }
+        let mut d = c.inode(ino)?;
+        if d.mode & mode::S_IFMT != mode::S_IFREG {
+            return Err(FsError::Inval);
+        }
+        if d.flags & inode::iflags::INLINE_DATA == 0 {
+            return Ok(false);
+        }
+        let cap = inode::inline_capacity(c.geo.inode_size, d.xattr_len);
+        let end = off.checked_add(data.len() as u64).ok_or(FsError::Inval)?;
+        let final_size = new_size.max(end);
+        if final_size > cap as u64 {
+            return Ok(false);
+        }
+        let old_size = d.size as usize;
+        d.size = final_size;
+        if let Some(t) = mtime {
+            d.mtime = t;
+        }
+        d.ctime = ctime.unwrap_or(now);
+        d.change_count += 1;
+        c.put_inode(ino, &d)?;
+        let rec = c.rec_mut(ino)?;
+        let tail = inode::tail_mut(rec)?;
+        let area = tail.get_mut(..cap).ok_or(FsError::Corrupt)?;
+        let o = off as usize;
+        let e = end as usize;
+        let fsz = final_size as usize;
+        if o > old_size {
+            area.get_mut(old_size..o).ok_or(FsError::Corrupt)?.fill(0);
+        }
+        area.get_mut(o..e)
+            .ok_or(FsError::Corrupt)?
+            .copy_from_slice(data);
+        if fsz < cap {
+            area.get_mut(fsz..cap).ok_or(FsError::Corrupt)?.fill(0);
+        }
+        inode::reseal_record(rec)?;
+        Ok(true)
     }
 
     /// Compact a small block-mapped regular file into `INLINE_DATA` (`restripe`
@@ -2672,14 +3476,16 @@ impl Fs {
 
     /// Consume and clear whether a non-freeing data allocation hit `NoSpace` (§17.3).
     pub fn take_data_nospace(&mut self) -> bool {
-        core::mem::take(&mut self.alloc.data_nospace)
+        let v = self.alloc.data_nospace();
+        self.alloc.set_data_nospace(false);
+        v
     }
 
     /// Estimated data occupancy percentage (`0..=100`) of `pool`, or `None` if
     /// `pool` has no ready online disk taking data (§17.2).
     pub fn pool_occupancy_pct(&self, pool: u16) -> Option<u8> {
         let geo = self.geo.as_ref()?;
-        let down = &self.alloc.down;
+        let down = self.alloc.down_snapshot();
         let hdr = super::mkfs::DESC_AREA.div_ceil(geo.block_size() as u64);
         let mut has_disk = false;
         let mut total: u64 = 0;
@@ -2828,13 +3634,21 @@ impl Fs {
     /// Disks that are down (§6.4): new blocks and their copies go
     /// elsewhere.
     pub fn set_down_disks(&mut self, down: alloc::collections::BTreeSet<u32>) {
-        self.alloc.down = down;
+        // Inserted one by one: collecting into `BTreeSet` pulls in `driftsort` (4 KiB stack frame).
+        let mut rec = alloc::collections::BTreeSet::new();
+        for &d in &down {
+            if self.alloc.is_recovering(d) {
+                rec.insert(d);
+            }
+        }
+        self.alloc.set_down_disks(down, rec);
     }
 
     /// Of the down disks, those being repaired (§12.7): a repair job may
     /// put missing copies there.
     pub fn set_recovering_disks(&mut self, rec: alloc::collections::BTreeSet<u32>) {
-        self.alloc.recovering = rec;
+        let down = self.alloc.down_snapshot();
+        self.alloc.set_down_disks(down, rec);
     }
 
     /// Pool and copies of a new regular file `name`: the first matching
@@ -2907,44 +3721,46 @@ impl Fs {
         if n.mode & mode::S_IFMT != mode::S_IFREG {
             return Err(FsError::Inval);
         }
-        self.run(|c| {
-            let fileset = c.dir_inode(dir)?.fileset;
-            let (ino, generation) = alloc_and_init_inode(c, None)?;
-            let inline = c.has_subblocks;
-            let d = DiskInode {
-                fileset,
-                mode: n.mode,
-                nlink: 0,
-                uid: n.uid,
-                gid: n.gid,
-                atime: now,
-                mtime: now,
-                ctime: now,
-                btime: now,
-                generation,
-                // New files get the file system's default (§12.1).
-                repl_data: c.geo.repl_data,
-                repl_meta: 1,
-                parent_hint: dir,
-                pool: c.geo.default_pool(),
-                flags: if inline {
-                    inode::iflags::INLINE_DATA
-                } else {
-                    0
-                },
-                ..DiskInode::default()
-            };
-            c.put_inode(ino, &d)?;
-            if inline {
-                let rec = c.rec_mut(ino)?;
-                inode::tail_mut(rec)?.fill(0);
-                inode::reseal_record(rec)?;
-            }
-            // Unnamed from the start: an orphan until linked.
-            c.set_orphan(ino, true)?;
-            let d = c.inode(ino)?;
-            Ok(attr(ino, &d, c.geo))
-        })
+        self.run(|c| Self::do_create_tmp(c, dir, n, now))
+    }
+
+    fn do_create_tmp(c: &mut Ctx<'_, L>, dir: u64, n: NewInode, now: Ts) -> Result<Attr, FsError> {
+        let fileset = c.dir_inode(dir)?.fileset;
+        let (ino, generation) = alloc_and_init_inode(c, None)?;
+        let inline = c.has_subblocks;
+        let d = DiskInode {
+            fileset,
+            mode: n.mode,
+            nlink: 0,
+            uid: n.uid,
+            gid: n.gid,
+            atime: now,
+            mtime: now,
+            ctime: now,
+            btime: now,
+            generation,
+            // New files get the file system's default (§12.1).
+            repl_data: c.geo.repl_data,
+            repl_meta: 1,
+            parent_hint: dir,
+            pool: c.geo.default_pool(),
+            flags: if inline {
+                inode::iflags::INLINE_DATA
+            } else {
+                0
+            },
+            ..DiskInode::default()
+        };
+        c.put_inode(ino, &d)?;
+        if inline {
+            let rec = c.rec_mut(ino)?;
+            inode::tail_mut(rec)?.fill(0);
+            inode::reseal_record(rec)?;
+        }
+        // Unnamed from the start: an orphan until linked.
+        c.set_orphan(ino, true)?;
+        let d = c.inode(ino)?;
+        Ok(attr(ino, &d, c.geo))
     }
 
     /// Remove `name` from `dir` (`rmdir` for directories). Returns the
@@ -2962,9 +3778,9 @@ impl Fs {
         &mut self,
         op: impl FnOnce(&mut Self) -> Result<R, FsError>,
     ) -> Result<R, FsError> {
-        self.alloc.freeing = true;
+        self.alloc.set_freeing(true);
         let r = op(self);
-        self.alloc.freeing = false;
+        self.alloc.set_freeing(false);
         r
     }
 
@@ -2974,7 +3790,7 @@ impl Fs {
 
     #[inline(never)]
     fn unlink_check(
-        c: &mut Ctx<'_>,
+        c: &mut Ctx<'_, L>,
         dir: u64,
         name: &[u8],
         rmdir: bool,
@@ -3002,7 +3818,7 @@ impl Fs {
 
     #[inline(never)]
     fn unlink_finish(
-        c: &mut Ctx<'_>,
+        c: &mut Ctx<'_, L>,
         dir: u64,
         ino: u64,
         is_dir: bool,
@@ -3032,7 +3848,7 @@ impl Fs {
 
     #[inline(never)]
     fn do_unlink(
-        c: &mut Ctx<'_>,
+        c: &mut Ctx<'_, L>,
         dir: u64,
         name: &[u8],
         rmdir: bool,
@@ -3449,7 +4265,7 @@ impl Fs {
                 let from_a = c.geo.addr_of(m.from.disk, m.from.off)?;
                 let mut freed = None;
                 let mut nsub_shrink = 0u16;
-                let down = c.alloc.down.clone();
+                let down = c.alloc.down_snapshot();
                 let epoch = c.geo.snap_epoch;
                 let old = c.remap(ino, m.logical, |p| {
                     let mut n = *p;
@@ -3697,7 +4513,7 @@ impl Fs {
         // all on disk before blocks get new copies. A repair of user
         // inodes commits per inode, only when that inode needs it
         // ([`Fs::repair_pass`]).
-        if !(per_inode && self.locks.enabled) {
+        if !(per_inode && self.locks.is_enabled()) {
             self.sync()?;
         }
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
@@ -3724,11 +4540,11 @@ impl Fs {
         // that inode's work (one transaction for a step of 16 restarted
         // from the first inode at each new token, held the mount lock
         // past 20 s and revokes waited, wi11).
-        let r = if per_inode && self.locks.enabled {
+        let r = if per_inode && self.locks.is_enabled() {
             self.repair_pass(fix, from, to, max, scope.as_ref())?
         } else {
             self.run(|c| {
-                if c.locks.enabled && !per_inode {
+                if c.locks.is_enabled() && !per_inode {
                     c.need(barrier_key(), Mode::Xw)?;
                 }
                 let mut copies = 0;
@@ -3748,7 +4564,7 @@ impl Fs {
                         if scope.as_ref().is_some_and(|s| !s.contains(&ino)) {
                             continue;
                         }
-                        if c.locks.enabled && per_inode {
+                        if c.locks.is_enabled() && per_inode {
                             if ino < sysino::FIRST_USER {
                                 c.need(barrier_key(), Mode::Xw)?;
                             } else {
@@ -3779,7 +4595,7 @@ impl Fs {
         // flushes queued above. A commit here made every step of a repair
         // under load wait for one, and retried while the load dirtied
         // more, the step could fail.
-        if !(per_inode && self.locks.enabled) || from < sysino::FIRST_USER {
+        if !(per_inode && self.locks.is_enabled()) || from < sysino::FIRST_USER {
             self.sync()?;
         }
         if r.0 > 0 && matches!(fix, super::bmap::MetaFix::MoveOff(_)) {
@@ -3901,7 +4717,7 @@ impl Fs {
         if d.status == status {
             return Ok(());
         }
-        let down = &self.alloc.down;
+        let down = self.alloc.down_snapshot();
         let other = |u: Use| {
             geo.disks.iter().any(|x| {
                 x.index != index
@@ -4003,16 +4819,13 @@ impl Fs {
             if let Some(acc) = free {
                 free = self
                     .alloc
-                    .mgr
-                    .disk_free(d.index)
+                    .with_mgr(|m| m.disk_free(d.index))
                     .or_else(|| {
-                        (!self.locks.enabled)
-                            .then(|| {
-                                self.alloc.disk_free.get(&d.index).copied().map(|v| {
-                                    v.saturating_add(self.alloc.n_quarantined_disk(d.index))
-                                })
-                            })
-                            .flatten()
+                        (!self.locks.is_enabled()).then(|| {
+                            self.alloc
+                                .disk_free_estimate(d.index)
+                                .saturating_add(self.alloc.n_quarantined_disk(d.index))
+                        })
                     })
                     .map(|f| acc.saturating_add(f));
             }
@@ -4046,9 +4859,10 @@ impl Fs {
             .filter(|d| d.pool == pool)
             .map(|d| d.n_blocks)
             .sum();
-        let locking = core::mem::replace(&mut self.locks.enabled, false);
+        let locking = self.locks.is_enabled();
+        self.locks.set_enabled(false);
         let r = self.run(|c| c.count_free_disks(&disks));
-        self.locks.enabled = locking;
+        self.locks.set_enabled(locking);
         if !matches!(r, Err(FsError::Need)) {
             self.cache.drop_clean();
         }
@@ -4107,10 +4921,12 @@ impl Fs {
         self.ready()?;
         let unit = self.freeing(|f| f.free_inode_in(ino))?;
         if let Some(k) = unit
-            && self.locks.enabled
-            && self.shed.len() < SHED_MAX
+            && self.locks.is_enabled()
         {
-            self.shed.insert(k);
+            let mut shed = self.shed.lock();
+            if shed.len() < SHED_MAX {
+                shed.insert(k);
+            }
         }
         Ok(())
     }
@@ -4125,55 +4941,60 @@ impl Fs {
         let Some(geo) = self.geo.as_ref() else {
             return;
         };
-        if self.locks.enabled && self.shed.len() < SHED_MAX {
-            self.shed.insert(TokenKey::InodeRec {
-                unit: geo.rec_unit(ino),
-            });
+        if self.locks.is_enabled() {
+            let mut shed = self.shed.lock();
+            if shed.len() < SHED_MAX {
+                shed.insert(TokenKey::InodeRec {
+                    unit: geo.rec_unit(ino),
+                });
+            }
         }
     }
 
     /// Free `ino`; returns the key of its record unit if every record of
     /// it is free now.
     fn free_inode_in(&mut self, ino: u64) -> Result<Option<TokenKey>, FsError> {
-        self.run(|c| {
-            c.rec_for_change(ino)?;
-            let d = c.inode(ino)?;
-            if d.nlink != 0 {
-                return Err(FsError::Inval);
+        self.run(|c| Self::do_free_inode(c, ino))
+    }
+
+    fn do_free_inode(c: &mut Ctx<'_, L>, ino: u64) -> Result<Option<TokenKey>, FsError> {
+        c.rec_for_change(ino)?;
+        let d = c.inode(ino)?;
+        if d.nlink != 0 {
+            return Err(FsError::Inval);
+        }
+        // An inline-data tail holds bytes, not block pointers.
+        if d.flags & inode::iflags::INLINE_DATA == 0 {
+            c.truncate_blocks(ino, 0)?;
+        }
+        c.free_xattr_block(ino)?;
+        let mut d = c.inode(ino)?;
+        d.mode = 0;
+        d.size = 0;
+        d.levels = 0;
+        d.flags = 0;
+        d.xattr_len = 0;
+        c.put_inode(ino, &d)?;
+        let rec = c.rec_mut(ino)?;
+        inode::tail_mut(rec)?.fill(0);
+        inode::reseal_record(rec)?;
+        c.free_ino(ino)?;
+        // The unit is cached and held in XW now: its other records
+        // cost no I/O nor token. One that does not read clean counts
+        // as used (its unit is kept).
+        let per = (c.geo.sub_size() / c.geo.inode_size as u64).max(1);
+        let first = ino - ino % per;
+        for n in (first..first + per).filter(|n| *n != ino) {
+            let used = match inode::read_record(c.rec(n)?, n) {
+                Ok(None) => false,
+                Ok(Some(d)) => !d.is_free(),
+                Err(_) => true,
+            };
+            if used {
+                return Ok(None);
             }
-            // An inline-data tail holds bytes, not block pointers.
-            if d.flags & inode::iflags::INLINE_DATA == 0 {
-                c.truncate_blocks(ino, 0)?;
-            }
-            c.free_xattr_block(ino)?;
-            let mut d = c.inode(ino)?;
-            d.mode = 0;
-            d.size = 0;
-            d.levels = 0;
-            d.flags = 0;
-            d.xattr_len = 0;
-            c.put_inode(ino, &d)?;
-            let rec = c.rec_mut(ino)?;
-            inode::tail_mut(rec)?.fill(0);
-            inode::reseal_record(rec)?;
-            c.free_ino(ino)?;
-            // The unit is cached and held in XW now: its other records
-            // cost no I/O nor token. One that does not read clean counts
-            // as used (its unit is kept).
-            let per = (c.geo.sub_size() / c.geo.inode_size as u64).max(1);
-            let first = ino - ino % per;
-            for n in (first..first + per).filter(|n| *n != ino) {
-                let used = match inode::read_record(c.rec(n)?, n) {
-                    Ok(None) => false,
-                    Ok(Some(d)) => !d.is_free(),
-                    Err(_) => true,
-                };
-                if used {
-                    return Ok(None);
-                }
-            }
-            Ok(c.rec_key(ino))
-        })
+        }
+        Ok(c.rec_key(ino))
     }
 
     /// The units of [`Fs::free_inode`] whose tokens can go back now,
@@ -4192,7 +5013,8 @@ impl Fs {
         // long enough for its peers to count it down (24 h soak, round 5).
         // Dropping clean units (`tok_changed` to `Nl`) leaves it as it was.
         let all = self.all_need_commit();
-        for k in core::mem::take(&mut self.shed) {
+        let prev = core::mem::take(&mut *self.shed.lock());
+        for k in prev {
             if !can_go(&k) {
                 continue;
             }
@@ -4203,7 +5025,7 @@ impl Fs {
             }
         }
         let n = wait.len();
-        self.shed = wait;
+        *self.shed.lock() = wait;
         (go, n)
     }
 
@@ -4217,7 +5039,7 @@ impl Fs {
 
     #[inline(never)]
     fn setattr_size_step(
-        c: &mut Ctx<'_>,
+        c: &mut Ctx<'_, L>,
         ino: u64,
         d: &mut DiskInode,
         size: u64,
@@ -4296,89 +5118,100 @@ impl Fs {
         let has_tiering = self.has_tiering();
         let heat_period_mins = self.heat_period_mins;
         let heat_loss_pct = self.heat_loss_pct;
-        self.run(|c| {
-            let mut d = c.inode(ino)?;
-            let mut s = s;
-            if s.grow {
-                s.size = s.size.map(|x| x.max(d.size));
-                let later = |t: Option<Ts>, old: Ts| {
-                    t.map(|t| {
-                        if (t.sec, t.nsec) > (old.sec, old.nsec) {
-                            t
-                        } else {
-                            old
-                        }
-                    })
-                };
-                s.mtime = later(s.mtime, d.mtime);
-                s.ctime = later(s.ctime, d.ctime);
+        self.run(|c| Self::do_setattr(c, ino, s, now, has_tiering, heat_period_mins, heat_loss_pct))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn do_setattr(
+        c: &mut Ctx<'_, L>,
+        ino: u64,
+        s: SetAttr,
+        now: Ts,
+        has_tiering: bool,
+        heat_period_mins: u32,
+        heat_loss_pct: u8,
+    ) -> Result<Attr, FsError> {
+        let mut d = c.inode(ino)?;
+        let mut s = s;
+        if s.grow {
+            s.size = s.size.map(|x| x.max(d.size));
+            let later = |t: Option<Ts>, old: Ts| {
+                t.map(|t| {
+                    if (t.sec, t.nsec) > (old.sec, old.nsec) {
+                        t
+                    } else {
+                        old
+                    }
+                })
+            };
+            s.mtime = later(s.mtime, d.mtime);
+            s.ctime = later(s.ctime, d.ctime);
+        }
+        let mut zero_inline_from = None;
+        if let Some(size) = s.size {
+            zero_inline_from = Self::setattr_size_step(c, ino, &mut d, size, s.truncate)?;
+        }
+        if let Some(m) = s.mode {
+            d.mode = (d.mode & mode::S_IFMT) | (m & !mode::S_IFMT);
+        }
+        if let Some(u) = s.uid {
+            d.uid = u;
+        }
+        if let Some(g) = s.gid {
+            d.gid = g;
+        }
+        if let Some(t) = s.atime {
+            d.atime = t;
+        }
+        if let Some(t) = s.mtime {
+            d.mtime = t;
+        }
+        if let Some(fl) = s.flags {
+            use tess_format::inode::iflags::USER;
+            if fl & !USER != 0 {
+                return Err(FsError::Inval);
             }
-            let mut zero_inline_from = None;
-            if let Some(size) = s.size {
-                zero_inline_from = Self::setattr_size_step(c, ino, &mut d, size, s.truncate)?;
-            }
-            if let Some(m) = s.mode {
-                d.mode = (d.mode & mode::S_IFMT) | (m & !mode::S_IFMT);
-            }
-            if let Some(u) = s.uid {
-                d.uid = u;
-            }
-            if let Some(g) = s.gid {
-                d.gid = g;
-            }
-            if let Some(t) = s.atime {
-                d.atime = t;
-            }
-            if let Some(t) = s.mtime {
-                d.mtime = t;
-            }
-            if let Some(fl) = s.flags {
-                use tess_format::inode::iflags::USER;
-                if fl & !USER != 0 {
-                    return Err(FsError::Inval);
-                }
-                d.flags = (d.flags & !USER) | fl;
-            }
-            if s.bump_heat
-                && has_tiering
-                && heat_period_mins > 0
-                && d.mode & mode::S_IFMT == mode::S_IFREG
-                && let Some((h, per)) = crate::policy::bump_heat(
-                    d.heat,
-                    d.heat_period,
-                    now.sec,
-                    heat_period_mins,
-                    heat_loss_pct,
-                )
-            {
-                d.heat = h;
-                d.heat_period = per;
-            }
-            // An access time or heat update alone is no change of the
-            // inode: ctime stays.
-            let atime_only = (s.atime.is_some() || s.bump_heat)
-                && s.mode.is_none()
-                && s.uid.is_none()
-                && s.gid.is_none()
-                && s.size.is_none()
-                && s.mtime.is_none()
-                && s.ctime.is_none()
-                && s.flags.is_none();
-            if !atime_only {
-                d.ctime = s.ctime.unwrap_or(now);
-                d.change_count += 1;
-            }
-            c.put_inode(ino, &d)?;
-            if let Some((from, cap)) = zero_inline_from
-                && from < cap
-            {
-                let rec = c.rec_mut(ino)?;
-                let tail = inode::tail_mut(rec)?;
-                tail.get_mut(from..cap).ok_or(FsError::Corrupt)?.fill(0);
-                inode::reseal_record(rec)?;
-            }
-            Ok(attr(ino, &d, c.geo))
-        })
+            d.flags = (d.flags & !USER) | fl;
+        }
+        if s.bump_heat
+            && has_tiering
+            && heat_period_mins > 0
+            && d.mode & mode::S_IFMT == mode::S_IFREG
+            && let Some((h, per)) = crate::policy::bump_heat(
+                d.heat,
+                d.heat_period,
+                now.sec,
+                heat_period_mins,
+                heat_loss_pct,
+            )
+        {
+            d.heat = h;
+            d.heat_period = per;
+        }
+        // An access time or heat update alone is no change of the
+        // inode: ctime stays.
+        let atime_only = (s.atime.is_some() || s.bump_heat)
+            && s.mode.is_none()
+            && s.uid.is_none()
+            && s.gid.is_none()
+            && s.size.is_none()
+            && s.mtime.is_none()
+            && s.ctime.is_none()
+            && s.flags.is_none();
+        if !atime_only {
+            d.ctime = s.ctime.unwrap_or(now);
+            d.change_count += 1;
+        }
+        c.put_inode(ino, &d)?;
+        if let Some((from, cap)) = zero_inline_from
+            && from < cap
+        {
+            let rec = c.rec_mut(ino)?;
+            let tail = inode::tail_mut(rec)?;
+            tail.get_mut(from..cap).ok_or(FsError::Corrupt)?.fill(0);
+            inode::reseal_record(rec)?;
+        }
+        Ok(attr(ino, &d, c.geo))
     }
 
     /// Map logical block `logical` of a regular file for the data path.
@@ -4404,7 +5237,11 @@ impl Fs {
     /// slot), the ones the next create for it takes. Nothing on a read-only, failed or unshared mount, or
     /// without the maps cached.
     pub fn next_inode_keys(&mut self, n: usize, files: bool) -> Vec<TokenKey> {
-        if !self.locks.enabled || self.failed || self.is_read_only() || self.stage != Stage::Ready {
+        if !self.locks.is_enabled()
+            || self.failed
+            || self.is_read_only()
+            || self.stage != Stage::Ready
+        {
             return Vec::new();
         }
         // The inode maps are read under their tokens, held already.
@@ -4446,7 +5283,7 @@ impl Fs {
         max: usize,
         held_xw: impl Fn(u64) -> bool,
     ) -> Vec<u64> {
-        if !self.locks.enabled
+        if !self.locks.is_enabled()
             || self.failed
             || self.is_read_only()
             || self.stage != Stage::Ready
@@ -4494,7 +5331,7 @@ impl Fs {
         max: usize,
         held_ro: impl Fn(&TokenKey) -> bool,
     ) -> Vec<TokenKey> {
-        if !self.locks.enabled || self.failed || self.stage != Stage::Ready || max == 0 {
+        if !self.locks.is_enabled() || self.failed || self.stage != Stage::Ready || max == 0 {
             return Vec::new();
         }
         let Some((sub, isz, ipb)) = self
@@ -4505,7 +5342,7 @@ impl Fs {
             return Vec::new();
         };
         let mut out = Vec::new();
-        let dir = self.active_ro_dir;
+        let dir = self.active_ro_dir.load(Ordering::Relaxed);
         if dir != 0 {
             self.probing = true;
             let _ = self.run(|c| {
@@ -4562,7 +5399,7 @@ impl Fs {
         max: usize,
         held_ro: impl Fn(&TokenKey) -> bool,
     ) -> Vec<TokenKey> {
-        if !self.locks.enabled || self.failed || self.stage != Stage::Ready || max == 0 {
+        if !self.locks.is_enabled() || self.failed || self.stage != Stage::Ready || max == 0 {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -4597,7 +5434,7 @@ impl Fs {
     /// distinct `InodeRec` unit, up to `max`) whose `InodeRec` subblock is not
     /// yet resident in `self.cache` (`DirPrefetch`, §11.5). Pure cache probe.
     pub fn dir_uncached_inos(&mut self, dir: u64, max: usize) -> Vec<u64> {
-        if !self.locks.enabled || self.failed || self.stage != Stage::Ready || max == 0 {
+        if !self.locks.is_enabled() || self.failed || self.stage != Stage::Ready || max == 0 {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -4610,7 +5447,7 @@ impl Fs {
                 if units.contains(&u) {
                     continue;
                 }
-                let cached = (ino < ipb || c.cache.ifile.contains_key(&(ino / ipb)))
+                let cached = (ino < ipb || c.cache.ifile_contains(ino / ipb))
                     && c.inode_loc(ino).is_ok_and(|(loc, _)| c.cache.contains(loc));
                 if !cached {
                     units.push(u);
@@ -4637,7 +5474,7 @@ impl Fs {
         max_bytes: u64,
         max: usize,
     ) -> Vec<u64> {
-        if !self.locks.enabled || self.failed || self.stage != Stage::Ready || max == 0 {
+        if !self.locks.is_enabled() || self.failed || self.stage != Stage::Ready || max == 0 {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -4655,7 +5492,7 @@ impl Fs {
                 if sib == after_ino || ftype != tess_format::dir::ftype::REG {
                     continue;
                 }
-                if (sib < ipb || c.cache.ifile.contains_key(&(sib / ipb)))
+                if (sib < ipb || c.cache.ifile_contains(sib / ipb))
                     && let Ok((loc, _)) = c.inode_loc(sib)
                     && c.cache.contains(loc)
                     && c.locks.covers(
@@ -4813,16 +5650,11 @@ impl Fs {
         }
         let down: Vec<u32> = self
             .alloc
-            .down
-            .iter()
-            .filter(|d| !self.alloc.recovering.contains(d))
-            .copied()
+            .down_snapshot()
+            .into_iter()
+            .filter(|d| self.alloc.is_down_not_recovering(*d))
             .collect();
-        // A node replaying its own journal at mount on a shared file
-        // system: the others recovered it already (this is a full cluster
-        // restart, nobody writes), but it holds no token to be sure: the
-        // copies are left to the repair and scrub.
-        let copy = self.recover || !self.locks.enabled;
+        let copy = self.recover || !self.locks.is_enabled();
         let files = self.intent.recover_files.clone();
         let own = !self.recover;
         let sub = self.geo.as_ref().ok_or(FsError::Stale)?.sub_size();
@@ -4854,7 +5686,7 @@ impl Fs {
                     for (_, a) in p.replicas() {
                         if down.contains(&a.disk) {
                             // Missed the write: the disk's repair (listed).
-                        } else if src.is_none() && !c.alloc.recovering.contains(&a.disk) {
+                        } else if src.is_none() && !c.alloc.is_recovering(a.disk) {
                             src = Some(c.loc(*a)?);
                         } else {
                             dst.push(c.loc(*a)?);
@@ -4882,7 +5714,9 @@ impl Fs {
         }
         self.intent.found = found.len() as u64;
         self.intent.resyncs = r.len() as u64;
-        self.foreign |= !r.is_empty();
+        if !r.is_empty() {
+            self.foreign.store(true, Ordering::Release);
+        }
         self.queue.extend(r);
         for &(ino, _, _) in &found {
             for d in &down {
@@ -5438,7 +6272,7 @@ impl Fs {
         max: usize,
     ) -> Result<(Vec<DirEntryOut>, bool), FsError> {
         self.ready()?;
-        self.active_ro_dir = dir;
+        self.active_ro_dir.store(dir, Ordering::Relaxed);
         self.run(|c| c.dir_read(dir, pos, max))
     }
 
@@ -5455,9 +6289,8 @@ impl Fs {
         // next commit (an allocation that needs them commits first).
         let free = self
             .alloc
-            .mgr
-            .free_blocks()
-            .unwrap_or(self.alloc.free_blocks + self.alloc.n_quarantined());
+            .with_mgr(|m| m.free_blocks())
+            .unwrap_or(self.alloc.free_blocks() + self.alloc.n_quarantined());
         Ok(StatFs {
             block_size: geo.block_size() as u64,
             blocks: geo
@@ -5469,7 +6302,9 @@ impl Fs {
             free_blocks: free,
             avail_blocks: avail_blocks(free, geo.block_size()),
             files: geo.max_ino(),
-            free_files: geo.max_ino().saturating_sub(self.alloc.mgr.used_inodes()),
+            free_files: geo
+                .max_ino()
+                .saturating_sub(self.alloc.with_mgr(|m| m.used_inodes())),
         })
     }
 
@@ -5781,7 +6616,7 @@ impl Fs {
             self.cache.qpending.clear();
         }
         // Misses go on this slot's list in this commit (§12.4).
-        if !self.alloc.down.is_empty() || !self.miss.pending.is_empty() {
+        if self.alloc.has_down() || !self.miss.pending.is_empty() {
             self.miss_commit()?;
         }
         // Retirements alone: logged by a full group (a lazy one would not).
@@ -5797,10 +6632,11 @@ impl Fs {
         let dirty = self.cache.dirty_bytes() as u64;
         self.cache.seal_dirty();
         let frees = self.alloc.has_quarantined();
-        let full = full || self.foreign;
+        let full = full || self.foreign.load(Ordering::Acquire);
         let tail = j.next_seq();
-        for d in self.cache.dirty() {
-            match self.cache.key_of(d.loc) {
+        let dirty_locs: Vec<Loc> = self.cache.dirty().map(|d| d.loc).collect();
+        for loc in dirty_locs {
+            match self.cache.key_of(loc) {
                 Some(k) => {
                     self.replay_keys.insert(k, tail);
                 }
@@ -5814,7 +6650,7 @@ impl Fs {
         j.set_logical_log(logical_log);
         let (ios, lazy) = j.commit_as(geo, self.cache.dirty(), full, frees)?;
         let prune_tail = (!lazy).then_some(tail);
-        self.foreign = false;
+        self.foreign.store(false, Ordering::Release);
         self.commits += 1;
         self.commit_bytes += dirty;
         Ok(Some((ios, prune_tail)))
@@ -5848,12 +6684,12 @@ impl Fs {
     }
 
     pub fn set_locking(&mut self, on: bool) {
-        self.locks.enabled = on;
+        self.locks.set_enabled(on);
     }
 
     /// The token the last operation stopped on.
     pub fn want_tok(&mut self) -> Option<(TokenKey, Mode)> {
-        self.locks.want.take()
+        self.locks.take_want()
     }
 
     /// Mark metadata token `key` as revoking so operations stop on `NeedTok`
@@ -5883,7 +6719,7 @@ impl Fs {
     /// are dirty (sync first).
     pub fn tok_changed(&mut self, key: TokenKey, mode: Mode) -> Result<(), FsError> {
         let barrier = key == barrier_key();
-        if self.cache.trace {
+        if self.cache.is_tracing() {
             let kind = match key {
                 TokenKey::InodeObj { ino } => Some((4, ino)),
                 TokenKey::Inode { ino } => Some((3, ino)),
@@ -5925,7 +6761,9 @@ impl Fs {
 
     /// Peek the token the last operation stopped on without consuming it.
     pub fn peek_want_tok(&self) -> Option<(TokenKey, Mode)> {
-        self.locks.want
+        self.locks.take_want().inspect(|&(k, m)| {
+            self.locks.set_want(k, m);
+        })
     }
 
     /// Disks of the file system as this node now reaches them (a new
@@ -5954,8 +6792,8 @@ impl Fs {
             self.forget_geometry_blocks();
             // The alloc map files may have grown or got copies, and so may
             // the inode file (its map is looked up again).
-            self.alloc.segs.clear();
-            self.cache.ifile.clear();
+            self.alloc.clear_segs();
+            self.cache.ifile_clear();
             // The barrier's holder may have changed system files that no
             // token covers (a disk added grows the allocation map files):
             // nothing cached is trusted. The barrier's loss synced, so
@@ -6022,9 +6860,10 @@ impl Fs {
         if self.free_counted.as_ref() == Some(&takes) {
             return Ok(());
         }
-        let locking = core::mem::replace(&mut self.locks.enabled, false);
+        let locking = self.locks.is_enabled();
+        self.locks.set_enabled(false);
         let r = self.run(|c| c.count_free());
-        self.locks.enabled = locking;
+        self.locks.set_enabled(locking);
         if !matches!(r, Err(FsError::Need)) {
             self.cache.drop_clean();
         }
@@ -6036,16 +6875,21 @@ impl Fs {
     /// Free space and inodes counted from the maps: this node's count and
     /// the allocation manager's seed (§10.7).
     fn counted(&mut self, c: super::alloc::Counted) {
-        self.alloc.free_blocks = c.free;
-        self.alloc.disk_free.clear();
+        self.alloc.set_free_blocks(c.free);
+        self.alloc.clear_disk_free();
+        let mut by_disk = alloc::collections::BTreeMap::new();
         for s in &c.segs {
-            *self.alloc.disk_free.entry(s.disk).or_insert(0) += u64::from(s.free);
+            *by_disk.entry(s.disk).or_insert(0u64) += u64::from(s.free);
         }
-        let m = &mut self.alloc.mgr;
-        m.used_local = c.inos.iter().map(|(_, n)| i64::from(*n)).sum();
-        m.seed_segs = c.segs;
-        m.seed_inos = c.inos;
-        m.recount = false;
+        for (d, f) in by_disk {
+            self.alloc.set_disk_free(d, f);
+        }
+        self.alloc.with_mgr_mut(|m| {
+            m.used_local = c.inos.iter().map(|(_, n)| i64::from(*n)).sum();
+            m.seed_segs = c.segs;
+            m.seed_inos = c.inos;
+            m.recount = false;
+        });
     }
 
     /// The next report to the allocation manager (§10.7): its id (for
@@ -6054,10 +6898,11 @@ impl Fs {
     /// may count the maps again first (`Need`: call again).
     pub fn alloc_report(&mut self) -> Result<(u64, AllocReport), FsError> {
         self.ready()?;
-        if self.alloc.mgr.recount {
-            let locking = core::mem::replace(&mut self.locks.enabled, false);
+        if self.alloc.with_mgr(|m| m.recount) {
+            let locking = self.locks.is_enabled();
+            self.locks.set_enabled(false);
             let r = self.run(|c| c.count_free());
-            self.locks.enabled = locking;
+            self.locks.set_enabled(locking);
             if !matches!(r, Err(FsError::Need)) {
                 self.cache.drop_clean();
             }
@@ -6082,7 +6927,7 @@ impl Fs {
             })
             .collect();
         let (n_regions, n_ino_regions) = (geo.n_regions, geo.n_ino_regions);
-        let (id, segs, inos, seed) = self.alloc.mgr.take(ALLOC_REPORT_MAX);
+        let (id, segs, inos, seed) = self.alloc.with_mgr_mut(|m| m.take(ALLOC_REPORT_MAX));
         Ok((
             id,
             AllocReport {
@@ -6098,13 +6943,13 @@ impl Fs {
 
     /// Whether another allocation report should be sent at once.
     pub fn alloc_report_due(&self) -> bool {
-        self.alloc.mgr.due(ALLOC_REPORT_MAX)
+        self.alloc.with_mgr(|m| m.due(ALLOC_REPORT_MAX))
     }
 
     /// Whether background `alloc_work` should run immediately to report a
     /// batch of local changes (§10.7).
     pub fn alloc_urgent(&self) -> bool {
-        self.alloc.mgr.urgent()
+        self.alloc.with_mgr(|m| m.urgent())
     }
 
     /// Whether this node has unreported segment or inode changes for `key`
@@ -6112,7 +6957,7 @@ impl Fs {
     pub fn alloc_has_region_changes(&self, key: &TokenKey) -> bool {
         self.geo
             .as_ref()
-            .is_some_and(|g| self.alloc.mgr.has_region_changes(key, g))
+            .is_some_and(|g| self.alloc.with_mgr(|m| m.has_region_changes(key, g)))
     }
 
     /// The manager's answer to report `id` (`None`: not delivered).
@@ -6127,7 +6972,7 @@ impl Fs {
         sum: Option<(tess_proto::msg::AllocSummary, Vec<(u16, u32)>)>,
     ) {
         let taking: Vec<u32> = self.taking_disks().iter().map(|(d, _)| *d).collect();
-        self.alloc.mgr.done_ext(id, sum, &taking);
+        self.alloc.with_mgr_mut(|m| m.done_ext(id, sum, &taking));
     }
 
     /// The disks that take new blocks, as the free space counts them.
@@ -6241,7 +7086,7 @@ impl Fs {
         self.jnl.is_none()
             || self.failed
             || self.cache.any_unsettled()
-            || !self.alloc.down.is_empty()
+            || self.alloc.has_down()
             || !self.miss.pending.is_empty()
     }
 
@@ -6414,8 +7259,11 @@ impl Fs {
                     nsd_id: new_disk.nsd_id,
                     data_start: new_disk.data_start,
                 });
-                self.alloc.free_blocks += n_blocks - reserve;
-                *self.alloc.disk_free.entry(index).or_insert(0) += n_blocks - reserve;
+                let added = n_blocks - reserve;
+                self.alloc
+                    .set_free_blocks(self.alloc.free_blocks().saturating_add(added));
+                let cur_d = self.alloc.disk_free_estimate(index);
+                self.alloc.set_disk_free(index, cur_d.saturating_add(added));
                 Ok(())
             }
             Err(e) => {
@@ -6546,7 +7394,8 @@ impl Fs {
         let old = old.get(..k).unwrap_or(&[]).to_vec();
         let mut g = geo.clone();
         g.disks.retain(|d| d.index <= n);
-        let set = super::geo::pick_desc_set(&g, &self.alloc.down, &old);
+        let down = self.alloc.down_snapshot();
+        let set = super::geo::pick_desc_set(&g, &down, &old);
         if set.is_empty() {
             self.why = "no disk can hold the descriptor";
             return Err(FsError::Inval);
@@ -6603,7 +7452,7 @@ impl Fs {
                     .forget_range(*i, d.data_start, DESC_SLOT_B + DESC_BLOCK_SIZE as u64);
             }
         }
-        self.foreign = true;
+        self.foreign.store(true, Ordering::Release);
         self.queue.extend(ios);
         self.desc_active = active;
         self.desc = Some(Box::new(desc));
@@ -6745,9 +7594,11 @@ impl Fs {
             g.n_ino_regions = g.n_ino_regions.max(final_regions);
         }
         self.alloc.grow_ino_regions(final_regions);
-        for r in have..final_regions {
-            self.alloc.mgr.seed_inos.push((r, 0));
-        }
+        self.alloc.with_mgr_mut(|m| {
+            for r in have..final_regions {
+                m.seed_inos.push((r, 0));
+            }
+        });
         Ok((final_regions, true))
     }
 
@@ -6954,18 +7805,11 @@ pub(super) const IFILE_GROW: u64 = 64;
 /// read with it the following units of its inode file block whose tokens
 /// this node holds (token prefetch got those of its next inodes), in one
 /// read instead of one per unit.
-pub(super) fn prefetch_recs(c: &mut Ctx<'_>, ino: u64) -> Result<(), FsError> {
+pub(super) fn prefetch_recs<L: LockBackend>(c: &mut Ctx<'_, L>, ino: u64) -> Result<(), FsError> {
     if c.view.is_some() {
         return Ok(());
     }
     let (loc, _) = c.inode_loc(ino)?;
-    // Cached: nothing to read. Made by this transaction (the first
-    // record of an inode file block it has just mapped): nothing of that
-    // block is on disk yet, not even its zeroes, and what a read finds
-    // there is what the block held before, records of a file system the
-    // disk had earlier among it. Such a read outlives the transaction
-    // when it stops on `Need`, and its units are cached when the
-    // operation runs again and maps the block anew (§7.5).
     if c.cache.contains(loc) || c.tx.has(loc) {
         return Ok(());
     }
@@ -6978,23 +7822,19 @@ pub(super) fn prefetch_recs(c: &mut Ctx<'_>, ino: u64) -> Result<(), FsError> {
     let (base_loc, _) = c.inode_loc(blk_start)?;
     let base_alt = c.cache.alts_of(base_loc);
 
-    let can_coalesce = |c: &Ctx<'_>, u: u64| -> Option<(Loc, TokenKey)> {
+    let can_coalesce = |c: &Ctx<'_, L>, u: u64| -> Option<(Loc, TokenKey)> {
         let u_ino = blk_start + u * per_unit;
         if u_ino < sysino::FIRST_USER {
             return None;
         }
         let key = c.rec_key(u_ino)?;
-        // Not a key being revoked either: its read would be asked for
-        // under a token on its way out (§9.4).
-        if c.locks.enabled && !c.locks.covers(&key, Mode::Ro) {
+        if c.locks.is_enabled() && !c.locks.covers(&key, Mode::Ro) {
             return None;
         }
         let l = Loc::new(base_loc.disk, base_loc.off + u * sub);
         (!c.cache.contains(l)).then_some((l, key))
     };
 
-    // Walk backward and forward from `cur_u` within the same 64 KiB inode-file
-    // block so `queue_reads` merges the contiguous uncached strip into one I/O.
     let mut lo = cur_u;
     while lo > 0 {
         if can_coalesce(c, lo - 1).is_some() {
@@ -7018,14 +7858,14 @@ pub(super) fn prefetch_recs(c: &mut Ctx<'_>, ino: u64) -> Result<(), FsError> {
         if let Some((l, key)) = can_coalesce(c, u) {
             c.cache.set_alts(l, base_alt.shifted(u * sub));
             c.cache.tag(l, key);
-            c.cache.want(l, sub as usize)?;
+            c.want_read(l, sub as usize)?;
         }
     }
     Ok(())
 }
 
 #[inline(never)]
-fn grow_inode_file(c: &mut Ctx<'_>, lb: u64, last: u64) -> Result<u64, FsError> {
+fn grow_inode_file<L: LockBackend>(c: &mut Ctx<'_, L>, lb: u64, last: u64) -> Result<u64, FsError> {
     c.bmap(sysino::INODE_FILE, lb, Create::Data)?;
     if c.pool0_meta_low() {
         return Ok(lb + 1);
@@ -7056,7 +7896,7 @@ fn grow_inode_file(c: &mut Ctx<'_>, lb: u64, last: u64) -> Result<u64, FsError> 
 }
 
 /// Prepare the record of a newly allocated inode; returns its generation.
-pub(super) fn init_record(c: &mut Ctx<'_>, ino: u64) -> Result<u32, FsError> {
+pub(super) fn init_record<L: LockBackend>(c: &mut Ctx<'_, L>, ino: u64) -> Result<u32, FsError> {
     let ipb = c.geo.inodes_per_block();
     let lb = ino / ipb;
     if lb > 0 && c.bmap(sysino::INODE_FILE, lb, Create::No)?.is_none() {
@@ -7115,24 +7955,24 @@ pub(super) fn init_record(c: &mut Ctx<'_>, ino: u64) -> Result<u32, FsError> {
 /// segment manager (`alloc_ino_in_mapped`) if expanding `INODE_FILE` for an
 /// unmapped inode runs out of metadata blocks (§10.1).
 #[inline(never)]
-pub(super) fn alloc_and_init_inode(
-    c: &mut Ctx<'_>,
+pub(super) fn alloc_and_init_inode<L: LockBackend>(
+    c: &mut Ctx<'_, L>,
     for_slot: Option<u16>,
 ) -> Result<(u64, u32), FsError> {
     if c.pool0_meta_low() {
-        c.alloc.mgr.ifile_checked_lb = None;
+        c.alloc.with_mgr_mut(|m| m.ifile_checked_lb = None);
     }
     let sp = c.savepoint();
     let ino = c.alloc_ino(for_slot)?;
     let lb = ino / c.geo.inodes_per_block();
-    if lb > 0
-        && c.locks.enabled
-        && c.alloc.mgr.view.is_some()
+    let check_needed = lb > 0
+        && c.locks.is_enabled()
+        && c.alloc
+            .with_mgr(|m| m.view.is_some() && m.ifile_checked_lb != Some(lb))
         && !c.pool0_meta_low()
-        && c.bmap(sysino::INODE_FILE, lb, Create::No)?.is_none()
-        && c.alloc.mgr.ifile_checked_lb != Some(lb)
-    {
-        c.alloc.mgr.ifile_checked_lb = Some(lb);
+        && c.bmap(sysino::INODE_FILE, lb, Create::No)?.is_none();
+    if check_needed {
+        c.alloc.with_mgr_mut(|m| m.ifile_checked_lb = Some(lb));
         return Err(FsError::NeedAlloc);
     }
     match init_record(c, ino) {
@@ -7149,8 +7989,8 @@ pub(super) fn alloc_and_init_inode(
 
 /// Create `name` in `dir` (the body of [`Fs::create`], shared with a
 #[inline(never)]
-fn apply_create_placement(
-    c: &mut Ctx<'_>,
+fn apply_create_placement<L: LockBackend>(
+    c: &mut Ctx<'_, L>,
     ino: u64,
     copies: Option<u8>,
     fast_blocks: u32,
@@ -7166,8 +8006,8 @@ fn apply_create_placement(
 }
 
 #[inline(never)]
-fn create_init_child(
-    c: &mut Ctx<'_>,
+fn create_init_child<L: LockBackend>(
+    c: &mut Ctx<'_, L>,
     dir: u64,
     name: &[u8],
     n: NewInode,
@@ -7231,8 +8071,8 @@ fn create_init_child(
 }
 
 #[inline(never)]
-fn create_finish(
-    c: &mut Ctx<'_>,
+fn create_finish<L: LockBackend>(
+    c: &mut Ctx<'_, L>,
     dir: u64,
     ino: u64,
     parent_nlink: u32,
@@ -7253,8 +8093,8 @@ fn create_finish(
 
 /// rename that leaves a whiteout).
 #[inline(never)]
-pub(super) fn create_in(
-    c: &mut Ctx<'_>,
+pub(super) fn create_in<L: LockBackend>(
+    c: &mut Ctx<'_, L>,
     dir: u64,
     name: &[u8],
     n: NewInode,
@@ -7396,7 +8236,7 @@ impl MoveSel {
     }
 }
 
-impl Ctx<'_> {
+impl<L: LockBackend> Ctx<'_, L> {
     /// The copies block `l` of `ino` (pointer `p`) needs for `sel`, into
     /// `out`: moves of copies, added copies (up to `want`), rewrites of
     /// copies a down disk missed. Unwritten blocks change at once.
@@ -7461,7 +8301,7 @@ impl Ctx<'_> {
         let (skip, full) = sel.repair();
         // A copy to read from: fresh, on a disk that is up and not being
         // repaired (any copy not on that disk if none is).
-        let down = self.alloc.down.clone();
+        let down = self.alloc.down_snapshot();
         let src = |skip: u32| {
             copies
                 .iter()

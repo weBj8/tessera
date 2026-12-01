@@ -1,0 +1,125 @@
+//! Caller-local operation context for concurrent `&Fs` execution (§11.2).
+//!
+//! Multiple threads executing foreground metadata reads and writes on `&Fs`
+//! each carry their own [`OpCtx`] so I/O queues, read misses, token misses,
+//! snapshot views, and allocation-region spreading seeds never contend on a
+//! shared mount-global queue.
+
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::vec::Vec;
+
+use tess_proto::types::{Mode, TokenKey};
+
+use super::cache::Loc;
+use super::ops::IoReq;
+
+/// Caller-owned handle for an in-flight lockless metadata read started by
+/// [`super::Fs::read_begin_concurrent`] and completed by
+/// [`super::Fs::read_end_concurrent`] (§11.2).
+#[derive(Debug)]
+pub struct OpRead {
+    pub(crate) unit: Loc,
+    pub(crate) read: Loc,
+    pub(crate) parts: Vec<u32>,
+    pub(crate) start: u64,
+}
+
+/// Per-operation state owned by the caller across `Need` / `NeedTok` retries.
+#[derive(Debug, Default)]
+pub struct OpCtx {
+    /// Snapshot id to read through (`None`: live file system, §16.1).
+    pub view: Option<u64>,
+    /// Token required by this operation before it can proceed (`FsError::NeedTok`).
+    pub want_tok: Option<(TokenKey, Mode)>,
+    /// Uncached metadata reads requested by this operation (`loc -> byte_len`).
+    pub(crate) wanted: BTreeMap<Loc, u32>,
+    /// I/O requests queued by this operation (reads, zeros, copies, writes).
+    pub(crate) queue: VecDeque<IoReq>,
+    /// File block ownership for queued writes/zeros (`loc -> (ino, logical)`).
+    pub(crate) io_owner: BTreeMap<Loc, (u64, u64)>,
+    /// Owner of the last popped I/O.
+    pub(crate) cur_owner: Option<(u64, u64)>,
+    /// Merged read strips (`start_loc -> unit lengths`) to split back on `fill`.
+    pub(crate) merged: BTreeMap<Loc, Vec<u32>>,
+    /// Copy-by-copy retry redirects (`copy_loc -> primary_loc`).
+    pub(crate) redirect: BTreeMap<Loc, Loc>,
+    /// Allocation region spread seed (derived from inode/dir + atomic rotor).
+    pub(crate) alloc_seed: u64,
+    /// Deferred alloc-map segment lookups for this operation (§10.1).
+    pub(crate) seg_wait_want: Vec<(u64, u64)>,
+    pub(crate) seg_wait_resolving: bool,
+    pub(crate) seg_wait_tried: BTreeSet<(u64, u64)>,
+    /// Segment map keys inserted during this operation (forgotten on rollback).
+    pub(crate) segs_added: Vec<(u64, u64)>,
+    /// Number of optimistic concurrency retries performed by this operation.
+    pub retries: u32,
+}
+
+impl OpCtx {
+    /// Create an empty operation context for the live file system.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create an operation context with an explicit allocation spread seed
+    /// (typically the target directory or file inode number).
+    pub fn with_seed(seed: u64) -> Self {
+        Self {
+            alloc_seed: seed,
+            ..Self::default()
+        }
+    }
+
+    /// Create an operation context targeting snapshot `view` (or live if `None`).
+    pub fn with_view(view: Option<u64>, seed: u64) -> Self {
+        Self {
+            view,
+            alloc_seed: seed,
+            ..Self::default()
+        }
+    }
+
+    /// Pop the next I/O request queued by this operation.
+    pub fn pop_io(&mut self) -> Option<IoReq> {
+        let io = self.queue.pop_front()?;
+        self.cur_owner = match &io {
+            IoReq::Zero { loc, .. } | IoReq::Copy { to: loc, .. } | IoReq::Write { loc, .. } => {
+                self.io_owner.remove(loc)
+            }
+            _ => None,
+        };
+        Some(io)
+    }
+
+    /// Whether this operation has queued I/O pending.
+    pub fn has_io(&self) -> bool {
+        !self.queue.is_empty()
+    }
+
+    /// File block `(ino, logical)` owning the last popped I/O, if any.
+    pub fn cur_io_owner(&self) -> Option<(u64, u64)> {
+        self.cur_owner
+    }
+
+    /// Take the metadata token `(key, mode)` this operation stopped on.
+    pub fn take_want_tok(&mut self) -> Option<(TokenKey, Mode)> {
+        self.want_tok.take()
+    }
+
+    /// Record an uncached read needed by this operation.
+    pub(crate) fn want_read(&mut self, loc: Loc, len: u32) {
+        self.wanted.insert(loc, len);
+    }
+
+    /// Drop any wanted reads falling inside `[at, at + len)`.
+    pub(crate) fn unwant_range(&mut self, at: Loc, len: u64) {
+        if self.wanted.is_empty() {
+            return;
+        }
+        let end = Loc::new(at.disk, at.off.saturating_add(len));
+        let gone: Vec<Loc> = self.wanted.range(at..end).map(|(l, _)| *l).collect();
+        for l in gone {
+            self.wanted.remove(&l);
+        }
+    }
+}

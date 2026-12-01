@@ -252,7 +252,7 @@ fn settle(
     Ok(share)
 }
 
-impl Ctx<'_> {
+impl<L: crate::sync::LockBackend> Ctx<'_, L> {
     fn qexpect(&self, k: u8, logical: u64) -> tess_format::block::Expect {
         self.expect(BlockType::Quota, quota_ino(k), 1, logical)
     }
@@ -639,7 +639,13 @@ impl Ctx<'_> {
     /// into this node's ledger records; the caller clears them once the
     /// transaction is applied.
     pub(crate) fn fold_quota(&mut self) -> Result<(), FsError> {
-        let pending: Vec<_> = self.cache.qpending.iter().map(|(k, d)| (k.0, *d)).collect();
+        let pending: Vec<_> = self
+            .cache
+            .qpending
+            .snapshot_all()
+            .into_iter()
+            .map(|(k, d)| (k.0, d))
+            .collect();
         for (k, d) in pending {
             let exp = self.qexpect(k, d.lb);
             self.block_mut(&d.addr, &exp, |pl| {
@@ -701,7 +707,7 @@ fn limit_pos(k: u8, id: u32) -> (u64, usize) {
     )
 }
 
-impl Fs {
+impl<L: crate::sync::LockBackend> Fs<L> {
     /// Whether this file system keeps quotas (it has its quota files,
     /// §16.3).
     pub fn quota_enabled(&mut self) -> Result<bool, FsError> {
@@ -831,9 +837,9 @@ impl Fs {
         let slots = self.geometry().ok_or(FsError::Stale)?.log_slots as u64;
         let mut ids: alloc::collections::BTreeSet<u32> = alloc::collections::BTreeSet::new();
         // Ids charged here whose usage is not in a ledger record yet.
-        for (kk, id) in self.cache.qpending.keys() {
-            if *kk == k {
-                ids.insert(*id);
+        for (kk, id) in self.cache.qpending.snapshot_keys() {
+            if kk == k {
+                ids.insert(id);
             }
         }
         let mut need = false;

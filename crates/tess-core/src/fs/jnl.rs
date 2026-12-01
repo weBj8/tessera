@@ -389,7 +389,11 @@ impl Journal {
     /// Pages read are taken out of the cache at once, and a round asks for
     /// at most half of the cache: pages read never evict those still
     /// wanted (a journal larger than the cache).
-    fn load(&mut self, geo: &Geometry, cache: &mut Cache) -> Result<(), FsError> {
+    fn load<L: crate::sync::LockBackend>(
+        &mut self,
+        geo: &Geometry,
+        cache: &mut Cache<L>,
+    ) -> Result<(), FsError> {
         let budget = (cache.cap() / 2).max(LOG_PAGE_SIZE);
         let mut asked = 0;
         let mut need = false;
@@ -426,10 +430,10 @@ impl Journal {
     /// Scan the journal: position the writer after the newest page and
     /// return the I/O replaying every complete group not yet known to be
     /// applied (only if `replay`). Journal pages are not left in the cache.
-    pub fn scan(
+    pub fn scan<L: crate::sync::LockBackend>(
         &mut self,
         geo: &Geometry,
-        cache: &mut Cache,
+        cache: &mut Cache<L>,
         replay: bool,
     ) -> Result<Vec<IoReq>, FsError> {
         match self.load(geo, cache) {
@@ -447,10 +451,10 @@ impl Journal {
         r
     }
 
-    fn scan_loaded(
+    fn scan_loaded<L: crate::sync::LockBackend>(
         &mut self,
         geo: &Geometry,
-        cache: &mut Cache,
+        cache: &mut Cache<L>,
         replay: bool,
     ) -> Result<Vec<IoReq>, FsError> {
         self.staged.clear();
@@ -536,8 +540,8 @@ impl Journal {
                     if let IoReq::Write { loc, data, .. } = r
                         && let Some(p) = tess_format::block::peek(data)
                     {
-                        cache.vclock = cache.vclock.max(p.lsn);
-                        if cache.trace {
+                        cache.bump_vclock(p.lsn);
+                        if cache.is_tracing() {
                             cache.note(super::cache::MetaOp::Replay, *loc, &p, p.lsn, p.lsn);
                         }
                     }
@@ -587,9 +591,9 @@ impl Journal {
     /// apply a `UnitPatch`.
     #[inline(never)]
     #[allow(clippy::type_complexity)]
-    fn replay(
+    fn replay<L: crate::sync::LockBackend>(
         geo: &Geometry,
-        cache: &mut Cache,
+        cache: &mut Cache<L>,
         recs: &[Rec],
         tail: u64,
     ) -> Result<(Vec<IoReq>, BTreeMap<Loc, u64>), FsError> {

@@ -120,7 +120,7 @@ type ReplicaPtrs = (Vec<(u64, BlockPtr)>, Option<u64>);
 /// copies in one failure group (§12.2).
 pub(crate) const SAME_FG: u8 = u8::MAX;
 
-impl Ctx<'_> {
+impl<L: crate::sync::LockBackend> Ctx<'_, L> {
     fn per_ind(&self) -> usize {
         ptrs_per_ind(self.geo.block_size())
     }
@@ -143,7 +143,7 @@ impl Ctx<'_> {
     fn set_ptr(&mut self, ino: u64, gen_: u32, at: Parent, p: &BlockPtr) -> Result<(), FsError> {
         if ino == super::geo::sysino::INODE_FILE {
             self.ifile_changed = true;
-            self.cache.ifile.clear();
+            self.cache.ifile_clear();
         }
         match at {
             Parent::Tail(i) => self.set_tail_ptr(ino, i, p),
@@ -1047,7 +1047,7 @@ impl Ctx<'_> {
                 .geo
                 .disks
                 .iter()
-                .any(|x| x.takes(super::geo::Use::Data(ft)) && !self.alloc.down.contains(&x.index))
+                .any(|x| x.takes(super::geo::Use::Data(ft)) && !self.alloc.is_down(x.index))
         {
             return (ft, main);
         }
@@ -1853,7 +1853,7 @@ impl Ctx<'_> {
                     .contains(&ino)
             {
                 // Looked up again (from this transaction's pointers).
-                self.alloc.segs.remove(&(ino, first));
+                self.alloc.remove_seg(&(ino, first));
             }
             if ino == sysino::INODE_FILE && first == 0 && np != *p {
                 // Records of inodes below `ipb` are found through it.
@@ -1933,7 +1933,7 @@ impl Ctx<'_> {
             .map(|(_, a)| *a)
             .filter(|a| a.disk != d)
             .collect();
-        let down = &self.alloc.down;
+        let down = self.alloc.down_snapshot();
         let (from, from_alt) = match self.meta_src(p, d)? {
             Some(s) => s,
             // Only on `d`: readable while it is up.
@@ -2002,7 +2002,7 @@ impl Ctx<'_> {
         p: &BlockPtr,
         skip: u32,
     ) -> Result<Option<(super::cache::Loc, super::cache::Alts)>, FsError> {
-        let down = &self.alloc.down;
+        let down = self.alloc.down_snapshot();
         let mut v: Vec<DiskAddr> = Vec::new();
         for (_, a) in p.replicas() {
             if a.disk != skip && !down.contains(&a.disk) {
