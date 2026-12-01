@@ -1759,19 +1759,20 @@ chaos() {
 		done
 		for j in $(seq ${#VMS[@]}); do
 			[ "$j" = "$k" ] && continue
-			if vm "$BUILD_VM" "tess nsd list" | awk -v n="d$j" '$1 == n {print $4}' | grep -q down; then
+			if vm "$BUILD_VM" "tess nsd list" | awk -v n="d$j" '$1 == n {print $4}' | grep -qE 'down|recovering'; then
 				log "collateral: d$j went down during the round, repairing it"
-				vm_long "${VMS[$((j % ${#VMS[@]}))]}" "for i in 1 2 3 4 5 6; do tess nsd start d$j && break; sleep 5; done" |
+				vm_long "${VMS[$((j % ${#VMS[@]}))]}" "for i in 1 2 3 4 5 6; do tess nsd start d$j && break; tess nsd list | awk -v n=d$j '\$1 == n {print \$4}' | grep -qx up && break; sleep 5; done" |
 					tee -a "$LOGS/chaos.resync"
 			fi
 		done
-		if vm "$BUILD_VM" "tess nsd list" | awk -v n="d$k" '$1 == n {print $4}' | grep -q down; then
+		if vm "$BUILD_VM" "tess nsd list" | awk -v n="d$k" '$1 == n {print $4}' | grep -qE 'down|recovering'; then
 			log "repairing d$k"
 			for v in "${VMS[@]}"; do
 				vm "$v" "echo 'tessera: chaos round $r: repair d$k' >/dev/kmsg; echo 'chaos round $r: repair d$k' >/sys/kernel/tracing/trace_marker" 2>/dev/null || true
 			done
-			# EAGAIN while the server is still joining: again.
-			vm_long "${VMS[$(((k) % ${#VMS[@]}))]}" "for i in 1 2 3 4 5 6; do tess nsd start d$k && break; sleep 5; done" |
+			# EAGAIN while the server is still joining: again. If auto_nsd_start
+			# already brought d$k up or submitted an AdminOp, wait for it to finish.
+			vm_long "${VMS[$(((k) % ${#VMS[@]}))]}" "for i in 1 2 3 4 5 6; do tess nsd start d$k && break; tess nsd list | awk -v n=d$k '\$1 == n {print \$4}' | grep -qx up && break; sleep 5; done" |
 				tee -a "$LOGS/chaos.resync"
 			# A disk left recovering makes the next round's failure a
 			# loss of every copy: the round fails here, not later.

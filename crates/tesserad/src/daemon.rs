@@ -898,32 +898,21 @@ fn step_admin_op(
     Ok(())
 }
 
-/// Disk failures (§6.4, GPFS: a disk with I/O errors is stopped): the
-/// module reports NSDs whose I/O failed with a device error; each one that
-/// is still up in the configuration is declared down, so every node stops
-/// using it: its block copies are skipped and marked stale, mirrors carry
-/// on. `tess nsd start` brings it back (repair, resync).
-fn failing_loop(
+/// Lightweight kernel health & peer-liveness probe (§14.3): runs on its own
+/// thread calling only `STATUS` (which touches `tm.lock` only, never any
+/// mount's `meta_rwsem`), so a busy mount never starves the local watchdog.
+fn health_loop(
     watch: Watch,
-    socket: std::path::PathBuf,
     tx: Sender<Ev>,
     mod_boot: Instant,
     mod_healthy_ms: Arc<std::sync::atomic::AtomicU64>,
 ) {
-    let client = crate::api::Client::new(socket).retry_for(Duration::from_secs(5));
-    let mut expelled = std::collections::BTreeMap::new();
-    let mut withdraw_sent: std::collections::BTreeMap<(u32, [u8; 16], u64), Instant> =
-        std::collections::BTreeMap::new();
-    let mut declared = false;
     let mut prev_hb: u64 = 0;
-    let mut nospace_sent: std::collections::BTreeMap<Vec<u8>, Instant> =
-        std::collections::BTreeMap::new();
     loop {
         std::thread::sleep(Duration::from_secs(1));
-        // Local module health & kernel peer-liveness probe (§14.3).
         if let Ok(st) = crate::genl::Module::open().and_then(|m| m.status()) {
             let now_ms = mod_boot.elapsed().as_millis() as u64;
-            if st.epoch > 0 && (prev_hb == 0 || st.svc_heartbeat > prev_hb) {
+            if st.epoch == 0 || prev_hb == 0 || st.svc_heartbeat > prev_hb {
                 prev_hb = st.svc_heartbeat;
                 mod_healthy_ms.store(now_ms.max(1), std::sync::atomic::Ordering::Release);
             }
@@ -947,6 +936,24 @@ fn failing_loop(
                 let _ = tx.send(Ev::KernelHealthLocal { up, down });
             }
         }
+    }
+}
+
+/// Disk failures (§6.4, GPFS: a disk with I/O errors is stopped): the
+/// module reports NSDs whose I/O failed with a device error; each one that
+/// is still up in the configuration is declared down, so every node stops
+/// using it: its block copies are skipped and marked stale, mirrors carry
+/// on. `tess nsd start` brings it back (repair, resync).
+fn failing_loop(watch: Watch, socket: std::path::PathBuf, tx: Sender<Ev>) {
+    let client = crate::api::Client::new(socket).retry_for(Duration::from_secs(5));
+    let mut expelled = std::collections::BTreeMap::new();
+    let mut withdraw_sent: std::collections::BTreeMap<(u32, [u8; 16], u64), Instant> =
+        std::collections::BTreeMap::new();
+    let mut declared = false;
+    let mut nospace_sent: std::collections::BTreeMap<Vec<u8>, Instant> =
+        std::collections::BTreeMap::new();
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
         let m = match crate::genl::Module::open().and_then(|m| m.metrics()) {
             Ok(m) => m,
             Err(e) if crate::genl::is_poisoned(e.as_ref()) => {
@@ -1479,13 +1486,10 @@ pub fn run(o: Opts) -> io::Result<()> {
         std::thread::spawn(move || module_loop(w, tx_m));
         let (w, sock) = (watch.clone(), o.socket.clone());
         std::thread::spawn(move || job_loop(w, sock));
-        let (w, sock, tx_h, h_ms) = (
-            watch.clone(),
-            o.socket.clone(),
-            tx.clone(),
-            mod_healthy_ms.clone(),
-        );
-        std::thread::spawn(move || failing_loop(w, sock, tx_h, mod_boot, h_ms));
+        let (w, tx_h, h_ms) = (watch.clone(), tx.clone(), mod_healthy_ms.clone());
+        std::thread::spawn(move || health_loop(w, tx_h, mod_boot, h_ms));
+        let (w, sock, tx_f) = (watch.clone(), o.socket.clone(), tx.clone());
+        std::thread::spawn(move || failing_loop(w, sock, tx_f));
         let (w, sock) = (watch.clone(), o.socket.clone());
         std::thread::spawn(move || auto_policy_loop(w, sock));
         let (w, sock) = (watch.clone(), o.socket.clone());
@@ -2368,8 +2372,8 @@ impl Daemon {
         let leader_id = r.leader();
 
         // Local module health watchdog (§14.3): if the module stopped answering
-        // STATS_GET or tm.svc_wq stopped advancing its heartbeat for half of
-        // failure_ms, proactively declare this node failed within one failure_ms.
+        // STATUS or tm.svc_wq stopped advancing its heartbeat for failure_ms,
+        // proactively declare this node failed within one failure_ms.
         if self.o.module
             && let Some(c) = self.cfg.clone()
             && let Some(node) = c.nodes.iter().find(|n| n.id == me)
@@ -2379,9 +2383,9 @@ impl Daemon {
                 .mod_healthy_ms
                 .load(std::sync::atomic::Ordering::Acquire);
             let now_ms = self.mod_boot.elapsed().as_millis() as u64;
-            let half = (p.failure_ms / 2).max(2_000);
+            let limit = p.failure_ms.max(8_000);
             if last_ok > 0
-                && now_ms.saturating_sub(last_ok) > half
+                && now_ms.saturating_sub(last_ok) > limit
                 && self
                     .self_wedged_at
                     .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5))
@@ -2494,6 +2498,10 @@ impl Daemon {
             return Ok(());
         }
         self.last_rejoin = Some(now);
+        self.self_wedged_at = None;
+        let now_ms = self.mod_boot.elapsed().as_millis() as u64;
+        self.mod_healthy_ms
+            .store(now_ms.max(1), std::sync::atomic::Ordering::Release);
         let mut next = c.clone();
         if let Some(x) = next.nodes.iter_mut().find(|x| x.id == me) {
             x.down = false;
