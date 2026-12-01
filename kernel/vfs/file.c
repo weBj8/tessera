@@ -2965,9 +2965,10 @@ void tess_dirty_release_inode(struct inode *inode, u64 blocks, bool drain_all)
 		}
 	}
 	if (rel > 0) {
-		tess_rd_lock(s);
+		unsigned int nofs = tess_rd_lock(s);
+
 		tess_fs_dirty_release(s->fs, rel);
-		tess_rd_unlock(s);
+		tess_rd_unlock(s, nofs);
 	}
 }
 
@@ -3001,17 +3002,22 @@ static ssize_t tess_write_space(struct inode *inode, loff_t pos, size_t len)
 	if (!need)
 		return len;
 
-	tess_rd_lock(s);
-	ok = tess_fs_dirty_take(s->fs, need, ram_blks) != 0;
-	tess_rd_unlock(s);
+	{
+		unsigned int nofs = tess_rd_lock(s);
+
+		ok = tess_fs_dirty_take(s->fs, need, ram_blks) != 0;
+		tess_rd_unlock(s, nofs);
+	}
 	if (!ok && (!READ_ONCE(s->dirty_exhausted) ||
 		    time_after(jiffies, READ_ONCE(s->dirty_sync_at) + HZ / 4))) {
+		unsigned int nofs;
+
 		if (READ_ONCE(s->dirty_exhausted))
 			tess_reap_flush(s);
 		tess_alloc_sync(s, false);
-		tess_rd_lock(s);
+		nofs = tess_rd_lock(s);
 		ok = tess_fs_dirty_take(s->fs, need, ram_blks) != 0;
-		tess_rd_unlock(s);
+		tess_rd_unlock(s, nofs);
 		if (!ok) {
 			WRITE_ONCE(s->dirty_exhausted, true);
 			WRITE_ONCE(s->dirty_sync_at, jiffies);
