@@ -47,7 +47,7 @@ Tessera follows GPFS where both have a feature. This table maps the concepts; ea
 | Missed updates, `mmchdisk stop/start` | Stale copies, missed-update log, `tess nsd stop/start` | §12.4 |
 | Token manager | Token manager nodes (`--manager`), 64 hash partitions per file system | §9, §9.7 |
 | Byte-range tokens | Byte-range tokens on a file's range key, inode record tokens | §9.2 |
-| Metanode (directory operations) | A directory's metanode: namespace operations shipped to the node holding its token | §9.8 |
+| Metanode | Directory and file metanodes: namespace operations and shared-file block mapping/size updates shipped to the token holder | §9.8, §9.9 |
 | Recovery log per node, log recovery | Journal per log slot, replay by the file system manager | §8, §15 |
 | Highly available write cache (HAWC), `--write-cache-threshold` | Write cache in the journal, `tess fs set-write-cache` | §8.6 |
 | Disk leases, expel | Disk leases, expel | §14.4 |
@@ -55,8 +55,8 @@ Tessera follows GPFS where both have a feature. This table maps the concepts; ea
 | `mmrestripefs -b -r -R`, `mmdeldisk`, `mmadddisk` | `tess fs restripe [--replicate]`, `tess fs remove-disk`, `tess fs add-disk` | §18 |
 | `mmrestripefs --check-conflicting-replicas` | `tess fs scrub` | §12.8 |
 | `mmfsck` (offline) | `tess fs fsck` | §18.5 |
-| Global snapshots | Global snapshots | §16.1 |
-| Dependent filesets | Dependent filesets | §16.2 |
+| Global and fileset snapshots | Global and fileset snapshots | §16.1 |
+| Dependent and independent filesets, junctions | Dependent and independent filesets, junctions (`tess fileset link/unlink`) | §16.2 |
 | User, group and fileset quotas | The same | §16.3 |
 | ILM policy rules (placement, migration, list, delete) | The same rule language, a subset of attributes | §17 |
 | Rolling upgrade, `mmchconfig release=LATEST` | Rolling upgrade, `tess upgrade commit` | §18.4 |
@@ -129,7 +129,7 @@ These GPFS features are left out. Tessera doesn't offer them, rather than offeri
 - **RDMA, multiple data networks, IPv6.** One TCP/IPv4 data network.
 - **Shared LUNs** seen by several nodes, several NSD servers per disk, SCSI-3 persistent reservations and NVMe reservations. Each NSD is attached to one node; fencing is by disk leases and by NSD servers refusing non-members (§14.5).
 - **Tiebreaker disks.** Quorum is a Raft majority of quorum nodes only.
-- **File metanodes, data shipping, MPI-IO hints.** Several nodes write one file at once through byte-range tokens (§9.2); its inode (size, times) is changed by whichever writes it back, only growing. Directories do have metanodes (§9.8).
+- **Data shipping, MPI-IO hints.** Several nodes write one file at once through byte-range tokens (§9.2), reaching every disk through its NSD server; directories and files do have metanodes (§9.8, §9.9) for metadata updates without handing tokens back and forth.
 - **Separate allocation manager and quota manager nodes.** Each file system's manager serves allocation and quota keys; nodes allocate from regions and draw quota shares under tokens.
 - **Per-pool block sizes.** Every pool uses 64 KiB blocks (32 subblocks of 2 KiB).
 - **More than 16 pools**, adding pools after creation, external pools, HSM, AFM, cloud tiering.
@@ -172,7 +172,7 @@ These GPFS features are left out. Tessera doesn't offer them, rather than offeri
 | Copy | One of a block's 1 to 3 replicas, each on another failure group | replica |
 | Stale copy | A copy that missed a write while its disk was down | missed update |
 | Token | A node's right to cache an object and change it locally, in `RO` or `XW` mode | token |
-| Token server | The node granting a file system's tokens | token manager |
+| Token server | A `--manager` node serving part of a file system's 64 token partitions; the file system manager (FSM) serves global, allocation and quota keys and coordinates recovery | token manager, file system manager |
 | Log slot | One metadata journal; each mounting node uses its own | recovery log |
 | Barrier token | `FsGlobal(1)`: held `RO` by every operation, `XW` by file-system-wide changes | (file system manager) |
 | Lease | A node's time-limited right to do disk I/O | disk lease |
@@ -193,15 +193,17 @@ Every node runs `tesserad` and loads `tessera.ko`; designations live in the conf
 | NSD server | the node an NSD is attached to | `tessera.ko` | Serves the NSD's I/O to other nodes; refuses non-members | NSD server |
 | Quorum node | 3, 5 or 7 | `tesserad` | Votes in the configuration store | quorum node |
 | Configuration leader | 1, the Raft leader | `tesserad` | Commits configuration changes, detects failed nodes, declares failing disks down, grants its own lease | cluster manager |
-| Token server | 1 per file system | `tessera.ko` | Grants and revokes the file system's tokens, keeps its POSIX lock table, recovers failed nodes' journals | token manager, file system manager (log recovery) |
+| File system manager (FSM) | 1 per file system (`token_server`, `tess fs set-manager`) | `tessera.ko` | Serves `FsGlobal`, `AllocRegion`, `InoRegion` and `Quota` keys, hosts `AllocMgr` (§10.7), coordinates journal replay and recovery (§15.1, §15.5) | file system manager |
+| Token manager | nodes marked `--manager` (fallback: quorum nodes, then lowest-id online node) | `tessera.ko` | Serves its HRW-assigned subset of the file system's 64 inode/range/lock token partitions and POSIX byte-range lock tables (§9.7) | token manager |
 | Barrier holder | whichever node changes the file system as a whole | `tessera.ko` | Disk table, pool and snapshot table changes, descriptor writes, metadata repair passes | file system manager |
 | Job worker | every node that mounts the job's file system | `tesserad` + `tessera.ko` | Runs chunks of restripe, replication, repair and disk-emptying jobs | `mmrestripefs` helper nodes |
 | S3 node | nodes named by `tess s3 node add` | `tess-s3d` | Serves S3 over the file systems it mounts (§18a) | CES protocol node with S3 enabled |
 
 Placement and changes:
 
-- The token server of a file system is named in the configuration (`token_server`, by default the lowest node id). When the configuration leader declares it failed, the same configuration change moves the role to the up node with the lowest id (§15.2).
-- There is no file system manager process. A node that changes the file system as a whole takes the barrier token in `XW`, which makes every other node commit its journal and pause until the change is done (§9.6). Long work runs as a job (§18.2).
+- Each file system names its file system manager (`token_server`, by default the lowest-id manager node; moved online with `tess fs set-manager`). When the configuration leader declares it failed, the same configuration change moves the role to the lowest-id online node in the active manager pool (sticky failover, §9.7, §15.2).
+- The 64 token partitions of a file system are distributed across online `--manager` nodes by deterministic Rendezvous (HRW) hashing (§9.7); adding or losing a manager remaps only its share of partitions.
+- File-system-wide metadata changes are not pinned to the FSM: any node changing the file system as a whole takes the barrier token in `XW`, which makes every other node commit its journal and pause until the change is done (§9.6). Long work runs as a job (§18.2).
 - Quorum nodes should be in different failure domains; an even number gives no extra tolerance.
 
 ---
