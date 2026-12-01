@@ -435,9 +435,10 @@
 #define TESS_MAP_WHOLE 2
 
 /**
- * Largest inline payload stored in a regular file's 1024-byte inode record (§7.5).
+ * Largest inline payload stored in a regular file's inode record (768 B for
+ * 1024-byte inodes, up to 1792 B for 2048-byte inodes, §7.5).
  */
-#define TESS_INLINE_MAX 768
+#define TESS_INLINE_MAX 1792
 
 #define TESS_DISK_UP 0
 

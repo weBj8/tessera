@@ -202,7 +202,7 @@ impl FsDescriptor {
         if self.incompat & !features::INCOMPAT_SUPPORTED != 0 {
             return Err(FormatError::BadVersion);
         }
-        if !matches!(self.inode_size, 512 | 1024 | 4096) {
+        if !matches!(self.inode_size, 512 | 1024 | 2048 | 4096) {
             return Err(FormatError::OutOfRange);
         }
         let r = |v: u8| (1..=crate::MAX_REPL as u8).contains(&v);

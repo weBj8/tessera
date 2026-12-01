@@ -537,6 +537,8 @@ pub struct Mkfs {
     pub quota: bool,
     /// Initial inode alloc map regions (`0`: sized from capacity, §7.5).
     pub n_ino_regions: u32,
+    /// Inode record size in bytes (`0`: default 1024; supported: 1024 or 2048, §7.5).
+    pub inode_size: u32,
 }
 
 impl Mkfs {
@@ -545,6 +547,7 @@ impl Mkfs {
         if self.log_slots == 0
             || self.journal_bytes == 0
             || self.n_ino_regions > (1 << 20)
+            || !matches!(self.inode_size, 0 | 1024 | 2048)
             || self.pools.is_empty()
             || self.pools.len() > MAX_POOLS
             || usize::from(self.default_pool) >= self.pools.len()

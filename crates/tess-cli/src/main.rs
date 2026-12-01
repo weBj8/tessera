@@ -367,6 +367,10 @@ enum FsCmd {
         /// `min(2, metadata failure groups)`, §8).
         #[arg(long, default_value_t = 0)]
         log_copies: u8,
+        /// Inode record size in bytes (1024 or 2048; 2048 gives one inode per
+        /// 2 KiB token unit and 1792 B inline data/xattr capacity, §7.5).
+        #[arg(long, default_value_t = 1024)]
+        inode_size: u32,
     },
     /// Delete a file system from the configuration. It must not be
     /// mounted; its disks keep their data until formatted again.
@@ -1214,7 +1218,11 @@ fn run(cli: Cli) -> Res {
             meta_copies,
             max_meta_copies,
             log_copies,
+            inode_size,
         }) => {
+            if !matches!(inode_size, 1024 | 2048) {
+                return Err("--inode-size must be 1024 or 2048".into());
+            }
             let target_ino_regions = match max_inodes {
                 Some(cnt) => {
                     if cnt == 0 || cnt > (1u64 << 36) {
@@ -1362,6 +1370,7 @@ fn run(cli: Cli) -> Res {
                 max_disk_bytes: size.unwrap_or(0),
                 quota,
                 n_ino_regions: target_ino_regions.min(256),
+                inode_size,
             };
             Module::open()?.mkfs(&req)?;
             let (_, c) = api.update(|c| Ok(c.add_fs(f.clone())?))?;

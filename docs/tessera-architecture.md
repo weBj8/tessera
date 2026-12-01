@@ -320,7 +320,7 @@ The descriptor is the file system's superblock. It lives in the first 1 MiB of t
 | `desc_gen` | raised by every descriptor write |
 | `format_version`, `compat`, `ro_compat`, `incompat` | format version and feature bits (§19.2) |
 | `hash_salt` | key of the directory name hash |
-| `inode_size` | 1 KiB |
+| `inode_size` | 1 KiB (default) or 2 KiB (`tess fs create --inode-size 2048`) |
 | `def_repl_data`, `max_repl_data`, `def_repl_meta`, `max_repl_meta` | copy counts (§12.1) |
 | `n_pools`, `n_disks`, `n_regions_meta`, `n_ino_regions` | sizes of the tables and maps |
 | `inode_file_root`, `disk_table`, `pool_table`, `journal_table`, `fileset_table`, `snapshot_table` | block pointers, with every copy, to the system files' first blocks |
@@ -385,8 +385,8 @@ System files are ordinary inodes to the allocator and the journal: block-mapped,
 
 ### 7.5 Inode file and inodes
 
-- The inode file (inode 1) holds 1 KiB inode records; inode `i` is at byte `i × 1024`. Its block 0 is named by the descriptor, and its own record maps the rest. When an inode in an unmapped block is allocated, its block is mapped and up to 63 following unmapped blocks in the same inode region (up to 4,096 inodes total) are speculatively preallocated while `system` has metadata space above its low-space threshold; speculative preallocation stops cleanly before touching the metadata reserve or leaving uncommitted indirect blocks if space runs out.
-- Records are cached, locked and journaled per 2 KiB subblock (two records), so `inode_size` divides the subblock size.
+- The inode file (inode 1) holds fixed-size `inode_size` records (1 KiB by default, or 2 KiB with `tess fs create --inode-size 2048`); inode `i` is at byte `i × inode_size`. Its block 0 is named by the descriptor, and its own record maps the rest. When an inode in an unmapped block is allocated, its block is mapped and up to 63 following unmapped blocks in the same inode region (up to 4,096 inodes total) are speculatively preallocated while `system` has metadata space above its low-space threshold; speculative preallocation stops cleanly before touching the metadata reserve or leaving uncommitted indirect blocks if space runs out.
+- Records are cached, locked and journaled per 2 KiB subblock, so `inode_size` divides the subblock size. With 1 KiB inodes, two adjacent records share one 2 KiB unit; with 2 KiB inodes (`--inode-size 2048`), each inode occupies its own 2 KiB `InodeRec` unit (eliminating cross-inode `InodeRec` token false sharing) and inline data/xattr tail capacity grows from 768 B to 1,792 B.
 - The inode allocation map (inode 13) has 2 bits per inode (`free`, `used`, `used-flagged`, `reserved`) in regions of 65,536 inodes (`n_ino_regions` in the descriptor, up to $2^{20}$ regions / $2^{36}$ inodes). At creation, `n_ino_regions` defaults to one region per 4 GiB of capacity (one inode per 64 KiB, at least 16 regions = 1,048,576 inodes, capped at 1/128 of effective metadata space and 4,096 regions unless `--max-inodes` names a larger limit), and can be raised online (`SET_MAX_INODES`, §18.3). `used-flagged` marks orphans (§10.4) and files with a collapse or insert range in progress (§10.5), so they are found without reading inodes; it is set while either holds.
 - Inode numbers are reused; the generation increases on each reuse, so NFS handles `(ino, generation)` stay unique.
 

@@ -325,7 +325,7 @@ impl DiskInode {
 
 /// Check that `inode_size` is a supported record size.
 pub fn check_inode_size(inode_size: usize) -> Result<(), FormatError> {
-    if matches!(inode_size, 512 | 1024 | 4096) {
+    if matches!(inode_size, 512 | 1024 | 2048 | 4096) {
         Ok(())
     } else {
         Err(FormatError::OutOfRange)

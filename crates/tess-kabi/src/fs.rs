@@ -83,8 +83,9 @@ const _: () = assert!(TESS_LOCAL_TOK_BUCKETS == tess_core::tok::NUM_LOCAL_TOK_BU
 pub const TESS_MAP_READ: u32 = 0;
 pub const TESS_MAP_WRITE: u32 = 1;
 pub const TESS_MAP_WHOLE: u32 = 2;
-/// Largest inline payload stored in a regular file's 1024-byte inode record (§7.5).
-pub const TESS_INLINE_MAX: usize = 768;
+/// Largest inline payload stored in a regular file's inode record (768 B for
+/// 1024-byte inodes, up to 1792 B for 2048-byte inodes, §7.5).
+pub const TESS_INLINE_MAX: usize = 1792;
 pub const TESS_DISK_UP: u32 = 0;
 pub const TESS_DISK_DOWN: u32 = 1;
 pub const TESS_DISK_RECOVERING: u32 = 2;
@@ -1269,6 +1270,9 @@ pub unsafe extern "C" fn tess_fs_mkfs(f: *mut tess_fs) -> i32 {
     p.repl_data = r.data_copies.max(1);
     p.max_repl_data = r.max_data_copies.max(p.repl_data);
     p.log_copies = r.log_copies;
+    if r.inode_size != 0 {
+        p.inode_size = r.inode_size;
+    }
     p.n_ino_regions = if r.n_ino_regions == 0 {
         tess_core::fs::mkfs::default_ino_regions(&disks, p.block_shift, p.repl_meta)
     } else {

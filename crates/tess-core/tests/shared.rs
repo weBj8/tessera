@@ -3127,3 +3127,169 @@ fn single_copy_meta_with_dual_copy_journal_recovers_without_failed_disk() {
     assert!(c.lookup(0, ROOT, "from-slot2").is_some());
     let _ = c.create(0, ROOT, "after-fail", reg).unwrap();
 }
+
+/// C7: A file system formatted with `--inode-size 2048` places one inode per
+/// 2 KiB `InodeRec` unit (`rec_per_unit == 1`), expands inline capacity to
+/// 1792 bytes, and allows two nodes to alternate `getattr`/`setattr` on
+/// adjacent inode numbers (`ino` and `ino + 1`) with ZERO `InodeRec` handoffs.
+#[test]
+fn inode_size_2048_eliminates_adjacent_inorec_handoffs() {
+    let sizes = [64 * MB, 64 * MB];
+    let labels: Vec<NsdLabel> = sizes
+        .iter()
+        .enumerate()
+        .map(|(i, s)| NsdLabel::new([i as u8 + 1; 16], [9; 16], *s, 4096, 1).unwrap())
+        .collect();
+    let mdisks: Vec<MkfsDisk> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| MkfsDisk::new(*l, i as u32 + 1))
+        .collect();
+    let mut p = MkfsParams::new([0xc7; 16], b"ino2k", [7; 16], 2, 1_000_000_000);
+    p.inode_size = 2048;
+    p.journal_bytes = 2 * MB;
+    let mut c = Cluster {
+        disks: sizes.iter().map(|s| vec![0; *s as usize]).collect(),
+        labels,
+        fs_id: p.fs_id,
+        nodes: Vec::new(),
+        toks: BTreeMap::new(),
+        recover_down: None,
+        lost: BTreeSet::new(),
+        failed: BTreeSet::new(),
+        revokes: 0,
+        revoked: Vec::new(),
+        revoke_commits: 0,
+        keyed_checkpoints: 0,
+        lazy: false,
+        asked: Vec::new(),
+        reads: 0,
+        prefetch: false,
+        fs_disks: 2,
+        alloc_mgr: None,
+    };
+    for r in mkfs(&p, &mdisks).unwrap() {
+        c.exec(r);
+    }
+    for slot in 0..2 {
+        c.nodes.push(None);
+        c.mount(slot);
+    }
+    let geo = c.nodes[0].as_ref().unwrap().geometry().unwrap().clone();
+    assert_eq!(geo.inode_size, 2048);
+    assert_eq!(geo.sub_size() / geo.inode_size as u64, 1);
+
+    // Enable subblocks/inline so we also verify 1500-byte inline storage in 2 KiB inodes.
+    c.op(0, |f| f.enable_subblocks()).unwrap();
+    let reg = mode::S_IFREG | 0o644;
+    let a = c.create(0, ROOT, "adj_a", reg).unwrap();
+    let b = c.create(0, ROOT, "adj_b", reg).unwrap();
+    assert_eq!(b, a + 1, "expected adjacent inode numbers, got {a} and {b}");
+    assert_ne!(
+        geo.rec_unit(a),
+        geo.rec_unit(b),
+        "2048-byte inodes must map adjacent inodes to distinct InodeRec units"
+    );
+
+    // Write 1500 bytes inline into `a` (> 768 B 1 KiB limit, <= 1792 B 2 KiB limit).
+    let payload = vec![0x5cu8; 1500];
+    let inlined = c
+        .op(0, |f| {
+            f.write_inline(
+                a,
+                0,
+                &payload,
+                payload.len() as u64,
+                None,
+                None,
+                Ts { sec: 10, nsec: 0 },
+            )
+        })
+        .unwrap();
+    assert!(
+        inlined,
+        "1500-byte file must fit inline in a 2048-byte inode"
+    );
+    let mut got = vec![0u8; 2048];
+    let n = c.op(1, |f| f.read_inline(a, &mut got)).unwrap().unwrap();
+    assert_eq!(&got[..n], payload.as_slice());
+
+    // Prime each node with XW on its own inode (`a` on node 0, `b` on node 1)
+    // so both hold their respective InodeRec tokens exclusively.
+    let _ = c
+        .op(0, |f| {
+            f.setattr(
+                a,
+                SetAttr {
+                    uid: Some(1),
+                    ..SetAttr::default()
+                },
+                Ts { sec: 50, nsec: 0 },
+            )
+        })
+        .unwrap();
+    let _ = c
+        .op(1, |f| {
+            f.setattr(
+                b,
+                SetAttr {
+                    uid: Some(2),
+                    ..SetAttr::default()
+                },
+                Ts { sec: 50, nsec: 0 },
+            )
+        })
+        .unwrap();
+
+    // Alternate stat + setattr on adjacent inodes `a` (node 0) and `b` (node 1)
+    // for 50 rounds: ZERO InodeRec revocations may occur!
+    let before = c.revokes;
+    for r in 0..50i64 {
+        let ga = c.op(0, |f| f.getattr(a)).unwrap();
+        assert_eq!(ga.size, 1500);
+        let _ = c
+            .op(0, |f| {
+                f.setattr(
+                    a,
+                    SetAttr {
+                        uid: Some(r as u32),
+                        ..SetAttr::default()
+                    },
+                    Ts {
+                        sec: 100 + r,
+                        nsec: 0,
+                    },
+                )
+            })
+            .unwrap();
+        let _ = c.op(1, |f| f.getattr(b)).unwrap();
+        let _ = c
+            .op(1, |f| {
+                f.setattr(
+                    b,
+                    SetAttr {
+                        uid: Some(r as u32),
+                        ..SetAttr::default()
+                    },
+                    Ts {
+                        sec: 100 + r,
+                        nsec: 0,
+                    },
+                )
+            })
+            .unwrap();
+    }
+    assert_eq!(
+        c.revokes, before,
+        "2048-byte inodes must cause zero InodeRec handoffs on adjacent inodes"
+    );
+
+    c.op(0, |f| f.sync()).unwrap();
+    c.op(1, |f| f.sync()).unwrap();
+    let rep = c.op(0, |f| f.fsck(false)).unwrap();
+    assert!(
+        rep.clean(),
+        "fsck after 2048-byte inode test: {:?}",
+        rep.problems
+    );
+}
