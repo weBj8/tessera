@@ -7380,6 +7380,7 @@ pub struct tess_counters {
     pub barrier_xw: u64,
     pub prefetch_ios: u64,
     pub prefetch_ranges: u64,
+    pub op_retries: [u64; 6],
     pub flags: u32,
 }
 
@@ -7492,6 +7493,7 @@ pub unsafe extern "C" fn tess_metrics_add(
         free_blocks: st.free_blocks,
         blocks: st.blocks,
         block_size: st.block_size,
+        op_retries: c.op_retries.to_vec(),
         flags: c.flags,
     });
 }

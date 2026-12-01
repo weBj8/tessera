@@ -1538,6 +1538,14 @@ static int tess_metrics_cmd(struct sk_buff *skb, struct genl_info *info)
 			.barrier_xw = atomic64_read(&s->cnt.barrier_xw),
 			.prefetch_ios = atomic64_read(&s->cnt.prefetch_ios),
 			.prefetch_ranges = atomic64_read(&s->cnt.prefetch_ranges),
+			.op_retries = {
+				atomic64_read(&s->cnt.op_retries[0]),
+				atomic64_read(&s->cnt.op_retries[1]),
+				atomic64_read(&s->cnt.op_retries[2]),
+				atomic64_read(&s->cnt.op_retries[3]),
+				atomic64_read(&s->cnt.op_retries[4]),
+				atomic64_read(&s->cnt.op_retries[5]),
+			},
 			.flags = (READ_ONCE(s->withdrawn) ? 1U : 0U) |
 				 (READ_ONCE(s->expelled) ? 2U : 0U),
 		};

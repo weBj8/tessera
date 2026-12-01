@@ -610,6 +610,54 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
         self.put_ledger(k, slot, id, l)
     }
 
+    /// Probe cold quota limit and ledger blocks for all three quota kinds in a
+    /// single `Need` round so a cold-cache mutation fetches them in parallel
+    /// instead of one kind at a time (§9.5, C5).
+    #[inline(never)]
+    pub(crate) fn prefetch_quota(&mut self, ids: [u32; 3]) -> Result<(), FsError> {
+        let mut need = false;
+        let on = match self.quota_on() {
+            Ok(v) => v,
+            Err(FsError::Need) => return Err(FsError::Need),
+            Err(_) => return Ok(()),
+        };
+        if !on {
+            return Ok(());
+        }
+        let slot = self.slot;
+        for (k, id) in kind::ALL.into_iter().zip(ids) {
+            if k == kind::FILESET {
+                match self.quota_kind_on(k) {
+                    Ok(false) => continue,
+                    Err(FsError::Need) => {
+                        need = true;
+                        continue;
+                    }
+                    Err(_) => continue,
+                    Ok(true) => {}
+                }
+            }
+            if matches!(self.limit_rec(k, id), Err(FsError::Need)) {
+                need = true;
+            }
+            let (lb, _) = ledger_pos(slot, id);
+            match self.bmap(quota_ino(k), lb, Create::No) {
+                Ok(Some(m)) => {
+                    let exp = self.qexpect(k, lb);
+                    if matches!(self.block(&m.ptr, &exp), Err(FsError::Need)) {
+                        need = true;
+                    }
+                }
+                Err(FsError::Need) => need = true,
+                _ => {}
+            }
+        }
+        if need {
+            return Err(FsError::Need);
+        }
+        Ok(())
+    }
+
     /// Charge `bytes`/`inodes` (negative: release) to `uid` and `gid` in
     /// this node's ledgers; with `enforce`, fail with `Quota` rather than
     /// exceed a limit.
@@ -625,6 +673,7 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
         if (bytes == 0 && inodes == 0) || !self.quota_on()? {
             return Ok(());
         }
+        self.prefetch_quota(ids)?;
         let slot = self.slot;
         for (k, id) in kind::ALL.into_iter().zip(ids) {
             if k == kind::FILESET && !self.quota_kind_on(k)? {

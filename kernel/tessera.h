@@ -437,6 +437,8 @@ struct tess_mount_counters {
 	atomic64_t read_ops, read_bytes, write_ops, write_bytes, io_errors,
 		io_ns, tok_acquires, tok_acquire_ns, tok_revokes, barrier_xw,
 		prefetch_ios, prefetch_ranges;
+	/* Retry-count distribution buckets: 0, 1, 2, 3, 4..7, 8+ (§9.5). */
+	atomic64_t op_retries[6];
 };
 
 /*
@@ -1132,8 +1134,17 @@ void tess_tokset_used(struct tess_sb *s, struct tess_tokset *ts);
 	}								\
 	if (__ts)							\
 		tess_tokset_done(s, __ts);				\
+	tess_note_op_retries((s), __n + __t);				\
 	__r;								\
 })
+
+static inline void tess_note_op_retries(struct tess_sb *s, int retries)
+{
+	int b = retries <= 3 ? retries : (retries <= 7 ? 4 : 5);
+
+	if (b >= 0)
+		atomic64_inc(&s->cnt.op_retries[b]);
+}
 
 /*
  * Run a concurrent `&Fs` operation under shared `meta_rwsem` read lock
@@ -1224,6 +1235,7 @@ void tess_tokset_used(struct tess_sb *s, struct tess_tokset *ts);
 	}								\
 	if (__ts)							\
 		tess_tokset_done((s), __ts);				\
+	tess_note_op_retries((s), __n + __t);				\
 	__r;								\
 })
 

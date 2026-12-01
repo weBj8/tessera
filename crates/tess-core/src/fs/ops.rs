@@ -638,6 +638,11 @@ impl<L: LockBackend> Fs<L> {
     }
 
     /// Resize the per-mount metadata cache capacity online (§11.10).
+    /// Evict every clean entry from the metadata cache (for cold-cache testing).
+    pub fn drop_clean_cache(&self) {
+        self.cache.drop_clean();
+    }
+
     pub fn set_cache_bytes(&mut self, bytes: usize) {
         self.cache.set_cap(bytes);
     }
@@ -8408,6 +8413,111 @@ fn apply_create_placement<L: LockBackend>(
     c.put_inode(ino, &d)
 }
 
+/// Probe all independent cold metadata blocks needed by `create_in` in one
+/// pass so a cold-cache `create` fetches them in parallel instead of failing
+/// one `Need` round per block (§9.5, C5).
+#[inline(never)]
+fn prefetch_cold_create<L: LockBackend>(
+    c: &mut Ctx<'_, L>,
+    dir: u64,
+    name: &[u8],
+    n: NewInode,
+) -> Result<(), FsError> {
+    let mut need = false;
+    let ifile_ok = match c.inode(sysino::INODE_FILE) {
+        Ok(_) => true,
+        Err(FsError::Need) => {
+            need = true;
+            false
+        }
+        Err(_) => false,
+    };
+    let ino_alloc_ok = match c.inode(sysino::INO_ALLOC) {
+        Ok(_) => true,
+        Err(FsError::Need) => {
+            need = true;
+            false
+        }
+        Err(_) => false,
+    };
+    let mut quota_inodes_ok = true;
+    for qino in [
+        sysino::QUOTA_USER,
+        sysino::QUOTA_GROUP,
+        sysino::QUOTA_FILESET,
+    ] {
+        if matches!(c.inode(qino), Err(FsError::Need)) {
+            need = true;
+            quota_inodes_ok = false;
+        }
+    }
+    let pos = n.for_slot.map_or(c.alloc.node_pos, u32::from);
+    let reg = pos % c.geo.n_ino_regions.max(1);
+    let mut fileset = 0u32;
+    if ifile_ok {
+        match c.inode(dir) {
+            Ok(pd) => {
+                fileset = pd.fileset;
+                if matches!(c.dir_lookup(dir, name), Err(FsError::Need)) {
+                    need = true;
+                }
+            }
+            Err(FsError::Need) => need = true,
+            Err(_) => {}
+        }
+        // Warm the candidate inode-file block (next free cursor) in the same
+        // round as `dir` so `init_record` hits cache immediately.
+        let (_, hint) = c.ino_cursor(reg);
+        if matches!(prefetch_recs(c, hint), Err(FsError::Need)) {
+            need = true;
+        }
+    }
+    if ino_alloc_ok {
+        match c.bmap(sysino::INO_ALLOC, u64::from(reg), Create::No) {
+            Ok(Some(m)) => {
+                let g = c.inode(sysino::INO_ALLOC).map_or(0, |d| d.generation);
+                let exp = c.expect(
+                    tess_format::block::BlockType::InoAlloc,
+                    sysino::INO_ALLOC,
+                    g,
+                    u64::from(reg),
+                );
+                let (base, hint) = c.ino_cursor(reg);
+                let cand = match c.block(&m.ptr, &exp) {
+                    Ok(pl) => tess_format::inomap::InoMapRef::open(pl)
+                        .ok()
+                        .and_then(|map| map.find_free(hint).or_else(|| map.find_free(base))),
+                    Err(FsError::Need) => {
+                        need = true;
+                        None
+                    }
+                    Err(_) => None,
+                };
+                if let Some(ino) = cand
+                    && ifile_ok
+                    && matches!(prefetch_recs(c, ino), Err(FsError::Need))
+                {
+                    need = true;
+                }
+            }
+            Err(FsError::Need) => need = true,
+            _ => {}
+        }
+    }
+    if quota_inodes_ok
+        && matches!(
+            c.prefetch_quota([n.uid, n.gid, fileset]),
+            Err(FsError::Need)
+        )
+    {
+        need = true;
+    }
+    if need {
+        return Err(FsError::Need);
+    }
+    Ok(())
+}
+
 #[inline(never)]
 fn create_init_child<L: LockBackend>(
     c: &mut Ctx<'_, L>,
@@ -8417,6 +8527,7 @@ fn create_init_child<L: LockBackend>(
     now: Ts,
     pool: u16,
 ) -> Result<(u64, u32, u32), FsError> {
+    prefetch_cold_create(c, dir, name, n)?;
     let NewInode {
         mode: mode_,
         uid,

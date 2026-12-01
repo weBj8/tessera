@@ -160,6 +160,75 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
         Ok(attr(tino, &t, self.geo))
     }
 
+    /// Probe all independent cold metadata blocks needed by `rename` in one
+    /// pass so a cold-cache `rename` fetches them in parallel (§9.5, C5).
+    #[inline(never)]
+    fn prefetch_cold_rename(
+        &mut self,
+        sdir: u64,
+        sname: &[u8],
+        ddir: u64,
+        dname: &[u8],
+    ) -> Result<(), FsError> {
+        let mut need = false;
+        let ifile_ok = match self.inode(sysino::INODE_FILE) {
+            Ok(_) => true,
+            Err(FsError::Need) => {
+                need = true;
+                false
+            }
+            Err(_) => false,
+        };
+        if ifile_ok {
+            let sdir_ok = match self.inode(sdir) {
+                Ok(_) => true,
+                Err(FsError::Need) => {
+                    need = true;
+                    false
+                }
+                Err(_) => false,
+            };
+            let ddir_ok = if ddir == sdir {
+                sdir_ok
+            } else {
+                match self.inode(ddir) {
+                    Ok(_) => true,
+                    Err(FsError::Need) => {
+                        need = true;
+                        false
+                    }
+                    Err(_) => false,
+                }
+            };
+            if sdir_ok {
+                match self.dir_lookup(sdir, sname) {
+                    Ok(Some((sino, _))) => {
+                        if matches!(self.inode(sino), Err(FsError::Need)) {
+                            need = true;
+                        }
+                    }
+                    Err(FsError::Need) => need = true,
+                    _ => {}
+                }
+            }
+            if ddir_ok {
+                match self.dir_lookup(ddir, dname) {
+                    Ok(Some((tino, _))) => {
+                        if matches!(self.inode(tino), Err(FsError::Need)) {
+                            need = true;
+                        }
+                    }
+                    Err(FsError::Need) => need = true,
+                    _ => {}
+                }
+            }
+        }
+        if need {
+            return Err(FsError::Need);
+        }
+        Ok(())
+    }
+
     #[inline(never)]
     fn rename(
         &mut self,
@@ -170,6 +239,7 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
         flags: u32,
         now: Ts,
     ) -> Result<Renamed, FsError> {
+        self.prefetch_cold_rename(sdir, sname, ddir, dname)?;
         self.check_rename_dirs(sdir, ddir)?;
         let (sino, sft) = self.dir_lookup(sdir, sname)?.ok_or(FsError::NoEnt)?;
         let target = self.dir_lookup(ddir, dname)?;

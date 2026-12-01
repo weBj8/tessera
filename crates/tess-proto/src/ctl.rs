@@ -247,6 +247,8 @@ pub struct MountMetrics {
     pub free_blocks: u64,
     pub blocks: u64,
     pub block_size: u64,
+    /// Per-operation retry-count distribution buckets: 0, 1, 2, 3, 4..7, 8+ (§9.5, C5).
+    pub op_retries: Vec<u64>,
     /// Mount status flags ([`mount_flags`]).
     pub flags: u32,
 }

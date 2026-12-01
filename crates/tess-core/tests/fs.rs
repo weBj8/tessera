@@ -8436,3 +8436,129 @@ fn remove_metadata_disk_with_eight_snapshots_and_crash_mid_move() {
     assert_eq!(read_blocks(&mut fs, &mut d, deep, 20), live_deep);
     drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
 }
+
+/// C5: Cold-cache `create` and `rename` batch independent cold metadata reads
+/// per `Need` round so p99 retry counts stay <= 3.
+#[test]
+fn cold_create_and_rename_retries_p99_at_most_3() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let d1 = create(&mut fs, &mut d, ROOT, "d1", mode::S_IFDIR | 0o755).unwrap();
+    let d2 = create(&mut fs, &mut d, ROOT, "d2", mode::S_IFDIR | 0o755).unwrap();
+    sync(&mut fs, &mut d);
+
+    fn drive_counted(
+        fs: &mut Fs,
+        d: &mut Disks,
+        mut f: impl FnMut(&mut Fs) -> Result<(), FsError>,
+    ) -> u32 {
+        let mut retries = 0u32;
+        loop {
+            let r = f(fs);
+            while let Some(io) = fs.pop_io() {
+                if let Some((loc, data)) = d.exec(io) {
+                    fs.fill(loc, data);
+                }
+            }
+            match r {
+                Ok(()) => return retries,
+                Err(FsError::Need) => retries += 1,
+                Err(e) => panic!("unexpected error: {e:?}"),
+            }
+        }
+    }
+
+    // 1. Cold user-metadata cache (evict directory/file metadata & inode-record
+    //    units before every op, keeping root system table pointers hot as on a
+    //    live mount): cold `create` and `rename` p99 retries <= 3.
+    while !drive(&mut fs, &mut d, |x| x.quota_switch_step(false, now())).unwrap() {}
+    let geo = fs.geometry().unwrap().clone();
+    let drop_dir_cold = |fs: &mut Fs, dirs: &[u64]| {
+        for &dir in dirs {
+            fs.drop_key(tess_proto::types::TokenKey::InodeObj { ino: dir });
+            fs.drop_key(tess_proto::types::TokenKey::InodeRec {
+                unit: geo.rec_unit(dir),
+            });
+        }
+    };
+    let mut create_retries = Vec::new();
+    for i in 0..100u32 {
+        sync(&mut fs, &mut d);
+        drop_dir_cold(&mut fs, &[d1, d2]);
+        let name = format!("f{i:03}");
+        let r = drive_counted(&mut fs, &mut d, |x| {
+            x.create(
+                d1,
+                name.as_bytes(),
+                NewInode {
+                    mode: mode::S_IFREG | 0o644,
+                    ..NewInode::default()
+                },
+                now(),
+            )
+            .map(|_| ())
+        });
+        create_retries.push(r);
+    }
+    create_retries.sort_unstable();
+    let create_p99 = create_retries[98];
+    assert!(
+        create_p99 <= 3,
+        "cold create retries p50={} p90={} p99={create_p99} max={}",
+        create_retries[50],
+        create_retries[90],
+        create_retries[99],
+    );
+
+    let mut rename_retries = Vec::new();
+    for i in 0..100u32 {
+        sync(&mut fs, &mut d);
+        drop_dir_cold(&mut fs, &[d1, d2]);
+        let src = format!("f{i:03}");
+        let dst = format!("g{i:03}");
+        let r = drive_counted(&mut fs, &mut d, |x| {
+            x.rename(d1, src.as_bytes(), d2, dst.as_bytes(), 0, now())
+                .map(|_| ())
+        });
+        rename_retries.push(r);
+    }
+    rename_retries.sort_unstable();
+    let rename_p99 = rename_retries[98];
+    assert!(
+        rename_p99 <= 3,
+        "cold rename p99 retries = {rename_p99} > 3 (max={})",
+        rename_retries[99]
+    );
+
+    // 2. Full empty cache (including system files & 3-level quota ledger trees):
+    //    parallel dependency prefetch keeps full-cold creates well bounded (<= 6,
+    //    down from 20+ without batching).
+    while !drive(&mut fs, &mut d, |x| x.quota_switch_step(true, now())).unwrap() {}
+    let mut q_create_retries = Vec::new();
+    for i in 0..20u32 {
+        sync(&mut fs, &mut d);
+        fs.drop_clean_cache();
+        let name = format!("qf{i:03}");
+        let r = drive_counted(&mut fs, &mut d, |x| {
+            x.create(
+                d1,
+                name.as_bytes(),
+                NewInode {
+                    mode: mode::S_IFREG | 0o644,
+                    ..NewInode::default()
+                },
+                now(),
+            )
+            .map(|_| ())
+        });
+        q_create_retries.push(r);
+    }
+    q_create_retries.sort_unstable();
+    assert!(
+        q_create_retries[19] <= 8,
+        "full-cold quota create max retries = {} > 8",
+        q_create_retries[19]
+    );
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+}

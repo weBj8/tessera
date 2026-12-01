@@ -2126,7 +2126,7 @@ impl<L: LockBackend> Ctx<'_, L> {
         (self.geo.sub_size() / self.geo.inode_size as u64).max(1)
     }
 
-    fn ino_cursor(&self, r: u32) -> (u64, u64) {
+    pub(super) fn ino_cursor(&self, r: u32) -> (u64, u64) {
         let per_unit = self.ino_per_unit();
         let first_user = sysino::FIRST_USER.div_ceil(per_unit) * per_unit;
         let base = (u64::from(r) * u64::from(INOS_PER_REGION)).max(first_user);

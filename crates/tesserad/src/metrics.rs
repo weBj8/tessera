@@ -194,6 +194,26 @@ pub fn render(m: &Metrics, cfg: Option<&crate::config::ClusterConfig>) -> String
     ] {
         gauge(&name, &help, &kind, &rows);
     }
+    if !m.mounts.is_empty() {
+        let _ = writeln!(
+            o,
+            "# HELP tessera_op_retries Per-operation retry count distribution across Need/NeedTok/NeedCommit rounds."
+        );
+        let _ = writeln!(o, "# TYPE tessera_op_retries histogram");
+        const LABELS: [&str; 6] = ["0", "1", "2", "3", "7", "+Inf"];
+        for x in &m.mounts {
+            let fs = escape(&String::from_utf8_lossy(&x.fs_name.0));
+            let mut cum = 0u64;
+            for (i, le) in LABELS.iter().enumerate() {
+                cum += x.op_retries.get(i).copied().unwrap_or(0);
+                let _ = writeln!(
+                    o,
+                    "tessera_op_retries_bucket{{fs=\"{fs}\",le=\"{le}\"}} {cum}"
+                );
+            }
+            let _ = writeln!(o, "tessera_op_retries_count{{fs=\"{fs}\"}} {cum}");
+        }
+    }
     if let Some(c) = cfg {
         cluster_metrics(&mut o, c);
     }
@@ -384,6 +404,7 @@ mod tests {
                 free_blocks: 10,
                 blocks: 20,
                 block_size: 65536,
+                op_retries: vec![10, 4, 2, 1, 0, 0],
                 flags: 0,
             }],
         };

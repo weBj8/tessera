@@ -1216,6 +1216,7 @@ struct tess_counters {
   uint64_t barrier_xw;
   uint64_t prefetch_ios;
   uint64_t prefetch_ranges;
+  uint64_t op_retries[6];
   uint32_t flags;
 };
 
