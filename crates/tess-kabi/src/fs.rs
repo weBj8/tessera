@@ -7166,6 +7166,7 @@ pub struct tess_counters {
     pub barrier_xw: u64,
     pub prefetch_ios: u64,
     pub prefetch_ranges: u64,
+    pub flags: u32,
 }
 
 /// A `METRICS` reply being built.
@@ -7192,6 +7193,7 @@ pub extern "C" fn tess_metrics_new(
             mounts: Vec::new(),
             failing: Vec::new(),
             unresponsive: Vec::new(),
+            unresponsive_fs: Vec::new(),
             nospace_fs: Vec::new(),
         },
     }))
@@ -7209,6 +7211,7 @@ pub unsafe extern "C" fn tess_metrics_node(m: *mut tess_metrics, n: *const crate
         return;
     };
     m.m.unresponsive = n.svc.unresponsive();
+    m.m.unresponsive_fs = n.svc.unresponsive_fs();
 }
 
 /// Add NSD `id` (16 bytes) to the failing NSDs.
@@ -7275,6 +7278,7 @@ pub unsafe extern "C" fn tess_metrics_add(
         free_blocks: st.free_blocks,
         blocks: st.blocks,
         block_size: st.block_size,
+        flags: c.flags,
     });
 }
 

@@ -590,6 +590,10 @@ enum ClusterCmd {
         /// failure once their server rejoins (§6.4).
         #[arg(long)]
         auto_nsd_start: Option<bool>,
+        /// Automatically lazy-unmount and remount withdrawn or expelled mounts
+        /// once the node rejoins (§14.3, §15.5).
+        #[arg(long)]
+        auto_remount: Option<bool>,
     },
 }
 
@@ -865,6 +869,7 @@ fn run(cli: Cli) -> Res {
             file_heat_period_mins,
             file_heat_loss_pct,
             auto_nsd_start,
+            auto_remount,
         }) => {
             let (_, c) = api.update(|c| {
                 if let Some(v) = lease_ms {
@@ -894,12 +899,15 @@ fn run(cli: Cli) -> Res {
                 if let Some(v) = auto_nsd_start {
                     c.params.auto_nsd_start = v;
                 }
+                if let Some(v) = auto_remount {
+                    c.params.auto_remount = v;
+                }
                 c.validate()?;
                 Ok(())
             })?;
             let p = &c.params;
             println!(
-                "lease_ms {} failure_ms {} ping_ms {} peer_timeout_ms {} auto_policy_secs {} auto_repack_secs {} file_heat_period_mins {} file_heat_loss_pct {} auto_nsd_start {}, epoch {}",
+                "lease_ms {} failure_ms {} ping_ms {} peer_timeout_ms {} auto_policy_secs {} auto_repack_secs {} file_heat_period_mins {} file_heat_loss_pct {} auto_nsd_start {} auto_remount {}, epoch {}",
                 p.lease_ms,
                 p.failure_ms,
                 p.ping_ms,
@@ -909,6 +917,7 @@ fn run(cli: Cli) -> Res {
                 p.file_heat_period_mins,
                 p.file_heat_loss_pct,
                 p.auto_nsd_start,
+                p.auto_remount,
                 c.cluster.epoch
             );
         }

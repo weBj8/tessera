@@ -37,6 +37,7 @@ pub enum Cmd {
     Iscan = 20,
     SetMaxInodes = 21,
     Dscan = 22,
+    WithdrawFs = 23,
 }
 impl neli::consts::genl::Cmd for Cmd {}
 
@@ -70,6 +71,7 @@ const _: () = assert!(
         && genl::CMD_ISCAN == 20
         && genl::CMD_SET_MAX_INODES == 21
         && genl::CMD_DSCAN == 22
+        && genl::CMD_WITHDRAW_FS == 23
 );
 const _: () = assert!(genl::ATTR_BLOB == 1);
 
@@ -209,6 +211,14 @@ impl Module {
     /// The node was declared failed: fail every mount (§15.5).
     pub fn expel(&self) -> Result<(), Err> {
         self.call(Cmd::Expel, None)?;
+        Ok(())
+    }
+
+    /// Withdraw a single mounted file system without expelling the node or
+    /// stopping its NSD servers (§15.5).
+    pub fn withdraw_fs(&self, fs_id: &[u8; 16]) -> Result<(), Err> {
+        let req = tess_proto::ctl::WithdrawFs { fs_id: *fs_id };
+        self.call(Cmd::WithdrawFs, Some(req.to_vec()?))?;
         Ok(())
     }
 

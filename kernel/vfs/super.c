@@ -661,6 +661,37 @@ void tess_check_errors(struct tess_sb *s)
 	queue_delayed_work(tm.wq, &s->withdraw_work, 0);
 }
 
+/*
+ * Withdraw a single mounted file system (`WITHDRAW_FS`, §15.5) without
+ * expelling the node or stopping its other mounts or NSD servers.
+ * Marks the mount withdrawn+expelled immediately so in-flight I/O stops and
+ * queues `TokWithdraw` to the FSM; if the mount lock is free, drops local
+ * tokens synchronously without blocking on a stuck holder.
+ */
+int tess_withdraw_fs(const u8 fs_id[16])
+{
+	struct tess_sb *s = tess_mount_get(fs_id);
+
+	if (!s)
+		return -ENOENT;
+	WRITE_ONCE(s->withdrawn, true);
+	WRITE_ONCE(s->expelled, true);
+	wake_up_all(&s->jnl_wq);
+	wake_up_all(&s->reap_wq);
+	atomic_long_inc(&s->meta_gen);
+	if (down_write_trylock(&s->meta_rwsem)) {
+		tess_tok_all_lock(s);
+		tess_fs_withdraw(s->fs);
+		tess_tok_all_unlock(s);
+		up_write(&s->meta_rwsem);
+	}
+	pr_warn("tessera: file system %16phN withdrawn on cluster request (node stays up)\n",
+		s->fs_id);
+	queue_delayed_work(tm.wq, &s->withdraw_work, 0);
+	tess_mount_put(s);
+	return 0;
+}
+
 static int tess_show_options(struct seq_file *m, struct dentry *root)
 {
 	struct tess_sb *s = TESS_SB(root->d_sb);

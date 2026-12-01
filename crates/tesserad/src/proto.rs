@@ -202,6 +202,12 @@ pub enum PeerBody {
         up: Vec<u32>,
         down: Vec<u32>,
     } = 3,
+    /// Ask the receiver's daemon to withdraw a single mounted file system
+    /// (`WITHDRAW_FS`, §9.3, §15.5) before escalating to node expel.
+    WithdrawFs {
+        fs_id: [u8; 16],
+        epoch: u64,
+    } = 4,
 }
 
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]

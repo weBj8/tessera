@@ -59,8 +59,26 @@ pub mod genl {
     pub const CMD_SET_MAX_INODES: u8 = 21;
     /// `DSCAN`: blob = [`super::DscanReq`], reply blob = [`super::DscanReply`].
     pub const CMD_DSCAN: u8 = 22;
+    /// `WITHDRAW_FS`: blob = [`super::WithdrawFs`]; withdraw a single mounted
+    /// file system without expelling the node or stopping its NSDs (§15.5).
+    pub const CMD_WITHDRAW_FS: u8 = 23;
     /// The single attribute carrying a Wire-encoded body.
     pub const ATTR_BLOB: u16 = 1;
+}
+
+/// Request to withdraw a single mounted file system (`WITHDRAW_FS`, §15.5).
+#[derive(Wire, Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub struct WithdrawFs {
+    pub fs_id: [u8; 16],
+}
+
+/// Bit flags reported in [`MountMetrics::flags`].
+pub mod mount_flags {
+    /// Mount has withdrawn (`s->withdrawn`, §15.5).
+    pub const WITHDRAWN: u32 = 1 << 0;
+    /// Mount was expelled or stopped (`s->expelled`, §14.3).
+    pub const EXPELLED: u32 = 1 << 1;
 }
 
 /// Disk lease (§14.4): the node may issue I/O for `valid_ms` from now,
@@ -229,6 +247,8 @@ pub struct MountMetrics {
     pub free_blocks: u64,
     pub blocks: u64,
     pub block_size: u64,
+    /// Mount status flags ([`mount_flags`]).
+    pub flags: u32,
 }
 
 /// Reply to `METRICS`: node counters and every mount's.
@@ -248,6 +268,10 @@ pub struct Metrics {
     /// the last minute (`TokTimeoutReport`, §9.3): tesserad has the
     /// cluster declare them failed.
     pub unresponsive: Vec<u32>,
+    /// Per-file-system `(holder, fs_id)` pairs that missed a revoke deadline:
+    /// tesserad first asks the holder to withdraw that file system alone,
+    /// escalating to node expel only if withdraw fails (§9.3, §15.5).
+    pub unresponsive_fs: Vec<(u32, [u8; 16])>,
     /// Mounted file systems that hit `NoSpace` on a data pool since the
     /// last poll (§17.3): tesserad wakes the watermark policy runner.
     pub nospace_fs: Vec<Bytes>,

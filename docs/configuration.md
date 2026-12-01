@@ -121,6 +121,7 @@ Set with `tess cluster set`:
 | `peer_timeout_ms` | `--peer-timeout-ms` | 5000 | Kernel transport: a peer silent this long is treated as down and calls to it fail, so nobody waits on a frozen node. At least `2 × ping_ms` |
 | `auto_policy_secs` | `--auto-policy-secs` | 60 | Watermark check interval for automatic policy migration (§17.3); `0` turns automatic runs off |
 | `auto_nsd_start` | `--auto-nsd-start` | true | Automatically repair and restart NSDs marked `down` due to `node_fail` once their server rejoins (§6.4) |
+| `auto_remount` | `--auto-remount` | true | Automatically lazy-unmount and remount withdrawn or expelled mounts after rejoin (§14.3, §15.5) |
 | `auto_repack_secs` | `--auto-repack-secs` | 0 | Periodic full policy repack interval in seconds on the file system's coordinator (§17.3); `0` turns scheduled repacks off |
 | `file_heat_period_mins` | `--file-heat-period-mins` | 0 | `FILE_HEAT` tracking period in minutes (§17.4, feature level 9); `0` disables tracking |
 | `file_heat_loss_pct` | `--file-heat-loss-pct` | 10 | Percentage of `FILE_HEAT` an unaccessed file loses per tracking period (1 to 99) |

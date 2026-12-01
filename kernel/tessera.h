@@ -270,6 +270,8 @@ bool tess_local_io_enter(void);
 void tess_local_io_exit(void);
 /* The node was declared failed: fail every mount (§15.5). */
 void tess_expel(void);
+/* Withdraw a single mounted file system without expelling the node (§15.5). */
+int tess_withdraw_fs(const u8 fs_id[16]);
 
 /* net/call.c */
 void tess_call_put(struct tess_call *c);

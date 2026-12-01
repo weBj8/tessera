@@ -68,6 +68,7 @@ enum {
 	TESS_CMD_ISCAN,
 	TESS_CMD_SET_MAX_INODES,
 	TESS_CMD_DSCAN,
+	TESS_CMD_WITHDRAW_FS,
 };
 
 enum {
@@ -180,6 +181,20 @@ static int tess_expel_cmd(struct sk_buff *skb, struct genl_info *info)
 {
 	tess_expel();
 	return 0;
+}
+
+static int tess_withdraw_fs_cmd(struct sk_buff *skb, struct genl_info *info)
+{
+	struct nlattr *a = info->attrs[TESS_A_BLOB];
+	u8 fs_id[16];
+	int err;
+
+	if (!a)
+		return -EINVAL;
+	err = tess_withdraw_fs_parse(nla_data(a), nla_len(a), fs_id);
+	if (err)
+		return err;
+	return tess_withdraw_fs(fs_id);
 }
 
 /* Reply to `info` with blob `out` of `n` bytes (`n` < 0: an error). */
@@ -1523,6 +1538,8 @@ static int tess_metrics_cmd(struct sk_buff *skb, struct genl_info *info)
 			.barrier_xw = atomic64_read(&s->cnt.barrier_xw),
 			.prefetch_ios = atomic64_read(&s->cnt.prefetch_ios),
 			.prefetch_ranges = atomic64_read(&s->cnt.prefetch_ranges),
+			.flags = (READ_ONCE(s->withdrawn) ? 1U : 0U) |
+				 (READ_ONCE(s->expelled) ? 2U : 0U),
 		};
 
 		/*
@@ -1676,6 +1693,11 @@ static const struct genl_small_ops tess_ops[] = {
 	{
 		.cmd = TESS_CMD_DSCAN,
 		.doit = tess_dscan_cmd,
+		.flags = GENL_ADMIN_PERM,
+	},
+	{
+		.cmd = TESS_CMD_WITHDRAW_FS,
+		.doit = tess_withdraw_fs_cmd,
 		.flags = GENL_ADMIN_PERM,
 	},
 };

@@ -1095,6 +1095,7 @@ struct tess_counters {
   uint64_t barrier_xw;
   uint64_t prefetch_ios;
   uint64_t prefetch_ranges;
+  uint32_t flags;
 };
 
 /**
@@ -1250,6 +1251,14 @@ int32_t tess_lease_parse(const uint8_t *blob,
                          uint32_t *valid_ms,
                          uint32_t *lease_ms,
                          uint64_t *epoch);
+
+/**
+ * Decode a Wire-encoded [`tess_proto::ctl::WithdrawFs`] (`WITHDRAW_FS`).
+ *
+ * # Safety
+ * `blob` readable for `len` bytes; `fs_id_out` writable for 16 bytes.
+ */
+int32_t tess_withdraw_fs_parse(const uint8_t *blob, size_t len, uint8_t *fs_id_out);
 
 /**
  * Membership epoch of this node's view (0 before the first).

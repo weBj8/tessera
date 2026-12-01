@@ -75,6 +75,13 @@ pub enum Ev {
         up: Vec<u32>,
         down: Vec<u32>,
     },
+    /// Ask `node` to withdraw a single mounted file system `fs_id` before
+    /// escalating to full node expel (§9.3, §15.5).
+    RequestWithdrawFs {
+        node: u32,
+        fs_id: [u8; 16],
+        epoch: u64,
+    },
 }
 
 enum Reply {
@@ -641,6 +648,8 @@ fn failing_loop(
 ) {
     let client = crate::api::Client::new(socket).retry_for(Duration::from_secs(5));
     let mut expelled = std::collections::BTreeMap::new();
+    let mut withdraw_sent: std::collections::BTreeMap<(u32, [u8; 16], u64), Instant> =
+        std::collections::BTreeMap::new();
     let mut declared = false;
     let mut prev_hb: u64 = 0;
     let mut nospace_sent: std::collections::BTreeMap<Vec<u8>, Instant> =
@@ -687,8 +696,29 @@ fn failing_loop(
             }
             Err(_) => continue,
         };
-        if !m.unresponsive.is_empty() {
-            expel_unresponsive(&client, &m.unresponsive, m.epoch, &mut expelled);
+        if !m.unresponsive.is_empty() || !m.unresponsive_fs.is_empty() {
+            let (to_withdraw, to_expel) = escalate_unresponsive(
+                &m.unresponsive_fs,
+                &m.unresponsive,
+                m.epoch,
+                Instant::now(),
+                WITHDRAW_ESCALATE_GRACE,
+                &mut withdraw_sent,
+            );
+            for (node, fs_id) in to_withdraw {
+                eprintln!(
+                    "tesserad: revoke timeout on node {node} fs {}: requesting per-FS withdraw before expel",
+                    crate::config::hex(&fs_id)
+                );
+                let _ = tx.send(Ev::RequestWithdrawFs {
+                    node,
+                    fs_id,
+                    epoch: m.epoch,
+                });
+            }
+            if !to_expel.is_empty() {
+                expel_unresponsive(&client, &to_expel, m.epoch, &mut expelled);
+            }
         }
         for fs_bytes in &m.nospace_fs {
             let throttle = nospace_sent
@@ -1196,6 +1226,8 @@ pub fn run(o: Opts) -> io::Result<()> {
         std::thread::spawn(move || auto_policy_loop(w, sock));
         let (w, sock) = (watch.clone(), o.socket.clone());
         std::thread::spawn(move || auto_nsd_start_loop(w, sock));
+        let w = watch.clone();
+        std::thread::spawn(move || auto_remount_loop(w));
         if o.metrics_port != 0 {
             let addr = std::net::SocketAddr::from((o.metrics_addr, o.metrics_port));
             let access = o.metrics_access.clone();
@@ -1397,6 +1429,11 @@ impl Daemon {
                     }
                 }
             }
+            Ev::RequestWithdrawFs { node, fs_id, epoch } => {
+                if node != 0 && node != self.me() {
+                    self.send(node, PeerBody::WithdrawFs { fs_id, epoch });
+                }
+            }
         }
         self.drain()
     }
@@ -1462,6 +1499,23 @@ impl Daemon {
             PeerBody::KernelHealth { up, down } => {
                 self.kernel_reports
                     .insert(env.from, (Instant::now(), up, down));
+            }
+            PeerBody::WithdrawFs { fs_id, epoch } => {
+                let cur = self.cfg.as_ref().map_or(0, ClusterConfig::view_epoch);
+                if self.o.module && epoch == cur && cur != 0 {
+                    eprintln!(
+                        "tesserad: peer {} requested withdraw of fs {} at view_epoch {epoch}",
+                        env.from,
+                        crate::config::hex(&fs_id)
+                    );
+                    std::thread::spawn(move || {
+                        if let Err(e) =
+                            crate::genl::Module::open().and_then(|m| m.withdraw_fs(&fs_id))
+                        {
+                            eprintln!("tesserad: withdraw_fs {}: {e}", crate::config::hex(&fs_id));
+                        }
+                    });
+                }
             }
         }
         Ok(())
@@ -2238,6 +2292,156 @@ fn parse_cfg(b: &[u8]) -> io::Result<Option<ClusterConfig>> {
         .map_err(io::Error::other)
 }
 
+/// Grace period after sending a per-file-system withdraw request before
+/// escalating an unresponsive revoke holder to full node expel (§9.3, §15.5).
+const WITHDRAW_ESCALATE_GRACE: Duration = Duration::from_secs(15);
+
+/// Escalation ladder for revoke timeouts (§9.3, §15.5):
+/// 1. First sighting of `(holder, fs_id)` at `epoch` returns `(holder, fs_id)`
+///    in `to_withdraw` so the holder withdraws only that mount (keeping its
+///    other mounts and NSDs up).
+/// 2. If `(holder, fs_id)` is still unresponsive at the same `epoch` after
+///    `grace`, returns `holder` in `to_expel` to escalate to a full node kick.
+fn escalate_unresponsive(
+    unresponsive_fs: &[(u32, [u8; 16])],
+    fallback_nodes: &[u32],
+    epoch: u64,
+    now: Instant,
+    grace: Duration,
+    withdraw_sent: &mut BTreeMap<(u32, [u8; 16], u64), Instant>,
+) -> (Vec<(u32, [u8; 16])>, Vec<u32>) {
+    withdraw_sent.retain(|&(_, _, ep), _| ep >= epoch);
+    let mut to_withdraw = Vec::new();
+    let mut to_expel = Vec::new();
+    let mut covered = std::collections::BTreeSet::new();
+    for &(node, fs_id) in unresponsive_fs {
+        covered.insert(node);
+        let key = (node, fs_id, epoch);
+        match withdraw_sent.get(&key) {
+            None => {
+                withdraw_sent.insert(key, now);
+                to_withdraw.push((node, fs_id));
+            }
+            Some(&sent) if now.duration_since(sent) >= grace => {
+                if !to_expel.contains(&node) {
+                    to_expel.push(node);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    for &node in fallback_nodes {
+        if !covered.contains(&node) && !to_expel.contains(&node) {
+            to_expel.push(node);
+        }
+    }
+    (to_withdraw, to_expel)
+}
+
+/// Read all mounted `tessera` file systems from `/proc/mounts` as
+/// `(fs_name, mount_point, user_mount_opts)`.
+fn all_tessera_mounts() -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let Ok(text) = std::fs::read_to_string("/proc/mounts") else {
+        return out;
+    };
+    for line in text.lines() {
+        let mut w = line.split_whitespace();
+        let (Some(src), Some(dir), Some(ty), Some(opts)) = (w.next(), w.next(), w.next(), w.next())
+        else {
+            continue;
+        };
+        if ty != "tessera" {
+            continue;
+        }
+        let dir = dir.replace("\\040", " ");
+        let user_opts: Vec<&str> = opts
+            .split(',')
+            .filter(|o| o.starts_with("errors="))
+            .collect();
+        out.push((src.to_owned(), dir, user_opts.join(",")));
+    }
+    out
+}
+
+/// Self-healing remount loop (§14.3, §15.5): when `params.auto_remount` is
+/// enabled, automatically lazy-unmount and remount any Tessera mount that
+/// withdrew or was expelled once this node is back online in the cluster view.
+fn auto_remount_loop(w: Watch) {
+    let mut known: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut backoff: BTreeMap<String, Instant> = BTreeMap::new();
+    loop {
+        let (me, cfg) = {
+            let g = match w.0.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let g = match w.1.wait_timeout(g, Duration::from_secs(2)) {
+                Ok((g, _)) => g,
+                Err(p) => p.into_inner().0,
+            };
+            (g.me, g.cfg.clone())
+        };
+        for (fs, dir, opts) in all_tessera_mounts() {
+            known.insert(fs, (dir, opts));
+        }
+        let Some(cfg) = cfg else { continue };
+        if me == 0 || !cfg.params.auto_remount {
+            continue;
+        }
+        let online = cfg.nodes.iter().any(|n| n.id == me && !n.down);
+        if !online {
+            continue;
+        }
+        let Ok(m) = crate::genl::Module::open().and_then(|m| m.metrics()) else {
+            continue;
+        };
+        let target_flags =
+            tess_proto::ctl::mount_flags::WITHDRAWN | tess_proto::ctl::mount_flags::EXPELLED;
+        for mm in &m.mounts {
+            if mm.flags & target_flags == 0 {
+                continue;
+            }
+            let fs_name = String::from_utf8_lossy(&mm.fs_name.0).into_owned();
+            let Some((dir, opts)) = known.get(&fs_name).cloned() else {
+                continue;
+            };
+            if backoff
+                .get(&fs_name)
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+            {
+                continue;
+            }
+            backoff.insert(fs_name.clone(), Instant::now());
+            eprintln!(
+                "tesserad: auto-remount: lazy-unmounting and remounting {fs_name} at {dir} (flags={:#x})",
+                mm.flags
+            );
+            let _ = std::process::Command::new("umount")
+                .args(["-l", &dir])
+                .status();
+            let mut cmd = std::process::Command::new("mount");
+            cmd.args(["-t", "tessera"]);
+            if !opts.is_empty() {
+                cmd.args(["-o", &opts]);
+            }
+            cmd.args([&fs_name, &dir]);
+            match cmd.status() {
+                Ok(st) if st.success() => {
+                    eprintln!("tesserad: auto-remount: remounted {fs_name} at {dir}");
+                    backoff.remove(&fs_name);
+                }
+                Ok(st) => {
+                    eprintln!("tesserad: auto-remount: mount {fs_name} at {dir} exited {st}");
+                }
+                Err(e) => {
+                    eprintln!("tesserad: auto-remount: mount {fs_name} at {dir}: {e}");
+                }
+            }
+        }
+    }
+}
+
 /// Dual-signal failure detection (§14.3): once `victim`'s daemon has been
 /// silent for `failure_ms`, declare it failed only if at least one surviving
 /// member's kernel module also reports kernel pings to `victim` lost — or if
@@ -2374,5 +2578,42 @@ mod tests {
         one_down.insert(1, (now, vec![2], vec![3]));
         one_down.insert(2, (now, vec![1, 3], vec![]));
         assert!(should_declare_failed(3, &one_down, now, limit));
+    }
+
+    #[test]
+    fn withdraw_before_expel_escalation() {
+        let mut sent = BTreeMap::new();
+        let t0 = Instant::now();
+        let grace = Duration::from_secs(15);
+        let fs = [0xAAu8; 16];
+
+        // First sighting: request per-FS withdraw only, do NOT expel node 3.
+        let (w1, e1) = escalate_unresponsive(&[(3, fs)], &[3], 5, t0, grace, &mut sent);
+        assert_eq!(w1, vec![(3, fs)]);
+        assert!(e1.is_empty());
+
+        // Still within grace period (5 s later): neither re-send nor expel yet.
+        let (w2, e2) = escalate_unresponsive(
+            &[(3, fs)],
+            &[3],
+            5,
+            t0 + Duration::from_secs(5),
+            grace,
+            &mut sent,
+        );
+        assert!(w2.is_empty());
+        assert!(e2.is_empty());
+
+        // Past grace period (16 s later): escalate to full node expel!
+        let (w3, e3) = escalate_unresponsive(
+            &[(3, fs)],
+            &[3],
+            5,
+            t0 + Duration::from_secs(16),
+            grace,
+            &mut sent,
+        );
+        assert!(w3.is_empty());
+        assert_eq!(e3, vec![3]);
     }
 }

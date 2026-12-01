@@ -491,6 +491,10 @@ pub struct Params {
     /// once their server rejoins (§6.4).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub auto_nsd_start: bool,
+    /// Automatically lazy-unmount and remount withdrawn or expelled mounts
+    /// once the node rejoins (§14.3, §15.5).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub auto_remount: bool,
 }
 
 fn default_true() -> bool {
@@ -513,6 +517,7 @@ impl Default for Params {
             file_heat_period_mins: 0,
             file_heat_loss_pct: 10,
             auto_nsd_start: true,
+            auto_remount: true,
         }
     }
 }

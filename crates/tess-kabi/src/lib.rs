@@ -483,6 +483,30 @@ pub unsafe extern "C" fn tess_lease_parse(
     }
 }
 
+/// Decode a Wire-encoded [`tess_proto::ctl::WithdrawFs`] (`WITHDRAW_FS`).
+///
+/// # Safety
+/// `blob` readable for `len` bytes; `fs_id_out` writable for 16 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_withdraw_fs_parse(
+    blob: *const u8,
+    len: usize,
+    fs_id_out: *mut u8,
+) -> i32 {
+    if fs_id_out.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract.
+    match tess_proto::ctl::WithdrawFs::from_slice(unsafe { slice(blob, len) }) {
+        Ok(w) => {
+            // SAFETY: caller guarantees `fs_id_out` writable for 16 bytes.
+            unsafe { core::ptr::copy_nonoverlapping(w.fs_id.as_ptr(), fs_id_out, 16) };
+            0
+        }
+        Err(_) => TESS_EINVAL,
+    }
+}
+
 /// Membership epoch of this node's view (0 before the first).
 ///
 /// # Safety

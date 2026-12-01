@@ -254,10 +254,12 @@ pub struct Services {
     /// [`REVOKE_EXPEL_NS`], or that is not answered within
     /// [`REVOKE_BUSY_MAX_NS`], fails its acquire and reports the holder
     /// unresponsive.
-    revokes: BTreeMap<u64, (NodeId, u64, u64)>,
+    revokes: BTreeMap<u64, (NodeId, [u8; 16], u64, u64)>,
     /// Holders that did not answer a revoke within the deadline, and when
     /// (`TokTimeoutReport`): `tesserad` has the cluster expel them.
     unresponsive: BTreeMap<NodeId, u64>,
+    /// Per-file-system revoke timeouts: `(holder, fs_id) → reported_ns` (§9.3).
+    unresponsive_fs: BTreeMap<(NodeId, [u8; 16]), u64>,
     /// Time of the last tick.
     now_ns: u64,
     /// File systems whose withdraw the FSM acknowledged.
@@ -360,6 +362,7 @@ impl Services {
             recover_xw: BTreeMap::new(),
             revokes: BTreeMap::new(),
             unresponsive: BTreeMap::new(),
+            unresponsive_fs: BTreeMap::new(),
             now_ns: 0,
             withdrawn: alloc::collections::BTreeSet::new(),
             allocs: BTreeMap::new(),
@@ -398,6 +401,18 @@ impl Services {
             .collect()
     }
 
+    /// Per-file-system `(holder, fs_id)` pairs that missed a revoke deadline
+    /// lately (§9.3, §15.5): `tesserad` first asks the holder to withdraw
+    /// only that file system before escalating to full node expel.
+    pub fn unresponsive_fs(&self) -> Vec<(NodeId, [u8; 16])> {
+        let now = self.now_ns;
+        self.unresponsive_fs
+            .iter()
+            .filter(|(_, t)| now.saturating_sub(**t) < UNRESPONSIVE_KEEP_NS)
+            .map(|(k, _)| *k)
+            .collect()
+    }
+
     /// Revokes past their deadline: the holder did not answer. The acquire
     /// fails (its caller retries) and the holder is reported.
     fn expire_revokes(&mut self) {
@@ -405,22 +420,25 @@ impl Services {
         // checkpoint wait on disks, a flush behind gigabytes of writes in
         // the disk's cache (release13) or retries for up to 30 s.
         let now = self.now_ns;
-        let late: Vec<(u64, NodeId)> = self
+        let late: Vec<(u64, NodeId, [u8; 16])> = self
             .revokes
             .iter()
-            .filter(|(_, (_, sent, heard))| {
+            .filter(|(_, (_, _, sent, heard))| {
                 now.saturating_sub(*heard) >= REVOKE_EXPEL_NS
                     || now.saturating_sub(*sent) >= REVOKE_BUSY_MAX_NS
             })
-            .map(|(x, (n, _, _))| (*x, *n))
+            .map(|(x, (n, fs, _, _))| (*x, *n, *fs))
             .collect();
-        for (xid, holder) in late {
+        for (xid, holder, fs_id) in late {
             self.revokes.remove(&xid);
             self.node.cancel(xid);
             self.unresponsive.insert(holder, now);
+            self.unresponsive_fs.insert((holder, fs_id), now);
             self.on_reply(xid, TessErr::Shutdown, &[], Vec::new());
         }
         self.unresponsive
+            .retain(|_, t| now.saturating_sub(*t) < UNRESPONSIVE_KEEP_NS);
+        self.unresponsive_fs
             .retain(|_, t| now.saturating_sub(*t) < UNRESPONSIVE_KEEP_NS);
     }
 
@@ -1173,6 +1191,7 @@ impl Services {
                 // Its missed revoke deadline is answered: it was declared
                 // failed (a rejoined incarnation is not reported again).
                 self.unresponsive.remove(&n);
+                self.unresponsive_fs.retain(|(h, _), _| *h != n);
                 let rebooted = after.iter().any(|(a, _)| *a == n);
                 self.fail_node(n, rebooted);
                 // A table being rebuilt waits for its report no longer:
@@ -1695,7 +1714,7 @@ impl Services {
             // silent (only the holder it was sent to counts).
             (Body::TokRevokeBusy(b), _) => {
                 let now = self.now_ns;
-                if let Some((holder, _, heard)) = self.revokes.get_mut(&b.xid)
+                if let Some((holder, _, _, heard)) = self.revokes.get_mut(&b.xid)
                     && *holder == r.from
                 {
                     *heard = now;
@@ -2177,7 +2196,7 @@ impl Services {
                             Ok(xid) => {
                                 if op == Op::TokRevoke {
                                     let now = self.now_ns;
-                                    self.revokes.insert(xid, (rpc.dst, now, now));
+                                    self.revokes.insert(xid, (rpc.dst, fs_id, now, now));
                                 }
                             }
                             // A call that cannot be sent fails immediately.
