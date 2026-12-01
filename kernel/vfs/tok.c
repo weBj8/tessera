@@ -1307,10 +1307,18 @@ static u32 begin_revoke_meta(struct tess_sb *s, const struct tess_revoke_req *q)
 	/*
 	 * Wait for the key's bucket state (pins / fresh / hold / active
 	 * revoke) under `s->tok_lock[b]` ONLY — without taking `s->meta_rwsem`
-	 * on every retry. Once `tess_tok_begin_revoke_key` sets `revoking`
-	 * atomically in bucket `b`, no new pin can succeed; we then take
-	 * `s->meta_rwsem` write ONCE to drain shared `&Fs` readers and mirror
-	 * the revoking state into `Fs::locks`.
+	 * on every retry. Once ready, take `s->meta_rwsem` write ONCE to
+	 * serialize against concurrent metadata grants (`tok_fetch`) and drain
+	 * shared `&Fs` readers:
+	 *  - If the key was absent (`TESS_MODE_NL`) outside `s->meta_rwsem`,
+	 *    no `revoking` flag was set in bucket `b`, so re-run
+	 *    `tess_tok_begin_revoke_key` under `s->meta_rwsem` write in case a
+	 *    concurrent `tok_fetch` installed a grant while we waited.
+	 *  - If the key was held (`RO`/`XW`), `revoking` is already set in
+	 *    bucket `b`, but a concurrent `tok_fetch` holding `s->meta_rwsem`
+	 *    could have upgraded `RO -> XW` right before we took `s->meta_rwsem`:
+	 *    re-read the live mode under `s->meta_rwsem` write so an `XW`
+	 *    upgrade is never misclassified as `RO` and skipped from commit.
 	 */
 	for (;;) {
 		bool force = time_after(jiffies, start +
@@ -1319,30 +1327,45 @@ static u32 begin_revoke_meta(struct tess_sb *s, const struct tess_revoke_req *q)
 
 		r = tess_tok_begin_revoke_key(s, key_type, ino, force,
 					      tess_now_ms(), &ev);
-		if (r >= 0)
-			break;
-		if (!reported && time_after(jiffies, start + 20 * HZ)) {
-			pr_warn("tessera: revoke of key %u/%llu waits 20 s for its users\n",
-				key_type, ino);
-			tess_lock(s);
-			tess_tok_all_lock(s);
-			tess_fs_tok_dump(s->fs);
-			tess_tok_all_unlock(s);
-			tess_pins_report(s, key_type, ino);
-			tess_unlock(s);
-			reported = true;
+		if (r < 0) {
+			if (!reported && time_after(jiffies, start + 20 * HZ)) {
+				pr_warn("tessera: revoke of key %u/%llu waits 20 s for its users\n",
+					key_type, ino);
+				tess_lock(s);
+				tess_tok_all_lock(s);
+				tess_fs_tok_dump(s->fs);
+				tess_tok_all_unlock(s);
+				tess_pins_report(s, key_type, ino);
+				tess_unlock(s);
+				reported = true;
+			}
+			tok_wait_b(s, b, ev);
+			continue;
 		}
-		tok_wait_b(s, b, ev);
+		if (reported) {
+			tess_lock(s);
+		} else {
+			snprintf(why, sizeof(why), "revoke of key %u/%llu",
+				 key_type, ino);
+			tess_lock_reporting(s, why, start + 20 * HZ);
+		}
+		if (r == TESS_MODE_NL) {
+			r = tess_tok_begin_revoke_key(s, key_type, ino, force,
+						      tess_now_ms(), &ev);
+			if (r < 0) {
+				tess_unlock(s);
+				tok_wait_b(s, b, ev);
+				continue;
+			}
+		} else {
+			u32 live = tess_tok_mode_key(s, key_type, ino);
+
+			if (live > (u32)r)
+				r = (int)live;
+		}
+		tess_fs_meta_tok_revoking(s->fs, key_type, ino);
+		return (u32)r;
 	}
-	if (reported) {
-		tess_lock(s);
-	} else {
-		snprintf(why, sizeof(why), "revoke of key %u/%llu",
-			 key_type, ino);
-		tess_lock_reporting(s, why, start + 20 * HZ);
-	}
-	tess_fs_meta_tok_revoking(s->fs, key_type, ino);
-	return r;
 }
 
 void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
@@ -1445,8 +1468,35 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 		if (q->key_type == TESS_KEY_INOOBJ && keep == TESS_MODE_NL &&
 		    held != TESS_MODE_NL)
 			tess_obj_gone_ino(s, q->key_ino);
-		tess_fs_meta_tok_end_revoke(s->fs, q->key_type, q->key_ino,
-					    keep);
+		{
+			int er = tess_fs_meta_tok_end_revoke(s->fs, q->key_type,
+							     q->key_ino, keep);
+			if (er && !READ_ONCE(s->expelled) &&
+			    !READ_ONCE(s->withdrawn)) {
+				pr_err("tessera: meta_tok_end_revoke key %u/%llu held=%u keep=%u failed (%d); forcing sync+checkpoint\n",
+				       q->key_type, q->key_ino, held, keep, er);
+				while (READ_ONCE(s->committing) &&
+				       s->commit_starter != current &&
+				       !READ_ONCE(s->expelled)) {
+					tess_unlock(s);
+					wait_event(s->jnl_wq,
+						   !READ_ONCE(s->committing) ||
+						   READ_ONCE(s->expelled));
+					tess_lock(s);
+				}
+				if (!READ_ONCE(s->expelled)) {
+					TESS_RUN(s, tess_fs_sync(s->fs));
+					TESS_RUN(s, tess_fs_checkpoint(s->fs));
+					er = tess_fs_meta_tok_end_revoke(
+						s->fs, q->key_type, q->key_ino,
+						keep);
+					if (er)
+						pr_err("tessera: meta_tok_end_revoke key %u/%llu retry failed: %d\n",
+						       q->key_type, q->key_ino,
+						       er);
+				}
+			}
+		}
 		tess_tok_end_revoke_key(s, q->key_type, q->key_ino, keep,
 					!atomic_read(&s->tok_inflight),
 					q->ticket, seq);
