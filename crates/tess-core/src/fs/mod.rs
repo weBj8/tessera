@@ -803,6 +803,46 @@ impl<L: LockBackend> Ctx<'_, L> {
             .ok_or(FsError::Corrupt)
     }
 
+    /// Mutable borrow of `ino`'s live record without triggering snapshot
+    /// record CoW (for transparent physical block relocation off a victim
+    /// disk, §18.3).
+    pub(crate) fn rec_mut_nocow(&mut self, ino: u64) -> Result<&mut [u8], FsError> {
+        if self.view.is_some() {
+            return Err(FsError::Perm);
+        }
+        let (loc, off) = self.inode_loc(ino)?;
+        self.lock(self.rec_key(ino), Mode::Xw, loc)?;
+        let (isz, sub) = (self.geo.inode_size, self.geo.sub_size() as usize);
+        self.write(loc, sub, BlockType::Inode)?
+            .get_mut(off..off + isz)
+            .ok_or(FsError::Corrupt)
+    }
+
+    /// Update `ino`'s live fixed header without snapshot record CoW (§18.3).
+    pub(crate) fn put_inode_nocow(&mut self, ino: u64, d: &DiskInode) -> Result<(), FsError> {
+        let rec = self.rec_mut_nocow(ino)?;
+        inode::write_record(rec, ino, d)?;
+        Ok(())
+    }
+
+    /// Update tail pointer `i` of `ino`'s live record without snapshot record CoW (§18.3).
+    pub(crate) fn set_tail_ptr_nocow(
+        &mut self,
+        ino: u64,
+        xattr_len: u16,
+        i: usize,
+        p: &BlockPtr,
+    ) -> Result<(), FsError> {
+        if ino == sysino::INODE_FILE {
+            self.ifile_changed = true;
+            self.cache.ifile_clear();
+        }
+        let rec = self.rec_mut_nocow(ino)?;
+        inode::set_tail_ptr(rec, xattr_len, i, p)?;
+        inode::reseal_record(rec)?;
+        Ok(())
+    }
+
     /// The inode `ino`; `Stale` if it is not allocated.
     pub fn inode(&mut self, ino: u64) -> Result<DiskInode, FsError> {
         let rec = self.rec(ino)?;

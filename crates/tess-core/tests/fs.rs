@@ -8179,3 +8179,260 @@ fn dirop_dedup_recovers_after_metanode_crash_for_create_and_unlink() {
     assert!(rep.clean(), "{:?}", rep.problems);
     drive(&mut fs0, &mut d, |x| x.unmount(now())).unwrap();
 }
+
+/// H5: Online removal of a `dataAndMetadata` disk while 8 snapshots exist
+/// (§18.3), including overwritten files, shared indirect blocks, external
+/// xattrs, snapshot-only deleted files, dead lists, and a crash between
+/// `move_alloc` and `move_switch` mid-emptying. After wiping the removed disk
+/// to garbage, all 8 snapshots and the live view read byte-for-byte identically
+/// and read-only `fsck` is clean both before and after deleting all snapshots.
+#[test]
+fn remove_metadata_disk_with_eight_snapshots_and_crash_mid_move() {
+    use tess_core::fs::MoveSel;
+    use tess_format::desc::DiskStatus;
+
+    let mut d = Disks::new(&[64 * MB, 64 * MB, 64 * MB]);
+    let id = d.mkfs_meta(1, &[], 0, 2, 2);
+    let mut fs = d.mount(id, 0);
+    let bs = fs.block_size() as usize;
+
+    let sub = create(&mut fs, &mut d, ROOT, "sub", mode::S_IFDIR | 0o755).unwrap();
+    let keep = create(&mut fs, &mut d, ROOT, "keep", mode::S_IFREG | 0o644).unwrap();
+    let ovw = create(&mut fs, &mut d, ROOT, "ovw", mode::S_IFREG | 0o644).unwrap();
+    let gone = create(&mut fs, &mut d, sub, "gone", mode::S_IFREG | 0o644).unwrap();
+    let deep = create(&mut fs, &mut d, sub, "deep", mode::S_IFREG | 0o644).unwrap();
+    let xfile = create(&mut fs, &mut d, ROOT, "xfile", mode::S_IFREG | 0o644).unwrap();
+    let sym = drive(&mut fs, &mut d, |x| {
+        x.symlink(ROOT, b"sym", &[b'z'; 3000], NewLink::default(), now())
+    })
+    .unwrap()
+    .ino;
+
+    let keep_bytes: Vec<u8> = (0..4 * bs)
+        .map(|i| ((i / bs) as u8).wrapping_add(0x10))
+        .collect();
+    write_file(&mut fs, &mut d, keep, &keep_bytes);
+    write_file(&mut fs, &mut d, ovw, &vec![0x20u8; 4 * bs]);
+    write_file(&mut fs, &mut d, gone, &vec![0x30u8; 3 * bs]);
+    // 20 blocks forces an indirect block on `deep` (tail fits at most 16 ptrs).
+    write_file(&mut fs, &mut d, deep, &vec![0x40u8; 20 * bs]);
+    // External xattr block (> inline xattr capacity).
+    let xval_init = vec![0x5au8; 2048];
+    drive(&mut fs, &mut d, |x| {
+        x.setxattr(xfile, b"user.big", Some(&xval_init), 0, now())
+    })
+    .unwrap();
+
+    // Take 8 snapshots with mutations, overwrites, indirect-block COW,
+    // external xattr changes, and deleting `gone` mid-way so it becomes
+    // snapshot-only in snapshots 0..3.
+    let mut expected_ovw: Vec<Vec<u8>> = Vec::new();
+    let mut expected_deep0: Vec<Vec<u8>> = Vec::new();
+    let mut expected_gone: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut expected_xval: Vec<Vec<u8>> = Vec::new();
+
+    for i in 0..8u8 {
+        write_block(&mut fs, &mut d, ovw, 0, &vec![0x80 + i; bs]);
+        if i % 2 == 1 {
+            write_block(&mut fs, &mut d, ovw, 2, &vec![0x90 + i; bs]);
+        }
+        write_block(&mut fs, &mut d, deep, 18, &vec![0xa0 + i; bs]);
+        if i == 2 {
+            write_block(&mut fs, &mut d, gone, 1, &vec![0xb2; bs]);
+        }
+        if i == 4 {
+            drive(&mut fs, &mut d, |x| x.unlink(sub, b"gone", false, now())).unwrap();
+            drive(&mut fs, &mut d, |x| x.free_inode(gone)).unwrap();
+        }
+        if i == 5 {
+            let xv = vec![0x6b; 2048];
+            drive(&mut fs, &mut d, |x| {
+                x.setxattr(xfile, b"user.big", Some(&xv), 0, now())
+            })
+            .unwrap();
+        }
+        let sname = format!("s{i}");
+        drive(&mut fs, &mut d, |x| {
+            x.snapshot_create(sname.as_bytes(), now())
+        })
+        .unwrap();
+
+        expected_ovw.push(read_file(&mut fs, &mut d, ovw));
+        expected_deep0.push(read_blocks(&mut fs, &mut d, deep, 20));
+        expected_gone.push(if i < 4 {
+            Some(read_file(&mut fs, &mut d, gone))
+        } else {
+            None
+        });
+        expected_xval.push(drive(&mut fs, &mut d, |x| x.getxattr(xfile, b"user.big")).unwrap());
+    }
+
+    // Mutate live view after the 8th snapshot too.
+    write_block(&mut fs, &mut d, ovw, 0, &vec![0xee; bs]);
+    write_block(&mut fs, &mut d, deep, 18, &vec![0xef; bs]);
+    let live_ovw = read_file(&mut fs, &mut d, ovw);
+    let live_deep = read_blocks(&mut fs, &mut d, deep, 20);
+    sync(&mut fs, &mut d);
+
+    let victim = 1u32;
+    drive(&mut fs, &mut d, |x| {
+        x.set_disk_status(victim, DiskStatus::Emptying)
+    })
+    .unwrap();
+    assert!(!fs.desc_disks().contains(&victim));
+
+    // Pass 1: move all metadata (live + snapshot shadows + indirects + xattrs + dead lists).
+    let mut from = Some(0u64);
+    while let Some(f) = from {
+        let (_, next) = drive(&mut fs, &mut d, |x| {
+            x.move_meta_off(victim, f, u64::MAX, 32)
+        })
+        .unwrap();
+        from = next;
+    }
+
+    // Simulate a crash mid-data-relocation: commit move_alloc on `ovw` and crash before move_switch!
+    let (mid_items, _) = drive(&mut fs, &mut d, |x| {
+        x.move_alloc(ovw, 0, 16, MoveSel::OffDisk(victim))
+    })
+    .unwrap();
+    assert!(!mid_items.is_empty(), "expected ovw blocks on victim disk");
+    sync(&mut fs, &mut d);
+    drop(fs);
+
+    // Remount replays journal + resolves MoveIntent records, then finishes emptying data.
+    let mut fs = d.mount(id, 0);
+    let mut cur = Some(0u64);
+    while let Some(from_ino) = cur {
+        let (inos, next_ino) = drive(&mut fs, &mut d, |x| {
+            x.empty_disk_inodes_window(from_ino, u64::MAX, 64)
+        })
+        .unwrap();
+        for ino in inos {
+            let mut fblk = Some(0u64);
+            while let Some(fb) = fblk {
+                let (mv, nblk) = drive(&mut fs, &mut d, |x| {
+                    x.move_alloc(ino, fb, 16, MoveSel::OffDisk(victim))
+                })
+                .unwrap();
+                for m in &mv {
+                    let data = d.read(m.from, bs);
+                    d.exec(IoReq::Write {
+                        loc: m.to,
+                        data,
+                        alt: tess_core::fs::cache::Alts::NONE,
+                    });
+                }
+                if !mv.is_empty() {
+                    drive(&mut fs, &mut d, |x| {
+                        x.move_switch(ino, MoveSel::OffDisk(victim), &mv)
+                    })
+                    .unwrap();
+                }
+                fblk = nblk;
+            }
+        }
+        cur = next_ino;
+    }
+
+    // One more metadata pass in case journal replay touched any metadata on victim.
+    let mut from = Some(0u64);
+    while let Some(f) = from {
+        let (_, next) = drive(&mut fs, &mut d, |x| {
+            x.move_meta_off(victim, f, u64::MAX, 32)
+        })
+        .unwrap();
+        from = next;
+    }
+    sync(&mut fs, &mut d);
+
+    let left = drive(&mut fs, &mut d, |x| x.disk_used(victim)).unwrap();
+    assert_eq!(left, 0, "victim disk still has {left} blocks in use");
+    drive(&mut fs, &mut d, |x| {
+        x.set_disk_status(victim, DiskStatus::Removed)
+    })
+    .unwrap();
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    drop(fs);
+
+    // Wipe the removed disk completely to garbage and remount!
+    d.data[victim as usize - 1].fill(0xa5);
+    let mut fs = d.mount(id, 0);
+
+    // Verify read-only fsck is clean.
+    let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "after removing disk 1: {:?}", rep.problems);
+
+    // Verify live view.
+    assert_eq!(read_file(&mut fs, &mut d, keep), keep_bytes);
+    assert_eq!(read_file(&mut fs, &mut d, ovw), live_ovw);
+    assert_eq!(read_blocks(&mut fs, &mut d, deep, 20), live_deep);
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.readlink(sym)).unwrap(),
+        vec![b'z'; 3000]
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.getxattr(xfile, b"user.big")).unwrap(),
+        vec![0x6b; 2048]
+    );
+
+    // Verify EVERY single one of the 8 snapshots byte-for-byte!
+    for i in 0..8usize {
+        let sid = fs.snapshot_id(format!("s{i}").as_bytes()).unwrap();
+        fs.set_view(Some(sid));
+        assert_eq!(read_file(&mut fs, &mut d, keep), keep_bytes, "s{i} keep");
+        assert_eq!(read_file(&mut fs, &mut d, ovw), expected_ovw[i], "s{i} ovw");
+        assert_eq!(
+            read_blocks(&mut fs, &mut d, deep, 20),
+            expected_deep0[i],
+            "s{i} deep"
+        );
+        if let Some(ref gdata) = expected_gone[i] {
+            let g_ino = drive(&mut fs, &mut d, |x| x.lookup(sub, b"gone"))
+                .unwrap()
+                .expect("gone in snap")
+                .ino;
+            assert_eq!(g_ino, gone);
+            assert_eq!(read_file(&mut fs, &mut d, gone), *gdata, "s{i} gone");
+        } else {
+            assert!(
+                drive(&mut fs, &mut d, |x| x.lookup(sub, b"gone"))
+                    .unwrap()
+                    .is_none(),
+                "s{i} gone deleted"
+            );
+        }
+        assert_eq!(
+            drive(&mut fs, &mut d, |x| x.getxattr(xfile, b"user.big")).unwrap(),
+            expected_xval[i],
+            "s{i} xattr"
+        );
+        assert_eq!(
+            drive(&mut fs, &mut d, |x| x.readlink(sym)).unwrap(),
+            vec![b'z'; 3000],
+            "s{i} sym"
+        );
+        fs.set_view(None);
+    }
+
+    // Delete all 8 snapshots in mixed order and confirm fsck remains 100% clean
+    // (proving dead lists were accurately patched!).
+    for i in [3, 0, 7, 1, 5, 2, 6, 4] {
+        let sname = format!("s{i}");
+        while !drive(&mut fs, &mut d, |x| {
+            x.snapshot_delete_step(sname.as_bytes())
+        })
+        .unwrap()
+        {}
+    }
+    sync(&mut fs, &mut d);
+    let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(
+        rep.clean(),
+        "after deleting all 8 snapshots: {:?}",
+        rep.problems
+    );
+    assert_eq!(read_file(&mut fs, &mut d, ovw), live_ovw);
+    assert_eq!(read_blocks(&mut fs, &mut d, deep, 20), live_deep);
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+}

@@ -4113,7 +4113,7 @@ static bool move_follows(const struct tess_migrate *a,
  * one I/O; the batch's reads go at once (from where each item says: a
  * repair reads another copy of the block), then its writes.
  */
-static int move_copy(struct tess_sb *s, struct inode *inode,
+static int move_copy(struct tess_sb *s, u64 ino,
 		     const struct tess_migrate *v, u32 n, u8 *buf,
 		     size_t *copied, u64 *start_ns)
 {
@@ -4135,7 +4135,7 @@ static int move_copy(struct tess_sb *s, struct inode *inode,
 		/* No good copy left (a lost disk removed): a hole. */
 		if (v[i].how == TESS_MOVE_LOST) {
 			pr_warn("tessera: inode %llu block %llu: no good copy left, lost (now a hole)\n",
-				(u64)inode->i_ino, v[i].logical);
+				ino, v[i].logical);
 			continue;
 		}
 		if (r && r->buf + r->len == buf + i * bs &&
@@ -4313,7 +4313,7 @@ int tess_move(struct inode *inode, u32 kind, u32 arg, u64 *moved)
 			}
 		}
 		if (!err && n) {
-			err = move_copy(s, inode, v, n, buf, &copied,
+			err = move_copy(s, inode->i_ino, v, n, buf, &copied,
 					&start_ns);
 			if (!err) {
 				err = tess_meta_begin(s, TESS_MODE_XW);
@@ -4358,6 +4358,75 @@ int tess_move(struct inode *inode, u32 kind, u32 arg, u64 *moved)
 done:
 	if (!err)
 		err = tess_refresh(inode);
+free:
+	kvfree(buf);
+	kfree(v);
+	return err;
+}
+
+/*
+ * Relocate snapshot-only (or non-regular live with regular snapshot versions)
+ * data blocks of `ino` off disk `victim` during `TESS_JOB_EMPTY_DISK` (§18.3).
+ */
+static int tess_move_snap_ino(struct tess_sb *s, u64 ino, u32 victim,
+			      u64 *moved)
+{
+	struct tess_migrate *v;
+	u64 bs = s->block_size, first = 0, next;
+	void *buf;
+	bool more = true;
+	u32 n;
+	int err = 0;
+
+	v = kcalloc(TESS_MIGRATE_BATCH, sizeof(*v), GFP_KERNEL);
+	buf = kvmalloc(TESS_MIGRATE_BATCH * bs, GFP_KERNEL);
+	if (!v || !buf) {
+		err = -ENOMEM;
+		goto free;
+	}
+	while (!err && more) {
+		size_t copied = 0;
+		u64 start_ns = 0;
+
+		if (fatal_signal_pending(current)) {
+			err = -EINTR;
+			break;
+		}
+		n = 0;
+		next = first;
+		err = tess_meta_begin(s, TESS_MODE_XW);
+		if (!err) {
+			err = TESS_RUN(s, tess_fs_move_alloc(s->fs, ino, first,
+							     TESS_JOB_EMPTY_DISK,
+							     victim, v,
+							     TESS_MIGRATE_BATCH,
+							     &n, &next, &more));
+			tess_meta_end(s);
+		}
+		if (!err && n) {
+			err = move_copy(s, ino, v, n, buf, &copied, &start_ns);
+			if (!err) {
+				err = tess_meta_begin(s, TESS_MODE_XW);
+				if (!err) {
+					err = TESS_RUN(s, tess_fs_move_switch(
+							      s->fs, ino,
+							      TESS_JOB_EMPTY_DISK,
+							      victim, v, n));
+					tess_meta_end(s);
+				}
+			} else if (!tess_meta_begin(s, TESS_MODE_XW)) {
+				TESS_RUN(s, tess_fs_move_abort(s->fs, ino,
+							       v, n));
+				tess_meta_end(s);
+			}
+			if (!err)
+				*moved += n;
+		}
+		if (!err && copied)
+			err = tess_job_throttle(copied, start_ns);
+		first = next;
+		cond_resched();
+	}
 free:
 	kvfree(buf);
 	kfree(v);
@@ -4592,6 +4661,12 @@ int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 					q->arg & ~TESS_REPAIR_ALL, from,
 					q->to_ino, v, TESS_JOB_BATCH, &n,
 					&next));
+		else if (q->kind == TESS_JOB_EMPTY_DISK)
+			err = TESS_RUN(s, tess_fs_empty_inodes_from(s->fs, from,
+								    q->to_ino,
+								    v,
+								    TESS_JOB_BATCH,
+								    &n, &next));
 		else
 			err = TESS_RUN(s, tess_fs_inodes_from(s->fs, from,
 							      q->to_ino, v,
@@ -4612,12 +4687,23 @@ int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 			err = TESS_RUN(s, tess_fs_getattr(s->fs, v[i], &a));
 			tess_meta_end(s);
 			if (err == -ESTALE || err == -ENOENT) {
-				err = 0;	/* freed meanwhile */
+				err = 0;
+				if (q->kind == TESS_JOB_EMPTY_DISK) {
+					(*inodes)++;
+					err = tess_move_snap_ino(s, v[i],
+								 q->arg, moved);
+				}
 				continue;
 			}
 			if (err)
 				break;
 			(*inodes)++;
+			if (!S_ISREG(a.mode) && q->kind == TESS_JOB_EMPTY_DISK) {
+				err = tess_move_snap_ino(s, v[i], q->arg,
+							 moved);
+				if (err)
+					break;
+			}
 			if (S_ISDIR(a.mode) && q->kind == TESS_JOB_RESTRIPE &&
 			    a.blocks > 0) {
 				u8 did = 0;

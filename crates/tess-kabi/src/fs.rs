@@ -3321,6 +3321,45 @@ pub unsafe extern "C" fn tess_fs_move_abort(
     result(f.fs().and_then(|x| x.move_abort(ino, &v)), |_| ())
 }
 
+/// Allocated user inodes plus snapshot-only user inodes in `from..to`, at
+/// most `max`, into `out` (for `TESS_JOB_EMPTY_DISK`, §18.3).
+///
+/// # Safety
+/// `f` must be live; `out` writable for `max` entries; `n`, `next` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_empty_inodes_from(
+    f: *mut tess_fs,
+    from: u64,
+    to: u64,
+    out: *mut u64,
+    max: u32,
+    n: *mut u32,
+    next: *mut u64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    if max > 0 && out.is_null() {
+        return TESS_EINVAL;
+    }
+    result(
+        f.fs()
+            .and_then(|x| x.empty_disk_inodes_window(from, to, max as usize)),
+        |(v, nx)| {
+            for (i, ino) in v.iter().enumerate() {
+                // SAFETY: `v.len() <= max` and `out` is writable for `max`.
+                unsafe { out.add(i).write(*ino) };
+            }
+            // SAFETY: caller contract.
+            unsafe {
+                put(n, v.len() as u32);
+                put(next, nx.unwrap_or(u64::MAX));
+            }
+        },
+    )
+}
+
 /// Allocated user inodes in `from..to`, at most `max`, into `out`
 /// (windowed to at most 16 inode regions per call). `*next` is where the
 /// next call starts, `u64::MAX` when `to` or the end of the map is reached.

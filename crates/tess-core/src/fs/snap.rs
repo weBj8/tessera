@@ -409,6 +409,73 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
         Ok(self.shadow_get(slot, ino)?.is_some())
     }
 
+    /// Every snapshot `(slot, DiskInode)` holding a non-free shadow record for
+    /// `ino` (oldest first, §18.3).
+    pub(crate) fn shadow_slots_for(&mut self, ino: u64) -> Result<Vec<(u16, DiskInode)>, FsError> {
+        if !snapped(ino) || self.geo.snaps.is_empty() {
+            return Ok(Vec::new());
+        }
+        let slots: Vec<u16> = self.geo.snaps.iter().map(|s| s.slot).collect();
+        let mut out = Vec::new();
+        for slot in slots {
+            if let Some(rec) = self.shadow_get(slot, ino)?
+                && let Some(d) = rec_inode(rec, ino)?
+                && !d.is_free()
+                && d.mode & mode::S_IFMT != 0
+            {
+                out.push((slot, d));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Read tail pointer `i` from `ino`'s shadow record in `slot` (§18.3).
+    pub(crate) fn shadow_tail_ptr(
+        &mut self,
+        slot: u16,
+        ino: u64,
+        xattr_len: u16,
+        i: usize,
+    ) -> Result<BlockPtr, FsError> {
+        let rec = self.shadow_get(slot, ino)?.ok_or(FsError::Corrupt)?;
+        Ok(inode::tail_ptr(rec, xattr_len, i)?)
+    }
+
+    /// Update the fixed header of `ino`'s shadow record in `slot` in place (§18.3).
+    pub(crate) fn shadow_put_inode(
+        &mut self,
+        slot: u16,
+        ino: u64,
+        d: &DiskInode,
+    ) -> Result<(), FsError> {
+        let (loc, off) = self.shadow_loc(slot, ino, false)?.ok_or(FsError::Corrupt)?;
+        self.lock(Some(shadow_key(slot)), Mode::Xw, loc)?;
+        let (isz, sub) = (self.geo.inode_size, self.geo.sub_size() as usize);
+        let u = self.write(loc, sub, BlockType::Inode)?;
+        let dst = u.get_mut(off..off + isz).ok_or(FsError::Corrupt)?;
+        inode::write_record(dst, ino, d)?;
+        Ok(())
+    }
+
+    /// Update tail pointer `i` of `ino`'s shadow record in `slot` in place (§18.3).
+    pub(crate) fn shadow_set_tail_ptr(
+        &mut self,
+        slot: u16,
+        ino: u64,
+        xattr_len: u16,
+        i: usize,
+        p: &BlockPtr,
+    ) -> Result<(), FsError> {
+        let (loc, off) = self.shadow_loc(slot, ino, false)?.ok_or(FsError::Corrupt)?;
+        self.lock(Some(shadow_key(slot)), Mode::Xw, loc)?;
+        let (isz, sub) = (self.geo.inode_size, self.geo.sub_size() as usize);
+        let u = self.write(loc, sub, BlockType::Inode)?;
+        let dst = u.get_mut(off..off + isz).ok_or(FsError::Corrupt)?;
+        inode::set_tail_ptr(dst, xattr_len, i, p)?;
+        inode::reseal_record(dst)?;
+        Ok(())
+    }
+
     fn shadow_put(&mut self, slot: u16, ino: u64, rec: &[u8]) -> Result<(), FsError> {
         let (loc, off) = self.shadow_loc(slot, ino, true)?.ok_or(FsError::Corrupt)?;
         self.lock(Some(shadow_key(slot)), Mode::Xw, loc)?;
@@ -641,6 +708,143 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
         // Mapping the entry may have changed the shadow inode (levels,
         // nsub): the count is written after it.
         self.set_dead_len(slot, n + 1)
+    }
+
+    /// Overwrite dead list entry `i` of slot `slot` in place (§18.3).
+    fn dead_set(
+        &mut self,
+        slot: u16,
+        i: u64,
+        a: DiskAddr,
+        nsub: u16,
+        birth: u64,
+        space: u32,
+    ) -> Result<(), FsError> {
+        let s = self.geo.subs_per_block();
+        let tag = if u32::from(nsub) >= s {
+            0u32
+        } else {
+            u32::from(nsub)
+        };
+        let space_word = (tag << 20) | (space & 0x000F_FFFF);
+        let mut e = [0u8; DEAD_ENT];
+        e[0..4].copy_from_slice(&a.disk.to_le_bytes());
+        e[4..8].copy_from_slice(&space_word.to_le_bytes());
+        e[8..16].copy_from_slice(&a.sub.to_le_bytes());
+        e[16..24].copy_from_slice(&birth.to_le_bytes());
+        self.dead_rw(slot, entry_index(slot, i), Some(e))?;
+        Ok(())
+    }
+
+    /// Patch every snapshot dead list entry matching a key in `remap` (§18.3):
+    /// `Some(new_a)` rewrites the entry's address in place; `None` (a dropped
+    /// redundant copy) removes the entry by swapping in the tail entry.
+    pub(crate) fn dead_patch_map(
+        &mut self,
+        remap: &BTreeMap<DiskAddr, Option<DiskAddr>>,
+    ) -> Result<u64, FsError> {
+        if remap.is_empty() || self.geo.snaps.is_empty() {
+            return Ok(0);
+        }
+        let slots: Vec<u16> = self.geo.snaps.iter().map(|s| s.slot).collect();
+        let mut patched = 0u64;
+        for slot in slots {
+            let mut len = self.dead_len(slot)?;
+            let mut j = 0u64;
+            while j < len {
+                let (a, nsub, birth, space) = self.dead_get(slot, j)?;
+                match remap.get(&a) {
+                    Some(Some(new_a)) => {
+                        self.dead_set(slot, j, *new_a, nsub, birth, space)?;
+                        patched += 1;
+                        j += 1;
+                    }
+                    Some(None) => {
+                        len -= 1;
+                        if j < len {
+                            let (la, lnsub, lbirth, lspace) = self.dead_get(slot, len)?;
+                            self.dead_set(slot, j, la, lnsub, lbirth, lspace)?;
+                        }
+                        self.set_dead_len(slot, len)?;
+                        patched += 1;
+                    }
+                    None => j += 1,
+                }
+            }
+        }
+        Ok(patched)
+    }
+
+    /// Smallest inode number in `from..to` that has a non-free shadow record
+    /// in any snapshot slot (§18.3).
+    pub(crate) fn snap_next_inode(&mut self, from: u64, to: u64) -> Result<Option<u64>, FsError> {
+        if from >= to || self.geo.snaps.is_empty() {
+            return Ok(None);
+        }
+        let ipb = self.geo.inodes_per_block();
+        let slots: Vec<u16> = self.geo.snaps.iter().map(|s| s.slot).collect();
+        let mut best: Option<u64> = None;
+        for slot in slots {
+            let limit = best.unwrap_or(to);
+            if from >= limit {
+                break;
+            }
+            let sh = shadow_ino(slot);
+            let base = slot_base(slot);
+            let mut lb = base + from / ipb;
+            let end_lb = base + limit.div_ceil(ipb).min(DEAD_LB);
+            while lb < end_lb {
+                let Some((found_lb, _, _)) = self.next_mapped(sh, lb)? else {
+                    break;
+                };
+                if found_lb >= end_lb {
+                    break;
+                }
+                let blk_first = (found_lb - base) * ipb;
+                let k_start = from.saturating_sub(blk_first);
+                let mut found_in_blk = false;
+                for k in k_start..ipb {
+                    let ino = blk_first + k;
+                    if ino >= limit {
+                        break;
+                    }
+                    if let Some(rec) = self.shadow_get(slot, ino)?
+                        && let Some(d) = rec_inode(rec, ino)?
+                        && !d.is_free()
+                        && d.mode & mode::S_IFMT != 0
+                    {
+                        best = Some(best.map_or(ino, |b| b.min(ino)));
+                        found_in_blk = true;
+                        break;
+                    }
+                }
+                if found_in_blk {
+                    break;
+                }
+                lb = found_lb + 1;
+            }
+        }
+        Ok(best)
+    }
+
+    /// Sorted unique inode numbers in `from..to` (at most `max`) that have a
+    /// non-free shadow record in any snapshot slot (§18.3).
+    pub(crate) fn snap_inodes_in_range(
+        &mut self,
+        from: u64,
+        to: u64,
+        max: usize,
+    ) -> Result<Vec<u64>, FsError> {
+        let mut out = Vec::new();
+        let mut cur = from;
+        while out.len() < max && cur < to {
+            let Some(ino) = self.snap_next_inode(cur, to)? else {
+                break;
+            };
+            out.push(ino);
+            cur = ino.saturating_add(1);
+        }
+        Ok(out)
     }
 
     /// Dead list entry `i` of slot `slot`: `(addr, nsub, birth, space)`.

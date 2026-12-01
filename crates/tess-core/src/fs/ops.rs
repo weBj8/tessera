@@ -4160,6 +4160,12 @@ impl<L: LockBackend> Fs<L> {
     ) -> Result<MoveBatch, FsError> {
         self.ready()?;
         let res = self.run(|c| {
+            if let MoveSel::OffDisk(victim) = sel
+                && super::snap::snapped(ino)
+                && !c.geo.snaps.is_empty()
+            {
+                return c.move_alloc_snap_off(ino, first, max, victim);
+            }
             let d = c.inode(ino)?;
             if d.mode & mode::S_IFMT != mode::S_IFREG {
                 return Err(FsError::Inval);
@@ -4263,6 +4269,12 @@ impl<L: LockBackend> Fs<L> {
     ) -> Result<(), FsError> {
         self.ready()?;
         self.run(|c| {
+            if let MoveSel::OffDisk(victim) = sel
+                && super::snap::snapped(ino)
+                && !c.geo.snaps.is_empty()
+            {
+                return c.move_switch_snap_off(ino, victim, moved);
+            }
             let sub = c.geo.sub_size() as u32;
             let mut orig_meta: Option<(u64, u16, u64)> = None;
             for m in moved {
@@ -4397,13 +4409,7 @@ impl<L: LockBackend> Fs<L> {
         if !items.is_empty() {
             self.run(|c| {
                 for &(logical, to_a, nsub) in &items {
-                    let referenced = match c.bmap(ino, logical, Create::No) {
-                        Ok(Some(m)) => m.ptr.replicas().any(|(_, a)| *a == to_a),
-                        Ok(None) => false,
-                        Err(e @ (FsError::Need | FsError::NeedTok)) => return Err(e),
-                        Err(_) => false,
-                    };
-                    if !referenced {
+                    if !c.chain_bmap_contains(ino, logical, to_a)? {
                         c.free_subblocks_idempotent(to_a, nsub)?;
                     }
                 }
@@ -4474,11 +4480,30 @@ impl<L: LockBackend> Fs<L> {
             Some((f, c)) if f == from && c > from => c,
             _ => from.max(1),
         };
+        let has_snaps = !self.geo.as_ref().ok_or(FsError::Stale)?.snaps.is_empty();
+        let include_snaps = has_snaps && matches!(fix, super::bmap::MetaFix::MoveOff(_));
         for done in 0..=max {
-            // The next inode to repair.
-            let next = match scope {
+            // The next inode to repair (including snapshot-only inodes when
+            // emptying a disk while snapshots exist, §18.3).
+            let live_next = match scope {
                 Some(s) => s.range(cur..to).next().copied(),
                 None => self.repair_next_allocated(cur, to, per, n_regions)?,
+            };
+            let next = if include_snaps {
+                let cap = live_next.unwrap_or(to);
+                let snap_next = if cur < cap {
+                    self.run(|c| c.snap_next_inode(cur, cap))?
+                } else {
+                    None
+                };
+                match (live_next, snap_next) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                }
+            } else {
+                live_next
             };
             let Some(ino) = next else {
                 return Ok((copies, None));
@@ -4646,7 +4671,9 @@ impl<L: LockBackend> Fs<L> {
         // that inode's work (one transaction for a step of 16 restarted
         // from the first inode at each new token, held the mount lock
         // past 20 s and revokes waited, wi11).
-        let r = if per_inode && self.locks.is_enabled() {
+        let use_repair_pass = per_inode
+            && (self.locks.is_enabled() || matches!(fix, super::bmap::MetaFix::MoveOff(_)));
+        let r = if use_repair_pass {
             self.repair_pass(fix, from, to, max, scope.as_ref())?
         } else {
             self.run(|c| {
@@ -4726,6 +4753,57 @@ impl<L: LockBackend> Fs<L> {
         max: usize,
     ) -> Result<(Vec<u64>, Option<u64>), FsError> {
         self.inodes_window(from.max(super::geo::sysino::FIRST_USER), to, max)
+    }
+
+    /// [`Fs::inodes_from_window`] merged with snapshot-only user inodes in
+    /// `from..to` (for `EMPTY_DISK` jobs when snapshots exist, §18.3).
+    pub fn empty_disk_inodes_window(
+        &mut self,
+        from: u64,
+        to: u64,
+        max: usize,
+    ) -> Result<(Vec<u64>, Option<u64>), FsError> {
+        let from = from.max(super::geo::sysino::FIRST_USER);
+        let (live, live_next) = self.inodes_window(from, to, max)?;
+        let has_snaps = self.geo.as_ref().is_some_and(|g| !g.snaps.is_empty());
+        if !has_snaps {
+            return Ok((live, live_next));
+        }
+        let end = live_next.unwrap_or(to);
+        let snaps = self.run(|c| c.snap_inodes_in_range(from, end, max.saturating_add(1)))?;
+        let mut out = Vec::new();
+        let mut li = 0usize;
+        let mut si = 0usize;
+        while let Some(ino) = match (live.get(li).copied(), snaps.get(si).copied()) {
+            (Some(a), Some(b)) if a < b => {
+                li += 1;
+                Some(a)
+            }
+            (Some(a), Some(b)) if b < a => {
+                si += 1;
+                Some(b)
+            }
+            (Some(a), Some(_)) => {
+                li += 1;
+                si += 1;
+                Some(a)
+            }
+            (Some(a), None) => {
+                li += 1;
+                Some(a)
+            }
+            (None, Some(b)) => {
+                si += 1;
+                Some(b)
+            }
+            (None, None) => None,
+        } {
+            if out.len() == max {
+                return Ok((out, Some(ino)));
+            }
+            out.push(ino);
+        }
+        Ok((out, live_next))
     }
 
     /// [`Fs::inodes_from_window`] including system inodes (`1..`).
@@ -4837,11 +4915,10 @@ impl<L: LockBackend> Fs<L> {
         };
         let ok = match (d.status, status) {
             (DiskStatus::Ready, DiskStatus::Emptying) => {
-                // Its data and metadata need somewhere to go; metadata
-                // blocks a snapshot shares cannot move.
+                // Its data and metadata need somewhere to go; version-chain
+                // relocation moves snapshot-shared blocks too (§18.3).
                 (d.usage == DiskUsage::MetadataOnly || other(Use::Data(d.pool)))
-                    && (d.usage == DiskUsage::DataOnly
-                        || (other(Use::Meta) && geo.snaps.is_empty()))
+                    && (d.usage == DiskUsage::DataOnly || other(Use::Meta))
                     // The descriptor set keeps a majority elsewhere.
                     && geo
                         .disks
@@ -5864,13 +5941,7 @@ impl<L: LockBackend> Fs<L> {
         self.run(|c| {
             let mut freed = 0u64;
             for &(ino, logical, addr, nsub) in moves {
-                let referenced = match c.bmap(ino, logical, Create::No) {
-                    Ok(Some(m)) => m.ptr.replicas().any(|(_, a)| *a == addr),
-                    Ok(None) => false,
-                    Err(e @ (FsError::Need | FsError::NeedTok)) => return Err(e),
-                    Err(_) => false,
-                };
-                if !referenced {
+                if !c.chain_bmap_contains(ino, logical, addr)? {
                     c.free_subblocks_idempotent(addr, nsub)?;
                     freed += 1;
                 }
@@ -5925,13 +5996,7 @@ impl<L: LockBackend> Fs<L> {
         if !local.is_empty() {
             self.run(|c| {
                 for &(ino, logical, addr, nsub) in &local {
-                    let referenced = match c.bmap(ino, logical, Create::No) {
-                        Ok(Some(m)) => m.ptr.replicas().any(|(_, a)| *a == addr),
-                        Ok(None) => false,
-                        Err(e @ (FsError::Need | FsError::NeedTok)) => return Err(e),
-                        Err(_) => false,
-                    };
-                    if !referenced {
+                    if !c.chain_bmap_contains(ino, logical, addr)? {
                         c.free_subblocks_idempotent(addr, nsub)?;
                     }
                 }
@@ -8866,6 +8931,226 @@ impl<L: LockBackend> Ctx<'_, L> {
             }
         }
         Err(FsError::NoSpace)
+    }
+
+    /// Snapshot-aware `move_alloc` for `MoveSel::OffDisk(victim)` (§18.3):
+    /// walks `ino`'s entire version chain (live + all snapshot shadow records,
+    /// including snapshot-only regular files), deduplicating shared physical
+    /// data blocks on `victim` so each unique block is allocated and copied once.
+    #[inline(never)]
+    pub(crate) fn move_alloc_snap_off(
+        &mut self,
+        ino: u64,
+        first: u64,
+        max: usize,
+        victim: u32,
+    ) -> Result<MoveBatch, FsError> {
+        let mut versions: Vec<(Option<u16>, inode::DiskInode)> = Vec::new();
+        match self.inode(ino) {
+            Ok(d) if d.mode & mode::S_IFMT == mode::S_IFREG => versions.push((None, d)),
+            Ok(_) | Err(FsError::Stale) => {}
+            Err(e) => return Err(e),
+        }
+        for (slot, d) in self.shadow_slots_for(ino)? {
+            if d.mode & mode::S_IFMT == mode::S_IFREG {
+                versions.push((Some(slot), d));
+            }
+        }
+        if versions.is_empty() {
+            return Ok((Vec::new(), None));
+        }
+        let win_to = first.saturating_add(2048);
+        let sub = self.geo.sub_size() as u32;
+        let down = self.alloc.down_snapshot();
+        let mut win_next: Option<u64> = None;
+        let mut seen: alloc::collections::BTreeSet<tess_format::addr::DiskAddr> =
+            alloc::collections::BTreeSet::new();
+        let mut out: Vec<MoveItem> = Vec::new();
+        let mut uw_remap: alloc::collections::BTreeMap<
+            tess_format::addr::DiskAddr,
+            Option<tess_format::addr::DiskAddr>,
+        > = alloc::collections::BTreeMap::new();
+        let mut uw_free: alloc::collections::BTreeMap<tess_format::addr::DiskAddr, u16> =
+            alloc::collections::BTreeMap::new();
+
+        // Collect all (logical -> ptrs) across every S_IFREG version in [first, win_to)
+        // in sorted order without pulling in driftsort (kernel stack frame limit).
+        let mut by_logical: alloc::collections::BTreeMap<u64, Vec<tess_format::addr::BlockPtr>> =
+            alloc::collections::BTreeMap::new();
+        for &(snap_slot, ref d) in &versions {
+            let (ptrs, nx) = self.replica_ptrs_version(ino, snap_slot, d, false, first, win_to)?;
+            if let Some(nx) = nx {
+                win_next = Some(win_next.map_or(nx, |c| c.min(nx)));
+            }
+            for (l, p) in ptrs {
+                by_logical.entry(l).or_default().push(p);
+            }
+        }
+
+        for (l, ptrs) in by_logical {
+            for p in ptrs {
+                let uw = p.flags & tess_format::addr::ptr_flags::UNWRITTEN != 0;
+                let copies: Vec<(usize, tess_format::addr::DiskAddr)> =
+                    p.replicas().map(|(i, a)| (i, *a)).collect();
+                for &(slot, a) in &copies {
+                    if a.disk != victim || seen.contains(&a) {
+                        continue;
+                    }
+                    let fgs: Vec<u32> = copies
+                        .iter()
+                        .filter(|(j, _)| *j != slot)
+                        .filter_map(|(_, x)| self.geo.disk(x.disk).ok().map(|d| d.fg))
+                        .collect();
+                    let here_pool = self.geo.disk(a.disk)?.pool;
+                    if uw {
+                        let to =
+                            self.alloc_sub_avoiding(Use::Data(here_pool), &fgs, p.nsub, false)?;
+                        seen.insert(a);
+                        for &(snap_slot, ref d) in &versions {
+                            let _ = self.remap_in_version(ino, snap_slot, d, l, |cur| {
+                                let mut n = *cur;
+                                if n.addr.get(slot) == Some(&a) {
+                                    if let Some(s) = n.addr.get_mut(slot) {
+                                        *s = to;
+                                    }
+                                    n.flags &= !(1u16 << slot);
+                                }
+                                Ok(n)
+                            })?;
+                        }
+                        uw_remap.insert(a, Some(to));
+                        uw_free.insert(a, p.nsub);
+                        continue;
+                    }
+                    if out.len() >= max {
+                        if out.is_empty() {
+                            return Err(FsError::Inval);
+                        }
+                        if !uw_remap.is_empty() {
+                            self.dead_patch_map(&uw_remap)?;
+                            for (old_a, old_nsub) in uw_free {
+                                self.free_subblocks_idempotent(old_a, old_nsub)?;
+                            }
+                        }
+                        return Ok((out, Some(l)));
+                    }
+                    let src_a = if down.contains(&victim) {
+                        copies
+                            .iter()
+                            .find(|(j, x)| {
+                                x.disk != victim && !p.is_stale(*j) && !down.contains(&x.disk)
+                            })
+                            .or_else(|| {
+                                copies
+                                    .iter()
+                                    .find(|(j, x)| x.disk != victim && !p.is_stale(*j))
+                            })
+                            .map(|(_, x)| *x)
+                    } else {
+                        Some(a)
+                    };
+                    let Some(src_a) = src_a else {
+                        seen.insert(a);
+                        let at = self.loc(a)?;
+                        out.push(MoveItem {
+                            logical: l,
+                            slot: slot as u8,
+                            how: move_how::LOST,
+                            len: u32::from(p.nsub) * sub,
+                            from: at,
+                            to: at,
+                        });
+                        continue;
+                    };
+                    let to = self.alloc_sub_avoiding(Use::Data(here_pool), &fgs, p.nsub, false)?;
+                    seen.insert(a);
+                    out.push(MoveItem {
+                        logical: l,
+                        slot: slot as u8,
+                        how: move_how::REPLACE,
+                        len: u32::from(p.nsub) * sub,
+                        from: self.loc(src_a)?,
+                        to: self.loc(to)?,
+                    });
+                }
+            }
+        }
+        if !uw_remap.is_empty() {
+            self.dead_patch_map(&uw_remap)?;
+            for (old_a, old_nsub) in uw_free {
+                self.free_subblocks_idempotent(old_a, old_nsub)?;
+            }
+        }
+        Ok((out, win_next))
+    }
+
+    /// Snapshot-aware `move_switch` for `MoveSel::OffDisk(victim)` (§18.3):
+    /// atomically updates every matching copy on `victim` across live and all
+    /// snapshot shadow records of `ino` (preserving `birth`), patches snapshot
+    /// dead lists, and frees old copies on `victim` in the same transaction.
+    #[inline(never)]
+    pub(crate) fn move_switch_snap_off(
+        &mut self,
+        ino: u64,
+        victim: u32,
+        moved: &[MoveItem],
+    ) -> Result<(), FsError> {
+        if moved.is_empty() {
+            return Ok(());
+        }
+        let mut versions: Vec<(Option<u16>, inode::DiskInode)> = Vec::new();
+        match self.inode(ino) {
+            Ok(d) if d.mode & mode::S_IFMT == mode::S_IFREG => versions.push((None, d)),
+            Ok(_) | Err(FsError::Stale) => {}
+            Err(e) => return Err(e),
+        }
+        for (slot, d) in self.shadow_slots_for(ino)? {
+            if d.mode & mode::S_IFMT == mode::S_IFREG {
+                versions.push((Some(slot), d));
+            }
+        }
+        let down = self.alloc.down_snapshot();
+        let mut addr_remap: alloc::collections::BTreeMap<
+            tess_format::addr::DiskAddr,
+            Option<tess_format::addr::DiskAddr>,
+        > = alloc::collections::BTreeMap::new();
+        let mut to_free: alloc::collections::BTreeMap<tess_format::addr::DiskAddr, u16> =
+            alloc::collections::BTreeMap::new();
+
+        for m in moved {
+            if m.how == move_how::LOST {
+                continue;
+            }
+            let from_a = self.geo.addr_of(m.from.disk, m.from.off)?;
+            let to_a = self.geo.addr_of(m.to.disk, m.to.off)?;
+            let slot = usize::from(m.slot);
+            let bit = 1u16 << slot;
+            for &(snap_slot, ref d) in &versions {
+                let _ = self.remap_in_version(ino, snap_slot, d, m.logical, |p| {
+                    let mut n = *p;
+                    let Some(s) = n.addr.get_mut(slot) else {
+                        return Ok(*p);
+                    };
+                    let matches_victim = s.disk == victim
+                        && (*s == from_a || p.is_stale(slot) || down.contains(&victim));
+                    if matches_victim {
+                        let old_a = *s;
+                        *s = to_a;
+                        n.flags &= !bit;
+                        addr_remap.insert(old_a, Some(to_a));
+                        to_free.insert(old_a, p.nsub);
+                    }
+                    Ok(n)
+                })?;
+            }
+        }
+        if !addr_remap.is_empty() {
+            self.dead_patch_map(&addr_remap)?;
+            for (old_a, old_nsub) in to_free {
+                self.free_subblocks_idempotent(old_a, old_nsub)?;
+            }
+        }
+        Ok(())
     }
 }
 

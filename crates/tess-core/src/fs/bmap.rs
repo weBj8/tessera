@@ -9,6 +9,7 @@
 //! blocks keep their positions. Indirect block headers record their level
 //! and `logical = first covered block | level << 56`.
 
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use tess_format::Fixed;
@@ -1755,6 +1756,12 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
     /// get the missing ones. The caller holds the barrier in `XW`: nobody
     /// else writes metadata meanwhile. Returns the copies queued.
     pub(crate) fn repair_meta_of(&mut self, ino: u64, fix: MetaFix) -> Result<u64, FsError> {
+        if let MetaFix::MoveOff(disk) = fix
+            && super::snap::snapped(ino)
+            && !self.geo.snaps.is_empty()
+        {
+            return self.move_chain_meta_off(ino, disk);
+        }
         let d = match self.inode(ino) {
             Err(FsError::Stale) => return Ok(0),
             r => r?,
@@ -2127,5 +2134,472 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
             self.tx.x().rebase.push((l, bs, alt));
         }
         Ok(np)
+    }
+
+    /// Read tail pointer `i` of live (`snap_slot == None`) or shadow record
+    /// (`snap_slot == Some(slot)`).
+    fn tail_ptr_version(
+        &mut self,
+        ino: u64,
+        snap_slot: Option<u16>,
+        xattr_len: u16,
+        i: usize,
+    ) -> Result<BlockPtr, FsError> {
+        match snap_slot {
+            None => {
+                let rec = self.rec(ino)?;
+                Ok(inode::tail_ptr(rec, xattr_len, i)?)
+            }
+            Some(slot) => self.shadow_tail_ptr(slot, ino, xattr_len, i),
+        }
+    }
+
+    /// Set a block pointer in live (`None`, without triggering record CoW) or
+    /// shadow (`Some(slot)`) record or an indirect block (§18.3).
+    fn set_ptr_version(
+        &mut self,
+        ino: u64,
+        snap_slot: Option<u16>,
+        xattr_len: u16,
+        gen_: u32,
+        at: Parent,
+        p: &BlockPtr,
+    ) -> Result<(), FsError> {
+        match at {
+            Parent::Tail(i) => match snap_slot {
+                None => self.set_tail_ptr_nocow(ino, xattr_len, i, p),
+                Some(slot) => self.shadow_set_tail_ptr(slot, ino, xattr_len, i, p),
+            },
+            Parent::Ind {
+                addr,
+                level,
+                first,
+                slot,
+            } => {
+                let exp = self.ind_expect(ino, gen_, level, first);
+                self.block_mut(&addr, &exp, |pl| {
+                    let off = slot * BlockPtr::SIZE;
+                    p.to_bytes(
+                        pl.get_mut(off..off + BlockPtr::SIZE)
+                            .ok_or(FsError::Corrupt)?,
+                    )?;
+                    Ok(())
+                })
+            }
+        }
+    }
+
+    /// Like [`Self::replica_ptrs`], for an explicit version `(snap_slot, d)`
+    /// (`None` = live record, `Some(slot)` = snapshot shadow record, §18.3).
+    #[inline(never)]
+    pub(crate) fn replica_ptrs_version(
+        &mut self,
+        ino: u64,
+        snap_slot: Option<u16>,
+        d: &inode::DiskInode,
+        meta: bool,
+        from: u64,
+        to: u64,
+    ) -> Result<ReplicaPtrs, FsError> {
+        let mut out = Vec::new();
+        if meta && from == 0 && !d.xattr_blk.is_hole() {
+            out.push((u64::MAX, d.xattr_blk));
+        }
+        if d.flags & inode::iflags::INLINE_DATA != 0 {
+            return Ok((out, None));
+        }
+        let meta_leaf = d.is_dir()
+            || d.mode & tess_format::inode::mode::S_IFMT == tess_format::inode::mode::S_IFLNK
+            || ino < super::geo::sysino::FIRST_USER;
+        if !meta && meta_leaf {
+            return Ok((out, None));
+        }
+        let per = self.per_ind() as u64;
+        let tail = tail_ptr_count(self.geo.inode_size, d.xattr_len);
+        let top_span = span(per, d.levels).ok_or(FsError::Corrupt)?;
+        let mut next = None;
+        for i in 0..tail {
+            let first = i as u64 * top_span;
+            if first.saturating_add(top_span) <= from {
+                continue;
+            }
+            let p = self.tail_ptr_version(ino, snap_slot, d.xattr_len, i)?;
+            if p.is_hole() {
+                continue;
+            }
+            if first >= to {
+                next = Some(first);
+                break;
+            }
+            let w = (meta, meta_leaf, from, to);
+            self.replica_tree(
+                ino,
+                d.generation,
+                &p,
+                d.levels,
+                first,
+                w,
+                &mut out,
+                &mut next,
+            )?;
+            if next.is_some() {
+                break;
+            }
+        }
+        Ok((out, next))
+    }
+
+    /// Update leaf block pointer `logical` of `(snap_slot, d)` in place
+    /// without CoW or changing `birth` (for snapshot-aware disk emptying, §18.3).
+    #[inline(never)]
+    pub(crate) fn remap_in_version(
+        &mut self,
+        ino: u64,
+        snap_slot: Option<u16>,
+        d: &inode::DiskInode,
+        logical: u64,
+        f: impl FnOnce(&BlockPtr) -> Result<BlockPtr, FsError>,
+    ) -> Result<Option<BlockPtr>, FsError> {
+        if d.flags & inode::iflags::INLINE_DATA != 0 {
+            return Ok(None);
+        }
+        let per = self.per_ind();
+        let tail = tail_ptr_count(self.geo.inode_size, d.xattr_len);
+        let Some((path, n)) = ptr_path(logical, d.levels, tail, per) else {
+            return Ok(None);
+        };
+        let mut at = Parent::Tail(path[0]);
+        let mut ptr = self.tail_ptr_version(ino, snap_slot, d.xattr_len, path[0])?;
+        let mut first = 0u64;
+        for depth in 1..n {
+            if ptr.is_hole() {
+                return Ok(None);
+            }
+            let level = (n - depth) as u8;
+            let slot = *path.get(depth).ok_or(FsError::Corrupt)?;
+            let exp = self.ind_expect(ino, d.generation, level, first);
+            let pl = self.block(&ptr, &exp)?;
+            let off = slot * BlockPtr::SIZE;
+            let child =
+                BlockPtr::from_bytes(pl.get(off..off + BlockPtr::SIZE).ok_or(FsError::Corrupt)?)?;
+            at = Parent::Ind {
+                addr: ptr,
+                level,
+                first,
+                slot,
+            };
+            let cs = span(per as u64, level - 1).ok_or(FsError::Corrupt)?;
+            first += slot as u64 * cs;
+            ptr = child;
+        }
+        if ptr.is_hole() {
+            return Ok(None);
+        }
+        let np = f(&ptr)?;
+        if np != ptr {
+            self.set_ptr_version(ino, snap_slot, d.xattr_len, d.generation, at, &np)?;
+        }
+        Ok(Some(ptr))
+    }
+
+    /// Whether `addr` is referenced at `logical` by `ino`'s live record OR
+    /// any snapshot shadow record of `ino` (for `MoveIntent` safety, §7.9, §18.3).
+    #[inline(never)]
+    pub(crate) fn chain_bmap_contains(
+        &mut self,
+        ino: u64,
+        logical: u64,
+        addr: DiskAddr,
+    ) -> Result<bool, FsError> {
+        match self.bmap(ino, logical, Create::No) {
+            Ok(Some(m)) if m.ptr.replicas().any(|(_, a)| *a == addr) => return Ok(true),
+            Err(e @ (FsError::Need | FsError::NeedTok)) => return Err(e),
+            _ => {}
+        }
+        if !super::snap::snapped(ino) || self.geo.snaps.is_empty() {
+            return Ok(false);
+        }
+        let shadows = self.shadow_slots_for(ino)?;
+        for (slot, d) in shadows {
+            if d.mode & tess_format::inode::mode::S_IFMT != tess_format::inode::mode::S_IFREG {
+                continue;
+            }
+            let mut hit = false;
+            let _ = self.remap_in_version(ino, Some(slot), &d, logical, |p| {
+                if p.replicas().any(|(_, a)| *a == addr) {
+                    hit = true;
+                }
+                Ok(*p)
+            })?;
+            if hit {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Like [`Self::fix_move_off`], but defers freeing the copies on disk `d`
+    /// and returns `(new_ptr, [(old_addr, Option<new_addr>)])` so version-chain
+    /// relocation can patch snapshot dead lists before freeing (§18.3).
+    #[inline(never)]
+    #[allow(clippy::type_complexity)]
+    fn fix_move_off_deferred(
+        &mut self,
+        p: &BlockPtr,
+        d: u32,
+        n: &mut u64,
+    ) -> Result<(BlockPtr, Vec<(DiskAddr, Option<DiskAddr>)>), FsError> {
+        if !p.replicas().any(|(_, a)| a.disk == d) {
+            return Ok((*p, Vec::new()));
+        }
+        let bs = self.geo.block_size() as u64;
+        let keep: Vec<DiskAddr> = p
+            .replicas()
+            .map(|(_, a)| *a)
+            .filter(|a| a.disk != d)
+            .collect();
+        let down = self.alloc.down_snapshot();
+        let (from, from_alt) = match self.meta_src(p, d)? {
+            Some(s) => s,
+            None if !down.contains(&d) => {
+                let a = p
+                    .replicas()
+                    .map(|(_, a)| *a)
+                    .find(|a| a.disk == d)
+                    .ok_or(FsError::Io)?;
+                (self.loc(a)?, super::cache::Alts::NONE)
+            }
+            None => return Err(FsError::Io),
+        };
+        let mut np = *p;
+        np.addr = [DiskAddr::NULL; tess_format::MAX_REPL];
+        for (s, a) in np.addr.iter_mut().zip(keep.iter()) {
+            *s = *a;
+        }
+        let mut added = Vec::new();
+        let want = usize::from(self.geo.repl_meta.max(1)).max(1);
+        while np.replicas().count() < want {
+            let Some(slot) = np.addr.iter().position(|a| a.is_null()) else {
+                break;
+            };
+            let fgs: Vec<u32> = np
+                .replicas()
+                .filter_map(|(_, x)| self.geo.disk(x.disk).ok().map(|g| g.fg))
+                .collect();
+            let to = match self.alloc_avoiding(super::geo::Use::Meta, &fgs, false) {
+                Ok(a) => a,
+                Err(FsError::NoSpace) if np.replicas().count() > 0 => break,
+                Err(e) => return Err(e),
+            };
+            self.tx.copy.push(super::cache::Copy {
+                from,
+                from_alt,
+                to: self.loc(to)?,
+                alt: super::cache::Alts::NONE,
+                len: bs,
+            });
+            if let Some(s) = np.addr.get_mut(slot) {
+                *s = to;
+            }
+            added.push(to);
+            *n += 1;
+        }
+        let mut moved = Vec::new();
+        let mut added_it = added.into_iter();
+        for (_, a) in p.replicas() {
+            if a.disk == d {
+                moved.push((*a, added_it.next()));
+                *n += 1;
+            }
+        }
+        let (old, new) = (self.loc(p.addr[0])?, self.loc(np.addr[0])?);
+        if old != new {
+            self.tx.rekey(old, new, bs);
+        }
+        let (l, alt) = self.locs(&np)?;
+        self.tx.x().rebase.push((l, bs, alt));
+        Ok((np, moved))
+    }
+
+    /// Relocate every metadata block (xattr, indirect, dir, symlink) of `ino`'s
+    /// entire version chain (live + all snapshot shadow records) off `disk` in
+    /// one atomic transaction, deduplicating shared physical blocks, patching
+    /// snapshot dead lists, and freeing old copies on `disk` (§18.3).
+    #[inline(never)]
+    pub(crate) fn move_chain_meta_off(&mut self, ino: u64, disk: u32) -> Result<u64, FsError> {
+        let mut versions: Vec<(Option<u16>, inode::DiskInode)> = Vec::new();
+        match self.inode(ino) {
+            Ok(d) => versions.push((None, d)),
+            Err(FsError::Stale) => {}
+            Err(e) => return Err(e),
+        }
+        for (slot, d) in self.shadow_slots_for(ino)? {
+            versions.push((Some(slot), d));
+        }
+        if versions.is_empty() {
+            return Ok(0);
+        }
+        type PtrKey = ([DiskAddr; tess_format::MAX_REPL], u16, u16, u64);
+        let mut ptr_remap: BTreeMap<PtrKey, BlockPtr> = BTreeMap::new();
+        let mut addr_remap: BTreeMap<DiskAddr, Option<DiskAddr>> = BTreeMap::new();
+        let mut visited_inds: BTreeSet<DiskAddr> = BTreeSet::new();
+        let mut n = 0u64;
+
+        for (snap_slot, d) in versions {
+            // 1. External xattr block.
+            if !d.xattr_blk.is_hole() && d.xattr_blk.replicas().any(|(_, a)| a.disk == disk) {
+                let np = self.reloc_meta_dedup(
+                    &d.xattr_blk,
+                    disk,
+                    &mut ptr_remap,
+                    &mut addr_remap,
+                    &mut n,
+                )?;
+                if np != d.xattr_blk {
+                    let mut d2 = d;
+                    d2.xattr_blk = np;
+                    match snap_slot {
+                        None => self.put_inode_nocow(ino, &d2)?,
+                        Some(slot) => self.shadow_put_inode(slot, ino, &d2)?,
+                    }
+                }
+            }
+            if d.flags & inode::iflags::INLINE_DATA != 0 {
+                continue;
+            }
+            let meta_leaf = d.is_dir()
+                || d.mode & tess_format::inode::mode::S_IFMT == tess_format::inode::mode::S_IFLNK;
+            let tail = tail_ptr_count(self.geo.inode_size, d.xattr_len);
+            let per = self.per_ind() as u64;
+            let top_span = span(per, d.levels).ok_or(FsError::Corrupt)?;
+            for i in 0..tail {
+                let p = self.tail_ptr_version(ino, snap_slot, d.xattr_len, i)?;
+                if p.is_hole() {
+                    continue;
+                }
+                let first = i as u64 * top_span;
+                self.move_chain_tree(
+                    ino,
+                    snap_slot,
+                    d.xattr_len,
+                    d.generation,
+                    &p,
+                    Parent::Tail(i),
+                    d.levels,
+                    first,
+                    disk,
+                    meta_leaf,
+                    &mut ptr_remap,
+                    &mut addr_remap,
+                    &mut visited_inds,
+                    &mut n,
+                )?;
+            }
+        }
+        // Patch snapshot dead lists before freeing old physical blocks.
+        if !addr_remap.is_empty() {
+            self.dead_patch_map(&addr_remap)?;
+            for &old_a in addr_remap.keys() {
+                self.free_block(old_a)?;
+            }
+        }
+        Ok(n)
+    }
+
+    fn reloc_meta_dedup(
+        &mut self,
+        p: &BlockPtr,
+        disk: u32,
+        ptr_remap: &mut BTreeMap<([DiskAddr; tess_format::MAX_REPL], u16, u16, u64), BlockPtr>,
+        addr_remap: &mut BTreeMap<DiskAddr, Option<DiskAddr>>,
+        n: &mut u64,
+    ) -> Result<BlockPtr, FsError> {
+        if !p.replicas().any(|(_, a)| a.disk == disk) {
+            return Ok(*p);
+        }
+        let key = (p.addr, p.nsub, p.flags, p.birth);
+        if let Some(&np) = ptr_remap.get(&key) {
+            return Ok(np);
+        }
+        let (np, moved) = self.fix_move_off_deferred(p, disk, n)?;
+        ptr_remap.insert(key, np);
+        for (old_a, new_a) in moved {
+            addr_remap.insert(old_a, new_a);
+        }
+        Ok(np)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn move_chain_tree(
+        &mut self,
+        ino: u64,
+        snap_slot: Option<u16>,
+        xattr_len: u16,
+        gen_: u32,
+        p: &BlockPtr,
+        at: Parent,
+        level: u8,
+        first: u64,
+        disk: u32,
+        meta_leaf: bool,
+        ptr_remap: &mut BTreeMap<([DiskAddr; tess_format::MAX_REPL], u16, u16, u64), BlockPtr>,
+        addr_remap: &mut BTreeMap<DiskAddr, Option<DiskAddr>>,
+        visited_inds: &mut BTreeSet<DiskAddr>,
+        n: &mut u64,
+    ) -> Result<(), FsError> {
+        if level == 0 {
+            if !meta_leaf {
+                return Ok(());
+            }
+            let np = self.reloc_meta_dedup(p, disk, ptr_remap, addr_remap, n)?;
+            if np != *p {
+                self.set_ptr_version(ino, snap_slot, xattr_len, gen_, at, &np)?;
+            }
+            return Ok(());
+        }
+        let exp0 = self.ind_expect(ino, gen_, level, first);
+        self.block(p, &exp0)?;
+        let np = self.reloc_meta_dedup(p, disk, ptr_remap, addr_remap, n)?;
+        if np != *p {
+            self.set_ptr_version(ino, snap_slot, xattr_len, gen_, at, &np)?;
+        }
+        // Only descend each unique indirect block once across the version chain.
+        if !visited_inds.insert(p.addr[0]) {
+            return Ok(());
+        }
+        let per = self.per_ind();
+        let child_span = span(per as u64, level - 1).ok_or(FsError::Corrupt)?;
+        let exp = self.ind_expect(ino, gen_, level, first);
+        let children = ind_ptrs(self.block(&np, &exp)?, per)?;
+        for (j, c) in children.iter().enumerate() {
+            if c.is_hole() || (!meta_leaf && level == 1) {
+                continue;
+            }
+            let cf = first + j as u64 * child_span;
+            let cat = Parent::Ind {
+                addr: np,
+                level,
+                first,
+                slot: j,
+            };
+            self.move_chain_tree(
+                ino,
+                snap_slot,
+                xattr_len,
+                gen_,
+                c,
+                cat,
+                level - 1,
+                cf,
+                disk,
+                meta_leaf,
+                ptr_remap,
+                addr_remap,
+                visited_inds,
+                n,
+            )?;
+        }
+        Ok(())
     }
 }

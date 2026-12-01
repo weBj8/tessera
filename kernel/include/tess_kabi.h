@@ -2511,6 +2511,21 @@ int32_t tess_fs_move_abort(struct tess_fs *f,
                            uint32_t n);
 
 /**
+ * Allocated user inodes plus snapshot-only user inodes in `from..to`, at
+ * most `max`, into `out` (for `TESS_JOB_EMPTY_DISK`, §18.3).
+ *
+ * # Safety
+ * `f` must be live; `out` writable for `max` entries; `n`, `next` writable.
+ */
+int32_t tess_fs_empty_inodes_from(struct tess_fs *f,
+                                  uint64_t from,
+                                  uint64_t to,
+                                  uint64_t *out,
+                                  uint32_t max,
+                                  uint32_t *n,
+                                  uint64_t *next);
+
+/**
  * Allocated user inodes in `from..to`, at most `max`, into `out`
  * (windowed to at most 16 inode regions per call). `*next` is where the
  * next call starts, `u64::MAX` when `to` or the end of the map is reached.
