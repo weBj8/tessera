@@ -964,7 +964,14 @@ impl<L: LockBackend> Fs<L> {
         self.slot
     }
 
+    /// Regular-file data block size (`64 KiB..=16 MiB`, §7.6).
     pub fn block_size(&self) -> u64 {
+        self.geo.as_ref().map_or(0, Geometry::data_block_size)
+    }
+
+    /// System/metadata block size (`64 KiB`, §7.6), the unit of `AllocMap`
+    /// and `statfs`/`pool_stats` block counts.
+    pub fn sys_block_size(&self) -> u64 {
         self.geo.as_ref().map_or(0, |g| g.block_size() as u64)
     }
 
@@ -975,7 +982,7 @@ impl<L: LockBackend> Fs<L> {
         let Some(g) = self.geo.as_ref() else {
             return 0;
         };
-        let bs = g.block_size() as u64;
+        let bs = g.data_block_size();
         let per = tess_format::inode::ptrs_per_ind(g.block_size()) as u64;
         let tail = tess_format::inode::tail_ptr_count(g.inode_size, 0) as u64;
         (0..tess_format::inode::MAX_LEVELS)
@@ -1131,6 +1138,7 @@ impl<L: LockBackend> Fs<L> {
             fs_id: desc.fs_id,
             fs_id_lo: desc.fs_id_lo(),
             block_shift: desc.sys_block_shift,
+            data_block_shift: desc.effective_data_block_shift(),
             sub_shift: desc.sys_sub_shift,
             inode_size: desc.inode_size as usize,
             n_regions: desc.n_regions_meta,
@@ -3699,7 +3707,7 @@ impl<L: LockBackend> Fs<L> {
             now: now.sec,
             ..crate::policy::Attrs::default()
         };
-        let bs = geo.block_size() as u64;
+        let bs = geo.data_block_size();
         let can_tier = self.has_tiering() && geo.fast_tier_pool().is_some();
         let chosen = self.policy.placement_with(&a, |pool_name, limit| {
             let Some(pid) = geo.pool_by_name(pool_name.as_bytes()) else {
@@ -4199,7 +4207,7 @@ impl<L: LockBackend> Fs<L> {
             // hold the mount lock across hundreds of thousands of blocks.
             let win_to = first.saturating_add(2048);
             let (ptrs, win_next) = c.replica_ptrs(ino, false, first, win_to)?;
-            let bs = c.geo.block_size() as u64;
+            let bs = c.geo.data_block_size();
             let n_ptrs = ptrs.len();
             for (idx, (l, p)) in ptrs.into_iter().enumerate() {
                 // At most one item per copy the block has or gets.
@@ -4252,7 +4260,7 @@ impl<L: LockBackend> Fs<L> {
                 if m.how == move_how::REPLACE || m.how == move_how::ADD {
                     let to_a = geo.addr_of(m.to.disk, m.to.off)?;
                     let nsub = if m.len == 0 {
-                        geo.subs_per_block() as u16
+                        geo.data_block_sys_subs()
                     } else {
                         (m.len / sub).max(1) as u16
                     };
@@ -4402,7 +4410,7 @@ impl<L: LockBackend> Fs<L> {
                 if m.how == move_how::REPLACE || m.how == move_how::ADD {
                     let to_a = geo.addr_of(m.to.disk, m.to.off)?;
                     let nsub = if m.len == 0 {
-                        geo.subs_per_block() as u16
+                        geo.data_block_sys_subs()
                     } else {
                         (m.len / sub).max(1) as u16
                     };
@@ -5239,7 +5247,11 @@ impl<L: LockBackend> Fs<L> {
         if d.is_dir() {
             return Err(FsError::IsDir);
         }
-        let bs = c.geo.block_size() as u64;
+        let bs = if d.mode & mode::S_IFMT == mode::S_IFREG {
+            c.geo.data_block_size()
+        } else {
+            c.geo.block_size() as u64
+        };
         let mut zero_inline_from = None;
         if d.flags & inode::iflags::INLINE_DATA != 0 && d.mode & mode::S_IFMT == mode::S_IFREG {
             let cap = inode::inline_capacity(c.geo.inode_size, d.xattr_len);
@@ -5249,13 +5261,13 @@ impl<L: LockBackend> Fs<L> {
                 }
                 d.size = size;
             } else {
-                let s_sub = c.geo.subs_per_block() as u16;
+                let d_sub = c.geo.data_block_sys_subs();
                 let want0 = if d.size == 0 {
                     0
                 } else if !c.has_subblocks || size >= bs {
-                    s_sub
+                    d_sub
                 } else {
-                    (size.div_ceil(c.geo.sub_size()) as u16).clamp(1, s_sub)
+                    c.tail_want_nsub(size)
                 };
                 c.promote_inline(ino, want0)?;
                 *d = c.inode(ino)?;
@@ -6195,7 +6207,7 @@ impl<L: LockBackend> Fs<L> {
             if d.shift.op != shift_op::NONE {
                 return Err(FsError::Busy);
             }
-            let bs = c.geo.block_size() as u64;
+            let bs = c.geo.data_block_size();
             let end = first.checked_add(n).ok_or(FsError::Inval)?;
             // As the kernel: a collapse ends before EOF, an insert starts
             // before it.
@@ -6235,7 +6247,7 @@ impl<L: LockBackend> Fs<L> {
     pub fn shift_step(&mut self, ino: u64, budget: usize) -> Result<bool, FsError> {
         use tess_format::inode::shift_op;
         self.ready()?;
-        let bs = self.geo.as_ref().ok_or(FsError::Stale)?.block_size() as u64;
+        let bs = self.geo.as_ref().ok_or(FsError::Stale)?.data_block_size();
         self.run(|c| {
             let mut d = c.inode(ino)?;
             let s = d.shift;
@@ -6379,7 +6391,7 @@ impl<L: LockBackend> Fs<L> {
                 }
                 return Ok(());
             }
-            let bs = c.geo.block_size() as u64;
+            let bs = c.geo.data_block_size();
             c.free_range(ino, off.div_ceil(bs), end / bs)?;
             // Partial blocks at either end (one block if both are in it).
             let mut zero = |b: u64, from: u64, to: u64| -> Result<(), FsError> {
@@ -6492,15 +6504,15 @@ impl<L: LockBackend> Fs<L> {
     ) -> Result<Vec<(u64, Loc, u64, bool)>, FsError> {
         self.ready()?;
         self.run(|c| {
-            let bs = c.geo.block_size() as u64;
-            let s_sub = c.geo.subs_per_block() as u16;
+            let bs = c.geo.data_block_size();
+            let d_sub = c.geo.data_block_sys_subs();
             let mut out: Vec<(u64, Loc, u64, bool)> = Vec::new();
             let mut b = from;
             let mut prev_full = false;
             while let Some((l, p)) = c.next_mapped_ptr(ino, b)? {
                 let uw = p.flags & tess_format::addr::ptr_flags::UNWRITTEN != 0;
                 let loc = c.loc(p.addr[0])?;
-                let full = p.nsub == s_sub;
+                let full = p.nsub == d_sub;
                 let n = out.len();
                 match out.last_mut() {
                     Some(e)
@@ -6568,7 +6580,7 @@ impl<L: LockBackend> Fs<L> {
             }
             return Ok(Vec::new());
         }
-        let bs = c.geo.block_size() as u64;
+        let bs = c.geo.data_block_size();
         let sub = c.geo.sub_size();
         let mut out: Vec<(u64, Loc, u64, bool, bool)> = Vec::new();
         let mut b = from;
@@ -6801,7 +6813,7 @@ impl<L: LockBackend> Fs<L> {
     ) -> Result<Option<(u64, Loc, Alts, bool)>, FsError> {
         self.ready()?;
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
-        let (bs, sub) = (geo.block_size() as u64, geo.sub_size());
+        let (bs, sub) = (geo.data_block_size(), geo.sub_size());
         let (logical, off, len) = (pos / bs, pos % bs, data.len() as u64);
         if len == 0 || off + len > bs || !off.is_multiple_of(sub) || !len.is_multiple_of(sub) {
             return Err(FsError::Inval);
@@ -8792,9 +8804,8 @@ impl<L: LockBackend> Ctx<'_, L> {
         out: &mut Vec<MoveItem>,
     ) -> Result<(), FsError> {
         let uw = p.flags & tess_format::addr::ptr_flags::UNWRITTEN != 0;
-        let bs = self.geo.block_size() as u64;
+        let bs = self.geo.data_block_size();
         let sub = self.geo.sub_size();
-        let s_sub = self.geo.subs_per_block() as u16;
         let mut target_nsub = p.nsub;
         if self.has_subblocks
             && !uw
@@ -8803,7 +8814,7 @@ impl<L: LockBackend> Ctx<'_, L> {
             && file_size > l.saturating_mul(bs)
             && file_size < (l + 1).saturating_mul(bs)
         {
-            let tight = ((file_size - l * bs).div_ceil(sub) as u16).clamp(1, s_sub);
+            let tight = self.tail_want_nsub(file_size - l * bs);
             if tight < p.nsub {
                 target_nsub = tight;
             }

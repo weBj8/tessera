@@ -156,6 +156,8 @@ pub struct Geometry {
     pub fs_id: [u8; 16],
     pub fs_id_lo: u64,
     pub block_shift: u8,
+    /// log2 of regular-file data block size (`16..=24`, §7.6).
+    pub data_block_shift: u8,
     pub sub_shift: u8,
     pub inode_size: usize,
     pub n_regions: u32,
@@ -270,6 +272,26 @@ impl Geometry {
         1 << self.block_shift
     }
 
+    /// Regular-file data block size (`64 KiB..=16 MiB`, §7.6).
+    pub fn data_block_size(&self) -> u64 {
+        1u64 << self.data_block_shift.max(self.block_shift)
+    }
+
+    /// Data subblock size (`data_block_size / 32`, §7.6).
+    pub fn data_sub_size(&self) -> u64 {
+        self.data_block_size() >> self.sub_shift
+    }
+
+    /// Number of 64 KiB system blocks covered by one full data block (`1..=256`).
+    pub fn data_block_mult(&self) -> u64 {
+        1u64 << self.data_block_shift.saturating_sub(self.block_shift)
+    }
+
+    /// Number of 2 KiB system subblocks in one full data block (`32..=8192`).
+    pub fn data_block_sys_subs(&self) -> u16 {
+        (u64::from(self.subs_per_block()) * self.data_block_mult()) as u16
+    }
+
     pub fn subs_per_block(&self) -> u32 {
         1 << self.sub_shift
     }
@@ -329,6 +351,28 @@ impl Geometry {
             return Err(FsError::Corrupt);
         }
         Ok((block, sub_off))
+    }
+
+    /// `(first_physical_block, sub_offset, n_sys_blocks)` of `a` spanning
+    /// `nsub` system subblocks: either `1..=subs_per_block` subblocks inside
+    /// one 64 KiB system block, or a block-aligned run of `k = nsub / subs_per_block`
+    /// contiguous 64 KiB system blocks (large data block / fragment, §7.6).
+    pub fn addr_span(&self, a: DiskAddr, nsub: u16) -> Result<(u64, u32, u64), FsError> {
+        let s = self.subs_per_block();
+        if u32::from(nsub) <= s {
+            let (block, sub_off) = self.addr_sub(a, nsub)?;
+            return Ok((block, sub_off, 1));
+        }
+        if !u32::from(nsub).is_multiple_of(s) {
+            return Err(FsError::Corrupt);
+        }
+        let block = self.addr_block(a)?;
+        let k = u64::from(nsub) / u64::from(s);
+        let d = self.disk(a.disk)?;
+        if block.checked_add(k).is_none_or(|e| e > d.n_blocks) {
+            return Err(FsError::Corrupt);
+        }
+        Ok((block, 0, k))
     }
 
     /// Absolute byte offset of an address on its NSD.
@@ -557,6 +601,7 @@ mod tests {
             fs_id: [1; 16],
             fs_id_lo: 0x0101_0101_0101_0101,
             block_shift: 16,
+            data_block_shift: 16,
             sub_shift: 5,
             inode_size: 4096,
             n_regions: 64,

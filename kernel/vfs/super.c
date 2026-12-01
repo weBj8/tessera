@@ -863,6 +863,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 			err = TESS_RUN(s, tess_fs_getattr(s->fs, TESS_ROOT_INO,
 							  &root));
 		s->block_size = tess_fs_block_size(s->fs);
+		s->sys_block_size = tess_fs_sys_block_size(s->fs);
 		{
 			u64 ru = 0;
 

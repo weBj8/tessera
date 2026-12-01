@@ -539,6 +539,8 @@ pub struct Mkfs {
     pub n_ino_regions: u32,
     /// Inode record size in bytes (`0`: default 1024; supported: 1024 or 2048, §7.5).
     pub inode_size: u32,
+    /// log2 of regular-file data block size (`0`: default 16 = 64 KiB; `16..=24`, §7.6).
+    pub data_block_shift: u8,
 }
 
 impl Mkfs {
@@ -548,6 +550,7 @@ impl Mkfs {
             || self.journal_bytes == 0
             || self.n_ino_regions > (1 << 20)
             || !matches!(self.inode_size, 0 | 1024 | 2048)
+            || !(self.data_block_shift == 0 || (16..=24).contains(&self.data_block_shift))
             || self.pools.is_empty()
             || self.pools.len() > MAX_POOLS
             || usize::from(self.default_pool) >= self.pools.len()

@@ -129,12 +129,35 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
     /// Logical blocks the block map of `d` can address: every tail pointer
     /// over `MAX_LEVELS` levels, at most `i64::MAX` bytes (§7.5).
     pub(crate) fn max_blocks(&self, d: &inode::DiskInode) -> u64 {
-        let bs = self.geo.block_size() as u64;
+        let bs = if d.mode & tess_format::inode::mode::S_IFMT == tess_format::inode::mode::S_IFREG {
+            self.geo.data_block_size()
+        } else {
+            self.geo.block_size() as u64
+        };
         let tail = tail_ptr_count(self.geo.inode_size, d.xattr_len) as u64;
         span(self.per_ind() as u64, MAX_LEVELS)
             .and_then(|s| s.checked_mul(tail))
             .unwrap_or(u64::MAX)
             .min(i64::MAX as u64 / bs)
+    }
+
+    /// System subblocks (`2 KiB` units) for a regular-file tail fragment of
+    /// `bytes` (`1..=data_block_size`, §7.6): `2 KiB` granularity up to
+    /// `64 KiB`, then multiples of `data_sub_size` up to `data_block_size`.
+    pub(crate) fn tail_want_nsub(&self, bytes: u64) -> u16 {
+        let dbs = self.geo.data_block_size();
+        let full = self.geo.data_block_sys_subs();
+        if bytes >= dbs {
+            return full;
+        }
+        let sys_bs = self.geo.block_size() as u64;
+        let sub = self.geo.sub_size();
+        if bytes <= sys_bs {
+            return (bytes.div_ceil(sub) as u16).clamp(1, self.geo.subs_per_block() as u16);
+        }
+        let dsub = self.geo.data_sub_size().max(sys_bs);
+        let rounded = bytes.div_ceil(dsub) * dsub;
+        ((rounded / sub) as u16).clamp(self.geo.subs_per_block() as u16, full)
     }
 
     fn ind_expect(&self, ino: u64, gen_: u32, level: u8, first: u64) -> tess_format::block::Expect {
@@ -409,9 +432,9 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
         if inline_bytes.is_empty() {
             return self.put_inode(ino, &d2);
         }
-        let s = self.geo.subs_per_block() as u16;
-        let min_nsub = (saved_size.div_ceil(self.geo.sub_size()) as u16).clamp(1, s);
-        let nsub = first_nsub.max(min_nsub).min(s);
+        let full = self.geo.data_block_sys_subs();
+        let min_nsub = self.tail_want_nsub(saved_size.max(1));
+        let nsub = first_nsub.max(min_nsub).min(full);
         let (p, n) = self.alloc_file_data_sub(ino, &d2, 0, nsub)?;
         if p.replicas().count() < usize::from(n) {
             self.tx.x().short.push(ino);
@@ -530,28 +553,28 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
         need_bytes: u32,
     ) -> Result<Option<u16>, FsError> {
         let alloc = create != Create::No;
-        let bs = self.geo.block_size() as u64;
+        let dbs = self.geo.data_block_size();
+        let d_sub = self.geo.data_block_sys_subs();
         let s_sub = self.geo.subs_per_block() as u16;
+        let mut is_reg = false;
         if ino >= super::geo::sysino::FIRST_USER {
             let d0 = self.inode(ino)?;
+            is_reg =
+                d0.mode & tess_format::inode::mode::S_IFMT == tess_format::inode::mode::S_IFREG;
             if d0.flags & inode::iflags::INLINE_DATA != 0 {
                 if !alloc {
                     return Ok(None);
                 }
-                if d0.mode & tess_format::inode::mode::S_IFMT == tess_format::inode::mode::S_IFREG {
+                if is_reg {
                     let want0 = if logical > 0
                         || !self.has_subblocks
                         || create != Create::Data
-                        || u64::from(need_bytes) >= bs
+                        || u64::from(need_bytes) >= dbs
                     {
-                        s_sub
+                        d_sub
                     } else {
                         let bytes = u64::from(need_bytes.max(1)).max(d0.size);
-                        if bytes >= bs {
-                            s_sub
-                        } else {
-                            (bytes.div_ceil(self.geo.sub_size()) as u16).clamp(1, s_sub)
-                        }
+                        self.tail_want_nsub(bytes)
                     };
                     self.promote_inline(ino, want0)?;
                 }
@@ -568,32 +591,29 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
                 ),
             )?;
         }
+        if !is_reg {
+            return Ok(Some(s_sub));
+        }
         let want_nsub = if !alloc
             || !self.has_subblocks
-            || ino < super::geo::sysino::FIRST_USER
             || create != Create::Data
-            || u64::from(need_bytes) >= bs
+            || u64::from(need_bytes) >= dbs
         {
-            s_sub
+            d_sub
         } else {
             let d_cur = self.inode(ino)?;
-            if d_cur.mode & tess_format::inode::mode::S_IFMT != tess_format::inode::mode::S_IFREG
-                || d_cur.size > (logical + 1).saturating_mul(bs)
+            if d_cur.size > (logical + 1).saturating_mul(dbs)
                 || self.next_mapped(ino, logical + 1)?.is_some()
             {
-                s_sub
+                d_sub
             } else {
-                let cur_in_blk = if d_cur.size > logical.saturating_mul(bs) {
-                    (d_cur.size - logical * bs).min(bs)
+                let cur_in_blk = if d_cur.size > logical.saturating_mul(dbs) {
+                    (d_cur.size - logical * dbs).min(dbs)
                 } else {
                     0
                 };
                 let bytes = u64::from(need_bytes.max(1)).max(cur_in_blk);
-                if bytes >= bs {
-                    s_sub
-                } else {
-                    (bytes.div_ceil(self.geo.sub_size()) as u16).clamp(1, s_sub)
-                }
+                self.tail_want_nsub(bytes)
             }
         };
         Ok(Some(want_nsub))
@@ -636,7 +656,7 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
         logical: u64,
         create: Create,
     ) -> Result<Option<Mapped>, FsError> {
-        let bs = self.geo.block_size() as u32;
+        let bs = self.geo.data_block_size() as u32;
         self.bmap_bytes(ino, logical, create, bs)
     }
 

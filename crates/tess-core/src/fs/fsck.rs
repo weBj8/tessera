@@ -457,11 +457,9 @@ impl<L: crate::sync::LockBackend> Fs<L> {
                         ));
                         continue;
                     }
-                    let (b, sub_off) = match geo.addr_sub(a, nsub) {
-                        Ok((b, sub_off)) if geo.disk(a.disk).is_ok_and(|d| b < d.n_blocks) => {
-                            (b, sub_off)
-                        }
-                        _ => {
+                    let (b0, sub_off, n_blk) = match geo.addr_span(a, nsub) {
+                        Ok(v) => v,
+                        Err(_) => {
                             r.problems.push(format!(
                                 "inode {ino}: block address {}:{} (nsub {nsub}) out of range",
                                 a.disk, a.sub
@@ -469,15 +467,29 @@ impl<L: crate::sync::LockBackend> Fs<L> {
                             continue;
                         }
                     };
-                    let m = super::alloc::subblock_mask(sub_off, nsub, s_sub);
-                    let entry = refs.entry((a.disk, b)).or_insert((0, ino));
-                    if entry.0 & m != 0 {
-                        r.problems.push(format!(
-                            "block {}:{b}: referenced by inodes {} and {ino}",
-                            a.disk, entry.1
-                        ));
+                    if n_blk == 1 {
+                        let m = super::alloc::subblock_mask(sub_off, nsub, s_sub);
+                        let entry = refs.entry((a.disk, b0)).or_insert((0, ino));
+                        if entry.0 & m != 0 {
+                            r.problems.push(format!(
+                                "block {}:{b0}: referenced by inodes {} and {ino}",
+                                a.disk, entry.1
+                            ));
+                        }
+                        entry.0 |= m;
+                    } else {
+                        for j in 0..n_blk {
+                            let b = b0 + j;
+                            let entry = refs.entry((a.disk, b)).or_insert((0, ino));
+                            if entry.0 != 0 {
+                                r.problems.push(format!(
+                                    "block {}:{b}: referenced by inodes {} and {ino}",
+                                    a.disk, entry.1
+                                ));
+                            }
+                            entry.0 = u32::MAX;
+                        }
                     }
-                    entry.0 |= m;
                 }
             }
             // The inode file's first block (named by the descriptor) and the
@@ -1075,7 +1087,7 @@ impl<L: crate::sync::LockBackend> Fs<L> {
             // size).
             let end = match c.inode(ino) {
                 Ok(_) if meta => u64::MAX,
-                Ok(d) => d.size.div_ceil(bs),
+                Ok(d) => d.size.div_ceil(c.geo.data_block_size()),
                 Err(_) => 0,
             };
             Ok(((out, nx.filter(|n| *n < end)), took_barrier))

@@ -2056,12 +2056,21 @@ int32_t tess_fs_mount(struct tess_fs *f, struct tess_ts now);
 void tess_fs_set_cache_bytes(struct tess_fs *f, size_t bytes);
 
 /**
- * File system block size (valid after mount).
+ * File system regular-file data block size (valid after mount).
  *
  * # Safety
  * `f` must be live.
  */
 uint64_t tess_fs_block_size(const struct tess_fs *f);
+
+/**
+ * File system system/metadata block size (`64 KiB`, valid after mount; unit
+ * of `AllocMap` and `pool_stats` block counts).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint64_t tess_fs_sys_block_size(const struct tess_fs *f);
 
 /**
  * Largest file size of the mounted file system (`s_maxbytes`).

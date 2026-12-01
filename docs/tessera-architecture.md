@@ -131,7 +131,7 @@ These GPFS features are left out. Tessera doesn't offer them, rather than offeri
 - **Tiebreaker disks.** Quorum is a Raft majority of quorum nodes only.
 - **Data shipping, MPI-IO hints.** Several nodes write one file at once through byte-range tokens (§9.2), reaching every disk through its NSD server; directories and files do have metanodes (§9.8, §9.9) for metadata updates without handing tokens back and forth.
 - **Separate allocation manager and quota manager nodes.** Each file system's manager serves allocation and quota keys; nodes allocate from regions and draw quota shares under tokens.
-- **Per-pool block sizes.** Every pool uses 64 KiB blocks (32 subblocks of 2 KiB).
+- **Per-pool block sizes.** Metadata blocks are 64 KiB (32 subblocks of 2 KiB); regular-file data block size is chosen once at file system creation (`64 KiB` to `16 MiB`, `--block-size`, §7.6) and applies across all pools.
 - **More than 16 pools**, adding pools after creation, external pools, HSM, AFM, cloud tiering.
 - **Encryption, compression, deduplication, erasure coding.**
 - **Online fsck.** `tess fs fsck` runs with the file system unmounted everywhere.
@@ -167,7 +167,7 @@ These GPFS features are left out. Tessera doesn't offer them, rather than offeri
 | Failure group (FG) | NSDs that can fail together (by default one per node). Copies of a block go to different failure groups | failure group |
 | Storage pool | A named set of a file system's disks. `system` holds all metadata | storage pool |
 | Disk (of a file system) | One NSD in a file system's disk table, numbered from 1 | disk |
-| Block | 64 KiB, the unit of data allocation, striping and replication | block |
+| Block | Metadata block (64 KiB) or regular-file data block (`64 KiB` to `16 MiB`, `--block-size`), the unit of allocation, striping and replication | block |
 | Subblock | 2 KiB, the unit inode records are cached and journaled in | subblock |
 | Copy | One of a block's 1 to 3 replicas, each on another failure group | replica |
 | Stale copy | A copy that missed a write while its disk was down | missed update |
@@ -424,9 +424,10 @@ struct DiskInode {               // 1 KiB record: fixed part + tail
 
 ### 7.6 Blocks and subblocks
 
-- Block size 64 KiB in every pool; 32 subblocks of 2 KiB (`sub_shift = 5`). Subblocks are the unit of inode records, tail fragments, quota accounting (`nsub`) and the journal.
-- **Data subblocks and tail fragments** (feature level 12, §18.4): interior blocks of a file (`logical < last_blk`), preallocated blocks (`fallocate`), and streaming full-block writeback groups allocate whole 64 KiB blocks (`nsub = 32`). A regular file above the inline limit and below 64 KiB, or the final non-whole block at EOF of a multi-block file, allocates `ceil(tail_bytes / 2 KiB)` contiguous subblocks (`1..=31`) on each replica's disk; subsequent appends extend the subblock run in place when the trailing subblocks of every replica's physical block are free and unshared, or relocate to a larger subblock run or full block. Subblock fragments (`nsub < 32`) are never marked `UNWRITTEN`.
-- Directory blocks, indirect blocks, extended attribute blocks and system file blocks are metadata blocks of one whole block (`nsub = 32`) each.
+- Metadata block size is 64 KiB (`sys_block_shift = 16`, 32 subblocks of 2 KiB, `sub_shift = 5`) in every file system. Subblocks of 2 KiB are the unit of inode records, quota accounting (`nsub`), allocation map bitmaps and the journal.
+- **Selectable data block size** (`INCOMPAT_LARGE_BLOCK`, `--block-size 64K..16M`): `FsDescriptor::data_block_shift` (16..=24; 0 in older descriptors means 16) selects the regular-file data block size (`64 KiB` to `16 MiB`) at creation time, with 32 data subblocks per data block (`data_sub_size = data_block_size / 32`). Every `BlockPtr::nsub` continues to count 2 KiB system subblocks (`32..=8192` fits in `u16`), so a full 4 MiB data block spans 64 contiguous 64 KiB blocks (`nsub = 2048`) allocated inside one allocation-map segment; indirect blocks, directory blocks, extended attribute blocks, journals and system files stay 64 KiB (`nsub = 32`). Larger data blocks reduce leaf pointers, indirect blocks and truncate/delete transaction counts proportionally (by 64× at 4 MiB vs. 64 KiB).
+- **Data subblocks and tail fragments** (feature level 12, §18.4): interior blocks of a file (`logical < last_blk`), preallocated blocks (`fallocate`), and streaming full-block writeback groups allocate whole data blocks (`nsub = data_block_size / 2 KiB`). A regular file above the inline limit and below `data_block_size`, or the final non-whole block at EOF of a multi-block file, allocates a tight tail fragment: `ceil(tail_bytes / 2 KiB)` contiguous 2 KiB subblocks (`1..=31`) when `tail_bytes <= 64 KiB`, or multiples of `data_sub_size` (allocated as contiguous 64 KiB blocks) when `tail_bytes > 64 KiB`; subsequent appends extend a single-block subblock run in place when trailing subblocks of every replica's physical block are free and unshared, or relocate to a larger fragment or full data block. Tail fragments (`nsub < full_nsub`) are never marked `UNWRITTEN`.
+- Directory blocks, indirect blocks, extended attribute blocks and system file blocks are metadata blocks of one whole 64 KiB block (`nsub = 32`) each.
 
 ### 7.7 Allocation maps
 
@@ -1553,7 +1554,7 @@ A release passes every step, the pjdfstest POSIX compliance suite, chaos three r
 | Token management | File system manager per file system (sticky failover, `tess fs set-manager`) + 64 HRW token partitions across `--manager` nodes, rebuilt per partition from reports | §9.7, §15.2 |
 | Recovery of a withdrawn mount | Like a failed node, without expelling it | §15.5 |
 | Journal | Physical commit groups and physiological logical redo records (`UnitPatch`, feature level 14), checkpoint before giving up a token | §8 |
-| Data block size | 64 KiB everywhere | §7.6 |
+| Data block size | Selectable at creation (`64 KiB` to `16 MiB`, 32 subblocks); metadata stays 64 KiB | §7.6 |
 | Admin authentication | One cluster key, MACs, replay guard | §20.2 |
 | S3 | GPFS CES S3 (NooBaa NSFS): objects are files, buckets directories, accounts user IDs; a process of its own on S3 nodes; plain HTTP behind a TLS proxy | §18a |
 

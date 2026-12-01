@@ -54,12 +54,15 @@ pub mod features {
     pub const INCOMPAT_DIR_INLINE: u64 = 1 << 5;
     /// incompat: physiological logical redo (`UnitPatch`) journal records (§8.1, §18.4).
     pub const INCOMPAT_LOGICAL_LOG: u64 = 1 << 6;
+    /// incompat: selectable regular-file data block size (`64 KiB..=16 MiB`, §7.6).
+    pub const INCOMPAT_LARGE_BLOCK: u64 = 1 << 7;
     pub const INCOMPAT_SUPPORTED: u64 = INCOMPAT_SNAP_SPACES
         | INCOMPAT_TIERING
         | INCOMPAT_FILESET_LINKS
         | INCOMPAT_SUBBLOCKS
         | INCOMPAT_DIR_INLINE
-        | INCOMPAT_LOGICAL_LOG;
+        | INCOMPAT_LOGICAL_LOG
+        | INCOMPAT_LARGE_BLOCK;
     pub const RO_COMPAT_SUPPORTED: u64 = 0;
 }
 
@@ -111,6 +114,9 @@ pub struct FsDescriptor {
     /// Copies of each log slot's journal (§8; 0 in older descriptors means
     /// `def_repl_meta`).
     pub log_copies: u8,
+    /// log2 of the regular-file data block size (`16..=24`, i.e., `64 KiB..=16 MiB`;
+    /// 0 in older descriptors means `sys_block_shift`, §7.6).
+    pub data_block_shift: u8,
 }
 
 /// Most disks holding the descriptor (GPFS: 5 with 5 failure groups).
@@ -164,6 +170,7 @@ impl FsDescriptor {
         state: FsState::Clean,
         desc_disks: [0; MAX_DESC_DISKS],
         log_copies: 0,
+        data_block_shift: 0,
     };
 
     /// Effective journal copy count (0 on legacy descriptors falls back to
@@ -173,6 +180,16 @@ impl FsDescriptor {
             self.def_repl_meta.max(1)
         } else {
             self.log_copies
+        }
+    }
+
+    /// Effective log2 regular-file data block size (0 on legacy descriptors
+    /// falls back to `sys_block_shift`).
+    pub fn effective_data_block_shift(&self) -> u8 {
+        if self.data_block_shift == 0 {
+            self.sys_block_shift
+        } else {
+            self.data_block_shift
         }
     }
 
@@ -217,6 +234,10 @@ impl FsDescriptor {
             return Err(FormatError::OutOfRange);
         }
         if !(16..=24).contains(&self.sys_block_shift)
+            || (self.data_block_shift != 0
+                && !(self.sys_block_shift..=24).contains(&self.data_block_shift))
+            || (self.data_block_shift > self.sys_block_shift
+                && self.incompat & features::INCOMPAT_LARGE_BLOCK == 0)
             || !(crate::region::MIN_SUB_SHIFT..=crate::region::MAX_SUB_SHIFT)
                 .contains(&self.sys_sub_shift)
             || self.n_regions_meta == 0
@@ -320,6 +341,7 @@ impl FsDescriptor {
             w.u32(*d)?;
         }
         w.u8(self.log_copies)?;
+        w.u8(self.data_block_shift)?;
         // Remainder of the payload stays zero (reserved).
         Ok(())
     }
@@ -366,6 +388,7 @@ impl FsDescriptor {
             *d = r.u32()?;
         }
         self.log_copies = r.u8()?;
+        self.data_block_shift = r.u8()?;
         r.zeros(r.remaining())
     }
 }

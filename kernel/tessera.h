@@ -506,6 +506,7 @@ struct tess_sb {
 	bool adding;			/* tess fs add-disk on this mount */
 	char *name;			/* file system name (mount source) */
 	u64 block_size;
+	u64 sys_block_size;
 	u32 rec_per_unit;		/* sub_size / inode_size, constant */
 	struct delayed_work sync_work;
 	/* A commit started early, dirty metadata half way to the journal's

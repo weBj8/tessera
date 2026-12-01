@@ -1273,6 +1273,9 @@ pub unsafe extern "C" fn tess_fs_mkfs(f: *mut tess_fs) -> i32 {
     if r.inode_size != 0 {
         p.inode_size = r.inode_size;
     }
+    if r.data_block_shift != 0 {
+        p.data_block_shift = r.data_block_shift;
+    }
     p.n_ino_regions = if r.n_ino_regions == 0 {
         tess_core::fs::mkfs::default_ino_regions(&disks, p.block_shift, p.repl_meta)
     } else {
@@ -1934,7 +1937,7 @@ fn install_prep_policy(x: &mut Fs, src: &[u8]) {
     x.set_policy(tess_core::policy::parse(src).unwrap_or_default());
 }
 
-/// File system block size (valid after mount).
+/// File system regular-file data block size (valid after mount).
 ///
 /// # Safety
 /// `f` must be live.
@@ -1944,6 +1947,19 @@ pub unsafe extern "C" fn tess_fs_block_size(f: *const tess_fs) -> u64 {
     unsafe { fs_ref(f) }
         .and_then(|f| f.fs.as_ref())
         .map_or(0, Fs::block_size)
+}
+
+/// File system system/metadata block size (`64 KiB`, valid after mount; unit
+/// of `AllocMap` and `pool_stats` block counts).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_sys_block_size(f: *const tess_fs) -> u64 {
+    // SAFETY: caller contract.
+    unsafe { fs_ref(f) }
+        .and_then(|f| f.fs.as_ref())
+        .map_or(0, Fs::sys_block_size)
 }
 
 /// Largest file size of the mounted file system (`s_maxbytes`).

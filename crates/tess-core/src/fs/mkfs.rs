@@ -79,6 +79,8 @@ pub struct MkfsParams {
     pub name: [u8; 64],
     pub hash_salt: [u8; 16],
     pub block_shift: u8,
+    /// log2 of regular-file data block size (`16..=24`, i.e., `64 KiB..=16 MiB`, §7.6).
+    pub data_block_shift: u8,
     pub sub_shift: u8,
     pub inode_size: u32,
     pub n_regions: u32,
@@ -135,6 +137,7 @@ impl MkfsParams {
             name: n,
             hash_salt,
             block_shift: 16,
+            data_block_shift: 16,
             sub_shift: 5,
             inode_size: 1024,
             n_regions: 64,
@@ -509,7 +512,10 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
     }
     let bs = 1u64 << p.block_shift;
     let sub_size = bs >> p.sub_shift;
-    if p.block_shift != 16 || !(5..=10).contains(&p.sub_shift) {
+    if p.block_shift != 16
+        || !(p.block_shift..=24).contains(&p.data_block_shift)
+        || !(5..=10).contains(&p.sub_shift)
+    {
         return Err(FsError::Inval);
     }
     // Pool 0 is `system`; every pool has a disk; only `system` disks hold
@@ -584,6 +590,7 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
         fs_id: p.fs_id,
         fs_id_lo,
         block_shift: p.block_shift,
+        data_block_shift: p.data_block_shift,
         sub_shift: p.sub_shift,
         inode_size: p.inode_size as usize,
         n_regions: p.n_regions,
@@ -1041,11 +1048,15 @@ fn descriptor(
         format_version: FORMAT_VERSION,
         compat: 0,
         ro_compat: 0,
-        incompat: if p.fast_tier_pool.is_some() {
+        incompat: (if p.fast_tier_pool.is_some() {
             tess_format::desc::features::INCOMPAT_TIERING
         } else {
             0
-        },
+        }) | (if p.data_block_shift > p.block_shift {
+            tess_format::desc::features::INCOMPAT_LARGE_BLOCK
+        } else {
+            0
+        }),
         created_at_ns: p.now_ns,
         hash_salt: p.hash_salt,
         inode_size: p.inode_size,
@@ -1080,6 +1091,11 @@ fn descriptor(
             a
         },
         log_copies: geo.log_copies,
+        data_block_shift: if p.data_block_shift > p.block_shift {
+            p.data_block_shift
+        } else {
+            0
+        },
     };
     let mut dblock = vec![0u8; DESC_BLOCK_SIZE];
     desc.encode_block(&mut dblock)?;

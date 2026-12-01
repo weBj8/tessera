@@ -371,6 +371,10 @@ enum FsCmd {
         /// 2 KiB token unit and 1792 B inline data/xattr capacity, §7.5).
         #[arg(long, default_value_t = 1024)]
         inode_size: u32,
+        /// Regular-file data block size (power of two from 64K to 16M,
+        /// e.g. 64K, 256K, 1M, 4M, 16M; metadata stays 64 KiB, §7.6).
+        #[arg(long, value_parser = parse_size)]
+        block_size: Option<u64>,
     },
     /// Delete a file system from the configuration. It must not be
     /// mounted; its disks keep their data until formatted again.
@@ -1219,10 +1223,22 @@ fn run(cli: Cli) -> Res {
             max_meta_copies,
             log_copies,
             inode_size,
+            block_size,
         }) => {
             if !matches!(inode_size, 1024 | 2048) {
                 return Err("--inode-size must be 1024 or 2048".into());
             }
+            let data_block_shift: u8 = match block_size {
+                None => 0,
+                Some(b) => {
+                    if !b.is_power_of_two() || !(65_536..=(16 << 20)).contains(&b) {
+                        return Err(
+                            "--block-size must be a power of two between 64K and 16M".into()
+                        );
+                    }
+                    b.trailing_zeros() as u8
+                }
+            };
             let target_ino_regions = match max_inodes {
                 Some(cnt) => {
                     if cnt == 0 || cnt > (1u64 << 36) {
@@ -1371,6 +1387,7 @@ fn run(cli: Cli) -> Res {
                 quota,
                 n_ino_regions: target_ino_regions.min(256),
                 inode_size,
+                data_block_shift,
             };
             Module::open()?.mkfs(&req)?;
             let (_, c) = api.update(|c| Ok(c.add_fs(f.clone())?))?;

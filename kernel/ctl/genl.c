@@ -905,7 +905,8 @@ static int tess_pool_cmd(struct sk_buff *skb, struct genl_info *info)
 	tess_meta_end(s);
 	if (err)
 		goto put;
-	n = tess_pool_reply(pool, s->block_size, blocks, free_b, moved, copies,
+	n = tess_pool_reply(pool, s->sys_block_size ? s->sys_block_size : s->block_size,
+			    blocks, free_b, moved, copies,
 			    fast_blocks, ill_placed, heat, out, sizeof(out));
 	if (n < 0) {
 		err = n;

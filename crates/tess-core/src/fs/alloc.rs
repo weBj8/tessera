@@ -1418,13 +1418,22 @@ impl<L: LockBackend> Ctx<'_, L> {
     }
 
     pub fn alloc_for(&mut self, u: Use) -> Result<DiskAddr, FsError> {
+        self.alloc_run_for(u, 1)
+    }
+
+    #[inline(never)]
+    pub fn alloc_run_for(&mut self, u: Use, count: u64) -> Result<DiskAddr, FsError> {
+        if count == 0 {
+            return Err(FsError::Inval);
+        }
         let peers = u64::from(self.alloc.n_nodes.saturating_sub(1));
         if !self.freeing {
+            let need = RESERVE_BLOCKS.saturating_add(count.saturating_sub(1));
             let free0 = self.alloc.free_estimate().saturating_sub(self.tx.allocated);
-            let low = RESERVE_BLOCKS.saturating_add(peers * 64);
-            self.reclaim_pool(u16::MAX, None, free0, low, RESERVE_BLOCKS)?;
+            let low = need.saturating_add(peers * 64);
+            self.reclaim_pool(u16::MAX, None, free0, low, need)?;
             let free = self.alloc.free_estimate().saturating_sub(self.tx.allocated);
-            if free <= RESERVE_BLOCKS {
+            if free <= need {
                 if matches!(u, Use::Data(_)) {
                     self.data_nospace = true;
                 }
@@ -1433,10 +1442,11 @@ impl<L: LockBackend> Ctx<'_, L> {
         }
         if u == Use::Data(0) && !self.freeing {
             let rsv = self.pool0_meta_reserve();
+            let need = rsv.saturating_add(count.saturating_sub(1));
             let margin = (peers * 128).min(rsv.saturating_mul(2));
             let mfree0 = self.pool0_meta_free_estimate();
-            self.reclaim_pool(0, Some(0), mfree0, rsv.saturating_add(margin), rsv)?;
-            if self.pool0_meta_free_estimate() <= rsv {
+            self.reclaim_pool(0, Some(0), mfree0, need.saturating_add(margin), need)?;
+            if self.pool0_meta_free_estimate() <= need {
                 self.data_nospace = true;
                 return Err(FsError::NoSpace);
             }
@@ -1469,7 +1479,7 @@ impl<L: LockBackend> Ctx<'_, L> {
                     if full != (pass == 1) {
                         continue;
                     }
-                    if let Some(b) = self.alloc_in(r, disk)? {
+                    if let Some(b) = self.alloc_run_in(r, disk, count)? {
                         if self.op.is_some() {
                             self.tx.x().hints().disk_rotors.push((r, (di + 1) % nd));
                         } else {
@@ -1564,6 +1574,20 @@ impl<L: LockBackend> Ctx<'_, L> {
     }
 
     pub fn alloc_on_rec(&mut self, u: Use, disk: u32, rec: bool) -> Result<DiskAddr, FsError> {
+        self.alloc_run_on_rec(u, disk, 1, rec)
+    }
+
+    #[inline(never)]
+    pub fn alloc_run_on_rec(
+        &mut self,
+        u: Use,
+        disk: u32,
+        count: u64,
+        rec: bool,
+    ) -> Result<DiskAddr, FsError> {
+        if count == 0 {
+            return Err(FsError::Inval);
+        }
         let down = if rec {
             self.alloc.is_down_not_recovering(disk)
         } else {
@@ -1587,7 +1611,7 @@ impl<L: LockBackend> Ctx<'_, L> {
                 if full != (pass == 1) {
                     continue;
                 }
-                if let Some(b) = self.alloc_in(r, disk)? {
+                if let Some(b) = self.alloc_run_in(r, disk, count)? {
                     return Ok(self.geo.block_addr(disk, b));
                 }
             }
@@ -1595,7 +1619,7 @@ impl<L: LockBackend> Ctx<'_, L> {
         Err(FsError::NoSpace)
     }
 
-    fn alloc_in(&mut self, r: u32, disk: u32) -> Result<Option<u64>, FsError> {
+    fn alloc_run_in(&mut self, r: u32, disk: u32, count: u64) -> Result<Option<u64>, FsError> {
         let d = *self.geo.disk(disk)?;
         let (first, end) = self.geo.region_blocks(&d, r);
         let cap = self.geo.seg_capacity();
@@ -1622,30 +1646,58 @@ impl<L: LockBackend> Ctx<'_, L> {
                 let n = u64::from(seg.info().n_blocks);
                 let start = lo.saturating_sub(seg_first);
                 let stop = (hi - seg_first).min(n);
-                let found = (start..stop).find(|b| {
-                    seg.block_bits(*b as u32)
-                        .is_some_and(|bits| bits.iter().all(|x| *x == 0))
-                        && !alloc_ref.is_quarantined(disk, seg_first + b)
-                });
+                let found = if count == 1 {
+                    (start..stop).find(|b| {
+                        seg.block_bits(*b as u32)
+                            .is_some_and(|bits| bits.iter().all(|x| *x == 0))
+                            && !alloc_ref.is_quarantined(disk, seg_first + b)
+                    })
+                } else if u64::from(seg.free_full()) < count || stop.saturating_sub(start) < count {
+                    None
+                } else {
+                    let mut run_start = start;
+                    let mut run_len = 0u64;
+                    let mut hit = None;
+                    for b in start..stop {
+                        let free_b = seg
+                            .block_bits(b as u32)
+                            .is_some_and(|bits| bits.iter().all(|x| *x == 0))
+                            && !alloc_ref.is_quarantined(disk, seg_first + b);
+                        if free_b {
+                            if run_len == 0 {
+                                run_start = b;
+                            }
+                            run_len += 1;
+                            if run_len >= count {
+                                hit = Some(run_start);
+                                break;
+                            }
+                        } else {
+                            run_len = 0;
+                        }
+                    }
+                    hit
+                };
                 if let Some(b) = found {
                     let s = self.geo.subs_per_block();
                     let ff = self.block_mut(&a, &exp, |pl| {
                         let mut g = Segment::new(pl)?;
-                        g.set_range(b as u32, 0, s, true, false)?;
+                        for j in 0..count {
+                            g.set_range((b + j) as u32, 0, s, true, false)?;
+                        }
                         Ok(g.as_ref().free_full())
                     })?;
                     self.seg_changed(&d, r, k, ff);
+                    let next_hint = seg_first + b + count;
                     if self.op.is_some() {
-                        self.tx
-                            .x()
-                            .hints()
-                            .block_hints
-                            .push((r, disk, seg_first + b + 1));
+                        self.tx.x().hints().block_hints.push((r, disk, next_hint));
                     } else {
-                        self.alloc.set_region_hint(r, disk, seg_first + b + 1);
+                        self.alloc.set_region_hint(r, disk, next_hint);
                     }
-                    self.tx.allocated += 1;
-                    self.tx.x().allocated_disks.push(disk);
+                    self.tx.allocated += count;
+                    for _ in 0..count {
+                        self.tx.x().allocated_disks.push(disk);
+                    }
                     return Ok(Some(seg_first + b));
                 }
                 k += 1;
@@ -1667,8 +1719,14 @@ impl<L: LockBackend> Ctx<'_, L> {
     #[inline(never)]
     pub fn alloc_sub_for(&mut self, u: Use, nsub: u16) -> Result<DiskAddr, FsError> {
         let s = self.geo.subs_per_block();
-        if nsub == 0 || u32::from(nsub) > s {
+        if nsub == 0 {
             return Err(FsError::Inval);
+        }
+        if u32::from(nsub) > s {
+            if !u32::from(nsub).is_multiple_of(s) || nsub > self.geo.data_block_sys_subs() {
+                return Err(FsError::Inval);
+            }
+            return self.alloc_run_for(u, u64::from(nsub) / u64::from(s));
         }
         if u32::from(nsub) == s {
             return self.alloc_for(u);
@@ -1753,8 +1811,14 @@ impl<L: LockBackend> Ctx<'_, L> {
         rec: bool,
     ) -> Result<DiskAddr, FsError> {
         let s = self.geo.subs_per_block();
-        if nsub == 0 || u32::from(nsub) > s {
+        if nsub == 0 {
             return Err(FsError::Inval);
+        }
+        if u32::from(nsub) > s {
+            if !u32::from(nsub).is_multiple_of(s) || nsub > self.geo.data_block_sys_subs() {
+                return Err(FsError::Inval);
+            }
+            return self.alloc_run_on_rec(u, disk, u64::from(nsub) / u64::from(s), rec);
         }
         if u32::from(nsub) == s {
             return self.alloc_on_rec(u, disk, rec);
@@ -1792,7 +1856,7 @@ impl<L: LockBackend> Ctx<'_, L> {
 
     #[inline(never)]
     pub fn alloc_sub_ptr(&mut self, u: Use, n: u8, nsub: u16) -> Result<BlockPtr, FsError> {
-        if u32::from(nsub) >= self.geo.subs_per_block() {
+        if u32::from(nsub) == self.geo.subs_per_block() {
             return self.alloc_ptr(u, n);
         }
         let first = self.alloc_sub_for(u, nsub)?;
@@ -1972,6 +2036,9 @@ impl<L: LockBackend> Ctx<'_, L> {
             return Ok(true);
         }
         let s = self.geo.subs_per_block();
+        if u32::from(new_nsub) > s || u32::from(old_nsub) > s {
+            return Ok(false);
+        }
         let Ok((block, sub_off)) = self.geo.addr_sub(a, old_nsub) else {
             return Ok(false);
         };
@@ -2035,31 +2102,63 @@ impl<L: LockBackend> Ctx<'_, L> {
         idempotent: bool,
     ) -> Result<(), FsError> {
         let d = *self.geo.disk(a.disk)?;
-        let (block, sub_off) = self.geo.addr_sub(a, nsub)?;
-        let r = self.geo.block_region(&d, block)?;
-        let (first, _) = self.geo.region_blocks(&d, r);
+        let (block, sub_off, n_blocks) = self.geo.addr_span(a, nsub)?;
         let cap = self.geo.seg_capacity();
-        let rel = block - first;
-        let (sa, exp) = self.segment(r, a.disk, rel / cap)?;
         let s = self.geo.subs_per_block();
-        let b = (rel % cap) as u32;
-        let (ff, whole) = self.block_mut(&sa, &exp, |pl| {
-            let mut g = Segment::new(pl)?;
-            g.set_range(b, sub_off, u32::from(nsub), false, idempotent)?;
-            let sr = g.as_ref();
-            let now_empty = sr
-                .block_bits(b)
-                .is_some_and(|bits| bits.iter().all(|x| *x == 0));
-            Ok((sr.free_full(), now_empty))
-        })?;
-        self.seg_changed(&d, r, rel / cap, ff);
-        let mask = subblock_mask(sub_off, nsub, s);
-        self.tx.freed.push(super::cache::FreedSpan {
-            disk: a.disk,
-            block,
-            mask,
-            whole,
-        });
+        if n_blocks == 1 {
+            let r = self.geo.block_region(&d, block)?;
+            let (first, _) = self.geo.region_blocks(&d, r);
+            let rel = block - first;
+            let (sa, exp) = self.segment(r, a.disk, rel / cap)?;
+            let b = (rel % cap) as u32;
+            let (ff, whole) = self.block_mut(&sa, &exp, |pl| {
+                let mut g = Segment::new(pl)?;
+                g.set_range(b, sub_off, u32::from(nsub), false, idempotent)?;
+                let sr = g.as_ref();
+                let now_empty = sr
+                    .block_bits(b)
+                    .is_some_and(|bits| bits.iter().all(|x| *x == 0));
+                Ok((sr.free_full(), now_empty))
+            })?;
+            self.seg_changed(&d, r, rel / cap, ff);
+            let mask = subblock_mask(sub_off, nsub, s);
+            self.tx.freed.push(super::cache::FreedSpan {
+                disk: a.disk,
+                block,
+                mask,
+                whole,
+            });
+            return Ok(());
+        }
+        let mut cur = block;
+        let end_blk = block + n_blocks;
+        while cur < end_blk {
+            let r = self.geo.block_region(&d, cur)?;
+            let (first, reg_end) = self.geo.region_blocks(&d, r);
+            let rel = cur - first;
+            let seg_k = rel / cap;
+            let seg_end = (first + (seg_k + 1) * cap).min(reg_end).min(end_blk);
+            let run = seg_end - cur;
+            let b0 = (rel % cap) as u32;
+            let (sa, exp) = self.segment(r, a.disk, seg_k)?;
+            let ff = self.block_mut(&sa, &exp, |pl| {
+                let mut g = Segment::new(pl)?;
+                for j in 0..run {
+                    g.set_range(b0 + j as u32, 0, s, false, idempotent)?;
+                }
+                Ok(g.as_ref().free_full())
+            })?;
+            self.seg_changed(&d, r, seg_k, ff);
+            for j in 0..run {
+                self.tx.freed.push(super::cache::FreedSpan {
+                    disk: a.disk,
+                    block: cur + j,
+                    mask: u32::MAX,
+                    whole: true,
+                });
+            }
+            cur = seg_end;
+        }
         Ok(())
     }
 

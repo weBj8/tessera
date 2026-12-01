@@ -8673,3 +8673,164 @@ fn ctime_is_strictly_monotonic_across_backward_clock_skew() {
     );
     drive(&mut fs, &mut d, |x| x.unmount(t_edge)).unwrap();
 }
+
+/// Selectable 4 MiB data block size (`INCOMPAT_LARGE_BLOCK`, §7.6):
+/// - metadata blocks stay 64 KiB (`sys_block_size() == 64 KiB`), regular-file data
+///   blocks are 4 MiB (`block_size() == 4 MiB`);
+/// - small files keep 2 KiB subblock granularity and grow smoothly through 128 KiB
+///   data subblocks up to full 4 MiB contiguous extents;
+/// - 1 TiB indirect block count and delete transaction count (`FREE_BATCH = 1024`)
+///   drop by 64x compared to 64 KiB data blocks;
+/// - live multi-block allocate, trim, and offline `fsck` pass cleanly.
+#[test]
+fn large_data_block_4mib_reduces_indirects_and_delete_txs_by_64x() {
+    use tess_core::fs::bmap::Create;
+    use tess_format::inode::ptrs_per_ind;
+
+    // 1. Exact 1 TiB pointer/indirect/delete-transaction ratio (64 KiB vs 4 MiB).
+    let tib: u64 = 1 << 40;
+    let per_ind = ptrs_per_ind(65_536) as u64;
+    let free_batch = 1024u64;
+    let ptrs_64k = tib / (64 << 10);
+    let ptrs_4m = tib / (4 << 20);
+    assert_eq!(ptrs_64k / ptrs_4m, 64);
+    let ind_64k = ptrs_64k.div_ceil(per_ind) + ptrs_64k.div_ceil(per_ind).div_ceil(per_ind);
+    let ind_4m = ptrs_4m.div_ceil(per_ind) + ptrs_4m.div_ceil(per_ind).div_ceil(per_ind);
+    let tx_64k = ptrs_64k.div_ceil(free_batch);
+    let tx_4m = ptrs_4m.div_ceil(free_batch);
+    assert_eq!(tx_64k / tx_4m, 64);
+    assert!(
+        (60..=66).contains(&(ind_64k / ind_4m)),
+        "expected ~64x indirect reduction: ind_64k={ind_64k}, ind_4m={ind_4m}"
+    );
+
+    // 2. Live 4 MiB data-block file system (`data_block_shift = 22`).
+    let mut d = Disks::new(&[256 * MB]);
+    let id = [0x6c; 16];
+    let mut p = MkfsParams::new(id, b"bigblk", [0x17; 16], 1, 1_000_000_000);
+    p.journal_bytes = 4 * MB;
+    p.data_block_shift = 22; // 4 MiB regular-file data blocks; 64 KiB metadata
+    p.n_regions = 4; // 64 MiB per region (plenty of contiguous 4 MiB runs)
+    let md: Vec<MkfsDisk> = d
+        .labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| MkfsDisk::new(*l, i as u32 + 1))
+        .collect();
+    for r in mkfs(&p, &md).unwrap() {
+        assert!(d.exec(r).is_none());
+    }
+
+    let mut fs = d.mount(id, 0);
+    drive(&mut fs, &mut d, |x| x.enable_subblocks()).unwrap();
+    assert_eq!(fs.block_size(), 4 * MB);
+    assert_eq!(fs.sys_block_size(), 64 * 1024);
+
+    // Small file: 3 KiB -> allocates only 2 x 2 KiB subblocks (4 KiB = 8 sectors).
+    let small = create(&mut fs, &mut d, ROOT, "small", mode::S_IFREG | 0o644).unwrap();
+    let (sloc, _, sblen, _) = drive(&mut fs, &mut d, |x| {
+        x.map_copies_bytes(small, 0, 3000, Create::Data)
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(sblen, 4096);
+    let pat_small: Vec<u8> = (0..3000u32).map(|i| (i * 13 + 7) as u8).collect();
+    d.put(sloc, &pat_small);
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            small,
+            SetAttr {
+                size: Some(3000),
+                grow: true,
+                ..Default::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.getattr(small)).unwrap().blocks,
+        8
+    );
+
+    // Grow past 64 KiB (to 200 KiB): allocates 2 data subblocks = 256 KiB (512 sectors).
+    let (sloc2, _, sblen2, _) = drive(&mut fs, &mut d, |x| {
+        x.map_copies_bytes(small, 0, 200 * 1024, Create::Data)
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(sblen2, 256 * 1024);
+    assert_eq!(d.read(sloc2, 3000), pat_small);
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            small,
+            SetAttr {
+                size: Some(200 * 1024),
+                grow: true,
+                ..Default::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.getattr(small)).unwrap().blocks,
+        512
+    );
+
+    // Large file: 32 MiB = 8 logical 4 MiB blocks -> fits directly in the inode tail (0 indirect blocks!).
+    let big = create(&mut fs, &mut d, ROOT, "big32m", mode::S_IFREG | 0o644).unwrap();
+    for blk in 0..8u64 {
+        let (loc, _, blen, _) = drive(&mut fs, &mut d, |x| {
+            x.map_copies_bytes(big, blk, 4 * MB as u32, Create::Whole)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(blen, 4 * MB as u32);
+        d.put(loc, &vec![(blk as u8).wrapping_add(0x41); 4 * MB as usize]);
+        drive(&mut fs, &mut d, |x| x.written(big, blk)).unwrap();
+    }
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            big,
+            SetAttr {
+                size: Some(32 * MB),
+                grow: true,
+                ..Default::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    // 32 MiB = 65536 512-byte sectors, ZERO indirect blocks (vs 512 blocks + 1 indirect on 64 KiB FS).
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.getattr(big)).unwrap().blocks,
+        32 * MB / 512
+    );
+    let exts = drive(&mut fs, &mut d, |x| x.extents_bytes(big, 0, 16)).unwrap();
+    let total_ext_bytes: u64 = exts.iter().map(|e| e.2).sum();
+    assert_eq!(total_ext_bytes, 32 * MB);
+
+    // Trim with budget = 4 -> 2 freeing batches of 4 + 1 final empty check = 3 calls
+    // (vs 129 calls for 32 MiB in 64 KiB blocks!).
+    let mut trims = 0u32;
+    while !drive(&mut fs, &mut d, |x| x.trim(big, 0, 4)).unwrap() {
+        trims += 1;
+    }
+    trims += 1;
+    assert_eq!(
+        trims, 3,
+        "32 MiB in 4 MiB blocks with budget=4 takes 2 freeing batches + 1 final check"
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.getattr(big)).unwrap().blocks,
+        0
+    );
+
+    // Remount and offline fsck: 0 problems!
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    let mut fs = d.mount(id, 0);
+    assert_eq!(fs.block_size(), 4 * MB);
+    let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
+}
