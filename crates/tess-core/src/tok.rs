@@ -1458,6 +1458,8 @@ struct Held {
     segs: Segs,
     rpins: Vec<(Range64, Mode)>,
     revoking_range: Range64,
+    /// Monotonic per-bucket LRU tick updated on grant, pin and touch (§9.5).
+    lru_tick: u64,
 }
 
 impl Held {
@@ -1476,6 +1478,7 @@ impl Held {
             segs: Vec::new(),
             rpins: Vec::new(),
             revoking_range: Range64 { start: 0, end: 0 },
+            lru_tick: 0,
         }
     }
 }
@@ -1564,6 +1567,31 @@ const GIVEN_UP_KEEP: usize = 16384;
 /// Given-up grants remembered per [`LocalTokBucket`] (generous headroom for hash spread).
 const GIVEN_UP_KEEP_PER_BUCKET: usize = 512;
 
+/// Maximum evicted-inode token candidates buffered per [`LocalTokBucket`] (§9.5).
+const EVICTED_KEEP_PER_BUCKET: usize = 4096;
+
+/// Whether `key` is a user-scope token eligible for LRU / shrinker reclamation (§9.5).
+/// System files, global barriers, allocator regions and quota ledgers are pinned
+/// in cache (they are few and hot).
+pub fn is_reclaimable_key(key: &TokenKey, inos_per_unit: u64) -> bool {
+    let first = crate::fs::geo::sysino::FIRST_USER;
+    match *key {
+        TokenKey::InodeObj { ino }
+        | TokenKey::Range { ino }
+        | TokenKey::Open { ino }
+        | TokenKey::Flock { ino }
+        | TokenKey::Xattr { ino }
+        | TokenKey::Metanode { ino }
+        | TokenKey::Inode { ino } => ino >= first,
+        TokenKey::DirBlock { dir, .. } | TokenKey::DirName { dir, .. } => dir >= first,
+        TokenKey::InodeRec { unit } => unit.saturating_mul(inos_per_unit.max(1)) >= first,
+        TokenKey::FsGlobal { .. }
+        | TokenKey::AllocRegion { .. }
+        | TokenKey::InoRegion { .. }
+        | TokenKey::Quota { .. } => false,
+    }
+}
+
 /// One hash bucket of a mount's local token cache (§11.2).
 ///
 /// Each bucket can be detached from [`TokClient`] and locked independently by
@@ -1584,6 +1612,11 @@ pub struct LocalTokBucket {
     /// Per-partition and FSM grant sequence floors (`epoch << 40`).
     min_seq_part: Vec<u64>,
     min_seq_fsm: u64,
+    /// Monotonic LRU clock for this bucket (§9.5).
+    lru_clock: u64,
+    /// Keys whose VFS inode was evicted (preferred reclaim candidates, §9.5).
+    evicted: alloc::collections::VecDeque<TokenKey>,
+    evicted_set: alloc::collections::BTreeSet<TokenKey>,
 }
 
 impl LocalTokBucket {
@@ -1610,12 +1643,15 @@ impl LocalTokBucket {
         })
     }
 
-    /// Mark the token used (clears the post-grant grace).
+    /// Mark the token used (clears the post-grant grace and updates LRU).
     pub fn touch(&mut self, key: &TokenKey) {
         if let Some(h) = self.toks.get_mut(key) {
+            self.lru_clock = self.lru_clock.wrapping_add(1);
+            h.lru_tick = self.lru_clock;
             h.fresh = false;
             h.used = true;
             self.fresh.remove(key);
+            self.evicted_set.remove(key);
         }
     }
 
@@ -1626,6 +1662,8 @@ impl LocalTokBucket {
         match self.toks.get_mut(key) {
             Some(h) if h.revoking => Pin::Revoking,
             Some(h) if covers(h.mode, mode) => {
+                self.lru_clock = self.lru_clock.wrapping_add(1);
+                h.lru_tick = self.lru_clock;
                 h.pins += 1;
                 h.used = true;
                 if mode == Mode::Xw {
@@ -1635,6 +1673,7 @@ impl LocalTokBucket {
                     h.fresh = false;
                     self.fresh.remove(key);
                 }
+                self.evicted_set.remove(key);
                 Pin::Pinned
             }
             _ => Pin::Acquire,
@@ -1679,6 +1718,8 @@ impl LocalTokBucket {
         if !covers_range(&h.segs, r, mode) {
             return Pin::Acquire;
         }
+        self.lru_clock = self.lru_clock.wrapping_add(1);
+        h.lru_tick = self.lru_clock;
         h.rpins.push((r, mode));
         h.pins += 1;
         h.used = true;
@@ -1689,6 +1730,7 @@ impl LocalTokBucket {
             h.fresh = false;
             self.fresh.remove(key);
         }
+        self.evicted_set.remove(key);
         Pin::Pinned
     }
 
@@ -1824,8 +1866,11 @@ impl LocalTokBucket {
                 self.cached_count -= 1;
             }
             e.seq = seq;
+            self.lru_clock = self.lru_clock.wrapping_add(1);
+            e.lru_tick = self.lru_clock;
             e.fresh = true;
             self.fresh.insert(key);
+            self.evicted_set.remove(&key);
             if contended && now_ms != 0 {
                 e.hold_until_ms = now_ms + HOLD_MS;
                 e.used = false;
@@ -2035,14 +2080,36 @@ impl LocalTokBucket {
     }
 
     pub fn can_shed(&self, key: &TokenKey, idle: bool) -> bool {
-        !key.is_range()
-            && self.toks.get(key).is_some_and(|h| {
-                h.pins == 0 && !h.revoking && (h.mode == Mode::Xw || (idle && h.mode == Mode::Ro))
-            })
+        self.can_shed_any(key, idle, false)
+    }
+
+    /// Whether `key` can be voluntarily relinquished right now; when `allow_range`
+    /// is true (only for evicted inodes whose page cache is already gone), also
+    /// permits relinquishing unpinned `Range` keys (§9.5).
+    pub fn can_shed_any(&self, key: &TokenKey, idle: bool, allow_range: bool) -> bool {
+        if key.is_range() {
+            if !allow_range {
+                return false;
+            }
+            return self.toks.get(key).is_some_and(|h| {
+                h.pins == 0
+                    && h.rpins.is_empty()
+                    && !h.revoking
+                    && !h.segs.is_empty()
+                    && (idle || h.segs.iter().all(|(_, m)| *m == Mode::Xw))
+            });
+        }
+        self.toks.get(key).is_some_and(|h| {
+            h.pins == 0 && !h.revoking && (h.mode == Mode::Xw || (idle && h.mode == Mode::Ro))
+        })
     }
 
     pub fn shed(&mut self, key: &TokenKey, idle: bool) -> bool {
-        if !self.can_shed(key, idle) {
+        self.shed_any(key, idle, false)
+    }
+
+    pub fn shed_any(&mut self, key: &TokenKey, idle: bool, allow_range: bool) -> bool {
+        if !self.can_shed_any(key, idle, allow_range) {
             return false;
         }
         let seq = match self.toks.remove(key) {
@@ -2055,8 +2122,78 @@ impl LocalTokBucket {
             None => 0,
         };
         self.fresh.remove(key);
+        self.evicted_set.remove(key);
         self.give_up(*key, seq);
         true
+    }
+
+    /// Record a held key of a VFS-evicted inode as a preferred reclaim candidate (§9.5).
+    pub fn note_evicted_key(&mut self, key: TokenKey) {
+        if !self.toks.contains_key(&key) {
+            return;
+        }
+        if self.evicted_set.insert(key) {
+            if self.evicted.len() >= EVICTED_KEEP_PER_BUCKET
+                && let Some(old) = self.evicted.pop_front()
+            {
+                self.evicted_set.remove(&old);
+            }
+            self.evicted.push_back(key);
+        }
+    }
+
+    /// Drain up to `limit` reclaimable keys from this bucket's evicted-inode queue.
+    pub fn pop_evicted(&mut self, limit: usize, idle: bool, out: &mut Vec<(TokenKey, bool)>) {
+        let mut popped = 0;
+        while popped < limit {
+            let Some(k) = self.evicted.pop_front() else {
+                break;
+            };
+            if !self.evicted_set.remove(&k) {
+                continue;
+            }
+            if self.can_shed_any(&k, idle, true) {
+                out.push((k, true));
+                popped += 1;
+            }
+        }
+    }
+
+    /// Collect up to `limit` oldest-LRU unpinned, non-revoking user metadata
+    /// keys in this bucket (`(lru_tick, key)`). Uses a bounded max-heap to avoid
+    /// sorting algorithms with large kernel stack frames.
+    #[inline(never)]
+    pub fn sample_lru(
+        &self,
+        limit: usize,
+        idle: bool,
+        inos_per_unit: u64,
+        out: &mut Vec<(u64, TokenKey)>,
+    ) {
+        if limit == 0 || self.cached_count == 0 {
+            return;
+        }
+        let mut heap: alloc::collections::BinaryHeap<(u64, TokenKey)> =
+            alloc::collections::BinaryHeap::with_capacity(limit.min(self.cached_count) + 1);
+        for (&k, h) in &self.toks {
+            if k.is_range()
+                || h.pins != 0
+                || h.revoking
+                || !is_reclaimable_key(&k, inos_per_unit)
+                || !(h.mode == Mode::Xw || (idle && h.mode == Mode::Ro))
+            {
+                continue;
+            }
+            if heap.len() < limit {
+                heap.push((h.lru_tick, k));
+            } else if let Some(&(max_t, _)) = heap.peek()
+                && h.lru_tick < max_t
+            {
+                heap.pop();
+                heap.push((h.lru_tick, k));
+            }
+        }
+        out.extend(heap);
     }
 
     fn new_server(&mut self) {
@@ -2174,6 +2311,8 @@ impl LocalTokBucket {
             out.push((k, Mode::Nl, Range64::FULL));
         }
         self.fresh.clear();
+        self.evicted.clear();
+        self.evicted_set.clear();
     }
 }
 
@@ -2184,6 +2323,8 @@ pub struct TokClient {
     buckets: Vec<Option<alloc::boxed::Box<LocalTokBucket>>>,
     /// Per-requester report snapshots being sent in pages ([`TokClient::report_page_for`]).
     report_snaps: BTreeMap<NodeId, Vec<tess_proto::msg::HeldToken>>,
+    /// Round-robin bucket cursor for LRU token reclamation (§9.5).
+    reclaim_rotor: usize,
 }
 
 impl Default for TokClient {
@@ -2205,6 +2346,7 @@ impl TokClient {
         Self {
             buckets,
             report_snaps: BTreeMap::new(),
+            reclaim_rotor: 0,
         }
     }
 
@@ -2546,8 +2688,96 @@ impl TokClient {
         self.bucket(key).is_some_and(|b| b.can_shed(key, idle))
     }
 
+    pub fn can_shed_any(&self, key: &TokenKey, idle: bool, allow_range: bool) -> bool {
+        self.bucket(key)
+            .is_some_and(|b| b.can_shed_any(key, idle, allow_range))
+    }
+
     pub fn shed(&mut self, key: &TokenKey, idle: bool) -> bool {
         self.bucket_mut(key).is_some_and(|b| b.shed(key, idle))
+    }
+
+    pub fn shed_any(&mut self, key: &TokenKey, idle: bool, allow_range: bool) -> bool {
+        self.bucket_mut(key)
+            .is_some_and(|b| b.shed_any(key, idle, allow_range))
+    }
+
+    /// Record a VFS-evicted user inode's held keys as preferred reclaim candidates (§9.5).
+    pub fn note_evicted_inode(&mut self, ino: u64) {
+        if ino < crate::fs::geo::sysino::FIRST_USER {
+            return;
+        }
+        let keys = [
+            TokenKey::InodeObj { ino },
+            TokenKey::Range { ino },
+            TokenKey::Open { ino },
+            TokenKey::Flock { ino },
+            TokenKey::Xattr { ino },
+            TokenKey::Metanode { ino },
+        ];
+        for k in keys {
+            if let Some(b) = self.bucket_mut(&k) {
+                b.note_evicted_key(k);
+            }
+        }
+    }
+
+    /// Select up to `max_pick` unpinned, non-revoking user-scope keys to
+    /// relinquish (§9.5): evicted-inode candidates first (`from_evicted = true`),
+    /// then oldest-LRU metadata keys across buckets (`from_evicted = false`).
+    #[inline(never)]
+    pub fn pick_reclaim(
+        &mut self,
+        max_pick: usize,
+        idle: bool,
+        inos_per_unit: u64,
+    ) -> Vec<(TokenKey, bool)> {
+        if max_pick == 0 {
+            return Vec::new();
+        }
+        let n_b = self.buckets.len();
+        if n_b == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(max_pick.min(1024));
+        let start = self.reclaim_rotor % n_b;
+        for step in 0..n_b {
+            if out.len() >= max_pick {
+                break;
+            }
+            let idx = (start + step) % n_b;
+            let rem = max_pick - out.len();
+            if let Some(Some(b)) = self.buckets.get_mut(idx) {
+                b.pop_evicted(rem, idle, &mut out);
+            }
+        }
+        if out.len() < max_pick {
+            let need = max_pick - out.len();
+            let per_bucket = need.div_ceil(n_b).max(2);
+            let mut lru: Vec<(u64, TokenKey)> = Vec::new();
+            for step in 0..n_b {
+                let idx = (start + step) % n_b;
+                if let Some(Some(b)) = self.buckets.get(idx) {
+                    b.sample_lru(per_bucket, idle, inos_per_unit, &mut lru);
+                }
+            }
+            let mut seen = alloc::collections::BTreeSet::new();
+            for &(k, _) in &out {
+                seen.insert(k);
+            }
+            let mut picked = 0usize;
+            for (_, k) in lru {
+                if picked >= need {
+                    break;
+                }
+                if seen.insert(k) {
+                    out.push((k, false));
+                    picked += 1;
+                }
+            }
+        }
+        self.reclaim_rotor = (start + 1) % n_b;
+        out
     }
 
     pub fn take_all(&mut self) -> TokRelinquish {
@@ -4132,5 +4362,72 @@ mod tests {
         c.take_all();
         assert_eq!(c.cached(), 0);
         check(&c);
+    }
+
+    #[test]
+    fn reclaim_bounds_cached_tokens_and_prefers_evicted_inodes() {
+        let mut c = TokClient::new();
+        let cap = 512usize;
+        let target = cap * 3 / 4;
+
+        // System / barrier / allocator keys must never be reclaimed.
+        let sys_keys = [
+            TokenKey::FsGlobal { what: 1 },
+            TokenKey::AllocRegion { pool: 0, region: 0 },
+            TokenKey::InoRegion { region: 0 },
+            TokenKey::InodeObj { ino: 1 },
+        ];
+        for (i, k) in sys_keys.iter().enumerate() {
+            c.granted(*k, Mode::Ro, (i + 1) as u64);
+        }
+
+        // Traverse 3,000 user files (4 keys each = 12,000 tokens without cap),
+        // reclaiming whenever we cross `cap`, like a deep `find` walk (§9.5).
+        let mut seq = 100u64;
+        let first = crate::fs::geo::sysino::FIRST_USER;
+        for i in 0..3000u64 {
+            let ino = first + i;
+            c.granted(TokenKey::InodeObj { ino }, Mode::Ro, seq);
+            seq += 1;
+            c.granted_range_at(TokenKey::Range { ino }, Mode::Ro, Range64::FULL, seq, 0);
+            seq += 1;
+            c.granted(TokenKey::InodeRec { unit: ino / 4 }, Mode::Ro, seq);
+            seq += 1;
+            if i >= 64 {
+                // Simulate VFS evicting older inodes as the walk advances.
+                c.note_evicted_inode(first + i - 64);
+            }
+            if c.cached() > cap {
+                let want = c.cached() - target;
+                let picks = c.pick_reclaim(want, true, 4);
+                for (k, from_evicted) in picks {
+                    assert!(is_reclaimable_key(&k, 4));
+                    assert!(c.shed_any(&k, true, from_evicted));
+                }
+            }
+        }
+        assert!(
+            c.cached() <= cap,
+            "cached tokens {} exceeded cap {cap}",
+            c.cached()
+        );
+        // All system keys survived untouched.
+        for k in &sys_keys {
+            assert_eq!(c.mode(k), Mode::Ro);
+        }
+
+        // Re-pinning an evicted inode clears its evicted flag so its Range key
+        // is not treated as evicted.
+        let reopen = first + 5000;
+        let kr = TokenKey::Range { ino: reopen };
+        c.granted_range_at(kr, Mode::Ro, Range64::FULL, seq + 1, 0);
+        c.note_evicted_inode(reopen);
+        assert_eq!(c.pin_range(&kr, Mode::Ro, Range64::FULL), Pin::Pinned);
+        c.unpin_range(&kr, Mode::Ro, Range64::FULL);
+        let picks = c.pick_reclaim(1024, true, 4);
+        assert!(
+            !picks.iter().any(|&(k, ev)| k == kr && ev),
+            "re-pinned inode Range token must not be reclaimed as evicted"
+        );
     }
 }

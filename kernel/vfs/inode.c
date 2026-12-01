@@ -2322,6 +2322,145 @@ void tess_shed_work(struct work_struct *work)
 	tess_shed(container_of(work, struct tess_sb, shed_work));
 }
 
+#define TESS_RECLAIM_BATCH 512
+
+void tess_tok_maybe_reclaim(struct tess_sb *s, int delta)
+{
+	int cur = atomic_add_return(delta, &s->tok_cached);
+	unsigned int soft;
+
+	if (cur < 0) {
+		atomic_set(&s->tok_cached, 0);
+		return;
+	}
+	if (delta <= 0 || !READ_ONCE(s->mounted) || !tm.job_wq)
+		return;
+	soft = tess_max_tokens() * 7 / 8;
+	if (cur > (int)soft && (cur & 63) == 0)
+		queue_work(tm.job_wq, &s->reclaim_work);
+}
+
+static void drain_evict_ring(struct tess_sb *s)
+{
+	u64 batch[64];
+	u32 n;
+
+	for (;;) {
+		unsigned long flags;
+		u32 i;
+
+		spin_lock_irqsave(&s->evict_lock, flags);
+		n = min_t(u32, s->evict_count, ARRAY_SIZE(batch));
+		for (i = 0; i < n; i++) {
+			batch[i] = s->evict_ring[s->evict_head];
+			s->evict_head = (s->evict_head + 1) %
+					ARRAY_SIZE(s->evict_ring);
+		}
+		s->evict_count -= n;
+		spin_unlock_irqrestore(&s->evict_lock, flags);
+		if (!n)
+			break;
+		tess_tok_all_lock(s);
+		tess_fs_tok_note_evicted(s->fs, batch, n);
+		tess_tok_all_unlock(s);
+	}
+}
+
+static u32 reclaim_now(struct tess_sb *s, u32 max_drop, u32 *wait)
+{
+	u64 *obj_inos = NULL, *xattr_inos = NULL;
+	u32 n_obj = 0, n_xattr = 0, went, i;
+	u32 cap = min_t(u32, max_drop, TESS_RECLAIM_BATCH);
+	u8 idle = !atomic_read(&s->tok_inflight);
+
+	obj_inos = kmalloc_array(cap, sizeof(*obj_inos), GFP_NOFS);
+	xattr_inos = kmalloc_array(cap, sizeof(*xattr_inos), GFP_NOFS);
+	tess_ctl_lock();
+	tess_tok_all_lock(s);
+	went = tess_fs_tok_reclaim(s->fs, tm.node, cap, idle, wait,
+				   obj_inos, obj_inos ? cap : 0, &n_obj,
+				   xattr_inos, xattr_inos ? cap : 0, &n_xattr);
+	atomic_set(&s->tok_cached, tess_fs_tok_cached(s->fs));
+	tess_tok_all_unlock(s);
+	tess_unlock(s);
+	if (went) {
+		atomic_long_inc(&s->rec_all);
+		atomic_long_inc(&s->obj_all);
+	}
+	tess_run_actions();
+	tess_ctl_unlock();
+	for (i = 0; i < n_obj; i++)
+		tess_dircache_invalidate_ino(s, obj_inos[i]);
+	for (i = 0; i < n_xattr; i++)
+		tess_forget_acls(s, TESS_KEY_XATTR, xattr_inos[i]);
+	kfree(obj_inos);
+	kfree(xattr_inos);
+	return went;
+}
+
+/*
+ * Bounded token cache reclamation (§9.5): drains VFS-evicted inode hints,
+ * relinquishes excess user-scope tokens down to 3/4 of max_tokens (or
+ * shrinker demand), committing and checkpointing at most once per pass for
+ * dirty XW keys. Re-queues itself between 512-key batches to yield meta_rwsem.
+ */
+void tess_tok_reclaim_work(struct work_struct *work)
+{
+	struct tess_sb *s = container_of(work, struct tess_sb, reclaim_work);
+	unsigned int cap = tess_max_tokens();
+	unsigned int soft = cap * 7 / 8;
+	unsigned int target = cap * 3 / 4;
+	unsigned int floor = max_t(unsigned int, 1024U, cap / 8);
+	u32 cached, want, drop, wait = 0, went;
+
+	tess_lock(s);
+	if (!READ_ONCE(s->mounted) || READ_ONCE(s->expelled) ||
+	    READ_ONCE(s->withdrawn)) {
+		tess_unlock(s);
+		return;
+	}
+	drain_evict_ring(s);
+	tess_tok_all_lock(s);
+	cached = tess_fs_tok_cached(s->fs);
+	tess_tok_all_unlock(s);
+	atomic_set(&s->tok_cached, cached);
+
+	want = (u32)max(0, atomic_xchg(&s->reclaim_want, 0));
+	if (cached <= soft && want == 0) {
+		tess_unlock(s);
+		return;
+	}
+	if (want > 0) {
+		u32 shrink_tgt = cached > want ? cached - want : 0;
+
+		target = min_t(unsigned int, target, max_t(u32, shrink_tgt, floor));
+	}
+	if (cached <= target) {
+		tess_unlock(s);
+		return;
+	}
+	drop = min_t(u32, cached - target, TESS_RECLAIM_BATCH);
+	went = reclaim_now(s, drop, &wait);
+	if (wait > 0 && went < drop && READ_ONCE(s->mounted) &&
+	    !READ_ONCE(s->expelled) && !READ_ONCE(s->withdrawn)) {
+		int err;
+
+		tess_lock(s);
+		err = tess_commit_unlocked(s, true);
+		if (!err)
+			err = TESS_RUN(s, tess_fs_checkpoint(s->fs));
+		if (err) {
+			tess_unlock(s);
+			return;
+		}
+		went += reclaim_now(s, drop - went, &wait);
+	}
+	if (went > 0 && atomic_read(&s->tok_cached) > (int)target &&
+	    READ_ONCE(s->mounted) && !READ_ONCE(s->expelled) &&
+	    !READ_ONCE(s->withdrawn))
+		queue_work(tm.job_wq, &s->reclaim_work);
+}
+
 /* Forget the queue (a withdrawn or failed mount): orphans stay orphans. */
 void tess_reap_drop(struct tess_sb *s)
 {
@@ -2678,6 +2817,26 @@ void tess_evict_inode(struct inode *inode)
 	if (s) {
 		tess_range_ro_drop_inode(inode);
 		tess_open_cache_drop(inode);
+		if (!tess_is_snap_ino(inode->i_ino) && READ_ONCE(s->mounted)) {
+			unsigned long flags;
+			u32 cnt;
+
+			spin_lock_irqsave(&s->evict_lock, flags);
+			if (s->evict_count < ARRAY_SIZE(s->evict_ring)) {
+				u32 tail = (s->evict_head + s->evict_count) %
+					   ARRAY_SIZE(s->evict_ring);
+
+				s->evict_ring[tail] = inode->i_ino;
+				s->evict_count++;
+			}
+			cnt = s->evict_count;
+			spin_unlock_irqrestore(&s->evict_lock, flags);
+			if (tm.job_wq &&
+			    (cnt >= ARRAY_SIZE(s->evict_ring) / 2 ||
+			     atomic_read(&s->tok_cached) >
+				(int)(tess_max_tokens() * 7 / 8)))
+				queue_work(tm.job_wq, &s->reclaim_work);
+		}
 	}
 	/* `freed`: the metanode that unlinked it frees it (§9.8). */
 	if (inode->i_nlink || !s || READ_ONCE(s->expelled) ||

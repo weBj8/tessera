@@ -282,6 +282,8 @@ u32 tess_tok_granted_key(struct tess_sb *s, u32 kt, u64 ino, u32 got, u64 seq,
 	held = tess_tb_granted(s->tok_buckets[b], kt, ino, got, seq, now_ms);
 	mutex_unlock(&s->tok_lock[b]);
 	up_read(&s->tok_rwsem);
+	if (held)
+		tess_tok_maybe_reclaim(s, 1);
 	return held;
 }
 
@@ -304,6 +306,8 @@ bool tess_tok_granted_range_key(struct tess_sb *s, u64 ino, u32 got, u64 start,
 	up_read(&s->tok_rwsem);
 	if (!ok)
 		added->end = 0;
+	else
+		tess_tok_maybe_reclaim(s, 1);
 	return ok != 0;
 }
 
@@ -323,6 +327,8 @@ u32 tess_tok_granted_extra_key(struct tess_sb *s, u32 kt, u64 ino, u32 got,
 				     &added->start, &added->end);
 	mutex_unlock(&s->tok_lock[b]);
 	up_read(&s->tok_rwsem);
+	if (held)
+		tess_tok_maybe_reclaim(s, 1);
 	return held;
 }
 

@@ -579,6 +579,16 @@ struct tess_sb {
 	/* Gives back the tokens of inode record units freed here
 	 * (tess_shed_work, §9.8); queued after each batch of reaps. */
 	struct work_struct shed_work;
+	/* Bounded token cache reclamation (§9.5): tracks approximate cached
+	 * token count, shrinker demand, VFS-evicted user inodes, and background
+	 * reclaim work. */
+	atomic_t tok_cached;
+	atomic_t reclaim_want;
+	spinlock_t evict_lock;
+	u64 evict_ring[256];
+	u32 evict_head;
+	u32 evict_count;
+	struct work_struct reclaim_work;
 	/* Inodes open here whose Open token another node asked for in XW
 	 * (to free it, unlinked there): their last close here looks at the
 	 * link count again (tess_file_release). */
@@ -1425,6 +1435,7 @@ int tess_parallel(struct workqueue_struct *wq, int n,
  * node, and the node's cap on their I/O in MiB/s (0: none). */
 extern unsigned int tess_job_workers;
 size_t tess_meta_cache_bytes(void);
+unsigned int tess_max_tokens(void);
 int tess_job_throttle(size_t bytes, u64 start_ns);
 bool tess_fg_active(void);
 static inline void tess_fg_touch(void)
@@ -1514,6 +1525,8 @@ int tess_reap_here(struct tess_sb *s, u64 ino, u32 gen);
 void tess_reap_work(struct work_struct *work);
 void tess_shed(struct tess_sb *s);
 void tess_shed_work(struct work_struct *work);
+void tess_tok_reclaim_work(struct work_struct *work);
+void tess_tok_maybe_reclaim(struct tess_sb *s, int delta);
 void tess_reap_flush(struct tess_sb *s);
 void tess_reap_flush_statfs(struct tess_sb *s);
 int tess_reap_commit(struct tess_sb *s);

@@ -5439,6 +5439,139 @@ pub unsafe extern "C" fn tess_fs_tok_shed(
     went
 }
 
+/// Number of cached tokens currently held on this mount.
+/// Needs all token bucket locks (`tess_tok_all_lock`).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_cached(f: *const tess_fs) -> u32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs_const(f) }) else {
+        return 0;
+    };
+    u32::try_from(f.tok.cached()).unwrap_or(u32::MAX)
+}
+
+/// Record user inodes recently evicted by Linux VFS as preferred token reclaim
+/// candidates (§9.5). Needs `tess_tok_all_lock`.
+///
+/// # Safety
+/// `f` must be live; `inos` readable for `n` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_note_evicted(f: *mut tess_fs, inos: *const u64, n: u32) {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return;
+    };
+    if inos.is_null() || n == 0 {
+        return;
+    }
+    // SAFETY: caller guarantees `inos` has `n` valid `u64` entries.
+    let slice = unsafe { core::slice::from_raw_parts(inos, n as usize) };
+    for &ino in slice {
+        f.tok.note_evicted_inode(ino);
+    }
+}
+
+/// Voluntarily relinquish up to `max_drop` unpinned, non-revoking user-scope
+/// tokens to keep the token cache within `max_tokens` (§9.5). Prefers tokens of
+/// VFS-evicted inodes first (including their `Range`/`Open`/`Flock` keys), then
+/// oldest-LRU metadata keys.
+///
+/// Metadata keys with dirty or pinned cache units are skipped and counted in
+/// `*wait` so the caller can commit + checkpoint once and call again. Reclaimed
+/// non-evicted `InodeObj` / `Xattr` inodes are written to `obj_inos` /
+/// `xattr_inos` so C can invalidate dircache / ACL caches.
+///
+/// Needs the mount lock, all token bucket locks, and the node lock.
+///
+/// # Safety
+/// `f` and `n` must be live; output pointers writable for their stated capacities.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tess_fs_tok_reclaim(
+    f: *mut tess_fs,
+    n: *mut tess_node,
+    max_drop: u32,
+    idle: u8,
+    wait: *mut u32,
+    obj_inos: *mut u64,
+    max_obj: u32,
+    n_obj: *mut u32,
+    xattr_inos: *mut u64,
+    max_xattr: u32,
+    n_xattr: *mut u32,
+) -> u32 {
+    // SAFETY: caller contract.
+    let (Some(f), Some(n)) = (unsafe { fs(f) }, unsafe { node(n) }) else {
+        return 0;
+    };
+    let Some(x) = f.fs.as_mut() else {
+        return 0;
+    };
+    let inos_per_unit = x
+        .geometry()
+        .map_or(2, |g| (g.sub_size() / (g.inode_size.max(1) as u64)).max(1));
+    let idle = idle != 0;
+    let picks = f.tok.pick_reclaim(max_drop as usize, idle, inos_per_unit);
+    let mut keys = Vec::new();
+    let mut waiting = 0u32;
+    let mut obj_cnt = 0u32;
+    let mut xattr_cnt = 0u32;
+
+    for (k, from_evicted) in picks {
+        let is_meta = matches!(
+            k,
+            TokenKey::InodeObj { .. }
+                | TokenKey::InodeRec { .. }
+                | TokenKey::DirBlock { .. }
+                | TokenKey::DirName { .. }
+                | TokenKey::Xattr { .. }
+        );
+        if is_meta {
+            if !x.drop_key(k) {
+                waiting = waiting.saturating_add(1);
+                continue;
+            }
+            if !f.tok.shed_any(&k, idle, false) {
+                continue;
+            }
+            if !from_evicted {
+                match k {
+                    TokenKey::InodeObj { ino } if !obj_inos.is_null() && obj_cnt < max_obj => {
+                        // SAFETY: caller guarantees `obj_inos` holds `max_obj` u64s.
+                        unsafe { *obj_inos.add(obj_cnt as usize) = ino };
+                        obj_cnt += 1;
+                    }
+                    TokenKey::Xattr { ino } if !xattr_inos.is_null() && xattr_cnt < max_xattr => {
+                        // SAFETY: caller guarantees `xattr_inos` holds `max_xattr` u64s.
+                        unsafe { *xattr_inos.add(xattr_cnt as usize) = ino };
+                        xattr_cnt += 1;
+                    }
+                    _ => {}
+                }
+            }
+            keys.push((k, Mode::Nl, Range64::FULL));
+        } else if from_evicted && f.tok.shed_any(&k, idle, true) {
+            keys.push((k, Mode::Nl, Range64::FULL));
+        }
+    }
+
+    // SAFETY: caller contract.
+    unsafe {
+        put(wait, waiting);
+        put(n_obj, obj_cnt);
+        put(n_xattr, xattr_cnt);
+    }
+    let went = u32::try_from(keys.len()).unwrap_or(u32::MAX);
+    if !keys.is_empty() {
+        n.svc
+            .tok_relinquish(0, f.prep.fs_id, tess_proto::msg::TokRelinquish { keys });
+    }
+    went
+}
+
 /// Before its unlink ships to the directory's metanode, the node using
 /// inode `ino` gives up the inode's record unit (§9.8): the metanode
 /// takes it to change the link count and finds it free, where it revoked

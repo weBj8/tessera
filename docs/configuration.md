@@ -203,6 +203,7 @@ Node settings of `tessera.ko`, in `/etc/modprobe.d/tessera.conf`
 | --- | --- | --- |
 | `tcp_conns` | 4 | TCP connections per peer pair when both nodes support pooling (§13.1, GPFS `maxTcpConnsPerNodeConn`): one control connection plus auxiliary NSD data connections. 1 to 16 |
 | `meta_cache_mb` | 0 | Per-mount metadata cache cap in MiB (§11.10, GPFS `pagepool` / `maxStatCache`): `0` auto-sizes `clamp(totalram / 64, 64, 2048)`; writing `16..=16384` in `/sys/module/tessera/parameters/meta_cache_mb` resizes all active mounts online |
+| `max_tokens` | 0 | Per-mount cached token cap (§9.5, GPFS `maxFilesToCache`): `0` auto-sizes `clamp(totalram / 32 KiB, 16384, 524288)` (~131,072 on 4 GiB); writing `1024..=4194304` in `/sys/module/tessera/parameters/max_tokens` updates all active mounts online |
 | `job_workers` | 4 | Files this node moves at once in a block copy job (repair, replication, restripe, disk emptying, migration; §18.2, GPFS `pitWorkerThreadsPerNode`), and default worker count (`1..=16`) for `tess policy run` and automatic policy passes (§17.3). 1 to 64 |
 | `job_mibps` | 0 | Cap on this node's block copy job I/O in MiB/s (GPFS QoS, the maintenance class); 0 for none |
 | `job_qos` | Y | Foreground-aware maintenance QoS (§18.2, GPFS `mmchqos --qos maintenance`): scales job I/O down to 25% of `job_mibps` (or 64 MiB/s when `job_mibps` is 0) and yields `ISCAN` batches early while foreground VFS I/O was active within the last 250 ms |

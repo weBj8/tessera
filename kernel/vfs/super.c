@@ -469,6 +469,7 @@ static void tess_put_super(struct super_block *sb)
 	cancel_delayed_work_sync(&s->reap_work);
 	/* The tokens go back with the rest (tess_sb_free). */
 	cancel_work_sync(&s->shed_work);
+	cancel_work_sync(&s->reclaim_work);
 	if (READ_ONCE(s->withdrawn)) {
 		/* Another node replays (or replayed) its journal. */
 		if (!READ_ONCE(s->retired)) {
@@ -757,6 +758,10 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	init_waitqueue_head(&s->reap_wq);
 	INIT_DELAYED_WORK(&s->reap_work, tess_reap_work);
 	INIT_WORK(&s->shed_work, tess_shed_work);
+	atomic_set(&s->tok_cached, 0);
+	atomic_set(&s->reclaim_want, 0);
+	spin_lock_init(&s->evict_lock);
+	INIT_WORK(&s->reclaim_work, tess_tok_reclaim_work);
 	s->wr_epoch = 1;	/* the core's first write epoch */
 	INIT_DELAYED_WORK(&s->withdraw_work, tess_withdraw_work);
 	INIT_LIST_HEAD(&s->list);
@@ -1014,6 +1019,7 @@ static void tess_kill_sb(struct super_block *sb)
 		cancel_delayed_work_sync(&s->alloc_work);
 		cancel_delayed_work_sync(&s->withdraw_work);
 		cancel_work_sync(&s->shed_work);
+		cancel_work_sync(&s->reclaim_work);
 		tess_sb_free(s);
 	}
 }

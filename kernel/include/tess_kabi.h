@@ -3432,6 +3432,52 @@ void tess_fs_give_back(struct tess_fs *f, uint64_t ino);
 uint32_t tess_fs_tok_shed(struct tess_fs *f, struct tess_node *n, uint32_t *wait);
 
 /**
+ * Number of cached tokens currently held on this mount.
+ * Needs all token bucket locks (`tess_tok_all_lock`).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint32_t tess_fs_tok_cached(const struct tess_fs *f);
+
+/**
+ * Record user inodes recently evicted by Linux VFS as preferred token reclaim
+ * candidates (§9.5). Needs `tess_tok_all_lock`.
+ *
+ * # Safety
+ * `f` must be live; `inos` readable for `n` entries.
+ */
+void tess_fs_tok_note_evicted(struct tess_fs *f, const uint64_t *inos, uint32_t n);
+
+/**
+ * Voluntarily relinquish up to `max_drop` unpinned, non-revoking user-scope
+ * tokens to keep the token cache within `max_tokens` (§9.5). Prefers tokens of
+ * VFS-evicted inodes first (including their `Range`/`Open`/`Flock` keys), then
+ * oldest-LRU metadata keys.
+ *
+ * Metadata keys with dirty or pinned cache units are skipped and counted in
+ * `*wait` so the caller can commit + checkpoint once and call again. Reclaimed
+ * non-evicted `InodeObj` / `Xattr` inodes are written to `obj_inos` /
+ * `xattr_inos` so C can invalidate dircache / ACL caches.
+ *
+ * Needs the mount lock, all token bucket locks, and the node lock.
+ *
+ * # Safety
+ * `f` and `n` must be live; output pointers writable for their stated capacities.
+ */
+uint32_t tess_fs_tok_reclaim(struct tess_fs *f,
+                             struct tess_node *n,
+                             uint32_t max_drop,
+                             uint8_t idle,
+                             uint32_t *wait,
+                             uint64_t *obj_inos,
+                             uint32_t max_obj,
+                             uint32_t *n_obj,
+                             uint64_t *xattr_inos,
+                             uint32_t max_xattr,
+                             uint32_t *n_xattr);
+
+/**
  * Before its unlink ships to the directory's metanode, the node using
  * inode `ino` gives up the inode's record unit (§9.8): the metanode
  * takes it to change the link count and finds it free, where it revoked

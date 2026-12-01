@@ -13,6 +13,7 @@
 #include <linux/module.h>
 #include <linux/random.h>
 #include <linux/sched/signal.h>
+#include <linux/shrinker.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 
@@ -426,6 +427,103 @@ static const struct kernel_param_ops meta_cache_mb_ops = {
 module_param_cb(meta_cache_mb, &meta_cache_mb_ops, &meta_cache_mb,
 		S_IRUGO | S_IWUSR);
 MODULE_PARM_DESC(meta_cache_mb, "metadata cache per mount in MiB (0: auto 1/64 RAM clamped to 64..2048)");
+
+static unsigned int max_tokens;
+
+unsigned int tess_max_tokens(void)
+{
+	unsigned int cap = READ_ONCE(max_tokens);
+
+	if (!cap) {
+		u64 ram_bytes = (u64)totalram_pages() * PAGE_SIZE;
+
+		/* ~32 KiB RAM per cached token key -> 131,072 keys on 4 GiB. */
+		return (unsigned int)clamp_t(u64, ram_bytes >> 15, 16384ULL, 524288ULL);
+	}
+	return clamp_t(unsigned int, cap, 1024U, 4194304U);
+}
+
+static int max_tokens_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int cap;
+	int err;
+
+	err = kstrtouint(val, 0, &cap);
+	if (err)
+		return err;
+	if (cap != 0 && (cap < 1024 || cap > 4194304))
+		return -EINVAL;
+	WRITE_ONCE(max_tokens, cap);
+	if (tm.node && tm.job_wq) {
+		struct tess_sb *s;
+
+		mutex_lock(&tm.mounts_lock);
+		list_for_each_entry(s, &tm.mounts, list) {
+			if (READ_ONCE(s->mounted))
+				queue_work(tm.job_wq, &s->reclaim_work);
+		}
+		mutex_unlock(&tm.mounts_lock);
+	}
+	return 0;
+}
+
+static const struct kernel_param_ops max_tokens_ops = {
+	.set = max_tokens_set,
+	.get = param_get_uint,
+};
+module_param_cb(max_tokens, &max_tokens_ops, &max_tokens, S_IRUGO | S_IWUSR);
+MODULE_PARM_DESC(max_tokens, "cached token cap per mount (0: auto from RAM, 16384..524288)");
+
+static struct shrinker *tess_tok_shrinker;
+
+static unsigned long tess_tok_shrink_count(struct shrinker *sh,
+					   struct shrink_control *sc)
+{
+	unsigned long total = 0;
+	unsigned int floor = max_t(unsigned int, 1024U, tess_max_tokens() / 8);
+	struct tess_sb *s;
+
+	if (!mutex_trylock(&tm.mounts_lock))
+		return 0;
+	list_for_each_entry(s, &tm.mounts, list) {
+		int c;
+
+		if (!READ_ONCE(s->mounted))
+			continue;
+		c = atomic_read(&s->tok_cached);
+		if (c > (int)floor)
+			total += (unsigned long)(c - (int)floor);
+	}
+	mutex_unlock(&tm.mounts_lock);
+	return total;
+}
+
+static unsigned long tess_tok_shrink_scan(struct shrinker *sh,
+					  struct shrink_control *sc)
+{
+	unsigned int floor = max_t(unsigned int, 1024U, tess_max_tokens() / 8);
+	unsigned long want = sc->nr_to_scan ? sc->nr_to_scan : 256;
+	struct tess_sb *s;
+
+	if (!tm.job_wq || !mutex_trylock(&tm.mounts_lock))
+		return SHRINK_STOP;
+	list_for_each_entry(s, &tm.mounts, list) {
+		int c;
+
+		if (!READ_ONCE(s->mounted))
+			continue;
+		c = atomic_read(&s->tok_cached);
+		if (c > (int)floor) {
+			atomic_add((int)min_t(unsigned long, want, 4096UL),
+				   &s->reclaim_want);
+			queue_work(tm.job_wq, &s->reclaim_work);
+		}
+	}
+	mutex_unlock(&tm.mounts_lock);
+	/* Reclamation performs network/journal I/O asynchronously on job_wq to
+	 * avoid direct-reclaim lock inversions. */
+	return SHRINK_STOP;
+}
 
 static DEFINE_SPINLOCK(job_tb_lock);
 static u64 job_tb_next;		/* ktime_get_ns when the cap has room again */
@@ -1067,6 +1165,12 @@ static int __init tessera_init(void)
 	err = tess_fs_register();
 	if (err)
 		goto genl_exit;
+	tess_tok_shrinker = shrinker_alloc(0, "tessera-tok");
+	if (tess_tok_shrinker) {
+		tess_tok_shrinker->count_objects = tess_tok_shrink_count;
+		tess_tok_shrinker->scan_objects = tess_tok_shrink_scan;
+		shrinker_register(tess_tok_shrinker);
+	}
 	queue_delayed_work(tm.wq, &tm.tick, msecs_to_jiffies(TESS_TICK_MS));
 	pr_info("tessera: loaded, boot id %16phN\n", boot_id);
 	return 0;
@@ -1100,6 +1204,10 @@ static void __exit tessera_exit(void)
 	struct tess_net_view *old;
 
 	/* No mounts exist: the module is pinned while one does. */
+	if (tess_tok_shrinker) {
+		shrinker_free(tess_tok_shrinker);
+		tess_tok_shrinker = NULL;
+	}
 	tess_fs_unregister();
 	tess_genl_exit();
 	WRITE_ONCE(tm.stopping, true);
