@@ -1358,27 +1358,36 @@ impl<L: LockBackend> Cache<L> {
     }
 
     /// Iterate dirty units when the caller has exclusive `&mut Cache` access.
-    pub fn dirty(&mut self) -> impl Iterator<Item = Dirty<'_>> {
-        self.buckets.iter_mut().flat_map(|m| {
+    pub fn dirty(&mut self) -> alloc::vec::IntoIter<Dirty<'_>> {
+        // Plain loop (not flat_map/filter_map) to keep v0 mangled symbol names
+        // short enough for kernel objtool (__pfx_).
+        let mut out = Vec::new();
+        for m in &mut self.buckets {
             let b = m.get_mut();
             let alts = &b.alts;
             let units = &b.units;
-            b.dirty_locs.iter().filter_map(move |l| {
-                let u = units.get(l)?;
+            for l in &b.dirty_locs {
+                let Some(u) = units.get(l) else {
+                    continue;
+                };
+                if !u.dirty {
+                    continue;
+                }
                 let alt = if alts.is_empty() {
                     Alts::NONE
                 } else {
                     alts.get(l).copied().unwrap_or(Alts::NONE)
                 };
-                u.dirty.then(|| Dirty {
+                out.push(Dirty {
                     loc: *l,
                     alt,
                     kind: u.kind,
                     data: &u.data,
                     base: u.base.as_deref(),
-                })
-            })
-        })
+                });
+            }
+        }
+        out.into_iter()
     }
 
     /// Compute the CRC of every dirty metadata block changed since it was
