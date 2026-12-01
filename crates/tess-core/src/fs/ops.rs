@@ -7712,20 +7712,54 @@ impl<L: LockBackend> Fs<L> {
             .map_or(1u64, |g| u64::from(g.repl_data.max(1)));
         let phys = logical_blocks.saturating_mul(repl);
         let max_phys = max_ram_blocks.saturating_mul(repl);
+        // Never let unreserved buffered writes exceed the tightest data-taking
+        // pool's usable free blocks (above pool 0's metadata reserve or
+        // `RESERVE_BLOCKS`) so ENOSPC is always returned synchronously by
+        // `write()` instead of asynchronously at writeback (§10.6, §17.1).
+        let local_cap = self.geo.as_ref().and_then(|g| {
+            let down = self.alloc.down_snapshot();
+            let mut by_pool: alloc::collections::BTreeMap<u16, u64> =
+                alloc::collections::BTreeMap::new();
+            for d in &g.disks {
+                if down.contains(&d.index) || !d.takes(super::geo::Use::Data(d.pool)) {
+                    continue;
+                }
+                let f = self.alloc.disk_free_estimate(d.index);
+                let e = by_pool.entry(d.pool).or_insert(0);
+                *e = e.saturating_add(f);
+            }
+            let meta_rsv = g.pool0_meta_reserve();
+            by_pool
+                .into_iter()
+                .map(|(p, f)| {
+                    let rsv = if p == 0 {
+                        meta_rsv.max(super::alloc::RESERVE_BLOCKS)
+                    } else {
+                        super::alloc::RESERVE_BLOCKS
+                    };
+                    f.saturating_sub(rsv)
+                })
+                .min()
+        });
         self.alloc.with_mgr_mut(|m| {
             let next = m.dirty_used.saturating_add(phys);
-            if next <= m.dirty_grant {
+            let within_local = local_cap.is_none_or(|c| next <= c);
+            if next <= m.dirty_grant && within_local {
                 m.dirty_used = next;
                 m.dirty_want = m.dirty_want.max(next);
                 true
             } else {
                 let chunk = phys.max(super::alloc::DIRTY_BUDGET_CHUNK);
                 let target = m.dirty_used.saturating_add(chunk);
-                m.dirty_want = if max_phys > 0 {
+                let mut want = if max_phys > 0 {
                     target.min(max_phys)
                 } else {
                     target
                 };
+                if let Some(c) = local_cap {
+                    want = want.min(c);
+                }
+                m.dirty_want = want;
                 false
             }
         })

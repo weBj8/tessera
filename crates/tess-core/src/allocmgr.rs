@@ -158,15 +158,20 @@ impl AllocMgr {
         }
         let sum = self.summary(from, r, now_ns);
         let free = if sum.complete {
-            let mut total = 0u64;
+            // Cap the scalar dirty-data budget by the tightest storage pool
+            // so buffered writes to a smaller or fuller pool cannot overcommit
+            // it and defer ENOSPC to writeback (§10.6, §17.1).
+            let mut by_pool: BTreeMap<u16, u64> = BTreeMap::new();
             for d in &sum.disks {
+                let pool = self.disks.get(&d.disk).map_or(0, |x| x.pool);
+                let entry = by_pool.entry(pool).or_insert(0);
                 for &b in &d.regions {
                     if b != u64::MAX {
-                        total = total.saturating_add(b);
+                        *entry = entry.saturating_add(b);
                     }
                 }
             }
-            Some(total)
+            by_pool.values().copied().min()
         } else {
             None
         };
@@ -545,5 +550,45 @@ mod tests {
         m.forget_node(2);
         assert_eq!(m.dirty_granted_of(2), 0);
         assert_eq!(m.dirty_granted_total(), max_grantable - n2_had);
+    }
+
+    #[test]
+    fn multi_pool_dirty_budget_caps_by_tightest_pool() {
+        let mut m = AllocMgr::new();
+        let seed = AllocReport {
+            n_regions: 1,
+            n_ino_regions: 1,
+            disks: alloc::vec![
+                AllocDisk {
+                    disk: 1,
+                    pool: 0,
+                    segs_per_region: 1,
+                },
+                AllocDisk {
+                    disk: 2,
+                    pool: 1,
+                    segs_per_region: 1,
+                },
+            ],
+            segs: alloc::vec![
+                AllocSeg {
+                    disk: 1,
+                    seg: 0,
+                    free: 200,
+                },
+                AllocSeg {
+                    disk: 2,
+                    seg: 0,
+                    free: 5000,
+                },
+            ],
+            inos: alloc::vec![(0, 10)],
+            seed: true,
+        };
+        let (sum, grant) = m.report_with_budget(1, &seed, 1000, |_| false, 1);
+        assert!(sum.complete);
+        // Tightest pool (pool 0) has only 200 free blocks -> max grantable = 200 - 64 = 136,
+        // NOT (200 + 5000) - margin.
+        assert_eq!(grant, 200 - dirty_safety_margin(200));
     }
 }
