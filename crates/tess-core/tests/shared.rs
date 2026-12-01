@@ -3444,16 +3444,18 @@ fn reclaim_pool_multi_block_straddling_hard_mark_no_livelock() {
     c.alloc_sync_node(1, false);
     c.alloc_sync_node(0, false);
 
-    // Map 16-block batches on node 0 until pool 0 hits the metadata reserve.
+    // Map 256-block batches (matching TESS_WB_GROUP) on node 0 until pool 0
+    // hits the metadata reserve, straddling both `low_mark` + hysteresis and
+    // `hard_mark`.
     let mut blk = 0u64;
     let mut hit_nospace = false;
-    for _ in 0..500 {
+    for _ in 0..100 {
         let mut need_allocs = 0usize;
         let res = loop {
             let r = c.nodes[0]
                 .as_mut()
                 .unwrap()
-                .map_whole_range_copies(f, blk, 16);
+                .map_whole_range_copies(f, blk, 256);
             c.pump(0);
             match r {
                 Err(FsError::Need) => {}
@@ -3473,7 +3475,7 @@ fn reclaim_pool_multi_block_straddling_hard_mark_no_livelock() {
             }
         };
         match res {
-            Ok(_) => blk += 16,
+            Ok(_) => blk += 256,
             Err(FsError::NoSpace) => {
                 hit_nospace = true;
                 break;

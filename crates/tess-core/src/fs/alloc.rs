@@ -1336,17 +1336,26 @@ impl<L: LockBackend> Ctx<'_, L> {
         if !has_view {
             return Ok(());
         }
+        let phase = self
+            .alloc
+            .with_mgr(|m| m.reclaim.get(&slot_key).copied().unwrap_or_default());
         if cur_free > low_mark {
-            if self.tx.allocated == 0 && cur_free > low_mark.saturating_add(64) {
+            // Keep an in-progress reclaim intact across multi-block batch
+            // retries, and only reset `Synced` once committed free space has
+            // recovered past a full max-size mapping batch above `low_mark`.
+            let hysteresis = u64::from(super::ops::BULK_MAP_BLOCKS)
+                .saturating_mul(u64::from(self.geo.repl_data.max(1)))
+                .saturating_add(64);
+            if self.tx.allocated == 0
+                && matches!(phase, ReclaimPhase::Synced { .. })
+                && cur_free > low_mark.saturating_add(hysteresis)
+            {
                 self.alloc.with_mgr_mut(|m| {
                     m.reclaim.remove(&slot_key);
                 });
             }
             return Ok(());
         }
-        let phase = self
-            .alloc
-            .with_mgr(|m| m.reclaim.get(&slot_key).copied().unwrap_or_default());
         match phase {
             ReclaimPhase::Idle => {
                 self.alloc.with_mgr_mut(|m| {
