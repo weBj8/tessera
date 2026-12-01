@@ -2389,10 +2389,12 @@ static u32 reclaim_now(struct tess_sb *s, u32 max_drop, u32 *wait)
 	}
 	tess_run_actions();
 	tess_ctl_unlock();
-	for (i = 0; i < n_obj; i++)
+	for (i = 0; i < n_obj; i++) {
 		tess_dircache_invalidate_ino(s, obj_inos[i]);
+		tess_forget_acls(s, TESS_KEY_INOOBJ, obj_inos[i]);
+	}
 	for (i = 0; i < n_xattr; i++)
-		tess_forget_acls(s, TESS_KEY_XATTR, xattr_inos[i]);
+		tess_forget_acls(s, TESS_KEY_INOOBJ, xattr_inos[i]);
 	kfree(obj_inos);
 	kfree(xattr_inos);
 	return went;
