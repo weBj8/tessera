@@ -301,6 +301,7 @@ void tess_fence_after_view(u64 epoch, const u32 *removed, u32 n_removed);
 bool tess_view_is_member(u32 node);
 void tess_queue_revoke(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_dirop(const struct tess_action *a);	/* under tm.lock */
+void tess_queue_dirop_batch(const struct tess_action *a); /* under tm.lock */
 void tess_queue_recover(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_report(const struct tess_action *a);	/* under tm.lock */
 /* One NSD call without retries (-EAGAIN: transient). `buf` holds write
@@ -345,6 +346,9 @@ int tess_tok_acquire_ship(const u8 fs_id[16], u32 key_type, u64 ino,
 			  struct tess_brange *granted);
 int tess_dir_call(u32 node, const u8 fs_id[16], const struct tess_dirop *op,
 		  struct tess_dir_reply *r);
+int tess_dir_batch_call(u32 node, const u8 fs_id[16],
+			const struct tess_dirop *const *ops, u32 count,
+			struct tess_dir_reply *replies);
 /* FWRITTEN or FSIZE to a file's metanode (§9.9); 0 if it did it. */
 struct tess_sb;
 int tess_file_call(struct tess_sb *s, u32 node, u32 opc, u64 ino, u64 first,

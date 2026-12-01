@@ -291,6 +291,8 @@ macro_rules! has_reply {
 /// frame's handling) stays small.
 pub type DirOpBody = alloc::boxed::Box<DirOp>;
 pub type DirOpReplyBody = alloc::boxed::Box<DirOpReply>;
+pub type DirOpBatchBody = alloc::boxed::Box<DirOpBatch>;
+pub type DirOpBatchReplyBody = alloc::boxed::Box<DirOpBatchReply>;
 
 macro_rules! catalog {
     ($( $svc:ident / $op:literal : $name:ident => $req:ident $(, $rname:ident ( $rep:ident ))? ; )*) => {
@@ -392,6 +394,7 @@ catalog! {
     Nsd/4: NsdInfo => NsdInfo, NsdInfoReply(NsdInfoReply);
 
     Dir/1: DirOp => DirOpBody, DirOpReply(DirOpReplyBody);
+    Dir/2: DirOpBatch => DirOpBatchBody, DirOpBatchReply(DirOpBatchReplyBody);
 }
 
 /// A fully decoded frame.

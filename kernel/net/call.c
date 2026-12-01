@@ -634,6 +634,50 @@ int tess_dir_call(u32 node, const u8 fs_id[16], const struct tess_dirop *op,
 	return err;
 }
 
+/*
+ * Ship a batch of `count` same-directory namespace operations to `node` in one
+ * DirOpBatch RPC (§9.8). 0 with all `count` answers in `replies[0..count]`,
+ * or a negative error.
+ */
+int tess_dir_batch_call(u32 node, const u8 fs_id[16],
+			const struct tess_dirop *const *ops, u32 count,
+			struct tess_dir_reply *replies)
+{
+	size_t cap;
+	u8 *buf;
+	struct tess_call c;
+	int err, dec;
+
+	if (!count || count > TESS_DIROP_BATCH_MAX)
+		return -EINVAL;
+	cap = (size_t)count * TESS_DIR_REPLY_MAX + 32;
+	buf = kvmalloc(cap, GFP_NOFS);
+	if (!buf)
+		return -ENOMEM;
+	call_init(&c, buf, cap);
+	c.var_len = true;
+	call_add(&c);
+	tess_ctl_lock();
+	err = tess_node_dir_batch_call(tm.node, c.cookie, node, fs_id, ops,
+				       count);
+	if (err)
+		call_del(&c);
+	else
+		tess_run_actions();
+	tess_ctl_unlock();
+	if (!err)
+		err = call_wait(&c);
+	if (!err) {
+		dec = tess_dir_batch_reply_decode(buf, c.size, replies, count);
+		if (dec < 0)
+			err = dec;
+		else if ((u32)dec != count)
+			err = -EIO;
+	}
+	kvfree(buf);
+	return err;
+}
+
 /* An FMAP reply: the answer and up to TESS_FILE_MAP_MAX locations of
  * about 40 bytes each. */
 #define TESS_FMAP_REPLY_MAX (TESS_DIR_REPLY_MAX + 40 * TESS_FILE_MAP_MAX)

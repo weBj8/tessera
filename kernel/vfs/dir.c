@@ -77,6 +77,19 @@ struct tess_dirm {
 	 * here, most recent first, and when (jiffies). */
 	u32 by[2];
 	unsigned long at[2];
+	/* As a requester: concurrent mutating ops for this directory coalesce
+	 * into a DirOpBatch while one RPC is in flight (§9.8). */
+	bool batch_inflight;
+	struct list_head batch_q;
+};
+
+struct tess_dir_batch_wait {
+	struct list_head list;
+	u32 node;
+	const struct tess_dirop *op;
+	struct tess_dir_reply *reply;
+	int rpc_err;
+	struct completion done;
 };
 
 /* What an operation shipped and not committed yet left in a directory:
@@ -158,6 +171,8 @@ static void dirs_prune(struct tess_dirs *ds)
 	unsigned long i;
 
 	xa_for_each(&ds->dirs, i, m) {
+		if (m->batch_inflight || !list_empty(&m->batch_q))
+			continue;
 		if (time_before(jiffies, m->used + TESS_DIRS_UNUSED))
 			continue;
 		xa_erase(&ds->dirs, i);
@@ -179,6 +194,7 @@ static struct tess_dirm *dirm_get(struct tess_dirs *ds, u64 dir)
 	m = kzalloc(sizeof(*m), GFP_KERNEL);
 	if (!m)
 		return NULL;
+	INIT_LIST_HEAD(&m->batch_q);
 	/* Just seen: as a metanode, this node is not idle for a while
 	 * (serve), nor told so before its own first operation here. */
 	m->local = jiffies;
@@ -567,6 +583,105 @@ static int dir_dedup_check(struct tess_sb *s, const struct tess_dirop *op,
 }
 
 /*
+ * Send a mutating DirOp to `node`, coalescing concurrent threads targeting
+ * the same directory into a single DirOpBatch RPC (§9.8). An uncontended
+ * caller sends immediately with no batching delay.
+ */
+static int dir_call_batched(struct tess_sb *s, u32 node,
+			    const struct tess_dirop *op,
+			    struct tess_dir_reply *r)
+{
+	struct tess_dirs *ds = s->dirs;
+	struct tess_dirm *m;
+	int err;
+
+	if (!ds || !dir_is_mutating(op->op) || !op->dir)
+		return tess_dir_call(node, s->fs_id, op, r);
+
+	mutex_lock(&ds->lock);
+	m = dirm_get(ds, op->dir);
+	if (!m) {
+		mutex_unlock(&ds->lock);
+		return tess_dir_call(node, s->fs_id, op, r);
+	}
+	if (m->batch_inflight) {
+		struct tess_dir_batch_wait w = {
+			.node = node,
+			.op = op,
+			.reply = r,
+		};
+
+		init_completion(&w.done);
+		list_add_tail(&w.list, &m->batch_q);
+		mutex_unlock(&ds->lock);
+		wait_for_completion(&w.done);
+		return w.rpc_err;
+	}
+	m->batch_inflight = true;
+	mutex_unlock(&ds->lock);
+
+	err = tess_dir_call(node, s->fs_id, op, r);
+
+	for (;;) {
+		struct tess_dir_batch_wait *waiters[TESS_DIROP_BATCH_MAX];
+		const struct tess_dirop *ops[TESS_DIROP_BATCH_MAX];
+		struct tess_dir_batch_wait *w, *tmp;
+		u32 target_node = 0, n = 0, i;
+
+		mutex_lock(&ds->lock);
+		list_for_each_entry_safe(w, tmp, &m->batch_q, list) {
+			if (!n)
+				target_node = w->node;
+			else if (w->node != target_node)
+				continue;
+			list_del_init(&w->list);
+			waiters[n] = w;
+			ops[n] = w->op;
+			n++;
+			if (n >= TESS_DIROP_BATCH_MAX)
+				break;
+		}
+		if (!n) {
+			m->batch_inflight = false;
+			mutex_unlock(&ds->lock);
+			break;
+		}
+		mutex_unlock(&ds->lock);
+
+		if (n == 1) {
+			waiters[0]->rpc_err = tess_dir_call(target_node,
+							    s->fs_id, ops[0],
+							    waiters[0]->reply);
+			complete(&waiters[0]->done);
+		} else {
+			struct tess_dir_reply *reps;
+			int berr;
+
+			reps = kvmalloc_array(n, sizeof(*reps), GFP_NOFS);
+			if (!reps) {
+				for (i = 0; i < n; i++) {
+					waiters[i]->rpc_err = tess_dir_call(
+						target_node, s->fs_id, ops[i],
+						waiters[i]->reply);
+					complete(&waiters[i]->done);
+				}
+				continue;
+			}
+			berr = tess_dir_batch_call(target_node, s->fs_id, ops,
+						   n, reps);
+			for (i = 0; i < n; i++) {
+				waiters[i]->rpc_err = berr;
+				if (!berr)
+					*waiters[i]->reply = reps[i];
+				complete(&waiters[i]->done);
+			}
+			kvfree(reps);
+		}
+	}
+	return err;
+}
+
+/*
  * Run `op` on `node`, the metanode of op->dir: 1 with the answer in `r`
  * (r->err the operation's), 0 to run it here instead, or an error. A node
  * that is not the metanode any more, or cannot be reached, sends the
@@ -591,7 +706,7 @@ int tess_dir_ship(struct tess_sb *s, u32 node, struct tess_dirop *op,
 	for (i = 0; node && i < TESS_DIR_TRIES; i++) {
 		if (i > 0)
 			op->req_retry = 1;
-		err = tess_dir_call(node, s->fs_id, op, r);
+		err = dir_call_batched(s, node, op, r);
 		if (!err && !(r->flags & TESS_DIRR_NOT_METANODE)) {
 			dir_answered(s, op, node, r);
 			return 1;
@@ -1233,6 +1348,7 @@ static void serve(struct tess_sb *s, u32 from, const struct tess_dirop *op,
 }
 
 static void tess_dirop_work(struct work_struct *work);
+static void tess_dirop_batch_work(struct work_struct *work);
 
 /*
  * Check whether the junction subtree rooted at `root_ino` is actively in use
@@ -1278,7 +1394,8 @@ bool tess_dir_serving(void)
 {
 	struct work_struct *w = current_work();
 
-	return w && w->func == tess_dirop_work;
+	return w && (w->func == tess_dirop_work ||
+		     w->func == tess_dirop_batch_work);
 }
 
 /*
@@ -1486,6 +1603,108 @@ void tess_queue_dirop(const struct tess_action *a)
 		return;
 	}
 	INIT_WORK(&w->work, tess_dirop_work);
+	w->from = a->from;
+	w->xid = a->xid;
+	memcpy(w->fs_id, a->fs_id, 16);
+	queue_work(tm.dir_wq, &w->work);
+}
+
+struct tess_dir_batch_work {
+	struct work_struct work;
+	u32 from;
+	u64 xid;
+	u8 fs_id[16];
+	u8 *data;
+	size_t len;
+};
+
+static void tess_dirop_batch_work(struct work_struct *work)
+{
+	struct tess_dir_batch_work *w = container_of(work,
+						     struct tess_dir_batch_work,
+						     work);
+	struct tess_dirop *ops;
+	struct tess_dir_reply *reps;
+	struct tess_sb *s;
+	int n, i;
+
+	ops = kvmalloc_array(TESS_DIROP_BATCH_MAX, sizeof(*ops), GFP_NOFS);
+	reps = kvmalloc_array(TESS_DIROP_BATCH_MAX, sizeof(*reps), GFP_NOFS);
+	if (!ops || !reps) {
+		tess_ctl_lock();
+		tess_node_dir_batch_reply_err(tm.node, w->from, w->xid,
+					      -ENOMEM);
+		tess_run_actions();
+		tess_ctl_unlock();
+		kvfree(ops);
+		kvfree(reps);
+		kvfree(w->data);
+		kfree(w);
+		return;
+	}
+	n = tess_dirop_batch_decode(w->data, w->len, ops, TESS_DIROP_BATCH_MAX);
+	kvfree(w->data);
+	w->data = NULL;
+	if (n <= 0) {
+		tess_ctl_lock();
+		tess_node_dir_batch_reply_err(tm.node, w->from, w->xid, -EIO);
+		tess_run_actions();
+		tess_ctl_unlock();
+		kvfree(ops);
+		kvfree(reps);
+		kfree(w);
+		return;
+	}
+	memset(reps, 0, (size_t)n * sizeof(*reps));
+	s = tess_mount_get(w->fs_id);
+	if (!s || !READ_ONCE(s->mounted) || READ_ONCE(s->expelled) ||
+	    READ_ONCE(s->withdrawn)) {
+		for (i = 0; i < n; i++)
+			reps[i].flags = TESS_DIRR_NOT_METANODE;
+	} else {
+		bool lost = false;
+
+		for (i = 0; i < n; i++) {
+			if (lost) {
+				reps[i].flags = TESS_DIRR_NOT_METANODE;
+				continue;
+			}
+			serve(s, w->from, &ops[i], &reps[i]);
+			if (reps[i].flags & TESS_DIRR_NOT_METANODE)
+				lost = true;
+		}
+	}
+	if (s)
+		tess_mount_put(s);
+	tess_ctl_lock();
+	tess_node_dir_batch_reply(tm.node, w->from, w->xid, reps, (u32)n);
+	tess_run_actions();
+	tess_ctl_unlock();
+	kvfree(ops);
+	kvfree(reps);
+	kfree(w);
+}
+
+void tess_queue_dirop_batch(const struct tess_action *a)
+{
+	struct tess_dir_batch_work *w = kmalloc(sizeof(*w), GFP_NOFS);
+
+	lockdep_assert_held(&tm.lock);
+	if (!w) {
+		tess_node_dir_batch_reply_err(tm.node, a->from, a->xid,
+					      -ENOMEM);
+		return;
+	}
+	w->data = kvmalloc(a->len, GFP_NOFS);
+	if (!w->data) {
+		kfree(w);
+		tess_node_dir_batch_reply_err(tm.node, a->from, a->xid,
+					      -ENOMEM);
+		return;
+	}
+	memcpy(w->data, a->data, a->len);
+	w->len = a->len;
+	INIT_WORK(&w->work, tess_dirop_batch_work);
 	w->from = a->from;
 	w->xid = a->xid;
 	memcpy(w->fs_id, a->fs_id, 16);

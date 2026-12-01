@@ -392,6 +392,68 @@ fn message_invariants() {
         other: attr(0),
     }));
     assert_eq!(inv(&rep), Ok(rep.clone()));
+
+    // DirOpBatch invariants (§9.8): non-empty, same dir, bounded by MAX_DIROP_BATCH.
+    let item = |dir: u64, seq: u64| DirOpItem {
+        op: DirOp {
+            op: dir_op::CREATE,
+            flags: 0,
+            dir,
+            name: Bytes(format!("f{seq}").into_bytes()),
+            name2: Bytes::default(),
+            target: Bytes::default(),
+            ino: 0,
+            mode: 0o100644,
+            umask: 0,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            now: tess_format::inode::Ts::default(),
+        },
+        req_node: 2,
+        req_inc: 1,
+        req_seq: seq,
+        req_retry: 0,
+    };
+    let good_batch = Body::DirOpBatch(Box::new(DirOpBatch {
+        dir: 7,
+        items: vec![item(7, 1), item(7, 2)],
+    }));
+    assert_eq!(inv(&good_batch), Ok(good_batch));
+    let good_batch_rep = Body::DirOpBatchReply(Box::new(DirOpBatchReply {
+        replies: vec![
+            DirOpReply {
+                err: 0,
+                flags: dir_reply_flags::CREATED,
+                attr: attr(10),
+                dir: attr(7),
+                other: attr(0),
+            },
+            DirOpReply {
+                err: 0,
+                flags: dir_reply_flags::CREATED,
+                attr: attr(11),
+                dir: attr(7),
+                other: attr(0),
+            },
+        ],
+    }));
+    assert_eq!(inv(&good_batch_rep), Ok(good_batch_rep));
+    for bad_batch in [
+        DirOpBatch {
+            dir: 7,
+            items: Vec::new(),
+        },
+        DirOpBatch {
+            dir: 7,
+            items: vec![item(7, 1), item(8, 2)],
+        },
+    ] {
+        assert_eq!(
+            inv(&Body::DirOpBatch(Box::new(bad_batch))),
+            Err(WireError::Invalid)
+        );
+    }
 }
 
 #[test]
@@ -413,7 +475,7 @@ fn op_table_is_consistent() {
         assert!(seen.insert((svc, code)), "duplicate code for {op:?}");
         assert_eq!(Op::from_code(svc, code).unwrap(), *op);
     }
-    assert_eq!(Op::ALL.len(), 18);
+    assert_eq!(Op::ALL.len(), 19);
     assert!(!Op::Goodbye.has_reply() && Op::TokAcquire.has_reply());
     assert_eq!(Op::from_code(Svc::Tok, 2), Err(WireError::UnknownOp)); // TokGrant is the reply of 1
 }

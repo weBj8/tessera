@@ -735,6 +735,9 @@ void tess_run_actions_ctx(struct tess_action_ctx *ctx)
 		case TESS_ACT_DIROP:
 			tess_queue_dirop(&a);
 			break;
+		case TESS_ACT_DIROP_BATCH:
+			tess_queue_dirop_batch(&a);
+			break;
 		case TESS_ACT_SELF_FENCE:
 			tess_lease_self_fence(a.seq, a.mode != 0);
 			break;

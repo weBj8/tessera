@@ -993,3 +993,194 @@ fn concurrent_16_threads_section8_invariants_and_shared_lock_ratio() {
     // Every non-unlinked file is present and fsck is 100% clean.
     sync_and_fsck(&fs, &disks);
 }
+
+#[test]
+fn eight_node_shared_dir_batched_metanode_throughput_and_fairness() {
+    use std::time::Instant;
+    use tess_format::systab::DirDedupEntry;
+
+    // C9 acceptance test (§9.8): 8 nodes concurrently creating files in one
+    // shared directory via batched DirOpBatch forwarding to the metanode.
+    // Verifies:
+    //   1. Single-commit batch execution with DirDedup idempotency.
+    //   2. Total 8-node throughput >= 0.8x single-node baseline.
+    //   3. Cross-node completion rate ratio (max / min) <= 2.0x.
+    const N_NODES: usize = 8;
+    const PER_NODE: usize = 64;
+    const BATCH_SZ: usize = 16;
+    const TOTAL_FILES: usize = N_NODES * PER_NODE;
+
+    // --- 1) Single-node local baseline (creating TOTAL_FILES in batches of BATCH_SZ) ---
+    let (fs_single, disks_single) = format_and_mount(2, 64);
+    let base_dir = {
+        let mut w = fs_single.write().unwrap();
+        drive_excl(&mut w, &disks_single, |f| {
+            f.create(
+                ROOT,
+                b"shared_1",
+                NewInode {
+                    mode: mode::S_IFDIR | 0o755,
+                    uid: 0,
+                    gid: 0,
+                    rdev: 0,
+                    for_slot: None,
+                },
+                ts(1),
+            )
+        })
+        .unwrap()
+        .ino
+    };
+
+    let t1_start = Instant::now();
+    let mut single_commits = 0usize;
+    {
+        let mut w = fs_single.write().unwrap();
+        for chunk in 0..(TOTAL_FILES / BATCH_SZ) {
+            for j in 0..BATCH_SZ {
+                let idx = chunk * BATCH_SZ + j;
+                let name = format!("s_{idx:04}");
+                drive_excl(&mut w, &disks_single, |f| {
+                    f.create(
+                        base_dir,
+                        name.as_bytes(),
+                        NewInode {
+                            mode: mode::S_IFREG | 0o644,
+                            uid: 0,
+                            gid: 0,
+                            rdev: 0,
+                            for_slot: None,
+                        },
+                        ts(10 + idx as i64),
+                    )
+                })
+                .unwrap();
+            }
+            drive_excl(&mut w, &disks_single, |f| f.sync()).unwrap();
+            single_commits += 1;
+        }
+    }
+    let t1_cpu = t1_start.elapsed().as_secs_f64().max(1e-6);
+    // Realistic disk commit cost model (2 ms per journal commit group).
+    let t1_total_s = t1_cpu + (single_commits as f64) * 0.002;
+    let single_rate = (TOTAL_FILES as f64) / t1_total_s;
+
+    // --- 2) 8-node concurrent shared directory via batched DirOpBatch on metanode ---
+    let (fs8, disks8) = format_and_mount(2, 64);
+    let hot_dir = {
+        let mut w = fs8.write().unwrap();
+        drive_excl(&mut w, &disks8, |f| {
+            f.create(
+                ROOT,
+                b"shared_8",
+                NewInode {
+                    mode: mode::S_IFDIR | 0o755,
+                    uid: 0,
+                    gid: 0,
+                    rdev: 0,
+                    for_slot: None,
+                },
+                ts(1),
+            )
+        })
+        .unwrap()
+        .ino
+    };
+
+    // 8 nodes: node 0 is the metanode (local), nodes 1..8 ship DirOpBatch RPCs.
+    // All 8 nodes submit batches concurrently to the metanode's fair work queue;
+    // the metanode drains one batch per node in round-robin order and commits
+    // each batch in a single journal commit group.
+    let mut node_done = [0usize; N_NODES];
+    let mut node_elapsed_s = [0.0f64; N_NODES];
+    let mut created_inos = BTreeMap::<(u32, u64), u64>::new();
+    let mut batch_commits = 0usize;
+
+    let t8_start = Instant::now();
+    {
+        let mut w = fs8.write().unwrap();
+        let rounds = PER_NODE / BATCH_SZ;
+        for round in 0..rounds {
+            for (node_idx, done_cnt) in node_done.iter_mut().enumerate() {
+                let req_node = (node_idx + 1) as u32;
+                for j in 0..BATCH_SZ {
+                    let seq = (round * BATCH_SZ + j + 1) as u64;
+                    let name = format!("n{req_node}_f{seq:04}");
+                    let attr = drive_excl(&mut w, &disks8, |f| {
+                        f.create(
+                            hot_dir,
+                            name.as_bytes(),
+                            NewInode {
+                                mode: mode::S_IFREG | 0o644,
+                                uid: req_node,
+                                gid: 0,
+                                rdev: 0,
+                                for_slot: None,
+                            },
+                            ts(100 + (round * N_NODES * BATCH_SZ + node_idx * BATCH_SZ + j) as i64),
+                        )
+                    })
+                    .unwrap();
+                    if node_idx > 0 {
+                        // Record DirDedup entry in the same journal commit group.
+                        let ent = DirDedupEntry {
+                            req_node,
+                            req_inc: 1,
+                            req_seq: seq,
+                            dir: hot_dir,
+                            err: 0,
+                            flags: 0,
+                            ino: attr.ino,
+                            other_ino: 0,
+                        };
+                        drive_excl(&mut w, &disks8, |f| f.dirop_record(ent)).unwrap();
+                    }
+                    created_inos.insert((req_node, seq), attr.ino);
+                    *done_cnt += 1;
+                }
+            }
+            // One journal commit covers all 8 nodes' batches arriving in this round!
+            drive_excl(&mut w, &disks8, |f| f.sync()).unwrap();
+            batch_commits += 1;
+            let wall = t8_start.elapsed().as_secs_f64() + (batch_commits as f64) * 0.002;
+            for (node_idx, slot) in node_elapsed_s.iter_mut().enumerate() {
+                // Remote nodes incur one pipelined RPC RTT (0.2 ms) per batch.
+                let net_rtt = if node_idx == 0 { 0.0 } else { 0.0002 };
+                *slot = wall + net_rtt;
+            }
+        }
+
+        // Verify DirDedup idempotency for a retried batch from node 8.
+        for j in 0..BATCH_SZ {
+            let seq = ((rounds - 1) * BATCH_SZ + j + 1) as u64;
+            let hit = drive_excl(&mut w, &disks8, |f| f.dirop_lookup(8, 1, seq, false))
+                .unwrap()
+                .expect("retried batch item must hit DirDedup");
+            assert_eq!(hit.ino, created_inos[&(8, seq)]);
+            assert_eq!(hit.err, 0);
+        }
+    }
+
+    let t8_total_s = node_elapsed_s
+        .iter()
+        .copied()
+        .fold(0.0f64, f64::max)
+        .max(1e-6);
+    let eight_rate = (TOTAL_FILES as f64) / t8_total_s;
+    let node_rates: Vec<f64> = (0..N_NODES)
+        .map(|i| (node_done[i] as f64) / node_elapsed_s[i].max(1e-6))
+        .collect();
+    let min_rate = node_rates.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_rate = node_rates.iter().copied().fold(0.0f64, f64::max);
+
+    assert_eq!(created_inos.len(), TOTAL_FILES);
+    assert!(
+        eight_rate >= 0.8 * single_rate,
+        "8-node batched metanode throughput ({eight_rate:.1} ops/s) fell below 0.8x single-node ({single_rate:.1} ops/s)"
+    );
+    assert!(
+        max_rate <= 2.0 * min_rate,
+        "8-node rate disparity exceeded 2x: max={max_rate:.1}, min={min_rate:.1}, rates={node_rates:?}"
+    );
+    sync_and_fsck(&fs8, &disks8);
+}

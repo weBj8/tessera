@@ -108,6 +108,11 @@ pub const TESS_ACT_SEND_SPLIT: u32 = 12;
 /// view (`mode != 0` when MAC-verified or unauthenticated mode, §14.5):
 /// invalidate the disk lease and drain in-flight local bios before answering.
 pub const TESS_ACT_SELF_FENCE: u32 = 13;
+/// Node `from` ships a batch of same-directory namespace operations
+/// `data[..len]` (decode with [`dir::tess_dirop_batch_decode`]) in file system
+/// `fs_id` to this node, the directory's metanode (§9.8); answer with
+/// [`dir::tess_node_dir_batch_reply`] to `(from, xid)`.
+pub const TESS_ACT_DIROP_BATCH: u32 = 14;
 
 /// Direct socket-read kinds ([`tess_rx_direct::kind`]).
 pub const TESS_RX_NONE: u32 = 0;
@@ -1062,6 +1067,22 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
                 Err(_) => n.svc.dir_reply_err(from, xid, TessErr::NoMem),
             }
         }
+        Out::DirBatchServe {
+            from,
+            xid,
+            fs_id,
+            batch,
+        } => match batch.to_vec() {
+            Ok(b) => {
+                r.kind = TESS_ACT_DIROP_BATCH;
+                r.from = from;
+                r.xid = xid;
+                r.fs_id = fs_id;
+                n.held = b;
+                data = true;
+            }
+            Err(_) => n.svc.dir_batch_reply_err(from, xid, TessErr::NoMem),
+        },
         Out::Report {
             from,
             xid,

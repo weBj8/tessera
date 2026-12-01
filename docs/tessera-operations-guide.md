@@ -554,6 +554,16 @@ What to expect:
 - An S3 node that does not have a bucket's file system mounted answers
   `503` for it: during a node's upgrade, its proxy check keeps passing, so
   take the node out of the proxy (or `tess s3 node remove` it) first.
+- **Single-directory throughput and key prefixes.** Every directory has one
+  metanode holding its `InodeObj` token; concurrent mutations from other
+  nodes are coalesced into batched `DirOpBatch` RPCs and committed together
+  on that metanode, keeping multi-node throughput close to one node's
+  metadata rate without token ping-pong. Because one metanode still
+  serializes updates to a single directory (and listing a flat directory
+  scans its entries linearly), spread high-rate S3 objects across `/`
+  prefixes (for example `YYYY/MM/DD/shard/object` or a 2-hex-digit hash
+  prefix) so different prefixes get different directory metanodes across
+  the cluster and stay fast to list and mutate.
 
 Bucket policies (S3's JSON, set by the bucket's owner with
 PutBucketPolicy, e.g. `aws s3api put-bucket-policy`) let other accounts,

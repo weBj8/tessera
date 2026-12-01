@@ -91,6 +91,14 @@
 #define TESS_ACT_SELF_FENCE 13
 
 /**
+ * Node `from` ships a batch of same-directory namespace operations
+ * `data[..len]` (decode with [`dir::tess_dirop_batch_decode`]) in file system
+ * `fs_id` to this node, the directory's metanode (§9.8); answer with
+ * [`dir::tess_node_dir_batch_reply`] to `(from, xid)`.
+ */
+#define TESS_ACT_DIROP_BATCH 14
+
+/**
  * Direct socket-read kinds ([`tess_rx_direct::kind`]).
  */
 #define TESS_RX_NONE 0
@@ -306,6 +314,11 @@
  * Most blocks one `FMAP` maps.
  */
 #define TESS_FILE_MAP_MAX 256
+
+/**
+ * Most operations carried in one `DirOpBatch` RPC (§9.8).
+ */
+#define TESS_DIROP_BATCH_MAX 32
 
 /**
  * `CREATE`: an existing `name` is returned instead of `EEXIST`.
@@ -1691,6 +1704,67 @@ void tess_node_dir_reply(struct tess_node *n,
                          uint32_t from,
                          uint64_t xid,
                          const struct tess_dir_reply *r);
+
+/**
+ * Ship a batch of `count` same-directory operations (`ops[0..count]`) of file
+ * system `fs_id` to `server`, the directory's metanode (§9.8). Completes with
+ * `TESS_ACT_NSD_DONE` for `cookie`, `data[..len]` the encoded batch reply
+ * ([`tess_dir_batch_reply_decode`]).
+ *
+ * # Safety
+ * `n` must be live; `fs_id` readable for 16 bytes; `ops` readable for `count`
+ * non-null `tess_dirop` pointers.
+ */
+int32_t tess_node_dir_batch_call(struct tess_node *n,
+                                 uint64_t cookie,
+                                 uint32_t server,
+                                 const uint8_t *fs_id,
+                                 const struct tess_dirop *const *ops,
+                                 uint32_t count);
+
+/**
+ * Decode the reply data of a `tess_node_dir_batch_call` into `out[0..max]`.
+ * Returns the number of decoded replies, or a negative errno.
+ *
+ * # Safety
+ * `data` readable for `len` bytes; `out` writable for `max` entries.
+ */
+int32_t tess_dir_batch_reply_decode(const uint8_t *data,
+                                    size_t len,
+                                    struct tess_dir_reply *out,
+                                    uint32_t max);
+
+/**
+ * Decode a `TESS_ACT_DIROP_BATCH` payload (`data[..len]`) into `out[0..max]`.
+ * Returns the number of decoded operations, or a negative errno.
+ *
+ * # Safety
+ * `data` readable for `len` bytes; `out` writable for `max` entries.
+ */
+int32_t tess_dirop_batch_decode(const uint8_t *data,
+                                size_t len,
+                                struct tess_dirop *out,
+                                uint32_t max);
+
+/**
+ * Answer a `TESS_ACT_DIROP_BATCH` from `(from, xid)` with `count` replies.
+ *
+ * # Safety
+ * `n` must be live; `replies` readable for `count` entries.
+ */
+void tess_node_dir_batch_reply(struct tess_node *n,
+                               uint32_t from,
+                               uint64_t xid,
+                               const struct tess_dir_reply *replies,
+                               uint32_t count);
+
+/**
+ * Fail a `TESS_ACT_DIROP_BATCH` from `(from, xid)` with negated errno `err`.
+ *
+ * # Safety
+ * `n` must be live.
+ */
+void tess_node_dir_batch_reply_err(struct tess_node *n, uint32_t from, uint64_t xid, int32_t err);
 
 /**
  * Answer an `FMAP` from `(from, xid)`: `r`, and when it succeeded the

@@ -4,7 +4,8 @@
 use alloc::vec::Vec;
 use tess_format::inode::Ts;
 use tess_proto::msg::{
-    DirAttr, DirOp, DirOpReply, FileLoc, MAX_FILE_MAP, dir_flags, dir_op, dir_reply_flags,
+    DirAttr, DirOp, DirOpBatch, DirOpBatchReply, DirOpItem, DirOpReply, FileLoc, MAX_DIROP_BATCH,
+    MAX_FILE_MAP, dir_flags, dir_op, dir_reply_flags,
 };
 use tess_proto::types::Mode;
 use tess_proto::wire::{Bytes, Dec, Wire};
@@ -74,6 +75,9 @@ pub const TESS_DIROP_FSIZE: u32 = 13;
 pub const TESS_DIROP_FSET_CHECK: u32 = 14;
 /// Most blocks one `FMAP` maps.
 pub const TESS_FILE_MAP_MAX: u32 = 256;
+/// Most operations carried in one `DirOpBatch` RPC (§9.8).
+pub const TESS_DIROP_BATCH_MAX: u32 = 32;
+const _: () = assert!(TESS_DIROP_BATCH_MAX as usize <= MAX_DIROP_BATCH);
 /// `CREATE`: an existing `name` is returned instead of `EEXIST`.
 pub const TESS_DIRF_OPEN: u32 = 1;
 /// `LOOKUP`: only the inode number (`attr.ino`); the requester checks the
@@ -474,6 +478,236 @@ pub unsafe extern "C" fn tess_node_dir_reply(
         other: wattr(&r.other),
     };
     n.svc.dir_reply(from, xid, reply);
+}
+
+/// Ship a batch of `count` same-directory operations (`ops[0..count]`) of file
+/// system `fs_id` to `server`, the directory's metanode (§9.8). Completes with
+/// `TESS_ACT_NSD_DONE` for `cookie`, `data[..len]` the encoded batch reply
+/// ([`tess_dir_batch_reply_decode`]).
+///
+/// # Safety
+/// `n` must be live; `fs_id` readable for 16 bytes; `ops` readable for `count`
+/// non-null `tess_dirop` pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_dir_batch_call(
+    n: *mut tess_node,
+    cookie: u64,
+    server: u32,
+    fs_id: *const u8,
+    ops: *const *const tess_dirop,
+    count: u32,
+) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(n), Some(fs)) = (unsafe { node(n) }, unsafe { id16(fs_id) }) else {
+        return TESS_EINVAL;
+    };
+    if ops.is_null() || count == 0 || count > TESS_DIROP_BATCH_MAX {
+        return TESS_EINVAL;
+    }
+    let mut items = Vec::new();
+    if items.try_reserve_exact(count as usize).is_err() {
+        return -12;
+    }
+    let mut dir = 0u64;
+    for i in 0..count as usize {
+        // SAFETY: `i < count`, caller contract.
+        let p = unsafe { *ops.add(i) };
+        if p.is_null() {
+            return TESS_EINVAL;
+        }
+        // SAFETY: checked non-null.
+        let o = unsafe { &*p };
+        let (Ok(code), Some(name), Some(name2), Some(target)) = (
+            u8::try_from(o.op),
+            bytes(&o.name, o.name_len),
+            bytes(&o.name2, o.name2_len),
+            bytes(&o.target, o.target_len),
+        ) else {
+            return TESS_EINVAL;
+        };
+        let d = DirOp {
+            op: code,
+            flags: o.flags,
+            dir: o.dir,
+            name,
+            name2,
+            target,
+            ino: o.ino,
+            mode: o.mode,
+            umask: o.umask,
+            uid: o.uid,
+            gid: o.gid,
+            rdev: o.rdev,
+            now: ts(o.now),
+        };
+        if i == 0 {
+            dir = d.dir;
+        }
+        items.push(DirOpItem {
+            op: d,
+            req_node: o.req_node,
+            req_inc: o.req_inc,
+            req_seq: o.req_seq,
+            req_retry: o.req_retry,
+        });
+    }
+    let batch = DirOpBatch { dir, items };
+    if batch.check().is_err() {
+        return TESS_EINVAL;
+    }
+    n.svc.dir_batch_call(cookie, server, fs, batch);
+    0
+}
+
+/// Decode the reply data of a `tess_node_dir_batch_call` into `out[0..max]`.
+/// Returns the number of decoded replies, or a negative errno.
+///
+/// # Safety
+/// `data` readable for `len` bytes; `out` writable for `max` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_dir_batch_reply_decode(
+    data: *const u8,
+    len: usize,
+    out: *mut tess_dir_reply,
+    max: u32,
+) -> i32 {
+    if out.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract.
+    let Ok(r) = DirOpBatchReply::from_slice(unsafe { slice(data, len) }) else {
+        return crate::TESS_EIO;
+    };
+    if r.replies.len() > max as usize {
+        return crate::TESS_EIO;
+    }
+    for (i, rep) in r.replies.iter().enumerate() {
+        // SAFETY: `i < r.replies.len() <= max`.
+        unsafe { put_reply(rep, out.add(i)) };
+    }
+    r.replies.len() as i32
+}
+
+/// Decode a `TESS_ACT_DIROP_BATCH` payload (`data[..len]`) into `out[0..max]`.
+/// Returns the number of decoded operations, or a negative errno.
+///
+/// # Safety
+/// `data` readable for `len` bytes; `out` writable for `max` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_dirop_batch_decode(
+    data: *const u8,
+    len: usize,
+    out: *mut tess_dirop,
+    max: u32,
+) -> i32 {
+    if out.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract.
+    let Ok(b) = DirOpBatch::from_slice(unsafe { slice(data, len) }) else {
+        return crate::TESS_EIO;
+    };
+    if b.items.len() > max as usize {
+        return crate::TESS_EIO;
+    }
+    for (i, it) in b.items.iter().enumerate() {
+        // SAFETY: `i < b.items.len() <= max`.
+        let o = unsafe { &mut *out.add(i) };
+        o.op = u32::from(it.op.op);
+        o.flags = it.op.flags;
+        o.dir = it.op.dir;
+        o.ino = it.op.ino;
+        o.mode = it.op.mode;
+        o.umask = it.op.umask;
+        o.uid = it.op.uid;
+        o.gid = it.op.gid;
+        o.rdev = it.op.rdev;
+        o.now = cts(it.op.now);
+        o.req_node = it.req_node;
+        o.req_inc = it.req_inc;
+        o.req_seq = it.req_seq;
+        o.req_retry = it.req_retry;
+        let (Some(nl), Some(n2l), Some(tl)) = (
+            fill(&mut o.name, &it.op.name.0),
+            fill(&mut o.name2, &it.op.name2.0),
+            fill(&mut o.target, &it.op.target.0),
+        ) else {
+            return crate::TESS_EIO;
+        };
+        o.name_len = nl;
+        o.name2_len = n2l;
+        o.target_len = tl;
+        if let Some(z) = o.name.get_mut(nl as usize) {
+            *z = 0;
+        }
+        if let Some(z) = o.name2.get_mut(n2l as usize) {
+            *z = 0;
+        }
+    }
+    b.items.len() as i32
+}
+
+/// Answer a `TESS_ACT_DIROP_BATCH` from `(from, xid)` with `count` replies.
+///
+/// # Safety
+/// `n` must be live; `replies` readable for `count` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_dir_batch_reply(
+    n: *mut tess_node,
+    from: u32,
+    xid: u64,
+    replies: *const tess_dir_reply,
+    count: u32,
+) {
+    // SAFETY: caller contract.
+    let Some(n) = (unsafe { node(n) }) else {
+        return;
+    };
+    if replies.is_null() || count == 0 || count > TESS_DIROP_BATCH_MAX {
+        return;
+    }
+    let mut out = Vec::new();
+    if out.try_reserve_exact(count as usize).is_err() {
+        n.svc
+            .dir_batch_reply_err(from, xid, tess_proto::types::TessErr::NoMem);
+        return;
+    }
+    for i in 0..count as usize {
+        // SAFETY: `i < count`, caller contract.
+        let r = unsafe { &*replies.add(i) };
+        out.push(DirOpReply {
+            err: r.err.unsigned_abs(),
+            flags: r.flags,
+            attr: wattr(&r.attr),
+            dir: wattr(&r.dir),
+            other: wattr(&r.other),
+        });
+    }
+    n.svc
+        .dir_batch_reply(from, xid, DirOpBatchReply { replies: out });
+}
+
+/// Fail a `TESS_ACT_DIROP_BATCH` from `(from, xid)` with negated errno `err`.
+///
+/// # Safety
+/// `n` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_dir_batch_reply_err(
+    n: *mut tess_node,
+    from: u32,
+    xid: u64,
+    err: i32,
+) {
+    // SAFETY: caller contract.
+    let Some(n) = (unsafe { node(n) }) else {
+        return;
+    };
+    let te = if err == -12 {
+        tess_proto::types::TessErr::NoMem
+    } else {
+        tess_proto::types::TessErr::Proto
+    };
+    n.svc.dir_batch_reply_err(from, xid, te);
 }
 
 /// Answer an `FMAP` from `(from, xid)`: `r`, and when it succeeded the

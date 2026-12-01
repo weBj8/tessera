@@ -467,6 +467,55 @@ msgs! {
     pub struct DirOpReply {
         pub err: u32, pub flags: u32, pub attr: DirAttr, pub dir: DirAttr, pub other: DirAttr,
     }
+    /// One item in a [`DirOpBatch`] (§9.8), carrying its own exactly-once
+    /// request identity `(req_node, req_inc, req_seq, req_retry)`.
+    #[wire(check)]
+    pub struct DirOpItem {
+        pub op: DirOp,
+        pub req_node: u32,
+        pub req_inc: u32,
+        pub req_seq: u64,
+        pub req_retry: u8,
+    }
+    /// Batch of namespace operations targeting the same directory `dir`
+    /// shipped to its metanode in one RPC (§9.8).
+    #[wire(check)]
+    pub struct DirOpBatch {
+        pub dir: u64,
+        pub items: Vec<DirOpItem>,
+    }
+    /// Ordered outcomes for a [`DirOpBatch`] (1-to-1 with `items`).
+    pub struct DirOpBatchReply {
+        pub replies: Vec<DirOpReply>,
+    }
+}
+
+/// Maximum number of operations carried in one [`DirOpBatch`] (§9.8).
+pub const MAX_DIROP_BATCH: usize = 64;
+
+impl DirOpItem {
+    pub fn check(&self) -> Result<(), WireError> {
+        self.op.check()?;
+        if self.req_retry > 1 {
+            return Err(WireError::Invalid);
+        }
+        Ok(())
+    }
+}
+
+impl DirOpBatch {
+    pub fn check(&self) -> Result<(), WireError> {
+        if self.dir == 0 || self.items.is_empty() || self.items.len() > MAX_DIROP_BATCH {
+            return Err(WireError::Invalid);
+        }
+        for it in &self.items {
+            it.check()?;
+            if it.op.dir != self.dir {
+                return Err(WireError::Invalid);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl DirOp {

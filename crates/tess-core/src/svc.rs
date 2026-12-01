@@ -19,9 +19,9 @@ use tess_proto::catalog::{self, Body, EXT_FS_ID, Ext, Op};
 use tess_proto::ctl::ServeNsds;
 use tess_proto::frame::Kind;
 use tess_proto::msg::{
-    DirOp, DirOpReply, Empty, NsdFlush, NsdInfo, NsdInfoReply, NsdRead, NsdReadReply, NsdWrite,
-    NsdWriteReply, Plock, PlockReply, PlockReq, TokFreezeReply, TokFreezeWithdraw, TokRecovered,
-    TokRelinquish, plock,
+    DirOp, DirOpBatch, DirOpBatchReply, DirOpReply, Empty, NsdFlush, NsdInfo, NsdInfoReply,
+    NsdRead, NsdReadReply, NsdWrite, NsdWriteReply, Plock, PlockReply, PlockReq, TokFreezeReply,
+    TokFreezeWithdraw, TokRecovered, TokRelinquish, plock,
 };
 use tess_proto::types::{
     DataLoc, Epochs, IoClass, Mode, NodeId, PartMask, Range64, TessErr, TokenKey,
@@ -141,6 +141,15 @@ pub enum Out {
         req_inc: u32,
         req_seq: u64,
         req_retry: u8,
+    },
+    /// Node `from` ships a batch of namespace operations in `batch.dir` of
+    /// file system `fs_id` to this node, the directory's metanode (§9.8);
+    /// answer with [`Services::dir_batch_reply`].
+    DirBatchServe {
+        from: NodeId,
+        xid: u64,
+        fs_id: [u8; 16],
+        batch: Box<DirOpBatch>,
     },
     /// Execute an NSD request on served disk `nsd` (index into the list
     /// of [`Services::set_nsds`]); answer with [`Services::serve_reply`].
@@ -1415,6 +1424,48 @@ impl Services {
         self.node.reply(to, xid, svc, code, err, &[], &[]);
     }
 
+    /// Ship a batch of same-directory namespace operations (`DirOpBatch`) of
+    /// file system `fs_id` to `server`, the directory's metanode (§9.8).
+    /// Finishes with [`Out::NsdDone`] for `cookie`, `data` the encoded
+    /// [`DirOpBatchReply`].
+    pub fn dir_batch_call(
+        &mut self,
+        cookie: u64,
+        server: NodeId,
+        fs_id: [u8; 16],
+        batch: DirOpBatch,
+    ) {
+        let p = Pending::Nsd {
+            cookie,
+            op: Op::DirOpBatch,
+        };
+        if let Err(e) = self.call(
+            server,
+            &Body::DirOpBatch(Box::new(batch)),
+            Some(&fs_id),
+            &[],
+            p,
+        ) {
+            self.out.push_back(Out::NsdDone {
+                cookie,
+                status: e,
+                data: Vec::new(),
+                size: 0,
+            });
+        }
+    }
+
+    /// Answer an [`Out::DirBatchServe`].
+    pub fn dir_batch_reply(&mut self, to: NodeId, xid: u64, reply: DirOpBatchReply) {
+        self.reply(to, xid, &Body::DirOpBatchReply(Box::new(reply)), &[]);
+    }
+
+    /// Fail an [`Out::DirBatchServe`] with `err`.
+    pub fn dir_batch_reply_err(&mut self, to: NodeId, xid: u64, err: TessErr) {
+        let (svc, code) = Op::DirOpBatch.code();
+        self.node.reply(to, xid, svc, code, err, &[], &[]);
+    }
+
     /// Whether `node`'s tokens of `fs_id` are in recovery.
     pub fn is_recovering(&self, fs_id: &[u8; 16], node: NodeId) -> bool {
         self.ts.is_recovering(fs_id, node)
@@ -1812,6 +1863,12 @@ impl Services {
                 req_inc: dirop_req.1,
                 req_seq: dirop_req.2,
                 req_retry: dirop_req.3,
+            }),
+            (Body::DirOpBatch(batch), Some(fs_id)) => self.out.push_back(Out::DirBatchServe {
+                from: r.from,
+                xid: r.xid,
+                fs_id,
+                batch,
             }),
             (Body::NsdRead(m), _) => {
                 self.serve(&r, ServeOp::Read, m.nsd_id, m.sector, m.nsect, Vec::new())
@@ -2573,6 +2630,14 @@ impl Services {
                                         v.extend_from_slice(&bulk);
                                         *data = v
                                     }
+                                    Err(_) => *status = TessErr::Proto,
+                                }
+                            }
+                        }
+                        Ok(Body::DirOpBatchReply(m)) => {
+                            if let Out::NsdDone { data, status, .. } = &mut done {
+                                match tess_proto::wire::Wire::to_vec(&m) {
+                                    Ok(v) => *data = v,
                                     Err(_) => *status = TessErr::Proto,
                                 }
                             }

@@ -2554,3 +2554,105 @@ fn x25519_revocation_and_bulk_tamper_rejected() {
     );
     assert_eq!(nodes[0].status().peers[0].state, PeerState::Up);
 }
+
+#[test]
+fn dir_batch_call_and_reply_over_authenticated_transport() {
+    use tess_proto::msg::{
+        DirAttr, DirOp, DirOpBatch, DirOpBatchReply, DirOpItem, DirOpReply, dir_op,
+    };
+    use tess_proto::wire::{Bytes, Wire};
+
+    let mut net = Net::new(2, 4096);
+    net.keys = vec![[0x55; 32]; 2];
+    net.install(2, 1);
+    assert!(net.all_up());
+
+    let fs_id = [0xd2; 16];
+    let items: Vec<DirOpItem> = (1..=8u64)
+        .map(|seq| DirOpItem {
+            op: DirOp {
+                op: dir_op::CREATE,
+                flags: 0,
+                dir: 42,
+                name: Bytes(format!("obj-{seq}").into_bytes()),
+                name2: Bytes::default(),
+                target: Bytes::default(),
+                ino: 0,
+                mode: 0o100644,
+                umask: 0,
+                uid: 1000,
+                gid: 1000,
+                rdev: 0,
+                now: tess_format::inode::Ts {
+                    sec: 1_700_000_000,
+                    nsec: seq as u32,
+                },
+            },
+            req_node: 1,
+            req_inc: 1,
+            req_seq: seq,
+            req_retry: 0,
+        })
+        .collect();
+
+    net.nodes[0].dir_batch_call(777, 2, fs_id, DirOpBatch { dir: 42, items });
+    net.pump();
+
+    let Some(Out::DirBatchServe {
+        from: 1,
+        xid,
+        fs_id: got_fs,
+        batch,
+    }) = net.outs[1].pop()
+    else {
+        panic!("expected DirBatchServe on metanode");
+    };
+    assert_eq!(got_fs, fs_id);
+    assert_eq!(batch.dir, 42);
+    assert_eq!(batch.items.len(), 8);
+
+    let mk_attr = |ino: u64| DirAttr {
+        ino,
+        generation: 1,
+        mode: 0o100644,
+        nlink: 1,
+        uid: 1000,
+        gid: 1000,
+        rdev: 0,
+        size: 0,
+        blocks: 0,
+        atime: tess_format::inode::Ts::default(),
+        mtime: tess_format::inode::Ts::default(),
+        ctime: tess_format::inode::Ts::default(),
+        btime: tess_format::inode::Ts::default(),
+        flags: 0,
+    };
+    let replies: Vec<DirOpReply> = batch
+        .items
+        .iter()
+        .enumerate()
+        .map(|(i, _)| DirOpReply {
+            err: 0,
+            flags: 0,
+            attr: mk_attr(100 + i as u64),
+            dir: mk_attr(42),
+            other: mk_attr(0),
+        })
+        .collect();
+    net.nodes[1].dir_batch_reply(1, xid, DirOpBatchReply { replies });
+    net.pump();
+
+    let Some(Out::NsdDone {
+        cookie: 777,
+        status: tess_proto::types::TessErr::Ok,
+        data,
+        ..
+    }) = net.outs[0].pop()
+    else {
+        panic!("expected NsdDone for DirOpBatch");
+    };
+    let decoded = DirOpBatchReply::from_slice(&data).unwrap();
+    assert_eq!(decoded.replies.len(), 8);
+    assert_eq!(decoded.replies[0].attr.ino, 100);
+    assert_eq!(decoded.replies[7].attr.ino, 107);
+}
