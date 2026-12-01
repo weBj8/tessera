@@ -2316,101 +2316,118 @@ int tess_drain_op(struct tess_sb *s, struct tess_op *op, unsigned int *nofsp)
 {
 	struct tess_op_rd *r, one;
 	struct tess_io io;
-	int b, cap, k = 0, err = 0;
+	int cap, k = 0, err = 0;
 
 	lockdep_assert_held_read(&s->meta_rwsem);
 	if (!tess_op_has_io(op))
 		return 0;
 	r = kmalloc_array(TESS_RD_BATCH, sizeof(*r), GFP_NOIO | __GFP_NOWARN);
 	cap = r ? TESS_RD_BATCH : 1;
-	for (b = 0; b < TESS_RD_ROUNDS; b++) {
-		k = drain_op_read_batch(s, op, r ? r : &one, cap, nofsp);
-		if (k <= 0)
-			break;
-	}
-	kfree(r);
-	if (k < 0) {
-		while (tess_op_pop_io(op, &io))
-			;
-		return k;
-	}
-	while (tess_op_pop_io(op, &io)) {
-		u64 owner_ino = 0, owner_logical = 0;
-		bool has_owner = tess_op_io_owner(op, &owner_ino, &owner_logical) != 0;
-		unsigned int io_nofs;
-		u32 missed = 0;
-		int e = 0;
-
-		if (err)
-			continue;
-		tess_rd_unlock(s, *nofsp);
-		io_nofs = memalloc_nofs_save();
-		switch (io.kind) {
-		case TESS_IO_WRITE: {
-			struct rw_arg a = { .buf = (void *)io.data, .len = io.len,
-					    .write = true, .cls = TESS_W_META };
-
-			e = copies_io(s, io.disk, io.off, io.alt, true, rw_one,
-				      &a, &missed);
+	for (;;) {
+		while (!err) {
+			k = drain_op_read_batch(s, op, r ? r : &one, cap,
+						nofsp);
+			if (k <= 0)
+				break;
+		}
+		if (k < 0) {
+			while (tess_op_pop_io(op, &io))
+				;
+			err = k;
 			break;
 		}
-		case TESS_IO_ZERO:
-			if ((io.off | io.len) & (SECTOR_SIZE - 1))
-				e = zero_unaligned(s, &io, &missed);
-			else
-				e = copies_io(s, io.disk, io.off, io.alt, true,
-					      zero_one, &io.len, &missed);
+		if (!tess_op_pop_io(op, &io))
 			break;
-		case TESS_IO_FLUSH:
-			e = tess_disk_flush(s, io.disk);
-			break;
-		case TESS_IO_FLUSH_DATA:
-			e = tess_disks_flush(s);
-			break;
-		case TESS_IO_FLUSH_FILES:
-			e = tess_disks_flush_files(s);
-			break;
-		case TESS_IO_COPY: {
-			void *buf = kvmalloc(io.len, GFP_NOIO);
+		{
+			u64 owner_ino = 0, owner_logical = 0;
+			bool has_owner = tess_op_io_owner(op, &owner_ino,
+							  &owner_logical) != 0;
+			unsigned int io_nofs;
+			u32 missed = 0;
+			int e = 0;
 
-			if (!buf) {
-				e = -ENOMEM;
+			if (err)
+				continue;
+			tess_rd_unlock(s, *nofsp);
+			io_nofs = memalloc_nofs_save();
+			switch (io.kind) {
+			case TESS_IO_WRITE: {
+				struct rw_arg a = { .buf = (void *)io.data,
+						    .len = io.len,
+						    .write = true,
+						    .cls = TESS_W_META };
+
+				e = copies_io(s, io.disk, io.off, io.alt, true,
+					      rw_one, &a, &missed);
 				break;
 			}
-			{
-				struct rw_arg a = { .buf = buf, .len = io.len };
+			case TESS_IO_ZERO:
+				if ((io.off | io.len) & (SECTOR_SIZE - 1))
+					e = zero_unaligned(s, &io, &missed);
+				else
+					e = copies_io(s, io.disk, io.off,
+						      io.alt, true, zero_one,
+						      &io.len, &missed);
+				break;
+			case TESS_IO_FLUSH:
+				e = tess_disk_flush(s, io.disk);
+				break;
+			case TESS_IO_FLUSH_DATA:
+				e = tess_disks_flush(s);
+				break;
+			case TESS_IO_FLUSH_FILES:
+				e = tess_disks_flush_files(s);
+				break;
+			case TESS_IO_COPY: {
+				void *buf = kvmalloc(io.len, GFP_NOIO);
 
-				e = copies_io(s, io.src_disk, io.src_off,
-					      io.src_alt, false, rw_one, &a, NULL);
-				a.write = true;
-				if (!e) {
-					e = copies_io(s, io.disk, io.off, io.alt,
-						      true, rw_one, &a, &missed);
-					if (e == -EIO && !io.alt[0].disk &&
-					    disk_state(s, io.disk) == TESS_DISK_DOWN) {
-						e = 0;
-						missed = 1;
+				if (!buf) {
+					e = -ENOMEM;
+					break;
+				}
+				{
+					struct rw_arg a = { .buf = buf,
+							    .len = io.len };
+
+					e = copies_io(s, io.src_disk,
+						      io.src_off, io.src_alt,
+						      false, rw_one, &a, NULL);
+					a.write = true;
+					if (!e) {
+						e = copies_io(s, io.disk,
+							      io.off, io.alt,
+							      true, rw_one, &a,
+							      &missed);
+						if (e == -EIO &&
+						    !io.alt[0].disk &&
+						    disk_state(s, io.disk) ==
+							    TESS_DISK_DOWN) {
+							e = 0;
+							missed = 1;
+						}
 					}
 				}
+				kvfree(buf);
+				break;
 			}
-			kvfree(buf);
-			break;
-		}
-		default:
-			e = -EINVAL;
-		}
-		memalloc_nofs_restore(io_nofs);
-		*nofsp = tess_rd_lock(s);
-		if (!e && missed && has_owner)
-			op_report_missed(s, nofsp, owner_ino, owner_logical,
-					 io.disk, io.off, io.alt, missed);
-		if (e) {
-			pr_err("tessera: I/O %u on disk %u at %llu failed: %d\n",
-			       io.kind, io.disk, io.off, e);
-			op_report_io_error(s, nofsp);
-			err = -EIO;
+			default:
+				e = -EINVAL;
+			}
+			memalloc_nofs_restore(io_nofs);
+			*nofsp = tess_rd_lock(s);
+			if (!e && missed && has_owner)
+				op_report_missed(s, nofsp, owner_ino,
+						 owner_logical, io.disk, io.off,
+						 io.alt, missed);
+			if (e) {
+				pr_err("tessera: I/O %u on disk %u at %llu failed: %d\n",
+				       io.kind, io.disk, io.off, e);
+				op_report_io_error(s, nofsp);
+				err = -EIO;
+			}
 		}
 	}
+	kfree(r);
 	return err;
 }
 
