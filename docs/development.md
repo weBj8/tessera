@@ -81,6 +81,23 @@ cbindgen -q --config crates/tess-kabi/cbindgen.toml --crate tess-kabi -o kernel/
 Run it after `cargo fmt`: the VM harness refuses to deploy with a stale
 header.
 
+### `tess-kabi` FFI handle categories
+
+Every `extern "C"` entry point taking a `tess_fs` pointer must declare its
+locking contract in its parameter type so Rust aliasing rules are never
+violated under concurrent callers:
+
+- **Lockless / immutable (`*const tess_fs`, `fs_ref`)**: reads only immutable
+  mount fields (`prep`, geometry, atomics) or external-lock-protected state
+  (`tok` read-only queries under `tok_all_lock`); never forms `&mut tess_fs`.
+- **Shared-locked (`*const tess_fs`, `fs_shared` / `concurrent_fs`)**: runs
+  under `down_read(&s->meta_rwsem)` (or write lock) against `&Fs` internal
+  sharded locks; asserts `lockdep_assert_held_read` in kernel builds.
+- **Exclusive-locked (`*mut tess_fs`, `fs_mut`)**: requires
+  `down_write(&s->meta_rwsem)` and asserts `lockdep_assert_held_write` in
+  kernel builds (token-bucket-only mutations guarded by `tok_all_lock` use
+  `fs_tok_mut`).
+
 ## Checks before committing
 
 ```sh

@@ -1493,6 +1493,23 @@ int32_t tess_node_tok_acquire_ship(struct tess_node *n,
  */
 int32_t tess_label_offsets(uint64_t size, uint64_t *out);
 
+#if defined(TESS_KERNEL)
+extern void tess_kabi_assert_meta_write(const void *rwsem);
+#endif
+
+#if defined(TESS_KERNEL)
+extern void tess_kabi_assert_meta_read(const void *rwsem);
+#endif
+
+/**
+ * Bind or clear the kernel mount's `meta_rwsem` pointer used for lockdep
+ * assertions in [`fs_mut`] and [`fs_shared`].
+ *
+ * # Safety
+ * `f` must be live; `rwsem` must be null or outlive the binding.
+ */
+void tess_fs_set_lock_ctx(struct tess_fs *f, const void *rwsem);
+
 /**
  * Register a Wire-encoded [`MountPrepare`] (`MOUNT_PREPARE`), replacing
  * an earlier one with the same file system name.
@@ -1519,7 +1536,7 @@ int32_t tess_fs_prepare_changed(struct tess_fs *f, const uint8_t *blob, size_t l
  * # Safety
  * `f` must be live.
  */
-bool tess_fs_read_first(struct tess_fs *f);
+bool tess_fs_read_first(const struct tess_fs *f);
 
 /**
  * Start adding a disk to the file system this handle mounts (§18.2):
@@ -1660,7 +1677,7 @@ void tess_fs_free(struct tess_fs *f);
  * # Safety
  * `f` must be live.
  */
-uint32_t tess_fs_n_disks(struct tess_fs *f);
+uint32_t tess_fs_n_disks(const struct tess_fs *f);
 
 /**
  * Number of mirror copies (members) of disk `index`.
@@ -1668,7 +1685,7 @@ uint32_t tess_fs_n_disks(struct tess_fs *f);
  * # Safety
  * `f` must be live.
  */
-uint32_t tess_fs_n_members(struct tess_fs *f, uint32_t index);
+uint32_t tess_fs_n_members(const struct tess_fs *f, uint32_t index);
 
 /**
  * Local device path of disk `index` (1-based) into `buf` (not
@@ -1678,7 +1695,7 @@ uint32_t tess_fs_n_members(struct tess_fs *f, uint32_t index);
  * # Safety
  * `f` must be live; `buf` writable for `cap` bytes.
  */
-int32_t tess_fs_disk_path(struct tess_fs *f,
+int32_t tess_fs_disk_path(const struct tess_fs *f,
                           uint32_t index,
                           uint32_t member,
                           uint8_t *buf,
@@ -1690,7 +1707,7 @@ int32_t tess_fs_disk_path(struct tess_fs *f,
  * # Safety
  * `f` must be live; `out` writable for 16 bytes.
  */
-int32_t tess_fs_disk_nsd(struct tess_fs *f, uint32_t index, uint32_t member, uint8_t *out);
+int32_t tess_fs_disk_nsd(const struct tess_fs *f, uint32_t index, uint32_t member, uint8_t *out);
 
 /**
  * Pop the next I/O request; false when the queue is empty.
@@ -1826,7 +1843,7 @@ void tess_fs_set_cache_bytes(struct tess_fs *f, size_t bytes);
  * # Safety
  * `f` must be live.
  */
-uint64_t tess_fs_block_size(struct tess_fs *f);
+uint64_t tess_fs_block_size(const struct tess_fs *f);
 
 /**
  * Largest file size of the mounted file system (`s_maxbytes`).
@@ -1834,7 +1851,7 @@ uint64_t tess_fs_block_size(struct tess_fs *f);
  * # Safety
  * `f` must be live.
  */
-uint64_t tess_fs_max_file_size(struct tess_fs *f);
+uint64_t tess_fs_max_file_size(const struct tess_fs *f);
 
 /**
  * # Safety
@@ -2017,7 +2034,7 @@ int32_t tess_fs_setattr(struct tess_fs *f,
  * # Safety
  * `f` must be live.
  */
-uint32_t tess_fs_write_cache(struct tess_fs *f);
+uint32_t tess_fs_write_cache(const struct tess_fs *f);
 
 /**
  * Whether namespace operations ship to a directory's metanode (§9.8):
@@ -2026,7 +2043,7 @@ uint32_t tess_fs_write_cache(struct tess_fs *f);
  * # Safety
  * `f` must be live.
  */
-bool tess_fs_dir_ship(struct tess_fs *f);
+bool tess_fs_dir_ship(const struct tess_fs *f);
 
 /**
  * Whether a `stat` of a file another node writes asks that node for
@@ -2036,7 +2053,7 @@ bool tess_fs_dir_ship(struct tess_fs *f);
  * # Safety
  * `f` must be live.
  */
-bool tess_fs_attr_probe(struct tess_fs *f);
+bool tess_fs_attr_probe(const struct tess_fs *f);
 
 /**
  * Whether a node writing a file another node holds the inode-object
@@ -2046,7 +2063,7 @@ bool tess_fs_attr_probe(struct tess_fs *f);
  * # Safety
  * `f` must be live or null.
  */
-bool tess_fs_file_ship(struct tess_fs *f);
+bool tess_fs_file_ship(const struct tess_fs *f);
 
 /**
  * Log `len` bytes at `data`, of file `ino` at byte `pos` inside one
@@ -2076,7 +2093,7 @@ int32_t tess_fs_log_data(struct tess_fs *f,
  * # Safety
  * `f` must be live.
  */
-int32_t tess_fs_piece_durable(struct tess_fs *f, uint64_t id);
+int32_t tess_fs_piece_durable(const struct tess_fs *f, uint64_t id);
 
 /**
  * Pieces are home but their retirement is not logged yet
@@ -2085,7 +2102,7 @@ int32_t tess_fs_piece_durable(struct tess_fs *f, uint64_t id);
  * # Safety
  * `f` must be live.
  */
-bool tess_fs_data_in_log(struct tess_fs *f);
+bool tess_fs_data_in_log(const struct tess_fs *f);
 
 /**
  * The piece `id` `tess_fs_log_data` logged is written home (§8.6).
@@ -2232,7 +2249,7 @@ void tess_fs_missed_data(struct tess_fs *f,
  * # Safety
  * `f` must be live.
  */
-uint8_t tess_fs_has_missed(struct tess_fs *f);
+uint8_t tess_fs_has_missed(const struct tess_fs *f);
 
 /**
  * Whether the descriptor set should move off a disk that is down
@@ -2241,7 +2258,7 @@ uint8_t tess_fs_has_missed(struct tess_fs *f);
  * # Safety
  * `f` must be live.
  */
-bool tess_fs_desc_wants_move(struct tess_fs *f);
+bool tess_fs_desc_wants_move(const struct tess_fs *f);
 
 /**
  * Move the descriptor set off the disks that are down (§7.2,
@@ -2458,7 +2475,7 @@ bool tess_block_bad_crc(const uint8_t *buf, size_t len);
  * # Safety
  * `f` must be live.
  */
-uint64_t tess_fs_max_ino(struct tess_fs *f);
+uint64_t tess_fs_max_ino(const struct tess_fs *f);
 
 /**
  * Set the state of disk `index` (a `DiskStatus`); `*used` gets the
@@ -2483,7 +2500,7 @@ int32_t tess_fs_pool_of(struct tess_fs *f, uint64_t ino, uint32_t *pool);
  * # Safety
  * `f` must be live.
  */
-uint8_t tess_fs_heat_enabled(struct tess_fs *f);
+uint8_t tess_fs_heat_enabled(const struct tess_fs *f);
 
 /**
  * Whether `MOUNT_PREPARE` enabled tiering features on a rw mount whose
@@ -2492,7 +2509,7 @@ uint8_t tess_fs_heat_enabled(struct tess_fs *f);
  * # Safety
  * `f` must be live.
  */
-uint8_t tess_fs_wants_tiering(struct tess_fs *f);
+uint8_t tess_fs_wants_tiering(const struct tess_fs *f);
 
 /**
  * Enable `INCOMPAT_TIERING` on the mounted file system under the barrier.
@@ -2509,7 +2526,7 @@ int32_t tess_fs_enable_tiering(struct tess_fs *f);
  * # Safety
  * `f` must be live.
  */
-uint8_t tess_fs_wants_subblocks(struct tess_fs *f);
+uint8_t tess_fs_wants_subblocks(const struct tess_fs *f);
 
 /**
  * Enable `INCOMPAT_SUBBLOCKS` on the mounted file system under the barrier.
@@ -2526,7 +2543,7 @@ int32_t tess_fs_enable_subblocks(struct tess_fs *f);
  * # Safety
  * `f` must be live.
  */
-uint8_t tess_fs_wants_dir_inline(struct tess_fs *f);
+uint8_t tess_fs_wants_dir_inline(const struct tess_fs *f);
 
 /**
  * Enable `INCOMPAT_DIR_INLINE` on the mounted file system under the barrier.
@@ -2543,7 +2560,7 @@ int32_t tess_fs_enable_dir_inline(struct tess_fs *f);
  * # Safety
  * `f` must be live.
  */
-uint8_t tess_fs_wants_logical_log(struct tess_fs *f);
+uint8_t tess_fs_wants_logical_log(const struct tess_fs *f);
 
 /**
  * Enable `INCOMPAT_LOGICAL_LOG` on the mounted file system under the barrier.
@@ -2856,7 +2873,7 @@ uint8_t tess_fs_alloc_region_dirty(struct tess_fs *f, uint32_t key_type, uint64_
  * # Safety
  * `f` must be live.
  */
-bool tess_fs_needs_sync(struct tess_fs *f);
+bool tess_fs_needs_sync(const struct tess_fs *f);
 
 /**
  * Commit dirty metadata (journal, then home locations).
@@ -2925,7 +2942,7 @@ void tess_fs_tok_unpin_range(struct tess_fs *f,
  * # Safety
  * `f` must be live.
  */
-bool tess_fs_tok_holds_range(struct tess_fs *f,
+bool tess_fs_tok_holds_range(const struct tess_fs *f,
                              uint64_t ino,
                              uint32_t want,
                              uint64_t start,
@@ -2945,7 +2962,7 @@ void tess_fs_tok_unpin(struct tess_fs *f, uint32_t key_type, uint64_t ino);
  * # Safety
  * `f` must be live.
  */
-uint32_t tess_fs_tok_mode(struct tess_fs *f, uint32_t key_type, uint64_t ino);
+uint32_t tess_fs_tok_mode(const struct tess_fs *f, uint32_t key_type, uint64_t ino);
 
 /**
  * Check metadata tokens in every operation (shared mounts, §9.1).
@@ -2972,7 +2989,7 @@ void tess_fs_set_errors(struct tess_fs *f, uint8_t shutdown);
  * # Safety
  * `f` must be live.
  */
-uint8_t tess_fs_failed(struct tess_fs *f);
+uint8_t tess_fs_failed(const struct tess_fs *f);
 
 /**
  * Whether to start a commit now, its I/O without the mount lock
@@ -3063,7 +3080,7 @@ uint8_t tess_key_is_meta(uint32_t key_type);
  * # Safety
  * `f` must be live; `seq` writable.
  */
-void tess_fs_tok_seq(struct tess_fs *f, uint32_t key_type, uint64_t ino, uint64_t *seq);
+void tess_fs_tok_seq(const struct tess_fs *f, uint32_t key_type, uint64_t ino, uint64_t *seq);
 
 /**
  * A revoke of the key at `ticket` was answered keeping what is held (a
@@ -3089,7 +3106,7 @@ void tess_fs_tok_unpin_mode(struct tess_fs *f, uint32_t key_type, uint64_t ino, 
  * # Safety
  * `f` must be live.
  */
-uint32_t tess_fs_tok_xpins(struct tess_fs *f, uint32_t key_type, uint64_t ino);
+uint32_t tess_fs_tok_xpins(const struct tess_fs *f, uint32_t key_type, uint64_t ino);
 
 /**
  * Lower a pinned token kept in `m` by a revoke reply.
@@ -3236,7 +3253,7 @@ uint32_t tess_fs_dir_small_siblings(struct tess_fs *f,
  * # Safety
  * `f` live; the three arrays writable for `n` elements.
  */
-uint32_t tess_fs_tok_prefetch_shipped(struct tess_fs *f,
+uint32_t tess_fs_tok_prefetch_shipped(const struct tess_fs *f,
                                       uint64_t ino,
                                       uint32_t *key_type,
                                       uint64_t *key_ino,
@@ -3296,7 +3313,7 @@ void tess_fs_tok_end_revoke_range(struct tess_fs *f,
  * # Safety
  * `f` must be live.
  */
-void tess_fs_tok_dump(struct tess_fs *f);
+void tess_fs_tok_dump(const struct tess_fs *f);
 
 /**
  * Finish a revoke keeping `kept`; writes the grant seq to answer with.
@@ -3320,7 +3337,7 @@ void tess_fs_tok_end_revoke(struct tess_fs *f,
  * # Safety
  * `f` must be live.
  */
-bool tess_fs_revoke_needs_commit(struct tess_fs *f, uint32_t key_type, uint64_t ino);
+bool tess_fs_revoke_needs_commit(const struct tess_fs *f, uint32_t key_type, uint64_t ino);
 
 /**
  * Whether a read asked for under metadata token `key_type`/`ino` has
@@ -3331,7 +3348,7 @@ bool tess_fs_revoke_needs_commit(struct tess_fs *f, uint32_t key_type, uint64_t 
  * # Safety
  * `f` must be live.
  */
-uint8_t tess_fs_tok_reads_pending(struct tess_fs *f, uint32_t key_type, uint64_t ino);
+uint8_t tess_fs_tok_reads_pending(const struct tess_fs *f, uint32_t key_type, uint64_t ino);
 
 /**
  * An inode that was allocated from a record that was not free with an
@@ -3500,7 +3517,7 @@ uint64_t tess_fs_tok_give_rec(struct tess_fs *f, struct tess_node *n, uint64_t i
  * # Safety
  * `f` must be live.
  */
-uint32_t tess_fs_ids(struct tess_fs *f, uint8_t *fs_id);
+uint32_t tess_fs_ids(const struct tess_fs *f, uint8_t *fs_id);
 
 /**
  * NSD server of member `member` of disk `index` (0 if local).
@@ -3508,7 +3525,7 @@ uint32_t tess_fs_ids(struct tess_fs *f, uint8_t *fs_id);
  * # Safety
  * `f` must be live.
  */
-uint32_t tess_fs_disk_server(struct tess_fs *f, uint32_t index, uint32_t member);
+uint32_t tess_fs_disk_server(const struct tess_fs *f, uint32_t index, uint32_t member);
 
 /**
  * Data area `[start, end)` of disk `index` shared by its verified
@@ -3517,7 +3534,7 @@ uint32_t tess_fs_disk_server(struct tess_fs *f, uint32_t index, uint32_t member)
  * # Safety
  * `f` must be live; outputs writable.
  */
-int32_t tess_fs_data_range(struct tess_fs *f, uint32_t index, uint64_t *start, uint64_t *end);
+int32_t tess_fs_data_range(const struct tess_fs *f, uint32_t index, uint64_t *start, uint64_t *end);
 
 /**
  * State of member `member` of disk `index` from the handle's own
@@ -3526,7 +3543,7 @@ int32_t tess_fs_data_range(struct tess_fs *f, uint32_t index, uint64_t *start, u
  * # Safety
  * `f` must be live.
  */
-uint32_t tess_fs_member_state(struct tess_fs *f, uint32_t index, uint32_t member);
+uint32_t tess_fs_member_state(const struct tess_fs *f, uint32_t index, uint32_t member);
 
 /**
  * I/O disk number selecting member `member` of disk `index` only.
@@ -3548,7 +3565,7 @@ uint32_t tess_split_disk(uint32_t disk, int32_t *member);
  * # Safety
  * `f` must be live; `name` readable for `len` bytes.
  */
-bool tess_fs_name_is(struct tess_fs *f, const uint8_t *name, size_t len);
+bool tess_fs_name_is(const struct tess_fs *f, const uint8_t *name, size_t len);
 
 /**
  * Number of log slots other than this handle's that are in use (an
@@ -3576,7 +3593,7 @@ int32_t tess_fs_fsck(struct tess_fs *f, bool repair);
  * # Safety
  * `f` must be live; `out` writable for `cap` bytes.
  */
-int32_t tess_fs_fsck_report(struct tess_fs *f, uint8_t *out, size_t cap);
+int32_t tess_fs_fsck_report(const struct tess_fs *f, uint8_t *out, size_t cap);
 
 /**
  * Name and repair flag of a Wire-encoded `Fsck` request.
@@ -3695,7 +3712,7 @@ int32_t tess_fs_setxattr(struct tess_fs *f,
  * # Safety
  * `f` must be live; `unit` writable.
  */
-uint32_t tess_fs_rec_key(struct tess_fs *f, uint64_t ino, uint64_t *unit);
+uint32_t tess_fs_rec_key(const struct tess_fs *f, uint64_t ino, uint64_t *unit);
 
 /**
  * Bitmask of usable (non-revoking, `>= RO`) `statCache` tokens for live
@@ -3706,7 +3723,7 @@ uint32_t tess_fs_rec_key(struct tess_fs *f, uint64_t ino, uint64_t *unit);
  * # Safety
  * `f` must be live; `unit` writable.
  */
-uint8_t tess_fs_tok_stat_usable(struct tess_fs *f, uint64_t ino, uint64_t *unit);
+uint8_t tess_fs_tok_stat_usable(const struct tess_fs *f, uint64_t ino, uint64_t *unit);
 
 /**
  * Distinct `TESS_KEY_INOREC` unit ids (up to `cap`, starting with
@@ -3729,7 +3746,7 @@ uint32_t tess_fs_dir_unlink_ahead(struct tess_fs *f,
  * # Safety
  * `f` must be live; outputs writable.
  */
-void tess_fs_unit_inodes(struct tess_fs *f, uint64_t unit, uint64_t *first, uint64_t *n);
+void tess_fs_unit_inodes(const struct tess_fs *f, uint64_t unit, uint64_t *first, uint64_t *n);
 
 /**
  * File system name of a Wire-encoded `Quota` request into `name`.
@@ -4143,7 +4160,7 @@ int32_t tess_fs_is_unlinked_ino(struct tess_fs *f, uint64_t ino, uint8_t *unlink
  * # Safety
  * `f` live; `out` writable for `cap` `u32`s when `cap > 0`.
  */
-uint32_t tess_fs_peer_nodes(struct tess_fs *f, uint32_t *out, uint32_t cap);
+uint32_t tess_fs_peer_nodes(const struct tess_fs *f, uint32_t *out, uint32_t cap);
 
 /**
  * Decode a `SnapReq` (as [`tess_fileset_parse`]).

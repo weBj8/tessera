@@ -158,6 +158,15 @@ pub struct tess_fs {
     /// POSIX locks this mount holds (node 0 = this node), reported to a
     /// new lock home (§11.9).
     plocks: tess_core::plock::PlockTable,
+    /// Opaque pointer to the kernel mount's `meta_rwsem` for lockdep assertions
+    /// in `fs_mut` / `fs_shared` (null in user-space tests and before mount setup).
+    lock_ctx: *const core::ffi::c_void,
+}
+
+#[cfg(target_os = "none")]
+unsafe extern "C" {
+    fn tess_kabi_assert_meta_write(rwsem: *const core::ffi::c_void);
+    fn tess_kabi_assert_meta_read(rwsem: *const core::ffi::c_void);
 }
 
 struct AddJob {
@@ -462,11 +471,84 @@ fn cattr(a: &Attr) -> tess_attr {
     }
 }
 
+/// Lockless / immutable handle borrow (`&tess_fs`): never forms `&mut tess_fs`,
+/// safe under concurrent or lockless callers reading immutable/atomic fields
+/// or external-lock-protected state (§11.2).
+///
 /// # Safety
-/// `f` must be a live handle from [`tess_fs_open`].
-unsafe fn fs<'a>(f: *mut tess_fs) -> Option<&'a mut tess_fs> {
+/// `f` must be null or a live handle from [`tess_fs_open`].
+#[inline]
+unsafe fn fs_ref<'a>(f: *const tess_fs) -> Option<&'a tess_fs> {
+    // SAFETY: caller contract.
+    unsafe { f.as_ref() }
+}
+
+/// Shared-locked handle borrow (`&tess_fs`): requires `meta_rwsem` read (or
+/// write) lock; asserts lockdep in kernel builds.
+///
+/// # Safety
+/// `f` must be null or a live handle with `meta_rwsem` held for read or write.
+#[inline]
+unsafe fn fs_shared<'a>(f: *const tess_fs) -> Option<&'a tess_fs> {
+    // SAFETY: caller contract.
+    let tf = unsafe { f.as_ref() }?;
+    #[cfg(target_os = "none")]
+    if !tf.lock_ctx.is_null() {
+        // SAFETY: `lock_ctx` points to the live `meta_rwsem` while mounted.
+        unsafe { tess_kabi_assert_meta_read(tf.lock_ctx) };
+    }
+    Some(tf)
+}
+
+/// Exclusive-locked handle borrow (`&mut tess_fs`): requires `meta_rwsem` write
+/// lock; asserts `lockdep_assert_held_write` in kernel builds.
+///
+/// # Safety
+/// `f` must be null or a live handle with exclusive `meta_rwsem` write lock.
+#[inline]
+unsafe fn fs_mut<'a>(f: *mut tess_fs) -> Option<&'a mut tess_fs> {
+    // SAFETY: caller contract.
+    let tf = unsafe { f.as_mut() }?;
+    #[cfg(target_os = "none")]
+    if !tf.lock_ctx.is_null() {
+        // SAFETY: `lock_ctx` points to the live `meta_rwsem` while mounted.
+        unsafe { tess_kabi_assert_meta_write(tf.lock_ctx) };
+    }
+    Some(tf)
+}
+
+/// Token-table-only mutable borrow (`&mut tess_fs`): guarded by `tok_all_lock`
+/// (not necessarily `meta_rwsem` write lock).
+///
+/// # Safety
+/// `f` must be null or a live handle with exclusive token-table access.
+#[inline]
+unsafe fn fs_tok_mut<'a>(f: *mut tess_fs) -> Option<&'a mut tess_fs> {
     // SAFETY: caller contract.
     unsafe { f.as_mut() }
+}
+
+/// Backwards-compatible alias for [`fs_mut`] on exclusive entry points.
+///
+/// # Safety
+/// `f` must be a live handle from [`tess_fs_open`] under exclusive mount lock.
+#[inline]
+unsafe fn fs<'a>(f: *mut tess_fs) -> Option<&'a mut tess_fs> {
+    // SAFETY: caller contract.
+    unsafe { fs_mut(f) }
+}
+
+/// Bind or clear the kernel mount's `meta_rwsem` pointer used for lockdep
+/// assertions in [`fs_mut`] and [`fs_shared`].
+///
+/// # Safety
+/// `f` must be live; `rwsem` must be null or outlive the binding.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_set_lock_ctx(f: *mut tess_fs, rwsem: *const core::ffi::c_void) {
+    // SAFETY: called during single-threaded mount init and teardown.
+    if let Some(tf) = unsafe { f.as_mut() } {
+        tf.lock_ctx = rwsem;
+    }
 }
 
 /// Write `a` to `out` if non-null.
@@ -604,9 +686,9 @@ pub unsafe extern "C" fn tess_fs_prepare_changed(
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_read_first(f: *mut tess_fs) -> bool {
+pub unsafe extern "C" fn tess_fs_read_first(f: *const tess_fs) -> bool {
     // SAFETY: caller contract.
-    unsafe { fs(f) }.is_some_and(|f| f.prep.read_first)
+    unsafe { fs_ref(f) }.is_some_and(|f| f.prep.read_first)
 }
 
 /// Tell the core which disks have no member that is up (§6.4): nothing
@@ -792,6 +874,7 @@ pub unsafe extern "C" fn tess_fs_open(
         mkfs: None,
         tok: TokClient::new(),
         plocks: tess_core::plock::PlockTable::new(),
+        lock_ctx: core::ptr::null(),
         held: Vec::new(),
         recovery: false,
         locking: false,
@@ -864,6 +947,7 @@ pub unsafe extern "C" fn tess_fs_open_recovery(
         mkfs: None,
         tok: TokClient::new(),
         plocks: tess_core::plock::PlockTable::new(),
+        lock_ctx: core::ptr::null(),
         held: Vec::new(),
         recovery: true,
         locking: false,
@@ -904,6 +988,7 @@ pub unsafe extern "C" fn tess_fs_open_mkfs(blob: *const u8, len: usize) -> *mut 
         }),
         tok: TokClient::new(),
         plocks: tess_core::plock::PlockTable::new(),
+        lock_ctx: core::ptr::null(),
         held: Vec::new(),
         recovery: false,
         locking: false,
@@ -940,6 +1025,7 @@ pub unsafe extern "C" fn tess_fs_open_add_disk(blob: *const u8, len: usize) -> *
         mkfs: None,
         tok: TokClient::new(),
         plocks: tess_core::plock::PlockTable::new(),
+        lock_ctx: core::ptr::null(),
         held: Vec::new(),
         recovery: false,
         locking: false,
@@ -1138,7 +1224,7 @@ pub unsafe extern "C" fn tess_fs_disk_label(
     b: *const u8,
 ) -> i32 {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    let Some(f) = (unsafe { fs_tok_mut(f) }) else {
         return TESS_EINVAL;
     };
     let n = tess_format::label::LABEL_SIZE;
@@ -1267,9 +1353,9 @@ pub unsafe extern "C" fn tess_fs_free(f: *mut tess_fs) {
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_n_disks(f: *mut tess_fs) -> u32 {
+pub unsafe extern "C" fn tess_fs_n_disks(f: *const tess_fs) -> u32 {
     // SAFETY: caller contract.
-    unsafe { fs(f) }.map_or(0, |f| f.prep.n_disks())
+    unsafe { fs_ref(f) }.map_or(0, |f| f.prep.n_disks())
 }
 
 /// Number of mirror copies (members) of disk `index`.
@@ -1277,9 +1363,9 @@ pub unsafe extern "C" fn tess_fs_n_disks(f: *mut tess_fs) -> u32 {
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_n_members(f: *mut tess_fs, index: u32) -> u32 {
+pub unsafe extern "C" fn tess_fs_n_members(f: *const tess_fs, index: u32) -> u32 {
     // SAFETY: caller contract.
-    unsafe { fs(f) }.map_or(0, |f| f.prep.members(index).count() as u32)
+    unsafe { fs_ref(f) }.map_or(0, |f| f.prep.members(index).count() as u32)
 }
 
 /// Local device path of disk `index` (1-based) into `buf` (not
@@ -1290,14 +1376,14 @@ pub unsafe extern "C" fn tess_fs_n_members(f: *mut tess_fs, index: u32) -> u32 {
 /// `f` must be live; `buf` writable for `cap` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_disk_path(
-    f: *mut tess_fs,
+    f: *const tess_fs,
     index: u32,
     member: u32,
     buf: *mut u8,
     cap: usize,
 ) -> i32 {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    let Some(f) = (unsafe { fs_ref(f) }) else {
         return TESS_EINVAL;
     };
     let Some(d) = member_of(&f.prep, index, member) else {
@@ -1318,13 +1404,13 @@ pub unsafe extern "C" fn tess_fs_disk_path(
 /// `f` must be live; `out` writable for 16 bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_disk_nsd(
-    f: *mut tess_fs,
+    f: *const tess_fs,
     index: u32,
     member: u32,
     out: *mut u8,
 ) -> i32 {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    let Some(f) = (unsafe { fs_ref(f) }) else {
         return TESS_EINVAL;
     };
     let Some(d) = member_of(&f.prep, index, member) else {
@@ -1744,7 +1830,7 @@ fn open_core(f: &mut tess_fs, disks: Vec<MountDisk>) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_set_cache_bytes(f: *mut tess_fs, bytes: usize) {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    let Some(f) = (unsafe { fs_tok_mut(f) }) else {
         return;
     };
     let cap = bytes.max(16 << 20);
@@ -1766,9 +1852,9 @@ fn install_prep_policy(x: &mut Fs, src: &[u8]) {
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_block_size(f: *mut tess_fs) -> u64 {
+pub unsafe extern "C" fn tess_fs_block_size(f: *const tess_fs) -> u64 {
     // SAFETY: caller contract.
-    unsafe { fs(f) }
+    unsafe { fs_ref(f) }
         .and_then(|f| f.fs.as_ref())
         .map_or(0, Fs::block_size)
 }
@@ -1778,9 +1864,9 @@ pub unsafe extern "C" fn tess_fs_block_size(f: *mut tess_fs) -> u64 {
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_max_file_size(f: *mut tess_fs) -> u64 {
+pub unsafe extern "C" fn tess_fs_max_file_size(f: *const tess_fs) -> u64 {
     // SAFETY: caller contract.
-    unsafe { fs(f) }
+    unsafe { fs_ref(f) }
         .and_then(|f| f.fs.as_ref())
         .map_or(0, Fs::max_file_size)
 }
@@ -2187,9 +2273,9 @@ pub unsafe extern "C" fn tess_fs_setattr(
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_write_cache(f: *mut tess_fs) -> u32 {
+pub unsafe extern "C" fn tess_fs_write_cache(f: *const tess_fs) -> u32 {
     // SAFETY: caller contract.
-    unsafe { fs(f) }.map_or(0, |f| f.prep.write_cache)
+    unsafe { fs_ref(f) }.map_or(0, |f| f.prep.write_cache)
 }
 
 /// Whether namespace operations ship to a directory's metanode (§9.8):
@@ -2198,9 +2284,9 @@ pub unsafe extern "C" fn tess_fs_write_cache(f: *mut tess_fs) -> u32 {
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_dir_ship(f: *mut tess_fs) -> bool {
+pub unsafe extern "C" fn tess_fs_dir_ship(f: *const tess_fs) -> bool {
     // SAFETY: caller contract.
-    unsafe { fs(f) }.is_some_and(|f| f.prep.dir_ship)
+    unsafe { fs_ref(f) }.is_some_and(|f| f.prep.dir_ship)
 }
 
 /// Whether a `stat` of a file another node writes asks that node for
@@ -2210,9 +2296,9 @@ pub unsafe extern "C" fn tess_fs_dir_ship(f: *mut tess_fs) -> bool {
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_attr_probe(f: *mut tess_fs) -> bool {
+pub unsafe extern "C" fn tess_fs_attr_probe(f: *const tess_fs) -> bool {
     // SAFETY: caller contract.
-    unsafe { fs(f) }.is_some_and(|f| f.prep.attr_probe)
+    unsafe { fs_ref(f) }.is_some_and(|f| f.prep.attr_probe)
 }
 
 /// Whether a node writing a file another node holds the inode-object
@@ -2222,9 +2308,9 @@ pub unsafe extern "C" fn tess_fs_attr_probe(f: *mut tess_fs) -> bool {
 /// # Safety
 /// `f` must be live or null.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_file_ship(f: *mut tess_fs) -> bool {
+pub unsafe extern "C" fn tess_fs_file_ship(f: *const tess_fs) -> bool {
     // SAFETY: caller contract.
-    unsafe { fs(f) }.is_some_and(|f| f.prep.file_ship)
+    unsafe { fs_ref(f) }.is_some_and(|f| f.prep.file_ship)
 }
 
 /// Log `len` bytes at `data`, of file `ino` at byte `pos` inside one
@@ -2289,9 +2375,9 @@ pub unsafe extern "C" fn tess_fs_log_data(
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_piece_durable(f: *mut tess_fs, id: u64) -> i32 {
+pub unsafe extern "C" fn tess_fs_piece_durable(f: *const tess_fs, id: u64) -> i32 {
     // SAFETY: caller contract.
-    let Some(x) = unsafe { fs(f) }.and_then(|f| f.fs.as_ref()) else {
+    let Some(x) = unsafe { fs_ref(f) }.and_then(|f| f.fs.as_ref()) else {
         return -5;
     };
     match x.piece_durable(id) {
@@ -2307,9 +2393,9 @@ pub unsafe extern "C" fn tess_fs_piece_durable(f: *mut tess_fs, id: u64) -> i32 
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_data_in_log(f: *mut tess_fs) -> bool {
+pub unsafe extern "C" fn tess_fs_data_in_log(f: *const tess_fs) -> bool {
     // SAFETY: caller contract.
-    unsafe { fs(f) }
+    unsafe { fs_ref(f) }
         .and_then(|f| f.fs.as_ref())
         .is_some_and(Fs::data_in_log)
 }
@@ -2709,10 +2795,10 @@ pub unsafe extern "C" fn tess_fs_missed_data(
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_has_missed(f: *mut tess_fs) -> u8 {
+pub unsafe extern "C" fn tess_fs_has_missed(f: *const tess_fs) -> u8 {
     // SAFETY: caller contract.
     u8::from(
-        unsafe { fs(f) }
+        unsafe { fs_ref(f) }
             .and_then(|f| f.fs.as_ref())
             .is_some_and(Fs::has_missed),
     )
@@ -2724,9 +2810,9 @@ pub unsafe extern "C" fn tess_fs_has_missed(f: *mut tess_fs) -> u8 {
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_desc_wants_move(f: *mut tess_fs) -> bool {
+pub unsafe extern "C" fn tess_fs_desc_wants_move(f: *const tess_fs) -> bool {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    let Some(f) = (unsafe { fs_ref(f) }) else {
         return false;
     };
     !f.recovery && f.mkfs.is_none() && f.fs.as_ref().is_some_and(|x| x.desc_wants_move())
@@ -3290,9 +3376,9 @@ pub unsafe extern "C" fn tess_block_bad_crc(buf: *const u8, len: usize) -> bool 
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_max_ino(f: *mut tess_fs) -> u64 {
+pub unsafe extern "C" fn tess_fs_max_ino(f: *const tess_fs) -> u64 {
     // SAFETY: caller contract.
-    unsafe { fs(f) }
+    unsafe { fs_ref(f) }
         .and_then(|f| f.fs.as_ref())
         .and_then(Fs::geometry)
         .map_or(0, |g| g.max_ino())
@@ -3359,10 +3445,10 @@ pub unsafe extern "C" fn tess_fs_pool_of(f: *mut tess_fs, ino: u64, pool: *mut u
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_heat_enabled(f: *mut tess_fs) -> u8 {
+pub unsafe extern "C" fn tess_fs_heat_enabled(f: *const tess_fs) -> u8 {
     // SAFETY: caller contract.
     u8::from(
-        unsafe { fs(f) }
+        unsafe { fs_ref(f) }
             .and_then(|f| f.fs.as_ref())
             .is_some_and(|x| x.has_tiering() && x.file_heat_period_mins() > 0),
     )
@@ -3374,9 +3460,9 @@ pub unsafe extern "C" fn tess_fs_heat_enabled(f: *mut tess_fs) -> u8 {
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_wants_tiering(f: *mut tess_fs) -> u8 {
+pub unsafe extern "C" fn tess_fs_wants_tiering(f: *const tess_fs) -> u8 {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    let Some(f) = (unsafe { fs_ref(f) }) else {
         return 0;
     };
     u8::from(!f.recovery && f.mkfs.is_none() && f.fs.as_ref().is_some_and(Fs::wants_tiering))
@@ -3401,9 +3487,9 @@ pub unsafe extern "C" fn tess_fs_enable_tiering(f: *mut tess_fs) -> i32 {
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_wants_subblocks(f: *mut tess_fs) -> u8 {
+pub unsafe extern "C" fn tess_fs_wants_subblocks(f: *const tess_fs) -> u8 {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    let Some(f) = (unsafe { fs_ref(f) }) else {
         return 0;
     };
     u8::from(!f.recovery && f.mkfs.is_none() && f.fs.as_ref().is_some_and(Fs::wants_subblocks))
@@ -3428,9 +3514,9 @@ pub unsafe extern "C" fn tess_fs_enable_subblocks(f: *mut tess_fs) -> i32 {
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_wants_dir_inline(f: *mut tess_fs) -> u8 {
+pub unsafe extern "C" fn tess_fs_wants_dir_inline(f: *const tess_fs) -> u8 {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    let Some(f) = (unsafe { fs_ref(f) }) else {
         return 0;
     };
     u8::from(!f.recovery && f.mkfs.is_none() && f.fs.as_ref().is_some_and(Fs::wants_dir_inline))
@@ -3455,9 +3541,9 @@ pub unsafe extern "C" fn tess_fs_enable_dir_inline(f: *mut tess_fs) -> i32 {
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_wants_logical_log(f: *mut tess_fs) -> u8 {
+pub unsafe extern "C" fn tess_fs_wants_logical_log(f: *const tess_fs) -> u8 {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    let Some(f) = (unsafe { fs_ref(f) }) else {
         return 0;
     };
     u8::from(!f.recovery && f.mkfs.is_none() && f.fs.as_ref().is_some_and(Fs::wants_logical_log))
@@ -4221,9 +4307,9 @@ pub unsafe extern "C" fn tess_fs_alloc_region_dirty(
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_needs_sync(f: *mut tess_fs) -> bool {
+pub unsafe extern "C" fn tess_fs_needs_sync(f: *const tess_fs) -> bool {
     // SAFETY: caller contract.
-    unsafe { fs(f) }
+    unsafe { fs_ref(f) }
         .and_then(|f| f.fs.as_ref())
         .is_some_and(Fs::needs_sync)
 }
@@ -4288,7 +4374,7 @@ pub unsafe extern "C" fn tess_fs_tok_pin(
     want: u32,
 ) -> i32 {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    let Some(f) = (unsafe { fs_tok_mut(f) }) else {
         return TESS_EINVAL;
     };
     let (Some(k), Some(m)) = (key(key_type, ino), mode(want)) else {
@@ -4325,7 +4411,7 @@ pub unsafe extern "C" fn tess_fs_tok_pin_range(
     end: u64,
 ) -> i32 {
     // SAFETY: caller contract.
-    let (Some(f), Some(m)) = (unsafe { fs(f) }, mode(want)) else {
+    let (Some(f), Some(m)) = (unsafe { fs_tok_mut(f) }, mode(want)) else {
         return TESS_EINVAL;
     };
     if start >= end {
@@ -4354,7 +4440,7 @@ pub unsafe extern "C" fn tess_fs_tok_unpin_range(
     end: u64,
 ) {
     // SAFETY: caller contract.
-    if let (Some(f), Some(m)) = (unsafe { fs(f) }, mode(m)) {
+    if let (Some(f), Some(m)) = (unsafe { fs_tok_mut(f) }, mode(m)) {
         f.tok
             .unpin_range(&TokenKey::Range { ino }, m, Range64 { start, end });
     }
@@ -4367,14 +4453,14 @@ pub unsafe extern "C" fn tess_fs_tok_unpin_range(
 /// `f` must be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_tok_holds_range(
-    f: *mut tess_fs,
+    f: *const tess_fs,
     ino: u64,
     want: u32,
     start: u64,
     end: u64,
 ) -> bool {
     // SAFETY: caller contract.
-    let (Some(f), Some(m)) = (unsafe { fs(f) }, mode(want)) else {
+    let (Some(f), Some(m)) = (unsafe { fs_ref(f) }, mode(want)) else {
         return false;
     };
     tess_core::tok::covers_range(
@@ -4391,7 +4477,7 @@ pub unsafe extern "C" fn tess_fs_tok_holds_range(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_tok_unpin(f: *mut tess_fs, key_type: u32, ino: u64) {
     // SAFETY: caller contract.
-    if let (Some(f), Some(k)) = (unsafe { fs(f) }, key(key_type, ino)) {
+    if let (Some(f), Some(k)) = (unsafe { fs_tok_mut(f) }, key(key_type, ino)) {
         f.tok.unpin(&k);
     }
 }
@@ -4401,9 +4487,9 @@ pub unsafe extern "C" fn tess_fs_tok_unpin(f: *mut tess_fs, key_type: u32, ino: 
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_tok_mode(f: *mut tess_fs, key_type: u32, ino: u64) -> u32 {
+pub unsafe extern "C" fn tess_fs_tok_mode(f: *const tess_fs, key_type: u32, ino: u64) -> u32 {
     // SAFETY: caller contract.
-    match (unsafe { fs(f) }, key(key_type, ino)) {
+    match (unsafe { fs_ref(f) }, key(key_type, ino)) {
         (Some(f), Some(k)) => mode_c(f.tok.mode(&k)),
         _ => 0,
     }
@@ -4416,7 +4502,9 @@ pub unsafe extern "C" fn tess_fs_tok_mode(f: *mut tess_fs, key_type: u32, ino: u
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_set_locking(f: *mut tess_fs, on: bool) {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else { return };
+    let Some(f) = (unsafe { fs_tok_mut(f) }) else {
+        return;
+    };
     f.locking = on;
     if let Some(x) = f.fs.as_mut() {
         x.set_locking(on);
@@ -4432,7 +4520,9 @@ pub unsafe extern "C" fn tess_fs_set_locking(f: *mut tess_fs, on: bool) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_set_errors(f: *mut tess_fs, shutdown: u8) {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else { return };
+    let Some(f) = (unsafe { fs_tok_mut(f) }) else {
+        return;
+    };
     f.errors_shutdown = shutdown != 0;
     if let Some(x) = f.fs.as_mut() {
         x.set_ro_on_error(!f.errors_shutdown);
@@ -4445,9 +4535,9 @@ pub unsafe extern "C" fn tess_fs_set_errors(f: *mut tess_fs, shutdown: u8) {
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_failed(f: *mut tess_fs) -> u8 {
+pub unsafe extern "C" fn tess_fs_failed(f: *const tess_fs) -> u8 {
     // SAFETY: caller contract.
-    match unsafe { fs(f) }.and_then(|f| f.fs.as_ref()) {
+    match unsafe { fs_ref(f) }.and_then(|f| f.fs.as_ref()) {
         Some(x) if x.is_read_only() => 1,
         Some(x) if x.is_failed() => 2,
         _ => 0,
@@ -4479,7 +4569,9 @@ pub unsafe extern "C" fn tess_fs_commit_due(f: *mut tess_fs) -> bool {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_set_defer_commit(f: *mut tess_fs, on: bool) {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else { return };
+    let Some(f) = (unsafe { fs_tok_mut(f) }) else {
+        return;
+    };
     f.defer_commit = on;
     if let Some(x) = f.fs.as_mut() {
         x.set_defer_commit(on);
@@ -4524,7 +4616,7 @@ pub unsafe extern "C" fn tess_fs_want_tok(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_tok_used(f: *mut tess_fs) {
     // SAFETY: caller contract.
-    if let Some(f) = unsafe { fs(f) } {
+    if let Some(f) = unsafe { fs_tok_mut(f) } {
         f.tok.used(|k| !k.is_range() && !k.is_held_by_users());
     }
 }
@@ -4574,7 +4666,7 @@ pub unsafe extern "C" fn tess_fs_plock_held(
     kind: u32,
 ) {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    let Some(f) = (unsafe { fs_tok_mut(f) }) else {
         return;
     };
     let Ok(kind) = u8::try_from(kind) else {
@@ -4633,9 +4725,14 @@ pub(crate) fn key_is_meta(key_type: u32) -> bool {
 /// # Safety
 /// `f` must be live; `seq` writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_tok_seq(f: *mut tess_fs, key_type: u32, ino: u64, seq: *mut u64) {
+pub unsafe extern "C" fn tess_fs_tok_seq(
+    f: *const tess_fs,
+    key_type: u32,
+    ino: u64,
+    seq: *mut u64,
+) {
     // SAFETY: caller contract.
-    if let (Some(f), Some(k)) = (unsafe { fs(f) }, key(key_type, ino)) {
+    if let (Some(f), Some(k)) = (unsafe { fs_ref(f) }, key(key_type, ino)) {
         // SAFETY: caller contract.
         unsafe { put(seq, f.tok.seq(&k)) };
     }
@@ -4655,7 +4752,7 @@ pub unsafe extern "C" fn tess_fs_tok_answered(
     ticket: u64,
 ) {
     // SAFETY: caller contract.
-    if let (Some(f), Some(k)) = (unsafe { fs(f) }, key(key_type, ino)) {
+    if let (Some(f), Some(k)) = (unsafe { fs_tok_mut(f) }, key(key_type, ino)) {
         f.tok.answered(k, ticket);
     }
 }
@@ -4677,9 +4774,9 @@ pub unsafe extern "C" fn tess_fs_tok_unpin_mode(f: *mut tess_fs, key_type: u32, 
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_tok_xpins(f: *mut tess_fs, key_type: u32, ino: u64) -> u32 {
+pub unsafe extern "C" fn tess_fs_tok_xpins(f: *const tess_fs, key_type: u32, ino: u64) -> u32 {
     // SAFETY: caller contract.
-    match (unsafe { fs(f) }, key(key_type, ino)) {
+    match (unsafe { fs_ref(f) }, key(key_type, ino)) {
         (Some(f), Some(k)) => f.tok.xpins(&k),
         _ => 0,
     }
@@ -4692,7 +4789,7 @@ pub unsafe extern "C" fn tess_fs_tok_xpins(f: *mut tess_fs, key_type: u32, ino: 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_tok_lower(f: *mut tess_fs, key_type: u32, ino: u64, m: u32) {
     // SAFETY: caller contract.
-    if let (Some(f), Some(k), Some(m)) = (unsafe { fs(f) }, key(key_type, ino), mode(m)) {
+    if let (Some(f), Some(k), Some(m)) = (unsafe { fs_tok_mut(f) }, key(key_type, ino), mode(m)) {
         f.tok.lower(&k, m);
     }
 }
@@ -4724,7 +4821,9 @@ pub unsafe extern "C" fn tess_fs_tok_granted(
     now_ms: u64,
 ) {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else { return };
+    let Some(f) = (unsafe { fs_tok_mut(f) }) else {
+        return;
+    };
     if let (Some(k), Some(m)) = (key(key_type, ino), mode(got)) {
         f.tok.granted_at(k, m, seq, now_ms);
         if key_is_meta(key_type)
@@ -4757,7 +4856,7 @@ pub unsafe extern "C" fn tess_fs_tok_granted_range(
     new_end: *mut u64,
 ) -> bool {
     // SAFETY: caller contract.
-    let (Some(f), Some(m)) = (unsafe { fs(f) }, mode(got)) else {
+    let (Some(f), Some(m)) = (unsafe { fs_tok_mut(f) }, mode(got)) else {
         return false;
     };
     match f.tok.granted_range_at(
@@ -4801,7 +4900,9 @@ pub unsafe extern "C" fn tess_fs_tok_granted_extra(
         put(new_end, 0);
     }
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else { return };
+    let Some(f) = (unsafe { fs_tok_mut(f) }) else {
+        return;
+    };
     if let (Some(k), Some(m)) = (key(key_type, ino), mode(got)) {
         if let Some(r) = f.tok.granted_extra(k, m, seq) {
             // SAFETY: caller contract.
@@ -5025,7 +5126,7 @@ pub unsafe extern "C" fn tess_fs_dir_small_siblings(
 /// `f` live; the three arrays writable for `n` elements.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_tok_prefetch_shipped(
-    f: *mut tess_fs,
+    f: *const tess_fs,
     ino: u64,
     key_type: *mut u32,
     key_ino: *mut u64,
@@ -5033,7 +5134,7 @@ pub unsafe extern "C" fn tess_fs_tok_prefetch_shipped(
     n: u32,
 ) -> u32 {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    let Some(f) = (unsafe { fs_ref(f) }) else {
         return 0;
     };
     let mut c = 0usize;
@@ -5080,7 +5181,7 @@ pub unsafe extern "C" fn tess_fs_tok_begin_revoke(
     now_ms: u64,
 ) -> i32 {
     // SAFETY: caller contract.
-    let (Some(f), Some(k)) = (unsafe { fs(f) }, key(key_type, ino)) else {
+    let (Some(f), Some(k)) = (unsafe { fs_tok_mut(f) }, key(key_type, ino)) else {
         return TESS_EINVAL;
     };
     match f.tok.begin_revoke_at(&k, force, now_ms) {
@@ -5113,7 +5214,7 @@ pub unsafe extern "C" fn tess_fs_tok_begin_revoke_range(
     now_ms: u64,
 ) -> i32 {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    let Some(f) = (unsafe { fs_tok_mut(f) }) else {
         return TESS_EINVAL;
     };
     match f.tok.begin_revoke_range_at(
@@ -5145,7 +5246,9 @@ pub unsafe extern "C" fn tess_fs_tok_end_revoke_range(
     seq: *mut u64,
 ) {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else { return };
+    let Some(f) = (unsafe { fs_tok_mut(f) }) else {
+        return;
+    };
     let Some(m) = mode(kept) else { return };
     let k = TokenKey::Range { ino };
     let mut r = f.tok.end_revoke_range(ticket, k, m, Range64 { start, end });
@@ -5163,9 +5266,9 @@ pub unsafe extern "C" fn tess_fs_tok_end_revoke_range(
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_tok_dump(f: *mut tess_fs) {
+pub unsafe extern "C" fn tess_fs_tok_dump(f: *const tess_fs) {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    let Some(f) = (unsafe { fs_ref(f) }) else {
         return;
     };
     let v = f.tok.busy(64);
@@ -5194,7 +5297,9 @@ pub unsafe extern "C" fn tess_fs_tok_end_revoke(
     seq: *mut u64,
 ) {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else { return };
+    let Some(f) = (unsafe { fs_tok_mut(f) }) else {
+        return;
+    };
     if let (Some(k), Some(m)) = (key(key_type, ino), mode(kept)) {
         if key_is_meta(key_type)
             && let Some(x) = f.fs.as_mut()
@@ -5219,12 +5324,12 @@ pub unsafe extern "C" fn tess_fs_tok_end_revoke(
 /// `f` must be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_revoke_needs_commit(
-    f: *mut tess_fs,
+    f: *const tess_fs,
     key_type: u32,
     ino: u64,
 ) -> bool {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    let Some(f) = (unsafe { fs_ref(f) }) else {
         return true;
     };
     match (key(key_type, ino), f.fs.as_ref()) {
@@ -5241,9 +5346,13 @@ pub unsafe extern "C" fn tess_fs_revoke_needs_commit(
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_tok_reads_pending(f: *mut tess_fs, key_type: u32, ino: u64) -> u8 {
+pub unsafe extern "C" fn tess_fs_tok_reads_pending(
+    f: *const tess_fs,
+    key_type: u32,
+    ino: u64,
+) -> u8 {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    let Some(f) = (unsafe { fs_ref(f) }) else {
         return 0;
     };
     match (key(key_type, ino), f.fs.as_ref()) {
@@ -5416,7 +5525,7 @@ pub unsafe extern "C" fn tess_fs_tok_shed(
     wait: *mut u32,
 ) -> u32 {
     // SAFETY: caller contract.
-    let (Some(f), Some(n)) = (unsafe { fs(f) }, unsafe { node(n) }) else {
+    let (Some(f), Some(n)) = (unsafe { fs_tok_mut(f) }, unsafe { node(n) }) else {
         return 0;
     };
     let Some(x) = f.fs.as_mut() else {
@@ -5461,7 +5570,7 @@ pub unsafe extern "C" fn tess_fs_tok_cached(f: *const tess_fs) -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_tok_note_evicted(f: *mut tess_fs, inos: *const u64, n: u32) {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    let Some(f) = (unsafe { fs_tok_mut(f) }) else {
         return;
     };
     if inos.is_null() || n == 0 {
@@ -5504,7 +5613,7 @@ pub unsafe extern "C" fn tess_fs_tok_reclaim(
     n_xattr: *mut u32,
 ) -> u32 {
     // SAFETY: caller contract.
-    let (Some(f), Some(n)) = (unsafe { fs(f) }, unsafe { node(n) }) else {
+    let (Some(f), Some(n)) = (unsafe { fs_tok_mut(f) }, unsafe { node(n) }) else {
         return 0;
     };
     let Some(x) = f.fs.as_mut() else {
@@ -5591,7 +5700,7 @@ pub unsafe extern "C" fn tess_fs_tok_give_rec(
     idle: bool,
 ) -> u64 {
     // SAFETY: caller contract.
-    let (Some(f), Some(n)) = (unsafe { fs(f) }, unsafe { node(n) }) else {
+    let (Some(f), Some(n)) = (unsafe { fs_tok_mut(f) }, unsafe { node(n) }) else {
         return u64::MAX;
     };
     let Some(x) = f.fs.as_mut() else {
@@ -5622,9 +5731,9 @@ pub unsafe extern "C" fn tess_fs_tok_give_rec(
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_ids(f: *mut tess_fs, fs_id: *mut u8) -> u32 {
+pub unsafe extern "C" fn tess_fs_ids(f: *const tess_fs, fs_id: *mut u8) -> u32 {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    let Some(f) = (unsafe { fs_ref(f) }) else {
         return 0;
     };
     if !fs_id.is_null() {
@@ -5639,9 +5748,9 @@ pub unsafe extern "C" fn tess_fs_ids(f: *mut tess_fs, fs_id: *mut u8) -> u32 {
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_disk_server(f: *mut tess_fs, index: u32, member: u32) -> u32 {
+pub unsafe extern "C" fn tess_fs_disk_server(f: *const tess_fs, index: u32, member: u32) -> u32 {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    let Some(f) = (unsafe { fs_ref(f) }) else {
         return 0;
     };
     member_of(&f.prep, index, member).map_or(0, |d| if d.dev.0.is_empty() { d.server } else { 0 })
@@ -5654,13 +5763,13 @@ pub unsafe extern "C" fn tess_fs_disk_server(f: *mut tess_fs, index: u32, member
 /// `f` must be live; outputs writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_data_range(
-    f: *mut tess_fs,
+    f: *const tess_fs,
     index: u32,
     start: *mut u64,
     end: *mut u64,
 ) -> i32 {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    let Some(f) = (unsafe { fs_ref(f) }) else {
         return TESS_EINVAL;
     };
     let i = (index as usize).wrapping_sub(1);
@@ -5683,9 +5792,9 @@ pub unsafe extern "C" fn tess_fs_data_range(
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_member_state(f: *mut tess_fs, index: u32, member: u32) -> u32 {
+pub unsafe extern "C" fn tess_fs_member_state(f: *const tess_fs, index: u32, member: u32) -> u32 {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    let Some(f) = (unsafe { fs_ref(f) }) else {
         return u32::from(tess_proto::ctl::disk_state::DOWN);
     };
     member_of(&f.prep, index, member).map_or(u32::from(tess_proto::ctl::disk_state::DOWN), |d| {
@@ -5720,9 +5829,9 @@ pub const TESS_MAX_FS_NAME: usize = 64;
 /// # Safety
 /// `f` must be live; `name` readable for `len` bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_name_is(f: *mut tess_fs, name: *const u8, len: usize) -> bool {
+pub unsafe extern "C" fn tess_fs_name_is(f: *const tess_fs, name: *const u8, len: usize) -> bool {
     // SAFETY: caller contract.
-    let (Some(f), n) = (unsafe { fs(f) }, unsafe { slice(name, len) }) else {
+    let (Some(f), n) = (unsafe { fs_ref(f) }, unsafe { slice(name, len) }) else {
         return false;
     };
     f.prep.fs_name.0 == n
@@ -5772,9 +5881,9 @@ pub unsafe extern "C" fn tess_fs_fsck(f: *mut tess_fs, repair: bool) -> i32 {
 /// # Safety
 /// `f` must be live; `out` writable for `cap` bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_fsck_report(f: *mut tess_fs, out: *mut u8, cap: usize) -> i32 {
+pub unsafe extern "C" fn tess_fs_fsck_report(f: *const tess_fs, out: *mut u8, cap: usize) -> i32 {
     // SAFETY: caller contract.
-    let Some(r) = (unsafe { fs(f) }).and_then(|f| f.report.as_ref()) else {
+    let Some(r) = (unsafe { fs_ref(f) }).and_then(|f| f.report.as_ref()) else {
         return TESS_EINVAL;
     };
     let rep = tess_proto::ctl::FsckReport {
@@ -6084,9 +6193,9 @@ pub unsafe extern "C" fn tess_fs_setxattr(
 /// # Safety
 /// `f` must be live; `unit` writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_rec_key(f: *mut tess_fs, ino: u64, unit: *mut u64) -> u32 {
+pub unsafe extern "C" fn tess_fs_rec_key(f: *const tess_fs, ino: u64, unit: *mut u64) -> u32 {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    let Some(f) = (unsafe { fs_ref(f) }) else {
         return 0;
     };
     let Some(g) = f.fs.as_ref().and_then(|x| x.geometry()) else {
@@ -6106,9 +6215,13 @@ pub unsafe extern "C" fn tess_fs_rec_key(f: *mut tess_fs, ino: u64, unit: *mut u
 /// # Safety
 /// `f` must be live; `unit` writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_tok_stat_usable(f: *mut tess_fs, ino: u64, unit: *mut u64) -> u8 {
+pub unsafe extern "C" fn tess_fs_tok_stat_usable(
+    f: *const tess_fs,
+    ino: u64,
+    unit: *mut u64,
+) -> u8 {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    let Some(f) = (unsafe { fs_ref(f) }) else {
         return 0;
     };
     let Some(g) = f.fs.as_ref().and_then(|x| x.geometry()) else {
@@ -6175,13 +6288,13 @@ pub unsafe extern "C" fn tess_fs_dir_unlink_ahead(
 /// `f` must be live; outputs writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_unit_inodes(
-    f: *mut tess_fs,
+    f: *const tess_fs,
     unit: u64,
     first: *mut u64,
     n: *mut u64,
 ) {
     // SAFETY: caller contract.
-    let Some(g) = (unsafe { fs(f) })
+    let Some(g) = (unsafe { fs_ref(f) })
         .and_then(|f| f.fs.as_ref())
         .and_then(|x| x.geometry())
     else {
@@ -7597,9 +7710,9 @@ pub unsafe extern "C" fn tess_fs_is_unlinked_ino(
 /// # Safety
 /// `f` live; `out` writable for `cap` `u32`s when `cap > 0`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_peer_nodes(f: *mut tess_fs, out: *mut u32, cap: u32) -> u32 {
+pub unsafe extern "C" fn tess_fs_peer_nodes(f: *const tess_fs, out: *mut u32, cap: u32) -> u32 {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    let Some(f) = (unsafe { fs_ref(f) }) else {
         return 0;
     };
     if out.is_null() || cap == 0 {
@@ -8737,7 +8850,7 @@ unsafe fn op_mut<'a>(p: *mut tess_op) -> Option<&'a mut tess_op> {
 #[inline]
 unsafe fn concurrent_fs<'a>(f: *const tess_fs) -> Result<(&'a tess_fs, &'a Fs), i32> {
     // SAFETY: caller holds `meta_rwsem` read (or write) lock; `f` is live.
-    let Some(tf) = (unsafe { fs_const(f) }) else {
+    let Some(tf) = (unsafe { fs_shared(f) }) else {
         return Err(TESS_EINVAL);
     };
     let Some(x) = tf.fs.as_ref() else {
@@ -9878,5 +9991,93 @@ pub unsafe extern "C" fn tess_fs_setxattr_c(
         Ok(()) => 0,
         Err(FsError::NoSpace) => -7,
         Err(e) => errno(e),
+    }
+}
+
+#[cfg(all(test, not(target_os = "none")))]
+mod ffi_aliasing_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use tess_proto::ctl::MountPrepare;
+    use tess_proto::wire::Bytes;
+
+    /// Concurrent callers invoking lockless `*const tess_fs` (`fs_ref`) FFI
+    /// entries on the same handle must share `&tess_fs` without forming `&mut`
+    /// (sound under Rust aliasing rules / Miri).
+    #[test]
+    fn concurrent_const_ffi_entries_are_aliasing_safe() {
+        let prep = MountPrepare {
+            fs_id: [0x42; 16],
+            fs_name: Bytes(b"fs_alias"[..].to_vec()),
+            local: 1,
+            node_pos: 0,
+            n_nodes: 1,
+            slot: 0,
+            token_server: 1,
+            token_managers: alloc::vec![1],
+            disks: Vec::new(),
+            slot_nodes: alloc::vec![1],
+            policy: Bytes::default(),
+            data_copies: 1,
+            meta_copies: 1,
+            read_first: true,
+            write_cache: 0,
+            dir_ship: true,
+            attr_probe: true,
+            file_ship: false,
+            tiering: false,
+            fileset_links: false,
+            subblocks: false,
+            dir_inline: false,
+            logical_log: false,
+            file_heat_period_mins: 0,
+            file_heat_loss_pct: 10,
+        };
+        let handle = Box::into_raw(Box::new(tess_fs {
+            fs: None,
+            cache_bytes: 64 << 20,
+            prep,
+            data_start: Vec::new(),
+            data_end: Vec::new(),
+            mkfs: None,
+            tok: TokClient::new(),
+            plocks: tess_core::plock::PlockTable::new(),
+            lock_ctx: core::ptr::null(),
+            held: Vec::new(),
+            recovery: false,
+            locking: false,
+            defer_commit: false,
+            errors_shutdown: false,
+            report: None,
+            reply: Vec::new(),
+            add: None,
+            recover_files: alloc::collections::BTreeSet::new(),
+        }));
+        let ptr_val = handle as usize;
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let p = ptr_val as *const tess_fs;
+                    for _ in 0..500 {
+                        // SAFETY: `p` is live for the duration of the join.
+                        unsafe {
+                            assert_eq!(tess_fs_n_disks(p), 0);
+                            assert!(tess_fs_read_first(p));
+                            assert!(tess_fs_dir_ship(p));
+                            assert_eq!(tess_fs_block_size(p), 0);
+                            assert!(tess_fs_name_is(p, b"fs_alias".as_ptr(), 8));
+                            let mut id = [0u8; 16];
+                            assert_eq!(tess_fs_ids(p, id.as_mut_ptr()), 1);
+                            assert_eq!(id, [0x42; 16]);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        // SAFETY: all reader threads joined.
+        unsafe { tess_fs_free(handle) };
     }
 }

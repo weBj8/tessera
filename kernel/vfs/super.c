@@ -398,6 +398,8 @@ static void tess_sb_free(struct tess_sb *s)
 	/* An unlock that saw the mount still up may have queued it. */
 	cancel_work_sync(&s->commit_work);
 	tess_disks_close(s);
+	if (s->fs)
+		tess_fs_set_lock_ctx(s->fs, NULL);
 	tess_fs_free(s->fs);
 	tess_bufs_free(s);
 	kvfree(s->alloc_rep);
@@ -807,6 +809,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	tess_fs_set_locking(s->fs, true);
 	s->errors_shutdown = ((struct tess_fc *)fc->fs_private)->errors_shutdown;
 	tess_fs_set_errors(s->fs, s->errors_shutdown);
+	tess_fs_set_lock_ctx(s->fs, &s->meta_rwsem);
 	err = tess_disks_open(s);
 	if (!err)
 		/* Mount replays the journal and marks the slot dirty. */

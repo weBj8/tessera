@@ -81,6 +81,21 @@ void tess_lock(struct tess_sb *s)
 	lock_taken(s);
 }
 
+/* Lockdep callbacks invoked by tess-kabi fs_mut() / fs_shared(). */
+void tess_kabi_assert_meta_write(const void *rwsem);
+void tess_kabi_assert_meta_write(const void *rwsem)
+{
+	if (rwsem)
+		lockdep_assert_held_write((struct rw_semaphore *)rwsem);
+}
+
+void tess_kabi_assert_meta_read(const void *rwsem);
+void tess_kabi_assert_meta_read(const void *rwsem)
+{
+	if (rwsem)
+		lockdep_assert_held((struct rw_semaphore *)rwsem);
+}
+
 /* tess_lock if the mount lock is free now. */
 bool tess_trylock(struct tess_sb *s)
 {
