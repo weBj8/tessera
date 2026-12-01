@@ -1726,6 +1726,7 @@ unpin:
  */
 struct tess_reap {
 	struct list_head list;
+	u64 seq;
 	u64 ino;
 	u32 gen;
 	bool reg;
@@ -1857,40 +1858,64 @@ static void reap_fetch_units(struct tess_sb *s, struct list_head *todo)
 	kfree(x);
 }
 
+#define TESS_REAP_STEP (TESS_TOK_EXTRA_MAX + 1)
+
 void tess_reap_work(struct work_struct *work)
 {
 	struct tess_sb *s = container_of(to_delayed_work(work), struct tess_sb,
 					 reap_work);
 	struct tess_reap *r, *n;
 	LIST_HEAD(todo);
+	u64 last_seq = 0;
+	unsigned int count = 0;
+	bool more;
 	int err;
 
-	for (;;) {
-		spin_lock(&s->reap_lock);
-		list_splice_init(&s->reaps, &todo);
-		s->n_reaps = 0;
-		spin_unlock(&s->reap_lock);
-		if (list_empty(&todo))
-			return;
-		if (!READ_ONCE(s->expelled) && !READ_ONCE(s->withdrawn))
-			reap_fetch_units(s, &todo);
-		list_for_each_entry_safe(r, n, &todo, list) {
-			list_del(&r->list);
-			/* Expelled or withdrawn: another node's recovery, or
-			 * the next mount, frees the orphan. */
-			if (!READ_ONCE(s->expelled) &&
-			    !READ_ONCE(s->withdrawn)) {
-				err = reap_one(s, r);
-				if (err < 0)
-					pr_err("tessera: freeing inode %llu failed: %d\n",
-					       r->ino, err);
-			}
-			kfree(r);
-			cond_resched();
-		}
-		if (READ_ONCE(s->mounted))
-			queue_work(system_unbound_wq, &s->shed_work);
+	spin_lock(&s->reap_lock);
+	list_for_each_entry_safe(r, n, &s->reaps, list) {
+		list_move_tail(&r->list, &todo);
+		last_seq = r->seq;
+		s->n_reaps--;
+		if (++count >= TESS_REAP_STEP)
+			break;
 	}
+	if (list_empty(&todo)) {
+		WRITE_ONCE(s->reap_done, s->reap_seq);
+		spin_unlock(&s->reap_lock);
+		wake_up_all(&s->reap_wq);
+		return;
+	}
+	spin_unlock(&s->reap_lock);
+
+	if (!READ_ONCE(s->expelled) && !READ_ONCE(s->withdrawn))
+		reap_fetch_units(s, &todo);
+	list_for_each_entry_safe(r, n, &todo, list) {
+		list_del(&r->list);
+		/* Expelled or withdrawn: another node's recovery, or
+		 * the next mount, frees the orphan. */
+		if (!READ_ONCE(s->expelled) && !READ_ONCE(s->withdrawn)) {
+			err = reap_one(s, r);
+			if (err < 0)
+				pr_err("tessera: freeing inode %llu failed: %d\n",
+				       r->ino, err);
+		}
+		kfree(r);
+		cond_resched();
+	}
+
+	spin_lock(&s->reap_lock);
+	if (last_seq > s->reap_done)
+		WRITE_ONCE(s->reap_done, last_seq);
+	more = !list_empty(&s->reaps);
+	if (!more)
+		WRITE_ONCE(s->reap_done, s->reap_seq);
+	spin_unlock(&s->reap_lock);
+	wake_up_all(&s->reap_wq);
+
+	if (more && !READ_ONCE(s->expelled) && !READ_ONCE(s->withdrawn))
+		mod_delayed_work(tm.job_wq, &s->reap_work, 0);
+	else if (READ_ONCE(s->mounted))
+		queue_work(tm.job_wq, &s->shed_work);
 }
 
 /*
@@ -1925,6 +1950,7 @@ void tess_reap(struct tess_sb *s, u64 ino, u32 gen, bool reg, bool blocks)
 	r->blocks = blocks;
 	r->here = false;
 	spin_lock(&s->reap_lock);
+	r->seq = ++s->reap_seq;
 	list_add_tail(&r->list, &s->reaps);
 	if (!s->n_reaps++)
 		s->reap_since = jiffies;
@@ -1934,7 +1960,7 @@ void tess_reap(struct tess_sb *s, u64 ino, u32 gen, bool reg, bool blocks)
 		min_t(unsigned long, left,
 		      msecs_to_jiffies(TESS_REAP_QUIET_MS));
 	spin_unlock(&s->reap_lock);
-	mod_delayed_work(system_unbound_wq, &s->reap_work, delay);
+	mod_delayed_work(tm.job_wq, &s->reap_work, delay);
 }
 
 /*
@@ -1965,10 +1991,45 @@ int tess_reap_here(struct tess_sb *s, u64 ino, u32 gen)
 	return err < 0 ? err : 0;
 }
 
+static void reap_flush_until(struct tess_sb *s, unsigned long timeout)
+{
+	u64 target;
+	bool done;
+
+	if (READ_ONCE(s->expelled) || READ_ONCE(s->withdrawn))
+		return;
+	spin_lock(&s->reap_lock);
+	target = s->reap_seq;
+	done = READ_ONCE(s->reap_done) >= target;
+	spin_unlock(&s->reap_lock);
+	if (done)
+		return;
+	mod_delayed_work(tm.job_wq, &s->reap_work, 0);
+	if (timeout) {
+		wait_event_timeout(s->reap_wq,
+				   READ_ONCE(s->reap_done) >= target ||
+				   READ_ONCE(s->expelled) ||
+				   READ_ONCE(s->withdrawn),
+				   timeout);
+	} else {
+		wait_event(s->reap_wq,
+			   READ_ONCE(s->reap_done) >= target ||
+			   READ_ONCE(s->expelled) ||
+			   READ_ONCE(s->withdrawn));
+	}
+}
+
 /* Free the inodes queued so far now (syncfs, unmount, low space). */
 void tess_reap_flush(struct tess_sb *s)
 {
-	flush_delayed_work(&s->reap_work);
+	reap_flush_until(s, 0);
+}
+
+/* Bounded reap flush for statfs/fstatfs so callers (e.g. xfs_io) never
+ * stall for minutes behind a concurrent bulk rm -rf. */
+void tess_reap_flush_statfs(struct tess_sb *s)
+{
+	reap_flush_until(s, 2 * HZ);
 }
 
 /* Commit remote nodes that reaped files for this mount so their freed blocks
@@ -2056,9 +2117,16 @@ void tess_shed_work(struct work_struct *work)
 void tess_reap_drop(struct tess_sb *s)
 {
 	struct tess_reap *r, *n;
+	LIST_HEAD(drop);
 
 	cancel_delayed_work_sync(&s->reap_work);
-	list_for_each_entry_safe(r, n, &s->reaps, list) {
+	spin_lock(&s->reap_lock);
+	list_splice_init(&s->reaps, &drop);
+	s->n_reaps = 0;
+	WRITE_ONCE(s->reap_done, s->reap_seq);
+	spin_unlock(&s->reap_lock);
+	wake_up_all(&s->reap_wq);
+	list_for_each_entry_safe(r, n, &drop, list) {
 		list_del(&r->list);
 		kfree(r);
 	}

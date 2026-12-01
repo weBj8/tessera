@@ -564,6 +564,9 @@ struct tess_sb {
 	struct list_head reaps;
 	unsigned int n_reaps;
 	unsigned long reap_since;
+	u64 reap_seq;
+	u64 reap_done;
+	wait_queue_head_t reap_wq;
 	DECLARE_BITMAP(reap_nodes, 256);
 	struct delayed_work reap_work;
 	/* Gives back the tokens of inode record units freed here
@@ -1401,6 +1404,7 @@ void tess_reap_work(struct work_struct *work);
 void tess_shed(struct tess_sb *s);
 void tess_shed_work(struct work_struct *work);
 void tess_reap_flush(struct tess_sb *s);
+void tess_reap_flush_statfs(struct tess_sb *s);
 int tess_reap_commit(struct tess_sb *s);
 void tess_reap_drop(struct tess_sb *s);
 void tess_mark_freed(struct inode *inode);

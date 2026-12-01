@@ -3561,21 +3561,30 @@ static long tess_fallocate(struct file *file, int mode, loff_t off,
 	}
 	if (!err && !(mode & FALLOC_FL_PUNCH_HOLE)) {
 		struct tess_statfs st;
+		u64 need_blks, have_blks;
 
 		last = DIV_ROUND_UP(end, bs);
+		need_blks = last - off / bs;
+		have_blks = inode->i_blocks >> (inode->i_blkbits - 9);
+
 		/*
 		 * More than the free space plus what the file already has:
 		 * ENOSPC now instead of after allocating (and then freeing)
-		 * everything that is free. Inodes unlinked so far are
-		 * freed first (tess_reap waits for a pause in the unlinks).
+		 * everything that is free. Flush pending orphans only when
+		 * free space is actually short so normal fallocate never
+		 * stalls behind a bulk unlink.
 		 */
-		tess_reap_flush(s);
 		tess_lock(s);
 		err = tess_fs_statfs(s->fs, &st);
 		tess_unlock(s);
-		if (!err && last - off / bs >
-			    st.free_blocks + (inode->i_blocks >> (inode->i_blkbits - 9)))
-			err = -ENOSPC;
+		if (!err && need_blks > st.free_blocks + have_blks) {
+			tess_reap_flush(s);
+			tess_lock(s);
+			err = tess_fs_statfs(s->fs, &st);
+			tess_unlock(s);
+			if (!err && need_blks > st.free_blocks + have_blks)
+				err = -ENOSPC;
+		}
 	}
 	if (!err && !(mode & FALLOC_FL_PUNCH_HOLE)) {
 		for (b = off / bs; !err && b < last; b += n) {

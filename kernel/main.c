@@ -615,6 +615,7 @@ void tess_expel(void)
 	list_for_each_entry(s, &tm.mounts, list) {
 		WRITE_ONCE(s->expelled, true);
 		wake_up_all(&s->jnl_wq);
+		wake_up_all(&s->reap_wq);
 	}
 	wake_up_all(&tm.lease_wq);
 	list_for_each_entry(s, &tm.mounts, list) {

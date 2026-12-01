@@ -342,8 +342,9 @@ static int tess_statfs(struct dentry *d, struct kstatfs *buf)
 	int err;
 
 	/* Inodes unlinked so far count as free (tess_reap waits for a
-	 * pause in the unlinks), as XFS's statfs flushes its inode GC. */
-	tess_reap_flush(s);
+	 * pause in the unlinks), as XFS's statfs flushes its inode GC,
+	 * bounded so statfs/fstatfs never stalls behind a bulk rm -rf. */
+	tess_reap_flush_statfs(s);
 	tess_lock(s);
 	err = tess_fs_statfs(s->fs, &st);
 	tess_unlock(s);
@@ -448,6 +449,7 @@ static void tess_put_super(struct super_block *sb)
 	flush_workqueue(tm.dir_wq);
 	/* Unlinked inodes the last evictions queued are freed now. */
 	tess_reap_flush(s);
+	cancel_delayed_work_sync(&s->reap_work);
 	/* The tokens go back with the rest (tess_sb_free). */
 	cancel_work_sync(&s->shed_work);
 	if (READ_ONCE(s->withdrawn)) {
@@ -501,6 +503,7 @@ int tess_shutdown(struct super_block *sb, u32 flags)
 					   flags != FS_SHUTDOWN_FLAGS_NOLOGFLUSH));
 	WRITE_ONCE(s->expelled, true);
 	wake_up_all(&s->jnl_wq);
+	wake_up_all(&s->reap_wq);
 	tess_unlock(s);
 	pr_warn("tessera: file system %16phN shut down (flags %u): %d\n",
 		s->fs_id, flags, err);
@@ -628,6 +631,7 @@ void tess_check_errors(struct tess_sb *s)
 	if (READ_ONCE(s->withdrawn) || READ_ONCE(s->expelled))
 		return;
 	WRITE_ONCE(s->withdrawn, true);
+	wake_up_all(&s->reap_wq);
 	atomic_long_inc(&s->meta_gen);
 	tess_tok_all_lock(s);
 	tess_fs_withdraw(s->fs);
@@ -733,6 +737,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	INIT_DELAYED_WORK(&s->alloc_work, tess_alloc_work);
 	spin_lock_init(&s->reap_lock);
 	INIT_LIST_HEAD(&s->reaps);
+	init_waitqueue_head(&s->reap_wq);
 	INIT_DELAYED_WORK(&s->reap_work, tess_reap_work);
 	INIT_WORK(&s->shed_work, tess_shed_work);
 	s->wr_epoch = 1;	/* the core's first write epoch */
