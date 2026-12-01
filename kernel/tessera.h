@@ -281,6 +281,7 @@ void tess_queue_serve_fast(u32 from, u64 xid, u64 reply_conn, u64 req_epoch,
 			   u32 op, u32 nsd_idx, u64 off, u64 size, u8 *data,
 			   size_t len, size_t cap);
 void tess_fence_after_view(u64 epoch, const u32 *removed, u32 n_removed);
+bool tess_view_is_member(u32 node);
 void tess_queue_revoke(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_dirop(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_recover(const struct tess_action *a);	/* under tm.lock */

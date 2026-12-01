@@ -1005,11 +1005,6 @@ pub fn ptr_locs(geo: &Geometry, p: &BlockPtr) -> Result<(Loc, Alts), FsError> {
     Ok((first.ok_or(FsError::Corrupt)?, alt))
 }
 
-/// A single-replica pointer to a full block.
-pub(crate) fn full_ptr(geo: &Geometry, a: DiskAddr) -> BlockPtr {
-    copies_ptr(geo, &[a])
-}
-
 /// A pointer to `nsub` subblocks with copies `a` (the first is read first).
 pub(crate) fn copies_sub_ptr(geo: &Geometry, a: &[DiskAddr], nsub: u16) -> BlockPtr {
     let mut p = BlockPtr::NULL;

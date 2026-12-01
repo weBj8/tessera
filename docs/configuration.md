@@ -102,6 +102,7 @@ peer_timeout_ms = 5000
 | `removed` | `tess fs remove-disk` | 1-based indices of removed disks; they keep their place in `disks` and hold nothing |
 | `data_copies`, `max_copies` | `--copies`, `--max-copies`, `tess fs set-copies` | Default and maximum data copies per block (0 = create-time default / 3) |
 | `meta_copies`, `max_meta_copies` | `--meta-copies`, `--max-meta-copies`, `tess fs set-copies --meta` | Default and maximum metadata copies per block (0 = create-time default / 3) |
+| `log_copies` | `--log-copies` | Journal copies per log slot (0 = auto `min(2, metadata failure groups)`) |
 | `read_replica` | `tess fs set-read-replica` | Which copy to read: `local` (default, omitted) or `first` |
 | `write_cache` | `tess fs set-write-cache` | Journal write-cache threshold in bytes (§8.6): `0` (off, omitted) to `65536` (`64K` by default at creation) in 4 KiB steps |
 
@@ -119,6 +120,7 @@ Set with `tess cluster set`:
 | `ping_ms` | `--ping-ms` | 1000 | Kernel transport: ping interval of idle peers and reconnect interval (§13.3). 100 to 60000 |
 | `peer_timeout_ms` | `--peer-timeout-ms` | 5000 | Kernel transport: a peer silent this long is treated as down and calls to it fail, so nobody waits on a frozen node. At least `2 × ping_ms` |
 | `auto_policy_secs` | `--auto-policy-secs` | 60 | Watermark check interval for automatic policy migration (§17.3); `0` turns automatic runs off |
+| `auto_nsd_start` | `--auto-nsd-start` | true | Automatically repair and restart NSDs marked `down` due to `node_fail` once their server rejoins (§6.4) |
 | `auto_repack_secs` | `--auto-repack-secs` | 0 | Periodic full policy repack interval in seconds on the file system's coordinator (§17.3); `0` turns scheduled repacks off |
 | `file_heat_period_mins` | `--file-heat-period-mins` | 0 | `FILE_HEAT` tracking period in minutes (§17.4, feature level 9); `0` disables tracking |
 | `file_heat_loss_pct` | `--file-heat-loss-pct` | 10 | Percentage of `FILE_HEAT` an unaccessed file loses per tracking period (1 to 99) |

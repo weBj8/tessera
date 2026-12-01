@@ -458,6 +458,7 @@ mod tests {
         let d = NsdConfig {
             full_repair: false,
             state: NsdState::Up,
+            down_reason: crate::config::NsdDownReason::None,
             name: "d1".into(),
             id: "00112233445566778899aabbccddeeff".into(),
             server: "n1".into(),

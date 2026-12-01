@@ -108,6 +108,9 @@ pub struct FsDescriptor {
     /// ends the list. All zero (a file system made before): the first 1,
     /// 3 or 5 disks ([`legacy_desc_set`]).
     pub desc_disks: [u32; MAX_DESC_DISKS],
+    /// Copies of each log slot's journal (§8; 0 in older descriptors means
+    /// `def_repl_meta`).
+    pub log_copies: u8,
 }
 
 /// Most disks holding the descriptor (GPFS: 5 with 5 failure groups).
@@ -160,7 +163,18 @@ impl FsDescriptor {
         mount_gen: 0,
         state: FsState::Clean,
         desc_disks: [0; MAX_DESC_DISKS],
+        log_copies: 0,
     };
+
+    /// Effective journal copy count (0 on legacy descriptors falls back to
+    /// `def_repl_meta`).
+    pub fn effective_log_copies(&self) -> u8 {
+        if self.log_copies == 0 {
+            self.def_repl_meta.max(1)
+        } else {
+            self.log_copies
+        }
+    }
 
     pub fn fs_id_lo(&self) -> u64 {
         fs_id_lo(&self.fs_id)
@@ -198,6 +212,7 @@ impl FsDescriptor {
             || self.def_repl_meta > self.max_repl_meta
             || self.def_repl_data == 0
             || self.def_repl_meta == 0
+            || (self.log_copies != 0 && !r(self.log_copies))
         {
             return Err(FormatError::OutOfRange);
         }
@@ -304,6 +319,7 @@ impl FsDescriptor {
         for d in &self.desc_disks {
             w.u32(*d)?;
         }
+        w.u8(self.log_copies)?;
         // Remainder of the payload stays zero (reserved).
         Ok(())
     }
@@ -349,6 +365,7 @@ impl FsDescriptor {
         for d in &mut self.desc_disks {
             *d = r.u32()?;
         }
+        self.log_copies = r.u8()?;
         r.zeros(r.remaining())
     }
 }

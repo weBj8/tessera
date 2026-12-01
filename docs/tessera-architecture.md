@@ -147,7 +147,7 @@ These GPFS features are left out. Tessera doesn't offer them, rather than offeri
 1. **Follow GPFS.** Where GPFS has a mechanism for a problem, Tessera uses the same one (same concept, same visible behaviour) or leaves the feature out. No mechanism of its own where GPFS has one.
 2. **Avoid lock conflicts rather than make them cheap.** Nodes cache tokens until another node needs them; per-node allocation regions, per-node quota shares and token prefetch keep the common case free of messages.
 3. **Fence before recover.** No journal replay and no token release for a node until its disk lease has expired.
-4. **Recovery never needs the failed node.** Everything needed is on the shared disks (its journal) or on the survivors (their tokens).
+4. **Recovery never needs the failed node when journals are replicated.** With `log_copies >= 2` (the default whenever at least two metadata failure groups exist), every log slot has a journal replica on a surviving node's disk so journal replay completes immediately without waiting for the failed node. Under single-copy metadata, metadata blocks whose sole copy sits on the failed node remain unavailable until that node returns (§6.2, §6.4).
 5. **Every metadata block is self-describing and checksummed**: type, owner, position, version and CRC32C, so a wrong, stale or corrupt copy is recognised when it is read.
 6. **Blocked is better than corrupt.** When a step of recovery fails, the tokens it would free stay held and the step is retried; operations wait instead of reading what may be wrong.
 7. **Hot path in the kernel, control path in userspace.** The kernel never waits for Raft except at recovery and configuration changes.
@@ -236,6 +236,7 @@ The label is 512 bytes, written at byte 4096 and at 64 KiB before the end of the
 
 - Every NSD has a failure group, an integer. By default it is the id of the node the NSD is attached to: a node and its disks fail together.
 - Copies of one block always go to disks of different failure groups (§12.2). With fewer failure groups than requested copies, blocks get as many copies as there are failure groups (GPFS `strictReplication=whenpossible`); creating a file system with metadata copies needs at least that many failure groups with metadata disks.
+- Because each NSD is attached to a single server node, losing a node makes its NSDs unreachable. With `meta_copies == 1`, blocks whose sole copy lives on the lost node cannot be read or written until that node returns; journal replay still finishes without waiting for the lost node as long as `log_copies >= 2` (§8).
 - The descriptor set spans as many failure groups as it can (§7.2).
 
 ### 6.3 Storage pools
@@ -278,6 +279,7 @@ A disk has two independent states, as in GPFS:
 ```
 
 - A down disk is skipped by every read and write; writes go to the other copies and mark the missed copy stale (§12.4). With one copy of a block, the block can't be read or written until the disk is back; the rest of the file system works.
+- Each NSD records why it went `down` (`admin` from `tess nsd stop`, `node_fail` from server failure, or `io_error` from device errors). When `params.auto_nsd_start` is enabled (the default), an NSD marked `down` with reason `node_fail` is automatically moved to `recovering`, repaired, and returned to `up` once its server rejoins the cluster; `admin` and `io_error` down states always wait for explicit operator `tess nsd start`.
 - A disk that goes down again while it is recovering is down: its repair has to be run again before it can be up.
 - Availability changes are configuration changes: every node sees them at the next epoch (§14.3).
 
@@ -448,7 +450,7 @@ struct DiskInode {               // 1 KiB record: fixed part + tail
 
 ### 7.9 Journals
 
-- Each mounting node owns a log slot (the one the configuration assigns it, §14.1) and writes its metadata changes to that slot's journal, a system file of 16 MiB of log by default (`--journal-mib`) in `system`, with metadata copies like any metadata. Four blocks after the log hold the slot's missed-update list (§12.4).
+- Each mounting node owns a log slot (the one the configuration assigns it, §14.1) and writes its metadata changes to that slot's journal, a system file of 16 MiB of log by default (`--journal-mib`) in `system`. Journal replication is controlled independently of metadata replication via `--log-copies N` (default `min(2, metadata failure groups)`, stored in the file system descriptor), placing each journal replica on a metadata disk in a distinct failure group. Slot `s` places its primary journal copy on metadata disk `s mod n_meta_disks`, and `assign_slot` prefers a free slot whose primary journal copy resides on a disk attached to the mounting node so commits stay local whenever possible. Four blocks after the log hold the slot's missed-update list (§12.4).
 - The journal is a circular log of 4 KiB pages. A page header has `magic`, `slot`, `used`, `seq` (first LSN in the page), `wrap` (times the log wrapped), `flags` (`COMMIT` on the last page of a group), `tail_lsn` (first LSN of the page's group) and a CRC32C over the page.
 - Records are fragments `kind, flags (CONT, LAST), tx, lsn, body` padded to 8 bytes; a record may span pages but never a commit group.
 - **Commit groups** are physical: `TxBegin`, one `BlockImage` per changed metadata unit (a block, or one inode subblock), `TxEnd{n}`. A group is valid only if its `TxEnd` is present and counts its records. An image names the unit's other copies.

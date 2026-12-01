@@ -482,6 +482,8 @@ pub struct Mkfs {
     /// Copies of each metadata block (§12, GPFS `-m`/`-M`).
     pub meta_copies: u8,
     pub max_meta_copies: u8,
+    /// Copies of each log slot's journal (§8; 0: auto `min(2, metadata FGs)`).
+    pub log_copies: u8,
     /// Sorted by `(disk.index, disk.member)` as in [`MountPrepare`];
     /// every disk must carry a free label of `cluster_id`, or with
     /// `force`, any label of its NSD in `cluster_id`.

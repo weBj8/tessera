@@ -442,6 +442,179 @@ fn auto_policy_loop(w: Watch, socket: std::path::PathBuf) {
     }
 }
 
+/// Automatic NSD recovery on node rejoin (§6.4): when `params.auto_nsd_start`
+/// is enabled (at feature level 15+), an NSD marked `down` with reason
+/// `node_fail` whose server node is back online is moved to `recovering`,
+/// repaired on every affected file system, and returned to `up` automatically.
+fn auto_nsd_start_loop(w: Watch, socket: std::path::PathBuf) {
+    let client = crate::api::Client::new(socket).retry_for(Duration::from_secs(5));
+    let mut backoff: std::collections::BTreeMap<String, Instant> =
+        std::collections::BTreeMap::new();
+    loop {
+        let (me, cfg) = {
+            let g = match w.0.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let g = match w.1.wait_timeout(g, Duration::from_secs(2)) {
+                Ok((g, _)) => g,
+                Err(p) => p.into_inner().0,
+            };
+            (g.me, g.cfg.clone())
+        };
+        let Some(cfg) = cfg else { continue };
+        if me == 0
+            || !cfg.params.auto_nsd_start
+            || cfg.cluster.level < crate::config::VIEW_EPOCH_LEVEL
+        {
+            continue;
+        }
+        let candidates: Vec<String> = cfg
+            .nsds
+            .iter()
+            .filter(|d| {
+                d.state == crate::config::NsdState::Down
+                    && d.down_reason == crate::config::NsdDownReason::NodeFail
+                    && cfg.nodes.iter().any(|n| n.name == d.server && !n.down)
+                    && cfg.auto_nsd_coordinator(&d.name) == Some(me)
+            })
+            .map(|d| d.name.clone())
+            .collect();
+        for nsd_name in candidates {
+            if backoff
+                .get(&nsd_name)
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+            {
+                continue;
+            }
+            backoff.insert(nsd_name.clone(), Instant::now());
+            if let Err(e) = auto_repair_nsd(&client, &nsd_name) {
+                eprintln!("tesserad: auto-nsd-start {nsd_name}: {e}");
+            } else {
+                backoff.remove(&nsd_name);
+            }
+        }
+    }
+}
+
+fn auto_repair_nsd(
+    client: &crate::api::Client,
+    name: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // 1. Transition Down(NodeFail) -> Recovering.
+    let ((), c) = client.update(|c| {
+        let d = c
+            .nsds
+            .iter_mut()
+            .find(|d| d.name == name)
+            .ok_or("no such NSD")?;
+        if d.state != crate::config::NsdState::Down
+            || d.down_reason != crate::config::NsdDownReason::NodeFail
+        {
+            return Err("NSD no longer eligible for auto-start".into());
+        }
+        d.state = crate::config::NsdState::Recovering;
+        d.down_reason = crate::config::NsdDownReason::None;
+        Ok(())
+    })?;
+    eprintln!(
+        "tesserad: auto-nsd-start: {name} is recovering, view_epoch {}",
+        c.view_epoch()
+    );
+    // 2. Wait for the local module to install the new view_epoch (plus margin).
+    let target = c.view_epoch();
+    let t0 = Instant::now();
+    loop {
+        if let Ok(m) = crate::genl::Module::open().and_then(|m| m.status())
+            && m.epoch >= target
+        {
+            break;
+        }
+        if t0.elapsed() > Duration::from_secs(15) {
+            return Err("timed out waiting for view_epoch".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+
+    // 3. Repair every file system using this NSD.
+    for f in &c.filesystems {
+        for (i, d) in f.disks.iter().enumerate() {
+            let nsd = d.split(['@', ':']).next().unwrap_or(d);
+            if nsd != name || f.removed.contains(&(i as u32 + 1)) {
+                continue;
+            }
+            let full = c.nsds.iter().any(|x| x.name == name && x.full_repair);
+            let arg = (i as u32 + 1) | if full { tess_proto::ctl::REPAIR_ALL } else { 0 };
+            let module = crate::genl::Module::open()?;
+            module.disk_state(&tess_proto::ctl::DiskState {
+                fs_name: Bytes(f.name.clone().into_bytes()),
+                index: i as u32 + 1,
+                status: tess_proto::ctl::DISK_REPAIR_BEGIN,
+            })?;
+            let id = match client.job(JobCmd::Submit {
+                fs: Bytes(f.name.clone().into_bytes()),
+                kind: tess_proto::ctl::job_kind::REPAIR,
+                arg,
+            })? {
+                crate::proto::Response::JobOk { id } => id,
+                other => return Err(format!("unexpected repair submit reply: {other:?}").into()),
+            };
+            // Wait for the repair job to finish.
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                let cur = client.get()?.ok_or("no config")?;
+                let Some(j) = cur.jobs.iter().find(|j| j.id == id) else {
+                    break;
+                };
+                match j.state {
+                    crate::config::JobState::Running | crate::config::JobState::Paused => {}
+                    crate::config::JobState::Done => break,
+                    crate::config::JobState::Failed => {
+                        return Err(format!("repair job {id} failed: {}", j.error).into());
+                    }
+                    crate::config::JobState::Cancelled => {
+                        return Err(format!("repair job {id} cancelled").into());
+                    }
+                }
+            }
+            let now = client.get()?.ok_or("no config")?;
+            if now
+                .nsds
+                .iter()
+                .any(|x| x.name == name && x.state == crate::config::NsdState::Recovering)
+            {
+                let _ = crate::genl::Module::open()?.disk_state(&tess_proto::ctl::DiskState {
+                    fs_name: Bytes(f.name.clone().into_bytes()),
+                    index: i as u32 + 1,
+                    status: tess_proto::ctl::DISK_REPAIR_END,
+                });
+            }
+        }
+    }
+
+    // 4. Mark Recovering -> Up.
+    let ((), final_cfg) = client.update(|c| {
+        let d = c
+            .nsds
+            .iter_mut()
+            .find(|d| d.name == name)
+            .ok_or("no such NSD")?;
+        if d.state != crate::config::NsdState::Recovering {
+            return Err("NSD went down during auto-repair".into());
+        }
+        d.state = crate::config::NsdState::Up;
+        d.down_reason = crate::config::NsdDownReason::None;
+        d.full_repair = false;
+        Ok(())
+    })?;
+    eprintln!(
+        "tesserad: auto-nsd-start: {name} is up, view_epoch {}",
+        final_cfg.view_epoch()
+    );
+    Ok(())
+}
+
 /// Disk failures (§6.4, GPFS: a disk with I/O errors is stopped): the
 /// module reports NSDs whose I/O failed with a device error; each one that
 /// is still up in the configuration is declared down, so every node stops
@@ -511,10 +684,14 @@ fn failing_loop(watch: Watch, socket: std::path::PathBuf) {
                     .nsds
                     .iter()
                     .any(|d| d.name == name && d.state == crate::config::NsdState::Recovering);
+                let level = c.cluster.level;
                 if (recovering || c.may_go_down(&name))
                     && let Some(d) = c.nsds.iter_mut().find(|d| d.name == name)
                 {
                     d.state = crate::config::NsdState::Down;
+                    if level >= crate::config::VIEW_EPOCH_LEVEL {
+                        d.down_reason = crate::config::NsdDownReason::IoError;
+                    }
                     n.push(name);
                 }
             }
@@ -964,6 +1141,8 @@ pub fn run(o: Opts) -> io::Result<()> {
         std::thread::spawn(move || failing_loop(w, sock));
         let (w, sock) = (watch.clone(), o.socket.clone());
         std::thread::spawn(move || auto_policy_loop(w, sock));
+        let (w, sock) = (watch.clone(), o.socket.clone());
+        std::thread::spawn(move || auto_nsd_start_loop(w, sock));
         if o.metrics_port != 0 {
             let addr = std::net::SocketAddr::from((o.metrics_addr, o.metrics_port));
             let access = o.metrics_access.clone();

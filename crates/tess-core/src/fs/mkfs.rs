@@ -31,7 +31,7 @@ use super::bmap::ind_logical;
 use super::cache::{Alts, Loc};
 use super::geo::{Disk, Geometry, MAX_LOG_SLOTS, MAX_POOLS, sysino};
 use super::ops::DESC_SLOT_B;
-use super::{FsError, IoReq, copies_ptr, full_ptr};
+use super::{FsError, IoReq, copies_ptr};
 
 /// Size of the descriptor area at the start of every data area.
 pub const DESC_AREA: u64 = 1 << 20;
@@ -93,6 +93,8 @@ pub struct MkfsParams {
     pub repl_data: u8,
     pub max_repl_meta: u8,
     pub max_repl_data: u8,
+    /// Copies of each log slot's journal (§8; 0: auto `min(2, metadata FGs)`).
+    pub log_copies: u8,
     /// Storage pools, pool `i` is `pools[i]`; pool 0 is `system` (§10.1).
     pub pools: Vec<PoolSpec>,
     /// Pool new files go to (§17).
@@ -144,6 +146,7 @@ impl MkfsParams {
             repl_data: 1,
             max_repl_meta: 1,
             max_repl_data: 1,
+            log_copies: 0,
             pools: vec![PoolSpec {
                 name: b"system".to_vec(),
             }],
@@ -278,38 +281,53 @@ impl Builder {
         Ok(amaps)
     }
 
-    /// The journal blocks of every log slot: each copy on its own failure
-    /// group like other metadata, or with one copy the slots spread over
-    /// the metadata disks.
+    /// The journal blocks of every log slot: primary copy on metadata disk
+    /// `s mod n_meta_disks` (for slot locality), additional copies (`1..log_copies`)
+    /// on metadata disks in distinct failure groups (§8).
     #[inline(never)]
     fn journals(
         &mut self,
         slots: u32,
         jblocks: u64,
         meta_disks: &[u32],
+        disks: &[MkfsDisk],
+        log_copies: u8,
     ) -> Result<Vec<Vec<Option<BlockPtr>>>, FsError> {
         let mut journals = Vec::new();
         let sub_shift = self.geo.sub_shift;
+        let n_meta = meta_disks.len();
+        let copies = usize::from(log_copies.max(1));
         for s in 0..slots {
-            let blocks: Vec<Option<BlockPtr>> = if self.copy_disks.len() > 1 {
-                self.alloc_meta_run(jblocks)?
-                    .into_iter()
-                    .map(Some)
-                    .collect()
-            } else {
+            let mut chosen: Vec<u32> = Vec::with_capacity(copies);
+            let mut fgs: Vec<u32> = Vec::with_capacity(copies);
+            for step in 0..n_meta {
+                if chosen.len() >= copies {
+                    break;
+                }
                 let disk = *meta_disks
-                    .get(s as usize % meta_disks.len())
+                    .get((s as usize + step) % n_meta)
                     .ok_or(FsError::Inval)?;
-                let a = self.alloc(disk, jblocks)?;
-                (0..jblocks)
-                    .map(|i| {
-                        Some(full_ptr(
-                            &self.geo,
-                            DiskAddr::new(disk, a.sub + (i << sub_shift)),
-                        ))
-                    })
-                    .collect()
-            };
+                let fg = disks.get(disk as usize - 1).map_or(0, |x| x.fg);
+                if !fgs.contains(&fg) {
+                    fgs.push(fg);
+                    chosen.push(disk);
+                }
+            }
+            if chosen.len() < copies {
+                return Err(FsError::Inval);
+            }
+            let mut bases = Vec::with_capacity(chosen.len());
+            for &d in &chosen {
+                bases.push((d, self.alloc(d, jblocks)?));
+            }
+            let mut blocks = Vec::with_capacity(jblocks as usize);
+            for i in 0..jblocks {
+                let addrs: Vec<DiskAddr> = bases
+                    .iter()
+                    .map(|&(d, a)| DiskAddr::new(d, a.sub + (i << sub_shift)))
+                    .collect();
+                blocks.push(Some(copies_ptr(&self.geo, &addrs)));
+            }
             journals.push(blocks);
         }
         Ok(journals)
@@ -544,6 +562,23 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
         // must never straddle two subblocks.
         return Err(FsError::Inval);
     }
+    let mut meta_fgs: Vec<u32> = Vec::new();
+    for &d in &meta_disks {
+        let fg = disks.get(d as usize - 1).map_or(0, |x| x.fg);
+        if !meta_fgs.contains(&fg) {
+            meta_fgs.push(fg);
+        }
+    }
+    let log_copies = if p.log_copies == 0 {
+        meta_fgs.len().clamp(1, 2) as u8
+    } else {
+        p.log_copies
+    };
+    if !(1..=tess_format::MAX_REPL as u8).contains(&log_copies)
+        || usize::from(log_copies) > meta_fgs.len()
+    {
+        return Err(FsError::Inval);
+    }
     let fs_id_lo = tess_format::desc::fs_id_lo(&p.fs_id);
     let geo = Geometry {
         fs_id: p.fs_id,
@@ -574,6 +609,7 @@ pub fn mkfs(p: &MkfsParams, disks: &[MkfsDisk]) -> Result<Vec<IoReq>, FsError> {
         repl_data: p.repl_data,
         max_repl_meta: p.max_repl_meta,
         max_repl_data: p.max_repl_data,
+        log_copies,
         pools: p
             .pools
             .iter()
@@ -678,7 +714,14 @@ fn build(
         return Err(FsError::Inval);
     }
     // The log, then the slot's missed-update list (§12.4).
-    let journals = b.journals(p.log_slots, jblocks + super::geo::MISSED_BLOCKS, meta_disks)?;
+    let log_copies = b.geo.log_copies;
+    let journals = b.journals(
+        p.log_slots,
+        jblocks + super::geo::MISSED_BLOCKS,
+        meta_disks,
+        disks,
+        log_copies,
+    )?;
 
     // System inodes (indirect blocks are allocated here, before the alloc
     // map bitmaps are filled).
@@ -1036,6 +1079,7 @@ fn descriptor(
             }
             a
         },
+        log_copies: geo.log_copies,
     };
     let mut dblock = vec![0u8; DESC_BLOCK_SIZE];
     desc.encode_block(&mut dblock)?;

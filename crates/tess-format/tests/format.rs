@@ -225,6 +225,7 @@ fn sample_desc(desc_gen: u64) -> FsDescriptor {
         log_slots: 64,
         mount_gen: 1,
         desc_disks: [0; 5],
+        log_copies: 0,
         state: FsState::Clean,
     }
 }

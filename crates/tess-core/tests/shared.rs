@@ -3097,3 +3097,33 @@ fn scrub_and_move_meta_off_user_inodes_avoid_barrier_xw() {
         "repair_meta(0) on user inodes must not acquire barrier XW"
     );
 }
+
+#[test]
+fn single_copy_meta_with_dual_copy_journal_recovers_without_failed_disk() {
+    // 3 disks in 3 failure groups, meta_copies = 1, default log_copies = 0
+    // (auto -> min(2, 3) = 2). Verify:
+    //   1. Effective log_copies is 2 in descriptor/geometry even though repl_meta == 1.
+    //   2. Killing disk 3 (where slot 2's primary journal sits) still lets
+    //      slot 2's journal replay succeed using its surviving replica on disk 1!
+    let mut c = Cluster::with_copies(3, 1);
+    assert_eq!(
+        c.nodes[0].as_ref().unwrap().geometry().unwrap().repl_meta,
+        1
+    );
+    assert_eq!(
+        c.nodes[0].as_ref().unwrap().geometry().unwrap().log_copies,
+        2
+    );
+
+    // Node 2 (slot 2, primary journal on disk 3, backup on disk 1) creates a file,
+    // commits to journal (both copies), then crashes with disk 3 down.
+    let reg = mode::S_IFREG | 0o644;
+    let _ = c.create(2, ROOT, "from-slot2", reg).unwrap();
+    c.op(2, |f| f.sync()).unwrap();
+    c.lost.insert(3);
+    c.recover_down = Some(BTreeSet::from([3]));
+    c.crash_and_recover(2);
+    // Surviving node 0 can see the recovered file and continue creating files.
+    assert!(c.lookup(0, ROOT, "from-slot2").is_some());
+    let _ = c.create(0, ROOT, "after-fail", reg).unwrap();
+}

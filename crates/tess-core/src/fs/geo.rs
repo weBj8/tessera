@@ -176,6 +176,8 @@ pub struct Geometry {
     pub repl_data: u8,
     pub max_repl_meta: u8,
     pub max_repl_data: u8,
+    /// Copies of each log slot's journal (§8).
+    pub log_copies: u8,
     /// Pools by id (the pool table).
     pub pools: Vec<Pool>,
     /// Snapshot epoch: new blocks get it as their birth (the largest
@@ -580,6 +582,7 @@ mod tests {
             repl_data: 1,
             max_repl_meta: 1,
             max_repl_data: 1,
+            log_copies: 1,
             pools: Vec::new(),
             snap_epoch: 0,
             snap_cow: 0,

@@ -363,6 +363,10 @@ enum FsCmd {
         /// The most metadata copies (fixed, GPFS `-M`).
         #[arg(long, default_value_t = 3)]
         max_meta_copies: u8,
+        /// Copies of each log slot's journal (1 to 3; default 0 = auto
+        /// `min(2, metadata failure groups)`, §8).
+        #[arg(long, default_value_t = 0)]
+        log_copies: u8,
     },
     /// Delete a file system from the configuration. It must not be
     /// mounted; its disks keep their data until formatted again.
@@ -582,6 +586,10 @@ enum ClusterCmd {
         /// Percentage of `FILE_HEAT` lost per unaccessed period (1..=99, §17.4).
         #[arg(long)]
         file_heat_loss_pct: Option<u8>,
+        /// Automatically repair and restart NSDs marked `down` due to node
+        /// failure once their server rejoins (§6.4).
+        #[arg(long)]
+        auto_nsd_start: Option<bool>,
     },
 }
 
@@ -856,6 +864,7 @@ fn run(cli: Cli) -> Res {
             auto_repack_secs,
             file_heat_period_mins,
             file_heat_loss_pct,
+            auto_nsd_start,
         }) => {
             let (_, c) = api.update(|c| {
                 if let Some(v) = lease_ms {
@@ -882,12 +891,15 @@ fn run(cli: Cli) -> Res {
                 if let Some(v) = file_heat_loss_pct {
                     c.params.file_heat_loss_pct = v;
                 }
+                if let Some(v) = auto_nsd_start {
+                    c.params.auto_nsd_start = v;
+                }
                 c.validate()?;
                 Ok(())
             })?;
             let p = &c.params;
             println!(
-                "lease_ms {} failure_ms {} ping_ms {} peer_timeout_ms {} auto_policy_secs {} auto_repack_secs {} file_heat_period_mins {} file_heat_loss_pct {}, epoch {}",
+                "lease_ms {} failure_ms {} ping_ms {} peer_timeout_ms {} auto_policy_secs {} auto_repack_secs {} file_heat_period_mins {} file_heat_loss_pct {} auto_nsd_start {}, epoch {}",
                 p.lease_ms,
                 p.failure_ms,
                 p.ping_ms,
@@ -896,6 +908,7 @@ fn run(cli: Cli) -> Res {
                 p.auto_repack_secs,
                 p.file_heat_period_mins,
                 p.file_heat_loss_pct,
+                p.auto_nsd_start,
                 c.cluster.epoch
             );
         }
@@ -983,6 +996,7 @@ fn run(cli: Cli) -> Res {
             let d = NsdConfig {
                 full_repair: false,
                 state: NsdState::Up,
+                down_reason: tesserad::config::NsdDownReason::None,
                 name: name.clone(),
                 id: hex(&id),
                 server: host,
@@ -1012,12 +1026,16 @@ fn run(cli: Cli) -> Res {
         }
         Cmd::Nsd(NsdCmd::Stop { name }) => {
             let (_, c) = api.update(|c| {
+                let level = c.cluster.level;
                 let d = c
                     .nsds
                     .iter_mut()
                     .find(|d| d.name == name)
                     .ok_or("no such NSD")?;
                 d.state = NsdState::Down;
+                if level >= tesserad::config::VIEW_EPOCH_LEVEL {
+                    d.down_reason = tesserad::config::NsdDownReason::Admin;
+                }
                 c.validate()?;
                 Ok(())
             })?;
@@ -1148,6 +1166,7 @@ fn run(cli: Cli) -> Res {
                     return Err("NSD is up".into());
                 }
                 d.state = NsdState::Recovering;
+                d.down_reason = tesserad::config::NsdDownReason::None;
                 Ok(())
             })?;
             println!("NSD {name} is recovering, epoch {}", c.cluster.epoch);
@@ -1173,6 +1192,7 @@ fn run(cli: Cli) -> Res {
             max_copies,
             meta_copies,
             max_meta_copies,
+            log_copies,
         }) => {
             let target_ino_regions = match max_inodes {
                 Some(cnt) => {
@@ -1209,6 +1229,21 @@ fn run(cli: Cli) -> Res {
                 )
                 .into());
             }
+            let effective_log_copies = if log_copies == 0 {
+                meta_fgs.len().clamp(1, 2) as u8
+            } else {
+                if !(1..=3).contains(&log_copies) {
+                    return Err("--log-copies must be 1 to 3".into());
+                }
+                if usize::from(log_copies) > meta_fgs.len() {
+                    return Err(format!(
+                        "--log-copies {log_copies} needs metadata disks in {log_copies} failure groups ({} here)",
+                        meta_fgs.len()
+                    )
+                    .into());
+                }
+                log_copies
+            };
             // Each copy on a disk of another failure group.
             let fgs: std::collections::BTreeSet<u32> = nsds
                 .iter()
@@ -1250,6 +1285,7 @@ fn run(cli: Cli) -> Res {
                 max_copies,
                 meta_copies,
                 max_meta_copies,
+                log_copies: effective_log_copies,
                 slots: Vec::new(),
             };
             // Validate before touching any disk. The local module reaches
@@ -1286,6 +1322,7 @@ fn run(cli: Cli) -> Res {
                 max_data_copies: max_copies,
                 meta_copies,
                 max_meta_copies,
+                log_copies: effective_log_copies,
                 disks,
                 force,
                 pools: f

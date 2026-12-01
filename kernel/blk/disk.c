@@ -708,6 +708,24 @@ static bool disk_is_local(struct tess_sb *s, u32 disk)
 	return false;
 }
 
+/* Whether logical disk `disk` is local or hosted by an online member. */
+static bool disk_server_online(struct tess_sb *s, u32 disk)
+{
+	struct tess_disk *d = get_disk(s, disk);
+	u32 i, n;
+
+	if (!d)
+		return false;
+	n = smp_load_acquire(&d->n);
+	for (i = 0; i < n; i++) {
+		if (member_state(s, &d->m[i]) != TESS_DISK_UP)
+			continue;
+		if (d->m[i].bdev_file || tess_view_is_member(d->m[i].server))
+			return true;
+	}
+	return false;
+}
+
 /*
  * Whether every copy of `l` is on a disk of this node that is up: its
  * writes go to local devices only, none through an NSD call (whose CRC
@@ -942,17 +960,30 @@ static int copies_io(struct tess_sb *s, u32 disk, u64 off,
 		}
 	}
 	/*
-	 * Reads: a copy on a disk attached to this node first, unless the
-	 * file system reads the first copy (readReplicaPolicy, §12).
+	 * Reads: local copies first (unless readReplicaPolicy is `first`), then
+	 * remote copies on online members, then any remaining up copy (e.g., a
+	 * single-copy-meta disk whose server is temporarily offline while a
+	 * replicated journal copy lives on a survivor, §8).
 	 */
-	if (!write && !READ_ONCE(s->read_first)) {
+	if (!write) {
+		bool first = READ_ONCE(s->read_first);
 		int pass;
 
-		for (pass = 0; pass < 2; pass++) {
+		for (pass = 0; pass < 3; pass++) {
 			for (i = 0; i < 3; i++) {
+				bool local, online;
+				int tier;
+
 				if (!c[i].disk ||
-				    disk_is_local(s, c[i].disk) != !pass ||
 				    disk_state(s, c[i].disk) != TESS_DISK_UP)
+					continue;
+				local = disk_is_local(s, c[i].disk);
+				online = local || disk_server_online(s, c[i].disk);
+				if (first)
+					tier = online ? 0 : 2;
+				else
+					tier = local ? 0 : (online ? 1 : 2);
+				if (tier != pass)
 					continue;
 				err = fn(s, c[i].disk, c[i].off, arg);
 				if (!err)
@@ -963,21 +994,6 @@ static int copies_io(struct tess_sb *s, u32 disk, u64 off,
 					*missed |= BIT(i);
 				first_err = err;
 			}
-		}
-		return first_err;
-	}
-	if (!write) {
-		for (i = 0; i < 3; i++) {
-			if (!c[i].disk || disk_state(s, c[i].disk) != TESS_DISK_UP)
-				continue;
-			err = fn(s, c[i].disk, c[i].off, arg);
-			if (!err)
-				return 0;
-			pr_warn_ratelimited("tessera: copy %d of a block (disk %u at %llu) unreadable: %d, trying another\n",
-					    i, c[i].disk, c[i].off, err);
-			if (missed && err == -EIO)
-				*missed |= BIT(i);
-			first_err = err;
 		}
 		return first_err;
 	}

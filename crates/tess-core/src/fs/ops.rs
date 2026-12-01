@@ -1142,6 +1142,7 @@ impl<L: LockBackend> Fs<L> {
             repl_data: desc.def_repl_data.max(1),
             max_repl_meta: desc.max_repl_meta.max(1),
             max_repl_data: desc.max_repl_data.max(1),
+            log_copies: desc.effective_log_copies(),
             pools: Vec::new(),
             snap_epoch: 0,
             snap_cow: 0,

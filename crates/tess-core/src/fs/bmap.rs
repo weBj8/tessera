@@ -830,9 +830,15 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
         create: Create,
     ) -> Result<BlockPtr, FsError> {
         let mut p = match create {
-            // System files (the inode file, quota files) are metadata.
+            // System files (the inode file, quota files) are metadata;
+            // journal files use independent `log_copies` (§8).
             _ if create == Create::Meta || ino < super::geo::sysino::FIRST_USER => {
-                self.alloc_meta_ptr()?
+                if (super::geo::sysino::JOURNAL_BASE..super::geo::sysino::ALLOC_MAP).contains(&ino)
+                {
+                    self.alloc_log_ptr()?
+                } else {
+                    self.alloc_meta_ptr()?
+                }
             }
             _ => {
                 let d = self.inode(ino)?;

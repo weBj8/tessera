@@ -864,6 +864,11 @@ static bool view_is_member(u32 node, u64 *epoch_out)
 	return found;
 }
 
+bool tess_view_is_member(u32 node)
+{
+	return view_is_member(node, NULL);
+}
+
 static void tess_serve_work(struct work_struct *w)
 {
 	struct tess_serve *r = container_of(w, struct tess_serve, work);

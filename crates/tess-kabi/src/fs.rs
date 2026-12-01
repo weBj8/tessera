@@ -1268,6 +1268,7 @@ pub unsafe extern "C" fn tess_fs_mkfs(f: *mut tess_fs) -> i32 {
     p.max_repl_meta = r.max_meta_copies.max(p.repl_meta);
     p.repl_data = r.data_copies.max(1);
     p.max_repl_data = r.max_data_copies.max(p.repl_data);
+    p.log_copies = r.log_copies;
     p.n_ino_regions = if r.n_ino_regions == 0 {
         tess_core::fs::mkfs::default_ino_regions(&disks, p.block_shift, p.repl_meta)
     } else {

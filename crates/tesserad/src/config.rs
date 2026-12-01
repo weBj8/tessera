@@ -487,6 +487,18 @@ pub struct Params {
     pub file_heat_period_mins: u32,
     /// Percentage of `FILE_HEAT` lost per unaccessed period (1..=99, §17.4).
     pub file_heat_loss_pct: u8,
+    /// Automatically repair and restart NSDs marked `down` due to `node_fail`
+    /// once their server rejoins (§6.4).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub auto_nsd_start: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 impl Default for Params {
@@ -500,6 +512,7 @@ impl Default for Params {
             auto_repack_secs: 0,
             file_heat_period_mins: 0,
             file_heat_loss_pct: 10,
+            auto_nsd_start: true,
         }
     }
 }
@@ -530,11 +543,35 @@ pub struct NsdConfig {
     /// Availability (§6.4).
     #[serde(default, skip_serializing_if = "NsdState::is_up")]
     pub state: NsdState,
+    /// Why this NSD went `down` (§6.4): only `NodeFail` is auto-repaired
+    /// upon rejoin when `params.auto_nsd_start` is true.
+    #[serde(default, skip_serializing_if = "NsdDownReason::is_none")]
+    pub down_reason: NsdDownReason,
     /// Its next repair visits every inode (§12.7). No longer set (node
     /// failures are covered by write intents, §12.4a); kept for
     /// configurations that have it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub full_repair: bool,
+}
+
+/// Why an NSD transitioned to [`NsdState::Down`] (§6.4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NsdDownReason {
+    #[default]
+    None,
+    /// Explicitly stopped by `tess nsd stop`.
+    Admin,
+    /// Its server node was declared failed.
+    NodeFail,
+    /// Its device reported I/O errors.
+    IoError,
+}
+
+impl NsdDownReason {
+    pub fn is_none(&self) -> bool {
+        *self == Self::None
+    }
 }
 
 /// Availability of an NSD (§6.4).
@@ -621,6 +658,9 @@ pub struct FsConfig {
     /// The most metadata copies (fixed at create; 0: not recorded, 3).
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub max_meta_copies: u8,
+    /// Journal copies per log slot (§8; 0: auto `min(2, metadata FGs)`).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub log_copies: u8,
     /// Which copy of a block a node reads (GPFS `readReplicaPolicy`):
     /// `local` (default) a copy on a disk attached to the node if there
     /// is one, `first` the first copy that is up.
@@ -1511,11 +1551,15 @@ impl ClusterConfig {
             .filter(|d| d.server == name && d.state != NsdState::Down)
             .map(|d| d.name.clone())
             .collect();
+        let level = self.cluster.level;
         for n in mine {
             if self.may_go_down(&n)
                 && let Some(d) = self.nsds.iter_mut().find(|d| d.name == n)
             {
                 d.state = NsdState::Down;
+                if level >= VIEW_EPOCH_LEVEL {
+                    d.down_reason = NsdDownReason::NodeFail;
+                }
             }
         }
         // Writes it was making are in its journal's write intents: its
@@ -1766,8 +1810,37 @@ impl ClusterConfig {
         Ok(())
     }
 
+    /// Choose a single online node to drive automatic NSD repair on `nsd_name`
+    /// (§6.4): lowest-id online node mounting every affected file system
+    /// read-write, else lowest-id online node mounting any affected file
+    /// system, else lowest-id online node (when no file system uses the NSD).
+    pub fn auto_nsd_coordinator(&self, nsd_name: &str) -> Option<u32> {
+        let fses: Vec<&str> = self
+            .filesystems
+            .iter()
+            .filter(|f| f.live_nsds().contains(&nsd_name))
+            .map(|f| f.name.as_str())
+            .collect();
+        if fses.is_empty() {
+            return self.nodes.iter().filter(|n| !n.down).map(|n| n.id).min();
+        }
+        self.nodes
+            .iter()
+            .filter(|n| !n.down && fses.iter().all(|fs| n.mounted.iter().any(|m| m == fs)))
+            .map(|n| n.id)
+            .min()
+            .or_else(|| {
+                self.nodes
+                    .iter()
+                    .filter(|n| !n.down && fses.iter().any(|fs| n.mounted.iter().any(|m| m == fs)))
+                    .map(|n| n.id)
+                    .min()
+            })
+    }
+
     /// Give node `node` a log slot of file system `fs` (§14.1): the one it
-    /// has, or the lowest free one (feature level 8). Returns the slot.
+    /// has, or a free one preferring a slot whose primary journal copy lives
+    /// on a local metadata disk (§8), falling back to the lowest free slot.
     pub fn assign_slot(&mut self, fs: &str, node: u32) -> Result<u16, ConfigError> {
         let f = self
             .filesystems
@@ -1785,12 +1858,53 @@ impl ClusterConfig {
         }
         let mut next = self.clone();
         next.pin_slots();
+        let node_name = next
+            .nodes
+            .iter()
+            .find(|n| n.id == node)
+            .map(|n| n.name.clone());
+        let meta_servers: Vec<Option<String>> = next
+            .filesystems
+            .iter()
+            .find(|f| f.name == fs)
+            .map(|f| {
+                f.specs()
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(i, sp)| {
+                        !f.removed.contains(&(*i as u32 + 1))
+                            && sp.pool == "system"
+                            && matches!(sp.usage, 1 | 2)
+                    })
+                    .map(|(_, sp)| {
+                        next.nsds
+                            .iter()
+                            .find(|d| d.name == sp.nsd)
+                            .map(|d| d.server.clone())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let f = next
             .filesystems
             .iter_mut()
             .find(|f| f.name == fs)
             .ok_or_else(|| invalid(format!("no file system {fs}")))?;
-        let Some(s) = f.slots.iter().position(|n| *n == 0) else {
+        let local_pick = if let Some(ref me) = node_name
+            && !meta_servers.is_empty()
+        {
+            f.slots.iter().enumerate().find_map(|(s, &owner)| {
+                (owner == 0
+                    && meta_servers
+                        .get(s % meta_servers.len())
+                        .and_then(|srv| srv.as_deref())
+                        == Some(me.as_str()))
+                .then_some(s)
+            })
+        } else {
+            None
+        };
+        let Some(s) = local_pick.or_else(|| f.slots.iter().position(|n| *n == 0)) else {
             return Err(invalid(format!(
                 "file system {fs} has no free log slot for node {node}: run \"tess fs add-slots {fs}\" on a node that mounts it"
             )));
@@ -2074,6 +2188,7 @@ mod tests {
             device: "/dev/sdb".into(),
             fg: 1,
             state: NsdState::Up,
+            down_reason: NsdDownReason::None,
         })
         .unwrap();
         c.add_fs(FsConfig {
@@ -2178,6 +2293,7 @@ mod tests {
             device: "/dev/sdb".into(),
             fg: 1,
             state: NsdState::Up,
+            down_reason: NsdDownReason::None,
         })
         .unwrap();
         assert!(c.remove_node(1).is_err(), "node 1 serves an NSD");
@@ -2230,6 +2346,7 @@ mod tests {
                 device: format!("/dev/{n}"),
                 fg: 1,
                 state: NsdState::Up,
+                down_reason: NsdDownReason::None,
             })
             .unwrap();
         }
@@ -2275,6 +2392,7 @@ mod tests {
                 device: format!("/dev/{n}"),
                 fg: 1,
                 state: NsdState::Up,
+                down_reason: NsdDownReason::None,
             })
             .unwrap();
         }
@@ -2335,6 +2453,7 @@ mod tests {
                 device: "/dev/x".into(),
                 fg: i as u32 + 1,
                 state: NsdState::Up,
+                down_reason: NsdDownReason::None,
                 full_repair: false,
             });
         }
@@ -2383,6 +2502,7 @@ mod tests {
                 device: format!("/dev/{n}"),
                 fg: i as u32 + 1,
                 state: NsdState::Up,
+                down_reason: NsdDownReason::None,
             })
             .unwrap();
         }
@@ -2476,6 +2596,7 @@ mod tests {
             device: "/dev/sdb".into(),
             fg: 1,
             state: NsdState::Up,
+            down_reason: NsdDownReason::None,
         })
         .unwrap();
         c.add_fs(FsConfig {
@@ -2573,6 +2694,7 @@ mod tests {
             device: "/dev/sdb".into(),
             fg: 1,
             state: NsdState::Up,
+            down_reason: NsdDownReason::None,
         })
         .unwrap();
         c.add_fs(FsConfig {
@@ -2662,6 +2784,7 @@ mod tests {
             device: "/dev/vdb".into(),
             fg: 1,
             state: NsdState::Up,
+            down_reason: NsdDownReason::None,
         })
         .unwrap();
         c.add_fs(FsConfig {
@@ -2782,6 +2905,7 @@ mod tests {
             device: "/dev/vdb".into(),
             fg: 1,
             state: NsdState::Up,
+            down_reason: NsdDownReason::None,
         })
         .unwrap();
         c.add_fs(FsConfig {
@@ -2844,5 +2968,66 @@ mod tests {
             c.jobs.iter().find(|j| j.id == pol).unwrap().state,
             JobState::Done
         );
+    }
+
+    #[test]
+    fn assign_slot_prefers_local_primary_journal_and_node_fail_sets_reason() {
+        let mut c = ClusterConfig::new("c", [1; 16]);
+        for i in 1..=3u32 {
+            c.add_node(
+                Some(i),
+                &format!("n{i}"),
+                format!("10.0.0.{i}:1191").parse().unwrap(),
+                true,
+            )
+            .unwrap();
+            c.add_nsd(NsdConfig {
+                name: format!("d{i}"),
+                id: format!("{i:032x}"),
+                server: format!("n{i}"),
+                device: format!("/dev/vd{i}"),
+                fg: i,
+                state: NsdState::Up,
+                down_reason: NsdDownReason::None,
+                full_repair: false,
+            })
+            .unwrap();
+        }
+        let mut fs = FsConfig {
+            name: "fs0".into(),
+            id: format!("{:032x}", 10),
+            log_slots: 6,
+            token_server: "n1".into(),
+            disks: vec!["d1".into(), "d2".into(), "d3".into()],
+            data_copies: 2,
+            max_copies: 3,
+            meta_copies: 2,
+            max_meta_copies: 3,
+            log_copies: 2,
+            slots: vec![0; 6],
+            ..FsConfig::default()
+        };
+        // Pre-occupy slot 0 with node 1; node 3 mounts before node 2 and
+        // should pick slot 2 (primary on d3 = n3), not slot 1 (primary on d2 = n2)!
+        fs.slots[0] = 1;
+        c.add_fs(fs).unwrap();
+
+        let s3 = c.assign_slot("fs0", 3).unwrap();
+        assert_eq!(
+            s3, 2,
+            "n3 must prefer slot 2 whose primary journal is on d3"
+        );
+        let s2 = c.assign_slot("fs0", 2).unwrap();
+        assert_eq!(
+            s2, 1,
+            "n2 must prefer slot 1 whose primary journal is on d2"
+        );
+
+        // Failing node 3 marks d3 down with reason NodeFail (eligible for auto_nsd_start).
+        assert!(c.params.auto_nsd_start);
+        c.mark_down(3);
+        let d3 = c.nsd("d3").unwrap();
+        assert_eq!(d3.state, NsdState::Down);
+        assert_eq!(d3.down_reason, NsdDownReason::NodeFail);
     }
 }

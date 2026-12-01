@@ -1517,6 +1517,11 @@ impl<L: LockBackend> Ctx<'_, L> {
         self.alloc_ptr(Use::Meta, n)
     }
 
+    pub fn alloc_log_ptr(&mut self) -> Result<BlockPtr, FsError> {
+        let n = self.geo.log_copies.max(1);
+        self.alloc_ptr(Use::Meta, n)
+    }
+
     pub fn data_copies(&self, d: &tess_format::inode::DiskInode) -> u8 {
         let n = if d.repl_data == 0 {
             self.geo.repl_data
