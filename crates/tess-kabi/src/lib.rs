@@ -963,17 +963,35 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
             xid,
             fs_id,
             op,
-        } => match op.to_vec() {
-            Ok(b) => {
-                r.kind = TESS_ACT_DIROP;
-                r.from = from;
-                r.xid = xid;
-                r.fs_id = fs_id;
-                n.held = b;
-                data = true;
+            req_node,
+            req_inc,
+            req_seq,
+            req_retry,
+        } => {
+            let encoded = op.to_vec().and_then(|mut b| {
+                if req_seq != 0 && req_node != 0 {
+                    let ext =
+                        tess_proto::catalog::dirop_req_value(req_node, req_inc, req_seq, req_retry);
+                    tess_proto::catalog::push_ext(
+                        &mut b,
+                        tess_proto::catalog::EXT_DIROP_REQ,
+                        &ext,
+                    )?;
+                }
+                Ok(b)
+            });
+            match encoded {
+                Ok(b) => {
+                    r.kind = TESS_ACT_DIROP;
+                    r.from = from;
+                    r.xid = xid;
+                    r.fs_id = fs_id;
+                    n.held = b;
+                    data = true;
+                }
+                Err(_) => n.svc.dir_reply_err(from, xid, TessErr::NoMem),
             }
-            Err(_) => n.svc.dir_reply_err(from, xid, TessErr::NoMem),
-        },
+        }
         Out::Report {
             from,
             xid,

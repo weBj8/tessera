@@ -8078,3 +8078,104 @@ fn move_intent_crash_recovery_reclaims_unswitched_blocks() {
     assert_eq!(read_file(&mut fs, &mut d, f), payload);
     drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
 }
+
+/// D6: Retrying a forwarded `O_EXCL` create or `unlink` after the metanode
+/// commits and crashes before replying must hit the slot's durable `DirDedup`
+/// table and return the recorded success instead of `EEXIST` / `ENOENT`.
+#[test]
+fn dirop_dedup_recovers_after_metanode_crash_for_create_and_unlink() {
+    use tess_format::systab::DirDedupEntry;
+    let mut d = Disks::new(&[64 * MB, 64 * MB]);
+    let id = d.mkfs_meta(2, &[], 0, 1, 1);
+
+    // Metanode (slot 0) executes O_EXCL create for requester (node 2, inc 1, seq 1),
+    // records the outcome in slot 0's DirDedup block, commits, and crashes before reply.
+    let created_ino = {
+        let mut fs0 = d.mount(id, 0);
+        let ino = create(&mut fs0, &mut d, ROOT, "excl", mode::S_IFREG | 0o644).unwrap();
+        drive(&mut fs0, &mut d, |x| {
+            x.dirop_record(DirDedupEntry {
+                req_node: 2,
+                req_inc: 1,
+                req_seq: 1,
+                dir: ROOT,
+                err: 0,
+                flags: 0,
+                ino,
+                other_ino: 0,
+            })
+        })
+        .unwrap();
+        sync(&mut fs0, &mut d);
+        drop(fs0); // crash before replying
+        ino
+    };
+
+    let md = |d: &Disks| -> Vec<MountDisk> {
+        d.labels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| MountDisk {
+                index: i as u32 + 1,
+                nsd_id: l.nsd_id,
+                data_start: l.data_start,
+            })
+            .collect()
+    };
+    // Recovery replays slot 0's journal.
+    {
+        let mut rec = Fs::recovery(id, 0, md(&d), 4 * 1024 * 1024);
+        drive(&mut rec, &mut d, |x| x.mount(now())).unwrap();
+    }
+
+    // New executor (slot 1) receives the retry of (node 2, inc 1, seq 1) with
+    // scan_all_slots = true: hits the recorded outcome instead of failing EEXIST.
+    let mut fs1 = d.mount(id, 1);
+    let hit = drive(&mut fs1, &mut d, |x| x.dirop_lookup(2, 1, 1, true))
+        .unwrap()
+        .expect("create retry must hit persisted DirDedup entry");
+    assert_eq!(hit.err, 0);
+    assert_eq!(hit.ino, created_ino);
+    assert_eq!(hit.dir, ROOT);
+
+    // Now slot 1 executes unlink for (node 2, inc 1, seq 2), records it, commits, and crashes.
+    drive(&mut fs1, &mut d, |x| x.unlink(ROOT, b"excl", false, now())).unwrap();
+    drive(&mut fs1, &mut d, |x| {
+        x.dirop_record(DirDedupEntry {
+            req_node: 2,
+            req_inc: 1,
+            req_seq: 2,
+            dir: ROOT,
+            err: 0,
+            flags: 0,
+            ino: created_ino,
+            other_ino: 0,
+        })
+    })
+    .unwrap();
+    sync(&mut fs1, &mut d);
+    drop(fs1);
+
+    // Recovery replays slot 1's journal; slot 0 receives retry of unlink (2, 1, 2).
+    {
+        let mut rec = Fs::recovery(id, 1, md(&d), 4 * 1024 * 1024);
+        drive(&mut rec, &mut d, |x| x.mount(now())).unwrap();
+    }
+    let mut fs0 = d.mount(id, 0);
+    let hit2 = drive(&mut fs0, &mut d, |x| x.dirop_lookup(2, 1, 2, true))
+        .unwrap()
+        .expect("unlink retry must hit persisted DirDedup entry");
+    assert_eq!(hit2.err, 0);
+    assert_eq!(hit2.ino, created_ino);
+    // File was deleted once (lookup returns None, free orphan cleanly).
+    assert!(
+        drive(&mut fs0, &mut d, |x| x.lookup(ROOT, b"excl"))
+            .unwrap()
+            .is_none()
+    );
+    drive(&mut fs0, &mut d, |x| x.free_inode(created_ino)).unwrap();
+    sync(&mut fs0, &mut d);
+    let rep = drive(&mut fs0, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
+    drive(&mut fs0, &mut d, |x| x.unmount(now())).unwrap();
+}

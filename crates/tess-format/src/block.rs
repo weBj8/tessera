@@ -63,6 +63,7 @@ pub enum BlockType {
     InoAlloc = 15,
     Mul = 16,
     Orphan = 17,
+    DirDedup = 18,
 }
 
 impl BlockType {
@@ -86,6 +87,7 @@ impl BlockType {
             15 => InoAlloc,
             16 => Mul,
             17 => Orphan,
+            18 => DirDedup,
             _ => return Err(FormatError::BadEnum),
         })
     }
@@ -110,6 +112,7 @@ impl BlockType {
             Self::InoAlloc => *b"IA",
             Self::Mul => *b"MU",
             Self::Orphan => *b"OR",
+            Self::DirDedup => *b"DD",
         };
         u32::from_le_bytes([b'T', b'E', tag[0], tag[1]])
     }

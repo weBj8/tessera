@@ -824,6 +824,14 @@ struct tess_dirop {
   uint32_t name_len;
   uint32_t name2_len;
   uint32_t target_len;
+  /**
+   * Exactly-once request identity (`EXT_DIROP_REQ`, §9.8): `(req_node, req_inc, req_seq)`
+   * plus `req_retry` (`1` on retry after transient failure or metanode failover).
+   */
+  uint32_t req_node;
+  uint32_t req_inc;
+  uint64_t req_seq;
+  uint8_t req_retry;
   uint8_t name[TESS_DIR_NAME_BUF];
   uint8_t name2[TESS_DIR_NAME_BUF];
   uint8_t target[TESS_DIR_TARGET_MAX];
@@ -960,6 +968,20 @@ struct tess_migrate {
    */
   uint8_t slot;
   uint8_t how;
+};
+
+/**
+ * Recorded outcome of an exactly-once forwarded `DirOp` (§9.8).
+ */
+struct tess_dirop_dedup {
+  uint32_t req_node;
+  uint32_t req_inc;
+  uint64_t req_seq;
+  uint64_t dir;
+  uint32_t err;
+  uint32_t flags;
+  uint64_t ino;
+  uint64_t other_ino;
 };
 
 /**
@@ -1433,6 +1455,15 @@ bool tess_node_pop_action(struct tess_node *n, struct tess_action *out);
  * from the module's allocator).
  */
 uint8_t *tess_node_take_held(struct tess_node *n, size_t *cap);
+
+/**
+ * Current `(node_id, incarnation)` of `n` (0, 0 before join), for tagging
+ * forwarded `DirOp` requests (§9.8).
+ *
+ * # Safety
+ * `n` must be live; `node_id` and `inc` writable if non-null.
+ */
+void tess_node_local_id(const struct tess_node *n, uint32_t *node_id, uint32_t *inc);
 
 /**
  * Ship `op` of file system `fs_id` to `server`, the directory's metanode.
@@ -2441,6 +2472,31 @@ int32_t tess_fs_move_switch(struct tess_fs *f,
                             uint32_t arg,
                             const struct tess_migrate *moved,
                             uint32_t n);
+
+/**
+ * Record a forwarded mutating `DirOp` outcome in this slot's durable
+ * idempotency ring (§9.8).
+ *
+ * # Safety
+ * `f` must be live with exclusive `meta_rwsem`; `ent` readable.
+ */
+int32_t tess_fs_dirop_record(struct tess_fs *f, const struct tess_dirop_dedup *ent);
+
+/**
+ * Look up `(req_node, req_inc, req_seq)` in this slot's (and, when
+ * `scan_all != 0`, every slot's) durable `DirOp` idempotency ring (§9.8).
+ * Returns `1` and fills `out` on hit, `0` on miss, or `< 0` (`TESS_NEED` /
+ * error).
+ *
+ * # Safety
+ * `f` must be live with exclusive `meta_rwsem`; `out` writable.
+ */
+int32_t tess_fs_dirop_lookup(struct tess_fs *f,
+                             uint32_t req_node,
+                             uint32_t req_inc,
+                             uint64_t req_seq,
+                             uint8_t scan_all,
+                             struct tess_dirop_dedup *out);
 
 /**
  * Abort a relocation batch whose copy failed before [`tess_fs_move_switch`]:

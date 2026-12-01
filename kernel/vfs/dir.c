@@ -503,14 +503,77 @@ struct tess_dirop *tess_dirop_new(struct inode *dir, u32 op,
 	return o;
 }
 
+static bool dir_is_mutating(u32 op)
+{
+	switch (op) {
+	case TESS_DIROP_CREATE:
+	case TESS_DIROP_SYMLINK:
+	case TESS_DIROP_LINK:
+	case TESS_DIROP_UNLINK:
+	case TESS_DIROP_RMDIR:
+	case TESS_DIROP_RENAME:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* Hydrate a `tess_dir_reply` from a durable `DirDedup` hit (§9.8). */
+static void dir_hydrate_dedup(struct tess_sb *s,
+			      const struct tess_dirop_dedup *hit,
+			      struct tess_dir_reply *r)
+{
+	memset(r, 0, sizeof(*r));
+	r->err = -(int)hit->err;
+	r->flags = hit->flags;
+	if (r->err)
+		return;
+	if (hit->ino) {
+		if (!tess_meta_begin(s, TESS_MODE_RO)) {
+			if (TESS_RUN(s, tess_fs_getattr(s->fs, hit->ino,
+							&r->attr)))
+				r->attr.ino = hit->ino;
+			tess_meta_end(s);
+		} else {
+			r->attr.ino = hit->ino;
+		}
+	}
+	if (hit->dir && !tess_meta_begin(s, TESS_MODE_RO)) {
+		TESS_RUN(s, tess_fs_getattr(s->fs, hit->dir, &r->dir));
+		tess_meta_end(s);
+	}
+	if (hit->other_ino && !tess_meta_begin(s, TESS_MODE_RO)) {
+		if (TESS_RUN(s, tess_fs_getattr(s->fs, hit->other_ino,
+						&r->other)))
+			r->other.ino = hit->other_ino;
+		tess_meta_end(s);
+	}
+}
+
+static int dir_dedup_check(struct tess_sb *s, const struct tess_dirop *op,
+			   u8 scan_all, struct tess_dirop_dedup *hit)
+{
+	int found = 0;
+
+	if (!dir_is_mutating(op->op) || !op->req_seq || !op->req_node)
+		return 0;
+	if (tess_meta_begin(s, TESS_MODE_RO))
+		return 0;
+	found = TESS_RUN(s, tess_fs_dirop_lookup(s->fs, op->req_node,
+						 op->req_inc, op->req_seq,
+						 scan_all, hit));
+	tess_meta_end(s);
+	return found == 1 ? 1 : 0;
+}
+
 /*
  * Run `op` on `node`, the metanode of op->dir: 1 with the answer in `r`
  * (r->err the operation's), 0 to run it here instead, or an error. A node
  * that is not the metanode any more, or cannot be reached, sends the
  * operation back to the token server; after TESS_DIR_TRIES it runs here,
- * taking the token. An operation sent to a node that failed before
- * answering may have been done there: run again, it meets its own effect
- * (EEXIST, ENOENT), as an NFS request retried.
+ * taking the token. Mutating operations carry `(req_node, req_inc, req_seq)`
+ * so retries after a metanode crash between commit and reply execute
+ * exactly once (§9.8).
  */
 int tess_dir_ship(struct tess_sb *s, u32 node, struct tess_dirop *op,
 		  struct tess_dir_reply *r)
@@ -518,7 +581,16 @@ int tess_dir_ship(struct tess_sb *s, u32 node, struct tess_dirop *op,
 	u32 mode = op->op == TESS_DIROP_LOOKUP ? TESS_MODE_RO : TESS_MODE_XW;
 	int i, err;
 
+	if (dir_is_mutating(op->op) && !op->req_seq) {
+		tess_ctl_lock();
+		tess_node_local_id(tm.node, &op->req_node, &op->req_inc);
+		tess_ctl_unlock();
+		if (op->req_node)
+			op->req_seq = (u64)atomic64_inc_return(&s->dir_req_seq);
+	}
 	for (i = 0; node && i < TESS_DIR_TRIES; i++) {
+		if (i > 0)
+			op->req_retry = 1;
 		err = tess_dir_call(node, s->fs_id, op, r);
 		if (!err && !(r->flags & TESS_DIRR_NOT_METANODE)) {
 			dir_answered(s, op, node, r);
@@ -530,6 +602,16 @@ int tess_dir_ship(struct tess_sb *s, u32 node, struct tess_dirop *op,
 		if (err)
 			msleep(TESS_DIR_RETRY_MS);
 		node = dir_route(s, op->dir, mode);
+	}
+	/* If we retried after a metanode failure and fell back to local
+	 * execution, check whether the crashed metanode already committed it. */
+	if (i > 0 && op->req_seq && op->req_node) {
+		struct tess_dirop_dedup hit;
+
+		if (dir_dedup_check(s, op, 1, &hit)) {
+			dir_hydrate_dedup(s, &hit, r);
+			return 1;
+		}
 	}
 	return 0;
 }
@@ -1067,7 +1149,41 @@ static void serve(struct tess_sb *s, u32 from, const struct tess_dirop *op,
 		idle = m && time_after(jiffies, m->local + TESS_DIR_BUSY) &&
 		       !others_busy(m, from);
 	mutex_unlock(&s->dirs->lock);
+	{
+		struct tess_dirop_dedup hit;
+
+		if (dir_dedup_check(s, op, op->req_retry, &hit)) {
+			dir_hydrate_dedup(s, &hit, r);
+			if (idle) {
+				r->flags |= TESS_DIRR_IDLE;
+				if (op->op != TESS_DIROP_LOOKUP &&
+				    held == TESS_MODE_RO)
+					r->flags |= TESS_DIRR_RO_IDLE;
+			}
+			return;
+		}
+	}
 	r->err = serve_op(s, from, op, r);
+	if (dir_is_mutating(op->op) && op->req_seq && op->req_node &&
+	    !(r->flags & TESS_DIRR_NOT_METANODE)) {
+		struct tess_dirop_dedup ent = {
+			.req_node = op->req_node,
+			.req_inc = op->req_inc,
+			.req_seq = op->req_seq,
+			.dir = op->dir,
+			.err = r->err < 0 ? (u32)(-r->err) : 0,
+			.flags = r->flags & (TESS_DIRR_CREATED |
+					     TESS_DIRR_OTHER |
+					     TESS_DIRR_FREED),
+			.ino = r->attr.ino,
+			.other_ino = r->other.ino,
+		};
+
+		if (!tess_meta_begin(s, TESS_MODE_XW)) {
+			TESS_RUN(s, tess_fs_dirop_record(s->fs, &ent));
+			tess_meta_end(s);
+		}
+	}
 	if (idle) {
 		r->flags |= TESS_DIRR_IDLE;
 		if (op->op != TESS_DIROP_LOOKUP && held == TESS_MODE_RO)

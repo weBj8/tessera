@@ -58,6 +58,11 @@ pub const EXT_PART_MASK: u16 = 4;
 /// carries the manager's granted budget. Non-critical: older peers ignore it.
 pub const EXT_DIRTY_BUDGET: u16 = 5;
 
+/// Exactly-once request identity for forwarded `DirOp` (§9.8): 17 bytes
+/// (`req_node: u32`, `req_inc: u32`, `req_seq: u64`, `retry: u8`, LE).
+/// Non-critical: older metanodes ignore it.
+pub const EXT_DIROP_REQ: u16 = 6;
+
 /// Extension types this build understands.
 pub const KNOWN_EXTS: &[u16] = &[
     EXT_FS_ID,
@@ -65,6 +70,7 @@ pub const KNOWN_EXTS: &[u16] = &[
     EXT_ALLOC_HELD,
     EXT_PART_MASK,
     EXT_DIRTY_BUDGET,
+    EXT_DIROP_REQ,
 ];
 
 /// The `fs_id` carried by [`EXT_FS_ID`], if present and well-formed.
@@ -184,6 +190,30 @@ pub fn ext_dirty_budget(exts: &[Ext<'_>]) -> Option<u64> {
 /// Encode `blocks` as the 8-byte value of [`EXT_DIRTY_BUDGET`].
 pub fn dirty_budget_value(blocks: u64) -> [u8; 8] {
     blocks.to_le_bytes()
+}
+
+/// `(req_node, req_inc, req_seq, retry)` carried by [`EXT_DIROP_REQ`], if present.
+pub fn ext_dirop_req(exts: &[Ext<'_>]) -> Option<(u32, u32, u64, u8)> {
+    let e = exts.iter().find(|e| e.ty == EXT_DIROP_REQ)?;
+    if e.value.len() != 17 {
+        return None;
+    }
+    let node = u32::from_le_bytes(e.value.get(0..4)?.try_into().ok()?);
+    let inc = u32::from_le_bytes(e.value.get(4..8)?.try_into().ok()?);
+    let seq = u64::from_le_bytes(e.value.get(8..16)?.try_into().ok()?);
+    let retry = *e.value.get(16)?;
+    Some((node, inc, seq, retry))
+}
+
+/// Encode `(req_node, req_inc, req_seq, retry)` as the 17-byte value of [`EXT_DIROP_REQ`].
+pub fn dirop_req_value(req_node: u32, req_inc: u32, req_seq: u64, retry: u8) -> [u8; 17] {
+    let n = req_node.to_le_bytes();
+    let i = req_inc.to_le_bytes();
+    let s = req_seq.to_le_bytes();
+    [
+        n[0], n[1], n[2], n[3], i[0], i[1], i[2], i[3], s[0], s[1], s[2], s[3], s[4], s[5], s[6],
+        s[7], retry,
+    ]
 }
 
 /// Decode an `AllocReport` payload (`AllocReport` followed by optional

@@ -39,6 +39,12 @@ pub struct tess_dirop {
     pub name_len: u32,
     pub name2_len: u32,
     pub target_len: u32,
+    /// Exactly-once request identity (`EXT_DIROP_REQ`, §9.8): `(req_node, req_inc, req_seq)`
+    /// plus `req_retry` (`1` on retry after transient failure or metanode failover).
+    pub req_node: u32,
+    pub req_inc: u32,
+    pub req_seq: u64,
+    pub req_retry: u8,
     pub name: [u8; TESS_DIR_NAME_BUF],
     pub name2: [u8; TESS_DIR_NAME_BUF],
     pub target: [u8; TESS_DIR_TARGET_MAX],
@@ -202,6 +208,25 @@ fn fill(dst: &mut [u8], src: &[u8]) -> Option<u32> {
     u32::try_from(src.len()).ok()
 }
 
+/// Current `(node_id, incarnation)` of `n` (0, 0 before join), for tagging
+/// forwarded `DirOp` requests (§9.8).
+///
+/// # Safety
+/// `n` must be live; `node_id` and `inc` writable if non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_local_id(n: *const tess_node, node_id: *mut u32, inc: *mut u32) {
+    // SAFETY: caller contract.
+    let (id, incarnation) = unsafe { n.as_ref() }.map_or((0, 0), |n| n.svc.node().local_identity());
+    if !node_id.is_null() {
+        // SAFETY: caller contract.
+        unsafe { node_id.write(id) };
+    }
+    if !inc.is_null() {
+        // SAFETY: caller contract.
+        unsafe { inc.write(incarnation) };
+    }
+}
+
 /// Ship `op` of file system `fs_id` to `server`, the directory's metanode.
 /// Completes with `TESS_ACT_NSD_DONE` for `cookie`, `data[..len]` the
 /// encoded reply ([`tess_dir_reply_decode`]).
@@ -251,7 +276,16 @@ pub unsafe extern "C" fn tess_node_dir_call(
     if d.check().is_err() {
         return TESS_EINVAL;
     }
-    n.svc.dir_call(cookie, server, fs, d);
+    n.svc.dir_call_idemp(
+        cookie,
+        server,
+        fs,
+        d,
+        o.req_node,
+        o.req_inc,
+        o.req_seq,
+        o.req_retry,
+    );
     0
 }
 
@@ -374,9 +408,15 @@ pub unsafe extern "C" fn tess_dirop_decode(
         return TESS_EINVAL;
     }
     // SAFETY: caller contract.
-    let Ok(d) = DirOp::from_slice(unsafe { slice(data, len) }) else {
+    let raw = unsafe { slice(data, len) };
+    let mut dec = Dec::new(raw);
+    let Ok(d) = DirOp::decode(&mut dec) else {
         return crate::TESS_EIO;
     };
+    let req_id = tess_proto::catalog::parse_exts(dec.rest())
+        .ok()
+        .and_then(|exts| tess_proto::catalog::ext_dirop_req(&exts))
+        .unwrap_or((0, 0, 0, 0));
     // SAFETY: caller contract (`out` is large: filled in place).
     let o = unsafe { &mut *out };
     o.op = u32::from(d.op);
@@ -389,6 +429,10 @@ pub unsafe extern "C" fn tess_dirop_decode(
     o.gid = d.gid;
     o.rdev = d.rdev;
     o.now = cts(d.now);
+    o.req_node = req_id.0;
+    o.req_inc = req_id.1;
+    o.req_seq = req_id.2;
+    o.req_retry = req_id.3;
     let (Some(a), Some(b), Some(c)) = (
         fill(&mut o.name, &d.name.0),
         fill(&mut o.name2, &d.name2.0),

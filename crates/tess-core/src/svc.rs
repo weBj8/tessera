@@ -137,6 +137,10 @@ pub enum Out {
         xid: u64,
         fs_id: [u8; 16],
         op: Box<DirOp>,
+        req_node: u32,
+        req_inc: u32,
+        req_seq: u64,
+        req_retry: u8,
     },
     /// Execute an NSD request on served disk `nsd` (index into the list
     /// of [`Services::set_nsds`]); answer with [`Services::serve_reply`].
@@ -1338,11 +1342,41 @@ impl Services {
     /// the directory's metanode (§9.8). Finishes with [`Out::NsdDone`] for
     /// `cookie`, `data` the encoded [`DirOpReply`].
     pub fn dir_call(&mut self, cookie: u64, server: NodeId, fs_id: [u8; 16], op: DirOp) {
+        self.dir_call_idemp(cookie, server, fs_id, op, 0, 0, 0, 0);
+    }
+
+    /// [`Self::dir_call`] carrying an exactly-once request identity in
+    /// [`catalog::EXT_DIROP_REQ`] (§9.8).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dir_call_idemp(
+        &mut self,
+        cookie: u64,
+        server: NodeId,
+        fs_id: [u8; 16],
+        op: DirOp,
+        req_node: u32,
+        req_inc: u32,
+        req_seq: u64,
+        req_retry: u8,
+    ) {
         let p = Pending::Nsd {
             cookie,
             op: Op::DirOp,
         };
-        if let Err(e) = self.call(server, &Body::DirOp(Box::new(op)), Some(&fs_id), &[], p) {
+        let res = if req_seq != 0 && req_node != 0 {
+            let ext = catalog::dirop_req_value(req_node, req_inc, req_seq, req_retry);
+            self.call_exts(
+                server,
+                &Body::DirOp(Box::new(op)),
+                Some(&fs_id),
+                &[(catalog::EXT_DIROP_REQ, &ext)],
+                &[],
+                p,
+            )
+        } else {
+            self.call(server, &Body::DirOp(Box::new(op)), Some(&fs_id), &[], p)
+        };
+        if let Err(e) = res {
             self.out.push_back(Out::NsdDone {
                 cookie,
                 status: e,
@@ -1540,9 +1574,10 @@ impl Services {
                 catalog::ext_repliers(&exts),
                 catalog::ext_part_mask(&exts),
                 catalog::ext_dirty_budget(&exts).unwrap_or(0),
+                catalog::ext_dirop_req(&exts).unwrap_or((0, 0, 0, 0)),
             ))
         });
-        let Ok((body, fs_id, repliers, part_mask, dirty_want)) = decoded else {
+        let Ok((body, fs_id, repliers, part_mask, dirty_want, dirop_req)) = decoded else {
             self.reply_err(&r, TessErr::Proto);
             return;
         };
@@ -1762,6 +1797,10 @@ impl Services {
                 xid: r.xid,
                 fs_id,
                 op,
+                req_node: dirop_req.0,
+                req_inc: dirop_req.1,
+                req_seq: dirop_req.2,
+                req_retry: dirop_req.3,
             }),
             (Body::NsdRead(m), _) => {
                 self.serve(&r, ServeOp::Read, m.nsd_id, m.sector, m.nsect, Vec::new())

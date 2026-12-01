@@ -3195,6 +3195,100 @@ pub unsafe extern "C" fn tess_fs_move_switch(
     result(f.fs().and_then(|x| x.move_switch(ino, sel, &v)), |_| ())
 }
 
+/// Recorded outcome of an exactly-once forwarded `DirOp` (§9.8).
+#[repr(C)]
+#[allow(non_camel_case_types)]
+pub struct tess_dirop_dedup {
+    pub req_node: u32,
+    pub req_inc: u32,
+    pub req_seq: u64,
+    pub dir: u64,
+    pub err: u32,
+    pub flags: u32,
+    pub ino: u64,
+    pub other_ino: u64,
+}
+
+/// Record a forwarded mutating `DirOp` outcome in this slot's durable
+/// idempotency ring (§9.8).
+///
+/// # Safety
+/// `f` must be live with exclusive `meta_rwsem`; `ent` readable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_dirop_record(
+    f: *mut tess_fs,
+    ent: *const tess_dirop_dedup,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    if ent.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract.
+    let e = unsafe { &*ent };
+    let entry = tess_format::systab::DirDedupEntry {
+        req_node: e.req_node,
+        req_inc: e.req_inc,
+        req_seq: e.req_seq,
+        dir: e.dir,
+        err: e.err,
+        flags: e.flags,
+        ino: e.ino,
+        other_ino: e.other_ino,
+    };
+    result(f.fs().and_then(|x| x.dirop_record(entry)), |_| ())
+}
+
+/// Look up `(req_node, req_inc, req_seq)` in this slot's (and, when
+/// `scan_all != 0`, every slot's) durable `DirOp` idempotency ring (§9.8).
+/// Returns `1` and fills `out` on hit, `0` on miss, or `< 0` (`TESS_NEED` /
+/// error).
+///
+/// # Safety
+/// `f` must be live with exclusive `meta_rwsem`; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_dirop_lookup(
+    f: *mut tess_fs,
+    req_node: u32,
+    req_inc: u32,
+    req_seq: u64,
+    scan_all: u8,
+    out: *mut tess_dirop_dedup,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    if out.is_null() {
+        return TESS_EINVAL;
+    }
+    match f
+        .fs()
+        .and_then(|x| x.dirop_lookup(req_node, req_inc, req_seq, scan_all != 0))
+    {
+        Ok(Some(e)) => {
+            // SAFETY: caller contract.
+            unsafe {
+                out.write(tess_dirop_dedup {
+                    req_node: e.req_node,
+                    req_inc: e.req_inc,
+                    req_seq: e.req_seq,
+                    dir: e.dir,
+                    err: e.err,
+                    flags: e.flags,
+                    ino: e.ino,
+                    other_ino: e.other_ino,
+                });
+            }
+            1
+        }
+        Ok(None) => 0,
+        Err(e) => errno(e),
+    }
+}
+
 /// Abort a relocation batch whose copy failed before [`tess_fs_move_switch`]:
 /// frees unreferenced newly allocated copies and clears their move intents (§7.9).
 ///

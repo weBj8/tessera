@@ -10,12 +10,17 @@
 //! low 32) make an entry current while its `rgen` is at least the disk's
 //! completed generation; a completed repair retires every older entry.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
 use tess_format::addr::BlockPtr;
 use tess_format::block::BlockType;
-use tess_format::systab::{MissedEntry, decode_table, encode_table, records_per_block};
+use tess_format::systab::{
+    DirDedupEntry, MissedEntry, decode_table, encode_table, records_per_block,
+};
+
+/// Maximum entries kept in each log slot's forwarded `DirOp` idempotency ring (§9.8).
+pub const DIR_DEDUP_CAP: usize = 256;
 
 use super::bmap::Create;
 use super::cache::Loc;
@@ -51,6 +56,14 @@ pub struct MissState {
     /// Maintenance steps (scrub, repair, move_meta_off, copy changes) that
     /// acquired the global barrier in XW (§9.6, §12.8, §18.2).
     pub barrier_xw_ops: u64,
+    /// This slot's forwarded `DirOp` idempotency ring (§9.8).
+    pub dedup_ring: VecDeque<DirDedupEntry>,
+    /// O(1) lookup index for `dedup_ring` by `(req_node, req_inc, req_seq)`.
+    pub dedup_index: BTreeMap<(u32, u32, u64), DirDedupEntry>,
+    /// Cached block pointer for this slot's `DirDedup` block (`log + MISSED_BLOCKS`).
+    pub dedup_block: Option<(BlockPtr, tess_format::block::Expect)>,
+    /// Whether `dedup_ring` was loaded from disk on this mount.
+    pub dedup_loaded: bool,
 }
 
 /// Started and completed repair generations of a disk.
@@ -509,6 +522,166 @@ impl<L: crate::sync::LockBackend> Fs<L> {
             self.miss.repair_region = None;
         }
         Ok(())
+    }
+
+    /// Record the outcome of a forwarded mutating `DirOp` in this slot's
+    /// fixed-size idempotency ring (`BlockType::DirDedup` at `log + MISSED_BLOCKS`
+    /// of `JOURNAL_BASE + slot`, §9.8). Dirties the slot's dedup block in the
+    /// cache so it commits atomically in the same journal commit group as the
+    /// directory mutation.
+    pub fn dirop_record(&mut self, entry: DirDedupEntry) -> Result<(), FsError> {
+        self.ready()?;
+        if entry.req_node == 0 || entry.req_seq == 0 {
+            return Ok(());
+        }
+        let slot = self.slot;
+        let log_bytes = self.jnl.as_ref().map(|j| j.bytes());
+        let cached_block = self.miss.dedup_block;
+        let loaded = self.miss.dedup_loaded;
+        let ring = self.miss.dedup_ring.clone();
+        let index = self.miss.dedup_index.clone();
+
+        let (blk, exp, new_ring, new_index) = self.run(|c| {
+            let bs = c.geo.block_size() as u64;
+            let log = match log_bytes {
+                Some(n) => n / bs,
+                None => Fs::slot_entry(c, slot)?.size / bs,
+            };
+            let jino = sysino::JOURNAL_BASE + u64::from(slot);
+            let lb = log + MISSED_BLOCKS;
+            let (p, exp, existed) = if let Some((p, exp)) = cached_block {
+                (p, exp, true)
+            } else {
+                let d = c.inode(jino)?;
+                if let Some(m) = c.bmap(jino, lb, Create::No)? {
+                    let exp = c.expect(BlockType::DirDedup, jino, d.generation, lb);
+                    (m.ptr, exp, true)
+                } else {
+                    let m = c.bmap(jino, lb, Create::Meta)?.ok_or(FsError::Corrupt)?;
+                    let mut d2 = c.inode(jino)?;
+                    let need_size = (lb + 1) * bs;
+                    if d2.size < need_size {
+                        d2.size = need_size;
+                        c.put_inode(jino, &d2)?;
+                    }
+                    let exp = c.expect(BlockType::DirDedup, jino, d2.generation, lb);
+                    c.new_block(&m.ptr, &exp, 0, |pl| {
+                        encode_table::<DirDedupEntry>(pl, core::iter::empty())?;
+                        Ok(())
+                    })?;
+                    (m.ptr, exp, false)
+                }
+            };
+            let mut r = ring.clone();
+            let mut idx = index.clone();
+            if existed && !loaded {
+                r.clear();
+                idx.clear();
+                decode_table::<DirDedupEntry>(c.block(&p, &exp)?, &mut |_, e| {
+                    idx.insert((e.req_node, e.req_inc, e.req_seq), e);
+                    r.push_back(e);
+                    Ok(())
+                })?;
+            }
+            let key = (entry.req_node, entry.req_inc, entry.req_seq);
+            if idx.insert(key, entry).is_some()
+                && let Some(pos) = r
+                    .iter()
+                    .position(|e| (e.req_node, e.req_inc, e.req_seq) == key)
+            {
+                r.remove(pos);
+            }
+            r.push_back(entry);
+            while r.len() > DIR_DEDUP_CAP {
+                if let Some(old) = r.pop_front() {
+                    idx.remove(&(old.req_node, old.req_inc, old.req_seq));
+                }
+            }
+            c.block_mut(&p, &exp, |pl| {
+                encode_table(pl, r.iter())?;
+                Ok(())
+            })?;
+            Ok((p, exp, r, idx))
+        })?;
+        self.miss.dedup_block = Some((blk, exp));
+        self.miss.dedup_loaded = true;
+        self.miss.dedup_ring = new_ring;
+        self.miss.dedup_index = new_index;
+        Ok(())
+    }
+
+    /// Look up `(req_node, req_inc, req_seq)` in this node's idempotency ring
+    /// and, when `scan_all_slots` is true (on a retry after transient error or
+    /// metanode failover), across every log slot's persisted `DirDedup` block
+    /// (§9.8). Returns `Some(entry)` if the operation already committed.
+    pub fn dirop_lookup(
+        &mut self,
+        req_node: u32,
+        req_inc: u32,
+        req_seq: u64,
+        scan_all_slots: bool,
+    ) -> Result<Option<DirDedupEntry>, FsError> {
+        self.ready()?;
+        if req_node == 0 || req_seq == 0 {
+            return Ok(None);
+        }
+        let key = (req_node, req_inc, req_seq);
+        if let Some(&e) = self.miss.dedup_index.get(&key) {
+            return Ok(Some(e));
+        }
+        if !scan_all_slots {
+            return Ok(None);
+        }
+        let n_slots = self.geometry().ok_or(FsError::Stale)?.log_slots as u16;
+        let my_slot = self.slot;
+        let locking = self.locks.is_enabled();
+        self.locks.set_enabled(false);
+        let res = self.run(|c| {
+            let bs = c.geo.block_size() as u64;
+            let mut found = None;
+            let mut foreign_locs = Vec::new();
+            for s in 0..n_slots {
+                let jino = sysino::JOURNAL_BASE + u64::from(s);
+                let d = match c.inode(jino) {
+                    Ok(d) => d,
+                    Err(e @ (FsError::Need | FsError::NeedTok)) => return Err(e),
+                    Err(_) => continue,
+                };
+                let log = Fs::slot_entry(c, s)?.size / bs;
+                let lb = log + MISSED_BLOCKS;
+                if d.size < (lb + 1) * bs {
+                    continue;
+                }
+                let Some(m) = c.bmap(jino, lb, Create::No)? else {
+                    continue;
+                };
+                let exp = c.expect(BlockType::DirDedup, jino, d.generation, lb);
+                let pl = c.block(&m.ptr, &exp)?;
+                let mut hit = None;
+                decode_table::<DirDedupEntry>(pl, &mut |_, e| {
+                    if (e.req_node, e.req_inc, e.req_seq) == key {
+                        hit = Some(e);
+                    }
+                    Ok(())
+                })?;
+                if s != my_slot
+                    && let Ok(loc) = c.loc(m.ptr.addr[0])
+                {
+                    foreign_locs.push(loc);
+                }
+                if hit.is_some() {
+                    found = hit;
+                    break;
+                }
+            }
+            Ok((found, foreign_locs))
+        });
+        self.locks.set_enabled(locking);
+        let (found, foreign_locs) = res?;
+        for loc in foreign_locs {
+            self.cache.forget(loc);
+        }
+        Ok(found)
     }
 }
 

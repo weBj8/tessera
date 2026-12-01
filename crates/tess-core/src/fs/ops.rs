@@ -278,7 +278,7 @@ pub struct Fs<L: LockBackend = CellLock> {
     /// sharded `Tx::commit_concurrent` applies, exclusive for atomic journal
     /// dirty-unit snapshots (`sync_begin`) and wide (>7 bucket) commits.
     pub(super) tx_commit_sem: alloc::boxed::Box<L::RwLock<()>>,
-    jnl: Option<Journal>,
+    pub(super) jnl: Option<Journal>,
     /// Lazy commits (§8.6): [`Fs::set_lazy_home`].
     lazy_home: bool,
     /// Operations never commit themselves: [`Fs::set_defer_commit`].
@@ -357,7 +357,7 @@ pub struct Fs<L: LockBackend = CellLock> {
     /// Shut down (`FS_IOC_SHUTDOWN`): everything fails.
     shut: bool,
     /// Boxed: keeps `Fs` well below the 2048-byte kernel stack frame limit.
-    locks: alloc::boxed::Box<super::Locks<L>>,
+    pub(super) locks: alloc::boxed::Box<super::Locks<L>>,
     /// Recovery handle (§8.4): replay another node's log slot, nothing
     /// else.
     recover: bool,

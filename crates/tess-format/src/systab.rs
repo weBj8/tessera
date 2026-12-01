@@ -394,3 +394,57 @@ impl Fixed for MissedEntry {
         Ok(Self { disk, rgen, ino })
     }
 }
+
+/// One entry of a log slot's forwarded `DirOp` idempotency ring (§9.8):
+/// maps `(req_node, req_inc, req_seq)` to the recorded outcome so retries
+/// after a metanode crash between commit and reply execute exactly once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DirDedupEntry {
+    pub req_node: u32,
+    pub req_inc: u32,
+    pub req_seq: u64,
+    pub dir: u64,
+    pub err: u32,
+    pub flags: u32,
+    pub ino: u64,
+    pub other_ino: u64,
+}
+
+impl Fixed for DirDedupEntry {
+    const SIZE: usize = 48;
+
+    fn encode(&self, w: &mut Writer<'_>) -> Result<(), FormatError> {
+        w.u32(self.req_node)?;
+        w.u32(self.req_inc)?;
+        w.u64(self.req_seq)?;
+        w.u64(self.dir)?;
+        w.u32(self.err)?;
+        w.u32(self.flags)?;
+        w.u64(self.ino)?;
+        w.u64(self.other_ino)
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self, FormatError> {
+        let req_node = r.u32()?;
+        let req_inc = r.u32()?;
+        let req_seq = r.u64()?;
+        let dir = r.u64()?;
+        let err = r.u32()?;
+        let flags = r.u32()?;
+        let ino = r.u64()?;
+        let other_ino = r.u64()?;
+        if req_node == 0 || req_seq == 0 {
+            return Err(FormatError::OutOfRange);
+        }
+        Ok(Self {
+            req_node,
+            req_inc,
+            req_seq,
+            dir,
+            err,
+            flags,
+            ino,
+            other_ino,
+        })
+    }
+}

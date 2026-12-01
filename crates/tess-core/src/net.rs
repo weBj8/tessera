@@ -727,6 +727,13 @@ impl Node {
         self.seen_epoch > self.epoch()
     }
 
+    /// `(local_node, local_incarnation)` of the current view, or `(0, 0)` before join.
+    pub fn local_identity(&self) -> (NodeId, u32) {
+        self.view.as_ref().map_or((0, 0), |v| {
+            (v.local, v.member(v.local).map_or(0, |m| m.incarnation))
+        })
+    }
+
     /// `(node, incarnation)` of every member of the current view.
     pub fn members(&self) -> Vec<(NodeId, u32)> {
         self.view
