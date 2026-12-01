@@ -1074,8 +1074,19 @@ impl Services {
     }
 
     /// Complete a direct bulk receive started by [`Services::recv_step`].
-    pub fn finish_bulk(&mut self, conn: ConnId, crc: u32, has_buf: bool, tail: &[u8], now_ns: u64) {
-        let Some((hdr, state)) = self.node.finish_bulk(conn, crc, has_buf, tail, now_ns) else {
+    pub fn finish_bulk(
+        &mut self,
+        conn: ConnId,
+        crc: u32,
+        has_buf: bool,
+        bulk_digest: Option<&[u8; 32]>,
+        tail: &[u8],
+        now_ns: u64,
+    ) {
+        let Some((hdr, state)) =
+            self.node
+                .finish_bulk(conn, crc, has_buf, bulk_digest, tail, now_ns)
+        else {
             return;
         };
         match state {
@@ -1958,7 +1969,7 @@ impl Services {
         match body.encode() {
             Ok(b) => self
                 .node
-                .reply_split(from, xid, svc, code, &b, len, Some(crc), 0),
+                .reply_split(from, xid, svc, code, &b, data, len, Some(crc), 0),
             Err(_) => self
                 .node
                 .reply(from, xid, svc, code, TessErr::Proto, &[], &[]),
@@ -2056,8 +2067,16 @@ impl Services {
         };
         let (svc, code) = Op::NsdWrite.code();
         let res = encode(&body, None).and_then(|b| {
-            self.node
-                .call_split(server, svc, code, &b, bulk_len, Some(data_crc), cookie)
+            self.node.call_split(
+                server,
+                svc,
+                code,
+                &b,
+                data,
+                bulk_len,
+                Some(data_crc),
+                cookie,
+            )
         });
         match res {
             Ok(xid) => {

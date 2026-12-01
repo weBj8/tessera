@@ -1397,12 +1397,12 @@ The committed feature level (`cluster.level`) versions the configuration documen
 
 Cluster nodes are trusted: each has root and access to every disk. The design keeps out non-members, stale members and anyone on the network without the cluster key. Permission checks happen in the kernel of the node making the system call; UIDs and GIDs must agree across nodes.
 
-### 20.2 Cluster key
+### 20.2 Per-node X25519 identity and authenticated transport
 
-- `tess cluster create` makes a 32-byte cluster key (`/var/lib/tessera/cluster.key`, mode 0600); `tess cluster join-key` installs it on a new node before `tess node add`.
-- **Kernel connections**: the dialer's `Hello` carries a nonce; the acceptor answers with its nonce and a keyed BLAKE2s proof over both node ids and nonces, and binds the connection only after the dialer's first frame verifies. Per-direction session keys derive from the key and both nonces; every later frame carries a 16-byte MAC over a sequence number, header and body. Tampering or replay drops the connection. Bulk data is protected by its CRC only.
+- `tess cluster create` makes a 32-byte cluster key (`/var/lib/tessera/cluster.key`, mode 0600) and each node generates its own local X25519 identity private key (`/var/lib/tessera/node.key`, mode 0600), publishing only its 32-byte X25519 public key in `node.pubkey` of the cluster configuration. Removing a node from the configuration revokes its identity immediately (no surviving member will accept or derive a session with it, nor can it impersonate another node without that node's private key); rotating a node's key replaces its `node.pubkey`.
+- **Kernel connections**: the dialer's `Hello` carries a nonce; each side computes the pairwise static X25519 Diffie-Hellman secret `X25519(local_priv, peer_pub)` mixed with the cluster key (`pairwise_key`), derives fresh per-direction session keys from that pairwise key and both nonces, and verifies the acceptor's keyed BLAKE2s proof before binding the connection. Every post-handshake frame carries a 16-byte keyed BLAKE2s MAC covering the per-direction sequence number, header, body, **and bulk data payload** (both contiguous and scatter-gather/direct-RX NSD transfers): any tampering of headers, bodies, or bulk data bytes—or any replay—immediately fails verification and drops the connection.
 - **Daemon messages**: each envelope carries a MAC of the key over the sender's random boot incarnation (`boot`) and monotonic sequence number (`seq`); any message with `seq` already seen for `(from, boot)` is dropped without depending on wall-clock agreement, so NTP steps or VM clock jumps do not disrupt cluster communication.
-- Without a key (`--no-auth`), nothing is authenticated; for test clusters only.
+- Without keys (`--no-auth`), nothing is authenticated; for test clusters only.
 
 ### 20.3 Administration
 
@@ -1411,13 +1411,13 @@ The admin socket `/run/tessera/tesserad.sock` is root only; `tess` runs on clust
 ### 20.4 S3 access
 
 - Requests are signed with AWS Signature Version 4 or 2 (§18a.6) by an account's secret key; signatures are compared in constant time. An unknown access key answers `InvalidAccessKeyId`, a wrong signature `SignatureDoesNotMatch`, a request more than 15 minutes from the node's clock `RequestTimeTooSkewed`. Unsigned requests are those of the anonymous account, if there is one (§18a.9).
-- Secret keys are in the configuration document, so the Raft files (§14.1) and `/etc/tessera/cluster.toml` are root's only. `tess s3 account create` prints a new account's keys once; `tess s3 account list` shows the access key ids only.
+- Secret keys are scoped to S3 gateway nodes (`s3.nodes`): `tesserad` redacts S3 secret keys before pushing `PeerBody::Config` to non-S3 nodes and before exporting `/etc/tessera/cluster.toml` on nodes not listed in `s3.nodes`. Raft state and S3 node exports are root's only. `tess s3 account create` prints a new account's keys once; `tess s3 account list` shows the access key ids only.
 - `tess-s3d` speaks plain HTTP. TLS is terminated in front of it (haproxy or nginx on the S3 node, or the load balancer), with `tess-s3d` bound to an address only the proxy reaches (§24).
 - An account reaches the buckets it owns and what bucket policies allow it (§18a.9), and inside them only what its uid and gids may (§18a.7); uid 0 accounts are refused. Unsigned requests are refused unless an anonymous account exists, and then reach only what policies allow `*`.
 
 ### 20.5 Not offered
 
-Per-node identities and certificates, encryption of data in flight or at rest, admin roles and audit logs, key rotation (§2).
+Encryption of data at rest, X.509 certificate authorities, admin roles and audit logs (§2).
 
 ---
 

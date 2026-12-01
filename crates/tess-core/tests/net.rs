@@ -45,6 +45,7 @@ fn view(n: u32, epoch: u64, local: u32) -> Membership {
 fn view_k(n: u32, epoch: u64, local: u32, auth_key: [u8; 32]) -> Membership {
     Membership {
         auth_key,
+        node_privkey: [0; 32],
         ping_ms: 0,
         peer_timeout_ms: 0,
         cluster_id: [7; 16],
@@ -56,6 +57,7 @@ fn view_k(n: u32, epoch: u64, local: u32, auth_key: [u8; 32]) -> Membership {
                 tcp: Endpoint::v4([10, 0, 0, i as u8], 1191),
                 extra_tcp: Vec::new(),
                 incarnation: 0,
+                pubkey: [0; 32],
             })
             .collect(),
     }
@@ -1805,9 +1807,10 @@ mod svc {
                             }
                             let has_buf = !matches!(d.kind, RxBulkKind::Call { cookie: 0 });
                             let crc = if has_buf { crc32c(&captured) } else { 0 };
+                            let digest = tess_proto::auth::hash_bulk(&captured);
                             let tail = &stream[at + blen..at + blen + tlen];
                             at += blen + tlen;
-                            svc.finish_bulk(conn, crc, has_buf, tail, now);
+                            svc.finish_bulk(conn, crc, has_buf, Some(&digest), tail, now);
                         }
                     }
                     captured
@@ -1893,7 +1896,9 @@ mod svc {
                         size: 4096,
                     })
                 );
-                // Third frame with corrupted bulk CRC -> TessErr::Corrupt, connection stays alive!
+                // Third frame with corrupted bulk:
+                // - unauthenticated: detected by CRC -> TessErr::Corrupt, connection stays alive.
+                // - authenticated: bulk is covered by session MAC -> ProtoError(BadCrc) + close!
                 feed_direct(
                     &mut net.nodes[0],
                     cli_conn,
@@ -1901,16 +1906,37 @@ mod svc {
                     true,
                     net.now,
                 );
-                assert_eq!(
-                    net.nodes[0].pop(),
-                    Some(Out::NsdDone {
-                        cookie: 603,
-                        status: TessErr::Corrupt,
-                        data: Vec::new(),
-                        size: 4096,
-                    })
-                );
-                assert!(net.all_up());
+                if auth_key == [0; 32] {
+                    assert_eq!(
+                        net.nodes[0].pop(),
+                        Some(Out::NsdDone {
+                            cookie: 603,
+                            status: TessErr::Corrupt,
+                            data: Vec::new(),
+                            size: 4096,
+                        })
+                    );
+                    assert!(net.all_up());
+                } else {
+                    let mut saw_bad_mac = false;
+                    let mut saw_shutdown = false;
+                    while let Some(o) = net.nodes[0].pop() {
+                        match o {
+                            Out::Net(Action::Event(Event::ProtoError {
+                                err: tess_proto::wire::WireError::BadCrc,
+                                ..
+                            })) => saw_bad_mac = true,
+                            Out::NsdDone {
+                                cookie: 603,
+                                status: TessErr::Shutdown,
+                                ..
+                            } => saw_shutdown = true,
+                            _ => {}
+                        }
+                    }
+                    assert!(saw_bad_mac, "tampered bulk must fail session MAC");
+                    assert!(saw_shutdown, "in-flight call must fail on MAC drop");
+                }
             }
         }
     }
@@ -1949,6 +1975,7 @@ fn conn_rx_cipher_fragmented_back_to_back_and_direct_bulk() {
 
     let bulk = vec![0xABu8; 4096];
     let bulk_crc = crc32c(&bulk);
+    let bulk_digest = tess_proto::auth::hash_bulk(&bulk);
     let nsd_body = Body::NsdWrite(NsdWrite {
         nsd_id: [7; 16],
         sector: 0,
@@ -1964,7 +1991,13 @@ fn conn_rx_cipher_fragmented_back_to_back_and_direct_bulk() {
     h3.flags |= flags::HAS_BULK | flags::BULK_CSUM;
     h3.mem_epoch = 1;
     let sf3 = tx0
-        .build_split_frame(h3, &nsd_body, bulk.len() as u32, Some(bulk_crc))
+        .build_split_frame(
+            h3,
+            &nsd_body,
+            bulk.len() as u32,
+            Some(bulk_crc),
+            Some(&bulk_digest),
+        )
         .unwrap();
     let mut f3 = Vec::new();
     f3.extend_from_slice(&sf3.head[..sf3.head_len]);
@@ -2021,7 +2054,9 @@ fn conn_rx_cipher_fragmented_back_to_back_and_direct_bulk() {
     let bulk_and_tail = &rest3[u3b..];
     assert_eq!(&bulk_and_tail[..bulk.len()], &bulk[..]);
     let tail = &bulk_and_tail[bulk.len()..bulk.len() + dir.tail_len as usize];
-    let (hdr3, _) = rx1.finish_bulk(bulk_crc, true, tail).unwrap();
+    let (hdr3, _) = rx1
+        .finish_bulk(bulk_crc, true, Some(&bulk_digest), tail)
+        .unwrap();
     assert_eq!(hdr3.xid, 103);
     assert_eq!(hdr3.status, TessErr::Ok);
 }
@@ -2115,15 +2150,18 @@ fn multipath_failover_and_ipv6_endpoints() {
                 tcp: ep1_a,
                 extra_tcp: vec![ep1_b],
                 incarnation: 0,
+                pubkey: [0; 32],
             },
             Member {
                 node: 2,
                 tcp: ep2_a,
                 extra_tcp: vec![ep2_b],
                 incarnation: 0,
+                pubkey: [0; 32],
             },
         ],
         auth_key: [0; 32],
+        node_privkey: [0; 32],
         ping_ms: 1000,
         peer_timeout_ms: 5000,
     };
@@ -2281,4 +2319,238 @@ fn multipath_failover_and_ipv6_endpoints() {
     }
     n1.on_closed(aux_conn, now + 100);
     assert_eq!(n1.status().peers[0].state, PeerState::Down);
+}
+
+#[test]
+fn x25519_revocation_and_bulk_tamper_rejected() {
+    use tess_format::crc::crc32c;
+    use tess_proto::auth::{hash_bulk, x25519_public};
+    use tess_proto::catalog::{Body, Op};
+    use tess_proto::frame::{Kind, RpcHeader, Svc, flags};
+    use tess_proto::msg::NsdWrite;
+    use tess_proto::types::{DataLoc, IoClass};
+
+    let cluster_key = [0x99u8; 32];
+    let priv1 = [0x11u8; 32];
+    let priv2 = [0x22u8; 32];
+    let priv3 = [0x33u8; 32];
+    let pub1 = x25519_public(&priv1);
+    let pub2 = x25519_public(&priv2);
+    let pub3 = x25519_public(&priv3);
+
+    let mk = |epoch: u64, local: u32, privk: [u8; 32], members: Vec<(u32, [u8; 32])>| Membership {
+        cluster_id: [0xc8; 16],
+        epoch,
+        local,
+        members: members
+            .into_iter()
+            .map(|(node, pubkey)| Member {
+                node,
+                tcp: Endpoint::v4([10, 0, 0, node as u8], 1191),
+                extra_tcp: Vec::new(),
+                incarnation: 0,
+                pubkey,
+            })
+            .collect(),
+        auth_key: cluster_key,
+        node_privkey: privk,
+        ping_ms: 1000,
+        peer_timeout_ms: 5000,
+    };
+
+    // 1. 3-node X25519 mesh comes up and exchanges pairwise-authenticated RPCs.
+    let mut nodes = [Node::new([1; 16]), Node::new([2; 16]), Node::new([3; 16])];
+    let all3 = vec![(1, pub1), (2, pub2), (3, pub3)];
+    nodes[0]
+        .set_membership(mk(1, 1, priv1, all3.clone()), 1)
+        .unwrap();
+    nodes[1]
+        .set_membership(mk(1, 2, priv2, all3.clone()), 1)
+        .unwrap();
+    nodes[2].set_membership(mk(1, 3, priv3, all3), 1).unwrap();
+
+    let mut links: BTreeMap<(usize, u64), (usize, u64)> = BTreeMap::new();
+    let mut wire: VecDeque<(usize, u64, Vec<u8>)> = VecDeque::new();
+    let mut now = 1u64;
+    let pump_nodes = |nodes: &mut [Node],
+                      links: &mut BTreeMap<(usize, u64), (usize, u64)>,
+                      wire: &mut VecDeque<(usize, u64, Vec<u8>)>,
+                      now: u64|
+     -> Vec<(usize, Event)> {
+        let mut evs = Vec::new();
+        for _ in 0..32 {
+            let mut progress = false;
+            for i in 0..nodes.len() {
+                while let Some(a) = nodes[i].pop_action() {
+                    progress = true;
+                    match a {
+                        Action::Connect { conn, endpoint } => {
+                            let dst = (endpoint.addr[3] as usize).saturating_sub(1);
+                            if dst < nodes.len() {
+                                let ac = nodes[dst].on_accepted(now);
+                                links.insert((i, conn), (dst, ac));
+                                links.insert((dst, ac), (i, conn));
+                                nodes[i].on_connected(conn, now);
+                            }
+                        }
+                        Action::Send { conn, bytes } => {
+                            if let Some(&(dst, dc)) = links.get(&(i, conn)) {
+                                wire.push_back((dst, dc, bytes));
+                            }
+                        }
+                        Action::Close { conn } => {
+                            if let Some((dst, dc)) = links.remove(&(i, conn)) {
+                                links.remove(&(dst, dc));
+                                nodes[dst].on_closed(dc, now);
+                            }
+                        }
+                        Action::Event(e) => evs.push((i, e)),
+                        _ => {}
+                    }
+                }
+            }
+            while let Some((dst, dc, bytes)) = wire.pop_front() {
+                progress = true;
+                nodes[dst].on_recv(dc, &bytes, now);
+            }
+            if !progress {
+                break;
+            }
+        }
+        evs
+    };
+    pump_nodes(&mut nodes, &mut links, &mut wire, now);
+    for n in &nodes {
+        assert_eq!(n.status().peers.len(), 2);
+        assert!(n.status().peers.iter().all(|p| p.state == PeerState::Up));
+    }
+
+    // 2. Tampering with bulk payload AND recomputing unkeyed BULK_CSUM CRC32C
+    //    is still rejected by the keyed session MAC!
+    let (&(_, c01), &(_, c10)) = links
+        .iter()
+        .find(|((a, _), (b, _))| *a == 0 && *b == 1)
+        .unwrap();
+    let (mut tx0, _rx0) = nodes[0].detach_conn_ciphers(c01).unwrap();
+    let (_tx1, mut rx1) = nodes[1].detach_conn_ciphers(c10).unwrap();
+    let mut bulk = vec![0x5Au8; 4096];
+    let crc_orig = crc32c(&bulk);
+    let dig_orig = hash_bulk(&bulk);
+    let body = Body::NsdWrite(NsdWrite {
+        nsd_id: [0xaa; 16],
+        sector: 0,
+        nsect: 8,
+        class: IoClass::Data,
+        flags: 0,
+        data: DataLoc::Tcp,
+        data_crc: crc_orig,
+    })
+    .encode()
+    .unwrap();
+    let mut h = RpcHeader::new(Kind::Request, Svc::Nsd, Op::NsdWrite.code().1, 901, 1, 2);
+    h.flags |= flags::HAS_BULK | flags::BULK_CSUM;
+    h.mem_epoch = 1;
+    let sf = tx0
+        .build_split_frame(h, &body, bulk.len() as u32, Some(crc_orig), Some(&dig_orig))
+        .unwrap();
+    // Attacker flips 1 bit in bulk and recomputes the unkeyed CRC32C trailer.
+    bulk[123] ^= 0x01;
+    let crc_forged = crc32c(&bulk);
+    let dig_forged = hash_bulk(&bulk);
+    let mut forged_tail = sf.tail;
+    forged_tail[..4].copy_from_slice(&crc_forged.to_le_bytes());
+
+    let (_, step) = rx1.recv_step(&sf.head[..sf.head_len], |p, hdr, b| {
+        tess_core::svc::decide_direct_fast(p, hdr, b, 1, 1 << 63)
+    });
+    assert!(matches!(step, tess_core::net::FastRxStep::Direct(_)));
+    let err = rx1
+        .finish_bulk(
+            crc_forged,
+            true,
+            Some(&dig_forged),
+            &forged_tail[..sf.tail_len],
+        )
+        .unwrap_err();
+    assert_eq!(
+        err,
+        tess_proto::wire::WireError::BadCrc,
+        "recomputing unkeyed CRC32C must NOT bypass bulk-authenticated session MAC"
+    );
+
+    // 3. Revoke node 3 from nodes 1 & 2 (epoch 2): even knowing `cluster_key`,
+    //    node 3 cannot impersonate node 2 (lacks priv2) or connect as node 3.
+    now += 100;
+    let only12 = vec![(1, pub1), (2, pub2)];
+    nodes[0]
+        .set_membership(mk(2, 1, priv1, only12.clone()), now)
+        .unwrap();
+    nodes[1]
+        .set_membership(mk(2, 2, priv2, only12), now)
+        .unwrap();
+    pump_nodes(&mut nodes, &mut links, &mut wire, now);
+    assert_eq!(nodes[0].status().peers.len(), 1);
+
+    // Rogue node with cluster_key + priv3 tries to impersonate node 1 to node 2!
+    let mut rogue = Node::new([9; 16]);
+    rogue
+        .set_membership(mk(2, 1, priv3, vec![(1, pub1), (2, pub2)]), now)
+        .unwrap();
+    let mut rogue_conn = 0;
+    while let Some(a) = rogue.pop_action() {
+        if let Action::Connect { conn, .. } = a {
+            rogue_conn = conn;
+        }
+    }
+    assert_ne!(rogue_conn, 0);
+    let accept_c = nodes[1].on_accepted(now);
+    rogue.on_connected(rogue_conn, now);
+    let mut refused = false;
+    for _ in 0..8 {
+        while let Some(a) = rogue.pop_action() {
+            match a {
+                Action::Send { bytes, .. } => nodes[1].on_recv(accept_c, &bytes, now),
+                Action::Event(Event::Refused { .. }) => refused = true,
+                _ => {}
+            }
+        }
+        while let Some(a) = nodes[1].pop_action() {
+            match a {
+                Action::Send { bytes, .. } => rogue.on_recv(rogue_conn, &bytes, now),
+                Action::Event(Event::Refused { .. }) => refused = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        refused,
+        "revoked node with shared cluster_key but wrong X25519 private key must be refused"
+    );
+
+    // 4. Key rotation on node 2 (epoch 3): node 1 closes old session and reconnects.
+    let priv2_new = [0x44u8; 32];
+    let pub2_new = x25519_public(&priv2_new);
+    let rot = vec![(1, pub1), (2, pub2_new)];
+    now += 100;
+    nodes[0]
+        .set_membership(mk(3, 1, priv1, rot.clone()), now)
+        .unwrap();
+    nodes[1]
+        .set_membership(mk(3, 2, priv2_new, rot), now)
+        .unwrap();
+    let mut evs = pump_nodes(&mut nodes, &mut links, &mut wire, now);
+    now += 1_000_000_000;
+    nodes[0].tick(now);
+    evs.extend(pump_nodes(&mut nodes, &mut links, &mut wire, now));
+    assert!(
+        evs.iter()
+            .any(|(i, e)| *i == 0 && matches!(e, Event::PeerDown { node: 2 })),
+        "rotating peer pubkey must tear down old session"
+    );
+    assert!(
+        evs.iter()
+            .any(|(i, e)| *i == 0 && matches!(e, Event::PeerUp { node: 2, .. })),
+        "peers must reconnect using the rotated X25519 public key"
+    );
+    assert_eq!(nodes[0].status().peers[0].state, PeerState::Up);
 }

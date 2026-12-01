@@ -106,6 +106,8 @@ struct ModState {
     expel: Option<u32>,
     /// Cluster key for the kernel transport (zero: none).
     key: [u8; 32],
+    /// Local X25519 identity private key for pairwise transport sessions (§20.2).
+    node_privkey: [u8; 32],
 }
 
 type Watch = Arc<(Mutex<ModState>, Condvar)>;
@@ -116,6 +118,9 @@ struct Daemon {
     /// Cluster key (§20.2), loaded from the state directory.
     key: Option<tess_proto::auth::Key>,
     key_checked: Option<Instant>,
+    /// Local X25519 private key (`<state_dir>/node.key`, §20.2).
+    node_key: tess_proto::auth::Key,
+    last_pubkey_push: Option<Instant>,
     ident: Option<Identity>,
     cluster_id: [u8; 16],
     raft: Option<Raft>,
@@ -252,6 +257,7 @@ fn module_loop(w: Watch, tx: Sender<Ev>) {
     let mut last_err = String::new();
     let mut expelled: Option<u32> = None;
     let mut pushed_key = [0u8; 32];
+    let mut pushed_node_key = [0u8; 32];
     let mut pushed_doc_epoch = 0u64;
     loop {
         let st = {
@@ -285,7 +291,9 @@ fn module_loop(w: Watch, tx: Sender<Ev>) {
                 cfg,
                 st.me,
                 st.key,
+                st.node_privkey,
                 &mut pushed_key,
+                &mut pushed_node_key,
                 &mut pushed_doc_epoch,
             )?;
             let left = st.lease.map_or(0, |t| {
@@ -1390,12 +1398,15 @@ fn run_policy_job(
 
 /// Push the view if the module's differs from the configuration, or push
 /// updated `MOUNT_PREPARE` settings when only the document epoch advanced.
+#[allow(clippy::too_many_arguments)]
 fn push_module(
     module: &crate::genl::Module,
     cfg: &ClusterConfig,
     me: u32,
     key: [u8; 32],
+    node_privkey: [u8; 32],
     pushed_key: &mut [u8; 32],
+    pushed_node_key: &mut [u8; 32],
     pushed_doc_epoch: &mut u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let st = module.status()?;
@@ -1413,7 +1424,11 @@ fn push_module(
         .into());
     }
     let view_epoch = cfg.view_epoch();
-    if st.epoch != view_epoch || st.local != me || key != *pushed_key {
+    if st.epoch != view_epoch
+        || st.local != me
+        || key != *pushed_key
+        || node_privkey != *pushed_node_key
+    {
         // Mount requests first: they carry no epoch, so the module's epoch
         // only advances once everything of this configuration is in.
         module.set_nsds(&cfg.served_nsds(me)?)?;
@@ -1425,7 +1440,7 @@ fn push_module(
             }
             module.mount_prepare(&cfg.mount_prepare(f, me)?)?;
         }
-        let mut view = cfg.membership(me)?;
+        let mut view = cfg.membership_with_key(me, node_privkey)?;
         view.auth_key = key;
         if st.epoch != 0 && (st.cluster_id != view.cluster_id || st.local != me) {
             // One cluster per host: the module keeps the cluster and
@@ -1440,6 +1455,7 @@ fn push_module(
         }
         module.set_membership(&view)?;
         *pushed_key = key;
+        *pushed_node_key = node_privkey;
         *pushed_doc_epoch = cfg.cluster.epoch;
         eprintln!(
             "tesserad: installed membership view_epoch {view_epoch} (doc epoch {}, {} nodes, {} file systems) as node {me}",
@@ -1538,11 +1554,14 @@ impl Daemon {
         mod_healthy_ms: Arc<std::sync::atomic::AtomicU64>,
     ) -> io::Result<Self> {
         let store = Store::open(&o.state_dir)?;
+        let node_key = crate::key::load_or_generate_node_key(&o.state_dir)?;
         let ident = store.identity()?;
         let mut d = Self {
             store,
             key: None,
             key_checked: None,
+            node_key,
+            last_pubkey_push: None,
             ident: None,
             cluster_id: [0; 16],
             raft: None,
@@ -1570,6 +1589,8 @@ impl Daemon {
             seen: crate::proto::ReplayGuard::default(),
             o,
         };
+        let nk = d.node_key;
+        d.publish(|st| st.node_privkey = nk);
         d.check_key();
         if let Some(id) = ident {
             let st = d.store.load()?;
@@ -1666,6 +1687,7 @@ impl Daemon {
                 self.check_key();
                 self.liveness()?;
                 self.maybe_rejoin()?;
+                self.maybe_publish_pubkey()?;
                 let now = Instant::now();
                 let old: Vec<u64> = self
                     .fwd
@@ -2299,7 +2321,7 @@ impl Daemon {
             self.my_ip = n.ipv4_octets();
         }
         if let Some(p) = self.o.export.as_ref()
-            && let Err(e) = c.store(p)
+            && let Err(e) = c.store_for_node(p, &self.o.name)
         {
             eprintln!("tesserad: export to {}: {e}", p.display());
         }
@@ -2514,6 +2536,47 @@ impl Daemon {
             "tesserad: rejoining as incarnation {}",
             n.incarnation.wrapping_add(1)
         );
+        let req = Request::Update {
+            base_epoch: c.cluster.epoch,
+            config: Bytes(next.to_toml().map_err(io::Error::other)?.into_bytes()),
+        };
+        let (tx, _rx) = channel();
+        self.on_request(req, Reply::Local(tx))
+    }
+
+    /// Publish this node's X25519 identity public key into the replicated
+    /// configuration when transport auth is active so peers negotiate
+    /// pairwise DH session keys (§20.2, §20.5).
+    fn maybe_publish_pubkey(&mut self) -> io::Result<()> {
+        if !self.o.module || self.key.is_none() {
+            return Ok(());
+        }
+        let me = self.me();
+        let Some(c) = self.cfg.clone() else {
+            return Ok(());
+        };
+        let Some(n) = c.nodes.iter().find(|n| n.id == me) else {
+            return Ok(());
+        };
+        if n.down {
+            return Ok(());
+        }
+        let pub_hex = crate::config::hex(&tess_proto::auth::x25519_public(&self.node_key));
+        if n.pubkey == pub_hex {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if self
+            .last_pubkey_push
+            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(5))
+        {
+            return Ok(());
+        }
+        self.last_pubkey_push = Some(now);
+        let mut next = c.clone();
+        if let Some(x) = next.nodes.iter_mut().find(|x| x.id == me) {
+            x.pubkey = pub_hex;
+        }
         let req = Request::Update {
             base_epoch: c.cluster.epoch,
             config: Bytes(next.to_toml().map_err(io::Error::other)?.into_bytes()),

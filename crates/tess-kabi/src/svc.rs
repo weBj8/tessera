@@ -150,6 +150,83 @@ pub unsafe extern "C" fn tess_crc_castagnoli(p: *const u8, len: usize) -> u32 {
     tess_format::crc::crc32c(unsafe { slice(p, len) })
 }
 
+/// Unkeyed BLAKE2s-256 digest of a bulk payload (`p[..len]`) into `out[..32]`,
+/// computed outside transport locks for frame MAC binding (§20.2).
+///
+/// # Safety
+/// `p` readable for `len` bytes; `out` writable for 32 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_hash_bulk(p: *const u8, len: usize, out: *mut u8) {
+    if out.is_null() {
+        return;
+    }
+    // SAFETY: caller contract.
+    let d = tess_proto::auth::hash_bulk(unsafe { slice(p, len) });
+    // SAFETY: `out` checked non-null and writable for 32 bytes.
+    unsafe { core::ptr::copy_nonoverlapping(d.as_ptr(), out, 32) };
+}
+
+/// Opaque streaming BLAKE2s-256 hasher for discarded bulk payloads (§20.2).
+#[allow(non_camel_case_types)]
+pub struct tess_bulk_hasher {
+    inner: tess_proto::auth::BulkHasher,
+}
+
+/// Allocate a streaming bulk hasher.
+#[unsafe(no_mangle)]
+pub extern "C" fn tess_bulk_hasher_new() -> *mut tess_bulk_hasher {
+    alloc::boxed::Box::into_raw(alloc::boxed::Box::new(tess_bulk_hasher {
+        inner: tess_proto::auth::BulkHasher::new(),
+    }))
+}
+
+/// Feed `p[..len]` into a streaming bulk hasher.
+///
+/// # Safety
+/// `h` live or NULL; `p` readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_bulk_hasher_update(
+    h: *mut tess_bulk_hasher,
+    p: *const u8,
+    len: usize,
+) {
+    if h.is_null() {
+        return;
+    }
+    // SAFETY: caller contract.
+    unsafe { (*h).inner.update(slice(p, len)) };
+}
+
+/// Finalize and free a streaming bulk hasher, writing 32 bytes to `out`.
+///
+/// # Safety
+/// `h` from `tess_bulk_hasher_new` or NULL; `out` NULL or writable for 32 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_bulk_hasher_finish(h: *mut tess_bulk_hasher, out: *mut u8) {
+    if h.is_null() {
+        return;
+    }
+    // SAFETY: caller contract.
+    let b = unsafe { alloc::boxed::Box::from_raw(h) };
+    let d = b.inner.finish();
+    if !out.is_null() {
+        // SAFETY: `out` checked non-null and writable for 32 bytes.
+        unsafe { core::ptr::copy_nonoverlapping(d.as_ptr(), out, 32) };
+    }
+}
+
+/// Free a streaming bulk hasher without finalizing.
+///
+/// # Safety
+/// `h` from `tess_bulk_hasher_new` or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_bulk_hasher_free(h: *mut tess_bulk_hasher) {
+    if !h.is_null() {
+        // SAFETY: caller contract.
+        drop(unsafe { alloc::boxed::Box::from_raw(h) });
+    }
+}
+
 /// Start an NSD call (`TESS_SERVE_*` kinds) to `server` for disk `nsd_id`
 /// at byte `off`; writes send `data[..len]` with precomputed `crc`
 /// (scatter-gather when remote), reads fetch `len` bytes. Completes with
@@ -810,6 +887,19 @@ pub unsafe extern "C" fn tess_node_detach_ciphers(
     1
 }
 
+/// Whether a detached TX cipher has transport authentication enabled (`1` or `0`).
+///
+/// # Safety
+/// `c` must be live or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_tx_cipher_has_auth(c: *const tess_tx_cipher) -> u8 {
+    if c.is_null() {
+        return 0;
+    }
+    // SAFETY: caller contract.
+    u8::from(unsafe { (*c).inner.has_auth() })
+}
+
 /// Free a detached TX cipher.
 ///
 /// # Safety
@@ -864,16 +954,18 @@ pub unsafe extern "C" fn tess_tx_cipher_seal_raw(
     }
 }
 
-/// Seal an un-MACed split frame's head+body under `c->tx_proto_lock`, appending
-/// any 16-byte MAC to `tail[..*tail_len]`.
+/// Seal an un-MACed split frame's head+body under `c->tx_proto_lock`, binding
+/// `bulk_digest` (NULL or 32 bytes) and appending any 16-byte MAC to `tail[..*tail_len]`.
 ///
 /// # Safety
-/// `c` held under `tx_proto_lock`; `head` writable for `head_len`; `tail` writable for 20 bytes.
+/// `c` held under `tx_proto_lock`; `head` writable for `head_len`;
+/// `bulk_digest` NULL or readable for 32 bytes; `tail` writable for 20 bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_tx_cipher_seal_split(
     c: *mut tess_tx_cipher,
     head: *mut u8,
     head_len: usize,
+    bulk_digest: *const u8,
     tail: *mut u8,
     tail_len: *mut usize,
 ) -> i32 {
@@ -884,6 +976,14 @@ pub unsafe extern "C" fn tess_tx_cipher_seal_split(
     let tx = unsafe { &mut (*c).inner };
     // SAFETY: caller contract.
     let h = unsafe { core::slice::from_raw_parts_mut(head, head_len) };
+    let mut bd = [0u8; 32];
+    let digest = if bulk_digest.is_null() {
+        None
+    } else {
+        // SAFETY: caller contract.
+        unsafe { core::ptr::copy_nonoverlapping(bulk_digest, bd.as_mut_ptr(), 32) };
+        Some(&bd)
+    };
     // SAFETY: `tail_len` checked non-null.
     let mut tl = unsafe { *tail_len };
     let mut tb = [0u8; tess_proto::frame::SPLIT_TAIL_MAX];
@@ -892,7 +992,7 @@ pub unsafe extern "C" fn tess_tx_cipher_seal_split(
     }
     // SAFETY: caller contract.
     unsafe { core::ptr::copy_nonoverlapping(tail, tb.as_mut_ptr(), tl) };
-    if tx.seal_split(h, &mut tb, &mut tl).is_err() {
+    if tx.seal_split(h, digest, &mut tb, &mut tl).is_err() {
         return TESS_EINVAL;
     }
     // SAFETY: caller contract.
@@ -978,6 +1078,7 @@ pub unsafe extern "C" fn tess_tx_cipher_build_nsd_req(
     off: u64,
     len: u32,
     crc: u32,
+    bulk_digest: *const u8,
     head_out: *mut u8,
     head_len: *mut usize,
     tail_out: *mut u8,
@@ -1015,8 +1116,16 @@ pub unsafe extern "C" fn tess_tx_cipher_build_nsd_req(
     );
     h.mem_epoch = epoch;
     if matches!(op, tess_core::svc::ServeOp::Write) && len > 0 {
+        let mut bd = [0u8; 32];
+        let digest = if bulk_digest.is_null() {
+            None
+        } else {
+            // SAFETY: caller contract.
+            unsafe { core::ptr::copy_nonoverlapping(bulk_digest, bd.as_mut_ptr(), 32) };
+            Some(&bd)
+        };
         h.flags |= tess_proto::frame::flags::BULK_CSUM;
-        let Ok(sf) = tx.build_split_frame(h, &body, len, Some(crc)) else {
+        let Ok(sf) = tx.build_split_frame(h, &body, len, Some(crc), digest) else {
             return crate::TESS_EIO;
         };
         // SAFETY: caller buffers are SPLIT_HEAD_MAX / SPLIT_TAIL_MAX.
@@ -1028,7 +1137,7 @@ pub unsafe extern "C" fn tess_tx_cipher_build_nsd_req(
         }
         return 1;
     }
-    let Ok(sf) = tx.build_split_frame(h, &body, 0, None) else {
+    let Ok(sf) = tx.build_split_frame(h, &body, 0, None, None) else {
         return crate::TESS_EIO;
     };
     // SAFETY: caller buffers are SPLIT_HEAD_MAX / SPLIT_TAIL_MAX.
@@ -1045,7 +1154,7 @@ pub unsafe extern "C" fn tess_tx_cipher_build_nsd_req(
 /// Returns 1 for split frame (`NsdRead` Ok with `len > 0`), 0 for head+tail only, <0 on error.
 ///
 /// # Safety
-/// `c` held under `tx_proto_lock`; `head_out` 128 B; `tail_out` 20 B.
+/// `c` held under `tx_proto_lock`; `bulk_digest` NULL or 32 B; `head_out` 128 B; `tail_out` 20 B.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn tess_tx_cipher_build_nsd_reply(
@@ -1057,6 +1166,7 @@ pub unsafe extern "C" fn tess_tx_cipher_build_nsd_reply(
     len: u32,
     size: u64,
     crc: u32,
+    bulk_digest: *const u8,
     head_out: *mut u8,
     head_len: *mut usize,
     tail_out: *mut u8,
@@ -1106,10 +1216,18 @@ pub unsafe extern "C" fn tess_tx_cipher_build_nsd_reply(
     h.mem_epoch = epoch;
     let is_split = st == TessErr::Ok && matches!(op, tess_core::svc::ServeOp::Read) && len > 0;
     let sf = if is_split {
+        let mut bd = [0u8; 32];
+        let digest = if bulk_digest.is_null() {
+            None
+        } else {
+            // SAFETY: caller contract.
+            unsafe { core::ptr::copy_nonoverlapping(bulk_digest, bd.as_mut_ptr(), 32) };
+            Some(&bd)
+        };
         h.flags |= tess_proto::frame::flags::BULK_CSUM;
-        tx.build_split_frame(h, &body, len, Some(crc))
+        tx.build_split_frame(h, &body, len, Some(crc), digest)
     } else {
-        tx.build_split_frame(h, &body, 0, None)
+        tx.build_split_frame(h, &body, 0, None, None)
     };
     let Ok(sf) = sf else {
         return crate::TESS_EIO;
@@ -1220,12 +1338,14 @@ pub unsafe extern "C" fn tess_rx_cipher_step(
 /// Complete a direct bulk receive on `c` outside `tm.lock` (verifies CRC32C and MAC).
 ///
 /// # Safety
-/// `c` owned exclusively by `conn_rx`; `tail` readable for `tail_len`; `out` non-null.
+/// `c` owned exclusively by `conn_rx`; `bulk_digest` NULL or 32 B; `tail`
+/// readable for `tail_len`; `out` non-null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_rx_cipher_finish_bulk(
     c: *mut tess_rx_cipher,
     crc: u32,
     has_buf: u8,
+    bulk_digest: *const u8,
     tail: *const u8,
     tail_len: usize,
     out: *mut tess_fast_bulk_done,
@@ -1237,7 +1357,15 @@ pub unsafe extern "C" fn tess_rx_cipher_finish_bulk(
     let rx = unsafe { &mut (*c).inner };
     // SAFETY: caller contract.
     let t = unsafe { slice(tail, tail_len) };
-    let Ok((hdr, state)) = rx.finish_bulk(crc, has_buf != 0, t) else {
+    let mut bd = [0u8; 32];
+    let digest = if bulk_digest.is_null() {
+        None
+    } else {
+        // SAFETY: caller contract.
+        unsafe { core::ptr::copy_nonoverlapping(bulk_digest, bd.as_mut_ptr(), 32) };
+        Some(&bd)
+    };
+    let Ok((hdr, state)) = rx.finish_bulk(crc, has_buf != 0, digest, t) else {
         return crate::TESS_EIO;
     };
     match state {

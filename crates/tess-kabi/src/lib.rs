@@ -737,27 +737,40 @@ pub unsafe extern "C" fn tess_node_recv_step(
 
 /// Complete a direct bulk receive started by [`tess_node_recv_step`]: `crc`
 /// is the CRC32C computed outside `tm.lock` (`has_buf != 0` when the target
-/// buffer existed), and `tail[..tail_len]` holds the trailer bytes.
+/// buffer existed), `bulk_digest` is NULL or the 32-byte BLAKE2s-256 digest
+/// of the bulk payload (§20.2), and `tail[..tail_len]` holds the trailer bytes.
 ///
 /// # Safety
-/// `n` must be live; `tail` readable for `tail_len` bytes.
+/// `n` must be live; `bulk_digest` NULL or readable for 32 bytes; `tail`
+/// readable for `tail_len` bytes.
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn tess_node_recv_finish_bulk(
     n: *mut tess_node,
     conn: u64,
     crc: u32,
     has_buf: u8,
+    bulk_digest: *const u8,
     tail: *const u8,
     tail_len: usize,
     now_ns: u64,
 ) {
     // SAFETY: caller contract.
     if let Some(n) = unsafe { node(n) } {
+        let mut bd = [0u8; 32];
+        let digest = if bulk_digest.is_null() {
+            None
+        } else {
+            // SAFETY: caller contract (`bulk_digest` readable for 32 bytes).
+            unsafe { core::ptr::copy_nonoverlapping(bulk_digest, bd.as_mut_ptr(), 32) };
+            Some(&bd)
+        };
         // SAFETY: caller contract.
         n.svc.finish_bulk(
             conn,
             crc,
             has_buf != 0,
+            digest,
             unsafe { slice(tail, tail_len) },
             now_ns,
         );

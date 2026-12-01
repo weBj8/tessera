@@ -269,22 +269,24 @@ impl ConnTxCipher {
         let Some(s) = self.session.as_mut() else {
             return Ok(None);
         };
-        let head_len = frame::frame_head_len(buf)?;
+        let (head_len, bulk_len) = frame::frame_part_lens(buf)?;
         let flags_bytes = buf.get(8..12).ok_or(WireError::Truncated)?;
         let mut fb = [0u8; 4];
         fb.copy_from_slice(flags_bytes);
         if u32::from_le_bytes(fb) & frame::flags::MAC != 0 {
             return Ok(None);
         }
-        let head = buf.get_mut(..head_len).ok_or(WireError::Truncated)?;
-        Ok(Some(frame::seal_unmaced_head(head, s)?))
+        let (head, rest) = buf.split_at_mut(head_len);
+        let bulk = rest.get(..bulk_len).ok_or(WireError::Truncated)?;
+        Ok(Some(frame::seal_unmaced_parts(head, bulk, s)?))
     }
 
-    /// Seal an un-MACed split frame's head+body and append the 16-byte MAC to
-    /// `tail[..tail_len]` if auth is enabled and not already MACed.
+    /// Seal an un-MACed split frame's head+body (binding `bulk_digest` when
+    /// `bulk_len > 0`) and append the 16-byte MAC to `tail[..tail_len]`.
     pub fn seal_split(
         &mut self,
         head: &mut [u8],
+        bulk_digest: Option<&[u8; 32]>,
         tail: &mut [u8; frame::SPLIT_TAIL_MAX],
         tail_len: &mut usize,
     ) -> Result<(), WireError> {
@@ -300,7 +302,7 @@ impl ConnTxCipher {
         if u32::from_le_bytes(fb) & frame::flags::MAC != 0 {
             return Ok(());
         }
-        let mac = frame::seal_unmaced_head(head, s)?;
+        let mac = frame::seal_unmaced_digest(head, bulk_digest, s)?;
         if *tail_len + MAC_LEN > frame::SPLIT_TAIL_MAX {
             return Err(WireError::TooLarge);
         }
@@ -331,8 +333,16 @@ impl ConnTxCipher {
         body: &[u8],
         bulk_len: u32,
         bulk_crc: Option<u32>,
+        bulk_digest: Option<&[u8; 32]>,
     ) -> Result<frame::SplitFrame, WireError> {
-        frame::build_split(h, body, bulk_len, bulk_crc, self.session.as_mut())
+        frame::build_split_with_digest(
+            h,
+            body,
+            bulk_len,
+            bulk_crc,
+            bulk_digest,
+            self.session.as_mut(),
+        )
     }
 }
 
@@ -505,7 +515,7 @@ impl ConnRxCipher {
                 {
                     return (pos, FastRxStep::Error(WireError::Invalid));
                 }
-                if !self.verify_mac(f.covered, f.mac) {
+                if !self.verify_mac(f.covered, f.bulk, f.mac) {
                     return (pos, FastRxStep::Error(WireError::BadCrc));
                 }
                 let out = FastFrame {
@@ -527,9 +537,21 @@ impl ConnRxCipher {
         }
     }
 
-    fn verify_mac(&mut self, covered: &[u8], mac: Option<&[u8]>) -> bool {
+    fn verify_mac(&mut self, covered: &[u8], bulk: &[u8], mac: Option<&[u8]>) -> bool {
         match self.session.as_mut() {
-            Some(s) => mac.is_some_and(|m| s.open(covered, m)),
+            Some(s) => mac.is_some_and(|m| s.open_parts(covered, bulk, m)),
+            None => mac.is_none(),
+        }
+    }
+
+    fn verify_mac_digest(
+        &mut self,
+        covered: &[u8],
+        bulk_digest: Option<&[u8; 32]>,
+        mac: Option<&[u8]>,
+    ) -> bool {
+        match self.session.as_mut() {
+            Some(s) => mac.is_some_and(|m| s.open_digest(covered, bulk_digest, m)),
             None => mac.is_none(),
         }
     }
@@ -569,7 +591,7 @@ impl ConnRxCipher {
         match frame::parse(buf)? {
             Parsed::Need(_) => Ok(None),
             Parsed::Frame { frame: f, used } => {
-                if !self.verify_mac(f.covered, f.mac) {
+                if !self.verify_mac(f.covered, f.bulk, f.mac) {
                     return Err(WireError::BadCrc);
                 }
                 Ok(Some((
@@ -585,11 +607,12 @@ impl ConnRxCipher {
     }
 
     /// Complete a direct bulk receive started by [`FastRxStep::Direct`]:
-    /// verifies bulk CRC32C and session MAC outside `tm.lock`.
+    /// verifies bulk CRC32C and session MAC (covering `bulk_digest`) outside `tm.lock`.
     pub fn finish_bulk(
         &mut self,
         crc: u32,
         has_buf: bool,
+        bulk_digest: Option<&[u8; 32]>,
         tail: &[u8],
     ) -> Result<(RpcHeader, RxBulkState), WireError> {
         let rb = self.rx_bulk.take().ok_or(WireError::Invalid)?;
@@ -613,7 +636,15 @@ impl ConnRxCipher {
             None
         };
         let covered = rb.covered.get(..rb.head_len).ok_or(WireError::Truncated)?;
-        if !self.verify_mac(covered, mac) {
+        let bd = if rb.header.bulk_len > 0 {
+            if self.session.is_some() && bulk_digest.is_none() {
+                return Err(WireError::BadCrc);
+            }
+            bulk_digest
+        } else {
+            None
+        };
+        if !self.verify_mac_digest(covered, bd, mac) {
             return Err(WireError::BadCrc);
         }
         Ok((rb.header, rb.state))
@@ -764,18 +795,27 @@ impl Node {
     pub fn set_membership(&mut self, m: Membership, now_ns: u64) -> Result<(), TessErr> {
         self.now_ns = now_ns;
         m.check().map_err(|_| TessErr::Proto)?;
+        let old_local_pub = self
+            .view
+            .as_ref()
+            .and_then(|v| v.member(v.local))
+            .map(|mem| mem.pubkey)
+            .unwrap_or([0; 32]);
+        let new_local_pub = m.member(m.local).map(|mem| mem.pubkey).unwrap_or([0; 32]);
         if let Some(v) = &mut self.view {
             if *v == m {
                 return Ok(());
             }
-            // The cluster key arrived or changed within an epoch: new
-            // connections use it; established sessions carry on.
+            // The cluster key or local identity key arrived or changed within
+            // an epoch: new connections use it; established sessions carry on.
             let mut same = v.clone();
             same.auth_key = m.auth_key;
+            same.node_privkey = m.node_privkey;
             same.ping_ms = m.ping_ms;
             same.peer_timeout_ms = m.peer_timeout_ms;
             if same == m {
                 v.auth_key = m.auth_key;
+                v.node_privkey = m.node_privkey;
                 v.ping_ms = m.ping_ms;
                 v.peer_timeout_ms = m.peer_timeout_ms;
                 return Ok(());
@@ -790,6 +830,7 @@ impl Node {
             }
         }
         let local = m.local;
+        let local_pub_changed = old_local_pub != new_local_pub;
         // Drop peers that left the view.
         let gone: Vec<NodeId> = self
             .peers
@@ -812,9 +853,17 @@ impl Node {
             }
         }
         for mem in m.members.iter().filter(|x| x.node != local) {
+            let peer_key_changed = self.peers.get(&mem.node).is_some_and(|p| {
+                p.member.pubkey != mem.pubkey
+                    || (local_pub_changed && mem.pubkey.iter().any(|&b| b != 0))
+            });
             match self.peers.get_mut(&mem.node) {
-                Some(p) if p.member.tcp != mem.tcp || p.member.extra_tcp != mem.extra_tcp => {
-                    // Endpoints changed: reconnect.
+                Some(p)
+                    if p.member.tcp != mem.tcp
+                        || p.member.extra_tcp != mem.extra_tcp
+                        || peer_key_changed =>
+                {
+                    // Endpoints or X25519 identity key changed: reconnect.
                     p.member = mem.clone();
                     p.addr_idx = 0;
                     let old_conns: Vec<ConnId> = p
@@ -1204,12 +1253,14 @@ impl Node {
     }
 
     /// Finish a direct bulk receive started by [`Node::recv_step`]: verifies
-    /// any `BULK_CSUM` and session MAC in `tail` and returns the saved state.
+    /// any `BULK_CSUM` and session MAC (covering `bulk_digest`) in `tail` and
+    /// returns the saved state.
     pub fn finish_bulk(
         &mut self,
         conn: ConnId,
         crc: u32,
         has_buf: bool,
+        bulk_digest: Option<&[u8; 32]>,
         tail: &[u8],
         now_ns: u64,
     ) -> Option<(RpcHeader, RxBulkState)> {
@@ -1246,10 +1297,19 @@ impl Node {
                 return None;
             }
         } else {
+            let bd = if rb.header.bulk_len > 0 {
+                if bulk_digest.is_none() {
+                    self.proto_error(conn, WireError::BadCrc);
+                    return None;
+                }
+                bulk_digest
+            } else {
+                None
+            };
             let ok = rb.header.flags & frame::flags::MAC != 0
                 && tail.get(at..want_tail).is_some_and(|mac| {
                     let covered = rb.covered.get(..rb.head_len).unwrap_or_default();
-                    self.open_mac(conn, covered, mac)
+                    self.open_mac_digest(conn, covered, bd, mac)
                 });
             if !ok {
                 self.proto_error(conn, WireError::BadCrc);
@@ -1481,6 +1541,7 @@ impl Node {
         service: Svc,
         op: u16,
         body: &[u8],
+        bulk: &[u8],
         bulk_len: u32,
         bulk_crc: Option<u32>,
         bulk_cookie: u64,
@@ -1495,7 +1556,7 @@ impl Node {
         let mut h = RpcHeader::new(Kind::Request, service, op, xid, local, dst);
         h.mem_epoch = self.epoch();
         let frame = self
-            .build_split_raw(conn, h, body, bulk_len, bulk_crc)
+            .build_split_raw(conn, h, body, bulk, bulk_len, bulk_crc)
             .map_err(|_| TessErr::Proto)?;
         self.calls.insert(xid, (dst, conn));
         self.actions
@@ -1589,6 +1650,7 @@ impl Node {
         service: Svc,
         op: u16,
         body: &[u8],
+        bulk: &[u8],
         bulk_len: u32,
         bulk_crc: Option<u32>,
         bulk_cookie: u64,
@@ -1607,7 +1669,7 @@ impl Node {
         let mut h = RpcHeader::new(Kind::Reply, service, op, xid, local, to);
         h.status = TessErr::Ok;
         h.mem_epoch = self.epoch();
-        match self.build_split_raw(conn, h, body, bulk_len, bulk_crc) {
+        match self.build_split_raw(conn, h, body, bulk, bulk_len, bulk_crc) {
             Ok(frame) => self
                 .actions
                 .push_back(Action::SendSplit(Box::new(SplitSend {
@@ -1889,11 +1951,12 @@ impl Node {
                     && p.boot_id == m.boot_id
                     && 1 + p.aux_conns.len() < MAX_CONNS_PER_PEER
             });
-        let key = self.key();
+        let auth_on = self.key().is_some();
+        let key = if auth_on { self.peer_key(m.node) } else { None };
         // With a cluster key the dialer must ask for authentication and
-        // send its nonce.
+        // send its nonce, and any configured per-node X25519 key must be valid.
         let na: Option<[u8; NONCE_LEN]> = m.noise_msg.0.as_slice().try_into().ok();
-        let auth_ok = key.is_none() || (m.features & FEAT_AUTH != 0 && na.is_some());
+        let auth_ok = !auth_on || (key.is_some() && m.features & FEAT_AUTH != 0 && na.is_some());
         if outgoing || !ok_member || !aux_ok || !auth_ok {
             self.event(Event::Refused { conn, node: m.node });
             self.reply_err(conn, h, TessErr::Fenced);
@@ -1961,20 +2024,25 @@ impl Node {
             return;
         }
         let has_key = self.key().is_some();
-        if let (Some(k), Some(local)) = (self.key(), self.local()) {
-            let na = self.conns.get(&conn).map(|c| c.nonce).unwrap_or_default();
-            let noise = m.noise_msg.0.as_slice();
-            let ok = m.features & FEAT_AUTH != 0
-                && noise.len() == NONCE_LEN + MAC_LEN
-                && noise.get(..NONCE_LEN).is_some_and(|nb| {
-                    let mut b = [0u8; NONCE_LEN];
-                    b.copy_from_slice(nb);
-                    let proof = auth::acceptor_proof(&k, local, n, &na, &b);
-                    let ok = auth::ct_eq(&proof, noise.get(NONCE_LEN..).unwrap_or(&[]));
-                    if ok && let Some(c) = self.conns.get_mut(&conn) {
-                        c.session = Some(Session::derive(&k, local, n, &na, &b, local));
-                    }
-                    ok
+        if has_key {
+            let ok = self
+                .peer_key(n)
+                .zip(self.local())
+                .is_some_and(|(k, local)| {
+                    let na = self.conns.get(&conn).map(|c| c.nonce).unwrap_or_default();
+                    let noise = m.noise_msg.0.as_slice();
+                    m.features & FEAT_AUTH != 0
+                        && noise.len() == NONCE_LEN + MAC_LEN
+                        && noise.get(..NONCE_LEN).is_some_and(|nb| {
+                            let mut b = [0u8; NONCE_LEN];
+                            b.copy_from_slice(nb);
+                            let proof = auth::acceptor_proof(&k, local, n, &na, &b);
+                            let ok = auth::ct_eq(&proof, noise.get(NONCE_LEN..).unwrap_or(&[]));
+                            if ok && let Some(c) = self.conns.get_mut(&conn) {
+                                c.session = Some(Session::derive(&k, local, n, &na, &b, local));
+                            }
+                            ok
+                        })
                 });
             if !ok {
                 self.event(Event::Refused { conn, node: n });
@@ -2267,6 +2335,30 @@ impl Node {
             .filter(|k| k.iter().any(|b| *b != 0))
     }
 
+    /// Effective authentication key for `peer` (§20.2, §20.5): when both
+    /// members have published non-zero X25519 public keys in the view and
+    /// our local X25519 private key is installed, derive the symmetric
+    /// pairwise key `KDF(cluster_key, DH(local_priv, peer_pub))`. Otherwise
+    /// fall back to the shared cluster key for rolling upgrade / legacy views.
+    fn peer_key(&self, peer: NodeId) -> Option<Key> {
+        let cluster_key = self.key()?;
+        let v = self.view.as_ref()?;
+        let local_pub = v.member(v.local).map(|m| m.pubkey).unwrap_or([0; 32]);
+        let peer_pub = self
+            .peers
+            .get(&peer)
+            .map(|p| p.member.pubkey)
+            .unwrap_or([0; 32]);
+        let has_local_priv = v.node_privkey.iter().any(|&b| b != 0);
+        let has_local_pub = local_pub.iter().any(|&b| b != 0);
+        let has_peer_pub = peer_pub.iter().any(|&b| b != 0);
+        if has_local_priv && has_local_pub && has_peer_pub {
+            auth::pairwise_key(&cluster_key, &v.node_privkey, &peer_pub)
+        } else {
+            Some(cluster_key)
+        }
+    }
+
     /// A fresh handshake nonce: unique per boot (boot id, connection,
     /// time, a counter), unpredictable without the key.
     fn nonce(&mut self, conn: ConnId) -> [u8; NONCE_LEN] {
@@ -2308,21 +2400,28 @@ impl Node {
         conn: ConnId,
         h: RpcHeader,
         body: &[u8],
+        bulk: &[u8],
         bulk_len: u32,
         bulk_crc: Option<u32>,
     ) -> Result<frame::SplitFrame, WireError> {
         let s = self.conns.get_mut(&conn).and_then(|c| c.session.as_mut());
-        frame::build_split(h, body, bulk_len, bulk_crc, s)
+        frame::build_split_with_bulk(h, body, bulk, bulk_len, bulk_crc, s)
     }
 
-    fn open_mac(&mut self, conn: ConnId, covered: &[u8], mac: &[u8]) -> bool {
+    fn open_mac_digest(
+        &mut self,
+        conn: ConnId,
+        covered: &[u8],
+        bulk_digest: Option<&[u8; 32]>,
+        mac: &[u8],
+    ) -> bool {
         let Some(c) = self.conns.get_mut(&conn) else {
             return false;
         };
         let Some(s) = c.session.as_mut() else {
             return false;
         };
-        let ok = s.open(covered, mac);
+        let ok = s.open_digest(covered, bulk_digest, mac);
         if ok && !c.outgoing && !c.authed {
             c.authed = true;
             if let Some(n) = c.peer {
@@ -2330,6 +2429,15 @@ impl Node {
             }
         }
         ok
+    }
+
+    fn open_mac(&mut self, conn: ConnId, covered: &[u8], bulk: &[u8], mac: &[u8]) -> bool {
+        let digest = if bulk.is_empty() {
+            None
+        } else {
+            Some(auth::hash_bulk(bulk))
+        };
+        self.open_mac_digest(conn, covered, digest.as_ref(), mac)
     }
 
     /// Authenticate a received frame (§20.2). With a cluster key, every
@@ -2345,7 +2453,8 @@ impl Node {
             // Only the handshake travels unsealed.
             return f.mac.is_none() && f.header.service == Svc::Ping && f.header.op == HELLO_OP;
         }
-        f.mac.is_some_and(|m| self.open_mac(conn, f.covered, m))
+        f.mac
+            .is_some_and(|m| self.open_mac(conn, f.covered, f.bulk, m))
     }
 
     /// Bind an accepted, authenticated connection to its peer.

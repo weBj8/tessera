@@ -400,12 +400,14 @@ pub struct SplitFrame {
 
 /// Encode header+body and trailer without copying `bulk`. The wire stream
 /// `head[..head_len] || bulk || tail[..tail_len]` is byte-for-byte identical
-/// to [`build`] / [`build_sealed`].
-pub fn build_split(
+/// to [`build`] / [`build_sealed`], with `session` authenticating `bulk_digest`
+/// (`blake2s_256(bulk)`) whenever `bulk_len > 0` (§13.2, §20.2).
+pub fn build_split_with_digest(
     mut header: RpcHeader,
     body: &[u8],
     bulk_len: u32,
     bulk_crc32c: Option<u32>,
+    bulk_digest: Option<&[u8; 32]>,
     session: Option<&mut crate::auth::Session>,
 ) -> Result<SplitFrame, WireError> {
     if session.is_some() {
@@ -444,7 +446,7 @@ pub fn build_split(
     }
     if let Some(s) = session {
         let covered = head.get(..head_len).ok_or(WireError::Truncated)?;
-        let m = s.seal(covered);
+        let m = s.seal_digest(covered, if bulk_len > 0 { bulk_digest } else { None });
         if let Some(d) = tail.get_mut(tail_len..tail_len + crate::auth::MAC_LEN) {
             d.copy_from_slice(&m);
         }
@@ -457,6 +459,42 @@ pub fn build_split(
         tail,
         tail_len,
     })
+}
+
+/// [`build_split_with_digest`] computing `bulk_digest` from `bulk` directly.
+pub fn build_split_with_bulk(
+    header: RpcHeader,
+    body: &[u8],
+    bulk: &[u8],
+    bulk_len: u32,
+    bulk_crc32c: Option<u32>,
+    session: Option<&mut crate::auth::Session>,
+) -> Result<SplitFrame, WireError> {
+    let digest = if bulk_len > 0 && !bulk.is_empty() && session.is_some() {
+        Some(crate::auth::hash_bulk(bulk))
+    } else {
+        None
+    };
+    build_split_with_digest(
+        header,
+        body,
+        bulk_len,
+        bulk_crc32c,
+        digest.as_ref(),
+        session,
+    )
+}
+
+/// [`build_split_with_digest`] when no bulk digest is provided (unauthenticated
+/// or zero-length bulk).
+pub fn build_split(
+    header: RpcHeader,
+    body: &[u8],
+    bulk_len: u32,
+    bulk_crc32c: Option<u32>,
+    session: Option<&mut crate::auth::Session>,
+) -> Result<SplitFrame, WireError> {
+    build_split_with_digest(header, body, bulk_len, bulk_crc32c, None, session)
 }
 
 /// Build a complete TCP frame. `body_len`, `bulk_len` and `HAS_BULK` are
@@ -508,17 +546,18 @@ fn build_with(
         let covered = out
             .get(..HEADER_SIZE + body.len())
             .ok_or(WireError::Truncated)?;
-        let m = s.seal(covered);
+        let m = s.seal_parts(covered, bulk);
         out.extend_from_slice(&m);
     }
     Ok(out)
 }
 
 /// Seal an un-MACed frame buffer in place by setting `flags::MAC`, refreshing
-/// the header+body CRC32C, and returning the 16-byte MAC to append (§13.2, §20.2).
-/// Used when per-connection TX ciphers seal frames outside the control mutex.
-pub fn seal_unmaced_head(
+/// the header+body CRC32C, and returning the 16-byte MAC over header, body,
+/// and optional precomputed bulk digest (§13.2, §20.2).
+pub fn seal_unmaced_digest(
     head_and_body: &mut [u8],
+    bulk_digest: Option<&[u8; 32]>,
     session: &mut crate::auth::Session,
 ) -> Result<[u8; crate::auth::MAC_LEN], WireError> {
     if head_and_body.len() < HEADER_SIZE {
@@ -543,7 +582,47 @@ pub fn seal_unmaced_head(
     if let Some(d) = head_and_body.get_mut(CRC_OFF..CRC_OFF + 4) {
         d.copy_from_slice(&crc.to_le_bytes());
     }
-    Ok(session.seal(head_and_body))
+    Ok(session.seal_digest(head_and_body, bulk_digest))
+}
+
+/// Seal an un-MACed frame buffer in place by setting `flags::MAC`, refreshing
+/// the header+body CRC32C, and returning the 16-byte MAC over header, body,
+/// and `bulk` (§13.2, §20.2).
+pub fn seal_unmaced_parts(
+    head_and_body: &mut [u8],
+    bulk: &[u8],
+    session: &mut crate::auth::Session,
+) -> Result<[u8; crate::auth::MAC_LEN], WireError> {
+    let digest = if bulk.is_empty() {
+        None
+    } else {
+        Some(crate::auth::hash_bulk(bulk))
+    };
+    seal_unmaced_digest(head_and_body, digest.as_ref(), session)
+}
+
+/// [`seal_unmaced_parts`] for a frame without bulk payload.
+pub fn seal_unmaced_head(
+    head_and_body: &mut [u8],
+    session: &mut crate::auth::Session,
+) -> Result<[u8; crate::auth::MAC_LEN], WireError> {
+    seal_unmaced_parts(head_and_body, &[], session)
+}
+
+/// Return `(HEADER_SIZE + body_len, bulk_len)` from an encoded frame buffer.
+pub fn frame_part_lens(buf: &[u8]) -> Result<(usize, usize), WireError> {
+    let bl = buf.get(56..60).ok_or(WireError::Truncated)?;
+    let mut a = [0u8; 4];
+    a.copy_from_slice(bl);
+    let body_len = u32::from_le_bytes(a) as usize;
+    let kl = buf.get(60..64).ok_or(WireError::Truncated)?;
+    a.copy_from_slice(kl);
+    let bulk_len = u32::from_le_bytes(a) as usize;
+    let head_len = HEADER_SIZE + body_len;
+    if head_len.saturating_add(bulk_len) > buf.len() {
+        return Err(WireError::Truncated);
+    }
+    Ok((head_len, bulk_len))
 }
 
 /// Return `HEADER_SIZE + body_len` from an encoded frame buffer.

@@ -718,6 +718,11 @@
 #define TESS_FAST_DIRECT 2
 
 /**
+ * Opaque streaming BLAKE2s-256 hasher for discarded bulk payloads (§20.2).
+ */
+struct tess_bulk_hasher;
+
+/**
  * The I/O of a commit run without the mount lock
  * ([`tess_fs_sync_begin`]). Opaque.
  */
@@ -1524,15 +1529,18 @@ size_t tess_node_recv_step(struct tess_node *n,
 /**
  * Complete a direct bulk receive started by [`tess_node_recv_step`]: `crc`
  * is the CRC32C computed outside `tm.lock` (`has_buf != 0` when the target
- * buffer existed), and `tail[..tail_len]` holds the trailer bytes.
+ * buffer existed), `bulk_digest` is NULL or the 32-byte BLAKE2s-256 digest
+ * of the bulk payload (§20.2), and `tail[..tail_len]` holds the trailer bytes.
  *
  * # Safety
- * `n` must be live; `tail` readable for `tail_len` bytes.
+ * `n` must be live; `bulk_digest` NULL or readable for 32 bytes; `tail`
+ * readable for `tail_len` bytes.
  */
 void tess_node_recv_finish_bulk(struct tess_node *n,
                                 uint64_t conn,
                                 uint32_t crc,
                                 uint8_t has_buf,
+                                const uint8_t *bulk_digest,
                                 const uint8_t *tail,
                                 size_t tail_len,
                                 uint64_t now_ns);
@@ -5551,6 +5559,44 @@ void tess_node_serve_reply(struct tess_node *n,
 uint32_t tess_crc_castagnoli(const uint8_t *p, size_t len);
 
 /**
+ * Unkeyed BLAKE2s-256 digest of a bulk payload (`p[..len]`) into `out[..32]`,
+ * computed outside transport locks for frame MAC binding (§20.2).
+ *
+ * # Safety
+ * `p` readable for `len` bytes; `out` writable for 32 bytes.
+ */
+void tess_hash_bulk(const uint8_t *p, size_t len, uint8_t *out);
+
+/**
+ * Allocate a streaming bulk hasher.
+ */
+struct tess_bulk_hasher *tess_bulk_hasher_new(void);
+
+/**
+ * Feed `p[..len]` into a streaming bulk hasher.
+ *
+ * # Safety
+ * `h` live or NULL; `p` readable for `len` bytes.
+ */
+void tess_bulk_hasher_update(struct tess_bulk_hasher *h, const uint8_t *p, size_t len);
+
+/**
+ * Finalize and free a streaming bulk hasher, writing 32 bytes to `out`.
+ *
+ * # Safety
+ * `h` from `tess_bulk_hasher_new` or NULL; `out` NULL or writable for 32 bytes.
+ */
+void tess_bulk_hasher_finish(struct tess_bulk_hasher *h, uint8_t *out);
+
+/**
+ * Free a streaming bulk hasher without finalizing.
+ *
+ * # Safety
+ * `h` from `tess_bulk_hasher_new` or NULL.
+ */
+void tess_bulk_hasher_free(struct tess_bulk_hasher *h);
+
+/**
  * Start an NSD call (`TESS_SERVE_*` kinds) to `server` for disk `nsd_id`
  * at byte `off`; writes send `data[..len]` with precomputed `crc`
  * (scatter-gather when remote), reads fetch `len` bytes. Completes with
@@ -5804,6 +5850,14 @@ uint8_t tess_node_detach_ciphers(struct tess_node *n,
                                  struct tess_rx_cipher **rx_out);
 
 /**
+ * Whether a detached TX cipher has transport authentication enabled (`1` or `0`).
+ *
+ * # Safety
+ * `c` must be live or NULL.
+ */
+uint8_t tess_tx_cipher_has_auth(const struct tess_tx_cipher *c);
+
+/**
  * Free a detached TX cipher.
  *
  * # Safety
@@ -5832,15 +5886,17 @@ int32_t tess_tx_cipher_seal_raw(struct tess_tx_cipher *c,
                                 uint8_t *mac_out);
 
 /**
- * Seal an un-MACed split frame's head+body under `c->tx_proto_lock`, appending
- * any 16-byte MAC to `tail[..*tail_len]`.
+ * Seal an un-MACed split frame's head+body under `c->tx_proto_lock`, binding
+ * `bulk_digest` (NULL or 32 bytes) and appending any 16-byte MAC to `tail[..*tail_len]`.
  *
  * # Safety
- * `c` held under `tx_proto_lock`; `head` writable for `head_len`; `tail` writable for 20 bytes.
+ * `c` held under `tx_proto_lock`; `head` writable for `head_len`;
+ * `bulk_digest` NULL or readable for 32 bytes; `tail` writable for 20 bytes.
  */
 int32_t tess_tx_cipher_seal_split(struct tess_tx_cipher *c,
                                   uint8_t *head,
                                   size_t head_len,
+                                  const uint8_t *bulk_digest,
                                   uint8_t *tail,
                                   size_t *tail_len);
 
@@ -5881,6 +5937,7 @@ int32_t tess_tx_cipher_build_nsd_req(struct tess_tx_cipher *c,
                                      uint64_t off,
                                      uint32_t len,
                                      uint32_t crc,
+                                     const uint8_t *bulk_digest,
                                      uint8_t *head_out,
                                      size_t *head_len,
                                      uint8_t *tail_out,
@@ -5891,7 +5948,7 @@ int32_t tess_tx_cipher_build_nsd_req(struct tess_tx_cipher *c,
  * Returns 1 for split frame (`NsdRead` Ok with `len > 0`), 0 for head+tail only, <0 on error.
  *
  * # Safety
- * `c` held under `tx_proto_lock`; `head_out` 128 B; `tail_out` 20 B.
+ * `c` held under `tx_proto_lock`; `bulk_digest` NULL or 32 B; `head_out` 128 B; `tail_out` 20 B.
  */
 int32_t tess_tx_cipher_build_nsd_reply(struct tess_tx_cipher *c,
                                        uint64_t xid,
@@ -5901,6 +5958,7 @@ int32_t tess_tx_cipher_build_nsd_reply(struct tess_tx_cipher *c,
                                        uint32_t len,
                                        uint64_t size,
                                        uint32_t crc,
+                                       const uint8_t *bulk_digest,
                                        uint8_t *head_out,
                                        size_t *head_len,
                                        uint8_t *tail_out,
@@ -5925,11 +5983,13 @@ ptrdiff_t tess_rx_cipher_step(struct tess_rx_cipher *c,
  * Complete a direct bulk receive on `c` outside `tm.lock` (verifies CRC32C and MAC).
  *
  * # Safety
- * `c` owned exclusively by `conn_rx`; `tail` readable for `tail_len`; `out` non-null.
+ * `c` owned exclusively by `conn_rx`; `bulk_digest` NULL or 32 B; `tail`
+ * readable for `tail_len`; `out` non-null.
  */
 int32_t tess_rx_cipher_finish_bulk(struct tess_rx_cipher *c,
                                    uint32_t crc,
                                    uint8_t has_buf,
+                                   const uint8_t *bulk_digest,
                                    const uint8_t *tail,
                                    size_t tail_len,
                                    struct tess_fast_bulk_done *out);

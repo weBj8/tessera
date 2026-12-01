@@ -74,6 +74,7 @@ struct tess_conn {
 	 * tx_seq order matches c->txq insertion order without tm.lock. */
 	struct mutex tx_proto_lock;
 	struct tess_tx_cipher *tx_cipher;
+	bool has_auth;			/* set before tx_cipher/rx_cipher */
 	/* Owned exclusively by rx_work once post-handshake ciphers detach. */
 	struct tess_rx_cipher *rx_cipher;
 	u64 last_recv_ns;		/* synced to tm.node on tick */
@@ -93,6 +94,7 @@ struct tess_conn {
 	struct tess_call *rx_call;
 	u8 *rx_srv_buf;
 	u8 *rx_dst;
+	struct tess_bulk_hasher *rx_hasher;
 	size_t bulk_len, bulk_got;
 	size_t tail_len, tail_got;
 	u8 tailbuf[20];
@@ -248,6 +250,7 @@ static void conn_try_detach_ciphers(struct tess_conn *c)
 		return;
 	if (!tess_node_detach_ciphers(tm.node, c->id, &tx, &rx))
 		return;
+	WRITE_ONCE(c->has_auth, tess_tx_cipher_has_auth(tx) != 0);
 	mutex_lock(&c->tx_proto_lock);
 	c->tx_cipher = tx;
 	mutex_unlock(&c->tx_proto_lock);
@@ -496,6 +499,8 @@ static int conn_rx_bulk(struct tess_conn *c)
 {
 	struct tess_call *call;
 	u8 *srv_buf;
+	u8 digest[32];
+	const u8 *digest_p = NULL;
 	size_t blen, tlen, take;
 	bool has_buf, fast;
 	u32 crc;
@@ -505,6 +510,9 @@ static int conn_rx_bulk(struct tess_conn *c)
 		if (c->rx_dst)
 			memcpy(c->rx_dst + c->bulk_got, c->rxbuf + c->rx_off,
 			       take);
+		else if (c->rx_hasher)
+			tess_bulk_hasher_update(c->rx_hasher,
+						c->rxbuf + c->rx_off, take);
 		c->bulk_got += take;
 		c->rx_off += take;
 		c->rx_len -= take;
@@ -567,12 +575,22 @@ static int conn_rx_bulk(struct tess_conn *c)
 			return -ESHUTDOWN;
 		}
 		take = min_t(size_t, n, c->bulk_len - c->bulk_got);
+		if (!c->rx_dst && take && c->rx_hasher)
+			tess_bulk_hasher_update(c->rx_hasher, c->rxbuf, take);
 		c->bulk_got += take;
 		c->tail_got += (size_t)n - take;
 	}
 
-	/* Checksum outside tm.lock. */
+	/* Checksum and bulk MAC digest outside tm.lock (§20.2). */
 	crc = c->rx_dst ? tess_crc_castagnoli(c->rx_dst, c->bulk_len) : 0;
+	if (c->rx_dst && c->bulk_len) {
+		tess_hash_bulk(c->rx_dst, c->bulk_len, digest);
+		digest_p = digest;
+	} else if (c->rx_hasher) {
+		tess_bulk_hasher_finish(c->rx_hasher, digest);
+		c->rx_hasher = NULL;
+		digest_p = digest;
+	}
 	call = c->rx_call;
 	srv_buf = c->rx_srv_buf;
 	has_buf = c->rx_dst != NULL;
@@ -590,8 +608,8 @@ static int conn_rx_bulk(struct tess_conn *c)
 		int err;
 
 		err = tess_rx_cipher_finish_bulk(c->rx_cipher, crc,
-						 has_buf ? 1 : 0, c->tailbuf,
-						 tlen, &bd);
+						 has_buf ? 1 : 0, digest_p,
+						 c->tailbuf, tlen, &bd);
 		if (err) {
 			if (srv_buf)
 				tess_buf_free(srv_buf, blen);
@@ -655,8 +673,8 @@ static int conn_rx_bulk(struct tess_conn *c)
 
 		srv_buf = NULL;
 		tess_node_recv_finish_bulk(tm.node, c->id, crc,
-					   has_buf ? 1 : 0, c->tailbuf, tlen,
-					   ktime_get_ns());
+					   has_buf ? 1 : 0, digest_p,
+					   c->tailbuf, tlen, ktime_get_ns());
 		tess_run_actions_ctx(&ctx);
 		conn_try_detach_ciphers(c);
 		srv_buf = ctx.rx_serve_buf;
@@ -784,6 +802,8 @@ start_direct:
 							       GFP_NOFS);
 				c->rx_dst = c->rx_srv_buf;
 			}
+			if (!c->rx_dst && dir.bulk_len)
+				c->rx_hasher = tess_bulk_hasher_new();
 			c->bulk_kind = dir.kind;
 			c->bulk_fast = fast_dir;
 			c->bulk_len = dir.bulk_len;
@@ -944,6 +964,7 @@ static void conn_release(struct work_struct *w)
 		tess_buf_free(c->rx_srv_buf, c->bulk_len);
 	if (c->rx_call)
 		tess_call_put(c->rx_call);
+	tess_bulk_hasher_free(c->rx_hasher);
 	tess_tx_cipher_free(c->tx_cipher);
 	tess_rx_cipher_free(c->rx_cipher);
 	list_for_each_entry_safe(b, tmp, &c->txq, list)
@@ -1048,6 +1069,8 @@ int tess_tcp_send_split(u64 id, const u8 *head, size_t head_len,
 {
 	struct tess_conn *c = conn_find_get(id);
 	struct tess_txbuf *b;
+	u8 digest[32];
+	const u8 *digest_p = NULL;
 	size_t total;
 
 	if (!c || head_len > sizeof(b->head) || tail_len > sizeof(b->tail)) {
@@ -1073,11 +1096,23 @@ int tess_tcp_send_split(u64 id, const u8 *head, size_t head_len,
 	b->bulk_cap = bulk_cap;
 	b->wcall = wcall;
 
+	if (bulk && bulk_len && READ_ONCE(c->has_auth)) {
+		tess_hash_bulk(bulk, bulk_len, digest);
+		digest_p = digest;
+	}
+
 	mutex_lock(&c->tx_proto_lock);
 	if (c->tx_cipher) {
 		size_t tl = tail_len;
-		int r = tess_tx_cipher_seal_split(c->tx_cipher, b->head,
-						  head_len, b->tail, &tl);
+		int r;
+
+		if (!digest_p && bulk && bulk_len &&
+		    tess_tx_cipher_has_auth(c->tx_cipher)) {
+			tess_hash_bulk(bulk, bulk_len, digest);
+			digest_p = digest;
+		}
+		r = tess_tx_cipher_seal_split(c->tx_cipher, b->head, head_len,
+					      digest_p, b->tail, &tl);
 		if (r < 0) {
 			mutex_unlock(&c->tx_proto_lock);
 			kfree(b);
@@ -1129,6 +1164,8 @@ int tess_tcp_send_fast_nsd_req(u64 conn_id, u64 xid, u64 epoch, u32 op,
 {
 	struct tess_conn *c = conn_find_get(conn_id);
 	struct tess_txbuf *b;
+	u8 digest[32];
+	const u8 *digest_p = NULL;
 	size_t hlen = 0, tlen = 0, blen = 0, total;
 	int r;
 
@@ -1139,6 +1176,11 @@ int tess_tcp_send_fast_nsd_req(u64 conn_id, u64 xid, u64 epoch, u32 op,
 		conn_put(c);
 		return -ENOMEM;
 	}
+	if (op == TESS_SERVE_WRITE && call && call->wbuf && len &&
+	    READ_ONCE(c->has_auth)) {
+		tess_hash_bulk(call->wbuf, len, digest);
+		digest_p = digest;
+	}
 	mutex_lock(&c->tx_proto_lock);
 	if (READ_ONCE(c->dead) || !c->tx_cipher) {
 		mutex_unlock(&c->tx_proto_lock);
@@ -1146,9 +1188,14 @@ int tess_tcp_send_fast_nsd_req(u64 conn_id, u64 xid, u64 epoch, u32 op,
 		conn_put(c);
 		return -EAGAIN;
 	}
+	if (!digest_p && op == TESS_SERVE_WRITE && call && call->wbuf && len &&
+	    tess_tx_cipher_has_auth(c->tx_cipher)) {
+		tess_hash_bulk(call->wbuf, len, digest);
+		digest_p = digest;
+	}
 	r = tess_tx_cipher_build_nsd_req(c->tx_cipher, xid, epoch, op, nsd_id,
-					 off, len, crc, b->head, &hlen,
-					 b->tail, &tlen);
+					 off, len, crc, digest_p, b->head,
+					 &hlen, b->tail, &tlen);
 	if (r < 0) {
 		mutex_unlock(&c->tx_proto_lock);
 		kfree(b);
@@ -1199,6 +1246,8 @@ int tess_tcp_send_fast_nsd_reply(u64 conn_id, u64 xid, u64 epoch, u32 op,
 {
 	struct tess_conn *c = conn_find_get(conn_id);
 	struct tess_txbuf *b;
+	u8 digest[32];
+	const u8 *digest_p = NULL;
 	size_t hlen = 0, tlen = 0, blen = 0, total;
 	int r;
 
@@ -1209,6 +1258,11 @@ int tess_tcp_send_fast_nsd_reply(u64 conn_id, u64 xid, u64 epoch, u32 op,
 		conn_put(c);
 		return -ENOMEM;
 	}
+	if (status == 0 && op == TESS_SERVE_READ && buf && len &&
+	    READ_ONCE(c->has_auth)) {
+		tess_hash_bulk(buf, len, digest);
+		digest_p = digest;
+	}
 	mutex_lock(&c->tx_proto_lock);
 	if (READ_ONCE(c->dead) || !c->tx_cipher) {
 		mutex_unlock(&c->tx_proto_lock);
@@ -1216,9 +1270,14 @@ int tess_tcp_send_fast_nsd_reply(u64 conn_id, u64 xid, u64 epoch, u32 op,
 		conn_put(c);
 		return -EAGAIN;
 	}
+	if (!digest_p && status == 0 && op == TESS_SERVE_READ && buf && len &&
+	    tess_tx_cipher_has_auth(c->tx_cipher)) {
+		tess_hash_bulk(buf, len, digest);
+		digest_p = digest;
+	}
 	r = tess_tx_cipher_build_nsd_reply(c->tx_cipher, xid, epoch, op, status,
-					   len, size, crc, b->head, &hlen,
-					   b->tail, &tlen);
+					   len, size, crc, digest_p, b->head,
+					   &hlen, b->tail, &tlen);
 	if (r < 0) {
 		mutex_unlock(&c->tx_proto_lock);
 		kfree(b);

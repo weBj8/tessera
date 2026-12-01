@@ -913,6 +913,9 @@ pub struct NodeConfig {
     /// File systems currently mounted read-write on this node (§17.3).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounted: Vec<String>,
+    /// Per-node X25519 identity public key (64 hex digits, §20.2; empty in legacy mode).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pubkey: String,
 }
 
 impl NodeConfig {
@@ -1067,6 +1070,7 @@ impl ClusterConfig {
                     || a.manager != b.manager
                     || a.down != b.down
                     || a.incarnation != b.incarnation
+                    || a.pubkey != b.pubkey
             })
         {
             return true;
@@ -1142,6 +1146,26 @@ impl ClusterConfig {
         Ok(())
     }
 
+    /// Return a copy of this configuration scoped for export on `node_name`
+    /// (§20.4): nodes not in `s3.nodes` receive no S3 account secrets or
+    /// bucket credentials.
+    pub fn redacted_for_node(&self, node_name: &str) -> Self {
+        let mut out = self.clone();
+        let is_s3_node = out.s3.nodes.iter().any(|n| n == node_name);
+        if !is_s3_node {
+            out.s3.accounts.clear();
+            out.s3.buckets.clear();
+        }
+        out
+    }
+
+    /// Write the node-scoped configuration atomically (§20.4): S3 secret keys
+    /// are exported only on nodes listed in `s3.nodes`.
+    pub fn store_for_node(&self, path: &Path, node_name: &str) -> Result<(), ConfigError> {
+        self.validate()?;
+        self.redacted_for_node(node_name).store(path)
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         parse_hex16(&self.cluster.id)?;
         if self.cluster.epoch == 0 {
@@ -1207,6 +1231,12 @@ impl ClusterConfig {
                     "node {} ({}): manager role needs feature level 10",
                     n.id, n.name
                 )));
+            }
+            if !n.pubkey.is_empty() {
+                let pk = parse_hex32(&n.pubkey)?;
+                if pk.iter().all(|&b| b == 0) {
+                    return Err(invalid(format!("node {} ({}): zero pubkey", n.id, n.name)));
+                }
             }
         }
         let mut nsd_names = BTreeSet::new();
@@ -1522,6 +1552,7 @@ impl ClusterConfig {
             version: String::new(),
             level: 0,
             mounted: Vec::new(),
+            pubkey: String::new(),
         });
         next.nodes.sort_by_key(|n| n.id);
         self.slots_kept(&next)?;
@@ -2318,14 +2349,26 @@ impl ClusterConfig {
         Ok(out_ver)
     }
 
-    /// The membership view for node `local` (§14.3). In this build every
-    /// configured node is a member.
+    /// The membership view for node `local` (§14.3).
     pub fn membership(&self, local: u32) -> Result<Membership, ConfigError> {
-        let mut members: Vec<Member> = self
-            .nodes
-            .iter()
-            .filter(|n| !n.down)
-            .map(|n| Member {
+        self.membership_with_key(local, [0; 32])
+    }
+
+    /// The membership view for node `local` carrying its local X25519 private
+    /// key (`node_privkey`) and every member's published X25519 public key (§20.2).
+    pub fn membership_with_key(
+        &self,
+        local: u32,
+        node_privkey: [u8; 32],
+    ) -> Result<Membership, ConfigError> {
+        let mut members: Vec<Member> = Vec::new();
+        for n in self.nodes.iter().filter(|n| !n.down) {
+            let pubkey = if n.pubkey.is_empty() {
+                [0; 32]
+            } else {
+                parse_hex32(&n.pubkey)?
+            };
+            members.push(Member {
                 node: n.id,
                 tcp: socket_to_endpoint(n.data),
                 extra_tcp: n
@@ -2335,8 +2378,9 @@ impl ClusterConfig {
                     .map(socket_to_endpoint)
                     .collect(),
                 incarnation: n.incarnation,
-            })
-            .collect();
+                pubkey,
+            });
+        }
         members.sort_by_key(|m| m.node);
         let m = Membership {
             cluster_id: self.cluster_id()?,
@@ -2346,6 +2390,7 @@ impl ClusterConfig {
             // The daemon adds the cluster key (it is not in the
             // replicated configuration).
             auth_key: [0; 32],
+            node_privkey,
             ping_ms: u32::try_from(self.params.ping_ms).unwrap_or(u32::MAX),
             peer_timeout_ms: u32::try_from(self.params.peer_timeout_ms).unwrap_or(u32::MAX),
         };
@@ -2365,6 +2410,19 @@ pub fn parse_hex16(s: &str) -> Result<[u8; 16], ConfigError> {
         return Err(bad());
     }
     let mut out = [0u8; 16];
+    for (o, ch) in out.iter_mut().zip(s.as_bytes().chunks(2)) {
+        let t = std::str::from_utf8(ch).map_err(|_| bad())?;
+        *o = u8::from_str_radix(t, 16).map_err(|_| bad())?;
+    }
+    Ok(out)
+}
+
+pub fn parse_hex32(s: &str) -> Result<[u8; 32], ConfigError> {
+    let bad = || invalid(format!("key {s:?} is not 64 hex digits"));
+    if s.len() != 64 || !s.is_ascii() {
+        return Err(bad());
+    }
+    let mut out = [0u8; 32];
     for (o, ch) in out.iter_mut().zip(s.as_bytes().chunks(2)) {
         let t = std::str::from_utf8(ch).map_err(|_| bad())?;
         *o = u8::from_str_radix(t, 16).map_err(|_| bad())?;
@@ -3348,5 +3406,57 @@ mod tests {
         let op2 = c.ops.iter().find(|o| o.id == id2).unwrap();
         assert_eq!(op2.stage, AdminOpStage::Recovering);
         assert_eq!(c.op_coordinator(op2), Some(2));
+    }
+
+    #[test]
+    fn s3_secrets_redacted_for_non_s3_nodes() {
+        let mut c = ClusterConfig::new("sec", [0x88; 16]);
+        c.add_node(Some(1), "s3-gw", parse_endpoint("10.0.0.1").unwrap(), true)
+            .unwrap();
+        c.add_node(
+            Some(2),
+            "storage-only",
+            parse_endpoint("10.0.0.2").unwrap(),
+            true,
+        )
+        .unwrap();
+        c.s3.nodes = vec!["s3-gw".into()];
+        c.s3.accounts.push(crate::s3::S3Account {
+            name: "app".into(),
+            uid: 1000,
+            gid: 1000,
+            keys: vec![crate::s3::S3Key {
+                access: "AKIAIOSFODNN7EXAMPLE".into(),
+                secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+            }],
+            ..Default::default()
+        });
+        c.s3.buckets.push(crate::s3::S3Bucket {
+            name: "data-bkt".into(),
+            account: "app".into(),
+            path: "/mnt/tess/data-bkt".into(),
+            ..Default::default()
+        });
+        c.validate().unwrap();
+
+        let dir = std::env::temp_dir().join(format!("tess-s3-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p_s3 = dir.join("s3.toml");
+        let p_non = dir.join("non.toml");
+        c.store_for_node(&p_s3, "s3-gw").unwrap();
+        c.store_for_node(&p_non, "storage-only").unwrap();
+
+        let txt_s3 = std::fs::read_to_string(&p_s3).unwrap();
+        let txt_non = std::fs::read_to_string(&p_non).unwrap();
+        assert!(txt_s3.contains("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"));
+        assert!(!txt_non.contains("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"));
+        assert!(!txt_non.contains("AKIAIOSFODNN7EXAMPLE"));
+        // Both files must still parse cleanly via ClusterConfig::load (so tess-s3d reloads).
+        let loaded_s3 = ClusterConfig::load(&p_s3).unwrap();
+        let loaded_non = ClusterConfig::load(&p_non).unwrap();
+        assert_eq!(loaded_s3.s3.accounts.len(), 1);
+        assert!(loaded_non.s3.accounts.is_empty());
+        assert_eq!(loaded_non.s3.nodes, vec!["s3-gw"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

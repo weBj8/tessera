@@ -153,6 +153,8 @@ pub struct Member {
     /// Bumped every time the node rejoins after being declared failed: a
     /// new incarnation holds none of the old one's tokens (§14.3).
     pub incarnation: u32,
+    /// Per-node X25519 identity public key (§20.2; all zero: legacy shared-key mode).
+    pub pubkey: [u8; 32],
 }
 
 impl Member {
@@ -178,6 +180,8 @@ pub struct Membership {
     pub members: Vec<Member>,
     /// Cluster key for authenticated transport (§20.2); all zero: none.
     pub auth_key: [u8; 32],
+    /// This node's local X25519 identity private key (§20.2; all zero: legacy mode).
+    pub node_privkey: [u8; 32],
     /// Ping interval of idle peers and dial retry interval, ms (0: 1000).
     pub ping_ms: u32,
     /// A peer silent this long is down, ms (0: 5000) (§13.3).

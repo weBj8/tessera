@@ -15,9 +15,15 @@ use std::path::{Path, PathBuf};
 use tess_proto::auth::{KEY_LEN, Key};
 
 pub const KEY_FILE: &str = "cluster.key";
+/// Per-node X25519 identity private key (§20.2, §20.5), mode 0600.
+pub const NODE_KEY_FILE: &str = "node.key";
 
 pub fn path(dir: &Path) -> PathBuf {
     dir.join(KEY_FILE)
+}
+
+pub fn node_key_path(dir: &Path) -> PathBuf {
+    dir.join(NODE_KEY_FILE)
 }
 
 /// Parse 64 hex digits.
@@ -79,6 +85,34 @@ pub fn generate() -> io::Result<Key> {
     let mut k = [0u8; KEY_LEN];
     fs::File::open("/dev/urandom")?.read_exact(&mut k)?;
     Ok(k)
+}
+
+/// Load this node's X25519 private key (`<dir>/node.key`), generating and
+/// persisting a fresh mode-0600 key if it does not exist yet (§20.2).
+pub fn load_or_generate_node_key(dir: &Path) -> io::Result<Key> {
+    let p = node_key_path(dir);
+    match fs::read_to_string(&p) {
+        Ok(t) => parse(&t),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)?;
+            let k = generate()?;
+            let tmp = p.with_extension("tmp");
+            {
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&tmp)?;
+                f.write_all(format(&k).as_bytes())?;
+                f.write_all(b"\n")?;
+                f.sync_all()?;
+            }
+            fs::rename(&tmp, &p)?;
+            Ok(k)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]

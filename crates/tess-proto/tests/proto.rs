@@ -597,8 +597,15 @@ fn split_frame_matches_contiguous_wire_bytes() {
         let mut s1 = Session::derive(&[7; 32], 1, 2, &[3; 16], &[4; 16], 1);
         let mut s2 = Session::derive(&[7; 32], 1, 2, &[3; 16], &[4; 16], 1);
         let full_s = frame::build_sealed(h, &body, &bulk, &mut s1).unwrap();
-        let sp_s =
-            frame::build_split(h, &body, bulk.len() as u32, Some(crc), Some(&mut s2)).unwrap();
+        let sp_s = frame::build_split_with_bulk(
+            h,
+            &body,
+            &bulk,
+            bulk.len() as u32,
+            Some(crc),
+            Some(&mut s2),
+        )
+        .unwrap();
         let mut joined_s = Vec::new();
         joined_s.extend_from_slice(&sp_s.head[..sp_s.head_len]);
         joined_s.extend_from_slice(&bulk);
