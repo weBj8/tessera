@@ -88,6 +88,19 @@ impl Cluster {
     /// [`Cluster::build`] with `n_disks` disks, the file system on the
     /// first `fs_disks` (the others to add).
     fn build_disks(n: usize, n_disks: usize, fs_disks: usize, copies: u8) -> Self {
+        Self::build_on(n, n_disks, fs_disks, copies, None)
+    }
+
+    /// [`Cluster::build_disks`] on disks that hold `used` already (what
+    /// they held is not cleared: a file system made on disks that had
+    /// one).
+    fn build_on(
+        n: usize,
+        n_disks: usize,
+        fs_disks: usize,
+        copies: u8,
+        used: Option<Vec<Vec<u8>>>,
+    ) -> Self {
         let sizes = &[96 * MB, 96 * MB, 96 * MB][..n_disks];
         let labels: Vec<NsdLabel> = sizes
             .iter()
@@ -95,7 +108,7 @@ impl Cluster {
             .map(|(i, s)| NsdLabel::new([i as u8 + 1; 16], [9; 16], *s, 4096, 1).unwrap())
             .collect();
         let mut c = Self {
-            disks: sizes.iter().map(|s| vec![0; *s as usize]).collect(),
+            disks: used.unwrap_or_else(|| sizes.iter().map(|s| vec![0; *s as usize]).collect()),
             labels,
             fs_id: [0; 16],
             nodes: Vec::new(),
@@ -2887,5 +2900,61 @@ fn revoking_meta_token_blocks_concurrent_dirtying_until_end_revoke() {
 
     for i in 0..2 {
         c.op(i, |f| f.unmount(now())).unwrap();
+    }
+}
+
+/// A file system made on disks that held one before (§7.5): the blocks
+/// its inode file grows into still hold the old one's inode records, at
+/// the same place, valid by their checksums, until the transaction that
+/// maps a block has zeroed it. The first create in a block made its first
+/// record and read the rest of the block ahead before that; stopped on
+/// `Need` (its directory block), it left those reads queued, and the
+/// operation's next run found the old records cached: inodes "free" by
+/// the map whose records were files with blocks. A device node made
+/// there kept the old pointers, and freeing it freed blocks of the new
+/// file system that were free, or another file's.
+#[test]
+fn a_new_inode_file_block_is_not_read_before_it_is_zeroed() {
+    let mut c = Cluster::with_copies(3, 2);
+    let mut old = Vec::new();
+    for i in 0..20 {
+        let f = c
+            .create(2, ROOT, &format!("a{i}"), mode::S_IFREG | 0o644)
+            .unwrap();
+        for b in 0..2u64 {
+            c.op(2, |x| x.map(f, b, true)).unwrap();
+        }
+        old.push(f);
+    }
+    for i in 0..3 {
+        c.op(i, |x| x.unmount(now())).unwrap();
+    }
+    let used = c.disks.clone();
+    drop(c);
+
+    let mut c = Cluster::build_on(3, 3, 3, 2, Some(used));
+    c.prefetch = true;
+    let mut new = Vec::new();
+    for i in 0..30 {
+        let f = c
+            .create(2, ROOT, &format!("b{i}"), mode::S_IFCHR | 0o644)
+            .unwrap();
+        // A record of its own: first generation, nothing mapped.
+        let a = c.op(2, |x| x.getattr(f)).unwrap();
+        assert_eq!((a.generation, a.blocks), (1, 0), "inode {f}");
+        new.push(f);
+    }
+    // The same inodes as before, in the same blocks.
+    assert_eq!(new[..old.len()], old[..]);
+    assert_eq!(c.nodes[2].as_mut().unwrap().take_stale_rec(), None);
+    for (i, f) in new.iter().enumerate() {
+        c.unlink(2, ROOT, &format!("b{i}"), false)
+            .unwrap_or_else(|e| panic!("freeing inode {f}: {e:?}"));
+    }
+    c.op(2, |x| x.sync()).unwrap();
+    let r = c.op(2, |x| x.fsck(false)).unwrap();
+    assert!(r.clean(), "{:?}", r.problems);
+    for i in 0..3 {
+        c.op(i, |x| x.unmount(now())).unwrap();
     }
 }

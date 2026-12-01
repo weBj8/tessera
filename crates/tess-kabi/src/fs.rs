@@ -5224,6 +5224,21 @@ pub unsafe extern "C" fn tess_fs_revoke_needs_commit(
     }
 }
 
+/// An inode that was allocated from a record that was not free with an
+/// empty tail (`Fs::take_stale_rec`, §7.5; the allocation made it so),
+/// for the kernel log: 0 when there is none.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_take_stale_rec(f: *mut tess_fs) -> u64 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return 0;
+    };
+    f.fs.as_mut().and_then(|x| x.take_stale_rec()).unwrap_or(0)
+}
+
 /// Make replay of this node's journal a no-op (after a sync), before the
 /// metadata token is given up.
 ///

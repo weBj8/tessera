@@ -3305,6 +3305,16 @@ void tess_fs_tok_end_revoke(struct tess_fs *f,
 bool tess_fs_revoke_needs_commit(struct tess_fs *f, uint32_t key_type, uint64_t ino);
 
 /**
+ * An inode that was allocated from a record that was not free with an
+ * empty tail (`Fs::take_stale_rec`, §7.5; the allocation made it so),
+ * for the kernel log: 0 when there is none.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint64_t tess_fs_take_stale_rec(struct tess_fs *f);
+
+/**
  * Make replay of this node's journal a no-op (after a sync), before the
  * metadata token is given up.
  *

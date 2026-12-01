@@ -7938,3 +7938,82 @@ fn revoke_commit_skips_mark_missed_without_token_acquire() {
     let copies = drive(&mut fs, &mut d, |x| x.debug_block_copies(f)).unwrap();
     assert!(copies[0].is_stale(1));
 }
+
+/// Put back on disk the record unit of `ino` as `before` had it: the copy
+/// of the unit a node holds that is older than what is home (§9.4).
+fn restore_record_unit(d: &mut Disks, before: &[Vec<u8>], ino: u64) {
+    const REC: usize = 1024;
+    const UNIT: usize = 2048;
+    let mut found = 0;
+    for (disk, old) in before.iter().enumerate() {
+        for at in (0..old.len() - UNIT + 1).step_by(UNIT) {
+            if old[at..at + UNIT] == d.data[disk][at..at + UNIT] {
+                continue;
+            }
+            let has = (0..UNIT).step_by(REC).any(|o| {
+                matches!(
+                    tess_format::inode::read_record(&old[at + o..at + o + REC], ino),
+                    Ok(Some(r)) if !r.is_free()
+                )
+            });
+            if has {
+                d.data[disk][at..at + UNIT].copy_from_slice(&old[at..at + UNIT]);
+                found += 1;
+            }
+        }
+    }
+    assert!(found > 0, "no copy of inode {ino}'s record unit changed");
+}
+
+/// A new inode starts from an empty tail (§7.5). Freeing an inode clears
+/// its tail, but a node that allocates it again from a copy of the record
+/// unit older than the free found the old file's block pointers there:
+/// a device node kept them all, a long symbolic link took the first for
+/// its target's block, and freeing either freed blocks that were free
+/// already (`NoEnt`), or by then another file's.
+#[test]
+fn an_inode_allocated_again_starts_from_an_empty_tail() {
+    for long_link in [false, true] {
+        let mut d = Disks::new(&[64 * MB]);
+        let id = d.mkfs(1);
+        let mut fs = d.mount(id, 0);
+        let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG | 0o644).unwrap();
+        write_file(&mut fs, &mut d, f, &vec![7u8; 200_000]);
+        drive(&mut fs, &mut d, |x| x.unlink(ROOT, b"f", false, now())).unwrap();
+        sync(&mut fs, &mut d);
+        drive(&mut fs, &mut d, |x| x.checkpoint()).unwrap();
+        // The unlinked file's record, with its pointers, is home.
+        let before = d.data.clone();
+        drive(&mut fs, &mut d, |x| x.free_inode(f)).unwrap();
+        drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+        drop(fs);
+        restore_record_unit(&mut d, &before, f);
+
+        let mut fs = d.mount(id, 0);
+        let n = if long_link {
+            drive(&mut fs, &mut d, |x| {
+                x.symlink(ROOT, b"n", &[b'x'; 3000], NewLink::default(), now())
+            })
+            .unwrap()
+            .ino
+        } else {
+            create(&mut fs, &mut d, ROOT, "n", mode::S_IFCHR | 0o644).unwrap()
+        };
+        assert_eq!(n, f, "the freed inode is allocated again");
+        assert_eq!(fs.take_stale_rec(), Some(f));
+        assert_eq!(fs.take_stale_rec(), None);
+        if long_link {
+            let t = drive(&mut fs, &mut d, |x| x.readlink(n)).unwrap();
+            assert_eq!(t, vec![b'x'; 3000]);
+        }
+        sync(&mut fs, &mut d);
+        let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+        assert!(r.clean(), "{:?}", r.problems);
+        drive(&mut fs, &mut d, |x| x.unlink(ROOT, b"n", false, now())).unwrap();
+        drive(&mut fs, &mut d, |x| x.free_inode(n)).unwrap();
+        sync(&mut fs, &mut d);
+        let r = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+        assert!(r.clean(), "{:?}", r.problems);
+        drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    }
+}

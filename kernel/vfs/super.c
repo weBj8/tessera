@@ -81,6 +81,22 @@ static void tess_free_inode(struct inode *inode)
 }
 
 /*
+ * An inode free by the inode map was allocated from a record that was not
+ * a free one with an empty tail (§7.5): a record this node should not
+ * have had, a copy of its unit older than the free or what the block held
+ * before it was the inode file's. The allocation made it free; the log
+ * says so. Mount locked.
+ */
+static void log_stale_recs(struct tess_sb *s)
+{
+	u64 ino;
+
+	while ((ino = tess_fs_take_stale_rec(s->fs)))
+		pr_err("tessera: inode %llu was allocated from a record that was not free (cleared)\n",
+		       ino);
+}
+
+/*
  * Commit every dirty unit, its I/O run without the mount lock: writers,
  * writeback, lookups and the pieces' home writes go on meanwhile (the
  * core keeps the committed units cached and its freed blocks unused
@@ -103,6 +119,7 @@ static int commit_unlocked_flushed(struct tess_sb *s, bool full,
 	bool group_flushed = false;
 	int err, ioerr;
 
+	log_stale_recs(s);
 	if (flushed_files)
 		*flushed_files = false;
 	while (READ_ONCE(s->committing) && s->commit_starter != current) {

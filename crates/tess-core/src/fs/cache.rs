@@ -323,6 +323,9 @@ pub struct Cache {
     pub retry: BTreeMap<Loc, (u8, Alts)>,
     /// Copies found bad and rewritten from the good one read after them.
     pub heal: Vec<(Loc, Vec<u8>)>,
+    /// Inodes allocated from a record that was not free with an empty
+    /// tail (made so, [`Cache::note_stale_rec`]): the embedder logs them.
+    pub stale_recs: Vec<u64>,
     /// Reads requested by failed operations: loc → length.
     wanted: BTreeMap<Loc, u32>,
     /// Reads running without the mount lock ([`Cache::rd_begin`]).
@@ -357,6 +360,7 @@ impl Cache {
             ifile_root: None,
             retry: BTreeMap::new(),
             heal: Vec::new(),
+            stale_recs: Vec::new(),
             vclock: 0,
             trace: false,
             events: Vec::new(),
@@ -675,6 +679,18 @@ impl Cache {
             self.wanted.insert(loc, len);
         }
         Ok(())
+    }
+
+    /// Forget the reads asked for in `[at, at + len)`.
+    pub fn unwant_range(&mut self, at: Loc, len: u64) {
+        if self.wanted.is_empty() {
+            return;
+        }
+        let end = Loc::new(at.disk, at.off.saturating_add(len));
+        let gone: Vec<Loc> = self.wanted.range(at..end).map(|(l, _)| *l).collect();
+        for l in gone {
+            self.wanted.remove(&l);
+        }
     }
 
     /// Bytes of reads asked for and not queued yet.
@@ -1064,6 +1080,16 @@ impl Cache {
             base,
             lsn,
         });
+    }
+
+    /// The record of inode `ino`, free by the inode map, was not a free
+    /// record with an empty tail when the inode was allocated (the first
+    /// few are kept for the embedder's log).
+    pub fn note_stale_rec(&mut self, ino: u64) {
+        // Once, however often the operation runs before it gets on.
+        if self.stale_recs.len() < 16 && !self.stale_recs.contains(&ino) {
+            self.stale_recs.push(ino);
+        }
     }
 
     /// Queue a traced event (dropped past 64k events not taken).

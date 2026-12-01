@@ -813,6 +813,13 @@ impl Fs {
         core::mem::take(&mut self.why)
     }
 
+    /// An inode allocated from a record that was not free with an empty
+    /// tail (made so by the allocation, §7.5): `None` when there is none
+    /// to report.
+    pub fn take_stale_rec(&mut self) -> Option<u64> {
+        self.cache.stale_recs.pop()
+    }
+
     pub fn is_failed(&self) -> bool {
         self.failed
     }
@@ -1785,6 +1792,40 @@ impl Fs {
         out.ok_or(FsError::Corrupt)
     }
 
+    /// A transaction zeroes `len` bytes at `loc` (a block it allocated,
+    /// §7.5): until that zeroing ran, the range holds what it held before
+    /// the allocation, which is nothing of this file system. Units the
+    /// cache has of it go (they are clean: the transaction's own are
+    /// dirty), reads of it that run without the mount lock are not
+    /// installed, and reads asked for or queued are dropped; the
+    /// operations that want them ask again and read after the zeroing.
+    #[inline(never)]
+    fn forget_zeroed(&mut self, loc: Loc, len: u64) {
+        self.cache.forget_range(loc.disk, loc.off, len);
+        self.cache.unwant_range(loc, len);
+        let end = loc.off.saturating_add(len);
+        let rq = &mut self.rq;
+        let mut dropped = 0u64;
+        self.queue.retain(|io| {
+            let IoReq::Read { loc: r, len: n, .. } = io else {
+                return true;
+            };
+            let unit = rq.redirect.get(r).copied().unwrap_or(*r);
+            let total = rq
+                .merged
+                .get(&unit)
+                .map_or(u64::from(*n), |p| p.iter().map(|x| u64::from(*x)).sum());
+            let hit = unit.disk == loc.disk && unit.off < end && unit.off + total > loc.off;
+            if hit {
+                rq.merged.remove(&unit);
+                rq.redirect.remove(r);
+                dropped += u64::from(*n);
+            }
+            !hit
+        });
+        self.queued_reads = self.queued_reads.saturating_sub(dropped);
+    }
+
     // `tx` and `saved` stay boxed so `run_dyn` never unboxes them onto the kernel stack.
     #[inline(never)]
     #[allow(clippy::boxed_local)]
@@ -1825,6 +1866,7 @@ impl Fs {
                     self.miss_on_down(*ino);
                 }
                 for (loc, alt, len) in eff.zero {
+                    self.forget_zeroed(loc, len);
                     self.queue.push_back(IoReq::Zero { loc, len, alt });
                 }
                 for c in eff.copy {
@@ -1845,6 +1887,11 @@ impl Fs {
                 self.alloc.allocated_on(&eff.allocated_disks);
             }
             Some(e) => {
+                // It asked for no read inside a block it allocated (the
+                // block is not its own once it is undone).
+                for (loc, _, len) in &tx.zero {
+                    self.cache.unwant_range(*loc, *len);
+                }
                 tx.discard(&mut self.cache);
                 self.alloc.restore(*saved);
                 for k in core::mem::take(&mut self.alloc.segs_added) {
@@ -6882,7 +6929,14 @@ pub(super) fn prefetch_recs(c: &mut Ctx<'_>, ino: u64) -> Result<(), FsError> {
         return Ok(());
     }
     let (loc, _) = c.inode_loc(ino)?;
-    if c.cache.contains(loc) {
+    // Cached: nothing to read. Made by this transaction (the first
+    // record of an inode file block it has just mapped): nothing of that
+    // block is on disk yet, not even its zeroes, and what a read finds
+    // there is what the block held before, records of a file system the
+    // disk had earlier among it. Such a read outlives the transaction
+    // when it stops on `Need`, and its units are cached when the
+    // operation runs again and maps the block anew (§7.5).
+    if c.cache.contains(loc) || c.tx.has(loc) {
         return Ok(());
     }
     let ipb = c.geo.inodes_per_block();
@@ -6997,11 +7051,37 @@ pub(super) fn init_record(c: &mut Ctx<'_>, ino: u64) -> Result<u32, FsError> {
     c.rec_for_change(ino)?;
     prefetch_recs(c, ino)?;
     let rec = c.rec(ino)?;
-    Ok(match inode::read_record(rec, ino) {
-        Ok(Some(old)) => old.generation.wrapping_add(1).max(1),
-        // Never used, or garbage in a slot that was never initialized.
-        _ => 1,
-    })
+    // Never used, or garbage in a slot that was never initialized: no
+    // record.
+    let old = inode::read_record(rec, ino).ok().flatten();
+    let gen_ = old
+        .as_ref()
+        .map_or(1, |o| o.generation.wrapping_add(1).max(1));
+    // The new inode starts from a free record with an empty tail (§7.5):
+    // its creator writes the fixed part and, for its kind, inline data or
+    // a target, and block pointers left in the tail would be taken for the
+    // new file's. Freeing an inode leaves its record so; one that is not
+    // is a record this node should not have: a copy of the unit older
+    // than the free, or what the block held before it was the inode
+    // file's. The inode map says the inode is free: its record is made so
+    // (there is no usage of it to take back) and the inode is reported.
+    let in_use = old.as_ref().is_some_and(|o| !o.is_free());
+    if in_use || inode::tail(rec)?.iter().any(|b| *b != 0) {
+        let rec = c.rec_mut(ino)?;
+        inode::tail_mut(rec)?.fill(0);
+        if let Some(mut o) = old {
+            o.mode = 0;
+            o.nlink = 0;
+            o.size = 0;
+            o.nsub = 0;
+            o.levels = 0;
+            o.flags = 0;
+            o.xattr_len = 0;
+            inode::write_record(rec, ino, &o)?;
+            c.cache.note_stale_rec(ino);
+        }
+    }
+    Ok(gen_)
 }
 
 /// Allocate an inode and prepare its record, falling back to the inode
