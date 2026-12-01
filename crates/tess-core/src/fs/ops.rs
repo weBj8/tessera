@@ -7737,7 +7737,8 @@ impl<L: LockBackend> Fs<L> {
                     } else {
                         super::alloc::RESERVE_BLOCKS
                     };
-                    f.saturating_sub(rsv)
+                    let margin = crate::allocmgr::dirty_safety_margin(f);
+                    f.saturating_sub(rsv.saturating_add(margin))
                 })
                 .min()
         });

@@ -3217,6 +3217,20 @@ static ssize_t tess_write_space(struct inode *inode, loff_t pos, size_t len)
 		return len;
 	}
 
+	/*
+	 * Flush this inode's unreserved dirty pages before synchronously
+	 * preallocating new blocks: otherwise `tess_fs_alloc_range` would
+	 * consume the free blocks promised to those dirty pages (§10.6),
+	 * causing writeback / `syncfs` to hit ENOSPC later.
+	 */
+	if (atomic64_read(&ti->unres_blocks) > 0) {
+		err = filemap_write_and_wait(inode->i_mapping);
+		if (err)
+			return err;
+		if (!mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY))
+			tess_dirty_release_inode(inode, 0, true);
+	}
+
 	tess_reap_flush(s);
 	for (b = first; b < last;) {
 		n = single ? 1 : min_t(u64, last - b, TESS_RANGE_CHUNK);
