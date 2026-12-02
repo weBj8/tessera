@@ -37,9 +37,21 @@ pub const MAX_FSET_NAME: usize = 64;
 
 /// Maximum blocks freed in one resumable step of `fileset_delete_step`.
 const FSET_DEL_BLOCKS: u64 = 512;
-/// Maximum inodes freed in one resumable step of `fileset_delete_step`.
-const FSET_DEL_INODES: usize = 32;
-/// Maximum inode allocation map regions scanned in one step.
+/// Maximum inodes freed in one resumable purge/tree step of `fileset_delete_step`.
+/// Kept small so `InodeRec`/`InodeObj`/`InoRegion`/`Alloc`/`Quota`/`Shadow`
+/// tokens stay well below kernel `TESS_TOKSET_MAX` (64).
+const FSET_DEL_PURGE_INODES: usize = 4;
+/// Maximum inodes inspected in one read-only scan step of `fileset_delete_step`
+/// (`<= 32` `InodeRec` tokens + `<= 8` `InoRegion` tokens < `TESS_TOKSET_MAX`).
+const FSET_DEL_SCAN_INODES: usize = 32;
+/// Maximum inode allocation map regions scanned in one step of `fileset_delete_step`.
+const FSET_DEL_SCAN_REGIONS: u32 = 8;
+/// Persist `del_cursor` to `FSETTAB` at least every this many inodes scanned
+/// during a fallback inode-map scan, bounding crash-recovery rescan work.
+const FSET_DEL_CKPT_STRIDE: u64 = 16 * (INOS_PER_REGION as u64);
+/// Maximum directory depth tracked during bottom-up tree deletion.
+const FSET_DEL_MAX_DEPTH: usize = 4096;
+/// Maximum inode allocation map regions scanned in one step of `activate_fileset_links_step`.
 const FSET_SCAN_REGIONS: u32 = 16;
 /// Maximum user inodes inspected in one step of `activate_fileset_links_step`.
 const FSET_SCAN_INODES: usize = 256;
@@ -56,6 +68,23 @@ pub(super) struct LinkScan {
     spaces: Vec<(u32, u32)>,
     scan_done: bool,
     charged: Option<Vec<FilesetEntry>>,
+}
+
+/// Transient progress of [`Fs::fileset_delete_step`] across bounded steps and
+/// `Need` / `NeedTok` retries (§16.2).
+#[derive(Debug, Default)]
+pub(super) struct DelScan {
+    fset_id: u32,
+    dir_stack: Vec<u64>,
+    tree_done: bool,
+    orphan_cursor: u64,
+    orphan_done: bool,
+    need_full_scan: Option<bool>,
+    full_cursor: u64,
+    last_ckpt: u64,
+    need_ckpt: bool,
+    pending: VecDeque<u64>,
+    ready_finish: bool,
 }
 
 /// Creation options for [`Fs::fileset_create_unlinked`], [`Fs::fileset_create_at`]
@@ -1051,19 +1080,156 @@ impl<L: crate::sync::LockBackend> Fs<L> {
     /// One bounded, crash-resumable step of deleting fileset `name` (§16.2);
     /// returns `true` once the fileset and all of its inodes are gone.
     ///
-    /// - An *unlinked* fileset (empty or non-empty) transitions to `DELETING`
-    ///   and frees its blocks and inodes in bounded batches, preserving blocks
-    ///   and records still shared with older snapshots.
     /// - An *empty linked* fileset turns its root back into an ordinary
     ///   directory of the parent fileset; a non-empty linked fileset fails
-    ///   with `Busy` (unlink it first).
+    ///   with `NotEmpty` (unlink it first).
+    /// - An *unlinked* fileset (empty or non-empty) marks `DELETING` under
+    ///   the barrier in `XW`, then removes entries bottom-up from its root
+    ///   directory and sweeps `UsedFlagged` orphans under the barrier in `RO`
+    ///   (falling back to a bounded inode-map scan only if needed), and
+    ///   finally purges `root_ino` and removes the entry under the barrier
+    ///   in `XW`.
     #[inline(never)]
     pub fn fileset_delete_step(&mut self, name: &[u8]) -> Result<bool, FsError> {
         self.ready()?;
         check_fset_name(name)?;
-        let n_reg = self.geometry().ok_or(FsError::Stale)?.n_ino_regions;
+        let (n_reg, block_shift) = {
+            let g = self.geometry().ok_or(FsError::Stale)?;
+            (g.n_ino_regions, g.block_shift)
+        };
         let max_ino = u64::from(n_reg) * u64::from(INOS_PER_REGION);
-        let (done, synced, v) = self.freeing(|f| {
+        let res = self.fileset_delete_step_inner(name, n_reg, block_shift, max_ino);
+        if let Err(ref e) = res
+            && !matches!(
+                e,
+                FsError::Need
+                    | FsError::NeedTok
+                    | FsError::NeedDisk
+                    | FsError::NeedCommit
+                    | FsError::NeedDrain
+                    | FsError::NeedAlloc
+            )
+        {
+            self.del_scan = None;
+        }
+        res
+    }
+
+    #[inline(never)]
+    fn fileset_delete_step_inner(
+        &mut self,
+        name: &[u8],
+        n_reg: u32,
+        block_shift: u8,
+        max_ino: u64,
+    ) -> Result<bool, FsError> {
+        let e = self.run(|c| {
+            let v = c.filesets()?;
+            let i = v
+                .iter()
+                .position(|e| name_of(e) == name && e.id != 0)
+                .ok_or(FsError::NoEnt)?;
+            let e = *v.get(i).ok_or(FsError::Corrupt)?;
+            check_deletable_fileset(c, &v, &e)?;
+            Ok(e)
+        })?;
+        // Legacy / convenience path: empty linked fileset demotes root_ino.
+        if e.flags & fset_flags::UNLINKED == 0 {
+            self.del_scan = None;
+            return self.fileset_delete_linked(name);
+        }
+        // Step 1: mark `DELETING` under `barrier XW` (and fast-skip empty independent spaces).
+        if e.flags & fset_flags::DELETING == 0 {
+            self.del_scan = None;
+            return self.fileset_delete_begin(name, max_ino);
+        }
+        // Initialize or synchronize transient scan state for this `DELETING` fileset.
+        let need_init = self.del_scan.as_ref().is_none_or(|s| s.fset_id != e.id);
+        if need_init {
+            let skip_all = e.del_cursor >= max_ino;
+            let start = e.del_cursor.max(sysino::FIRST_USER);
+            self.del_scan = Some(Box::new(DelScan {
+                fset_id: e.id,
+                dir_stack: if skip_all {
+                    Vec::new()
+                } else {
+                    alloc::vec![e.root_ino]
+                },
+                tree_done: skip_all,
+                orphan_cursor: sysino::FIRST_USER,
+                orphan_done: skip_all,
+                need_full_scan: if skip_all { Some(false) } else { None },
+                full_cursor: start,
+                last_ckpt: start,
+                need_ckpt: false,
+                pending: VecDeque::new(),
+                ready_finish: skip_all,
+            }));
+        } else if let Some(scan) = self.del_scan.as_mut()
+            && e.del_cursor > scan.full_cursor
+        {
+            scan.full_cursor = e.del_cursor;
+            scan.last_ckpt = e.del_cursor;
+            scan.pending.retain(|&ino| ino >= e.del_cursor);
+            if e.del_cursor >= max_ino {
+                scan.tree_done = true;
+                scan.dir_stack.clear();
+                scan.orphan_done = true;
+                scan.need_full_scan = Some(false);
+                scan.ready_finish = true;
+            }
+        }
+        // Dispatch exactly ONE bounded sub-step per `fileset_delete_step` call so
+        // kernel `TESS_RUN` releases `tess_tokset` and `s->lock` between steps.
+        let (tree_done, pending_nonempty, orphan_done, need_full, need_ckpt, ready_finish) = {
+            let s = self.del_scan.as_ref().ok_or(FsError::Corrupt)?;
+            (
+                s.tree_done,
+                !s.pending.is_empty(),
+                s.orphan_done,
+                s.need_full_scan,
+                s.need_ckpt,
+                s.ready_finish,
+            )
+        };
+        if !tree_done {
+            return self.fileset_delete_tree_step(e.id);
+        }
+        if pending_nonempty {
+            return self.fileset_delete_purge_batch(name, e.id, need_full == Some(true));
+        }
+        if !orphan_done {
+            return self.fileset_delete_scan_batch(
+                e.id,
+                e.root_ino,
+                n_reg,
+                block_shift,
+                max_ino,
+                true,
+            );
+        }
+        if need_full.is_none() {
+            return self.fileset_delete_decide_fallback(&e);
+        }
+        if need_full == Some(true) && !ready_finish {
+            if need_ckpt {
+                return self.fileset_delete_ckpt(name, e.id);
+            }
+            return self.fileset_delete_scan_batch(
+                e.id,
+                e.root_ino,
+                n_reg,
+                block_shift,
+                max_ino,
+                false,
+            );
+        }
+        self.fileset_delete_finish(name, max_ino)
+    }
+
+    #[inline(never)]
+    fn fileset_delete_linked(&mut self, name: &[u8]) -> Result<bool, FsError> {
+        let v = self.freeing(|f| {
             f.run(|c| {
                 let mut v = c.filesets()?;
                 let i = v
@@ -1071,128 +1237,459 @@ impl<L: crate::sync::LockBackend> Fs<L> {
                     .position(|e| name_of(e) == name && e.id != 0)
                     .ok_or(FsError::NoEnt)?;
                 let e = *v.get(i).ok_or(FsError::Corrupt)?;
-                let spaces = super::snap::fileset_spaces(&v);
-                let sp_of = |fid: u32| {
-                    spaces
-                        .binary_search_by_key(&fid, |(x, _)| *x)
-                        .ok()
-                        .and_then(|idx| spaces.get(idx))
-                        .map_or(0, |(_, s)| *s)
+                check_deletable_fileset(c, &v, &e)?;
+                if e.flags & fset_flags::UNLINKED != 0 {
+                    return Err(FsError::Inval);
+                }
+                if c.geo.space_of_fileset(e.id) != 0 || c.has_fileset_links {
+                    c.need(barrier_key(), Mode::Xw)?;
+                }
+                if !c.dir_is_empty(e.root_ino)? {
+                    return Err(FsError::NotEmpty);
+                }
+                v.remove(i);
+                let mut d = c.inode(e.root_ino)?;
+                d.fileset = e.parent;
+                d.flags &= !iflags::FSET_ROOT;
+                c.put_inode(e.root_ino, &d)?;
+                if e.flags & fset_flags::INDEPENDENT != 0 {
+                    c.clear_space_ledger(e.id)?;
+                }
+                c.put_filesets(&v)?;
+                Ok(v)
+            })
+        })?;
+        self.set_fileset_spaces(&v);
+        Ok(true)
+    }
+
+    #[inline(never)]
+    fn fileset_delete_begin(&mut self, name: &[u8], max_ino: u64) -> Result<bool, FsError> {
+        // Fold local uncommitted space ledger deltas before inspecting space usage.
+        self.sync()?;
+        let v = self.run(|c| {
+            c.need(barrier_key(), Mode::Xw)?;
+            let mut v = c.filesets()?;
+            let i = v
+                .iter()
+                .position(|e| name_of(e) == name && e.id != 0)
+                .ok_or(FsError::NoEnt)?;
+            let e = *v.get(i).ok_or(FsError::Corrupt)?;
+            check_deletable_fileset(c, &v, &e)?;
+            if e.flags & fset_flags::UNLINKED == 0 {
+                return Err(FsError::Inval);
+            }
+            if e.flags & fset_flags::DELETING != 0 {
+                return Ok(v);
+            }
+            let skip_scan = e.flags & fset_flags::INDEPENDENT != 0
+                && c.has_fileset_links
+                && e.flags & fset_flags::EXPLICIT_SPACE != 0
+                && c.space_inodes_used(e.id)? <= 1
+                && match c.raw_inode(e.root_ino)? {
+                    Some(rd) if rd.is_dir() => c.dir_is_empty(e.root_ino)?,
+                    None => true,
+                    Some(_) => false,
                 };
-                if c.geo.snaps.iter().any(|s| s.space == e.id) {
-                    return Err(FsError::Busy);
-                }
-                if v.iter().any(|ch| {
-                    ch.id != 0
-                        && ch.id != e.id
-                        && (ch.parent == e.id
-                            || (e.flags & fset_flags::INDEPENDENT != 0 && sp_of(ch.id) == e.id))
-                }) {
-                    return Err(FsError::Busy);
-                }
-                // Legacy / convenience path: empty linked fileset demotes root_ino.
-                if e.flags & fset_flags::UNLINKED == 0 {
-                    if c.geo.space_of_fileset(e.id) != 0 || c.has_fileset_links {
-                        c.need(barrier_key(), Mode::Xw)?;
-                    }
-                    if !c.dir_is_empty(e.root_ino)? {
-                        return Err(FsError::NotEmpty);
-                    }
-                    v.remove(i);
-                    let mut d = c.inode(e.root_ino)?;
-                    d.fileset = e.parent;
-                    d.flags &= !iflags::FSET_ROOT;
-                    c.put_inode(e.root_ino, &d)?;
-                    if e.flags & fset_flags::INDEPENDENT != 0 {
-                        c.clear_space_ledger(e.id)?;
-                    }
-                    c.put_filesets(&v)?;
-                    return Ok((true, false, v));
-                }
-                // Unlinked fileset: resumable bounded purge under the barrier.
-                c.need(barrier_key(), Mode::Xw)?;
-                let del_space = if e.flags & fset_flags::INDEPENDENT != 0 || !c.has_fileset_links {
-                    0
-                } else {
-                    sp_of(e.id)
+            let slot = v.get_mut(i).ok_or(FsError::Corrupt)?;
+            slot.flags |= fset_flags::DELETING;
+            slot.del_cursor = if skip_scan {
+                max_ino
+            } else {
+                sysino::FIRST_USER
+            };
+            c.put_filesets(&v)?;
+            Ok(v)
+        })?;
+        self.sync()?;
+        self.set_fileset_spaces(&v);
+        Ok(false)
+    }
+
+    /// Remove up to `FSET_DEL_PURGE_INODES` entries or `FSET_DEL_BLOCKS` blocks
+    /// bottom-up from the directory at the top of `del_scan.dir_stack`, under
+    /// `barrier RO` (§16.2).
+    #[inline(never)]
+    fn fileset_delete_tree_step(&mut self, fset_id: u32) -> Result<bool, FsError> {
+        let Some(&cur_dir) = self.del_scan.as_ref().and_then(|s| s.dir_stack.last()) else {
+            if let Some(s) = self.del_scan.as_mut() {
+                s.tree_done = true;
+            }
+            return Ok(false);
+        };
+        enum TreeAction {
+            Pop,
+            Continue,
+            Descend(u64),
+            Fallback,
+        }
+        let action = self.freeing(|f| {
+            f.run(|c| {
+                let Some(cur_d) = c.raw_inode(cur_dir)? else {
+                    return Ok(TreeAction::Pop);
                 };
-                if e.flags & fset_flags::DELETING == 0 {
-                    let slot = v.get_mut(i).ok_or(FsError::Corrupt)?;
-                    slot.flags |= fset_flags::DELETING;
-                    slot.del_cursor = sysino::FIRST_USER;
-                    c.put_filesets(&v)?;
-                    return Ok((false, true, v));
+                if !cur_d.is_dir() || cur_d.fileset != fset_id {
+                    return Ok(TreeAction::Pop);
                 }
-                let start = e.del_cursor.max(sysino::FIRST_USER);
-                if start < max_ino {
-                    let first_r = u32::try_from(start / u64::from(INOS_PER_REGION))
-                        .unwrap_or(u32::MAX)
-                        .min(n_reg);
-                    let end_r = first_r.saturating_add(FSET_SCAN_REGIONS).min(n_reg);
-                    let mut left_blocks = FSET_DEL_BLOCKS;
-                    let mut freed_inos = 0usize;
-                    for r in first_r..end_r {
-                        for (ino, _) in c.ino_states(r)? {
-                            if ino < start || ino < sysino::FIRST_USER || ino == e.root_ino {
-                                continue;
-                            }
-                            let Some(d) = c.raw_inode(ino)? else {
-                                continue;
-                            };
-                            if d.fileset != e.id {
-                                continue;
-                            }
-                            if !purge_fset_inode(c, ino, &mut left_blocks)? {
-                                let slot = v.get_mut(i).ok_or(FsError::Corrupt)?;
-                                slot.del_cursor = ino;
-                                c.put_filesets(&v)?;
-                                return Ok((false, true, v));
-                            }
-                            if del_space != 0 {
-                                c.charge_space(del_space, -1, false)?;
-                            }
-                            freed_inos += 1;
-                            if freed_inos >= FSET_DEL_INODES || left_blocks == 0 {
-                                let slot = v.get_mut(i).ok_or(FsError::Corrupt)?;
-                                slot.del_cursor = ino + 1;
-                                c.put_filesets(&v)?;
-                                return Ok((false, true, v));
-                            }
-                        }
-                    }
-                    let next_cur = u64::from(end_r) * u64::from(INOS_PER_REGION);
-                    if next_cur < max_ino {
-                        let slot = v.get_mut(i).ok_or(FsError::Corrupt)?;
-                        slot.del_cursor = next_cur;
-                        c.put_filesets(&v)?;
-                        return Ok((false, true, v));
-                    }
+                let (entries, _) = c.dir_read(cur_dir, 0, FSET_DEL_PURGE_INODES)?;
+                if entries.is_empty() {
+                    return Ok(TreeAction::Pop);
                 }
-                // Final step: purge `e.root_ino`, clear space ledgers, remove entry.
                 let mut left_blocks = FSET_DEL_BLOCKS;
-                if c.raw_inode(e.root_ino)?.is_some() {
-                    if !purge_fset_inode(c, e.root_ino, &mut left_blocks)? {
-                        let slot = v.get_mut(i).ok_or(FsError::Corrupt)?;
-                        slot.del_cursor = max_ino;
-                        c.put_filesets(&v)?;
-                        return Ok((false, true, v));
+                let mut done_inos = 0usize;
+                for ent in &entries {
+                    let Some(child) = c.raw_inode(ent.ino)? else {
+                        c.rec_for_change(cur_dir)?;
+                        c.dir_remove(cur_dir, &ent.name)?;
+                        done_inos += 1;
+                        if done_inos >= FSET_DEL_PURGE_INODES {
+                            break;
+                        }
+                        continue;
+                    };
+                    if child.fileset != fset_id {
+                        return Ok(TreeAction::Fallback);
                     }
-                    if del_space != 0 {
-                        c.charge_space(del_space, -1, false)?;
+                    if child.is_dir() {
+                        if !c.dir_is_empty(ent.ino)? {
+                            return Ok(TreeAction::Descend(ent.ino));
+                        }
+                        let freed_all = free_fset_inode_blocks(c, ent.ino, &mut left_blocks)?;
+                        c.rec_for_change(cur_dir)?;
+                        c.dir_remove(cur_dir, &ent.name)?;
+                        let mut p = c.inode(cur_dir)?;
+                        if p.nlink > 2 {
+                            p.nlink -= 1;
+                            c.put_inode(cur_dir, &p)?;
+                        }
+                        if freed_all {
+                            finish_purge_fset_inode(c, ent.ino)?;
+                        } else {
+                            // Empty directory with >512 blocks: detach as an orphan
+                            // so the `UsedFlagged` sweep frees its remaining blocks
+                            // without re-calling `dir_is_empty` on a partially freed dir.
+                            c.rec_for_change(ent.ino)?;
+                            let mut ch = c.inode(ent.ino)?;
+                            ch.nlink = 0;
+                            c.put_inode(ent.ino, &ch)?;
+                            c.set_orphan(ent.ino, true)?;
+                            break;
+                        }
+                    } else if child.nlink > 1 {
+                        c.rec_for_change(cur_dir)?;
+                        c.dir_remove(cur_dir, &ent.name)?;
+                        c.rec_for_change(ent.ino)?;
+                        let mut ch = c.inode(ent.ino)?;
+                        ch.nlink = ch.nlink.saturating_sub(1);
+                        c.put_inode(ent.ino, &ch)?;
+                    } else {
+                        if !free_fset_inode_blocks(c, ent.ino, &mut left_blocks)? {
+                            break;
+                        }
+                        c.rec_for_change(cur_dir)?;
+                        c.dir_remove(cur_dir, &ent.name)?;
+                        finish_purge_fset_inode(c, ent.ino)?;
                     }
+                    done_inos += 1;
+                    if done_inos >= FSET_DEL_PURGE_INODES || left_blocks == 0 {
+                        break;
+                    }
+                }
+                Ok(TreeAction::Continue)
+            })
+        })?;
+        if let Some(scan) = self.del_scan.as_mut() {
+            match action {
+                TreeAction::Pop => {
+                    scan.dir_stack.pop();
+                    if scan.dir_stack.is_empty() {
+                        scan.tree_done = true;
+                    }
+                }
+                TreeAction::Descend(child) => {
+                    if scan.dir_stack.len() >= FSET_DEL_MAX_DEPTH || scan.dir_stack.contains(&child)
+                    {
+                        scan.dir_stack.clear();
+                        scan.tree_done = true;
+                        scan.need_full_scan = Some(true);
+                    } else {
+                        scan.dir_stack.push(child);
+                    }
+                }
+                TreeAction::Fallback => {
+                    scan.dir_stack.clear();
+                    scan.tree_done = true;
+                    scan.need_full_scan = Some(true);
+                }
+                TreeAction::Continue => {}
+            }
+        }
+        Ok(false)
+    }
+
+    /// Read-only bounded scan under `barrier RO` for either `UsedFlagged`
+    /// orphans (`flagged_only = true`) or the full-map fallback (`false`).
+    #[inline(never)]
+    fn fileset_delete_scan_batch(
+        &mut self,
+        fset_id: u32,
+        root_ino: u64,
+        n_reg: u32,
+        block_shift: u8,
+        max_ino: u64,
+        flagged_only: bool,
+    ) -> Result<bool, FsError> {
+        let start = {
+            let scan = self.del_scan.as_ref().ok_or(FsError::Corrupt)?;
+            if flagged_only {
+                scan.orphan_cursor.max(sysino::FIRST_USER)
+            } else {
+                scan.full_cursor.max(sysino::FIRST_USER)
+            }
+        };
+        if start >= max_ino {
+            if let Some(scan) = self.del_scan.as_mut() {
+                if flagged_only {
+                    scan.orphan_done = true;
+                } else {
+                    scan.ready_finish = true;
+                }
+            }
+            return Ok(false);
+        }
+        let first_r = u32::try_from(start / u64::from(INOS_PER_REGION))
+            .unwrap_or(u32::MAX)
+            .min(n_reg);
+        let max_r =
+            ((self.cache_cap() / 4) >> block_shift).clamp(1, FSET_DEL_SCAN_REGIONS as usize) as u32;
+        let end_r = first_r.saturating_add(max_r).min(n_reg);
+        let (matched, next_cur) = self.run(|c| {
+            let mut scanned = 0usize;
+            let mut matched = Vec::new();
+            let mut next_cur = u64::from(end_r) * u64::from(INOS_PER_REGION);
+            'regions: for r in first_r..end_r {
+                let rem = FSET_DEL_SCAN_INODES.saturating_sub(scanned);
+                if rem == 0 {
+                    next_cur = u64::from(r) * u64::from(INOS_PER_REGION);
+                    break;
+                }
+                let reg_from = if r == first_r {
+                    start
+                } else {
+                    u64::from(r) * u64::from(INOS_PER_REGION)
+                };
+                let candidates = if flagged_only {
+                    c.ino_flagged_from_limit(r, reg_from, rem)?
+                } else {
+                    c.ino_used_from_limit(r, reg_from, rem)?
+                };
+                for ino in candidates {
+                    scanned += 1;
+                    if ino != root_ino
+                        && let Some(d) = c.raw_inode(ino)?
+                        && d.fileset == fset_id
+                    {
+                        matched.push(ino);
+                    }
+                    if scanned >= FSET_DEL_SCAN_INODES || matched.len() >= FSET_DEL_PURGE_INODES {
+                        next_cur = ino + 1;
+                        break 'regions;
+                    }
+                }
+            }
+            Ok((matched, next_cur))
+        })?;
+        if let Some(scan) = self.del_scan.as_mut() {
+            if flagged_only {
+                scan.orphan_cursor = next_cur;
+                if !matched.is_empty() {
+                    scan.pending.extend(matched);
+                } else if next_cur >= max_ino {
+                    scan.orphan_done = true;
+                }
+            } else {
+                scan.full_cursor = next_cur;
+                if !matched.is_empty() {
+                    scan.pending.extend(matched);
+                } else if next_cur >= max_ino {
+                    scan.ready_finish = true;
+                } else if next_cur.saturating_sub(scan.last_ckpt) >= FSET_DEL_CKPT_STRIDE {
+                    scan.need_ckpt = true;
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Purge up to `FSET_DEL_PURGE_INODES` queued inodes under `barrier RO`,
+    /// persisting `del_cursor` when running the fallback scan.
+    #[inline(never)]
+    fn fileset_delete_purge_batch(
+        &mut self,
+        name: &[u8],
+        fset_id: u32,
+        persist_cursor: bool,
+    ) -> Result<bool, FsError> {
+        let mut batch = [0u64; FSET_DEL_PURGE_INODES];
+        let (batch_len, next_after_batch) = {
+            let scan = self.del_scan.as_ref().ok_or(FsError::Corrupt)?;
+            let len = scan.pending.len().min(FSET_DEL_PURGE_INODES);
+            for (dst, &ino) in batch.iter_mut().zip(scan.pending.iter().take(len)) {
+                *dst = ino;
+            }
+            let next = scan.pending.get(len).copied().unwrap_or(scan.full_cursor);
+            (len, next)
+        };
+        if batch_len == 0 {
+            return Ok(false);
+        }
+        let (done_cnt, new_cur) = self.freeing(|f| {
+            f.run(|c| {
+                let mut v = c.filesets()?;
+                let i = v
+                    .iter()
+                    .position(|e| name_of(e) == name && e.id == fset_id)
+                    .ok_or(FsError::NoEnt)?;
+                let e = *v.get(i).ok_or(FsError::Corrupt)?;
+                if e.flags & (fset_flags::UNLINKED | fset_flags::DELETING)
+                    != (fset_flags::UNLINKED | fset_flags::DELETING)
+                {
+                    return Err(FsError::Inval);
+                }
+                let mut left_blocks = FSET_DEL_BLOCKS;
+                let mut done_cnt = 0usize;
+                let mut cursor_out = next_after_batch;
+                for (idx, &ino) in batch.iter().take(batch_len).enumerate() {
+                    let Some(d) = c.raw_inode(ino)? else {
+                        done_cnt = idx + 1;
+                        continue;
+                    };
+                    if d.fileset != fset_id {
+                        done_cnt = idx + 1;
+                        continue;
+                    }
+                    if !purge_fset_inode(c, ino, &mut left_blocks)? {
+                        cursor_out = ino;
+                        break;
+                    }
+                    done_cnt = idx + 1;
+                    if left_blocks == 0 {
+                        cursor_out = batch.get(done_cnt).copied().unwrap_or(next_after_batch);
+                        break;
+                    }
+                }
+                let new_cur = if persist_cursor {
+                    let slot = v.get_mut(i).ok_or(FsError::Corrupt)?;
+                    let c_next = slot.del_cursor.max(cursor_out);
+                    slot.del_cursor = c_next;
+                    c.put_filesets(&v)?;
+                    c_next
+                } else {
+                    e.del_cursor
+                };
+                Ok((done_cnt, new_cur))
+            })
+        })?;
+        if let Some(scan) = self.del_scan.as_mut() {
+            for _ in 0..done_cnt {
+                scan.pending.pop_front();
+            }
+            if persist_cursor {
+                scan.last_ckpt = scan.last_ckpt.max(new_cur);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Decide whether a bounded full inode-map fallback scan is needed after
+    /// tree deletion and the `UsedFlagged` orphan sweep complete.
+    #[inline(never)]
+    fn fileset_delete_decide_fallback(&mut self, e: &FilesetEntry) -> Result<bool, FsError> {
+        let need_fallback = if e.flags & fset_flags::INDEPENDENT != 0 {
+            if self.has_fileset_links() && e.flags & fset_flags::EXPLICIT_SPACE != 0 {
+                // Fold local ledger deltas from tree/orphan frees before checking.
+                self.sync()?;
+                let used = self.run(|c| c.space_inodes_used(e.id))?;
+                used > 1
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        if let Some(scan) = self.del_scan.as_mut() {
+            scan.need_full_scan = Some(need_fallback);
+            if !need_fallback {
+                scan.ready_finish = true;
+            }
+        }
+        Ok(false)
+    }
+
+    /// Periodically checkpoint `full_cursor` to `FSETTAB` during a fallback scan.
+    #[inline(never)]
+    fn fileset_delete_ckpt(&mut self, name: &[u8], fset_id: u32) -> Result<bool, FsError> {
+        let cur = self.del_scan.as_ref().ok_or(FsError::Corrupt)?.full_cursor;
+        let saved = self.run(|c| {
+            let mut v = c.filesets()?;
+            let i = v
+                .iter()
+                .position(|e| name_of(e) == name && e.id == fset_id)
+                .ok_or(FsError::NoEnt)?;
+            let slot = v.get_mut(i).ok_or(FsError::Corrupt)?;
+            let next = slot.del_cursor.max(cur);
+            slot.del_cursor = next;
+            c.put_filesets(&v)?;
+            Ok(next)
+        })?;
+        if let Some(scan) = self.del_scan.as_mut() {
+            scan.last_ckpt = scan.last_ckpt.max(saved);
+            scan.need_ckpt = false;
+        }
+        Ok(false)
+    }
+
+    /// Final step under `barrier XW`: purge `root_ino`, clear space ledgers,
+    /// remove the entry from `FSETTAB`, and sync.
+    #[inline(never)]
+    fn fileset_delete_finish(&mut self, name: &[u8], max_ino: u64) -> Result<bool, FsError> {
+        let (done, v) = self.freeing(|f| {
+            f.run(|c| {
+                c.need(barrier_key(), Mode::Xw)?;
+                let mut v = c.filesets()?;
+                let i = v
+                    .iter()
+                    .position(|e| name_of(e) == name && e.id != 0)
+                    .ok_or(FsError::NoEnt)?;
+                let e = *v.get(i).ok_or(FsError::Corrupt)?;
+                check_deletable_fileset(c, &v, &e)?;
+                if e.flags & (fset_flags::UNLINKED | fset_flags::DELETING)
+                    != (fset_flags::UNLINKED | fset_flags::DELETING)
+                {
+                    return Err(FsError::Inval);
+                }
+                let mut left_blocks = FSET_DEL_BLOCKS;
+                if c.raw_inode(e.root_ino)?.is_some()
+                    && !purge_fset_inode(c, e.root_ino, &mut left_blocks)?
+                {
+                    let slot = v.get_mut(i).ok_or(FsError::Corrupt)?;
+                    slot.del_cursor = max_ino;
+                    c.put_filesets(&v)?;
+                    return Ok((false, v));
                 }
                 if e.flags & fset_flags::INDEPENDENT != 0 {
                     c.clear_space_ledger(e.id)?;
                 }
                 v.remove(i);
                 c.put_filesets(&v)?;
-                Ok((true, true, v))
+                Ok((true, v))
             })
         })?;
-        if synced {
-            self.sync()?;
-        }
+        self.sync()?;
         self.set_fileset_spaces(&v);
+        if done {
+            self.del_scan = None;
+        }
         Ok(done)
     }
 
@@ -1215,11 +1712,38 @@ impl<L: crate::sync::LockBackend> Fs<L> {
     }
 }
 
-/// Free up to `*left_blocks` blocks of `ino` and, once empty, free the inode
-/// record and its bitmap slot (preserving CoW shadow copies for snapshots).
-/// Returns `true` when `ino` is completely freed, `false` if more blocks remain.
 #[inline(never)]
-fn purge_fset_inode<L: crate::sync::LockBackend>(
+fn check_deletable_fileset<L: crate::sync::LockBackend>(
+    c: &Ctx<'_, L>,
+    v: &[FilesetEntry],
+    e: &FilesetEntry,
+) -> Result<(), FsError> {
+    if c.geo.snaps.iter().any(|s| s.space == e.id) {
+        return Err(FsError::Busy);
+    }
+    let spaces = super::snap::fileset_spaces(v);
+    let sp_of = |fid: u32| {
+        spaces
+            .binary_search_by_key(&fid, |(x, _)| *x)
+            .ok()
+            .and_then(|idx| spaces.get(idx))
+            .map_or(0, |(_, s)| *s)
+    };
+    if v.iter().any(|ch| {
+        ch.id != 0
+            && ch.id != e.id
+            && (ch.parent == e.id
+                || (e.flags & fset_flags::INDEPENDENT != 0 && sp_of(ch.id) == e.id))
+    }) {
+        return Err(FsError::Busy);
+    }
+    Ok(())
+}
+
+/// Free up to `*left_blocks` blocks of `ino` (preserving CoW shadow copies for
+/// snapshots). Returns `true` when no mapped data/dir blocks remain.
+#[inline(never)]
+fn free_fset_inode_blocks<L: crate::sync::LockBackend>(
     c: &mut Ctx<'_, L>,
     ino: u64,
     left_blocks: &mut u64,
@@ -1232,6 +1756,17 @@ fn purge_fset_inode<L: crate::sync::LockBackend>(
             return Ok(false);
         }
     }
+    Ok(true)
+}
+
+/// Free xattr block, clear `ORPHAN`, zero the inode record (updating quota and
+/// space ledgers via `put_inode`), and release the bitmap slot.
+#[inline(never)]
+fn finish_purge_fset_inode<L: crate::sync::LockBackend>(
+    c: &mut Ctx<'_, L>,
+    ino: u64,
+) -> Result<(), FsError> {
+    c.rec_for_change(ino)?;
     c.free_xattr_block(ino)?;
     let mut d = c.inode(ino)?;
     if d.flags & iflags::ORPHAN != 0 {
@@ -1249,5 +1784,21 @@ fn purge_fset_inode<L: crate::sync::LockBackend>(
     inode::tail_mut(rec)?.fill(0);
     inode::reseal_record(rec)?;
     c.free_ino(ino)?;
+    Ok(())
+}
+
+/// Free up to `*left_blocks` blocks of `ino` and, once empty, free the inode
+/// record and its bitmap slot (preserving CoW shadow copies for snapshots).
+/// Returns `true` when `ino` is completely freed, `false` if more blocks remain.
+#[inline(never)]
+fn purge_fset_inode<L: crate::sync::LockBackend>(
+    c: &mut Ctx<'_, L>,
+    ino: u64,
+    left_blocks: &mut u64,
+) -> Result<bool, FsError> {
+    if !free_fset_inode_blocks(c, ino, left_blocks)? {
+        return Ok(false);
+    }
+    finish_purge_fset_inode(c, ino)?;
     Ok(true)
 }

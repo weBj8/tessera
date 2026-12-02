@@ -2791,12 +2791,28 @@ impl<L: LockBackend> Ctx<'_, L> {
     /// Non-free inodes of region `r` at or after `from` (header checked only:
     /// fast scan for `ISCAN`).
     pub(crate) fn ino_used_from(&mut self, r: u32, from: u64) -> Result<Vec<u64>, FsError> {
+        self.ino_used_from_limit(r, from, usize::MAX)
+    }
+
+    /// Up to `limit` non-free, non-reserved inodes of region `r` at or after `from`.
+    pub(crate) fn ino_used_from_limit(
+        &mut self,
+        r: u32,
+        from: u64,
+        limit: usize,
+    ) -> Result<Vec<u64>, FsError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let (a, exp) = self.ino_map(r)?;
         let m = InoMapRef::open(self.block(&a, &exp)?)?;
-        let mut out = Vec::new();
-        m.for_each_used(from, |ino, st| {
+        let mut out = Vec::with_capacity(limit.min(64));
+        m.for_each_used_until(from, |ino, st| {
             if st != InoState::Reserved {
                 out.push(ino);
+                out.len() < limit
+            } else {
+                true
             }
         });
         Ok(out)
@@ -2805,10 +2821,26 @@ impl<L: LockBackend> Ctx<'_, L> {
     /// `UsedFlagged` inodes of region `r` at or after `from` (orphans and
     /// unfinished shifts, §10.3, §10.5).
     pub(crate) fn ino_flagged_from(&mut self, r: u32, from: u64) -> Result<Vec<u64>, FsError> {
+        self.ino_flagged_from_limit(r, from, usize::MAX)
+    }
+
+    /// Up to `limit` `UsedFlagged` inodes of region `r` at or after `from`.
+    pub(crate) fn ino_flagged_from_limit(
+        &mut self,
+        r: u32,
+        from: u64,
+        limit: usize,
+    ) -> Result<Vec<u64>, FsError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let (a, exp) = self.ino_map(r)?;
         let m = InoMapRef::open(self.block(&a, &exp)?)?;
-        let mut out = Vec::new();
-        m.for_each_flagged(from, |ino| out.push(ino));
+        let mut out = Vec::with_capacity(limit.min(64));
+        m.for_each_flagged_until(from, |ino| {
+            out.push(ino);
+            out.len() < limit
+        });
         Ok(out)
     }
 

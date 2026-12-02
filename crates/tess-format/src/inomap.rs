@@ -197,33 +197,47 @@ impl<'a> InoMapRef<'a> {
     /// Visit every non-free `(ino, state)` in `[from, first + n)`, 32 inodes
     /// per 64-bit word, returning immediately when `n_used() == 0`.
     pub fn for_each_used(&self, from: u64, mut f: impl FnMut(u64, InoState)) {
+        self.for_each_used_until(from, |ino, st| {
+            f(ino, st);
+            true
+        });
+    }
+
+    /// Visit non-free `(ino, state)` in `[from, first + n)` in ascending order
+    /// until `f` returns `false`, skipping words strictly below `from`.
+    pub fn for_each_used_until(&self, from: u64, mut f: impl FnMut(u64, InoState) -> bool) {
         if self.n_used() == 0 {
             return;
         }
+        let end = self.first.saturating_add(u64::from(self.n));
+        if from >= end {
+            return;
+        }
+        let start_i = from.saturating_sub(self.first) as u32;
         let s = self.states();
         let (words, rest) = s.as_chunks::<8>();
-        for (wi, w) in words.iter().enumerate() {
+        let start_w = (start_i / 32) as usize;
+        for (wi, w) in words.iter().enumerate().skip(start_w) {
             let v = u64::from_le_bytes(*w);
             if v == 0 {
                 continue;
             }
             let base_i = (wi as u32) * 32;
-            for sub in 0..32u32 {
+            let first_sub = if wi == start_w { start_i % 32 } else { 0 };
+            for sub in first_sub..32u32 {
                 let i = base_i + sub;
                 if i >= self.n {
                     return;
                 }
                 let bits = ((v >> (sub * 2)) & 3) as u8;
-                if bits != 0 {
-                    let ino = self.first + u64::from(i);
-                    if ino >= from {
-                        f(ino, InoState::from_bits(bits));
-                    }
+                if bits != 0 && !f(self.first + u64::from(i), InoState::from_bits(bits)) {
+                    return;
                 }
             }
         }
         let base_i = (words.len() as u32) * 32;
-        for (bi, &b) in rest.iter().enumerate() {
+        let start_b = (start_i.saturating_sub(base_i) / 4) as usize;
+        for (bi, &b) in rest.iter().enumerate().skip(start_b) {
             if b == 0 {
                 continue;
             }
@@ -232,12 +246,12 @@ impl<'a> InoMapRef<'a> {
                 if i >= self.n {
                     return;
                 }
+                if i < start_i {
+                    continue;
+                }
                 let bits = (b >> (sub * 2)) & 3;
-                if bits != 0 {
-                    let ino = self.first + u64::from(i);
-                    if ino >= from {
-                        f(ino, InoState::from_bits(bits));
-                    }
+                if bits != 0 && !f(self.first + u64::from(i), InoState::from_bits(bits)) {
+                    return;
                 }
             }
         }
@@ -246,43 +260,70 @@ impl<'a> InoMapRef<'a> {
     /// Visit every `UsedFlagged` inode (`0b10`) at or after `from`, 32 inodes
     /// per 64-bit word, returning immediately when `n_used() == 0`.
     pub fn for_each_flagged(&self, from: u64, mut f: impl FnMut(u64)) {
+        self.for_each_flagged_until(from, |ino| {
+            f(ino);
+            true
+        });
+    }
+
+    /// Visit `UsedFlagged` inodes (`0b10`) in `[from, first + n)` in ascending
+    /// order until `f` returns `false`, skipping words strictly below `from`.
+    pub fn for_each_flagged_until(&self, from: u64, mut f: impl FnMut(u64) -> bool) {
         const LOW: u64 = 0x5555_5555_5555_5555;
         if self.n_used() == 0 {
             return;
         }
+        let end = self.first.saturating_add(u64::from(self.n));
+        if from >= end {
+            return;
+        }
+        let start_i = from.saturating_sub(self.first) as u32;
         let s = self.states();
         let (words, rest) = s.as_chunks::<8>();
-        for (wi, w) in words.iter().enumerate() {
+        let start_w = (start_i / 32) as usize;
+        for (wi, w) in words.iter().enumerate().skip(start_w) {
             let v = u64::from_le_bytes(*w);
             let mut mask = (v >> 1) & !v & LOW;
             if mask == 0 {
                 continue;
+            }
+            if wi == start_w {
+                let first_sub = start_i % 32;
+                if first_sub != 0 {
+                    mask &= !((1u64 << (first_sub * 2)) - 1);
+                }
             }
             let base_i = (wi as u32) * 32;
             while mask != 0 {
                 let sub = mask.trailing_zeros() / 2;
                 mask &= mask - 1;
                 let i = base_i + sub;
-                if i < self.n {
-                    let ino = self.first + u64::from(i);
-                    if ino >= from {
-                        f(ino);
-                    }
+                if i >= self.n {
+                    return;
+                }
+                if !f(self.first + u64::from(i)) {
+                    return;
                 }
             }
         }
         let base_i = (words.len() as u32) * 32;
-        for (bi, &b) in rest.iter().enumerate() {
+        let start_b = (start_i.saturating_sub(base_i) / 4) as usize;
+        for (bi, &b) in rest.iter().enumerate().skip(start_b) {
             if ((b >> 1) & !b & 0x55) == 0 {
                 continue;
             }
             for sub in 0..4u32 {
                 let i = base_i + (bi as u32) * 4 + sub;
-                if i < self.n && ((b >> (sub * 2)) & 3) == InoState::UsedFlagged as u8 {
-                    let ino = self.first + u64::from(i);
-                    if ino >= from {
-                        f(ino);
-                    }
+                if i >= self.n {
+                    return;
+                }
+                if i < start_i {
+                    continue;
+                }
+                if ((b >> (sub * 2)) & 3) == InoState::UsedFlagged as u8
+                    && !f(self.first + u64::from(i))
+                {
+                    return;
                 }
             }
         }
@@ -436,5 +477,46 @@ mod tests {
             n += 1;
         });
         assert_eq!(&flagged[..n], &[131072 + 64, 131072 + 128]);
+
+        // Bounded early-stop scans starting mid-word, in tail bytes, and past end.
+        n = 0;
+        r.for_each_used_until(131072 + 31, |ino, st| {
+            used[n] = (ino, st);
+            n += 1;
+            n < 3
+        });
+        assert_eq!(&used[..n], &picks[1..4]);
+
+        n = 0;
+        r.for_each_used_until(131072 + 129, |ino, st| {
+            used[n] = (ino, st);
+            n += 1;
+            true
+        });
+        assert_eq!(&used[..n], &picks[6..]);
+
+        n = 0;
+        r.for_each_used_until(131072 + 135, |ino, st| {
+            used[n] = (ino, st);
+            n += 1;
+            true
+        });
+        assert_eq!(n, 0);
+
+        n = 0;
+        r.for_each_flagged_until(131072 + 31, |ino| {
+            flagged[n] = ino;
+            n += 1;
+            n < 2
+        });
+        assert_eq!(&flagged[..n], &[131072 + 31, 131072 + 64]);
+
+        n = 0;
+        r.for_each_flagged_until(131072 + 128, |ino| {
+            flagged[n] = ino;
+            n += 1;
+            true
+        });
+        assert_eq!(&flagged[..n], &[131072 + 128]);
     }
 }

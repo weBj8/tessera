@@ -3691,3 +3691,69 @@ fn meta_pass_refreshes_region_cache_across_jobs() {
         "newly created dir {d2} must be visited by move_meta_off and moved off disk 1: {disks:?}"
     );
 }
+
+/// Deleting an unlinked fileset from node 0 while node 1 holds >100 live inodes
+/// in other filesets must not touch peer inodes or stall under `barrier XW` (§16.2).
+#[test]
+fn fileset_unlinked_delete_across_nodes_with_many_peer_inodes() {
+    use tess_core::fs::fileset::FilesetCreateOpts;
+
+    let mut c = Cluster::new(2);
+    c.mount(0);
+    c.mount(1);
+
+    // Node 1 populates 120 unrelated files in ROOT (holding >64 InodeRec tokens).
+    let peer_dir = c
+        .create(1, ROOT, "peer_work", mode::S_IFDIR | 0o755)
+        .unwrap();
+    for k in 0..120 {
+        c.create(1, peer_dir, &format!("p_{k:03}"), mode::S_IFREG | 0o644)
+            .unwrap();
+    }
+
+    // Node 0 creates an independent fileset with nested files + an open orphan,
+    // unlinks it, and deletes it in bounded steps while node 1 stays mounted.
+    let (_, vroot) = c
+        .op(0, |f| {
+            f.fileset_create_at(
+                b"victim",
+                ROOT,
+                b"victim",
+                FilesetCreateOpts {
+                    independent: true,
+                    space_name: None,
+                    max_inodes: 0,
+                },
+                now(),
+            )
+        })
+        .unwrap();
+    let sub = c
+        .create(0, vroot.ino, "sub", mode::S_IFDIR | 0o755)
+        .unwrap();
+    for k in 0..12 {
+        c.create(0, sub, &format!("v_{k:02}"), mode::S_IFREG | 0o644)
+            .unwrap();
+    }
+    let orph = c.create(0, sub, "orph", mode::S_IFREG | 0o644).unwrap();
+    c.op(0, |f| f.unlink(sub, b"orph", false, now())).unwrap();
+    let _ = orph;
+
+    c.op(0, |f| f.fileset_unlink(b"victim", now())).unwrap();
+    loop {
+        let done = c.op(0, |f| f.fileset_delete_step(b"victim")).unwrap();
+        if done {
+            break;
+        }
+    }
+
+    // Node 1's unrelated files remain intact and the fileset is gone cluster-wide.
+    assert!(c.lookup(1, peer_dir, "p_000").is_some());
+    assert!(c.lookup(1, peer_dir, "p_119").is_some());
+    let fsets = c.op(1, |f| f.filesets()).unwrap();
+    assert!(fsets.iter().all(|e| e.name != b"victim"));
+
+    for i in 0..2 {
+        c.op(i, |f| f.unmount(now())).unwrap();
+    }
+}

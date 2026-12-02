@@ -9635,3 +9635,201 @@ fn level15_gating_suppresses_move_intent_and_dir_dedup() {
     assert!(rep.clean(), "{:?}", rep.problems);
     drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
 }
+
+/// Tree-walk + `UsedFlagged` orphan deletion of unlinked filesets (§16.2):
+/// - deleting a dependent sub-fileset preserves exact parent `space_used_inodes`,
+///   handles nested directories, hard links, multi-block files, open orphans and
+///   global snapshot CoW copies;
+/// - deleting an empty unlinked independent fileset skips full inode-map scans
+///   even amidst hundreds of unrelated inodes;
+/// - interrupting mid-delete and remounting under a small cache resumes cleanly.
+#[test]
+fn fileset_unlinked_delete_tree_orphans_hardlinks_and_space_accounting() {
+    use tess_core::fs::fileset::FilesetCreateOpts;
+
+    let mut d = Disks::new(&[128 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+
+    // Populate unrelated inodes in ROOT so any full-map scan would have to touch them.
+    let noise_dir = create(&mut fs, &mut d, ROOT, "noise", mode::S_IFDIR | 0o755).unwrap();
+    for k in 0..200 {
+        create(
+            &mut fs,
+            &mut d,
+            noise_dir,
+            &format!("n_{k:03}"),
+            mode::S_IFREG | 0o644,
+        )
+        .unwrap();
+    }
+
+    // 1. Create independent `indep` and dependent sub-fileset `sub` in `indep`'s space.
+    let (fid_indep, indep_root) = drive(&mut fs, &mut d, |x| {
+        x.fileset_create_at(
+            b"indep",
+            ROOT,
+            b"indep",
+            FilesetCreateOpts {
+                independent: true,
+                space_name: None,
+                max_inodes: 0,
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    let keep_file = create(
+        &mut fs,
+        &mut d,
+        indep_root.ino,
+        "keep.txt",
+        mode::S_IFREG | 0o644,
+    )
+    .unwrap();
+    let (_, sub_root) = drive(&mut fs, &mut d, |x| {
+        x.fileset_create_at(
+            b"sub",
+            indep_root.ino,
+            b"sub",
+            FilesetCreateOpts {
+                independent: false,
+                space_name: None,
+                max_inodes: 0,
+            },
+            now(),
+        )
+    })
+    .unwrap();
+
+    // Populate `sub` with nested dirs, files, hard links (same-dir & cross-dir),
+    // mapped data blocks, and an open orphan (`nlink == 0`, `ORPHAN` + `UsedFlagged`).
+    let deep = create(&mut fs, &mut d, sub_root.ino, "d1", mode::S_IFDIR | 0o755).unwrap();
+    let deeper = create(&mut fs, &mut d, deep, "d2", mode::S_IFDIR | 0o755).unwrap();
+    let hl_ino = create(&mut fs, &mut d, sub_root.ino, "hl_a", mode::S_IFREG | 0o644).unwrap();
+    for lb in 0..4 {
+        drive(&mut fs, &mut d, |x| x.map(hl_ino, lb, true)).unwrap();
+    }
+    drive(&mut fs, &mut d, |x| {
+        x.link(hl_ino, sub_root.ino, b"hl_b", now())
+    })
+    .unwrap();
+    drive(&mut fs, &mut d, |x| x.link(hl_ino, deeper, b"hl_c", now())).unwrap();
+    for k in 0..10 {
+        let f = create(
+            &mut fs,
+            &mut d,
+            deeper,
+            &format!("f_{k}"),
+            mode::S_IFREG | 0o644,
+        )
+        .unwrap();
+        if k < 2 {
+            drive(&mut fs, &mut d, |x| x.map(f, 0, true)).unwrap();
+        }
+    }
+    let orph = create(&mut fs, &mut d, deep, "orph", mode::S_IFREG | 0o644).unwrap();
+    drive(&mut fs, &mut d, |x| x.map(orph, 0, true)).unwrap();
+    // Unlink without `free_inode`: leaves `orph` as a `UsedFlagged` orphan in `sub`.
+    drive(&mut fs, &mut d, |x| x.unlink(deep, b"orph", false, now())).unwrap();
+
+    // Take a global snapshot before unlinking & deleting `sub`.
+    let snap_id = drive(&mut fs, &mut d, |x| x.snapshot_create(b"snap0", now())).unwrap();
+
+    drive(&mut fs, &mut d, |x| x.fileset_unlink(b"sub", now())).unwrap();
+    drive(&mut fs, &mut d, |x| x.fileset_delete(b"sub")).unwrap();
+
+    // `indep` must remain alive with exact `space_used_inodes == 2` (`indep_root` + `keep_file`).
+    let list = drive(&mut fs, &mut d, |x| x.filesets()).unwrap();
+    let indep_info = list.iter().find(|e| e.id == fid_indep).unwrap();
+    assert_eq!(indep_info.space_used_inodes, 2);
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.lookup(indep_root.ino, b"keep.txt"))
+            .unwrap()
+            .map(|a| a.ino),
+        Some(keep_file)
+    );
+
+    // Snapshot `snap0` still sees `hl_ino` and its 4 blocks intact.
+    fs.set_view(Some(snap_id));
+    let snap_hl = drive(&mut fs, &mut d, |x| x.getattr(hl_ino)).unwrap();
+    assert_eq!(snap_hl.blocks, 4 * (fs.block_size() / 512));
+    fs.set_view(None);
+
+    // 2. Empty unlinked independent fileset finishes in 2 bounded steps (begin + finish).
+    drive(&mut fs, &mut d, |x| {
+        x.fileset_create_unlinked(
+            b"empty_fast",
+            FilesetCreateOpts {
+                independent: true,
+                space_name: None,
+                max_inodes: 0,
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    let mut empty_steps = 0usize;
+    loop {
+        let done = drive(&mut fs, &mut d, |x| x.fileset_delete_step(b"empty_fast")).unwrap();
+        empty_steps += 1;
+        if done {
+            break;
+        }
+        assert!(
+            empty_steps <= 4,
+            "empty independent fileset took too many steps"
+        );
+    }
+    assert_eq!(empty_steps, 2);
+
+    // 3. Interrupt mid-delete, remount with a 1 MiB small cache, and resume cleanly.
+    let (_, res_root) = drive(&mut fs, &mut d, |x| {
+        x.fileset_create_at(
+            b"resumable",
+            ROOT,
+            b"resumable",
+            FilesetCreateOpts {
+                independent: true,
+                space_name: None,
+                max_inodes: 0,
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    let rsub = create(&mut fs, &mut d, res_root.ino, "dir", mode::S_IFDIR | 0o755).unwrap();
+    for k in 0..15 {
+        create(
+            &mut fs,
+            &mut d,
+            rsub,
+            &format!("r_{k}"),
+            mode::S_IFREG | 0o644,
+        )
+        .unwrap();
+    }
+    drive(&mut fs, &mut d, |x| x.fileset_unlink(b"resumable", now())).unwrap();
+    assert!(!drive(&mut fs, &mut d, |x| x.fileset_delete_step(b"resumable")).unwrap());
+    assert!(!drive(&mut fs, &mut d, |x| x.fileset_delete_step(b"resumable")).unwrap());
+    // Grow to 64 inode regions (4 MiB of INOMAPs) and resume under a 2 MiB cache
+    // (smaller than the INOMAP table, verifying windowed scanning never thrashes).
+    drive(&mut fs, &mut d, |x| x.set_max_inodes(64)).unwrap();
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    drop(fs);
+
+    let mut fs = d.mount_cache(id, 0, 2 * MB as usize);
+    loop {
+        let done = drive(&mut fs, &mut d, |x| x.fileset_delete_step(b"resumable")).unwrap();
+        if done {
+            break;
+        }
+    }
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    drop(fs);
+
+    let mut fs = d.mount(id, 0);
+    let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+}

@@ -342,6 +342,9 @@ pub struct Fs<L: LockBackend = CellLock> {
     /// Progress of `activate_fileset_links_step` across bounded steps and
     /// `Need` retries. Boxed: `Fs` is built on the kernel stack.
     pub(super) link_scan: Option<alloc::boxed::Box<super::fileset::LinkScan>>,
+    /// Transient progress of `fileset_delete_step` across bounded steps and
+    /// `Need` / `NeedTok` retries. Boxed: `Fs` is built on the kernel stack.
+    pub(super) del_scan: Option<alloc::boxed::Box<super::fileset::DelScan>>,
     /// Offline tools: a disk may be any mirror member, not only the one
     /// the disk table names (the admin chose the device).
     any_member: bool,
@@ -568,6 +571,7 @@ impl<L: LockBackend> Fs<L> {
             rq: alloc::boxed::Box::default(),
             fsck_memo: None,
             link_scan: None,
+            del_scan: None,
             any_member: false,
             failed: false,
             why: "",
@@ -7760,6 +7764,7 @@ impl<L: LockBackend> Fs<L> {
             // only clean units go.
             self.cache.drop_clean();
             self.link_scan = None;
+            self.del_scan = None;
             self.miss.dead_index = None;
             self.reload_started = true;
         }
