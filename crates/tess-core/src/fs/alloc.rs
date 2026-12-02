@@ -184,6 +184,9 @@ pub struct MgrView {
     /// `(pool, region)` pairs of `AllocRegion` tokens currently held in `XW`
     /// by nodes other than this one (§10.7).
     pub peer_xw: BTreeSet<(u16, u32)>,
+    /// Physical blocks reserved by other nodes' granted unreserved dirty-data
+    /// budgets (§10.6, §10.7), deducted from allocatable free-space estimates.
+    pub others_dirty: u64,
 }
 
 /// Per-pool state for GPFS-style low-space region reclamation (§10.7).
@@ -229,9 +232,11 @@ pub struct MgrState {
     pub view: Option<MgrView>,
     /// Low-space region reclamation state per pool (§10.7).
     pub reclaim: BTreeMap<u16, ReclaimPhase>,
-    /// Unmapped `INODE_FILE` block whose growth already triggered a summary
-    /// refresh (`NeedAlloc`, §10.1).
-    pub ifile_checked_lb: Option<u64>,
+    /// Unmapped `INODE_FILE` blocks whose growth already triggered a summary
+    /// refresh (`NeedAlloc`, §10.1), stored as a set so concurrent creates in
+    /// distinct inode regions do not clobber each other into a `NeedAlloc`
+    /// livelock.
+    pub ifile_checked_lbs: BTreeSet<u64>,
     /// Used inodes as this node counts them (mount count and its own
     /// changes): `statfs` until the manager knows them.
     pub used_local: i64,
@@ -341,10 +346,11 @@ impl MgrState {
         sum: Option<(tess_proto::msg::AllocSummary, Vec<(u16, u32)>)>,
         taking: &[u32],
     ) {
-        self.done_full(id, sum.map(|(s, h)| (s, h, self.dirty_grant)), taking);
+        self.done_full(id, sum.map(|(s, h)| (s, h, self.dirty_grant, 0)), taking);
     }
 
-    /// [`MgrState::done`] with `EXT_ALLOC_HELD` and `EXT_DIRTY_BUDGET` grant.
+    /// [`MgrState::done`] with `EXT_ALLOC_HELD`, `EXT_DIRTY_BUDGET` grant, and
+    /// `EXT_DIRTY_RESERVED` peer reservation.
     pub fn done_full(
         &mut self,
         id: u64,
@@ -352,7 +358,7 @@ impl MgrState {
         taking: &[u32],
     ) {
         let f = self.inflight.remove(&id);
-        let Some((sum, peer_xw, dirty_grant)) = sum else {
+        let Some((sum, peer_xw, dirty_grant, others_dirty)) = sum else {
             if let Some(f) = f {
                 if f.seed {
                     for ((disk, seg), free) in f.segs {
@@ -385,10 +391,14 @@ impl MgrState {
             return;
         };
         self.dirty_grant = dirty_grant;
-        // Trim excess want after the report completes so idle/unused shares
-        // return naturally on subsequent periodic reports.
-        self.dirty_want = self.dirty_used.min(dirty_grant);
-        let mut v = MgrView::default();
+        // Always keep `dirty_want` at least `dirty_used` so surviving nodes
+        // re-report their active dirty blocks across an allocation-manager
+        // failover while returning idle excess shares naturally (§10.6, §10.7).
+        self.dirty_want = self.dirty_used;
+        let mut v = MgrView {
+            others_dirty,
+            ..MgrView::default()
+        };
         // Inserted one by one: collecting into `BTreeSet` pulls in `driftsort`
         // (4 KiB stack frame, over the 2 KiB kernel limit).
         for pr in peer_xw {
@@ -475,11 +485,18 @@ impl MgrState {
         (b, i)
     }
 
-    /// Free blocks of the file system: the manager's count and this
-    /// node's changes it has not counted yet. `None` until it knows all.
+    /// Free blocks of the file system: the manager's count minus physical
+    /// blocks reserved for other nodes' unreserved dirty-data budgets, plus
+    /// this node's changes not yet counted. `None` until it knows all.
     pub fn free_blocks(&self) -> Option<u64> {
-        let base = self.view.as_ref()?.base_free?;
+        let v = self.view.as_ref()?;
+        let base = v.base_free?.saturating_sub(v.others_dirty);
         Some((base as i64).saturating_add(self.deltas().0).max(0) as u64)
+    }
+
+    /// Physical blocks reserved by other nodes' granted dirty-data budgets.
+    pub fn others_dirty(&self) -> u64 {
+        self.view.as_ref().map_or(0, |v| v.others_dirty)
     }
 
     /// Free blocks on `disk` from the manager's summary plus local deltas.
@@ -1068,6 +1085,11 @@ impl<L: LockBackend> AllocState<L> {
         self.global.lock().mgr.free_blocks().unwrap_or(local)
     }
 
+    /// Physical blocks reserved by other nodes' granted dirty-data budgets.
+    pub fn others_dirty_estimate(&self) -> u64 {
+        self.global.lock().mgr.others_dirty()
+    }
+
     /// Whole freed blocks waiting for the next commit.
     pub fn n_quarantined(&self) -> u64 {
         if self.quarantine_count.load(Ordering::Acquire) == 0 {
@@ -1292,6 +1314,26 @@ impl<L: LockBackend> Ctx<'_, L> {
         self.geo.pool0_meta_reserve()
     }
 
+    /// Estimated free blocks on ready disks taking `Use::Data(pool)`, minus
+    /// blocks allocated on those disks by this transaction so far.
+    pub fn pool_data_free_estimate(&self, pool: u16) -> u64 {
+        let down = self.alloc.down_snapshot();
+        let u = Use::Data(pool);
+        let base: u64 = self
+            .geo
+            .disks
+            .iter()
+            .filter(|d| d.takes(u) && !down.contains(&d.index))
+            .map(|d| self.alloc.disk_free_estimate(d.index))
+            .sum();
+        let taken = self.tx.allocated_on_disks(|d| {
+            self.geo
+                .disk(d)
+                .is_ok_and(|x| x.takes(u) && !down.contains(&x.index))
+        });
+        base.saturating_sub(taken)
+    }
+
     /// Estimated free blocks on pool 0 disks that take metadata, minus blocks
     /// allocated on those disks by this transaction so far.
     pub fn pool0_meta_free_estimate(&self) -> u64 {
@@ -1448,6 +1490,26 @@ impl<L: LockBackend> Ctx<'_, L> {
                     self.data_nospace = true;
                 }
                 return Err(FsError::NoSpace);
+            }
+        }
+        if let Use::Data(pool) = u
+            && !self.freeing
+        {
+            let reserved = self.alloc.others_dirty_estimate();
+            if reserved > 0 {
+                let pneed = reserved.saturating_add(count.saturating_sub(1));
+                let pfree0 = self.pool_data_free_estimate(pool);
+                self.reclaim_pool(
+                    pool,
+                    Some(pool),
+                    pfree0,
+                    pneed.saturating_add(peers * 64),
+                    pneed,
+                )?;
+                if self.pool_data_free_estimate(pool) <= pneed {
+                    self.data_nospace = true;
+                    return Err(FsError::NoSpace);
+                }
             }
         }
         if u == Use::Data(0) && !self.freeing {
@@ -1752,6 +1814,25 @@ impl<L: LockBackend> Ctx<'_, L> {
                     self.data_nospace = true;
                 }
                 return Err(FsError::NoSpace);
+            }
+        }
+        if let Use::Data(pool) = u
+            && !self.freeing
+        {
+            let reserved = self.alloc.others_dirty_estimate();
+            if reserved > 0 {
+                let pfree0 = self.pool_data_free_estimate(pool);
+                self.reclaim_pool(
+                    pool,
+                    Some(pool),
+                    pfree0,
+                    reserved.saturating_add(peers * 64),
+                    reserved,
+                )?;
+                if self.pool_data_free_estimate(pool) <= reserved {
+                    self.data_nospace = true;
+                    return Err(FsError::NoSpace);
+                }
             }
         }
         if u == Use::Data(0) && !self.freeing {

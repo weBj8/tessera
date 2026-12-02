@@ -807,7 +807,9 @@ void tess_lease_self_fence(u64 epoch, bool verified)
 {
 	u64 l_ep;
 
-	if (verified) {
+	if (!verified)
+		return;
+	{
 		s64 cur = atomic64_read(&tm.seen_epoch);
 
 		while ((s64)epoch > cur) {

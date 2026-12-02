@@ -1845,6 +1845,10 @@ pub struct AllocHints {
 /// Side effects of a committed transaction.
 pub struct Effects {
     pub zero: Vec<(Loc, Alts, u64)>,
+    /// Partial-block zeroing of existing blocks whose stored data checksum was
+    /// cleared in this transaction (§7.6): must run after the clearing commit.
+    pub post_zero: Vec<(Loc, Alts, u64)>,
+    pub csum_cleared: bool,
     pub copy: Vec<Copy>,
     pub data: Vec<(Loc, Alts, Vec<u8>)>,
     pub freed: Vec<FreedSpan>,
@@ -1908,6 +1912,11 @@ pub struct TxExtra {
     pub ino_delta: i64,
     pub allocated_disks: Vec<u32>,
     pub alloc_hints: Option<alloc::boxed::Box<AllocHints>>,
+    /// At least one block pointer had `ptr_flags::HAS_CSUM` cleared (§7.6):
+    /// the journal must commit before data overwrites or partial zeroing.
+    pub csum_cleared: bool,
+    /// Partial-block zeroing queued after a `HAS_CSUM` clear commits (§7.6).
+    pub post_zero: Vec<(Loc, Alts, u64)>,
 }
 
 impl TxExtra {
@@ -1917,6 +1926,12 @@ impl TxExtra {
 }
 
 impl Tx {
+    /// Whether this transaction cleared `ptr_flags::HAS_CSUM` on any block.
+    #[inline]
+    pub fn csum_cleared(&self) -> bool {
+        self.x.as_ref().is_some_and(|x| x.csum_cleared)
+    }
+
     /// The rarely used parts, made on first use.
     pub fn x(&mut self) -> &mut TxExtra {
         self.x.get_or_insert_with(Default::default)
@@ -2225,6 +2240,8 @@ impl Tx {
         }
         Effects {
             zero: self.zero,
+            post_zero: x.post_zero,
+            csum_cleared: x.csum_cleared,
             copy: self.copy,
             data: self.data,
             owners: x.owners,
@@ -2534,6 +2551,8 @@ impl Tx {
         }
         Ok(Effects {
             zero: self.zero,
+            post_zero: x.post_zero,
+            csum_cleared: x.csum_cleared,
             copy: self.copy,
             data: self.data,
             owners: x.owners,

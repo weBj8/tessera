@@ -1000,8 +1000,21 @@ static int serve_create(struct tess_sb *s, u32 from,
 			mode &= ~op->umask;
 		}
 	}
-	err = tess_ns_create(s, op->dir, name, mode, op->uid, gid, op->rdev,
-			     from, op->now, &r->attr, &r->dir);
+	{
+		struct tess_dirop_tag tag = {
+			.req_node = op->req_node,
+			.req_inc = op->req_inc,
+			.req_seq = op->req_seq,
+			.flags = (op->flags & TESS_DIRF_OPEN) ?
+				 TESS_DIRR_CREATED : 0,
+		};
+		const struct tess_dirop_tag *dedup =
+			(op->req_node && op->req_seq) ? &tag : NULL;
+
+		err = tess_ns_create(s, op->dir, name, mode, op->uid, gid,
+				     op->rdev, from, op->now, dedup,
+				     &r->attr, &r->dir);
+	}
 	if (err == -EEXIST && (op->flags & TESS_DIRF_OPEN)) {
 		/* Created meanwhile: open it. */
 		err = serve_lookup(s, op->dir, name, &r->attr);
@@ -1061,13 +1074,20 @@ static void serve_free(struct tess_sb *s, const struct tess_attr *a)
 static int serve_remove(struct tess_sb *s, const struct tess_dirop *op,
 			const struct qstr *name, struct tess_dir_reply *r)
 {
+	struct tess_dirop_tag tag = {
+		.req_node = op->req_node,
+		.req_inc = op->req_inc,
+		.req_seq = op->req_seq,
+	};
+	const struct tess_dirop_tag *dedup =
+		(op->req_node && op->req_seq) ? &tag : NULL;
 	int err;
 
 	/* tess_ns_remove checks the name still names op->ino (-ESTALE:
 	 * the requester looks it up again). */
 	err = tess_ns_remove(s, op->dir, name, op->ino,
 			     op->op == TESS_DIROP_RMDIR, true, op->now,
-			     &r->attr, &r->dir);
+			     dedup, &r->attr, &r->dir);
 	if (!err)
 		serve_free(s, &r->attr);
 	return err;
@@ -1079,6 +1099,13 @@ static int serve_rename(struct tess_sb *s, const struct tess_dirop *op,
 			struct tess_dir_reply *r)
 {
 	unsigned int flags = op->flags >> TESS_DIRF_RENAME_SHIFT;
+	struct tess_dirop_tag tag = {
+		.req_node = op->req_node,
+		.req_inc = op->req_inc,
+		.req_seq = op->req_seq,
+	};
+	const struct tess_dirop_tag *dedup =
+		(op->req_node && op->req_seq) ? &tag : NULL;
 	struct tess_ns_renamed *rn = kmalloc(sizeof(*rn), GFP_KERNEL);
 	struct tess_attr v;
 	int err, i;
@@ -1095,7 +1122,7 @@ static int serve_rename(struct tess_sb *s, const struct tess_dirop *op,
 			break;
 		err = tess_ns_rename(s, op->dir, name, op->dir, name2, flags,
 				     op->ino, v.ino, v.ino && S_ISREG(v.mode),
-				     true, op->now, rn);
+				     true, op->now, dedup, rn);
 		if (err != -ESTALE)
 			break;
 	}
@@ -1122,6 +1149,13 @@ static int serve_op(struct tess_sb *s, u32 from, const struct tess_dirop *op,
 {
 	struct qstr name = dir_name(op->name, op->name_len);
 	struct qstr name2 = dir_name(op->name2, op->name2_len);
+	struct tess_dirop_tag tag = {
+		.req_node = op->req_node,
+		.req_inc = op->req_inc,
+		.req_seq = op->req_seq,
+	};
+	const struct tess_dirop_tag *dedup =
+		(op->req_node && op->req_seq) ? &tag : NULL;
 
 	switch (op->op) {
 	case TESS_DIROP_LOOKUP:
@@ -1133,10 +1167,10 @@ static int serve_op(struct tess_sb *s, u32 from, const struct tess_dirop *op,
 	case TESS_DIROP_SYMLINK:
 		return tess_ns_symlink(s, op->dir, &name, (const char *)op->target,
 				       op->target_len, op->uid, op->gid, from,
-				       op->now, &r->attr, &r->dir);
+				       op->now, dedup, &r->attr, &r->dir);
 	case TESS_DIROP_LINK:
 		return tess_ns_link(s, op->ino, op->dir, &name, op->now,
-				    &r->attr, &r->dir);
+				    dedup, &r->attr, &r->dir);
 	case TESS_DIROP_UNLINK:
 	case TESS_DIROP_RMDIR:
 		return serve_remove(s, op, &name, r);
@@ -1308,26 +1342,6 @@ static void serve(struct tess_sb *s, u32 from, const struct tess_dirop *op,
 		}
 	}
 	r->err = serve_op(s, from, op, r);
-	if (dir_is_mutating(op->op) && op->req_seq && op->req_node &&
-	    !(r->flags & TESS_DIRR_NOT_METANODE)) {
-		struct tess_dirop_dedup ent = {
-			.req_node = op->req_node,
-			.req_inc = op->req_inc,
-			.req_seq = op->req_seq,
-			.dir = op->dir,
-			.err = r->err < 0 ? (u32)(-r->err) : 0,
-			.flags = r->flags & (TESS_DIRR_CREATED |
-					     TESS_DIRR_OTHER |
-					     TESS_DIRR_FREED),
-			.ino = r->attr.ino,
-			.other_ino = r->other.ino,
-		};
-
-		if (!tess_meta_begin(s, TESS_MODE_XW)) {
-			TESS_RUN(s, tess_fs_dirop_record(s->fs, &ent));
-			tess_meta_end(s);
-		}
-	}
 	if (idle) {
 		r->flags |= TESS_DIRR_IDLE;
 		if (op->op != TESS_DIROP_LOOKUP && held == TESS_MODE_RO)

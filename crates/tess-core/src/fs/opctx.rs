@@ -25,10 +25,26 @@ pub struct OpRead {
 }
 
 /// Per-operation state owned by the caller across `Need` / `NeedTok` retries.
+/// Pending exactly-once deduplication tag attached to a forwarded mutating
+/// `DirOp` so its `DirDedup` ring entry commits atomically in the same
+/// metadata transaction as the directory mutation (§9.8).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirDedupTag {
+    pub req_node: u32,
+    pub req_inc: u32,
+    pub req_seq: u64,
+    /// Reply flags to record on success (for example `DIRR_CREATED` for
+    /// `O_CREAT` opens).
+    pub flags: u32,
+}
+
 #[derive(Debug, Default)]
 pub struct OpCtx {
     /// Snapshot id to read through (`None`: live file system, §16.1).
     pub view: Option<u64>,
+    /// Optional forwarded `DirOp` deduplication tag to write atomically inside
+    /// the mutating namespace transaction (§9.8).
+    pub dedup: Option<DirDedupTag>,
     /// Token required by this operation before it can proceed (`FsError::NeedTok`).
     pub want_tok: Option<(TokenKey, Mode)>,
     /// Uncached metadata reads requested by this operation (`loc -> byte_len`).

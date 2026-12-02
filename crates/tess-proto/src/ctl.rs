@@ -459,6 +459,10 @@ pub struct MountPrepare {
     /// `UnitPatch` journal records; committed feature level 14 or more,
     /// §8.1, §18.4).
     pub logical_log: bool,
+    /// Cluster committed feature level is 15 or more: enables `MoveIntent`
+    /// journal records and `DirDedup` idempotency ring writes (§7.9, §9.8,
+    /// §18.4).
+    pub level15: bool,
 }
 
 /// Largest write-cache threshold (GPFS: 64 KiB, in steps of 4 KiB).
@@ -658,6 +662,7 @@ impl Mkfs {
             subblocks: false,
             dir_inline: false,
             logical_log: false,
+            level15: false,
         }
     }
 }

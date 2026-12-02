@@ -181,22 +181,21 @@ impl AllocMgr {
 
     /// Compute and record `from`'s unreserved dirty-data budget (physical blocks).
     /// Total grants across all nodes never exceed `free - dirty_safety_margin(free)`.
+    /// While `free` is `None` (seeding after an allocation-manager failover),
+    /// surviving nodes' reported active dirty blocks are still recorded in
+    /// `dirty_grants` so peers cannot over-allocate promised space while new
+    /// grants return `0`.
     fn grant_dirty(&mut self, from: NodeId, want: u64, free: Option<u64>) -> u64 {
         if want == 0 {
             self.dirty_grants.remove(&from);
             return 0;
         }
         let Some(free) = free else {
-            self.dirty_grants.remove(&from);
+            self.dirty_grants.insert(from, want);
             return 0;
         };
         let cap = free.saturating_sub(dirty_safety_margin(free));
-        let others: u64 = self
-            .dirty_grants
-            .iter()
-            .filter(|(n, _)| **n != from)
-            .map(|(_, g)| *g)
-            .fold(0u64, u64::saturating_add);
+        let others = self.dirty_granted_others(from);
         let avail = cap.saturating_sub(others);
         let grant = want.min(avail);
         if grant == 0 {
@@ -218,6 +217,15 @@ impl AllocMgr {
         self.dirty_grants
             .values()
             .copied()
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Sum of dirty-data budgets currently granted to nodes other than `node`.
+    pub fn dirty_granted_others(&self, node: NodeId) -> u64 {
+        self.dirty_grants
+            .iter()
+            .filter(|(n, _)| **n != node)
+            .map(|(_, g)| *g)
             .fold(0u64, u64::saturating_add)
     }
 
@@ -590,5 +598,39 @@ mod tests {
         // Tightest pool (pool 0) has only 200 free blocks -> max grantable = 200 - 64 = 136,
         // NOT (200 + 5000) - margin.
         assert_eq!(grant, 200 - dirty_safety_margin(200));
+    }
+
+    #[test]
+    fn dirty_granted_others_and_failover_seeding_reservation() {
+        let mut m = AllocMgr::new();
+        let seed = report(
+            &[
+                (1, 0, 500),
+                (1, 1, 500),
+                (1, 2, 500),
+                (1, 3, 500),
+                (2, 0, 500),
+                (2, 1, 500),
+            ],
+            &[(0, 10), (1, 10)],
+            true,
+        );
+        let (sum, g1) = m.report_with_budget(1, &seed, 400, |_| false, 1);
+        assert!(sum.complete);
+        assert_eq!(g1, 400);
+        // Node 1 sees 0 reserved by others; Node 2 sees Node 1's 400 blocks reserved.
+        assert_eq!(m.dirty_granted_others(1), 0);
+        assert_eq!(m.dirty_granted_others(2), 400);
+
+        // Fresh AllocMgr after failover (not yet seeded): when Node 1 re-reports
+        // active dirty_want = 400, grant returns 0 during seeding, yet Node 1's
+        // reservation is immediately tracked so Node 2 sees 400 reserved.
+        let mut failover = AllocMgr::new();
+        let empty = report(&[], &[], false);
+        let (s_fail, g_fail) = failover.report_with_budget(1, &empty, 400, |_| false, 2);
+        assert!(!s_fail.complete);
+        assert_eq!(g_fail, 0);
+        assert_eq!(failover.dirty_granted_of(1), 400);
+        assert_eq!(failover.dirty_granted_others(2), 400);
     }
 }

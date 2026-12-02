@@ -1060,6 +1060,20 @@ struct tess_io {
   struct tess_copy src_alt[2];
 };
 
+/**
+ * Create `name` in `dir`. `for_node`: 0, or the node a directory
+ * metanode creates it for (§9.8): its inode comes from that node's
+ * Pending forwarded `DirOp` idempotency tag (§9.8) passed alongside a
+ * mutating namespace call so its `DirDedup` entry commits atomically in the
+ * same transaction as the directory/inode change.
+ */
+struct tess_dirop_tag {
+  uint32_t req_node;
+  uint32_t req_inc;
+  uint64_t req_seq;
+  uint32_t flags;
+};
+
 struct tess_setattr {
   /**
    * `TESS_SET_*` bits.
@@ -2246,12 +2260,11 @@ int32_t tess_fs_lookup_ino(struct tess_fs *f,
                            uint64_t *out);
 
 /**
- * Create `name` in `dir`. `for_node`: 0, or the node a directory
- * metanode creates it for (§9.8): its inode comes from that node's
- * inode regions, in a record unit of that node's files.
+ * Create `name` in `dir`; `for_node` (0 for this node) places the new inode
+ * in a record unit of that node's files.
  *
  * # Safety
- * `f` must be live; `name` readable for `len`; `out` writable.
+ * `f` must be live; `name` readable for `len`; `out` writable; `dedup` NULL or readable.
  */
 int32_t tess_fs_create(struct tess_fs *f,
                        uint64_t dir,
@@ -2263,6 +2276,7 @@ int32_t tess_fs_create(struct tess_fs *f,
                        uint64_t rdev,
                        uint32_t for_node,
                        struct tess_ts now,
+                       const struct tess_dirop_tag *dedup,
                        struct tess_attr *out);
 
 /**
@@ -2284,7 +2298,7 @@ int32_t tess_fs_create_tmp(struct tess_fs *f,
  * count).
  *
  * # Safety
- * `f` must be live; `name` readable for `len`; `out` writable.
+ * `f` must be live; `name` readable for `len`; `out` writable; `dedup` NULL or readable.
  */
 int32_t tess_fs_unlink(struct tess_fs *f,
                        uint64_t dir,
@@ -2292,6 +2306,7 @@ int32_t tess_fs_unlink(struct tess_fs *f,
                        size_t len,
                        bool rmdir,
                        struct tess_ts now,
+                       const struct tess_dirop_tag *dedup,
                        struct tess_attr *out);
 
 /**
@@ -2300,7 +2315,7 @@ int32_t tess_fs_unlink(struct tess_fs *f,
  * and the return value is [`TESS_RENAME_REPLACED`]; else 0.
  *
  * # Safety
- * `f` must be live; names readable for their lengths; `victim` writable.
+ * `f` must be live; names readable for their lengths; `victim` writable; `dedup` NULL or readable.
  */
 int32_t tess_fs_rename(struct tess_fs *f,
                        uint64_t sdir,
@@ -2311,13 +2326,14 @@ int32_t tess_fs_rename(struct tess_fs *f,
                        size_t dlen,
                        uint32_t flags,
                        struct tess_ts now,
+                       const struct tess_dirop_tag *dedup,
                        struct tess_attr *victim);
 
 /**
  * Link inode `ino` as `name` in `dir`; `out` receives its attributes.
  *
  * # Safety
- * `f` must be live; `name` readable for `len`; `out` writable.
+ * `f` must be live; `name` readable for `len`; `out` writable; `dedup` NULL or readable.
  */
 int32_t tess_fs_link(struct tess_fs *f,
                      uint64_t ino,
@@ -2325,6 +2341,7 @@ int32_t tess_fs_link(struct tess_fs *f,
                      const uint8_t *name,
                      size_t len,
                      struct tess_ts now,
+                     const struct tess_dirop_tag *dedup,
                      struct tess_attr *out);
 
 /**
@@ -2333,7 +2350,7 @@ int32_t tess_fs_link(struct tess_fs *f,
  *
  * # Safety
  * `f` must be live; `name`/`target` readable for their lengths; `out`
- * writable.
+ * writable; `dedup` NULL or readable.
  */
 int32_t tess_fs_symlink(struct tess_fs *f,
                         uint64_t dir,
@@ -2345,6 +2362,7 @@ int32_t tess_fs_symlink(struct tess_fs *f,
                         uint32_t gid,
                         uint32_t for_node,
                         struct tess_ts now,
+                        const struct tess_dirop_tag *dedup,
                         struct tess_attr *out);
 
 /**
@@ -5066,6 +5084,16 @@ struct tess_op *tess_op_new(uint64_t seed);
  * `op` must be NULL or a live pointer returned by [`tess_op_new`].
  */
 void tess_op_free(struct tess_op *op);
+
+/**
+ * Attach (or clear when `tag` is NULL) a forwarded `DirOp` idempotency tag on
+ * `op` so concurrent mutating namespace calls write the `DirDedup` entry in
+ * the same transaction (§9.8).
+ *
+ * # Safety
+ * `op` must be live; `tag` NULL or readable.
+ */
+void tess_op_set_dedup(struct tess_op *op, const struct tess_dirop_tag *tag);
 
 /**
  * Whether `op` has any queued reads or I/O requests pending (returns 1 or 0).

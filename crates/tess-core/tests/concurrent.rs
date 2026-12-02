@@ -223,10 +223,24 @@ fn drive_concurrent<R>(
     fs: &RwLock<Fs<StdLock>>,
     disks: &SharedDisks,
     op: &mut OpCtx,
+    f: impl FnMut(&Fs<StdLock>, &mut OpCtx) -> Result<R, FsError>,
+) -> Result<R, FsError> {
+    drive_concurrent_timed(fs, disks, op, None, None, f)
+}
+
+fn drive_concurrent_timed<R>(
+    fs: &RwLock<Fs<StdLock>>,
+    disks: &SharedDisks,
+    op: &mut OpCtx,
+    read_lock_ns: Option<&AtomicU64>,
+    write_lock_ns: Option<&AtomicU64>,
     mut f: impl FnMut(&Fs<StdLock>, &mut OpCtx) -> Result<R, FsError>,
 ) -> Result<R, FsError> {
+    use std::time::Instant;
+
     loop {
         let res = {
+            let t_rd = read_lock_ns.map(|_| Instant::now());
             let guard = fs.read().unwrap();
             let r = f(&guard, op);
             // Collect any leading lockless reads with `read_begin_concurrent`
@@ -236,6 +250,9 @@ fn drive_concurrent<R>(
                 reads.push((rd, io));
             }
             drop(guard);
+            if let (Some(ctr), Some(t0)) = (read_lock_ns, t_rd) {
+                ctr.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
 
             // Execute reads completely unlocked.
             if !reads.is_empty() {
@@ -244,18 +261,28 @@ fn drive_concurrent<R>(
                     let data = disks.exec(io).map(|(_, b)| b);
                     completed.push((rd, data));
                 }
+                let t_rd2 = read_lock_ns.map(|_| Instant::now());
                 let guard = fs.read().unwrap();
                 for (rd, data) in completed {
                     let end = guard.read_end_concurrent(rd, data.as_deref());
                     assert_ne!(end, ReadEnd::Failed);
+                }
+                drop(guard);
+                if let (Some(ctr), Some(t0)) = (read_lock_ns, t_rd2) {
+                    ctr.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
             }
 
             // Execute remaining writes/zeros/copies unlocked.
             while let Some(io) = op.pop_io() {
                 if let Some((loc, data)) = disks.exec(io) {
+                    let t_rd3 = read_lock_ns.map(|_| Instant::now());
                     let guard = fs.read().unwrap();
                     guard.fill_concurrent(op, loc, data);
+                    drop(guard);
+                    if let (Some(ctr), Some(t0)) = (read_lock_ns, t_rd3) {
+                        ctr.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
                 }
             }
             r
@@ -264,8 +291,48 @@ fn drive_concurrent<R>(
         match res {
             Err(FsError::Need) => continue,
             Err(FsError::NeedCommit) => {
-                let mut w = fs.write().unwrap();
-                drive_excl(&mut w, disks, |f| f.sync()).unwrap();
+                // Mirror the kernel's `tess_commit_unlocked`: hold `fs.write()`
+                // only for `sync_begin` / `sync_end`, running all journal and
+                // home-location disk I/O completely unlocked.
+                let commit_io = loop {
+                    let mut w = fs.write().unwrap();
+                    let t_wr = write_lock_ns.map(|_| Instant::now());
+                    let r = if w.commit_due() {
+                        w.sync_begin(false)
+                    } else {
+                        Ok(None)
+                    };
+                    if let (Some(ctr), Some(t0)) = (write_lock_ns, t_wr) {
+                        ctr.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    match r {
+                        Ok(opt) => {
+                            drop(w);
+                            break opt;
+                        }
+                        Err(FsError::Need) => {
+                            drain_excl(&mut w, disks);
+                            drop(w);
+                        }
+                        Err(FsError::NeedCommit) => {
+                            drop(w);
+                            thread::yield_now();
+                        }
+                        Err(e) => panic!("unexpected sync_begin error: {e:?}"),
+                    }
+                };
+                if let Some(mut c) = commit_io {
+                    while let Some(io) = c.pop_io() {
+                        let _ = disks.exec(io);
+                    }
+                    let mut w = fs.write().unwrap();
+                    let t_wr = write_lock_ns.map(|_| Instant::now());
+                    w.sync_end(&c, true);
+                    if let (Some(ctr), Some(t0)) = (write_lock_ns, t_wr) {
+                        ctr.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    drop(w);
+                }
             }
             other => return other,
         }
@@ -887,6 +954,7 @@ fn concurrent_16_threads_section8_invariants_and_shared_lock_ratio() {
         drive_excl(&mut w, &disks, |f| f.sync()).unwrap();
     }
 
+    let read_lock_ns = Arc::new(AtomicU64::new(0));
     let write_lock_ns = Arc::new(AtomicU64::new(0));
     let total_ops = Arc::new(AtomicU64::new(0));
     let start = Instant::now();
@@ -898,80 +966,130 @@ fn concurrent_16_threads_section8_invariants_and_shared_lock_ratio() {
         let dir = dirs[tid];
         let seed = seed_files[tid];
         let total_ops = Arc::clone(&total_ops);
+        let read_lock_ns = Arc::clone(&read_lock_ns);
+        let write_lock_ns = Arc::clone(&write_lock_ns);
 
         handles.push(thread::spawn(move || {
             let mut op = OpCtx::with_seed(dir);
             for k in 0..24u32 {
                 let fname = format!("f_{tid}_{k}");
-                let attr = drive_concurrent(&fs, &disks, &mut op, |f, op| {
-                    f.create_concurrent(
-                        op,
-                        dir,
-                        fname.as_bytes(),
-                        NewInode {
-                            mode: mode::S_IFREG | 0o644,
-                            ..NewInode::default()
-                        },
-                        ts(100 + i64::from(k)),
-                    )
-                })
+                let attr = drive_concurrent_timed(
+                    &fs,
+                    &disks,
+                    &mut op,
+                    Some(&read_lock_ns),
+                    Some(&write_lock_ns),
+                    |f, op| {
+                        f.create_concurrent(
+                            op,
+                            dir,
+                            fname.as_bytes(),
+                            NewInode {
+                                mode: mode::S_IFREG | 0o644,
+                                ..NewInode::default()
+                            },
+                            ts(100 + i64::from(k)),
+                        )
+                    },
+                )
                 .unwrap();
 
-                let lu = drive_concurrent(&fs, &disks, &mut op, |f, op| {
-                    f.lookup_concurrent(op, dir, fname.as_bytes())
-                })
+                let lu = drive_concurrent_timed(
+                    &fs,
+                    &disks,
+                    &mut op,
+                    Some(&read_lock_ns),
+                    Some(&write_lock_ns),
+                    |f, op| f.lookup_concurrent(op, dir, fname.as_bytes()),
+                )
                 .unwrap()
                 .expect("created file must be visible immediately");
                 assert_eq!(lu.ino, attr.ino);
 
-                let ga = drive_concurrent(&fs, &disks, &mut op, |f, op| {
-                    f.getattr_concurrent(op, attr.ino)
-                })
+                let ga = drive_concurrent_timed(
+                    &fs,
+                    &disks,
+                    &mut op,
+                    Some(&read_lock_ns),
+                    Some(&write_lock_ns),
+                    |f, op| f.getattr_concurrent(op, attr.ino),
+                )
                 .unwrap();
                 assert_eq!(ga.ino, attr.ino);
 
-                let _ = drive_concurrent(&fs, &disks, &mut op, |f, op| {
-                    f.setattr_concurrent(
-                        op,
-                        attr.ino,
-                        SetAttr {
-                            uid: Some(tid as u32),
-                            ..SetAttr::default()
-                        },
-                        ts(200 + i64::from(k)),
-                    )
-                })
+                let _ = drive_concurrent_timed(
+                    &fs,
+                    &disks,
+                    &mut op,
+                    Some(&read_lock_ns),
+                    Some(&write_lock_ns),
+                    |f, op| {
+                        f.setattr_concurrent(
+                            op,
+                            attr.ino,
+                            SetAttr {
+                                uid: Some(tid as u32),
+                                ..SetAttr::default()
+                            },
+                            ts(200 + i64::from(k)),
+                        )
+                    },
+                )
                 .unwrap();
 
-                let seek = drive_concurrent(&fs, &disks, &mut op, |f, op| {
-                    f.seek_block_concurrent(op, seed, 0, true)
-                })
+                let seek = drive_concurrent_timed(
+                    &fs,
+                    &disks,
+                    &mut op,
+                    Some(&read_lock_ns),
+                    Some(&write_lock_ns),
+                    |f, op| f.seek_block_concurrent(op, seed, 0, true),
+                )
                 .unwrap();
                 assert_eq!(seek, Some(0));
 
-                let exts = drive_concurrent(&fs, &disks, &mut op, |f, op| {
-                    f.extents_bytes_concurrent(op, seed, 0, 8)
-                })
+                let exts = drive_concurrent_timed(
+                    &fs,
+                    &disks,
+                    &mut op,
+                    Some(&read_lock_ns),
+                    Some(&write_lock_ns),
+                    |f, op| f.extents_bytes_concurrent(op, seed, 0, 8),
+                )
                 .unwrap();
                 assert_eq!(exts.len(), 1);
 
+                let t_st = Instant::now();
                 let _st = fs.read().unwrap().statfs().unwrap();
-                let (ents, _) = drive_concurrent(&fs, &disks, &mut op, |f, op| {
-                    f.readdir_concurrent(op, dir, 0, 64)
-                })
+                read_lock_ns.fetch_add(t_st.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                let (ents, _) = drive_concurrent_timed(
+                    &fs,
+                    &disks,
+                    &mut op,
+                    Some(&read_lock_ns),
+                    Some(&write_lock_ns),
+                    |f, op| f.readdir_concurrent(op, dir, 0, 64),
+                )
                 .unwrap();
                 assert!(ents.iter().any(|e| e.ino == attr.ino));
 
                 if k % 3 == 0 {
-                    drive_concurrent(&fs, &disks, &mut op, |f, op| {
-                        f.unlink_concurrent(
-                            op,
-                            dir,
-                            fname.as_bytes(),
-                            false,
-                            ts(300 + i64::from(k)),
-                        )
-                    })
+                    drive_concurrent_timed(
+                        &fs,
+                        &disks,
+                        &mut op,
+                        Some(&read_lock_ns),
+                        Some(&write_lock_ns),
+                        |f, op| {
+                            f.unlink_concurrent(
+                                op,
+                                dir,
+                                fname.as_bytes(),
+                                false,
+                                ts(300 + i64::from(k)),
+                            )
+                        },
+                    )
                     .unwrap();
                 }
                 total_ops.fetch_add(8, Ordering::Relaxed);
@@ -983,10 +1101,12 @@ fn concurrent_16_threads_section8_invariants_and_shared_lock_ratio() {
         h.join().unwrap();
     }
     let elapsed_ns = start.elapsed().as_nanos().max(1) as u64;
+    let rl_ns = read_lock_ns.load(Ordering::Relaxed);
     let wl_ns = write_lock_ns.load(Ordering::Relaxed);
+    assert!(rl_ns > 0, "read-lock timing must be actively measured");
     assert!(
         wl_ns * 100 < elapsed_ns * 5,
-        "exclusive write-lock time exceeded 5% ({wl_ns} ns / {elapsed_ns} ns)"
+        "exclusive write-lock time exceeded 5% ({wl_ns} ns / {elapsed_ns} ns, read_lock={rl_ns} ns)"
     );
     assert!(total_ops.load(Ordering::Relaxed) >= 16 * 24 * 8);
 
@@ -1183,4 +1303,103 @@ fn eight_node_shared_dir_batched_metanode_throughput_and_fairness() {
         "8-node rate disparity exceeded 2x: max={max_rate:.1}, min={min_rate:.1}, rates={node_rates:?}"
     );
     sync_and_fsck(&fs8, &disks8);
+}
+
+/// Concurrent `create_concurrent` threads allocating across distinct unmapped
+/// `INODE_FILE` blocks while `alloc_summary` is installed must NOT clobber
+/// each other's `ifile_checked_lb` into an infinite `FsError::NeedAlloc`
+/// livelock (§10.7, §11.2).
+#[test]
+fn concurrent_creates_across_regions_do_not_livelock_need_alloc() {
+    use tess_core::allocmgr::AllocMgr;
+
+    let (fs, disks) = format_and_mount(2, 64);
+    let mut dirs = Vec::new();
+    let mut mgr = AllocMgr::new();
+    {
+        let mut w = fs.write().unwrap();
+        for i in 0..8usize {
+            let d = drive_excl(&mut w, &disks, |f| {
+                f.create(
+                    ROOT,
+                    format!("rdir_{i}").as_bytes(),
+                    NewInode {
+                        mode: mode::S_IFDIR | 0o755,
+                        ..NewInode::default()
+                    },
+                    ts(10),
+                )
+            })
+            .unwrap();
+            dirs.push(d.ino);
+        }
+        drive_excl(&mut w, &disks, |f| f.sync()).unwrap();
+        let (rep_id, rep) = drive_excl(&mut w, &disks, |f| f.alloc_report()).unwrap();
+        let (sum, _) = mgr.report_with_budget(1, &rep, 0, |_| false, 1);
+        w.alloc_summary_full(rep_id, Some((sum, Vec::new(), 0, 0)));
+    }
+
+    let mgr = Arc::new(Mutex::new(mgr));
+    let alloc_syncs = Arc::new(AtomicU64::new(0));
+    let mut handles = Vec::new();
+
+    for (tid, &dir) in dirs.iter().enumerate() {
+        let fs = Arc::clone(&fs);
+        let disks = Arc::clone(&disks);
+        let mgr = Arc::clone(&mgr);
+        let alloc_syncs = Arc::clone(&alloc_syncs);
+
+        handles.push(thread::spawn(move || {
+            let mut op = OpCtx::with_seed((tid as u64 + 1) * 1009);
+            for k in 0..16u32 {
+                let name = format!("f_{tid}_{k}");
+                let mut need_alloc_retries = 0u32;
+                loop {
+                    let r = drive_concurrent(&fs, &disks, &mut op, |f, op| {
+                        f.create_concurrent(
+                            op,
+                            dir,
+                            name.as_bytes(),
+                            NewInode {
+                                mode: mode::S_IFREG | 0o644,
+                                ..NewInode::default()
+                            },
+                            ts(100 + i64::from(k)),
+                        )
+                    });
+                    match r {
+                        Ok(_) => break,
+                        Err(FsError::NeedAlloc) => {
+                            need_alloc_retries += 1;
+                            assert!(
+                                need_alloc_retries <= 32,
+                                "thread {tid} livelocked on NeedAlloc ({need_alloc_retries} retries)"
+                            );
+                            // Shared-lock report + summary refresh (no exclusive write lock!).
+                            let g = fs.read().unwrap();
+                            let (rep_id, rep) = g.alloc_report_quick().unwrap();
+                            let (sum, grant, others) = {
+                                let mut m = mgr.lock().unwrap();
+                                let (s, gr) = m.report_with_budget(1, &rep, 0, |_| false, 2);
+                                (s, gr, m.dirty_granted_others(1))
+                            };
+                            g.alloc_summary_full(rep_id, Some((sum, Vec::new(), grant, others)));
+                            alloc_syncs.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => panic!("unexpected error on thread {tid}: {e:?}"),
+                    }
+                }
+            }
+        }));
+    }
+
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert!(
+        alloc_syncs.load(Ordering::Relaxed) < 64,
+        "excessive NeedAlloc syncs: {}",
+        alloc_syncs.load(Ordering::Relaxed)
+    );
+    sync_and_fsck(&fs, &disks);
 }

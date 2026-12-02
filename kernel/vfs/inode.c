@@ -604,7 +604,8 @@ int tess_dirsync(struct inode *dir, int err)
  */
 int tess_ns_create(struct tess_sb *s, u64 dir, const struct qstr *name,
 		   umode_t mode, u32 uid, u32 gid, u32 rdev, u32 for_node,
-		   struct tess_ts now, struct tess_attr *a, struct tess_attr *pa)
+		   struct tess_ts now, const struct tess_dirop_tag *dedup,
+		   struct tess_attr *a, struct tess_attr *pa)
 {
 	struct tess_op *op = tess_op_new(dir);
 	unsigned int nofs;
@@ -612,6 +613,7 @@ int tess_ns_create(struct tess_sb *s, u64 dir, const struct qstr *name,
 
 	if (!op)
 		return -ENOMEM;
+	tess_op_set_dedup(op, dedup);
 	err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
 	if (err) {
 		tess_op_free(op);
@@ -621,7 +623,8 @@ int tess_ns_create(struct tess_sb *s, u64 dir, const struct qstr *name,
 			 tess_fs_create_c(s->fs, op, dir, name->name, name->len,
 					  mode, uid, gid, rdev, for_node, now, a),
 			 tess_fs_create(s->fs, dir, name->name, name->len,
-					mode, uid, gid, rdev, for_node, now, a));
+					mode, uid, gid, rdev, for_node, now,
+					dedup, a));
 	if (!err) {
 		tess_dircache_invalidate_ino(s, dir);
 		err = TESS_RUN_C(s, op, nofs,
@@ -635,7 +638,8 @@ int tess_ns_create(struct tess_sb *s, u64 dir, const struct qstr *name,
 
 int tess_ns_symlink(struct tess_sb *s, u64 dir, const struct qstr *name,
 		    const char *target, size_t tlen, u32 uid, u32 gid,
-		    u32 for_node, struct tess_ts now, struct tess_attr *a,
+		    u32 for_node, struct tess_ts now,
+		    const struct tess_dirop_tag *dedup, struct tess_attr *a,
 		    struct tess_attr *pa)
 {
 	struct tess_op *op = tess_op_new(dir);
@@ -644,6 +648,7 @@ int tess_ns_symlink(struct tess_sb *s, u64 dir, const struct qstr *name,
 
 	if (!op)
 		return -ENOMEM;
+	tess_op_set_dedup(op, dedup);
 	err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
 	if (err) {
 		tess_op_free(op);
@@ -653,7 +658,8 @@ int tess_ns_symlink(struct tess_sb *s, u64 dir, const struct qstr *name,
 			 tess_fs_symlink_c(s->fs, op, dir, name->name, name->len,
 					   target, tlen, uid, gid, for_node, now, a),
 			 tess_fs_symlink(s->fs, dir, name->name, name->len,
-					 target, tlen, uid, gid, for_node, now, a));
+					 target, tlen, uid, gid, for_node, now,
+					 dedup, a));
 	if (!err) {
 		tess_dircache_invalidate_ino(s, dir);
 		err = TESS_RUN_C(s, op, nofs,
@@ -667,7 +673,8 @@ int tess_ns_symlink(struct tess_sb *s, u64 dir, const struct qstr *name,
 
 /* Link inode `ino` as `name` in `dir`; *a: the inode after. */
 int tess_ns_link(struct tess_sb *s, u64 ino, u64 dir, const struct qstr *name,
-		 struct tess_ts now, struct tess_attr *a, struct tess_attr *pa)
+		 struct tess_ts now, const struct tess_dirop_tag *dedup,
+		 struct tess_attr *a, struct tess_attr *pa)
 {
 	struct tess_op *op = tess_op_new(dir);
 	unsigned int nofs;
@@ -675,6 +682,7 @@ int tess_ns_link(struct tess_sb *s, u64 ino, u64 dir, const struct qstr *name,
 
 	if (!op)
 		return -ENOMEM;
+	tess_op_set_dedup(op, dedup);
 	err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
 	if (err) {
 		tess_op_free(op);
@@ -684,7 +692,7 @@ int tess_ns_link(struct tess_sb *s, u64 ino, u64 dir, const struct qstr *name,
 			 tess_fs_link_c(s->fs, op, ino, dir, name->name,
 					name->len, now, a),
 			 tess_fs_link(s->fs, ino, dir, name->name,
-				      name->len, now, a));
+				      name->len, now, dedup, a));
 	if (!err) {
 		tess_dircache_invalidate_ino(s, dir);
 		err = TESS_RUN_C(s, op, nofs,
@@ -722,8 +730,8 @@ static int tess_ns_check(struct tess_sb *s, u64 dir, const struct qstr *name,
  */
 int tess_ns_remove(struct tess_sb *s, u64 dir, const struct qstr *name,
 		   u64 ino, bool rmdir, bool check,
-		   struct tess_ts now, struct tess_attr *a,
-		   struct tess_attr *pa)
+		   struct tess_ts now, const struct tess_dirop_tag *dedup,
+		   struct tess_attr *a, struct tess_attr *pa)
 {
 	int err;
 
@@ -735,6 +743,7 @@ int tess_ns_remove(struct tess_sb *s, u64 dir, const struct qstr *name,
 
 		if (!op)
 			return -ENOMEM;
+		tess_op_set_dedup(op, dedup);
 		err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
 		if (!err) {
 			err = TESS_RUN_C(s, op, nofs,
@@ -742,7 +751,8 @@ int tess_ns_remove(struct tess_sb *s, u64 dir, const struct qstr *name,
 							  name->name, name->len,
 							  rmdir, now, a),
 					 tess_fs_unlink(s->fs, dir, name->name,
-							name->len, rmdir, now, a));
+							name->len, rmdir, now,
+							dedup, a));
 			if (!err) {
 				tess_dircache_invalidate_ino(s, dir);
 				if (rmdir && ino)
@@ -762,7 +772,7 @@ int tess_ns_remove(struct tess_sb *s, u64 dir, const struct qstr *name,
 		if (!err)
 			err = TESS_RUN(s, tess_fs_unlink(s->fs, dir, name->name,
 							 name->len, rmdir, now,
-							 a));
+							 dedup, a));
 		if (!err) {
 			tess_dircache_invalidate_ino(s, dir);
 			if (rmdir && ino)
@@ -784,7 +794,8 @@ int tess_ns_remove(struct tess_sb *s, u64 dir, const struct qstr *name,
 int tess_ns_rename(struct tess_sb *s, u64 odir, const struct qstr *oname,
 		   u64 ndir, const struct qstr *nname, unsigned int flags,
 		   u64 moved, u64 victim, bool victim_reg, bool check,
-		   struct tess_ts now, struct tess_ns_renamed *r)
+		   struct tess_ts now, const struct tess_dirop_tag *dedup,
+		   struct tess_ns_renamed *r)
 {
 	bool range = victim && victim_reg && !(flags & RENAME_EXCHANGE);
 	int err, ret = 0;
@@ -802,6 +813,7 @@ int tess_ns_rename(struct tess_sb *s, u64 odir, const struct qstr *oname,
 			err = -ENOMEM;
 			goto out;
 		}
+		tess_op_set_dedup(op, dedup);
 		err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
 		if (err) {
 			tess_op_free(op);
@@ -813,7 +825,8 @@ int tess_ns_rename(struct tess_sb *s, u64 odir, const struct qstr *oname,
 						  nname->len, flags, now, &r->va),
 				 tess_fs_rename(s->fs, odir, oname->name,
 						oname->len, ndir, nname->name,
-						nname->len, flags, now, &r->va));
+						nname->len, flags, now, dedup,
+						&r->va));
 		err = ret < 0 ? ret : 0;
 		if (!err) {
 			tess_dircache_invalidate_ino(s, odir);
@@ -849,7 +862,7 @@ int tess_ns_rename(struct tess_sb *s, u64 odir, const struct qstr *oname,
 	if (!err) {
 		ret = TESS_RUN(s, tess_fs_rename(s->fs, odir, oname->name,
 						 oname->len, ndir, nname->name,
-						 nname->len, flags, now,
+						 nname->len, flags, now, dedup,
 						 &r->va));
 		err = ret < 0 ? ret : 0;
 	}
@@ -939,7 +952,7 @@ static int tess_new(struct mnt_idmap *idmap, struct inode *dir,
 	err = tess_ns_create(s, dir->i_ino, &d->d_name, mode,
 			     from_kuid(&init_user_ns, uid),
 			     from_kgid(&init_user_ns, gid), new_encode_dev(rdev),
-			     0, tess_now(), &a, &pa);
+			     0, tess_now(), NULL, &a, &pa);
 	if (err)
 		goto release;
 	tess_inode_set_attr(dir, &pa);
@@ -1252,7 +1265,7 @@ static int tess_remove(struct inode *dir, struct dentry *d, bool rmdir)
 	}
 	prefetch_dir_unlinks(s, dir->i_ino, inode->i_ino);
 	err = tess_ns_remove(s, dir->i_ino, &d->d_name, inode->i_ino, rmdir,
-			     false, tess_now(), &a, &pa);
+			     false, tess_now(), NULL, &a, &pa);
 	if (err)
 		return err;
 	tess_inode_set_attr(dir, &pa);
@@ -1353,7 +1366,7 @@ static int tess_rename(struct mnt_idmap *idmap, struct inode *odir,
 			     &nd->d_name, flags, moved->i_ino,
 			     victim ? victim->i_ino : 0,
 			     victim && S_ISREG(victim->i_mode), false,
-			     tess_now(), &r);
+			     tess_now(), NULL, &r);
 	if (err < 0)
 		return err;
 	tess_inode_set_attr(odir, &r.odir);
@@ -1421,7 +1434,7 @@ static int tess_link(struct dentry *old, struct inode *dir, struct dentry *d)
 	}
 	gen = tess_dentry_gen(dir);
 	err = tess_ns_link(s, inode->i_ino, dir->i_ino, &d->d_name, tess_now(),
-			   &a, &pa);
+			   NULL, &a, &pa);
 	if (err)
 		return err;
 	tess_inode_set_attr(dir, &pa);
@@ -1484,7 +1497,7 @@ static int tess_symlink(struct mnt_idmap *idmap, struct inode *dir,
 					mapped_fsuid(idmap, i_user_ns(dir))),
 			      from_kgid(&init_user_ns,
 					mapped_fsgid(idmap, i_user_ns(dir))),
-			      0, tess_now(), &a, &pa);
+			      0, tess_now(), NULL, &a, &pa);
 	if (err)
 		return err;
 	tess_inode_set_attr(dir, &pa);

@@ -63,6 +63,11 @@ pub const EXT_DIRTY_BUDGET: u16 = 5;
 /// Non-critical: older metanodes ignore it.
 pub const EXT_DIROP_REQ: u16 = 6;
 
+/// Physical blocks reserved by other nodes' granted unreserved dirty-data
+/// budgets (§10.6, §10.7): 8 bytes (`u64` LE) on `AllocReportReply`.
+/// Non-critical: older clients ignore it.
+pub const EXT_DIRTY_RESERVED: u16 = 7;
+
 /// Extension types this build understands.
 pub const KNOWN_EXTS: &[u16] = &[
     EXT_FS_ID,
@@ -71,6 +76,7 @@ pub const KNOWN_EXTS: &[u16] = &[
     EXT_PART_MASK,
     EXT_DIRTY_BUDGET,
     EXT_DIROP_REQ,
+    EXT_DIRTY_RESERVED,
 ];
 
 /// The `fs_id` carried by [`EXT_FS_ID`], if present and well-formed.
@@ -225,11 +231,25 @@ pub fn decode_alloc_report(b: &[u8]) -> Result<(AllocReport, u64), WireError> {
     Ok((rep, ext_dirty_budget(&exts).unwrap_or(0)))
 }
 
-/// Decoded `AllocReportReply` payload: `(summary, peer_xw_regions, dirty_grant_blocks)`.
-pub type AllocSummaryFull = (AllocSummary, Vec<(u16, u32)>, u64);
+/// Physical blocks reserved for peers' dirty-data budgets in [`EXT_DIRTY_RESERVED`].
+pub fn ext_dirty_reserved(exts: &[Ext<'_>]) -> Option<u64> {
+    let e = exts.iter().find(|e| e.ty == EXT_DIRTY_RESERVED)?;
+    let b: [u8; 8] = e.value.try_into().ok()?;
+    Some(u64::from_le_bytes(b))
+}
+
+/// Encode [`EXT_DIRTY_RESERVED`].
+pub fn dirty_reserved_value(blocks: u64) -> [u8; 8] {
+    blocks.to_le_bytes()
+}
+
+/// Decoded `AllocReportReply` payload:
+/// `(summary, peer_xw_regions, dirty_grant_blocks, peers_dirty_reserved_blocks)`.
+pub type AllocSummaryFull = (AllocSummary, Vec<(u16, u32)>, u64, u64);
 
 /// Decode an `AllocReportReply` payload (`AllocSummary` followed by optional
-/// TLV extensions such as [`EXT_ALLOC_HELD`] and [`EXT_DIRTY_BUDGET`]).
+/// TLV extensions such as [`EXT_ALLOC_HELD`], [`EXT_DIRTY_BUDGET`] and
+/// [`EXT_DIRTY_RESERVED`]).
 pub fn decode_alloc_summary_full(b: &[u8]) -> Result<AllocSummaryFull, WireError> {
     let mut r = Dec::new(b);
     let sum = AllocSummary::decode(&mut r)?;
@@ -238,13 +258,14 @@ pub fn decode_alloc_summary_full(b: &[u8]) -> Result<AllocSummaryFull, WireError
         sum,
         ext_alloc_held(&exts).unwrap_or_default(),
         ext_dirty_budget(&exts).unwrap_or(0),
+        ext_dirty_reserved(&exts).unwrap_or(0),
     ))
 }
 
 /// Decode an `AllocReportReply` payload (`AllocSummary` followed by optional
 /// TLV extensions such as [`EXT_ALLOC_HELD`]).
 pub fn decode_alloc_summary(b: &[u8]) -> Result<(AllocSummary, Vec<(u16, u32)>), WireError> {
-    let (sum, held, _) = decode_alloc_summary_full(b)?;
+    let (sum, held, _, _) = decode_alloc_summary_full(b)?;
     Ok((sum, held))
 }
 

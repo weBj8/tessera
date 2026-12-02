@@ -1682,7 +1682,8 @@ impl Services {
                 let now = self.now_ns;
                 let ts = &self.ts;
                 let from = r.from;
-                let (sum, dirty_grant) = self.allocs.entry(fs).or_default().report_with_budget(
+                let mgr = self.allocs.entry(fs).or_default();
+                let (sum, dirty_grant) = mgr.report_with_budget(
                     from,
                     &a,
                     dirty_want,
@@ -1693,42 +1694,25 @@ impl Services {
                     },
                     now,
                 );
+                let others_reserved = mgr.dirty_granted_others(from);
                 let held = self.ts.other_xw_alloc_regions(&fs, from);
+                let held_ext = (!held.is_empty()).then(|| catalog::alloc_held_value(&held));
                 let budget_ext = catalog::dirty_budget_value(dirty_grant);
-                if held.is_empty() {
-                    if dirty_grant == 0 {
-                        self.reply(r.from, r.xid, &Body::AllocReportReply(sum), &[]);
-                    } else {
-                        self.reply_ext(
-                            r.from,
-                            r.xid,
-                            &Body::AllocReportReply(sum),
-                            &[(catalog::EXT_DIRTY_BUDGET, &budget_ext)],
-                            &[],
-                        );
-                    }
+                let reserved_ext = catalog::dirty_reserved_value(others_reserved);
+                let mut exts: Vec<(u16, &[u8])> = Vec::new();
+                if let Some(ref ext) = held_ext {
+                    exts.push((catalog::EXT_ALLOC_HELD, ext.as_slice()));
+                }
+                if dirty_grant > 0 {
+                    exts.push((catalog::EXT_DIRTY_BUDGET, &budget_ext));
+                }
+                if others_reserved > 0 {
+                    exts.push((catalog::EXT_DIRTY_RESERVED, &reserved_ext));
+                }
+                if exts.is_empty() {
+                    self.reply(r.from, r.xid, &Body::AllocReportReply(sum), &[]);
                 } else {
-                    let ext = catalog::alloc_held_value(&held);
-                    if dirty_grant == 0 {
-                        self.reply_ext(
-                            r.from,
-                            r.xid,
-                            &Body::AllocReportReply(sum),
-                            &[(catalog::EXT_ALLOC_HELD, &ext)],
-                            &[],
-                        );
-                    } else {
-                        self.reply_ext(
-                            r.from,
-                            r.xid,
-                            &Body::AllocReportReply(sum),
-                            &[
-                                (catalog::EXT_ALLOC_HELD, &ext),
-                                (catalog::EXT_DIRTY_BUDGET, &budget_ext),
-                            ],
-                            &[],
-                        );
-                    }
+                    self.reply_ext(r.from, r.xid, &Body::AllocReportReply(sum), &exts, &[]);
                 }
             }
             (Body::TokAcquire(a), Some(fs)) => {

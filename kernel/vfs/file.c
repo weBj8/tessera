@@ -21,6 +21,7 @@
 #include <linux/falloc.h>
 #include <linux/highmem.h>
 #include <linux/mm.h>
+#include <linux/mount.h>
 #include <linux/pagemap.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
@@ -2489,7 +2490,7 @@ long tess_donate_ioctl(struct file *file, void __user *arg)
 	struct tess_donate_req req;
 	struct file *src_file;
 	struct inode *src;
-	u64 bs = s->block_size, total_blks, done_blks = 0;
+	u64 bs = s->block_size, src_end, dst_end, total_blks, done_blks = 0;
 	int err = 0;
 
 	if (!S_ISREG(dst->i_mode) || !(file->f_mode & FMODE_WRITE) ||
@@ -2500,74 +2501,111 @@ long tess_donate_ioctl(struct file *file, void __user *arg)
 	if (req.flags || !req.len || (req.src_off % bs) || (req.dst_off % bs) ||
 	    (req.len % bs))
 		return -EINVAL;
+	if (check_add_overflow(req.src_off, req.len, &src_end) ||
+	    check_add_overflow(req.dst_off, req.len, &dst_end) ||
+	    src_end > (u64)LLONG_MAX || dst_end > (u64)LLONG_MAX)
+		return -EINVAL;
+	if (dst_end > (u64)dst->i_sb->s_maxbytes)
+		return -EFBIG;
 	src_file = fget(req.src_fd);
 	if (!src_file)
 		return -EBADF;
 	src = file_inode(src_file);
 	if (!S_ISREG(src->i_mode) || !(src_file->f_mode & FMODE_WRITE) ||
 	    src->i_sb != dst->i_sb || src == dst || tess_is_snap_ino(src->i_ino)) {
-		fput(src_file);
-		return -EINVAL;
+		err = -EINVAL;
+		goto out_fput;
+	}
+	err = mnt_want_write_file(file);
+	if (err)
+		goto out_fput;
+	if (src_file->f_path.mnt != file->f_path.mnt &&
+	    __mnt_is_readonly(src_file->f_path.mnt)) {
+		err = -EROFS;
+		goto out_drop_write;
 	}
 	lock_two_nondirectories(dst, src);
+	if (IS_IMMUTABLE(dst) || IS_APPEND(dst) ||
+	    IS_IMMUTABLE(src) || IS_APPEND(src)) {
+		err = -EPERM;
+		goto out_unlock_inodes;
+	}
+	inode_dio_wait(dst);
+	inode_dio_wait(src);
+	filemap_invalidate_lock_two(dst->i_mapping, src->i_mapping);
 	err = filemap_write_and_wait_range(src->i_mapping, req.src_off,
-					   req.src_off + req.len - 1);
+					   src_end - 1);
 	if (!err)
 		err = filemap_write_and_wait_range(dst->i_mapping, req.dst_off,
-						   req.dst_off + req.len - 1);
-	if (!err)
-		err = range_get_bytes(src, TESS_MODE_XW, req.src_off,
-				      req.src_off + req.len);
+						   dst_end - 1);
 	if (!err) {
-		err = range_get_bytes(dst, TESS_MODE_XW, req.dst_off,
-				      req.dst_off + req.len);
-		if (err)
-			range_put_bytes(src, TESS_MODE_XW, req.src_off,
-					req.src_off + req.len);
-	}
-	if (!err) {
-		total_blks = req.len / bs;
-		while (done_blks < total_blks) {
-			u64 step = 0;
+		struct inode *first_i = src->i_ino < dst->i_ino ? src : dst;
+		struct inode *second_i = first_i == src ? dst : src;
+		u64 first_off = first_i == src ? req.src_off : req.dst_off;
+		u64 first_end = first_i == src ? src_end : dst_end;
+		u64 second_off = second_i == src ? req.src_off : req.dst_off;
+		u64 second_end = second_i == src ? src_end : dst_end;
 
-			err = tess_meta_begin(s, TESS_MODE_XW);
+		err = range_get_bytes(first_i, TESS_MODE_XW, first_off,
+				      first_end);
+		if (!err) {
+			err = range_get_bytes(second_i, TESS_MODE_XW,
+					      second_off, second_end);
 			if (err)
-				break;
-			err = TESS_RUN(s, tess_fs_donate_blocks(
-						  s->fs, dst->i_ino,
-						  (req.dst_off / bs) + done_blks,
-						  src->i_ino,
-						  (req.src_off / bs) + done_blks,
-						  total_blks - done_blks,
-						  tess_now(), &step));
-			tess_meta_end(s);
-			if (err || step == 0)
-				break;
-			done_blks += step;
+				range_put_bytes(first_i, TESS_MODE_XW,
+						first_off, first_end);
 		}
-		if (done_blks > 0) {
-			u64 bytes = done_blks * bs;
+		if (!err) {
+			total_blks = req.len / bs;
+			while (done_blks < total_blks) {
+				u64 step = 0;
 
-			tess_statcache_invalidate(src);
-			tess_statcache_invalidate(dst);
-			tess_extcache_invalidate(src);
-			tess_extcache_invalidate(dst);
-			truncate_inode_pages_range(src->i_mapping, req.src_off,
-						   req.src_off + bytes - 1);
-			truncate_inode_pages_range(dst->i_mapping, req.dst_off,
-						   req.dst_off + bytes - 1);
-			if (req.dst_off + bytes > i_size_read(dst))
-				i_size_write(dst, req.dst_off + bytes);
-			tess_refresh(src);
-			tess_refresh(dst);
-			err = 0;
+				err = tess_meta_begin(s, TESS_MODE_XW);
+				if (err)
+					break;
+				err = TESS_RUN(s, tess_fs_donate_blocks(
+							  s->fs, dst->i_ino,
+							  (req.dst_off / bs) + done_blks,
+							  src->i_ino,
+							  (req.src_off / bs) + done_blks,
+							  total_blks - done_blks,
+							  tess_now(), &step));
+				tess_meta_end(s);
+				if (err || step == 0)
+					break;
+				done_blks += step;
+			}
+			if (done_blks > 0) {
+				u64 bytes = done_blks * bs;
+
+				tess_statcache_invalidate(src);
+				tess_statcache_invalidate(dst);
+				tess_extcache_invalidate(src);
+				tess_extcache_invalidate(dst);
+				truncate_inode_pages_range(src->i_mapping,
+							   req.src_off,
+							   req.src_off + bytes - 1);
+				truncate_inode_pages_range(dst->i_mapping,
+							   req.dst_off,
+							   req.dst_off + bytes - 1);
+				if (req.dst_off + bytes > i_size_read(dst))
+					i_size_write(dst, req.dst_off + bytes);
+				tess_refresh(src);
+				tess_refresh(dst);
+				err = 0;
+			}
+			range_put_bytes(second_i, TESS_MODE_XW, second_off,
+					second_end);
+			range_put_bytes(first_i, TESS_MODE_XW, first_off,
+					first_end);
 		}
-		range_put_bytes(dst, TESS_MODE_XW, req.dst_off,
-				req.dst_off + req.len);
-		range_put_bytes(src, TESS_MODE_XW, req.src_off,
-				req.src_off + req.len);
 	}
+	filemap_invalidate_unlock_two(dst->i_mapping, src->i_mapping);
+out_unlock_inodes:
 	unlock_two_nondirectories(dst, src);
+out_drop_write:
+	mnt_drop_write_file(file);
+out_fput:
 	fput(src_file);
 	req.donated = done_blks * bs;
 	if (!err && copy_to_user(arg, &req, sizeof(req)))

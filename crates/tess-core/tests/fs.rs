@@ -9093,3 +9093,545 @@ fn donate_blocks_zero_copy_multipart_assembly_and_snapshot_safety() {
     let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(rep.clean(), "{:?}", rep.problems);
 }
+
+/// Clearing `HAS_CSUM` on an in-place overwrite (`map(true)`), partial
+/// truncate (`setattr`), or `zero_range` must synchronously commit the cleared
+/// pointer to the journal before returning write targets or zeroing data so an
+/// immediate crash never leaves new data paired with an old checksum (§7.6).
+#[test]
+fn data_csum_overwrite_and_truncate_commit_clear_before_crash() {
+    use tess_core::fs::bmap::Create;
+    use tess_format::crc::crc32c;
+
+    let mut d = Disks::new(&[64 * MB, 64 * MB]);
+    let id = [0xc5; 16];
+    let mut p = MkfsParams::new(id, b"csumcrash", [0x45; 16], 1, 1_000_000_000);
+    p.journal_bytes = 2 * MB;
+    p.data_csum = true;
+    let mds: Vec<MkfsDisk> = d
+        .labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| MkfsDisk::new(*l, i as u32 + 1))
+        .collect();
+    for r in mkfs(&p, &mds).unwrap() {
+        assert!(d.exec(r).is_none());
+    }
+
+    let mut fs = d.mount(id, 0);
+    let bs = fs.block_size() as usize;
+    let f = create(&mut fs, &mut d, ROOT, "f.bin", mode::S_IFREG | 0o644).unwrap();
+    let payload: Vec<u8> = (0..bs).map(|i| ((i * 19 + 7) & 0xff) as u8).collect();
+    let crc = crc32c(&payload);
+    for blk in 0..3u64 {
+        let (loc, _, _, _) = drive(&mut fs, &mut d, |x| {
+            x.map_copies_bytes(f, blk, bs as u32, Create::Whole)
+        })
+        .unwrap()
+        .unwrap();
+        d.put(loc, &payload);
+        drive(&mut fs, &mut d, |x| x.written_csum(f, blk, crc)).unwrap();
+    }
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            f,
+            SetAttr {
+                size: Some(3 * bs as u64),
+                grow: true,
+                ..Default::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    sync(&mut fs, &mut d);
+    for blk in 0..3u64 {
+        assert_eq!(
+            drive(&mut fs, &mut d, |x| x.data_block_csum(f, blk)).unwrap(),
+            Some(crc)
+        );
+    }
+
+    // 1. In-place overwrite on block 0 -> must commit cleared HAS_CSUM synchronously.
+    let (loc0, _) = drive(&mut fs, &mut d, |x| x.map(f, 0, true))
+        .unwrap()
+        .unwrap();
+    d.put(loc0, &vec![0xAB; bs]);
+    // 2. Partial punch inside block 1 -> must commit cleared HAS_CSUM before zeroing.
+    drive(&mut fs, &mut d, |x| x.punch(f, bs as u64 + 512, 4096)).unwrap();
+    // 3. Partial truncate inside block 2 -> must commit cleared HAS_CSUM before tail zeroing.
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            f,
+            SetAttr {
+                size: Some(2 * bs as u64 + 4096),
+                ..Default::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+
+    // Crash immediately WITHOUT calling sync() again!
+    drop(fs);
+    {
+        let mut rec = Fs::recovery(id, 0, r_disks(&d), 4 * 1024 * 1024);
+        drive(&mut rec, &mut d, |x| x.mount(now())).unwrap();
+    }
+    let mut fs = d.mount(id, 0);
+    for blk in 0..3u64 {
+        assert_eq!(
+            drive(&mut fs, &mut d, |x| x.data_block_csum(f, blk)).unwrap(),
+            None,
+            "block {blk} must have HAS_CSUM cleared durably on disk after crash"
+        );
+    }
+    let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+}
+
+/// Forwarded mutating namespace operations with a `DirDedupTag` write the
+/// directory/inode mutation and the `DirDedup` entry in ONE atomic transaction
+/// and ONE journal commit (§9.8).
+#[test]
+fn atomic_dirop_dedup_commits_in_same_transaction_as_create_unlink_rename() {
+    use tess_core::fs::DirDedupTag;
+    use tess_proto::msg::dir_reply_flags;
+
+    let mut d = Disks::new(&[64 * MB, 64 * MB]);
+    let id = d.mkfs_meta(2, &[], 0, 1, 1);
+
+    // Phase 1: Uncommitted create + dedup tag followed by crash -> neither exists!
+    {
+        let mut fs0 = d.mount(id, 0);
+        fs0.set_pending_dedup(Some(DirDedupTag {
+            req_node: 2,
+            req_inc: 1,
+            req_seq: 99,
+            flags: 0,
+        }));
+        drive(&mut fs0, &mut d, |x| {
+            x.create(
+                ROOT,
+                b"ghost",
+                NewInode {
+                    mode: mode::S_IFREG | 0o644,
+                    ..NewInode::default()
+                },
+                now(),
+            )
+        })
+        .unwrap();
+        // Crash BEFORE sync().
+    }
+    {
+        let mut rec = Fs::recovery(id, 0, r_disks(&d), 4 * 1024 * 1024);
+        drive(&mut rec, &mut d, |x| x.mount(now())).unwrap();
+    }
+    {
+        let mut fs1 = d.mount(id, 1);
+        assert!(
+            drive(&mut fs1, &mut d, |x| x.lookup(ROOT, b"ghost"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            drive(&mut fs1, &mut d, |x| x.dirop_lookup(2, 1, 99, true))
+                .unwrap()
+                .is_none()
+        );
+        drive(&mut fs1, &mut d, |x| x.unmount(now())).unwrap();
+    }
+
+    // Phase 2: Create + rename (replacing victim) + unlink each with DirDedupTag,
+    // committed in a single sync without any separate dirop_record call.
+    let (created_ino, victim_ino);
+    {
+        let mut fs0 = d.mount(id, 0);
+        victim_ino = create(&mut fs0, &mut d, ROOT, "victim", mode::S_IFREG | 0o644).unwrap();
+        fs0.set_pending_dedup(Some(DirDedupTag {
+            req_node: 2,
+            req_inc: 1,
+            req_seq: 1,
+            flags: dir_reply_flags::CREATED,
+        }));
+        created_ino = drive(&mut fs0, &mut d, |x| {
+            x.create(
+                ROOT,
+                b"src",
+                NewInode {
+                    mode: mode::S_IFREG | 0o644,
+                    ..NewInode::default()
+                },
+                now(),
+            )
+        })
+        .unwrap()
+        .ino;
+
+        fs0.set_pending_dedup(Some(DirDedupTag {
+            req_node: 2,
+            req_inc: 1,
+            req_seq: 2,
+            flags: 0,
+        }));
+        let ren = drive(&mut fs0, &mut d, |x| {
+            x.rename(ROOT, b"src", ROOT, b"victim", 0, now())
+        })
+        .unwrap();
+        assert_eq!(ren.victim.unwrap().ino, victim_ino);
+
+        fs0.set_pending_dedup(Some(DirDedupTag {
+            req_node: 2,
+            req_inc: 1,
+            req_seq: 3,
+            flags: 0,
+        }));
+        drive(&mut fs0, &mut d, |x| {
+            x.unlink(ROOT, b"victim", false, now())
+        })
+        .unwrap();
+
+        sync(&mut fs0, &mut d);
+        // Crash right after the single commit.
+    }
+    {
+        let mut rec = Fs::recovery(id, 0, r_disks(&d), 4 * 1024 * 1024);
+        drive(&mut rec, &mut d, |x| x.mount(now())).unwrap();
+    }
+    let mut fs1 = d.mount(id, 1);
+    let h1 = drive(&mut fs1, &mut d, |x| x.dirop_lookup(2, 1, 1, true))
+        .unwrap()
+        .expect("create dedup entry must be durably committed with create");
+    assert_eq!(h1.ino, created_ino);
+    assert_eq!(h1.flags, dir_reply_flags::CREATED);
+
+    let h2 = drive(&mut fs1, &mut d, |x| x.dirop_lookup(2, 1, 2, true))
+        .unwrap()
+        .expect("rename dedup entry must be durably committed with rename");
+    assert_eq!(h2.ino, created_ino);
+    assert_eq!(h2.other_ino, victim_ino);
+    assert_eq!(h2.flags, dir_reply_flags::OTHER);
+
+    let h3 = drive(&mut fs1, &mut d, |x| x.dirop_lookup(2, 1, 3, true))
+        .unwrap()
+        .expect("unlink dedup entry must be durably committed with unlink");
+    assert_eq!(h3.ino, created_ino);
+
+    drive(&mut fs1, &mut d, |x| x.free_inode(created_ino)).unwrap();
+    drive(&mut fs1, &mut d, |x| x.free_inode(victim_ino)).unwrap();
+    sync(&mut fs1, &mut d);
+    let rep = drive(&mut fs1, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
+    drive(&mut fs1, &mut d, |x| x.unmount(now())).unwrap();
+}
+
+/// Peer dirty-data grants (`others_reserved`) are deducted from local
+/// allocatable free space so Node B hits `NoSpace` before stealing blocks
+/// promised to Node A's dirty page cache, and `dirty_want` survives AllocMgr
+/// failover seeding (`dirty_grant == 0`) (§10.7).
+#[test]
+fn dirty_budget_peer_reservation_prevents_overcommit_and_survives_failover() {
+    use tess_core::allocmgr::AllocMgr;
+
+    let mut d = Disks::new(&[64 * MB, 64 * MB]);
+    let id = d.mkfs_meta(2, &[], 0, 1, 1);
+    let mut a = d.mount(id, 0);
+    let mut b = d.mount(id, 1);
+
+    // Create Node B's target file while plenty of space is free.
+    let fb = create(&mut b, &mut d, ROOT, "b_fill", mode::S_IFREG | 0o644).unwrap();
+    let fa = create(&mut a, &mut d, ROOT, "a_dirty", mode::S_IFREG | 0o644).unwrap();
+    sync(&mut a, &mut d);
+    sync(&mut b, &mut d);
+
+    let mut mgr = AllocMgr::new();
+    let (id_a0, rep_a0) = drive(&mut a, &mut d, |x| x.alloc_report()).unwrap();
+    let (sum0, _) = mgr.report_with_budget(1, &rep_a0, 0, |_| false, 1);
+    a.alloc_summary_full(id_a0, Some((sum0, Vec::new(), 0, 0)));
+    let (id_a1, rep_a1) = drive(&mut a, &mut d, |x| x.alloc_report()).unwrap();
+    let (sum1, _) = mgr.report_with_budget(1, &rep_a1, 0, |_| false, 2);
+    assert!(sum1.complete);
+    let total_free: u64 = sum1
+        .disks
+        .iter()
+        .flat_map(|dk| dk.regions.iter().copied())
+        .filter(|&v| v != u64::MAX)
+        .sum();
+    assert!(total_free > 200);
+    a.alloc_summary_full(id_a1, Some((sum1, Vec::new(), 0, 0)));
+
+    // Node A requests a dirty budget covering ~half of free space (leaving
+    // headroom so Node B can allocate some blocks, then hits NoSpace before
+    // stealing Node A's promised blocks).
+    let reserve_a = total_free / 2;
+    assert!(!a.dirty_budget_take(reserve_a, total_free));
+    let want_a = a.dirty_budget_want();
+    assert!(want_a > 0);
+    let (id_a2, rep_a2) = drive(&mut a, &mut d, |x| x.alloc_report()).unwrap();
+    let (sum_a, grant_a) = mgr.report_with_budget(1, &rep_a2, want_a, |_| false, 2);
+    assert!(grant_a > 0);
+    a.alloc_summary_full(
+        id_a2,
+        Some((sum_a, Vec::new(), grant_a, mgr.dirty_granted_others(1))),
+    );
+    assert_eq!(a.dirty_budget_state().1, grant_a);
+    assert!(a.dirty_budget_take(grant_a, total_free));
+
+    // Node B receives Node A's reservation in `others_reserved`.
+    let (id_b, rep_b) = drive(&mut b, &mut d, |x| x.alloc_report()).unwrap();
+    let (sum_b, grant_b) = mgr.report_with_budget(2, &rep_b, 0, |_| false, 3);
+    let others_for_b = mgr.dirty_granted_others(2);
+    assert_eq!(others_for_b, grant_a);
+    b.alloc_summary_full(id_b, Some((sum_b, Vec::new(), grant_b, others_for_b)));
+
+    // Node B attempts to allocate blocks directly via map(); it must hit NoSpace
+    // strictly before consuming Node A's reserved `grant_a` blocks.
+    let mut b_alloc = 0u64;
+    for l in 0..total_free {
+        match drive(&mut b, &mut d, |x| x.map(fb, l, true)) {
+            Ok(_) => b_alloc += 1,
+            Err(FsError::NoSpace | FsError::NeedAlloc) => break,
+            Err(e) => panic!("unexpected error on Node B alloc: {e:?}"),
+        }
+    }
+    assert!(
+        b_alloc + grant_a <= total_free,
+        "Node B allocated {b_alloc} blocks, encroaching on Node A's {grant_a} reserved blocks (total {total_free})"
+    );
+    let _ = fa;
+
+    // Simulate AllocMgr failover: fresh AllocMgr returns dirty_grant = 0 during
+    // seeding, yet Node A must keep `dirty_want == dirty_used` (not zero it!).
+    let mut failover_mgr = AllocMgr::new();
+    let (id_a3, rep_a3) = drive(&mut a, &mut d, |x| x.alloc_report()).unwrap();
+    let (sum_f, grant_f) =
+        failover_mgr.report_with_budget(1, &rep_a3, a.dirty_budget_want(), |_| false, 4);
+    assert_eq!(grant_f, 0);
+    a.alloc_summary_full(
+        id_a3,
+        Some((
+            sum_f,
+            Vec::new(),
+            grant_f,
+            failover_mgr.dirty_granted_others(1),
+        )),
+    );
+    assert_eq!(
+        a.dirty_budget_want(),
+        grant_a,
+        "dirty_want must stay equal to dirty_used across AllocMgr failover seeding"
+    );
+    assert_eq!(failover_mgr.dirty_granted_others(2), grant_a);
+
+    a.dirty_budget_release(grant_a);
+    drive(&mut b, &mut d, |x| x.unmount(now())).unwrap();
+    drive(&mut a, &mut d, |x| x.unmount(now())).unwrap();
+}
+
+/// Multi-step `MoveSel::OffDisk` evacuation with snapshots uses the cached
+/// per-disk dead-list inverted index so dead-list entries are scanned once
+/// linearly instead of re-scanned on every file/step (§18.3).
+#[test]
+fn off_disk_dead_patch_uses_linear_cached_index() {
+    use tess_core::fs::MoveSel;
+    use tess_format::desc::DiskStatus;
+
+    let mut d = Disks::new(&[64 * MB, 64 * MB, 64 * MB]);
+    let id = d.mkfs_meta(1, &[], 0, 1, 1);
+    let mut fs = d.mount(id, 0);
+    let bs = fs.block_size() as usize;
+
+    // Create 30 files with data blocks across the 3 disks.
+    let mut inos = Vec::new();
+    for i in 0..30u32 {
+        let ino = create(
+            &mut fs,
+            &mut d,
+            ROOT,
+            &format!("f{i}"),
+            mode::S_IFREG | 0o644,
+        )
+        .unwrap();
+        for blk in 0..4u64 {
+            let (loc, _) = drive(&mut fs, &mut d, |x| x.map(ino, blk, true))
+                .unwrap()
+                .unwrap();
+            d.put(loc, &vec![(i as u8).wrapping_add(blk as u8 + 1); bs]);
+        }
+        drive(&mut fs, &mut d, |x| {
+            x.setattr(
+                ino,
+                SetAttr {
+                    size: Some(4 * bs as u64),
+                    grow: true,
+                    ..Default::default()
+                },
+                now(),
+            )
+        })
+        .unwrap();
+        inos.push(ino);
+    }
+    sync(&mut fs, &mut d);
+
+    // Snapshot and overwrite 20 files to populate a sizable dead list.
+    let s1 = drive(&mut fs, &mut d, |x| x.snapshot_create(b"s_idx", now())).unwrap();
+    for (idx, &ino) in inos.iter().take(20).enumerate() {
+        for blk in 0..4u64 {
+            let (loc, _) = drive(&mut fs, &mut d, |x| x.map(ino, blk, true))
+                .unwrap()
+                .unwrap();
+            d.put(loc, &vec![0xE0 ^ (idx as u8); bs]);
+        }
+    }
+    sync(&mut fs, &mut d);
+
+    // Evacuate disk 3 across all 30 files (30 separate move_switch steps).
+    drive(&mut fs, &mut d, |x| {
+        x.set_disk_status(3, DiskStatus::Emptying)
+    })
+    .unwrap();
+    let mut steps_moved = 0usize;
+    for &ino in &inos {
+        let mut first = 0u64;
+        loop {
+            let (items, next) = drive(&mut fs, &mut d, |x| {
+                x.move_alloc(ino, first, 16, MoveSel::OffDisk(3))
+            })
+            .unwrap();
+            if !items.is_empty() {
+                for m in &items {
+                    let data = d.read(m.from, m.len as usize);
+                    d.put(m.to, &data);
+                }
+                drive(&mut fs, &mut d, |x| {
+                    x.move_switch(ino, MoveSel::OffDisk(3), &items)
+                })
+                .unwrap();
+                steps_moved += 1;
+            }
+            match next {
+                Some(n) => first = n,
+                None => break,
+            }
+        }
+    }
+    let mut from = 1u64;
+    loop {
+        let (_, next) = drive(&mut fs, &mut d, |x| x.move_meta_off(3, from, u64::MAX, 32)).unwrap();
+        match next {
+            Some(n) => from = n,
+            None => break,
+        }
+    }
+    assert!(
+        steps_moved >= 10,
+        "expected >=10 file steps moving off disk 3, got {steps_moved}"
+    );
+    // Total dead list has ~80-120 entries; with the cached inverted index, total
+    // scanned entries must be O(|dead_list|), strictly well below steps * |dead_list|.
+    let scanned = fs.dead_index_scanned();
+    assert!(
+        scanned > 0 && scanned <= 256,
+        "cached DeadIndex must scan dead list once linearly (got {scanned} across {steps_moved} steps)"
+    );
+    sync(&mut fs, &mut d);
+
+    // Verify snapshot reads intact off disk 3 and fsck is clean.
+    fs.set_view(Some(s1));
+    for (i, &ino) in inos.iter().enumerate() {
+        for blk in 0..4u64 {
+            let (loc, _) = drive(&mut fs, &mut d, |x| x.map(ino, blk, false))
+                .unwrap()
+                .unwrap();
+            assert_ne!(loc.disk, 3, "snapshot block still on evacuated disk 3");
+            let want = (i as u8).wrapping_add(blk as u8 + 1);
+            assert!(d.read(loc, bs).iter().all(|&b| b == want));
+        }
+    }
+    fs.set_view(None);
+    let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+}
+
+/// Below feature level 15 (`level15_allowed = false`), `DirDedup` ring
+/// writes and `MoveIntent` journal records are suppressed so mixed pre-15
+/// rolling-upgrade clusters never write unreadable blocks or records (§18.4).
+#[test]
+fn level15_gating_suppresses_move_intent_and_dir_dedup() {
+    use tess_core::fs::{DirDedupTag, MoveSel};
+    use tess_format::systab::DirDedupEntry;
+
+    let mut d = Disks::new(&[64 * MB, 64 * MB]);
+    let id = d.mkfs_meta(1, &[], 0, 1, 1);
+    let mut fs = d.mount(id, 0);
+    fs.set_level15_allowed(false);
+
+    // 1. DirDedup writes (both atomic tag and explicit dirop_record) are no-ops.
+    fs.set_pending_dedup(Some(DirDedupTag {
+        req_node: 2,
+        req_inc: 1,
+        req_seq: 1,
+        flags: 0,
+    }));
+    let ino = drive(&mut fs, &mut d, |x| {
+        x.create(
+            ROOT,
+            b"pre15",
+            NewInode {
+                mode: mode::S_IFREG | 0o644,
+                ..NewInode::default()
+            },
+            now(),
+        )
+    })
+    .unwrap()
+    .ino;
+    drive(&mut fs, &mut d, |x| {
+        x.dirop_record(DirDedupEntry {
+            req_node: 2,
+            req_inc: 1,
+            req_seq: 2,
+            dir: ROOT,
+            err: 0,
+            flags: 0,
+            ino,
+            other_ino: 0,
+        })
+    })
+    .unwrap();
+    let (loc, _) = drive(&mut fs, &mut d, |x| x.map(ino, 0, true))
+        .unwrap()
+        .unwrap();
+    d.put(loc, &vec![0x33; fs.block_size() as usize]);
+    sync(&mut fs, &mut d);
+
+    // 2. MoveIntent is suppressed on move_alloc + commit when level15 is off.
+    let (items, _) = drive(&mut fs, &mut d, |x| {
+        x.move_alloc(ino, 0, 4, MoveSel::OffDisk(loc.disk))
+    })
+    .unwrap();
+    assert_eq!(items.len(), 1);
+    sync(&mut fs, &mut d);
+
+    // Re-enable level15 and confirm no DirDedup entry was ever written while gated off.
+    fs.set_level15_allowed(true);
+    assert!(
+        drive(&mut fs, &mut d, |x| x.dirop_lookup(2, 1, 1, true))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        drive(&mut fs, &mut d, |x| x.dirop_lookup(2, 1, 2, true))
+            .unwrap()
+            .is_none()
+    );
+    drive(&mut fs, &mut d, |x| x.move_abort(ino, &items)).unwrap();
+    sync(&mut fs, &mut d);
+    let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+}

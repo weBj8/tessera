@@ -1981,7 +1981,21 @@ impl Daemon {
                 let cmd = ConfigCmd::Cas { base_epoch, config };
                 self.propose(cmd, reply)?;
             }
-            Request::Job(j) => self.propose(ConfigCmd::Job(j), reply)?,
+            Request::Job(j) => {
+                if let JobCmd::Pubkey { node, ref pubkey } = j {
+                    let sender = match &reply {
+                        Reply::Remote { to, .. } => *to,
+                        Reply::Local(_) | Reply::None => self.me(),
+                    };
+                    if let Err(msg) =
+                        authorize_pubkey_cmd(sender, node, &pubkey.0, self.cfg.as_ref())
+                    {
+                        self.reply(reply, Response::Error(text(msg)));
+                        return Ok(());
+                    }
+                }
+                self.propose(ConfigCmd::Job(j), reply)?;
+            }
             Request::S3(s) => self.propose(ConfigCmd::S3(s), reply)?,
             Request::Status | Request::Bootstrap { .. } | Request::LabelDisk { .. } => {}
         }
@@ -2191,6 +2205,7 @@ impl Daemon {
         match ClusterConfig::parse(&String::from_utf8_lossy(&config.0)) {
             Ok(mut c) => {
                 if let Some(prev) = self.cfg.as_ref() {
+                    c.preserve_non_epoch_state(prev);
                     c.advance_epochs(prev, base_epoch + 1);
                 } else {
                     c.cluster.epoch = base_epoch + 1;
@@ -2319,15 +2334,7 @@ impl Daemon {
                 c.job_progress(id, node, from, inodes, moved);
                 Response::JobOk { id }
             }
-            JobCmd::Pubkey { node, pubkey } => {
-                let hex_pk = s(&pubkey);
-                if crate::config::parse_hex32(&hex_pk).is_ok_and(|k| k.iter().any(|&b| b != 0))
-                    && let Some(n) = c.nodes.iter_mut().find(|n| n.id == node)
-                {
-                    n.pubkey = hex_pk;
-                }
-                Response::JobOk { id: 0 }
-            }
+            JobCmd::Pubkey { node, pubkey } => apply_pubkey_tofu(c, node, &pubkey.0),
         }
     }
 
@@ -2500,25 +2507,40 @@ impl Daemon {
             return Ok(());
         };
         let limit = Duration::from_millis(p.failure_ms);
+        let hard_limit = Duration::from_millis(p.lease_ms.saturating_add(p.failure_ms));
         let silent: Vec<u32> = c
             .nodes
             .iter()
             .filter(|n| n.id != me && !n.down)
-            .filter(|n| {
+            .filter_map(|n| {
                 let t = *self.heard.entry(n.id).or_insert(now);
-                now.duration_since(t) > limit
+                let silence = now.duration_since(t);
+                (silence > limit).then_some((n.id, silence))
             })
-            .filter(|n| {
-                let declare = should_declare_failed(n.id, &self.kernel_reports, now, limit);
+            .filter(|&(id, silence)| {
+                let declare = should_declare_failed(
+                    id,
+                    &self.kernel_reports,
+                    now,
+                    limit,
+                    silence,
+                    hard_limit,
+                );
                 if !declare {
                     eprintln!(
-                        "tesserad: node {} daemon silent for {} ms but kernel peers report it Up; not expelling",
-                        n.id, p.failure_ms
+                        "tesserad: node {id} daemon silent for {} ms but kernel peers report it Up; not expelling",
+                        silence.as_millis()
+                    );
+                } else if silence > hard_limit {
+                    eprintln!(
+                        "tesserad: node {id} daemon silent for {} ms (> lease+failure {} ms): declaring failed despite kernel pings",
+                        silence.as_millis(),
+                        hard_limit.as_millis()
                     );
                 }
                 declare
             })
-            .map(|n| n.id)
+            .map(|(id, _)| id)
             .collect();
         let Some(&victim) = silent.first() else {
             return Ok(());
@@ -2815,16 +2837,71 @@ fn auto_remount_loop(w: Watch) {
     }
 }
 
+/// Sender authorization and TOFU validation for `JobCmd::Pubkey` (§20.2):
+/// a node may only enroll its own public key, and once a non-empty key is
+/// recorded in the cluster configuration it cannot be overwritten via `Pubkey`.
+fn authorize_pubkey_cmd(
+    sender: u32,
+    node: u32,
+    pubkey: &[u8],
+    cfg: Option<&ClusterConfig>,
+) -> Result<(), &'static str> {
+    if sender == 0 || sender != node {
+        return Err("unauthorized pubkey enrollment");
+    }
+    let hex_pk = String::from_utf8_lossy(pubkey);
+    if !crate::config::parse_hex32(&hex_pk).is_ok_and(|k| k.iter().any(|&b| b != 0)) {
+        return Err("invalid node pubkey");
+    }
+    let Some(c) = cfg else {
+        return Err("cluster config unavailable");
+    };
+    let Some(n) = c.nodes.iter().find(|n| n.id == node) else {
+        return Err("unknown node");
+    };
+    if !n.pubkey.is_empty() && n.pubkey != hex_pk {
+        return Err("node pubkey already enrolled");
+    }
+    Ok(())
+}
+
+/// Apply a committed `JobCmd::Pubkey` under trust-on-first-use (§20.2):
+/// only populates an empty `node.pubkey` slot and refuses silent overwrites.
+fn apply_pubkey_tofu(c: &mut ClusterConfig, node: u32, pubkey: &[u8]) -> Response {
+    let hex_pk = String::from_utf8_lossy(pubkey).into_owned();
+    if !crate::config::parse_hex32(&hex_pk).is_ok_and(|k| k.iter().any(|&b| b != 0)) {
+        return Response::Error(text("invalid node pubkey"));
+    }
+    let Some(n) = c.nodes.iter_mut().find(|n| n.id == node) else {
+        return Response::Error(text("unknown node"));
+    };
+    if n.pubkey.is_empty() {
+        n.pubkey = hex_pk;
+        Response::JobOk { id: 0 }
+    } else if n.pubkey == hex_pk {
+        Response::JobOk { id: 0 }
+    } else {
+        Response::Error(text("node pubkey already enrolled"))
+    }
+}
+
 /// Dual-signal failure detection (§14.3): once `victim`'s daemon has been
-/// silent for `failure_ms`, declare it failed only if at least one surviving
-/// member's kernel module also reports kernel pings to `victim` lost — or if
-/// no fresh kernel health report from any surviving member says `victim` is Up.
+/// silent for `failure_ms`, declare it failed if at least one surviving
+/// member's kernel module also reports kernel pings to `victim` lost, if no
+/// fresh kernel health report from any surviving member says `victim` is Up,
+/// or once daemon silence exceeds `hard_limit` (`lease_ms + failure_ms`) so a
+/// permanently dead daemon does not linger indefinitely.
 fn should_declare_failed(
     victim: u32,
     reports: &BTreeMap<u32, (Instant, Vec<u32>, Vec<u32>)>,
     now: Instant,
     limit: Duration,
+    silence: Duration,
+    hard_limit: Duration,
 ) -> bool {
+    if silence > hard_limit {
+        return true;
+    }
     let mut any_up = false;
     let mut any_down = false;
     for (&reporter, (at, up, down)) in reports {
@@ -2933,24 +3010,91 @@ mod tests {
     fn dual_signal_failure_detection_respects_kernel_liveness() {
         let now = Instant::now();
         let limit = Duration::from_secs(25);
+        let hard_limit = Duration::from_secs(60); // lease_ms(35s) + failure_ms(25s)
+        let normal_silence = Duration::from_secs(26);
+        let dead_daemon_silence = Duration::from_secs(61);
 
         // No kernel reports (e.g., userspace-only cluster): daemon silence suffices.
         let empty = BTreeMap::new();
-        assert!(should_declare_failed(3, &empty, now, limit));
+        assert!(should_declare_failed(
+            3,
+            &empty,
+            now,
+            limit,
+            normal_silence,
+            hard_limit
+        ));
 
-        // Surviving nodes' kernel modules still see node 3 Up (e.g. daemon SIGSTOP):
-        // do NOT expel node 3.
+        // Surviving nodes' kernel modules still see node 3 Up (e.g. brief daemon pause):
+        // do NOT expel node 3 within lease_ms + failure_ms.
         let mut up_only = BTreeMap::new();
         up_only.insert(1, (now, vec![2, 3], vec![]));
         up_only.insert(2, (now, vec![1, 3], vec![]));
-        assert!(!should_declare_failed(3, &up_only, now, limit));
+        assert!(!should_declare_failed(
+            3,
+            &up_only,
+            now,
+            limit,
+            normal_silence,
+            hard_limit
+        ));
+
+        // Daemon permanently dead beyond lease_ms + failure_ms: declare failed even
+        // though surviving kernel modules still see kernel pings Up.
+        assert!(should_declare_failed(
+            3,
+            &up_only,
+            now,
+            limit,
+            dead_daemon_silence,
+            hard_limit
+        ));
 
         // At least one surviving kernel module reports node 3 Down (ping lost):
-        // declare node 3 failed!
+        // declare node 3 failed immediately once silence > limit.
         let mut one_down = BTreeMap::new();
         one_down.insert(1, (now, vec![2], vec![3]));
         one_down.insert(2, (now, vec![1, 3], vec![]));
-        assert!(should_declare_failed(3, &one_down, now, limit));
+        assert!(should_declare_failed(
+            3,
+            &one_down,
+            now,
+            limit,
+            normal_silence,
+            hard_limit
+        ));
+    }
+
+    #[test]
+    fn pubkey_enrollment_enforces_sender_auth_and_tofu() {
+        let mut c = three();
+        let pk1 = "11".repeat(32);
+        let pk2 = "22".repeat(32);
+
+        // Node 2 cannot enroll node 1's pubkey.
+        assert!(authorize_pubkey_cmd(2, 1, pk1.as_bytes(), Some(&c)).is_err());
+        assert!(authorize_pubkey_cmd(0, 1, pk1.as_bytes(), Some(&c)).is_err());
+        // Node 1 can enroll its own pubkey on first use (TOFU).
+        assert!(authorize_pubkey_cmd(1, 1, pk1.as_bytes(), Some(&c)).is_ok());
+        assert!(matches!(
+            apply_pubkey_tofu(&mut c, 1, pk1.as_bytes()),
+            Response::JobOk { .. }
+        ));
+        assert_eq!(c.nodes[0].pubkey, pk1);
+        // Re-enrolling the exact same key is idempotent.
+        assert!(authorize_pubkey_cmd(1, 1, pk1.as_bytes(), Some(&c)).is_ok());
+        assert!(matches!(
+            apply_pubkey_tofu(&mut c, 1, pk1.as_bytes()),
+            Response::JobOk { .. }
+        ));
+        // Attempting to overwrite an enrolled pubkey with a different key is rejected
+        // both at authorization and at Raft state-machine application.
+        assert!(authorize_pubkey_cmd(1, 1, pk2.as_bytes(), Some(&c)).is_err());
+        assert!(matches!(
+            apply_pubkey_tofu(&mut c, 1, pk2.as_bytes()),
+            Response::Error(_)
+        ));
+        assert_eq!(c.nodes[0].pubkey, pk1);
     }
 
     #[test]

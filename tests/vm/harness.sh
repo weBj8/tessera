@@ -2888,8 +2888,8 @@ debug_verify() {
 			fi
 		done
 	done
-	if [ "$missing" -ne 0 ] && [ "${TESS_DEBUG_STRICT:-0}" = 1 ]; then
-		log "FAIL: TESS_DEBUG_STRICT=1 requires PROVE_LOCKING/KASAN/KCSAN/DEBUG_ATOMIC_SLEEP on all VMs"
+	if [ "$missing" -ne 0 ] && [ "${TESS_DEBUG_STRICT:-1}" = 1 ]; then
+		log "FAIL: debug_verify requires PROVE_LOCKING/KASAN/KCSAN/DEBUG_ATOMIC_SLEEP on all VMs (set TESS_DEBUG_STRICT=0 to override)"
 		return 1
 	fi
 	for step in cluster stress chaos; do

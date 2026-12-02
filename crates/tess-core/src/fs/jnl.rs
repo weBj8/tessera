@@ -111,6 +111,8 @@ pub struct Journal {
     new_blocks: BTreeMap<u64, (u64, u64)>,
     /// Physiological logical redo (`UnitPatch`) enabled (`INCOMPAT_LOGICAL_LOG`, §8.1).
     logical_log: bool,
+    /// Feature level 15+ `MoveIntent` journal records enabled (§7.9, §18.4).
+    move_intents_enabled: bool,
 }
 
 /// High bit of `LogRecord::DataImage::logical`: the piece allocated a new
@@ -196,7 +198,13 @@ impl Journal {
             force_full: false,
             new_blocks: BTreeMap::new(),
             logical_log: false,
+            move_intents_enabled: true,
         }
+    }
+
+    /// Enable or disable `MoveIntent` journal records (feature level 15+, §7.9, §18.4).
+    pub fn set_move_intents_enabled(&mut self, on: bool) {
+        self.move_intents_enabled = on;
     }
 
     /// Register an open relocation copy allocated by `move_alloc` (§7.9).
@@ -1002,16 +1010,18 @@ impl Journal {
             }
         }
         // Every group lists open relocation intents (§7.9): newly allocated
-        // copies not yet switched by `move_switch`.
-        for (&(ino, logical, addr), &nsub) in &self.move_intents {
-            let r = LogRecord::MoveIntent {
-                ino,
-                logical,
-                addr,
-                nsub,
-            };
-            b.record(&r, lsn, &mut body)?;
-            lsn += 1;
+        // copies not yet switched by `move_switch` (feature level 15+).
+        if self.move_intents_enabled {
+            for (&(ino, logical, addr), &nsub) in &self.move_intents {
+                let r = LogRecord::MoveIntent {
+                    ino,
+                    logical,
+                    addr,
+                    nsub,
+                };
+                b.record(&r, lsn, &mut body)?;
+                lsn += 1;
+            }
         }
         // Pieces home since the last full group: a replay skips them
         // (§8.6). A lazy group does not flush them: not yet.

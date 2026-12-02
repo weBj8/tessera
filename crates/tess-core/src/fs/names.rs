@@ -238,7 +238,7 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
         dname: &[u8],
         flags: u32,
         now: Ts,
-    ) -> Result<Renamed, FsError> {
+    ) -> Result<(Renamed, u64, u64), FsError> {
         self.prefetch_cold_rename(sdir, sname, ddir, dname)?;
         self.check_rename_dirs(sdir, ddir)?;
         let (sino, sft) = self.dir_lookup(sdir, sname)?.ok_or(FsError::NoEnt)?;
@@ -259,11 +259,11 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
             self.dir_remove(sdir, sname)?;
             self.dir_insert(ddir, dname, sino, sgen, ftype_of(smode))?;
             self.moved(sino, sdir, ddir, now)?;
-            return Ok(Renamed::default());
+            return Ok((Renamed::default(), sino, 0));
         };
         if tino == sino {
             // Both names are links to one inode: nothing to do (POSIX).
-            return Ok(Renamed::default());
+            return Ok((Renamed::default(), sino, 0));
         }
         if exchange {
             let (tmode, tgen, t_is_dir) = {
@@ -282,15 +282,20 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
             self.dir_set(ddir, dname, sino, sgen, smode)?;
             self.moved(sino, sdir, ddir, now)?;
             self.moved(tino, ddir, sdir, now)?;
-            return Ok(Renamed::default());
+            return Ok((Renamed::default(), sino, tino));
         }
         let victim = self.rename_victim_prepare(s_is_dir, tino, sdir, ddir, sino, now)?;
+        let v_ino = victim.ino;
         self.dir_remove(sdir, sname)?;
         self.dir_set(ddir, dname, sino, sgen, smode)?;
         self.moved(sino, sdir, ddir, now)?;
-        Ok(Renamed {
-            victim: Some(victim),
-        })
+        Ok((
+            Renamed {
+                victim: Some(victim),
+            },
+            sino,
+            v_ino,
+        ))
     }
 
     /// `ino` left `from` for `to`: fix parent links and times.
@@ -323,8 +328,8 @@ impl<L: crate::sync::LockBackend> Fs<L> {
         dname: &[u8],
         flags: u32,
         now: Ts,
-    ) -> Result<Renamed, FsError> {
-        let r = c.rename(
+    ) -> Result<(Renamed, u64, u64), FsError> {
+        let (r, moved_ino, other_ino) = c.rename(
             sdir,
             sname,
             ddir,
@@ -343,7 +348,7 @@ impl<L: crate::sync::LockBackend> Fs<L> {
             };
             super::ops::create_in(c, sdir, sname, n, now, 0)?;
         }
-        Ok(r)
+        Ok((r, moved_ino, other_ino))
     }
 
     /// Rename `sname` in `sdir` to `dname` in `ddir` (`rename_flags`).
@@ -366,7 +371,24 @@ impl<L: crate::sync::LockBackend> Fs<L> {
         {
             return Err(FsError::Inval);
         }
-        self.run(|c| Self::do_rename(c, sdir, sname, ddir, dname, flags, now))
+        let dedup = self.miss.pending_dedup;
+        let level15 = self.level15_allowed;
+        let log_blocks = self.dedup_log_blocks();
+        let r = self.run(|c| {
+            let (r, moved_ino, other_ino) =
+                Self::do_rename(c, sdir, sname, ddir, dname, flags, now)?;
+            let extra = if other_ino != 0 {
+                tess_proto::msg::dir_reply_flags::OTHER
+            } else {
+                0
+            };
+            c.record_dedup(
+                level15, log_blocks, dedup, sdir, moved_ino, other_ino, extra,
+            )?;
+            Ok(r)
+        })?;
+        self.miss.pending_dedup = None;
+        Ok(r)
     }
 
     /// Concurrent [`Fs::rename`] running on `&self` with caller-local `op`.
@@ -391,8 +413,21 @@ impl<L: crate::sync::LockBackend> Fs<L> {
         {
             return Err(FsError::Inval);
         }
+        let dedup = op.dedup;
+        let level15 = self.level15_allowed;
+        let log_blocks = self.dedup_log_blocks();
         self.run_concurrent(op, true, false, |c| {
-            Self::do_rename(c, sdir, sname, ddir, dname, flags, now)
+            let (r, moved_ino, other_ino) =
+                Self::do_rename(c, sdir, sname, ddir, dname, flags, now)?;
+            let extra = if other_ino != 0 {
+                tess_proto::msg::dir_reply_flags::OTHER
+            } else {
+                0
+            };
+            c.record_dedup(
+                level15, log_blocks, dedup, sdir, moved_ino, other_ino, extra,
+            )?;
+            Ok(r)
         })
     }
 
@@ -435,7 +470,16 @@ impl<L: crate::sync::LockBackend> Fs<L> {
     pub fn link(&mut self, ino: u64, ddir: u64, dname: &[u8], now: Ts) -> Result<Attr, FsError> {
         self.ready()?;
         check_name(dname)?;
-        self.run(|c| Self::do_link(c, ino, ddir, dname, now))
+        let dedup = self.miss.pending_dedup;
+        let level15 = self.level15_allowed;
+        let log_blocks = self.dedup_log_blocks();
+        let a = self.run(|c| {
+            let a = Self::do_link(c, ino, ddir, dname, now)?;
+            c.record_dedup(level15, log_blocks, dedup, ddir, a.ino, 0, 0)?;
+            Ok(a)
+        })?;
+        self.miss.pending_dedup = None;
+        Ok(a)
     }
 
     /// Concurrent [`Fs::link`] running on `&self` with caller-local `op`.
@@ -449,8 +493,13 @@ impl<L: crate::sync::LockBackend> Fs<L> {
     ) -> Result<Attr, FsError> {
         self.ready()?;
         check_name(dname)?;
+        let dedup = op.dedup;
+        let level15 = self.level15_allowed;
+        let log_blocks = self.dedup_log_blocks();
         self.run_concurrent(op, false, false, |c| {
-            Self::do_link(c, ino, ddir, dname, now)
+            let a = Self::do_link(c, ino, ddir, dname, now)?;
+            c.record_dedup(level15, log_blocks, dedup, ddir, a.ino, 0, 0)?;
+            Ok(a)
         })
     }
 
@@ -532,7 +581,16 @@ impl<L: crate::sync::LockBackend> Fs<L> {
             return Err(FsError::NameTooLong);
         }
         self.ino_slot = o.for_slot;
-        self.run(|c| Self::do_symlink(c, dir, name, target, o, now))
+        let dedup = self.miss.pending_dedup;
+        let level15 = self.level15_allowed;
+        let log_blocks = self.dedup_log_blocks();
+        let a = self.run(|c| {
+            let a = Self::do_symlink(c, dir, name, target, o, now)?;
+            c.record_dedup(level15, log_blocks, dedup, dir, a.ino, 0, 0)?;
+            Ok(a)
+        })?;
+        self.miss.pending_dedup = None;
+        Ok(a)
     }
 
     /// Concurrent [`Fs::symlink`] running on `&self` with caller-local `op`.
@@ -554,8 +612,13 @@ impl<L: crate::sync::LockBackend> Fs<L> {
         if target.len() > MAX_SYMLINK {
             return Err(FsError::NameTooLong);
         }
+        let dedup = op.dedup;
+        let level15 = self.level15_allowed;
+        let log_blocks = self.dedup_log_blocks();
         self.run_concurrent(op, false, false, |c| {
-            Self::do_symlink(c, dir, name, target, o, now)
+            let a = Self::do_symlink(c, dir, name, target, o, now)?;
+            c.record_dedup(level15, log_blocks, dedup, dir, a.ino, 0, 0)?;
+            Ok(a)
         })
     }
 

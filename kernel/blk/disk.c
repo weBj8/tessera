@@ -2469,14 +2469,11 @@ int tess_data_drain_concurrent(struct tess_sb *s, unsigned int *nofsp)
 
 int tess_alloc_sync_concurrent(struct tess_sb *s, unsigned int *nofsp)
 {
-	int err;
-
 	tess_rd_unlock(s, *nofsp);
-	tess_lock(s);
-	err = tess_alloc_sync_locked(s);
-	tess_unlock(s);
+	if (!READ_ONCE(s->expelled))
+		tess_alloc_sync_coalesced(s);
 	*nofsp = tess_rd_lock(s);
-	return err;
+	return READ_ONCE(s->expelled) ? -EIO : 0;
 }
 
 /* Read both label copies of member `i` of `d` and check them. */
@@ -2504,9 +2501,12 @@ static int member_check_label(struct tess_sb *s, struct tess_disk *d, u32 i,
 					s->fs_id, d->index, &ds);
 		if (!err)
 			d->data_start = ds;
-	} else if (!err)
+	} else if (!err) {
+		tess_lock(s);
 		err = tess_fs_disk_label(s->fs, d->index, i, lab,
 					 lab + TESS_LABEL_SIZE);
+		tess_unlock(s);
+	}
 	kfree(lab);
 	if (err)
 		pr_err("tessera: label of disk %u member %u does not match: %d\n",

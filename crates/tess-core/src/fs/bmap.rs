@@ -790,6 +790,7 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
             // overwrite of an already-written block (§7.6).
             if ptr.flags & ptr_flags::UNWRITTEN == 0 && ptr.flags & ptr_flags::HAS_CSUM != 0 {
                 ptr.clear_data_csum();
+                self.tx.x().csum_cleared = true;
                 ptr_dirty = true;
             }
             let miss = self.copies_on_down(&ptr) & !ptr.flags & ptr_flags::STALE_MASK;
@@ -981,6 +982,9 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
         }
         if miss == 0 && !clear_csum {
             return Ok(*p);
+        }
+        if clear_csum {
+            self.tx.x().csum_cleared = true;
         }
         if miss != 0 {
             // On the missed-update list of the down disks (§12.4).
@@ -2551,7 +2555,7 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
         }
         // Patch snapshot dead lists before freeing old physical blocks.
         if !addr_remap.is_empty() {
-            self.dead_patch_map(&addr_remap)?;
+            self.dead_patch_map(disk, &addr_remap)?;
             for &old_a in addr_remap.keys() {
                 self.free_block(old_a)?;
             }

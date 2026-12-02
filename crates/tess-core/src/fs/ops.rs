@@ -429,6 +429,8 @@ pub struct Fs<L: LockBackend = CellLock> {
     pub(super) dir_inline_allowed: bool,
     /// Whether the cluster's committed feature level allows `INCOMPAT_LOGICAL_LOG`.
     pub(super) logical_log_allowed: bool,
+    /// Whether the cluster's committed feature level is >= 15 (`MoveIntent`, `DirDedup`, §18.4).
+    pub(super) level15_allowed: bool,
     /// `FILE_HEAT` tracking period in minutes (§17.4; 0: off).
     heat_period_mins: u32,
     /// Percentage of `FILE_HEAT` lost per unaccessed period (1..=99).
@@ -601,6 +603,7 @@ impl<L: LockBackend> Fs<L> {
             subblocks_allowed: true,
             dir_inline_allowed: true,
             logical_log_allowed: true,
+            level15_allowed: true,
             heat_period_mins: 0,
             heat_loss_pct: 10,
             active_ro_dir: AtomicU64::new(0),
@@ -1605,6 +1608,7 @@ impl<L: LockBackend> Fs<L> {
         j.set_lazy(self.lazy_home);
         let logical = self.has_logical_log();
         j.set_logical_log(logical);
+        j.set_move_intents_enabled(self.level15_allowed);
         let r = j.scan(geo, &mut self.cache, entry.state == SlotState::Dirty);
         let owners = core::mem::take(&mut j.replay_owners);
         self.jnl = Some(j);
@@ -1838,6 +1842,7 @@ impl<L: LockBackend> Fs<L> {
             freeing,
             data_nospace: false,
             alloc_seed: 0,
+            dead_index: Some(&mut self.miss.dead_index),
         };
         let r = c
             .resolve_segs()
@@ -1850,10 +1855,19 @@ impl<L: LockBackend> Fs<L> {
             c.alloc.clear_seg_wait_tried();
         }
         let tx = c.tx;
-        match self.finish_run(tx, saved, read_only, pressed, r.err())? {
-            None => r,
-            Some(e) => Err(e),
+        let fin = match self.finish_run(tx, saved, read_only, pressed, r.err()) {
+            Ok(None) => r,
+            Ok(Some(e)) => Err(e),
+            Err(e) => Err(e),
+        };
+        if let Some(idx) = self.miss.dead_index.as_mut() {
+            if fin.is_ok() {
+                idx.dirty = false;
+            } else if idx.dirty {
+                self.miss.dead_index = None;
+            }
         }
+        fin
     }
 
     pub(super) fn run<R>(
@@ -1933,6 +1947,12 @@ impl<L: LockBackend> Fs<L> {
         if pressed && self.defer_commit && err.is_none() && !tx.is_empty() {
             err = Some(FsError::NeedCommit);
         }
+        // Clearing `HAS_CSUM` must commit to the journal before returning write
+        // targets or issuing partial-block zeroing (§7.6); wait for any open
+        // async commit first so `self.sync()` below can run.
+        if tx.csum_cleared() && self.commit_open.is_some() && err.is_none() {
+            err = Some(FsError::NeedCommit);
+        }
         match err {
             None => {
                 let eff = tx.apply(&self.cache);
@@ -1963,6 +1983,13 @@ impl<L: LockBackend> Fs<L> {
                 self.alloc.quarantine(&eff.freed);
                 self.alloc.allocated(eff.allocated);
                 self.alloc.allocated_on(&eff.allocated_disks);
+                if eff.csum_cleared && self.jnl.is_some() {
+                    self.sync()?;
+                }
+                for (loc, alt, len) in eff.post_zero {
+                    self.forget_zeroed(loc, len);
+                    self.queue.push_back(IoReq::Zero { loc, len, alt });
+                }
             }
             Some(e) => {
                 // It asked for no read inside a block it allocated (the
@@ -2235,6 +2262,7 @@ impl<L: LockBackend> Fs<L> {
                     freeing,
                     data_nospace: false,
                     alloc_seed,
+                    dead_index: None,
                 };
                 let r = c
                     .resolve_segs()
@@ -2252,6 +2280,11 @@ impl<L: LockBackend> Fs<L> {
             }
             if pressed && err.is_none() && !tx.is_empty() {
                 err = Some(FsError::NeedCommit);
+            }
+            // Clearing `HAS_CSUM` requires a synchronous journal commit before
+            // data overwrites or partial zeroing (§7.6): upgrade to `&mut Fs`.
+            if tx.csum_cleared() && err.is_none() {
+                err = Some(FsError::NeedExcl);
             }
 
             match err {
@@ -2496,11 +2529,15 @@ impl<L: LockBackend> Fs<L> {
                 None
             };
         let (pool, copies, fast_blocks) = self.place(name, fset_name.as_deref(), &n, now);
+        let dedup = op.dedup;
+        let level15 = self.level15_allowed;
+        let log_blocks = self.dedup_log_blocks();
         self.run_concurrent(op, false, false, |c| {
             let a = create_in(c, dir, name, n, now, pool)?;
             if copies.is_some() || fast_blocks > 0 {
                 apply_create_placement(c, a.ino, copies, fast_blocks)?;
             }
+            c.record_dedup(level15, log_blocks, dedup, dir, a.ino, 0, 0)?;
             Ok(a)
         })
     }
@@ -2531,8 +2568,13 @@ impl<L: LockBackend> Fs<L> {
     ) -> Result<Attr, FsError> {
         self.ready()?;
         check_name(name)?;
+        let dedup = op.dedup;
+        let level15 = self.level15_allowed;
+        let log_blocks = self.dedup_log_blocks();
         self.run_concurrent(op, true, false, |c| {
-            Self::do_unlink(c, dir, name, rmdir, now)
+            let a = Self::do_unlink(c, dir, name, rmdir, now)?;
+            c.record_dedup(level15, log_blocks, dedup, dir, a.ino, 0, 0)?;
+            Ok(a)
         })
     }
 
@@ -2770,6 +2812,7 @@ impl<L: LockBackend> Fs<L> {
                         q.clear_data_csum();
                         Ok(q)
                     })?;
+                    c.tx.x().csum_cleared = true;
                     cleared = true;
                 }
             }
@@ -2867,13 +2910,19 @@ impl<L: LockBackend> Fs<L> {
             };
         let (pool, copies, fast_blocks) = self.place(name, fset_name.as_deref(), &n, now);
         self.ino_slot = n.for_slot;
-        self.run(|c| {
+        let dedup = self.miss.pending_dedup;
+        let level15 = self.level15_allowed;
+        let log_blocks = self.dedup_log_blocks();
+        let a = self.run(|c| {
             let a = create_in(c, dir, name, n, now, pool)?;
             if copies.is_some() || fast_blocks > 0 {
                 apply_create_placement(c, a.ino, copies, fast_blocks)?;
             }
+            c.record_dedup(level15, log_blocks, dedup, dir, a.ino, 0, 0)?;
             Ok(a)
-        })
+        })?;
+        self.miss.pending_dedup = None;
+        Ok(a)
     }
 
     /// Install the placement rules of the configuration (§17.2). Rules
@@ -3012,6 +3061,28 @@ impl<L: LockBackend> Fs<L> {
     /// Whether the cluster's committed feature level allows `INCOMPAT_LOGICAL_LOG` (§8.1, §18.4).
     pub fn set_logical_log_allowed(&mut self, on: bool) {
         self.logical_log_allowed = on;
+    }
+
+    /// Whether the cluster's committed feature level is >= 15 (`MoveIntent`,
+    /// `DirDedup`, §7.9, §9.8, §18.4).
+    pub fn set_level15_allowed(&mut self, on: bool) {
+        self.level15_allowed = on;
+        if let Some(j) = self.jnl.as_mut() {
+            j.set_move_intents_enabled(on);
+        }
+    }
+
+    /// Attach (or clear) a pending forwarded `DirOp` idempotency tag for the
+    /// next exclusive `&mut Fs` mutating namespace operation (§9.8).
+    pub fn set_pending_dedup(&mut self, tag: Option<super::opctx::DirDedupTag>) {
+        self.miss.pending_dedup = tag;
+    }
+
+    pub(super) fn dedup_log_blocks(&self) -> Option<u64> {
+        self.jnl
+            .as_ref()
+            .zip(self.geo.as_ref())
+            .map(|(j, g)| j.bytes() / g.block_size() as u64)
     }
 
     /// Whether `INCOMPAT_LOGICAL_LOG` is active on this file system's descriptor.
@@ -3921,7 +3992,16 @@ impl<L: LockBackend> Fs<L> {
     }
 
     fn unlink_in(&mut self, dir: u64, name: &[u8], rmdir: bool, now: Ts) -> Result<Attr, FsError> {
-        self.run(|c| Self::do_unlink(c, dir, name, rmdir, now))
+        let dedup = self.miss.pending_dedup;
+        let level15 = self.level15_allowed;
+        let log_blocks = self.dedup_log_blocks();
+        let a = self.run(|c| {
+            let a = Self::do_unlink(c, dir, name, rmdir, now)?;
+            c.record_dedup(level15, log_blocks, dedup, dir, a.ino, 0, 0)?;
+            Ok(a)
+        })?;
+        self.miss.pending_dedup = None;
+        Ok(a)
     }
 
     #[inline(never)]
@@ -5460,10 +5540,17 @@ impl<L: LockBackend> Fs<L> {
                     let ptr_bytes = u64::from(m.ptr.nsub) * c.geo.sub_size();
                     let at = size % bs;
                     if at < ptr_bytes {
+                        let had_csum = m.ptr.flags & tess_format::addr::ptr_flags::HAS_CSUM != 0;
                         let p = c.write_ptr(ino, size / bs, &m.ptr)?;
                         let (loc, alt) = c.locs(&p)?;
                         let l = Loc::new(loc.disk, loc.off + at);
-                        c.tx.zero.push((l, alt.shifted(at), ptr_bytes - at));
+                        if had_csum {
+                            c.tx.x()
+                                .post_zero
+                                .push((l, alt.shifted(at), ptr_bytes - at));
+                        } else {
+                            c.tx.zero.push((l, alt.shifted(at), ptr_bytes - at));
+                        }
                         c.tx.x().owners.push((l, ino, size / bs));
                     }
                 }
@@ -6401,6 +6488,7 @@ impl<L: LockBackend> Fs<L> {
                         q.clear_data_csum();
                         Ok(q)
                     })?;
+                    c.tx.x().csum_cleared = true;
                     cleared = true;
                 }
             }
@@ -6767,10 +6855,17 @@ impl<L: LockBackend> Fs<L> {
                     let ptr_bytes = u64::from(m.ptr.nsub) * c.geo.sub_size();
                     let clamped_to = to.min(ptr_bytes);
                     if from < clamped_to {
+                        let had_csum = m.ptr.flags & tess_format::addr::ptr_flags::HAS_CSUM != 0;
                         let p = c.write_ptr(ino, b, &m.ptr)?;
                         let (loc, alt) = c.locs(&p)?;
                         let l = Loc::new(loc.disk, loc.off + from);
-                        c.tx.zero.push((l, alt.shifted(from), clamped_to - from));
+                        if had_csum {
+                            c.tx.x()
+                                .post_zero
+                                .push((l, alt.shifted(from), clamped_to - from));
+                        } else {
+                            c.tx.zero.push((l, alt.shifted(from), clamped_to - from));
+                        }
                         c.tx.x().owners.push((l, ino, b));
                     }
                 }
@@ -7353,6 +7448,7 @@ impl<L: LockBackend> Fs<L> {
             .as_ref()
             .is_some_and(|d| d.incompat & tess_format::desc::features::INCOMPAT_LOGICAL_LOG != 0);
         j.set_logical_log(logical_log);
+        j.set_move_intents_enabled(self.level15_allowed);
         let (ios, lazy) = j.commit_as(geo, self.cache.dirty(), full, frees)?;
         let prune_tail = (!lazy).then_some(tail);
         self.foreign.store(false, Ordering::Release);
@@ -7478,6 +7574,9 @@ impl<L: LockBackend> Fs<L> {
         disks.sort_unstable_by_key(|d| d.index);
         self.disks = disks;
         self.removed = removed.iter().copied().collect();
+        if !removed.is_empty() {
+            self.miss.dead_index = None;
+        }
         if self.stage == Stage::Ready {
             self.reload = true;
         }
@@ -7505,6 +7604,7 @@ impl<L: LockBackend> Fs<L> {
             // only clean units go.
             self.cache.drop_clean();
             self.link_scan = None;
+            self.miss.dead_index = None;
             self.reload_started = true;
         }
         let r = self.reload_steps();
@@ -7617,8 +7717,9 @@ impl<L: LockBackend> Fs<L> {
     }
 
     /// [`Fs::alloc_report`] without recounting maps from disk (for low-space
-    /// `NeedAlloc`, `syncfs`, and region revokes, §10.7).
-    pub fn alloc_report_quick(&mut self) -> Result<(u64, AllocReport), FsError> {
+    /// `NeedAlloc`, `syncfs`, and region revokes, §10.7). Runs under `&self`
+    /// since it only reads immutable geometry and locks `AllocState::mgr`.
+    pub fn alloc_report_quick(&self) -> Result<(u64, AllocReport), FsError> {
         self.ready()?;
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
         let disks = geo
@@ -7666,13 +7767,13 @@ impl<L: LockBackend> Fs<L> {
     }
 
     /// The manager's answer to report `id` (`None`: not delivered).
-    pub fn alloc_summary(&mut self, id: u64, sum: Option<tess_proto::msg::AllocSummary>) {
+    pub fn alloc_summary(&self, id: u64, sum: Option<tess_proto::msg::AllocSummary>) {
         self.alloc_summary_ext(id, sum.map(|s| (s, Vec::new())));
     }
 
     /// [`Fs::alloc_summary`] with the peer `XW` region list from `EXT_ALLOC_HELD`.
     pub fn alloc_summary_ext(
-        &mut self,
+        &self,
         id: u64,
         sum: Option<(tess_proto::msg::AllocSummary, Vec<(u16, u32)>)>,
     ) {
@@ -7681,11 +7782,7 @@ impl<L: LockBackend> Fs<L> {
     }
 
     /// [`Fs::alloc_summary`] with `EXT_ALLOC_HELD` and `EXT_DIRTY_BUDGET` grant.
-    pub fn alloc_summary_full(
-        &mut self,
-        id: u64,
-        sum: Option<tess_proto::catalog::AllocSummaryFull>,
-    ) {
+    pub fn alloc_summary_full(&self, id: u64, sum: Option<tess_proto::catalog::AllocSummaryFull>) {
         let taking: Vec<u32> = self.taking_disks().iter().map(|(d, _)| *d).collect();
         self.alloc.with_mgr_mut(|m| m.done_full(id, sum, &taking));
     }
@@ -8777,7 +8874,7 @@ pub(super) fn alloc_and_init_inode<L: LockBackend>(
     for_slot: Option<u16>,
 ) -> Result<(u64, u32), FsError> {
     if c.pool0_meta_low() {
-        c.alloc.with_mgr_mut(|m| m.ifile_checked_lb = None);
+        c.alloc.with_mgr_mut(|m| m.ifile_checked_lbs.clear());
     }
     let sp = c.savepoint();
     let ino = c.alloc_ino(for_slot)?;
@@ -8785,11 +8882,16 @@ pub(super) fn alloc_and_init_inode<L: LockBackend>(
     let check_needed = lb > 0
         && c.locks.is_enabled()
         && c.alloc
-            .with_mgr(|m| m.view.is_some() && m.ifile_checked_lb != Some(lb))
+            .with_mgr(|m| m.view.is_some() && !m.ifile_checked_lbs.contains(&lb))
         && !c.pool0_meta_low()
         && c.bmap(sysino::INODE_FILE, lb, Create::No)?.is_none();
     if check_needed {
-        c.alloc.with_mgr_mut(|m| m.ifile_checked_lb = Some(lb));
+        c.alloc.with_mgr_mut(|m| {
+            if m.ifile_checked_lbs.len() >= 128 {
+                m.ifile_checked_lbs.clear();
+            }
+            m.ifile_checked_lbs.insert(lb);
+        });
         return Err(FsError::NeedAlloc);
     }
     match init_record(c, ino) {
@@ -9591,7 +9693,7 @@ impl<L: LockBackend> Ctx<'_, L> {
                             return Err(FsError::Inval);
                         }
                         if !uw_remap.is_empty() {
-                            self.dead_patch_map(&uw_remap)?;
+                            self.dead_patch_map(victim, &uw_remap)?;
                             for (old_a, old_nsub) in uw_free {
                                 self.free_subblocks_idempotent(old_a, old_nsub)?;
                             }
@@ -9640,7 +9742,7 @@ impl<L: LockBackend> Ctx<'_, L> {
             }
         }
         if !uw_remap.is_empty() {
-            self.dead_patch_map(&uw_remap)?;
+            self.dead_patch_map(victim, &uw_remap)?;
             for (old_a, old_nsub) in uw_free {
                 self.free_subblocks_idempotent(old_a, old_nsub)?;
             }
@@ -9709,7 +9811,7 @@ impl<L: LockBackend> Ctx<'_, L> {
             }
         }
         if !addr_remap.is_empty() {
-            self.dead_patch_map(&addr_remap)?;
+            self.dead_patch_map(victim, &addr_remap)?;
             for (old_a, old_nsub) in to_free {
                 self.free_subblocks_idempotent(old_a, old_nsub)?;
             }

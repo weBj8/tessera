@@ -1475,7 +1475,9 @@ impl Node {
         if let Ok(Parsed::Frame { frame, .. }) = &parsed
             && self.conn_peer(conn).is_some()
         {
-            if frame.header.mem_epoch > self.seen_epoch {
+            let auth_done =
+                self.key().is_none() || self.conns.get(&conn).is_some_and(|c| c.session.is_some());
+            if auth_done && frame.header.mem_epoch > self.seen_epoch {
                 self.seen_epoch = frame.header.mem_epoch;
             }
             let is_up = self.conn_is_up(conn);
@@ -1872,28 +1874,30 @@ impl Node {
     // ---- internals ------------------------------------------------------
 
     /// Record an observed peer `mem_epoch` and emit [`Action::SelfFence`] when
-    /// it is newer than this node's installed view (§14.5). Emitted before any
-    /// reply (`HelloReply`) or service dispatch so the embedder invalidates its
-    /// local disk lease and drains in-flight local bios before external I/O.
+    /// it is newer than this node's installed view (§14.5). Only called for
+    /// authenticated frames (`verified == true`): unauthenticated `Hello` or
+    /// unverified `HelloReply` frames never invalidate a node's lease.
     fn note_peer_epoch(&mut self, mem_epoch: u64, verified: bool) {
-        if verified && mem_epoch > self.seen_epoch {
+        if !verified {
+            return;
+        }
+        if mem_epoch > self.seen_epoch {
             self.seen_epoch = mem_epoch;
         }
         let local_epoch = self.epoch();
         if local_epoch > 0 && mem_epoch > local_epoch {
             self.actions.push_back(Action::SelfFence {
                 epoch: mem_epoch,
-                verified,
+                verified: true,
             });
         }
     }
 
     fn dispatch(&mut self, conn: ConnId, h: RpcHeader, body: Option<Body>) {
         let epoch = self.epoch();
-        let verified = if matches!(body, Some(Body::Hello(_))) {
-            self.key().is_none()
-        } else {
-            self.conn_peer(conn).is_some()
+        let verified = match body {
+            Some(Body::Hello(_)) | Some(Body::HelloReply(_)) => self.key().is_none(),
+            _ => self.conn_peer(conn).is_some(),
         };
         self.note_peer_epoch(h.mem_epoch, verified);
         if h.kind == Kind::Request && h.mem_epoch < epoch && !matches!(body, Some(Body::Hello(_))) {
@@ -1902,7 +1906,7 @@ impl Node {
         }
         match body {
             Some(Body::Hello(m)) => self.on_hello(conn, &h, m),
-            Some(Body::HelloReply(m)) => self.on_hello_reply(conn, m),
+            Some(Body::HelloReply(m)) => self.on_hello_reply(conn, &h, m),
             Some(Body::Ping(m)) => {
                 let r = Body::PingReply(PingReply {
                     t_send_ns: m.t_send_ns,
@@ -2043,7 +2047,7 @@ impl Node {
         self.pending_hello.insert(conn, (m.boot_id, PROTO_VERSION));
     }
 
-    fn on_hello_reply(&mut self, conn: ConnId, m: HelloReply) {
+    fn on_hello_reply(&mut self, conn: ConnId, h: &RpcHeader, m: HelloReply) {
         let Some((n, outgoing, aux)) = self
             .conns
             .get(&conn)
@@ -2081,6 +2085,8 @@ impl Node {
                 self.drop_conn(conn);
                 return;
             }
+            // Acceptor proved knowledge of the pairwise key: its epoch is verified.
+            self.note_peer_epoch(h.mem_epoch, true);
         }
         if aux {
             let bound_ok = self.peers.get_mut(&n).is_some_and(|p| {

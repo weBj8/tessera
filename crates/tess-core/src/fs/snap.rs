@@ -40,7 +40,7 @@
 //! file share it); the snapshot table (inode 11) changes only under the
 //! barrier.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use tess_format::addr::{BlockPtr, DiskAddr};
@@ -737,17 +737,101 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
         self.dead_rw(slot, entry_index(slot, i), Some(e))?;
         Ok(())
     }
+}
 
-    /// Patch every snapshot dead list entry matching a key in `remap` (§18.3):
-    /// `Some(new_a)` rewrites the entry's address in place; `None` (a dropped
-    /// redundant copy) removes the entry by swapping in the tail entry.
-    pub(crate) fn dead_patch_map(
+/// Cached inverted index of snapshot dead-list entries residing on a disk being
+/// evacuated (`MoveSel::OffDisk`, §18.3), keeping multi-step dead-list patching
+/// linear in dead-list size plus relocated blocks instead of quadratic.
+pub struct DeadIndex {
+    pub disk: u32,
+    /// Per snapshot slot: `(snap_id, indexed_len)`.
+    pub slots: BTreeMap<u16, (u64, u64)>,
+    /// `addr (with addr.disk == disk) -> set of (slot, entry_idx)`.
+    pub by_addr: BTreeMap<DiskAddr, BTreeSet<(u16, u64)>>,
+    /// Set once an in-flight transaction mutates `by_addr`/`slots`; if that
+    /// transaction later aborts, the caller drops the index cleanly.
+    pub dirty: bool,
+    /// Total dead-list entries scanned to build/refresh this index (tests).
+    pub scanned: u64,
+}
+
+impl DeadIndex {
+    pub fn new(disk: u32) -> Self {
+        Self {
+            disk,
+            slots: BTreeMap::new(),
+            by_addr: BTreeMap::new(),
+            dirty: false,
+            scanned: 0,
+        }
+    }
+
+    fn clear_slot(&mut self, slot: u16) {
+        self.slots.remove(&slot);
+        let mut empty_keys = Vec::new();
+        for (&addr, set) in &mut self.by_addr {
+            let remove: Vec<(u16, u64)> = set.iter().copied().filter(|&(s, _)| s == slot).collect();
+            for item in remove {
+                set.remove(&item);
+            }
+            if set.is_empty() {
+                empty_keys.push(addr);
+            }
+        }
+        for k in empty_keys {
+            self.by_addr.remove(&k);
+        }
+    }
+}
+
+impl<L: crate::sync::LockBackend> Ctx<'_, L> {
+    #[inline(never)]
+    fn sync_dead_index(&mut self, idx: &mut DeadIndex) -> Result<(), FsError> {
+        let snaps: Vec<(u16, u64)> = self.geo.snaps.iter().map(|s| (s.slot, s.id)).collect();
+        let mut active = BTreeSet::new();
+        for &(s, _) in &snaps {
+            active.insert(s);
+        }
+        let mut drop_slots: Vec<u16> = idx
+            .slots
+            .keys()
+            .copied()
+            .filter(|s| !active.contains(s))
+            .collect();
+        for &(slot, snap_id) in &snaps {
+            let cur_len = self.dead_len(slot)?;
+            if let Some(&(old_id, old_len)) = idx.slots.get(&slot)
+                && (old_id != snap_id || cur_len < old_len)
+            {
+                drop_slots.push(slot);
+            }
+        }
+        for slot in drop_slots {
+            idx.clear_slot(slot);
+        }
+        for (slot, snap_id) in snaps {
+            let cur_len = self.dead_len(slot)?;
+            let start = idx.slots.get(&slot).map_or(0, |&(_, l)| l);
+            if start == 0 {
+                idx.slots.insert(slot, (snap_id, 0));
+            }
+            for j in start..cur_len {
+                let (a, _, _, _) = self.dead_get(slot, j)?;
+                idx.scanned += 1;
+                if a.disk == idx.disk {
+                    idx.by_addr.entry(a).or_default().insert((slot, j));
+                }
+                idx.slots.insert(slot, (snap_id, j + 1));
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn dead_patch_map_linear(
         &mut self,
         remap: &BTreeMap<DiskAddr, Option<DiskAddr>>,
     ) -> Result<u64, FsError> {
-        if remap.is_empty() || self.geo.snaps.is_empty() {
-            return Ok(0);
-        }
         let slots: Vec<u16> = self.geo.snaps.iter().map(|s| s.slot).collect();
         let mut patched = 0u64;
         for slot in slots {
@@ -777,6 +861,130 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
         Ok(patched)
     }
 
+    #[inline(never)]
+    fn dead_patch_with_index(
+        &mut self,
+        idx: &mut DeadIndex,
+        remap: &BTreeMap<DiskAddr, Option<DiskAddr>>,
+    ) -> Result<Option<u64>, FsError> {
+        let mut patched = 0u64;
+        for (&old_a, new_opt) in remap {
+            if *new_opt == Some(old_a) {
+                continue;
+            }
+            while let Some(&(slot, j)) = idx.by_addr.get(&old_a).and_then(|s| s.last()) {
+                let len = idx.slots.get(&slot).map_or(0, |&(_, l)| l);
+                if j >= len {
+                    return Ok(None);
+                }
+                let (a, nsub, birth, space) = self.dead_get(slot, j)?;
+                if a != old_a {
+                    return Ok(None);
+                }
+                match *new_opt {
+                    Some(new_a) => {
+                        idx.dirty = true;
+                        self.dead_set(slot, j, new_a, nsub, birth, space)?;
+                        if let Some(set) = idx.by_addr.get_mut(&old_a) {
+                            set.remove(&(slot, j));
+                            if set.is_empty() {
+                                idx.by_addr.remove(&old_a);
+                            }
+                        }
+                        if new_a.disk == idx.disk {
+                            idx.by_addr.entry(new_a).or_default().insert((slot, j));
+                        }
+                        patched += 1;
+                    }
+                    None => {
+                        let last = len - 1;
+                        let tail = if j < last {
+                            Some(self.dead_get(slot, last)?)
+                        } else {
+                            None
+                        };
+                        idx.dirty = true;
+                        if let Some((la, lnsub, lbirth, lspace)) = tail {
+                            self.dead_set(slot, j, la, lnsub, lbirth, lspace)?;
+                        }
+                        self.set_dead_len(slot, last)?;
+                        if let Some(entry) = idx.slots.get_mut(&slot) {
+                            entry.1 = last;
+                        }
+                        if let Some(set) = idx.by_addr.get_mut(&old_a) {
+                            set.remove(&(slot, j));
+                            if set.is_empty() {
+                                idx.by_addr.remove(&old_a);
+                            }
+                        }
+                        if let Some((la, _, _, _)) = tail
+                            && la.disk == idx.disk
+                        {
+                            if let Some(set) = idx.by_addr.get_mut(&la) {
+                                set.remove(&(slot, last));
+                                if set.is_empty() {
+                                    idx.by_addr.remove(&la);
+                                }
+                            }
+                            idx.by_addr.entry(la).or_default().insert((slot, j));
+                        }
+                        patched += 1;
+                    }
+                }
+            }
+        }
+        Ok(Some(patched))
+    }
+
+    /// Patch every snapshot dead list entry matching a key in `remap` (§18.3):
+    /// `Some(new_a)` rewrites the entry's address in place; `None` (a dropped
+    /// redundant copy) removes the entry by swapping in the tail entry.
+    /// Uses the cached per-victim-disk inverted index when available so
+    /// multi-step disk evacuations scan each dead list linearly once.
+    #[inline(never)]
+    pub(crate) fn dead_patch_map(
+        &mut self,
+        victim: u32,
+        remap: &BTreeMap<DiskAddr, Option<DiskAddr>>,
+    ) -> Result<u64, FsError> {
+        if remap.is_empty() || self.geo.snaps.is_empty() {
+            return Ok(0);
+        }
+        let all_on_victim = remap.keys().all(|a| a.disk == victim);
+        if !all_on_victim || self.dead_index.is_none() {
+            return self.dead_patch_map_linear(remap);
+        }
+        let mut idx = match self.dead_index.as_deref_mut().and_then(Option::take) {
+            Some(i) if i.disk == victim => i,
+            _ => DeadIndex::new(victim),
+        };
+        let r = self.sync_dead_index(&mut idx).and_then(|()| {
+            if let Some(n) = self.dead_patch_with_index(&mut idx, remap)? {
+                return Ok((n, true));
+            }
+            // Stale index detected (e.g. external in-place edit): fall back
+            // cleanly to a linear pass and drop the stale cache.
+            let n = self.dead_patch_map_linear(remap)?;
+            Ok((n, false))
+        });
+        match r {
+            Ok((n, keep)) => {
+                if keep && let Some(slot) = self.dead_index.as_deref_mut() {
+                    *slot = Some(idx);
+                }
+                Ok(n)
+            }
+            Err(e) => {
+                if let Some(slot) = self.dead_index.as_deref_mut() {
+                    *slot = Some(idx);
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+impl<L: crate::sync::LockBackend> Ctx<'_, L> {
     /// Smallest inode number in `from..to` that has a non-free shadow record
     /// in any snapshot slot (§18.3).
     pub(crate) fn snap_next_inode(&mut self, from: u64, to: u64) -> Result<Option<u64>, FsError> {

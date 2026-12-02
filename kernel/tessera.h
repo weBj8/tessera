@@ -538,6 +538,7 @@ struct tess_sb {
 	struct delayed_work alloc_work;
 	void *alloc_rep, *alloc_sum;
 	bool alloc_running;
+	atomic64_t alloc_sync_gen;
 	bool mounted;
 	u8 fs_id[16];
 	u32 token_server;
@@ -1556,6 +1557,7 @@ int tess_fs_register(void);
 void tess_fs_unregister(void);
 void tess_ioend_work(struct work_struct *w);
 void tess_alloc_sync(struct tess_sb *s, bool recount);
+void tess_alloc_sync_coalesced(struct tess_sb *s);
 int tess_alloc_sync_locked(struct tess_sb *s);
 void tess_dirty_release_inode(struct inode *inode, u64 blocks, bool drain_all);
 
@@ -1585,21 +1587,25 @@ struct tess_ns_renamed {
 };
 int tess_ns_create(struct tess_sb *s, u64 dir, const struct qstr *name,
 		   umode_t mode, u32 uid, u32 gid, u32 rdev, u32 for_node,
-		   struct tess_ts now, struct tess_attr *a, struct tess_attr *pa);
+		   struct tess_ts now, const struct tess_dirop_tag *dedup,
+		   struct tess_attr *a, struct tess_attr *pa);
 int tess_ns_symlink(struct tess_sb *s, u64 dir, const struct qstr *name,
 		    const char *target, size_t tlen, u32 uid, u32 gid,
-		    u32 for_node, struct tess_ts now, struct tess_attr *a,
+		    u32 for_node, struct tess_ts now,
+		    const struct tess_dirop_tag *dedup, struct tess_attr *a,
 		    struct tess_attr *pa);
 int tess_ns_link(struct tess_sb *s, u64 ino, u64 dir, const struct qstr *name,
-		 struct tess_ts now, struct tess_attr *a, struct tess_attr *pa);
+		 struct tess_ts now, const struct tess_dirop_tag *dedup,
+		 struct tess_attr *a, struct tess_attr *pa);
 int tess_ns_remove(struct tess_sb *s, u64 dir, const struct qstr *name,
 		   u64 ino, bool rmdir, bool check,
-		   struct tess_ts now, struct tess_attr *a,
-		   struct tess_attr *pa);
+		   struct tess_ts now, const struct tess_dirop_tag *dedup,
+		   struct tess_attr *a, struct tess_attr *pa);
 int tess_ns_rename(struct tess_sb *s, u64 odir, const struct qstr *oname,
 		   u64 ndir, const struct qstr *nname, unsigned int flags,
 		   u64 moved, u64 victim, bool victim_reg, bool check,
-		   struct tess_ts now, struct tess_ns_renamed *r);
+		   struct tess_ts now, const struct tess_dirop_tag *dedup,
+		   struct tess_ns_renamed *r);
 int tess_free_orphan(struct tess_sb *s, u64 ino, u32 gen);
 void tess_reap(struct tess_sb *s, u64 ino, u32 gen, bool reg, bool blocks);
 int tess_reap_here(struct tess_sb *s, u64 ino, u32 gen);

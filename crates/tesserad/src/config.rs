@@ -1023,6 +1023,48 @@ impl ClusterConfig {
         }
     }
 
+    /// Preserve state owned by non-epoch Raft commands (`ConfigCmd::S3`,
+    /// `ConfigCmd::Job`, and runtime node telemetry) when applying a
+    /// whole-document `ConfigCmd::Cas` so concurrent updates that did not
+    /// advance `cluster.epoch` are never rolled back (§14.1).
+    pub fn preserve_non_epoch_state(&mut self, prev: &ClusterConfig) {
+        if prev.s3.rev > self.s3.rev {
+            self.s3.rev = prev.s3.rev;
+            self.s3.accounts = prev.s3.accounts.clone();
+            self.s3.buckets = prev.s3.buckets.clone();
+        }
+        self.jobs = prev
+            .jobs
+            .iter()
+            .filter(|j| self.filesystems.iter().any(|f| f.name == j.fs))
+            .cloned()
+            .collect();
+        for n in &mut self.nodes {
+            if let Some(pn) = prev.nodes.iter().find(|p| p.id == n.id) {
+                if n.pubkey.is_empty() && !pn.pubkey.is_empty() {
+                    n.pubkey = pn.pubkey.clone();
+                }
+                if !pn.version.is_empty() {
+                    n.version = pn.version.clone();
+                    n.level = pn.level;
+                }
+                if n.down == pn.down {
+                    n.mounted = pn
+                        .mounted
+                        .iter()
+                        .filter(|m| self.filesystems.iter().any(|f| &f.name == *m))
+                        .cloned()
+                        .collect();
+                }
+            }
+        }
+        for f in &mut self.filesystems {
+            if let Some(pf) = prev.filesystems.iter().find(|p| p.id == f.id) {
+                f.policy_wake = f.policy_wake.max(pf.policy_wake);
+            }
+        }
+    }
+
     /// Advance the document epoch and, when `view_changed` is true and the
     /// committed feature level is at least [`VIEW_EPOCH_LEVEL`], advance
     /// `view_epoch` as well.
@@ -1894,6 +1936,7 @@ impl ClusterConfig {
             subblocks: self.cluster.level >= 12,
             dir_inline: self.cluster.level >= 13,
             logical_log: self.cluster.level >= 14,
+            level15: self.cluster.level >= VIEW_EPOCH_LEVEL,
         };
         p.check()
             .map_err(|_| invalid(format!("file system {} is not mountable", f.name)))?;
@@ -3458,5 +3501,72 @@ mod tests {
         assert!(loaded_non.s3.accounts.is_empty());
         assert_eq!(loaded_non.s3.nodes, vec!["s3-gw"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cas_preserve_non_epoch_state_retains_s3_jobs_pubkey_and_telemetry() {
+        let mut prev = ClusterConfig::new("cas", [0x55; 16]);
+        prev.add_node(Some(1), "n1", parse_endpoint("10.0.0.1").unwrap(), true)
+            .unwrap();
+        prev.add_node(Some(2), "n2", parse_endpoint("10.0.0.2").unwrap(), true)
+            .unwrap();
+        prev.filesystems.push(FsConfig {
+            name: "fs1".into(),
+            id: "01".repeat(16),
+            token_server: "n1".into(),
+            ..Default::default()
+        });
+        // Candidate cloned before concurrent non-epoch updates.
+        let mut cand = prev.clone();
+        cand.cluster.name = "cas-updated".into();
+
+        // Concurrent non-epoch updates arrive on `prev`: S3, Job, Pubkey, telemetry, policy_wake.
+        prev.s3.rev = 7;
+        prev.s3.accounts.push(crate::s3::S3Account {
+            name: "app".into(),
+            uid: 1000,
+            gid: 1000,
+            ..Default::default()
+        });
+        prev.s3.buckets.push(crate::s3::S3Bucket {
+            name: "bkt".into(),
+            account: "app".into(),
+            path: "/mnt/fs1/bkt".into(),
+            ..Default::default()
+        });
+        prev.jobs.push(Job {
+            id: 42,
+            fs: "fs1".into(),
+            kind: 1,
+            arg: 0,
+            state: JobState::Running,
+            chunk: 1000,
+            next_ino: 1,
+            max_ino: 0,
+            claims: Vec::new(),
+            retry: Vec::new(),
+            inodes: 0,
+            moved: 0,
+            chunks_done: 0,
+            error: String::new(),
+        });
+        prev.nodes[0].pubkey = "aa".repeat(32);
+        prev.nodes[0].version = "1.6.1".into();
+        prev.nodes[0].level = 15;
+        prev.nodes[0].mounted = vec!["fs1".into()];
+        prev.filesystems[0].policy_wake = 9;
+
+        cand.preserve_non_epoch_state(&prev);
+        assert_eq!(cand.cluster.name, "cas-updated");
+        assert_eq!(cand.s3.rev, 7);
+        assert_eq!(cand.s3.accounts.len(), 1);
+        assert_eq!(cand.s3.buckets.len(), 1);
+        assert_eq!(cand.jobs.len(), 1);
+        assert_eq!(cand.jobs[0].id, 42);
+        assert_eq!(cand.nodes[0].pubkey, "aa".repeat(32));
+        assert_eq!(cand.nodes[0].version, "1.6.1");
+        assert_eq!(cand.nodes[0].level, 15);
+        assert_eq!(cand.nodes[0].mounted, vec!["fs1".to_string()]);
+        assert_eq!(cand.filesystems[0].policy_wake, 9);
     }
 }

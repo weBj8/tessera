@@ -43,7 +43,7 @@ use tess_format::inode::{self, DiskInode};
 use crate::sync::{CellLock, CoreMutex, LockBackend, lock_class};
 
 pub use names::{MAX_LINKS, MAX_SYMLINK, NewLink, Renamed, rename_flags};
-pub use opctx::{OpCtx, OpRead};
+pub use opctx::{DirDedupTag, OpCtx, OpRead};
 pub use ops::{
     Attr, BULK_MAP_BLOCKS, ByteExtent, CommitIo, DirEntryOut, Fs, IoReq, MountDisk, MoveItem,
     MoveSel, NewDisk, NewInode, ReadEnd, SetAttr, StatFs, barrier_key, move_how,
@@ -124,6 +124,10 @@ pub enum FsError {
     /// region list) should be refreshed before reclaiming regions or
     /// returning `NoSpace` (§10.7): send an `AllocReport` and retry.
     NeedAlloc,
+    /// Concurrent `&Fs` operation requires exclusive `&mut Fs` execution (for
+    /// example committing a cleared data checksum synchronously before data
+    /// overwrites, §7.6, §11.2).
+    NeedExcl,
     /// Across filesets (`EXDEV`, §16.2).
     Xdev,
     /// In use: a fileset's junction (`EBUSY`).
@@ -340,6 +344,9 @@ pub(crate) struct Ctx<'a, L: LockBackend = CellLock> {
     pub data_nospace: bool,
     /// Per-operation allocation region spread seed (0 = sequential preference).
     pub alloc_seed: u64,
+    /// Optional cached snapshot dead-list inverted index for `OffDisk`
+    /// evacuation steps (§18.3; exclusive `&mut Fs` runs only).
+    pub(crate) dead_index: Option<&'a mut Option<snap::DeadIndex>>,
 }
 
 /// Whether the blocks owned by `ino` can change after mkfs. The other

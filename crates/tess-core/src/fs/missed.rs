@@ -59,14 +59,12 @@ pub struct MissState {
     /// Maintenance steps (scrub, repair, move_meta_off, copy changes) that
     /// acquired the global barrier in XW (§9.6, §12.8, §18.2).
     pub barrier_xw_ops: u64,
-    /// This slot's forwarded `DirOp` idempotency ring (§9.8).
-    pub dedup_ring: Vec<DirDedupEntry>,
-    /// O(1) lookup index for `dedup_ring` by `(req_node, req_inc, req_seq)`.
-    pub dedup_index: BTreeMap<(u32, u32, u64), DirDedupEntry>,
-    /// Cached block pointer for this slot's `DirDedup` block (`log + MISSED_BLOCKS`).
-    pub dedup_block: Option<(BlockPtr, tess_format::block::Expect)>,
-    /// Whether `dedup_ring` was loaded from disk on this mount.
-    pub dedup_loaded: bool,
+    /// Pending forwarded `DirOp` dedup tag for the next exclusive `&mut Fs`
+    /// mutating namespace call (§9.8).
+    pub pending_dedup: Option<super::opctx::DirDedupTag>,
+    /// Cached inverted index of snapshot dead-list entries on a disk being
+    /// evacuated (`MoveSel::OffDisk`, §18.3).
+    pub dead_index: Option<super::snap::DeadIndex>,
 }
 
 /// Started and completed repair generations of a disk.
@@ -248,6 +246,12 @@ impl<L: crate::sync::LockBackend> Fs<L> {
     /// Maintenance steps that required the global barrier in XW (§9.6).
     pub fn barrier_xw_ops(&self) -> u64 {
         self.miss.barrier_xw_ops
+    }
+
+    /// Dead-list entries scanned to build/refresh the cached `OffDisk` dead-list
+    /// index (tests, §18.3).
+    pub fn dead_index_scanned(&self) -> u64 {
+        self.miss.dead_index.as_ref().map_or(0, |i| i.scanned)
     }
 
     pub(super) fn note_barrier_xw(&mut self) {
@@ -526,90 +530,118 @@ impl<L: crate::sync::LockBackend> Fs<L> {
         }
         Ok(())
     }
+}
 
-    /// Record the outcome of a forwarded mutating `DirOp` in this slot's
-    /// fixed-size idempotency ring (`BlockType::DirDedup` at `log + MISSED_BLOCKS`
-    /// of `JOURNAL_BASE + slot`, §9.8). Dirties the slot's dedup block in the
-    /// cache so it commits atomically in the same journal commit group as the
-    /// directory mutation.
-    pub fn dirop_record(&mut self, entry: DirDedupEntry) -> Result<(), FsError> {
-        self.ready()?;
-        if entry.req_node == 0 || entry.req_seq == 0 {
-            return Ok(());
-        }
-        let slot = self.slot;
-        let log_bytes = self.jnl.as_ref().map(|j| j.bytes());
-        let cached_block = self.miss.dedup_block;
-        let loaded = self.miss.dedup_loaded;
-        let mut ring = Vec::with_capacity(self.miss.dedup_ring.len() + 1);
-        ring.extend_from_slice(&self.miss.dedup_ring);
-        let index = self.miss.dedup_index.clone();
-
-        let (blk, exp, new_ring, new_index) = self.run(|c| {
-            let bs = c.geo.block_size() as u64;
-            let log = match log_bytes {
-                Some(n) => n / bs,
-                None => Fs::slot_entry(c, slot)?.size / bs,
-            };
-            let jino = sysino::JOURNAL_BASE + u64::from(slot);
-            let lb = log + MISSED_BLOCKS;
-            let (p, exp, existed) = if let Some((p, exp)) = cached_block {
-                (p, exp, true)
-            } else {
-                let d = c.inode(jino)?;
-                if let Some(m) = c.bmap(jino, lb, Create::No)? {
-                    let exp = c.expect(BlockType::DirDedup, jino, d.generation, lb);
-                    (m.ptr, exp, true)
-                } else {
-                    let m = c.bmap(jino, lb, Create::Meta)?.ok_or(FsError::Corrupt)?;
-                    let mut d2 = c.inode(jino)?;
-                    let need_size = (lb + 1) * bs;
-                    if d2.size < need_size {
-                        d2.size = need_size;
-                        c.put_inode(jino, &d2)?;
-                    }
-                    let exp = c.expect(BlockType::DirDedup, jino, d2.generation, lb);
-                    c.new_block(&m.ptr, &exp, 0, |pl| {
-                        encode_table::<DirDedupEntry>(pl, core::iter::empty())?;
-                        Ok(())
-                    })?;
-                    (m.ptr, exp, false)
-                }
-            };
-            let mut r = ring.clone();
-            let mut idx = index.clone();
-            if existed && !loaded {
-                r.clear();
-                idx.clear();
-                decode_table::<DirDedupEntry>(c.block(&p, &exp)?, &mut |_, e| {
-                    idx.insert((e.req_node, e.req_inc, e.req_seq), e);
-                    r.push(e);
-                    Ok(())
-                })?;
+impl<L: crate::sync::LockBackend> Ctx<'_, L> {
+    /// Write `entry` into this slot's fixed-size `BlockType::DirDedup`
+    /// idempotency ring (`log + MISSED_BLOCKS` of `JOURNAL_BASE + slot`, §9.8)
+    /// inside the caller's active transaction so the directory mutation and
+    /// its dedup record commit atomically in the same journal commit group.
+    #[inline(never)]
+    pub(super) fn dirop_record_in(
+        &mut self,
+        log_blocks: Option<u64>,
+        entry: DirDedupEntry,
+    ) -> Result<(BlockPtr, tess_format::block::Expect), FsError> {
+        let bs = self.geo.block_size() as u64;
+        let log = match log_blocks {
+            Some(n) => n,
+            None => Fs::slot_entry(self, self.slot)?.size / bs,
+        };
+        let jino = sysino::JOURNAL_BASE + u64::from(self.slot);
+        let lb = log + MISSED_BLOCKS;
+        let d = self.inode(jino)?;
+        let (p, exp, existed) = if let Some(m) = self.bmap(jino, lb, Create::No)? {
+            let exp = self.expect(BlockType::DirDedup, jino, d.generation, lb);
+            (m.ptr, exp, true)
+        } else {
+            let m = self.bmap(jino, lb, Create::Meta)?.ok_or(FsError::Corrupt)?;
+            let mut d2 = self.inode(jino)?;
+            let need_size = (lb + 1) * bs;
+            if d2.size < need_size {
+                d2.size = need_size;
+                self.put_inode(jino, &d2)?;
             }
-            let key = (entry.req_node, entry.req_inc, entry.req_seq);
-            if idx.insert(key, entry).is_some()
-                && let Some(pos) = r
-                    .iter()
-                    .position(|e| (e.req_node, e.req_inc, e.req_seq) == key)
-            {
-                r.remove(pos);
-            }
-            r.push(entry);
-            while r.len() > DIR_DEDUP_CAP {
-                let old = r.remove(0);
-                idx.remove(&(old.req_node, old.req_inc, old.req_seq));
-            }
-            c.block_mut(&p, &exp, |pl| {
-                encode_table(pl, r.iter())?;
+            let exp = self.expect(BlockType::DirDedup, jino, d2.generation, lb);
+            self.new_block(&m.ptr, &exp, 0, |pl| {
+                encode_table::<DirDedupEntry>(pl, core::iter::empty())?;
                 Ok(())
             })?;
-            Ok((p, exp, r, idx))
+            (m.ptr, exp, false)
+        };
+        let mut ring: Vec<DirDedupEntry> = Vec::new();
+        if existed {
+            decode_table::<DirDedupEntry>(self.block(&p, &exp)?, &mut |_, e| {
+                ring.push(e);
+                Ok(())
+            })?;
+        }
+        let key = (entry.req_node, entry.req_inc, entry.req_seq);
+        if let Some(pos) = ring
+            .iter()
+            .position(|e| (e.req_node, e.req_inc, e.req_seq) == key)
+        {
+            ring.remove(pos);
+        }
+        ring.push(entry);
+        while ring.len() > DIR_DEDUP_CAP {
+            ring.remove(0);
+        }
+        self.block_mut(&p, &exp, |pl| {
+            encode_table(pl, ring.iter())?;
+            Ok(())
         })?;
-        self.miss.dedup_block = Some((blk, exp));
-        self.miss.dedup_loaded = true;
-        self.miss.dedup_ring = new_ring;
-        self.miss.dedup_index = new_index;
+        Ok((p, exp))
+    }
+
+    /// Record a forwarded mutating `DirOp` outcome inside the current
+    /// transaction when `level15` is enabled and `tag` is present (§9.8, §18.4).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_dedup(
+        &mut self,
+        level15: bool,
+        log_blocks: Option<u64>,
+        tag: Option<super::opctx::DirDedupTag>,
+        dir: u64,
+        ino: u64,
+        other_ino: u64,
+        extra_flags: u32,
+    ) -> Result<(), FsError> {
+        if !level15 {
+            return Ok(());
+        }
+        let Some(t) = tag else {
+            return Ok(());
+        };
+        if t.req_node == 0 || t.req_seq == 0 {
+            return Ok(());
+        }
+        let entry = DirDedupEntry {
+            req_node: t.req_node,
+            req_inc: t.req_inc,
+            req_seq: t.req_seq,
+            dir,
+            err: 0,
+            flags: t.flags | extra_flags,
+            ino,
+            other_ino,
+        };
+        let _ = self.dirop_record_in(log_blocks, entry)?;
+        Ok(())
+    }
+}
+
+impl<L: crate::sync::LockBackend> Fs<L> {
+    /// Record the outcome of a forwarded mutating `DirOp` in this slot's
+    /// fixed-size idempotency ring (`BlockType::DirDedup` at `log + MISSED_BLOCKS`
+    /// of `JOURNAL_BASE + slot`, §9.8). Gated on feature level 15+.
+    pub fn dirop_record(&mut self, entry: DirDedupEntry) -> Result<(), FsError> {
+        self.ready()?;
+        if !self.level15_allowed || entry.req_node == 0 || entry.req_seq == 0 {
+            return Ok(());
+        }
+        let log_blocks = self.dedup_log_blocks();
+        let _ = self.run(|c| c.dirop_record_in(log_blocks, entry))?;
         Ok(())
     }
 
@@ -625,32 +657,38 @@ impl<L: crate::sync::LockBackend> Fs<L> {
         scan_all_slots: bool,
     ) -> Result<Option<DirDedupEntry>, FsError> {
         self.ready()?;
-        if req_node == 0 || req_seq == 0 {
+        if !self.level15_allowed || req_node == 0 || req_seq == 0 {
             return Ok(None);
         }
         let key = (req_node, req_inc, req_seq);
-        if let Some(&e) = self.miss.dedup_index.get(&key) {
-            return Ok(Some(e));
-        }
-        if !scan_all_slots {
-            return Ok(None);
-        }
         let n_slots = self.geometry().ok_or(FsError::Stale)?.log_slots as u16;
         let my_slot = self.slot;
+        let log_blocks = self.dedup_log_blocks();
+        let slots: Vec<u16> = if scan_all_slots {
+            (0..n_slots).collect()
+        } else {
+            alloc::vec![my_slot]
+        };
         let locking = self.locks.is_enabled();
         self.locks.set_enabled(false);
         let res = self.run(|c| {
             let bs = c.geo.block_size() as u64;
             let mut found = None;
             let mut foreign_locs = Vec::new();
-            for s in 0..n_slots {
+            for s in slots {
                 let jino = sysino::JOURNAL_BASE + u64::from(s);
                 let d = match c.inode(jino) {
                     Ok(d) => d,
                     Err(e @ (FsError::Need | FsError::NeedTok)) => return Err(e),
                     Err(_) => continue,
                 };
-                let log = Fs::slot_entry(c, s)?.size / bs;
+                let log = if s == my_slot
+                    && let Some(lb) = log_blocks
+                {
+                    lb
+                } else {
+                    Fs::slot_entry(c, s)?.size / bs
+                };
                 let lb = log + MISSED_BLOCKS;
                 if d.size < (lb + 1) * bs {
                     continue;

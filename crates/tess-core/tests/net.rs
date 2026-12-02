@@ -2062,11 +2062,14 @@ fn conn_rx_cipher_fragmented_back_to_back_and_direct_bulk() {
 }
 
 #[test]
-fn self_fence_emitted_before_hello_reply_on_newer_epoch() {
+fn self_fence_only_after_authenticated_handshake_and_never_on_forged_frames() {
     // Node 2 is at epoch 1 (simulating a VM that was paused and missed epoch 2).
     // Node 1 advances to epoch 2 and dials Node 2 with Hello(mem_epoch = 2).
-    // Node 2 MUST emit Action::SelfFence { epoch: 2, .. } strictly BEFORE
-    // sending HelloReply so local in-flight bios drain before external I/O.
+    // With a cluster auth key configured (§14.5):
+    // 1. An unauthenticated Hello(mem_epoch = 2) MUST NOT emit SelfFence.
+    // 2. Completing the authenticated handshake (Node 1's first sealed Ping)
+    //    MUST emit Action::SelfFence { epoch: 2, verified: true } strictly BEFORE
+    //    the reply to that frame.
     let key = [0x42u8; 32];
     let mut v1 = view(2, 2, 1);
     v1.auth_key = key;
@@ -2096,27 +2099,145 @@ fn self_fence_emitted_before_hello_reply_on_newer_epoch() {
     }
     assert!(!hello_bytes.is_empty());
 
-    // Drain any initial actions on n2, then accept and feed Hello(epoch=2).
+    // Drain any initial actions on n2, then accept and feed unauthenticated Hello(epoch=2).
     while n2.pop_action().is_some() {}
     let acc = n2.on_accepted(20);
     n2.on_recv(acc, &hello_bytes, 25);
 
+    let mut hello_reply = Vec::new();
+    while let Some(a) = n2.pop_action() {
+        assert!(
+            !matches!(a, Action::SelfFence { .. }),
+            "unauthenticated Hello must not trigger SelfFence: {a:?}"
+        );
+        if let Action::Send { conn, bytes } = a
+            && conn == acc
+        {
+            hello_reply.extend_from_slice(&bytes);
+        }
+    }
+    assert!(!hello_reply.is_empty(), "HelloReply must be emitted");
+
+    // Feed HelloReply to n1: n1 verifies acceptor_proof and sends sealed Ping(epoch=2).
+    n1.on_recv(dial_conn, &hello_reply, 30);
+    let mut sealed_ping = Vec::new();
+    while let Some(a) = n1.pop_action() {
+        if let Action::Send { conn, bytes } = a
+            && conn == dial_conn
+        {
+            sealed_ping.extend_from_slice(&bytes);
+        }
+    }
+    assert!(!sealed_ping.is_empty(), "n1 must send sealed Ping");
+
+    // Feed sealed Ping(epoch=2) to n2: authenticated frame triggers SelfFence BEFORE PingReply!
+    n2.on_recv(acc, &sealed_ping, 35);
     let mut actions = Vec::new();
     while let Some(a) = n2.pop_action() {
         actions.push(a);
     }
     let fence_pos = actions
         .iter()
-        .position(|a| matches!(a, Action::SelfFence { epoch: 2, .. }))
-        .expect("SelfFence(epoch=2) must be emitted on newer Hello");
+        .position(|a| {
+            matches!(
+                a,
+                Action::SelfFence {
+                    epoch: 2,
+                    verified: true
+                }
+            )
+        })
+        .expect("verified SelfFence(epoch=2) must be emitted on first authenticated frame");
     let send_pos = actions
         .iter()
         .position(|a| matches!(a, Action::Send { conn, .. } if *conn == acc))
-        .expect("HelloReply Send must be emitted");
+        .expect("PingReply Send must be emitted");
     assert!(
         fence_pos < send_pos,
-        "SelfFence ({fence_pos}) must precede HelloReply ({send_pos})"
+        "SelfFence ({fence_pos}) must precede PingReply ({send_pos})"
     );
+
+    // Now test forged unauthenticated Hello(epoch=999) and forged HelloReply(epoch=999)
+    // with the wrong auth key: neither must trigger SelfFence or poison seen_epoch.
+    let mut rogue = Node::new([9; 16]);
+    let mut vr = view(2, 999, 1);
+    vr.auth_key = [0x99u8; 32]; // wrong cluster key!
+    rogue.set_membership(vr, 0).unwrap();
+    let mut r_conn = None;
+    while let Some(a) = rogue.pop_action() {
+        if let Action::Connect { conn, .. } = a {
+            r_conn = Some(conn);
+        }
+    }
+    let r_conn = r_conn.unwrap();
+    rogue.on_connected(r_conn, 10);
+    let mut forged_hello = Vec::new();
+    while let Some(a) = rogue.pop_action() {
+        if let Action::Send { conn, bytes } = a
+            && conn == r_conn
+        {
+            forged_hello.extend_from_slice(&bytes);
+        }
+    }
+    let mut victim = Node::new([2; 16]);
+    let mut vv = view(2, 1, 2);
+    vv.auth_key = key;
+    victim.set_membership(vv, 0).unwrap();
+    let mut v_dial = None;
+    while let Some(a) = victim.pop_action() {
+        if let Action::Connect { conn, .. } = a {
+            v_dial = Some(conn);
+        }
+    }
+    let v_acc = victim.on_accepted(40);
+    victim.on_recv(v_acc, &forged_hello, 45);
+    while let Some(a) = victim.pop_action() {
+        assert!(
+            !matches!(a, Action::SelfFence { .. }),
+            "forged Hello(epoch=999) must never trigger SelfFence: {a:?}"
+        );
+    }
+
+    // Also feed a forged HelloReply(epoch=999) with wrong proof to victim's outgoing dial conn.
+    let mut rogue_acc = Node::new([2; 16]);
+    let mut vra = view(2, 999, 1);
+    vra.auth_key = [0x99u8; 32];
+    rogue_acc.set_membership(vra, 0).unwrap();
+    while rogue_acc.pop_action().is_some() {}
+    if let Some(v_dial) = v_dial {
+        victim.on_connected(v_dial, 50);
+        let mut v_hello = Vec::new();
+        while let Some(a) = victim.pop_action() {
+            if let Action::Send { conn, bytes } = a
+                && conn == v_dial
+            {
+                v_hello.extend_from_slice(&bytes);
+            }
+        }
+        let ra = rogue_acc.on_accepted(55);
+        rogue_acc.on_recv(ra, &v_hello, 60);
+        let mut forged_reply = Vec::new();
+        while let Some(a) = rogue_acc.pop_action() {
+            if let Action::Send { conn, bytes } = a
+                && conn == ra
+            {
+                forged_reply.extend_from_slice(&bytes);
+            }
+        }
+        assert!(!forged_reply.is_empty());
+        victim.on_recv(v_dial, &forged_reply, 65);
+        let mut saw_close = false;
+        while let Some(a) = victim.pop_action() {
+            assert!(
+                !matches!(a, Action::SelfFence { .. }),
+                "forged HelloReply(epoch=999) must never trigger SelfFence: {a:?}"
+            );
+            if matches!(a, Action::Close { conn } if conn == v_dial) {
+                saw_close = true;
+            }
+        }
+        assert!(saw_close, "forged HelloReply must drop the connection");
+    }
 }
 
 /// Multi-address data network, IPv6 endpoints, and single-path failover (§13.1):

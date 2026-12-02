@@ -245,15 +245,22 @@ static void tess_sync_work(struct work_struct *w)
  * the mount lock while the call waits. With `recount` false, never scans
  * maps from disk (for low-space TESS_NEED_ALLOC, syncfs, and region revokes).
  */
-void tess_alloc_sync(struct tess_sb *s, bool recount)
+static void tess_alloc_sync_ext(struct tess_sb *s, bool recount, bool coalesce)
 {
 	unsigned int nofs;
+	s64 seen;
 	int i;
 
 	if (READ_ONCE(s->expelled) || READ_ONCE(s->withdrawn))
 		return;
+	seen = atomic64_read(&s->alloc_sync_gen);
 	nofs = memalloc_nofs_save();
 	mutex_lock(&s->alloc_lock);
+	if (coalesce && !recount && atomic64_read(&s->alloc_sync_gen) != seen) {
+		mutex_unlock(&s->alloc_lock);
+		memalloc_nofs_restore(nofs);
+		return;
+	}
 	WRITE_ONCE(s->alloc_running, true);
 	if (!s->alloc_rep)
 		s->alloc_rep = kvmalloc(TESS_ALLOC_REP_MAX, GFP_NOFS);
@@ -268,26 +275,41 @@ void tess_alloc_sync(struct tess_sb *s, bool recount)
 		if (!READ_ONCE(s->mounted) || READ_ONCE(s->expelled) ||
 		    READ_ONCE(s->withdrawn))
 			break;
-		tess_lock(s);
-		if (recount)
+		if (recount) {
+			tess_lock(s);
 			n = TESS_RUN(s, tess_fs_alloc_report(s->fs,
 							     s->alloc_rep,
 							     TESS_ALLOC_REP_MAX,
 							     &id));
-		else
+			tess_unlock(s);
+		} else {
+			unsigned int rd_nofs = tess_rd_lock(s);
+
 			n = tess_fs_alloc_report_quick(s->fs, s->alloc_rep,
 						       TESS_ALLOC_REP_MAX, &id);
-		tess_unlock(s);
+			tess_rd_unlock(s, rd_nofs);
+		}
 		if (n <= 0)
 			break;
 		err = tess_alloc_report_call(s->fs_id, s->alloc_rep, n,
 					     s->alloc_sum, TESS_ALLOC_SUM_MAX,
 					     &len);
-		tess_lock(s);
-		tess_fs_alloc_summary(s->fs, id, err ? NULL : s->alloc_sum,
-				      len);
-		again = recount && tess_fs_alloc_report_due(s->fs);
-		tess_unlock(s);
+		if (recount) {
+			tess_lock(s);
+			tess_fs_alloc_summary(s->fs, id,
+					      err ? NULL : s->alloc_sum, len);
+			again = tess_fs_alloc_report_due(s->fs);
+			tess_unlock(s);
+		} else {
+			unsigned int rd_nofs = tess_rd_lock(s);
+
+			tess_fs_alloc_summary(s->fs, id,
+					      err ? NULL : s->alloc_sum, len);
+			tess_rd_unlock(s, rd_nofs);
+			again = false;
+		}
+		if (!err)
+			atomic64_inc(&s->alloc_sync_gen);
 		if (err || !again)
 			break;
 	}
@@ -296,13 +318,23 @@ void tess_alloc_sync(struct tess_sb *s, bool recount)
 	memalloc_nofs_restore(nofs);
 }
 
+void tess_alloc_sync(struct tess_sb *s, bool recount)
+{
+	tess_alloc_sync_ext(s, recount, false);
+}
+
+void tess_alloc_sync_coalesced(struct tess_sb *s)
+{
+	tess_alloc_sync_ext(s, false, true);
+}
+
 /* TESS_NEED_ALLOC handler: mount locked on entry and exit. */
 int tess_alloc_sync_locked(struct tess_sb *s)
 {
 	if (READ_ONCE(s->expelled))
 		return -EIO;
 	tess_unlock(s);
-	tess_alloc_sync(s, false);
+	tess_alloc_sync_coalesced(s);
 	tess_lock(s);
 	return READ_ONCE(s->expelled) ? -EIO : 0;
 }
@@ -791,6 +823,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	atomic_long_set(&s->obj_all, 1);
 	init_waitqueue_head(&s->ioend_wq);
 	mutex_init(&s->alloc_lock);
+	atomic64_set(&s->alloc_sync_gen, 0);
 	INIT_DELAYED_WORK(&s->alloc_work, tess_alloc_work);
 	spin_lock_init(&s->reap_lock);
 	INIT_LIST_HEAD(&s->reaps);
@@ -928,7 +961,9 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	/* From here an operation never commits under the mount lock
 	 * (tess_commit_wait), and one that changes nothing never waits
 	 * for a commit. */
+	tess_lock(s);
 	tess_fs_set_defer_commit(s->fs, true);
+	tess_unlock(s);
 	s->mounted = true;
 	/* Members opened from now on are checked against the file system
 	 * only (the core has verified the labels). */
