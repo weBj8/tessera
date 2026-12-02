@@ -108,6 +108,10 @@ pub struct AllocGlobal {
     counting: Option<alloc::boxed::Box<Partial>>,
     /// A separate, resumable per-disk or per-pool statistics scan.
     stats_counting: Option<(Vec<u32>, alloc::boxed::Box<Partial>)>,
+    /// Allocation spread seeds from concurrent creates that upgraded to
+    /// exclusive (`NeedExcl`) to grow `INODE_FILE`, so the exclusive retry
+    /// grows the same inode region rather than falling back to region 0.
+    pending_excl_seeds: alloc::collections::VecDeque<u64>,
 }
 
 /// Sharded GPFS-aligned allocator state (§10.1, §11.2, §11.10).
@@ -130,6 +134,8 @@ pub struct AllocState<L: LockBackend = CellLock> {
     quarantine_count: AtomicUsize,
     /// Fast count of down disks (0 skips lock on hot allocs).
     down_count: AtomicUsize,
+    /// Fast count of `pending_excl_seeds` (0 skips lock on exclusive runs).
+    pending_excl_seed_count: AtomicUsize,
     /// Concurrent allocation spread rotor.
     alloc_rotor: AtomicUsize,
     /// Cold/commit-time state.
@@ -155,6 +161,7 @@ impl<L: LockBackend> Default for AllocState<L> {
             free_blocks: AtomicU64::new(0),
             quarantine_count: AtomicUsize::new(0),
             down_count: AtomicUsize::new(0),
+            pending_excl_seed_count: AtomicUsize::new(0),
             alloc_rotor: AtomicUsize::new(0),
             global: L::Mutex::new_in(AllocGlobal::default(), lock_class::ALLOC_GLOBAL),
         }
@@ -594,6 +601,46 @@ impl<L: LockBackend> AllocState<L> {
     pub fn next_spread_seed(&self, base: u64) -> u64 {
         let r = self.alloc_rotor.fetch_add(1, Ordering::Relaxed) as u64;
         base.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ r
+    }
+
+    /// Remember a concurrent create's spread seed across its `NeedExcl` upgrade.
+    pub fn push_pending_excl_seed(&self, seed: u64) {
+        if seed == 0 {
+            return;
+        }
+        let mut g = self.global.lock();
+        if g.pending_excl_seeds.len() < 64 && !g.pending_excl_seeds.contains(&seed) {
+            g.pending_excl_seeds.push_back(seed);
+            self.pending_excl_seed_count
+                .store(g.pending_excl_seeds.len(), Ordering::Release);
+        }
+    }
+
+    /// Peek the next pending `NeedExcl` spread seed (0 if none).
+    #[inline]
+    pub fn peek_pending_excl_seed(&self) -> u64 {
+        if self.pending_excl_seed_count.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        self.global
+            .lock()
+            .pending_excl_seeds
+            .front()
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Remove `seed` from `pending_excl_seeds` once its exclusive transaction commits.
+    pub fn consume_pending_excl_seed(&self, seed: u64) {
+        if seed == 0 || self.pending_excl_seed_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut g = self.global.lock();
+        if let Some(pos) = g.pending_excl_seeds.iter().position(|&s| s == seed) {
+            g.pending_excl_seeds.remove(pos);
+            self.pending_excl_seed_count
+                .store(g.pending_excl_seeds.len(), Ordering::Release);
+        }
     }
 
     // ---- Segment pointer cache (shared RwLock) -----------------------------
@@ -1459,11 +1506,14 @@ impl<L: LockBackend> Ctx<'_, L> {
     /// regions when `self.alloc_seed != 0` (GPFS concurrent allocation spread).
     #[inline]
     fn spread_region_start(&self, u: Use, nr: usize) -> usize {
-        if self.alloc_seed != 0 && nr > 1 {
+        let seed = self
+            .alloc_seed
+            .wrapping_add(u64::from(self.op.as_deref().map_or(0, |o| o.retries)));
+        if seed != 0 && nr > 1 {
             let n_nodes = self.alloc.n_nodes.max(1) as usize;
             let own = nr.div_ceil(n_nodes).max(1);
             if own > 1 {
-                return (self.alloc_seed as usize) % own;
+                return (seed as usize) % own;
             }
         }
         self.alloc.next_region_for(u)

@@ -1932,6 +1932,12 @@ impl Tx {
         self.x.as_ref().is_some_and(|x| x.csum_cleared)
     }
 
+    /// Whether this transaction queued post-commit partial-block zeroing.
+    #[inline]
+    pub fn has_post_zero(&self) -> bool {
+        self.x.as_ref().is_some_and(|x| !x.post_zero.is_empty())
+    }
+
     /// The rarely used parts, made on first use.
     pub fn x(&mut self) -> &mut TxExtra {
         self.x.get_or_insert_with(Default::default)
@@ -2379,7 +2385,6 @@ impl Tx {
                     *slot = Some(m.lock_nested(depth as u32));
                 }
             }
-            let folding = locks.is_folding();
             for (&key, &mode) in &self.keys {
                 let bidx = local_tok_bucket(&key);
                 let pos = lb_idxs
@@ -2388,7 +2393,7 @@ impl Tx {
                 let ok = pos
                     .and_then(|p| lb_guards.get(p))
                     .and_then(|g| g.as_deref())
-                    .is_some_and(|b| b.covers_at(&key, mode, folding));
+                    .is_some_and(|b| b.covers_at(&key, mode, false));
                 if !ok {
                     drop(lb_guards);
                     drop(cb_guards);

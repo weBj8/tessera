@@ -176,9 +176,6 @@ impl LocksBucket {
 pub struct Locks<L: LockBackend = CellLock> {
     enabled: AtomicBool,
     buckets: Vec<L::Mutex<LocksBucket>>,
-    /// Internal commit folding (`mark_missed`, `fold_quota`, `miss_commit`)
-    /// runs before a revoking key is given up and still uses `held`.
-    folding: AtomicBool,
     /// The key the last exclusive-path operation stopped on.
     want: L::Mutex<Option<(TokenKey, Mode)>>,
 }
@@ -195,7 +192,6 @@ impl<L: LockBackend> Default for Locks<L> {
         Self {
             enabled: AtomicBool::new(false),
             buckets,
-            folding: AtomicBool::new(false),
             want: L::Mutex::new_in(None, lock_class::LOCKS_BUCKET),
         }
     }
@@ -210,16 +206,6 @@ impl<L: LockBackend> Locks<L> {
     #[inline]
     pub fn set_enabled(&self, on: bool) {
         self.enabled.store(on, Ordering::Release);
-    }
-
-    #[inline]
-    pub fn is_folding(&self) -> bool {
-        self.folding.load(Ordering::Acquire)
-    }
-
-    #[inline]
-    pub fn set_folding(&self, on: bool) {
-        self.folding.store(on, Ordering::Release);
     }
 
     #[inline]
@@ -292,7 +278,7 @@ impl<L: LockBackend> Locks<L> {
     }
 
     pub fn covers(&self, key: &TokenKey, mode: Mode) -> bool {
-        self.covers_at(key, mode, self.is_folding())
+        self.covers_at(key, mode, false)
     }
 
     pub fn covers_at(&self, key: &TokenKey, mode: Mode, folding: bool) -> bool {
@@ -310,6 +296,10 @@ pub(crate) struct Ctx<'a, L: LockBackend = CellLock> {
     pub locks: &'a Locks<L>,
     /// Caller-local queue/token-miss state on concurrent `&Fs` paths (`None` on legacy `&mut Fs`).
     pub op: Option<&'a mut OpCtx>,
+    /// Commit-time internal folding (`mark_missed`, `fold_quota`, `miss_commit`)
+    /// on `&mut Fs` may still use a revoking token before it is given up; always
+    /// `false` on concurrent `&Fs` operations.
+    pub folding: bool,
     /// This mount's log slot (its quota ledgers, §16.3).
     pub slot: u16,
     /// Snapshot slot this operation reads (§16.1): inode records resolve
@@ -427,7 +417,7 @@ impl<L: LockBackend> Ctx<'_, L> {
         if !self.locks.is_enabled() {
             return Ok(());
         }
-        let ok = self.locks.covers(&key, mode);
+        let ok = self.locks.covers_at(&key, mode, self.folding);
         if !ok {
             self.record_want_tok(key, mode);
             return Err(FsError::NeedTok);
@@ -448,7 +438,7 @@ impl<L: LockBackend> Ctx<'_, L> {
         if !self.locks.is_enabled() {
             return Ok(());
         }
-        if self.locks.covers(&key, mode) {
+        if self.locks.covers_at(&key, mode, self.folding) {
             self.tx.note_key(key, mode);
             return Ok(());
         }

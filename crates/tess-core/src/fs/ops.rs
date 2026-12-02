@@ -1773,10 +1773,9 @@ impl<L: LockBackend> Fs<L> {
         // Every operation of a shared mount holds the barrier token: its
         // holder in XW (snapshot, disk add/remove) has every other node
         // quiesced, synced and its cache dropped (§16.1, §18.2).
-        self.locks.set_folding(self.folding);
         if self.locks.is_enabled() && self.stage == Stage::Ready {
             let k = barrier_key();
-            if !self.locks.covers(&k, Mode::Ro) {
+            if !self.locks.covers_at(&k, Mode::Ro, self.folding) {
                 self.locks.set_want(k, Mode::Ro);
                 return Err(FsError::NeedTok);
             }
@@ -1822,12 +1821,18 @@ impl<L: LockBackend> Fs<L> {
         let has_dir_inline = self.has_dir_inline();
         let freeing = self.alloc.freeing();
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+        let alloc_seed = if self.folding {
+            0
+        } else {
+            self.alloc.peek_pending_excl_seed()
+        };
         let mut c = Ctx {
             geo,
             cache: &self.cache,
             alloc: &self.alloc,
             locks: &self.locks,
             op: None,
+            folding: self.folding,
             slot: self.slot,
             view,
             snap_recs: Vec::new(),
@@ -1841,7 +1846,7 @@ impl<L: LockBackend> Fs<L> {
             has_dir_inline,
             freeing,
             data_nospace: false,
-            alloc_seed: 0,
+            alloc_seed,
             dead_index: Some(&mut self.miss.dead_index),
         };
         let r = c
@@ -1854,12 +1859,16 @@ impl<L: LockBackend> Fs<L> {
         if r.is_ok() {
             c.alloc.clear_seg_wait_tried();
         }
+        let mutated = !c.tx.is_empty();
         let tx = c.tx;
         let fin = match self.finish_run(tx, saved, read_only, pressed, r.err()) {
             Ok(None) => r,
             Ok(Some(e)) => Err(e),
             Err(e) => Err(e),
         };
+        if fin.is_ok() && mutated && alloc_seed != 0 {
+            self.alloc.consume_pending_excl_seed(alloc_seed);
+        }
         if let Some(idx) = self.miss.dead_index.as_mut() {
             if fin.is_ok() {
                 idx.dirty = false;
@@ -2241,13 +2250,14 @@ impl<L: LockBackend> Fs<L> {
                 self.needs_sync()
             };
 
-            let (r, mut tx) = {
+            let (r, mut tx, ifile_changed) = {
                 let mut c = Ctx {
                     geo,
                     cache: &self.cache,
                     alloc: &self.alloc,
                     locks: &self.locks,
                     op: Some(op),
+                    folding: false,
                     slot: self.slot,
                     view,
                     snap_recs: Vec::new(),
@@ -2271,7 +2281,7 @@ impl<L: LockBackend> Fs<L> {
                 if c.data_nospace {
                     self.alloc.set_data_nospace(true);
                 }
-                (r, c.tx)
+                (r, c.tx, c.ifile_changed)
             };
 
             let mut err = r.err();
@@ -2281,9 +2291,21 @@ impl<L: LockBackend> Fs<L> {
             if pressed && err.is_none() && !tx.is_empty() {
                 err = Some(FsError::NeedCommit);
             }
-            // Clearing `HAS_CSUM` requires a synchronous journal commit before
-            // data overwrites or partial zeroing (§7.6): upgrade to `&mut Fs`.
-            if tx.csum_cleared() && err.is_none() {
+            // Operations that grow `INODE_FILE`, clear `HAS_CSUM` (§7.6), or
+            // queue out-of-band zeroing/COW-copy/data writes must complete
+            // their disk I/O under exclusive `meta_rwsem` before any peer
+            // thread, commit, or token revoke can observe the new pointer.
+            if (ifile_changed
+                || tx.csum_cleared()
+                || !tx.zero.is_empty()
+                || !tx.copy.is_empty()
+                || !tx.data.is_empty()
+                || tx.has_post_zero())
+                && err.is_none()
+            {
+                if ifile_changed && alloc_seed != 0 {
+                    self.alloc.push_pending_excl_seed(alloc_seed);
+                }
                 err = Some(FsError::NeedExcl);
             }
 
@@ -2333,7 +2355,6 @@ impl<L: LockBackend> Fs<L> {
                                 self.alloc.remove_seg(&k);
                             }
                             op.retries = op.retries.saturating_add(1);
-                            op.alloc_seed = op.alloc_seed.wrapping_add(1);
                             continue;
                         }
                         Err(CommitAbort::NeedTok(k, m)) => {
@@ -7409,9 +7430,9 @@ impl<L: LockBackend> Fs<L> {
         // Quota usage kept aside goes into the ledgers first, in this
         // commit (with the operations that changed it).
         if !self.cache.qpending.is_empty() {
-            self.folding = true;
+            let folding = core::mem::replace(&mut self.folding, true);
             let r = self.run(|c| c.fold_quota());
-            self.folding = false;
+            self.folding = folding;
             r?;
             self.cache.qpending.clear();
         }
@@ -7511,13 +7532,15 @@ impl<L: LockBackend> Fs<L> {
 
     /// Finish revoking metadata token `key` down to `mode`.
     pub fn tok_end_revoke(&mut self, key: TokenKey, mode: Mode) -> Result<(), FsError> {
+        self.tok_changed(key, mode)?;
         self.locks.remove_revoking(&key);
-        self.tok_changed(key, mode)
+        Ok(())
     }
 
     /// Mode in which this node now holds metadata token `key`. Going to
-    /// `Nl` drops the units it covers; that fails with `Inval` while they
-    /// are dirty (sync first).
+    /// `Nl` drops the units it covers; downgrading `Xw` to `Ro` or `Nl`
+    /// fails with `Inval` while any unit it covers is dirty or pinned
+    /// (sync first).
     pub fn tok_changed(&mut self, key: TokenKey, mode: Mode) -> Result<(), FsError> {
         let barrier = key == barrier_key();
         if self.cache.is_tracing() {
@@ -7550,6 +7573,12 @@ impl<L: LockBackend> Fs<L> {
             self.locks.remove_held(&key);
             self.locks.remove_revoking(&key);
         } else {
+            if mode == Mode::Ro
+                && self.locks.get_held(&key) == Some(Mode::Xw)
+                && self.cache.key_busy(&key)
+            {
+                return Err(FsError::Inval);
+            }
             // Granted anew: the geometry read at mount (or before the
             // barrier was lost) may be out of date.
             if barrier && !self.locks.contains_held(&key) && self.stage == Stage::Ready {

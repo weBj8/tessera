@@ -339,6 +339,126 @@ fn drive_concurrent_timed<R>(
     }
 }
 
+/// Mirror `TESS_RUN_C`'s `NeedExcl` upgrade path: run `f_c` concurrently under
+/// shared read lock, falling back to `f_excl` under exclusive write lock if
+/// `f_c` returns `FsError::NeedExcl`.
+fn drive_concurrent_or_excl<R>(
+    fs: &RwLock<Fs<StdLock>>,
+    disks: &SharedDisks,
+    op: &mut OpCtx,
+    f_c: impl FnMut(&Fs<StdLock>, &mut OpCtx) -> Result<R, FsError>,
+    f_excl: impl FnMut(&mut Fs<StdLock>) -> Result<R, FsError>,
+) -> Result<R, FsError> {
+    drive_concurrent_or_excl_timed(fs, disks, op, None, None, f_c, f_excl)
+}
+
+fn commit_unlocked_timed(
+    fs: &RwLock<Fs<StdLock>>,
+    disks: &SharedDisks,
+    write_lock_ns: Option<&AtomicU64>,
+) {
+    use std::time::Instant;
+    let commit_io = loop {
+        let mut w = fs.write().unwrap();
+        let t_wr = write_lock_ns.map(|_| Instant::now());
+        let r = if w.commit_due() {
+            w.sync_begin(false)
+        } else {
+            Ok(None)
+        };
+        if let (Some(ctr), Some(t0)) = (write_lock_ns, t_wr) {
+            ctr.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        match r {
+            Ok(opt) => {
+                drop(w);
+                break opt;
+            }
+            Err(FsError::Need) => {
+                drain_excl(&mut w, disks);
+                drop(w);
+            }
+            Err(FsError::NeedCommit) => {
+                drop(w);
+                thread::yield_now();
+            }
+            Err(e) => panic!("unexpected sync_begin error: {e:?}"),
+        }
+    };
+    if let Some(mut c) = commit_io {
+        while let Some(io) = c.pop_io() {
+            let _ = disks.exec(io);
+        }
+        let mut w = fs.write().unwrap();
+        let t_wr = write_lock_ns.map(|_| Instant::now());
+        w.sync_end(&c, true);
+        if let (Some(ctr), Some(t0)) = (write_lock_ns, t_wr) {
+            ctr.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        drop(w);
+    }
+}
+
+fn drive_concurrent_or_excl_timed<R>(
+    fs: &RwLock<Fs<StdLock>>,
+    disks: &SharedDisks,
+    op: &mut OpCtx,
+    read_lock_ns: Option<&AtomicU64>,
+    write_lock_ns: Option<&AtomicU64>,
+    f_c: impl FnMut(&Fs<StdLock>, &mut OpCtx) -> Result<R, FsError>,
+    mut f_excl: impl FnMut(&mut Fs<StdLock>) -> Result<R, FsError>,
+) -> Result<R, FsError> {
+    use std::time::Instant;
+    match drive_concurrent_timed(fs, disks, op, read_lock_ns, write_lock_ns, f_c) {
+        Err(FsError::NeedExcl) => loop {
+            let (r, reads) = {
+                let mut w = fs.write().unwrap();
+                let t_wr = write_lock_ns.map(|_| Instant::now());
+                let r = f_excl(&mut w);
+                let mut reads = Vec::new();
+                if matches!(r, Err(FsError::Need)) {
+                    while let Some((rd, io)) = w.read_begin() {
+                        reads.push((rd, io));
+                    }
+                    if reads.is_empty() {
+                        drain_excl(&mut w, disks);
+                    }
+                } else {
+                    drain_excl(&mut w, disks);
+                }
+                if let (Some(ctr), Some(t0)) = (write_lock_ns, t_wr) {
+                    ctr.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                (r, reads)
+            };
+            if !reads.is_empty() {
+                let mut done = Vec::with_capacity(reads.len());
+                for (rd, io) in reads {
+                    done.push((rd, disks.exec(io).map(|(_, b)| b)));
+                }
+                let mut w = fs.write().unwrap();
+                let t_wr = write_lock_ns.map(|_| Instant::now());
+                for (rd, data) in done {
+                    let end = w.read_end(rd, data.as_deref());
+                    assert_ne!(end, ReadEnd::Failed);
+                }
+                if let (Some(ctr), Some(t0)) = (write_lock_ns, t_wr) {
+                    ctr.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+            }
+            match r {
+                Err(FsError::Need) => continue,
+                Err(FsError::NeedCommit) => {
+                    commit_unlocked_timed(fs, disks, write_lock_ns);
+                    continue;
+                }
+                other => return other,
+            }
+        },
+        other => other,
+    }
+}
+
 fn format_and_mount(n_disks: usize, disk_mb: u64) -> (Arc<RwLock<Fs<StdLock>>>, Arc<SharedDisks>) {
     let sizes = vec![disk_mb * MB; n_disks];
     let disks = Arc::new(SharedDisks::new(&sizes));
@@ -424,21 +544,22 @@ fn concurrent_multi_dir_create_unlink_rename_and_fsck() {
             // 1. Concurrent creates + inline writes + xattrs + setattr.
             for j in 0..files_per_thread {
                 let name = format!("f_{tid}_{j}");
-                let a = drive_concurrent(&fs, &disks, &mut op, |f, op| {
-                    f.create_concurrent(
-                        op,
-                        dir,
-                        name.as_bytes(),
-                        NewInode {
-                            mode: mode::S_IFREG | 0o644,
-                            uid: tid as u32,
-                            gid: j as u32,
-                            rdev: 0,
-                            for_slot: None,
-                        },
-                        ts(100 + j as i64),
-                    )
-                })
+                let new_ino = NewInode {
+                    mode: mode::S_IFREG | 0o644,
+                    uid: tid as u32,
+                    gid: j as u32,
+                    rdev: 0,
+                    for_slot: None,
+                };
+                let a = drive_concurrent_or_excl(
+                    &fs,
+                    &disks,
+                    &mut op,
+                    |f, op| {
+                        f.create_concurrent(op, dir, name.as_bytes(), new_ino, ts(100 + j as i64))
+                    },
+                    |f| f.create(dir, name.as_bytes(), new_ino, ts(100 + j as i64)),
+                )
                 .unwrap();
                 created_inos.push(a.ino);
 
@@ -585,21 +706,28 @@ fn concurrent_same_dir_and_same_inorec_occ_contention() {
 
             for j in 0..per_thread {
                 let name = format!("t{tid}_f{j}");
-                let a = drive_concurrent(&fs, &disks, &mut op, |f, op| {
-                    f.create_concurrent(
-                        op,
-                        hot_dir,
-                        name.as_bytes(),
-                        NewInode {
-                            mode: mode::S_IFREG | 0o644,
-                            uid: tid as u32,
-                            gid: j as u32,
-                            rdev: 0,
-                            for_slot: None,
-                        },
-                        ts(50 + j as i64),
-                    )
-                })
+                let new_ino = NewInode {
+                    mode: mode::S_IFREG | 0o644,
+                    uid: tid as u32,
+                    gid: j as u32,
+                    rdev: 0,
+                    for_slot: None,
+                };
+                let a = drive_concurrent_or_excl(
+                    &fs,
+                    &disks,
+                    &mut op,
+                    |f, op| {
+                        f.create_concurrent(
+                            op,
+                            hot_dir,
+                            name.as_bytes(),
+                            new_ino,
+                            ts(50 + j as i64),
+                        )
+                    },
+                    |f| f.create(hot_dir, name.as_bytes(), new_ino, ts(50 + j as i64)),
+                )
                 .unwrap();
                 inos.push(a.ino);
             }
@@ -936,21 +1064,30 @@ fn concurrent_16_threads_section8_invariants_and_shared_lock_ratio() {
             })
             .unwrap();
             dirs.push(a.ino);
-            let sf = drive_excl(&mut w, &disks, |f| {
-                f.create(
-                    a.ino,
-                    b"seed",
-                    NewInode {
-                        mode: mode::S_IFREG | 0o644,
-                        ..NewInode::default()
-                    },
-                    ts(11),
-                )
-            })
+        }
+        drop(w);
+        // Create each directory's seed file with the directory's spread seed so
+        // cold `INODE_FILE` region growth (`NeedExcl`) completes before the
+        // steady-state concurrency ratio timer starts.
+        for &dir in &dirs {
+            let mut op = OpCtx::with_seed(dir);
+            let new_ino = NewInode {
+                mode: mode::S_IFREG | 0o644,
+                ..NewInode::default()
+            };
+            let sf = drive_concurrent_or_excl(
+                &fs,
+                &disks,
+                &mut op,
+                |f, op| f.create_concurrent(op, dir, b"seed", new_ino, ts(11)),
+                |f| f.create(dir, b"seed", new_ino, ts(11)),
+            )
             .unwrap();
+            let mut w = fs.write().unwrap();
             let _ = drive_excl(&mut w, &disks, |f| f.map(sf.ino, 0, true)).unwrap();
             seed_files.push(sf.ino);
         }
+        let mut w = fs.write().unwrap();
         drive_excl(&mut w, &disks, |f| f.sync()).unwrap();
     }
 
@@ -973,7 +1110,11 @@ fn concurrent_16_threads_section8_invariants_and_shared_lock_ratio() {
             let mut op = OpCtx::with_seed(dir);
             for k in 0..24u32 {
                 let fname = format!("f_{tid}_{k}");
-                let attr = drive_concurrent_timed(
+                let new_ino = NewInode {
+                    mode: mode::S_IFREG | 0o644,
+                    ..NewInode::default()
+                };
+                let attr = drive_concurrent_or_excl_timed(
                     &fs,
                     &disks,
                     &mut op,
@@ -984,13 +1125,11 @@ fn concurrent_16_threads_section8_invariants_and_shared_lock_ratio() {
                             op,
                             dir,
                             fname.as_bytes(),
-                            NewInode {
-                                mode: mode::S_IFREG | 0o644,
-                                ..NewInode::default()
-                            },
+                            new_ino,
                             ts(100 + i64::from(k)),
                         )
                     },
+                    |f| f.create(dir, fname.as_bytes(), new_ino, ts(100 + i64::from(k))),
                 )
                 .unwrap();
 
@@ -1355,18 +1494,25 @@ fn concurrent_creates_across_regions_do_not_livelock_need_alloc() {
                 let name = format!("f_{tid}_{k}");
                 let mut need_alloc_retries = 0u32;
                 loop {
-                    let r = drive_concurrent(&fs, &disks, &mut op, |f, op| {
-                        f.create_concurrent(
-                            op,
-                            dir,
-                            name.as_bytes(),
-                            NewInode {
-                                mode: mode::S_IFREG | 0o644,
-                                ..NewInode::default()
-                            },
-                            ts(100 + i64::from(k)),
-                        )
-                    });
+                    let new_ino = NewInode {
+                        mode: mode::S_IFREG | 0o644,
+                        ..NewInode::default()
+                    };
+                    let r = drive_concurrent_or_excl(
+                        &fs,
+                        &disks,
+                        &mut op,
+                        |f, op| {
+                            f.create_concurrent(
+                                op,
+                                dir,
+                                name.as_bytes(),
+                                new_ino,
+                                ts(100 + i64::from(k)),
+                            )
+                        },
+                        |f| f.create(dir, name.as_bytes(), new_ino, ts(100 + i64::from(k))),
+                    );
                     match r {
                         Ok(_) => break,
                         Err(FsError::NeedAlloc) => {
@@ -1400,6 +1546,214 @@ fn concurrent_creates_across_regions_do_not_livelock_need_alloc() {
         alloc_syncs.load(Ordering::Relaxed) < 64,
         "excessive NeedAlloc syncs: {}",
         alloc_syncs.load(Ordering::Relaxed)
+    );
+    sync_and_fsck(&fs, &disks);
+}
+
+/// Regression: `commit_build` sets `self.folding = true` to run `fold_quota()`,
+/// which previously leaked into `Locks.folding` and stayed `true` for subsequent
+/// concurrent `&Fs` transactions, causing `TESS_RUN_C` to bypass `revoking`
+/// on `AllocRegion` during a revoke's unlock window.
+#[test]
+fn fold_quota_commit_does_not_leak_folding_to_concurrent_revoking_check() {
+    let (fs, disks) = format_and_mount(2, 64);
+
+    // Enable token locking and create a file so `qpending` is populated.
+    let file_ino = {
+        let mut w = fs.write().unwrap();
+        w.set_locking(true);
+        let grant_needed = |f: &mut Fs<StdLock>| {
+            while let Some((k, m)) = f.want_tok() {
+                f.tok_changed(k, m).unwrap();
+            }
+        };
+        let a = loop {
+            match drive_excl(&mut w, &disks, |f| {
+                f.create(
+                    ROOT,
+                    b"f",
+                    NewInode {
+                        mode: mode::S_IFREG | 0o644,
+                        ..NewInode::default()
+                    },
+                    ts(10),
+                )
+            }) {
+                Ok(a) => break a,
+                Err(FsError::NeedTok) => grant_needed(&mut w),
+                Err(e) => panic!("create failed: {e:?}"),
+            }
+        };
+        // First map a block so an AllocRegion token is held in XW and qpending
+        // has usage deltas to fold.
+        loop {
+            match drive_excl(&mut w, &disks, |f| f.map_whole_range_copies(a.ino, 0, 1)) {
+                Ok(_) => break,
+                Err(FsError::NeedTok) => grant_needed(&mut w),
+                Err(e) => panic!("map failed: {e:?}"),
+            }
+        }
+        // Sync runs `commit_build` -> `fold_quota()` under `self.folding = true`.
+        loop {
+            match sync_excl(&mut w, &disks) {
+                Ok(()) => break,
+                Err(FsError::NeedTok) => grant_needed(&mut w),
+                Err(e) => panic!("sync failed: {e:?}"),
+            }
+        }
+        // Mark every AllocRegion in pool 0 revoking (simulating a revoke's
+        // `ReportAlloc` unlock window right after commit+checkpoint).
+        for r in 0..64u32 {
+            let k = TokenKey::AllocRegion { pool: 0, region: r };
+            if w.is_tok_held(&k) {
+                w.tok_revoking(k);
+            }
+        }
+        a.ino
+    };
+
+    // A concurrent `&Fs` allocation must immediately stop on `NeedTok` for the
+    // revoking `AllocRegion` instead of bypassing `revoking` and dirtying it.
+    let mut op = OpCtx::with_seed(1);
+    let r = drive_concurrent(&fs, &disks, &mut op, |f, op| {
+        f.map_whole_range_copies_concurrent(op, file_ino, 1, 1, false)
+    });
+    assert_eq!(r.err(), Some(FsError::NeedTok));
+    assert!(
+        matches!(op.want_tok, Some((TokenKey::AllocRegion { .. }, _))),
+        "concurrent op bypassed revoking AllocRegion: want_tok={:?}",
+        op.want_tok
+    );
+
+    // Clear revoking and verify fsck is clean.
+    {
+        let mut w = fs.write().unwrap();
+        for r in 0..64u32 {
+            let k = TokenKey::AllocRegion { pool: 0, region: r };
+            if w.is_tok_revoking(&k) {
+                w.tok_end_revoke(k, Mode::Ro).unwrap();
+            }
+        }
+        w.set_locking(false);
+    }
+    sync_and_fsck(&fs, &disks);
+}
+
+/// Regression: `tok_end_revoke` must reject an `XW -> RO` downgrade while any
+/// unit covered by `key` is still dirty or pinned, and must keep `key` in
+/// `revoking` on failure so concurrent operations cannot re-dirty it during
+/// revoke retry.
+#[test]
+fn tok_end_revoke_xw_to_ro_rejects_dirty_and_keeps_revoking() {
+    let (fs, disks) = format_and_mount(2, 64);
+
+    let mut w = fs.write().unwrap();
+    w.set_locking(true);
+    let grant_needed = |f: &mut Fs<StdLock>| {
+        while let Some((k, m)) = f.want_tok() {
+            f.tok_changed(k, m).unwrap();
+        }
+    };
+    let a = loop {
+        match drive_excl(&mut w, &disks, |f| {
+            f.create(
+                ROOT,
+                b"dirty_file",
+                NewInode {
+                    mode: mode::S_IFREG | 0o644,
+                    ..NewInode::default()
+                },
+                ts(10),
+            )
+        }) {
+            Ok(a) => break a,
+            Err(FsError::NeedTok) => grant_needed(&mut w),
+            Err(e) => panic!("create failed: {e:?}"),
+        }
+    };
+    loop {
+        match drive_excl(&mut w, &disks, |f| f.map_whole_range_copies(a.ino, 0, 1)) {
+            Ok(_) => break,
+            Err(FsError::NeedTok) => grant_needed(&mut w),
+            Err(e) => panic!("map failed: {e:?}"),
+        }
+    }
+
+    let dirty_alloc = (0..64u32)
+        .map(|r| TokenKey::AllocRegion { pool: 0, region: r })
+        .find(|k| w.is_tok_held(k) && w.revoke_needs_commit(k))
+        .expect("must have at least one dirty AllocRegion");
+
+    w.tok_revoking(dirty_alloc);
+    assert_eq!(w.tok_end_revoke(dirty_alloc, Mode::Ro), Err(FsError::Inval));
+    assert!(
+        w.is_tok_revoking(&dirty_alloc),
+        "failed XW -> RO tok_end_revoke must preserve revoking state"
+    );
+    assert_eq!(w.tok_end_revoke(dirty_alloc, Mode::Nl), Err(FsError::Inval));
+    assert!(
+        w.is_tok_revoking(&dirty_alloc),
+        "failed XW -> NL tok_end_revoke must preserve revoking state"
+    );
+
+    // Commit and checkpoint; now XW -> RO succeeds and clears `revoking`.
+    loop {
+        match sync_excl(&mut w, &disks) {
+            Ok(()) => break,
+            Err(FsError::NeedTok) => grant_needed(&mut w),
+            Err(e) => panic!("sync failed: {e:?}"),
+        }
+    }
+    drive_excl(&mut w, &disks, |f| f.checkpoint()).unwrap();
+    w.tok_end_revoke(dirty_alloc, Mode::Ro).unwrap();
+    assert!(!w.is_tok_revoking(&dirty_alloc));
+    w.tok_revoking(dirty_alloc);
+    w.tok_end_revoke(dirty_alloc, Mode::Nl).unwrap();
+    assert!(!w.is_tok_revoking(&dirty_alloc));
+    w.set_locking(false);
+    drop(w);
+    sync_and_fsck(&fs, &disks);
+}
+
+/// Regression: when `create_concurrent` needs to grow `INODE_FILE` (allocating
+/// and zeroing new inode-file blocks), `run_concurrent_dyn` must return
+/// `FsError::NeedExcl` instead of publishing the un-zeroed block pointer before
+/// `IoReq::Zero` runs.
+#[test]
+fn grow_inode_file_in_concurrent_create_upgrades_to_need_excl() {
+    let (fs, disks) = format_and_mount(2, 64);
+    let mut op = OpCtx::with_seed(1);
+    let mut saw_need_excl = false;
+
+    for j in 0..200u32 {
+        let name = format!("g_{j}");
+        let new_ino = NewInode {
+            mode: mode::S_IFREG | 0o644,
+            ..NewInode::default()
+        };
+        let r = drive_concurrent(&fs, &disks, &mut op, |f, op| {
+            f.create_concurrent(op, ROOT, name.as_bytes(), new_ino, ts(10 + i64::from(j)))
+        });
+        match r {
+            Ok(_) => {}
+            Err(FsError::NeedExcl) => {
+                saw_need_excl = true;
+                assert!(
+                    op.pop_io().is_none(),
+                    "NeedExcl abort must not leave un-drained zero/write I/O"
+                );
+                let mut w = fs.write().unwrap();
+                drive_excl(&mut w, &disks, |f| {
+                    f.create(ROOT, name.as_bytes(), new_ino, ts(10 + i64::from(j)))
+                })
+                .unwrap();
+            }
+            Err(e) => panic!("unexpected create error at {j}: {e:?}"),
+        }
+    }
+    assert!(
+        saw_need_excl,
+        "creating 200 files must cross an INODE_FILE block boundary and trigger NeedExcl"
     );
     sync_and_fsck(&fs, &disks);
 }

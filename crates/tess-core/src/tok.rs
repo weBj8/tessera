@@ -1850,7 +1850,12 @@ impl LocalTokBucket {
             self.forget_given_up(&key);
         }
         let e = self.toks.entry(key).or_insert_with(Held::new);
-        if seq >= e.seq {
+        let apply = if key.is_range() {
+            seq >= e.seq
+        } else {
+            seq > e.seq || (seq == e.seq && !covers(e.mode, mode))
+        };
+        if apply {
             let was = e.mode != Mode::Nl;
             if key.is_range() {
                 added = new_span(&e.segs, range);
