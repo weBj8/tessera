@@ -569,17 +569,18 @@ static void dir_hydrate_dedup(struct tess_sb *s,
 static int dir_dedup_check(struct tess_sb *s, const struct tess_dirop *op,
 			   u8 scan_all, struct tess_dirop_dedup *hit)
 {
-	int found = 0;
+	u8 found = 0;
+	int err;
 
 	if (!dir_is_mutating(op->op) || !op->req_seq || !op->req_node)
 		return 0;
 	if (tess_meta_begin(s, TESS_MODE_RO))
 		return 0;
-	found = TESS_RUN(s, tess_fs_dirop_lookup(s->fs, op->req_node,
-						 op->req_inc, op->req_seq,
-						 scan_all, hit));
+	err = TESS_RUN(s, tess_fs_dirop_lookup(s->fs, op->req_node,
+					       op->req_inc, op->req_seq,
+					       scan_all, &found, hit));
 	tess_meta_end(s);
-	return found == 1 ? 1 : 0;
+	return !err && found ? 1 : 0;
 }
 
 /*
@@ -701,7 +702,7 @@ int tess_dir_ship(struct tess_sb *s, u32 node, struct tess_dirop *op,
 		tess_node_local_id(tm.node, &op->req_node, &op->req_inc);
 		tess_ctl_unlock();
 		if (op->req_node)
-			op->req_seq = (u64)atomic64_inc_return(&s->dir_req_seq);
+			op->req_seq = (u64)atomic64_inc_return(&tm.dir_req_seq);
 	}
 	for (i = 0; node && i < TESS_DIR_TRIES; i++) {
 		if (i > 0)
@@ -1327,10 +1328,10 @@ static void serve(struct tess_sb *s, u32 from, const struct tess_dirop *op,
 		idle = m && time_after(jiffies, m->local + TESS_DIR_BUSY) &&
 		       !others_busy(m, from);
 	mutex_unlock(&s->dirs->lock);
-	{
+	if (op->req_retry) {
 		struct tess_dirop_dedup hit;
 
-		if (dir_dedup_check(s, op, op->req_retry, &hit)) {
+		if (dir_dedup_check(s, op, 1, &hit)) {
 			dir_hydrate_dedup(s, &hit, r);
 			if (idle) {
 				r->flags |= TESS_DIRR_IDLE;

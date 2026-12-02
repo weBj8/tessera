@@ -1154,6 +1154,12 @@ static int __init tessera_init(void)
 	tess_tcp_init();
 	tm.fg_last_jiffies = jiffies - HZ;
 	get_random_bytes(boot_id, sizeof(boot_id));
+	{
+		u32 seq_hi = 0;
+
+		get_random_bytes(&seq_hi, sizeof(seq_hi));
+		atomic64_set(&tm.dir_req_seq, (u64)(seq_hi | 1U) << 32);
+	}
 	tm.node = tess_node_new(boot_id);
 	if (!tm.node)
 		return -ENOMEM;

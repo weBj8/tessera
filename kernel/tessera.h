@@ -175,6 +175,11 @@ struct tess_module {
 	atomic_t prep_gen;
 	/* Jiffies of the last foreground VFS operation on this node (§18.2). */
 	unsigned long fg_last_jiffies;
+	/* Monotonic sequence counter for forwarded mutating DirOp retries
+	 * (§9.8); module-wide and seeded with a random upper half at load so
+	 * remounts and module reloads never collide with persisted DirDedup
+	 * entries under the same node membership incarnation. */
+	atomic64_t dir_req_seq;
 };
 
 /* Report NSD `nsd_id` failing (a device error on it). */
@@ -467,8 +472,6 @@ struct tess_sb {
 	/* Cluster dirty-data budget exhaustion cooldown (§10.6). */
 	bool dirty_exhausted;
 	unsigned long dirty_sync_at;
-	/* Monotonic sequence counter for forwarded mutating DirOp retries (§9.8). */
-	atomic64_t dir_req_seq;
 	/* Mount-wide structural barrier (§11.2): normal ops take read (per-CPU
 	 * fast path), structural barrier ops (add-disk, remount, withdraw,
 	 * expel, shutdown) take write. */

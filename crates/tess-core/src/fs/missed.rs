@@ -669,12 +669,10 @@ impl<L: crate::sync::LockBackend> Fs<L> {
         } else {
             alloc::vec![my_slot]
         };
-        let locking = self.locks.is_enabled();
-        self.locks.set_enabled(false);
+        let mut foreign_locs = Vec::new();
         let res = self.run(|c| {
             let bs = c.geo.block_size() as u64;
             let mut found = None;
-            let mut foreign_locs = Vec::new();
             for s in slots {
                 let jino = sysino::JOURNAL_BASE + u64::from(s);
                 let d = match c.inode(jino) {
@@ -693,6 +691,22 @@ impl<L: crate::sync::LockBackend> Fs<L> {
                 if d.size < (lb + 1) * bs {
                     continue;
                 }
+                if s != my_slot && d.levels > 0 {
+                    let per = tess_format::inode::ptrs_per_ind(c.geo.block_size());
+                    let tail = tess_format::inode::tail_ptr_count(c.geo.inode_size, d.xattr_len);
+                    if let Some((path, _)) = tess_format::inode::ptr_path(lb, d.levels, tail, per)
+                        && let Some(&top) = path.first()
+                        && let Ok(rec) = c.rec(jino)
+                        && let Ok(ptr) = tess_format::inode::tail_ptr(rec, d.xattr_len, top)
+                        && !ptr.is_hole()
+                    {
+                        for (_, a) in ptr.replicas() {
+                            if let Ok(loc) = c.loc(*a) {
+                                foreign_locs.push(loc);
+                            }
+                        }
+                    }
+                }
                 let Some(m) = c.bmap(jino, lb, Create::No)? else {
                     continue;
                 };
@@ -705,24 +719,26 @@ impl<L: crate::sync::LockBackend> Fs<L> {
                     }
                     Ok(())
                 })?;
-                if s != my_slot
-                    && let Ok(loc) = c.loc(m.ptr.addr[0])
-                {
-                    foreign_locs.push(loc);
+                if s != my_slot {
+                    for (_, a) in m.ptr.replicas() {
+                        if let Ok(loc) = c.loc(*a) {
+                            foreign_locs.push(loc);
+                        }
+                    }
                 }
                 if hit.is_some() {
                     found = hit;
                     break;
                 }
             }
-            Ok((found, foreign_locs))
+            Ok(found)
         });
-        self.locks.set_enabled(locking);
-        let (found, foreign_locs) = res?;
-        for loc in foreign_locs {
-            self.cache.forget(loc);
+        if !matches!(res, Err(FsError::Need | FsError::NeedTok)) {
+            for loc in foreign_locs {
+                self.cache.forget(loc);
+            }
         }
-        Ok(found)
+        res
     }
 }
 

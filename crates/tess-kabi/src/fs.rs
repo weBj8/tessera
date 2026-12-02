@@ -3489,11 +3489,11 @@ pub unsafe extern "C" fn tess_fs_dirop_record(
 
 /// Look up `(req_node, req_inc, req_seq)` in this slot's (and, when
 /// `scan_all != 0`, every slot's) durable `DirOp` idempotency ring (§9.8).
-/// Returns `1` and fills `out` on hit, `0` on miss, or `< 0` (`TESS_NEED` /
-/// error).
+/// Writes `*found = 1` and fills `out` on hit, or `*found = 0` on miss;
+/// returns `0`, `TESS_NEED_*`, or a negated errno.
 ///
 /// # Safety
-/// `f` must be live with exclusive `meta_rwsem`; `out` writable.
+/// `f` must be live with exclusive `meta_rwsem`; `found` and `out` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_dirop_lookup(
     f: *mut tess_fs,
@@ -3501,38 +3501,42 @@ pub unsafe extern "C" fn tess_fs_dirop_lookup(
     req_inc: u32,
     req_seq: u64,
     scan_all: u8,
+    found: *mut u8,
     out: *mut tess_dirop_dedup,
 ) -> i32 {
     // SAFETY: caller contract.
     let Some(f) = (unsafe { fs(f) }) else {
         return TESS_EINVAL;
     };
-    if out.is_null() {
+    if found.is_null() || out.is_null() {
         return TESS_EINVAL;
     }
-    match f
-        .fs()
-        .and_then(|x| x.dirop_lookup(req_node, req_inc, req_seq, scan_all != 0))
-    {
-        Ok(Some(e)) => {
-            // SAFETY: caller contract.
-            unsafe {
-                out.write(tess_dirop_dedup {
-                    req_node: e.req_node,
-                    req_inc: e.req_inc,
-                    req_seq: e.req_seq,
-                    dir: e.dir,
-                    err: e.err,
-                    flags: e.flags,
-                    ino: e.ino,
-                    other_ino: e.other_ino,
-                });
+    result(
+        f.fs()
+            .and_then(|x| x.dirop_lookup(req_node, req_inc, req_seq, scan_all != 0)),
+        |hit| match hit {
+            Some(e) => {
+                // SAFETY: caller contract.
+                unsafe {
+                    out.write(tess_dirop_dedup {
+                        req_node: e.req_node,
+                        req_inc: e.req_inc,
+                        req_seq: e.req_seq,
+                        dir: e.dir,
+                        err: e.err,
+                        flags: e.flags,
+                        ino: e.ino,
+                        other_ino: e.other_ino,
+                    });
+                    found.write(1);
+                }
             }
-            1
-        }
-        Ok(None) => 0,
-        Err(e) => errno(e),
-    }
+            None => {
+                // SAFETY: caller contract.
+                unsafe { found.write(0) };
+            }
+        },
+    )
 }
 
 /// Abort a relocation batch whose copy failed before [`tess_fs_move_switch`]:
@@ -10919,6 +10923,169 @@ mod ffi_aliasing_tests {
             t.join().unwrap();
         }
         // SAFETY: all reader threads joined.
+        unsafe { tess_fs_free(handle) };
+    }
+
+    /// `tess_fs_dirop_lookup` must return `0` (never `TESS_NEED_IO = 1`) on
+    /// both hit (`*found == 1`) and miss (`*found == 0`), so `TESS_RUN` in
+    /// the kernel never confuses a hit with a `TESS_NEED_IO` retry (§9.8).
+    #[test]
+    fn dirop_lookup_ffi_return_does_not_collide_with_need_io() {
+        use crate::sync::KernelLock;
+        use tess_core::fs::{Fs, IoReq, MountDisk};
+        use tess_format::label::NsdLabel;
+        use tess_format::systab::DirDedupEntry;
+
+        const MB: usize = 1024 * 1024;
+        let mut disk = alloc::vec![0u8; 64 * MB];
+        let mut fs_id = [0u8; 16];
+        fs_id[0] = 0x77;
+        let nsd_id = [1u8; 16];
+        let label =
+            NsdLabel::new(nsd_id, [2u8; 16], disk.len() as u64, 4096, 1_000_000_000).unwrap();
+        let md = MountDisk {
+            index: 1,
+            nsd_id,
+            data_start: label.data_start,
+        };
+        let mut params = MkfsParams::new(fs_id, b"fs_dedup", [3u8; 16], 2, 1_000_000_000);
+        params.journal_bytes = 4 * MB as u64;
+        params.repl_meta = 1;
+        params.max_repl_meta = 1;
+        params.repl_data = 1;
+        params.max_repl_data = 1;
+        let ios = mkfs(&params, &[CoreMkfsDisk::new(label, 1)]).unwrap();
+        for io in ios {
+            if let IoReq::Write { loc, data, .. } = io {
+                let s = loc.off as usize;
+                disk.get_mut(s..s + data.len())
+                    .unwrap()
+                    .copy_from_slice(&data);
+            } else if let IoReq::Zero { loc, len, .. } = io {
+                let s = loc.off as usize;
+                disk.get_mut(s..s + len as usize).unwrap().fill(0);
+            }
+        }
+        let mut core_fs = Fs::<KernelLock>::new_with_lock(fs_id, 0, 0, 1, alloc::vec![md], 4 * MB);
+        let pump = |f: &mut Fs<KernelLock>, d: &mut [u8]| {
+            while let Some(io) = f.pop_io() {
+                match io {
+                    IoReq::Read { loc, len, .. } => {
+                        let s = loc.off as usize;
+                        f.fill(loc, d.get(s..s + len as usize).unwrap().to_vec());
+                    }
+                    IoReq::Write { loc, data, .. } => {
+                        let s = loc.off as usize;
+                        d.get_mut(s..s + data.len()).unwrap().copy_from_slice(&data);
+                    }
+                    IoReq::Zero { loc, len, .. } => {
+                        let s = loc.off as usize;
+                        d.get_mut(s..s + len as usize).unwrap().fill(0);
+                    }
+                    IoReq::Copy { from, to, len, .. } => {
+                        let buf = d
+                            .get(from.off as usize..from.off as usize + len as usize)
+                            .unwrap()
+                            .to_vec();
+                        d.get_mut(to.off as usize..to.off as usize + buf.len())
+                            .unwrap()
+                            .copy_from_slice(&buf);
+                    }
+                    IoReq::Flush { .. } | IoReq::FlushData | IoReq::FlushFiles => {}
+                }
+            }
+        };
+        while matches!(
+            core_fs.mount(tess_format::inode::Ts { sec: 2, nsec: 0 }),
+            Err(tess_core::fs::FsError::Need)
+        ) {
+            pump(&mut core_fs, &mut disk);
+        }
+        pump(&mut core_fs, &mut disk);
+
+        let ent = DirDedupEntry {
+            req_node: 2,
+            req_inc: 3,
+            req_seq: 99,
+            dir: 1,
+            err: 0,
+            flags: 1,
+            ino: 1234,
+            other_ino: 0,
+        };
+        while matches!(core_fs.dirop_record(ent), Err(tess_core::fs::FsError::Need)) {
+            pump(&mut core_fs, &mut disk);
+        }
+        pump(&mut core_fs, &mut disk);
+
+        let prep = MountPrepare {
+            fs_id,
+            fs_name: Bytes(b"fs_dedup"[..].to_vec()),
+            local: 1,
+            node_pos: 0,
+            n_nodes: 1,
+            slot: 0,
+            token_server: 1,
+            token_managers: alloc::vec![1],
+            disks: Vec::new(),
+            slot_nodes: alloc::vec![1],
+            policy: Bytes::default(),
+            data_copies: 1,
+            meta_copies: 1,
+            read_first: true,
+            write_cache: 0,
+            dir_ship: true,
+            attr_probe: true,
+            file_ship: false,
+            tiering: false,
+            fileset_links: false,
+            subblocks: false,
+            dir_inline: false,
+            logical_log: false,
+            level15: true,
+            file_heat_period_mins: 0,
+            file_heat_loss_pct: 10,
+        };
+        let handle = Box::into_raw(Box::new(tess_fs {
+            fs: Some(core_fs),
+            cache_bytes: 4 * MB,
+            prep,
+            data_start: Vec::new(),
+            data_end: Vec::new(),
+            mkfs: None,
+            tok: new_tok_ptr(),
+            plocks: tess_core::plock::PlockTable::new(),
+            lock_ctx: core::ptr::null(),
+            held: Vec::new(),
+            recovery: false,
+            locking: false,
+            defer_commit: false,
+            errors_shutdown: false,
+            report: None,
+            reply: Vec::new(),
+            add: None,
+            recover_files: alloc::collections::BTreeSet::new(),
+        }));
+        let mut found = 99u8;
+        let mut out = core::mem::MaybeUninit::<tess_dirop_dedup>::zeroed();
+        // SAFETY: `handle` is live; `found` and `out` are valid pointers.
+        let rc = unsafe { tess_fs_dirop_lookup(handle, 2, 3, 99, 0, &mut found, out.as_mut_ptr()) };
+        assert_eq!(rc, 0, "hit must return 0 (never TESS_NEED_IO)");
+        assert_ne!(rc, TESS_NEED_IO);
+        assert_eq!(found, 1);
+        // SAFETY: initialized on hit.
+        let got = unsafe { out.assume_init_ref() };
+        assert_eq!(got.ino, 1234);
+
+        let mut found_miss = 99u8;
+        // SAFETY: `handle` is live; `found_miss` and `out` are valid pointers.
+        let rc_miss = unsafe {
+            tess_fs_dirop_lookup(handle, 2, 3, 100, 0, &mut found_miss, out.as_mut_ptr())
+        };
+        assert_eq!(rc_miss, 0);
+        assert_eq!(found_miss, 0);
+
+        // SAFETY: test cleanup.
         unsafe { tess_fs_free(handle) };
     }
 }

@@ -3488,3 +3488,62 @@ fn reclaim_pool_multi_block_straddling_hard_mark_no_livelock() {
         "expected pool 0 to hit metadata reserve NoSpace"
     );
 }
+
+/// Cross-slot `dirop_lookup(..., true)` must read `JNLTAB` and journal inodes
+/// under their proper RO tokens so subsequent clean unmounts by other nodes
+/// invalidate cached `JNLTAB` instead of overwriting a cleanly-unmounted peer
+/// slot back to `Dirty` (§9.8).
+#[test]
+fn dirop_lookup_preserves_jnltab_coherence_across_unmounts() {
+    use tess_core::fs::DirDedupTag;
+    use tess_proto::msg::dir_reply_flags;
+
+    let mut c = Cluster::build_on(3, 3, 3, 2, None);
+
+    // Node 0 executes a forwarded create with an atomic DirDedup entry and commits.
+    c.nodes[0]
+        .as_mut()
+        .unwrap()
+        .set_pending_dedup(Some(DirDedupTag {
+            req_node: 2,
+            req_inc: 7,
+            req_seq: 42,
+            flags: dir_reply_flags::CREATED,
+        }));
+    let f = c
+        .create(0, ROOT, "dedup_file", mode::S_IFREG | 0o644)
+        .unwrap();
+    c.op(0, |x| x.sync()).unwrap();
+
+    // Node 1 performs a full cross-slot dedup scan (reading slot 0's JNLTAB
+    // entry, journal inode, and DirDedup block).
+    let hit = c
+        .op(1, |x| x.dirop_lookup(2, 7, 42, true))
+        .unwrap()
+        .expect("cross-slot dirop_lookup must find committed DirDedup entry");
+    assert_eq!(hit.ino, f);
+    assert_eq!(hit.flags, dir_reply_flags::CREATED);
+
+    // Node 0 unmounts cleanly first (marking slot 0 Clean), then nodes 1 and 2
+    // unmount cleanly. Node 1 must not write back a stale JNLTAB with slot 0 Dirty.
+    for i in 0..3 {
+        c.op(i, |x| x.unmount(now())).unwrap();
+        for h in c.toks.values_mut() {
+            h.remove(&i);
+        }
+        c.nodes[i] = None;
+    }
+    c.toks.clear();
+
+    // Remount slot 1 (as offline fsck from tessera-2 does) and verify no other
+    // slot was overwritten back to Dirty.
+    c.mount(1);
+    let dirty = c.op(1, |x| x.dirty_slots()).unwrap();
+    assert!(
+        dirty.is_empty(),
+        "cleanly unmounted slots must not be overwritten back to Dirty: {dirty:?}"
+    );
+    let rep = c.op(1, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
+    c.op(1, |x| x.unmount(now())).unwrap();
+}

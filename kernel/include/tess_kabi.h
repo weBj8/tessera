@@ -2800,17 +2800,18 @@ int32_t tess_fs_dirop_record(struct tess_fs *f, const struct tess_dirop_dedup *e
 /**
  * Look up `(req_node, req_inc, req_seq)` in this slot's (and, when
  * `scan_all != 0`, every slot's) durable `DirOp` idempotency ring (§9.8).
- * Returns `1` and fills `out` on hit, `0` on miss, or `< 0` (`TESS_NEED` /
- * error).
+ * Writes `*found = 1` and fills `out` on hit, or `*found = 0` on miss;
+ * returns `0`, `TESS_NEED_*`, or a negated errno.
  *
  * # Safety
- * `f` must be live with exclusive `meta_rwsem`; `out` writable.
+ * `f` must be live with exclusive `meta_rwsem`; `found` and `out` writable.
  */
 int32_t tess_fs_dirop_lookup(struct tess_fs *f,
                              uint32_t req_node,
                              uint32_t req_inc,
                              uint64_t req_seq,
                              uint8_t scan_all,
+                             uint8_t *found,
                              struct tess_dirop_dedup *out);
 
 /**
