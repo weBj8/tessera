@@ -3793,6 +3793,7 @@ impl<L: LockBackend> Fs<L> {
     pub fn set_meta_copies(&mut self, n: u8) {
         self.meta_copies = n;
         self.apply_default_copies();
+        self.miss.repair_region = None;
     }
 
     fn apply_default_copies(&mut self) {
@@ -4709,24 +4710,29 @@ impl<L: LockBackend> Fs<L> {
     ) -> Result<((u64, Option<u64>), bool), FsError> {
         let per = u64::from(tess_format::inomap::INOS_PER_REGION);
         let n_regions = self.geo.as_ref().ok_or(FsError::Stale)?.n_ino_regions;
-        let mut copies = 0;
-        let mut mutated = false;
-        // Resumed where an earlier try of this step stopped: each inode
-        // commits on its own, and a token taken away from a later one
-        // (Need) ends the call; starting again at `from` redid every inode
-        // before it, forever while another node kept writing.
-        let mut cur = match self.miss.repair_resume {
-            Some((f, c)) if f == from && c > from => c,
-            _ => from.max(1),
+        // Resumed where an earlier retryable interruption of this exact step
+        // stopped: each inode commits on its own, and a token taken away from
+        // a later one (Need/NeedTok) ends the call; starting again at `from`
+        // redid every inode before it, forever while another node kept writing.
+        // Cleared on every normal return so a subsequent pass or job on the
+        // same chunk boundary never skips an inode.
+        let (mut cur, done_start, mut copies, mut mutated) = match self.miss.repair_resume {
+            Some(r) if r.fix == fix && r.from == from && r.to == to && r.cur > from => {
+                (r.cur, r.done, r.copies, r.mutated)
+            }
+            _ => {
+                self.miss.repair_resume = None;
+                (from.max(1), 0, 0, false)
+            }
         };
         let has_snaps = !self.geo.as_ref().ok_or(FsError::Stale)?.snaps.is_empty();
         let include_snaps = has_snaps && matches!(fix, super::bmap::MetaFix::MoveOff(_));
-        for done in 0..=max {
+        for done in done_start..=max {
             // The next inode to repair (including snapshot-only inodes when
             // emptying a disk while snapshots exist, §18.3).
             let live_next = match scope {
                 Some(s) => s.range(cur..to).next().copied(),
-                None => self.repair_next_allocated(cur, to, per, n_regions)?,
+                None => self.repair_next_allocated(fix, cur, to, per, n_regions)?,
             };
             let next = if include_snaps {
                 let cap = live_next.unwrap_or(to);
@@ -4745,9 +4751,13 @@ impl<L: LockBackend> Fs<L> {
                 live_next
             };
             let Some(ino) = next else {
+                self.miss.repair_resume = None;
+                self.miss.repair_cursor = None;
+                self.miss.repair_region = None;
                 return Ok(((copies, None), mutated));
             };
             if done == max {
+                self.miss.repair_resume = None;
                 return Ok(((copies, Some(ino)), mutated));
             }
             // A window of at most REPAIR_WINDOW of its metadata blocks:
@@ -4756,8 +4766,11 @@ impl<L: LockBackend> Fs<L> {
             // it past the revoke deadline, wi15). Where it stopped is
             // kept for the next step, which starts at this inode again.
             let start = match self.miss.repair_cursor {
-                Some((i, b)) if i == ino => b,
-                _ => 0,
+                Some(c) if c.fix == fix && c.to == to && c.ino == ino => c.next_block,
+                _ => {
+                    self.miss.repair_cursor = None;
+                    0
+                }
             };
             // Its blocks' copies are read from disk: this node commits
             // first if it has a unit of the inode dirty or pinned
@@ -4822,17 +4835,33 @@ impl<L: LockBackend> Fs<L> {
             self.miss.repair_widest = self.miss.repair_widest.max(used);
             match next {
                 Some(b) => {
-                    self.miss.repair_cursor = Some((ino, b));
+                    self.miss.repair_cursor = Some(super::missed::RepairCursor {
+                        fix,
+                        to,
+                        ino,
+                        next_block: b,
+                    });
                     self.miss.repair_resume = None;
                     return Ok(((copies, Some(ino)), mutated));
                 }
                 None => {
                     self.miss.repair_cursor = None;
                     cur = ino + 1;
-                    self.miss.repair_resume = Some((from, cur));
+                    self.miss.repair_resume = Some(super::missed::RepairResume {
+                        fix,
+                        from,
+                        to,
+                        cur,
+                        done: done + 1,
+                        copies,
+                        mutated,
+                    });
                 }
             }
         }
+        self.miss.repair_resume = None;
+        self.miss.repair_cursor = None;
+        self.miss.repair_region = None;
         Ok(((copies, None), mutated))
     }
 
@@ -4906,6 +4935,7 @@ impl<L: LockBackend> Fs<L> {
     /// repair; one freed since is stale when visited and skipped.
     fn repair_next_allocated(
         &mut self,
+        fix: super::bmap::MetaFix,
         cur: u64,
         to: u64,
         per: u64,
@@ -4913,17 +4943,25 @@ impl<L: LockBackend> Fs<L> {
     ) -> Result<Option<u64>, FsError> {
         let mut r = u32::try_from(cur / per).unwrap_or(u32::MAX);
         while r < n_regions {
-            if !matches!(&self.miss.repair_region, Some((cr, _)) if *cr == r) {
+            if !matches!(
+                &self.miss.repair_region,
+                Some(rr) if rr.fix == fix && rr.to == to && rr.region == r
+            ) {
                 let inos = self.run(|c| {
                     Ok(c.ino_states(r)?
                         .into_iter()
                         .map(|(i, _)| i)
                         .collect::<Vec<u64>>())
                 })?;
-                self.miss.repair_region = Some((r, inos));
+                self.miss.repair_region = Some(super::missed::RepairRegion {
+                    fix,
+                    to,
+                    region: r,
+                    inos,
+                });
             }
-            if let Some((_, inos)) = &self.miss.repair_region
-                && let Some(&ino) = inos.iter().find(|&&i| i >= cur)
+            if let Some(rr) = &self.miss.repair_region
+                && let Some(&ino) = rr.inos.iter().find(|&&i| i >= cur)
             {
                 return Ok((ino < to).then_some(ino));
             }
@@ -5000,9 +5038,9 @@ impl<L: LockBackend> Fs<L> {
         // non-root INODE_FILE blocks hold InodeObj{1} + their block's InodeRec
         // units, and only fixed system files + INODE_FILE block 0 take barrier XW.
         let per_inode = true;
-        if let Some((pf, done, mutated)) = self.miss.repair_pending_ret {
-            if pf == from {
-                return self.meta_pass_finish(fix, from, per_inode, done, mutated);
+        if let Some(p) = self.miss.repair_pending_ret {
+            if p.fix == fix && p.from == from && p.to == to {
+                return self.meta_pass_finish(fix, from, per_inode, p.ret, p.mutated);
             }
             self.miss.repair_pending_ret = None;
         }
@@ -5036,7 +5074,20 @@ impl<L: LockBackend> Fs<L> {
         let use_repair_pass = per_inode
             && (self.locks.is_enabled() || matches!(fix, super::bmap::MetaFix::MoveOff(_)));
         let (r, mutated) = if use_repair_pass {
-            self.repair_pass(fix, from, to, max, scope.as_ref())?
+            match self.repair_pass(fix, from, to, max, scope.as_ref()) {
+                Ok(v) => v,
+                Err(
+                    e @ (FsError::Need
+                    | FsError::NeedCommit
+                    | FsError::NeedTok
+                    | FsError::NeedDrain
+                    | FsError::NeedAlloc),
+                ) => return Err(e),
+                Err(e) => {
+                    self.miss.clear_repair_step_state();
+                    return Err(e);
+                }
+            }
         } else {
             self.run(|c| {
                 if c.locks.is_enabled() && !per_inode {
@@ -5087,7 +5138,13 @@ impl<L: LockBackend> Fs<L> {
                 }
             }
         }
-        self.miss.repair_pending_ret = Some((from, r, mutated));
+        self.miss.repair_pending_ret = Some(super::missed::RepairPending {
+            fix,
+            from,
+            to,
+            ret: r,
+            mutated,
+        });
         self.meta_pass_finish(fix, from, per_inode, r, mutated)
     }
 
@@ -5317,6 +5374,7 @@ impl<L: LockBackend> Fs<L> {
         }
         // Free space counts `Ready` disks only.
         self.reload = true;
+        self.miss.repair_region = None;
         // The descriptor set leaves a disk that is emptied (ready disks
         // only take it), still under the barrier.
         if status == DiskStatus::Emptying && self.desc_disks().contains(&index) {
@@ -7636,6 +7694,7 @@ impl<L: LockBackend> Fs<L> {
                 // re-read it once the barrier comes back. Everything else
                 // stays covered by its own tokens.
                 self.reload = true;
+                self.miss.repair_region = None;
             }
             self.cache.drop_key(&key)?;
             self.locks.remove_held(&key);

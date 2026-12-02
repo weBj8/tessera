@@ -28,6 +28,47 @@ use super::geo::{MISSED_BLOCKS, sysino};
 use super::ops::Fs;
 use super::{Ctx, FsError};
 
+/// Where a windowed metadata maintenance step stopped inside an inode (§18.2).
+#[derive(Clone, Copy)]
+pub struct RepairCursor {
+    pub fix: super::bmap::MetaFix,
+    pub to: u64,
+    pub ino: u64,
+    pub next_block: u64,
+}
+
+/// Progress saved across a retryable interruption (`Need` / `NeedTok` / ...)
+/// inside a single `repair_pass` call; cleared on every normal return.
+#[derive(Clone, Copy)]
+pub struct RepairResume {
+    pub fix: super::bmap::MetaFix,
+    pub from: u64,
+    pub to: u64,
+    pub cur: u64,
+    pub done: usize,
+    pub copies: u64,
+    pub mutated: bool,
+}
+
+/// Completed `meta_pass` step waiting for its trailing commit to finish.
+#[derive(Clone, Copy)]
+pub struct RepairPending {
+    pub fix: super::bmap::MetaFix,
+    pub from: u64,
+    pub to: u64,
+    pub ret: (u64, Option<u64>),
+    pub mutated: bool,
+}
+
+/// Allocated inodes of one inode region cached for the active chunk of a
+/// metadata maintenance pass (§18.2).
+pub struct RepairRegion {
+    pub fix: super::bmap::MetaFix,
+    pub to: u64,
+    pub region: u32,
+    pub inos: Vec<u64>,
+}
+
 /// Missed-update state of a mount.
 #[derive(Default)]
 pub struct MissState {
@@ -39,17 +80,16 @@ pub struct MissState {
     /// Inodes a repair of `disk` started as repair generation `sgen`
     /// visits (`None`: every inode), loaded by [`Fs::load_repair_scope`].
     pub scope: Option<(u32, u32, Option<BTreeSet<u64>>)>,
-    /// Where a repair step stopped inside an inode: `(inode, logical
-    /// block)` (§18.2).
-    pub repair_cursor: Option<(u64, u64)>,
-    /// A repair step's progress: `(its from, next inode)`.
-    pub repair_resume: Option<(u64, u64)>,
+    /// Where a repair step stopped inside an inode (§18.2).
+    pub repair_cursor: Option<RepairCursor>,
+    /// A repair step's retryable mid-call progress.
+    pub repair_resume: Option<RepairResume>,
     /// Completed `meta_pass` step result waiting for its trailing `sync()`
-    /// commit to finish: `(from, (copies, next), mutated)`.
-    pub repair_pending_ret: Option<(u64, (u64, Option<u64>), bool)>,
-    /// A repair that visits every inode: the allocated inodes of one
-    /// inode region, read once (§18.2), until the next scope is loaded.
-    pub repair_region: Option<(u32, Vec<u64>)>,
+    /// commit to finish.
+    pub repair_pending_ret: Option<RepairPending>,
+    /// A metadata maintenance chunk's cached allocated inodes of one inode
+    /// region, cleared when the chunk ends or the pass changes (§18.2).
+    pub repair_region: Option<RepairRegion>,
     /// Repair windows run, and the most metadata blocks one of them took
     /// (statistics, tests).
     pub repair_windows: u64,
@@ -65,6 +105,16 @@ pub struct MissState {
     /// Cached inverted index of snapshot dead-list entries on a disk being
     /// evacuated (`MoveSel::OffDisk`, §18.3).
     pub dead_index: Option<super::snap::DeadIndex>,
+}
+
+impl MissState {
+    /// Drop all per-chunk / per-step metadata maintenance cursors and caches.
+    pub fn clear_repair_step_state(&mut self) {
+        self.repair_cursor = None;
+        self.repair_resume = None;
+        self.repair_pending_ret = None;
+        self.repair_region = None;
+    }
 }
 
 /// Started and completed repair generations of a disk.
@@ -417,7 +467,7 @@ impl<L: crate::sync::LockBackend> Fs<L> {
         self.miss_forgot = false;
         let full = s.is_none();
         self.miss.scope = Some((disk, sgen, s));
-        self.miss.repair_region = None;
+        self.miss.clear_repair_step_state();
         Ok(full)
     }
 
@@ -526,7 +576,7 @@ impl<L: crate::sync::LockBackend> Fs<L> {
         self.change_disk_entry(index, |e| e.repair_gen = v)?;
         if done {
             self.miss.scope = None;
-            self.miss.repair_region = None;
+            self.miss.clear_repair_step_state();
         }
         Ok(())
     }

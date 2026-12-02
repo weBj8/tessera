@@ -3547,3 +3547,147 @@ fn dirop_lookup_preserves_jnltab_coherence_across_unmounts() {
     assert!(rep.clean(), "{:?}", rep.problems);
     c.op(1, |x| x.unmount(now())).unwrap();
 }
+
+#[test]
+fn meta_pass_does_not_skip_chunk_boundary_inode_across_passes() {
+    use tess_format::desc::DiskStatus;
+
+    let mut c = Cluster::build_on(3, 3, 3, 3, None);
+    for i in 0..3 {
+        c.nodes[i].as_mut().unwrap().set_meta_copies(2);
+    }
+
+    // Create a directory `d` on node 1 and populate it from node 2 so `d` gets
+    // a non-inline directory block while being the sole inode in `[d, d + 16384)`.
+    let d = c.create(1, ROOT, "d", mode::S_IFDIR | 0o755).unwrap();
+    for i in 0..40 {
+        c.create(2, d, &format!("file-{i:02}"), mode::S_IFREG | 0o644)
+            .unwrap();
+    }
+    let chunk_to = d + 16_384;
+
+    let dir_copies = |c: &mut Cluster| -> Vec<u32> {
+        let (items, _) = c.op(0, |x| x.replica_items(d, true, 0, 64)).unwrap();
+        assert_eq!(items.len(), 1, "expected 1 dir block for ino {d}");
+        items[0].copies.iter().map(|l| l.disk).collect()
+    };
+
+    // Pass 1: replicate metadata to 3 copies on chunk `[d, chunk_to)` with step=1.
+    for i in 0..3 {
+        c.nodes[i].as_mut().unwrap().set_meta_copies(3);
+    }
+    let mut at = d;
+    loop {
+        let (_, nx) = c.op(0, |x| x.repair_meta(0, at, chunk_to, 1)).unwrap();
+        match nx {
+            Some(n) => at = n,
+            None => break,
+        }
+    }
+    assert_eq!(
+        dir_copies(&mut c).len(),
+        3,
+        "pass 1 must expand dir {d} to 3 metadata copies"
+    );
+
+    // Pass 2: shrink metadata back to 2 copies on the exact same node & chunk.
+    for i in 0..3 {
+        c.nodes[i].as_mut().unwrap().set_meta_copies(2);
+    }
+    let mut at = d;
+    loop {
+        let (_, nx) = c.op(0, |x| x.repair_meta(0, at, chunk_to, 1)).unwrap();
+        match nx {
+            Some(n) => at = n,
+            None => break,
+        }
+    }
+    assert_eq!(
+        dir_copies(&mut c).len(),
+        2,
+        "pass 2 must not skip chunk-boundary inode {d} via stale repair_resume"
+    );
+
+    // Pass 3: evacuate disk 1 on the exact same node & chunk; dir `d` must have
+    // no replica left on disk 1.
+    c.op(0, |x| x.set_disk_status(1, DiskStatus::Emptying))
+        .unwrap();
+    let mut at = d;
+    loop {
+        let (_, nx) = c.op(0, |x| x.move_meta_off(1, at, chunk_to, 1)).unwrap();
+        match nx {
+            Some(n) => at = n,
+            None => break,
+        }
+    }
+    let after_move = dir_copies(&mut c);
+    assert_eq!(after_move.len(), 2);
+    assert!(
+        !after_move.contains(&1),
+        "move_meta_off must not leave any copy of inode {d} on disk 1: {after_move:?}"
+    );
+}
+
+#[test]
+fn meta_pass_refreshes_region_cache_across_jobs() {
+    use tess_format::desc::DiskStatus;
+
+    let mut c = Cluster::build_on(3, 3, 3, 3, None);
+    for i in 0..3 {
+        c.nodes[i].as_mut().unwrap().set_meta_copies(2);
+    }
+
+    // Create `d1` on node 1 and run a metadata pass on node 0 across `[d1, d1 + 16384)`.
+    let d1 = c.create(1, ROOT, "d1", mode::S_IFDIR | 0o755).unwrap();
+    for i in 0..40 {
+        c.create(2, d1, &format!("a-{i:02}"), mode::S_IFREG | 0o644)
+            .unwrap();
+    }
+    let chunk_to = d1 + 16_384;
+    let mut at = d1;
+    loop {
+        let (_, nx) = c.op(0, |x| x.repair_meta(0, at, chunk_to, 1)).unwrap();
+        match nx {
+            Some(n) => at = n,
+            None => break,
+        }
+    }
+
+    // Now node 1 creates a second directory `d2` in the same region and chunk
+    // with 3 copies (guaranteed to place one replica on disk 1).
+    for i in 0..3 {
+        c.nodes[i].as_mut().unwrap().set_meta_copies(3);
+    }
+    let d2 = c.create(1, ROOT, "d2", mode::S_IFDIR | 0o755).unwrap();
+    assert!(
+        d2 > d1 && d2 < chunk_to,
+        "expected d2 ({d2}) in same chunk [{d1}, {chunk_to})"
+    );
+    for i in 0..40 {
+        c.create(2, d2, &format!("b-{i:02}"), mode::S_IFREG | 0o644)
+            .unwrap();
+    }
+    for i in 0..3 {
+        c.nodes[i].as_mut().unwrap().set_meta_copies(2);
+    }
+
+    // Mark disk 1 emptying and evacuate metadata on node 0: node 0 must refresh
+    // its cached inode list for the region and move `d2` off disk 1.
+    c.op(0, |x| x.set_disk_status(1, DiskStatus::Emptying))
+        .unwrap();
+    let mut at = d1;
+    loop {
+        let (_, nx) = c.op(0, |x| x.move_meta_off(1, at, chunk_to, 1)).unwrap();
+        match nx {
+            Some(n) => at = n,
+            None => break,
+        }
+    }
+    let (items, _) = c.op(0, |x| x.replica_items(d2, true, 0, 64)).unwrap();
+    assert_eq!(items.len(), 1);
+    let disks: Vec<u32> = items[0].copies.iter().map(|l| l.disk).collect();
+    assert!(
+        !disks.contains(&1),
+        "newly created dir {d2} must be visited by move_meta_off and moved off disk 1: {disks:?}"
+    );
+}
