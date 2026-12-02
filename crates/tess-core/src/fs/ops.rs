@@ -1973,10 +1973,12 @@ impl<L: LockBackend> Fs<L> {
                     self.miss_on_down(*ino);
                 }
                 for (loc, alt, len) in eff.zero {
+                    self.foreign.store(true, Ordering::Release);
                     self.forget_zeroed(loc, len);
                     self.queue.push_back(IoReq::Zero { loc, len, alt });
                 }
                 for c in eff.copy {
+                    self.foreign.store(true, Ordering::Release);
                     self.queue.push_back(IoReq::Copy {
                         from: c.from,
                         from_alt: c.from_alt,
@@ -4704,10 +4706,11 @@ impl<L: LockBackend> Fs<L> {
         to: u64,
         max: usize,
         scope: Option<&alloc::collections::BTreeSet<u64>>,
-    ) -> Result<(u64, Option<u64>), FsError> {
+    ) -> Result<((u64, Option<u64>), bool), FsError> {
         let per = u64::from(tess_format::inomap::INOS_PER_REGION);
         let n_regions = self.geo.as_ref().ok_or(FsError::Stale)?.n_ino_regions;
         let mut copies = 0;
+        let mut mutated = false;
         // Resumed where an earlier try of this step stopped: each inode
         // commits on its own, and a token taken away from a later one
         // (Need) ends the call; starting again at `from` redid every inode
@@ -4742,10 +4745,10 @@ impl<L: LockBackend> Fs<L> {
                 live_next
             };
             let Some(ino) = next else {
-                return Ok((copies, None));
+                return Ok(((copies, None), mutated));
             };
             if done == max {
-                return Ok((copies, Some(ino)));
+                return Ok(((copies, Some(ino)), mutated));
             }
             // A window of at most REPAIR_WINDOW of its metadata blocks:
             // one step never holds the mount long (an inode file or an
@@ -4768,7 +4771,14 @@ impl<L: LockBackend> Fs<L> {
                 super::bmap::MetaFix::Repair(d) if d != 0 => Mode::Ro,
                 _ => Mode::Xw,
             };
-            if ino < sysino::FIRST_USER || self.repair_needs_sync(ino) {
+            let needs_sync = if is_ifile_nonroot {
+                self.repair_ifile_needs_sync(start)?
+            } else if ino < sysino::FIRST_USER {
+                true
+            } else {
+                self.repair_needs_sync(ino)
+            };
+            if needs_sync {
                 self.miss.repair_syncs += 1;
                 self.sync()?;
             }
@@ -4799,12 +4809,14 @@ impl<L: LockBackend> Fs<L> {
                 c.repair_next = None;
                 let n = c.repair_meta_of(ino, fix)?;
                 let used = win_budget - c.repair_win.map_or(0, |w| w.1);
-                Ok(((n, used), c.repair_next))
+                let step_mutated = c.tx.has_writes();
+                Ok(((n, used, step_mutated), c.repair_next))
             })?;
             if needs_barrier {
                 self.note_barrier_xw();
             }
-            let (n, used) = n;
+            let (n, used, step_mutated) = n;
+            mutated |= step_mutated;
             copies += n;
             self.miss.repair_windows += 1;
             self.miss.repair_widest = self.miss.repair_widest.max(used);
@@ -4812,7 +4824,7 @@ impl<L: LockBackend> Fs<L> {
                 Some(b) => {
                     self.miss.repair_cursor = Some((ino, b));
                     self.miss.repair_resume = None;
-                    return Ok((copies, Some(ino)));
+                    return Ok(((copies, Some(ino)), mutated));
                 }
                 None => {
                     self.miss.repair_cursor = None;
@@ -4821,7 +4833,7 @@ impl<L: LockBackend> Fs<L> {
                 }
             }
         }
-        Ok((copies, None))
+        Ok(((copies, None), mutated))
     }
 
     /// A repair step of user inode `ino` has to commit this node's
@@ -4838,6 +4850,51 @@ impl<L: LockBackend> Fs<L> {
             || self.cache.any_dirty_untagged()
             || self.cache.key_busy(&TokenKey::InodeObj { ino })
             || rec_busy
+    }
+
+    /// Whether a non-root `INODE_FILE` repair window starting at `start` needs
+    /// to commit local dirty metadata before copying from disk: only when a
+    /// commit is open, an untagged unit is dirty, `INODE_FILE`'s object tree is
+    /// busy, or any `InodeRec` unit inside the next mapped leaf block is busy.
+    fn repair_ifile_needs_sync(&mut self, start: u64) -> Result<bool, FsError> {
+        if self.commit_open.is_some()
+            || self.cache.any_dirty_untagged()
+            || self.cache.key_busy(&TokenKey::InodeObj {
+                ino: sysino::INODE_FILE,
+            })
+        {
+            return Ok(true);
+        }
+        if self.cache.dirty_bytes() == 0 {
+            return Ok(false);
+        }
+        let next_lb = self.run(|c| {
+            if c.locks.is_enabled() {
+                c.need(
+                    TokenKey::InodeObj {
+                        ino: sysino::INODE_FILE,
+                    },
+                    Mode::Ro,
+                )?;
+            }
+            c.next_mapped(sysino::INODE_FILE, start)
+        })?;
+        let Some((lb, _, _)) = next_lb else {
+            return Ok(false);
+        };
+        let Some(g) = self.geo.as_ref() else {
+            return Ok(true);
+        };
+        let ipb = g.inodes_per_block();
+        let ipu = (g.sub_size() / (g.inode_size.max(1) as u64)).max(1);
+        let units_per_blk = (ipb / ipu).max(1);
+        let first_u = lb.saturating_mul(units_per_blk);
+        for u in first_u..first_u.saturating_add(units_per_blk) {
+            if self.cache.key_busy(&TokenKey::InodeRec { unit: u }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The next allocated inode from `cur`, below `to`, for a repair that
@@ -4881,6 +4938,7 @@ impl<L: LockBackend> Fs<L> {
         from: u64,
         per_inode: bool,
         r: (u64, Option<u64>),
+        mutated: bool,
     ) -> Result<(u64, Option<u64>), FsError> {
         let res = (|| -> Result<(), FsError> {
             // This node's journal may have moved: its next commit goes
@@ -4890,11 +4948,14 @@ impl<L: LockBackend> Fs<L> {
             }
             // A repair step of user inodes leaves what it changed (pointers
             // to added copies) to the next commit, which goes after the
-            // flushes queued above. A commit here made every step of a repair
-            // under load wait for one, and retried while the load dirtied
-            // more, the step could fail.
+            // flushes queued above. In-place non-root `INODE_FILE` rewrites
+            // (`Repair(d)` with `d != 0` and no pointer changes) dirty no
+            // metadata and skip the trailing full commit.
+            let skip_ifile_sync = from == sysino::INODE_FILE
+                && matches!(fix, super::bmap::MetaFix::Repair(d) if d != 0)
+                && !mutated;
             if !(per_inode && self.locks.is_enabled())
-                || from < sysino::FIRST_USER
+                || (from < sysino::FIRST_USER && !skip_ifile_sync)
                 || (r.0 > 0 && matches!(fix, super::bmap::MetaFix::MoveOff(_)))
             {
                 self.sync()?;
@@ -4939,9 +5000,9 @@ impl<L: LockBackend> Fs<L> {
         // non-root INODE_FILE blocks hold InodeObj{1} + their block's InodeRec
         // units, and only fixed system files + INODE_FILE block 0 take barrier XW.
         let per_inode = true;
-        if let Some((pf, done)) = self.miss.repair_pending_ret {
+        if let Some((pf, done, mutated)) = self.miss.repair_pending_ret {
             if pf == from {
-                return self.meta_pass_finish(fix, from, per_inode, done);
+                return self.meta_pass_finish(fix, from, per_inode, done, mutated);
             }
             self.miss.repair_pending_ret = None;
         }
@@ -4974,7 +5035,7 @@ impl<L: LockBackend> Fs<L> {
         // past 20 s and revokes waited, wi11).
         let use_repair_pass = per_inode
             && (self.locks.is_enabled() || matches!(fix, super::bmap::MetaFix::MoveOff(_)));
-        let r = if use_repair_pass {
+        let (r, mutated) = if use_repair_pass {
             self.repair_pass(fix, from, to, max, scope.as_ref())?
         } else {
             self.run(|c| {
@@ -4990,10 +5051,10 @@ impl<L: LockBackend> Fs<L> {
                             continue;
                         }
                         if ino >= to {
-                            return Ok((copies, None));
+                            return Ok(((copies, None), c.tx.has_writes()));
                         }
                         if done == max {
-                            return Ok((copies, Some(ino)));
+                            return Ok(((copies, Some(ino)), c.tx.has_writes()));
                         }
                         if scope.as_ref().is_some_and(|s| !s.contains(&ino)) {
                             continue;
@@ -5009,18 +5070,25 @@ impl<L: LockBackend> Fs<L> {
                         done += 1;
                     }
                 }
-                Ok((copies, None))
+                Ok(((copies, None), c.tx.has_writes()))
             })?
         };
         // The copies are durable before the pointers to added ones reach
         // the journal.
         if r.0 > 0 {
-            for d in 1..=self.disks.len() as u32 {
-                self.queue.push_back(IoReq::Flush { disk: d });
+            if let super::bmap::MetaFix::Repair(disk) = fix
+                && disk != 0
+                && !mutated
+            {
+                self.queue.push_back(IoReq::Flush { disk });
+            } else {
+                for d in 1..=self.disks.len() as u32 {
+                    self.queue.push_back(IoReq::Flush { disk: d });
+                }
             }
         }
-        self.miss.repair_pending_ret = Some((from, r));
-        self.meta_pass_finish(fix, from, per_inode, r)
+        self.miss.repair_pending_ret = Some((from, r, mutated));
+        self.meta_pass_finish(fix, from, per_inode, r, mutated)
     }
 
     /// Allocated user inodes in `from..to` (at most `max`), windowed so

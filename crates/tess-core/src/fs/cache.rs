@@ -1926,6 +1926,12 @@ impl TxExtra {
 }
 
 impl Tx {
+    /// Whether this transaction modified any cached metadata units.
+    #[inline]
+    pub fn has_writes(&self) -> bool {
+        !self.w.is_empty()
+    }
+
     /// Whether this transaction cleared `ptr_flags::HAS_CSUM` on any block.
     #[inline]
     pub fn csum_cleared(&self) -> bool {

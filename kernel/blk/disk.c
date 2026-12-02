@@ -457,7 +457,7 @@ static int member_rw(struct tess_member *m, u64 off, void *buf, size_t len,
 }
 
 static int open_member(struct tess_sb *s, struct tess_disk *d, u32 i,
-		       char *path);
+		       char *path, bool reopen);
 
 /* A member that is up or recovering but not opened yet (it was down at
  * mount time): open it now. */
@@ -471,7 +471,7 @@ static void reopen_member(struct tess_sb *s, struct tess_disk *d, u32 i)
 	if (!path)
 		return;
 	mutex_lock(&s->open_lock);
-	if (!d->m[i].opened && !open_member(s, d, i, path))
+	if (!d->m[i].opened && !open_member(s, d, i, path, true))
 		pr_info("tessera: disk %u member %u is back\n", d->index, i);
 	mutex_unlock(&s->open_lock);
 	kfree(path);
@@ -2478,7 +2478,7 @@ int tess_alloc_sync_concurrent(struct tess_sb *s, unsigned int *nofsp)
 
 /* Read both label copies of member `i` of `d` and check them. */
 static int member_check_label(struct tess_sb *s, struct tess_disk *d, u32 i,
-			      u64 size)
+			      u64 size, bool reopen)
 {
 	struct tess_member *m = &d->m[i];
 	u64 offs[2], ds;
@@ -2488,15 +2488,22 @@ static int member_check_label(struct tess_sb *s, struct tess_disk *d, u32 i,
 	err = tess_label_offsets(size, offs);
 	if (err)
 		return err;
-	lab = kmalloc(2 * TESS_LABEL_SIZE, GFP_KERNEL);
+	lab = kmalloc(2 * TESS_LABEL_SIZE, reopen ? GFP_NOIO : GFP_KERNEL);
 	if (!lab)
 		return -ENOMEM;
 	err = member_rw(m, offs[0], lab, TESS_LABEL_SIZE, false);
 	if (!err)
 		err = member_rw(m, offs[1], lab + TESS_LABEL_SIZE,
 				TESS_LABEL_SIZE, false);
-	if (!err && s->mounted_once && !(s->adding && d->index == s->n_disks + 1)) {
-		/* After the mount: check against the file system only. */
+	/*
+	 * Reopening an existing member from an I/O path (`reopen`) may run
+	 * with `s->meta_rwsem` already held (e.g. `tess_fill_super` ->
+	 * `tess_drain` before `s->mounted_once` is set) and inside
+	 * `s->open_lock`: always verify purely against `s->fs_id` without
+	 * touching `s->meta_rwsem` or `s->fs`.
+	 */
+	if (!err && (reopen || (s->mounted_once &&
+				!(s->adding && d->index == s->n_disks + 1)))) {
 		err = tess_label_verify(lab, lab + TESS_LABEL_SIZE, m->nsd_id,
 					s->fs_id, d->index, &ds);
 		if (!err)
@@ -2515,7 +2522,7 @@ static int member_check_label(struct tess_sb *s, struct tess_disk *d, u32 i,
 }
 
 static int open_member(struct tess_sb *s, struct tess_disk *d, u32 i,
-		       char *path)
+		       char *path, bool reopen)
 {
 	struct tess_member *m = &d->m[i];
 	struct file *bf;
@@ -2552,7 +2559,7 @@ static int open_member(struct tess_sb *s, struct tess_disk *d, u32 i,
 			       d->index, i, m->server, err);
 			return err;
 		}
-		err = member_check_label(s, d, i, size);
+		err = member_check_label(s, d, i, size, reopen);
 	} else {
 		path[n] = 0;
 		/* One holder for every mount and recovery handle of this
@@ -2575,7 +2582,7 @@ static int open_member(struct tess_sb *s, struct tess_disk *d, u32 i,
 		}
 		m->bdev_file = bf;
 		err = member_check_label(s, d, i,
-					 bdev_nr_bytes(file_bdev(bf)));
+					 bdev_nr_bytes(file_bdev(bf)), reopen);
 		if (err) {
 			bdev_fput(bf);
 			m->bdev_file = NULL;
@@ -2651,13 +2658,18 @@ int tess_disks_grow(struct tess_sb *s)
 		}
 	}
 	tess_unlock(s);
-	mutex_lock(&s->open_lock);
+	/*
+	 * Slots `old..n` are not visible to I/O paths until `s->n_disks` is
+	 * published below; open them outside `s->open_lock` so `open_member` ->
+	 * `member_check_label` -> `tess_lock(s)` never inverts against
+	 * `tess_drain` (`s->meta_rwsem` -> `s->open_lock`).
+	 */
 	for (i = old; i < n && !err; i++) {
 		struct tess_disk *d = &s->disks[i];
 		bool any = false;
 
 		for (j = 0; j < d->n; j++)
-			if (!open_member(s, d, j, path))
+			if (!open_member(s, d, j, path, false))
 				any = true;
 		if (!any) {
 			pr_err("tessera: added disk %u: no copy can be opened\n",
@@ -2665,7 +2677,6 @@ int tess_disks_grow(struct tess_sb *s)
 			err = -EIO;
 		}
 	}
-	mutex_unlock(&s->open_lock);
 	kfree(path);
 	tess_lock(s);
 	if (err) {
@@ -2733,7 +2744,7 @@ int tess_disks_open(struct tess_sb *s)
 			if (st == TESS_DISK_DOWN || st == TESS_DISK_REMOVED)
 				continue;
 			all_down = false;
-			if (!open_member(s, d, j, path) &&
+			if (!open_member(s, d, j, path, false) &&
 			    (st == TESS_DISK_UP || st == TESS_DISK_RECOVERING))
 				any = true;
 		}

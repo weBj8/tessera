@@ -1919,8 +1919,11 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
                 let ipb = self.geo.inodes_per_block();
                 let ipu = (self.geo.sub_size() / (self.geo.inode_size.max(1) as u64)).max(1);
                 let units_per_blk = (ipb / ipu).max(1);
+                let want = usize::from(self.geo.repl_meta.max(1));
                 let mode = match fix {
-                    MetaFix::Repair(d) if d != 0 => tess_proto::types::Mode::Ro,
+                    MetaFix::Repair(d) if d != 0 && p.replicas().count() == want => {
+                        tess_proto::types::Mode::Ro
+                    }
                     _ => tess_proto::types::Mode::Xw,
                 };
                 let first_u = first.saturating_mul(units_per_blk);
