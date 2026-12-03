@@ -193,4 +193,4 @@ rest: replication, pools, quotas, snapshots, failures and upgrades.
 
 ## License
 
-GPL-2.0-only.
+GPL-2.0-only. See [LICENSE](LICENSE).
