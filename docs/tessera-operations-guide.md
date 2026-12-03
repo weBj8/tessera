@@ -18,7 +18,7 @@ system.
 
 | Term | Meaning |
 | --- | --- |
-| Node | A Linux host running `tesserad` and `tessera.ko`, with a node id and a data network address (§5). |
+| Node | A Linux host running `tesserad` and `tessera.ko`, with a node id and one or more IPv4/IPv6 data network addresses (§5, §13.1). |
 | Quorum node | A node that votes in the configuration store (Raft in `tesserad`, §14.1). Use 3 or 5. The store needs a majority of them to change anything. |
 | Configuration | One replicated document: nodes, NSDs, file systems, parameters, jobs. `tess cluster show` prints it; every change bumps its epoch. |
 | NSD | A labelled disk attached to one node (its server). Other nodes reach it over TCP through that server (§6.1). |
@@ -26,7 +26,7 @@ system.
 | Disk (of a file system) | One NSD. Replication is per block: 1 to 3 copies on disks of different failure groups (§12). |
 | Pool | A set of disks of a file system. `system` holds all metadata; other pools hold data only (§10.1). |
 | Log slot | One metadata journal per mounting node. A file system needs as many slots as nodes that mount it; `tess fs add-slots` adds more later. |
-| Token server | The node that grants the file system's tokens (distributed locks, §9). Another node takes over if it fails. |
+| File system manager (FSM) / token managers | One FSM node per file system handles recovery, allocation, and global keys; `--manager` nodes share the 64 distributed token partitions (§9.7). Roles fail over automatically. |
 
 ## 2. Installing
 
@@ -35,7 +35,7 @@ test cluster runs) from a release source tarball:
 
 | Package | Contents |
 |---|---|
-| `tessera` | `tess`, `tesserad`, `tess-tools` in `/usr/bin`, `tesserad.service`, `/etc/default/tesserad`, the documentation |
+| `tessera` | `tess`, `tesserad`, `tess-tools`, `tess-s3d` in `/usr/bin`, `tesserad.service`, `tess-s3d.service`, `/etc/default/tesserad`, `/etc/default/tess-s3d`, `/usr/lib/modules-load.d/tessera.conf`, the documentation |
 | `tessera-dkms` | The module's source in `/usr/src/tessera-VERSION`; DKMS builds `tessera.ko` for every installed kernel, and again for each kernel installed later |
 
 Build them once, on a machine with Rust (`rustup`, with the `rust-src`
@@ -76,10 +76,10 @@ and run as root:
 The installer selects active systemd (`/run/systemd/system`) first, then
 OpenRC (`/run/openrc`); unsupported init systems are rejected before any
 installation writes. It puts the programs in `/usr/local/bin`, the module
-in `/lib/modules/$KVER/extra` (then `depmod`), and either the systemd unit in
-`/etc/systemd/system/tesserad.service` or the executable OpenRC service in
-`/etc/init.d/tesserad`. It does not enable or start the service. Run the
-command for this node's init system:
+in `/lib/modules/$KVER/extra` (then `depmod`), and either the systemd units in
+`/etc/systemd/system/{tesserad,tess-s3d}.service` or the executable OpenRC
+services in `/etc/init.d/{tesserad,tess-s3d}`. It does not enable or start the
+services. Run the command for this node's init system:
 
 | Init | Enable at boot and start now |
 | --- | --- |
@@ -122,14 +122,19 @@ replacing it, after stopping the daemon and unmounting all Tessera mounts.
 On the first node:
 
 ```sh
-tess cluster create prod --data 10.0.0.1      # node id 1, quorum node; --id to choose another
+tess cluster create prod --data 10.0.0.1      # node id 1, quorum & manager node; --id to choose another
+                                              # --data accepts IPv4 or [ipv6][:port], repeatable up to 4 times
 tess cluster key                              # 64 hex digits
 ```
 
-`create` makes a 32-byte cluster key (`/var/lib/tessera/cluster.key`). Every
-kernel connection and every admin message between daemons is authenticated
-with it (§20.2; no encryption yet). `--no-auth` creates a cluster
-without a key; don't use it outside tests.
+`create` makes a 32-byte cluster key (`/var/lib/tessera/cluster.key`), and each
+node generates its own X25519 identity private key (`/var/lib/tessera/node.key`,
+public key enrolled in `node.pubkey`). Every kernel connection derives a
+pairwise session key from both nodes' X25519 keys and the cluster key, with a
+keyed BLAKE2s MAC covering headers, bodies and bulk NSD payloads, and every
+admin message between daemons is MAC-authenticated (§20.2; traffic is
+authenticated, not encrypted). `--no-auth` creates a cluster without a key;
+don't use it outside tests.
 
 For every other node: install the key on it **first**, then add it from any
 member:
@@ -191,14 +196,26 @@ tess fs list
 - Disks are numbered in the order given. Each `--nsd` is one disk (an NSD
   name); replicate with `--copies` / `--meta-copies` (section 6).
 - `--slots N`: log slots; at least the number of nodes that will mount it
-  (default 8). `--journal-mib` sets the journal size per slot (default 16).
+  (default 8). `--journal-mib` sets the journal size per slot (default 16);
+  `--log-copies N` sets journal copies per slot (default `min(2, metadata
+  failure groups)`, §7.9).
 - `--max-inodes COUNT`: maximum inodes (GPFS `mmcrfs -F`, e.g. `64M`,
   rounded up to multiples of 65,536; only 64 KiB of bitmap per 65,536
   inodes is allocated up front, while inode records themselves are
   allocated on demand). By default, scaled at one inode per 64 KiB of
-  capacity (at least 1,048,576; up to 268,435,456 automatically). Raise an
+  capacity (at least 1,048,576; up to 67,108,864 automatically). Raise an
   existing file system's limit online with `tess fs set-max-inodes fs1 64M`
   (GPFS `mmchfs --inode-limit`).
+- `--block-size SIZE`: regular-file data block size, a power of two from `64K`
+  to `16M` (default `64K`; metadata blocks stay 64 KiB, §7.6).
+- `--inode-size 1024|2048`: inode record size in bytes (default `1024`; `2048`
+  gives one inode per 2 KiB `InodeRec` token unit to eliminate cross-inode
+  false sharing and expands inline data/xattr tail capacity from 768 B to
+  1,792 B, §7.5).
+- `--data-csum`: record CRC32C checksums on whole-block data writes so
+  `tess fs scrub --repair` can arbitrate conflicting data replicas
+  automatically without `--exclude` and optional read-time checking
+  (`data_csum_read=1`) can self-heal corrupt data copies (§7.6, §12.8).
 - `--token-server NODE` (alias `--manager NODE`): where the file system
   manager runs (default the lowest manager or node id). Move it online
   without unmounting with `tess fs set-manager fs1 node2` (GPFS `mmchmgr`);
@@ -264,7 +281,7 @@ tess file copies /mnt/fs5/big
 tess fs restripe fs5 --replicate    # every block gets its file's count again (mmrestripefs -r)
 tess fs set-read-replica fs5 first  # read the first copy (default: a copy on a local disk first)
 tess fs set-write-cache fs5 64K     # log synchronous writes of up to 64 KiB of a block in the journal
-                                    # first (GPFS HAWC; 0: off, the default)
+                                    # first (GPFS HAWC; 64K by default at creation, 0 turns it off)
 ```
 
 Disks that stop and come back (GPFS `mmchdisk stop` / `start`):
@@ -276,11 +293,16 @@ tess nsd start a1             # a job rewrites the copies that missed writes, ad
 ```
 
 When a node is declared failed, the configuration store marks its NSDs
-`down`. After the node is back, `tess nsd start` repairs each of its NSDs
-while the file system stays mounted and in use; the NSD reads as `up` again
-when it's done. If it goes down again during the repair (I/O errors, its
-server failed), `tess nsd start` says so: run it again. Nothing brings an
-NSD back automatically.
+`down` with reason `node_fail`. With `params.auto_nsd_start` enabled (the
+default), `tesserad` automatically moves those `node_fail` NSDs to
+`recovering`, runs their repair jobs while the file system stays mounted and
+in use, and returns them to `up` once the server rejoins. NSDs stopped by an
+operator (`admin`) or declared down on device errors (`io_error`) always wait
+for explicit `tess nsd start`. Both `tess nsd start` and `auto_nsd_start` are
+persisted as durable `[[op]]` records in Raft so they resume cleanly across
+CLI or coordinator restarts. If an NSD goes down again during repair (I/O
+errors or its server failing again), repair stops and must be run again once
+the disk is healthy.
 
 A disk whose I/O fails (device errors) is declared down by the cluster on
 its own within a few seconds (`tesserad: NSD a1 failing (I/O errors):
@@ -300,13 +322,17 @@ tess fs scrub fs5 --repair    # metadata from its newest valid copy; unreadable 
 tess fs scrub fs5 --repair --exclude c1   # differing data copies too, from a copy not on c1
 ```
 
-Metadata is compared under the file system barrier (the other nodes commit
-and pause a few seconds at a time), file data under each file's range
-token. With `--repair` a metadata block is rewritten from its newest copy
-whose checksum holds (every metadata block carries a version), a data block
-from its first readable copy. Copies that
-missed writes are marked stale and repaired by `tess nsd start`, so a
-difference reported here means a disk fault or a bug.
+Metadata is compared per inode under each inode's `InodeObj` / `InodeRec`
+tokens (taking the file system barrier only for fixed system files and block 0
+of `INODE_FILE`), and file data under each file's range token. With `--repair`
+a metadata block is rewritten from its newest copy whose checksum holds (every
+metadata block carries a version); on a `--data-csum` file system, a
+checksummed data block is arbitrated automatically against its stored CRC32C
+without needing `--exclude`, while unchecksummed data blocks require
+`--exclude` to choose a trusted copy (or agree among remaining readable copies
+when one copy is unreadable). Copies that missed writes are marked stale and
+repaired by `tess nsd start`, so a difference reported here means a disk fault
+or a bug.
 
 The file system descriptor has copies on several disks, as in GPFS: five if
 the file system's disks span five failure groups, else three if it has
@@ -367,10 +393,15 @@ RULE 'changed' LIST 'backup' WHERE MODIFICATION_TIME > CURRENT_TIMESTAMP - 86400
 EOF
 tess policy set fs4 rules          # validated first; `-` reads stdin
 tess policy show fs4
-tess policy run fs4 /mnt/fs4 --dry-run   # what MIGRATE, DELETE and LIST rules would do
-tess policy run fs4 /mnt/fs4
-tess cluster set --auto-policy-secs 60 --file-heat-period-mins 60 --file-heat-loss-pct 10
+tess policy run fs4                      # submit cluster policy job on coordinator (`--no-wait` to return immediately)
+tess policy run fs4 /mnt/fs4 --dry-run   # local run over a mount/subtree: what MIGRATE, DELETE and LIST rules would do
+tess policy run fs4 /mnt/fs4 --workers 8
+tess cluster set --auto-policy-secs 60 --auto-repack-secs 0 --file-heat-period-mins 60 --file-heat-loss-pct 10
 ```
+
+For fast cleanup of large directory trees, `tess rm -rf [--jobs N] PATH...`
+removes files and directories in parallel across worker threads (default 16,
+1–64).
 
 Placement rules (`SET POOL`, with `LIMIT(pct)` to spill when full,
 `REPLICATE(n)` for data copies, `FAST_TIER_RANGE(size)` for offset tiering,
@@ -459,10 +490,11 @@ snapshots or other filesets sharing its inode space.
 
 `flock(2)` and POSIX `fcntl` byte-range locks (`F_SETLK`, `F_SETLKW`,
 `F_GETLK`, and the OFD variants) are cluster-wide: a lock taken on one node
-is seen and respected on every other node. Byte-range locks are kept by the
-file system's token server node; `F_GETLK` reports a holder on another node
-with its pid negated. A node that fails loses its locks once its journal is
-recovered. Waiters retry every 20 ms rather than queueing.
+is seen and respected on every other node. Byte-range locks are kept on the
+`--manager` token manager node owning each inode's token partition (§9.7);
+`F_GETLK` reports a holder on another node with its pid negated. A node that
+fails loses its locks once its journal is recovered. Waiters retry every 20 ms
+rather than queueing.
 
 ## 9a. S3
 
@@ -544,10 +576,17 @@ What to expect:
   1,024 bytes, 255 between slashes.
 - An object appears complete or not at all on every node; a successful PUT
   is on disk.
-- Listing reads and sorts whole directories: spread millions of keys over
-  prefixes rather than one directory.
+- Small directories (up to 16,384 entries) are cached sorted and patched
+  incrementally on local S3 mutations; large or uncached directories scan in
+  bounded memory (`O(max_keys)` RAM), though spreading millions of keys over
+  `/` prefixes still keeps listing fast.
 - Multipart uploads in progress are under `BUCKET/.tess-s3/uploads/` and
-  stay until completed or aborted; parts can go through any S3 node.
+  stay until completed or aborted; parts can go through any S3 node. On
+  Tessera file systems, CompleteMultipartUpload transfers block-aligned
+  whole-block runs directly into the target object via zero-copy block
+  donation (`TESS_IOC_DONATE_BLOCKS`) without copying data blocks.
+- S3 secret keys are redacted from `/etc/tessera/cluster.toml` and daemon
+  config pushes on nodes not listed in `s3.nodes` (§20.4).
 - ACLs (other than `private`), object lock, CORS, browser POST uploads,
   GetObjectAttributes and server-side encryption are not offered (`501
   NotImplemented`), as in GPFS CES S3.
@@ -639,12 +678,14 @@ tess job cancel 3
 
 New files use an added disk at once; existing data moves only with
 `restripe`. `remove-disk` takes the first NSD's name of the disk and runs on
-a node that mounts the file system. New blocks stop going to the disk, the
-descriptor moves off it if it held a copy, its metadata (metadata changes
-pause on every node meanwhile) and then its data are moved, then it leaves
-the file system and its NSDs are free. Any disk can go as long as its pool
-keeps a disk for data and, for a metadata disk, another metadata disk takes
-its metadata; a metadata disk cannot be removed while snapshots exist.
+a node that mounts the file system, persisted as a durable `[[op]]` record in
+Raft so it resumes cleanly if the CLI or coordinator restarts. New blocks stop
+going to the disk, the descriptor moves off it if it held a copy, its metadata
+and data (including live and snapshot version chains when snapshots exist) are
+moved, then it leaves the file system and its NSDs are free. Any disk —
+data-only or metadata — can be removed online even while snapshots exist, as
+long as its pool keeps a disk for data and, for a metadata disk, another
+metadata disk takes its metadata.
 
 A disk lost for good (its device died, its node will not come back) is
 removed with `--force` once it is down (GPFS `mmdeldisk -p`):
@@ -660,9 +701,13 @@ one (`inode N block B: no good copy left`). A metadata block with no other
 copy stops the job: run `tess fs fsck --repair` with the file system
 unmounted.
 
-Jobs run on every node that mounts the file system, in chunks of 16,384
-inodes; chunks of a node that fails are handed out again. One job per file
-system at a time.
+Jobs run on every node that mounts the file system read-write, in chunks of
+16,384 inodes; chunks of a node that fails are handed out again. At feature
+level 15+, jobs on a file system are prioritized (`repair` > `empty-disk` >
+`replicate`/`replicate-meta`/`restripe`/`migrate` > `policy`): submitting a
+strictly higher-priority job pauses a running lower-priority job (`paused`)
+and resumes it automatically once the higher-priority job finishes; equal-priority
+jobs remain mutually exclusive.
 
 ## 11. Checking a file system
 
@@ -680,20 +725,28 @@ images.
 ## 12. Node failures
 
 The configuration store's leader declares a node failed when its daemon has
-been silent for `failure_ms` (default 25 s). Then:
+been silent for `failure_ms` (default 25 s) and surviving kernel modules also
+report kernel pings lost (or after `lease_ms + failure_ms` if the daemon stays
+down, §14.3). Then:
 
-1. Its disk lease (`lease_ms`, default 10 s) has run out, so it can no longer
-   write: NSD servers refuse it, and its own module stops issuing I/O.
-2. The node goes `down` in `tess node list`; its NSDs go `down` (the other
-   block copies carry on, section 6).
-3. The token server (or, if the failed node ran it, its successor) replays
-   the failed node's journal and frees its tokens. Operations that waited
-   for those tokens continue. In the test cluster this takes about 18 s with
+1. Its disk lease (`lease_ms`, default 10 s) has run out (or peer-triggered
+   self-fencing and NSD server drain confirmed its fencing), so it can no
+   longer write: NSD servers refuse it, and its own module stops issuing I/O.
+2. The node goes `down` in `tess node list`; its NSDs go `down` with reason
+   `node_fail` (the other block copies carry on, section 6).
+3. The file system manager (FSM; or, if the failed node ran it, its successor)
+   replays the failed node's journal and broadcasts `TokRecovered` to release
+   its tokens across all token manager shards. Operations that waited for
+   those tokens continue. In the test cluster this takes about 18 s with
    `lease_ms` 5000 and `failure_ms` 8000.
 
-When the node comes back, it rejoins by itself (new incarnation). Its old
-mounts are dead and return errors: unmount them (`umount -l`) and mount
-again. Then `tess nsd start` its NSDs.
+When the node comes back, it rejoins by itself (new incarnation). With
+`auto_remount=true` (the default), `tesserad` automatically lazy-unmounts
+(`umount -l`) and remounts expelled mounts (already-open file descriptors on
+the old mount still fail and must be reopened by applications); if
+`auto_remount` is disabled, `umount -l` and remount them manually. With
+`auto_nsd_start=true` (the default), its `node_fail` NSDs are repaired and
+returned to `up` automatically; otherwise run `tess nsd start` on them.
 
 Shorter timeouts detect failures sooner but risk declaring a busy node failed:
 
@@ -702,7 +755,8 @@ tess cluster set --lease-ms 5000 --failure-ms 8000   # failure_ms must exceed le
 ```
 
 A node whose local disks are seen by other nodes directly (shared LUNs)
-isn't fenced from them: there are no SCSI persistent reservations yet.
+isn't fenced from them: shared LUNs and SCSI persistent reservations are
+outside Tessera's scope (§2).
 
 ## 13. Losing quorum
 
@@ -749,8 +803,9 @@ tess upgrade commit        # raise the committed level; nodes with older builds 
 (`--metrics-port 0` turns it off; `--metrics-token-file` requires
 `Authorization: Bearer TOKEN`, which Prometheus sends with
 `authorization: { credentials_file: … }`): per-node and per-mount counters for I/O
-operations, bytes, errors and latency, token acquires and revokes, prefetch,
-cache and dirty bytes, tokens held, space and inodes; per NSD its
+operations, bytes, errors and latency, token acquires and revokes, barrier
+acquisitions, per-operation retry histograms (`tessera_op_retries_bucket`),
+prefetch, cache and dirty bytes, tokens held, space and inodes; per NSD its
 availability (`tessera_nsd_up`: 1 up, 0.5 being repaired, 0 down); per admin
 job its progress and whether it failed. `tess metrics` prints the same.
 Kernel messages carry the prefix `tessera:` (`dmesg | grep tessera`); the
@@ -807,29 +862,33 @@ Every `tess` command and the IBM Storage Scale command it stands for:
 
 | GPFS | `tess` |
 |---|---|
-| `mmcrcluster`, `mmlscluster`, `mmchconfig` | `tess cluster create`, `show`, `set` |
-| `mmaddnode`, `mmdelnode`, `mmgetstate` | `tess node add`, `remove`, `list`, `status` |
+| `mmcrcluster`, `mmlscluster`, `mmchconfig` | `tess cluster create`, `show`, `status`, `set` |
+| `mmaddnode`, `mmchnode`, `mmdelnode`, `mmgetstate` | `tess node add`, `set`, `remove`, `list`, `status` |
 | `mmcrnsd`, `mmlsnsd`, `mmlsdisk` | `tess nsd create`, `list` |
 | `mmchdisk stop`, `mmchdisk start` | `tess nsd stop`, `tess nsd start` |
-| `mmcrfs`, `mmlsfs`, `mmdelfs`, `mmmount` | `tess fs create [--max-inodes]`, `list`, `delete`, `mount` |
+| `mmcrfs`, `mmlsfs`, `mmdelfs`, `mmmount` | `tess fs create [--max-inodes] [--block-size] [--inode-size] [--data-csum] [--log-copies]`, `list`, `delete`, `mount`, `prepare` |
 | `mmchfs --inode-limit` | `tess fs set-max-inodes` |
+| `mmchmgr` | `tess fs set-manager` |
+| (recovery logs added as nodes mount) | `tess fs add-slots` |
 | `mmadddisk`, `mmdeldisk [-p]` | `tess fs add-disk`, `remove-disk [--force]` |
 | `mmrestripefs -b`, `-r`, `-p` | `tess fs restripe`, `restripe --replicate`, `migrate` |
 | `mmchfs -r`/`-m` + `mmrestripefs -R` | `tess fs set-copies N [--meta]` |
-| `mmchattr -r`, `mmlsattr` | `tess file set-copies`, `copies` |
-| `mmchattr -P` | `tess file migrate` |
+| `mmchattr -r`, `mmlsattr` | `tess file set-copies`, `copies`, `pool` |
+| `mmchattr -P`, data tiering | `tess file migrate`, `file set-fast-range` |
 | `mmchconfig readReplicaPolicy` | `tess fs set-read-replica` |
 | `mmchfs --write-cache-threshold` | `tess fs set-write-cache` |
 | `mmrestripefs --check-conflicting-replicas` | `tess fs scrub [--repair [--exclude NSD]]` |
 | `mmfsck` (offline) | `tess fs fsck [--repair]`, `tess-tools fsck` |
 | `mmlspool` | `tess pool list` |
 | `mmchpolicy`, `mmlspolicy`, `mmapplypolicy` | `tess policy set`, `show`, `run` |
-| `mmcrfileset`, `mmdelfileset`, `mmlsfileset` | `tess fileset create`, `delete`, `list`, `of` |
+| `mmapplypolicy` (`DELETE`) | `tess rm -rf [--jobs N]` |
+| `mmcrfileset`, `mmlinkfileset`, `mmunlinkfileset`, `mmchfileset`, `mmdelfileset`, `mmlsfileset` | `tess fileset create`, `link`, `unlink`, `set-max-inodes`, `delete`, `list`, `of` |
 | `mmcrsnapshot`, `mmdelsnapshot`, `mmlssnapshot` | `tess snapshot create`, `delete`, `list` |
 | `mmsetquota`, `mmrepquota` | `tess quota set`, `report` |
+| (`mmrestripefs` progress) | `tess job list`, `wait`, `cancel` |
 | `mmchconfig release=LATEST` | `tess upgrade status`, `commit` |
 | `mmperfmon query` | `tess metrics`, `:9273/metrics` |
-| `mmchnode --ces-enable`, `mmces service enable S3` | `tess s3 node add`, `remove`; `tess s3 set` |
+| `mmchnode --ces-enable`, `mmces service enable S3` | `tess s3 node add`, `remove`, `list`; `tess s3 set`, `show` |
 | `mms3 account create`, `list`, `update`, `delete` | `tess s3 account create`, `list`, `update`, `delete` |
 | `mms3 bucket create`, `list`, `delete` | `tess s3 bucket create`, `list`, `delete` |
 
@@ -848,13 +907,16 @@ block's remaining copies elsewhere and frees the NSD; then add a new disk
 (`tess fs add-disk`) and `tess fs restripe FS --replicate`.
 
 **A node failed.** Nothing to do for the file systems (section 12). When it
-is back: `umount -l` its old mounts, mount again, `tess nsd start` its
-NSDs.
+is back: with `auto_remount` and `auto_nsd_start` enabled (the defaults),
+`tesserad` automatically remounts expelled mounts and repairs its `node_fail`
+NSDs; if either is disabled, `umount -l` its old mounts, mount again, and run
+`tess nsd start` on its NSDs.
 
 **A mount withdrew** (kernel log `withdraws after an I/O error`, the mount
 read-only or shut down). Its node had metadata I/O errors; another node already replayed
-its journal. Fix the cause (`dmesg`: which disk), then `umount` and mount
-again on that node.
+its journal. Mounts that went read-only on local disk errors (`errors=remount-ro`)
+are intentionally preserved by `auto_remount` so committed data remains readable;
+fix the cause (`dmesg`: which disk), then `umount` and mount again on that node.
 
 **Internal error** (kernel log `internal error (Rust panic)`, `tesserad`
 logs `this node is declared failed`). Tessera stopped on that node; the
@@ -862,9 +924,10 @@ others recovered it as after a crash. Keep the kernel log (it names the
 source location) for the bug report, then reboot the node.
 
 **Copies differ** (`tess fs scrub` reports them). Metadata is repaired
-from the newest valid copy: `tess fs scrub FS --repair`. For data, read the
-files it names to see which disk holds the wrong copy, then
-`tess fs scrub FS --repair --exclude THAT_NSD`.
+from the newest valid copy: `tess fs scrub FS --repair`. On a `--data-csum`
+file system, checksummed data blocks are arbitrated automatically by the same
+command; otherwise read the files it names to see which disk holds the wrong
+copy, then `tess fs scrub FS --repair --exclude THAT_NSD`.
 
 **Quorum lost** (section 13): bring quorum nodes back; nothing else helps.
 

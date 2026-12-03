@@ -13,27 +13,27 @@ changes, then the code.
 | `tess-format` | | On-disk structures, encode/decode, CRC32C, validation. `no_std`, no alloc in the decoders. Golden vectors in `tests/vectors`. |
 | `tess-wire-derive` | | `#[derive(Wire)]` for wire messages. |
 | `tess-proto` | format, wire-derive | Kernel wire protocol: frames, message catalog, the genetlink control messages (`ctl`), the transport MAC (`auth`, keyed BLAKE2s). `no_std` + alloc. |
-| `tess-core` | format, proto | Everything the module decides, as pure state machines: transport and membership (`net`, `svc`), tokens (`tok`: client and server), the file system (`fs/`: `ops`, `bmap`, `alloc`, `jnl`, `dir`, `names`, `xattr`, `quota`, `fileset`, `snap`, `fsck`, `mkfs`, `cache`, `geo`), policy (`policy`). `no_std` + alloc: no I/O, no clocks except where passed in. |
+| `tess-core` | format, proto | Everything the module decides, as pure state machines: transport and membership (`net`, `svc`), tokens (`tok`: client and server), POSIX locks (`plock`), allocation manager (`allocmgr`), sharded locking (`sync`), timing policy (`timing`), the file system (`fs/`: `ops`, `opctx`, `bmap`, `alloc`, `jnl`, `missed`, `dir`, `names`, `xattr`, `quota`, `fileset`, `snap`, `fsck`, `mkfs`, `cache`, `geo`), policy (`policy`). `no_std` + alloc: no I/O, no clocks except where passed in. |
 | `tess-raft` | proto, wire-derive | Sans-I/O Raft for the configuration store. `no_std` + alloc. |
 | `tess-kabi` | core, format, proto | The `extern "C"` functions the module's C code calls (§1.5). The only crate allowed `unsafe`. `kernel/include/tess_kabi.h` is generated from it. |
-| `tesserad` | core, format, proto, raft, cli | The daemon (library + binary): `daemon` (event loop, Raft, module pushes, jobs), `store` (durable Raft state), `config` (the configuration document and its checks), `genl` (generic netlink to the module), `metrics`, `key`, `api`/`proto` (the `tess` socket and the admin protocol). |
+| `tesserad` | core, format, proto, raft, cli, wire-derive | The daemon (library + binary): `daemon` (event loop, Raft, module pushes, jobs, durable ops), `store` (durable Raft state), `config` (the configuration document and its checks), `s3` (S3 config types and CAS), `policy_run` (policy scan/migrate/delete runner), `disk` (NSD labelling), `genl` (generic netlink to the module), `metrics`, `key` (cluster and X25519 node keys), `api`/`proto` (the `tess` socket and the admin protocol). |
 | `tess-cli` | core, format, proto, tesserad | `tess`. Talks to the local `tesserad`; mount-local commands talk to the module through genetlink or ioctls on the mount. |
-| `tess-tools` | core, format | Offline tools over block devices or image files (`label`, `mkfs`, `dump`, `fsck`). Run the same `tess-core` code as the module, with user-space I/O. |
+| `tess-tools` | core, format | Offline tools over block devices or image files (`label`, `mkfs`, `dump`, `fsck`, `quota`). Run the same `tess-core` code as the module, with user-space I/O. |
 | `tess-s3` | format | The S3 protocol without I/O (§18a): routing, Signature Versions 4 and 2, `aws-chunked` bodies, checksums, keys, the `user.s3` attribute record, listing in S3 order over a directory tree, XML, conditions and ranges. |
-| `tess-s3d` | s3, tesserad | The S3 gateway: HTTP (hyper over tokio), the configuration it follows, file operations as the request's account (`ident`, per-thread uid and gids), the operations (`ops`). |
+| `tess-s3d` | s3, tesserad | The S3 gateway: HTTP (hyper over tokio), the configuration it follows, file operations as the request's account (`ident`, per-thread uid and gids), the operations (`ops`, `config_ops`, `lc`, `versions`, `vlist`). |
 
 `kernel/` is the module's C code: `main.c` (module init, global state),
 `net/` (kernel TCP sockets, RPC calls), `ctl/genl.c` (genetlink commands from
 `tesserad` and `tess`), `blk/disk.c` (bios, NSD serving, leases), `vfs/`
-(super block, inodes, files and address space ops, tokens, xattrs, flock,
-export ops, snapshots). `kernel/tessera.h` is shared by them.
+(super block, inodes, directories, files and address space ops, tokens, xattrs,
+flock, export ops, snapshots). `kernel/tessera.h` is shared by them.
 
 The C code is glue: it turns VFS calls, bios and socket events into calls to
 `tess-core` through `tess-kabi`, and does what the core asks for (I/O, sends,
 token requests). Decisions belong in `tess-core`, where they can be unit
 tested without a kernel.
 
-Edition 2024. The workspace forbids `unsafe` (except `tess-kabi`) and denies
+Edition 2024. The workspace denies `unsafe` (except `tess-kabi`) and denies
 `unwrap`, `expect`, `panic` and slice indexing in non-test code: a panic in
 the module is a kernel `BUG()`.
 
@@ -45,7 +45,7 @@ and `clippy`): the module builds its standard library from that toolchain's
 library's dependencies and records the compiler in `RUST-TOOLCHAIN`. User space:
 
 ```sh
-cargo build --release -p tess-cli -p tesserad -p tess-tools
+cargo build --release -p tess-cli -p tesserad -p tess-tools -p tess-s3d
 ```
 
 The module needs the headers of the target kernel (`/lib/modules/$(uname
@@ -108,10 +108,10 @@ tests/vm/harness.sh check_frames            # checks Rust kernel stack frames <=
 tests/vm/harness.sh kbuild                  # builds the full module on the first VM
 ```
 
-`kbuild` is the only check that compiles the module, and so the only one
-that catches stack frames over the limit. Check its exit status rather than
-grepping its output: frame-limit failures contain neither "error" nor
-"warning".
+`check_frames` checks Rust stack frames against the 2048-byte limit locally
+without a VM; `kbuild` compiles the full C+Rust module (and runs
+`check-frames.sh` as well). Check their exit status rather than grepping their
+output: frame-limit failures contain neither "error" nor "warning".
 
 For editors and clangd, `kernel/scripts/compdb.sh` writes
 `compile_commands.json` from the compile commands of the last `kbuild` and
@@ -129,11 +129,14 @@ module or a network.
 | `tess-format/tests/format.rs` | Every on-disk structure round-trips; golden vectors in `tests/vectors` catch any format change (regenerate with `TESS_BLESS=1 cargo test -p tess-format golden` when the change is intended) |
 | `tess-proto/tests/proto.rs` | Message encodings, frames, golden vectors (`TESS_BLESS` too), the MAC against published BLAKE2s vectors |
 | `tess-raft/tests/raft.rs` | Raft in a simulated network with loss, partitions, crashes and membership changes, checking the safety properties |
+| `tess-raft/tests/slow_disk.rs` | Raft driven in simulated real time with slow fsyncs, checking that blocked disk writes do not cause election storms |
 | `tesserad/tests/store.rs` | Real `tesserad` processes (`--no-module`) forming a store, failing over, refusing writes without a majority |
 | `tess-core/tests/net.rs` | Transport and membership state machines, authentication, replay, reconnects |
 | `tess-core/tests/fs.rs` | The file system on in-memory disks: every operation, crashes and journal replay, truncate and allocation edge cases, fsck, quotas, pools, jobs, snapshots |
+| `tess-core/tests/concurrent.rs` | Multi-threaded concurrency stress tests over `Arc<RwLock<Fs<StdLock>>>` verifying shared-lock foreground metadata ops (`&Fs`) against sharded internal locks |
 | `tess-core/tests/shared.rs` | Several nodes sharing one file system through a simulated token server: coherence of cached metadata, quotas across nodes, snapshots seen by other nodes, and a randomized namespace test with crashes checked against a model |
 | `tess-core/tests/tokmodel.rs` | Token protocol randomized model test: concurrent acquires, late grants, overlapping revokes, failing revokes and range keys |
+| `tess-core/tests/tok_handoff.rs` | Multi-scale (3/8/16-node), multi-latency token handoff regression tests for `TimingPolicy::DEFAULT` on shared directories and shared files |
 | `tess-s3` (unit tests) | Signature Versions 4 and 2 against AWS's published examples (presigned URLs and signed chunks included), the listing walk against S3's semantics on random trees, XML, checksums against the CRC catalogue's check values |
 | `tess-s3d/tests/e2e.rs` | The gateway against a temporary directory: objects as files, listing, multipart, pruning, authentication, keys that try to leave the bucket |
 
@@ -197,7 +200,8 @@ from the host's disks first, which an SSD does not.
 
 | Step | What it does |
 | --- | --- |
-| `deploy` | Builds `tess`, `tesserad`, `tess-tools` and `tessera.ko` on the first VM from the working tree (not git), installs on every VM |
+| `deploy` | Builds `tess`, `tesserad`, `tess-tools`, `tess-s3d` and `tessera.ko` on the first VM from the working tree (not git), installs on every VM |
+| `check_header`, `check_frames` | Local checks: verifies `kernel/include/tess_kabi.h` matches cbindgen and Rust kernel stack frames stay <= 2048 B without a VM |
 | `debug_verify` | Checks active VM kernels for `CONFIG_PROVE_LOCKING`, `CONFIG_KASAN`, `CONFIG_KCSAN`, and `CONFIG_DEBUG_ATOMIC_SLEEP`, runs `cluster`, `stress`, and `chaos`, and fails on any lockdep/KASAN/KCSAN/atomic-sleep `dmesg` report |
 | `package` | Release packaging instead of a deploy: `dist/package.sh` (committed files at HEAD), `makepkg` on the first VM, `pacman -U` on every VM; checks DKMS built the module for the running kernel and the installed version |
 | `kbuild` | Only builds the module, in a separate directory (compile check) |
@@ -206,6 +210,7 @@ from the host's disks first, which an SSD does not.
 | `cluster` | One file system over every VM's disk, mounted everywhere: coherence of data and namespace under concurrent operations, mmap, flock, xattrs and ACLs, quotas, NFS handles, deleted-but-open files, filesets, snapshots, fsck |
 | `stress` | fsx and fsstress on every node at once, cross-node listing, remount, fsck |
 | `failover` | Cuts a node off the network while it writes: lease expiry, failure detection, journal replay by a survivor, rejoin |
+| `slots` | Online `tess fs add-slots` while mounted under load: refuses a node without a slot, adds a slot live, mounts on the new node, tests failure/recovery of the new slot and fsck |
 | `panic` | Injects a Rust panic on one node (`inject_panic`): the node stops Tessera, is declared failed, survivors recover it and the host keeps running |
 | `copies` | Block copies: a disk stopped while written and repaired, another lost, copy counts changed (data and metadata), a disk failing with I/O errors, a disk removed with `--force`, the replica compare finds and repairs a corrupted copy |
 | `pools` | Placement and migration rules, migration under concurrent appends, add-disk, restripe, remove-disk while mounted |
@@ -242,7 +247,7 @@ writes one report, `target/vm-logs/release/report.md`:
 |---|---|
 | `local` | `cargo fmt --check`, clippy with `-D warnings`, the workspace tests, the generated header |
 | `package` | The release packages (`dist/package.sh`, `dist/arch/PKGBUILD`) built and installed on every VM, the module by DKMS |
-| `harness` | single, cluster, stress, failover, panic, copies, pools, upgrade |
+| `harness` | single, cluster, stress, failover, slots, panic, copies, pools, upgrade |
 | `chaos` | `CHAOS_RUNS` (3) chaos runs of `CHAOS_ROUNDS` (6) rounds, each on freshly restarted VMs |
 | `pjdfstest` | The pjdfstest POSIX compliance suite (238 test files, ~8 800 assertions), then offline `fsck` |
 | `bench` | `tests/vm/bench.sh` (XFS and CephFS, one and three nodes, one and two copies); the table goes in the report |
