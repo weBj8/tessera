@@ -1,7 +1,5 @@
 # Tessera Architecture
 
-**Status:** 1.0
-
 **Scope:** Goals, relation to IBM Storage Scale (GPFS), node roles, storage model (NSDs, failure groups, pools), on-disk format, journaling, distributed tokens, allocation, data path, replication and repair, kernel transport and NSD protocol, cluster configuration and membership, disk leases and fencing, failure handling and recovery, snapshots, filesets, quotas, extended attributes and ACLs, storage pools and policy, administration and parallel jobs, the S3 gateway, encoding and versioning, security, observability, resource limits, scale and performance targets, testing
 
 **License:** GPL-2.0 (the kernel module links into Linux).
@@ -126,7 +124,7 @@ Rules on the Rust side: no `unsafe` outside `tess-kabi`; no panic on a data-depe
 
 These GPFS features are left out. Tessera doesn't offer them, rather than offering part of them.
 
-- **RDMA, multiple data networks, IPv6.** One TCP/IPv4 data network.
+- **RDMA.** Transport is TCP over IPv4 and IPv6 (with up to four data addresses per node for multi-path failover, §13.1).
 - **Shared LUNs** seen by several nodes, several NSD servers per disk, SCSI-3 persistent reservations and NVMe reservations. Each NSD is attached to one node; fencing is by disk leases and by NSD servers refusing non-members (§14.5).
 - **Tiebreaker disks.** Quorum is a Raft majority of quorum nodes only.
 - **Data shipping, MPI-IO hints.** Several nodes write one file at once through byte-range tokens (§9.2), reaching every disk through its NSD server; directories and files do have metanodes (§9.8, §9.9) for metadata updates without handing tokens back and forth.
@@ -136,7 +134,7 @@ These GPFS features are left out. Tessera doesn't offer them, rather than offeri
 - **Encryption, compression, deduplication, erasure coding.**
 - **Online fsck.** `tess fs fsck` runs with the file system unmounted everywhere.
 - **CES protocol nodes for NFS and SMB**, clustered NFS, CES addresses moving between protocol nodes, remote cluster mounts, user ID mapping. Kernel `nfsd` can export a mounted file system. S3 is served by S3 nodes (§18a).
-- **QoS classes and I/O rate limits.**
+- **User/tenant QoS classes and per-fileset I/O rate limits.** (Maintenance block-copy jobs have node-level rate limiting and foreground-aware QoS, §18.2.)
 - **Large clusters.** The design is sized for tens of nodes; nothing stops more, but nothing is tuned or tested for them (§22).
 - **Windows, AIX, macOS clients; FUSE.** Linux only.
 
@@ -244,7 +242,7 @@ The label is 512 bytes, written at byte 4096 and at 64 KiB before the end of the
 - Pool 0, `system`, holds all metadata; its disks have usage `dataAndMetadata` (default), `metadataOnly`, or `descOnly` (holds only a descriptor copy, to give the descriptor a third failure group, §7.2). Further pools (`fast`, `slow`, …) hold file data only; their disks are `dataOnly`.
 - A file system has up to 16 pools, declared at creation; one of them is the default pool for new files.
 - One data pool may be designated the *fast tier pool* (`--fast-tier`, GPFS `fastTierPool=yes`; feature level 9, §18.4). A file's data lives in one pool (`inode.pool`), chosen at creation by placement rules (§17) and moved by migration rules or `tess file migrate`, except when the file carries a `fast_tier_blocks` range (`FAST_TIER_RANGE`): logical blocks below that bound go to the fast tier pool and blocks from it on go to `inode.pool` (spilling to `inode.pool` with `ILL_PLACED` set if the fast tier pool is full). Metadata (inode, indirect blocks, directory blocks, extended attribute block) is always in `system`.
-- Every pool uses the file system's block size, 64 KiB.
+- Metadata blocks are 64 KiB; every data pool uses the file system's regular-file data block size (`64 KiB` to `16 MiB`, §7.6).
 
 ### 6.4 Disk states
 
@@ -321,7 +319,9 @@ The descriptor is the file system's superblock. It lives in the first 1 MiB of t
 | `format_version`, `compat`, `ro_compat`, `incompat` | format version and feature bits (§19.2) |
 | `hash_salt` | key of the directory name hash |
 | `inode_size` | 1 KiB (default) or 2 KiB (`tess fs create --inode-size 2048`) |
+| `data_block_shift` | log2 of regular-file data block size (`16..=24`, i.e. 64 KiB to 16 MiB; 0 in older descriptors means 16, §7.6) |
 | `def_repl_data`, `max_repl_data`, `def_repl_meta`, `max_repl_meta` | copy counts (§12.1) |
+| `log_copies` | journal copies per log slot (0 in older descriptors means `def_repl_meta`, §7.9) |
 | `n_pools`, `n_disks`, `n_regions_meta`, `n_ino_regions` | sizes of the tables and maps |
 | `inode_file_root`, `disk_table`, `pool_table`, `journal_table`, `fileset_table`, `snapshot_table` | block pointers, with every copy, to the system files' first blocks |
 | `log_slots` | number of journals |
@@ -353,7 +353,7 @@ and ends with a 32-byte trailer. Rules:
 
 - A block is accepted only if its CRC, type, owner, generation and logical number all match what the pointer that reached it expects. Directory and allocation map blocks are also checked structurally when read from disk.
 - **Versions.** `lsn` is a version number, not a position in one journal. Each node keeps a version clock: the highest version it has read or written. A commit stamps every block it changes with one more than that clock. Since a node reads a block (under its token) before it changes it, versions of one block only grow, cluster-wide: a Lamport clock. Two copies of a block with different versions show which one missed a write; the scrub and the repair keep the newer one (§12.8).
-- A block that fails its check is read again from its next copy (§12.7); data blocks have no header and no checksum.
+- A block that fails its check is read again from its next copy (§12.7); data blocks have no on-block header, and optional CRC32C checksums for whole-block data writes live in the block pointer (§7.6).
 
 ### 7.4 System files
 
@@ -387,11 +387,11 @@ System files are ordinary inodes to the allocator and the journal: block-mapped,
 
 - The inode file (inode 1) holds fixed-size `inode_size` records (1 KiB by default, or 2 KiB with `tess fs create --inode-size 2048`); inode `i` is at byte `i × inode_size`. Its block 0 is named by the descriptor, and its own record maps the rest. When an inode in an unmapped block is allocated, its block is mapped and up to 63 following unmapped blocks in the same inode region (up to 4,096 inodes total) are speculatively preallocated while `system` has metadata space above its low-space threshold; speculative preallocation stops cleanly before touching the metadata reserve or leaving uncommitted indirect blocks if space runs out.
 - Records are cached, locked and journaled per 2 KiB subblock, so `inode_size` divides the subblock size. With 1 KiB inodes, two adjacent records share one 2 KiB unit; with 2 KiB inodes (`--inode-size 2048`), each inode occupies its own 2 KiB `InodeRec` unit (eliminating cross-inode `InodeRec` token false sharing) and inline data/xattr tail capacity grows from 768 B to 1,792 B.
-- The inode allocation map (inode 13) has 2 bits per inode (`free`, `used`, `used-flagged`, `reserved`) in regions of 65,536 inodes (`n_ino_regions` in the descriptor, up to $2^{20}$ regions / $2^{36}$ inodes). At creation, `n_ino_regions` defaults to one region per 4 GiB of capacity (one inode per 64 KiB, at least 16 regions = 1,048,576 inodes, capped at 1/128 of effective metadata space and 4,096 regions unless `--max-inodes` names a larger limit), and can be raised online (`SET_MAX_INODES`, §18.3). `used-flagged` marks orphans (§10.4) and files with a collapse or insert range in progress (§10.5), so they are found without reading inodes; it is set while either holds.
+- The inode allocation map (inode 13) has 2 bits per inode (`free`, `used`, `used-flagged`, `reserved`) in regions of 65,536 inodes (`n_ino_regions` in the descriptor, up to $2^{20}$ regions / $2^{36}$ inodes). At creation, `n_ino_regions` defaults to one region per 4 GiB of capacity (one inode per 64 KiB, at least 16 regions = 1,048,576 inodes, capped at 1/128 of effective metadata space and 1,024 regions = 67,108,864 inodes unless `--max-inodes` names a larger limit), and can be raised online (`SET_MAX_INODES`, §18.3). `used-flagged` marks orphans (§10.4) and files with a collapse or insert range in progress (§10.5), so they are found without reading inodes; it is set while either holds.
 - Inode numbers are reused; the generation increases on each reuse, so NFS handles `(ino, generation)` stay unique.
 
 ```rust
-struct DiskInode {               // 1 KiB record: fixed part + tail
+struct DiskInode {               // 1 KiB or 2 KiB record: fixed part + tail
     lsn: u64,                    // version (§7.3), crc32c over the record, owner check
     mode: u32, nlink: u32, uid: u32, gid: u32,
     size: u64,
@@ -418,7 +418,7 @@ struct DiskInode {               // 1 KiB record: fixed part + tail
 - The tail holds 48-byte block pointers: the file's first blocks directly, or (with `levels ≥ 1`) the roots of indirect trees. An indirect block (64 KiB, in `system`) holds 1,364 pointers.
 - A free inode's record is free with an empty tail: freeing leaves it so, and allocating the inode starts from such a record whatever the node finds, so a new file never takes over block pointers or usage. A record found otherwise at allocation is one the node should not have (a copy of the unit older than the free, or what the block held before it was the inode file's); it is made free and the kernel log names the inode.
 - **A block a transaction allocates holds nothing of the file system until the transaction applied and its zeroing ran.** The inode file grows into blocks that may still hold what the disk held before, inode records of an earlier file system among it: at the same place (the layout is the same), valid by their checksums and inode numbers. So no read is asked for inside such a block: the transaction that maps an inode file block makes the block's first record and reads nothing ahead of it; a transaction that is undone drops the reads it asked for inside the blocks it allocated; and when a transaction that zeroes a range applies, the clean units the cache holds of that range go, reads of it under way are not installed, and reads queued for it are dropped (their operations ask again, after the zeroing).
-- **Data-in-inode** (feature level 12, §18.4): a regular file whose size fits in `inode_size - 256 - xattr_len` (up to 768 bytes in a 1 KiB inode) stores its bytes directly in the tail (`INLINE_DATA`, `levels = 0`, `nsub = 0`), consuming no data blocks or data quota; growing past the tail capacity, preallocating blocks (`fallocate`), or displacing the tail with inline extended attributes promotes the bytes to logical block 0, and truncating back to zero restores `INLINE_DATA`. A symbolic link whose target fits in the tail keeps it there likewise; a longer one takes one block.
+- **Data-in-inode** (feature level 12, §18.4): a regular file whose size fits in `inode_size - 256 - xattr_len` (up to 768 bytes in a 1 KiB inode, or 1,792 bytes in a 2 KiB inode) stores its bytes directly in the tail (`INLINE_DATA`, `levels = 0`, `nsub = 0`), consuming no data blocks or data quota; growing past the tail capacity, preallocating blocks (`fallocate`), or displacing the tail with inline extended attributes promotes the bytes to logical block 0, and truncating back to zero restores `INLINE_DATA`. A symbolic link whose target fits in the tail keeps it there likewise; a longer one takes one block.
 - **Directory-in-inode** (feature level 13, §7.8, §18.4): a directory whose entries fit in `inode_size - 256 - xattr_len` stores its slot array and entry heap directly in the tail (`INLINE_DATA`, `levels = 0`, `nsub = 0`, `dir_max_depth = 0`), allocating no 64 KiB directory blocks; inserting an entry or inline extended attribute that outgrows the tail spills the entries to logical block 0 (`depth = 0`), and `restripe` compacts depth-0 single-block directories that fit back into the tail.
 - Extended attributes go inline at the end of the tail while they fit without displacing pointers or inline data in use (for block-mapped files at least two pointer slots stay), else in one extended attribute block (§16.4).
 
@@ -533,7 +533,7 @@ GPFS's token manager grants tokens to nodes; a node holding a token caches the o
 
 | Key | Covers | Typical modes |
 |---|---|---|
-| `InodeRec{unit}` | one inode record subblock (two inodes): attributes, tail pointers, inline data | `RO` read, `XW` change |
+| `InodeRec{unit}` | one inode record subblock (two 1 KiB inodes, or one 2 KiB inode): attributes, tail pointers, inline data | `RO` read, `XW` change |
 | `InodeObj{ino}` | every metadata block owned by the inode: directory blocks, indirect blocks, extended attribute block | `RO` read, `XW` change or free |
 | `Range{ino}` | bytes of the file's data in the page cache (byte ranges, §9.2), and its size and mtime | `RO` read, `XW` write |
 | `Open{ino}` | the file is open on the node (pinned while open) | `RO` open, `XW` free an orphan (§10.4) |
@@ -753,7 +753,7 @@ Folios are up to one block (large folios). A single folio or contiguous folio ba
 ```
 write(fd, off, len)
   ├─ pin Range(XW)
-  ├─ reserve blocks if free space is below RAM (§10.6), check quota
+  ├─ draw cluster dirty-data budget (or reserve blocks if exhausted, §10.6), check quota
   ├─ write_begin: read the block only for a partial write of an existing block
   └─ copy in, mark dirty, update size and mtime in the inode
 writeback (writepages):
@@ -843,7 +843,7 @@ With two copies of both data and metadata, the file system stays mounted and com
 
 - **Write**: every copy whose disk is not down is written. A copy on an up disk that fails is retried until it succeeds or its disk is declared down, at most 30 seconds; then the write fails. A copy on a recovering disk is written too; if it fails after 5 seconds of retries, its disk is reported failing (declared down again) and the copy is marked stale.
 - A write that would skip a copy on a disk this node sees as down first checks whether another node is already in a newer configuration epoch (every message carries its sender's epoch); if so it waits, up to 30 seconds, until this node has the new view, in which the disk may be back.
-- **Read**: a copy on a disk attached to this node first (`readReplicaPolicy=local`, the default), else the first copy that is up (`first`). Stale copies and copies on down or recovering disks are never read. On an error the next copy is read.
+- **Read**: a copy on a disk attached to this node first (`readReplicaPolicy=local`, the default), spreading remote reads across online `up` copies by `(ino, logical_block)` hash (§12.5); or the first copy that is up (`first`). Stale copies and copies on down or recovering disks are never read. On an error the next copy is read.
 - **Metadata check**: a metadata block that fails its check (§7.3) is read again from the next copy; the bad copy is rewritten with the good one under the block's token (self-heal, §12.7).
 
 ### 12.4 Missed updates
@@ -926,7 +926,7 @@ All kernel-to-kernel messages share one framing, a 64-byte header followed by th
 | 0 | `magic` u16 | `0x5453` |
 | 2 | `version` u8 | wire major (§19.1) |
 | 3 | `kind` u8 | request, reply, one-way, cancel |
-| 4 | `service` u16, `op` u16 | PING, TOK, TOKREV, NSD services and their operations |
+| 4 | `service` u16, `op` u16 | PING, TOK, TOKREV, NSD, DIR services and their operations |
 | 8 | `flags` u32 | `HAS_BULK`, `BULK_CSUM`, `MAC` |
 | 12 | `status` u16 | error of a reply |
 | 20 | `xid` u64 | request id, unique per sender and boot |
@@ -939,7 +939,7 @@ All kernel-to-kernel messages share one framing, a 64-byte header followed by th
 
 - Frames are checked (magic, version, kind, service, reserved fields, lengths) as soon as the header arrives, before the body is buffered.
 - Bodies have a fixed layout per message, then extension records `{type, len, value}`; an unknown extension with the critical bit makes the receiver reject the message.
-- With the cluster key (§20), every frame after the handshake carries a 16-byte MAC over a per-direction sequence number, header and body.
+- With transport authentication enabled (§20.2), every frame after the handshake carries a 16-byte keyed BLAKE2s MAC derived from the pairwise X25519 + cluster key session secret, covering the per-direction sequence number, header, body and bulk payload.
 - A request with an older epoch than the receiver's is answered `StaleEpoch` (the sender refreshes); a peer in a newer epoch tells the receiver its view is behind (§12.3).
 - Calls to a peer that is down fail with `Shutdown` and are retried by the caller; calls time out after 60 seconds.
 - Frame and block buffers come from per-size pools (up to 1 MiB). Small frames are parsed in place in the receive buffer; outgoing frames with bulk payloads send their header+body, the caller's or server's bulk buffer and the frame trailer by scatter-gather `sendmsg` without assembling a contiguous copy, and incoming NSD bulk payloads stream directly from the socket into the waiting call's destination buffer (`NsdReadReply`) or a pooled serve buffer (`NsdWrite`) with CRC32C computed outside any shared lock. Send queues are bounded (256 MiB per connection; a peer that stops reading is disconnected).
@@ -974,7 +974,7 @@ Peers ping every `ping_ms` (default 1 s) while idle, redial a lost peer every `p
 
 GPFS keeps its configuration in the CCR on the quorum nodes. Tessera keeps it in a Raft group (`tess-raft`, driven by `tesserad`) over the quorum nodes:
 
-- The state is one document: cluster id, name and key fingerprint, nodes (name, id, data address, quorum flag, manager flag, down flag, incarnation), NSDs (name, id, server, device, failure group, availability), file systems (name, id, log slots and their owners, file system manager, disks, pools, default pool, fast tier pool, policy, removed disks, copy counts, read replica policy), parameters (leases, timeouts, automatic policy interval, file heat period and loss), jobs, the S3 gateway's nodes, accounts and buckets (§18a), the document version `epoch`, and the membership epoch `view_epoch`.
+- The state is one document: cluster id, name and key fingerprint, nodes (name, id, primary and additional IPv4/IPv6 data addresses, quorum flag, manager flag, down flag, incarnation, X25519 public key, mounted file systems), NSDs (name, id, server, device, failure group, availability, down reason), file systems (name, id, log slots and their owners, file system manager, disks, pools, default pool, fast tier pool, policy, removed disks, copy counts, log copies, read replica policy, write cache), parameters (leases, timeouts, automatic policy and repack intervals, file heat period and loss, `auto_nsd_start`, `auto_remount`), jobs (`[[job]]`), durable multi-step admin ops (`[[op]]`), the S3 gateway's nodes, accounts and buckets (`[s3]`, §18a), the document version `epoch`, and the membership epoch `view_epoch`.
 - A general change is a compare-and-set on `epoch`: `tess` reads the document, changes it and sends it with the `epoch` it read; the leader commits it only if `epoch` still matches, then raises `epoch`. `view_epoch` (feature level 15) advances only when membership or topology changes: node membership, NSD server/failure-group/availability, file system managers/disks/slots, or transport timeouts (`ping_ms`, `peer_timeout_ms`). Settings-only changes (policy, default copy counts, read replica policy, file heat, policy intervals) raise `epoch` without advancing `view_epoch`, so modules update `MOUNT_PREPARE` without reinstalling the membership view or rejecting in-flight RPCs with `StaleEpoch`.
 - Jobs (`[[job]]`), per-node X25519 key enrollment, runtime node status (`version`, `level`, `mounted`), and S3 gateway configuration (`[s3]`, feature level 15) are updated through dedicated state-machine commands (`ConfigCmd::Job`, `ConfigCmd::S3`) without rewriting the whole document or bumping either `epoch` or `view_epoch`. Each S3 account and bucket carries its own `version` for per-entry compare-and-set, so concurrent changes to different buckets do not conflict, and `s3.rev` advances on every S3 change so gateways notice reloads. Applying a whole-document `ConfigCmd::Cas` merges and preserves concurrent non-epoch state (`s3` accounts/buckets/rev when `prev.s3.rev > candidate.s3.rev`, active `jobs`, enrolled node `pubkey`s when empty in the candidate, runtime node status, and monotonic `policy_wake`) so a concurrent CAS never rolls back committed non-epoch updates.
 - Reads go to the leader, which answers when it can prove it is still the leader.
@@ -982,7 +982,7 @@ GPFS keeps its configuration in the CCR on the quorum nodes. Tessera keeps it in
 - Raft timeouts count only time the daemon could listen. A tick that waited behind a slow write ages the leader's contact with its followers (its lease, §14.4) but fires no timeout: no node gives up an election, a follower its leader, or a leader its term over messages it has not read yet. A write slower than an election timeout then costs at most an election, not a run of elections that never ends in a leader.
 - **Log slot owners.** A file system's journal slots (§8) belong to nodes. A node takes the lowest free slot the first time it prepares a mount of the file system (GPFS assigns a recovery log to each node that mounts), and keeps it; removing a node never moves another node's slot. A file system without free slots refuses a node that has none until `tess fs add-slots` adds some (§18.3). A configuration without recorded owners (made before feature level 8) gives slot `i` to the `i`-th node in id order, which is what the owners are recorded as when they first change; a node without a slot gets no `MOUNT_PREPARE` for that file system but joins the cluster.
 - `tess` talks to the local daemon on `/run/tessera/tesserad.sock`; followers forward to the leader.
-- Each daemon writes the committed document to `/etc/tessera/cluster.toml` (read-only copy, mode 0600).
+- Each daemon writes the committed document to `/etc/tessera/cluster.toml` (read-only copy, mode 0600, with S3 secret keys redacted on nodes not listed in `s3.nodes`, §20.4).
 
 ### 14.2 Quorum
 
@@ -994,7 +994,7 @@ The cluster works while a majority of quorum nodes can talk to each other and el
 - Each node's daemon also probes its local kernel module every second (`STATS_GET`, checking both control-channel responsiveness and a service-workqueue heartbeat incremented on `tm.svc_wq`). If the local module stops answering or its service workqueue stops advancing for half of `failure_ms`, the daemon proactively declares its own node failed within one `failure_ms` rather than waiting for a revoke deadline.
 - When declared failed, `down` is set in the configuration (`view_epoch` advances without it), and its NSDs go down with reason `node_fail` where every block keeps an available copy (§12.6).
 - A node reported for missing a revoke deadline (§9.3) is declared failed the same way, at most once per 90 seconds per node (GPFS expel).
-- A failed node's daemon learns from the committed configuration that it was declared failed, tells its module to expel itself (every mount fails all operations, its tokens are forgotten without being returned, I/O stops), and asks to rejoin: `down` is cleared and its incarnation raised. When `params.auto_remount` is enabled (the default), `tesserad` automatically performs a lazy unmount (`umount -l`) and fresh remount of each withdrawn or expelled mount once the node rejoins (already-open file descriptors on the old superblock remain invalid and must be reopened by applications).
+- A failed node's daemon learns from the committed configuration that it was declared failed, tells its module to expel itself (every mount fails all operations, its tokens are forgotten without being returned, I/O stops), and asks to rejoin: `down` is cleared and its incarnation raised. When `params.auto_remount` is enabled (the default), `tesserad` automatically performs a lazy unmount (`umount -l`) and fresh remount of each expelled mount (and mounts withdrawn by a peer revoke-timeout request) once the node rejoins, while preserving mounts that went read-only on local disk I/O errors (`errors=remount-ro`); already-open file descriptors on the old superblock remain invalid and must be reopened by applications.
 
 ### 14.4 Disk leases
 
@@ -1028,11 +1028,11 @@ A generic netlink family `tessera` (only `CAP_SYS_ADMIN`). Each command carries 
 
 | Command | Purpose |
 |---|---|
-| `SET_MEMBERSHIP` | the view: epoch, members with addresses and incarnations, cluster key, transport parameters |
+| `SET_MEMBERSHIP` | the view: epoch, members with IPv4/IPv6 endpoints, X25519 public keys and incarnations, cluster key, local X25519 private key, transport parameters |
 | `SET_NSDS` | the NSDs this node serves |
-| `MOUNT_PREPARE` | per file system: id, log slot, file system manager, active token managers, disks with NSD ids, servers, device paths and availability, slot owners, policy, copy counts, read policy, file heat settings; only for file systems that assign this node a slot |
+| `MOUNT_PREPARE` | per file system: id, log slot, file system manager, active token managers, disks with NSD ids, servers, device paths and availability, slot owners, policy, copy counts, read policy, write cache, file heat settings; only for file systems that assign this node a slot |
 | `SET_LEASE`, `EXPEL`, `WITHDRAW_FS` | lease; node expel; per-file-system withdraw (§15.5) |
-| `MKFS`, `ADD_DISK`, `ADD_SLOTS`, `SET_MAX_INODES`, `DISK_STATE`, `JOB_STEP`, `FSCK`, `SCRUB`, `POOL`, `ISCAN`, `QUOTA` | administration through a mount or a private handle |
+| `MKFS`, `ADD_DISK`, `ADD_SLOTS`, `SET_MAX_INODES`, `DISK_STATE`, `JOB_STEP`, `FSCK`, `SCRUB`, `POOL`, `ISCAN`, `DSCAN`, `QUOTA`, `FILESET`, `SNAPSHOT` | administration through a mount or a private handle |
 | `STATS_GET`, `METRICS` | status and counters (including failing NSDs and unresponsive holders) |
 
 `tesserad` pushes `SET_NSDS` and `MOUNT_PREPARE` before each new view (`view_epoch`), re-pushes `SET_MEMBERSHIP` whenever the module's epoch differs from `view_epoch` (module reload or view change), re-pushes `MOUNT_PREPARE` alone when only the document `epoch` advances (settings-only change), and polls the module every second.
@@ -1065,7 +1065,7 @@ Clients route each request by `(fs_id, key)` to its current owner; a node that n
 ### 15.3 Partitions and pauses
 
 - A node cut off from the leader's side loses its lease and stops I/O; it is declared failed, recovered, and rejoins as a new incarnation once the network is back.
-- A node frozen (VM paused) may resume after being declared failed: boot-clock expiry and peer-triggered self-fencing (on the first incoming frame, including `Hello`, carrying a newer `mem_epoch`) invalidate its lease and drain in-flight local bios before answering handshakes or serving NSD requests, its remote I/O is refused by NSD servers, and its daemon expels it before renewing (§14.4, §14.5).
+- A node frozen (VM paused) may resume after being declared failed: boot-clock expiry and peer-triggered self-fencing (on the first authenticated incoming frame — verified `HelloReply` or sealed post-handshake frame, or `Hello` only when transport auth is off — carrying a newer `mem_epoch`) invalidate its lease and drain in-flight local bios before answering handshakes or serving NSD requests, its remote I/O is refused by NSD servers, and its daemon expels it before renewing (§14.4, §14.5).
 
 ### 15.4 Whole-cluster restart
 
@@ -1093,18 +1093,18 @@ The other nodes carry on after the usual recovery. On the poisoned node, process
 
 | Failure | Detected by | Effect | Handling | Operator |
 |---|---|---|---|---|
-| Node crash or power loss | leader: no messages for `failure_ms` | its tokens' objects wait ~35 s | expel, lease wait, replay, tokens freed; its disks down | `tess nsd start` its NSDs when it is back |
+| Node crash or power loss | leader: silence + kernel ping loss (or `lease_ms + failure_ms`) | its tokens' objects wait ~35 s | expel, lease/NSD-drain fencing, replay, tokens freed; its disks `down` (`node_fail`) | auto-repaired on rejoin (`auto_nsd_start`), else `tess nsd start` |
 | `tesserad` killed | systemd restarts it; leader if it stays away | none if back within `failure_ms` | module keeps working on its lease | — |
-| Network partition of a node | leader | as a crash for the others; the node's mounts fail | expel; rejoin when the network returns | remount, `tess nsd start` |
-| VM paused | leader | as a crash | expel; fenced by NSD servers and its daemon | remount |
-| Token server node fails | leader | token requests wait | role moves, table rebuilt, failed nodes recovered | — |
+| Network partition of a node | leader | as a crash for the others; the node's mounts fail | expel; rejoin when the network returns | auto-remounted (`auto_remount`) and auto-repaired (`auto_nsd_start`), else remount and `tess nsd start` |
+| VM paused | leader | as a crash | expel; fenced by NSD servers and peer self-fencing | auto-remounted (`auto_remount`), else remount |
+| Token server / FSM node fails | leader | token requests wait | role moves, partitions rebuilt from reports, failed nodes recovered | — |
 | Leader fails | Raft | configuration changes wait an election | new leader | — |
 | Quorum lost | Raft | no configuration changes; leases expire | everything waits | bring quorum nodes back |
-| Disk device errors | I/O path | reads use other copies | disk declared down if redundant, else withdraw | fix device, `tess nsd start` |
+| Disk device errors | I/O path | reads use other copies | disk declared down (`io_error`) if redundant, else withdraw | fix device, `tess nsd start` |
 | Disk lost for good | operator | blocks with one copy unreadable | — | `tess fs remove-disk --force` |
 | Corrupt metadata copy | block check | none (other copy read) | rewritten from a good copy | `tess fs scrub` |
 | All copies of a metadata block bad | block check | operations on that inode fail `EUCLEAN` | mount stays | `tess fs fsck --repair` |
-| Holder does not answer a revoke | revoke deadline (§9.3) | requester waits 45 s of silence, at most 150 s if the holder says it is busy | holder expelled | the holder's log names what the revoke waited for |
+| Holder does not answer a revoke | revoke deadline (§9.3) | requester waits 45 s of silence, at most 150 s if the holder says it is busy | per-FS `WITHDRAW_FS` first; escalated to node expel after 15 s grace | the holder's log names what the revoke waited for |
 | Metadata write error | I/O path | mount read-only | withdraw, journal recovered by another node | fix, remount |
 | Internal error (Rust panic) | panic handler | Tessera stops on that node | node fenced and declared failed, recovered as a crash | report the bug, reboot the node |
 
@@ -1145,7 +1145,7 @@ GPFS user, group and fileset quotas on bytes and inodes, with soft limits, grace
 - Three quota files (inodes 8, 9, 10). Each holds 64-byte **limit records** (by id) and per-log-slot **ledger records**: a node charges only its own ledger, so usage is exact, crash-safe (journaled with the operation) and never moves between nodes.
 - For an id without limits, changes are collected per id and folded into the ledger in the commit that carries the operations.
 - For an id with limits, a node draws **shares** (64 MiB, 1,024 inodes) from the limit record under the id's `Quota` token and charges against them without messages; near the limit, shares shrink to the exact need, and unused shares go back when they exceed twice a share. A soft limit starts a 7-day grace period.
-- Quota is charged when blocks are mapped. Below free space equal to the node's RAM, writes reserve their blocks (§10.6), so `EDQUOT` comes from `write()`.
+- Quota is charged when blocks are mapped. When a node's cluster dirty-data budget is exhausted, writes reserve their blocks immediately (§10.6), so `EDQUOT` comes from `write()`.
 - `tess quota set FS --user|--group|--fileset ID --bytes --inodes`, `tess quota report FS`; offline fsck recounts usage and repairs ledgers.
 
 ### 16.4 Extended attributes
@@ -1211,9 +1211,9 @@ One CLI, `tess`, talking to the local `tesserad` (root only). Every command corr
 | `tess` | GPFS | Function |
 |---|---|---|
 | `cluster create`, `key`, `join-key`, `show`, `status`, `set` | `mmcrcluster`, `mmlscluster`, `mmchconfig` | cluster, key, parameters |
-| `node add`, `remove`, `list`, `status` | `mmaddnode`, `mmdelnode`, `mmgetstate` | nodes |
+| `node add`, `set`, `remove`, `list`, `status` | `mmaddnode`, `mmchnode`, `mmdelnode`, `mmgetstate` | nodes and manager roles |
 | `nsd create`, `list`, `stop`, `start` | `mmcrnsd`, `mmlsnsd`, `mmchdisk stop/start`, `mmlsdisk` | NSDs |
-| `fs create`, `list`, `delete`, `mount`, `prepare` | `mmcrfs` (`-F`), `mmlsfs`, `mmdelfs`, `mmmount` | file systems |
+| `fs create`, `list`, `delete`, `mount`, `prepare`, `set-manager` | `mmcrfs` (`-F`), `mmlsfs`, `mmdelfs`, `mmmount`, `mmchmgr` | file systems and FSM placement |
 | `fs add-disk`, `remove-disk [--force]` | `mmadddisk`, `mmdeldisk [-p]` | disks while mounted |
 | `fs add-slots` | recovery logs added as nodes mount | log slots while mounted (§18.3) |
 | `fs set-max-inodes` | `mmchfs --inode-limit` | raise maximum inodes while mounted (§18.3) |
@@ -1232,7 +1232,7 @@ One CLI, `tess`, talking to the local `tesserad` (root only). Every command corr
 | `job list`, `wait`, `cancel` | (`mmrestripefs` progress) | jobs |
 | `upgrade status`, `commit` | `mmchconfig release=LATEST` | rolling upgrade |
 | `metrics` | `mmperfmon query` | counters |
-| `s3 node add`, `remove`, `s3 set`, `s3 show` | `mmchnode --ces-enable`, `mmces service enable S3`, `mms3 config change` | S3 nodes and settings (§18a) |
+| `s3 node add`, `remove`, `list`, `s3 set`, `s3 show` | `mmchnode --ces-enable`, `mmces service enable S3`, `mms3 config change` | S3 nodes and settings (§18a) |
 | `s3 account create`, `list`, `update`, `delete` | `mms3 account create`, `list`, `update`, `delete` | S3 accounts |
 | `s3 bucket create`, `list`, `delete` | `mms3 bucket create`, `list`, `delete` | S3 buckets |
 
@@ -1432,12 +1432,15 @@ Encryption of data at rest, X.509 certificate authorities, admin roles and audit
 |---|---|
 | `tessera_membership_epoch`, `tessera_lease_remaining_seconds` | — |
 | `tessera_rpc_calls_total`, `tessera_rpc_errors_total` | — |
-| `tessera_io_ops_total`, `tessera_io_bytes_total`, `tessera_io_errors_total`, `tessera_io_seconds_total` | fs |
+| `tessera_io_ops_total`, `tessera_io_bytes_total` | fs, op (`read`, `write`) |
+| `tessera_io_errors_total`, `tessera_io_seconds_total` | fs |
 | `tessera_token_acquire_total`, `tessera_token_acquire_seconds_total`, `tessera_token_revokes_total`, `tessera_token_cached` | fs |
+| `tessera_barrier_xw_total` | fs |
 | `tessera_metadata_cache_bytes`, `tessera_metadata_dirty_bytes` | fs |
 | `tessera_journal_commits_total`, `tessera_journal_bytes_total` | fs |
 | `tessera_fs_size_bytes`, `tessera_fs_free_bytes` | fs |
 | `tessera_prefetch_ios_total`, `tessera_prefetch_ranges_total` | fs |
+| `tessera_op_retries_bucket`, `tessera_op_retries_count` | fs, le (`0`, `1`, `2`, `3`, `7`, `+Inf`) |
 | `tessera_nsd_up` (1 up, 0.5 recovering, 0 down; from the configuration) | nsd |
 | `tessera_job_chunks_done`, `tessera_job_chunks_total`, `tessera_job_failed` | fs, job |
 
@@ -1462,7 +1465,7 @@ Encryption of data at rest, X.509 certificate authorities, admin roles and audit
 | Disks per file system | 2^31 − 1; 256 per mount without a remount |
 | Pools per file system | 16 |
 | Copies per block | 3 |
-| File size | ≈ 1.1 PiB with four indirect levels (`max_file_size`), at most 2^63 − 1 |
+| File size | up to 2^63 − 1 (`i64::MAX`), bounded by four indirect levels (`max_file_size`) |
 | Name length | 255 bytes |
 | Extended attributes per inode | 64 KiB in total |
 | Filesets per file system | about 500 |
@@ -1495,7 +1498,7 @@ On the benchmark setup of `docs/benchmarks.md` (per-VM caps on disk, network and
 
 - `tess-format` and `tess-proto`: encode/decode round trips and layout tests for every on-disk and wire structure.
 - `tess-s3`: request parsing, Signature Versions 4 and 2 (AWS's published examples), aws-chunked decoding, checksums, key validation and the listing walk against in-memory trees; `tess-s3d` against a directory of the build machine's file system.
-- `tess-core`: the file system logic runs against in-memory disks (`tests/fs.rs`), several mounts of one file system with tokens and crashes (`tests/shared.rs`), and the transport, token and recovery state machines over a simulated network that drops, partitions and freezes nodes (`tests/net.rs`), and the token protocol model (`tests/tokmodel.rs`). `tess-raft` runs over a simulated lossy, partitioning, crashing network.
+- `tess-core`: the file system logic runs against in-memory disks (`tests/fs.rs`), multi-threaded shared-lock foreground concurrency tests (`tests/concurrent.rs`), several mounts of one file system with tokens and crashes (`tests/shared.rs`), the transport, token and recovery state machines over a simulated network that drops, partitions and freezes nodes (`tests/net.rs`), the token protocol model (`tests/tokmodel.rs`), and multi-scale/multi-latency token handoff tests (`tests/tok_handoff.rs`). `tess-raft` runs over a simulated lossy, partitioning, crashing network (`tests/raft.rs`) and under simulated slow disk fsyncs (`tests/slow_disk.rs`).
 - Every bug found on the VMs gets a unit test that fails without the fix where the core can reproduce it.
 
 ### 23.2 Fuzzing and static checks
@@ -1512,6 +1515,7 @@ There is no simulator for the kernel side. `tests/vm/harness.sh` drives three in
 | `cluster` | three nodes on one file system: data and namespace coherence under concurrent operations, mmap, locks, xattrs, ACLs, quotas, NFS handles, deleted-but-open files, filesets, snapshots, fsck |
 | `stress` | fsx and fsstress on every node at once, remount, fsck |
 | `failover` | a node cut off while it holds tokens and writes: failure detection, lease, replay, rejoin |
+| `slots` | online `tess fs add-slots` while mounted under load, mount on a new node, failure/recovery of the new slot, fsck |
 | `panic` | injects a Rust panic on one node: the node stops Tessera, is declared failed, survivors recover it and the host keeps running |
 | `copies` | block copies: a disk stopped while written and repaired, the other copy lost, copy counts changed, I/O errors, a disk lost and removed, replica compare and repair |
 | `pools` | placement and migration, add and remove disks while mounted and written, restripe |
@@ -1557,7 +1561,7 @@ A release passes every step, the pjdfstest POSIX compliance suite, chaos three r
 | Recovery of a withdrawn mount | Like a failed node, without expelling it | §15.5 |
 | Journal | Physical commit groups and physiological logical redo records (`UnitPatch`, feature level 14), checkpoint before giving up a token | §8 |
 | Data block size | Selectable at creation (`64 KiB` to `16 MiB`, 32 subblocks); metadata stays 64 KiB | §7.6 |
-| Admin authentication | One cluster key, MACs, replay guard | §20.2 |
+| Transport & admin authentication | Per-node X25519 identity + cluster key, keyed BLAKE2s MACs (covering bulk NSD data), monotonic sequence replay guard | §20.2 |
 | S3 | GPFS CES S3 (NooBaa NSFS): objects are files, buckets directories, accounts user IDs; a process of its own on S3 nodes; plain HTTP behind a TLS proxy | §18a |
 
 ---

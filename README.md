@@ -16,52 +16,80 @@ is no metadata server. Blocks are replicated over failure groups.
 | [docs/benchmarks.md](docs/benchmarks.md) | Benchmark results: tessera against XFS and CephFS on the test VMs, and what limits them |
 | [docs/tessera-architecture.md](docs/tessera-architecture.md) | The design, section by section against IBM Storage Scale; section numbers (§) in code, help texts and these documents refer to it |
 
+> [!WARNING]
+> **Disclaimer:** Although Tessera runs stably in our own production environment,
+> that does not mean it can yet be considered generally stable. **Use it at your
+> own risk.**
+
 ## Status
 
-Version 1.4 (`v1.4.4`, crate version `1.4.4`): a working, stable subset of IBM Storage
-Scale for Linux hosts and clusters, at or above CephFS on the benchmarks.
-Tested on a three-node cluster of VMs (`tests/vm/harness.sh all`, chaos
-rounds, the pjdfstest POSIX compliance suite):
+Version 1.6 (`v1.6.2`, crate version `1.6.2`, feature level 15): a working
+subset of IBM Storage Scale for Linux hosts and clusters, at or above CephFS on
+the benchmarks. Tested on a three-node cluster of VMs (`tests/vm/harness.sh all`,
+chaos rounds, the pjdfstest POSIX compliance suite, lockdep/KASAN/KCSAN
+verification):
 
 - one POSIX file system mounted on every node at once, coherent across
-  nodes: data, sizes and times, namespace operations (rename, hard links,
-  symlinks, `O_EXCL`), shared writable `mmap`, cluster-wide `flock`/`fcntl`
-  locks, xattrs and POSIX ACLs, NFS export, `fallocate`, `SEEK_DATA`/`SEEK_HOLE`,
-  `fiemap`, async `O_DIRECT`, `O_TMPFILE`;
-- GPFS-aligned data-in-inode and 2 KiB data subblocks (tail fragments): small
-  regular files (up to 768 B) reside directly in the 1 KiB inode record tail
-  with zero data-block I/O, larger files pack tail fragments at 2 KiB subblock
-  granularity (32 subblocks per 64 KiB block) with in-place growth, and online
-  `tess fs restripe` / `migrate` compacts pre-1.4 blocks in place;
+  nodes: data, sizes and monotonic `ctime`, namespace operations (rename, hard
+  links, symlinks, `O_EXCL`), shared writable `mmap`, cluster-wide
+  `flock`/`fcntl` locks, xattrs and POSIX ACLs, NFS export, `fallocate`,
+  `SEEK_DATA`/`SEEK_HOLE`, `fiemap`, async `O_DIRECT`, `O_TMPFILE`, and
+  parallel recursive removal (`tess rm -rf`);
+- sharded concurrent metadata engine and lockless read/lookup fast paths:
+  shared-lock foreground metadata operations (`&Fs`) over 64-way sharded
+  metadata cache/tokens/allocations, lockless `statCache`, RCU directory entry
+  cache (`dircache`), cached `Open(RO)` and `Range(RO)` pins, selectable
+  regular-file data block sizes (`64 KiB` to `16 MiB`, `--block-size`), and
+  optional `2 KiB` inodes (`--inode-size 2048`) to eliminate cross-inode
+  `InodeRec` false sharing;
+- GPFS-aligned data-in-inode, directory-in-inode and data subblocks (tail
+  fragments): small regular files and small directories (`INLINE_DATA`, up to
+  768 B in 1 KiB inodes or 1,792 B in 2 KiB inodes) reside directly in the
+  inode record tail with zero extra block I/O, larger files pack tail
+  fragments at subblock granularity with in-place growth, and online
+  `tess fs restripe` / `migrate` compacts oversized tails and single-block
+  directories in place;
 - GPFS-aligned distributed token management and file system manager (FSM)
   separation: 64 HRW-sharded token partitions spread across `--manager` nodes
-  with incremental live rebalancing (`tess node set --manager/--no-manager`) and
-  online FSM migration (`tess fs set-manager`);
-- per-node metadata journals and node failure recovery: a failed node is
-  fenced by its disk lease, a survivor replays its journal and the others
-  carry on, and the node rejoins;
-- the cluster configuration replicated by Raft in `tesserad` on the quorum
-  nodes, an authenticated multi-lane kernel transport (shared cluster key,
-  zero-copy NSD bulk framing);
+  with incremental live rebalancing (`tess node set --manager/--no-manager`),
+  online FSM migration (`tess fs set-manager`), bounded token caches
+  (`max_tokens` + kernel shrinker), batched directory metanode forwarding
+  (`DirOpBatch`) with durable `DirDedup` idempotency rings, and file metanodes;
+- per-node metadata journals and resilient failure recovery: physiological
+  logical redo records (`UnitPatch`, feature level 14), independent
+  `--log-copies` with local slot placement, `MoveIntent` crash-safe
+  relocation, epoch-bound leases with peer-triggered self-fencing and NSD
+  server view-drain confirmation, dual-signal failure detection, per-FS
+  withdraw escalation with `auto_remount`, automatic `node_fail` NSD repair
+  (`auto_nsd_start`), and durable coordinator-driven `remove-disk` / `nsd start`
+  operations;
+- cluster configuration replicated by Raft in `tesserad` on the quorum nodes
+  (with separate `view_epoch` and per-entry S3 CAS), multi-path TCP over IPv4
+  and IPv6 (up to 4 `--data` endpoints per node with automatic failover),
+  per-node X25519 identity mixed with the cluster key, and keyed BLAKE2s MAC
+  authentication covering headers, bodies and bulk NSD payloads;
 - replication and hybrid tiering as in GPFS: one to three copies of each data
   and metadata block on disks of different failure groups (per file for data),
-  a lost failure group skipped and repaired by a job when it returns, and a
-  replica compare (`tess fs scrub`); storage pools with occupancy `LIMIT`
-  spill, per-file `FAST_TIER_RANGE` offset tiering, uncached-read `FILE_HEAT`
-  tracking, `GROUP POOL` bidirectional repacking and `tesserad` automatic
-  watermark migration; adding, removing and restriping disks while mounted, as
-  parallel jobs; log slots and maximum inodes (`tess fs set-max-inodes`)
-  expanded while mounted;
+  opt-in per-FS data block CRC32C (`--data-csum`) with automatic scrub
+  arbitration (`tess fs scrub --repair`) and optional read verification
+  (`data_csum_read`), cluster-wide dirty-data budgets for `ENOSPC` guarantees,
+  storage pools with occupancy `LIMIT` spill, per-file `FAST_TIER_RANGE`
+  offset tiering, uncached-read `FILE_HEAT` tracking, `GROUP POOL`
+  bidirectional repacking and `tesserad` automatic watermark/repack migration;
+  adding, removing (including online disk removal with snapshots) and
+  restriping disks while mounted as prioritized parallel jobs; log slots and
+  maximum inodes (`tess fs set-max-inodes`) expanded while mounted;
 - user, group and fileset quotas; GPFS-aligned dependent and independent
   filesets with unlinked creation, junctions (`tess fileset link` / `unlink`),
   nested sub-filesets (`--inode-space`), resumable non-empty unlinked deletion
   and native per-independent-space inode caps (`--max-inodes` / `set-max-inodes`);
   global and fileset snapshots, up to 256 at once;
 - an S3 gateway on chosen nodes (as GPFS CES S3): buckets are directories,
-  objects are files, accounts are user IDs;
+  objects are files, accounts are user IDs, with zero-copy block donation for
+  multipart uploads, bounded-memory listing, and S3 secret scoping to S3 nodes;
 - offline `fsck`, Prometheus metrics, rolling upgrades with feature levels.
 
-What 1.0 leaves out of GPFS (RDMA, shared LUNs, encryption, AFM, …) is
+What Tessera leaves out of GPFS (RDMA, shared LUNs, encryption, AFM, …) is
 listed in the architecture's non-goals (§2).
 
 ## Layout
@@ -90,7 +118,7 @@ listed in the architecture's non-goals (§2).
 | --- | --- |
 | `tessera.ko` | The file system: `mount -t tessera NAME DIR` (after `tess fs prepare NAME`) or `tess fs mount NAME DIR` |
 | `tesserad` | The per-node daemon (systemd or OpenRC service `tesserad`). Runs this node's member of the configuration store, serves `tess` on `/run/tessera/tesserad.sock`, keeps the module's view of the cluster up to date, serves metrics on port 9273 |
-| `tess` | `cluster` (`create`, `key`, `join-key`, `show`, `status`, `set`), `node` (`add`, `remove`, `list`, `status`), `nsd` (`create`, `list`, `stop`, `start`), `fs` (`create`, `delete`, `list`, `mount`, `prepare`, `add-disk`, `remove-disk`, `add-slots`, `set-copies`, `set-read-replica`, `set-write-cache`, `restripe`, `migrate`, `scrub`, `fsck`), `quota`, `pool`, `file` (`pool`, `migrate`, `copies`, `set-copies`), `policy`, `fileset`, `snapshot`, `job`, `upgrade`, `metrics`, `s3` (`node`, `set`, `show`, `account`, `bucket`) |
+| `tess` | `cluster` (`create`, `key`, `join-key`, `show`, `status`, `set`), `node` (`add`, `set`, `remove`, `list`, `status`), `nsd` (`create`, `list`, `stop`, `start`), `fs` (`create`, `delete`, `list`, `mount`, `prepare`, `add-disk`, `remove-disk`, `add-slots`, `set-max-inodes`, `set-manager`, `set-copies`, `set-read-replica`, `set-write-cache`, `restripe`, `migrate`, `scrub`, `fsck`), `quota`, `pool`, `file` (`pool`, `migrate`, `copies`, `set-copies`, `set-fast-range`), `policy`, `fileset`, `snapshot`, `job`, `upgrade`, `metrics`, `s3` (`node`, `set`, `show`, `account`, `bucket`), `rm` |
 | `tess-tools` | `label`, `show-label`, `mkfs`, `dump`, `fsck`, `quota`: work on disks or images directly, without the module |
 | `tess-s3d` | The S3 gateway (service `tess-s3d`): serves buckets that are directories and objects that are files of the mounted file systems on the nodes named S3 nodes, as GPFS CES S3 does |
 
@@ -101,7 +129,7 @@ kernel's headers and a Rust toolchain matching the kernel's Rust build
 (`RUSTC_BOOTSTRAP` and `-Zbuild-std` are used for `core` and `alloc`):
 
 ```sh
-cargo build --release -p tess-cli -p tesserad -p tess-tools
+cargo build --release -p tess-cli -p tesserad -p tess-tools -p tess-s3d
 make -C kernel                    # tessera.ko against /lib/modules/$(uname -r)/build
 cargo test --workspace
 ```

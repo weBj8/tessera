@@ -17,15 +17,18 @@ it, each node has a few local files and `tesserad`'s command-line options.
 name = "prod"
 id = "45ba75dd60d2e926d786d87f1214ccfb"
 epoch = 12
-level = 1
+view_epoch = 12
+level = 15
 
 [[node]]
 id = 1
 name = "node1"
 data = "10.0.0.1:1191"
 quorum = true
-version = "0.1.0"
-level = 1
+manager = true
+version = "1.6.2"
+level = 15
+pubkey = "…"
 
 [[nsd]]
 name = "d1"
@@ -67,13 +70,16 @@ peer_timeout_ms = 5000
 | --- | --- | --- |
 | `id` | `tess node add --id` (default the smallest free id) | Node id, 1 or more. A node's log slot is its position in id order |
 | `name` | `tess node add NAME` | Host name: `tesserad` finds its own entry by it (or by `--node`) |
-| `data` | `--data ip[:port]` | Data network endpoint, IPv4, default port 1191: kernel transport and NSD traffic. The module listens only on this address |
+| `data` | `--data ip[:port]` or `[ipv6][:port]` | Primary data network endpoint, IPv4 or IPv6, default port 1191: kernel transport and NSD traffic (§13.1) |
+| `data_addrs` | repeated `--data` (up to 3 additional) | Additional IPv4/IPv6 data endpoints for multi-path failover (up to 4 total). The module listens on every configured local endpoint (§13.1) |
 | `quorum` | `--quorum` | A voting member of the configuration store. Use 3 or 5 quorum nodes |
 | `manager` | `--manager`, `tess node set --manager/--no-manager` | Candidate for file system manager failover and distributed token manager partitions (§9.7, feature level 10; independent of `quorum`, enabled on the initial node of `tess cluster create`) |
 | `down` | the store's leader | Declared failed (§14.3); left out of the membership until it rejoins |
 | `incarnation` | the store's leader | Bumped every time the node rejoins after `down` |
-| `admin_port` | (tests) | `tesserad` admin port when it isn't 1192; the admin address is the data address with this port |
+| `admin_port` | (tests) | `tesserad` admin port when it isn't 1192; the admin address is the primary data IP with this port |
 | `version`, `level` | the node's `tesserad` | Build version and feature level it reported when it last started |
+| `mounted` | the node's `tesserad` | File systems currently mounted read-write on this node (used for policy coordinator selection, §17.3) |
+| `pubkey` | the node's `tesserad` | Per-node X25519 identity public key (64 hex digits, §20.2), enrolled trust-on-first-use from `/var/lib/tessera/node.key` |
 
 ### `[[nsd]]`
 
@@ -85,6 +91,7 @@ peer_timeout_ms = 5000
 | `device` | `--device` | Device path on `server`. Use a stable path (`/dev/disk/by-id/…`) |
 | `fg` | `--fg` (default the server's node id) | Failure group (§6.2) |
 | `state` | `tess nsd stop/start`, the store's leader | `up` (omitted), `down` or `recovering` (its copies being repaired, §12.7) |
+| `down_reason` | `tess nsd stop`, the store's leader | Why the NSD is `down`: `admin`, `node_fail` (eligible for `auto_nsd_start`), or `io_error`; omitted when `up` (§6.4) |
 
 ### `[[fs]]`
 
@@ -92,13 +99,15 @@ peer_timeout_ms = 5000
 | --- | --- | --- |
 | `name` | `tess fs create NAME` | File system name; `mount -t tessera NAME DIR` |
 | `id` | `tess fs create` | 128-bit id, in every disk's descriptor |
-| `log_slots` | `--slots` (default 8) | Number of metadata journals; at least the number of nodes that mount |
+| `log_slots` | `--slots` (default 8), `tess fs add-slots` | Number of metadata journals (at most 32); at least the number of nodes that mount |
+| `slots` | `tess fs prepare/mount` (feature level 8+) | Owner node id of each log slot (`0` if free; §14.1) |
 | `token_server` | `--token-server` / `--manager` (default the lowest manager/node id), `tess fs set-manager` | Node running the file system manager (recovery, allocation, global keys); fails over stickily to the lowest-id online manager if it fails (§9.7, §15.2) |
 | `disks` | `--nsd` (repeated), `tess fs add-disk` | Disks in index order. A disk is one NSD name (replication is per block, §12), optionally followed by `@pool` and `:dataOnly`, `:metadataOnly`, `:dataAndMetadata` (default) or `:descOnly` (a descriptor copy only) |
 | `pools` | `--pool` (repeated) | Pools after `system`, in id order; at most 15 |
 | `default_pool` | `--default-pool` | Pool for new files without a placement rule (default `system`) |
 | `fast_tier_pool` | `--fast-tier` | Fast tier pool for per-file offset tiering (`FAST_TIER_RANGE`, §6.3, §17.2; feature level 9) |
 | `policy` | `tess policy set` | Policy rules (§17), checked when set, picked up at once by every mounted node |
+| `policy_wake` | `tesserad` | Monotonic counter bumped when any node hits data-pool `NoSpace` to trigger an automatic watermark pass (§17.3) |
 | `removed` | `tess fs remove-disk` | 1-based indices of removed disks; they keep their place in `disks` and hold nothing |
 | `data_copies`, `max_copies` | `--copies`, `--max-copies`, `tess fs set-copies` | Default and maximum data copies per block (0 = create-time default / 3) |
 | `meta_copies`, `max_meta_copies` | `--meta-copies`, `--max-meta-copies`, `tess fs set-copies --meta` | Default and maximum metadata copies per block (0 = create-time default / 3) |
@@ -106,8 +115,14 @@ peer_timeout_ms = 5000
 | `read_replica` | `tess fs set-read-replica` | Which copy to read: `local` (default, omitted) or `first` |
 | `write_cache` | `tess fs set-write-cache` | Journal write-cache threshold in bytes (§8.6): `0` (off, omitted) to `65536` (`64K` by default at creation) in 4 KiB steps |
 
-Fixed at format time in this build: 64 KiB blocks with 2 KiB subblocks,
-1 KiB inodes, 16 MiB journals per slot (`--journal-mib`).
+Stored in the on-disk descriptor at format time (`tess fs create`): metadata
+blocks are 64 KiB (32 subblocks of 2 KiB); regular-file data block size is
+selectable from `64K` to `16M` (`--block-size`, default `64K`, §7.6); inode
+record size is `1024` (default) or `2048` (`--inode-size`, §7.5); optional
+whole-block data CRC32C checksums are enabled with `--data-csum` (§7.6);
+journals default to 16 MiB per slot (`--journal-mib`); and maximum inodes
+default to one per 64 KiB of capacity (1M to 64M automatically, or
+`--max-inodes`) and can be raised online (`tess fs set-max-inodes`).
 
 ### `[params]`
 
@@ -121,7 +136,7 @@ Set with `tess cluster set`:
 | `peer_timeout_ms` | `--peer-timeout-ms` | 5000 | Kernel transport: a peer silent this long is treated as down and calls to it fail, so nobody waits on a frozen node. At least `2 × ping_ms` |
 | `auto_policy_secs` | `--auto-policy-secs` | 60 | Watermark check interval for automatic policy migration (§17.3); `0` turns automatic runs off |
 | `auto_nsd_start` | `--auto-nsd-start` | true | Automatically repair and restart NSDs marked `down` due to `node_fail` once their server rejoins (§6.4) |
-| `auto_remount` | `--auto-remount` | true | Automatically lazy-unmount and remount withdrawn or expelled mounts after rejoin (§14.3, §15.5) |
+| `auto_remount` | `--auto-remount` | true | Automatically lazy-unmount and remount expelled mounts (and mounts withdrawn by a peer revoke-timeout request) after rejoin; mounts that went read-only on local disk I/O errors (`errors=remount-ro`) are preserved (§14.3, §15.5) |
 | `auto_repack_secs` | `--auto-repack-secs` | 0 | Periodic full policy repack interval in seconds on the file system's coordinator (§17.3); `0` turns scheduled repacks off |
 | `file_heat_period_mins` | `--file-heat-period-mins` | 0 | `FILE_HEAT` tracking period in minutes (§17.4, feature level 9); `0` disables tracking |
 | `file_heat_loss_pct` | `--file-heat-loss-pct` | 10 | Percentage of `FILE_HEAT` an unaccessed file loses per tracking period (1 to 99) |
@@ -159,6 +174,7 @@ path = "/mnt/fs1/projects/data"
 
 | Key | Set by | Meaning |
 | --- | --- | --- |
+| `s3.rev` | every S3 change (feature level 15+) | Monotonic S3 configuration revision bumped without advancing `cluster.epoch` or `view_epoch` (§14.1, §18a.1) |
 | `s3.nodes` | `tess s3 node add`, `remove` | Nodes whose `tess-s3d` serves S3 |
 | `s3.port` | `tess s3 set --port` | HTTP port of `tess-s3d` (default 6001) |
 | `s3.domains` | `tess s3 set --domain` | Domains of virtual-hosted-style requests (`bucket.DOMAIN`) |
@@ -167,22 +183,38 @@ path = "/mnt/fs1/projects/data"
 | `account.new_buckets_path` | `--new-buckets-path` | Where the account's CreateBucket makes directories; empty: it can't create buckets |
 | `account.key` | `create`, `update --add-key`, `--remove-key` | One or two access keys (20-character id, 40-character secret) |
 | `account.anonymous` | `create --anonymous` | The anonymous account (no keys; at most one): unsigned requests run as it, where a policy allows `*` |
+| `account.version` | per-entry S3 CAS (feature level 15+) | Per-account compare-and-set version |
 | `bucket.name`, `account`, `path` | `tess s3 bucket create`, CreateBucket | The bucket, its owner and its directory (absolute; buckets don't nest) |
 | `bucket.created` | CreateBucket | S3 made the directory: DeleteBucket removes it |
 | `bucket.policy` | PutBucketPolicy | The bucket policy, JSON (at most 20 KiB) |
 | `bucket.versioning` | PutBucketVersioning | `Enabled` or `Suspended`; absent: never versioned |
 | `bucket.lifecycle` | PutBucketLifecycleConfiguration | The lifecycle rules, XML |
+| `bucket.version` | per-entry S3 CAS (feature level 15+) | Per-bucket compare-and-set version |
 
-The secret keys are why `/etc/tessera/cluster.toml` and the Raft files are
-root's only.
+`tesserad` redacts S3 secret keys before pushing the configuration to nodes
+not listed in `s3.nodes` and before exporting `/etc/tessera/cluster.toml` on
+them (§20.4). Raft files and `/etc/tessera/cluster.toml` remain root-only
+(mode 0600).
 
 ### `[[job]]`
 
-Admin jobs (`tess fs restripe|migrate|remove-disk`) live in the
-configuration so that any node can pick up their chunks: id, file system,
-kind, state (`running`, `done`, `failed`, `cancelled`), progress, and which
-node holds which chunk. The last 32 finished jobs are kept. `tess job list`
-shows them.
+Admin jobs (`tess fs restripe|migrate|remove-disk|set-copies`, `tess nsd start`,
+`tess policy run`) live in the configuration so that any mounting node can pick
+up their chunks: id, file system, kind, state (`running`, `paused`, `done`,
+`failed`, `cancelled`), progress, and which node holds which chunk. At feature
+level 15+, strictly higher-priority jobs (`repair` > `empty-disk` >
+`replicate`/`replicate-meta`/`restripe`/`migrate` > `policy`) preempt lower-priority
+running jobs to `paused` and resume them automatically on completion (§18.2).
+The last 32 finished jobs are kept. `tess job list` shows them.
+
+### `[[op]]`
+
+Durable multi-step administrative operations (`remove_disk` and `nsd_start`,
+feature level 15+, §18.3) live in the configuration and are driven by
+`tesserad` through idempotent stages (`mark` → `move` → `remove` → `config` for
+disk removal; `recovering` → `repair` → `up` for NSD start), so killing the
+CLI, coordinator or Raft leader mid-way resumes cleanly without manual cleanup.
+The last 32 finished operations are kept.
 
 ## Mount options
 
@@ -209,7 +241,8 @@ Node settings of `tessera.ko`, in `/etc/modprobe.d/tessera.conf`
 | `max_tokens` | 0 | Per-mount cached token cap (§9.5, GPFS `maxFilesToCache`): `0` auto-sizes `clamp(totalram / 32 KiB, 16384, 524288)` (~131,072 on 4 GiB); writing `1024..=4194304` in `/sys/module/tessera/parameters/max_tokens` updates all active mounts online |
 | `job_workers` | 4 | Files this node moves at once in a block copy job (repair, replication, restripe, disk emptying, migration; §18.2, GPFS `pitWorkerThreadsPerNode`), and default worker count (`1..=16`) for `tess policy run` and automatic policy passes (§17.3). 1 to 64 |
 | `job_mibps` | 0 | Cap on this node's block copy job I/O in MiB/s (GPFS QoS, the maintenance class); 0 for none |
-| `job_qos` | Y | Foreground-aware maintenance QoS (§18.2, GPFS `mmchqos --qos maintenance`): scales job I/O down to 25% of `job_mibps` (or 64 MiB/s when `job_mibps` is 0) and yields `ISCAN` batches early while foreground VFS I/O was active within the last 250 ms |
+| `job_qos` | Y | Foreground-aware maintenance QoS (§18.2, GPFS `mmchqos --qos maintenance`): scales job I/O down to 25% of `job_mibps` (or 64 MiB/s when `job_mibps` is 0) and yields `ISCAN`/`DSCAN` batches early while foreground VFS I/O was active within the last 250 ms |
+| `data_csum_read` | N | Verify stored CRC32C checksums on read for checksummed data blocks on `--data-csum` file systems and fall back to surviving replicas on mismatch (§7.6) |
 
 ## `tesserad`
 
@@ -228,7 +261,7 @@ Options:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--state-dir` | `/var/lib/tessera` | Durable state: identity (`node.toml`), Raft log and snapshots (`raft/`), cluster key (`cluster.key`) |
+| `--state-dir` | `/var/lib/tessera` | Durable state: identity (`node.toml`), per-node X25519 private key (`node.key`), Raft log and snapshots (`raft/`), cluster key (`cluster.key`) |
 | `--socket` | `/run/tessera/tesserad.sock` | Local API socket for `tess` |
 | `--export` | `/etc/tessera/cluster.toml` | Read-only copy of the committed configuration |
 | `--node` | the host name | This node's name in the configuration |
@@ -279,9 +312,10 @@ node an S3 node. Options, in `TESS_S3D_OPTS` of `/etc/default/tess-s3d`
 | Path | What |
 | --- | --- |
 | `/var/lib/tessera/node.toml` | This node's identity (cluster id, node id), written when it first joins |
+| `/var/lib/tessera/node.key` | This node's 32-byte X25519 identity private key (mode 0600), generated on startup; its public key is enrolled in `node.pubkey` (§20.2) |
 | `/var/lib/tessera/raft/` | Raft hard state, log and snapshots (`hs`, `log`, `snap`), fsynced |
 | `/var/lib/tessera/cluster.key` | The 32-byte cluster key (mode 0600): `tess cluster create` or `tess cluster join-key` |
-| `/etc/tessera/cluster.toml` | Copy of the committed configuration |
+| `/etc/tessera/cluster.toml` | Copy of the committed configuration (mode 0600; S3 secret keys redacted on non-S3 nodes) |
 | `/run/tessera/tesserad.sock` | `tess` API socket |
 | `/lib/modules/$KVER/extra/tessera.ko` | The module (`install.sh`) |
 | `/etc/systemd/system/tesserad.service` | The systemd unit (`install.sh` on systemd) |
@@ -291,6 +325,7 @@ node an S3 node. Options, in `TESS_S3D_OPTS` of `/etc/default/tess-s3d`
 | `/var/log/tesserad.log`, `/var/log/tesserad.err` | OpenRC daemon stdout and stderr (root-only; arrange rotation with host tools); systemd uses `journalctl -u tesserad` |
 | `/etc/systemd/system/tess-s3d.service`, `/etc/init.d/tess-s3d` | The S3 gateway's service (`install.sh`) |
 | `/etc/default/tess-s3d`, `/etc/conf.d/tess-s3d` | Optional gateway options (`TESS_S3D_OPTS`) |
+| `/var/log/tess-s3d.log`, `/var/log/tess-s3d.err` | OpenRC S3 gateway stdout and stderr (root-only); systemd uses `journalctl -u tess-s3d` |
 
 Deleting `/var/lib/tessera` makes the node forget the cluster: it has to be
 removed (`tess node remove`) and added again.
@@ -299,7 +334,7 @@ removed (`tess node remove`) and added again.
 
 | Port | Protocol | Between | Use |
 | --- | --- | --- | --- |
-| 1191 | TCP | modules | Kernel transport: tokens, NSD I/O, recovery. Authenticated with the cluster key, not encrypted |
+| 1191 | TCP | modules | Kernel transport: tokens, NSD I/O, recovery. Authenticated with pairwise X25519 identity + cluster key (keyed BLAKE2s MAC over header, body and bulk data), not encrypted (§20.2) |
 | 1192 | TCP | daemons | Configuration store (Raft) and forwarded `tess` requests. Authenticated with the cluster key, not encrypted |
 | 9273 | HTTP | scraper → daemon | `/metrics`, Prometheus text format; a bearer token with `--metrics-token-file`, no TLS |
 | 6001 | HTTP | S3 clients (or their TLS proxy) → `tess-s3d` | S3, signed with the accounts' keys; TLS by a proxy in front (§20.4) |
@@ -323,6 +358,7 @@ removed (`tess node remove`) and added again.
 | `tessera_metadata_cache_bytes`, `tessera_metadata_dirty_bytes` | `fs` | Metadata cached, and changed but not committed |
 | `tessera_journal_commits_total`, `tessera_journal_bytes_total` | `fs` | Journal commits and bytes logged |
 | `tessera_fs_size_bytes`, `tessera_fs_free_bytes` | `fs` | Size and free space |
+| `tessera_op_retries_bucket`, `tessera_op_retries_count` | `fs`, `le` (`0`, `1`, `2`, `3`, `7`, `+Inf`) | Per-operation retry count histogram across `Need`/`NeedTok`/`NeedCommit` rounds |
 | `tessera_nsd_up` | `nsd` | NSD availability from the configuration (`1` up, `0.5` recovering, `0` down) |
 | `tessera_job_chunks_done`, `tessera_job_chunks_total`, `tessera_job_failed` | `fs`, `job` | Progress and failure state (`1` failed) of admin jobs |
 
