@@ -26,7 +26,7 @@ use tess_proto::wire::Wire;
 type Fs = RawFs<crate::sync::KernelLock>;
 
 use crate::{TESS_EINVAL, key, mode, mode_c, node, slice, tess_node};
-use tess_core::tok::{Pin, Revoke, TokClient};
+use tess_core::tok::{Pin, RECLAIM_BATCH, ReclaimNext, ReclaimPass, Revoke, TokClient};
 
 /// Bytes of one NSD label copy.
 pub const TESS_LABEL_SIZE: usize = 512;
@@ -6203,15 +6203,45 @@ pub unsafe extern "C" fn tess_fs_tok_note_evicted(f: *mut tess_fs, inos: *const 
     }
 }
 
+/// Keys `tess_fs_tok_reclaim` relinquishes at most in one call.
+pub const TESS_RECLAIM_BATCH: u32 = 128;
+const _: () = assert!(TESS_RECLAIM_BATCH as usize == RECLAIM_BATCH);
+
+/// `tess_fs_tok_reclaim`: call again.
+pub const TESS_RECLAIM_AGAIN: u32 = 0;
+/// `tess_fs_tok_reclaim`: commit and checkpoint, then call again.
+pub const TESS_RECLAIM_COMMIT: u32 = 1;
+/// `tess_fs_tok_reclaim`: nothing more for now.
+pub const TESS_RECLAIM_PAUSE: u32 = 2;
+
+/// Token reclaim goes on now, not after its pause: the cap changed (§9.5).
+/// Needs `tess_tok_all_lock`.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_tok_reclaim_reset(f: *mut tess_fs) {
+    // SAFETY: caller contract.
+    if let Some(tok) = unsafe { tok_mut_raw(f) } {
+        tok.pace.reset();
+    }
+}
+
 /// Voluntarily relinquish up to `max_drop` unpinned, non-revoking user-scope
 /// tokens to keep the token cache within `max_tokens` (§9.5). Prefers tokens of
 /// VFS-evicted inodes first (including their `Range`/`Open`/`Flock` keys), then
 /// oldest-LRU metadata keys.
 ///
-/// Metadata keys with dirty or pinned cache units are skipped and counted in
-/// `*wait` so the caller can commit + checkpoint once and call again. Reclaimed
+/// Metadata keys with dirty or pinned cache units are skipped; `*next` asks
+/// for a commit and checkpoint when that may let them go. Reclaimed
 /// non-evicted `InodeObj` / `Xattr` inodes are written to `obj_inos` /
 /// `xattr_inos` so C can invalidate dircache / ACL caches.
+///
+/// One call relinquishes `TESS_RECLAIM_BATCH` keys at most and looks at a
+/// bounded number of tokens for them. `*next` says what to do then, while
+/// over the target: call again (`TESS_RECLAIM_AGAIN`), commit and checkpoint
+/// first (`TESS_RECLAIM_COMMIT`), or leave it for `*pause_ms` but for
+/// evicted inodes' tokens (`TESS_RECLAIM_PAUSE`). `now_ms`: monotonic.
 ///
 /// Needs the mount lock, all token bucket locks, and the node lock.
 ///
@@ -6223,8 +6253,10 @@ pub unsafe extern "C" fn tess_fs_tok_reclaim(
     f: *mut tess_fs,
     n: *mut tess_node,
     max_drop: u32,
+    now_ms: u64,
     idle: u8,
-    wait: *mut u32,
+    next: *mut u32,
+    pause_ms: *mut u32,
     obj_inos: *mut u64,
     max_obj: u32,
     n_obj: *mut u32,
@@ -6245,13 +6277,16 @@ pub unsafe extern "C" fn tess_fs_tok_reclaim(
     let idle = idle != 0;
     // SAFETY: caller holds `tess_tok_all_lock`.
     let tok = unsafe { &mut *f.tok };
-    let picks = tok.pick_reclaim(max_drop as usize, idle, inos_per_unit);
+    let cached = tok.cached();
+    let wanted = (max_drop as usize).min(RECLAIM_BATCH);
+    let scan = tok.pace.scan(now_ms);
+    let picks = tok.pick_reclaim(wanted, scan, idle, inos_per_unit);
     let mut keys = Vec::new();
     let mut waiting = 0u32;
     let mut obj_cnt = 0u32;
     let mut xattr_cnt = 0u32;
 
-    for (k, from_evicted) in picks {
+    for (k, from_evicted) in picks.keys {
         let is_meta = matches!(
             k,
             TokenKey::InodeObj { .. }
@@ -6289,9 +6324,24 @@ pub unsafe extern "C" fn tess_fs_tok_reclaim(
         }
     }
 
+    let (step, pause) = match tok.pace.after(
+        now_ms,
+        ReclaimPass {
+            cached,
+            wanted,
+            went: keys.len(),
+            waiting: waiting as usize,
+            turned: picks.turned,
+        },
+    ) {
+        ReclaimNext::Again => (TESS_RECLAIM_AGAIN, 0),
+        ReclaimNext::Commit => (TESS_RECLAIM_COMMIT, 0),
+        ReclaimNext::Pause(ms) => (TESS_RECLAIM_PAUSE, u32::try_from(ms).unwrap_or(u32::MAX)),
+    };
     // SAFETY: caller contract.
     unsafe {
-        put(wait, waiting);
+        put(next, step);
+        put(pause_ms, pause);
         put(n_obj, obj_cnt);
         put(n_xattr, xattr_cnt);
     }

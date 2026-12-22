@@ -409,6 +409,36 @@ fsops() {
 	vm "$v" "sh /root/fsops.sh $*"
 }
 
+# More inodes cached than max_tokens has room for (§9.5): their range tokens
+# cannot be given up, so reclaim never reaches its target. Replacing small
+# files, as a package manager does, must not wait for it.
+tokcap() {
+	local v=$BUILD_VM mnt=/mnt/fs1 p=/sys/module/tessera/parameters/max_tokens
+	local room full i
+	up
+	check >/dev/null
+	log "creating NSD and file system on $v"
+	vm "$v" "tess nsd create d1 --device $(data_disk "$v") --force && tess fs create fs1 --nsd d1 --slots 3
+		tess fs mount fs1 $mnt"
+	ssh "$HOST" "incus file push -q /dev/stdin $v/root/smallfiles.py" <"$ROOT/tests/vm/smallfiles.py"
+	log "caching 60000 inodes"
+	vm "$v" "echo 4194304 >$p; python3 /root/smallfiles.py fill $mnt/cached 60000"
+	for i in 1 2 3; do
+		room+=" $(vm "$v" "echo 4194304 >$p; sleep 1; python3 /root/smallfiles.py replace $mnt/pkg 3000")"
+		full+=" $(vm "$v" "echo 16384 >$p; sleep 1; python3 /root/smallfiles.py replace $mnt/pkg 3000")"
+	done
+	vm "$v" "echo 0 >$p; grep tessera_inode /proc/slabinfo; ! dmesg | grep -E 'BUG|WARNING|hung task'"
+	log "files/s with room:$room; over the cap:$full"
+	median() { printf '%s\n' "$@" | sort -n | sed -n '2p'; }
+	# shellcheck disable=SC2086
+	[ "$(($(median $full) * 3))" -ge "$(median $room)" ] || {
+		log "FAIL: replacing small files is over 3 times slower over max_tokens"
+		return 1
+	}
+	vm "$v" "umount $mnt && tess fs fsck fs1"
+	log "PASS: tokcap"
+}
+
 # Step 2: single node file system on the first VM.
 single() {
 	local v=$BUILD_VM mnt=/mnt/fs1 id
@@ -2912,6 +2942,7 @@ up) up ;;
 check) check ;;
 check_header) check_header ;;
 check_frames) check_frames ;;
+tokcap) tokcap ;;
 single) single ;;
 cluster) cluster ;;
 failover) failover ;;

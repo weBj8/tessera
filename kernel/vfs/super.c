@@ -834,6 +834,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	atomic_set(&s->reclaim_want, 0);
 	spin_lock_init(&s->evict_lock);
 	INIT_WORK(&s->reclaim_work, tess_tok_reclaim_work);
+	s->reclaim_after = jiffies;
 	s->wr_epoch = 1;	/* the core's first write epoch */
 	INIT_DELAYED_WORK(&s->withdraw_work, tess_withdraw_work);
 	INIT_LIST_HEAD(&s->list);

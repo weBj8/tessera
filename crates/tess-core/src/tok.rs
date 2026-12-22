@@ -1617,6 +1617,11 @@ pub struct LocalTokBucket {
     /// Keys whose VFS inode was evicted (preferred reclaim candidates, §9.5).
     evicted: alloc::collections::VecDeque<TokenKey>,
     evicted_set: alloc::collections::BTreeSet<TokenKey>,
+    /// The last key [`Self::sample_lru`] looked at: the next call goes on
+    /// after it (§9.5).
+    clock: Option<TokenKey>,
+    /// [`Self::sample_lru`] passed the last key since the turn began.
+    clock_wrapped: bool,
 }
 
 impl LocalTokBucket {
@@ -2164,23 +2169,43 @@ impl LocalTokBucket {
         }
     }
 
-    /// Collect up to `limit` oldest-LRU unpinned, non-revoking user metadata
-    /// keys in this bucket (`(lru_tick, key)`). Uses a bounded max-heap to avoid
+    /// Look at the next `scan` tokens of this bucket at most, going on where
+    /// the last call stopped and around the end, and collect the up to `limit`
+    /// least recently used unpinned, non-revoking user metadata keys among
+    /// them (`(lru_tick, key)`). It stops at [`RECLAIM_SAMPLE`] such keys for
+    /// each of the `limit`, so that where they lie close together a turn takes
+    /// that share of them. The cost is bounded by `scan`, not by the tokens
+    /// held: the caller holds locks every operation of the mount needs (§9.5).
+    /// Returns how many it looked at. Uses a bounded max-heap to avoid
     /// sorting algorithms with large kernel stack frames.
     #[inline(never)]
     pub fn sample_lru(
-        &self,
+        &mut self,
         limit: usize,
+        scan: usize,
         idle: bool,
         inos_per_unit: u64,
         out: &mut Vec<(u64, TokenKey)>,
-    ) {
-        if limit == 0 || self.cached_count == 0 {
-            return;
+    ) -> usize {
+        use core::ops::Bound::{Excluded, Unbounded};
+
+        let scan = scan.min(self.toks.len());
+        if limit == 0 || scan == 0 {
+            return 0;
         }
+        let from = self.clock;
+        let after = self
+            .toks
+            .range((from.map_or(Unbounded, Excluded), Unbounded));
+        let around = from.map(|c| self.toks.range(..=c));
         let mut heap: alloc::collections::BinaryHeap<(u64, TokenKey)> =
-            alloc::collections::BinaryHeap::with_capacity(limit.min(self.cached_count) + 1);
-        for (&k, h) in &self.toks {
+            alloc::collections::BinaryHeap::with_capacity(limit.min(scan) + 1);
+        let most = limit.saturating_mul(RECLAIM_SAMPLE);
+        let (mut looked, mut fit) = (0, 0);
+        let mut last = from;
+        for (&k, h) in after.chain(around.into_iter().flatten()).take(scan) {
+            looked += 1;
+            last = Some(k);
             if k.is_range()
                 || h.pins != 0
                 || h.revoking
@@ -2197,8 +2222,22 @@ impl LocalTokBucket {
                 heap.pop();
                 heap.push((h.lru_tick, k));
             }
+            fit += 1;
+            if fit >= most {
+                break;
+            }
         }
         out.extend(heap);
+        let end = self.toks.last_key_value().map(|(&k, _)| k);
+        self.clock_wrapped |= last <= from || last == end;
+        self.clock = last;
+        looked
+    }
+
+    /// Whether [`Self::sample_lru`] has been past this bucket's last key since
+    /// the turn began (or there is nothing to look at).
+    fn clock_done(&self) -> bool {
+        self.clock_wrapped || self.toks.is_empty()
     }
 
     fn new_server(&mut self) {
@@ -2321,6 +2360,115 @@ impl LocalTokBucket {
     }
 }
 
+/// What [`TokClient::pick_reclaim`] found.
+#[derive(Debug, Default)]
+pub struct ReclaimPicks {
+    /// Keys to relinquish, and whether each is an evicted inode's.
+    pub keys: Vec<(TokenKey, bool)>,
+    /// Tokens looked at for the least recently used ones.
+    pub scanned: usize,
+    /// Every bucket has been looked at to its end since this was last set.
+    pub turned: bool,
+}
+
+/// Keys a reclaim pass relinquishes at most, and tokens it looks at for them:
+/// what it does under the mount lock takes well under a millisecond (§9.5).
+pub const RECLAIM_BATCH: usize = 128;
+pub const RECLAIM_SCAN: usize = 2048;
+/// Keys a pass chooses each one it relinquishes from, by last use.
+pub const RECLAIM_SAMPLE: usize = 4;
+/// The pause after a turn that found next to nothing to relinquish, doubled
+/// for each such turn in a row (ms).
+pub const RECLAIM_PAUSE_MIN_MS: u64 = 1_000;
+pub const RECLAIM_PAUSE_MAX_MS: u64 = 64_000;
+
+/// One pass of token reclaim, as [`ReclaimPace::after`] judges it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReclaimPass {
+    /// Tokens cached before the pass.
+    pub cached: usize,
+    /// Keys it was to relinquish, and did.
+    pub wanted: usize,
+    pub went: usize,
+    /// Keys with changes a commit and checkpoint would let go.
+    pub waiting: usize,
+    /// [`ReclaimPicks::turned`].
+    pub turned: bool,
+}
+
+/// What token reclaim does after a pass, while over its target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReclaimNext {
+    /// Another pass, once whoever waits for the locks had them.
+    Again,
+    /// Commit and checkpoint, then another pass.
+    Commit,
+    /// Nothing more for this long (ms), but for evicted inodes' tokens.
+    Pause(u64),
+}
+
+/// Paces token reclaim (§9.5). A file's range and open tokens stay for as long
+/// as its inode is cached, so with more inodes cached than the cap has room
+/// for, no pass reaches the target: a turn through the tokens that freed next
+/// to nothing is followed by a pause instead of the next turn.
+#[derive(Debug, Default)]
+pub struct ReclaimPace {
+    went: usize,
+    waiting: usize,
+    committed: bool,
+    pause_ms: u64,
+    until_ms: u64,
+}
+
+impl ReclaimPace {
+    /// Tokens the next pass may look at: none during a pause.
+    pub fn scan(&self, now_ms: u64) -> usize {
+        if now_ms < self.until_ms {
+            0
+        } else {
+            RECLAIM_SCAN
+        }
+    }
+
+    /// End the pause: the cap changed.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn after(&mut self, now_ms: u64, p: ReclaimPass) -> ReclaimNext {
+        if now_ms < self.until_ms {
+            return if p.went > 0 && p.went >= p.wanted {
+                ReclaimNext::Again
+            } else {
+                ReclaimNext::Pause(self.until_ms - now_ms)
+            };
+        }
+        self.went = self.went.saturating_add(p.went);
+        self.waiting = self.waiting.saturating_add(p.waiting);
+        if !p.turned {
+            return ReclaimNext::Again;
+        }
+        // Worth another turn: it freed 1/64 of what is cached.
+        let enough = self.went > 0 && self.went.saturating_mul(64) >= p.cached;
+        let waiting = self.waiting > 0;
+        self.went = 0;
+        self.waiting = 0;
+        if enough {
+            self.committed = false;
+            self.pause_ms = 0;
+            return ReclaimNext::Again;
+        }
+        if waiting && !self.committed {
+            self.committed = true;
+            return ReclaimNext::Commit;
+        }
+        self.committed = false;
+        self.pause_ms = (self.pause_ms * 2).clamp(RECLAIM_PAUSE_MIN_MS, RECLAIM_PAUSE_MAX_MS);
+        self.until_ms = now_ms.saturating_add(self.pause_ms);
+        ReclaimNext::Pause(self.pause_ms)
+    }
+}
+
 /// One file system's token cache on a node, sharded across 64 independent
 /// [`LocalTokBucket`] instances (§11.2).
 #[derive(Debug)]
@@ -2330,6 +2478,8 @@ pub struct TokClient {
     report_snaps: BTreeMap<NodeId, Vec<tess_proto::msg::HeldToken>>,
     /// Round-robin bucket cursor for LRU token reclamation (§9.5).
     reclaim_rotor: usize,
+    /// When reclamation goes on (§9.5).
+    pub pace: ReclaimPace,
 }
 
 impl Default for TokClient {
@@ -2352,6 +2502,7 @@ impl TokClient {
             buckets,
             report_snaps: BTreeMap::new(),
             reclaim_rotor: 0,
+            pace: ReclaimPace::default(),
         }
     }
 
@@ -2729,21 +2880,22 @@ impl TokClient {
 
     /// Select up to `max_pick` unpinned, non-revoking user-scope keys to
     /// relinquish (§9.5): evicted-inode candidates first (`from_evicted = true`),
-    /// then oldest-LRU metadata keys across buckets (`from_evicted = false`).
+    /// then the least recently used metadata keys among the next `max_scan`
+    /// tokens (`from_evicted = false`; 0: evicted inodes' only). Every token is
+    /// looked at once per turn, however many calls that takes.
     #[inline(never)]
     pub fn pick_reclaim(
         &mut self,
         max_pick: usize,
+        max_scan: usize,
         idle: bool,
         inos_per_unit: u64,
-    ) -> Vec<(TokenKey, bool)> {
-        if max_pick == 0 {
-            return Vec::new();
-        }
+    ) -> ReclaimPicks {
         let n_b = self.buckets.len();
-        if n_b == 0 {
-            return Vec::new();
+        if max_pick == 0 || n_b == 0 {
+            return ReclaimPicks::default();
         }
+        let mut scanned = 0;
         let mut out = Vec::with_capacity(max_pick.min(1024));
         let start = self.reclaim_rotor % n_b;
         for step in 0..n_b {
@@ -2756,14 +2908,15 @@ impl TokClient {
                 b.pop_evicted(rem, idle, &mut out);
             }
         }
-        if out.len() < max_pick {
+        if out.len() < max_pick && max_scan > 0 {
             let need = max_pick - out.len();
             let per_bucket = need.div_ceil(n_b).max(2);
+            let scan = max_scan.div_ceil(n_b);
             let mut lru: Vec<(u64, TokenKey)> = Vec::new();
             for step in 0..n_b {
                 let idx = (start + step) % n_b;
-                if let Some(Some(b)) = self.buckets.get(idx) {
-                    b.sample_lru(per_bucket, idle, inos_per_unit, &mut lru);
+                if let Some(Some(b)) = self.buckets.get_mut(idx) {
+                    scanned += b.sample_lru(per_bucket, scan, idle, inos_per_unit, &mut lru);
                 }
             }
             let mut seen = alloc::collections::BTreeSet::new();
@@ -2782,7 +2935,17 @@ impl TokClient {
             }
         }
         self.reclaim_rotor = (start + 1) % n_b;
-        out
+        let turned = scanned > 0 && self.buckets.iter().flatten().all(|b| b.clock_done());
+        if turned {
+            for b in self.buckets.iter_mut().flatten() {
+                b.clock_wrapped = false;
+            }
+        }
+        ReclaimPicks {
+            keys: out,
+            scanned,
+            turned,
+        }
     }
 
     pub fn take_all(&mut self) -> TokRelinquish {
@@ -4703,8 +4866,8 @@ mod tests {
             }
             if c.cached() > cap {
                 let want = c.cached() - target;
-                let picks = c.pick_reclaim(want, true, 4);
-                for (k, from_evicted) in picks {
+                let picks = c.pick_reclaim(want, usize::MAX, true, 4);
+                for (k, from_evicted) in picks.keys {
                     assert!(is_reclaimable_key(&k, 4));
                     assert!(c.shed_any(&k, true, from_evicted));
                 }
@@ -4728,11 +4891,249 @@ mod tests {
         c.note_evicted_inode(reopen);
         assert_eq!(c.pin_range(&kr, Mode::Ro, Range64::FULL), Pin::Pinned);
         c.unpin_range(&kr, Mode::Ro, Range64::FULL);
-        let picks = c.pick_reclaim(1024, true, 4);
+        let picks = c.pick_reclaim(1024, usize::MAX, true, 4);
         assert!(
-            !picks.iter().any(|&(k, ev)| k == kr && ev),
+            !picks.keys.iter().any(|&(k, ev)| k == kr && ev),
             "re-pinned inode Range token must not be reclaimed as evicted"
         );
+    }
+
+    /// A client over its cap whose tokens are nearly all of cached inodes
+    /// (ranges, which stay): what a node with more inodes cached than
+    /// `max_tokens` has room for holds.
+    fn mostly_ranges(n: u64, objs: u64) -> TokClient {
+        let first = crate::fs::geo::sysino::FIRST_USER;
+        let mut c = TokClient::new();
+        for i in 0..n {
+            let k = TokenKey::Range { ino: first + i };
+            c.granted_range_at(k, Mode::Ro, Range64::FULL, i + 1, 0);
+        }
+        for i in 0..objs {
+            c.granted(TokenKey::InodeObj { ino: first + i }, Mode::Ro, n + i + 1);
+        }
+        c
+    }
+
+    #[test]
+    fn a_reclaim_pass_looks_at_a_bounded_number_of_tokens() {
+        const N: u64 = 500_000;
+        const OBJS: u64 = 100;
+        let mut c = mostly_ranges(N, OBJS);
+        assert_eq!(c.cached() as u64, N + OBJS);
+
+        let mut left = OBJS as usize;
+        let mut turns = 0;
+        while left > 0 {
+            let before = left;
+            let mut scanned = 0;
+            loop {
+                let p = c.pick_reclaim(RECLAIM_BATCH, RECLAIM_SCAN, true, 4);
+                assert!(p.scanned <= RECLAIM_SCAN, "looked at {}", p.scanned);
+                assert!(p.keys.len() <= RECLAIM_BATCH);
+                scanned += p.scanned;
+                for (k, ev) in p.keys {
+                    assert!(c.shed_any(&k, true, ev));
+                    left -= 1;
+                }
+                if p.turned {
+                    break;
+                }
+                assert!(scanned < 2 * N as usize, "the turn does not end");
+            }
+            // A turn takes its share of what there is.
+            assert!(before - left >= before.div_ceil(RECLAIM_SAMPLE));
+            turns += 1;
+        }
+        assert!(turns <= 8, "{turns} turns");
+        assert_eq!(c.cached() as u64, N);
+    }
+
+    #[test]
+    fn the_clock_hand_sees_every_token_once_per_turn() {
+        let mut b = LocalTokBucket::new();
+        let first = crate::fs::geo::sysino::FIRST_USER;
+        let key = |i: u64| TokenKey::InodeObj { ino: first + i };
+        for i in 0..1000 {
+            b.granted_at(key(i), Mode::Ro, i + 1, 0);
+        }
+        let turn = |b: &mut LocalTokBucket| {
+            let mut out = Vec::new();
+            b.clock_wrapped = false;
+            while !b.clock_done() {
+                let n = b.sample_lru(7, 7, true, 4, &mut out);
+                assert!((1..=7).contains(&n));
+            }
+            out
+        };
+        // From the start: every key, none twice (1000 is no multiple of 7, so
+        // the last call goes on around the end).
+        let seen = turn(&mut b);
+        let keys: alloc::collections::BTreeSet<_> = seen.iter().map(|&(_, k)| k).collect();
+        assert_eq!(keys.len(), 1000);
+        assert!(seen.len() < 1000 + 7);
+
+        // The key the hand is at and those around it go, others come: it
+        // goes on, and what is there all along is still seen.
+        let at = b.clock.unwrap();
+        let mut left: alloc::collections::BTreeSet<_> = keys;
+        let around: Vec<_> = left.range(..=at).rev().take(3).copied().collect();
+        for k in around {
+            assert!(b.shed(&k, true));
+            left.remove(&k);
+        }
+        for i in 2000..2010 {
+            b.granted_at(key(i), Mode::Ro, i, 0);
+        }
+        let mut again: alloc::collections::BTreeSet<_> =
+            turn(&mut b).into_iter().map(|(_, k)| k).collect();
+        again.extend(turn(&mut b).into_iter().map(|(_, k)| k));
+        assert!(left.is_subset(&again));
+
+        // More asked for than there is: each key once.
+        let all = left.len() + 10;
+        let mut out = Vec::new();
+        assert_eq!(b.sample_lru(all, usize::MAX, true, 4, &mut out), all);
+        assert_eq!(out.len(), all);
+        // Nothing held: nothing to look at, and the turn is over.
+        b.take_all_into(&mut Vec::new());
+        assert_eq!(b.sample_lru(7, 7, true, 4, &mut out), 0);
+        assert!(b.clock_done());
+    }
+
+    #[test]
+    fn a_reclaim_pass_takes_the_least_recently_used_it_looks_at() {
+        let mut b = LocalTokBucket::new();
+        let first = crate::fs::geo::sysino::FIRST_USER;
+        let key = |i: u64| TokenKey::InodeObj { ino: first + i };
+        for i in 0..8 {
+            b.granted_at(key(i), Mode::Ro, i + 1, 0);
+        }
+        for i in (0..8).filter(|i| *i != 2 && *i != 5) {
+            b.touch(&key(i));
+        }
+        let mut out = Vec::new();
+        b.sample_lru(2, 32, true, 4, &mut out);
+        let mut got: Vec<_> = out.into_iter().map(|(_, k)| k).collect();
+        got.sort();
+        assert_eq!(got, [key(2), key(5)]);
+    }
+
+    /// The reclaim work as the kernel runs it, on a clock of 1 ms per pass:
+    /// the passes and the tokens looked at in `ms`.
+    fn run_reclaim(c: &mut TokClient, target: usize, ms: u64) -> (usize, usize) {
+        let (mut passes, mut scanned) = (0, 0);
+        let mut now = 1;
+        while now < ms && c.cached() > target {
+            let cached = c.cached();
+            let wanted = (cached - target).min(RECLAIM_BATCH);
+            let p = c.pick_reclaim(wanted, c.pace.scan(now), true, 4);
+            let went = p
+                .keys
+                .iter()
+                .filter(|(k, ev)| c.shed_any(k, true, *ev))
+                .count();
+            passes += 1;
+            scanned += p.scanned;
+            now += 1;
+            if let ReclaimNext::Pause(d) = c.pace.after(
+                now,
+                ReclaimPass {
+                    cached,
+                    wanted,
+                    went,
+                    waiting: 0,
+                    turned: p.turned,
+                },
+            ) {
+                now += d;
+            }
+        }
+        (passes, scanned)
+    }
+
+    #[test]
+    fn reclaim_that_cannot_reach_its_target_pauses() {
+        // 60,000 inodes cached, room for 45,000: it never gets there.
+        let mut c = mostly_ranges(60_000, 1_000);
+        let (passes, scanned) = run_reclaim(&mut c, 45_000, 600_000);
+        assert_eq!(c.cached(), 60_000, "all that can go went");
+        // Ten minutes: about 1, 2, 4 .. 64 s apart, not one after another.
+        assert!(scanned < 20 * 75_000, "looked at {scanned}");
+        assert!(passes < 1_000, "{passes} passes");
+
+        // Inodes evicted meanwhile give theirs up during a pause too.
+        let first = crate::fs::geo::sysino::FIRST_USER;
+        let now = c.pace.until_ms - 1;
+        assert_eq!(c.pace.scan(now), 0);
+        for i in 0..500 {
+            c.note_evicted_inode(first + i);
+        }
+        let mut went = 0;
+        loop {
+            let p = c.pick_reclaim(RECLAIM_BATCH, c.pace.scan(now), true, 4);
+            assert_eq!(p.scanned, 0);
+            let n = p
+                .keys
+                .iter()
+                .filter(|(k, _)| c.shed_any(k, true, true))
+                .count();
+            went += n;
+            let pass = ReclaimPass {
+                cached: c.cached(),
+                wanted: RECLAIM_BATCH,
+                went: n,
+                ..Default::default()
+            };
+            if c.pace.after(now, pass) != ReclaimNext::Again {
+                break;
+            }
+        }
+        assert_eq!(went, 500);
+    }
+
+    #[test]
+    fn reclaim_reaches_a_target_it_can_reach_without_a_pause() {
+        let first = crate::fs::geo::sysino::FIRST_USER;
+        let mut c = TokClient::new();
+        for i in 0..60_000 {
+            c.granted(TokenKey::InodeObj { ino: first + i }, Mode::Ro, i + 1);
+        }
+        let (passes, _) = run_reclaim(&mut c, 45_000, 1_000);
+        assert_eq!(c.cached(), 45_000);
+        assert!(passes < 200, "{passes} passes");
+    }
+
+    #[test]
+    fn reclaim_pace_commits_once_a_turn_and_backs_off() {
+        let mut p = ReclaimPace::default();
+        let pass = |went, waiting, turned| ReclaimPass {
+            cached: 6_400,
+            wanted: RECLAIM_BATCH,
+            went,
+            waiting,
+            turned,
+        };
+        // Changes in the way: committed only once the turn is through, and
+        // not again if that freed nothing either.
+        assert_eq!(p.after(1, pass(0, 5, false)), ReclaimNext::Again);
+        assert_eq!(p.after(2, pass(0, 0, true)), ReclaimNext::Commit);
+        assert_eq!(p.after(3, pass(0, 5, true)), ReclaimNext::Pause(1_000));
+        assert_eq!(p.scan(1_002), 0);
+        assert_eq!(p.after(1_002, pass(0, 0, false)), ReclaimNext::Pause(1));
+        assert_eq!(p.scan(1_003), RECLAIM_SCAN);
+        // Futile turns: twice as long each time, up to the maximum.
+        let mut now = 1_003;
+        for want in [2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 64_000] {
+            assert_eq!(p.after(now, pass(99, 0, true)), ReclaimNext::Pause(want));
+            now += want;
+        }
+        // A turn that frees 1/64 goes on and starts over.
+        assert_eq!(p.after(now, pass(50, 0, false)), ReclaimNext::Again);
+        assert_eq!(p.after(now, pass(50, 0, true)), ReclaimNext::Again);
+        assert_eq!(p.after(now, pass(0, 0, true)), ReclaimNext::Pause(1_000));
+        // The cap changed: no pause.
+        p.reset();
+        assert_eq!(p.scan(now), RECLAIM_SCAN);
     }
 
     #[test]

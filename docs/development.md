@@ -203,6 +203,7 @@ from the host's disks first, which an SSD does not.
 | `kbuild` | Only builds the module, in a separate directory (compile check) |
 | `up`, `check` | Fresh cluster: cluster key, quorum nodes, Raft voters, full mesh |
 | `single` | One file system on one node: operations, remount, module reload, prefetch |
+| `tokcap` | Replaces small files with more inodes cached than `max_tokens` has room for, against the same with room |
 | `cluster` | One file system over every VM's disk, mounted everywhere: coherence of data and namespace under concurrent operations, mmap, flock, xattrs and ACLs, quotas, NFS handles, deleted-but-open files, filesets, snapshots, fsck |
 | `stress` | fsx and fsstress on every node at once, cross-node listing, remount, fsck |
 | `failover` | Cuts a node off the network while it writes: lease expiry, failure detection, journal replay by a survivor, rejoin |

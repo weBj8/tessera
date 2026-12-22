@@ -632,6 +632,26 @@
 #define TESS_TOK_REVOKING 2
 
 /**
+ * Keys `tess_fs_tok_reclaim` relinquishes at most in one call.
+ */
+#define TESS_RECLAIM_BATCH 128
+
+/**
+ * `tess_fs_tok_reclaim`: call again.
+ */
+#define TESS_RECLAIM_AGAIN 0
+
+/**
+ * `tess_fs_tok_reclaim`: commit and checkpoint, then call again.
+ */
+#define TESS_RECLAIM_COMMIT 1
+
+/**
+ * `tess_fs_tok_reclaim`: nothing more for now.
+ */
+#define TESS_RECLAIM_PAUSE 2
+
+/**
  * Longest file system name.
  */
 #define TESS_MAX_FS_NAME 64
@@ -3950,15 +3970,30 @@ uint32_t tess_fs_tok_cached(const struct tess_fs *f);
 void tess_fs_tok_note_evicted(struct tess_fs *f, const uint64_t *inos, uint32_t n);
 
 /**
+ * Token reclaim goes on now, not after its pause: the cap changed (§9.5).
+ * Needs `tess_tok_all_lock`.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+void tess_fs_tok_reclaim_reset(struct tess_fs *f);
+
+/**
  * Voluntarily relinquish up to `max_drop` unpinned, non-revoking user-scope
  * tokens to keep the token cache within `max_tokens` (§9.5). Prefers tokens of
  * VFS-evicted inodes first (including their `Range`/`Open`/`Flock` keys), then
  * oldest-LRU metadata keys.
  *
- * Metadata keys with dirty or pinned cache units are skipped and counted in
- * `*wait` so the caller can commit + checkpoint once and call again. Reclaimed
+ * Metadata keys with dirty or pinned cache units are skipped; `*next` asks
+ * for a commit and checkpoint when that may let them go. Reclaimed
  * non-evicted `InodeObj` / `Xattr` inodes are written to `obj_inos` /
  * `xattr_inos` so C can invalidate dircache / ACL caches.
+ *
+ * One call relinquishes `TESS_RECLAIM_BATCH` keys at most and looks at a
+ * bounded number of tokens for them. `*next` says what to do then, while
+ * over the target: call again (`TESS_RECLAIM_AGAIN`), commit and checkpoint
+ * first (`TESS_RECLAIM_COMMIT`), or leave it for `*pause_ms` but for
+ * evicted inodes' tokens (`TESS_RECLAIM_PAUSE`). `now_ms`: monotonic.
  *
  * Needs the mount lock, all token bucket locks, and the node lock.
  *
@@ -3968,8 +4003,10 @@ void tess_fs_tok_note_evicted(struct tess_fs *f, const uint64_t *inos, uint32_t 
 uint32_t tess_fs_tok_reclaim(struct tess_fs *f,
                              struct tess_node *n,
                              uint32_t max_drop,
+                             uint64_t now_ms,
                              uint8_t idle,
-                             uint32_t *wait,
+                             uint32_t *next,
+                             uint32_t *pause_ms,
                              uint64_t *obj_inos,
                              uint32_t max_obj,
                              uint32_t *n_obj,

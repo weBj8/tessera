@@ -2337,8 +2337,6 @@ void tess_shed_work(struct work_struct *work)
 	tess_shed(container_of(work, struct tess_sb, shed_work));
 }
 
-#define TESS_RECLAIM_BATCH 512
-
 void tess_tok_maybe_reclaim(struct tess_sb *s, int delta)
 {
 	int cur = atomic_add_return(delta, &s->tok_cached);
@@ -2351,7 +2349,7 @@ void tess_tok_maybe_reclaim(struct tess_sb *s, int delta)
 	if (delta <= 0 || !READ_ONCE(s->mounted) || !tm.job_wq)
 		return;
 	soft = tess_max_tokens() * 7 / 8;
-	if (cur > (int)soft && (cur & 63) == 0)
+	if (cur > (int)soft && (cur & 63) == 0 && !tess_tok_reclaim_paused(s))
 		queue_work(tm.job_wq, &s->reclaim_work);
 }
 
@@ -2381,10 +2379,12 @@ static void drain_evict_ring(struct tess_sb *s)
 	}
 }
 
-static u32 reclaim_now(struct tess_sb *s, u32 max_drop, u32 *wait)
+/* One pass, bounded in what it looks at and gives up; `*next`: what to do
+ * then (TESS_RECLAIM_*). Mount locked on entry, not on return. */
+static u32 reclaim_now(struct tess_sb *s, u32 max_drop, u32 *next)
 {
 	u64 *obj_inos = NULL, *xattr_inos = NULL;
-	u32 n_obj = 0, n_xattr = 0, went, i;
+	u32 n_obj = 0, n_xattr = 0, pause = 0, went, i;
 	u32 cap = min_t(u32, max_drop, TESS_RECLAIM_BATCH);
 	u8 idle = !atomic_read(&s->tok_inflight);
 
@@ -2392,9 +2392,11 @@ static u32 reclaim_now(struct tess_sb *s, u32 max_drop, u32 *wait)
 	xattr_inos = kmalloc_array(cap, sizeof(*xattr_inos), GFP_NOFS);
 	tess_ctl_lock();
 	tess_tok_all_lock(s);
-	went = tess_fs_tok_reclaim(s->fs, tm.node, cap, idle, wait,
+	went = tess_fs_tok_reclaim(s->fs, tm.node, cap, tess_now_ms(), idle,
+				   next, &pause,
 				   obj_inos, obj_inos ? cap : 0, &n_obj,
 				   xattr_inos, xattr_inos ? cap : 0, &n_xattr);
+	WRITE_ONCE(s->reclaim_after, jiffies + msecs_to_jiffies(pause));
 	atomic_set(&s->tok_cached, tess_fs_tok_cached(s->fs));
 	tess_tok_all_unlock(s);
 	tess_unlock(s);
@@ -2418,8 +2420,10 @@ static u32 reclaim_now(struct tess_sb *s, u32 max_drop, u32 *wait)
 /*
  * Bounded token cache reclamation (§9.5): drains VFS-evicted inode hints,
  * relinquishes excess user-scope tokens down to 3/4 of max_tokens (or
- * shrinker demand), committing and checkpointing at most once per pass for
- * dirty XW keys. Re-queues itself between 512-key batches to yield meta_rwsem.
+ * shrinker demand), committing and checkpointing at most once per turn
+ * through the tokens for dirty XW keys. A pass holds the mount lock, the node
+ * lock and every token bucket, which all operations of the mount need: it is
+ * short whatever the number of tokens, and the next one is queued.
  */
 void tess_tok_reclaim_work(struct work_struct *work)
 {
@@ -2428,7 +2432,8 @@ void tess_tok_reclaim_work(struct work_struct *work)
 	unsigned int soft = cap * 7 / 8;
 	unsigned int target = cap * 3 / 4;
 	unsigned int floor = max_t(unsigned int, 1024U, cap / 8);
-	u32 cached, want, drop, wait = 0, went;
+	u32 cached, want, drop, next = TESS_RECLAIM_PAUSE, went;
+	bool more;
 
 	tess_lock(s);
 	if (!READ_ONCE(s->mounted) || READ_ONCE(s->expelled) ||
@@ -2439,11 +2444,18 @@ void tess_tok_reclaim_work(struct work_struct *work)
 	drain_evict_ring(s);
 	tess_tok_all_lock(s);
 	cached = tess_fs_tok_cached(s->fs);
+	if (s->reclaim_cap != cap) {
+		s->reclaim_cap = cap;
+		tess_fs_tok_reclaim_reset(s->fs);
+		WRITE_ONCE(s->reclaim_after, jiffies);
+	}
 	tess_tok_all_unlock(s);
 	atomic_set(&s->tok_cached, cached);
 
 	want = (u32)max(0, atomic_xchg(&s->reclaim_want, 0));
-	if (cached <= soft && want == 0) {
+	more = s->reclaim_active;
+	s->reclaim_active = false;
+	if (cached <= soft && want == 0 && !more) {
 		tess_unlock(s);
 		return;
 	}
@@ -2457,25 +2469,28 @@ void tess_tok_reclaim_work(struct work_struct *work)
 		return;
 	}
 	drop = min_t(u32, cached - target, TESS_RECLAIM_BATCH);
-	went = reclaim_now(s, drop, &wait);
-	if (wait > 0 && went < drop && READ_ONCE(s->mounted) &&
-	    !READ_ONCE(s->expelled) && !READ_ONCE(s->withdrawn)) {
+	went = reclaim_now(s, drop, &next);
+	if (next == TESS_RECLAIM_PAUSE || !READ_ONCE(s->mounted) ||
+	    READ_ONCE(s->expelled) || READ_ONCE(s->withdrawn))
+		return;
+	if (next == TESS_RECLAIM_COMMIT) {
 		int err;
 
 		tess_lock(s);
 		err = tess_commit_unlocked(s, true);
 		if (!err)
 			err = TESS_RUN(s, tess_fs_checkpoint(s->fs));
-		if (err) {
-			tess_unlock(s);
+		tess_unlock(s);
+		if (err)
 			return;
-		}
-		went += reclaim_now(s, drop - went, &wait);
 	}
-	if (went > 0 && atomic_read(&s->tok_cached) > (int)target &&
-	    READ_ONCE(s->mounted) && !READ_ONCE(s->expelled) &&
-	    !READ_ONCE(s->withdrawn))
+	/* What the shrinker asked for beyond this pass. */
+	if (want > went)
+		atomic_add(want - went, &s->reclaim_want);
+	if (atomic_read(&s->tok_cached) > (int)target) {
+		s->reclaim_active = true;
 		queue_work(tm.job_wq, &s->reclaim_work);
+	}
 }
 
 /* Forget the queue (a withdrawn or failed mount): orphans stay orphans. */
@@ -2852,8 +2867,9 @@ void tess_evict_inode(struct inode *inode)
 			spin_unlock_irqrestore(&s->evict_lock, flags);
 			if (tm.job_wq &&
 			    (cnt >= ARRAY_SIZE(s->evict_ring) / 2 ||
-			     atomic_read(&s->tok_cached) >
-				(int)(tess_max_tokens() * 7 / 8)))
+			     (!tess_tok_reclaim_paused(s) &&
+			      atomic_read(&s->tok_cached) >
+				(int)(tess_max_tokens() * 7 / 8))))
 				queue_work(tm.job_wq, &s->reclaim_work);
 		}
 	}

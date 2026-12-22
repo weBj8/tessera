@@ -642,6 +642,13 @@ struct tess_sb {
 	u32 evict_head;
 	u32 evict_count;
 	struct work_struct reclaim_work;
+	/* Token reclaim is left alone until then (jiffies): it went through
+	 * every token and found next to nothing to give up. */
+	unsigned long reclaim_after;
+	/* reclaim_work's: the cap of its last pass, and that it goes on
+	 * down to its target. */
+	unsigned int reclaim_cap;
+	bool reclaim_active;
 	/* Inodes open here whose Open token another node asked for in XW
 	 * (to free it, unlinked there): their last close here looks at the
 	 * link count again (tess_file_release). */
@@ -1617,6 +1624,10 @@ void tess_shed(struct tess_sb *s);
 void tess_shed_work(struct work_struct *work);
 void tess_tok_reclaim_work(struct work_struct *work);
 void tess_tok_maybe_reclaim(struct tess_sb *s, int delta);
+static inline bool tess_tok_reclaim_paused(struct tess_sb *s)
+{
+	return time_before(jiffies, READ_ONCE(s->reclaim_after));
+}
 void tess_reap_flush(struct tess_sb *s);
 void tess_reap_flush_statfs(struct tess_sb *s);
 int tess_reap_commit(struct tess_sb *s);
