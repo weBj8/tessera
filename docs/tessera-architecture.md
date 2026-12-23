@@ -957,7 +957,7 @@ Peers ping every `ping_ms` (default 1 s) while idle, redial a lost peer every `p
 | PING (1) | `Hello` (handshake: node id, boot id, epoch, nonce), `Ping`, `Goodbye` |
 | TOK (2) | `TokAcquire`, `TokRelinquish`, `TokReport`, `Plock`, `TokWithdraw`, `AllocReport` (§10.7), `TokRecovered`, `TokFreezeWithdraw` (§15.1, §15.5) |
 | TOKREV (3) | `TokRevoke`, `TokRevokeBusy` (§9.3) |
-| NSD (6) | `NsdRead`, `NsdWrite`, `NsdFlush`, `NsdInfo` |
+| NSD (6) | `NsdRead`, `NsdWrite`, `NsdFlush`, `NsdInfo`, `NsdSettle` |
 | DIR (10) | `DirOp` and `DirOpBatch` (namespace operations, batched same-directory mutations, and `COMMIT` shipped to a directory's metanode, §9.8; `FMAP`, `FWRITTEN` and `FSIZE` shipped to a file's metanode, §9.9; orphan `REAP` sent to the node that wrote a file, §10.4) |
 
 ### 13.5 NSD server
@@ -966,6 +966,7 @@ Peers ping every `ping_ms` (default 1 s) while idle, redial a lost peer every `p
 - **Queues.** As GPFS's `nsdMultiQueue`, reads and writes are served on their own queues, apart from token revokes (which stay on the service workqueue with flushes and size queries): requests of up to 64 KiB on a small queue (64 at once), larger ones on a large queue (32 at once), so a 4 KiB metadata or random read never waits behind 1 MiB streams, and a revoke never waits behind either. Neither write requests nor read replies copy bulk bytes under the module lock: a write's pooled buffer goes straight from socket receive to the serve request, and a read's pooled buffer goes straight from the block read into the connection's scatter-gather send queue, with CRC32C computed outside the module lock on both sides.
 - Requests are at most 1 MiB; clients split larger I/O.
 - **Fencing.** The server refuses requests from nodes that are not members of its current view, and requests with an older epoch (§14.5).
+- **Writes with an unknown outcome.** A write whose call timed out or whose connection was lost may still be executed by the server later. Before the client tries it again, or lets it count as ended, it asks the server with `NsdSettle`, naming the write's `xid`: the server first refuses that `xid` from then on, waits until the write has ended if it has started, and then answers. So no old write lands after its retry, or after the token that covered it went to another node. A client that was expelled asks no more (the server drains its requests, §14.4), nor does it ask a server that left the view (its own lease stops its I/O). A caller stops waiting after the retry limit and gets the error; the write then counts as under way until it is settled, and a withdraw, a shutdown or an unmount waits for that.
 - Transient errors of a remote disk (its server restarting, reconnecting, changing epoch, or not serving a new NSD yet when it is opened) are retried for up to 30 seconds, unless the disk is declared down meanwhile or the requesting mount is expelled.
 
 ---

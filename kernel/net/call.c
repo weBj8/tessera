@@ -118,6 +118,7 @@ static int call_wait(struct tess_call *c)
 		tess_ctl_lock();
 		if (removed) {
 			c->status = -ETIMEDOUT;
+			c->unsure = c->xid != 0;
 			if (!c->fast_conn)
 				tess_node_cancel(tm.node, c->cookie);
 		}
@@ -215,6 +216,7 @@ void tess_call_fail_conn(u64 conn_id)
 			if (!found)
 				break;
 			found->status = -EAGAIN;
+			found->unsure = found->xid != 0;
 			if (found->end) {
 				atomic64_inc(&tm.rpc_calls);
 				atomic64_inc(&tm.rpc_errors);
@@ -244,6 +246,8 @@ void tess_call_done(const struct tess_action *a)
 		return;
 	c = found;
 	c->status = a->status;
+	/* A lost connection, or a refusal: not told apart here. */
+	c->unsure = c->xid && a->status == -EAGAIN;
 	c->mode = a->mode;
 	c->seq = a->seq;
 	c->range.start = a->range_start;
@@ -340,6 +344,7 @@ int tess_nsd_call_async(struct tess_call *c, u32 server, const u8 nsd_id[16],
 		u64 xid = TESS_FAST_XID_BIT | c->cookie;
 
 		c->fast_conn = fast_conn;
+		c->xid = write ? xid : 0;
 		call_add(c);
 		err = tess_tcp_send_fast_nsd_req(fast_conn, xid, epoch, op,
 						 nsd_id, off, c, (u32)len, crc);
@@ -350,6 +355,7 @@ int tess_nsd_call_async(struct tess_call *c, u32 server, const u8 nsd_id[16],
 		if (!call_del(c))
 			return 0;
 		c->fast_conn = 0;
+		c->xid = 0;
 		if (err != -EAGAIN)
 			return err;
 	}
@@ -363,7 +369,8 @@ int tess_nsd_call_async(struct tess_call *c, u32 server, const u8 nsd_id[16],
 		call_add(c);
 		tess_ctl_lock();
 		err = tess_node_nsd_call(tm.node, c->cookie, server, nsd_id, op,
-					 off, read ? NULL : buf, len, crc);
+					 off, read ? NULL : buf, len, crc,
+					 &c->xid);
 		if (err)
 			call_del(c);
 		else
@@ -398,6 +405,24 @@ int tess_nsd_call_once(u32 server, const u8 nsd_id[16], u32 op, u64 off,
 	err = call_wait(&c);
 	if (!err && size)
 		*size = c.size;
+	return err;
+}
+
+/* A write; `unsure` gets its xid if its outcome is not known, else 0. */
+int tess_nsd_write_once(u32 server, const u8 nsd_id[16], u64 off, void *buf,
+			size_t len, u64 *unsure)
+{
+	struct tess_call c;
+	int err;
+
+	*unsure = 0;
+	err = tess_nsd_call_async(&c, server, nsd_id, TESS_SERVE_WRITE, off,
+				  buf, len, NULL, NULL);
+	if (err)
+		return err;
+	err = call_wait(&c);
+	if (err && c.unsure)
+		*unsure = c.xid;
 	return err;
 }
 
@@ -763,12 +788,103 @@ struct tess_serve {
 	bool buf_pooled;	/* true: tess_buf_free; false: tess_kfree */
 };
 
-static void serve_track_begin(struct tess_serve *r)
+/*
+ * Writes their senders settled (NsdSettle, §13.5): one that comes in later
+ * is refused. Kept far longer than a frame stays in a connection's buffers,
+ * which a silent connection does not outlive. Under tm.serve_lock.
+ */
+#define TESS_REFUSED_BUCKETS 64
+#define TESS_REFUSED_KEEP (600 * HZ)
+
+struct tess_refused {
+	struct hlist_node node;
+	u32 from;
+	u64 xid;
+	unsigned long at;
+};
+
+static struct hlist_head refused[TESS_REFUSED_BUCKETS];
+
+static struct tess_refused *refused_find(u32 from, u64 xid)
 {
+	struct tess_refused *t;
+
+	hlist_for_each_entry(t, &refused[hash_64(xid, 6)], node)
+		if (t->from == from && t->xid == xid)
+			return t;
+	return NULL;
+}
+
+void tess_refused_free(void)
+{
+	struct tess_refused *t;
+	struct hlist_node *tmp;
+	u32 i;
+
+	for (i = 0; i < TESS_REFUSED_BUCKETS; i++)
+		hlist_for_each_entry_safe(t, tmp, &refused[i], node) {
+			hlist_del(&t->node);
+			kfree(t);
+		}
+}
+
+/* False: a write that is not to start any more. */
+static bool serve_track_begin(struct tess_serve *r)
+{
+	bool ok;
+
 	r->gen = (u64)atomic64_inc_return(&tm.serve_gen);
 	spin_lock(&tm.serve_lock);
-	list_add_tail(&r->active, &tm.active_serves);
+	ok = r->op != TESS_SERVE_WRITE || !refused_find(r->from, r->xid);
+	if (ok)
+		list_add_tail(&r->active, &tm.active_serves);
 	spin_unlock(&tm.serve_lock);
+	return ok;
+}
+
+static bool write_active(u32 from, u64 xid)
+{
+	struct tess_serve *s;
+	bool found = false;
+
+	spin_lock(&tm.serve_lock);
+	list_for_each_entry(s, &tm.active_serves, active)
+		if (s->op == TESS_SERVE_WRITE && s->from == from &&
+		    s->xid == xid) {
+			found = true;
+			break;
+		}
+	spin_unlock(&tm.serve_lock);
+	return found;
+}
+
+/* Settle write `xid` of `from`: ended, or never to start, if this is 0. */
+static int serve_settle(u32 from, u64 xid)
+{
+	struct tess_refused *n = kmalloc(sizeof(*n), GFP_NOIO), *t;
+	struct hlist_head *h = &refused[hash_64(xid, 6)];
+	struct hlist_node *tmp;
+	HLIST_HEAD(old);
+
+	if (!n)
+		return -EAGAIN;
+	n->from = from;
+	n->xid = xid;
+	n->at = jiffies;
+	spin_lock(&tm.serve_lock);
+	hlist_for_each_entry_safe(t, tmp, h, node)
+		if ((t->from == from && t->xid == xid) ||
+		    time_after(jiffies, t->at + TESS_REFUSED_KEEP)) {
+			hlist_del(&t->node);
+			hlist_add_head(&t->node, &old);
+		}
+	hlist_add_head(&n->node, h);
+	spin_unlock(&tm.serve_lock);
+	hlist_for_each_entry_safe(t, tmp, &old, node)
+		kfree(t);
+	/* The sender asks again if it takes longer. */
+	return wait_event_timeout(tm.serve_wq, !write_active(from, xid),
+				  20 * HZ) ? 0 : -EAGAIN;
 }
 
 static void serve_track_end(struct tess_serve *r)
@@ -936,6 +1052,10 @@ static void tess_serve_work(struct work_struct *w)
 		err = -EACCES;
 		goto reply;
 	}
+	if (r->op == TESS_SERVE_SETTLE) {
+		err = serve_settle(r->from, r->off);
+		goto reply;
+	}
 	down_read(&tm.served_sem);
 	if (r->nsd < tm.n_served && tm.served[r->nsd])
 		bdev = file_bdev(tm.served[r->nsd]);
@@ -1054,7 +1174,16 @@ void tess_queue_serve_fast(u32 from, u64 xid, u64 reply_conn, u64 req_epoch,
 	r->len = len;
 	r->cap = cap;
 	r->buf_pooled = (len == cap && len > 0);
-	serve_track_begin(r);
+	if (!serve_track_begin(r)) {
+		if (data && r->buf_pooled)
+			tess_buf_free(data, cap);
+		else if (data)
+			tess_kfree(data, cap);
+		tess_tcp_send_fast_nsd_reply(reply_conn, xid, 0, op, -EAGAIN,
+					     NULL, 0, 0, 0);
+		kfree(r);
+		return;
+	}
 	if (r->op == TESS_SERVE_READ || r->op == TESS_SERVE_WRITE)
 		wq = max_t(u64, r->size, r->len) <= TESS_NSD_SMALL ?
 			     tm.nsd_small_wq : tm.nsd_large_wq;
@@ -1113,7 +1242,14 @@ void tess_queue_serve(const struct tess_action *a, struct tess_action_ctx *ctx)
 	r->off = a->off;
 	r->size = a->size;
 	r->len = wlen;
-	serve_track_begin(r);
+	if (!serve_track_begin(r)) {
+		tess_node_serve_reply(tm.node, r->from, r->xid, r->op, -EAGAIN,
+				      NULL, 0, 0, 0);
+		if (r->data)
+			tess_kfree(r->data, r->cap);
+		kfree(r);
+		return;
+	}
 	if (r->op == TESS_SERVE_READ || r->op == TESS_SERVE_WRITE)
 		wq = max_t(u64, r->size, r->len) <= TESS_NSD_SMALL ?
 			     tm.nsd_small_wq : tm.nsd_large_wq;

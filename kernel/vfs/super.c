@@ -420,6 +420,8 @@ static void tess_sb_free(struct tess_sb *s)
 	if (!s)
 		return;
 	if (!list_empty(&s->list)) {
+		/* None given back while a write it covers may still land. */
+		tess_writes_drain(s);
 		tess_mount_unregister(s);
 		tess_tok_attach_all(s);
 		/* Give back every token (the TS forgets this node's holds);
@@ -513,9 +515,7 @@ static void tess_withdraw_leave(struct tess_sb *s)
 		tess_tok_all_unlock(s);
 		tess_unlock(s);
 	}
-	smp_mb();
-	while (atomic_read(&s->writes))
-		msleep(20);
+	tess_writes_drain(s);
 	mutex_lock(&tm.lock);
 	tess_node_withdraw_acked(tm.node, s->fs_id, true);
 	mutex_unlock(&tm.lock);
@@ -616,9 +616,7 @@ int tess_shutdown(struct super_block *sb, u32 flags)
 	tess_unlock(s);
 	/* An expelled mount answers revokes with "nothing held": not while a
 	 * write that a token covers may still land. */
-	smp_mb();
-	while (atomic_read(&s->writes))
-		msleep(20);
+	tess_writes_drain(s);
 	WRITE_ONCE(s->expelled, true);
 	wake_up_all(&s->jnl_wq);
 	wake_up_all(&s->reap_wq);

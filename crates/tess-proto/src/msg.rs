@@ -553,6 +553,9 @@ msgs! {
     pub struct NsdWriteReply { pub nsect: u32 }
     pub struct NsdFlush { pub nsd_id: [u8; 16] }
     pub struct NsdInfo { pub nsd_id: [u8; 16] }
+    /// The write the sender sent as `xid` has ended, or never starts, once
+    /// this is answered.
+    pub struct NsdSettle { pub nsd_id: [u8; 16], pub xid: u64 }
     pub struct NsdInfoReply { pub size: u64, pub sector_size: u32, pub wcache: bool, pub pi: bool, pub state: u8 }
 }
 

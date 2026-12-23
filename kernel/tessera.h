@@ -162,6 +162,9 @@ struct tess_module {
 	struct list_head active_serves;
 	wait_queue_head_t serve_wq;
 	atomic64_t serve_gen;
+	/* Times this node was expelled: a write sent before is drained by
+	 * the servers' views, not settled (§13.5). */
+	atomic64_t expels;
 	atomic64_t fenced_epoch;
 	struct mutex fence_drain_lock;
 	/* RPC calls waited for, and those that failed (§21.1). */
@@ -199,6 +202,10 @@ struct tess_call {
 	struct hlist_node hnode;	/* tm.calls_ht[h], under bucket lock */
 	u64 cookie;
 	u64 fast_conn;			/* fast-path NSD connection id, or 0 */
+	u64 xid;			/* an NSD write's on the wire, 0: not sent */
+	/* The write was sent and not answered: its server may still run it
+	 * (tess_nsd_settle_once, §13.5). */
+	bool unsure;
 	atomic_t refs;			/* 1 (calls_ht) + borrowed TX/RX */
 	struct completion done;
 	void (*end)(struct tess_call *c);
@@ -305,6 +312,7 @@ void tess_queue_serve(const struct tess_action *a,
 void tess_queue_serve_fast(u32 from, u64 xid, u64 reply_conn, u64 req_epoch,
 			   u32 op, u32 nsd_idx, u64 off, u64 size, u8 *data,
 			   size_t len, size_t cap);
+void tess_refused_free(void);
 void tess_fence_after_view(u64 epoch, const u32 *removed, u32 n_removed);
 bool tess_view_is_member(u32 node);
 void tess_queue_revoke(const struct tess_action *a);	/* under tm.lock */
@@ -323,6 +331,8 @@ int tess_nsd_call_start(struct tess_call *c, u32 server, const u8 nsd_id[16],
 int tess_nsd_call_finish(struct tess_call *c);
 int tess_nsd_call_once(u32 server, const u8 nsd_id[16], u32 op, u64 off,
 		       void *buf, size_t len, u64 *size);
+int tess_nsd_write_once(u32 server, const u8 nsd_id[16], u64 off, void *buf,
+			size_t len, u64 *unsure);
 int tess_nsd_call(u32 server, const u8 nsd_id[16], u32 op, u64 off, void *buf,
 		  size_t len, u64 *size);
 /* One attempt: -EBUSY if a holder refused (a held flock). */
@@ -1443,6 +1453,7 @@ int tess_disks_grow(struct tess_sb *s);
 void tess_disks_shrink(struct tess_sb *s, u32 n);
 /* Copy what differs to member `member` of disk `index` (§12.7). */
 void tess_disks_close(struct tess_sb *s);
+void tess_writes_drain(struct tess_sb *s);
 int tess_loc_rw(struct tess_sb *s, const struct tess_loc *l, void *buf,
 		size_t len, bool write);
 /* A write cache piece written home (§8.6). */
@@ -1518,6 +1529,7 @@ struct tess_rw_async {
 	u64 t0;
 	bool fast;
 	bool writes;			/* counted in s->writes */
+	u64 expels;			/* tm.expels at the start */
 	atomic_t pending;
 	void (*end)(struct tess_rw_async *a);
 };

@@ -859,6 +859,7 @@ void tess_expel(void)
 
 	/* No I/O from here on until tesserad grants a new lease. */
 	atomic64_set(&tm.lease_until, 0);
+	atomic64_inc(&tm.expels);
 	/* Before any mount is marked: a revoke that finds none would be
 	 * answered "nothing held", the journal not replayed yet (§14.5). */
 	mutex_lock(&tm.lock);
@@ -1114,6 +1115,8 @@ static void svc_wqs_destroy(void)
 		destroy_workqueue(tm.nsd_small_wq);
 	if (tm.svc_wq)
 		destroy_workqueue(tm.svc_wq);
+	/* No request is served any more. */
+	tess_refused_free();
 }
 
 static int __init tessera_init(void)
@@ -1152,6 +1155,7 @@ static int __init tessera_init(void)
 	INIT_LIST_HEAD(&tm.active_serves);
 	init_waitqueue_head(&tm.serve_wq);
 	atomic64_set(&tm.serve_gen, 0);
+	atomic64_set(&tm.expels, 0);
 	atomic64_set(&tm.fenced_epoch, 0);
 	mutex_init(&tm.fence_drain_lock);
 	init_waitqueue_head(&tm.lease_wq);

@@ -121,6 +121,7 @@ pub unsafe extern "C" fn tess_node_serve_reply(
         crate::TESS_SERVE_READ => tess_core::svc::ServeOp::Read,
         crate::TESS_SERVE_WRITE => tess_core::svc::ServeOp::Write,
         crate::TESS_SERVE_FLUSH => tess_core::svc::ServeOp::Flush,
+        crate::TESS_SERVE_SETTLE => tess_core::svc::ServeOp::Settle,
         _ => tess_core::svc::ServeOp::Info,
     };
     let st = if status == 0 {
@@ -229,10 +230,12 @@ pub unsafe extern "C" fn tess_bulk_hasher_free(h: *mut tess_bulk_hasher) {
 /// Start an NSD call (`TESS_SERVE_*` kinds) to `server` for disk `nsd_id`
 /// at byte `off`; writes send `data[..len]` with precomputed `crc`
 /// (scatter-gather when remote), reads fetch `len` bytes. Completes with
-/// `TESS_ACT_NSD_DONE` for `cookie`.
+/// `TESS_ACT_NSD_DONE` for `cookie`. `TESS_SERVE_SETTLE`: `off` is the xid of
+/// the write to settle. A write's own xid goes to `xid` (0: not sent).
 ///
 /// # Safety
-/// `n` must be live; `nsd_id` readable for 16 bytes; `data` for `len`.
+/// `n` must be live; `nsd_id` readable for 16 bytes; `data` for `len`;
+/// `xid` writable or NULL.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn tess_node_nsd_call(
@@ -245,6 +248,7 @@ pub unsafe extern "C" fn tess_node_nsd_call(
     data: *const u8,
     len: usize,
     crc: u32,
+    xid: *mut u64,
 ) -> i32 {
     // SAFETY: caller contract.
     let (Some(n), Some(id)) = (unsafe { node(n) }, unsafe { id16(nsd_id) }) else {
@@ -258,10 +262,15 @@ pub unsafe extern "C" fn tess_node_nsd_call(
         crate::TESS_SERVE_WRITE => {
             // SAFETY: caller contract.
             let d = unsafe { slice(data, len) };
-            n.svc.nsd_write_split(cookie, server, id, off, d, crc);
+            let sent = n.svc.nsd_write_split(cookie, server, id, off, d, crc);
+            if !xid.is_null() {
+                // SAFETY: caller contract.
+                unsafe { *xid = sent };
+            }
         }
         crate::TESS_SERVE_FLUSH => n.svc.nsd_flush(cookie, server, id),
         crate::TESS_SERVE_INFO => n.svc.nsd_info(cookie, server, id),
+        crate::TESS_SERVE_SETTLE => n.svc.nsd_settle(cookie, server, id, off),
         _ => return TESS_EINVAL,
     }
     0
@@ -1104,6 +1113,7 @@ pub unsafe extern "C" fn tess_tx_cipher_build_nsd_req(
         crate::TESS_SERVE_WRITE => tess_core::svc::ServeOp::Write,
         crate::TESS_SERVE_FLUSH => tess_core::svc::ServeOp::Flush,
         crate::TESS_SERVE_INFO => tess_core::svc::ServeOp::Info,
+        crate::TESS_SERVE_SETTLE => tess_core::svc::ServeOp::Settle,
         _ => return TESS_EINVAL,
     };
     let Ok((code, body)) = tess_core::svc::encode_nsd_fast_req(op, nsd, off, len, crc) else {
@@ -1190,6 +1200,7 @@ pub unsafe extern "C" fn tess_tx_cipher_build_nsd_reply(
         crate::TESS_SERVE_WRITE => tess_core::svc::ServeOp::Write,
         crate::TESS_SERVE_FLUSH => tess_core::svc::ServeOp::Flush,
         crate::TESS_SERVE_INFO => tess_core::svc::ServeOp::Info,
+        crate::TESS_SERVE_SETTLE => tess_core::svc::ServeOp::Settle,
         _ => return TESS_EINVAL,
     };
     let st = if status == 0 {
@@ -1601,6 +1612,7 @@ pub unsafe extern "C" fn tess_nsd_decode_fast_req(
                 tess_core::svc::ServeOp::Write => crate::TESS_SERVE_WRITE,
                 tess_core::svc::ServeOp::Flush => crate::TESS_SERVE_FLUSH,
                 tess_core::svc::ServeOp::Info => crate::TESS_SERVE_INFO,
+                tess_core::svc::ServeOp::Settle => crate::TESS_SERVE_SETTLE,
             };
             // SAFETY: checked non-null.
             unsafe {

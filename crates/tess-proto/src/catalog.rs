@@ -494,6 +494,7 @@ catalog! {
     Nsd/2: NsdWrite => NsdWrite, NsdWriteReply(NsdWriteReply);
     Nsd/3: NsdFlush => NsdFlush, NsdFlushReply(Empty);
     Nsd/4: NsdInfo => NsdInfo, NsdInfoReply(NsdInfoReply);
+    Nsd/5: NsdSettle => NsdSettle, NsdSettleReply(Empty);
 
     Dir/1: DirOp => DirOpBody, DirOpReply(DirOpReplyBody);
     Dir/2: DirOpBatch => DirOpBatchBody, DirOpBatchReply(DirOpBatchReplyBody);

@@ -192,6 +192,11 @@
 #define TESS_SERVE_INFO 4
 
 /**
+ * Settle the sender's write whose xid is `off`.
+ */
+#define TESS_SERVE_SETTLE 5
+
+/**
  * Errors returned by entry points (negated errno values).
  */
 #define TESS_EINVAL -22
@@ -5761,10 +5766,12 @@ void tess_bulk_hasher_free(struct tess_bulk_hasher *h);
  * Start an NSD call (`TESS_SERVE_*` kinds) to `server` for disk `nsd_id`
  * at byte `off`; writes send `data[..len]` with precomputed `crc`
  * (scatter-gather when remote), reads fetch `len` bytes. Completes with
- * `TESS_ACT_NSD_DONE` for `cookie`.
+ * `TESS_ACT_NSD_DONE` for `cookie`. `TESS_SERVE_SETTLE`: `off` is the xid of
+ * the write to settle. A write's own xid goes to `xid` (0: not sent).
  *
  * # Safety
- * `n` must be live; `nsd_id` readable for 16 bytes; `data` for `len`.
+ * `n` must be live; `nsd_id` readable for 16 bytes; `data` for `len`;
+ * `xid` writable or NULL.
  */
 int32_t tess_node_nsd_call(struct tess_node *n,
                            uint64_t cookie,
@@ -5774,7 +5781,8 @@ int32_t tess_node_nsd_call(struct tess_node *n,
                            uint64_t off,
                            const uint8_t *data,
                            size_t len,
-                           uint32_t crc);
+                           uint32_t crc,
+                           uint64_t *xid);
 
 /**
  * Start acquiring a token (`TESS_KEY_*`, `TESS_MODE_*`) of file system

@@ -165,6 +165,8 @@ pub const TESS_SERVE_READ: u32 = 1;
 pub const TESS_SERVE_WRITE: u32 = 2;
 pub const TESS_SERVE_FLUSH: u32 = 3;
 pub const TESS_SERVE_INFO: u32 = 4;
+/// Settle the sender's write whose xid is `off`.
+pub const TESS_SERVE_SETTLE: u32 = 5;
 
 /// Errors returned by entry points (negated errno values).
 pub const TESS_EINVAL: i32 = -22;
@@ -1077,6 +1079,7 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
                 ServeOp::Write => TESS_SERVE_WRITE,
                 ServeOp::Flush => TESS_SERVE_FLUSH,
                 ServeOp::Info => TESS_SERVE_INFO,
+                ServeOp::Settle => TESS_SERVE_SETTLE,
             };
             r.nsd = nsd as u32;
             r.off = off;

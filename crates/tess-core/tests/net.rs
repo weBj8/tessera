@@ -715,6 +715,62 @@ mod svc {
         assert!(c.net.nodes[0].ts_held_by(&FS, 2).is_empty());
     }
 
+    /// A write whose answer never came is settled by the xid it went out with,
+    /// which need not be a multiple of a sector; so on the fast path (§13.5).
+    #[test]
+    fn a_write_is_settled_by_its_xid() {
+        let mut c = Cluster::new();
+        let data = vec![7u8; 4096];
+        for cookie in 1..4 {
+            let sent = c.net.nodes[2].nsd_write(cookie, 1, [9; 16], 0, &data);
+            assert_ne!(sent, 0);
+            c.net.pump();
+            let w = std::mem::take(&mut c.net.outs[0]);
+            assert!(w.iter().any(|o| matches!(
+                o,
+                Out::Serve { from: 3, xid, op: ServeOp::Write, .. } if *xid == sent
+            )));
+            // The connection is lost, or the call timed out: nobody waits.
+            c.net.nodes[2].cancel(cookie);
+            c.net.nodes[2].nsd_settle(100 + cookie, 1, [9; 16], sent);
+            c.net.pump();
+            let mut asked = 0;
+            for o in std::mem::take(&mut c.net.outs[0]) {
+                if let Out::Serve {
+                    from: 3,
+                    xid,
+                    op: ServeOp::Settle,
+                    off,
+                    ..
+                } = o
+                {
+                    assert_eq!(off, sent);
+                    asked += 1;
+                    c.net.nodes[0].serve_reply(3, xid, ServeOp::Settle, TessErr::Ok, &[], 0);
+                }
+            }
+            assert_eq!(asked, 1);
+            c.net.pump();
+            assert!(c.settle(2).iter().any(|o| matches!(
+                o,
+                Out::NsdDone { cookie: k, status: TessErr::Ok, .. } if *k == 100 + cookie
+            )));
+        }
+
+        use tess_core::svc::{
+            decode_nsd_fast_reply, decode_nsd_fast_req, encode_nsd_fast_reply, encode_nsd_fast_req,
+        };
+        let xid = (1 << 63) | 12345;
+        let (code, b) = encode_nsd_fast_req(ServeOp::Settle, [9; 16], xid, 0, 0).unwrap();
+        let r = decode_nsd_fast_req(code, &b, 0).unwrap();
+        assert_eq!((r.op, r.nsd_id, r.off), (ServeOp::Settle, [9; 16], xid));
+        let (code, b) = encode_nsd_fast_reply(ServeOp::Settle, TessErr::Ok, 1, 0, 0, 0).unwrap();
+        assert_eq!(
+            decode_nsd_fast_reply(code, TessErr::Ok, &b, 0),
+            (TessErr::Ok, 0)
+        );
+    }
+
     #[test]
     fn nsd_read_write_remote_and_local() {
         let mut c = Cluster::new();

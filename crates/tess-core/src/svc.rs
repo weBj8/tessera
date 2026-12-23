@@ -20,8 +20,8 @@ use tess_proto::ctl::ServeNsds;
 use tess_proto::frame::Kind;
 use tess_proto::msg::{
     DirOp, DirOpBatch, DirOpBatchReply, DirOpReply, Empty, NsdFlush, NsdInfo, NsdInfoReply,
-    NsdRead, NsdReadReply, NsdWrite, NsdWriteReply, Plock, PlockReply, PlockReq, TokFreezeReply,
-    TokFreezeWithdraw, TokRecovered, TokRelinquish, plock,
+    NsdRead, NsdReadReply, NsdSettle, NsdWrite, NsdWriteReply, Plock, PlockReply, PlockReq,
+    TokFreezeReply, TokFreezeWithdraw, TokRecovered, TokRelinquish, plock,
 };
 use tess_proto::types::{
     DataLoc, Epochs, IoClass, Mode, NodeId, PartMask, Range64, TessErr, TokenKey,
@@ -47,6 +47,9 @@ pub enum ServeOp {
     Flush,
     /// Report the device size.
     Info,
+    /// Wait until the sender's write whose xid is [`Out::Serve`]'s `off` has
+    /// ended, and refuse it if it comes later (§13.5).
+    Settle,
 }
 
 /// Bytes of a POSIX lock conflict in [`Out::NsdDone`]: holder node (0
@@ -2414,6 +2417,9 @@ impl Services {
             }
             (Body::NsdFlush(m), _) => self.serve(&r, ServeOp::Flush, m.nsd_id, 0, 0, Vec::new()),
             (Body::NsdInfo(m), _) => self.serve(&r, ServeOp::Info, m.nsd_id, 0, 0, Vec::new()),
+            (Body::NsdSettle(m), _) => {
+                self.serve_at(&r, ServeOp::Settle, m.nsd_id, m.xid, 0, Vec::new());
+            }
             _ => self.reply_err(&r, TessErr::Proto),
         }
     }
@@ -2427,12 +2433,25 @@ impl Services {
         nsect: u32,
         data: Vec<u8>,
     ) {
-        let Some(nsd) = self.served.nsds.iter().position(|d| d.nsd_id == nsd_id) else {
-            self.reply_err(r, TessErr::NotServed);
-            return;
-        };
         let Some(off) = sector.checked_mul(SECTOR) else {
             self.reply_err(r, TessErr::Range);
+            return;
+        };
+        self.serve_at(r, op, nsd_id, off, nsect, data);
+    }
+
+    /// [`Services::serve`] with `off` as [`Out::Serve`] has it.
+    fn serve_at(
+        &mut self,
+        r: &Request,
+        op: ServeOp,
+        nsd_id: [u8; 16],
+        off: u64,
+        nsect: u32,
+        data: Vec<u8>,
+    ) {
+        let Some(nsd) = self.served.nsds.iter().position(|d| d.nsd_id == nsd_id) else {
+            self.reply_err(r, TessErr::NotServed);
             return;
         };
         let len = u64::from(nsect) * SECTOR;
@@ -2484,6 +2503,7 @@ impl Services {
                 ServeOp::Write => Op::NsdWrite,
                 ServeOp::Flush => Op::NsdFlush,
                 ServeOp::Info => Op::NsdInfo,
+                ServeOp::Settle => Op::NsdSettle,
             };
             let (svc, code) = o.code();
             self.node.reply(from, xid, svc, code, status, &[], &[]);
@@ -2504,6 +2524,7 @@ impl Services {
                 &[][..],
             ),
             ServeOp::Flush => (Body::NsdFlushReply(Empty {}), &[][..]),
+            ServeOp::Settle => (Body::NsdSettleReply(Empty {}), &[][..]),
             ServeOp::Info => (
                 Body::NsdInfoReply(NsdInfoReply {
                     size,
@@ -2576,15 +2597,20 @@ impl Services {
 
     // ---- outgoing calls ---------------------------------------------------
 
-    fn nsd_call(&mut self, cookie: u64, server: NodeId, body: Body, bulk: &[u8]) {
+    /// The request's xid on the wire (0: not sent).
+    fn nsd_call(&mut self, cookie: u64, server: NodeId, body: Body, bulk: &[u8]) -> u64 {
         let op = body.op_kind().map_or(Op::NsdRead, |(o, _)| o);
-        if let Err(e) = self.call(server, &body, None, bulk, Pending::Nsd { cookie, op }) {
-            self.out.push_back(Out::NsdDone {
-                cookie,
-                status: e,
-                data: Vec::new(),
-                size: 0,
-            });
+        match self.call(server, &body, None, bulk, Pending::Nsd { cookie, op }) {
+            Ok(xid) => xid,
+            Err(e) => {
+                self.out.push_back(Out::NsdDone {
+                    cookie,
+                    status: e,
+                    data: Vec::new(),
+                    size: 0,
+                });
+                0
+            }
         }
     }
 
@@ -2600,7 +2626,8 @@ impl Services {
         self.nsd_call(cookie, server, body, &[]);
     }
 
-    /// Write `data` at byte `off` (both sector-aligned).
+    /// Write `data` at byte `off` (both sector-aligned). Returns the xid it
+    /// went out with (0: not sent).
     pub fn nsd_write(
         &mut self,
         cookie: u64,
@@ -2608,7 +2635,7 @@ impl Services {
         nsd_id: [u8; 16],
         off: u64,
         data: &[u8],
-    ) {
+    ) -> u64 {
         let body = Body::NsdWrite(NsdWrite {
             nsd_id,
             sector: off / SECTOR,
@@ -2618,7 +2645,7 @@ impl Services {
             data: DataLoc::Tcp,
             data_crc: crc32c(data),
         });
-        self.nsd_call(cookie, server, body, data);
+        self.nsd_call(cookie, server, body, data)
     }
 
     /// Zero-copy scatter-gather variant of [`Services::nsd_write`] with
@@ -2633,7 +2660,7 @@ impl Services {
         off: u64,
         data: &[u8],
         data_crc: u32,
-    ) {
+    ) -> u64 {
         let body = Body::NsdWrite(NsdWrite {
             nsd_id,
             sector: off / SECTOR,
@@ -2644,8 +2671,7 @@ impl Services {
             data_crc,
         });
         if data.is_empty() || self.node.local() == Some(server) {
-            self.nsd_call(cookie, server, body, data);
-            return;
+            return self.nsd_call(cookie, server, body, data);
         }
         let Ok(bulk_len) = u32::try_from(data.len()) else {
             self.out.push_back(Out::NsdDone {
@@ -2654,7 +2680,7 @@ impl Services {
                 data: Vec::new(),
                 size: 0,
             });
-            return;
+            return 0;
         };
         let (svc, code) = Op::NsdWrite.code();
         let res = encode(&body, None).and_then(|b| {
@@ -2678,13 +2704,17 @@ impl Services {
                         op: Op::NsdWrite,
                     },
                 );
+                xid
             }
-            Err(e) => self.out.push_back(Out::NsdDone {
-                cookie,
-                status: e,
-                data: Vec::new(),
-                size: 0,
-            }),
+            Err(e) => {
+                self.out.push_back(Out::NsdDone {
+                    cookie,
+                    status: e,
+                    data: Vec::new(),
+                    size: 0,
+                });
+                0
+            }
         }
     }
 
@@ -2745,6 +2775,17 @@ impl Services {
 
     pub fn nsd_flush(&mut self, cookie: u64, server: NodeId, nsd_id: [u8; 16]) {
         self.nsd_call(cookie, server, Body::NsdFlush(NsdFlush { nsd_id }), &[]);
+    }
+
+    /// Ask whether write `xid` of this node, its outcome unknown (a timeout,
+    /// a lost connection), has ended (§13.5).
+    pub fn nsd_settle(&mut self, cookie: u64, server: NodeId, nsd_id: [u8; 16], xid: u64) {
+        self.nsd_call(
+            cookie,
+            server,
+            Body::NsdSettle(NsdSettle { nsd_id, xid }),
+            &[],
+        );
     }
 
     pub fn nsd_info(&mut self, cookie: u64, server: NodeId, nsd_id: [u8; 16]) {
@@ -3327,7 +3368,11 @@ impl Services {
                                 *size = m.size;
                             }
                         }
-                        Ok(Body::NsdWriteReply(_) | Body::NsdFlushReply(_)) => {}
+                        Ok(
+                            Body::NsdWriteReply(_)
+                            | Body::NsdFlushReply(_)
+                            | Body::NsdSettleReply(_),
+                        ) => {}
                         Ok(Body::DirOpReply(m)) => {
                             if let Out::NsdDone { data, status, .. } = &mut done {
                                 match tess_proto::wire::Wire::to_vec(&m) {
@@ -3642,6 +3687,13 @@ pub fn decode_nsd_fast_req(op: u16, body: &[u8], bulk_len: u32) -> Result<FastNs
             size: 0,
             data_crc: 0,
         }),
+        Body::NsdSettle(m) => Ok(FastNsdReq {
+            op: ServeOp::Settle,
+            nsd_id: m.nsd_id,
+            off: m.xid,
+            size: 0,
+            data_crc: 0,
+        }),
         _ => Err(TessErr::Proto),
     }
 }
@@ -3671,7 +3723,7 @@ pub fn decode_nsd_fast_reply(
             }
         }
         Body::NsdWriteReply(m) => (TessErr::Ok, u64::from(m.nsect) * SECTOR),
-        Body::NsdFlushReply(_) => (TessErr::Ok, 0),
+        Body::NsdFlushReply(_) | Body::NsdSettleReply(_) => (TessErr::Ok, 0),
         Body::NsdInfoReply(m) => (TessErr::Ok, m.size),
         _ => (TessErr::Proto, 0),
     }
@@ -3783,6 +3835,8 @@ pub fn encode_nsd_fast_req(
     len: u32,
     crc: u32,
 ) -> Result<(u16, Vec<u8>), TessErr> {
+    let xid = off;
+    let off = if op == ServeOp::Settle { 0 } else { off };
     if !off.is_multiple_of(SECTOR) || !u64::from(len).is_multiple_of(SECTOR) {
         return Err(TessErr::Proto);
     }
@@ -3807,6 +3861,7 @@ pub fn encode_nsd_fast_req(
         }),
         ServeOp::Flush => Body::NsdFlush(NsdFlush { nsd_id }),
         ServeOp::Info => Body::NsdInfo(NsdInfo { nsd_id }),
+        ServeOp::Settle => Body::NsdSettle(NsdSettle { nsd_id, xid }),
     };
     let (_, code) = body.op_kind().ok_or(TessErr::Proto)?.0.code();
     let bytes = body.encode().map_err(|_| TessErr::Proto)?;
@@ -3827,6 +3882,7 @@ pub fn encode_nsd_fast_reply(
         ServeOp::Write => Op::NsdWrite,
         ServeOp::Flush => Op::NsdFlush,
         ServeOp::Info => Op::NsdInfo,
+        ServeOp::Settle => Op::NsdSettle,
     };
     let (_, code) = op_enum.code();
     if status != TessErr::Ok {
@@ -3847,6 +3903,7 @@ pub fn encode_nsd_fast_reply(
             nsect: (len as u64 / SECTOR) as u32,
         }),
         ServeOp::Flush => Body::NsdFlushReply(Empty {}),
+        ServeOp::Settle => Body::NsdSettleReply(Empty {}),
         ServeOp::Info => Body::NsdInfoReply(NsdInfoReply {
             size,
             sector_size: SECTOR as u32,

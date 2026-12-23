@@ -324,6 +324,98 @@ static bool nsd_transient(int err)
 	       err == TESS_ERECOVERING;
 }
 
+/*
+ * Remote write `xid` got no answer: its server may still run it, over what
+ * this node or the next holder of its token writes there meanwhile. Wait
+ * until it has ended or never will (§13.5), until `until` at most
+ * (-EAGAIN). `expels`: tm.expels before the write was sent; once this node
+ * was expelled the servers drain what it sent, and a server that left the
+ * view has lost its own lease.
+ */
+static int nsd_settle(u32 server, const u8 nsd_id[16], u64 xid, u64 expels,
+		      unsigned long until)
+{
+	bool member;
+	int err;
+
+	for (;;) {
+		/* Not tess_view_is_member: that has connected members only. */
+		mutex_lock(&tm.lock);
+		member = tess_node_is_member(tm.node, server);
+		mutex_unlock(&tm.lock);
+		if ((u64)atomic64_read(&tm.expels) != expels || !member)
+			return 0;
+		err = tess_nsd_call_once(server, nsd_id, TESS_SERVE_SETTLE, xid,
+					 NULL, 0, NULL);
+		/* Not serving it any more, fencing this node, or a build that
+		 * does not know the request: nothing more to wait for.
+		 * Local send/allocation failures were never sent: keep trying. */
+		if ((!nsd_transient(err) && err != -ENOMEM &&
+		     err != -ENOBUFS) || err == -ENODEV)
+			return 0;
+		if (time_after(jiffies, until))
+			return -EAGAIN;
+		msleep(100);
+	}
+}
+
+struct tess_unsettled {
+	struct delayed_work work;
+	struct tess_sb *s;
+	u32 server;
+	u8 nsd_id[16];
+	u64 xid, expels;
+};
+
+static void unsettled_work(struct work_struct *w)
+{
+	struct tess_unsettled *u = container_of(to_delayed_work(w),
+						struct tess_unsettled, work);
+
+	if (nsd_settle(u->server, u->nsd_id, u->xid, u->expels, jiffies)) {
+		queue_delayed_work(tm.copy_wq, &u->work, HZ);
+		return;
+	}
+	tess_write_exit(u->s);
+	kfree(u);
+}
+
+/*
+ * Settle a write of the mount, or, if its server does not answer in time,
+ * leave it counted as under way (tess_writes_drain) and go on asking.
+ * The caller has entered a write itself.
+ */
+static int nsd_settle_or_defer(struct tess_sb *s, struct tess_member *m,
+			       u64 xid, u64 expels)
+{
+	struct tess_unsettled *u;
+	int err = nsd_settle(m->server, m->nsd_id, xid, expels,
+			     jiffies + msecs_to_jiffies(TESS_MEMBER_RETRY_MS));
+
+	if (!err || !s)
+		return err;
+	pr_warn_ratelimited("tessera: NSD %16phN on node %u: a write without an answer is not settled yet\n",
+			    m->nsd_id, m->server);
+	u = kmalloc(sizeof(*u), GFP_NOIO | __GFP_NOFAIL);
+	INIT_DELAYED_WORK(&u->work, unsettled_work);
+	u->s = s;
+	u->server = m->server;
+	memcpy(u->nsd_id, m->nsd_id, 16);
+	u->xid = xid;
+	u->expels = expels;
+	atomic_inc(&s->writes);
+	queue_delayed_work(tm.copy_wq, &u->work, HZ);
+	return err;
+}
+
+/* Wait until every write the mount started has ended. */
+void tess_writes_drain(struct tess_sb *s)
+{
+	smp_mb();
+	while (atomic_read(&s->writes))
+		msleep(20);
+}
+
 static int nsd_rw(struct tess_sb *s, struct tess_member *m, u64 off,
 		  void *buf, size_t len, bool write)
 {
@@ -343,6 +435,9 @@ static int nsd_rw(struct tess_sb *s, struct tess_member *m, u64 off,
 		int err;
 
 		for (;;) {
+			u64 expels = (u64)atomic64_read(&tm.expels);
+			u64 unsure = 0;
+
 			/*
 			 * A mount expelled meanwhile writes nothing more: once
 			 * this node rejoined (a new incarnation the servers
@@ -351,10 +446,16 @@ static int nsd_rw(struct tess_sb *s, struct tess_member *m, u64 off,
 			 */
 			if (io_stopped(s, write))
 				return -EIO;
-			err = tess_nsd_call_once(m->server, m->nsd_id,
-						 write ? TESS_SERVE_WRITE :
-							 TESS_SERVE_READ,
-						 off, p, n, NULL);
+			if (write)
+				err = tess_nsd_write_once(m->server, m->nsd_id,
+							  off, p, n, &unsure);
+			else
+				err = tess_nsd_call_once(m->server, m->nsd_id,
+							 TESS_SERVE_READ, off,
+							 p, n, NULL);
+			if (unsure &&
+			    nsd_settle_or_defer(s, m, unsure, expels))
+				return err;
 			if (!nsd_transient(err) || time_after(jiffies, until) ||
 			    (s && member_state(s, m) == TESS_DISK_DOWN))
 				break;
@@ -1312,8 +1413,7 @@ static void rw_piece_put(struct tess_rw_async *a)
 {
 	if (!atomic_dec_and_test(&a->pending))
 		return;
-	if (a->writes)
-		tess_write_exit(a->s);
+	/* Its writes end in tess_rw_complete: some may need settling. */
 	a->end(a);
 }
 
@@ -1450,6 +1550,7 @@ void tess_rw_submit(struct tess_sb *s, struct tess_rw *v, int n,
 
 	*a = (struct tess_rw_async){
 		.s = s, .v = v, .n = n, .t0 = ktime_get_ns(), .end = end,
+		.expels = (u64)atomic64_read(&tm.expels),
 	};
 	atomic_set(&a->pending, 1);
 	if (n <= 0) {
@@ -1536,6 +1637,14 @@ int tess_rw_complete(struct tess_rw_async *a)
 			struct tess_rw *rw = pc[k].rw;
 
 			if (READ_ONCE(pc[k].err)) {
+				if (rw->write && pc[k].remote &&
+				    pc[k].call.unsure &&
+				    nsd_settle_or_defer(s, pc[k].m,
+							pc[k].call.xid,
+							a->expels)) {
+					rw->err = -EIO;
+					continue;
+				}
 				if (!rw->err)
 					rw->err = -EAGAIN;
 				continue;
@@ -1567,6 +1676,8 @@ next:
 		if (v[i].err && !err)
 			err = v[i].err;
 	}
+	if (a->writes)
+		tess_write_exit(s);
 	return err;
 }
 
@@ -2850,6 +2961,7 @@ void tess_disks_close(struct tess_sb *s)
 {
 	u32 i, j;
 
+	tess_writes_drain(s);
 	for (i = 0; s->disks && i < s->n_disks; i++)
 		cancel_work_sync(&s->disks[i].flush_work);
 	for (i = 0; s->disks && i < s->n_disks; i++)
