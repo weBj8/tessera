@@ -1008,6 +1008,12 @@ impl<L: LockBackend> Fs<L> {
 
     // ---- mount ----------------------------------------------------------
 
+    /// Whether this mount will not write its journal without a token granted
+    /// from now on: it has not come to it yet, or has failed (§15.2).
+    pub fn journal_idle(&self) -> bool {
+        self.failed || matches!(self.stage, Stage::Descriptor | Stage::Tables)
+    }
+
     /// Advance the mount; `Need` until done.
     pub fn mount(&mut self, now: Ts) -> Result<(), FsError> {
         let r = self.mount_steps(now);

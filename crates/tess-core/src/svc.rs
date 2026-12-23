@@ -10,12 +10,12 @@
 //! with the matching method. Token server requests are answered here.
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use tess_format::crc::crc32c;
-use tess_proto::catalog::{self, Body, EXT_FS_ID, Ext, Op};
+use tess_proto::catalog::{self, Body, EXT_FS_ID, Ext, Op, RecoveryExt};
 use tess_proto::ctl::ServeNsds;
 use tess_proto::frame::Kind;
 use tess_proto::msg::{
@@ -32,7 +32,9 @@ use crate::net::{
     Action, ConnId, ConnRxCipher, ConnTxCipher, DirectDecision, Event, Node, Request, RxBulkKind,
     RxBulkState, RxDirect,
 };
-use crate::tok::{Acquire, Step, TokServer, TokShard, relinquish_of, shard_of_key};
+use crate::tok::{
+    Acquire, FSM_SHARD, Step, TokServer, TokShard, mask_has_shard, relinquish_of, shard_of_key,
+};
 
 /// NSD requests address 512-byte sectors.
 pub const SECTOR: u64 = 512;
@@ -171,6 +173,10 @@ enum Pending {
         cookie: u64,
         op: Op,
     },
+    /// A new FSM asked whom it recovers ([`Services::unsure`]).
+    AskFsm {
+        fs_id: [u8; 16],
+    },
     Acquire {
         cookie: u64,
         idx: usize,
@@ -187,6 +193,7 @@ enum Pending {
     /// A `TokWithdraw` of `fs_id`: acknowledged once answered `Ok`.
     Withdraw {
         fs_id: [u8; 16],
+        fsm: NodeId,
     },
     /// A `TokReport` this node sent as a token manager shard of `fs_id`.
     Report {
@@ -226,6 +233,9 @@ type ExtrasDone = (NodeId, [u8; 16], Vec<(TokenKey, Mode, u64)>);
 struct AcqState {
     op: Acquire,
     fs_id: [u8; 16],
+    /// Begun after the FSM took this node's withdraw: a grant shows that the
+    /// journal was replayed.
+    after_withdraw: bool,
 }
 
 #[derive(Debug)]
@@ -239,12 +249,17 @@ pub struct Services {
     extras_done: BTreeMap<u64, ExtrasDone>,
     out: VecDeque<Out>,
     served: ServeNsds,
-    /// Last boot id seen per peer.
-    boots: BTreeMap<NodeId, [u8; 16]>,
+    /// Last boot id seen per peer, with its incarnation in the view then.
+    boots: BTreeMap<NodeId, (u32, [u8; 16])>,
     /// Known role map per file system (from `update_roles`).
     roles: BTreeMap<[u8; 16], FsRole>,
     /// Non-empty partition/FSM mask served on this node per file system (§9.7).
     serving: BTreeMap<[u8; 16], PartMask>,
+    /// The view the roles of each file system were last taken in (§15.2).
+    roles_at: BTreeMap<[u8; 16], u64>,
+    /// The file system manager of those roles, with its incarnation: one that
+    /// restarted knows no more of the recoveries under way than another node.
+    fsm_at: BTreeMap<[u8; 16], (NodeId, Option<u32>)>,
     /// Requested `(PartMask, min_seq)` of incoming `TokReport`s keyed by `(from, xid)`.
     report_in: BTreeMap<(NodeId, u64), (PartMask, u64)>,
     /// Reports in flight: `(fs, node)`.
@@ -259,6 +274,33 @@ pub struct Services {
     rec_inflight: alloc::collections::BTreeSet<([u8; 16], NodeId, NodeId)>,
     /// Active multi-shard freezes/queries coordinated by this FSM (§15.1, §15.5).
     withdraw_coord: BTreeMap<([u8; 16], NodeId), WithdrawCoord>,
+    /// Replays asked for that wait for the reports of a rebuild, and whether
+    /// the failed node can write no more (§15.2).
+    recover_wait: BTreeMap<([u8; 16], NodeId), bool>,
+    /// Journals the embedder replays ([`Out::Recover`]), until
+    /// [`Services::recovered`] or [`Services::recover_stopped`].
+    /// `false`: this node lost the role since, and the replay must stop. It
+    /// does not count for a later term: the node may have been let in and
+    /// failed again, and is then to be fenced anew.
+    replaying: BTreeMap<([u8; 16], NodeId), bool>,
+    /// This node was expelled: its mounts forgot their tokens, which their
+    /// journals still name. It says nothing of tokens before it is back as a
+    /// new incarnation (§14.5).
+    expelled: bool,
+    /// File systems whose new manager is asked whether nodes in recovery
+    /// here still are (§15.2).
+    unsure: alloc::collections::BTreeSet<[u8; 16]>,
+    /// Requests about recoveries that this node cannot answer before it is
+    /// at a newer view, has its reports, or stopped a replay (§15.2).
+    held_requests: Vec<Request>,
+    /// Revokes given to the embedder and not answered yet.
+    revokes_in: BTreeSet<(NodeId, u64)>,
+    /// By file system and shard: the least sequence of a grant to take, that
+    /// of the last manager this node reported to. The mount's own table
+    /// (`TokClient`) knows it too, but not of reports made before the mount.
+    floors: BTreeMap<[u8; 16], Vec<u64>>,
+    /// The file system of each `TokReport` not answered yet: `(from, xid)`.
+    report_fs: BTreeMap<(NodeId, u64), [u8; 16]>,
     /// Files whose `Range` token a recovering node held in `XW` across all
     /// shards (§12.4a), kept on the FSM until [`Services::recovered`].
     recover_xw: BTreeMap<([u8; 16], NodeId), alloc::collections::BTreeSet<u64>>,
@@ -276,7 +318,11 @@ pub struct Services {
     /// Time of the last tick.
     now_ns: u64,
     /// File systems whose withdraw the FSM acknowledged.
-    withdrawn: alloc::collections::BTreeSet<[u8; 16]>,
+    /// Whether its journal is known to be replayed since.
+    withdrawn: BTreeMap<[u8; 16], bool>,
+    /// Withdraws taken by an FSM that was replaced before that was known: the
+    /// new one is told.
+    withdraw_again: BTreeSet<[u8; 16]>,
     /// Allocation records of the file systems whose FSM runs here (§10.7).
     allocs: BTreeMap<[u8; 16], AllocMgr>,
     /// Debugging aid: token server decisions on the keys of this inode
@@ -310,6 +356,8 @@ pub struct FsRole {
     pub managers: Vec<NodeId>,
     /// Owner of each log slot.
     pub slot_nodes: Vec<NodeId>,
+    /// The view these roles belong to (0: the current one).
+    pub epoch: u64,
 }
 
 impl FsRole {
@@ -365,10 +413,20 @@ impl Services {
             boots: BTreeMap::new(),
             roles: BTreeMap::new(),
             serving: BTreeMap::new(),
+            roles_at: BTreeMap::new(),
+            fsm_at: BTreeMap::new(),
             report_in: BTreeMap::new(),
             reporting: alloc::collections::BTreeSet::new(),
             report_cursor: BTreeMap::new(),
             recovering_fsm: alloc::collections::BTreeSet::new(),
+            recover_wait: BTreeMap::new(),
+            expelled: false,
+            replaying: BTreeMap::new(),
+            unsure: alloc::collections::BTreeSet::new(),
+            held_requests: Vec::new(),
+            revokes_in: BTreeSet::new(),
+            floors: BTreeMap::new(),
+            report_fs: BTreeMap::new(),
             rec_notify: BTreeMap::new(),
             rec_inflight: alloc::collections::BTreeSet::new(),
             withdraw_coord: BTreeMap::new(),
@@ -377,7 +435,8 @@ impl Services {
             unresponsive: BTreeMap::new(),
             unresponsive_fs: BTreeMap::new(),
             now_ns: 0,
-            withdrawn: alloc::collections::BTreeSet::new(),
+            withdrawn: BTreeMap::new(),
+            withdraw_again: BTreeSet::new(),
             allocs: BTreeMap::new(),
             trace_ino: 0,
             trace: VecDeque::new(),
@@ -469,9 +528,48 @@ impl Services {
             return;
         };
         let epoch = self.node.epoch();
-        let members: Vec<NodeId> = self.node.members().into_iter().map(|(n, _)| n).collect();
+        let incs = self.node.members();
+        let members: Vec<NodeId> = incs.iter().map(|(n, _)| *n).collect();
         for r in roles {
-            let new_mask = r.mask_of(local);
+            let roles_at = self.roles_at.get(&r.fs_id).copied();
+            let fsm = (
+                r.token_server,
+                incs.iter()
+                    .find(|(n, _)| *n == r.token_server)
+                    .map(|(_, i)| *i),
+            );
+            let other_fsm = self.fsm_at.get(&r.fs_id).is_some_and(|f| *f != fsm);
+            if r.epoch <= epoch && other_fsm && self.withdrawn.get(&r.fs_id) == Some(&false) {
+                self.withdrawn.remove(&r.fs_id);
+                self.withdraw_again.insert(r.fs_id);
+            }
+            // Roles of a view to come: the old ones hold until it is
+            // installed. If the view moved on without them, whose the
+            // partitions are now is not known: serve none.
+            let early = r.epoch > epoch;
+            if early
+                && roles_at == Some(epoch)
+                && let Some(old) = prev_roles.get(&r.fs_id)
+            {
+                self.roles.insert(r.fs_id, old.clone());
+                continue;
+            }
+            let new_mask = if early {
+                PartMask::NONE
+            } else {
+                self.roles_at.insert(r.fs_id, epoch);
+                self.fsm_at.insert(r.fs_id, fsm);
+                r.mask_of(local)
+            };
+            // In a view passed over, another node may have granted tokens in
+            // the partitions served here: their tables are no longer good.
+            // Nodes under recovery stay so, unless another FSM took over.
+            let mut unrecovered = Vec::new();
+            if roles_at.is_some_and(|at| epoch > at.saturating_add(1)) {
+                unrecovered = self.ts.recovering_nodes(&r.fs_id);
+                unrecovered.retain(|n| !other_fsm || !members.contains(n));
+                self.ts.forget_fs(&r.fs_id);
+            }
             let old_mask = self
                 .serving
                 .get(&r.fs_id)
@@ -482,7 +580,20 @@ impl Services {
                 self.allocs.remove(&r.fs_id);
                 self.drop_fsm_state(&r.fs_id);
             }
+            // Whom this FSM recovers, those it still asks about included.
+            let mine = self.recoveries(&r.fs_id);
             let gained = self.ts.update_parts(r.fs_id, new_mask, epoch, &members);
+            // Another node is to say now whom it recovers.
+            if !early && other_fsm {
+                if self.ts.awaits_reports(&r.fs_id) {
+                    self.ts.await_all(&r.fs_id, &members);
+                    self.clear_fs_reports(&r.fs_id);
+                }
+                self.unsure.remove(&r.fs_id);
+                if !new_mask.fsm && !self.ts.recovering_nodes(&r.fs_id).is_empty() {
+                    self.unsure.insert(r.fs_id);
+                }
+            }
             if new_mask.is_empty() {
                 self.serving.remove(&r.fs_id);
                 self.allocs.remove(&r.fs_id);
@@ -495,7 +606,11 @@ impl Services {
             }
             if !gained.is_empty() {
                 self.clear_fs_reports(&r.fs_id);
+                // One by one: collecting a set sorts, on 4 KiB of stack.
                 let mut blind = alloc::collections::BTreeSet::new();
+                for n in unrecovered.into_iter().chain(mine) {
+                    blind.insert(n);
+                }
                 for &n in removed {
                     if n != 0 {
                         blind.insert(n);
@@ -507,10 +622,16 @@ impl Services {
                     }
                 }
                 for n in blind {
-                    self.ts.rebuild_lost(&r.fs_id, n);
-                    self.ts.freeze_recovery(r.fs_id, n);
+                    // One that is back is asked as every member: it may have
+                    // been let in, and hold tokens, in a view passed over.
+                    // Only for the shards gained: the others know of it.
+                    self.ts
+                        .mark_blind_in(r.fs_id, gained, n, members.contains(&n));
                     if new_mask.fsm {
-                        self.start_recover(r.fs_id, n, members.contains(&n), true, None);
+                        // The last FSM may have failed while it replayed:
+                        // then wait for the fence even if `n` is back.
+                        let rebooted = members.contains(&n) && !gained.fsm;
+                        self.start_recover(r.fs_id, n, rebooted, true, None);
                     }
                 }
             }
@@ -545,17 +666,38 @@ impl Services {
         let gone: Vec<[u8; 16]> = self.serving.keys().filter(|f| !known(f)).copied().collect();
         for f in gone {
             self.serving.remove(&f);
+            self.roles_at.remove(&f);
             self.ts.forget_fs(&f);
             self.allocs.remove(&f);
             self.drop_fsm_state(&f);
             self.clear_fs_reports(&f);
+            self.unsure.remove(&f);
         }
+        self.start_replays();
         self.send_reports();
+        self.ask_fsm();
+        self.start_replays();
         self.send_rec_notifications();
         self.send_withdraw_freezes();
     }
 
+    /// Forget the reports asked for: their answers are ignored. They may say
+    /// nothing of partitions gained since, nor of tokens another manager
+    /// granted since; counting them, two nodes could hold a token in `XW`
+    /// (§15.2).
     fn clear_fs_reports(&mut self, fs: &[u8; 16]) {
+        let asked: Vec<u64> = self
+            .calls
+            .iter()
+            .filter(|(_, p)| {
+                matches!(p, Pending::Report { fs_id, .. } | Pending::AskFsm { fs_id } if fs_id == fs)
+            })
+            .map(|(x, _)| *x)
+            .collect();
+        for x in asked {
+            self.calls.remove(&x);
+            self.node.cancel(x);
+        }
         let drop_rep: Vec<([u8; 16], NodeId)> = self
             .reporting
             .iter()
@@ -577,6 +719,8 @@ impl Services {
     }
 
     fn drop_fsm_state(&mut self, fs: &[u8; 16]) {
+        self.recover_wait.retain(|(f, _), _| f != fs);
+        self.unqueue_replays(|f| f == fs);
         let drop_rf: Vec<([u8; 16], NodeId)> = self
             .recovering_fsm
             .iter()
@@ -624,6 +768,122 @@ impl Services {
         }
     }
 
+    /// This node is not the FSM any more: replays the embedder has not been
+    /// told of are off, the others must stop.
+    fn unqueue_replays(&mut self, of: impl Fn(&[u8; 16]) -> bool) {
+        let replaying = &mut self.replaying;
+        self.out.retain(|o| match o {
+            Out::Recover { fs_id, node, .. } if of(fs_id) => {
+                replaying.remove(&(*fs_id, *node));
+                false
+            }
+            _ => true,
+        });
+        for ((f, _), valid) in &mut self.replaying {
+            if of(f) {
+                *valid = false;
+            }
+        }
+    }
+
+    /// Nodes of `fs` this FSM recovers, or asks the other shards about.
+    fn recoveries(&self, fs: &[u8; 16]) -> Vec<NodeId> {
+        if !self.is_fsm(fs) {
+            return Vec::new();
+        }
+        let mut nodes = alloc::collections::BTreeSet::new();
+        for (f, n) in self.recovering_fsm.iter().chain(self.withdraw_coord.keys()) {
+            if f == fs {
+                nodes.insert(*n);
+            }
+        }
+        nodes.into_iter().collect()
+    }
+
+    /// Have the journal of `node` replayed, once every member reported.
+    fn queue_replay(&mut self, fs_id: [u8; 16], node: NodeId, rebooted: bool) {
+        // Asking the other shards what it held is pointless now. Done after
+        // the replay, that would start another one, of a live journal.
+        if let Some(wc) = self.withdraw_coord.remove(&(fs_id, node))
+            && let Some((from, xid)) = wc.reply_to
+        {
+            self.reply(from, xid, &Body::TokWithdrawReply(Empty {}), &[]);
+        }
+        if self.recovering_fsm.insert((fs_id, node)) {
+            self.recover_wait.insert((fs_id, node), rebooted);
+        }
+        self.start_replays();
+    }
+
+    /// Hand the embedder the replays that need wait no longer. A member that
+    /// replays a journal itself, as the FSM before, does not report until it
+    /// has stopped: two nodes never replay one at a time (§15.2). Neither
+    /// does this node beside a replay of its own earlier term.
+    fn start_replays(&mut self) {
+        // Another view is out, in which this node may not be the FSM.
+        if self.node.view_behind() {
+            self.answer_held();
+            return;
+        }
+        let epoch = self.node.epoch();
+        let ready: Vec<([u8; 16], NodeId)> = self
+            .recover_wait
+            .keys()
+            // Nor before the roles of a view just installed are taken.
+            .filter(|k| self.roles_at.get(&k.0) == Some(&epoch))
+            .filter(|k| !self.ts.awaits_reports(&k.0) && !self.replaying.contains_key(k))
+            .copied()
+            .collect();
+        for (fs_id, node) in ready {
+            let Some(rebooted) = self.recover_wait.remove(&(fs_id, node)) else {
+                continue;
+            };
+            self.replaying.insert((fs_id, node), true);
+            self.out.push_back(Out::Recover {
+                fs_id,
+                node,
+                rebooted,
+            });
+        }
+        self.answer_held();
+    }
+
+    /// Put `r` off. The caller may have given up and asked again: only its
+    /// last request of a kind and body counts.
+    fn hold(&mut self, r: Request) {
+        self.held_requests
+            .retain(|h| (h.from, h.service, h.op) != (r.from, r.service, r.op) || h.body != r.body);
+        self.held_requests.push(r);
+    }
+
+    /// Requests put off are looked at again.
+    fn answer_held(&mut self) {
+        for r in core::mem::take(&mut self.held_requests) {
+            if r.mem_epoch < self.node.epoch() {
+                self.reply_err(&r, TessErr::StaleEpoch);
+            } else {
+                self.on_request(r);
+            }
+        }
+    }
+
+    /// Whether the embedder may (still) replay the journal of `node`. If not,
+    /// this node lost the role, or has it again and waits for reports: the
+    /// embedder must stop, and say so with [`Services::recover_stopped`].
+    pub fn recover_wanted(&self, fs_id: [u8; 16], node: NodeId) -> bool {
+        self.replaying.get(&(fs_id, node)) == Some(&true) && !self.node.view_behind()
+    }
+
+    /// The embedder gave up the replay it was refused: the next FSM may start.
+    pub fn recover_stopped(&mut self, fs_id: [u8; 16], node: NodeId) {
+        self.replaying.remove(&(fs_id, node));
+        // Stopped for a newer view, in which this node may still be the FSM.
+        if self.recovering_fsm.contains(&(fs_id, node)) {
+            self.recover_wait.entry((fs_id, node)).or_insert(false);
+        }
+        self.start_replays();
+    }
+
     /// Whether this node serves any token partition or FSM role of `fs_id`.
     pub fn is_token_server(&self, fs_id: &[u8; 16]) -> bool {
         self.serving.get(fs_id).is_some_and(|m| !m.is_empty())
@@ -636,9 +896,22 @@ impl Services {
 
     /// Consume the requested `(PartMask, min_seq)` of incoming `TokReport` `(from, xid)`.
     pub fn take_report_mask(&mut self, from: NodeId, xid: u64) -> (PartMask, u64) {
-        self.report_in
+        let (mask, min_seq) = self
+            .report_in
             .remove(&(from, xid))
-            .unwrap_or((PartMask::ALL, 0))
+            .unwrap_or((PartMask::ALL, 0));
+        if let Some(fs) = self.report_fs.get(&(from, xid)) {
+            let floors = self
+                .floors
+                .entry(*fs)
+                .or_insert_with(|| alloc::vec![0; FSM_SHARD + 1]);
+            for (i, f) in floors.iter_mut().enumerate() {
+                if mask_has_shard(mask, i) {
+                    *f = (*f).max(min_seq);
+                }
+            }
+        }
+        (mask, min_seq)
     }
 
     /// Ask members that still owe a report (again).
@@ -676,6 +949,109 @@ impl Services {
                     self.reporting.insert((fs, n));
                 }
             }
+        }
+    }
+
+    /// The FSM recovers `nodes` of `fs`, and no others. The shards of `asked`
+    /// did not know; the others wait for those of `nodes` they have to
+    /// already, unless a notice came first.
+    fn keep_recovering(&mut self, fs: [u8; 16], nodes: &[NodeId], asked: PartMask) {
+        for n in self.ts.recovering_nodes(&fs) {
+            if nodes.contains(&n) {
+                continue;
+            }
+            if self.node.is_member(n) {
+                self.ts.let_in(fs, n);
+            } else {
+                self.ts.release(fs, n);
+            }
+        }
+        for &n in nodes {
+            self.ts.mark_blind_in(fs, asked, n, true);
+        }
+    }
+
+    /// The FSM just told of a recovery: what it said before of all of them,
+    /// if that is still on its way, is out of date. It is asked again.
+    fn forget_fsm_answer(&mut self, fs: &[u8; 16], fsm: NodeId) {
+        let asked: Vec<u64> = self
+            .calls
+            .iter()
+            .filter(|(_, p)| match p {
+                Pending::Report { fs_id, node } => fs_id == fs && *node == fsm,
+                Pending::AskFsm { fs_id } => fs_id == fs,
+                _ => false,
+            })
+            .map(|(x, _)| *x)
+            .collect();
+        for x in asked {
+            self.calls.remove(&x);
+            self.node.cancel(x);
+        }
+        self.reporting.remove(&(*fs, fsm));
+        self.report_cursor.remove(&(*fs, fsm));
+        self.send_reports();
+        self.ask_fsm();
+    }
+
+    /// Member `node` reports: what that says of recoveries (§15.2). Before
+    /// its report is installed, which may end the rebuild.
+    fn note_recovery(&mut self, fs: [u8; 16], node: NodeId, k: &RecoveryExt) {
+        let Some(rb) = self.ts.rebuild(&fs).filter(|r| r.pending.contains(&node)) else {
+            return;
+        };
+        let Some(role) = self.roles.get(&fs) else {
+            return;
+        };
+        if !self.is_fsm(&fs) {
+            if node == role.token_server {
+                self.unsure.remove(&fs);
+                let asked = self.ts.awaiting(&fs, node);
+                self.keep_recovering(fs, &k.nodes, asked);
+            }
+        } else if k.withdrawn || (rb.mask.fsm && role.slot_nodes.contains(&node)) {
+            if k.unreplayed {
+                self.ts.mark_blind(fs, node);
+                self.start_recover(fs, node, false, true, None);
+            } else {
+                // The FSM before let it in: it had replayed its journal.
+                // Nothing began here before all have reported.
+                self.recovering_fsm.remove(&(fs, node));
+                self.recover_wait.remove(&(fs, node));
+                self.withdraw_coord.remove(&(fs, node));
+                self.recover_xw.remove(&(fs, node));
+                self.ts.let_in(fs, node);
+            }
+        }
+    }
+
+    /// Ask the new FSM whether nodes in recovery here still are.
+    fn ask_fsm(&mut self) {
+        for fs_id in self.unsure.clone() {
+            let asked = |p: &Pending| matches!(p, Pending::AskFsm { fs_id: f } if *f == fs_id);
+            if self.calls.values().any(asked) || self.ts.awaits_reports(&fs_id) {
+                continue;
+            }
+            if self.ts.recovering_nodes(&fs_id).is_empty() {
+                self.unsure.remove(&fs_id);
+                continue;
+            }
+            let Some(fsm) = self.roles.get(&fs_id).map(|r| r.token_server) else {
+                continue;
+            };
+            let body = Body::TokReport(tess_proto::msg::TokReport {
+                partition: 0,
+                cursor: 0,
+            });
+            let none = catalog::part_mask_value(PartMask::NONE, 0);
+            let _ = self.call_exts(
+                fsm,
+                &body,
+                Some(&fs_id),
+                &[(catalog::EXT_PART_MASK, &none)],
+                &[],
+                Pending::AskFsm { fs_id },
+            );
         }
     }
 
@@ -801,6 +1177,24 @@ impl Services {
         force: bool,
         withdraw: Option<(NodeId, u64)>,
     ) {
+        // A shard not told yet that the node was recovered before has it in
+        // recovery still: that notice must not release what the node held
+        // since, the one of this recovery will do for both.
+        let owed = self.rec_notify.remove(&(fs_id, node)).is_some();
+        // Nor may the answer to that one pass for the answer to the next.
+        let sent: Vec<([u8; 16], NodeId, NodeId)> = self
+            .rec_inflight
+            .iter()
+            .filter(|(f, n, _)| *f == fs_id && *n == node)
+            .copied()
+            .collect();
+        for k in sent {
+            self.rec_inflight.remove(&k);
+        }
+        self.calls.retain(
+            |_, p| !matches!(p, Pending::RecNotify { fs_id: f, node: n, .. } if *f == fs_id && *n == node),
+        );
+        let force = force || owed;
         let local_held = self.local_holds_any(&fs_id, node);
         let local_xw = self.local_xw_range_inos(&fs_id, node);
         if !local_xw.is_empty() {
@@ -809,7 +1203,10 @@ impl Services {
                 entry.insert(ino);
             }
         }
-        if force || local_held {
+        let peers = self.peer_managers(&fs_id);
+        // Kept out while the other shards are asked, too: back before they
+        // answered, it would write its journal while it is replayed.
+        if force || local_held || !peers.is_empty() {
             self.ts.freeze_recovery(fs_id, node);
         }
         if self.recovering_fsm.contains(&(fs_id, node)) {
@@ -818,17 +1215,12 @@ impl Services {
             }
             return;
         }
-        let peers = self.peer_managers(&fs_id);
         if peers.is_empty() {
             if let Some((from, xid)) = withdraw {
                 self.reply(from, xid, &Body::TokWithdrawReply(Empty {}), &[]);
             }
-            if (force || local_held) && self.recovering_fsm.insert((fs_id, node)) {
-                self.out.push_back(Out::Recover {
-                    fs_id,
-                    node,
-                    rebooted,
-                });
+            if force || local_held {
+                self.queue_replay(fs_id, node, rebooted);
             }
             return;
         }
@@ -856,6 +1248,10 @@ impl Services {
         for (fs_id, node) in keys {
             if !self.is_fsm(&fs_id) {
                 self.withdraw_coord.remove(&(fs_id, node));
+                continue;
+            }
+            // A member's report may show that it needs no recovery.
+            if self.ts.awaits_reports(&fs_id) {
                 continue;
             }
             let peers = self.peer_managers(&fs_id);
@@ -918,27 +1314,38 @@ impl Services {
         }
         if wc.force || wc.any_held {
             self.ts.freeze_recovery(fs_id, node);
-            if self.recovering_fsm.insert((fs_id, node)) {
-                self.out.push_back(Out::Recover {
-                    fs_id,
-                    node,
-                    rebooted: wc.rebooted,
-                });
-            }
+            self.queue_replay(fs_id, node, wc.rebooted);
+        } else {
+            self.not_recovered(fs_id, node);
         }
+    }
+
+    /// `node` needs no recovery after all. The other managers may have been
+    /// told that it is under way.
+    fn not_recovered(&mut self, fs_id: [u8; 16], node: NodeId) {
+        self.ts.release(fs_id, node);
+        let peers = self.peer_managers(&fs_id);
+        self.queue_rec_notify(fs_id, node, &peers);
     }
 
     /// Periodic work: transport tick, outstanding reports and shard recovery notices.
     pub fn tick(&mut self, now_ns: u64) {
         self.now_ns = now_ns;
         self.node.tick(now_ns);
+        self.repeat_withdraws();
         self.send_reports();
+        self.ask_fsm();
+        self.start_replays();
         self.send_rec_notifications();
         self.send_withdraw_freezes();
         self.expire_revokes();
     }
 
-    /// Answer a `TokReport` with the tokens this node holds.
+    /// Answer a `TokReport` with the tokens this node holds. `unreplayed`: it
+    /// holds none at all and has no journal of its own open, so that of its
+    /// last incarnation may not be replayed yet (§15.2). `failed`: its mount
+    /// withdrew, or is about to.
+    #[allow(clippy::too_many_arguments)]
     pub fn tok_report_reply(
         &mut self,
         from: NodeId,
@@ -946,13 +1353,60 @@ impl Services {
         tokens: Vec<tess_proto::msg::HeldToken>,
         next_cursor: Option<u64>,
         plocks: Vec<Plock>,
+        unreplayed: bool,
+        failed: bool,
     ) {
         let body = Body::TokReportReply(tess_proto::msg::TokReportReply {
             tokens,
             next_cursor,
             plocks,
         });
-        self.reply(from, xid, &body, &[]);
+        let fs = self.report_fs.remove(&(from, xid));
+        // It may have become the FSM since it was asked, and not know yet whom
+        // it is to recover.
+        let unsure = Some(from) != self.node.local()
+            && fs.is_some_and(|f| self.is_fsm(&f) && self.ts.fsm_awaits_reports(&f));
+        // Withdrawn, and the FSM does not know: only itself may hear that
+        // nothing is held, as for a revoke (§15.5).
+        let withdrawn =
+            unreplayed && failed && fs.is_some_and(|f| !self.withdrawn.contains_key(&f));
+        let to_fsm = fs
+            .and_then(|f| self.roles.get(&f))
+            .is_some_and(|r| r.token_server == from);
+        if self.expelled || fs.is_none() || unsure || (withdrawn && !to_fsm) {
+            let (svc, code) = Op::TokReport.code();
+            self.node
+                .reply(from, xid, svc, code, TessErr::Recovering, &[], &[]);
+            return;
+        }
+        let known = RecoveryExt {
+            epoch: self.node.epoch(),
+            fsm: fs.is_some_and(|f| self.is_fsm(&f)),
+            unreplayed,
+            withdrawn,
+            nodes: fs.map_or(Vec::new(), |f| self.recoveries(&f)),
+        };
+        self.reply_ext(
+            from,
+            xid,
+            &body,
+            &[(catalog::EXT_RECOVERY, &known.value())],
+            &[],
+        );
+    }
+
+    /// Whether a `TokReport` has to wait (§15.2). A new FSM starts to replay
+    /// journals when all have reported: not before this node is at its view and
+    /// has stopped its own replays, if it was the FSM until then. And the FSM
+    /// tells whom it recovers only once it knows.
+    fn must_not_report(&self, r: &Request, fs: &[u8; 16], mask: PartMask) -> bool {
+        if Some(r.from) == self.node.local() {
+            return false;
+        }
+        let stopped = !self.replaying.keys().any(|(f, _)| f == fs)
+            // Behind that view, it could still withdraw to the FSM before.
+            && r.mem_epoch <= self.node.epoch();
+        (mask.fsm && !stopped) || (self.is_fsm(fs) && self.ts.fsm_awaits_reports(fs))
     }
 
     pub fn node(&self) -> &Node {
@@ -1178,6 +1632,10 @@ impl Services {
         let me = self.node.local();
         self.node.set_membership(m, now_ns)?;
         let after = self.node.members();
+        let epochs = self.epochs();
+        for a in self.acquires.values_mut() {
+            a.op.set_epochs(epochs);
+        }
         // This node was expelled and is back as a new incarnation: the
         // cluster moved its roles and recovered its journals meanwhile.
         // What it served is stale (a second replay of its own journal,
@@ -1189,12 +1647,17 @@ impl Services {
                 .any(|(n, inc)| *n == l && after.iter().all(|(a, i)| *a != l || *i != *inc))
         });
         if reborn {
+            self.expelled = false;
+            self.forget_asked();
             let served: Vec<[u8; 16]> = self.serving.keys().copied().collect();
             for fs in served {
                 self.ts.forget_fs(&fs);
+                self.clear_fs_reports(&fs);
             }
             self.allocs.clear();
             self.serving.clear();
+            self.roles_at.clear();
+            self.fsm_at.clear();
             self.reporting.clear();
             self.report_cursor.clear();
             self.recovering_fsm.clear();
@@ -1202,7 +1665,9 @@ impl Services {
             self.rec_inflight.clear();
             self.withdraw_coord.clear();
             self.recover_xw.clear();
-            self.out.retain(|o| !matches!(o, Out::Recover { .. }));
+            self.recover_wait.clear();
+            self.unsure.clear();
+            self.unqueue_replays(|_| true);
             return Ok(());
         }
         for (n, inc) in before {
@@ -1235,6 +1700,7 @@ impl Services {
                 }
             }
         }
+        self.ts.set_view(self.node.epoch());
         self.send_withdraw_freezes();
         self.send_rec_notifications();
         Ok(())
@@ -1285,14 +1751,22 @@ impl Services {
 
     fn apply_recovered(&mut self, fs_id: [u8; 16], node: NodeId) {
         // Releases both tokens and POSIX locks owned by `node` across all shards (§15).
-        self.ts.recovered(fs_id, node);
+        self.ts.release(fs_id, node);
     }
 
     /// The journal of `node` in `fs_id` was replayed on this FSM (§15.1 step 3):
     /// release its tokens locally and broadcast `TokRecovered` to every active
     /// token manager shard of `fs_id`.
     pub fn recovered(&mut self, fs_id: [u8; 16], node: NodeId) {
-        self.recovering_fsm.remove(&(fs_id, node));
+        // The role was another node's meanwhile: whoever has it now sees to
+        // the recovery itself.
+        let stale = self.replaying.remove(&(fs_id, node)) == Some(false);
+        if stale || !self.recovering_fsm.remove(&(fs_id, node)) {
+            self.start_replays();
+            return;
+        }
+        self.recover_wait.remove(&(fs_id, node));
+        self.answer_held();
         self.recover_xw.remove(&(fs_id, node));
         self.apply_recovered(fs_id, node);
         if self.is_fsm(&fs_id) {
@@ -1496,20 +1970,24 @@ impl Services {
                 } => self.on_reply(xid, status, &body, bulk),
                 Action::Event(Event::PeerUp {
                     node,
+                    inc,
                     boot_id,
                     proto,
                 }) => {
                     // A restarted peer lost every token it held: recover
-                    // its journal before anyone else gets them.
+                    // its journal before anyone else gets them. If the view
+                    // counts it as another incarnation by now, that was done
+                    // with the view: what it holds it got since.
                     if self
                         .boots
-                        .insert(node, boot_id)
-                        .is_some_and(|b| b != boot_id)
+                        .insert(node, (inc, boot_id))
+                        .is_some_and(|(i, b)| i == inc && b != boot_id)
                     {
                         self.fail_node(node, true);
                     }
                     return Some(Out::Net(Action::Event(Event::PeerUp {
                         node,
+                        inc,
                         boot_id,
                         proto,
                     })));
@@ -1645,6 +2123,9 @@ impl Services {
             return;
         };
         match (body, fs_id) {
+            (Body::TokRevoke(_) | Body::TokReport(_), Some(_)) if self.expelled => {
+                self.reply_err(&r, TessErr::Recovering);
+            }
             // FSM-only requests (`AllocReport`, `TokWithdraw`): served on the FSM only.
             (Body::AllocReport(_) | Body::TokWithdraw(_), Some(fs)) if !self.is_fsm(&fs) => {
                 self.reply_err(&r, TessErr::StaleEpoch);
@@ -1671,7 +2152,12 @@ impl Services {
             }
             (Body::TokReport(t), Some(fs)) => {
                 let (mask, min_seq) = part_mask.unwrap_or((PartMask::ALL, 0));
+                if self.must_not_report(&r, &fs, mask) {
+                    self.hold(r);
+                    return;
+                }
                 self.report_in.insert((r.from, r.xid), (mask, min_seq));
+                self.report_fs.insert((r.from, r.xid), fs);
                 self.out.push_back(Out::Report {
                     from: r.from,
                     xid: r.xid,
@@ -1746,6 +2232,11 @@ impl Services {
                 self.reply(r.from, r.xid, &Body::TokAcquireReply(g), &[]);
             }
             (Body::TokWithdraw(_), Some(fs)) => {
+                // Behind the view of the node, it may be the FSM no more.
+                if r.mem_epoch > self.node.epoch() {
+                    self.reply_err(&r, TessErr::StaleEpoch);
+                    return;
+                }
                 // Not while the FSM's own table is still collecting live reports.
                 if self
                     .ts
@@ -1767,6 +2258,19 @@ impl Services {
                     self.reply_err(&r, TessErr::StaleEpoch);
                     return;
                 }
+                // Too early to act on: this node puts the failed one into
+                // recovery with the view, or when the FSM reports.
+                if r.mem_epoch > self.node.epoch()
+                    || self
+                        .ts
+                        .rebuild(&fs)
+                        .is_some_and(|rb| rb.pending.contains(&r.from))
+                {
+                    self.hold(r);
+                    return;
+                }
+                // Sent again, its answer lost: the node may be back, and
+                // hold tokens granted since (§15.1).
                 self.apply_recovered(fs, m.node);
                 self.reply(r.from, r.xid, &Body::TokRecoveredReply(Empty {}), &[]);
             }
@@ -1779,18 +2283,23 @@ impl Services {
                     self.reply_err(&r, TessErr::StaleEpoch);
                     return;
                 }
-                if self.node.epoch() < m.min_epoch
-                    || (m.withdraw
-                        && self
-                            .ts
-                            .rebuild(&fs)
-                            .is_some_and(|rb| !rb.pending.is_empty()))
-                {
-                    self.reply_err(&r, TessErr::Recovering);
+                if self.node.epoch() < m.min_epoch {
+                    self.hold(r);
                     return;
                 }
+                // What the node held is not known here yet: it may have held
+                // anything. Not to wait for the reports: a withdrawn node
+                // sends its own only when the FSM took the withdraw.
+                let unknown = self.ts.awaits_reports(&fs);
+                if unknown {
+                    self.ts.mark_blind(fs, m.node);
+                }
+                if Some(r.from) != self.node.local() {
+                    self.forget_fsm_answer(&fs, r.from);
+                }
                 self.forget_alloc_of(m.node, Some(fs));
-                let held = self.local_holds_any(&fs, m.node);
+                let held = self.local_holds_any(&fs, m.node)
+                    || self.ts.recovering_nodes(&fs).contains(&m.node);
                 let mut xw_inos = self.local_xw_range_inos(&fs, m.node);
                 xw_inos.truncate(65_536);
                 if held {
@@ -1835,15 +2344,18 @@ impl Services {
                 }
                 self.reply(r.from, r.xid, &Body::TokRevokeBusyReply(Empty {}), &[]);
             }
-            (Body::TokRevoke(v), Some(fs)) => self.out.push_back(Out::Revoke {
-                from: r.from,
-                xid: r.xid,
-                fs_id: fs,
-                key: v.key,
-                want_mode: v.want_mode,
-                ticket: v.ticket,
-                range: v.range,
-            }),
+            (Body::TokRevoke(v), Some(fs)) => {
+                self.revokes_in.insert((r.from, r.xid));
+                self.out.push_back(Out::Revoke {
+                    from: r.from,
+                    xid: r.xid,
+                    fs_id: fs,
+                    key: v.key,
+                    want_mode: v.want_mode,
+                    ticket: v.ticket,
+                    range: v.range,
+                });
+            }
             (Body::DirOp(op), Some(fs_id)) => self.out.push_back(Out::DirServe {
                 from: r.from,
                 xid: r.xid,
@@ -2025,6 +2537,11 @@ impl Services {
 
     /// Answer an [`Out::Revoke`] with an encoded `TokRevokeReply`.
     pub fn tok_revoke_reply(&mut self, from: NodeId, xid: u64, reply: &[u8]) {
+        // Expelled since it came, or still: the tokens of then are forgotten.
+        if self.expelled || !self.revokes_in.remove(&(from, xid)) {
+            self.tok_revoke_refuse(from, xid);
+            return;
+        }
         let (svc, code) = Op::TokRevoke.code();
         self.node
             .reply(from, xid, svc, code, TessErr::Ok, reply, &[]);
@@ -2276,7 +2793,15 @@ impl Services {
             .with_range(required, desired)
             .with_extras(extras);
         let step = op.start();
-        self.acquires.insert(cookie, AcqState { op, fs_id });
+        let after_withdraw = self.withdrawn.contains_key(&fs_id);
+        self.acquires.insert(
+            cookie,
+            AcqState {
+                op,
+                fs_id,
+                after_withdraw,
+            },
+        );
         self.run(cookie, step);
     }
 
@@ -2297,7 +2822,15 @@ impl Services {
         let local = self.node.local().unwrap_or(0);
         let mut op = Acquire::new(key, mode, dst, local, self.epochs(), cookie).with_ship();
         let step = op.start();
-        self.acquires.insert(cookie, AcqState { op, fs_id });
+        let after_withdraw = self.withdrawn.contains_key(&fs_id);
+        self.acquires.insert(
+            cookie,
+            AcqState {
+                op,
+                fs_id,
+                after_withdraw,
+            },
+        );
         self.run(cookie, step);
     }
 
@@ -2305,7 +2838,15 @@ impl Services {
         let mut step = step;
         loop {
             match step {
+                Step::Granted { seq, .. } if self.outdated(cookie, seq) => {
+                    step = Step::Failed(TessErr::Recovering);
+                }
                 Step::Granted { mode, seq, range } => {
+                    if let Some(a) = self.acquires.get(&cookie).filter(|a| a.after_withdraw)
+                        && let Some(replayed) = self.withdrawn.get_mut(&a.fs_id)
+                    {
+                        *replayed = true;
+                    }
                     self.finish_acquire(cookie);
                     self.out.push_back(Out::TokDone {
                         cookie,
@@ -2373,10 +2914,30 @@ impl Services {
         }
     }
 
+    /// Whether this node reported to a later manager of `key` since `seq`
+    /// was granted: that one does not know of it (§15.2).
+    fn below_floor(&self, fs: &[u8; 16], key: &TokenKey, seq: u64) -> bool {
+        let floor = self
+            .floors
+            .get(fs)
+            .and_then(|f| f.get(shard_of_key(key)).copied());
+        floor.is_some_and(|f| seq < f)
+    }
+
+    fn outdated(&self, cookie: u64, seq: u64) -> bool {
+        self.acquires.get(&cookie).is_some_and(|a| {
+            self.withdraw_again.contains(&a.fs_id) || self.below_floor(&a.fs_id, &a.op.key(), seq)
+        })
+    }
+
     fn finish_acquire(&mut self, cookie: u64) {
-        if let Some(a) = self.acquires.remove(&cookie)
-            && !a.op.granted_extra.is_empty()
-        {
+        let Some(mut a) = self.acquires.remove(&cookie) else {
+            return;
+        };
+        let mut extras = core::mem::take(&mut a.op.granted_extra);
+        extras.retain(|(k, _, seq)| !self.below_floor(&a.fs_id, k, *seq));
+        a.op.granted_extra = extras;
+        if !a.op.granted_extra.is_empty() {
             self.extras_done
                 .insert(cookie, (a.op.server(), a.fs_id, a.op.granted_extra));
         }
@@ -2404,10 +2965,28 @@ impl Services {
         );
     }
 
+    /// This node is expelled ([`Services::expelled`]). To be called before
+    /// its mounts forget their tokens.
+    pub fn expel(&mut self) {
+        // Never a member since the module was loaded: it had no tokens, and
+        // will not come back as another incarnation than the first.
+        self.expelled = self.node.epoch() > 0;
+        self.forget_asked();
+    }
+
+    /// Revokes and report questions not answered yet are of the last life of
+    /// this node: what it holds in the next one is no answer to them.
+    fn forget_asked(&mut self) {
+        self.revokes_in.clear();
+        self.report_fs.clear();
+        self.report_in.clear();
+    }
+
     /// Refuse a revoke (`Recovering`): this node's mount of its file
     /// system withdrew and waits for its journal to be recovered, so it
     /// must not say it holds nothing (the server keeps its entries).
     pub fn tok_revoke_refuse(&mut self, from: NodeId, xid: u64) {
+        self.revokes_in.remove(&(from, xid));
         let (svc, code) = Op::TokRevoke.code();
         self.node
             .reply(from, xid, svc, code, TessErr::Recovering, &[], &[]);
@@ -2417,7 +2996,7 @@ impl Services {
     /// ask its token server to recover its journal and free its tokens.
     /// Fire and forget: the caller repeats it until unmount (idempotent).
     pub fn tok_withdraw(&mut self, server: NodeId, fs_id: [u8; 16]) {
-        if self.withdrawn.contains(&fs_id) {
+        if self.withdrawn.contains_key(&fs_id) {
             return;
         }
         let dst = self.resolve_fsm(server, &fs_id);
@@ -2426,19 +3005,32 @@ impl Services {
             &Body::TokWithdraw(tess_proto::msg::TokWithdraw { reason: 0 }),
             Some(&fs_id),
             &[],
-            Pending::Withdraw { fs_id },
+            Pending::Withdraw { fs_id, fsm: dst },
         );
+    }
+
+    fn repeat_withdraws(&mut self) {
+        for fs in self.withdraw_again.clone() {
+            let sent = |p: &Pending| matches!(p, Pending::Withdraw { fs_id, .. } if *fs_id == fs);
+            if !self.calls.values().any(sent) {
+                self.tok_withdraw(0, fs);
+            }
+        }
     }
 
     /// Whether the token server took this node's withdraw of `fs_id`
     /// (it recovers the journal; revokes may be answered from now on).
     pub fn withdraw_acked(&self, fs_id: &[u8; 16]) -> bool {
-        self.withdrawn.contains(fs_id)
+        self.withdrawn.contains_key(fs_id)
     }
 
     /// The withdrawn mount of `fs_id` is gone (unmounted).
     pub fn withdraw_forget(&mut self, fs_id: &[u8; 16]) {
         self.withdrawn.remove(fs_id);
+        self.withdraw_again.remove(fs_id);
+        // An answer still on its way is none to the next mount.
+        self.calls
+            .retain(|_, p| !matches!(p, Pending::Withdraw { fs_id: f, .. } if f == fs_id));
     }
 
     /// Give tokens of `fs_id` back whole, each key with the grant given back
@@ -2505,9 +3097,12 @@ impl Services {
         };
         match p {
             Pending::Ignore => {}
-            Pending::Withdraw { fs_id } => {
-                if status == TessErr::Ok {
-                    self.withdrawn.insert(fs_id);
+            Pending::Withdraw { fs_id, fsm } => {
+                // One replaced meanwhile will not replay the journal.
+                let current = self.roles.get(&fs_id).is_none_or(|r| r.token_server == fsm);
+                if status == TessErr::Ok && current {
+                    self.withdraw_again.remove(&fs_id);
+                    self.withdrawn.insert(fs_id, false);
                 }
             }
             Pending::RecNotify { fs_id, node, dst } => {
@@ -2546,12 +3141,54 @@ impl Services {
                     self.finish_withdraw_freeze(fs_id, node);
                 }
             }
+            Pending::AskFsm { fs_id } => {
+                if status != TessErr::Ok {
+                    return;
+                }
+                let known = Body::decode_for(Op::TokReport, Kind::Reply, status, body)
+                    .ok()
+                    .and_then(|(_, rest)| catalog::ext_recovery(&catalog::parse_exts(rest).ok()?));
+                match known {
+                    // Not at this view yet: the next tick asks again.
+                    Some(k) if k.epoch != self.node.epoch() || !k.fsm => {}
+                    Some(k) => {
+                        self.unsure.remove(&fs_id);
+                        self.keep_recovering(fs_id, &k.nodes, PartMask::NONE);
+                    }
+                    // An older FSM: its notices have to do.
+                    None => {
+                        self.unsure.remove(&fs_id);
+                    }
+                }
+            }
             Pending::Report { fs_id, node } => {
                 self.reporting.remove(&(fs_id, node));
+                let decoded = Body::decode_for(Op::TokReport, Kind::Reply, status, body);
+                let known = decoded
+                    .as_ref()
+                    .ok()
+                    .and_then(|(_, rest)| catalog::ext_recovery(&catalog::parse_exts(rest).ok()?));
+                let fsm = self.roles.get(&fs_id).map_or(0, |r| r.token_server);
+                // The FSM does not know itself yet, or a withdrawn member
+                // takes this node for the FSM: ask again.
+                let early = known.as_ref().is_some_and(|k| {
+                    (node == fsm
+                        && Some(node) != self.node.local()
+                        && (k.epoch != self.node.epoch() || !k.fsm))
+                        || (k.withdrawn && !self.is_fsm(&fs_id))
+                });
                 if status == TessErr::Ok
-                    && let Ok((Body::TokReportReply(m), _)) =
-                        Body::decode_for(Op::TokReport, Kind::Reply, status, body)
+                    && !early
+                    && let Ok((Body::TokReportReply(m), _)) = decoded
                 {
+                    if !self.report_cursor.contains_key(&(fs_id, node)) {
+                        self.ts.report_anew(fs_id, node);
+                    }
+                    if m.next_cursor.is_none()
+                        && let Some(k) = known
+                    {
+                        self.note_recovery(fs_id, node, &k);
+                    }
                     let srv_mask = self.serving.get(&fs_id).copied().unwrap_or(PartMask::NONE);
                     if let Some(rb_mask) = self
                         .ts
@@ -2575,6 +3212,8 @@ impl Services {
                         None => {
                             self.ts.report(fs_id, node, &m.tokens);
                             self.report_cursor.remove(&(fs_id, node));
+                            self.start_replays();
+                            self.send_withdraw_freezes();
                         }
                     }
                 } else {

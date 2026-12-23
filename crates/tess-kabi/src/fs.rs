@@ -651,6 +651,11 @@ pub unsafe extern "C" fn tess_node_mount_prepare(
     let Ok(p) = MountPrepare::from_slice(b) else {
         return TESS_EINVAL;
     };
+    // From a configuration older than the view installed: its roles are over
+    // (§15.2).
+    if p.epoch < n.svc.node().epoch() {
+        return crate::TESS_ESTALE;
+    }
     n.prepared.retain(|x| x.fs_name != p.fs_name);
     n.prepared.push(p);
     if n.svc.node().local().is_some() {
@@ -5206,7 +5211,16 @@ pub unsafe extern "C" fn tess_fs_tok_report(
     } else {
         Vec::new()
     };
-    n.svc.tok_report_reply(from, xid, page, next, plocks);
+    // A withdrawn mount, or one that has not come to its journal: what is in
+    // that is another node's to replay, unless a token was granted since.
+    // SAFETY: caller holds `tess_tok_all_lock`.
+    let unreplayed =
+        unsafe { f.tok_mut() }.holds_none() && f.fs.as_ref().is_none_or(|x| x.journal_idle());
+    let failed =
+        f.fs.as_ref()
+            .is_some_and(|x| x.is_failed() || x.is_read_only());
+    n.svc
+        .tok_report_reply(from, xid, page, next, plocks, unreplayed, failed);
 }
 
 /// A POSIX lock request of this mount was granted (or a lock cleared):
@@ -5257,7 +5271,7 @@ pub unsafe extern "C" fn tess_node_tok_report_none(n: *mut tess_node, from: u32,
     if let Some(n) = unsafe { node(n) } {
         let _ = n.svc.take_report_mask(from, xid);
         n.svc
-            .tok_report_reply(from, xid, Vec::new(), None, Vec::new());
+            .tok_report_reply(from, xid, Vec::new(), None, Vec::new(), true, false);
     }
 }
 
@@ -10918,6 +10932,7 @@ mod ffi_aliasing_tests {
             dir_inline: false,
             logical_log: false,
             level15: true,
+            epoch: 1,
             file_heat_period_mins: 0,
             file_heat_loss_pct: 10,
         };
@@ -11086,6 +11101,7 @@ mod ffi_aliasing_tests {
             dir_inline: false,
             logical_log: false,
             level15: true,
+            epoch: 1,
             file_heat_period_mins: 0,
             file_heat_loss_pct: 10,
         };

@@ -379,6 +379,8 @@ pub struct TokShard {
     rebuilding: BTreeMap<[u8; 16], ShardRebuild>,
     /// Minimum membership epoch accepted by `acquire_from` for this shard.
     part_epoch: BTreeMap<[u8; 16], u64>,
+    /// The view this shard was last told to serve `fs` in.
+    views: BTreeMap<[u8; 16], u64>,
     /// Partition-local POSIX byte-range lock tables (§11.9).
     plocks: BTreeMap<[u8; 16], crate::plock::PlockTable>,
 }
@@ -393,6 +395,7 @@ impl TokShard {
             recovering: BTreeMap::new(),
             rebuilding: BTreeMap::new(),
             part_epoch: BTreeMap::new(),
+            views: BTreeMap::new(),
             plocks: BTreeMap::new(),
         }
     }
@@ -448,6 +451,7 @@ impl TokShard {
             return false;
         }
         self.served.insert(fs, true);
+        self.views.insert(fs, epoch);
         let floor = epoch_seq_floor(epoch);
         if floor > 0 {
             let last = self.seqs.entry(fs).or_default();
@@ -474,6 +478,7 @@ impl TokShard {
         self.fss.remove(fs);
         self.served.remove(fs);
         self.part_epoch.remove(fs);
+        self.views.remove(fs);
         self.recovering.remove(fs);
         self.rebuilding.remove(fs);
         self.plocks.remove(fs);
@@ -580,7 +585,10 @@ impl TokShard {
                 err: tess_proto::msg::TokErr::StaleEpoch,
             };
         }
-        if self.rebuilding.contains_key(&fs) {
+        // From a view this shard has not come to: a holder may have failed
+        // and come back in it, and would say it holds nothing (§15.1).
+        let behind = self.views.get(&fs).is_some_and(|v| a.epochs.mem > *v);
+        if behind || self.rebuilding.contains_key(&fs) {
             return TokResult::Denied {
                 key: r.key,
                 err: tess_proto::msg::TokErr::Recovering,
@@ -879,6 +887,52 @@ impl TokShard {
 
     pub fn is_recovering(&self, fs: &[u8; 16], node: NodeId) -> bool {
         self.recovering.get(fs).is_some_and(|s| s.contains(&node))
+    }
+
+    /// `node` is recovered, if this shard waits for that. If not, what it
+    /// holds here it was granted since, and keeps.
+    pub fn release(&mut self, fs: [u8; 16], node: NodeId) {
+        let blind = |r: &ShardRebuild| r.blind.contains(&node);
+        if self.is_recovering(&fs, node) || self.rebuilding.get(&fs).is_some_and(blind) {
+            self.recovered(fs, node);
+        }
+    }
+
+    /// Member `node` needs no recovery: it was let in before this rebuild,
+    /// and keeps what it reports for it.
+    pub fn let_in(&mut self, fs: [u8; 16], node: NodeId) {
+        let Some(rb) = self.rebuilding.get_mut(&fs) else {
+            self.release(fs, node);
+            return;
+        };
+        rb.blind.remove(&node);
+        if let Some(r) = self.recovering.get_mut(&fs) {
+            r.remove(&node);
+        }
+        self.finish_rebuild(fs);
+    }
+
+    /// `node` begins its report: one from before, when it may have failed
+    /// since, does not count any more.
+    pub fn report_anew(&mut self, fs: [u8; 16], node: NodeId) {
+        let asked = |r: &ShardRebuild| r.pending.contains(&node);
+        if self.rebuilding.get(&fs).is_some_and(asked)
+            && let Some(keys) = self.fss.get_mut(&fs)
+        {
+            keys.retain(|_, st| {
+                st.holders.retain(|h| h.node != node);
+                !st.holders.is_empty() || st.waiter.is_some()
+            });
+        }
+    }
+
+    /// `node` is under recovery: nothing is granted before it is done if
+    /// this shard is being rebuilt, and nothing it holds otherwise.
+    pub fn mark_blind(&mut self, fs: [u8; 16], node: NodeId) {
+        if let Some(rb) = self.rebuilding.get_mut(&fs) {
+            rb.blind.insert(node);
+        }
+        self.freeze_recovery(fs, node);
     }
 
     pub fn recovered(&mut self, fs: [u8; 16], node: NodeId) {
@@ -1343,6 +1397,106 @@ impl TokServer {
 
     pub fn is_recovering(&self, fs: &[u8; 16], node: NodeId) -> bool {
         self.all_shards().any(|s| s.is_recovering(fs, node))
+    }
+
+    /// Nodes whose tokens in `fs` wait for the replay of their journal.
+    pub fn recovering_nodes(&self, fs: &[u8; 16]) -> Vec<NodeId> {
+        let mut nodes = alloc::collections::BTreeSet::new();
+        for s in self.all_shards() {
+            if let Some(r) = s.recovering.get(fs) {
+                nodes.extend(r);
+            }
+            if let Some(rb) = s.rebuilding.get(fs) {
+                nodes.extend(&rb.blind);
+            }
+        }
+        nodes.into_iter().collect()
+    }
+
+    /// [`TokShard::release`] on every shard.
+    pub fn release(&mut self, fs: [u8; 16], node: NodeId) {
+        for s in self.all_shards_mut() {
+            s.release(fs, node);
+        }
+    }
+
+    /// [`TokShard::let_in`] on every shard.
+    pub fn let_in(&mut self, fs: [u8; 16], node: NodeId) {
+        for s in self.all_shards_mut() {
+            s.let_in(fs, node);
+        }
+    }
+
+    /// [`TokShard::report_anew`] on every shard.
+    pub fn report_anew(&mut self, fs: [u8; 16], node: NodeId) {
+        for s in self.all_shards_mut() {
+            s.report_anew(fs, node);
+        }
+    }
+
+    /// [`TokShard::mark_blind`] on every shard.
+    pub fn mark_blind(&mut self, fs: [u8; 16], node: NodeId) {
+        for s in self.all_shards_mut() {
+            s.mark_blind(fs, node);
+        }
+    }
+
+    /// The node is at view `epoch`: so is every shard it serves.
+    pub fn set_view(&mut self, epoch: u64) {
+        for s in self.all_shards_mut() {
+            s.views.values_mut().for_each(|v| *v = epoch);
+        }
+    }
+
+    /// [`TokShard::mark_blind`] on the shards of `mask`; one that is not a
+    /// `member` is not waited for to report either.
+    pub fn mark_blind_in(&mut self, fs: [u8; 16], mask: PartMask, node: NodeId, member: bool) {
+        for (i, slot) in self.shards.iter_mut().enumerate() {
+            if let Some(s) = slot.as_deref_mut()
+                && mask_has_shard(mask, i)
+            {
+                if !member {
+                    s.rebuild_lost(&fs, node);
+                }
+                s.mark_blind(fs, node);
+            }
+        }
+    }
+
+    /// Shards of `fs` whose rebuild waits for the report of `node`.
+    pub fn awaiting(&self, fs: &[u8; 16], node: NodeId) -> PartMask {
+        let mut mask = PartMask::NONE;
+        for (i, slot) in self.shards.iter().enumerate() {
+            let rb = slot.as_deref().and_then(|s| s.rebuilding.get(fs));
+            if rb.is_some_and(|r| r.pending.contains(&node)) {
+                mask = mask.union(shard_mask(i));
+            }
+        }
+        mask
+    }
+
+    /// Whether reports for a table being rebuilt here are still awaited.
+    pub fn awaits_reports(&self, fs: &[u8; 16]) -> bool {
+        self.all_shards()
+            .any(|s| s.rebuilding.get(fs).is_some_and(|r| !r.pending.is_empty()))
+    }
+
+    /// Whether the file system manager's own table awaits reports.
+    pub fn fsm_awaits_reports(&self, fs: &[u8; 16]) -> bool {
+        self.shard(FSM_SHARD)
+            .and_then(|s| s.rebuilding.get(fs))
+            .is_some_and(|r| !r.pending.is_empty())
+    }
+
+    /// Shards still waiting for reports ask all `members` (again).
+    pub fn await_all(&mut self, fs: &[u8; 16], members: &[NodeId]) {
+        for s in self.all_shards_mut() {
+            if let Some(rb) = s.rebuilding.get_mut(fs)
+                && !rb.pending.is_empty()
+            {
+                rb.pending.extend(members);
+            }
+        }
     }
 
     /// The journal of `node` in `fs` was replayed: forget its tokens there.
@@ -2508,8 +2662,9 @@ impl ReclaimPace {
 #[derive(Debug)]
 pub struct TokClient {
     buckets: Vec<Option<alloc::boxed::Box<LocalTokBucket>>>,
-    /// Per-requester report snapshots being sent in pages ([`TokClient::report_page_for`]).
-    report_snaps: BTreeMap<NodeId, Vec<tess_proto::msg::HeldToken>>,
+    /// Per-requester report snapshots being sent in pages, with the
+    /// partitions and sequence floor asked about ([`TokClient::report_page_for`]).
+    report_snaps: BTreeMap<NodeId, (PartMask, u64, Vec<tess_proto::msg::HeldToken>)>,
     /// Round-robin bucket cursor for LRU token reclamation (§9.5).
     reclaim_rotor: usize,
     /// When reclamation goes on (§9.5).
@@ -2846,7 +3001,9 @@ impl TokClient {
     }
 
     /// Scoped [`TokClient::report_page`] for requester `from` covering `mask`
-    /// with sequence floor `min_seq` (§9.7, §15.2).
+    /// with sequence floor `min_seq` (§9.7, §15.2). A later page of a snapshot
+    /// that is gone, or was taken for another question (requests can overtake
+    /// each other), has the requester start over: page 0 comes next.
     pub fn report_page_for(
         &mut self,
         from: NodeId,
@@ -2857,10 +3014,14 @@ impl TokClient {
         if cursor == 0 {
             self.new_server_mask_seq(mask, min_seq);
             let snap = self.report_for(mask);
-            self.report_snaps.insert(from, snap);
+            self.report_snaps.insert(from, (mask, min_seq, snap));
         }
-        let Some(snap) = self.report_snaps.get(&from) else {
-            return (Vec::new(), None);
+        let Some((_, _, snap)) = self
+            .report_snaps
+            .get(&from)
+            .filter(|(m, s, _)| *m == mask && *s == min_seq)
+        else {
+            return (Vec::new(), Some(0));
         };
         let start = (cursor as usize).min(snap.len());
         let end = (start + REPORT_PAGE).min(snap.len());
@@ -2875,6 +3036,14 @@ impl TokClient {
 
     pub fn report(&self) -> Vec<tess_proto::msg::HeldToken> {
         self.report_for(PartMask::ALL)
+    }
+
+    /// Whether it holds no token at all.
+    pub fn holds_none(&self) -> bool {
+        self.buckets
+            .iter()
+            .flatten()
+            .all(|b| b.toks.values().all(|h| h.mode == Mode::Nl))
     }
 
     /// Held tokens matching `mask` (§9.7, §15.2).
@@ -3094,6 +3263,12 @@ pub struct Acquire {
 }
 
 impl Acquire {
+    /// The view of the requester changed: what it asks from now on, and the
+    /// revokes it reports, are of that view (§15.2).
+    pub fn set_epochs(&mut self, epochs: Epochs) {
+        self.epochs = epochs;
+    }
+
     pub fn new(
         key: TokenKey,
         mode: Mode,
@@ -3302,6 +3477,7 @@ impl Acquire {
     fn on_revoked(&mut self, replies: Vec<Option<(TessErr, Option<Body>)>>) -> Step {
         let mut unreachable = false;
         let mut refused = false;
+        let mut recovering = false;
         let asked = core::mem::take(&mut self.asked);
         for (i, r) in replies.into_iter().enumerate() {
             let Some(r) = r else { continue };
@@ -3322,6 +3498,9 @@ impl Acquire {
                 // declared failed and recovered (§15.1); retry later
                 // instead of spinning.
                 (TessErr::Shutdown | TessErr::StaleEpoch, _) => unreachable = true,
+                // Expelled or withdrawn: so does this one until its journal
+                // is replayed (§14.5, §15.5).
+                (TessErr::Recovering, _) => recovering = true,
                 (TessErr::Ok, Some(Body::TokRevokeReply(rep))) if rep.key == self.key => {
                     self.collected.push(rep);
                     self.collected_from.push(from);
@@ -3333,6 +3512,9 @@ impl Acquire {
         }
         if unreachable {
             return Step::Failed(TessErr::Shutdown);
+        }
+        if recovering {
+            return Step::Failed(TessErr::Recovering);
         }
         if refused {
             return Step::Failed(TessErr::Busy);

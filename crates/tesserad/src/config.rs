@@ -1937,6 +1937,7 @@ impl ClusterConfig {
             dir_inline: self.cluster.level >= 13,
             logical_log: self.cluster.level >= 14,
             level15: self.cluster.level >= VIEW_EPOCH_LEVEL,
+            epoch: self.view_epoch(),
         };
         p.check()
             .map_err(|_| invalid(format!("file system {} is not mountable", f.name)))?;

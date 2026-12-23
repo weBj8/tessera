@@ -463,6 +463,9 @@ pub struct MountPrepare {
     /// journal records and `DirDedup` idempotency ring writes (§7.9, §9.8,
     /// §18.4).
     pub level15: bool,
+    /// The view `token_server` and `token_managers` belong to: they take
+    /// effect with it (§15.2).
+    pub epoch: u64,
 }
 
 /// Largest write-cache threshold (GPFS: 64 KiB, in steps of 4 KiB).
@@ -663,6 +666,7 @@ impl Mkfs {
             dir_inline: false,
             logical_log: false,
             level15: false,
+            epoch: 0,
         }
     }
 }

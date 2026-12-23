@@ -859,6 +859,11 @@ void tess_expel(void)
 
 	/* No I/O from here on until tesserad grants a new lease. */
 	atomic64_set(&tm.lease_until, 0);
+	/* Before any mount is marked: a revoke that finds none would be
+	 * answered "nothing held", the journal not replayed yet (§14.5). */
+	mutex_lock(&tm.lock);
+	tess_node_expel(tm.node);
+	mutex_unlock(&tm.lock);
 	mutex_lock(&tm.mounts_lock);
 	/* Every mount first: I/O retrying under one mount's lock sees it
 	 * and gives up, so the locks below come free. */
@@ -1137,6 +1142,8 @@ static int __init tessera_init(void)
 	init_rwsem(&tm.served_sem);
 	mutex_init(&tm.mounts_lock);
 	INIT_LIST_HEAD(&tm.mounts);
+	mutex_init(&tm.recoveries_lock);
+	INIT_LIST_HEAD(&tm.recoveries);
 	atomic64_set(&tm.lease_until, 0);
 	atomic64_set(&tm.lease_epoch, 0);
 	atomic_set(&tm.local_io_inflight, 0);

@@ -467,6 +467,22 @@ mod svc {
         deaf: [bool; 3],
         /// The revokes deaf nodes got: (node index, from, xid).
         unanswered: Vec<(usize, NodeId, u64)>,
+        /// Nodes whose answers to a `TokReport` stay in `late_reports`.
+        slow: [bool; 3],
+        /// Nodes that do not mount the file system.
+        unmounted: [bool; 3],
+        late_reports: Vec<LateReport>,
+    }
+
+    /// What a node held when it was asked, on its way to the server.
+    struct LateReport {
+        node: usize,
+        from: NodeId,
+        xid: u64,
+        held: Vec<tess_proto::msg::HeldToken>,
+        next: Option<u64>,
+        locks: Vec<tess_proto::msg::Plock>,
+        unreplayed: bool,
     }
 
     impl Cluster {
@@ -482,6 +498,7 @@ mod svc {
                         token_server: 1,
                         managers: Vec::new(),
                         slot_nodes: vec![1, 2, 3],
+                        epoch: 0,
                     }],
                     &[],
                 );
@@ -502,6 +519,9 @@ mod svc {
                     .collect(),
                 deaf: [false; 3],
                 unanswered: Vec::new(),
+                slow: [false; 3],
+                unmounted: [false; 3],
+                late_reports: Vec::new(),
             };
             // The token server collects everyone's (empty) reports.
             assert!(c.settle(0).is_empty());
@@ -576,7 +596,20 @@ mod svc {
                                 } else {
                                     Vec::new()
                                 };
-                                self.net.nodes[n].tok_report_reply(from, xid, held, next, locks);
+                                let r = LateReport {
+                                    node: n,
+                                    from,
+                                    xid,
+                                    held,
+                                    next,
+                                    locks,
+                                    unreplayed: self.unmounted[n],
+                                };
+                                if self.slow[n] {
+                                    self.late_reports.push(r);
+                                } else {
+                                    self.send_report(r);
+                                }
                             }
                             o if n == i => done.push(o),
                             o => panic!("unexpected output on node {n}: {o:?}"),
@@ -588,6 +621,30 @@ mod svc {
                 }
             }
             panic!("services did not settle");
+        }
+
+        fn send_report(&mut self, r: LateReport) {
+            self.net.nodes[r.node].tok_report_reply(
+                r.from,
+                r.xid,
+                r.held,
+                r.next,
+                r.locks,
+                r.unreplayed,
+                false,
+            );
+        }
+
+        /// Every node takes `role` in a new view, all members staying.
+        fn change_role(&mut self, epoch: u64, role: &FsRole) {
+            let now = self.net.now;
+            for i in 0..3 {
+                let v = view(3, epoch, i as u32 + 1);
+                self.net.nodes[i].set_membership(v, now).unwrap();
+            }
+            for i in 0..3 {
+                self.net.nodes[i].update_roles(core::slice::from_ref(role), &[]);
+            }
         }
 
         fn acquire(&mut self, i: usize, mode: Mode) -> Mode {
@@ -932,6 +989,7 @@ mod svc {
                     token_server: 2,
                     managers: Vec::new(),
                     slot_nodes: vec![1, 2, 3],
+                    epoch: 0,
                 }],
                 &[],
             );
@@ -948,6 +1006,7 @@ mod svc {
             let mut v = view(3, 2, i as u32 + 1);
             v.members.retain(|m| m.node != 3);
             c.net.nodes[i].set_membership(v, now).unwrap();
+            c.net.nodes[i].update_roles(&[fs_role(2, &[])], &[3]);
         }
         assert!(c.settle(1).is_empty());
         assert!(c.recover.contains(&(1, 3)), "{:?}", c.recover);
@@ -1024,6 +1083,7 @@ mod svc {
             let mut v = view(3, 2, i as u32 + 1);
             v.members.retain(|m| m.node != 3);
             c.net.nodes[i].set_membership(v, now).unwrap();
+            c.net.nodes[i].update_roles(&[fs_role(1, &[])], &[3]);
         }
         c.net.nodes[1].tok_acquire(10, 1, FS, KEY, Mode::Ro);
         let out = c.settle(1);
@@ -1086,6 +1146,7 @@ mod svc {
                     token_server: 2,
                     managers: Vec::new(),
                     slot_nodes: vec![1, 2, 3],
+                    epoch: 0,
                 }],
                 &[1],
             );
@@ -1133,6 +1194,576 @@ mod svc {
         assert_eq!(c.toks[2].mode(&K2), Mode::Nl, "the RO holder was revoked");
         // The old server, if it came back with stale state, refuses.
         assert!(!c.net.nodes[2].is_token_server(&FS));
+    }
+
+    /// A node that takes over partitions twice in a row asks again for all of
+    /// them. The answer to its first question names no token of the partitions
+    /// taken over second: it must not count as the node's report of those.
+    #[test]
+    fn a_report_counts_only_for_the_partitions_asked_for() {
+        let mut c = Cluster::new_sharded(1, vec![1, 2, 3]);
+        let k = TokenKey::InodeObj {
+            ino: ino_on_mgr(&[1, 2, 3], 1),
+        };
+        assert_eq!(c.acquire_auto(0, k, Mode::Xw), Mode::Xw);
+        let role = |managers| FsRole {
+            fs_id: FS,
+            token_server: 1,
+            managers,
+            slot_nodes: vec![1, 2, 3],
+            epoch: 0,
+        };
+        // Node 2 takes over partitions of node 3; node 1's answer is slow.
+        c.slow[0] = true;
+        c.change_role(2, &role(vec![1, 2]));
+        c.settle(0);
+        let first = c.late_reports.iter().position(|r| r.from == 2).unwrap();
+        let first = c.late_reports.remove(first);
+        // Then those of node 1, `k`'s among them.
+        c.change_role(3, &role(vec![2]));
+        c.send_report(first);
+        c.settle(0);
+        c.slow[0] = false;
+        for r in std::mem::take(&mut c.late_reports) {
+            c.send_report(r);
+        }
+        c.settle(0);
+        assert_eq!(c.acquire_auto(2, k, Mode::Xw), Mode::Xw);
+        assert_eq!(c.toks[0].mode(&k), Mode::Nl, "two nodes hold {k:?} in XW");
+    }
+
+    /// The role leaves a node and comes back while a report it asked for the
+    /// first time is on its way: tokens granted in between are not in it.
+    #[test]
+    fn a_report_of_an_earlier_term_does_not_count() {
+        let mut c = Cluster::new();
+        let role = |token_server| FsRole {
+            fs_id: FS,
+            token_server,
+            managers: Vec::new(),
+            slot_nodes: vec![1, 2, 3],
+            epoch: 0,
+        };
+        c.slow[2] = true;
+        c.change_role(2, &role(2));
+        c.settle(0);
+        let old = c.late_reports.pop().unwrap();
+        assert_eq!((old.node, old.from, old.held.len()), (2, 2, 0));
+        c.slow[2] = false;
+        c.change_role(3, &role(1));
+        c.settle(0);
+        assert_eq!(c.acquire(2, Mode::Xw), Mode::Xw);
+        c.slow[2] = true;
+        c.change_role(4, &role(2));
+        c.send_report(old);
+        c.settle(0);
+        c.slow[2] = false;
+        for r in std::mem::take(&mut c.late_reports) {
+            c.send_report(r);
+        }
+        c.settle(0);
+        c.net.nodes[0].tok_acquire(7, 2, FS, KEY, Mode::Xw);
+        let out = c.settle(0);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Out::TokDone {
+                    status: TessErr::Ok,
+                    mode: Mode::Xw,
+                    ..
+                }]
+            ),
+            "{out:?}"
+        );
+        assert_eq!(
+            c.toks[2].mode(&KEY),
+            Mode::Nl,
+            "two nodes hold the key in XW"
+        );
+    }
+
+    /// The daemon installs only the newest view. A manager that missed one in
+    /// which another node had its partitions does not know what that node
+    /// granted: its table is no longer good.
+    #[test]
+    fn a_manager_that_missed_a_view_rebuilds_its_table() {
+        // Node 3 is the file system manager throughout.
+        let mut c = Cluster::new_sharded(3, vec![1]);
+        let k = TokenKey::InodeObj { ino: 100 };
+        let role = |manager| FsRole {
+            fs_id: FS,
+            token_server: 3,
+            managers: vec![manager],
+            slot_nodes: vec![1, 2, 3],
+            epoch: 0,
+        };
+        // Nodes 2 and 3 are at view 2, where node 2 has the partitions; node
+        // 1 still is at view 1.
+        let now = c.net.now;
+        for i in 1..3 {
+            let v = view(3, 2, i as u32 + 1);
+            c.net.nodes[i].set_membership(v, now).unwrap();
+            c.net.nodes[i].update_roles(&[role(2)], &[]);
+        }
+        c.settle(0);
+        assert_eq!(c.acquire_auto(2, k, Mode::Xw), Mode::Xw);
+        // View 3 gives them back to node 1, which never saw view 2.
+        c.change_role(3, &role(1));
+        c.settle(0);
+        assert_eq!(c.acquire_auto(0, k, Mode::Xw), Mode::Xw);
+        assert_eq!(c.toks[2].mode(&k), Mode::Nl, "two nodes hold {k:?} in XW");
+    }
+
+    /// The daemon hands over the roles of a view before the view itself. The
+    /// manager of the old view goes on granting until it has the new one.
+    #[test]
+    fn a_new_manager_asks_for_reports_in_its_own_view() {
+        let mut c = Cluster::new();
+        let role = FsRole {
+            fs_id: FS,
+            token_server: 2,
+            managers: Vec::new(),
+            slot_nodes: vec![1, 2, 3],
+            epoch: 2,
+        };
+        c.net.nodes[1].update_roles(core::slice::from_ref(&role), &[]);
+        c.settle(0);
+        assert_eq!(c.acquire(2, Mode::Xw), Mode::Xw);
+        c.change_role(2, &role);
+        c.settle(0);
+        c.net.nodes[0].tok_acquire(7, 2, FS, KEY, Mode::Xw);
+        let out = c.settle(0);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Out::TokDone {
+                    status: TessErr::Ok,
+                    ..
+                }]
+            ),
+            "{out:?}"
+        );
+        assert_eq!(
+            c.toks[2].mode(&KEY),
+            Mode::Nl,
+            "two nodes hold the key in XW"
+        );
+    }
+
+    /// Node 3 fails and rejoins. Before its journal is replayed the manager
+    /// fails too: the next one must still see to the replay before it grants
+    /// what node 3 held.
+    #[test]
+    fn a_rejoined_node_is_recovered_by_the_next_manager() {
+        let mut c = Cluster::new();
+        assert_eq!(c.acquire(2, Mode::Xw), Mode::Xw);
+        let role = |token_server, epoch| FsRole {
+            fs_id: FS,
+            token_server,
+            managers: Vec::new(),
+            slot_nodes: vec![1, 2, 3],
+            epoch,
+        };
+        let now = c.net.now;
+        for i in 0..2 {
+            let mut v = view(3, 2, i as u32 + 1);
+            v.members.retain(|m| m.node != 3);
+            c.net.nodes[i].set_membership(v, now).unwrap();
+            c.net.nodes[i].update_roles(&[role(1, 2)], &[3]);
+        }
+        c.settle(0);
+        assert_eq!(c.recover, vec![(0, 3)], "node 1 is to replay the journal");
+        // Node 3 is back, having forgotten its tokens; node 1 is gone.
+        c.toks[2] = TokClient::new();
+        c.unmounted[2] = true;
+        c.net.nodes[0].node_mut().shutdown();
+        c.net.dead[0] = true;
+        for i in 1..3 {
+            let mut v = view(3, 3, i as u32 + 1);
+            v.members.retain(|m| m.node != 1);
+            v.members[1].incarnation = 1;
+            c.net.nodes[i].set_membership(v, now).unwrap();
+            c.net.nodes[i].update_roles(&[role(2, 3)], &[1]);
+        }
+        // The connection was reset with the new incarnation: asked again.
+        for _ in 0..3 {
+            c.net.advance(1_000_000_000);
+            let now = c.net.now;
+            c.net.nodes[1].tick(now);
+            c.settle(1);
+        }
+        assert!(c.recover.contains(&(1, 1)), "{:?}", c.recover);
+        assert!(c.recover.contains(&(1, 3)), "{:?}", c.recover);
+        c.net.nodes[1].recovered(FS, 1);
+        c.net.nodes[1].tok_acquire(9, 2, FS, KEY, Mode::Xw);
+        let refused = [Out::TokDone {
+            cookie: 9,
+            status: TessErr::Recovering,
+            mode: Mode::Nl,
+            seq: 0,
+            range: tess_proto::types::Range64::FULL,
+        }];
+        assert_eq!(c.settle(1), refused, "its journal is not replayed yet");
+        c.net.nodes[1].recovered(FS, 3);
+        assert_eq!(c.acquire_auto(1, KEY, Mode::Xw), Mode::Xw);
+    }
+
+    /// View `epoch` with `members` (node, incarnation) and `role`.
+    fn new_view(c: &mut Cluster, epoch: u64, members: &[(u32, u32)], role: &FsRole, gone: &[u32]) {
+        let now = c.net.now;
+        for &(n, _) in members {
+            let mut v = view(3, epoch, n);
+            v.members.retain(|m| members.iter().any(|x| x.0 == m.node));
+            for m in &mut v.members {
+                m.incarnation = members.iter().find(|x| x.0 == m.node).unwrap().1;
+            }
+            c.net.nodes[n as usize - 1].set_membership(v, now).unwrap();
+        }
+        for &(n, _) in members {
+            c.net.nodes[n as usize - 1].update_roles(core::slice::from_ref(role), gone);
+        }
+    }
+
+    fn tick(c: &mut Cluster, i: usize) -> Vec<Out> {
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            c.net.advance(1_000_000_000);
+            let now = c.net.now;
+            for n in 0..3 {
+                if !c.net.dead[n] {
+                    c.net.nodes[n].tick(now);
+                }
+            }
+            out.extend(c.settle(i));
+        }
+        out
+    }
+
+    fn fs_role(token_server: u32, managers: &[u32]) -> FsRole {
+        FsRole {
+            fs_id: FS,
+            token_server,
+            managers: managers.to_vec(),
+            slot_nodes: vec![1, 2, 3],
+            epoch: 0,
+        }
+    }
+
+    fn refused(out: &[Out]) -> bool {
+        matches!(
+            out,
+            [Out::TokDone {
+                status: TessErr::Recovering,
+                ..
+            }]
+        )
+    }
+
+    /// The manager loses its role while it replays a journal: the next one
+    /// does not start before it has stopped.
+    #[test]
+    fn two_managers_do_not_replay_one_journal_at_a_time() {
+        let mut c = Cluster::new();
+        assert_eq!(c.acquire(2, Mode::Xw), Mode::Xw);
+        let both = [(1, 0), (2, 0)];
+        new_view(&mut c, 2, &both, &fs_role(1, &[]), &[3]);
+        c.settle(0);
+        assert_eq!(c.recover, vec![(0, 3)]);
+        assert!(c.net.nodes[0].recover_wanted(FS, 3));
+        new_view(&mut c, 3, &both, &fs_role(2, &[]), &[]);
+        tick(&mut c, 0);
+        assert_eq!(c.recover, vec![(0, 3)], "node 1 still replays it");
+        assert!(!c.net.nodes[0].recover_wanted(FS, 3));
+        c.net.nodes[0].recover_stopped(FS, 3);
+        tick(&mut c, 0);
+        assert_eq!(c.recover, vec![(0, 3), (1, 3)]);
+        c.net.nodes[1].recovered(FS, 3);
+        assert_eq!(c.acquire_auto(0, KEY, Mode::Xw), Mode::Xw);
+    }
+
+    /// It has the role again before the replay stopped: that one does not
+    /// count, as the node may have come back and failed again meanwhile.
+    #[test]
+    fn a_replay_of_an_earlier_term_does_not_count() {
+        let mut c = Cluster::new();
+        assert_eq!(c.acquire(2, Mode::Xw), Mode::Xw);
+        let both = [(1, 0), (2, 0)];
+        new_view(&mut c, 2, &both, &fs_role(1, &[]), &[3]);
+        c.settle(0);
+        new_view(&mut c, 3, &both, &fs_role(2, &[]), &[]);
+        c.settle(0);
+        new_view(&mut c, 4, &both, &fs_role(1, &[]), &[]);
+        tick(&mut c, 0);
+        assert!(!c.net.nodes[0].recover_wanted(FS, 3));
+        assert_eq!(c.recover, vec![(0, 3)]);
+        // It ended well nevertheless.
+        c.net.nodes[0].recovered(FS, 3);
+        c.net.nodes[1].tok_acquire(9, 1, FS, KEY, Mode::Xw);
+        assert!(refused(&c.settle(1)), "granted before the second replay");
+        assert_eq!(c.recover, vec![(0, 3), (0, 3)]);
+        assert!(c.net.nodes[0].recover_wanted(FS, 3));
+        c.net.nodes[0].recovered(FS, 3);
+        assert_eq!(c.acquire_auto(1, KEY, Mode::Xw), Mode::Xw);
+    }
+
+    /// A manager that gains partitions learns from the file system manager
+    /// whom that one recovers: a member that is back holds nothing itself.
+    #[test]
+    fn a_new_partition_manager_waits_for_recoveries_under_way() {
+        let mut c = Cluster::new_sharded(1, vec![2]);
+        let k = TokenKey::InodeObj { ino: 100 };
+        assert_eq!(c.acquire_auto(2, k, Mode::Xw), Mode::Xw);
+        new_view(&mut c, 2, &[(1, 0), (2, 0)], &fs_role(1, &[2]), &[3]);
+        c.settle(0);
+        assert_eq!(c.recover, vec![(0, 3)]);
+        // Node 3 is back and is to manage the partitions itself.
+        c.toks[2] = TokClient::new();
+        c.unmounted[2] = true;
+        new_view(&mut c, 3, &[(1, 0), (2, 0), (3, 1)], &fs_role(1, &[3]), &[]);
+        tick(&mut c, 0);
+        c.net.nodes[1].tok_acquire(9, 3, FS, k, Mode::Xw);
+        assert!(refused(&c.settle(1)), "its journal is not replayed yet");
+        c.net.nodes[0].recovered(FS, 3);
+        tick(&mut c, 0);
+        assert_eq!(c.acquire_auto(1, k, Mode::Xw), Mode::Xw);
+    }
+
+    /// While the file system manager asks the others what a failed node
+    /// held, it keeps the node out; if that was nothing, it lets it in.
+    #[test]
+    fn a_failed_node_stays_out_while_the_shards_are_asked() {
+        let mut c = Cluster::new_sharded(1, vec![2]);
+        new_view(&mut c, 2, &[(1, 0), (2, 0)], &fs_role(1, &[2]), &[3]);
+        assert!(c.net.nodes[0].is_recovering(&FS, 3), "asked, not answered");
+        tick(&mut c, 0);
+        assert!(!c.net.nodes[0].is_recovering(&FS, 3));
+        assert_eq!(c.recover, vec![], "it held nothing");
+    }
+
+    /// A server behind the view of the node that asks does not know who
+    /// failed in it.
+    #[test]
+    fn a_server_behind_the_view_of_a_node_grants_nothing() {
+        let mut c = Cluster::new();
+        let now = c.net.now;
+        c.net.nodes[1].set_membership(view(3, 2, 2), now).unwrap();
+        c.net.nodes[1].update_roles(&[fs_role(1, &[])], &[]);
+        c.net.nodes[1].tok_acquire(9, 1, FS, KEY, Mode::Xw);
+        assert!(refused(&c.settle(1)));
+        c.net.nodes[0].set_membership(view(3, 2, 1), now).unwrap();
+        c.net.nodes[0].update_roles(&[fs_role(1, &[])], &[]);
+        assert_eq!(c.acquire(1, Mode::Xw), Mode::Xw);
+    }
+
+    /// An expelled node has dropped its tokens, but its journal still names
+    /// them: it must not answer a revoke as if nothing was held (§14.5).
+    #[test]
+    fn an_expelled_node_does_not_give_its_tokens_up() {
+        let mut c = Cluster::new();
+        assert_eq!(c.acquire(2, Mode::Xw), Mode::Xw);
+        c.net.nodes[2].expel();
+        c.toks[2] = TokClient::new();
+        c.net.nodes[1].tok_acquire(9, 1, FS, KEY, Mode::Xw);
+        let out = c.settle(1);
+        assert!(refused(&out), "its journal is not replayed: {out:?}");
+    }
+
+    /// The same if it comes back before it answers a revoke, or a manager's
+    /// question, that it got before it was expelled.
+    #[test]
+    fn a_returned_node_does_not_answer_for_its_last_life() {
+        let mut c = Cluster::new();
+        assert_eq!(c.acquire(2, Mode::Xw), Mode::Xw);
+        c.deaf[2] = true;
+        c.net.nodes[1].tok_acquire(9, 1, FS, KEY, Mode::Xw);
+        assert!(c.settle(1).is_empty());
+        let (n, from, xid) = c.unanswered[0];
+        c.net.nodes[2].expel();
+        c.toks[2] = TokClient::new();
+        // The others have not heard of it.
+        let mut v = view(3, 2, 3);
+        v.members[2].incarnation = 1;
+        let now = c.net.now;
+        c.net.nodes[2].set_membership(v, now).unwrap();
+        let t = &mut c.toks[2];
+        let _ = t.begin_revoke(&KEY, true);
+        let rep = t.end_revoke(1, KEY, Mode::Nl).to_vec().unwrap();
+        c.net.nodes[n].tok_revoke_reply(from, xid, &rep);
+        let out = c.settle(1);
+        assert!(refused(&out), "its journal is not replayed: {out:?}");
+    }
+
+    /// The manager of the file system changes before it replayed the journal
+    /// of a withdrawn mount: the node withdraws again, to the new one, and a
+    /// late answer to an unmounted one marks nothing (§15.5).
+    #[test]
+    fn a_withdraw_is_repeated_to_the_next_manager() {
+        let mut c = Cluster::new();
+        assert_eq!(c.acquire(2, Mode::Xw), Mode::Xw);
+        c.toks[2] = TokClient::new();
+        c.unmounted[2] = true;
+        c.net.nodes[2].tok_withdraw(0, FS);
+        c.settle(2);
+        assert!(c.net.nodes[2].withdraw_acked(&FS));
+        assert_eq!(c.recover, vec![(0, 3)]);
+        let all = [(1, 0), (2, 0), (3, 0)];
+        new_view(&mut c, 2, &all, &fs_role(2, &[]), &[]);
+        assert!(!c.net.nodes[2].withdraw_acked(&FS), "taken by the old one");
+        c.net.nodes[0].recover_stopped(FS, 3);
+        tick(&mut c, 2);
+        assert!(c.net.nodes[2].withdraw_acked(&FS));
+        assert!(c.recover.contains(&(1, 3)), "{:?}", c.recover);
+        c.net.nodes[2].withdraw_forget(&FS);
+        c.net.nodes[2].tok_withdraw(0, FS);
+        c.net.nodes[2].withdraw_forget(&FS);
+        c.settle(2);
+        assert!(!c.net.nodes[2].withdraw_acked(&FS));
+    }
+
+    /// A member behind the view of a new manager of the file system could
+    /// still withdraw to the old one: it reports when it is at that view.
+    #[test]
+    fn a_member_reports_to_a_new_manager_in_its_view() {
+        let mut c = Cluster::new();
+        let now = c.net.now;
+        c.net.nodes[1].set_membership(view(3, 2, 2), now).unwrap();
+        c.net.nodes[1].update_roles(&[fs_role(2, &[])], &[]);
+        tick(&mut c, 1);
+        let waits = |c: &Cluster| {
+            let st = c.net.nodes[1].status();
+            st.ts.iter().any(|t| t.pending.contains(&3))
+        };
+        assert!(waits(&c));
+        for n in [1, 3] {
+            let node = &mut c.net.nodes[n as usize - 1];
+            node.set_membership(view(3, 2, n), now).unwrap();
+            node.update_roles(&[fs_role(2, &[])], &[]);
+        }
+        tick(&mut c, 1);
+        assert!(!waits(&c));
+    }
+
+    /// Calls made before and after a restart have different ids.
+    #[test]
+    fn call_ids_differ_between_boots() {
+        let id = |boot: u8| {
+            let mut n = Node::new([boot; 16]);
+            n.set_membership(view(1, 1, 1), 1).unwrap();
+            let (svc, op) = tess_proto::catalog::Op::TokReport.code();
+            n.call(1, svc, op, &[], &[]).unwrap()
+        };
+        assert_ne!(id(1), id(2));
+        assert!(id(0xff) < 1 << 62, "the bit of the fast NSD path");
+    }
+
+    /// The holder restarts while an acquire is under way. The node that asks
+    /// hears of it, the server does not yet: that the new incarnation holds
+    /// nothing says nothing of the journal of the old one.
+    #[test]
+    fn a_retry_is_of_the_view_the_revoke_was_made_in() {
+        let mut c = Cluster::new();
+        assert_eq!(c.acquire(2, Mode::Xw), Mode::Xw);
+        // Under way to the server as the view changes.
+        c.net.nodes[1].tok_acquire(9, 1, FS, KEY, Mode::Xw);
+        while let Some(Out::Net(a)) = c.net.nodes[1].pop() {
+            c.net.apply(1, a);
+        }
+        let request = std::mem::take(&mut c.net.wire);
+        assert!(!request.is_empty());
+        c.toks[2] = TokClient::new();
+        let now = c.net.now;
+        for n in [2, 3] {
+            let mut v = view(3, 2, n);
+            v.members[2].incarnation = 1;
+            let node = &mut c.net.nodes[n as usize - 1];
+            node.set_membership(v, now).unwrap();
+            node.update_roles(&[fs_role(1, &[])], &[]);
+        }
+        assert!(tick(&mut c, 1).is_empty());
+        c.net.wire = request;
+        let out = c.settle(1);
+        assert!(refused(&out), "the server does not know of the failure");
+    }
+
+    /// A node restarted, and the view told of it. That it connects with
+    /// another boot id afterwards is no second failure.
+    #[test]
+    fn a_late_connection_of_a_restarted_node_is_no_failure() {
+        let mut c = Cluster::new_sharded(1, vec![2]);
+        let k = TokenKey::InodeObj { ino: 100 };
+        assert_eq!(c.acquire_auto(2, k, Mode::Xw), Mode::Xw);
+        c.net.nodes[2].node_mut().shutdown();
+        c.net.dead[2] = true;
+        c.settle(0);
+        let now = c.net.now;
+        for n in [1, 2] {
+            let mut v = view(3, 2, n);
+            v.members[2].incarnation = 1;
+            let node = &mut c.net.nodes[n as usize - 1];
+            node.set_membership(v, now).unwrap();
+            node.update_roles(&[fs_role(1, &[2])], &[3]);
+        }
+        tick(&mut c, 0);
+        assert_eq!(c.recover, vec![(0, 3)]);
+        c.net.nodes[0].recovered(FS, 3);
+        tick(&mut c, 0);
+        // Only now does it come up.
+        c.net.nodes[2] = Services::new(Node::new([0x33; 16]));
+        c.net.dead[2] = false;
+        c.toks[2] = TokClient::new();
+        let now = c.net.now;
+        let mut v = view(3, 2, 3);
+        v.members[2].incarnation = 1;
+        c.net.nodes[2].set_membership(v, now).unwrap();
+        c.net.nodes[2].update_roles(&[fs_role(1, &[2])], &[]);
+        tick(&mut c, 0);
+        assert_eq!(c.recover, vec![(0, 3)], "recovered a second time");
+        assert_eq!(c.acquire_auto(2, k, Mode::Xw), Mode::Xw);
+    }
+
+    /// The file system manager restarts before it told the others of a journal
+    /// it replayed. It keeps the role, but remembers nothing: they ask it
+    /// again whom it recovers.
+    #[test]
+    fn a_restarted_file_system_manager_is_asked_again() {
+        let mut c = Cluster::new_sharded(1, vec![2]);
+        let k = TokenKey::InodeObj { ino: 100 };
+        assert_eq!(c.acquire_auto(2, k, Mode::Xw), Mode::Xw);
+        new_view(&mut c, 2, &[(1, 0), (2, 0)], &fs_role(1, &[2]), &[3]);
+        c.settle(0);
+        assert_eq!(c.recover, vec![(0, 3)]);
+        c.toks[2] = TokClient::new();
+        let all = [(1, 0), (2, 0), (3, 1)];
+        new_view(&mut c, 3, &all, &fs_role(1, &[2]), &[]);
+        c.settle(0);
+        // Its notice to node 2 is lost with the connection.
+        c.net.nodes[0].recovered(FS, 3);
+        let all = [(1, 1), (2, 0), (3, 1)];
+        new_view(&mut c, 4, &all, &fs_role(1, &[2]), &[]);
+        tick(&mut c, 0);
+        assert_eq!(c.acquire_auto(1, k, Mode::Xw), Mode::Xw);
+    }
+
+    /// The manager of a file system says again that a node's journal was
+    /// replayed (the first answer was lost). The node is back by then: the
+    /// tokens it took since are its own.
+    #[test]
+    fn a_repeated_recovery_notice_leaves_new_tokens_alone() {
+        use tess_proto::catalog::{self, Body, EXT_FS_ID};
+        let mut c = Cluster::new_sharded(1, vec![1, 2]);
+        let k = TokenKey::InodeObj {
+            ino: ino_on_mgr(&[1, 2], 2),
+        };
+        assert_eq!(c.acquire_auto(2, k, Mode::Xw), Mode::Xw);
+        let mut b = Body::TokRecovered(tess_proto::msg::TokRecovered { node: 3, inc: 0 })
+            .encode()
+            .unwrap();
+        catalog::push_ext(&mut b, EXT_FS_ID, &FS).unwrap();
+        let (svc, op) = catalog::Op::TokRecovered.code();
+        c.net.nodes[0].node_mut().call(2, svc, op, &b, &[]).unwrap();
+        c.settle(0);
+        assert_eq!(c.acquire_auto(0, k, Mode::Xw), Mode::Xw);
+        assert_eq!(c.toks[2].mode(&k), Mode::Nl, "two nodes hold {k:?} in XW");
     }
 
     /// A conflicting lock: holder node, kind, pid, start, end.
@@ -1236,6 +1867,7 @@ mod svc {
                     token_server: 2,
                     managers: Vec::new(),
                     slot_nodes: vec![1, 2, 3],
+                    epoch: 0,
                 }],
                 &[1],
             );
@@ -1355,6 +1987,7 @@ mod svc {
                 token_server,
                 managers,
                 slot_nodes: vec![1, 2, 3],
+                epoch: 0,
             };
             for i in 0..3 {
                 net.nodes[i].update_roles(core::slice::from_ref(&role), &[]);
@@ -1369,11 +2002,15 @@ mod svc {
                     .collect(),
                 deaf: [false; 3],
                 unanswered: Vec::new(),
+                slow: [false; 3],
+                unmounted: [false; 3],
+                late_reports: Vec::new(),
             };
             assert!(c.settle(0).is_empty());
             c
         }
 
+        #[track_caller]
         fn acquire_auto(&mut self, i: usize, key: TokenKey, mode: Mode) -> Mode {
             self.net.nodes[i].tok_acquire(7, 0, FS, key, mode);
             let out = self.settle(i);
@@ -1536,6 +2173,7 @@ mod svc {
             token_server: 1,
             managers: vec![1, 2],
             slot_nodes: vec![1, 2, 3],
+            epoch: 0,
         };
         for i in 0..2 {
             let mut v = view(3, 2, i as u32 + 1);
@@ -1641,6 +2279,7 @@ mod svc {
             token_server: 2,
             managers: vec![1, 2, 3],
             slot_nodes: vec![1, 2, 3],
+            epoch: 0,
         };
         for i in 0..3 {
             c.net.nodes[i]

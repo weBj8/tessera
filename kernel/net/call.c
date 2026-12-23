@@ -1391,6 +1391,16 @@ struct tess_recover {
 	bool rebooted;
 };
 
+static bool recover_wanted(const u8 fs_id[16], u32 node)
+{
+	bool wanted;
+
+	mutex_lock(&tm.lock);
+	wanted = tess_node_recover_wanted(tm.node, fs_id, node);
+	mutex_unlock(&tm.lock);
+	return wanted;
+}
+
 static int recover_once(const u8 fs_id[16], u32 node)
 {
 	struct tess_sb *s;
@@ -1410,6 +1420,14 @@ static int recover_once(const u8 fs_id[16], u32 node)
 		kfree(s);
 		return -ENODEV;
 	}
+	memcpy(s->fs_id, fs_id, 16);
+	s->recovers = node;
+	mutex_lock(&tm.recoveries_lock);
+	list_add_tail(&s->list, &tm.recoveries);
+	mutex_unlock(&tm.recoveries_lock);
+	/* The view may have changed before it was on the list. */
+	if (!recover_wanted(fs_id, node))
+		WRITE_ONCE(s->expelled, true);
 	err = tess_disks_open(s);
 	if (!err) {
 		tess_lock(s);
@@ -1425,10 +1443,30 @@ static int recover_once(const u8 fs_id[16], u32 node)
 				node, st[2], st[3],
 				st[4] ? "; some unresolved, run tess fs scrub" : "");
 	}
+	mutex_lock(&tm.recoveries_lock);
+	list_del(&s->list);
+	mutex_unlock(&tm.recoveries_lock);
 	tess_disks_close(s);
 	tess_fs_free(s->fs);
 	kfree(s);
 	return err;
+}
+
+/*
+ * A new view was installed: replays this node is not to go on with (it
+ * lost the file system manager role, §15.2) write nothing more, like an
+ * expelled mount.
+ */
+void tess_recoveries_recheck(void)
+{
+	struct tess_sb *s;
+
+	mutex_lock(&tm.recoveries_lock);
+	list_for_each_entry(s, &tm.recoveries, list)
+		if (!recover_wanted(s->fs_id, s->recovers))
+			WRITE_ONCE(s->expelled, true);
+	mutex_unlock(&tm.recoveries_lock);
+	wake_up_all(&tm.lease_wq);
 }
 
 /*
@@ -1458,7 +1496,8 @@ static void wait_nsd_fence(const u8 fs_id[16], u32 failed_node)
 		bool all_reachable_ok = true;
 		bool any_unreachable = false;
 
-		if (READ_ONCE(tm.stopping))
+		if (READ_ONCE(tm.stopping) ||
+		    !recover_wanted(fs_id, failed_node))
 			break;
 		mutex_lock(&tm.lock);
 		n = tess_node_fs_nsd_servers(tm.node, fs_id, srvs, 64,
@@ -1536,7 +1575,21 @@ static void tess_recover_work(struct work_struct *w)
 	 * (its server failed too, and declaring it down would have left
 	 * blocks without a copy, §12.6). It answers once its node is back.
 	 */
-	while ((err = recover_once(r->fs_id, r->node)) && !READ_ONCE(tm.stopping)) {
+	for (;;) {
+		if (!recover_wanted(r->fs_id, r->node)) {
+			/* The next manager starts once this one stopped. */
+			pr_info("tessera: recovery of node %u in %16phN left to the new file system manager\n",
+				r->node, r->fs_id);
+			tess_ctl_lock();
+			tess_node_recover_stopped(tm.node, r->fs_id, r->node);
+			tess_run_actions();
+			tess_ctl_unlock();
+			kfree(r);
+			return;
+		}
+		err = recover_once(r->fs_id, r->node);
+		if (!err || READ_ONCE(tm.stopping))
+			break;
 		++tries;
 		if (tries <= 3 || tries % 60 == 0)
 			pr_warn("tessera: recovery of node %u failed (%d), retrying (try %u)\n",

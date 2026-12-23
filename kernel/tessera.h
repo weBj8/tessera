@@ -144,6 +144,9 @@ struct tess_module {
 	u32 n_served;
 	struct mutex mounts_lock;
 	struct list_head mounts;	/* struct tess_sb, under mounts_lock */
+	/* Never waits for a mount or I/O, unlike mounts_lock. */
+	struct mutex recoveries_lock;
+	struct list_head recoveries;	/* tess_sb of replays */
 	/* Disk lease (§14.4): no disk or NSD I/O at or after this time
 	 * (ktime_get_boottime_ns). Set by tesserad with SET_LEASE and bound
 	 * to lease_epoch. */
@@ -308,6 +311,7 @@ void tess_queue_revoke(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_dirop(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_dirop_batch(const struct tess_action *a); /* under tm.lock */
 void tess_queue_recover(const struct tess_action *a);	/* under tm.lock */
+void tess_recoveries_recheck(void);
 void tess_queue_report(const struct tess_action *a);	/* under tm.lock */
 /* One NSD call without retries (-EAGAIN: transient). `buf` holds write
  * data or receives read data (`len` bytes). */
@@ -565,6 +569,8 @@ struct tess_sb {
 	atomic_long_t obj_bucket[TESS_STAT_BUCKETS];
 	/* The node was expelled: every operation fails with -EIO. */
 	bool expelled;
+	/* The node whose journal this handle replays (tm.recoveries). */
+	u32 recovers;
 	/* Withdrawn after a metadata I/O error (§15.5): tokens forgotten,
 	 * the token server has another node replay this node's journal. */
 	bool withdrawn;

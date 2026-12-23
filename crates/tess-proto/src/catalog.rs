@@ -73,6 +73,10 @@ pub const EXT_DIRTY_RESERVED: u16 = 7;
 /// it drops the sender's entry whatever its grant.
 pub const EXT_GIVEN_SEQS: u16 = 8;
 
+/// What the sender of a `TokReportReply` knows of recoveries (§15.2):
+/// [`RecoveryExt`]. Not critical: an older manager goes by the view alone.
+pub const EXT_RECOVERY: u16 = 9;
+
 /// Extension types this build understands.
 pub const KNOWN_EXTS: &[u16] = &[
     EXT_FS_ID,
@@ -83,6 +87,7 @@ pub const KNOWN_EXTS: &[u16] = &[
     EXT_DIROP_REQ,
     EXT_DIRTY_RESERVED,
     EXT_GIVEN_SEQS,
+    EXT_RECOVERY,
 ];
 
 /// The `fs_id` carried by [`EXT_FS_ID`], if present and well-formed.
@@ -159,6 +164,57 @@ pub fn alloc_held_value(regions: &[(u16, u32)]) -> Vec<u8> {
         out.extend_from_slice(&region.to_le_bytes());
     }
     out
+}
+
+/// Value of [`EXT_RECOVERY`]: `epoch: u64`, flags `u8` (1: `fsm`, 2:
+/// `unreplayed`, 4: `withdrawn`), then `nodes`, one `u32` each, little-endian.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecoveryExt {
+    /// The sender's view.
+    pub epoch: u64,
+    /// The sender is the file system manager of that view: `nodes` are all
+    /// the nodes it recovers.
+    pub fsm: bool,
+    /// The sender holds no token and has no journal of its own open: that
+    /// of its last incarnation may not be replayed.
+    pub unreplayed: bool,
+    /// The sender's mount withdrew, and no file system manager has taken
+    /// that yet: its journal surely is not replayed.
+    pub withdrawn: bool,
+    pub nodes: Vec<u32>,
+}
+
+impl RecoveryExt {
+    pub fn value(&self) -> Vec<u8> {
+        let mut v = Vec::from(self.epoch.to_le_bytes());
+        v.push(
+            u8::from(self.fsm) | (u8::from(self.unreplayed) << 1) | (u8::from(self.withdrawn) << 2),
+        );
+        v.extend(self.nodes.iter().flat_map(|n| n.to_le_bytes()));
+        v
+    }
+}
+
+/// The [`EXT_RECOVERY`] of a reply, if present and well-formed.
+pub fn ext_recovery(exts: &[Ext<'_>]) -> Option<RecoveryExt> {
+    let e = exts.iter().find(|e| e.ty == EXT_RECOVERY)?;
+    let (epoch, rest) = e.value.split_first_chunk::<8>()?;
+    let (&flags, nodes) = rest.split_first()?;
+    if flags > 7 || nodes.len() % 4 != 0 {
+        return None;
+    }
+    Some(RecoveryExt {
+        epoch: u64::from_le_bytes(*epoch),
+        fsm: flags & 1 != 0,
+        unreplayed: flags & 2 != 0,
+        withdrawn: flags & 4 != 0,
+        nodes: nodes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect(),
+    })
 }
 
 /// `([PartMask], min_seq)` carried by [`EXT_PART_MASK`], if present and valid.

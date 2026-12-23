@@ -365,6 +365,7 @@ pub(crate) fn sync_roles(n: &mut tess_node, removed: &[u32]) {
             token_server: p.token_server,
             managers: p.token_managers.clone(),
             slot_nodes: p.slot_nodes.clone(),
+            epoch: p.epoch,
         })
         .collect();
     n.svc.update_roles(&roles, removed);
@@ -418,6 +419,56 @@ pub unsafe extern "C" fn tess_node_recovered(n: *mut tess_node, fs_id: *const u8
     // SAFETY: caller contract.
     if let (Some(n), Some(f)) = (unsafe { node(n) }, unsafe { id16(fs_id) }) {
         n.svc.recovered(f, node_id);
+    }
+}
+
+/// This node was declared failed: from now on, until it is a member again
+/// with a new incarnation, it says nothing of the tokens it held (§14.5).
+/// To be called before its mounts are marked expelled.
+///
+/// # Safety
+/// `n` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_expel(n: *mut tess_node) {
+    // SAFETY: caller contract.
+    if let Some(n) = unsafe { node(n) } {
+        n.svc.expel();
+    }
+}
+
+/// Whether the journal of `node_id` may (still) be replayed here (§15.2).
+/// 0: this node is not the file system manager any more; stop, then call
+/// [`tess_node_recover_stopped`].
+///
+/// # Safety
+/// `n` must be live; `fs_id` readable for 16 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_recover_wanted(
+    n: *mut tess_node,
+    fs_id: *const u8,
+    node_id: u32,
+) -> u8 {
+    // SAFETY: caller contract.
+    match (unsafe { node(n) }, unsafe { id16(fs_id) }) {
+        (Some(n), Some(f)) => u8::from(n.svc.recover_wanted(f, node_id)),
+        _ => 0,
+    }
+}
+
+/// A replay that is not wanted any more has stopped: nothing of it is
+/// written from now on. The next file system manager waits for this.
+///
+/// # Safety
+/// `n` must be live; `fs_id` readable for 16 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_recover_stopped(
+    n: *mut tess_node,
+    fs_id: *const u8,
+    node_id: u32,
+) {
+    // SAFETY: caller contract.
+    if let (Some(n), Some(f)) = (unsafe { node(n) }, unsafe { id16(fs_id) }) {
+        n.svc.recover_stopped(f, node_id);
     }
 }
 
@@ -1173,6 +1224,7 @@ impl core::fmt::Display for Show<'_> {
                 node,
                 boot_id,
                 proto,
+                ..
             } => {
                 write!(
                     f,

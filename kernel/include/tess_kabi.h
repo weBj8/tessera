@@ -1409,6 +1409,35 @@ int32_t tess_node_set_membership(struct tess_node *n,
 void tess_node_recovered(struct tess_node *n, const uint8_t *fs_id, uint32_t node_id);
 
 /**
+ * This node was declared failed: from now on, until it is a member again
+ * with a new incarnation, it says nothing of the tokens it held (§14.5).
+ * To be called before its mounts are marked expelled.
+ *
+ * # Safety
+ * `n` must be live.
+ */
+void tess_node_expel(struct tess_node *n);
+
+/**
+ * Whether the journal of `node_id` may (still) be replayed here (§15.2).
+ * 0: this node is not the file system manager any more; stop, then call
+ * [`tess_node_recover_stopped`].
+ *
+ * # Safety
+ * `n` must be live; `fs_id` readable for 16 bytes.
+ */
+uint8_t tess_node_recover_wanted(struct tess_node *n, const uint8_t *fs_id, uint32_t node_id);
+
+/**
+ * A replay that is not wanted any more has stopped: nothing of it is
+ * written from now on. The next file system manager waits for this.
+ *
+ * # Safety
+ * `n` must be live; `fs_id` readable for 16 bytes.
+ */
+void tess_node_recover_stopped(struct tess_node *n, const uint8_t *fs_id, uint32_t node_id);
+
+/**
  * Whether `node_id` is a member of the current view (NSD-server fencing,
  * §14.5).
  *

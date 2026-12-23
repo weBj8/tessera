@@ -104,6 +104,8 @@ static int tess_set_membership(struct sk_buff *skb, struct genl_info *info)
 	}
 	tess_ctl_unlock();
 	if (!err)
+		tess_recoveries_recheck();
+	if (!err)
 		tess_fence_after_view(new_epoch, rem, n_rem);
 	return err;
 }

@@ -159,6 +159,8 @@ pub enum Event {
     },
     PeerUp {
         node: NodeId,
+        /// Its incarnation in the view when it came up.
+        inc: u32,
         boot_id: [u8; 16],
         proto: u8,
     },
@@ -698,6 +700,11 @@ pub struct Node {
 
 impl Node {
     pub fn new(boot_id: [u8; 16]) -> Self {
+        // Calls of this boot have ids no other boot used: a late answer to a
+        // call made before a restart must not pass for one to a new call.
+        // Bit 62 marks calls of the fast NSD path.
+        let [a, b, c, d, ..] = boot_id;
+        let boot = u64::from(u32::from_le_bytes([a, b, c, d]) & 0x3fff_ffff);
         Self {
             boot_id,
             view: None,
@@ -706,7 +713,7 @@ impl Node {
             peers: BTreeMap::new(),
             conns: BTreeMap::new(),
             next_conn: 1,
-            next_xid: 1,
+            next_xid: boot << 32 | 1,
             now_ns: 0,
             actions: VecDeque::new(),
             calls: BTreeMap::new(),
@@ -893,9 +900,12 @@ impl Node {
                 Some(p)
                     if p.member.tcp != mem.tcp
                         || p.member.extra_tcp != mem.extra_tcp
+                        || p.member.incarnation != mem.incarnation
                         || peer_key_changed =>
                 {
-                    // Endpoints or X25519 identity key changed: reconnect.
+                    // Endpoints or X25519 identity key changed: reconnect. Also
+                    // to another incarnation: a connection is of the one in
+                    // the view when it came up (`Event::PeerUp`).
                     p.member = mem.clone();
                     p.addr_idx = 0;
                     let old_conns: Vec<ConnId> = p
@@ -2128,6 +2138,7 @@ impl Node {
     fn mark_up(&mut self, n: NodeId, conn: ConnId, boot_id: [u8; 16], proto: u8) {
         let now = self.now_ns;
         if let Some(p) = self.peers.get_mut(&n) {
+            let inc = p.member.incarnation;
             p.conn = Some(conn);
             p.state = PeerState::Up;
             p.boot_id = boot_id;
@@ -2136,6 +2147,7 @@ impl Node {
             p.last_recv_ns = now;
             self.event(Event::PeerUp {
                 node: n,
+                inc,
                 boot_id,
                 proto,
             });
