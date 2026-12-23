@@ -1,0 +1,21 @@
+[package]
+name = "tess-mbt"
+description = "Model-based tests: traces of the Quint specs in specs/quint replayed on Tessera's state machines"
+edition = "2024"
+license = "GPL-2.0-only"
+version = "0.0.0"
+publish = false
+
+# Outside the workspace, as fuzz/: its dependencies and the need for `quint`
+# stay out of the module's and the programs' builds.
+[workspace]
+
+[dev-dependencies]
+anyhow = "1"
+quint-connect = "0.1.2"
+serde = { version = "1", features = ["derive"] }
+tess-core = { path = "../tess-core" }
+tess-proto = { path = "../tess-proto" }
+
+[profile.test]
+opt-level = 2

@@ -1381,6 +1381,16 @@ impl TokServer {
         out
     }
 
+    /// The node whose request is revoking the holders of `key`, the mode it
+    /// asks for, the denials left and its rounds so far.
+    pub fn waiting(&self, fs: &[u8; 16], key: &TokenKey) -> Option<(NodeId, Mode, u32, u32)> {
+        self.shards
+            .iter()
+            .flatten()
+            .find_map(|sh| sh.fss.get(fs)?.get(key)?.waiter)
+            .map(|w| (w.node, w.mode, w.budget, w.rounds))
+    }
+
     /// Holders of `key` with their bytes and grant seqs (for tests).
     pub fn holder_ranges(
         &self,
@@ -2627,6 +2637,21 @@ impl TokClient {
         if let Some(b) = self.bucket_mut(key) {
             b.lower(key, mode);
         }
+    }
+
+    /// The last grant of `key` given up (0: none remembered): grants up to
+    /// it are refused.
+    pub fn given_up(&self, key: &TokenKey) -> u64 {
+        self.bucket(key)
+            .and_then(|b| b.given_up.get(key))
+            .map_or(0, |(seq, _)| *seq)
+    }
+
+    /// Whether a revoke of `key` is under way.
+    pub fn revoking(&self, key: &TokenKey) -> bool {
+        self.bucket(key)
+            .and_then(|b| b.toks.get(key))
+            .is_some_and(|h| h.revoking)
     }
 
     /// Grant sequence of the held mode of `key` (0 if not held).

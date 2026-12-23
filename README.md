@@ -110,6 +110,7 @@ listed in the architecture's non-goals (§2).
 | `kernel/` | `tessera.ko`: C glue for the VFS, block layer, TCP and generic netlink, linked with `tess-kabi` |
 | `dist/` | Packaging: `package.sh` (release source tarball), `arch/PKGBUILD` (packages, module by DKMS), the systemd unit and OpenRC service; `install.sh` for development builds |
 | `tests/vm/` | VM cluster harness and its helpers, xfstests support |
+| `specs/quint/`, `crates/tess-mbt/` | Quint models of the protocols, and their replay on the real code |
 | `fuzz/` | cargo-fuzz targets for the format and protocol decoders |
 
 ## Programs

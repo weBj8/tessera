@@ -1,6 +1,8 @@
 /target
 .pi/tasks/
 /fuzz/target
+/crates/tess-mbt/target
+/specs/quint/_apalache-out
 /fuzz/corpus
 /fuzz/artifacts
 /fuzz/coverage

@@ -136,6 +136,7 @@ module or a network.
 | `tess-core/tests/concurrent.rs` | Multi-threaded concurrency stress tests over `Arc<RwLock<Fs<StdLock>>>` verifying shared-lock foreground metadata ops (`&Fs`) against sharded internal locks |
 | `tess-core/tests/shared.rs` | Several nodes sharing one file system through a simulated token server: coherence of cached metadata, quotas across nodes, snapshots seen by other nodes, and a randomized namespace test with crashes checked against a model |
 | `tess-core/tests/tokmodel.rs` | Token protocol randomized model test: concurrent acquires, late grants, overlapping revokes, failing revokes and range keys |
+| `tess-core/tests/tok_relinquish.rs` | A token given back while another request of the node is on its way (found by the protocol model below) |
 | `tess-core/tests/tok_handoff.rs` | Multi-scale (3/8/16-node), multi-latency token handoff regression tests for `TimingPolicy::DEFAULT` on shared directories and shared files |
 | `tess-s3` (unit tests) | Signature Versions 4 and 2 against AWS's published examples (presigned URLs and signed chunks included), the listing walk against S3's semantics on random trees, XML, checksums against the CRC catalogue's check values |
 | `tess-s3d/tests/e2e.rs` | The gateway against a temporary directory: objects as files, listing, multipart, pruning, authentication, keys that try to leave the bucket |
@@ -164,6 +165,31 @@ with a `cluster.toml` at feature level 6 naming the node `local` an S3 node
 and an account whose uid is yours (`tess-s3d/tests/e2e.rs` writes one).
 
 ## Fuzzing
+
+### Protocol models
+
+`specs/quint/` holds [Quint](https://quint-lang.org) models of the protocols
+that random tests cover badly. `specs/quint/check.sh` checks them in about a
+minute (run it after changing a protocol or the code it models):
+
+- `simulate`: random runs of the model, checking its properties.
+- `exhaust`: every state of a small instance, with TLC.
+- `replay`: `crates/tess-mbt` replays random runs of the model on the real
+  state machines with `quint-connect` and compares the state after every
+  step. Steps named `...Refused` and `...Waits` change nothing in the model:
+  the code has to turn them down.
+
+| Model | Code it is replayed on | Properties |
+| --- | --- | --- |
+| `tokens.qnt` (§9.3–9.5): one whole key, two nodes with two threads each, requests, revokes, timeouts, tokens given back | `TokServer`, `TokClient`, `Acquire` | No two nodes hold the key in conflicting modes; the server knows every token a node trusts |
+
+The exhaustive check proves nothing about the code, and the replay is a test,
+not a proof: together they show that the design is sound for small instances
+and that the code does what the design says on the runs tried. A change to
+the code that the replay should notice is worth trying on a copy.
+
+`crates/tess-mbt` is its own workspace, as `fuzz/`: `cargo test --workspace`
+does not need `quint`.
 
 `fuzz/` is its own cargo-fuzz workspace (outside `cargo test --workspace`):
 
