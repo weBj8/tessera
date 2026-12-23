@@ -6157,13 +6157,11 @@ pub unsafe extern "C" fn tess_fs_tok_shed(
     unsafe { put(wait, u32::try_from(left).unwrap_or(u32::MAX)) };
     let keys: Vec<_> = go
         .into_iter()
-        .filter(|k| tok.shed(k, false))
-        .map(|k| (k, Mode::Nl, Range64::FULL))
+        .filter_map(|k| tok.shed(&k, false).map(|seq| (k, seq)))
         .collect();
     let went = u32::try_from(keys.len()).unwrap_or(u32::MAX);
     if !keys.is_empty() {
-        n.svc
-            .tok_relinquish(0, f.prep.fs_id, tess_proto::msg::TokRelinquish { keys });
+        n.svc.tok_relinquish(0, f.prep.fs_id, keys);
     }
     went
 }
@@ -6300,9 +6298,9 @@ pub unsafe extern "C" fn tess_fs_tok_reclaim(
                 waiting = waiting.saturating_add(1);
                 continue;
             }
-            if !tok.shed_any(&k, idle, false) {
+            let Some(seq) = tok.shed_any(&k, idle, false) else {
                 continue;
-            }
+            };
             if !from_evicted {
                 match k {
                     TokenKey::InodeObj { ino } if !obj_inos.is_null() && obj_cnt < max_obj => {
@@ -6318,9 +6316,9 @@ pub unsafe extern "C" fn tess_fs_tok_reclaim(
                     _ => {}
                 }
             }
-            keys.push((k, Mode::Nl, Range64::FULL));
-        } else if from_evicted && tok.shed_any(&k, idle, true) {
-            keys.push((k, Mode::Nl, Range64::FULL));
+            keys.push((k, seq));
+        } else if from_evicted && let Some(seq) = tok.shed_any(&k, idle, true) {
+            keys.push((k, seq));
         }
     }
 
@@ -6347,8 +6345,7 @@ pub unsafe extern "C" fn tess_fs_tok_reclaim(
     }
     let went = u32::try_from(keys.len()).unwrap_or(u32::MAX);
     if !keys.is_empty() {
-        n.svc
-            .tok_relinquish(0, f.prep.fs_id, tess_proto::msg::TokRelinquish { keys });
+        n.svc.tok_relinquish(0, f.prep.fs_id, keys);
     }
     went
 }
@@ -6386,16 +6383,13 @@ pub unsafe extern "C" fn tess_fs_tok_give_rec(
     let k = TokenKey::InodeRec { unit };
     // SAFETY: caller holds `tess_tok_all_lock`.
     let tok = unsafe { &mut *f.tok };
-    if view.is_some() || !tok.can_shed(&k, idle) || !x.drop_key(k) || !tok.shed(&k, idle) {
+    if view.is_some() || !tok.can_shed(&k, idle) || !x.drop_key(k) {
         return u64::MAX;
     }
-    n.svc.tok_relinquish(
-        0,
-        f.prep.fs_id,
-        tess_proto::msg::TokRelinquish {
-            keys: alloc::vec![(k, Mode::Nl, Range64::FULL)],
-        },
-    );
+    let Some(seq) = tok.shed(&k, idle) else {
+        return u64::MAX;
+    };
+    n.svc.tok_relinquish(0, f.prep.fs_id, alloc::vec![(k, seq)]);
     unit
 }
 
@@ -7326,14 +7320,13 @@ fn shed_scan_borrowed(
             && tok.can_shed(&k, idle)
             && !x.tok_reads_pending(&k)
             && x.tok_changed(k, Mode::Nl).is_ok()
-            && tok.shed(&k, idle)
+            && let Some(seq) = tok.shed(&k, idle)
         {
-            keys.push((k, Mode::Nl, Range64::FULL));
+            keys.push((k, seq));
         }
     }
     if !keys.is_empty() {
-        n.svc
-            .tok_relinquish(0, f.prep.fs_id, tess_proto::msg::TokRelinquish { keys });
+        n.svc.tok_relinquish(0, f.prep.fs_id, keys);
     }
 }
 

@@ -4,7 +4,6 @@
 //! rest of `tess_node`.
 
 use tess_proto::ctl::ServeNsds;
-use tess_proto::msg::TokRelinquish;
 use tess_proto::types::{Range64, TessErr};
 use tess_proto::wire::Wire;
 
@@ -622,31 +621,6 @@ pub unsafe extern "C" fn tess_node_withdraw_acked(
         return false;
     }
     n.svc.withdraw_acked(&fs)
-}
-
-/// Give up one token entirely (fire and forget).
-///
-/// # Safety
-/// `n` must be live; `fs_id` readable for 16 bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_node_tok_relinquish(
-    n: *mut tess_node,
-    server: u32,
-    fs_id: *const u8,
-    key_type: u32,
-    key_ino: u64,
-) {
-    // SAFETY: caller contract.
-    let (Some(n), Some(fs)) = (unsafe { node(n) }, unsafe { id16(fs_id) }) else {
-        return;
-    };
-    let Some(k) = key(key_type, key_ino) else {
-        return;
-    };
-    let r = TokRelinquish {
-        keys: alloc::vec![(k, tess_proto::types::Mode::Nl, Range64::FULL)],
-    };
-    n.svc.tok_relinquish(server, fs, r);
 }
 
 // ---- Phase 2: 65-shard TokenServer & per-connection fast-path FFI ----------

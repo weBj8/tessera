@@ -5906,18 +5906,6 @@ int32_t tess_node_alloc_report(struct tess_node *n,
 bool tess_node_withdraw_acked(struct tess_node *n, const uint8_t *fs_id, bool forget);
 
 /**
- * Give up one token entirely (fire and forget).
- *
- * # Safety
- * `n` must be live; `fs_id` readable for 16 bytes.
- */
-void tess_node_tok_relinquish(struct tess_node *n,
-                              uint32_t server,
-                              const uint8_t *fs_id,
-                              uint32_t key_type,
-                              uint64_t key_ino);
-
-/**
  * Detach token shard `idx` (`0..65`) from `n` for independent per-shard locking.
  *
  * # Safety

@@ -68,6 +68,11 @@ pub const EXT_DIROP_REQ: u16 = 6;
 /// Non-critical: older clients ignore it.
 pub const EXT_DIRTY_RESERVED: u16 = 7;
 
+/// Grant seqs a `TokRelinquish` gives back (§9.3): one little-endian `u64`
+/// per entry of `keys`, in order. Not critical: a server that does not know
+/// it drops the sender's entry whatever its grant.
+pub const EXT_GIVEN_SEQS: u16 = 8;
+
 /// Extension types this build understands.
 pub const KNOWN_EXTS: &[u16] = &[
     EXT_FS_ID,
@@ -77,6 +82,7 @@ pub const KNOWN_EXTS: &[u16] = &[
     EXT_DIRTY_BUDGET,
     EXT_DIROP_REQ,
     EXT_DIRTY_RESERVED,
+    EXT_GIVEN_SEQS,
 ];
 
 /// The `fs_id` carried by [`EXT_FS_ID`], if present and well-formed.
@@ -103,6 +109,25 @@ pub fn ext_repliers(exts: &[Ext<'_>]) -> Option<Vec<u32>> {
 /// The value of an [`EXT_REPLIERS`] extension naming `nodes`.
 pub fn repliers_value(nodes: &[u32]) -> Vec<u8> {
     nodes.iter().flat_map(|n| n.to_le_bytes()).collect()
+}
+
+/// The grant seqs carried by [`EXT_GIVEN_SEQS`], if present and well-formed.
+pub fn ext_given_seqs(exts: &[Ext<'_>]) -> Option<Vec<u64>> {
+    let e = exts.iter().find(|e| e.ty == EXT_GIVEN_SEQS)?;
+    if e.value.len() % 8 != 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    out.try_reserve(e.value.len() / 8).ok()?;
+    for c in e.value.as_chunks::<8>().0 {
+        out.push(u64::from_le_bytes(*c));
+    }
+    Some(out)
+}
+
+/// The value of an [`EXT_GIVEN_SEQS`] extension of `seqs`.
+pub fn given_seqs_value(seqs: &[u64]) -> Vec<u8> {
+    seqs.iter().flat_map(|s| s.to_le_bytes()).collect()
 }
 
 /// `(pool, region)` pairs carried by [`EXT_ALLOC_HELD`], if present and well-formed.

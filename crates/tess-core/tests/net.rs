@@ -447,8 +447,7 @@ mod svc {
     use tess_core::svc::{FsRole, SECTOR, ServeOp};
     use tess_core::tok::TokClient;
     use tess_proto::ctl::{ServeNsds, ServedNsd};
-    use tess_proto::msg::TokRelinquish;
-    use tess_proto::types::{Mode, Range64, TessErr, TokenKey};
+    use tess_proto::types::{Mode, TessErr, TokenKey};
     use tess_proto::wire::{Bytes, Wire};
 
     const FS: [u8; 16] = [0xf5; 16];
@@ -651,10 +650,10 @@ mod svc {
             );
         }
         assert_eq!(c.net.nodes[0].ts_held_by(&FS, 2).len() as u64, n);
-        let keys = (0..n)
-            .map(|ino| (TokenKey::InodeRec { unit: ino }, Mode::Nl, Range64::FULL))
+        let given = (0..n)
+            .map(|ino| (TokenKey::InodeRec { unit: ino }, u64::MAX))
             .collect();
-        c.net.nodes[1].tok_relinquish(1, FS, TokRelinquish { keys });
+        c.net.nodes[1].tok_relinquish(1, FS, given);
         assert!(c.settle(1).is_empty());
         assert!(c.net.nodes[0].ts_held_by(&FS, 2).is_empty());
     }

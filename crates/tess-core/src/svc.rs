@@ -32,7 +32,7 @@ use crate::net::{
     Action, ConnId, ConnRxCipher, ConnTxCipher, DirectDecision, Event, Node, Request, RxBulkKind,
     RxBulkState, RxDirect,
 };
-use crate::tok::{Acquire, Step, TokServer, TokShard, shard_of_key};
+use crate::tok::{Acquire, Step, TokServer, TokShard, relinquish_of, shard_of_key};
 
 /// NSD requests address 512-byte sectors.
 pub const SECTOR: u64 = 512;
@@ -1637,9 +1637,10 @@ impl Services {
                 catalog::ext_part_mask(&exts),
                 catalog::ext_dirty_budget(&exts).unwrap_or(0),
                 catalog::ext_dirop_req(&exts).unwrap_or((0, 0, 0, 0)),
+                catalog::ext_given_seqs(&exts),
             ))
         });
-        let Ok((body, fs_id, repliers, part_mask, dirty_want, dirop_req)) = decoded else {
+        let Ok((body, fs_id, repliers, part_mask, dirty_want, dirop_req, given)) = decoded else {
             self.reply_err(&r, TessErr::Proto);
             return;
         };
@@ -1808,13 +1809,18 @@ impl Services {
                     self.reply_err(&r, TessErr::StaleEpoch);
                     return;
                 }
-                let keys: Vec<(TokenKey, Mode, Range64)> = x
-                    .keys
-                    .into_iter()
-                    .filter(|(k, _, _)| mask.contains_key(k))
-                    .collect();
+                let mut keys = Vec::new();
+                let mut seqs = Vec::new();
+                for (i, k) in x.keys.into_iter().enumerate() {
+                    if mask.contains_key(&k.0) {
+                        keys.push(k);
+                        seqs.extend(given.as_ref().and_then(|g| g.get(i)));
+                    }
+                }
                 if !keys.is_empty() {
-                    self.ts.relinquish(fs, r.from, &TokRelinquish { keys });
+                    let seqs = (seqs.len() == keys.len()).then_some(seqs.as_slice());
+                    self.ts
+                        .relinquish(fs, r.from, &TokRelinquish { keys }, seqs);
                 }
                 self.reply(r.from, r.xid, &Body::TokRelinquishReply(Empty {}), &[]);
             }
@@ -2435,31 +2441,34 @@ impl Services {
         self.withdrawn.remove(fs_id);
     }
 
-    /// Give up tokens of `fs_id` (encoded `TokRelinquish`), fire and forget.
-    /// With `server == 0`, routes each key to its current token shard (§9.7).
-    pub fn tok_relinquish(&mut self, server: NodeId, fs_id: [u8; 16], r: TokRelinquish) {
-        let mut by_dst: BTreeMap<NodeId, Vec<(TokenKey, Mode, Range64)>> = BTreeMap::new();
+    /// Give tokens of `fs_id` back whole, each key with the grant given back
+    /// (`TokRelinquish`), fire and forget. With `server == 0`, routes each
+    /// key to its current token shard (§9.7).
+    pub fn tok_relinquish(&mut self, server: NodeId, fs_id: [u8; 16], given: Vec<(TokenKey, u64)>) {
+        let mut by_dst: BTreeMap<NodeId, Vec<(TokenKey, u64)>> = BTreeMap::new();
         if server != 0 {
-            by_dst.insert(server, r.keys);
+            by_dst.insert(server, given);
         } else {
-            for (k, m, range) in r.keys {
+            for (k, seq) in given {
                 let dst = self.resolve_key_server(0, &fs_id, &k);
                 if dst != 0 {
-                    by_dst.entry(dst).or_default().push((k, m, range));
+                    by_dst.entry(dst).or_default().push((k, seq));
                 }
             }
         }
-        for (dst, mut keys) in by_dst {
-            while !keys.is_empty() {
-                let rest = keys.split_off(keys.len().min(tess_proto::msg::MAX_RELINQUISH));
-                let _ = self.call(
+        for (dst, mut given) in by_dst {
+            while !given.is_empty() {
+                let rest = given.split_off(given.len().min(tess_proto::msg::MAX_RELINQUISH));
+                let (r, seqs) = relinquish_of(given);
+                let _ = self.call_exts(
                     dst,
-                    &Body::TokRelinquish(TokRelinquish { keys }),
+                    &Body::TokRelinquish(r),
                     Some(&fs_id),
+                    &[(catalog::EXT_GIVEN_SEQS, &catalog::given_seqs_value(&seqs))],
                     &[],
                     Pending::Ignore,
                 );
-                keys = rest;
+                given = rest;
             }
         }
     }
@@ -2469,11 +2478,8 @@ impl Services {
         self.acquires.remove(&cookie);
         // Extras nobody will install: the server counts them held.
         if let Some((server, fs_id, ex)) = self.extras_done.remove(&cookie) {
-            let keys = ex
-                .into_iter()
-                .map(|(k, _, _)| (k, Mode::Nl, Range64::FULL))
-                .collect();
-            self.tok_relinquish(server, fs_id, TokRelinquish { keys });
+            let given = ex.into_iter().map(|(k, _, seq)| (k, seq)).collect();
+            self.tok_relinquish(server, fs_id, given);
         }
         let xids: Vec<u64> = self
             .calls
@@ -2832,7 +2838,8 @@ pub fn handle_tok_shard_fast(
             if !shard.is_served(&fs) {
                 return (TessErr::StaleEpoch, err_body());
             }
-            shard.relinquish(fs, from, &x);
+            let given = catalog::ext_given_seqs(&exts);
+            shard.relinquish(fs, from, &x, given.as_deref());
             match Body::TokRelinquishReply(Empty {}).encode() {
                 Ok(b) => (TessErr::Ok, b),
                 Err(_) => (TessErr::Proto, err_body()),

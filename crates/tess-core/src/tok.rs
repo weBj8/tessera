@@ -810,7 +810,9 @@ impl TokShard {
         }
     }
 
-    /// Handle a single-key relinquish on this shard.
+    /// Handle a single-key relinquish on this shard: `from` gives back its
+    /// grant `seq` (`None`: a build that does not name it). A later grant,
+    /// of another request of `from`, stays (§9.3).
     pub fn relinquish_key(
         &mut self,
         fs: [u8; 16],
@@ -818,11 +820,15 @@ impl TokShard {
         k: &TokenKey,
         m: Mode,
         range: Range64,
+        seq: Option<u64>,
     ) {
         let Some(keys) = self.fss.get_mut(&fs) else {
             return;
         };
         if let Some(st) = keys.get_mut(k) {
+            if seq.is_some_and(|s| st.holders.iter().any(|h| h.node == from && h.seq > s)) {
+                return;
+            }
             if k.is_range() {
                 let mut segs = st.segs_of(from);
                 let seq = st
@@ -846,9 +852,17 @@ impl TokShard {
         }
     }
 
-    pub fn relinquish(&mut self, fs: [u8; 16], from: NodeId, r: &TokRelinquish) {
-        for (k, m, range) in &r.keys {
-            self.relinquish_key(fs, from, k, *m, *range);
+    /// `seqs`: the grants given back, one per key (`EXT_GIVEN_SEQS`).
+    pub fn relinquish(
+        &mut self,
+        fs: [u8; 16],
+        from: NodeId,
+        r: &TokRelinquish,
+        seqs: Option<&[u64]>,
+    ) {
+        for (i, (k, m, range)) in r.keys.iter().enumerate() {
+            let seq = seqs.and_then(|s| s.get(i)).copied();
+            self.relinquish_key(fs, from, k, *m, *range, seq);
         }
     }
 
@@ -1193,12 +1207,20 @@ impl TokServer {
         }
     }
 
-    /// Handle `TokRelinquish`: `from` gives up the listed tokens.
-    pub fn relinquish(&mut self, fs: [u8; 16], from: NodeId, r: &TokRelinquish) {
-        for (k, m, range) in &r.keys {
+    /// Handle `TokRelinquish`: `from` gives up the listed tokens, `seqs`
+    /// their grants, one per key (`EXT_GIVEN_SEQS`).
+    pub fn relinquish(
+        &mut self,
+        fs: [u8; 16],
+        from: NodeId,
+        r: &TokRelinquish,
+        seqs: Option<&[u64]>,
+    ) {
+        for (i, (k, m, range)) in r.keys.iter().enumerate() {
             let sid = shard_of_key(k);
             if let Some(shard) = self.shard_mut(sid) {
-                shard.relinquish_key(fs, from, k, *m, *range);
+                let seq = seqs.and_then(|s| s.get(i)).copied();
+                shard.relinquish_key(fs, from, k, *m, *range, seq);
             }
         }
     }
@@ -2114,13 +2136,15 @@ impl LocalTokBucket {
         })
     }
 
-    pub fn shed(&mut self, key: &TokenKey, idle: bool) -> bool {
+    /// Give `key` back unasked, if it can go: the grant given back, for the
+    /// relinquish to name.
+    pub fn shed(&mut self, key: &TokenKey, idle: bool) -> Option<u64> {
         self.shed_any(key, idle, false)
     }
 
-    pub fn shed_any(&mut self, key: &TokenKey, idle: bool, allow_range: bool) -> bool {
+    pub fn shed_any(&mut self, key: &TokenKey, idle: bool, allow_range: bool) -> Option<u64> {
         if !self.can_shed_any(key, idle, allow_range) {
-            return false;
+            return None;
         }
         let seq = match self.toks.remove(key) {
             Some(h) => {
@@ -2134,7 +2158,7 @@ impl LocalTokBucket {
         self.fresh.remove(key);
         self.evicted_set.remove(key);
         self.give_up(*key, seq);
-        true
+        Some(seq)
     }
 
     /// Record a held key of a VFS-evicted inode as a preferred reclaim candidate (§9.5).
@@ -2349,10 +2373,10 @@ impl LocalTokBucket {
         }
     }
 
-    fn take_all_into(&mut self, out: &mut Vec<(TokenKey, Mode, Range64)>) {
+    fn take_all_into(&mut self, out: &mut Vec<(TokenKey, u64)>) {
         self.cached_count = 0;
-        for k in core::mem::take(&mut self.toks).into_keys() {
-            out.push((k, Mode::Nl, Range64::FULL));
+        for (k, h) in core::mem::take(&mut self.toks) {
+            out.push((k, h.seq));
         }
         self.fresh.clear();
         self.evicted.clear();
@@ -2849,13 +2873,13 @@ impl TokClient {
             .is_some_and(|b| b.can_shed_any(key, idle, allow_range))
     }
 
-    pub fn shed(&mut self, key: &TokenKey, idle: bool) -> bool {
-        self.bucket_mut(key).is_some_and(|b| b.shed(key, idle))
+    pub fn shed(&mut self, key: &TokenKey, idle: bool) -> Option<u64> {
+        self.bucket_mut(key).and_then(|b| b.shed(key, idle))
     }
 
-    pub fn shed_any(&mut self, key: &TokenKey, idle: bool, allow_range: bool) -> bool {
+    pub fn shed_any(&mut self, key: &TokenKey, idle: bool, allow_range: bool) -> Option<u64> {
         self.bucket_mut(key)
-            .is_some_and(|b| b.shed_any(key, idle, allow_range))
+            .and_then(|b| b.shed_any(key, idle, allow_range))
     }
 
     /// Record a VFS-evicted user inode's held keys as preferred reclaim candidates (§9.5).
@@ -2948,13 +2972,26 @@ impl TokClient {
         }
     }
 
-    pub fn take_all(&mut self) -> TokRelinquish {
+    /// Give every token back: the keys, each with the grant given back.
+    pub fn take_all(&mut self) -> Vec<(TokenKey, u64)> {
         let mut keys = Vec::new();
         for b in self.buckets.iter_mut().flatten() {
             b.take_all_into(&mut keys);
         }
-        TokRelinquish { keys }
+        keys
     }
+}
+
+/// The `TokRelinquish` of tokens given back whole, and the grants it names
+/// (`EXT_GIVEN_SEQS`).
+pub fn relinquish_of(given: Vec<(TokenKey, u64)>) -> (TokRelinquish, Vec<u64>) {
+    let mut keys = Vec::with_capacity(given.len());
+    let mut seqs = Vec::with_capacity(given.len());
+    for (k, seq) in given {
+        keys.push((k, Mode::Nl, Range64::FULL));
+        seqs.push(seq);
+    }
+    (TokRelinquish { keys }, seqs)
 }
 
 // ---- requester-driven acquire (§9.3) ---------------------------------
@@ -4415,7 +4452,8 @@ mod tests {
         assert!(c.usable(&META, Mode::Ro));
         assert!(!c.usable(&META, Mode::Xw));
         let mut ts = TokServer::new();
-        ts.relinquish(FS, 1, &c.take_all());
+        let (r, seqs) = relinquish_of(c.take_all());
+        ts.relinquish(FS, 1, &r, Some(&seqs));
         assert_eq!(c.mode(&META), Mode::Nl);
     }
 
@@ -4431,7 +4469,8 @@ mod tests {
             .map(|c: &TokClient| c.seq(&META))
             .unwrap_or(0);
         let mut c1 = clients.remove(&1).unwrap_or_default();
-        ts.relinquish(FS, 1, &c1.take_all());
+        let (r, seqs) = relinquish_of(c1.take_all());
+        ts.relinquish(FS, 1, &r, Some(&seqs));
         assert!(ts.holders(&FS, &META).is_empty());
         acquire(&mut ts, &mut clients, 2, Mode::Xw);
         let second = clients
@@ -4820,7 +4859,7 @@ mod tests {
         assert_eq!(c.cached(), 1);
         check(&c);
 
-        assert!(c.shed(&k2, true));
+        assert!(c.shed(&k2, true).is_some());
         assert_eq!(c.cached(), 0);
         check(&c);
 
@@ -4869,7 +4908,7 @@ mod tests {
                 let picks = c.pick_reclaim(want, usize::MAX, true, 4);
                 for (k, from_evicted) in picks.keys {
                     assert!(is_reclaimable_key(&k, 4));
-                    assert!(c.shed_any(&k, true, from_evicted));
+                    assert!(c.shed_any(&k, true, from_evicted).is_some());
                 }
             }
         }
@@ -4932,7 +4971,7 @@ mod tests {
                 assert!(p.keys.len() <= RECLAIM_BATCH);
                 scanned += p.scanned;
                 for (k, ev) in p.keys {
-                    assert!(c.shed_any(&k, true, ev));
+                    assert!(c.shed_any(&k, true, ev).is_some());
                     left -= 1;
                 }
                 if p.turned {
@@ -4978,7 +5017,7 @@ mod tests {
         let mut left: alloc::collections::BTreeSet<_> = keys;
         let around: Vec<_> = left.range(..=at).rev().take(3).copied().collect();
         for k in around {
-            assert!(b.shed(&k, true));
+            assert!(b.shed(&k, true).is_some());
             left.remove(&k);
         }
         for i in 2000..2010 {
@@ -5030,7 +5069,7 @@ mod tests {
             let went = p
                 .keys
                 .iter()
-                .filter(|(k, ev)| c.shed_any(k, true, *ev))
+                .filter(|(k, ev)| c.shed_any(k, true, *ev).is_some())
                 .count();
             passes += 1;
             scanned += p.scanned;
@@ -5075,7 +5114,7 @@ mod tests {
             let n = p
                 .keys
                 .iter()
-                .filter(|(k, _)| c.shed_any(k, true, true))
+                .filter(|(k, _)| c.shed_any(k, true, true).is_some())
                 .count();
             went += n;
             let pass = ReclaimPass {
