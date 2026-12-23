@@ -859,11 +859,41 @@ fn step_admin_op(
                             Ok(())
                         })?;
                     }
-                    JobState::Failed => {
-                        fail_admin_op(client, op.id, format!("repair job failed: {}", j.error));
-                    }
-                    JobState::Cancelled => {
-                        fail_admin_op(client, op.id, "repair job cancelled".to_string());
+                    JobState::Failed | JobState::Cancelled => {
+                        let reason = if j.state == JobState::Failed {
+                            format!("repair job failed: {}", j.error)
+                        } else {
+                            "repair job cancelled".to_string()
+                        };
+                        let _ = client.update(|c| {
+                            let level = c.cluster.level;
+                            let srv_down =
+                                c.nsds
+                                    .iter()
+                                    .find(|d| d.name == op.target)
+                                    .is_some_and(|d| {
+                                        c.nodes.iter().any(|n| n.name == d.server && n.down)
+                                    });
+                            if let Some(d) = c.nsds.iter_mut().find(|d| d.name == op.target)
+                                && d.state == NsdState::Recovering
+                            {
+                                d.state = NsdState::Down;
+                                if level >= crate::config::VIEW_EPOCH_LEVEL {
+                                    d.down_reason = if srv_down {
+                                        NsdDownReason::NodeFail
+                                    } else {
+                                        NsdDownReason::IoError
+                                    };
+                                }
+                            }
+                            if let Some(o) = c.ops.iter_mut().find(|o| o.id == op.id)
+                                && !o.stage.is_terminal()
+                            {
+                                o.stage = AdminOpStage::Failed;
+                                o.error = reason.clone();
+                            }
+                            Ok(())
+                        });
                     }
                 }
             } else {

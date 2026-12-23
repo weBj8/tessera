@@ -865,6 +865,8 @@ void tess_expel(void)
 	mutex_lock(&tm.lock);
 	tess_node_expel(tm.node);
 	mutex_unlock(&tm.lock);
+	/* Any journal replay this node was running stops writing at once (§15.2). */
+	tess_recoveries_recheck();
 	mutex_lock(&tm.mounts_lock);
 	/* Every mount first: I/O retrying under one mount's lock sees it
 	 * and gives up, so the locks below come free. */
@@ -1237,10 +1239,23 @@ static int __init tessera_init(void)
 		err = -ENOMEM;
 		goto free_wq;
 	}
+	/* Mount background I/O (commits, ioends, periodic sync, alloc): sleeps
+	 * on RPC replies, so kept off tm.wq and above copy_wq in the DAG. */
+	tm.io_wq = alloc_workqueue("tessera_io", WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
+	if (!tm.io_wq) {
+		destroy_workqueue(tm.wb_wq);
+		destroy_workqueue(tm.dio_wq);
+		destroy_workqueue(tm.ra_wq);
+		destroy_workqueue(tm.dir_wq);
+		svc_wqs_destroy();
+		err = -ENOMEM;
+		goto free_wq;
+	}
 	/* The copies of one write after the first, written at once (§12):
 	 * waited for by writeback and by the mount lock's holder. */
 	tm.copy_wq = alloc_workqueue("tessera_copy", WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
 	if (!tm.copy_wq) {
+		destroy_workqueue(tm.io_wq);
 		destroy_workqueue(tm.wb_wq);
 		destroy_workqueue(tm.dio_wq);
 		destroy_workqueue(tm.ra_wq);
@@ -1253,6 +1268,7 @@ static int __init tessera_init(void)
 	tm.job_wq = alloc_workqueue("tessera_job", WQ_UNBOUND, 0);
 	if (!tm.job_wq) {
 		destroy_workqueue(tm.copy_wq);
+		destroy_workqueue(tm.io_wq);
 		destroy_workqueue(tm.wb_wq);
 		destroy_workqueue(tm.dio_wq);
 		destroy_workqueue(tm.ra_wq);
@@ -1265,6 +1281,7 @@ static int __init tessera_init(void)
 	if (err) {
 		destroy_workqueue(tm.job_wq);
 		destroy_workqueue(tm.copy_wq);
+		destroy_workqueue(tm.io_wq);
 		destroy_workqueue(tm.wb_wq);
 		destroy_workqueue(tm.dio_wq);
 		destroy_workqueue(tm.ra_wq);
@@ -1289,6 +1306,7 @@ genl_exit:
 	tess_genl_exit();
 	destroy_workqueue(tm.job_wq);
 	destroy_workqueue(tm.copy_wq);
+	destroy_workqueue(tm.io_wq);
 	destroy_workqueue(tm.wb_wq);
 	destroy_workqueue(tm.dio_wq);
 	destroy_workqueue(tm.ra_wq);
@@ -1341,8 +1359,9 @@ static void __exit tessera_exit(void)
 	destroy_workqueue(tm.dio_wq);
 	destroy_workqueue(tm.ra_wq);
 	destroy_workqueue(tm.job_wq);
-	destroy_workqueue(tm.copy_wq);
 	destroy_workqueue(tm.wb_wq);
+	destroy_workqueue(tm.io_wq);
+	destroy_workqueue(tm.copy_wq);
 	tess_served_close();
 	/* Connection release works drain queued Goodbyes, then free sockets. */
 	drain_workqueue(tm.wq);

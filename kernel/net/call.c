@@ -1046,10 +1046,15 @@ static void tess_serve_work(struct work_struct *w)
 	} else {
 		mutex_lock(&tm.lock);
 		member = tess_node_is_member(tm.node, r->from);
+		epoch = tess_node_epoch(tm.node);
 		mutex_unlock(&tm.lock);
 	}
 	if (!member) {
 		err = -EACCES;
+		goto reply;
+	}
+	if (r->req_epoch && r->req_epoch < epoch) {
+		err = -EAGAIN;
 		goto reply;
 	}
 	if (r->op == TESS_SERVE_SETTLE) {
@@ -1077,13 +1082,25 @@ static void tess_serve_work(struct work_struct *w)
 			crc = tess_crc_castagnoli(buf, buf_len);
 		break;
 	case TESS_SERVE_WRITE:
+		/* Disk lease stops writes once this server leaves the view
+		 * or sees a newer epoch (§13.5, §14.4). */
+		if (!tess_local_io_enter()) {
+			err = -EAGAIN;
+			break;
+		}
 		err = tess_bdev_rw(bdev, r->off, r->data, r->len, true);
+		tess_local_io_exit();
 		/* The reply reports the sectors written. */
 		buf = r->data;
 		buf_len = r->len;
 		break;
 	case TESS_SERVE_FLUSH:
+		if (!tess_local_io_enter()) {
+			err = -EAGAIN;
+			break;
+		}
 		err = blkdev_issue_flush(bdev);
+		tess_local_io_exit();
 		break;
 	case TESS_SERVE_INFO:
 		if (r->req_epoch > (u64)atomic64_read(&tm.fenced_epoch)) {
@@ -1724,6 +1741,8 @@ static void tess_recover_work(struct work_struct *w)
 			return;
 		}
 		err = recover_once(r->fs_id, r->node);
+		if (!recover_wanted(r->fs_id, r->node))
+			continue;
 		if (!err || READ_ONCE(tm.stopping))
 			break;
 		++tries;

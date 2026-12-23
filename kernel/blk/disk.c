@@ -117,10 +117,10 @@ void tess_unlock(struct tess_sb *s)
 	 * commit it under the lock. */
 	if (s->fs && !READ_ONCE(s->committing) && READ_ONCE(s->mounted) &&
 	    tess_fs_commit_due(s->fs))
-		queue_work(tm.wq, &s->commit_work);
+		queue_work(tm.io_wq, &s->commit_work);
 	if (s->fs && !READ_ONCE(s->alloc_running) && READ_ONCE(s->mounted) &&
 	    tess_fs_alloc_urgent(s->fs))
-		mod_delayed_work(tm.wq, &s->alloc_work, 0);
+		mod_delayed_work(tm.io_wq, &s->alloc_work, 0);
 	WRITE_ONCE(s->lock_pid, 0);
 	memalloc_nofs_restore(s->nofs);
 	up_write(&s->meta_rwsem);
@@ -143,10 +143,10 @@ void tess_rd_unlock(struct tess_sb *s, unsigned int nofs)
 {
 	if (s->fs && !READ_ONCE(s->committing) && READ_ONCE(s->mounted) &&
 	    tess_fs_commit_due(s->fs))
-		queue_work(tm.wq, &s->commit_work);
+		queue_work(tm.io_wq, &s->commit_work);
 	if (s->fs && !READ_ONCE(s->alloc_running) && READ_ONCE(s->mounted) &&
 	    tess_fs_alloc_urgent(s->fs))
-		mod_delayed_work(tm.wq, &s->alloc_work, 0);
+		mod_delayed_work(tm.io_wq, &s->alloc_work, 0);
 	memalloc_nofs_restore(nofs);
 	up_read(&s->meta_rwsem);
 	if (s->percpu_locks_init)
@@ -682,7 +682,7 @@ static void disk_written(struct tess_disk *d, size_t len, enum tess_wcls cls)
 	if (atomic64_add_return(len, &d->ahead) >= TESS_FLUSH_AHEAD &&
 	    !test_and_set_bit(0, &d->flushing)) {
 		atomic64_set(&d->ahead, 0);
-		queue_work(tm.wq, &d->flush_work);
+		queue_work(tm.copy_wq, &d->flush_work);
 	}
 }
 

@@ -771,6 +771,33 @@ mod svc {
         );
     }
 
+    /// Expelling the FSM while it is replaying a failed node's journal
+    /// immediately makes `recover_wanted` false so the replay stops writing (§15.2).
+    #[test]
+    fn expel_stops_active_recovery() {
+        let mut c = Cluster::new();
+        // Node 3 acquires a token so failing node 3 triggers recovery on FSM node 1.
+        c.net.nodes[2].tok_acquire(1, 0, FS, KEY, Mode::Xw);
+        let _ = c.settle(2);
+        // Drop node 3 from view epoch 2 (2 members: nodes 1 and 2).
+        let now = c.net.now;
+        for i in 0..2 {
+            let mut v = view(3, 2, i as u32 + 1);
+            v.members.retain(|m| m.node != 3);
+            c.net.nodes[i].set_membership(v, now).unwrap();
+            c.net.nodes[i].update_roles(&[fs_role(1, &[])], &[3]);
+        }
+        let _ = c.settle(0);
+        assert!(
+            c.recover.contains(&(0, 3)),
+            "expected Out::Recover for node 3 on node 1, got {:?}",
+            c.recover
+        );
+        assert!(c.net.nodes[0].recover_wanted(FS, 3));
+        c.net.nodes[0].expel();
+        assert!(!c.net.nodes[0].recover_wanted(FS, 3));
+    }
+
     #[test]
     fn nsd_read_write_remote_and_local() {
         let mut c = Cluster::new();

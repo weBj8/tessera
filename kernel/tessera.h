@@ -137,6 +137,9 @@ struct tess_module {
 	struct workqueue_struct *ra_wq;		/* prefetch reads (§11.5) */
 	struct workqueue_struct *dio_wq;	/* async O_DIRECT completion (§11.6) */
 	struct workqueue_struct *wb_wq;		/* parallel writeback */
+	/* Mount background I/O (commits, ioends, periodic sync, alloc reports):
+	 * sleeps on RPC replies, so never on tm.wq. */
+	struct workqueue_struct *io_wq;
 	struct workqueue_struct *copy_wq;	/* a write's other copies */
 	struct workqueue_struct *job_wq;	/* files a job moves at once */
 	struct rw_semaphore served_sem;	/* served, n_served */

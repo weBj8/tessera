@@ -1105,7 +1105,7 @@ static void wb_group_finish(struct tess_wb_group *g, struct inode *inode)
 	spin_lock(&s->ioend_lock);
 	list_add_tail(&g->ioend, &s->ioends);
 	spin_unlock(&s->ioend_lock);
-	queue_work(tm.wq, &s->ioend_work);
+	queue_work(tm.io_wq, &s->ioend_work);
 }
 
 void tess_ioend_work(struct work_struct *w)

@@ -1597,7 +1597,7 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 			switch (act.step) {
 			case TESS_REV_DRAIN_MISSED:
 				tess_revoke_at(q, "draining missed-copy marks");
-				queue_work(tm.wq, &s->commit_work);
+				queue_work(tm.io_wq, &s->commit_work);
 				flush_work(&s->commit_work);
 				break;
 			case TESS_REV_BEGIN:

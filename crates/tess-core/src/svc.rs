@@ -3039,6 +3039,11 @@ impl Services {
         // Never a member since the module was loaded: it had no tokens, and
         // will not come back as another incarnation than the first.
         self.expelled = self.node.epoch() > 0;
+        for wanted in self.replaying.values_mut() {
+            *wanted = false;
+        }
+        self.recover_wait.clear();
+        self.recovering_fsm.clear();
         self.forget_asked();
         self.withdraws_done();
     }

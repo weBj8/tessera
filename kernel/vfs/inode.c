@@ -502,15 +502,26 @@ static struct dentry *tess_lookup(struct inode *dir, struct dentry *d,
 				set_dentry_gen(d, dgen);
 				return d_splice_alias(NULL, d);
 			}
-			inode = tess_icached(s, found_ino);
-			if (inode) {
-				if (inode->i_nlink > 0 &&
-				    tess_statcache_attr_valid(inode)) {
-					set_dentry_gen(d, dgen);
-					return d_splice_alias(inode, d);
+			{
+				struct tess_ino_walk w = { .ino = found_ino };
+				struct inode *cand = tess_icached_rcu_next(s, &w);
+				struct inode *dup = cand ?
+					tess_icached_rcu_next(s, &w) : NULL;
+
+				if (dup) {
+					/* Multiple generations cached: let core
+					 * lookup select the live one. */
+					iput(dup);
+					iput(cand);
+				} else if (cand) {
+					if (cand->i_nlink > 0 &&
+					    !READ_ONCE(TESS_I(cand)->dead) &&
+					    tess_statcache_attr_valid(cand)) {
+						set_dentry_gen(d, dgen);
+						return d_splice_alias(cand, d);
+					}
+					iput(cand);
 				}
-				iput(inode);
-				inode = NULL;
 			}
 		}
 	}
@@ -1067,13 +1078,71 @@ int tess_atomic_open(struct inode *dir, struct dentry *d, struct file *file,
 			d = res;
 	}
 	if (d_really_is_negative(d)) {
-		err = tess_new(file_mnt_idmap(file), dir, d,
-			       (mode & ~S_IFMT) | S_IFREG, 0);
+		int tries;
+
+		for (tries = 0; tries < 8; tries++) {
+			struct tess_attr a;
+			struct inode *inode;
+			struct tess_op *op;
+			unsigned long gen;
+			unsigned int nofs;
+
+			err = tess_new(file_mnt_idmap(file), dir, d,
+				       (mode & ~S_IFMT) | S_IFREG, 0);
+			if (!err) {
+				file->f_mode |= FMODE_CREATED;
+				break;
+			}
+			if (err != -EEXIST || (flags & O_EXCL)) {
+				dput(res);
+				return err;
+			}
+			/* Another node created the name between lookup and
+			 * create without O_EXCL: look it up and open it, or
+			 * retry if it was unlinked again meanwhile. */
+			op = tess_op_new(dir->i_ino);
+			if (!op) {
+				dput(res);
+				return -ENOMEM;
+			}
+			err = tess_meta_begin_concurrent(s, TESS_MODE_RO,
+							 &nofs);
+			if (!err) {
+				gen = tess_dentry_gen(dir);
+				err = TESS_RUN_C(s, op, nofs,
+						 tess_fs_lookup_c(s->fs, op,
+								  dir->i_ino,
+								  d->d_name.name,
+								  d->d_name.len,
+								  &a),
+						 tess_fs_lookup(s->fs,
+								dir->i_ino,
+								d->d_name.name,
+								d->d_name.len,
+								&a));
+				tess_meta_end_concurrent(s, nofs);
+			}
+			tess_op_free(op);
+			if (err == -ENOENT)
+				continue;
+			if (err) {
+				dput(res);
+				return err;
+			}
+			inode = tess_iget(dir->i_sb, &a);
+			if (IS_ERR(inode)) {
+				dput(res);
+				return PTR_ERR(inode);
+			}
+			set_dentry_gen(d, gen);
+			d_instantiate(d, inode);
+			err = 0;
+			break;
+		}
 		if (err) {
 			dput(res);
 			return err;
 		}
-		file->f_mode |= FMODE_CREATED;
 	} else if (flags & O_EXCL) {
 		dput(res);
 		return -EEXIST;
@@ -1951,6 +2020,7 @@ static bool drop_freed(struct inode *inode)
 	}
 	WRITE_ONCE(ti->dead, true);
 	spin_unlock(&ti->open_lock);
+	tess_statcache_invalidate(inode);
 	truncate_inode_pages(inode->i_mapping, 0);
 	tess_dirty_release_inode(inode, 0, true);
 	return true;

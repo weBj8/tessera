@@ -230,7 +230,7 @@ static void tess_sync_work(struct work_struct *w)
 	if (err && !READ_ONCE(s->expelled) && !tess_fs_failed(s->fs))
 		pr_err_ratelimited("tessera: periodic sync failed: %d\n", err);
 	if (READ_ONCE(s->mounted))
-		queue_delayed_work(tm.wq, &s->sync_work, TESS_SYNC_INTERVAL);
+		queue_delayed_work(tm.io_wq, &s->sync_work, TESS_SYNC_INTERVAL);
 }
 
 /* Buffers of an allocation report and of the manager's summary. */
@@ -347,7 +347,7 @@ static void tess_alloc_work(struct work_struct *w)
 
 	tess_alloc_sync(s, true);
 	if (READ_ONCE(s->mounted))
-		mod_delayed_work(tm.wq, &s->alloc_work, TESS_SYNC_INTERVAL);
+		mod_delayed_work(tm.io_wq, &s->alloc_work, TESS_SYNC_INTERVAL);
 }
 
 static int tess_sync_fs(struct super_block *sb, int wait)
@@ -1036,8 +1036,8 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	/* Members opened from now on are checked against the file system
 	 * only (the core has verified the labels). */
 	WRITE_ONCE(s->mounted_once, true);
-	queue_delayed_work(tm.wq, &s->sync_work, TESS_SYNC_INTERVAL);
-	queue_delayed_work(tm.wq, &s->alloc_work, 0);
+	queue_delayed_work(tm.io_wq, &s->sync_work, TESS_SYNC_INTERVAL);
+	queue_delayed_work(tm.io_wq, &s->alloc_work, 0);
 	tess_reclaim_orphans(s);
 	tess_finish_shifts(s);
 	pr_info("tessera: mounted %s, block size %llu, %u disks\n", fc->source,

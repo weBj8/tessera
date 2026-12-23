@@ -433,9 +433,22 @@ static void conn_dispatch_fast(struct tess_conn *c, struct tess_fast_frame *f)
 		{
 			struct tess_net_view *v = rcu_dereference(tm.view);
 
-			if (v && f->mem_epoch >= v->epoch) {
-				v_epoch = v->epoch;
-				epoch_ok = true;
+			/* Fast path requires exact epoch match (a newer epoch
+			 * means this node is view-behind and must not grant
+			 * tokens on the fast path, §15.2) and a current view
+			 * member as sender. */
+			if (v && f->mem_epoch == v->epoch &&
+			    (u64)atomic64_read(&tm.seen_epoch) <= v->epoch) {
+				bool member = f->src == v->local;
+				u32 i;
+
+				for (i = 0; !member && i < v->n_peers; i++)
+					if (v->peers[i].node == f->src)
+						member = true;
+				if (member) {
+					v_epoch = v->epoch;
+					epoch_ok = true;
+				}
 			}
 		}
 		rcu_read_unlock();

@@ -1009,15 +1009,20 @@ static int serve_create(struct tess_sb *s, u32 from,
 		};
 		const struct tess_dirop_tag *dedup =
 			(op->req_node && op->req_seq) ? &tag : NULL;
+		int tries;
 
-		err = tess_ns_create(s, op->dir, name, mode, op->uid, gid,
-				     op->rdev, from, op->now, dedup,
-				     &r->attr, &r->dir);
-	}
-	if (err == -EEXIST && (op->flags & TESS_DIRF_OPEN)) {
-		/* Created meanwhile: open it. */
-		err = serve_lookup(s, op->dir, name, &r->attr);
-		goto out;
+		for (tries = 0; tries < TESS_DIR_TRIES; tries++) {
+			err = tess_ns_create(s, op->dir, name, mode, op->uid,
+					     gid, op->rdev, from, op->now,
+					     dedup, &r->attr, &r->dir);
+			if (err != -EEXIST || !(op->flags & TESS_DIRF_OPEN))
+				break;
+			/* Created meanwhile: open it, or retry if unlinked
+			 * again before the lookup. */
+			err = serve_lookup(s, op->dir, name, &r->attr);
+			if (err != -ENOENT)
+				goto out;
+		}
 	}
 	if (err)
 		goto out;
