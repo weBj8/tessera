@@ -194,6 +194,9 @@ pub struct SetAttr {
     pub flags: Option<u32>,
     /// Record one uncached read in `FILE_HEAT` (§17.4).
     pub bump_heat: bool,
+    /// When non-zero, fail with [`FsError::Stale`] if the inode's generation
+    /// differs (§10.4).
+    pub expected_gen: u32,
 }
 
 /// Owner and type of a new inode.
@@ -2501,9 +2504,20 @@ impl<L: LockBackend> Fs<L> {
         ino: u64,
         out: &mut [u8],
     ) -> Result<Option<usize>, FsError> {
+        self.read_inline_concurrent_gen(op, ino, 0, out)
+    }
+
+    /// [`Fs::read_inline_concurrent`] checking `expected_gen` when non-zero (§10.4).
+    pub fn read_inline_concurrent_gen(
+        &self,
+        op: &mut OpCtx,
+        ino: u64,
+        expected_gen: u32,
+        out: &mut [u8],
+    ) -> Result<Option<usize>, FsError> {
         self.ready()?;
         self.run_concurrent(op, false, false, |c| {
-            let d = c.inode(ino)?;
+            let d = c.inode_gen(ino, expected_gen)?;
             if d.mode & mode::S_IFMT != mode::S_IFREG {
                 return Err(FsError::Inval);
             }
@@ -2532,9 +2546,26 @@ impl<L: LockBackend> Fs<L> {
         ctime: Option<Ts>,
         now: Ts,
     ) -> Result<bool, FsError> {
+        self.write_inline_concurrent_gen(op, ino, 0, off, data, new_size, mtime, ctime, now)
+    }
+
+    /// [`Fs::write_inline_concurrent`] checking `expected_gen` when non-zero (§10.4).
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_inline_concurrent_gen(
+        &self,
+        op: &mut OpCtx,
+        ino: u64,
+        expected_gen: u32,
+        off: u64,
+        data: &[u8],
+        new_size: u64,
+        mtime: Option<Ts>,
+        ctime: Option<Ts>,
+        now: Ts,
+    ) -> Result<bool, FsError> {
         self.ready()?;
         self.run_concurrent(op, false, false, |c| {
-            Self::do_write_inline(c, ino, off, data, new_size, mtime, ctime, now)
+            Self::do_write_inline(c, ino, expected_gen, off, data, new_size, mtime, ctime, now)
         })
     }
 
@@ -2613,8 +2644,20 @@ impl<L: LockBackend> Fs<L> {
 
     /// Concurrent [`Fs::free_inode`] running on `&self` with caller-local `op`.
     pub fn free_inode_concurrent(&self, op: &mut OpCtx, ino: u64) -> Result<(), FsError> {
+        self.free_inode_concurrent_gen(op, ino, 0)
+    }
+
+    /// [`Fs::free_inode_concurrent`] checking `expected_gen` when non-zero (§10.4).
+    pub fn free_inode_concurrent_gen(
+        &self,
+        op: &mut OpCtx,
+        ino: u64,
+        expected_gen: u32,
+    ) -> Result<(), FsError> {
         self.ready()?;
-        let unit = self.run_concurrent(op, true, false, |c| Self::do_free_inode(c, ino))?;
+        let unit = self.run_concurrent(op, true, false, |c| {
+            Self::do_free_inode(c, ino, expected_gen)
+        })?;
         if let Some(k) = unit
             && self.locks.is_enabled()
         {
@@ -2656,12 +2699,26 @@ impl<L: LockBackend> Fs<L> {
         need_bytes: u32,
         how: Create,
     ) -> Result<(Option<(Loc, Alts, u32, bool)>, bool), FsError> {
+        self.map_copies_bytes_concurrent_gen(op, ino, 0, logical, need_bytes, how)
+    }
+
+    /// [`Fs::map_copies_bytes_concurrent`] checking `expected_gen` when non-zero (§10.4).
+    #[allow(clippy::type_complexity)]
+    pub fn map_copies_bytes_concurrent_gen(
+        &self,
+        op: &mut OpCtx,
+        ino: u64,
+        expected_gen: u32,
+        logical: u64,
+        need_bytes: u32,
+        how: Create,
+    ) -> Result<(Option<(Loc, Alts, u32, bool)>, bool), FsError> {
         if !matches!(how, Create::No | Create::Data | Create::Whole) {
             return Err(FsError::Inval);
         }
         self.ready()?;
         let r = self.run_concurrent(op, false, false, |c| {
-            let d = c.inode(ino)?;
+            let d = c.inode_gen(ino, expected_gen)?;
             if d.mode & mode::S_IFMT != mode::S_IFREG {
                 return Err(FsError::Inval);
             }
@@ -2699,10 +2756,24 @@ impl<L: LockBackend> Fs<L> {
         n: u32,
         intents: bool,
     ) -> Result<(Vec<(Loc, Alts, bool)>, Vec<u64>), FsError> {
+        self.map_whole_range_copies_concurrent_gen(op, ino, 0, first, n, intents)
+    }
+
+    /// [`Fs::map_whole_range_copies_concurrent`] checking `expected_gen` when non-zero (§10.4).
+    #[allow(clippy::type_complexity)]
+    pub fn map_whole_range_copies_concurrent_gen(
+        &self,
+        op: &mut OpCtx,
+        ino: u64,
+        expected_gen: u32,
+        first: u64,
+        n: u32,
+        intents: bool,
+    ) -> Result<(Vec<(Loc, Alts, bool)>, Vec<u64>), FsError> {
         self.ready()?;
         let bulk = n >= BULK_MAP_BLOCKS;
         let out = self.run_concurrent(op, false, bulk, |c| {
-            let d = c.inode(ino)?;
+            let d = c.inode_gen(ino, expected_gen)?;
             if d.mode & mode::S_IFMT != mode::S_IFREG {
                 return Err(FsError::Inval);
             }
@@ -2734,8 +2805,21 @@ impl<L: LockBackend> Fs<L> {
         first: u64,
         n: u32,
     ) -> Result<(), FsError> {
+        self.written_range_concurrent_gen(op, ino, 0, first, n)
+    }
+
+    /// [`Fs::written_range_concurrent`] checking `expected_gen` when non-zero (§10.4).
+    pub fn written_range_concurrent_gen(
+        &self,
+        op: &mut OpCtx,
+        ino: u64,
+        expected_gen: u32,
+        first: u64,
+        n: u32,
+    ) -> Result<(), FsError> {
         self.ready()?;
         self.run_concurrent(op, false, false, |c| {
+            c.inode_gen(ino, expected_gen)?;
             for b in first..first.saturating_add(u64::from(n)) {
                 if let Some(m) = c.bmap(ino, b, Create::No)?
                     && m.unwritten
@@ -2754,8 +2838,20 @@ impl<L: LockBackend> Fs<L> {
         ino: u64,
         logical: u64,
     ) -> Result<(), FsError> {
+        self.written_concurrent_gen(op, ino, 0, logical)
+    }
+
+    /// [`Fs::written_concurrent`] checking `expected_gen` when non-zero (§10.4).
+    pub fn written_concurrent_gen(
+        &self,
+        op: &mut OpCtx,
+        ino: u64,
+        expected_gen: u32,
+        logical: u64,
+    ) -> Result<(), FsError> {
         self.ready()?;
         self.run_concurrent(op, false, false, |c| {
+            c.inode_gen(ino, expected_gen)?;
             if let Some(m) = c.bmap(ino, logical, Create::No)?
                 && m.unwritten
             {
@@ -2773,9 +2869,22 @@ impl<L: LockBackend> Fs<L> {
         logical: u64,
         csum: u32,
     ) -> Result<(), FsError> {
+        self.written_csum_concurrent_gen(op, ino, 0, logical, csum)
+    }
+
+    /// [`Fs::written_csum_concurrent`] checking `expected_gen` when non-zero (§10.4).
+    pub fn written_csum_concurrent_gen(
+        &self,
+        op: &mut OpCtx,
+        ino: u64,
+        expected_gen: u32,
+        logical: u64,
+        csum: u32,
+    ) -> Result<(), FsError> {
         self.ready()?;
         let store = self.has_data_csum();
         self.run_concurrent(op, false, false, |c| {
+            c.inode_gen(ino, expected_gen)?;
             if let Some(m) = c.bmap(ino, logical, Create::No)?
                 && m.unwritten
             {
@@ -2800,9 +2909,22 @@ impl<L: LockBackend> Fs<L> {
         first: u64,
         csums: &[u32],
     ) -> Result<(), FsError> {
+        self.written_range_csum_concurrent_gen(op, ino, 0, first, csums)
+    }
+
+    /// [`Fs::written_range_csum_concurrent`] checking `expected_gen` when non-zero (§10.4).
+    pub fn written_range_csum_concurrent_gen(
+        &self,
+        op: &mut OpCtx,
+        ino: u64,
+        expected_gen: u32,
+        first: u64,
+        csums: &[u32],
+    ) -> Result<(), FsError> {
         self.ready()?;
         let store = self.has_data_csum();
         self.run_concurrent(op, false, false, |c| {
+            c.inode_gen(ino, expected_gen)?;
             for (i, &csum) in csums.iter().enumerate() {
                 let b = first.saturating_add(i as u64);
                 if let Some(m) = c.bmap(ino, b, Create::No)?
@@ -3221,9 +3343,19 @@ impl<L: LockBackend> Fs<L> {
 
     /// Read inline bytes of an `INLINE_DATA` regular file (`None`: block-mapped).
     pub fn read_inline(&mut self, ino: u64, out: &mut [u8]) -> Result<Option<usize>, FsError> {
+        self.read_inline_gen(ino, 0, out)
+    }
+
+    /// [`Fs::read_inline`] checking `expected_gen` when non-zero (§10.4).
+    pub fn read_inline_gen(
+        &mut self,
+        ino: u64,
+        expected_gen: u32,
+        out: &mut [u8],
+    ) -> Result<Option<usize>, FsError> {
         self.ready()?;
         self.run(|c| {
-            let d = c.inode(ino)?;
+            let d = c.inode_gen(ino, expected_gen)?;
             if d.mode & mode::S_IFMT != mode::S_IFREG {
                 return Err(FsError::Inval);
             }
@@ -3407,10 +3539,20 @@ impl<L: LockBackend> Fs<L> {
     }
 
     /// Lock-shared `&self` fast path for [`Fs::read_inline`] (§11.2).
-    #[inline(never)]
     pub fn try_read_inline_ro(
         &self,
         ino: u64,
+        out: &mut [u8],
+    ) -> Option<Result<Option<usize>, FsError>> {
+        self.try_read_inline_ro_gen(ino, 0, out)
+    }
+
+    /// [`Fs::try_read_inline_ro`] checking `expected_gen` when non-zero (§10.4).
+    #[inline(never)]
+    pub fn try_read_inline_ro_gen(
+        &self,
+        ino: u64,
+        expected_gen: u32,
         out: &mut [u8],
     ) -> Option<Result<Option<usize>, FsError>> {
         let geo = self.ro_ready()?;
@@ -3420,6 +3562,9 @@ impl<L: LockBackend> Fs<L> {
                 Ok(_) => return Some(Err(FsError::Stale)),
                 Err(_) => return None,
             };
+            if expected_gen != 0 && d.generation != expected_gen {
+                return Some(Err(FsError::Stale));
+            }
             if d.mode & mode::S_IFMT != mode::S_IFREG {
                 return Some(Err(FsError::Inval));
             }
@@ -3437,11 +3582,22 @@ impl<L: LockBackend> Fs<L> {
     }
 
     /// Lock-shared `&self` fast path for read-only block mapping (§11.2).
-    #[inline(never)]
     #[allow(clippy::type_complexity)]
     pub fn try_map_read_ro(
         &self,
         ino: u64,
+        logical: u64,
+    ) -> Option<Result<Option<(Loc, Alts, u32)>, FsError>> {
+        self.try_map_read_ro_gen(ino, 0, logical)
+    }
+
+    /// [`Fs::try_map_read_ro`] checking `expected_gen` when non-zero (§10.4).
+    #[inline(never)]
+    #[allow(clippy::type_complexity)]
+    pub fn try_map_read_ro_gen(
+        &self,
+        ino: u64,
+        expected_gen: u32,
         logical: u64,
     ) -> Option<Result<Option<(Loc, Alts, u32)>, FsError>> {
         let geo = self.ro_ready()?;
@@ -3453,6 +3609,9 @@ impl<L: LockBackend> Fs<L> {
                 Ok(_) => return Some(Err(FsError::Stale)),
                 Err(_) => return None,
             };
+            if expected_gen != 0 && d.generation != expected_gen {
+                return Some(Err(FsError::Stale));
+            }
             if d.mode & mode::S_IFMT != mode::S_IFREG {
                 return Some(Err(FsError::Inval));
             }
@@ -3591,14 +3750,33 @@ impl<L: LockBackend> Fs<L> {
         ctime: Option<Ts>,
         now: Ts,
     ) -> Result<bool, FsError> {
+        self.write_inline_gen(ino, 0, off, data, new_size, mtime, ctime, now)
+    }
+
+    /// [`Fs::write_inline`] checking `expected_gen` when non-zero (§10.4).
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_inline_gen(
+        &mut self,
+        ino: u64,
+        expected_gen: u32,
+        off: u64,
+        data: &[u8],
+        new_size: u64,
+        mtime: Option<Ts>,
+        ctime: Option<Ts>,
+        now: Ts,
+    ) -> Result<bool, FsError> {
         self.ready()?;
-        self.run(|c| Self::do_write_inline(c, ino, off, data, new_size, mtime, ctime, now))
+        self.run(|c| {
+            Self::do_write_inline(c, ino, expected_gen, off, data, new_size, mtime, ctime, now)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
     fn do_write_inline(
         c: &mut Ctx<'_, L>,
         ino: u64,
+        expected_gen: u32,
         off: u64,
         data: &[u8],
         new_size: u64,
@@ -3609,7 +3787,7 @@ impl<L: LockBackend> Fs<L> {
         if !c.has_subblocks {
             return Ok(false);
         }
-        let mut d = c.inode(ino)?;
+        let mut d = c.inode_gen(ino, expected_gen)?;
         if d.mode & mode::S_IFMT != mode::S_IFREG {
             return Err(FsError::Inval);
         }
@@ -5521,8 +5699,13 @@ impl<L: LockBackend> Fs<L> {
 
     /// Release an inode with no links: free its blocks and the inode.
     pub fn free_inode(&mut self, ino: u64) -> Result<(), FsError> {
+        self.free_inode_gen(ino, 0)
+    }
+
+    /// [`Fs::free_inode`] checking `expected_gen` when non-zero (§10.4).
+    pub fn free_inode_gen(&mut self, ino: u64, expected_gen: u32) -> Result<(), FsError> {
         self.ready()?;
-        let unit = self.freeing(|f| f.free_inode_in(ino))?;
+        let unit = self.freeing(|f| f.free_inode_in(ino, expected_gen))?;
         if let Some(k) = unit
             && self.locks.is_enabled()
         {
@@ -5556,13 +5739,17 @@ impl<L: LockBackend> Fs<L> {
 
     /// Free `ino`; returns the key of its record unit if every record of
     /// it is free now.
-    fn free_inode_in(&mut self, ino: u64) -> Result<Option<TokenKey>, FsError> {
-        self.run(|c| Self::do_free_inode(c, ino))
+    fn free_inode_in(&mut self, ino: u64, expected_gen: u32) -> Result<Option<TokenKey>, FsError> {
+        self.run(|c| Self::do_free_inode(c, ino, expected_gen))
     }
 
-    fn do_free_inode(c: &mut Ctx<'_, L>, ino: u64) -> Result<Option<TokenKey>, FsError> {
+    fn do_free_inode(
+        c: &mut Ctx<'_, L>,
+        ino: u64,
+        expected_gen: u32,
+    ) -> Result<Option<TokenKey>, FsError> {
         c.rec_for_change(ino)?;
-        let d = c.inode(ino)?;
+        let d = c.inode_gen(ino, expected_gen)?;
         if d.nlink != 0 {
             return Err(FsError::Inval);
         }
@@ -5745,7 +5932,7 @@ impl<L: LockBackend> Fs<L> {
         heat_period_mins: u32,
         heat_loss_pct: u8,
     ) -> Result<Attr, FsError> {
-        let mut d = c.inode(ino)?;
+        let mut d = c.inode_gen(ino, s.expected_gen)?;
         let mut s = s;
         if s.grow {
             s.size = s.size.map(|x| x.max(d.size));
@@ -6163,12 +6350,24 @@ impl<L: LockBackend> Fs<L> {
         need_bytes: u32,
         how: Create,
     ) -> Result<Option<(Loc, Alts, u32, bool)>, FsError> {
+        self.map_copies_bytes_gen(ino, 0, logical, need_bytes, how)
+    }
+
+    /// [`Fs::map_copies_bytes`] checking `expected_gen` when non-zero (§10.4).
+    pub fn map_copies_bytes_gen(
+        &mut self,
+        ino: u64,
+        expected_gen: u32,
+        logical: u64,
+        need_bytes: u32,
+        how: Create,
+    ) -> Result<Option<(Loc, Alts, u32, bool)>, FsError> {
         if !matches!(how, Create::No | Create::Data | Create::Whole) {
             return Err(FsError::Inval);
         }
         self.ready()?;
         let r = self.run(|c| {
-            let d = c.inode(ino)?;
+            let d = c.inode_gen(ino, expected_gen)?;
             if d.mode & mode::S_IFMT != mode::S_IFREG {
                 return Err(FsError::Inval);
             }
@@ -6474,7 +6673,18 @@ impl<L: LockBackend> Fs<L> {
         first: u64,
         n: u32,
     ) -> Result<Vec<(Loc, Alts, bool)>, FsError> {
-        self.map_whole_range_as(ino, first, n, true)
+        self.map_whole_range_as(ino, 0, first, n, true)
+    }
+
+    /// [`Fs::map_whole_range_copies`] checking `expected_gen` when non-zero (§10.4).
+    pub fn map_whole_range_copies_gen(
+        &mut self,
+        ino: u64,
+        expected_gen: u32,
+        first: u64,
+        n: u32,
+    ) -> Result<Vec<(Loc, Alts, bool)>, FsError> {
+        self.map_whole_range_as(ino, expected_gen, first, n, true)
     }
 
     /// [`Fs::map_whole_range_copies`] for the writes of another node (the
@@ -6488,7 +6698,18 @@ impl<L: LockBackend> Fs<L> {
         first: u64,
         n: u32,
     ) -> Result<Vec<(Loc, Alts, bool)>, FsError> {
-        self.map_whole_range_as(ino, first, n, false)
+        self.map_whole_range_as(ino, 0, first, n, false)
+    }
+
+    /// [`Fs::map_whole_range_for_other`] checking `expected_gen` when non-zero (§10.4).
+    pub fn map_whole_range_for_other_gen(
+        &mut self,
+        ino: u64,
+        expected_gen: u32,
+        first: u64,
+        n: u32,
+    ) -> Result<Vec<(Loc, Alts, bool)>, FsError> {
+        self.map_whole_range_as(ino, expected_gen, first, n, false)
     }
 
     /// Journal this node's write intents for `blocks` of `ino` (blocks
@@ -6505,6 +6726,7 @@ impl<L: LockBackend> Fs<L> {
     fn map_whole_range_as(
         &mut self,
         ino: u64,
+        expected_gen: u32,
         first: u64,
         n: u32,
         intents: bool,
@@ -6515,7 +6737,7 @@ impl<L: LockBackend> Fs<L> {
         // or a file's tail, and waits no sooner than anything else.
         self.bulk = n >= BULK_MAP_BLOCKS;
         let out = self.run(|c| {
-            let d = c.inode(ino)?;
+            let d = c.inode_gen(ino, expected_gen)?;
             if d.mode & mode::S_IFMT != mode::S_IFREG {
                 return Err(FsError::Inval);
             }
@@ -6545,8 +6767,20 @@ impl<L: LockBackend> Fs<L> {
     /// [`Fs::written`] for logical blocks `first..first + n`, one
     /// transaction.
     pub fn written_range(&mut self, ino: u64, first: u64, n: u32) -> Result<(), FsError> {
+        self.written_range_gen(ino, 0, first, n)
+    }
+
+    /// [`Fs::written_range`] checking `expected_gen` when non-zero (§10.4).
+    pub fn written_range_gen(
+        &mut self,
+        ino: u64,
+        expected_gen: u32,
+        first: u64,
+        n: u32,
+    ) -> Result<(), FsError> {
         self.ready()?;
         self.run(|c| {
+            c.inode_gen(ino, expected_gen)?;
             for b in first..first.saturating_add(u64::from(n)) {
                 if let Some(m) = c.bmap(ino, b, Create::No)?
                     && m.unwritten
@@ -6562,8 +6796,19 @@ impl<L: LockBackend> Fs<L> {
     /// readers see it from now on. Nothing for a block that is no longer
     /// unwritten or no longer there (truncated meanwhile).
     pub fn written(&mut self, ino: u64, logical: u64) -> Result<(), FsError> {
+        self.written_gen(ino, 0, logical)
+    }
+
+    /// [`Fs::written`] checking `expected_gen` when non-zero (§10.4).
+    pub fn written_gen(
+        &mut self,
+        ino: u64,
+        expected_gen: u32,
+        logical: u64,
+    ) -> Result<(), FsError> {
         self.ready()?;
         self.run(|c| {
+            c.inode_gen(ino, expected_gen)?;
             match c.bmap(ino, logical, Create::No)? {
                 // Clears the flag without zeroing.
                 Some(m) if m.unwritten => {
@@ -6578,9 +6823,21 @@ impl<L: LockBackend> Fs<L> {
     /// [`Fs::written`] that also records the block's CRC32C in `BlockPtr.birth`
     /// when `INCOMPAT_DATA_CSUM` is enabled on this file system (§7.6).
     pub fn written_csum(&mut self, ino: u64, logical: u64, csum: u32) -> Result<(), FsError> {
+        self.written_csum_gen(ino, 0, logical, csum)
+    }
+
+    /// [`Fs::written_csum`] checking `expected_gen` when non-zero (§10.4).
+    pub fn written_csum_gen(
+        &mut self,
+        ino: u64,
+        expected_gen: u32,
+        logical: u64,
+        csum: u32,
+    ) -> Result<(), FsError> {
         self.ready()?;
         let store = self.has_data_csum();
         self.run(|c| {
+            c.inode_gen(ino, expected_gen)?;
             if let Some(m) = c.bmap(ino, logical, Create::No)?
                 && m.unwritten
             {
@@ -6605,9 +6862,21 @@ impl<L: LockBackend> Fs<L> {
         first: u64,
         csums: &[u32],
     ) -> Result<(), FsError> {
+        self.written_range_csum_gen(ino, 0, first, csums)
+    }
+
+    /// [`Fs::written_range_csum`] checking `expected_gen` when non-zero (§10.4).
+    pub fn written_range_csum_gen(
+        &mut self,
+        ino: u64,
+        expected_gen: u32,
+        first: u64,
+        csums: &[u32],
+    ) -> Result<(), FsError> {
         self.ready()?;
         let store = self.has_data_csum();
         self.run(|c| {
+            c.inode_gen(ino, expected_gen)?;
             for (i, &csum) in csums.iter().enumerate() {
                 let b = first.saturating_add(i as u64);
                 if let Some(m) = c.bmap(ino, b, Create::No)?
@@ -6972,14 +7241,25 @@ impl<L: LockBackend> Fs<L> {
     /// are zeroed on disk. Dirty cached data of the range must have been
     /// written back first.
     pub fn punch(&mut self, ino: u64, off: u64, len: u64) -> Result<(), FsError> {
-        self.ready()?;
-        self.freeing(|f| f.punch_in(ino, off, len))
+        self.punch_gen(ino, 0, off, len)
     }
 
-    fn punch_in(&mut self, ino: u64, off: u64, len: u64) -> Result<(), FsError> {
+    /// [`Fs::punch`] checking `expected_gen` when non-zero (§10.4).
+    pub fn punch_gen(
+        &mut self,
+        ino: u64,
+        expected_gen: u32,
+        off: u64,
+        len: u64,
+    ) -> Result<(), FsError> {
+        self.ready()?;
+        self.freeing(|f| f.punch_in(ino, expected_gen, off, len))
+    }
+
+    fn punch_in(&mut self, ino: u64, expected_gen: u32, off: u64, len: u64) -> Result<(), FsError> {
         let end = off.checked_add(len).ok_or(FsError::Inval)?;
         self.run(|c| {
-            let d = c.inode(ino)?;
+            let d = c.inode_gen(ino, expected_gen)?;
             if d.mode & mode::S_IFMT != mode::S_IFREG {
                 return Err(FsError::Inval);
             }
@@ -7046,9 +7326,20 @@ impl<L: LockBackend> Fs<L> {
     /// none are left. Truncating or freeing a big file in several such
     /// steps keeps each transaction bounded.
     pub fn trim(&mut self, ino: u64, from: u64, budget: u64) -> Result<bool, FsError> {
+        self.trim_gen(ino, 0, from, budget)
+    }
+
+    /// [`Fs::trim`] checking `expected_gen` when non-zero (§10.4).
+    pub fn trim_gen(
+        &mut self,
+        ino: u64,
+        expected_gen: u32,
+        from: u64,
+        budget: u64,
+    ) -> Result<bool, FsError> {
         self.ready()?;
         self.run(|c| {
-            let d = c.inode(ino)?;
+            let d = c.inode_gen(ino, expected_gen)?;
             if d.mode & mode::S_IFMT != mode::S_IFREG || d.flags & inode::iflags::INLINE_DATA != 0 {
                 return Ok(true);
             }
@@ -7425,6 +7716,17 @@ impl<L: LockBackend> Fs<L> {
         pos: u64,
         data: &[u8],
     ) -> Result<Option<(u64, Loc, Alts, bool)>, FsError> {
+        self.log_data_gen(ino, 0, pos, data)
+    }
+
+    /// [`Fs::log_data`] checking `expected_gen` when non-zero (§10.4).
+    pub fn log_data_gen(
+        &mut self,
+        ino: u64,
+        expected_gen: u32,
+        pos: u64,
+        data: &[u8],
+    ) -> Result<Option<(u64, Loc, Alts, bool)>, FsError> {
         self.ready()?;
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
         let (bs, sub) = (geo.data_block_size(), geo.sub_size());
@@ -7437,7 +7739,7 @@ impl<L: LockBackend> Fs<L> {
             return Ok(None);
         }
         let mapped = self.run(|c| {
-            let d = c.inode(ino)?;
+            let d = c.inode_gen(ino, expected_gen)?;
             if d.mode & mode::S_IFMT != mode::S_IFREG {
                 return Err(FsError::Inval);
             }

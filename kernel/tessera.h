@@ -370,9 +370,9 @@ int tess_dir_batch_call(u32 node, const u8 fs_id[16],
 			struct tess_dir_reply *replies);
 /* FWRITTEN or FSIZE to a file's metanode (§9.9); 0 if it did it. */
 struct tess_sb;
-int tess_file_call(struct tess_sb *s, u32 node, u32 opc, u64 ino, u64 first,
-		   u32 n, u64 size, struct tess_ts mtime, struct tess_ts ctime,
-		   bool sync, struct tess_attr *a);
+int tess_file_call(struct tess_sb *s, u32 node, u32 opc, u64 ino, u32 gen,
+		   u64 first, u32 n, u64 size, struct tess_ts mtime,
+		   struct tess_ts ctime, bool sync, struct tess_attr *a);
 /* An FMAP to `node`: the number of locations in loc[..max], or an error. */
 int tess_dir_call_locs(u32 node, const u8 fs_id[16],
 		       const struct tess_dirop *op, struct tess_dir_reply *r,
@@ -750,6 +750,10 @@ struct tess_inode {
 	/* The metanode that unlinked it frees it (§9.8): evict leaves it.
 	 * Set with tess_mark_freed(), cleared by an open (tess_file_open). */
 	bool freed;
+	/* This node freed it (tess_free_orphan, §10.4) or saw it freed
+	 * elsewhere (-ESTALE): its number may be another file's from then on,
+	 * so nothing of it is written. */
+	bool dead;
 	/* An O_TMPFILE file linkat(2) has not named yet: link count 0, but
 	 * its size and times are published as a named file's are, since a
 	 * link may name it after its fsync (and an fsync must keep them). */
@@ -1427,7 +1431,16 @@ int tess_acl_create(struct inode *dir, umode_t *mode,
 int tess_acl_init(struct inode *inode, struct posix_acl *dflt,
 		  struct posix_acl *acl);
 void tess_forget_acls(struct tess_sb *s, u32 key_type, u64 id);
+struct tess_ino_walk {
+	u64 ino;
+	u32 seen[16];
+	int n;
+};
+
 struct inode *tess_icached(struct tess_sb *s, u64 ino);
+struct inode *tess_icached_gen(struct tess_sb *s, u64 ino, u32 gen);
+struct inode *tess_icached_next(struct tess_sb *s, struct tess_ino_walk *w);
+struct inode *tess_icached_rcu_next(struct tess_sb *s, struct tess_ino_walk *w);
 void tess_dir_names_gone(struct tess_sb *s, u64 dir);
 void tess_dircache_drop(struct inode *inode);
 void tess_dircache_invalidate_ino(struct tess_sb *s, u64 dir);

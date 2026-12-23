@@ -36,6 +36,7 @@ static struct inode *tess_alloc_inode(struct super_block *sb)
 	ti->size_valid = false;
 	ti->size_fresh = false;
 	ti->freed = false;
+	ti->dead = false;
 	ti->tmpfile = false;
 	ti->fmeta = 0;
 	spin_lock_init(&ti->open_lock);

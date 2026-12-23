@@ -9833,3 +9833,190 @@ fn fileset_unlinked_delete_tree_orphans_hardlinks_and_space_accounting() {
     assert!(rep.clean(), "{:?}", rep.problems);
     drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
 }
+
+/// After an inode number is freed and reused with a new generation, every
+/// file-data and inode-mutation call carrying the old generation returns
+/// `Stale` without touching the new file (§10.4).
+#[test]
+fn stale_generation_refused_after_inode_reuse() {
+    use tess_core::fs::bmap::Create;
+
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(2);
+    let mut fs = d.mount(id, 0);
+    drive(&mut fs, &mut d, |x| x.enable_subblocks()).unwrap();
+
+    let a1 = drive(&mut fs, &mut d, |x| {
+        x.create(
+            ROOT,
+            b"old",
+            NewInode {
+                mode: mode::S_IFREG | 0o644,
+                ..NewInode::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    drive(&mut fs, &mut d, |x| x.unlink(ROOT, b"old", false, now())).unwrap();
+    drive(&mut fs, &mut d, |x| x.free_inode_gen(a1.ino, a1.generation)).unwrap();
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    drop(fs);
+    let mut fs = d.mount(id, 0);
+
+    // Remounting resets the allocator cursor so the freed inode is reused immediately.
+    let mut reused = None;
+    for i in 0..256 {
+        let name = format!("new_{i}");
+        let a = drive(&mut fs, &mut d, |x| {
+            x.create(
+                ROOT,
+                name.as_bytes(),
+                NewInode {
+                    mode: mode::S_IFREG | 0o644,
+                    ..NewInode::default()
+                },
+                now(),
+            )
+        })
+        .unwrap();
+        if a.ino == a1.ino {
+            reused = Some(a);
+            break;
+        }
+    }
+    let a2 = reused.expect("freed inode number should be reused");
+    assert_ne!(a1.generation, a2.generation);
+    let ino = a2.ino;
+    let old_gen = a1.generation;
+    let new_gen = a2.generation;
+
+    // File B starts inline: write valid payload with new_gen.
+    assert!(
+        drive(&mut fs, &mut d, |x| {
+            x.write_inline_gen(ino, new_gen, 0, b"fresh-inline", 12, None, None, now())
+        })
+        .unwrap()
+    );
+
+    // Every stale-generation op must fail with Stale.
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| {
+            x.write_inline_gen(ino, old_gen, 0, b"stale-data!!", 12, None, None, now())
+        }),
+        Err(FsError::Stale)
+    );
+    let mut buf = [0u8; 64];
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x
+            .read_inline_gen(ino, old_gen, &mut buf)),
+        Err(FsError::Stale)
+    );
+    assert_eq!(
+        fs.try_read_inline_ro_gen(ino, old_gen, &mut buf),
+        Some(Err(FsError::Stale))
+    );
+    assert_eq!(
+        fs.try_map_read_ro_gen(ino, old_gen, 0),
+        Some(Err(FsError::Stale))
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| {
+            x.map_copies_bytes_gen(ino, old_gen, 0, 4096, Create::Data)
+        }),
+        Err(FsError::Stale)
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| {
+            x.map_whole_range_copies_gen(ino, old_gen, 0, 1)
+        }),
+        Err(FsError::Stale)
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| {
+            x.map_whole_range_for_other_gen(ino, old_gen, 0, 1)
+        }),
+        Err(FsError::Stale)
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.written_gen(ino, old_gen, 0)),
+        Err(FsError::Stale)
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x
+            .written_csum_gen(ino, old_gen, 0, 123)),
+        Err(FsError::Stale)
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.written_range_gen(ino, old_gen, 0, 1)),
+        Err(FsError::Stale)
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| {
+            x.written_range_csum_gen(ino, old_gen, 0, &[123])
+        }),
+        Err(FsError::Stale)
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| {
+            x.setattr(
+                ino,
+                SetAttr {
+                    size: Some(999),
+                    expected_gen: old_gen,
+                    ..SetAttr::default()
+                },
+                now(),
+            )
+        }),
+        Err(FsError::Stale)
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.punch_gen(ino, old_gen, 0, 12)),
+        Err(FsError::Stale)
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.trim_gen(ino, old_gen, 0, 64)),
+        Err(FsError::Stale)
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.free_inode_gen(ino, old_gen)),
+        Err(FsError::Stale)
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| {
+            x.log_data_gen(ino, old_gen, 0, &[0xaa; 4096])
+        }),
+        Err(FsError::Stale)
+    );
+
+    // File B's inline contents and size remain intact.
+    let n = drive(&mut fs, &mut d, |x| {
+        x.read_inline_gen(ino, new_gen, &mut buf)
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(&buf[..n], b"fresh-inline");
+    let attr = drive(&mut fs, &mut d, |x| x.getattr(ino)).unwrap();
+    assert_eq!(attr.size, 12);
+    assert_eq!(attr.generation, new_gen);
+
+    // Promote File B to block-mapped and verify stale map/written/punch/trim still fail.
+    let _ = drive(&mut fs, &mut d, |x| {
+        x.map_copies_bytes_gen(ino, new_gen, 0, 65536, Create::Whole)
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.written_gen(ino, old_gen, 0)),
+        Err(FsError::Stale)
+    );
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| {
+            x.map_copies_bytes_gen(ino, old_gen, 0, 4096, Create::Data)
+        }),
+        Err(FsError::Stale)
+    );
+    drive(&mut fs, &mut d, |x| x.written_gen(ino, new_gen, 0)).unwrap();
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+}

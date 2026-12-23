@@ -91,7 +91,8 @@ static int tess_map_how_bytes(struct inode *inode, loff_t pos, u32 need_bytes,
 				WRITE_ONCE(ti->rec_unit,
 					   inode->i_ino / READ_ONCE(s->rec_per_unit));
 			gen = tess_inode_ext_gen(inode);
-			err = tess_fs_map_read_ro(s->fs, inode->i_ino, blk, l);
+			err = tess_fs_map_read_ro(s->fs, inode->i_ino,
+						  inode->i_generation, blk, l);
 			tess_rd_unlock(s, nofs);
 			if (err != TESS_RO_MISS) {
 				if (!err) {
@@ -127,9 +128,10 @@ static int tess_map_how_bytes(struct inode *inode, loff_t pos, u32 need_bytes,
 		gen = how == TESS_MAP_READ ? tess_inode_ext_gen(inode) : 0;
 		err = TESS_RUN_C(s, op, nofs,
 				 tess_fs_map_bytes_c(s->fs, op, inode->i_ino,
-						     blk, need_bytes, how, l,
-						     &uw),
-				 tess_fs_map_bytes(s->fs, inode->i_ino, blk,
+						     inode->i_generation, blk,
+						     need_bytes, how, l, &uw),
+				 tess_fs_map_bytes(s->fs, inode->i_ino,
+						   inode->i_generation, blk,
 						   need_bytes, how, l, &uw));
 		if (!err && how != TESS_MAP_READ) {
 			tess_statcache_invalidate(inode);
@@ -179,7 +181,8 @@ static int tess_try_read_inline(struct inode *inode, u8 *dst, size_t cap,
 	    !tess_is_snap_ino(inode->i_ino)) {
 		unsigned int nofs = tess_rd_lock(s);
 
-		err = tess_fs_read_inline_ro(s->fs, inode->i_ino, dst, cap,
+		err = tess_fs_read_inline_ro(s->fs, inode->i_ino,
+					     inode->i_generation, dst, cap,
 					     out_len, &inl);
 		tess_rd_unlock(s, nofs);
 	}
@@ -194,11 +197,13 @@ static int tess_try_read_inline(struct inode *inode, u8 *dst, size_t cap,
 			err = TESS_RUN_C(s, op, nofs,
 					 tess_fs_read_inline_c(s->fs, op,
 							       inode->i_ino,
+							       inode->i_generation,
 							       dst, cap,
 							       out_len, &inl),
 					 tess_fs_read_inline(s->fs,
-							     inode->i_ino, dst,
-							     cap, out_len,
+							     inode->i_ino,
+							     inode->i_generation,
+							     dst, cap, out_len,
 							     &inl));
 			tess_meta_end_concurrent(s, nofs);
 		}
@@ -226,10 +231,12 @@ static int tess_try_write_inline(struct inode *inode, const void *data,
 	if (!err) {
 		err = TESS_RUN_C(s, op, nofs,
 				 tess_fs_write_inline_c(s->fs, op, inode->i_ino,
-							0, data, dlen, new_size,
+							inode->i_generation, 0,
+							data, dlen, new_size,
 							mt, ct, tess_now(),
 							&ok),
-				 tess_fs_write_inline(s->fs, inode->i_ino, 0,
+				 tess_fs_write_inline(s->fs, inode->i_ino,
+						      inode->i_generation, 0,
 						      data, dlen, new_size, mt,
 						      ct, tess_now(), &ok));
 		tess_meta_end_concurrent(s, nofs);
@@ -638,8 +645,8 @@ static int tess_write_folio(struct inode *inode, struct folio *folio)
 	void *p;
 	int err;
 
-	if (pos >= size)
-		return 0;	/* truncated while dirty */
+	if (pos >= size || READ_ONCE(TESS_I(inode)->dead))
+		return 0;	/* truncated or freed while dirty */
 	if (pos == 0 && size <= TESS_INLINE_MAX) {
 		u8 *ibuf = kmalloc(TESS_INLINE_MAX, GFP_NOFS);
 
@@ -650,6 +657,10 @@ static int tess_write_folio(struct inode *inode, struct folio *folio)
 			err = tess_try_write_inline(inode, ibuf, size, size,
 						    &did);
 			kfree(ibuf);
+			if (err == -ESTALE) {
+				WRITE_ONCE(TESS_I(inode)->dead, true);
+				return 0;
+			}
 			if (err || did)
 				return err;
 		}
@@ -659,6 +670,10 @@ static int tess_write_folio(struct inode *inode, struct folio *folio)
 						       pos / s->block_size,
 						       max_t(u64, size, pos + 1)),
 				 TESS_MAP_WRITE, &l, NULL, &ep);
+	if (err == -ESTALE) {
+		WRITE_ONCE(TESS_I(inode)->dead, true);
+		return 0;
+	}
 	if (err)
 		return err;
 	/*
@@ -697,7 +712,7 @@ static int write_batch(struct inode *inode, struct folio **f, int n, void *buf)
 
 	for (i = 0; i < n; i++)
 		len += folio_size(f[i]);
-	if (pos >= size) {
+	if (pos >= size || READ_ONCE(TESS_I(inode)->dead)) {
 		err = 0;
 		goto end_wb;
 	}
@@ -706,6 +721,11 @@ static int write_batch(struct inode *inode, struct folio **f, int n, void *buf)
 
 		memcpy_from_folio(buf, f[0], 0, size);
 		err = tess_try_write_inline(inode, buf, size, size, &did);
+		if (err == -ESTALE) {
+			WRITE_ONCE(TESS_I(inode)->dead, true);
+			err = 0;
+			goto end_wb;
+		}
 		if (err || did)
 			goto end_wb;
 	}
@@ -725,6 +745,11 @@ static int write_batch(struct inode *inode, struct folio **f, int n, void *buf)
 						       max_t(u64, size, pos + 1)),
 				 whole ? TESS_MAP_WHOLE : TESS_MAP_WRITE,
 				 &l, &unwritten, &ep);
+	if (err == -ESTALE) {
+		WRITE_ONCE(TESS_I(inode)->dead, true);
+		err = 0;
+		goto end_wb;
+	}
 	if (!err) {
 		size_t io_len = min_t(size_t, len, l.len);
 
@@ -789,10 +814,12 @@ static int write_batch(struct inode *inode, struct folio **f, int n, void *buf)
 								 tess_fs_written_csum_c(s->fs,
 											op,
 											inode->i_ino,
+											inode->i_generation,
 											pos / bs,
 											csum),
 								 tess_fs_written_csum(s->fs,
 										      inode->i_ino,
+										      inode->i_generation,
 										      pos / bs,
 										      csum));
 					else
@@ -800,13 +827,20 @@ static int write_batch(struct inode *inode, struct folio **f, int n, void *buf)
 								 tess_fs_written_c(s->fs,
 										   op,
 										   inode->i_ino,
+										   inode->i_generation,
 										   pos / bs),
 								 tess_fs_written(s->fs,
 										 inode->i_ino,
+										 inode->i_generation,
 										 pos / bs));
 					tess_meta_end_concurrent(s, nofs);
-					if (!err)
+					if (err == -ESTALE) {
+						WRITE_ONCE(TESS_I(inode)->dead,
+							   true);
+						err = 0;
+					} else if (!err) {
 						tess_extcache_invalidate(inode);
+					}
 				}
 				tess_op_free(op);
 			}
@@ -952,12 +986,22 @@ static void wb_group_done(struct tess_wb_group *g, struct inode *inode,
 				}
 				flushed = true;
 			}
-			if (g->meta &&
-			    !tess_file_call(s, g->meta, TESS_DIROP_FWRITTEN,
-					    inode->i_ino, g->first + lo, i - lo,
-					    0, (struct tess_ts){},
-					    (struct tess_ts){}, false, NULL))
-				continue;
+			if (g->meta) {
+				k = tess_file_call(s, g->meta,
+						   TESS_DIROP_FWRITTEN,
+						   inode->i_ino,
+						   inode->i_generation,
+						   g->first + lo, i - lo, 0,
+						   (struct tess_ts){},
+						   (struct tess_ts){}, false,
+						   NULL);
+				if (!k)
+					continue;
+				if (k == -ESTALE) {
+					WRITE_ONCE(TESS_I(inode)->dead, true);
+					continue;
+				}
+			}
 			{
 				struct tess_op *op = tess_op_new(inode->i_ino);
 				unsigned int nofs;
@@ -973,11 +1017,13 @@ static void wb_group_done(struct tess_wb_group *g, struct inode *inode,
 								       tess_fs_written_range_csum_c(s->fs,
 												    op,
 												    inode->i_ino,
+												    inode->i_generation,
 												    g->first + lo,
 												    i - lo,
 												    &g->csum[lo]),
 								       tess_fs_written_range_csum(s->fs,
 												  inode->i_ino,
+												  inode->i_generation,
 												  g->first + lo,
 												  i - lo,
 												  &g->csum[lo]));
@@ -986,15 +1032,22 @@ static void wb_group_done(struct tess_wb_group *g, struct inode *inode,
 								       tess_fs_written_range_c(s->fs,
 											       op,
 											       inode->i_ino,
+											       inode->i_generation,
 											       g->first + lo,
 											       i - lo),
 								       tess_fs_written_range(s->fs,
 											     inode->i_ino,
+											     inode->i_generation,
 											     g->first + lo,
 											     i - lo));
 						tess_meta_end_concurrent(s, nofs);
-						if (!k)
+						if (k == -ESTALE) {
+							WRITE_ONCE(TESS_I(inode)->dead,
+								   true);
+							k = 0;
+						} else if (!k) {
 							tess_extcache_invalidate(inode);
+						}
 					}
 					tess_op_free(op);
 				}
@@ -1284,10 +1337,13 @@ static int wb_group_ship(struct tess_sb *s, struct inode *inode,
 	op->dir = inode->i_ino;
 	op->ino = g->first;
 	op->mode = g->n;
+	op->umask = inode->i_generation;
 	op->now = tess_now();
 	n = tess_dir_call_locs(node, s->fs_id, op, &r, loc, g->unwritten,
 			       g->n);
 	kfree(op);
+	if (r.err == -ESTALE)
+		return -ESTALE;
 	if (n != g->n || r.err || (r.flags & TESS_DIRR_NOT_METANODE))
 		return 0;
 	for (i = 0; i < n; i++) {
@@ -1322,6 +1378,11 @@ static void wb_group_map(struct inode *inode, struct tess_wb_group *g)
 		kfree(g);
 		return;
 	}
+	if (READ_ONCE(TESS_I(inode)->dead)) {
+		err = -ESTALE;
+		loc = NULL;
+		goto mapped;
+	}
 	loc = kmalloc_array(TESS_WB_GROUP, sizeof(*loc), GFP_NOFS);
 	err = loc ? wb_group_ship(s, inode, g, loc) : -ENOMEM;
 	if (err == 1) {
@@ -1341,9 +1402,11 @@ static void wb_group_map(struct inode *inode, struct tess_wb_group *g)
 		}
 		err = TESS_RUN_C(s, op, nofs,
 				 tess_fs_map_range_c(s->fs, op, inode->i_ino,
+						     inode->i_generation,
 						     g->first, g->n, loc,
 						     g->unwritten),
 				 tess_fs_map_range(s->fs, inode->i_ino,
+						   inode->i_generation,
 						   g->first, g->n, loc,
 						   g->unwritten));
 		if (!err)
@@ -1352,6 +1415,27 @@ static void wb_group_map(struct inode *inode, struct tess_wb_group *g)
 		tess_op_free(op);
 	}
 mapped:
+	if (err == -ESTALE) {
+		int j;
+
+		WRITE_ONCE(TESS_I(inode)->dead, true);
+		kfree(loc);
+		for (i = 0; i < g->n; i++) {
+			struct tess_wb_work *ww = g->works[i];
+			struct tess_wb *wb = ww->wb;
+
+			for (j = 0; j < ww->n; j++)
+				folio_end_writeback(ww->f[j]);
+			kfree(ww);
+			if (wb)
+				wb_done(wb, 0);
+		}
+		tess_dirty_release_inode(inode, g->n,
+					 !mapping_tagged(inode->i_mapping,
+							 PAGECACHE_TAG_DIRTY));
+		kfree(g);
+		return;
+	}
 	if (err) {
 		kfree(loc);
 		/* Each block on its own (maps it, or reports the error). */
@@ -1498,6 +1582,10 @@ static int tess_writepages(struct address_space *mapping,
 
 		folio_start_writeback(folio);
 		folio_unlock(folio);
+		if (READ_ONCE(TESS_I(inode)->dead)) {
+			folio_end_writeback(folio);
+			continue;
+		}
 		if (!buf || pos >= i_size_read(inode)) {
 			/* Truncated while dirty, or no bounce buffer. */
 			e = buf ? 0 : tess_write_folio(inode, folio);
@@ -1855,9 +1943,11 @@ static void tess_dio_complete_work(struct work_struct *w)
 							 tess_fs_written_c(s->fs,
 									   op,
 									   inode->i_ino,
+									   inode->i_generation,
 									   dio->uw[i].logical),
 							 tess_fs_written(s->fs,
 									 inode->i_ino,
+									 inode->i_generation,
 									 dio->uw[i].logical));
 				tess_meta_end_concurrent(s, nofs);
 				if (!err)
@@ -2211,9 +2301,11 @@ static ssize_t dio_chunk(struct inode *inode, struct iov_iter *it, loff_t pos,
 							 tess_fs_written_c(s->fs,
 									   op,
 									   inode->i_ino,
+									   inode->i_generation,
 									   c->uw[i].logical),
 							 tess_fs_written(s->fs,
 									 inode->i_ino,
+									 inode->i_generation,
 									 c->uw[i].logical));
 				tess_meta_end_concurrent(s, nofs);
 				if (!err)
@@ -2661,7 +2753,10 @@ static void tess_maybe_bump_heat(struct inode *inode)
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 	struct tess_inode *ti = TESS_I(inode);
-	struct tess_setattr sa = { .valid = TESS_SET_HEAT };
+	struct tess_setattr sa = {
+		.valid = TESS_SET_HEAT,
+		.expected_gen = inode->i_generation,
+	};
 	unsigned long now_j, prev;
 	struct tess_attr a;
 
@@ -3404,7 +3499,6 @@ static vm_fault_t tess_page_mkwrite(struct vm_fault *vmf)
 
 static const struct vm_operations_struct tess_file_vm_ops = {
 	.fault = tess_fault,
-	.map_pages = filemap_map_pages,
 	.page_mkwrite = tess_page_mkwrite,
 };
 
@@ -3486,14 +3580,14 @@ static void tess_piece_home(struct work_struct *w)
  * the folio is under writeback, the piece is written home as usual
  * instead (*id stays 0). Mount locked.
  */
-static int tess_wc_log_once(struct tess_sb *s, u64 ino, loff_t pos, void *buf,
-			    size_t len, struct tess_loc *loc, u64 *id,
-			    bool *new_block)
+static int tess_wc_log_once(struct tess_sb *s, u64 ino, u32 gen, loff_t pos,
+			    void *buf, size_t len, struct tess_loc *loc,
+			    u64 *id, bool *new_block)
 {
 	int r, e, n = 0;
 
 	for (;;) {
-		r = tess_fs_log_data(s->fs, ino, pos, buf, len, loc, id,
+		r = tess_fs_log_data(s->fs, ino, gen, pos, buf, len, loc, id,
 				     new_block);
 		e = tess_drain(s);
 		if (e)
@@ -3559,8 +3653,8 @@ static bool tess_wc_take(struct inode *inode, struct folio *folio, int *errp)
 		memset(buf + off + max_t(loff_t, size - pos, 0), 0,
 		       len - max_t(loff_t, size - pos, 0));
 	tess_lock(s);
-	err = tess_wc_log_once(s, inode->i_ino, pos, buf + off, len, &p->loc,
-			       &p->id, &new_blk);
+	err = tess_wc_log_once(s, inode->i_ino, inode->i_generation, pos,
+			       buf + off, len, &p->loc, &p->id, &new_blk);
 	if (!err && p->id) {
 		if (new_blk)
 			tess_statcache_invalidate(inode);
@@ -3744,7 +3838,8 @@ int tess_fsync(struct file *file, loff_t start, loff_t end,
 			need_flush = false;
 		}
 		err = tess_file_call(s, meta, TESS_DIROP_FSIZE, inode->i_ino,
-				     0, 0, i_size_read(inode),
+				     inode->i_generation, 0, 0,
+				     i_size_read(inode),
 				     tess_tts(inode_get_mtime(inode)),
 				     tess_tts(inode_get_ctime(inode)), true, &a);
 		if (!err) {
@@ -3830,7 +3925,7 @@ static int tess_shift_range(struct inode *inode, int mode, loff_t off,
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 	u64 bs = s->block_size;
 	loff_t size = i_size_read(inode), nsize;
-	struct tess_setattr sa = { 0 };
+	struct tess_setattr sa = { .expected_gen = inode->i_generation };
 	struct tess_attr a;
 	bool collapse = mode & FALLOC_FL_COLLAPSE_RANGE;
 	int err;
@@ -3986,8 +4081,9 @@ static long tess_fallocate(struct file *file, int mode, loff_t off,
 			err = tess_meta_begin(s, TESS_MODE_XW);
 			if (err)
 				break;
-			err = TESS_RUN(s, tess_fs_punch(s->fs, inode->i_ino, pos,
-							next - pos));
+			err = TESS_RUN(s, tess_fs_punch(s->fs, inode->i_ino,
+							inode->i_generation,
+							pos, next - pos));
 			tess_meta_end(s);
 			tess_extcache_invalidate(inode);
 		}
@@ -4255,6 +4351,11 @@ static int tess_file_open(struct inode *inode, struct file *file)
 		goto opened;
 	}
 	spin_lock(&ti->open_lock);
+	if (READ_ONCE(ti->dead)) {
+		spin_unlock(&ti->open_lock);
+		kfree(tf);
+		return -ESTALE;
+	}
 	if (ti->open_cached && !READ_ONCE(s->expelled) &&
 	    !READ_ONCE(s->withdrawn)) {
 		atomic_inc(&ti->opens);
@@ -4275,11 +4376,13 @@ static int tess_file_open(struct inode *inode, struct file *file)
 		return err;
 	}
 	{
-		bool unpin_dup = false;
+		bool unpin_dup = false, dead = false;
 
 		spin_lock(&s->open_cached_lock);
 		spin_lock(&ti->open_lock);
-		if (!ti->open_cached) {
+		if (READ_ONCE(ti->dead)) {
+			dead = true;
+		} else if (!ti->open_cached) {
 			ti->open_cached = true;
 			hash_add(s->open_cached, &ti->open_node, inode->i_ino);
 			atomic_inc(&ti->opens);
@@ -4289,6 +4392,11 @@ static int tess_file_open(struct inode *inode, struct file *file)
 		}
 		spin_unlock(&ti->open_lock);
 		spin_unlock(&s->open_cached_lock);
+		if (dead) {
+			tess_tok_unpin_key(s, TESS_KEY_OPEN, inode->i_ino);
+			kfree(tf);
+			return -ESTALE;
+		}
 		if (unpin_dup)
 			tess_tok_unpin_key(s, TESS_KEY_OPEN, inode->i_ino);
 	}

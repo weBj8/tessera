@@ -920,23 +920,21 @@ static int serve_lookup_ino(struct tess_sb *s, u64 dir,
 	return err;
 }
 
-static int dir_test_ino(struct inode *inode, void *data)
-{
-	return inode->i_ino == *(u64 *)data;
-}
-
 /*
  * The directory's VFS inode here (its SGID bit and default ACL): the one
  * cached, as a create of this node's own would use it, else read.
  */
 static struct inode *serve_dir_inode(struct tess_sb *s, u64 dir)
 {
-	struct inode *inode = ilookup5(s->sb, dir, dir_test_ino, &dir);
+	struct tess_ino_walk w = { .ino = dir };
+	struct inode *inode;
 	struct tess_attr a;
 	int err;
 
-	if (inode) {
-		if (!READ_ONCE(TESS_I(inode)->freed) && !is_bad_inode(inode))
+	while ((inode = tess_icached_next(s, &w))) {
+		if (!READ_ONCE(TESS_I(inode)->freed) &&
+		    !READ_ONCE(TESS_I(inode)->dead) &&
+		    inode->i_nlink && !is_bad_inode(inode))
 			return inode;
 		iput(inode);
 	}
@@ -1240,7 +1238,8 @@ static int serve_attr(struct tess_sb *s, u64 ino, u32 gen,
 {
 	/* An inode being freed answers -ENOENT at once: its eviction may wait
 	 * for a writeback that waits for this node (an FMAP). */
-	struct inode *inode = tess_icached(s, ino);
+	struct inode *inode = gen ? tess_icached_gen(s, ino, gen) :
+				    tess_icached(s, ino);
 	struct tess_inode *ti;
 	int err = -ENOENT;
 
@@ -1249,7 +1248,8 @@ static int serve_attr(struct tess_sb *s, u64 ino, u32 gen,
 	ti = TESS_I(inode);
 	tess_lock(s);
 	if (S_ISREG(inode->i_mode) && !is_bad_inode(inode) &&
-	    !READ_ONCE(ti->freed) && READ_ONCE(ti->size_valid) &&
+	    !READ_ONCE(ti->freed) && !READ_ONCE(ti->dead) &&
+	    READ_ONCE(ti->size_valid) &&
 	    (!gen || inode->i_generation == gen)) {
 		struct timespec64 m = inode_get_mtime(inode);
 		struct timespec64 c = inode_get_ctime(inode);
@@ -1419,9 +1419,9 @@ bool tess_dir_serving(void)
  * the metanode did it, with the inode's attributes in `a` for an FSIZE;
  * otherwise the caller does it here.
  */
-int tess_file_call(struct tess_sb *s, u32 node, u32 opc, u64 ino, u64 first,
-		   u32 n, u64 size, struct tess_ts mtime, struct tess_ts ctime,
-		   bool sync, struct tess_attr *a)
+int tess_file_call(struct tess_sb *s, u32 node, u32 opc, u64 ino, u32 gen,
+		   u64 first, u32 n, u64 size, struct tess_ts mtime,
+		   struct tess_ts ctime, bool sync, struct tess_attr *a)
 {
 	struct tess_dir_reply r;
 	struct tess_dirop *op = kzalloc(sizeof(*op), GFP_NOFS);
@@ -1433,6 +1433,7 @@ int tess_file_call(struct tess_sb *s, u32 node, u32 opc, u64 ino, u64 first,
 	op->dir = ino;
 	op->ino = first;
 	op->mode = n;
+	op->umask = gen;
 	op->rdev = size;
 	op->now = mtime;
 	if (opc == TESS_DIROP_FSIZE) {
@@ -1490,6 +1491,7 @@ static void serve_file(struct tess_sb *s, const struct tess_dirop *op,
 	}
 	if (op->op == TESS_DIROP_FMAP) {
 		err = TESS_RUN(s, tess_fs_map_range_for_other(s->fs, op->dir,
+							      op->umask,
 							      op->ino, op->mode,
 							      loc, unwritten));
 		if (!err) {
@@ -1503,7 +1505,8 @@ static void serve_file(struct tess_sb *s, const struct tess_dirop *op,
 		if (!err)
 			*cnt = op->mode;
 	} else if (op->op == TESS_DIROP_FWRITTEN) {
-		err = TESS_RUN(s, tess_fs_written_range(s->fs, op->dir, op->ino,
+		err = TESS_RUN(s, tess_fs_written_range(s->fs, op->dir,
+							op->umask, op->ino,
 							op->mode));
 	} else {
 		struct tess_setattr sa = {
@@ -1512,6 +1515,7 @@ static void serve_file(struct tess_sb *s, const struct tess_dirop *op,
 			.size = op->rdev,
 			.mtime = op->now,
 			.ctime = op->now,
+			.expected_gen = op->umask,
 		};
 
 		if (op->target_len == 12) {

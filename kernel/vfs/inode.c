@@ -96,7 +96,10 @@ static int tess_update_time(struct inode *inode, enum fs_update_time type,
 			    unsigned int flags)
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
-	struct tess_setattr sa = { .valid = TESS_SET_ATIME };
+	struct tess_setattr sa = {
+		.valid = TESS_SET_ATIME,
+		.expected_gen = inode->i_generation,
+	};
 	struct tess_attr a;
 	int err;
 
@@ -1561,13 +1564,13 @@ static const char *tess_get_link(struct dentry *d, struct inode *inode,
  * builds one transaction bigger than the journal. Called with the mount
  * locked (tess_meta_begin); the lock is dropped between steps.
  */
-static int tess_trim(struct tess_sb *s, u64 ino, u64 from)
+static int tess_trim(struct tess_sb *s, u64 ino, u32 gen, u64 from)
 {
 	bool done = false;
 	int err = 0;
 
 	while (!err && !done) {
-		err = TESS_RUN(s, tess_fs_trim(s->fs, ino, from,
+		err = TESS_RUN(s, tess_fs_trim(s->fs, ino, gen, from,
 					       TESS_TRIM_BUDGET, &done));
 		tess_obj_gone_ino(s, ino);
 		if (!err && !done) {
@@ -1586,7 +1589,7 @@ static int tess_setattr(struct mnt_idmap *idmap, struct dentry *d,
 {
 	struct inode *inode = d_inode(d);
 	struct tess_sb *s = TESS_SB(inode->i_sb);
-	struct tess_setattr sa = { 0 };
+	struct tess_setattr sa = { .expected_gen = inode->i_generation };
 	struct tess_attr a;
 	bool range = (ia->ia_valid & ATTR_SIZE) && S_ISREG(inode->i_mode);
 	bool shrink = false;
@@ -1674,7 +1677,7 @@ static int tess_setattr(struct mnt_idmap *idmap, struct dentry *d,
 			goto out;
 		/* Shrinking: free the blocks past the new end in bounded steps
 		 * first (a crash meanwhile leaves holes inside the old size). */
-		err = tess_trim(s, inode->i_ino,
+		err = tess_trim(s, inode->i_ino, inode->i_generation,
 				DIV_ROUND_UP(ia->ia_size, s->block_size));
 		if (!err)
 			err = TESS_RUN(s, tess_fs_setattr(s->fs, inode->i_ino,
@@ -1713,6 +1716,7 @@ int tess_set_mode(struct inode *inode, struct iattr *ia)
 		.valid = TESS_SET_MODE | TESS_SET_CTIME,
 		.mode = ia->ia_mode,
 		.ctime = tts(ia->ia_ctime),
+		.expected_gen = inode->i_generation,
 	};
 	struct tess_attr a;
 	int err;
@@ -1831,6 +1835,7 @@ static int tess_write_inode_live(struct tess_sb *s, struct inode *inode,
 		.size = i_size_read(inode),
 		.mtime = tts(inode_get_mtime(inode)),
 		.ctime = tts(inode_get_ctime(inode)),
+		.expected_gen = inode->i_generation,
 	};
 	u32 meta = READ_ONCE(TESS_I(inode)->fmeta);
 	struct tess_attr a;
@@ -1842,15 +1847,22 @@ static int tess_write_inode_live(struct tess_sb *s, struct inode *inode,
 	 * skipped, they were lost, and the inode left clean). */
 	if (!S_ISREG(inode->i_mode) ||
 	    (!inode->i_nlink && !READ_ONCE(TESS_I(inode)->tmpfile)) ||
-	    !READ_ONCE(TESS_I(inode)->size_valid))
+	    !READ_ONCE(TESS_I(inode)->size_valid) ||
+	    READ_ONCE(TESS_I(inode)->dead))
 		return 0;
 	/* Its metanode mapped its blocks (§9.9): it publishes them there,
 	 * the inode record staying with it. */
 	if (meta && READ_ONCE(s->file_ship)) {
-		if (!tess_file_call(s, meta, TESS_DIROP_FSIZE, inode->i_ino, 0,
-				    0, sa.size, sa.mtime, sa.ctime,
-				    wbc->sync_mode == WB_SYNC_ALL, &a)) {
+		err = tess_file_call(s, meta, TESS_DIROP_FSIZE, inode->i_ino,
+				     inode->i_generation, 0, 0, sa.size,
+				     sa.mtime, sa.ctime,
+				     wbc->sync_mode == WB_SYNC_ALL, &a);
+		if (!err) {
 			inode->i_blocks = a.blocks;
+			return 0;
+		}
+		if (err == -ESTALE) {
+			WRITE_ONCE(TESS_I(inode)->dead, true);
 			return 0;
 		}
 		/* Not (reachable as) its metanode any more: here from now. */
@@ -1863,6 +1875,12 @@ static int tess_write_inode_live(struct tess_sb *s, struct inode *inode,
 		if (!op)
 			return -ENOMEM;
 		err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
+		/* Freed while this waited: the number may be another file's. */
+		if (!err && READ_ONCE(TESS_I(inode)->dead)) {
+			tess_meta_end_concurrent(s, nofs);
+			tess_op_free(op);
+			return 0;
+		}
 		if (!err) {
 			err = TESS_RUN_C(s, op, nofs,
 					 tess_fs_setattr_c(s->fs, op,
@@ -1873,6 +1891,10 @@ static int tess_write_inode_live(struct tess_sb *s, struct inode *inode,
 			tess_meta_end_concurrent(s, nofs);
 		}
 		tess_op_free(op);
+		if (err == -ESTALE) {
+			WRITE_ONCE(TESS_I(inode)->dead, true);
+			return 0;
+		}
 		if (!err)
 			inode->i_blocks = a.blocks;
 		return err;
@@ -1880,8 +1902,17 @@ static int tess_write_inode_live(struct tess_sb *s, struct inode *inode,
 	err = tess_meta_begin(s, TESS_MODE_XW);
 	if (err)
 		return err;
+	if (READ_ONCE(TESS_I(inode)->dead)) {
+		tess_meta_end(s);
+		return 0;
+	}
 	err = TESS_RUN(s, tess_fs_setattr(s->fs, inode->i_ino, &sa, tess_now(),
 					  &a));
+	if (err == -ESTALE) {
+		tess_meta_end(s);
+		WRITE_ONCE(TESS_I(inode)->dead, true);
+		return 0;
+	}
 	/* The commit's I/O without the mount lock (a flush of the data
 	 * disks under it held every other operation for its seconds). */
 	if (!err && wbc->sync_mode == WB_SYNC_ALL)
@@ -1903,6 +1934,29 @@ int tess_write_inode(struct inode *inode, struct writeback_control *wbc)
 
 
 /*
+ * This node is about to free the file of `inode`, an orphan nobody has
+ * open: drop its pages and wait for those being written (§10.4). The
+ * tokens freeing takes make the other nodes do so, not this one. False if
+ * it is open here after all. Called without the mount lock: the writes
+ * waited for take it.
+ */
+static bool drop_freed(struct inode *inode)
+{
+	struct tess_inode *ti = TESS_I(inode);
+
+	spin_lock(&ti->open_lock);
+	if (atomic_read(&ti->opens)) {
+		spin_unlock(&ti->open_lock);
+		return false;
+	}
+	WRITE_ONCE(ti->dead, true);
+	spin_unlock(&ti->open_lock);
+	truncate_inode_pages(inode->i_mapping, 0);
+	tess_dirty_release_inode(inode, 0, true);
+	return true;
+}
+
+/*
  * Free orphan `ino` of generation `gen` (0: any) if no node has it open:
  * the Open token in XW, taken without waiting, says so. Otherwise the
  * last node to close it frees it. Called without the mount lock; returns
@@ -1911,6 +1965,8 @@ int tess_write_inode(struct inode *inode, struct writeback_control *wbc)
 int tess_free_orphan(struct tess_sb *s, u64 ino, u32 gen)
 {
 	struct tess_attr a;
+	struct inode *inode = NULL;
+	bool dropped = false;
 	int err;
 
 	err = tess_pin_held(s, TESS_KEY_OPEN, ino, TESS_MODE_XW, false);
@@ -1918,16 +1974,29 @@ int tess_free_orphan(struct tess_sb *s, u64 ino, u32 gen)
 		return 0;
 	if (err)
 		return err;
+again:
 	err = tess_meta_begin(s, TESS_MODE_XW);
 	if (err)
 		goto unpin;
 	/* Free it only if this is still the unlinked inode. */
 	err = TESS_RUN(s, tess_fs_getattr_for_change(s->fs, ino, &a));
 	if (!err && (!gen || a.generation == gen) && !a.nlink) {
+		if (!dropped) {
+			/* Look up this node's cached copy of exact (ino, gen)
+			 * outside meta_rwsem before freeing any block or record
+			 * so its dirty pages cannot land on a reused inode. */
+			tess_meta_end(s);
+			inode = ilookup5(s->sb, ino, iget_test, &a);
+			if (inode && !drop_freed(inode))
+				goto unpin;	/* its last close frees it */
+			dropped = true;
+			goto again;
+		}
 		if (S_ISREG(a.mode))
-			err = tess_trim(s, ino, 0);
+			err = tess_trim(s, ino, a.generation, 0);
 		if (!err)
-			err = TESS_RUN(s, tess_fs_free_inode(s->fs, ino));
+			err = TESS_RUN(s, tess_fs_free_inode(s->fs, ino,
+							     a.generation));
 		if (!err)
 			err = 1;
 	} else if (err == -ESTALE) {
@@ -1936,6 +2005,8 @@ int tess_free_orphan(struct tess_sb *s, u64 ino, u32 gen)
 	tess_meta_end(s);
 unpin:
 	tess_tok_put_mode(s, TESS_KEY_OPEN, ino, TESS_MODE_XW);
+	if (inode)
+		iput(inode);
 	return err;
 }
 
@@ -2915,7 +2986,15 @@ void tess_reclaim_orphans(struct tess_sb *s)
 			/* Not ours to free while open here. */
 			if (tess_inode_open_here(s, v[i]))
 				continue;
+			/* Take Range in XW first so other nodes write back and
+			 * drop their cached pages before the number is reused
+			 * (§10.4), matching reap_one's lock order. */
+			err = tess_tok_get(s, TESS_KEY_RANGE, v[i],
+					   TESS_MODE_XW);
+			if (err)
+				break;
 			err = tess_free_orphan(s, v[i], 0);
+			tess_tok_put(s, TESS_KEY_RANGE, v[i]);
 			if (err > 0) {
 				freed++;
 				err = 0;
@@ -3286,7 +3365,10 @@ static int tess_fileattr_set(struct mnt_idmap *idmap, struct dentry *d,
 {
 	struct inode *inode = d_inode(d);
 	struct tess_sb *s = TESS_SB(inode->i_sb);
-	struct tess_setattr sa = { .valid = TESS_SET_FLAGS | TESS_SET_CTIME };
+	struct tess_setattr sa = {
+		.valid = TESS_SET_FLAGS | TESS_SET_CTIME,
+		.expected_gen = inode->i_generation,
+	};
 	struct tess_attr a;
 	u32 i, fl = fa->flags;
 	int err;

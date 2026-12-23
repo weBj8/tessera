@@ -517,6 +517,31 @@ static int tok_acquire_x(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
 
 static int test_ino(struct inode *inode, void *data);
 
+struct ino_gen_key {
+	u64 ino;
+	u32 gen;
+};
+
+static int test_ino_gen(struct inode *inode, void *data)
+{
+	const struct ino_gen_key *k = data;
+
+	return inode->i_ino == k->ino && inode->i_generation == k->gen;
+}
+
+static int test_ino_unseen(struct inode *inode, void *data)
+{
+	struct tess_ino_walk *w = data;
+	int i;
+
+	if (inode->i_ino != w->ino)
+		return 0;
+	for (i = 0; i < w->n; i++)
+		if (w->seen[i] == inode->i_generation)
+			return 0;
+	return 1;
+}
+
 struct inode *tess_icached(struct tess_sb *s, u64 ino)
 {
 	struct inode *inode;
@@ -533,26 +558,82 @@ struct inode *tess_icached(struct tess_sb *s, u64 ino)
 	return inode;
 }
 
+struct inode *tess_icached_gen(struct tess_sb *s, u64 ino, u32 gen)
+{
+	struct ino_gen_key k = { .ino = ino, .gen = gen };
+	struct inode *inode;
+
+	rcu_read_lock();
+	inode = find_inode_rcu(s->sb, ino, test_ino_gen, &k);
+	if (inode)
+		inode = igrab(inode);
+	rcu_read_unlock();
+	if (inode && (inode_state_read_once(inode) & I_NEW)) {
+		iput(inode);
+		inode = NULL;
+	}
+	return inode;
+}
+
+/*
+ * Next cached inode of number `w->ino` not visited yet (ilookup5), or NULL.
+ * An old unlinked inode and a new one that reused its number can coexist in
+ * the inode cache with different generations (§10.4).
+ */
+struct inode *tess_icached_next(struct tess_sb *s, struct tess_ino_walk *w)
+{
+	struct inode *inode;
+
+	if (w->n >= ARRAY_SIZE(w->seen))
+		return NULL;
+	inode = ilookup5(s->sb, w->ino, test_ino_unseen, w);
+	if (inode)
+		w->seen[w->n++] = inode->i_generation;
+	return inode;
+}
+
+/* Non-blocking RCU variant of tess_icached_next (skips I_NEW). */
+struct inode *tess_icached_rcu_next(struct tess_sb *s, struct tess_ino_walk *w)
+{
+	while (w->n < ARRAY_SIZE(w->seen)) {
+		struct inode *inode;
+
+		rcu_read_lock();
+		inode = find_inode_rcu(s->sb, w->ino, test_ino_unseen, w);
+		if (inode)
+			inode = igrab(inode);
+		rcu_read_unlock();
+		if (!inode)
+			return NULL;
+		w->seen[w->n++] = inode->i_generation;
+		if (!(inode_state_read_once(inode) & I_NEW))
+			return inode;
+		iput(inode);
+	}
+	return NULL;
+}
+
 static void range_added(struct tess_sb *s, u64 ino, const struct tess_brange *a)
 {
+	struct tess_ino_walk w = { .ino = ino };
 	struct inode *inode;
 	loff_t lo, hi;
 
 	if (!a->end)
 		return;
 	tess_range_gone_ino(s, ino);
-	inode = tess_icached(s, ino);
-	if (!inode)
-		return;
 	lo = min_t(u64, a->start, LLONG_MAX);
 	hi = min_t(u64, a->end, LLONG_MAX) - 1;
-	WRITE_ONCE(TESS_I(inode)->size_fresh, false);
-	if (lo <= hi &&
-	    invalidate_inode_pages2_range(inode->i_mapping, lo >> PAGE_SHIFT,
-					  hi >> PAGE_SHIFT))
-		pr_warn_ratelimited("tessera: inode %llu: cached pages of bytes newly held not dropped\n",
-				    ino);
-	iput(inode);
+	while ((inode = tess_icached_rcu_next(s, &w))) {
+		WRITE_ONCE(TESS_I(inode)->size_fresh, false);
+		if (lo <= hi &&
+		    invalidate_inode_pages2_range(inode->i_mapping,
+						  lo >> PAGE_SHIFT,
+						  hi >> PAGE_SHIFT))
+			pr_warn_ratelimited("tessera: inode %llu: cached pages of bytes newly held not dropped\n",
+					    ino);
+		iput(inode);
+	}
 }
 
 void tess_range_granted(struct tess_sb *s, u64 ino, u32 got, u64 seq)
@@ -1626,8 +1707,11 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 	}
 
 	/* Range token revoke: runs without s->meta_rwsem unless write-cache
-	 * retirement must be committed (§11.2). */
+	 * retirement must be committed (§11.2). Visits every cached inode of
+	 * `ino` (an old unlinked inode and a new one reusing its number may
+	 * coexist with different generations, §10.4). */
 	{
+		struct tess_ino_walk w = { .ino = q->key_ino };
 		struct inode *inode;
 		u64 ino = q->key_ino;
 		loff_t lo = min_t(u64, q->rstart, LLONG_MAX);
@@ -1639,31 +1723,65 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 		if (keep == TESS_MODE_NL && held != TESS_MODE_NL)
 			tess_range_gone_ino(s, ino);
 		tess_revoke_at(q, "writing back the bytes given up");
-		inode = ilookup5(s->sb, ino, test_ino, &ino);
-		if (inode && lo <= hi) {
-			if (held == TESS_MODE_XW) {
-				err = filemap_write_and_wait_range(
-					inode->i_mapping, lo, hi);
-				if (!err && (inode_state_read_once(inode) &
-					     (I_DIRTY_ALL | I_SYNC))) {
-					struct writeback_control wbc = {
-						.sync_mode = WB_SYNC_ALL,
-					};
+		while ((inode = tess_icached_next(s, &w))) {
+			int ie = 0;
 
-					tess_revoke_at(q, "writing the inode");
-					err = tess_write_inode(inode, &wbc);
-				}
-				WRITE_ONCE(TESS_I(inode)->size_valid, false);
+			if (READ_ONCE(TESS_I(inode)->dead)) {
+				truncate_inode_pages(inode->i_mapping, 0);
+				iput(inode);
+				continue;
 			}
-			WRITE_ONCE(TESS_I(inode)->size_fresh, false);
-			tess_revoke_at(q, "dropping the cached pages");
-			if (!err && keep == TESS_MODE_NL)
-				err = invalidate_inode_pages2_range(
-					inode->i_mapping, lo >> PAGE_SHIFT,
-					hi >> PAGE_SHIFT);
-		}
-		if (inode)
+			if (lo <= hi) {
+				if (held == TESS_MODE_XW) {
+					ie = filemap_write_and_wait_range(
+						inode->i_mapping, lo, hi);
+					if (!ie &&
+					    (inode_state_read_once(inode) &
+					     (I_DIRTY_ALL | I_SYNC))) {
+						struct writeback_control wbc = {
+							.sync_mode = WB_SYNC_ALL,
+						};
+
+						tess_revoke_at(q, "writing the inode");
+						ie = tess_write_inode(inode,
+								      &wbc);
+					}
+					if (ie == -ESTALE) {
+						WRITE_ONCE(TESS_I(inode)->dead,
+							   true);
+						truncate_inode_pages(
+							inode->i_mapping, 0);
+						ie = 0;
+						iput(inode);
+						continue;
+					}
+					WRITE_ONCE(TESS_I(inode)->size_valid,
+						   false);
+				}
+				WRITE_ONCE(TESS_I(inode)->size_fresh, false);
+				tess_revoke_at(q, "dropping the cached pages");
+				if (keep == TESS_MODE_NL) {
+					int tries, inv = 0;
+
+					for (tries = 0; tries < 16; tries++) {
+						inv = invalidate_inode_pages2_range(
+							inode->i_mapping,
+							lo >> PAGE_SHIFT,
+							hi >> PAGE_SHIFT);
+						if (inv != -EBUSY)
+							break;
+						cond_resched();
+						if (tries >= 4)
+							msleep(1);
+					}
+					if (!ie && inv)
+						ie = inv;
+				}
+			}
+			if (ie && !err)
+				err = ie;
 			iput(inode);
+		}
 		if (!err && s->write_cache &&
 		    (atomic_read(&s->data_pending) > 0 ||
 		     atomic_read(&s->data_retires) > 0)) {
@@ -1692,9 +1810,10 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 
 void tess_dir_names_gone(struct tess_sb *s, u64 dir)
 {
-	struct inode *inode = tess_icached(s, dir);
+	struct tess_ino_walk w = { .ino = dir };
+	struct inode *inode;
 
-	if (inode) {
+	while ((inode = tess_icached_rcu_next(s, &w))) {
 		atomic_long_inc_return(&TESS_I(inode)->dgen);
 		tess_dircache_drop(inode);
 		iput(inode);

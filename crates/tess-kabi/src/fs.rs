@@ -367,6 +367,8 @@ pub struct tess_setattr {
     pub ctime: tess_ts,
     /// With `TESS_SET_FLAGS`: every `TESS_IFL_*` bit.
     pub flags: u32,
+    /// When non-zero, fail with `-ESTALE` if the inode's generation differs (§10.4).
+    pub expected_gen: u32,
 }
 
 /// One mapped extent of a file (fiemap): `len` bytes from logical
@@ -2476,12 +2478,15 @@ pub unsafe extern "C" fn tess_fs_readlink(
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_free_inode(f: *mut tess_fs, ino: u64) -> i32 {
+pub unsafe extern "C" fn tess_fs_free_inode(f: *mut tess_fs, ino: u64, expected_gen: u32) -> i32 {
     // SAFETY: caller contract.
     let Some(f) = (unsafe { fs(f) }) else {
         return TESS_EINVAL;
     };
-    result(f.fs().and_then(|x| x.free_inode(ino)), |_| ())
+    result(
+        f.fs().and_then(|x| x.free_inode_gen(ino, expected_gen)),
+        |_| (),
+    )
 }
 
 /// # Safety
@@ -2511,6 +2516,7 @@ pub unsafe extern "C" fn tess_fs_setattr(
         grow: on(TESS_SET_GROW),
         flags: on(TESS_SET_FLAGS).then_some(s.flags & !TESS_IFL_NO_XATTR),
         bump_heat: on(TESS_SET_HEAT),
+        expected_gen: s.expected_gen,
     };
     // SAFETY: caller contract.
     result(
@@ -2578,6 +2584,7 @@ pub unsafe extern "C" fn tess_fs_file_ship(f: *const tess_fs) -> bool {
 pub unsafe extern "C" fn tess_fs_log_data(
     f: *mut tess_fs,
     ino: u64,
+    expected_gen: u32,
     pos: u64,
     data: *const u8,
     len: usize,
@@ -2596,7 +2603,8 @@ pub unsafe extern "C" fn tess_fs_log_data(
     let bytes = unsafe { core::slice::from_raw_parts(data, len) };
     let r = f.fs().and_then(|x| {
         let bs = x.block_size();
-        x.log_data(ino, pos, bytes).map(|m| (m, bs))
+        x.log_data_gen(ino, expected_gen, pos, bytes)
+            .map(|m| (m, bs))
     });
     result(r, |(m, bs)| {
         let (n, l, a, nb) =
@@ -2682,7 +2690,7 @@ pub unsafe extern "C" fn tess_fs_map(
 ) -> i32 {
     let mut fr = 0u8;
     // SAFETY: caller contract.
-    let r = unsafe { tess_fs_map_bytes(f, ino, logical, 0, create, loc, &raw mut fr) };
+    let r = unsafe { tess_fs_map_bytes(f, ino, 0, logical, 0, create, loc, &raw mut fr) };
     if r == 0 {
         // SAFETY: caller contract.
         unsafe { put(fresh, fr != 0) };
@@ -2701,6 +2709,7 @@ pub unsafe extern "C" fn tess_fs_map(
 pub unsafe extern "C" fn tess_fs_map_bytes(
     f: *mut tess_fs,
     ino: u64,
+    expected_gen: u32,
     logical: u64,
     need_bytes: u32,
     create: u32,
@@ -2726,7 +2735,7 @@ pub unsafe extern "C" fn tess_fs_map_bytes(
         } else {
             need_bytes
         };
-        x.map_copies_bytes(i, logical, nb, how)
+        x.map_copies_bytes_gen(i, expected_gen, logical, nb, how)
     });
     result(r, |m| {
         let (l, a, blen, n) =
@@ -2760,6 +2769,7 @@ pub unsafe extern "C" fn tess_fs_map_bytes(
 pub unsafe extern "C" fn tess_fs_map_range(
     f: *mut tess_fs,
     ino: u64,
+    expected_gen: u32,
     first: u64,
     n: u32,
     loc: *mut tess_loc,
@@ -2775,7 +2785,8 @@ pub unsafe extern "C" fn tess_fs_map_range(
     result(
         f.fs().and_then(|x| {
             let bs = x.block_size() as u32;
-            x.map_whole_range_copies(ino, first, n).map(|v| (v, bs))
+            x.map_whole_range_copies_gen(ino, expected_gen, first, n)
+                .map(|v| (v, bs))
         }),
         |(v, bs)| {
             for (i, (l, a, u)) in v.iter().enumerate() {
@@ -2810,6 +2821,7 @@ pub unsafe extern "C" fn tess_fs_map_range(
 pub unsafe extern "C" fn tess_fs_map_range_for_other(
     f: *mut tess_fs,
     ino: u64,
+    expected_gen: u32,
     first: u64,
     n: u32,
     loc: *mut tess_loc,
@@ -2825,7 +2837,8 @@ pub unsafe extern "C" fn tess_fs_map_range_for_other(
     result(
         f.fs().and_then(|x| {
             let bs = x.block_size() as u32;
-            x.map_whole_range_for_other(ino, first, n).map(|v| (v, bs))
+            x.map_whole_range_for_other_gen(ino, expected_gen, first, n)
+                .map(|v| (v, bs))
         }),
         |(v, bs)| {
             for (i, (l, a, u)) in v.iter().enumerate() {
@@ -2902,6 +2915,7 @@ const _: () = assert!(TESS_MAP_RANGE_MAX == tess_core::fs::BULK_MAP_BLOCKS as us
 pub unsafe extern "C" fn tess_fs_written_range(
     f: *mut tess_fs,
     ino: u64,
+    expected_gen: u32,
     first: u64,
     n: u32,
 ) -> i32 {
@@ -2909,7 +2923,11 @@ pub unsafe extern "C" fn tess_fs_written_range(
     let Some(f) = (unsafe { fs(f) }) else {
         return TESS_EINVAL;
     };
-    result(f.fs().and_then(|x| x.written_range(ino, first, n)), |()| {})
+    result(
+        f.fs()
+            .and_then(|x| x.written_range_gen(ino, expected_gen, first, n)),
+        |()| {},
+    )
 }
 
 /// The write of a whole block mapped with `TESS_MAP_WHOLE` is done
@@ -2918,12 +2936,21 @@ pub unsafe extern "C" fn tess_fs_written_range(
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_written(f: *mut tess_fs, ino: u64, logical: u64) -> i32 {
+pub unsafe extern "C" fn tess_fs_written(
+    f: *mut tess_fs,
+    ino: u64,
+    expected_gen: u32,
+    logical: u64,
+) -> i32 {
     // SAFETY: caller contract.
     let Some(f) = (unsafe { fs(f) }) else {
         return TESS_EINVAL;
     };
-    result(f.fs().and_then(|x| x.written(ino, logical)), |()| {})
+    result(
+        f.fs()
+            .and_then(|x| x.written_gen(ino, expected_gen, logical)),
+        |()| {},
+    )
 }
 
 /// [`tess_fs_written`] recording CRC32C `csum` when `INCOMPAT_DATA_CSUM` is set (§7.6).
@@ -2934,6 +2961,7 @@ pub unsafe extern "C" fn tess_fs_written(f: *mut tess_fs, ino: u64, logical: u64
 pub unsafe extern "C" fn tess_fs_written_csum(
     f: *mut tess_fs,
     ino: u64,
+    expected_gen: u32,
     logical: u64,
     csum: u32,
 ) -> i32 {
@@ -2942,7 +2970,8 @@ pub unsafe extern "C" fn tess_fs_written_csum(
         return TESS_EINVAL;
     };
     result(
-        f.fs().and_then(|x| x.written_csum(ino, logical, csum)),
+        f.fs()
+            .and_then(|x| x.written_csum_gen(ino, expected_gen, logical, csum)),
         |()| {},
     )
 }
@@ -2955,6 +2984,7 @@ pub unsafe extern "C" fn tess_fs_written_csum(
 pub unsafe extern "C" fn tess_fs_written_range_csum(
     f: *mut tess_fs,
     ino: u64,
+    expected_gen: u32,
     first: u64,
     n: u32,
     csums: *const u32,
@@ -2972,7 +3002,8 @@ pub unsafe extern "C" fn tess_fs_written_range_csum(
     // SAFETY: caller contract.
     let slice = unsafe { core::slice::from_raw_parts(csums, n as usize) };
     result(
-        f.fs().and_then(|x| x.written_range_csum(ino, first, slice)),
+        f.fs()
+            .and_then(|x| x.written_range_csum_gen(ino, expected_gen, first, slice)),
         |()| {},
     )
 }
@@ -4081,6 +4112,7 @@ pub unsafe extern "C" fn tess_fs_enable_logical_log(f: *mut tess_fs) -> i32 {
 pub unsafe extern "C" fn tess_fs_read_inline(
     f: *mut tess_fs,
     ino: u64,
+    expected_gen: u32,
     buf: *mut u8,
     cap: usize,
     out_len: *mut usize,
@@ -4099,13 +4131,16 @@ pub unsafe extern "C" fn tess_fs_read_inline(
         // SAFETY: `buf` is non-null and writable for `cap` bytes per caller contract.
         unsafe { core::slice::from_raw_parts_mut(buf, cap) }
     };
-    result(viewed(f, ino, |x, i| x.read_inline(i, dst)), |opt| {
-        // SAFETY: caller contract.
-        unsafe {
-            put(is_inline, u8::from(opt.is_some()));
-            put(out_len, opt.unwrap_or(0));
-        }
-    })
+    result(
+        viewed(f, ino, |x, i| x.read_inline_gen(i, expected_gen, dst)),
+        |opt| {
+            // SAFETY: caller contract.
+            unsafe {
+                put(is_inline, u8::from(opt.is_some()));
+                put(out_len, opt.unwrap_or(0));
+            }
+        },
+    )
 }
 
 /// Write `data[..len]` at `off` into an `INLINE_DATA` regular file if
@@ -4120,6 +4155,7 @@ pub unsafe extern "C" fn tess_fs_read_inline(
 pub unsafe extern "C" fn tess_fs_write_inline(
     f: *mut tess_fs,
     ino: u64,
+    expected_gen: u32,
     off: u64,
     data: *const u8,
     len: usize,
@@ -4148,8 +4184,9 @@ pub unsafe extern "C" fn tess_fs_write_inline(
     let mt = (mtime.sec != 0 || mtime.nsec != 0).then(|| ts(mtime));
     let ct = (ctime.sec != 0 || ctime.nsec != 0).then(|| ts(ctime));
     result(
-        f.fs()
-            .and_then(|x| x.write_inline(ino, off, src, new_size, mt, ct, ts(now))),
+        f.fs().and_then(|x| {
+            x.write_inline_gen(ino, expected_gen, off, src, new_size, mt, ct, ts(now))
+        }),
         // SAFETY: caller contract.
         |ok| unsafe { put(did_inline, u8::from(ok)) },
     )
@@ -4380,6 +4417,7 @@ pub unsafe extern "C" fn tess_fs_orphans(
 pub unsafe extern "C" fn tess_fs_trim(
     f: *mut tess_fs,
     ino: u64,
+    expected_gen: u32,
     from: u64,
     budget: u64,
     done: *mut bool,
@@ -4389,9 +4427,11 @@ pub unsafe extern "C" fn tess_fs_trim(
         return TESS_EINVAL;
     };
     // SAFETY: caller contract.
-    result(f.fs().and_then(|x| x.trim(ino, from, budget)), |d| unsafe {
-        put(done, d)
-    })
+    result(
+        f.fs()
+            .and_then(|x| x.trim_gen(ino, expected_gen, from, budget)),
+        |d| unsafe { put(done, d) },
+    )
 }
 
 /// Punch a hole over bytes `off..off + len`; dirty cached data of the
@@ -4400,12 +4440,22 @@ pub unsafe extern "C" fn tess_fs_trim(
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_punch(f: *mut tess_fs, ino: u64, off: u64, len: u64) -> i32 {
+pub unsafe extern "C" fn tess_fs_punch(
+    f: *mut tess_fs,
+    ino: u64,
+    expected_gen: u32,
+    off: u64,
+    len: u64,
+) -> i32 {
     // SAFETY: caller contract.
     let Some(f) = (unsafe { fs(f) }) else {
         return TESS_EINVAL;
     };
-    result(f.fs().and_then(|x| x.punch(ino, off, len)), |_| ())
+    result(
+        f.fs()
+            .and_then(|x| x.punch_gen(ino, expected_gen, off, len)),
+        |_| (),
+    )
 }
 
 /// Start a collapse (`collapse`) or insert of `n` blocks at logical
@@ -9431,6 +9481,7 @@ pub unsafe extern "C" fn tess_fs_lookup_ro(
 pub unsafe extern "C" fn tess_fs_read_inline_ro(
     f: *const tess_fs,
     ino: u64,
+    expected_gen: u32,
     out: *mut u8,
     cap: usize,
     out_len: *mut usize,
@@ -9445,7 +9496,7 @@ pub unsafe extern "C" fn tess_fs_read_inline_ro(
     };
     // SAFETY: caller guarantees `out` is writable for `cap` bytes.
     let dst = unsafe { core::slice::from_raw_parts_mut(out, cap) };
-    match x.try_read_inline_ro(ino, dst) {
+    match x.try_read_inline_ro_gen(ino, expected_gen, dst) {
         Some(Ok(Some(n))) => {
             // SAFETY: caller contract.
             unsafe {
@@ -9475,6 +9526,7 @@ pub unsafe extern "C" fn tess_fs_read_inline_ro(
 pub unsafe extern "C" fn tess_fs_map_read_ro(
     f: *const tess_fs,
     ino: u64,
+    expected_gen: u32,
     logical: u64,
     out: *mut tess_loc,
 ) -> i32 {
@@ -9485,7 +9537,7 @@ pub unsafe extern "C" fn tess_fs_map_read_ro(
     let Some(x) = (unsafe { fs_const(f) }).and_then(|f| f.fs.as_ref()) else {
         return TESS_RO_MISS;
     };
-    match x.try_map_read_ro(ino, logical) {
+    match x.try_map_read_ro_gen(ino, expected_gen, logical) {
         Some(Ok(Some((l, a, bytes)))) => {
             // SAFETY: caller contract.
             unsafe {
@@ -9951,6 +10003,7 @@ pub unsafe extern "C" fn tess_fs_read_inline_c(
     f: *const tess_fs,
     op: *mut tess_op,
     ino: u64,
+    expected_gen: u32,
     buf: *mut u8,
     cap: usize,
     out_len: *mut usize,
@@ -9977,13 +10030,16 @@ pub unsafe extern "C" fn tess_fs_read_inline_c(
     };
     let (raw, view) = split_view(ino);
     op.op.view = view;
-    result(x.read_inline_concurrent(&mut op.op, raw, dst), |opt| {
-        // SAFETY: caller contract.
-        unsafe {
-            put(is_inline, u8::from(opt.is_some()));
-            put(out_len, opt.unwrap_or(0));
-        }
-    })
+    result(
+        x.read_inline_concurrent_gen(&mut op.op, raw, expected_gen, dst),
+        |opt| {
+            // SAFETY: caller contract.
+            unsafe {
+                put(is_inline, u8::from(opt.is_some()));
+                put(out_len, opt.unwrap_or(0));
+            }
+        },
+    )
 }
 
 /// Concurrent `&Fs` `write_inline` (§11.2).
@@ -9995,6 +10051,7 @@ pub unsafe extern "C" fn tess_fs_write_inline_c(
     f: *const tess_fs,
     op: *mut tess_op,
     ino: u64,
+    expected_gen: u32,
     off: u64,
     data: *const u8,
     len: usize,
@@ -10030,7 +10087,17 @@ pub unsafe extern "C" fn tess_fs_write_inline_c(
     let ct = (ctime.sec != 0 || ctime.nsec != 0).then(|| ts(ctime));
     op.op.view = None;
     result(
-        x.write_inline_concurrent(&mut op.op, ino, off, src, new_size, mt, ct, ts(now)),
+        x.write_inline_concurrent_gen(
+            &mut op.op,
+            ino,
+            expected_gen,
+            off,
+            src,
+            new_size,
+            mt,
+            ct,
+            ts(now),
+        ),
         // SAFETY: caller contract.
         |ok| unsafe { put(did_inline, u8::from(ok)) },
     )
@@ -10325,6 +10392,7 @@ pub unsafe extern "C" fn tess_fs_free_inode_c(
     f: *const tess_fs,
     op: *mut tess_op,
     ino: u64,
+    expected_gen: u32,
 ) -> i32 {
     // SAFETY: caller contract.
     let ((_, x), Some(op)) = (
@@ -10337,7 +10405,10 @@ pub unsafe extern "C" fn tess_fs_free_inode_c(
         return TESS_EINVAL;
     };
     op.op.view = None;
-    result(x.free_inode_concurrent(&mut op.op, ino), |_| ())
+    result(
+        x.free_inode_concurrent_gen(&mut op.op, ino, expected_gen),
+        |_| (),
+    )
 }
 
 /// Concurrent `&Fs` `setattr` (§11.2).
@@ -10377,6 +10448,7 @@ pub unsafe extern "C" fn tess_fs_setattr_c(
         grow: on(TESS_SET_GROW),
         flags: on(TESS_SET_FLAGS).then_some(s.flags & !TESS_IFL_NO_XATTR),
         bump_heat: on(TESS_SET_HEAT),
+        expected_gen: s.expected_gen,
     };
     op.op.view = None;
     result(
@@ -10396,6 +10468,7 @@ pub unsafe extern "C" fn tess_fs_map_bytes_c(
     f: *const tess_fs,
     op: *mut tess_op,
     ino: u64,
+    expected_gen: u32,
     logical: u64,
     need_bytes: u32,
     create: u32,
@@ -10428,7 +10501,7 @@ pub unsafe extern "C" fn tess_fs_map_bytes_c(
     } else {
         need_bytes
     };
-    match x.map_copies_bytes_concurrent(&mut op.op, raw, logical, nb, how) {
+    match x.map_copies_bytes_concurrent_gen(&mut op.op, raw, expected_gen, logical, nb, how) {
         Ok((_, true)) => TESS_NEED_EXCL,
         Ok((m, false)) => {
             let (l, a, blen, n) =
@@ -10464,6 +10537,7 @@ pub unsafe extern "C" fn tess_fs_map_range_c(
     f: *const tess_fs,
     op: *mut tess_op,
     ino: u64,
+    expected_gen: u32,
     first: u64,
     n: u32,
     loc: *mut tess_loc,
@@ -10484,7 +10558,7 @@ pub unsafe extern "C" fn tess_fs_map_range_c(
     };
     op.op.view = None;
     let bs = x.block_size() as u32;
-    match x.map_whole_range_copies_concurrent(&mut op.op, ino, first, n, true) {
+    match x.map_whole_range_copies_concurrent_gen(&mut op.op, ino, expected_gen, first, n, true) {
         Ok((_, over)) if !over.is_empty() => TESS_NEED_EXCL,
         Ok((v, _)) => {
             for (i, (l, a, u)) in v.iter().enumerate() {
@@ -10519,6 +10593,7 @@ pub unsafe extern "C" fn tess_fs_written_c(
     f: *const tess_fs,
     op: *mut tess_op,
     ino: u64,
+    expected_gen: u32,
     logical: u64,
 ) -> i32 {
     // SAFETY: caller contract.
@@ -10532,7 +10607,10 @@ pub unsafe extern "C" fn tess_fs_written_c(
         return TESS_EINVAL;
     };
     op.op.view = None;
-    result(x.written_concurrent(&mut op.op, ino, logical), |_| ())
+    result(
+        x.written_concurrent_gen(&mut op.op, ino, expected_gen, logical),
+        |_| (),
+    )
 }
 
 /// Concurrent `&Fs` `written_range` (§11.2).
@@ -10544,6 +10622,7 @@ pub unsafe extern "C" fn tess_fs_written_range_c(
     f: *const tess_fs,
     op: *mut tess_op,
     ino: u64,
+    expected_gen: u32,
     first: u64,
     n: u32,
 ) -> i32 {
@@ -10559,7 +10638,7 @@ pub unsafe extern "C" fn tess_fs_written_range_c(
     };
     op.op.view = None;
     result(
-        x.written_range_concurrent(&mut op.op, ino, first, n),
+        x.written_range_concurrent_gen(&mut op.op, ino, expected_gen, first, n),
         |_| (),
     )
 }
@@ -10573,6 +10652,7 @@ pub unsafe extern "C" fn tess_fs_written_csum_c(
     f: *const tess_fs,
     op: *mut tess_op,
     ino: u64,
+    expected_gen: u32,
     logical: u64,
     csum: u32,
 ) -> i32 {
@@ -10588,7 +10668,7 @@ pub unsafe extern "C" fn tess_fs_written_csum_c(
     };
     op.op.view = None;
     result(
-        x.written_csum_concurrent(&mut op.op, ino, logical, csum),
+        x.written_csum_concurrent_gen(&mut op.op, ino, expected_gen, logical, csum),
         |_| (),
     )
 }
@@ -10602,6 +10682,7 @@ pub unsafe extern "C" fn tess_fs_written_range_csum_c(
     f: *const tess_fs,
     op: *mut tess_op,
     ino: u64,
+    expected_gen: u32,
     first: u64,
     n: u32,
     csums: *const u32,
@@ -10626,7 +10707,7 @@ pub unsafe extern "C" fn tess_fs_written_range_csum_c(
     let slice = unsafe { core::slice::from_raw_parts(csums, n as usize) };
     op.op.view = None;
     result(
-        x.written_range_csum_concurrent(&mut op.op, ino, first, slice),
+        x.written_range_csum_concurrent_gen(&mut op.op, ino, expected_gen, first, slice),
         |_| (),
     )
 }

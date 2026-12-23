@@ -1115,6 +1115,10 @@ struct tess_setattr {
    * With `TESS_SET_FLAGS`: every `TESS_IFL_*` bit.
    */
   uint32_t flags;
+  /**
+   * When non-zero, fail with `-ESTALE` if the inode's generation differs (§10.4).
+   */
+  uint32_t expected_gen;
 };
 
 /**
@@ -2438,7 +2442,7 @@ int32_t tess_fs_readlink(struct tess_fs *f,
  * # Safety
  * `f` must be live.
  */
-int32_t tess_fs_free_inode(struct tess_fs *f, uint64_t ino);
+int32_t tess_fs_free_inode(struct tess_fs *f, uint64_t ino, uint32_t expected_gen);
 
 /**
  * # Safety
@@ -2501,6 +2505,7 @@ bool tess_fs_file_ship(const struct tess_fs *f);
  */
 int32_t tess_fs_log_data(struct tess_fs *f,
                          uint64_t ino,
+                         uint32_t expected_gen,
                          uint64_t pos,
                          const uint8_t *data,
                          size_t len,
@@ -2562,6 +2567,7 @@ int32_t tess_fs_map(struct tess_fs *f,
  */
 int32_t tess_fs_map_bytes(struct tess_fs *f,
                           uint64_t ino,
+                          uint32_t expected_gen,
                           uint64_t logical,
                           uint32_t need_bytes,
                           uint32_t create,
@@ -2579,6 +2585,7 @@ int32_t tess_fs_map_bytes(struct tess_fs *f,
  */
 int32_t tess_fs_map_range(struct tess_fs *f,
                           uint64_t ino,
+                          uint32_t expected_gen,
                           uint64_t first,
                           uint32_t n,
                           struct tess_loc *loc,
@@ -2595,6 +2602,7 @@ int32_t tess_fs_map_range(struct tess_fs *f,
  */
 int32_t tess_fs_map_range_for_other(struct tess_fs *f,
                                     uint64_t ino,
+                                    uint32_t expected_gen,
                                     uint64_t first,
                                     uint32_t n,
                                     struct tess_loc *loc,
@@ -2623,7 +2631,11 @@ int32_t tess_fs_note_write_intents(struct tess_fs *f,
  * # Safety
  * `f` must be live.
  */
-int32_t tess_fs_written_range(struct tess_fs *f, uint64_t ino, uint64_t first, uint32_t n);
+int32_t tess_fs_written_range(struct tess_fs *f,
+                              uint64_t ino,
+                              uint32_t expected_gen,
+                              uint64_t first,
+                              uint32_t n);
 
 /**
  * The write of a whole block mapped with `TESS_MAP_WHOLE` is done
@@ -2632,7 +2644,7 @@ int32_t tess_fs_written_range(struct tess_fs *f, uint64_t ino, uint64_t first, u
  * # Safety
  * `f` must be live.
  */
-int32_t tess_fs_written(struct tess_fs *f, uint64_t ino, uint64_t logical);
+int32_t tess_fs_written(struct tess_fs *f, uint64_t ino, uint32_t expected_gen, uint64_t logical);
 
 /**
  * [`tess_fs_written`] recording CRC32C `csum` when `INCOMPAT_DATA_CSUM` is set (§7.6).
@@ -2640,7 +2652,11 @@ int32_t tess_fs_written(struct tess_fs *f, uint64_t ino, uint64_t logical);
  * # Safety
  * `f` must be live.
  */
-int32_t tess_fs_written_csum(struct tess_fs *f, uint64_t ino, uint64_t logical, uint32_t csum);
+int32_t tess_fs_written_csum(struct tess_fs *f,
+                             uint64_t ino,
+                             uint32_t expected_gen,
+                             uint64_t logical,
+                             uint32_t csum);
 
 /**
  * [`tess_fs_written_range`] recording per-block CRC32Cs when `INCOMPAT_DATA_CSUM` is set (§7.6).
@@ -2650,6 +2666,7 @@ int32_t tess_fs_written_csum(struct tess_fs *f, uint64_t ino, uint64_t logical, 
  */
 int32_t tess_fs_written_range_csum(struct tess_fs *f,
                                    uint64_t ino,
+                                   uint32_t expected_gen,
                                    uint64_t first,
                                    uint32_t n,
                                    const uint32_t *csums);
@@ -3094,6 +3111,7 @@ int32_t tess_fs_enable_logical_log(struct tess_fs *f);
  */
 int32_t tess_fs_read_inline(struct tess_fs *f,
                             uint64_t ino,
+                            uint32_t expected_gen,
                             uint8_t *buf,
                             size_t cap,
                             size_t *out_len,
@@ -3111,6 +3129,7 @@ int32_t tess_fs_read_inline(struct tess_fs *f,
  */
 int32_t tess_fs_write_inline(struct tess_fs *f,
                              uint64_t ino,
+                             uint32_t expected_gen,
                              uint64_t off,
                              const uint8_t *data,
                              size_t len,
@@ -3219,7 +3238,12 @@ int32_t tess_fs_orphans(struct tess_fs *f,
  * # Safety
  * `f` must be live; `done` writable.
  */
-int32_t tess_fs_trim(struct tess_fs *f, uint64_t ino, uint64_t from, uint64_t budget, bool *done);
+int32_t tess_fs_trim(struct tess_fs *f,
+                     uint64_t ino,
+                     uint32_t expected_gen,
+                     uint64_t from,
+                     uint64_t budget,
+                     bool *done);
 
 /**
  * Punch a hole over bytes `off..off + len`; dirty cached data of the
@@ -3228,7 +3252,11 @@ int32_t tess_fs_trim(struct tess_fs *f, uint64_t ino, uint64_t from, uint64_t bu
  * # Safety
  * `f` must be live.
  */
-int32_t tess_fs_punch(struct tess_fs *f, uint64_t ino, uint64_t off, uint64_t len);
+int32_t tess_fs_punch(struct tess_fs *f,
+                      uint64_t ino,
+                      uint32_t expected_gen,
+                      uint64_t off,
+                      uint64_t len);
 
 /**
  * Start a collapse (`collapse`) or insert of `n` blocks at logical
@@ -5127,6 +5155,7 @@ int32_t tess_fs_lookup_ro(const struct tess_fs *f,
  */
 int32_t tess_fs_read_inline_ro(const struct tess_fs *f,
                                uint64_t ino,
+                               uint32_t expected_gen,
                                uint8_t *out,
                                size_t cap,
                                size_t *out_len,
@@ -5140,6 +5169,7 @@ int32_t tess_fs_read_inline_ro(const struct tess_fs *f,
  */
 int32_t tess_fs_map_read_ro(const struct tess_fs *f,
                             uint64_t ino,
+                            uint32_t expected_gen,
                             uint64_t logical,
                             struct tess_loc *out);
 
@@ -5304,6 +5334,7 @@ int32_t tess_fs_parent_c(const struct tess_fs *f, struct tess_op *op, uint64_t d
 int32_t tess_fs_read_inline_c(const struct tess_fs *f,
                               struct tess_op *op,
                               uint64_t ino,
+                              uint32_t expected_gen,
                               uint8_t *buf,
                               size_t cap,
                               size_t *out_len,
@@ -5318,6 +5349,7 @@ int32_t tess_fs_read_inline_c(const struct tess_fs *f,
 int32_t tess_fs_write_inline_c(const struct tess_fs *f,
                                struct tess_op *op,
                                uint64_t ino,
+                               uint32_t expected_gen,
                                uint64_t off,
                                const uint8_t *data,
                                size_t len,
@@ -5447,7 +5479,10 @@ int32_t tess_fs_readlink_c(const struct tess_fs *f,
  * # Safety
  * `f` live under shared read lock; `op` live.
  */
-int32_t tess_fs_free_inode_c(const struct tess_fs *f, struct tess_op *op, uint64_t ino);
+int32_t tess_fs_free_inode_c(const struct tess_fs *f,
+                             struct tess_op *op,
+                             uint64_t ino,
+                             uint32_t expected_gen);
 
 /**
  * Concurrent `&Fs` `setattr` (§11.2).
@@ -5472,6 +5507,7 @@ int32_t tess_fs_setattr_c(const struct tess_fs *f,
 int32_t tess_fs_map_bytes_c(const struct tess_fs *f,
                             struct tess_op *op,
                             uint64_t ino,
+                            uint32_t expected_gen,
                             uint64_t logical,
                             uint32_t need_bytes,
                             uint32_t create,
@@ -5488,6 +5524,7 @@ int32_t tess_fs_map_bytes_c(const struct tess_fs *f,
 int32_t tess_fs_map_range_c(const struct tess_fs *f,
                             struct tess_op *op,
                             uint64_t ino,
+                            uint32_t expected_gen,
                             uint64_t first,
                             uint32_t n,
                             struct tess_loc *loc,
@@ -5502,6 +5539,7 @@ int32_t tess_fs_map_range_c(const struct tess_fs *f,
 int32_t tess_fs_written_c(const struct tess_fs *f,
                           struct tess_op *op,
                           uint64_t ino,
+                          uint32_t expected_gen,
                           uint64_t logical);
 
 /**
@@ -5513,6 +5551,7 @@ int32_t tess_fs_written_c(const struct tess_fs *f,
 int32_t tess_fs_written_range_c(const struct tess_fs *f,
                                 struct tess_op *op,
                                 uint64_t ino,
+                                uint32_t expected_gen,
                                 uint64_t first,
                                 uint32_t n);
 
@@ -5525,6 +5564,7 @@ int32_t tess_fs_written_range_c(const struct tess_fs *f,
 int32_t tess_fs_written_csum_c(const struct tess_fs *f,
                                struct tess_op *op,
                                uint64_t ino,
+                               uint32_t expected_gen,
                                uint64_t logical,
                                uint32_t csum);
 
@@ -5537,6 +5577,7 @@ int32_t tess_fs_written_csum_c(const struct tess_fs *f,
 int32_t tess_fs_written_range_csum_c(const struct tess_fs *f,
                                      struct tess_op *op,
                                      uint64_t ino,
+                                     uint32_t expected_gen,
                                      uint64_t first,
                                      uint32_t n,
                                      const uint32_t *csums);

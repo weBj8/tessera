@@ -332,9 +332,10 @@ void tess_forget_acls(struct tess_sb *s, u32 key_type, u64 id)
 	for (ino = first; ino < first + n; ino++) {
 		/* Not waiting for an inode being freed: its ACLs go with it,
 		 * and its eviction may wait for a revoke calling here. */
-		struct inode *inode = tess_icached(s, ino);
+		struct tess_ino_walk w = { .ino = ino };
+		struct inode *inode;
 
-		if (inode) {
+		while ((inode = tess_icached_rcu_next(s, &w))) {
 			forget_all_cached_acls(inode);
 			iput(inode);
 		}
