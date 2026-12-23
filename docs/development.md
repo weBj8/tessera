@@ -169,11 +169,14 @@ and an account whose uid is yours (`tess-s3d/tests/e2e.rs` writes one).
 ### Protocol models
 
 `specs/quint/` holds [Quint](https://quint-lang.org) models of the protocols
-that random tests cover badly. `specs/quint/check.sh` checks them in about a
-minute (run it after changing a protocol or the code it models):
+that random tests cover badly. `specs/quint/check.sh` checks them in a few
+minutes (run it after changing a protocol or the code it models):
 
 - `simulate`: random runs of the model, checking its properties.
-- `exhaust`: every state of a small instance, with TLC.
+- `exhaust`, `exhaust_handover`, `exhaust_recovery`: every state of a small
+  instance, with TLC.
+  `exhaust_long` visits a larger instance of `handover.qnt`; it takes many
+  minutes and runs only when named.
 - `replay`: `crates/tess-mbt` replays random runs of the model on the real
   state machines with `quint-connect` and compares the state after every
   step. Steps named `...Refused` and `...Waits` change nothing in the model:
@@ -182,6 +185,8 @@ minute (run it after changing a protocol or the code it models):
 | Model | Code it is replayed on | Properties |
 | --- | --- | --- |
 | `tokens.qnt` (§9.3–9.5): one whole key, two nodes with two threads each, requests, revokes, timeouts, tokens given back | `TokServer`, `TokClient`, `Acquire` | No two nodes hold the key in conflicting modes; the server knows every token a node trusts |
+| `handover.qnt` (§9.7, §15.2): two keys moving between two managers, views passed over, late reports and grants; no node fails | `Services`, `TokClient` | No two nodes hold a key; the newest manager, its table rebuilt, knows every token a node trusts |
+| `recovery.qnt` (§15.1, §15.2): nodes fail and come back while the file system manager changes; no expel or withdraw | Not replayed | No journal is replayed by two nodes, and no token it names moves before it was |
 
 The exhaustive check proves nothing about the code, and the replay is a test,
 not a proof: together they show that the design is sound for small instances
@@ -190,6 +195,14 @@ the code that the replay should notice is worth trying on a copy.
 
 `crates/tess-mbt` is its own workspace, as `fuzz/`: `cargo test --workspace`
 does not need `quint`.
+
+Failures of nodes are tested on the code itself: `crates/tess-core/tests/recovery.rs`
+runs three nodes through random views, crashes, expels, withdraws and lost
+connections, and checks that no token moves before the journal that names it is
+replayed, that two nodes never replay one journal, and that everything comes
+back in the end. `cargo test` runs 1,500 seeds; after a change to `svc.rs` or
+`tok.rs` run millions (`TESS_SEEDS`, `TESS_FIRST`, `--release`): some bugs showed
+once in two million. `TESS_SEED=n` repeats one run and prints its steps.
 
 `fuzz/` is its own cargo-fuzz workspace (outside `cargo test --workspace`):
 
