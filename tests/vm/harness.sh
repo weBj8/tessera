@@ -504,6 +504,14 @@ single() {
 	log "umount + remount"
 	vm "$v" "umount $mnt && tess fs mount fs1 $mnt"
 	fsops "$v" verify $mnt
+	# Two superblocks would write the same log slot (auto-remount against
+	# a mount by hand).
+	log "mounts at the same time share one superblock"
+	vm "$v" "set -e; umount $mnt; mkdir -p /mnt/par1 /mnt/par2 /mnt/par3
+		for i in 1 2 3; do mount -i -t tessera fs1 /mnt/par\$i & done; wait
+		test \"\$(awk '/ tessera fs1 / {print \$3}' /proc/self/mountinfo | wc -l)\" = 3
+		test \"\$(awk '/ tessera fs1 / {print \$3}' /proc/self/mountinfo | sort -u | wc -l)\" = 1
+		umount /mnt/par1 /mnt/par2 /mnt/par3; tess fs mount fs1 $mnt"
 	log "unlink"
 	fsops "$v" unlink $mnt
 	log "module reload + remount"

@@ -1044,13 +1044,47 @@ static int tess_test_super(struct super_block *sb, struct fs_context *fc)
 	       !strcmp(s->name, fc->source);
 }
 
-static int tess_get_tree(struct fs_context *fc)
+/* A mount in progress: its super block is not found by name yet. */
+struct tess_mounting {
+	struct list_head list;
+	const char *name;
+};
+
+static LIST_HEAD(tess_mountings);
+static DEFINE_SPINLOCK(tess_mountings_lock);
+static DECLARE_WAIT_QUEUE_HEAD(tess_mountings_wq);
+
+static bool tess_mounting_begin(struct tess_mounting *m)
+{
+	struct tess_mounting *o;
+	bool ok = true;
+
+	spin_lock(&tess_mountings_lock);
+	list_for_each_entry(o, &tess_mountings, list) {
+		if (!strcmp(o->name, m->name)) {
+			ok = false;
+			break;
+		}
+	}
+	if (ok)
+		list_add(&m->list, &tess_mountings);
+	spin_unlock(&tess_mountings_lock);
+	return ok;
+}
+
+static void tess_mounting_end(struct tess_mounting *m)
+{
+	spin_lock(&tess_mountings_lock);
+	list_del(&m->list);
+	spin_unlock(&tess_mountings_lock);
+	wake_up_all(&tess_mountings_wq);
+}
+
+static int tess_get_tree_one(struct fs_context *fc)
 {
 	struct super_block *sb;
 	int err;
 
-	if (!fc->source)
-		return invalfc(fc, "file system name required");
 	sb = sget_fc(fc, tess_test_super, set_anon_super_fc);
 	if (IS_ERR(sb))
 		return PTR_ERR(sb);
@@ -1064,6 +1098,24 @@ static int tess_get_tree(struct fs_context *fc)
 	}
 	fc->root = dget(sb->s_root);
 	return 0;
+}
+
+static int tess_get_tree(struct fs_context *fc)
+{
+	struct tess_mounting m;
+	int err;
+
+	if (!fc->source)
+		return invalfc(fc, "file system name required");
+	/* One at a time: two super blocks of a file system would write the
+	 * same log slot and answer for each other's tokens. */
+	m.name = fc->source;
+	err = wait_event_killable(tess_mountings_wq, tess_mounting_begin(&m));
+	if (err)
+		return err;
+	err = tess_get_tree_one(fc);
+	tess_mounting_end(&m);
+	return err;
 }
 
 enum { Opt_errors };
