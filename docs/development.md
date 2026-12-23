@@ -187,6 +187,8 @@ minutes (run it after changing a protocol or the code it models):
 | `tokens.qnt` (§9.3–9.5): one whole key, two nodes with two threads each, requests, revokes, timeouts, tokens given back | `TokServer`, `TokClient`, `Acquire` | No two nodes hold the key in conflicting modes; the server knows every token a node trusts |
 | `handover.qnt` (§9.7, §15.2): two keys moving between two managers, views passed over, late reports and grants; no node fails | `Services`, `TokClient` | No two nodes hold a key; the newest manager, its table rebuilt, knows every token a node trusts |
 | `recovery.qnt` (§15.1, §15.2): nodes fail and come back while the file system manager changes; no expel or withdraw | Not replayed | No journal is replayed by two nodes, and no token it names moves before it was |
+| `nsd_settle.qnt` (§13.5, §14.4): two clients sharing a block via a write token, delayed/reordered remote NSD writes, `NsdSettle`, client expulsion and server disk lease expiry | Not replayed | No late write overwrites a newer write on disk, and no write executes without a valid server lease |
+| `inode_reuse.qnt` (§10.4): two nodes, inode reuse with monotonic generation, coexisting generations in icache, orphan reaping/reclaim, `Range` revokes and delayed writeback | Not replayed | No live file ever holds bytes from an older generation, and no freed inode leaves non-dead dirty pages behind |
 
 The exhaustive check proves nothing about the code, and the replay is a test,
 not a proof: together they show that the design is sound for small instances

@@ -13,7 +13,7 @@ cd "$(dirname "$0")"
 root=$(cd ../.. && pwd)
 export no_proxy="${no_proxy:+$no_proxy,}localhost,127.0.0.1"
 
-specs=(tokens handover recovery)
+specs=(tokens handover recovery nsd_settle inode_reuse)
 
 simulate() {
 	local s
@@ -37,6 +37,10 @@ exhaust() { verify tokens stepFew 8871; }
 exhaust_handover() { verify handover stepFewer 8872; }
 # Four views, one node failing: 4.5 million states.
 exhaust_recovery() { verify recovery step 8874; }
+# Remote NSD writes with NsdSettle and lease/view fencing.
+exhaust_nsd_settle() { verify nsd_settle step 8875; }
+# Inode reuse, generation checks, orphan freeing and Range revokes.
+exhaust_inode_reuse() { verify inode_reuse step 8876; }
 # Four views: tens of millions of states, many minutes. Only when named.
 exhaust_long() { verify handover stepFew 8873; }
 replay() {
@@ -46,11 +50,11 @@ replay() {
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 steps=("$@")
-[ ${#steps[@]} -gt 0 ] || steps=(simulate exhaust exhaust_handover exhaust_recovery replay)
+[ ${#steps[@]} -gt 0 ] || steps=(simulate exhaust exhaust_handover exhaust_recovery exhaust_nsd_settle exhaust_inode_reuse replay)
 for s in "${specs[@]}"; do quint typecheck "$s.qnt"; done
 pids=()
 for s in "${steps[@]}"; do
-	case $s in simulate | exhaust | exhaust_handover | exhaust_recovery | exhaust_long | replay) ;; *) echo "unknown step $s" >&2; exit 2 ;; esac
+	case $s in simulate | exhaust | exhaust_handover | exhaust_recovery | exhaust_nsd_settle | exhaust_inode_reuse | exhaust_long | replay) ;; *) echo "unknown step $s" >&2; exit 2 ;; esac
 	("$s") >"$out/$s" 2>&1 &
 	pids+=($!)
 done
