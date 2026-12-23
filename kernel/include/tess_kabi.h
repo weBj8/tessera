@@ -5926,8 +5926,28 @@ int32_t tess_node_alloc_report(struct tess_node *n,
                                size_t len);
 
 /**
- * Whether the token server took the withdraw of `fs_id`; with `forget`,
- * drop that (the mount is gone).
+ * This node's mount of `fs_id` withdraws (§15.5): from now on revokes are
+ * refused until the token server took that. To be called before the mount
+ * forgets its tokens or is marked, under the same hold of the node lock;
+ * [`tess_node_tok_withdraw`] follows once its last write has ended.
+ *
+ * # Safety
+ * `n` must be live; `fs_id` readable for 16 bytes.
+ */
+void tess_node_withdraw_begin(struct tess_node *n, const uint8_t *fs_id);
+
+/**
+ * Whether a withdraw of `fs_id` is not taken yet, its mount gone or not: a
+ * new mount must wait.
+ *
+ * # Safety
+ * `n` must be live; `fs_id` readable for 16 bytes.
+ */
+uint8_t tess_node_withdraw_pending(struct tess_node *n, const uint8_t *fs_id);
+
+/**
+ * Whether the token server took the withdraw of `fs_id`; with `forget`, the
+ * mount is gone and wrote its last: a withdraw not taken yet goes on.
  *
  * # Safety
  * `n` must be live; `fs_id` readable for 16 bytes.

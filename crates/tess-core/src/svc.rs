@@ -10,7 +10,7 @@
 //! with the matching method. Token server requests are answered here.
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -238,6 +238,21 @@ struct AcqState {
     after_withdraw: bool,
 }
 
+/// A withdraw not acknowledged yet (§15.5).
+#[derive(Debug, Clone, Copy, Default)]
+struct Withdrawing {
+    /// The mount writes no more: the FSM may be told.
+    stopped: bool,
+    /// The mount is gone: nobody asks for the acknowledgement.
+    gone: bool,
+    /// Last sent to this FSM, at this time: a call may get lost with its
+    /// connection.
+    sent: Option<(NodeId, u64)>,
+}
+
+/// A withdraw not acknowledged is sent again after this time.
+const WITHDRAW_EVERY_NS: u64 = 1_000_000_000;
+
 #[derive(Debug)]
 pub struct Services {
     node: Node,
@@ -293,8 +308,9 @@ pub struct Services {
     /// Requests about recoveries that this node cannot answer before it is
     /// at a newer view, has its reports, or stopped a replay (§15.2).
     held_requests: Vec<Request>,
-    /// Revokes given to the embedder and not answered yet.
-    revokes_in: BTreeSet<(NodeId, u64)>,
+    /// Revokes given to the embedder and not answered yet, and their file
+    /// systems.
+    revokes_in: BTreeMap<(NodeId, u64), [u8; 16]>,
     /// By file system and shard: the least sequence of a grant to take, that
     /// of the last manager this node reported to. The mount's own table
     /// (`TokClient`) knows it too, but not of reports made before the mount.
@@ -320,9 +336,9 @@ pub struct Services {
     /// File systems whose withdraw the FSM acknowledged.
     /// Whether its journal is known to be replayed since.
     withdrawn: BTreeMap<[u8; 16], bool>,
-    /// Withdraws taken by an FSM that was replaced before that was known: the
-    /// new one is told.
-    withdraw_again: BTreeSet<[u8; 16]>,
+    /// Withdraws the FSM has not acknowledged, or one replaced before that
+    /// was known: until then this node must not say it holds nothing.
+    withdrawing: BTreeMap<[u8; 16], Withdrawing>,
     /// Allocation records of the file systems whose FSM runs here (§10.7).
     allocs: BTreeMap<[u8; 16], AllocMgr>,
     /// Debugging aid: token server decisions on the keys of this inode
@@ -424,7 +440,7 @@ impl Services {
             replaying: BTreeMap::new(),
             unsure: alloc::collections::BTreeSet::new(),
             held_requests: Vec::new(),
-            revokes_in: BTreeSet::new(),
+            revokes_in: BTreeMap::new(),
             floors: BTreeMap::new(),
             report_fs: BTreeMap::new(),
             rec_notify: BTreeMap::new(),
@@ -436,7 +452,7 @@ impl Services {
             unresponsive_fs: BTreeMap::new(),
             now_ns: 0,
             withdrawn: BTreeMap::new(),
-            withdraw_again: BTreeSet::new(),
+            withdrawing: BTreeMap::new(),
             allocs: BTreeMap::new(),
             trace_ino: 0,
             trace: VecDeque::new(),
@@ -541,7 +557,13 @@ impl Services {
             let other_fsm = self.fsm_at.get(&r.fs_id).is_some_and(|f| *f != fsm);
             if r.epoch <= epoch && other_fsm && self.withdrawn.get(&r.fs_id) == Some(&false) {
                 self.withdrawn.remove(&r.fs_id);
-                self.withdraw_again.insert(r.fs_id);
+                self.withdrawing.insert(
+                    r.fs_id,
+                    Withdrawing {
+                        stopped: true,
+                        ..Withdrawing::default()
+                    },
+                );
             }
             // Roles of a view to come: the old ones hold until it is
             // installed. If the view moved on without them, whose the
@@ -1368,8 +1390,10 @@ impl Services {
             && fs.is_some_and(|f| self.is_fsm(&f) && self.ts.fsm_awaits_reports(&f));
         // Withdrawn, and the FSM does not know: only itself may hear that
         // nothing is held, as for a revoke (§15.5).
-        let withdrawn =
-            unreplayed && failed && fs.is_some_and(|f| !self.withdrawn.contains_key(&f));
+        let withdrawn = unreplayed
+            && fs.is_some_and(|f| {
+                self.withdrawing.contains_key(&f) || failed && !self.withdrawn.contains_key(&f)
+            });
         let to_fsm = fs
             .and_then(|f| self.roles.get(&f))
             .is_some_and(|r| r.token_server == from);
@@ -1649,6 +1673,7 @@ impl Services {
         if reborn {
             self.expelled = false;
             self.forget_asked();
+            self.withdraws_done();
             let served: Vec<[u8; 16]> = self.serving.keys().copied().collect();
             for fs in served {
                 self.ts.forget_fs(&fs);
@@ -2345,7 +2370,7 @@ impl Services {
                 self.reply(r.from, r.xid, &Body::TokRevokeBusyReply(Empty {}), &[]);
             }
             (Body::TokRevoke(v), Some(fs)) => {
-                self.revokes_in.insert((r.from, r.xid));
+                self.revokes_in.insert((r.from, r.xid), fs);
                 self.out.push_back(Out::Revoke {
                     from: r.from,
                     xid: r.xid,
@@ -2538,7 +2563,9 @@ impl Services {
     /// Answer an [`Out::Revoke`] with an encoded `TokRevokeReply`.
     pub fn tok_revoke_reply(&mut self, from: NodeId, xid: u64, reply: &[u8]) {
         // Expelled since it came, or still: the tokens of then are forgotten.
-        if self.expelled || !self.revokes_in.remove(&(from, xid)) {
+        // So are those of a mount that withdraws.
+        let fs = self.revokes_in.remove(&(from, xid));
+        if self.expelled || fs.is_none_or(|f| self.withdrawing.contains_key(&f)) {
             self.tok_revoke_refuse(from, xid);
             return;
         }
@@ -2926,7 +2953,7 @@ impl Services {
 
     fn outdated(&self, cookie: u64, seq: u64) -> bool {
         self.acquires.get(&cookie).is_some_and(|a| {
-            self.withdraw_again.contains(&a.fs_id) || self.below_floor(&a.fs_id, &a.op.key(), seq)
+            self.withdrawing.contains_key(&a.fs_id) || self.below_floor(&a.fs_id, &a.op.key(), seq)
         })
     }
 
@@ -2972,6 +2999,7 @@ impl Services {
         // will not come back as another incarnation than the first.
         self.expelled = self.node.epoch() > 0;
         self.forget_asked();
+        self.withdraws_done();
     }
 
     /// Revokes and report questions not answered yet are of the last life of
@@ -2992,14 +3020,33 @@ impl Services {
             .reply(from, xid, svc, code, TessErr::Recovering, &[], &[]);
     }
 
-    /// This node's mount of `fs_id` withdrew after an I/O error (§15.5):
-    /// ask its token server to recover its journal and free its tokens.
-    /// Fire and forget: the caller repeats it until unmount (idempotent).
+    /// This node failed as a whole: its journals are replayed for that.
+    fn withdraws_done(&mut self) {
+        self.withdrawn.clear();
+        self.withdrawing.clear();
+        self.calls
+            .retain(|_, p| !matches!(p, Pending::Withdraw { .. }));
+    }
+
+    /// This node's mount of `fs_id` withdraws (§15.5). To be called before
+    /// it forgets its tokens or is hidden from revokes: from now on they are
+    /// refused. [`Services::tok_withdraw`] follows once it writes no more.
+    pub fn withdraw_begin(&mut self, fs_id: [u8; 16]) {
+        self.withdrawn.remove(&fs_id);
+        self.withdrawing.insert(fs_id, Withdrawing::default());
+    }
+
+    /// This node's mount of `fs_id` withdrew (§15.5) and writes no more: ask
+    /// its token server to recover its journal and free its tokens. Repeated
+    /// at every tick until acknowledged.
     pub fn tok_withdraw(&mut self, server: NodeId, fs_id: [u8; 16]) {
         if self.withdrawn.contains_key(&fs_id) {
             return;
         }
         let dst = self.resolve_fsm(server, &fs_id);
+        let w = self.withdrawing.entry(fs_id).or_default();
+        w.stopped = true;
+        w.sent = Some((dst, self.now_ns));
         let _ = self.call(
             dst,
             &Body::TokWithdraw(tess_proto::msg::TokWithdraw { reason: 0 }),
@@ -3010,11 +3057,18 @@ impl Services {
     }
 
     fn repeat_withdraws(&mut self) {
-        for fs in self.withdraw_again.clone() {
-            let sent = |p: &Pending| matches!(p, Pending::Withdraw { fs_id, .. } if *fs_id == fs);
-            if !self.calls.values().any(sent) {
-                self.tok_withdraw(0, fs);
+        let mut due = Vec::new();
+        for (fs, w) in &self.withdrawing {
+            let fsm = self.resolve_fsm(0, fs);
+            let waits = w.sent.is_some_and(|(to, at)| {
+                to == fsm && self.now_ns.saturating_sub(at) < WITHDRAW_EVERY_NS
+            });
+            if w.stopped && !waits {
+                due.push(*fs);
             }
+        }
+        for fs in due {
+            self.tok_withdraw(0, fs);
         }
     }
 
@@ -3024,19 +3078,33 @@ impl Services {
         self.withdrawn.contains_key(fs_id)
     }
 
-    /// The withdrawn mount of `fs_id` is gone (unmounted).
+    /// Whether a withdraw of `fs_id` is not acknowledged yet, its mount
+    /// gone or not: a new mount must wait.
+    pub fn withdraw_pending(&self, fs_id: &[u8; 16]) -> bool {
+        self.withdrawing.contains_key(fs_id)
+    }
+
+    /// The withdrawn mount of `fs_id` is gone (unmounted). If its withdraw
+    /// is not acknowledged yet, that goes on.
     pub fn withdraw_forget(&mut self, fs_id: &[u8; 16]) {
-        self.withdrawn.remove(fs_id);
-        self.withdraw_again.remove(fs_id);
-        // An answer still on its way is none to the next mount.
-        self.calls
-            .retain(|_, p| !matches!(p, Pending::Withdraw { fs_id: f, .. } if f == fs_id));
+        if let Some(w) = self.withdrawing.get_mut(fs_id) {
+            w.stopped = true;
+            w.gone = true;
+        } else if self.withdrawn.remove(fs_id).is_some() {
+            // An answer still on its way is none to the next mount.
+            self.calls
+                .retain(|_, p| !matches!(p, Pending::Withdraw { fs_id: f, .. } if f == fs_id));
+        }
     }
 
     /// Give tokens of `fs_id` back whole, each key with the grant given back
     /// (`TokRelinquish`), fire and forget. With `server == 0`, routes each
     /// key to its current token shard (§9.7).
     pub fn tok_relinquish(&mut self, server: NodeId, fs_id: [u8; 16], given: Vec<(TokenKey, u64)>) {
+        // The replay of its journal releases them, not before.
+        if self.withdrawing.contains_key(&fs_id) {
+            return;
+        }
         let mut by_dst: BTreeMap<NodeId, Vec<(TokenKey, u64)>> = BTreeMap::new();
         if server != 0 {
             by_dst.insert(server, given);
@@ -3100,9 +3168,17 @@ impl Services {
             Pending::Withdraw { fs_id, fsm } => {
                 // One replaced meanwhile will not replay the journal.
                 let current = self.roles.get(&fs_id).is_none_or(|r| r.token_server == fsm);
-                if status == TessErr::Ok && current {
-                    self.withdraw_again.remove(&fs_id);
-                    self.withdrawn.insert(fs_id, false);
+                // Asked twice, the second answer is for nothing.
+                if status == TessErr::Ok
+                    && current
+                    && let Some(w) = self.withdrawing.remove(&fs_id)
+                {
+                    if !w.gone {
+                        self.withdrawn.insert(fs_id, false);
+                    }
+                    self.calls.retain(
+                        |_, p| !matches!(p, Pending::Withdraw { fs_id: f, .. } if *f == fs_id),
+                    );
                 }
             }
             Pending::RecNotify { fs_id, node, dst } => {

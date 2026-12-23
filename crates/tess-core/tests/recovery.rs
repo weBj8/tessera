@@ -231,7 +231,8 @@ impl Sim {
         self.now += ns;
         self.hosts[i].svc.tick(self.now);
         let h = &mut self.hosts[i];
-        if h.withdrawn && !h.svc.withdraw_acked(&FS) {
+        // Once the writes it had started have ended.
+        if h.withdrawn && !h.svc.withdraw_acked(&FS) && self.rng.one_in(2) {
             h.svc.tok_withdraw(0, FS);
         }
         self.drain();
@@ -406,14 +407,11 @@ impl Sim {
                 ticket,
                 ..
             } => {
-                if h.withdrawn && !h.svc.withdraw_acked(&FS) {
-                    h.svc.tok_revoke_refuse(from, xid);
-                } else {
-                    let idle = !h.asked.values().any(|k| *k == key);
-                    let _ = h.tok.begin_revoke(&key, true);
-                    let r = h.tok.end_revoke_idle(ticket, key, want_mode, idle);
-                    h.svc.tok_revoke_reply(from, xid, &r.to_vec().unwrap());
-                }
+                // Withdrawn or gone, too: that is for `Services` to refuse.
+                let idle = !h.asked.values().any(|k| *k == key);
+                let _ = h.tok.begin_revoke(&key, true);
+                let r = h.tok.end_revoke_idle(ticket, key, want_mode, idle);
+                h.svc.tok_revoke_reply(from, xid, &r.to_vec().unwrap());
             }
             Out::Report {
                 from, xid, cursor, ..
@@ -555,7 +553,7 @@ impl Sim {
     fn want(&mut self, i: usize, k: usize) {
         if self.hosts[i].mounted {
             self.ask(i, keys()[k], Mode::Xw);
-        } else {
+        } else if !self.hosts[i].svc.withdraw_pending(&FS) {
             self.ask(i, MOUNT, Mode::Ro);
         }
     }
@@ -567,9 +565,6 @@ impl Sim {
             return;
         }
         if h.withdrawn {
-            if !h.svc.withdraw_acked(&FS) {
-                return;
-            }
             h.svc.withdraw_forget(&FS);
         } else {
             let given: Vec<_> = keys()
@@ -598,9 +593,9 @@ impl Sim {
                 self.dirty[i].insert(k);
             }
         }
+        h.svc.withdraw_begin(FS);
         h.tok = TokClient::new();
         h.withdrawn = true;
-        h.svc.tok_withdraw(0, FS);
         self.note(|| format!("node {} withdraws", i + 1));
         self.drain();
     }

@@ -574,6 +574,10 @@ struct tess_sb {
 	/* Withdrawn after a metadata I/O error (§15.5): tokens forgotten,
 	 * the token server has another node replay this node's journal. */
 	bool withdrawn;
+	/* Writes started and not ended: a withdraw is reported once there
+	 * are none, else one could land after the journal was replayed and
+	 * others changed the block (tess_write_enter). */
+	atomic_t writes;
 	/* Detached by a newer mount while lazy-unmounted. */
 	bool retired;
 	struct delayed_work withdraw_work;
@@ -1510,6 +1514,7 @@ struct tess_rw_async {
 	int np;
 	u64 t0;
 	bool fast;
+	bool writes;			/* counted in s->writes */
 	atomic_t pending;
 	void (*end)(struct tess_rw_async *a);
 };

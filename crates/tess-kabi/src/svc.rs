@@ -601,8 +601,37 @@ pub unsafe extern "C" fn tess_node_alloc_report(
     0
 }
 
-/// Whether the token server took the withdraw of `fs_id`; with `forget`,
-/// drop that (the mount is gone).
+/// This node's mount of `fs_id` withdraws (§15.5): from now on revokes are
+/// refused until the token server took that. To be called before the mount
+/// forgets its tokens or is marked, under the same hold of the node lock;
+/// [`tess_node_tok_withdraw`] follows once its last write has ended.
+///
+/// # Safety
+/// `n` must be live; `fs_id` readable for 16 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_withdraw_begin(n: *mut tess_node, fs_id: *const u8) {
+    // SAFETY: caller contract.
+    if let (Some(n), Some(fs)) = (unsafe { node(n) }, unsafe { id16(fs_id) }) {
+        n.svc.withdraw_begin(fs);
+    }
+}
+
+/// Whether a withdraw of `fs_id` is not taken yet, its mount gone or not: a
+/// new mount must wait.
+///
+/// # Safety
+/// `n` must be live; `fs_id` readable for 16 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_withdraw_pending(n: *mut tess_node, fs_id: *const u8) -> u8 {
+    // SAFETY: caller contract.
+    match (unsafe { node(n) }, unsafe { id16(fs_id) }) {
+        (Some(n), Some(fs)) => u8::from(n.svc.withdraw_pending(&fs)),
+        _ => 0,
+    }
+}
+
+/// Whether the token server took the withdraw of `fs_id`; with `forget`, the
+/// mount is gone and wrote its last: a withdraw not taken yet goes on.
 ///
 /// # Safety
 /// `n` must be live; `fs_id` readable for 16 bytes.

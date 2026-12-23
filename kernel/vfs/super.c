@@ -484,6 +484,43 @@ void tess_bufs_free(struct tess_sb *s)
 		kvfree(s->bufs[--s->n_bufs]);
 }
 
+/*
+ * The mount withdraws (§15.5): no write starts from here on, and revokes are
+ * refused until the token server took it. With `expel` every operation
+ * fails. The core learns it first: a revoke that finds no mount would be
+ * answered "nothing held", the journal not replayed yet.
+ */
+static void tess_withdraw_mark(struct tess_sb *s, bool expel)
+{
+	tess_ctl_lock();
+	if (!READ_ONCE(s->withdrawn)) {
+		tess_node_withdraw_begin(tm.node, s->fs_id);
+		WRITE_ONCE(s->withdrawn, true);
+	}
+	if (expel)
+		WRITE_ONCE(s->expelled, true);
+	tess_ctl_unlock();
+}
+
+/* A withdrawn mount goes away: the node goes on with the withdraw. */
+static void tess_withdraw_leave(struct tess_sb *s)
+{
+	if (tess_withdrawn_unacked(s)) {
+		/* None is to be given back, the journal not replayed. */
+		tess_lock(s);
+		tess_tok_all_lock(s);
+		tess_fs_withdraw(s->fs);
+		tess_tok_all_unlock(s);
+		tess_unlock(s);
+	}
+	smp_mb();
+	while (atomic_read(&s->writes))
+		msleep(20);
+	mutex_lock(&tm.lock);
+	tess_node_withdraw_acked(tm.node, s->fs_id, true);
+	mutex_unlock(&tm.lock);
+}
+
 static void tess_put_super(struct super_block *sb)
 {
 	struct tess_sb *s = TESS_SB(sb);
@@ -510,11 +547,8 @@ static void tess_put_super(struct super_block *sb)
 	cancel_work_sync(&s->reclaim_work);
 	if (READ_ONCE(s->withdrawn)) {
 		/* Another node replays (or replayed) its journal. */
-		if (!READ_ONCE(s->retired)) {
-			mutex_lock(&tm.lock);
-			tess_node_withdraw_acked(tm.node, s->fs_id, true);
-			mutex_unlock(&tm.lock);
-		}
+		if (!READ_ONCE(s->retired))
+			tess_withdraw_leave(s);
 		pr_info("tessera: withdrawn file system %16phN unmounted\n",
 			s->fs_id);
 		tess_sb_free(s);
@@ -527,11 +561,18 @@ static void tess_put_super(struct super_block *sb)
 		err = TESS_RUN(s, tess_fs_unmount(s->fs, tess_now()));
 		tess_meta_end(s);
 	}
-	if (err)
-		pr_err("tessera: unmount failed, journal replay at next mount: %d\n",
+	if (err) {
+		pr_err("tessera: unmount failed, its journal has to be replayed: %d\n",
 		       err);
-	else
+		/* It may name what is not home. Expelled: replayed for that,
+		 * or checkpointed by a shutdown. */
+		if (!READ_ONCE(s->expelled)) {
+			tess_withdraw_mark(s, false);
+			tess_withdraw_leave(s);
+		}
+	} else {
 		pr_info("tessera: unmounted cleanly\n");
+	}
 	tess_sb_free(s);
 	sb->s_fs_info = NULL;
 }
@@ -557,6 +598,15 @@ int tess_shutdown(struct super_block *sb, u32 flags)
 	tess_lock(s);
 	err = TESS_RUN(s, tess_fs_shutdown(s->fs,
 					   flags != FS_SHUTDOWN_FLAGS_NOLOGFLUSH));
+	if (err) {
+		/* The journal may name what is not written home: another
+		 * node has to replay it before the tokens go. */
+		tess_withdraw_mark(s, true);
+		tess_tok_all_lock(s);
+		tess_fs_withdraw(s->fs);
+		tess_tok_all_unlock(s);
+		queue_delayed_work(tm.wq, &s->withdraw_work, 0);
+	}
 	WRITE_ONCE(s->expelled, true);
 	wake_up_all(&s->jnl_wq);
 	wake_up_all(&s->reap_wq);
@@ -632,9 +682,19 @@ static void tess_withdraw_work(struct work_struct *w)
 					 withdraw_work);
 	bool acked;
 
-	if (READ_ONCE(s->retired))
+	/* Not before the last write ended: `withdrawn` lets none start. */
+	if (atomic_read(&s->writes)) {
+		if (READ_ONCE(s->mounted))
+			queue_delayed_work(tm.wq, &s->withdraw_work, HZ / 20);
 		return;
+	}
+	smp_mb();
 	tess_ctl_lock();
+	/* Under the lock: the new mount's journal must not be replayed. */
+	if (READ_ONCE(s->retired)) {
+		tess_ctl_unlock();
+		return;
+	}
 	acked = tess_node_withdraw_acked(tm.node, s->fs_id, false);
 	if (!acked) {
 		tess_node_tok_withdraw(tm.node, s->fs_id);
@@ -688,7 +748,7 @@ void tess_check_errors(struct tess_sb *s)
 	}
 	if (READ_ONCE(s->withdrawn) || READ_ONCE(s->expelled))
 		return;
-	WRITE_ONCE(s->withdrawn, true);
+	tess_withdraw_mark(s, false);
 	wake_up_all(&s->reap_wq);
 	atomic_long_inc(&s->meta_gen);
 	tess_tok_all_lock(s);
@@ -712,8 +772,7 @@ int tess_withdraw_fs(const u8 fs_id[16])
 
 	if (!s)
 		return -ENOENT;
-	WRITE_ONCE(s->withdrawn, true);
-	WRITE_ONCE(s->expelled, true);
+	tess_withdraw_mark(s, true);
 	wake_up_all(&s->jnl_wq);
 	wake_up_all(&s->reap_wq);
 	atomic_long_inc(&s->meta_gen);
@@ -752,42 +811,34 @@ static const struct super_operations tess_sops = {
 };
 
 /*
- * Detach any lingering withdrawn mount of `fs_id` (left behind by a lazy
- * unmount while open files remain) and wait for the token server to
- * acknowledge its withdraw before a fresh mount registers (§15.5).
+ * Wait for the token server to take a withdraw of `fs_id`, its mount gone or
+ * not, before a fresh mount registers (§15.5), then detach the withdrawn
+ * mount a lazy unmount left behind while files stay open. That one reports
+ * its withdraw until then.
  */
 static int tess_retire_withdrawn(const u8 fs_id[16])
 {
 	struct tess_sb *old;
-	bool found = false, expelled = false;
+	bool pending;
 
-	mutex_lock(&tm.mounts_lock);
-	list_for_each_entry(old, &tm.mounts, list) {
-		if (!memcmp(old->fs_id, fs_id, 16) &&
-		    READ_ONCE(old->withdrawn)) {
-			WRITE_ONCE(old->retired, true);
-			expelled = READ_ONCE(old->expelled);
-			list_del_init(&old->list);
-			found = true;
-			break;
-		}
-	}
-	mutex_unlock(&tm.mounts_lock);
-	if (!found || expelled)
-		return 0;
 	for (;;) {
-		bool acked;
-
+		mutex_lock(&tm.mounts_lock);
 		tess_ctl_lock();
-		acked = tess_node_withdraw_acked(tm.node, fs_id, false);
-		if (!acked) {
-			tess_node_tok_withdraw(tm.node, fs_id);
-			tess_run_actions();
-		} else {
+		pending = tess_node_withdraw_pending(tm.node, fs_id);
+		if (!pending) {
+			list_for_each_entry(old, &tm.mounts, list) {
+				if (memcmp(old->fs_id, fs_id, 16) ||
+				    !READ_ONCE(old->withdrawn))
+					continue;
+				WRITE_ONCE(old->retired, true);
+				list_del_init(&old->list);
+				break;
+			}
 			tess_node_withdraw_acked(tm.node, fs_id, true);
 		}
 		tess_ctl_unlock();
-		if (acked)
+		mutex_unlock(&tm.mounts_lock);
+		if (!pending)
 			return 0;
 		if (msleep_interruptible(200))
 			return -ERESTARTSYS;
@@ -917,6 +968,11 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	}
 	if (err) {
 		pr_err("tessera: mount of %s failed: %d\n", fc->source, err);
+		/* The journal was open: it may name what is not home. */
+		if (tess_fs_failed(s->fs)) {
+			tess_withdraw_mark(s, false);
+			tess_withdraw_leave(s);
+		}
 		tess_sb_free(s);
 		return err;
 	}
@@ -1098,6 +1154,12 @@ static void tess_kill_sb(struct super_block *sb)
 		cancel_delayed_work_sync(&s->withdraw_work);
 		cancel_work_sync(&s->shed_work);
 		cancel_work_sync(&s->reclaim_work);
+		/* As in tess_put_super. */
+		if (READ_ONCE(s->withdrawn) ||
+		    (tess_fs_failed(s->fs) && !READ_ONCE(s->expelled))) {
+			tess_withdraw_mark(s, false);
+			tess_withdraw_leave(s);
+		}
 		tess_sb_free(s);
 	}
 }

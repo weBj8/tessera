@@ -281,6 +281,35 @@ static u32 member_state(struct tess_sb *s, struct tess_member *m)
  * on). */
 #define TESS_MEMBER_RETRY_MS (tess_tp.member_retry_ms)
 
+/* No I/O of the mount any more: expelled, or a write and it withdrew. */
+static bool io_stopped(struct tess_sb *s, bool write)
+{
+	return s && (READ_ONCE(s->expelled) ||
+		     (write && READ_ONCE(s->withdrawn)));
+}
+
+/*
+ * A write of the mount starts, unless it was expelled or withdrew (§15.5);
+ * its withdraw waits for tess_write_exit.
+ */
+static bool tess_write_enter(struct tess_sb *s)
+{
+	atomic_inc(&s->writes);
+	/* Counted before the flags are read: tess_withdraw_work reads them
+	 * the other way round. */
+	smp_mb__after_atomic();
+	if (likely(!io_stopped(s, true)))
+		return true;
+	atomic_dec(&s->writes);
+	return false;
+}
+
+static void tess_write_exit(struct tess_sb *s)
+{
+	smp_mb__before_atomic();
+	atomic_dec(&s->writes);
+}
+
 /*
  * Errors of a remote member that pass: its server is restarting, moving
  * to a new epoch, reconnecting or recovering. Retried until it answers,
@@ -319,7 +348,7 @@ static int nsd_rw(struct tess_sb *s, struct tess_member *m, u64 off,
 			 * accept), a retry would land an old write over what
 			 * the others wrote since (chaos: a network cut).
 			 */
-			if (s && READ_ONCE(s->expelled))
+			if (io_stopped(s, write))
 				return -EIO;
 			err = tess_nsd_call_once(m->server, m->nsd_id,
 						 write ? TESS_SERVE_WRITE :
@@ -427,7 +456,7 @@ static int member_rw_s(struct tess_sb *s, struct tess_member *m, u64 off,
 
 	if (m->bdev_file) {
 		for (;;) {
-			if (s && READ_ONCE(s->expelled))
+			if (io_stopped(s, write))
 				return -EIO;
 			if (tess_local_io_enter()) {
 				err = tess_bdev_rw(file_bdev(m->bdev_file),
@@ -442,7 +471,7 @@ static int member_rw_s(struct tess_sb *s, struct tess_member *m, u64 off,
 	} else {
 		err = nsd_rw(s, m, off, buf, len, write);
 	}
-	if (err == -EIO && !(s && READ_ONCE(s->expelled))) {
+	if (err == -EIO && !io_stopped(s, write)) {
 		pr_warn_ratelimited("tessera: NSD %16phN: I/O error, reporting it failing\n",
 				    m->nsd_id);
 		tess_report_failing(m->nsd_id);
@@ -555,8 +584,8 @@ static void disk_written(struct tess_disk *d, size_t len, enum tess_wcls cls)
 	}
 }
 
-static int disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf,
-		   size_t len, bool write, enum tess_wcls cls)
+static int disk_rw_run(struct tess_sb *s, u32 disk, u64 off, void *buf,
+		       size_t len, bool write, enum tess_wcls cls)
 {
 	struct tess_disk *d;
 	int sel, err, first_err = -EIO;
@@ -604,6 +633,20 @@ static int disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf,
 			first_err = err;
 	}
 	return first_err;
+}
+
+static int disk_rw(struct tess_sb *s, u32 disk, u64 off, void *buf,
+		   size_t len, bool write, enum tess_wcls cls)
+{
+	int err;
+
+	if (!write)
+		return disk_rw_run(s, disk, off, buf, len, false, cls);
+	if (!tess_write_enter(s))
+		return -EIO;
+	err = disk_rw_run(s, disk, off, buf, len, true, cls);
+	tess_write_exit(s);
+	return err;
 }
 
 /* A write to every member of `d` that is not down (see disk_rw). */
@@ -657,7 +700,7 @@ static int disk_write(struct tess_sb *s, struct tess_disk *d, u64 off,
 		 */
 		if (!pending)
 			return any || (wrote && !up) ? 0 : -EIO;
-		if (READ_ONCE(s->expelled))
+		if (io_stopped(s, true))
 			return -EIO;
 		if (time_after(jiffies, t0 + msecs_to_jiffies(TESS_MEMBER_RETRY_MS))) {
 			pr_err_ratelimited("tessera: disk %u: a copy did not take a write at %llu for %u ms (%d): failing it\n",
@@ -1266,8 +1309,11 @@ struct tess_rwpiece {
 
 static void rw_piece_put(struct tess_rw_async *a)
 {
-	if (atomic_dec_and_test(&a->pending))
-		a->end(a);
+	if (!atomic_dec_and_test(&a->pending))
+		return;
+	if (a->writes)
+		tess_write_exit(a->s);
+	a->end(a);
 }
 
 static void rw_bio_end(struct bio *bio)
@@ -1399,6 +1445,7 @@ void tess_rw_submit(struct tess_sb *s, struct tess_rw *v, int n,
 {
 	struct tess_rwpiece *pc;
 	int i, j, k, np = 0, cap = 0;
+	bool write = false;
 
 	*a = (struct tess_rw_async){
 		.s = s, .v = v, .n = n, .t0 = ktime_get_ns(), .end = end,
@@ -1408,11 +1455,15 @@ void tess_rw_submit(struct tess_sb *s, struct tess_rw *v, int n,
 		rw_piece_put(a);
 		return;
 	}
-	for (i = 0; i < n; i++)
+	for (i = 0; i < n; i++) {
 		cap += 3 * DIV_ROUND_UP(v[i].len, TESS_NSD_MAX);
+		write |= v[i].write;
+	}
 	pc = kvcalloc(cap, sizeof(*pc), GFP_NOIO);
-	if (!pc || READ_ONCE(s->expelled) || tess_lease_wait() ||
-	    READ_ONCE(s->expelled)) {
+	if (pc && write)
+		a->writes = tess_write_enter(s);
+	if (!pc || (write && !a->writes) || READ_ONCE(s->expelled) ||
+	    tess_lease_wait() || READ_ONCE(s->expelled)) {
 		/* tess_rw_complete runs the slow path one at a time. */
 		kvfree(pc);
 		rw_piece_put(a);

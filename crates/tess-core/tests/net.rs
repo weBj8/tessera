@@ -1620,6 +1620,37 @@ mod svc {
         assert!(!c.net.nodes[2].withdraw_acked(&FS));
     }
 
+    /// A mount that withdrew is hidden from revokes, or gone: the embedder
+    /// says "nothing held", and the node refuses that until the manager took
+    /// the withdraw. It goes on without the mount (§15.5).
+    #[test]
+    fn a_withdrawn_mount_gives_nothing_up_before_its_withdraw_is_taken() {
+        for gone in [false, true] {
+            let mut c = Cluster::new();
+            assert_eq!(c.acquire(2, Mode::Xw), Mode::Xw);
+            c.net.nodes[2].withdraw_begin(FS);
+            c.toks[2] = TokClient::new();
+            c.unmounted[2] = true;
+            c.net.nodes[2].tok_relinquish(0, FS, vec![(KEY, u64::MAX)]);
+            // Its last writes have not ended: the manager is not told.
+            tick(&mut c, 1);
+            assert!(c.recover.is_empty());
+            c.net.nodes[1].tok_acquire(77, 0, FS, KEY, Mode::Xw);
+            let out = c.settle(1);
+            assert!(refused(&out), "its journal is not replayed: {out:?}");
+            assert!(c.net.nodes[2].withdraw_pending(&FS));
+            if gone {
+                c.net.nodes[2].withdraw_forget(&FS);
+            } else {
+                c.net.nodes[2].tok_withdraw(0, FS);
+            }
+            tick(&mut c, 2);
+            assert!(!c.net.nodes[2].withdraw_pending(&FS));
+            assert_eq!(c.net.nodes[2].withdraw_acked(&FS), !gone);
+            assert_eq!(c.recover, vec![(0, 3)]);
+        }
+    }
+
     /// A member behind the view of a new manager of the file system could
     /// still withdraw to the old one: it reports when it is at that view.
     #[test]
