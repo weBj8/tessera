@@ -569,6 +569,9 @@ struct tess_sb {
 	atomic_long_t obj_bucket[TESS_STAT_BUCKETS];
 	/* The node was expelled: every operation fails with -EIO. */
 	bool expelled;
+	/* Shut down (FS_IOC_SHUTDOWN): no write starts any more; expelled once
+	 * the last one ended. */
+	bool stopping;
 	/* The node whose journal this handle replays (tm.recoveries). */
 	u32 recovers;
 	/* Withdrawn after a metadata I/O error (§15.5): tokens forgotten,

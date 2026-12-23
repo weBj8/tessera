@@ -593,8 +593,11 @@ int tess_shutdown(struct super_block *sb, u32 flags)
 		return -EINVAL;
 	if (READ_ONCE(s->expelled))
 		return 0;
-	if (flags == FS_SHUTDOWN_FLAGS_DEFAULT)
+	if (flags == FS_SHUTDOWN_FLAGS_DEFAULT) {
+		down_read(&sb->s_umount);
 		sync_filesystem(sb);
+		up_read(&sb->s_umount);
+	}
 	tess_lock(s);
 	err = TESS_RUN(s, tess_fs_shutdown(s->fs,
 					   flags != FS_SHUTDOWN_FLAGS_NOLOGFLUSH));
@@ -607,10 +610,18 @@ int tess_shutdown(struct super_block *sb, u32 flags)
 		tess_tok_all_unlock(s);
 		queue_delayed_work(tm.wq, &s->withdraw_work, 0);
 	}
+	/* Under the lock: nobody takes the failed file system for an I/O
+	 * error (tess_check_errors). */
+	WRITE_ONCE(s->stopping, true);
+	tess_unlock(s);
+	/* An expelled mount answers revokes with "nothing held": not while a
+	 * write that a token covers may still land. */
+	smp_mb();
+	while (atomic_read(&s->writes))
+		msleep(20);
 	WRITE_ONCE(s->expelled, true);
 	wake_up_all(&s->jnl_wq);
 	wake_up_all(&s->reap_wq);
-	tess_unlock(s);
 	pr_warn("tessera: file system %16phN shut down (flags %u): %d\n",
 		s->fs_id, flags, err);
 	return 0;
@@ -746,7 +757,8 @@ void tess_check_errors(struct tess_sb *s)
 		pr_crit("tessera: I/O error, file system %16phN is read-only now (errors=remount-ro)\n",
 			s->fs_id);
 	}
-	if (READ_ONCE(s->withdrawn) || READ_ONCE(s->expelled))
+	if (READ_ONCE(s->withdrawn) || READ_ONCE(s->expelled) ||
+	    READ_ONCE(s->stopping))
 		return;
 	tess_withdraw_mark(s, false);
 	wake_up_all(&s->reap_wq);

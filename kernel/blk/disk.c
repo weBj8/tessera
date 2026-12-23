@@ -285,7 +285,8 @@ static u32 member_state(struct tess_sb *s, struct tess_member *m)
 static bool io_stopped(struct tess_sb *s, bool write)
 {
 	return s && (READ_ONCE(s->expelled) ||
-		     (write && READ_ONCE(s->withdrawn)));
+		     (write && (READ_ONCE(s->withdrawn) ||
+				READ_ONCE(s->stopping))));
 }
 
 /*
