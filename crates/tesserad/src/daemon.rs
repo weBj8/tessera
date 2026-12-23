@@ -2839,9 +2839,36 @@ fn auto_remount_loop(w: Watch) {
                 "tesserad: auto-remount: lazy-unmounting and remounting {fs_name} at {dir} (flags={:#x})",
                 mm.flags
             );
-            let _ = std::process::Command::new("umount")
+            let umount_ok = std::process::Command::new("umount")
                 .args(["-l", &dir])
-                .status();
+                .status()
+                .is_ok_and(|st| st.success());
+            if !umount_ok {
+                eprintln!(
+                    "tesserad: auto-remount: {dir} already unmounted, skipping remount of {fs_name}"
+                );
+                if let Ok(mut g) = w.0.lock() {
+                    g.remount_fs.remove(&fs_name);
+                }
+                continue;
+            }
+            if std::fs::read_to_string("/proc/mounts")
+                .map(|s| {
+                    s.lines().any(|l| {
+                        let mut p = l.split_whitespace();
+                        matches!((p.next(), p.next(), p.next()), (Some(_), Some(d), Some("tessera")) if d == dir)
+                    })
+                })
+                .unwrap_or(false)
+            {
+                eprintln!(
+                    "tesserad: auto-remount: {dir} already mounted again, skipping remount of {fs_name}"
+                );
+                if let Ok(mut g) = w.0.lock() {
+                    g.remount_fs.remove(&fs_name);
+                }
+                continue;
+            }
             let mut cmd = std::process::Command::new("mount");
             cmd.args(["-t", "tessera"]);
             if !opts.is_empty() {
