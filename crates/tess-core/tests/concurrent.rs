@@ -17,8 +17,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Barrier, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, Barrier, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 use std::thread;
+use std::time::Duration;
 
 use tess_core::fs::bmap::Create;
 use tess_core::fs::cache::Loc;
@@ -91,10 +94,42 @@ impl LockBackend for StdLock {
     type RwLock<T: Send + Sync> = StdRwLock<T>;
 }
 
+/// Whether a commit's I/O runs, as the kernel's `committing` and `commit_wq`.
+/// Set and cleared under `fs.write()`, together with `sync_begin`/`sync_end`.
+#[derive(Default)]
+struct CommitGate {
+    running: Mutex<bool>,
+    ended: Condvar,
+}
+
+impl CommitGate {
+    fn begin(&self) {
+        *self.running.lock().unwrap() = true;
+    }
+
+    fn end(&self) {
+        *self.running.lock().unwrap() = false;
+        self.ended.notify_all();
+    }
+
+    /// Sleep until no commit runs. Call without `fs`'s lock: the commit
+    /// needs it to end.
+    fn wait(&self) {
+        let (_running, t) = self
+            .ended
+            .wait_timeout_while(self.running.lock().unwrap(), Duration::from_secs(60), |r| {
+                *r
+            })
+            .unwrap();
+        assert!(!t.timed_out(), "a commit did not end within 60 s");
+    }
+}
+
 /// Thread-safe in-memory disk array shared by all concurrent worker threads.
 struct SharedDisks {
     data: Vec<RwLock<Vec<u8>>>,
     labels: Vec<NsdLabel>,
+    commit: CommitGate,
 }
 
 impl SharedDisks {
@@ -110,6 +145,7 @@ impl SharedDisks {
                 .map(|s| RwLock::new(vec![0; *s as usize]))
                 .collect(),
             labels,
+            commit: CommitGate::default(),
         }
     }
 
@@ -290,50 +326,7 @@ fn drive_concurrent_timed<R>(
 
         match res {
             Err(FsError::Need) => continue,
-            Err(FsError::NeedCommit) => {
-                // Mirror the kernel's `tess_commit_unlocked`: hold `fs.write()`
-                // only for `sync_begin` / `sync_end`, running all journal and
-                // home-location disk I/O completely unlocked.
-                let commit_io = loop {
-                    let mut w = fs.write().unwrap();
-                    let t_wr = write_lock_ns.map(|_| Instant::now());
-                    let r = if w.commit_due() {
-                        w.sync_begin(false)
-                    } else {
-                        Ok(None)
-                    };
-                    if let (Some(ctr), Some(t0)) = (write_lock_ns, t_wr) {
-                        ctr.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    }
-                    match r {
-                        Ok(opt) => {
-                            drop(w);
-                            break opt;
-                        }
-                        Err(FsError::Need) => {
-                            drain_excl(&mut w, disks);
-                            drop(w);
-                        }
-                        Err(FsError::NeedCommit) => {
-                            drop(w);
-                            thread::yield_now();
-                        }
-                        Err(e) => panic!("unexpected sync_begin error: {e:?}"),
-                    }
-                };
-                if let Some(mut c) = commit_io {
-                    while let Some(io) = c.pop_io() {
-                        let _ = disks.exec(io);
-                    }
-                    let mut w = fs.write().unwrap();
-                    let t_wr = write_lock_ns.map(|_| Instant::now());
-                    w.sync_end(&c, true);
-                    if let (Some(ctr), Some(t0)) = (write_lock_ns, t_wr) {
-                        ctr.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    }
-                    drop(w);
-                }
-            }
+            Err(FsError::NeedCommit) => commit_unlocked_timed(fs, disks, write_lock_ns),
             other => return other,
         }
     }
@@ -352,6 +345,11 @@ fn drive_concurrent_or_excl<R>(
     drive_concurrent_or_excl_timed(fs, disks, op, None, None, f_c, f_excl)
 }
 
+/// Mirror the kernel's `tess_commit_wait`: hold `fs.write()` only for
+/// `sync_begin` / `sync_end`, running all journal and home-location disk I/O
+/// completely unlocked, or sleep until the commit another thread runs ends.
+/// Retrying at once instead kept that thread from getting `fs.write()` for its
+/// `sync_end` (`std`'s `RwLock` is not fair), so the tests took up to minutes.
 fn commit_unlocked_timed(
     fs: &RwLock<Fs<StdLock>>,
     disks: &SharedDisks,
@@ -371,6 +369,9 @@ fn commit_unlocked_timed(
         }
         match r {
             Ok(opt) => {
+                if opt.is_some() {
+                    disks.commit.begin();
+                }
                 drop(w);
                 break opt;
             }
@@ -380,7 +381,7 @@ fn commit_unlocked_timed(
             }
             Err(FsError::NeedCommit) => {
                 drop(w);
-                thread::yield_now();
+                disks.commit.wait();
             }
             Err(e) => panic!("unexpected sync_begin error: {e:?}"),
         }
@@ -392,10 +393,13 @@ fn commit_unlocked_timed(
         let mut w = fs.write().unwrap();
         let t_wr = write_lock_ns.map(|_| Instant::now());
         w.sync_end(&c, true);
+        disks.commit.end();
         if let (Some(ctr), Some(t0)) = (write_lock_ns, t_wr) {
             ctr.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         drop(w);
+    } else {
+        disks.commit.wait();
     }
 }
 
