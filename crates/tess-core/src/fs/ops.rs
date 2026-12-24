@@ -475,6 +475,10 @@ pub struct Fs<L: LockBackend = CellLock> {
     heat_loss_pct: u8,
     /// Most recently read/looked-up directory inode for `RO` token piggybacking (§9.3).
     active_ro_dir: AtomicU64,
+    /// Conservative lockless mirror of `!geo.snaps.is_empty()` (§11.6, §16.1):
+    /// initialized `true` and set `true` whenever a barrier reload is pending,
+    /// cleared to `false` only once `set_snaps` confirms no snapshots exist.
+    pub(super) has_snaps: AtomicBool,
 }
 
 /// A disk to add to an unmounted file system (`tess fs add-disk`).
@@ -646,6 +650,7 @@ impl<L: LockBackend> Fs<L> {
             heat_period_mins: 0,
             heat_loss_pct: 10,
             active_ro_dir: AtomicU64::new(0),
+            has_snaps: AtomicBool::new(true),
         }
     }
 
@@ -1470,6 +1475,12 @@ impl<L: LockBackend> Fs<L> {
         }
     }
 
+    /// Whether any snapshot may exist on this mount (conservative lockless
+    /// check for in-place overwrite fast paths, §11.6, §16.1).
+    pub fn has_snaps(&self) -> bool {
+        self.has_snaps.load(Ordering::Acquire)
+    }
+
     /// Disks this mount reaches.
     pub fn n_mount_disks(&self) -> usize {
         self.disks.len()
@@ -1901,6 +1912,7 @@ impl<L: LockBackend> Fs<L> {
                 self.view = view;
                 if let Err(e) = r {
                     self.reload = true;
+                    self.has_snaps.store(true, Ordering::Release);
                     return Err(e);
                 }
             }
@@ -8163,6 +8175,7 @@ impl<L: LockBackend> Fs<L> {
                 // re-read it once the barrier comes back. Everything else
                 // stays covered by its own tokens.
                 self.reload = true;
+                self.has_snaps.store(true, Ordering::Release);
                 self.miss.repair_region = None;
             }
             self.cache.drop_key(&key)?;
@@ -8179,6 +8192,7 @@ impl<L: LockBackend> Fs<L> {
             // barrier was lost) may be out of date.
             if barrier && !self.locks.contains_held(&key) && self.stage == Stage::Ready {
                 self.reload = true;
+                self.has_snaps.store(true, Ordering::Release);
             }
             self.locks.insert_held(key, mode);
         }

@@ -1917,6 +1917,58 @@ int tess_loc_flush_unwritten(struct tess_sb *s, const struct tess_loc *l)
 	return err;
 }
 
+/*
+ * Flush every distinct disk referenced by `l[0..n]` once, snapshotting each
+ * disk's `uwritten` counter before waiting on `flush_lock` so multi-block
+ * unwritten DIOs coalesce onto one disk flush instead of re-reading a moving
+ * `uwritten` counter per block (§11.6).
+ */
+int tess_locs_flush_unwritten(struct tess_sb *s, const struct tess_loc *l,
+			      u32 n)
+{
+	struct {
+		u32 disk;
+		s64 uw;
+	} seen[16];
+	u32 n_seen = 0, i, j;
+	int k, err = 0;
+
+	for (i = 0; i < n; i++) {
+		for (k = 0; k < 3; k++) {
+			u32 disk = k == 0 ? l[i].disk : l[i].alt[k - 1].disk;
+			struct tess_disk *d;
+			bool dup = false;
+
+			if (!disk)
+				continue;
+			for (j = 0; j < n_seen; j++) {
+				if (seen[j].disk == disk) {
+					dup = true;
+					break;
+				}
+			}
+			if (dup)
+				continue;
+			if (n_seen == ARRAY_SIZE(seen))
+				return tess_disks_flush_unwritten(s);
+			d = get_disk(s, disk);
+			if (!d)
+				continue;
+			seen[n_seen].disk = disk;
+			seen[n_seen].uw = atomic64_read(&d->uwritten);
+			n_seen++;
+		}
+	}
+	for (j = 0; !err && j < n_seen; j++) {
+		struct tess_disk *d = get_disk(s, seen[j].disk);
+
+		if (d && seen[j].uw > atomic64_read(&d->uflushed))
+			err = tess_disk_flush_to(s, seen[j].disk, 0, 0,
+						 seen[j].uw, false);
+	}
+	return err;
+}
+
 static int disk_flush(struct tess_sb *s, u32 disk)
 {
 	struct tess_disk *d = get_disk(s, tess_split_disk(disk, &(int){ 0 }));

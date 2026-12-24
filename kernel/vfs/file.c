@@ -107,6 +107,22 @@ static int tess_map_how_bytes(struct inode *inode, loff_t pos, u32 need_bytes,
 		}
 	}
 
+	/* Per-inode Extent Cache fast path for single-copy overwrites (§11.2, §11.6). */
+	if (how != TESS_MAP_READ && !s->data_csum && !tess_fs_has_snaps(s->fs) &&
+	    !READ_ONCE(s->expelled) &&
+	    !(READ_ONCE(s->withdrawn) && s->errors_shutdown) &&
+	    !tess_is_snap_ino(inode->i_ino)) {
+		if (tess_extcache_lookup(inode, blk, l) &&
+		    l->disk && l->len == bs && !l->alt[0].disk) {
+			if (unwritten)
+				*unwritten = false;
+			if (ep)
+				*ep = tess_wr_begin(s);
+			tess_loc_shift(l, pos % bs);
+			return 0;
+		}
+	}
+
 	{
 		struct tess_op *op = tess_op_new(inode->i_ino);
 		unsigned int nofs;
@@ -121,11 +137,11 @@ static int tess_map_how_bytes(struct inode *inode, loff_t pos, u32 need_bytes,
 			tess_op_free(op);
 			return err;
 		}
-		if (how == TESS_MAP_READ && !READ_ONCE(ti->rec_unit) &&
-		    READ_ONCE(s->rec_per_unit))
+		if (!READ_ONCE(ti->rec_unit) && READ_ONCE(s->rec_per_unit))
 			WRITE_ONCE(ti->rec_unit,
 				   inode->i_ino / READ_ONCE(s->rec_per_unit));
-		gen = how == TESS_MAP_READ ? tess_inode_ext_gen(inode) : 0;
+		gen = tess_is_snap_ino(inode->i_ino) ? 0 :
+						       tess_inode_ext_gen(inode);
 		err = TESS_RUN_C(s, op, nofs,
 				 tess_fs_map_bytes_c(s->fs, op, inode->i_ino,
 						     inode->i_generation, blk,
@@ -135,7 +151,10 @@ static int tess_map_how_bytes(struct inode *inode, loff_t pos, u32 need_bytes,
 						   need_bytes, how, l, &uw));
 		if (!err && how != TESS_MAP_READ) {
 			tess_statcache_invalidate(inode);
-			tess_extcache_invalidate(inode);
+			if (!uw && l->disk && !tess_is_snap_ino(inode->i_ino))
+				tess_extcache_upsert(inode, blk, l, gen);
+			else
+				tess_extcache_invalidate(inode);
 		}
 		if (!err && how == TESS_MAP_READ && !uw &&
 		    !tess_is_snap_ino(inode->i_ino))
@@ -1913,6 +1932,62 @@ static void tess_dio_rw_end(struct tess_rw_async *io)
 	queue_work(tm.dio_wq, &dio->work);
 }
 
+static int tess_dio_mark_written(struct inode *inode,
+				 const struct tess_loc *uw, u32 n_uw)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	struct tess_op *op;
+	unsigned int nofs;
+	u32 i = 0;
+	int err;
+
+	if (!n_uw)
+		return 0;
+	op = tess_op_new(inode->i_ino);
+	if (!op)
+		return -ENOMEM;
+	err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
+	if (!err) {
+		while (!err && i < n_uw) {
+			u64 first = uw[i].logical;
+			u32 run = 1;
+
+			while (i + run < n_uw && run < TESS_MAP_RANGE_MAX &&
+			       uw[i + run].logical == first + run)
+				run++;
+			if (run == 1)
+				err = TESS_RUN_C(s, op, nofs,
+						 tess_fs_written_c(s->fs, op,
+								   inode->i_ino,
+								   inode->i_generation,
+								   first),
+						 tess_fs_written(s->fs,
+								 inode->i_ino,
+								 inode->i_generation,
+								 first));
+			else
+				err = TESS_RUN_C(s, op, nofs,
+						 tess_fs_written_range_c(s->fs,
+									 op,
+									 inode->i_ino,
+									 inode->i_generation,
+									 first,
+									 run),
+						 tess_fs_written_range(s->fs,
+								       inode->i_ino,
+								       inode->i_generation,
+								       first,
+								       run));
+			i += run;
+		}
+		tess_meta_end_concurrent(s, nofs);
+		if (!err)
+			tess_extcache_invalidate(inode);
+	}
+	tess_op_free(op);
+	return err;
+}
+
 static void tess_dio_complete_work(struct work_struct *w)
 {
 	struct tess_dio_req *dio = container_of(w, struct tess_dio_req, work);
@@ -1927,35 +2002,10 @@ static void tess_dio_complete_work(struct work_struct *w)
 		err = tess_rw_complete(&dio->io);
 	for (i = 0; i < dio->ne; i++)
 		tess_wr_end(s, dio->ep[i]);
-	for (i = 0; !err && i < dio->n_uw; i++)
-		err = tess_loc_flush_unwritten(s, &dio->uw[i]);
-	if (!err && dio->n_uw) {
-		struct tess_op *op = tess_op_new(inode->i_ino);
-		unsigned int nofs;
-
-		if (!op) {
-			err = -ENOMEM;
-		} else {
-			err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
-			if (!err) {
-				for (i = 0; !err && i < dio->n_uw; i++)
-					err = TESS_RUN_C(s, op, nofs,
-							 tess_fs_written_c(s->fs,
-									   op,
-									   inode->i_ino,
-									   inode->i_generation,
-									   dio->uw[i].logical),
-							 tess_fs_written(s->fs,
-									 inode->i_ino,
-									 inode->i_generation,
-									 dio->uw[i].logical));
-				tess_meta_end_concurrent(s, nofs);
-				if (!err)
-					tess_extcache_invalidate(inode);
-			}
-			tess_op_free(op);
-		}
-	}
+	if (!err && dio->n_uw)
+		err = tess_locs_flush_unwritten(s, dio->uw, dio->n_uw);
+	if (!err && dio->n_uw)
+		err = tess_dio_mark_written(inode, dio->uw, dio->n_uw);
 	if (!list_empty(&dio->uw_rng.list)) {
 		spin_lock(&inode->i_lock);
 		list_del_init(&dio->uw_rng.list);
@@ -1991,15 +2041,120 @@ static void tess_dio_complete_work(struct work_struct *w)
 }
 
 /*
+ * Resolve an already-mapped full single-copy block for an in-place O_DIRECT
+ * overwrite under `inode_lock_shared` (§11.6): hits `extcache` or the shared
+ * RO map path without mutating metadata. Returns 0 on hit, -EAGAIN to retry
+ * under exclusive `inode_lock`, or a real negative errno.
+ */
+static int tess_map_overwrite_shared(struct inode *inode, loff_t pos,
+				     struct tess_loc *l, u32 *ep)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	struct tess_inode *ti = TESS_I(inode);
+	u64 bs = s->block_size;
+	u64 blk = pos / bs;
+	unsigned int nofs;
+	unsigned long gen;
+	int err;
+
+	if (s->data_csum || tess_fs_has_snaps(s->fs) ||
+	    READ_ONCE(s->expelled) ||
+	    (READ_ONCE(s->withdrawn) && s->errors_shutdown) ||
+	    tess_is_snap_ino(inode->i_ino))
+		return -EAGAIN;
+	if (tess_extcache_lookup(inode, blk, l)) {
+		if (!l->disk || l->len != bs || l->alt[0].disk)
+			return -EAGAIN;
+		*ep = tess_wr_begin(s);
+		tess_loc_shift(l, pos % bs);
+		return 0;
+	}
+	nofs = tess_rd_lock(s);
+	if (!READ_ONCE(ti->rec_unit) && READ_ONCE(s->rec_per_unit))
+		WRITE_ONCE(ti->rec_unit,
+			   inode->i_ino / READ_ONCE(s->rec_per_unit));
+	gen = tess_inode_ext_gen(inode);
+	err = tess_fs_map_read_ro(s->fs, inode->i_ino, inode->i_generation,
+				  blk, l);
+	tess_rd_unlock(s, nofs);
+	if (err == TESS_RO_MISS)
+		return -EAGAIN;
+	if (err)
+		return err;
+	if (!l->disk || l->len != bs || l->alt[0].disk)
+		return -EAGAIN;
+	tess_extcache_insert(inode, blk, l, gen);
+	*ep = tess_wr_begin(s);
+	tess_loc_shift(l, pos % bs);
+	return 0;
+}
+
+/*
+ * Map `n` contiguous whole blocks (`n >= 2`) for an exclusive-locked O_DIRECT
+ * write in one range transaction (§11.6). Returns 0 on success with `locs[0..n]`
+ * and `uws[0..n]` filled and `*ep` entered.
+ */
+static int tess_map_whole_batch(struct inode *inode, u64 first, u32 n,
+				struct tess_loc *locs, bool *uws, u32 *ep)
+{
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	struct tess_inode *ti = TESS_I(inode);
+	struct tess_op *op = tess_op_new(inode->i_ino);
+	unsigned int nofs;
+	unsigned long gen;
+	bool any_uw = false;
+	u32 j;
+	int err;
+
+	if (!op)
+		return -ENOMEM;
+	err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
+	if (err) {
+		tess_op_free(op);
+		return err;
+	}
+	if (!READ_ONCE(ti->rec_unit) && READ_ONCE(s->rec_per_unit))
+		WRITE_ONCE(ti->rec_unit,
+			   inode->i_ino / READ_ONCE(s->rec_per_unit));
+	gen = tess_is_snap_ino(inode->i_ino) ? 0 : tess_inode_ext_gen(inode);
+	err = TESS_RUN_C(s, op, nofs,
+			 tess_fs_map_range_c(s->fs, op, inode->i_ino,
+					     inode->i_generation, first, n,
+					     locs, uws),
+			 tess_fs_map_range(s->fs, inode->i_ino,
+					   inode->i_generation, first, n, locs,
+					   uws));
+	if (!err) {
+		tess_statcache_invalidate(inode);
+		for (j = 0; j < n; j++)
+			if (uws[j])
+				any_uw = true;
+		if (any_uw || tess_is_snap_ino(inode->i_ino)) {
+			tess_extcache_invalidate(inode);
+		} else {
+			for (j = 0; j < n; j++)
+				if (locs[j].disk)
+					tess_extcache_upsert(inode, first + j,
+							     &locs[j], gen);
+		}
+		*ep = tess_wr_begin(s);
+	}
+	tess_meta_end_concurrent(s, nofs);
+	tess_op_free(op);
+	return err;
+}
+
+/*
  * Submit an asynchronous O_DIRECT kiocb without blocking on data I/O (§11.6):
  * sets `*done = true` when handled (returning `-EIOCBQUEUED` with ownership
  * of the range token pin transferred to `tess_dio_complete_work`, or a
  * synchronous 0/error where the caller still drops the range pin); sets
- * `*done = false` when the request needs the synchronous `tess_dio` fallback.
+ * `*done = false` when the request needs the synchronous `tess_dio` fallback
+ * (or exclusive `inode_lock` when `shared_lock` is true).
  */
 static ssize_t tess_dio_async(struct kiocb *iocb, struct iov_iter *it,
 			      bool write, u64 tok_start, u64 tok_end,
-			      bool *done)
+			      bool shared_lock, bool *done)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
 	struct address_space *mapping = inode->i_mapping;
@@ -2088,19 +2243,98 @@ static ssize_t tess_dio_async(struct kiocb *iocb, struct iov_iter *it,
 		size_t io_len;
 		u32 need = 0;
 
-		if (write)
-			need = whole ? bs :
-			       tess_block_need_bytes(bs, (pos + at) / bs,
-						     max_t(u64, size, pos + count));
-		err = tess_map_how_bytes(inode, pos + at, need,
-					 whole ? TESS_MAP_WHOLE :
-					 write ? TESS_MAP_WRITE : TESS_MAP_READ,
-					 &l, &unwritten,
-					 write ? &dio->ep[ne] : NULL);
-		if (err)
-			break;
-		if (write)
+		if (shared_lock) {
+			err = tess_map_overwrite_shared(inode, pos + at, &l,
+							&dio->ep[ne]);
+			if (err)
+				break;
 			ne++;
+		} else if (whole && count - at >= 2 * bs &&
+			   (s->data_csum || tess_fs_has_snaps(s->fs) ||
+			    !tess_extcache_lookup(inode, (pos + at) / bs, &l) ||
+			    !l.disk || l.len != bs || l.alt[0].disk)) {
+			u32 batch = min_t(u64, (count - at) / bs,
+					  TESS_MAP_RANGE_MAX);
+			struct tess_loc *locs;
+			bool *uws;
+			u32 j;
+
+			locs = kmalloc_array(batch, sizeof(*locs), GFP_KERNEL);
+			uws = kmalloc_array(batch, sizeof(*uws), GFP_KERNEL);
+			if (locs && uws) {
+				err = tess_map_whole_batch(inode,
+							   (pos + at) / bs,
+							   batch, locs, uws,
+							   &dio->ep[ne]);
+				if (!err) {
+					ne++;
+					for (j = 0; j < batch; j++) {
+						enum tess_wcls c = uws[j] ?
+							TESS_W_UNWRITTEN :
+							TESS_W_FILE;
+						struct tess_rw *p = nr ?
+							&dio->rw[nr - 1] : NULL;
+
+						if (uws[j]) {
+							dio->uw[dio->n_uw] = locs[j];
+							dio->uw[dio->n_uw++].logical =
+								(pos + at) / bs + j;
+						}
+						tess_piece_wait_block(inode,
+								      (pos + at) / bs + j);
+						if (p &&
+						    p->buf + p->len == va + off0 + at + (u64)j * bs &&
+						    p->cls == c &&
+						    p->l.disk == locs[j].disk &&
+						    p->l.off + p->len == locs[j].off &&
+						    !p->l.alt[0].disk &&
+						    !locs[j].alt[0].disk) {
+							p->len += bs;
+						} else {
+							dio->rw[nr++] = (struct tess_rw){
+								.l = locs[j],
+								.buf = va + off0 + at + (u64)j * bs,
+								.len = bs,
+								.write = true,
+								.cls = c,
+							};
+						}
+					}
+					at += (u64)batch * bs;
+					kfree(uws);
+					kfree(locs);
+					continue;
+				}
+				kfree(uws);
+				kfree(locs);
+				break;
+			}
+			kfree(uws);
+			kfree(locs);
+			/* Fall through to single-block map on OOM. */
+			need = bs;
+			err = tess_map_how_bytes(inode, pos + at, need,
+						 TESS_MAP_WHOLE, &l, &unwritten,
+						 &dio->ep[ne]);
+			if (err)
+				break;
+			ne++;
+		} else {
+			if (write)
+				need = whole ? bs :
+				       tess_block_need_bytes(bs, (pos + at) / bs,
+							     max_t(u64, size, pos + count));
+			err = tess_map_how_bytes(inode, pos + at, need,
+						 whole ? TESS_MAP_WHOLE :
+						 write ? TESS_MAP_WRITE :
+							 TESS_MAP_READ,
+						 &l, &unwritten,
+						 write ? &dio->ep[ne] : NULL);
+			if (err)
+				break;
+			if (write)
+				ne++;
+		}
 		if (whole && unwritten) {
 			cls = TESS_W_UNWRITTEN;
 			dio->uw[dio->n_uw] = l;
@@ -2136,9 +2370,14 @@ static ssize_t tess_dio_async(struct kiocb *iocb, struct iov_iter *it,
 		if (pin)
 			unpin_user_pages(dio->pages, np);
 		kvfree(dio);
+		if (shared_lock && err == -EAGAIN)
+			return 0;
 		*done = true;
 		return err;
 	}
+
+	if (shared_lock)
+		tess_statcache_invalidate(inode);
 
 	if (write && nr)
 		atomic64_inc(&TESS_I(inode)->fdata_seq);
@@ -2285,35 +2524,10 @@ static ssize_t dio_chunk(struct inode *inode, struct iov_iter *it, loff_t pos,
 	for (i = 0; i < ne; i++)
 		tess_wr_end(s, c->ep[i]);
 	/* New blocks written whole: durable, then marked written. */
-	for (i = 0; !err && i < c->n_uw; i++)
-		err = tess_loc_flush_unwritten(s, &c->uw[i]);
-	if (!err && c->n_uw) {
-		struct tess_op *op = tess_op_new(inode->i_ino);
-		unsigned int nofs;
-
-		if (!op) {
-			err = -ENOMEM;
-		} else {
-			err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
-			if (!err) {
-				for (i = 0; !err && i < c->n_uw; i++)
-					err = TESS_RUN_C(s, op, nofs,
-							 tess_fs_written_c(s->fs,
-									   op,
-									   inode->i_ino,
-									   inode->i_generation,
-									   c->uw[i].logical),
-							 tess_fs_written(s->fs,
-									 inode->i_ino,
-									 inode->i_generation,
-									 c->uw[i].logical));
-				tess_meta_end_concurrent(s, nofs);
-				if (!err)
-					tess_extcache_invalidate(inode);
-			}
-			tess_op_free(op);
-		}
-	}
+	if (!err && c->n_uw)
+		err = tess_locs_flush_unwritten(s, c->uw, c->n_uw);
+	if (!err && c->n_uw)
+		err = tess_dio_mark_written(inode, c->uw, c->n_uw);
 	vm_unmap_ram(va, np);
 	if (err) {
 		iov_iter_revert(it, got);
@@ -3226,7 +3440,7 @@ static ssize_t tess_read_iter(struct kiocb *iocb, struct iov_iter *to)
 		bool done = false;
 
 		inode_lock_shared(inode);
-		ret = tess_dio_async(iocb, to, false, start, end, &done);
+		ret = tess_dio_async(iocb, to, false, start, end, false, &done);
 		if (!done) {
 			ret = tess_dio(iocb, to, false);
 			inode_unlock_shared(inode);
@@ -3408,6 +3622,56 @@ static ssize_t tess_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	ret = range_get_bytes(inode, TESS_MODE_XW, start, end);
 	if (ret)
 		return ret;
+	/*
+	 * Shared-lock fast path for aligned, non-extending async O_DIRECT
+	 * overwrites of already-mapped single-copy blocks (§11.6): lets
+	 * concurrent writers proceed in parallel without serializing on the
+	 * exclusive inode lock.
+	 */
+	if ((iocb->ki_flags & IOCB_DIRECT) &&
+	    !(iocb->ki_flags & IOCB_APPEND) &&
+	    !is_sync_kiocb(iocb)) {
+		loff_t pos = iocb->ki_pos;
+		size_t cnt = iov_iter_count(from);
+
+		if (cnt > 0 && cnt <= TESS_DIO_ASYNC_MAX &&
+		    !((pos | cnt | iov_iter_alignment(from)) &
+		      (TESS_DIO_ALIGN - 1))) {
+			bool done = false;
+
+			inode_lock_shared(inode);
+			if (pos + (loff_t)cnt <= i_size_read(inode) &&
+			    !inode->i_mapping->nrpages && IS_NOSEC(inode)) {
+				ret = generic_write_checks(iocb, from);
+				if (ret <= 0) {
+					inode_unlock_shared(inode);
+					range_put_bytes(inode, TESS_MODE_XW,
+							start, end);
+					return ret;
+				}
+				ret = file_update_time(iocb->ki_filp);
+				if (!ret)
+					ret = tess_dio_async(iocb, from, true,
+							     start, end, true,
+							     &done);
+				else
+					done = true;
+				inode_unlock_shared(inode);
+				if (done) {
+					if (ret == -EIOCBQUEUED)
+						return ret;
+					if (ret > 0)
+						ret = generic_write_sync(iocb,
+									 ret);
+					range_put_bytes(inode, TESS_MODE_XW,
+							start, end);
+					return ret;
+				}
+			} else {
+				inode_unlock_shared(inode);
+			}
+		}
+	}
 	inode_lock(inode);
 	ret = generic_write_checks(iocb, from);
 	/* Nothing to write (generic_perform_write would say EFAULT). */
@@ -3431,7 +3695,8 @@ static ssize_t tess_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	if (!ret && (iocb->ki_flags & IOCB_DIRECT)) {
 		bool done = false;
 
-		ret = tess_dio_async(iocb, from, true, start, end, &done);
+		ret = tess_dio_async(iocb, from, true, start, end, false,
+				     &done);
 		if (!done)
 			ret = tess_dio(iocb, from, true);
 		inode_unlock(inode);

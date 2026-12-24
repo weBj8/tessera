@@ -223,7 +223,7 @@ static void tess_sync_work(struct work_struct *w)
 		u32 e = tess_fs_intent_rotate(s->fs);
 
 		if (e)
-			s->wr_epoch = e;
+			WRITE_ONCE(s->wr_epoch, e);
 	}
 	err = tess_commit_unlocked(s, true);
 	tess_unlock(s);

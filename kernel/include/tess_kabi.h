@@ -2261,6 +2261,16 @@ uint64_t tess_fs_block_size(const struct tess_fs *f);
 uint64_t tess_fs_sys_block_size(const struct tess_fs *f);
 
 /**
+ * Conservative lockless check of whether any snapshot may exist on `f`
+ * (`1` if snapshots exist or mount state is uncertain, `0` if none exist;
+ * §11.6, §16.1).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint8_t tess_fs_has_snaps(const struct tess_fs *f);
+
+/**
  * Whether per-file-system data block CRC32C (`INCOMPAT_DATA_CSUM`, §7.6) is enabled.
  *
  * # Safety

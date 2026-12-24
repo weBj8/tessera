@@ -979,6 +979,8 @@ void tess_extcache_free(struct inode *inode);
 bool tess_extcache_lookup(struct inode *inode, u64 blk, struct tess_loc *out);
 void tess_extcache_insert(struct inode *inode, u64 blk,
 			  const struct tess_loc *loc, unsigned long gen);
+void tess_extcache_upsert(struct inode *inode, u64 blk,
+			  const struct tess_loc *loc, unsigned long gen);
 
 static inline void tess_statcache_invalidate(struct inode *inode)
 {
@@ -1511,6 +1513,8 @@ int tess_loc_write_piece(struct tess_sb *s, const struct tess_loc *l,
 int tess_loc_write_unwritten(struct tess_sb *s, const struct tess_loc *l,
 			     void *buf, size_t len);
 int tess_loc_flush_unwritten(struct tess_sb *s, const struct tess_loc *l);
+int tess_locs_flush_unwritten(struct tess_sb *s, const struct tess_loc *l,
+			      u32 n);
 bool tess_loc_local(struct tess_sb *s, const struct tess_loc *l);
 
 /* The same copies `delta` bytes further on (inside their block/fragment). */
@@ -1545,8 +1549,10 @@ int tess_disks_flush_unwritten(struct tess_sb *s);
 /* Data writes in flight, for write intents (§12.4a). */
 static inline u32 tess_wr_begin(struct tess_sb *s)
 {
-	atomic_inc(&s->wr_inflight[s->wr_epoch & 1]);
-	return s->wr_epoch;
+	u32 e = READ_ONCE(s->wr_epoch);
+
+	atomic_inc(&s->wr_inflight[e & 1]);
+	return e;
 }
 
 static inline void tess_wr_end(struct tess_sb *s, u32 epoch)

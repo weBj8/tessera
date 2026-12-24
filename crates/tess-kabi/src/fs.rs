@@ -2033,6 +2033,22 @@ pub unsafe extern "C" fn tess_fs_sys_block_size(f: *const tess_fs) -> u64 {
         .map_or(0, Fs::sys_block_size)
 }
 
+/// Conservative lockless check of whether any snapshot may exist on `f`
+/// (`1` if snapshots exist or mount state is uncertain, `0` if none exist;
+/// §11.6, §16.1).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_has_snaps(f: *const tess_fs) -> u8 {
+    // SAFETY: caller contract.
+    u8::from(
+        unsafe { fs_ref(f) }
+            .and_then(|f| f.fs.as_ref())
+            .is_none_or(Fs::has_snaps),
+    )
+}
+
 /// Whether per-file-system data block CRC32C (`INCOMPAT_DATA_CSUM`, §7.6) is enabled.
 ///
 /// # Safety

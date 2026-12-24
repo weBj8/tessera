@@ -2903,8 +2903,30 @@ static bool ext_can_merge_after(const struct tess_ext_run *r, u64 blk,
 	return r->count < U32_MAX;
 }
 
-void tess_extcache_insert(struct inode *inode, u64 blk,
-			  const struct tess_loc *loc, unsigned long gen)
+static bool ext_matches_blk(const struct tess_ext_run *r, u64 blk,
+			    const struct tess_loc *loc, u64 bs)
+{
+	u64 delta = (blk - r->logical) * bs;
+
+	if (r->disk != loc->disk || r->len != loc->len)
+		return false;
+	if (!r->disk)
+		return true;
+	if (r->off + delta != loc->off)
+		return false;
+	if (r->alt[0].disk != loc->alt[0].disk ||
+	    r->alt[1].disk != loc->alt[1].disk)
+		return false;
+	if (r->alt[0].disk && r->alt[0].off + delta != loc->alt[0].off)
+		return false;
+	if (r->alt[1].disk && r->alt[1].off + delta != loc->alt[1].off)
+		return false;
+	return true;
+}
+
+static void extcache_put(struct inode *inode, u64 blk,
+			 const struct tess_loc *loc, unsigned long gen,
+			 bool replace)
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 	struct tess_inode *ti = TESS_I(inode);
@@ -2929,12 +2951,21 @@ void tess_extcache_insert(struct inode *inode, u64 blk,
 		u32 mid = lo + ((hi - lo) >> 1);
 		const struct tess_ext_run *r = &ti->exts[mid];
 
-		if (blk < r->logical)
+		if (blk < r->logical) {
 			hi = mid;
-		else if (blk >= r->logical + r->count)
+		} else if (blk >= r->logical + r->count) {
 			lo = mid + 1;
-		else
-			goto out;	/* already cached */
+		} else {
+			if (!replace || ext_matches_blk(r, blk, loc, bs))
+				goto out;
+			/* Mapping changed (e.g. hole allocated or subblock grew):
+			 * bump generation and reset so no stale reader survives. */
+			atomic_long_inc(&ti->local_ext_gen);
+			ti->n_exts = 0;
+			ti->ext_gen = tess_inode_ext_gen(inode);
+			lo = 0;
+			break;
+		}
 	}
 	/* Coalesce with preceding run if contiguous. */
 	if (lo > 0 && ext_can_merge_after(&ti->exts[lo - 1], blk, loc, bs)) {
@@ -2977,6 +3008,18 @@ void tess_extcache_insert(struct inode *inode, u64 blk,
 	ti->n_exts++;
 out:
 	up_write(&ti->ext_rwsem);
+}
+
+void tess_extcache_insert(struct inode *inode, u64 blk,
+			  const struct tess_loc *loc, unsigned long gen)
+{
+	extcache_put(inode, blk, loc, gen, false);
+}
+
+void tess_extcache_upsert(struct inode *inode, u64 blk,
+			  const struct tess_loc *loc, unsigned long gen)
+{
+	extcache_put(inode, blk, loc, gen, true);
 }
 
 void tess_evict_inode(struct inode *inode)

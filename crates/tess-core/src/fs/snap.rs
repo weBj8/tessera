@@ -1186,6 +1186,7 @@ impl<L: crate::sync::LockBackend> Fs<L> {
     /// This node's view of the snapshots: the epoch, the table and the
     /// copy targets they make.
     fn set_snaps(&mut self, epoch: u64, v: Vec<Snap>) {
+        let non_empty = !v.is_empty();
         if let Some(g) = self.geo_mut() {
             let (global, spaces) = cow_targets(&v);
             g.snap_epoch = epoch;
@@ -1193,6 +1194,8 @@ impl<L: crate::sync::LockBackend> Fs<L> {
             g.set_spaces(Some(spaces), None);
             g.snaps = v;
         }
+        self.has_snaps
+            .store(non_empty, core::sync::atomic::Ordering::Release);
     }
 
     /// Read the snapshot and fileset tables into the geometry (mount,

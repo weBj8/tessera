@@ -10020,3 +10020,44 @@ fn stale_generation_refused_after_inode_reuse() {
     drive(&mut fs, &mut d, |x| x.written_gen(ino, new_gen, 0)).unwrap();
     drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
 }
+
+#[test]
+fn has_snaps_tracks_snapshots_and_barrier_reload() {
+    use tess_proto::types::Mode;
+
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(2);
+    let mut fs = d.mount(id, 0);
+    assert!(!fs.has_snaps());
+
+    let _sid = drive(&mut fs, &mut d, |x| x.snapshot_create(b"s1", now())).unwrap();
+    assert!(fs.has_snaps());
+
+    let mut done = false;
+    while !done {
+        done = drive(&mut fs, &mut d, |x| x.snapshot_delete_step(b"s1")).unwrap();
+    }
+    assert!(!fs.has_snaps());
+
+    // Losing the barrier token conservatively marks snapshots present until reload completes.
+    let barrier = tess_core::fs::barrier_key();
+    fs.set_locking(true);
+    fs.tok_changed(barrier, Mode::Ro).unwrap();
+    fs.tok_changed(barrier, Mode::Nl).unwrap();
+    assert!(fs.has_snaps());
+    fs.tok_changed(barrier, Mode::Ro).unwrap();
+    loop {
+        match drive(&mut fs, &mut d, |x| x.getattr(ROOT)) {
+            Ok(_) => break,
+            Err(FsError::NeedTok) => {
+                let (k, m) = fs.want_tok().unwrap();
+                fs.tok_changed(k, m).unwrap();
+            }
+            Err(e) => panic!("unexpected error: {e:?}"),
+        }
+    }
+    assert!(!fs.has_snaps());
+    fs.set_locking(false);
+
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+}
