@@ -90,6 +90,9 @@ pub struct MissState {
     /// A metadata maintenance chunk's cached allocated inodes of one inode
     /// region, cleared when the chunk ends or the pass changes (§18.2).
     pub repair_region: Option<RepairRegion>,
+    /// Recovering disk with unflushed in-place metadata rewrites in the
+    /// active repair chunk, flushed once when the chunk ends (§12.7, §18.2).
+    pub repair_unflushed: Option<u32>,
     /// Repair windows run, and the most metadata blocks one of them took
     /// (statistics, tests).
     pub repair_windows: u64,
@@ -114,6 +117,7 @@ impl MissState {
         self.repair_resume = None;
         self.repair_pending_ret = None;
         self.repair_region = None;
+        self.repair_unflushed = None;
     }
 }
 

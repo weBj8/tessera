@@ -1150,6 +1150,10 @@ void tess_tokset_used(struct tess_sb *s, struct tess_tokset *ts);
 			break;						\
 		}							\
 		if (__r == TESS_NEED_DISK) {				\
+			if (__ts) {					\
+				tess_tokset_done((s), __ts);		\
+				__ts = NULL;				\
+			}						\
 			__e = ++__n > TESS_MAX_RETRIES ? -EIO		\
 							: tess_disks_grow(s); \
 			if (__e) {					\
@@ -1159,6 +1163,10 @@ void tess_tokset_used(struct tess_sb *s, struct tess_tokset *ts);
 			continue;					\
 		}							\
 		if (__r == TESS_NEED_COMMIT) {				\
+			if (__ts) {					\
+				tess_tokset_done((s), __ts);		\
+				__ts = NULL;				\
+			}						\
 			__e = ++__n > TESS_MAX_RETRIES ? -EIO		\
 							: tess_commit_wait(s); \
 			if (__e) {					\
@@ -1168,6 +1176,10 @@ void tess_tokset_used(struct tess_sb *s, struct tess_tokset *ts);
 			continue;					\
 		}							\
 		if (__r == TESS_NEED_DRAIN) {				\
+			if (__ts) {					\
+				tess_tokset_done((s), __ts);		\
+				__ts = NULL;				\
+			}						\
 			__e = ++__n > TESS_MAX_RETRIES ? -EIO		\
 							: tess_data_drain(s); \
 			if (__e) {					\
@@ -1177,6 +1189,10 @@ void tess_tokset_used(struct tess_sb *s, struct tess_tokset *ts);
 			continue;					\
 		}							\
 		if (__r == TESS_NEED_ALLOC) {				\
+			if (__ts) {					\
+				tess_tokset_done((s), __ts);		\
+				__ts = NULL;				\
+			}						\
 			__e = ++__n > TESS_MAX_RETRIES ? -EIO		\
 							: tess_alloc_sync_locked(s); \
 			if (__e) {					\
@@ -1251,6 +1267,10 @@ static inline void tess_note_op_retries(struct tess_sb *s, int retries)
 			break;						\
 		}							\
 		if (__r == TESS_NEED_DISK) {				\
+			if (__ts) {					\
+				tess_tokset_done((s), __ts);		\
+				__ts = NULL;				\
+			}						\
 			__e = ++__n > TESS_MAX_RETRIES ? -EIO		\
 				: tess_disks_grow_concurrent((s), &(nofs)); \
 			if (__e) {					\
@@ -1260,6 +1280,10 @@ static inline void tess_note_op_retries(struct tess_sb *s, int retries)
 			continue;					\
 		}							\
 		if (__r == TESS_NEED_COMMIT) {				\
+			if (__ts) {					\
+				tess_tokset_done((s), __ts);		\
+				__ts = NULL;				\
+			}						\
 			__e = ++__n > TESS_MAX_RETRIES ? -EIO		\
 				: tess_commit_wait_concurrent((s), &(nofs)); \
 			if (__e) {					\
@@ -1269,6 +1293,10 @@ static inline void tess_note_op_retries(struct tess_sb *s, int retries)
 			continue;					\
 		}							\
 		if (__r == TESS_NEED_DRAIN) {				\
+			if (__ts) {					\
+				tess_tokset_done((s), __ts);		\
+				__ts = NULL;				\
+			}						\
 			__e = ++__n > TESS_MAX_RETRIES ? -EIO		\
 				: tess_data_drain_concurrent((s), &(nofs)); \
 			if (__e) {					\
@@ -1278,6 +1306,10 @@ static inline void tess_note_op_retries(struct tess_sb *s, int retries)
 			continue;					\
 		}							\
 		if (__r == TESS_NEED_ALLOC) {				\
+			if (__ts) {					\
+				tess_tokset_done((s), __ts);		\
+				__ts = NULL;				\
+			}						\
 			__e = ++__n > TESS_MAX_RETRIES ? -EIO		\
 				: tess_alloc_sync_concurrent((s), &(nofs)); \
 			if (__e) {					\

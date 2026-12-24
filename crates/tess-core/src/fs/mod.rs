@@ -156,7 +156,9 @@ impl core::fmt::Display for FsError {
 /// One hash bucket of [`Locks`] (§11.2).
 #[derive(Debug, Default)]
 pub(crate) struct LocksBucket {
-    held: BTreeMap<TokenKey, Mode>,
+    /// Held mode and monotonic continuous-hold generation (bumped on each
+    /// `Nl -> Ro/Xw` grant so in-flight lockless reads detect `Ro -> Nl -> Ro`).
+    held: BTreeMap<TokenKey, (Mode, u64)>,
     revoking: BTreeSet<TokenKey>,
 }
 
@@ -167,7 +169,7 @@ impl LocksBucket {
             && self
                 .held
                 .get(key)
-                .is_some_and(|h| crate::tok::covers(*h, mode))
+                .is_some_and(|(h, _)| crate::tok::covers(*h, mode))
     }
 }
 
@@ -175,6 +177,7 @@ impl LocksBucket {
 /// mutex-protected hash buckets matching the local token cache (§11.2).
 pub struct Locks<L: LockBackend = CellLock> {
     enabled: AtomicBool,
+    next_grant_gen: core::sync::atomic::AtomicU64,
     buckets: Vec<L::Mutex<LocksBucket>>,
     /// The key the last exclusive-path operation stopped on.
     want: L::Mutex<Option<(TokenKey, Mode)>>,
@@ -191,6 +194,7 @@ impl<L: LockBackend> Default for Locks<L> {
         }
         Self {
             enabled: AtomicBool::new(false),
+            next_grant_gen: core::sync::atomic::AtomicU64::new(1),
             buckets,
             want: L::Mutex::new_in(None, lock_class::LOCKS_BUCKET),
         }
@@ -231,7 +235,14 @@ impl<L: LockBackend> Locks<L> {
     }
 
     pub fn get_held(&self, key: &TokenKey) -> Option<Mode> {
-        self.bucket_of(key)?.lock().held.get(key).copied()
+        self.bucket_of(key)?.lock().held.get(key).map(|(m, _)| *m)
+    }
+
+    /// Monotonic continuous-hold generation of `key` (`None` when not held).
+    /// Preserved across `Ro <-> Xw` transitions and strictly increased on every
+    /// fresh `Nl -> Ro/Xw` grant (§9.4, §11.2).
+    pub fn grant_gen(&self, key: &TokenKey) -> Option<u64> {
+        self.bucket_of(key)?.lock().held.get(key).map(|(_, g)| *g)
     }
 
     pub fn contains_held(&self, key: &TokenKey) -> bool {
@@ -241,7 +252,13 @@ impl<L: LockBackend> Locks<L> {
 
     pub fn insert_held(&self, key: TokenKey, mode: Mode) {
         if let Some(m) = self.bucket_of(&key) {
-            m.lock().held.insert(key, mode);
+            let mut b = m.lock();
+            if let Some(e) = b.held.get_mut(&key) {
+                e.0 = mode;
+            } else {
+                let g = self.next_grant_gen.fetch_add(1, Ordering::Relaxed);
+                b.held.insert(key, (mode, g));
+            }
         }
     }
 
@@ -447,18 +464,24 @@ impl<L: LockBackend> Ctx<'_, L> {
     }
 
     /// Queue a prefetch/miss read into `OpCtx` (concurrent) or `Cache::wanted` (exclusive).
-    pub(crate) fn want_read(&mut self, loc: Loc, len: usize) -> Result<(), FsError> {
+    pub(crate) fn want_read(
+        &mut self,
+        loc: Loc,
+        len: usize,
+        key: Option<TokenKey>,
+    ) -> Result<(), FsError> {
         let n = u32::try_from(len).map_err(|_| FsError::Inval)?;
+        let key = key.or_else(|| self.tx.tag_of(loc));
         if let Some(op) = self.op.as_deref_mut() {
             if !self.cache.contains(loc) {
-                if let Some(k) = self.tx.tag_of(loc) {
+                if let Some(k) = key {
                     self.cache.tag(loc, k);
                 }
-                op.want_read(loc, n);
+                op.want_read(loc, n, key);
             }
             Ok(())
         } else {
-            self.cache.want(loc, len)
+            self.cache.want_key(loc, len, key)
         }
     }
 

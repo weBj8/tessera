@@ -395,6 +395,8 @@ pub struct CacheMeta {
     pub stale_recs: Vec<u64>,
     /// Reads requested by exclusive-path failed operations: loc → length.
     wanted: BTreeMap<Loc, u32>,
+    /// Covering token key for entries in `wanted` (if read under locking).
+    wanted_keys: BTreeMap<Loc, TokenKey>,
     /// Reads running without the mount lock ([`Cache::rd_begin`]).
     rd: alloc::boxed::Box<RdState>,
     pub events: Vec<MetaEvent>,
@@ -990,6 +992,7 @@ impl<L: LockBackend> Cache<L> {
         let wanted: Vec<Loc> = meta.wanted.range(old..end).map(|(k, _)| *k).collect();
         for k in wanted {
             meta.wanted.remove(&k);
+            meta.wanted_keys.remove(&k);
         }
     }
 
@@ -1010,9 +1013,18 @@ impl<L: LockBackend> Cache<L> {
 
     /// Queue a read without failing (prefetch / exclusive path).
     pub fn want(&self, loc: Loc, len: usize) -> Result<(), FsError> {
+        self.want_key(loc, len, None)
+    }
+
+    /// Queue a read with its covering token key (if known).
+    pub fn want_key(&self, loc: Loc, len: usize, key: Option<TokenKey>) -> Result<(), FsError> {
         let len = u32::try_from(len).map_err(|_| FsError::Inval)?;
         if !self.contains(loc) {
-            self.meta.lock().wanted.insert(loc, len);
+            let mut m = self.meta.lock();
+            m.wanted.insert(loc, len);
+            if let Some(k) = key {
+                m.wanted_keys.insert(loc, k);
+            }
         }
         Ok(())
     }
@@ -1027,6 +1039,7 @@ impl<L: LockBackend> Cache<L> {
         let gone: Vec<Loc> = m.wanted.range(at..end).map(|(l, _)| *l).collect();
         for l in gone {
             m.wanted.remove(&l);
+            m.wanted_keys.remove(&l);
         }
     }
 
@@ -1042,7 +1055,25 @@ impl<L: LockBackend> Cache<L> {
 
     /// Reads to perform, in disk order.
     pub fn take_wanted(&self) -> BTreeMap<Loc, u32> {
-        core::mem::take(&mut self.meta.lock().wanted)
+        let mut m = self.meta.lock();
+        m.wanted_keys.clear();
+        core::mem::take(&mut m.wanted)
+    }
+
+    /// Reads to perform with their covering token keys, in disk order.
+    pub fn take_wanted_with_keys(&self) -> Vec<(Loc, u32, Option<TokenKey>)> {
+        let (wanted, mut keys) = {
+            let mut m = self.meta.lock();
+            (
+                core::mem::take(&mut m.wanted),
+                core::mem::take(&mut m.wanted_keys),
+            )
+        };
+        let mut out = Vec::with_capacity(wanted.len());
+        for (loc, len) in wanted {
+            out.push((loc, len, keys.remove(&loc)));
+        }
+        out
     }
 
     /// Reads of units `locs` start without the mount lock (§8.1).
@@ -1121,6 +1152,13 @@ impl<L: LockBackend> Cache<L> {
     /// Install bytes read from disk. Ignored if the unit is already cached
     /// (a dirty copy is newer than the disk). Runs under a single bucket lock.
     pub fn fill(&self, loc: Loc, data: Vec<u8>) {
+        self.fill_tagged(loc, data, None);
+    }
+
+    /// Install bytes read from disk and atomically attach `tag` under the
+    /// unit's bucket lock (`CACHE_BUCKET -> CACHE_TAG`) so an evicted/retried
+    /// read can never install an untagged phantom unit (§9.4, §11.2).
+    pub fn fill_tagged(&self, loc: Loc, data: Vec<u8>, tag: Option<TokenKey>) {
         if let Some(p) = tess_format::block::peek(&data) {
             self.vclock.fetch_max(p.lsn, Ordering::AcqRel);
             if self.trace.load(Ordering::Relaxed) {
@@ -1128,10 +1166,10 @@ impl<L: LockBackend> Cache<L> {
             }
         }
         let len = data.len();
-        let inserted = if let Some(m) = self.bucket_lock(loc) {
+        let (inserted, old_tag) = if let Some(m) = self.bucket_lock(loc) {
             let mut b = m.lock();
             if b.units.contains_key(&loc) {
-                false
+                (false, None)
             } else {
                 let ver = self.bump_gen();
                 b.bytes += len;
@@ -1148,11 +1186,25 @@ impl<L: LockBackend> Cache<L> {
                     },
                 );
                 b.fifo.push_back(loc);
-                true
+                let old = if let Some(k) = tag {
+                    let prev = b.loc_key.insert(loc, k);
+                    if prev != Some(k)
+                        && let Some(tg) = self.tag_lock(&k)
+                    {
+                        tg.lock().entry(k).or_default().insert(loc);
+                    }
+                    prev.filter(|&o| o != k)
+                } else {
+                    None
+                };
+                (true, old)
             }
         } else {
-            false
+            (false, None)
         };
+        if let Some(old) = old_tag {
+            self.untag_key(old, loc);
+        }
         if inserted {
             self.bytes.fetch_add(len, Ordering::AcqRel);
             self.evict();
@@ -1625,9 +1677,13 @@ impl<L: LockBackend> Cache<L> {
                 break;
             }
         }
+        let key = self.key_of(loc);
         self.meta.lock().retry.insert(loc, (tried, alt));
         self.forget(loc);
-        let _ = self.want(loc, len);
+        if let Some(k) = key {
+            self.tag(loc, k);
+        }
+        let _ = self.want_key(loc, len, key);
         true
     }
 
@@ -1658,10 +1714,14 @@ impl<L: LockBackend> Cache<L> {
                 break;
             }
         }
+        let key = self.key_of(loc);
         self.meta.lock().retry.insert(loc, (tried, alt));
         self.forget(loc);
+        if let Some(k) = key {
+            self.tag(loc, k);
+        }
         if let Ok(n) = u32::try_from(len) {
-            op.want_read(loc, n);
+            op.want_read(loc, n, key);
         }
         true
     }
@@ -1764,7 +1824,9 @@ impl<L: LockBackend> Cache<L> {
         }
         self.bytes.store(0, Ordering::Release);
         self.dirty_bytes.store(0, Ordering::Release);
-        self.meta.lock().wanted.clear();
+        let mut m = self.meta.lock();
+        m.wanted.clear();
+        m.wanted_keys.clear();
     }
 
     /// Drop every clean unit; dirty ones are kept. A location with no
@@ -1808,7 +1870,9 @@ impl<L: LockBackend> Cache<L> {
             }
         }
         self.bytes.store(total_bytes, Ordering::Release);
-        self.meta.lock().wanted.clear();
+        let mut m = self.meta.lock();
+        m.wanted.clear();
+        m.wanted_keys.clear();
     }
 }
 
@@ -2069,9 +2133,9 @@ impl Tx {
                     }
                     if let Some(op) = op {
                         let n = u32::try_from(len).map_err(|_| FsError::Inval)?;
-                        op.want_read(src, n);
+                        op.want_read(src, n, expect_key);
                     } else {
-                        cache.want(src, len)?;
+                        cache.want_key(src, len, expect_key)?;
                     }
                     return Err(FsError::Need);
                 }
@@ -2139,9 +2203,9 @@ impl Tx {
                         }
                         if let Some(op) = op {
                             let n = u32::try_from(len).map_err(|_| FsError::Inval)?;
-                            op.want_read(src, n);
+                            op.want_read(src, n, expect_key);
                         } else {
-                            cache.want(src, len)?;
+                            cache.want_key(src, len, expect_key)?;
                         }
                         return Err(FsError::Need);
                     }

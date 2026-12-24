@@ -819,6 +819,11 @@ impl<L: LockBackend> AllocState<L> {
         g.stats_counting = None;
     }
 
+    pub fn is_counting(&self) -> bool {
+        let g = self.global.lock();
+        g.counting.is_some() || g.stats_counting.is_some()
+    }
+
     // ---- Per-region sharded cursors (64 stripes) ---------------------------
 
     #[inline]

@@ -33,12 +33,15 @@ pub const DESC_SLOT_B: u64 = 512 * 1024;
 /// `(logical_block, loc, byte_len, unwritten, inline)` returned by [`Fs::extents_bytes`].
 pub type ByteExtent = (u64, Loc, u64, bool, bool);
 
+use super::opctx::ReadPart;
+
 /// How queued reads fill the cache.
 #[derive(Debug, Default)]
 struct ReadQueue {
-    /// Reads merged by `queue_reads`: start and the lengths of the units
-    /// they cover, split again by `fill`.
-    merged: alloc::collections::BTreeMap<Loc, Vec<u32>>,
+    /// Reads queued by `queue_reads`: start and the unit slices (length, cache
+    /// tag, and token-hold guard) they cover, validated and split by `fill` /
+    /// `read_end`.
+    merged: alloc::collections::BTreeMap<Loc, Vec<ReadPart>>,
     /// Reads of one copy of a unit (`Cache::retry_copy`): copy → unit.
     redirect: alloc::collections::BTreeMap<Loc, Loc>,
     /// Reads running without the mount lock ([`Fs::read_begin`]), by id.
@@ -54,7 +57,7 @@ struct ReadQueue {
 struct Reading {
     unit: Loc,
     read: Loc,
-    parts: Vec<u32>,
+    parts: Vec<ReadPart>,
     start: u64,
 }
 
@@ -695,18 +698,68 @@ impl<L: LockBackend> Fs<L> {
         self.cache.take_events(max)
     }
 
+    /// Build the [`ReadPart`] for a wanted read at `loc`, binding its cache tag
+    /// and current continuous-hold token generation when locking is active.
+    /// Returns `None` if locking is active on a ready mount and the covering
+    /// token is no longer held.
+    fn read_part(&self, loc: Loc, len: u32, key: Option<TokenKey>) -> Option<ReadPart> {
+        if !self.locks.is_enabled() || self.stage != Stage::Ready {
+            return Some(ReadPart {
+                len,
+                tag: key,
+                guard: None,
+            });
+        }
+        let tag = key.or_else(|| self.cache.key_of(loc));
+        if let Some(k) = tag {
+            let g = self.locks.grant_gen(&k)?;
+            Some(ReadPart {
+                len,
+                tag: Some(k),
+                guard: Some((k, g)),
+            })
+        } else {
+            let b = barrier_key();
+            let g = self.locks.grant_gen(&b)?;
+            Some(ReadPart {
+                len,
+                tag: None,
+                guard: Some((b, g)),
+            })
+        }
+    }
+
+    /// Whether a queued or in-flight read part's covering token is still held
+    /// continuously (no `Ro -> Nl` or `Ro -> Nl -> Ro` revoke occurred since it
+    /// was queued, §9.4, §11.2).
+    #[inline]
+    fn part_guard_valid(&self, p: &ReadPart) -> bool {
+        !self.locks.is_enabled()
+            || self.stage != Stage::Ready
+            || p.guard
+                .is_none_or(|(k, g)| self.locks.grant_gen(&k) == Some(g))
+    }
+
     pub fn fill(&mut self, loc: Loc, data: Vec<u8>) {
         let loc = self.rq.redirect.remove(&loc).unwrap_or(loc);
         let Some(parts) = self.rq.merged.remove(&loc) else {
             self.cache.fill(loc, data);
             return;
         };
+        if let [p] = parts.as_slice() {
+            if self.part_guard_valid(p) {
+                self.cache.fill_tagged(loc, data, p.tag);
+            }
+            return;
+        }
         let mut at = 0usize;
-        for len in parts {
-            let n = len as usize;
+        for p in parts {
+            let n = p.len as usize;
             let Some(b) = data.get(at..at + n) else { break };
-            self.cache
-                .fill(Loc::new(loc.disk, loc.off + at as u64), b.to_vec());
+            if self.part_guard_valid(&p) {
+                self.cache
+                    .fill_tagged(Loc::new(loc.disk, loc.off + at as u64), b.to_vec(), p.tag);
+            }
             at += n;
         }
     }
@@ -717,10 +770,11 @@ impl<L: LockBackend> Fs<L> {
     /// returned; the quorum of the others decides. Anything else: `false`,
     /// an I/O error ([`Fs::io_error`]).
     pub fn read_failed(&mut self, loc: Loc, len: u64) -> bool {
-        if !self.is_desc_slot(loc, len) || self.rq.merged.contains_key(&loc) {
+        if !self.is_desc_slot(loc, len) || self.rq.merged.get(&loc).is_some_and(|p| p.len() > 1) {
             return false;
         }
         let loc = self.rq.redirect.remove(&loc).unwrap_or(loc);
+        self.rq.merged.remove(&loc);
         self.cache.fill(loc, alloc::vec![0; DESC_BLOCK_SIZE]);
         true
     }
@@ -745,39 +799,48 @@ impl<L: LockBackend> Fs<L> {
     /// with its token and changed by another node, would otherwise come
     /// back older than it is.
     pub fn read_begin(&mut self) -> Option<(u64, IoReq)> {
-        if !matches!(self.queue.front(), Some(IoReq::Read { .. })) {
+        // Untracked map recounts (`count_free`) must run under exclusive mount
+        // lock so other threads cannot observe untagged units before
+        // `drop_clean()` clears them.
+        if self.alloc.is_counting() {
             return None;
         }
-        let req = self.queue.pop_front()?;
-        let IoReq::Read { loc, len, alt } = req else {
-            return None;
-        };
-        self.queued_reads = self.queued_reads.saturating_sub(u64::from(len));
-        let unit = self.rq.redirect.remove(&loc).unwrap_or(loc);
-        let parts = self
-            .rq
-            .merged
-            .remove(&unit)
-            .unwrap_or_else(|| alloc::vec![len]);
-        let mut locs = Vec::with_capacity(parts.len());
-        let mut at = 0u64;
-        for p in &parts {
-            locs.push(Loc::new(unit.disk, unit.off + at));
-            at += u64::from(*p);
+        while matches!(self.queue.front(), Some(IoReq::Read { .. })) {
+            let req = self.queue.pop_front()?;
+            let IoReq::Read { loc, len, alt } = req else {
+                return None;
+            };
+            self.queued_reads = self.queued_reads.saturating_sub(u64::from(len));
+            let unit = self.rq.redirect.remove(&loc).unwrap_or(loc);
+            let parts = self
+                .rq
+                .merged
+                .remove(&unit)
+                .unwrap_or_else(|| alloc::vec![ReadPart::plain(len)]);
+            if !parts.iter().any(|p| self.part_guard_valid(p)) {
+                continue;
+            }
+            let mut locs = Vec::with_capacity(parts.len());
+            let mut at = 0u64;
+            for p in &parts {
+                locs.push(Loc::new(unit.disk, unit.off + at));
+                at += u64::from(p.len);
+            }
+            let start = self.cache.rd_begin(&locs);
+            self.rq.next += 1;
+            let id = self.rq.next;
+            self.rq.reading.insert(
+                id,
+                Reading {
+                    unit,
+                    read: loc,
+                    parts,
+                    start,
+                },
+            );
+            return Some((id, IoReq::Read { loc, len, alt }));
         }
-        let start = self.cache.rd_begin(&locs);
-        self.rq.next += 1;
-        let id = self.rq.next;
-        self.rq.reading.insert(
-            id,
-            Reading {
-                unit,
-                read: loc,
-                parts,
-                start,
-            },
-        );
-        Some((id, IoReq::Read { loc, len, alt }))
+        None
     }
 
     /// The read `id` ([`Fs::read_begin`]) was not run (no memory for its
@@ -790,7 +853,7 @@ impl<L: LockBackend> Fs<L> {
         for p in &r.parts {
             self.cache
                 .rd_end(Loc::new(r.unit.disk, r.unit.off + at), r.start);
-            at += u64::from(*p);
+            at += u64::from(p.len);
         }
     }
 
@@ -808,18 +871,19 @@ impl<L: LockBackend> Fs<L> {
         let mut at = 0u64;
         for p in &r.parts {
             let l = Loc::new(r.unit.disk, r.unit.off + at);
-            let current = self.cache.rd_end(l, r.start);
+            let rd_ok = self.cache.rd_end(l, r.start);
+            let current = rd_ok && self.part_guard_valid(p);
             all &= current;
             if current && let Some(d) = data {
                 let b = usize::try_from(at)
                     .ok()
-                    .and_then(|a| d.get(a..a.checked_add(*p as usize)?));
+                    .and_then(|a| d.get(a..a.checked_add(p.len as usize)?));
                 match b {
-                    Some(b) => self.cache.fill(l, b.to_vec()),
+                    Some(b) => self.cache.fill_tagged(l, b.to_vec(), p.tag),
                     None => all = false,
                 }
             }
-            at += u64::from(*p);
+            at += u64::from(p.len);
         }
         match data {
             Some(_) if all => ReadEnd::Installed,
@@ -894,14 +958,21 @@ impl<L: LockBackend> Fs<L> {
     fn queue_reads(&mut self) {
         // A run of units next to each other whose other copies are next
         // to each other the same way (§12): one read from any copy.
-        let mut run: Option<(Loc, Alts, u64, Vec<u32>)> = None;
-        for (loc, len) in self.cache.take_wanted() {
+        let mut run: Option<(Loc, Alts, u64, Vec<ReadPart>)> = None;
+        for (loc, len, key) in self.cache.take_wanted_with_keys() {
+            let Some(part) = self.read_part(loc, len, key) else {
+                continue;
+            };
             // One copy alone: after another failed its check.
             if let Some(c) = self.cache.retry_source(loc) {
                 if c != loc {
                     self.rq.redirect.insert(c, loc);
                 }
-                self.rq.merged.remove(&c);
+                if part.tag.is_some() || part.guard.is_some() {
+                    self.rq.merged.insert(loc, alloc::vec![part]);
+                } else {
+                    self.rq.merged.remove(&loc);
+                }
                 self.queued_reads += u64::from(len);
                 self.queue.push_back(IoReq::Read {
                     loc: c,
@@ -918,22 +989,26 @@ impl<L: LockBackend> Fs<L> {
                 && salt.shifted(*total) == alt
             {
                 *total += u64::from(len);
-                parts.push(len);
+                parts.push(part);
                 continue;
             }
             if let Some(r) = run.take() {
                 self.push_read(r);
             }
-            run = Some((loc, alt, u64::from(len), alloc::vec![len]));
+            run = Some((loc, alt, u64::from(len), alloc::vec![part]));
         }
         if let Some(r) = run {
             self.push_read(r);
         }
     }
 
-    fn push_read(&mut self, (loc, alt, total, parts): (Loc, Alts, u64, Vec<u32>)) {
+    fn push_read(&mut self, (loc, alt, total, parts): (Loc, Alts, u64, Vec<ReadPart>)) {
         let len = u32::try_from(total).unwrap_or(u32::MAX);
-        if parts.len() > 1 {
+        if parts.len() > 1
+            || parts
+                .first()
+                .is_some_and(|p| p.tag.is_some() || p.guard.is_some())
+        {
             self.rq.merged.insert(loc, parts);
         } else {
             self.rq.merged.remove(&loc);
@@ -1928,7 +2003,7 @@ impl<L: LockBackend> Fs<L> {
             let total = rq
                 .merged
                 .get(&unit)
-                .map_or(u64::from(*n), |p| p.iter().map(|x| u64::from(*x)).sum());
+                .map_or(u64::from(*n), |p| p.iter().map(|x| u64::from(x.len)).sum());
             let hit = unit.disk == loc.disk && unit.off < end && unit.off + total > loc.off;
             if hit {
                 rq.merged.remove(&unit);
@@ -2063,13 +2138,20 @@ impl<L: LockBackend> Fs<L> {
             return;
         }
         let wanted = core::mem::take(&mut op.wanted);
-        let mut run: Option<(Loc, Alts, u64, Vec<u32>)> = None;
-        for (loc, len) in wanted {
+        let mut run: Option<(Loc, Alts, u64, Vec<ReadPart>)> = None;
+        for (loc, (len, key)) in wanted {
+            let Some(part) = self.read_part(loc, len, key) else {
+                continue;
+            };
             if let Some(c) = self.cache.retry_source(loc) {
                 if c != loc {
                     op.redirect.insert(c, loc);
                 }
-                op.merged.remove(&c);
+                if part.tag.is_some() || part.guard.is_some() {
+                    op.merged.insert(loc, alloc::vec![part]);
+                } else {
+                    op.merged.remove(&loc);
+                }
                 op.queue.push_back(IoReq::Read {
                     loc: c,
                     len,
@@ -2085,12 +2167,16 @@ impl<L: LockBackend> Fs<L> {
                 && salt.shifted(*total) == alt
             {
                 *total += u64::from(len);
-                parts.push(len);
+                parts.push(part);
                 continue;
             }
             if let Some((rloc, ralt, rtotal, rparts)) = run.take() {
                 let rlen = u32::try_from(rtotal).unwrap_or(u32::MAX);
-                if rparts.len() > 1 {
+                if rparts.len() > 1
+                    || rparts
+                        .first()
+                        .is_some_and(|p| p.tag.is_some() || p.guard.is_some())
+                {
                     op.merged.insert(rloc, rparts);
                 } else {
                     op.merged.remove(&rloc);
@@ -2101,11 +2187,15 @@ impl<L: LockBackend> Fs<L> {
                     alt: ralt,
                 });
             }
-            run = Some((loc, alt, u64::from(len), alloc::vec![len]));
+            run = Some((loc, alt, u64::from(len), alloc::vec![part]));
         }
         if let Some((rloc, ralt, rtotal, rparts)) = run {
             let rlen = u32::try_from(rtotal).unwrap_or(u32::MAX);
-            if rparts.len() > 1 {
+            if rparts.len() > 1
+                || rparts
+                    .first()
+                    .is_some_and(|p| p.tag.is_some() || p.guard.is_some())
+            {
                 op.merged.insert(rloc, rparts);
             } else {
                 op.merged.remove(&rloc);
@@ -2125,12 +2215,20 @@ impl<L: LockBackend> Fs<L> {
             self.cache.fill(loc, data);
             return;
         };
+        if let [p] = parts.as_slice() {
+            if self.part_guard_valid(p) {
+                self.cache.fill_tagged(loc, data, p.tag);
+            }
+            return;
+        }
         let mut at = 0usize;
-        for len in parts {
-            let n = len as usize;
+        for p in parts {
+            let n = p.len as usize;
             let Some(b) = data.get(at..at + n) else { break };
-            self.cache
-                .fill(Loc::new(loc.disk, loc.off + at as u64), b.to_vec());
+            if self.part_guard_valid(&p) {
+                self.cache
+                    .fill_tagged(Loc::new(loc.disk, loc.off + at as u64), b.to_vec(), p.tag);
+            }
             at += n;
         }
     }
@@ -2139,30 +2237,36 @@ impl<L: LockBackend> Fs<L> {
     /// mount lock (§8.1, §11.2); complete with [`Fs::read_end_concurrent`] or
     /// abort with [`Fs::read_drop_concurrent`].
     pub fn read_begin_concurrent(&self, op: &mut OpCtx) -> Option<(OpRead, IoReq)> {
-        if !matches!(op.queue.front(), Some(IoReq::Read { .. })) {
-            return None;
+        while matches!(op.queue.front(), Some(IoReq::Read { .. })) {
+            let IoReq::Read { loc, len, alt } = op.queue.pop_front()? else {
+                return None;
+            };
+            let unit = op.redirect.remove(&loc).unwrap_or(loc);
+            let parts = op
+                .merged
+                .remove(&unit)
+                .unwrap_or_else(|| alloc::vec![ReadPart::plain(len)]);
+            if !parts.iter().any(|p| self.part_guard_valid(p)) {
+                continue;
+            }
+            let mut locs = Vec::with_capacity(parts.len());
+            let mut at = 0u64;
+            for p in &parts {
+                locs.push(Loc::new(unit.disk, unit.off + at));
+                at += u64::from(p.len);
+            }
+            let start = self.cache.rd_begin(&locs);
+            return Some((
+                OpRead {
+                    unit,
+                    read: loc,
+                    parts,
+                    start,
+                },
+                IoReq::Read { loc, len, alt },
+            ));
         }
-        let IoReq::Read { loc, len, alt } = op.queue.pop_front()? else {
-            return None;
-        };
-        let unit = op.redirect.remove(&loc).unwrap_or(loc);
-        let parts = op.merged.remove(&unit).unwrap_or_else(|| alloc::vec![len]);
-        let mut locs = Vec::with_capacity(parts.len());
-        let mut at = 0u64;
-        for p in &parts {
-            locs.push(Loc::new(unit.disk, unit.off + at));
-            at += u64::from(*p);
-        }
-        let start = self.cache.rd_begin(&locs);
-        Some((
-            OpRead {
-                unit,
-                read: loc,
-                parts,
-                start,
-            },
-            IoReq::Read { loc, len, alt },
-        ))
+        None
     }
 
     /// Cancel an in-flight read started by [`Fs::read_begin_concurrent`].
@@ -2171,7 +2275,7 @@ impl<L: LockBackend> Fs<L> {
         for p in &r.parts {
             self.cache
                 .rd_end(Loc::new(r.unit.disk, r.unit.off + at), r.start);
-            at += u64::from(*p);
+            at += u64::from(p.len);
         }
     }
 
@@ -2182,18 +2286,19 @@ impl<L: LockBackend> Fs<L> {
         let mut at = 0u64;
         for p in &r.parts {
             let l = Loc::new(r.unit.disk, r.unit.off + at);
-            let current = self.cache.rd_end(l, r.start);
+            let rd_ok = self.cache.rd_end(l, r.start);
+            let current = rd_ok && self.part_guard_valid(p);
             all &= current;
             if current && let Some(d) = data {
                 let b = usize::try_from(at)
                     .ok()
-                    .and_then(|a| d.get(a..a.checked_add(*p as usize)?));
+                    .and_then(|a| d.get(a..a.checked_add(p.len as usize)?));
                 match b {
-                    Some(b) => self.cache.fill(l, b.to_vec()),
+                    Some(b) => self.cache.fill_tagged(l, b.to_vec(), p.tag),
                     None => all = false,
                 }
             }
-            at += u64::from(*p);
+            at += u64::from(p.len);
         }
         match data {
             Some(_) if all => ReadEnd::Installed,
@@ -5313,18 +5418,32 @@ impl<L: LockBackend> Fs<L> {
             })?
         };
         // The copies are durable before the pointers to added ones reach
-        // the journal.
+        // the journal. In-place rewrites of an existing copy on a recovering
+        // disk (`!mutated`) change no pointers and are not read until the
+        // repair completes, so coalesce their disk flushes to once per chunk
+        // (`r.1.is_none()`) instead of flushing after every 64 KiB block
+        // under `meta_rwsem` (§12.7, §18.2).
         if r.0 > 0 {
             if let super::bmap::MetaFix::Repair(disk) = fix
                 && disk != 0
                 && !mutated
             {
-                self.queue.push_back(IoReq::Flush { disk });
+                if r.1.is_none() {
+                    self.miss.repair_unflushed = None;
+                    self.queue.push_back(IoReq::Flush { disk });
+                } else {
+                    self.miss.repair_unflushed = Some(disk);
+                }
             } else {
+                self.miss.repair_unflushed = None;
                 for d in 1..=self.disks.len() as u32 {
                     self.queue.push_back(IoReq::Flush { disk: d });
                 }
             }
+        } else if r.1.is_none()
+            && let Some(disk) = self.miss.repair_unflushed.take()
+        {
+            self.queue.push_back(IoReq::Flush { disk });
         }
         self.miss.repair_pending_ret = Some(super::missed::RepairPending {
             fix,
@@ -8526,13 +8645,13 @@ impl<L: LockBackend> Fs<L> {
                 return false;
             };
             let unit = self.rq.redirect.get(loc).copied().unwrap_or(*loc);
-            let one = [*len];
+            let one = [ReadPart::plain(*len)];
             let parts = self.rq.merged.get(&unit).map_or(&one[..], Vec::as_slice);
             let mut at = 0u64;
             parts.iter().any(|p| {
                 let l = Loc::new(unit.disk, unit.off + at);
-                at += u64::from(*p);
-                self.cache.tagged(l, key)
+                at += u64::from(p.len);
+                p.tag == Some(*key) || self.cache.tagged(l, key)
             })
         })
     }
@@ -9241,7 +9360,7 @@ pub(super) fn prefetch_recs<L: LockBackend>(c: &mut Ctx<'_, L>, ino: u64) -> Res
         if let Some((l, key)) = can_coalesce(c, u) {
             c.cache.set_alts(l, base_alt.shifted(u * sub));
             c.cache.tag(l, key);
-            c.want_read(l, sub as usize)?;
+            c.want_read(l, sub as usize, Some(key))?;
         }
     }
     Ok(())

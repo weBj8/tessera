@@ -3757,3 +3757,212 @@ fn fileset_unlinked_delete_across_nodes_with_many_peer_inodes() {
         c.op(i, |f| f.unmount(now())).unwrap();
     }
 }
+
+/// Concurrent lockless metadata reads (`OpCtx`) must never install a stale
+/// phantom unit into cache after their covering token is revoked and
+/// re-acquired (`Ro -> Nl -> Ro`), whether the read was still queued in
+/// `op.queue` or already in flight (`OpRead`) when the revoke ran (§9.4, §11.2).
+#[test]
+fn concurrent_read_after_revoke_and_reacquire_never_installs_stale_unit() {
+    use tess_core::fs::{OpCtx, ReadEnd};
+
+    let mut c = Cluster::new(2);
+
+    let f1 = c.create(0, ROOT, "f1", mode::S_IFREG | 0o644).unwrap();
+    let f2 = c.create(0, ROOT, "f2", mode::S_IFREG | 0o644).unwrap();
+    c.op(0, |f| f.sync()).unwrap();
+
+    let k1 = TokenKey::InodeRec {
+        unit: c.nodes[0]
+            .as_ref()
+            .unwrap()
+            .geometry()
+            .unwrap()
+            .rec_unit(f1),
+    };
+    let k2 = TokenKey::InodeRec {
+        unit: c.nodes[0]
+            .as_ref()
+            .unwrap()
+            .geometry()
+            .unwrap()
+            .rec_unit(f2),
+    };
+
+    // --- Mode A: queued read in `op.queue` skipped after `Ro -> Nl -> Ro` ---
+    let _ = c.op(1, |f| f.getattr(f1)).unwrap();
+    c.revoke(1, k1, Mode::Nl);
+    assert!(c.acquire(1, k1, Mode::Ro));
+
+    let mut op1 = OpCtx::new();
+    let r = c.nodes[1]
+        .as_ref()
+        .unwrap()
+        .getattr_concurrent(&mut op1, f1);
+    assert_eq!(r, Err(FsError::Need));
+    assert!(op1.has_io(), "expected cold record read queued in op1");
+
+    // Revoke `k1` to `Nl` on node 1, unlink & free `f1` on node 0, commit,
+    // and re-acquire `k1` in `Ro` on node 1 (new continuous-hold generation).
+    c.revoke(1, k1, Mode::Nl);
+    c.op(0, |f| f.unlink(ROOT, b"f1", false, now())).unwrap();
+    c.op(0, |f| f.free_inode(f1)).unwrap();
+    c.op(0, |f| f.sync()).unwrap();
+    assert!(c.acquire(1, k1, Mode::Ro));
+
+    // `read_begin_concurrent` must discard the stale queued read immediately.
+    assert!(
+        c.nodes[1]
+            .as_ref()
+            .unwrap()
+            .read_begin_concurrent(&mut op1)
+            .is_none(),
+        "stale queued read in op.queue must be skipped after Ro -> Nl -> Ro"
+    );
+    assert_eq!(c.op(1, |f| f.getattr(f1)), Err(FsError::Stale));
+
+    // --- Mode B: in-flight `OpRead` rejected after cache drop + `Ro -> Nl -> Ro` ---
+    let _ = c.op(1, |f| f.getattr(f2)).unwrap();
+    c.revoke(1, k2, Mode::Nl);
+    assert!(c.acquire(1, k2, Mode::Ro));
+
+    let mut op2 = OpCtx::new();
+    let r = c.nodes[1]
+        .as_ref()
+        .unwrap()
+        .getattr_concurrent(&mut op2, f2);
+    assert_eq!(r, Err(FsError::Need));
+    let (rd, req) = c.nodes[1]
+        .as_ref()
+        .unwrap()
+        .read_begin_concurrent(&mut op2)
+        .expect("in-flight read must start while k2 is held");
+    let (_, old_bytes) = c.exec(req).expect("expected read bytes");
+
+    // Simulate an in-flight read surviving cache eviction / revoke to `Nl`
+    // (where `tok_changed(k2, Mode::Nl)` drops `k2`), node 0 freeing `f2` and
+    // committing, and node 1 re-acquiring `k2` with a fresh `grant_gen`.
+    c.nodes[1]
+        .as_mut()
+        .unwrap()
+        .tok_changed(k2, Mode::Nl)
+        .unwrap();
+    c.toks.get_mut(&k2).unwrap().remove(&1);
+    c.op(0, |f| f.unlink(ROOT, b"f2", false, now())).unwrap();
+    c.op(0, |f| f.free_inode(f2)).unwrap();
+    c.op(0, |f| f.sync()).unwrap();
+    assert!(c.acquire(1, k2, Mode::Ro));
+
+    // Completing the in-flight read with old bytes must return Stale and must
+    // NOT install the stale record into cache.
+    let end = c.nodes[1]
+        .as_ref()
+        .unwrap()
+        .read_end_concurrent(rd, Some(&old_bytes));
+    assert_eq!(
+        end,
+        ReadEnd::Stale,
+        "in-flight read must be rejected as Stale after Ro -> Nl -> Ro"
+    );
+    assert_eq!(
+        c.op(1, |f| f.getattr(f2)),
+        Err(FsError::Stale),
+        "cache must not hold phantom stale record for freed inode f2"
+    );
+    assert_eq!(
+        c.nodes[1].as_mut().unwrap().take_stale_rec(),
+        None,
+        "no stale record warning expected"
+    );
+
+    for i in 0..2 {
+        c.op(i, |f| f.unmount(now())).unwrap();
+    }
+}
+
+/// In-place metadata repair of a recovering disk (`!mutated`) coalesces its
+/// disk flush to once at the end of the chunk (`next.is_none()`) instead of
+/// issuing a synchronous `IoReq::Flush` after every 64 KiB block (§12.7, §18.2).
+#[test]
+fn in_place_repair_coalesces_flushes_to_chunk_end() {
+    let mut c = Cluster::build_on(2, 3, 3, 2, None);
+    // Grow INODE_FILE across multiple blocks so repair_meta runs multiple
+    // non-root INODE_FILE windows in a single chunk.
+    for i in 0..300 {
+        c.create(0, ROOT, &format!("f-{i:03}"), mode::S_IFREG | 0o644)
+            .unwrap();
+    }
+    c.op(0, |f| f.sync()).unwrap();
+
+    // Down disk 1, unlink a file so INODE_FILE misses disk 1, then recover disk 1.
+    for i in 0..2 {
+        c.nodes[i]
+            .as_mut()
+            .unwrap()
+            .set_down_disks([1u32].into_iter().collect());
+    }
+    c.op(0, |f| f.unlink(ROOT, b"f-000", false, now())).unwrap();
+    c.op(0, |f| f.sync()).unwrap();
+    for i in 0..2 {
+        let f = c.nodes[i].as_mut().unwrap();
+        f.set_down_disks([1u32].into_iter().collect());
+        f.set_recovering_disks([1u32].into_iter().collect());
+    }
+    c.op(0, |f| f.repair_gen(1, false)).unwrap();
+    c.op(0, |f| f.load_repair_scope(1)).unwrap();
+
+    let mut at = 0u64;
+    let mut mid_flushes = 0usize;
+    let mut end_flushes = 0usize;
+    let mut steps = 0usize;
+    loop {
+        let mut step_flushes = 0usize;
+        let next = loop {
+            let r = c.nodes[0].as_mut().unwrap().repair_meta(1, at, u64::MAX, 1);
+            while let Some(io) = c.nodes[0].as_mut().unwrap().pop_io() {
+                if matches!(io, IoReq::Flush { disk: 1 }) {
+                    step_flushes += 1;
+                }
+                if let Some((loc, d)) = c.exec(io) {
+                    c.nodes[0].as_mut().unwrap().fill(loc, d);
+                }
+            }
+            match r {
+                Ok((_, nx)) => break nx,
+                Err(FsError::Need) => {}
+                Err(FsError::NeedTok) => {
+                    let (k, m) = c.nodes[0].as_mut().unwrap().want_tok().unwrap();
+                    assert!(c.acquire(0, k, m));
+                }
+                Err(FsError::NeedCommit) => {
+                    c.op(0, |f| f.sync()).unwrap();
+                }
+                Err(e) => panic!("unexpected repair_meta error: {e:?}"),
+            }
+        };
+        steps += 1;
+        match next {
+            Some(n) => {
+                // Skip block 0 (barrier XW + full sync); non-root in-place
+                // INODE_FILE steps must not flush disk 1 mid-chunk.
+                if at == 1 && n == 1 {
+                    mid_flushes += step_flushes;
+                }
+                at = n;
+            }
+            None => {
+                end_flushes += step_flushes;
+                break;
+            }
+        }
+    }
+    assert!(steps > 2, "expected multiple INODE_FILE repair windows");
+    assert_eq!(
+        mid_flushes, 0,
+        "mid-chunk in-place INODE_FILE repair windows must not flush per block"
+    );
+    assert!(
+        end_flushes >= 1,
+        "chunk end must flush recovering disk 1 at least once"
+    );
+}

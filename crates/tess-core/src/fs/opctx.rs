@@ -13,6 +13,26 @@ use tess_proto::types::{Mode, TokenKey};
 use super::cache::Loc;
 use super::ops::IoReq;
 
+/// One unit slice within a (possibly merged) metadata read, carrying its cache
+/// tag and continuous-hold token guard so a read whose token was revoked (even
+/// if evicted or re-acquired in between) can never install a stale unit (§9.4, §11.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadPart {
+    pub len: u32,
+    pub tag: Option<TokenKey>,
+    pub guard: Option<(TokenKey, u64)>,
+}
+
+impl ReadPart {
+    pub(crate) const fn plain(len: u32) -> Self {
+        Self {
+            len,
+            tag: None,
+            guard: None,
+        }
+    }
+}
+
 /// Caller-owned handle for an in-flight lockless metadata read started by
 /// [`super::Fs::read_begin_concurrent`] and completed by
 /// [`super::Fs::read_end_concurrent`] (§11.2).
@@ -20,7 +40,7 @@ use super::ops::IoReq;
 pub struct OpRead {
     pub(crate) unit: Loc,
     pub(crate) read: Loc,
-    pub(crate) parts: Vec<u32>,
+    pub(crate) parts: Vec<ReadPart>,
     pub(crate) start: u64,
 }
 
@@ -47,16 +67,16 @@ pub struct OpCtx {
     pub dedup: Option<DirDedupTag>,
     /// Token required by this operation before it can proceed (`FsError::NeedTok`).
     pub want_tok: Option<(TokenKey, Mode)>,
-    /// Uncached metadata reads requested by this operation (`loc -> byte_len`).
-    pub(crate) wanted: BTreeMap<Loc, u32>,
+    /// Uncached metadata reads requested by this operation (`loc -> (byte_len, tag_key)`).
+    pub(crate) wanted: BTreeMap<Loc, (u32, Option<TokenKey>)>,
     /// I/O requests queued by this operation (reads, zeros, copies, writes).
     pub(crate) queue: VecDeque<IoReq>,
     /// File block ownership for queued writes/zeros (`loc -> (ino, logical)`).
     pub(crate) io_owner: BTreeMap<Loc, (u64, u64)>,
     /// Owner of the last popped I/O.
     pub(crate) cur_owner: Option<(u64, u64)>,
-    /// Merged read strips (`start_loc -> unit lengths`) to split back on `fill`.
-    pub(crate) merged: BTreeMap<Loc, Vec<u32>>,
+    /// Read unit metadata (`start_loc -> parts`) to validate guards and split/tag on `fill`.
+    pub(crate) merged: BTreeMap<Loc, Vec<ReadPart>>,
     /// Copy-by-copy retry redirects (`copy_loc -> primary_loc`).
     pub(crate) redirect: BTreeMap<Loc, Loc>,
     /// Allocation region spread seed (derived from inode/dir + atomic rotor).
@@ -123,8 +143,8 @@ impl OpCtx {
     }
 
     /// Record an uncached read needed by this operation.
-    pub(crate) fn want_read(&mut self, loc: Loc, len: u32) {
-        self.wanted.insert(loc, len);
+    pub(crate) fn want_read(&mut self, loc: Loc, len: u32, key: Option<TokenKey>) {
+        self.wanted.insert(loc, (len, key));
     }
 
     /// Drop any wanted reads falling inside `[at, at + len)`.
