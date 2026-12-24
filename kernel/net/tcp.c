@@ -9,16 +9,32 @@
  * release work, which waits for the other works, flushes queued sends
  * (so a final Goodbye goes out), then frees the socket.
  */
+#include <crypto/blake2s.h>
 #include <linux/in.h>
 #include <linux/in6.h>
 #include <linux/ktime.h>
 #include <linux/slab.h>
 #include <linux/tcp.h>
+#include <linux/version.h>
 #include <net/sock.h>
 #include <net/tcp.h>
 #include <net/ipv6.h>
 
 #include "../tessera.h"
+
+/* Architecture-accelerated BLAKE2s-256 bulk digest (§20.2). */
+static void tcp_hash_bulk(const void *buf, size_t len, u8 out[32])
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+	struct blake2s_ctx ctx;
+#else
+	struct blake2s_state ctx;
+#endif
+
+	blake2s_init(&ctx, BLAKE2S_HASH_SIZE);
+	blake2s_update(&ctx, buf, len);
+	blake2s_final(&ctx, out);
+}
 
 #define TESS_RX_BUF (256 * 1024)
 /* Frame-mode socket read size: batches pipelined small RPCs while leaving
@@ -596,8 +612,9 @@ static int conn_rx_bulk(struct tess_conn *c)
 
 	/* Checksum and bulk MAC digest outside tm.lock (§20.2). */
 	crc = c->rx_dst ? tess_crc_castagnoli(c->rx_dst, c->bulk_len) : 0;
-	if (c->rx_dst && c->bulk_len) {
-		tess_hash_bulk(c->rx_dst, c->bulk_len, digest);
+	if (c->rx_dst && c->bulk_len &&
+	    (!c->bulk_fast || READ_ONCE(c->has_auth))) {
+		tcp_hash_bulk(c->rx_dst, c->bulk_len, digest);
 		digest_p = digest;
 	} else if (c->rx_hasher) {
 		tess_bulk_hasher_finish(c->rx_hasher, digest);
@@ -1110,7 +1127,7 @@ int tess_tcp_send_split(u64 id, const u8 *head, size_t head_len,
 	b->wcall = wcall;
 
 	if (bulk && bulk_len && READ_ONCE(c->has_auth)) {
-		tess_hash_bulk(bulk, bulk_len, digest);
+		tcp_hash_bulk(bulk, bulk_len, digest);
 		digest_p = digest;
 	}
 
@@ -1121,7 +1138,7 @@ int tess_tcp_send_split(u64 id, const u8 *head, size_t head_len,
 
 		if (!digest_p && bulk && bulk_len &&
 		    tess_tx_cipher_has_auth(c->tx_cipher)) {
-			tess_hash_bulk(bulk, bulk_len, digest);
+			tcp_hash_bulk(bulk, bulk_len, digest);
 			digest_p = digest;
 		}
 		r = tess_tx_cipher_seal_split(c->tx_cipher, b->head, head_len,
@@ -1191,7 +1208,7 @@ int tess_tcp_send_fast_nsd_req(u64 conn_id, u64 xid, u64 epoch, u32 op,
 	}
 	if (op == TESS_SERVE_WRITE && call && call->wbuf && len &&
 	    READ_ONCE(c->has_auth)) {
-		tess_hash_bulk(call->wbuf, len, digest);
+		tcp_hash_bulk(call->wbuf, len, digest);
 		digest_p = digest;
 	}
 	mutex_lock(&c->tx_proto_lock);
@@ -1203,7 +1220,7 @@ int tess_tcp_send_fast_nsd_req(u64 conn_id, u64 xid, u64 epoch, u32 op,
 	}
 	if (!digest_p && op == TESS_SERVE_WRITE && call && call->wbuf && len &&
 	    tess_tx_cipher_has_auth(c->tx_cipher)) {
-		tess_hash_bulk(call->wbuf, len, digest);
+		tcp_hash_bulk(call->wbuf, len, digest);
 		digest_p = digest;
 	}
 	r = tess_tx_cipher_build_nsd_req(c->tx_cipher, xid, epoch, op, nsd_id,
@@ -1273,7 +1290,7 @@ int tess_tcp_send_fast_nsd_reply(u64 conn_id, u64 xid, u64 epoch, u32 op,
 	}
 	if (status == 0 && op == TESS_SERVE_READ && buf && len &&
 	    READ_ONCE(c->has_auth)) {
-		tess_hash_bulk(buf, len, digest);
+		tcp_hash_bulk(buf, len, digest);
 		digest_p = digest;
 	}
 	mutex_lock(&c->tx_proto_lock);
@@ -1285,7 +1302,7 @@ int tess_tcp_send_fast_nsd_reply(u64 conn_id, u64 xid, u64 epoch, u32 op,
 	}
 	if (!digest_p && status == 0 && op == TESS_SERVE_READ && buf && len &&
 	    tess_tx_cipher_has_auth(c->tx_cipher)) {
-		tess_hash_bulk(buf, len, digest);
+		tcp_hash_bulk(buf, len, digest);
 		digest_p = digest;
 	}
 	r = tess_tx_cipher_build_nsd_reply(c->tx_cipher, xid, epoch, op, status,

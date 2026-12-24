@@ -30,19 +30,6 @@ const IV: [u32; 8] = [
     0x5BE0_CD19,
 ];
 
-const SIGMA: [[usize; 16]; 10] = [
-    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
-    [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
-    [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
-    [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
-    [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
-    [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
-    [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
-    [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
-    [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
-];
-
 /// Incremental BLAKE2s with a 32-byte output and an optional key.
 #[derive(Clone)]
 pub struct Blake2s {
@@ -81,112 +68,249 @@ impl Blake2s {
     }
 
     pub fn update(&mut self, mut data: &[u8]) {
-        while !data.is_empty() {
-            // Keep the last block buffered: it is compressed as final.
+        if data.is_empty() {
+            return;
+        }
+        if self.len > 0 {
             if self.len == 64 {
-                self.t += 64;
+                self.t = self.t.wrapping_add(64);
+                let b = self.buf;
+                self.compress(&b, false);
+                self.len = 0;
+            } else {
+                let take = (64 - self.len).min(data.len());
+                if let (Some(dst), Some(src)) = (
+                    self.buf.get_mut(self.len..self.len + take),
+                    data.get(..take),
+                ) {
+                    dst.copy_from_slice(src);
+                }
+                self.len += take;
+                data = data.get(take..).unwrap_or(&[]);
+                if data.is_empty() {
+                    return;
+                }
+                self.t = self.t.wrapping_add(64);
                 let b = self.buf;
                 self.compress(&b, false);
                 self.len = 0;
             }
-            let n = (64 - self.len).min(data.len());
-            if let (Some(dst), Some(src)) =
-                (self.buf.get_mut(self.len..self.len + n), data.get(..n))
-            {
-                dst.copy_from_slice(src);
+        }
+        // Keep the last 1..=64 bytes buffered so `finalize` compresses the final block.
+        let full_bytes = (data.len() - 1) & !63;
+        if let Some((head, tail)) = data.split_at_checked(full_bytes) {
+            let (blocks, _) = head.as_chunks::<64>();
+            for block in blocks {
+                self.t = self.t.wrapping_add(64);
+                self.compress(block, false);
             }
-            self.len += n;
-            data = data.get(n..).unwrap_or(&[]);
+            let n = tail.len();
+            if let Some(dst) = self.buf.get_mut(..n) {
+                dst.copy_from_slice(tail);
+            }
+            self.len = n;
         }
     }
 
     /// The digest; its first `out_len` bytes are meaningful.
     pub fn finalize(mut self) -> [u8; 32] {
-        self.t += self.len as u64;
+        self.t = self.t.wrapping_add(self.len as u64);
         let mut b = [0u8; 64];
-        for (d, x) in b.iter_mut().zip(self.buf.iter().take(self.len)) {
-            *d = *x;
+        if let (Some(dst), Some(src)) = (b.get_mut(..self.len), self.buf.get(..self.len)) {
+            dst.copy_from_slice(src);
         }
         self.compress(&b, true);
         let mut out = [0u8; 32];
-        for (c, w) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.h.iter()) {
-            c.copy_from_slice(&w.to_le_bytes());
+        let [h0, h1, h2, h3, h4, h5, h6, h7] = self.h;
+        let words = [
+            h0.to_le_bytes(),
+            h1.to_le_bytes(),
+            h2.to_le_bytes(),
+            h3.to_le_bytes(),
+            h4.to_le_bytes(),
+            h5.to_le_bytes(),
+            h6.to_le_bytes(),
+            h7.to_le_bytes(),
+        ];
+        for (i, w) in words.iter().enumerate() {
+            if let Some(dst) = out.get_mut(i * 4..i * 4 + 4) {
+                dst.copy_from_slice(w);
+            }
         }
-        for x in out.iter_mut().skip(self.out_len) {
-            *x = 0;
+        if let Some(rest) = out.get_mut(self.out_len..) {
+            rest.fill(0);
         }
         out
     }
 
     fn compress(&mut self, block: &[u8; 64], last: bool) {
-        let mut m = [0u32; 16];
-        for (w, c) in m.iter_mut().zip(block.as_chunks::<4>().0.iter()) {
-            *w = u32::from_le_bytes(*c);
+        let &[
+            b0,
+            b1,
+            b2,
+            b3,
+            b4,
+            b5,
+            b6,
+            b7,
+            b8,
+            b9,
+            b10,
+            b11,
+            b12,
+            b13,
+            b14,
+            b15,
+            b16,
+            b17,
+            b18,
+            b19,
+            b20,
+            b21,
+            b22,
+            b23,
+            b24,
+            b25,
+            b26,
+            b27,
+            b28,
+            b29,
+            b30,
+            b31,
+            b32,
+            b33,
+            b34,
+            b35,
+            b36,
+            b37,
+            b38,
+            b39,
+            b40,
+            b41,
+            b42,
+            b43,
+            b44,
+            b45,
+            b46,
+            b47,
+            b48,
+            b49,
+            b50,
+            b51,
+            b52,
+            b53,
+            b54,
+            b55,
+            b56,
+            b57,
+            b58,
+            b59,
+            b60,
+            b61,
+            b62,
+            b63,
+        ] = block;
+        let m0 = u32::from_le_bytes([b0, b1, b2, b3]);
+        let m1 = u32::from_le_bytes([b4, b5, b6, b7]);
+        let m2 = u32::from_le_bytes([b8, b9, b10, b11]);
+        let m3 = u32::from_le_bytes([b12, b13, b14, b15]);
+        let m4 = u32::from_le_bytes([b16, b17, b18, b19]);
+        let m5 = u32::from_le_bytes([b20, b21, b22, b23]);
+        let m6 = u32::from_le_bytes([b24, b25, b26, b27]);
+        let m7 = u32::from_le_bytes([b28, b29, b30, b31]);
+        let m8 = u32::from_le_bytes([b32, b33, b34, b35]);
+        let m9 = u32::from_le_bytes([b36, b37, b38, b39]);
+        let m10 = u32::from_le_bytes([b40, b41, b42, b43]);
+        let m11 = u32::from_le_bytes([b44, b45, b46, b47]);
+        let m12 = u32::from_le_bytes([b48, b49, b50, b51]);
+        let m13 = u32::from_le_bytes([b52, b53, b54, b55]);
+        let m14 = u32::from_le_bytes([b56, b57, b58, b59]);
+        let m15 = u32::from_le_bytes([b60, b61, b62, b63]);
+
+        let [
+            mut v0,
+            mut v1,
+            mut v2,
+            mut v3,
+            mut v4,
+            mut v5,
+            mut v6,
+            mut v7,
+        ] = self.h;
+        let [
+            mut v8,
+            mut v9,
+            mut v10,
+            mut v11,
+            mut v12,
+            mut v13,
+            mut v14,
+            mut v15,
+        ] = IV;
+        v12 ^= self.t as u32;
+        v13 ^= (self.t >> 32) as u32;
+        if last {
+            v14 = !v14;
         }
-        let mut v = [0u32; 16];
-        for (d, x) in v.iter_mut().zip(self.h.iter().chain(IV.iter())) {
-            *d = *x;
+
+        macro_rules! round {
+            (
+                $p0:expr, $p1:expr, $p2:expr, $p3:expr,
+                $p4:expr, $p5:expr, $p6:expr, $p7:expr,
+                $p8:expr, $p9:expr, $p10:expr, $p11:expr,
+                $p12:expr, $p13:expr, $p14:expr, $p15:expr
+            ) => {
+                g(&mut v0, &mut v4, &mut v8, &mut v12, $p0, $p1);
+                g(&mut v1, &mut v5, &mut v9, &mut v13, $p2, $p3);
+                g(&mut v2, &mut v6, &mut v10, &mut v14, $p4, $p5);
+                g(&mut v3, &mut v7, &mut v11, &mut v15, $p6, $p7);
+                g(&mut v0, &mut v5, &mut v10, &mut v15, $p8, $p9);
+                g(&mut v1, &mut v6, &mut v11, &mut v12, $p10, $p11);
+                g(&mut v2, &mut v7, &mut v8, &mut v13, $p12, $p13);
+                g(&mut v3, &mut v4, &mut v9, &mut v14, $p14, $p15);
+            };
         }
-        {
-            let [
-                v0,
-                v1,
-                v2,
-                v3,
-                v4,
-                v5,
-                v6,
-                v7,
-                v8,
-                v9,
-                v10,
-                v11,
-                v12,
-                v13,
-                v14,
-                v15,
-            ] = &mut v;
-            *v12 ^= self.t as u32;
-            *v13 ^= (self.t >> 32) as u32;
-            if last {
-                *v14 = !*v14;
-            }
-            for s in &SIGMA {
-                let mut p = [0u32; 16];
-                for (d, i) in p.iter_mut().zip(s.iter()) {
-                    *d = m.get(*i).copied().unwrap_or(0);
-                }
-                let [
-                    p0,
-                    p1,
-                    p2,
-                    p3,
-                    p4,
-                    p5,
-                    p6,
-                    p7,
-                    p8,
-                    p9,
-                    p10,
-                    p11,
-                    p12,
-                    p13,
-                    p14,
-                    p15,
-                ] = p;
-                g(v0, v4, v8, v12, p0, p1);
-                g(v1, v5, v9, v13, p2, p3);
-                g(v2, v6, v10, v14, p4, p5);
-                g(v3, v7, v11, v15, p6, p7);
-                g(v0, v5, v10, v15, p8, p9);
-                g(v1, v6, v11, v12, p10, p11);
-                g(v2, v7, v8, v13, p12, p13);
-                g(v3, v4, v9, v14, p14, p15);
-            }
-        }
-        for ((h, a), b) in self.h.iter_mut().zip(v.iter()).zip(v.iter().skip(8)) {
-            *h ^= a ^ b;
-        }
+
+        round!(
+            m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15
+        );
+        round!(
+            m14, m10, m4, m8, m9, m15, m13, m6, m1, m12, m0, m2, m11, m7, m5, m3
+        );
+        round!(
+            m11, m8, m12, m0, m5, m2, m15, m13, m10, m14, m3, m6, m7, m1, m9, m4
+        );
+        round!(
+            m7, m9, m3, m1, m13, m12, m11, m14, m2, m6, m5, m10, m4, m0, m15, m8
+        );
+        round!(
+            m9, m0, m5, m7, m2, m4, m10, m15, m14, m1, m11, m12, m6, m8, m3, m13
+        );
+        round!(
+            m2, m12, m6, m10, m0, m11, m8, m3, m4, m13, m7, m5, m15, m14, m1, m9
+        );
+        round!(
+            m12, m5, m1, m15, m14, m13, m4, m10, m0, m7, m6, m3, m9, m2, m8, m11
+        );
+        round!(
+            m13, m11, m7, m14, m12, m1, m3, m9, m5, m0, m15, m4, m8, m6, m2, m10
+        );
+        round!(
+            m6, m15, m14, m9, m11, m3, m0, m8, m12, m2, m13, m7, m1, m4, m10, m5
+        );
+        round!(
+            m10, m2, m8, m4, m7, m6, m1, m5, m15, m11, m9, m14, m3, m12, m13, m0
+        );
+
+        let [h0, h1, h2, h3, h4, h5, h6, h7] = &mut self.h;
+        *h0 ^= v0 ^ v8;
+        *h1 ^= v1 ^ v9;
+        *h2 ^= v2 ^ v10;
+        *h3 ^= v3 ^ v11;
+        *h4 ^= v4 ^ v12;
+        *h5 ^= v5 ^ v13;
+        *h6 ^= v6 ^ v14;
+        *h7 ^= v7 ^ v15;
     }
 }
 
@@ -693,6 +817,18 @@ mod tests {
         }
         assert_eq!(one, h.finalize());
         assert_eq!(kdf(b"k", &[&data[..64], &data[64..]]), one);
+        // Exact block-boundary lengths and streaming equivalence for hash_bulk.
+        for len in [0usize, 1, 63, 64, 65, 127, 128, 129, 256, 4096] {
+            let v: alloc::vec::Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(31) ^ 0x5a) as u8)
+                .collect();
+            let direct = hash_bulk(&v);
+            let mut st = BulkHasher::new();
+            for chunk in v.chunks(13) {
+                st.update(chunk);
+            }
+            assert_eq!(direct, st.finish(), "len={len}");
+        }
     }
 
     /// Keyed test vector from the BLAKE2 reference (blake2s-kat.txt):
