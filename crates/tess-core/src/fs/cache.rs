@@ -435,6 +435,8 @@ pub struct Cache<L: LockBackend = CellLock> {
     bytes: AtomicUsize,
     dirty_bytes: AtomicUsize,
     cap: AtomicUsize,
+    /// True while any bucket holds pinned units of an in-flight commit.
+    has_pinned: AtomicBool,
     /// Number of active lockless `rd_begin` units (fast skip when 0).
     rd_running: AtomicUsize,
     /// True once any non-empty replica `Alts` has been stored (fast skip for
@@ -499,6 +501,7 @@ impl<L: LockBackend> Cache<L> {
             bytes: AtomicUsize::new(0),
             dirty_bytes: AtomicUsize::new(0),
             cap: AtomicUsize::new(cap),
+            has_pinned: AtomicBool::new(false),
             rd_running: AtomicUsize::new(0),
             has_alts: AtomicBool::new(false),
         }
@@ -859,7 +862,13 @@ impl<L: LockBackend> Cache<L> {
 
     /// The part of [`Cache::key_unsettled`] no key changes.
     pub fn any_unsettled(&self) -> bool {
-        !self.qpending.is_empty() || self.any_dirty_untagged()
+        !self.qpending.is_empty() || self.any_busy_untagged()
+    }
+
+    /// Whether any unit is pinned by an in-flight commit.
+    #[inline]
+    pub fn has_pinned(&self) -> bool {
+        self.has_pinned.load(Ordering::Acquire)
     }
 
     /// A dirty unit no token covers.
@@ -870,6 +879,36 @@ impl<L: LockBackend> Cache<L> {
         self.buckets.iter().any(|m| {
             let b = m.lock();
             b.dirty_locs.iter().any(|l| !b.loc_key.contains_key(l))
+        })
+    }
+
+    /// A dirty or pinned (in-flight commit) unit no token covers.
+    pub fn any_busy_untagged(&self) -> bool {
+        if self.dirty_bytes.load(Ordering::Acquire) == 0 && !self.has_pinned.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        self.buckets.iter().any(|m| {
+            let b = m.lock();
+            b.dirty_locs.iter().any(|l| !b.loc_key.contains_key(l))
+                || b.pinned.iter().any(|l| !b.loc_key.contains_key(l))
+        })
+    }
+
+    /// Whether any dirty or pinned unit is covered by a token matching `pred`,
+    /// or by no token at all.
+    pub fn any_busy_matching(&self, pred: impl Fn(&TokenKey) -> bool) -> bool {
+        if self.dirty_bytes.load(Ordering::Acquire) == 0 && !self.has_pinned.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        self.buckets.iter().any(|m| {
+            let b = m.lock();
+            let busy = |l: &Loc| match b.loc_key.get(l) {
+                Some(k) => pred(k),
+                None => true,
+            };
+            b.dirty_locs.iter().any(busy) || b.pinned.iter().any(busy)
         })
     }
 
@@ -1565,6 +1604,7 @@ impl<L: LockBackend> Cache<L> {
     /// [`Cache::mark_all_clean`] for a commit whose home writes run on:
     /// the units are pinned until [`Cache::unpin`].
     pub fn mark_all_clean_pinned(&self) {
+        let mut any_pinned = false;
         for m in &self.buckets {
             let mut b = m.lock();
             for l in core::mem::take(&mut b.dirty_locs) {
@@ -1574,6 +1614,7 @@ impl<L: LockBackend> Cache<L> {
                     u.dirty = false;
                     let base = u.base.take();
                     b.pinned.insert(l);
+                    any_pinned = true;
                     if let Some(bs) = base {
                         b.recycle(bs);
                     }
@@ -1584,6 +1625,9 @@ impl<L: LockBackend> Cache<L> {
             if bd > 0 {
                 self.dirty_bytes.fetch_sub(bd, Ordering::AcqRel);
             }
+        }
+        if any_pinned {
+            self.has_pinned.store(true, Ordering::Release);
         }
     }
 
@@ -1597,6 +1641,7 @@ impl<L: LockBackend> Cache<L> {
                 }
             }
         }
+        self.has_pinned.store(false, Ordering::Release);
         self.evict();
     }
 
@@ -1824,6 +1869,7 @@ impl<L: LockBackend> Cache<L> {
         }
         self.bytes.store(0, Ordering::Release);
         self.dirty_bytes.store(0, Ordering::Release);
+        self.has_pinned.store(false, Ordering::Release);
         let mut m = self.meta.lock();
         m.wanted.clear();
         m.wanted_keys.clear();
@@ -2873,5 +2919,51 @@ mod tests {
         c.want(y, 16).unwrap();
         c.unwant_range(x, 32);
         assert_eq!(c.take_wanted().keys().copied().collect::<Vec<_>>(), [y]);
+    }
+
+    #[test]
+    fn busy_untagged_and_matching_track_dirty_and_pinned_units() {
+        let c: Cache = Cache::new(1 << 20);
+        let a = Loc::new(1, 0);
+        let b = Loc::new(1, 64);
+        let ka = TokenKey::InodeObj { ino: 100 };
+        let kb = TokenKey::InodeObj { ino: 200 };
+
+        assert!(!c.has_pinned());
+        assert!(!c.any_busy_untagged());
+        assert!(!c.any_busy_matching(|_| true));
+
+        // Dirty tagged unit: matches its own key, not another key, not untagged.
+        let mut tx = Tx::default();
+        tx.create(a, 16, 2);
+        tx.apply(&c);
+        c.tag(a, ka);
+        assert!(!c.any_busy_untagged());
+        assert!(c.any_busy_matching(|k| *k == ka));
+        assert!(!c.any_busy_matching(|k| *k == kb));
+
+        // Pin via in-flight commit: dirty_bytes is 0, but has_pinned is true and
+        // `ka` remains busy while `kb` does not.
+        c.mark_all_clean_pinned();
+        assert!(c.has_pinned());
+        assert!(!c.any_busy_untagged());
+        assert!(c.any_busy_matching(|k| *k == ka));
+        assert!(!c.any_busy_matching(|k| *k == kb));
+        c.unpin();
+        assert!(!c.has_pinned());
+        assert!(!c.any_busy_matching(|k| *k == ka));
+
+        // Untagged pinned unit must be reported by both helpers and any_unsettled.
+        let mut tx2 = Tx::default();
+        tx2.create(b, 16, 2);
+        tx2.apply(&c);
+        c.mark_all_clean_pinned();
+        assert!(c.has_pinned());
+        assert!(c.any_busy_untagged());
+        assert!(c.any_unsettled());
+        assert!(c.any_busy_matching(|_| false));
+        c.unpin();
+        assert!(!c.has_pinned());
+        assert!(!c.any_busy_untagged());
     }
 }

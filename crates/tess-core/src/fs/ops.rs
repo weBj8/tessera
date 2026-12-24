@@ -5080,10 +5080,10 @@ impl<L: LockBackend> Fs<L> {
                 super::bmap::MetaFix::Repair(d) if d != 0 => Mode::Ro,
                 _ => Mode::Xw,
             };
-            let needs_sync = if is_ifile_nonroot {
+            let needs_sync = if ino == sysino::INODE_FILE {
                 self.repair_ifile_needs_sync(start)?
             } else if ino < sysino::FIRST_USER {
-                true
+                self.repair_sys_needs_sync(ino)
             } else {
                 self.repair_needs_sync(ino)
             };
@@ -5162,50 +5162,86 @@ impl<L: LockBackend> Fs<L> {
     }
 
     /// A repair step of user inode `ino` has to commit this node's
-    /// metadata first ([`Fs::repair_pass`]): a commit's I/O under way, a
-    /// unit of the inode dirty or pinned, or a dirty unit no token covers
-    /// (which could be one). Quota changes waiting to be folded are not.
+    /// metadata first ([`Fs::repair_pass`]): a unit of the inode dirty or
+    /// pinned (including in an in-flight commit), or a dirty/pinned unit no
+    /// token covers (which could be one). Unrelated in-flight commits and
+    /// quota changes waiting to be folded are not.
     pub(super) fn repair_needs_sync(&self, ino: u64) -> bool {
         let rec_busy = self.geo.as_ref().is_some_and(|g| {
             self.cache.key_busy(&TokenKey::InodeRec {
                 unit: g.rec_unit(ino),
             })
         });
-        self.commit_open.is_some()
-            || self.cache.any_dirty_untagged()
+        self.cache.any_busy_untagged()
             || self.cache.key_busy(&TokenKey::InodeObj { ino })
             || rec_busy
     }
 
-    /// Whether a non-root `INODE_FILE` repair window starting at `start` needs
-    /// to commit local dirty metadata before copying from disk: only when a
-    /// commit is open, an untagged unit is dirty, `INODE_FILE`'s object tree is
-    /// busy, or any `InodeRec` unit inside the next mapped leaf block is busy.
-    fn repair_ifile_needs_sync(&mut self, start: u64) -> Result<bool, FsError> {
-        if self.commit_open.is_some()
-            || self.cache.any_dirty_untagged()
+    /// Whether a system inode (`ino < FIRST_USER`, `ino != INODE_FILE`) has
+    /// dirty or pinned metadata units on this node that must be committed
+    /// before copying its blocks from disk.
+    pub(super) fn repair_sys_needs_sync(&self, ino: u64) -> bool {
+        if matches!(
+            ino,
+            sysino::QUOTA_USER | sysino::QUOTA_GROUP | sysino::QUOTA_FILESET | sysino::FSETTAB
+        ) && !self.cache.qpending.is_empty()
+        {
+            return true;
+        }
+        let rec_unit = self.geo.as_ref().map(|g| g.rec_unit(ino));
+        self.cache.any_busy_matching(|k| match k {
+            TokenKey::InodeObj { ino: i } => *i == ino,
+            TokenKey::InodeRec { unit } => rec_unit.is_none_or(|u| *unit == u),
+            TokenKey::FsGlobal { what } => {
+                (ino == sysino::JNLTAB && *what == crate::tok::TOK_JNLTAB)
+                    || (ino == sysino::FSETTAB && *what == crate::tok::TOK_FSETTAB)
+                    || *what == crate::tok::TOK_META
+            }
+            TokenKey::InoRegion { .. } => ino == sysino::INO_ALLOC,
+            TokenKey::AllocRegion { pool, .. } => ino == sysino::ALLOC_MAP + u64::from(*pool),
+            TokenKey::Quota { kind, .. } => {
+                (ino == sysino::QUOTA_USER && *kind == super::quota::kind::USER)
+                    || (ino == sysino::QUOTA_GROUP && *kind == super::quota::kind::GROUP)
+                    || (ino == sysino::QUOTA_FILESET && *kind == super::quota::kind::FILESET)
+                    || (ino == sysino::FSETTAB && *kind == super::quota::kind::SPACE)
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether an `INODE_FILE` repair window starting at `start` needs to
+    /// commit local metadata before copying from disk: only when an untagged
+    /// unit is dirty/pinned, `INODE_FILE`'s object tree is dirty/pinned, or
+    /// any `InodeRec` unit inside the next mapped leaf block is dirty/pinned.
+    pub(super) fn repair_ifile_needs_sync(&mut self, start: u64) -> Result<bool, FsError> {
+        if self.cache.any_busy_untagged()
             || self.cache.key_busy(&TokenKey::InodeObj {
                 ino: sysino::INODE_FILE,
             })
         {
             return Ok(true);
         }
-        if self.cache.dirty_bytes() == 0 {
+        if self.cache.dirty_bytes() == 0 && !self.cache.has_pinned() {
             return Ok(false);
         }
-        let next_lb = self.run(|c| {
-            if c.locks.is_enabled() {
-                c.need(
-                    TokenKey::InodeObj {
-                        ino: sysino::INODE_FILE,
-                    },
-                    Mode::Ro,
-                )?;
-            }
-            c.next_mapped(sysino::INODE_FILE, start)
-        })?;
-        let Some((lb, _, _)) = next_lb else {
-            return Ok(false);
+        let lb = if start == 0 {
+            0
+        } else {
+            let next_lb = self.run(|c| {
+                if c.locks.is_enabled() {
+                    c.need(
+                        TokenKey::InodeObj {
+                            ino: sysino::INODE_FILE,
+                        },
+                        Mode::Ro,
+                    )?;
+                }
+                c.next_mapped(sysino::INODE_FILE, start)
+            })?;
+            let Some((lb, _, _)) = next_lb else {
+                return Ok(false);
+            };
+            lb
         };
         let Some(g) = self.geo.as_ref() else {
             return Ok(true);
@@ -5282,14 +5318,13 @@ impl<L: LockBackend> Fs<L> {
             }
             // A repair step of user inodes leaves what it changed (pointers
             // to added copies) to the next commit, which goes after the
-            // flushes queued above. In-place non-root `INODE_FILE` rewrites
-            // (`Repair(d)` with `d != 0` and no pointer changes) dirty no
-            // metadata and skip the trailing full commit.
-            let skip_ifile_sync = from == sysino::INODE_FILE
-                && matches!(fix, super::bmap::MetaFix::Repair(d) if d != 0)
-                && !mutated;
+            // flushes queued above. In-place rewrites (`Repair(d)` with
+            // `d != 0` and no pointer changes) dirty no metadata and skip
+            // the trailing full commit.
+            let skip_in_place_sync =
+                matches!(fix, super::bmap::MetaFix::Repair(d) if d != 0) && !mutated;
             if !(per_inode && self.locks.is_enabled())
-                || (from < sysino::FIRST_USER && !skip_ifile_sync)
+                || (from < sysino::FIRST_USER && !skip_in_place_sync)
                 || (r.0 > 0 && matches!(fix, super::bmap::MetaFix::MoveOff(_)))
             {
                 self.sync()?;

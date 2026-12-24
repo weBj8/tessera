@@ -1005,7 +1005,14 @@ impl<L: crate::sync::LockBackend> Fs<L> {
         let to = from.saturating_add(eff_max as u64);
         if meta {
             // What this node changed is home before its copies are read.
-            if ino < sysino::FIRST_USER || self.repair_needs_sync(ino) {
+            let needs_sync = if ino == sysino::INODE_FILE {
+                self.repair_ifile_needs_sync(from)?
+            } else if ino < sysino::FIRST_USER {
+                self.repair_sys_needs_sync(ino)
+            } else {
+                self.repair_needs_sync(ino)
+            };
+            if needs_sync {
                 self.sync()?;
             }
         }

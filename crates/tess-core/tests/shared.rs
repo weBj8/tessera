@@ -4062,3 +4062,104 @@ fn merged_and_single_reads_at_same_loc_never_corrupt_unit_len() {
         c.op(i, |f| f.unmount(now())).unwrap();
     }
 }
+
+/// An unrelated in-flight async commit (`sync_begin`) must not force
+/// `repair_meta` on `INODE_FILE` block 0, fixed system files, or unrelated
+/// user inodes to return `FsError::NeedCommit` (which drops pinned tokens and
+/// livelocks under concurrent load), while targeting an inode whose own units
+/// are pinned in that commit must still return `FsError::NeedCommit`.
+#[test]
+fn repair_ignores_unrelated_open_commit_and_syncs_busy_target() {
+    let mut c = Cluster::build_on(2, 3, 3, 2, None);
+    let mut inos = Vec::new();
+    // Create enough files to push later inodes past INODE_FILE block 0.
+    for i in 0..160 {
+        inos.push(
+            c.create(0, ROOT, &format!("r-{i:03}"), mode::S_IFREG | 0o644)
+                .unwrap(),
+        );
+    }
+    c.op(0, |f| f.sync()).unwrap();
+
+    // Pick two user inodes in different InodeRec units well past block 0.
+    let f_dirty = *inos.last().unwrap();
+    let f_clean = inos[135];
+    {
+        let g = c.nodes[0].as_ref().unwrap().geometry().unwrap();
+        assert!(g.rec_unit(f_dirty) >= 32, "f_dirty should be past block 0");
+        assert!(g.rec_unit(f_clean) >= 32, "f_clean should be past block 0");
+        assert_ne!(g.rec_unit(f_dirty), g.rec_unit(f_clean));
+    }
+
+    // Dirty only `f_dirty` (chmod touches only its InodeRec unit), then start
+    // an open async commit so `commit_open.is_some()` and `f_dirty`'s unit is
+    // pinned in the metadata cache.
+    c.op(0, |f| {
+        f.setattr(
+            f_dirty,
+            tess_core::fs::SetAttr {
+                mode: Some(0o600),
+                ..Default::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    let mut commit = c
+        .op(0, |f| f.sync_begin(false))
+        .unwrap()
+        .expect("expected open commit for f_dirty");
+
+    // Helper: run one `repair_meta` step without ever committing; return any
+    // non-Need/NeedTok error directly.
+    let run_repair_step = |c: &mut Cluster, from: u64, to: u64| -> Result<(), FsError> {
+        loop {
+            let r = c.nodes[0].as_mut().unwrap().repair_meta(1, from, to, 1);
+            c.pump(0);
+            match r {
+                Ok(_) => return Ok(()),
+                Err(FsError::Need) => {}
+                Err(FsError::NeedTok) => {
+                    let (k, m) = c.nodes[0].as_mut().unwrap().want_tok().unwrap();
+                    assert!(c.acquire(0, k, m));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    };
+
+    // 1. INODE_FILE block 0 must not hit NeedCommit due to unrelated f_dirty commit.
+    run_repair_step(&mut c, 0, 2).expect("INODE_FILE block 0 should not NeedCommit");
+
+    // 2. Fixed system file (DISKTAB) must not hit NeedCommit.
+    run_repair_step(
+        &mut c,
+        tess_core::fs::geo::sysino::DISKTAB,
+        tess_core::fs::geo::sysino::DISKTAB + 1,
+    )
+    .expect("DISKTAB should not NeedCommit");
+
+    // 3. Unrelated user inode `f_clean` must not hit NeedCommit.
+    run_repair_step(&mut c, f_clean, f_clean + 1)
+        .expect("unrelated user inode should not NeedCommit");
+
+    // 4. Target inode `f_dirty` whose InodeRec IS pinned in the open commit
+    // MUST return NeedCommit until the commit completes.
+    assert_eq!(
+        run_repair_step(&mut c, f_dirty, f_dirty + 1),
+        Err(FsError::NeedCommit),
+        "inode pinned in open commit must wait for NeedCommit"
+    );
+
+    // Complete the open commit, then `f_dirty` repairs cleanly.
+    while let Some(io) = commit.pop_io() {
+        c.exec(io);
+    }
+    c.nodes[0].as_mut().unwrap().sync_end(&commit, true);
+    run_repair_step(&mut c, f_dirty, f_dirty + 1)
+        .expect("f_dirty should repair cleanly once its commit ends");
+
+    for i in 0..2 {
+        c.op(i, |f| f.unmount(now())).unwrap();
+    }
+}
