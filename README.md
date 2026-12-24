@@ -23,7 +23,7 @@ is no metadata server. Blocks are replicated over failure groups.
 
 ## Status
 
-Version 1.7 (`v1.7.0`, crate version `1.7.0`, feature level 15): a working
+Version 1.7 (`v1.7.1`, crate version `1.7.1`, feature level 15): a working
 subset of IBM Storage Scale for Linux hosts and clusters, at or above CephFS on
 the benchmarks. Tested on a three-node cluster of VMs (`tests/vm/harness.sh all`,
 chaos rounds, the pjdfstest POSIX compliance suite, lockdep/KASAN/KCSAN
