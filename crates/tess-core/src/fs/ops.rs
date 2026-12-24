@@ -38,16 +38,45 @@ use super::opctx::ReadPart;
 /// How queued reads fill the cache.
 #[derive(Debug, Default)]
 struct ReadQueue {
-    /// Reads queued by `queue_reads`: start and the unit slices (length, cache
-    /// tag, and token-hold guard) they cover, validated and split by `fill` /
-    /// `read_end`.
-    merged: alloc::collections::BTreeMap<Loc, Vec<ReadPart>>,
+    /// Reads queued by `queue_reads`: `(start, total_len) -> FIFO of unit slices`
+    /// (length, cache tag, and token-hold guard), validated and split by `fill`
+    /// / `read_end` without colliding across queued reads of different lengths
+    /// at the same starting `Loc`.
+    merged: alloc::collections::BTreeMap<(Loc, u32), VecDeque<Vec<ReadPart>>>,
     /// Reads of one copy of a unit (`Cache::retry_copy`): copy → unit.
     redirect: alloc::collections::BTreeMap<Loc, Loc>,
     /// Reads running without the mount lock ([`Fs::read_begin`]), by id.
     reading: alloc::collections::BTreeMap<u64, Reading>,
     /// The last id given.
     next: u64,
+}
+
+fn push_read_parts(
+    map: &mut alloc::collections::BTreeMap<(Loc, u32), VecDeque<Vec<ReadPart>>>,
+    loc: Loc,
+    len: u32,
+    parts: Vec<ReadPart>,
+) {
+    if parts.len() > 1
+        || parts
+            .first()
+            .is_some_and(|p| p.tag.is_some() || p.guard.is_some())
+    {
+        map.entry((loc, len)).or_default().push_back(parts);
+    }
+}
+
+fn pop_read_parts(
+    map: &mut alloc::collections::BTreeMap<(Loc, u32), VecDeque<Vec<ReadPart>>>,
+    loc: Loc,
+    len: u32,
+) -> Option<Vec<ReadPart>> {
+    let q = map.get_mut(&(loc, len))?;
+    let parts = q.pop_front();
+    if q.is_empty() {
+        map.remove(&(loc, len));
+    }
+    parts
 }
 
 /// A read taken by [`Fs::read_begin`]: the unit it fills (`unit`, the
@@ -742,11 +771,14 @@ impl<L: LockBackend> Fs<L> {
 
     pub fn fill(&mut self, loc: Loc, data: Vec<u8>) {
         let loc = self.rq.redirect.remove(&loc).unwrap_or(loc);
-        let Some(parts) = self.rq.merged.remove(&loc) else {
+        let total = u32::try_from(data.len()).unwrap_or(u32::MAX);
+        let Some(parts) = pop_read_parts(&mut self.rq.merged, loc, total) else {
             self.cache.fill(loc, data);
             return;
         };
-        if let [p] = parts.as_slice() {
+        if let [p] = parts.as_slice()
+            && p.len as usize == data.len()
+        {
             if self.part_guard_valid(p) {
                 self.cache.fill_tagged(loc, data, p.tag);
             }
@@ -770,11 +802,19 @@ impl<L: LockBackend> Fs<L> {
     /// returned; the quorum of the others decides. Anything else: `false`,
     /// an I/O error ([`Fs::io_error`]).
     pub fn read_failed(&mut self, loc: Loc, len: u64) -> bool {
-        if !self.is_desc_slot(loc, len) || self.rq.merged.get(&loc).is_some_and(|p| p.len() > 1) {
+        let l32 = u32::try_from(len).unwrap_or(u32::MAX);
+        if !self.is_desc_slot(loc, len)
+            || self
+                .rq
+                .merged
+                .get(&(loc, l32))
+                .and_then(VecDeque::front)
+                .is_some_and(|p| p.len() > 1)
+        {
             return false;
         }
         let loc = self.rq.redirect.remove(&loc).unwrap_or(loc);
-        self.rq.merged.remove(&loc);
+        pop_read_parts(&mut self.rq.merged, loc, l32);
         self.cache.fill(loc, alloc::vec![0; DESC_BLOCK_SIZE]);
         true
     }
@@ -812,10 +852,7 @@ impl<L: LockBackend> Fs<L> {
             };
             self.queued_reads = self.queued_reads.saturating_sub(u64::from(len));
             let unit = self.rq.redirect.remove(&loc).unwrap_or(loc);
-            let parts = self
-                .rq
-                .merged
-                .remove(&unit)
+            let parts = pop_read_parts(&mut self.rq.merged, unit, len)
                 .unwrap_or_else(|| alloc::vec![ReadPart::plain(len)]);
             if !parts.iter().any(|p| self.part_guard_valid(p)) {
                 continue;
@@ -968,11 +1005,7 @@ impl<L: LockBackend> Fs<L> {
                 if c != loc {
                     self.rq.redirect.insert(c, loc);
                 }
-                if part.tag.is_some() || part.guard.is_some() {
-                    self.rq.merged.insert(loc, alloc::vec![part]);
-                } else {
-                    self.rq.merged.remove(&loc);
-                }
+                push_read_parts(&mut self.rq.merged, loc, len, alloc::vec![part]);
                 self.queued_reads += u64::from(len);
                 self.queue.push_back(IoReq::Read {
                     loc: c,
@@ -1004,15 +1037,7 @@ impl<L: LockBackend> Fs<L> {
 
     fn push_read(&mut self, (loc, alt, total, parts): (Loc, Alts, u64, Vec<ReadPart>)) {
         let len = u32::try_from(total).unwrap_or(u32::MAX);
-        if parts.len() > 1
-            || parts
-                .first()
-                .is_some_and(|p| p.tag.is_some() || p.guard.is_some())
-        {
-            self.rq.merged.insert(loc, parts);
-        } else {
-            self.rq.merged.remove(&loc);
-        }
+        push_read_parts(&mut self.rq.merged, loc, len, parts);
         self.queued_reads += u64::from(len);
         self.queue.push_back(IoReq::Read { loc, len, alt });
     }
@@ -2000,13 +2025,10 @@ impl<L: LockBackend> Fs<L> {
                 return true;
             };
             let unit = rq.redirect.get(r).copied().unwrap_or(*r);
-            let total = rq
-                .merged
-                .get(&unit)
-                .map_or(u64::from(*n), |p| p.iter().map(|x| u64::from(x.len)).sum());
+            let total = u64::from(*n);
             let hit = unit.disk == loc.disk && unit.off < end && unit.off + total > loc.off;
             if hit {
-                rq.merged.remove(&unit);
+                pop_read_parts(&mut rq.merged, unit, *n);
                 rq.redirect.remove(r);
                 dropped += u64::from(*n);
             }
@@ -2147,11 +2169,7 @@ impl<L: LockBackend> Fs<L> {
                 if c != loc {
                     op.redirect.insert(c, loc);
                 }
-                if part.tag.is_some() || part.guard.is_some() {
-                    op.merged.insert(loc, alloc::vec![part]);
-                } else {
-                    op.merged.remove(&loc);
-                }
+                push_read_parts(&mut op.merged, loc, len, alloc::vec![part]);
                 op.queue.push_back(IoReq::Read {
                     loc: c,
                     len,
@@ -2172,15 +2190,7 @@ impl<L: LockBackend> Fs<L> {
             }
             if let Some((rloc, ralt, rtotal, rparts)) = run.take() {
                 let rlen = u32::try_from(rtotal).unwrap_or(u32::MAX);
-                if rparts.len() > 1
-                    || rparts
-                        .first()
-                        .is_some_and(|p| p.tag.is_some() || p.guard.is_some())
-                {
-                    op.merged.insert(rloc, rparts);
-                } else {
-                    op.merged.remove(&rloc);
-                }
+                push_read_parts(&mut op.merged, rloc, rlen, rparts);
                 op.queue.push_back(IoReq::Read {
                     loc: rloc,
                     len: rlen,
@@ -2191,15 +2201,7 @@ impl<L: LockBackend> Fs<L> {
         }
         if let Some((rloc, ralt, rtotal, rparts)) = run {
             let rlen = u32::try_from(rtotal).unwrap_or(u32::MAX);
-            if rparts.len() > 1
-                || rparts
-                    .first()
-                    .is_some_and(|p| p.tag.is_some() || p.guard.is_some())
-            {
-                op.merged.insert(rloc, rparts);
-            } else {
-                op.merged.remove(&rloc);
-            }
+            push_read_parts(&mut op.merged, rloc, rlen, rparts);
             op.queue.push_back(IoReq::Read {
                 loc: rloc,
                 len: rlen,
@@ -2211,11 +2213,14 @@ impl<L: LockBackend> Fs<L> {
     /// Install bytes read for an [`IoReq::Read`] popped from `op` (§11.2).
     pub fn fill_concurrent(&self, op: &mut OpCtx, loc: Loc, data: Vec<u8>) {
         let loc = op.redirect.remove(&loc).unwrap_or(loc);
-        let Some(parts) = op.merged.remove(&loc) else {
+        let total = u32::try_from(data.len()).unwrap_or(u32::MAX);
+        let Some(parts) = pop_read_parts(&mut op.merged, loc, total) else {
             self.cache.fill(loc, data);
             return;
         };
-        if let [p] = parts.as_slice() {
+        if let [p] = parts.as_slice()
+            && p.len as usize == data.len()
+        {
             if self.part_guard_valid(p) {
                 self.cache.fill_tagged(loc, data, p.tag);
             }
@@ -2242,9 +2247,7 @@ impl<L: LockBackend> Fs<L> {
                 return None;
             };
             let unit = op.redirect.remove(&loc).unwrap_or(loc);
-            let parts = op
-                .merged
-                .remove(&unit)
+            let parts = pop_read_parts(&mut op.merged, unit, len)
                 .unwrap_or_else(|| alloc::vec![ReadPart::plain(len)]);
             if !parts.iter().any(|p| self.part_guard_valid(p)) {
                 continue;
@@ -8646,7 +8649,12 @@ impl<L: LockBackend> Fs<L> {
             };
             let unit = self.rq.redirect.get(loc).copied().unwrap_or(*loc);
             let one = [ReadPart::plain(*len)];
-            let parts = self.rq.merged.get(&unit).map_or(&one[..], Vec::as_slice);
+            let parts = self
+                .rq
+                .merged
+                .get(&(unit, *len))
+                .and_then(VecDeque::front)
+                .map_or(&one[..], Vec::as_slice);
             let mut at = 0u64;
             parts.iter().any(|p| {
                 let l = Loc::new(unit.disk, unit.off + at);

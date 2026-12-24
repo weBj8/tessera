@@ -75,8 +75,10 @@ pub struct OpCtx {
     pub(crate) io_owner: BTreeMap<Loc, (u64, u64)>,
     /// Owner of the last popped I/O.
     pub(crate) cur_owner: Option<(u64, u64)>,
-    /// Read unit metadata (`start_loc -> parts`) to validate guards and split/tag on `fill`.
-    pub(crate) merged: BTreeMap<Loc, Vec<ReadPart>>,
+    /// Read unit metadata (`(start_loc, total_len) -> FIFO of part lists`) to
+    /// validate guards and split/tag on `fill` without colliding when multiple
+    /// reads for the same starting `Loc` of different merged lengths are queued.
+    pub(crate) merged: BTreeMap<(Loc, u32), VecDeque<Vec<ReadPart>>>,
     /// Copy-by-copy retry redirects (`copy_loc -> primary_loc`).
     pub(crate) redirect: BTreeMap<Loc, Loc>,
     /// Allocation region spread seed (derived from inode/dir + atomic rotor).

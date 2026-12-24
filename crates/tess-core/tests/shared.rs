@@ -3966,3 +3966,99 @@ fn in_place_repair_coalesces_flushes_to_chunk_end() {
         "chunk end must flush recovering disk 1 at least once"
     );
 }
+
+/// Queuing a merged multi-unit read at `loc` followed by a single-unit read at
+/// the same starting `loc` before draining must not overwrite the merged split
+/// table or install an oversized unit (`FsError::Corrupt` / `-EUCLEAN`).
+#[test]
+fn merged_and_single_reads_at_same_loc_never_corrupt_unit_len() {
+    let mut c = Cluster::new(2);
+    // Create enough files in consecutive InodeRec units on node 0 so node 1 can
+    // queue a merged prefetch read covering two adjacent units at `loc`.
+    let mut inos = Vec::new();
+    for i in 0..32 {
+        inos.push(
+            c.create(0, ROOT, &format!("m-{i:02}"), mode::S_IFREG | 0o644)
+                .unwrap(),
+        );
+    }
+    c.op(0, |f| f.sync()).unwrap();
+
+    // Find two inodes in adjacent InodeRec units (u and u+1).
+    let (f_a, f_b, k_a, k_b) = {
+        let g = c.nodes[0].as_ref().unwrap().geometry().unwrap();
+        let a = inos[0];
+        let ua = g.rec_unit(a);
+        let b = inos
+            .iter()
+            .copied()
+            .find(|&x| g.rec_unit(x) == ua + 1)
+            .expect("adjacent InodeRec unit");
+        (
+            a,
+            b,
+            TokenKey::InodeRec { unit: ua },
+            TokenKey::InodeRec { unit: ua + 1 },
+        )
+    };
+
+    // Warm INODE_FILE and both adjacent InodeRec tokens on node 1, then drop
+    // their cached units and re-acquire both tokens in Ro.
+    let _ = c.op(1, |f| f.getattr(f_a)).unwrap();
+    let _ = c.op(1, |f| f.getattr(f_b)).unwrap();
+    c.revoke(1, k_a, Mode::Nl);
+    c.revoke(1, k_b, Mode::Nl);
+    assert!(c.acquire(1, k_a, Mode::Ro));
+    assert!(c.acquire(1, k_b, Mode::Ro));
+
+    assert_eq!(
+        c.nodes[1].as_mut().unwrap().getattr(f_a),
+        Err(FsError::Need)
+    );
+    assert_eq!(
+        c.nodes[1].as_mut().unwrap().getattr(f_b),
+        Err(FsError::Need)
+    );
+    assert_eq!(
+        c.nodes[1].as_mut().unwrap().getattr(f_a),
+        Err(FsError::Need)
+    );
+
+    // Drain every queued read via `fill` and verify both inodes read cleanly
+    // without `FsError::Corrupt` (`-EUCLEAN`).
+    c.pump(1);
+    let aa = c.op(1, |f| f.getattr(f_a)).unwrap();
+    let ab = c.op(1, |f| f.getattr(f_b)).unwrap();
+    assert_eq!(aa.ino, f_a);
+    assert_eq!(ab.ino, f_b);
+
+    // Also verify a merged multi-unit read (from `create` / `prefetch_recs`)
+    // followed by a single-unit read at the same starting `loc` before draining.
+    c.op(1, |f| f.unlink(ROOT, b"m-00", false, now())).unwrap();
+    c.op(1, |f| f.free_inode(f_a)).unwrap();
+    c.op(1, |f| f.sync()).unwrap();
+    c.revoke(1, k_a, Mode::Nl);
+    c.revoke(1, k_b, Mode::Nl);
+    assert!(c.acquire(1, k_a, Mode::Xw));
+    assert!(c.acquire(1, k_b, Mode::Ro));
+    let _ = c.nodes[1].as_mut().unwrap().create(
+        ROOT,
+        b"m-reused",
+        NewInode {
+            mode: mode::S_IFREG | 0o644,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            for_slot: None,
+        },
+        now(),
+    );
+    let _ = c.nodes[1].as_mut().unwrap().getattr(f_a);
+    c.pump(1);
+    let ab2 = c.op(1, |f| f.getattr(f_b)).unwrap();
+    assert_eq!(ab2.ino, f_b);
+
+    for i in 0..2 {
+        c.op(i, |f| f.unmount(now())).unwrap();
+    }
+}
