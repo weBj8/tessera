@@ -2485,6 +2485,7 @@ fn run(cli: Cli) -> Res {
         }
         Cmd::Fs(FsCmd::Mount { name, dir }) => {
             prepare(&api, &name)?;
+            let _mount_lock = tesserad::daemon::lock_mount();
             if mounted_here(&name, &dir) {
                 if std::fs::metadata(&dir).is_ok() {
                     println!("{name} is mounted on {} already", dir.display());

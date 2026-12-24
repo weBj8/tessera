@@ -2785,6 +2785,21 @@ fn all_tessera_mounts() -> Vec<(String, String, String)> {
     out
 }
 
+/// Advisory cross-process lock serializing `tess fs mount` and `tesserad`'s
+/// `auto-remount` so concurrent remounts never stack duplicate mounts on the
+/// same mountpoint (or detach a freshly mounted file system).
+pub fn lock_mount() -> Option<std::fs::File> {
+    let _ = std::fs::create_dir_all("/run/tessera");
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open("/run/tessera/mount.lock")
+        .ok()?;
+    f.lock().ok()?;
+    Some(f)
+}
+
 /// Self-healing remount loop (§14.3, §15.5): when `params.auto_remount` is
 /// enabled, automatically lazy-unmount and remount any Tessera mount that
 /// withdrew or was expelled once this node is back online in the cluster view.
@@ -2835,6 +2850,25 @@ fn auto_remount_loop(w: Watch) {
                 continue;
             }
             backoff.insert(fs_name.clone(), Instant::now());
+            let _mount_lock = lock_mount();
+            let still_bad = crate::genl::Module::open()
+                .and_then(|m| m.metrics())
+                .ok()
+                .is_some_and(|m2| {
+                    m2.mounts.iter().any(|x| {
+                        let name = String::from_utf8_lossy(&x.fs_name.0);
+                        name == fs_name
+                            && (x.flags & tess_proto::ctl::mount_flags::EXPELLED != 0
+                                || (x.flags & tess_proto::ctl::mount_flags::WITHDRAWN != 0
+                                    && remount_fs.contains(&fs_name)))
+                    })
+                });
+            if !still_bad {
+                if let Ok(mut g) = w.0.lock() {
+                    g.remount_fs.remove(&fs_name);
+                }
+                continue;
+            }
             eprintln!(
                 "tesserad: auto-remount: lazy-unmounting and remounting {fs_name} at {dir} (flags={:#x})",
                 mm.flags
