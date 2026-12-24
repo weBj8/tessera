@@ -64,6 +64,13 @@ struct tess_txbuf {
 	const u8 *bulk;
 	size_t bulk_len, bulk_cap;
 	struct tess_call *wcall;	/* borrowed write buffer, else owned bulk */
+	/* Deferred fast-path NSD write sealing in `conn_tx` (§11.10, §20.2). */
+	u64 prep_xid;
+	u64 prep_epoch;
+	u64 prep_off;
+	u32 prep_op;
+	u32 prep_len;
+	u8 prep_nsd_id[16];
 };
 
 static void txbuf_free(struct tess_txbuf *b)
@@ -96,7 +103,9 @@ struct tess_conn {
 	u64 last_recv_ns;		/* synced to tm.node on tick */
 	spinlock_t txlock;
 	struct list_head txq;		/* struct tess_txbuf, under txlock */
-	size_t txq_bytes;		/* under txlock */
+	struct list_head prep_q;	/* unsealed fast-path writes, under txlock */
+	struct tess_call *prep_call;	/* call currently being hashed in conn_tx */
+	size_t txq_bytes;		/* under txlock (txq + prep_q) */
 	bool overflow;			/* TESS_TXQ_MAX hit: rx work fails it */
 	struct work_struct connect_work, rx_work, tx_work, release_work;
 	void (*old_data_ready)(struct sock *sk);
@@ -162,6 +171,8 @@ static bool conn_kill(struct tess_conn *c)
 		 */
 		mutex_lock(&c->tx_proto_lock);
 		mutex_unlock(&c->tx_proto_lock);
+		spin_lock(&c->txlock);
+		spin_unlock(&c->txlock);
 		tess_call_fail_conn(c->id);
 		conn_put(c);
 	}
@@ -268,7 +279,7 @@ static void conn_try_detach_ciphers(struct tess_conn *c)
 		return;
 	WRITE_ONCE(c->has_auth, tess_tx_cipher_has_auth(tx) != 0);
 	mutex_lock(&c->tx_proto_lock);
-	c->tx_cipher = tx;
+	smp_store_release(&c->tx_cipher, tx);
 	mutex_unlock(&c->tx_proto_lock);
 	smp_store_release(&c->rx_cipher, rx);
 	tess_view_refresh();
@@ -846,8 +857,11 @@ start_direct:
 	}
 }
 
-/* Send queued buffers; returns false if the socket failed. */
-static bool conn_flush(struct tess_conn *c, bool block)
+/*
+ * Send queued buffers; returns 0 when `txq` is empty, 1 on -EAGAIN (socket
+ * send buffer full), or -1 if the socket failed.
+ */
+static int conn_flush(struct tess_conn *c, bool block)
 {
 	for (;;) {
 		struct tess_txbuf *b;
@@ -859,7 +873,7 @@ static bool conn_flush(struct tess_conn *c, bool block)
 		b = list_first_entry_or_null(&c->txq, struct tess_txbuf, list);
 		spin_unlock(&c->txlock);
 		if (!b)
-			return true;
+			return 0;
 		if (b->data) {
 			size_t pos = b->off;
 
@@ -908,9 +922,9 @@ static bool conn_flush(struct tess_conn *c, bool block)
 		}
 		n = kernel_sendmsg(c->sock, &msg, iov, niov, b->len);
 		if (n == -EAGAIN)
-			return true;	/* write_space requeues us */
+			return 1;	/* write_space requeues us */
 		if (n < 0)
-			return false;
+			return -1;
 		if (n < b->len) {
 			b->off += n;
 			b->len -= n;
@@ -927,14 +941,100 @@ static bool conn_flush(struct tess_conn *c, bool block)
 	}
 }
 
+/*
+ * Pop one deferred fast-path NSD write from `c->prep_q`, compute its CRC32C
+ * and BLAKE2s-256 bulk digest outside all locks, seal it under `tx_proto_lock`,
+ * and append it to `c->txq`. Returns 1 if one buffer was queued, 0 if `prep_q`
+ * was empty, or -1 on error / dead connection.
+ */
+static int conn_prep_one(struct tess_conn *c)
+{
+	struct tess_txbuf *b;
+	u8 digest[32];
+	const u8 *digest_p = NULL;
+	size_t hlen = 0, tlen = 0;
+	u32 crc;
+	int r;
+
+	spin_lock(&c->txlock);
+	b = list_first_entry_or_null(&c->prep_q, struct tess_txbuf, list);
+	if (b) {
+		list_del_init(&b->list);
+		c->prep_call = b->wcall;
+	}
+	spin_unlock(&c->txlock);
+	if (!b)
+		return 0;
+
+	crc = tess_crc_castagnoli(b->bulk, b->prep_len);
+	if (READ_ONCE(c->has_auth)) {
+		tcp_hash_bulk(b->bulk, b->prep_len, digest);
+		digest_p = digest;
+	}
+
+	mutex_lock(&c->tx_proto_lock);
+	if (READ_ONCE(c->dead) || !c->tx_cipher) {
+		mutex_unlock(&c->tx_proto_lock);
+		goto abort;
+	}
+	if (!digest_p && tess_tx_cipher_has_auth(c->tx_cipher)) {
+		tcp_hash_bulk(b->bulk, b->prep_len, digest);
+		digest_p = digest;
+	}
+	r = tess_tx_cipher_build_nsd_req(c->tx_cipher, b->prep_xid,
+					 b->prep_epoch, b->prep_op,
+					 b->prep_nsd_id, b->prep_off,
+					 b->prep_len, crc, digest_p, b->head,
+					 &hlen, b->tail, &tlen);
+	if (r < 0) {
+		mutex_unlock(&c->tx_proto_lock);
+		goto abort;
+	}
+	b->head_len = hlen;
+	b->tail_len = tlen;
+	b->len = hlen + b->bulk_len + tlen;
+	spin_lock(&c->txlock);
+	c->prep_call = NULL;
+	list_add_tail(&b->list, &c->txq);
+	c->txq_bytes += hlen + tlen;
+	spin_unlock(&c->txlock);
+	mutex_unlock(&c->tx_proto_lock);
+	return 1;
+
+abort:
+	spin_lock(&c->txlock);
+	c->prep_call = NULL;
+	c->txq_bytes -= b->prep_len;
+	spin_unlock(&c->txlock);
+	txbuf_free(b);
+	return -1;
+}
+
 static void conn_tx(struct work_struct *w)
 {
 	struct tess_conn *c = container_of(w, struct tess_conn, tx_work);
 
-	if (!c->sock || READ_ONCE(c->dead))
-		return;
-	if (!conn_flush(c, false))
-		conn_failed(c);
+	for (;;) {
+		int r;
+
+		if (!c->sock || READ_ONCE(c->dead))
+			return;
+		r = conn_flush(c, false);
+		if (r < 0) {
+			conn_failed(c);
+			return;
+		}
+		if (r > 0)
+			return;
+		r = conn_prep_one(c);
+		if (r == 0)
+			return;
+		if (r < 0) {
+			if (!READ_ONCE(c->dead))
+				conn_failed(c);
+			return;
+		}
+	}
 }
 
 static void conn_connect(struct work_struct *w)
@@ -999,6 +1099,8 @@ static void conn_release(struct work_struct *w)
 	tess_rx_cipher_free(c->rx_cipher);
 	list_for_each_entry_safe(b, tmp, &c->txq, list)
 		txbuf_free(b);
+	list_for_each_entry_safe(b, tmp, &c->prep_q, list)
+		txbuf_free(b);
 	kvfree(c->rxbuf);
 	kfree_rcu(c, rcu);
 }
@@ -1020,6 +1122,7 @@ static struct tess_conn *conn_alloc(u64 id)
 	mutex_init(&c->tx_proto_lock);
 	spin_lock_init(&c->txlock);
 	INIT_LIST_HEAD(&c->txq);
+	INIT_LIST_HEAD(&c->prep_q);
 	INIT_WORK(&c->connect_work, conn_connect);
 	INIT_WORK(&c->rx_work, conn_rx);
 	INIT_WORK(&c->tx_work, conn_tx);
@@ -1194,8 +1297,6 @@ int tess_tcp_send_fast_nsd_req(u64 conn_id, u64 xid, u64 epoch, u32 op,
 {
 	struct tess_conn *c = conn_find_get(conn_id);
 	struct tess_txbuf *b;
-	u8 digest[32];
-	const u8 *digest_p = NULL;
 	size_t hlen = 0, tlen = 0, blen = 0, total;
 	int r;
 
@@ -1206,10 +1307,44 @@ int tess_tcp_send_fast_nsd_req(u64 conn_id, u64 xid, u64 epoch, u32 op,
 		conn_put(c);
 		return -ENOMEM;
 	}
-	if (op == TESS_SERVE_WRITE && call && call->wbuf && len &&
-	    READ_ONCE(c->has_auth)) {
-		tcp_hash_bulk(call->wbuf, len, digest);
-		digest_p = digest;
+	if (op == TESS_SERVE_WRITE && call && call->wbuf && len) {
+		/* Defer CRC32C, BLAKE2s bulk digest, and sealing to `conn_tx`
+		 * so single-threaded submitters scale across aux connections. */
+		b->bulk = call->wbuf;
+		b->bulk_len = len;
+		b->wcall = call;
+		b->prep_xid = xid;
+		b->prep_epoch = epoch;
+		b->prep_off = off;
+		b->prep_op = op;
+		b->prep_len = len;
+		memcpy(b->prep_nsd_id, nsd_id, 16);
+
+		spin_lock(&c->txlock);
+		if (READ_ONCE(c->dead) || !smp_load_acquire(&c->tx_cipher)) {
+			spin_unlock(&c->txlock);
+			kfree(b);
+			conn_put(c);
+			return -EAGAIN;
+		}
+		if (c->txq_bytes + len > TESS_TXQ_MAX) {
+			spin_unlock(&c->txlock);
+			if (!READ_ONCE(c->overflow)) {
+				WRITE_ONCE(c->overflow, true);
+				queue_work(tm.wq, &c->rx_work);
+			}
+			kfree(b);
+			conn_put(c);
+			return -ENOBUFS;
+		}
+		atomic_inc(&call->refs);
+		list_add_tail(&b->list, &c->prep_q);
+		c->txq_bytes += len;
+		spin_unlock(&c->txlock);
+		if (smp_load_acquire(&c->sock))
+			queue_work(tm.wq, &c->tx_work);
+		conn_put(c);
+		return 0;
 	}
 	mutex_lock(&c->tx_proto_lock);
 	if (READ_ONCE(c->dead) || !c->tx_cipher) {
@@ -1218,13 +1353,8 @@ int tess_tcp_send_fast_nsd_req(u64 conn_id, u64 xid, u64 epoch, u32 op,
 		conn_put(c);
 		return -EAGAIN;
 	}
-	if (!digest_p && op == TESS_SERVE_WRITE && call && call->wbuf && len &&
-	    tess_tx_cipher_has_auth(c->tx_cipher)) {
-		tcp_hash_bulk(call->wbuf, len, digest);
-		digest_p = digest;
-	}
 	r = tess_tx_cipher_build_nsd_req(c->tx_cipher, xid, epoch, op, nsd_id,
-					 off, len, crc, digest_p, b->head,
+					 off, len, crc, NULL, b->head,
 					 &hlen, b->tail, &tlen);
 	if (r < 0) {
 		mutex_unlock(&c->tx_proto_lock);
@@ -1386,10 +1516,22 @@ void tess_tcp_cancel_call(struct tess_call *call)
 
 				if (!hit) {
 					spin_lock(&c->txlock);
-					list_for_each_entry(b, &c->txq, list) {
-						if (b->wcall == call) {
-							hit = true;
-							break;
+					if (c->prep_call == call)
+						hit = true;
+					if (!hit) {
+						list_for_each_entry(b, &c->prep_q, list) {
+							if (b->wcall == call) {
+								hit = true;
+								break;
+							}
+						}
+					}
+					if (!hit) {
+						list_for_each_entry(b, &c->txq, list) {
+							if (b->wcall == call) {
+								hit = true;
+								break;
+							}
 						}
 					}
 					spin_unlock(&c->txlock);

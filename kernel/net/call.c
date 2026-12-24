@@ -328,8 +328,8 @@ int tess_nsd_call_async(struct tess_call *c, u32 server, const u8 nsd_id[16],
 {
 	bool read = op == TESS_SERVE_READ;
 	bool write = op == TESS_SERVE_WRITE;
-	u32 crc = write && len ? tess_crc_castagnoli(buf, len) : 0;
 	u64 epoch = 0, fast_conn;
+	u32 crc;
 	int err;
 
 	call_init(c, read ? buf : NULL, read ? len : 0);
@@ -338,7 +338,9 @@ int tess_nsd_call_async(struct tess_call *c, u32 server, const u8 nsd_id[16],
 	c->wbuf = write ? buf : NULL;
 	c->wbuf_len = write ? len : 0;
 
-	/* Fast path: zero tm.lock for remote NSD calls on fast-ready connections. */
+	/* Fast path: zero tm.lock for remote NSD calls on fast-ready connections.
+	 * Fast-path writes defer CRC32C + BLAKE2s + sealing to per-connection
+	 * TX workers so single-threaded submitters scale across aux connections. */
 	fast_conn = pick_fast_nsd_conn(server, &epoch);
 	if (fast_conn) {
 		u64 xid = TESS_FAST_XID_BIT | c->cookie;
@@ -347,7 +349,7 @@ int tess_nsd_call_async(struct tess_call *c, u32 server, const u8 nsd_id[16],
 		c->xid = write ? xid : 0;
 		call_add(c);
 		err = tess_tcp_send_fast_nsd_req(fast_conn, xid, epoch, op,
-						 nsd_id, off, c, (u32)len, crc);
+						 nsd_id, off, c, (u32)len, 0);
 		if (!err)
 			return 0;
 		/* If conn_kill() already removed and failed `c`, its completion
@@ -366,6 +368,7 @@ int tess_nsd_call_async(struct tess_call *c, u32 server, const u8 nsd_id[16],
 			.write_tx_call = write ? c : NULL,
 		};
 
+		crc = write && len ? tess_crc_castagnoli(buf, len) : 0;
 		call_add(c);
 		tess_ctl_lock();
 		err = tess_node_nsd_call(tm.node, c->cookie, server, nsd_id, op,
